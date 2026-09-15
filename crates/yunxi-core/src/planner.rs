@@ -976,7 +976,7 @@ impl PlannerInput {
     /// Whether the host declared this **tool**.
     ///
     /// Tools are asked about by name, not by a capability: every tool rides on
-    /// [`ActionCapability::UseTool`] and the name is what distinguishes them
+    /// [`ActionCapability::Act`] and the name is what distinguishes them
     /// (see [`crate::EnvironmentCapabilities::declares_tool`]). Callers that
     /// want "can this host place calls?" ask for `call.start`, not for some
     /// per-tool capability variant.
@@ -2038,8 +2038,7 @@ mod tests {
 
     #[test]
     fn planner_input_serialization_keeps_host_capabilities() {
-        let input =
-            input().with_capabilities(vec![ActionDescriptor::new(ActionCapability::SendMessage)]);
+        let input = input().with_capabilities(vec![ActionDescriptor::new(ActionCapability::Speak)]);
         let encoded = serde_json::to_value(&input).expect("planner input should serialize");
         assert_eq!(
             encoded["capabilities"][0]["capability"],

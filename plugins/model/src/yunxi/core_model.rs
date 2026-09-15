@@ -5238,7 +5238,7 @@ fn core_tool_allowance(
 /// conservative intent signal must keep tool/high-consequence turns out of a
 /// text-only Intrinsic generation path.
 fn likely_requires_controlled_tool(input: &PlannerInput, allow_tool_call: bool) -> bool {
-    if !allow_tool_call || !input.supports(ActionCapability::UseTool) {
+    if !allow_tool_call || !input.supports(ActionCapability::Act) {
         return false;
     }
     if matches!(
@@ -6142,7 +6142,7 @@ impl ModelBackend for KoviModelBackend {
             let sticker_tool_may_be_offered =
                 message.is_some() && crate::sticker_library::is_available();
             let source_message_id = if allow_tool_call
-                && input.supports(ActionCapability::UseTool)
+                && input.supports(ActionCapability::Act)
                 && (requested_tool_turn || tool_follow_up || sticker_tool_may_be_offered)
             {
                 self.source_message_id_for(input).await
@@ -6510,7 +6510,7 @@ impl ModelBackend for KoviModelBackend {
             let tool_intent = requested_tool_turn;
             let tool_protocol_authorized = tool_protocol_authorized_for_turn(
                 allow_tool_call,
-                input.supports(ActionCapability::UseTool),
+                input.supports(ActionCapability::Act),
                 tool_intent,
                 tool_follow_up,
             );
@@ -8325,8 +8325,7 @@ mod tests {
             yunxi_core::ModelSelection::Reflex
         );
 
-        let tool_input =
-            text.with_capabilities(vec![ActionDescriptor::new(ActionCapability::UseTool)]);
+        let tool_input = text.with_capabilities(vec![ActionDescriptor::new(ActionCapability::Act)]);
         let tool_intrinsic_decision = select_host_model_route_from_capability(
             &tool_input,
             intrinsic_only,
@@ -10136,8 +10135,8 @@ mod tests {
 
         // 宿主声明了通话工具：这一轮该带工具（而且是收窄后的那一个）。
         let with_call = tick(vec![
-            ActionDescriptor::new(ActionCapability::UseTool),
-            ActionDescriptor::new(ActionCapability::SendMessage),
+            ActionDescriptor::new(ActionCapability::Act),
+            ActionDescriptor::new(ActionCapability::Speak),
             ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::outward(), false),
         ]);
         assert!(likely_requires_controlled_tool(&with_call, true));
@@ -10145,15 +10144,15 @@ mod tests {
 
         // 宿主没声明这个工具：回到原来的"一个工具都不带"。
         let without_call = tick(vec![
-            ActionDescriptor::new(ActionCapability::UseTool),
-            ActionDescriptor::new(ActionCapability::SendMessage),
+            ActionDescriptor::new(ActionCapability::Act),
+            ActionDescriptor::new(ActionCapability::Speak),
         ]);
         assert!(!likely_requires_controlled_tool(&without_call, true));
         assert!(!autonomous_call_only(&without_call));
 
         // 普通消息回合不受这条影响：那一路由正文判据决定。
         let message = message_input(PersonId::new(), true).with_capabilities(vec![
-            ActionDescriptor::new(ActionCapability::UseTool),
+            ActionDescriptor::new(ActionCapability::Act),
             ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::outward(), false),
         ]);
         assert!(

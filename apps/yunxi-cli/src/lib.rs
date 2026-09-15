@@ -338,7 +338,7 @@ where
     #[must_use]
     pub fn new(model: M, environment: E, conversation_id: ConversationId) -> Self {
         let capabilities =
-            EnvironmentCapabilities::new([ActionDescriptor::new(ActionCapability::SendMessage)]);
+            EnvironmentCapabilities::new([ActionDescriptor::new(ActionCapability::Speak)]);
         let model = Arc::new(model);
         let person_id = PersonId::new();
         let core_state = Arc::new(CliCoreState::in_memory_for(person_id, conversation_id));
@@ -434,12 +434,12 @@ where
             .capabilities
             .actions()
             .iter()
-            .any(|descriptor| descriptor.capability == ActionCapability::UseTool)
+            .any(|descriptor| descriptor.capability == ActionCapability::Act)
         {
             config
                 .capabilities
                 .actions
-                .push(ActionDescriptor::new(ActionCapability::UseTool));
+                .push(ActionDescriptor::new(ActionCapability::Act));
         }
         config.capabilities.actions.push(ActionDescriptor::tool(
             name,

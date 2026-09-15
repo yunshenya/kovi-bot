@@ -158,9 +158,8 @@ mod tests {
         }
 
         fn capabilities(&self) -> EnvironmentCapabilities {
-            EnvironmentCapabilities::empty().with_action(crate::ActionDescriptor::new(
-                crate::ActionCapability::SendMessage,
-            ))
+            EnvironmentCapabilities::empty()
+                .with_action(crate::ActionDescriptor::new(crate::ActionCapability::Speak))
         }
     }
 
@@ -168,10 +167,11 @@ mod tests {
     fn adapter_boundary_exposes_platform_without_host_types() {
         let adapter = FakeAdapter;
         assert_eq!(adapter.platform_id().as_str(), "fake");
-        assert!(adapter.capabilities().supports(
-            crate::ActionCapability::SendMessage,
-            crate::ActionScope::Global
-        ));
+        assert!(
+            adapter
+                .capabilities()
+                .supports(crate::ActionCapability::Speak, crate::ActionScope::Global)
+        );
     }
 
     #[test]

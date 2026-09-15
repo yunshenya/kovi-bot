@@ -1695,8 +1695,7 @@ impl CognitiveRuntime {
             .actions()
             .iter()
             .filter(|descriptor| {
-                descriptor.capability != crate::ActionCapability::UseTool
-                    || tool_actions_remaining > 0
+                descriptor.capability != crate::ActionCapability::Act || tool_actions_remaining > 0
             })
             .cloned()
             .collect();
@@ -5461,7 +5460,7 @@ mod tests {
     impl ModelBackend for BudgetProbeModel {
         fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
             *self.saw_tool_capability.lock().expect("budget probe lock") =
-                Some(input.supports(crate::ActionCapability::UseTool));
+                Some(input.supports(crate::ActionCapability::Act));
             let conversation_id = self.conversation_id;
             Box::pin(async move {
                 Ok(
@@ -5643,7 +5642,7 @@ mod tests {
             let conversation_id = self.conversation_id;
             let plan = match input.event.kind() {
                 WorldEventKind::MessageReceived(_) => {
-                    assert!(input.supports(crate::ActionCapability::UseTool));
+                    assert!(input.supports(crate::ActionCapability::Act));
                     DecisionPlan::new(DecisionDisposition::SpecialAction).with_intent(
                         crate::CognitiveIntent::use_tool(
                             "calculator",
@@ -5655,7 +5654,7 @@ mod tests {
                 WorldEventKind::ToolCompleted(tool) => {
                     assert!(tool.requires_follow_up);
                     assert_eq!(tool.output, "2");
-                    assert!(input.supports(crate::ActionCapability::UseTool));
+                    assert!(input.supports(crate::ActionCapability::Act));
                     // Exercise one bounded tool chain, then finish with a
                     // visible reply so the test does not rely on trace-limit
                     // exhaustion to terminate.
@@ -7542,7 +7541,7 @@ mod tests {
             },
             ActionResult::Rejected(ActionRejection::CapabilityUnavailable {
                 action_id: action.action_id(),
-                capability: crate::ActionCapability::UseTool,
+                capability: crate::ActionCapability::Act,
             }),
             ActionResult::Noop,
         ];

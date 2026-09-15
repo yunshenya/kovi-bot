@@ -1427,9 +1427,9 @@ impl ChannelAdapter for QqActionAdapter {
 
     fn capabilities(&self) -> EnvironmentCapabilities {
         let mut capabilities = EnvironmentCapabilities::new([
-            ActionDescriptor::new(ActionCapability::SendMessage),
-            ActionDescriptor::new(ActionCapability::ReachOut),
-            ActionDescriptor::new(ActionCapability::UseTool),
+            ActionDescriptor::new(ActionCapability::Speak),
+            ActionDescriptor::new(ActionCapability::Speak),
+            ActionDescriptor::new(ActionCapability::Act),
         ]);
         // Core refuses a tool the host has not declared, so the declarations
         // have to travel with the capability. Without them every tool call

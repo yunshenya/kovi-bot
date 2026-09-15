@@ -34,21 +34,35 @@ fn lock_arbiter_state(state: &Mutex<ArbiterState>) -> std::sync::MutexGuard<'_, 
 }
 
 /// Capabilities exposed by a host adapter.
+///
+/// Two, not seven: **expression** and **act** (台账 §1). Every "she does X out
+/// there" that used to have its own variant is either an expression (Core owns
+/// the payload) or an act (the host declares a tool and Core only authorizes and
+/// routes).
+///
+/// **The wire names do not change.** `Speak` still serializes as
+/// `send_message` and still reads the old `reach_out` spelling as an alias;
+/// `Act` still serializes as `use_tool`. Nothing persisted or configured sees a
+/// new word — that is what keeps this step free of any database migration
+/// (台账 §7 "为什么第四步与第五步要分开"). `as_str` keeps the same old
+/// spelling for logs and for every stringly-typed surface, deliberately: a log
+/// line is a wire too, and step five is the one that renames values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ActionCapability {
-    SendMessage,
-    ReachOut,
-    UseTool,
+    /// 表达（台账 §1）。
+    #[serde(rename = "send_message", alias = "reach_out")]
+    Speak,
+    /// 作为（台账 §1）。
+    #[serde(rename = "use_tool")]
+    Act,
 }
 
 impl ActionCapability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::SendMessage => "send_message",
-            Self::ReachOut => "reach_out",
-            Self::UseTool => "use_tool",
+            Self::Speak => "send_message",
+            Self::Act => "use_tool",
         }
     }
 }
@@ -242,7 +256,7 @@ impl ActionDescriptor {
         may_carry_foreign_text: bool,
     ) -> Self {
         Self {
-            capability: ActionCapability::UseTool,
+            capability: ActionCapability::Act,
             allowed_scopes: None,
             tool: Some(name.into()),
             effect,
@@ -279,14 +293,13 @@ impl EnvironmentCapabilities {
     /// necessarily ring — placing a call needs an out-of-band voice channel (the
     /// QQ host drives a separate NapCat AV bridge) — but that is expressed by
     /// declaring the tool (`call.start`), not by a capability variant. Every
-    /// tool rides on [`ActionCapability::UseTool`]; the tool name is what
+    /// tool rides on [`ActionCapability::Act`]; the tool name is what
     /// distinguishes them, and [`Self::declares_tool`] is how a host asks.
     #[must_use]
     pub fn all() -> Self {
         Self::empty()
-            .with_action(ActionDescriptor::new(ActionCapability::SendMessage))
-            .with_action(ActionDescriptor::new(ActionCapability::ReachOut))
-            .with_action(ActionDescriptor::new(ActionCapability::UseTool))
+            .with_action(ActionDescriptor::new(ActionCapability::Speak))
+            .with_action(ActionDescriptor::new(ActionCapability::Act))
     }
 
     #[must_use]
@@ -314,7 +327,7 @@ impl EnvironmentCapabilities {
 
     /// Declares one tool this environment can call, and how far it reaches.
     ///
-    /// A capability entry for `UseTool` says only that tools exist. A `UseTool`
+    /// A capability entry for `Act` says only that tools exist. A `UseTool`
     /// intent names a *tool*, so without per-tool declarations Core has nothing
     /// to check a call against — and an undeclared tool is indistinguishable
     /// from a hallucinated one.
@@ -351,7 +364,7 @@ impl EnvironmentCapabilities {
     ///
     /// This is the honest form of "can this host place calls?": the answer is a
     /// **tool declaration**, because every tool rides on
-    /// [`ActionCapability::UseTool`] and the tool name is what distinguishes
+    /// [`ActionCapability::Act`] and the tool name is what distinguishes
     /// them. Core deliberately has no one-capability-per-tool variant — a
     /// `StartCall` capability would be a second way to say what the declaration
     /// already says, and its only consumer would be a gate that can read the
@@ -379,9 +392,8 @@ impl EnvironmentCapabilities {
 /// own platform permissions again when they execute an admitted action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationPolicy {
-    allow_send_message: bool,
-    allow_reach_out: bool,
-    allow_use_tool: bool,
+    allow_speak: bool,
+    allow_act: bool,
     allowed_actors: Option<HashSet<PersonId>>,
     allowed_people: Option<HashSet<PersonId>>,
     allowed_conversations: Option<HashSet<ConversationId>>,
@@ -393,9 +405,8 @@ impl AuthorizationPolicy {
     #[must_use]
     pub fn allow_all() -> Self {
         Self {
-            allow_send_message: true,
-            allow_reach_out: true,
-            allow_use_tool: true,
+            allow_speak: true,
+            allow_act: true,
             allowed_actors: None,
             allowed_people: None,
             allowed_conversations: None,
@@ -407,28 +418,23 @@ impl AuthorizationPolicy {
     #[must_use]
     pub fn deny_all() -> Self {
         Self {
-            allow_send_message: false,
-            allow_reach_out: false,
-            allow_use_tool: false,
+            allow_speak: false,
+            allow_act: false,
             ..Self::allow_all()
         }
     }
 
+    /// 表达（回复与主动接触共一位：它们都是"她把自己的话说出去"）。
     #[must_use]
-    pub fn allow_send_message(mut self, allowed: bool) -> Self {
-        self.allow_send_message = allowed;
+    pub const fn allow_speak(mut self, allowed: bool) -> Self {
+        self.allow_speak = allowed;
         self
     }
 
+    /// 作为（宿主声明的能力）。
     #[must_use]
-    pub fn allow_reach_out(mut self, allowed: bool) -> Self {
-        self.allow_reach_out = allowed;
-        self
-    }
-
-    #[must_use]
-    pub const fn allow_use_tool(mut self, allowed: bool) -> Self {
-        self.allow_use_tool = allowed;
+    pub const fn allow_act(mut self, allowed: bool) -> Self {
+        self.allow_act = allowed;
         self
     }
 
@@ -488,15 +494,9 @@ impl AuthorizationPolicy {
 
         match action {
             ProposedAction::Speak(action) => {
-                // 回复与主动接触各有一位授权位，今天与能力枚举一一对应（第四步把
-                // 能力收口成 `{Speak, Act}` 时才合成一位）。分流按 `is_turn_output`
-                // 而不是按目标——这正是这个属性存在的意义：它说的是"这是不是这一轮
-                // 她自己的产出"，不是"她说给谁"。
-                if action.is_turn_output {
-                    if !self.allow_send_message {
-                        return Err(AuthorizationFailure::ActionNotAllowed);
-                    }
-                } else if !self.allow_reach_out {
+                // 表达一位：回复与主动接触都是"她把自己的话说出去"，档位豁免
+                // 那件事由 §6.1 的判据管，不靠授权位再分一次。
+                if !self.allow_speak {
                     return Err(AuthorizationFailure::ActionNotAllowed);
                 }
                 match action.target {
@@ -517,7 +517,7 @@ impl AuthorizationPolicy {
                 }
             }
             ProposedAction::UseTool(_) => {
-                if !self.allow_use_tool {
+                if !self.allow_act {
                     return Err(AuthorizationFailure::ActionNotAllowed);
                 }
             }
@@ -1427,14 +1427,8 @@ impl ActionArbiter {
 
 fn capability_for(action: &ProposedAction) -> Option<ActionCapability> {
     match action {
-        // 表达今天仍对应两个能力与两个线上取值；第四步收口成 `{Speak, Act}` 时
-        // 这里合成一个，取值照旧（`#[serde(rename)]`）。
-        ProposedAction::Speak(action) => Some(if action.is_turn_output {
-            ActionCapability::SendMessage
-        } else {
-            ActionCapability::ReachOut
-        }),
-        ProposedAction::UseTool(_) => Some(ActionCapability::UseTool),
+        ProposedAction::Speak(_) => Some(ActionCapability::Speak),
+        ProposedAction::UseTool(_) => Some(ActionCapability::Act),
         ProposedAction::Noop => None,
     }
 }
@@ -1622,7 +1616,7 @@ mod tests {
         assert!(matches!(
             arbiter.admit_at(&action, Utc::now()),
             Err(ActionRejection::CapabilityUnavailable {
-                capability: ActionCapability::SendMessage,
+                capability: ActionCapability::Speak,
                 ..
             })
         ));
@@ -1630,7 +1624,7 @@ mod tests {
         let arbiter = ActionArbiter::new(
             ActionArbiterConfig::default()
                 .with_capabilities(EnvironmentCapabilities::all())
-                .with_authorization(AuthorizationPolicy::deny_all().allow_send_message(false)),
+                .with_authorization(AuthorizationPolicy::deny_all().allow_speak(false)),
         );
         assert!(matches!(
             arbiter.admit_at(&action, Utc::now()),
@@ -1641,13 +1635,45 @@ mod tests {
     #[test]
     fn environment_all_exposes_every_platform_neutral_action_capability() {
         let capabilities = EnvironmentCapabilities::all();
-        for capability in [
-            ActionCapability::SendMessage,
-            ActionCapability::ReachOut,
-            ActionCapability::UseTool,
-        ] {
+        for capability in [ActionCapability::Speak, ActionCapability::Act] {
             assert!(capabilities.supports(capability, ActionScope::Global));
         }
+    }
+
+    /// 能力枚举收口成两个，**线上取值一个没动**。
+    ///
+    /// 这条是"第四步零数据库迁移"的证据：`Speak` 仍旧序列化成 `send_message`，
+    /// 并且仍然读得懂旧的 `reach_out`；`Act` 仍旧是 `use_tool`。落盘的决策记录、
+    /// 投递账本的 CHECK 约束、宿主配置都还认得这些字。
+    #[test]
+    fn the_capability_wire_names_are_unchanged() {
+        assert_eq!(
+            serde_json::to_value(ActionCapability::Speak).expect("serialize"),
+            serde_json::json!("send_message")
+        );
+        assert_eq!(
+            serde_json::from_value::<ActionCapability>(serde_json::json!("send_message"))
+                .expect("old spelling"),
+            ActionCapability::Speak
+        );
+        assert_eq!(
+            serde_json::from_value::<ActionCapability>(serde_json::json!("reach_out"))
+                .expect("the other old spelling is an alias"),
+            ActionCapability::Speak
+        );
+        assert_eq!(
+            serde_json::to_value(ActionCapability::Act).expect("serialize"),
+            serde_json::json!("use_tool")
+        );
+        assert_eq!(
+            serde_json::from_value::<ActionCapability>(serde_json::json!("use_tool"))
+                .expect("old spelling"),
+            ActionCapability::Act
+        );
+        // 显示名同步保留旧拼写：日志也是 wire，第五步才改名。
+        assert_eq!(ActionCapability::Speak.as_str(), "send_message");
+        assert_eq!(ActionCapability::Act.as_str(), "use_tool");
+        assert_eq!(ActionCapability::Speak.to_string(), "send_message");
     }
 
     /// 工具是**按名字**声明与查询的，不是一个工具一个能力变体。
@@ -1664,7 +1690,7 @@ mod tests {
         assert!(capabilities.declares_tool("time.now"));
         assert!(!capabilities.declares_tool("call.end"));
         // 声明了工具就等于声明了 `UseTool`，不需要额外能力。
-        assert!(capabilities.supports(ActionCapability::UseTool, ActionScope::Global));
+        assert!(capabilities.supports(ActionCapability::Act, ActionScope::Global));
         assert_eq!(
             capabilities.effect_of("call.start"),
             Some(EffectScope::outward())
@@ -2213,7 +2239,7 @@ mod tests {
         let allowed = ConversationId::new();
         let denied = ConversationId::new();
         let capabilities = EnvironmentCapabilities::new([ActionDescriptor::for_scopes(
-            ActionCapability::SendMessage,
+            ActionCapability::Speak,
             [ActionScope::Conversation(allowed)],
         )]);
         let arbiter =
@@ -2434,8 +2460,8 @@ mod tests {
                 ActionClass::Expression {
                     is_turn_output: true,
                 },
-                Some(ActionCapability::SendMessage),
-                |policy| policy.allow_send_message(true),
+                Some(ActionCapability::Speak),
+                |policy| policy.allow_speak(true),
                 "回复是本轮产出：表达，档位豁免（§6.1）",
             ),
             (
@@ -2448,8 +2474,8 @@ mod tests {
                 ActionClass::Expression {
                     is_turn_output: false,
                 },
-                Some(ActionCapability::ReachOut),
-                |policy| policy.allow_reach_out(true),
+                Some(ActionCapability::Speak),
+                |policy| policy.allow_speak(true),
                 "主动接触也是表达，但不是本轮产出（§7 方向第 3 条：豁免照旧）",
             ),
             (
@@ -2462,8 +2488,8 @@ mod tests {
                 ActionClass::Act {
                     tool_name: "weather.current",
                 },
-                Some(ActionCapability::UseTool),
-                |policy| policy.allow_use_tool(true),
+                Some(ActionCapability::Act),
+                |policy| policy.allow_act(true),
                 "工具只给一个名字加一条宿主声明：作为，档位按声明判",
             ),
             (
@@ -2514,7 +2540,11 @@ mod tests {
             }
 
             // 只打开它自己那一位：必须能过。**这条才是"授权位映射对了"的证据**
-            // ——接错了位（例如把回复挂到 `allow_reach_out` 上）会在这里变红。
+            // ——接错了位（例如把动作挂到 `allow_speak` 上）会在这里变红。
+            //
+            // 表达的两个变体共用一位（它们都是"她把自己的话说出去"），所以这一
+            // 步对它们只证明"这位开着就过得去"；区分两张嘴的办法是上面那条
+            // "授权位全关时必须被拒"连同下面的能力断言。
             let only_this = ActionArbiter::new(
                 ActionArbiterConfig::default()
                     .with_capabilities(declared())

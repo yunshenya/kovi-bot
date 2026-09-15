@@ -488,6 +488,12 @@ Deferred { reason }                                             // 两者共用
 
 ### 第四步：收口能力枚举（**保留线上取值，零数据库迁移**）
 
+> **状态：✅ 已完成。** `ActionCapability` → `{ Speak, Act }`；`permits` →
+> `allow_speak` / `allow_act`（表达一位、作为一位）。**线上取值一个没动**：
+> `Speak` 序列化成 `send_message` 并把 `reach_out` 作为可读别名，`Act` 仍是
+> `use_tool`，`as_str` 也仍是旧拼写（日志也是 wire）。不碰数据、不碰 schema。
+> 变异验证 4 处、全绿；记录见 §13.2。
+
 `ActionCapability` → `{ Speak, Act }`；`permits` → `allow_speak` / `allow_act`。
 **类型名换新、线上升级与落盘取值全部保持旧名**（`#[serde(rename = "send_message")]` 等，
 先例见下方"为什么第四步与第五步要分开"）。这一步因此**不碰 wire、不碰数据、不碰 schema**。
@@ -785,6 +791,27 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   `CreateOpenLoop` 的落点校验 → 两条测试都变红。
 - `#立场` / 执行态自检：`Goal` / `OpenLoop` 的水合与快照路径没动，相关测试全绿
   （它们本来就不经过动作通道）。
+
+**第四步：收口能力枚举（零数据库迁移）**
+
+- `ActionCapability` 从 `{ SendMessage, ReachOut, UseTool }` 收成 `{ Speak, Act }`，
+  授权位从三位收成两位（`allow_speak` / `allow_act`）。
+- **零迁移的做法**：`#[serde(rename = "send_message", alias = "reach_out")]` 与
+  `#[serde(rename = "use_tool")]`，`as_str` 也返回旧拼写。新加
+  `the_capability_wire_names_are_unchanged` 逐条钉住：`Speak` 序列化成
+  `send_message`、`send_message` 与 `reach_out` 都能读回 `Speak`、`Act` 仍是
+  `use_tool`、显示名不变。这是"第四步不碰 wire"的证据本身。
+- 全仓库只有 `ActionCapability::Act` 会被 `supports()` 查询（工具那条路），
+  表达能力从来只被准入检查用；`allow_*` 更是**全仓库没有任何宿主设置过**
+  （都用 `AllowAll`）。所以这一步的收口对外行为为零变化。
+- 表达的两位授权位合成一位是**放宽**（§7 执行方向第 2 条）：回复与主动接触
+  都是"她把自己的话说出去"，档位豁免由 §6.1 的判据管，不靠授权位再分一次。
+- 配对测试里表达的两个变体现在共用一位，所以那条"只开这一位"的断言对它们只
+  证明"这位开着就过得去"——已在测试注释里写明，区分两张嘴靠的是"授权位全关时
+  必须被拒"与能力断言。
+- **变异验证（4 处）**：① 去掉 `reach_out` 别名 → wire 测试变红；② 把线上名改成
+  `speak` → wire 测试与 planner 序列化测试同时变红；③ `capability_for` 把工具接成
+  `Speak` → 配对测试变红；④ `permits` 的工具分支改用 `allow_speak` → 配对测试变红。
 
 ### 13.3 红旗、跳过项与遗留
 

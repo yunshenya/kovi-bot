@@ -540,7 +540,7 @@ mod tests {
 
         let rejected = ActionResult::Rejected(ActionRejection::CapabilityUnavailable {
             action_id: None,
-            capability: crate::ActionCapability::UseTool,
+            capability: crate::ActionCapability::Act,
         });
         assert!(matches!(
             WorkingAttemptOutcome::from_result("web.search", &rejected),
