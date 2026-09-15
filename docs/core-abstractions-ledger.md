@@ -519,6 +519,9 @@ Deferred { reason }                                             // 两者共用
 ---
 
 
+**本次执行结果**：①②③④ 已完成（第三步含一处对外行为变化），第五步**未做**（红线②），
+第六步**未做**——输出侧做完了，知觉侧原样未动，别把它当成收口完成。详见 §13。
+
 **顺序建议**：第一到第四步必做（完全不碰数据），第五步单独一批、可无限期推迟；
 `CHECK` 约束的过渡策略见 §10。
 
@@ -815,7 +818,75 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 
 ### 13.3 红旗、跳过项与遗留
 
-（随步骤推进补充。）
+**明确没做（红旗，未请示）**
+
+1. **第五步**（线上取值也改名 + 数据库迁移）：涉及 `CHECK` 约束、四处 JSONB 与 16 个
+   文档章节，属于五类红线里的"数据库迁移"，无人值守不该动。
+2. **部署到服务器**；**引入新的第三方依赖**；**推送**（只 commit，不 push）。
+
+**台账没预料到、本次处理掉的问题**
+
+1. **台账 §2.3 有一处事实错误。** 它说那四个承诺动作"同一批语义在
+   `StateUpdateProposal` 里已经有了"——实际上只有 `ResolveOpenLoop` / `DeferOpenLoop`
+   有；**创建**（未结之事、目标）与**取消目标**根本没有状态侧通道。直接删动作变体
+   会把"能建"删掉，所以补了三条提案（§13.2 第三步）。这不是扩大范围，是让 §1 那句
+   "承诺走状态更新通道"成立。
+2. **第三步带来一处对外行为变化**（承诺的写入时机），已在 §13.2 单独列出影响、理由
+   与回滚。
+3. **删掉 `ReachOutIntent` 时发现它的 `source_open_loop_id` 全仓库没有读者**（只有
+   写入与 `into_parts` 里被丢弃），随类型一起删除。`ProactiveOpportunity` 上那个同名
+   字段仍在，那才是"这条机会由哪条未结之事引出"的事实所在。
+4. **顺带删掉的死代码**（都是本次收口直接造成的）：
+   - `proactive.rs` 的 `validate_message` 与 `MAX_REACH_OUT_MESSAGE_BYTES` /
+     `MAX_REACH_OUT_MESSAGE_CHARS`、`ProactiveValidationError` 的四个消息类变体——
+     它们与 `action.rs` 的 `validate_message` 是同一套判据的副本，收口后没有调用点；
+   - 宿主适配器的 `open_loop_store` / `goal_store` 字段与 `store_action_error`——
+     承诺改由 Core 写之后适配器不再需要它们（两个 store 仍然挂在 `CoreServices` 上）。
+5. **`ActionClass::Commitment` 随第三步消失**：动作轴只剩 表达 / 作为 / 沉默。
+   "承诺"作为抽象仍在（台账 §1），只是它不落在动作变体上——这正是第三步要证明的事。
+
+**还剩下什么**
+
+1. **第五步**：连线上取值一起改名。今天的遗留物是 `DecisionActionKind` 的四个取值
+   （`CreateOpenLoop` / `ResolveOpenLoop` / `StartGoal` / `CancelGoal`）——它们已经不被
+   产出，但仍在 `yunxi_decision_records.record` 与 `yunxi_executive_snapshots.snapshot`
+   里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是本步之后唯一"名不副实"
+   的 Core 类型。
+2. **第六步（知觉侧）**：本次**没有动**。§1.3 说的那个问题原样存在——`EventType` 仍是
+   封闭枚举，加一个新事件种类仍要改 6–8 处，而它的取值已经落盘
+   （`yunxi_expectations.expected_event`，`expires_at` 可为 NULL）。**不要把输出侧的
+   完成当成收口完成。**
+3. **架构文档未逐章重写**：`docs/yunxi-core-architecture.md` 只在顶部加了一段"收口
+   状态"横幅，并就地改了 §29 / §30 / §31（那三节是逐字的代码清单，不改就是错的）。
+   §12 清单里的其余章节（§24–§26、§28、§32、§41–§43、§47–§52、§67、§69、§71、
+   §79–§80、§94、§100、§104、§133、§137）仍是收口前的措辞。
+4. **§6.4 的症状还在**：`ActionPortOutcome` 仍然把表达与作为的失败形状放在一个出口
+   类型里（§10 第 10 条）。本次没动它。
+5. **`StateUpdateProposal` 的校验分支仍有 `_ => {}`**：新增一个状态更新变体时，"落盘"
+   那一侧是无兜底 match（会编译失败），"校验"那一侧不会。§1.2.1 要的两半在动作轴上是
+   齐的，在状态轴上还差一半。
+6. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
+   `ReachOutDeliveryOutcome`、`PlannedPrivateReachOut`、`send_reach_out`、
+   `compatibility_reach_out_key`。它们指的是"主动接触这个流程"，不是 Core 的动作抽象
+   （那个已经没有 `ReachOut` 了）；要彻底统一是一次纯改名，本次没做。
+
+### 13.4 §10 开放问题的落点
+
+| §10 | 问题 | 本次落点 |
+|---|---|---|
+| 1 | 五个的最终标识符 | 动作轴：`Speak` / `Act`；沉默：`ActionClass::Silence` + `DecisionDisposition::Silent`；承诺：不作动作类型，就是 `StateUpdateProposal`；知觉：`Perception` 仍是建议名，未落地 |
+| 2 | `message.recall` 归哪 | **作为**（按 §1.2：Core 只需授权与路由，不需要理解内容语义）。今天它是宿主工具，本次未改 |
+| 3 | `group.message.send` / `private.message.send` 是否并进 `Speak` | **不并**。见 §13.2 第二步 |
+| 4 | `CHECK` 约束怎么过渡 | **不需要过渡**：第四步保留旧取值，零迁移 |
+| 5 | `EventType` 改名怎么办 | 本次不动（第六步）。落盘兼容策略仍未决 |
+| 6 | 沉默的载体 | **两个都留、各给名字**：`ActionClass::Silence`（动作侧）与 `DecisionDisposition::Silent`（计划侧）。合并会逼计划层构造假动作 |
+| 7 | `ReachOut` 这个概念名是否保留 | **Core 抽象里不保留**：`ReachOutIntent` / `ReachOutAction` / `ReachOutMedium` 已删。宿主侧"主动接触"的词汇保留（见 13.3 第 6 条） |
+| 8 | 知觉侧要不要一起做 | **本次不做**（第六步），见 13.3 第 2 条 |
+| 9 | 表达的目标集封闭还是有限开放 | **封闭**：`SpeakTarget::{Conversation, Person}`，只含 Core 真正会推理的东西；其余落点走"作为"（§6.3 的倾向） |
+| 10 | 两套失败语义要不要拆开出口类型 | 本次**不动**（`ActionPortOutcome` 仍混着两种形状），见 13.3 第 4 条 |
+| 11 | 历史落盘取值怎么办 | **保留线上取值、只改类型名**（第四步已按此实现，附 `the_capability_wire_names_are_unchanged`） |
+| 12 | Core 缺的那半强制机制什么时候补 | **第一步就补了**，见 §13.1 第 2 条 |
+| 13 | 五个还是六个 | **五个**（路 A），见 §13.1 第 1 条 |
 
 ### 13.4 §10 开放问题的落点
 

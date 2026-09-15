@@ -14,6 +14,20 @@ Desktop、Mobile、Web、Server 产品 Host、协议层和 UI 均是未来方向
 
 ---
 
+> **收口状态（2026-09-16，见 [`core-abstractions-ledger.md`](core-abstractions-ledger.md)）**
+>
+> Core 对外的抽象已经按台账收口成 **知觉 / 表达 / 作为 / 承诺 / 沉默** 五个，动作轴只剩
+> **表达（`Speak`）** 与 **作为（`Act`）** 两个，能力枚举是 `{ Speak, Act }`，承诺
+> （未结之事 / 目标 / 提醒）走状态更新通道而不是动作通道。
+>
+> **本页正文里与动作、能力、决心相关的枚举与命名尚未逐章重写。** 以代码与台账为准；
+> 受影响的章节是（台账 §12 的清单）：§24–§26、§28–§32、§41–§43、§47–§52、§67、
+> §69、§71、§79–§80、§94、§100、§104、§133、§137。下线取值（`send_message` /
+> `reach_out` / `use_tool`）**没有变**，所以本页里出现的这些字符串仍然是对的；变的
+> 是它们在 Core 类型里的位置与名字。
+
+---
+
 # 1. 文档定位
 
 本文档取代此前以：
@@ -974,37 +988,51 @@ SendQqGroupMessage
 
 ```rust
 pub enum ProposedAction {
-    SendMessage(SendMessageAction),
+    // 表达：目标 × 媒介 × 内容 × 是否本轮产出（台账 §1.2 / §6.1）
+    Speak(SpeakAction),
 
-    ReachOut(ReachOutAction),
-
+    // 作为：宿主声明的一个能力名 + 一条效果声明
     UseTool(ToolAction),
 
-    CreateOpenLoop(...),
-
-    ResolveOpenLoop(...),
-
-    StartGoal(...),
-
-    CancelGoal(...),
-
+    // 沉默
     Noop,
 }
 ```
 
+> **已收口（2026-09-16）。** 原清单里的 `SendMessage` 与 `ReachOut` 是同一个动作的两个
+> 变体，已合成 `Speak`（目标与媒介是数据）；`CreateOpenLoop` / `ResolveOpenLoop` /
+> `StartGoal` / `CancelGoal` 是 Core 自己的状态，已移到 `StateUpdateProposal` 通道。
+> 落点与媒介现在是数据，所以加一个新落点/新媒介不再需要动 Core 的类型。判据与
+> 验证见台账 §1.2、§1.2.1、§13。
+
 ---
 
-# 30. SendMessage
+# 30. 表达（原 SendMessage）
+
+> **已收口（2026-09-16）：`SendMessage` 与 `# 31 ReachOut` 合成一个表达动作 `Speak`。**
+> 下面是收口后的形状；两节保留原编号只为让引用还能对上。
 
 ```rust
-pub struct SendMessageAction {
-    pub conversation_id: ConversationId,
-
+pub struct SpeakAction {
+    pub target: SpeakTarget,   // Conversation(ConversationId) | Person(PersonId)
+    pub medium: SpeakMedium,   // Message | Call
     pub content: MessageContent,
-
+    /// 是不是**这一轮**她自己的可见产出（台账 §6.1 / §6.2）
+    pub is_turn_output: bool,
     pub reply_to: Option<MessageId>,
+    pub motive: Option<ProactiveMotive>,
+    pub metadata: ActionMetadata,
 }
 ```
+
+目标集是**封闭**的，且只包含 Core 真正会推理的东西（本轮所属会话、人）：其余落点
+（桌面通知 / TTS / 屏幕）没有 `ConversationId` 也没有 `PersonId`，归"作为"——宿主
+要为它声明一个工具，而不是让 Core 再长一个目标变体（台账 §6.3）。
+
+`medium` 只有两个取值。语音条 / 表情 / 唱歌不是这一层的"媒介"：它们装在
+`MessageContent` 里、由宿主按既有的标记协议解析（`[[VOICE]]` / `[[SING]]` /
+`[[STICKER]]`），在这里再编码一份等于把同一套协议抄两遍。`Call` 不同类：它是带外
+通道，有自己的投递语义与"只能承载说得出来的内容"这条校验，所以它是 Core 的字段。
 
 ---
 
@@ -1021,12 +1049,13 @@ pub struct SendMessageAction {
 而是：
 
 ```rust
-pub struct ReachOutAction {
-    pub person_id: PersonId,
-
-    pub message: MessageContent,
-
-    pub motive: ReachOutMotive,
+// 收口后：表达给某个人
+pub struct SpeakAction {
+    pub target: SpeakTarget,   // Person(person_id)
+    pub content: MessageContent,
+    pub motive: ProactiveMotive,   // 为什么这次主动接触
+    pub medium: SpeakMedium,       // Message | Call
+    // is_turn_output = false：主动接触不是本轮产出
 }
 ```
 
