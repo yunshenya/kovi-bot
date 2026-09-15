@@ -1201,6 +1201,12 @@ pub enum PlanExpectation {
         event_type: crate::EventType,
         within_secs: u32,
     },
+    /// 宿主声明的**某一种**事件应在 `within_secs` 内发生。
+    ///
+    /// 光说"等一个宿主事件"太粗：`EventType::HostDeclared` 把"构建失败"与
+    /// "传感器触发"归在同一类里，于是"我在等构建结果"会被任意一条宿主事件兑现。
+    /// 所以这个变体带上种类名——它是宿主声明的那个键。
+    ExpectHostEvent { kind: String, within_secs: u32 },
 }
 
 /// Longest window a plan may ask for.
@@ -1215,17 +1221,8 @@ pub const MIN_PLAN_EXPECTATION_WINDOW_SECS: u32 = 1;
 impl PlanExpectation {
     pub fn validate(&self) -> Result<(), PlannerOutputValidationError> {
         match self {
-            Self::ExpectEvent { within_secs, .. } => {
-                if !(MIN_PLAN_EXPECTATION_WINDOW_SECS..=MAX_PLAN_EXPECTATION_WINDOW_SECS)
-                    .contains(within_secs)
-                {
-                    return Err(PlannerOutputValidationError::InvalidExpectationWindow {
-                        seconds: *within_secs,
-                        minimum: MIN_PLAN_EXPECTATION_WINDOW_SECS,
-                        maximum: MAX_PLAN_EXPECTATION_WINDOW_SECS,
-                    });
-                }
-                Ok(())
+            Self::ExpectEvent { within_secs, .. } | Self::ExpectHostEvent { within_secs, .. } => {
+                validate_expectation_window(*within_secs)
             }
         }
     }
@@ -1237,6 +1234,9 @@ impl PlanExpectation {
             Self::ExpectEvent { event_type, .. } => {
                 crate::executive::ExpectedEventPattern::EventType(*event_type)
             }
+            Self::ExpectHostEvent { kind, .. } => {
+                crate::executive::ExpectedEventPattern::HostEvent { kind: kind.clone() }
+            }
         }
     }
 
@@ -1244,9 +1244,23 @@ impl PlanExpectation {
     #[must_use]
     pub fn window_secs(&self) -> u32 {
         match self {
-            Self::ExpectEvent { within_secs, .. } => *within_secs,
+            Self::ExpectEvent { within_secs, .. } | Self::ExpectHostEvent { within_secs, .. } => {
+                *within_secs
+            }
         }
     }
+}
+
+fn validate_expectation_window(within_secs: u32) -> Result<(), PlannerOutputValidationError> {
+    if !(MIN_PLAN_EXPECTATION_WINDOW_SECS..=MAX_PLAN_EXPECTATION_WINDOW_SECS).contains(&within_secs)
+    {
+        return Err(PlannerOutputValidationError::InvalidExpectationWindow {
+            seconds: within_secs,
+            minimum: MIN_PLAN_EXPECTATION_WINDOW_SECS,
+            maximum: MAX_PLAN_EXPECTATION_WINDOW_SECS,
+        });
+    }
+    Ok(())
 }
 
 /// Alternate name used by integrations that speak in terms of input/output.
@@ -1288,6 +1302,17 @@ impl DecisionPlan {
     pub fn expecting_event(mut self, event_type: crate::EventType, within_secs: u32) -> Self {
         self.expectations.push(PlanExpectation::ExpectEvent {
             event_type,
+            within_secs,
+        });
+        self
+    }
+
+    /// Declares that this turn expects a **specific host-declared** event kind
+    /// within the given window.
+    #[must_use]
+    pub fn expecting_host_event(mut self, kind: impl Into<String>, within_secs: u32) -> Self {
+        self.expectations.push(PlanExpectation::ExpectHostEvent {
+            kind: kind.into(),
             within_secs,
         });
         self

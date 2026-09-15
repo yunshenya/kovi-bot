@@ -921,6 +921,97 @@ pub struct ActionRejectedEvent {
     pub reason: String,
 }
 
+/// A perception kind the host declares instead of Core learning it.
+///
+/// Core has no idea what "build failed" or "the sensor tripped" means, and after
+/// this it does not have to (台账 §1.3). The host declares the kind's name and
+/// the one attribute Core needs in order to decide whether this is worth a
+/// round — its **attention tier** — and Core decides from that declaration,
+/// exactly as it decides a tool's reach from the host's declared effect.
+///
+/// Adding a new perception kind therefore costs Core **zero** edits: one
+/// declaration plus one event. Compare `CallEnded`, which cost 6–8 Core edits
+/// (`WorldEventKind` variant + `EventType` variant + `event_type()` mapping +
+/// attention tier + `baseline_disposition` + prompt branch + persisted value).
+///
+/// The names below are deliberately *not* Core's business: `kind` is a key the
+/// host owns and Core only bounds and carries, and `summary` is prose Core
+/// passes through without parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostDeclaredEvent {
+    /// 宿主给这个种类起的名字：稳定、小写、点分（`build.failed`）。
+    ///
+    /// 它是声明与落盘用的键，不是给人看的散文（人读的是 `summary`）。有界、
+    /// 非空、不含 NUL —— 它会进日志、工作状态与期望模式。
+    kind: String,
+    /// 这个种类该占她多少注意力（忽略 / 观察 / 关注 / 必办）。
+    ///
+    /// **宿主声明而不是 Core 决定**：只有宿主知道"构建失败"是要她马上处理，
+    /// 还是记一笔就够。Core 拥有的是这四档的语义与后果（哪一档会花一轮）。
+    attention: crate::AttentionDisposition,
+    /// 宿主自己写的一句话摘要（有界）。Core 不解析它，只把它带进这一轮。
+    summary: String,
+}
+
+impl HostDeclaredEvent {
+    pub fn new(
+        kind: impl Into<String>,
+        attention: crate::AttentionDisposition,
+        summary: impl Into<String>,
+    ) -> Result<Self, EventValidationError> {
+        let event = Self {
+            kind: kind.into(),
+            attention,
+            summary: summary.into(),
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    #[must_use]
+    pub const fn attention(&self) -> crate::AttentionDisposition {
+        self.attention
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    fn validate(&self) -> Result<(), EventValidationError> {
+        check_payload_size(
+            "host_event_kind",
+            self.kind.len(),
+            MAX_HOST_EVENT_KIND_BYTES,
+        )?;
+        check_payload_size(
+            "host_event_summary",
+            self.summary.len(),
+            MAX_HOST_EVENT_SUMMARY_BYTES,
+        )?;
+        check_payload_char_count(
+            "host_event_summary",
+            self.summary.chars().count(),
+            MAX_HOST_EVENT_SUMMARY_CHARS,
+        )?;
+        if self.kind.trim().is_empty() || self.kind.contains('\0') {
+            return Err(EventValidationError::InvalidHostEventKind);
+        }
+        Ok(())
+    }
+}
+
+/// 宿主声明的种类名与摘要的长度上限。它们会进日志与期望模式，所以有界。
+pub const MAX_HOST_EVENT_KIND_BYTES: usize = 128;
+pub const MAX_HOST_EVENT_SUMMARY_BYTES: usize = 2 * 1_024;
+pub const MAX_HOST_EVENT_SUMMARY_CHARS: usize = 1_024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum WorldEventKind {
@@ -939,6 +1030,8 @@ pub enum WorldEventKind {
     ActionFailed(ActionFailedEvent),
     ActionRejected(ActionRejectedEvent),
     CallEnded(CallEndedEvent),
+    /// 宿主声明的种类（台账 §1.3）。Core 不认识它，只按声明的属性对待它。
+    HostDeclared(HostDeclaredEvent),
     IdleTick,
     MaintenanceTick,
     HostStarted,
@@ -964,6 +1057,7 @@ impl WorldEventKind {
             Self::ActionFailed(_) => EventType::ActionFailed,
             Self::ActionRejected(_) => EventType::ActionRejected,
             Self::CallEnded(_) => EventType::CallEnded,
+            Self::HostDeclared(_) => EventType::HostDeclared,
             Self::IdleTick => EventType::IdleTick,
             Self::MaintenanceTick => EventType::MaintenanceTick,
             Self::HostStarted => EventType::HostStarted,
@@ -991,6 +1085,9 @@ pub enum EventType {
     ActionRejected,
     /// 一通语音电话结束（来电或外呼）。
     CallEnded,
+    /// 宿主声明的种类。**具体是哪一种由载荷里的名字携带**：`EventType` 是
+    /// "这一类"，它保持 `Copy`，而线上取值一个没动（台账 §7 第六步）。
+    HostDeclared,
     IdleTick,
     MaintenanceTick,
     HostStarted,
@@ -1354,6 +1451,7 @@ impl WorldEvent {
                     MAX_ERROR_CATEGORY_BYTES,
                 )
             }
+            WorldEventKind::HostDeclared(host) => host.validate(),
             WorldEventKind::AutonomousConversationTick(tick) => {
                 if tick.claim_token == Some(0)
                     || (tick.claim_token.is_some() && tick.conversation_kind.is_none())
@@ -1427,6 +1525,10 @@ fn check_payload_char_count(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EventValidationError {
+    /// 宿主声明的种类名就是它的键：空的或含 NUL 的名字既进不了日志也进不了
+    /// 期望模式，所以在这里就挡住，而不是等到落盘。
+    #[error("host-declared event kind must be non-empty and must not contain NUL")]
+    InvalidHostEventKind,
     #[error("event trace depth {depth} exceeds runtime maximum {maximum}")]
     TraceDepthExceeded { depth: u8, maximum: u8 },
     #[error("event trace context is internally inconsistent")]
@@ -1538,7 +1640,8 @@ mod tests {
 
     use super::{
         Attachment, AttachmentKind, AutonomousConversationTickEvent, EventPriority, EventScope,
-        EventValidationError, GoalCompletedEvent, GoalUpdatedEvent, InteractionCuesObservedEvent,
+        EventType, EventValidationError, GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent,
+        InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
         MAX_MESSAGE_ATTACHMENTS, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, Message,
         MessageContent, MessageReceivedEvent, MessageSentEvent, MessageValidationError,
         ToolCompletedEvent, ToolFailedEvent, TraceError, WorldEvent, WorldEventKind,
@@ -2224,5 +2327,110 @@ mod tests {
             serde_json::from_str::<Message>(&encoded).expect("deserialize message"),
             message
         );
+    }
+
+    /// 台账 §7 第六步 / §5.2：`EventType` 的**线上取值一个没动**。
+    ///
+    /// 这些字符串已经在 `yunxi_expectations.expected_event` 里（而且那一列的
+    /// `expires_at` 可为 NULL，老行可以长期存活），所以改名不是一次代码改动，
+    /// 是一次数据库迁移。逐条钉住它们，就是为了让"顺手改个名"在这里变红。
+    #[test]
+    fn existing_event_type_wire_names_are_unchanged() {
+        for (event_type, wire) in [
+            (EventType::MessageReceived, "message_received"),
+            (EventType::MessageSent, "message_sent"),
+            (
+                EventType::MessageCollisionDetected,
+                "message_collision_detected",
+            ),
+            (
+                EventType::InteractionCuesObserved,
+                "interaction_cues_observed",
+            ),
+            (EventType::ToolCompleted, "tool_completed"),
+            (EventType::ToolFailed, "tool_failed"),
+            (EventType::ReminderDue, "reminder_due"),
+            (EventType::GoalUpdated, "goal_updated"),
+            (EventType::GoalCompleted, "goal_completed"),
+            (EventType::ProspectiveMemoryDue, "prospective_memory_due"),
+            (
+                EventType::AutonomousConversationTick,
+                "autonomous_conversation_tick",
+            ),
+            (EventType::ActionSucceeded, "action_succeeded"),
+            (EventType::ActionFailed, "action_failed"),
+            (EventType::ActionRejected, "action_rejected"),
+            (EventType::CallEnded, "call_ended"),
+            (EventType::IdleTick, "idle_tick"),
+            (EventType::MaintenanceTick, "maintenance_tick"),
+            (EventType::HostStarted, "host_started"),
+            (EventType::HostStopping, "host_stopping"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(event_type).expect("serialize"),
+                serde_json::json!(wire),
+                "{event_type:?} 的线上取值变了"
+            );
+            assert_eq!(
+                serde_json::from_value::<EventType>(serde_json::json!(wire)).expect("read back"),
+                event_type
+            );
+        }
+        // 第六步新增的那一个是**新**取值，不是改名。
+        assert_eq!(
+            serde_json::to_value(EventType::HostDeclared).expect("serialize"),
+            serde_json::json!("host_declared")
+        );
+    }
+
+    /// 宿主声明的种类自带说明，而且有界。
+    #[test]
+    fn host_declared_events_are_self_describing_and_bounded() {
+        let event = HostDeclaredEvent::new(
+            "build.failed",
+            crate::AttentionDisposition::Attend,
+            "CI 上第 3 个任务挂了",
+        )
+        .expect("valid host event");
+        assert_eq!(event.kind(), "build.failed");
+        assert_eq!(event.attention(), crate::AttentionDisposition::Attend);
+        assert_eq!(event.summary(), "CI 上第 3 个任务挂了");
+        assert_eq!(
+            WorldEventKind::HostDeclared(event.clone()).event_type(),
+            EventType::HostDeclared
+        );
+
+        let encoded = serde_json::to_string(&WorldEventKind::HostDeclared(event.clone()))
+            .expect("serialize host event");
+        assert_eq!(
+            serde_json::from_str::<WorldEventKind>(&encoded).expect("read back"),
+            WorldEventKind::HostDeclared(event)
+        );
+
+        // 名字就是它的键：空、纯空白、含 NUL 都进不了日志与期望模式。
+        for bad in ["", "   ", "has\0nul"] {
+            assert_eq!(
+                HostDeclaredEvent::new(bad, crate::AttentionDisposition::Ignore, "x")
+                    .expect_err("bad kind must be refused"),
+                EventValidationError::InvalidHostEventKind
+            );
+        }
+        // 摘要也有界（它会进这一轮的提示词）。
+        assert!(matches!(
+            HostDeclaredEvent::new(
+                "build.failed",
+                crate::AttentionDisposition::Ignore,
+                "x".repeat(MAX_HOST_EVENT_SUMMARY_BYTES + 1),
+            ),
+            Err(EventValidationError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            HostDeclaredEvent::new(
+                "k".repeat(MAX_HOST_EVENT_KIND_BYTES + 1),
+                crate::AttentionDisposition::Ignore,
+                "x",
+            ),
+            Err(EventValidationError::PayloadTooLarge { .. })
+        ));
     }
 }

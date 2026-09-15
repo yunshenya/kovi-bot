@@ -59,8 +59,9 @@ pub use driver::{
 pub use event::{
     ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,
     AutonomousConversationTickEvent, CallEndedEvent, CallOutcome, EventPriority, EventScope,
-    EventType, EventValidationError, GoalCompletedEvent, GoalUpdatedEvent,
-    InteractionCuesObservedEvent, MAX_STICKER_LABEL_CHARS, MAX_TOOL_ERROR_DETAIL_BYTES,
+    EventType, EventValidationError, GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent,
+    InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
+    MAX_HOST_EVENT_SUMMARY_CHARS, MAX_STICKER_LABEL_CHARS, MAX_TOOL_ERROR_DETAIL_BYTES,
     MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, Message,
     MessageCollisionDetectedEvent, MessageContent, MessageReceivedEvent, MessageSentEvent,
     MessageValidationError, ProspectiveMemoryEvent, ReminderDueEvent, ToolCompletedEvent,

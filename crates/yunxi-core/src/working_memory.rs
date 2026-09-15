@@ -439,6 +439,9 @@ pub fn describe_expectation(pattern: &ExpectedEventPattern) -> String {
         ExpectedEventPattern::EventType(event_type) => {
             format!("接下来应当出现 {event_type:?} 事件")
         }
+        ExpectedEventPattern::HostEvent { kind } => {
+            format!("接下来应当出现宿主声明的 `{}` 事件", bounded(kind, 80))
+        }
         ExpectedEventPattern::MessageContains(needle) => {
             format!("接下来的消息里应当出现「{}」", bounded(needle, 120))
         }

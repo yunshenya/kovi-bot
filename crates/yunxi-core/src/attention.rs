@@ -25,6 +25,11 @@ pub enum AttentionReason {
     RelevantEvent,
     BackgroundObservation,
     Maintenance,
+    /// 这一档是宿主为它的种类声明的，不是 Core 认出来的（台账 §1.3）。
+    ///
+    /// 单列一个 reason 是为了让日志与诊断分得清"Core 判的"与"宿主声明的"：
+    /// 一条宿主事件按 MustHandle 处理时，读日志的人要知道那是谁的判断。
+    HostDeclared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,16 +135,62 @@ impl AttentionSystem {
                 reason: AttentionReason::BackgroundObservation,
                 salience: 10,
             },
-            _ if event.priority() == EventPriority::High => AttentionResult {
-                disposition: AttentionDisposition::Attend,
-                reason: AttentionReason::RelevantEvent,
-                salience: 70,
+            // **知觉的分类点：宿主声明的种类，按声明的属性处理。**
+            //
+            // Core 不认识 `kind` 里的那个名字，也不需要认识——它只读宿主声明的
+            // 注意力档，和输出侧"这个工具能走多远"读 `effect` 是同一件事
+            // （台账 §1.3）。加一个新的知觉种类因此不需要动 Core 一行。
+            WorldEventKind::HostDeclared(host) => AttentionResult {
+                disposition: host.attention(),
+                reason: AttentionReason::HostDeclared,
+                salience: host_attention_salience(host.attention()),
             },
-            _ => AttentionResult {
-                disposition: AttentionDisposition::ObserveOnly,
-                reason: AttentionReason::BackgroundObservation,
-                salience: 30,
-            },
+            // 剩下这几个都是**记录性**事件：她自己动作的回执、别人的动静、
+            // 宿主生命周期。它们只在"这件事被标成高优先级"时才值得花一轮。
+            //
+            // 这些分支**故意逐个写出来、不留 `_` 兜底**：新增一个 Core 认识的
+            // 事件种类时编译器会在这里拦住，逼着人当场判一遍"它该占多少注意力、
+            // 要不要花一轮"（台账 §1.2.1 的两半机制，知觉侧的那一半）。留兜底
+            // 看着省事，但兜到哪一边都是错的：兜到"忽略"会让一个该处理的事件
+            // 悄悄消失；兜到"关注"会让每一类新事件都多跑一轮模型。
+            WorldEventKind::MessageSent(_)
+            | WorldEventKind::MessageCollisionDetected(_)
+            | WorldEventKind::GoalUpdated(_)
+            | WorldEventKind::ActionSucceeded(_)
+            | WorldEventKind::ActionFailed(_)
+            | WorldEventKind::ActionRejected(_)
+            | WorldEventKind::HostStarted
+            | WorldEventKind::HostStopping => background(event),
+        }
+    }
+}
+
+/// 宿主声明的注意力档 → 显著性分值。
+///
+/// 分值只服务排序与诊断，档位本身才决定要不要花一轮（`should_invoke_planner`）。
+/// 它按档位取固定值，不额外读 `EventPriority`：声明了哪一档就是哪一档。
+const fn host_attention_salience(attention: AttentionDisposition) -> u8 {
+    match attention {
+        AttentionDisposition::Ignore => 0,
+        AttentionDisposition::ObserveOnly => 20,
+        AttentionDisposition::Attend => 70,
+        AttentionDisposition::MustHandle => 100,
+    }
+}
+
+/// 记录性事件的默认档：高优先级才关注，否则只观察。
+fn background(event: &WorldEvent) -> AttentionResult {
+    if event.priority() == EventPriority::High {
+        AttentionResult {
+            disposition: AttentionDisposition::Attend,
+            reason: AttentionReason::RelevantEvent,
+            salience: 70,
+        }
+    } else {
+        AttentionResult {
+            disposition: AttentionDisposition::ObserveOnly,
+            reason: AttentionReason::BackgroundObservation,
+            salience: 30,
         }
     }
 }
@@ -398,5 +449,118 @@ mod tests {
         assert_eq!(result.disposition, AttentionDisposition::Attend);
         assert_eq!(result.reason, AttentionReason::RelevantEvent);
         assert!(result.should_invoke_planner());
+    }
+
+    /// 台账 §1.3 / §8：**加一个新的知觉种类，Core 改动 0 处。**
+    ///
+    /// 这条测试本身就是那个度量：两种 Core 从来没听说过的种类，各自只带一条
+    /// 声明，注意力档与"要不要花一轮"就完全按声明走。基线是 `CallEnded` 那次的
+    /// 6–8 处（`WorldEventKind` + `EventType` + 映射 + 注意力档 + 默认决心 +
+    /// 路由 + 提示词 + 落盘取值）——这里一处都没有。
+    #[test]
+    fn a_new_perception_kind_costs_core_nothing() {
+        let conversation_id = ConversationId::new();
+        let host_event = |kind: &str, attention| {
+            WorldEvent::new(
+                Utc::now(),
+                EventScope::Conversation { conversation_id },
+                EventPriority::Normal,
+                WorldEventKind::HostDeclared(
+                    crate::HostDeclaredEvent::new(kind, attention, "宿主自己写的摘要")
+                        .expect("valid host event"),
+                ),
+            )
+        };
+
+        // 一档一档来：声明了哪一档就是哪一档，与事件优先级无关。
+        for (attention, expected_planner) in [
+            (AttentionDisposition::Ignore, false),
+            (AttentionDisposition::ObserveOnly, false),
+            (AttentionDisposition::Attend, true),
+            (AttentionDisposition::MustHandle, true),
+        ] {
+            let result = AttentionSystem.evaluate(&host_event("build.failed", attention));
+            assert_eq!(
+                result.disposition, attention,
+                "声明的档位必须原样生效（{attention:?}）"
+            );
+            assert_eq!(result.reason, AttentionReason::HostDeclared);
+            assert_eq!(
+                result.should_invoke_planner(),
+                expected_planner,
+                "要不要花一轮只看档位（{attention:?}）"
+            );
+        }
+
+        // 两个不同的种类共用同一个 `EventType`，但各自按自己的声明被对待。
+        let loud =
+            AttentionSystem.evaluate(&host_event("sensor.tripped", AttentionDisposition::Attend));
+        let quiet =
+            AttentionSystem.evaluate(&host_event("heartbeat", AttentionDisposition::Ignore));
+        assert!(loud.should_invoke_planner());
+        assert!(!quiet.should_invoke_planner());
+        assert_eq!(
+            host_event("sensor.tripped", AttentionDisposition::Attend)
+                .kind()
+                .event_type(),
+            crate::EventType::HostDeclared
+        );
+    }
+
+    /// 优先级仍然是"必须处理"这条硬判据：宿主声明不能把它降下来。
+    #[test]
+    fn critical_priority_still_overrides_a_quiet_declaration() {
+        let event = WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation {
+                conversation_id: ConversationId::new(),
+            },
+            EventPriority::Critical,
+            WorldEventKind::HostDeclared(
+                crate::HostDeclaredEvent::new(
+                    "heartbeat",
+                    AttentionDisposition::Ignore,
+                    "看起来无关紧要",
+                )
+                .expect("valid host event"),
+            ),
+        );
+        let result = AttentionSystem.evaluate(&event);
+        assert_eq!(result.disposition, AttentionDisposition::MustHandle);
+        assert_eq!(result.reason, AttentionReason::CriticalEvent);
+    }
+
+    /// 记录性事件（她自己的回执、宿主生命周期）仍然按优先级走。
+    ///
+    /// 这条守的是"把兜底拆成显式分支"这件事本身：逐类写出来之后，行为必须与
+    /// 原来那条 `_ if priority == High` 完全一致。
+    #[test]
+    fn background_kinds_still_follow_priority() {
+        for kind in [
+            WorldEventKind::MessageSent(crate::MessageSentEvent {
+                message_id: crate::MessageId::new(),
+                conversation_id: ConversationId::new(),
+                timestamp: Utc::now(),
+                content: None,
+            }),
+            WorldEventKind::HostStarted,
+            WorldEventKind::HostStopping,
+            WorldEventKind::ActionFailed(crate::ActionFailedEvent {
+                idempotency_key: "k".to_owned(),
+                error_category: "transport".to_owned(),
+            }),
+        ] {
+            for (priority, expected) in [
+                (EventPriority::Normal, AttentionDisposition::ObserveOnly),
+                (EventPriority::High, AttentionDisposition::Attend),
+            ] {
+                let event = WorldEvent::new(Utc::now(), EventScope::Global, priority, kind.clone());
+                assert_eq!(
+                    AttentionSystem.evaluate(&event).disposition,
+                    expected,
+                    "{kind:?} @ {priority:?}"
+                );
+            }
+        }
     }
 }

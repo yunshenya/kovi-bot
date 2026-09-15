@@ -2301,6 +2301,12 @@ impl CognitiveRuntime {
         // may only mutate state that was durably hydrated into this turn;
         // otherwise one bad later proposal could leave earlier store updates
         // partially applied or cross a conversation/person boundary.
+        //
+        // 这个 `match` **故意不留 `_` 兜底**（每个变体先是"带判据"的那一条，
+        // 再跟一条"这个变体不需要额外判据"）。新增一个状态更新变体时编译器会
+        // 在这里拦住，逼着人当场判一遍"它能写到谁的头上"——和动作轴的分类点是
+        // 同一套两半机制（台账 §1.2.1）。留兜底看着省事，但兜到"放行"意味着一
+        // 个没人审过的更新可以越界写别人的状态。
         for update in &plan.state_updates {
             match update {
                 StateUpdateProposal::Affect(_) if person_id.is_none() => {
@@ -2310,6 +2316,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::Affect(_) => {}
                 StateUpdateProposal::Relation(relation)
                     if person_id != Some(relation.person_id) =>
                 {
@@ -2319,6 +2326,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::Relation(_) => {}
                 StateUpdateProposal::SetTopic {
                     conversation_id, ..
                 } if event.scope().conversation_id() != Some(*conversation_id) => {
@@ -2328,6 +2336,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::SetTopic { .. } => {}
                 StateUpdateProposal::ConversationDirective {
                     conversation_id, ..
                 } if event.scope().conversation_id() != Some(*conversation_id) => {
@@ -2337,6 +2346,9 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                // 指令只影响她**下次何时说话**，落点由 `ConversationDirective` 自己
+                // 在应用阶段消费；它不像上面几条那样改别人的状态。
+                StateUpdateProposal::ConversationDirective { .. } => {}
                 StateUpdateProposal::ResolveOpenLoop { open_loop_id }
                     if !planner_input_contains_open_loop(input, *open_loop_id) =>
                 {
@@ -2346,6 +2358,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::ResolveOpenLoop { .. } => {}
                 StateUpdateProposal::DeferOpenLoop { open_loop_id, .. }
                     if !planner_input_contains_open_loop(input, *open_loop_id) =>
                 {
@@ -2355,6 +2368,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::DeferOpenLoop { .. } => {}
                 // 承诺只能建在**这一轮属于她**的落点上：和动作一样，一个回合
                 // 不该凭空往别的会话/别的目标上写状态。
                 StateUpdateProposal::CreateOpenLoop { draft }
@@ -2369,6 +2383,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::CreateOpenLoop { .. } => {}
                 StateUpdateProposal::StartGoal { draft }
                     if !scope_matches_action_scope(
                         event.scope(),
@@ -2381,6 +2396,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
+                StateUpdateProposal::StartGoal { .. } => {}
                 StateUpdateProposal::CancelGoal { owner, .. }
                     if !scope_matches_action_scope(
                         event.scope(),
@@ -2393,7 +2409,7 @@ impl CognitiveRuntime {
                         0,
                     ));
                 }
-                _ => {}
+                StateUpdateProposal::CancelGoal { .. } => {}
             }
         }
 

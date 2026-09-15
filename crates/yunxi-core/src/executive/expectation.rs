@@ -13,10 +13,21 @@ pub const MAX_EXPECTATION_TEXT_BYTES: usize = 2 * 1_024;
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ExpectedEventPattern {
     EventType(EventType),
+    /// 宿主声明的某一种事件。`EventType::HostDeclared` 只说"这一类"，这个模式
+    /// 说到具体是哪一种——否则"我在等构建结果"会被任意一条宿主事件兑现。
+    HostEvent {
+        kind: String,
+    },
     MessageContains(String),
-    ToolCompleted { operation: String },
-    ToolFailed { operation: String },
-    ActionSucceeded { idempotency_key: String },
+    ToolCompleted {
+        operation: String,
+    },
+    ToolFailed {
+        operation: String,
+    },
+    ActionSucceeded {
+        idempotency_key: String,
+    },
     Custom(String),
 }
 
@@ -25,6 +36,7 @@ impl ExpectedEventPattern {
         match self {
             Self::MessageContains(value)
             | Self::Custom(value)
+            | Self::HostEvent { kind: value }
             | Self::ToolCompleted { operation: value }
             | Self::ToolFailed { operation: value }
             | Self::ActionSucceeded {
@@ -40,6 +52,9 @@ impl ExpectedEventPattern {
     pub fn matches(&self, event: &WorldEvent) -> bool {
         match self {
             Self::EventType(event_type) => event.kind().event_type() == *event_type,
+            Self::HostEvent { kind } => {
+                matches!(event.kind(), WorldEventKind::HostDeclared(host) if host.kind() == kind)
+            }
             Self::MessageContains(needle) => match event.kind() {
                 WorldEventKind::MessageReceived(message) => {
                     message.content.as_text().contains(needle)
@@ -363,5 +378,43 @@ mod tests {
         // Everything the host durably needs is still there.
         assert_eq!(restored.id, expectation.id);
         assert_eq!(restored.expected_event, expectation.expected_event);
+    }
+
+    /// "我在等构建结果"不能被**别的**宿主种类兑现。
+    ///
+    /// 光比 `EventType::HostDeclared` 会把"构建失败"与"传感器触发"当成同一种，
+    /// 于是她等的东西被一条无关事件结掉——这正是把具体种类名带进模式的原因。
+    #[test]
+    fn a_host_event_expectation_matches_only_its_own_kind() {
+        let host_event = |kind: &str| {
+            WorldEvent::new(
+                Utc::now(),
+                crate::EventScope::Conversation {
+                    conversation_id: crate::ConversationId::new(),
+                },
+                crate::EventPriority::Normal,
+                WorldEventKind::HostDeclared(
+                    crate::HostDeclaredEvent::new(
+                        kind,
+                        crate::AttentionDisposition::Attend,
+                        "宿主摘要",
+                    )
+                    .expect("valid host event"),
+                ),
+            )
+        };
+        let pattern = ExpectedEventPattern::HostEvent {
+            kind: "build.failed".to_owned(),
+        };
+        assert!(pattern.matches(&host_event("build.failed")));
+        assert!(
+            !pattern.matches(&host_event("sensor.tripped")),
+            "别的宿主种类不能兑现它"
+        );
+        // 粗粒度的 `EventType::HostDeclared` 仍然按"这一类"匹配。
+        assert!(
+            ExpectedEventPattern::EventType(crate::EventType::HostDeclared)
+                .matches(&host_event("sensor.tripped"))
+        );
     }
 }

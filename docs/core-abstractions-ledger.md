@@ -164,6 +164,12 @@ pub enum EventType { MessageReceived, ..., CallEnded, IdleTick, MaintenanceTick,
 （`AttentionSystem::evaluate` 的 match）。对称之后应该由**声明的属性**决定，就像输出侧
 "这个工具能走多远"由声明的 `effect` 决定。那样加一个新事件种类就是加一条声明。
 
+**"Core 拥有注意力档"的确切含义**（2026-09-16 落地时定，因为这一行有歧义）：Core 拥有
+**这四档本身**——它们的名字、语义与后果（哪一档会花一轮规划）；**由宿主声明它的种类落在
+哪一档**，和输出侧 `effect` 由宿主声明是同一件事。所以"宿主声明种类 / Core 拥有档位"不
+矛盾：宿主给值，Core 给含义。写在载荷里而不是写在一张注册表里，是因为那样没有"未声明"
+状态可漏——构造一个宿主事件就必须带上声明，正合 §1.2.1 要的"逼人决定"。
+
 **额外约束**：`EventType` 的取值**已经在落盘数据里**（`yunxi_expectations.expected_event`，
 且 `expires_at` 可为 NULL）。知觉侧一旦改成宿主声明，必须回答"历史取值怎么读"（见 §5.2）。
 
@@ -506,6 +512,14 @@ Deferred { reason }                                             // 两者共用
 
 ### 第六步（**与输出侧并行，但是独立决定**）：知觉侧同样收口
 
+> **状态：✅ 已完成（只加声明通道，现有取值一个没动）。** `WorldEventKind::HostDeclared`
+> + `HostDeclaredEvent { kind, attention, summary }`：宿主声明种类的名字与它落在哪一档，
+> Core 不认识 kind，只按声明的档位处理；`AttentionSystem::evaluate` 的 match 现在**不留
+> `_` 兜底**。新增 `EventType::HostDeclared`（线上取值 `host_declared`，是**新**取值），
+> 现有 19 个 `EventType` 取值逐条钉住未变。要精确等待某一种宿主事件用
+> `PlanExpectation::ExpectHostEvent` / `ExpectedEventPattern::HostEvent`。
+> 变异验证 6 处、全绿；记录见 §13.2。
+
 §1.3 已经说明知觉侧是同一个问题。它**不在第一到第五步里**，因为：
 
 - 它的接口不同（宿主声明"种类 + 属性"，Core 拥有"注意力档"），
@@ -519,8 +533,11 @@ Deferred { reason }                                             // 两者共用
 ---
 
 
-**本次执行结果**：①②③④ 已完成（第三步含一处对外行为变化），第五步**未做**（红线②），
-第六步**未做**——输出侧做完了，知觉侧原样未动，别把它当成收口完成。详见 §13。
+**本次执行结果**：①②③④ 与 ⑥ 已完成（第三步含一处对外行为变化；第六步只加声明通道、
+现有取值未动）。第五步**未做**——它是红线②（数据库迁移），需要单独审批。详见 §13。
+
+**第六步已完成之后仍然成立的一条**：知觉侧的"加一个新种类 = 0 处 Core 改动"这条度量
+现在有测试守着，但**还没有任何宿主种类真的迁到那条通道上**（见 §13.3 第 4 条）。
 
 **顺序建议**：第一到第四步必做（完全不碰数据），第五步单独一批、可无限期推迟；
 `CHECK` 约束的过渡策略见 §10。
@@ -816,6 +833,38 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   `speak` → wire 测试与 planner 序列化测试同时变红；③ `capability_for` 把工具接成
   `Speak` → 配对测试变红；④ `permits` 的工具分支改用 `allow_speak` → 配对测试变红。
 
+**第六步：知觉侧收口（只加声明通道）**
+
+- 新增 `HostDeclaredEvent { kind, attention, summary }` 与 `WorldEventKind::HostDeclared`。
+  `kind` 是宿主自己的键（有界、非空、不含 NUL），`summary` 是宿主自己写的摘要（有界），
+  Core 一个都不解析；**注意力档由宿主声明**——只有它知道"构建失败"该马上处理还是记一笔
+  就够（§1.3 的歧义已澄清，见该节）。
+- `AttentionSystem::evaluate` 现在是**无兜底 match**：新增一个 Core 认识的事件种类会编译
+  失败，逼人当场判档。原来那条 `_ if priority == High` 兜底按类拆成了显式分支
+  （`MessageSent` / `MessageCollisionDetected` / `GoalUpdated` / `ActionSucceeded` /
+  `ActionFailed` / `ActionRejected` / `HostStarted` / `HostStopping`），行为逐条钉住不变。
+  `EventPriority::Critical` 仍然是硬判据：它把任何声明覆盖成必办。
+- **零迁移**：`EventType` 只**新增** `HostDeclared`（线上取值 `host_declared`），19 个既有
+  取值一个没动，测试 `existing_event_type_wire_names_are_unchanged` 逐条钉住——这一列的
+  历史行可以长期存活（`expires_at` 可为 NULL），所以"顺手改个名"必须在这里变红。
+- `EventType` 仍是 `Copy`：具体是哪一种由载荷携带，`EventType::HostDeclared` 只说"这一类"。
+  这带来一个真实的粗糙处：期望模式光比 `EventType` 会把"构建失败"和"传感器触发"当成同一
+  种，于是"我在等构建结果"会被任意一条宿主事件兑现。所以补了
+  `ExpectedEventPattern::HostEvent { kind }` 与 `PlanExpectation::ExpectHostEvent`——
+  **§8 的度量不是"能收到事件"，而是整条流水线都不必认识那个 kind。**
+- **§8 的度量有测试**：`a_new_perception_kind_costs_core_nothing` 用两个 Core 从没听过的
+  种类（`build.failed` / `sensor.tripped`）验证四档各自生效、要不要花一轮只看声明。基线是
+  `CallEnded` 那次的 6–8 处（`WorldEventKind` + `EventType` + 映射 + 注意力档 + 默认决心 +
+  路由 + 提示词 + 落盘取值），这里一处都没有。
+- **变异验证（6 处）**：① 宿主分支改用固定档位 → 度量测试变红；② `event_type()` 映射错 →
+  度量测试变红；③ 期望模式忽略 kind → 精确匹配测试变红；④ 去掉种类名的非空/NUL 校验 →
+  有界性测试变红；⑤ 给一个既有 `EventType` 加 `rename`（模拟"顺手改名"）→ wire 测试变红；
+  ⑥ **删掉 `HostDeclared` 分支** → 编译失败 `non-exhaustive patterns`（这是 §1.2.1 第一半
+  在知觉轴上生效的直接证据）。
+- **还没有宿主种类迁到这条通道上**：今天宿主的每一种事件（`ReminderDue`、`IdleTick`、
+  `HostStarted`、`ActionFailed`…）语义都是 Core 认识的，迁过去只会改线上取值（第五步的
+  红线）。这条通道是为**下一个**知觉种类准备的——那是 §8 度量的意义所在。
+
 ### 13.3 红旗、跳过项与遗留
 
 **明确没做（红旗，未请示）**
@@ -850,25 +899,21 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 1. **第五步**：连线上取值一起改名。今天的遗留物是 `DecisionActionKind` 的四个取值
    （`CreateOpenLoop` / `ResolveOpenLoop` / `StartGoal` / `CancelGoal`）——它们已经不被
    产出，但仍在 `yunxi_decision_records.record` 与 `yunxi_executive_snapshots.snapshot`
-   里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是本步之后唯一"名不副实"
+   里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是收口之后唯一"名不副实"
    的 Core 类型。
-2. **第六步（知觉侧）**：本次**没有动**。§1.3 说的那个问题原样存在——`EventType` 仍是
-   封闭枚举，加一个新事件种类仍要改 6–8 处，而它的取值已经落盘
-   （`yunxi_expectations.expected_event`，`expires_at` 可为 NULL）。**不要把输出侧的
-   完成当成收口完成。**
-3. **架构文档未逐章重写**：`docs/yunxi-core-architecture.md` 只在顶部加了一段"收口
-   状态"横幅，并就地改了 §29 / §30 / §31（那三节是逐字的代码清单，不改就是错的）。
-   §12 清单里的其余章节（§24–§26、§28、§32、§41–§43、§47–§52、§67、§69、§71、
-   §79–§80、§94、§100、§104、§133、§137）仍是收口前的措辞。
-4. **§6.4 的症状还在**：`ActionPortOutcome` 仍然把表达与作为的失败形状放在一个出口
-   类型里（§10 第 10 条）。本次没动它。
-5. **`StateUpdateProposal` 的校验分支仍有 `_ => {}`**：新增一个状态更新变体时，"落盘"
-   那一侧是无兜底 match（会编译失败），"校验"那一侧不会。§1.2.1 要的两半在动作轴上是
-   齐的，在状态轴上还差一半。
-6. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
+2. **§6.4 的症状还在（本步之后唯一刻意不做的结构项）**：`ActionPortOutcome` 仍把表达与
+   作为的失败形状放在一个出口类型里（§10 第 10 条）。不做的理由写在这里：拆开只能**命名**
+   两个契约，不能让形状错配变得不可表达（`execute(&ProposedAction)` 是同一个方法，宿主
+   照样能对 `Speak` 返回 `ToolCompleted`），所以收益是可读性而不是行为；而它要动 12 个
+   文件、177 处，并且横跨 §6.6 点名不要碰的投递记账边界。**这是一次有意识的取舍，不是
+   漏项**；真要做，应当连同"出口形状必须匹配动作类别"的校验一起做（那才是真机制）。
+3. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
    `ReachOutDeliveryOutcome`、`PlannedPrivateReachOut`、`send_reach_out`、
-   `compatibility_reach_out_key`。它们指的是"主动接触这个流程"，不是 Core 的动作抽象
-   （那个已经没有 `ReachOut` 了）；要彻底统一是一次纯改名，本次没做。
+   `compatibility_reach_out_key`。**决定保留**：它们命名的是"主动接触"这个流程（决定、
+   投递结果、投递函数），不是 Core 的动作抽象——那个已经没有 `ReachOut` 了。一个描述领域
+   概念的名字不需要跟着类型改名；要统一是一次纯改名，没有语义收益。
+4. **宿主还没有任何知觉种类迁到声明通道上**：见 §13.2 第六步最后一条。通道是给下一个
+   种类用的；今天所有宿主事件的语义 Core 都认识，迁过去等于改线上取值（第五步）。
 
 ### 13.4 §10 开放问题的落点
 
@@ -878,15 +923,16 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 | 2 | `message.recall` 归哪 | **作为**（按 §1.2：Core 只需授权与路由，不需要理解内容语义）。今天它是宿主工具，本次未改 |
 | 3 | `group.message.send` / `private.message.send` 是否并进 `Speak` | **不并**。见 §13.2 第二步 |
 | 4 | `CHECK` 约束怎么过渡 | **不需要过渡**：第四步保留旧取值，零迁移 |
-| 5 | `EventType` 改名怎么办 | 本次不动（第六步）。落盘兼容策略仍未决 |
+| 5 | `EventType` 改名怎么办 | **既有 19 个取值不动**，知觉侧改为只**新增** `HostDeclared`（线上取值 `host_declared`）。改名仍是第五步 |
 | 6 | 沉默的载体 | **两个都留、各给名字**：`ActionClass::Silence`（动作侧）与 `DecisionDisposition::Silent`（计划侧）。合并会逼计划层构造假动作 |
 | 7 | `ReachOut` 这个概念名是否保留 | **Core 抽象里不保留**：`ReachOutIntent` / `ReachOutAction` / `ReachOutMedium` 已删。宿主侧"主动接触"的词汇保留（见 13.3 第 6 条） |
-| 8 | 知觉侧要不要一起做 | **本次不做**（第六步），见 13.3 第 2 条 |
+| 8 | 知觉侧要不要一起做 | **做了**（第六步）：只加宿主声明通道，现有取值一个没动。见 §13.2 |
 | 9 | 表达的目标集封闭还是有限开放 | **封闭**：`SpeakTarget::{Conversation, Person}`，只含 Core 真正会推理的东西；其余落点走"作为"（§6.3 的倾向） |
-| 10 | 两套失败语义要不要拆开出口类型 | 本次**不动**（`ActionPortOutcome` 仍混着两种形状），见 13.3 第 4 条 |
+| 10 | 两套失败语义要不要拆开出口类型 | **本次不做**（`ActionPortOutcome` 仍混着两种形状）。理由与"真要做该怎么做"见 13.3 第 2 条 |
 | 11 | 历史落盘取值怎么办 | **保留线上取值、只改类型名**（第四步已按此实现，附 `the_capability_wire_names_are_unchanged`） |
 | 12 | Core 缺的那半强制机制什么时候补 | **第一步就补了**，见 §13.1 第 2 条 |
 | 13 | 五个还是六个 | **五个**（路 A），见 §13.1 第 1 条 |
+| — | **知觉的注意力档归谁定**（§1.3 的歧义） | **宿主声明它落在哪一档，Core 拥有四档的语义与后果**——与输出侧 `effect` 由宿主声明对称。见 §1.3 的注记与 §13.2 第六步 |
 
 ### 13.4 §10 开放问题的落点
 
