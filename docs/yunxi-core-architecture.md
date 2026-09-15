@@ -20,11 +20,13 @@ Desktop、Mobile、Web、Server 产品 Host、协议层和 UI 均是未来方向
 > **表达（`Speak`）** 与 **作为（`Act`）** 两个，能力枚举是 `{ Speak, Act }`，承诺
 > （未结之事 / 目标 / 提醒）走状态更新通道而不是动作通道。
 >
-> **本页正文里与动作、能力、决心相关的枚举与命名尚未逐章重写。** 以代码与台账为准；
-> 受影响的章节是（台账 §12 的清单）：§24–§26、§28–§32、§41–§43、§47–§52、§67、
-> §69、§71、§79–§80、§94、§100、§104、§133、§137。下线取值（`send_message` /
-> `reach_out` / `use_tool`）**没有变**，所以本页里出现的这些字符串仍然是对的；变的
-> 是它们在 Core 类型里的位置与名字。
+> **相关章节已就地核对/更新**：§24–§26、§41–§43（知觉侧的宿主声明通道）、§104、§137 及其
+> 子节；台账 §12 清单里的 §28、§32、§47–§52、§67、§69、§71、§79–§80、§94、§100、§133
+> 核对后仍然准确，未改。
+>
+> 知觉侧已开**宿主声明通道**：`WorldEventKind::HostDeclared` 由宿主声明种类的名字与注意力档，
+> Core 不必认识每一种 kind（见 §26、§42）。现有 `EventType` 取值未改，台账 §7 的**第五步
+> （连线上取值一起改名）仍未做**；下线取值（`send_message` / `reach_out` / `use_tool`）**没有变**。
 
 ---
 
@@ -192,7 +194,7 @@ Platform Adapter
 QQ：
 
 ```text
-SendMessage
+Speak
 ↓
 OneBot
 ```
@@ -200,7 +202,7 @@ OneBot
 App：
 
 ```text
-SendMessage
+Speak
 ↓
 GUI message bubble
 ```
@@ -208,7 +210,7 @@ GUI message bubble
 Mobile：
 
 ```text
-ReachOut
+Speak
 ↓
 Push Notification
 ```
@@ -888,6 +890,9 @@ pub enum WorldEventKind {
         ActionFailedEvent
     ),
 
+    /// 宿主声明的种类（台账 §1.3）。Core 不认识它，只按声明的属性对待它。
+    HostDeclared(HostDeclaredEvent),
+
     IdleTick,
 
     MaintenanceTick,
@@ -909,6 +914,19 @@ NotificationOpened
 ```
 
 无需改架构。
+
+> **已收口（知觉侧，台账 §1.3）**：上面的"未来"已经由 `HostDeclared(HostDeclaredEvent)`
+> 兑现。宿主声明三样东西：种类的名字（稳定、小写、点分的键，如 `build.failed`）、一句话
+> 摘要、以及这个种类该占的**注意力档**（`AttentionDisposition` 四档之一）。Core 不认识
+> `kind`，只按声明的档位处理（`AttentionSystem::evaluate` 的 `HostDeclared` 分支；
+> `EventPriority::Critical` 仍覆盖为必办）。于是"未来：VoiceReceived / GameStateChanged …"
+> 这些**加一种 = 一条宿主声明 + 一个事件，Core 改动 0 处**（对照 `CallEnded` 的 6–8 处）。
+>
+> `EventType::HostDeclared` 只说"这一类"（线上取值 `host_declared`，是**新**取值而不是改名；
+> `EventType` 保持 `Copy`，已有取值一个没动）；
+> 要精确等待某一种用 `PlanExpectation::ExpectHostEvent { kind, within_secs }` /
+> `ExpectedEventPattern::HostEvent { kind }`（否则"我在等构建结果"会被任意一条宿主事件
+> 兑现）。载荷有界：`kind` ≤ 128 字节且非空、不含 NUL，`summary` ≤ 2048 字节 / 1024 字符。
 
 ---
 
@@ -1086,7 +1104,7 @@ Desktop
 # 33. 当前只有 QQ 时
 
 ```text
-ReachOut(PersonId)
+Speak(PersonId)
        ↓
 resolve QQ identity
        ↓
@@ -1100,7 +1118,7 @@ send
 # 34. 未来只有 App 时
 
 ```text
-ReachOut(PersonId)
+Speak(PersonId)
        ↓
 Yunxi App
        ↓
@@ -1307,6 +1325,12 @@ pub enum AttentionDisposition {
 }
 ```
 
+> **已收口（知觉侧，台账 §1.3）**：四档不变，但"是哪一档"不再只由 Core 算出来——宿主声明
+> 的种类在载荷里自带其中一档（`HostDeclaredEvent::attention`），Core 拥有的是这四档的语义
+> 与后果（哪一档会花一轮规划）。`AttentionSystem::evaluate` 现在**不留 `_` 兜底**：新增一个
+> Core 认识的种类会编译失败，逼人当场判档（与表达/作为的分类点同一套机制，台账 §1.2.1）。
+> §41 的"高频感知 / 低频思考"与 §43 的档位规则照旧。
+
 ---
 
 # 43. MustHandle
@@ -1321,6 +1345,9 @@ pub enum AttentionDisposition {
 - 用户明确请求的操作；
 - Goal completion；
 - 必须交付的任务结果。
+
+> **宿主声明的种类不在此列**：它按载荷里声明的档位处理——声明成 `MustHandle` 才始终必办，
+> 声明成其它三档就按那一档（台账 §1.3）。
 
 ---
 
@@ -1850,7 +1877,7 @@ Core：
 
 ```text
 Intent:
-ReachOut(Person abc)
+Speak(Person abc)
 ```
 
 Host：
@@ -1892,7 +1919,7 @@ Push notification
 Core 可以表达：
 
 ```text
-SendMessage(
+Speak(
     Conversation xyz
 )
 ```
@@ -2015,7 +2042,7 @@ Attention
 ↓
 Planner
 ↓
-ReachOut(PersonId)
+Speak(PersonId)
 ↓
 DeliveryResolver
 ↓
@@ -2596,6 +2623,12 @@ SendNotification
 PlayAnimation
 OpenPanel
 ```
+
+> **已按新轴收口（2026-09-16）**：`Speak` 是**唯一的表达动作**，落点（本会话 / 某人）与
+> 媒介（消息 / 通话）是它的数据。`ShowExpression` / `PlayAnimation` / `OpenPanel` /
+> `SendNotification` 这些**不是新的 Core 动作**——它们没有 `ConversationId`，也没有
+> `PersonId`，按判据归"作为"：由宿主声明成工具即可（台账 §1、§6.3，见本文 §30）。这正是
+> "加一个新的对外能力 = Core 改动 0 处"的含义。
 
 但现在不要写死。
 
@@ -3178,7 +3211,7 @@ PersonId / ConversationId
 ```text
 ProactiveMotive
 ↓
-ReachOut(PersonId)
+Speak(PersonId)
 ```
 
 然后 Kovi Adapter：
@@ -3343,7 +3376,7 @@ OpenLoop:
 明天：
 
 ```text
-ReachOut(Person A)
+Speak(Person A)
 ```
 
 Kovi：
@@ -3628,7 +3661,9 @@ cargo test --workspace
 - RabbitMQ；
 - pgvector 强制迁移；
 - Tauri 产品开发；
-- Mobile App 产品开发。
+- Mobile App 产品开发；
+- 为新的落点、媒介或承诺新开 Core 动作变体或能力变体——表达与作为各只有一个
+  （`Speak` / `Act`）：新落点/新媒介是数据，承诺走状态更新通道（台账 §1、§13）。
 
 上述项目均是未来方向，不是当前 Phase 0～12 的缺陷或完成阻塞项。App 事件/Action 名称和
 架构图只表达可扩展性，不构成实现承诺。当前阶段也不以高级能力演示替代生产 Memory、真实
@@ -3647,6 +3682,13 @@ Effector / Adapter
 ---
 
 # 137.1 当前实现状态（2026-08-30）
+
+> **已收口（2026-09-16）**：下表记的是收口前的动作名，读时按收口后的形态换算——
+> `SendMessage` / `ReachOut` → 一个表达动作 `Speak`（目标 × 媒介是数据）；`UseTool` 仍是
+> 作为动作；**Goal / OpenLoop 的管理类 Action 已删除**（承诺改由 `StateUpdateProposal`
+> 承载，Core 在状态更新阶段写 store）；能力枚举是 `{ Speak, Act }`。第 3 / 5 / 6 行，以及
+> §137.3、§137.5 里的同名动作，都按此读。下线取值 `send_message` / `reach_out` /
+> `use_tool` 没有变。详见台账 §13。
 
 本节记录仓库当前实现，不改变前文的长期目标。状态中的“部分完成”表示领域类型或
 基础设施已经存在，但部分专用行为仍由 Kovi/QQ Host 承担，不能据此视为迁移完成。
@@ -3714,9 +3756,11 @@ plan；这是 Host adapter，不是 Core 对旧模型模块的依赖。当前 Co
 
 生产调度必须遵守以下规则：
 
-- `Person` owner 生成 person-scoped `ProspectiveMemoryDue`，模型生成 `ReachOut(PersonId)`；
+- `Person` owner 生成 person-scoped `ProspectiveMemoryDue`，模型生成目标为 `Person` 的
+  `Speak`（主动接触：`is_turn_output = false`，必须带 `motive`）；
 - `Conversation` owner 生成 conversation-scoped `ProspectiveMemoryDue`，模型生成同一
-  `ConversationId` 的非引用 `SendMessage`（`reply_to = None`）；
+  `ConversationId` 的 `Speak`（`reply_to = None`；它仍是本会话的产出，收口前记
+  `send_message`，所以 `is_turn_output = true`）；
 - Conversation 的 QQ 路由优先使用持久化唯一映射。只有持久层暂时不可用时，才允许
   回退到有界进程内缓存；权威查询无映射或映射歧义时不得使用旧缓存；
 - `Global` owner 在当前 host 没有安全投递路由，因此不向 runtime 提交到期事件。
@@ -3760,8 +3804,9 @@ plan；这是 Host adapter，不是 Core 对旧模型模块的依赖。当前 Co
 - Group 删除由 Core FIFO/WorkingState、Host cache + legacy handler gate、PostgreSQL owner-lock
   transaction 三层共同阻断。`scope_epoch` 确保旧发送完成不能恢复被删除状态；barrier cleanup
   失败时继续 blocked。
-- ConversationCoordinator 或 route cache 均不是持久投递证据。Core `SendMessage`/`ReachOut`
-  必须先完成内存 precommit，再写 delivery ledger 的 `Committed`，最后才调用 OneBot；
+- ConversationCoordinator 或 route cache 均不是持久投递证据。Core 的表达动作（`Speak`；
+  投递账本里的 `action_kind` 仍是 `send_message` / `reach_out`）必须先完成内存 precommit，
+  再写 delivery ledger 的 `Committed`，最后才调用 OneBot；
   `Unknown` 和既有 `Committed` 都是跨重启 replay barrier。
 - 普通事件 action 使用 `event:{EventId}:intent:{index}`，到期 action 使用稳定 open-loop key。
   `UseTool` 还必须以 exact key + scope/name/input 指纹一次性领取原 `ReplyTicket`；副作用 builtin
