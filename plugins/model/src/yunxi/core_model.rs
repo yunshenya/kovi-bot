@@ -5217,10 +5217,18 @@ fn core_tool_allowance(
     if sticker_only_turn {
         return ToolAllowance::ReadOnly;
     }
-    match input.effect_ceiling {
-        yunxi_core::EffectScope::ReadOnly => ToolAllowance::ReadOnly,
-        yunxi_core::EffectScope::UserScoped => ToolAllowance::UserScoped,
-        yunxi_core::EffectScope::Outbound => ToolAllowance::Full,
+    // Core 的 ceiling 现在是两个轴（有没有副作用 × 波及多远），宿主的档位只有
+    // 三档，所以要在这里做一次**无兜底**的映射：新加一个 `Reach` 时编译器会
+    // 拦住，逼着人当场判"这一档在她那儿对应哪个工具集"。
+    //
+    // `Access::Read` 单独一档：ceiling 不允许任何写的时候，她只剩只读工具。
+    match (input.effect_ceiling.access, input.effect_ceiling.reach) {
+        (yunxi_core::Access::Read, _) => ToolAllowance::ReadOnly,
+        (yunxi_core::Access::Write, yunxi_core::Reach::Own) => ToolAllowance::UserScoped,
+        (
+            yunxi_core::Access::Write,
+            yunxi_core::Reach::ThisConversation | yunxi_core::Reach::Elsewhere,
+        ) => ToolAllowance::Full,
     }
 }
 
@@ -10129,7 +10137,7 @@ mod tests {
         let with_call = tick(vec![
             ActionDescriptor::new(ActionCapability::UseTool),
             ActionDescriptor::new(ActionCapability::SendMessage),
-            ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::Outbound, false),
+            ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::outward(), false),
         ]);
         assert!(likely_requires_controlled_tool(&with_call, true));
         assert!(autonomous_call_only(&with_call));
@@ -10145,7 +10153,7 @@ mod tests {
         // 普通消息回合不受这条影响：那一路由正文判据决定。
         let message = message_input(PersonId::new(), true).with_capabilities(vec![
             ActionDescriptor::new(ActionCapability::UseTool),
-            ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::Outbound, false),
+            ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::outward(), false),
         ]);
         assert!(
             !autonomous_call_only(&message),
@@ -12954,15 +12962,15 @@ mod tests {
             .with_effect_ceiling(ceiling)
         };
         assert_eq!(
-            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::Outbound), false),
+            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::outward()), false),
             ToolAllowance::Full
         );
         assert_eq!(
-            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::UserScoped), false),
+            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::own_state()), false),
             ToolAllowance::UserScoped
         );
         assert_eq!(
-            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::ReadOnly), false),
+            core_tool_allowance(&with_ceiling(yunxi_core::EffectScope::read()), false),
             ToolAllowance::ReadOnly
         );
     }

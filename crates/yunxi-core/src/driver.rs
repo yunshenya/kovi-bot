@@ -826,9 +826,9 @@ mod tests {
     fn arbiter() -> ActionArbiter {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.extend([
-            crate::ActionDescriptor::tool("step.one", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("step.two", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("web.search", crate::EffectScope::Outbound, false),
+            crate::ActionDescriptor::tool("step.one", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("step.two", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("web.search", crate::EffectScope::outward(), false),
         ]);
         ActionArbiter::new(ActionArbiterConfig {
             capabilities,

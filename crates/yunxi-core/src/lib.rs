@@ -31,18 +31,18 @@ pub mod world_model;
 pub use world_model::*;
 
 pub use action::{
-    ActionId, ActionMetadata, ActionScope, ActionValidationError, CancelGoalAction,
+    ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError, CancelGoalAction,
     CreateOpenLoopAction, MAX_ACTION_IDEMPOTENCY_KEY_BYTES, MAX_ACTION_IDEMPOTENCY_KEY_CHARS,
     MAX_TOOL_INPUT_BYTES, MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS,
     ProposedAction, ReachOutAction, ResolveOpenLoopAction, SendMessageAction, StartGoalAction,
     ToolAction, event_action_idempotency_key,
 };
 pub use arbiter::{
-    ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
+    Access, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
     ActionPortError, ActionPortFuture, ActionPortOutcome, ActionPortReleaseFuture, ActionReceipt,
     ActionRejection, ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities,
     MAX_RATE_LIMIT_WINDOW_ENTRIES, MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, RateLimit,
-    StaleReason,
+    Reach, StaleReason,
 };
 pub use attention::{AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem};
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};

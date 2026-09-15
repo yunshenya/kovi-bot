@@ -635,7 +635,7 @@ fn cli_drives_a_tool_follow_up_through_the_core_cycle() {
     let host = CliHost::new(ToolThenReplyModel, environment, ConversationId::new())
         // Core refuses an undeclared tool, so the host has to say what it
         // exposes and how far that reaches.
-        .with_tool("cli.lookup", yunxi_core::EffectScope::ReadOnly, false);
+        .with_tool("cli.lookup", yunxi_core::EffectScope::read(), false);
 
     let response = host.process_line("今天天气怎么样").expect("response");
     assert_eq!(

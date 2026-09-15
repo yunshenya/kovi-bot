@@ -1069,7 +1069,7 @@ impl CognitiveRuntime {
         // person's state, but it must not act outward on the strength of text
         // it did not write.
         if self.foreign_text_roots.contains(&root) {
-            return crate::EffectScope::UserScoped;
+            return crate::EffectScope::own_state();
         }
         // A step that just failed is a weaker but real reason: one failure is
         // not a pattern, but the next step should not be an outward one. A
@@ -1080,9 +1080,9 @@ impl CognitiveRuntime {
             .get(&root)
             .is_some_and(|memory| memory.latest_attempt_failed())
         {
-            return crate::EffectScope::UserScoped;
+            return crate::EffectScope::own_state();
         }
-        crate::EffectScope::Outbound
+        crate::EffectScope::outward()
     }
 
     /// Registers what a plan says should happen after this turn.
@@ -1817,15 +1817,18 @@ impl CognitiveRuntime {
             // this conversation may still read and may still change its own
             // person's state, but must not speak in her name. The arbiter has
             // already refused anything the host never declared.
-            if let crate::ProposedAction::UseTool(tool) = &proposed
-                && let Some(effect) = arbiter.config().capabilities.effect_of(&tool.tool_name)
-                && effect > round_effect_ceiling
+            //
+            // It applies to **acts** only. Expression (and Core's own state)
+            // is exempt by name — see `ActionClass` — so the reply that answers
+            // the person talking to her is never the thing the ceiling kills.
+            if let crate::action::ActionClass::Act { tool_name } = proposed.classify()
+                && let Some(effect) = arbiter.config().capabilities.effect_of(tool_name)
+                && !effect.within(round_effect_ceiling)
             {
                 let result = ActionResult::Rejected(crate::ActionRejection::Unauthorized {
                     action_id: proposed.action_id(),
                     reason: format!(
-                        "tool `{}` reaches {effect:?}, beyond this task's ceiling",
-                        tool.tool_name
+                        "tool `{tool_name}` reaches {effect:?}, beyond this task's ceiling"
                     ),
                 });
                 port.release_unexecuted(&proposed).await;
@@ -3013,9 +3016,11 @@ fn scope_matches_action_scope(event_scope: EventScope, action_scope: crate::Acti
 /// 线索（提醒、约定）在**什么都没发出去**的时候就被结掉，而随后的 follow-up 回合
 /// 一旦失败就再也没有重试的由头（2026-09-15 评审）。
 fn action_delivers_to_target(action: &crate::ProposedAction) -> bool {
+    // 「送到人面前」就是 §1.2 的表达：她把自己的话给出去。问分类点，而不是
+    // 再抄一遍变体清单，否则将来新增一个表达变体会在这里被漏掉。
     matches!(
-        action,
-        crate::ProposedAction::SendMessage(_) | crate::ProposedAction::ReachOut(_)
+        action.classify(),
+        crate::action::ActionClass::Expression { .. }
     )
 }
 
@@ -4108,7 +4113,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4159,7 +4164,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4468,7 +4473,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4600,7 +4605,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4609,7 +4614,7 @@ mod tests {
         let event = direct_message(conversation_id, PersonId::new());
         assert_eq!(
             runtime.effect_ceiling_for(event.trace().root_event_id()),
-            crate::EffectScope::Outbound,
+            crate::EffectScope::outward(),
             "nothing has gone wrong yet"
         );
         // A step fails, and the rounds after it are judged more carefully.
@@ -4619,7 +4624,7 @@ mod tests {
             .expect("the round runs");
         assert_eq!(
             runtime.effect_ceiling_for(event.trace().root_event_id()),
-            crate::EffectScope::UserScoped,
+            crate::EffectScope::own_state(),
             "a failed step narrows the task for the rounds that follow"
         );
     }
@@ -4650,7 +4655,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4793,7 +4798,7 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(crate::ActionDescriptor::tool(
             "web.search",
-            crate::EffectScope::ReadOnly,
+            crate::EffectScope::read(),
             false,
         ));
         let arbiter =
@@ -4907,8 +4912,8 @@ mod tests {
         .expect("valid runtime");
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.extend([
-            crate::ActionDescriptor::tool("web.fetch", crate::EffectScope::ReadOnly, true),
-            crate::ActionDescriptor::tool("group.send", crate::EffectScope::Outbound, false),
+            crate::ActionDescriptor::tool("web.fetch", crate::EffectScope::read(), true),
+            crate::ActionDescriptor::tool("group.send", crate::EffectScope::outward(), false),
         ]);
         let arbiter =
             ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
@@ -4984,6 +4989,149 @@ mod tests {
     /// Completes tools so the first turn produces a follow-up.
     struct ToolAndMessagePort;
 
+    /// §6.1 的另一半：同一个"读过外人文字"的任务，**下一轮仍然必须能回答**
+    /// 正在跟她说话的人。
+    ///
+    /// 这条以前隐式成立（档位恰好只检查 `UseTool`）。现在它靠分类点给表达的
+    /// 那条**有名字的**豁免，所以这条测试端到端跑一遍，而且把两件事放进**同一
+    /// 轮**：她先回一句话，再试图对外写一次。回复必须送达，对外写必须被档位
+    /// 挡下——两件事同时成立，才证明"豁免是给表达的"，而不是"档位根本没生效"。
+    #[tokio::test]
+    async fn a_task_that_read_foreign_text_may_still_reply() {
+        let conversation_id = ConversationId::new();
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(ReadThenReplyModel { conversation_id }),
+        )
+        .expect("valid runtime");
+        let mut capabilities = EnvironmentCapabilities::all();
+        capabilities.actions.extend([
+            crate::ActionDescriptor::tool("web.fetch", crate::EffectScope::read(), true),
+            crate::ActionDescriptor::tool("group.send", crate::EffectScope::outward(), false),
+        ]);
+        let arbiter =
+            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+
+        let first = runtime
+            .process_event_with_planner_and_actions(
+                direct_message(conversation_id, PersonId::new()),
+                &arbiter,
+                &ToolAndReplyPort,
+            )
+            .await
+            .expect("first turn runs");
+        assert!(
+            matches!(
+                &first,
+                PlannedProcessingOutcome::Planned { actions, .. }
+                    if matches!(
+                        actions.as_slice(),
+                        [ActionResult::Executed {
+                            outcome: ActionPortOutcome::ToolCompleted { .. },
+                            ..
+                        }]
+                    )
+            ),
+            "the read must go through: {first:?}"
+        );
+
+        // 读过外人文字的下一轮：一句回复 + 一次对外写。
+        let second = runtime
+            .process_next_with_planner_and_actions(&arbiter, &ToolAndReplyPort)
+            .await
+            .expect("follow-up turn exists")
+            .expect("follow-up turn plans");
+        let PlannedProcessingOutcome::Planned { actions, .. } = second else {
+            panic!("the follow-up turn must plan");
+        };
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [
+                    ActionResult::Executed {
+                        outcome: ActionPortOutcome::Delivered { .. },
+                        ..
+                    },
+                    ActionResult::Rejected(ActionRejection::Unauthorized { reason, .. }),
+                ] if reason.contains("beyond this task's ceiling")
+            ),
+            "回复必须发得出去，同一轮的对外写必须被档位挡住: {actions:?}"
+        );
+    }
+
+    /// Reads an outside source, then — on the follow-up turn it earns — answers
+    /// the person talking to her **and** tries one outward write.
+    struct ReadThenReplyModel {
+        conversation_id: ConversationId,
+    }
+
+    impl ModelBackend for ReadThenReplyModel {
+        fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async move {
+                let follow_up = matches!(
+                    input.event.kind(),
+                    WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up
+                );
+                let intents = if follow_up {
+                    vec![
+                        crate::CognitiveIntent::SendMessage {
+                            conversation_id: self.conversation_id,
+                            content: crate::MessageContent::text("我在"),
+                            reply_to: None,
+                        },
+                        crate::CognitiveIntent::UseTool {
+                            tool_name: "group.send".to_owned(),
+                            input: "{}".to_owned(),
+                            scope: crate::ActionScope::Conversation(self.conversation_id),
+                            notification_policy: crate::ToolNotificationPolicy::Final,
+                        },
+                    ]
+                } else {
+                    vec![crate::CognitiveIntent::UseTool {
+                        tool_name: "web.fetch".to_owned(),
+                        input: "{}".to_owned(),
+                        scope: crate::ActionScope::Conversation(self.conversation_id),
+                        notification_policy: crate::ToolNotificationPolicy::Final,
+                    }]
+                };
+                Ok(DecisionPlan {
+                    disposition: DecisionDisposition::Reply,
+                    intents,
+                    state_updates: Vec::new(),
+                    expectations: Vec::new(),
+
+                    goal: None,
+                })
+            })
+        }
+    }
+
+    /// Completes tools, and delivers messages the way a real host does.
+    struct ToolAndReplyPort;
+
+    impl ActionPort for ToolAndReplyPort {
+        fn execute<'a>(&'a self, action: &'a crate::ProposedAction) -> crate::ActionPortFuture<'a> {
+            Box::pin(async move {
+                match action {
+                    crate::ProposedAction::UseTool(tool) => {
+                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                            operation: tool.tool_name.clone(),
+                            output: "someone else wrote this".to_owned(),
+                        })
+                    }
+                    crate::ProposedAction::SendMessage(send) => {
+                        Ok(crate::ActionPortOutcome::Delivered {
+                            external_reference: None,
+                            message_id: Some(crate::MessageId::new()),
+                            conversation_id: Some(send.conversation_id),
+                        })
+                    }
+                    _ => Err(crate::ActionPortError::new("unsupported", false)),
+                }
+            })
+        }
+    }
+
     impl ActionPort for ToolAndMessagePort {
         fn execute<'a>(&'a self, action: &'a crate::ProposedAction) -> crate::ActionPortFuture<'a> {
             Box::pin(async move {
@@ -5008,13 +5156,13 @@ mod tests {
     fn all_capabilities() -> EnvironmentCapabilities {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.extend([
-            crate::ActionDescriptor::tool("web.search", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("calculator", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("weather.current", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("background.task", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("step.one", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("step.two", crate::EffectScope::Outbound, false),
-            crate::ActionDescriptor::tool("time.now", crate::EffectScope::Outbound, false),
+            crate::ActionDescriptor::tool("web.search", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("calculator", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("weather.current", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("background.task", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("step.one", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("step.two", crate::EffectScope::outward(), false),
+            crate::ActionDescriptor::tool("time.now", crate::EffectScope::outward(), false),
         ]);
         capabilities
     }

@@ -1309,7 +1309,7 @@ impl ToolRegistry {
     /// *called right now* is a turn-level decision Core makes, while what the
     /// host *can* do is a host fact that does not change per turn.
     ///
-    /// MCP tools are declared as [`EffectScope::Outbound`] unless the server was
+    /// MCP tools are declared as [`EffectScope::outward`] unless the server was
     /// configured read-only, matching the existing rule that a remote tool's
     /// effects cannot be audited.
     pub(crate) fn declared_effects(&self) -> Vec<(String, yunxi_core::EffectScope, bool)> {
@@ -1318,9 +1318,9 @@ impl ToolRegistry {
             .iter()
             .map(|definition| {
                 let effect = match definition.source.write_scope() {
-                    WriteScope::ReadOnly => EffectScope::ReadOnly,
-                    WriteScope::UserScoped => EffectScope::UserScoped,
-                    WriteScope::Outbound => EffectScope::Outbound,
+                    WriteScope::ReadOnly => EffectScope::read(),
+                    WriteScope::UserScoped => EffectScope::own_state(),
+                    WriteScope::Outbound => EffectScope::outward(),
                 };
                 // Whether the result can carry text somebody else wrote is a
                 // fact about the tool, and Core needs it to decide how far a

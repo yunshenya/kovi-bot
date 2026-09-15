@@ -960,6 +960,78 @@ impl ProposedAction {
             Self::Noop => ActionScope::Global,
         }
     }
+
+    /// The §1.2 classification point: what this action *is*, and which of its
+    /// properties Core owns.
+    ///
+    /// **This `match` deliberately has no `_` arm.** Adding an action variant
+    /// is a compile error here until somebody answers, on the spot, "is this
+    /// expression or an act? is it this turn's own output?". A catch-all looks
+    /// cheaper, but there is no safe place for it to land:
+    ///
+    /// - falling through to *expression* hands an unreviewed action the
+    ///   ceiling exemption of §6.1;
+    /// - falling through to *act* makes an action whose host never declared it
+    ///   fail closed — and can quietly kill the invariant that a reply always
+    ///   leaves;
+    /// - falling through to *commitment*/*silence* drops it out of the
+    ///   accounting altogether.
+    ///
+    /// A no-`_` match only guarantees somebody **made** a decision, not that the
+    /// decision is **right** — the criterion is the ledger §1.2. The half that
+    /// catches a wrong decision is
+    /// `arbiter::tests::action_classes_and_authorization_slots_are_decided_per_variant`,
+    /// which pins one line per variant.
+    #[must_use]
+    pub fn classify(&self) -> ActionClass<'_> {
+        match self {
+            Self::SendMessage(_) => ActionClass::Expression {
+                is_turn_output: true,
+            },
+            Self::ReachOut(_) => ActionClass::Expression {
+                is_turn_output: false,
+            },
+            Self::UseTool(action) => ActionClass::Act {
+                tool_name: &action.tool_name,
+            },
+            Self::CreateOpenLoop(_)
+            | Self::ResolveOpenLoop(_)
+            | Self::StartGoal(_)
+            | Self::CancelGoal(_) => ActionClass::Commitment,
+            Self::Noop => ActionClass::Silence,
+        }
+    }
+}
+
+/// The §1.2 verdict for one proposed action.
+///
+/// The ledger's five Core abstractions are perception / expression / act /
+/// commitment / silence; this is the output side of that table, and each
+/// category names who owns the payload's semantics — which is what decides how
+/// much Core can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionClass<'a> {
+    /// **Expression** (台账 §1). Core owns the payload — target, content,
+    /// whether it is this turn's output — so the effect ceiling does not apply
+    /// to it (§6.1).
+    Expression {
+        /// Whether this is *this* turn's own visible output.
+        ///
+        /// A reply is (`SendMessage`); a proactive reach-out is not
+        /// (`ReachOut`). Both are expression, and both are exempt from the
+        /// ceiling — the flag is what lets the two be told apart without
+        /// re-deriving it from the variant.
+        is_turn_output: bool,
+    },
+    /// **Act** (台账 §1). Core knows only a name plus one host declaration, so
+    /// the effect ceiling is judged from that declaration and an undeclared
+    /// name fails closed.
+    Act { tool_name: &'a str },
+    /// **Commitment** (台账 §1). Changes Core's own state: open loops, goals,
+    /// reminders.
+    Commitment,
+    /// **Silence** (台账 §1). No expression and no act.
+    Silence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -83,7 +83,7 @@ pub struct ActionDescriptor {
     /// How far this tool's effects reach.
     ///
     /// Declared by the host, because only the host knows what a call does.
-    /// Defaults to [`EffectScope::Outbound`] so an undeclared or unknown action
+    /// Defaults to [`EffectScope::outward`] so an undeclared or unknown action
     /// fails closed rather than being treated as harmless.
     #[serde(default)]
     pub effect: EffectScope,
@@ -102,28 +102,117 @@ const fn default_may_carry_foreign_text() -> bool {
     true
 }
 
-/// How far an action's effects reach.
+/// Whether an action changes anything.
 ///
-/// See [`EffectScope`] variants for what each tier admits.
-///
-/// This is the declaration Core needs to decide whether a call is allowed given
-/// what the current turn has been exposed to. It is deliberately about *reach*,
-/// not about how dangerous the call looks: a web search and a memory write are
-/// both "safe" and belong in different tiers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// The first of the two axes [`EffectScope`] used to squeeze into one total
+/// order. `Read` changes nothing at all — a query; `Write` has a side effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EffectScope {
-    /// No side effect at all: a query.
-    ReadOnly,
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// How far a write reaches.
+///
+/// The second axis. `Own` is the acting person's own state (a reminder, a
+/// private memory); `ThisConversation` is the conversation this turn belongs
+/// to; `Elsewhere` is another conversation or another person.
+///
+/// Only a write has a reach. A read reaches nothing — that is why
+/// [`EffectScope::within`] never refuses one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    Own,
+    ThisConversation,
+    Elsewhere,
+}
+
+/// What an action does to the world: whether it writes, and how far that write
+/// reaches.
+///
+/// "Has a side effect" and "reaches outside" are two independent questions, so
+/// this is a **partial** order, not a total one: `{Write, Own}` and
+/// `{Read, Elsewhere}` are not comparable. That is exactly why this type
+/// deliberately has no `Ord`/`PartialOrd`: the ceiling check used to read
+/// `effect > ceiling`, which only worked because one enum conflated the two
+/// axes — and the conflation is what made "is this outbound, or merely a side
+/// effect?" unanswerable. Compare with [`EffectScope::within`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectScope {
+    pub access: Access,
+    pub reach: Reach,
+}
+
+impl EffectScope {
+    /// A query: no side effect, no reach.
+    #[must_use]
+    pub const fn read() -> Self {
+        Self {
+            access: Access::Read,
+            reach: Reach::Own,
+        }
+    }
+
     /// Changes only the acting person's own state, reversibly and without
     /// becoming visible to anyone else: a reminder, a private memory.
-    UserScoped,
+    #[must_use]
+    pub const fn own_state() -> Self {
+        Self {
+            access: Access::Write,
+            reach: Reach::Own,
+        }
+    }
+
+    /// Changes state shared with the conversation this turn belongs to.
+    #[must_use]
+    pub const fn this_conversation() -> Self {
+        Self {
+            access: Access::Write,
+            reach: Reach::ThisConversation,
+        }
+    }
+
     /// Speaks as the agent, or changes state shared with others.
     ///
     /// The default, so a declaration that was forgotten cannot silently pass
     /// for harmless.
-    #[default]
-    Outbound,
+    #[must_use]
+    pub const fn outward() -> Self {
+        Self {
+            access: Access::Write,
+            reach: Reach::Elsewhere,
+        }
+    }
+
+    /// Whether this effect stays inside `ceiling`.
+    ///
+    /// **A read is always inside.** A read changes nothing, so no ceiling can
+    /// refuse it. That is load-bearing, not an optimisation: a turn that has
+    /// taken in a stranger's text must still be able to look things up, and a
+    /// query vanishing because of the ceiling would be a silent outage for
+    /// exactly the tasks that needed the lookup. It used to hold by accident
+    /// (the old `ReadOnly` tier happened to be the minimum of a total order);
+    /// now it is stated, and `reading_tools_are_never_refused_by_a_ceiling`
+    /// pins it.
+    ///
+    /// A write must fit the ceiling on both axes.
+    #[must_use]
+    pub fn within(self, ceiling: Self) -> bool {
+        if matches!(self.access, Access::Read) {
+            return true;
+        }
+        matches!(ceiling.access, Access::Write) && self.reach <= ceiling.reach
+    }
+}
+
+impl Default for EffectScope {
+    fn default() -> Self {
+        // Fail closed: a forgotten declaration must not look harmless.
+        Self::outward()
+    }
 }
 
 impl ActionDescriptor {
@@ -133,7 +222,7 @@ impl ActionDescriptor {
             capability,
             allowed_scopes: None,
             tool: None,
-            effect: EffectScope::Outbound,
+            effect: EffectScope::outward(),
             may_carry_foreign_text: false,
         }
     }
@@ -147,7 +236,7 @@ impl ActionDescriptor {
             capability,
             allowed_scopes: Some(scopes.into_iter().collect()),
             tool: None,
-            effect: EffectScope::Outbound,
+            effect: EffectScope::outward(),
             may_carry_foreign_text: false,
         }
     }
@@ -558,7 +647,7 @@ impl Default for ActionArbiterConfig {
             // Hosts must explicitly publish the operations they support. A
             // missing capability declaration must fail closed.
             capabilities: EnvironmentCapabilities::empty(),
-            effect_ceiling: EffectScope::Outbound,
+            effect_ceiling: EffectScope::outward(),
             authorization: AuthorizationPolicy::allow_all(),
             cooldown: Duration::ZERO,
             daily_limit: None,
@@ -1019,24 +1108,33 @@ impl ActionArbiter {
                 capability,
             });
         }
+        // The turn ceiling applies to **acts** — the actions whose effect the
+        // host declares — and to nothing else. That exemption is now a name
+        // (`ActionClass::Expression` / `::Commitment` / `::Silence`) rather than
+        // the accident it used to be, when the check happened to be written as
+        // `if let ProposedAction::UseTool(..)`. See the ledger §1.2 and §6.1:
+        // expression is Core's own typed payload, and a turn that read a
+        // stranger's text must still be able to answer the person talking to
+        // her. Widening the ceiling to cover expression would take that away.
+        //
         // A `UseTool` capability only says that this host exposes tools; the
         // intent names a specific tool, and Core cannot judge a call it has no
         // declaration for. An undeclared tool therefore fails closed, which
         // also means a hallucinated or injected tool name cannot reach the
         // environment on the strength of the capability alone.
-        if let crate::ProposedAction::UseTool(tool) = action {
-            let Some(effect) = self.config.capabilities.effect_of(&tool.tool_name) else {
+        if let crate::action::ActionClass::Act { tool_name } = action.classify() {
+            let Some(effect) = self.config.capabilities.effect_of(tool_name) else {
                 return Err(ActionRejection::Unauthorized {
                     action_id: action.action_id(),
-                    reason: format!("tool `{}` is not declared by this host", tool.tool_name),
+                    reason: format!("tool `{tool_name}` is not declared by this host"),
                 });
             };
-            if effect > self.config.effect_ceiling {
+            if !effect.within(self.config.effect_ceiling) {
                 return Err(ActionRejection::Unauthorized {
                     action_id: action.action_id(),
                     reason: format!(
-                        "tool `{}` reaches {:?}, beyond this turn's {:?} ceiling",
-                        tool.tool_name, effect, self.config.effect_ceiling
+                        "tool `{tool_name}` reaches {effect:?}, beyond this turn's {:?} ceiling",
+                        self.config.effect_ceiling
                     ),
                 });
             }
@@ -1427,10 +1525,10 @@ impl fmt::Display for AuthorizationFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::{ActionMetadata, ReachOutAction, SendMessageAction};
+    use crate::action::{ActionClass, ActionMetadata, ReachOutAction, SendMessageAction};
     use crate::delivery::{DeliveryResolverFuture, DeliveryRoute};
     use crate::proactive::ProactiveMotive;
-    use crate::{ConversationKind, MessageContent};
+    use crate::{ConversationKind, GoalId, MessageContent, OpenLoopId};
     use chrono::Duration as ChronoDuration;
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1487,17 +1585,17 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(ActionDescriptor::tool(
             "web.search",
-            EffectScope::ReadOnly,
+            EffectScope::read(),
             true,
         ));
         capabilities.actions.push(ActionDescriptor::tool(
             "memory.remember",
-            EffectScope::UserScoped,
+            EffectScope::own_state(),
             false,
         ));
         capabilities.actions.push(ActionDescriptor::tool(
             "group.message.send",
-            EffectScope::Outbound,
+            EffectScope::outward(),
             false,
         ));
 
@@ -1534,17 +1632,17 @@ mod tests {
         let mut capabilities = EnvironmentCapabilities::all();
         capabilities.actions.push(ActionDescriptor::tool(
             "web.search",
-            EffectScope::ReadOnly,
+            EffectScope::read(),
             true,
         ));
         capabilities.actions.push(ActionDescriptor::tool(
             "memory.remember",
-            EffectScope::UserScoped,
+            EffectScope::own_state(),
             false,
         ));
         capabilities.actions.push(ActionDescriptor::tool(
             "group.message.send",
-            EffectScope::Outbound,
+            EffectScope::outward(),
             false,
         ));
 
@@ -1553,7 +1651,7 @@ mod tests {
         // speak in her name.
         let arbiter = ActionArbiter::new(ActionArbiterConfig {
             capabilities,
-            effect_ceiling: EffectScope::UserScoped,
+            effect_ceiling: EffectScope::own_state(),
             ..ActionArbiterConfig::default()
         });
         let action = |name: &str| {
@@ -1633,8 +1731,8 @@ mod tests {
     #[test]
     fn tool_declarations_are_queried_by_name() {
         let capabilities = EnvironmentCapabilities::new([
-            ActionDescriptor::tool("call.start", EffectScope::Outbound, false),
-            ActionDescriptor::tool("time.now", EffectScope::ReadOnly, false),
+            ActionDescriptor::tool("call.start", EffectScope::outward(), false),
+            ActionDescriptor::tool("time.now", EffectScope::read(), false),
         ]);
         assert!(capabilities.declares_tool("call.start"));
         assert!(capabilities.declares_tool("time.now"));
@@ -1643,7 +1741,7 @@ mod tests {
         assert!(capabilities.supports(ActionCapability::UseTool, ActionScope::Global));
         assert_eq!(
             capabilities.effect_of("call.start"),
-            Some(EffectScope::Outbound)
+            Some(EffectScope::outward())
         );
     }
 
@@ -2211,5 +2309,364 @@ mod tests {
     #[allow(dead_code)]
     fn _route_is_platform_neutral() -> DeliveryRoute {
         DeliveryRoute::new(ConversationId::new(), ConversationKind::Direct)
+    }
+
+    /// 两个轴是**偏序**：`{Write, Own}` 与 `{Read, Elsewhere}` 不可比。
+    ///
+    /// 这条守的是第一步本身。旧的三档枚举把"有没有副作用"和"波及多远"揉在
+    /// 一条全序上，于是 `effect > ceiling` 能写、也必须那么写。拆轴之后 `>` 不
+    /// 再成立（类型上连 `Ord` 都没有了），判据必须逐轴走——这条测试把那几组
+    /// 关键组合钉死，包括"中间那一档"和"忘记声明的默认值"。
+    #[test]
+    fn effect_scope_axes_are_compared_per_axis() {
+        let read_far = EffectScope {
+            access: Access::Read,
+            reach: Reach::Elsewhere,
+        };
+        let write_near = EffectScope::own_state();
+        let outward = EffectScope::outward();
+
+        // 读：任何 ceiling 都放行，连"只允许读自己那一档"的 ceiling 也一样。
+        assert!(read_far.within(EffectScope::read()));
+        assert!(read_far.within(write_near));
+
+        // 写：逐轴比。写自己过不了只读档；对外写过不了"只写自己"档。
+        assert!(!write_near.within(EffectScope::read()));
+        assert!(write_near.within(write_near));
+        assert!(!outward.within(write_near));
+        assert!(outward.within(outward));
+
+        // 中间那一档：比"只写自己"远、比"对外"近。
+        assert!(!EffectScope::this_conversation().within(write_near));
+        assert!(EffectScope::this_conversation().within(outward));
+
+        // 忘记声明 = 对外写。默认值不能是"无害"。
+        assert_eq!(EffectScope::default(), outward);
+    }
+
+    /// 只读永远不会被档位拒——**包括"跑到很远的地方去读"**的工具。
+    ///
+    /// 这条以前靠 `ReadOnly` 恰好是全序最小值成立。拆成两个轴之后它必须是一个
+    /// **显式**性质：一旦有人把判据写成"逐轴比较"而不放行读，读过外人文字的
+    /// 回合就会连查都查不了——那正是最需要查的时候。
+    #[test]
+    fn reading_tools_are_never_refused_by_a_ceiling() {
+        let conversation_id = ConversationId::new();
+        let scope = ActionScope::Conversation(conversation_id);
+        let mut capabilities = EnvironmentCapabilities::all();
+        // 关键的那一条：`reach` 是 `Elsewhere` 的只读工具。只看 `reach` 的判据
+        // 会把它拒掉，所以它才是这条测试的证据。
+        capabilities.actions.push(ActionDescriptor::tool(
+            "web.fetch",
+            EffectScope {
+                access: Access::Read,
+                reach: Reach::Elsewhere,
+            },
+            true,
+        ));
+        capabilities.actions.push(ActionDescriptor::tool(
+            "memory.remember",
+            EffectScope::own_state(),
+            false,
+        ));
+        let read_far = ProposedAction::UseTool(
+            crate::ToolAction::new("web.fetch", "{}", scope).expect("valid tool action"),
+        );
+
+        for ceiling in [
+            EffectScope::read(),
+            EffectScope::own_state(),
+            EffectScope::this_conversation(),
+            EffectScope::outward(),
+        ] {
+            let arbiter = ActionArbiter::new(ActionArbiterConfig {
+                capabilities: capabilities.clone(),
+                effect_ceiling: ceiling,
+                ..ActionArbiterConfig::default()
+            });
+            assert_eq!(
+                arbiter
+                    .validate_at(&read_far, Utc::now())
+                    .map_err(|rejection| format!("{rejection:?}")),
+                Ok(()),
+                "a read must never be refused, not even by {ceiling:?}"
+            );
+        }
+
+        // 对照：同一个只读档下，写自己那一档确实被挡住——上面那条不是因为
+        // 档位根本没生效。
+        let only_reads = ActionArbiter::new(ActionArbiterConfig {
+            capabilities: capabilities.clone(),
+            effect_ceiling: EffectScope::read(),
+            ..ActionArbiterConfig::default()
+        });
+        let write_own = ProposedAction::UseTool(
+            crate::ToolAction::new("memory.remember", "{}", scope).expect("valid tool action"),
+        );
+        assert!(matches!(
+            only_reads.validate_at(&write_own, Utc::now()),
+            Err(ActionRejection::Unauthorized { .. })
+        ));
+    }
+
+    /// §6.1：读过外人文字之后，她仍然必须能回答正在跟她说话的人。
+    ///
+    /// 这条以前隐式地靠"档位恰好只检查 `UseTool`"成立。现在它靠分类点给出的
+    /// **有名字的**豁免（`ActionClass::Expression`），所以这条测试用真实档位跑
+    /// 一遍：同一个收窄的档位下，回复发得出去，对外写的工具发不出去。
+    #[test]
+    fn turn_output_still_leaves_after_reading_foreign_text() {
+        let conversation_id = ConversationId::new();
+        let mut capabilities = EnvironmentCapabilities::all();
+        capabilities.actions.push(ActionDescriptor::tool(
+            "group.message.send",
+            EffectScope::outward(),
+            false,
+        ));
+        // 这一档就是 `effect_ceiling_for` 在"这个任务读过外人文字"时给的那一档。
+        let tainted = ActionArbiter::new(ActionArbiterConfig {
+            capabilities,
+            effect_ceiling: EffectScope::own_state(),
+            ..ActionArbiterConfig::default()
+        });
+
+        let reply = ProposedAction::send_message(conversation_id, MessageContent::text("我在"))
+            .expect("valid reply");
+        assert_eq!(
+            reply.classify(),
+            ActionClass::Expression {
+                is_turn_output: true
+            }
+        );
+        arc_ok(&tainted, &reply, "回复在收窄档位下仍必须发得出去");
+
+        // 主动接触也是表达。§7「本次执行方向」第 3 条要求保住这处豁免（它只有
+        // 宿主定时器会构造，那条路不读外人文字），不是把它也纳入档位——那是收紧
+        // 她的权限，而且不带来安全收益。这条断言就是"豁免有名字"的证据。
+        let reach_out = ProposedAction::ReachOut(
+            ReachOutAction::new(
+                PersonId::new(),
+                MessageContent::text("在吗"),
+                ProactiveMotive::CheckIn,
+            )
+            .expect("valid reach out"),
+        );
+        assert_eq!(
+            reach_out.classify(),
+            ActionClass::Expression {
+                is_turn_output: false
+            }
+        );
+        arc_ok(&tainted, &reach_out, "主动接触是表达，豁免照旧");
+
+        // 对照：同一个档位下，对外写的工具被拒。上面两条不是因为档位没生效。
+        let foreign_write = ProposedAction::use_tool(
+            "group.message.send",
+            "{}",
+            ActionScope::Conversation(conversation_id),
+        )
+        .expect("valid tool action");
+        assert!(
+            matches!(
+                tainted.validate_at(&foreign_write, Utc::now()),
+                Err(ActionRejection::Unauthorized { reason, .. })
+                    if reason.contains("beyond this turn's")
+            ),
+            "对外写的工具必须被收窄的档位挡住"
+        );
+    }
+
+    /// §1.2.1 的**第二半**：逐变体钉住"动作 → 分类 / 能力 / 授权位"。
+    ///
+    /// 第一半是 `capability_for`、`AuthorizationPolicy::permits` 与
+    /// `ProposedAction::classify` 的无兜底 match——它们只保证"有人**做了**决定"。
+    /// 决定**错了**照样编译得过，所以每个变体在这里占一行断言，并附一句理由。
+    /// 范例是宿主的
+    /// `BuiltinTool::write_scope_policy_requires_explicit_safe_annotations_and_builtin_review`。
+    ///
+    /// 两半都拦不住"把断言改成迎合错误行为"的人——但那时他必须把预期写下
+    /// 来，而那正是评审能抓住的东西。这是这个机制的诚实上限，不要假装它更严。
+    ///
+    /// 新增动作变体时：三处 match 各补一行（否则编译失败），再把那一行加进下面
+    /// 这张表（否则这条测试漏掉它）。
+    #[test]
+    fn action_classes_and_authorization_slots_are_decided_per_variant() {
+        use crate::goal::{GoalDraft, GoalKind, GoalOwner};
+        use crate::open_loop::{OpenLoopDraft, OpenLoopKind, OpenLoopOwner};
+
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let open_loop = OpenLoopDraft::new(
+            OpenLoopOwner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "ask again",
+        )
+        .expect("open-loop draft");
+        let goal = GoalDraft::new(
+            GoalOwner::Person(person_id),
+            GoalKind::Personal,
+            "learn Rust",
+        )
+        .expect("goal draft");
+
+        /// 只打开这一个变体那一位授权位。
+        type Slot = fn(AuthorizationPolicy) -> AuthorizationPolicy;
+        type Case = (
+            ProposedAction,
+            ActionClass<'static>,
+            Option<ActionCapability>,
+            Slot,
+            &'static str,
+        );
+
+        let cases: Vec<Case> = vec![
+            (
+                ProposedAction::send_message(conversation_id, MessageContent::text("我在"))
+                    .expect("valid reply"),
+                ActionClass::Expression {
+                    is_turn_output: true,
+                },
+                Some(ActionCapability::SendMessage),
+                |policy| policy.allow_send_message(true),
+                "回复是本轮产出：表达，档位豁免（§6.1）",
+            ),
+            (
+                ProposedAction::reach_out(
+                    person_id,
+                    MessageContent::text("在吗"),
+                    ProactiveMotive::CheckIn,
+                )
+                .expect("valid reach out"),
+                ActionClass::Expression {
+                    is_turn_output: false,
+                },
+                Some(ActionCapability::ReachOut),
+                |policy| policy.allow_reach_out(true),
+                "主动接触也是表达，但不是本轮产出（§7 方向第 3 条：豁免照旧）",
+            ),
+            (
+                ProposedAction::use_tool(
+                    "weather.current",
+                    r#"{"city":"Shanghai"}"#,
+                    ActionScope::Global,
+                )
+                .expect("valid tool action"),
+                ActionClass::Act {
+                    tool_name: "weather.current",
+                },
+                Some(ActionCapability::UseTool),
+                |policy| policy.allow_use_tool(true),
+                "工具只给一个名字加一条宿主声明：作为，档位按声明判",
+            ),
+            (
+                ProposedAction::create_open_loop(open_loop).expect("create open loop"),
+                ActionClass::Commitment,
+                Some(ActionCapability::CreateOpenLoop),
+                |policy| policy.allow_create_open_loop(true),
+                "未结之事改的是 Core 自己的状态",
+            ),
+            (
+                ProposedAction::resolve_open_loop(
+                    OpenLoopId::new(),
+                    OpenLoopOwner::Conversation(conversation_id),
+                )
+                .expect("resolve open loop"),
+                ActionClass::Commitment,
+                Some(ActionCapability::ResolveOpenLoop),
+                |policy| policy.allow_resolve_open_loop(true),
+                "结掉一条未结之事同样是承诺，不是对外动作",
+            ),
+            (
+                ProposedAction::start_goal(goal).expect("start goal"),
+                ActionClass::Commitment,
+                Some(ActionCapability::StartGoal),
+                |policy| policy.allow_start_goal(true),
+                "目标是她答应过的未来，仍然只改她自己的状态",
+            ),
+            (
+                ProposedAction::cancel_goal(GoalId::new(), GoalOwner::Person(person_id))
+                    .expect("cancel goal"),
+                ActionClass::Commitment,
+                Some(ActionCapability::CancelGoal),
+                |policy| policy.allow_cancel_goal(true),
+                "取消目标是承诺的撤销，不是对外动作",
+            ),
+            (
+                ProposedAction::Noop,
+                ActionClass::Silence,
+                None,
+                std::convert::identity,
+                "沉默不是动作：没有能力、没有授权位、也没有档位",
+            ),
+        ];
+
+        // 宿主声明了那个工具：`UseTool` 能力只说"这个宿主有工具"，调一个具体的
+        // 工具还需要那条按名字的声明，否则它应当 fail-closed。
+        let declared = || {
+            EnvironmentCapabilities::all().with_tool("weather.current", EffectScope::read(), false)
+        };
+
+        let now = Utc::now();
+        for (action, expected_class, expected_capability, enable_only_this, why) in cases {
+            assert_eq!(action.classify(), expected_class, "分类判错了：{why}");
+            assert_eq!(
+                capability_for(&action),
+                expected_capability,
+                "能力判错了：{why}"
+            );
+
+            // 全放行：这条用例本身必须是合法的，否则下面几条断言都在空转。
+            let all =
+                ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(declared()));
+            arc_ok(&all, &action, why);
+
+            // 授权位全关：只有"沉默"能过。这条钉住"它确实被某一位管着"。
+            let nothing_allowed = ActionArbiter::new(
+                ActionArbiterConfig::default()
+                    .with_capabilities(declared())
+                    .with_authorization(AuthorizationPolicy::deny_all()),
+            );
+            if expected_capability.is_none() {
+                arc_ok(&nothing_allowed, &action, why);
+            } else {
+                assert!(
+                    matches!(
+                        nothing_allowed.validate_at(&action, now),
+                        Err(ActionRejection::Unauthorized { .. })
+                    ),
+                    "授权位全关时它还过得去，说明它根本没被授权位管着：{why}"
+                );
+            }
+
+            // 只打开它自己那一位：必须能过。**这条才是"授权位映射对了"的证据**
+            // ——接错了位（例如把回复挂到 `allow_reach_out` 上）会在这里变红。
+            let only_this = ActionArbiter::new(
+                ActionArbiterConfig::default()
+                    .with_capabilities(declared())
+                    .with_authorization(enable_only_this(AuthorizationPolicy::deny_all())),
+            );
+            arc_ok(&only_this, &action, why);
+
+            // 宿主没声明就没有它：动作 fail-closed（§7.1 第 1 条）。
+            let undeclared = ActionArbiter::new(
+                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::empty()),
+            );
+            match expected_capability {
+                Some(capability) => {
+                    let rejection = undeclared
+                        .validate_at(&action, now)
+                        .expect_err("没有能力声明时这个动作必须被拒");
+                    assert!(
+                        matches!(
+                            &rejection,
+                            ActionRejection::CapabilityUnavailable { capability: reported, .. }
+                                if *reported == capability
+                        ),
+                        "期望 CapabilityUnavailable({capability})，实际 {rejection:?}：{why}"
+                    );
+                }
+                None => arc_ok(&undeclared, &action, why),
+            }
+        }
     }
 }

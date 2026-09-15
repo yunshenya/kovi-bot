@@ -410,6 +410,11 @@ Deferred { reason }                                             // 两者共用
 
 ### 第一步：属性显式化（无对外行为变化）
 
+> **状态：✅ 已完成。** 改动：`EffectScope` 从三档枚举拆成 `Access { Read, Write }` ×
+> `Reach { Own, ThisConversation, Elsewhere }` 两个轴 + `ProposedAction::classify()`
+> 分类点（无兜底 match，带 `is_turn_output`）；§1.2.1 缺的第二半（逐变体配对测试）已补。
+> 对外行为无变化。变异验证 5 处、全绿；记录见 §13.2。
+
 把"波及范围"和"是不是本轮产出"变成显式属性，而不是靠"是不是 `UseTool`"隐式表达。
 
 今天的 `EffectScope { ReadOnly, UserScoped, Outbound }` **把两个轴揉在一起**——它自己的文档
@@ -613,3 +618,82 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 | §137 非目标 / 当前阶段禁止事项 | 可能要新增"禁止为新动作开能力变体" |
 
 另：`README.md` 的文档索引表加一行指向本台账。
+
+---
+
+## 13. 执行记录（2026-09-16，无人值守）
+
+本次按 §7「本次执行方向」执行，全程没有停下来等确认。本节分三块：
+**13.1 我替你定了什么、为什么**（本该问你拍板的事）；**13.2 每一步怎么验的**；
+**13.3 红旗、跳过项与遗留**。
+
+### 13.1 我替你定了什么、为什么
+
+1. **§10 第 13 条「五个还是六个」→ 按五个（路 A）。** 你原本倾向六个，但你说的是五个，
+   无人值守不该改你明确说过的话；而且这条只影响命名与文档——代码上两条路走同一个
+   `StateUpdateProposal`。
+   **已知张力（路 B 的理由仍然成立）**："她现在的状态"（情绪 / 关系 / 话题）与
+   "她答应过的未来"（未结之事 / 目标 / 提醒）混在一个通道里，会让"承诺"这个概念没法
+   用来推理——而 `ProactiveMotive::FollowUp`、未结之事、提醒恰恰需要它准确。本次按五个
+   收口，但 `StateUpdateProposal` 的变体没有被合并、也没有被改名，所以将来要拆成六个
+   只是一次纯文档 + 命名决定，不会撞上本次的任何结构。
+2. **§10 第 12 条「Core 缺的那半强制机制」→ 第一步就补，已补。** 现在只有七个动作变体，
+   补最便宜；等收口成 `{Speak, Act}` 之后再补，那条测试的覆盖面就小得多。新增
+   `arbiter::tests::action_classes_and_authorization_slots_are_decided_per_variant`，
+   逐变体一行断言 + 一句理由，就是 §1.2.1 说的"第二半"。
+3. **§10 其余开放问题 → 一律选最佳实践那一侧**（§7 执行方向第 1 条），逐条见 13.4。
+4. **§10 第 6 条「沉默的载体」→ 两个都留、并给出名字。** `Noop` 与
+   `DecisionDisposition::Silent` 不是重复：前者是"动作层面什么都不做"，后者是"这一轮
+   计划层面决定不说话"。终态用 `ActionClass::Silence`（动作侧）与
+   `DecisionDisposition::Silent`（计划侧）两个名字区分，不合并——合并会逼着计划层去
+   构造一个假动作。
+5. **§10 第 5 / 11 条「历史落盘取值怎么办」→ 只改类型名、线上取值不动**（与 §7"为什么
+   第四步与第五步要分开"一致）。因此第五步（连线上取值一起改名，需数据库迁移）本次
+   **明确不做**。
+6. **三条外呼闸门保持默认放开、本次不启用**（§7 执行方向第 2 条）：是你明确的选择，
+   不是漏项。本次没有新增任何她没要求过的限制（没有新限额、新白名单、新的"仅管理员"）。
+7. **未做的事（红旗，未请示）**：第五步（线上取值改名 + 数据库迁移）；部署到服务器；
+   引入新的第三方依赖；推送（只 commit，不 push）。
+
+### 13.2 每一步怎么验的
+
+**第一步：属性显式化（无对外行为变化）**
+
+- 结构改动：`EffectScope` 从 `{ ReadOnly, UserScoped, Outbound }` 拆成
+  `Access { Read, Write }` × `Reach { Own, ThisConversation, Elsewhere }`；类型上
+  **去掉了 `Ord`/`PartialOrd`**（两个轴是偏序，`effect > ceiling` 这种写法从此不可能再
+  写出来），改判据 `EffectScope::within(ceiling)`；两处档位检查
+  （`arbiter.rs` 与 `runtime.rs`）改成逐轴判，并且只对**作为**（`ActionClass::Act`）生效。
+- 分类点：新增 `ProposedAction::classify() -> ActionClass`（表达 / 作为 / 承诺 / 沉默，
+  表达带 `is_turn_output`），**故意不留 `_` 兜底**，注释指向 §1.2。
+  `ActionClass::Expression` 就是 §6.1 那条豁免的名字——以前它只是"恰好只检查了
+  `UseTool`"。`runtime.rs::action_delivers_to_target` 也改成问分类点，不再抄变体清单。
+  **方向按 §7 执行方向第 3 条：给豁免一个名字，不是把 `ReachOut` 也纳入档位**（后者是
+  收紧她的权限）。
+- §5 三处不变式仍成立：只读永不被档位拒（现在是 `within` 里的显式分支）、未声明工具
+  fail-closed、`result_may_carry_foreign_text` / `write_scope` 的默认仍然不可信。
+- 新增测试（`crates/yunxi-core/src/arbiter.rs`、`runtime.rs`）：
+  `effect_scope_axes_are_compared_per_axis`、`reading_tools_are_never_refused_by_a_ceiling`
+  （含一个 `{Read, Elsewhere}` 的对抗用例——只看 `reach` 的判据会把它拒掉）、
+  `turn_output_still_leaves_after_reading_foreign_text`、
+  `action_classes_and_authorization_slots_are_decided_per_variant`（§1.2.1 的第二半）、
+  `runtime::tests::a_task_that_read_foreign_text_may_still_reply`（端到端：**同一轮**里
+  回复送达 + 对外写被档位挡下，两件事同时成立才算证明豁免是给表达的）。
+- **变异验证（5 处，都先确认改动确实落到源码、再跑测试）**：
+  1. `within` 去掉"读永远放行" → `reading_tools_are_never_refused_by_a_ceiling`、
+     `effect_scope_axes_are_compared_per_axis` 变红；
+  2. `classify` 把 `SendMessage` 判成 `Act` → 配对测试、`turn_output_...`、
+     端到端 runtime 测试变红，两条只读测试保持绿（有区分度）；
+  3. `permits` 把 `SendMessage` 接到 `allow_reach_out` 上 → 配对测试变红；
+  4. `capability_for` 把 `SendMessage` 接成 `UseTool` → 配对测试变红；
+  5. `effect_ceiling_for` 去掉"读过外人文字就收窄" → 端到端两条 runtime 测试变红。
+- `cargo test --workspace` / `cargo clippy --workspace --all-targets` /
+  `cargo fmt --all --check` 全绿。
+
+### 13.3 红旗、跳过项与遗留
+
+（随步骤推进补充。）
+
+### 13.4 §10 开放问题的落点
+
+（随步骤推进补充；第 13 条按五个 = 路 A，见 13.1 第 1 条。）
