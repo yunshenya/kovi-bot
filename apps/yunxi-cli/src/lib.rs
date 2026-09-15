@@ -84,7 +84,7 @@ impl CoreModelBackend for FakeModel {
                 };
                 return Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![yunxi_core::CognitiveIntent::send_message(
+                    intents: vec![yunxi_core::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text(text),
                     )],
@@ -153,7 +153,7 @@ impl CoreModelBackend for FakeModel {
                 return Ok(DecisionPlan {
                     disposition: DecisionDisposition::SpecialAction,
                     intents: vec![
-                        yunxi_core::CognitiveIntent::send_message(
+                        yunxi_core::CognitiveIntent::reply(
                             message.conversation_id,
                             MessageContent::text(format!("Yunxi noted: {summary}{context}")),
                         ),
@@ -168,7 +168,7 @@ impl CoreModelBackend for FakeModel {
             }
 
             if text.eq_ignore_ascii_case("/done") {
-                let mut intents = vec![yunxi_core::CognitiveIntent::send_message(
+                let mut intents = vec![yunxi_core::CognitiveIntent::reply(
                     message.conversation_id,
                     MessageContent::text(if input.open_loops.is_empty() {
                         format!("Yunxi found no open item.{context}")
@@ -195,7 +195,7 @@ impl CoreModelBackend for FakeModel {
 
             Ok(DecisionPlan {
                 disposition: DecisionDisposition::Reply,
-                intents: vec![yunxi_core::CognitiveIntent::send_message(
+                intents: vec![yunxi_core::CognitiveIntent::reply(
                     message.conversation_id,
                     MessageContent::text(format!("Yunxi heard: {text}{context}")),
                 )],
@@ -235,9 +235,8 @@ impl ActionPort for FakeEnvironment {
                 .expect("fake environment lock poisoned");
             let sequence = deliveries.len() + 1;
             let conversation_id = match &action {
-                ProposedAction::SendMessage(message) => Some(message.conversation_id),
-                ProposedAction::ReachOut(_)
-                | ProposedAction::UseTool(_)
+                ProposedAction::Speak(speak) => speak.conversation_id(),
+                ProposedAction::UseTool(_)
                 | ProposedAction::CreateOpenLoop(_)
                 | ProposedAction::ResolveOpenLoop(_)
                 | ProposedAction::StartGoal(_)
@@ -1019,8 +1018,7 @@ fn intent_message(intent: &yunxi_core::CognitiveIntent) -> Option<String> {
 
 fn action_message(action: &ProposedAction) -> Option<String> {
     match action {
-        ProposedAction::SendMessage(action) => Some(action.content.as_text().to_owned()),
-        ProposedAction::ReachOut(action) => Some(action.message.as_text().to_owned()),
+        ProposedAction::Speak(action) => Some(action.content.as_text().to_owned()),
         ProposedAction::UseTool(_)
         | ProposedAction::CreateOpenLoop(_)
         | ProposedAction::ResolveOpenLoop(_)
@@ -1065,7 +1063,7 @@ mod tests {
         let plan = DecisionPlan {
             disposition: DecisionDisposition::SpecialAction,
             intents: vec![
-                CognitiveIntent::send_message(conversation_id, MessageContent::text("noted")),
+                CognitiveIntent::reply(conversation_id, MessageContent::text("noted")),
                 CognitiveIntent::create_open_loop(draft),
             ],
             state_updates: Vec::new(),

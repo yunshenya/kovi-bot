@@ -1605,7 +1605,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             output: DecisionPlan {
                 disposition: DecisionDisposition::Reply,
-                intents: vec![CognitiveIntent::send_message(
+                intents: vec![CognitiveIntent::reply(
                     crate::ConversationId::new(),
                     crate::MessageContent::text(""),
                 )],

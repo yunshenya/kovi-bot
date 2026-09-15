@@ -128,7 +128,7 @@ mod tests {
     impl ActionPort for FakeAdapter {
         fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
             let conversation_id = match action {
-                ProposedAction::SendMessage(message) => Some(message.conversation_id),
+                ProposedAction::Speak(message) => message.conversation_id(),
                 _ => None,
             };
             Box::pin(async move {

@@ -535,24 +535,33 @@ impl AuthorizationPolicy {
         }
 
         match action {
-            ProposedAction::SendMessage(action) => {
-                if !self.allow_send_message {
+            ProposedAction::Speak(action) => {
+                // 回复与主动接触各有一位授权位，今天与能力枚举一一对应（第四步把
+                // 能力收口成 `{Speak, Act}` 时才合成一位）。分流按 `is_turn_output`
+                // 而不是按目标——这正是这个属性存在的意义：它说的是"这是不是这一轮
+                // 她自己的产出"，不是"她说给谁"。
+                if action.is_turn_output {
+                    if !self.allow_send_message {
+                        return Err(AuthorizationFailure::ActionNotAllowed);
+                    }
+                } else if !self.allow_reach_out {
                     return Err(AuthorizationFailure::ActionNotAllowed);
                 }
-                if let Some(conversations) = &self.allowed_conversations
-                    && !conversations.contains(&action.conversation_id)
-                {
-                    return Err(AuthorizationFailure::ScopeNotAllowed);
-                }
-            }
-            ProposedAction::ReachOut(action) => {
-                if !self.allow_reach_out {
-                    return Err(AuthorizationFailure::ActionNotAllowed);
-                }
-                if let Some(people) = &self.allowed_people
-                    && !people.contains(&action.person_id)
-                {
-                    return Err(AuthorizationFailure::ScopeNotAllowed);
+                match action.target {
+                    crate::SpeakTarget::Conversation(conversation_id) => {
+                        if let Some(conversations) = &self.allowed_conversations
+                            && !conversations.contains(&conversation_id)
+                        {
+                            return Err(AuthorizationFailure::ScopeNotAllowed);
+                        }
+                    }
+                    crate::SpeakTarget::Person(person_id) => {
+                        if let Some(people) = &self.allowed_people
+                            && !people.contains(&person_id)
+                        {
+                            return Err(AuthorizationFailure::ScopeNotAllowed);
+                        }
+                    }
                 }
             }
             ProposedAction::UseTool(_) => {
@@ -1379,20 +1388,21 @@ impl ActionArbiter {
         let execution_deadline = execution_timeout
             .filter(|_| tokio::runtime::Handle::try_current().is_ok())
             .map(|timeout| (Instant::now() + timeout, timeout));
-        if let ProposedAction::ReachOut(reach_out) = &action
+        // 只有"说给某个人"才需要先把人解析成一个当前可投递的会话；
+        // 回复的落点已经是会话本身。
+        if let ProposedAction::Speak(speak) = &action
+            && let Some(person_id) = speak.person_id()
             && let Some(resolver) = &self.delivery_resolver
         {
             let resolution = match execution_deadline {
                 Some((deadline, timeout)) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(remaining, resolver.resolve(reach_out.person_id))
-                        .await
-                    {
+                    match tokio::time::timeout(remaining, resolver.resolve(person_id)).await {
                         Ok(resolution) => resolution,
                         Err(_) => {
                             return ActionResult::Rejected(
                                 ActionRejection::DeliveryResolutionFailed {
-                                    action_id: Some(reach_out.action_id()),
+                                    action_id: Some(speak.action_id()),
                                     error: format!(
                                         "delivery resolution timed out after {}ms",
                                         timeout.as_millis()
@@ -1402,19 +1412,19 @@ impl ActionArbiter {
                         }
                     }
                 }
-                None => resolver.resolve(reach_out.person_id).await,
+                None => resolver.resolve(person_id).await,
             };
             match resolution {
                 Ok(_route) => {}
                 Err(DeliveryResolutionError::Unavailable { person_id }) => {
                     return ActionResult::Rejected(ActionRejection::TargetUnavailable {
-                        action_id: Some(reach_out.action_id()),
+                        action_id: Some(speak.action_id()),
                         person_id,
                     });
                 }
                 Err(error) => {
                     return ActionResult::Rejected(ActionRejection::DeliveryResolutionFailed {
-                        action_id: Some(reach_out.action_id()),
+                        action_id: Some(speak.action_id()),
                         error: error.to_string(),
                     });
                 }
@@ -1498,8 +1508,13 @@ impl ActionArbiter {
 
 fn capability_for(action: &ProposedAction) -> Option<ActionCapability> {
     match action {
-        ProposedAction::SendMessage(_) => Some(ActionCapability::SendMessage),
-        ProposedAction::ReachOut(_) => Some(ActionCapability::ReachOut),
+        // 表达今天仍对应两个能力与两个线上取值；第四步收口成 `{Speak, Act}` 时
+        // 这里合成一个，取值照旧（`#[serde(rename)]`）。
+        ProposedAction::Speak(action) => Some(if action.is_turn_output {
+            ActionCapability::SendMessage
+        } else {
+            ActionCapability::ReachOut
+        }),
         ProposedAction::UseTool(_) => Some(ActionCapability::UseTool),
         ProposedAction::CreateOpenLoop(_) => Some(ActionCapability::CreateOpenLoop),
         ProposedAction::ResolveOpenLoop(_) => Some(ActionCapability::ResolveOpenLoop),
@@ -1525,7 +1540,7 @@ impl fmt::Display for AuthorizationFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::{ActionClass, ActionMetadata, ReachOutAction, SendMessageAction};
+    use crate::action::{ActionClass, ActionMetadata, SpeakAction};
     use crate::delivery::{DeliveryResolverFuture, DeliveryRoute};
     use crate::proactive::ProactiveMotive;
     use crate::{ConversationKind, GoalId, MessageContent, OpenLoopId};
@@ -1558,8 +1573,8 @@ mod tests {
     ) -> ProposedAction {
         let metadata =
             ActionMetadata::with_idempotency_key(key, issued_at).expect("valid metadata");
-        ProposedAction::SendMessage(
-            SendMessageAction::with_metadata(
+        ProposedAction::Speak(
+            SpeakAction::reply_with_metadata(
                 conversation,
                 MessageContent::text("hello"),
                 None,
@@ -1753,8 +1768,8 @@ mod tests {
                 .expect("metadata")
                 .with_generation(7)
                 .with_expiry(Some(now - ChronoDuration::seconds(1)));
-        let action = ProposedAction::SendMessage(
-            SendMessageAction::with_metadata(
+        let action = ProposedAction::Speak(
+            SpeakAction::reply_with_metadata(
                 ConversationId::new(),
                 MessageContent::text("hello"),
                 None,
@@ -1771,23 +1786,14 @@ mod tests {
             })
         ));
 
-        let action = send_with_key(ConversationId::new(), "generation", now);
-        let metadata = match action {
-            ProposedAction::SendMessage(action) => action.metadata.with_generation(3),
-            ProposedAction::ReachOut(_)
-            | ProposedAction::UseTool(_)
-            | ProposedAction::CreateOpenLoop(_)
-            | ProposedAction::ResolveOpenLoop(_)
-            | ProposedAction::StartGoal(_)
-            | ProposedAction::CancelGoal(_)
-            | ProposedAction::Noop => unreachable!(),
-        };
-        let action = ProposedAction::SendMessage(
-            SendMessageAction::with_metadata(
+        let metadata =
+            ActionMetadata::with_idempotency_key("generation", now).expect("valid metadata");
+        let action = ProposedAction::Speak(
+            SpeakAction::reply_with_metadata(
                 ConversationId::new(),
                 MessageContent::text("hello"),
                 None,
-                metadata,
+                metadata.with_generation(3),
             )
             .expect("action"),
         );
@@ -2186,11 +2192,12 @@ mod tests {
     #[tokio::test]
     async fn bounded_dispatch_times_out_delivery_resolution_before_admission() {
         let person = PersonId::new();
-        let action = ProposedAction::ReachOut(
-            ReachOutAction::new(
+        let action = ProposedAction::Speak(
+            SpeakAction::proactive(
                 person,
                 MessageContent::text("hello"),
                 ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
             )
             .expect("action"),
         );
@@ -2222,11 +2229,12 @@ mod tests {
     #[tokio::test]
     async fn dispatch_resolves_target_before_calling_port_and_dedupes() {
         let person = PersonId::new();
-        let action = ProposedAction::ReachOut(
-            ReachOutAction::new(
+        let action = ProposedAction::Speak(
+            SpeakAction::proactive(
                 person,
                 MessageContent::text("hello"),
                 ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
             )
             .expect("action"),
         );
@@ -2443,11 +2451,12 @@ mod tests {
         // 主动接触也是表达。§7「本次执行方向」第 3 条要求保住这处豁免（它只有
         // 宿主定时器会构造，那条路不读外人文字），不是把它也纳入档位——那是收紧
         // 她的权限，而且不带来安全收益。这条断言就是"豁免有名字"的证据。
-        let reach_out = ProposedAction::ReachOut(
-            ReachOutAction::new(
+        let reach_out = ProposedAction::Speak(
+            SpeakAction::proactive(
                 PersonId::new(),
                 MessageContent::text("在吗"),
                 ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
             )
             .expect("valid reach out"),
         );

@@ -214,17 +214,108 @@ impl ActionMetadata {
     }
 }
 
-/// A message addressed to a known Core conversation.
+/// Who she is speaking to.
+///
+/// The target set is deliberately limited to what Core really reasons about —
+/// the conversation this turn belongs to, and a person (台账 §6.3). Everything
+/// else a host might want to put words into (a desktop notification, TTS, a
+/// screen) has neither a `ConversationId` nor a `PersonId`, and belongs to
+/// `Act`: a host that wants a new channel declares a **tool** for it, which
+/// costs Core zero changes. Growing this enum instead would be the `StartCall`
+/// mistake moved from the action axis to the target axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum SpeakTarget {
+    Conversation(ConversationId),
+    Person(PersonId),
+}
+
+impl SpeakTarget {
+    #[must_use]
+    pub const fn scope(self) -> ActionScope {
+        match self {
+            Self::Conversation(conversation_id) => ActionScope::Conversation(conversation_id),
+            Self::Person(person_id) => ActionScope::Person(person_id),
+        }
+    }
+}
+
+/// How she speaks to that target.
+///
+/// Two values, not four. A voice message, a sticker or a song are not different
+/// *media* at this layer: they ride inside [`MessageContent`] as the marker
+/// protocol the host already parses (`[[VOICE]]` / `[[SING]]` / `[[STICKER]]`,
+/// 台账 §6.6), and re-encoding them here would duplicate that protocol in a
+/// second place and give the two copies a chance to disagree.
+///
+/// `Call` is different in kind — an out-of-band channel with its own delivery
+/// semantics (the host dials a bridge) and its own validation (what she says
+/// has to be *sayable*) — which is why the medium is a Core-owned field at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakMedium {
+    /// A message. The default, and the meaning every existing call site had.
+    #[default]
+    Message,
+    /// A voice call. `content` is what she says once it connects.
+    Call,
+}
+
+impl SpeakMedium {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Call => "call",
+        }
+    }
+
+    /// 这种媒介会不会让对方的设备**响起来**。
+    #[must_use]
+    pub const fn rings_peer(self) -> bool {
+        matches!(self, Self::Call)
+    }
+}
+
+impl fmt::Display for SpeakMedium {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Expression: put something into words, to a target, over a medium.
+///
+/// This is the one expression action Core has. `SendMessage` and `ReachOut` used
+/// to be two variants for the same act, which is why the *same* phone call had
+/// different ceiling treatment depending on which road it took (台账 §2.2). The
+/// target and the medium are now **data**, so a new landing place or a new
+/// medium is a declaration plus data rather than a new Core variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SendMessageAction {
-    pub conversation_id: ConversationId,
+pub struct SpeakAction {
+    pub target: SpeakTarget,
+    pub medium: SpeakMedium,
     pub content: MessageContent,
+    /// Whether this is *this* turn's own visible output.
+    ///
+    /// 台账 §6.1 / §6.2, two facts that used to be told apart only by the
+    /// variant: a turn that has read a stranger's text must still be able to
+    /// answer the person talking to her, and Core must know what this turn
+    /// actually said. `ProposedAction::classify` carries it into
+    /// `ActionClass::Expression { is_turn_output }`.
+    pub is_turn_output: bool,
+    /// Which message this replies to. Only the turn's own output may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<MessageId>,
+    /// Why she is reaching out. Only a proactive contact has one, and it must:
+    /// it is what the host logs and what the "should this be a call" judgement
+    /// reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motive: Option<ProactiveMotive>,
     pub metadata: ActionMetadata,
 }
 
-impl<'de> Deserialize<'de> for SendMessageAction {
+impl<'de> Deserialize<'de> for SpeakAction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -232,201 +323,120 @@ impl<'de> Deserialize<'de> for SendMessageAction {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
-            conversation_id: ConversationId,
+            target: SpeakTarget,
+            #[serde(default)]
+            medium: SpeakMedium,
             content: MessageContent,
+            is_turn_output: bool,
+            #[serde(default)]
             reply_to: Option<MessageId>,
+            #[serde(default)]
+            motive: Option<ProactiveMotive>,
             metadata: ActionMetadata,
         }
 
         let wire = Wire::deserialize(deserializer)?;
         Self::with_metadata(
-            wire.conversation_id,
+            wire.target,
+            wire.medium,
             wire.content,
+            wire.is_turn_output,
             wire.reply_to,
+            wire.motive,
             wire.metadata,
         )
         .map_err(serde::de::Error::custom)
     }
 }
 
-impl SendMessageAction {
-    pub fn new(
+impl SpeakAction {
+    /// The turn's own reply, to the conversation it belongs to.
+    pub fn reply(
         conversation_id: ConversationId,
         content: MessageContent,
     ) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(conversation_id, content, None, ActionMetadata::new()?)
+        Self::reply_with_metadata(conversation_id, content, None, ActionMetadata::new()?)
     }
 
-    pub fn with_metadata(
+    pub fn reply_with_metadata(
         conversation_id: ConversationId,
         content: MessageContent,
         reply_to: Option<MessageId>,
         metadata: ActionMetadata,
     ) -> Result<Self, ActionValidationError> {
-        let action = Self {
-            conversation_id,
+        Self::with_metadata(
+            SpeakTarget::Conversation(conversation_id),
+            SpeakMedium::Message,
             content,
+            true,
             reply_to,
+            None,
             metadata,
-        };
-        action.validate()?;
-        Ok(action)
-    }
-
-    pub fn from_text(
-        conversation_id: ConversationId,
-        text: impl Into<String>,
-    ) -> Result<Self, ActionValidationError> {
-        Self::new(conversation_id, MessageContent::text(text))
-    }
-
-    #[must_use]
-    pub fn with_reply_to(mut self, reply_to: Option<MessageId>) -> Self {
-        self.reply_to = reply_to;
-        self
-    }
-
-    #[must_use]
-    pub fn with_action_metadata(mut self, metadata: ActionMetadata) -> Self {
-        self.metadata = metadata;
-        self
-    }
-
-    pub fn validate(&self) -> Result<(), ActionValidationError> {
-        self.metadata.validate()?;
-        validate_message(&self.content)
-    }
-
-    #[must_use]
-    pub const fn action_id(&self) -> ActionId {
-        self.metadata.action_id
-    }
-
-    #[must_use]
-    pub fn idempotency_key(&self) -> &str {
-        &self.metadata.idempotency_key
-    }
-
-    #[must_use]
-    pub const fn issued_at(&self) -> DateTime<Utc> {
-        self.metadata.issued_at
-    }
-
-    #[must_use]
-    pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.metadata.expires_at
-    }
-
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.metadata.generation
-    }
-
-    #[must_use]
-    pub const fn actor(&self) -> Option<PersonId> {
-        self.metadata.actor
-    }
-}
-
-/// A high-level request to contact a person.  The host resolves the person to
-/// a currently deliverable conversation or channel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReachOutAction {
-    pub person_id: PersonId,
-    pub message: MessageContent,
-    pub motive: ProactiveMotive,
-    /// 用哪种媒介接触他。`Call` 时 `message` 是电话里的开场白。
-    ///
-    /// 它必须随动作一路传到宿主：宿主是唯一知道"我到底能不能拨出去"的一侧，
-    /// 而 Core 是唯一能决定"这次该不该用电话"的一侧。
-    #[serde(default)]
-    pub medium: crate::ReachOutMedium,
-    pub metadata: ActionMetadata,
-}
-
-impl<'de> Deserialize<'de> for ReachOutAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            person_id: PersonId,
-            message: MessageContent,
-            motive: ProactiveMotive,
-            /// 老载荷没有这个字段；缺省即"发消息"。
-            #[serde(default)]
-            medium: crate::ReachOutMedium,
-            metadata: ActionMetadata,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::with_medium(
-            wire.person_id,
-            wire.message,
-            wire.motive,
-            wire.medium,
-            wire.metadata,
         )
-        .map_err(serde::de::Error::custom)
     }
-}
 
-impl ReachOutAction {
-    pub fn new(
+    /// A proactive contact: not this turn's output, so it states a motive.
+    pub fn proactive(
         person_id: PersonId,
-        message: MessageContent,
+        content: MessageContent,
         motive: ProactiveMotive,
+        medium: SpeakMedium,
     ) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(person_id, message, motive, ActionMetadata::new()?)
+        Self::proactive_with_metadata(person_id, content, motive, medium, ActionMetadata::new()?)
     }
 
-    pub fn from_intent(intent: crate::ReachOutIntent) -> Result<Self, ActionValidationError> {
-        let (person_id, message, motive, _, medium) = intent.into_parts();
-        Self::with_medium(person_id, message, motive, medium, ActionMetadata::new()?)
+    pub fn proactive_with_metadata(
+        person_id: PersonId,
+        content: MessageContent,
+        motive: ProactiveMotive,
+        medium: SpeakMedium,
+        metadata: ActionMetadata,
+    ) -> Result<Self, ActionValidationError> {
+        Self::with_metadata(
+            SpeakTarget::Person(person_id),
+            medium,
+            content,
+            false,
+            None,
+            Some(motive),
+            metadata,
+        )
+    }
+
+    /// 从一个主动接触的机会构造。机会携带的是"对谁、为什么"，说什么由调用方给。
+    pub fn from_opportunity(
+        opportunity: crate::ProactiveOpportunity,
+        content: MessageContent,
+        medium: SpeakMedium,
+    ) -> Result<Self, ActionValidationError> {
+        Self::proactive(
+            opportunity.person_id(),
+            content,
+            opportunity.motive(),
+            medium,
+        )
     }
 
     pub fn with_metadata(
-        person_id: PersonId,
-        message: MessageContent,
-        motive: ProactiveMotive,
-        metadata: ActionMetadata,
-    ) -> Result<Self, ActionValidationError> {
-        Self::with_medium(
-            person_id,
-            message,
-            motive,
-            crate::ReachOutMedium::Message,
-            metadata,
-        )
-    }
-
-    pub fn with_medium(
-        person_id: PersonId,
-        message: MessageContent,
-        motive: ProactiveMotive,
-        medium: crate::ReachOutMedium,
+        target: SpeakTarget,
+        medium: SpeakMedium,
+        content: MessageContent,
+        is_turn_output: bool,
+        reply_to: Option<MessageId>,
+        motive: Option<ProactiveMotive>,
         metadata: ActionMetadata,
     ) -> Result<Self, ActionValidationError> {
         let action = Self {
-            person_id,
-            message,
-            motive,
+            target,
             medium,
+            content,
+            is_turn_output,
+            reply_to,
+            motive,
             metadata,
         };
         action.validate()?;
         Ok(action)
-    }
-
-    pub fn from_text(
-        person_id: PersonId,
-        text: impl Into<String>,
-        motive: ProactiveMotive,
-    ) -> Result<Self, ActionValidationError> {
-        Self::new(person_id, MessageContent::text(text), motive)
     }
 
     #[must_use]
@@ -437,13 +447,49 @@ impl ReachOutAction {
 
     pub fn validate(&self) -> Result<(), ActionValidationError> {
         self.metadata.validate()?;
-        validate_message(&self.message)?;
+        validate_message(&self.content)?;
         // 从动作这头进来的内容也要过同一道判据：宿主收到的是动作，
         // 反序列化路径不能比意图路径宽松。
-        crate::proactive::validate_reach_out_medium(self.medium, &self.message)
-            .map_err(ActionValidationError::Proactive)
+        crate::proactive::validate_speak_medium(self.medium, &self.content)
+            .map_err(ActionValidationError::Proactive)?;
+        if self.is_turn_output {
+            // "回复"这个词的含义就是"本会话的一条消息"。构造出一个不是的，
+            // 宿主就会照字面意思把它当成这一轮的产出送出去。
+            if !matches!(self.target, SpeakTarget::Conversation(_))
+                || self.medium != SpeakMedium::Message
+            {
+                return Err(ActionValidationError::TurnOutputMustBeAMessageToAConversation);
+            }
+        } else if self.motive.is_none() {
+            // 主动接触必须说明动机：宿主拿它记日志，也拿它判"该不该打电话"。
+            return Err(ActionValidationError::ProactiveContactNeedsAMotive);
+        }
+        if self.reply_to.is_some() && !self.is_turn_output {
+            return Err(ActionValidationError::ReplyRequiresTurnOutput);
+        }
+        Ok(())
     }
 
+    /// 目标是本会话时的会话 id（回复）。
+    #[must_use]
+    pub const fn conversation_id(&self) -> Option<ConversationId> {
+        match self.target {
+            SpeakTarget::Conversation(conversation_id) => Some(conversation_id),
+            SpeakTarget::Person(_) => None,
+        }
+    }
+
+    /// 目标是人时的那个人（主动接触）。
+    #[must_use]
+    pub const fn person_id(&self) -> Option<PersonId> {
+        match self.target {
+            SpeakTarget::Conversation(_) => None,
+            SpeakTarget::Person(person_id) => Some(person_id),
+        }
+    }
+
+    // 这一份是手写的，不是 `metadata_accessors!()`：宏在下面才定义，而
+    // `macro_rules!` 在同一模块里按文本顺序生效。
     #[must_use]
     pub const fn action_id(&self) -> ActionId {
         self.metadata.action_id
@@ -780,8 +826,9 @@ impl<'de> Deserialize<'de> for CancelGoalAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ProposedAction {
-    SendMessage(SendMessageAction),
-    ReachOut(ReachOutAction),
+    /// 表达（台账 §1）。
+    Speak(SpeakAction),
+    /// 作为（台账 §1）。
     UseTool(ToolAction),
     CreateOpenLoop(CreateOpenLoopAction),
     ResolveOpenLoop(ResolveOpenLoopAction),
@@ -791,19 +838,41 @@ pub enum ProposedAction {
 }
 
 impl ProposedAction {
+    /// 表达：给某个目标，用某种媒介，说出某个内容（台账 §1 / §1.2）。
+    pub fn speak(
+        target: SpeakTarget,
+        medium: SpeakMedium,
+        content: MessageContent,
+        is_turn_output: bool,
+        motive: Option<ProactiveMotive>,
+    ) -> Result<Self, ActionValidationError> {
+        SpeakAction::with_metadata(
+            target,
+            medium,
+            content,
+            is_turn_output,
+            None,
+            motive,
+            ActionMetadata::new()?,
+        )
+        .map(Self::Speak)
+    }
+
+    /// 回复：这一轮的可见产出。
     pub fn send_message(
         conversation_id: ConversationId,
         content: MessageContent,
     ) -> Result<Self, ActionValidationError> {
-        SendMessageAction::new(conversation_id, content).map(Self::SendMessage)
+        SpeakAction::reply(conversation_id, content).map(Self::Speak)
     }
 
+    /// 主动接触一个人。
     pub fn reach_out(
         person_id: PersonId,
         message: MessageContent,
         motive: ProactiveMotive,
     ) -> Result<Self, ActionValidationError> {
-        ReachOutAction::new(person_id, message, motive).map(Self::ReachOut)
+        SpeakAction::proactive(person_id, message, motive, SpeakMedium::Message).map(Self::Speak)
     }
 
     pub fn use_tool(
@@ -838,8 +907,7 @@ impl ProposedAction {
     #[must_use]
     pub fn with_actor(mut self, actor: PersonId) -> Self {
         match &mut self {
-            Self::SendMessage(action) => action.metadata.actor = Some(actor),
-            Self::ReachOut(action) => action.metadata.actor = Some(actor),
+            Self::Speak(action) => action.metadata.actor = Some(actor),
             Self::UseTool(action) => action.metadata.actor = Some(actor),
             Self::CreateOpenLoop(action) => action.metadata.actor = Some(actor),
             Self::ResolveOpenLoop(action) => action.metadata.actor = Some(actor),
@@ -852,8 +920,7 @@ impl ProposedAction {
 
     pub fn validate(&self) -> Result<(), ActionValidationError> {
         match self {
-            Self::SendMessage(action) => action.validate(),
-            Self::ReachOut(action) => action.validate(),
+            Self::Speak(action) => action.validate(),
             Self::UseTool(action) => action.validate(),
             Self::CreateOpenLoop(action) => action.validate(),
             Self::ResolveOpenLoop(action) => action.validate(),
@@ -866,8 +933,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn action_id(&self) -> Option<ActionId> {
         match self {
-            Self::SendMessage(action) => Some(action.action_id()),
-            Self::ReachOut(action) => Some(action.action_id()),
+            Self::Speak(action) => Some(action.action_id()),
             Self::UseTool(action) => Some(action.action_id()),
             Self::CreateOpenLoop(action) => Some(action.action_id()),
             Self::ResolveOpenLoop(action) => Some(action.action_id()),
@@ -880,8 +946,7 @@ impl ProposedAction {
     #[must_use]
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
-            Self::SendMessage(action) => Some(action.idempotency_key()),
-            Self::ReachOut(action) => Some(action.idempotency_key()),
+            Self::Speak(action) => Some(action.idempotency_key()),
             Self::UseTool(action) => Some(action.idempotency_key()),
             Self::CreateOpenLoop(action) => Some(action.idempotency_key()),
             Self::ResolveOpenLoop(action) => Some(action.idempotency_key()),
@@ -894,8 +959,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn issued_at(&self) -> Option<DateTime<Utc>> {
         match self {
-            Self::SendMessage(action) => Some(action.issued_at()),
-            Self::ReachOut(action) => Some(action.issued_at()),
+            Self::Speak(action) => Some(action.issued_at()),
             Self::UseTool(action) => Some(action.issued_at()),
             Self::CreateOpenLoop(action) => Some(action.issued_at()),
             Self::ResolveOpenLoop(action) => Some(action.issued_at()),
@@ -908,8 +972,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
         match self {
-            Self::SendMessage(action) => action.expires_at(),
-            Self::ReachOut(action) => action.expires_at(),
+            Self::Speak(action) => action.expires_at(),
             Self::UseTool(action) => action.expires_at(),
             Self::CreateOpenLoop(action) => action.expires_at(),
             Self::ResolveOpenLoop(action) => action.expires_at(),
@@ -922,8 +985,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn generation(&self) -> Option<u64> {
         match self {
-            Self::SendMessage(action) => Some(action.generation()),
-            Self::ReachOut(action) => Some(action.generation()),
+            Self::Speak(action) => Some(action.generation()),
             Self::UseTool(action) => Some(action.generation()),
             Self::CreateOpenLoop(action) => Some(action.generation()),
             Self::ResolveOpenLoop(action) => Some(action.generation()),
@@ -936,8 +998,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn actor(&self) -> Option<PersonId> {
         match self {
-            Self::SendMessage(action) => action.actor(),
-            Self::ReachOut(action) => action.actor(),
+            Self::Speak(action) => action.actor(),
             Self::UseTool(action) => action.actor(),
             Self::CreateOpenLoop(action) => action.actor(),
             Self::ResolveOpenLoop(action) => action.actor(),
@@ -950,8 +1011,7 @@ impl ProposedAction {
     #[must_use]
     pub const fn scope(&self) -> ActionScope {
         match self {
-            Self::SendMessage(action) => ActionScope::Conversation(action.conversation_id),
-            Self::ReachOut(action) => ActionScope::Person(action.person_id),
+            Self::Speak(action) => action.target.scope(),
             Self::UseTool(action) => action.scope,
             Self::CreateOpenLoop(action) => ActionScope::for_open_loop_owner(action.draft.owner()),
             Self::ResolveOpenLoop(action) => ActionScope::for_open_loop_owner(action.owner),
@@ -985,11 +1045,8 @@ impl ProposedAction {
     #[must_use]
     pub fn classify(&self) -> ActionClass<'_> {
         match self {
-            Self::SendMessage(_) => ActionClass::Expression {
-                is_turn_output: true,
-            },
-            Self::ReachOut(_) => ActionClass::Expression {
-                is_turn_output: false,
+            Self::Speak(action) => ActionClass::Expression {
+                is_turn_output: action.is_turn_output,
             },
             Self::UseTool(action) => ActionClass::Act {
                 tool_name: &action.tool_name,
@@ -1017,10 +1074,10 @@ pub enum ActionClass<'a> {
     Expression {
         /// Whether this is *this* turn's own visible output.
         ///
-        /// A reply is (`SendMessage`); a proactive reach-out is not
-        /// (`ReachOut`). Both are expression, and both are exempt from the
-        /// ceiling — the flag is what lets the two be told apart without
-        /// re-deriving it from the variant.
+        /// A reply is (`SpeakAction::reply`); a proactive reach-out is not
+        /// (`SpeakAction::proactive`). Both are expression, and both are exempt
+        /// from the ceiling — the flag is what lets the two be told apart
+        /// without re-deriving it from the variant.
         is_turn_output: bool,
     },
     /// **Act** (台账 §1). Core knows only a name plus one host declaration, so
@@ -1050,6 +1107,14 @@ pub enum ActionValidationError {
     InvalidMessageContent(MessageValidationError),
     #[error("action is not valid for proactive reach-out: {0}")]
     Proactive(crate::ProactiveValidationError),
+    /// "回复"的含义就是本会话的一条消息；构造出别的形状，宿主会照字面意思相信它。
+    #[error("the turn's own output must be a message to a conversation")]
+    TurnOutputMustBeAMessageToAConversation,
+    /// 主动接触必须说明动机：宿主拿它记日志，也拿它判"该不该打电话"。
+    #[error("a proactive contact must state a motive")]
+    ProactiveContactNeedsAMotive,
+    #[error("only the turn's own output may reply to a message")]
+    ReplyRequiresTurnOutput,
     #[error("action idempotency key must not be empty")]
     EmptyIdempotencyKey,
     #[error("action idempotency key is {length} bytes, above maximum {maximum}")]
@@ -1172,15 +1237,16 @@ mod tests {
     fn actions_reject_invalid_content_and_metadata() {
         let conversation = ConversationId::new();
         assert_eq!(
-            SendMessageAction::new(conversation, MessageContent::text("  "))
+            SpeakAction::reply(conversation, MessageContent::text("  "))
                 .expect_err("blank action should fail"),
             ActionValidationError::EmptyMessage
         );
         assert_eq!(
-            ReachOutAction::new(
+            SpeakAction::proactive(
                 PersonId::new(),
                 MessageContent::text("bad\0message"),
                 ProactiveMotive::CheckIn,
+                SpeakMedium::Message,
             )
             .expect_err("NUL action should fail"),
             ActionValidationError::MessageContainsNul
@@ -1188,15 +1254,25 @@ mod tests {
 
         // 电话只承载说话：非语音内容当电话发要在这里被拦下，当消息发则可以。
         assert_eq!(
-            ReachOutAction::with_medium(
+            SpeakAction::proactive_with_metadata(
                 PersonId::new(),
                 MessageContent::sticker("cat", "猫猫歪头"),
                 ProactiveMotive::Share,
-                crate::ReachOutMedium::Call,
+                SpeakMedium::Call,
                 ActionMetadata::new().expect("metadata"),
             )
             .expect_err("电话承载不了表情"),
             ActionValidationError::Proactive(crate::ProactiveValidationError::CallRequiresSpeech)
+        );
+        assert!(
+            SpeakAction::proactive(
+                PersonId::new(),
+                MessageContent::sticker("cat", "猫猫歪头"),
+                ProactiveMotive::Share,
+                SpeakMedium::Message,
+            )
+            .is_ok(),
+            "同样的内容当消息发是允许的——限制只针对电话"
         );
 
         let now = Utc::now();
@@ -1204,7 +1280,7 @@ mod tests {
             .expect("valid metadata")
             .with_expiry(Some(now - Duration::seconds(1)));
         assert_eq!(
-            SendMessageAction::with_metadata(
+            SpeakAction::reply_with_metadata(
                 conversation,
                 MessageContent::text("hello"),
                 None,
@@ -1215,34 +1291,111 @@ mod tests {
         );
     }
 
-    /// 媒介必须从意图一路活到**动作**——宿主是照动作办事的。
+    /// 形状上的自相矛盾必须**构造不出来**，而不是等宿主去猜。
+    ///
+    /// 收口之后 `is_turn_output` 是一个字段：它和"目标是人"、"媒介是电话"、
+    /// "没有动机"这几种组合放在一起就是自相矛盾的。以前变体本身就排除了这些
+    /// 组合，所以这些判据必须补回来——否则宿主会照字面意思相信那个字段。
+    #[test]
+    fn a_speak_action_cannot_be_both_output_and_proactive() {
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        assert!(matches!(
+            SpeakAction::proactive(
+                person,
+                MessageContent::text("hi"),
+                ProactiveMotive::CheckIn,
+                SpeakMedium::Call,
+            )
+            .map(|action| action.is_turn_output),
+            Ok(false)
+        ));
+        // 主动接触没有动机 → 拒绝。
+        assert_eq!(
+            SpeakAction::with_metadata(
+                SpeakTarget::Person(person),
+                SpeakMedium::Message,
+                MessageContent::text("hi"),
+                false,
+                None,
+                None,
+                ActionMetadata::new().expect("metadata"),
+            )
+            .expect_err("proactive contact must state a motive"),
+            ActionValidationError::ProactiveContactNeedsAMotive
+        );
+        // "回复"必须是本会话的一条消息。
+        assert_eq!(
+            SpeakAction::with_metadata(
+                SpeakTarget::Person(person),
+                SpeakMedium::Message,
+                MessageContent::text("hi"),
+                true,
+                None,
+                None,
+                ActionMetadata::new().expect("metadata"),
+            )
+            .expect_err("a reply cannot be addressed to a person"),
+            ActionValidationError::TurnOutputMustBeAMessageToAConversation
+        );
+        assert_eq!(
+            SpeakAction::with_metadata(
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Call,
+                MessageContent::text("hi"),
+                true,
+                None,
+                None,
+                ActionMetadata::new().expect("metadata"),
+            )
+            .expect_err("a reply cannot be a call"),
+            ActionValidationError::TurnOutputMustBeAMessageToAConversation
+        );
+        // 只有本轮产出可以引用某条消息。
+        assert_eq!(
+            SpeakAction::with_metadata(
+                SpeakTarget::Person(person),
+                SpeakMedium::Message,
+                MessageContent::text("hi"),
+                false,
+                Some(crate::MessageId::new()),
+                Some(ProactiveMotive::CheckIn),
+                ActionMetadata::new().expect("metadata"),
+            )
+            .expect_err("proactive contact cannot reply"),
+            ActionValidationError::ReplyRequiresTurnOutput
+        );
+    }
+
+    /// 媒介与目标必须活过一次序列化往返——宿主是照动作办事的。
     ///
     /// 这条漏了的话，Core 决定"打电话"、宿主收到的是一个普通消息动作，
     /// 于是"她想打给你"变成"她给你发了句话"，而且没有任何地方报错。
     #[test]
-    fn the_reach_out_medium_reaches_the_action_and_survives_a_round_trip() {
-        use crate::proactive::{ProactiveMotive, ReachOutIntent, ReachOutMedium};
+    fn the_speak_target_and_medium_survive_a_round_trip() {
         let person = PersonId::new();
-        let intent = ReachOutIntent::from_parts_with_medium(
+        let action = SpeakAction::proactive(
             person,
             MessageContent::text("喂，是我"),
             ProactiveMotive::CheckIn,
-            ReachOutMedium::Call,
+            SpeakMedium::Call,
         )
-        .expect("valid intent");
-        let action = ReachOutAction::from_intent(intent).expect("intent to action");
-        assert_eq!(action.medium, ReachOutMedium::Call);
-        assert_eq!(action.person_id, person);
+        .expect("valid action");
+        assert_eq!(action.medium, SpeakMedium::Call);
+        assert_eq!(action.target, SpeakTarget::Person(person));
+        assert_eq!(action.person_id(), Some(person));
+        assert_eq!(action.conversation_id(), None);
 
-        let encoded = serde_json::to_string(&ProposedAction::ReachOut(action.clone()))
+        let encoded = serde_json::to_string(&ProposedAction::Speak(action.clone()))
             .expect("serialize action");
         let decoded: ProposedAction = serde_json::from_str(&encoded).expect("deserialize action");
         match decoded {
-            ProposedAction::ReachOut(decoded) => {
-                assert_eq!(decoded.medium, ReachOutMedium::Call, "媒介在动作往返里丢了");
+            ProposedAction::Speak(decoded) => {
+                assert_eq!(decoded.medium, SpeakMedium::Call, "媒介在动作往返里丢了");
+                assert_eq!(decoded.target, SpeakTarget::Person(person), "目标丢了");
                 assert_eq!(decoded, action);
             }
-            other => panic!("解出来不是 ReachOut: {other:?}"),
+            other => panic!("解出来不是 Speak: {other:?}"),
         }
 
         // 老动作载荷（没有 medium）必须当成消息。
@@ -1250,23 +1403,23 @@ mod tests {
         assert_ne!(legacy, encoded, "老载荷构造失败，判据失效");
         let decoded: ProposedAction = serde_json::from_str(&legacy).expect("老载荷该能读");
         match decoded {
-            ProposedAction::ReachOut(decoded) => {
-                assert_eq!(decoded.medium, ReachOutMedium::Message)
-            }
-            other => panic!("解出来不是 ReachOut: {other:?}"),
+            ProposedAction::Speak(decoded) => assert_eq!(decoded.medium, SpeakMedium::Message),
+            other => panic!("解出来不是 Speak: {other:?}"),
         }
     }
 
     #[test]
     fn proposed_action_serializes_with_stable_variant_names() {
-        let action = ProposedAction::reach_out(
-            PersonId::new(),
+        let action = ProposedAction::speak(
+            SpeakTarget::Person(PersonId::new()),
+            SpeakMedium::Call,
             MessageContent::text("hello"),
-            ProactiveMotive::Curiosity,
+            false,
+            Some(ProactiveMotive::Curiosity),
         )
         .expect("valid action");
         let encoded = serde_json::to_string(&action).expect("serialize action");
-        assert!(encoded.contains("reach_out"));
+        assert!(encoded.contains("speak"));
         let decoded: ProposedAction = serde_json::from_str(&encoded).expect("decode action");
         assert_eq!(decoded, action);
     }

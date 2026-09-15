@@ -1,13 +1,14 @@
 //! Platform-neutral cognitive intents.
 
 use crate::action::{
-    ActionScope, ActionValidationError, CancelGoalAction, CreateOpenLoopAction, ProposedAction,
-    ResolveOpenLoopAction, SendMessageAction, StartGoalAction, ToolAction,
+    ActionMetadata, ActionScope, ActionValidationError, CancelGoalAction, CreateOpenLoopAction,
+    ProposedAction, ResolveOpenLoopAction, SpeakAction, SpeakMedium, SpeakTarget, StartGoalAction,
+    ToolAction,
 };
 use crate::goal::{GoalDraft, GoalOwner};
 use crate::open_loop::{OpenLoopDraft, OpenLoopOwner};
-use crate::proactive::{ProactiveValidationError, ReachOutIntent};
-use crate::{ConversationId, GoalId, MessageContent, MessageId, OpenLoopId};
+use crate::proactive::{ProactiveMotive, ProactiveValidationError};
+use crate::{ConversationId, GoalId, MessageContent, MessageId, OpenLoopId, PersonId};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
@@ -26,12 +27,20 @@ pub enum ToolNotificationPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum CognitiveIntent {
-    SendMessage {
-        conversation_id: ConversationId,
+    /// 表达（台账 §1）：把某个东西说出来，给某个目标，用某种媒介。
+    ///
+    /// 以前这里是 `SendMessage` 与 `ReachOut` 两个变体，于是目标与媒介被编码进
+    /// **种类**里；现在它们是数据，加一个新落点或新媒介不需要动 Core 的类型。
+    Speak {
+        target: SpeakTarget,
+        medium: SpeakMedium,
         content: MessageContent,
+        /// 是不是**这一轮**她自己的可见产出（回复）。见台账 §6.1 / §6.2。
+        is_turn_output: bool,
         reply_to: Option<MessageId>,
+        /// 主动接触的动机。非本轮产出必须有。
+        motive: Option<ProactiveMotive>,
     },
-    ReachOut(ReachOutIntent),
     UseTool {
         tool_name: String,
         input: String,
@@ -61,12 +70,18 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
         #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
         #[serde(deny_unknown_fields)]
         enum Wire {
-            SendMessage {
-                conversation_id: ConversationId,
+            Speak {
+                target: SpeakTarget,
+                /// 老载荷里没有这个字段；缺省即"发消息"，所以是向后兼容的。
+                #[serde(default)]
+                medium: SpeakMedium,
                 content: MessageContent,
+                is_turn_output: bool,
+                #[serde(default)]
                 reply_to: Option<MessageId>,
+                #[serde(default)]
+                motive: Option<ProactiveMotive>,
             },
-            ReachOut(ReachOutIntent),
             UseTool {
                 tool_name: String,
                 input: String,
@@ -88,16 +103,21 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
         }
 
         let intent = match Wire::deserialize(deserializer)? {
-            Wire::SendMessage {
-                conversation_id,
+            Wire::Speak {
+                target,
+                medium,
                 content,
+                is_turn_output,
                 reply_to,
-            } => Self::SendMessage {
-                conversation_id,
+                motive,
+            } => Self::Speak {
+                target,
+                medium,
                 content,
+                is_turn_output,
                 reply_to,
+                motive,
             },
-            Wire::ReachOut(intent) => Self::ReachOut(intent),
             Wire::UseTool {
                 tool_name,
                 input,
@@ -127,11 +147,16 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
 }
 
 impl CognitiveIntent {
-    pub fn send_message(conversation_id: ConversationId, content: MessageContent) -> Self {
-        Self::SendMessage {
-            conversation_id,
+    /// 回复：这一轮的可见产出（台账 §6.2）。
+    #[must_use]
+    pub fn reply(conversation_id: ConversationId, content: MessageContent) -> Self {
+        Self::Speak {
+            target: SpeakTarget::Conversation(conversation_id),
+            medium: SpeakMedium::Message,
             content,
+            is_turn_output: true,
             reply_to: None,
+            motive: None,
         }
     }
 
@@ -141,16 +166,32 @@ impl CognitiveIntent {
         content: MessageContent,
         reply_to: Option<MessageId>,
     ) -> Self {
-        Self::SendMessage {
-            conversation_id,
+        Self::Speak {
+            target: SpeakTarget::Conversation(conversation_id),
+            medium: SpeakMedium::Message,
             content,
+            is_turn_output: true,
             reply_to,
+            motive: None,
         }
     }
 
+    /// 主动接触一个人：不是本轮产出，因此带动机。
     #[must_use]
-    pub fn reach_out(intent: ReachOutIntent) -> Self {
-        Self::ReachOut(intent)
+    pub fn proactive(
+        person_id: PersonId,
+        content: MessageContent,
+        motive: ProactiveMotive,
+        medium: SpeakMedium,
+    ) -> Self {
+        Self::Speak {
+            target: SpeakTarget::Person(person_id),
+            medium,
+            content,
+            is_turn_output: false,
+            reply_to: None,
+            motive: Some(motive),
+        }
     }
 
     #[must_use]
@@ -212,15 +253,23 @@ impl CognitiveIntent {
 
     pub fn validate(&self) -> Result<(), IntentValidationError> {
         match self {
-            Self::SendMessage {
-                conversation_id,
+            Self::Speak {
+                target,
+                medium,
                 content,
+                is_turn_output,
                 reply_to,
-            } => SendMessageAction::new(*conversation_id, content.clone())
-                .map(|action| action.with_reply_to(*reply_to))
-                .map(|_| ())
-                .map_err(IntentValidationError::Action),
-            Self::ReachOut(intent) => intent.validate().map_err(IntentValidationError::Proactive),
+                motive,
+            } => speak_action(
+                *target,
+                *medium,
+                content.clone(),
+                *is_turn_output,
+                *reply_to,
+                *motive,
+            )
+            .map(|_| ())
+            .map_err(IntentValidationError::Action),
             Self::UseTool {
                 tool_name,
                 input,
@@ -251,16 +300,23 @@ impl CognitiveIntent {
     pub fn propose_action(&self) -> Result<ProposedAction, IntentValidationError> {
         self.validate()?;
         match self {
-            Self::SendMessage {
-                conversation_id,
+            Self::Speak {
+                target,
+                medium,
                 content,
+                is_turn_output,
                 reply_to,
-            } => SendMessageAction::new(*conversation_id, content.clone())
-                .map(|action| ProposedAction::SendMessage(action.with_reply_to(*reply_to)))
-                .map_err(IntentValidationError::Action),
-            Self::ReachOut(intent) => crate::ReachOutAction::from_intent(intent.clone())
-                .map(ProposedAction::ReachOut)
-                .map_err(IntentValidationError::Action),
+                motive,
+            } => speak_action(
+                *target,
+                *medium,
+                content.clone(),
+                *is_turn_output,
+                *reply_to,
+                *motive,
+            )
+            .map(ProposedAction::Speak)
+            .map_err(IntentValidationError::Action),
             Self::UseTool {
                 tool_name,
                 input,
@@ -291,10 +347,7 @@ impl CognitiveIntent {
     #[must_use]
     pub const fn action_scope(&self) -> ActionScope {
         match self {
-            Self::SendMessage {
-                conversation_id, ..
-            } => ActionScope::Conversation(*conversation_id),
-            Self::ReachOut(intent) => ActionScope::Person(intent.person_id()),
+            Self::Speak { target, .. } => target.scope(),
             Self::UseTool { scope, .. } => *scope,
             Self::CreateOpenLoop(draft) => ActionScope::for_open_loop_owner(draft.owner()),
             Self::ResolveOpenLoop { owner, .. } => ActionScope::for_open_loop_owner(*owner),
@@ -316,6 +369,26 @@ impl CognitiveIntent {
     }
 }
 
+/// 意图 → 表达动作。校验只写一份，`validate` 与 `propose_action` 都走它。
+fn speak_action(
+    target: SpeakTarget,
+    medium: SpeakMedium,
+    content: MessageContent,
+    is_turn_output: bool,
+    reply_to: Option<MessageId>,
+    motive: Option<ProactiveMotive>,
+) -> Result<SpeakAction, ActionValidationError> {
+    SpeakAction::with_metadata(
+        target,
+        medium,
+        content,
+        is_turn_output,
+        reply_to,
+        motive,
+        ActionMetadata::new()?,
+    )
+}
+
 impl TryFrom<CognitiveIntent> for ProposedAction {
     type Error = IntentValidationError;
 
@@ -335,7 +408,7 @@ pub enum IntentValidationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GoalKind, OpenLoopKind, PersonId, ProactiveMotive, ProactiveOpportunity};
+    use crate::{GoalKind, OpenLoopKind, PersonId, ProactiveMotive};
 
     #[test]
     fn intent_conversion_keeps_platform_neutral_targets() {
@@ -345,35 +418,63 @@ mod tests {
             MessageContent::text("answer"),
             Some(MessageId::new()),
         );
-        let ProposedAction::SendMessage(action) = intent.propose_action().expect("valid intent")
-        else {
-            panic!("intent should become a send-message action");
+        let ProposedAction::Speak(action) = intent.propose_action().expect("valid intent") else {
+            panic!("intent should become a speak action");
         };
-        assert_eq!(action.conversation_id, conversation);
+        assert_eq!(action.target, SpeakTarget::Conversation(conversation));
+        assert!(action.is_turn_output);
         assert!(action.reply_to.is_some());
     }
 
     #[test]
-    fn reach_out_intent_conversion_preserves_motive() {
+    fn proactive_intent_conversion_preserves_target_motive_and_medium() {
         let person = PersonId::new();
-        let opportunity = ProactiveOpportunity::new(person, ProactiveMotive::Share, 70, None)
-            .expect("valid opportunity");
-        let reach_out =
-            ReachOutIntent::new(opportunity, MessageContent::text("look")).expect("valid intent");
-        let ProposedAction::ReachOut(action) = CognitiveIntent::reach_out(reach_out)
-            .propose_action()
-            .expect("valid intent")
-        else {
-            panic!("intent should become reach-out action");
+        let intent = CognitiveIntent::proactive(
+            person,
+            MessageContent::text("look"),
+            ProactiveMotive::Share,
+            SpeakMedium::Call,
+        );
+        let ProposedAction::Speak(action) = intent.propose_action().expect("valid intent") else {
+            panic!("intent should become a speak action");
         };
-        assert_eq!(action.person_id, person);
-        assert_eq!(action.motive, ProactiveMotive::Share);
+        assert_eq!(action.target, SpeakTarget::Person(person));
+        assert!(!action.is_turn_output);
+        assert_eq!(action.motive, Some(ProactiveMotive::Share));
+        assert_eq!(action.medium, SpeakMedium::Call);
+    }
+
+    #[test]
+    fn an_intent_cannot_be_both_output_and_proactive() {
+        // 两个属性互斥，而且错的形状必须**构造不出来**，不是等宿主去猜。
+        let target = SpeakTarget::Conversation(ConversationId::new());
+        assert!(matches!(
+            speak_action(
+                target,
+                SpeakMedium::Message,
+                MessageContent::text("hi"),
+                false,
+                None,
+                None,
+            ),
+            Err(ActionValidationError::ProactiveContactNeedsAMotive)
+        ));
+        assert!(matches!(
+            speak_action(
+                SpeakTarget::Person(PersonId::new()),
+                SpeakMedium::Message,
+                MessageContent::text("hi"),
+                true,
+                None,
+                None,
+            ),
+            Err(ActionValidationError::TurnOutputMustBeAMessageToAConversation)
+        ));
     }
 
     #[test]
     fn intent_deserialization_cannot_bypass_content_validation() {
-        let intent =
-            CognitiveIntent::send_message(ConversationId::new(), MessageContent::text("hello"));
+        let intent = CognitiveIntent::reply(ConversationId::new(), MessageContent::text("hello"));
         let mut encoded = serde_json::to_value(intent).expect("serialize intent");
         encoded["payload"]["content"]["text"] = serde_json::json!(" ");
         assert!(serde_json::from_value::<CognitiveIntent>(encoded).is_err());

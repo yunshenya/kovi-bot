@@ -33,11 +33,11 @@ impl CoreModelBackend for TwoMessageModel {
             Ok(DecisionPlan {
                 disposition: DecisionDisposition::Reply,
                 intents: vec![
-                    yunxi_core::CognitiveIntent::send_message(
+                    yunxi_core::CognitiveIntent::reply(
                         message.conversation_id,
                         MessageContent::text("第一条"),
                     ),
-                    yunxi_core::CognitiveIntent::send_message(
+                    yunxi_core::CognitiveIntent::reply(
                         message.conversation_id,
                         MessageContent::text("第二条"),
                     ),
@@ -68,7 +68,7 @@ impl CoreModelBackend for SilentAutonomousModel {
             };
             Ok(DecisionPlan {
                 disposition: DecisionDisposition::Reply,
-                intents: vec![yunxi_core::CognitiveIntent::send_message(
+                intents: vec![yunxi_core::CognitiveIntent::reply(
                     message.conversation_id,
                     MessageContent::text("初始回复"),
                 )],
@@ -99,10 +99,10 @@ fn fake_model_and_environment_complete_a_core_action() {
 
     let deliveries = host.environment().deliveries();
     assert_eq!(deliveries.len(), 1);
-    let ProposedAction::SendMessage(action) = &deliveries[0] else {
-        panic!("fake environment should receive a send-message action");
+    let ProposedAction::Speak(action) = &deliveries[0] else {
+        panic!("fake environment should receive a speak action");
     };
-    assert_eq!(action.conversation_id, host.conversation_id());
+    assert_eq!(action.conversation_id(), Some(host.conversation_id()));
     assert_eq!(
         action.content.as_text(),
         "Yunxi heard: hello from the standalone host"
@@ -127,8 +127,8 @@ fn cli_delivers_each_message_in_a_multi_action_plan() {
     let actions = deliveries
         .iter()
         .map(|delivery| match delivery {
-            ProposedAction::SendMessage(action) => action,
-            other => panic!("expected send-message action, got {other:?}"),
+            ProposedAction::Speak(action) => action,
+            other => panic!("expected speak action, got {other:?}"),
         })
         .collect::<Vec<_>>();
     assert_eq!(actions[0].content.as_text(), "第一条");
@@ -573,7 +573,7 @@ impl CoreModelBackend for ToolThenReplyModel {
                         vec!["cli.lookup"],
                         "the follow-up round must see the attempt that produced this result"
                     );
-                    yunxi_core::CognitiveIntent::send_message(
+                    yunxi_core::CognitiveIntent::reply(
                         input
                             .event
                             .scope()
@@ -618,10 +618,10 @@ impl ActionPort for ToolEnvironment {
                         output: "晴，24 度".to_owned(),
                     })
                 }
-                ProposedAction::SendMessage(message) => Ok(ActionPortOutcome::Delivered {
+                ProposedAction::Speak(speak) => Ok(ActionPortOutcome::Delivered {
                     external_reference: Some("tool-env-delivery".to_owned()),
                     message_id: Some(yunxi_core::MessageId::new()),
-                    conversation_id: Some(message.conversation_id),
+                    conversation_id: speak.conversation_id(),
                 }),
                 _ => Err(ActionPortError::new("unsupported action", false)),
             }

@@ -2656,10 +2656,26 @@ fn record_planner_decision(
     let _ = executive.record_decision_for_scope(executive_scope_for_event(&input.event), record);
 }
 
+/// 表达 → 落盘的决策取值。
+///
+/// 回复仍然是 `send_message`，主动接触仍然是 `reach_out`：这两个字符串在
+/// `yunxi_decision_records.record` 里（台账 §5.2），改名是第五步的事。这里只把
+/// "哪一种"从变体改判到显式属性上。
+const fn decision_action_kind_for_expression(is_turn_output: bool) -> DecisionActionKind {
+    if is_turn_output {
+        DecisionActionKind::SendMessage
+    } else {
+        DecisionActionKind::ReachOut
+    }
+}
+
 fn decision_action_kind_from_intent(intent: &crate::CognitiveIntent) -> Option<DecisionActionKind> {
     Some(match intent {
-        crate::CognitiveIntent::SendMessage { .. } => DecisionActionKind::SendMessage,
-        crate::CognitiveIntent::ReachOut(_) => DecisionActionKind::ReachOut,
+        // 表达仍对应两个**落盘取值**。收口的是 Core 的类型，不是线上的词表：
+        // `yunxi_decision_records.record` 里存的就是这两个字符串（台账 §5.2）。
+        crate::CognitiveIntent::Speak { is_turn_output, .. } => {
+            decision_action_kind_for_expression(*is_turn_output)
+        }
         crate::CognitiveIntent::UseTool { .. } => DecisionActionKind::UseTool,
         crate::CognitiveIntent::CreateOpenLoop(_) => DecisionActionKind::CreateOpenLoop,
         crate::CognitiveIntent::ResolveOpenLoop { .. } => DecisionActionKind::ResolveOpenLoop,
@@ -2673,8 +2689,9 @@ fn decision_action_kind_from_proposed_action(
     action: &crate::ProposedAction,
 ) -> Option<DecisionActionKind> {
     Some(match action {
-        crate::ProposedAction::SendMessage(_) => DecisionActionKind::SendMessage,
-        crate::ProposedAction::ReachOut(_) => DecisionActionKind::ReachOut,
+        crate::ProposedAction::Speak(action) => {
+            decision_action_kind_for_expression(action.is_turn_output)
+        }
         crate::ProposedAction::UseTool(_) => DecisionActionKind::UseTool,
         crate::ProposedAction::CreateOpenLoop(_) => DecisionActionKind::CreateOpenLoop,
         crate::ProposedAction::ResolveOpenLoop(_) => DecisionActionKind::ResolveOpenLoop,
@@ -2829,8 +2846,7 @@ fn apply_action_idempotency_key(
     idempotency_key: String,
 ) -> Result<(), crate::ActionValidationError> {
     let metadata = match action {
-        crate::ProposedAction::SendMessage(action) => &mut action.metadata,
-        crate::ProposedAction::ReachOut(action) => &mut action.metadata,
+        crate::ProposedAction::Speak(action) => &mut action.metadata,
         crate::ProposedAction::UseTool(action) => &mut action.metadata,
         crate::ProposedAction::CreateOpenLoop(action) => &mut action.metadata,
         crate::ProposedAction::ResolveOpenLoop(action) => &mut action.metadata,
@@ -2934,15 +2950,10 @@ fn validate_intent_targets(event: &WorldEvent, plan: &DecisionPlan) -> Result<()
     for intent in &plan.intents {
         let allowed = match (event.scope(), intent) {
             (_, crate::CognitiveIntent::Noop) => true,
-            (
-                EventScope::Conversation { conversation_id },
-                crate::CognitiveIntent::SendMessage {
-                    conversation_id: target,
-                    ..
-                },
-            ) => conversation_id == *target,
-            (EventScope::Person { person_id }, crate::CognitiveIntent::ReachOut(reach_out)) => {
-                person_id == reach_out.person_id()
+            // 表达的落点现在是数据：目标自己带 `ActionScope`，判据因此只有一条，
+            // 不会因为新增一个目标种类而漏掉一处。
+            (scope, crate::CognitiveIntent::Speak { target, .. }) => {
+                scope_matches_action_scope(scope, target.scope())
             }
             (scope, crate::CognitiveIntent::UseTool { scope: target, .. }) => {
                 scope_matches_action_scope(scope, *target)
@@ -2960,19 +2971,12 @@ fn validate_intent_targets(event: &WorldEvent, plan: &DecisionPlan) -> Result<()
             (scope, crate::CognitiveIntent::CancelGoal { owner, .. }) => {
                 scope_matches_action_scope(scope, crate::ActionScope::for_goal_owner(*owner))
             }
-            _ => false,
         };
         if !allowed {
             let reason = match intent {
-                crate::CognitiveIntent::SendMessage {
-                    conversation_id, ..
-                } => format!(
-                    "send_message targets conversation {conversation_id} from {:?}",
-                    event.scope()
-                ),
-                crate::CognitiveIntent::ReachOut(reach_out) => format!(
-                    "reach_out targets person {} from {:?}",
-                    reach_out.person_id(),
+                crate::CognitiveIntent::Speak { target, .. } => format!(
+                    "speak targets {:?} from {:?}",
+                    target.scope(),
                     event.scope()
                 ),
                 crate::CognitiveIntent::UseTool { tool_name, .. } => format!(
@@ -3635,23 +3639,18 @@ fn message_sent_event(
     else {
         return None;
     };
-    let (conversation_id, content) = match action {
-        crate::ProposedAction::SendMessage(send) => {
-            if delivered_conversation_id.is_some_and(|delivered| delivered != send.conversation_id)
-            {
+    let crate::ProposedAction::Speak(speak) = action else {
+        return None;
+    };
+    let (conversation_id, content) = match speak.target {
+        crate::SpeakTarget::Conversation(conversation_id) => {
+            if delivered_conversation_id.is_some_and(|delivered| delivered != conversation_id) {
                 return None;
             }
-            (send.conversation_id, send.content.clone())
+            (conversation_id, speak.content.clone())
         }
-        crate::ProposedAction::ReachOut(reach_out) => {
-            ((*delivered_conversation_id)?, reach_out.message.clone())
-        }
-        crate::ProposedAction::UseTool(_)
-        | crate::ProposedAction::CreateOpenLoop(_)
-        | crate::ProposedAction::ResolveOpenLoop(_)
-        | crate::ProposedAction::StartGoal(_)
-        | crate::ProposedAction::CancelGoal(_) => return None,
-        crate::ProposedAction::Noop => return None,
+        // 主动接触说给的是一个人：投递回执里的会话才是落点。
+        crate::SpeakTarget::Person(_) => ((*delivered_conversation_id)?, speak.content.clone()),
     };
     let delivered_at = Utc::now();
     WorldEvent::derived_from(
@@ -3759,7 +3758,7 @@ mod tests {
                         notification_policy: crate::ToolNotificationPolicy::Final,
                     })
                     .collect();
-                intents.push(crate::CognitiveIntent::send_message(
+                intents.push(crate::CognitiveIntent::reply(
                     self.conversation_id,
                     crate::event::MessageContent::text("先说一句"),
                 ));
@@ -3789,11 +3788,11 @@ mod tests {
                             output: "ok".to_owned(),
                         })
                     }
-                    crate::ProposedAction::SendMessage(send) => {
+                    crate::ProposedAction::Speak(speak) => {
                         Ok(crate::ActionPortOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
-                            conversation_id: Some(send.conversation_id),
+                            conversation_id: speak.conversation_id(),
                         })
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
@@ -3924,7 +3923,7 @@ mod tests {
             Box::pin(async move {
                 Ok(DecisionPlan {
                     disposition: crate::DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::send_message(
+                    intents: vec![crate::CognitiveIntent::reply(
                         self.conversation_id,
                         crate::event::MessageContent::text("先说一句"),
                     )],
@@ -3947,11 +3946,11 @@ mod tests {
         fn execute<'a>(&'a self, action: &'a crate::ProposedAction) -> crate::ActionPortFuture<'a> {
             Box::pin(async move {
                 match action {
-                    crate::ProposedAction::SendMessage(send) => {
+                    crate::ProposedAction::Speak(speak) => {
                         Ok(crate::ActionPortOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
-                            conversation_id: Some(send.conversation_id),
+                            conversation_id: speak.conversation_id(),
                         })
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
@@ -4007,7 +4006,7 @@ mod tests {
                             scope: crate::ActionScope::Conversation(conversation_id),
                             notification_policy: crate::ToolNotificationPolicy::Final,
                         },
-                        crate::CognitiveIntent::send_message(
+                        crate::CognitiveIntent::reply(
                             conversation_id,
                             crate::event::MessageContent::text("先说一句"),
                         ),
@@ -4040,11 +4039,11 @@ mod tests {
                             output: "ok".to_owned(),
                         })
                     }
-                    crate::ProposedAction::SendMessage(send) => {
+                    crate::ProposedAction::Speak(speak) => {
                         Ok(crate::ActionPortOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
-                            conversation_id: Some(send.conversation_id),
+                            conversation_id: speak.conversation_id(),
                         })
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
@@ -4200,7 +4199,7 @@ mod tests {
                 ) {
                     return Ok(DecisionPlan {
                         disposition: DecisionDisposition::Reply,
-                        intents: vec![crate::CognitiveIntent::send_message(
+                        intents: vec![crate::CognitiveIntent::reply(
                             self.conversation_id,
                             MessageContent::text("查到了"),
                         )],
@@ -4420,7 +4419,7 @@ mod tests {
                     .ok_or(crate::ModelBackendError::Unavailable)?;
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::send_message(
+                    intents: vec![crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("好"),
                     )],
@@ -4579,7 +4578,7 @@ mod tests {
                             scope: crate::ActionScope::Conversation(conversation_id),
                             notification_policy: crate::ToolNotificationPolicy::Final,
                         },
-                        crate::CognitiveIntent::send_message(
+                        crate::CognitiveIntent::reply(
                             conversation_id,
                             MessageContent::text("先说一句"),
                         ),
@@ -4882,11 +4881,11 @@ mod tests {
                             output: "ok".to_owned(),
                         })
                     }
-                    crate::ProposedAction::SendMessage(send) => {
+                    crate::ProposedAction::Speak(speak) => {
                         Ok(crate::ActionPortOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
-                            conversation_id: Some(send.conversation_id),
+                            conversation_id: speak.conversation_id(),
                         })
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
@@ -5074,11 +5073,10 @@ mod tests {
                 );
                 let intents = if follow_up {
                     vec![
-                        crate::CognitiveIntent::SendMessage {
-                            conversation_id: self.conversation_id,
-                            content: crate::MessageContent::text("我在"),
-                            reply_to: None,
-                        },
+                        crate::CognitiveIntent::reply(
+                            self.conversation_id,
+                            crate::MessageContent::text("我在"),
+                        ),
                         crate::CognitiveIntent::UseTool {
                             tool_name: "group.send".to_owned(),
                             input: "{}".to_owned(),
@@ -5119,11 +5117,11 @@ mod tests {
                             output: "someone else wrote this".to_owned(),
                         })
                     }
-                    crate::ProposedAction::SendMessage(send) => {
+                    crate::ProposedAction::Speak(speak) => {
                         Ok(crate::ActionPortOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
-                            conversation_id: Some(send.conversation_id),
+                            conversation_id: speak.conversation_id(),
                         })
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
@@ -5324,7 +5322,7 @@ mod tests {
             Box::pin(async move {
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::send_message(
+                    intents: vec![crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("planned reply"),
                     )],
@@ -5453,7 +5451,7 @@ mod tests {
                             && result.get("error").is_some()
                     }));
                     DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-                        crate::CognitiveIntent::send_message(
+                        crate::CognitiveIntent::reply(
                             conversation_id,
                             MessageContent::text("已整理查询结果"),
                         ),
@@ -5497,7 +5495,7 @@ mod tests {
                 }
                 WorldEventKind::ToolCompleted(_) | WorldEventKind::ToolFailed(_) => {
                     DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-                        crate::CognitiveIntent::send_message(
+                        crate::CognitiveIntent::reply(
                             conversation_id,
                             MessageContent::text("已完成一项查询"),
                         ),
@@ -5549,7 +5547,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     assert_eq!(statuses, expected_statuses);
                     DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-                        crate::CognitiveIntent::send_message(
+                        crate::CognitiveIntent::reply(
                             conversation_id,
                             MessageContent::text("已整理查询结果"),
                         ),
@@ -5599,7 +5597,7 @@ mod tests {
                         )
                     } else {
                         DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-                            crate::CognitiveIntent::send_message(
+                            crate::CognitiveIntent::reply(
                                 conversation_id,
                                 MessageContent::text("结果是 2"),
                             ),
@@ -5623,7 +5621,7 @@ mod tests {
             let open_loop_id = self.open_loop_id;
             Box::pin(async move {
                 Ok(DecisionPlan::new(DecisionDisposition::Reply)
-                    .with_intent(crate::CognitiveIntent::send_message(
+                    .with_intent(crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("checking in"),
                     ))
@@ -5642,13 +5640,12 @@ mod tests {
             let person_id = self.person_id;
             let open_loop_id = self.open_loop_id;
             Box::pin(async move {
-                let reach_out = crate::ReachOutIntent::from_parts(
+                let reach_out = crate::CognitiveIntent::proactive(
                     person_id,
                     MessageContent::text("checking in"),
                     crate::ProactiveMotive::FollowUp,
-                )
-                .map(crate::CognitiveIntent::reach_out)
-                .expect("valid due reach-out");
+                    crate::SpeakMedium::Message,
+                );
                 Ok(DecisionPlan::new(DecisionDisposition::Reply)
                     .with_intent(reach_out)
                     .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
@@ -5667,11 +5664,11 @@ mod tests {
             let open_loop_id = self.open_loop_id;
             Box::pin(async move {
                 Ok(DecisionPlan::new(DecisionDisposition::Reply)
-                    .with_intent(crate::CognitiveIntent::send_message(
+                    .with_intent(crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("first delivery"),
                     ))
-                    .with_intent(crate::CognitiveIntent::send_message(
+                    .with_intent(crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("second delivery"),
                     ))
@@ -5710,7 +5707,7 @@ mod tests {
             let conversation_id = self.conversation_id;
             Box::pin(async move {
                 Ok(DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-                    crate::CognitiveIntent::send_message(
+                    crate::CognitiveIntent::reply(
                         conversation_id,
                         MessageContent::text("leave the loop open"),
                     ),
@@ -5844,10 +5841,10 @@ mod tests {
                     operation: tool.tool_name.clone(),
                     output: "2".to_string(),
                 },
-                crate::ProposedAction::SendMessage(send) => ActionPortOutcome::Delivered {
+                crate::ProposedAction::Speak(speak) => ActionPortOutcome::Delivered {
                     external_reference: Some("fake-message".to_string()),
                     message_id: Some(MessageId::new()),
-                    conversation_id: Some(send.conversation_id),
+                    conversation_id: speak.conversation_id(),
                 },
                 _ => ActionPortOutcome::Deferred {
                     reason: "unexpected_action".to_string(),
@@ -5874,10 +5871,10 @@ mod tests {
                 crate::ProposedAction::UseTool(_) => ActionPortOutcome::Deferred {
                     reason: "search temporarily unavailable".to_owned(),
                 },
-                crate::ProposedAction::SendMessage(send) => ActionPortOutcome::Delivered {
+                crate::ProposedAction::Speak(speak) => ActionPortOutcome::Delivered {
                     external_reference: Some("fake-message".to_owned()),
                     message_id: Some(MessageId::new()),
-                    conversation_id: Some(send.conversation_id),
+                    conversation_id: speak.conversation_id(),
                 },
                 _ => ActionPortOutcome::Deferred {
                     reason: "unexpected_action".to_owned(),
@@ -9004,7 +9001,7 @@ mod tests {
         let sender = PersonId::new();
         let conversation_event = direct_message(source_conversation, sender);
         let valid_send = DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-            crate::CognitiveIntent::send_message(
+            crate::CognitiveIntent::reply(
                 source_conversation,
                 MessageContent::text("same conversation"),
             ),
@@ -9012,7 +9009,7 @@ mod tests {
         assert!(validate_intent_targets(&conversation_event, &valid_send).is_ok());
 
         let foreign_send = DecisionPlan::new(DecisionDisposition::Reply).with_intent(
-            crate::CognitiveIntent::send_message(
+            crate::CognitiveIntent::reply(
                 foreign_conversation,
                 MessageContent::text("wrong conversation"),
             ),
@@ -9039,13 +9036,12 @@ mod tests {
             }),
         );
         let reach_out = |person_id, text| {
-            crate::ReachOutIntent::from_parts(
+            crate::CognitiveIntent::proactive(
                 person_id,
                 MessageContent::text(text),
                 crate::ProactiveMotive::FollowUp,
+                crate::SpeakMedium::Message,
             )
-            .map(crate::CognitiveIntent::reach_out)
-            .expect("valid reach-out intent")
         };
         let valid_reach_out = DecisionPlan::new(DecisionDisposition::Reply)
             .with_intent(reach_out(source_person, "same person"));
@@ -10162,6 +10158,55 @@ mod tests {
             })
             .expect_err("excessive capacity must fail"),
             RuntimeConfigError::QueueCapacityTooLarge { value: 4_097 }
+        );
+    }
+
+    /// 收口的是 Core 的类型，不是线上的词表。`yunxi_decision_records.record`
+    /// 里存的是 `send_message` / `reach_out` 这两个字符串（台账 §5.2），所以表达
+    /// 的分流必须仍然落在旧取值上——这一步因此零数据库迁移。
+    #[test]
+    fn expression_still_stores_the_legacy_decision_action_kind() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let reply = crate::CognitiveIntent::reply(conversation_id, MessageContent::text("我在"));
+        assert_eq!(
+            super::decision_action_kind_from_intent(&reply),
+            Some(DecisionActionKind::SendMessage)
+        );
+        let reach_out = crate::CognitiveIntent::proactive(
+            person_id,
+            MessageContent::text("在吗"),
+            crate::ProactiveMotive::CheckIn,
+            crate::SpeakMedium::Message,
+        );
+        assert_eq!(
+            super::decision_action_kind_from_intent(&reach_out),
+            Some(DecisionActionKind::ReachOut)
+        );
+        // 动作那一侧走的是同一条判据。
+        let reply_action = crate::ProposedAction::speak(
+            crate::SpeakTarget::Conversation(conversation_id),
+            crate::SpeakMedium::Message,
+            MessageContent::text("我在"),
+            true,
+            None,
+        )
+        .expect("valid reply");
+        assert_eq!(
+            super::decision_action_kind_from_proposed_action(&reply_action),
+            Some(DecisionActionKind::SendMessage)
+        );
+        let reach_out_action = crate::ProposedAction::speak(
+            crate::SpeakTarget::Person(person_id),
+            crate::SpeakMedium::Call,
+            MessageContent::text("喂，是我"),
+            false,
+            Some(crate::ProactiveMotive::CheckIn),
+        )
+        .expect("valid reach-out");
+        assert_eq!(
+            super::decision_action_kind_from_proposed_action(&reach_out_action),
+            Some(DecisionActionKind::ReachOut)
         );
     }
 }

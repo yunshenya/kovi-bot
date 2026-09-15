@@ -730,7 +730,7 @@ mod tests {
     #[test]
     fn only_tool_intents_become_attempts() {
         let result = ActionResult::Noop;
-        let send = CognitiveIntent::send_message(
+        let send = CognitiveIntent::reply(
             crate::ConversationId::new(),
             crate::event::MessageContent::text("hi"),
         );

@@ -126,7 +126,15 @@ impl TurnReport {
     fn collect_delivered(plan: &DecisionPlan, actions: &[ActionResult]) -> Vec<String> {
         let mut delivered = Vec::new();
         for (intent, action) in plan.intents.iter().zip(actions.iter()) {
-            let crate::intent::CognitiveIntent::SendMessage { content, .. } = intent else {
+            // "这一轮她说了什么" = 表达里**本轮产出**的那些。以前这个条件靠
+            // `SendMessage` 这个变体表达，现在它是显式属性（台账 §6.2）——把判据
+            // 留在这里，是为了让"主动接触不算本轮产出"这件事有一个地方写着。
+            let crate::intent::CognitiveIntent::Speak {
+                content,
+                is_turn_output: true,
+                ..
+            } = intent
+            else {
                 continue;
             };
             let crossed_boundary = matches!(
@@ -723,7 +731,7 @@ mod tests {
                                 notification_policy: ToolNotificationPolicy::Final,
                             }
                         } else {
-                            CognitiveIntent::send_message(
+                            CognitiveIntent::reply(
                                 conversation_id,
                                 MessageContent::text("三步完成"),
                             )
@@ -755,7 +763,7 @@ mod tests {
                         operation: tool.tool_name.clone(),
                         output: "ok".to_owned(),
                     }),
-                    ProposedAction::SendMessage(_) => Ok(ActionPortOutcome::Delivered {
+                    ProposedAction::Speak(_) => Ok(ActionPortOutcome::Delivered {
                         external_reference: Some("cli-message:1".to_owned()),
                         message_id: None,
                         conversation_id: None,
@@ -1031,10 +1039,7 @@ mod tests {
                                 notification_policy: ToolNotificationPolicy::Final,
                             }
                         } else {
-                            CognitiveIntent::send_message(
-                                conversation_id,
-                                MessageContent::text("完成"),
-                            )
+                            CognitiveIntent::reply(conversation_id, MessageContent::text("完成"))
                         };
                         Ok(DecisionPlan {
                             disposition: DecisionDisposition::Reply,
@@ -1160,7 +1165,7 @@ mod tests {
                     WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => {
                         Ok(DecisionPlan {
                             disposition: DecisionDisposition::Reply,
-                            intents: vec![CognitiveIntent::send_message(
+                            intents: vec![CognitiveIntent::reply(
                                 conversation_id,
                                 MessageContent::text("好"),
                             )],
@@ -1190,7 +1195,7 @@ mod tests {
                         error_category: "network".to_owned(),
                         detail: "timeout".to_owned(),
                     }),
-                    ProposedAction::SendMessage(_) => Ok(ActionPortOutcome::Delivered {
+                    ProposedAction::Speak(_) => Ok(ActionPortOutcome::Delivered {
                         external_reference: Some("cli-message:1".to_owned()),
                         message_id: None,
                         conversation_id: None,
@@ -1377,7 +1382,7 @@ mod tests {
                 };
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![CognitiveIntent::send_message(
+                    intents: vec![CognitiveIntent::reply(
                         message.conversation_id,
                         MessageContent::text("好"),
                     )],
@@ -1404,5 +1409,46 @@ mod tests {
             [TurnOutcome::Planned { .. }]
         ));
         assert_eq!(observer.turn_ends, 1);
+    }
+
+    /// 台账 §6.2：Core 必须知道"这一轮她说了什么"。收口之后这句话是
+    /// `is_turn_output` 这个**属性**，不再是 `SendMessage` 这个变体——主动接触
+    /// 也是表达，但它不是本轮的产出，不能进这本账。
+    #[test]
+    fn only_the_turns_own_output_counts_as_a_delivered_reply() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let delivered = || ActionResult::Executed {
+            receipt: crate::arbiter::ActionReceipt {
+                action_id: None,
+                idempotency_key: None,
+                admitted_at: Utc::now(),
+            },
+            outcome: ActionPortOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            },
+        };
+
+        let reply_plan = DecisionPlan::new(DecisionDisposition::Reply).with_intent(
+            CognitiveIntent::reply(conversation_id, MessageContent::text("我在")),
+        );
+        assert_eq!(
+            TurnReport::collect_delivered(&reply_plan, &[delivered()]),
+            vec!["我在".to_owned()]
+        );
+
+        let reach_out_plan =
+            DecisionPlan::new(DecisionDisposition::Reply).with_intent(CognitiveIntent::proactive(
+                person_id,
+                MessageContent::text("在吗"),
+                crate::ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
+            ));
+        assert!(
+            TurnReport::collect_delivered(&reach_out_plan, &[delivered()]).is_empty(),
+            "主动接触不是这一轮的产出，不能进 delivered_replies"
+        );
     }
 }

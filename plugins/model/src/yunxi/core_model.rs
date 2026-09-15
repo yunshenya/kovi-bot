@@ -44,7 +44,7 @@ use yunxi_core::{
     ConversationKind, ConversationTurnDirective, DecisionDisposition, DecisionPlan, EventType,
     IdentityStoreError, InteractionCues, IntrinsicGenerationControl, MessageContent, MessageId,
     MindDecisionProjection, MindDecisionReference, MindInfluenceMode, ModelBackend,
-    ModelBackendError, ModelBackendFuture, PersonId, PlannerInput, ProactiveMotive, ReachOutIntent,
+    ModelBackendError, ModelBackendFuture, PersonId, PlannerInput, ProactiveMotive,
     StateUpdateProposal, TextInferenceRequest, ToolNotificationPolicy, VisionInferenceRequest,
     WorldEventKind, apply_interaction_cues, evolve_interaction_state,
 };
@@ -4694,13 +4694,14 @@ fn visible_reply_intents(
                 conversation_id, ..
             }
             | VisibleReplyTarget::Send { conversation_id } => {
-                CognitiveIntent::send_message(conversation_id, content)
+                CognitiveIntent::reply(conversation_id, content)
             }
-            VisibleReplyTarget::ReachOut { person_id } => {
-                ReachOutIntent::from_parts(person_id, content, ProactiveMotive::FollowUp)
-                    .ok()
-                    .map(CognitiveIntent::reach_out)?
-            }
+            VisibleReplyTarget::ReachOut { person_id } => CognitiveIntent::proactive(
+                person_id,
+                content,
+                ProactiveMotive::FollowUp,
+                yunxi_core::SpeakMedium::Message,
+            ),
         };
         intents.push(intent);
     }
@@ -8130,9 +8131,9 @@ mod tests {
         MessageReceivedEvent, MessageSentEvent, MindDecisionProjection, MindInfluenceMode,
         MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OpenLoopOwner,
         PersonId, PlannerInput, PlannerStateSnapshot, ProactiveMotive, ProspectiveMemoryEvent,
-        RelationState, SelfModel, SelfModelSnapshot, StateUpdateProposal, ToolNotificationPolicy,
-        WorkingState, WorkingStateConfig, WorldEvent, WorldEventKind, event_action_idempotency_key,
-        evolve_interaction_state, planned_action_idempotency_key,
+        RelationState, SelfModel, SelfModelSnapshot, SpeakTarget, StateUpdateProposal,
+        ToolNotificationPolicy, WorkingState, WorkingStateConfig, WorldEvent, WorldEventKind,
+        event_action_idempotency_key, evolve_interaction_state, planned_action_idempotency_key,
     };
 
     fn message_input(person_id: PersonId, visible_reply_allowed: bool) -> PlannerInput {
@@ -9762,7 +9763,7 @@ mod tests {
         .expect("sung bubble should become an intent");
         assert!(matches!(
             &intents[0],
-            CognitiveIntent::SendMessage { content, .. }
+            CognitiveIntent::Speak { content, .. }
                 if content.is_sing()
                     && !content.is_voice()
                     && content.sing_template() == Some("xiaoxingxing")
@@ -10420,7 +10421,7 @@ mod tests {
         assert_eq!(intents.len(), 1);
         assert!(matches!(
             &intents[0],
-            CognitiveIntent::SendMessage { content, .. }
+            CognitiveIntent::Speak { content, .. }
                 if content.sticker_label() == Some("无语又想笑")
                     && content.as_text().is_empty()
                     && !content.is_empty()
@@ -10457,13 +10458,13 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert!(matches!(
             &intents[0],
-            CognitiveIntent::SendMessage { content, .. }
+            CognitiveIntent::Speak { content, .. }
                 if content.sticker_label() == Some("开心")
                     && content.as_text() == "先接住你。"
         ));
         assert!(matches!(
             &intents[1],
-            CognitiveIntent::SendMessage { content, .. } if content.sticker_label().is_none()
+            CognitiveIntent::Speak { content, .. } if content.sticker_label().is_none()
         ));
     }
 
@@ -10485,19 +10486,19 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert!(intents.iter().all(|intent| matches!(
             intent,
-            CognitiveIntent::SendMessage { content, .. } if content.is_voice()
+            CognitiveIntent::Speak { content, .. } if content.is_voice()
         )));
         // 引用仍然挂在第一条上：语音投递时由宿主决定丢掉这个段。
         assert!(matches!(
             &intents[0],
-            CognitiveIntent::SendMessage {
+            CognitiveIntent::Speak {
                 reply_to: Some(actual_message),
                 ..
             } if *actual_message == message_id
         ));
         assert!(matches!(
             &intents[1],
-            CognitiveIntent::SendMessage { reply_to: None, .. }
+            CognitiveIntent::Speak { reply_to: None, .. }
         ));
     }
 
@@ -10515,7 +10516,7 @@ mod tests {
         .expect("plain text should still become an intent");
         assert!(intents.iter().all(|intent| matches!(
             intent,
-            CognitiveIntent::SendMessage { content, .. } if !content.is_voice()
+            CognitiveIntent::Speak { content, .. } if !content.is_voice()
         )));
     }
 
@@ -10802,18 +10803,20 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert!(matches!(
             &intents[0],
-            CognitiveIntent::SendMessage {
-                conversation_id: actual,
+            CognitiveIntent::Speak {
+                target: SpeakTarget::Conversation(actual),
                 reply_to: Some(actual_message),
                 content,
+                ..
             } if *actual == conversation_id && *actual_message == message_id && content.as_text() == "第一条"
         ));
         assert!(matches!(
             &intents[1],
-            CognitiveIntent::SendMessage {
-                conversation_id: actual,
+            CognitiveIntent::Speak {
+                target: SpeakTarget::Conversation(actual),
                 reply_to: None,
                 content,
+                ..
             } if *actual == conversation_id && content.as_text() == "第二条"
         ));
     }
@@ -13078,12 +13081,20 @@ mod tests {
         )
         .expect("valid reach-out intent");
 
-        let CognitiveIntent::ReachOut(reach_out) = intent else {
-            panic!("due person reply must use ReachOut");
+        let CognitiveIntent::Speak {
+            target: SpeakTarget::Person(actual_person),
+            content,
+            motive,
+            is_turn_output,
+            ..
+        } = intent
+        else {
+            panic!("due person reply must speak to a person");
         };
-        assert_eq!(reach_out.person_id(), person_id);
-        assert_eq!(reach_out.motive(), ProactiveMotive::FollowUp);
-        assert_eq!(reach_out.message().as_text(), "follow up");
+        assert_eq!(actual_person, person_id);
+        assert_eq!(motive, Some(ProactiveMotive::FollowUp));
+        assert!(!is_turn_output, "主动跟进不是本轮产出");
+        assert_eq!(content.as_text(), "follow up");
     }
 
     #[test]
@@ -13096,8 +13107,8 @@ mod tests {
 
         assert!(matches!(
             intent,
-            CognitiveIntent::SendMessage {
-                conversation_id: actual,
+            CognitiveIntent::Speak {
+                target: SpeakTarget::Conversation(actual),
                 reply_to: None,
                 ..
             } if actual == conversation_id
@@ -13183,8 +13194,8 @@ mod tests {
 
         assert!(matches!(
             intent,
-            CognitiveIntent::SendMessage {
-                conversation_id: actual_conversation_id,
+            CognitiveIntent::Speak {
+                target: SpeakTarget::Conversation(actual_conversation_id),
                 reply_to: Some(actual_message_id),
                 ..
             } if actual_conversation_id == conversation_id && actual_message_id == message_id

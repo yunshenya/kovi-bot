@@ -34,7 +34,7 @@ pub use action::{
     ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError, CancelGoalAction,
     CreateOpenLoopAction, MAX_ACTION_IDEMPOTENCY_KEY_BYTES, MAX_ACTION_IDEMPOTENCY_KEY_CHARS,
     MAX_TOOL_INPUT_BYTES, MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS,
-    ProposedAction, ReachOutAction, ResolveOpenLoopAction, SendMessageAction, StartGoalAction,
+    ProposedAction, ResolveOpenLoopAction, SpeakAction, SpeakMedium, SpeakTarget, StartGoalAction,
     ToolAction, event_action_idempotency_key,
 };
 pub use arbiter::{
@@ -131,10 +131,9 @@ pub use ports::{
     OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
 };
 pub use proactive::{
-    MAX_PROACTIVE_CANDIDATES, MAX_REACH_OUT_MESSAGE_BYTES, MAX_REACH_OUT_MESSAGE_CHARS,
-    ProactiveCandidate, ProactiveContext, ProactiveDecision, ProactiveMotive, ProactiveOpportunity,
-    ProactiveSilenceReason, ProactiveSystem, ProactiveValidationError, ProspectiveSignal,
-    ReachOutIntent, ReachOutMedium, validate_reach_out_medium,
+    MAX_PROACTIVE_CANDIDATES, ProactiveCandidate, ProactiveContext, ProactiveDecision,
+    ProactiveMotive, ProactiveOpportunity, ProactiveSilenceReason, ProactiveSystem,
+    ProactiveValidationError, ProspectiveSignal, validate_speak_medium,
 };
 pub use runtime::{
     Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,

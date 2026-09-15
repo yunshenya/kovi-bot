@@ -450,6 +450,14 @@ Deferred { reason }                                             // 两者共用
 
 ### 第二步：表达收口成 `Speak`
 
+> **状态：✅ 已完成。** `SendMessage` + `ReachOut` 合成 `Speak(SpeakAction)`：目标
+> （`SpeakTarget::{Conversation, Person}`）× 媒介（`SpeakMedium::{Message, Call}`）是
+> **数据**，`is_turn_output` 是显式属性；`ReachOutAction` / `ReachOutIntent` /
+> `ReachOutMedium` 三个类型删除（§10 第 7 条：名字多余了）。**对外行为无变化**：
+> 线上升级与落盘取值一个没动（`ActionCapability` 仍是 `send_message` / `reach_out`，
+> `DecisionActionKind` 与投递账本的 `action_kind` 取值照旧），零数据库迁移。
+> 变异验证 5 处、全绿；记录见 §13.2。
+
 `SendMessage` + `ReachOut`（含 `ReachOutMedium::Call`）合成一个动作，目标与媒介为数据。
 **对外行为与回复协议保持不变**；`group.message.send` / `private.message.send` / `call.start`
 先不合并（它们是"作为"里的能力名，只是恰好也在表达——是否归并见 §10）。
@@ -689,6 +697,42 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   5. `effect_ceiling_for` 去掉"读过外人文字就收窄" → 端到端两条 runtime 测试变红。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets` /
   `cargo fmt --all --check` 全绿。
+
+**第二步：表达收口成 `Speak`（对外行为不变）**
+
+- 结构改动：`ProposedAction::Speak(SpeakAction)` 取代 `SendMessage` + `ReachOut`；
+  `CognitiveIntent::Speak { target, medium, content, is_turn_output, reply_to, motive }`
+  取代 `SendMessage` + `ReachOut` 两个意图变体。目标与媒介成为**数据**——这正是
+  §2.2 五套机制分裂的根（枚举按"落点"开变体），也是"加一个新的对外能力 Core 改动
+  处数 = 0"的前提。
+- 删掉的类型：`SendMessageAction`、`ReachOutAction`、`ReachOutIntent`、
+  `ReachOutMedium`（改名为 `SpeakMedium`，搬到 `action.rs`——媒介是表达的性质，不是
+  主动接触的性质）。`ReachOutIntent` 携带的 `source_open_loop_id` 在删之前**全仓库没有
+  读者**（只有写与 `into_parts` 里被丢弃），随之删除；`ProactiveOpportunity` 上那个同名字段
+  仍在，它才是"这条机会由哪条未结之事引出"的事实所在。
+- **有意不做的合并**：§10 第 3 条问 `group.message.send` / `private.message.send` /
+  `call.start` 是否也并进 `Speak`。**不并**——按 §1.2 判据它们的载荷语义归宿主（Core 只
+  授权与路由），所以它们是"作为"。是否用工具实现"给别人发消息"是宿主的能力问题，不是
+  Core 缺少表达入口。并进来会让"一部分 `Speak` 受档位约束、一部分不受"，把刚理清的
+  属性重新搅浑。
+- **零数据库迁移**（§5 红线②不触碰）：`DecisionActionKind::{SendMessage, ReachOut}` 的
+  线上取值与投递账本 `action_kind IN ('send_message','reach_out')` 都没变，改的只是
+  "从哪个属性推出来"（`is_turn_output` → 前者，否则后者，见
+  `runtime.rs::decision_action_kind_for_expression`）。`ActionCapability` 也仍是旧名，
+  第四步才收口。
+- 新增测试：`only_the_turns_own_output_counts_as_a_delivered_reply`（主动接触不进
+  `delivered_replies`，§6.2）、`expression_still_stores_the_legacy_decision_action_kind`
+  （线上取值不变，零迁移）、`a_speak_action_cannot_be_both_output_and_proactive`、
+  `an_intent_cannot_be_both_output_and_proactive`（`is_turn_output` 与目标/媒介/动机的
+  自相矛盾组合构造不出来）、`the_speak_target_and_medium_survive_a_round_trip`。
+- **变异验证（5 处）**：① `collect_delivered` 去掉 `is_turn_output: true` 判据 →
+  本轮产出测试变红；② 决策取值映射两个分支对调 → 新测试与既有 runtime 决策记录测试同时
+  变红；③ `capability_for` 对表达恒返回 `SendMessage` → 配对测试变红；④ `permits` 把
+  主动接触也接到 `allow_send_message` 上 → 配对测试变红；⑤ `SpeakAction::validate` 去掉
+  "本轮产出必须是本会话的一条消息" → 动作与意图两条形状测试变红。无关测试全程保持绿。
+- 回复链路端到端不变的证据：宿主侧 1194 条测试（气泡切分、@、引用、语音/唱歌/表情标记、
+  主动接触的电话路径）**一行断言没改**就是全绿；`data-target` 相关的端到端测试
+  （`cli_delivers_each_message_in_a_multi_action_plan` 等）也只改了变体名。
 
 ### 13.3 红旗、跳过项与遗留
 

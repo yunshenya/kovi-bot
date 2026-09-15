@@ -3600,8 +3600,12 @@ impl KoviCoreObserver<'_> {
         let event_id = observation.map_or_else(|| event.id(), |observation| observation.event_id);
         let autonomous_tick = report.autonomous_tick;
         for (intent, action) in plan.intents.iter().zip(actions.iter()) {
-            let CognitiveIntent::SendMessage {
-                conversation_id, ..
+            // 只有**本轮产出**才进这条账：主动接触不是"这一轮她回了什么"。
+            // 判据是显式属性（台账 §6.2），不再靠变体。
+            let CognitiveIntent::Speak {
+                target: yunxi_core::SpeakTarget::Conversation(conversation_id),
+                is_turn_output: true,
+                ..
             } = intent
             else {
                 continue;

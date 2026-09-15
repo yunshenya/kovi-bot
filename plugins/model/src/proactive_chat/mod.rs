@@ -27,8 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use yunxi_core::{
     ActionPortOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
-    MessageContent, ProactiveOpportunity, ProposedAction, ReachOutAction, ReachOutIntent,
-    ReachOutMedium,
+    MessageContent, ProactiveOpportunity, ProposedAction, SpeakAction, SpeakMedium,
 };
 
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
@@ -118,7 +117,9 @@ pub struct ProactiveChatManager {
 }
 
 struct PlannedPrivateReachOut {
-    intent: ReachOutIntent,
+    /// 这次主动接触本身。`SpeakAction` 就是 Core 的表达动作——收口之后它取代了
+    /// 原来的 `ReachOutIntent`，所以"媒介"这件事只有一处定义。
+    speak: SpeakAction,
     mind_reference: Option<yunxi::MindProactiveReference>,
 }
 
@@ -427,20 +428,20 @@ impl ProactiveChatManager {
     /// 1. **该不该**——配置里的 `call_motives` 白名单（默认只有 `check_in`）；
     /// 2. **行不行**——通话通道开着、外呼没关、对方在通话名单里、当前没有正在进行的通话。
     ///
-    /// 第二道在这里再判一次是有意的：`ReachOutIntent` 一旦带着 `Call` 走到投递，
+    /// 第二道在这里再判一次是有意的：`SpeakAction` 一旦带着 `Call` 走到投递，
     /// 宿主就只有拨号一条路；等拨号失败再退化成发消息，等于把一句"喂，是我"当正文
     /// 发出去，读起来很怪。所以不满足条件时**在这里**就退回消息，而不是让它在下面失败。
     async fn reach_out_medium(
         &self,
         user_id: i64,
         motive: yunxi_core::ProactiveMotive,
-    ) -> ReachOutMedium {
+    ) -> SpeakMedium {
         let config_handle = crate::config::get();
         if !config_handle.proactive().may_call_for(motive) {
-            return ReachOutMedium::Message;
+            return SpeakMedium::Message;
         }
         if !crate::qq_call::outgoing_available() {
-            return ReachOutMedium::Message;
+            return SpeakMedium::Message;
         }
         let config = config_handle.qq_call().clone();
         let main_admin = self.bot.get_main_admin().ok();
@@ -451,9 +452,9 @@ impl ProactiveChatManager {
                 "Yunxi proactive call not available, falling back to a message: user={user_id} \
                  motive={motive}"
             );
-            return ReachOutMedium::Message;
+            return SpeakMedium::Message;
         }
-        ReachOutMedium::Call
+        SpeakMedium::Call
     }
 
     async fn generate_private_reach_out(
@@ -480,31 +481,24 @@ impl ProactiveChatManager {
             return Ok(None);
         }
         let medium = self.reach_out_medium(user_id, motive).await;
-        ReachOutIntent::from_opportunity_with_medium(
-            opportunity,
-            MessageContent::text(topic.content),
-            medium,
-        )
-        .map(|intent| {
-            Some(PlannedPrivateReachOut {
-                intent,
-                mind_reference: mind_signals.reference,
+        SpeakAction::from_opportunity(opportunity, MessageContent::text(topic.content), medium)
+            .map(|speak| {
+                Some(PlannedPrivateReachOut {
+                    speak,
+                    mind_reference: mind_signals.reference,
+                })
             })
-        })
-        .map_err(Into::into)
+            .map_err(Into::into)
     }
 
     async fn deliver_private_reach_out(
         &self,
         user_id: i64,
-        intent: &ReachOutIntent,
+        speak: &SpeakAction,
     ) -> ReachOutDeliveryOutcome {
         if let Some(bridge) = &self.yunxi_bridge {
-            let Ok(action) = ReachOutAction::from_intent(intent.clone()) else {
-                return ReachOutDeliveryOutcome::Failed;
-            };
             return match bridge
-                .dispatch_action(user_id, ProposedAction::ReachOut(action))
+                .dispatch_action(user_id, ProposedAction::Speak(speak.clone()))
                 .await
             {
                 Ok(Some(ActionResult::Executed { outcome, .. })) => {
@@ -518,7 +512,7 @@ impl ProactiveChatManager {
         let Some(identity_store) = yunxi::identity_store() else {
             return ReachOutDeliveryOutcome::Failed;
         };
-        yunxi::delivery::send_reach_out(&self.bot, &identity_store, intent, user_id).await
+        yunxi::delivery::send_reach_out(&self.bot, &identity_store, speak, user_id).await
     }
 
     /// 由模型结合关系、情绪与近期互动决定是否主动关心最信任用户。
@@ -541,7 +535,7 @@ impl ProactiveChatManager {
         let Some(planned) = self.generate_private_reach_out(main_admin).await? else {
             return Ok(false);
         };
-        let message = planned.intent.message().as_text().to_string();
+        let message = planned.speak.content.as_text().to_string();
 
         // Model generation can take long enough for another event to invalidate
         // cooldown, daily-limit, or recent-interaction state.
@@ -556,7 +550,7 @@ impl ProactiveChatManager {
             return Ok(false);
         };
         let delivery = self
-            .deliver_private_reach_out(main_admin, &planned.intent)
+            .deliver_private_reach_out(main_admin, &planned.speak)
             .await;
         drop(mind_delivery_permit);
         if !delivery.is_terminal_attempt() {
@@ -876,7 +870,7 @@ impl ProactiveChatManager {
         let Some(planned) = self.generate_private_reach_out(user_id).await? else {
             return Ok(false);
         };
-        let content = planned.intent.message().as_text().to_string();
+        let content = planned.speak.content.as_text().to_string();
 
         if !self.can_send_regular_chat().await || !self.can_send_to_target("private", user_id).await
         {
@@ -888,7 +882,7 @@ impl ProactiveChatManager {
             return Ok(false);
         };
         let delivery = self
-            .deliver_private_reach_out(user_id, &planned.intent)
+            .deliver_private_reach_out(user_id, &planned.speak)
             .await;
         drop(mind_delivery_permit);
         if !delivery.is_terminal_attempt() {

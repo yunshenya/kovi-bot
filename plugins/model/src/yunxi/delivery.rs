@@ -37,7 +37,7 @@ use yunxi_core::{
     DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, GoalState, GoalStore,
     MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
     MAX_TOOL_RESULT_CHARS, MessageContent, MessageId, OpenLoopStore, PlatformId, ProposedAction,
-    ReachOutIntent, ToolAction,
+    SpeakAction, SpeakTarget, ToolAction,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -340,9 +340,13 @@ impl QqActionAdapter {
     /// 记录里留下一通根本没拨出去的电话。
     async fn place_reach_out_call(
         &self,
-        reach_out: &yunxi_core::ReachOutAction,
+        speak: &yunxi_core::SpeakAction,
     ) -> Result<ActionPortOutcome, ActionPortError> {
-        let person = reach_out.person_id;
+        // 走到这里说明动作是"说给某个人"（`SpeakTarget::Person`），构造时就把
+        // 目标类型钉住了，所以这里不会落空。
+        let person = speak
+            .person_id()
+            .ok_or_else(|| ActionPortError::new("call_target_is_not_a_person", false))?;
         let (route, _destination) = self
             .resolve_person_destination(person)
             .await
@@ -355,13 +359,13 @@ impl QqActionAdapter {
         let main_admin = self.bot.get_main_admin().ok();
         kovi::log::info!(
             "Yunxi proactive reach-out by call: person={person} peer={peer} motive={:?}",
-            reach_out.motive,
+            speak.motive,
         );
         match crate::qq_call::dial_peer_with_opening(
             &config,
             main_admin,
             peer,
-            Some(reach_out.message.as_text()),
+            Some(speak.content.as_text()),
         )
         .await
         {
@@ -1458,91 +1462,93 @@ impl ActionPort for QqActionAdapter {
     fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
         Box::pin(async move {
             match action {
-                ProposedAction::SendMessage(send) => {
-                    let destination = match self
-                        .resolve_conversation_destination(send.conversation_id)
+                ProposedAction::Speak(speak) => match speak.target {
+                    // 回复：落点已经是会话本身。
+                    SpeakTarget::Conversation(conversation_id) => {
+                        let destination = match self
+                            .resolve_conversation_destination(conversation_id)
+                            .await
+                        {
+                            Ok(destination) => destination,
+                            Err(error) => {
+                                release_prepared_action(&speak.content, speak.idempotency_key())
+                                    .await;
+                                return Err(error);
+                            }
+                        };
+                        let reply_to = speak.reply_to;
+                        let Some(outgoing) = self
+                            .prepared_outgoing(
+                                destination.reply_scope(),
+                                &speak.content,
+                                speak.idempotency_key(),
+                                false,
+                            )
+                            .await
+                        else {
+                            return Ok(ActionPortOutcome::Deferred {
+                                reason: "outgoing_not_prepared".to_string(),
+                            });
+                        };
+                        self.send_to_destination_with_retry(QqSendContext {
+                            revalidation_target: DeliveryRevalidationTarget::Conversation(
+                                conversation_id,
+                            ),
+                            expected_destination: destination,
+                            content: &speak.content,
+                            reply_to,
+                            expected_conversation_id: conversation_id,
+                            idempotency_key: speak.idempotency_key(),
+                            outgoing,
+                        })
                         .await
-                    {
-                        Ok(destination) => destination,
-                        Err(error) => {
-                            release_prepared_action(&send.content, send.idempotency_key()).await;
-                            return Err(error);
-                        }
-                    };
-                    let reply_to = send.reply_to;
-                    let Some(outgoing) = self
-                        .prepared_outgoing(
-                            destination.reply_scope(),
-                            &send.content,
-                            send.idempotency_key(),
-                            false,
-                        )
-                        .await
-                    else {
-                        return Ok(ActionPortOutcome::Deferred {
-                            reason: "outgoing_not_prepared".to_string(),
-                        });
-                    };
-                    self.send_to_destination_with_retry(QqSendContext {
-                        revalidation_target: DeliveryRevalidationTarget::Conversation(
-                            send.conversation_id,
-                        ),
-                        expected_destination: destination,
-                        content: &send.content,
-                        reply_to,
-                        expected_conversation_id: send.conversation_id,
-                        idempotency_key: send.idempotency_key(),
-                        outgoing,
-                    })
-                    .await
-                }
-                ProposedAction::ReachOut(reach_out) => {
-                    // 媒介是电话：走外呼通道，**不**落回消息。
-                    //
-                    // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
-                    // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
-                    // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
-                    if reach_out.medium.rings_peer() {
-                        return self.place_reach_out_call(reach_out).await;
                     }
-                    let (route, destination) =
-                        match self.resolve_person_destination(reach_out.person_id).await {
+                    // 主动接触一个人：先把人解析成一个当前可投递的会话。
+                    SpeakTarget::Person(person_id) => {
+                        // 媒介是电话：走外呼通道，**不**落回消息。
+                        //
+                        // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
+                        // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
+                        // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
+                        if speak.medium.rings_peer() {
+                            return self.place_reach_out_call(speak).await;
+                        }
+                        let (route, destination) = match self
+                            .resolve_person_destination(person_id)
+                            .await
+                        {
                             Ok(resolved) => resolved,
                             Err(error) => {
-                                release_prepared_action(
-                                    &reach_out.message,
-                                    reach_out.idempotency_key(),
-                                )
-                                .await;
+                                release_prepared_action(&speak.content, speak.idempotency_key())
+                                    .await;
                                 return Err(ActionPortError::new(error.to_string(), true));
                             }
                         };
-                    let Some(outgoing) = self
-                        .prepared_outgoing(
-                            destination.reply_scope(),
-                            &reach_out.message,
-                            reach_out.idempotency_key(),
-                            true,
-                        )
+                        let Some(outgoing) = self
+                            .prepared_outgoing(
+                                destination.reply_scope(),
+                                &speak.content,
+                                speak.idempotency_key(),
+                                true,
+                            )
+                            .await
+                        else {
+                            return Ok(ActionPortOutcome::Deferred {
+                                reason: "outgoing_not_prepared".to_string(),
+                            });
+                        };
+                        self.send_to_destination_with_retry(QqSendContext {
+                            revalidation_target: DeliveryRevalidationTarget::Person(person_id),
+                            expected_destination: destination,
+                            content: &speak.content,
+                            reply_to: None,
+                            expected_conversation_id: route.conversation_id,
+                            idempotency_key: speak.idempotency_key(),
+                            outgoing,
+                        })
                         .await
-                    else {
-                        return Ok(ActionPortOutcome::Deferred {
-                            reason: "outgoing_not_prepared".to_string(),
-                        });
-                    };
-                    self.send_to_destination_with_retry(QqSendContext {
-                        revalidation_target: DeliveryRevalidationTarget::Person(
-                            reach_out.person_id,
-                        ),
-                        expected_destination: destination,
-                        content: &reach_out.message,
-                        reply_to: None,
-                        expected_conversation_id: route.conversation_id,
-                        idempotency_key: reach_out.idempotency_key(),
-                        outgoing,
-                    })
-                    .await
-                }
+                    }
+                },
                 ProposedAction::UseTool(action) => self.execute_tool(action).await,
                 ProposedAction::CreateOpenLoop(action) => {
                     let open_loop = self
@@ -1634,11 +1640,8 @@ impl ActionPort for QqActionAdapter {
                     self.tool_turns.revoke(tool.idempotency_key()).await;
                     crate::yunxi::discard_mind_outgoing_fence(tool.idempotency_key());
                 }
-                ProposedAction::SendMessage(send) => {
-                    release_prepared_action(&send.content, send.idempotency_key()).await;
-                }
-                ProposedAction::ReachOut(reach_out) => {
-                    release_prepared_action(&reach_out.message, reach_out.idempotency_key()).await;
+                ProposedAction::Speak(speak) => {
+                    release_prepared_action(&speak.content, speak.idempotency_key()).await;
                 }
                 _ => {}
             }
@@ -1909,7 +1912,7 @@ fn compatibility_reach_out_outcome(
 pub(crate) async fn send_reach_out(
     bot: &Arc<RuntimeBot>,
     identity_store: &PostgresIdentityStore,
-    intent: &ReachOutIntent,
+    speak: &SpeakAction,
     expected_user_id: i64,
 ) -> ReachOutDeliveryOutcome {
     // Shadow-mode World Model: simulate "send now / defer" for the host
@@ -1924,9 +1927,11 @@ pub(crate) async fn send_reach_out(
             batch.results().len()
         );
     }
-    let person_id = intent.person_id();
-    let content: &MessageContent = intent.message();
-    let delivery_key = compatibility_reach_out_key(intent);
+    let Some(person_id) = speak.person_id() else {
+        return ReachOutDeliveryOutcome::Failed;
+    };
+    let content: &MessageContent = &speak.content;
+    let delivery_key = compatibility_reach_out_key(speak);
     compatibility_reach_out_outcome(
         send_tracked_message_with_revalidation_guard(
             bot,
@@ -1950,11 +1955,11 @@ pub(crate) async fn send_reach_out(
     )
 }
 
-fn compatibility_reach_out_key(intent: &ReachOutIntent) -> String {
+fn compatibility_reach_out_key(speak: &SpeakAction) -> String {
     let mut hasher = Sha256::new();
-    match serde_json::to_vec(intent) {
+    match serde_json::to_vec(speak) {
         Ok(encoded) => hasher.update(encoded),
-        Err(_) => hasher.update(intent.message().as_text().as_bytes()),
+        Err(_) => hasher.update(speak.content.as_text().as_bytes()),
     }
     let digest = hasher
         .finalize()
@@ -1963,7 +1968,7 @@ fn compatibility_reach_out_key(intent: &ReachOutIntent) -> String {
         .collect::<String>();
     format!(
         "legacy-reach-out:{}:{}:{}",
-        intent.person_id(),
+        speak.person_id().unwrap_or_default(),
         chrono::Utc::now().format("%Y%m%d"),
         digest
     )
