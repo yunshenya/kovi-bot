@@ -1,14 +1,11 @@
 //! Platform-neutral cognitive intents.
 
 use crate::action::{
-    ActionMetadata, ActionScope, ActionValidationError, CancelGoalAction, CreateOpenLoopAction,
-    ProposedAction, ResolveOpenLoopAction, SpeakAction, SpeakMedium, SpeakTarget, StartGoalAction,
-    ToolAction,
+    ActionMetadata, ActionScope, ActionValidationError, ProposedAction, SpeakAction, SpeakMedium,
+    SpeakTarget, ToolAction,
 };
-use crate::goal::{GoalDraft, GoalOwner};
-use crate::open_loop::{OpenLoopDraft, OpenLoopOwner};
 use crate::proactive::{ProactiveMotive, ProactiveValidationError};
-use crate::{ConversationId, GoalId, MessageContent, MessageId, OpenLoopId, PersonId};
+use crate::{ConversationId, MessageContent, MessageId, PersonId};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
@@ -48,16 +45,6 @@ pub enum CognitiveIntent {
         #[serde(default)]
         notification_policy: ToolNotificationPolicy,
     },
-    CreateOpenLoop(OpenLoopDraft),
-    ResolveOpenLoop {
-        open_loop_id: OpenLoopId,
-        owner: OpenLoopOwner,
-    },
-    StartGoal(GoalDraft),
-    CancelGoal {
-        goal_id: GoalId,
-        owner: GoalOwner,
-    },
     Noop,
 }
 
@@ -89,16 +76,6 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
                 #[serde(default)]
                 notification_policy: ToolNotificationPolicy,
             },
-            CreateOpenLoop(OpenLoopDraft),
-            ResolveOpenLoop {
-                open_loop_id: OpenLoopId,
-                owner: OpenLoopOwner,
-            },
-            StartGoal(GoalDraft),
-            CancelGoal {
-                goal_id: GoalId,
-                owner: GoalOwner,
-            },
             Noop,
         }
 
@@ -129,16 +106,6 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
                 scope,
                 notification_policy,
             },
-            Wire::CreateOpenLoop(draft) => Self::CreateOpenLoop(draft),
-            Wire::ResolveOpenLoop {
-                open_loop_id,
-                owner,
-            } => Self::ResolveOpenLoop {
-                open_loop_id,
-                owner,
-            },
-            Wire::StartGoal(draft) => Self::StartGoal(draft),
-            Wire::CancelGoal { goal_id, owner } => Self::CancelGoal { goal_id, owner },
             Wire::Noop => Self::Noop,
         };
         intent.validate().map_err(serde::de::Error::custom)?;
@@ -224,29 +191,6 @@ impl CognitiveIntent {
     }
 
     #[must_use]
-    pub fn create_open_loop(draft: OpenLoopDraft) -> Self {
-        Self::CreateOpenLoop(draft)
-    }
-
-    #[must_use]
-    pub const fn resolve_open_loop(open_loop_id: OpenLoopId, owner: OpenLoopOwner) -> Self {
-        Self::ResolveOpenLoop {
-            open_loop_id,
-            owner,
-        }
-    }
-
-    #[must_use]
-    pub fn start_goal(draft: GoalDraft) -> Self {
-        Self::StartGoal(draft)
-    }
-
-    #[must_use]
-    pub const fn cancel_goal(goal_id: GoalId, owner: GoalOwner) -> Self {
-        Self::CancelGoal { goal_id, owner }
-    }
-
-    #[must_use]
     pub const fn noop() -> Self {
         Self::Noop
     }
@@ -276,21 +220,6 @@ impl CognitiveIntent {
                 scope,
                 ..
             } => ToolAction::new(tool_name.clone(), input.clone(), *scope)
-                .map(|_| ())
-                .map_err(IntentValidationError::Action),
-            Self::CreateOpenLoop(draft) => CreateOpenLoopAction::new(draft.clone())
-                .map(|_| ())
-                .map_err(IntentValidationError::Action),
-            Self::ResolveOpenLoop {
-                open_loop_id,
-                owner,
-            } => ResolveOpenLoopAction::new(*open_loop_id, *owner)
-                .map(|_| ())
-                .map_err(IntentValidationError::Action),
-            Self::StartGoal(draft) => StartGoalAction::new(draft.clone())
-                .map(|_| ())
-                .map_err(IntentValidationError::Action),
-            Self::CancelGoal { goal_id, owner } => CancelGoalAction::new(*goal_id, *owner)
                 .map(|_| ())
                 .map_err(IntentValidationError::Action),
             Self::Noop => Ok(()),
@@ -325,21 +254,6 @@ impl CognitiveIntent {
             } => ToolAction::new(tool_name.clone(), input.clone(), *scope)
                 .map(ProposedAction::UseTool)
                 .map_err(IntentValidationError::Action),
-            Self::CreateOpenLoop(draft) => CreateOpenLoopAction::new(draft.clone())
-                .map(ProposedAction::CreateOpenLoop)
-                .map_err(IntentValidationError::Action),
-            Self::ResolveOpenLoop {
-                open_loop_id,
-                owner,
-            } => ResolveOpenLoopAction::new(*open_loop_id, *owner)
-                .map(ProposedAction::ResolveOpenLoop)
-                .map_err(IntentValidationError::Action),
-            Self::StartGoal(draft) => StartGoalAction::new(draft.clone())
-                .map(ProposedAction::StartGoal)
-                .map_err(IntentValidationError::Action),
-            Self::CancelGoal { goal_id, owner } => CancelGoalAction::new(*goal_id, *owner)
-                .map(ProposedAction::CancelGoal)
-                .map_err(IntentValidationError::Action),
             Self::Noop => Ok(ProposedAction::Noop),
         }
     }
@@ -349,10 +263,6 @@ impl CognitiveIntent {
         match self {
             Self::Speak { target, .. } => target.scope(),
             Self::UseTool { scope, .. } => *scope,
-            Self::CreateOpenLoop(draft) => ActionScope::for_open_loop_owner(draft.owner()),
-            Self::ResolveOpenLoop { owner, .. } => ActionScope::for_open_loop_owner(*owner),
-            Self::StartGoal(draft) => ActionScope::for_goal_owner(draft.owner()),
-            Self::CancelGoal { owner, .. } => ActionScope::for_goal_owner(*owner),
             Self::Noop => ActionScope::Global,
         }
     }
@@ -408,7 +318,7 @@ pub enum IntentValidationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GoalKind, OpenLoopKind, PersonId, ProactiveMotive};
+    use crate::{PersonId, ProactiveMotive};
 
     #[test]
     fn intent_conversion_keeps_platform_neutral_targets() {
@@ -486,23 +396,13 @@ mod tests {
         let conversation_id = ConversationId::new();
         let intents = vec![
             CognitiveIntent::use_tool("calendar.read", "{}", ActionScope::Person(person_id)),
-            CognitiveIntent::create_open_loop(
-                OpenLoopDraft::new(
-                    OpenLoopOwner::Conversation(conversation_id),
-                    OpenLoopKind::FollowUp,
-                    "continue later",
-                )
-                .expect("open loop"),
+            CognitiveIntent::reply(conversation_id, MessageContent::text("answer")),
+            CognitiveIntent::proactive(
+                person_id,
+                MessageContent::text("checking in"),
+                ProactiveMotive::FollowUp,
+                SpeakMedium::Call,
             ),
-            CognitiveIntent::resolve_open_loop(
-                OpenLoopId::new(),
-                OpenLoopOwner::Conversation(conversation_id),
-            ),
-            CognitiveIntent::start_goal(
-                GoalDraft::new(GoalOwner::Person(person_id), GoalKind::Personal, "practice")
-                    .expect("goal"),
-            ),
-            CognitiveIntent::cancel_goal(GoalId::new(), GoalOwner::Person(person_id)),
         ];
 
         for intent in intents {

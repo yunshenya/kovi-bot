@@ -498,11 +498,31 @@ fn secondary_open_loop_failure_is_not_reported_as_delivered() {
     let error = host
         .process_line("/todo one item too many")
         .expect_err("secondary create failure must be surfaced");
-    assert!(matches!(error, CliError::Port(_)));
-    assert_eq!(host.environment().deliveries().len(), 1);
+    // 承诺现在由 Core 在**状态更新**阶段写，所以这个失败是那里报出来的，
+    // 而不是宿主动作端口失败（以前是 `CliError::Port`）。这条断言仍然守着同一件
+    // 事：建不出来就必须报出来，不能记成"说过了"。
+    //
+    // 这里只能按字符串判，是因为 CLI 的 turn observer 早就把 planner 错误压成
+    // 字符串了（`PlannerError` 不是 `Clone`），不是这一步引入的。
+    assert!(
+        matches!(&error, CliError::Runtime(message)
+            if message.contains("create_open_loop") && message.contains("capacity")),
+        "unexpected error: {error:?}"
+    );
+    // **这一步的对外行为变化**：状态更新在动作分发**之前**执行（这是既有的
+    // 回合秩序，不是这一步引入的），所以承诺写失败时这一轮在回复发出前就结束了。
+    // 以前承诺是动作、排在回复**之后**，于是"记下了"这句话会先发出去、再报失败。
+    // 新的行为与通道一致（`Affect` / `Relation` / `ResolveOpenLoop` 一直是这样），
+    // 也更诚实：没记下就不说"记下了"。
+    assert_eq!(
+        host.environment().deliveries().len(),
+        0,
+        "承诺写失败时这一轮不该报出任何投递"
+    );
     assert_eq!(
         state.stats().expect("stats").open_loops,
-        MAX_CLI_OPEN_LOOPS_PER_OWNER
+        MAX_CLI_OPEN_LOOPS_PER_OWNER,
+        "容量没被撑破"
     );
 }
 

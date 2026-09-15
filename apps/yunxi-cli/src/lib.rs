@@ -152,14 +152,17 @@ impl CoreModelBackend for FakeModel {
                 })?;
                 return Ok(DecisionPlan {
                     disposition: DecisionDisposition::SpecialAction,
-                    intents: vec![
-                        yunxi_core::CognitiveIntent::reply(
-                            message.conversation_id,
-                            MessageContent::text(format!("Yunxi noted: {summary}{context}")),
-                        ),
-                        yunxi_core::CognitiveIntent::create_open_loop(draft),
-                    ],
-                    state_updates,
+                    intents: vec![yunxi_core::CognitiveIntent::reply(
+                        message.conversation_id,
+                        MessageContent::text(format!("Yunxi noted: {summary}{context}")),
+                    )],
+                    // 未结之事是 Core 自己的状态，走状态更新通道——它不是动作，
+                    // 也不需要宿主替她记账。
+                    state_updates: {
+                        let mut updates = state_updates;
+                        updates.push(yunxi_core::StateUpdateProposal::CreateOpenLoop { draft });
+                        updates
+                    },
 
                     expectations: Vec::new(),
 
@@ -168,7 +171,7 @@ impl CoreModelBackend for FakeModel {
             }
 
             if text.eq_ignore_ascii_case("/done") {
-                let mut intents = vec![yunxi_core::CognitiveIntent::reply(
+                let intents = vec![yunxi_core::CognitiveIntent::reply(
                     message.conversation_id,
                     MessageContent::text(if input.open_loops.is_empty() {
                         format!("Yunxi found no open item.{context}")
@@ -176,11 +179,11 @@ impl CoreModelBackend for FakeModel {
                         format!("Yunxi closed the next open item.{context}")
                     }),
                 )];
+                let mut state_updates = state_updates;
                 if let Some(item) = input.open_loops.first() {
-                    intents.push(yunxi_core::CognitiveIntent::resolve_open_loop(
-                        item.id(),
-                        item.owner(),
-                    ));
+                    state_updates.push(yunxi_core::StateUpdateProposal::ResolveOpenLoop {
+                        open_loop_id: item.id(),
+                    });
                 }
                 return Ok(DecisionPlan {
                     disposition: DecisionDisposition::SpecialAction,
@@ -236,12 +239,7 @@ impl ActionPort for FakeEnvironment {
             let sequence = deliveries.len() + 1;
             let conversation_id = match &action {
                 ProposedAction::Speak(speak) => speak.conversation_id(),
-                ProposedAction::UseTool(_)
-                | ProposedAction::CreateOpenLoop(_)
-                | ProposedAction::ResolveOpenLoop(_)
-                | ProposedAction::StartGoal(_)
-                | ProposedAction::CancelGoal(_)
-                | ProposedAction::Noop => None,
+                ProposedAction::UseTool(_) | ProposedAction::Noop => None,
             };
             deliveries.push(action);
             Ok(ActionPortOutcome::Delivered {
@@ -339,11 +337,8 @@ where
 {
     #[must_use]
     pub fn new(model: M, environment: E, conversation_id: ConversationId) -> Self {
-        let capabilities = EnvironmentCapabilities::new([
-            ActionDescriptor::new(ActionCapability::SendMessage),
-            ActionDescriptor::new(ActionCapability::CreateOpenLoop),
-            ActionDescriptor::new(ActionCapability::ResolveOpenLoop),
-        ]);
+        let capabilities =
+            EnvironmentCapabilities::new([ActionDescriptor::new(ActionCapability::SendMessage)]);
         let model = Arc::new(model);
         let person_id = PersonId::new();
         let core_state = Arc::new(CliCoreState::in_memory_for(person_id, conversation_id));
@@ -716,7 +711,6 @@ where
             .map_err(|error| CliError::Runtime(format!("core event submission failed: {error}")))?;
         let action_port = CliActionPort {
             environment: &self.environment,
-            core_state: &self.core_state,
         };
         let mut observer = CliTurnObserver::default();
         block_on(yunxi_core::drain(
@@ -925,7 +919,6 @@ where
 
 struct CliActionPort<'a, E> {
     environment: &'a E,
-    core_state: &'a CliCoreState,
 }
 
 impl<E> ActionPort for CliActionPort<'_, E>
@@ -933,42 +926,9 @@ where
     E: ActionPort,
 {
     fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
-        match action {
-            ProposedAction::CreateOpenLoop(action) => Box::pin(async move {
-                let item = self
-                    .core_state
-                    .create(&action.draft)
-                    .await
-                    .map_err(|error| ActionPortError::new(error.to_string(), true))?;
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some(format!("cli-open-loop:{}", item.id())),
-                    message_id: None,
-                    conversation_id: item.owner().conversation_id(),
-                })
-            }),
-            ProposedAction::ResolveOpenLoop(action) => Box::pin(async move {
-                let item = self
-                    .core_state
-                    .get(action.open_loop_id)
-                    .await
-                    .map_err(|error| ActionPortError::new(error.to_string(), true))?
-                    .ok_or_else(|| ActionPortError::new("open_loop_not_found", false))?;
-                if item.owner() != action.owner {
-                    return Err(ActionPortError::new("open_loop_owner_mismatch", false));
-                }
-                let resolved = self
-                    .core_state
-                    .resolve(action.open_loop_id, chrono::Utc::now())
-                    .await
-                    .map_err(|error| ActionPortError::new(error.to_string(), true))?;
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some(format!("cli-open-loop-resolved:{}", resolved.id())),
-                    message_id: None,
-                    conversation_id: resolved.owner().conversation_id(),
-                })
-            }),
-            _ => self.environment.execute(action),
-        }
+        // 承诺不从这里过：未结之事与目标由 Core 在状态更新阶段自己写
+        // （`CoreServices::with_open_loops` 就是上面那个 `core_state`）。
+        self.environment.execute(action)
     }
 }
 
@@ -1019,12 +979,7 @@ fn intent_message(intent: &yunxi_core::CognitiveIntent) -> Option<String> {
 fn action_message(action: &ProposedAction) -> Option<String> {
     match action {
         ProposedAction::Speak(action) => Some(action.content.as_text().to_owned()),
-        ProposedAction::UseTool(_)
-        | ProposedAction::CreateOpenLoop(_)
-        | ProposedAction::ResolveOpenLoop(_)
-        | ProposedAction::StartGoal(_)
-        | ProposedAction::CancelGoal(_) => None,
-        ProposedAction::Noop => None,
+        ProposedAction::UseTool(_) | ProposedAction::Noop => None,
     }
 }
 
@@ -1054,17 +1009,16 @@ mod tests {
     #[test]
     fn secondary_deferred_action_defers_the_host_response() {
         let conversation_id = ConversationId::new();
-        let draft = OpenLoopDraft::new(
-            OpenLoopOwner::Conversation(conversation_id),
-            OpenLoopKind::FollowUp,
-            "later",
-        )
-        .expect("draft");
+        // 承诺不再是动作，"第二个动作被推迟"这件事换一个动作变体来验。
         let plan = DecisionPlan {
             disposition: DecisionDisposition::SpecialAction,
             intents: vec![
                 CognitiveIntent::reply(conversation_id, MessageContent::text("noted")),
-                CognitiveIntent::create_open_loop(draft),
+                CognitiveIntent::use_tool(
+                    "time.now",
+                    "{}",
+                    yunxi_core::ActionScope::Conversation(conversation_id),
+                ),
             ],
             state_updates: Vec::new(),
             expectations: Vec::new(),

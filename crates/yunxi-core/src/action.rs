@@ -4,9 +4,9 @@
 //! adapter is responsible for translating these values into a concrete
 //! platform operation after the action arbiter has admitted the action.
 
-use crate::goal::{GoalDraft, GoalOwner, GoalValidationError};
-use crate::identity::{ConversationId, GoalId, MessageId, OpenLoopId, PersonId};
-use crate::open_loop::{OpenLoopDraft, OpenLoopOwner, OpenLoopValidationError};
+use crate::goal::{GoalOwner, GoalValidationError};
+use crate::identity::{ConversationId, MessageId, PersonId};
+use crate::open_loop::{OpenLoopOwner, OpenLoopValidationError};
 use crate::proactive::ProactiveMotive;
 use crate::{EventId, MessageContent, MessageValidationError};
 use chrono::{DateTime, Utc};
@@ -619,209 +619,6 @@ impl<'de> Deserialize<'de> for ToolAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateOpenLoopAction {
-    pub draft: OpenLoopDraft,
-    pub metadata: ActionMetadata,
-}
-
-impl CreateOpenLoopAction {
-    pub fn new(draft: OpenLoopDraft) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(draft, ActionMetadata::new()?)
-    }
-
-    pub fn with_metadata(
-        draft: OpenLoopDraft,
-        metadata: ActionMetadata,
-    ) -> Result<Self, ActionValidationError> {
-        let action = Self { draft, metadata };
-        action.validate()?;
-        Ok(action)
-    }
-
-    pub fn validate(&self) -> Result<(), ActionValidationError> {
-        self.metadata.validate()?;
-        self.draft
-            .validate()
-            .map_err(ActionValidationError::OpenLoop)
-    }
-
-    metadata_accessors!();
-}
-
-impl<'de> Deserialize<'de> for CreateOpenLoopAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            draft: OpenLoopDraft,
-            metadata: ActionMetadata,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::with_metadata(wire.draft, wire.metadata).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResolveOpenLoopAction {
-    pub open_loop_id: OpenLoopId,
-    pub owner: OpenLoopOwner,
-    pub metadata: ActionMetadata,
-}
-
-impl ResolveOpenLoopAction {
-    pub fn new(
-        open_loop_id: OpenLoopId,
-        owner: OpenLoopOwner,
-    ) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(open_loop_id, owner, ActionMetadata::new()?)
-    }
-
-    pub fn with_metadata(
-        open_loop_id: OpenLoopId,
-        owner: OpenLoopOwner,
-        metadata: ActionMetadata,
-    ) -> Result<Self, ActionValidationError> {
-        let action = Self {
-            open_loop_id,
-            owner,
-            metadata,
-        };
-        action.validate()?;
-        Ok(action)
-    }
-
-    pub fn validate(&self) -> Result<(), ActionValidationError> {
-        self.metadata.validate()
-    }
-
-    metadata_accessors!();
-}
-
-impl<'de> Deserialize<'de> for ResolveOpenLoopAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            open_loop_id: OpenLoopId,
-            owner: OpenLoopOwner,
-            metadata: ActionMetadata,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::with_metadata(wire.open_loop_id, wire.owner, wire.metadata)
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartGoalAction {
-    pub draft: GoalDraft,
-    pub metadata: ActionMetadata,
-}
-
-impl StartGoalAction {
-    pub fn new(draft: GoalDraft) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(draft, ActionMetadata::new()?)
-    }
-
-    pub fn with_metadata(
-        draft: GoalDraft,
-        metadata: ActionMetadata,
-    ) -> Result<Self, ActionValidationError> {
-        let action = Self { draft, metadata };
-        action.validate()?;
-        Ok(action)
-    }
-
-    pub fn validate(&self) -> Result<(), ActionValidationError> {
-        self.metadata.validate()?;
-        self.draft.validate().map_err(ActionValidationError::Goal)
-    }
-
-    metadata_accessors!();
-}
-
-impl<'de> Deserialize<'de> for StartGoalAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            draft: GoalDraft,
-            metadata: ActionMetadata,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::with_metadata(wire.draft, wire.metadata).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CancelGoalAction {
-    pub goal_id: GoalId,
-    pub owner: GoalOwner,
-    pub metadata: ActionMetadata,
-}
-
-impl CancelGoalAction {
-    pub fn new(goal_id: GoalId, owner: GoalOwner) -> Result<Self, ActionValidationError> {
-        Self::with_metadata(goal_id, owner, ActionMetadata::new()?)
-    }
-
-    pub fn with_metadata(
-        goal_id: GoalId,
-        owner: GoalOwner,
-        metadata: ActionMetadata,
-    ) -> Result<Self, ActionValidationError> {
-        let action = Self {
-            goal_id,
-            owner,
-            metadata,
-        };
-        action.validate()?;
-        Ok(action)
-    }
-
-    pub fn validate(&self) -> Result<(), ActionValidationError> {
-        self.metadata.validate()
-    }
-
-    metadata_accessors!();
-}
-
-impl<'de> Deserialize<'de> for CancelGoalAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            goal_id: GoalId,
-            owner: GoalOwner,
-            metadata: ActionMetadata,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::with_metadata(wire.goal_id, wire.owner, wire.metadata)
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 /// A platform-neutral side effect proposed by Core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -830,10 +627,6 @@ pub enum ProposedAction {
     Speak(SpeakAction),
     /// 作为（台账 §1）。
     UseTool(ToolAction),
-    CreateOpenLoop(CreateOpenLoopAction),
-    ResolveOpenLoop(ResolveOpenLoopAction),
-    StartGoal(StartGoalAction),
-    CancelGoal(CancelGoalAction),
     Noop,
 }
 
@@ -883,25 +676,6 @@ impl ProposedAction {
         ToolAction::new(tool_name, input, scope).map(Self::UseTool)
     }
 
-    pub fn create_open_loop(draft: OpenLoopDraft) -> Result<Self, ActionValidationError> {
-        CreateOpenLoopAction::new(draft).map(Self::CreateOpenLoop)
-    }
-
-    pub fn resolve_open_loop(
-        open_loop_id: OpenLoopId,
-        owner: OpenLoopOwner,
-    ) -> Result<Self, ActionValidationError> {
-        ResolveOpenLoopAction::new(open_loop_id, owner).map(Self::ResolveOpenLoop)
-    }
-
-    pub fn start_goal(draft: GoalDraft) -> Result<Self, ActionValidationError> {
-        StartGoalAction::new(draft).map(Self::StartGoal)
-    }
-
-    pub fn cancel_goal(goal_id: GoalId, owner: GoalOwner) -> Result<Self, ActionValidationError> {
-        CancelGoalAction::new(goal_id, owner).map(Self::CancelGoal)
-    }
-
     /// Stamp the trusted actor supplied by the host event onto an action.
     /// Model intents intentionally do not get to choose this value.
     #[must_use]
@@ -909,10 +683,6 @@ impl ProposedAction {
         match &mut self {
             Self::Speak(action) => action.metadata.actor = Some(actor),
             Self::UseTool(action) => action.metadata.actor = Some(actor),
-            Self::CreateOpenLoop(action) => action.metadata.actor = Some(actor),
-            Self::ResolveOpenLoop(action) => action.metadata.actor = Some(actor),
-            Self::StartGoal(action) => action.metadata.actor = Some(actor),
-            Self::CancelGoal(action) => action.metadata.actor = Some(actor),
             Self::Noop => {}
         }
         self
@@ -922,10 +692,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => action.validate(),
             Self::UseTool(action) => action.validate(),
-            Self::CreateOpenLoop(action) => action.validate(),
-            Self::ResolveOpenLoop(action) => action.validate(),
-            Self::StartGoal(action) => action.validate(),
-            Self::CancelGoal(action) => action.validate(),
             Self::Noop => Ok(()),
         }
     }
@@ -935,10 +701,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => Some(action.action_id()),
             Self::UseTool(action) => Some(action.action_id()),
-            Self::CreateOpenLoop(action) => Some(action.action_id()),
-            Self::ResolveOpenLoop(action) => Some(action.action_id()),
-            Self::StartGoal(action) => Some(action.action_id()),
-            Self::CancelGoal(action) => Some(action.action_id()),
             Self::Noop => None,
         }
     }
@@ -948,10 +710,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => Some(action.idempotency_key()),
             Self::UseTool(action) => Some(action.idempotency_key()),
-            Self::CreateOpenLoop(action) => Some(action.idempotency_key()),
-            Self::ResolveOpenLoop(action) => Some(action.idempotency_key()),
-            Self::StartGoal(action) => Some(action.idempotency_key()),
-            Self::CancelGoal(action) => Some(action.idempotency_key()),
             Self::Noop => None,
         }
     }
@@ -961,10 +719,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => Some(action.issued_at()),
             Self::UseTool(action) => Some(action.issued_at()),
-            Self::CreateOpenLoop(action) => Some(action.issued_at()),
-            Self::ResolveOpenLoop(action) => Some(action.issued_at()),
-            Self::StartGoal(action) => Some(action.issued_at()),
-            Self::CancelGoal(action) => Some(action.issued_at()),
             Self::Noop => None,
         }
     }
@@ -974,10 +728,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => action.expires_at(),
             Self::UseTool(action) => action.expires_at(),
-            Self::CreateOpenLoop(action) => action.expires_at(),
-            Self::ResolveOpenLoop(action) => action.expires_at(),
-            Self::StartGoal(action) => action.expires_at(),
-            Self::CancelGoal(action) => action.expires_at(),
             Self::Noop => None,
         }
     }
@@ -987,10 +737,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => Some(action.generation()),
             Self::UseTool(action) => Some(action.generation()),
-            Self::CreateOpenLoop(action) => Some(action.generation()),
-            Self::ResolveOpenLoop(action) => Some(action.generation()),
-            Self::StartGoal(action) => Some(action.generation()),
-            Self::CancelGoal(action) => Some(action.generation()),
             Self::Noop => None,
         }
     }
@@ -1000,10 +746,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => action.actor(),
             Self::UseTool(action) => action.actor(),
-            Self::CreateOpenLoop(action) => action.actor(),
-            Self::ResolveOpenLoop(action) => action.actor(),
-            Self::StartGoal(action) => action.actor(),
-            Self::CancelGoal(action) => action.actor(),
             Self::Noop => None,
         }
     }
@@ -1013,10 +755,6 @@ impl ProposedAction {
         match self {
             Self::Speak(action) => action.target.scope(),
             Self::UseTool(action) => action.scope,
-            Self::CreateOpenLoop(action) => ActionScope::for_open_loop_owner(action.draft.owner()),
-            Self::ResolveOpenLoop(action) => ActionScope::for_open_loop_owner(action.owner),
-            Self::StartGoal(action) => ActionScope::for_goal_owner(action.draft.owner()),
-            Self::CancelGoal(action) => ActionScope::for_goal_owner(action.owner),
             Self::Noop => ActionScope::Global,
         }
     }
@@ -1034,8 +772,8 @@ impl ProposedAction {
     /// - falling through to *act* makes an action whose host never declared it
     ///   fail closed — and can quietly kill the invariant that a reply always
     ///   leaves;
-    /// - falling through to *commitment*/*silence* drops it out of the
-    ///   accounting altogether.
+    /// - falling through to *silence* drops it out of the accounting
+    ///   altogether.
     ///
     /// A no-`_` match only guarantees somebody **made** a decision, not that the
     /// decision is **right** — the criterion is the ledger §1.2. The half that
@@ -1051,10 +789,6 @@ impl ProposedAction {
             Self::UseTool(action) => ActionClass::Act {
                 tool_name: &action.tool_name,
             },
-            Self::CreateOpenLoop(_)
-            | Self::ResolveOpenLoop(_)
-            | Self::StartGoal(_)
-            | Self::CancelGoal(_) => ActionClass::Commitment,
             Self::Noop => ActionClass::Silence,
         }
     }
@@ -1084,10 +818,11 @@ pub enum ActionClass<'a> {
     /// the effect ceiling is judged from that declaration and an undeclared
     /// name fails closed.
     Act { tool_name: &'a str },
-    /// **Commitment** (台账 §1). Changes Core's own state: open loops, goals,
-    /// reminders.
-    Commitment,
     /// **Silence** (台账 §1). No expression and no act.
+    ///
+    /// 台账 §1 的第四个抽象"承诺"**不在这里**：未结之事、目标、提醒是 Core
+    /// 自己的状态，走 `StateUpdateProposal` 通道，从来就不是动作。它以前在这里
+    /// 只是因为同一批语义在 `ProposedAction` 上又抄了一遍（§2.3）。
     Silence,
 }
 
@@ -1230,7 +965,6 @@ fn validate_idempotency_key(value: &str) -> Result<(), ActionValidationError> {
 mod tests {
     use super::*;
     use crate::identity::ConversationId;
-    use crate::{GoalKind, OpenLoopKind};
     use chrono::Duration;
 
     #[test]
@@ -1439,21 +1173,9 @@ mod tests {
     }
 
     #[test]
-    fn management_and_tool_actions_have_validated_scopes_and_stable_serde() {
+    fn platform_neutral_actions_have_validated_scopes_and_stable_serde() {
         let person_id = PersonId::new();
         let conversation_id = ConversationId::new();
-        let open_loop = OpenLoopDraft::new(
-            OpenLoopOwner::Conversation(conversation_id),
-            OpenLoopKind::FollowUp,
-            "ask again",
-        )
-        .expect("open-loop draft");
-        let goal = GoalDraft::new(
-            GoalOwner::Person(person_id),
-            GoalKind::Personal,
-            "learn Rust",
-        )
-        .expect("goal draft");
         let actions = vec![
             ProposedAction::use_tool(
                 "weather.current",
@@ -1461,15 +1183,14 @@ mod tests {
                 ActionScope::Global,
             )
             .expect("tool action"),
-            ProposedAction::create_open_loop(open_loop).expect("create open loop"),
-            ProposedAction::resolve_open_loop(
-                OpenLoopId::new(),
-                OpenLoopOwner::Conversation(conversation_id),
+            ProposedAction::send_message(conversation_id, MessageContent::text("answer"))
+                .expect("valid reply"),
+            ProposedAction::reach_out(
+                person_id,
+                MessageContent::text("checking in"),
+                ProactiveMotive::FollowUp,
             )
-            .expect("resolve open loop"),
-            ProposedAction::start_goal(goal).expect("start goal"),
-            ProposedAction::cancel_goal(GoalId::new(), GoalOwner::Person(person_id))
-                .expect("cancel goal"),
+            .expect("valid reach-out"),
         ];
 
         assert_eq!(actions[0].scope(), ActionScope::Global);
@@ -1477,7 +1198,7 @@ mod tests {
             actions[1].scope(),
             ActionScope::Conversation(conversation_id)
         );
-        assert_eq!(actions[3].scope(), ActionScope::Person(person_id));
+        assert_eq!(actions[2].scope(), ActionScope::Person(person_id));
         for action in actions {
             let encoded = serde_json::to_string(&action).expect("serialize action");
             assert_eq!(

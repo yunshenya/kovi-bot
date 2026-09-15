@@ -468,6 +468,17 @@ Deferred { reason }                                             // 两者共用
 
 ### 第三步：承诺只留状态更新通道
 
+> **状态：✅ 已完成（含一处对外行为变化，见下）。** 删掉四个动作变体、四个能力、
+> 四位授权位、四个意图变体；承诺改由 `StateUpdateProposal` 承载（补上
+> `CreateOpenLoop` / `StartGoal` / `CancelGoal`，`ResolveOpenLoop` / `DeferOpenLoop`
+> 本来就有），由 Core 在状态更新阶段自己写进 store。`DecisionActionKind` 的四个取值
+> **保留**（它们在 `yunxi_decision_records.record` 与执行态快照里，删掉就要迁移 →
+> 属于第五步那条红线）。变异验证 3 处、全绿；记录见 §13.2。
+>
+> **对外行为变化**：承诺的写入从"动作分发阶段（在回复之后）"变成"状态更新阶段
+> （在回复之前）"，所以一笔承诺写失败时这一轮在回复发出前就结束了。影响与回滚
+> 见 §13.2。
+
 删掉 `CreateOpenLoop` / `ResolveOpenLoop` / `StartGoal` / `CancelGoal` 四个动作变体、
 `permits` 的四个分支、`AuthorizationPolicy` 的四位，以及 `DecisionActionKind` 里对应的取值
 （**注意 §5.2 的落盘风险**）。
@@ -733,6 +744,47 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 - 回复链路端到端不变的证据：宿主侧 1194 条测试（气泡切分、@、引用、语音/唱歌/表情标记、
   主动接触的电话路径）**一行断言没改**就是全绿；`data-target` 相关的端到端测试
   （`cli_delivers_each_message_in_a_multi_action_plan` 等）也只改了变体名。
+
+**第三步：承诺只留状态更新通道（含一处对外行为变化）**
+
+- 台账 §2.3 的证据是"宿主一次都没构造过那四个承诺动作"。核实后更强：**生产代码里
+  一个构造点都没有**，只有测试与 CLI 那个演示模型在构造。所以这一步删掉的是死管道。
+- 台账在这一步里有一个**事实错误**，已按实际情况修正（见 13.3 第 1 条）：它说
+  "同一批语义在 `StateUpdateProposal` 里已经有了"，实际上只有 `ResolveOpenLoop` /
+  `DeferOpenLoop` 有；**创建**（未结之事、目标）与**取消目标**根本没有状态侧通道。
+  直接删动作变体等于把"能建"这件事删掉。因此补了三条提案：
+  `CreateOpenLoop { draft }` / `StartGoal { draft }` / `CancelGoal { goal_id, owner }`，
+  载荷就是被删掉的那四个动作原有的字段——这是**搬运**，不是新发明。
+- 谁写：以前是宿主适配器拿 `open_loop_store` / `goal_store` 替她写；现在由 Core 在
+  `apply_state_updates` 里通过 `CoreServices` 上的同一个 store 写。两个宿主都已经把
+  这两个 store 挂在 `CoreServices` 上（`bridge.rs` 的 `with_open_loops` / `with_goals`、
+  CLI 的 `core_state`），所以这是把**主人**换对，不是换实现。适配器上那两个字段随之删除。
+- 授权：四位 `allow_*` 一起删。承诺既然是 Core 自己的状态、不再是动作，就轮不到
+  动作授权位管它——这是**放宽**，与 §7 执行方向第 2 条一致。
+- 判据：承诺只能写在本轮属于她的落点上（`scope_matches_action_scope`），而且这条校验
+  在**第一笔写入之前**跑完（沿用 `apply_state_updates` 既有的"先校验全部、再落盘"）。
+- **对外行为变化（本步唯一一处，单独列出）**：
+  - **改了什么**：承诺的写入时机从"动作分发阶段、排在回复之后"变成"状态更新阶段、
+    排在回复之前"。因此当承诺写失败时（例如未结之事容量满），这一轮在回复发出**之前**
+    就失败了——她不会再说一句"记下了"然后报失败。
+  - **谁受影响**：CLI 宿主的
+    `secondary_open_loop_failure_is_not_reported_as_delivered` 由"投递 1 条 + 报错"
+    变成"投递 0 条 + 报错"，并且错误从 `CliError::Port` 变成 `CliError::Runtime`
+    （planner 错误被 CLI 的 observer 压成字符串，这是既有行为）。QQ 宿主今天没有生产
+    构造点，因此不受影响。
+  - **为什么接受**：这是"把承诺搬进状态通道"的必然结果，而这个通道一直是 fail-fast
+    且在回复之前（`Affect` / `Relation` / `ResolveOpenLoop` 一向如此）。搬进去之后
+    承诺的行为与同通道的其它更新**一致**了，而且更诚实：没记下就不说"记下了"。
+  - **怎么回滚**：回滚这一步的提交即可（动作通道与状态通道会一起退回）；不需要数据
+    迁移，因为 `DecisionActionKind` 的取值没有动。
+- 新增测试：`commitments_are_written_through_the_state_update_channel`（三条承诺
+  一起验：建未结之事、起目标、取消目标，且断言真的落到了那两个 store 上）、
+  `a_commitment_outside_this_turn_is_refused_before_any_write`（校验先于写入）。
+- **变异验证（3 处）**：① 去掉 `open_loops.create` 调用 → 承诺测试变红；
+  ② 去掉取消目标时的状态流转 → 承诺测试变红（校验测试保持绿）；③ 去掉
+  `CreateOpenLoop` 的落点校验 → 两条测试都变红。
+- `#立场` / 执行态自检：`Goal` / `OpenLoop` 的水合与快照路径没动，相关测试全绿
+  （它们本来就不经过动作通道）。
 
 ### 13.3 红旗、跳过项与遗留
 

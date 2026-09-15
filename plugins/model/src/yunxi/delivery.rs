@@ -34,10 +34,9 @@ use yunxi_core::{
     ActionCapability, ActionDescriptor, ActionPort, ActionPortError, ActionPortFuture,
     ActionPortOutcome, ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId,
     ConversationKind, ConversationMemberStore, DeliveryResolutionError, DeliveryResolver,
-    DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, GoalState, GoalStore,
-    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
-    MAX_TOOL_RESULT_CHARS, MessageContent, MessageId, OpenLoopStore, PlatformId, ProposedAction,
-    SpeakAction, SpeakTarget, ToolAction,
+    DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, MAX_TOOL_ERROR_DETAIL_BYTES,
+    MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
+    MessageId, PlatformId, ProposedAction, SpeakAction, SpeakTarget, ToolAction,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -271,8 +270,6 @@ pub(crate) struct QqActionAdapter {
     bot: Arc<RuntimeBot>,
     identity_store: Arc<PostgresIdentityStore>,
     delivery_ledger: Arc<PostgresDeliveryLedger>,
-    open_loop_store: Arc<dyn OpenLoopStore>,
-    goal_store: Arc<dyn GoalStore>,
     tool_turns: Arc<HostToolTurnRegistry>,
     /// Login info is stable for a running Kovi bot. Cache it after the first
     /// successful lookup, but leave it unset when the API is temporarily down
@@ -296,8 +293,6 @@ impl QqActionAdapter {
     pub(crate) fn new(
         bot: Arc<RuntimeBot>,
         identity_store: Arc<PostgresIdentityStore>,
-        open_loop_store: Arc<dyn OpenLoopStore>,
-        goal_store: Arc<dyn GoalStore>,
         tool_turns: Arc<HostToolTurnRegistry>,
     ) -> Arc<Self> {
         let delivery_ledger = super::delivery_ledger()
@@ -306,8 +301,6 @@ impl QqActionAdapter {
             bot,
             identity_store,
             delivery_ledger,
-            open_loop_store,
-            goal_store,
             tool_turns,
             self_id: Arc::new(Mutex::new(None)),
         })
@@ -1437,10 +1430,6 @@ impl ChannelAdapter for QqActionAdapter {
             ActionDescriptor::new(ActionCapability::SendMessage),
             ActionDescriptor::new(ActionCapability::ReachOut),
             ActionDescriptor::new(ActionCapability::UseTool),
-            ActionDescriptor::new(ActionCapability::CreateOpenLoop),
-            ActionDescriptor::new(ActionCapability::ResolveOpenLoop),
-            ActionDescriptor::new(ActionCapability::StartGoal),
-            ActionDescriptor::new(ActionCapability::CancelGoal),
         ]);
         // Core refuses a tool the host has not declared, so the declarations
         // have to travel with the capability. Without them every tool call
@@ -1550,80 +1539,8 @@ impl ActionPort for QqActionAdapter {
                     }
                 },
                 ProposedAction::UseTool(action) => self.execute_tool(action).await,
-                ProposedAction::CreateOpenLoop(action) => {
-                    let open_loop = self
-                        .open_loop_store
-                        .create(&action.draft)
-                        .await
-                        .map_err(store_action_error)?;
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some(format!("yunxi-open-loop:{}", open_loop.id())),
-                        message_id: None,
-                        conversation_id: open_loop.owner().conversation_id(),
-                    })
-                }
-                ProposedAction::ResolveOpenLoop(action) => {
-                    let open_loop = self
-                        .open_loop_store
-                        .get(action.open_loop_id)
-                        .await
-                        .map_err(store_action_error)?
-                        .ok_or_else(|| ActionPortError::new("open_loop_not_found", false))?;
-                    if open_loop.owner() != action.owner {
-                        return Err(ActionPortError::new("open_loop_owner_mismatch", false));
-                    }
-                    let resolved = self
-                        .open_loop_store
-                        .resolve(action.open_loop_id, chrono::Utc::now())
-                        .await
-                        .map_err(store_action_error)?;
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some(format!(
-                            "yunxi-open-loop-resolved:{}",
-                            resolved.id()
-                        )),
-                        message_id: None,
-                        conversation_id: resolved.owner().conversation_id(),
-                    })
-                }
-                ProposedAction::StartGoal(action) => {
-                    let goal = self
-                        .goal_store
-                        .create(&action.draft)
-                        .await
-                        .map_err(store_action_error)?;
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some(format!("yunxi-goal:{}", goal.id())),
-                        message_id: None,
-                        conversation_id: goal.owner().conversation_id(),
-                    })
-                }
-                ProposedAction::CancelGoal(action) => {
-                    let mut goal = self
-                        .goal_store
-                        .get(action.goal_id)
-                        .await
-                        .map_err(store_action_error)?
-                        .ok_or_else(|| ActionPortError::new("goal_not_found", false))?;
-                    if goal.owner() != action.owner {
-                        return Err(ActionPortError::new("goal_owner_mismatch", false));
-                    }
-                    goal.transition(GoalState::Cancelled, chrono::Utc::now())
-                        .map_err(|error| ActionPortError::new(error.to_string(), false))?;
-                    let cancelled = self
-                        .goal_store
-                        .update(&goal)
-                        .await
-                        .map_err(store_action_error)?;
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some(format!(
-                            "yunxi-goal-cancelled:{}",
-                            cancelled.id()
-                        )),
-                        message_id: None,
-                        conversation_id: cancelled.owner().conversation_id(),
-                    })
-                }
+                // 承诺不从这里过：未结之事与目标由 Core 在状态更新阶段自己写
+                // （`CoreServices::with_open_loops` / `with_goals`，见 bridge）。
                 ProposedAction::Noop => Ok(ActionPortOutcome::Delivered {
                     external_reference: None,
                     message_id: None,
@@ -1758,10 +1675,6 @@ fn sticker_segment_for(
             None
         }
     }
-}
-
-fn store_action_error(error: impl std::fmt::Display) -> ActionPortError {
-    ActionPortError::new(format!("core_store_failed:{error}"), true)
 }
 
 fn recorded_delivery_outcome(

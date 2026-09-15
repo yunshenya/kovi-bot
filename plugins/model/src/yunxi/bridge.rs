@@ -1013,14 +1013,11 @@ impl CoreBridge {
             Arc::clone(&store),
             Arc::clone(&intrinsic),
         );
-        let open_loop_store_for_adapter = Arc::clone(&open_loop_store);
-        let goal_store_for_adapter: Arc<dyn yunxi_core::GoalStore> = super::goal_store()
-            .expect("Yunxi goal store must be initialized before the action adapter");
+        // 未结之事与目标不再由适配器写：它们是 Core 自己的状态，走状态更新通道，
+        // 由 `CoreServices` 上挂的 store 落地（见下面的 `with_open_loops` / `with_goals`）。
         let adapter = super::delivery::QqActionAdapter::new(
             bot,
             Arc::clone(&store),
-            open_loop_store_for_adapter,
-            goal_store_for_adapter,
             model.tool_turn_registry(),
         );
         let mut services = CoreServices::new(Arc::clone(&model) as Arc<dyn ModelBackend>)

@@ -8,12 +8,14 @@ use crate::arbiter::ActionCapability;
 use crate::arbiter::ActionDescriptor;
 use crate::event::{MessageReceivedEvent, WorldEvent};
 use crate::executive::ExecutiveSnapshot;
-use crate::goal::Goal;
-use crate::identity::{ConversationId, ConversationKind, ConversationMember, OpenLoopId, PersonId};
+use crate::goal::{Goal, GoalDraft, GoalOwner};
+use crate::identity::{
+    ConversationId, ConversationKind, ConversationMember, GoalId, OpenLoopId, PersonId,
+};
 use crate::intent::{CognitiveIntent, IntentValidationError};
 use crate::memory::Memory;
 use crate::mind::{MindSnapshot, MindValidationError};
-use crate::open_loop::OpenLoop;
+use crate::open_loop::{OpenLoop, OpenLoopDraft};
 use crate::working_memory::PlannerWorkingMemory;
 use crate::working_state::ConversationSnapshot;
 use chrono::{DateTime, Utc};
@@ -1044,6 +1046,23 @@ pub enum StateUpdateProposal {
         open_loop_id: OpenLoopId,
         due_at: Option<DateTime<Utc>>,
     },
+    /// 新建一条未结之事。
+    ///
+    /// 未结之事是 **Core 自己的状态**，所以它走这条通道——它不是一个动作，
+    /// 宿主也不是它的主人（台账 §1、§2.3）。这曾经是 `ProposedAction` 上的四个
+    /// 变体之一，于是同一批语义有两条通道：一条给宿主执行，一条给 Core 记账。
+    CreateOpenLoop {
+        draft: OpenLoopDraft,
+    },
+    /// 起一个目标。
+    StartGoal {
+        draft: GoalDraft,
+    },
+    /// 取消一个目标。
+    CancelGoal {
+        goal_id: GoalId,
+        owner: GoalOwner,
+    },
 }
 
 impl StateUpdateProposal {
@@ -1058,6 +1077,13 @@ impl StateUpdateProposal {
             Self::SetTopic { topic, .. } => validate_topic(topic),
             Self::ConversationDirective { .. } => Ok(()),
             Self::ResolveOpenLoop { .. } | Self::DeferOpenLoop { .. } => Ok(()),
+            Self::CreateOpenLoop { draft } => draft
+                .validate()
+                .map_err(|error| PlannerOutputValidationError::InvalidOpenLoop(error.to_string())),
+            Self::StartGoal { draft } => draft
+                .validate()
+                .map_err(|error| PlannerOutputValidationError::InvalidGoal(error.to_string())),
+            Self::CancelGoal { .. } => Ok(()),
         }
     }
 }
@@ -1496,6 +1522,8 @@ pub enum PlannerOutputValidationError {
     InvalidRelation(PlannerInputValidationError),
     #[error("planner returned an invalid topic: {0}")]
     InvalidTopic(String),
+    #[error("planner returned an invalid open-loop update: {0}")]
+    InvalidOpenLoop(String),
 }
 
 fn validate_topic(topic: &str) -> Result<(), PlannerOutputValidationError> {

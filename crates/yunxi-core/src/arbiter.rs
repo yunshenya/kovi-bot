@@ -40,10 +40,6 @@ pub enum ActionCapability {
     SendMessage,
     ReachOut,
     UseTool,
-    CreateOpenLoop,
-    ResolveOpenLoop,
-    StartGoal,
-    CancelGoal,
 }
 
 impl ActionCapability {
@@ -53,10 +49,6 @@ impl ActionCapability {
             Self::SendMessage => "send_message",
             Self::ReachOut => "reach_out",
             Self::UseTool => "use_tool",
-            Self::CreateOpenLoop => "create_open_loop",
-            Self::ResolveOpenLoop => "resolve_open_loop",
-            Self::StartGoal => "start_goal",
-            Self::CancelGoal => "cancel_goal",
         }
     }
 }
@@ -295,10 +287,6 @@ impl EnvironmentCapabilities {
             .with_action(ActionDescriptor::new(ActionCapability::SendMessage))
             .with_action(ActionDescriptor::new(ActionCapability::ReachOut))
             .with_action(ActionDescriptor::new(ActionCapability::UseTool))
-            .with_action(ActionDescriptor::new(ActionCapability::CreateOpenLoop))
-            .with_action(ActionDescriptor::new(ActionCapability::ResolveOpenLoop))
-            .with_action(ActionDescriptor::new(ActionCapability::StartGoal))
-            .with_action(ActionDescriptor::new(ActionCapability::CancelGoal))
     }
 
     #[must_use]
@@ -394,10 +382,6 @@ pub struct AuthorizationPolicy {
     allow_send_message: bool,
     allow_reach_out: bool,
     allow_use_tool: bool,
-    allow_create_open_loop: bool,
-    allow_resolve_open_loop: bool,
-    allow_start_goal: bool,
-    allow_cancel_goal: bool,
     allowed_actors: Option<HashSet<PersonId>>,
     allowed_people: Option<HashSet<PersonId>>,
     allowed_conversations: Option<HashSet<ConversationId>>,
@@ -412,10 +396,6 @@ impl AuthorizationPolicy {
             allow_send_message: true,
             allow_reach_out: true,
             allow_use_tool: true,
-            allow_create_open_loop: true,
-            allow_resolve_open_loop: true,
-            allow_start_goal: true,
-            allow_cancel_goal: true,
             allowed_actors: None,
             allowed_people: None,
             allowed_conversations: None,
@@ -430,10 +410,6 @@ impl AuthorizationPolicy {
             allow_send_message: false,
             allow_reach_out: false,
             allow_use_tool: false,
-            allow_create_open_loop: false,
-            allow_resolve_open_loop: false,
-            allow_start_goal: false,
-            allow_cancel_goal: false,
             ..Self::allow_all()
         }
     }
@@ -453,30 +429,6 @@ impl AuthorizationPolicy {
     #[must_use]
     pub const fn allow_use_tool(mut self, allowed: bool) -> Self {
         self.allow_use_tool = allowed;
-        self
-    }
-
-    #[must_use]
-    pub const fn allow_create_open_loop(mut self, allowed: bool) -> Self {
-        self.allow_create_open_loop = allowed;
-        self
-    }
-
-    #[must_use]
-    pub const fn allow_resolve_open_loop(mut self, allowed: bool) -> Self {
-        self.allow_resolve_open_loop = allowed;
-        self
-    }
-
-    #[must_use]
-    pub const fn allow_start_goal(mut self, allowed: bool) -> Self {
-        self.allow_start_goal = allowed;
-        self
-    }
-
-    #[must_use]
-    pub const fn allow_cancel_goal(mut self, allowed: bool) -> Self {
-        self.allow_cancel_goal = allowed;
         self
     }
 
@@ -566,39 +518,6 @@ impl AuthorizationPolicy {
             }
             ProposedAction::UseTool(_) => {
                 if !self.allow_use_tool {
-                    return Err(AuthorizationFailure::ActionNotAllowed);
-                }
-            }
-            ProposedAction::CreateOpenLoop(action) => {
-                if !self.allow_create_open_loop {
-                    return Err(AuthorizationFailure::ActionNotAllowed);
-                }
-                if let Some(people) = &self.allowed_people
-                    && let crate::open_loop::OpenLoopOwner::Person(person_id) = action.draft.owner()
-                    && !people.contains(&person_id)
-                {
-                    return Err(AuthorizationFailure::ScopeNotAllowed);
-                }
-                if let Some(conversations) = &self.allowed_conversations
-                    && let crate::open_loop::OpenLoopOwner::Conversation(conversation_id) =
-                        action.draft.owner()
-                    && !conversations.contains(&conversation_id)
-                {
-                    return Err(AuthorizationFailure::ScopeNotAllowed);
-                }
-            }
-            ProposedAction::ResolveOpenLoop(_action) => {
-                if !self.allow_resolve_open_loop {
-                    return Err(AuthorizationFailure::ActionNotAllowed);
-                }
-            }
-            ProposedAction::StartGoal(_action) => {
-                if !self.allow_start_goal {
-                    return Err(AuthorizationFailure::ActionNotAllowed);
-                }
-            }
-            ProposedAction::CancelGoal(_) => {
-                if !self.allow_cancel_goal {
                     return Err(AuthorizationFailure::ActionNotAllowed);
                 }
             }
@@ -1516,10 +1435,6 @@ fn capability_for(action: &ProposedAction) -> Option<ActionCapability> {
             ActionCapability::ReachOut
         }),
         ProposedAction::UseTool(_) => Some(ActionCapability::UseTool),
-        ProposedAction::CreateOpenLoop(_) => Some(ActionCapability::CreateOpenLoop),
-        ProposedAction::ResolveOpenLoop(_) => Some(ActionCapability::ResolveOpenLoop),
-        ProposedAction::StartGoal(_) => Some(ActionCapability::StartGoal),
-        ProposedAction::CancelGoal(_) => Some(ActionCapability::CancelGoal),
         ProposedAction::Noop => None,
     }
 }
@@ -1543,7 +1458,7 @@ mod tests {
     use crate::action::{ActionClass, ActionMetadata, SpeakAction};
     use crate::delivery::{DeliveryResolverFuture, DeliveryRoute};
     use crate::proactive::ProactiveMotive;
-    use crate::{ConversationKind, GoalId, MessageContent, OpenLoopId};
+    use crate::{ConversationKind, MessageContent};
     use chrono::Duration as ChronoDuration;
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1730,10 +1645,6 @@ mod tests {
             ActionCapability::SendMessage,
             ActionCapability::ReachOut,
             ActionCapability::UseTool,
-            ActionCapability::CreateOpenLoop,
-            ActionCapability::ResolveOpenLoop,
-            ActionCapability::StartGoal,
-            ActionCapability::CancelGoal,
         ] {
             assert!(capabilities.supports(capability, ActionScope::Global));
         }
@@ -2487,6 +2398,9 @@ mod tests {
 
     /// §1.2.1 的**第二半**：逐变体钉住"动作 → 分类 / 能力 / 授权位"。
     ///
+    /// 动作轴今天只有三个变体：表达、作为、沉默。"承诺"不在这张表里，因为
+    /// 它根本不是动作——未结之事与目标走 `StateUpdateProposal`（台账 §1）。
+    ///
     /// 第一半是 `capability_for`、`AuthorizationPolicy::permits` 与
     /// `ProposedAction::classify` 的无兜底 match——它们只保证"有人**做了**决定"。
     /// 决定**错了**照样编译得过，所以每个变体在这里占一行断言，并附一句理由。
@@ -2500,23 +2414,8 @@ mod tests {
     /// 这张表（否则这条测试漏掉它）。
     #[test]
     fn action_classes_and_authorization_slots_are_decided_per_variant() {
-        use crate::goal::{GoalDraft, GoalKind, GoalOwner};
-        use crate::open_loop::{OpenLoopDraft, OpenLoopKind, OpenLoopOwner};
-
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
-        let open_loop = OpenLoopDraft::new(
-            OpenLoopOwner::Conversation(conversation_id),
-            OpenLoopKind::FollowUp,
-            "ask again",
-        )
-        .expect("open-loop draft");
-        let goal = GoalDraft::new(
-            GoalOwner::Person(person_id),
-            GoalKind::Personal,
-            "learn Rust",
-        )
-        .expect("goal draft");
 
         /// 只打开这一个变体那一位授权位。
         type Slot = fn(AuthorizationPolicy) -> AuthorizationPolicy;
@@ -2566,39 +2465,6 @@ mod tests {
                 Some(ActionCapability::UseTool),
                 |policy| policy.allow_use_tool(true),
                 "工具只给一个名字加一条宿主声明：作为，档位按声明判",
-            ),
-            (
-                ProposedAction::create_open_loop(open_loop).expect("create open loop"),
-                ActionClass::Commitment,
-                Some(ActionCapability::CreateOpenLoop),
-                |policy| policy.allow_create_open_loop(true),
-                "未结之事改的是 Core 自己的状态",
-            ),
-            (
-                ProposedAction::resolve_open_loop(
-                    OpenLoopId::new(),
-                    OpenLoopOwner::Conversation(conversation_id),
-                )
-                .expect("resolve open loop"),
-                ActionClass::Commitment,
-                Some(ActionCapability::ResolveOpenLoop),
-                |policy| policy.allow_resolve_open_loop(true),
-                "结掉一条未结之事同样是承诺，不是对外动作",
-            ),
-            (
-                ProposedAction::start_goal(goal).expect("start goal"),
-                ActionClass::Commitment,
-                Some(ActionCapability::StartGoal),
-                |policy| policy.allow_start_goal(true),
-                "目标是她答应过的未来，仍然只改她自己的状态",
-            ),
-            (
-                ProposedAction::cancel_goal(GoalId::new(), GoalOwner::Person(person_id))
-                    .expect("cancel goal"),
-                ActionClass::Commitment,
-                Some(ActionCapability::CancelGoal),
-                |policy| policy.allow_cancel_goal(true),
-                "取消目标是承诺的撤销，不是对外动作",
             ),
             (
                 ProposedAction::Noop,
