@@ -571,6 +571,7 @@ impl MemoryManager {
     /// canonical conversation IDs have been erased. Direct rows intentionally
     /// have no numeric `subject_id`, so the exact conversation context is the
     /// only safe ownership predicate. The cache is changed only after commit.
+    #[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
     pub(crate) async fn delete_direct_conversation_data(
         &self,
         conversation_ids: &[Uuid],
@@ -2270,17 +2271,20 @@ impl MemoryManager {
 
     /// 删除一个私聊用户在记忆仓储中的全部可归属数据。
     /// 群消息目前只以群为 subject，无法可靠拆分其中某位成员的历史文本。
+    #[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
     pub(crate) async fn delete_user_data(&self, user_id: i64) -> Result<u64> {
         self.delete_subject_data(user_id, ConversationScope::Private)
             .await
     }
 
     /// 删除一个群组在记忆仓储中的全部可归属数据。
+    #[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
     pub(crate) async fn delete_group_data(&self, group_id: i64) -> Result<u64> {
         self.delete_subject_data(group_id, ConversationScope::Group)
             .await
     }
 
+    #[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
     async fn delete_subject_data(&self, subject_id: i64, scope: ConversationScope) -> Result<u64> {
         let _save_guard = self.save_lock.lock().await;
         let summary_key = format!("{}:{}", scope.database_value(), subject_id);
@@ -2375,6 +2379,7 @@ impl MemoryManager {
         Ok(removed)
     }
 
+    #[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
     async fn publish_subject_deletion(
         &self,
         subject_id: i64,
@@ -3268,6 +3273,7 @@ fn cleanup_old_profiles(data: &mut MemoryData) -> (Vec<i64>, Vec<i64>, Vec<Strin
     )
 }
 
+#[allow(dead_code)] // 隐私删除已只留 Core 一半（台账 §4-C）；随 MemoryManager 退役
 fn memory_belongs_to_subject(
     memory: &MemoryEntry,
     subject_id: i64,

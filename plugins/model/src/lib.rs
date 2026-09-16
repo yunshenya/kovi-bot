@@ -477,6 +477,10 @@ async fn queue_group_continuation(
 async fn main() {
     clear_ready_marker();
     // 数据库必须先加载完成，避免第一条消息在旧记忆恢复前被处理。
+    //
+    // 顺序是：**先建 Core 的连接池**（它是全进程共享的基础设施，归 `yunxi::database`），
+    // 再让 legacy 初始化用它把我旧表读进内存。旧表随 §4-F 归档后，第二步整段删除，
+    // 只剩建立连接池这一件事。
     for attempt in 1..=DATABASE_INIT_MAX_ATTEMPTS {
         match memory::MEMORY_MANAGER.initialize_database().await {
             Ok(()) => break,
@@ -1023,48 +1027,13 @@ async fn main() {
             health_checker.start_health_monitoring().await;
         });
 
-        // 记忆向量回填单独跑一条**快**循环：主维护是每天一次，而回填 1000 条记忆
-        // 按批 128 算要八天——那样语义检索会长期只认得新记忆，等于"想起什么取决于
-        // 她什么时候记下的"。这里每 5 分钟补一批，回填完就空转（一条带索引的查询）。
-        let backfill_manager = Arc::clone(&memory::MEMORY_MANAGER);
-        kovi::tokio::spawn(async move {
-            let mut consecutive_failures = 0_u32;
-            let mut first_tick = true;
-            loop {
-                // 首次快跑：这个循环每重启一次就重新计时，而部署会重启它——
-                // 先睡 5 分钟会让"刚部署完"这段最该回填的窗口白白空转。
-                let delay = if first_tick { 30 } else { 300 };
-                first_tick = false;
-                kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(delay)).await;
-                // 看门狗：一次卡住不能让它永远不再回填。真机上就发生过——嵌入服务
-                // 活锁时那一轮请求不返回，循环就停在 await 上，之后再无任何尝试，
-                // 而且**一行日志都没有**。超时把这一轮丢掉，下一轮照常。
-                let outcome = kovi::tokio::time::timeout(
-                    kovi::tokio::time::Duration::from_secs(120),
-                    backfill_manager.backfill_embeddings(),
-                )
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("回填超时（120 秒未返回）")));
-                match outcome {
-                    Ok(_) => consecutive_failures = 0,
-                    Err(error) => {
-                        consecutive_failures += 1;
-                        // 嵌入服务长期不可用时别刷屏：第一次报，之后每小时报一次。
-                        if consecutive_failures == 1 || consecutive_failures.is_multiple_of(12) {
-                            eprintln!(
-                                "[ERROR] 记忆向量回填失败（连续 {consecutive_failures} 次）: {error}"
-                            );
-                        }
-                    }
-                }
-            }
-        });
-
-        // **Core 记忆库的**向量回填（口径 3，2026-09-16）。
+        // 记忆向量回填（口径 3，2026-09-16）。
         //
-        // 上面那条补的是 legacy 表；从今天起生产回复路径读的是 Core 的 `yunxi_memories`
-        // ——迁移进来的 3600 多条历史记忆一条向量都没有，不回填的话独立于 legacy 保留的
-        // 语义检索就只能看见新记忆。两条循环在 legacy 表归档后只剩这一条。
+        // 这曾是**两条**循环：一条补 legacy 表，一条补 Core。legacy 表退役后只剩这一条
+        // ——生产回复路径读的是 `yunxi_memories`，而迁移进来的 3600 多条历史记忆一条
+        // 向量都没有，不回填的话语义检索就只能看见新记忆（独立保留语义检索的意义就没了）。
+        //
+        // 单独跑一条**快**循环而不是并进每日维护：回填 1000 条按批 128 算要八天。
         kovi::tokio::spawn(async move {
             let mut consecutive_failures = 0_u32;
             let mut first_tick = true;
@@ -1096,12 +1065,12 @@ async fn main() {
             }
         });
 
-        let maintenance_memory_manager = Arc::clone(&memory::MEMORY_MANAGER);
+        // **定期记忆维护只剩 Core 这一条。** 这里以前还有一次
+        // `MEMORY_MANAGER.compact_memories()`（去重 + 保留期 + 写回旧表快照）；
+        // 旧表退役后它维护的是一份没有读者的副本，而 Core 的 `cleanup` 早就在同一
+        // 个循环里跑（见下）。少一趟全表读写，也少一次"两个库各自清理"的漂移机会。
         kovi::tokio::spawn(async move {
             loop {
-                if let Err(error) = maintenance_memory_manager.compact_memories().await {
-                    eprintln!("[ERROR] 定期记忆清理失败: {}", error);
-                }
                 if let Some(store) = yunxi::memory_store() {
                     match store.cleanup(chrono::Utc::now()).await {
                         Ok(removed) if removed > 0 => {

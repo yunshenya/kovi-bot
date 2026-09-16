@@ -1619,62 +1619,52 @@ async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {
         }
     };
 
-    let memory_result = MEMORY_MANAGER.delete_group_data(group_id).await;
     let sticker_result = sticker_memory::delete_group_data(group_id).await;
     let reminder_result = reminders::delete_group_data(group_id).await;
     let agent_goal_result = crate::agent_runtime::delete_group_data(group_id).await;
-    // Core deletion acquires the cross-process memory barrier. Run a second
-    // idempotent legacy pass after it to remove any projection that completed
-    // in the gap between the first cleanup and the owner purge.
+    // **Core 是唯一一半。** 这里曾经还有两趟 legacy 群清理（屏障前一趟、屏障后一趟），
+    // 为的是堵住"兼容投影落在两次清理之间"的窗口；`MemoryManager` 退役、旧表归档后
+    // 那两趟只是对着空表跑。屏障本身还在（`delete_qq_group_domain_data` 内部取锁）。
     let core_result = crate::yunxi::delete_qq_group_domain_data(group_id).await;
-    let final_memory_result = MEMORY_MANAGER.delete_group_data(group_id).await;
     match (
-        memory_result,
         sticker_result,
         reminder_result,
         agent_goal_result,
         core_result,
-        final_memory_result,
     ) {
-        (
-            Ok(memory_rows),
-            Ok(sticker_rows),
-            Ok(reminder_rows),
-            Ok(agent_goal_rows),
-            Ok(core_rows),
-            Ok(final_memory_rows),
-        ) => match core_erasure.finish().await {
-            Ok(()) => {
-                if let Some(mind_erasure) = mind_erasure {
-                    mind_erasure.finish().await;
+        (Ok(sticker_rows), Ok(reminder_rows), Ok(agent_goal_rows), Ok(core_rows)) => {
+            match core_erasure.finish().await {
+                Ok(()) => {
+                    if let Some(mind_erasure) = mind_erasure {
+                        mind_erasure.finish().await;
+                    }
+                    send_group_erasure_receipt(
+                    bot,
+                    group_id,
+                    format!(
+                        "本群可归属数据已删除（Yunxi Core 记忆/档案/摘要 {core_rows} 项，表情记忆 {sticker_rows} 项，提醒 {reminder_rows} 项，角色目标 {agent_goal_rows} 项）。"
+                    ),
+                )
+                .await;
                 }
-                send_group_erasure_receipt(
-                        bot,
-                        group_id,
-                        format!(
-                            "本群可归属数据已删除（记忆/档案/摘要 {} 项，表情记忆 {sticker_rows} 项，提醒 {reminder_rows} 项，角色目标 {agent_goal_rows} 项，Core 数据 {core_rows} 项）。",
-                            memory_rows.saturating_add(final_memory_rows)
-                        ),
-                    )
-                    .await;
+                Err(error) => {
+                    eprintln!(
+                        "[ERROR] 群数据已删除但屏障恢复失败，继续保持关闭 (群组: {}): {}",
+                        group_id, error
+                    );
+                    send_group_erasure_receipt(
+                    bot,
+                    group_id,
+                    "群数据已删除但安全屏障未能恢复；当前入口继续保持关闭，请让管理员检查日志后重启。",
+                )
+                .await;
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "[ERROR] 群数据已删除但屏障恢复失败，继续保持关闭 (群组: {}): {}",
-                    group_id, error
-                );
-                send_group_erasure_receipt(
-                        bot,
-                        group_id,
-                        "群数据已删除但安全屏障未能恢复；当前入口继续保持关闭，请让管理员检查日志后重启。",
-                    )
-                    .await;
-            }
-        },
-        (memory, stickers, reminders, agent_goals, core, final_memory) => {
+        }
+        (stickers, reminders, agent_goals, core) => {
             eprintln!(
-                "[ERROR] 群数据删除未完全成功，保留安全屏障 (群组: {}, 记忆: {:?}, 表情: {:?}, 提醒: {:?}, 角色目标: {:?}, Core: {:?}, 记忆二次清理: {:?})",
-                group_id, memory, stickers, reminders, agent_goals, core, final_memory
+                "[ERROR] 群数据删除未完全成功，保留安全屏障 (群组: {}, 表情: {:?}, 提醒: {:?}, 角色目标: {:?}, Core: {:?})",
+                group_id, stickers, reminders, agent_goals, core
             );
             send_group_erasure_receipt(
                 bot,

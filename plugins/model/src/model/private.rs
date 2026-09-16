@@ -1,7 +1,6 @@
 use crate::agent_tasks;
 use crate::config;
 use crate::group_access;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::coalesce::{MessageCoalescer, MessagePart};
 use crate::model::conversation_coordinator::{
     ConversationCoordinator, IncomingAdmission, PendingTurn, WindowClaim, WindowQueueDecision,
@@ -1068,23 +1067,17 @@ async fn delete_private_user_data(user_id: i64, self_id: i64, bot: &RuntimeBot) 
     };
 
     let mut failures = Vec::new();
-    let mut memory_rows = 0_u64;
     let mut sticker_rows = 0_u64;
     let mut reminder_rows = 0_u64;
     let mut agent_goal_rows = 0_u64;
     let mut agent_run_rows = 0_u64;
     for alias_user_id in &qq_user_ids {
-        let (memory, stickers, reminders, agent_goals, agent_runs) = kovi::tokio::join!(
-            MEMORY_MANAGER.delete_user_data(*alias_user_id),
+        let (stickers, reminders, agent_goals, agent_runs) = kovi::tokio::join!(
             sticker_memory::delete_user_data(*alias_user_id),
             reminders::delete_user_data(*alias_user_id),
             crate::agent_runtime::delete_user_data(*alias_user_id),
             crate::agent_runs::delete_user_data(*alias_user_id),
         );
-        match memory {
-            Ok(rows) => memory_rows = memory_rows.saturating_add(rows),
-            Err(error) => failures.push(format!("memory[{alias_user_id}]: {error}")),
-        }
         match stickers {
             Ok(rows) => sticker_rows = sticker_rows.saturating_add(rows),
             Err(error) => failures.push(format!("stickers[{alias_user_id}]: {error}")),
@@ -1102,9 +1095,12 @@ async fn delete_private_user_data(user_id: i64, self_id: i64, bot: &RuntimeBot) 
             Err(error) => failures.push(format!("agent-runs[{alias_user_id}]: {error}")),
         }
     }
-    // Core deletion acquires the cross-process memory barrier. The second
-    // legacy pass closes the small window where a writer completed before that
-    // barrier but after the first compatibility cleanup.
+    // **Core 是唯一一半。** 这里曾经还有三趟 legacy 清理（按 QQ 号、按直接会话 id、
+    // 以及"屏障之后再补一遍"的收尾）——那是双库时代为了堵住"写入者落在两次清理之间"
+    // 的窗口。`MemoryManager` 退役、旧表随 §4-F 归档之后，那三趟只是对着空表跑。
+    //
+    // 屏障仍在：`delete_qq_person_domain_data` 内部取跨进程记忆锁与 owner 锁，
+    // 所以"擦除期间不能被重新写入"这个保证没有减弱。
     let yunxi_rows = match crate::yunxi::delete_qq_person_domain_data(self_id, user_id).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -1112,26 +1108,6 @@ async fn delete_private_user_data(user_id: i64, self_id: i64, bot: &RuntimeBot) 
             0
         }
     };
-    // Direct-chat compatibility rows use a canonical conversation context and
-    // intentionally have no numeric subject_id. Purge them by the exact IDs
-    // captured before Core deletion, then clear the manager cache after commit.
-    let direct_memory_ids = direct_conversation_ids
-        .iter()
-        .map(|conversation| conversation.into_uuid())
-        .collect::<Vec<_>>();
-    match MEMORY_MANAGER
-        .delete_direct_conversation_data(&direct_memory_ids)
-        .await
-    {
-        Ok(rows) => memory_rows = memory_rows.saturating_add(rows),
-        Err(error) => failures.push(format!("memory-direct: {error}")),
-    }
-    for alias_user_id in &qq_user_ids {
-        match MEMORY_MANAGER.delete_user_data(*alias_user_id).await {
-            Ok(rows) => memory_rows = memory_rows.saturating_add(rows),
-            Err(error) => failures.push(format!("memory[{alias_user_id}]: {error}")),
-        }
-    }
     if failures.is_empty() {
         match erasure.finish().await {
             Ok(()) => {
@@ -1150,7 +1126,7 @@ async fn delete_private_user_data(user_id: i64, self_id: i64, bot: &RuntimeBot) 
             bot,
             user_id,
             format!(
-                "你的可归属数据已删除（QQ 身份 {} 个，记忆/档案/摘要 {memory_rows} 项，表情记忆 {sticker_rows} 项，提醒 {reminder_rows} 项，角色目标 {agent_goal_rows} 项，Agent Run {agent_run_rows} 项，Yunxi Core {yunxi_rows} 项）。",
+                "你的可归属数据已删除（QQ 身份 {} 个，Yunxi Core 记忆/档案/摘要 {yunxi_rows} 项，表情记忆 {sticker_rows} 项，提醒 {reminder_rows} 项，角色目标 {agent_goal_rows} 项，Agent Run {agent_run_rows} 项）。",
                 qq_user_ids.len()
             ),
         )
