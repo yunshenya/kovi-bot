@@ -15,9 +15,50 @@ use sqlx_postgres::{PgPool, Postgres};
 use std::sync::Arc;
 use uuid::Uuid;
 use yunxi_core::{
-    Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, lexical_terms,
+    ConversationId, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES,
+    Memory, MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind,
+    MemoryStore, MemoryStoreError, MemoryStoreFuture, PersonId, lexical_terms,
 };
+
+/// 建表语句：**白名单与边界全部由 Core 拼出来**。
+///
+/// 这段 SQL 曾经逐字抄 Core 的 kind 列表与限额（审计 A9）：Core 加一种 `MemoryKind`，
+/// 建表语句会安静地落后，症状是"新类别第一次写入被 CHECK 拒掉"——编译、clippy、单测都不报。
+/// 现在拼写与数目都插值自 Core 的穷举表，文本层面不可能漂开。
+///
+/// 老库的约束只随建表生成一次（`CREATE TABLE IF NOT EXISTS`），所以库上**已有**的约束
+/// 由 `every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema` 逐条比对：
+/// 加了新类别而没写迁移，那条用例会在真库上变红。
+fn core_memory_table_ddl() -> String {
+    let kinds = MemoryKind::ALL
+        .iter()
+        .map(|kind| format!("'{}'", kind.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scope_kinds = MemoryScopeKind::ALL
+        .iter()
+        .map(|kind| format!("'{}'", kind.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"CREATE TABLE IF NOT EXISTS yunxi_memories (
+                id UUID PRIMARY KEY,
+                scope_kind TEXT NOT NULL CHECK (scope_kind IN ({scope_kinds})),
+                scope_id UUID,
+                kind TEXT NOT NULL CHECK (kind IN ({kinds})),
+                content TEXT NOT NULL CHECK (octet_length(content) BETWEEN 1 AND {max_content}),
+                importance SMALLINT NOT NULL CHECK (importance BETWEEN 0 AND {max_importance}),
+                tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+                subject TEXT,
+                occurred_at TIMESTAMPTZ NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK ((scope_kind = '{global}' AND scope_id IS NULL) OR (scope_kind <> '{global}' AND scope_id IS NOT NULL))
+            )"#,
+        max_content = MAX_MEMORY_CONTENT_BYTES,
+        max_importance = MAX_MEMORY_IMPORTANCE,
+        global = MemoryScopeKind::Global.as_str(),
+    )
+}
 /// 保留期只删**低于** Core 那条保护阈值的记忆。数值本身归 Core 定义
 /// （`MEMORY_PROTECTED_IMPORTANCE`），这里只把它转成列类型。
 fn protected_importance() -> i16 {
@@ -74,23 +115,9 @@ impl PostgresMemoryStore {
     pub(crate) async fn initialize_schema(&self) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
         super::schema::lock(&mut transaction).await?;
-        query(
-            r#"CREATE TABLE IF NOT EXISTS yunxi_memories (
-                id UUID PRIMARY KEY,
-                scope_kind TEXT NOT NULL CHECK (scope_kind IN ('person', 'conversation', 'global')),
-                scope_id UUID,
-                kind TEXT NOT NULL CHECK (kind IN ('conversation', 'profile', 'event', 'preference', 'emotion', 'fact')),
-                content TEXT NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 8192),
-                importance SMALLINT NOT NULL CHECK (importance BETWEEN 0 AND 100),
-                tags JSONB NOT NULL DEFAULT '[]'::jsonb,
-                subject TEXT,
-                occurred_at TIMESTAMPTZ NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                CHECK ((scope_kind = 'global' AND scope_id IS NULL) OR (scope_kind <> 'global' AND scope_id IS NOT NULL))
-            )"#,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        query(&core_memory_table_ddl())
+            .execute(&mut *transaction)
+            .await?;
         // 附加式迁移（2026-09-17）：`subject` 是一类长期要求的稳定键。老库走
         // `ADD COLUMN IF NOT EXISTS`，新库在上面那张表里已经带上；两边**同一个形状**，
         // 所以部署顺序不敏感——先跑迁移还是先上新二进制都可以。
@@ -101,7 +128,7 @@ impl PostgresMemoryStore {
             query(statement).execute(&mut *transaction).await?;
         }
         // 约束用 pg_constraint 判存在再建（`ADD CONSTRAINT IF NOT EXISTS` Postgres 没有）。
-        query(
+        query(&format!(
             r#"
             DO $$
             BEGIN
@@ -116,12 +143,13 @@ impl PostgresMemoryStore {
                     -- （见 `core_memory_from_row`）。
                     ALTER TABLE yunxi_memories
                         ADD CONSTRAINT yunxi_memories_subject_check
-                        CHECK (subject IS NULL OR octet_length(subject) BETWEEN 1 AND 64)
+                        CHECK (subject IS NULL OR octet_length(subject) BETWEEN 1 AND {max_subject})
                         NOT VALID;
                 END IF;
             END $$;
             "#,
-        )
+            max_subject = MAX_MEMORY_SUBJECT_BYTES,
+        ))
         .execute(&mut *transaction)
         .await?;
         query(
@@ -934,12 +962,13 @@ impl MemoryStore for PostgresMemoryStore {
     }
 }
 
+/// 作用域拆成"落库那一列 + 可空的 id"。列取值走 Core 的拼写表，不在这里重写一遍。
 fn scope_parts(scope: MemoryScope) -> (&'static str, Option<Uuid>) {
-    match scope {
-        MemoryScope::Person(id) => ("person", Some(id.into_uuid())),
-        MemoryScope::Conversation(id) => ("conversation", Some(id.into_uuid())),
-        MemoryScope::Global => ("global", None),
-    }
+    let id = scope
+        .person_id()
+        .map(PersonId::into_uuid)
+        .or_else(|| scope.conversation_id().map(ConversationId::into_uuid));
+    (scope.kind().as_str(), id)
 }
 
 const fn memory_owner(scope: MemoryScope) -> DurableOwner {
@@ -1091,8 +1120,9 @@ mod tests {
     use std::sync::Arc;
     use uuid::Uuid;
     use yunxi_core::{
-        ConversationId, MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft,
-        MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
+        ConversationId, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES,
+        MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
+        MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
     };
 
     /// 稳定事实会**滑出"最近窗口"**，而档案不会；档案也不随保留期老去。
@@ -1287,7 +1317,195 @@ mod tests {
             });
     }
 
-    /// 记忆**跨存储实例**的 Postgres 往返：写进去，用另一个 store 实例读回来。
+    /// 约束定义里的字符串字面量：`kind = ANY (ARRAY['conversation'::text, ...])` 拆成
+    /// `["conversation", ...]`。用来做"库里有没有 Core 不认识的取值"这个反方向比对。
+    fn quoted_literals(definition: &str) -> Vec<String> {
+        definition
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// 建表语句里的白名单与边界必须**全部来自 Core**（审计 A9）。
+    /// 这条不需要数据库：它钉的是"我们拼出来的 DDL 文本"。真库上已有的约束另有一条
+    /// 用例比对（`every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema`），
+    /// 因为 `CREATE TABLE IF NOT EXISTS` 只对**新库**生效，老库的约束是历史遗留。
+    #[test]
+    fn core_memory_ddl_lists_every_core_kind_and_bound() {
+        let ddl = super::core_memory_table_ddl();
+        for kind in MemoryKind::ALL {
+            assert!(
+                ddl.contains(&format!("'{}'", kind.as_str())),
+                "建表语句少了类别 {}：{ddl}",
+                kind.as_str()
+            );
+        }
+        for scope_kind in yunxi_core::MemoryScopeKind::ALL {
+            assert!(
+                ddl.contains(&format!("'{}'", scope_kind.as_str())),
+                "建表语句少了作用域 {}：{ddl}",
+                scope_kind.as_str()
+            );
+        }
+        assert!(
+            ddl.contains(&format!("BETWEEN 1 AND {}", MAX_MEMORY_CONTENT_BYTES)),
+            "正文边界没有跟着 Core 走：{ddl}"
+        );
+        assert!(
+            ddl.contains(&format!("BETWEEN 0 AND {}", MAX_MEMORY_IMPORTANCE)),
+            "重要度边界没有跟着 Core 走：{ddl}"
+        );
+        // `subject` 那条是**后加的**约束（`ADD CONSTRAINT ... NOT VALID`），不在这段文本里，
+        // 所以它由库里那条比对用例负责；这里只保证没人在建表语句里再写一份旧边界。
+        assert!(
+            !ddl.contains("BETWEEN 1 AND 64"),
+            "不允许在建表语句里写死 subject 边界：{ddl}"
+        );
+    }
+
+    /// 真库上**每一种** `MemoryKind` 与每个边界值都能写进去。
+    ///
+    /// 这是 A9 要的那条钉子：Core 加了新类别，如果 SQL 的 CHECK 白名单没跟上（老库的约束
+    /// 不会因为 `CREATE TABLE IF NOT EXISTS` 而更新），症状会是"上线后第一次写入被拒"。
+    /// 这条用例在真库上把每种类别都写一遍，并顺带比对人库里**已存在**的约束文本与 Core 的
+    /// 白名单/边界是否一致——不一致就说明缺一次迁移。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                // 一、库里**已经存在**的约束文本，必须与 Core 的白名单/边界逐条对得上。
+                let constraints: Vec<(String, String)> = sqlx_core::query_as::query_as(
+                    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+                      WHERE conrelid = 'yunxi_memories'::regclass
+                        AND contype = 'c'
+                      ORDER BY conname",
+                )
+                .fetch_all(&pool)
+                .await
+                .expect("should read the live check constraints");
+                let find = |name: &str| {
+                    constraints
+                        .iter()
+                        .find(|(constraint, _)| constraint == name)
+                        .map(|(_, definition)| definition.clone())
+                        .unwrap_or_else(|| panic!("库里没有约束 {name}：{constraints:?}"))
+                };
+                let kind_check = find("yunxi_memories_kind_check");
+                for kind in MemoryKind::ALL {
+                    assert!(
+                        kind_check.contains(&format!("'{}'", kind.as_str())),
+                        "库里的 kind 约束少了 {}（Core 加了类别但没写迁移？）：{kind_check}",
+                        kind.as_str()
+                    );
+                }
+                // 反方向也要查：库是**独立的一份记录**，它多出来的字面量意味着 Core 的穷举表
+                // 漏了东西（那种类别目前能写进去，但 Core 不认识它）。CI 上是新库、两边同源，
+                // 所以这条主要在对**已有库**（本地测试库、生产）跑时发挥作用。
+                for literal in quoted_literals(&kind_check) {
+                    assert!(
+                        MemoryKind::ALL.iter().any(|kind| kind.as_str() == literal),
+                        "库里的 kind 约束有 Core 不认识的取值 {literal}：{kind_check}"
+                    );
+                }
+                let scope_check = find("yunxi_memories_scope_kind_check");
+                for scope_kind in yunxi_core::MemoryScopeKind::ALL {
+                    assert!(
+                        scope_check.contains(&format!("'{}'", scope_kind.as_str())),
+                        "库里的 scope_kind 约束少了 {}：{scope_check}",
+                        scope_kind.as_str()
+                    );
+                }
+                assert!(
+                    find("yunxi_memories_content_check")
+                        .contains(&format!("<= {MAX_MEMORY_CONTENT_BYTES}")),
+                    "库里的正文边界与 Core 不一致"
+                );
+                assert!(
+                    find("yunxi_memories_importance_check")
+                        .contains(&format!("<= {MAX_MEMORY_IMPORTANCE}")),
+                    "库里的重要度边界与 Core 不一致"
+                );
+                assert!(
+                    find("yunxi_memories_subject_check")
+                        .contains(&format!("<= {MAX_MEMORY_SUBJECT_BYTES}")),
+                    "库里的 subject 边界与 Core 不一致"
+                );
+
+                // 二、每种类别 + 每个边界值真的能写进去（真写入、真读回）。
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let now = Utc::now();
+                for kind in MemoryKind::ALL {
+                    for importance in [0, MAX_MEMORY_IMPORTANCE] {
+                        // 正文也顶到边界：多字节字符按**字节**算，正好 8192 字节。
+                        let content = "汉".repeat(MAX_MEMORY_CONTENT_BYTES / 3);
+                        assert_eq!(content.len(), MAX_MEMORY_CONTENT_BYTES - 2);
+                        let draft = MemoryDraft::new(scope, kind, content, now)
+                            .expect("草稿要能建起来")
+                            .with_importance(importance)
+                            .expect("边界重要度要合法");
+                        let saved = store.remember(&draft).await.unwrap_or_else(|error| {
+                            panic!(
+                                "类别 {} 写不进去（SQL 白名单漏了？）：{error}",
+                                kind.as_str()
+                            )
+                        });
+                        assert_eq!(saved.kind(), kind);
+                        assert_eq!(saved.importance(), importance);
+                        assert_eq!(saved.content().len(), MAX_MEMORY_CONTENT_BYTES - 2);
+                        store
+                            .forget(scope, saved.id())
+                            .await
+                            .expect("should clean up the probe row");
+                    }
+                }
+                // `subject` 顶到 64 字节也要能写、能读（21 个三字节汉字 + 1 个 ASCII）。
+                let mut subject = "称".repeat(MAX_MEMORY_SUBJECT_BYTES / 3);
+                subject.push('x');
+                assert_eq!(subject.len(), MAX_MEMORY_SUBJECT_BYTES);
+                let saved = yunxi_core::remember_standing_requirement(
+                    &store,
+                    person_id,
+                    &subject,
+                    "边界 subject",
+                    now,
+                )
+                .await
+                .expect("64 字节的 subject 要能写");
+                assert_eq!(saved.subject(), Some(subject.as_str()));
+                store
+                    .forget(scope, saved.id())
+                    .await
+                    .expect("should clean up the probe row");
+            });
+    }
+
     ///
     /// 这条以前是 `memory::tests::normalized_postgres_storage_round_trips`（CI 按名字
     /// 跑它）：legacy 那套新建一个 `MemoryManager` 来代表"另一个进程"，证明记忆**真的

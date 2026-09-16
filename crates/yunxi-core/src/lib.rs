@@ -101,11 +101,11 @@ pub use identity::{
 pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
     DEFAULT_MEMORY_REQUEST_IMPORTANCE, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS,
-    MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES,
-    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
-    MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
-    MemoryRequestError, MemoryScope, MemoryValidationError, profile_lines,
-    remember_standing_requirement, world_fact_draft,
+    MAX_MEMORY_IMPORTANCE, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS,
+    MAX_MEMORY_SUBJECT_BYTES, MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS,
+    MAX_PERSON_PROFILE_LINE_CHARS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind,
+    MemoryQuery, MemoryRequest, MemoryRequestError, MemoryScope, MemoryScopeKind,
+    MemoryValidationError, profile_lines, remember_standing_requirement, world_fact_draft,
 };
 pub use mind::*;
 pub use model::*;

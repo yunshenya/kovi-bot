@@ -150,6 +150,17 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention -- --ignored --exact
 
+      # 记忆表的白名单/边界钉子（台账 §21 A9）：每种 `MemoryKind`、每个边界值都能真写进
+      # SQL，并且库里**已有**的约束文本与 Core 的穷举表/限额逐个对得上——Core 加类别而没
+      # 写迁移时，症状是上线后第一次写入被 CHECK 拒掉，编译与单测都不会报。
+      - name: Run memory schema pinning integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema
+          cargo test -p model --lib --locked
+          yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema -- --ignored --exact
+
       - name: Run Yunxi identity mapping integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test

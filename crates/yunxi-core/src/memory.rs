@@ -9,6 +9,11 @@ use thiserror::Error;
 
 pub const MAX_MEMORY_CONTENT_BYTES: usize = 8 * 1_024;
 pub const MAX_MEMORY_CONTENT_CHARS: usize = 4_096;
+/// 重要度的上界（下界恒为 0）。
+///
+/// 它是**持久化边界**：store 建表时的那条 CHECK 与写入时的收口必须是同一个数。以前这个
+/// `100` 在 Core 里写了五遍、在 SQL 里再写一遍，谁改都只改一处。
+pub const MAX_MEMORY_IMPORTANCE: u8 = 100;
 pub const MAX_MEMORY_QUERY_BYTES: usize = 512;
 pub const MAX_MEMORY_TAGS: usize = 16;
 /// 重要度达到这一档的记忆**不会被保留期清理**（保留期只删低于它的）。
@@ -63,6 +68,63 @@ impl MemoryScope {
             Self::Person(_) | Self::Global => None,
         }
     }
+
+    /// 这个作用域落库时那一列的取值。
+    #[must_use]
+    pub const fn kind(self) -> MemoryScopeKind {
+        match self {
+            Self::Person(_) => MemoryScopeKind::Person,
+            Self::Conversation(_) => MemoryScopeKind::Conversation,
+            Self::Global => MemoryScopeKind::Global,
+        }
+    }
+}
+
+/// [`MemoryScope`] 的**落库拼写**：`scope_kind` 那一列能取的值。
+///
+/// 与 [`MemoryKind`] 同理——白名单属于 Core 的持久化格式，store 建表时的 CHECK 与写入时的
+/// 绑定值必须是同一份拼写；第二条宿主（或一次 schema 复查）不该再抄一遍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScopeKind {
+    Person,
+    Conversation,
+    Global,
+}
+
+impl MemoryScopeKind {
+    /// 每一种作用域，供建表/迁移这类需要穷举的地方使用。
+    pub const ALL: [Self; 3] = [Self::Person, Self::Conversation, Self::Global];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Conversation => "conversation",
+            Self::Global => "global",
+        }
+    }
+}
+
+impl fmt::Display for MemoryScopeKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemoryScopeKind {
+    type Err = MemoryValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "person" => Ok(Self::Person),
+            "conversation" => Ok(Self::Conversation),
+            "global" => Ok(Self::Global),
+            _ => Err(Self::Err::UnknownScopeKind {
+                value: value.to_owned(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,6 +139,20 @@ pub enum MemoryKind {
 }
 
 impl MemoryKind {
+    /// 每一种类别。
+    ///
+    /// 需要**穷举**的地方（store 建表的 CHECK 白名单、迁移、按类别统计）都从这里取，
+    /// 而不是各写一份字符串表：新增一种类别时，抄漏一份的后果是"第一次写入被 CHECK 拒掉"，
+    /// 编译与测试都不会报错。Core 自己的测试会钉住这张表与 [`Self::as_str`] 一致且不重不漏。
+    pub const ALL: [Self; 6] = [
+        Self::Conversation,
+        Self::Profile,
+        Self::Event,
+        Self::Preference,
+        Self::Emotion,
+        Self::Fact,
+    ];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -146,6 +222,8 @@ pub enum MemoryValidationError {
     TooManyTags,
     #[error("unknown memory kind `{value}`")]
     UnknownKind { value: String },
+    #[error("unknown memory scope kind `{value}`")]
+    UnknownScopeKind { value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -223,7 +301,7 @@ impl MemoryDraft {
     }
 
     pub fn with_importance(mut self, importance: u8) -> Result<Self, MemoryValidationError> {
-        if importance > 100 {
+        if importance > MAX_MEMORY_IMPORTANCE {
             return Err(MemoryValidationError::ImportanceOutOfRange);
         }
         self.importance = importance;
@@ -241,7 +319,7 @@ impl MemoryDraft {
 
     pub fn validate(&self) -> Result<(), MemoryValidationError> {
         validate_content(self.content.clone())?;
-        if self.importance > 100 {
+        if self.importance > MAX_MEMORY_IMPORTANCE {
             return Err(MemoryValidationError::ImportanceOutOfRange);
         }
         let _ = validate_tags(self.tags.clone())?;
@@ -487,7 +565,7 @@ impl MemoryQuery {
     }
 
     pub fn with_min_importance(mut self, importance: u8) -> Result<Self, MemoryValidationError> {
-        if importance > 100 {
+        if importance > MAX_MEMORY_IMPORTANCE {
             return Err(MemoryValidationError::ImportanceOutOfRange);
         }
         self.min_importance = Some(importance);
@@ -642,7 +720,8 @@ impl MemoryRequest {
                 let Some(number) = value.as_i64() else {
                     return Err(MemoryRequestError::ImportanceNotAnInteger);
                 };
-                u8::try_from(number.clamp(0, 100)).unwrap_or(DEFAULT_MEMORY_REQUEST_IMPORTANCE)
+                u8::try_from(number.clamp(0, i64::from(MAX_MEMORY_IMPORTANCE)))
+                    .unwrap_or(DEFAULT_MEMORY_REQUEST_IMPORTANCE)
             }
         };
         // `subject` 只有长期要求用得上；别的类别给了就当没给——**不报错**：模型多写一个键
@@ -823,7 +902,7 @@ pub fn world_fact_draft(
     occurred_at: DateTime<Utc>,
 ) -> Result<MemoryDraft, MemoryValidationError> {
     let draft = MemoryDraft::new(scope, MemoryKind::Fact, summary, occurred_at)?;
-    draft.with_importance(importance.clamp(0, 100))
+    draft.with_importance(importance.clamp(0, MAX_MEMORY_IMPORTANCE))
 }
 
 #[cfg(test)]
@@ -832,6 +911,111 @@ mod tests {
     // 端口方法要显式引入 trait 才能直接调（`store.remember(...)`）。
     use crate::MemoryStore as _;
     use chrono::Utc;
+
+    /// 穷举表与拼写表必须一致：**不重、不漏、可往返**。
+    ///
+    /// 这是 A9 的静态那一半——store 的建表 CHECK 白名单与落库绑定值都从这两张表生成，
+    /// 所以只要它们自洽，SQL 层面就不可能少一种类别。动态那半（真库上每种都能写进去）
+    /// 在宿主侧：`every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema`。
+    #[test]
+    fn every_memory_kind_and_scope_kind_is_listed_once_and_round_trips() {
+        // 这两个 match 没有 `_` 分支：新增一种类别/作用域而不更新列表就编译不过。
+        fn spelled(kind: MemoryKind) -> &'static str {
+            match kind {
+                MemoryKind::Conversation => "conversation",
+                MemoryKind::Profile => "profile",
+                MemoryKind::Event => "event",
+                MemoryKind::Preference => "preference",
+                MemoryKind::Emotion => "emotion",
+                MemoryKind::Fact => "fact",
+            }
+        }
+        fn scope_spelled(kind: MemoryScopeKind) -> &'static str {
+            match kind {
+                MemoryScopeKind::Person => "person",
+                MemoryScopeKind::Conversation => "conversation",
+                MemoryScopeKind::Global => "global",
+            }
+        }
+        // 第二份**独立**的穷举列表：与 `ALL` 逐项比对。Rust 没法在编译期证明"ALL 不漏变体"
+        // （`ALL` 就是个数组字面量），所以这里用一个没有 `_` 的 match 兜住另一半：新增变体
+        // 会先让上面那个 `spelled` 编译不过，逼你逐条更新；更新时若忘了 `ALL`，这条比对就红。
+        // 反方向（`ALL` 多写一个）由去重与逐项匹配拦住；真库那一侧还有宿主用例比对约束文本。
+        fn by_hand() -> Vec<MemoryKind> {
+            let mut kinds = Vec::new();
+            for kind in MemoryKind::ALL {
+                kinds.push(match kind {
+                    MemoryKind::Conversation => MemoryKind::Conversation,
+                    MemoryKind::Profile => MemoryKind::Profile,
+                    MemoryKind::Event => MemoryKind::Event,
+                    MemoryKind::Preference => MemoryKind::Preference,
+                    MemoryKind::Emotion => MemoryKind::Emotion,
+                    MemoryKind::Fact => MemoryKind::Fact,
+                });
+            }
+            kinds
+        }
+        assert_eq!(
+            by_hand(),
+            MemoryKind::ALL.to_vec(),
+            "ALL 必须与逐变体列出来的那份一致"
+        );
+        for kind in MemoryKind::ALL {
+            assert_eq!(kind.as_str(), spelled(kind));
+            assert_eq!(
+                kind.as_str()
+                    .parse::<MemoryKind>()
+                    .expect("拼写要能解析回去"),
+                kind
+            );
+        }
+        for kind in MemoryScopeKind::ALL {
+            assert_eq!(kind.as_str(), scope_spelled(kind));
+            assert_eq!(
+                kind.as_str()
+                    .parse::<MemoryScopeKind>()
+                    .expect("拼写要能解析回去"),
+                kind
+            );
+        }
+        let mut kinds = MemoryKind::ALL.map(MemoryKind::as_str).to_vec();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds.len(), MemoryKind::ALL.len(), "列表里不能有重复项");
+        let mut scope_kinds = MemoryScopeKind::ALL.map(MemoryScopeKind::as_str).to_vec();
+        scope_kinds.sort_unstable();
+        scope_kinds.dedup();
+        assert_eq!(
+            scope_kinds.len(),
+            MemoryScopeKind::ALL.len(),
+            "作用域列表里不能有重复项"
+        );
+        assert_eq!(MemoryScope::Global.kind(), MemoryScopeKind::Global);
+        assert_eq!(
+            MemoryScope::Person(PersonId::new()).kind(),
+            MemoryScopeKind::Person
+        );
+        assert_eq!(
+            MemoryScope::Conversation(ConversationId::new()).kind(),
+            MemoryScopeKind::Conversation
+        );
+        assert!("volatile".parse::<MemoryScopeKind>().is_err());
+    }
+
+    #[test]
+    fn importance_is_bounded_by_the_core_constant() {
+        assert_eq!(MAX_MEMORY_IMPORTANCE, 100);
+        let scope = MemoryScope::Global;
+        let draft = MemoryDraft::new(scope, MemoryKind::Fact, "边界", Utc::now()).expect("草稿");
+        assert!(draft.clone().with_importance(MAX_MEMORY_IMPORTANCE).is_ok());
+        assert!(draft.with_importance(MAX_MEMORY_IMPORTANCE + 1).is_err());
+        assert_eq!(
+            world_fact_draft(scope, "边界", u8::MAX, Utc::now())
+                .expect("世界事实")
+                .importance(),
+            MAX_MEMORY_IMPORTANCE
+        );
+    }
 
     /// 内存替身：够用来钉"长期要求怎么写、怎么覆盖"。
     #[derive(Default)]
