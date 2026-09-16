@@ -161,6 +161,16 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema -- --ignored --exact
 
+      # 漂移死区的边界（台账 §21 A11）：SQL 写路径与 Rust 读路径必须是同一个数。
+      # 死区内一点不减、出了死区立刻开始减——把死区写死成字面量或改成 0 都会红。
+      - name: Run relation drift dead-band integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band
+          cargo test -p model --lib --locked
+          yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band -- --ignored --exact
+
       - name: Run Yunxi identity mapping integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test

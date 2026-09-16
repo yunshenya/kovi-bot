@@ -408,6 +408,17 @@ pub fn drift_affect_state(state: AffectState, elapsed: Duration) -> AffectState 
     state
 }
 
+/// 漂移的**死区**：流逝时间短于它的，一律当作没有流逝。
+///
+/// 挡的是两样东西：时钟回拨/抖动，以及"刚写过又读一次"造成的无谓漂移。
+///
+/// 与 [`relation_half_lives`] 同一条原则——**读路径与持久化路径必须是同一个数**。
+/// 关系行的那些 SQL 在自己的 UPDATE 里也要落漂移，如果它写死 `INTERVAL '60 seconds'`
+/// 而这里改成别的值，两条路的漂移会在这一档上悄悄分叉：库里已经衰减了一点，读出来
+/// 又按另一条死区算一次（审计 A11）。所以适配器要么绑定这个常量，要么别在 SQL 里
+/// 自己算漂移。
+pub const MINIMUM_DRIFT: Duration = Duration::from_secs(60);
+
 /// Half-lives of the five relation dimensions, in seconds.
 ///
 /// These are the single source of truth for decay: [`drift_relation_state`]

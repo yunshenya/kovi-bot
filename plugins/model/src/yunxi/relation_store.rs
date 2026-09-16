@@ -4,28 +4,32 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 use std::time::Duration;
 use yunxi_core::{
-    PersonId, RelationNudge, RelationState, RelationStore, RelationStoreError, RelationStoreFuture,
-    drift_relation_state, relation_half_lives,
+    MINIMUM_DRIFT, PersonId, RelationNudge, RelationState, RelationStore, RelationStoreError,
+    RelationStoreFuture, drift_relation_state, relation_half_lives,
 };
 
-const MINIMUM_DRIFT_ELAPSED: Duration = Duration::from_secs(60);
-
 /// 一个维度"按流逝时间朝 0 衰减"的 SQL 表达式，与 `drift_relation_state` 同一口径：
-/// 同一个 `2^(-t/half_life)`，同样忽略 60 秒内的抖动与时钟回拨。
+/// 同一个 `2^(-t/half_life)`，同样忽略死区内的抖动与时钟回拨。
 ///
 /// 为什么要写进 SQL 而不是在 Rust 里算好再写：关系行只有一根 `updated_at` 时钟，
 /// 而每一列各有自己的写者。一个只写自己那几列的写者如果把 `updated_at` 推到
 /// `NOW()` 却不落别列的漂移，那些列攒下的衰减就被永久吞掉（`comfort` 的半衰期只有
 /// 30 天，这是实打实的）。把漂移放进同一条 UPDATE 里，任何写者都不会丢别人的衰减。
 ///
+/// **死区绑定成参数**（`dead_band_param`），值取自 Core 的 [`MINIMUM_DRIFT`]：写死
+/// `INTERVAL '60 seconds'` 就等于把"读路径与写路径同一个数"这条保证复制成了两份
+/// （审计 A11）。
+///
 /// 只插值 `'static` 的列名、表限定符与占位符名，没有任何请求数据进入 SQL 文本。
 fn decay_sql(
     column: &'static str,
     half_life_param: &'static str,
     qualifier: &'static str,
+    dead_band_param: &'static str,
 ) -> String {
     format!(
-        "CASE WHEN NOW() - {qualifier}.updated_at < INTERVAL '60 seconds' THEN {qualifier}.{column} \
+        "CASE WHEN NOW() - {qualifier}.updated_at < make_interval(secs => {dead_band_param}) \
+         THEN {qualifier}.{column} \
          ELSE LEAST(1.0, GREATEST(-1.0, {qualifier}.{column} * power(0.5::float8, \
               (EXTRACT(EPOCH FROM (NOW() - {qualifier}.updated_at))::float8) / {half_life_param}))) END"
     )
@@ -149,11 +153,11 @@ impl PostgresRelationStore {
         if nudge.is_empty() {
             return self.get(person_id).await;
         }
-        let familiarity = decay_sql("familiarity", "$8", "r");
-        let comfort = decay_sql("comfort", "$9", "r");
-        let affinity = pull_sql(&decay_sql("affinity", "$10", "r"), "$2", "$3");
-        let trust = pull_sql(&decay_sql("trust", "$11", "r"), "$4", "$5");
-        let tension = pull_sql(&decay_sql("tension", "$12", "r"), "$6", "$7");
+        let familiarity = decay_sql("familiarity", "$8", "r", "$13");
+        let comfort = decay_sql("comfort", "$9", "r", "$13");
+        let affinity = pull_sql(&decay_sql("affinity", "$10", "r", "$13"), "$2", "$3");
+        let trust = pull_sql(&decay_sql("trust", "$11", "r", "$13"), "$4", "$5");
+        let tension = pull_sql(&decay_sql("tension", "$12", "r", "$13"), "$6", "$7");
         let sql = format!(
             "WITH decayed AS (
                  SELECT r.person_id, {familiarity} AS familiarity, {comfort} AS comfort,
@@ -193,6 +197,7 @@ impl PostgresRelationStore {
             .bind(relation_half_lives::AFFINITY_SECONDS)
             .bind(relation_half_lives::TRUST_SECONDS)
             .bind(relation_half_lives::TENSION_SECONDS)
+            .bind(MINIMUM_DRIFT.as_secs_f64())
             .fetch_optional(&self.pool)
             .await
             .map_err(RelationStoreError::storage)?;
@@ -272,9 +277,9 @@ impl RelationStore for PostgresRelationStore {
             state
                 .validate()
                 .map_err(|_| RelationStoreError::InvalidState)?;
-            let affinity = decay_sql("affinity", "$6", "r");
-            let trust = decay_sql("trust", "$7", "r");
-            let tension = decay_sql("tension", "$8", "r");
+            let affinity = decay_sql("affinity", "$6", "r", "$10");
+            let trust = decay_sql("trust", "$7", "r", "$10");
+            let tension = decay_sql("tension", "$8", "r", "$10");
             let sql = format!(
                 "INSERT INTO yunxi_relations AS r
                     (person_id, familiarity, affinity, trust, comfort, tension)
@@ -301,6 +306,7 @@ impl RelationStore for PostgresRelationStore {
                 .bind(relation_half_lives::TRUST_SECONDS)
                 .bind(relation_half_lives::TENSION_SECONDS)
                 .bind(f64::from(state.tension))
+                .bind(MINIMUM_DRIFT.as_secs_f64())
                 .fetch_one(&self.pool)
                 .await
                 .map_err(RelationStoreError::storage)?;
@@ -313,7 +319,7 @@ fn elapsed_for_drift(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration 
     let Ok(elapsed) = now.signed_duration_since(updated_at).to_std() else {
         return Duration::ZERO;
     };
-    if elapsed < MINIMUM_DRIFT_ELAPSED {
+    if elapsed < MINIMUM_DRIFT {
         Duration::ZERO
     } else {
         elapsed
@@ -322,12 +328,30 @@ fn elapsed_for_drift(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration 
 
 #[cfg(test)]
 mod tests {
-    use super::{PostgresRelationStore, elapsed_for_drift};
+    use super::{PostgresRelationStore, decay_sql, elapsed_for_drift};
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use chrono::{Duration as ChronoDuration, Utc};
     use sqlx_core::query::query;
     use sqlx_postgres::PgPoolOptions;
-    use yunxi_core::{PersonId, RelationState, RelationStore};
+    use yunxi_core::{MINIMUM_DRIFT, PersonId, RelationState, RelationStore};
+
+    /// 死区必须是**绑定的参数**，不能是 SQL 里的字面量（审计 A11）。
+    ///
+    /// 这条钉的是"同一个数只写一份"：Rust 读路径用 `MINIMUM_DRIFT`，SQL 写路径也绑它。
+    /// 写死 `INTERVAL '60 seconds'` 时两边看着一致，改一处就分叉，而分叉的表现是
+    /// 库里衰减过、读出来又衰减一次的静默偏差。
+    #[test]
+    fn relation_decay_sql_binds_the_core_dead_band_instead_of_restating_it() {
+        assert_eq!(MINIMUM_DRIFT, std::time::Duration::from_secs(60));
+        let sql = decay_sql("affinity", "$2", "r", "$13");
+        assert!(sql.contains("make_interval(secs => $13)"), "{sql}");
+        assert!(
+            !sql.contains("INTERVAL"),
+            "死区不能写死在 SQL 文本里（要么绑参数，要么由 Core 生成）：{sql}"
+        );
+        // 半衰期同样只能是占位符：数值本身归 Core（`relation_half_lives`）。
+        assert!(sql.contains("/ $2"), "{sql}");
+    }
 
     #[test]
     fn relation_drift_elapsed_ignores_clock_skew_and_subminute_jitter() {
@@ -591,6 +615,107 @@ mod tests {
                 assert!(
                     after_nudge.affinity < aged.affinity.max(current.affinity),
                     "好感也应当在同一条语句里落地漂移"
+                );
+
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean up isolated person");
+            });
+    }
+
+    /// 死区在 SQL 那一侧也要按 Core 的 `MINIMUM_DRIFT` 生效（审计 A11）。
+    ///
+    /// 这条钉的是**边界本身**，不是"有没有漂移"：30 秒必须一点不减（死区），61 秒必须
+    /// 已经开始减（出了死区）。把死区写死成 0 或换个数，两次断言里必有一次红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_relation_nudge_honours_the_core_drift_dead_band() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                PostgresIdentityStore::new(pool.clone())
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresRelationStore::new(pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize relation schema");
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create isolated person");
+                let seeded = RelationState {
+                    person_id,
+                    familiarity: 0.5,
+                    affinity: 0.5,
+                    trust: 0.5,
+                    comfort: 0.4,
+                    tension: 0.0,
+                };
+                store
+                    .seed_if_absent(seeded)
+                    .await
+                    .expect("should seed the relation row");
+
+                let age = |seconds: i64| {
+                    let pool = pool.clone();
+                    async move {
+                        query(
+                            "UPDATE yunxi_relations
+                             SET updated_at = NOW() - make_interval(secs => $2::float8)
+                             WHERE person_id = $1",
+                        )
+                        .bind(person_id.into_uuid())
+                        .bind(seconds as f64)
+                        .execute(&pool)
+                        .await
+                        .expect("should age the stored relation");
+                    }
+                };
+
+                // 死区内：`comfort`（半衰期 30 天）一点都不能减。
+                age(30).await;
+                let inside = store
+                    .nudge(person_id, yunxi_core::relation_evidence_nudge(0.1))
+                    .await
+                    .expect("should nudge relation")
+                    .expect("relation exists");
+                assert_eq!(
+                    inside.comfort, seeded.comfort,
+                    "死区内的抖动不许衰减：{} != {}",
+                    inside.comfort, seeded.comfort
+                );
+
+                // 出死区：同一条语句里必须开始落地漂移（30 天半衰期，1 分钟的变化很小，
+                // 但不是零）。
+                age(61).await;
+                let outside = store
+                    .nudge(person_id, yunxi_core::relation_evidence_nudge(0.1))
+                    .await
+                    .expect("should nudge relation")
+                    .expect("relation exists");
+                assert!(
+                    outside.comfort < seeded.comfort,
+                    "出了死区必须衰减：{} 未小于 {}",
+                    outside.comfort,
+                    seeded.comfort
+                );
+                assert!(
+                    outside.comfort > seeded.comfort * 0.9999,
+                    "一分钟的衰减不该是可见的量级：{}",
+                    outside.comfort
                 );
 
                 query("DELETE FROM yunxi_persons WHERE id = $1")

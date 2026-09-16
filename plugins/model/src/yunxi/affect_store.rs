@@ -4,10 +4,9 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 use std::time::Duration;
 use yunxi_core::{
-    AffectState, AffectStore, AffectStoreError, AffectStoreFuture, PersonId, drift_affect_state,
+    AffectState, AffectStore, AffectStoreError, AffectStoreFuture, MINIMUM_DRIFT, PersonId,
+    drift_affect_state,
 };
-
-const MINIMUM_DRIFT_ELAPSED: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub(crate) struct PostgresAffectStore {
@@ -169,7 +168,7 @@ fn elapsed_for_drift(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration 
     let Ok(elapsed) = now.signed_duration_since(updated_at).to_std() else {
         return Duration::ZERO;
     };
-    if elapsed < MINIMUM_DRIFT_ELAPSED {
+    if elapsed < MINIMUM_DRIFT {
         Duration::ZERO
     } else {
         elapsed
