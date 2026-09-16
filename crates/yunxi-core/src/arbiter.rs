@@ -515,9 +515,19 @@ impl AuthorizationPolicy {
                     }
                 }
             }
-            ProposedAction::Act(_) => {
+            ProposedAction::Act(action) => {
                 if !self.allow_act {
                     return Err(AuthorizationFailure::ActionNotAllowed);
+                }
+                // **只能改"行动者自己"的人作用域。** 这条是 Core 的领域规则——它说的是"一个
+                // 动作可以影响谁的状态"，与平台无关——以前只在 QQ 适配器里判
+                // （`tool_person_scope_actor_mismatch`），于是任何别的宿主漏掉它，模型挑的工具
+                // 就能去动**别人**名下的事（提醒、档案、记忆）。判据收在这里：声明由宿主给，
+                // 规则由 Core 执行。
+                if let ActionScope::Person(person_id) = action.scope
+                    && action.actor() != Some(person_id)
+                {
+                    return Err(AuthorizationFailure::PersonScopeRequiresActor { person_id });
                 }
             }
             ProposedAction::Noop => {}
@@ -638,6 +648,10 @@ impl ActionArbiterConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AuthorizationFailure {
+    /// 人作用域的动作必须由那个人自己发起（见 `permits` 里的说明）。
+    PersonScopeRequiresActor {
+        person_id: PersonId,
+    },
     ActionNotAllowed,
     ActorNotAllowed {
         actor: Option<PersonId>,
@@ -1169,6 +1183,14 @@ impl ActionArbiter {
                 AuthorizationFailure::ScopeNotAllowed => {
                     Err(ActionRejection::ScopeNotAllowed { action_id, scope })
                 }
+                AuthorizationFailure::PersonScopeRequiresActor { person_id } => {
+                    Err(ActionRejection::Unauthorized {
+                        action_id,
+                        reason: format!(
+                            "action targets person {person_id} but was not initiated by them"
+                        ),
+                    })
+                }
                 other => Err(ActionRejection::Unauthorized {
                     action_id,
                     reason: other.to_string(),
@@ -1595,6 +1617,12 @@ impl fmt::Display for AuthorizationFailure {
                 write!(formatter, "owner {owner} is required, actor is {actor:?}")
             }
             Self::ScopeNotAllowed => formatter.write_str("target scope is not allowed"),
+            Self::PersonScopeRequiresActor { person_id } => {
+                write!(
+                    formatter,
+                    "action targets person {person_id} but was not initiated by them"
+                )
+            }
         }
     }
 }
@@ -2595,6 +2623,48 @@ mod tests {
     ///
     /// 新增动作变体时：三处 match 各补一行（否则编译失败），再把那一行加进下面
     /// 这张表（否则这条测试漏掉它）。
+    /// 人作用域的动作必须由**那个人自己**发起：这条是 Core 的领域规则，不是宿主的事。
+    ///
+    /// 以前它只写在 QQ 适配器里（`tool_person_scope_actor_mismatch`），于是任何别的宿主漏掉它，
+    /// 模型挑的工具就能去动**别人**名下的事（提醒、档案、记忆）。
+    #[test]
+    fn a_person_scoped_act_requires_that_person_as_the_actor() {
+        let self_person = PersonId::new();
+        let other = PersonId::new();
+        let act = |scope: ActionScope, actor: Option<PersonId>| {
+            let action = crate::ProposedAction::use_tool("reminder.create", "{}", scope)
+                .expect("valid act action");
+            match actor {
+                Some(actor) => action.with_actor(actor),
+                None => action,
+            }
+        };
+        let policy = AuthorizationPolicy::allow_all();
+
+        policy
+            .permits(&act(ActionScope::Person(self_person), Some(self_person)))
+            .expect("本人改自己的状态应当放行");
+        assert!(
+            matches!(
+                policy.permits(&act(ActionScope::Person(other), Some(self_person))),
+                Err(AuthorizationFailure::PersonScopeRequiresActor { person_id }) if person_id == other
+            ),
+            "替别人做决定必须被拒"
+        );
+        assert!(
+            policy
+                .permits(&act(ActionScope::Person(other), None))
+                .is_err(),
+            "没有行动者时不许改某个人的状态"
+        );
+        policy
+            .permits(&act(
+                ActionScope::Conversation(ConversationId::new()),
+                Some(self_person),
+            ))
+            .expect("会话落点不该受行动者规则限制");
+    }
+
     #[test]
     fn action_classes_and_authorization_slots_are_decided_per_variant() {
         let conversation_id = ConversationId::new();
