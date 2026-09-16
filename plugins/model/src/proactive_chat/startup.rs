@@ -19,10 +19,16 @@ pub(crate) async fn get_or_create_proactive_manager_with_bridge(
         return None;
     }
 
-    // 创建新的管理器
-    let memory_manager = Arc::clone(&crate::memory::MEMORY_MANAGER);
+    // 创建新的管理器。主动链路整体改读 Core（作用域、关系、最近记忆、主动状态），
+    // 所以这里要的是 `PeerContext`——它自己会在 Core store 没就绪时返回 None。
+    let Some(context) = crate::yunxi::peer_context::PeerContext::from_runtime() else {
+        kovi::log::warn!(
+            "Yunxi proactive manager 未创建：Core 身份/记忆存储尚未就绪（主动消息保持关闭）"
+        );
+        return None;
+    };
     let manager = Arc::new(ProactiveChatManager::new_with_bridge(
-        memory_manager,
+        Arc::new(context),
         bot,
         bridge,
     ));

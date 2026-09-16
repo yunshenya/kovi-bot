@@ -340,7 +340,7 @@ pub(crate) fn reply_line(reply: &str) -> String {
 }
 
 /// 收口正文长度。按字符截断，所以不会切坏多字节字符。
-fn bounded_text(value: &str) -> String {
+pub(crate) fn bounded_text(value: &str) -> String {
     value.trim().chars().take(MAX_TEXT_CHARS).collect()
 }
 

@@ -138,6 +138,10 @@ pub struct MemoryEntry {
 ///
 /// 这类状态不能放在普通记忆里，否则记忆达到容量上限时会被清理，
 /// 服务重启后就可能重新触发主动消息。
+///
+/// **2026-09-16 起生产不再读写它**：主动限频账本已迁到 Core 的
+/// `yunxi::proactive_state_store`（口径 2）。这里留着的是旧快照的投影面，
+/// 等 `MemoryManager` 与 `kovi_bot_*` 表一起退役时删除。
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct ProactiveState {
@@ -148,6 +152,7 @@ pub(crate) struct ProactiveState {
 }
 
 impl ProactiveState {
+    #[allow(dead_code)]
     pub(crate) fn daily_count_for(&self, day_key: &str) -> u32 {
         if self.day_key == day_key {
             self.daily_sent_count
@@ -638,7 +643,8 @@ impl MemoryManager {
         Ok(deleted)
     }
 
-    /// 获取主动消息的独立限频状态。
+    /// 获取主动消息的独立限频状态（**已无生产调用者**，见结构体注释）。
+    #[allow(dead_code)]
     pub(crate) async fn get_proactive_state(&self, state_key: &str) -> Option<ProactiveState> {
         if let Some(pool) = self.database_pool.get() {
             match query(
@@ -677,6 +683,7 @@ impl MemoryManager {
     ///
     /// `decision_key` 用于限制模型决策频率；`sent_keys` 同时更新全局、目标和
     /// 主人专属计数。所有状态都在同一事务中写入，避免重启或记忆压缩造成丢失。
+    #[allow(dead_code)]
     pub(crate) async fn record_proactive_event(
         &self,
         decision_key: Option<&str>,
@@ -1569,6 +1576,7 @@ impl MemoryManager {
     }
 
     /// 判断给定上下文中是否存在指定时间之后的记忆，不克隆或排序全局集合。
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn has_memory_since_in_contexts(
         &self,
         contexts: &[&str],
@@ -1580,6 +1588,7 @@ impl MemoryManager {
     }
 
     /// 统计指定时间后的普通互动；达到 `limit` 后提前停止。
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn count_non_proactive_memories_since(
         &self,
         since: DateTime<Local>,
@@ -1600,6 +1609,7 @@ impl MemoryManager {
     /// 只统计 `group` 开头的上下文（成员发言与群聊观察）；芸汐自己发出去的
     /// 主动消息以 `proactive_` 开头，不会被算成有人在聊天。数据库不可用时
     /// 退回内存缓存，判定口径保持一致。
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn groups_with_recent_activity(
         &self,
         group_ids: &[i64],
@@ -2152,6 +2162,7 @@ impl MemoryManager {
 
     /// Fetch a bounded, recently updated private-profile candidate set. The
     /// database index prevents proactive ticks from cloning every profile.
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn get_proactive_user_candidates(
         &self,
         active_after: DateTime<Local>,
@@ -2216,6 +2227,7 @@ impl MemoryManager {
     }
 
     /// Fetch a bounded, recently updated group-profile candidate set.
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn get_proactive_group_candidates(
         &self,
         active_after: DateTime<Local>,
@@ -2431,6 +2443,7 @@ impl MemoryManager {
     }
 
     /// 原子更新人格并记录对应情绪历史，避免其中一步成功、另一步失败。
+    #[allow(dead_code)] // 主动链路已改读 Core，见结构体注释；随 MemoryManager 一起退役
     pub(crate) async fn mutate_bot_personality_and_record_emotion<F>(
         &self,
         mood: &str,

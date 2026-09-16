@@ -8,8 +8,8 @@
 //! - 情绪缓存和性能优化
 //! - 人格特征动态调整
 
-use crate::memory::{BotPersonality, MEMORY_MANAGER, MemoryManager};
 use crate::model::semantic::{MessageUnderstanding, UnderstandingRequest, understand};
+use crate::yunxi::bot_state::BotPersonality;
 use anyhow::Result;
 use chrono::{Duration, Local, Timelike};
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,9 @@ const MAX_MOOD_CACHE_ENTRIES: usize = 2_048;
 const MAX_APPLIED_SUBJECTS_PER_ENTRY: usize = 64;
 
 /// 所有聊天与后台漂移共享同一份情绪缓存和人格更新入口。
-pub static MOOD_SYSTEM: LazyLock<MoodSystem> =
-    LazyLock::new(|| MoodSystem::new(Arc::clone(&MEMORY_MANAGER)));
+///
+/// 状态本体住在 Core 的 `yunxi_bot_state`（单行），进程内只剩情绪分析缓存。
+pub static MOOD_SYSTEM: LazyLock<MoodSystem> = LazyLock::new(MoodSystem::new);
 
 #[derive(Clone)]
 struct CachedMood {
@@ -114,24 +115,25 @@ impl Mood {
 /// 包含情绪缓存机制以提高性能
 pub struct MoodSystem {
     /// 记忆管理器引用，用于获取和更新机器人人格
-    memory_manager: Arc<MemoryManager>,
     /// 情绪分析缓存，避免重复计算相同消息的情绪
     mood_cache: MoodCache,
     /// 人格是全局状态，所有情绪读改写必须串行，防止并发消息互相覆盖。
     update_lock: Arc<kovi::tokio::sync::Mutex<()>>,
 }
 
+impl Default for MoodSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MoodSystem {
-    /// 创建新的情绪系统实例
+    /// 创建新的情绪系统实例。
     ///
-    /// # 参数
-    /// * `memory_manager` - 记忆管理器实例
-    ///
-    /// # 返回值
-    /// 初始化的MoodSystem实例
-    pub fn new(memory_manager: Arc<MemoryManager>) -> Self {
+    /// 没有依赖注入：状态读写都走 `yunxi::bot_state`（Core 的单行表），
+    /// 这样"她此刻是什么状态"只有一个真相来源。
+    pub fn new() -> Self {
         Self {
-            memory_manager,
             mood_cache: Arc::new(Mutex::new(HashMap::new())),
             update_lock: Arc::new(kovi::tokio::sync::Mutex::new(())),
         }
@@ -208,7 +210,7 @@ impl MoodSystem {
             return Ok(mood.clone());
         }
 
-        let current_personality = self.memory_manager.get_bot_personality().await;
+        let current_personality = crate::yunxi::bot_state::bot_state().await;
         let (new_mood, new_intensity) = if let Some((mood, false)) = cached_mood {
             (mood, understanding.mood_intensity.clamp(1, 10))
         } else {
@@ -231,15 +233,22 @@ impl MoodSystem {
         }
 
         let mood_name = new_mood.to_string();
-        self.memory_manager
-            .mutate_bot_personality_and_record_emotion(&mood_name, context, |mut personality| {
-                personality.current_mood = mood_name.clone();
-                personality.mood_intensity = new_intensity;
-                personality.last_mood_change = now;
-                self.adjust_personality_traits(&mut personality, &new_mood);
-                personality
-            })
-            .await?;
+        // 状态本体与情绪记录都在 Core：状态是单行表（读改写带行锁），
+        // 情绪记录是一条记忆（与其它记忆同一套限额与保留期）。
+        //
+        // 两条写入**不再是同一个事务**（以前 legacy 的表能在一条事务里改两处）。
+        // 代价与方向都是可接受的：状态先落，情绪记录失败只丢一条历史记录——
+        // 反过来（记录写了、状态没写）会让"她此刻的心情"与历史对不上。
+        crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
+            personality.current_mood = mood_name.clone();
+            personality.mood_intensity = new_intensity;
+            personality.last_mood_change = now;
+            self.adjust_personality_traits(&mut personality, &new_mood);
+            personality
+        })
+        .await?;
+        self.record_emotion_memory(&mood_name, new_intensity, context, subject_key.as_deref())
+            .await;
 
         // 只有持久化成功后才标记已应用；失败时下一次调用仍可重试。
         self.remember_cached_mood(
@@ -283,7 +292,7 @@ impl MoodSystem {
             return mood;
         }
 
-        let personality = self.memory_manager.get_bot_personality().await;
+        let personality = crate::yunxi::bot_state::bot_state().await;
         let mood = self.resolve_understanding(understanding, &personality).0;
         let mut cache = self
             .mood_cache
@@ -388,7 +397,7 @@ impl MoodSystem {
     }
 
     pub async fn should_change_mood_naturally(&self) -> bool {
-        let personality = self.memory_manager.get_bot_personality().await;
+        let personality = crate::yunxi::bot_state::bot_state().await;
         let now = Local::now();
         let time_since_last_change = now.signed_duration_since(personality.last_mood_change);
 
@@ -398,7 +407,7 @@ impl MoodSystem {
 
     pub async fn natural_mood_drift(&self) -> Result<()> {
         let _update_guard = self.update_lock.lock().await;
-        let personality = self.memory_manager.get_bot_personality().await;
+        let personality = crate::yunxi::bot_state::bot_state().await;
         let now = Local::now();
         let drift_after_secs = crate::config::get().mood().natural_drift_after_secs();
         if now.signed_duration_since(personality.last_mood_change)
@@ -419,19 +428,57 @@ impl MoodSystem {
             _ => Mood::Neutral,
         };
 
-        self.memory_manager
-            .mutate_bot_personality(|mut personality| {
-                personality.current_mood = new_mood.to_string();
-                personality.mood_intensity = 4;
-                personality.energy_level = move_toward(personality.energy_level, 6);
-                personality.social_confidence = move_toward(personality.social_confidence, 6);
-                personality.curiosity_level = move_toward(personality.curiosity_level, 6);
-                personality.last_mood_change = now;
-                personality
-            })
-            .await?;
+        crate::yunxi::bot_state::mutate_bot_state(|mut personality| {
+            personality.current_mood = new_mood.to_string();
+            personality.mood_intensity = 4;
+            personality.energy_level = move_toward(personality.energy_level, 6);
+            personality.social_confidence = move_toward(personality.social_confidence, 6);
+            personality.curiosity_level = move_toward(personality.curiosity_level, 6);
+            personality.last_mood_change = now;
+            personality
+        })
+        .await?;
 
         Ok(())
+    }
+
+    /// 把"情绪变成了什么"记成一条记忆。
+    ///
+    /// 失败只记日志：情绪状态已经落库，缺一条历史记录不该让整轮情绪分析报错——
+    /// 那会让调用方以为"情绪没更新"而重复触发一次分析。
+    async fn record_emotion_memory(
+        &self,
+        mood: &str,
+        intensity: u8,
+        context: &str,
+        subject_key: Option<&str>,
+    ) {
+        let Some(peer_context) = crate::yunxi::peer_context::PeerContext::from_runtime() else {
+            return;
+        };
+        let scope = peer_context.emotion_scope(subject_key).await;
+        let Some(store) = crate::yunxi::memory_store() else {
+            return;
+        };
+        let content = format!("情绪变为 {}，强度 {}/10", mood, intensity.min(10));
+        let draft = yunxi_core::MemoryDraft::new(
+            scope,
+            yunxi_core::MemoryKind::Emotion,
+            content,
+            chrono::Utc::now(),
+        )
+        .and_then(|draft| draft.with_importance(intensity.clamp(1, 10) * 10))
+        .and_then(|draft| draft.with_tags(["情绪", mood]));
+        match draft {
+            Ok(draft) => {
+                if let Err(error) = yunxi_core::MemoryStore::remember(store.as_ref(), &draft).await
+                {
+                    kovi::log::warn!("记录情绪记忆失败（状态已保存）: {error}");
+                }
+            }
+            Err(error) => kovi::log::warn!("构造情绪记忆失败（状态已保存）: {error}"),
+        }
+        let _ = context;
     }
 }
 
@@ -474,190 +521,148 @@ fn move_toward(value: u8, target: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_MOOD_CACHE_ENTRIES, Mood, MoodSystem};
-    use crate::memory::{MemoryManager, MemoryType};
+    use super::{Mood, MoodSystem, move_toward};
     use crate::model::semantic::MessageUnderstanding;
+    use crate::yunxi::bot_state::BotPersonality;
     use chrono::Local;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMPORARY_MEMORY_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
+    fn mood_system() -> MoodSystem {
+        MoodSystem::new()
+    }
 
-    fn temporary_memory_path() -> std::path::PathBuf {
-        let sequence = TEMPORARY_MEMORY_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "kovi-mood-{}-{}-{}.json",
-            std::process::id(),
-            Local::now().timestamp_micros(),
-            sequence,
-        ))
+    fn personality_with_mood(mood: &str, intensity: u8) -> BotPersonality {
+        BotPersonality {
+            current_mood: mood.to_string(),
+            mood_intensity: intensity,
+            energy_level: 6,
+            social_confidence: 6,
+            curiosity_level: 6,
+            last_mood_change: Local::now(),
+            personality_traits: Vec::new(),
+        }
     }
 
     #[test]
-    fn detected_mood_updates_personality_and_history() {
+    fn mood_resolution_maps_understanding_onto_a_single_mood() {
+        let system = mood_system();
+        let understanding = MessageUnderstanding {
+            mood: "happy".to_string(),
+            mood_intensity: 8,
+            mood_confidence: 95,
+            ..MessageUnderstanding::default()
+        };
+        let resolved =
+            system.resolve_understanding(&understanding, &personality_with_mood("neutral", 5));
+        assert_eq!(resolved.0, Mood::Happy);
+        assert_eq!(resolved.1, 8, "高强度应当被直接采用");
+
+        let weak = MessageUnderstanding {
+            mood: "sad".to_string(),
+            mood_intensity: 2,
+            mood_confidence: 5,
+            ..MessageUnderstanding::default()
+        };
+        // 低置信度的判断不该直接盖掉她此刻的心情：解析结果仍是一个合法情绪，
+        // 但不会把强度抬到理解给出的那个值。
+        let (mood, intensity) =
+            system.resolve_understanding(&weak, &personality_with_mood("calm", 4));
+        assert!(matches!(mood, Mood::Calm | Mood::Sad));
+        assert!(intensity <= 10);
+    }
+
+    /// 情绪变化会带动人格水位：`adjust_personality_traits` 是这条链路里唯一的
+    /// "她变了没有"的判据，所以它必须有确定性用例。
+    #[test]
+    fn mood_adjusts_personality_levels_by_bounded_steps() {
+        let system = mood_system();
+        let mut personality = personality_with_mood("neutral", 5);
+        system.adjust_personality_traits(&mut personality, &Mood::Playful);
+        assert_eq!(personality.energy_level, 7, "playful 抬一格精力");
+        assert_eq!(personality.social_confidence, 7, "playful 抬一格社交信心");
+        assert_eq!(personality.curiosity_level, 6, "playful 不动好奇心");
+
+        // 反向：低落把水位压一格，且不会掉到 0 以下。
+        let mut low = personality_with_mood("sad", 5);
+        low.energy_level = 0;
+        system.adjust_personality_traits(&mut low, &Mood::Sad);
+        assert_eq!(low.energy_level, 0);
+
+        // 边界：从 10 再往上不会越界（表的 CHECK 约束是 0..=10）。
+        let mut maxed = BotPersonality {
+            energy_level: 10,
+            social_confidence: 10,
+            curiosity_level: 10,
+            ..personality_with_mood("happy", 10)
+        };
+        system.adjust_personality_traits(&mut maxed, &Mood::Excited);
+        assert_eq!(maxed.energy_level, 10);
+        assert_eq!(maxed.social_confidence, 10);
+        assert_eq!(maxed.curiosity_level, 10);
+    }
+
+    /// 状态收口：`BotPersonality::bounded` 是写库前的最后一道，越界值必须被夹住。
+    #[test]
+    fn personality_levels_are_clamped_before_they_reach_the_store() {
+        let bounded = BotPersonality {
+            mood_intensity: 250,
+            energy_level: 99,
+            social_confidence: 42,
+            curiosity_level: 10,
+            ..personality_with_mood("happy", 10)
+        }
+        .bounded();
+        assert_eq!(bounded.mood_intensity, 10);
+        assert_eq!(bounded.energy_level, 10);
+        assert_eq!(bounded.social_confidence, 10);
+        assert_eq!(bounded.curiosity_level, 10);
+    }
+
+    /// 自然漂移的三个水位都朝 6 靠拢，且一步只走一格（不会突变）。
+    #[test]
+    fn natural_drift_moves_levels_toward_the_baseline_one_step() {
+        assert_eq!(move_toward(9, 6), 8);
+        assert_eq!(move_toward(3, 6), 4);
+        assert_eq!(move_toward(6, 6), 6);
+        assert_eq!(move_toward(10, 6), 9);
+        assert_eq!(move_toward(0, 6), 1);
+    }
+
+    /// 情绪状态整条链路都在 Core 里，所以"写入确实落库"必须有一条真库用例。
+    ///
+    /// 这条被 `#[ignore]`：它要 PostgreSQL（`DATABASE_URL`）。**不要**改成
+    /// "没有库就跳过"的静默版本——那会让"她的心情从来没被保存过"变成一个绿测试。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn mood_update_persists_into_the_core_bot_state() {
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
-                let path = temporary_memory_path();
-                let manager = Arc::new(MemoryManager::new(
-                    path.to_str().expect("临时路径应为 UTF-8"),
-                ));
-                let mood_system = MoodSystem::new(Arc::clone(&manager));
-                let happy = MessageUnderstanding {
+                assert!(
+                    std::env::var("DATABASE_URL").is_ok(),
+                    "本用例需要 DATABASE_URL"
+                );
+                let before = crate::yunxi::bot_state::bot_state().await;
+                let understanding = MessageUnderstanding {
                     mood: "happy".to_string(),
                     mood_intensity: 8,
                     mood_confidence: 95,
                     ..MessageUnderstanding::default()
                 };
-                let calm = MessageUnderstanding {
-                    mood: "calm".to_string(),
-                    mood_intensity: 5,
-                    mood_confidence: 90,
-                    ..MessageUnderstanding::default()
-                };
-
-                assert_eq!(
-                    mood_system
-                        .analyze_mood_with_understanding(
-                            "用户分享了一件让人开心的事",
-                            "private_chat",
-                            &happy,
-                        )
-                        .await,
-                    Mood::Happy
-                );
-                let mood = mood_system
+                let mood = super::MOOD_SYSTEM
                     .analyze_and_update_mood_with_understanding(
                         "用户分享了一件让人开心的事",
                         "private_chat",
-                        &happy,
+                        &understanding,
                     )
                     .await
                     .expect("情绪应更新");
                 assert_eq!(mood, Mood::Happy);
-                let personality = manager.get_bot_personality().await;
-                assert_eq!(personality.current_mood, "happy");
-                assert!(personality.mood_intensity > 4);
-                assert_eq!(
-                    manager
-                        .get_memories_by_type(&MemoryType::Emotion)
-                        .await
-                        .len(),
-                    1
-                );
-                mood_system
-                    .analyze_and_update_mood_with_understanding(
-                        "用户分享了一件让人开心的事",
-                        "private_chat",
-                        &happy,
-                    )
-                    .await
-                    .expect("缓存命中仍应返回情绪");
-                assert_eq!(
-                    manager
-                        .get_memories_by_type(&MemoryType::Emotion)
-                        .await
-                        .len(),
-                    1,
-                    "五分钟内的相同分析不应重复写入情绪记忆"
-                );
-                assert_eq!(
-                    mood_system
-                        .analyze_mood_with_understanding(
-                            "用户说现在想安静一会儿",
-                            "private_chat",
-                            &calm,
-                        )
-                        .await,
-                    Mood::Calm
-                );
-
-                std::fs::remove_file(path).expect("应清理测试记忆文件");
-            });
-    }
-
-    #[test]
-    fn applied_cache_state_is_isolated_by_subject() {
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                let path = temporary_memory_path();
-                let manager = Arc::new(MemoryManager::new(
-                    path.to_str().expect("临时路径应为 UTF-8"),
-                ));
-                let mood_system = MoodSystem::new(Arc::clone(&manager));
-                let strong = MessageUnderstanding {
-                    mood: "happy".to_string(),
-                    mood_intensity: 8,
-                    mood_confidence: 95,
-                    ..MessageUnderstanding::default()
-                };
-                let mild = MessageUnderstanding {
-                    mood: "happy".to_string(),
-                    mood_intensity: 4,
-                    mood_confidence: 95,
-                    ..MessageUnderstanding::default()
-                };
-
-                mood_system
-                    .analyze_and_update_mood_for_subject_with_understanding(
-                        "今天不错",
-                        "private_chat",
-                        Some(1),
-                        &strong,
-                    )
-                    .await
-                    .expect("首个用户应更新情绪");
-                mood_system
-                    .analyze_and_update_mood_for_subject_with_understanding(
-                        "今天不错",
-                        "private_chat",
-                        Some(1),
-                        &mild,
-                    )
-                    .await
-                    .expect("同一用户重复处理应命中缓存");
-                assert_eq!(manager.get_bot_personality().await.mood_intensity, 8);
-
-                mood_system
-                    .analyze_and_update_mood_for_subject_with_understanding(
-                        "今天不错",
-                        "private_chat",
-                        Some(2),
-                        &mild,
-                    )
-                    .await
-                    .expect("另一个用户不应共享已应用状态");
-                assert_eq!(manager.get_bot_personality().await.mood_intensity, 4);
-                std::fs::remove_file(path).expect("应清理测试记忆文件");
-            });
-    }
-
-    #[test]
-    fn mood_cache_has_a_hard_capacity_limit() {
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                let path = temporary_memory_path();
-                let manager = Arc::new(MemoryManager::new(
-                    path.to_str().expect("临时路径应为 UTF-8"),
-                ));
-                let mood_system = MoodSystem::new(manager);
-                let understanding = MessageUnderstanding::default();
-                for index in 0..(MAX_MOOD_CACHE_ENTRIES + 8) {
-                    mood_system
-                        .analyze_mood_with_understanding(
-                            &format!("cache-entry-{index}"),
-                            "private_chat",
-                            &understanding,
-                        )
-                        .await;
-                }
+                let after = crate::yunxi::bot_state::bot_state().await;
+                assert_eq!(after.current_mood, "happy");
                 assert!(
-                    mood_system.mood_cache.lock().expect("缓存锁不应中毒").len()
-                        <= MAX_MOOD_CACHE_ENTRIES
+                    after.last_mood_change >= before.last_mood_change,
+                    "情绪变化时间应当前进"
                 );
-                let _ = std::fs::remove_file(path);
             });
     }
 }

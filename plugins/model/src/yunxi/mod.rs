@@ -1,5 +1,6 @@
 mod affect_store;
 pub(crate) mod autonomous;
+pub(crate) mod bot_state;
 pub(crate) mod bridge;
 pub(crate) mod core_model;
 pub(crate) mod delivery;
@@ -22,7 +23,9 @@ mod mind_store;
 mod open_loop_scheduler;
 mod open_loop_store;
 mod owner_lock;
+pub(crate) mod peer_context;
 pub(crate) mod proactive;
+pub(crate) mod proactive_state_store;
 pub(crate) mod qq;
 mod relation_note_store;
 mod relation_store;
@@ -73,6 +76,14 @@ static OPEN_LOOP_STORE: OnceLock<Arc<PostgresOpenLoopStore>> = OnceLock::new();
 static MEMORY_STORE: OnceLock<Arc<PostgresMemoryStore>> = OnceLock::new();
 static AFFECT_STORE: OnceLock<Arc<PostgresAffectStore>> = OnceLock::new();
 static RELATION_STORE: OnceLock<Arc<PostgresRelationStore>> = OnceLock::new();
+/// **她自己的人格状态**（mood / 精力 / 社交信心 / 好奇心）与主动消息的持久化限频账本。
+///
+/// 这两样以前都在 legacy 的 `MemoryManager` 里（`kovi_bot_personality` /
+/// `kovi_bot_proactive_state`）。2026-09-16 用户口径：它们是"她此刻的状态"，
+/// 该由 Core 独占，`proactive_chat` / `topic_generator` / `mood_system` 改读这里。
+static BOT_STATE_STORE: OnceLock<Arc<bot_state::PostgresBotStateStore>> = OnceLock::new();
+static PROACTIVE_STATE_STORE: OnceLock<Arc<proactive_state_store::PostgresProactiveStateStore>> =
+    OnceLock::new();
 /// 相处结论（"她观察到这个人怎么对她"）的存储：可读记录，**不参与门控**。
 static RELATION_NOTE_STORE: OnceLock<Arc<PostgresRelationNoteStore>> = OnceLock::new();
 static GOAL_STORE: OnceLock<Arc<PostgresGoalStore>> = OnceLock::new();
@@ -210,6 +221,36 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresRelationStore::new(pool.clone()));
         store.initialize_schema().await?;
         let _ = RELATION_STORE.set(store);
+    }
+    if BOT_STATE_STORE.get().is_none() {
+        let store = Arc::new(bot_state::PostgresBotStateStore::new(pool.clone()));
+        store.initialize_schema().await?;
+        // 空表时用 legacy 那行做初值：**只在空表时**，Core 一旦开始演化就不该被初值覆盖。
+        // 取初值失败不拦启动——人格状态缺失时回落到默认值，比整个认知循环起不来强。
+        // 一次性迁移（含准确的 `updated_at`）走离线二进制 `yunxi-memory-migrate bot-state`；
+        // 这里只是"还没迁过、也不该没有状态"时的兜底。
+        let legacy = bot_state::BotPersonality::from(
+            crate::memory::MEMORY_MANAGER.get_bot_personality().await,
+        );
+        match store.load().await {
+            Ok(None) => {
+                if let Err(error) = store.seed_if_absent(&legacy).await {
+                    kovi::log::warn!("Yunxi bot state 初值迁移失败（回落到默认值）: {error}");
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(error) => {
+                kovi::log::warn!("Yunxi bot state 读取失败（不覆盖已有状态）: {error}");
+            }
+        }
+        let _ = BOT_STATE_STORE.set(store);
+    }
+    if PROACTIVE_STATE_STORE.get().is_none() {
+        let store = Arc::new(proactive_state_store::PostgresProactiveStateStore::new(
+            pool.clone(),
+        ));
+        store.initialize_schema().await?;
+        let _ = PROACTIVE_STATE_STORE.set(store);
     }
     if RELATION_NOTE_STORE.get().is_none() {
         let store = Arc::new(PostgresRelationNoteStore::new(pool.clone()));
@@ -540,6 +581,25 @@ async fn seed_world_interest(topic: &str) -> anyhow::Result<()> {
 #[allow(dead_code)]
 pub(crate) fn affect_store() -> Option<Arc<PostgresAffectStore>> {
     AFFECT_STORE.get().cloned()
+}
+
+pub(crate) fn bot_state_store() -> Option<Arc<bot_state::PostgresBotStateStore>> {
+    BOT_STATE_STORE.get().cloned()
+}
+
+/// QQ 号 → Core 的 person id。解析不出归属时 `None`（调用方按"没有这个人"处理）。
+///
+/// 与 `peer_context` 的分工：那个是主动链路的**读**入口，这个是给"已经知道自己
+/// 要写谁"的调用方一个最小解析口（例如记一条相处证据）。
+pub(crate) async fn person_id_for_qq(user_id: i64) -> Option<PersonId> {
+    let identities = IDENTITY_STORE.get()?;
+    let external = qq::person(user_id).ok()?;
+    identities.resolve_external_identity(&external).await.ok()
+}
+
+pub(crate) fn proactive_state_store()
+-> Option<Arc<proactive_state_store::PostgresProactiveStateStore>> {
+    PROACTIVE_STATE_STORE.get().cloned()
 }
 
 #[allow(dead_code)]

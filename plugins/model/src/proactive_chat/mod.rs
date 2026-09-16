@@ -7,8 +7,7 @@
 //! - 话题生成和个性化聊天
 
 use crate::group_access;
-use crate::memory::MemoryManager;
-use crate::model::semantic::{MessageUnderstanding, UnderstandingRequest, understand};
+use crate::model::semantic::{UnderstandingRequest, understand};
 use crate::model::{
     MessageDestination, OutgoingSource, TrackedSendError, send_tracked_message_with_revalidation,
 };
@@ -17,6 +16,10 @@ use crate::topic_generator::TopicGenerator;
 use crate::yunxi;
 use crate::yunxi::bridge::CoreBridge;
 use crate::yunxi::delivery::ReachOutDeliveryOutcome;
+use crate::yunxi::peer_context::{
+    ACTIVITY_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_3, PeerContext, PeerTarget,
+    TRUST_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_2,
+};
 use anyhow::Result;
 use chrono::Local;
 use kovi::tokio::time::sleep;
@@ -27,8 +30,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use yunxi_core::{
     ActionOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
-    ExpressionOutcome, MessageContent, ProactiveOpportunity, ProposedAction, SpeakAction,
-    SpeakMedium,
+    ExpressionOutcome, MemoryStore, MessageContent, ProactiveOpportunity, ProposedAction,
+    SpeakAction, SpeakMedium,
 };
 
 /// 该不该用电话：**只看配置与动机**，不碰桥、不碰机器人。
@@ -41,7 +44,7 @@ fn call_medium_wanted(motive: yunxi_core::ProactiveMotive) -> bool {
 }
 
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
-/// 必须按“未知”处理，而不是当作未禁言）。
+/// 必须按"未知"处理，而不是当作未禁言）。
 async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
     let store = crate::yunxi::identity_store()?;
     store
@@ -59,6 +62,12 @@ async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
 pub mod startup;
 
 pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
+
+/// 她自己主动开口那一条记忆的重要度（Core 的 0..=100 刻度）。
+///
+/// 取 30 与 legacy 的相近：主动开场白是她的话，但作为"事实依据"比对方的真实发言低
+/// 一档（`memory_writeback` 的普通对话是 40，沉默回合更低）。它不该压过真实对话。
+const PROACTIVE_IMPORTANCE: u8 = 30;
 
 fn bridge_reach_out_outcome(outcome: &ActionOutcome) -> ReachOutDeliveryOutcome {
     match outcome {
@@ -88,21 +97,19 @@ fn target_state_key(scope: &str, subject_id: i64) -> String {
 ///
 /// 口径由 `[proactive] group_activity_window_secs / group_activity_min_messages`
 /// 决定；主动模块与话题生成器共用这一个函数，避免两处判定漂移。
-pub(crate) async fn group_has_live_conversation(
-    memory_manager: &MemoryManager,
-    group_id: i64,
-) -> bool {
+///
+/// "真人消息"的判据是**她没有主动开口**（`proactive` 标签），这比 legacy 的
+/// "context 不以 `proactive_` 开头"更精确：她自己发出去的话不算有人在聊天。
+pub(crate) async fn group_has_live_conversation(context: &PeerContext, group_id: i64) -> bool {
     let proactive_config = crate::config::get().proactive().clone();
     let since = Local::now()
         - chrono::Duration::seconds(proactive_config.group_activity_window_secs() as i64);
-    memory_manager
-        .groups_with_recent_activity(
-            &[group_id],
-            since,
-            proactive_config.group_activity_min_messages() as usize,
-        )
+    context
+        .group_human_message_count(group_id, since)
         .await
-        .contains(&group_id)
+        .is_ok_and(|count| {
+            count as usize >= proactive_config.group_activity_min_messages() as usize
+        })
 }
 
 fn main_admin_state_key(subject_id: i64) -> String {
@@ -120,8 +127,8 @@ async fn configured_owner_target() -> Option<i64> {
 ///
 /// 负责管理机器人的主动聊天行为，包括判断时机、选择目标、生成话题等
 pub struct ProactiveChatManager {
-    /// 记忆管理器，用于获取用户和群组信息
-    memory_manager: Arc<MemoryManager>,
+    /// Core 的一致性读入口（作用域解析、关系、档案、最近记忆、群活跃度）。
+    context: Arc<PeerContext>,
     /// 话题生成器，用于生成个性化话题
     topic_generator: TopicGenerator,
     /// 机器人实例，用于发送消息
@@ -138,18 +145,18 @@ struct PlannedPrivateReachOut {
 }
 
 impl ProactiveChatManager {
-    pub fn new(memory_manager: Arc<MemoryManager>, bot: Arc<RuntimeBot>) -> Self {
-        Self::new_with_bridge(memory_manager, bot, None)
+    pub fn new(context: Arc<PeerContext>, bot: Arc<RuntimeBot>) -> Self {
+        Self::new_with_bridge(context, bot, None)
     }
 
     pub(crate) fn new_with_bridge(
-        memory_manager: Arc<MemoryManager>,
+        context: Arc<PeerContext>,
         bot: Arc<RuntimeBot>,
         yunxi_bridge: Option<Arc<CoreBridge>>,
     ) -> Self {
-        let topic_generator = TopicGenerator::new(Arc::clone(&memory_manager));
+        let topic_generator = TopicGenerator::new(Arc::clone(&context));
         Self {
-            memory_manager,
+            context,
             topic_generator,
             bot,
             yunxi_bridge,
@@ -234,7 +241,7 @@ impl ProactiveChatManager {
             let live_conversation = if paused {
                 false
             } else {
-                group_has_live_conversation(&self.memory_manager, group_id).await
+                group_has_live_conversation(&self.context, group_id).await
             };
             if !live_conversation {
                 kovi::log::info!(
@@ -301,7 +308,7 @@ impl ProactiveChatManager {
     /// 这类目标相关的时机判断分开，否则群聊的"在场才插话"要求会被"整体最近
     /// 很热闹就别说话"的私聊条件抵消掉。
     async fn can_send_within_budget(&self) -> bool {
-        let personality = self.memory_manager.get_bot_personality().await;
+        let personality = crate::yunxi::bot_state::bot_state().await;
 
         // 检查基本条件
         if personality.energy_level < 5 || personality.social_confidence < 4 {
@@ -313,24 +320,18 @@ impl ProactiveChatManager {
         let cooldown_boundary =
             now - chrono::Duration::seconds(proactive_config.cooldown_secs() as i64);
         let today = now.format("%Y-%m-%d").to_string();
-        let global_state = self
-            .memory_manager
-            .get_proactive_state(GLOBAL_PROACTIVE_STATE_KEY)
-            .await;
+        let global_state = self.proactive_state(GLOBAL_PROACTIVE_STATE_KEY).await;
 
-        // 全局冷却和每日上限使用独立持久化状态；旧记忆只作为升级期间的兼容兜底。
-        let durable_global_cooldown = global_state
+        // 全局冷却与每日上限都读**持久化**状态（`yunxi_proactive_states`）。
+        //
+        // legacy 这里还有一条"最近有没有主动记忆"的兜底，那是升级期的兼容口径：
+        // 现在只有一个账本（迁移已把 8 行原值搬进 Core），再看记忆只会把
+        // "她刚刚发过"数两遍。
+        if global_state
             .as_ref()
             .and_then(|state| state.last_sent_at)
-            .is_some_and(|last_sent| last_sent > cooldown_boundary);
-        let legacy_global_cooldown = self
-            .memory_manager
-            .has_memory_since_in_contexts(
-                &["proactive_group_chat", "proactive_private_chat"],
-                cooldown_boundary,
-            )
-            .await;
-        if durable_global_cooldown || legacy_global_cooldown {
+            .is_some_and(|last_sent| last_sent > cooldown_boundary)
+        {
             return false;
         }
         if global_state.as_ref().is_some_and(|state| {
@@ -342,6 +343,24 @@ impl ProactiveChatManager {
         true
     }
 
+    /// 读一个主动限频状态键。
+    async fn proactive_state(
+        &self,
+        state_key: &str,
+    ) -> Option<crate::yunxi::proactive_state_store::ProactiveState> {
+        let store = yunxi::proactive_state_store()?;
+        let key = crate::yunxi::proactive_state_store::decode_state_key(state_key)?;
+        match store.load(&key).await {
+            Ok(state) => state,
+            Err(error) => {
+                kovi::log::warn!(
+                    "读取主动限频状态失败（按无状态处理）: key={state_key} error={error}"
+                );
+                None
+            }
+        }
+    }
+
     /// 私聊的"全局空闲"要求：最近整体互动不多时才主动找人说话。群聊不使用
     /// 这条规则——用户要的是"有人聊天时她才接话"，而不是"越安静越要找人说
     /// 话"，所以群聊改由 [`Self::group_has_live_conversation`] 判定。
@@ -350,10 +369,37 @@ impl ProactiveChatManager {
             - chrono::Duration::seconds(
                 crate::config::get().proactive().inactivity_threshold_secs() as i64,
             );
-        self.memory_manager
-            .count_non_proactive_memories_since(inactivity_boundary, 3)
-            .await
-            < 3
+        // "整体最近很热闹吗"＝全局作用域里窗口内的真人记忆条数。legacy 是在内存里
+        // 数全量记忆；这里只数 `global` 作用域——私聊与群聊各自的作用域记忆不在其中，
+        // 所以这个判据的语义变成"有没有跨会话的公共动静"，与"某个会话很热闹"分开。
+        self.global_recent_activity_count(inactivity_boundary).await < 3
+    }
+
+    /// 全局作用域里窗口内的记忆条数（不含她自己主动发出去的）。
+    async fn global_recent_activity_count(&self, since: chrono::DateTime<Local>) -> usize {
+        let Some(store) = yunxi::memory_store() else {
+            return 0;
+        };
+        let Ok(query) = yunxi_core::MemoryQuery::new(yunxi_core::MemoryScope::Global, "", 32)
+        else {
+            return 0;
+        };
+        match store.recall(&query).await {
+            Ok(memories) => memories
+                .into_iter()
+                .filter(|memory| {
+                    memory.occurred_at().with_timezone(&Local) > since
+                        && !memory
+                            .tags()
+                            .iter()
+                            .any(|tag| tag == crate::yunxi::peer_context::PROACTIVE_TAG)
+                })
+                .count(),
+            Err(error) => {
+                kovi::log::warn!("读取全局活动失败（按安静处理）: {error}");
+                0
+            }
+        }
     }
 
     async fn can_send_regular_chat(&self) -> bool {
@@ -366,7 +412,7 @@ impl ProactiveChatManager {
     /// 条数由 `[proactive] group_activity_window_secs / group_activity_min_messages`
     /// 控制。
     async fn group_has_live_conversation(&self, group_id: i64) -> bool {
-        group_has_live_conversation(&self.memory_manager, group_id).await
+        group_has_live_conversation(&self.context, group_id).await
     }
 
     async fn try_initiate_chat(&self) -> Result<()> {
@@ -414,18 +460,22 @@ impl ProactiveChatManager {
                 return Ok(None);
             }
         };
-        let Some(profile) = self.memory_manager.get_user_profile(user_id).await else {
+        let context = Arc::clone(&self.context);
+        let (last_private_interaction, _) =
+            context.peer_activity(user_id).await.unwrap_or((None, 0));
+        let Some(relation) = context.relation(user_id).await? else {
+            // 还没建立关系行 = 她还不认识这个人，没有理由为他挑一个开口方向。
             return Ok(None);
         };
-        let personality = self.memory_manager.get_bot_personality().await;
-        let memories = self
-            .memory_manager
-            .get_recent_memories_for_subject(user_id, Some("private"), 16)
-            .await;
+        let peer = yunxi::proactive::PeerSignals::new(relation, last_private_interaction);
+        let personality = crate::yunxi::bot_state::bot_state().await;
+        let memories = context
+            .recent_anchors(PeerTarget::User(user_id), None, 16)
+            .await?;
         let mind_signals = yunxi::mind_proactive_signals(person_id).await;
         yunxi::proactive::project_private_opportunity(
             person_id,
-            &profile,
+            &peer,
             &personality,
             &memories,
             mind_signals.salience,
@@ -539,8 +589,7 @@ impl ProactiveChatManager {
         }
 
         let decision_key = main_admin_state_key(main_admin);
-        self.memory_manager
-            .record_proactive_event(Some(&decision_key), &[], Local::now())
+        self.record_proactive_event(Some(&decision_key), &[], Local::now())
             .await?;
 
         let Some(planned) = self.generate_private_reach_out(main_admin).await? else {
@@ -568,30 +617,54 @@ impl ProactiveChatManager {
             return Ok(false);
         }
         let target_key = target_state_key("private", main_admin);
-        self.memory_manager
-            .record_proactive_event(
-                None,
-                &[
-                    GLOBAL_PROACTIVE_STATE_KEY.to_string(),
-                    target_key,
-                    decision_key,
-                ],
-                Local::now(),
-            )
-            .await?;
+        // 决策键与全局/目标键一起记账：分开写会让"刚决策过"和"刚发过"在两个事务里，
+        // 崩溃时留下半份状态。
+        self.record_proactive_event(
+            Some(&decision_key),
+            &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+            Local::now(),
+        )
+        .await?;
         if delivery.confirms_delivery() {
             if let Some(reference) = planned.mind_reference {
                 yunxi::mark_mind_proactive_used(reference);
             }
-            self.memory_manager
-                .add_conversation_memory(
-                    main_admin,
+            self.context
+                .append_proactive_line(
+                    PeerTarget::User(main_admin),
                     &format!("主动关心: {}", message),
-                    "proactive_private_chat",
+                    PROACTIVE_IMPORTANCE,
                 )
                 .await?;
         }
         Ok(true)
+    }
+
+    /// 记一次主动决策和/或成功发送（全局冷却、每日上限、目标冷却的唯一写入口）。
+    async fn record_proactive_event(
+        &self,
+        decision_key: Option<&str>,
+        sent_keys: &[String],
+        occurred_at: chrono::DateTime<Local>,
+    ) -> Result<()> {
+        let Some(store) = yunxi::proactive_state_store() else {
+            anyhow::bail!("Yunxi proactive state store 尚未初始化，拒绝在没有限频账本时主动开口");
+        };
+        let decision = decision_key
+            .map(|key| {
+                yunxi::proactive_state_store::decode_state_key(key)
+                    .ok_or_else(|| anyhow::anyhow!("无法解析主动状态键: {key}"))
+            })
+            .transpose()?;
+        let mut sent = Vec::with_capacity(sent_keys.len());
+        for key in sent_keys {
+            sent.push(
+                yunxi::proactive_state_store::decode_state_key(key)
+                    .ok_or_else(|| anyhow::anyhow!("无法解析主动状态键: {key}"))?,
+            );
+        }
+        store.record(decision.as_ref(), &sent, occurred_at).await?;
+        Ok(())
     }
 
     async fn can_send_main_admin(&self, main_admin: i64) -> bool {
@@ -606,12 +679,9 @@ impl ProactiveChatManager {
             now - chrono::Duration::seconds(proactive_config.cooldown_secs() as i64);
         let main_key = main_admin_state_key(main_admin);
         let target_key = target_state_key("private", main_admin);
-        let main_state = self.memory_manager.get_proactive_state(&main_key).await;
-        let target_state = self.memory_manager.get_proactive_state(&target_key).await;
-        let global_state = self
-            .memory_manager
-            .get_proactive_state(GLOBAL_PROACTIVE_STATE_KEY)
-            .await;
+        let main_state = self.proactive_state(&main_key).await;
+        let target_state = self.proactive_state(&target_key).await;
+        let global_state = self.proactive_state(GLOBAL_PROACTIVE_STATE_KEY).await;
 
         if main_state
             .as_ref()
@@ -636,63 +706,66 @@ impl ProactiveChatManager {
             return false;
         }
 
-        if let Some(profile) = self.memory_manager.get_user_profile(main_admin).await {
-            let interaction_boundary = now
-                - chrono::Duration::seconds(
-                    proactive_config.recent_interaction_cooldown_secs() as i64
-                );
-            if profile
-                .last_private_interaction
-                .is_some_and(|last_private| last_private > interaction_boundary)
-            {
-                return false;
-            }
+        // "最近刚私聊过就先别主动"——从事实推导（person 作用域最近一条对话记忆），
+        // 不再读一个会被别处写歪的档案字段。
+        let interaction_boundary = now
+            - chrono::Duration::seconds(proactive_config.recent_interaction_cooldown_secs() as i64);
+        if self
+            .context
+            .peer_activity(main_admin)
+            .await
+            .is_ok_and(|(last_private, _)| {
+                last_private.is_some_and(|last_private| last_private > interaction_boundary)
+            })
+        {
+            return false;
         }
 
         true
     }
 
-    /// 持久化状态优先，本地记忆只用于兼容刚升级的旧部署。
+    /// 主人专属的"该不该花一次模型决策"判据。
+    ///
+    /// 只看持久化的 `last_decision_at`。legacy 这里还扫一遍旧的
+    /// `proactive_main_admin_decision` 记忆作为升级期兜底——那张表归档后那批行不存在，
+    /// 留着它只会每次多查一次库然后永远为假。
     async fn should_decide_main_admin_chat(&self, main_admin: i64) -> bool {
         let proactive_config = crate::config::get().proactive().clone();
         let decision_key = main_admin_state_key(main_admin);
         let decision_boundary = Local::now()
             - chrono::Duration::seconds(proactive_config.main_admin_decision_interval_secs() as i64);
-        if self
-            .memory_manager
-            .get_proactive_state(&decision_key)
+        !self
+            .proactive_state(&decision_key)
             .await
             .and_then(|state| state.last_decision_at)
             .is_some_and(|last_decision| last_decision > decision_boundary)
-        {
-            return false;
-        }
-        let recent_memories = self
-            .memory_manager
-            .get_recent_memories_for_subject(main_admin, Some("proactive_main_admin_decision"), 1)
-            .await;
-        !recent_memories.iter().any(|memory| {
-            memory.subject_id == Some(main_admin)
-                && memory.context == "proactive_main_admin_decision"
-                && memory.timestamp > decision_boundary
-        })
     }
 
     async fn get_active_groups(&self) -> Vec<i64> {
-        let now = Local::now();
-        let one_day_ago = now - chrono::Duration::days(1);
-
+        let one_day_ago = Local::now() - chrono::Duration::days(1);
+        // 候选来自 Core 的 world scene：`activity_level > 等价于 legacy 等级 3 的阈值`
+        // 且场景在一天内更新过。**语义变化是有意的**：legacy 的 `activity_level` 是单调
+        // 累加（"曾经活跃过几次"），world scene 是此刻的活跃度且会衰减——对"现在群里有人
+        // 在聊才插话"这个判据来说，后者才是对的问题。
         let candidates = self
-            .memory_manager
-            .get_proactive_group_candidates(one_day_ago, 32)
-            .await;
+            .context
+            .active_group_candidates(
+                one_day_ago,
+                ACTIVITY_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_3,
+                32,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                kovi::log::warn!("读取群活跃候选失败，本次不选群: {error}");
+                Vec::new()
+            });
         let mut authorized = Vec::with_capacity(candidates.len());
-        for profile in candidates {
-            if group_access::is_authorized_group(profile.group_id)
+        for group_id in candidates {
+            if group_access::is_authorized_group(group_id)
                 .await
                 .unwrap_or(false)
             {
-                authorized.push(profile.group_id);
+                authorized.push(group_id);
             }
         }
         if authorized.is_empty() {
@@ -701,35 +774,37 @@ impl ProactiveChatManager {
         // 只在"现在真的有人在聊"的群里选目标；冷清的群不进候选，避免随机
         // 选中之后才在发送前被否掉、白白浪费一次主动时机。
         let proactive_config = crate::config::get().proactive().clone();
-        let since =
-            now - chrono::Duration::seconds(proactive_config.group_activity_window_secs() as i64);
-        let live = self
-            .memory_manager
-            .groups_with_recent_activity(
-                &authorized,
-                since,
-                proactive_config.group_activity_min_messages() as usize,
-            )
-            .await;
-        authorized.retain(|group_id| live.contains(group_id));
-        authorized
+        let since = Local::now()
+            - chrono::Duration::seconds(proactive_config.group_activity_window_secs() as i64);
+        let mut live = Vec::with_capacity(authorized.len());
+        for group_id in authorized {
+            if self.context.group_has_live_conversation(group_id).await {
+                live.push(group_id);
+            }
+        }
+        let _ = since;
+        live
     }
 
     async fn get_active_users(&self) -> Vec<i64> {
-        let now = Local::now();
-        let three_days_ago = now - chrono::Duration::days(3);
+        let three_days_ago = Local::now() - chrono::Duration::days(3);
         let main_admin = configured_owner_target().await;
-
-        self.memory_manager
-            .get_proactive_user_candidates(three_days_ago, main_admin, 32)
+        self.context
+            .active_user_candidates(
+                three_days_ago,
+                main_admin,
+                TRUST_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_2,
+                32,
+            )
             .await
-            .into_iter()
-            .map(|profile| profile.user_id)
-            .collect()
+            .unwrap_or_else(|error| {
+                kovi::log::warn!("读取主动私聊候选失败，本次不选私聊对象: {error}");
+                Vec::new()
+            })
     }
 
     async fn select_chat_target(&self, groups: Vec<i64>, users: Vec<i64>) -> ChatTarget {
-        let personality = self.memory_manager.get_bot_personality().await;
+        let personality = crate::yunxi::bot_state::bot_state().await;
 
         let mut targets = Vec::new();
         if personality.social_confidence >= 5 {
@@ -841,22 +916,21 @@ impl ProactiveChatManager {
             }
 
             let target_key = target_state_key("group", group_id);
-            self.memory_manager
-                .record_proactive_event(
-                    None,
-                    &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
-                    Local::now(),
-                )
-                .await?;
+            self.record_proactive_event(
+                None,
+                &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+                Local::now(),
+            )
+            .await?;
 
             // Only confirmed delivery may become conversation memory. An
             // indeterminate attempt still consumes cooldown to prevent replay.
             if delivery.confirms_delivery() {
-                self.memory_manager
-                    .add_conversation_memory(
-                        group_id,
-                        &format!("主动发起话题: {}", content),
-                        "proactive_group_chat",
+                self.context
+                    .append_proactive_line(
+                        PeerTarget::Group(group_id),
+                        &content,
+                        PROACTIVE_IMPORTANCE,
                     )
                     .await?;
             }
@@ -901,23 +975,18 @@ impl ProactiveChatManager {
         }
 
         let target_key = target_state_key("private", user_id);
-        self.memory_manager
-            .record_proactive_event(
-                None,
-                &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
-                Local::now(),
-            )
-            .await?;
+        self.record_proactive_event(
+            None,
+            &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+            Local::now(),
+        )
+        .await?;
         if delivery.confirms_delivery() {
             if let Some(reference) = planned.mind_reference {
                 yunxi::mark_mind_proactive_used(reference);
             }
-            self.memory_manager
-                .add_conversation_memory(
-                    user_id,
-                    &format!("主动发起话题: {}", content),
-                    "proactive_private_chat",
-                )
+            self.context
+                .append_proactive_line(PeerTarget::User(user_id), &content, PROACTIVE_IMPORTANCE)
                 .await?;
         }
         Ok(true)
@@ -930,8 +999,7 @@ impl ProactiveChatManager {
             now - chrono::Duration::seconds(proactive_config.target_cooldown_secs() as i64);
         let state_key = target_state_key(scope, subject_id);
         if self
-            .memory_manager
-            .get_proactive_state(&state_key)
+            .proactive_state(&state_key)
             .await
             .and_then(|state| state.last_sent_at)
             .is_some_and(|last_sent| last_sent > boundary)
@@ -943,11 +1011,12 @@ impl ProactiveChatManager {
             - chrono::Duration::seconds(proactive_config.recent_interaction_cooldown_secs() as i64);
         if scope == "private"
             && self
-                .memory_manager
-                .get_user_profile(subject_id)
+                .context
+                .peer_activity(subject_id)
                 .await
-                .and_then(|profile| profile.last_private_interaction)
-                .is_some_and(|last_private| last_private > interaction_boundary)
+                .is_ok_and(|(last_private, _)| {
+                    last_private.is_some_and(|last_private| last_private > interaction_boundary)
+                })
         {
             return false;
         }
@@ -961,20 +1030,16 @@ impl ProactiveChatManager {
         &self,
         user_id: i64,
         message: &str,
-        _is_group: bool,
+        is_group: bool,
     ) -> Result<()> {
-        let context = if _is_group {
+        let context = if is_group {
             "group_chat"
         } else {
             "private_chat"
         };
         let understanding = understand(UnderstandingRequest::text(message, context)).await;
 
-        // 更新用户档案
-        self.update_user_profile(user_id, _is_group, &understanding)
-            .await?;
-
-        // 分析情绪变化
+        // 情绪变化：她自己的状态（Core 的 `yunxi_bot_state`）由 mood_system 独占维护。
         MOOD_SYSTEM
             .analyze_and_update_mood_for_subject_with_understanding(
                 message,
@@ -984,62 +1049,59 @@ impl ProactiveChatManager {
             )
             .await?;
 
-        // 记录对话记忆
-        let memory_tags = understanding.memory_tags();
-        self.memory_manager
-            .add_conversation_memory_with_hints(
+        // 对话记忆：与 `memory_writeback` 同一套行格式（她说话方式与"最近聊过什么"
+        // 都从这些行里长出来）。理解出来的兴趣标签直接挂在记忆上——那比在档案里再维护
+        // 一份"兴趣列表"更不容易失真，也不会有第三个真相。
+        let target = if is_group {
+            PeerTarget::Group(user_id)
+        } else {
+            PeerTarget::User(user_id)
+        };
+        let line = if is_group {
+            message.to_string()
+        } else {
+            crate::yunxi::memory_writeback::private_inbound_line(
                 user_id,
+                &self.context.nickname(user_id).await?.unwrap_or_default(),
                 message,
-                context,
-                Some(understanding.memory_importance()),
-                &memory_tags,
+            )
+        };
+        let importance = understanding.memory_importance();
+        let tags = understanding.memory_tags();
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.context
+            .append_messages(
+                target,
+                &[(line, chrono::Utc::now())],
+                yunxi_core::MemoryKind::Conversation,
+                importance,
+                &tag_refs,
             )
             .await?;
+
+        // 关系：一句道谢是一条**相处证据**，走 Core 的证据通道（不再维护一个
+        // 会与别处写歪的 `relationship_level` 字段）。
+        if understanding.gratitude {
+            self.record_gratitude(user_id).await;
+        }
 
         Ok(())
     }
 
-    async fn update_user_profile(
-        &self,
-        user_id: i64,
-        _is_group: bool,
-        understanding: &MessageUnderstanding,
-    ) -> Result<()> {
-        let now = Local::now();
-        let gratitude = understanding.gratitude;
-        let interests = understanding.interests.clone();
-        self.memory_manager
-            .mutate_user_profile(user_id, move |current| {
-                let mut profile = current.unwrap_or_else(|| crate::memory::UserProfile {
-                    user_id,
-                    nickname: "未设置昵称".to_string(),
-                    personality_traits: Vec::new(),
-                    interests: Vec::new(),
-                    relationship_level: 1,
-                    last_interaction: now,
-                    interaction_count: 0,
-                    last_private_interaction: if _is_group { None } else { Some(now) },
-                    mood_history: Vec::new(),
-                });
-                profile.last_interaction = now;
-                profile.interaction_count = profile.interaction_count.saturating_add(1);
-                if !_is_group {
-                    profile.last_private_interaction = Some(now);
-                }
-                if gratitude {
-                    profile.relationship_level = (profile.relationship_level + 1).min(10);
-                }
-                for interest in interests {
-                    if !profile.interests.contains(&interest) {
-                        profile.interests.push(interest);
-                    }
-                }
-                profile.interests.truncate(20);
-                profile
-            })
-            .await?;
-
-        Ok(())
+    /// 把"对方表达了谢意"记成一条友好的相处证据。
+    ///
+    /// 失败只记日志：关系证据是锦上添花，不该让一条已经进过记忆的消息变成错误。
+    async fn record_gratitude(&self, user_id: i64) {
+        let Some(store) = yunxi::relation_store() else {
+            return;
+        };
+        let Some(person_id) = yunxi::person_id_for_qq(user_id).await else {
+            return;
+        };
+        let nudge = yunxi_core::relation_evidence_nudge(-0.15);
+        if let Err(error) = store.nudge(person_id, nudge).await {
+            kovi::log::warn!("记录善意相处证据失败（不影响对话）: user={user_id} error={error}");
+        }
     }
 }
 
