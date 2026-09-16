@@ -35,11 +35,14 @@ pub struct GroupInterjectionConfig {
     /// 计数窗口内允许同一成员直接触发的最大次数。
     direct_rate_limit: usize,
     /// 芸汐发言后，单独表情包可以被视为情绪回应的时间窗口（秒）。
+    ///
+    /// **这个值是生效的**：`private.rs` 用它决定"回看她多久之内的消息"来判断
+    /// 这一张表情包是不是在回应她。它挂在本节名下只是因为历史归属，不是群聊专用。
     sticker_reaction_window_secs: u64,
     /// 同一成员表情回应的最短间隔（秒）。
     ///
-    /// 仅保留解析兼容：表情回应的频次目前只由 Core 侧的会话节奏约束，
-    /// 生产代码不读这三个值。示例配置里已删除，避免它们看起来像生效的旋钮。
+    /// 仅保留解析兼容：表情回应的**频次**目前只由 Core 侧的会话节奏约束，
+    /// 生产代码不读这一项与下面两项（只有 `validate()` 会检查它们非零）。
     sticker_reaction_cooldown_secs: u64,
     /// 表情回应限流统计窗口（秒）。仅保留解析兼容，见上。
     sticker_reaction_rate_window_secs: u64,
