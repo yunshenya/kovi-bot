@@ -1348,13 +1348,14 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// 档案类记忆的重要度。
+/// 档案类记忆的重要度：**从 Core 的保护阈值派生**，不另写数字。
 ///
-/// 取 80：高于 `CORE_MEMORY_PROTECTED_IMPORTANCE`（70），所以它们**不会**被按年龄
-/// 清理——档案是"她认识这个人"的基础，不该像日常对话那样自然老去。
-const PROFILE_IMPORTANCE: u8 = 80;
+/// 之所以要高于它：档案是"她认识这个人"的基础，不该像日常对话那样自然老去。以前这里写死
+/// 80/70，而 Core 的阈值写死在别处——两边漂开后，档案会开始被按年龄清掉，且没有任何测试
+/// 或编译错误会提醒。
+const PROFILE_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE.saturating_add(10);
 /// 会话摘要的重要度：同样高过保护阈值，但低于档案。
-const SUMMARY_IMPORTANCE: u8 = 70;
+const SUMMARY_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE;
 
 /// 档案/摘要的确定性记忆 id（同一条 legacy 数据永远映到同一个 id，保证可重复跑）。
 fn deterministic_profile_id(kind: &str, key: impl std::fmt::Display) -> Uuid {

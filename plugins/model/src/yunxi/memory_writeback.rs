@@ -39,8 +39,9 @@ const MAX_PENDING_TURNS: usize = 256;
 /// 写入的重要度（v2 口径 0..=100）。
 ///
 /// legacy 投影会换算成 `ceil(v2/10)` = 4，与历史 `group_chat` 语料的平均 5.5 同量级；
-/// 低于保护阈值 70，所以它会随 `memory.retention_days`（默认 30 天）自然老去。
-const WRITEBACK_IMPORTANCE: u8 = 40;
+/// 低于 Core 的保护阈值，所以它会随 `memory.retention_days`（默认 30 天）自然老去。
+/// 数值从 Core 的阈值派生：两者漂开会让"机械留档该老去"这件事悄悄失效。
+const WRITEBACK_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE.saturating_sub(30);
 
 /// 沉默回合落档时打的标签，方便日后按标签统计或清理这一批。
 pub(crate) const SILENT_TURN_TAG: &str = "silent_turn";

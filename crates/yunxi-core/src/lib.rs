@@ -61,11 +61,12 @@ pub use event::{
     AutonomousConversationTickEvent, EventPriority, EventScope, EventType, EventValidationError,
     GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent, InteractionCuesObservedEvent,
     MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES, MAX_HOST_EVENT_SUMMARY_CHARS,
+    MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_CONTENT_CHARS,
     MAX_STICKER_LABEL_CHARS, MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS,
     MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent,
     MessageContent, MessageReceivedEvent, MessageSentEvent, MessageValidationError,
-    ProspectiveMemoryEvent, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent, TraceContext,
-    TraceError, WorldEvent, WorldEventKind,
+    ProspectiveMemoryEvent, REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent,
+    ToolFailedEvent, TraceContext, TraceError, WorldEvent, WorldEventKind,
 };
 pub use executive::EvidencePolarity as ExecutiveEvidencePolarity;
 pub use executive::{
@@ -128,10 +129,11 @@ pub use planner::{
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, Clock, ConversationMemberStore,
-    ConversationMemberStoreError, ConversationMemberStoreFuture, CoreServices, GoalStore,
-    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
-    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
-    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
+    ConversationMemberStoreError, ConversationMemberStoreFuture, CoreServices,
+    DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore, GoalStoreError, GoalStoreFuture, IdentityStore,
+    IdentityStoreError, IdentityStoreFuture, MemoryStore, MemoryStoreError, MemoryStoreFuture,
+    OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, RelationStore, RelationStoreError,
+    RelationStoreFuture, SystemClock,
 };
 pub use proactive::{
     MAX_PROACTIVE_CANDIDATES, MotiveCriterion, ProactiveCandidate, ProactiveContext,

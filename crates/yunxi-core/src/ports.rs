@@ -347,6 +347,9 @@ impl ConversationMemberStoreError {
     }
 }
 
+/// 认领（claim）的默认租约：一处定义，store 与调度器都从它派生。
+pub const DEFAULT_OPEN_LOOP_CLAIM_LEASE: Duration = Duration::from_secs(15 * 60);
+
 pub type OpenLoopStoreFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, OpenLoopStoreError>> + Send + 'a>>;
 
@@ -389,8 +392,13 @@ pub trait OpenLoopStore: Send + Sync {
     /// Store-specific lease duration used by `claim_due`. This is exposed so
     /// a host scheduler can choose a polling interval without duplicating the
     /// persistence policy. Core does not interpret the duration.
+    ///
+    /// The default is [`DEFAULT_OPEN_LOOP_CLAIM_LEASE`] — hosts that do not need a
+    /// different lease should not restate the number (three copies of `15 * 60`
+    /// used to live in Core + two hosts, and a store with a shorter lease would
+    /// strand claims between a scheduler's fixed polls).
     fn claim_lease(&self) -> Duration {
-        Duration::from_secs(15 * 60)
+        DEFAULT_OPEN_LOOP_CLAIM_LEASE
     }
 }
 

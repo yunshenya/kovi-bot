@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 /// 也发不出去），所以真正决定"芸汐最多能连发几条"的是这个值。16 足以覆盖
 /// `MAX_EXPLICIT_REPLY_MESSAGES` 这一档请求，同时仍然有界；改大它必须同时
 /// 改 `core_model.rs` 的 `MAX_DELIVERABLE_BUBBLES_PER_TURN`。
-const MAX_PENDING_OUTGOING_PER_SCOPE: usize = 16;
+/// 同上：与 Core 的"这轮给我发 N 条"契约同源（漂开会让越界条数在 Core 被静默丢掉）。
+const MAX_PENDING_OUTGOING_PER_SCOPE: usize =
+    *yunxi_core::REQUESTED_MESSAGE_COUNT_RANGE.end() as usize;
 const MAX_COLLISIONS_PER_SCOPE: usize = 16;
 /// Bound for inbound reservations waiting on an active reply. A message flood
 /// into one scope while a reply is generating must not grow the set without

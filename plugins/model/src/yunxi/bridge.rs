@@ -82,8 +82,10 @@ const MAX_TRACKED_DIRECT_CONVERSATIONS_PER_USER: usize = 256;
 const MAX_BLOCKED_USERS: usize = 256;
 const MAX_BLOCKED_GROUPS: usize = 256;
 const MAX_PRIVATE_HANDLER_GATES: usize = 1_024;
-const MAX_MESSAGE_CHARS: usize = 8_192;
-const MAX_MESSAGE_BYTES: usize = 32 * 1_024;
+// 与 Core 的入站内容边界同源：这里写小会让超长消息被她**静默截断**（丢数据、无报错），
+// 写大则会在 Core 那边炸成校验失败。出处只能是 Core。
+const MAX_MESSAGE_CHARS: usize = yunxi_core::MAX_MESSAGE_CONTENT_CHARS;
+const MAX_MESSAGE_BYTES: usize = yunxi_core::MAX_MESSAGE_CONTENT_BYTES;
 const MAX_AMBIENT_ATTENTION_GATES: usize = 256;
 /// 群成员熟悉度缓存的单条记录过期时间（秒）。由 ingress worker 在解析
 /// 身份后异步刷新，同步的 classify 门只读缓存，避免每消息查库。
@@ -4581,7 +4583,7 @@ fn normalize_attachments(message: &Message) -> Vec<Attachment> {
                 .filter(|value| !value.trim().is_empty())?;
             Attachment::new(kind, reference).ok()
         })
-        .take(16)
+        .take(yunxi_core::MAX_MESSAGE_ATTACHMENTS)
         .collect()
 }
 

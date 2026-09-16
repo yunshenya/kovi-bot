@@ -27,7 +27,8 @@ use yunxi_core::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 1;
-const CLAIM_LEASE: Duration = Duration::from_secs(15 * 60);
+/// 与 Core 的默认租约同源（CLI 这份状态文件不需要更短的租约）。
+const CLAIM_LEASE: Duration = yunxi_core::DEFAULT_OPEN_LOOP_CLAIM_LEASE;
 
 /// Maximum encoded size accepted for one CLI state snapshot.
 pub const MAX_CLI_STATE_BYTES: usize = 4 * 1024 * 1024;

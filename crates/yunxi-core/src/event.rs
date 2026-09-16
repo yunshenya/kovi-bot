@@ -8,6 +8,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 pub const MAX_MESSAGE_CONTENT_BYTES: usize = 32 * 1_024;
+/// "这轮给我发 N 条"这个契约支持的条数区间。
+///
+/// 它同时是宿主的每轮投递批量上限（`MAX_DELIVERABLE_BUBBLES_PER_TURN` 等）——所以出处只能是
+/// 一处：以前 Core 写 `2..=16`、宿主写 16 和 8，各自漂开之后，越界的条数会在这里被**静默丢掉**，
+/// 模型于是以为契约生效了。
+pub const REQUESTED_MESSAGE_COUNT_RANGE: std::ops::RangeInclusive<u8> = 2..=16;
 pub const MAX_MESSAGE_CONTENT_CHARS: usize = 8_192;
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 16;
 /// 表情包标签是素材库的键，不是路径也不是 URL；这个上限只用来挡住模型胡写。
@@ -1213,17 +1219,16 @@ impl WorldEvent {
     /// Values outside the supported compact range are ignored so callers cannot
     /// create an unbounded delivery plan through metadata alone.
     ///
-    /// The upper bound is the host's per-turn deliverable batch
-    /// (`MAX_PENDING_OUTGOING_PER_SCOPE` in `plugins/model/src/model/interrupt.rs`
-    /// and `MAX_DELIVERABLE_BUBBLES_PER_TURN` in its `core_model.rs`). It was 8
-    /// until an explicit "连续给我发10条消息" was silently dropped here, which
-    /// made the model fall back to writing its own numbered list and get cut off
-    /// mid-list. Keep the three values in sync.
+    /// The bounds live in [`REQUESTED_MESSAGE_COUNT_RANGE`] and the host derives
+    /// its own per-turn batch limits from the same constant, so they cannot drift
+    /// apart. It was 8 until an explicit "连续给我发10条消息" was silently dropped
+    /// here, which made the model fall back to writing its own numbered list and
+    /// get cut off mid-list.
     #[must_use]
     pub fn with_requested_message_count(mut self, count: Option<usize>) -> Self {
         self.requested_message_count = count
             .and_then(|count| u8::try_from(count).ok())
-            .filter(|count| (2..=16).contains(count));
+            .filter(|count| REQUESTED_MESSAGE_COUNT_RANGE.contains(count));
         self
     }
 

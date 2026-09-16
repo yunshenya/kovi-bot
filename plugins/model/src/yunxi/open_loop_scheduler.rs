@@ -12,7 +12,16 @@ use yunxi_core::{
 };
 
 pub(crate) const OPEN_LOOP_CLAIM_BATCH: usize = 32;
-const OPEN_LOOP_POLL_INTERVAL_SECS: u64 = 30;
+/// 轮询间隔 = 租约/30，夹在 1..=30 秒。
+///
+/// **不再写死 30 秒**：租约是 store 声明的（`OpenLoopStore::claim_lease`），调度器必须跟着它走
+/// ——一个租约只有几十秒的 store，配一个固定 30 秒的轮询，会让认领在两次轮询之间失效。
+/// 默认租约 15 分钟时，这个式子正好给出 30 秒，与原来的行为一致。
+fn poll_interval(store: &dyn OpenLoopStore) -> std::time::Duration {
+    // 租约是 chrono 的时长；轮询间隔要 std 的（tokio 用后者）。
+    let seconds = store.claim_lease().as_secs().max(1) / 30;
+    std::time::Duration::from_secs(seconds.clamp(1, 30))
+}
 const OPEN_LOOP_RETRY_DELAY_SECS: i64 = 60;
 
 pub(crate) fn start(store: Arc<dyn OpenLoopStore>, runtime: RuntimeHandle) {
@@ -87,10 +96,7 @@ async fn run(store: Arc<dyn OpenLoopStore>, runtime: RuntimeHandle) {
             }
         }
 
-        kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(
-            OPEN_LOOP_POLL_INTERVAL_SECS,
-        ))
-        .await;
+        kovi::tokio::time::sleep(poll_interval(store.as_ref())).await;
     }
 }
 

@@ -15,7 +15,8 @@ const MAX_LIST_LIMIT: usize = 128;
 const MAX_CLAIM_LIMIT: usize = 128;
 const DEFAULT_OWNER_CAPACITY: usize = 32;
 const DEFAULT_GLOBAL_CAPACITY: usize = 128;
-const DEFAULT_CLAIM_LEASE: Duration = Duration::from_secs(15 * 60);
+/// 默认租约的出处是 Core（`OpenLoopStore::claim_lease` 的默认值），不在这里另写一个。
+const DEFAULT_CLAIM_LEASE: Duration = yunxi_core::DEFAULT_OPEN_LOOP_CLAIM_LEASE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OpenLoopStoreConfig {

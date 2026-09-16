@@ -725,7 +725,8 @@ impl PeerContext {
 /// 单一记录（会话摘要）的重要度。
 ///
 /// 与档案同档：摘要是"她记得的整段对话"，不该像日常寒暄那样自然老去。
-const SINGULAR_IMPORTANCE: u8 = 70;
+/// 输出成 Core 的保护阈值：低于它的记录会随保留期老去，而摘要不该像日常寒暄那样消失。
+const SINGULAR_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE;
 
 /// 单一记录的确定性 id：同一作用域永远映到同一行。
 fn deterministic_singular_id(scope: MemoryScope, tag: &str) -> uuid::Uuid {

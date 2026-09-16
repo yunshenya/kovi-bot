@@ -70,7 +70,8 @@ pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
 ///
 /// 取 30 与 legacy 的相近：主动开场白是她的话，但作为"事实依据"比对方的真实发言低
 /// 一档（`memory_writeback` 的普通对话是 40，沉默回合更低）。它不该压过真实对话。
-const PROACTIVE_IMPORTANCE: u8 = 30;
+/// 主动接触留下的记忆：明显低于 Core 的保护阈值，属于"该自然老去"的那一档。
+const PROACTIVE_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE.saturating_sub(40);
 
 fn bridge_reach_out_outcome(outcome: &ActionOutcome) -> ReachOutDeliveryOutcome {
     match outcome {

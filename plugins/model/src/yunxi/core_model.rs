@@ -150,7 +150,10 @@ const CORE_INBOUND_SPEAKER_CAPACITY: usize = 256;
 /// 芸汐真的发得出去的上限：超过这个数的 batch 会被整批拒绝，一条也发不
 /// 出去——比截断更糟。Core 的 `MAX_PLANNER_INTENTS`（32）只约束意图数，
 /// 不约束这个更小的发送批次。
-const MAX_DELIVERABLE_BUBBLES_PER_TURN: usize = 16;
+/// 每轮最多送几条：**出处是 Core 的契约区间**（见 `REQUESTED_MESSAGE_COUNT_RANGE`），
+/// 不在这里另写一个数字——两边漂开之后，越界的条数会在 Core 那边被静默丢掉。
+const MAX_DELIVERABLE_BUBBLES_PER_TURN: usize =
+    *yunxi_core::REQUESTED_MESSAGE_COUNT_RANGE.end() as usize;
 /// Core 可见回复的**回合契约**（怎么写、怎么切气泡、哪些格式不许出现）。
 ///
 /// 口气与长度不在这里，在 `HUMAN_CHAT_STYLE`——由 `core_plain_turn_instruction`
