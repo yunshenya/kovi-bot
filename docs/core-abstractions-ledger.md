@@ -137,6 +137,39 @@ Core 侧已经有同样的东西：`arbiter.rs:1401` 的 `capability_for` 与 `p
   （**默认不可信**——机制不同，是有意的 fail-safe，不是遗漏）；
 - 两边都配一条逐项测试。
 
+### 1.2.2 媒介也是宿主声明的（2026-09-16 解耦，用户提醒"Core 不能耦合任何一个 host"）
+
+§1.2 的判据在**媒介**这条轴上当时只做了一半：`SpeakMedium` 是 Core 的封闭枚举
+`{Message, Call}`，而 `Call` 是**宿主能力**——四条证据：
+
+1. Core **生产代码从不构造** `Call`（`runtime.rs` 四处全是 `Message`），媒介由宿主的
+   `proactive_chat` 决定；
+2. Core 对 `Call` 的全部认知是**两条规则、三行代码**（"会响的必须有被叫"、"只能出声的
+   不能带图"），其余 60 处引用都在测试里；
+3. 对比 `Message`：Core 有全套 typed 知识（`MessageContent` 的附件/`voice`/`sing`/`sticker`、
+   引用关系、投递结果语义）。**这个不对称才是判据**——Core 并没有把通话当"普适媒介"，
+   它只是一个透传的名字；
+4. 代价：下一个媒介（视频通话/弹窗/屏幕显示）都要改 Core，而 `SpeakMedium` 在 Core 里
+   有 62 处引用。
+
+**这和我删掉的 `StartCall` 是同构的**：删掉了一个"通话"的**能力变体**，重构又在**媒介**
+这一层把"通话"加了回来——同一个错误换了一条轴，而这条轴是 Core 的对外接口，比能力变体更要紧。
+
+**现在**：`SpeakMedium::{Message, HostDeclared(HostMedium)}`。`Message` 留着（Core 自己
+typed 的那一个）；其余媒介是 `HostMedium { name, rings_peer, speech_only }`——宿主声明
+名字与属性，**Core 拥有属性意味着什么**（会响 ⇒ 目标必须是人；只能出声 ⇒ 不能带图/表情/唱歌）。
+加一个新媒介因此只动宿主一个文件（`plugins/model/src/yunxi/host_mediums.rs`），Core 零改动。
+
+两个实现决定值得记住：
+
+- **属性放动作上、不查能力快照**：`SpeakAction::validate()` 与上下文无关，而反序列化也会
+  走到它（本仓规矩："反序列化不能比意图路径宽松"）。放快照就要把校验拆成两层，且反序列化
+  那条路会漏掉"媒介与内容配不配"。宿主声明自己的媒介属性，与它声明工具 `effect` 是同一套
+  信任模型。
+- **宿主按自己的媒介名分派投递**（`is_call`），**不**按 Core 的 `rings_peer`：后者是 Core
+  判"要不要要求一个人作为目标"用的。按 `rings_peer` 分派的话，哪天宿主再加一个"会响但走
+  另一条路"的媒介（视频通话）会错误地走进拨号通道。
+
 ### 1.3 知觉侧是**同一个问题**，而且已经落盘
 
 `EventType`（`crates/yunxi-core/src/event.rs:977`）是个封闭枚举，**没有任何宿主扩展点**：

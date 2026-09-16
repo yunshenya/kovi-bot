@@ -1510,12 +1510,17 @@ impl ActionPort for QqActionAdapter {
                 }
                 // 主动接触一个人：先把人解析成一个当前可投递的会话。
                 SpeakTarget::Person(person_id) => {
-                    // 媒介是电话：走外呼通道，**不**落回消息。
+                    // 媒介是**本宿主的电话**：走外呼通道，**不**落回消息。
+                    //
+                    // 这里按宿主自己的媒介名分派，**不**按 Core 的 `rings_peer`：那个属性是
+                    // Core 用来判"要不要要求一个人作为目标"的，不是宿主的投递路由。哪天宿主
+                    // 再加一个"会响但走另一条路"的媒介（视频通话），按 `rings_peer` 分派会让
+                    // 它错误地走进拨号通道。
                     //
                     // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
                     // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
                     // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
-                    if speak.medium.rings_peer() {
+                    if crate::yunxi::host_mediums::is_call(&speak.medium) {
                         return self.place_reach_out_call(speak).await;
                     }
                     let (route, destination) =

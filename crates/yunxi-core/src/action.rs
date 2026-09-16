@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 pub const MAX_ACTION_IDEMPOTENCY_KEY_BYTES: usize = 256;
 pub const MAX_ACTION_IDEMPOTENCY_KEY_CHARS: usize = 128;
+/// 宿主声明的媒介名的长度上限（字符）。与宿主声明的事件种类同量级。
+pub const MAX_MEDIUM_NAME_CHARS: usize = 64;
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
 pub const MAX_TOOL_NAME_CHARS: usize = 128;
 pub const MAX_TOOL_INPUT_BYTES: usize = 32 * 1_024;
@@ -242,38 +244,138 @@ impl SpeakTarget {
 
 /// How she speaks to that target.
 ///
-/// Two values, not four. A voice message, a sticker or a song are not different
-/// *media* at this layer: they ride inside [`MessageContent`] as the marker
-/// protocol the host already parses (`[[VOICE]]` / `[[SING]]` / `[[STICKER]]`,
-/// 台账 §6.6), and re-encoding them here would duplicate that protocol in a
-/// second place and give the two copies a chance to disagree.
+/// A voice message, a sticker or a song are not different *media* at this layer:
+/// they ride inside [`MessageContent`] as the marker protocol the host already
+/// parses (`[[VOICE]]` / `[[SING]]` / `[[STICKER]]`, 台账 §6.6), and re-encoding
+/// them here would duplicate that protocol in a second place and give the two
+/// copies a chance to disagree.
 ///
-/// `Call` is different in kind — an out-of-band channel with its own delivery
-/// semantics (the host dials a bridge) and its own validation (what she says
-/// has to be *sayable*) — which is why the medium is a Core-owned field at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// **Everything else is a host-declared medium** — a name plus the properties
+/// Core needs. Core owns the *properties* and what follows from them (a medium
+/// that rings needs a person to ring; a medium that only carries speech cannot
+/// carry a picture); the host owns *which* mediums exist. That is the same
+/// division as the other two axes: hosts declare tool effects, hosts declare
+/// which attention tier an event kind takes.
+///
+/// Why this is not a closed Core enum (台账 §1.2 rule A): Core has **no typed
+/// knowledge** of a phone call — no content model, no delivery semantics, and it
+/// never constructs one. `Message` is different: no longer a flag on a shared
+/// enum; it is the one medium whose payload Core fully understands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakMedium {
     /// A message. The default, and the meaning every existing call site had.
     #[default]
     Message,
-    /// A voice call. `content` is what she says once it connects.
-    Call,
+    /// A medium the host declares (电话 / 视频通话 / 弹窗 / 屏幕显示 …).
+    HostDeclared(HostMedium),
 }
 
 impl SpeakMedium {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Message => "message",
-            Self::Call => "call",
+            Self::HostDeclared(medium) => medium.name(),
         }
     }
 
     /// 这种媒介会不会让对方的设备**响起来**。
+    ///
+    /// 宿主声明、Core 用：会响的媒介必须有**人**作为目标（会话不是可拨号对象）。
     #[must_use]
-    pub const fn rings_peer(self) -> bool {
-        matches!(self, Self::Call)
+    pub fn rings_peer(&self) -> bool {
+        match self {
+            Self::Message => false,
+            Self::HostDeclared(medium) => medium.rings_peer(),
+        }
+    }
+
+    /// 这种媒介是不是只能承载"说得出来"的内容。
+    #[must_use]
+    pub fn is_speech_only(&self) -> bool {
+        match self {
+            Self::Message => false,
+            Self::HostDeclared(medium) => medium.speech_only(),
+        }
+    }
+
+    /// 宿主声明的媒介，`Message` 时为 `None`。
+    #[must_use]
+    pub const fn declared(&self) -> Option<&HostMedium> {
+        match self {
+            Self::Message => None,
+            Self::HostDeclared(medium) => Some(medium),
+        }
+    }
+}
+
+/// 一个宿主声明的媒介：名字 + Core 判这条动作需要的那两个属性。
+///
+/// 名字与 [`crate::HostDeclaredEvent`] 的 `kind` 同规矩：稳定、小写、点分，进日志与
+/// 工作状态，所以有界、非空、不含 NUL。Core **不解析它**，只用它做标识与展示。
+///
+/// **属性放动作上而不是能力快照里**，这是有意的：`SpeakAction::validate()`
+/// 目前与上下文无关，反序列化也会走到它（本仓的规矩是"反序列化不能比意图路径宽松"）。
+/// 若属性要查快照，校验就得拆成两层，而反序列化那条路会漏掉介质与内容的配合规则。
+/// 宿主声明自己的媒介属性，与它声明工具 `effect` 是同一套信任模型（台账 §1.2 规则 B）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostMedium {
+    name: String,
+    rings_peer: bool,
+    speech_only: bool,
+}
+
+impl HostMedium {
+    /// 声明一个媒介。名字的规矩与宿主声明的事件种类一致。
+    pub fn new(
+        name: impl Into<String>,
+        rings_peer: bool,
+        speech_only: bool,
+    ) -> Result<Self, ActionValidationError> {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ActionValidationError::EmptyMediumName);
+        }
+        if trimmed.len() > MAX_MEDIUM_NAME_CHARS {
+            return Err(ActionValidationError::MediumNameTooLong {
+                length: trimmed.len(),
+                maximum: MAX_MEDIUM_NAME_CHARS,
+            });
+        }
+        if trimmed.contains('\0') {
+            return Err(ActionValidationError::MediumNameContainsNul);
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(ActionValidationError::InvalidMediumName {
+                value: trimmed.to_owned(),
+            });
+        }
+        Ok(Self {
+            name: trimmed.to_owned(),
+            rings_peer,
+            speech_only,
+        })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn rings_peer(&self) -> bool {
+        self.rings_peer
+    }
+
+    #[must_use]
+    pub const fn speech_only(&self) -> bool {
+        self.speech_only
     }
 }
 
@@ -449,7 +551,7 @@ impl SpeakAction {
         validate_message(&self.content)?;
         // 从动作这头进来的内容也要过同一道判据：宿主收到的是动作，
         // 反序列化路径不能比意图路径宽松。
-        crate::proactive::validate_speak_medium(self.medium, &self.content)
+        crate::proactive::validate_speak_medium(&self.medium, &self.content)
             .map_err(ActionValidationError::Proactive)?;
         if self.is_turn_output {
             // "回复"这个词的含义就是"本会话的一条消息"。构造出一个不是的，
@@ -466,8 +568,10 @@ impl SpeakAction {
         // 打电话必须有**被叫**。会话不是可拨号对象：群里"给这个群打电话"没有意义，
         // 而宿主拿到 `Conversation` 也无从得出被叫号——它只能去猜（比如私下解析出
         // 私聊对端），那就把"打给谁"变成了宿主的猜测。宁可在这里挡住。
-        if self.medium == SpeakMedium::Call && !matches!(self.target, SpeakTarget::Person(_)) {
-            return Err(ActionValidationError::CallRequiresAPersonTarget);
+        // 会响的媒介必须有被叫：会话不是可拨号对象（群里"给这个群打电话"没有意义，
+        // 宿主也拿不到被叫号）。属性由宿主声明，判据由 Core 拥有——见 `HostMedium`。
+        if self.medium.rings_peer() && !matches!(self.target, SpeakTarget::Person(_)) {
+            return Err(ActionValidationError::RingingMediumRequiresAPersonTarget);
         }
         if self.reply_to.is_some() && !self.is_turn_output {
             return Err(ActionValidationError::ReplyRequiresTurnOutput);
@@ -894,8 +998,18 @@ pub enum ActionValidationError {
     /// 主动接触必须说明动机：宿主拿它记日志，也拿它判"该不该打电话"。
     #[error("a proactive contact must state a motive")]
     ProactiveContactNeedsAMotive,
-    #[error("a call needs a person to ring, not a conversation")]
-    CallRequiresAPersonTarget,
+    #[error("a medium that rings its peer needs a person to ring, not a conversation")]
+    RingingMediumRequiresAPersonTarget,
+    #[error("a speech-only medium cannot carry attachments, stickers or singing")]
+    SpeechOnlyMediumRequiresSpeech,
+    #[error("declared medium name must not be empty")]
+    EmptyMediumName,
+    #[error("declared medium name is {length} characters, above maximum {maximum}")]
+    MediumNameTooLong { length: usize, maximum: usize },
+    #[error("declared medium name contains NUL")]
+    MediumNameContainsNul,
+    #[error("declared medium name `{value}` must be lowercase, dot-separated")]
+    InvalidMediumName { value: String },
     #[error("only the turn's own output may reply to a message")]
     ReplyRequiresTurnOutput,
     #[error("action idempotency key must not be empty")]
@@ -1040,7 +1154,7 @@ mod tests {
                 PersonId::new(),
                 MessageContent::sticker("cat", "猫猫歪头"),
                 ProactiveMotive::Share,
-                SpeakMedium::Call,
+                call_medium(),
                 ActionMetadata::new().expect("metadata"),
             )
             .expect_err("电话承载不了表情"),
@@ -1087,7 +1201,7 @@ mod tests {
                 person,
                 MessageContent::text("hi"),
                 ProactiveMotive::CheckIn,
-                SpeakMedium::Call,
+                call_medium(),
             )
             .map(|action| action.is_turn_output),
             Ok(false)
@@ -1123,7 +1237,7 @@ mod tests {
         assert_eq!(
             SpeakAction::with_metadata(
                 SpeakTarget::Conversation(conversation),
-                SpeakMedium::Call,
+                call_medium(),
                 MessageContent::text("hi"),
                 true,
                 None,
@@ -1153,6 +1267,13 @@ mod tests {
     ///
     /// 这条漏了的话，Core 决定"打电话"、宿主收到的是一个普通消息动作，
     /// 于是"她想打给你"变成"她给你发了句话"，而且没有任何地方报错。
+    /// 测试用的宿主声明媒介：**会响、只能出声**（就是通话那类）。
+    ///
+    /// 走声明而不是 Core 变体是有意的——它同时验证了"Core 只按属性判，不按名字判"。
+    fn call_medium() -> SpeakMedium {
+        SpeakMedium::HostDeclared(HostMedium::new("test.call", true, true).expect("valid medium"))
+    }
+
     /// 表达这条轴**逐组合**钉住（台账 §10 第 12 条 / code review P5）。
     ///
     /// 动作轴有 `action_classes_and_authorization_slots_are_decided_per_variant` 那样的
@@ -1196,14 +1317,14 @@ mod tests {
             ),
             (
                 SpeakTarget::Person(person),
-                SpeakMedium::Call,
+                call_medium(),
                 true,
                 None,
                 Some(E::TurnOutputMustBeAMessageToAConversation),
             ),
             (
                 SpeakTarget::Conversation(conversation),
-                SpeakMedium::Call,
+                call_medium(),
                 true,
                 None,
                 Some(E::TurnOutputMustBeAMessageToAConversation),
@@ -1218,7 +1339,7 @@ mod tests {
             ),
             (
                 SpeakTarget::Person(person),
-                SpeakMedium::Call,
+                call_medium(),
                 false,
                 None,
                 Some(E::ProactiveContactNeedsAMotive),
@@ -1240,21 +1361,24 @@ mod tests {
             ),
             (
                 SpeakTarget::Person(person),
-                SpeakMedium::Call,
+                call_medium(),
                 false,
                 Some(ProactiveMotive::CheckIn),
                 None,
             ),
             (
                 SpeakTarget::Conversation(conversation),
-                SpeakMedium::Call,
+                call_medium(),
                 false,
                 Some(ProactiveMotive::CheckIn),
-                Some(E::CallRequiresAPersonTarget),
+                Some(E::RingingMediumRequiresAPersonTarget),
             ),
         ];
 
         for (target, medium, is_turn_output, motive, expected) in cases {
+            let label = format!(
+                "{target:?} + {medium:?} + turn_output={is_turn_output} + motive={motive:?}"
+            );
             let result = SpeakAction::with_metadata(
                 target,
                 medium,
@@ -1263,9 +1387,6 @@ mod tests {
                 None,
                 motive,
                 ActionMetadata::new().expect("metadata"),
-            );
-            let label = format!(
-                "{target:?} + {medium:?} + turn_output={is_turn_output} + motive={motive:?}"
             );
             match expected {
                 None => assert!(result.is_ok(), "{label} 应该合法：{result:?}"),
@@ -1285,7 +1406,7 @@ mod tests {
         assert_eq!(
             SpeakAction::with_metadata(
                 SpeakTarget::Person(person),
-                SpeakMedium::Call,
+                call_medium(),
                 unspeakable(),
                 false,
                 None,
@@ -1300,7 +1421,7 @@ mod tests {
         // 会话，这种组合必须**读不回来**。
         let call_to_person = ProposedAction::speak(
             SpeakTarget::Person(person),
-            SpeakMedium::Call,
+            call_medium(),
             MessageContent::text("喂，是我"),
             false,
             Some(ProactiveMotive::CheckIn),
@@ -1320,6 +1441,98 @@ mod tests {
         );
     }
 
+    /// 媒介的判据按**属性**、不按名字（台账 §1.2 规则 A / code review 后的 A 方案）。
+    ///
+    /// 这条是"Core 不认识任何宿主功能"的判据本身：下面用的媒介名全是测试自己编的
+    /// （`test.ringing_speech` 之类），Core 一个都不认识——它只知道"会响""只能出声"。
+    /// 所以宿主新增一个只能出声的媒介、或者一个会响但能带图的媒介，规则自动覆盖，
+    /// **Core 零改动**。
+    #[test]
+    fn medium_rules_follow_declared_properties_not_names() {
+        use ActionValidationError as E;
+
+        let medium = |name: &str, rings: bool, speech_only: bool| {
+            SpeakMedium::HostDeclared(
+                HostMedium::new(name, rings, speech_only).expect("valid medium"),
+            )
+        };
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        let build = |target: SpeakTarget, medium: SpeakMedium, content: MessageContent| {
+            SpeakAction::with_metadata(
+                target,
+                medium,
+                content,
+                false,
+                None,
+                Some(ProactiveMotive::CheckIn),
+                ActionMetadata::new().expect("metadata"),
+            )
+        };
+
+        // 会响 ⇒ 目标必须是人。名字完全由测试编，Core 不认。
+        let error = build(
+            SpeakTarget::Conversation(conversation),
+            medium("test.ringing_speech", true, true),
+            MessageContent::text("喂"),
+        )
+        .expect_err("会响的媒介不能指向会话");
+        assert_eq!(
+            error.to_string(),
+            E::RingingMediumRequiresAPersonTarget.to_string()
+        );
+
+        // **不会响**的媒介可以指向会话——证明判据是 `rings_peer` 属性，而不是"哪个名字"。
+        assert!(
+            build(
+                SpeakTarget::Conversation(conversation),
+                medium("test.quiet_speech", false, true),
+                MessageContent::text("喂"),
+            )
+            .is_ok(),
+            "不会响的媒介不该被要求『目标必须是人』"
+        );
+
+        // 只能出声 ⇒ 不能带图/表情/唱歌；**不是**只能出声的媒介就可以带。
+        let error = build(
+            SpeakTarget::Person(person),
+            medium("test.ringing_speech", true, true),
+            MessageContent::sticker("cat", "猫猫歪头"),
+        )
+        .expect_err("只能出声的媒介带不了表情");
+        assert!(error.to_string().contains("speech-only"), "{error}");
+
+        assert!(
+            build(
+                SpeakTarget::Person(person),
+                medium("test.ringing_rich", true, false),
+                MessageContent::sticker("cat", "猫猫歪头"),
+            )
+            .is_ok(),
+            "不是只能出声的媒介不该被内容规则挡住"
+        );
+
+        // `Message` 是 Core 自己 typed 的那个：会响=false、只能出声=false，且可以带图。
+        assert!(!SpeakMedium::Message.rings_peer());
+        assert!(!SpeakMedium::Message.is_speech_only());
+        assert!(
+            build(
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Message,
+                MessageContent::sticker("cat", "猫猫歪头"),
+            )
+            .is_ok()
+        );
+
+        // 声明本身要过形状校验：名字非空、有界、小写点分、不含 NUL。
+        for bad in ["", "  ", "QQ.Call", "qq call", "qq\0call", &"x".repeat(200)] {
+            assert!(
+                HostMedium::new(bad, true, true).is_err(),
+                "{bad:?} 不该是合法的媒介名"
+            );
+        }
+    }
+
     #[test]
     fn the_speak_target_and_medium_survive_a_round_trip() {
         let person = PersonId::new();
@@ -1327,10 +1540,10 @@ mod tests {
             person,
             MessageContent::text("喂，是我"),
             ProactiveMotive::CheckIn,
-            SpeakMedium::Call,
+            call_medium(),
         )
         .expect("valid action");
-        assert_eq!(action.medium, SpeakMedium::Call);
+        assert_eq!(action.medium, call_medium());
         assert_eq!(action.target, SpeakTarget::Person(person));
         assert_eq!(action.person_id(), Some(person));
         assert_eq!(action.conversation_id(), None);
@@ -1340,7 +1553,7 @@ mod tests {
         let decoded: ProposedAction = serde_json::from_str(&encoded).expect("deserialize action");
         match decoded {
             ProposedAction::Speak(decoded) => {
-                assert_eq!(decoded.medium, SpeakMedium::Call, "媒介在动作往返里丢了");
+                assert_eq!(decoded.medium, call_medium(), "媒介在动作往返里丢了");
                 assert_eq!(decoded.target, SpeakTarget::Person(person), "目标丢了");
                 assert_eq!(decoded, action);
             }
@@ -1349,10 +1562,19 @@ mod tests {
 
         // 没有 medium 的动作载荷**读不出来**：动作不落盘，两端同仓同发，
         // 少一个字段就是坏载荷，不该按一个猜出来的媒介继续走。
-        let missing_medium = encoded.replace(",\"medium\":\"call\"", "");
-        assert_ne!(missing_medium, encoded, "缺字段载荷构造失败，判据失效");
+        //
+        // 用 serde 摘字段而不是字符串替换：媒介现在是一个对象（`{"host_declared":…}`），
+        // 按文本改会在形状变化后**静默失效**——原来的写法正是这样，靠下面的"判据失效"
+        // 守卫才被发现（这是那条守卫该做的事）。
+        let mut missing_medium: serde_json::Value =
+            serde_json::from_str(&encoded).expect("encoded action is valid json");
+        let removed = missing_medium["payload"]
+            .as_object_mut()
+            .expect("speak payload is an object")
+            .remove("medium");
+        assert!(removed.is_some(), "缺字段载荷构造失败，判据失效");
         assert!(
-            serde_json::from_str::<ProposedAction>(&missing_medium).is_err(),
+            serde_json::from_value::<ProposedAction>(missing_medium).is_err(),
             "缺 medium 的动作载荷必须读不出来"
         );
     }
@@ -1361,7 +1583,7 @@ mod tests {
     fn proposed_action_serializes_with_stable_variant_names() {
         let action = ProposedAction::speak(
             SpeakTarget::Person(PersonId::new()),
-            SpeakMedium::Call,
+            call_medium(),
             MessageContent::text("hello"),
             false,
             Some(ProactiveMotive::Curiosity),

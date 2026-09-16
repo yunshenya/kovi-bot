@@ -205,7 +205,7 @@ impl CognitiveIntent {
                 motive,
             } => speak_action(
                 *target,
-                *medium,
+                medium.clone(),
                 content.clone(),
                 *is_turn_output,
                 *reply_to,
@@ -237,7 +237,7 @@ impl CognitiveIntent {
                 motive,
             } => speak_action(
                 *target,
-                *medium,
+                medium.clone(),
                 content.clone(),
                 *is_turn_output,
                 *reply_to,
@@ -319,6 +319,15 @@ mod tests {
     use super::*;
     use crate::{PersonId, ProactiveMotive};
 
+    use crate::HostMedium;
+
+    /// 测试用的宿主声明媒介：**会响、只能出声**（就是通话那类）。
+    ///
+    /// 走声明而不是 Core 变体是有意的——它同时验证了"Core 只按属性判，不按名字判"。
+    fn call_medium() -> SpeakMedium {
+        SpeakMedium::HostDeclared(HostMedium::new("test.call", true, true).expect("valid medium"))
+    }
+
     #[test]
     fn intent_conversion_keeps_platform_neutral_targets() {
         let conversation = ConversationId::new();
@@ -342,7 +351,7 @@ mod tests {
             person,
             MessageContent::text("look"),
             ProactiveMotive::Share,
-            SpeakMedium::Call,
+            call_medium(),
         );
         let ProposedAction::Speak(action) = intent.propose_action().expect("valid intent") else {
             panic!("intent should become a speak action");
@@ -350,7 +359,7 @@ mod tests {
         assert_eq!(action.target, SpeakTarget::Person(person));
         assert!(!action.is_turn_output);
         assert_eq!(action.motive, Some(ProactiveMotive::Share));
-        assert_eq!(action.medium, SpeakMedium::Call);
+        assert_eq!(action.medium, call_medium());
     }
 
     #[test]
@@ -400,7 +409,7 @@ mod tests {
                 person_id,
                 MessageContent::text("checking in"),
                 ProactiveMotive::FollowUp,
-                SpeakMedium::Call,
+                call_medium(),
             ),
         ];
 

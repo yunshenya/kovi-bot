@@ -9,6 +9,7 @@ mod executive_store;
 pub(crate) mod gag_store;
 mod goal_store;
 mod group_cooling_store;
+pub(crate) mod host_mediums;
 pub(crate) mod host_perception; // 宿主自己声明的知觉种类（台账 §1.3）
 mod identity_store;
 pub(crate) mod intrinsic_runtime;

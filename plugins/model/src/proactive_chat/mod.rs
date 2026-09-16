@@ -459,7 +459,7 @@ impl ProactiveChatManager {
             );
             return SpeakMedium::Message;
         }
-        SpeakMedium::Call
+        crate::yunxi::host_mediums::qq_call_medium()
     }
 
     async fn generate_private_reach_out(

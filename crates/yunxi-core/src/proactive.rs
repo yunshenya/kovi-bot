@@ -586,20 +586,24 @@ pub enum ProactiveValidationError {
     TooManyCandidates { length: usize, maximum: usize },
     #[error("proactive candidate for {person_id} is duplicated")]
     DuplicateCandidate { person_id: PersonId },
-    #[error("a reach-out call can only carry speech, not attachments, stickers or singing")]
+    #[error("a speech-only medium cannot carry attachments, stickers or singing")]
     CallRequiresSpeech,
 }
 
-/// 电话只能承载"说得出来"的内容。
+/// 只能承载说话的媒介不许带"说不出来"的内容。
 ///
 /// 抽成共享函数是因为它有两道门要守：`SpeakAction::validate`（Core 自己构造时）
-/// 和 `SpeakAction::validate`（动作反序列化时——宿主收到的就是动作）。各写一份的话，
-/// 从动作那头进来的非语音内容会绕过检查，"打电话顺便发表情"就变成一通沉默的电话。
+/// 和动作反序列化（宿主收到的就是动作）。各写一份的话，从动作那头进来的非语音内容
+/// 会绕过检查，"打电话顺便发表情"就变成一通沉默的电话。
+///
+/// 判据按**媒介声明的属性**（`is_speech_only`）而不是按某个具体媒介：Core 不认识
+/// "电话"，它只认识"这个媒介只能承载说话"这条属性（台账 §1.2）。所以宿主新增一个
+/// 只能出声的媒介时，这条规则自动覆盖它，不必改 Core。
 pub fn validate_speak_medium(
-    medium: crate::SpeakMedium,
+    medium: &crate::SpeakMedium,
     message: &MessageContent,
 ) -> Result<(), ProactiveValidationError> {
-    if medium == crate::SpeakMedium::Call
+    if medium.is_speech_only()
         && (!message.attachments().is_empty()
             || message.sticker_label().is_some()
             || message.is_sing())
