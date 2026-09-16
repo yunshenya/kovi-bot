@@ -612,6 +612,29 @@ fn validate_candidate_with_override(
         config::validate_main_candidate_with_override(source, override_path)
     }
     .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+
+    // 未知键在这里**直接拒收**，而不是像启动时那样只告警。
+    //
+    // 理由：`ModelConfig` 没有 `deny_unknown_fields`，未知键会被 serde 静默忽略，
+    // 于是"保存成功、界面上也查得到、运行时却毫无变化"——这是最难排查的一类问题。
+    // 启动时不能拒绝（老配置可能留着已废弃的键，拒绝启动会让升级变得危险），但
+    // **写盘这一刻**是唯一能拦住它的地方：管理员就在界面前，可以立刻改对。
+    // 位置选在这个函数而不是三个调用点，是因为整文件保存、按字段 patch 与恢复备份
+    // 都从这里过，改一处三条路一起受保护。
+    let unknown = config::unknown_keys_in_source(source);
+    if !unknown.is_empty() {
+        let listed = unknown
+            .iter()
+            .map(|key| format!("`{key}`"))
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(ApiError::bad_request(format!(
+            "{} 里有不被识别的配置键：{listed}。它们会被静默忽略（运行时毫无变化），\
+             所以没有保存。请检查拼写、或确认这些键是否写在了正确的段落里。",
+            file.name
+        )));
+    }
+
     Ok(Some(validated))
 }
 
@@ -1217,9 +1240,12 @@ mod tests {
             .expect("应写临时覆盖");
 
         let file = managed_file("bot.conf.toml").expect("主配置应在白名单里");
+        // 用 `[proactive]` 段：`push_probability_percent` 属于它。原先这里写的是
+        // `[model]`，那个键会被静默忽略却仍通过校验——现在未知键会被拒收，正好
+        // 说明这条检查接上了（见下面的 `unknown_keys_are_rejected_before_writing`）。
         let validated = validate_candidate_with_override(
             file,
-            "[model]\npush_probability_percent = 35\n",
+            "[proactive]\npush_probability_percent = 35\n",
             &override_path,
         )
         .expect("候选主配置应通过校验")
@@ -1242,6 +1268,57 @@ mod tests {
         );
 
         std::fs::remove_file(&override_path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    /// 未知键必须在**写盘之前**被拒收，而不是保存成功后静默忽略。
+    ///
+    /// 这是审计"配了却不生效"得到的结论：`ModelConfig` 没有 `deny_unknown_fields`，
+    /// 拼错或写错段落的键会被 serde 丢掉——界面上保存成功、值也查得到，运行时却
+    /// 毫无变化。启动时只能告警（老配置可能留着废弃键），写盘这一刻才能真正拦住。
+    #[test]
+    fn unknown_keys_are_rejected_before_writing() {
+        let dir = std::env::temp_dir().join(format!("kovi-admin-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("应建临时目录");
+        let override_path = dir.join("bot.conf.override.toml");
+        let file = managed_file("bot.conf.toml").expect("主配置应在白名单里");
+
+        // 写错段落 + 拼错名字：两条都必须被点名拒收。
+        let error = validate_candidate_with_override(
+            file,
+            "[model]\npush_probability_percent = 35\n[proactive]\ntypo_field = 1\n",
+            &override_path,
+        )
+        .expect_err("未知键必须在写盘前被拒收");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("model.push_probability_percent"),
+            "要指出具体是哪个键写错了段落：{message}"
+        );
+        assert!(message.contains("proactive.typo_field"), "拼错的键也要点名");
+
+        // 合法配置仍然照常通过（没有把正常保存一起挡掉）。
+        assert!(
+            validate_candidate_with_override(
+                file,
+                "[proactive]\npush_probability_percent = 35\n",
+                &override_path,
+            )
+            .is_ok(),
+            "合法配置不该被这条检查误伤"
+        );
+
+        // 已废弃但结构里仍保留的键不算未知：老配置不该因此无法保存。
+        assert!(
+            validate_candidate_with_override(
+                file,
+                "[proactive]\nautonomous_conversation_group_max_turns = 1\n",
+                &override_path,
+            )
+            .is_ok(),
+            "结构里仍保留的废弃键不该被拒收"
+        );
+
         std::fs::remove_dir(&dir).ok();
     }
 

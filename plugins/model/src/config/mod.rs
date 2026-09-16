@@ -433,18 +433,10 @@ impl ModelConfig {
 /// 抽成不打印的纯函数是为了让它可测——"告警本身是否正确"与"告警有没有打出来"
 /// 是两件事，前者才是这条审计要保住的性质。
 fn unknown_config_keys(main_path: &Path, override_path: &Path) -> Vec<(PathBuf, String)> {
-    let schema = match toml_edit::ser::to_document(&ModelConfig::default()) {
-        Ok(document) => document,
-        Err(error) => {
-            // 连 schema 都生成不了说明默认配置自身不可序列化，那是个更严重的问题，
-            // 但不该在加载路径上把启动带崩。
-            eprintln!("[WARN] 无法生成配置键 schema，跳过未知键检查: {error}");
-            return Vec::new();
-        }
-    };
-    let mut known = HashSet::new();
-    collect_config_key_paths(schema.as_table(), "", &mut known);
-
+    let known = known_config_key_paths();
+    if known.is_empty() {
+        return Vec::new();
+    }
     let mut unknown = Vec::new();
     for path in [main_path, override_path] {
         if !path.exists() {
@@ -453,17 +445,53 @@ fn unknown_config_keys(main_path: &Path, override_path: &Path) -> Vec<(PathBuf, 
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
-        let Ok(document) = content.parse::<toml_edit::DocumentMut>() else {
-            // 语法错误由后面的反序列化负责报，这里不重复。
-            continue;
-        };
-        let mut present = HashSet::new();
-        collect_config_key_paths(document.as_table(), "", &mut present);
-        let mut keys = present.difference(&known).cloned().collect::<Vec<_>>();
-        keys.sort();
-        unknown.extend(keys.into_iter().map(|key| (path.to_path_buf(), key)));
+        unknown.extend(
+            unknown_keys_in_source(&content)
+                .into_iter()
+                .map(|key| (path.to_path_buf(), key)),
+        );
     }
     unknown
+}
+
+/// 原文里 `ModelConfig` 不认识的键路径（已排序）。
+///
+/// 与文件路径版分开，是因为管理后台拿到的是**编辑器里的文本**、还没有落盘：
+/// 它需要在写盘之前就能判断这次改动会不会引入一个会被静默忽略的键。
+pub fn unknown_keys_in_source(source: &str) -> Vec<String> {
+    let known = known_config_key_paths();
+    if known.is_empty() {
+        return Vec::new();
+    }
+    // 语法错误由调用方的反序列化负责报，这里不重复。
+    let Ok(document) = source.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let mut present = HashSet::new();
+    collect_config_key_paths(document.as_table(), "", &mut present);
+    let mut keys = present.difference(known).cloned().collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+/// `ModelConfig` 的合法键路径集合，惰性算一次。
+///
+/// schema 来自"默认配置序列化后的形状"——`ModelConfig` 全字段都有默认值，所以
+/// 不需要另一份手写的键表（手写的必然漂移，那正是这条检查要修的病）。
+fn known_config_key_paths() -> &'static HashSet<String> {
+    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let schema = match toml_edit::ser::to_document(&ModelConfig::default()) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("[WARN] 无法生成配置键 schema，跳过未知键检查: {error}");
+                return HashSet::new();
+            }
+        };
+        let mut known = HashSet::new();
+        collect_config_key_paths(schema.as_table(), "", &mut known);
+        known
+    });
+    &KNOWN
 }
 
 #[cfg(test)]
