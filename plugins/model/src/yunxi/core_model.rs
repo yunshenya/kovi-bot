@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 use yunxi_core::{
     ActionCapability, ActionScope, AttachmentKind, AttentionDisposition, CognitiveIntent,
@@ -53,6 +54,21 @@ use yunxi_core::{
 const FALLBACK_ROUTE_CAPACITY: usize = 256;
 const HOST_MESSAGE_CONTEXT_CAPACITY: usize = 512;
 const HOST_TOOL_TURN_CAPACITY: usize = 512;
+
+/// 一张工具票能活多久（台账 §17）。
+///
+/// 票是宿主在**计划时**自己投机领的（`register_batch_with_policy`），正常路径上下一次
+/// 调度就会 `claim` 掉它。但回合被拒绝、被并发顶掉、被取消，或者将来某条提前返回忘了
+/// 通知，票就会留下——以前它只能靠容量淘汰，而容量淘汰按**年龄**扔，正好可能扔掉一张
+/// 还在慢回合里活着的票。
+///
+/// 所以给它一个租期。**5 分钟这个数是算出来的**：Core 把一轮的整个动作阶段限在 65 秒
+/// （`DEFAULT_PLAN_ACTION_DISPATCH_TIMEOUT`），所以租期一定覆盖真实回合（计划到调度是
+/// 秒级），又远短于"永远"。过期即作废
+/// ——与表达侧那条 `PREPARED_OUTGOING_LEASE`（5 分钟）、Mind 围栏的
+/// `OUTGOING_FENCE_TTL_MINUTES` 同一个思路，只是这里**直接丢**而不是转成"未知"：票没被
+/// 认领就意味着那个工具根本没跑，没有需要保留的观察窗口。
+const HOST_TOOL_TURN_LEASE: Duration = Duration::from_secs(5 * 60);
 const CORE_TOOL_CALL_START: &str = "[[TOOL_CALL]]";
 const CORE_TOOL_CALL_END: &str = "[[/TOOL_CALL]]";
 // Keep a single model completion bounded while allowing independent tool
@@ -3579,6 +3595,8 @@ struct HostToolTurnCapability {
     ticket: ReplyTicket,
     source_message_id: Option<i32>,
     allowance: tool_access::ToolAllowance,
+    /// 领到这张票的时刻。票有租期：见 `HOST_TOOL_TURN_LEASE`。
+    registered_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3608,6 +3626,52 @@ struct HostToolTurnState {
     entries: HashMap<String, HostToolTurnCapability>,
     insertion_order: VecDeque<String>,
     capacity: usize,
+    lease: Duration,
+}
+
+impl HostToolTurnState {
+    /// 丢掉过了租期的票。它在每一条入口（注册 / 认领）上跑，所以"没人通知"的票不会
+    /// 永远占着容量，也不会在很久以后被一次迟到的调度认领走。
+    fn prune_expired(&mut self, now: Instant) {
+        if self.lease.is_zero() {
+            let keys: Vec<String> = self.entries.keys().cloned().collect();
+            for key in keys {
+                self.remove(&key);
+            }
+            return;
+        }
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, capability)| now.duration_since(capability.registered_at) >= self.lease)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.remove(&key);
+        }
+    }
+
+    fn remove(&mut self, idempotency_key: &str) {
+        self.entries.remove(idempotency_key);
+        self.insertion_order
+            .retain(|candidate| candidate != idempotency_key);
+    }
+
+    /// 已经登记的那张票是不是**与这次注册完全相同**（同一个信封 + 同一张票）。
+    ///
+    /// 相同意味着这是**幂等重放**——同一个事件被重新处理（collision 恢复会把未提交的
+    /// 尾部按原序恢复再跑一遍），而不是有人要抢占。只有这种情况允许重复注册，而且**不
+    /// 改动原票**（它的租期也不延长）：原票必须留给已经物化的那个动作去认领。
+    fn holds_identical(
+        &self,
+        idempotency_key: &str,
+        envelope_fingerprint: [u8; 32],
+        ticket: ReplyTicket,
+    ) -> bool {
+        self.entries.get(idempotency_key).is_some_and(|existing| {
+            existing.envelope_fingerprint == envelope_fingerprint && existing.ticket == ticket
+        })
+    }
 }
 
 /// One-shot bridge from a Core-planned tool action back to the exact Host
@@ -3618,12 +3682,13 @@ pub(crate) struct HostToolTurnRegistry {
 }
 
 impl HostToolTurnRegistry {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, lease: Duration) -> Self {
         Self {
             state: Mutex::new(HostToolTurnState {
                 entries: HashMap::with_capacity(capacity),
                 insertion_order: VecDeque::with_capacity(capacity),
                 capacity,
+                lease,
             }),
         }
     }
@@ -3678,11 +3743,14 @@ impl HostToolTurnRegistry {
     ) -> bool {
         let envelope_fingerprint = tool_turn_envelope_fingerprint(scope, tool_name, input);
         let mut state = self.state.lock().await;
+        state.prune_expired(Instant::now());
         if state.capacity == 0 {
             return false;
         }
         if state.entries.contains_key(idempotency_key) {
-            return false;
+            // 同一张票的重复注册是幂等重放（见 `holds_identical`），不算新占用；
+            // 票不同或信封不同则是抢占，拒绝。
+            return state.holds_identical(idempotency_key, envelope_fingerprint, ticket);
         }
         while state.entries.len() >= state.capacity {
             let Some(oldest) = state.insertion_order.pop_front() else {
@@ -3697,6 +3765,7 @@ impl HostToolTurnRegistry {
                 ticket,
                 source_message_id: policy.source_message_id,
                 allowance: policy.allowance,
+                registered_at: Instant::now(),
             },
         );
         state.insertion_order.push_back(idempotency_key.to_owned());
@@ -3714,22 +3783,53 @@ impl HostToolTurnRegistry {
             return false;
         }
         let mut state = self.state.lock().await;
-        if state.capacity == 0
-            || registrations.len() > state.capacity.saturating_sub(state.entries.len())
-        {
+        // 先清过期的：一批被遗忘的票不该把后面每一批注册都顶掉（这正是租期要修的事）。
+        state.prune_expired(Instant::now());
+        if state.capacity == 0 {
             return false;
         }
+        // 同一批里出现两个相同 key 是坏计划。
         for (index, registration) in registrations.iter().enumerate() {
-            if state.entries.contains_key(registration.idempotency_key)
-                || registrations[..index]
-                    .iter()
-                    .any(|previous| previous.idempotency_key == registration.idempotency_key)
+            if registrations[..index]
+                .iter()
+                .any(|previous| previous.idempotency_key == registration.idempotency_key)
             {
                 return false;
             }
         }
-
+        // 已经存在的 key：只有"同一张票、同一个信封"才算幂等重放（同一个事件被重新
+        // 处理，见 `holds_identical`）；票不同就是抢占，拒绝整批。
+        let mut repeats: Vec<&str> = Vec::new();
         for registration in registrations {
+            if !state.entries.contains_key(registration.idempotency_key) {
+                continue;
+            }
+            let envelope_fingerprint = tool_turn_envelope_fingerprint(
+                registration.scope,
+                registration.tool_name,
+                registration.input,
+            );
+            if !state.holds_identical(
+                registration.idempotency_key,
+                envelope_fingerprint,
+                registration.ticket,
+            ) {
+                return false;
+            }
+            repeats.push(registration.idempotency_key);
+        }
+        // 重放的那几张不占新容量。
+        if registrations.len().saturating_sub(repeats.len())
+            > state.capacity.saturating_sub(state.entries.len())
+        {
+            return false;
+        }
+
+        let registered_at = Instant::now();
+        for registration in registrations {
+            if repeats.contains(&registration.idempotency_key) {
+                continue;
+            }
             let envelope_fingerprint = tool_turn_envelope_fingerprint(
                 registration.scope,
                 registration.tool_name,
@@ -3742,6 +3842,7 @@ impl HostToolTurnRegistry {
                     ticket: registration.ticket,
                     source_message_id: registration.policy.source_message_id,
                     allowance: registration.policy.allowance,
+                    registered_at,
                 },
             );
             state
@@ -3774,6 +3875,8 @@ impl HostToolTurnRegistry {
         input: &str,
     ) -> Option<HostToolTurnClaim> {
         let mut state = self.state.lock().await;
+        // 过期的票在这里就已经不在了：一次迟到的调度不该还能认领它（fail-closed）。
+        state.prune_expired(Instant::now());
         let expected_fingerprint = tool_turn_envelope_fingerprint(scope, tool_name, input);
         let capability = state.entries.get(idempotency_key)?;
         if capability.envelope_fingerprint != expected_fingerprint {
@@ -3792,10 +3895,16 @@ impl HostToolTurnRegistry {
 
     pub(crate) async fn revoke(&self, idempotency_key: &str) {
         let mut state = self.state.lock().await;
-        state.entries.remove(idempotency_key);
-        state
-            .insertion_order
-            .retain(|candidate| candidate != idempotency_key);
+        state.remove(idempotency_key);
+    }
+
+    /// 测试专用：把所有票的领取时刻往前推，用来验租期，不必真的睡过去。
+    #[cfg(test)]
+    async fn age_entries(&self, age: Duration) {
+        let mut state = self.state.lock().await;
+        for capability in state.entries.values_mut() {
+            capability.registered_at -= age;
+        }
     }
 
     #[cfg(test)]
@@ -3915,7 +4024,10 @@ impl KoviModelBackend {
             host_message_contexts: Arc::new(Mutex::new(HostMessageContextCache::new(
                 HOST_MESSAGE_CONTEXT_CAPACITY,
             ))),
-            tool_turns: Arc::new(HostToolTurnRegistry::new(HOST_TOOL_TURN_CAPACITY)),
+            tool_turns: Arc::new(HostToolTurnRegistry::new(
+                HOST_TOOL_TURN_CAPACITY,
+                HOST_TOOL_TURN_LEASE,
+            )),
             intrinsic_cache: Arc::new(Mutex::new(BoundedCache::new(HOST_MESSAGE_CONTEXT_CAPACITY))),
         })
     }
@@ -8053,6 +8165,7 @@ fn visible_reply_state_updates(event: &WorldEventKind) -> Vec<StateUpdateProposa
 
 #[cfg(test)]
 mod tests {
+    use super::tool_access;
     use super::{
         BoundedCache, BoundedRouteCache, CALL_TOOL_NAME, CORE_ADDRESSED_GAP_MAX_WAIT_MS,
         CORE_AMBIENT_TURN_INSTRUCTION, CORE_AUTONOMOUS_INTENT_PROTOCOL,
@@ -8063,14 +8176,14 @@ mod tests {
         CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION, CORE_PLAIN_TURN_INSTRUCTION,
         CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION, CORE_SING_MARKER, CORE_STICKER_MARKER,
         CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER, CoreDeliveryMarkers, CoreDirectRepair,
-        HostMessageContext, HostMessageContextCache, HostModelRoute, HostModelRoutingContext,
-        HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
-        INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION, INTRINSIC_GENERATION_SUFFIX,
-        INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_DELIVERABLE_BUBBLES_PER_TURN,
-        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
-        PersistentRouteLookup, QqConversation, RequiredCreation, RouteContext,
-        SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME,
-        VisibleReplyTarget, addressed_gap_wait_ms, affect_tone_guidance,
+        HOST_TOOL_TURN_LEASE, HostMessageContext, HostMessageContextCache, HostModelRoute,
+        HostModelRoutingContext, HostToolTurnRegistration, HostToolTurnRegistrationPolicy,
+        HostToolTurnRegistry, INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION,
+        INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
+        MAX_DELIVERABLE_BUBBLES_PER_TURN, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
+        MindCandidates, PersistentRouteLookup, QqConversation, ReplyTicket, RequiredCreation,
+        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
+        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, addressed_gap_wait_ms, affect_tone_guidance,
         ambient_group_interjection_veto, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
         autonomous_generation_failure_plan, baseline_disposition, batch_fence_action_key,
@@ -8120,6 +8233,7 @@ mod tests {
     use crate::vision::ImageAttachment;
     use chrono::Utc;
     use serde_json::json;
+    use std::time::Duration;
     use yunxi_core::{
         ActionCapability, ActionDescriptor, ActionScope, AffectState, AgendaItemId, AgendaItemKind,
         AgendaItemSnapshot, Attachment, AttachmentKind, AttentionSystem, BeliefId, BeliefSnapshot,
@@ -12569,7 +12683,7 @@ mod tests {
             let projection = MindDecisionProjection::for_input(&input, DecisionDisposition::Reply);
             let ticket = interrupt(ReplyScope::Private(9_370_110)).await;
             assert!(mark_active(ticket).await);
-            let registry = HostToolTurnRegistry::new(8);
+            let registry = HostToolTurnRegistry::new(8, HOST_TOOL_TURN_LEASE);
             let plan = register_core_tool_intents(
                 &registry,
                 &input,
@@ -12614,7 +12728,7 @@ mod tests {
             assert!(mark_active(second_ticket).await);
             crate::model::finish(second_ticket).await;
 
-            let rollback_registry = HostToolTurnRegistry::new(8);
+            let rollback_registry = HostToolTurnRegistry::new(8, HOST_TOOL_TURN_LEASE);
             let rollback = register_core_tool_intents(
                 &rollback_registry,
                 &input,
@@ -12649,7 +12763,7 @@ mod tests {
             let projection = MindDecisionProjection::for_input(&input, DecisionDisposition::Reply);
             let ticket = interrupt(ReplyScope::Private(9_370_111)).await;
             assert!(mark_active(ticket).await);
-            let registry = HostToolTurnRegistry::new(1);
+            let registry = HostToolTurnRegistry::new(1, HOST_TOOL_TURN_LEASE);
             let existing_key = event_action_idempotency_key(EventId::new(), 0);
             assert!(
                 registry
@@ -12794,7 +12908,7 @@ mod tests {
     fn tool_turn_capabilities_are_exact_one_shot_and_bounded() {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
-            let registry = HostToolTurnRegistry::new(2);
+            let registry = HostToolTurnRegistry::new(2, HOST_TOOL_TURN_LEASE);
             let scope = ActionScope::Conversation(ConversationId::new());
             let first = interrupt(ReplyScope::Private(9_371_001)).await;
             let second = interrupt(ReplyScope::Private(9_371_002)).await;
@@ -12848,11 +12962,95 @@ mod tests {
         });
     }
 
+    /// 票有租期：**没人通知也只晚释放，不泄漏**（台账 §17）。
+    ///
+    /// 票是宿主在计划时自己投机领的，正常路径下一次调度就认领掉。回合被拒绝/顶掉/取消
+    /// 时会留下它——以前只有容量淘汰兜底，而容量淘汰按年龄扔，可能扔掉活票；批注册更是
+    /// 因为"容量不足"直接拒绝整批（那才是真正的伤害：一批被遗忘的票会把后面每一批注册
+    /// 都顶掉）。租期把这件事变成自愈：过期的票在注册/认领入口上就被清掉。
+    #[test]
+    fn a_forgotten_tool_ticket_expires_instead_of_leaking() {
+        fn registration<'a>(
+            key: &'a str,
+            scope: ActionScope,
+            ticket: ReplyTicket,
+        ) -> HostToolTurnRegistration<'a> {
+            HostToolTurnRegistration {
+                idempotency_key: key,
+                scope,
+                tool_name: "time.now",
+                input: "{}",
+                ticket,
+                policy: HostToolTurnRegistrationPolicy {
+                    source_message_id: None,
+                    allowance: tool_access::ToolAllowance::Full,
+                },
+            }
+        }
+
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let lease = Duration::from_secs(60);
+            // 容量刚好放一批：被遗忘的那批不清掉，后面这批就注册不进来。
+            let registry = HostToolTurnRegistry::new(2, lease);
+            let scope = ActionScope::Conversation(ConversationId::new());
+
+            let forgotten_a = event_action_idempotency_key(EventId::new(), 0);
+            let forgotten_b = event_action_idempotency_key(EventId::new(), 0);
+            let first = interrupt(ReplyScope::Private(9_372_001)).await;
+            let second = interrupt(ReplyScope::Private(9_372_002)).await;
+            assert!(
+                registry
+                    .register_batch_with_policy(&[
+                        registration(&forgotten_a, scope, first),
+                        registration(&forgotten_b, scope, second),
+                    ])
+                    .await
+            );
+            // 这里**什么都不做**：模拟"某条放弃路径忘了通知宿主侧那一半"。
+
+            // 租期之内它们仍然占着容量（正常路径就该如此，不该误伤）。
+            let third = interrupt(ReplyScope::Private(9_372_003)).await;
+            let fourth = interrupt(ReplyScope::Private(9_372_004)).await;
+            assert!(
+                !registry
+                    .register_batch_with_policy(&[
+                        registration("late-a", scope, third),
+                        registration("late-b", scope, fourth),
+                    ])
+                    .await,
+                "没过期的票仍然占容量：租期不是用来提前放行的"
+            );
+
+            // 推过租期：票自己作废，容量回到可用，而且迟到的调度也认领不到它。
+            registry.age_entries(lease + Duration::from_secs(1)).await;
+            assert!(
+                registry
+                    .register_batch_with_policy(&[
+                        registration("late-a", scope, third),
+                        registration("late-b", scope, fourth),
+                    ])
+                    .await,
+                "过期的票不该再占容量"
+            );
+            assert_eq!(
+                registry.claim(&forgotten_a, scope, "time.now", "{}").await,
+                None,
+                "过期的票不可认领（fail-closed）"
+            );
+            assert_eq!(
+                registry.claim("late-a", scope, "time.now", "{}").await,
+                Some(third),
+                "新票照旧可认领"
+            );
+        });
+    }
+
     #[test]
     fn tool_turn_claim_preserves_source_message_id() {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
-            let registry = HostToolTurnRegistry::new(1);
+            let registry = HostToolTurnRegistry::new(1, HOST_TOOL_TURN_LEASE);
             let scope = ActionScope::Conversation(ConversationId::new());
             let ticket = interrupt(ReplyScope::Private(9_371_020)).await;
             let key = event_action_idempotency_key(EventId::new(), 0);
@@ -12882,7 +13080,7 @@ mod tests {
     fn tool_turn_claim_preserves_the_allowance_policy() {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
-            let registry = HostToolTurnRegistry::new(1);
+            let registry = HostToolTurnRegistry::new(1, HOST_TOOL_TURN_LEASE);
             let scope = ActionScope::Conversation(ConversationId::new());
             let ticket = interrupt(ReplyScope::Private(9_371_021)).await;
             let key = event_action_idempotency_key(EventId::new(), 0);
@@ -12948,7 +13146,7 @@ mod tests {
                     MindDecisionProjection::for_input(&input, DecisionDisposition::Reply);
                 let action_scope = ActionScope::Conversation(conversation_id);
                 let ticket = interrupt(ReplyScope::Private(9_371_030)).await;
-                let registry = HostToolTurnRegistry::new(1);
+                let registry = HostToolTurnRegistry::new(1, HOST_TOOL_TURN_LEASE);
 
                 register_core_tool_intents(
                     &registry,
@@ -13019,7 +13217,7 @@ mod tests {
     fn duplicate_tool_key_cannot_replace_a_ticket_and_newer_ingress_stales_it() {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
-            let registry = HostToolTurnRegistry::new(2);
+            let registry = HostToolTurnRegistry::new(2, HOST_TOOL_TURN_LEASE);
             let action_scope = ActionScope::Conversation(ConversationId::new());
             let reply_scope = ReplyScope::Private(9_371_010);
             let original = interrupt(reply_scope).await;
@@ -13043,6 +13241,87 @@ mod tests {
                 .expect("the original capability remains claimable");
             assert_eq!(claimed, original);
             assert!(!mark_active(claimed).await);
+            crate::model::finish(newer).await;
+        });
+    }
+
+    /// 同一个事件被**重新处理**时，同一批票要能再注册一次（台账 §17）。
+    ///
+    /// 这条路径真实存在：collision 投影被容量拒绝、或 runtime 关闭时，未提交的尾部会按
+    /// 原序恢复并重跑。以前 Core 会在放弃时立刻通知宿主撤销票，所以重放总能重新注册；
+    /// 通知删掉之后，票靠租期自愈——**但租期之内的重放会被自己那张旧票挡住整批注册**。
+    /// 所以"同一张票 + 同一个信封"必须被当成幂等重放接受（且不改动原票）。
+    #[test]
+    fn replaying_the_same_tool_batch_is_idempotent_while_its_ticket_still_lingers() {
+        fn registration<'a>(
+            key: &'a str,
+            scope: ActionScope,
+            ticket: ReplyTicket,
+        ) -> HostToolTurnRegistration<'a> {
+            HostToolTurnRegistration {
+                idempotency_key: key,
+                scope,
+                tool_name: "time.now",
+                input: "{}",
+                ticket,
+                policy: HostToolTurnRegistrationPolicy {
+                    source_message_id: None,
+                    allowance: tool_access::ToolAllowance::Full,
+                },
+            }
+        }
+
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            // 容量刚好放一批：重放若要占新容量就会被顶掉，所以这条测试同时钉住了
+            // "重放不占新容量"。
+            let registry = HostToolTurnRegistry::new(2, HOST_TOOL_TURN_LEASE);
+            let scope = ActionScope::Conversation(ConversationId::new());
+            let reply_scope = ReplyScope::Private(9_373_001);
+            let first = interrupt(reply_scope).await;
+            // 同一张票：重放拿到的是同一个 ingress 票据。
+            let key_a = event_action_idempotency_key(EventId::new(), 0);
+            let key_b = event_action_idempotency_key(EventId::new(), 0);
+
+            assert!(
+                registry
+                    .register_batch_with_policy(&[
+                        registration(&key_a, scope, first),
+                        registration(&key_b, scope, first),
+                    ])
+                    .await
+            );
+            // 尾部恢复后重跑：同样的 key、同样的票、同样的信封 → 幂等接受。
+            assert!(
+                registry
+                    .register_batch_with_policy(&[
+                        registration(&key_a, scope, first),
+                        registration(&key_b, scope, first),
+                    ])
+                    .await,
+                "同一张票的重放必须被当成幂等，而不是被自己挡住"
+            );
+            // 而且原票还在、还能被认领一次。
+            assert_eq!(
+                registry.claim(&key_a, scope, "time.now", "{}").await,
+                Some(first)
+            );
+
+            // 票不同就不是重放，是抢占：拒绝整批（原票留给已物化的动作）。
+            let newer = interrupt(reply_scope).await;
+            assert!(
+                !registry
+                    .register_batch_with_policy(&[
+                        registration(&key_b, scope, newer),
+                        registration(&key_a, scope, newer),
+                    ])
+                    .await,
+                "更新的票不能顶掉原位那张"
+            );
+            assert_eq!(
+                registry.claim(&key_b, scope, "time.now", "{}").await,
+                Some(first)
+            );
             crate::model::finish(newer).await;
         });
     }
