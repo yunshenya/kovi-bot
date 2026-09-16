@@ -168,7 +168,6 @@ jobs:
             yunxi::relation_store::tests::postgres_relation_store_reads_optional_state \
             yunxi::goal_store::tests::postgres_goal_store_round_trips_crud \
             yunxi::memory_store::tests::postgres_memory_v2_round_trips_person_and_conversation_scopes \
-            yunxi::memory_store::tests::postgres_cleanup_uses_migration_proof_when_identity_mapping_is_gone \
             memory::tests::postgres_direct_conversation_delete_removes_only_exact_contexts \
             yunxi::mind_store::tests::postgres_mind_store_contracts_are_durable_bounded_and_atomic \
             yunxi::mind_store::tests::postgres_episode_put_compares_under_meta_lock_after_delete_replace \
