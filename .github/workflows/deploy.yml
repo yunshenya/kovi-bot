@@ -4,6 +4,12 @@ name: Deploy production
 # scp 到国内服务器是跨境传输，慢且不稳定。这里只保留手动 dispatch 作为兜底：本机不可用，
 # 或需要按仓库 Secrets 重新生成生产配置时使用。发布流程本身与本地通道共用同一套服务端
 # 原子切换与回滚逻辑。
+#
+# **仓库策略（2026-09-16）：禁止用 Actions 发布到生产。** 它会用 `bot.conf.example.toml`
+# 整份重生成生产 `bot.conf.toml`，其中包含 `[model.access_list]` 白名单；而仓库里
+# `KOVI_ALLOWED_FRIENDS` / `KOVI_ALLOWED_GROUPS` 没有配置，生成出来的白名单会收成
+# "只有主人、群为空"——现有好友与群会被当场挡在门外。发布一律走 `scripts/deploy-local.sh`。
+# 本文件保留仅作参考（配置生成逻辑仍可查阅）；下面的守卫会让任何 dispatch 立刻失败。
 on:
   workflow_dispatch:
 
@@ -58,6 +64,12 @@ jobs:
       MODEL_THINKING_MODE: ${{ secrets.MODEL_THINKING_MODE || vars.MODEL_THINKING_MODE || 'disabled' }}
 
     steps:
+      # 按仓库策略：**禁止用 Actions 发布到生产**（理由见文件头）。这条守卫让误点立刻
+      # 失败并说清原因——而不是悄悄跑完一次会把生产配置整份重写的发布。
+      - name: 禁止用 Actions 发布（仓库策略）
+        run: |
+          echo "::error::Actions 发布已按仓库策略禁用：它会整份重生成生产配置（含访问白名单），可能把现有好友与群挡在门外。请改用 scripts/deploy-local.sh。"
+          exit 1
       - name: Checkout verified revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

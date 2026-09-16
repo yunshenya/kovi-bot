@@ -10,7 +10,8 @@
 #   - .env / kovi.conf.toml / kovi.plugin.toml / bot.conf.toml 由服务端从上一版
 #     release 复制继承，本机不需要保存生产密钥；
 #   - KOVI_DEPLOY_REVISION 在服务端就地改写，readiness 文件因此仍能校验新版本。
-# 需要改配置时仍走 GitHub Actions（手动 dispatch）或直接改服务器上的 current。
+# 需要改配置时直接改服务器上的 current（**不要用 GitHub Actions**：那条路会按模板整份
+# 重生成配置并写入访问白名单，仓库里 KOVI_ALLOWED_FRIENDS/GROUPS 未配置时会收窄名单）。
 #
 # 首次使用：
 #   1) ssh-copy-id -p 22 ubuntu@<服务器>          # 装一次本机公钥，之后免密
@@ -513,7 +514,7 @@ if ! test -d "$release"; then
   fi
   test -n "$inherit_from" && test -d "$inherit_from" || {
     echo "没有可继承配置的历史 release。" >&2
-    echo "请先用 GitHub Actions 的 Deploy production（手动 dispatch）发布一次，或手工准备 .env 与 *.toml。" >&2
+    echo "请先手工在服务器上准备 .env 与 *.toml（Actions 发布已按仓库策略禁用）。" >&2
     exit 1
   }
   for name in .env kovi.conf.toml kovi.plugin.toml bot.conf.toml; do
@@ -544,7 +545,7 @@ if ! test -d "$release"; then
     rm -f -- "$example_keys" "$config_keys" "$staging/bot.conf.example.toml"
     if test -n "$missing_keys"; then
       echo "[deploy] 提示: 继承的配置缺少模板里的键（最多列 12 个）: $(echo "$missing_keys" | cut -d' ' -f1-12)" >&2
-      echo "[deploy] 这些键不会被本地发布带上去；需要时用 GitHub Actions 手动发布重新生成配置。" >&2
+      echo "[deploy] 这些键不会被本地发布带上去；需要时直接改服务器上的 current（Actions 发布已禁用）。" >&2
     fi
   fi
 

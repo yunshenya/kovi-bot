@@ -207,6 +207,10 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>
 
 ## GitHub Actions
 
+> **生产发布不走这里。** 按仓库策略（2026-09-16），`Deploy production` 工作流已禁用（dispatch
+> 会立刻失败）：它会用模板整份重生成生产配置并写入访问白名单，而 `KOVI_ALLOWED_FRIENDS` /
+> `KOVI_ALLOWED_GROUPS` 未配置时会收窄名单。发布一律走 `scripts/deploy-local.sh`。
+
 [`CI`](.github/workflows/ci.yml) 会在 PR 与 `main` 推送时执行格式、Clippy、PostgreSQL
 集成测试、release 构建、RustSec 审计、许可证/来源策略和密钥扫描。
 
