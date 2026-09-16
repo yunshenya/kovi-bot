@@ -22,11 +22,14 @@ Desktop、Mobile、Web、Server 产品 Host、协议层和 UI 均是未来方向
 >
 > **相关章节已就地核对/更新**：§24–§26、§41–§43（知觉侧的宿主声明通道）、§104、§137 及其
 > 子节；台账 §12 清单里的 §28、§32、§47–§52、§67、§69、§71、§79–§80、§94、§100、§133
-> 核对后仍然准确，未改。
+> 核对后仍然准确，未改。§137.1 的 Phase 表已在 2026-09-16 就地改成收口后的写法，读它不需要
+> 再做换算。
 >
 > 知觉侧已开**宿主声明通道**：`WorldEventKind::HostDeclared` 由宿主声明种类的名字与注意力档，
-> Core 不必认识每一种 kind（见 §26、§42）。现有 `EventType` 取值未改，台账 §7 的**第五步
-> （连线上取值一起改名）仍未做**；下线取值（`send_message` / `reach_out` / `use_tool`）**没有变**。
+> Core 不必认识每一种 kind（见 §26、§42）。台账 §7 的**第五步（连线上取值一起改名）已做**：
+> `DecisionActionKind` 的落盘取值改为 `speak` / `act`（旧拼写保留读别名，历史记录可读），
+> 生产库已完成归一化；**唯一没变的是投递账本的 `action_kind`**——它是持久化指纹的哈希输入，
+> 按 §5.1 冻结（仍是 `send_message` / `reach_out`）。
 
 ---
 
@@ -3681,14 +3684,12 @@ Effector / Adapter
 
 ---
 
-# 137.1 当前实现状态（2026-08-30）
+# 137.1 当前实现状态（2026-08-30，Phase 表 2026-09-16 按收口后形态就地改写）
 
-> **已收口（2026-09-16）**：下表记的是收口前的动作名，读时按收口后的形态换算——
-> `SendMessage` / `ReachOut` → 一个表达动作 `Speak`（目标 × 媒介是数据）；`UseTool` 仍是
-> 作为动作；**Goal / OpenLoop 的管理类 Action 已删除**（承诺改由 `StateUpdateProposal`
-> 承载，Core 在状态更新阶段写 store）；能力枚举是 `{ Speak, Act }`。第 3 / 5 / 6 行，以及
-> §137.3、§137.5 里的同名动作，都按此读。下线取值 `send_message` / `reach_out` /
-> `use_tool` 没有变。详见台账 §13。
+> 本表写的是**当前代码里的名字**，不需要换算：表达动作是 `Speak`（目标 × 媒介是数据，
+> 不是一个落点一个变体），作为动作是 `Act`，能力枚举是 `{ Speak, Act }`；承诺（未结之事 /
+> 目标 / 提醒）**不再有动作变体**，改由 `StateUpdateProposal` 在状态更新阶段写 store。
+> 详见台账 §13。
 
 本节记录仓库当前实现，不改变前文的长期目标。状态中的“部分完成”表示领域类型或
 基础设施已经存在，但部分专用行为仍由 Kovi/QQ Host 承担，不能据此视为迁移完成。
@@ -3706,10 +3707,10 @@ Effector / Adapter
 | 0 Core crate | 已完成 | `yunxi-core` 已独立成 crate，可离线测试；`ChannelAdapter` 与 `CoreHost` 提供不含 QQ 类型的 Host 组合根；CI 检查 Kovi、QQ、SQL 存储依赖边界。 |
 | 1 Identity | 已完成 | 已有 Core ID、PostgreSQL identity/conversation mapping、`ConversationMember` 懒 upsert、附件归一化和 identity unlink；Person import、direct route 与删除固定采用 `Person -> route -> Conversation` 锁序，删除按 canonical membership 枚举跨平台 direct conversation、保留 Group，并拒绝误删其他 Person 的 direct route；一致性 export/import 携带 Person Memory/Relation/Affect/OpenLoop/Goal，超限与跨 Person 冲突均 fail-closed。仍需真实跨平台 host 验收。 |
 | 2 Core Runtime | 已完成 | QQ ingress 会生成通用 `WorldEvent`，进入 bounded runtime、Attention 和 WorkingState。 |
-| 3 OpenLoop | 基础完成 | 已有平台无关领域模型、PostgreSQL store、去重、容量、atomic claim、lease recovery 和到期调度。Person 到期走 `ReachOut`，Conversation 到期走同会话非引用 `SendMessage`，Global 无安全路由时恢复为无 `due_at` 的 `Open`；真实 QQ 投递、跨重启和长时间运行仍需人工验收。 |
+| 3 OpenLoop | 基础完成 | 已有平台无关领域模型、PostgreSQL store、去重、容量、atomic claim、lease recovery 和到期调度。Person 到期生成目标为该 `Person` 的 `Speak`（主动接触：`is_turn_output = false`，必须带 `motive`），Conversation 到期生成同一 `ConversationId` 的非引用 `Speak`（`reply_to = None`，仍是本会话的产出所以 `is_turn_output = true`），Global 无安全路由时恢复为无 `due_at` 的 `Open`；真实 QQ 投递、跨重启和长时间运行仍需人工验收。 |
 | 4 Memory Bridge | 已完成 | `MemoryStore` port 已接入现有记忆系统，并提供规范化 Core 存储。 |
-| 5 Proactive | 当前范围完成 | Core 已有 motive/candidate/opportunity/`ReachOut`，旧主动聊天也会投影到 Core，canonical owner 路由已用于 owner 主动聊天；`ConversationLifecycle` 在 Core 内统一 idle/cooldown、Continue/Wait/End 和并发 claim 语义，不再使用群聊固定回合上限；真实调度、画像/冷却策略和投递仍由 Host/Adapter 驱动。 |
-| 6 Intent / Action | 当前范围完成 | 已接通 Planner、`SendMessage`、`ReachOut`、`UseTool`、Goal/OpenLoop 管理类 Action、ActionArbiter、DeliveryResolver 和 QQ ActionPort。普通 action 使用 event-local deterministic idempotency key；Tool 要求 actor 与唯一 QQ 路由，并由有界 one-shot Host capability 将 exact key + tool envelope 指纹绑定原 `ReplyTicket`，副作用 builtin/MCP 在 dispatch 前重验 ticket、actor route、membership/route、管理员、群授权和 context，缺失时 fail-closed。`SendMessage`/`ReachOut` 使用 PostgreSQL delivery ledger，以业务 key 和完整 envelope 指纹持久化 `Committed`/`Sent`/`Unknown`/`Failed`，跨重启阻止重放；不可确认的投递返回非成功终态 `DeliveryIndeterminate`，不会伪造成功事件。Person 数据删除在同一事务内清理可归属账本，snapshot 不携带 Host 投递证据；详细合同见并发规范。 |
+| 5 Proactive | 当前范围完成 | Core 已有 motive/candidate/opportunity，以及主动接触用的表达动作 `Speak`；旧主动聊天也会投影到 Core，canonical owner 路由已用于 owner 主动聊天；`ConversationLifecycle` 在 Core 内统一 idle/cooldown、Continue/Wait/End 和并发 claim 语义，不再使用群聊固定回合上限；真实调度、画像/冷却策略和投递仍由 Host/Adapter 驱动。 |
+| 6 Intent / Action | 当前范围完成 | 已接通 Planner、表达动作 `Speak`、作为动作 `Act`、ActionArbiter、DeliveryResolver 和 QQ ActionPort；能力枚举是 `{ Speak, Act }`，**承诺（未结之事 / 目标 / 提醒）没有动作变体**——它由 `StateUpdateProposal` 在状态更新阶段写 store，所以 `ActionClass` 只有 表达 / 作为 / 沉默 三类。普通 action 使用 event-local deterministic idempotency key；`Act` 要求 actor 与唯一 QQ 路由，并由有界 one-shot Host capability 将 exact key + tool envelope 指纹绑定原 `ReplyTicket`，副作用 builtin/MCP 在 dispatch 前重验 ticket、actor route、membership/route、管理员、群授权和 context，缺失时 fail-closed。`Speak` 使用 PostgreSQL delivery ledger，以业务 key 和完整 envelope 指纹持久化 `Committed`/`Sent`/`Unknown`/`Failed`，跨重启阻止重放（账本里的 `action_kind` 按 §5.1 冻结为旧拼写 `send_message` / `reach_out`，它是指纹的哈希输入）；不可确认的投递返回非成功终态 `ExpressionOutcome::DeliveryIndeterminate`，`Act` 侧对应 `ActOutcome::Indeterminate`，两者都不会伪造成功事件。Person 数据删除在同一事务内清理可归属账本，snapshot 不携带 Host 投递证据；详细合同见并发规范。 |
 | 7 Conversation | 当前范围完成 | 私聊安全纯文本/普通图片及群聊普通文本/普通图片默认由 Yunxi Core 接管。普通群聊先作为有界观察写入 WorkingState，不申请回复 admission，也不会打断正在生成的回复；明确 `@`、文本点名和本地限流抽中的未点名消息才进入 Planner。Planner 同时读取有界、平台无关的 `ConversationMember` 身份与角色投影；群聊近期上下文保留匿名成员 `speaker_id` 与 Core 自身成功回复，图片由 Host 安全物化后作为同一轮视觉输入交给主模型或独立视觉 Provider。Core 是支持事件的唯一可见回复 owner，入队失败时丢弃并释放 admission，不回退到 Host。`ConversationLifecycle` 统一私聊/群聊的语义续聊、环境活动取消、租约恢复和可序列化状态形态，不把一次思考拆成固定消息数。Core ingress admission 绑定 exact `MessageId`，同一次模型回复会读取与 exact frozen ticket/reservation 绑定、最多 4096 字符的非可信 Prepared preview，并以受限 `incoming_impact` sidecar 精化为 `Keep / Rewrite / Merge / Defer`；普通可见回复只要求模型输出自然正文，回复动作、气泡数量、顺序和会话状态由宿主决定；模型取消、协议异常、空计划或本地模型不可用时静默记录并等待后续唤醒，不发送固定保底文案。直接回复场景下，`Unrelated` 对 proactive 使用 `Defer`、对 reactive 使用 `Rewrite`；缺失或非法分类按 `Unknown` fail-closed，不增加第二次模型调用。runtime 拒绝 collision 会原序恢复未提交尾部，`RejectedState` 会释放 exact admission。命令、管理员控制面、引用回复、音视频/文件、表情协议及 coalescing/queue 保留在成熟 Kovi Host/Adapter。 |
 | 8 Affect | 部分完成 | Core state/port 和 PostgreSQL store 已有；结构信号和有界 `InteractionCues` 会缓慢更新 state。legacy `MessageUnderstanding` 的 mood/confidence/gratitude 已归一化并 best-effort 投射，Core 直聊也可复用同一次模型回复的受限 cue sidecar，不增加一次模型调用。Core 已提供确定性时间衰减，PostgreSQL 读取时按 `updated_at` 应用并忽略负时间差和 60 秒内抖动。legacy mood 只填充缺失行；global `BotPersonality`/mood 兼容策略留在 Host 不阻塞当前 DoD，剩余项是长期人工验收。 |
 | 9 Relation | 部分完成 | Relation 绑定 `PersonId`；**五个维度各有唯一写者**——`familiarity`/`comfort` 由回合的结构演化写（递减步幅、按会话类型），`tension`/`affinity`/`trust` 由相处证据的 delta 通道写（`relation_evidence_nudge` 把一条有符号证据同时折成短期冷暖与长期好感/信任，锚点与半衰期都在 Core）。语义 cues 只改情绪，不改关系：回合收尾回写的是回合开始时的快照，它一旦也写那三列就会覆盖掉回合期间到账的证据。`affinity` 驱动语气档与群聊未点名放行，`tension` 驱动语气档与静默门控。PostgreSQL 读取时应用确定性时间衰减（`relation_half_lives` 是唯一来源），每个写者的 UPDATE 都把别列的漂移一起落库；legacy profile 只填充缺失行且不再给新用户负好感。错误 Person 的已加载状态不会传播；读取失败（而非"没有行"）时本轮不回写。跨天、跨重启和跨平台人工验收仍待完成。 |
@@ -3759,16 +3760,21 @@ plan；这是 Host adapter，不是 Core 对旧模型模块的依赖。当前 Co
 - `Person` owner 生成 person-scoped `ProspectiveMemoryDue`，模型生成目标为 `Person` 的
   `Speak`（主动接触：`is_turn_output = false`，必须带 `motive`）；
 - `Conversation` owner 生成 conversation-scoped `ProspectiveMemoryDue`，模型生成同一
-  `ConversationId` 的 `Speak`（`reply_to = None`；它仍是本会话的产出，收口前记
-  `send_message`，所以 `is_turn_output = true`）；
+  `ConversationId` 的 `Speak`（`reply_to = None`；它仍是本会话的产出，所以
+  `is_turn_output = true`）；
 - Conversation 的 QQ 路由优先使用持久化唯一映射。只有持久层暂时不可用时，才允许
   回退到有界进程内缓存；权威查询无映射或映射歧义时不得使用旧缓存；
 - `Global` owner 在当前 host 没有安全投递路由，因此不向 runtime 提交到期事件。
   scheduler 必须调用 `defer(id, None, now)`，将记录恢复为 `Open`、清除 `due_at` 和
   `triggered_at`，避免重复 claim 和反复占用 lease；
-- 已越过不可逆边界但平台是否接收无法确认时，adapter 返回 `DeliveryIndeterminate`；runtime
-  只生成 `ActionFailed(delivery_indeterminate:*)`，不生成 `ActionSucceeded`/`MessageSent`；
-- `DeliveryIndeterminate`、`ToolFailed`、non-retryable `ActionPortError`、
+- 已越过不可逆边界但平台是否接收无法确认时，adapter 返回
+  `ExpressionOutcome::DeliveryIndeterminate`；runtime 只生成
+  `ActionFailed(delivery_indeterminate:*)`，不生成 `ActionSucceeded`/`MessageSent`。
+  `Act` 侧有**另一件事**无法确认——副作用可能已经跑了：它编码成
+  `ActOutcome::Indeterminate`，runtime 生成 `ActionFailed(tool_indeterminate:*)`，与"话没送到"
+  分开，因为模型该据此判断要不要换个办法；
+- `ExpressionOutcome::DeliveryIndeterminate`、`ActOutcome::ToolFailed`、
+  `ActOutcome::Indeterminate`、non-retryable `ActionPortError`、
   `TargetUnavailable` 和 `DeliveryResolutionFailed` 都是 terminal
   non-success；本次到期 OpenLoop 必须调用 `defer(id, None, now)`，既不宣称 resolve，也不再
   进入 lease recovery 循环；retryable `ActionPortError` 仍走有界重试；
@@ -3809,7 +3815,7 @@ plan；这是 Host adapter，不是 Core 对旧模型模块的依赖。当前 Co
   再写 delivery ledger 的 `Committed`，最后才调用 OneBot；
   `Unknown` 和既有 `Committed` 都是跨重启 replay barrier。
 - 普通事件 action 使用 `event:{EventId}:intent:{index}`，到期 action 使用稳定 open-loop key。
-  `UseTool` 还必须以 exact key + scope/name/input 指纹一次性领取原 `ReplyTicket`；副作用 builtin
+  `Act` 还必须以 exact key + scope/name/input 指纹一次性领取原 `ReplyTicket`；副作用 builtin
   与 MCP 在 dispatch 前重验 canonical actor route、membership/route、管理员、群授权、暂停
   状态、工具 context 和 ticket，guard 不得跨外部 I/O。
 
