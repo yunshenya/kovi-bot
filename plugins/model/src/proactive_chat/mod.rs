@@ -7,11 +7,9 @@
 //! - 话题生成和个性化聊天
 
 use crate::group_access;
-use crate::model::semantic::{UnderstandingRequest, understand};
 use crate::model::{
     MessageDestination, OutgoingSource, TrackedSendError, send_tracked_message_with_revalidation,
 };
-use crate::mood_system::MOOD_SYSTEM;
 use crate::topic_generator::TopicGenerator;
 use crate::yunxi;
 use crate::yunxi::bridge::CoreBridge;
@@ -1174,84 +1172,6 @@ impl ProactiveChatManager {
         // 群里刚刚有人在聊天时才会插话，是否够"热"由
         // `group_has_live_conversation` 判断，这里只保留目标冷却。
         ProactiveGate::Allowed
-    }
-
-    pub async fn handle_user_response(
-        &self,
-        user_id: i64,
-        message: &str,
-        is_group: bool,
-    ) -> Result<()> {
-        let context = if is_group {
-            "group_chat"
-        } else {
-            "private_chat"
-        };
-        let understanding = understand(UnderstandingRequest::text(message, context)).await;
-
-        // 情绪变化：她自己的状态（Core 的 `yunxi_bot_state`）由 mood_system 独占维护。
-        MOOD_SYSTEM
-            .analyze_and_update_mood_for_subject_with_understanding(
-                message,
-                context,
-                Some(user_id),
-                &understanding,
-            )
-            .await?;
-
-        // 对话记忆：与 `memory_writeback` 同一套行格式（她说话方式与"最近聊过什么"
-        // 都从这些行里长出来）。理解出来的兴趣标签直接挂在记忆上——那比在档案里再维护
-        // 一份"兴趣列表"更不容易失真，也不会有第三个真相。
-        let target = if is_group {
-            PeerTarget::Group(user_id)
-        } else {
-            PeerTarget::User(user_id)
-        };
-        let line = if is_group {
-            message.to_string()
-        } else {
-            crate::yunxi::memory_writeback::private_inbound_line(
-                user_id,
-                &self.context.nickname(user_id).await?.unwrap_or_default(),
-                message,
-            )
-        };
-        let importance = understanding.memory_importance();
-        let tags = understanding.memory_tags();
-        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        self.context
-            .append_messages(
-                target,
-                &[(line, chrono::Utc::now())],
-                yunxi_core::MemoryKind::Conversation,
-                importance,
-                &tag_refs,
-            )
-            .await?;
-
-        // 关系：一句道谢是一条**相处证据**，走 Core 的证据通道（不再维护一个
-        // 会与别处写歪的 `relationship_level` 字段）。
-        if understanding.gratitude {
-            self.record_gratitude(user_id).await;
-        }
-
-        Ok(())
-    }
-
-    /// 把"对方表达了谢意"记成一条友好的相处证据。
-    ///
-    /// 失败只记日志：关系证据是锦上添花，不该让一条已经进过记忆的消息变成错误。
-    async fn record_gratitude(&self, user_id: i64) {
-        let Some(store) = yunxi::relation_store() else {
-            return;
-        };
-        let Some(person_id) = yunxi::person_id_for_qq(user_id).await else {
-            return;
-        };
-        let nudge = yunxi_core::relation_evidence_nudge(-0.15);
-        if let Err(error) = store.nudge(person_id, nudge).await {
-            kovi::log::warn!("记录善意相处证据失败（不影响对话）: user={user_id} error={error}");
-        }
     }
 }
 

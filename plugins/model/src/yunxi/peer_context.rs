@@ -167,6 +167,11 @@ impl PeerContext {
     ///
     /// `content` 由调用方按 `memory_writeback` 的行格式拼好（群聊/私聊入站行是她说话
     /// 方式的样本来源，格式不统一会让"语气样本"整段失效）。
+    ///
+    /// **群作用域的每一行都必须带 `QQ=<号码>`**（说话人用 [`crate::yunxi::memory_writeback::group_inbound_line`]，
+    /// 关于某人的印象用 [`crate::yunxi::memory_writeback::group_impression_line`]）：按人检索
+    /// 就是拿这个标记当关键词（`person_memory_keywords`），写成 `成员 <号码>` 之类看着等价、
+    /// 检索上完全不可见（审计 A10）。她自己的话（`芸汐: …`）不需要标记——那是她说的。
     pub async fn append_messages(
         &self,
         target: PeerTarget,

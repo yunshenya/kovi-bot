@@ -344,6 +344,31 @@ pub(crate) fn reply_line(reply: &str) -> String {
     format!("芸汐: {bounded}")
 }
 
+/// 群印象行：某位成员说话时的氛围与话题（群作用域的一条 `Conversation` 记忆）。
+///
+/// **为什么带上 `QQ=<号码>`**：群作用域里按人检索（`person_memory_keywords`）的关键词
+/// 就是 `QQ=<号码>`，凭这个才能把"他说过的话/他此刻的氛围"筛出来。以前这里写的是
+/// `成员 <号码>`，形式上是同一个信息、检索上却完全不可见（审计 A10）。
+///
+/// 两张名字这里不写：印象行描述的是氛围与话题，不是"谁说了什么"，多带名字只会让它
+/// 看起来像一句引言。
+pub(crate) fn group_impression_line(user_id: i64, atmosphere: &str, topics: &[String]) -> String {
+    format!(
+        "[群印象] 成员 QQ={} 说话时的氛围：{}；提到的话题：{}",
+        user_id,
+        if atmosphere.trim().is_empty() {
+            "（无）"
+        } else {
+            atmosphere.trim()
+        },
+        if topics.is_empty() {
+            "（无）".to_owned()
+        } else {
+            topics.join("、")
+        },
+    )
+}
+
 /// 收口正文长度。按字符截断，所以不会切坏多字节字符。
 pub(crate) fn bounded_text(value: &str) -> String {
     value.trim().chars().take(MAX_TEXT_CHARS).collect()
@@ -682,6 +707,23 @@ mod tests {
         let line = group_inbound_line(222, &no_card, "在吗", at(9, 0));
         assert!(line.contains("群名片=\"\""), "{line}");
         assert!(line.contains("QQ昵称=\"不忻\""), "{line}");
+    }
+
+    /// 群印象行也必须带号：按人检索的关键词就是 `QQ=<号码>`（审计 A10）。
+    ///
+    /// 这条钉的是**检索可见性**，不是文案：以前这里写 `成员 <号码>`，看着同样是"记了是谁"，
+    /// 但按人检索用的是 `QQ=<号码>` 这个词，于是这条记忆永远搜不到。
+    #[test]
+    fn group_impressions_carry_the_identity_marker() {
+        let line = group_impression_line(111, "轻松", &["游戏".to_owned(), "考试".to_owned()]);
+        assert!(line.contains("QQ=111"), "{line}");
+        assert!(line.contains("轻松"), "{line}");
+        assert!(line.contains("游戏、考试"), "{line}");
+        // 没有氛围或话题时写"（无）"，而不是留一个空槽让读的人自己猜。
+        let empty = group_impression_line(222, "   ", &[]);
+        assert!(empty.contains("QQ=222"), "{empty}");
+        assert!(empty.contains("氛围：（无）"), "{empty}");
+        assert!(empty.contains("话题：（无）"), "{empty}");
     }
 
     #[test]

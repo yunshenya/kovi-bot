@@ -3075,20 +3075,10 @@ async fn update_group_profile(group_id: i64, user_id: i64, understanding: &Messa
         return;
     };
     let tags: Vec<String> = topics.iter().take(4).cloned().collect();
-    let content = format!(
-        "[群印象] 成员 {} 说话时的氛围：{}；提到的话题：{}",
-        user_id,
-        if group_atmosphere.is_empty() {
-            "（无）"
-        } else {
-            group_atmosphere.as_str()
-        },
-        if topics.is_empty() {
-            "（无）".to_string()
-        } else {
-            topics.join("、")
-        },
-    );
+    // 行格式归 `memory_writeback`：群作用域里按人检索靠的是 `QQ=<号码>` 这个标记，
+    // 自己拼一份很容易漏掉它（审计 A10）。
+    let content =
+        crate::yunxi::memory_writeback::group_impression_line(user_id, &group_atmosphere, &topics);
     if let Err(error) = peer
         .append_conversation(
             crate::yunxi::peer_context::PeerTarget::Group(group_id),
