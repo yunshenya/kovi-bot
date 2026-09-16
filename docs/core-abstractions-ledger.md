@@ -2132,3 +2132,62 @@ else { world_model::record_tool_retry_outcome(...); }
    或者主动合并，看实际使用再定。
 3. **群里别人的档案不进上下文**（按发言人取）。如果将来要"她主动称呼群里第三个人"，那是作用域
    与隐私口径的改动，不该顺手做。
+
+---
+
+## 19. 把"长期要求"的策略收回 Core：Core 不依赖宿主，也不该散在宿主里（2026-09-17，用户点名）
+
+用户问"core 不能和宿主耦合，你觉得应该怎么优化"。查下来方向和我原先想的不同：**Core 里没有
+平台词**（`qq`/`kovi` 只出现在测试夹具），所以"Core 依赖 QQ"并不成立。真正的问题是**反方向**——
+Core 的领域规则要成立，得靠某个宿主恰好按约定调用。而这不只是风格问题，它已经产生了一个**功能洞**。
+
+### 19.1 诊断：策略散在宿主里，并且漏了一处
+
+`kind=profile` 的那套写入策略（类别、作用域、重要度、subject 约定、覆盖次序）当时全在宿主：
+
+| 症状 | 证据 |
+|---|---|
+| **作用域由宿主按投递目标决定** → 群里说的长期要求永远进不了档案 | `model_memory_scope`：私聊 → `Person`、群 → `Conversation`；而档案块只读 `Person(speaker)` |
+| 群里连"是谁说的"都没有 | `tool_context_for` 的 group 分支 `actor_user_id = 0`（上下文是按**会话**建的）；Core 事件里其实带着发言人，只是没往下传 |
+| 写入策略要第二个宿主原样重写 | 类别/重要度/`profile:<subject>`/覆盖次序/subject 收口都在宿主；写错不报错，只是安静地不生效 |
+| 同一个数字写死两处 | Core 的 `MEMORY_PROTECTED_IMPORTANCE = 70` 与工具描述里的字面「≥70」 |
+| 档案块的形状规则在宿主 | ≤12 条、每条 ≤200 字、换行压平；漏了就是每轮多付上下文，且没有测试会发现 |
+
+### 19.2 优化：Core 拥有策略，宿主只翻译参数
+
+- **`subject` 升为 Core 的一等字段**（用户选定）：`MemoryDraft`/`Memory` 加 `subject`（非空、无 NUL、
+  ≤64 字节的稳定键），落库加 `subject` 列。旧的状态文档里没有它也必须读得回来（`#[serde(default)]`
+  ——落盘文档的字段演化，正是 §15.2 保留的那一类）。
+- **Core 拥有写入操作** `remember_standing_requirement(store, person_id, subject, content)`：内部固定
+  **作用域=人**、类别=`Profile`、重要度=保护阈值、同 subject 覆盖（先写新的再作废旧条）。宿主从此
+  不再需要"记得"任何一条。
+- **Core 拥有形状** `profile_lines(&[Memory])`：每条一行、有界、最多 `MAX_PERSON_PROFILE_FACTS` 条。
+  提示词的**措辞**仍归宿主（那是平台的事）。
+- **宿主只回答"是谁说的"**：`ToolExecutionContext` 新增 `speaker_person_id`，Core 事件的发言人
+  一路传下来；群里没有发言人（她主动发起的回合）时**拒绝写入**，而不是退回会话作用域。
+- 工具描述里的阈值从 `MEMORY_PROTECTED_IMPORTANCE` 生成，不再写死。
+
+### 19.3 迁移（附加式，用户已点头）
+
+`ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS subject TEXT` + 一个 `NOT VALID` 的 CHECK：
+新写入照样校验，但**不在启动路径上全表扫描**（那会把一次全表扫描塞进开机）。历史行由 Rust 侧的
+收口与读取兜底负责。迁移写在 `initialize_schema` 里（与 `executive_store` 同一套 house pattern），
+幂等，且先跑迁移还是先上新二进制都不敏感。
+
+### 19.4 怎么验的
+
+- **6 处变异**全部确认对应测试转红后恢复：作用域写成 Global（模拟老 bug）、不再抬重要度、
+  不再按 subject 覆盖、`profile_lines` 不限条数、群里没发言人也放行、落库不写 subject。
+- 新增/搬移的测试：Core 侧钉"人是作用域 / profile 类别 / 重要度不低于阈值 / 同 subject 只留最新 /
+  别的 subject 不牵连 / 形状有界 / subject 校验与旧文档可读"；宿主侧钉"归属判定三分支"。
+- PG 回归测试扩了真 SQL 那一段：Core 操作 → 落库 → `subject` 往返 → 同 subject 覆盖后只剩最新一条。
+- 按 AGENTS.md 的 CI 正本跑完七步（fmt、`clippy --all-features -D warnings`、依赖边界、门禁名 47 条、
+  `--workspace --all-targets --locked`、SSRF、黑盒集成）。
+
+### 19.5 剩下什么
+
+1. **别的"Core 规则散在宿主"的地方**这一轮只修了长期要求这一条线；要不要做一次系统审计
+   （把同类的地方列全），我没有顺手扩大范围——用户当时选的是"一次做齐**这一件**"。
+2. 群里**别人**的长期要求仍不进上下文（作用域按发言人取，隐私口径不变）。要"她主动称呼群里第三个人"
+   是另一件事。
+3. 历史行里 `subject` 为 NULL 的（迁移前的档案）不会被校验，读取时按"没有 subject"处理。

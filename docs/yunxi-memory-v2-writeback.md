@@ -213,6 +213,13 @@ V1**（`model/utils.rs` 的 `MEMORY_REPOSITORY`，写 `kovi_bot_memories`）。C
 `kind=profile` 与可选 `subject`。工具描述里写明"这类每轮都会摆在你面前，只在真的必须一直
 遵守时才用"，并给回执"已记住长期要求（称呼，重要度 70）"。
 
+**策略不在宿主，在 Core**（2026-09-17 补，台账 §19）：`kind=profile` 一进来就交给
+`yunxi_core::remember_standing_requirement` —— 作用域（**人**）、类别、重要度（保护阈值）、
+同 `subject` 覆盖、`subject` 收口全在 Core；档案块的形状由 `yunxi_core::profile_lines` 定。
+宿主只负责回答"**是谁说的**"（`ToolExecutionContext.speaker_person_id`，来自 Core 事件的发言人）。
+这么分是因为策略散在宿主会真的出错：早先作用域按**投递目标**取（群 → 会话），而档案只读**人**
+作用域，于是群里说的"以后叫我小明"永远进不了档案——Core 的规则，就不能让每个宿主自己记得。
+
 **刻意不做的事**：
 
 - **不把普通记忆（含 `preference`/`fact`）一律注入**。那等于把 32 条背景搬成常驻，上下文成本

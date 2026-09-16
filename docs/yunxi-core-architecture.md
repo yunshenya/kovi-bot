@@ -3944,8 +3944,14 @@ Core 会把**当前发言人**的常驻档案放在 `PlannerInput.person_profile
 事实（怎么称呼他、别提什么），**每轮无条件在场**，不参与相似度检索——因为稳定事实与当前这句话
 没有理由相似，放进检索就只在"它还新"的时候侥幸在场（台账 §18）。
 
-新宿主必须把它渲染成独立一段（参考实现：`core_model.rs` 的档案块 + `person_profile_lines`），
-否则 Core 取到了、模型也看不到，等于没做。作用域按**发言人**取：群聊里只带提问者自己的档案。
+新宿主必须把它渲染成独立一段（形状用 `yunxi_core::profile_lines`，措辞自己定；参考实现：
+`core_model.rs` 的档案块），否则 Core 取到了、模型也看不到，等于没做。作用域按**发言人**取：
+群聊里只带提问者自己的档案。
+
+写入侧同样不要自己造约定：`kind=profile` 的长期要求交给 `yunxi_core::remember_standing_requirement`
+——作用域（人）、类别、重要度（保护阈值）、同 `subject` 覆盖都在 Core。宿主只回答"**是谁说的**"
+（把发言人放进 `ToolExecutionContext.speaker_person_id`）。按投递目标决定作用域会让"群里说的长期
+要求"永远进不了档案（台账 §19.1）。
 
 ## 140.4 知觉：**不要动 Core**
 
