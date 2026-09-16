@@ -1,4 +1,12 @@
-# legacy 记忆库退役台账（2026-09-16 开，同日第二轮更新）
+# legacy 记忆库退役台账（2026-09-16 开，同日两轮完成）
+
+> **代码侧已全部完成（§4 的 A–E）。** 生产代码不再引用任何 `kovi_bot_*` 记忆表，
+> `MemoryManager` 与 `memory/` 整目录已删除。
+>
+> **只剩 §4-F：在生产库上归档与 `DROP`。** 那一步不可逆、必须在生产手动执行，
+> 步骤、关卡与回滚写在 **[`docs/legacy-memory-retirement-runbook.md`](legacy-memory-retirement-runbook.md)**。
+> 在本文件里，§2 的消费者清单是**历史记录**（记录退役前谁读写了什么），
+> 不再是待办清单——现状看 §2.7 与 §2.8。
 
 > 这是一份**给新会话的交接文档**：它假设读者没有上一轮的对话记忆，所以把事实、证据、
 > 清单和口径都写全了。看完这份就能直接开工，不必重新调查。
@@ -185,6 +193,40 @@
 测试全绿，其中 `core_recall_folds_semantic_candidates_into_the_lexical_result` 专门造出
 "词面一个字符都不重合、只有向量能命中"的记忆并断言它出现在最终召回结果里。
 
+### 2.8 最终状态（2026-09-16 收尾）
+
+`MemoryManager` 与 `plugins/model/src/memory/`（约 4700 行）已整体删除。删除前每一处
+活路径都先搬到了 Core，逐条对应：
+
+| 原来的活路径 | 现在的落点 |
+|---|---|
+| V1 对话记忆读写 / 参考召回 / 滚动摘要 | `PeerContext::{append_conversation, recall_related, summary, update_summary}` |
+| V1 人格读数 | `yunxi::bot_state::bot_state()` |
+| V1 用户档案维护 | 关系从 `yunxi_relations` 反投影；熟悉度/最近互动从事实推导；兴趣性情留作记忆标签 |
+| V1 群档案维护 | 群印象记忆（活跃度看 `yunxi_world_scenes`，群名看记忆行标签） |
+| 跨群动作 / 群观察 / 来电者背景 | 对话记忆（Core） |
+| 隐私删除 | Core 域删除（跨进程记忆锁 + owner 锁） |
+| 健康检查 / 后台容量 / 人物计数 | `PostgresMemoryStore::{memory_count, storage_size_bytes}` |
+| 启动初始化 | 只剩 `yunxi::database::initialize()`（建连接池） |
+| 定期维护 / 向量回填 | 各只剩 Core 一条 |
+
+**两个模块拆出来而不是删掉**：
+
+- `yunxi/legacy_payload.rs`：`kovi_bot_*` 的 JSON 形状，降级成**离线迁移器的只读格式**
+  （字段一个字都没现代化——改一个类型就会让整批旧行解析失败）。旧表 `DROP` 后整段删除。
+- `yunxi/memory_lookup.rs`：模型能提交的受限查询参数。它是**协议**，与存储无关；
+  顺手让 `memory_types` / `min_importance` / `since_days` 三个过滤器真正生效
+  （Core 接管的路径上曾经被丢掉）。
+
+**仍然引用旧表的两处**（故意的，见 runbook §0.1）：`identity_store` 的
+`purge_qq_private_legacy_rows` / `purge_direct_legacy_rows`——它们是那批历史行唯一的
+按人删除通道，随 `DROP` 一起删。
+
+**CI 门禁没有降级**：`memory::tests::postgres_direct_conversation_delete_removes_only_exact_contexts`
+随模块消失，但它保护的**性质**（擦除一个人的私聊数据不能碰到别人的直连会话）被原断言
+移植到 `yunxi::identity_store::tests::postgres_person_erasure_spares_another_persons_direct_conversation`
+并更新了 `.github/workflows/ci.yml`——门禁仍是 41 条、缺失 0（用仓库自带脚本核对）。
+
 ## 3. 开工前必须先定的三个口径（问用户，别自己拍）——**已全部拍板**
 
 | # | 口径 | 状态 |
@@ -209,38 +251,24 @@
 
 | 步 | 内容 | 状态 |
 |---|---|---|
-| A | 删后台页的四个 legacy 项（2.5）；复查 2.6 的锁是否还需要 | 待做，低，纯减法 |
+| A | 删后台页的四个 legacy 项（2.5）；复查 2.6 的锁是否还需要 | **已完成**（commit `51f1cd9`） |
 | B | 按口径 2 迁移 `proactive_chat` / `topic_generator` | **已完成**（§2.7 ①②③，commit `0183a40`） |
 | B2 | 口径 3：语义检索并进 Core 召回 | **已完成**（§2.7 ④，commit `974b0b7`） |
-| B3 | 口径 1 + 她自己的状态迁移：`export-unowned` / `bot-state` | **工具已就位并实测**（commit `e3f719c`）；生产上尚未跑 |
-| C | 隐私删除只留 Core 一半（2.3），并核对 `docs/privacy.md` 的数据面表述 | 待做，中，涉及删除语义 |
-| D | 停掉 `lib.rs` 的三条自维护任务与启动初始化（2.4） | 待做，低 |
-| E | 删 `MemoryManager` 本体与 `memory/` 里只服务它的部分（`MemoryEntry`/`MemoryType`/profile 结构/`embedding.rs`/`MemoryRepository`），并按编译器清理死代码 | 待做，中，收尾 |
-| F | `pg_dump` 备份 → `ALTER TABLE … RENAME TO *_archived_YYYYMMDD` → 观察几天 → `DROP` | **不可逆，每步单独问用户** |
+| B3 | 口径 1 + 她自己的状态迁移：`export-unowned` / `bot-state` | **已完成**（工具已就位并实测，commit `e3f719c`）；生产上尚未跑 |
+| C | 隐私删除只留 Core 一半（2.3），并核对 `docs/privacy.md` 的数据面表述 | **已完成**（commit `58bdf23` / `435ff1c`） |
+| D | 停掉 `lib.rs` 的三条自维护任务与启动初始化（2.4） | **已完成**（commit `58bdf23`） |
+| E | 删 `MemoryManager` 本体与 `memory/` 整个目录，并按编译器清理死代码 | **已完成**（commit `8f11f74`） |
+| F | `pg_dump` 备份 → `ALTER TABLE … RENAME TO *_archived_YYYYMMDD` → 观察几天 → `DROP` | **待做，不可逆**；见 [runbook](legacy-memory-retirement-runbook.md) |
 
-**下一轮的推荐顺序**：先把 B3 的两条子命令**在生产上跑掉**，再按 A → C → D → E → F 收尾。
+**下一步只有一件事**：跑 [runbook](legacy-memory-retirement-runbook.md)。
 
-两条命令的紧迫程度**不一样**，别搞反：
+顺序是**先生产跑两条迁移/留档子命令，再归档，观察几天，最后 `DROP`**。三条要点：
 
-- `bot-state` 建议在部署新代码**之前**跑。不跑的后果不是"她又变了个人"——启动时
-  `yunxi::initialize` 会用 legacy 那行做**只在空表时生效**的初值（人格字段照搬，
-  默认值同样是 7/6/8），所以她的状态不会变；但**迁移的 `updated_at` 精度更高**，
-  漏跑会让"最近一次情绪变化"的时间戳变成部署时刻，影响一次自然漂移的判定。
-- `export-unowned` 只在退役前跑一次，**不影响运行**。
-
-**B3 在生产上的跑法**（部署新代码前）：
-
-```bash
-set -a; . /home/ubuntu/kovi-bot/current/.env; set +a
-# 1) 先看她自己的状态要搬什么（dry-run 也会读 legacy，给出准确答案）
-./tools/yunxi-memory-migrate bot-state --dry-run
-# 2) 真跑：原值照搬 + 幂等
-./tools/yunxi-memory-migrate bot-state
-# 3) 无归属数据留档（绝对路径；目录 0700 / 文件 0600）
-./tools/yunxi-memory-migrate export-unowned --directory /var/lib/kovi/retired-YYYYMMDD
-# 4) 对账：报告的 memory_rows/profile_rows 必须是 55 / 9，且 manifest 里的
-#    两个 sha256 与你留档的文件一致；确认无误后再考虑 F 步的归档与 DROP。
-```
+- `bot-state` 不跑不会让她变个人（Core 侧只在空表时落一行默认值），但会丢掉 legacy 的
+  `updated_at` 精度，影响一次自然漂移判定；**主动限频那 8 行则是必须搬的**——不搬就等于
+  重启后当天上限与全局冷却归零。
+- `export-unowned` 只在退役前跑一次；它自己会用 §1.4 的 55/9 数量守卫卡住口径漂移。
+- **改名前先 `pg_dump`**：`DROP` 之后那是唯一的安全网。
 
 ## 5. 验证与红线
 

@@ -2018,6 +2018,25 @@ else { world_model::record_tool_retry_outcome(...); }
 （`model/utils.rs`、`model/group.rs`、`memory_repository`）、隐私删除的 legacy 一半、
 后台页与健康检查。
 
+## 27. legacy 记忆库退役：代码侧完成（2026-09-16）
+
+`MemoryManager` 与 `plugins/model/src/memory/` 已整体删除。生产代码**不再引用任何
+`kovi_bot_*` 记忆表**；唯一还引用它们的是 `identity_store` 里两个"按人清旧表"的函数，
+它们陪到 `DROP` 为止（见 runbook）。
+
+留在台账里的三条判断，后续动这块时要记住：
+
+1. **连接池不归记忆**：它在 `yunxi::database`（全进程共享的基础设施）。任何新子系统
+   要拿池都走 `pool_ref()` / `pool()`，别再引入第二个入口。
+2. **`memory.recall` 的协议在 `yunxi::memory_lookup`**：模型能提交的查询参数是受限
+   协议（`deny_unknown_fields`），作用域由宿主强制指定——模型改不了自己能看到谁。
+3. **旧表的 JSON 形状在 `yunxi::legacy_payload`**：只服务离线迁移器，字段不许现代化。
+   `DROP` 之后这个模块整段删除。
+
+剩下的一步（生产归档 + `DROP`）写在
+[`docs/legacy-memory-retirement-runbook.md`](legacy-memory-retirement-runbook.md)：
+改名可逆、`DROP` 不可逆，`pg_dump` 是唯一安全网。
+
 ## 25. 交接：legacy 记忆库退役（新开一轮，见独立台账）
 
 §24 拆掉了 Core↔legacy 的兼容层，但**不能删表**：`MemoryManager` 仍被 `proactive_chat`、

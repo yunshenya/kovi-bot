@@ -278,6 +278,12 @@ impl PostgresIdentityStore {
         Ok(unlinked)
     }
 
+    /// 清一个 QQ 号在**旧表**里的私聊行。
+    ///
+    /// 保留到 §4-F：这是那批历史行**唯一**的按人删除通道。旧表归档并 `DROP` 时，
+    /// 这个函数（与下面的 `purge_direct_legacy_rows`、以及 `unlink_qq_identity` 里
+    /// 调用它们的收尾）一并删除。提前删掉等于让"删了我的数据"在那段窗口里放过
+    /// 旧表里的个人历史。
     async fn purge_qq_private_legacy_rows(
         transaction: &mut Transaction<'_, Postgres>,
         user_id: i64,
@@ -308,6 +314,9 @@ impl PostgresIdentityStore {
             .collect()
     }
 
+    /// 清旧表里按直连会话上下文存的兼容行（`subject_id IS NULL` 那一批）。
+    ///
+    /// 与 [`Self::purge_qq_private_legacy_rows`] 同一去留：随 §4-F 的 `DROP` 一起删。
     async fn purge_direct_legacy_rows(
         transaction: &mut Transaction<'_, Postgres>,
         conversation_ids: &[Uuid],

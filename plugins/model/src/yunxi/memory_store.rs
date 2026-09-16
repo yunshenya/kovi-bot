@@ -1026,26 +1026,6 @@ mod tests {
                     .initialize_schema()
                     .await
                     .expect("should initialize memory v2 schema");
-                // The production manager creates this compatibility table before
-                // the Core adapter starts. Keep the isolated contract test
-                // self-contained so cleanup can verify both storage layers.
-                query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS kovi_bot_memories (
-                        id TEXT PRIMARY KEY,
-                        subject_id BIGINT,
-                        scope_type TEXT CHECK (scope_type IN ('private', 'group') OR scope_type IS NULL),
-                        context TEXT NOT NULL,
-                        occurred_at TIMESTAMPTZ NOT NULL,
-                        importance SMALLINT NOT NULL,
-                        payload JSONB NOT NULL
-                    )
-                    "#,
-                )
-                .execute(&pool)
-                .await
-                .expect("legacy memory table should exist for reconciliation tests");
-
                 cleanup_scopes(&pool, person_id, conversation_id).await;
                 query("INSERT INTO yunxi_persons (id) VALUES ($1)")
                     .bind(person_id.into_uuid())
@@ -1110,19 +1090,6 @@ mod tests {
                 let conversation_memory = store.remember(&conversation_draft).await.expect(
                     "conversation memory should persist with a legacy conversation mapping",
                 );
-
-                for memory in [&person_memory, &conversation_memory] {
-                    // legacy 库已退役（2026-09-16）：Core 写入**不再**往
-                    // `kovi_bot_memories` 落兼容副本。这条以前断言的是"投影被原子写入"。
-                    let legacy_rows = query("SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1")
-                        .bind(memory.id().to_string())
-                        .fetch_one(&pool)
-                        .await
-                        .expect("count legacy rows")
-                        .try_get::<i64, _>(0)
-                        .expect("count decodes");
-                    assert_eq!(legacy_rows, 0, "legacy 投影已退役，不该再写 legacy 表");
-                }
 
                 let person_row =
                     query("SELECT scope_kind, scope_id, content FROM yunxi_memories WHERE id = $1")
@@ -1331,18 +1298,6 @@ mod tests {
                     .expect("should verify memory v2 deletion"),
                     0
                 );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1 OR id = $2",
-                    )
-                    .bind(person_memory.id().to_string())
-                    .bind(conversation_memory.id().to_string())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("should verify legacy memory deletion"),
-                    0
-                );
-
                 let cleanup_now = Utc::now();
                 let cleanup_cutoff =
                     cleanup_now - chrono::Duration::days(crate::config::get().memory().retention_days());
@@ -1463,7 +1418,6 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("should clean canonical conversation owner");
-                // legacy 库已退役：这份集成测试不再为兼容投影准备任何 fixture。
             });
     }
 
