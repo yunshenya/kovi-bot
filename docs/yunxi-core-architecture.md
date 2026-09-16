@@ -27,9 +27,10 @@ Desktop、Mobile、Web、Server 产品 Host、协议层和 UI 均是未来方向
 >
 > 知觉侧已开**宿主声明通道**：`WorldEventKind::HostDeclared` 由宿主声明种类的名字与注意力档，
 > Core 不必认识每一种 kind（见 §26、§42）。台账 §7 的**第五步（连线上取值一起改名）已做**：
-> `DecisionActionKind` 的落盘取值改为 `speak` / `act`（旧拼写保留读别名，历史记录可读），
-> 生产库已完成归一化；**唯一没变的是投递账本的 `action_kind`**——它是持久化指纹的哈希输入，
-> 按 §5.1 冻结（仍是 `send_message` / `reach_out`）。
+> `DecisionActionKind` 的落盘取值改为 `speak` / `act`，生产库已完成归一化，之后**连别名与
+> 历史变体一起删掉了**——Core 侧不留任何读兼容，旧拼写读不出来是故意的（台账 §15）；
+> **唯一没变的是投递账本的 `action_kind`**——它是持久化指纹的哈希输入，按 §5.1 冻结
+> （仍是 `send_message` / `reach_out`）。
 
 ---
 

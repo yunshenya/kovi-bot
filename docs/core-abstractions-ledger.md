@@ -142,6 +142,7 @@ Core 侧已经有同样的东西：`arbiter.rs:1401` 的 `capability_for` 与 `p
 `EventType`（`crates/yunxi-core/src/event.rs:977`）是个封闭枚举，**没有任何宿主扩展点**：
 
 ```rust
+// 当时（2026-09-16 上午）的形态；`CallEnded` 当天晚上随通话种类一起删掉了，见 §15。
 pub enum EventType { MessageReceived, ..., CallEnded, IdleTick, MaintenanceTick, HostStarted, HostStopping }
 ```
 
@@ -1015,12 +1016,12 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   迁移是必需的**，见本节末尾。教训：**改一个落盘类型的编码，读兼容不等于写兼容。**
 - **真正改掉的**（代码侧，不需要 DDL）：
   - `ActionCapability`：`speak` / `act`（旧 `send_message` / `reach_out` / `use_tool`
-    保留为读别名）。它从不落盘（§5.3），`PlannerInput` 也不进提示词——核过了。
+    当时保留为读别名，**§15 已删**）。它从不落盘（§5.3），`PlannerInput` 也不进提示词——核过了。
   - `ProposedAction::UseTool(ToolAction)` → **`Act(ActAction)`**、
     `CognitiveIntent::UseTool` → **`Act`**（§4 目标表里一直写着 `Act` / `ActAction`，
     第二步只做了表达那一半）。线上 tag 从 `use_tool` 变 `act`，旧 tag 仍可读。
   - `DecisionActionKind`：`SendMessage`/`ReachOut` → **`Speak`**（两者都读回它）、
-    `UseTool` → **`Act`**；四个承诺类是**历史取值，保留可读**。JSONB 无取值 CHECK，
+    `UseTool` → **`Act`**；四个承诺类当时是**历史取值，保留可读**（**§15 已删**）。JSONB 无取值 CHECK，
     所以 serde 别名就是全部代价：**零迁移、零回填、零停写**。
     （**2026-09-16 晚起这条不再成立**：数据归一化之后别名与历史变体都已删除，Core 侧
     不留任何读兼容。见 §15——历史记录保留原样，不回头改写。）
@@ -1028,7 +1029,8 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   这个区分正是"同一个动作两个变体"的产物（§2.2）；"送给谁"从来不在这条记录里，
   真正发出去了的东西由投递账本记（`target_kind`）。已写进 `runtime.rs` 的注释。
 - **不动的**：`EventType`（19 个取值没有一个是过时词汇，而且改它会撞上
-  `yunxi_expectations`）、`DecisionDisposition`、`target_kind`（`conversation`/`person`
+  `yunxi_expectations`；**§15 之后是 18 个**——`call_ended` 随通话种类删除，那不是改名
+  而是这个取值不再存在）、`DecisionDisposition`、`target_kind`（`conversation`/`person`
   本来就是目标轴）、以及投递账本那两个冻结拼写。
 - **变异验证（5 处）**：① 能力线上名改回旧词 → wire 测试红；② 去掉能力的读别名 →
   同一个测试红；③ 去掉四个历史取值的 snake_case 拼写（真去掉了 `rename_all` 与显式
