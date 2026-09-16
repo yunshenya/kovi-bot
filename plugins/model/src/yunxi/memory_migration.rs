@@ -54,8 +54,17 @@ impl BackfillOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemoryMigrationCommand {
     Backfill(BackfillOptions),
-    Validate { batch_id: Option<Uuid> },
-    Rollback { batch_id: Uuid, dry_run: bool },
+    Validate {
+        batch_id: Option<Uuid>,
+    },
+    Rollback {
+        batch_id: Uuid,
+        dry_run: bool,
+    },
+    /// 档案类数据（用户档案 / 群档案 / 会话摘要）的迁移，见 [`ProfileBackfillReport`]。
+    Profiles {
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +85,45 @@ pub(crate) struct BackfillReport {
     pub(crate) cursor_end: Option<String>,
     pub(crate) has_more: bool,
 }
+
+/// 档案类数据迁移的报告。
+///
+/// 三样都要报「迁了 / 已存在 / 没归属 / 非法」四个数：退役 legacy 库是不可逆动作，
+/// 动手之前必须能回答"有没有东西没搬过去"。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct ProfileBackfillReport {
+    pub(crate) user_profiles_migrated: u64,
+    pub(crate) user_profiles_existing: u64,
+    pub(crate) user_profiles_unresolved: u64,
+    pub(crate) user_profiles_invalid: u64,
+    pub(crate) group_profiles_migrated: u64,
+    pub(crate) group_profiles_existing: u64,
+    pub(crate) group_profiles_unresolved: u64,
+    pub(crate) group_profiles_invalid: u64,
+    pub(crate) summaries_migrated: u64,
+    pub(crate) summaries_existing: u64,
+    pub(crate) summaries_unresolved: u64,
+    pub(crate) summaries_invalid: u64,
+}
+
+impl ProfileBackfillReport {
+    #[must_use]
+    pub(crate) fn has_gaps(&self) -> bool {
+        self.user_profiles_unresolved
+            + self.user_profiles_invalid
+            + self.group_profiles_unresolved
+            + self.group_profiles_invalid
+            + self.summaries_unresolved
+            + self.summaries_invalid
+            > 0
+    }
+}
+
+/// 一行 legacy 档案渲染成记忆正文的上限。
+///
+/// 与 `data_minimization` 同一口径：迁移不是"原样搬"，正文要收口——档案本来就是
+/// 给人看的一小段摘要，几千字的情绪史没有迁移价值，还会挤占每轮召回的预算。
+const PROFILE_CONTENT_CHARS: usize = 400;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ValidationReport {
@@ -105,6 +153,148 @@ pub(crate) struct MemoryMigrationService {
 impl MemoryMigrationService {
     pub(crate) const fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// 把 legacy 的**档案类数据**搬进 Core：用户档案、群档案、会话摘要。
+    ///
+    /// 这三样是 `kovi_bot_memories` 之外**没有迁移目标**的数据（旧版管理器与后台
+    /// "记忆"页在用）。退役 legacy 库之前必须先把它们搬过去，否则一删就永久丢失——
+    /// 139 份用户档案是几个月的相处记录。
+    ///
+    /// 与记忆迁移同一套规矩：**幂等**（按 legacy 主键派生确定性 UUID +
+    /// `ON CONFLICT DO NOTHING`，可重复跑）、**不编造归属**（QQ 号解析不出人/群的行
+    /// 只记录不迁移）、**不改 legacy**（只读）。
+    pub(crate) async fn backfill_profiles(&self, dry_run: bool) -> Result<ProfileBackfillReport> {
+        let mut report = ProfileBackfillReport::default();
+        let mut transaction = self.pool.begin().await?;
+
+        // ---- 用户档案：QQ 号 → person 作用域 ----
+        let rows = query("SELECT user_id, payload, updated_at FROM kovi_bot_user_profiles")
+            .fetch_all(&mut *transaction)
+            .await
+            .context("read legacy kovi_bot_user_profiles")?;
+        for row in rows {
+            let user_id: i64 = row.try_get("user_id")?;
+            let payload: Value = row.try_get("payload")?;
+            let occurred_at: DateTime<Utc> = row.try_get("updated_at")?;
+            match resolve_scope(&mut transaction, LegacyScopeHint::Person(user_id)).await? {
+                None => report.user_profiles_unresolved += 1,
+                Some(scope) => {
+                    let content = render_user_profile(user_id, &payload);
+                    let id = deterministic_profile_id("legacy-user-profile", user_id);
+                    let inserted = upsert_profile_memory(
+                        &mut transaction,
+                        id,
+                        scope,
+                        MemoryKind::Profile,
+                        &content,
+                        PROFILE_IMPORTANCE,
+                        &["legacy_user_profile"],
+                        occurred_at,
+                        dry_run,
+                    )
+                    .await?;
+                    if inserted {
+                        report.user_profiles_migrated += 1;
+                    } else {
+                        report.user_profiles_existing += 1;
+                    }
+                }
+            }
+        }
+
+        // ---- 群档案：群号 → conversation 作用域 ----
+        let rows = query("SELECT group_id, payload, updated_at FROM kovi_bot_group_profiles")
+            .fetch_all(&mut *transaction)
+            .await
+            .context("read legacy kovi_bot_group_profiles")?;
+        for row in rows {
+            let group_id: i64 = row.try_get("group_id")?;
+            let payload: Value = row.try_get("payload")?;
+            let occurred_at: DateTime<Utc> = row.try_get("updated_at")?;
+            match resolve_scope(&mut transaction, LegacyScopeHint::Group(group_id)).await? {
+                None => report.group_profiles_unresolved += 1,
+                Some(scope) => {
+                    let content = render_group_profile(group_id, &payload);
+                    let id = deterministic_profile_id("legacy-group-profile", group_id);
+                    let inserted = upsert_profile_memory(
+                        &mut transaction,
+                        id,
+                        scope,
+                        MemoryKind::Profile,
+                        &content,
+                        PROFILE_IMPORTANCE,
+                        &["legacy_group_profile"],
+                        occurred_at,
+                        dry_run,
+                    )
+                    .await?;
+                    if inserted {
+                        report.group_profiles_migrated += 1;
+                    } else {
+                        report.group_profiles_existing += 1;
+                    }
+                }
+            }
+        }
+
+        // ---- 会话摘要：summary_key（`private:QQ` / `group:群号`）→ 对应作用域 ----
+        let rows =
+            query("SELECT summary_key, summary, updated_at FROM kovi_bot_conversation_summaries")
+                .fetch_all(&mut *transaction)
+                .await
+                .context("read legacy kovi_bot_conversation_summaries")?;
+        for row in rows {
+            let key: String = row.try_get("summary_key")?;
+            let summary: String = row.try_get("summary")?;
+            let occurred_at: DateTime<Utc> = row.try_get("updated_at")?;
+            let summary = summary.trim();
+            if summary.is_empty() {
+                report.summaries_invalid += 1;
+                continue;
+            }
+            let hint = match parse_summary_key(&key) {
+                Some(hint) => hint,
+                None => {
+                    report.summaries_invalid += 1;
+                    continue;
+                }
+            };
+            match resolve_scope(&mut transaction, hint).await? {
+                None => report.summaries_unresolved += 1,
+                Some(scope) => {
+                    let id = deterministic_profile_id("legacy-summary", key.as_str());
+                    let content = format!(
+                        "[会话摘要] {}",
+                        truncate_chars(summary, PROFILE_CONTENT_CHARS)
+                    );
+                    let inserted = upsert_profile_memory(
+                        &mut transaction,
+                        id,
+                        scope,
+                        MemoryKind::Conversation,
+                        &content,
+                        SUMMARY_IMPORTANCE,
+                        &["legacy_summary"],
+                        occurred_at,
+                        dry_run,
+                    )
+                    .await?;
+                    if inserted {
+                        report.summaries_migrated += 1;
+                    } else {
+                        report.summaries_existing += 1;
+                    }
+                }
+            }
+        }
+
+        if dry_run {
+            transaction.rollback().await?;
+        } else {
+            transaction.commit().await?;
+        }
+        Ok(report)
     }
 
     pub(crate) async fn initialize_schema(&self) -> Result<()> {
@@ -521,6 +711,22 @@ pub(crate) async fn run_cli(args: Vec<String>) -> Result<String> {
         MemoryMigrationCommand::Rollback { batch_id, dry_run } => {
             serde_json::to_value(service.rollback(batch_id, dry_run).await?)?
         }
+        MemoryMigrationCommand::Profiles { dry_run } => {
+            let report = service.backfill_profiles(dry_run).await?;
+            if report.has_gaps() {
+                // 退役 legacy 库是不可逆的：有东西没搬过去就必须吵一次。
+                eprintln!(
+                    "[WARN] 有 legacy 档案没能归属到人/群：用户档案未迁移 {} 条、非法 {} 条；群档案 {} / {}；会话摘要 {} / {}",
+                    report.user_profiles_unresolved,
+                    report.user_profiles_invalid,
+                    report.group_profiles_unresolved,
+                    report.group_profiles_invalid,
+                    report.summaries_unresolved,
+                    report.summaries_invalid,
+                );
+            }
+            serde_json::to_value(report)?
+        }
     };
     Ok(serde_json::to_string_pretty(&value)?)
 }
@@ -578,12 +784,13 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<MemoryMigrationCommand> 
             batch_id: batch_id.context("rollback requires --batch-id")?,
             dry_run,
         }),
+        "profiles" => Ok(MemoryMigrationCommand::Profiles { dry_run }),
         _ => bail!("unknown migration command {command}\n{}", usage()),
     }
 }
 
 fn usage() -> &'static str {
-    "usage: yunxi-memory-migrate [backfill|validate|rollback] [--dry-run] [--batch-size N] [--cursor LEGACY_ID] [--batch-id UUID]"
+    "usage: yunxi-memory-migrate [backfill|validate|rollback|profiles] [--dry-run] [--batch-size N] [--cursor LEGACY_ID] [--batch-id UUID]"
 }
 
 fn parse_i64(value: Option<&str>, name: &str) -> Result<i64> {
@@ -613,7 +820,7 @@ struct LegacyMemory {
     entry: MemoryEntry,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacyScopeHint {
     Person(i64),
     Group(i64),
@@ -686,6 +893,158 @@ fn classify_scope(
             .map(LegacyScopeHint::Group)),
         Some("global") => Ok(Some(LegacyScopeHint::Global)),
         Some(_) | None => Ok(None),
+    }
+}
+
+/// 按字符数截断（本仓各模块各自带一份这个 20 行小工具；`model::traffic` 那份对
+/// `yunxi` 不可见，为它开一条跨模块导出不划算）。
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut truncated = value
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+/// 档案类记忆的重要度。
+///
+/// 取 80：高于 `CORE_MEMORY_PROTECTED_IMPORTANCE`（70），所以它们**不会**被按年龄
+/// 清理——档案是"她认识这个人"的基础，不该像日常对话那样自然老去。
+const PROFILE_IMPORTANCE: u8 = 80;
+/// 会话摘要的重要度：同样高过保护阈值，但低于档案。
+const SUMMARY_IMPORTANCE: u8 = 70;
+
+/// 档案/摘要的确定性记忆 id（同一条 legacy 数据永远映到同一个 id，保证可重复跑）。
+fn deterministic_profile_id(kind: &str, key: impl std::fmt::Display) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("kovi-{kind}:{key}").as_bytes(),
+    )
+}
+
+/// 写一条档案类记忆；返回是否真的插入了（`false`＝已经存在）。
+#[allow(clippy::too_many_arguments)]
+async fn upsert_profile_memory(
+    transaction: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    scope: MemoryScope,
+    kind: MemoryKind,
+    content: &str,
+    importance: u8,
+    tags: &[&str],
+    occurred_at: DateTime<Utc>,
+    dry_run: bool,
+) -> Result<bool> {
+    let (scope_kind, scope_id) = scope_kind(scope);
+    if dry_run {
+        let exists = query_scalar::<Postgres, bool>(
+            "SELECT EXISTS(SELECT 1 FROM yunxi_memories WHERE id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        return Ok(!exists);
+    }
+    let affected = query(
+        "INSERT INTO yunxi_memories
+            (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(scope_kind)
+    .bind(scope_id)
+    .bind(kind.as_str())
+    .bind(truncate_chars(content, PROFILE_CONTENT_CHARS))
+    .bind(i16::from(importance))
+    .bind(serde_json::to_value(tags)?)
+    .bind(occurred_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(affected.rows_affected() > 0)
+}
+
+/// 把 legacy 用户档案渲染成一段可读正文。
+///
+/// payload 解析不出字段时**退回原始 JSON 文本**（截断）：迁移的底线是"别丢"，
+/// 而不是"好看"。
+fn render_user_profile(user_id: i64, payload: &Value) -> String {
+    let Some(profile) = payload
+        .as_object()
+        .and_then(|_| serde_json::from_value::<crate::memory::UserProfile>(payload.clone()).ok())
+    else {
+        return format!(
+            "[用户档案] QQ {user_id}（原始数据）：{}",
+            truncate_chars(&payload.to_string(), PROFILE_CONTENT_CHARS)
+        );
+    };
+    let mut parts = vec![format!(
+        "[用户档案] QQ {user_id}｜昵称：{}",
+        profile.nickname.trim()
+    )];
+    if !profile.personality_traits.is_empty() {
+        parts.push(format!("性格：{}", profile.personality_traits.join("、")));
+    }
+    if !profile.interests.is_empty() {
+        parts.push(format!("兴趣：{}", profile.interests.join("、")));
+    }
+    parts.push(format!("关系亲密度：{}/10", profile.relationship_level));
+    parts.push(format!("互动 {} 次", profile.interaction_count));
+    let recent_moods: Vec<String> = profile
+        .mood_history
+        .iter()
+        .rev()
+        .take(3)
+        .map(|mood| format!("{}({})", mood.mood, mood.intensity))
+        .collect();
+    if !recent_moods.is_empty() {
+        parts.push(format!("最近情绪：{}", recent_moods.join("、")));
+    }
+    truncate_chars(&parts.join("｜"), PROFILE_CONTENT_CHARS)
+}
+
+/// 把 legacy 群档案渲染成一段可读正文（解析不出就退回原始 JSON）。
+fn render_group_profile(group_id: i64, payload: &Value) -> String {
+    let Some(profile) = payload
+        .as_object()
+        .and_then(|_| serde_json::from_value::<crate::memory::GroupProfile>(payload.clone()).ok())
+    else {
+        return format!(
+            "[群档案] 群 {group_id}（原始数据）：{}",
+            truncate_chars(&payload.to_string(), PROFILE_CONTENT_CHARS)
+        );
+    };
+    let mut parts = vec![format!("[群档案] 群 {group_id}")];
+    let name = profile.group_name.trim();
+    if !name.is_empty() {
+        parts.push(format!("名称：{name}"));
+    }
+    if !profile.group_personality.trim().is_empty() {
+        parts.push(format!("群性格：{}", profile.group_personality.trim()));
+    }
+    if !profile.conversation_topics.is_empty() {
+        parts.push(format!(
+            "常聊话题：{}",
+            profile.conversation_topics.join("、")
+        ));
+    }
+    parts.push(format!("活跃 {}/10", profile.activity_level));
+    parts.push(format!("活跃成员 {} 人", profile.active_members.len()));
+    truncate_chars(&parts.join("｜"), PROFILE_CONTENT_CHARS)
+}
+
+/// 解析 legacy 的 `summary_key`：`private:QQ` / `group:群号`。
+fn parse_summary_key(key: &str) -> Option<LegacyScopeHint> {
+    let (kind, id) = key.split_once(':')?;
+    let id: i64 = id.trim().parse().ok()?;
+    match kind.trim() {
+        "private" => Some(LegacyScopeHint::Person(id)),
+        "group" => Some(LegacyScopeHint::Group(id)),
+        _ => None,
     }
 }
 
@@ -910,8 +1269,9 @@ async fn fetch_target_from_pool(pool: &PgPool, id: Uuid) -> Result<Option<Target
 #[cfg(test)]
 mod tests {
     use super::{
-        BackfillOptions, LegacyScopeHint, MemoryMigrationCommand, aggregate_hash, classify_scope,
-        deterministic_target_id, parse_cli_args, postgres_timestamp_precision,
+        BackfillOptions, LegacyScopeHint, MemoryMigrationCommand, PROFILE_CONTENT_CHARS,
+        aggregate_hash, classify_scope, deterministic_profile_id, deterministic_target_id,
+        parse_cli_args, parse_summary_key, postgres_timestamp_precision, render_user_profile,
     };
     use crate::memory::{MemoryEntry, MemoryType};
     use chrono::Utc;
@@ -940,6 +1300,70 @@ mod tests {
             classify_scope(Some("global"), "yunxi_global:", None).expect("scope"),
             Some(LegacyScopeHint::Global)
         ));
+    }
+
+    /// 会话摘要的 key 只有两种形状；别的形状一律不编归属。
+    #[test]
+    fn only_the_two_known_summary_key_shapes_are_accepted() {
+        for (key, expected) in [
+            (
+                "private:3052405886",
+                Some(LegacyScopeHint::Person(3052405886)),
+            ),
+            ("group:641996763", Some(LegacyScopeHint::Group(641996763))),
+            ("private:", None),
+            ("channel:1", None),
+            ("private:abc", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_summary_key(key), expected, "key={key}");
+        }
+    }
+
+    /// 档案渲染：字段进正文；解析不出结构就**退回原始 JSON**（迁移的底线是别丢）。
+    #[test]
+    fn a_profile_renders_into_a_bounded_readable_line() {
+        let payload = serde_json::json!({
+            "user_id": 3052405886_i64,
+            "nickname": "云深不知处",
+            "personality_traits": ["安静", "爱开玩笑"],
+            "interests": ["咖啡", "半夜说话"],
+            "relationship_level": 8,
+            "last_interaction": "2026-09-16T12:00:00+08:00",
+            "interaction_count": 421,
+            "last_private_interaction": null,
+            "mood_history": [
+                {"mood": "开心", "intensity": 7, "timestamp": "2026-09-16T11:00:00+08:00", "trigger": "通话"}
+            ]
+        });
+        let rendered = render_user_profile(3052405886, &payload);
+        assert!(rendered.contains("云深不知处"));
+        assert!(rendered.contains("关系亲密度：8/10"));
+        assert!(rendered.contains("互动 421 次"));
+        assert!(rendered.chars().count() <= PROFILE_CONTENT_CHARS);
+
+        // 结构对不上（字段被改过、或者是别的 JSON）：原文照搬，不丢。
+        let raw = serde_json::json!({"unexpected": "shape"});
+        let rendered = render_user_profile(7, &raw);
+        assert!(rendered.contains("原始数据"), "应退回原始 JSON：{rendered}");
+        assert!(rendered.contains("unexpected"));
+    }
+
+    /// 确定性 id：同一条 legacy 数据永远映到同一个 id（可重复跑、可对账）。
+    #[test]
+    fn profile_memory_ids_are_stable_and_distinct() {
+        assert_eq!(
+            deterministic_profile_id("legacy-user-profile", 1_i64),
+            deterministic_profile_id("legacy-user-profile", 1_i64)
+        );
+        assert_ne!(
+            deterministic_profile_id("legacy-user-profile", 1_i64),
+            deterministic_profile_id("legacy-user-profile", 2_i64)
+        );
+        assert_ne!(
+            deterministic_profile_id("legacy-user-profile", 1_i64),
+            deterministic_profile_id("legacy-group-profile", 1_i64)
+        );
     }
 
     #[test]
