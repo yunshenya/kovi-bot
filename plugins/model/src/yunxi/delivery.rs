@@ -1110,6 +1110,9 @@ impl QqActionAdapter {
         &self,
         action: &ActAction,
     ) -> Result<PortAnswer<ActOutcome>, ActionPortError> {
+        // 这里认领的是**宿主自己在计划时投机领的**那张票。Core 不会通知"这条动作没跑到"
+        // （台账 §17），所以没被认领的票由 registry 的租期自己回收——见
+        // `HOST_TOOL_TURN_LEASE`。别在这里补"释放"逻辑：那等于把泄漏风险搬回给调用方。
         let Some(claim) = self
             .tool_turns
             .claim_with_context(
