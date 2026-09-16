@@ -2437,7 +2437,11 @@ fn recent_tool_follow_up_messages(input: &PlannerInput) -> Vec<BotMemory> {
 /// than dictating "you are sad, act sad", and never reveals internal numbers or
 /// state names.
 fn affect_tone_guidance(input: &PlannerInput) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    // 三段分开收集：身份底层、当下的情绪、跟这个人的关系。合流规则见
+    // `compose_state_clauses`——**每一类都保底一条**，不按数组顺序硬截。
+    let mut persona: Vec<String> = Vec::new();
+    let mut mood: Vec<String> = Vec::new();
+    let mut relation_warmth: Vec<String> = Vec::new();
 
     // Identity/persona floor: the strongest traits and values from the
     // self-model (which evolves over time but stays anchored).
@@ -2455,33 +2459,33 @@ fn affect_tone_guidance(input: &PlannerInput) -> String {
             .filter_map(|trait_item| trait_voice(trait_item.name()))
             .collect();
         if !trait_text.is_empty() {
-            parts.push(format!("我还是那个{}的我", trait_text.join("、")));
+            persona.push(format!("我还是那个{}的我", trait_text.join("、")));
         }
         if let Some(value_text) = strongest_value_voice(model.values()) {
-            parts.push(value_text);
+            persona.push(value_text);
         }
         // 她的局限此前从未被渲染进任何提示词——`limitations` 是 Mind 里一个
         // 没人读的字段。取**最后一条**（学习到的那条排在最末），只说一句：
         // 局限是自我认知，不是待办清单，堆在提示词里只会变成噪声。
         if let Some(limitation) = model.limitations().last() {
-            parts.push(format!("我知道自己{}", limitation.trim_end_matches('。')));
+            persona.push(format!("我知道自己{}", limitation.trim_end_matches('。')));
         }
     }
 
     // Present mood/energy.
     let affect = input.affect;
     if affect.valence >= 0.35 {
-        parts.push("情绪偏积极、轻快".to_owned());
+        mood.push("情绪偏积极、轻快".to_owned());
     } else if affect.valence <= -0.35 {
-        parts.push("情绪偏低落、有点沉".to_owned());
+        mood.push("情绪偏低落、有点沉".to_owned());
     }
     if affect.arousal >= 0.45 {
-        parts.push("比较有精神、反应快".to_owned());
+        mood.push("比较有精神、反应快".to_owned());
     } else if affect.arousal <= -0.45 {
-        parts.push("很平静、有点提不起劲".to_owned());
+        mood.push("很平静、有点提不起劲".to_owned());
     }
     if affect.social_energy <= 0.35 {
-        parts.push("社交能量低、话少偏内敛".to_owned());
+        mood.push("社交能量低、话少偏内敛".to_owned());
     }
 
     // Relation warmth. 好感是"她多喜欢这个人"的长期刻度，熟悉度是"见过多少次"，
@@ -2489,27 +2493,77 @@ fn affect_tone_guidance(input: &PlannerInput) -> String {
     // 因为最具体的那条最该先说话。
     if let Some(relation) = input.relation.as_ref() {
         if relation.tension >= 0.35 {
-            parts.push("和对方还有点生分、需要分寸".to_owned());
+            relation_warmth.push("和对方还有点生分、需要分寸".to_owned());
         } else if relation.affinity >= 0.6 {
-            parts.push("挺喜欢这个人，可以自然地热络一点".to_owned());
+            relation_warmth.push("挺喜欢这个人，可以自然地热络一点".to_owned());
         } else if relation.affinity >= 0.25 {
-            parts.push("对这个人是有好感的".to_owned());
+            relation_warmth.push("对这个人是有好感的".to_owned());
         } else if relation.affinity <= -0.25 {
-            parts.push("对这个人提不起劲，礼貌但不热络".to_owned());
+            relation_warmth.push("对这个人提不起劲，礼貌但不热络".to_owned());
         } else if relation.comfort >= 0.5 && relation.familiarity >= 0.5 {
-            parts.push("和对方已经很亲近、放松".to_owned());
+            relation_warmth.push("和对方已经很亲近、放松".to_owned());
         } else if relation.familiarity < 0.25 {
-            parts.push("和对方还不熟，保持礼貌".to_owned());
+            relation_warmth.push("和对方还不熟，保持礼貌".to_owned());
         }
     }
 
-    if parts.is_empty() {
+    let summary = compose_state_clauses(persona, mood, relation_warmth).join("、");
+    if summary.is_empty() {
         return String::new();
     }
-    let summary = parts.iter().take(3).cloned().collect::<Vec<_>>().join("、");
     format!(
         "（当前状态：{summary}。）自然地顺着这个状态收着或放开来回应：话多一点或少一点、轻快一点或慢一点都可以，但始终温柔、真诚、有分寸；不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处或失败开玩笑。不要表演情绪，也不要主动解释自己的心情或状态。"
     )
+}
+
+/// 「当前状态」摘要最多保留几条。身份底层最多 3 条（特质/最强价值/局限）、情绪最多
+/// 3 条、关系 1 条——取 5 的意思是"每一类都说得上话"，同时不让这句话长成一张清单。
+const MAX_STATE_CLAUSES: usize = 5;
+
+/// 把三段状态描述合成一句摘要：**每一类只要有内容就保底占一个名额**，剩下的名额再按
+/// "身份底层 → 情绪 → 关系"的原顺序补满 [`MAX_STATE_CLAUSES`]。
+///
+/// 为什么不能只按顺序 `take(n)`：这三段是分段 push 进同一个数组的，而线上自我模型
+/// 自己就填满了旧上限 3 条（特质、最强价值、局限），于是情绪与关系那几句**永远**被
+/// 截掉——看板上写着"张力 ≥ 0.35 会进语气提示"，线上那句话却从未进过任何提示词
+/// （2026-09-16 生产实测）。现在能让位的只有同类里的超额部分，不会整类消失。
+///
+/// 输出顺序仍是原顺序（身份 → 情绪 → 关系），所以读起来跟以前一样。
+fn compose_state_clauses(
+    persona: Vec<String>,
+    mood: Vec<String>,
+    relation_warmth: Vec<String>,
+) -> Vec<String> {
+    // 展平成带类别序号的列表：输出顺序就是这份列表的顺序。
+    let groups = [persona, mood, relation_warmth];
+    let group_count = groups.len();
+    let mut ordered: Vec<(usize, String)> = Vec::new();
+    for (group_index, group) in groups.into_iter().enumerate() {
+        ordered.extend(group.into_iter().map(|clause| (group_index, clause)));
+    }
+    // 每一类保底一条：取该类在这份列表里出现的第一条。
+    let mut kept = vec![false; ordered.len()];
+    for group_index in 0..group_count {
+        if let Some(index) = ordered.iter().position(|(group, _)| *group == group_index) {
+            kept[index] = true;
+        }
+    }
+    // 剩余名额按原顺序补满。
+    let mut remaining = MAX_STATE_CLAUSES.saturating_sub(kept.iter().filter(|keep| **keep).count());
+    for keep in kept.iter_mut() {
+        if remaining == 0 {
+            break;
+        }
+        if !*keep {
+            *keep = true;
+            remaining -= 1;
+        }
+    }
+    ordered
+        .into_iter()
+        .zip(kept)
+        .filter_map(|((_, clause), keep)| keep.then_some(clause))
+        .collect()
 }
 
 /// Map a self-model trait to a short, first-person descriptor used in the
@@ -8639,6 +8693,44 @@ mod tests {
         // 人格底层只描述性格，不夹带行为指令：写"爱追问"等于每轮都在催她提问
         // （线上 09-11~09-14：群聊 37% 的回复带问号）。
         assert!(!guidance.contains("追问"));
+    }
+
+    /// 回归（2026-09-16 生产实测）：这个函数的三个来源是分段拼进同一个数组的，而线上
+    /// 自我模型自己就能填满旧上限 3 条（特质、最强价值、局限），于是情绪与关系那几句
+    /// **永远**被截掉——看板上写着"张力 ≥ 0.35 会进语气提示"，线上那句话却从未进过
+    /// 任何提示词。
+    ///
+    /// 判据：只要有内容的那一类，就必须至少出现一次；能让位的只能是同类里的超额部分。
+    #[test]
+    fn every_state_source_keeps_a_clause_when_the_persona_floor_is_full() {
+        let person = PersonId::new();
+        let input = message_input(person, true)
+            .with_mind(mind_snapshot(yunxi_core::MindInfluenceMode::Active))
+            .with_affect(AffectState {
+                valence: -0.5,
+                arousal: -0.4,
+                ..AffectState::default()
+            })
+            .with_relation(Some(RelationState {
+                person_id: person,
+                familiarity: 0.3,
+                affinity: 0.7,
+                trust: 0.3,
+                comfort: 0.2,
+                tension: 0.0,
+            }));
+        let guidance = affect_tone_guidance(&input);
+        // 身份底层（自我模型）在场。
+        assert!(guidance.contains("好奇"), "身份底层丢失：{guidance}");
+        // 情绪与关系也必须各有一条，这正是旧写法丢掉的两句。
+        assert!(
+            guidance.contains("情绪偏低落"),
+            "情绪被整类挤掉：{guidance}"
+        );
+        assert!(
+            guidance.contains("挺喜欢这个人"),
+            "关系被整类挤掉：{guidance}"
+        );
     }
 
     #[test]
