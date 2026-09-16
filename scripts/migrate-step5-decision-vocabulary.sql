@@ -1,8 +1,8 @@
 -- 第五步：落盘词汇归一化（台账 §13.2 第九步）
 --
 -- 背景：`DecisionActionKind` 的线上取值从 `send_message` / `reach_out` / `use_tool`
--- 改成 `speak` / `act`。代码里用 serde 别名**读**兼容旧值，所以不做这一步老记录也
--- 读得出来——但**写**不兼容：执行态快照的乐观写是同版本要求
+-- 改成 `speak` / `act`。运行时曾用 serde 别名读兼容旧值，所以**读**曾经不需要这一步；
+-- 但**写**不兼容：执行态快照的乐观写是同版本要求
 -- `snapshot = EXCLUDED.snapshot`（jsonb 值相等），而新二进制把同一条记录重新编码成
 -- 新词汇，于是同版本幂等重存会永远判成冲突
 -- （`executive state version conflicts with the stored version`，每秒重试）。
@@ -12,6 +12,9 @@
 --   yunxi_executive_snapshots.snapshot   嵌套的 selected_action（实测 7 处）
 --   yunxi_decision_records.record        顶层的 selected_action（实测 780 行）
 -- 投递账本**不动**：它的 action_kind 是持久化指纹的哈希输入（见台账 §5.1）。
+--
+-- 这一步也是**删掉别名与历史变体的前提**（台账 §15）：数据归一化之后，Core 侧不再
+-- 保留任何读兼容——旧拼写读不出来是故意的，它意味着"库里还有没归一化的值"。
 --
 -- 不重写历史：这里改的是**编码**，解码后的值不变（老值与新值读回来是同一个变体）。
 -- 本脚本运行时会建两份备份表；**生产库上的那两份已按明确授权删除**（删前做过等价比对：

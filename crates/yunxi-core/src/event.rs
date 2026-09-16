@@ -680,8 +680,6 @@ pub struct MessageReceivedEvent {
     /// 说的、之后有没有别人插话）判定它；判定成立时这条按"对她说的"处理——
     /// 可以产生可见回复，但用接续档的回复间隔，而不是未点名的防刷屏档。
     ///
-    /// 老载荷没有这个字段，按 false 反序列化。
-    #[serde(default)]
     pub continuation_to_agent: bool,
     /// 这条来信是在要求"停下"（别再回了 / 停住当前这轮）。
     ///
@@ -701,12 +699,7 @@ pub struct MessageReceivedEvent {
     ///
     /// Hosts set this to `false` when another execution path owns user-visible
     /// effects but Core should still observe the message and update state.
-    #[serde(default = "default_visible_reply_allowed")]
     pub visible_reply_allowed: bool,
-}
-
-const fn default_visible_reply_allowed() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,9 +725,7 @@ pub struct MessageCollisionDetectedEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCompletedEvent {
     pub operation: String,
-    #[serde(default)]
     pub output: String,
-    #[serde(default)]
     pub requires_follow_up: bool,
 }
 
@@ -742,9 +733,7 @@ pub struct ToolCompletedEvent {
 pub struct ToolFailedEvent {
     pub operation: String,
     pub error_category: String,
-    #[serde(default)]
     pub detail: String,
-    #[serde(default)]
     pub requires_follow_up: bool,
 }
 
@@ -1038,15 +1027,6 @@ pub enum EventType {
     ActionSucceeded,
     ActionFailed,
     ActionRejected,
-    /// **历史取值，没有人再产出它**：通话结束这个知觉种类已经迁到宿主声明通道
-    /// （`"qq.call.ended"`，见 `docs/qq-call.md`），核心侧连变体都不再有了。
-    ///
-    /// 保留这一个取值是为了**读旧快照**：有界工作状态里存的是 `EventType`，部署前
-    /// 那个二进制完全可能刚写过一条 `call_ended`，删掉它会让那一行整份快照读不出来。
-    /// 与 `DecisionActionKind` 的四个历史取值同一个道理（台账 §5.2）：不改写历史，
-    /// 也不假装它没发生过。生产库实测 0 行（2026-09-16），但风险不为零——旧二进制
-    /// 会一直写到部署那一刻。
-    CallEnded,
     /// 宿主声明的种类。**具体是哪一种由载荷里的名字携带**：`EventType` 是
     /// "这一类"，它保持 `Copy`，而线上取值一个没动（台账 §7 第六步）。
     HostDeclared,
@@ -1694,22 +1674,61 @@ mod tests {
         assert_eq!(child.requested_message_count(), Some(2));
     }
 
+    /// 作为事件的载荷**每个字段都必须写全**：没有"缺字段就按某个缺省读"这回事。
+    ///
+    /// **逐个字段**试，不图省事一次删两个：一次删两个字段的写法在"只加回一个缺省"时
+    /// 仍然会失败（另一个字段还缺着），测试就咬不住了——这条是按字段钉的。
+    ///
+    /// 它挡的是"顺手给旧载荷加个缺省"：那会让宿主与 Core 的语义在升级窗口里分叉
+    /// （同一个字段，一边按缺省、一边按显式值），而两边本来是同一个二进制。
     #[test]
-    fn legacy_tool_events_default_to_observation_only() {
-        let completed: ToolCompletedEvent = serde_json::from_value(serde_json::json!({
-            "operation": "weather.current"
-        }))
-        .expect("legacy completed event");
-        let failed: ToolFailedEvent = serde_json::from_value(serde_json::json!({
+    fn tool_events_require_every_field() {
+        let completed = serde_json::json!({
             "operation": "weather.current",
-            "error_category": "timeout"
-        }))
-        .expect("legacy failed event");
-
-        assert!(completed.output.is_empty());
+            "output": "sunny",
+            "requires_follow_up": false
+        });
+        let failed = serde_json::json!({
+            "operation": "weather.current",
+            "error_category": "timeout",
+            "detail": "no reply",
+            "requires_follow_up": true
+        });
+        let drop_field = |value: &serde_json::Value, field: &str| {
+            let mut partial = value.clone();
+            partial
+                .as_object_mut()
+                .expect("payload is an object")
+                .remove(field);
+            partial
+        };
+        for field in ["operation", "output", "requires_follow_up"] {
+            assert!(
+                serde_json::from_value::<ToolCompletedEvent>(drop_field(&completed, field))
+                    .is_err(),
+                "完成事件缺 {field} 必须读不出来"
+            );
+        }
+        for field in [
+            "operation",
+            "error_category",
+            "detail",
+            "requires_follow_up",
+        ] {
+            assert!(
+                serde_json::from_value::<ToolFailedEvent>(drop_field(&failed, field)).is_err(),
+                "失败事件缺 {field} 必须读不出来"
+            );
+        }
+        // 字段齐全时读得出来，而且值没被吞掉。
+        let completed: ToolCompletedEvent =
+            serde_json::from_value(completed).expect("字段齐全的完成事件该能读");
+        assert_eq!(completed.output, "sunny");
         assert!(!completed.requires_follow_up);
-        assert!(failed.detail.is_empty());
-        assert!(!failed.requires_follow_up);
+        let failed: ToolFailedEvent =
+            serde_json::from_value(failed).expect("字段齐全的失败事件该能读");
+        assert_eq!(failed.detail, "no reply");
+        assert!(failed.requires_follow_up);
     }
 
     #[test]
@@ -2025,31 +2044,19 @@ mod tests {
         assert_eq!(decoded, event);
         assert_eq!(decoded.validate(8), Ok(()));
 
-        let mut legacy = serde_json::to_value(&event).expect("event should serialize");
-        legacy["kind"]["payload"]
-            .as_object_mut()
-            .expect("message payload")
-            .remove("visible_reply_allowed");
-        let legacy: WorldEvent =
-            serde_json::from_value(legacy).expect("older message event should deserialize");
-        assert!(matches!(
-            legacy.kind(),
-            WorldEventKind::MessageReceived(message) if message.visible_reply_allowed
-        ));
-
-        // 接续标记同样是可选字段：老载荷里没有它，必须按"不是接续"读，
-        // 否则宿主升级前后的语义会分叉（Core 只认事件，不认宿主代码）。
-        let mut continuations = serde_json::to_value(&event).expect("event should serialize");
-        continuations["kind"]["payload"]
-            .as_object_mut()
-            .expect("message payload")
-            .remove("continuation_to_agent");
-        let continuations: WorldEvent =
-            serde_json::from_value(continuations).expect("older message event should deserialize");
-        assert!(matches!(
-            continuations.kind(),
-            WorldEventKind::MessageReceived(message) if !message.continuation_to_agent
-        ));
+        // 宿主与 Core 同仓同发，所以**没有"老载荷"这回事**：少一个字段就是坏载荷，
+        // 当场读失败比按一个猜出来的缺省继续跑更安全（Core 只认事件，不认宿主代码）。
+        for missing in ["visible_reply_allowed", "continuation_to_agent"] {
+            let mut partial = serde_json::to_value(&event).expect("event should serialize");
+            partial["kind"]["payload"]
+                .as_object_mut()
+                .expect("message payload")
+                .remove(missing);
+            assert!(
+                serde_json::from_value::<WorldEvent>(partial).is_err(),
+                "缺 {missing} 的信件必须读不出来"
+            );
+        }
 
         let oversized = match event.kind().clone() {
             WorldEventKind::MessageReceived(mut message) => {
@@ -2322,9 +2329,6 @@ mod tests {
             (EventType::ActionSucceeded, "action_succeeded"),
             (EventType::ActionFailed, "action_failed"),
             (EventType::ActionRejected, "action_rejected"),
-            // 已经没有人产出这个取值了（通话结束走宿主声明通道），但**旧快照里可能还有**，
-            // 所以线上拼写不能动：它是读取兼容的一部分，不是待清理的遗留。
-            (EventType::CallEnded, "call_ended"),
             (EventType::IdleTick, "idle_tick"),
             (EventType::MaintenanceTick, "maintenance_tick"),
             (EventType::HostStarted, "host_started"),

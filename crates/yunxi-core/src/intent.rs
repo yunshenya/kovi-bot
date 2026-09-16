@@ -39,12 +39,11 @@ pub enum CognitiveIntent {
         motive: Option<ProactiveMotive>,
     },
     /// 作为（台账 §1）。
-    #[serde(rename = "act", alias = "use_tool")]
+    #[serde(rename = "act")]
     Act {
         tool_name: String,
         input: String,
         scope: ActionScope,
-        #[serde(default)]
         notification_policy: ToolNotificationPolicy,
     },
     Noop,
@@ -61,8 +60,6 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
         enum Wire {
             Speak {
                 target: SpeakTarget,
-                /// 老载荷里没有这个字段；缺省即"发消息"，所以是向后兼容的。
-                #[serde(default)]
                 medium: SpeakMedium,
                 content: MessageContent,
                 is_turn_output: bool,
@@ -71,12 +68,11 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
                 #[serde(default)]
                 motive: Option<ProactiveMotive>,
             },
-            #[serde(rename = "act", alias = "use_tool")]
+            #[serde(rename = "act")]
             Act {
                 tool_name: String,
                 input: String,
                 scope: ActionScope,
-                #[serde(default)]
                 notification_policy: ToolNotificationPolicy,
             },
             Noop,
@@ -418,19 +414,64 @@ mod tests {
         }
     }
 
+    /// 意图是宿主与 Core 之间的在线载荷，两端同仓同发：**没有旧拼写、没有缺省字段**。
+    ///
+    /// 少一个字段或用一个改过名的种类，都必须当场读失败——否则"这个字段是什么"会在
+    /// 升级窗口里出现两种答案（一边按缺省、一边按显式值），而它们本该是同一个东西。
     #[test]
-    fn legacy_tool_intents_default_to_final_notification() {
+    fn tool_intents_have_one_spelling_and_no_field_defaults() {
         let scope = ActionScope::Global;
-        let legacy = serde_json::json!({
-            "type": "use_tool",
+        assert!(
+            serde_json::from_value::<CognitiveIntent>(serde_json::json!({
+                "type": "use_tool",
+                "payload": {
+                    "tool_name": "weather.current",
+                    "input": "{}",
+                    "scope": scope,
+                    "notification_policy": "final"
+                }
+            }))
+            .is_err(),
+            "旧种类名 use_tool 必须读不出来"
+        );
+        assert!(
+            serde_json::from_value::<CognitiveIntent>(serde_json::json!({
+                "type": "act",
+                "payload": {
+                    "tool_name": "weather.current",
+                    "input": "{}",
+                    "scope": scope
+                }
+            }))
+            .is_err(),
+            "缺 notification_policy 的意图必须读不出来"
+        );
+        // `speak` 的 medium 同样没有缺省。**从一条完整载荷里拿掉字段**来钉，不手写
+        // 载荷——手写的话别的字段本来就不合法，测试会因为别的原因失败，就咬不住了。
+        let complete = serde_json::to_value(CognitiveIntent::reply(
+            ConversationId::new(),
+            MessageContent::text("在吗"),
+        ))
+        .expect("serialize intent");
+        let mut without_medium = complete.clone();
+        without_medium["payload"]
+            .as_object_mut()
+            .expect("intent payload")
+            .remove("medium");
+        assert!(
+            serde_json::from_value::<CognitiveIntent>(without_medium).is_err(),
+            "缺 medium 的表达意图必须读不出来"
+        );
+        let decoded: CognitiveIntent = serde_json::from_value(serde_json::json!({
+            "type": "act",
             "payload": {
                 "tool_name": "weather.current",
                 "input": "{}",
-                "scope": scope
+                "scope": scope,
+                "notification_policy": "final"
             }
-        });
-        let decoded: CognitiveIntent =
-            serde_json::from_value(legacy).expect("legacy tool intent should deserialize");
+        }))
+        .expect("字段齐全的意图该能读");
         assert_eq!(
             decoded.tool_notification_policy(),
             Some(ToolNotificationPolicy::Final)

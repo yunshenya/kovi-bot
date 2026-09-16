@@ -928,8 +928,10 @@ NotificationOpened
 > 默认决心 + 路由 + 提示词 + 落盘取值——现在它自己就搬到了这条通道上，Core 侧连变体带结局
 > 枚举都没有了；见 `docs/qq-call.md` 与台账 §13.5）。
 >
-> `EventType::HostDeclared` 只说"这一类"（线上取值 `host_declared`，是**新**取值而不是改名；
-> `EventType` 保持 `Copy`，已有取值一个没动）；
+> `EventType::HostDeclared` 只说"这一类"（线上取值 `host_declared`，是**新**取值而不是改名）；
+> 2026-09-16 晚起 `EventType` 又少了一个取值：`call_ended` 随通话种类一起搬走，
+> Core 侧**不留读兼容**（`EventType` 不落盘，唯一存它的 `yunxi_expectations.expected_event`
+> 生产库 0 行，见台账 §15）；
 > 要精确等待某一种用 `PlanExpectation::ExpectHostEvent { kind, within_secs }` /
 > `ExpectedEventPattern::HostEvent { kind }`（否则"我在等构建结果"会被任意一条宿主事件
 > 兑现）。载荷有界：`kind` ≤ 128 字节且非空、不含 NUL，`summary` ≤ 2048 字节 / 1024 字符。

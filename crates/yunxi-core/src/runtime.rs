@@ -10374,28 +10374,24 @@ mod tests {
         );
     }
 
-    /// 第五步：**新记录写新词汇，老记录照样读得出来**（零数据库迁移）。
+    /// 第五步 + 收尾：**落盘词汇只有一个拼写，旧拼写读不出来是故意的**。
     ///
     /// `DecisionActionKind` 落在 `yunxi_decision_records.record` 与
-    /// `yunxi_executive_snapshots.snapshot` 的 JSONB 里。JSONB 没有取值 CHECK
-    /// （只有 `jsonb_typeof='object'` 与长度上限），所以"读兼容"由 serde alias
-    /// 承担：不回填、不停写、不改 schema。
+    /// `yunxi_executive_snapshots.snapshot` 的 JSONB 里。第五步改名之后，先用一次数据
+    /// 归一化把库里已有的旧拼写全部改写过来（生产库实测旧值归零），然后**删掉别名与
+    /// 四个历史变体**：Core 这一侧不留读兼容。
     ///
-    /// 生产库 2026-09-16 实测的老取值：`send_message` 762 条、`use_tool` 18 条，
-    /// 四个承诺类 0 条——下面把它们逐个读一遍。
+    /// 旧拼写读不出来是有信息量的——它意味着"库里还有没归一化的值"，那是数据问题，
+    /// 该在数据层修；让类型系统长期背着第二套词汇，只会让"这个概念现在叫什么"变得
+    /// 没有唯一答案。这条测试同时挡住"顺手又把别名加回来"。
     #[test]
-    fn decision_records_write_the_new_vocabulary_and_still_read_the_old_one() {
+    fn decision_records_have_exactly_one_persisted_spelling_per_concept() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let reply = crate::CognitiveIntent::reply(conversation_id, MessageContent::text("我在"));
-        // 写出去的是新词。
         assert_eq!(
             super::decision_action_kind_from_intent(&reply),
             Some(DecisionActionKind::Speak)
-        );
-        assert_eq!(
-            serde_json::to_value(DecisionActionKind::Speak).expect("serialize"),
-            serde_json::json!("speak")
         );
         let reach_out = crate::CognitiveIntent::proactive(
             person_id,
@@ -10427,28 +10423,36 @@ mod tests {
             super::decision_action_kind_from_proposed_action(&act_action),
             Some(DecisionActionKind::Act)
         );
-        assert_eq!(
-            serde_json::to_value(DecisionActionKind::Act).expect("serialize"),
-            serde_json::json!("act")
-        );
 
-        // 老记录：两个被改名的取值 + 四个历史取值，**全部读得出来**。
-        for (persisted, expected) in [
-            ("send_message", DecisionActionKind::Speak),
-            ("reach_out", DecisionActionKind::Speak),
-            ("use_tool", DecisionActionKind::Act),
-            ("speak", DecisionActionKind::Speak),
-            ("act", DecisionActionKind::Act),
-            ("create_open_loop", DecisionActionKind::CreateOpenLoop),
-            ("resolve_open_loop", DecisionActionKind::ResolveOpenLoop),
-            ("start_goal", DecisionActionKind::StartGoal),
-            ("cancel_goal", DecisionActionKind::CancelGoal),
+        // 产出与读取都只有这一个拼写。
+        for (kind, spelling) in [
+            (DecisionActionKind::Speak, "speak"),
+            (DecisionActionKind::Act, "act"),
         ] {
             assert_eq!(
-                serde_json::from_value::<DecisionActionKind>(serde_json::json!(persisted))
-                    .unwrap_or_else(|error| panic!("{persisted} 读不出来: {error}")),
-                expected,
-                "落盘取值 {persisted} 必须仍然可读"
+                serde_json::to_value(kind).expect("serialize"),
+                serde_json::json!(spelling)
+            );
+            assert_eq!(
+                serde_json::from_value::<DecisionActionKind>(serde_json::json!(spelling))
+                    .expect("当前拼写必须读得出来"),
+                kind
+            );
+        }
+
+        // 旧拼写——改过名的三个，以及第三步之后不再产出的四个——都必须**读不出来**。
+        for legacy in [
+            "send_message",
+            "reach_out",
+            "use_tool",
+            "create_open_loop",
+            "resolve_open_loop",
+            "start_goal",
+            "cancel_goal",
+        ] {
+            assert!(
+                serde_json::from_value::<DecisionActionKind>(serde_json::json!(legacy)).is_err(),
+                "旧拼写 {legacy} 不该还能读出来：Core 不留读兼容"
             );
         }
     }

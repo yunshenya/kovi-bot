@@ -42,19 +42,16 @@ fn lock_arbiter_state(state: &Mutex<ArbiterState>) -> std::sync::MutexGuard<'_, 
 /// the payload) or an act (the host declares a tool and Core only authorizes and
 /// routes).
 ///
-/// **第五步之后，线上取值也是新词汇**：`speak` / `act`。两个旧拼写仍然读得懂
-/// （`send_message` / `reach_out` / `use_tool` 是别名），因为宿主配置和序列化过的
-/// 计划可能还是旧的——读兼容不等于写旧值。
-///
-/// 这一处改名**不需要数据库迁移**：能力从不落盘（台账 §5.3，每轮现建），
-/// `PlannerInput` 也不进提示词，所以换个拼写没有任何历史数据会读不出。
+/// 线上取值是收口后的词汇：`speak` / `act`。**没有别名**——能力从不落盘
+/// （台账 §5.3，每轮现建），`PlannerInput` 也不进提示词，所以不存在需要读兼容的
+/// 历史数据，留别名只会让同一个概念多出第二个名字。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum ActionCapability {
     /// 表达（台账 §1）。
-    #[serde(rename = "speak", alias = "send_message", alias = "reach_out")]
+    #[serde(rename = "speak")]
     Speak,
     /// 作为（台账 §1）。
-    #[serde(rename = "act", alias = "use_tool")]
+    #[serde(rename = "act")]
     Act,
 }
 
@@ -1818,11 +1815,11 @@ mod tests {
     /// 第四步当时只改类型名、线上保留旧拼写（`send_message` / `use_tool`），因为
     /// 那时还没有查过"这些字符串到底有没有落盘"。第五步查过了：**没有**——能力每轮
     /// 现建、不落盘，`PlannerInput` 也不进提示词，所以换拼写没有任何历史数据会读不出。
-    /// 旧拼写保留为**读别名**：序列化过的旧计划、旧宿主配置仍然读得懂。
+    /// 第五步的数据归一化之后，别名也一并删掉了：**一个概念只有一个拼写**。
     ///
-    /// 这条测试同时钉住三件事：新拼写、旧拼写可读、以及"写出去的是新词"。
+    /// 这条测试钉住两件事：写出去与读回来都只有新词，旧拼写读不出来。
     #[test]
-    fn the_capability_wire_uses_the_collapsed_vocabulary_and_reads_the_old_one() {
+    fn the_capability_wire_has_one_spelling_per_concept() {
         // 写出去的是新词。
         assert_eq!(
             serde_json::to_value(ActionCapability::Speak).expect("serialize"),
@@ -1832,22 +1829,13 @@ mod tests {
             serde_json::to_value(ActionCapability::Act).expect("serialize"),
             serde_json::json!("act")
         );
-        // 旧拼写仍然读得懂（三个都读回新变体）。
-        assert_eq!(
-            serde_json::from_value::<ActionCapability>(serde_json::json!("send_message"))
-                .expect("old spelling"),
-            ActionCapability::Speak
-        );
-        assert_eq!(
-            serde_json::from_value::<ActionCapability>(serde_json::json!("reach_out"))
-                .expect("old spelling"),
-            ActionCapability::Speak
-        );
-        assert_eq!(
-            serde_json::from_value::<ActionCapability>(serde_json::json!("use_tool"))
-                .expect("old spelling"),
-            ActionCapability::Act
-        );
+        // 旧拼写读不出来：能力从不落盘，没有需要迁就的历史数据。
+        for legacy in ["send_message", "reach_out", "use_tool"] {
+            assert!(
+                serde_json::from_value::<ActionCapability>(serde_json::json!(legacy)).is_err(),
+                "旧拼写 {legacy} 不该还能读出来"
+            );
+        }
         // 显示名与线上名一致：日志不再出现旧词汇。
         assert_eq!(ActionCapability::Speak.as_str(), "speak");
         assert_eq!(ActionCapability::Act.as_str(), "act");

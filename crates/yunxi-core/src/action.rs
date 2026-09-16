@@ -324,7 +324,6 @@ impl<'de> Deserialize<'de> for SpeakAction {
         #[serde(deny_unknown_fields)]
         struct Wire {
             target: SpeakTarget,
-            #[serde(default)]
             medium: SpeakMedium,
             content: MessageContent,
             is_turn_output: bool,
@@ -625,12 +624,11 @@ impl<'de> Deserialize<'de> for ActAction {
 pub enum ProposedAction {
     /// 表达（台账 §1）。
     Speak(SpeakAction),
-    /// 作为（台账 §1）。
     /// 作为（台账 §1）：宿主声明的能力。
     ///
-    /// 线上取值从 `use_tool` 改成 `act`，旧拼写仍可读（别名）——它不落盘，
-    /// 但意图与动作会被序列化过，读兼容比改名本身更重要。
-    #[serde(rename = "act", alias = "use_tool")]
+    /// 线上取值是收口后的 `act`。**没有别名**：动作不落盘，序列化它的两端
+    /// （模型输出与端口调用）都在本仓、一起发布，留旧拼写只会多出第二个名字。
+    #[serde(rename = "act")]
     Act(ActAction),
     Noop,
 }
@@ -1172,14 +1170,14 @@ mod tests {
             other => panic!("解出来不是 Speak: {other:?}"),
         }
 
-        // 老动作载荷（没有 medium）必须当成消息。
-        let legacy = encoded.replace(",\"medium\":\"call\"", "");
-        assert_ne!(legacy, encoded, "老载荷构造失败，判据失效");
-        let decoded: ProposedAction = serde_json::from_str(&legacy).expect("老载荷该能读");
-        match decoded {
-            ProposedAction::Speak(decoded) => assert_eq!(decoded.medium, SpeakMedium::Message),
-            other => panic!("解出来不是 Speak: {other:?}"),
-        }
+        // 没有 medium 的动作载荷**读不出来**：动作不落盘，两端同仓同发，
+        // 少一个字段就是坏载荷，不该按一个猜出来的媒介继续走。
+        let missing_medium = encoded.replace(",\"medium\":\"call\"", "");
+        assert_ne!(missing_medium, encoded, "缺字段载荷构造失败，判据失效");
+        assert!(
+            serde_json::from_str::<ProposedAction>(&missing_medium).is_err(),
+            "缺 medium 的动作载荷必须读不出来"
+        );
     }
 
     #[test]

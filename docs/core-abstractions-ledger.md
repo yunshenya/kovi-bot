@@ -322,7 +322,7 @@ status           TEXT NOT NULL CHECK (status IN ('prepared','committed','sent','
 | 表 / 列 | 存的内容 | 风险 |
 |---|---|---|
 | `yunxi_decision_records.record` (JSONB) | `DecisionRecord { disposition: DecisionDisposition, selected_action: Option<DecisionActionKind>, .. }` | 改名即老记录读不出。**有 `expires_at`**，可倚赖过期 |
-| `yunxi_expectations.expected_event` / `.payload` (JSONB) | `PlanExpectation::ExpectEvent { event_type: EventType, .. }` | `EventType` 取值已落盘。**`expires_at` 可为 NULL**（可长期存活）→ 需要 serde alias 读兼容，不能只靠过期 |
+| `yunxi_expectations.expected_event` / `.payload` (JSONB) | `PlanExpectation::ExpectEvent { event_type: EventType, .. }` | `EventType` 取值已落盘（**全库唯一落盘 `EventType` 的列**，§15）。**`expires_at` 可为 NULL**（可长期存活）→ 改这个枚举的取值会影响长期存活的期望，不能只靠过期 |
 | `yunxi_plans.payload` (JSONB) | 计划载荷 | 需查是否含动作种类 |
 | `yunxi_executive_snapshots.snapshot` (JSONB) | 执行态快照 | 需查是否含期望/计划 |
 
@@ -1022,6 +1022,8 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   - `DecisionActionKind`：`SendMessage`/`ReachOut` → **`Speak`**（两者都读回它）、
     `UseTool` → **`Act`**；四个承诺类是**历史取值，保留可读**。JSONB 无取值 CHECK，
     所以 serde 别名就是全部代价：**零迁移、零回填、零停写**。
+    （**2026-09-16 晚起这条不再成立**：数据归一化之后别名与历史变体都已删除，Core 侧
+    不留任何读兼容。见 §15——历史记录保留原样，不回头改写。）
 - **一处有意的信息收窄**：决策记录不再区分"回复"与"主动接触"（两者都记 `speak`）。
   这个区分正是"同一个动作两个变体"的产物（§2.2）；"送给谁"从来不在这条记录里，
   真正发出去了的东西由投递账本记（`target_kind`）。已写进 `runtime.rs` 的注释。
@@ -1162,13 +1164,13 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 | 2 | `message.recall` 归哪 | **作为**（按 §1.2：Core 只需授权与路由，不需要理解内容语义）。今天它是宿主工具，本次未改 |
 | 3 | `group.message.send` / `private.message.send` 是否并进 `Speak` | **不并**。见 §13.2 第二步 |
 | 4 | `CHECK` 约束怎么过渡 | **不需要过渡**：核实后发现唯一有 CHECK 的那张表（投递账本）的取值是指纹哈希输入，不该改名（§5.1）。决策记录在 JSONB 里、无取值 CHECK，serde 别名即可 |
-| 5 | `EventType` 改名怎么办 | **19 个既有取值不动**：逐个核过，没有一个是过时词汇（都描述事件本身），改它只会撞上 `yunxi_expectations`。知觉侧改为只**新增** `HostDeclared` |
+| 5 | `EventType` 改名怎么办 | **19 个既有取值不动**：逐个核过，没有一个是过时词汇（都描述事件本身），改它只会撞上 `yunxi_expectations`。知觉侧改为只**新增** `HostDeclared`。**2026-09-16 晚修正**：`call_ended` 随通话种类删除，剩 18 个——它不是"改名"，是这个取值不再存在（见 §15） |
 | 6 | 沉默的载体 | **两个都留、各给名字**：`ActionClass::Silence`（动作侧）与 `DecisionDisposition::Silent`（计划侧）。合并会逼计划层构造假动作 |
 | 7 | `ReachOut` 这个概念名是否保留 | **Core 抽象里不保留**：`ReachOutIntent` / `ReachOutAction` / `ReachOutMedium` 已删。宿主侧"主动接触"的词汇保留（见 13.3 第 6 条） |
 | 8 | 知觉侧要不要一起做 | **做了**（第六步）：只加宿主声明通道，现有取值一个没动。见 §13.2 |
 | 9 | 表达的目标集封闭还是有限开放 | **封闭**：`SpeakTarget::{Conversation, Person}`，只含 Core 真正会推理的东西；其余落点走"作为"（§6.3 的倾向） |
 | 10 | 两套失败语义要不要拆开出口类型 | **拆了**（`Expression(ExpressionOutcome) \| Act(ActOutcome) \| Deferred`），并配了"形状必须匹配动作类别"的 fail-closed 校验。见 §6.4 的注记与 §13.2 第七步；编译期不可表达仍留作独立决定 |
-| 11 | 历史落盘取值怎么办 | **分两类**：能改的（决策记录）改成新词 + 保留旧词读别名、**不回填**；不能改的（投递账本）冻结并加测试钉住。第四步当时"只改类型名"是因为还没查过数据，第五步查清了 |
+| 11 | 历史落盘取值怎么办 | **分两类**：能改的（决策记录）先改成新词、**把数据归一化掉**，然后再**删掉别名与四个历史变体**——Core 不留读兼容；不能改的（投递账本）冻结并加测试钉住。第四步"只改类型名"是因为还没查过数据，第五步查清并迁移，收尾时清掉兼容层（见 §15） |
 | 12 | Core 缺的那半强制机制什么时候补 | **第一步就补了**，见 §13.1 第 2 条 |
 | 13 | 五个还是六个 | **五个**（路 A），见 §13.1 第 1 条 |
 | — | **知觉的注意力档归谁定**（§1.3 的歧义） | **宿主声明它落在哪一档，Core 拥有四档的语义与后果**——与输出侧 `effect` 由宿主声明对称。见 §1.3 的注记与 §13.2 第六步 |
@@ -1198,9 +1200,11 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 
 - Core **删除**：`WorldEventKind::CallEnded`、`CallEndedEvent`、`CallOutcome`（结局枚举）、
   `event_type()` 映射、注意力分支，以及随类型一起失效的两个测试。
-- Core **保留** `EventType::CallEnded`：它是**读兼容令牌**，没有任何东西再产出它，但部署前
-  那个二进制可能刚把一条 `call_ended` 写进有界工作状态，删掉整份快照就读不出来。与
-  `DecisionActionKind` 的四个历史取值同一个道理，测试里也写了这条理由。
+- ~~Core **保留** `EventType::CallEnded` 作读兼容令牌~~ —— **当天的判断是错的，已删**：
+  我当时以为"部署前的二进制可能刚把一条 `call_ended` 写进有界工作状态，删掉整份快照就
+  读不出来"。事后核实，`EventType` **根本不落盘**：有界工作状态只在内存（CLI 的本地状态
+  文件只存 memories/open_loops/affects/relations），唯一持久化 `EventType` 的地方是
+  `yunxi_expectations.expected_event`，而生产库 0 行。所以删除它是零代价的，见 §15。
 - 宿主**新增** `plugins/model/src/yunxi/host_perception.rs`：一张宿主自己的声明表——种类名
   （`qq.call.ended`）、档位判据、摘要、以及"要她做点什么时"的话术。`CallOutcome` 也搬到这里。
 - 宿主三个消费点（`baseline_disposition`、路由、提示词）全部改成**读声明**，不再各自读一个
@@ -1260,3 +1264,70 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 2. **还没有第二个宿主知觉种类**：通道现在有一个真实使用者，其余候选（群成员变动、戳一戳、
    消息撤回、通话中途状态、世界传感器）都还没接。接一个的成本是**只动 `host_perception.rs`**。
 3. **§137.2 / §137.5 之外没再逐句核对**：这一轮只改了§137 的动作名与受影响行。
+
+---
+
+## 15. Core 侧不留任何兼容（2026-09-16 晚，用户点名）
+
+原则：**一个概念只有一个拼写**。Core 不是对外 API——能产出这些取值的只有本仓的宿主与
+CLI，而且和 Core 同一个二进制一起发布。留第二套词汇、死变体和"缺字段就按缺省读"的写法，
+换来的是"这个概念现在叫什么"没有唯一答案，以及升级窗口里两边语义分叉。
+
+### 15.1 删掉的（词汇类兼容）
+
+| 位置 | 删了什么 | 为什么可以删 |
+|---|---|---|
+| `event.rs` | `EventType::CallEnded` | 通话结束已走宿主声明通道，没有任何东西再产出它。**它也不落盘**：全库唯一持久化 `EventType` 的列是 `yunxi_expectations.expected_event`，生产库 0 行；有界工作状态只在内存（CLI 本地状态文件只存 memories/open_loops/affects/relations）。§14.2 当时"保留它作读兼容令牌"的理由是**错的**，这里更正 |
+| `executive/decision_record.rs` | `DecisionActionKind` 的四个历史变体（`create_open_loop` / `resolve_open_loop` / `start_goal` / `cancel_goal`） | 第三步之后没有任何代码产出它们；生产库 0 行 |
+| `executive/decision_record.rs`、`arbiter.rs`、`action.rs`、`intent.rs` | 全部 7 处 `serde alias`（`send_message` / `reach_out` / `use_tool`） | 第五步的数据归一化已经把库里已有的旧拼写全部改写过来（生产库旧值归零），别名不再有读者 |
+| `event.rs` | 4 处只服务于旧载荷的字段缺省：`continuation_to_agent`、`visible_reply_allowed`、`ToolCompletedEvent.{output,requires_follow_up}`、`ToolFailedEvent.{detail,requires_follow_up}` | 字段是"总会序列化"的（没有 `skip_serializing_if`），所以缺省只在读旧载荷时起作用；宿主与 Core 同仓同发，没有旧载荷 |
+| `action.rs`、`intent.rs` | `SpeakAction` / `CognitiveIntent` 的 `medium`、`notification_policy` 缺省 | 同上：动作与意图都是在线的，不落盘 |
+
+**行为变化（一处，且是有意的）**：旧拼写与缺字段载荷现在**读失败**，而不是被宽容成某个
+缺省。这不是退化——它把"库里还有没归一化的值"从一个静默的猜测量变成一个响亮的错误。
+
+### 15.2 保留的（不是同一类东西）
+
+- **21 处与 `skip_serializing_if` 配对的 `#[serde(default)]`**：序列化会省略它们，所以
+  反序列化必须能补回来——这是**往返所必需**，不是兼容。`MessageContent` 的
+  `attachments`/`voice`/`sing`/`sticker` 就在这一组里（`{"text":"x"}` 必须能读回一个纯文本）。
+- **落盘文档里的字段缺省**（`working_memory`、`mind/snapshot`、`executive/{plan,outgoing,conflict}`、
+  `SelfEfficacyEvidence` 等）：这是**状态文档长出字段的方式**。删掉它们等于宣布"任何一份
+  旧状态文档都必须已经含有今天才加的字段"——那正是 §14.3 刚修掉的那种部署楔子，
+  只不过换了个方向。
+- **宿主的 `DeliveryActionKind`（`send_message` / `reach_out`）**：它不是兼容，是**持久化
+  指纹的哈希输入**（§5.1），改了会让 1997 行历史账本无法重算指纹。而且它在宿主侧，不在 Core。
+
+判据一句话：**`default` 与 `skip_serializing_if` 配对 ⇒ 结构性；单独出现在总会序列化的
+字段上 ⇒ 兼容**。76 处"单独"里只有上表那几处是文档明说为旧载荷服务的,其余是落盘文档的
+字段演化。
+
+### 15.3 怎么验的
+
+- **3 处变异验证**（都在删完之后再加回去，确认守卫会咬）：
+  ① 给 `DecisionActionKind::Speak` 加回 `alias = "send_message"` → `decision_records_have_exactly_one_persisted_spelling_per_concept` 变红；
+  ② 给 `ToolCompletedEvent.output` 加回 `#[serde(default)]` → `tool_events_require_every_field` 变红；
+  ③ 给 `CognitiveIntent` 的 `Wire::Speak.medium` 加回缺省 → `tool_intents_have_one_spelling_and_no_field_defaults` 变红。
+- **变异验证暴露了两个守卫自身的漏洞，都已修**：原来"一次删两个字段"和"手写一条本来
+  就不合法的载荷"这两种写法，在只加回**一个**缺省时都不会失败（别的字段还缺着/载荷本来就
+  不合法）。现在都改成**逐字段**、并且**从一条完整载荷里拿掉字段**。教训与 §1.2.1 的两半
+  机制同源：守的是"逐个"，就不能图省事一次验一批。
+- **数据面复核**（只读）：全库逐列扫描 `call_ended` = 0 处；`yunxi_expectations` 0 行；
+  `yunxi_executive_snapshots` 1 行；有界工作状态不落盘（无对应表）。
+- 全仓测试、`clippy`、`fmt` 全绿。
+
+**唯一的上线前置条件**（因为它是"删除"，不是"新增"）：部署新二进制之前确认期望表里没有
+指向 `call_ended` 的模式——
+
+```sql
+SELECT count(*) FROM yunxi_expectations WHERE expected_event::text LIKE '%call_ended%';
+```
+
+实测 0。若不为 0，那些期望永远无法被兑现（事件类型已经不存在），应删除这些行；这不是
+"改写历史"，而是清掉一条不可能满足的等待。
+
+### 15.4 这一轮之后剩下的
+
+- **§15.2 那两类保留项**：它们是结构性的，不是兼容。若哪天要把落盘文档的字段缺省也去掉，
+  那是一次**独立的、带数据核对**的改动（每一份历史文档都必须已经含有今天才加的字段），
+  不该混在"清兼容"里做。
