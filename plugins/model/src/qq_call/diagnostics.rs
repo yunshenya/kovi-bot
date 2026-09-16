@@ -121,9 +121,17 @@ pub(super) fn last_call_duration_secs() -> u64 {
 
 /// 标记这次通话已经进房（桥把音频设备接好了）。
 pub(super) fn mark_connected() {
+    mark_connected_at(Local::now());
+}
+
+/// 以指定的进房时刻标记"这通进过房"。
+///
+/// 用于"接通与结束都发生在宿主观测之外"的收尾（进程重启撞上一通已经结束的通话）：
+/// 那时按 `now()` 记会把时长说成 0 秒，而桥的时间戳里有真实答案。
+pub(super) fn mark_connected_at(when: chrono::DateTime<Local>) {
     with_last_call(|slot| {
         if let Some(trace) = slot.as_mut() {
-            trace.connected_at = Some(Local::now());
+            trace.connected_at = Some(when);
         }
     });
 }

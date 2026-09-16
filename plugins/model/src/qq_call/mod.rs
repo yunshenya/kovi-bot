@@ -46,6 +46,115 @@ const DIAL_CONFIRM_WINDOW: Duration = Duration::from_secs(6);
 /// 而不是各处再写一遍 `6`：抄出来的那份永远不会跟着上面改。
 pub(crate) const DIAL_CONFIRM_WINDOW_SECS: u64 = DIAL_CONFIRM_WINDOW.as_secs();
 
+/// 外呼"进房之后又结束"的宽限窗。
+///
+/// 实测（2026-09-16 12:42:22）：AVSDK `20004`（进房）把桥的相位设成 `connected`，
+/// **125 毫秒后**一条 S2C destroy 又把它改写成 `ended` 并写下 `endedAt`。那条 destroy
+/// 是房间建立过程中的信令，不是挂断；没有宽限窗的话，每一通正常接通的外呼都会被
+/// 立刻判成"已经挂断"，而且她根本来不及开口。
+const OUTGOING_END_GRACE: Duration = Duration::from_secs(3);
+
+/// 外呼期间问桥"进过房没有"的最小间隔。
+///
+/// `/v1/status` 比 `/v1/calls/current` 重（带事件与输出轨迹），而接通早一两秒不影响
+/// 会话质量，所以对它的轮询比主轮询稀。
+const ROOM_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 把桥的 ISO 8601 时间戳解析成时刻；解析不了返回 `None`。
+fn parse_bridge_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&chrono::Utc))
+}
+
+/// 这通外呼是不是**已经接通**：桥在本次拨号之后进过房。
+///
+/// 为什么不看相位：进房写下的 `connected` 会被紧随其后的 destroy 覆盖掉（见
+/// `OUTGOING_END_GRACE`），轮询抓不到；`enterRoomOutputAt` 是持久时间戳，抓得到。
+///
+/// 判据要求"进房时刻晚于**本次**拨号时刻"，这样上一通留下的旧时间戳不会被当成本次
+/// 接通；任一侧解析不出来都算没接通——宁可少说，不要凭空宣称接通。
+fn outgoing_answered(dialed_at: Option<&str>, room_entered_at: Option<&str>) -> bool {
+    let (Some(dialed), Some(room)) = (dialed_at, room_entered_at) else {
+        return false;
+    };
+    match (parse_bridge_time(dialed), parse_bridge_time(room)) {
+        (Some(dialed), Some(room)) => room > dialed,
+        _ => false,
+    }
+}
+
+/// 进房之后这条 `endedAt` 是否已经出了宽限窗——出了才算这通真的结束。
+fn outgoing_ended_after_grace(room_entered_at: &str, ended_at: &str) -> bool {
+    let (Some(room), Some(ended)) = (
+        parse_bridge_time(room_entered_at),
+        parse_bridge_time(ended_at),
+    ) else {
+        return false;
+    };
+    let grace = chrono::Duration::from_std(OUTGOING_END_GRACE).unwrap_or_default();
+    ended.signed_duration_since(room) >= grace
+}
+
+/// 认一认"这是哪一通外呼"：桥的拨号时刻，缺失时退回回执时刻。
+///
+/// 调度器靠它把"已经收尾过的那一通"记下来。**必须有这个身份**：`enterRoomOutputAt`
+/// 是时间戳，通话结束后不会被清空，不认这一通的话下一轮会把它当成"刚接通"，
+/// 于是同一通电话被反复开会话。
+fn outgoing_call_key(state: &CallState) -> Option<String> {
+    state
+        .dialed_at
+        .clone()
+        .or_else(|| state.dial_reached_at.clone())
+}
+
+/// 这通外呼此刻是什么状态——只看持久时间戳，不看相位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutgoingDisposition {
+    /// 还没接通（回执可能已到，但桥没进过房）。
+    NotYetAnswered,
+    /// 接通了，而且看起来还在通 → 该起会话。
+    Live,
+    /// 接通了，但**已经结束**：进房之后出现了一条出了宽限窗的 `endedAt`。
+    ///
+    /// 单独列出来是因为"接通"与"结束"都发生在两次轮询之间时，绝不能拿它当
+    /// "刚接通"去开会话——那会对着一个已经没人的房间说上几十秒。
+    Over,
+}
+
+/// 判定这通外呼的状态。任一侧时间戳解析不出来都退回"还没接通"：宁可少说，
+/// 也不要凭空宣称接通或结束。
+fn outgoing_disposition(state: &CallState, room_entered_at: Option<&str>) -> OutgoingDisposition {
+    if !outgoing_answered(state.dialed_at.as_deref(), room_entered_at) {
+        return OutgoingDisposition::NotYetAnswered;
+    }
+    let room = room_entered_at.unwrap_or_default();
+    match state.ended_at.as_deref() {
+        Some(ended) if outgoing_ended_after_grace(room, ended) => OutgoingDisposition::Over,
+        _ => OutgoingDisposition::Live,
+    }
+}
+
+/// 这一通是不是本进程看着拨出去的。
+///
+/// 桥的通话对象会跨进程存活（§18 的同一个坑），开机第一轮读到的 `dialedAt` 可能是
+/// 上一通、甚至是几小时前那通的；那一通无论如何都不该被当成"刚刚接通"去起会话，
+/// 也不该被当成"刚刚没人接"报给 Core。
+fn dial_is_after(dialed_at: Option<&str>, started: chrono::DateTime<chrono::Utc>) -> bool {
+    parse_bridge_time(dialed_at.unwrap_or_default()).is_some_and(|dialed| dialed >= started)
+}
+
+/// 桥的两个时间戳之间差了多久（用于"本进程没参与"的那一通算时长）。
+fn call_duration_between(from: &str, to: &str) -> Option<Duration> {
+    let (from, to) = (parse_bridge_time(from)?, parse_bridge_time(to)?);
+    to.signed_duration_since(from).to_std().ok()
+}
+
+/// 把桥的时间戳换成本地时刻（写进通话摘要用）。
+fn bridge_time_local(value: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    parse_bridge_time(value).map(|parsed| parsed.with_timezone(&chrono::Local))
+}
+
 /// 私聊指令 `#通话自检 [问题]` 的实现：不通话也能验证电话里的工具链路。
 ///
 /// 试跑：清单与真通话一致（否则验不出"她本来会不会调"），但只有只读工具真跑，
@@ -602,6 +711,16 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
     // 这一次通话是否已经记进"最近一次通话"摘要，避免桥在同一阶段反复上报时
     // 覆盖第一次来电的时间。
     let mut traced = false;
+    // 已确认"我们自己这通外呼进过房"的时间戳；会话跑完就清空。
+    let mut outgoing_room: Option<String> = None;
+    // 上一次问桥"进过房没有"的时刻（`/v1/status` 比主轮询重，要节流）。
+    let mut last_room_probe: Option<std::time::Instant> = None;
+    // 已经处理完的那一通（会话跑过、或已报无人接听）。**必须记**：`enterRoomOutputAt`
+    // 是时间戳，不会随通话结束而清空，不认这一通的话下一轮会把它再当成"刚接通"，
+    // 于是同一通电话被反复开会话。
+    let mut outgoing_settled: Option<String> = None;
+    // 调度器起来的时刻：它之前的通话不属于"我们看到的"（桥的通话对象跨进程存活）。
+    let scheduler_started = chrono::Utc::now();
 
     loop {
         match client.current_call().await {
@@ -609,6 +728,155 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                 last_error = None;
                 last_error_at = None;
                 let phase = state.phase();
+                // 外呼与来电是两套判据：桥给外呼的 `phase` 不能用（进房的 `connected`
+                // 会被紧随其后的 destroy 覆盖，见 `OUTGOING_END_GRACE`），只能看
+                // `dialedAt` / `enterRoomOutputAt` / `endedAt` 这几个持久时间戳。
+                if let Some(dialed) = state.dialed_uin {
+                    let key = outgoing_call_key(&state);
+                    // 这一通是不是**本进程看着拨出去**的。桥的通话对象跨进程存活，开机
+                    // 第一轮读到的可能是上一通甚至几小时前那通——它既不该被当作"刚接通"
+                    // 去起会话，也不该被当作"刚刚没人接"报给 Core（同 §18 的判据）。
+                    let fresh = dial_is_after(state.dialed_at.as_deref(), scheduler_started);
+                    if !fresh && key.is_some() {
+                        // 不属于我们看到的这一段：记下来、别再反复探测。
+                        outgoing_settled = key.clone();
+                    }
+                    if key.is_some() && key == outgoing_settled {
+                        // 这一通已经收尾过了（桥会在同一个终态上反复上报），等下一次拨号。
+                        kovi::tokio::time::sleep(poll_interval).await;
+                        continue;
+                    }
+                    if outgoing_room.is_none() {
+                        let due = last_room_probe
+                            .map(|at| at.elapsed() >= ROOM_PROBE_INTERVAL)
+                            .unwrap_or(true);
+                        // 桥说这通结束了就把探测提前到这一轮，别等节流窗。
+                        let looks_over = phase == CallPhase::Ended || state.ended_at.is_some();
+                        let mut probed: Option<OutgoingDisposition> = None;
+                        // 这一轮读到的进房时间：最终判成什么都要留一份，"接通但已结束"
+                        // 那条路要靠它算时长。
+                        let mut probed_room: Option<String> = None;
+                        if due || looks_over {
+                            last_room_probe = Some(std::time::Instant::now());
+                            match client.room_entered_at().await {
+                                Ok(room) => {
+                                    let disposition = outgoing_disposition(&state, room.as_deref());
+                                    if disposition != OutgoingDisposition::NotYetAnswered {
+                                        probed_room = room.clone();
+                                    }
+                                    if disposition == OutgoingDisposition::Live {
+                                        outgoing_room = room;
+                                    }
+                                    probed = Some(disposition);
+                                }
+                                // 桥抖了一下：这一轮什么都不下结论——尤其不能报"没接通"。
+                                Err(error) => {
+                                    let message = error.to_string();
+                                    if last_error.as_deref() != Some(message.as_str()) {
+                                        eprintln!(
+                                            "[WARN] QQ 语音通话无法读取桥的进房时间: {message}"
+                                        );
+                                        last_error = Some(message);
+                                    }
+                                }
+                            }
+                        }
+                        if outgoing_room.is_none() && looks_over && fresh {
+                            match probed {
+                                // 确认过：本次拨号之后桥没进过房，而这通已经结束 → 真的没人接。
+                                // 这正是"她主动打了但没接通，要不要改发消息"要报给 Core 的那条。
+                                Some(OutgoingDisposition::NotYetAnswered) => {
+                                    println!("[INFO] QQ 语音通话外呼无人接听: peer={dialed}");
+                                    diagnostics::note_call_ended("外呼无人接听");
+                                    record_core_call_ended(
+                                        &state,
+                                        diagnostics::last_call_allowed(),
+                                        false,
+                                        false,
+                                    )
+                                    .await;
+                                    outgoing_settled = key.clone();
+                                    observed_phase = phase;
+                                }
+                                // 进过房、但已经结束：不能拿它当"刚接通"去开会话（那会对着
+                                // 没人的房间说几十秒）。时长按**桥的时间戳**算，不用 `now()`。
+                                Some(OutgoingDisposition::Over) => {
+                                    if let (Some(room), Some(ended)) =
+                                        (probed_room.as_deref(), state.ended_at.as_deref())
+                                    {
+                                        let duration = call_duration_between(room, ended);
+                                        println!(
+                                            "[INFO] QQ 语音通话外呼已结束（本进程未参与会话，时长 {} 秒）: peer={dialed}",
+                                            duration.map(|value| value.as_secs()).unwrap_or(0)
+                                        );
+                                        diagnostics::begin_call(Some(dialed), None, true);
+                                        if let Some(entered) = bridge_time_local(room) {
+                                            diagnostics::mark_connected_at(entered);
+                                        }
+                                        diagnostics::finish_call("外呼结束", duration);
+                                        record_core_call_ended(
+                                            &state,
+                                            diagnostics::last_call_allowed(),
+                                            true,
+                                            false,
+                                        )
+                                        .await;
+                                        outgoing_settled = key.clone();
+                                        observed_phase = phase;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(room) = outgoing_room.take() {
+                        // 接通了：从这一刻起由会话接管，她终于能在电话里说话。
+                        println!("[INFO] QQ 语音通话外呼已接通（进房 {room}）: peer={dialed}");
+                        // 外呼同样要开一份通话摘要：会话收尾时把**真实时长**写进去，
+                        // 否则报到 Core 的永远是"0 秒"（`finish_call` 只改已有记录）。
+                        // 授权在拨号前已经查过，所以这里记 `true`。
+                        diagnostics::begin_call(Some(dialed), None, true);
+                        diagnostics::mark_connected();
+                        // 外呼没有"来电者"：用桥记下的被叫号当对端，否则会按未知来电
+                        // 处理并婉拒——等于自己拒接自己。
+                        let mut effective = state.clone();
+                        effective.caller_uin = Some(dialed.to_string());
+                        effective.caller_name = None;
+                        let opening = take_opening(dialed);
+                        let liveness = session::SessionLiveness::OutgoingRoom {
+                            entered_at: room,
+                            ended_at_at_start: state.ended_at.clone(),
+                        };
+                        if let Err(error) = session::run(
+                            Arc::clone(&bot),
+                            &config,
+                            &client,
+                            &effective,
+                            opening,
+                            liveness,
+                        )
+                        .await
+                        {
+                            eprintln!("[ERROR] QQ 语音通话异常结束: {error}");
+                        }
+                        // 会话结束就是这通结束：报一次（diagnostics 里有会话写的真实时长）。
+                        record_core_call_ended(
+                            &state,
+                            diagnostics::last_call_allowed(),
+                            true,
+                            false,
+                        )
+                        .await;
+                        outgoing_settled = key;
+                        observed_phase = CallPhase::Idle;
+                        identity = None;
+                        handled = false;
+                        traced = false;
+                        last_room_probe = None;
+                    }
+                    kovi::tokio::time::sleep(poll_interval).await;
+                    continue;
+                }
                 if phase != observed_phase {
                     report_phase_change(
                         phase,
@@ -643,9 +911,16 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                         }
                         // 外呼时存下的开场白在这里被取走；来电没有存过，取到 None。
                         let opening = state.dialed_uin.and_then(take_opening);
-                        if let Err(error) =
-                            session::run(Arc::clone(&bot), &config, &client, &effective, opening)
-                                .await
+                        // 走到这里的都是来电：外呼在上面那条分支里就接管了。
+                        if let Err(error) = session::run(
+                            Arc::clone(&bot),
+                            &config,
+                            &client,
+                            &effective,
+                            opening,
+                            session::SessionLiveness::IncomingPhase,
+                        )
+                        .await
                         {
                             eprintln!("[ERROR] QQ 语音通话异常结束: {error}");
                         }
@@ -836,11 +1111,10 @@ async fn report_phase_change(
         CallPhase::Ended => {
             match state.dialed_uin {
                 Some(_) => {
-                    // 呼出的通话不会让桥进入 ringing/connected，所以走到 ended 是正常收尾，
-                    // 不是"来电没接住"。
-                    println!(
-                        "[INFO] QQ 语音通话外呼已收尾: {label}（呼出的通话不进振铃/进房，属正常）"
-                    );
+                    // 兜底分支：外呼现在在调度器里就被接管了（它的相位不可用，见
+                    // `OUTGOING_END_GRACE`），走不到这里。留着是为了让"带着 `dialedUin`
+                    // 走到 `Ended`"仍然有个明确说法，而不是落进"来电没接住"。
+                    println!("[INFO] QQ 语音通话外呼已收尾: {label}");
                     diagnostics::note_call_ended("外呼收尾");
                 }
                 None => {
@@ -899,6 +1173,10 @@ mod tests {
         dials: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
         reached: std::sync::Arc<std::sync::atomic::AtomicBool>,
         phase: std::sync::Arc<std::sync::Mutex<String>>,
+        /// 三个持久时间戳：外呼的判据全在它们身上（相位对不通）。
+        dialed_at: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        ended_at: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        enter_room: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     }
 
     struct FakeBridge {
@@ -916,9 +1194,13 @@ mod tests {
                 dials: Arc::new(Mutex::new(Vec::new())),
                 reached: Arc::new(AtomicBool::new(false)),
                 phase: Arc::new(Mutex::new("idle".to_string())),
+                dialed_at: Arc::new(Mutex::new(None)),
+                ended_at: Arc::new(Mutex::new(None)),
+                enter_room: Arc::new(Mutex::new(None)),
             };
             let app = axum::Router::new()
                 .route("/v1/calls/current", axum::routing::get(fake_current_call))
+                .route("/v1/status", axum::routing::get(fake_status))
                 .route("/v1/calls/dial", axum::routing::post(fake_dial))
                 .with_state(state.clone());
             let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -954,6 +1236,24 @@ mod tests {
         fn set_phase(&self, phase: &str) {
             if let Ok(mut current) = self.state.phase.lock() {
                 *current = phase.to_string();
+            }
+        }
+
+        /// 让桥把三个时间戳报出来：拨号时刻、结束时刻、最近一次进房时刻。
+        fn set_call_times(
+            &self,
+            dialed_at: Option<&str>,
+            ended_at: Option<&str>,
+            enter_room: Option<&str>,
+        ) {
+            for (slot, value) in [
+                (&self.state.dialed_at, dialed_at),
+                (&self.state.ended_at, ended_at),
+                (&self.state.enter_room, enter_room),
+            ] {
+                if let Ok(mut current) = slot.lock() {
+                    *current = value.map(str::to_owned);
+                }
             }
         }
     }
@@ -996,7 +1296,30 @@ mod tests {
             body["data"]["dialedUin"] = serde_json::json!(dialed);
             body["data"]["dialReachedAt"] = serde_json::json!("2026-09-16T00:00:00Z");
         }
+        if let Some(dialed_at) = state.dialed_at.lock().ok().and_then(|value| value.clone()) {
+            body["data"]["dialedAt"] = serde_json::json!(dialed_at);
+        }
+        if let Some(ended_at) = state.ended_at.lock().ok().and_then(|value| value.clone()) {
+            body["data"]["endedAt"] = serde_json::json!(ended_at);
+        }
         axum::Json(body).into_response()
+    }
+
+    /// 进房时刻只出现在 `/v1/status`（`call` 对象里没有），所以外呼的"接通"判据
+    /// 必须能从这个端点读到它。
+    async fn fake_status(
+        axum::extract::State(state): axum::extract::State<FakeBridgeState>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if !bridge_request_authorized(&headers, &state) {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        let enter_room = state.enter_room.lock().ok().and_then(|value| value.clone());
+        axum::Json(serde_json::json!({
+            "data": { "avHost": { "enterRoomOutputAt": enter_room } }
+        }))
+        .into_response()
     }
 
     async fn fake_dial(
@@ -1277,7 +1600,87 @@ mod tests {
         assert!(!is_missed_call(CallPhase::Idle, false));
     }
 
-    use super::bridge::{CallPhase, CallState};
+    use super::bridge::{BridgeClient, CallPhase, CallState};
+
+    /// 回归：2026-09-16 12:42 那通外呼——桥的相位是 `ended`（进房写下的 `connected`
+    /// 被 125 毫秒后那条 destroy 覆盖了），但**进房时间戳晚于本次拨号**，所以它是接通了。
+    ///
+    /// 改之前这里判成"没接通、0 秒"：她给用户发了"没接通"，而电话其实正连着；会话也
+    /// 因此从没启动，接通之后她那侧全程静音。
+    #[test]
+    fn a_phase_that_says_ended_does_not_undo_a_real_room_entry() {
+        use super::outgoing_answered;
+        let dialed = "2026-09-16T04:42:12.710Z";
+        let entered = "2026-09-16T04:42:22.264Z";
+        assert!(
+            outgoing_answered(Some(dialed), Some(entered)),
+            "进房晚于本次拨号就是接通"
+        );
+
+        // 上一通留下的旧进房时间戳不算本次接通。
+        assert!(!outgoing_answered(
+            Some(dialed),
+            Some("2026-09-13T14:29:33.608Z")
+        ));
+        // 缺一边、或者解析不出来，一律算"没接通"：宁可少说，不要凭空宣称接通。
+        assert!(!outgoing_answered(None, Some(entered)));
+        assert!(!outgoing_answered(Some(dialed), None));
+        assert!(!outgoing_answered(Some("not a time"), Some(entered)));
+        assert!(!outgoing_answered(Some(dialed), Some("not a time")));
+    }
+
+    /// 进房那一刻紧跟的 destroy 是房间建立的信令，不是挂断；出了宽限窗的才算。
+    #[test]
+    fn only_a_destroy_outside_the_grace_window_ends_an_outgoing_call() {
+        use super::outgoing_ended_after_grace;
+        let entered = "2026-09-16T04:42:22.264Z";
+        // 实测那条：进房后 125 毫秒。
+        assert!(!outgoing_ended_after_grace(
+            entered,
+            "2026-09-16T04:42:22.389Z"
+        ));
+        // 真正挂断：72 秒之后。
+        assert!(outgoing_ended_after_grace(
+            entered,
+            "2026-09-16T04:43:34.946Z"
+        ));
+        // 解析不了就不下结论（当作没结束，交给采集与时长上限兜底）。
+        assert!(!outgoing_ended_after_grace(entered, "nope"));
+    }
+
+    /// 进房时刻走 `/v1/status` 的 `avHost.enterRoomOutputAt`：替身把路径与形状一起钉住。
+    // 这把锁是**跨测试串行化**用的，整个测试期间必须持有（配置是进程级全局）。
+    // 测试内的任务不会去拿同一把锁，所以不存在「等自己」的死锁。
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn the_room_entry_time_is_read_from_the_status_endpoint() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let _serial = config::config_test_lock();
+            let bridge = FakeBridge::start().await;
+            let _config = BridgeConfigGuard::install(&bridge.base_url, "");
+            let client = BridgeClient::new(&config::get().qq_call().clone()).expect("桥客户端");
+
+            assert_eq!(
+                client.room_entered_at().await.expect("应能读状态"),
+                None,
+                "没进过房就是 None"
+            );
+            bridge.set_call_times(
+                Some("2026-09-16T04:42:12.710Z"),
+                Some("2026-09-16T04:42:22.389Z"),
+                Some("2026-09-16T04:42:22.264Z"),
+            );
+            assert_eq!(
+                client
+                    .room_entered_at()
+                    .await
+                    .expect("应能读状态")
+                    .as_deref(),
+                Some("2026-09-16T04:42:22.264Z")
+            );
+        });
+    }
 
     /// 本进程没见过的通话，收尾一律不报——这是 2026-09-16 那次的回归测试。
     ///
@@ -1376,6 +1779,52 @@ mod tests {
             take_dial(6000 + MAX_DIAL_RECORDS as i64 + 9),
             "最后写入的应该还在"
         );
+    }
+
+    /// 桥的通话对象跨进程存活：开机第一轮读到的 `enterRoomOutputAt` 可能是**上一通**
+    /// 留下的（它是时间戳，通话结束不会清空）。那一通既不能被当成"刚接通"去开会话，
+    /// 也不能被当成"刚刚没人接"。
+    #[test]
+    fn a_stale_outgoing_call_is_not_treated_as_a_fresh_answer() {
+        use super::{OutgoingDisposition, dial_is_after, outgoing_disposition};
+
+        let live: CallState = serde_json::from_str(
+            r#"{"phase":"ended","dialedUin":3052405886,"dialedAt":"2026-09-16T04:42:12.710Z","endedAt":"2026-09-16T04:42:22.389Z"}"#,
+        )
+        .expect("可解析");
+        let room = Some("2026-09-16T04:42:22.264Z");
+        assert_eq!(
+            outgoing_disposition(&live, room),
+            OutgoingDisposition::Live,
+            "进房后 125 毫秒那条 destroy 是建立信令，不算结束"
+        );
+
+        // 同一通真的结束之后（线上那次是 72 秒后）：接通了、但已经结束。
+        let over: CallState = serde_json::from_str(
+            r#"{"phase":"ended","dialedUin":3052405886,"dialedAt":"2026-09-16T04:42:12.710Z","endedAt":"2026-09-16T04:43:34.946Z"}"#,
+        )
+        .expect("可解析");
+        assert_eq!(
+            outgoing_disposition(&over, room),
+            OutgoingDisposition::Over,
+            "已结束的通话不能拿它当'刚接通'去开会话"
+        );
+
+        // 没进过房就是还没接通。
+        assert_eq!(
+            outgoing_disposition(&over, Some("2026-09-13T14:29:33.608Z")),
+            OutgoingDisposition::NotYetAnswered
+        );
+
+        // 新鲜度：调度器起来之前的拨号不属于"我们看到的这一段"。
+        let started = super::parse_bridge_time("2026-09-16T12:38:00Z").expect("时刻");
+        assert!(
+            !dial_is_after(Some("2026-09-16T04:42:12.710Z"), started),
+            "上一通不是本进程看着拨出去的"
+        );
+        assert!(dial_is_after(Some("2026-09-16T12:39:00Z"), started));
+        assert!(!dial_is_after(None, started));
+        assert!(!dial_is_after(Some("not a time"), started));
     }
 
     #[test]

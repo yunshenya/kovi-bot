@@ -105,6 +105,15 @@ pub struct CallState {
     /// 上面那次回执里对方的在线状态。
     #[serde(rename = "dialPeerOnline")]
     pub dial_peer_online: Option<bool>,
+    /// 我们拨出去的时刻（桥记的）。判断"这通外呼是哪一通"以它为准。
+    #[serde(rename = "dialedAt")]
+    pub dialed_at: Option<String>,
+    /// 桥记的结束时刻。
+    ///
+    /// **有值不等于这通结束了**：外呼进房后紧接着那条 S2C destroy 也会写它。
+    /// 真正要问的是"进房之后它有没有**再变过**"（见 `OUTGOING_END_GRACE`）。
+    #[serde(rename = "endedAt")]
+    pub ended_at: Option<String>,
 }
 
 impl CallState {
@@ -122,6 +131,28 @@ impl CallState {
     }
 }
 
+/// 桥的 AV Host 状态里与外呼"接通"有关的那一小块。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct AvHostState {
+    /// 最近一次**进入房间**的时刻（AVSDK `20004`）。
+    #[serde(rename = "enterRoomOutputAt")]
+    enter_room_output_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StatusData {
+    #[serde(rename = "avHost")]
+    av_host: AvHostState,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusEnvelope {
+    #[serde(default)]
+    data: StatusData,
+}
+
 #[derive(Debug, Deserialize)]
 struct Envelope {
     #[serde(default)]
@@ -132,6 +163,7 @@ struct Envelope {
 pub struct BridgeClient {
     http: reqwest::Client,
     endpoint: String,
+    status_endpoint: String,
     hangup_endpoint: String,
     dial_endpoint: String,
     token: String,
@@ -153,11 +185,13 @@ impl BridgeClient {
             .map_err(|error| anyhow::anyhow!("无法创建通话桥 HTTP 客户端: {error}"))?;
         let base = config.bridge_url().trim_end_matches('/').to_owned();
         let endpoint = format!("{base}/v1/calls/current");
+        let status_endpoint = format!("{base}/v1/status");
         let hangup_endpoint = format!("{base}/v1/calls/hangup");
         let dial_endpoint = format!("{base}/v1/calls/dial");
         Ok(Self {
             http,
             endpoint,
+            status_endpoint,
             hangup_endpoint,
             dial_endpoint,
             token,
@@ -214,6 +248,39 @@ impl BridgeClient {
             .await
             .map_err(|error| anyhow::anyhow!("通话桥返回了非法 JSON: {error}"))?;
         Ok(envelope.data)
+    }
+
+    /// 桥最近一次**进入房间**的时刻（`avHost.enterRoomOutputAt`）。
+    ///
+    /// 这是外呼唯一可用的"接通"证据。**相位不能用来判断外呼接通**：插件在收到
+    /// AVSDK `20004`（进房）时把 `phase` 设成 `connected`，但紧接着一条 S2C destroy
+    /// 会在几十毫秒内把它改写成 `ended`——2026-09-16 实测那一瞬只存在 125 毫秒，
+    /// 250 毫秒的轮询抓不到，于是"接通"被判成了"没接通"，她也因此从没开口。
+    /// `enterRoomOutputAt` 是时间戳：后来的进房只会把它覆盖成更新的值，不会丢。
+    ///
+    /// 它只出现在 `/v1/status`（`call` 对象里没有），而这个端点比 `/v1/calls/current`
+    /// 重（带事件与输出轨迹），所以只在"有外呼在飞"的时候问它。
+    pub async fn room_entered_at(&self) -> anyhow::Result<Option<String>> {
+        let response = self
+            .http
+            .get(&self.status_endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.token),
+            )
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("通话桥请求失败: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("通话桥返回 HTTP {}", status.as_u16()));
+        }
+        let envelope: StatusEnvelope = response
+            .json()
+            .await
+            .map_err(|error| anyhow::anyhow!("通话桥返回了非法 JSON: {error}"))?;
+        Ok(envelope.data.av_host.enter_room_output_at)
     }
 
     /// 请桥主动挂断当前通话。

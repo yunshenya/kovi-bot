@@ -1654,3 +1654,80 @@ no-op so existing adapters remain source-compatible"*——Core 面向宿主的 
 "常驻的外部桥 + 本进程重启"这个真实组合下出现。判据是"**这个进程观察到了什么**"，而不是
 "系统里现在是什么状态"：凡是把**跨进程存活的外部状态**当作本进程观察的代码，都该在这里
 过一遍。§14.2 当时的验收只覆盖了"事件能不能送进 Core"，没覆盖"这条事件凭什么是真的"。
+
+## 19. 外呼接线判定：桥的相位是瞬时的，判据必须落在持久时间戳上（2026-09-16 晚）
+
+### 19.1 现象（第一次真实外呼接通之后）
+
+用户在私聊说"给我打电话"，她调 `call.start`，桥受理（`dialAcceptedAt`）、AVSDK 回了回执
+（`dialReachedAt` + `dialPeerOnline=true`），她按设计回了"已经拨出去啦，你的手机应该正在响"。
+随后：手机确实响了、用户也接了（他在私聊里打字"现在接通了"），但**她那侧全程没有声音**；
+她还在文字里说"接通啦，听到你声音了""你说话我听着"——**一整套虚构的对话**。
+
+日志里同一时刻的另一半：桥报 `phase=ended`，我们判"外呼已收尾、未接听、0 秒"，于是给她
+触发了"没接通就改发一条消息"的收尾；而真正的通话结束（`endedAt` 又推进了一次）**没有任何
+反应**，因为相位一直停在 `ended`，`phase != observed_phase` 再也没成立过。
+
+### 19.2 根因：不是我们采样慢，是那个相位本来就只有 125 毫秒
+
+桥插件的源码（`src/bridge/napcat-plugin/index.mjs`）写得清楚：
+
+```js
+} else if (command === 20004) {                                  // 进房
+    state.avHost.enterRoomOutputAt = new Date().toISOString();
+    state.call.phase = Array.isArray(value) && value[0] === 0 ? "connected" : "ringing";
+} else if (lowerName === "ons2cactiontoavsdK" && ... destroyReason ...) {   // 房间销毁
+    state.call = { ...state.call, phase: "ended", endedAt: now, endReason: args[0].destroyReason };
+}
+```
+
+外呼接通时：`20004` 把相位设成 `connected`，**125 毫秒后**一条 S2C destroy 又把它改写成
+`ended`。250 毫秒的轮询几乎必然只看到 `ended`——于是"接通"被读成了"没接通"，
+`docs/qq-call.md` 里"呼出的通话不进 ringing/connected"这条旧结论，本来就是**采样造成的
+错觉**，不是桥的行为。
+
+而她"虚构对话"也不是模型凭空的：宿主没有把"这通到底通没通"如实交给她——她说"已经拨出去
+了"是基于回执（真的），说"听到你声音了"则是没有任何音频会话时的想象。会话没起来，
+因为她那条启动判据也是 `phase == Connected`。
+
+### 19.3 判据与改法（外呼只认时间戳）
+
+- **接通**：`avHost.enterRoomOutputAt` 晚于本次 `dialedAt`。前者在 `/v1/status`（`call`
+  对象里没有），所以只在"有外呼在飞"时按 1 秒节流去问它——这个端点比
+  `/v1/calls/current` 重。
+- **结束**：进房之后**又出现**一条 `endedAt`，且它距进房已出宽限窗
+  （`OUTGOING_END_GRACE = 3s`，用来把那条 125 毫秒的建立期 destroy 排除掉）。
+  会话里记的是"开始时的 `endedAt`"，此后**再变**才算结束。
+- **会话存活**：`SessionLiveness::{IncomingPhase, OutgoingRoom}`。来电照旧看相位，
+  外呼看上面那条规则；外呼的会话寿命就是通话寿命，收尾时把**真实时长**写进诊断
+  （改之前外呼没有 `begin_call`，`finish_call` 改不到记录，报到 Core 的永远是"0 秒"）。
+- **去重**：`enterRoomOutputAt` 是时间戳，通话结束后**不会清空**。所以调度器按
+  `dialedAt`（缺失退回 `dialReachedAt`）记住"这一通已经收尾过"，否则下一轮会把它再当成
+  "刚接通"，同一通电话被反复开会话。
+- **陈旧状态不许当作"刚刚发生"**（与 §18 同一条判据，**这条是改的过程中自己撞出来的**）：
+  调度器记下自己的启动时刻，`dialedAt` 早于它的一通一律记为"已收尾、不处理"——否则每次
+  重启开机第一轮都会拿上一通去开会话。另加一档 `OutgoingDisposition::Over`：进过房、
+  且 `endedAt` 已出宽限窗＝"接通了但已经结束"，**绝不能开会话**（那是对着没人的房间说
+  几十秒），按桥的时间戳把真实时长写给 Core，并在日志里明说"本进程未参与会话"。
+- **桥抖了不下结论**：探测失败时既不说接通、也不说没接通（尤其不能报"没接通"）。
+
+### 19.4 怎么验的
+
+- 新增四条用例：用**线上真实时间戳**钉住"相位说 ended 也不能推翻真实进房"
+  （`dialedAt=04:42:12.710` / `enterRoomOutputAt=04:42:22.264`）、宽限窗内外两条
+  `endedAt`（125 毫秒 vs 72 秒）、陈旧通话不会被当成"刚接通"（`Live`/`Over`/新鲜度）、
+  进房时间从 `/v1/status` 的 `avHost.enterRoomOutputAt`
+  读出来（替身把路径与形状一起钉住，替身也照旧认真鉴权）。
+- **变异 I**：把 `outgoing_answered` 改成恒假（等价于"只看相位"的旧行为）→
+  `a_phase_that_says_ended_does_not_undo_a_real_room_entry` 变红。
+- 全仓：model 1215 / core 420 / CLI 10 / 验收 15 全绿，`fmt`、`clippy`（0 警告）。
+- 线上复核（部署后）：日志应出现 `QQ 语音通话外呼已接通（进房 …）`，通话结束后一次
+  `Yunxi call ended: … self_initiated=true outcome=completed duration_secs=<真实秒数>`；
+  她在那通里说的话才算真的说给用户听过。
+
+### 19.5 留下的教训
+
+**同一个字段，对不同的通话形态可能根本不是同一件事。** 来电的 `phase` 是可信的状态机，
+外呼的 `phase` 是一个会被下一条信令覆盖的瞬时值——把两者当同一种东西读，得到的是
+"看起来有判据、其实是采样噪声"的代码。凡是桥/宿主这类**跨进程、异步、事件流**的接口，
+判据要落在**单调、只增不减、不会被覆盖**的量上（时间戳、计数器），而不是"当前值"。

@@ -257,6 +257,22 @@ pub(super) async fn caller_is_allowed(
         || config.caller_allowed(caller, main_admin)
 }
 
+/// 一次会话"还通着"的判据。
+///
+/// 来电看桥的相位；**外呼不看**——进房写下的 `connected` 会被紧随其后的 destroy
+/// 覆盖掉（见 `OUTGOING_END_GRACE`），所以外呼只能看"进房之后又出现了一条出了
+/// 宽限窗的 `endedAt`"。
+#[derive(Debug, Clone)]
+pub(super) enum SessionLiveness {
+    /// 来电：桥的相位是 `connected` 就算通着（与改造前一致）。
+    IncomingPhase,
+    /// 外呼：进房时刻 + 会话开始时的 `endedAt`（此后它**再变**才说明房间没了）。
+    OutgoingRoom {
+        entered_at: String,
+        ended_at_at_start: Option<String>,
+    },
+}
+
 /// 执行一次通话，直到挂断、桥不可用或超过时长上限。
 pub(super) async fn run(
     bot: Arc<kovi::RuntimeBot>,
@@ -265,6 +281,7 @@ pub(super) async fn run(
     state: &CallState,
     // 主动外呼时准备好的开场白；来电为 `None`，那就用配置里的问候语。
     opening: Option<String>,
+    liveness: SessionLiveness,
 ) -> anyhow::Result<()> {
     let caller = state.caller();
     let caller_name = state
@@ -398,10 +415,31 @@ pub(super) async fn run(
             match client.current_call().await {
                 Ok(current) => {
                     bridge_failures = 0;
-                    if current.phase() != CallPhase::Connected {
-                        end_reason = EndTrigger::from_phase(current.phase());
-                        println!("[INFO] QQ 通话桥阶段变为 {}", current.phase().as_str());
-                        break;
+                    match &liveness {
+                        SessionLiveness::IncomingPhase => {
+                            if current.phase() != CallPhase::Connected {
+                                end_reason = EndTrigger::from_phase(current.phase());
+                                println!("[INFO] QQ 通话桥阶段变为 {}", current.phase().as_str());
+                                break;
+                            }
+                        }
+                        // 外呼：进房那一刻紧跟的 destroy 是房间建立的信号（实测 125 毫秒），
+                        // 只有"进房之后**又变了**、且已出宽限窗"的那条才是挂断。
+                        SessionLiveness::OutgoingRoom {
+                            entered_at,
+                            ended_at_at_start,
+                        } => {
+                            let changed =
+                                current.ended_at.as_deref() != ended_at_at_start.as_deref();
+                            if changed
+                                && let Some(ended) = current.ended_at.as_deref()
+                                && super::outgoing_ended_after_grace(entered_at, ended)
+                            {
+                                end_reason = EndTrigger::PeerHungUp;
+                                println!("[INFO] QQ 通话桥报告这通外呼已结束（endedAt={ended}）");
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(error) => {

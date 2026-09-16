@@ -386,9 +386,13 @@ uid → cmd 4 `StartCall` 带 JSON payload。**真机结果：手机正常响铃
 - 拨出去后 AVSDK 回 `20021`，内容形如
   `{"is_peer_online":true,"is_pc_online":false,"is_phone_online":true,...}`；
   收到它就说明邀请真的发出去了（真机上手机随即响铃，Rust 侧 6 秒窗口内拿到，实测不到 1 秒）；
-- **呼出的通话不会让桥进入 `ringing` / `connected`**：`state.call` 会一直是
-  `idle`，然后直接跳到 `ended`，`peer` 始终是 `null`。所以"阶段没变成 ringing"
-  不等于失败，按阶段判会误报；被叫存在 `state.call.dialedUin` 里。
+- **呼出的通话曾经以为"不进 `ringing`/`connected`"——这个结论 2026-09-16 被推翻**：
+  桥插件在 AVSDK `20004`（进房）时**确实**会把 `phase` 设成 `connected`（`value[0]===0` 时），
+  但紧接着一条 S2C destroy（`onS2CActionToAVSDK` 带 `destroyReason`）会在**约 125 毫秒内**
+  把它改写成 `ended` 并写下 `endedAt`。250 毫秒的轮询几乎抓不到那一瞬，所以旧结论
+  "直接跳到 ended"是**采样造成的错觉**。可靠的判据是持久时间戳：
+  **`avHost.enterRoomOutputAt` 晚于本次 `dialedAt` ＝ 接通了**。
+  被叫仍然存在 `state.call.dialedUin` 里；`phase` 对外呼一律不可用。
 - 收到回执后机器人回「好，我打给你啦，接一下～」；6 秒内没回执则回
   「我让桥拨了，但没等到 AVSDK 的回执，多半是没拨出去——这个我还在查。」，
   不会假装成功。
@@ -422,8 +426,9 @@ uid → cmd 4 `StartCall` 带 JSON payload。**真机结果：手机正常响铃
   桥的 `/v1/status`（6110）里有 `eventCount` 与 `call.dialedUin`。两者定时轮询就能
   在事后逐秒复盘一次外呼，不必依赖块缓冲日志。
 
-下一步（可选）：外呼没有"对方拒接/无人接听"的回执分支，桥侧一律是 `ended`，
-所以暂时无法区分"没人接"和"接通后挂断"。**认知层因此也只分三种结局**（见下）。
+下一步（可选）：外呼没有"对方拒接"这类细分回执，桥侧只给"进过房没有"与一条
+`endedAt`。**能区分的是"接通了"与"没人接"**（进房时间戳晚于拨号时刻＝接通），
+区分不了"对方按了拒接"与"响到超时"——所以认知层仍然只分三种结局（见下）。
 
 ### 三条触发路径（2026-09-16 加）
 
