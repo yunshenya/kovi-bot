@@ -203,8 +203,67 @@ fn requested_end(signal: &AtomicU8) -> Option<EndTrigger> {
 enum Job {
     /// 对端语音片段，需要先识别。
     Utterance(Vec<u8>),
+    /// 对端**在聊天窗口打的字**：不用识别，但同样是他"说"的一句话。
+    Message(String),
     /// 直接播报的文本（接通问候、婉拒）。
     Speak(String),
+}
+
+/// 正在通话的那一通：对端 QQ 号 + 把"他打的字"送进会话的通道。
+///
+/// 为什么需要它：通话中对方很可能**打字**（听不清、不方便开口、或者在图书馆）。
+/// 那条话必须进**电话**这条上下文、由她用语音回；否则会出现"电话里是沉默、
+/// 聊天窗口里却在说话"的割裂——2026-09-16 用户连着打了两次，第二次直接说
+/// "别发聊天说，在电话里说"，而她当时只能在聊天窗口里回。
+/// 正在通话的那一通：对端 QQ 号 + 送话进会话的通道。
+type ActiveCall = Option<(i64, mpsc::Sender<Job>)>;
+
+static ACTIVE_CALL: std::sync::LazyLock<Mutex<ActiveCall>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn with_active_call<T>(action: impl FnOnce(&mut ActiveCall) -> T) -> T {
+    let mut guard = ACTIVE_CALL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    action(&mut guard)
+}
+
+/// 正在通话时对方在聊天窗口打的字：把它送进电话会话，由她用**语音**回。
+///
+/// 返回 `true` 表示这条消息由通话接管了，调用方**不该**再走文字回复那条路；
+/// 返回 `false`（没在通话、队列满、或会话已经收尾）时照常走文字——宁可回一条
+/// 文字，也不要把它吞掉。
+pub(crate) fn deliver_typed_line(peer: i64, text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    with_active_call(|slot| match slot.as_ref() {
+        Some((active_peer, lines)) if *active_peer == peer => {
+            match lines.try_send(Job::Message(text.to_owned())) {
+                Ok(()) => true,
+                // 队列满了：说明回复链正忙。这条话进不了电话，那就让文字那条路去回。
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    })
+}
+
+/// 退出会话时把登记摘掉（只摘自己那一通，避免误摘后来者）。
+struct ActiveCallGuard {
+    peer: i64,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        let peer = self.peer;
+        with_active_call(|slot| {
+            if slot.as_ref().is_some_and(|(active, _)| *active == peer) {
+                *slot = None;
+            }
+        });
+    }
 }
 
 /// 电话里已经说过的一句话，以及说这句话那一轮**真的执行过**的工具。
@@ -307,6 +366,12 @@ pub(super) async fn run(
     let speech = Arc::new(SpeechClient::new(config)?);
     let transcript: Arc<Mutex<Vec<Turn>>> = Arc::new(Mutex::new(Vec::new()));
     let (job_tx, job_rx) = mpsc::channel::<Job>(JOB_QUEUE);
+    // 登记"这一通正在跟谁通话"，让他在聊天窗口打的字能进电话（退出时自动摘掉）。
+    // 自检那条路用的是负数标记，不是真人，不登记。
+    let _active_call = caller.filter(|peer| *peer > 0).map(|peer| {
+        with_active_call(|slot| *slot = Some((peer, job_tx.clone())));
+        ActiveCallGuard { peer }
+    });
     // 打断通道的发送端必须活到回复链结束，否则 `recv()` 会立刻返回 `None`。
     let (interrupt_tx, interrupt_rx) = mpsc::channel::<()>(JOB_QUEUE);
 
@@ -656,115 +721,51 @@ async fn respond(
                 idle_since_peer = 0;
                 // 对方这句话是不是在要求"一直说、不要停"？它决定下一次安静的含义。
                 monologue = wants_monologue(&peer_text);
-                // 从"识别出一句人话"这一刻算活动：后面无论走挂断收尾还是走回复，
-                // 中间那些 `continue` 都不必再逐个补刷新。
-                last_activity = Instant::now();
-
-                if config.is_hangup_request(&peer_text) {
-                    // 对方说"挂了吧/先挂"：她回一句道别，然后结束会话并挂断电话。
-                    println!("[INFO] QQ 通话对方要求挂断，播报道别后收尾");
-                    push_turn(
-                        &transcript,
-                        Turn {
-                            from_peer: true,
-                            text: peer_text,
-                            tools: Vec::new(),
-                        },
-                    );
-                    let farewell = config.farewell().trim().to_owned();
-                    if !farewell.is_empty() {
-                        match speak(&speech, &config, &farewell, &mut interrupts).await {
-                            Ok(SpeakOutcome::Completed) => push_turn(
-                                &transcript,
-                                Turn {
-                                    from_peer: false,
-                                    text: farewell,
-                                    tools: Vec::new(),
-                                },
-                            ),
-                            Ok(SpeakOutcome::Interrupted) => {}
-                            Err(error) => eprintln!("[ERROR] QQ 通话道别播报失败: {error}"),
-                        }
-                    }
-                    request_end(&end_signal, EndTrigger::PeerRequested);
-                    continue;
-                }
-
-                push_turn(
-                    &transcript,
-                    Turn {
-                        from_peer: true,
-                        text: peer_text,
-                        tools: Vec::new(),
-                    },
-                );
-
-                let turn = generate_reply(
+                handle_peer_turn(
                     &config,
                     &context,
                     &transcript,
                     tools.as_ref(),
-                    &mut PhoneVoice::Speak {
-                        speech: &speech,
-                        interrupts: &mut interrupts,
-                    },
+                    &speech,
+                    &mut interrupts,
+                    &end_signal,
                     &peer,
-                    None,
+                    &peer_voice_at,
+                    clock,
+                    peer_text,
                 )
                 .await;
-                let Some(reply) = turn.reply else {
-                    continue;
-                };
-                println!("[INFO] QQ 通话回复: {}", reply.text);
-                // 把这一轮真正执行过的工具钉进历史。跨轮丢失工具证据就是
-                // "说了要发但一次没发"的根因，这里必须在她开口之后就写进去。
-                let facts = tool_facts(&turn.outcomes);
-                warn_on_unbacked_action_claim(&reply.text, &facts, &peer);
-                // 她自己说"还有下文"（[[继续]]）时才连讲；被打断或播报失败就不接。
-                let mut keep_talking = reply.wants_continue;
-                match speak(&speech, &config, &reply.text, &mut interrupts).await {
-                    Ok(SpeakOutcome::Completed) => push_turn(
-                        &transcript,
-                        Turn {
-                            from_peer: false,
-                            text: reply.text,
-                            tools: facts,
-                        },
-                    ),
-                    Ok(SpeakOutcome::Interrupted) => {
-                        println!("[INFO] QQ 通话回复被插话打断，不计入电话上下文");
-                        keep_talking = false;
-                    }
-                    Err(error) => {
-                        eprintln!("[ERROR] QQ 通话播报失败: {error}");
-                        keep_talking = false;
-                    }
-                }
                 // 安静要从"她说完"重新起算：查一轮工具 + 合成播报可能花掉十几秒，
                 // 若还从对方那句识别算起，她会刚说完就立刻又开口。
                 last_activity = Instant::now();
-                if reply.wants_hangup {
-                    // 模型判断对方要结束通话了（识别文本可能"挂了吧"听成"过了吧"，
-                    // 关键词匹配不到，所以由她自己决定）：道别已经说完，收尾挂断。
-                    println!("[INFO] QQ 通话模型判断该结束了，播报道别后收尾");
-                    request_end(&end_signal, EndTrigger::ModelDecided);
-                } else if keep_talking {
-                    // "一直说不要停"：不等对方开口，宿主立刻让她接着讲下一段。
-                    continue_monologue(
-                        &config,
-                        &context,
-                        &transcript,
-                        tools.as_ref(),
-                        &speech,
-                        &mut interrupts,
-                        &end_signal,
-                        &peer,
-                        &peer_voice_at,
-                        clock,
-                    )
-                    .await;
-                    last_activity = Instant::now();
+            }
+            // 对方在聊天窗口打的字：和"他说话"走同一段逻辑，只是不用识别。
+            // 通话里她说的话因此仍是同一套上下文与约束，而不是另起一段聊天。
+            Wake::Job(Job::Message(text)) => {
+                if requested_end(&end_signal).is_some() {
+                    continue;
                 }
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    continue;
+                }
+                println!("[INFO] QQ 通话收到对端打字: {text}");
+                idle_since_peer = 0;
+                handle_peer_turn(
+                    &config,
+                    &context,
+                    &transcript,
+                    tools.as_ref(),
+                    &speech,
+                    &mut interrupts,
+                    &end_signal,
+                    &peer,
+                    &peer_voice_at,
+                    clock,
+                    text,
+                )
+                .await;
+                last_activity = Instant::now();
             }
             Wake::Idle => {
                 // 对方还在说话就绝不开口。这一层不是"信号到了没到"的问题：他可能
@@ -1010,6 +1011,127 @@ fn last_spoken_tail(transcript: &Arc<Mutex<Vec<Turn>>>, max_chars: usize) -> Opt
 /// 所以对方随时可以插话：`speak()` 被打断就立刻停，下一段也不会再生成。
 ///
 /// 返回 `true` 表示是因为对方开口而停的（调用方接着按正常回合处理他那句话）。
+/// 处理"对端说了一句话"——语音识别出来的，或他直接在聊天窗口打字的。
+///
+/// **两条入口必须走同一段**：挂断关键词、写进电话历史、生成回复、用语音说出来、
+/// 把这一轮真跑过的工具钉进历史。分开写就会出现"打字那条少了挂断或工具证据"的
+/// 偏差，而这类偏差在电话里表现为"她说发了、其实没发"。
+///
+/// 调用方负责把 `last_activity` 在之后重置（安静要从"她说完"重新起算）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_peer_turn(
+    config: &QqCallConfig,
+    context: &str,
+    transcript: &Arc<Mutex<Vec<Turn>>>,
+    tools: Option<&PhoneTools>,
+    speech: &Arc<SpeechClient>,
+    interrupts: &mut mpsc::Receiver<()>,
+    end_signal: &EndSignal,
+    peer: &str,
+    peer_voice_at: &PeerVoiceAt,
+    clock: Instant,
+    peer_text: String,
+) {
+    if config.is_hangup_request(&peer_text) {
+        // 对方说"挂了吧/先挂"：她回一句道别，然后结束会话并挂断电话。
+        println!("[INFO] QQ 通话对方要求挂断，播报道别后收尾");
+        push_turn(
+            transcript,
+            Turn {
+                from_peer: true,
+                text: peer_text,
+                tools: Vec::new(),
+            },
+        );
+        let farewell = config.farewell().trim().to_owned();
+        if !farewell.is_empty() {
+            match speak(speech, config, &farewell, interrupts).await {
+                Ok(SpeakOutcome::Completed) => push_turn(
+                    transcript,
+                    Turn {
+                        from_peer: false,
+                        text: farewell,
+                        tools: Vec::new(),
+                    },
+                ),
+                Ok(SpeakOutcome::Interrupted) => {}
+                Err(error) => eprintln!("[ERROR] QQ 通话道别播报失败: {error}"),
+            }
+        }
+        request_end(end_signal, EndTrigger::PeerRequested);
+        return;
+    }
+
+    push_turn(
+        transcript,
+        Turn {
+            from_peer: true,
+            text: peer_text,
+            tools: Vec::new(),
+        },
+    );
+
+    let turn = generate_reply(
+        config,
+        context,
+        transcript,
+        tools,
+        &mut PhoneVoice::Speak { speech, interrupts },
+        peer,
+        None,
+    )
+    .await;
+    let Some(reply) = turn.reply else {
+        return;
+    };
+    println!("[INFO] QQ 通话回复: {}", reply.text);
+    // 把这一轮真正执行过的工具钉进历史。跨轮丢失工具证据就是
+    // "说了要发但一次没发"的根因，这里必须在她开口之后就写进去。
+    let facts = tool_facts(&turn.outcomes);
+    warn_on_unbacked_action_claim(&reply.text, &facts, peer);
+    // 她自己说"还有下文"（[[继续]]）时才连讲；被打断或播报失败就不接。
+    let mut keep_talking = reply.wants_continue;
+    match speak(speech, config, &reply.text, interrupts).await {
+        Ok(SpeakOutcome::Completed) => push_turn(
+            transcript,
+            Turn {
+                from_peer: false,
+                text: reply.text,
+                tools: facts,
+            },
+        ),
+        Ok(SpeakOutcome::Interrupted) => {
+            println!("[INFO] QQ 通话回复被插话打断，不计入电话上下文");
+            keep_talking = false;
+        }
+        Err(error) => {
+            eprintln!("[ERROR] QQ 通话播报失败: {error}");
+            keep_talking = false;
+        }
+    }
+    if reply.wants_hangup {
+        // 模型判断对方要结束通话了（识别文本可能"挂了吧"听成"过了吧"，
+        // 关键词匹配不到，所以由她自己决定）：道别已经说完，收尾挂断。
+        println!("[INFO] QQ 通话模型判断该结束了，播报道别后收尾");
+        request_end(end_signal, EndTrigger::ModelDecided);
+    } else if keep_talking {
+        // "一直说不要停"：不等对方开口，宿主立刻让她接着讲下一段。
+        continue_monologue(
+            config,
+            context,
+            transcript,
+            tools,
+            speech,
+            interrupts,
+            end_signal,
+            peer,
+            peer_voice_at,
+            clock,
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn continue_monologue(
     config: &QqCallConfig,
@@ -2404,14 +2526,48 @@ async fn archive_call(
 #[cfg(test)]
 mod tests {
     use super::{
-        CallPhase, EndTrigger, NO_END, PeerVoiceAt, PhoneReply, PhoneTurn, TOOL_ARGUMENT_LOG_CHARS,
-        TOOL_FACT_HISTORY_CHARS, ToolFact, ToolOutcome, Turn, base_delay, build_messages,
-        claimed_action, commitment_nudge, continuation_prompt, counts_as_peer_activity, idle_delay,
-        idle_prompt, peer_is_speaking_now, phone_system_prompt, preview_chars, render_self_test,
-        request_end, requested_end, retry_worthy_claim, sanitize_reply, speech_pause,
-        speech_segments, strip_protocol_markers, summarize_tool_arguments, unbacked_action_claim,
-        wants_continue, wants_hangup, wants_monologue,
+        ActiveCallGuard, CallPhase, EndTrigger, Job, NO_END, PeerVoiceAt, PhoneReply, PhoneTurn,
+        TOOL_ARGUMENT_LOG_CHARS, TOOL_FACT_HISTORY_CHARS, ToolFact, ToolOutcome, Turn, base_delay,
+        build_messages, claimed_action, commitment_nudge, continuation_prompt,
+        counts_as_peer_activity, deliver_typed_line, idle_delay, idle_prompt, peer_is_speaking_now,
+        phone_system_prompt, preview_chars, render_self_test, request_end, requested_end,
+        retry_worthy_claim, sanitize_reply, speech_pause, speech_segments, strip_protocol_markers,
+        summarize_tool_arguments, unbacked_action_claim, wants_continue, wants_hangup,
+        wants_monologue, with_active_call,
     };
+
+    /// 通话中对方打字：送得进电话就由电话接管（调用方不再走文字回复），送不进就退回
+    /// 文字那条路——宁可回一条文字，也不要把他这句话吞掉。
+    #[test]
+    fn a_typed_line_enters_the_active_call_and_falls_back_when_it_cannot() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let (tx, mut rx) = kovi::tokio::sync::mpsc::channel::<Job>(1);
+            assert!(!deliver_typed_line(1001, "在吗"), "没在通话就不该接管");
+            with_active_call(|slot| *slot = Some((1001, tx.clone())));
+            let guard = ActiveCallGuard { peer: 1001 };
+
+            assert!(
+                deliver_typed_line(1001, " 在吗 "),
+                "正在和他通话，这条话进电话"
+            );
+            match rx.recv().await {
+                Some(Job::Message(text)) => assert_eq!(text, "在吗", "送进去的是去空白后的原话"),
+                _ => panic!("应该收到一条打字消息"),
+            }
+
+            // 别人的消息不进这一通。
+            assert!(!deliver_typed_line(2002, "在吗"));
+            // 空白不送。
+            assert!(!deliver_typed_line(1001, "   "));
+            // 队列满（容量 1，上面那条还没被取走）：退回文字路。
+            assert!(deliver_typed_line(1001, "第一句"));
+            assert!(!deliver_typed_line(1001, "第二句"), "队列满时退回文字路");
+            // 会话收尾（guard 落地）之后不再接管。
+            drop(guard);
+            assert!(!deliver_typed_line(1001, "通话结束后"));
+        });
+    }
     use crate::config::QqCallConfig;
     use serde_json::Value;
     use std::sync::Arc;

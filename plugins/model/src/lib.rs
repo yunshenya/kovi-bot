@@ -795,6 +795,22 @@ async fn main() {
             // 补一次判据——否则私聊（信号最强的那条路）对关系与情绪完全没有输入。
             // 判定是后台任务：不改变消息去向，也不占这一轮延迟。
             record_private_target_experience(&event);
+            // 正在**和这个人通话**时，他在聊天窗口打的字进电话：由通话会话用语音回。
+            //
+            // 不这么做就会出现"电话里沉默、聊天窗口里却在说话"的割裂——2026-09-16
+            // 用户实操时连着打了两次，第二次直接说"别发聊天说，在电话里说"，而她当时
+            // 只能在聊天里回（还发了一条语音消息）。只接管**纯文本**（图片、语音、表情
+            // 没法"说"）与**非命令**（`#…` 是控制指令，照常走原路）；送不进电话时也
+            // 照常走文字，宁可回一条文字也不要把它吞掉。
+            if !confirmed_data_erasure
+                && event.message.iter().all(|segment| segment.type_ == "text")
+                && let Some(text) = event.borrow_text()
+                && !text.trim_start().starts_with('#')
+                && crate::qq_call::deliver_typed_line(user_id, text)
+            {
+                println!("[INFO] 私聊文本已交给通话，电话里回 (用户: {user_id})");
+                return;
+            }
             let (owner, admission) = select_message_owner_with_async_admission_policy(
                 core_supports_event,
                 || async move {

@@ -28,6 +28,7 @@ use crate::yunxi::host_perception::CallOutcome;
 use bridge::{BridgeClient, CallPhase, CallState};
 use diagnostics::{caller_label, phase_description};
 use session::caller_is_allowed;
+pub(crate) use session::deliver_typed_line;
 use std::sync::Arc;
 use std::time::Duration;
 
