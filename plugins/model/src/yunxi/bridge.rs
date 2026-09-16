@@ -4248,6 +4248,7 @@ async fn resolve_and_submit_inner(
                     message.vision_attachments.clone(),
                     message.sender_is_admin,
                     message.sender_user_id,
+                    message.sender_names.clone(),
                 )
                 .await;
             true
