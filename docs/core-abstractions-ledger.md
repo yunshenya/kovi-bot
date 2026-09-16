@@ -1339,3 +1339,42 @@ SELECT count(*) FROM yunxi_expectations WHERE expected_event::text LIKE '%call_e
 - **§15.2 那两类保留项**：它们是结构性的，不是兼容。若哪天要把落盘文档的字段缺省也去掉，
   那是一次**独立的、带数据核对**的改动（每一份历史文档都必须已经含有今天才加的字段），
   不该混在"清兼容"里做。
+
+---
+
+## 16. 宿主接缝上的最后一处兼容（2026-09-16 晚，用户点名）
+
+## 16.1 改了什么
+
+`ActionPort::release_unexecuted` 原来带一个**空实现**默认方法，注释写的是 *"The default is a
+no-op so existing adapters remain source-compatible"*——Core 面向宿主的 API 里最后一处带兼容
+味道的默认值，而且它的失败方向是**开的**：这个方法释放的是宿主自己领走的预留（一次性工具票据、
+已占路由、已预留会话槽位），Core 只在动作根本没跑到执行边界时才调用它，所以漏实现不会以任何
+可见形式冒出来，只会静默泄漏。
+
+现在它是**必需方法**（无默认实现）。给"没有预留"的宿主留了 `yunxi_core::no_host_reservations()`
+省掉重复的 `Box::pin(async {})`，但方法本身仍然要自己写出来——也就是每个适配器都要自己回答一次
+"我的宿主有没有预留"。
+
+## 16.2 影响面与验证
+
+- 仓内 **38 处** `impl ActionPort` 全部补齐：Core 内部 35 个测试假实现（`runtime.rs` /
+  `arbiter.rs` / `channel.rs` / `driver.rs`），宿主侧 3 处（`QqActionAdapter` 本来就有、
+  `bridge.rs` 的测试假实现、`apps/yunxi-cli` 的 `FakeEnvironment` 与验收测试）。
+- **仓外适配器会编译失败**——这是有意的：这是一次 API 变更，新宿主必须显式回答这个问题。
+- **变异验证**：把 QQ 适配器（`plugins/model/src/yunxi/delivery.rs` 的 `QqActionAdapter`）的实现
+  删掉 → `cargo clippy -p model` 报 `E0046: not all trait items implemented, missing:
+  release_unexecuted`，并指到 `impl ActionPort for QqActionAdapter`；恢复后 clippy 干净。
+  全仓测试（1201 + 418 + 14 + 10）与 `fmt`/`clippy` 全绿。
+
+## 16.3 配套：接入新宿主的清单
+
+同一轮里在架构文档加了 **§140 接入一个新宿主：清单**：三件套（`ChannelAdapter` /
+`ActionPort` / `DeliveryResolver`）、要注入的 `CoreServices`、组装入口，以及两条"不该动 Core"
+的路（知觉走 `HostDeclared` 声明；落点与媒介走 `Act` 或 `MessageContent` 的提示）。§140.7 是
+自检：**"必须改 Core 才能接这个宿主"不是接入步骤，是设计缺口**。
+
+写清单时当场核出并改正了两处自己想当然的说法：`PlatformId` 的格式是 `[a-z][a-z0-9_-]*`
+（大写被拒），以及 `SpeakMedium` 封闭的真正理由是 Core 拿它判两件事
+（`TurnOutputMustBeAMessageToAConversation`、`CallRequiresSpeech`），`rings_peer()` 是宿主侧
+用来决定怎么送的——不是 Core 的静默门控。

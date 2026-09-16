@@ -20,6 +20,8 @@ Desktop、Mobile、Web、Server 产品 Host、协议层和 UI 均是未来方向
 > **表达（`Speak`）** 与 **作为（`Act`）** 两个，能力枚举是 `{ Speak, Act }`，承诺
 > （未结之事 / 目标 / 提醒）走状态更新通道而不是动作通道。
 >
+> **接一个新宿主照 §140 走**（三件套 + 注入服务 + 声明知觉，Core 零改动）。
+>
 > **相关章节已就地核对/更新**：§24–§26、§41–§43（知觉侧的宿主声明通道）、§104、§137 及其
 > 子节；台账 §12 清单里的 §28、§32、§47–§52、§67、§69、§71、§79–§80、§94、§100、§133
 > 核对后仍然准确，未改。§137.1 的 Phase 表已在 2026-09-16 就地改成收口后的写法，读它不需要
@@ -3891,3 +3893,93 @@ WORLD
 > **Yunxi Core 决定芸汐想做什么；Platform Adapter 决定这个环境里具体怎么做。**
 
 如果一个新的认知领域类型必须知道“QQ 号”“QQ群号”“Kovi RuntimeBot”才能工作，那么这个抽象大概率放错了层。
+
+---
+
+# 140. 接入一个新宿主：清单
+
+**前提**：Core 的寿命长过任何一个宿主。QQ 是第一个宿主，不是 Core 的定义——换成微信 /
+Telegram / Discord 时，**Core 一行都不该改**。这一章是这条要求的操作版：接一个新宿主时照着做，
+做不下去的地方就是设计缺口（见 §140.7）。
+
+| | 提供什么 |
+| --- | --- |
+| **Core** | 认知回路（知觉 → 注意力 → 工作状态 → 决策 → 意图 → 动作）、领域规则、端口定义、`CoreHost` 组合根。**不认识任何平台词** |
+| **宿主** | 平台收发、模型后端、存储实现、动作执行；自己专有的概念以**声明**进入 Core |
+
+## 140.1 三件套（编译期强制）
+
+| 接缝 | 位置 | 要实现什么 |
+| --- | --- | --- |
+| `ChannelAdapter` | `crates/yunxi-core/src/channel.rs` | `platform_id()`：小写、稳定的平台名（`telegram`）。`PlatformId`（类型在 `crates/yunxi-core/src/identity.rs`）的格式是刻意收窄的 `[a-z][a-z0-9_-]*`——它是存储层用来比较的键，不是显示名，所以大写会被拒绝。`capabilities()`：声明这个宿主**真能执行**的动作（`{Speak, Act}` 的子集）以及它在这个平台上提供的工具 |
+| `ActionPort` | `crates/yunxi-core/src/arbiter.rs` | `execute_expression(&SpeakAction)`：把话（或通话）送出去；**不可确认时必须返回 `ExpressionOutcome::DeliveryIndeterminate`，不许伪造成功**。`execute_act(&ActAction)`：执行宿主声明的能力。`release_unexecuted`：释放宿主自己领走的预留（一次性票据、已占路由、已预留会话槽位）——**必需方法、没有默认实现**，因为漏掉它是**静默泄漏**；没有预留的宿主明写 `yunxi_core::no_host_reservations()`。实现必须幂等，且不得跨外部副作用边界 |
+| `DeliveryResolver` | `crates/yunxi-core/src/delivery.rs` | `resolve(person_id)`：把 Core 的 `PersonId` 解析成本平台上的投递目标。权威查询没有映射时返回 miss，**不要拿进程内缓存去猜** |
+
+表达与作为是**两个方法、两种返回形状**（台账 §6.4）：它们的失败语义不同，所以"把工具的结果
+交给一条要说话的动作"在类型上写不出来，不需要运行时的形状校验。
+
+## 140.2 注入的服务
+
+`CoreServices`（`crates/yunxi-core/src/ports.rs`）：`memory` / `identity` /
+`conversation_members` / `open_loops` / `relations` / `affect` / `goals` / `model`，
+可选 `mind_snapshot_provider`。
+
+- **存储可以直接复用**：`plugins/model/src/yunxi/*_store.rs` 是这些 Core 端口的 PostgreSQL
+  实现，本身平台无关。新宿主只需要自己那份 **identity / conversation 的外部 id 映射**
+  （`PlatformId` + 平台自己的外部 id 字符串）。
+- `ModelBackend`（`crates/yunxi-core/src/planner.rs`）：实现 `plan` 或 `complete` 之一，
+  返回声明式计划；Core 不认任何厂商协议。
+
+## 140.3 组装与回路
+
+`CoreHost::new(config, services, adapter)`（`channel.rs`）跑的就是同一套回路：入站事件提交给
+runtime，出站动作走 `adapter`。两份参考实现：QQ 宿主
+`plugins/model/src/yunxi/delivery.rs`（`QqActionAdapter`）、假宿主
+`apps/yunxi-cli/src/lib.rs`（`FakeEnvironment` + `CliHost`）。
+
+## 140.4 知觉：**不要动 Core**
+
+平台上的每一种"事情发生了"（成员加入、被戳、构建失败、通话结束……）都走声明通道：
+
+```rust
+WorldEventKind::HostDeclared(HostDeclaredEvent::new(
+    "telegram.group.member_joined",     // 宿主自己的键：小写、点分
+    AttentionDisposition::ObserveOnly,  // 宿主声明它占多少注意力（Core 拥有四档的语义与后果）
+    "有位新成员进了群",                   // 有界散文；Core 不解析，把它带进这一轮
+)?)
+```
+
+Core 只做长度与字符校验，**不认识 `kind` 里的名字**。所以加一个新种类 = 一条声明，Core 零改动；
+`qq.call.ended` 就是参照实现（它搬上来之后，Core 侧连变体带结局枚举都没有了，台账 §14.2）。
+
+要"等某一种宿主事件"用 `PlanExpectation::ExpectHostEvent { kind, within_secs }`——只等
+`EventType::HostDeclared` 太粗，它会把"构建失败"和"传感器触发"当成同一种。
+
+## 140.5 表达与作为：也不该动 Core
+
+新的**落点**或**媒介**如果只是"宿主怎么把它送出去"，那它属于：
+
+- **作为**（`Act`）：宿主声明的能力。具体动作靠工具名区分——`call.start` 这类仍然是
+  `ActionCapability::Act` + 工具名，不是新的能力变体（`EnvironmentCapabilities` 的注释写着
+  这条）；
+- **`MessageContent` 的提示**：`attachments` / `voice` / `sing` / `sticker`。宿主没有对应
+  通道就忽略它，按文本发——这是提示，不是要求。
+
+只有 **Core 必须自己拿它推理**的东西才配成为 Core 的枚举。`SpeakMedium` 之所以封闭成
+`{Message, Call}`，是因为 Core 确实要拿这两档做判断："本轮的产出"只能是发给某个会话的消息
+（`TurnOutputMustBeAMessageToAConversation`），而通话只能说不能带附件/贴纸/唱歌
+（`CallRequiresSpeech`）；宿主那边再用 `rings_peer()` 决定怎么送（会不会让对方设备响）。
+`SpeakTarget` 同理封闭成 `{Conversation, Person}`（§13.4 第 9 条），其余落点走作为。
+
+## 140.6 验收（不能跳）
+
+按 §137.4：真实第二宿主（**非 Kovi / 非 QQ**）的 snapshot 导入导出、稳定 `PersonId`、
+Memory / Affect / Relation / OpenLoop / Goal 一致性；以及跨天、跨进程重启的长期行为。
+`yunxi-cli` 是 Fake Host，**不算**这项验收。
+
+## 140.7 自检：有没有把宿主概念漏进 Core
+
+1. `grep` 平台名（`telegram`…）应当只命中测试夹具，不命中 `crates/yunxi-core` 的生产代码；
+2. 新增任何 Core 类型或枚举之前，先过 §1.1 的四个问题；
+3. **"必须改 Core 才能接这个宿主"不是接入步骤，是设计缺口**——记进台账，并按 §1.2.1 的两半
+   机制补上（分类点不留兜底 match + 逐变体配对测试），而不是在宿主里绕过去。
