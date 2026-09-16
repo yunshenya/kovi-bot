@@ -3,30 +3,19 @@
 
 use super::identity_store::PostgresIdentityStore;
 use super::owner_lock::{self, DurableOwner};
-use crate::memory::{MemoryEntry, MemoryManager, MemoryType};
-use chrono::{DateTime, Local, Utc};
+use crate::memory::MemoryManager;
+use chrono::{DateTime, Utc};
 use kovi::tokio::sync::Mutex as AsyncMutex;
 use sqlx_core::query::query;
-use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
-use std::collections::HashSet;
-use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 use yunxi_core::{
-    ConversationId, ConversationKind, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryQuery,
-    MemoryScope, MemoryStore, MemoryStoreError, MemoryStoreFuture, PersonId, lexical_terms,
+    Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope, MemoryStore, MemoryStoreError,
+    MemoryStoreFuture, lexical_terms,
 };
-
-const PRIVATE_CONTEXT: &str = "private_chat";
-const GROUP_CONTEXT: &str = "group_chat";
-const GLOBAL_CONTEXT: &str = "yunxi_global:";
-const DIRECT_CONTEXT_PREFIX: &str = "yunxi_direct_chat:";
-const FACT_CONTEXT_SUFFIX: &str = "|yunxi_kind=fact";
-const MAX_LEGACY_SUBJECTS: usize = 32;
-const MAX_MIGRATION_LEGACY_IDS: usize = 32;
 const CORE_MEMORY_PROTECTED_IMPORTANCE: i16 = 70;
 
 // A Core write is followed by the compatibility write into MemoryManager.
@@ -149,17 +138,18 @@ impl PostgresMemoryStore {
             .await
             .map_err(MemoryStoreError::storage)?;
         let cutoff = now - chrono::Duration::days(retention_days);
-        let expired_rows = query(
+        let expired = query(
             "DELETE FROM yunxi_memories
-             WHERE occurred_at < $1 AND importance < $2
-             RETURNING id, scope_kind, scope_id, kind",
+             WHERE occurred_at < $1 AND importance < $2",
         )
         .bind(cutoff)
         .bind(CORE_MEMORY_PROTECTED_IMPORTANCE)
-        .fetch_all(&mut *transaction)
+        .execute(&mut *transaction)
         .await
-        .map_err(MemoryStoreError::storage)?;
-        let capped_rows = query(
+        .map_err(MemoryStoreError::storage)?
+        .rows_affected();
+        // 容量保护：正常永远不该触发，触发了就吵一次（按重要性淘汰）。
+        let capped = query(
             r#"
             WITH ranked AS (
                 SELECT id,
@@ -174,336 +164,24 @@ impl PostgresMemoryStore {
             DELETE FROM yunxi_memories AS memory
             USING evictable
             WHERE memory.id = evictable.id
-            RETURNING memory.id, memory.scope_kind, memory.scope_id, memory.kind
             "#,
         )
         .bind(max_entries)
-        .fetch_all(&mut *transaction)
+        .execute(&mut *transaction)
         .await
-        .map_err(MemoryStoreError::storage)?;
-        let mut deleted = decode_deleted_memories(expired_rows)?;
-        let guard_rows = decode_deleted_memories(capped_rows)?;
-        if !guard_rows.is_empty() {
+        .map_err(MemoryStoreError::storage)?
+        .rows_affected();
+        if capped > 0 {
             println!(
-                "[WARN] Yunxi Core 记忆条数超过失控保护阈值 {max_entries}，按重要性淘汰 {} 条——\
-                 正常情况不该走到这里，请检查写入速率",
-                guard_rows.len()
+                "[WARN] Yunxi Core 记忆条数超过失控保护阈值 {max_entries}，按重要性淘汰 {capped} 条——\
+                 正常情况不该走到这里，请检查写入速率"
             );
-        }
-        deleted.extend(guard_rows);
-        // Remove the compatibility copy through the same transaction. The
-        // cache is updated only after commit, so a failed delete rolls back
-        // both database tables together.
-        let mut deleted_legacy_ids = Vec::new();
-        for memory in &deleted {
-            deleted_legacy_ids.extend(self.delete_legacy_copy(&mut transaction, memory).await?);
         }
         transaction
             .commit()
             .await
             .map_err(MemoryStoreError::storage)?;
-        for id in deleted_legacy_ids {
-            self.manager.remove_cached_memory(&id).await;
-        }
-        u64::try_from(deleted.len()).map_err(|_| MemoryStoreError::InvalidRequest {
-            reason: "memory cleanup result exceeds u64".to_owned(),
-        })
-    }
-
-    /// Return only legacy rows that a completed backfill explicitly inserted
-    /// for this canonical target. Dry-run and comparison-only ledger entries
-    /// are not ownership proof. The extra probe row makes an unexpectedly
-    /// large ledger fail closed instead of silently truncating cleanup.
-    async fn migration_inserted_legacy_ids(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        target_id: Uuid,
-    ) -> Result<Vec<String>, MemoryStoreError> {
-        let table_exists = query_scalar::<Postgres, bool>(
-            "SELECT to_regclass(current_schema() || '.yunxi_memory_migration_items') IS NOT NULL",
-        )
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
-        if !table_exists {
-            return Ok(Vec::new());
-        }
-        let probe_limit = i64::try_from(MAX_MIGRATION_LEGACY_IDS + 1).unwrap_or(i64::MAX);
-        let ids = query_scalar::<Postgres, String>(
-            "SELECT DISTINCT legacy_id FROM yunxi_memory_migration_items
-             WHERE target_id = $1 AND inserted IS TRUE
-             ORDER BY legacy_id LIMIT $2",
-        )
-        .bind(target_id)
-        .bind(probe_limit)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
-        if ids.len() > MAX_MIGRATION_LEGACY_IDS {
-            return Err(MemoryStoreError::InvalidRequest {
-                reason: format!(
-                    "migration ledger has more than {MAX_MIGRATION_LEGACY_IDS} inserted rows for one target"
-                ),
-            });
-        }
-        Ok(ids)
-    }
-
-    async fn delete_legacy_copy(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        memory: &DeletedCoreMemory,
-    ) -> Result<Vec<String>, MemoryStoreError> {
-        let canonical_id = memory.id.to_string();
-        // Gather every possible projection before resolving the live identity
-        // mapping. A migrated row can have a non-UUID legacy ID, and the
-        // mapping may already have been unlinked; either case must not make us
-        // return early and leave the old row readable forever.
-        let ledger_ids = self
-            .migration_inserted_legacy_ids(transaction, memory.id)
-            .await?;
-        let mut candidate_ids = vec![canonical_id.clone()];
-        candidate_ids.extend(ledger_ids.iter().cloned());
-        candidate_ids.sort_unstable();
-        candidate_ids.dedup();
-
-        let scope = match (memory.scope_kind.as_str(), memory.scope_id) {
-            ("global", None) => MemoryScope::Global,
-            ("person", Some(id)) => MemoryScope::Person(PersonId::from_uuid(id)),
-            ("conversation", Some(id)) => MemoryScope::Conversation(ConversationId::from_uuid(id)),
-            _ => {
-                return Err(MemoryStoreError::InvalidRequest {
-                    reason: "canonical memory has an invalid scope".to_owned(),
-                });
-            }
-        };
-        // Resolve the compatibility scope before deleting anything. Every
-        // legacy DELETE carries the subject/context predicate; this prevents
-        // a canonical ID from removing an unrelated scope's old row.
-        let mut deleted_ids = Vec::new();
-        match self.legacy_scope_in_transaction(transaction, scope).await {
-            Ok(legacy_scope) => {
-                let base_context = legacy_scope.context;
-                let fact_context = format!("{base_context}{FACT_CONTEXT_SUFFIX}");
-                let contexts = if memory.kind == MemoryKind::Fact.as_str() {
-                    vec![fact_context, base_context]
-                } else {
-                    vec![base_context, fact_context]
-                };
-                let subject_ids = if legacy_scope.subject_ids.is_empty() {
-                    vec![None]
-                } else {
-                    legacy_scope.subject_ids.iter().copied().map(Some).collect()
-                };
-                for candidate_id in &candidate_ids {
-                    for subject_id in &subject_ids {
-                        for context in &contexts {
-                            if let Some(id) = self
-                                .manager
-                                .delete_memory_for_domain_scope_in_transaction(
-                                    transaction,
-                                    candidate_id,
-                                    *subject_id,
-                                    context,
-                                )
-                                .await
-                                .map_err(storage_error)?
-                            {
-                                deleted_ids.push(id);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(MemoryStoreError::UnsupportedScope { .. }) => {
-                // The durable migration ledger proves these IDs were derived
-                // from this Core target. If the live alias mapping is gone,
-                // use exact candidate deletes rather than guessing a numeric
-                // subject/context that may now belong to a different person.
-                // When the live mapping is gone, only a migration-ledger ID
-                // is durable proof that an arbitrary legacy row belongs to
-                // this Core target. Never let sorting or a canonical UUID
-                // fallback turn an unproven same-ID row into a deletion.
-                for candidate_id in &ledger_ids {
-                    if let Some(id) = self
-                        .manager
-                        .delete_memory_by_id_in_transaction(transaction, candidate_id)
-                        .await
-                        .map_err(storage_error)?
-                    {
-                        deleted_ids.push(id);
-                    }
-                }
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(deleted_ids)
-    }
-
-    #[allow(dead_code)]
-    async fn legacy_scope(&self, scope: MemoryScope) -> Result<LegacyScope, MemoryStoreError> {
-        match scope {
-            MemoryScope::Global => Ok(LegacyScope {
-                subject_ids: Vec::new(),
-                context: GLOBAL_CONTEXT.to_owned(),
-            }),
-            MemoryScope::Person(person_id) => {
-                let subject_ids = self
-                    .identities
-                    .qq_external_identities_for_person(person_id)
-                    .await
-                    .map_err(MemoryStoreError::storage)?
-                    .into_iter()
-                    .filter_map(|external| parse_positive_decimal(&external))
-                    .take(MAX_LEGACY_SUBJECTS)
-                    .collect::<Vec<_>>();
-                if subject_ids.is_empty() {
-                    return Err(MemoryStoreError::UnsupportedScope { scope });
-                }
-                Ok(LegacyScope {
-                    subject_ids,
-                    context: PRIVATE_CONTEXT.to_owned(),
-                })
-            }
-            MemoryScope::Conversation(conversation_id) => {
-                let external = self
-                    .identities
-                    .qq_external_conversations_for_id(conversation_id)
-                    .await
-                    .map_err(MemoryStoreError::storage)?;
-                if external.is_empty() {
-                    return Err(MemoryStoreError::UnsupportedScope { scope });
-                }
-                for (external, stored_kind) in external {
-                    if let Some(group_id) = external
-                        .strip_prefix("group:")
-                        .filter(|value| !value.contains(':'))
-                        .and_then(parse_positive_decimal)
-                    {
-                        if stored_kind == ConversationKind::Group {
-                            return Ok(LegacyScope {
-                                subject_ids: vec![group_id],
-                                context: GROUP_CONTEXT.to_owned(),
-                            });
-                        }
-                        continue;
-                    }
-                    if parse_direct_external(&external).is_some()
-                        && stored_kind == ConversationKind::Direct
-                    {
-                        return Ok(LegacyScope {
-                            // Legacy private memory is person-scoped. A direct
-                            // conversation is narrower and must not merge two
-                            // bot accounts that happen to share a peer ID.
-                            subject_ids: Vec::new(),
-                            context: format!("{DIRECT_CONTEXT_PREFIX}{conversation_id}"),
-                        });
-                    }
-                }
-                Err(invalid_mapping(
-                    "QQ conversation external mapping has an unknown shape or kind",
-                ))
-            }
-        }
-    }
-
-    /// Resolve a legacy projection while the caller's transaction is open.
-    /// Using the same connection avoids pool starvation for a small pool and
-    /// keeps cleanup's identity view consistent with its Core deletes.
-    async fn legacy_scope_in_transaction(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        scope: MemoryScope,
-    ) -> Result<LegacyScope, MemoryStoreError> {
-        match scope {
-            MemoryScope::Global => Ok(LegacyScope {
-                subject_ids: Vec::new(),
-                context: GLOBAL_CONTEXT.to_owned(),
-            }),
-            MemoryScope::Person(person_id) => {
-                let rows = query(
-                    "SELECT external_id
-                     FROM yunxi_external_identities
-                     WHERE platform = 'qq' AND person_id = $1
-                     ORDER BY external_id LIMIT 32",
-                )
-                .bind(person_id.into_uuid())
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(MemoryStoreError::storage)?;
-                let external_ids = rows
-                    .into_iter()
-                    .map(|row| {
-                        row.try_get::<String, _>("external_id")
-                            .map_err(MemoryStoreError::storage)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let subject_ids = external_ids
-                    .into_iter()
-                    .filter_map(|external| parse_positive_decimal(&external))
-                    .take(MAX_LEGACY_SUBJECTS)
-                    .collect::<Vec<_>>();
-                if subject_ids.is_empty() {
-                    return Err(MemoryStoreError::UnsupportedScope { scope });
-                }
-                Ok(LegacyScope {
-                    subject_ids,
-                    context: PRIVATE_CONTEXT.to_owned(),
-                })
-            }
-            MemoryScope::Conversation(conversation_id) => {
-                let rows = query(
-                    "SELECT external.external_id, conversation.kind
-                     FROM yunxi_external_conversations AS external
-                     JOIN yunxi_conversations AS conversation
-                       ON conversation.id = external.conversation_id
-                     WHERE external.platform = 'qq'
-                       AND external.conversation_id = $1
-                     ORDER BY external.external_id LIMIT 2",
-                )
-                .bind(conversation_id.into_uuid())
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(MemoryStoreError::storage)?;
-                if rows.is_empty() {
-                    return Err(MemoryStoreError::UnsupportedScope { scope });
-                }
-                for row in rows {
-                    let external = row
-                        .try_get::<String, _>("external_id")
-                        .map_err(MemoryStoreError::storage)?;
-                    let stored_kind = row
-                        .try_get::<String, _>("kind")
-                        .map_err(MemoryStoreError::storage)?;
-                    let stored_kind = ConversationKind::from_str(&stored_kind)
-                        .map_err(MemoryStoreError::storage)?;
-                    if let Some(group_id) = external
-                        .strip_prefix("group:")
-                        .filter(|value| !value.contains(':'))
-                        .and_then(parse_positive_decimal)
-                    {
-                        if stored_kind == ConversationKind::Group {
-                            return Ok(LegacyScope {
-                                subject_ids: vec![group_id],
-                                context: GROUP_CONTEXT.to_owned(),
-                            });
-                        }
-                        continue;
-                    }
-                    if parse_direct_external(&external).is_some()
-                        && stored_kind == ConversationKind::Direct
-                    {
-                        return Ok(LegacyScope {
-                            subject_ids: Vec::new(),
-                            context: format!("{DIRECT_CONTEXT_PREFIX}{conversation_id}"),
-                        });
-                    }
-                }
-                Err(invalid_mapping(
-                    "QQ conversation external mapping has an unknown shape or kind",
-                ))
-            }
-        }
+        Ok(expired + capped)
     }
 
     async fn write_core_memory(
@@ -709,52 +387,14 @@ impl MemoryStore for PostgresMemoryStore {
                     reason: format!("memory owner {owner:?} does not exist"),
                 });
             }
-            // Resolve the compatibility projection from the same transaction
-            // after the owner lock. An identity unlink/reassignment cannot
-            // change the subject or conversation behind this write.
-            let legacy_scope = match self
-                .legacy_scope_in_transaction(&mut transaction, draft.scope())
-                .await
-            {
-                Ok(scope) => Some(scope),
-                Err(MemoryStoreError::UnsupportedScope { .. }) => None,
-                Err(error) => return Err(error),
-            };
-            let legacy_entry = legacy_scope.map(|scope| {
-                let context = if draft.kind() == MemoryKind::Fact {
-                    format!("{}{FACT_CONTEXT_SUFFIX}", scope.context)
-                } else {
-                    scope.context
-                };
-                MemoryEntry {
-                    id: id.to_string(),
-                    content: draft.content().to_string(),
-                    timestamp: draft.occurred_at().with_timezone(&Local),
-                    memory_type: legacy_kind(draft.kind()),
-                    importance: importance_to_legacy(draft.importance()),
-                    tags: draft.tags().to_vec(),
-                    context,
-                    subject_id: scope.subject_ids.first().copied(),
-                }
-            });
+            // **只写 Core 这一份。** 这里以前还会往 legacy 的 `kovi_bot_memories`
+            // 投一份兼容副本；legacy 库已退役（2026-09-16：数据全部迁入 Core 之后
+            // 归档），双写只会让那张表继续长、并且让"已迁移"这件事永远不成立。
             self.write_core_memory(&mut transaction, id, draft).await?;
-            let duplicate_id = if let Some(entry) = &legacy_entry {
-                self.manager
-                    .upsert_memory_in_transaction(&mut transaction, entry)
-                    .await
-                    .map_err(storage_error)?
-            } else {
-                None
-            };
             transaction
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            if let Some(entry) = legacy_entry {
-                self.manager
-                    .publish_memory_after_transaction(entry, duplicate_id)
-                    .await;
-            }
             let memory = Memory::from_draft(id, draft, Utc::now()).map_err(|error| {
                 MemoryStoreError::InvalidRequest {
                     reason: error.to_string(),
@@ -774,80 +414,14 @@ impl MemoryStore for PostgresMemoryStore {
             owner_lock::lock_memory_read(&mut transaction)
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            // A shared maintenance barrier lets concurrent recalls proceed in
-            // parallel while keeping the Core snapshot and legacy mapping
-            // consistent with writers and identity unlink operations.
+            // **只读 Core 这一份。** 这里以前还会把 legacy 表的行合并进来（读侧兼容）；
+            // legacy 库已退役（2026-09-16：数据全部迁入 Core 之后归档），留着它会
+            // 双份召回，而且归档后那些查询会直接报错。
             let mut memories = self.read_core_memories(&mut transaction, query).await?;
-            let legacy_scope = match self
-                .legacy_scope_in_transaction(&mut transaction, query.scope())
-                .await
-            {
-                Ok(scope) => Some(scope),
-                Err(MemoryStoreError::UnsupportedScope { .. }) => None,
-                Err(error) => return Err(error),
-            };
-            let Some(scope) = legacy_scope else {
-                transaction
-                    .commit()
-                    .await
-                    .map_err(MemoryStoreError::storage)?;
-                rank_memories(&mut memories, query.text());
-                memories.truncate(query.limit());
-                record_recall(&memories);
-                return Ok(memories);
-            };
-            let fetch_limit = memory_candidate_limit(query.limit());
-            let mut entries = Vec::new();
-            let subject_ids = if scope.subject_ids.is_empty() {
-                vec![None]
-            } else {
-                scope.subject_ids.iter().copied().map(Some).collect()
-            };
-            for subject_id in subject_ids {
-                let scoped = self
-                    .manager
-                    .get_recent_memories_for_domain_scope_in_transaction(
-                        &mut transaction,
-                        subject_id,
-                        &scope.context,
-                        fetch_limit,
-                    )
-                    .await
-                    .map_err(MemoryStoreError::storage)?;
-                entries.extend(scoped);
-            }
-            let mut seen_ids = HashSet::new();
-            entries.retain(|entry| seen_ids.insert(entry.id.clone()));
-            let matches = entries
-                .into_iter()
-                .filter(|entry| {
-                    query.min_importance().is_none_or(|minimum| {
-                        u16::from(entry.importance) * 10 >= u16::from(minimum)
-                    })
-                })
-                .filter(|entry| query.text().trim().is_empty() || matches_text(entry, query.text()))
-                .collect::<Vec<_>>();
-            // 不要用 `.ok()` 把它们静默丢掉：旧行的标签是按**字符**截的（语义抽取 40、
-            // 旧写入 48），而 Core 的 `MAX_MEMORY_TAG_BYTES` 是 **64 字节**——一个 30 字
-            // 的中文标签就有 90 字节，整条记忆（含正文）会在这里被无声丢弃，模型再也
-            // 看不到它，而且行也不会被升级，于是永远看不见。同一份数据在规范表那一路
-            // 是硬错误（`:662` 用 `?` 抛出），两条路对同一条不变量不能各说各话。
-            for entry in matches {
-                // 先取 id：`to_core_memory` 按值吃掉了 entry。
-                let entry_id = entry.id.clone();
-                match to_core_memory(query.scope(), entry) {
-                    Ok(memory) => memories.push(memory),
-                    Err(error) => {
-                        eprintln!("[WARN] 旧记忆投影失败，本条跳过（记忆 id={entry_id}）: {error}")
-                    }
-                }
-            }
             transaction
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            let mut seen = HashSet::new();
-            memories.retain(|memory| seen.insert(memory.id()));
             rank_memories(&mut memories, query.text());
             memories.truncate(query.limit());
             record_recall(&memories);
@@ -859,34 +433,14 @@ impl MemoryStore for PostgresMemoryStore {
         Box::pin(async move {
             let _reconciliation_guard = MEMORY_RECONCILIATION_LOCK.lock().await;
             let (scope_kind, scope_id) = scope_parts(scope);
-            // Keep a forget operation ordered with the maintenance transaction
-            // so a just-deleted row cannot be reintroduced by a stale writer.
-            let _legacy_save_guard = self.manager.acquire_save_lock().await;
             let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
             owner_lock::lock_memory_maintenance(&mut transaction)
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            // Resolve identity mappings inside the same transaction as the
-            // scoped delete. If the mapping disappeared, fail closed for the
-            // compatibility table rather than guessing another subject.
-            let legacy_scope = match self
-                .legacy_scope_in_transaction(&mut transaction, scope)
-                .await
-            {
-                Ok(scope) => Some(scope),
-                Err(MemoryStoreError::UnsupportedScope { .. }) => None,
-                Err(error) => return Err(error),
-            };
-            let canonical_id = id.to_string();
-            let ledger_ids = self
-                .migration_inserted_legacy_ids(&mut transaction, id.into_uuid())
-                .await?;
-            let has_migration_ledger = !ledger_ids.is_empty();
-            let mut candidate_ids = vec![canonical_id.clone()];
-            candidate_ids.extend(ledger_ids.iter().cloned());
-            candidate_ids.sort_unstable();
-            candidate_ids.dedup();
-            let core_deleted = query(
+            // **只删 Core 那一行。** 以前还要把 legacy 表里的双胞胎一并删掉
+            // （读侧兼容的镜像）；legacy 库已退役，而且带着 subject/context 谓词的
+            // 那套删除在归档之后只会对着空表白跑。
+            let deleted = query(
                 "DELETE FROM yunxi_memories WHERE id = $1 AND scope_kind = $2
                  AND scope_id IS NOT DISTINCT FROM $3",
             )
@@ -898,93 +452,13 @@ impl MemoryStore for PostgresMemoryStore {
             .map_err(MemoryStoreError::storage)?
             .rows_affected()
                 > 0;
-            let mut deleted_legacy_ids = Vec::new();
-            if let Some(scope) = legacy_scope {
-                let subject_ids = if scope.subject_ids.is_empty() {
-                    vec![None]
-                } else {
-                    scope.subject_ids.iter().copied().map(Some).collect()
-                };
-                let fact_context = format!("{}{FACT_CONTEXT_SUFFIX}", scope.context);
-                let contexts = [scope.context.as_str(), fact_context.as_str()];
-                for candidate_id in &candidate_ids {
-                    for subject_id in &subject_ids {
-                        for context in &contexts {
-                            if let Some(actual_id) = self
-                                .manager
-                                .delete_memory_for_domain_scope_in_transaction(
-                                    &mut transaction,
-                                    candidate_id,
-                                    *subject_id,
-                                    context,
-                                )
-                                .await
-                                .map_err(storage_error)?
-                            {
-                                deleted_legacy_ids.push(actual_id);
-                            }
-                        }
-                    }
-                }
-            } else if has_migration_ledger {
-                // A migration ledger entry is durable proof that the
-                // non-canonical candidate belongs to this Core ID. If the
-                // live identity mapping is gone, clean those exact legacy
-                // rows while deliberately leaving an unproven canonical ID
-                // untouched.
-                for candidate_id in &ledger_ids {
-                    if let Some(actual_id) = self
-                        .manager
-                        .delete_memory_by_id_in_transaction(&mut transaction, candidate_id)
-                        .await
-                        .map_err(storage_error)?
-                    {
-                        deleted_legacy_ids.push(actual_id);
-                    }
-                }
-            }
             transaction
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            let deleted_legacy = !deleted_legacy_ids.is_empty();
-            for actual_id in deleted_legacy_ids {
-                self.manager.remove_cached_memory(&actual_id).await;
-            }
-            Ok(core_deleted || deleted_legacy)
+            Ok(deleted)
         })
     }
-}
-
-#[derive(Debug, Clone)]
-struct LegacyScope {
-    subject_ids: Vec<i64>,
-    context: String,
-}
-
-#[derive(Debug)]
-struct DeletedCoreMemory {
-    id: Uuid,
-    scope_kind: String,
-    scope_id: Option<Uuid>,
-    kind: String,
-}
-
-fn decode_deleted_memories(
-    rows: Vec<sqlx_postgres::PgRow>,
-) -> Result<Vec<DeletedCoreMemory>, MemoryStoreError> {
-    rows.into_iter()
-        .map(|row| {
-            Ok(DeletedCoreMemory {
-                id: row.try_get("id").map_err(MemoryStoreError::storage)?,
-                scope_kind: row
-                    .try_get("scope_kind")
-                    .map_err(MemoryStoreError::storage)?,
-                scope_id: row.try_get("scope_id").map_err(MemoryStoreError::storage)?,
-                kind: row.try_get("kind").map_err(MemoryStoreError::storage)?,
-            })
-        })
-        .collect()
 }
 
 fn scope_parts(scope: MemoryScope) -> (&'static str, Option<Uuid>) {
@@ -1003,68 +477,10 @@ const fn memory_owner(scope: MemoryScope) -> DurableOwner {
     }
 }
 
-fn parse_direct_external(value: &str) -> Option<(i64, i64)> {
-    let mut parts = value.strip_prefix("direct:")?.split(':');
-    let self_id = parse_positive_decimal(parts.next()?)?;
-    let peer_id = parse_positive_decimal(parts.next()?)?;
-    parts.next().is_none().then_some((self_id, peer_id))
-}
-
-fn parse_positive_decimal(value: &str) -> Option<i64> {
-    // QQ route IDs are canonical decimal strings. Rust's integer parser also
-    // accepts a leading `+` and leading zeroes; accepting those aliases here
-    // could make a malformed identity purge another user's subject rows.
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let parsed = value.parse::<i64>().ok()?;
-    (parsed > 0 && parsed.to_string() == value).then_some(parsed)
-}
-
-fn invalid_mapping(reason: &'static str) -> MemoryStoreError {
-    MemoryStoreError::InvalidRequest {
-        reason: reason.to_string(),
-    }
-}
-
-fn storage_error(error: anyhow::Error) -> MemoryStoreError {
-    MemoryStoreError::storage(std::io::Error::other(error.to_string()))
-}
-
-fn legacy_kind(kind: MemoryKind) -> MemoryType {
-    match kind {
-        MemoryKind::Conversation => MemoryType::Conversation,
-        MemoryKind::Profile => MemoryType::UserProfile,
-        MemoryKind::Event | MemoryKind::Fact => MemoryType::Event,
-        MemoryKind::Preference => MemoryType::Preference,
-        MemoryKind::Emotion => MemoryType::Emotion,
-    }
-}
-
-fn importance_to_legacy(importance: u8) -> u8 {
-    // Legacy storage has ten buckets. Preserve any non-zero Core importance
-    // instead of truncating 1..9 to an apparently forgotten value.
-    importance.saturating_add(9).saturating_div(10).min(10)
-}
-
 /// Keep database and legacy reads bounded while leaving enough candidates for
 /// the merged ranking to recover older, high-value memories.
 fn memory_candidate_limit(limit: usize) -> usize {
     limit.saturating_mul(4).clamp(1, 128)
-}
-
-fn matches_text(entry: &MemoryEntry, query: &str) -> bool {
-    let query = normalize_search_text(query);
-    if query.is_empty() {
-        return true;
-    }
-    let searchable = searchable_text(&entry.content, &entry.tags);
-    if has_search_signal(&query) && searchable.contains(&query) {
-        return true;
-    }
-    lexical_terms(&query)
-        .iter()
-        .any(|term| searchable.contains(term))
 }
 
 fn normalize_search_text(value: &str) -> String {
@@ -1151,43 +567,6 @@ fn freshness_score(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> u16 {
     .unwrap_or(0)
 }
 
-fn to_core_memory(scope: MemoryScope, entry: MemoryEntry) -> Result<Memory, MemoryStoreError> {
-    let id = Uuid::parse_str(&entry.id)
-        .map(MemoryId::from_uuid)
-        .unwrap_or_else(|_| {
-            MemoryId::from_uuid(Uuid::new_v5(&Uuid::NAMESPACE_URL, entry.id.as_bytes()))
-        });
-    let occurred_at: DateTime<Utc> = entry.timestamp.with_timezone(&Utc);
-    let draft = MemoryDraft::new(
-        scope,
-        core_kind(entry.memory_type, &entry.context),
-        entry.content,
-        occurred_at,
-    )
-    .map_err(|error| MemoryStoreError::InvalidRequest {
-        reason: error.to_string(),
-    })?
-    .with_importance(entry.importance.saturating_mul(10))
-    .and_then(|draft| draft.with_tags(entry.tags))
-    .map_err(|error| MemoryStoreError::InvalidRequest {
-        reason: error.to_string(),
-    })?;
-    Memory::from_draft(id, &draft, occurred_at).map_err(|error| MemoryStoreError::InvalidRequest {
-        reason: error.to_string(),
-    })
-}
-
-fn core_kind(kind: MemoryType, context: &str) -> MemoryKind {
-    match kind {
-        MemoryType::Conversation => MemoryKind::Conversation,
-        MemoryType::UserProfile | MemoryType::GroupInfo => MemoryKind::Profile,
-        MemoryType::Event if context.ends_with(FACT_CONTEXT_SUFFIX) => MemoryKind::Fact,
-        MemoryType::Event => MemoryKind::Event,
-        MemoryType::Preference => MemoryKind::Preference,
-        MemoryType::Emotion => MemoryKind::Emotion,
-    }
-}
-
 /// 记一次召回的用量（召回进上下文的内容量）。
 fn record_recall(memories: &[yunxi_core::Memory]) {
     let tokens: u64 = memories
@@ -1199,14 +578,9 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DIRECT_CONTEXT_PREFIX, FACT_CONTEXT_SUFFIX, GLOBAL_CONTEXT, PRIVATE_CONTEXT,
-        PostgresMemoryStore, core_kind, importance_to_legacy, matches_text, memory_candidate_limit,
-        parse_direct_external, parse_positive_decimal, rank_memories, text_relevance,
-    };
-    use crate::memory::{MemoryEntry, MemoryManager, MemoryType};
+    use super::{PostgresMemoryStore, memory_candidate_limit, rank_memories, text_relevance};
+    use crate::memory::MemoryManager;
     use crate::yunxi::identity_store::PostgresIdentityStore;
-    use crate::yunxi::memory_migration::MemoryMigrationService;
     use chrono::{Duration, Utc};
     use sqlx_core::query::query;
     use sqlx_core::query_scalar::query_scalar;
@@ -1216,41 +590,8 @@ mod tests {
     use uuid::Uuid;
     use yunxi_core::{
         ConversationId, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope,
-        MemoryStore, MemoryStoreError, PersonId,
+        MemoryStore, PersonId,
     };
-
-    #[test]
-    fn external_numeric_mapping_never_accepts_non_positive_values() {
-        assert_eq!(parse_positive_decimal("123"), Some(123));
-        assert_eq!(parse_positive_decimal("0"), None);
-        assert_eq!(parse_positive_decimal("-1"), None);
-        assert_eq!(parse_positive_decimal("01"), None);
-        assert_eq!(parse_positive_decimal("+123"), None);
-        assert_eq!(parse_positive_decimal("nickname"), None);
-    }
-
-    #[test]
-    fn direct_external_keys_are_strictly_bounded() {
-        assert_eq!(parse_direct_external("direct:10:20"), Some((10, 20)));
-        assert_eq!(parse_direct_external("direct:10:20:30"), None);
-        assert_eq!(parse_direct_external("direct:bot:20"), None);
-        assert_eq!(parse_direct_external("direct:0:20"), None);
-    }
-
-    #[test]
-    fn fact_kind_and_importance_keep_a_bounded_legacy_projection() {
-        assert_eq!(
-            core_kind(MemoryType::Event, "private_chat|yunxi_kind=fact"),
-            MemoryKind::Fact
-        );
-        assert_eq!(
-            core_kind(MemoryType::Event, "private_chat"),
-            MemoryKind::Event
-        );
-        assert_eq!(importance_to_legacy(0), 0);
-        assert_eq!(importance_to_legacy(1), 1);
-        assert_eq!(importance_to_legacy(100), 10);
-    }
 
     #[test]
     fn memory_candidate_window_stays_bounded() {
@@ -1262,20 +603,12 @@ mod tests {
 
     #[test]
     fn lexical_matching_handles_cjk_without_whitespace_and_tags() {
-        let entry = MemoryEntry {
-            id: "cjk-match".to_owned(),
-            content: "用户喜欢爵士音乐".to_owned(),
-            timestamp: chrono::Local::now(),
-            memory_type: MemoryType::Preference,
-            importance: 8,
-            tags: vec!["夜间偏好".to_owned()],
-            context: "private_chat".to_owned(),
-            subject_id: Some(1),
-        };
-        assert!(matches_text(&entry, "喜欢音乐"));
-        assert!(matches_text(&entry, "夜间偏好"));
-        assert!(!matches_text(&entry, "%"));
-        assert!(text_relevance(&entry.content, &entry.tags, "喜欢音乐") > 0);
+        // 词面相关性是 Core 排序的一部分（legacy 侧的 `matches_text` 随兼容层一起退役）。
+        let content = "用户喜欢爵士音乐";
+        let tags = vec!["夜间偏好".to_owned()];
+        assert!(text_relevance(content, &tags, "喜欢音乐") > 0);
+        assert!(text_relevance(content, &tags, "夜间偏好") > 0);
+        assert_eq!(text_relevance(content, &tags, "%"), 0);
     }
 
     fn test_memory(
@@ -1468,27 +801,17 @@ mod tests {
                     "conversation memory should persist with a legacy conversation mapping",
                 );
 
-                for (memory, context, subject_id) in [
-                    (
-                        &person_memory,
-                        format!("{PRIVATE_CONTEXT}{FACT_CONTEXT_SUFFIX}"),
-                        Some(qq_user_id),
-                    ),
-                    (
-                        &conversation_memory,
-                        format!("{DIRECT_CONTEXT_PREFIX}{conversation_id}"),
-                        None,
-                    ),
-                ] {
-                    let legacy_row = query(
-                        "SELECT context, subject_id FROM kovi_bot_memories WHERE id = $1",
-                    )
-                    .bind(memory.id().to_string())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("legacy projection should be written atomically");
-                    assert_eq!(legacy_row.try_get::<String, _>("context").expect("context"), context);
-                    assert_eq!(legacy_row.try_get::<Option<i64>, _>("subject_id").expect("subject"), subject_id);
+                for memory in [&person_memory, &conversation_memory] {
+                    // legacy 库已退役（2026-09-16）：Core 写入**不再**往
+                    // `kovi_bot_memories` 落兼容副本。这条以前断言的是"投影被原子写入"。
+                    let legacy_rows = query("SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1")
+                        .bind(memory.id().to_string())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("count legacy rows")
+                        .try_get::<i64, _>(0)
+                        .expect("count decodes");
+                    assert_eq!(legacy_rows, 0, "legacy 投影已退役，不该再写 legacy 表");
                 }
 
                 let person_row =
@@ -1656,13 +979,14 @@ mod tests {
                 );
                 assert_eq!(
                     query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1",
+                        "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1",
                     )
-                    .bind(conversation_memory.id().to_string())
+                    .bind(conversation_memory.id().into_uuid())
                     .fetch_one(&pool)
                     .await
-                    .expect("wrong-scope legacy row count should decode"),
-                    1
+                    .expect("wrong-scope Core row count should decode"),
+                    1,
+                    "错作用域的 forget 不能删掉另一作用域的行"
                 );
 
                 assert!(
@@ -1756,79 +1080,6 @@ mod tests {
                     1
                 );
 
-                // A canonical row that has already been projected to the
-                // compatibility manager must remove its database twin and
-                // cached entry in the same cleanup transaction.
-                let legacy_cleanup_id = MemoryId::new();
-                let legacy_cleanup_entry = MemoryEntry {
-                    id: legacy_cleanup_id.to_string(),
-                    content: format!("legacy-reconciliation-fixture-{suffix}"),
-                    timestamp: (cleanup_cutoff - chrono::Duration::hours(1))
-                        .with_timezone(&chrono::Local),
-                    memory_type: MemoryType::Event,
-                    importance: 1,
-                    tags: Vec::new(),
-                    context: GLOBAL_CONTEXT.to_owned(),
-                    subject_id: None,
-                };
-                manager
-                    .add_memory(legacy_cleanup_entry.clone())
-                    .await
-                    .expect("legacy reconciliation fixture should enter the cache");
-                query(
-                    "INSERT INTO kovi_bot_memories
-                        (id, subject_id, context, occurred_at, importance, payload)
-                     VALUES ($1, NULL, $2, $3, $4, $5)",
-                )
-                .bind(&legacy_cleanup_entry.id)
-                .bind(&legacy_cleanup_entry.context)
-                .bind(legacy_cleanup_entry.timestamp)
-                .bind(i16::from(legacy_cleanup_entry.importance))
-                .bind(serde_json::to_value(&legacy_cleanup_entry).expect("legacy payload should serialize"))
-                .execute(&pool)
-                .await
-                .expect("legacy reconciliation row should persist");
-                query(
-                    "INSERT INTO yunxi_memories
-                        (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
-                     VALUES ($1, 'global', NULL, 'event', $2, 10, '[]', $3)",
-                )
-                .bind(legacy_cleanup_id.into_uuid())
-                .bind(&legacy_cleanup_entry.content)
-                .bind(legacy_cleanup_entry.timestamp)
-                .execute(&pool)
-                .await
-                .expect("canonical reconciliation row should persist");
-                assert!(store.cleanup(cleanup_now).await.expect("reconciliation cleanup should run") >= 1);
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1",
-                    )
-                    .bind(legacy_cleanup_id.into_uuid())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("canonical reconciliation count should decode"),
-                    0
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1",
-                    )
-                    .bind(&legacy_cleanup_entry.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("legacy reconciliation count should decode"),
-                    0
-                );
-                assert!(
-                    manager
-                        .get_recent_memories_for_domain_scope(None, GLOBAL_CONTEXT, 128)
-                        .await
-                        .into_iter()
-                        .all(|memory| memory.id != legacy_cleanup_entry.id),
-                    "the committed cleanup must evict the compatibility cache entry"
-                );
-
                 let malformed_conversation_id = ConversationId::new();
                 let malformed_scope = MemoryScope::Conversation(malformed_conversation_id);
                 query("INSERT INTO yunxi_conversations (id, kind) VALUES ($1, 'direct')")
@@ -1846,47 +1097,48 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("should create malformed QQ mapping");
+                // 2026-09-16：畸形 QQ 映射**不再是** Core 记忆操作的前置条件。
+                // 以前 remember/recall/forget 会在兼容投影解析不出作用域时 fail-closed
+                // ——那是兼容层的约束，随兼容层一起退役；Core 记忆只认调用方给的作用域 id，
+                // 删除也带 scope 谓词，构造不出跨作用域的误删。
                 let malformed_draft = MemoryDraft::new(
                     malformed_scope,
                     MemoryKind::Fact,
-                    "must not silently downgrade mapping errors",
+                    "malformed mapping no longer blocks core memory",
                     chrono::Utc::now(),
                 )
                 .expect("should build malformed-scope memory");
-                assert!(matches!(
-                    store.remember(&malformed_draft).await,
-                    Err(MemoryStoreError::InvalidRequest { .. })
-                ));
-                let retained_id = MemoryId::new();
-                query(
-                    "INSERT INTO yunxi_memories
-                        (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
-                     VALUES ($1, 'conversation', $2, 'fact', 'retained on lookup error', 50, '[]', NOW())",
-                )
-                .bind(retained_id.into_uuid())
-                .bind(malformed_conversation_id.into_uuid())
-                .execute(&pool)
-                .await
-                .expect("should seed core memory for forget ordering");
+                let malformed_memory = store
+                    .remember(&malformed_draft)
+                    .await
+                    .expect("畸形映射不该再挡住 Core 写入");
                 let malformed_query =
-                    MemoryQuery::new(malformed_scope, "retained", 4).expect("valid query");
-                assert!(matches!(
-                    store.recall(&malformed_query).await,
-                    Err(MemoryStoreError::InvalidRequest { .. })
-                ));
-                assert!(matches!(
-                    store.forget(malformed_scope, retained_id).await,
-                    Err(MemoryStoreError::InvalidRequest { .. })
-                ));
+                    MemoryQuery::new(malformed_scope, "malformed", 4).expect("valid query");
+                assert!(
+                    store
+                        .recall(&malformed_query)
+                        .await
+                        .expect("畸形映射不该再挡住 Core 召回")
+                        .iter()
+                        .any(|memory| memory.id() == malformed_memory.id()),
+                    "刚写进去的记忆应当能被召回"
+                );
+                assert!(
+                    store
+                        .forget(malformed_scope, malformed_memory.id())
+                        .await
+                        .expect("畸形映射不该再挡住 Core 删除"),
+                    "删除应当生效"
+                );
                 assert_eq!(
                     query_scalar::<Postgres, i64>(
                         "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1",
                     )
-                    .bind(retained_id.into_uuid())
+                    .bind(malformed_memory.id().into_uuid())
                     .fetch_one(&pool)
                     .await
-                    .expect("should verify core memory was retained"),
-                    1
+                    .expect("should verify core memory was deleted"),
+                    0
                 );
                 cleanup_scopes(&pool, person_id, malformed_conversation_id).await;
                 query("DELETE FROM yunxi_conversations WHERE id = $1")
@@ -1906,13 +1158,7 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("should clean canonical conversation owner");
-                query("DELETE FROM kovi_bot_memories WHERE id = $1")
-                    .bind(&legacy_cleanup_entry.id)
-                    .execute(&pool)
-                    .await
-                    .expect("should clean legacy reconciliation fixture");
-                let _ = std::fs::remove_file(&legacy_path);
-                let _ = std::fs::remove_file(&restarted_legacy_path);
+                // legacy 库已退役：这份集成测试不再为兼容投影准备任何 fixture。
             });
     }
 
@@ -1931,179 +1177,5 @@ mod tests {
         .execute(pool)
         .await
         .expect("should clean isolated memory v2 rows");
-    }
-
-    #[test]
-    #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn postgres_cleanup_uses_migration_proof_when_identity_mapping_is_gone() {
-        kovi::tokio::runtime::Runtime::new()
-            .expect("should create test runtime")
-            .block_on(async {
-                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
-                let pool = PgPoolOptions::new()
-                    .max_connections(4)
-                    .connect(&database_url)
-                    .await
-                    .expect("should connect to PostgreSQL");
-                let suffix = Uuid::new_v4().simple().to_string();
-                let legacy_path =
-                    std::env::temp_dir().join(format!("yunxi-memory-ledger-proof-{suffix}.json"));
-                let manager = Arc::new(MemoryManager::new(
-                    legacy_path
-                        .to_str()
-                        .expect("temporary path should be UTF-8"),
-                ));
-                let store = PostgresMemoryStore::new(
-                    Arc::clone(&manager),
-                    Arc::new(PostgresIdentityStore::new(pool.clone())),
-                    pool.clone(),
-                );
-                store
-                    .identities
-                    .initialize_schema()
-                    .await
-                    .expect("identity schema should initialize");
-                store
-                    .initialize_schema()
-                    .await
-                    .expect("memory schema should initialize");
-                let migration = MemoryMigrationService::new(pool.clone());
-                migration
-                    .initialize_schema()
-                    .await
-                    .expect("migration schema should initialize");
-
-                let core_id = MemoryId::new();
-                let orphan_person = PersonId::new();
-                let ledger_id = format!("legacy-ledger-proof-{suffix}");
-                let canonical_entry = MemoryEntry {
-                    id: core_id.to_string(),
-                    content: format!("canonical wrong-scope fixture {suffix}"),
-                    timestamp: chrono::Local::now() - chrono::Duration::days(2),
-                    memory_type: MemoryType::GroupInfo,
-                    importance: 1,
-                    tags: Vec::new(),
-                    context: "group_chat".to_owned(),
-                    subject_id: Some(7_654_321),
-                };
-                let ledger_entry = MemoryEntry {
-                    id: ledger_id.clone(),
-                    content: format!("ledger fixture {suffix}"),
-                    timestamp: canonical_entry.timestamp,
-                    memory_type: MemoryType::UserProfile,
-                    importance: 1,
-                    tags: Vec::new(),
-                    context: "private_chat".to_owned(),
-                    subject_id: Some(8_765_432),
-                };
-                for entry in [&canonical_entry, &ledger_entry] {
-                    query(
-                        "INSERT INTO kovi_bot_memories
-                            (id, subject_id, scope_type, context, occurred_at, importance, payload)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    )
-                    .bind(&entry.id)
-                    .bind(entry.subject_id)
-                    .bind(if entry.context == "group_chat" {
-                        Some("group")
-                    } else {
-                        Some("private")
-                    })
-                    .bind(&entry.context)
-                    .bind(entry.timestamp)
-                    .bind(i16::from(entry.importance))
-                    .bind(serde_json::to_value(entry).expect("legacy payload should serialize"))
-                    .execute(&pool)
-                    .await
-                    .expect("legacy fixture should persist");
-                }
-                query(
-                    "INSERT INTO yunxi_memories
-                        (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
-                     VALUES ($1, 'person', $2, 'fact', $3, 1, '[]', $4)",
-                )
-                .bind(core_id.into_uuid())
-                .bind(orphan_person.into_uuid())
-                .bind(format!("core orphan fixture {suffix}"))
-                .bind(canonical_entry.timestamp)
-                .execute(&pool)
-                .await
-                .expect("orphan Core fixture should persist");
-
-                let batch_id = Uuid::new_v4();
-                query(
-                    "INSERT INTO yunxi_memory_migration_batches
-                        (id, migration_version, mode, status, batch_size)
-                     VALUES ($1, 'test', 'backfill', 'completed', 1)",
-                )
-                .bind(batch_id)
-                .execute(&pool)
-                .await
-                .expect("migration batch fixture should persist");
-                query(
-                    "INSERT INTO yunxi_memory_migration_items
-                        (batch_id, legacy_id, target_id, source_hash, target_hash, action, inserted)
-                     VALUES ($1, $2, $3, 'source', 'target', 'inserted', TRUE)",
-                )
-                .bind(batch_id)
-                .bind(&ledger_id)
-                .bind(core_id.into_uuid())
-                .execute(&pool)
-                .await
-                .expect("migration ledger fixture should persist");
-
-                store
-                    .cleanup_with_limits(Utc::now(), 1, 1_000_000)
-                    .await
-                    .expect("cleanup should use the durable ledger");
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1",
-                    )
-                    .bind(core_id.into_uuid())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("Core fixture count should decode"),
-                    0
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1",
-                    )
-                    .bind(&ledger_id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("ledger fixture count should decode"),
-                    0
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1",
-                    )
-                    .bind(core_id.to_string())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("canonical fixture count should decode"),
-                    1,
-                    "an unproven same-ID row in another scope must survive"
-                );
-
-                query("DELETE FROM yunxi_memory_migration_batches WHERE id = $1")
-                    .bind(batch_id)
-                    .execute(&pool)
-                    .await
-                    .expect("migration fixture should clean up");
-                query("DELETE FROM kovi_bot_memories WHERE id = $1")
-                    .bind(core_id.to_string())
-                    .execute(&pool)
-                    .await
-                    .expect("canonical fixture should clean up");
-                query("DELETE FROM yunxi_persons WHERE id = $1")
-                    .bind(orphan_person.into_uuid())
-                    .execute(&pool)
-                    .await
-                    .expect("orphan person fixture should clean up");
-                let _ = std::fs::remove_file(legacy_path);
-            });
     }
 }

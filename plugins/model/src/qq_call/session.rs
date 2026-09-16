@@ -14,7 +14,7 @@ use super::bridge::{BridgeClient, CallPhase, CallState};
 use super::diagnostics;
 use super::vad::Segmenter;
 use crate::config::QqCallConfig;
-use crate::memory::{MEMORY_MANAGER, MemoryEntry, MemoryType};
+use crate::memory::MEMORY_MANAGER;
 use crate::model::tool_access::{ToolAllowance, ToolRegistry};
 use crate::model::utils::{
     ModelPayload, NativeToolCall, assistant_tool_calls_wire, is_model_error_response,
@@ -2530,10 +2530,8 @@ async fn archive_call(
         };
         body.push_str(&format!("{speaker}：{}\n", turn.text));
     }
-    // 两处都写，因为读的人不同：
-    // - **Core 的记忆库**（生产回复路径读它）：不写这里，她"刚通过电话"在私聊里也答不出来；
-    // - legacy 那份（旧路径与旁路工具仍读）。
-    // 以前只写 legacy，所以刚通过电话她一点都不记得（2026-09-16 用户实测）。
+    // 只写 Core 的记忆库（生产回复路径读它）。以前只写 legacy，所以刚通过电话她
+    // 一点都不记得（2026-09-16 用户实测）；legacy 库退役后连那份兼容副本也不再写。
     let summary = format!(
         "[QQ语音通话记录] 结束原因：{end_reason}\n{}",
         body.trim_end()
@@ -2549,19 +2547,8 @@ async fn archive_call(
     {
         eprintln!("[ERROR] QQ 通话记录写入 Core 记忆失败: {error}");
     }
-    let entry = MemoryEntry {
-        id: format!("qq-call-{}", uuid::Uuid::new_v4()),
-        content: summary,
-        timestamp: chrono::Local::now(),
-        memory_type: MemoryType::Conversation,
-        importance: 7,
-        tags: vec!["qq_call".to_string()],
-        context: "private".to_string(),
-        subject_id: Some(caller),
-    };
-    if let Err(error) = MEMORY_MANAGER.add_memory(entry).await {
-        eprintln!("[ERROR] QQ 通话记录写入记忆失败: {error}");
-    }
+    // legacy 那一份不再写：legacy 库正在退役，双写只会让那张表继续长。通话记录在
+    // Core 的记忆里（上面那条），生产回复路径读的也是它。
 }
 
 #[cfg(test)]

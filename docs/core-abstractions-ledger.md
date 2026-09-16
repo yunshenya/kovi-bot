@@ -1939,3 +1939,57 @@ else { world_model::record_tool_retry_outcome(...); }
 
 要继续收紧的话，最直接的验证是复现失败分支（把手机 QQ 下线一分钟，让她打电话——拨号拿不到
 回执就是 12:17 那一支），届时日志会直接告诉我们是哪一类。
+
+## 24. legacy 库退役第一步：拆掉 Core↔legacy 的兼容层（2026-09-16 晚）
+
+### 24.1 背景
+
+数据已经全部迁进 Core（§22 的通话记录 + 本次的 2494 条记忆、130 份用户档案、5 群档案、
+5 会话摘要）。但 `kovi_bot_memories` 仍在增长——因为 V2 存储每次写入都会**在同一个事务里**
+往 legacy 表投一份兼容副本，召回时又把 legacy 的行**合并**回来，删除/清理时还要删双胞胎。
+"两个库"的耦合就在这一层。
+
+### 24.2 拆掉了什么（`yunxi/memory_store.rs`）
+
+| 位置 | 旧行为 | 新行为 |
+|---|---|---|
+| `remember` | 写 Core + 同事务 upsert legacy 副本 + commit 后 publish 缓存 | **只写 Core** |
+| `recall` | 读 Core + 合并 legacy 表的行、按 id 去重 | **只读 Core** |
+| `forget` | 删 Core + 按 subject/context 谓词删 legacy 双胞胎 | **只删 Core** |
+| `cleanup` | 删过期/超量行 + 逐个删 legacy 双胞胎 | 只删 Core（并改为用 `rows_affected` 计数） |
+
+随之删掉：`migration_inserted_legacy_ids`、`delete_legacy_copy`、`legacy_scope(_in_transaction)`、
+`legacy_kind`、`importance_to_legacy`、`matches_text`、`to_core_memory`、`core_kind`、
+`DeletedCoreMemory` 及七个 legacy 专用常量；`MemoryManager` 那边删掉六个只服务投影的
+`pub(crate)` 方法（upsert/publish/find_duplicate/两个按作用域删/一个按作用域读）。
+`archive_call` 里我上一轮加的 legacy 那一半也去掉了（冗余且还在写 legacy 表）。
+
+**一处语义变化（有意）**：以前"QQ 映射畸形"会让 `remember/recall/forget` fail-closed——
+那是**兼容层**的约束（解析不出作用域就不敢往 legacy 写）。兼容层没了，Core 记忆只认调用方
+给的作用域 id，删除也带 scope 谓词，构造不出跨作用域误删。集成测试已按新契约改写。
+
+### 24.3 怎么验的
+
+- 本机 PG（`kovi_bot_test`）跑 **被 `#[ignore]` 的 store 集成测试**：`DATABASE_URL=… cargo test
+  -p model --lib yunxi::memory_store -- --ignored` → 全过。它现在断言的是**相反**的东西：
+  Core 写入之后 `kovi_bot_memories` 里**没有**那一行；错作用域的 forget 不能删掉 Core 行；
+  畸形映射不再挡住 Core 的写/读/删。
+- 删掉两条主题已退役的测试（`external_numeric_mapping_…`、`direct_external_keys_…`、
+  `fact_kind_and_importance_keep_a_bounded_legacy_projection`、`postgres_cleanup_uses_migration_proof_…`）；
+  顺带修掉一处被自动改写弄成恒真的空转断言（`lexical_matching_…` 改为只测仍然存在的
+  `text_relevance`）。
+- 全仓 model 1219 / core 420 / CLI 10 / 验收 15 全绿，`fmt`、`clippy`（0 警告）。
+
+### 24.4 更正：**legacy 库现在还不能删**
+
+原计划是"停双写 → 归档 → 删表"。拆完兼容层才发现：`MemoryManager` **不是**只剩投影，
+它仍被这些活路径读写，删表会直接打断它们：
+
+- `proactive_chat`（主动消息的上下文与用户档案，4 处写）；
+- `agent_runtime`、`model/group.rs`、`model/memory_repository.rs`（旧版聊天路径）；
+- `#删除我的数据` / `#删除本群数据`（隐私删除的 legacy 一半）；
+- 管理后台"记忆"页的四张表与健康/容量显示。
+
+所以正确的顺序是：**先把这些读者迁到 Core（或明确接受失去它们），再归档、再删表**。
+这一步只完成了"两个库不再需要互相同步"——这才是耦合本身；剩下的是一次真正的
+`MemoryManager` 退役，单独立项。
