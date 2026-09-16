@@ -1697,14 +1697,31 @@ impl ToolRegistry {
         };
         // Shadow-mode World Model: mark the tool degraded (TTL 5min), record
         // the failure observation and deterministic recovery predictions.
-        // Never blocks the tool path (v4 §248).
+        //
+        // **它必须真的不阻塞工具路径**（那句 v4 §248 的承诺以前只是写着的）：这两个
+        // 函数内部会拿世界模型的全局 `std::sync::Mutex`。放在 async 路径上时，只要那把
+        // 锁被别的线程长时间占着，这个工具动作就永远不返回——而"端口不返回"在 Core 里
+        // 等于**整个认知循环停摆**（Core 平台中立、没有超时设施）。2026-09-16 12:17 就是
+        // 这样：拨号失败那一支（唯一会走 `record_tool_failure` 的分支）之后她 6.5 分钟
+        // 一句话没说、连回合收尾记录都没有，直到重启。挪到阻塞线程池：记账是旁路，
+        // 工具路径绝不因此等待。
         if result.is_err() {
             let error_text = format!("{result:?}");
-            crate::yunxi::world_model::record_tool_failure(name, "execution_failed", &error_text);
+            let tool_name = name.to_owned();
+            kovi::tokio::task::spawn_blocking(move || {
+                crate::yunxi::world_model::record_tool_failure(
+                    &tool_name,
+                    "execution_failed",
+                    &error_text,
+                );
+            });
         } else {
             // Compare the observed outcome with the stored recovery
             // prediction (calibration signal, v4 §51–§52, §232).
-            crate::yunxi::world_model::record_tool_retry_outcome(name, true);
+            let tool_name = name.to_owned();
+            kovi::tokio::task::spawn_blocking(move || {
+                crate::yunxi::world_model::record_tool_retry_outcome(&tool_name, true);
+            });
         }
         if project_legacy_result {
             kovi::tokio::spawn(crate::yunxi::events::project_destination(

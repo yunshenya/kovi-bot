@@ -140,6 +140,20 @@ const SEND_STAGE_TRANSPORT_BUDGET: std::time::Duration = std::time::Duration::fr
 /// 任何路径真的重发，于是整条回复就这么没了。这里把"真的重发一次"补上。
 const SEND_PIPELINE_RETRIES: usize = 1;
 
+/// 一次 Core 工具动作在宿主侧最多允许跑多久（含工具执行与票释放）。
+///
+/// **Core 内部没有超时设施**（平台中立、不依赖 tokio），所以"端口不返回"就是整个认知
+/// 循环停摆：2026-09-16 12:17 实测过一次——拨号失败那一支之后她 6.5 分钟一句话没说、
+/// 连回合收尾记录都没有，直到进程重启。端口必须自己兜底：超时也要**回一个结果**
+/// （`ToolFailed`），让 Core 照常收尾、照常给她一轮跟进，而不是把整个世界挂在等它。
+const CORE_TOOL_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// 释放那张工具票的等待上限。
+///
+/// 票自带租期（台账 §17：宿主投机领的东西，寿命由宿主负责），所以**宁可让它过期，
+/// 也不能让"释放"这一步拖住回合**。
+const TOOL_TICKET_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 这个失败能不能断定"一条消息都没发出去"，因而可以安全重试。
 ///
 /// 发送链路在真正调 QQ 之前有两级查库（会话路由、群白名单）与一次内存预提交，它们
@@ -1128,302 +1142,346 @@ impl QqActionAdapter {
             });
         };
         let ticket = claim.ticket;
-        let result = async {
-            let source_message_id = claim.source_message_id;
-            let allowance = claim.allowance;
-            let Some(registry) = tool_registry() else {
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_registry_unavailable".to_string(),
-                });
-            };
-            let actor = action
-                .actor()
-                .ok_or_else(|| ActionPortError::new("tool_actor_required", false))?;
-            let actor_user_id = self.resolve_tool_actor_user_id(actor).await?;
-
-            let (expected_conversation_id, expected_destination) = match action.scope {
-                ActionScope::Conversation(conversation_id) => {
-                    if self
-                        .identity_store
-                        .get(conversation_id, actor)
-                        .await
-                        .map_err(|error| {
-                            ActionPortError::new(
-                                format!("tool_scope_membership_failed:{error}"),
-                                true,
-                            )
-                        })?
-                        .is_none()
-                    {
-                        return Err(ActionPortError::new(
-                            "tool_scope_membership_required",
-                            false,
-                        ));
-                    }
-                    let destination = self
-                        .resolve_conversation_destination_without_authorization(conversation_id)
-                        .await?;
-                    (conversation_id, destination)
-                }
-                ActionScope::Person(person_id) => {
-                    if person_id != actor {
-                        return Err(ActionPortError::new(
-                            "tool_person_scope_actor_mismatch",
-                            false,
-                        ));
-                    }
-                    let (route, destination) = self
-                        .resolve_person_destination(person_id)
-                        .await
-                        .map_err(|error| ActionPortError::new(error.to_string(), true))?;
-                    (route.conversation_id, destination)
-                }
-                ActionScope::Global => {
+        // 工具执行 + 票释放**整段**兜底（见 `CORE_TOOL_ACTION_TIMEOUT`）：端口不返回
+        // 就等于整个认知循环停摆，所以超时也必须回一个结果。
+        bounded_tool_action(CORE_TOOL_ACTION_TIMEOUT, &action.tool_name, async {
+            let result = async {
+                let source_message_id = claim.source_message_id;
+                let allowance = claim.allowance;
+                let Some(registry) = tool_registry() else {
                     return Ok(PortAnswer::Deferred {
-                        reason: "global_tool_scope_requires_host_context".to_string(),
+                        reason: "tool_registry_unavailable".to_string(),
+                    });
+                };
+                let actor = action
+                    .actor()
+                    .ok_or_else(|| ActionPortError::new("tool_actor_required", false))?;
+                let actor_user_id = self.resolve_tool_actor_user_id(actor).await?;
+
+                let (expected_conversation_id, expected_destination) = match action.scope {
+                    ActionScope::Conversation(conversation_id) => {
+                        if self
+                            .identity_store
+                            .get(conversation_id, actor)
+                            .await
+                            .map_err(|error| {
+                                ActionPortError::new(
+                                    format!("tool_scope_membership_failed:{error}"),
+                                    true,
+                                )
+                            })?
+                            .is_none()
+                        {
+                            return Err(ActionPortError::new(
+                                "tool_scope_membership_required",
+                                false,
+                            ));
+                        }
+                        let destination = self
+                            .resolve_conversation_destination_without_authorization(conversation_id)
+                            .await?;
+                        (conversation_id, destination)
+                    }
+                    ActionScope::Person(person_id) => {
+                        if person_id != actor {
+                            return Err(ActionPortError::new(
+                                "tool_person_scope_actor_mismatch",
+                                false,
+                            ));
+                        }
+                        let (route, destination) = self
+                            .resolve_person_destination(person_id)
+                            .await
+                            .map_err(|error| ActionPortError::new(error.to_string(), true))?;
+                        (route.conversation_id, destination)
+                    }
+                    ActionScope::Global => {
+                        return Ok(PortAnswer::Deferred {
+                            reason: "global_tool_scope_requires_host_context".to_string(),
+                        });
+                    }
+                };
+                if ticket.scope() != expected_destination.reply_scope() {
+                    return Ok(PortAnswer::Deferred {
+                        reason: "tool_turn_capability_scope_mismatch".to_string(),
                     });
                 }
-            };
-            if ticket.scope() != expected_destination.reply_scope() {
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_turn_capability_scope_mismatch".to_string(),
-                });
-            }
 
-            let arguments =
-                serde_json::from_str::<serde_json::Value>(&action.input).map_err(|error| {
-                    ActionPortError::new(format!("tool_input_invalid:{error}"), false)
-                })?;
-            let Some(arguments) = arguments.as_object().cloned() else {
-                return Err(ActionPortError::new(
-                    "tool_input_must_be_json_object",
-                    false,
-                ));
-            };
-            // Route deletion and authorization revocation take the corresponding
-            // write locks. Pin both snapshots through the Host commit point, but
-            // never across ToolRegistry execution or external I/O.
-            let route_guard = crate::yunxi::pin_delivery_routes().await;
-            let current_actor_user_id = match self.resolve_tool_actor_user_id(actor).await {
-                Ok(user_id) if user_id == actor_user_id => user_id,
-                Ok(_) => {
-                    drop(route_guard);
-                    return Ok(PortAnswer::Deferred {
-                        reason: "tool_actor_route_changed_before_commit".to_string(),
-                    });
-                }
-                Err(error) => {
-                    drop(route_guard);
-                    return Err(error);
-                }
-            };
-            if let ActionScope::Conversation(conversation_id) = action.scope {
-                match self.identity_store.get(conversation_id, actor).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
+                let arguments =
+                    serde_json::from_str::<serde_json::Value>(&action.input).map_err(|error| {
+                        ActionPortError::new(format!("tool_input_invalid:{error}"), false)
+                    })?;
+                let Some(arguments) = arguments.as_object().cloned() else {
+                    return Err(ActionPortError::new(
+                        "tool_input_must_be_json_object",
+                        false,
+                    ));
+                };
+                // Route deletion and authorization revocation take the corresponding
+                // write locks. Pin both snapshots through the Host commit point, but
+                // never across ToolRegistry execution or external I/O.
+                let route_guard = crate::yunxi::pin_delivery_routes().await;
+                let current_actor_user_id = match self.resolve_tool_actor_user_id(actor).await {
+                    Ok(user_id) if user_id == actor_user_id => user_id,
+                    Ok(_) => {
                         drop(route_guard);
-                        return Err(ActionPortError::new(
-                            "tool_scope_membership_revoked_before_commit",
-                            false,
-                        ));
+                        return Ok(PortAnswer::Deferred {
+                            reason: "tool_actor_route_changed_before_commit".to_string(),
+                        });
                     }
                     Err(error) => {
                         drop(route_guard);
-                        return Err(ActionPortError::new(
-                            format!("tool_scope_membership_revalidation_failed:{error}"),
-                            true,
-                        ));
+                        return Err(error);
                     }
-                }
-            }
-            let current_route = match action.scope {
-                ActionScope::Conversation(conversation_id) => self
-                    .resolve_conversation_destination_without_authorization(conversation_id)
-                    .await
-                    .map(|destination| (conversation_id, destination)),
-                ActionScope::Person(person_id) => self
-                    .resolve_person_destination(person_id)
-                    .await
-                    .map_err(|error| ActionPortError::new(error.to_string(), true))
-                    .map(|(route, destination)| (route.conversation_id, destination)),
-                ActionScope::Global => {
-                    unreachable!("global tool scopes return before revalidation")
-                }
-            };
-            let (_, destination) = match current_route {
-                Ok(current)
-                    if delivery_route_is_unchanged(
-                        expected_conversation_id,
-                        expected_destination,
-                        Some(current),
-                    ) =>
-                {
-                    current
-                }
-                Ok(_) => {
-                    drop(route_guard);
-                    return Ok(PortAnswer::Deferred {
-                        reason: "tool_route_changed_before_commit".to_string(),
-                    });
-                }
-                Err(error) => {
-                    drop(route_guard);
-                    return Err(error);
-                }
-            };
-            if ticket.scope() != destination.reply_scope() {
-                drop(route_guard);
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_turn_capability_route_mismatch".to_string(),
-                });
-            }
-            let group_authorization = match destination {
-                QqDestination::Group(group_id) => {
-                    match crate::group_access::authorize_group_send(group_id).await {
-                        Ok(authorization) => Some(authorization),
+                };
+                if let ActionScope::Conversation(conversation_id) = action.scope {
+                    match self.identity_store.get(conversation_id, actor).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            drop(route_guard);
+                            return Err(ActionPortError::new(
+                                "tool_scope_membership_revoked_before_commit",
+                                false,
+                            ));
+                        }
                         Err(error) => {
                             drop(route_guard);
                             return Err(ActionPortError::new(
-                                format!("tool_group_authorization_revoked:{error}"),
-                                false,
+                                format!("tool_scope_membership_revalidation_failed:{error}"),
+                                true,
                             ));
                         }
                     }
                 }
-                QqDestination::Private(_) => None,
-            };
-            let configured_owner = crate::config::get().identity().owner_person_id();
-            let is_main_admin = configured_owner.is_some_and(|owner| owner == actor.into_uuid())
-                || (configured_owner.is_none()
-                    && self
-                        .bot
-                        .get_main_admin()
-                        .ok()
-                        .is_some_and(|main_admin| main_admin == current_actor_user_id));
-            // The Core action has no raw group-admin proof. Restrict admin tools
-            // to the Host's main administrator, re-evaluated at commit time.
-            let is_admin = is_main_admin;
-            let group_paused = match destination {
-                QqDestination::Group(group_id) => {
-                    crate::model::utils::is_group_paused(group_id).await
+                let current_route = match action.scope {
+                    ActionScope::Conversation(conversation_id) => self
+                        .resolve_conversation_destination_without_authorization(conversation_id)
+                        .await
+                        .map(|destination| (conversation_id, destination)),
+                    ActionScope::Person(person_id) => self
+                        .resolve_person_destination(person_id)
+                        .await
+                        .map_err(|error| ActionPortError::new(error.to_string(), true))
+                        .map(|(route, destination)| (route.conversation_id, destination)),
+                    ActionScope::Global => {
+                        unreachable!("global tool scopes return before revalidation")
+                    }
+                };
+                let (_, destination) = match current_route {
+                    Ok(current)
+                        if delivery_route_is_unchanged(
+                            expected_conversation_id,
+                            expected_destination,
+                            Some(current),
+                        ) =>
+                    {
+                        current
+                    }
+                    Ok(_) => {
+                        drop(route_guard);
+                        return Ok(PortAnswer::Deferred {
+                            reason: "tool_route_changed_before_commit".to_string(),
+                        });
+                    }
+                    Err(error) => {
+                        drop(route_guard);
+                        return Err(error);
+                    }
+                };
+                if ticket.scope() != destination.reply_scope() {
+                    drop(route_guard);
+                    return Ok(PortAnswer::Deferred {
+                        reason: "tool_turn_capability_route_mismatch".to_string(),
+                    });
                 }
-                QqDestination::Private(_) => false,
-            };
-            let Some(mind_delivery_permit) =
-                crate::yunxi::pin_mind_outgoing_fence(action.idempotency_key()).await
-            else {
+                let group_authorization = match destination {
+                    QqDestination::Group(group_id) => {
+                        match crate::group_access::authorize_group_send(group_id).await {
+                            Ok(authorization) => Some(authorization),
+                            Err(error) => {
+                                drop(route_guard);
+                                return Err(ActionPortError::new(
+                                    format!("tool_group_authorization_revoked:{error}"),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    QqDestination::Private(_) => None,
+                };
+                let configured_owner = crate::config::get().identity().owner_person_id();
+                let is_main_admin = configured_owner
+                    .is_some_and(|owner| owner == actor.into_uuid())
+                    || (configured_owner.is_none()
+                        && self
+                            .bot
+                            .get_main_admin()
+                            .ok()
+                            .is_some_and(|main_admin| main_admin == current_actor_user_id));
+                // The Core action has no raw group-admin proof. Restrict admin tools
+                // to the Host's main administrator, re-evaluated at commit time.
+                let is_admin = is_main_admin;
+                let group_paused = match destination {
+                    QqDestination::Group(group_id) => {
+                        crate::model::utils::is_group_paused(group_id).await
+                    }
+                    QqDestination::Private(_) => false,
+                };
+                let Some(mind_delivery_permit) =
+                    crate::yunxi::pin_mind_outgoing_fence(action.idempotency_key()).await
+                else {
+                    drop(group_authorization);
+                    drop(route_guard);
+                    return Ok(PortAnswer::Deferred {
+                        reason: "mind_snapshot_changed_before_tool_effect".to_string(),
+                    });
+                };
+                if !mark_active(ticket).await {
+                    drop(group_authorization);
+                    drop(route_guard);
+                    return Ok(PortAnswer::Deferred {
+                        reason: "tool_turn_capability_stale_before_commit".to_string(),
+                    });
+                }
+                if !is_current(ticket).await {
+                    drop(group_authorization);
+                    drop(route_guard);
+                    return Ok(PortAnswer::Deferred {
+                        reason: "tool_turn_capability_stale_at_effect_boundary".to_string(),
+                    });
+                }
+                let context = ToolExecutionContext {
+                    subject_id: current_actor_user_id,
+                    actor_user_id: current_actor_user_id,
+                    is_admin,
+                    is_main_admin,
+                    context: "yunxi_core_tool",
+                    destination: destination.message_destination(),
+                    source_message_id,
+                    scheduled: false,
+                    group_paused,
+                    runtime_bot: Some(Arc::clone(&self.bot)),
+                    sticker_teaching: None,
+                    requires_reminder_create: false,
+                    requires_agent_run_create: false,
+                    requires_group_message_send: false,
+                    requires_group_followup: false,
+                    requires_external_tool: false,
+                    allow_reply_actions: false,
+                };
+                // 执行边的最后一道硬拦：档位与可用性都按**此刻**的事实重算。清单收窄只是
+                // "不告诉她有这些工具"，被注入或幻觉出来的工具名必须在这里被拦掉；顺带也把
+                // 注册之后才变化的状态（群被暂停、管理员身份被撤、素材库没了）重新算一遍。
+                if !registry.available_for_allowance(&action.tool_name, &context, allowance) {
+                    drop(mind_delivery_permit);
+                    drop(group_authorization);
+                    drop(route_guard);
+                    return Ok(PortAnswer::Deferred {
+                        reason: "tool_allowance_rejected_at_effect_boundary".to_string(),
+                    });
+                }
                 drop(group_authorization);
                 drop(route_guard);
-                return Ok(PortAnswer::Deferred {
-                    reason: "mind_snapshot_changed_before_tool_effect".to_string(),
-                });
-            };
-            if !mark_active(ticket).await {
-                drop(group_authorization);
-                drop(route_guard);
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_turn_capability_stale_before_commit".to_string(),
-                });
-            }
-            if !is_current(ticket).await {
-                drop(group_authorization);
-                drop(route_guard);
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_turn_capability_stale_at_effect_boundary".to_string(),
-                });
-            }
-            let context = ToolExecutionContext {
-                subject_id: current_actor_user_id,
-                actor_user_id: current_actor_user_id,
-                is_admin,
-                is_main_admin,
-                context: "yunxi_core_tool",
-                destination: destination.message_destination(),
-                source_message_id,
-                scheduled: false,
-                group_paused,
-                runtime_bot: Some(Arc::clone(&self.bot)),
-                sticker_teaching: None,
-                requires_reminder_create: false,
-                requires_agent_run_create: false,
-                requires_group_message_send: false,
-                requires_group_followup: false,
-                requires_external_tool: false,
-                allow_reply_actions: false,
-            };
-            // 执行边的最后一道硬拦：档位与可用性都按**此刻**的事实重算。清单收窄只是
-            // "不告诉她有这些工具"，被注入或幻觉出来的工具名必须在这里被拦掉；顺带也把
-            // 注册之后才变化的状态（群被暂停、管理员身份被撤、素材库没了）重新算一遍。
-            if !registry.available_for_allowance(&action.tool_name, &context, allowance) {
+                crate::yunxi::commit_mind_candidates(action.idempotency_key());
+                let revalidator: Arc<dyn ToolEffectRevalidator> =
+                    Arc::new(CoreToolEffectRevalidator {
+                        adapter: self.clone(),
+                        registry: Arc::clone(&registry),
+                        action: action.clone(),
+                        ticket,
+                        source_message_id,
+                        expected_actor_user_id: actor_user_id,
+                        expected_conversation_id,
+                        expected_destination,
+                    });
+                let execution_started = std::time::Instant::now();
+                let result = registry
+                    .execute_with_revalidation(
+                        &action.tool_name,
+                        arguments,
+                        context,
+                        ticket,
+                        revalidator,
+                        allowance,
+                    )
+                    .await;
                 drop(mind_delivery_permit);
-                drop(group_authorization);
-                drop(route_guard);
-                return Ok(PortAnswer::Deferred {
-                    reason: "tool_allowance_rejected_at_effect_boundary".to_string(),
-                });
-            }
-            drop(group_authorization);
-            drop(route_guard);
-            crate::yunxi::commit_mind_candidates(action.idempotency_key());
-            let revalidator: Arc<dyn ToolEffectRevalidator> = Arc::new(CoreToolEffectRevalidator {
-                adapter: self.clone(),
-                registry: Arc::clone(&registry),
-                action: action.clone(),
-                ticket,
-                source_message_id,
-                expected_actor_user_id: actor_user_id,
-                expected_conversation_id,
-                expected_destination,
-            });
-            let execution_started = std::time::Instant::now();
-            let result = registry
-                .execute_with_revalidation(
-                    &action.tool_name,
-                    arguments,
-                    context,
-                    ticket,
-                    revalidator,
-                    allowance,
-                )
-                .await;
-            drop(mind_delivery_permit);
-            // 端口这一侧是"工具结果有没有真的回到 Core"的唯一凭据：Core 内部没有日志，
-            // 而失败之后该有的那一轮跟进一旦丢了，用户看到的就是她莫名不说话
-            // （2026-09-16：一通没拨出去的电话之后全程沉默，日志里查不到痕迹）。
-            // 成功失败都留一行，代价是每个 Core 工具动作一行——工具动作本来就是有
-            // 副作用、值得事后复盘的那一类。
-            kovi::log::info!(
-                "Yunxi Core tool action finished: tool={} succeeded={} elapsed_ms={}",
-                action.tool_name,
-                result.succeeded,
-                execution_started.elapsed().as_millis(),
-            );
-            if result.succeeded {
-                return Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                // 端口这一侧是"工具结果有没有真的回到 Core"的唯一凭据：Core 内部没有日志，
+                // 而失败之后该有的那一轮跟进一旦丢了，用户看到的就是她莫名不说话
+                // （2026-09-16：一通没拨出去的电话之后全程沉默，日志里查不到痕迹）。
+                // 成功失败都留一行，代价是每个 Core 工具动作一行——工具动作本来就是有
+                // 副作用、值得事后复盘的那一类。
+                kovi::log::info!(
+                    "Yunxi Core tool action finished: tool={} succeeded={} elapsed_ms={}",
+                    action.tool_name,
+                    result.succeeded,
+                    execution_started.elapsed().as_millis(),
+                );
+                if result.succeeded {
+                    return Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                        operation: action.tool_name.clone(),
+                        output: bounded_core_tool_text(
+                            &result.content,
+                            MAX_TOOL_RESULT_CHARS,
+                            MAX_TOOL_RESULT_BYTES,
+                        ),
+                    }));
+                }
+                Ok(PortAnswer::Outcome(ActOutcome::ToolFailed {
                     operation: action.tool_name.clone(),
-                    output: bounded_core_tool_text(
+                    error_category: "tool_execution_failed".to_string(),
+                    detail: bounded_core_tool_text(
                         &result.content,
-                        MAX_TOOL_RESULT_CHARS,
-                        MAX_TOOL_RESULT_BYTES,
+                        MAX_TOOL_ERROR_DETAIL_CHARS,
+                        MAX_TOOL_ERROR_DETAIL_BYTES,
                     ),
-                }));
+                }))
             }
+            .await;
+            // Capability claims carry the active incoming ticket. Every path
+            // after a successful claim, including validation and authorization
+            // failures above, must release that ticket before returning.
+            // 票自带租期（§17），所以释放这一步也有上限：宁可让它过期，也不拖住回合。
+            if kovi::tokio::time::timeout(TOOL_TICKET_RELEASE_TIMEOUT, finish(ticket))
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "[WARN] QQ 工具票释放超时（{} 秒）：交给租期自行回收，不拖住回合",
+                    TOOL_TICKET_RELEASE_TIMEOUT.as_secs()
+                );
+            }
+            result
+        })
+        .await
+    }
+}
+
+/// 给一次工具动作套上宿主侧的硬上限（见 [`CORE_TOOL_ACTION_TIMEOUT`]）。
+///
+/// 抽成函数是为了**能测**：超时那一刻的映射（→ `ToolFailed{host_action_timeout}`）
+/// 是这条兜底唯一的可观察契约——它决定"卡住"对 Core 而言长什么样。
+async fn bounded_tool_action<F>(
+    limit: std::time::Duration,
+    tool_name: &str,
+    action: F,
+) -> Result<PortAnswer<ActOutcome>, ActionPortError>
+where
+    F: std::future::Future<Output = Result<PortAnswer<ActOutcome>, ActionPortError>>,
+{
+    match kovi::tokio::time::timeout(limit, action).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!(
+                "[ERROR] QQ 工具动作超过 {} 秒未返回（工具 {tool_name}）：按失败收尾，不让认知循环停摆",
+                limit.as_secs(),
+            );
             Ok(PortAnswer::Outcome(ActOutcome::ToolFailed {
-                operation: action.tool_name.clone(),
-                error_category: "tool_execution_failed".to_string(),
-                detail: bounded_core_tool_text(
-                    &result.content,
-                    MAX_TOOL_ERROR_DETAIL_CHARS,
-                    MAX_TOOL_ERROR_DETAIL_BYTES,
-                ),
+                operation: tool_name.to_owned(),
+                error_category: "host_action_timeout".to_string(),
+                detail: format!("宿主在 {} 秒内没有完成这个工具动作", limit.as_secs()),
             }))
         }
-        .await;
-        // Capability claims carry the active incoming ticket. Every path
-        // after a successful claim, including validation and authorization
-        // failures above, must release that ticket before returning.
-        finish(ticket).await;
-        result
     }
 }
 
@@ -1905,9 +1963,52 @@ fn compatibility_reach_out_key(speak: &SpeakAction) -> String {
 mod tests {
     use super::{
         ActionPortError, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE, SEND_STAGE_COMMIT,
-        SEND_STAGE_RESOLVE, missing_sticker_fallback, retry_definitely_not_sent,
-        send_failure_is_definitely_not_sent, send_stage_timeout_error,
+        SEND_STAGE_RESOLVE, bounded_tool_action, missing_sticker_fallback,
+        retry_definitely_not_sent, send_failure_is_definitely_not_sent, send_stage_timeout_error,
     };
+    use yunxi_core::ActOutcome;
+
+    /// 卡住的工具动作必须变成**一次失败结果**，而不是把回合挂死。
+    ///
+    /// Core 内部没有超时设施（平台中立、不依赖 tokio），端口不返回就等于整个认知循环
+    /// 停摆——2026-09-16 12:17 实测过一次：拨号失败那一支之后她 6.5 分钟一句话没说、
+    /// 连回合收尾记录都没有，直到进程重启。这条兜底把"卡住"翻译成 Core 看得懂的东西。
+    #[tokio::test]
+    async fn a_stuck_tool_action_becomes_a_failed_result_instead_of_hanging_the_turn() {
+        let stuck = bounded_tool_action(
+            std::time::Duration::from_millis(30),
+            "call.start",
+            std::future::pending::<Result<PortAnswer<ActOutcome>, ActionPortError>>(),
+        )
+        .await
+        .expect("超时也必须给 Core 一个结果");
+
+        match stuck {
+            PortAnswer::Outcome(ActOutcome::ToolFailed {
+                operation,
+                error_category,
+                ..
+            }) => {
+                assert_eq!(operation, "call.start");
+                assert_eq!(error_category, "host_action_timeout");
+            }
+            other => panic!("超时应映射成工具失败，实际 {other:?}"),
+        }
+
+        // 正常返回的原样透传（上限不能改变正常路径的行为）。
+        let done = bounded_tool_action(std::time::Duration::from_secs(1), "time.now", async {
+            Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                operation: "time.now".to_string(),
+                output: "ok".to_string(),
+            }))
+        })
+        .await
+        .expect("正常返回不该被改写");
+        assert!(matches!(
+            done,
+            PortAnswer::Outcome(ActOutcome::ToolCompleted { .. })
+        ));
+    }
 
     /// 只发一张表情、那张取不到时必须有兜底文字；她本来有正文时一个字都不动。
     ///
