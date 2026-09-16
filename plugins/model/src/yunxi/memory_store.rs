@@ -394,12 +394,26 @@ impl PostgresMemoryStore {
     /// 语义那一路是**加分项不是必需项**：嵌入没开、服务挂了、超时、维度不一致，
     /// 一律退回纯词面结果，绝不让主链路因为一个新依赖而失灵。候选集始终有界
     /// （`semantic_candidate_limit` 条），免得暴力余弦把整表拉进内存。
+    ///
+    /// 读到的候选与**这一轮算出的语义分数**一起返回。两者必须一起流动：候选集与排序
+    /// 是同一件事的两半——只并进候选、排序却按重要度排，那"语义相关但不重要"的记忆
+    /// 会被排在 `limit` 之后、等于没进来。分数只在这一趟算得出来（要编码查询向量 +
+    /// 遍历候选向量），所以排序必须用这一份，不能在别处再算一遍（那是两倍嵌入开销，
+    /// 还可能算出不同结果）。
+    ///
+    /// `backfill_to` 是候选的**下限**：不足这个条数时由 `backfill_recall_pool` 补满。
+    /// 为什么需要它：**主路径的召回不是问答式检索**，而是"给我一批关于这个人的稳定
+    /// 背景"（`limit = 32` 就是所需的背景预算）。一旦按查询词筛，候选会大幅缩小——
+    /// 生产实测三个真实查询分别只剩 9 / 15 / 2 条（对照基线 32 条），那是**损失**而不是
+    /// 改进。所以按相关性取到的候选不足时，用最近记忆补满，既拿到"语义相关的那几条"，
+    /// 又保住"背景管够"。
     async fn read_core_memories(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         query_input: &MemoryQuery,
         embedding: Option<&EmbeddingClient>,
-    ) -> Result<Vec<Memory>, MemoryStoreError> {
+        backfill_to: usize,
+    ) -> Result<RecalledCandidates, MemoryStoreError> {
         let (scope_kind, scope_id) = scope_parts(query_input.scope());
         let minimum = i16::from(query_input.min_importance().unwrap_or(0));
         // Read a bounded candidate window before ranking. Fetching only the
@@ -414,9 +428,9 @@ impl PostgresMemoryStore {
         // 语义候选在主查询之前算好：它要先把查询文本编码一次，然后只把命中的 id 传进
         // SQL。这样余弦相似度仍然只算一次、内存里只留 id；同时语义命中的记忆**不受**
         // 作用域候选窗口的排序影响，稳定的 id 顺序保留下来当排序信号。
-        let semantic_ids = match embedding {
+        let semantic = match embedding {
             Some(client) => {
-                self.semantic_memory_ids(
+                self.semantic_candidates(
                     transaction,
                     client,
                     query_input.scope(),
@@ -428,12 +442,15 @@ impl PostgresMemoryStore {
             }
             None => Vec::new(),
         };
-        let semantic_rank: std::collections::HashMap<Uuid, i32> = semantic_ids
+        // 名次（用于词面过滤时"已过阈值"的判定）与相似度（用于排序）出自同一趟计算。
+        let semantic_rank: std::collections::HashMap<Uuid, i32> = semantic
             .iter()
             .enumerate()
-            .map(|(rank, id)| (*id, i32::try_from(rank).unwrap_or(i32::MAX)))
+            .map(|(rank, (id, _))| (*id, i32::try_from(rank).unwrap_or(i32::MAX)))
             .collect();
+        let semantic_scores: std::collections::HashMap<Uuid, f32> = semantic.into_iter().collect();
 
+        let semantic_ids: Vec<Uuid> = semantic_rank.keys().copied().collect();
         let rows = query(
             r#"
             WITH candidates AS (
@@ -511,7 +528,7 @@ impl PostgresMemoryStore {
         .bind(&search_text)
         .bind(search_terms)
         .bind(lexical_limit)
-        .bind(semantic_ids.as_slice())
+        .bind(semantic_ids)
         .bind(total_limit)
         .fetch_all(&mut **transaction)
         .await
@@ -523,14 +540,74 @@ impl PostgresMemoryStore {
             .collect::<Result<Vec<_>, _>>()?;
         // 词面过滤保持原样：语义候选是**已经过相似度阈值**的，所以这里只对词面候选
         // 要求命中（含标签），不对整体再滤一次，否则语义命中的记忆会被这条滤掉。
-        Ok(memories
+        let mut memories: Vec<Memory> = memories
             .into_iter()
             .filter(|memory| {
                 search_text.is_empty()
                     || semantic_rank.contains_key(&memory.id().into_uuid())
                     || memory_matches_text(memory, &search_text)
             })
-            .collect())
+            .collect();
+        if memories.len() < backfill_to {
+            self.backfill_recall_pool(
+                transaction,
+                query_input,
+                minimum,
+                backfill_to,
+                &mut memories,
+            )
+            .await?;
+        }
+        Ok(RecalledCandidates {
+            memories,
+            semantic_scores,
+        })
+    }
+
+    /// 把候选补满到 `target` 条：按"最近 + 重要"取，跳过已在池里的。
+    ///
+    /// 刻意**不查向量**：这一步要的是"稳定背景"，不是相关性——背景本来就是"她记得的
+    /// 关于这个人的事"，按时间与重要度取最合适，也省掉一次嵌入调用。
+    async fn backfill_recall_pool(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        query_input: &MemoryQuery,
+        minimum_importance: i16,
+        target: usize,
+        memories: &mut Vec<Memory>,
+    ) -> Result<(), MemoryStoreError> {
+        if memories.len() >= target {
+            return Ok(());
+        }
+        let (scope_kind, scope_id) = scope_parts(query_input.scope());
+        let have: std::collections::HashSet<Uuid> =
+            memories.iter().map(|m| m.id().into_uuid()).collect();
+        let rows = query(
+            "SELECT id, kind, content, importance, tags, occurred_at, created_at
+             FROM yunxi_memories
+             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+               AND importance >= $3
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT $4",
+        )
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(minimum_importance)
+        .bind(i64::try_from(target.saturating_mul(2)).unwrap_or(256))
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        for row in rows {
+            if memories.len() >= target {
+                break;
+            }
+            let memory = core_memory_from_row(&row, query_input.scope())?;
+            if have.contains(&memory.id().into_uuid()) {
+                continue;
+            }
+            memories.push(memory);
+        }
+        Ok(())
     }
 
     /// 语义那一路的候选 id：把作用域内的向量取出来算余弦，返回**按相似度降序**的
@@ -539,7 +616,7 @@ impl PostgresMemoryStore {
     ///
     /// 跑在与词面查询同一个事务里：两条路看到的是同一份数据，避免"读词面时那条记忆
     /// 还在、读向量时已经被清理"的中间态。
-    async fn semantic_memory_ids(
+    async fn semantic_candidates(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         client: &EmbeddingClient,
@@ -547,7 +624,7 @@ impl PostgresMemoryStore {
         search_text: &str,
         minimum_importance: i16,
         limit: usize,
-    ) -> Result<Vec<Uuid>, MemoryStoreError> {
+    ) -> Result<Vec<(Uuid, f32)>, MemoryStoreError> {
         if search_text.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -622,7 +699,7 @@ impl PostgresMemoryStore {
                 .total_cmp(&left.1)
                 .then_with(|| left.0.cmp(&right.0))
         });
-        Ok(scored.into_iter().map(|(memory_id, _)| memory_id).collect())
+        Ok(scored)
     }
 }
 
@@ -735,14 +812,17 @@ impl MemoryStore for PostgresMemoryStore {
             let embedding = self.recall_embedding_client();
             // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
             // 那份兼容读已经拆掉，legacy 表随之退役。
-            let mut memories = self
-                .read_core_memories(&mut transaction, query, embedding.as_ref())
+            let RecalledCandidates {
+                mut memories,
+                semantic_scores,
+            } = self
+                .read_core_memories(&mut transaction, query, embedding.as_ref(), query.limit())
                 .await?;
             transaction
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
-            rank_memories(&mut memories, query.text());
+            rank_memories(&mut memories, query.text(), &semantic_scores);
             memories.truncate(query.limit());
             record_recall(&memories);
             Ok(memories)
@@ -826,20 +906,49 @@ fn memory_matches_text(memory: &Memory, query: &str) -> bool {
 /// facts ahead of merely recent chat noise. Freshness is intentionally the
 /// final signal so it cannot displace an equally relevant, high-importance
 /// long-term memory.
-fn rank_memories(memories: &mut [Memory], query: &str) {
+/// 一轮召回的产物：候选记忆 + 这一轮算出的语义相似度。
+///
+/// 两者必须一起流动：相似度只在编码查询向量那一趟算得出来，排序却在那之后。
+struct RecalledCandidates {
+    memories: Vec<Memory>,
+    /// `记忆 id → 余弦相似度`。只含过阈值的候选；空查询时为空。
+    semantic_scores: std::collections::HashMap<Uuid, f32>,
+}
+
+fn rank_memories(
+    memories: &mut [Memory],
+    query: &str,
+    semantic_scores: &std::collections::HashMap<Uuid, f32>,
+) {
     let now = Utc::now();
     memories.sort_by(|left, right| {
-        memory_rank(right, query, now)
-            .cmp(&memory_rank(left, query, now))
+        memory_rank(right, query, now, semantic_scores)
+            .cmp(&memory_rank(left, query, now, semantic_scores))
             .then_with(|| right.occurred_at().cmp(&left.occurred_at()))
             .then_with(|| right.created_at().cmp(&left.created_at()))
             .then_with(|| right.id().cmp(&left.id()))
     });
 }
 
-fn memory_rank(memory: &Memory, query: &str, now: DateTime<Utc>) -> (u16, u8, u16) {
+/// 排序键，从强到弱：**词面相关性 → 语义相似度 → 重要度 → 新鲜度**。
+///
+/// 语义为什么排在词面之后、重要度之前：词面命中是"字面上就在问这件事"，最可信；
+/// 过了阈值的语义命中是"意思相关"；两者都比"单纯重要"更贴近这一轮该想起什么。
+/// 语义用**千分位整数**参与比较（`f32` 不能进 `Ord` 元组），同一查分不会因浮点
+/// 抖动换序。
+fn memory_rank(
+    memory: &Memory,
+    query: &str,
+    now: DateTime<Utc>,
+    semantic_scores: &std::collections::HashMap<Uuid, f32>,
+) -> (u16, i32, u8, u16) {
+    let similarity = semantic_scores
+        .get(&memory.id().into_uuid())
+        .copied()
+        .unwrap_or(0.0);
     (
         text_relevance(memory.content(), memory.tags(), query),
+        (similarity * 1_000.0).round().clamp(0.0, 1_000.0) as i32,
         memory.importance(),
         freshness_score(memory.occurred_at(), now),
     )
@@ -1008,6 +1117,110 @@ mod tests {
             });
     }
 
+    /// 窄查询也必须拿满候选池——这是"背景管够"性质在数据库上的证明。
+    ///
+    /// 起因是一次真实测量：主路径改成传查询词之后，生产数据上三个真实查询的候选池
+    /// 分别只剩 9 / 15 / 2 条（基线 32）。查询词能带来**额外**的语义命中，但**不能**
+    /// 因此丢掉那批与查询词无关、却正是"她记得的关于这个人的事"的背景记忆。
+    ///
+    /// 造数据时刻意让"命中行"与"无关行"在词面上**完全不相交**：查询词是一个只出现在
+    /// 3 行里的 ASCII 标记（`needle-<hex>`），其余 17 行不含它。库里总共只有 20 行、
+    /// `limit = 32`，所以回退**必然**被触发：词面候选 3 条，剩下 17 条只能靠背景补满，
+    /// 断言"20 行全部退回"在没有回退时必然失败（只会退回 3 行）——这才是有判别力的写法。
+    /// （第一版用例让所有行都含同一个 token 子串、又播了 60 行，词面候选本来就是 60 条、
+    /// 够 32 条，回退根本没参与，禁用回退它照样绿，是个假保证。）
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn narrow_query_still_fills_the_candidate_baseline() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let token = Uuid::new_v4().simple().to_string();
+                let needle = format!("needle-{token}");
+                let now = Utc::now();
+                let mut matched_ids = Vec::new();
+                for index in 0..20 {
+                    // 只有前 3 行含 needle；其余行的内容与查询词没有任何共同词。
+                    let (content, importance) = if index < 3 {
+                        (format!("user prefers {needle} schedule {index}"), 30)
+                    } else {
+                        (format!("unrelated background item {index}"), 50)
+                    };
+                    let draft = MemoryDraft::new(
+                        scope,
+                        MemoryKind::Conversation,
+                        content,
+                        now - Duration::minutes(i64::from(index)),
+                    )
+                    .expect("should build seed memory")
+                    .with_importance(importance)
+                    .expect("should set seed importance");
+                    let written = store.remember(&draft).await.expect("should persist seed");
+                    if index < 3 {
+                        matched_ids.push(written.id());
+                    }
+                }
+
+                let query_input = MemoryQuery::new(scope, needle.clone(), 32).expect("valid query");
+                let recalled = store
+                    .recall(&query_input)
+                    .await
+                    .expect("narrow query recall should succeed");
+
+                assert_eq!(
+                    recalled.len(),
+                    20,
+                    "窄查询不能把候选池缩到低于基线（实测过的真实退化）：词面只命中 3 条，\
+                     其余 17 条必须由背景补满"
+                );
+                for id in &matched_ids {
+                    assert!(
+                        recalled.iter().any(|memory| memory.id() == *id),
+                        "真正与查询词相关的那几条必须在结果里"
+                    );
+                }
+
+                // 收尾：删掉本用例的行，避免污染共享测试库。
+                for id in recalled.into_iter().map(|memory| memory.id()) {
+                    store
+                        .forget(scope, id)
+                        .await
+                        .expect("forget should succeed");
+                }
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean canonical person owner");
+            });
+    }
+
     #[test]
     fn memory_candidate_window_stays_bounded() {
         assert_eq!(memory_candidate_limit(1), 4);
@@ -1057,7 +1270,11 @@ mod tests {
         );
         let mut memories = vec![recent_partial, older_match.clone()];
 
-        rank_memories(&mut memories, "weekend tea");
+        rank_memories(
+            &mut memories,
+            "weekend tea",
+            &std::collections::HashMap::new(),
+        );
 
         assert_eq!(memories[0].id(), older_match.id());
     }
@@ -1075,7 +1292,7 @@ mod tests {
         let recent_chat = test_memory(scope, "今天吃了午饭", 20, now);
         let mut memories = vec![recent_chat, durable_fact.clone()];
 
-        rank_memories(&mut memories, "");
+        rank_memories(&mut memories, "", &std::collections::HashMap::new());
 
         assert_eq!(memories[0].id(), durable_fact.id());
     }
@@ -1089,7 +1306,7 @@ mod tests {
         let fresh_id = fresh.id();
         let mut memories = vec![stale, fresh];
 
-        rank_memories(&mut memories, "共同话题");
+        rank_memories(&mut memories, "共同话题", &std::collections::HashMap::new());
 
         assert_eq!(memories[0].id(), fresh_id);
     }
@@ -1326,13 +1543,21 @@ mod tests {
                 );
                 let wildcard_query = MemoryQuery::new(person_scope, "%_", 4)
                     .expect("literal wildcard memory query should validate");
+                let wildcard_matches: Vec<String> = restarted
+                    .recall(&wildcard_query)
+                    .await
+                    .expect("literal wildcard memory query should succeed")
+                    .into_iter()
+                    .map(|memory| memory.content().to_owned())
+                    .collect();
+                // `%` / `_` 必须当普通字符：**没有任何一条内容会真的含 `%_`**，所以
+                // "命中集"必须为空。断言整个结果集为空是测不出这件事的——主路径的召回
+                // 有"背景管够"的下限，小库里必然把无关背景也带回来。
                 assert!(
-                    restarted
-                        .recall(&wildcard_query)
-                        .await
-                        .expect("literal wildcard memory query should succeed")
-                        .is_empty(),
-                    "SQL wildcard characters must be treated as ordinary text"
+                    wildcard_matches
+                        .iter()
+                        .all(|content| !content.contains("%_")),
+                    "SQL wildcard characters must be treated as ordinary text: {wildcard_matches:?}"
                 );
 
                 // A canonical ID is globally unique, but the MemoryStore
@@ -1369,19 +1594,28 @@ mod tests {
                         .await
                         .expect("conversation memory should be forgotten")
                 );
+                // forget 之后这一幕里**不能再出现那两条**。断言"整个结果集为空"是测不出
+                // 这件事的：主路径的召回有"背景管够"的下限，这个小作用域里还有 CJK /
+                // 畸形标签两条 fixture，回退必然把它们补回来——那不代表 forget 失败。
+                let after_person_forget = restarted
+                    .recall(&person_query)
+                    .await
+                    .expect("person scope should remain readable");
                 assert!(
-                    restarted
-                        .recall(&person_query)
-                        .await
-                        .expect("person scope should remain readable")
-                        .is_empty()
+                    after_person_forget
+                        .iter()
+                        .all(|memory| memory.content() != person_content),
+                    "被 forget 的人作用域记忆不能回到召回结果里：{after_person_forget:?}"
                 );
+                let after_conversation_forget = restarted
+                    .recall(&conversation_query)
+                    .await
+                    .expect("conversation scope should remain readable");
                 assert!(
-                    restarted
-                        .recall(&conversation_query)
-                        .await
-                        .expect("conversation scope should remain readable")
-                        .is_empty()
+                    after_conversation_forget
+                        .iter()
+                        .all(|memory| memory.content() != conversation_content),
+                    "被 forget 的会话作用域记忆不能回到召回结果里：{after_conversation_forget:?}"
                 );
                 assert_eq!(
                     query_scalar::<Postgres, i64>(
@@ -1588,7 +1822,12 @@ mod tests {
                 let (endpoint, alive, handle) =
                     spawn_fake_embedding_service(query_vector.clone(), requests.clone());
 
-                // 词面那一路一个字符都不重合：没有语义那一路，这条查询必然空手而归。
+                // 词面那一路一个字符都不重合：**这一轮召回的词面信号必须为零**。
+                //
+                // 注意断言的是"词面相关性为 0"而不是"这条记忆不在结果里"：主路径的召回
+                // 有"背景管够"的下限（不足 `limit` 时用最近/重要的补满），库里只有 2 条、
+                // `limit = 4` 时它**必然**会把这条也带回来——那不代表词面命中了它。把
+                // "不在结果里"当断言，测的就不是词面信号，而是库容大小。
                 let lexical_miss =
                     MemoryQuery::new(person_scope, "厌恶喧哗", 4).expect("valid query");
                 let lexical_only = store
@@ -1596,10 +1835,12 @@ mod tests {
                     .await
                     .expect("lexical recall without embeddings should succeed");
                 assert!(
-                    !lexical_only
-                        .iter()
-                        .any(|memory| memory.id() == semantic_only_id),
-                    "前置条件：词面确实命不中那条语义记忆"
+                    lexical_only.iter().all(|memory| text_relevance(
+                        memory.content(),
+                        memory.tags(),
+                        "厌恶喧哗"
+                    ) == 0),
+                    "前置条件：这一轮没有任何一条是靠词面命中的"
                 );
 
                 let client = EmbeddingClient::with_endpoint(&endpoint, model);
@@ -1618,10 +1859,11 @@ mod tests {
                     .expect("embedding fixture should persist");
                 }
                 // 查询向量由假服务返回；这里只验证"并进候选集"这半件事。
-                let semantic_ids = store
-                    .semantic_memory_ids(&mut transaction, &client, person_scope, "厌恶喧哗", 0, 4)
+                let semantic = store
+                    .semantic_candidates(&mut transaction, &client, person_scope, "厌恶喧哗", 0, 4)
                     .await
                     .expect("semantic candidates should be computed");
+                let semantic_ids: Vec<Uuid> = semantic.iter().map(|(id, _)| *id).collect();
                 transaction.commit().await.expect("commit is fine");
 
                 assert_eq!(
@@ -1672,7 +1914,7 @@ mod tests {
                 let mut transaction = pool.begin().await.expect("should begin transaction");
                 assert!(
                     store
-                        .semantic_memory_ids(
+                        .semantic_candidates(
                             &mut transaction,
                             &dead,
                             person_scope,
@@ -1685,6 +1927,138 @@ mod tests {
                     "嵌入不可用时按错误上报，由调用方决定降级"
                 );
                 transaction.rollback().await.expect("rollback is fine");
+
+                cleanup_scopes(&pool, person_id, conversation_id).await;
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean canonical person owner");
+                alive.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = handle.join();
+            });
+    }
+
+    /// **语义相似度真的参与了排序**：语义命中要排在"更重要但不相关"的记忆之前。
+    ///
+    /// 这条用例存在的理由：候选集与排序是两件事，把语义并进候选**不等于**它参与排序。
+    /// 之前 `memory_rank` 的第一键是词面相关性、第二键是重要度，于是"语义相关但重要度
+    /// 低"的记忆会被"重要度高但完全无关"的压住——等于语义只做了候选发现。这里用一个
+    /// **重要度故意更低**的语义命中来钉住这条性质：它必须排第一。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn semantic_similarity_outranks_importance_for_unrelated_memories() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                let conversation_id = ConversationId::new();
+                let scope = MemoryScope::Person(person_id);
+                cleanup_scopes(&pool, person_id, conversation_id).await;
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+
+                // 语义相关但重要度低（30） vs 完全无关但重要度高（95）。
+                let semantic_id = MemoryId::new();
+                let important_id = MemoryId::new();
+                for (id, content, importance) in [
+                    (semantic_id, "他讨厌吵闹的环境", 30_i16),
+                    (important_id, "用户明确要求不要泄露私人信息", 95_i16),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_memories
+                            (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+                         VALUES ($1, 'person', $2, 'preference', $3, $4, '[]', NOW())",
+                    )
+                    .bind(id.into_uuid())
+                    .bind(person_id.into_uuid())
+                    .bind(content)
+                    .bind(importance)
+                    .execute(&pool)
+                    .await
+                    .expect("fixture should persist");
+                }
+
+                // 再补 3 条无关背景，让这个作用域的库容（5）**超过** `limit`（3）。
+                // 这很关键：库容不超过 limit 时，召回"背景管够"的下限会把整库都退回来，
+                // 那条正交记忆也必然在里面——那样测的就不是阈值过滤，而是库容大小了。
+                for index in 0..3 {
+                    query(
+                        "INSERT INTO yunxi_memories
+                            (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+                         VALUES ($1, 'person', $2, 'conversation', $3, 40, '[]', NOW())",
+                    )
+                    .bind(MemoryId::new().into_uuid())
+                    .bind(person_id.into_uuid())
+                    .bind(format!("无关背景条目 {index}"))
+                    .execute(&pool)
+                    .await
+                    .expect("background fixture should persist");
+                }
+
+                let model = "rank-model";
+                // 假服务对任何文本都回同一个向量 [1,0]；两条 fixture 的向量都由我们
+                // 自己写：语义那条同向（相似度 1.0），重要那条正交（0.0，低于阈值被丢）。
+                let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (endpoint, alive, handle) =
+                    spawn_fake_embedding_service(vec![1.0_f32, 0.0], requests.clone());
+                for (id, vector) in [
+                    (semantic_id, vec![1.0_f32, 0.0]),
+                    (important_id, vec![0.0_f32, 1.0]),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_memory_embeddings (memory_id, model, dim, vector)
+                         VALUES ($1, $2, 2, $3)",
+                    )
+                    .bind(id.into_uuid())
+                    .bind(model)
+                    .bind(vector_to_bytes(&vector))
+                    .execute(&pool)
+                    .await
+                    .expect("embedding fixture should persist");
+                }
+
+                let ranked = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone())
+                    .with_embedding_endpoint(&endpoint, model);
+                let query_text = "厌恶喧哗"; // 与两条正文都不共享字符，词面完全无信号
+                let recalled = ranked
+                    .recall(&MemoryQuery::new(scope, query_text, 3).expect("valid query"))
+                    .await
+                    .expect("recall should succeed");
+                assert_eq!(
+                    recalled.first().map(yunxi_core::Memory::id),
+                    Some(semantic_id),
+                    "语义命中必须排在更重要但无关的记忆之前：{:?}",
+                    recalled
+                        .iter()
+                        .map(|m| (m.id(), m.importance(), m.content()))
+                        .collect::<Vec<_>>()
+                );
+                // 正交那条过不了相似度阈值，因此**不进候选**（阈值本来就该挡住无关记忆）。
+                assert!(
+                    !recalled.iter().any(|m| m.id() == important_id),
+                    "低于相似度阈值的记忆不该进候选，哪怕它很重要"
+                );
 
                 cleanup_scopes(&pool, person_id, conversation_id).await;
                 query("DELETE FROM yunxi_persons WHERE id = $1")

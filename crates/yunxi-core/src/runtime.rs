@@ -2124,6 +2124,22 @@ impl CognitiveRuntime {
     /// intentionally non-fatal during migration: a host can bring the new
     /// runtime online before every legacy store has been moved.
     pub async fn planner_input_with_context(&self, event: WorldEvent) -> PlannerInput {
+        // 长期记忆召回用的查询词 = 这条入站消息的正文。**必须在 `event` 被移进
+        // `planner_input` 之前取**（与下面的 `event_for_notes` 同一个道理）。
+        //
+        // 为什么要用它：召回原先传空串，而空串会让候选集退化成"该作用域按重要度取
+        // 前 N 条"——结果是她眼前永远是"最重要的 32 条"，与对方刚说的话无关，语义
+        // 检索（embedding）也永远不会触发（它要求非空查询词）。传入正文之后，
+        // 候选集里才会出现"语义相关"的记忆，排序也能按相关性来。
+        //
+        // 非消息事件（心跳、工具结果、提醒）没有正文，退回空串：行为与改动前一致。
+        let recall_query = event
+            .kind()
+            .message_text()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+            .to_owned();
+
         let mut input = self.planner_input(event.clone());
         let mind = self.retrieve_mind_snapshot(&input).await;
         input = input.with_mind(mind);
@@ -2146,9 +2162,8 @@ impl CognitiveRuntime {
 
         if let Some(conversation_id) = conversation_id {
             let scope = MemoryScope::Conversation(conversation_id);
-            if let Ok(query) = MemoryQuery::new(scope, "", 32)
-                && let Ok(recalled) = services.memory.recall(&query).await
-            {
+            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
+            if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
             let owner = OpenLoopOwner::Conversation(conversation_id);
@@ -2184,9 +2199,8 @@ impl CognitiveRuntime {
         // 与静默门控正是靠它工作的。
         if let Some(person_id) = person_id {
             let scope = MemoryScope::Person(person_id);
-            if let Ok(query) = MemoryQuery::new(scope, "", 32)
-                && let Ok(recalled) = services.memory.recall(&query).await
-            {
+            let query = MemoryQuery::new_truncating(scope, recall_query, 32);
+            if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
             if event_is_private_to(&event, person_id) {

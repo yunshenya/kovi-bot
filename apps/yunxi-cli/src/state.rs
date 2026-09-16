@@ -345,7 +345,7 @@ impl CliCoreState {
             .lock()
             .map_err(|_| CliStateError::LockPoisoned)?;
         let needle = query.text().to_lowercase();
-        let mut matches = snapshot
+        let in_scope = snapshot
             .memories
             .iter()
             .filter(|memory| memory.scope() == query.scope())
@@ -353,19 +353,39 @@ impl CliCoreState {
                 query
                     .min_importance()
                     .is_none_or(|minimum| memory.importance() >= minimum)
-            })
-            .filter(|memory| needle.is_empty() || memory.content().to_lowercase().contains(&needle))
-            .cloned()
-            .collect::<Vec<_>>();
-        matches.sort_by(|left, right| {
+            });
+        // 查询词窄的时候不能把结果缩到只剩命中项：**召回要"背景管够"**。按相关取到的
+        // 候选不足 `limit` 时，用同一批里"更重要 / 更新"的记忆补满，跳过已在结果里的。
+        // 这条语义与 `PostgresMemoryStore` 的候选回退一致——两个实现必须给出同样的
+        // 召回下限，否则接上查询词后 CLI 侧会直接退回 0 条。
+        let mut recalled: Vec<Memory> = Vec::new();
+        let mut remainder: Vec<Memory> = Vec::new();
+        for memory in in_scope {
+            if needle.is_empty() || memory.content().to_lowercase().contains(&needle) {
+                recalled.push(memory.clone());
+            } else {
+                remainder.push(memory.clone());
+            }
+        }
+        let by_relevance = |left: &Memory, right: &Memory| {
             right
                 .importance()
                 .cmp(&left.importance())
                 .then_with(|| right.occurred_at().cmp(&left.occurred_at()))
                 .then_with(|| right.id().cmp(&left.id()))
-        });
-        matches.truncate(query.limit());
-        Ok(matches)
+        };
+        recalled.sort_by(by_relevance);
+        if recalled.len() < query.limit() {
+            remainder.sort_by(by_relevance);
+            for memory in remainder {
+                if recalled.len() >= query.limit() {
+                    break;
+                }
+                recalled.push(memory);
+            }
+        }
+        recalled.truncate(query.limit());
+        Ok(recalled)
     }
 
     fn forget_inner(&self, scope: MemoryScope, id: MemoryId) -> Result<bool, CliStateError> {
@@ -1252,6 +1272,41 @@ mod tests {
     }
 
     #[test]
+    fn narrow_recall_keeps_the_background_pool_full() {
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        let state = CliCoreState::in_memory_for(person, conversation);
+        let now = Utc::now();
+        for (index, content) in [
+            "unrelated background one",
+            "unrelated background two",
+            "unrelated background three",
+            "the needle fact",
+        ]
+        .iter()
+        .enumerate()
+        {
+            state
+                .remember_message(
+                    conversation,
+                    content,
+                    now - chrono::Duration::minutes(i64::try_from(index).unwrap_or(0)),
+                )
+                .expect("remember");
+        }
+
+        let query =
+            MemoryQuery::new(MemoryScope::Conversation(conversation), "needle", 8).expect("query");
+        let recalled = state.recall_inner(&query).expect("recall");
+        assert_eq!(recalled.len(), 4, "库里只有 4 条时，召回就该给这 4 条");
+        assert_eq!(
+            recalled.first().map(|memory| memory.content()),
+            Some("the needle fact"),
+            "词面命中的那条要排在最前"
+        );
+    }
+
+    #[test]
     fn snapshot_and_collection_bounds_are_enforced() {
         let path = unique_path("oversized");
         fs::write(&path, vec![b'x'; MAX_CLI_STATE_BYTES + 1]).expect("write oversized state");
@@ -1274,9 +1329,18 @@ mod tests {
             state.stats().expect("stats").memories,
             MAX_CLI_MEMORIES_PER_SCOPE
         );
+        // "memory 0" 早已被容量淘汰，词面命中为 0；但召回仍必须给满 `limit` 条，
+        // 用"更重要 / 更新"的记忆补足——不能因为查询词窄就把上下文掏空。
         let query = MemoryQuery::new(MemoryScope::Conversation(conversation), "memory 0", 10)
             .expect("query");
-        assert!(state.recall_inner(&query).expect("recall").is_empty());
+        let recalled = state.recall_inner(&query).expect("recall");
+        assert_eq!(recalled.len(), 10, "查询词窄时也要给满召回下限");
+        assert!(
+            recalled
+                .iter()
+                .all(|memory| !memory.content().contains("memory 0 ")),
+            "已被淘汰的记忆不该凭空回来"
+        );
         assert!(matches!(
             state.list_open_loops_inner(OpenLoopOwner::Global, 129),
             Err(CliStateError::Invalid { .. })

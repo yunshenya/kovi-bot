@@ -984,6 +984,19 @@ pub enum WorldEventKind {
 }
 
 impl WorldEventKind {
+    /// 这条事件携带的**入站正文**（只有 `MessageReceived` 有）。
+    ///
+    /// 用途是给长期记忆召回当查询词：她的记忆检索要拿到"对方刚说了什么"才能按相关性
+    /// 取记忆，而不是只按重要度取。附件不计入（正文为空时返回空串，调用方按"没有
+    /// 查询词"处理即可）。
+    #[must_use]
+    pub fn message_text(&self) -> Option<&str> {
+        match self {
+            Self::MessageReceived(message) => Some(message.content.as_text()),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn event_type(&self) -> EventType {
         match self {
