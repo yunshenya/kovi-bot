@@ -146,3 +146,90 @@ COMMIT;
    `docs/legacy-memory-retirement.md` 与 `docs/privacy.md` 的现状描述。
 
 到这一步，"legacy 记忆库"这件事才算完全结束。
+
+---
+
+# 执行结果（2026-09-16，已执行完毕）
+
+按本 runbook 在生产（`ubuntu@139.155.156.152`，`/home/ubuntu/kovi-bot`）执行完毕。
+留下这份记录是为了让后来的人能核对"当时到底做了什么、数据在哪、能不能找回"。
+
+## 起点状态（与台账 §1 的差异）
+
+部署之前的实际情况和文档记得不一样，先记下来免得下次误判：
+
+| 项 | 台账里写的 | 实测 |
+|---|---|---|
+| 在跑的版本 | —— | `449a793`（拆兼容层那版）**仍读写 legacy 表**，每小时新增约 83 行 |
+| `kovi_bot_memories` | 3594 | **3788** |
+| `yunxi_memory_embeddings` | —— | **不存在**（口径 3 的语义召回还没上线） |
+| 无归属档案 | 9 份 | **8 份**（见下） |
+
+**结论：必须先部署新代码。** 旧二进制既没有 `bot-state` / `export-unowned`
+（服务器上那个迁移器的 usage 只有 `[backfill|validate|rollback|profiles]`），
+又在持续写 legacy 表——不部署就既跑不了迁移、也不能删表。
+
+## 各步实测
+
+**1) 部署**：`scripts/deploy-local.sh --require-clean` 发布 `4e19c15`。
+readiness 通过，启动以来 WARN/ERROR = 0。部署后 `kovi_bot_memories` 新增 **0 行**
+（判据：`occurred_at > 部署时刻`，此前每小时约 83 行）。
+
+**2) 迁移器**：发布包只含 `kovi-bot` + `REVISION`，**不含迁移器**——单独交叉编译
+`cargo zigbuild -p model --bin yunxi-memory-migrate` 后 scp 覆盖，旧版留
+`tools/yunxi-memory-migrate.bak-449a793`。
+
+**3) 一处回归（当场修掉）**：`yunxi::initialize` 给空表 `yunxi_bot_state` 落了一行
+**默认值**且 `updated_at = NOW()`，于是 `bot-state` 迁移按"取 `updated_at` 新者"判定
+"已有更新行"而**跳过人格值**——她的状态从 `playful/10/10/10/6` 变成了默认
+`neutral/5/7/6`，而 mood/精力/社交信心正是主动消息的门槛。
+修法：备份该行 → 把 `updated_at` 回退到 `1970-01-01` → 重跑 `bot-state` →
+逐值核对（Core 与 legacy 一致）。**教训：先跑迁移、再让新代码启动**，
+或让 seed 用 legacy 的 `updated_at`。
+
+**4) 备份**：`/home/ubuntu/kovi-backups/kovi-before-retirement-20260916.dump`
+（11.7MB，sha256 `dee4aa2e…cc52`，`pg_restore --list` 通过，八张表 `TABLE DATA` 齐全）。
+
+**5) 留档**：`/var/lib/kovi/retired-20260916/`（目录 0700、文件 0600）
+`unowned_memories.jsonl` 55 行 / `unowned_user_profiles.jsonl` 8 行 / `manifest.json`。
+内容 hash：记忆 `8f435b91…b576`、档案 `f34d8595…eab7`。
+
+**6) `export-unowned` 的守卫拒绝过一次**：清单写 9 份档案，实测 8。三条独立路径一致
+（迁移器、`profiles --dry-run` 的 `user_profiles_unresolved`、直接查库 139−131），
+所以改的是常量而不是数据。**那次拒绝正是守卫的价值**——为让它跑起来去调宽守卫，
+而不是核对数据，才是要防的。
+
+**7) 改名 → 观察 → `DROP`**：八张表改名为 `*_archived_20260916`，观察期
+日志 0 个 `42P01`、服务 active、Core 正常写入；随后 `DROP`（白名单 + 事务）。
+DROP 时撞到一个 legacy 表间外键（`memory_embeddings → memories`），用 `CASCADE`
+解决，并先验证过依赖只在这八张表内部（4 条 `deptype='n'` 全是自身约束）。
+
+**8) 结果**：八张表 0 残留；**19 张非记忆业务表原样保留**（agent / reminders /
+sticker / authorized）；DROP 后服务 active、0 个 `42P01`、Core 记忆仍在写、
+她的状态 `playful/精力10`、主动账本 8 行。
+
+## 被丢弃的内容（用户明确接受）
+
+丢弃前把行数落档到 `/var/lib/kovi/retired-20260916/dropped_tables_20260916.txt`：
+
+```
+kovi_bot_memories|3788          kovi_bot_user_profiles|139
+kovi_bot_memory|1               kovi_bot_group_profiles|5
+kovi_bot_memory_embeddings|3788 kovi_bot_conversation_summaries|5
+kovi_bot_personality|1          kovi_bot_proactive_state|8
+```
+
+**其中有一批内容 Core 里没有，用户明确接受丢失**：旧的 `group_observation` 逐条记群
+消息，新代码的群写入有门控。同群同时段对照 Core 23 条 / 旧表 19 条但内容不同，
+旧表里有 Core 全库不存在的消息。详见台账 §2.9。
+
+**要找回它只有一条路**：从上面那份 `pg_dump` 恢复（它记录了 DROP 前的完整状态）。
+**在确认不再需要之前，不要删那份备份。**
+
+## 还没做的收尾（都无关运行时）
+
+- `memory_migration` 模块与 `legacy_payload` **有意保留**：它是这次不可逆操作的
+  可审计依据（账本 + 回放/再校验），离线运行、不进运行时。
+- 生产上 `tools/yunxi-memory-migrate.bak-449a793` 与两张 `kovi_retire_20260916_*`
+  备份表仍在，确认无用后可清。
+- 本地领先 `origin/main` 若干 commit，**未 push**（推送需明确要求）。
