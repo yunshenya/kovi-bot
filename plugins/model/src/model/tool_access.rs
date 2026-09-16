@@ -924,7 +924,7 @@ pub(crate) async fn initialize() -> Result<()> {
     if config::get().memory().model_memory_enabled() {
         definitions.push(ToolDefinition {
             name: "memory.remember".to_string(),
-            description: "把一件**以后还会用到**的事记进当前私聊对象或当前群的长期记忆。只在这轮出现了具体、可复用的事实时调用：对方明确说出的偏好/习惯/身份细节（名字、称呼、职业、喜好、忌讳）、约定好的事、会持续影响后续互动的情况。不要记：寒暄与玩笑本身、随手可查的信息、你刚回复过的话、记忆里已经有的事——那些宿主会自动留档，重复写只会稀释检索。一条只写一件事，写清主体。".to_string(),
+            description: "把一件**以后还会用到**的事记进当前私聊对象或当前群的长期记忆。只在这轮出现了具体、可复用的事实时调用：对方明确说出的偏好/习惯/身份细节（名字、称呼、职业、喜好、忌讳）、约定好的事、会持续影响后续互动的情况。不要记：寒暄与玩笑本身、随手可查的信息、你刚回复过的话、记忆里已经有的事——那些宿主会自动留档，重复写只会稀释检索。一条只写一件事，写清主体。**如果对方明确要求你以后一直怎么对待他**（以后叫我什么、别提什么、怎么回他），用 kind=profile 并给一个 subject：这类会每轮都摆在你面前，所以只在真的「必须一直遵守」时才用。".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -934,8 +934,12 @@ pub(crate) async fn initialize() -> Result<()> {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["fact", "preference", "event"],
-                        "description": "fact=关于对方的事实（默认）；preference=对方的偏好或忌讳；event=带时间的具体事件。"
+                        "enum": ["fact", "preference", "event", "profile"],
+                        "description": "fact=关于对方的事实（默认）；preference=对方的偏好或忌讳；event=带时间的具体事件；profile=**他对你的长期要求**（称呼、边界、禁止事项）——这类每轮都会摆在你面前，重要度自动拉满，只在「必须一直遵守」时才用。"
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "仅 profile 用：这条属于哪一类长期要求（例如“称呼”“群聊禁忌”）。同一个 subject 只保留最新一条——他改主意时写新的、旧的自动作废。"
                     },
                     "importance": {
                         "type": "integer",
