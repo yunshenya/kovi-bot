@@ -578,6 +578,22 @@ pub fn reload_from_disk() -> anyhow::Result<ModelConfig> {
 }
 
 /// 获取当前配置的克隆
+/// 配置是**进程级全局**：一个测试 `install` 之后，并行跑的其它测试也会看到它。
+///
+/// 所以凡是在测试里装配置的地方都要先拿这把锁。以前没有它——四个测试各装各的，
+/// 彼此都在别人的配置窗口里跑（2026-09-16 定位偶发失败时发现的同类隐患：共享全局 +
+/// 没有串行化）。锁毒化仍然放行："串行"这个意图不因上个测试 panic 而失效。
+#[cfg(test)]
+pub(crate) static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 见 [`CONFIG_TEST_LOCK`]。守卫要活过整个"装配置 → 断言 → 还原"的窗口。
+#[cfg(test)]
+pub(crate) fn config_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn get() -> ModelConfig {
     ModelConfig::get_current().expect("Failed to get current config")
 }

@@ -192,6 +192,7 @@ mod tests {
             "[qq_sticker]\nenabled = true\ndir = \"{}\"\nmax_file_kb = 8192\n",
             dir.display()
         );
+        let _serial = crate::config::config_test_lock();
         crate::config::install(crate::config::validate_candidate(&source).expect("候选配置应合法"))
             .expect("应安装测试配置");
         crate::sticker_library::invalidate_index();

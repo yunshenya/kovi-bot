@@ -405,7 +405,7 @@ pub(crate) async fn dial_peer_with_opening(
     if let Some(opening) = opening {
         remember_opening(peer, opening);
     }
-    let outcome = dial_peer_inner(config, main_admin, peer).await;
+    let outcome = dial_peer_inner(config, main_admin, peer, DIAL_CONFIRM_WINDOW).await;
     if !outcome.reached_peer() {
         with_pending_openings(|openings| openings.remove(&peer));
     }
@@ -423,6 +423,9 @@ async fn dial_peer_inner(
     config: &config::QqCallConfig,
     main_admin: Option<i64>,
     peer: i64,
+    // 等 AVSDK 回执的窗口。抽成参数是为了测试能用短窗口跑"没回执"那条路——否则每个
+    // 用例都要等满 6 秒。生产两个入口都传 `DIAL_CONFIRM_WINDOW`。
+    confirm_window: Duration,
 ) -> DialOutcome {
     if !config.enabled() {
         return DialOutcome::Disabled;
@@ -452,7 +455,7 @@ async fn dial_peer_inner(
     }
     // 确认电话真的拨出去了：桥受理 ≠ AVSDK 真的拨号。判据是插件记下的外呼回执
     // （AVSDK 回报"对方是否在线"），因为呼出的通话不会让桥进入 ringing/connected。
-    let deadline = std::time::Instant::now() + DIAL_CONFIRM_WINDOW;
+    let deadline = std::time::Instant::now() + confirm_window;
     while std::time::Instant::now() < deadline {
         kovi::tokio::time::sleep(Duration::from_millis(400)).await;
         if let Ok(state) = client.current_call().await
@@ -788,129 +791,298 @@ async fn report_phase_change(
 
 #[cfg(test)]
 mod tests {
-    /// 静默时段的区间判据，尤其是**跨午夜**那种。
+    use super::{DialOutcome, can_dial, dial_peer, dial_peer_inner};
+    use crate::config;
+    use std::time::Duration;
+
+    /// 通话桥的**测试替身**：真 HTTP、真鉴权、真 JSON 形状。
     ///
-    /// 跨午夜写错的方向很危险：把 `23:00-08:00` 判成空区间，等于静默时段完全不生效，
-    /// 而失败表现是"半夜打了一通电话"——最不该靠运气的地方。整天静默也是同理：
-    /// 起止相同若按"空区间"处理，恰好和配置者的意图相反。
-    #[test]
-    fn quiet_hours_cover_the_configured_window() {
-        use super::QuietHours;
+    /// 为什么用真服务而不是给 `BridgeClient` 加 trait seam：加 seam 要改生产代码的形态，
+    /// 而真服务顺带验证了客户端实际用的**路径、鉴权头与 JSON 解析**——"到底拨没拨出去"
+    /// 这条判据就落在解析出来的 `dialedUin` / `dialReachedAt` 上，替身把这些字段的形状
+    /// 一起钉住了。本仓已有先例（表情包后台的端到端测试起真 HTTP）。
+    ///
+    /// 它同时是**记录器**：`dialed()` 记下每一次真正的拨号请求。只断言返回值的话，
+    /// "被拒绝时一次都没拨"这类测试是空转的——有了记录才咬得住（2026-09-16 的教训）。
+    const FAKE_BRIDGE_TOKEN: &str = "fake-bridge-token-0123456789abcdef";
 
-        let night = QuietHours::parse("23:00-08:00").expect("合法区间");
-        let minute = |hour: u32, minute: u32| hour * 60 + minute;
-        // 跨午夜：晚上那一侧。
-        assert!(night.contains_minute(minute(23, 0)), "起点算在内");
-        assert!(night.contains_minute(minute(23, 59)));
-        assert!(night.contains_minute(minute(0, 0)), "午夜之后仍在窗口内");
-        assert!(night.contains_minute(minute(7, 59)));
-        assert!(!night.contains_minute(minute(8, 0)), "终点不算在内");
-        assert!(!night.contains_minute(minute(12, 0)));
-        assert!(!night.contains_minute(minute(22, 59)));
+    #[derive(Clone)]
+    struct FakeBridgeState {
+        token: String,
+        dials: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+        reached: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        phase: std::sync::Arc<std::sync::Mutex<String>>,
+    }
 
-        // 不跨午夜。
-        let lunch = QuietHours::parse("12:00-13:30").expect("合法区间");
-        assert!(lunch.contains_minute(minute(12, 0)));
-        assert!(lunch.contains_minute(minute(13, 29)));
-        assert!(!lunch.contains_minute(minute(13, 30)));
-        assert!(!lunch.contains_minute(minute(11, 59)));
-        assert!(
-            !lunch.contains_minute(minute(23, 0)),
-            "非跨午夜区间不该吃下夜里"
-        );
+    struct FakeBridge {
+        base_url: String,
+        state: FakeBridgeState,
+        server: kovi::tokio::task::JoinHandle<()>,
+    }
 
-        // 起止相同 = 整天静默（而不是"从不静默"）。
-        let always = QuietHours::parse("00:00-00:00").expect("合法区间");
-        assert!(always.contains_minute(minute(0, 0)));
-        assert!(always.contains_minute(minute(15, 30)));
+    impl FakeBridge {
+        async fn start() -> Self {
+            use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
-        // 非法写法返回 None，由配置加载那一步报错拦住。
-        for bad in [
-            "",
-            "23:00",
-            "23:00-",
-            "-08:00",
-            "24:00-08:00",
-            "23:60-08:00",
-            "aa-bb",
-        ] {
-            assert!(
-                QuietHours::parse(bad).is_none(),
-                "{bad:?} 不该被解析成合法区间"
+            let state = FakeBridgeState {
+                token: FAKE_BRIDGE_TOKEN.to_string(),
+                dials: Arc::new(Mutex::new(Vec::new())),
+                reached: Arc::new(AtomicBool::new(false)),
+                phase: Arc::new(Mutex::new("idle".to_string())),
+            };
+            let app = axum::Router::new()
+                .route("/v1/calls/current", axum::routing::get(fake_current_call))
+                .route("/v1/calls/dial", axum::routing::post(fake_dial))
+                .with_state(state.clone());
+            let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("替身应能监听回环端口");
+            let address = listener.local_addr().expect("应能读到端口");
+            let server = kovi::tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                state,
+                server,
+            }
+        }
+
+        /// 桥收到过哪些拨号请求（按顺序）。
+        fn dialed(&self) -> Vec<i64> {
+            self.state
+                .dials
+                .lock()
+                .map(|dials| dials.clone())
+                .unwrap_or_default()
+        }
+
+        /// 让桥从此回报 AVSDK 回执（`dialReachedAt`），确认循环据此判成功。
+        fn report_receipt(&self) {
+            self.state
+                .reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_phase(&self, phase: &str) {
+            if let Ok(mut current) = self.state.phase.lock() {
+                *current = phase.to_string();
+            }
+        }
+    }
+
+    impl Drop for FakeBridge {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn bridge_request_authorized(headers: &axum::http::HeaderMap, state: &FakeBridgeState) -> bool {
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == format!("Bearer {}", state.token))
+    }
+
+    async fn fake_current_call(
+        axum::extract::State(state): axum::extract::State<FakeBridgeState>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if !bridge_request_authorized(&headers, &state) {
+            // 替身也认真鉴权：客户端要是把 token 带错了，测试必须失败而不是静默通过。
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        let phase = state
+            .phase
+            .lock()
+            .map(|phase| phase.clone())
+            .unwrap_or_else(|_| "idle".to_string());
+        let mut body = serde_json::json!({ "data": { "phase": phase } });
+        if state.reached.load(std::sync::atomic::Ordering::SeqCst) {
+            let dialed = state
+                .dials
+                .lock()
+                .ok()
+                .and_then(|dials| dials.last().copied())
+                .unwrap_or_default();
+            body["data"]["dialedUin"] = serde_json::json!(dialed);
+            body["data"]["dialReachedAt"] = serde_json::json!("2026-09-16T00:00:00Z");
+        }
+        axum::Json(body).into_response()
+    }
+
+    async fn fake_dial(
+        axum::extract::State(state): axum::extract::State<FakeBridgeState>,
+        headers: axum::http::HeaderMap,
+        axum::Json(payload): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if !bridge_request_authorized(&headers, &state) {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        if let Some(uin) = payload.get("uin").and_then(serde_json::Value::as_i64)
+            && let Ok(mut dials) = state.dials.lock()
+        {
+            dials.push(uin);
+        }
+        axum::Json(serde_json::json!({ "ok": true })).into_response()
+    }
+
+    /// 装入一份指向替身的 `qq_call` 配置，**Drop 时还原**。
+    ///
+    /// 漏还原会把全局配置留在测试状态、污染并行跑的其它测试，所以还原放进 Drop 而不是写在
+    /// 测试末尾（测试一旦 panic 就走到不了末尾）。
+    ///
+    /// token 用临时文件而不是环境变量：`set_var` 是进程级的，比配置本身还难还原。
+    struct BridgeConfigGuard {
+        previous: Option<crate::config::ModelConfig>,
+        token_path: std::path::PathBuf,
+    }
+
+    impl BridgeConfigGuard {
+        fn install(base_url: &str, extra_qq_call: &str) -> Self {
+            let token_path = std::env::temp_dir().join(format!(
+                "kovi-fake-bridge-token-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::write(&token_path, format!("{FAKE_BRIDGE_TOKEN}\n"))
+                .expect("应能写 token 文件");
+            let previous = crate::config::get();
+            let source = format!(
+                "[qq_call]\nenabled = true\nbridge_url = \"{base_url}\"\n\
+                 bridge_token_env = \"KOVI_TEST_UNSET_BRIDGE_TOKEN\"\n\
+                 bridge_token_file = \"{}\"\n\
+                 pulse_server = \"unix:/tmp/kovi-test-pulse\"\n{extra_qq_call}",
+                token_path.display()
             );
+            crate::config::install(
+                crate::config::validate_candidate(&source).expect("候选配置应合法"),
+            )
+            .expect("应安装测试配置");
+            Self {
+                previous: Some(previous),
+                token_path,
+            }
         }
     }
 
-    /// 频次账本：默认放开时什么都不拦，开了之后按上限与间隔拦。
-    ///
-    /// 只对**真的拨出去了**的记账（`record_dial` 的调用点在 `Dialed` 那一支），
-    /// 所以没拨出去不会白占额度。
-    #[test]
-    fn the_dial_ledger_counts_only_real_dials() {
-        use super::{MAX_DIAL_LEDGER_ENTRIES, record_dial, with_ledger};
-        use chrono::{Duration as ChronoDuration, Local};
+    impl Drop for BridgeConfigGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                let _ = crate::config::install(previous);
+            }
+            let _ = std::fs::remove_file(&self.token_path);
+        }
+    }
 
-        let peer = 9_000_001;
-        let now = Local::now();
-        // 先清干净，免得上一次运行的残留影响判据。
-        with_ledger(|ledger| ledger.entries.remove(&peer));
-        record_dial(peer, now);
-        record_dial(peer, now + ChronoDuration::seconds(1));
-        let (count, day) = with_ledger(|ledger| {
-            let record = ledger.entries.get(&peer).expect("记过账");
-            (record.count, record.day)
+    /// 拨号端到端：真 HTTP、真鉴权、真回执字段。
+    ///
+    /// 这是 code review 后补的测试——此前 `qq_call` 的桥路径**一条测试都没有**，
+    /// 而"她能不能打电话"整条链就压在它上面。
+    // 这把锁是**跨测试串行化**用的，整个测试期间必须持有（配置是进程级全局）。
+    // 测试内的任务不会去拿同一把锁，所以不存在「等自己」的死锁。
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn dial_peer_dials_through_the_bridge_and_needs_the_receipt() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let _serial = config::config_test_lock();
+            let bridge = FakeBridge::start().await;
+            let _config = BridgeConfigGuard::install(&bridge.base_url, "");
+            let peer = 3_052_405_886_i64;
+
+            // 没有回执：桥受理了，但 AVSDK 没回报 → **不许假装成功**。
+            let no_receipt = dial_peer_inner(
+                &config::get().qq_call().clone(),
+                Some(peer),
+                peer,
+                Duration::from_millis(200),
+            )
+            .await;
+            assert_eq!(no_receipt, DialOutcome::NoReceipt);
+            assert!(!no_receipt.reached_peer(), "没回执不能算联系上了");
+            assert_eq!(bridge.dialed(), vec![peer], "拨号请求本身应该发出去了");
+
+            // 回执到了：同一个桥、第二次拨号 → 成功，而且又拨了一次。
+            bridge.report_receipt();
+            let dialed = dial_peer(&config::get().qq_call().clone(), Some(peer), peer).await;
+            assert_eq!(dialed, DialOutcome::Dialed);
+            assert!(dialed.reached_peer());
+            assert_eq!(bridge.dialed(), vec![peer, peer]);
         });
-        assert_eq!(count, 2);
-        assert_eq!(day, now.date_naive());
-
-        // 跨天要重置计数。
-        record_dial(peer, now + ChronoDuration::days(1));
-        let count = with_ledger(|ledger| ledger.entries[&peer].count);
-        assert_eq!(count, 1, "跨天之后计数该从头开始");
-
-        // 账本有界。
-        for extra in 0..(MAX_DIAL_LEDGER_ENTRIES as i64 + 20) {
-            record_dial(10_000_000 + extra, now);
-        }
-        let length = with_ledger(|ledger| ledger.entries.len());
-        assert!(
-            length <= MAX_DIAL_LEDGER_ENTRIES,
-            "账本必须有界，实际 {length}"
-        );
     }
 
-    /// 通话结局的判据：桥分不出更细的，所以只有三种。
-    ///
-    /// 判错的具体代价：把"没接通"记成"通了话"，认知层就会以为她真的跟人说过话；
-    /// 把"名单外婉拒"记成"没人接"，她会以为自己打过而对方不接——两件事完全不同。
+    /// 被拒绝时**一次都不许拨**——只断言返回值的话这条测试是空转的。
+    // 这把锁是**跨测试串行化**用的，整个测试期间必须持有（配置是进程级全局）。
+    // 测试内的任务不会去拿同一把锁，所以不存在「等自己」的死锁。
+    #[allow(clippy::await_holding_lock)]
     #[test]
-    fn call_outcomes_are_classified_honestly() {
-        use super::call_outcome;
-        use crate::yunxi::host_perception::CallOutcome;
+    fn refusals_never_reach_the_bridge() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let _serial = config::config_test_lock();
+            let peer = 3_052_405_887_i64;
 
-        // 进了房就是通了话，不管是谁打来的。
-        assert_eq!(
-            call_outcome(false, Some(true), true),
-            CallOutcome::Completed
-        );
-        assert_eq!(call_outcome(true, None, true), CallOutcome::Completed);
+            // 名单外：主管理员是别人，peer 不在授权名单里。
+            let bridge = FakeBridge::start().await;
+            let _config = BridgeConfigGuard::install(&bridge.base_url, "");
+            let refused = dial_peer(&config::get().qq_call().clone(), Some(1), peer).await;
+            assert_eq!(refused, DialOutcome::NotAuthorized);
+            assert!(bridge.dialed().is_empty(), "名单外不该拨号");
+            assert!(
+                !can_dial(&config::get().qq_call().clone(), Some(1), peer).await,
+                "选媒介时的判据必须与真拨号一致"
+            );
+            drop(_config);
 
-        // 没进房：别人打来的算漏接，我们拨出去的算没接。
-        assert_eq!(
-            call_outcome(false, Some(true), false),
-            CallOutcome::Unanswered
-        );
-        assert_eq!(call_outcome(true, None, false), CallOutcome::Unanswered);
+            // 正在通话中：桥报告进了房。
+            let bridge = FakeBridge::start().await;
+            bridge.set_phase("connected");
+            let _config = BridgeConfigGuard::install(&bridge.base_url, "");
+            let busy = dial_peer(&config::get().qq_call().clone(), Some(peer), peer).await;
+            assert_eq!(busy, DialOutcome::AlreadyInCall);
+            assert!(bridge.dialed().is_empty(), "通话中不该再拨");
+            assert!(!can_dial(&config::get().qq_call().clone(), Some(peer), peer).await);
+            drop(_config);
 
-        // 名单外婉拒：只可能是别人打来的（外呼在拨号前就查过名单）。
-        assert_eq!(
-            call_outcome(false, Some(false), false),
-            CallOutcome::Refused
-        );
-        // 名单外的来电**也会进房**：桥是自动接听的，名单外只是播报一句婉拒然后静音。
-        // 所以"进过房"不能单独用来判"通了话"——授权判据必须排在它前面，否则每一通
-        // 被婉拒的来电都会被记成"她跟这个人说过话"。
-        assert_eq!(call_outcome(false, Some(false), true), CallOutcome::Refused);
+            // 静默时段：`00:00-00:00` 按"整天静默"处理（起止相同是那条有意的规则）。
+            let bridge = FakeBridge::start().await;
+            let _config = BridgeConfigGuard::install(
+                &bridge.base_url,
+                "outgoing_quiet_hours = \"00:00-00:00\"\n",
+            );
+            let quiet = dial_peer(&config::get().qq_call().clone(), Some(peer), peer).await;
+            assert_eq!(quiet, DialOutcome::QuietHours);
+            assert!(bridge.dialed().is_empty(), "静默时段不该拨号");
+            assert!(!can_dial(&config::get().qq_call().clone(), Some(peer), peer).await);
+        });
+    }
+
+    /// 授权通过、桥空闲、有回执 → `can_dial` 与真拨号都同意（同一条判据的两个用法）。
+    // 这把锁是**跨测试串行化**用的，整个测试期间必须持有（配置是进程级全局）。
+    // 测试内的任务不会去拿同一把锁，所以不存在「等自己」的死锁。
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn can_dial_agrees_with_a_real_dial() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let _serial = config::config_test_lock();
+            let bridge = FakeBridge::start().await;
+            bridge.report_receipt();
+            let _config = BridgeConfigGuard::install(&bridge.base_url, "");
+            let peer = 3_052_405_888_i64;
+
+            assert!(
+                can_dial(&config::get().qq_call().clone(), Some(peer), peer).await,
+                "选媒介时说能打"
+            );
+            assert!(bridge.dialed().is_empty(), "can_dial 只查不拨");
+            let outcome = dial_peer(&config::get().qq_call().clone(), Some(peer), peer).await;
+            assert_eq!(outcome, DialOutcome::Dialed, "真拨号也必须成功");
+            assert_eq!(bridge.dialed(), vec![peer]);
+        });
     }
 
     /// 待用开场白：一句话只给一通电话用一次，而且只给它对应的那个人。

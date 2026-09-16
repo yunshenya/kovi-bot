@@ -2137,6 +2137,7 @@ mod erasure_tests {
         let world_config =
             crate::config::validate_candidate("[world_model]\nenabled = true\npersist = true\n")
                 .expect("候选配置应合法");
+        let _serial = crate::config::config_test_lock();
         crate::config::install(world_config).expect("应安装测试配置");
         super::world_model::reset_for_tests();
 
@@ -2291,6 +2292,7 @@ mod world_model_gating_tests {
     fn install_world_model_enabled(enabled: bool) {
         let source = format!("[world_model]\nenabled = {enabled}\n");
         let candidate = crate::config::validate_candidate(&source).expect("候选配置应合法");
+        let _serial = crate::config::config_test_lock();
         crate::config::install(candidate).expect("应安装测试配置");
     }
 

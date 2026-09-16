@@ -143,6 +143,12 @@ impl BridgeClient {
         let token = load_bridge_token(config)?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.request_timeout_secs()))
+            // 桥**只监听回环**（配置层强制校验），所以绝不能走代理：代理连不上宿主自己的
+            // 回环，而且请求头里带着控制 token——那等于把 token 交给代理。网页工具客户端
+            // 一直是这么做的（`tool_access.rs` 的 `WEB_CLIENT`），这里原来漏了。
+            // 本机没设代理时两种写法行为一样，所以它此前没被发现；有代理的开发机上，
+            // 连"拨号"这件事都会失败。
+            .no_proxy()
             .build()
             .map_err(|error| anyhow::anyhow!("无法创建通话桥 HTTP 客户端: {error}"))?;
         let base = config.bridge_url().trim_end_matches('/').to_owned();

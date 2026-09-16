@@ -31,6 +31,15 @@ use yunxi_core::{
     SpeakMedium,
 };
 
+/// 该不该用电话：**只看配置与动机**，不碰桥、不碰机器人。
+///
+/// 抽成自由函数是为了能单测：剩下的那一步（`can_dial`）要问桥，而"动机在不在白名单、
+/// 通话通道开没开"是纯配置判据。它的错法是**安静的**——配了 `call_motives` 却一直发消息，
+/// 运行时不报任何错，只是"她从来不打"。
+fn call_medium_wanted(motive: yunxi_core::ProactiveMotive) -> bool {
+    crate::config::get().proactive().may_call_for(motive) && crate::qq_call::outgoing_available()
+}
+
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
 /// 必须按“未知”处理，而不是当作未禁言）。
 async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
@@ -442,10 +451,7 @@ impl ProactiveChatManager {
         motive: yunxi_core::ProactiveMotive,
     ) -> SpeakMedium {
         let config_handle = crate::config::get();
-        if !config_handle.proactive().may_call_for(motive) {
-            return SpeakMedium::Message;
-        }
-        if !crate::qq_call::outgoing_available() {
+        if !call_medium_wanted(motive) {
             return SpeakMedium::Message;
         }
         let config = config_handle.qq_call().clone();
@@ -1052,11 +1058,74 @@ enum ChatTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReachOutDeliveryOutcome, bridge_reach_out_outcome, is_sent_proactive_context,
-        prepared_grace_duration,
+        ReachOutDeliveryOutcome, bridge_reach_out_outcome, call_medium_wanted,
+        is_sent_proactive_context, prepared_grace_duration,
     };
     use std::time::Duration;
     use yunxi_core::{ActionOutcome, ExpressionOutcome};
+
+    /// 该不该用电话：动机白名单 + 通道开着，**两条都要**。
+    ///
+    /// 这条以前没有测试，而它决定"她会不会主动打电话"——配错的表现是安静的：一直发消息，
+    /// 运行时不报错。桥那一步（`can_dial`）由 `qq_call` 的替身测试覆盖（见
+    /// `qq_call::tests::can_dial_agrees_with_a_real_dial`）。
+    #[test]
+    fn only_whitelisted_motives_can_choose_the_call_medium() {
+        use yunxi_core::ProactiveMotive;
+
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+
+        // 注意两个键分属两节：`outgoing_enabled` 在 `[qq_call]`，`call_motives` 在
+        // `[proactive]`。放错节会被**静默忽略**（未知键当前不报错）——第一版就踩了，
+        // 于是"清空白名单"那条断言读到的是默认白名单。
+        let install = |qq_call_extra: &str, proactive_extra: &str| {
+            let source = format!(
+                "[qq_call]\nenabled = true\nbridge_token_env = \"KOVI_TEST_UNSET\"\n\
+                 bridge_token_file = \"/tmp/kovi-test-token\"\n\
+                 pulse_server = \"unix:/tmp/kovi-test-pulse\"\n{qq_call_extra}\n\
+                 [proactive]\n{proactive_extra}"
+            );
+            crate::config::install(
+                crate::config::validate_candidate(&source).expect("候选配置应合法"),
+            )
+            .expect("应安装测试配置");
+        };
+
+        // 默认 `call_motives = ["check_in"]` 且通道开着。
+        install("", "");
+        assert!(
+            call_medium_wanted(ProactiveMotive::CheckIn),
+            "白名单内的动机可以打电话"
+        );
+        for other in [
+            ProactiveMotive::FollowUp,
+            ProactiveMotive::Share,
+            ProactiveMotive::React,
+            ProactiveMotive::Curiosity,
+        ] {
+            assert!(
+                !call_medium_wanted(other),
+                "{other:?} 不在白名单里，不该选电话"
+            );
+        }
+
+        // 清空白名单 = 从不主动打电话。
+        install("", "call_motives = []\n");
+        assert!(!call_medium_wanted(ProactiveMotive::CheckIn));
+
+        // 动机在白名单、但通道关掉：仍然不发电话（第二条判据也要生效）。
+        install(
+            "outgoing_enabled = false\n",
+            "call_motives = [\"check_in\"]\n",
+        );
+        assert!(
+            !call_medium_wanted(ProactiveMotive::CheckIn),
+            "通道关了就不该选电话"
+        );
+
+        crate::config::install(previous).expect("应还原配置");
+    }
 
     #[test]
     fn skipped_main_admin_decision_does_not_start_global_cooldown() {
