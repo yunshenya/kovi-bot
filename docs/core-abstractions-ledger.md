@@ -2209,3 +2209,66 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
 2. 群里**别人**的长期要求仍不进上下文（作用域按发言人取，隐私口径不变）。要"她主动称呼群里第三个人"
    是另一件事。
 3. 历史行里 `subject` 为 NULL 的（迁移前的档案）不会被校验，读取时按"没有 subject"处理。
+
+---
+
+## 20. 系统审计：Core 规则散在宿主的地方（2026-09-17，用户要求"把剩下的全部写完"）
+
+### 20.1 怎么审的
+
+§19.6 剩下的第 1 条是"同类地方没列全"。用两个并行只读审计把 `plugins/model`（QQ 宿主）翻了一遍，
+分两条线（领域数据族 / 动作-知觉-投递族），判据是那条通用的：**第二条宿主会不会必须重写这条规则、
+漏掉时会不会静默出错**。结论是反方向的耦合为零（Core 生产代码里没有平台词，CI 的依赖边界在守），
+但"Core 的语义活在宿主里"有 20 多处。
+
+### 20.2 已修（本轮四个提交）
+
+| 审计项 | 问题 | 修法 |
+|---|---|---|
+| A1（HIGH） | `MemoryKind::Profile` 被三样东西共用：他的长期要求、迁移过来的旧画像（重要度 80）、宿主的会话摘要。后两样没有 subject，却被按类别取出来摆在"必须一直遵守"那一段里，旧画像甚至排在真要求前面 | 判据收回 Core：`MemoryQuery::profile` 只认**带 subject 的档案**，谓词在三条取数分支与补满那一路都应用（CLI 实现同步）。**无需迁移**：旧行留在库里当背景，普通回忆仍找得到 |
+| A2（HIGH） | 共享召回入口用严格构造器，>512 字节即报错，而调用方 `.unwrap_or_default()` 吞掉 → "这一轮什么都想不起来"，静默无日志（中文约 170 字触发） | 改用 Core 早就为此写好的 `new_truncating` |
+| (a)1-3、A5、A7 | Core 的策略值被宿主写成字面量：重要度 70/80/40/30、入站内容 8192/32768/附件 16、"这轮发 N 条"的区间（Core 2..=16 vs 宿主 16/8，已经漂开）、认领租约 `15*60` 三处 | 全部从 Core 派生：`MEMORY_PROTECTED_IMPORTANCE`、`MAX_MESSAGE_CONTENT_*`、`MAX_MESSAGE_ATTACHMENTS`、`REQUESTED_MESSAGE_COUNT_RANGE`（Core 新定义）、`DEFAULT_OPEN_LOOP_CLAIM_LEASE`；调度器轮询间隔改由 `store.claim_lease()` 派生（租约/30 夹 1..=30 秒） |
+| F3 | "人作用域的动作必须由那个人自己发起"只写在 QQ 适配器里；Core 的 arbiter 对 `Person(other)` 照放 → 别的宿主漏掉它，模型就能动别人名下的提醒/档案/记忆 | 规则收回 Core 的 `AuthorizationPolicy::permits`；变异验证 |
+| §14.4-1 | 宿主声明的知觉摘要只进有界工作状态，模型看不到（"半小时前刚打过电话"跨轮没记性） | 用户选定"进，但单独成段"：Core 定 `host_declared_history()`（只挑声明类、倒序、有界 6 条/160 字），宿主加自己的措辞；两处变异验证 |
+
+### 20.3 待办（按"静默失败风险 × 第二宿主会不会撞上"排序，均未做）
+
+1. **F1（最高）**："谁值得回一句"的基线写在宿主（`baseline_disposition`，`_ => Silent`），而 Core 的
+   `attention.rs` 与 `mind/decision.rs` 各写了一遍同样的析取，`MindDecisionProjection::for_input`
+   还把基线当**参数**要宿主算。第二条宿主漏掉 → 注意力说要办、基线说沉默：她想了一轮却不说话。
+   建议：Core 拥有 `WorldEvent::baseline_disposition()`（无 `_` 兜底），`for_input` 去掉参数。
+   **属 Core API 改动（medium）**。
+2. **F2**：宿主自己有一套 `OutgoingSource{Reply,Proactive}`，而 Core 的
+   `{Reply,Proactive,Reminder,TaskDelivery,System}` + `is_must_execute()` 导出了却没人用——提醒
+   （以及提醒失败的告知）都按 `Proactive` 发，会话一忙就被取消/推迟，与"必须执行"矛盾。
+   **会改投递行为**，需要你点头。
+3. **F5/F6**：投递账本的状态机与"状态→`ExpressionOutcome`"的映射整个在宿主；第二条宿主不重写
+   就会在崩溃/重启后重复发送。**large**，且涉及已冻结的指纹拼写（**不能改** `send_message`/`reach_out`）。
+4. **A4**：世界模型 ~15 个 Core 枚举由宿主手写编解码，`enum_label` 用 `{:?}.to_lowercase()` 得到
+   `toolresult`（Core serde 名是 `tool_result`），未知标签还会被强制成**某个具体错值**。改用 serde
+   会**改变已落盘的字符串**（数据迁移）。
+5. **A6**：OpenLoop 的 `defer`/过期回收语义在两个 store 里逐字重复（Core 只声明了端口操作，没声明
+   语义）；漏掉过期分支会把已经错过的承诺重新打开并触发。建议 Core 提供
+   `OpenLoop::deferred(...)`/`recover_stale(...)`（medium，无迁移）。
+6. **A3**：`GoalKind`/`GoalState` 的存储拼写在宿主手写两遍（`MemoryKind`/`OpenLoopKind` 都有
+   `as_str/FromStr`，这两个没有）；新增变体会编译通过、然后在读取旧行时运行时报错。small。
+7. **A8**：`memory.search` 仍用旧的 0..10 重要度刻度（Core 是 0..=100），模型要"只看重要的"会拿到
+   几乎不筛的结果；kind 也没有公开的 setter。small，但**改变模型能问什么**。
+8. **A9**：SQL DDL 复述了 Core 的白名单/边界（kind 列表、8192、0..100、64），没有任何测试钉住 →
+   新增一种 kind 会在首次写入时被 CHECK 拒掉。建议加一条"每种 kind 都能写进去"的钉子测试。small。
+9. **A10/A11/A12/A13**：记忆行身份约定有第三个写法（`proactive_chat` 写裸 `message.to_string()`，
+   检索按 `QQ=` 过滤会找不到）；关系/情绪 SQL 与 Core 内存路径对 <60 秒的衰减不一致；
+   `profile_ttl_days`/`summary_ttl_days` 是死配置（没人读）；情绪重要度的 `/10→0..=100` 换算是宿主
+   自创。都是 small。
+10. **F4**：`ActionDescriptor.allowed_scopes` 装的是**具体作用域值**的白名单（按相等判断），所以审计
+    建议的"把 Act 声明成只支持会话/人"**在当前类型上表达不出来**——要修得先给 Core 加"落点种类"的
+    声明。设计项。
+11. **F7/F8**：宿主声明的知觉"档位→说话"的后果仍在三处合成（`wants_a_visible_reply` + 路由 + 提示词）；
+    宿主对 Core 枚举的 `_ =>` 兜底（`baseline_disposition`、`proactive_chat` 的结果映射、
+    `intrinsic_*_eligible`）会把新增变体静默降级。F1 一并处理最自然。
+
+### 20.4 用户这一轮的两个决定
+
+- **"她完全没跑模型那一轮"不加确定性兜底**（用户选定）：写入仍然只有 `memory.remember` 一处入口，
+  代价是那种回合里的"以后叫我 X"仍会漏——这是明确选择，不是漏项。
+- **工具描述文案仍归宿主**（用户先前选定）：Core 只提供策略片段（阈值已从常量生成），措辞不搬。
