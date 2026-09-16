@@ -755,18 +755,14 @@ mod tests {
     /// 作用域必须是人不只是风格问题：宿主按**投递目标**决定作用域（群 → 会话），而档案块读的
     /// 是人作用域——群里说的"以后叫我小明"因此永远进不了档案。这条规则属于 Core，就不能让每个
     /// 宿主自己记得。
-    #[test]
-    fn standing_requirements_are_person_scoped_and_protected() {
+    #[tokio::test]
+    async fn standing_requirements_are_person_scoped_and_protected() {
         let store = RecordingMemoryStore::default();
         let person = PersonId::new();
-        let written = kovi_block_on(remember_standing_requirement(
-            &store,
-            person,
-            "称呼",
-            "他让我以后叫他小明",
-            Utc::now(),
-        ))
-        .expect("应能写下这条长期要求");
+        let written =
+            remember_standing_requirement(&store, person, "称呼", "他让我以后叫他小明", Utc::now())
+                .await
+                .expect("应能写下这条长期要求");
 
         assert_eq!(written.scope(), MemoryScope::Person(person));
         assert_eq!(written.kind(), MemoryKind::Profile);
@@ -778,33 +774,31 @@ mod tests {
     }
 
     /// 同一个 subject 只留最新一条：他改主意时旧的那条作废；别的 subject 一条都不动。
-    #[test]
-    fn a_standing_requirement_replaces_the_older_one_for_the_same_subject() {
+    #[tokio::test]
+    async fn a_standing_requirement_replaces_the_older_one_for_the_same_subject() {
         let store = RecordingMemoryStore::default();
         let person = PersonId::new();
-        let first = kovi_block_on(remember_standing_requirement(
-            &store,
-            person,
-            "称呼",
-            "他让我以后叫他小明",
-            Utc::now(),
-        ))
-        .expect("第一条");
-        let other = kovi_block_on(remember_standing_requirement(
+        let first =
+            remember_standing_requirement(&store, person, "称呼", "他让我以后叫他小明", Utc::now())
+                .await
+                .expect("第一条");
+        let other = remember_standing_requirement(
             &store,
             person,
             "群聊禁忌",
             "别在群里提他的工作",
             Utc::now(),
-        ))
+        )
+        .await
         .expect("另一类");
-        let second = kovi_block_on(remember_standing_requirement(
+        let second = remember_standing_requirement(
             &store,
             person,
             "称呼",
             "他改主意了，叫他小刚",
             Utc::now(),
-        ))
+        )
+        .await
         .expect("改口");
 
         let remaining = store.stored();
@@ -900,15 +894,6 @@ mod tests {
         legacy.as_object_mut().expect("object").remove("subject");
         let decoded: Memory = serde_json::from_value(legacy).expect("旧文档必须读得回来");
         assert_eq!(decoded.subject(), None);
-    }
-
-    /// 测试里跑一个 future（Core 的单测没有运行时设施，这里自己起一个）。
-    fn kovi_block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime")
-            .block_on(future)
     }
 
     /// 档案查询与普通回忆是**两条路**：一条按类别直接取，一条按文本相似度找。
