@@ -83,10 +83,44 @@ impl PostgresMemoryStore {
                 content TEXT NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 8192),
                 importance SMALLINT NOT NULL CHECK (importance BETWEEN 0 AND 100),
                 tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+                subject TEXT,
                 occurred_at TIMESTAMPTZ NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 CHECK ((scope_kind = 'global' AND scope_id IS NULL) OR (scope_kind <> 'global' AND scope_id IS NOT NULL))
             )"#,
+        )
+        .execute(&mut *transaction)
+        .await?;
+        // 附加式迁移（2026-09-17）：`subject` 是一类长期要求的稳定键。老库走
+        // `ADD COLUMN IF NOT EXISTS`，新库在上面那张表里已经带上；两边**同一个形状**，
+        // 所以部署顺序不敏感——先跑迁移还是先上新二进制都可以。
+        for statement in [
+            "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS subject TEXT",
+            "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb",
+        ] {
+            query(statement).execute(&mut *transaction).await?;
+        }
+        // 约束用 pg_constraint 判存在再建（`ADD CONSTRAINT IF NOT EXISTS` Postgres 没有）。
+        query(
+            r#"
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                     WHERE conrelid = 'yunxi_memories'::regclass
+                       AND conname = 'yunxi_memories_subject_check'
+                ) THEN
+                    -- `NOT VALID`：新写入照样校验，但**不在这里全表扫描**——
+                    -- 启动路径上加一个要验证既有行的约束，等于把一次全表扫描塞进开机，
+                    -- 大表上会阻塞启动与写入。历史行由 Rust 侧的收口和读取时的兜底负责
+                    -- （见 `core_memory_from_row`）。
+                    ALTER TABLE yunxi_memories
+                        ADD CONSTRAINT yunxi_memories_subject_check
+                        CHECK (subject IS NULL OR octet_length(subject) BETWEEN 1 AND 64)
+                        NOT VALID;
+                END IF;
+            END $$;
+            "#,
         )
         .execute(&mut *transaction)
         .await?;
@@ -370,8 +404,8 @@ impl PostgresMemoryStore {
         })?;
         query(
             "INSERT INTO yunxi_memories
-                (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (id, scope_kind, scope_id, kind, content, importance, tags, subject, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(id.into_uuid())
@@ -381,6 +415,7 @@ impl PostgresMemoryStore {
         .bind(draft.content())
         .bind(i16::from(draft.importance()))
         .bind(tags)
+        .bind(draft.subject())
         .bind(draft.occurred_at())
         .execute(&mut **transaction)
         .await
@@ -466,7 +501,7 @@ impl PostgresMemoryStore {
             r#"
             WITH candidates AS (
                 (
-                    SELECT id, kind, content, importance, tags, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -493,7 +528,7 @@ impl PostgresMemoryStore {
                 )
                 UNION
                 (
-                    SELECT id, kind, content, importance, tags, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -522,7 +557,7 @@ impl PostgresMemoryStore {
                 (
                     -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
                     -- 越过作用域的语义召回是隐私问题，不是排序问题。
-                    SELECT id, kind, content, importance, tags, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -530,7 +565,7 @@ impl PostgresMemoryStore {
                       AND id = ANY($7::UUID[])
                 )
             )
-            SELECT id, kind, content, importance, tags, occurred_at, created_at
+            SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
             FROM candidates
             ORDER BY importance DESC, occurred_at DESC, created_at DESC, id DESC
             LIMIT $8
@@ -598,7 +633,7 @@ impl PostgresMemoryStore {
         let have: std::collections::HashSet<Uuid> =
             memories.iter().map(|m| m.id().into_uuid()).collect();
         let rows = query(
-            "SELECT id, kind, content, importance, tags, occurred_at, created_at
+            "SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
              FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                AND importance >= $3
@@ -767,6 +802,10 @@ fn core_memory_from_row(
     } else {
         Vec::new()
     };
+    // 手工改过/更老的行走 NULL：当"没有 subject"，而不是让整次召回失败。
+    let subject = row
+        .try_get::<Option<String>, _>("subject")
+        .map_err(MemoryStoreError::storage)?;
     let draft = MemoryDraft::new(scope, kind, content, occurred_at)
         .map_err(|error| MemoryStoreError::InvalidRequest {
             reason: error.to_string(),
@@ -776,6 +815,11 @@ fn core_memory_from_row(
         .map_err(|error| MemoryStoreError::InvalidRequest {
             reason: error.to_string(),
         })?;
+    // 库里存的是收口过的值；解码时再收一次口，坏行只丢 subject、不丢整条记忆。
+    let draft = match subject.and_then(|subject| draft.clone().with_subject(subject).ok()) {
+        Some(with_subject) => with_subject,
+        None => draft,
+    };
     Memory::from_draft(id, &draft, created_at).map_err(|error| MemoryStoreError::InvalidRequest {
         reason: error.to_string(),
     })
@@ -1085,6 +1129,52 @@ mod tests {
                     .expect("should initialize memory v2 schema");
 
                 let now = Utc::now();
+                // Core 的长期要求入口：作用域/类别/重要度/覆盖全在它里面，这里验真 SQL 那条路。
+                let first = yunxi_core::remember_standing_requirement(
+                    &store,
+                    person_id,
+                    "称呼",
+                    "他让我以后叫他小明",
+                    now,
+                )
+                .await
+                .expect("应能写下长期要求");
+                assert_eq!(first.subject(), Some("称呼"));
+                assert_eq!(
+                    yunxi_core::remember_standing_requirement(
+                        &store,
+                        person_id,
+                        "称呼",
+                        "他改主意了，叫他小刚",
+                        now,
+                    )
+                    .await
+                    .expect("改口也要能写")
+                    .subject(),
+                    Some("称呼")
+                );
+                let facts = store
+                    .recall(&MemoryQuery::profile(scope, MAX_PERSON_PROFILE_FACTS))
+                    .await
+                    .expect("should recall the standing requirements");
+                assert_eq!(
+                    facts.len(),
+                    1,
+                    "同一个 subject 只该留最新一条（真 SQL 上也要成立）"
+                );
+                assert_eq!(facts[0].subject(), Some("称呼"));
+                assert!(
+                    facts[0].content().contains("小刚"),
+                    "留下的应当是最新那条：{}",
+                    facts[0].content()
+                );
+                assert!(facts[0].importance() >= MEMORY_PROTECTED_IMPORTANCE);
+                // 别把后面的断言建立在它上面：先清掉，回到"窗口挤出"那条主线。
+                store
+                    .forget(scope, facts[0].id())
+                    .await
+                    .expect("should clear the standing requirement");
+
                 let profile = store
                     .remember(
                         &MemoryDraft::new(

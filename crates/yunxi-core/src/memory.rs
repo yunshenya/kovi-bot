@@ -16,6 +16,15 @@ pub const MAX_MEMORY_TAGS: usize = 16;
 /// 它是一条**持久化策略**而不是某个 store 的实现细节：宿主写"永远不该忘"的东西时要照着它
 /// 取值，store 清理时要照它比较。放在 Core 里，两边才是同一个数。
 pub const MEMORY_PROTECTED_IMPORTANCE: u8 = 70;
+/// `subject` 的字节上界。
+///
+/// 它是一类长期要求的稳定键（"称呼"/"群聊禁忌"），不是给人读的散文：有界才好在库里比较，
+/// 也才不会把一条超长文本塞进档案的展示位。
+pub const MAX_MEMORY_SUBJECT_BYTES: usize = 64;
+/// 档案块里每条一行、最多这么多个字符。
+///
+/// 它定的是**每轮都要付的上下文成本**，所以归 Core：换一个宿主不该换一个价钱。
+pub const MAX_PERSON_PROFILE_LINE_CHARS: usize = 200;
 /// 一轮最多带多少条"关于这个人"的常驻档案（见 [`MemoryQuery::profile`]）。
 ///
 /// 档案块**不参与相似度排名**，所以它的成本是恒定的：每轮都在提示词里。上限就是它的价钱。
@@ -119,6 +128,12 @@ pub enum MemoryValidationError {
     TagTooLong { length: usize, maximum: usize },
     #[error("memory tag must not contain NUL")]
     TagContainsNul,
+    #[error("memory subject must not be empty")]
+    EmptySubject,
+    #[error("memory subject is {length} bytes, above maximum {maximum}")]
+    SubjectTooLong { length: usize, maximum: usize },
+    #[error("memory subject must not contain NUL")]
+    SubjectContainsNul,
     #[error("memory has too many tags")]
     TooManyTags,
     #[error("unknown memory kind `{value}`")]
@@ -132,6 +147,9 @@ pub struct MemoryDraft {
     content: String,
     importance: u8,
     tags: Vec<String>,
+    /// 稳定键：同一个人、同一个 subject 只保留最新的一条（见
+    /// [`remember_standing_requirement`]）。只有长期要求那类会带它。
+    subject: Option<String>,
     occurred_at: DateTime<Utc>,
 }
 
@@ -148,6 +166,7 @@ impl MemoryDraft {
             content: validate_content(content.into())?,
             importance: 50,
             tags: Vec::new(),
+            subject: None,
             occurred_at,
         })
     }
@@ -178,8 +197,21 @@ impl MemoryDraft {
     }
 
     #[must_use]
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
+    }
+
+    #[must_use]
     pub const fn occurred_at(&self) -> DateTime<Utc> {
         self.occurred_at
+    }
+
+    pub fn with_subject(
+        mut self,
+        subject: impl Into<String>,
+    ) -> Result<Self, MemoryValidationError> {
+        self.subject = Some(validate_subject(subject.into())?);
+        Ok(self)
     }
 
     pub fn with_importance(mut self, importance: u8) -> Result<Self, MemoryValidationError> {
@@ -205,6 +237,9 @@ impl MemoryDraft {
             return Err(MemoryValidationError::ImportanceOutOfRange);
         }
         let _ = validate_tags(self.tags.clone())?;
+        if let Some(subject) = self.subject.as_ref() {
+            validate_subject(subject.clone())?;
+        }
         Ok(())
     }
 }
@@ -217,6 +252,7 @@ pub struct Memory {
     content: String,
     importance: u8,
     tags: Vec<String>,
+    subject: Option<String>,
     occurred_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -235,6 +271,7 @@ impl Memory {
             content: draft.content.clone(),
             importance: draft.importance,
             tags: draft.tags.clone(),
+            subject: draft.subject.clone(),
             occurred_at: draft.occurred_at,
             created_at,
         })
@@ -271,6 +308,11 @@ impl Memory {
     }
 
     #[must_use]
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
+    }
+
+    #[must_use]
     pub const fn occurred_at(&self) -> DateTime<Utc> {
         self.occurred_at
     }
@@ -295,15 +337,23 @@ impl<'de> Deserialize<'de> for Memory {
             content: String,
             importance: u8,
             tags: Vec<String>,
+            /// 旧的状态文档里没有它（2026-09-17 才加）：缺省即"没有 subject"。
+            #[serde(default)]
+            subject: Option<String>,
             occurred_at: DateTime<Utc>,
             created_at: DateTime<Utc>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        let draft = MemoryDraft::new(wire.scope, wire.kind, wire.content, wire.occurred_at)
+        let mut draft = MemoryDraft::new(wire.scope, wire.kind, wire.content, wire.occurred_at)
             .map_err(serde::de::Error::custom)?
             .with_importance(wire.importance)
             .and_then(|draft| draft.with_tags(wire.tags))
             .map_err(serde::de::Error::custom)?;
+        if let Some(subject) = wire.subject {
+            draft = draft
+                .with_subject(subject)
+                .map_err(serde::de::Error::custom)?;
+        }
         Self::from_draft(wire.id, &draft, wire.created_at).map_err(serde::de::Error::custom)
     }
 }
@@ -501,6 +551,90 @@ fn validate_query(value: String) -> Result<String, MemoryValidationError> {
     Ok(value)
 }
 
+/// `subject` 与标签同一套收口：非空、无 NUL、有界，而且是**稳定键**（trim 之后比较）。
+fn validate_subject(subject: String) -> Result<String, MemoryValidationError> {
+    let subject = subject.trim().to_owned();
+    if subject.is_empty() {
+        return Err(MemoryValidationError::EmptySubject);
+    }
+    if subject.contains('\0') {
+        return Err(MemoryValidationError::SubjectContainsNul);
+    }
+    if subject.len() > MAX_MEMORY_SUBJECT_BYTES {
+        return Err(MemoryValidationError::SubjectTooLong {
+            length: subject.len(),
+            maximum: MAX_MEMORY_SUBJECT_BYTES,
+        });
+    }
+    Ok(subject)
+}
+
+/// 他对她的**长期要求**：这一类必须一直遵守，所以"怎么写"不该由宿主各自约定。
+///
+/// Core 在这里固定四件事，宿主只负责把参数翻译过来（谁的、什么 subject、什么内容）：
+///
+/// 1. **作用域是人**：长期要求是关于一个人的，不是关于某个会话的。以前由宿主按投递目标
+///    决定（群 → 会话），于是群里说的"以后叫我小明"永远不会出现在档案块里——这条规则属于
+///    Core，就不能让每个宿主自己记得；
+/// 2. **类别是 [`MemoryKind::Profile`]**，档案块的取数依据就是它；
+/// 3. **重要度抬到 [`MEMORY_PROTECTED_IMPORTANCE`]**：低于它的会被保留期清掉，那就又变成
+///    "她答应了以后又忘"；
+/// 4. **同一个 subject 只留最新一条**：他改主意时旧的那条作废。
+///
+/// 顺序是**先写新的、再作废旧的**：两个调用之间没有事务，顺序决定失败方向——中途挂掉
+/// 最多留下两条（下一次写同一 subject 时自愈），反过来会先删掉要求、新的又没写成。
+///
+/// **先写新的、再读回旧的**：这里读回的是"同一 subject 的其它条目"，所以一旦新条目已经
+/// 落库，它自己会被排除在外。
+pub async fn remember_standing_requirement(
+    store: &dyn crate::MemoryStore,
+    person_id: PersonId,
+    subject: &str,
+    content: &str,
+    occurred_at: DateTime<Utc>,
+) -> Result<Memory, crate::MemoryStoreError> {
+    let scope = MemoryScope::Person(person_id);
+    let draft = MemoryDraft::new(scope, MemoryKind::Profile, content, occurred_at)
+        .and_then(|draft| draft.with_subject(subject))
+        .and_then(|draft| draft.with_importance(MEMORY_PROTECTED_IMPORTANCE))
+        .map_err(|error| crate::MemoryStoreError::InvalidRequest {
+            reason: error.to_string(),
+        })?;
+    let written = store.remember(&draft).await?;
+    let subject = written.subject().unwrap_or_default().to_owned();
+    if let Ok(existing) = store
+        .recall(&MemoryQuery::profile(scope, MAX_PERSON_PROFILE_FACTS))
+        .await
+    {
+        for memory in existing {
+            if memory.id() != written.id() && memory.subject() == Some(subject.as_str()) {
+                let _ = store.forget(scope, memory.id()).await;
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// 档案块的**形状**：每条一行、有界，最多 [`MAX_PERSON_PROFILE_FACTS`] 条。
+///
+/// 归 Core 而不是各宿主：这是每轮都要付的上下文成本，换一个宿主不该换一个价钱；而提示词
+/// 的措辞（怎么向模型交代这一段）仍然归宿主。
+#[must_use]
+pub fn profile_lines(profile: &[Memory]) -> Vec<String> {
+    profile
+        .iter()
+        .take(MAX_PERSON_PROFILE_FACTS)
+        .map(|memory| {
+            memory
+                .content()
+                .replace(['\n', '\r'], " ")
+                .chars()
+                .take(MAX_PERSON_PROFILE_LINE_CHARS)
+                .collect()
+        })
+        .collect()
+}
+
 fn validate_tags<I, S>(tags: I) -> Result<Vec<String>, MemoryValidationError>
 where
     I: IntoIterator<Item = S>,
@@ -551,6 +685,231 @@ pub fn world_fact_draft(
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// 内存替身：够用来钉"长期要求怎么写、怎么覆盖"。
+    #[derive(Default)]
+    struct RecordingMemoryStore {
+        stored: std::sync::Mutex<Vec<Memory>>,
+        forgotten: std::sync::Mutex<Vec<MemoryId>>,
+    }
+
+    impl RecordingMemoryStore {
+        fn stored(&self) -> Vec<Memory> {
+            self.stored.lock().expect("stored lock").clone()
+        }
+
+        fn forgotten(&self) -> Vec<MemoryId> {
+            self.forgotten.lock().expect("forgotten lock").clone()
+        }
+    }
+
+    impl crate::MemoryStore for RecordingMemoryStore {
+        fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> crate::MemoryStoreFuture<'a, Memory> {
+            Box::pin(async move {
+                let record =
+                    Memory::from_draft(MemoryId::new(), draft, Utc::now()).map_err(|error| {
+                        crate::MemoryStoreError::InvalidRequest {
+                            reason: error.to_string(),
+                        }
+                    })?;
+                self.stored
+                    .lock()
+                    .expect("stored lock")
+                    .push(record.clone());
+                Ok(record)
+            })
+        }
+
+        fn recall<'a>(
+            &'a self,
+            query: &'a MemoryQuery,
+        ) -> crate::MemoryStoreFuture<'a, Vec<Memory>> {
+            Box::pin(async move {
+                Ok(self
+                    .stored
+                    .lock()
+                    .expect("stored lock")
+                    .iter()
+                    .filter(|memory| memory.scope() == query.scope())
+                    .filter(|memory| {
+                        query.kinds().is_empty() || query.kinds().contains(&memory.kind())
+                    })
+                    .cloned()
+                    .collect())
+            })
+        }
+
+        fn forget(&self, _scope: MemoryScope, id: MemoryId) -> crate::MemoryStoreFuture<'_, bool> {
+            Box::pin(async move {
+                self.forgotten.lock().expect("forgotten lock").push(id);
+                let mut stored = self.stored.lock().expect("stored lock");
+                let before = stored.len();
+                stored.retain(|memory| memory.id() != id);
+                Ok(stored.len() != before)
+            })
+        }
+    }
+
+    /// 长期要求的形状由 Core 定：作用域是**人**、类别是 profile、重要度不可低于保护阈值。
+    ///
+    /// 作用域必须是人不只是风格问题：宿主按**投递目标**决定作用域（群 → 会话），而档案块读的
+    /// 是人作用域——群里说的"以后叫我小明"因此永远进不了档案。这条规则属于 Core，就不能让每个
+    /// 宿主自己记得。
+    #[test]
+    fn standing_requirements_are_person_scoped_and_protected() {
+        let store = RecordingMemoryStore::default();
+        let person = PersonId::new();
+        let written = kovi_block_on(remember_standing_requirement(
+            &store,
+            person,
+            "称呼",
+            "他让我以后叫他小明",
+            Utc::now(),
+        ))
+        .expect("应能写下这条长期要求");
+
+        assert_eq!(written.scope(), MemoryScope::Person(person));
+        assert_eq!(written.kind(), MemoryKind::Profile);
+        assert_eq!(written.subject(), Some("称呼"));
+        assert!(
+            written.importance() >= MEMORY_PROTECTED_IMPORTANCE,
+            "低于保护阈值的长期要求会随保留期消失"
+        );
+    }
+
+    /// 同一个 subject 只留最新一条：他改主意时旧的那条作废；别的 subject 一条都不动。
+    #[test]
+    fn a_standing_requirement_replaces_the_older_one_for_the_same_subject() {
+        let store = RecordingMemoryStore::default();
+        let person = PersonId::new();
+        let first = kovi_block_on(remember_standing_requirement(
+            &store,
+            person,
+            "称呼",
+            "他让我以后叫他小明",
+            Utc::now(),
+        ))
+        .expect("第一条");
+        let other = kovi_block_on(remember_standing_requirement(
+            &store,
+            person,
+            "群聊禁忌",
+            "别在群里提他的工作",
+            Utc::now(),
+        ))
+        .expect("另一类");
+        let second = kovi_block_on(remember_standing_requirement(
+            &store,
+            person,
+            "称呼",
+            "他改主意了，叫他小刚",
+            Utc::now(),
+        ))
+        .expect("改口");
+
+        let remaining = store.stored();
+        assert!(
+            !remaining.iter().any(|memory| memory.id() == first.id()),
+            "同一 subject 的旧条目应当作废"
+        );
+        assert!(remaining.iter().any(|memory| memory.id() == second.id()));
+        assert!(
+            remaining.iter().any(|memory| memory.id() == other.id()),
+            "别的 subject 不该被牵连"
+        );
+        assert_eq!(store.forgotten(), vec![first.id()]);
+    }
+
+    /// 档案块的形状归 Core：每条一行、有界、最多 [`MAX_PERSON_PROFILE_FACTS`] 条。
+    ///
+    /// 它是**每轮都要付的上下文成本**，所以钉死；提示词的措辞仍然归宿主。
+    #[test]
+    fn profile_lines_are_bounded_and_line_wise() {
+        assert!(profile_lines(&[]).is_empty());
+
+        let scope = MemoryScope::Person(PersonId::new());
+        let memory = |content: &str| {
+            let draft = MemoryDraft::new(scope, MemoryKind::Profile, content, Utc::now())
+                .expect("valid draft");
+            Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("valid memory")
+        };
+        let mut profile = (0..MAX_PERSON_PROFILE_FACTS + 3)
+            .map(|index| memory(&format!("第 {index} 条")))
+            .collect::<Vec<_>>();
+        profile.push(memory(&"长".repeat(MAX_PERSON_PROFILE_LINE_CHARS + 50)));
+        profile.push(memory("带\n换行\r的\n事实"));
+
+        let lines = profile_lines(&profile);
+        assert_eq!(
+            lines.len(),
+            MAX_PERSON_PROFILE_FACTS,
+            "条数上限就是它的价钱"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= MAX_PERSON_PROFILE_LINE_CHARS),
+            "每条必须有界"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\n') && !line.contains('\r')),
+            "换行必须压平，否则一条事实会占好几行、把别的挤出去"
+        );
+    }
+
+    /// subject 是**稳定键**：非空、无 NUL、有界；旧的状态文档里没有它也必须能读回来。
+    #[test]
+    fn subjects_are_bounded_and_older_documents_still_read() {
+        let scope = MemoryScope::Person(PersonId::new());
+        let draft = || MemoryDraft::new(scope, MemoryKind::Profile, "他让我叫他小明", Utc::now());
+        assert_eq!(
+            draft().unwrap().with_subject("   ").unwrap_err(),
+            MemoryValidationError::EmptySubject
+        );
+        assert_eq!(
+            draft()
+                .unwrap()
+                .with_subject("称".repeat(MAX_MEMORY_SUBJECT_BYTES))
+                .unwrap_err(),
+            MemoryValidationError::SubjectTooLong {
+                length: MAX_MEMORY_SUBJECT_BYTES * 3,
+                maximum: MAX_MEMORY_SUBJECT_BYTES,
+            }
+        );
+        assert_eq!(
+            draft().unwrap().with_subject("称\0呼").unwrap_err(),
+            MemoryValidationError::SubjectContainsNul
+        );
+        assert_eq!(
+            draft()
+                .unwrap()
+                .with_subject(" 称呼 ")
+                .expect("应能收口")
+                .subject(),
+            Some("称呼"),
+            "两端空白要裁掉：它是键，不是散文"
+        );
+
+        // 落盘兼容：2026-09-17 之前写下的 `Memory` 文档里没有 `subject` 字段。
+        let mut legacy = serde_json::to_value(
+            Memory::from_draft(MemoryId::new(), &draft().unwrap(), Utc::now()).expect("valid"),
+        )
+        .expect("serialize");
+        legacy.as_object_mut().expect("object").remove("subject");
+        let decoded: Memory = serde_json::from_value(legacy).expect("旧文档必须读得回来");
+        assert_eq!(decoded.subject(), None);
+    }
+
+    /// 测试里跑一个 future（Core 的单测没有运行时设施，这里自己起一个）。
+    fn kovi_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
 
     /// 档案查询与普通回忆是**两条路**：一条按类别直接取，一条按文本相似度找。
     #[test]
