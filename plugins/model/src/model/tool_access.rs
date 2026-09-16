@@ -3076,7 +3076,7 @@ async fn remember_memory(
     arguments: &Map<String, Value>,
     tool_context: &ToolExecutionContext,
 ) -> Result<String> {
-    let request = crate::yunxi::memory_writeback::parse_model_memory_request(arguments)
+    let request = yunxi_core::MemoryRequest::from_arguments(arguments)
         .map_err(|error| anyhow!("记忆内容不可用：{error}"))?;
     crate::yunxi::memory_writeback::remember_model_memory(
         tool_context.destination,

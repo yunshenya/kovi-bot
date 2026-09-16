@@ -348,18 +348,6 @@ pub(crate) fn bounded_text(value: &str) -> String {
     value.trim().chars().take(MAX_TEXT_CHARS).collect()
 }
 
-/// 按字符边界把字符串截到字节上界（不劈开多字节字符）。
-fn truncate_to_bytes(value: &str, maximum: usize) -> String {
-    if value.len() <= maximum {
-        return value.to_owned();
-    }
-    let mut end = maximum;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
-}
-
 /// 说话人的两张名字：**群名片**与 **QQ 昵称**。
 ///
 /// 为什么要两张都给：群名片经常被改——有人会因为喜欢群里的张三而把自己也改成
@@ -452,21 +440,6 @@ async fn write_memory(
     store.remember(&draft).await
 }
 
-const MODEL_MEMORY_DEFAULT_IMPORTANCE: u8 = 50;
-
-/// 模型要求记住的一条记忆（已解析、已收口）。
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ModelMemoryRequest {
-    pub(crate) content: String,
-    pub(crate) kind: MemoryKind,
-    pub(crate) importance: u8,
-    /// 仅 `profile` 用：这条长期要求属于哪一类（"称呼"/"群聊禁忌"…）。
-    ///
-    /// 同一个 subject 只保留最新一条——他改主意时写新的，旧的自动作废。没有它，改口之后
-    /// 会出现"叫他小明"和"叫他小刚"并列在档案里，等于把矛盾丢给模型每次去猜。
-    pub(crate) subject: Option<String>,
-}
-
 /// 往 Core 的长期记忆里写一条**属于某个人**的记忆（按 QQ 号解析成 person 作用域）。
 ///
 /// 给"发生在别处、但内容属于这个人"的事实用——目前是通话记录。**必须写进 Core 的
@@ -496,59 +469,6 @@ pub(crate) async fn remember_person_memory(
     )
     .await?;
     Ok(())
-}
-
-/// 解析 `memory.remember` 的参数。
-///
-/// 模型给的值一律当作不可信输入：正文必填且收口、kind 只认白名单（不认识就报错，
-/// 而不是猜一个——猜错了会把事件记成事实，而且模型收不到纠正信号）、importance
-/// 缺省 50、越界夹到 0..=100。
-pub(crate) fn parse_model_memory_request(
-    arguments: &serde_json::Map<String, serde_json::Value>,
-) -> Result<ModelMemoryRequest, String> {
-    let content = arguments
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .map(bounded_text)
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| "content 不能为空".to_string())?;
-    let kind = match arguments.get("kind").and_then(serde_json::Value::as_str) {
-        None => MemoryKind::Fact,
-        Some("fact") => MemoryKind::Fact,
-        Some("preference") => MemoryKind::Preference,
-        Some("event") => MemoryKind::Event,
-        // 他对她的**长期要求**：每轮无条件进上下文的那一类（见 `MemoryQuery::profile`）。
-        Some("profile") => MemoryKind::Profile,
-        Some(other) => {
-            return Err(format!(
-                "kind 只支持 fact / preference / event / profile，收到 {other}"
-            ));
-        }
-    };
-    let importance = match arguments.get("importance") {
-        None | Some(serde_json::Value::Null) => MODEL_MEMORY_DEFAULT_IMPORTANCE,
-        Some(value) => {
-            let Some(number) = value.as_i64() else {
-                return Err("importance 必须是整数".to_string());
-            };
-            u8::try_from(number.clamp(0, 100)).unwrap_or(MODEL_MEMORY_DEFAULT_IMPORTANCE)
-        }
-    };
-    // `subject` 只有 profile 用得上；给了别的 kind 就当没给（不报错：模型多写一个键
-    // 不该让整条记忆丢掉，工具 schema 那边已经用描述把它圈住了）。
-    let subject = arguments
-        .get("subject")
-        .and_then(serde_json::Value::as_str)
-        .map(bounded_text)
-        .map(|subject| truncate_to_bytes(&subject, yunxi_core::MAX_MEMORY_SUBJECT_BYTES))
-        .filter(|subject| !subject.is_empty())
-        .filter(|_| kind == MemoryKind::Profile);
-    Ok(ModelMemoryRequest {
-        content,
-        kind,
-        importance,
-        subject,
-    })
 }
 
 /// 一条长期要求归谁。
@@ -593,26 +513,26 @@ fn standing_requirement_owner(
 pub(crate) async fn remember_model_memory(
     destination: crate::model::MessageDestination,
     speaker_person_id: Option<PersonId>,
-    request: ModelMemoryRequest,
+    request: yunxi_core::MemoryRequest,
 ) -> Result<String, String> {
     let Some(store) = super::memory_store() else {
         return Err("记忆存储不可用".to_string());
     };
-    if request.kind == MemoryKind::Profile {
+    if request.kind() == MemoryKind::Profile {
         let person_id = match standing_requirement_owner(speaker_person_id, destination)? {
             StandingRequirementOwner::Speaker(person_id) => person_id,
             StandingRequirementOwner::PrivatePeer(user_id) => super::person_id_for_qq(user_id)
                 .await
                 .ok_or_else(|| "这条长期要求归不到人：身份存储不可用".to_string())?,
         };
-        let Some(subject) = request.subject.as_deref() else {
+        let Some(subject) = request.subject() else {
             return Err("长期要求需要一个 subject（例如“称呼”）".to_string());
         };
         let written = yunxi_core::remember_standing_requirement(
             store.as_ref(),
             person_id,
             subject,
-            &request.content,
+            request.content(),
             Utc::now(),
         )
         .await
@@ -634,9 +554,9 @@ pub(crate) async fn remember_model_memory(
     let written = write_memory(
         store.as_ref(),
         scope,
-        &request.content,
-        request.kind,
-        request.importance,
+        request.content(),
+        request.kind(),
+        request.importance(),
         Utc::now(),
         &[],
     )
@@ -646,15 +566,15 @@ pub(crate) async fn remember_model_memory(
     println!(
         "[INFO] 模型自记记忆 scope={:?} kind={:?} importance={}: {}",
         scope,
-        request.kind,
+        request.kind(),
         written.importance(),
-        request.content
+        request.content()
     );
     Ok(format!(
         "已记住（{}，重要度 {}）：{}",
-        model_kind_label(request.kind),
+        model_kind_label(request.kind()),
         written.importance(),
-        request.content
+        request.content()
     ))
 }
 
@@ -937,128 +857,5 @@ mod tests {
             writeback.claim_silent_turn_slot(group, 1),
             "过期的名额应该被回收后重新可用"
         );
-    }
-
-    fn model_args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-        value.as_object().cloned().expect("参数应是对象")
-    }
-
-    #[test]
-    fn model_memory_parses_the_documented_shape() {
-        let request = parse_model_memory_request(&model_args(serde_json::json!({
-            "content": " 她不吃香菜 ",
-            "kind": "preference",
-            "importance": 80
-        })))
-        .expect("应能解析");
-        assert_eq!(request.content, "她不吃香菜");
-        assert_eq!(request.kind, MemoryKind::Preference);
-        assert_eq!(request.importance, 80);
-
-        // 缺省：kind=fact、importance=50。
-        let request = parse_model_memory_request(&model_args(
-            serde_json::json!({"content": "他养了一只叫团子的猫"}),
-        ))
-        .expect("应能解析");
-        assert_eq!(request.kind, MemoryKind::Fact);
-        assert_eq!(request.importance, MODEL_MEMORY_DEFAULT_IMPORTANCE);
-        assert_eq!(request.subject, None, "非 profile 不带 subject");
-    }
-
-    /// 长期要求（`kind=profile`）：subject 收口到标签限额之内，而且只对 profile 生效。
-    #[test]
-    fn profile_requests_carry_a_bounded_subject_and_other_kinds_ignore_it() {
-        let request = parse_model_memory_request(&model_args(serde_json::json!({
-            "content": "以后叫我小明",
-            "kind": "profile",
-            "subject": "  称呼  "
-        })))
-        .expect("应能解析");
-        assert_eq!(request.kind, MemoryKind::Profile);
-        assert_eq!(request.subject.as_deref(), Some("称呼"));
-
-        // 没给 subject 也是合法的：那时不覆盖任何旧条目（append），而不是把所有档案
-        // 都当成同一类互相顶掉。
-        let bare = parse_model_memory_request(&model_args(
-            serde_json::json!({"content": "以后叫我小明", "kind": "profile"}),
-        ))
-        .expect("应能解析");
-        assert_eq!(bare.subject, None);
-
-        // subject 会变成 `profile:<subject>` 标签（限额 64 字节），所以必须截断而不是
-        // 让整条记忆被拒绝。
-        let long = parse_model_memory_request(&model_args(serde_json::json!({
-            "content": "以后叫我小明",
-            "kind": "profile",
-            "subject": "称".repeat(200)
-        })))
-        .expect("应能解析");
-        let subject = long.subject.expect("长 subject 应被截断保留");
-        assert!(
-            subject.len() <= yunxi_core::MAX_MEMORY_SUBJECT_BYTES,
-            "subject 必须落在标签限额内，实际 {}",
-            subject.len()
-        );
-
-        // 非 profile 给了 subject：当没给（不报错——模型多写一个键不该丢整条记忆）。
-        let fact = parse_model_memory_request(&model_args(serde_json::json!({
-            "content": "他养了一只叫团子的猫",
-            "kind": "fact",
-            "subject": "称呼"
-        })))
-        .expect("应能解析");
-        assert_eq!(fact.subject, None);
-    }
-
-    /// 模型给的值一律当不可信输入：空正文、胡编的 kind、越界或非整数的 importance
-    /// 都要给回一个明确的错误（模型看得到回执，下次才知道怎么改）。
-    #[test]
-    fn model_memory_rejects_or_clamps_untrusted_arguments() {
-        for arguments in [
-            serde_json::json!({}),
-            serde_json::json!({"content": "   "}),
-            serde_json::json!({"content": 42}),
-        ] {
-            assert!(
-                parse_model_memory_request(&model_args(arguments)).is_err(),
-                "空正文或非字符串正文必须报错"
-            );
-        }
-
-        let unknown_kind = parse_model_memory_request(&model_args(
-            serde_json::json!({"content": "x", "kind": "rumor"}),
-        ))
-        .expect_err("未知 kind 必须报错而不是猜一个");
-        assert!(
-            unknown_kind.contains("fact / preference / event"),
-            "{unknown_kind}"
-        );
-
-        let high = parse_model_memory_request(&model_args(
-            serde_json::json!({"content": "x", "importance": 250}),
-        ))
-        .expect("应能解析");
-        assert_eq!(high.importance, 100);
-        let low = parse_model_memory_request(&model_args(
-            serde_json::json!({"content": "x", "importance": -5}),
-        ))
-        .expect("应能解析");
-        assert_eq!(low.importance, 0);
-        assert!(
-            parse_model_memory_request(&model_args(
-                serde_json::json!({"content": "x", "importance": "很高"})
-            ))
-            .is_err(),
-            "非整数 importance 必须报错"
-        );
-    }
-
-    #[test]
-    fn model_memory_content_is_bounded() {
-        let long = "记".repeat(MAX_TEXT_CHARS + 100);
-        let request =
-            parse_model_memory_request(&model_args(serde_json::json!({ "content": long })))
-                .expect("应能解析");
-        assert_eq!(request.content.chars().count(), MAX_TEXT_CHARS);
     }
 }

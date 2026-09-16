@@ -25,6 +25,14 @@ pub const MAX_MEMORY_SUBJECT_BYTES: usize = 64;
 ///
 /// 它定的是**每轮都要付的上下文成本**，所以归 Core：换一个宿主不该换一个价钱。
 pub const MAX_PERSON_PROFILE_LINE_CHARS: usize = 200;
+/// 模型请求写一条记忆时，正文的字符上界。
+///
+/// 比记忆本身的限额（[`MAX_MEMORY_CONTENT_CHARS`]）紧得多：这是**模型经工具传进来的**
+/// 一句话，不是要落库的散文。收口放在 Core 而不是各宿主的工具实现里——白名单与边界属于
+/// Core 的记忆语义，第二个宿主不该再抄一遍（抄的时候漏一种类别不会报错，只会安静地少一类）。
+pub const MAX_MEMORY_REQUEST_CONTENT_CHARS: usize = 1_000;
+/// 模型没指定重要度时的缺省值。
+pub const DEFAULT_MEMORY_REQUEST_IMPORTANCE: u8 = 50;
 /// 一轮最多带多少条"关于这个人"的常驻档案（见 [`MemoryQuery::profile`]）。
 ///
 /// 档案块**不参与相似度排名**，所以它的成本是恒定的：每轮都在提示词里。上限就是它的价钱。
@@ -569,6 +577,123 @@ fn validate_subject(subject: String) -> Result<String, MemoryValidationError> {
     Ok(subject)
 }
 
+/// 模型要求记住的一条记忆（已解析、已收口）。
+///
+/// 它是**不可信输入**的出口：正文必填并收口、类别只认白名单（不认识就报错，而不是猜一个
+/// ——猜错了会把事件记成事实，而且模型收不到纠正信号）、重要度缺省 50 并夹到 0..=100、
+/// `subject` 只为长期要求保留。
+///
+/// 解析放在 Core：宿主只负责把工具参数原样递进来（以及用它自己的措辞把回执讲给模型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRequest {
+    content: String,
+    kind: MemoryKind,
+    importance: u8,
+    subject: Option<String>,
+}
+
+impl MemoryRequest {
+    /// 从模型的工具参数解析。参数名就是线上契约：`content` / `kind` / `importance` / `subject`。
+    pub fn from_arguments(
+        arguments: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, MemoryRequestError> {
+        let content = arguments
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .map(bounded_request_text)
+            .filter(|content| !content.is_empty())
+            .ok_or(MemoryRequestError::EmptyContent)?;
+        let kind = match arguments.get("kind").and_then(serde_json::Value::as_str) {
+            None => MemoryKind::Fact,
+            Some("fact") => MemoryKind::Fact,
+            Some("preference") => MemoryKind::Preference,
+            Some("event") => MemoryKind::Event,
+            // 他对她的**长期要求**：每轮无条件进上下文的那一类（见 [`MemoryQuery::profile`]）。
+            Some("profile") => MemoryKind::Profile,
+            Some(other) => {
+                return Err(MemoryRequestError::UnknownKind {
+                    value: other.to_owned(),
+                });
+            }
+        };
+        let importance = match arguments.get("importance") {
+            None | Some(serde_json::Value::Null) => DEFAULT_MEMORY_REQUEST_IMPORTANCE,
+            Some(value) => {
+                let Some(number) = value.as_i64() else {
+                    return Err(MemoryRequestError::ImportanceNotAnInteger);
+                };
+                u8::try_from(number.clamp(0, 100)).unwrap_or(DEFAULT_MEMORY_REQUEST_IMPORTANCE)
+            }
+        };
+        // `subject` 只有长期要求用得上；别的类别给了就当没给——**不报错**：模型多写一个键
+        // 不该让整条记忆丢掉（工具的 schema 已经把可写字段圈住了）。
+        let subject = arguments
+            .get("subject")
+            .and_then(serde_json::Value::as_str)
+            .map(bounded_request_text)
+            .map(|subject| truncate_request_to_bytes(&subject, MAX_MEMORY_SUBJECT_BYTES))
+            .filter(|subject| !subject.is_empty())
+            .filter(|_| kind == MemoryKind::Profile);
+        Ok(Self {
+            content,
+            kind,
+            importance,
+            subject,
+        })
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> MemoryKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn importance(&self) -> u8 {
+        self.importance
+    }
+
+    #[must_use]
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MemoryRequestError {
+    #[error("content 不能为空")]
+    EmptyContent,
+    #[error("kind 只支持 fact / preference / event / profile，收到 {value}")]
+    UnknownKind { value: String },
+    #[error("importance 必须是整数")]
+    ImportanceNotAnInteger,
+}
+
+/// 模型传进来的自由文本：去两端空白、按字符截断（不劈开多字节字符）。
+fn bounded_request_text(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .take(MAX_MEMORY_REQUEST_CONTENT_CHARS)
+        .collect()
+}
+
+/// 按字符边界截到字节上界。
+fn truncate_request_to_bytes(value: &str, maximum: usize) -> String {
+    if value.len() <= maximum {
+        return value.to_owned();
+    }
+    let mut end = maximum;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 /// 他对她的**长期要求**：这一类必须一直遵守，所以"怎么写"不该由宿主各自约定。
 ///
 /// Core 在这里固定四件事，宿主只负责把参数翻译过来（谁的、什么 subject、什么内容）：
@@ -748,6 +873,134 @@ mod tests {
                 Ok(stored.len() != before)
             })
         }
+    }
+
+    fn model_args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().cloned().expect("参数应是对象")
+    }
+
+    /// 模型工具参数 → Core 记忆请求：这是**不可信输入**的收口，所以白名单与边界钉在 Core。
+    ///
+    /// 为什么放 Core：类别白名单是 Core 的记忆语义。以前它在宿主里，第二个宿主必须原样抄
+    /// 一遍——抄的时候漏一种类别不会报错，只会安静地少一类（和"群里作用域"是同一类失败）。
+    #[test]
+    fn memory_requests_parse_the_documented_shape_and_default_values() {
+        let request = MemoryRequest::from_arguments(&model_args(serde_json::json!({
+            "content": " 她不吃香菜 ",
+            "kind": "preference",
+            "importance": 80
+        })))
+        .expect("应能解析");
+        assert_eq!(request.content(), "她不吃香菜");
+        assert_eq!(request.kind(), MemoryKind::Preference);
+        assert_eq!(request.importance(), 80);
+        assert_eq!(request.subject(), None, "非 profile 不带 subject");
+
+        let default = MemoryRequest::from_arguments(&model_args(
+            serde_json::json!({"content": "他养了一只叫团子的猫"}),
+        ))
+        .expect("应能解析");
+        assert_eq!(default.kind(), MemoryKind::Fact, "缺省是事实");
+        assert_eq!(default.importance(), DEFAULT_MEMORY_REQUEST_IMPORTANCE);
+    }
+
+    /// 长期要求：`subject` 只为 profile 保留，且收口到稳定键的字节上界。
+    #[test]
+    fn profile_requests_carry_a_bounded_subject_and_other_kinds_ignore_it() {
+        let request = MemoryRequest::from_arguments(&model_args(serde_json::json!({
+            "content": "以后叫我小明",
+            "kind": "profile",
+            "subject": "  称呼  "
+        })))
+        .expect("应能解析");
+        assert_eq!(request.kind(), MemoryKind::Profile);
+        assert_eq!(request.subject(), Some("称呼"), "键要裁掉两端空白");
+
+        // 没给 subject 也合法：那时不覆盖任何旧条目，而不是把所有档案当成同一类互相顶掉。
+        let bare = MemoryRequest::from_arguments(&model_args(
+            serde_json::json!({"content": "以后叫我小明", "kind": "profile"}),
+        ))
+        .expect("应能解析");
+        assert_eq!(bare.subject(), None);
+
+        // subject 会落成稳定键（限额 64 字节）：截断，而不是让整条记忆被拒。
+        let long = MemoryRequest::from_arguments(&model_args(serde_json::json!({
+            "content": "以后叫我小明",
+            "kind": "profile",
+            "subject": "称".repeat(200)
+        })))
+        .expect("应能解析");
+        let subject = long.subject().expect("长 subject 应被截断保留");
+        assert!(
+            subject.len() <= MAX_MEMORY_SUBJECT_BYTES,
+            "subject 必须落在稳定键的限额内，实际 {}",
+            subject.len()
+        );
+
+        // 非 profile 给了 subject：当没给（不报错——模型多写一个键不该丢整条记忆）。
+        let fact = MemoryRequest::from_arguments(&model_args(serde_json::json!({
+            "content": "他养了一只叫团子的猫",
+            "kind": "fact",
+            "subject": "称呼"
+        })))
+        .expect("应能解析");
+        assert_eq!(fact.subject(), None);
+    }
+
+    /// 坏参数要给回**明确错误**（模型看得到回执，下次才知道怎么改），而不是猜一个值。
+    #[test]
+    fn memory_requests_reject_or_clamp_untrusted_arguments() {
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({"content": "   "}),
+            serde_json::json!({"content": 42}),
+        ] {
+            assert_eq!(
+                MemoryRequest::from_arguments(&model_args(arguments)).unwrap_err(),
+                MemoryRequestError::EmptyContent,
+                "空正文或非字符串正文必须报错"
+            );
+        }
+
+        let unknown = MemoryRequest::from_arguments(&model_args(
+            serde_json::json!({"content": "x", "kind": "rumor"}),
+        ))
+        .expect_err("未知 kind 必须报错而不是猜一个");
+        assert!(
+            unknown
+                .to_string()
+                .contains("fact / preference / event / profile"),
+            "{unknown}"
+        );
+
+        let high = MemoryRequest::from_arguments(&model_args(
+            serde_json::json!({"content": "x", "importance": 250}),
+        ))
+        .expect("应能解析");
+        assert_eq!(high.importance(), 100, "越界要夹到 0..=100");
+        let low = MemoryRequest::from_arguments(&model_args(
+            serde_json::json!({"content": "x", "importance": -5}),
+        ))
+        .expect("应能解析");
+        assert_eq!(low.importance(), 0);
+        assert_eq!(
+            MemoryRequest::from_arguments(&model_args(
+                serde_json::json!({"content": "x", "importance": "很高"})
+            ))
+            .unwrap_err(),
+            MemoryRequestError::ImportanceNotAnInteger,
+            "非整数 importance 必须报错"
+        );
+
+        // 正文按字符收口（不劈开多字节字符）。
+        let long = "长".repeat(MAX_MEMORY_REQUEST_CONTENT_CHARS + 500);
+        let bounded =
+            MemoryRequest::from_arguments(&model_args(serde_json::json!({ "content": long })))
+                .expect("应能解析");
+        assert_eq!(
+            bounded.content().chars().count(),
+            MAX_MEMORY_REQUEST_CONTENT_CHARS
+        );
     }
 
     /// 长期要求的形状由 Core 定：作用域是**人**、类别是 profile、重要度不可低于保护阈值。
