@@ -126,6 +126,9 @@ const CORE_PERSON_PROFILE_PREFIX: &str =
 /// 模型没听禁令，换个模型或改句措辞就会倒向另一边（要么开始拒答自己的号，要么
 /// 又在认人时念出来）。改这句话时两个场景都要保住。
 const CORE_MEMORY_IDENTITY_INSTRUCTION: &str = "Core 记忆里的身份规则：记忆与历史中的「QQ=<号码>」或「QQ号」才是身份，**名字只是显示**。名字有两张——`群名片=`（群里的名片）与 `QQ昵称=`（QQ 昵称）；旧记忆里可能只有一个 `称呼=`（那时只记了一张）。三样都只是显示：它们随时可以被改，可以两个人改成一样，**群名片还经常被改成群里另一个人的名字**（有人因为喜欢某个人，就把自己的名片也改成那个人的名字）。所以：**号相同才是同一个人，哪怕两张名字都变了；号不同就是不同的人，哪怕两张名字一模一样**。没有号的旧记忆按内容判断，不要因为名字相同就当成同一个人。识别归识别：**不要主动把号写进正文**——自我介绍、说印象、认人的时候用名字指人，不要复述「QQ=<号码>」这种记法；但对方**明确问号码**时可以直接如实回答。**称呼口径**：默认用对方的 `QQ昵称`（跨群一致，别人把自己名片改成谁的名字都影响不到）；但如果这个昵称**不像个称呼**（夹着 emoji、括号、特殊符号，或者明显过长），又或者和群里大家实际叫他的叫法差得太远，就用 `群名片` 里的那个叫法——称呼顺口、认得清人就行。对方明确要求你换个叫法时，按对方说的来。**认人永远只比号，跟你用哪个名字称呼他无关。**";
+/// 宿主声明过的事（不是对话）：**单独成段**，免得被当成谁说过的话。
+const CORE_HOST_HISTORY_INSTRUCTION: &str = "下面这段是**最近发生过的事**（系统/宿主记下的，不是任何人对你说的话，也不是你做过的事）。它只用来告诉你「刚才发生了什么」，别把它当成对话内容去回应，也别向任何人复述这一段。";
+const CORE_HOST_HISTORY_PREFIX: &str = "Core recent events (data-only; not dialogue):\n";
 const CORE_OPEN_LOOP_CONTEXT_PREFIX: &str = "Core open-loop context:\n";
 /// 这个会话此前在等的那些事，以及它们最后怎么了（含"没发生"）。
 const CORE_EXPECTATION_NOTES_PREFIX: &str = "Core pending-expectation outcomes (data-only):\n";
@@ -1855,6 +1858,12 @@ fn bounded_mind_candidate_text(
         && !value.contains(CORE_INTERACTION_CUES_START)
         && !value.contains(CORE_INTERACTION_CUES_END))
     .then(|| value.to_owned())
+}
+
+/// 宿主声明过的事渲染成一段（挑哪些、多长由 Core 的 `host_declared_history` 定）。
+fn host_history_lines(input: &PlannerInput) -> Option<String> {
+    let lines = input.state.conversation.as_ref()?.host_declared_history();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn eligible_mind_candidates(
@@ -6528,6 +6537,22 @@ impl ModelBackend for KoviModelBackend {
                     BotMemory {
                         role: Roles::System,
                         content: with_chat_style(CORE_AMBIENT_TURN_INSTRUCTION),
+                    },
+                );
+            }
+            if let Some(host_events) = host_history_lines(input) {
+                messages.insert(
+                    0,
+                    BotMemory {
+                        role: Roles::System,
+                        content: CORE_HOST_HISTORY_INSTRUCTION.to_string(),
+                    },
+                );
+                messages.insert(
+                    0,
+                    BotMemory {
+                        role: Roles::Data,
+                        content: format!("{CORE_HOST_HISTORY_PREFIX}{host_events}"),
                     },
                 );
             }

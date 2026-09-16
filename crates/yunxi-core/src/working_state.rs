@@ -187,6 +187,41 @@ fn scrub_person(events: &mut VecDeque<CompactEvent>, person_id: PersonId) {
     }
 }
 
+/// 最近这段"宿主声明过的事"最多带几条进提示词。
+///
+/// 与档案块同一个道理：它**每轮都在场**，条数就是它的价钱。
+pub const MAX_HOST_HISTORY_LINES: usize = 6;
+/// 每条最多这么多个字符（宿主写的摘要是散文，可能很长）。
+pub const MAX_HOST_HISTORY_LINE_CHARS: usize = 160;
+
+impl ConversationSnapshot {
+    /// **宿主声明过的事**（不是对话）：从最近的事件里挑出声明类事件，倒序、有界。
+    ///
+    /// 为什么单独一条通道：这类事件的载荷就是宿主写的一句话摘要（"她自己拨出的通话没接通"），
+    /// 与收发的消息不是一回事——混进对话历史会让模型把它当成谁说过的话。以前摘要只进有界工作
+    /// 状态，模型看不到，于是"半小时前刚打过电话"这种跨轮记性是没有的（台账 §14.4-1）。
+    ///
+    /// 判据与形状都在 Core：宿主只负责把它渲染成自己的一段措辞。
+    #[must_use]
+    pub fn host_declared_history(&self) -> Vec<String> {
+        self.recent_events
+            .iter()
+            .rev()
+            .filter(|event| event.event_type == EventType::HostDeclared)
+            .filter_map(|event| event.text.as_deref())
+            .map(|summary| {
+                summary
+                    .replace(['\n', '\r'], " ")
+                    .chars()
+                    .take(MAX_HOST_HISTORY_LINE_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|line| !line.trim().is_empty())
+            .take(MAX_HOST_HISTORY_LINES)
+            .collect()
+    }
+}
+
 #[derive(Debug, Default)]
 struct GlobalWorkingState {
     recent_events: VecDeque<CompactEvent>,
@@ -670,8 +705,8 @@ fn bounded_text(value: &str, max_chars: usize, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
-        retains_person,
+        MAX_HOST_HISTORY_LINE_CHARS, MAX_HOST_HISTORY_LINES, WorkingState, WorkingStateConfig,
+        WorkingStateConfigError, WorkingStateError, retains_person,
     };
     use crate::attention::AttentionSystem;
     use crate::event::{
@@ -794,6 +829,59 @@ mod tests {
             compact.chars().count() <= 4,
             "摘要必须照工作状态的字符上限截断，实际 {:?}",
             compact
+        );
+    }
+
+    /// 宿主声明过的事单独成一条历史通道：只挑声明类、倒序、有界、换行压平。
+    #[test]
+    fn host_declared_events_become_a_bounded_separate_history() {
+        // 会话事件容量要大于"历史条数上限"，否则测的是工作状态的保留量、不是这条通道的上限。
+        let mut state = WorkingState::new(WorkingStateConfig {
+            max_conversation_events: MAX_HOST_HISTORY_LINES + 4,
+            ..generous_limits()
+        })
+        .expect("valid limits");
+        let conversation = ConversationId::new();
+        let attention = AttentionSystem;
+        let observe = |state: &mut WorkingState, event: &WorldEvent| {
+            state
+                .observe(event, attention.evaluate(event))
+                .expect("valid observation");
+        };
+        for index in 0..(MAX_HOST_HISTORY_LINES + 2) {
+            let declared = host_declared(
+                conversation,
+                crate::AttentionDisposition::ObserveOnly,
+                &format!("第 {index} 件宿主声明的事"),
+            );
+            observe(&mut state, &declared);
+        }
+        // **最后**再来一条普通消息：它属于对话历史，不该出现在"发生过的事"里。
+        // 放在最后是有意的——这样"忘了筛选"的写法会让它排在最前，测试才咬得住。
+        let message = event(conversation, PersonId::new(), "在吗");
+        observe(&mut state, &message);
+        let snapshot = state
+            .conversation(conversation)
+            .expect("conversation state");
+        let lines = snapshot.host_declared_history();
+        assert_eq!(
+            lines.len(),
+            MAX_HOST_HISTORY_LINES,
+            "条数上限就是它每轮的成本"
+        );
+        assert!(
+            lines[0].contains(&format!("第 {} 件", MAX_HOST_HISTORY_LINES + 1)),
+            "最新的排在最前：{}",
+            lines[0]
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("在吗")),
+            "普通消息不是宿主声明的事"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= MAX_HOST_HISTORY_LINE_CHARS)
         );
     }
 

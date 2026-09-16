@@ -157,6 +157,6 @@ pub use working_memory::{
     observation_outcome,
 };
 pub use working_state::{
-    CompactEvent, ConversationSnapshot, StateUpdate, WorkingState, WorkingStateConfig,
-    WorkingStateConfigError, WorkingStateError,
+    CompactEvent, ConversationSnapshot, MAX_HOST_HISTORY_LINE_CHARS, MAX_HOST_HISTORY_LINES,
+    StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };
