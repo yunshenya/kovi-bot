@@ -2305,3 +2305,57 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
 
 **审计本身（§20）是这一轮的主交付**：20+ 处"Core 规则散在宿主"的地方已经列全、按静默失败风险
 排序，其中风险最高的五族已修（§20.2 + §21.2），剩下的都在上面这张单子里，不再需要重新调研。
+
+---
+
+## 22. 审计后续：剩余清单全部做完（2026-09-17）
+
+§21.3 那张单子（F2 + A6/A9/A10/A11/A8/A12）已经全部落地，逐项如下。**§21.3 自此作废，
+不要照它再排一遍**；仍然开着的只有 §20.3 里那四项设计/large 项（F4、F5/F6、F7/F8、A4 数据迁移）。
+
+| 提交 | 项 | 做了什么 |
+|---|---|---|
+| `ec75187` | **F2** | 宿主的 `OutgoingSource{Reply,Proactive}` 换成 Core 的五个变体；协调器用 `is_must_execute()`（提醒/任务投递/系统告知不可被冻结或取消），`advance_generation` 的终态映射一并改。**对外行为变化**：忙时提醒也发出去 |
+| `c238b16` | **A6** | `OpenLoop::deferred()`（过期不复活）与 `OpenLoop::stale_recovery()`（卡住的认领：重开还是判过期）收回 Core；Postgres 与 CLI 两个 store 只做 I/O，`CLAIM_LEASE` 复用 `DEFAULT_OPEN_LOOP_CLAIM_LEASE` |
+| `5b23a31` | **A9** | Core 新增 `MemoryKind::ALL`、`MemoryScopeKind`（含 `ALL`/`as_str`/`FromStr`）与 `MAX_MEMORY_IMPORTANCE`（原来 `100` 写了五遍）；建表语句的白名单与边界改成从 Core 插值，`subject` 边界同理；两条钉子：DDL 文本（免库）+ 真库上"每种 kind × 边界值都能写进去、且库里的既有约束与 Core 逐条对得上"（含反方向的"库里有 Core 不认识的取值"）。CI 门禁 +1 |
+| `a4c193b` | **A10** | 删掉 `ProactiveChatManager::handle_user_response` 与它的 `record_gratitude`（全仓无调用方；群聊那支把用户原文当记忆行写，是身份约定的第三个写法，而且与正常入站链路重复写、道谢也重复记账）。真正还在线上漏标记的群印象行抽成 `memory_writeback::group_impression_line` 并带上 `QQ=<号码>`；`append_messages` 文档写明群作用域每一行都要有身份标记 |
+| `453ca08` | **A11** | 漂移死区收进 Core（`MINIMUM_DRIFT`，与 `relation_half_lives` 同一条原则）；关系表 UPDATE 里的 `INTERVAL '60 seconds'` 改成绑定参数（`make_interval(secs => $n)`，`nudge`/`set` 各新增一个 bind）；新增"30 秒一点不减、61 秒立刻开始减"的真库边界用例。CI 门禁 +1 |
+| `f33cf3c` | **A8** | `MemoryQuery::with_kinds` 成为类别的唯一写入口；`memory.search` 的类别与重要度下限**推给查询**（后置筛选会先被别类占满候选窗口）；删掉宿主的 `MemoryLookupType`，协议直接用 Core 的 `MemoryKind`；schema 单独成 `memory_search_schema()`，枚举生成自 `MemoryKind::ALL`、上限取 `MAX_MEMORY_IMPORTANCE`。**对外行为变化**：模型现在能问 `fact`，`user_profile`/`group_info` 不再接受，`min_importance` 变成 0..=100。顺带修：`since_days` 以前没人读，现在与配置上限取更紧的那个生效 |
+| `c584b22` | **A12** | 删掉 `profile_ttl_days`/`summary_ttl_days`（零消费点）与两处配置里的键；留注释 + 两条测试：旧配置仍能加载、残留键会被往返判据报成未知键 |
+
+### 22.1 这一轮的验证口径
+
+按 `.github/workflows/ci.yml` 的七步在本地跑完（fmt --check、clippy `--all-features -D warnings`、
+`cargo tree` 依赖边界、门禁名单 **50 条**、`cargo test --workspace --all-targets`、SSRF 用例、
+`boundary_integration`），真库（本地 `kovi_bot_test`）上逐条单跑了**每一条能在本机跑的门禁用例**
+（10/10 通过；Redis 那两条与黑盒那条本机没有 Redis，由 CI 的 service 容器覆盖）。
+每一项都做了**变异验证**——把实现改回错误版本，确认对应钉子变红：
+
+| 变异 | 变红的钉子 |
+|---|---|
+| `deferred` 不再看过期 / `stale_recovery` 不再区分过期 | `defer_and_recovery_decisions_are_core_rules` |
+| `MemoryKind::ALL` 少一类 | Core 静态钉子 + 真库反方向比对 |
+| DDL 里 kind 白名单写死漏一类 / 正文边界写死 4096 | `core_memory_ddl_lists_every_core_kind_and_bound` |
+| 群印象行去掉 `QQ=` | `group_impressions_carry_the_identity_marker` |
+| 死区绑定改成 0 / `INTERVAL '60 seconds'` 写回 SQL | 真库边界用例 / SQL 文本钉子 |
+| `with_kinds` 变空操作 / `maximum` 退回 10 / 类别枚举退回旧拼写 | 真库排序用例 / schema 钉子 ×2 |
+| 死键写回 `bot.conf.toml` / `MemoryConfig` 改成拒绝未知键 | 仓库配置一致性用例 / 容忍性用例 |
+
+### 22.2 这一轮暴露并顺手修掉的两件事
+
+1. **`memory.search` 的 `since_days` 从来没人读**（模型要求"只看最近 3 天"会被忽略，实际用的是配置
+   上限）。它属于同一个工具、同一条"模型能问什么"的口径，所以并进 A8 一起修。
+2. **死代码带着一个错误的身份约定**：`handle_user_response` 是 V1 主动链路的遗留入口，没有任何
+   调用方，却仍在往群作用域写不带 `QQ=` 的裸文本。删掉比"把它的拼写改对"更彻底——A10 的第三个
+   写法不是"写错了"，而是"不该有"。
+
+### 22.3 仍然开着的（不在这一轮范围内）
+
+- **F4**：`ActionDescriptor.allowed_scopes` 装的是具体作用域值（按相等判断），要表达"这个 Act 只
+  支持会话/人"得先给 Core 加"落点种类"的声明类型。设计项。
+- **F5/F6**：投递账本的状态机与"状态→`ExpressionOutcome`"映射整个在宿主；第二条宿主不重写就会在
+  崩溃/重启后重复发送。**large**，且涉及已冻结的指纹拼写（`send_message`/`reach_out` **不能改**）。
+- **F7/F8**：宿主声明的知觉"档位→说话"的后果仍在三处合成；宿主对 Core 枚举的 `_ =>` 兜底会把
+  新增变体静默降级。
+- **A4**：世界模型 ~15 个 Core 枚举由宿主手写编解码（`toolresult` 与 Core 的 `tool_result` 不一致），
+  改用 serde 会**改变已落盘的字符串**，需要数据迁移。
