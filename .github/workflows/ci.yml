@@ -171,6 +171,16 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band -- --ignored --exact
 
+      # 类别过滤必须进查询（台账 §21 A8）：后置筛选会先被别的类别占满候选窗口，
+      # 模型要的那一类就在库里也拿不回来。
+      - name: Run kind-scoped recall integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::kind_scoped_recall_ranks_within_the_wanted_kind_only
+          cargo test -p model --lib --locked
+          yunxi::memory_store::tests::kind_scoped_recall_ranks_within_the_wanted_kind_only -- --ignored --exact
+
       - name: Run Yunxi identity mapping integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test

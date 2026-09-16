@@ -571,6 +571,28 @@ impl MemoryQuery {
         self.min_importance = Some(importance);
         Ok(self)
     }
+
+    /// 只取这些类别（空 = 不限）。
+    ///
+    /// 这是 [`MemoryQuery::kinds`] 的写入口。以前宿主只能在**召回之后**自己按
+    /// `memory.kind()` 筛，而候选窗口是先截断再筛的：库里明明有该类记忆，只因为前几条
+    /// 是别的类别，模型就拿到一个空结果（审计 A8）。把类别放进查询，SQL 才有机会按它取数。
+    ///
+    /// 重复的类别会被去掉：它只是同一个谓词的重复，留着只会让 SQL 的参数变长。
+    #[must_use]
+    pub fn with_kinds<I>(mut self, kinds: I) -> Self
+    where
+        I: IntoIterator<Item = MemoryKind>,
+    {
+        let mut wanted: Vec<MemoryKind> = Vec::new();
+        for kind in kinds {
+            if !wanted.contains(&kind) {
+                wanted.push(kind);
+            }
+        }
+        self.kinds = wanted;
+        self
+    }
 }
 
 impl<'de> Deserialize<'de> for MemoryQuery {
@@ -1430,6 +1452,33 @@ mod tests {
             "普通回忆不该被 subject 谓词限制"
         );
         assert_eq!(ordinary.text(), "在吗");
+    }
+
+    /// 类别过滤是**查询的一部分**，不是召回之后的筛选（审计 A8）。
+    #[test]
+    fn recall_can_be_scoped_to_kinds() {
+        let scope = MemoryScope::Global;
+        let query = MemoryQuery::new_truncating(scope, "在吗", 8).with_kinds([
+            MemoryKind::Preference,
+            MemoryKind::Fact,
+            MemoryKind::Preference,
+        ]);
+        assert_eq!(
+            query.kinds(),
+            [MemoryKind::Preference, MemoryKind::Fact],
+            "重复的类别只留一份，顺序保持调用方给的顺序"
+        );
+        // 空迭代器 = 不限，不是"什么都不要"。
+        assert!(
+            MemoryQuery::new_truncating(scope, "在吗", 8)
+                .with_kinds([])
+                .kinds()
+                .is_empty()
+        );
+        // 档案查询的 subject 谓词不会被类别写入口清掉。
+        let profile = MemoryQuery::profile(scope, 4).with_kinds([MemoryKind::Profile]);
+        assert!(profile.requires_subject());
+        assert_eq!(profile.kinds(), [MemoryKind::Profile]);
     }
 
     #[test]

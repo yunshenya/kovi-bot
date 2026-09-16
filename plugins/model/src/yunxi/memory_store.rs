@@ -1601,6 +1601,124 @@ mod tests {
             });
     }
 
+    /// 类别过滤必须发生在**取数**里，而不是召回之后（审计 A8）。
+    ///
+    /// 场景正是模型会构造的那种：库里有很多条**别的类别**的记忆也含这个词，而她要找的
+    /// 那一类只有一条、还更旧。把类别推给查询，取数窗口里就只有目标类别，排序也在该类
+    /// 之内进行；改成"召回之后再筛"，窗口会先被别的类别占满、排序也按别类排，
+    /// `results[0]` 就不再是她要的那条。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn kind_scoped_recall_ranks_within_the_wanted_kind_only() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let token = Uuid::new_v4().simple().to_string();
+                let now = Utc::now();
+                // 先写目标类别（更旧、重要度更低），再写一批**更新更重要**的别类记忆，
+                // 它们都含同一个词。
+                let wanted = store
+                    .remember(
+                        &MemoryDraft::new(
+                            scope,
+                            MemoryKind::Preference,
+                            format!("爵士偏好 {token}"),
+                            now - Duration::days(30),
+                        )
+                        .expect("should build the preference memory")
+                        .with_importance(50)
+                        .expect("should set importance"),
+                    )
+                    .await
+                    .expect("should persist the preference memory");
+                let mut noise_ids = Vec::new();
+                for index in 0..6 {
+                    let noise = store
+                        .remember(
+                            &MemoryDraft::new(
+                                scope,
+                                MemoryKind::Conversation,
+                                format!("爵士话题闲聊 {token} 第 {index} 条"),
+                                now - Duration::minutes(i64::from(index)),
+                            )
+                            .expect("should build the conversation memory")
+                            .with_importance(90)
+                            .expect("should set importance"),
+                        )
+                        .await
+                        .expect("should persist the conversation memory");
+                    noise_ids.push(noise.id());
+                }
+
+                let query_input = MemoryQuery::new(scope, format!("爵士 {token}"), 2)
+                    .expect("valid query")
+                    .with_kinds([MemoryKind::Preference]);
+                let recalled = store
+                    .recall(&query_input)
+                    .await
+                    .expect("kind scoped recall should succeed");
+                assert!(
+                    !recalled.is_empty(),
+                    "库里有一条该类记忆，按类别查就该拿到它"
+                );
+                assert!(
+                    recalled
+                        .iter()
+                        .all(|memory| memory.kind() == MemoryKind::Preference),
+                    "按类别查不许混进别的类别：{:?}",
+                    recalled
+                        .iter()
+                        .map(|memory| memory.kind().as_str())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    recalled[0].id(),
+                    wanted.id(),
+                    "该类里与查询词相关的那条要排在第一位（后置筛选会先被别类占满）"
+                );
+
+                store
+                    .forget(scope, wanted.id())
+                    .await
+                    .expect("forget should succeed");
+                for id in noise_ids {
+                    store
+                        .forget(scope, id)
+                        .await
+                        .expect("forget should succeed");
+                }
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean up isolated person");
+            });
+    }
+
     /// 窄查询也必须拿满候选池——这是"背景管够"性质在数据库上的证明。
     ///
     /// 起因是一次真实测量：主路径改成传查询词之后，生产数据上三个真实查询的候选池

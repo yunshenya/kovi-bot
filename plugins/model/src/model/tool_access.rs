@@ -27,7 +27,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use url::{Host, Url};
-use yunxi_core::{EventPriority, PersonId, ToolCompletedEvent, ToolFailedEvent, WorldEventKind};
+use yunxi_core::{
+    DEFAULT_MEMORY_REQUEST_IMPORTANCE, EventPriority, MAX_MEMORY_IMPORTANCE,
+    MEMORY_PROTECTED_IMPORTANCE, MemoryKind, PersonId, ToolCompletedEvent, ToolFailedEvent,
+    WorldEventKind,
+};
 
 const MAX_WEB_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_QUERY_CHARS: usize = 300;
@@ -316,6 +320,68 @@ pub(crate) struct ToolExecutionResult {
 
 pub(crate) type ToolEffectRevalidationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ToolExecutionContext, String>> + Send + 'a>>;
+
+/// `memory.search` 的参数 schema。
+///
+/// 单独成函数是为了让测试能直接拿到它（工具定义本身要在 `initialize()` 里按配置组装）。
+///
+/// **取值与量纲都从 Core 取**：类别用 Core 的拼写（[`MemoryKind::ALL`]），重要度用 Core
+/// 的 0..=100 刻度。这里以前是宿主的旧枚举（`user_profile`/`group_info` 两个名字指向同一个
+/// Core 类别，还漏了 `fact`）与 0..10 的旧刻度——模型照着 schema 说"只看重要的"，实际拿到
+/// 的是几乎不筛的结果（审计 A8）。
+fn memory_search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "person": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_GROUP_MEMBER_QUERY_CHARS,
+                "description": "要检索谁的记忆：本群成员的群名片、昵称或简称。留空则按当前会话整段检索。"
+            },
+            "keywords": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 5,
+                "description": "检索关键词，1-5 个。不给关键词时按时间与重要度取最近的记忆。"
+            },
+            "since_days": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "只看最近这么多天内的记忆；省略时用配置允许的最大窗口。"
+            },
+            "memory_types": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    // 取值就是 Core 的类别拼写，从它的穷举表生成：Core 多一类，
+                    // 这里自动多一个可问的取值（模型以前问不到 fact）。
+                    "enum": MemoryKind::ALL
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                },
+                "description": "只看这几类记忆，省略则不限。conversation=聊天原话；profile=对人或群的长期画像与长期要求；event=发生过的事；preference=喜好；emotion=当时的情绪；fact=稳定事实。"
+            },
+            "min_importance": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_MEMORY_IMPORTANCE,
+                "description": format!(
+                    "重要度下限，与 memory_remember 同一刻度（0-{MAX_MEMORY_IMPORTANCE}，\
+                     {DEFAULT_MEMORY_REQUEST_IMPORTANCE} 是默认档）。想只找\
+                     「很重要、不该忘」的那种就填 {MEMORY_PROTECTED_IMPORTANCE} 以上。"
+                )
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+            }
+        },
+        "additionalProperties": false
+    })
+}
 
 /// Provider wire form of a tool name: dots are replaced with underscores so
 /// the name passes `^[a-zA-Z0-9_-]+$` validation (DeepSeek and several
@@ -879,51 +945,7 @@ pub(crate) async fn initialize() -> Result<()> {
             name: "memory.search".to_string(),
             description: "在当前私聊对象或当前群的长期记忆中检索相关资料。只在已有上下文不足以可靠回答时使用。只想找**某个群成员**相关的记忆时用 person 填他的名字（只支持群聊）：宿主会把它解析成成员，按成员身份（QQ 号）过滤，并把提到这个名字的记忆一并排前。名字匹配到多个成员时不会猜，会让对方澄清。"
                 .to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "person": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": MAX_GROUP_MEMBER_QUERY_CHARS,
-                        "description": "要检索谁的记忆：本群成员的群名片、昵称或简称。留空则按当前会话整段检索。"
-                    },
-                    "keywords": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": 5
-                    },
-                    "since_days": {
-                        "type": "integer",
-                        "minimum": 1
-                    },
-                    "memory_types": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "conversation",
-                                "user_profile",
-                                "group_info",
-                                "event",
-                                "preference",
-                                "emotion"
-                            ]
-                        }
-                    },
-                    "min_importance": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 10
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 20
-                    }
-                },
-                "additionalProperties": false
-            }),
+            input_schema: memory_search_schema(),
             source: ToolSource::Builtin(BuiltinTool::MemorySearch),
         });
     }
@@ -3026,37 +3048,39 @@ async fn search_memory(
         config.memory().autonomous_query_max_days(),
     );
     // 记忆检索走 Core 的召回（词面 + 语义两条路）。`MemoryLookup` 里的关键词是
-    // 模型给的查询词，天数窗口用来过滤掉太老的记忆。
+    // 模型给的查询词。
     let target = peer_target_for_lookup(context, subject_id);
     let limit = config.memory().autonomous_query_max_results();
     let max_age_days = config.memory().autonomous_query_max_days();
+    // 模型要求的天数窗口与配置上限取**更紧**的那个：配置是"最多能看多久"，模型的要求
+    // 只能比它更窄。这个窗口只能后置（Core 的 `MemoryQuery` 没有时间维），而它是**收窄**
+    // 而不是"只要这些"，所以后置不会把想要的结果丢掉。
+    let window_days = lookup
+        .since_days
+        .map_or(max_age_days, |days| days.min(max_age_days));
     let memories = match (
         target,
         crate::yunxi::peer_context::PeerContext::from_runtime(),
     ) {
         (Some(target), Some(peer)) => {
             let query_text = lookup.keywords.join(" ");
-            let wanted_kinds: Vec<&str> =
-                lookup.memory_types.iter().map(|kind| kind.kind()).collect();
-            peer.recall_related(target, &query_text, limit)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|memory| {
-                    // 天数窗口：模型可以要求"只看最近的"。
-                    let age = chrono::Utc::now().signed_duration_since(memory.occurred_at());
-                    age.num_days() <= i64::from(max_age_days)
-                })
-                .filter(|memory| {
-                    // 重要度下限用的是 Core 的 0..=100 刻度。
-                    lookup
-                        .min_importance
-                        .is_none_or(|minimum| memory.importance() >= minimum)
-                })
-                .filter(|memory| {
-                    wanted_kinds.is_empty() || wanted_kinds.contains(&memory.kind().as_str())
-                })
-                .collect::<Vec<_>>()
+            // 类别与重要度下限**推给 Core 的查询**，不再召回之后再筛：候选窗口是先截断
+            // 再筛的，后置筛选会让"库里明明有该类记忆"变成空结果（审计 A8）。
+            peer.recall_filtered(
+                target,
+                &query_text,
+                limit,
+                &lookup.memory_types,
+                lookup.min_importance,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|memory| {
+                let age = chrono::Utc::now().signed_duration_since(memory.occurred_at());
+                age.num_days() <= i64::from(window_days)
+            })
+            .collect::<Vec<_>>()
         }
         _ => Vec::new(),
     };
@@ -4871,7 +4895,42 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sticker_list_reply;
+    use super::{memory_search_schema, sticker_list_reply};
+    use yunxi_core::{MAX_MEMORY_IMPORTANCE, MemoryKind};
+
+    /// `memory.search` 能问什么由 Core 决定：类别是 Core 的穷举表、重要度是 Core 的刻度
+    /// （审计 A8）。
+    ///
+    /// 这条钉的是模型**实际拿到的 schema**：旧的宿主枚举（`user_profile`/`group_info`）
+    /// 与 0..10 的旧刻度都不该再出现——前者让模型问不到 `fact`、还把一个 Core 类别当两个，
+    /// 后者让"只看重要的"变成几乎不筛。
+    #[test]
+    fn memory_search_offers_every_core_kind_on_the_core_importance_scale() {
+        let schema = memory_search_schema();
+        let offered: Vec<&str> = schema["properties"]["memory_types"]["items"]["enum"]
+            .as_array()
+            .expect("memory_types 应当是一个带 enum 的数组")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            offered,
+            MemoryKind::ALL.map(MemoryKind::as_str),
+            "模型能问的类别必须与 Core 的穷举表逐项一致（顺序也一致：Core 的穷举表说了算）"
+        );
+        assert_eq!(
+            schema["properties"]["min_importance"]["maximum"].as_u64(),
+            Some(u64::from(MAX_MEMORY_IMPORTANCE)),
+            "重要度上限必须是 Core 的刻度（0..=100），不是旧的 0..10"
+        );
+        let rendered = schema.to_string();
+        for legacy in ["user_profile", "group_info"] {
+            assert!(
+                !rendered.contains(legacy),
+                "schema 里还有旧枚举 {legacy}：它和别的名字指向同一个 Core 类别"
+            );
+        }
+    }
 
     /// 工具描述与指令里提到的工具名，必须是**模型能调到的那个形式**（下划线）。
     ///

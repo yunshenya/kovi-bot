@@ -337,6 +337,32 @@ impl PeerContext {
         Ok(self.store.recall(&query).await?)
     }
 
+    /// 与 [`Self::recall_related`] 相同，但把**类别**与**重要度下限**推给 Core 的查询。
+    ///
+    /// 为什么不能召回之后再筛：取数是"先按候选窗口截断、再排序"的，筛在截断之后就等于
+    /// 从一小撮里挑——库里明明有该类记忆，只因为前几条是别的类别，模型拿到空结果（审计 A8）。
+    /// 谓词进了查询，SQL 的每一条取数分支才会一起按它取数。
+    ///
+    /// 时间窗口不在这里：Core 的 `MemoryQuery` 没有时间维，那一条只能由调用方后置收窄。
+    pub async fn recall_filtered(
+        &self,
+        target: PeerTarget,
+        query_text: &str,
+        limit: usize,
+        kinds: &[MemoryKind],
+        min_importance: Option<u8>,
+    ) -> Result<Vec<Memory>> {
+        let Some(scope) = self.scope_for(target).await? else {
+            return Ok(Vec::new());
+        };
+        let mut query =
+            MemoryQuery::new_truncating(scope, query_text, limit).with_kinds(kinds.iter().copied());
+        if let Some(minimum) = min_importance {
+            query = query.with_min_importance(minimum)?;
+        }
+        Ok(self.store.recall(&query).await?)
+    }
+
     /// 会话摘要：单一记录，按作用域幂等覆盖。
     ///
     /// 用**确定性 id** 而不是"先查再插"：同一作用域只该有一条摘要，而"查到旧的就更新"

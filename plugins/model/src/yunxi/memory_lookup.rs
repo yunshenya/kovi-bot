@@ -10,31 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-
-/// 模型可选择的记忆类型。查询范围与所属对象不在协议里，由程序强制指定。
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum MemoryLookupType {
-    Conversation,
-    UserProfile,
-    GroupInfo,
-    Event,
-    Preference,
-    Emotion,
-}
-
-impl MemoryLookupType {
-    /// 映射到 Core 的 `MemoryKind` 名。
-    pub(crate) const fn kind(self) -> &'static str {
-        match self {
-            Self::Conversation => "conversation",
-            Self::UserProfile | Self::GroupInfo => "profile",
-            Self::Event => "event",
-            Self::Preference => "preference",
-            Self::Emotion => "emotion",
-        }
-    }
-}
+use yunxi_core::{MAX_MEMORY_IMPORTANCE, MemoryKind};
 
 const fn default_memory_lookup_limit() -> usize {
     5
@@ -46,7 +22,7 @@ const fn default_memory_lookup_limit() -> usize {
 pub(crate) struct MemoryLookup {
     pub(crate) keywords: Vec<String>,
     pub(crate) since_days: Option<u32>,
-    pub(crate) memory_types: Vec<MemoryLookupType>,
+    pub(crate) memory_types: Vec<MemoryKind>,
     pub(crate) min_importance: Option<u8>,
     #[serde(default = "default_memory_lookup_limit")]
     pub(crate) limit: usize,
@@ -78,9 +54,22 @@ impl MemoryLookup {
             .filter(|keyword| seen_keywords.insert(keyword.to_lowercase()))
             .take(5)
             .collect();
-        self.memory_types.truncate(6);
+        // 类别去重（同一类别写两遍只是重复的谓词），并夹到 Core 的类别总数——上限只是
+        // "别让模型把参数写成长列"，合法取值本身由 Core 的穷举表说了算。
+        let mut seen_kinds: Vec<MemoryKind> = Vec::new();
+        self.memory_types.retain(|kind| {
+            if seen_kinds.contains(kind) {
+                false
+            } else {
+                seen_kinds.push(*kind);
+                true
+            }
+        });
+        self.memory_types.truncate(MemoryKind::ALL.len());
         self.since_days = self.since_days.map(|days| days.clamp(1, max_days));
-        self.min_importance = self.min_importance.map(|importance| importance.min(100));
+        self.min_importance = self
+            .min_importance
+            .map(|importance| importance.min(MAX_MEMORY_IMPORTANCE));
         self.limit = self.limit.clamp(1, max_results);
 
         if self.keywords.is_empty()
@@ -96,7 +85,8 @@ impl MemoryLookup {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryLookup, MemoryLookupType};
+    use super::MemoryLookup;
+    use yunxi_core::{MAX_MEMORY_IMPORTANCE, MemoryKind};
 
     #[test]
     fn lookup_parses_the_documented_shape_and_rejects_unknown_fields() {
@@ -108,7 +98,7 @@ mod tests {
         }))
         .expect("应能解析");
         assert_eq!(lookup.keywords, ["爵士", "音乐"]);
-        assert_eq!(lookup.memory_types, [MemoryLookupType::Preference]);
+        assert_eq!(lookup.memory_types, [MemoryKind::Preference]);
 
         // 多写一个字段必须报错，而不是被静默忽略——否则模型会以为那个参数生效了。
         assert!(
@@ -143,8 +133,41 @@ mod tests {
             ["爵士", "JAZZ", "音乐", "第五个", "第六个"]
         );
         assert_eq!(lookup.since_days, Some(365));
-        assert_eq!(lookup.min_importance, Some(100));
+        assert_eq!(lookup.min_importance, Some(MAX_MEMORY_IMPORTANCE));
         assert_eq!(lookup.limit, 8);
+    }
+
+    /// 模型给的类别是 **Core 的类别**，不是旧的那套显示名（审计 A8）。
+    ///
+    /// 旧的 `MemoryLookupType` 用 `user_profile` / `group_info` 两个名字指向同一个
+    /// Core 类别，还漏了 `fact`——模型因此永远问不到"稳定事实"。现在直接用
+    /// `MemoryKind` 的拼写，Core 加一类这里自动多一个可问的取值。
+    #[test]
+    fn memory_types_speak_the_core_kind_spellings() {
+        for kind in MemoryKind::ALL {
+            let lookup: MemoryLookup =
+                serde_json::from_value(serde_json::json!({ "memory_types": [kind.as_str()] }))
+                    .unwrap_or_else(|error| panic!("{} 应当可解析：{error}", kind.as_str()));
+            assert_eq!(lookup.memory_types, [kind]);
+        }
+        for legacy in ["user_profile", "group_info"] {
+            assert!(
+                serde_json::from_value::<MemoryLookup>(
+                    serde_json::json!({ "memory_types": [legacy] })
+                )
+                .is_err(),
+                "旧拼写 {legacy} 不该再被接受：它和别的名字指向同一类，模型会以为它们不同"
+            );
+        }
+        // 重复类别只留一份。
+        let lookup: MemoryLookup = serde_json::from_value(serde_json::json!({
+            "memory_types": ["fact", "fact", "preference"]
+        }))
+        .expect("应能解析");
+        assert_eq!(
+            lookup.normalized(8, 365).memory_types,
+            [MemoryKind::Fact, MemoryKind::Preference]
+        );
     }
 
     /// 完全空的查询不能变成"遍历全部历史"：默认收窄到最近一周。
