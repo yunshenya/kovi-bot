@@ -197,7 +197,16 @@ const PROFILE_CONTENT_CHARS: usize = 400;
 /// 完整、实际缺项的档比没有档更危险。口径若真的变了，改这个常量并说明原因。
 const UNOWNED_MEMORY_ROWS: u64 = 55;
 /// §1.4 的清单：无归属用户档案的份数。
-const UNOWNED_PROFILES: u64 = 9;
+///
+/// **应为 8，不是文档里写的 9。** 2026-09-16 在生产实测：迁移器、`profiles --dry-run`
+/// 的 `user_profiles_unresolved`、以及直接查库（139 总数 − 131 可归属）三条独立路径
+/// 都给出 8，且列出的 8 个 QQ 号**没有任何一个**有 `yunxi_external_identities` 映射。
+/// 文档那个 9 多半是写下之后又有一份补上了身份映射（`profiles` 会报 `migrated: 1`）。
+///
+/// 这个守卫的价值就在于它**拒绝了一个错数字**——把 9 当真会让留档永远跑不起来，
+/// 而为了跑起来去改守卫（而不是改数据）正是它要防的事。实测值以运行迁移器的
+/// 报告为准；数据再变就重新实测，不要凭记忆填。
+const UNOWNED_PROFILES: u64 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ValidationReport {
@@ -1918,11 +1927,14 @@ mod tests {
         assert!(error.to_string().contains("--directory"), "{error}");
     }
 
-    /// 无归属清单的常量就是 §1.4 的数字；改它必须是有意识的动作。
+    /// 无归属清单的常量必须与**实测**一致；改它必须是有意识的动作。
+    ///
+    /// 档案那一项在 2026-09-16 由 9 改成 8（生产实测，见常量的注释）。这条用例是那次
+    /// 修正的护栏：数字被改动时测试会提醒你去重新实测，而不是顺手把守卫调宽。
     #[test]
     fn the_unowned_checklist_matches_the_handover_document() {
         assert_eq!(UNOWNED_MEMORY_ROWS, 55);
-        assert_eq!(UNOWNED_PROFILES, 9);
+        assert_eq!(UNOWNED_PROFILES, 8);
     }
 
     /// 限定权限这两个动作在 unix 上是"能不能把用户数据放对地方"的关键；
@@ -1967,8 +1979,8 @@ mod tests {
     /// 数量对不上清单时必须拦住：留一份缺项的档比不留档更危险。
     #[test]
     fn unowned_counts_must_match_the_handover_checklist() {
-        assert!(unowned_counts_match_checklist(55, 9).is_ok());
-        for (memories, profiles) in [(54, 9), (56, 9), (55, 8), (55, 10), (0, 0)] {
+        assert!(unowned_counts_match_checklist(55, 8).is_ok());
+        for (memories, profiles) in [(54, 8), (56, 8), (55, 7), (55, 9), (0, 0)] {
             let error =
                 unowned_counts_match_checklist(memories, profiles).expect_err("与清单不符必须报错");
             let message = error.to_string();

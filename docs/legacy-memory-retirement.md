@@ -66,7 +66,9 @@
 - **55 条 legacy 记忆没有归属**：40 条 `group_chat` 无群号、13 条 `private_chat` 无 QQ、
   1 条 `private` 的 QQ 在 `yunxi_external_identities` 里查不到人、1 条 `yunxi_global:` fact。
   迁移器的口径是"解析不出归属就不编造"，所以它们**只在 legacy 里**。
-- **9 份用户档案**同样没有 person 身份映射（例：`1494647550 白天不白给`，2026-08-20）。
+- **8 份用户档案**同样没有 person 身份映射。（文档原文写的是 9 份；2026-09-16 生产实测为
+  8——迁移器、`profiles --dry-run` 的 `user_profiles_unresolved`、直接查库三条路径一致，
+  且 8 个 QQ 号都没有 `yunxi_external_identities` 映射。多半是写下之后又有一份补上了映射。）
 - **口径已定（2026-09-16，用户）：导出留档 → 确认无误后再丢弃。** 工具已就位：
 
   ```bash
@@ -74,7 +76,7 @@
   DATABASE_URL=... ./tools/yunxi-memory-migrate export-unowned --directory /var/lib/kovi/retired-20260916
   ```
 
-  产出 `unowned_memories.jsonl`（55 条）/ `unowned_user_profiles.jsonl`（9 份）/
+  产出 `unowned_memories.jsonl`（55 条）/ `unowned_user_profiles.jsonl`（8 份）/
   `manifest.json`（计数 + 两批 sha256 + 生成时间）。"没有归属"用的是与
   `backfill`/`profiles` **逐字同一套**判定，所以导出集就是迁移时没能搬过去的那一批；
   条数不等于 55/9 会**整次拒绝**（宁可不出档，也不留一份看起来完整、实际缺项的档）。
