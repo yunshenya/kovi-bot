@@ -2717,15 +2717,29 @@ async fn run_ingress(
                         );
                     }
                     let feedback = action_result_event(&action, &result, Utc::now());
-                    if let Some(event) = feedback
-                        && let Err(error) = submit_runtime_with_timeout(
+                    if let Some(event) = feedback {
+                        // 两条路都必须出声：工具结果进不去运行时，就再没人告诉模型这一轮
+                        // 干了什么——用户看到的是她莫名不说话。容量丢弃以前被当成成功
+                        // 静默吞掉（`submit_runtime_with_timeout` 返回的是 Admission），
+                        // 与入站路径同一判据（见 `handle_inbound` 的 queue full 警告）。
+                        match submit_runtime_with_timeout(
                             &runtime,
                             event,
                             CORE_RUNTIME_SUBMIT_TIMEOUT,
                         )
                         .await
-                    {
-                        kovi::log::warn!("Yunxi action result could not enter runtime: {error}");
+                        {
+                            Ok(Admission::Accepted) => {}
+                            Ok(Admission::DroppedAtCapacity) => kovi::log::warn!(
+                                "Yunxi action result dropped at runtime capacity: action_id={:?}",
+                                action.action_id(),
+                            ),
+                            Err(error) => {
+                                kovi::log::warn!(
+                                    "Yunxi action result could not enter runtime: {error}"
+                                );
+                            }
+                        }
                     }
                     control.finish();
                     let _ = acknowledge.send(Ok(Some(result)));
@@ -3503,6 +3517,18 @@ impl KoviCoreObserver<'_> {
     }
 }
 
+/// 这条事件是不是"工具结果跟进轮"的输入；是的话返回工具名。
+///
+/// 只看 Core 明确要求跟进的那两种（`requires_follow_up`）：普通工具结果是在同一轮里
+/// 回灌给模型的，不构成独立回合，为它留痕没有意义。
+fn tool_follow_up_operation(event: &WorldEvent) -> Option<&str> {
+    match event.kind() {
+        WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => Some(&tool.operation),
+        WorldEventKind::ToolFailed(tool) if tool.requires_follow_up => Some(&tool.operation),
+        _ => None,
+    }
+}
+
 impl CognitiveTurnObserver for KoviCoreObserver<'_> {
     fn should_process(&self, event: &WorldEvent) -> bool {
         // Core asks this before dispatching, so a superseded autonomous claim
@@ -3546,6 +3572,21 @@ impl KoviCoreObserver<'_> {
                         observation.priority,
                         observation.attention,
                         observation.state,
+                    );
+                }
+                // 工具跟进轮是"必办"的：Core 收下工具结果后明确要求它出一轮可见回复
+                // （`requires_follow_up`）。真的什么都没说时留一行证据——这一轮是 Core
+                // 从跟进队列里排空、直接进规划的，既没有网关调用也没有决策日志可据以
+                // 判断它跑没跑，只能靠推断（2026-09-16：一通没拨出去的电话之后她全程
+                // 沉默，日志里查不到任何痕迹）。正常说话时不留痕，免得刷屏。
+                if report.delivered_replies.is_empty()
+                    && let Some(tool) = tool_follow_up_operation(event)
+                {
+                    kovi::log::info!(
+                        "Yunxi Core tool follow-up turn delivered nothing: event_id={} tool={} directive={:?}",
+                        event.id(),
+                        tool,
+                        report.expected_directive,
                     );
                 }
                 // A compatibility bridge without a planner/action adapter
@@ -6794,6 +6835,41 @@ mod tests {
         assert_eq!(event.priority(), EventPriority::Low);
         assert!(matches!(event.kind(), yunxi_core::WorldEventKind::IdleTick));
         assert!(event.validate(8).is_ok());
+    }
+
+    #[test]
+    fn only_required_tool_follow_ups_count_as_follow_up_turns() {
+        use super::tool_follow_up_operation;
+
+        let tool_event = |requires_follow_up: bool| {
+            WorldEvent::new(
+                Utc::now(),
+                yunxi_core::EventScope::Global,
+                EventPriority::High,
+                yunxi_core::WorldEventKind::ToolFailed(yunxi_core::ToolFailedEvent {
+                    operation: "call.start".to_string(),
+                    error_category: "tool_execution_failed".to_string(),
+                    detail: "no receipt".to_string(),
+                    requires_follow_up,
+                }),
+            )
+        };
+
+        assert_eq!(
+            tool_follow_up_operation(&tool_event(true)),
+            Some("call.start"),
+            "Core 明确要求跟进的结果是一条独立的必办回合"
+        );
+        assert_eq!(
+            tool_follow_up_operation(&tool_event(false)),
+            None,
+            "普通工具结果是在同一轮里回灌给模型的，不构成独立回合"
+        );
+        assert_eq!(
+            tool_follow_up_operation(&super::idle_tick_event(Utc::now())),
+            None,
+            "与工具无关的事件不该被当成跟进轮"
+        );
     }
 
     #[test]
