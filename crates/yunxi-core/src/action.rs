@@ -786,10 +786,12 @@ impl ProposedAction {
     /// The §1.2 classification point: what this action *is*, and which of its
     /// properties Core owns.
     ///
-    /// **This `match` deliberately has no `_` arm.** Adding an action variant
-    /// is a compile error here until somebody answers, on the spot, "is this
-    /// expression or an act? is it this turn's own output?". A catch-all looks
-    /// cheaper, but there is no safe place for it to land:
+    /// This is a **total projection** of [`Self::port_call`], which is where a
+    /// new action variant actually fails to compile — both matches list every
+    /// variant and neither has a `_` arm, so adding one forces the decision
+    /// "is this expression or an act? is it this turn's own output?" before the
+    /// crate builds. A catch-all looks cheaper, but there is no safe place for
+    /// it to land:
     ///
     /// - falling through to *expression* hands an unreviewed action the
     ///   ceiling exemption of §6.1;
