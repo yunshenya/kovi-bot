@@ -2169,36 +2169,38 @@ impl CognitiveRuntime {
                 participants = listed;
             }
         }
-        // 这个人**私下的**那一份上下文（person 作用域的记忆、他名下的未完结线索与
-        // 目标）只在"只属于他"的场合展开：私聊，或明确以他为作用域的事件。
+        // 这个人**私下的**那一份记忆（person 作用域）：私聊、或明确以他为作用域的事件里
+        // 照旧；**群聊里也给他本人**——2026-09-16 用户定下的口径。
         //
-        // 群聊里的一条消息即使来自同一个人，也是**公开场合**——把她私聊里知道的
-        // 事情带进群聊的提示词，等于让那些内容有机会出现在群里。Mind 那条路早就
-        // 有同一道闸门（`mind/snapshot.rs` 用 `ConversationKind::Direct` 决定要不要
-        // 恢复私聊作用域，注释写的是"without guessing in group chat"），记忆这条
-        // 路一直没有。
+        // 为什么可以放宽到这一步：作用域是**按发言人**取的（`person_id` 就是这条消息的
+        // 发送者），所以群聊里放进去的永远只是"提问者自己跟她说过的话"，别人的私聊记忆
+        // 一条也不会进群。用户要的正是"我刚跟她通过电话，在群里问她得记得"。
+        //
+        // 仍未放开的是他名下的**未完结线索与目标**：那是她的行为状态（她打算做的事），
+        // 不是"他记起自己说过什么"，公开场合展开会改变她在群里的行为。Mind 那条路对
+        // 私聊作用域的整体恢复仍走 `ConversationKind::Direct`。
         //
         // 关系与情绪不在闸门之内：那是她自己的状态，不是用户说过的话；群聊的语气档
         // 与静默门控正是靠它工作的。
-        if let Some(person_id) = person_id
-            && event_is_private_to(&event, person_id)
-        {
+        if let Some(person_id) = person_id {
             let scope = MemoryScope::Person(person_id);
             if let Ok(query) = MemoryQuery::new(scope, "", 32)
                 && let Ok(recalled) = services.memory.recall(&query).await
             {
                 extend_unique_memories(&mut memories, recalled);
             }
-            let owner = OpenLoopOwner::Person(person_id);
-            if let Ok(listed) = services.open_loops.list(&owner, 32).await {
-                extend_unique_open_loops(&mut open_loops, listed);
+            if event_is_private_to(&event, person_id) {
+                let owner = OpenLoopOwner::Person(person_id);
+                if let Ok(listed) = services.open_loops.list(&owner, 32).await {
+                    extend_unique_open_loops(&mut open_loops, listed);
+                }
+                hydrate_goal_owner(
+                    services.goals.as_ref(),
+                    GoalOwner::Person(person_id),
+                    &mut goals,
+                )
+                .await;
             }
-            hydrate_goal_owner(
-                services.goals.as_ref(),
-                GoalOwner::Person(person_id),
-                &mut goals,
-            )
-            .await;
         }
 
         match event.scope() {
@@ -8920,10 +8922,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_turns_never_load_the_speakers_private_person_context() {
-        // 群聊里的一条消息即使来自同一个人，也是公开场合：她私聊里知道的事情不能
-        // 因为"是这个人说的"就进入群聊的提示词。Mind 那条路早就有这道闸门
-        // （`ConversationKind::Direct`），记忆这条路一直没有。
+    async fn group_turns_load_the_speakers_own_memories_but_not_his_loops_or_goals() {
+        // 2026-09-16 用户定的口径：群里提问的那个人，允许她记起**他自己**跟她说过的话
+        // （"我刚跟她通过电话，在群里问她得记得"）。作用域按发言人取，所以放进去的
+        // 永远只是他自己的记忆，别人的一条也进不来。
+        //
+        // 仍未放开的是他名下的**未完结线索与目标**：那是她的行为状态，不是"他记起自己
+        // 说过什么"，在公开场合展开会改变她在群里的行为。
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let memory = Arc::new(TestMemoryStore::default());
@@ -8951,14 +8956,17 @@ mod tests {
             .planner_input_with_context(group_message(conversation_id, person_id))
             .await;
 
-        // 会话作用域照常（群里的共同上下文），person 作用域一个都不取。
+        // 群里的共同上下文 + **提问者本人**的 person 作用域：两个都取，且只有这两个。
         assert_eq!(
             memory
                 .recalled_scopes
                 .lock()
                 .expect("memory recorder lock")
                 .as_slice(),
-            &[MemoryScope::Conversation(conversation_id)]
+            &[
+                MemoryScope::Conversation(conversation_id),
+                MemoryScope::Person(person_id),
+            ]
         );
         assert_eq!(
             open_loops
@@ -8969,11 +8977,11 @@ mod tests {
             &[OpenLoopOwner::Conversation(conversation_id)]
         );
         assert!(
-            !input
+            input
                 .memories
                 .iter()
-                .any(|memory| matches!(memory.scope(), MemoryScope::Person(_))),
-            "群聊回合不得带上私聊记忆"
+                .any(|memory| memory.scope() == MemoryScope::Person(person_id)),
+            "群聊回合要带上提问者本人的记忆（他刚通过的那通电话就在里面）"
         );
         assert!(
             !input
