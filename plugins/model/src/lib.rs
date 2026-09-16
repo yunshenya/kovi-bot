@@ -369,7 +369,7 @@ async fn queue_group_continuation(
     let group_id = event.group_id;
     let user_id = event.user_id;
     let text = event.borrow_text().unwrap_or_default().trim().to_owned();
-    let sender_label = yunxi::memory_writeback::sender_label(
+    let sender_names = yunxi::memory_writeback::SenderNames::from_raw(
         event.sender.card.as_deref(),
         event.sender.nickname.as_deref(),
     );
@@ -442,7 +442,7 @@ async fn queue_group_continuation(
             batch.text,
             batch.message_ids.last().copied(),
             batch.images,
-            sender_label,
+            sender_names,
             chrono::Utc::now(),
             guard.admission(),
             crate::model::utils::is_bot_admin(bot, user_id),

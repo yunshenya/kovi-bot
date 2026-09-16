@@ -199,15 +199,16 @@ impl GroupSenderIdentity {
 
     /// 记忆与提示词里怎么标这条消息的说话人。
     ///
-    /// **QQ 号在前、称呼只是显示**：群名片可以随时改、也可以被别人改成一样，
-    /// 只记称呼的话"某某说过什么"会张冠李戴，事后无从分辨（用户 2026-09-14
-    /// 明确要求：认人要用 QQ 号，不许用昵称查）。
+    /// **QQ 号在前，两张名字都写**：群名片可以随时改、可以被人改成群里另一个人的名字，
+    /// QQ 昵称也可能改，两者还可能撞车（用户 2026-09-14 要求认人用号；2026-09-16 补充
+    /// "两张名字都要给她，否则只留一张时她会把借名的人当成那个名字的主人"）。
     fn model_sender(&self, time: &str) -> String {
         format!(
-            "[{}] 群成员 QQ={} 称呼={}",
+            "[{}] 群成员 QQ={} 群名片={} QQ昵称={}",
             time,
             self.user_id,
-            json!(self.display_name())
+            json!(self.group_card.as_deref().unwrap_or("")),
+            json!(self.qq_nickname)
         )
     }
 
@@ -3466,11 +3467,11 @@ mod tests {
         };
         assert_eq!(identity.display_name(), "群内昵称");
         let sender = identity.model_sender("12:34:56");
-        // 称呼用于显示，**身份必须带 QQ 号**：两个人可以把群名片改成同一个，
-        // 只靠称呼认人会把记忆张冠李戴（用户 2026-09-14 的要求）。
-        assert!(sender.contains("群内昵称"));
-        assert!(sender.contains("QQ=123456789"));
-        assert!(!sender.contains("QQ用户名"));
+        // 两张名字都写，**身份必须带 QQ 号**：名片可以被改成别人（或被两个人改成一样），
+        // 只留一张会让记忆张冠李戴（用户 2026-09-14 要求认人用号；09-16 要求两张都给）。
+        assert!(sender.contains("QQ=123456789"), "{sender}");
+        assert!(sender.contains("群名片=\"群内昵称\""), "{sender}");
+        assert!(sender.contains("QQ昵称=\"QQ用户名\""), "{sender}");
         assert_eq!(identity.reply_target_label(), "群内昵称");
     }
 

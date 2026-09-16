@@ -1440,7 +1440,7 @@ impl CoreBridge {
         text: String,
         last_external_message_id: Option<i32>,
         vision_attachments: Vec<crate::vision::ImageAttachment>,
-        sender_label: String,
+        sender_names: super::memory_writeback::SenderNames,
         timestamp: DateTime<Utc>,
         incoming_admission: IncomingAdmission,
         sender_is_admin: bool,
@@ -1451,7 +1451,7 @@ impl CoreBridge {
             text,
             last_external_message_id,
             vision_attachments,
-            sender_label,
+            sender_names,
             timestamp,
         ) else {
             return EnqueueOutcome::SkippedInvalid;
@@ -2206,11 +2206,12 @@ struct InboundMessage {
     replies_to_agent_hint: bool,
     text: String,
     attachments: Vec<Attachment>,
-    /// 说话人的显示名（群名片优先，其次昵称；私聊是 QQ 昵称）。
+    /// 说话人的两张名字：群名片与 QQ 昵称。
     ///
-    /// 只给长期记忆的正文用：记忆里要写清"谁说的"，而 Core 事件本身不带显示名
-    /// （平台无关）。在 ingress 解析一次，避免投递侧再查一次身份。
-    sender_label: String,
+    /// **两张都给**：群名片经常被改（有人会把自己改成群里另一个人的名字），只留一张
+    /// 会让长期记忆把两个人混成同一个（用户 2026-09-16）。两者都不作身份——认人只比
+    /// 记忆行里的 QQ 号；需要单个显示名的地方用 `SenderNames::display()`。
+    sender_names: super::memory_writeback::SenderNames,
     /// Host-only locators used to materialize the current turn's images. They
     /// are bound to the Core MessageId in a bounded one-shot cache and never
     /// enter the platform-neutral event or persistent state.
@@ -2309,7 +2310,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
-            sender_label: super::memory_writeback::sender_label(
+            sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
                 event.sender.card.as_deref(),
                 event.sender.nickname.as_deref(),
             ),
@@ -2348,7 +2349,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
-            sender_label: super::memory_writeback::sender_label(
+            sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
                 None,
                 Some(&event.get_sender_nickname()),
             ),
@@ -2367,7 +2368,7 @@ impl InboundMessage {
         text: String,
         last_external_message_id: Option<i32>,
         vision_attachments: Vec<crate::vision::ImageAttachment>,
-        sender_label: String,
+        sender_names: super::memory_writeback::SenderNames,
         timestamp: DateTime<Utc>,
     ) -> Option<Self> {
         valid_qq_id(group_id).then_some(())?;
@@ -2403,7 +2404,7 @@ impl InboundMessage {
             text,
             attachments,
             vision_attachments,
-            sender_label,
+            sender_names,
             timestamp,
         })
     }
@@ -3878,7 +3879,7 @@ fn stash_pending_memory_line(
             yunxi_core::MemoryScope::Conversation(conversation_id),
             super::memory_writeback::group_inbound_line(
                 message.sender_user_id,
-                &message.sender_label,
+                &message.sender_names,
                 &message.text,
                 message.timestamp,
             ),
@@ -3887,7 +3888,7 @@ fn stash_pending_memory_line(
             yunxi_core::MemoryScope::Person(person_id),
             super::memory_writeback::private_inbound_line(
                 message.sender_user_id,
-                &message.sender_label,
+                &message.sender_names.nickname,
                 &message.text,
             ),
         ),
@@ -4035,7 +4036,7 @@ async fn resolve_and_submit_inner(
             } else {
                 "group_chat"
             },
-            message.sender_label.clone(),
+            message.sender_names.display(),
             is_private,
             message.visible_reply_allowed,
         );
@@ -5227,7 +5228,7 @@ mod tests {
             "你去看看德国现在几点了\n然后帮我计算一下时差".to_owned(),
             Some(893_183_052),
             Vec::new(),
-            "小猫".to_owned(),
+            crate::yunxi::memory_writeback::SenderNames::from_raw(Some("小猫"), None),
             Utc::now(),
         )
         .expect("continuation message");
@@ -5247,7 +5248,7 @@ mod tests {
                 "   ".to_owned(),
                 None,
                 Vec::new(),
-                "小猫".to_owned(),
+                crate::yunxi::memory_writeback::SenderNames::from_raw(Some("小猫"), None),
                 Utc::now(),
             )
             .is_none()
@@ -5264,7 +5265,10 @@ mod tests {
             text: "hello".to_string(),
             attachments: Vec::new(),
             vision_attachments: Vec::new(),
-            sender_label: "测试说话人".to_string(),
+            sender_names: crate::yunxi::memory_writeback::SenderNames::from_raw(
+                Some("测试说话人"),
+                None,
+            ),
             timestamp: Utc::now(),
             addressed_to_agent,
             directed_at_other_members: false,

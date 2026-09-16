@@ -11,7 +11,7 @@
 //! | 关系等级 | `yunxi_relations.trust` | 由 `relationship_level` 投影而来（`(level-1)/9`），门限取等价阈值 |
 //! | 最近私聊时间 / 互动次数 | **事实推导** | person 作用域记忆的最近时间与条数；不再单独维护一个会漂移的字段 |
 //! | 群活跃度 | `yunxi_world_scenes.activity_level`（0..1） | 语义从"曾经活跃过"改成"此刻活跃"，门限等价换算 |
-//! | 昵称 | 记忆行上的 `nickname_qq:` 标签 | 与 `memory_writeback` 的入站行同源，改昵称自然更新 |
+//! | 昵称 | 记忆正文里的 `"QQ昵称"`（私聊行）/ `群名片=`、`QQ昵称=`（群聊行） | 与 `memory_writeback` 同源，改名字自然更新 |
 //! | 群名 | 记忆行上的 `group_name:` 标签 | 同上 |
 //! | 群性格 / 常聊话题 | conversation 作用域的 `Profile` 记忆 | Profile 是给人（模型）读的散文，**不再被解析回结构化字段** |
 //! | 会话摘要 | person / conversation 作用域的 `Profile` 记忆（单一记录，按作用域幂等覆盖） | 同一条记录可读可写，读回来的就是写下去的那条 |
@@ -37,7 +37,22 @@ pub const PROFILE_TAG: &str = "profile";
 /// 会话摘要记忆的标签（同上）。
 pub const SUMMARY_TAG: &str = "summary";
 /// 记忆行上携带昵称的标签前缀。
+///
+/// **生产从来没有写过这个标签**（见 [`PeerContext::nickname`]）：名字实际写在记忆正文里
+/// （私聊行是 JSON 的 `"QQ昵称"`，群聊行是 `群名片=`/`QQ昵称=`）。留着这个常量是为了
+/// 兼容"万一有旧数据写过"的兜底读取，新代码不要往里写。
 pub const NICKNAME_TAG: &str = "nickname_qq:";
+
+/// 从一条私聊入站行里取出 QQ 昵称。
+///
+/// 新格式是 JSON（`{"发送者":{"QQ昵称":"…"}}`）。这里不猜、不用正则：解析不出来就当
+/// 没有——名字读错比读不到更糟（会被当成"她就是这个人"）。
+#[must_use]
+pub fn private_line_nickname(content: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    let nickname = value.get("发送者")?.get("QQ昵称")?.as_str()?.trim();
+    (!nickname.is_empty()).then(|| nickname.to_string())
+}
 
 /// 主动链路能寻址到的两类对象。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,13 +414,54 @@ impl PeerContext {
         .transpose()
     }
 
-    /// 昵称：从最近的记忆行标签里取（`memory_writeback` 的入站行带 `nickname_qq:`）。
+    /// 昵称：从**最近的私聊入站行**里解析（`memory_writeback` 的私聊行是 JSON，
+    /// 带 `"QQ昵称"`）。
+    ///
+    /// 为什么不再读 `nickname_qq:` 标签：**全仓从来没有人写过那个标签**（标签订单来自
+    /// 理解模型的 `memory_tags`，提示词里从没要求它吐这个前缀），于是这个方法恒返回
+    /// `None`，主动链路的画像一直显示"昵称：（未知）"，给私聊记忆行写的 `QQ昵称` 也一直
+    /// 是空串（仓库自己的全仓评审记过这条，`docs/code-review-2026-09-16-full-tree.md`）。
+    /// 名字本来就在记忆正文里，直接读它，不要指望一个没人写的标签。
     pub async fn nickname(&self, user_id: i64) -> Result<Option<String>> {
-        let tag_prefix = NICKNAME_TAG;
-        let rows = self
-            .tag_values(PeerTarget::User(user_id), tag_prefix)
-            .await?;
-        Ok(rows.into_iter().next())
+        for content in self
+            .recent_contents(PeerTarget::User(user_id), TAG_SCAN_LIMIT)
+            .await?
+        {
+            if let Some(name) = private_line_nickname(&content) {
+                return Ok(Some(name));
+            }
+        }
+        // 兜底：旧数据里若真有人写过标签，仍然认（生产实测 0 行，留着不吃亏）。
+        Ok(self
+            .tag_values(PeerTarget::User(user_id), NICKNAME_TAG)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// 某个作用域里最近的记忆正文（新的在前）。
+    ///
+    /// 与 [`Self::tag_values`] 同源同序，只是读 `content` 而不是 `tags`：名字写在正文里。
+    async fn recent_contents(&self, target: PeerTarget, limit: usize) -> Result<Vec<String>> {
+        let Some(scope) = self.scope_for(target).await? else {
+            return Ok(Vec::new());
+        };
+        let (scope_kind, scope_id) = scope_columns(scope);
+        let rows = sqlx_core::query::query(
+            "SELECT content FROM yunxi_memories
+             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT $3",
+        )
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        use sqlx_core::row::Row;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("content").map_err(Into::into))
+            .collect()
     }
 
     async fn tag_values(&self, target: PeerTarget, prefix: &str) -> Result<Vec<String>> {
@@ -728,5 +784,29 @@ mod tests {
         for (level, trust) in [(0_u8, -1.0_f32), (1, 0.0), (5, 4.0 / 9.0), (10, 1.0)] {
             assert_eq!(level_from_trust(trust), level, "trust={trust}");
         }
+    }
+
+    /// 私聊行的昵称解析：新格式（JSON）能取到；拿不到或为空就当没有。
+    ///
+    /// 这是主动链路画像"昵称"的唯一来源——它此前读一个全仓没人写过的标签，于是恒为
+    /// `None`，画像一直是"（未知）"。
+    #[test]
+    fn private_line_nickname_reads_the_json_line_only() {
+        let line = crate::yunxi::memory_writeback::private_inbound_line(123, "云深不知处", "在吗");
+        assert_eq!(
+            super::private_line_nickname(&line).as_deref(),
+            Some("云深不知处")
+        );
+
+        // 空昵称（线上那条断链曾写出空串）不算名字。
+        let empty = crate::yunxi::memory_writeback::private_inbound_line(123, "", "在吗");
+        assert_eq!(super::private_line_nickname(&empty), None);
+
+        // 不是 JSON、或形状不对：不猜。
+        assert_eq!(
+            super::private_line_nickname("[18:54:00] 群成员 QQ=1 称呼=\"甲\": 在吗"),
+            None
+        );
+        assert_eq!(super::private_line_nickname("随便一句"), None);
     }
 }

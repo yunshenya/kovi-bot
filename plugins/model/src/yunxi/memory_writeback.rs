@@ -297,22 +297,26 @@ pub(crate) fn writeback() -> Option<Arc<MemoryWriteback>> {
 }
 
 /// 群聊入站行，与 V1 的 `group_chat` 语料同形：
-/// `[HH:MM:SS] 群成员 QQ=<号码> 称呼="<称呼>": <正文>`（时间按本机时区渲染）。
+/// `[HH:MM:SS] 群成员 QQ=<号码> 群名片="<名片>" QQ昵称="<昵称>": <正文>`（时间按本机时区渲染）。
 ///
-/// **身份以 QQ 号为准，称呼只是显示**：群名片/昵称可以随时改，也可以两个人改成
-/// 一模一样——只记称呼的话，长期记忆里"某某说过什么"会张冠李戴，而且事后无法
-/// 分辨。号是稳定的，所以两样都写，读的人（模型）也能对得上。
+/// **身份以 QQ 号为准，两张名字都只是显示**：群名片经常被改（有人会把自己改成群里
+/// 另一个人的名字），QQ 昵称也可能改，两者还可能撞车。只记一张名字的话，长期记忆里
+/// "某某说过什么"会张冠李戴，而且事后无法分辨。号是稳定的，所以三样都写。
+///
+/// 未设置的那张写空串（`群名片=""`）：**"没设"本身是信息**，用"未设置昵称"之类的
+/// 哨兵塞进名字字段会被当成名字读。
 pub(crate) fn group_inbound_line(
     user_id: i64,
-    sender_label: &str,
+    names: &SenderNames,
     text: &str,
     at: DateTime<Utc>,
 ) -> String {
     format!(
-        "[{}] 群成员 QQ={} 称呼={}: {}",
+        "[{}] 群成员 QQ={} 群名片={} QQ昵称={}: {}",
         at.with_timezone(&Local).format("%H:%M:%S"),
         user_id,
-        serde_json::Value::String(sender_label.trim().to_string()),
+        serde_json::Value::String(names.card.clone()),
+        serde_json::Value::String(names.nickname.clone()),
         bounded_text(text)
     )
 }
@@ -344,22 +348,47 @@ pub(crate) fn bounded_text(value: &str) -> String {
     value.trim().chars().take(MAX_TEXT_CHARS).collect()
 }
 
-/// 说话人的显示名：**群名片优先，空值退回昵称**，两者都没有才兜底。
+/// 说话人的两张名字：**群名片**与 **QQ 昵称**。
 ///
-/// 注意"空字符串"不是"没有"：QQ 上报的名片常常是 `Some("")`（没设群名片），
-/// 直接 `card.or(nickname)` 会挑中那个空串，最后记成"未设置昵称"——线上第一轮
-/// 写入就踩了这个坑。V1 的 `GroupSenderIdentity` 是先各自归一化再挑的。
-pub(crate) fn sender_label(card: Option<&str>, nickname: Option<&str>) -> String {
-    let picked = [card, nickname]
-        .into_iter()
-        .flatten()
-        .find(|value| !value.trim().is_empty());
-    normalized_sender_label(picked)
+/// 为什么要两张都给：群名片经常被改——有人会因为喜欢群里的张三而把自己也改成
+/// "张三"。只把"名片优先的那一张"记进长期记忆，下一次她就只看到一个"张三"，
+/// 分不出这是谁（用户 2026-09-16 指出）。两张都写、再加上行里的 QQ 号，才既能
+/// 称呼对方、又能认出是谁。
+///
+/// 两张都**不作身份**：认人只比号（见 `CORE_MEMORY_IDENTITY_INSTRUCTION`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SenderNames {
+    /// 群名片（私聊为空）。空串表示"没设"，不是"名字叫空"。
+    pub(crate) card: String,
+    /// QQ 昵称。
+    pub(crate) nickname: String,
 }
 
-/// 收口说话人显示名：压掉多余空白、最多 80 字、空值兜底成"未设置昵称"。
-/// 名字进了记忆正文，所以要显式收口。
-pub(crate) fn normalized_sender_label(value: Option<&str>) -> String {
+impl SenderNames {
+    /// 从原始字段收集：各自收口（压空白、截 80 字），空的就空着。
+    #[must_use]
+    pub(crate) fn from_raw(card: Option<&str>, nickname: Option<&str>) -> Self {
+        Self {
+            card: normalized_name(card).unwrap_or_default(),
+            nickname: normalized_name(nickname).unwrap_or_default(),
+        }
+    }
+
+    /// 一个用于**显示**的名字：群名片优先，空则 QQ 昵称，两者都空才兜底。
+    ///
+    /// 只给"确实需要单个名字"的地方用（限流记账、回复对象标签）。**记忆行不要用它**
+    /// ——那正是"只留一张名字"的旧错。
+    #[must_use]
+    pub(crate) fn display(&self) -> String {
+        [self.card.as_str(), self.nickname.as_str()]
+            .into_iter()
+            .find(|value| !value.trim().is_empty())
+            .map_or_else(|| "未设置昵称".to_string(), str::to_string)
+    }
+}
+
+/// 收口一张名字：压掉多余空白、最多 80 字；空/纯空白返回 `None`。
+fn normalized_name(value: Option<&str>) -> Option<String> {
     let normalized = value
         .unwrap_or_default()
         .split_whitespace()
@@ -368,11 +397,16 @@ pub(crate) fn normalized_sender_label(value: Option<&str>) -> String {
         .chars()
         .take(80)
         .collect::<String>();
-    if normalized.is_empty() {
-        "未设置昵称".to_string()
-    } else {
-        normalized
-    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// 说话人的显示名：**群名片优先，空值退回昵称**，两者都没有才兜底。
+///
+/// 注意"空字符串"不是"没有"：QQ 上报的名片常常是 `Some("")`（没设群名片），
+/// 直接 `card.or(nickname)` 会挑中那个空串，最后记成"未设置昵称"——线上第一轮
+/// 写入就踩了这个坑。
+pub(crate) fn sender_label(card: Option<&str>, nickname: Option<&str>) -> String {
+    SenderNames::from_raw(card, nickname).display()
 }
 
 async fn write_memory(
@@ -586,17 +620,34 @@ mod tests {
     }
 
     #[test]
-    fn group_lines_match_the_legacy_corpus_shape() {
-        let line = group_inbound_line(
-            2_503_880_869,
-            "月月（叉腰！）",
-            " 竟然知道村八分嘛 ",
-            at(18, 54),
-        );
+    fn group_lines_carry_both_names_and_the_stable_qq_id() {
+        let names = SenderNames::from_raw(Some("月月（叉腰！）"), Some("不忻"));
+        let line = group_inbound_line(2_503_880_869, &names, " 竟然知道村八分嘛 ", at(18, 54));
         assert_eq!(
             line,
-            "[18:54:00] 群成员 QQ=2503880869 称呼=\"月月（叉腰！）\": 竟然知道村八分嘛"
+            "[18:54:00] 群成员 QQ=2503880869 群名片=\"月月（叉腰！）\" QQ昵称=\"不忻\": 竟然知道村八分嘛"
         );
+    }
+
+    /// 用户 2026-09-16 的场景：他把群名片改成群里另一个人的名字（张三），
+    /// 好让长期记忆里"某某说过什么"还能分清是谁。
+    ///
+    /// 判据是**两张名字与号同时在场**：只留一张（旧写法是"名片优先"的那一张）时，
+    /// 下一次她只会看到一个"张三"，分不出说话的到底是号 111 还是那个真的张三。
+    #[test]
+    fn a_borrowed_group_card_cannot_hide_who_spoke() {
+        let names = SenderNames::from_raw(Some("张三"), Some("张三"));
+        let line = group_inbound_line(111, &names, "在吗", at(9, 0));
+        assert!(line.contains("QQ=111"), "{line}");
+        assert!(line.contains("群名片=\"张三\""), "{line}");
+        assert!(line.contains("QQ昵称=\"张三\""), "{line}");
+
+        // 没设名片时留空串，而不是把昵称顶替进名片字段——顶替会让两栏看起来一样，
+        // 事后就分不出"他当时到底设没设名片"。
+        let no_card = SenderNames::from_raw(Some(""), Some("不忻"));
+        let line = group_inbound_line(222, &no_card, "在吗", at(9, 0));
+        assert!(line.contains("群名片=\"\""), "{line}");
+        assert!(line.contains("QQ昵称=\"不忻\""), "{line}");
     }
 
     #[test]
@@ -615,8 +666,10 @@ mod tests {
         assert!(reply_line("   ").is_empty());
     }
 
-    /// 线上第一轮写入踩过的坑：名片是空串（没设群名片）时必须退回昵称，
-    /// 否则记忆里会记成"未设置昵称"，而那正是 V1 语料分辨说话人的字段。
+    /// 名片是空串（没设群名片）时，**显示名**要退回昵称。
+    ///
+    /// 这条只管"需要一个名字"的地方（限流记账、回复对象标签）。记忆行不用它——
+    /// 那里两张名字各写各的，空名片就写空串。
     #[test]
     fn empty_group_card_falls_back_to_nickname() {
         assert_eq!(sender_label(Some(""), Some("不忻")), "不忻");
@@ -631,7 +684,8 @@ mod tests {
     #[test]
     fn over_long_text_is_truncated_before_rendering() {
         let long = "芸".repeat(MAX_TEXT_CHARS + 500);
-        let group = group_inbound_line(1_234_567, "某人", &long, at(9, 0));
+        let names = SenderNames::from_raw(Some("某人"), Some("某人"));
+        let group = group_inbound_line(1_234_567, &names, &long, at(9, 0));
         assert_eq!(group.matches('芸').count(), MAX_TEXT_CHARS);
 
         let private = private_inbound_line(1_234_567, "某人", &long);
@@ -643,8 +697,9 @@ mod tests {
 
         // 最坏情况（正文全是需要转义的引号与换行）也要留在记忆的字节限额内。
         let hostile = "\"\\\n".repeat(MAX_TEXT_CHARS);
+        let hostile_names = SenderNames::from_raw(Some("某人"), Some("某人"));
         for line in [
-            group_inbound_line(1_234_567, "某人", &hostile, at(9, 0)),
+            group_inbound_line(1_234_567, &hostile_names, &hostile, at(9, 0)),
             private_inbound_line(1_234_567, "某人", &hostile),
             reply_line(&hostile),
         ] {
