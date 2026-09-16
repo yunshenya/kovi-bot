@@ -13326,6 +13326,86 @@ mod tests {
         });
     }
 
+    /// 容量压力下**批注册整批拒绝，且已有能力一个不动**（台账 §17，code review P4）。
+    ///
+    /// 为什么单独钉它：单张注册在满时会**淘汰最旧**，批注册则**故意不淘汰**——那几张票
+    /// 可能正被在飞的动作用着，挤掉它们等于让一个已经物化的动作认领不到自己的票。于是这条
+    /// 路径的失败方式是"整批被拒 ⇒ 这一轮她不动手"（上层把它落成沉默），而不是"悄悄挤掉
+    /// 别人"。租期把"放弃即通知"换成"占用最多 5 分钟"之后，**这条路比以前更容易被走到**，
+    /// 所以它必须被钉住：既要拒绝，又不许有副作用。
+    #[test]
+    fn batch_registration_under_capacity_pressure_rejects_without_evicting() {
+        fn registration<'a>(
+            key: &'a str,
+            scope: ActionScope,
+            ticket: ReplyTicket,
+        ) -> HostToolTurnRegistration<'a> {
+            HostToolTurnRegistration {
+                idempotency_key: key,
+                scope,
+                tool_name: "time.now",
+                input: "{}",
+                ticket,
+                policy: HostToolTurnRegistrationPolicy {
+                    source_message_id: None,
+                    allowance: tool_access::ToolAllowance::Full,
+                },
+            }
+        }
+
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let registry = HostToolTurnRegistry::new(2, HOST_TOOL_TURN_LEASE);
+            let scope = ActionScope::Conversation(ConversationId::new());
+            let reply_scope = ReplyScope::Private(9_374_101);
+
+            let first = interrupt(reply_scope).await;
+            let second = interrupt(reply_scope).await;
+            assert!(registry.register("a", scope, "time.now", "{}", first).await);
+            assert!(
+                registry
+                    .register("b", scope, "time.now", "{}", second)
+                    .await
+            );
+
+            // 容量已满：一个新 key 的批注册必须被整批拒绝。
+            let third = interrupt(reply_scope).await;
+            assert!(
+                !registry
+                    .register_batch_with_policy(&[registration("c", scope, third)])
+                    .await,
+                "容量不足时批注册必须整批拒绝，而不是挤掉已有能力"
+            );
+            assert_eq!(
+                registry.claim("c", scope, "time.now", "{}").await,
+                None,
+                "被拒的那批不该留下任何能力"
+            );
+            // 被拒之后，原来那两张**都还在**——这才是"不淘汰"的意思。
+            assert_eq!(
+                registry.claim("a", scope, "time.now", "{}").await,
+                Some(first),
+                "容量压力不能挤掉已有能力"
+            );
+            assert_eq!(
+                registry.claim("b", scope, "time.now", "{}").await,
+                Some(second)
+            );
+
+            // 纯重放的批不占新容量，所以容量满了也照样成功（§17.3 那条边）。
+            assert!(
+                registry
+                    .register_batch_with_policy(&[
+                        registration("a", scope, first),
+                        registration("b", scope, second),
+                    ])
+                    .await,
+                "同一批票的重放不占新容量，容量满也该成功"
+            );
+            crate::model::finish(third).await;
+        });
+    }
+
     #[test]
     fn updating_a_fallback_route_does_not_evict_an_unrelated_entry() {
         let first_id = ConversationId::new();

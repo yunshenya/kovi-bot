@@ -21,6 +21,11 @@
 -- 迁移时已存在的行线上与备份只差词汇替换，其余差异都是迁移后真实流量新增的）。
 -- 因此回滚**不依赖备份表**，见文件末尾的反向替换路径。
 --
+-- **替换写法保持原样**（形状锚定的文本替换）——它就是 2026-09-16 在生产上实际跑过的那份，
+-- 把一份已经执行完的迁移改写成另一种没在同样的数据上验证过的形式，风险大于收益。
+-- 事后加强的是**断言**（见第 4 步的两层）：路径层断言让"改的确实是那个字段"这件事可查。
+-- 下次写迁移时按台账 §11.2 办：能按路径锚定就按路径锚定。
+--
 -- 用法：psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f migrate-step5-decision-vocabulary.sql
 
 BEGIN;
@@ -66,10 +71,19 @@ SET record = replace(
 WHERE record::text ~ '"selected_action": "(send_message|reach_out|use_tool)"';
 
 -- 4) 断言：两处都不该再有任何旧值（事务内失败即整体回滚）
+--
+-- 分**两层**，缺一层就查不出对应的问题：
+--   (a) 全局层：整个文档里不再出现旧值——挡住"漏掉了某个位置"；
+--   (b) 路径层：**目标路径**上不再出现旧值——这一层才让本脚本的"按形状文本替换"可审计。
+--       文本替换只锚定 `"selected_action": "旧值"` 这个**形状**，不认路径；所以它可能
+--       改写文档里**别的**同名键（本仓审计时在夹具上复现过：`active_plan.selected_action`
+--       会被一起改掉）。只有 (b) 能证明"我改的确实是那一个字段"，而 (a) 对过度改写是瞎的。
 DO $$
 DECLARE
     remaining_snapshots INTEGER;
     remaining_records INTEGER;
+    path_snapshots INTEGER;
+    path_records INTEGER;
 BEGIN
     SELECT count(*) INTO remaining_snapshots
     FROM yunxi_executive_snapshots
@@ -80,6 +94,22 @@ BEGIN
     IF remaining_snapshots <> 0 OR remaining_records <> 0 THEN
         RAISE EXCEPTION 'step5 归一化不完整: snapshots=% records=%',
             remaining_snapshots, remaining_records;
+    END IF;
+
+    -- 路径层：只认真正属于 `DecisionRecordSnapshot` 的那个键。
+    SELECT count(*) INTO path_snapshots
+    FROM yunxi_executive_snapshots
+    WHERE jsonb_path_exists(snapshot,
+        'strict $.recent_decisions[*].selected_action
+           ? (@ == "send_message" || @ == "reach_out" || @ == "use_tool")'::jsonpath);
+    SELECT count(*) INTO path_records
+    FROM yunxi_decision_records
+    WHERE jsonb_path_exists(record,
+        'strict $.selected_action
+           ? (@ == "send_message" || @ == "reach_out" || @ == "use_tool")'::jsonpath);
+    IF path_snapshots <> 0 OR path_records <> 0 THEN
+        RAISE EXCEPTION 'step5 目标路径上仍有旧值: snapshots=% records=%',
+            path_snapshots, path_records;
     END IF;
 END
 $$;

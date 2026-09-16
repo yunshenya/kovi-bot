@@ -463,6 +463,12 @@ impl SpeakAction {
             // 主动接触必须说明动机：宿主拿它记日志，也拿它判"该不该打电话"。
             return Err(ActionValidationError::ProactiveContactNeedsAMotive);
         }
+        // 打电话必须有**被叫**。会话不是可拨号对象：群里"给这个群打电话"没有意义，
+        // 而宿主拿到 `Conversation` 也无从得出被叫号——它只能去猜（比如私下解析出
+        // 私聊对端），那就把"打给谁"变成了宿主的猜测。宁可在这里挡住。
+        if self.medium == SpeakMedium::Call && !matches!(self.target, SpeakTarget::Person(_)) {
+            return Err(ActionValidationError::CallRequiresAPersonTarget);
+        }
         if self.reply_to.is_some() && !self.is_turn_output {
             return Err(ActionValidationError::ReplyRequiresTurnOutput);
         }
@@ -888,6 +894,8 @@ pub enum ActionValidationError {
     /// 主动接触必须说明动机：宿主拿它记日志，也拿它判"该不该打电话"。
     #[error("a proactive contact must state a motive")]
     ProactiveContactNeedsAMotive,
+    #[error("a call needs a person to ring, not a conversation")]
+    CallRequiresAPersonTarget,
     #[error("only the turn's own output may reply to a message")]
     ReplyRequiresTurnOutput,
     #[error("action idempotency key must not be empty")]
@@ -1145,6 +1153,173 @@ mod tests {
     ///
     /// 这条漏了的话，Core 决定"打电话"、宿主收到的是一个普通消息动作，
     /// 于是"她想打给你"变成"她给你发了句话"，而且没有任何地方报错。
+    /// 表达这条轴**逐组合**钉住（台账 §10 第 12 条 / code review P5）。
+    ///
+    /// 动作轴有 `action_classes_and_authorization_slots_are_decided_per_variant` 那样的
+    /// 逐变体表；目标是**两个变体 × 两种媒介 × 是否本轮产出 × 有没有动机**的组合空间，
+    /// 光有无兜底 match 挡不住"某组合没定义"。所以这里把每一种组合的**判据**写下来。
+    ///
+    /// 它已经抓住过一个真的欠约束：`Conversation + Call` 原本是合法的，但会话不是可拨号
+    /// 对象——宿主拿不到被叫号，只能去猜。规则补成"打电话必须有 `Person` 目标"。
+    #[test]
+    fn every_speak_target_and_medium_combination_is_decided() {
+        use ActionValidationError as E;
+
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        let text = || MessageContent::text("喂，是我");
+
+        /// (目标, 媒介, 是否本轮产出, 动机, 期望的拒绝理由)
+        type Case = (
+            SpeakTarget,
+            SpeakMedium,
+            bool,
+            Option<ProactiveMotive>,
+            Option<E>,
+        );
+
+        let cases: Vec<Case> = vec![
+            // —— 本轮产出：只能是"给本会话发消息"，别的形态都不叫回复 ——
+            (
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Message,
+                true,
+                None,
+                None,
+            ),
+            (
+                SpeakTarget::Person(person),
+                SpeakMedium::Message,
+                true,
+                None,
+                Some(E::TurnOutputMustBeAMessageToAConversation),
+            ),
+            (
+                SpeakTarget::Person(person),
+                SpeakMedium::Call,
+                true,
+                None,
+                Some(E::TurnOutputMustBeAMessageToAConversation),
+            ),
+            (
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Call,
+                true,
+                None,
+                Some(E::TurnOutputMustBeAMessageToAConversation),
+            ),
+            // —— 主动接触：必须有动机 ——
+            (
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Message,
+                false,
+                None,
+                Some(E::ProactiveContactNeedsAMotive),
+            ),
+            (
+                SpeakTarget::Person(person),
+                SpeakMedium::Call,
+                false,
+                None,
+                Some(E::ProactiveContactNeedsAMotive),
+            ),
+            // —— 有动机的主动接触：消息可以发给会话或人；电话只能打给人 ——
+            (
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Message,
+                false,
+                Some(ProactiveMotive::CheckIn),
+                None,
+            ),
+            (
+                SpeakTarget::Person(person),
+                SpeakMedium::Message,
+                false,
+                Some(ProactiveMotive::CheckIn),
+                None,
+            ),
+            (
+                SpeakTarget::Person(person),
+                SpeakMedium::Call,
+                false,
+                Some(ProactiveMotive::CheckIn),
+                None,
+            ),
+            (
+                SpeakTarget::Conversation(conversation),
+                SpeakMedium::Call,
+                false,
+                Some(ProactiveMotive::CheckIn),
+                Some(E::CallRequiresAPersonTarget),
+            ),
+        ];
+
+        for (target, medium, is_turn_output, motive, expected) in cases {
+            let result = SpeakAction::with_metadata(
+                target,
+                medium,
+                text(),
+                is_turn_output,
+                None,
+                motive,
+                ActionMetadata::new().expect("metadata"),
+            );
+            let label = format!(
+                "{target:?} + {medium:?} + turn_output={is_turn_output} + motive={motive:?}"
+            );
+            match expected {
+                None => assert!(result.is_ok(), "{label} 应该合法：{result:?}"),
+                Some(expected) => assert_eq!(
+                    result
+                        .expect_err(&format!("{label} 应该被拒绝"))
+                        .to_string(),
+                    expected.to_string(),
+                    "{label} 的拒绝理由"
+                ),
+            }
+        }
+
+        // 电话只承载说话这条，在**动作**与**意图**两条路上都要挡（§1.2：反序列化路径
+        // 不能比意图路径宽松）。
+        let unspeakable = || MessageContent::sticker("cat", "猫猫歪头");
+        assert_eq!(
+            SpeakAction::with_metadata(
+                SpeakTarget::Person(person),
+                SpeakMedium::Call,
+                unspeakable(),
+                false,
+                None,
+                Some(ProactiveMotive::CheckIn),
+                ActionMetadata::new().expect("metadata"),
+            )
+            .expect_err("电话承载不了表情")
+            .to_string(),
+            E::Proactive(crate::ProactiveValidationError::CallRequiresSpeech).to_string(),
+        );
+        // 反序列化路径不能比构造函数宽松（§1.2）：把合法的 `Person + Call` 的目标换成
+        // 会话，这种组合必须**读不回来**。
+        let call_to_person = ProposedAction::speak(
+            SpeakTarget::Person(person),
+            SpeakMedium::Call,
+            MessageContent::text("喂，是我"),
+            false,
+            Some(ProactiveMotive::CheckIn),
+        )
+        .expect("valid call");
+        let mut payload = serde_json::to_value(&call_to_person).expect("serialize");
+        assert!(
+            payload["payload"].get("target").is_some(),
+            "载荷形状和判据假设不符，先看真实结构：{payload}"
+        );
+        let before = payload.clone();
+        payload["payload"]["target"] = serde_json::json!({ "conversation": conversation });
+        assert_ne!(payload, before, "目标替换没生效，判据失效");
+        assert!(
+            serde_json::from_value::<ProposedAction>(payload).is_err(),
+            "会话 + 电话这种组合必须读不回来"
+        );
+    }
+
     #[test]
     fn the_speak_target_and_medium_survive_a_round_trip() {
         let person = PersonId::new();
