@@ -865,10 +865,25 @@ impl PostgresExecutiveStore {
         if stored_version.is_some_and(|stored| stored > version) {
             return Err(ExecutivePersistenceError::Conflict);
         }
+        // 同版本时库里那一份可能只是**旧编码**：把它读回原始 JSONB 交给
+        // `stored_reencodes_to` 判。行锁已经拿在手里，这一读看不到别的写者。
+        let reencoded_restore = if stored_version == Some(version) {
+            let stored = query_scalar::<Postgres, Value>(
+                "SELECT snapshot FROM yunxi_executive_snapshots WHERE scope_key = $1",
+            )
+            .bind(&parts.key)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(ExecutivePersistenceError::storage)?;
+            stored_reencodes_to(&stored, &snapshot_value)
+        } else {
+            false
+        };
         // `WHERE` 是必要的：上面那句只挡"我比你旧"，同版本并发写仍然会被无条件覆盖
         // ——两个写者拿着同一个版本、内容却不同时，后到者会把前者的 plan/expectation
-        // 投影悄悄抹掉。这里只允许"版本更高"或"内容完全相同（幂等重存）"两种更新，
-        // 其余情况 `rows_affected == 0`，由下面报冲突。
+        // 投影悄悄抹掉。这里只允许三种更新："版本更高"、"字节完全相同（幂等重存）"，
+        // 或 `$6`（同版本、同状态、只是换了编码——判据在 Rust 侧，见
+        // `stored_reencodes_to`）；其余情况 `rows_affected == 0`，由下面报冲突。
         let written = query(
             r#"
             INSERT INTO yunxi_executive_snapshots
@@ -882,6 +897,7 @@ impl PostgresExecutiveStore {
                 updated_at = NOW()
             WHERE yunxi_executive_snapshots.version < EXCLUDED.version
                OR yunxi_executive_snapshots.snapshot = EXCLUDED.snapshot
+               OR $6
             "#,
         )
         .bind(&parts.key)
@@ -889,6 +905,7 @@ impl PostgresExecutiveStore {
         .bind(parts.id)
         .bind(version)
         .bind(snapshot_value)
+        .bind(reencoded_restore)
         .execute(&mut *transaction)
         .await
         .map_err(ExecutivePersistenceError::storage)?
@@ -1125,8 +1142,23 @@ impl ExecutiveStore for PostgresExecutiveStore {
                     return Err(ExecutivePersistenceError::Conflict);
                 }
             }
-            // 与 `save_scope_snapshot` 同一道防线：上面那句只挡"我比你旧"，同版本并发
-            // 写仍会被无条件覆盖。只允许"版本更高"或"内容完全相同（幂等重存）"。
+            // 同版本时库里那一份可能只是**旧编码**（见 `stored_reencodes_to`）。行锁已经
+            // 拿在手里，这一读看不到别的写者。
+            let reencoded_restore = if stored_version == Some(version) {
+                let stored = query_scalar::<Postgres, Value>(
+                    "SELECT snapshot FROM yunxi_executive_snapshots WHERE scope_key = $1",
+                )
+                .bind(&parts.key)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(ExecutivePersistenceError::storage)?;
+                stored_reencodes_to(&stored, &value)
+            } else {
+                false
+            };
+            // 与 `save_runtime_snapshot_for_scope` 同一道防线：上面那句只挡"我比你旧"，
+            // 同版本并发写仍会被无条件覆盖。只允许三种更新："版本更高"、"字节完全相同
+            // （幂等重存）"，或 `$6`（同版本、同状态、只是换了编码）。
             let written = query(
                 r#"
                 INSERT INTO yunxi_executive_snapshots
@@ -1140,6 +1172,7 @@ impl ExecutiveStore for PostgresExecutiveStore {
                     updated_at = NOW()
                 WHERE yunxi_executive_snapshots.version < EXCLUDED.version
                    OR yunxi_executive_snapshots.snapshot = EXCLUDED.snapshot
+                   OR $6
                 "#,
             )
             .bind(&parts.key)
@@ -1147,6 +1180,7 @@ impl ExecutiveStore for PostgresExecutiveStore {
             .bind(parts.id)
             .bind(version)
             .bind(value)
+            .bind(reencoded_restore)
             .execute(&mut *transaction)
             .await
             .map_err(ExecutivePersistenceError::storage)?
@@ -2162,6 +2196,26 @@ fn enum_text<T: Serialize>(value: &T) -> Result<String, ExecutivePersistenceErro
         .ok_or_else(|| invalid("Executive enum did not serialize as text"))
 }
 
+/// 同版本幂等重存的**语义**判据（台账 §13.3 那条"锋利的边"）。
+///
+/// 原来的判据是字节相等：`snapshot = EXCLUDED.snapshot`。它挡住的是"两个写者对同一个
+/// 版本给出**不同状态**"，但顺带也挡住了"同一份状态换了个编码"——旧二进制按旧拼写写下
+/// 的行，新二进制读出来、再按新拼写写回去，字节不同、状态相同，于是被永久判成冲突
+/// （2026-09-16 线上每秒一次的 `Executive persistence failed`，一直持续到下一次真实
+/// 回合把版本推进；当时只能靠人工跑一次落盘归一化把边按下去）。
+///
+/// 正确的判据是**读出来再写回去，是不是同一串字节**：把库里那一份用当前编码器解码、
+/// 重新编码，如果结果等于这次要写的值，那这就是同一次幂等重存，只是顺带把库里的旧编码
+/// 归一化成了当前编码——边自己愈合，不再需要人工迁移。
+///
+/// 这**没有放松防丢更新**：两个写者状态确实不同时，读回来重新编码仍然不同，照样冲突
+/// （`postgres_same_version_snapshots_with_different_content_conflict` 钉着这一侧）。
+fn stored_reencodes_to(stored: &Value, incoming: &Value) -> bool {
+    decode_value::<ExecutiveSnapshot>(stored.clone(), MAX_SNAPSHOT_BYTES, "snapshot")
+        .and_then(|snapshot| encode_value(&snapshot, MAX_SNAPSHOT_BYTES, "snapshot"))
+        .is_ok_and(|reencoded| reencoded == *incoming)
+}
+
 fn encode_value<T: Serialize>(
     value: &T,
     maximum_bytes: usize,
@@ -2288,10 +2342,10 @@ mod tests {
     use uuid::Uuid;
     use yunxi_core::executive::ExpectedEventPattern;
     use yunxi_core::{
-        ActionId, ConversationId, DecisionDisposition, DecisionRecord, DecisionRecordPersistence,
-        EventId, ExecutivePersistenceError, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore,
-        Expectation, ExpectationStore, GoalId, PersonId, PlanId, PlanState, PlanStatus, PlanStep,
-        PlanStepKind, PlanStore,
+        ActionId, ConversationId, DecisionActionKind, DecisionDisposition, DecisionRecord,
+        DecisionRecordPersistence, EventId, ExecutivePersistenceError, ExecutiveScope,
+        ExecutiveSnapshot, ExecutiveStore, Expectation, ExpectationStore, GoalId, PersonId, PlanId,
+        PlanState, PlanStatus, PlanStep, PlanStepKind, PlanStore,
     };
 
     struct TestDatabase {
@@ -2469,6 +2523,103 @@ mod tests {
             ExecutiveStore::save(&store, &scope, &newer)
                 .await
                 .expect("更高版本应当能写入");
+        });
+    }
+
+    /// 落了盘的词汇换了编码之后，旧二进制写下的那一行**仍然能在同版本重存**。
+    ///
+    /// 这是 2026-09-16 线上那条边的回归测试。第五步把 `DecisionActionKind` 的产出取值从
+    /// `send_message` 换成 `speak`，而快照的同版本幂等重存当时按**字节**比较：旧行读出来、
+    /// 按新拼写写回去，字节不同、状态相同，于是被永久判成冲突，症状是每秒一次
+    /// `Executive persistence failed`，一直持续到下一次真实回合把版本推进——当时只能人工
+    /// 跑一次落盘归一化把边按下去。现在判据是语义的（`stored_reencodes_to`），这条边会
+    /// 自己愈合；而"防丢更新"那一侧由兄弟测试 `..._with_different_content_conflict` 钉着。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_old_encoding_at_the_same_version_is_an_idempotent_restore() {
+        database_test_support::block_on(async {
+            let database = TestDatabase::connect().await;
+            let store = PostgresExecutiveStore::new(database.pool.clone());
+            store
+                .initialize_schema()
+                .await
+                .expect("Executive migration should succeed");
+
+            let scope = ExecutiveScope::Global;
+            let mut recorded = snapshot(4);
+            let mut decision =
+                DecisionRecord::new(EventId::new(), DecisionDisposition::Reply, Utc::now());
+            decision.selected_action = Some(DecisionActionKind::Speak);
+            recorded.recent_decisions.push(decision);
+            ExecutiveStore::save(&store, &scope, &recorded)
+                .await
+                .expect("首次保存应成功");
+
+            // 把库里那一行改写成**旧编码**：绕过 store 的编码器直接写原始 JSONB，正如第五步
+            // 之前的二进制写下的样子。改写的是测试夹具，所以只按完整形状替换并钉住出现次数。
+            let current = serde_json::to_string(&recorded).expect("encode snapshot");
+            let current_shape = r#""selected_action":"speak""#;
+            assert_eq!(
+                current.matches(current_shape).count(),
+                1,
+                "夹具里应当只有一处待改写"
+            );
+            let legacy = current.replace(current_shape, r#""selected_action":"send_message""#);
+            let rewritten = query("UPDATE yunxi_executive_snapshots SET snapshot = $1::jsonb")
+                .bind(&legacy)
+                .execute(&database.pool)
+                .await
+                .expect("should rewrite the stored row into the legacy encoding");
+            assert_eq!(rewritten.rows_affected(), 1, "隔离 schema 里应当只有这一行");
+
+            // 读：旧取值靠 serde 别名读回来，逻辑状态完好。
+            let loaded = ExecutiveStore::load(&store, &scope)
+                .await
+                .expect("读取应成功")
+                .expect("应存在快照");
+            assert_eq!(loaded.version, 4);
+            assert_eq!(loaded.recent_decisions.len(), 1);
+            assert_eq!(
+                loaded.recent_decisions[0].selected_action,
+                Some(DecisionActionKind::Speak),
+                "旧拼写应当读回收口后的变体"
+            );
+
+            // 同版本重存：这次进来的是**新编码**。字节不同、状态相同——必须幂等成功，
+            // 而不是像线上那样每秒报一次冲突。
+            ExecutiveStore::save(&store, &scope, &loaded)
+                .await
+                .expect("同版本、同状态的重新编码必须幂等成功");
+
+            // 而且这次重存顺手把库里那份归一化了：边自己愈合，不必再跑一次人工迁移。
+            // （比的是 JSON 值而不是 `::text`：jsonb 的文本形态会在冒号后加空格。）
+            let stored: serde_json::Value =
+                query_scalar("SELECT snapshot FROM yunxi_executive_snapshots")
+                    .fetch_one(&database.pool)
+                    .await
+                    .expect("should read the stored snapshot");
+            assert_eq!(
+                stored,
+                serde_json::to_value(&recorded).expect("encode snapshot"),
+                "重存应当把库里那份归一化成当前编码"
+            );
+            assert!(
+                !stored.to_string().contains("send_message"),
+                "归一化之后不该再留旧拼写"
+            );
+
+            // 防丢更新没有被放松：同版本、状态确实不同时仍然冲突。
+            let mut different = loaded.clone();
+            different.recent_decisions[0].disposition = DecisionDisposition::Silent;
+            assert!(
+                matches!(
+                    ExecutiveStore::save(&store, &scope, &different).await,
+                    Err(ExecutivePersistenceError::Conflict)
+                ),
+                "同版本不同状态必须仍然冲突"
+            );
+
+            database.cleanup().await;
         });
     }
 
