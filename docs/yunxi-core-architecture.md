@@ -923,7 +923,10 @@ NotificationOpened
 > 摘要、以及这个种类该占的**注意力档**（`AttentionDisposition` 四档之一）。Core 不认识
 > `kind`，只按声明的档位处理（`AttentionSystem::evaluate` 的 `HostDeclared` 分支；
 > `EventPriority::Critical` 仍覆盖为必办）。于是"未来：VoiceReceived / GameStateChanged …"
-> 这些**加一种 = 一条宿主声明 + 一个事件，Core 改动 0 处**（对照 `CallEnded` 的 6–8 处）。
+> 这些**加一种 = 一条宿主声明 + 一个事件，Core 改动 0 处**（2026-09-16 晚核对：`CallEnded`
+> 原先正是那个 6–8 处的反例——`WorldEventKind` 变体 + `EventType` 变体 + 映射 + 注意力档 +
+> 默认决心 + 路由 + 提示词 + 落盘取值——现在它自己就搬到了这条通道上，Core 侧连变体带结局
+> 枚举都没有了；见 `docs/qq-call.md` 与台账 §13.5）。
 >
 > `EventType::HostDeclared` 只说"这一类"（线上取值 `host_declared`，是**新**取值而不是改名；
 > `EventType` 保持 `Copy`，已有取值一个没动）；
