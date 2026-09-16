@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           for test in \
-            yunxi::executive_store::tests::postgres_old_encoding_at_the_same_version_is_an_idempotent_restore \
+            yunxi::executive_store::tests::postgres_a_document_written_before_a_field_existed_restores_at_the_same_version \
             yunxi::executive_store::tests::postgres_same_version_snapshots_with_different_content_conflict \
             yunxi::executive_store::tests::postgres_executive_store_contracts_are_durable_bounded_and_scoped \
             yunxi::executive_store::tests::postgres_executive_store_migrates_legacy_snapshot_primary_key \

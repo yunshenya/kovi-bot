@@ -1241,14 +1241,19 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   值就算幂等重存；写下去顺带把库里的旧编码归一化成当前编码，边自己愈合。
 - 实现上两条写路径的 upsert 各加一个 `OR $6`（`$6` 是 Rust 侧算好的布尔量），行锁仍在同一个
   事务里；**没有放松防丢更新**——两个写者状态确实不同时，读回来重新编码仍然不同，照样冲突。
-- 新增回归测试：往库里插一行**旧编码**的原始 JSONB → 读出来（走 serde 别名）→ 同版本重存必须
-  成功，且归一化成当前编码；同版本不同状态仍然冲突。
+- 新增回归测试：往库里插一行**旧形态**的原始 JSONB → 读出来 → 同版本重存必须成功，且顺手
+  补成当前编码；同版本不同状态仍然冲突。夹具是"落盘文档缺一个带 `#[serde(default)]` 的字段"
+  ——**2026-09-16 晚 §15 删掉全部读兼容之后改的**：最初那版夹具用旧拼写（`send_message`）
+  模拟旧编码，别名一删它就再也读不出来了。也就是说，"可读但字节不同"这一类现在只剩**字段
+  演化**这一条路（未知取值直接读失败），夹具跟着换成了它，测试名也改成
+  `postgres_a_document_written_before_a_field_existed_restores_at_the_same_version`。
 - CI 补上 executive store 的 6 个集成测试——**原先一个都没跑**（CI 的名字清单里没有
   `executive_store`），这条边之所以能长期存在，跟"没人跑它"是同一件事。
 
 **怎么验的。** 本机 PostgreSQL 上真跑：6/6 通过（含新测试与兄弟测试）。再加 2 处变异验证：
 把判定函数改成恒 `false` → 新测试以**线上那个症状**（`Conflict`）转红；改成恒 `true` →
-防丢更新的兄弟测试转红。两侧都被钉住。
+防丢更新的兄弟测试转红。两侧都被钉住。（换夹具之后又重跑了一遍：恒 `false` 仍然以
+`Conflict` 转红，见 §15.3 第 ④ 条。）
 
 **取舍被推翻的记录。** 原先不修的理由是"无法验证"；这次先补验证手段（本机库 + CI），再改守卫。
 顺序不能反。
@@ -1307,7 +1312,8 @@ CLI，而且和 Core 同一个二进制一起发布。留第二套词汇、死�
 - **3 处变异验证**（都在删完之后再加回去，确认守卫会咬）：
   ① 给 `DecisionActionKind::Speak` 加回 `alias = "send_message"` → `decision_records_have_exactly_one_persisted_spelling_per_concept` 变红；
   ② 给 `ToolCompletedEvent.output` 加回 `#[serde(default)]` → `tool_events_require_every_field` 变红；
-  ③ 给 `CognitiveIntent` 的 `Wire::Speak.medium` 加回缺省 → `tool_intents_have_one_spelling_and_no_field_defaults` 变红。
+  ③ 给 `CognitiveIntent` 的 `Wire::Speak.medium` 加回缺省 → `tool_intents_have_one_spelling_and_no_field_defaults` 变红；
+  ④ 把快照 store 的语义判据改回恒 `false`（等价于回到按字节比较）→ `postgres_a_document_written_before_a_field_existed_restores_at_the_same_version` 以线上症状 `Conflict` 变红（§14.3 的边在新夹具下同样钉得住）。
 - **变异验证暴露了两个守卫自身的漏洞，都已修**：原来"一次删两个字段"和"手写一条本来
   就不合法的载荷"这两种写法，在只加回**一个**缺省时都不会失败（别的字段还缺着/载荷本来就
   不合法）。现在都改成**逐字段**、并且**从一条完整载荷里拿掉字段**。教训与 §1.2.1 的两半

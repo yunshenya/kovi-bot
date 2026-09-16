@@ -2342,10 +2342,10 @@ mod tests {
     use uuid::Uuid;
     use yunxi_core::executive::ExpectedEventPattern;
     use yunxi_core::{
-        ActionId, ConversationId, DecisionActionKind, DecisionDisposition, DecisionRecord,
-        DecisionRecordPersistence, EventId, ExecutivePersistenceError, ExecutiveScope,
-        ExecutiveSnapshot, ExecutiveStore, Expectation, ExpectationStore, GoalId, PersonId, PlanId,
-        PlanState, PlanStatus, PlanStep, PlanStepKind, PlanStore,
+        ActionId, ConversationId, DecisionDisposition, DecisionRecord, DecisionRecordPersistence,
+        EventId, ExecutivePersistenceError, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore,
+        Expectation, ExpectationStore, GoalId, PersonId, PlanId, PlanState, PlanStatus, PlanStep,
+        PlanStepKind, PlanStore,
     };
 
     struct TestDatabase {
@@ -2526,17 +2526,20 @@ mod tests {
         });
     }
 
-    /// 落了盘的词汇换了编码之后，旧二进制写下的那一行**仍然能在同版本重存**。
+    /// 落盘文档**多长出一个字段**之后，旧文档仍然能在同版本重存。
     ///
-    /// 这是 2026-09-16 线上那条边的回归测试。第五步把 `DecisionActionKind` 的产出取值从
-    /// `send_message` 换成 `speak`，而快照的同版本幂等重存当时按**字节**比较：旧行读出来、
-    /// 按新拼写写回去，字节不同、状态相同，于是被永久判成冲突，症状是每秒一次
-    /// `Executive persistence failed`，一直持续到下一次真实回合把版本推进——当时只能人工
-    /// 跑一次落盘归一化把边按下去。现在判据是语义的（`stored_reencodes_to`），这条边会
-    /// 自己愈合；而"防丢更新"那一侧由兄弟测试 `..._with_different_content_conflict` 钉着。
+    /// 这是 2026-09-16 线上那条边的回归测试。Core 侧删掉全部读兼容之后，"改了拼写还能
+    /// 读回来"这条路已经不存在（未知取值直接读失败，见台账 §15），但**字段演化**这条路
+    /// 还在：带 `#[serde(default)]` 的字段在旧文档里是缺席的。旧二进制写下的一份被新二进制
+    /// 读出来、再按当前编码写回去——字节不同、状态相同。
+    ///
+    /// 原来的按字节比较会把这种重存永久判成冲突（症状是每秒一次
+    /// `Executive persistence failed`，持续到下一次真实回合推进版本，当时只能人工跑一次
+    /// 归一化）。现在判据是语义的（`stored_reencodes_to`）：重存既成功、又顺手把缺席的
+    /// 字段补齐。防丢更新那一侧由兄弟测试 `..._with_different_content_conflict` 钉着。
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn postgres_old_encoding_at_the_same_version_is_an_idempotent_restore() {
+    fn postgres_a_document_written_before_a_field_existed_restores_at_the_same_version() {
         database_test_support::block_on(async {
             let database = TestDatabase::connect().await;
             let store = PostgresExecutiveStore::new(database.pool.clone());
@@ -2547,51 +2550,46 @@ mod tests {
 
             let scope = ExecutiveScope::Global;
             let mut recorded = snapshot(4);
-            let mut decision =
-                DecisionRecord::new(EventId::new(), DecisionDisposition::Reply, Utc::now());
-            decision.selected_action = Some(DecisionActionKind::Speak);
-            recorded.recent_decisions.push(decision);
+            recorded.active_plan = Some(plan(Utc::now()));
             ExecutiveStore::save(&store, &scope, &recorded)
                 .await
                 .expect("首次保存应成功");
 
-            // 把库里那一行改写成**旧编码**：绕过 store 的编码器直接写原始 JSONB，正如第五步
-            // 之前的二进制写下的样子。改写的是测试夹具，所以只按完整形状替换并钉住出现次数。
-            let current = serde_json::to_string(&recorded).expect("encode snapshot");
-            let current_shape = r#""selected_action":"speak""#;
-            assert_eq!(
-                current.matches(current_shape).count(),
-                1,
-                "夹具里应当只有一处待改写"
+            // 把库里那一份改成"长出 `revision_count` 之前"的形态：这个字段带
+            // `#[serde(default)]`，缺席可读。结构化地拿掉一个键，不做文本替换。
+            let mut older = serde_json::to_value(&recorded).expect("encode snapshot");
+            assert!(
+                older["active_plan"]
+                    .as_object_mut()
+                    .expect("plan object")
+                    .remove("revision_count")
+                    .is_some(),
+                "夹具里应当有这个待拿掉的字段"
             );
-            let legacy = current.replace(current_shape, r#""selected_action":"send_message""#);
+            let older = serde_json::to_string(&older).expect("encode the older shape");
             let rewritten = query("UPDATE yunxi_executive_snapshots SET snapshot = $1::jsonb")
-                .bind(&legacy)
+                .bind(&older)
                 .execute(&database.pool)
                 .await
-                .expect("should rewrite the stored row into the legacy encoding");
+                .expect("should rewrite the stored row into the older shape");
             assert_eq!(rewritten.rows_affected(), 1, "隔离 schema 里应当只有这一行");
 
-            // 读：旧取值靠 serde 别名读回来，逻辑状态完好。
+            // 读：缺席的字段由 `default` 补上，逻辑状态完好。
             let loaded = ExecutiveStore::load(&store, &scope)
                 .await
                 .expect("读取应成功")
                 .expect("应存在快照");
             assert_eq!(loaded.version, 4);
-            assert_eq!(loaded.recent_decisions.len(), 1);
-            assert_eq!(
-                loaded.recent_decisions[0].selected_action,
-                Some(DecisionActionKind::Speak),
-                "旧拼写应当读回收口后的变体"
-            );
+            let loaded_plan = loaded.active_plan.as_ref().expect("plan should be present");
+            assert_eq!(loaded_plan.revision_count, 0);
 
-            // 同版本重存：这次进来的是**新编码**。字节不同、状态相同——必须幂等成功，
-            // 而不是像线上那样每秒报一次冲突。
+            // 同版本重存：这次进来的是**补齐了字段**的当前编码。字节不同、状态相同——
+            // 必须幂等成功，而不是像线上那样每秒报一次冲突。
             ExecutiveStore::save(&store, &scope, &loaded)
                 .await
                 .expect("同版本、同状态的重新编码必须幂等成功");
 
-            // 而且这次重存顺手把库里那份归一化了：边自己愈合，不必再跑一次人工迁移。
+            // 而且这次重存顺手把库里那份补成了当前编码：边自己愈合。
             // （比的是 JSON 值而不是 `::text`：jsonb 的文本形态会在冒号后加空格。）
             let stored: serde_json::Value =
                 query_scalar("SELECT snapshot FROM yunxi_executive_snapshots")
@@ -2601,16 +2599,12 @@ mod tests {
             assert_eq!(
                 stored,
                 serde_json::to_value(&recorded).expect("encode snapshot"),
-                "重存应当把库里那份归一化成当前编码"
-            );
-            assert!(
-                !stored.to_string().contains("send_message"),
-                "归一化之后不该再留旧拼写"
+                "重存应当把库里那份补成当前编码"
             );
 
             // 防丢更新没有被放松：同版本、状态确实不同时仍然冲突。
             let mut different = loaded.clone();
-            different.recent_decisions[0].disposition = DecisionDisposition::Silent;
+            different.active_plan = None;
             assert!(
                 matches!(
                     ExecutiveStore::save(&store, &scope, &different).await,
