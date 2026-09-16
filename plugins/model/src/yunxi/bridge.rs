@@ -4773,6 +4773,13 @@ mod tests {
     }
 
     impl ActionPort for BlockingActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a yunxi_core::ProposedAction,
+        ) -> yunxi_core::ActionPortReleaseFuture<'a> {
+            yunxi_core::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a yunxi_core::SpeakAction,

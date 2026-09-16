@@ -3876,6 +3876,13 @@ mod tests {
     struct ImmediateActionPort;
 
     impl ActionPort for ImmediateActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4042,6 +4049,13 @@ mod tests {
     struct DeliveringPort;
 
     impl ActionPort for DeliveringPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -4127,6 +4141,13 @@ mod tests {
     struct DeclaredExpectationPort;
 
     impl ActionPort for DeclaredExpectationPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4484,6 +4505,13 @@ mod tests {
     struct FailingToolPort;
 
     impl ActionPort for FailingToolPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4544,6 +4572,13 @@ mod tests {
     struct QuietPort;
 
     impl ActionPort for QuietPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -4855,6 +4890,13 @@ mod tests {
     struct AlwaysFailingPort;
 
     impl ActionPort for AlwaysFailingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4973,6 +5015,13 @@ mod tests {
     struct AlwaysCompletingPort;
 
     impl ActionPort for AlwaysCompletingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5211,6 +5260,13 @@ mod tests {
     struct ToolAndReplyPort;
 
     impl ActionPort for ToolAndReplyPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5236,6 +5292,13 @@ mod tests {
     }
 
     impl ActionPort for ToolAndMessagePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5821,6 +5884,13 @@ mod tests {
     struct FakeActionPort;
 
     impl ActionPort for FakeActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -5840,6 +5910,13 @@ mod tests {
     }
 
     impl ActionPort for CountingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -5957,6 +6034,13 @@ mod tests {
     }
 
     impl ActionPort for ToolThenDeliveryPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -5987,6 +6071,13 @@ mod tests {
     }
 
     impl ActionPort for MixedToolPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -6024,6 +6115,13 @@ mod tests {
     }
 
     impl ActionPort for AllFailedToolPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _speak: &'a crate::SpeakAction,
@@ -6049,6 +6147,13 @@ mod tests {
     }
 
     impl ActionPort for ActorRecordingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6081,6 +6186,13 @@ mod tests {
     struct FailingActionPort;
 
     impl ActionPort for FailingActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6098,6 +6210,13 @@ mod tests {
     }
 
     impl ActionPort for TerminalFailingActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6117,6 +6236,13 @@ mod tests {
     }
 
     impl ActionPort for ToolFailedActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -6134,6 +6260,13 @@ mod tests {
     }
 
     impl ActionPort for IndeterminateActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6156,6 +6289,13 @@ mod tests {
     }
 
     impl ActionPort for DeliverThenIndeterminatePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6186,6 +6326,13 @@ mod tests {
     }
 
     impl ActionPort for CountingDeliveredActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6225,6 +6372,13 @@ mod tests {
     }
 
     impl ActionPort for FailOnceActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6252,6 +6406,13 @@ mod tests {
     }
 
     impl ActionPort for FailSecondActionOncePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6279,6 +6440,13 @@ mod tests {
     }
 
     impl ActionPort for MappedActionPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,

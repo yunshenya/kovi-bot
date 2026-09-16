@@ -909,6 +909,16 @@ pub type ActPortFuture<'a> = std::pin::Pin<
 pub type ActionPortReleaseFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
+/// 一个**不持有任何宿主侧预留**的适配器该返回的东西。
+///
+/// 给"这个宿主根本没有需要释放的东西"用（测试假实现、以及没有任何一次性票据的简单宿主）。
+/// 它只省掉重复的 `Box::pin(async {})`，**不改变** [`ActionPort::release_unexecuted`] 是必需
+/// 方法这件事：每个适配器仍然要自己写出这个方法，也就是要自己回答一次"我的宿主有没有预留"。
+#[must_use]
+pub fn no_host_reservations() -> ActionPortReleaseFuture<'static> {
+    Box::pin(async {})
+}
+
 /// Object-safe side-effect boundary implemented by each host adapter.
 ///
 /// **两个方法，不是一个。** 表达与作为的失败语义不同（台账 §6.4），所以它们各有
@@ -931,15 +941,14 @@ pub trait ActionPort: Send + Sync {
 
     /// Release host-side reservations for an action that was never executed.
     ///
-    /// The default is a no-op so existing adapters remain source-compatible.
-    /// Implementations must keep this operation idempotent and must not cross
-    /// an external side-effect boundary.
-    fn release_unexecuted<'a>(
-        &'a self,
-        _action: &'a ProposedAction,
-    ) -> ActionPortReleaseFuture<'a> {
-        Box::pin(async {})
-    }
+    /// **这是必需方法，没有默认实现**：它释放的是宿主自己领走的资源（一次性工具票据、
+    /// 已占用的路由、已预留的会话槽位）。漏掉它的后果是**静默泄漏**——Core 只在动作
+    /// 根本没跑到执行边界时才调用它，所以这类错误不会以任何可见形式冒出来。宁可让编译器
+    /// 替每个适配器问一句"你有预留要释放吗"，也不要给一个什么都不做的默认实现把这个问题
+    /// 盖住：没有预留的宿主明写 [`no_host_reservations`] 即可。
+    ///
+    /// 实现必须**幂等**，而且**不得跨外部副作用边界**（这里不许发消息、不许调平台 API）。
+    fn release_unexecuted<'a>(&'a self, action: &'a ProposedAction) -> ActionPortReleaseFuture<'a>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1633,6 +1642,13 @@ mod tests {
     }
 
     impl ActionPort for FakePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -2059,6 +2075,13 @@ mod tests {
     struct DeferredPort;
 
     impl ActionPort for DeferredPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             Box::pin(async {
                 Ok(PortAnswer::Deferred {
@@ -2073,6 +2096,13 @@ mod tests {
     }
 
     impl ActionPort for IndeterminatePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -2092,6 +2122,13 @@ mod tests {
     }
 
     impl ActionPort for FailingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let retryable = self.retryable;
@@ -2110,6 +2147,13 @@ mod tests {
     }
 
     impl ActionPort for PendingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             let entered = Arc::clone(&self.entered);
             Box::pin(async move {
@@ -2813,6 +2857,13 @@ mod tests {
     }
 
     impl ActionPort for ContractRecordingPort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, speak: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.expression_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -3015,6 +3066,13 @@ mod tests {
     }
 
     impl ActionPort for FixedOutcomePort {
+        fn release_unexecuted<'a>(
+            &'a self,
+            _action: &'a crate::ProposedAction,
+        ) -> crate::ActionPortReleaseFuture<'a> {
+            crate::arbiter::no_host_reservations()
+        }
+
         fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             let answer = self
                 .expression
@@ -3038,7 +3096,14 @@ mod tests {
     async fn an_unimplemented_port_method_fails_closed() {
         struct NothingPort;
 
-        impl ActionPort for NothingPort {}
+        impl ActionPort for NothingPort {
+            fn release_unexecuted<'a>(
+                &'a self,
+                _action: &'a crate::ProposedAction,
+            ) -> crate::ActionPortReleaseFuture<'a> {
+                crate::arbiter::no_host_reservations()
+            }
+        }
 
         let now = Utc::now();
         let arbiter = tool_arbiter();
