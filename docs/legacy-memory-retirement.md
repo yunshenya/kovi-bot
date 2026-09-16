@@ -1,4 +1,4 @@
-# legacy 记忆库退役台账（2026-09-16 开）
+# legacy 记忆库退役台账（2026-09-16 开，同日第二轮更新）
 
 > 这是一份**给新会话的交接文档**：它假设读者没有上一轮的对话记忆，所以把事实、证据、
 > 清单和口径都写全了。看完这份就能直接开工，不必重新调查。
@@ -59,7 +59,18 @@
   1 条 `private` 的 QQ 在 `yunxi_external_identities` 里查不到人、1 条 `yunxi_global:` fact。
   迁移器的口径是"解析不出归属就不编造"，所以它们**只在 legacy 里**。
 - **9 份用户档案**同样没有 person 身份映射（例：`1494647550 白天不白给`，2026-08-20）。
-- 选项：导出留档（注意这属于用户数据，别落进日志/仓库）／接受随表一起丢弃。**要用户拍板。**
+- **口径已定（2026-09-16，用户）：导出留档 → 确认无误后再丢弃。** 工具已就位：
+
+  ```bash
+  # 只读、幂等、fail-closed；目录必须是绝对路径，落盘 0700/0600
+  DATABASE_URL=... ./tools/yunxi-memory-migrate export-unowned --directory /var/lib/kovi/retired-20260916
+  ```
+
+  产出 `unowned_memories.jsonl`（55 条）/ `unowned_user_profiles.jsonl`（9 份）/
+  `manifest.json`（计数 + 两批 sha256 + 生成时间）。"没有归属"用的是与
+  `backfill`/`profiles` **逐字同一套**判定，所以导出集就是迁移时没能搬过去的那一批；
+  条数不等于 55/9 会**整次拒绝**（宁可不出档，也不留一份看起来完整、实际缺项的档）。
+  正文只进文件、不进日志；确认留档无误之后再走第 F 步的归档与 DROP。
 
 ## 2. 消费者清单（精确 file:line，2026-09-16 核对）
 
@@ -68,20 +79,19 @@
 
 ### 2.1 写 legacy（不改就会继续长）
 
-- `proactive_chat/mod.rs`：`587` `856` `916` `990`（`add_conversation_memory(_with_hints)`）、
-  `974`/`1002`（`update_user_profile`）
-- `topic_generator/mod.rs`：`1062`（`add_memory`）
+- ~~`proactive_chat/mod.rs`~~：**已完成**（此前是 `587` `856` `916` `990` 写对话记忆、
+  `974`/`1002` 写用户档案）
+- ~~`topic_generator/mod.rs`~~：**已完成**（此前是 `1062` 写记忆）
 - `agent_runtime.rs:383`（`add_conversation_memory`）
 - `model/group.rs:1057`/`3049`（`update_group_profile`）、`1326`（`add_conversation_memory_with_hints`）
 - `model/memory_repository.rs:24`（`add_conversation_memory_with_hints`，旧版聊天路径共用）
 
-### 2.2 读 legacy（差的就是这些子系统）
+### 2.2 读 legacy（**`proactive_chat` / `topic_generator` 已迁完，见 §2.7**）
 
-- `proactive_chat/mod.rs`：`304` `420` `732`（`get_bot_personality`）、`417` `639` `947`
-  （`get_user_profile`）、`423` `672`（`get_recent_memories_for_subject`）、
-  `318` `609` `610` `613` `663` `934`（`get_proactive_state`）
-- `topic_generator/mod.rs`：`213` `315`（人格）、`347` `590`（群档案）、`366` `599`（用户档案）、
-  `243` `330` `339` `572`（最近记忆）
+- ~~`proactive_chat/mod.rs`~~：**已完成**（此前是 `304` `420` `732` 人格、`417` `639` `947`
+  用户档案、`423` `672` 最近记忆、`318` `609` `610` `613` `663` `934` 主动状态）
+- ~~`topic_generator/mod.rs`~~：**已完成**（此前是 `213` `315` 人格、`347` `590` 群档案、
+  `366` `599` 用户档案、`243` `330` `339` `572` 最近记忆）
 - `model/utils.rs:635` `4230` `4232`（旧版群聊 `control_model` / 私聊 `private_chat_inner`）
 - `model/memory_repository.rs:28/36`（`contextual_memories` → `MemoryManager::get_contextual_memories`）
 
@@ -95,8 +105,10 @@
 ### 2.4 启动与自维护
 
 - `lib.rs:481`（`MEMORY_MANAGER.initialize_database()`，会 `CREATE TABLE IF NOT EXISTS`）
-- `lib.rs:1021` 附近（健康检查 `HealthChecker`）、`1045`（`backfill_embeddings` 每 5 分钟）、
+- `lib.rs:1021` 附近（健康检查 `HealthChecker`）、`1045`（legacy 的 `backfill_embeddings`）、
   `1067`（`compact_memories`）
+- **新增**：Core 侧也有一条向量回填循环（`PostgresMemoryStore::backfill_embeddings`，
+  每 5 分钟一批、带 120 秒看门狗），口径见 §2.7。legacy 表归档后只留 Core 这一条。
 
 ### 2.5 管理后台
 
@@ -112,9 +124,78 @@
   `MemoryManager::acquire_save_lock()`。它原本是"两个库要一起改"的串行化；兼容层拆掉后
   还剩多少价值（Core 侧已有 `owner_lock::lock_memory_maintenance` 的 PG 咨询锁）值得复查。
 - `yunxi/identity_store.rs:171` `828` `1293` 也取同一把锁。
-- `memory/embedding.rs` 目前只有 `memory/mod.rs` 内部在用（`search_memories` 已无生产调用者）。
+- ~~`memory/embedding.rs` 只有 `memory/mod.rs` 在用~~：**已解决**——模块搬到
+  `yunxi/embedding.rs`，Core 的召回与回填用的就是它（见 §2.7）；`memory` 侧改为
+  re-export，两条路径共用同一份协议实现，退役时删掉 legacy 的调用点即可。
 
-## 3. 开工前必须先定的三个口径（问用户，别自己拍）
+### 2.7 已完成：口径 2 与口径 3 的落地位置（2026-09-16，第二轮）
+
+三处新代码。要复查或继续退役时，从这里入手。
+
+**① 她自己的状态独占给 Core**
+- 新表 `yunxi_bot_state`（单行）+ `plugins/model/src/yunxi/bot_state.rs`：
+  mood / mood_intensity / energy_level / social_confidence / curiosity_level /
+  last_mood_change / personality_traits。
+- 为什么不放配置、不放 `affect`、不放 `self_model`：这几个数被 `mood_system` 每次
+  情绪变化 ±1/±2 地驱动（线上 playful 那行就是这么累加到 9/9/6 的），写进配置会冻住
+  动态性；`yunxi_affect_states` 是 **per-person** 的，问不出"读谁的"；
+  `yunxi_self_model` 是 Mind 的 traits/values 领域对象。静态人格不迁——Core 早已在读
+  `prompt.persona`。
+- 写者：`mood_system`（`mutate` 走 `SELECT ... FOR UPDATE`，多进程不再互相覆盖）。
+  读者：`proactive_chat`、`topic_generator`、`yunxi::proactive`（经
+  `bot_state::bot_state()`）。读侧失败回落默认人格；写侧失败如实上抛。
+
+**② 主动限频账本照搬**
+- 新表 `yunxi_proactive_states`（`(scope, scope_id)` 主键）+ `proactive_state_store.rs`。
+  列与 `kovi_bot_proactive_state` 逐列对应，只把 `proactive:<scope>[:<id>]` 拆成两列。
+- **全局行用 `GLOBAL_SCOPE_ID`（`i64::MIN`）占位而不是 NULL**：PG 的唯一约束默认把
+  NULL 当互不相同，`(global, NULL)` 能插无数行、`ON CONFLICT` 也匹配不上——"全局只有
+  一个账本"这条不变量根本不被数据库保证（第一次试就是这个报错）。QQ 号恒为正，
+  所以负数占位撞不上真实用户。
+- 迁移：`yunxi-memory-migrate bot-state`（**原值照搬**，含 `day_key` /
+  `daily_sent_count` / `last_sent_at`；冲突按 `updated_at` 取新者，幂等）。
+
+**③ 档案改成"结构化记录是唯一真相"**
+- 新模块 `plugins/model/src/yunxi/peer_context.rs`：主动链路读 Core 的唯一入口。
+- 逐字段来源：关系等级 → `yunxi_relations.trust` 反投影（候选门限取 legacy
+  `level > 2` 的**等价阈值** `2/9 - ε`，筛选结果不变）；`last_private_interaction` /
+  `interaction_count` → **事实推导**（person 作用域对话记忆的最近时间与条数）；
+  群活跃度 → `yunxi_world_scenes.activity_level`（门限 `> 0.35`，**语义从"曾经活跃过"
+  改成"此刻活跃"**，这是有意且用户已接受的变化）；昵称/群名 → 记忆行上的
+  `nickname_qq:` / `group_name:` 标签；群性格/常聊话题 → `Profile` 记忆散文（只给模型读，
+  **不再反解**）；会话摘要 → Core 记忆（确定性 id + `ON CONFLICT`）。
+- `yunxi::proactive::project_private_opportunity` 改吃 `PeerSignals` + `MessageAnchor`。
+- 顺带删掉的死代码：话题模板库（13 个模板 + `TopicTemplate`/`TopicCategory`/
+  `generate_topic`/`adapt_topic_to_time`/`select_best_template`/
+  `generate_personalized_topic`，全仓 `grep` 确认无读者）、`Topic` 的四个无读者字段、
+  `should_initiate_conversation` 里那条永远为假的 `activity_level < 3` 旁路。
+
+**④ 语义检索并进 Core 的召回（口径 3）**
+- 新表 `yunxi_memory_embeddings`，主键 `(memory_id, model)`（按 `(记忆, 模型)` 而不是只按
+  记忆：换模型回填到一半时两种维度的向量能共存，读取侧只认当前模型）。
+- `memory_store::read_core_memories` 的候选集多一支 `UNION`（语义那一路只带 id，
+  作用域与重要度谓词与词面两支**逐字一致**）；词面过滤对语义候选放行；
+  **`rank_memories` 不动**——语义是候选发现，排序仍是"词面相关性 > 重要度 > 新鲜度"。
+- 回填：`PostgresMemoryStore::backfill_embeddings` + `lib.rs` 里 5 分钟一批的循环。
+  迁移进来的 3600 多条历史记忆一条向量都没有，不回填就永远只有新记忆能被语义召回。
+- `memory/embedding.rs` → `yunxi/embedding.rs`（Core 与 legacy 共用同一份实现）。
+- 嵌入服务不可用时逐级降级（编码失败 → 退回纯词面；未启用 → 不发起语义那一路）。
+
+**验证**：`cargo test --workspace` 全绿；`clippy` 0 警告；本机 PG 上 `#[ignore]` 集成
+测试全绿，其中 `core_recall_folds_semantic_candidates_into_the_lexical_result` 专门造出
+"词面一个字符都不重合、只有向量能命中"的记忆并断言它出现在最终召回结果里。
+
+## 3. 开工前必须先定的三个口径（问用户，别自己拍）——**已全部拍板**
+
+| # | 口径 | 状态 |
+|---|---|---|
+| 1 | §1.4 那 64 项无归属数据 | **导出留档，确认无误后再丢弃** → `export-unowned`，见 §1.4 |
+| 2 | `proactive_chat` + `topic_generator` 的迁移目标 | **功能迁移到 Core**，落地位置见 §2.7 |
+| 3 | 语义检索（embedding）的去留 | **补进 Core 的召回**（新表 + 候选集 + 回填），见 §2.7 ④ |
+
+原文（三选一的取舍）如下，保留以便理解为什么这么定：
+
+
 
 1. **§1.4 那 64 项无归属数据**：导出留档还是接受丢弃？
 2. **`proactive_chat` + `topic_generator` 的迁移目标**：它们的档案/人格/最近记忆/主动状态
@@ -126,14 +207,40 @@
 
 ## 4. 建议的执行顺序（每步独立 commit、可单独回滚）
 
-| 步 | 内容 | 风险 |
+| 步 | 内容 | 状态 |
 |---|---|---|
-| A | 删后台页的四个 legacy 项（2.5）；复查 2.6 的锁是否还需要 | 低，纯减法 |
-| B | 按口径 2 迁移 `proactive_chat` / `topic_generator`（一条路径一条路径改，每改完一处跑一次测试） | 中，功能迁移 |
-| C | 隐私删除只留 Core 一半（2.3），并核对 `docs/privacy.md` 的数据面表述 | 中，涉及删除语义 |
-| D | 停掉 `lib.rs` 的三条自维护任务与启动初始化（2.4） | 低 |
-| E | 删 `MemoryManager` 本体与 `memory/` 里只服务它的部分（`MemoryEntry`/`MemoryType`/profile 结构/`embedding.rs`/`MemoryRepository`），并按编译器清理死代码 | 中，收尾 |
+| A | 删后台页的四个 legacy 项（2.5）；复查 2.6 的锁是否还需要 | 待做，低，纯减法 |
+| B | 按口径 2 迁移 `proactive_chat` / `topic_generator` | **已完成**（§2.7 ①②③，commit `0183a40`） |
+| B2 | 口径 3：语义检索并进 Core 召回 | **已完成**（§2.7 ④，commit `974b0b7`） |
+| B3 | 口径 1 + 她自己的状态迁移：`export-unowned` / `bot-state` | **工具已就位并实测**（commit `e3f719c`）；生产上尚未跑 |
+| C | 隐私删除只留 Core 一半（2.3），并核对 `docs/privacy.md` 的数据面表述 | 待做，中，涉及删除语义 |
+| D | 停掉 `lib.rs` 的三条自维护任务与启动初始化（2.4） | 待做，低 |
+| E | 删 `MemoryManager` 本体与 `memory/` 里只服务它的部分（`MemoryEntry`/`MemoryType`/profile 结构/`embedding.rs`/`MemoryRepository`），并按编译器清理死代码 | 待做，中，收尾 |
 | F | `pg_dump` 备份 → `ALTER TABLE … RENAME TO *_archived_YYYYMMDD` → 观察几天 → `DROP` | **不可逆，每步单独问用户** |
+
+**下一轮的推荐顺序**：先把 B3 的两条子命令**在生产上跑掉**，再按 A → C → D → E → F 收尾。
+
+两条命令的紧迫程度**不一样**，别搞反：
+
+- `bot-state` 建议在部署新代码**之前**跑。不跑的后果不是"她又变了个人"——启动时
+  `yunxi::initialize` 会用 legacy 那行做**只在空表时生效**的初值（人格字段照搬，
+  默认值同样是 7/6/8），所以她的状态不会变；但**迁移的 `updated_at` 精度更高**，
+  漏跑会让"最近一次情绪变化"的时间戳变成部署时刻，影响一次自然漂移的判定。
+- `export-unowned` 只在退役前跑一次，**不影响运行**。
+
+**B3 在生产上的跑法**（部署新代码前）：
+
+```bash
+set -a; . /home/ubuntu/kovi-bot/current/.env; set +a
+# 1) 先看她自己的状态要搬什么（dry-run 也会读 legacy，给出准确答案）
+./tools/yunxi-memory-migrate bot-state --dry-run
+# 2) 真跑：原值照搬 + 幂等
+./tools/yunxi-memory-migrate bot-state
+# 3) 无归属数据留档（绝对路径；目录 0700 / 文件 0600）
+./tools/yunxi-memory-migrate export-unowned --directory /var/lib/kovi/retired-YYYYMMDD
+# 4) 对账：报告的 memory_rows/profile_rows 必须是 55 / 9，且 manifest 里的
+#    两个 sha256 与你留档的文件一致；确认无误后再考虑 F 步的归档与 DROP。
+```
 
 ## 5. 验证与红线
 
@@ -160,7 +267,9 @@ DATABASE_URL="postgres://yunshen@localhost/kovi_bot_test" \
 
 ```bash
 # 二进制：/home/ubuntu/kovi-bot/tools/yunxi-memory-migrate（交叉编译后 scp 上去）
-# 子命令：backfill | validate --batch-id UUID | rollback --batch-id UUID [--dry-run] | profiles [--dry-run]
+# 子命令：backfill | validate --batch-id UUID | rollback --batch-id UUID [--dry-run]
+#         | profiles [--dry-run] | bot-state [--dry-run]
+#         | export-unowned --directory ABS_PATH [--dry-run]
 set -a; . /home/ubuntu/kovi-bot/current/.env; set +a     # 取 DATABASE_URL（别打印它）
 cd /home/ubuntu/kovi-bot && DATABASE_URL="$DATABASE_URL" ./tools/yunxi-memory-migrate profiles --dry-run
 ```

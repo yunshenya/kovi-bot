@@ -1994,6 +1994,30 @@ else { world_model::record_tool_retry_outcome(...); }
 这一步只完成了"两个库不再需要互相同步"——这才是耦合本身；剩下的是一次真正的
 `MemoryManager` 退役，单独立项。
 
+## 26. 口径 1/2/3 的落地（2026-09-16 第二轮）
+
+§25 交接出去的三条口径**都已拍板并落地**，台账仍是
+[`docs/legacy-memory-retirement.md`](legacy-memory-retirement.md)（§2.7 有逐条落点）。
+这里只记**会影响后续判断**的三件事：
+
+1. **她自己的状态现在有两张新表**：`yunxi_bot_state`（单行：mood / 三个水位 /
+   `last_mood_change` / traits）与 `yunxi_proactive_states`（主动限频账本，
+   主键 `(scope, scope_id)`）。前者替代 `kovi_bot_personality`，后者替代
+   `kovi_bot_proactive_state`；静态人格不在这两处——那是配置的 `prompt.persona`。
+2. **`yunxi_proactive_states` 的全局行用 `i64::MIN` 占位而不是 NULL**：PG 的唯一约束
+   默认把 NULL 当互不相同，`(global, NULL)` 能插无数行、`ON CONFLICT` 也匹配不上，
+   "全局只有一个账本"这条不变量根本不被数据库保证。负占位撞不上真实 QQ 号。
+   没有用 PG15+ 的 `NULLS NOT DISTINCT`——不必要地抬高部署的数据库版本门槛。
+3. **Core 的召回不再是纯词面**：`yunxi_memory_embeddings`（主键
+   `(memory_id, model)`）+ `read_core_memories` 的第三条候选来源。语义是**候选发现**，
+   `rank_memories` 的排序口径没动。嵌入服务不可用时逐级降级（编码失败退回词面、
+   未启用则完全不发起）。历史记忆的向量由 `lib.rs` 里 5 分钟一批的回填补上。
+
+**下一轮注意**：`proactive_chat` / `topic_generator` 已经完全不碰 `MemoryManager`，
+所以 §2.2 里"删表会打断它们"这条对这两个子系统不再成立；剩下的读者是旧版聊天路径
+（`model/utils.rs`、`model/group.rs`、`memory_repository`）、隐私删除的 legacy 一半、
+后台页与健康检查。
+
 ## 25. 交接：legacy 记忆库退役（新开一轮，见独立台账）
 
 §24 拆掉了 Core↔legacy 的兼容层，但**不能删表**：`MemoryManager` 仍被 `proactive_chat`、
