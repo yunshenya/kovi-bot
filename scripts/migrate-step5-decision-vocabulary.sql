@@ -14,7 +14,9 @@
 -- 投递账本**不动**：它的 action_kind 是持久化指纹的哈希输入（见台账 §5.1）。
 --
 -- 不重写历史：这里改的是**编码**，解码后的值不变（老值与新值读回来是同一个变体）。
--- 备份表留着，回滚见文件末尾。
+-- 本脚本运行时会建两份备份表；**生产库上的那两份已按明确授权删除**（删前做过等价比对：
+-- 迁移时已存在的行线上与备份只差词汇替换，其余差异都是迁移后真实流量新增的）。
+-- 因此回滚**不依赖备份表**，见文件末尾的反向替换路径。
 --
 -- 用法：psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f migrate-step5-decision-vocabulary.sql
 
@@ -81,11 +83,36 @@ $$;
 
 COMMIT;
 
--- 回滚（把编码还原成旧词汇）：
+-- 回滚（把编码还原成旧词汇）——两种路径：
+--
+-- A) 备份表还在时（本脚本刚跑完、尚未清理）：整行还原，最保险。
 --   BEGIN;
 --   UPDATE yunxi_executive_snapshots s SET snapshot = b.snapshot
 --     FROM yunxi_executive_snapshots_backup_step5 b WHERE s.scope_key = b.scope_key;
 --   UPDATE yunxi_decision_records r SET record = b.record
 --     FROM yunxi_decision_records_backup_step5 b WHERE r.id = b.id;
 --   COMMIT;
--- 注意：回滚前必须先把代码退回旧版本，否则下一次同版本幂等重存会再次冲突。
+--
+-- B) 备份表已清理时（生产库当前状态）：反向替换，逐行等价。
+--   BEGIN;
+--   UPDATE yunxi_executive_snapshots SET snapshot =
+--     replace(replace(snapshot::text,
+--       '"selected_action": "speak"', '"selected_action": "send_message"'),
+--       '"selected_action": "act"',   '"selected_action": "use_tool"')::jsonb
+--   WHERE snapshot::text ~ '"selected_action": "(speak|act)"';
+--   UPDATE yunxi_decision_records SET record =
+--     replace(replace(record::text,
+--       '"selected_action": "speak"', '"selected_action": "send_message"'),
+--       '"selected_action": "act"',   '"selected_action": "use_tool"')::jsonb
+--   WHERE record::text ~ '"selected_action": "(speak|act)"';
+--   COMMIT;
+--   唯一性依据：迁移时 `reach_out` 为 0，故 `speak` 只可能来自 `send_message`。
+--   注意：这只还原**迁移前的行**；迁移后新产生的记录会被一并写成旧词汇（那是旧代码
+--   需要的形态），不会丢数据。
+--
+-- 两条路径都**必须先把代码退回旧版本**，否则下一次同版本幂等重存会再次冲突。
+--
+-- 清理备份表（生产库已执行，留档备查；不放进脚本本体，避免重跑时误删安全网）：
+--   DROP TABLE IF EXISTS yunxi_executive_snapshots_backup_step5;
+--   DROP TABLE IF EXISTS yunxi_decision_records_backup_step5;
+
