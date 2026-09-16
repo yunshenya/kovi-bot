@@ -1344,6 +1344,10 @@ SELECT count(*) FROM yunxi_expectations WHERE expected_event::text LIKE '%call_e
 
 ## 16. 宿主接缝上的最后一处兼容（2026-09-16 晚，用户点名）
 
+> **已被 §17 取代**：这一节把 `release_unexecuted` 改成了必需方法，方向对但不够——它只让
+> 编译器逼人写一行，不保证答对；而且它没有碰真正的隐患（Core 要在几十条放弃路径上记得
+> 通知）。§17 把它整个删掉了。原文保留作决策留档。
+
 ## 16.1 改了什么
 
 `ActionPort::release_unexecuted` 原来带一个**空实现**默认方法，注释写的是 *"The default is a
@@ -1378,3 +1382,71 @@ no-op so existing adapters remain source-compatible"*——Core 面向宿主的 
 （大写被拒），以及 `SpeakMedium` 封闭的真正理由是 Core 拿它判两件事
 （`TurnOutputMustBeAMessageToAConversation`、`CallRequiresSpeech`），`rings_peer()` 是宿主侧
 用来决定怎么送的——不是 Core 的静默门控。
+
+---
+
+## 17. 投机预留改成自带租期，端口不再有"释放"这个契约（2026-09-16 晚）
+
+**起因**：§16 把 `release_unexecuted` 改成必需方法之后用户问"有没有更好的实现方式"。查完
+代码，§16 的方向对但份量错——它只保证适配器**写过**这个方法，不保证**答对**（真有预留的
+宿主照样可以写 `no_host_reservations()` 编译通过），而且真正的隐患在另一边。
+
+### 17.1 查清的事实
+
+宿主侧一共三处**投机预留**，都是宿主在**计划时自己领的**（Core 还没要求它做任何事）：
+
+| 预留 | 领取点 | 原本的兜底 |
+|---|---|---|
+| 工具票（一次性 `ReplyTicket`） | `core_model.rs` 的 `register_batch_with_policy` | **只有容量淘汰**，而且按**年龄**扔——正好可能扔掉一张还在慢回合里活着的票 |
+| Mind 围栏 | `register_mind_outgoing_fence` | 已有 `OUTGOING_FENCE_TTL_MINUTES` |
+| 表达预备（`Prepared` outgoing） | `model/interrupt.rs` 的 prepare | 已有 `PREPARED_OUTGOING_LEASE`（5 分钟） |
+
+释放却要 Core 在**每一条放弃路径**上记得通知：`runtime.rs` 里 `release_unexecuted` 出现
+**41 处**。所以这套是"协作式清理 + 按年龄淘汰兜底"，两边都不是按**活性**判的。
+
+### 17.2 做了什么
+
+1. **工具票补上租期**（另外两处已经有）：`HostToolTurnCapability` 记 `registered_at`，
+   `HOST_TOOL_TURN_LEASE = 5 分钟`，在每个入口（注册 / 批注册 / 认领）先清理过期项。
+   5 分钟是算出来的：Core 把一轮的整个动作阶段限在 65 秒
+   （`DEFAULT_PLAN_ACTION_DISPATCH_TIMEOUT`），所以它一定覆盖真实回合，又远短于"永远"。
+   过期**直接丢**（不像表达预备那样转成"未知"）：票没被认领就意味着那个工具根本没跑，
+   没有需要保留的观察窗口。**过期票不可认领**（fail-closed），迟到的调度认领不到它。
+2. **删掉 `ActionPort::release_unexecuted` 整个契约**：trait 方法、`ActionPortReleaseFuture`
+   类型、`no_host_reservations()` helper，以及仓内 **45 处**实现（Core 内部测试假实现 +
+   QQ 适配器 + CLI + 验收测试）与 Core 侧 41 处调用点（含两个包装函数）。
+   端口因此回到它本该有的**两个方法**（表达 / 作为），§16 那个"必需方法"义务也随之消失。
+3. **三个断言"Core 通知了端口"的 Core 测试改写**为它们真正该钉的东西：预检失败**一次都不
+   调度端口**（`calls == 0`）、端口失败仍是结构化结果、端口说"先不发"仍是结构化结果。
+
+### 17.3 顺带查出的一个真回归（已修）
+
+删掉通知之后出现一个新问题：票在租期内仍占着 key，而**批注册遇到重复 key 会拒绝整批**。
+而"同一个事件被重新处理"这条路径真实存在（collision 投影被容量拒绝、或 runtime 关闭时，
+未提交的尾部按原序恢复并重跑）——以前靠"放弃即通知"能重新注册，现在会被自己那张旧票挡住。
+
+修法：**同一张票 + 同一个信封的重复注册算幂等重放**（`holds_identical`），接受它、且**不改动
+原票**（不延长租期、不重新占容量）；**票不同就是抢占，仍然拒绝整批**——这与原有测试
+`duplicate_tool_key_cannot_replace_a_ticket_and_newer_ingress_stales_it` 钉住的保证一致
+（它钉的正是"更新的 ingress 不能顶掉原票"）。
+
+### 17.4 怎么验的
+
+- **变异 E**：把租期清理改成空操作 → `a_forgotten_tool_ticket_expires_instead_of_leaking`
+  以"过期的票不该再占容量"变红。
+- **变异 F**：把"同票重放"改成一律拒绝 → `replaying_the_same_tool_batch_is_idempotent_while_its_ticket_still_lingers`
+  以"同一张票的重放必须被当成幂等，而不是被自己挡住"变红。
+- 新增两条测试都覆盖两头：**没过期的票仍然占容量/仍可认领**（租期不是提前放行），
+  **过期的票不可认领**（fail-closed），**新票照旧可认领**。
+- 全仓测试（1203 + 418 + 14 + 10）、`fmt`、`clippy`（0 警告）全绿；本机 PG 上 store 集成
+  6/6。删除通知后顺手修掉两处退化成 `if let Err(e) = ... { return Err(e) }` 的 clippy 警告
+  （现在能写成 `?`）。
+
+### 17.5 取舍（写清楚，不假装没有）
+
+- **放弃不再立刻释放**：以前 Core 一放弃就通知宿主撤销，现在最长等一个租期（5 分钟）。代价
+  是这段时间里那张票仍占一格容量、且**理论上**能被一次迟到的调度认领（认领仍要过信封指纹、
+  actor 路由、成员/管理员等全部 fail-closed 检查）。收益是：漏掉任何一条放弃路径都不再永久
+  泄漏——从"可能永远"变成"最多 5 分钟"。
+- **端口少了一个方法**，但宿主多了一条硬要求：**你投机领的东西，寿命由你负责**。这条已经写进
+  架构文档 §140.1 的接入清单，新宿主照着做。

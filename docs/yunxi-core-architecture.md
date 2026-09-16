@@ -3912,7 +3912,7 @@ Telegram / Discord 时，**Core 一行都不该改**。这一章是这条要求�
 | 接缝 | 位置 | 要实现什么 |
 | --- | --- | --- |
 | `ChannelAdapter` | `crates/yunxi-core/src/channel.rs` | `platform_id()`：小写、稳定的平台名（`telegram`）。`PlatformId`（类型在 `crates/yunxi-core/src/identity.rs`）的格式是刻意收窄的 `[a-z][a-z0-9_-]*`——它是存储层用来比较的键，不是显示名，所以大写会被拒绝。`capabilities()`：声明这个宿主**真能执行**的动作（`{Speak, Act}` 的子集）以及它在这个平台上提供的工具 |
-| `ActionPort` | `crates/yunxi-core/src/arbiter.rs` | `execute_expression(&SpeakAction)`：把话（或通话）送出去；**不可确认时必须返回 `ExpressionOutcome::DeliveryIndeterminate`，不许伪造成功**。`execute_act(&ActAction)`：执行宿主声明的能力。`release_unexecuted`：释放宿主自己领走的预留（一次性票据、已占路由、已预留会话槽位）——**必需方法、没有默认实现**，因为漏掉它是**静默泄漏**；没有预留的宿主明写 `yunxi_core::no_host_reservations()`。实现必须幂等，且不得跨外部副作用边界 |
+| `ActionPort` | `crates/yunxi-core/src/arbiter.rs` | **就两个方法**：`execute_expression(&SpeakAction)` 把话（或通话）送出去，**不可确认时必须返回 `ExpressionOutcome::DeliveryIndeterminate`，不许伪造成功**；`execute_act(&ActAction)` 执行宿主声明的能力。**Core 不会逐条通知"这条动作没跑到"**——宿主要为任何自己投机领走的预留（一次性票据、已占路由、已预留会话槽位）**自带租期与自愈**（台账 §17）：放弃路径有几十条，指望每一条都记得通知，等于把泄漏写进架构 |
 | `DeliveryResolver` | `crates/yunxi-core/src/delivery.rs` | `resolve(person_id)`：把 Core 的 `PersonId` 解析成本平台上的投递目标。权威查询没有映射时返回 miss，**不要拿进程内缓存去猜** |
 
 表达与作为是**两个方法、两种返回形状**（台账 §6.4）：它们的失败语义不同，所以"把工具的结果
