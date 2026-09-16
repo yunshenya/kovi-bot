@@ -110,9 +110,9 @@ pub use memory::{
 pub use mind::*;
 pub use model::*;
 pub use open_loop::{
-    MAX_OPEN_LOOP_DEDUPE_KEY_BYTES, MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES,
-    MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopOwner,
-    OpenLoopStatus, OpenLoopValidationError, world_loop_draft,
+    DeferOutcome, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES, MAX_OPEN_LOOP_SALIENCE,
+    MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop, OpenLoopDraft,
+    OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopValidationError, world_loop_draft,
 };
 pub use planner::{
     AffectState, ConversationTurnDirective, DecisionDisposition, DecisionPlan,

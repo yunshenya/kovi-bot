@@ -6,6 +6,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::{PgPool, Postgres};
 use std::time::Duration;
 use uuid::Uuid;
+use yunxi_core::DeferOutcome;
 use yunxi_core::{
     MAX_OPEN_LOOP_SALIENCE, OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus,
     OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, OpenLoopValidationError,
@@ -642,30 +643,21 @@ impl PostgresOpenLoopStore {
             .await?
             .ok_or(OpenLoopStoreError::NotFound { id })?;
         let item = row_to_open_loop(&row)?;
-        if item.status().is_terminal() {
-            return Err(OpenLoopStoreError::InvalidTransition {
-                from: item.status(),
-                to: OpenLoopStatus::Open,
-            });
-        }
-        if item
-            .expires_at()
-            .is_some_and(|expires_at| expires_at <= now)
-        {
-            let row = update_status_row(&mut transaction, id, OpenLoopStatus::Expired, now).await?;
-            let result = row_to_open_loop(&row)?;
-            transaction
-                .commit()
-                .await
-                .map_err(OpenLoopStoreError::storage)?;
-            return Ok(result);
-        }
-        if let (Some(due_at), Some(expires_at)) = (due_at, item.expires_at())
-            && expires_at < due_at
-        {
-            return Err(OpenLoopStoreError::InvalidRequest {
-                reason: OpenLoopValidationError::ExpiryBeforeDue.to_string(),
-            });
+        // **判据在 Core**（`OpenLoop::deferred`）：终态不能推迟、已经过期的**不复活**、
+        // 推迟到过期之后报错。以前这一整段写在每个 store 里，漏掉"已过期"那一条的 store 会把
+        // 错过的承诺重新打开并让它再次触发（台账 §20.3 A6）。store 只按结果写回。
+        match item.deferred(due_at, now).map_err(validation_error)? {
+            DeferOutcome::Expired => {
+                let row =
+                    update_status_row(&mut transaction, id, OpenLoopStatus::Expired, now).await?;
+                let result = row_to_open_loop(&row)?;
+                transaction
+                    .commit()
+                    .await
+                    .map_err(OpenLoopStoreError::storage)?;
+                return Ok(result);
+            }
+            DeferOutcome::Reopened => {}
         }
         let row = query(
             r#"
@@ -760,41 +752,50 @@ impl PostgresOpenLoopStore {
             .begin()
             .await
             .map_err(OpenLoopStoreError::storage)?;
-        let result = query(
+        // 先把卡住的候选行锁住取出来（`SKIP LOCKED`：不跟别的 worker 抢），再逐行用
+        // **Core 的判据**决定回收成什么（过期 → `Expired`，否则回 `Open`）。回收规则的出处
+        // 只有一处：`OpenLoop::stale_recovery`（台账 §20.3 A6）。
+        let rows = query(
             r#"
-            WITH stale AS (
-                SELECT id
-                FROM yunxi_open_loops
-                WHERE status = 'triggered'
-                  AND triggered_at IS NOT NULL
-                  AND triggered_at <= $1
-                ORDER BY triggered_at, id
-                FOR UPDATE SKIP LOCKED
-                LIMIT $2
-            )
-            UPDATE yunxi_open_loops AS item
-            SET status = CASE
-                    WHEN item.expires_at IS NOT NULL AND item.expires_at <= $3 THEN 'expired'
-                    ELSE 'open'
-                END,
-                resolved_at = CASE
-                    WHEN item.expires_at IS NOT NULL AND item.expires_at <= $3
-                        THEN COALESCE(item.resolved_at, $3)
-                    ELSE item.resolved_at
-                END,
-                triggered_at = NULL, updated_at = $3,
-                version = item.version + 1
-            FROM stale
-            WHERE item.id = stale.id
+            SELECT *
+            FROM yunxi_open_loops
+            WHERE status = 'triggered'
+              AND triggered_at IS NOT NULL
+              AND triggered_at <= $1
+            ORDER BY triggered_at, id
+            FOR UPDATE SKIP LOCKED
+            LIMIT $2
             "#,
         )
         .bind(stale_before)
         .bind(limit as i64)
-        .bind(now)
-        .execute(&mut *transaction)
+        .fetch_all(&mut *transaction)
         .await
-        .map_err(OpenLoopStoreError::storage)?
-        .rows_affected() as usize;
+        .map_err(OpenLoopStoreError::storage)?;
+        let mut result = 0usize;
+        for row in rows {
+            let item = row_to_open_loop(&row)?;
+            let Some(status) = item.stale_recovery(now, stale_before) else {
+                continue;
+            };
+            query(
+                r#"
+                UPDATE yunxi_open_loops
+                SET status = $2,
+                    resolved_at = CASE WHEN $2 = 'expired'
+                                       THEN COALESCE(resolved_at, $3) ELSE resolved_at END,
+                    triggered_at = NULL, updated_at = $3, version = version + 1
+                WHERE id = $1
+                "#,
+            )
+            .bind(item.id().into_uuid())
+            .bind(status.as_str())
+            .bind(now)
+            .execute(&mut *transaction)
+            .await
+            .map_err(OpenLoopStoreError::storage)?;
+            result += 1;
+        }
         transaction
             .commit()
             .await

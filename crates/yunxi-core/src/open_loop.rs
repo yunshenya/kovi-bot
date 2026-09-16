@@ -93,6 +93,15 @@ impl FromStr for OpenLoopKind {
     }
 }
 
+/// 一次 `defer` 的结果（判据在 [`OpenLoop::deferred`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferOutcome {
+    /// 重新打开：清掉认领时间，状态回到 `Open`，按新的 `due_at` 再排一次。
+    Reopened,
+    /// 它已经过期了：**不复活**，如实标成 `Expired`。
+    Expired,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenLoopStatus {
@@ -519,7 +528,60 @@ impl OpenLoop {
         )
     }
 
+    /// **推迟（defer）的判据**：一件未结之事被推迟到某个时间点会发生什么。
+    ///
+    /// 这是 Core 的领域规则——"已经错过的未结之事不能被复活"——但以前它写在**每个 store** 里
+    /// （Postgres 一份、CLI 一份，逐字重复）。漏掉"已过期"那一条的 store 会把错过的承诺重新打开
+    /// 并让它再次触发：她会去办一件早就错过的事。
+    ///
+    /// store 只负责 I/O：拿到行（行锁在手）→ 调这里 → 按结果写回。
+    pub fn deferred(
+        &self,
+        due_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<DeferOutcome, OpenLoopValidationError> {
+        if self.status.is_terminal() {
+            return Err(OpenLoopValidationError::InvalidTransition {
+                from: self.status,
+                to: OpenLoopStatus::Open,
+            });
+        }
+        if self.is_expired_at(now) {
+            return Ok(DeferOutcome::Expired);
+        }
+        if let (Some(due_at), Some(expires_at)) = (due_at, self.expires_at)
+            && expires_at < due_at
+        {
+            return Err(OpenLoopValidationError::ExpiryBeforeDue);
+        }
+        Ok(DeferOutcome::Reopened)
+    }
+
+    /// **卡住的认领（stale claim）怎么收**：`None` 表示它不卡（还没到租约，或已经不在触发态）。
+    ///
+    /// 与 [`Self::deferred`] 同一个道理：这条规则以前在每个 store 里各写一遍。
     #[must_use]
+    pub fn stale_recovery(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> Option<OpenLoopStatus> {
+        if self.status != OpenLoopStatus::Triggered {
+            return None;
+        }
+        if self
+            .triggered_at
+            .is_none_or(|triggered_at| triggered_at > stale_before)
+        {
+            return None;
+        }
+        Some(if self.is_expired_at(now) {
+            OpenLoopStatus::Expired
+        } else {
+            OpenLoopStatus::Open
+        })
+    }
+
     pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
         self.is_active() && self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
@@ -704,8 +766,129 @@ pub fn world_loop_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConversationId, PersonId};
-    use chrono::{Duration, Utc};
+    use chrono::{DateTime, Duration, Utc};
+
+    /// 推迟与回收的判据归 Core：两个 store 以前各写一遍，漏掉"已过期"就会让错过的承诺复活。
+    #[test]
+    fn defer_and_recovery_decisions_are_core_rules() {
+        let now = Utc::now();
+        let loop_with = |status: OpenLoopStatus,
+                         due_at: Option<DateTime<Utc>>,
+                         expires_at: Option<DateTime<Utc>>,
+                         triggered_at: Option<DateTime<Utc>>| {
+            OpenLoop::restore(
+                OpenLoopId::new(),
+                OpenLoopOwner::Global,
+                OpenLoopKind::Promise,
+                "提醒她喝水",
+                None,
+                due_at,
+                expires_at,
+                50,
+                status,
+                now,
+                now,
+                None,
+                triggered_at,
+                1,
+                None,
+            )
+            .expect("valid open loop")
+        };
+
+        // 正常推迟：重新打开。
+        let item = loop_with(
+            OpenLoopStatus::Open,
+            Some(now + chrono::Duration::hours(1)),
+            None,
+            None,
+        );
+        assert_eq!(
+            item.deferred(Some(now + chrono::Duration::hours(2)), now),
+            Ok(DeferOutcome::Reopened)
+        );
+        // 已经过期：不复活。
+        let expired = loop_with(
+            OpenLoopStatus::Open,
+            None,
+            Some(now - chrono::Duration::minutes(1)),
+            None,
+        );
+        assert_eq!(
+            expired.deferred(None, now),
+            Ok(DeferOutcome::Expired),
+            "错过的未结之事不能被推迟复活"
+        );
+        // 推迟到过期之后：报错，而不是悄悄接受一个永远不会触发的安排。
+        let bounded = loop_with(
+            OpenLoopStatus::Open,
+            None,
+            Some(now + chrono::Duration::minutes(10)),
+            None,
+        );
+        assert_eq!(
+            bounded.deferred(Some(now + chrono::Duration::hours(1)), now),
+            Err(OpenLoopValidationError::ExpiryBeforeDue)
+        );
+        // 终态不能推迟（终态行必须带 resolved_at，否则连构造都不合法）。
+        let done = OpenLoop::restore(
+            OpenLoopId::new(),
+            OpenLoopOwner::Global,
+            OpenLoopKind::Promise,
+            "提醒她喝水",
+            None,
+            None,
+            None,
+            50,
+            OpenLoopStatus::Resolved,
+            now,
+            now,
+            Some(now),
+            None,
+            1,
+            None,
+        )
+        .expect("valid resolved loop");
+        assert!(matches!(
+            done.deferred(None, now),
+            Err(OpenLoopValidationError::InvalidTransition { .. })
+        ));
+
+        // 回收：不在触发态 / 没到租约 → 不动；到了 → 过期就 Expired，否则回 Open。
+        let stale_before = now - chrono::Duration::minutes(15);
+        assert_eq!(
+            loop_with(OpenLoopStatus::Open, None, None, None).stale_recovery(now, stale_before),
+            None,
+            "没被认领"
+        );
+        let fresh = loop_with(
+            OpenLoopStatus::Triggered,
+            None,
+            None,
+            Some(now - chrono::Duration::minutes(1)),
+        );
+        assert_eq!(fresh.stale_recovery(now, stale_before), None, "还没到租约");
+        let stale = loop_with(
+            OpenLoopStatus::Triggered,
+            None,
+            None,
+            Some(now - chrono::Duration::minutes(30)),
+        );
+        assert_eq!(
+            stale.stale_recovery(now, stale_before),
+            Some(OpenLoopStatus::Open)
+        );
+        let stale_expired = loop_with(
+            OpenLoopStatus::Triggered,
+            None,
+            Some(now - chrono::Duration::minutes(1)),
+            Some(now - chrono::Duration::minutes(30)),
+        );
+        assert_eq!(
+            stale_expired.stale_recovery(now, stale_before),
+            Some(OpenLoopStatus::Expired)
+        );
+    }
 
     #[test]
     fn world_loop_draft_is_bounded_dedupable_and_low_salience() {

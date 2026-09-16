@@ -623,26 +623,20 @@ impl CliCoreState {
                 .position(|item| item.id() == id)
                 .ok_or(CliStateError::OpenLoopNotFound { id })?;
             let item = snapshot.open_loops[index].clone();
-            if item.status().is_terminal() {
-                return Err(CliStateError::OpenLoopTransition {
-                    from: item.status(),
-                    to: OpenLoopStatus::Open,
-                });
-            }
-            if item
-                .expires_at()
-                .is_some_and(|expires_at| expires_at <= now)
+            // **判据在 Core**（`OpenLoop::deferred`）：终态不能推迟、已经过期的**不复活**、
+            // 推迟到过期之后报错。第二份实现以前把这三条各写了一遍（台账 §20.3 A6）。
+            match item
+                .deferred(due_at, now)
+                .map_err(|error| invalid_state(error.to_string()))?
             {
-                let expired = item
-                    .transition(OpenLoopStatus::Expired, now)
-                    .map_err(|error| invalid_state(error.to_string()))?;
-                snapshot.open_loops[index] = expired.clone();
-                return Ok(expired);
-            }
-            if let (Some(due_at), Some(expires_at)) = (due_at, item.expires_at())
-                && due_at > expires_at
-            {
-                return Err(invalid_state("open-loop expiry is before its due time"));
+                yunxi_core::DeferOutcome::Expired => {
+                    let expired = item
+                        .transition(OpenLoopStatus::Expired, now)
+                        .map_err(|error| invalid_state(error.to_string()))?;
+                    snapshot.open_loops[index] = expired.clone();
+                    return Ok(expired);
+                }
+                yunxi_core::DeferOutcome::Reopened => {}
             }
             let reopened = item
                 .transition(OpenLoopStatus::Open, now)
@@ -723,13 +717,13 @@ impl CliCoreState {
             candidates.truncate(limit);
             let recovered = candidates.len();
             for (index, _, _) in candidates {
-                let target = if snapshot.open_loops[index].is_expired_at(now) {
-                    OpenLoopStatus::Expired
-                } else {
-                    OpenLoopStatus::Open
+                // **回收判据同样在 Core**（`OpenLoop::stale_recovery`）：过期就 Expired，
+                // 否则回 Open。这里以前自己写了一遍（台账 §20.3 A6）。
+                let item = snapshot.open_loops[index].clone();
+                let Some(target) = item.stale_recovery(now, stale_before) else {
+                    continue;
                 };
-                snapshot.open_loops[index] = snapshot.open_loops[index]
-                    .clone()
+                snapshot.open_loops[index] = item
                     .transition(target, now)
                     .map_err(|error| invalid_state(error.to_string()))?;
             }
