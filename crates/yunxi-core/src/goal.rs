@@ -7,6 +7,7 @@
 use crate::identity::{ConversationId, GoalId, PersonId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::str::FromStr;
 use thiserror::Error;
 
 pub const MAX_GOAL_TITLE_BYTES: usize = 4 * 1_024;
@@ -50,6 +51,39 @@ pub enum GoalKind {
     System,
 }
 
+impl GoalKind {
+    /// 落盘拼写。**唯一出处**：宿主以前在两张表里各手写一遍
+    /// （`goal_store` 与 `identity_store` 的可携带导出），新增变体会编译通过、然后在读取旧行时
+    /// 运行时报错——和 `MemoryKind`/`OpenLoopKind` 一样，这一份该由 Core 给。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Conversation => "conversation",
+            Self::FollowUp => "follow_up",
+            Self::Project => "project",
+            Self::System => "system",
+        }
+    }
+}
+
+impl FromStr for GoalKind {
+    type Err = GoalValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "personal" => Ok(Self::Personal),
+            "conversation" => Ok(Self::Conversation),
+            "follow_up" => Ok(Self::FollowUp),
+            "project" => Ok(Self::Project),
+            "system" => Ok(Self::System),
+            other => Err(GoalValidationError::UnknownKind {
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalState {
@@ -57,6 +91,35 @@ pub enum GoalState {
     Paused,
     Completed,
     Cancelled,
+}
+
+impl GoalState {
+    /// 落盘拼写（同上：Core 是唯一出处）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl FromStr for GoalState {
+    type Err = GoalValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "active" => Ok(Self::Active),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(GoalValidationError::UnknownState {
+                value: other.to_owned(),
+            }),
+        }
+    }
 }
 
 impl GoalState {
@@ -68,6 +131,10 @@ impl GoalState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GoalValidationError {
+    #[error("unknown goal kind `{value}`")]
+    UnknownKind { value: String },
+    #[error("unknown goal state `{value}`")]
+    UnknownState { value: String },
     #[error("goal title must not be empty")]
     EmptyTitle,
     #[error("goal title is {length} bytes, above maximum {maximum}")]
@@ -400,6 +467,32 @@ fn validate_text(
 
 #[cfg(test)]
 mod tests {
+    /// 落盘拼写是契约：宿主与导出/导入都按它读写。这里逐条钉住，改名必须是有意的。
+    #[test]
+    fn goal_spellings_are_stable() {
+        for (kind, wire) in [
+            (GoalKind::Personal, "personal"),
+            (GoalKind::Conversation, "conversation"),
+            (GoalKind::FollowUp, "follow_up"),
+            (GoalKind::Project, "project"),
+            (GoalKind::System, "system"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(wire.parse::<GoalKind>(), Ok(kind));
+        }
+        for (state, wire) in [
+            (GoalState::Active, "active"),
+            (GoalState::Paused, "paused"),
+            (GoalState::Completed, "completed"),
+            (GoalState::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(state.as_str(), wire);
+            assert_eq!(wire.parse::<GoalState>(), Ok(state));
+        }
+        assert!("unknown".parse::<GoalKind>().is_err());
+        assert!("unknown".parse::<GoalState>().is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -467,6 +467,9 @@ impl MoodSystem {
             content,
             chrono::Utc::now(),
         )
+        // 重要度：宿主的情绪刻度是 1..=10，Core 的记忆刻度是 0..=100，这里的换算是**宿主自创的**
+        // （各宿主可以有自己的情绪模型比例），所以不收回 Core；但它**必然低于保护阈值**——
+        // 情绪是会被后来覆盖的当下状态，不该永远留在库里（审计 A13）。
         .and_then(|draft| draft.with_importance(intensity.clamp(1, 10) * 10))
         .and_then(|draft| draft.with_tags(["情绪", mood]));
         match draft {

@@ -464,44 +464,22 @@ const fn durable_owner(owner: GoalOwner) -> DurableOwner {
     }
 }
 
+/// 落盘拼写的**唯一出处是 Core**（`GoalKind::as_str`）。这里以前自己写了一遍，
+/// 新增变体会编译通过、然后在读取旧行时运行时报错（`_ => Err`）。
 const fn kind_name(kind: GoalKind) -> &'static str {
-    match kind {
-        GoalKind::Personal => "personal",
-        GoalKind::Conversation => "conversation",
-        GoalKind::FollowUp => "follow_up",
-        GoalKind::Project => "project",
-        GoalKind::System => "system",
-    }
+    kind.as_str()
 }
 
 fn parse_kind(value: &str) -> Result<GoalKind, GoalStoreError> {
-    match value {
-        "personal" => Ok(GoalKind::Personal),
-        "conversation" => Ok(GoalKind::Conversation),
-        "follow_up" => Ok(GoalKind::FollowUp),
-        "project" => Ok(GoalKind::Project),
-        "system" => Ok(GoalKind::System),
-        _ => Err(invalid_stored("kind")),
-    }
+    value.parse().map_err(|_| invalid_stored("kind"))
 }
 
 const fn state_name(state: GoalState) -> &'static str {
-    match state {
-        GoalState::Active => "active",
-        GoalState::Paused => "paused",
-        GoalState::Completed => "completed",
-        GoalState::Cancelled => "cancelled",
-    }
+    state.as_str()
 }
 
 fn parse_state(value: &str) -> Result<GoalState, GoalStoreError> {
-    match value {
-        "active" => Ok(GoalState::Active),
-        "paused" => Ok(GoalState::Paused),
-        "completed" => Ok(GoalState::Completed),
-        "cancelled" => Ok(GoalState::Cancelled),
-        _ => Err(invalid_stored("state")),
-    }
+    value.parse().map_err(|_| invalid_stored("state"))
 }
 
 fn row_to_goal(row: &sqlx_postgres::PgRow) -> Result<Goal, GoalStoreError> {

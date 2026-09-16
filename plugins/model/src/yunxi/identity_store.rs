@@ -2685,44 +2685,25 @@ fn validate_portable_open_loop(item: &OpenLoop) -> Result<(), IdentityStoreError
     Ok(())
 }
 
+/// 导出/导入的可携带拼写：**出处是 Core**（`GoalKind::as_str`），这里不再自己列一遍。
 fn portable_goal_kind_name(kind: GoalKind) -> &'static str {
-    match kind {
-        GoalKind::Personal => "personal",
-        GoalKind::Conversation => "conversation",
-        GoalKind::FollowUp => "follow_up",
-        GoalKind::Project => "project",
-        GoalKind::System => "system",
-    }
+    kind.as_str()
 }
 
 fn parse_portable_goal_kind(value: &str) -> Result<GoalKind, IdentityStoreError> {
-    match value {
-        "personal" => Ok(GoalKind::Personal),
-        "conversation" => Ok(GoalKind::Conversation),
-        "follow_up" => Ok(GoalKind::FollowUp),
-        "project" => Ok(GoalKind::Project),
-        "system" => Ok(GoalKind::System),
-        _ => Err(portable_error("stored goal kind is invalid")),
-    }
+    value
+        .parse()
+        .map_err(|_| portable_error("stored goal kind is invalid"))
 }
 
 fn portable_goal_state_name(state: GoalState) -> &'static str {
-    match state {
-        GoalState::Active => "active",
-        GoalState::Paused => "paused",
-        GoalState::Completed => "completed",
-        GoalState::Cancelled => "cancelled",
-    }
+    state.as_str()
 }
 
 fn parse_portable_goal_state(value: &str) -> Result<GoalState, IdentityStoreError> {
-    match value {
-        "active" => Ok(GoalState::Active),
-        "paused" => Ok(GoalState::Paused),
-        "completed" => Ok(GoalState::Completed),
-        "cancelled" => Ok(GoalState::Cancelled),
-        _ => Err(portable_error("stored goal state is invalid")),
-    }
+    value
+        .parse()
+        .map_err(|_| portable_error("stored goal state is invalid"))
 }
 
 fn row_to_portable_goal(row: &sqlx_postgres::PgRow) -> Result<Goal, IdentityStoreError> {
