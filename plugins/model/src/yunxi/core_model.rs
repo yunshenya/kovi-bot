@@ -21,7 +21,7 @@ use crate::model::{
 // `sticker.list` 的注册名（带点；发到 provider 时由 `wire_tool_name` 换成下划线）。
 // 值只有一份、放在素材库那边：宿主链路也要在工具结果上认这个名字，各写一份字面量迟早
 // 会漂开。
-use crate::model::tool_access::CALL_TOOL_NAME;
+use crate::model::tool_access::{CALL_TOOL_NAME, RELATION_TOOL_NAME};
 use crate::sticker_library::TOOL_NAME as STICKER_TOOL_NAME;
 use crate::yunxi::host_perception;
 use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -520,6 +520,19 @@ fn just_completed_sticker_list(kind: &WorldEventKind) -> bool {
     }
 }
 
+/// 被点名（@ / 叫她名字）时给她的**判断依据**，不是硬策略。
+///
+/// 这道提示词取代了原来那道"被点名按关系概率静默"的机械门（2026-09-16 用户口径：
+/// "很像概率机器……应该是她回复前默认调用工具查询那个人的好感度……而不是这种
+/// 机械性的，太冰冷了"）。现在关系不再由代码替她掷骰子，而是她自己查得到的信息。
+///
+/// 只在她手里真有 `relation_lookup` 时才下发（见 `offers_relation_tool_alone`），
+/// 否则她会徒劳地尝试一个挂不出去的工具。
+///
+/// 末句"不要因为关系冷就假装没看见"是这条提示词的**重点**，不是附注：拆门要拆干净
+/// ——关系是判断依据，不是一个更软的静默理由。
+const CORE_ADDRESSED_RELATION_INSTRUCTION: &str = "被点名（@ 你或叫你的名字）就是要回应：这几条是对你说的，默认接住。拿不准该不该接、该用什么语气时，可以先调用 relation_lookup 查一下你和这个人的关系，再自己决定怎么说——关系只是给你参考的依据，不是替你做决定的开关；**不要因为关系冷就假装没看见。**";
+
 /// 普通可见回合要不要单独带上 `sticker.list`。
 ///
 /// 独立成一个函数是为了能单测：这条判定的两端都容易写反——写宽了每个回合都多背一个工具
@@ -534,6 +547,45 @@ fn offers_sticker_tool_alone(
     has_message: bool,
 ) -> bool {
     route == HostModelRoute::Strong && !tool_protocol_authorized && has_message
+}
+
+/// 被点名的群聊回合要不要单独带上 `relation_lookup` 一个工具。
+///
+/// 为什么需要这条：工具原本只在"工具轮"下发（`tool_intent || tool_follow_up`），而
+/// `tool_intent` 是**正文关键词**判出来的（`likely_requires_tool_protocol`）。于是
+/// "她拿不准该不该接某个人"这个最常见的时刻——一句普通的 `@她 在吗`——手里根本没有
+/// 查关系的工具，而拆门要的正是"她回复前默认查一下这个人和她关系好不好"。没有这条，
+/// ③ 的工具形同虚设。
+///
+/// 为什么只带这一个、而不是整套：整套只读工具是每轮几百个 token，而且里面有发私聊、
+/// 建提醒、改群状态这类**有副作用**的动作——在没人要求她的普通群聊回合里把那些挂出去，
+/// 比这个目标大得多。与 `autonomous_call_only` 同一个思路：她要的只是"查一眼关系"。
+///
+/// 判据与 `offers_sticker_tool_alone` 同一套（Strong / 非工具轮 / 有入站消息），另加
+/// "这一轮确实在点名她"：未点名的旁听回合她本来就不该开口，给她这个工具只会诱使她
+/// 为"要不要插句话"多花一轮。被引用的消息也算点名（`addressed_to_agent` 由宿主判定）。
+fn offers_relation_tool_alone(
+    route: HostModelRoute,
+    tool_protocol_authorized: bool,
+    addressed_group_turn: bool,
+) -> bool {
+    route == HostModelRoute::Strong && !tool_protocol_authorized && addressed_group_turn
+}
+
+/// 这一轮是不是"群里有人在点名她"。
+///
+/// 只认群聊：私聊本来就是一对一，没有"要不要接这个人"的判断问题。被引用她那一支由
+/// 宿主的 `addressed_to_agent` 给出（`InboundMessage::from_group` 已按结构化 at /
+/// 正文叫名字 / 引用她判过），这里不重复实现一份判据。
+fn addressed_group_turn(
+    kind: &WorldEventKind,
+    conversation: QqConversation,
+) -> bool {
+    matches!(conversation, QqConversation::Group { .. })
+        && matches!(
+            kind,
+            WorldEventKind::MessageReceived(message) if message.addressed_to_agent
+        )
 }
 
 /// 自主回合要不要**只**带通话这一个工具。
@@ -5395,7 +5447,7 @@ fn intrinsic_capability_available(
 /// 撤回她自己刚发的消息）放开了，以她的身份对外发言或改动共享状态仍然挡住。
 fn core_tool_allowance(
     input: &PlannerInput,
-    sticker_only_turn: bool,
+    single_read_only_tool_turn: bool,
 ) -> tool_access::ToolAllowance {
     use tool_access::ToolAllowance;
     // 档位由 Core 判断（它手里才有"这个任务吃过什么、上一步怎么失败的"），
@@ -5403,10 +5455,10 @@ fn core_tool_allowance(
     // 一样（例如"任何工具失败后一律收窄" vs "结果可能含外人文字才收窄"），
     // 于是**下发给她的工具集**和**真正会执行的工具集**可以不一致。
     //
-    // 只剩一个宿主自己的判断：只因"她可能想发图"才带 `sticker.list` 的回合。
-    // 那不是信任判断，是**这一轮只打算给她一个只读工具**的下发决定，Core
-    // 看不到也不该看到。
-    if sticker_only_turn {
+    // 只剩一个宿主自己的判断：这一轮**只打算给她只读工具**（只因"她可能想发图"
+    // 而带的 `sticker.list`，或只因"群里有人在点名她"而带的 `relation.lookup`）。
+    // 那不是信任判断，是下发决定，Core 看不到也不该看到。
+    if single_read_only_tool_turn {
         return ToolAllowance::ReadOnly;
     }
     // Core 的 ceiling 现在是两个轴（有没有副作用 × 波及多远），宿主的档位只有
@@ -6836,6 +6888,37 @@ impl ModelBackend for KoviModelBackend {
                 native_tool_specs = Some(vec![spec.clone()]);
                 core_tool_registry = Some(registry.clone());
             }
+            // 被点名的群聊回合也单独带 `relation_lookup`：见 `offers_relation_tool_alone`
+            // 的说明——拆门之后"她回复前先查一眼这个人"必须真的做得到。与 sticker
+            // 同时成立时两个都带上（都只读），不是互相覆盖。
+            let relation_only_specs = offers_relation_tool_alone(
+                route_decision.route,
+                tool_protocol_authorized,
+                addressed_group_turn(input.event.kind(), conversation),
+            )
+            .then(tool_registry)
+            .flatten()
+            .and_then(|registry| {
+                registry
+                    .tool_spec_by_name(RELATION_TOOL_NAME)
+                    .map(|spec| (registry, spec))
+            });
+            if let Some((registry, spec)) = relation_only_specs.as_ref() {
+                match native_tool_specs.as_mut() {
+                    Some(specs) => specs.push(spec.clone()),
+                    None => native_tool_specs = Some(vec![spec.clone()]),
+                }
+                core_tool_registry = Some(registry.clone());
+                // 提示词与工具清单同批下发：只给她工具不说这条口径，她不会想到去查；
+                // 只说口径不给工具，她会徒劳地调一个挂不出去的工具。
+                messages.insert(
+                    0,
+                    BotMemory {
+                        role: Roles::System,
+                        content: CORE_ADDRESSED_RELATION_INSTRUCTION.to_owned(),
+                    },
+                );
+            }
             // 自主回合只带通话一个工具。放在 sticker_only 之后、并且**覆盖**它：
             // 两个条件不会同时成立（那个要求 `has_message`，自主回合没有入站消息），
             // 但顺序写死更省心。
@@ -7455,7 +7538,10 @@ impl ModelBackend for KoviModelBackend {
                             ticket,
                             parsed_response.interaction_cues,
                             source_message_id,
-                            core_tool_allowance(input, sticker_only_specs.is_some()),
+                            core_tool_allowance(
+                                input,
+                                sticker_only_specs.is_some() || relation_only_specs.is_some(),
+                            ),
                         )
                         .await
                         else {
@@ -8321,7 +8407,8 @@ mod tests {
         intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
         is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
-        mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
+        addressed_group_turn, mind_context_messages, mind_outgoing_fence_required,
+        offers_relation_tool_alone, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
         parse_intrinsic_autonomous_directive, parse_plain_core_response, parse_qq_conversation,
         plain_text_batch_message_prompt, plain_text_batch_repair_context, pre_model_plan,
@@ -10418,6 +10505,56 @@ mod tests {
         ));
         // Intrinsic 档没有工具通道。
         assert!(!offers_sticker_tool_alone(
+            HostModelRoute::Intrinsic,
+            false,
+            true
+        ));
+    }
+
+    /// 被点名的群聊回合要不要单独带 `relation_lookup`：这是 ③ 那件工具**唯一**的
+    /// 落点，写窄了它就等于不存在。
+    #[test]
+    fn relation_tool_is_offered_on_addressed_group_turns_only() {
+        let message = |addressed: bool| {
+            WorldEventKind::MessageReceived(yunxi_core::MessageReceivedEvent {
+                message_id: yunxi_core::MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: PersonId::new(),
+                content: yunxi_core::MessageContent::text("在吗"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: addressed,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            })
+        };
+        let group = QqConversation::Group { group_id: 1 };
+        let private = QqConversation::Private { user_id: 1 };
+
+        // 被点名的群聊回合：带上（不然"拿不准该不该接"时她手里没有查关系的工具）。
+        assert!(addressed_group_turn(&message(true), group));
+        assert!(offers_relation_tool_alone(
+            HostModelRoute::Strong,
+            false,
+            true
+        ));
+        // 没被点名的旁听回合：不给。她本来就不该开口，给它只会诱使她为"要不要插句话"
+        // 多花一轮模型调用。
+        assert!(!addressed_group_turn(&message(false), group));
+        // 私聊：一对一，没有"要不要接这个人"的判断问题。
+        assert!(!addressed_group_turn(&message(true), private));
+        // 工具轮本来就带全套工具，不需要单独补。
+        assert!(!offers_relation_tool_alone(
+            HostModelRoute::Strong,
+            true,
+            true
+        ));
+        // Intrinsic 档没有工具通道。
+        assert!(!offers_relation_tool_alone(
             HostModelRoute::Intrinsic,
             false,
             true

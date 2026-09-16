@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
 use yunxi_core::{
     IdentityStore, MAX_MEMORY_CONTENT_CHARS, Memory, MemoryDraft, MemoryKind, MemoryQuery,
-    MemoryScope, MemoryStore,
+    MemoryScope, MemoryStore, RelationState,
 };
 
 /// 主动链路读写记忆时打的标签。
@@ -543,6 +543,31 @@ impl PeerContext {
     /// 按 QQ 号读关系快照（调用方只有宿主编号时的便捷入口）。
     pub async fn relation_snapshot(&self, user_id: i64) -> Result<Option<RelationSnapshot>> {
         self.relation(user_id).await
+    }
+
+    /// **五维**关系状态（好感 / 信任 / 熟悉 / 自在 / 张力），QQ 号进来、Core 的
+    /// `RelationState` 出去。
+    ///
+    /// 与 [`Self::relation`] 分开而不是把它加宽：那份 `RelationSnapshot` 是主动链路
+    /// 的**判据**投影（只要等级 + 三维，且字段语义被门限绑死），这里要的是完整原值
+    /// 交给模型自己读——把两者合并会让主动门限跟着关系表加列而漂移。
+    ///
+    /// `None` = 这个人还没有关系行（还没建立关系），**不是**"关系很差"：调用方必须
+    /// 如实说"还没有关系记录"，不能把它当成全零的关系来汇报。
+    pub async fn relation_state(&self, user_id: i64) -> Result<Option<RelationState>> {
+        let Some(MemoryScope::Person(person_id)) = self.person_scope(user_id).await? else {
+            return Ok(None);
+        };
+        let Some(store) = crate::yunxi::relation_store() else {
+            // 关系库没初始化（测试态 / 启动早期）：如实返回"读不到"，不编一个全零。
+            return Ok(None);
+        };
+        // 读到的是**已经过衰减**的值：`PostgresRelationStore::get` 在查询里就应用了
+        // 时间衰减（见 `relation_store` 顶部那段关于 `NOW()` 的说明），与规划器每轮
+        // 看到的关系视图同源。直接用原始行会读出偏高的旧值。
+        yunxi_core::RelationStore::get(store.as_ref(), person_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("读取关系状态失败: {error}"))
     }
 
     /// 最近一次私下互动的时间与累计互动条数——**从事实推导**，不单独维护字段。

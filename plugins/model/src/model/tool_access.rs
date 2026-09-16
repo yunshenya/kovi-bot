@@ -105,6 +105,12 @@ enum BuiltinTool {
     GroupQuestionCancel,
     PrivateContactsSearch,
     PrivateMessageSend,
+    /// 查"我和这个人现在关系怎么样"（五维 + 一句人话解读）。
+    ///
+    /// 替代那道被拆掉的"被点名按关系概率静默"机械门（2026-09-16）：关系不再由代码
+    /// 替她掷骰子，而是变成她自己拿得到的信息——**拿不准该不该接、该用什么语气时
+    /// 先查一眼，然后自己决定**。
+    RelationLookup,
     /// 主动拨一通 QQ 语音电话给**本轮说话的人**。
     ///
     /// 目标不是模型填的参数，而是 Core 动作的 actor 在效果边界上复核出来的 QQ 号
@@ -188,6 +194,8 @@ impl BuiltinTool {
             | Self::StickerList
             | Self::MessageRecallCandidates
             | Self::HealthCheck
+            // 关系五维是宿主自己算出来、按 QQ 号存的行：不含任何外人写的字。
+            | Self::RelationLookup
             // 也是纯查询（查群成员列表）。它原先因为"新工具默认当副作用"而没进白名单，
             // 收窄档里连它都挂不出去——那属于保守默认的误伤，这里一并审掉。
             | Self::GroupMemberSearch => WriteScope::ReadOnly,
@@ -234,6 +242,10 @@ impl BuiltinTool {
                 // 外人写的字。放行它是有意的：电话已经拨出去，接下来她只需要如实说一句，
                 // 不该再因为这条宿主自产的结果把整轮收窄到不能发言。
                 | Self::CallStart
+                // 关系五维同理：宿主自己按相处证据算出来并存的行，不含外人写的字。
+                // 放行它是有意义的——"先查一下关系，再决定怎么开口"必须能在同一轮里
+                // 完成，否则查完就把自己收窄到不能发言，这个工具就白查了。
+                | Self::RelationLookup
         )
     }
 }
@@ -383,6 +395,12 @@ fn push_recall_tool_definitions(definitions: &mut Vec<ToolDefinition>) {
 /// 的收窄。抄字面量的话，改名时那两处不会跟着变，而且失败方式是静默的（工具在清单里
 /// 消失，没有任何报错）。
 pub(crate) const CALL_TOOL_NAME: &str = "call.start";
+
+/// `relation_lookup` 的注册名（带点）。
+///
+/// 与 `CALL_TOOL_NAME` 同一个理由放在这里：宿主链路要按名字认这个工具（普通群聊回合
+/// 单独下发它时要查清单、要据此算档位），而注册表里那一份是字面量。各写一份迟早会漂开。
+pub(crate) const RELATION_TOOL_NAME: &str = "relation.lookup";
 
 /// 主动外呼这个工具的声明。
 ///
@@ -700,6 +718,23 @@ pub(crate) async fn initialize() -> Result<()> {
             "additionalProperties": false
         }),
         source: ToolSource::Builtin(BuiltinTool::PrivateMessageSend),
+    });
+    definitions.push(ToolDefinition {
+        name: RELATION_TOOL_NAME.to_string(),
+        description: "查你和某个人现在的关系怎么样，返回好感、信任、熟悉、自在、张力五个维度的数值和一句人话解读。**拿不准该不该回这个人、该用什么语气对他时，先查一下再自己决定**——关系是给你判断用的依据，不是替你做决定的开关；查出关系冷也不等于要装作没看见。默认查当前正在跟你说话的人，省略 person 即可；只有要查**别人**（群里另一个人）时才填写 person。person 填的是 QQ 号（记忆行里的 `QQ=<号码>`），只能用号认人：名字随时能改，同名不代表同一个人。返回里没有号也不会给你号：要指人请用你平时称呼他的那个名字，不要主动把号码说进正文。还没有关系记录时结果是 relation=none，那表示你们还没建立关系，按刚认识对待即可，不要当成关系很差。"
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "person": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "要查的人的 QQ 号（记忆行里的 `QQ=<号码>`）。省略时查当前正在跟你说话的人；只有要查群里另一个人时才填写。"
+                }
+            },
+            "additionalProperties": false
+        }),
+        source: ToolSource::Builtin(BuiltinTool::RelationLookup),
     });
     definitions.push(ToolDefinition {
         name: "group.question.status".to_string(),
@@ -1857,6 +1892,10 @@ impl ToolSource {
                     | BuiltinTool::GroupQuestionCancel
                     | BuiltinTool::PrivateContactsSearch
                     | BuiltinTool::PrivateMessageSend
+                    // 定时任务里没有"当前说话人"这个落点：不带 person 调用它只能
+                    // 查到无关或空的关系。她要查谁就得显式给号，而定时任务里没有
+                    // 这样的真实场景——不如不给。
+                    | BuiltinTool::RelationLookup
                     | BuiltinTool::HealthCheck
                     | BuiltinTool::MemoryRemember
                     | BuiltinTool::StickerMemoryTeach
@@ -2310,6 +2349,7 @@ async fn execute_builtin(
             })
             .to_string())
         }
+        BuiltinTool::RelationLookup => lookup_relation(&arguments, &tool_context).await,
         BuiltinTool::GroupQuestionStatus => {
             reject_unknown_arguments(&arguments, &["task_id"])?;
             let task_id = optional_positive_i64(&arguments, "task_id")?;
@@ -4637,6 +4677,167 @@ fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 一维关系的呈现：名字、原值、以及把原值读成人话的分档函数。
+type RelationDimension = (&'static str, f64, fn(f64) -> &'static str);
+
+/// `relation_lookup` 的执行体：QQ 号 → 五维关系 + 一句人话解读。
+///
+/// 为什么默认是"当前说话人"而不是必填：她的主要用法是"这条消息拿不准该怎么接，
+/// 先看看我和这个人现在怎么样"——那个"这个人"就是正在跟她说话的人，每轮都要她
+/// 再填一次号纯属多余，也给了她填错号的机会。只有查**群里另一个人**时才需要显式给号。
+///
+/// 输出里**不出现 QQ 号**：身份口径写死了"号只用于认人、不要主动写进正文"
+/// （`CORE_MEMORY_IDENTITY_INSTRUCTION`）。这里连工具结果都不给号，从源头断掉
+/// "她把号码抄进回复"这条路径。要指人，用她平时称呼对方的名字。
+async fn lookup_relation(
+    arguments: &Map<String, Value>,
+    tool_context: &ToolExecutionContext,
+) -> Result<String> {
+    reject_unknown_arguments(arguments, &["person"])?;
+    // 省略 person → 当前说话人。`subject_id` 在私聊里就是对方、在群里是群号，
+    // 所以只用它取默认值，另一条腿交给号本身。
+    let person_user_id = match arguments.get("person") {
+        Some(_) => required_positive_i64(arguments, "person")?,
+        None => match tool_context.destination {
+            MessageDestination::Private(user_id) => user_id,
+            MessageDestination::Group(_) => tool_context.subject_id,
+        },
+    };
+    if person_user_id <= 0 {
+        return Err(anyhow!(
+            "不知道要查谁：这一轮没有可用的说话人。要查别人时请在 person 里填对方的 QQ 号。"
+        ));
+    }
+
+    let Some(peer) = crate::yunxi::peer_context::PeerContext::from_runtime() else {
+        return Err(anyhow!("关系库当前不可用，这次查不到关系"));
+    };
+    let Some(relation) = peer.relation_state(person_user_id).await? else {
+        // "还没有关系行"与"关系很差"必须分开说：生产当天刚清过库，把两者混为一谈
+        // 会让她把每个人都当成陌生人，而用户看到的是"她怎么突然这么冷淡"。
+        return Ok(json!({
+            "relation": "none",
+            "note": "还没有和这个人的关系记录（刚认识，或者还没积累到可以下判断的相处）。按刚认识对待即可。",
+        })
+        .to_string());
+    };
+
+    // 显式标注函数指针类型：五个分档函数各自是**不同的** fn item，不写别名
+    // 编译器推不出数组的元素类型（E0308: expected fn item, found a different fn item）。
+    let dims: [RelationDimension; 5] = [
+        ("好感", f64::from(relation.affinity), affinity_word),
+        ("信任", f64::from(relation.trust), trust_word),
+        ("熟悉", f64::from(relation.familiarity), familiarity_word),
+        ("自在", f64::from(relation.comfort), comfort_word),
+        ("张力", f64::from(relation.tension), tension_word),
+    ];
+    let mut rendered = String::from("关系五维（数值是 -1..1 或 0..1，括号里是它的意思）：\n");
+    for (label, value, describe) in dims {
+        rendered.push_str(&format!(
+            "- {label}：{value:.2}（{}）\n",
+            describe(value)
+        ));
+    }
+    rendered.push_str(&format!("一句话：{}", relation_reading(relation)));
+    Ok(json!({
+        "relation": "available",
+        "dimensions": {
+            "affinity": f64::from(relation.affinity),
+            "trust": f64::from(relation.trust),
+            "familiarity": f64::from(relation.familiarity),
+            "comfort": f64::from(relation.comfort),
+            "tension": f64::from(relation.tension),
+        },
+        "reading": relation_reading(relation),
+        "detail": rendered,
+        "note": "这是给你判断用的依据，不是替你做决定的开关：关系冷也不等于要装作没看见，拿不准时按你自己想不想接来决定。",
+    })
+    .to_string())
+}
+
+/// 把五维压成一句人话。刻意**不做**"该不该回"的结论——那是她自己的判断，
+/// 这里只描述现状（这正是拆掉那道机械门要的东西）。
+fn relation_reading(relation: yunxi_core::RelationState) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("好感{}", affinity_word(f64::from(relation.affinity))));
+    parts.push(format!("信任{}", trust_word(f64::from(relation.trust))));
+    parts.push(format!(
+        "熟悉度{}",
+        familiarity_word(f64::from(relation.familiarity))
+    ));
+    parts.push(format!("相处{}", comfort_word(f64::from(relation.comfort))));
+    if relation.tension >= 0.6 {
+        parts.push("眼下有点僵".to_string());
+    } else if relation.tension >= 0.3 {
+        parts.push("最近有点摩擦".to_string());
+    }
+    parts.join("、")
+}
+
+/// 分档的判据统一放在一处：数值分档只服务"读起来像人话"，不参与任何门控。
+/// 门控（如果有）一律读原值，免得改文案顺手改了行为。
+fn affinity_word(value: f64) -> &'static str {
+    if value >= 0.5 {
+        "挺喜欢"
+    } else if value >= 0.15 {
+        "有好感"
+    } else if value > -0.15 {
+        "一般"
+    } else if value > -0.5 {
+        "有点生分"
+    } else {
+        "不太喜欢"
+    }
+}
+
+fn trust_word(value: f64) -> &'static str {
+    if value >= 0.6 {
+        "很信得过"
+    } else if value >= 0.3 {
+        "还算信得过"
+    } else if value > -0.15 {
+        "一般"
+    } else if value > -0.5 {
+        "不太放心"
+    } else {
+        "信不过"
+    }
+}
+
+fn familiarity_word(value: f64) -> &'static str {
+    if value >= 0.7 {
+        "很熟"
+    } else if value >= 0.4 {
+        "挺熟"
+    } else if value >= 0.15 {
+        "有点熟"
+    } else {
+        "还不熟"
+    }
+}
+
+fn comfort_word(value: f64) -> &'static str {
+    if value >= 0.6 {
+        "很自在"
+    } else if value >= 0.2 {
+        "还算自在"
+    } else if value > -0.2 {
+        "一般"
+    } else {
+        "有点别扭"
+    }
+}
+
+fn tension_word(value: f64) -> &'static str {
+    if value < 0.3 {
+        "没什么紧张"
+    } else if value < 0.6 {
+        "有点摩擦"
+    } else {
+        "正僵着"
+    }
+}
+
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
@@ -5121,13 +5322,95 @@ mod tests {
         );
     }
 
+    /// `relation_lookup` 的档位与边界：只读、不含外人写的字、定时任务里不出现。
+    ///
+    /// 三条都直接决定她在线上能不能用成：归错档，跟进轮里它会莫名消失（"查完关系
+    /// 就不能说话了"）；`result_may_carry_foreign_text` 归 true，则查完关系整轮被收窄
+    /// 到不能发言——那等于这个工具白查。
+    #[test]
+    fn the_relation_tool_is_read_only_and_stays_out_of_scheduled_turns() {
+        let source = ToolSource::Builtin(BuiltinTool::RelationLookup);
+        assert_eq!(source.write_scope(), WriteScope::ReadOnly);
+        assert!(
+            !source.result_may_carry_foreign_text(),
+            "关系五维是宿主按相处证据自己算的行，不含任何外人写的字"
+        );
+        assert!(
+            !source.available_for_scheduled(),
+            "定时任务里没有'当前说话人'这个落点，不给这个工具"
+        );
+        assert!(!source.admin_only(), "被点名的普通成员也该查得到关系");
+        assert!(!source.main_admin_only());
+        // 群聊与私聊都可用：判据里的 `_ => true` 分支就是"不限上下文"。
+        assert!(source.available_for_context(MessageDestination::Group(1), false));
+        assert!(source.available_for_context(MessageDestination::Private(1), false));
+    }
+
+    /// 五维的分档文案必须覆盖到每一维的每一档，且**不产出"该不该回"的结论**。
+    ///
+    /// 后者是拆门这件事的核心：关系读数只描述现状，判断权在她手里。所以这里同时钉住
+    /// "解读里不出现回/不理/静默这类动作结论"——文案一旦滑回"关系差就别回"，拆掉的
+    /// 那道机械门就从前门换到后门回来了。
+    #[test]
+    fn relation_words_describe_state_without_dictating_a_reply() {
+        // 每一维的每一档都要落到不同的说法上（分档写漏会静默退化成同一个词）。
+        for (f, ladder) in [
+            (
+                super::affinity_word as fn(f64) -> &'static str,
+                [-1.0, -0.3, 0.0, 0.3, 1.0],
+            ),
+            (super::trust_word as fn(f64) -> &'static str, [-1.0, -0.3, 0.0, 0.5, 1.0]),
+            (super::familiarity_word as fn(f64) -> &'static str, [0.0, 0.2, 0.5, 1.0, 1.0]),
+            (super::comfort_word as fn(f64) -> &'static str, [-0.5, 0.0, 0.4, 1.0, 1.0]),
+            (super::tension_word as fn(f64) -> &'static str, [0.0, 0.4, 0.9, 1.0, 1.0]),
+        ] {
+            for value in ladder {
+                assert!(!f(value).is_empty(), "分档文案不能为空（值 {value}）");
+            }
+        }
+        assert_eq!(super::affinity_word(0.0), "一般");
+        assert_eq!(super::tension_word(0.0), "没什么紧张");
+        assert_eq!(super::tension_word(0.9), "正僵着");
+        // 张力的三档互相不同：它正是"闹别扭"最该有区分度的那一维。
+        assert_ne!(super::tension_word(0.0), super::tension_word(0.4));
+        assert_ne!(super::tension_word(0.4), super::tension_word(0.9));
+
+        let person = yunxi_core::PersonId::new();
+        let reading = super::relation_reading(yunxi_core::RelationState {
+            person_id: person,
+            familiarity: 0.5,
+            affinity: 0.3,
+            trust: 0.2,
+            comfort: 0.1,
+            tension: 0.0,
+        });
+        for banned in ["回", "不理", "静默", "别理"] {
+            assert!(
+                !reading.contains(banned),
+                "关系解读只描述现状，不该给出'要不要回'的结论，但出现了「{banned}」：{reading}"
+            );
+        }
+        assert!(reading.contains("好感"), "解读必须覆盖好感：{reading}");
+        assert!(reading.contains("信任"), "解读必须覆盖信任：{reading}");
+
+        // 高张力要出现在解读里：那是"眼下正僵"最该被看见的信号。
+        let tense = super::relation_reading(yunxi_core::RelationState {
+            person_id: person,
+            familiarity: 0.5,
+            affinity: 0.3,
+            trust: 0.2,
+            comfort: 0.1,
+            tension: 0.7,
+        });
+        assert!(tense.contains("僵"), "张力高时必须读得出来：{tense}");
+    }
+
     /// 外呼工具是否声明，只看通话通道这个开关——不看别的东西，也不硬编码。
     ///
     /// 声明出去就等于告诉 Core"宿主能打电话"（能力快照与效果声明都从注册表来），
     /// 所以开关必须真的被读，而不是恒真。
     #[test]
-    fn the_call_tool_availability_follows_the_call_channel_switch() {
-        let config = crate::config::get();
+    fn the_call_tool_availability_follows_the_call_channel_switch() {        let config = crate::config::get();
         let call = config.qq_call();
         assert_eq!(
             call_channel_configured(),
