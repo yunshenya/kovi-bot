@@ -94,6 +94,7 @@ jobs:
       # 所以单独跑一次，避免和并行用例互相看见对方的配置。
       - name: Run world-model gating test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::world_model_gating_tests::disabled_world_model_records_nothing
           cargo test -p model --lib --locked
           yunxi::world_model_gating_tests::disabled_world_model_records_nothing
           -- --ignored --exact
@@ -102,6 +103,7 @@ jobs:
       # 字节"（image 段 + `base64://`）。同样需要改进程级配置，所以也单独跑一次。
       - name: Run sticker library delivery test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh sticker_library::tests::configured_library_renders_a_sendable_image_segment
           cargo test -p model --lib --locked
           sticker_library::tests::configured_library_renders_a_sendable_image_segment
           -- --ignored --exact
@@ -110,6 +112,7 @@ jobs:
       # 越界路径被拒 → 删除），同样要改进程级配置。
       - name: Run sticker admin API test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh admin::sticker_api::tests::sticker_api_round_trips_over_http
           cargo test -p model --lib --locked
           admin::sticker_api::tests::sticker_api_round_trips_over_http
           -- --ignored --exact
@@ -118,6 +121,7 @@ jobs:
         env:
           REDIS_URL: redis://127.0.0.1:6379/15
         run: >-
+          ./scripts/ci-assert-tests-ran.sh redis_runtime_store_round_trips_through_the_black_box_api
           cargo test -p model --features integration-tests --test boundary_integration --locked
           redis_runtime_store_round_trips_through_the_black_box_api -- --ignored --exact
 
@@ -125,6 +129,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh memory::tests::normalized_postgres_storage_round_trips
           cargo test -p model --lib --locked
           memory::tests::normalized_postgres_storage_round_trips -- --ignored --exact
 
@@ -132,6 +137,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::identity_store::tests::postgres_identity_mapping_is_stable_and_race_safe
           cargo test -p model --lib --locked
           yunxi::identity_store::tests::postgres_identity_mapping_is_stable_and_race_safe -- --ignored --exact
 
@@ -148,7 +154,8 @@ jobs:
             yunxi::executive_store::tests::postgres_global_erasure_generation_rejects_stale_writer_and_allows_new_writer \
             yunxi::executive_store::tests::replaying_a_decision_record_is_idempotent_and_changed_replays_conflict
           do
-            cargo test -p model --lib --locked "$test" -- --ignored --exact
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
       - name: Run Yunxi Core store integration tests
@@ -187,7 +194,8 @@ jobs:
             yunxi::delivery_ledger::tests::postgres_conversation_deletion_blocks_then_rejects_a_send_commit \
             yunxi::memory_migration::tests::postgres_backfill_is_idempotent_and_rollback_keeps_legacy_rows
           do
-            cargo test -p model --lib --locked "$test" -- --ignored --exact
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
       - name: Run reminder claim integration test
@@ -199,13 +207,15 @@ jobs:
             reminders::tests::postgres_claim_is_atomic_across_concurrent_workers \
             reminders::tests::postgres_restart_settles_expired_sending_without_replay
           do
-            cargo test -p model --lib --locked "$test" -- --ignored --exact
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
       - name: Run agent goal idempotency integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh agent_runtime::tests::postgres_goal_reservation_is_atomic_and_idempotent
           cargo test -p model --lib --locked
           agent_runtime::tests::postgres_goal_reservation_is_atomic_and_idempotent -- --ignored --exact
 
@@ -218,13 +228,15 @@ jobs:
             agent_tasks::tests::postgres_task_reservation_is_atomic_and_event_recording_is_idempotent \
             agent_tasks::tests::postgres_report_send_gate_is_fail_closed_on_failure_and_restart
           do
-            cargo test -p model --lib --locked "$test" -- --ignored --exact
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
       - name: Run agent run concurrency integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
+          ./scripts/ci-assert-tests-ran.sh agent_runs::tests::postgres_run_creation_and_claim_are_atomic
           cargo test -p model --lib --locked
           agent_runs::tests::postgres_run_creation_and_claim_are_atomic -- --ignored --exact
 
@@ -232,6 +244,7 @@ jobs:
         env:
           REDIS_URL: redis://127.0.0.1:6379/15
         run: >-
+          ./scripts/ci-assert-tests-ran.sh redis_store::tests::redis_runtime_store_round_trips
           cargo test -p model --lib --locked
           redis_store::tests::redis_runtime_store_round_trips -- --ignored --exact
 
