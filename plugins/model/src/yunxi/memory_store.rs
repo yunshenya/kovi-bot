@@ -1221,6 +1221,157 @@ mod tests {
             });
     }
 
+    /// 临时只读诊断（不提交）：用生产真实库 + 生产 embed 服务，逐个查询比对
+    /// "接查询词（新）"与"旧行为（词面/语义相关集 + 补满背景）"的候选集差异。
+    ///
+    /// 只读，不写任何行。`KOVI_DIAG_QUERIES` 用 `||` 分隔查询词；
+    /// `KOVI_DIAG_LIMIT` 给 limit（默认 32）。
+    #[test]
+    #[ignore = "manual production diagnostic"]
+    fn production_recall_diagnostic_is_read_only() {
+        let queries: Vec<String> = std::env::var("KOVI_DIAG_QUERIES")
+            .expect("set KOVI_DIAG_QUERIES")
+            .split("||")
+            .map(str::to_owned)
+            .collect();
+        let limit: usize = std::env::var("KOVI_DIAG_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(32);
+        kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async move {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities.initialize_schema().await.expect("identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store.initialize_schema().await.expect("memory schema");
+                // 不用 `recall_embedding_client()`：它走全局配置（测试态路径写死在构建机的
+                // 源码目录里），在服务器上必然 panic。诊断直接按环境变量建客户端。
+                let embedding = Some(EmbeddingClient::with_endpoint(
+                    &std::env::var("KOVI_DIAG_EMBED_URL")
+                        .unwrap_or_else(|_| "http://127.0.0.1:6112".to_owned()),
+                    &std::env::var("KOVI_DIAG_EMBED_MODEL")
+                        .unwrap_or_else(|_| "bge-small-zh-v1.5".to_owned()),
+                ));
+                println!(
+                    "DIAG embedding_client={}",
+                    embedding.as_ref().map(|c| c.model()).unwrap_or("<none>")
+                );
+
+                let scopes: Vec<(String, OptionalUuid)> = match std::env::var("KOVI_DIAG_SCOPE")
+                {
+                    Ok(raw) => vec![("given".to_owned(), OptionalUuid::parse(&raw))],
+                    Err(_) => {
+                        let rows = query(
+                            "SELECT scope_kind, scope_id::text AS scope_id, COUNT(*) AS n
+                             FROM yunxi_memories GROUP BY 1, 2 ORDER BY n DESC",
+                        )
+                        .fetch_all(&pool)
+                        .await
+                        .expect("scope list");
+                        rows.into_iter()
+                            .map(|row| {
+                                let kind: String = row.get("scope_kind");
+                                let id: Option<String> = row.get("scope_id");
+                                let n: i64 = row.get("n");
+                                (format!("{kind}/{}/{n}rows", id.as_deref().unwrap_or("global")), OptionalUuid::parse(
+                                    id.as_deref().unwrap_or(""),
+                                ))
+                            })
+                            .collect()
+                    }
+                };
+                for (label, scope) in scopes {
+                    let Some(memory_scope) = scope.to_scope() else {
+                        continue;
+                    };
+                    for text in &queries {
+                        let new_query =
+                            MemoryQuery::new_truncating(memory_scope, text.clone(), limit);
+                        let new_result = store.recall(&new_query).await.expect("new recall");
+                        // 旧行为 = 只取"相关集"、不补背景。用同一套相关集逻辑手工重建：
+                        // 词面命中 ∪ 语义命中（都过阈值）。
+                        let semantic = match embedding.as_ref() {
+                            Some(client) => store
+                                .semantic_candidates(
+                                    &mut pool.begin().await.expect("tx"),
+                                    client,
+                                    memory_scope,
+                                    text,
+                                    0,
+                                    memory_candidate_limit(limit),
+                                )
+                                .await
+                                .expect("semantic"),
+                            None => Vec::new(),
+                        };
+                        let semantic_ids: std::collections::HashSet<Uuid> =
+                            semantic.iter().map(|(id, _)| *id).collect();
+                        let rows = query(
+                            "SELECT id, content FROM yunxi_memories
+                             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                             ORDER BY occurred_at DESC, id DESC",
+                        )
+                        .bind(match memory_scope {
+                            MemoryScope::Person(_) => "person",
+                            MemoryScope::Conversation(_) => "conversation",
+                            MemoryScope::Global => "global",
+                        })
+                        .bind(scope.0.clone())
+                        .fetch_all(&pool)
+                        .await
+                        .expect("lexical scan");
+                        let mut related: Vec<Uuid> = Vec::new();
+                        for row in rows {
+                            let id: Uuid = row.get("id");
+                            let content: String = row.get("content");
+                            if semantic_ids.contains(&id)
+                                || text_relevance(&content, &[], text) > 0
+                            {
+                                related.push(id);
+                            }
+                        }
+                        let new_ids: std::collections::HashSet<Uuid> =
+                            new_result.iter().map(|m| m.id().into_uuid()).collect();
+                        let related_set: std::collections::HashSet<Uuid> =
+                            related.iter().copied().collect();
+                        let overlap = new_ids.intersection(&related_set).count();
+                        println!(
+                            "DIAG scope={label} query={text:?} new={} semantic_hits={} lexical_or_semantic={} overlap_with_related={} new_only={} related_only={}",
+                            new_result.len(),
+                            semantic_ids.len(),
+                            related.len(),
+                            overlap,
+                            new_ids.len() - overlap,
+                            related.len().saturating_sub(overlap),
+                        );
+                    }
+                }
+            });
+    }
+
+    /// 诊断用的作用域参数（`global` / 空值 / 具体 uuid）。
+    struct OptionalUuid(Option<Uuid>);
+
+    impl OptionalUuid {
+        fn parse(raw: &str) -> Self {
+            Self(Uuid::parse_str(raw).ok())
+        }
+
+        fn to_scope(&self) -> Option<MemoryScope> {
+            Some(match self.0 {
+                Some(value) => MemoryScope::Conversation(ConversationId::from_uuid(value)),
+                None => MemoryScope::Global,
+            })
+        }
+    }
+
     #[test]
     fn memory_candidate_window_stays_bounded() {
         assert_eq!(memory_candidate_limit(1), 4);

@@ -388,11 +388,21 @@ impl ModelConfig {
     }
 
     fn config_path() -> PathBuf {
+        // 测试默认读仓库根目录的 `bot.conf.toml`（`cargo test` 时进程在包目录下，
+        // 用编译期常量指回源码树最直接）。但那个路径是**编译机**上的绝对路径：
+        // 测试二进制一旦离开构建目录（例如交叉编译后在服务器上跑诊断），路径就
+        // 不存在，配置加载会直接 panic。所以编译期路径不存在时退回当前目录——
+        // "在哪儿跑就读哪儿的配置"，与生产分支一致。
         #[cfg(test)]
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bot.conf.toml");
+        {
+            let build_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bot.conf.toml");
+            if build_path.exists() {
+                return build_path;
+            }
+            return PathBuf::from("bot.conf.toml");
+        }
         #[cfg(not(test))]
-        let path = PathBuf::from("bot.conf.toml");
-        path
+        PathBuf::from("bot.conf.toml")
     }
 }
 
