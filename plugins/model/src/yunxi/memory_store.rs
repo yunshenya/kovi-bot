@@ -238,6 +238,39 @@ impl PostgresMemoryStore {
         Ok(expired + capped)
     }
 
+    /// **记忆总数**（Core 的表）。
+    ///
+    /// 健康检查用它做"超过配置上限了吗"的判据。legacy 那套数的是内存快照，
+    /// 而真相在库里。
+    pub(crate) async fn memory_count(&self) -> anyhow::Result<u64> {
+        let count: i64 = sqlx_core::query_scalar::query_scalar::<Postgres, i64>(
+            "SELECT COUNT(*) FROM yunxi_memories",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(count.max(0)).unwrap_or(u64::MAX))
+    }
+
+    /// 记忆库占用的磁盘字节（表 + 索引 + TOAST）。
+    ///
+    /// 算上向量表：它按 `(记忆, 模型)` 存，换一次模型就多一整份，是这张库最容易
+    /// 悄悄长大的一部分——容量看板不该漏掉它。
+    pub(crate) async fn storage_size_bytes(&self) -> u64 {
+        let size = sqlx_core::query_scalar::query_scalar::<Postgres, i64>(
+            "SELECT pg_total_relation_size('yunxi_memories')
+                  + COALESCE(pg_total_relation_size('yunxi_memory_embeddings'), 0)",
+        )
+        .fetch_one(&self.pool)
+        .await;
+        match size {
+            Ok(size) => u64::try_from(size).unwrap_or(0),
+            Err(error) => {
+                kovi::log::warn!("读取 Core 记忆库容量失败: {error}");
+                0
+            }
+        }
+    }
+
     /// 回填缺失的记忆向量：一次最多 `embedding_backfill_batch` 条。
     ///
     /// 为什么必须有：向量是语义检索上线**之后**才有的，既有记忆一条都没有向量。

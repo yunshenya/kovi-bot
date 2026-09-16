@@ -3928,7 +3928,7 @@ async fn health_check() -> Result<String> {
     let model_auth = !server_config.requires_auth() || server_config.resolved_api_key().is_some();
 
     let memory_status = kovi::tokio::time::timeout(Duration::from_secs(4), async {
-        let mut checker = HealthChecker::new(Arc::clone(&MEMORY_MANAGER));
+        let mut checker = HealthChecker::new();
         Ok::<_, anyhow::Error>(checker.check_health().await)
     })
     .await

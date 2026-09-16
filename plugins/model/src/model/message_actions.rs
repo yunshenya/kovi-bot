@@ -17,7 +17,7 @@ use super::reply::{
 };
 use super::reply_disposition::ReplyDisposition;
 use crate::group_access;
-use crate::memory::BotPersonality;
+use crate::yunxi::bot_state::BotPersonality;
 use kovi::{Message, RuntimeBot};
 use rand::RngExt;
 
@@ -697,10 +697,10 @@ mod tests {
         MessageDestination, ReplyPlan, bubbles_are_near_duplicates, follow_up_delay_millis,
         normalize_legacy_message_text, split_reply,
     };
-    use crate::memory::BotPersonality;
     use crate::model::interrupt::ReplyScope;
     use crate::model::reply::{ReplyActionCall, ReplyTurn};
     use crate::model::reply_disposition::ReplyDisposition;
+    use crate::yunxi::bot_state::BotPersonality;
     use serde_json::{Value, json};
 
     /// 造一轮"正文 + `reply_action` 工具参数"的模型产物。

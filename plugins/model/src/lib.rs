@@ -1018,9 +1018,8 @@ async fn main() {
             }
         });
 
-        let health_memory_manager = Arc::clone(&memory::MEMORY_MANAGER);
         kovi::tokio::spawn(async move {
-            let mut health_checker = health_check::HealthChecker::new(health_memory_manager);
+            let mut health_checker = health_check::HealthChecker::new();
             health_checker.start_health_monitoring().await;
         });
 

@@ -6,12 +6,57 @@
 //! - 系统状态报告
 //! - 警告和错误检测
 
-use crate::memory::MemoryManager;
 use chrono::Local;
 use kovi::tokio::time::sleep;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::time::Duration;
+
+/// Core 存储是否可用（连接池能应答即可）。
+async fn check_core_storage_health() -> Result<(), String> {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_string());
+    };
+    sqlx_core::query::query("SELECT 1")
+        .execute(pool)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("PostgreSQL 存储不可用: {error}"))
+}
+
+/// 档案类记忆的条数：`person` 作用域算"用户档案"，`conversation` 作用域算"群档案"。
+async fn profile_counts() -> (usize, usize) {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
+        return (0, 0);
+    };
+    let rows: Result<Vec<(String, i64)>, _> = sqlx_core::query::query(
+        "SELECT scope_kind, COUNT(*) AS count FROM yunxi_memories
+         WHERE kind = 'profile' GROUP BY scope_kind",
+    )
+    .fetch_all(pool)
+    .await
+    .map(|rows| {
+        use sqlx_core::row::Row;
+        rows.iter()
+            .filter_map(|row| {
+                Some((
+                    row.try_get::<String, _>("scope_kind").ok()?,
+                    row.try_get::<i64, _>("count").ok()?,
+                ))
+            })
+            .collect()
+    });
+    let mut user = 0_usize;
+    let mut group = 0_usize;
+    for (kind, count) in rows.unwrap_or_default() {
+        let count = usize::try_from(count.max(0)).unwrap_or(0);
+        match kind.as_str() {
+            "person" => user += count,
+            "conversation" => group += count,
+            _ => {}
+        }
+    }
+    (user, group)
+}
 
 /// 健康状态结构体
 ///
@@ -33,7 +78,7 @@ pub struct HealthStatus {
 /// 内存使用情况结构体
 ///
 /// 记录各种类型记忆的使用情况
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct MemoryUsage {
     /// 总记忆数量
     pub total_memories: usize,
@@ -45,24 +90,26 @@ pub struct MemoryUsage {
     pub storage_size_bytes: u64,
 }
 
+/// 健康检查器。
+///
+/// 没有依赖注入：读数全部来自 Core（`yunxi::memory_store` / 连接池）。
+/// 它原先持有 `MemoryManager` 只为拿"内存快照有多少条"——而真相在库里。
+#[derive(Default)]
 pub struct HealthChecker {
-    memory_manager: Arc<MemoryManager>,
     last_health_status: Option<HealthStatus>,
 }
 
 impl HealthChecker {
-    pub fn new(memory_manager: Arc<MemoryManager>) -> Self {
-        Self {
-            memory_manager,
-            last_health_status: None,
-        }
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub async fn check_health(&mut self) -> HealthStatus {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
-        if let Err(error) = self.memory_manager.check_storage_health().await {
-            errors.push(error.to_string());
+        if let Err(error) = check_core_storage_health().await {
+            errors.push(error);
         }
 
         let server_config = crate::config::get().server_config().clone();
@@ -110,16 +157,18 @@ impl HealthChecker {
     }
 
     async fn check_memory_usage(&self) -> MemoryUsage {
-        let (total_memories, user_profiles, group_profiles) =
-            self.memory_manager.runtime_counts().await;
-
-        let storage_size_bytes = self.memory_manager.storage_size_bytes().await;
-
+        let Some(store) = crate::yunxi::memory_store() else {
+            return MemoryUsage::default();
+        };
+        let total_memories = store.memory_count().await.unwrap_or(0) as usize;
+        // 档案与群档案现在是 Core 记忆的两类（`kind = 'profile'`），不再各占一张表：
+        // 以前那两个数字数的是 legacy 表，Core 接管后它们会恒为 0。
+        let (user_profiles, group_profiles) = profile_counts().await;
         MemoryUsage {
             total_memories,
             user_profiles,
             group_profiles,
-            storage_size_bytes,
+            storage_size_bytes: store.storage_size_bytes().await,
         }
     }
 

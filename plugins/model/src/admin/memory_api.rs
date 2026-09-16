@@ -31,13 +31,6 @@ const MAX_LIMIT: i64 = 200;
 const DEFAULT_LIMIT: i64 = 40;
 /// 合并多种类型时，每种类型最多先取多少条参与归并排序。
 const PER_KIND_FETCH: i64 = 200;
-/// 旧版长期记忆在 `KINDS` 里的键。它和其它类型的作用域语义不同（QQ 作用域而非
-/// person 作用域），凡是按人物筛记录的地方都要单独认它。
-const LEGACY_MEMORY_KEY: &str = "legacy_memory";
-/// 离线 Memory v2 backfill 的账本表（`legacy_id` → `target_id`）。它不是可浏览的
-/// 记录类型，只在判定"这条旧记忆有没有 v2 副本"时用到。
-const MIGRATION_LEDGER_TABLE: &str = "yunxi_memory_migration_items";
-
 /// 一种可浏览的记录类型。
 struct RecordKind {
     key: &'static str,
@@ -128,25 +121,6 @@ const KINDS: &[RecordKind] = &[
         mentioned_expr: "t.created_at",
         refs_expr: "ARRAY[]::text[]",
     },
-    RecordKind {
-        key: LEGACY_MEMORY_KEY,
-        label: "旧版记忆",
-        table: "kovi_bot_memories",
-        id_expr: "t.id",
-        // 这一列只是分类标签（如 private_chat），正文在 payload 里。
-        title_expr: "COALESCE(NULLIF(t.payload->>'content', ''), t.context)",
-        body_expr: "COALESCE(NULLIF(t.payload->>'content', ''), t.context)",
-        search_expr: "t.context || ' ' || t.payload::text",
-        time_expr: "t.occurred_at",
-        scope_kind_expr: "CASE t.scope_type WHEN 'private' THEN 'qq' WHEN 'group' THEN 'qq_group' ELSE '' END",
-        scope_id_expr: "COALESCE(t.subject_id::text, '')",
-        status_expr: "COALESCE(t.payload->>'memory_type', '')",
-        weight_expr: "t.importance",
-        tags_expr: "jsonb_build_array(COALESCE(t.payload->>'memory_type', 'memory'))",
-        entity_expr: "NULL",
-        mentioned_expr: "t.occurred_at",
-        refs_expr: "ARRAY[]::text[]",
-    },
     mind_kind!("episode", "情节", "yunxi_episodes", "情节", "NULL"),
     mind_kind!("belief", "信念", "yunxi_beliefs", "信念", "NULL"),
     mind_kind!(
@@ -226,60 +200,6 @@ const KINDS: &[RecordKind] = &[
         mentioned_expr: "t.updated_at",
         refs_expr: "ARRAY[]::text[]",
     },
-    RecordKind {
-        key: "user_profile",
-        label: "用户档案",
-        table: "kovi_bot_user_profiles",
-        id_expr: "t.user_id",
-        title_expr: "COALESCE(t.payload->>'name', t.payload->>'nickname', 'QQ ' || t.user_id)",
-        body_expr: "t.payload::text",
-        search_expr: "t.payload::text",
-        time_expr: "t.updated_at",
-        scope_kind_expr: "'qq'",
-        scope_id_expr: "t.user_id::text",
-        status_expr: "''",
-        weight_expr: "NULL",
-        tags_expr: "'[]'::jsonb",
-        entity_expr: "COALESCE(t.payload->>'nickname', 'QQ ' || t.user_id)",
-        mentioned_expr: "t.updated_at",
-        refs_expr: "ARRAY[]::text[]",
-    },
-    RecordKind {
-        key: "group_profile",
-        label: "群档案",
-        table: "kovi_bot_group_profiles",
-        id_expr: "t.group_id",
-        title_expr: "COALESCE(t.payload->>'name', '群 ' || t.group_id)",
-        body_expr: "t.payload::text",
-        search_expr: "t.payload::text",
-        time_expr: "t.updated_at",
-        scope_kind_expr: "'qq_group'",
-        scope_id_expr: "t.group_id::text",
-        status_expr: "''",
-        weight_expr: "NULL",
-        tags_expr: "'[]'::jsonb",
-        entity_expr: "COALESCE(t.payload->>'name', '群 ' || t.group_id)",
-        mentioned_expr: "t.updated_at",
-        refs_expr: "ARRAY[]::text[]",
-    },
-    RecordKind {
-        key: "summary",
-        label: "会话摘要",
-        table: "kovi_bot_conversation_summaries",
-        id_expr: "t.summary_key",
-        title_expr: "t.summary_key",
-        body_expr: "t.summary",
-        search_expr: "t.summary_key || ' ' || t.summary",
-        time_expr: "t.updated_at",
-        scope_kind_expr: "''",
-        scope_id_expr: "t.summary_key",
-        status_expr: "''",
-        weight_expr: "NULL",
-        tags_expr: "'[]'::jsonb",
-        entity_expr: "NULL",
-        mentioned_expr: "t.updated_at",
-        refs_expr: "ARRAY[]::text[]",
-    },
 ];
 
 fn kind_meta(key: &str) -> Result<&'static RecordKind, ApiError> {
@@ -290,9 +210,16 @@ fn kind_meta(key: &str) -> Result<&'static RecordKind, ApiError> {
 }
 
 fn database_pool() -> Result<&'static PgPool, ApiError> {
-    crate::memory::MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| ApiError::unavailable("PostgreSQL 记忆连接池尚未初始化，记忆功能不可用"))
+    crate::yunxi::database::pool_ref()
+        .ok_or_else(|| ApiError::unavailable("PostgreSQL 连接池尚未初始化，记忆功能不可用"))
+}
+
+/// Core 记忆库的磁盘占用（表 + 索引 + TOAST，含向量表）。
+async fn core_storage_size_bytes() -> u64 {
+    match crate::yunxi::memory_store() {
+        Some(store) => store.storage_size_bytes().await,
+        None => 0,
+    }
 }
 
 fn clamp_limit(limit: Option<i64>) -> i64 {
@@ -334,7 +261,6 @@ async fn existing_tables(pool: &PgPool) -> Result<BTreeSet<String>, ApiError> {
                 "yunxi_conversations",
                 "yunxi_relations",
                 "yunxi_affect_states",
-                MIGRATION_LEDGER_TABLE,
             ]
             .into_iter()
             .map(str::to_string),
@@ -617,25 +543,15 @@ pub(crate) async fn people(Query(params): Query<PeopleQuery>) -> Result<Json<Val
     })))
 }
 
-/// 人物列表的 SQL。计数列不是"好看的数字"，而是**库里关于这个人有多少条私有
-/// 记忆**，因此必须跨两张表数：
+/// 人物列表的 SQL。计数列是"库里关于这个人有多少条私有记忆"。
 ///
-/// - `yunxi_memories` 的 person 作用域（Memory v2）；
-/// - `kovi_bot_memories` 里 `scope_type = 'private'` 的行，按这个人的 QQ 身份归属
-///   （旧版记忆的 subject_id 对私聊就是对方 QQ 号）。
+/// 只数 `yunxi_memories` 的 person 作用域——**这就是唯一真相**。这份 SQL 曾经还要
+/// 跨 `kovi_bot_memories` 数一遍、并排掉"旧表这一行在 v2 里已有副本"的重复：当时
+/// 聊天的记忆写入口还在旧表，不数就会让卡片结构性恒为 0。2026-09-16 旧版回复路径
+/// 也改写成 Core 之后，旧表不再有新行，那个来源只剩"把已经迁走的影子再数一遍"。
 ///
-/// 只数前者会让卡片**结构性恒为 0**：聊天的记忆写入口至今仍在旧表，而 Core 的
-/// person 作用域没有聊天写入口（`yunxi-memory-migrate` 是离线迁移，生产没跑之前
-/// v2 里不会有 person 行）。群记忆不属于任何个人——它的 subject 是群号，会被
-/// `scope_type = 'private'` 挡掉，这也是刻意的口径：卡片说的是"关于他"的记忆。
-///
-/// **这个数字回答"记了多少"，不回答"想得起来多少"。** 召回是另一回事：Core 的
-/// 召回按 context 前缀取（`private_chat`），所以旧格式 `private` 那些行不会被带进
-/// 上下文，但它们是真实存在的私有记忆，这里照样计入（线上确实有这种账号：
-/// 卡片 3 条、Core 能召回的 0 条）。别把这一列当成召回能力的度量。
-///
-/// 两个来源是同一份内容的两个投影，所以还要排掉"旧表这一行在 v2 里已有副本"的
-/// 情况，见 [`core_twin_predicate`]：不同步排除的话，backfill 一跑数字就翻倍。
+/// **这个数字回答"记了多少"，不回答"想得起来多少"。** 召回按作用域与相关性取，
+/// 档案、通话、事实这些非对话记忆同样计入这里。
 fn people_sql(existing: &BTreeSet<String>) -> String {
     format!(
         r#"
@@ -647,7 +563,7 @@ fn people_sql(existing: &BTreeSet<String>) -> String {
             r.familiarity, r.affinity, r.trust, r.comfort, r.tension,
             r.updated_at AS relation_updated_at,
             a.valence, a.arousal, a.social_energy, a.curiosity,
-            COALESCE(m.count, 0) + COALESCE(legacy.count, 0) AS memory_count
+            COALESCE(m.count, 0) AS memory_count
         FROM yunxi_persons p
         LEFT JOIN (
             SELECT person_id,
@@ -661,7 +577,6 @@ fn people_sql(existing: &BTreeSet<String>) -> String {
             SELECT scope_id, count(*) AS count FROM yunxi_memories
             WHERE scope_kind = 'person' GROUP BY scope_id
         ) m ON m.scope_id = p.id
-        LEFT JOIN {legacy} legacy ON legacy.person_id = p.id
         WHERE ($1 = '' OR COALESCE(i.identities, '') ILIKE '%' || $1 || '%'
                OR p.id::text ILIKE '%' || $1 || '%')
         ORDER BY memory_count DESC, p.created_at DESC
@@ -678,50 +593,7 @@ fn people_sql(existing: &BTreeSet<String>) -> String {
         } else {
             "(SELECT NULL::uuid AS person_id, NULL::float8 AS valence, NULL::float8 AS arousal, NULL::float8 AS social_energy, NULL::float8 AS curiosity WHERE FALSE) "
         },
-        legacy = if existing.contains("kovi_bot_memories") {
-            // 按 person 聚合而不是按身份行 join：一个人挂多个 QQ 身份时，直接 join
-            // 会让列表出现重复卡片、计数也会被乘开。
-            format!(
-                "(SELECT identity.person_id, count(*) AS count \
-                 FROM yunxi_external_identities identity \
-                 JOIN kovi_bot_memories memory \
-                   ON memory.subject_id::text = identity.external_id \
-                  AND memory.scope_type = 'private' \
-                 WHERE identity.platform = 'qq' \
-                   AND {twin} \
-                 GROUP BY identity.person_id) ",
-                twin = core_twin_predicate(existing, "memory.id"),
-            )
-        } else {
-            "(SELECT NULL::uuid AS person_id, NULL::bigint AS count WHERE FALSE) ".to_string()
-        },
     )
-}
-
-/// "这行旧版记忆在 v2 里已经有副本"的判据——计数与人物详情共用这一份。
-///
-/// Core 与旧表是同一份内容的两个投影，副本有两条来路：运行时双写会沿用 Core 的
-/// UUID 当旧表主键；离线 backfill 用 ledger 记录 `legacy_id → target_id`。任一条
-/// 成立就说明这一行不该再数一次、也不该在人物弹窗里跟 v2 那张卡重复出现。
-///
-/// ledger 那半边要求目标行**现在还活着**（`JOIN yunxi_memories`），否则批次被
-/// rollback 之后，这条旧记忆会既不算在 v2（已被删）也不算在旧表（被误判成有副本），
-/// 直接从统计里消失。
-///
-/// `legacy_id_expr` 是旧表主键在当前查询里的写法（列表里是 `memory.id`，
-/// 人物详情里是投影后的 `t.id`）。
-fn core_twin_predicate(existing: &BTreeSet<String>, legacy_id_expr: &str) -> String {
-    let mut sql = format!(
-        "NOT EXISTS (SELECT 1 FROM yunxi_memories core WHERE core.id::text = {legacy_id_expr})"
-    );
-    if existing.contains(MIGRATION_LEDGER_TABLE) {
-        sql.push_str(&format!(
-            " AND NOT EXISTS (SELECT 1 FROM {MIGRATION_LEDGER_TABLE} item \
-             JOIN yunxi_memories target ON target.id = item.target_id \
-             WHERE item.legacy_id = {legacy_id_expr})"
-        ));
-    }
-    sql
 }
 
 /// 后台画出来的关系必须是**她实际在用的那一份**。
@@ -909,18 +781,12 @@ pub(crate) async fn person(UrlPath(id): UrlPath<String>) -> Result<Json<Value>, 
             kind_select(kind),
             person_record_filter(kind, &existing)
         );
-        let rows = if kind.key == LEGACY_MEMORY_KEY {
-            // 旧版私有记忆在库里是 QQ 作用域（`scope_type='private'` 投影成 'qq'），
-            // 只按 person 的 UUID 匹配会一条都取不到——人物弹窗因此长期是空的。
-            query(&sql).bind(&qq_identities).fetch_all(pool).await
-        } else {
-            // scope_id 在各子查询里已是 text：按文本绑定，否则 Postgres 会因为
-            // `text = uuid` 直接报operator不存在。
-            query(&sql)
-                .bind(person_id.to_string())
-                .fetch_all(pool)
-                .await
-        };
+        // scope_id 在各子查询里已是 text：按文本绑定，否则 Postgres 会因为
+        // `text = uuid` 直接报 operator 不存在。
+        let rows = query(&sql)
+            .bind(person_id.to_string())
+            .fetch_all(pool)
+            .await;
 
         match rows {
             Ok(rows) => {
@@ -984,20 +850,11 @@ pub(crate) async fn person(UrlPath(id): UrlPath<String>) -> Result<Json<Value>, 
 
 /// 人物详情里"这条记录属于这个人"的判据。
 ///
-/// 绝大多数类型是 Core 的 person 作用域；唯独旧版记忆是 QQ 作用域——它的
-/// `scope_id` 是对方 QQ 号（可能多个身份），所以要绑一个文本数组进去。
-///
-/// 旧版记忆还要排掉"在 v2 已有副本"的行，口径与人物卡片的计数**共用同一个**
-/// [`core_twin_predicate`]：两边各写一份的话，backfill 之后就会出现卡片说 84 条、
-/// 弹窗却列出 168 条的自相矛盾。
-fn person_record_filter(kind: &RecordKind, existing: &BTreeSet<String>) -> String {
-    if kind.key != LEGACY_MEMORY_KEY {
-        return "t.scope_kind = 'person' AND t.scope_id = $1".to_string();
-    }
-    format!(
-        "t.scope_kind = 'qq' AND t.scope_id = ANY($1::text[]) AND {}",
-        core_twin_predicate(existing, "t.id")
-    )
+/// 所有类型都是 Core 的 person 作用域，判据因此只有一条。这里曾经要分支处理
+/// 旧版记忆（QQ 作用域 + 排掉"在 v2 已有副本"的行）——旧表退役后那个分支连同
+/// 它的重复计数风险一起消失了。
+fn person_record_filter(_kind: &RecordKind, _existing: &BTreeSet<String>) -> String {
+    "t.scope_kind = 'person' AND t.scope_id = $1".to_string()
 }
 
 // ---------------------------------------------------------------- 图谱
@@ -1436,7 +1293,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
             "previous": prev_week,
             "by_kind": week_by_kind,
         },
-        "storage_bytes": crate::memory::MEMORY_MANAGER.storage_size_bytes().await,
+        "storage_bytes": core_storage_size_bytes().await,
     })))
 }
 
@@ -1911,154 +1768,47 @@ mod tests {
         }
     }
 
-    fn all_tables() -> BTreeSet<String> {
-        KINDS
-            .iter()
-            .map(|kind| kind.table.to_string())
-            .chain(
-                [
-                    "yunxi_persons",
-                    "yunxi_relations",
-                    "yunxi_affect_states",
-                    MIGRATION_LEDGER_TABLE,
-                ]
-                .into_iter()
-                .map(str::to_string),
-            )
-            .collect()
-    }
-
-    /// 人物卡片的数字必须把旧版私有记忆算进去。只数 `yunxi_memories` 的 person
-    /// 作用域会让它结构性恒为 0——生产上线后就是这么表现的（156 人全是 0）。
+    /// 人物卡片与详情都只认 Core 的 person 作用域。
+    ///
+    /// 这里以前有四条测试在钉"旧表与 v2 两边都要数、且要排掉孪生"——那是双库时代的
+    /// 正确口径。旧表退役后它们全部失去意义（判据只剩一条），留下会让人以为还有
+    /// 第二个来源。替换成对当前唯一口径的断言：计数只数 `yunxi_memories`，详情只按
+    /// person 作用域过滤。
     #[test]
-    fn people_count_covers_both_memory_stores() {
-        let sql = people_sql(&all_tables());
+    fn people_views_read_the_core_person_scope_only() {
+        let tables = all_tables();
+        let sql = people_sql(&tables);
         assert!(sql.contains("FROM yunxi_persons"), "要以人物为基准: {sql}");
         assert!(
             sql.contains("FROM yunxi_memories") && sql.contains("scope_kind = 'person'"),
-            "Memory v2 的 person 作用域仍要计入: {sql}"
+            "只数 Core 的 person 作用域: {sql}"
         );
         assert!(
-            sql.contains("kovi_bot_memories") && sql.contains("scope_type = 'private'"),
-            "旧版私有记忆必须计入，否则这个数字恒为 0: {sql}"
-        );
-        assert!(
-            sql.contains("COALESCE(m.count, 0) + COALESCE(legacy.count, 0) AS memory_count"),
-            "两个来源必须是相加关系: {sql}"
+            !sql.contains("kovi_bot_memories"),
+            "旧表不该再出现在计数里: {sql}"
         );
         assert!(
             sql.contains("ORDER BY memory_count DESC"),
             "排序要跟着计数走: {sql}"
         );
-    }
-
-    #[test]
-    fn people_sql_falls_back_when_the_legacy_table_is_absent() {
-        let mut tables = all_tables();
-        tables.remove("kovi_bot_memories");
-        let sql = people_sql(&tables);
-        assert!(
-            !sql.contains("kovi_bot_memories"),
-            "表不存在时不能引用它: {sql}"
-        );
-        assert!(sql.contains("legacy ON legacy.person_id = p.id"), "{sql}");
-    }
-
-    /// 同一条记忆只该数一次：旧表这一行若在 v2 已有副本（双写同 id，或 backfill
-    /// 走 ledger），就不能再计一遍，否则 backfill 一跑数字直接翻倍。
-    #[test]
-    fn people_count_drops_legacy_rows_that_already_have_a_core_twin() {
-        let sql = people_sql(&all_tables());
-        assert!(
-            sql.contains(
-                "NOT EXISTS (SELECT 1 FROM yunxi_memories core WHERE core.id::text = memory.id)"
-            ),
-            "双写副本要按 Core 主键排掉: {sql}"
-        );
-        assert!(
-            sql.contains(MIGRATION_LEDGER_TABLE)
-                && sql.contains("item.legacy_id = memory.id")
-                && sql.contains("JOIN yunxi_memories target ON target.id = item.target_id"),
-            "backfill 副本要按 ledger + 目标行存在性排掉: {sql}"
-        );
-
-        let mut tables = all_tables();
-        tables.remove(MIGRATION_LEDGER_TABLE);
-        let sql = people_sql(&tables);
-        assert!(
-            !sql.contains(MIGRATION_LEDGER_TABLE),
-            "账本表不存在时不能引用它: {sql}"
-        );
-        assert!(
-            sql.contains("core.id::text = memory.id"),
-            "没有账本也仍要排双写副本: {sql}"
-        );
-    }
-
-    /// 旧版记忆是 QQ 作用域：按 person UUID 匹配一条都取不到，人物弹窗会长期是空的。
-    #[test]
-    fn person_detail_scopes_legacy_memories_by_qq_identity() {
-        let tables = all_tables();
-        let legacy = kind_meta(LEGACY_MEMORY_KEY).expect("旧版记忆类型应存在");
-        assert_eq!(legacy.table, "kovi_bot_memories");
-        let filter = person_record_filter(legacy, &tables);
-        assert!(
-            filter.contains("'qq'") && filter.contains("ANY($1::text[])"),
-            "{filter}"
-        );
 
         let memory = kind_meta("memory").expect("长期记忆类型应存在");
-        let filter = person_record_filter(memory, &tables);
-        assert!(
-            filter.contains("'person'") && filter.contains("= $1"),
-            "{filter}"
+        assert_eq!(
+            person_record_filter(memory, &tables),
+            "t.scope_kind = 'person' AND t.scope_id = $1"
         );
     }
 
-    /// 计数与详情必须共用同一份"v2 已有副本"判据。两边各写一份的话，backfill 之后
-    /// 就会出现卡片说 84 条、弹窗列出 168 条的自相矛盾——这正是这次 review 揪出来的。
-    #[test]
-    fn count_and_detail_share_one_core_twin_predicate() {
-        let tables = all_tables();
-        let legacy = kind_meta(LEGACY_MEMORY_KEY).expect("旧版记忆类型应存在");
-        let detail = format!(
-            "SELECT * FROM ({}) t WHERE {} LIMIT 200",
-            kind_select(legacy),
-            person_record_filter(legacy, &tables)
-        );
-        assert!(
-            detail.contains(&core_twin_predicate(&tables, "t.id")),
-            "详情侧要排孪生: {detail}"
-        );
-        assert!(
-            people_sql(&tables).contains(&core_twin_predicate(&tables, "memory.id")),
-            "计数侧要排孪生"
-        );
-
-        // 两侧用的是同一个 helper，主键写法只差别名（改 helper 会同时改到两边）。
-        assert!(
-            core_twin_predicate(&tables, "t.id").contains("core.id::text = t.id")
-                && core_twin_predicate(&tables, "memory.id").contains("core.id::text = memory.id"),
-            "主键要跟着各自的查询别名走"
-        );
-        assert_eq!(
-            core_twin_predicate(&tables, "t.id")
-                .matches("NOT EXISTS")
-                .count(),
-            core_twin_predicate(&tables, "memory.id")
-                .matches("NOT EXISTS")
-                .count(),
-            "两侧的排除条件数量必须一致"
-        );
-
-        // 账本表缺失时，两侧都要退化成只剩"按 Core 主键"这一半。
-        let mut without_ledger = all_tables();
-        without_ledger.remove(MIGRATION_LEDGER_TABLE);
-        assert!(!person_record_filter(legacy, &without_ledger).contains(MIGRATION_LEDGER_TABLE));
-        assert!(
-            person_record_filter(legacy, &without_ledger).contains("core.id::text = t.id"),
-            "没有账本也仍要排双写副本"
-        );
+    fn all_tables() -> BTreeSet<String> {
+        KINDS
+            .iter()
+            .map(|kind| kind.table.to_string())
+            .chain(
+                ["yunxi_persons", "yunxi_relations", "yunxi_affect_states"]
+                    .into_iter()
+                    .map(str::to_string),
+            )
+            .collect()
     }
 
     #[test]

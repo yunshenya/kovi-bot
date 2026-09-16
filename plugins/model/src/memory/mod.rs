@@ -2542,6 +2542,7 @@ impl MemoryManager {
     }
 
     /// 返回运行态对象数量，不克隆档案或对全量记忆排序。
+    #[allow(dead_code)] // 健康检查已改读 Core；随 MemoryManager 一起退役
     pub(crate) async fn runtime_counts(&self) -> (usize, usize, usize) {
         let memories = self.memories.lock().await.len();
         let user_profiles = self.user_profiles.lock().await.len();

@@ -21,7 +21,8 @@ use crate::yunxi::memory_writeback::{bounded_text, reply_line};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
 use yunxi_core::{
-    IdentityStore, MAX_MEMORY_CONTENT_CHARS, MemoryDraft, MemoryKind, MemoryScope, MemoryStore,
+    IdentityStore, MAX_MEMORY_CONTENT_CHARS, Memory, MemoryDraft, MemoryKind, MemoryQuery,
+    MemoryScope, MemoryStore,
 };
 
 /// 主动链路读写记忆时打的标签。
@@ -270,6 +271,48 @@ impl PeerContext {
         Ok(anchors)
     }
 
+    /// 写一条对话记忆（旧版回复路径的入口）。
+    ///
+    /// 与 [`Self::append_messages`] 的唯一差别是**取当前时刻**：V1 那条路径写的是
+    /// "刚刚发生的这条消息"，没有自己的时间戳。抽成命名方法是为了让调用点读起来
+    /// 仍然是"记一条对话"，而不是到处写 `Utc::now()`。
+    pub async fn append_conversation(
+        &self,
+        target: PeerTarget,
+        content: &str,
+        importance: u8,
+        tags: &[String],
+    ) -> Result<()> {
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.append_messages(
+            target,
+            &[(content.to_string(), Utc::now())],
+            MemoryKind::Conversation,
+            importance,
+            &tag_refs,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// 按关键词召回参考记忆（旧版回复路径的入口）。
+    ///
+    /// 与主动链路那次"读最近历史"不同：这里是**召回**，要的是相关性排序，所以走
+    /// `MemoryStore::recall`（词面 + 语义两条路）。`limit` 会被 Core 夹到 0..=32——
+    /// 这是每轮对话都要走的路径，不该由调用方要多少给多少。
+    pub async fn recall_related(
+        &self,
+        target: PeerTarget,
+        query_text: &str,
+        limit: usize,
+    ) -> Result<Vec<Memory>> {
+        let Some(scope) = self.scope_for(target).await? else {
+            return Ok(Vec::new());
+        };
+        let query = MemoryQuery::new(scope, query_text, limit)?;
+        Ok(self.store.recall(&query).await?)
+    }
+
     /// 会话摘要：单一记录，按作用域幂等覆盖。
     ///
     /// 用**确定性 id** 而不是"先查再插"：同一作用域只该有一条摘要，而"查到旧的就更新"
@@ -287,6 +330,47 @@ impl PeerContext {
             return Ok(None);
         };
         self.profile_content(scope, PROFILE_TAG).await
+    }
+
+    /// 覆盖会话摘要（单一记录）。
+    ///
+    /// 与 [`Self::summary`] 成对：同一条记录可读可写，读回来的就是写下去的那条。
+    pub async fn update_summary(&self, target: PeerTarget, summary: &str) -> Result<()> {
+        let Some(scope) = self.scope_for(target).await? else {
+            anyhow::bail!("没有可归属的作用域，拒绝写入无归属摘要");
+        };
+        let summary = summary.trim();
+        if summary.is_empty() {
+            anyhow::bail!("会话摘要不能为空");
+        }
+        self.upsert_singular(scope, SUMMARY_TAG, summary).await
+    }
+
+    /// 单一记录（摘要 / 档案快照）的幂等覆盖。
+    ///
+    /// 用**确定性 id** 而不是"先查再插"：同一作用域只该有一条摘要，而"查到旧的就更新"
+    /// 在并发下会造出两条。确定性 id + `ON CONFLICT` 让数据库自己保证唯一。
+    async fn upsert_singular(&self, scope: MemoryScope, tag: &str, content: &str) -> Result<()> {
+        let id = deterministic_singular_id(scope, tag);
+        let (scope_kind, scope_id) = scope_columns(scope);
+        sqlx_core::query::query(
+            "INSERT INTO yunxi_memories
+                (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+             VALUES ($1, $2, $3, 'profile', $4, $5, $6, NOW())
+             ON CONFLICT (id) DO UPDATE SET
+                content = EXCLUDED.content,
+                tags = EXCLUDED.tags,
+                occurred_at = EXCLUDED.occurred_at",
+        )
+        .bind(id)
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(content)
+        .bind(i16::from(SINGULAR_IMPORTANCE))
+        .bind(serde_json::json!([tag]))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// 单条 Profile 记忆的正文（按标签取，按时间取最新的一条）。
@@ -546,6 +630,24 @@ impl PeerContext {
         .await?;
         Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
     }
+}
+
+/// 单一记录（会话摘要）的重要度。
+///
+/// 与档案同档：摘要是"她记得的整段对话"，不该像日常寒暄那样自然老去。
+const SINGULAR_IMPORTANCE: u8 = 70;
+
+/// 单一记录的确定性 id：同一作用域永远映到同一行。
+fn deterministic_singular_id(scope: MemoryScope, tag: &str) -> uuid::Uuid {
+    let key = match scope {
+        MemoryScope::Person(id) => format!("person:{}", id.into_uuid()),
+        MemoryScope::Conversation(id) => format!("conversation:{}", id.into_uuid()),
+        MemoryScope::Global => "global".to_string(),
+    };
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("kovi-peer-{tag}:{key}").as_bytes(),
+    )
 }
 
 /// 读最近历史时一次最多看多少条。

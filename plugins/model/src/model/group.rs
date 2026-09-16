@@ -1521,7 +1521,7 @@ pub(crate) async fn sweep_group_window_queues(bot: &Arc<RuntimeBot>) {
 }
 
 async fn send_health_status(bot: &Arc<RuntimeBot>, group_id: i64) {
-    let mut health_checker = HealthChecker::new(Arc::clone(&MEMORY_MANAGER));
+    let mut health_checker = HealthChecker::new();
     let health_status = health_checker.check_health().await;
 
     let status_msg = if health_status.is_healthy && health_status.warnings.is_empty() {

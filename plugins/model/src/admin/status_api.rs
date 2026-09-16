@@ -162,11 +162,18 @@ async fn waiting_room_report() -> Value {
 }
 
 async fn database_health() -> Value {
-    match crate::memory::MEMORY_MANAGER.check_storage_health().await {
-        Ok(()) => json!({
+    // 探针与容量都读 Core：探针只需要"连接池能应答"，容量是 Core 记忆库的磁盘占用。
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
+        return json!({ "ok": false, "detail": "PostgreSQL 连接池尚未初始化" });
+    };
+    match sqlx_core::query::query("SELECT 1").execute(pool).await {
+        Ok(_) => json!({
             "ok": true,
             "detail": "PostgreSQL 可读写",
-            "size_bytes": crate::memory::MEMORY_MANAGER.storage_size_bytes().await,
+            "size_bytes": match crate::yunxi::memory_store() {
+                Some(store) => store.storage_size_bytes().await,
+                None => 0,
+            },
         }),
         Err(error) => json!({ "ok": false, "detail": error.to_string() }),
     }

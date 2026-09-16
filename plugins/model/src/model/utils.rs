@@ -12,7 +12,6 @@ use super::interrupt::{ReplyTicket, is_current};
 use super::memory_query::{
     interruptible_model_call_without_reply_guidance, interruptible_reply_action_turn,
 };
-use super::memory_repository::MEMORY_REPOSITORY;
 use super::message_actions::{
     MessageDestination, ReplyPlan, execute_reply_plan, normalize_legacy_message_text,
     send_tracked_reply_text,
@@ -40,6 +39,7 @@ use crate::vision::{
     is_vision_command, set_pending_image_request_for_reply,
 };
 use crate::vision_router::analyze_images;
+use crate::yunxi::peer_context::{PeerContext, PeerTarget};
 use anyhow::Context;
 use chrono::{Local, TimeZone};
 use kovi::serde_json::Value;
@@ -617,28 +617,32 @@ pub async fn control_model(
     // 所以宿主自己写的标记不会被自己破坏。命令解析用的是上面那份原文，不受影响。
     // 记录对话记忆
     let memory_tags = understanding.memory_tags();
-    if let Err(e) = MEMORY_REPOSITORY
-        .add_conversation(
-            group_id,
-            &attributed_transcript(&sender_identity, message, folded, ": "),
-            "group_chat",
-            Some(understanding.memory_importance()),
-            &memory_tags,
-        )
-        .await
+    let peer = PeerContext::from_runtime();
+    if let Some(peer) = &peer
+        && let Err(e) = peer
+            .append_conversation(
+                PeerTarget::Group(group_id),
+                &attributed_transcript(&sender_identity, message, folded, ": "),
+                understanding.memory_importance(),
+                &memory_tags,
+            )
+            .await
     {
         eprintln!("[ERROR] 群聊记忆记录失败 (群组: {}): {}", group_id, e);
     }
 
-    // 获取相关记忆来增强上下文
-    let contextual_memories = MEMORY_REPOSITORY
-        .contextual_memories(
-            group_id,
-            "group_chat",
-            message,
-            config::get().memory().contextual_memory_limit(),
-        )
-        .await;
+    // 获取相关记忆来增强上下文（Core 的召回：词面 + 语义两条路）
+    let contextual_memories = match &peer {
+        Some(peer) => peer
+            .recall_related(
+                PeerTarget::Group(group_id),
+                message,
+                config::get().memory().contextual_memory_limit(),
+            )
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let history = group_history(group_id).await;
     // 同一群内保持消息顺序，但不同群可以并发调用模型。
     let mut messages = history.lock().await;
@@ -809,7 +813,7 @@ pub async fn control_model(
             }
         }
     }
-    let personality = MEMORY_REPOSITORY.personality().await;
+    let personality = crate::yunxi::bot_state::bot_state().await;
     // `execute_reply_plan` 内部依次做"提交出站"与"交给 QQ 发送"；卡死时这两步要分得清。
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Commit);
     let execution = execute_reply_plan(
@@ -871,22 +875,23 @@ pub async fn control_model(
             .len()
             .saturating_sub(execution.sent_messages.len())
     );
-    if !stored_reply.is_empty() {
-        if let Err(error) = MEMORY_REPOSITORY
-            .add_conversation(
-                group_id,
+    if !stored_reply.is_empty()
+        && let Some(peer) = PeerContext::from_runtime()
+        && let Err(error) = peer
+            .append_conversation(
+                PeerTarget::Group(group_id),
                 &format!("芸汐: {}", stored_reply),
-                "group_chat",
-                None,
+                REPLY_IMPORTANCE,
                 &[],
             )
             .await
-        {
-            eprintln!(
-                "[ERROR] 群聊回复记忆记录失败 (群组: {}): {}",
-                group_id, error
-            );
-        }
+    {
+        eprintln!(
+            "[ERROR] 群聊回复记忆记录失败 (群组: {}): {}",
+            group_id, error
+        );
+    }
+    if !stored_reply.is_empty() {
         messages.push(BotMemory {
             role: Roles::Assistant,
             content: stored_reply,
@@ -1903,7 +1908,7 @@ fn append_recall_history_notice(
 
 fn with_reference_context(
     mut current_message: String,
-    memories: &[crate::memory::MemoryEntry],
+    memories: &[yunxi_core::Memory],
     summary: Option<&str>,
 ) -> String {
     if memories.is_empty() && summary.is_none_or(|summary| summary.trim().is_empty()) {
@@ -1918,7 +1923,7 @@ fn with_reference_context(
     }
     for memory in memories {
         current_message.push_str("\n相关记忆：");
-        current_message.push_str(&memory.content);
+        current_message.push_str(memory.content());
     }
     current_message.push_str("\n</参考上下文>");
     current_message
@@ -1926,7 +1931,7 @@ fn with_reference_context(
 
 fn attach_reference_context(
     messages: &mut [BotMemory],
-    memories: &[crate::memory::MemoryEntry],
+    memories: &[yunxi_core::Memory],
     summary: Option<&str>,
 ) {
     if let Some(message) = messages
@@ -1937,6 +1942,12 @@ fn attach_reference_context(
         message.content = with_reference_context(message.content.clone(), memories, summary);
     }
 }
+
+/// 她自己回复的长期记忆重要度（Core 的 0..=100）。
+///
+/// 与 `memory_writeback` 的回复行同档：她的原话是语气样本与"她说过什么"的依据，
+/// 但不该压过对方的真实发言。
+const REPLY_IMPORTANCE: u8 = 40;
 
 /// 限制对话记忆大小
 ///
@@ -1978,7 +1989,15 @@ async fn maybe_compress_conversation(
     reply_ticket: ReplyTicket,
 ) -> Option<String> {
     let memory_config = config::get().memory().clone();
-    let previous_summary = MEMORY_REPOSITORY.summary(context, subject_id).await;
+    let summary_target = match peer_target_for_context(context, subject_id) {
+        Some(target) => target,
+        None => return None,
+    };
+    let peer = PeerContext::from_runtime();
+    let previous_summary = match &peer {
+        Some(peer) => peer.summary(summary_target).await.unwrap_or(None),
+        None => None,
+    };
     let Some(compress_end) = compression_cutoff(
         messages,
         memory_config.max_conversation_messages(),
@@ -2001,9 +2020,8 @@ async fn maybe_compress_conversation(
     };
     messages.drain(1..compress_end);
 
-    if let Err(error) = MEMORY_REPOSITORY
-        .update_summary(context, subject_id, summary.clone())
-        .await
+    if let Some(peer) = &peer
+        && let Err(error) = peer.update_summary(summary_target, &summary).await
     {
         eprintln!(
             "[ERROR] 保存对话压缩摘要失败 ({}:{}): {}",
@@ -2018,6 +2036,21 @@ async fn maybe_compress_conversation(
         messages.len().saturating_sub(1)
     );
     Some(summary)
+}
+
+/// 旧版 `context` 字符串 → Core 的作用域目标。
+///
+/// V1 用 `group_chat` / `private_chat` 两类上下文寻址；Core 里对应的是
+/// conversation / person 作用域。`group_observation` 这类只写不读的上下文不在这里
+/// ——摘要只对真实对话有意义。
+fn peer_target_for_context(context: &str, subject_id: i64) -> Option<PeerTarget> {
+    if context.starts_with("group") {
+        Some(PeerTarget::Group(subject_id))
+    } else if context.starts_with("private") {
+        Some(PeerTarget::User(subject_id))
+    } else {
+        None
+    }
 }
 
 /// 第一个元素固定为系统提示；返回早期消息压缩区间的结束索引。
@@ -3625,7 +3658,7 @@ pub(crate) fn vision_failure_detail(content: &str) -> Option<&str> {
 /// # 返回值
 /// 本轮回复风格参考
 async fn generate_reply_guidance(messages: &[BotMemory]) -> String {
-    let personality = MEMORY_REPOSITORY.personality().await;
+    let personality = crate::yunxi::bot_state::bot_state().await;
     let has_contextual_memories = messages
         .iter()
         .any(|message| message.content.contains("<参考上下文"));
@@ -3649,7 +3682,7 @@ async fn generate_reply_guidance(messages: &[BotMemory]) -> String {
 /// caller owns delivery, actions, and any machine-readable decisions, so no
 /// output envelope or protocol vocabulary belongs in this context.
 async fn generate_plain_style_context(messages: &[BotMemory]) -> String {
-    let personality = MEMORY_REPOSITORY.personality().await;
+    let personality = crate::yunxi::bot_state::bot_state().await;
     let has_contextual_memories = messages.iter().any(|message| {
         message.content.contains("<参考上下文")
             || (matches!(message.role, Roles::Data) && !message.content.trim().is_empty())
@@ -3658,7 +3691,7 @@ async fn generate_plain_style_context(messages: &[BotMemory]) -> String {
 }
 
 fn format_plain_style_context(
-    personality: &crate::memory::BotPersonality,
+    personality: &crate::yunxi::bot_state::BotPersonality,
     has_contextual_memories: bool,
 ) -> String {
     let mood = plain_style_label(&personality.current_mood);
@@ -4208,17 +4241,18 @@ async fn private_chat_inner(
         eprintln!("[ERROR] 私聊情绪分析失败 (用户: {}): {}", user_id, e);
     }
 
-    // 记录对话记忆
+    // 记录对话记忆（Core）
     let memory_tags = understanding.memory_tags();
-    if let Err(e) = MEMORY_REPOSITORY
-        .add_conversation(
-            user_id,
-            &model_user_message,
-            "private_chat",
-            Some(understanding.memory_importance()),
-            &memory_tags,
-        )
-        .await
+    let peer = PeerContext::from_runtime();
+    if let Some(peer) = &peer
+        && let Err(e) = peer
+            .append_conversation(
+                PeerTarget::User(user_id),
+                &model_user_message,
+                understanding.memory_importance(),
+                &memory_tags,
+            )
+            .await
     {
         eprintln!("[ERROR] 私聊记忆记录失败 (用户: {}): {}", user_id, e);
     }
@@ -4228,14 +4262,17 @@ async fn private_chat_inner(
 
     // 获取用户档案和个性化信息
     let user_profile = MEMORY_MANAGER.get_user_profile(user_id).await;
-    let contextual_memories = MEMORY_REPOSITORY
-        .contextual_memories(
-            user_id,
-            "private_chat",
-            message,
-            config::get().memory().contextual_memory_limit(),
-        )
-        .await;
+    let contextual_memories = match &peer {
+        Some(peer) => peer
+            .recall_related(
+                PeerTarget::User(user_id),
+                message,
+                config::get().memory().contextual_memory_limit(),
+            )
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let personalized_prompt = generate_private_system_prompt(&user_profile);
     let private = private_history(user_id).await;
     // 同一用户的私聊按顺序处理，不阻塞其他用户。
@@ -4400,7 +4437,7 @@ async fn private_chat_inner(
             }
         }
     }
-    let personality = MEMORY_REPOSITORY.personality().await;
+    let personality = crate::yunxi::bot_state::bot_state().await;
     // 与群聊同理：提交出站与交给 QQ 发送在 `execute_reply_plan` 内部。
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Commit);
     let execution = execute_reply_plan(
@@ -4452,23 +4489,23 @@ async fn private_chat_inner(
             .len()
             .saturating_sub(execution.sent_messages.len())
     );
-    if !stored_reply.is_empty() {
-        if let Err(error) = MEMORY_REPOSITORY
-            .add_conversation(
-                user_id,
+    if !stored_reply.is_empty()
+        && let Some(peer) = PeerContext::from_runtime()
+        && let Err(error) = peer
+            .append_conversation(
+                PeerTarget::User(user_id),
                 &format!("芸汐: {}", stored_reply),
-                "private_chat",
-                None,
+                REPLY_IMPORTANCE,
                 &[],
             )
             .await
-        {
-            eprintln!(
-                "[ERROR] 私聊回复记忆记录失败 (用户: {}): {}",
-                user_id, error
-            );
-        }
-
+    {
+        eprintln!(
+            "[ERROR] 私聊回复记忆记录失败 (用户: {}): {}",
+            user_id, error
+        );
+    }
+    if !stored_reply.is_empty() {
         // 添加机器人回复
         history.push(BotMemory {
             role: Roles::Assistant,
@@ -5186,9 +5223,10 @@ mod tests {
         assert!(!is_restricted_command("#删除我的数据"));
         assert!(!is_restricted_command("#删除我的数据 确认"));
     }
-    use crate::memory::{BotPersonality, UserProfile};
+    use crate::memory::UserProfile;
     use crate::model::message_actions::{ReplyPlan, follow_up_delay_millis, split_reply};
     use crate::model::reply_disposition::ReplyDisposition;
+    use crate::yunxi::bot_state::BotPersonality;
     use chrono::Local;
     use kovi::serde_json::json;
     use serde_json::Map;

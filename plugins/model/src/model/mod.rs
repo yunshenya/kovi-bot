@@ -11,7 +11,6 @@ mod interrupt;
 pub(crate) mod llm_mock;
 pub(crate) mod llm_trace;
 mod memory_query;
-mod memory_repository;
 mod message_actions;
 mod message_transport;
 mod model_gateway;
