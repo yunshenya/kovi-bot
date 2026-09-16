@@ -353,7 +353,10 @@ impl CliCoreState {
                 query
                     .min_importance()
                     .is_none_or(|minimum| memory.importance() >= minimum)
-            });
+            })
+            // 类别过滤是**端口契约**的一部分（`MemoryStore` 的文档），两条路都要应用：
+            // 档案查询若被别的类别补满，每轮都会把普通记忆当成档案注进上下文。
+            .filter(|memory| query.kinds().is_empty() || query.kinds().contains(&memory.kind()));
         // 查询词窄的时候不能把结果缩到只剩命中项：**召回要"背景管够"**。按相关取到的
         // 候选不足 `limit` 时，用同一批里"更重要 / 更新"的记忆补满，跳过已在结果里的。
         // 这条语义与 `PostgresMemoryStore` 的候选回退一致——两个实现必须给出同样的

@@ -100,8 +100,9 @@ pub use identity::{
 pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_QUERY_BYTES,
-    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, Memory, MemoryDraft, MemoryKind, MemoryQuery,
-    MemoryScope, MemoryValidationError, world_fact_draft,
+    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE,
+    Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryScope, MemoryValidationError,
+    world_fact_draft,
 };
 pub use mind::*;
 pub use model::*;

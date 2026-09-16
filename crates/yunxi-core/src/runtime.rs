@@ -2156,6 +2156,7 @@ impl CognitiveRuntime {
             .or_else(|| autonomous_direct_person(&input));
 
         let mut memories = Vec::new();
+        let mut person_profile = Vec::new();
         let mut open_loops = Vec::new();
         let mut goals = Vec::new();
         let mut participants = Vec::new();
@@ -2203,6 +2204,12 @@ impl CognitiveRuntime {
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
+            // 档案是**另一条路**：不看这一轮说了什么，只按作用域与类别取。
+            // 读失败就留空（档案是加分项，不该让整轮没有输入）。
+            let profile = MemoryQuery::profile(scope, crate::MAX_PERSON_PROFILE_FACTS);
+            if let Ok(recalled) = services.memory.recall(&profile).await {
+                person_profile = recalled;
+            }
             if event_is_private_to(&event, person_id) {
                 let owner = OpenLoopOwner::Person(person_id);
                 if let Ok(listed) = services.open_loops.list(&owner, 32).await {
@@ -2235,6 +2242,7 @@ impl CognitiveRuntime {
 
         input = input
             .with_memories(memories)
+            .with_person_profile(person_profile)
             .with_open_loops(open_loops)
             .with_goals(goals)
             .with_participants(participants);
@@ -6213,6 +6221,7 @@ mod tests {
     #[derive(Default)]
     struct TestMemoryStore {
         recalled_scopes: Mutex<Vec<MemoryScope>>,
+        recalled_kinds: Mutex<Vec<Vec<MemoryKind>>>,
     }
 
     impl MemoryStore for TestMemoryStore {
@@ -6232,9 +6241,19 @@ mod tests {
                     .lock()
                     .expect("memory recorder lock")
                     .push(query.scope());
+                self.recalled_kinds
+                    .lock()
+                    .expect("memory kind recorder lock")
+                    .push(query.kinds().to_vec());
+                // 端口契约要求按类别返回：档案查询只该拿到 profile，普通回忆拿到别的。
+                let kind = if query.kinds() == [MemoryKind::Profile] {
+                    MemoryKind::Profile
+                } else {
+                    MemoryKind::Fact
+                };
                 let draft = MemoryDraft::new(
                     query.scope(),
-                    MemoryKind::Fact,
+                    kind,
                     format!("memory for {:?}", query.scope()),
                     Utc::now(),
                 )
@@ -8879,6 +8898,8 @@ mod tests {
             &[
                 MemoryScope::Conversation(conversation_id),
                 MemoryScope::Person(person_id),
+                // 紧跟其后的是**档案**那一路：同一个 person 作用域，按类别取、不看文本。
+                MemoryScope::Person(person_id),
             ]
         );
         assert_eq!(
@@ -8893,6 +8914,25 @@ mod tests {
             ]
         );
         assert_eq!(input.memories.len(), 2);
+        // 档案是**另一条路**的结果，不混进 memories：它的类别是 profile，来源是那一次
+        // 不看文本的查询。
+        assert_eq!(
+            input
+                .person_profile
+                .iter()
+                .map(|memory| memory.kind())
+                .collect::<Vec<_>>(),
+            vec![MemoryKind::Profile]
+        );
+        assert_eq!(
+            memory
+                .recalled_kinds
+                .lock()
+                .expect("memory kind recorder lock")
+                .as_slice(),
+            &[Vec::new(), Vec::new(), vec![MemoryKind::Profile]],
+            "只有最后一次查询该带类别过滤，普通回忆不受影响"
+        );
         assert!(
             input
                 .memories
@@ -8979,6 +9019,8 @@ mod tests {
                 .as_slice(),
             &[
                 MemoryScope::Conversation(conversation_id),
+                MemoryScope::Person(person_id),
+                // 紧跟其后的是**档案**那一路：同一个 person 作用域，按类别取、不看文本。
                 MemoryScope::Person(person_id),
             ]
         );

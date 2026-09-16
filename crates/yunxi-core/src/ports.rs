@@ -428,7 +428,10 @@ pub type MemoryStoreFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, MemoryStoreError>> + Send + 'a>>;
 
 /// Platform-neutral memory boundary. Implementations must enforce the scope
-/// in every read and delete; a query may never widen to another scope.
+/// **and the query's kind filter** in every read and delete; a query may never
+/// widen to another scope, and a kind-filtered read may never return another
+/// kind (the profile block is injected every turn, so a leak there is not a
+/// ranking mistake but the wrong thing on screen every round).
 pub trait MemoryStore: Send + Sync {
     fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory>;
 

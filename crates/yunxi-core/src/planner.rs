@@ -748,6 +748,15 @@ pub struct PlannerInput {
     /// reason about roles and stable speakers without coupling to QQ.
     #[serde(default)]
     pub participants: Vec<ConversationMember>,
+    /// 这个人的**常驻档案**：他自己说过的、必须一直遵守的稳定事实（怎么称呼、
+    /// 边界、忌讳、长期要求）。见 [`MemoryQuery::profile`]。
+    ///
+    /// 它和 [`Self::memories`] 不是一回事：`memories` 是**按这一轮的话搜出来的**
+    /// 背景（候选不足时用最近的记忆补满），档案是**每轮都在场**的状态。稳定事实与当前
+    /// 这句话没有理由相似，所以放进检索就注定靠运气——"他让我叫他小明"与三天后的"在吗"
+    /// 没有任何字面或语义重叠，它只能靠"还很新"暂时留在最近窗口里，窗口一过就没了。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub person_profile: Vec<Memory>,
     pub relation: Option<RelationState>,
     /// Whether `relation` was actually readable this turn. V1 payloads default
     /// to `Ok`, which preserves their original write behavior.
@@ -797,6 +806,7 @@ impl PlannerInput {
             event,
             state,
             memories: Vec::new(),
+            person_profile: Vec::new(),
             open_loops: Vec::new(),
             goals: Vec::new(),
             participants: Vec::new(),
@@ -811,6 +821,13 @@ impl PlannerInput {
             expectation_notes: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
         }
+    }
+
+    /// Attaches this person's standing profile (see [`Self::person_profile`]).
+    #[must_use]
+    pub fn with_person_profile(mut self, person_profile: Vec<Memory>) -> Self {
+        self.person_profile = person_profile;
+        self
     }
 
     /// Attaches what this task has already tried.

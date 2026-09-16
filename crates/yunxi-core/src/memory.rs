@@ -11,6 +11,15 @@ pub const MAX_MEMORY_CONTENT_BYTES: usize = 8 * 1_024;
 pub const MAX_MEMORY_CONTENT_CHARS: usize = 4_096;
 pub const MAX_MEMORY_QUERY_BYTES: usize = 512;
 pub const MAX_MEMORY_TAGS: usize = 16;
+/// 重要度达到这一档的记忆**不会被保留期清理**（保留期只删低于它的）。
+///
+/// 它是一条**持久化策略**而不是某个 store 的实现细节：宿主写"永远不该忘"的东西时要照着它
+/// 取值，store 清理时要照它比较。放在 Core 里，两边才是同一个数。
+pub const MEMORY_PROTECTED_IMPORTANCE: u8 = 70;
+/// 一轮最多带多少条"关于这个人"的常驻档案（见 [`MemoryQuery::profile`]）。
+///
+/// 档案块**不参与相似度排名**，所以它的成本是恒定的：每轮都在提示词里。上限就是它的价钱。
+pub const MAX_PERSON_PROFILE_FACTS: usize = 12;
 pub const MAX_MEMORY_TAG_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -304,6 +313,8 @@ pub struct MemoryQuery {
     scope: MemoryScope,
     text: String,
     min_importance: Option<u8>,
+    /// 只取这些类别；空 = 不限。
+    kinds: Vec<MemoryKind>,
     limit: usize,
 }
 
@@ -318,8 +329,29 @@ impl MemoryQuery {
             scope,
             text,
             min_importance: None,
+            kinds: Vec::new(),
             limit: limit.clamp(1, 32),
         })
+    }
+
+    /// **这个人的常驻档案**：按类别直接取，**不按文本相似度找**。
+    ///
+    /// 为什么需要另一条路：普通回忆是"拿当前这句话去找"（词面命中，或语义相似度过阈值），
+    /// 再加一路"候选不足时用**最近的**记忆补满"（`backfill_recall_pool`，为的是背景管够）。
+    /// 于是一条稳定事实——"他让我叫他小明"、"别在群里提他工作"——只在**它还新**的时候
+    /// 靠补满侥幸在场；对话一继续、它滑出最近窗口，就再也进不了上下文（低于保护阈值的
+    /// 还会被保留期清掉）。档案要的是"一直在场"，不是"搜得到"，所以它走独立的一取一注：
+    /// 类别是 [`MemoryKind::Profile`]，不看文本也不看新旧，每轮无条件进上下文。
+    ///
+    /// 上限由 [`MAX_PERSON_PROFILE_FACTS`] 决定成本，而不是由检索的候选窗口决定。
+    pub fn profile(scope: MemoryScope, limit: usize) -> Self {
+        Self {
+            scope,
+            text: String::new(),
+            min_importance: None,
+            kinds: vec![MemoryKind::Profile],
+            limit: limit.clamp(1, MAX_PERSON_PROFILE_FACTS),
+        }
     }
 
     /// 用任意文本构造查询：超长时按字符边界截断，而不是让整次回忆失败。
@@ -345,6 +377,7 @@ impl MemoryQuery {
             scope,
             text,
             min_importance: None,
+            kinds: Vec::new(),
             limit: limit.clamp(1, 32),
         }
     }
@@ -362,6 +395,12 @@ impl MemoryQuery {
     #[must_use]
     pub const fn min_importance(&self) -> Option<u8> {
         self.min_importance
+    }
+
+    /// 只取这些类别；空切片 = 不限。store 必须在**每一条**取数分支上都应用它。
+    #[must_use]
+    pub fn kinds(&self) -> &[MemoryKind] {
+        &self.kinds
     }
 
     #[must_use]
@@ -512,6 +551,29 @@ pub fn world_fact_draft(
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// 档案查询与普通回忆是**两条路**：一条按类别直接取，一条按文本相似度找。
+    #[test]
+    fn profile_queries_are_kind_scoped_and_never_text_matched() {
+        let scope = MemoryScope::Person(PersonId::new());
+        let profile = MemoryQuery::profile(scope, 100);
+        assert_eq!(profile.scope(), scope);
+        assert_eq!(profile.kinds(), [MemoryKind::Profile]);
+        assert!(
+            profile.text().is_empty(),
+            "档案不看这一轮说了什么：查询文本必须为空"
+        );
+        assert_eq!(
+            profile.limit(),
+            MAX_PERSON_PROFILE_FACTS,
+            "档案的上限是它的成本，不能由调用方放大"
+        );
+
+        // 普通回忆不受影响：类别不限、文本照旧。
+        let ordinary = MemoryQuery::new_truncating(scope, "在吗", 32);
+        assert!(ordinary.kinds().is_empty(), "普通回忆不按类别过滤");
+        assert_eq!(ordinary.text(), "在吗");
+    }
 
     #[test]
     fn scopes_are_platform_neutral_and_records_are_bounded() {

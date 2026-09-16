@@ -140,6 +140,16 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
 
+      # 人物档案那条路：纯文本召回**带不上**滑出最近窗口的稳定事实，档案查询带得上，
+      # 而且达到保护阈值的那条不会被保留期清掉（台账 §18）。
+      - name: Run person-profile memory integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention
+          cargo test -p model --lib --locked
+          yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention -- --ignored --exact
+
       - name: Run Yunxi identity mapping integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test

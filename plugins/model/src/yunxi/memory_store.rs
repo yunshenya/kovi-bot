@@ -18,7 +18,11 @@ use yunxi_core::{
     Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope, MemoryStore, MemoryStoreError,
     MemoryStoreFuture, lexical_terms,
 };
-const CORE_MEMORY_PROTECTED_IMPORTANCE: i16 = 70;
+/// 保留期只删**低于** Core 那条保护阈值的记忆。数值本身归 Core 定义
+/// （`MEMORY_PROTECTED_IMPORTANCE`），这里只把它转成列类型。
+fn protected_importance() -> i16 {
+    i16::from(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
+}
 /// Core 记忆向量表。与记忆明细分表：换模型时可以整表重算而不动记忆本身。
 ///
 /// 主键是 `(memory_id, model)` 而不是 `memory_id`：legacy 那张表按主键只留一个模型，
@@ -164,7 +168,7 @@ impl PostgresMemoryStore {
              WHERE occurred_at < $1 AND importance < $2",
         )
         .bind(cutoff)
-        .bind(CORE_MEMORY_PROTECTED_IMPORTANCE)
+        .bind(protected_importance())
         .execute(&mut *transaction)
         .await
         .map_err(MemoryStoreError::storage)?
@@ -416,6 +420,13 @@ impl PostgresMemoryStore {
     ) -> Result<RecalledCandidates, MemoryStoreError> {
         let (scope_kind, scope_id) = scope_parts(query_input.scope());
         let minimum = i16::from(query_input.min_importance().unwrap_or(0));
+        // 类别过滤在**每一条**取数分支上都要应用（词面两支、语义那支、以及下面的补满），
+        // 否则档案查询会被普通记忆稀释——那不是"少了几条"，是把别的类别当成档案注进去。
+        let query_kinds: Vec<String> = query_input
+            .kinds()
+            .iter()
+            .map(|kind| kind.as_str().to_owned())
+            .collect();
         // Read a bounded candidate window before ranking. Fetching only the
         // requested number here lets recency in SQL hide an older, more
         // relevant memory from the merged candidate set.
@@ -459,6 +470,7 @@ impl PostgresMemoryStore {
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
                       AND (
                             $4 = ''
                             OR STRPOS(LOWER(content), LOWER($4)) > 0
@@ -485,6 +497,7 @@ impl PostgresMemoryStore {
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
                       AND (
                             $4 = ''
                             OR STRPOS(LOWER(content), LOWER($4)) > 0
@@ -513,6 +526,7 @@ impl PostgresMemoryStore {
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
                       AND id = ANY($7::UUID[])
                 )
             )
@@ -530,6 +544,7 @@ impl PostgresMemoryStore {
         .bind(lexical_limit)
         .bind(semantic_ids)
         .bind(total_limit)
+        .bind(query_kinds)
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
@@ -587,6 +602,7 @@ impl PostgresMemoryStore {
              FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                AND importance >= $3
+               AND (cardinality($5::text[]) = 0 OR kind = ANY($5::text[]))
              ORDER BY occurred_at DESC, id DESC
              LIMIT $4",
         )
@@ -594,6 +610,13 @@ impl PostgresMemoryStore {
         .bind(scope_id)
         .bind(minimum_importance)
         .bind(i64::try_from(target.saturating_mul(2)).unwrap_or(256))
+        .bind(
+            query_input
+                .kinds()
+                .iter()
+                .map(|kind| kind.as_str().to_owned())
+                .collect::<Vec<String>>(),
+        )
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
@@ -1017,9 +1040,138 @@ mod tests {
     use std::sync::Arc;
     use uuid::Uuid;
     use yunxi_core::{
-        ConversationId, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope,
-        MemoryStore, PersonId,
+        ConversationId, MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft,
+        MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
     };
+
+    /// 稳定事实会**滑出"最近窗口"**，而档案不会；档案也不随保留期老去。
+    ///
+    /// 这是线上"她让我以后叫他 X，过几天又忘了"的回归测试。真实的机制比"搜不到"更微妙：
+    /// 召回**不是**纯检索——候选不足 32 条时，`backfill_recall_pool` 会用**最近的记忆**
+    /// 补满（设计意图是"背景管够"）。所以刚写下的稳定事实确实在场，靠的是"它还很新"；
+    /// 对话继续、它滑出最近 32 条之后，就再也不进上下文了。低于保护阈值的还会在 30 天后
+    /// 被清掉。
+    ///
+    /// 档案要的是"一直在场"，所以它按类别直接取（[`MemoryQuery::profile`]），与文本无关、
+    /// 与新旧无关。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn profile_facts_survive_the_recent_window_and_retention() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let now = Utc::now();
+                let profile = store
+                    .remember(
+                        &MemoryDraft::new(
+                            scope,
+                            MemoryKind::Profile,
+                            format!("他让我以后叫他小明 {}", Uuid::new_v4().simple()),
+                            now,
+                        )
+                        .expect("valid profile draft")
+                        .with_importance(MEMORY_PROTECTED_IMPORTANCE)
+                        .expect("valid importance"),
+                    )
+                    .await
+                    .expect("should persist the profile fact");
+
+                // 新鲜的时候它在场（靠"最近 32 条"补满），先记下这一点。
+                let fresh = store
+                    .recall(&MemoryQuery::new_truncating(scope, "在吗", 32))
+                    .await
+                    .expect("should recall by text");
+                assert!(
+                    fresh.iter().any(|memory| memory.id() == profile.id()),
+                    "刚写下的档案会靠'最近'这一路进上下文"
+                );
+
+                // 对话继续：写 40 条更新的普通记忆（重要度低于保护阈值），把档案挤出窗口。
+                for index in 0..40 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                scope,
+                                MemoryKind::Fact,
+                                format!("第 {index} 条普通记忆 {}", Uuid::new_v4().simple()),
+                                now + Duration::seconds(i64::from(index) + 1),
+                            )
+                            .expect("valid fact draft")
+                            .with_importance(MEMORY_PROTECTED_IMPORTANCE - 20)
+                            .expect("valid importance"),
+                        )
+                        .await
+                        .expect("should persist the ordinary fact");
+                }
+                let by_text = store
+                    .recall(&MemoryQuery::new_truncating(scope, "在吗", 32))
+                    .await
+                    .expect("should recall by text");
+                assert!(
+                    !by_text.iter().any(|memory| memory.id() == profile.id()),
+                    "滑出'最近 32 条'之后，文本召回再也带不上它——这就是'她忘了'的机制"
+                );
+
+                // 档案查询按类别直接取：不看文本、不看新旧，而且只给 profile 这一类。
+                let facts = store
+                    .recall(&MemoryQuery::profile(scope, MAX_PERSON_PROFILE_FACTS))
+                    .await
+                    .expect("should recall the profile");
+                assert_eq!(
+                    facts.iter().map(|memory| memory.id()).collect::<Vec<_>>(),
+                    vec![profile.id()],
+                    "档案查询只该给出 profile 类别，与文本和新旧都无关"
+                );
+
+                // 推进到保留期之后：低于保护阈值的普通记忆被清掉，档案还在。
+                store
+                    .cleanup(now + Duration::days(31))
+                    .await
+                    .expect("should run retention cleanup");
+                let facts = store
+                    .recall(&MemoryQuery::profile(scope, MAX_PERSON_PROFILE_FACTS))
+                    .await
+                    .expect("should still recall the profile");
+                assert!(
+                    facts.iter().any(|memory| memory.id() == profile.id()),
+                    "达到保护阈值的档案不该随保留期老去"
+                );
+                let leftovers = store
+                    .recall(&MemoryQuery::new_truncating(scope, "", 32))
+                    .await
+                    .expect("should recall the remainder");
+                assert!(
+                    leftovers
+                        .iter()
+                        .all(|memory| memory.kind() != MemoryKind::Fact),
+                    "低于保护阈值的普通记忆会随保留期老去（这条钉住保护阈值确实在生效）"
+                );
+            });
+    }
 
     /// 记忆**跨存储实例**的 Postgres 往返：写进去，用另一个 store 实例读回来。
     ///
