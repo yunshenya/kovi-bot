@@ -3131,7 +3131,7 @@
 
     if (payload.relation) {
       body.append(h('h4', { text: '关系' }),
-        h('div', { class: 'hint', text: '中点是中性（0）；这里是按流逝时间衰减之后的值，也就是她此刻真正在用的那份。张力 ≥ 0.35 会进语气提示，≥ 0.6 会让群聊里的点名回合被静默。' }),
+        h('div', { class: 'hint', text: '中点是中性（0）；这里是按流逝时间衰减之后的值，也就是她此刻真正在用的那份。张力 ≥ 0.35 会进语气提示，≥ 0.6 会让群聊里的点名回合被静默（管理员不拦）；熟悉或好感过线（门限见 group_interjection）会让未点名的群消息确定性放行，信任 > 0.22 才会进主动私聊候选。' }),
         bars(payload.relation));
     }
     if (payload.relation_notes && payload.relation_notes.length) {
@@ -3153,6 +3153,9 @@
     if (payload.affect) {
       const affect = payload.affect;
       body.append(h('h4', { text: '情绪' }),
+        // 别让人以为这四个数都在驱动行为：只有前三个进"当前状态"那句语气提示，
+        // 好奇目前没有任何消费点（只写库、只展示）。
+        h('div', { class: 'hint', text: '愉悦度 / 唤醒度 / 社交能量只影响“当前状态”那句语气提示（阈值 0.35 / 0.45 / 0.35）；好奇目前只记录、不参与任何判定。' }),
         h('dl', { class: 'kv' },
           h('dt', { text: '愉悦度' }), h('dd', { text: Number(affect.valence ?? 0).toFixed(2) }),
           h('dt', { text: '唤醒度' }), h('dd', { text: Number(affect.arousal ?? 0).toFixed(2) }),
