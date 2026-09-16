@@ -13,6 +13,7 @@
 #   - 占比          : 该动机开口 / 全部动机开口之和
 #   - 被冷却拦下    : proactive_blocked_<motive>_cooldown
 #   - 被日上限拦下  : proactive_blocked_<motive>_daily_limit
+#   - 被好奇子配额拦下: proactive_blocked_curiosity_quota（`[proactive] curiosity_share_percent`）
 #   - motive=none   : 被拦下、但补算不出动机（当时没有"有据可依"的理由），单独一行
 #
 # 两点已知边界，读数字时别误判：
@@ -101,8 +102,8 @@ speaks AS (
     WHERE metric LIKE 'proactive\_speak\_%'
 ),
 blocks AS (
-    SELECT regexp_replace(metric, '^proactive_blocked_(.*)_(cooldown|daily_limit)$', '\1') AS motive,
-           regexp_replace(metric, '^proactive_blocked_(.*)_(cooldown|daily_limit)$', '\2') AS reason,
+    SELECT regexp_replace(metric, '^proactive_blocked_(.*)_(cooldown|daily_limit|curiosity_quota)$', '\1') AS motive,
+           regexp_replace(metric, '^proactive_blocked_(.*)_(cooldown|daily_limit|curiosity_quota)$', '\2') AS reason,
            amount
     FROM raw
     WHERE metric LIKE 'proactive\_blocked\_%'
@@ -117,11 +118,13 @@ SELECT m.motive AS 动机,
        round(100.0 * coalesce(s.amount, 0)
              / nullif(sum(coalesce(s.amount, 0)) OVER (), 0), 1) AS 占比,
        coalesce(bc.amount, 0) AS 被冷却拦下,
-       coalesce(bd.amount, 0) AS 被日上限拦下
+       coalesce(bd.amount, 0) AS 被日上限拦下,
+       coalesce(bq.amount, 0) AS 被好奇子配额拦下
 FROM motives m
 LEFT JOIN speaks s USING (motive)
 LEFT JOIN blocks bc ON bc.motive = m.motive AND bc.reason = 'cooldown'
 LEFT JOIN blocks bd ON bd.motive = m.motive AND bd.reason = 'daily_limit'
+LEFT JOIN blocks bq ON bq.motive = m.motive AND bq.reason = 'curiosity_quota'
 ORDER BY coalesce(s.amount, 0) DESC, m.motive;
 
 \echo ''
@@ -130,6 +133,7 @@ SELECT :days AS 窗口天数,
        coalesce(sum(amount) FILTER (WHERE metric LIKE 'proactive\_speak\_%'), 0) AS 开口总数,
        coalesce(sum(amount) FILTER (WHERE metric = 'proactive_speak_curiosity'), 0) AS 其中好奇,
        coalesce(sum(amount) FILTER (WHERE metric LIKE 'proactive\_blocked\_%\_cooldown'), 0) AS 被冷却拦下,
+       coalesce(sum(amount) FILTER (WHERE metric = 'proactive_blocked_curiosity_quota'), 0) AS 被好奇子配额拦下,
        coalesce(sum(amount) FILTER (WHERE metric LIKE 'proactive\_blocked\_%\_daily\_limit'), 0) AS 被日上限拦下
 FROM yunxi_metrics_daily
 WHERE day > CURRENT_DATE - make_interval(days => :days);

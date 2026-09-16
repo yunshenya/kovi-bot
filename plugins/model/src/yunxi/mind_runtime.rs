@@ -168,6 +168,15 @@ pub(crate) struct MindProactiveSignals {
     pub salience: u8,
     pub topic: Option<String>,
     pub reference: Option<MindProactiveReference>,
+    /// 这次投影里**未解问题 / 开放好奇**的最大强度（0..=100）。
+    ///
+    /// 单独暴露它是为了让主动打分能分清"她一贯好奇"（人设，对所有候选人相同、
+    /// 没有分辨力）和"她此刻对这件事还留着疑问"（情境，per-person）。后者才是
+    /// "该不该因为好奇开口"的判据。
+    ///
+    /// 作用域与 `salience` 一致（Global + 这个人），所以全局的未解问题也会计入
+    /// ——那是她的疑问，只是不确定落在谁身上。
+    pub open_curiosity_salience: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1354,6 +1363,7 @@ impl MindRuntime {
 
         let mut best_score = 0.0_f32;
         let mut topic_score = 0.0_f32;
+        let mut open_curiosity_score = 0.0_f32;
         let mut topic = None;
         let mut reference = None;
 
@@ -1390,6 +1400,7 @@ impl MindRuntime {
                 continue;
             }
             best_score = best_score.max(question.salience());
+            open_curiosity_score = open_curiosity_score.max(question.salience());
             if question.salience() >= topic_score {
                 topic_score = question.salience();
                 topic = Some(question.question().to_owned());
@@ -1411,6 +1422,7 @@ impl MindRuntime {
                 continue;
             }
             best_score = best_score.max(curiosity.salience());
+            open_curiosity_score = open_curiosity_score.max(curiosity.salience());
             if curiosity.salience() >= topic_score {
                 topic_score = curiosity.salience();
                 topic = Some(curiosity.question().to_owned());
@@ -1425,6 +1437,7 @@ impl MindRuntime {
             salience: (best_score.clamp(0.0, 1.0) * 100.0).round() as u8,
             topic,
             reference,
+            open_curiosity_salience: (open_curiosity_score.clamp(0.0, 1.0) * 100.0).round() as u8,
         };
         if self.config.influence_mode() == MindInfluenceMode::Shadow {
             kovi::log::info!(

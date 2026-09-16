@@ -8733,6 +8733,41 @@ mod tests {
         );
     }
 
+    /// 好奇**不进任何语气/状态提示词**：它只影响"该不该开口、找谁"。
+    ///
+    /// 这是 2026-09-16 的用户口径之一。判据是把 `AffectState.curiosity` 拉到两极，
+    /// 提示词必须一字不变——哪天有人想"顺手把好奇也写进状态"，这条会先红。
+    #[test]
+    fn affect_curiosity_never_reaches_the_tone_prompt() {
+        let person = PersonId::new();
+        let input = |curiosity: f32| {
+            message_input(person, true)
+                .with_affect(AffectState {
+                    valence: -0.5,
+                    curiosity,
+                    ..AffectState::default()
+                })
+                .with_relation(Some(RelationState {
+                    person_id: person,
+                    familiarity: 0.3,
+                    affinity: 0.7,
+                    trust: 0.3,
+                    comfort: 0.2,
+                    tension: 0.0,
+                }))
+        };
+        let quiet = affect_tone_guidance(&input(0.0));
+        let burning = affect_tone_guidance(&input(1.0));
+        assert!(
+            !quiet.is_empty(),
+            "用例前提：这段提示词本身非空（否则相等是废话）"
+        );
+        assert_eq!(
+            quiet, burning,
+            "好奇不得改变语气/状态提示词，实际从 {quiet:?} 变成了 {burning:?}"
+        );
+    }
+
     #[test]
     fn belief_conflict_is_surfaced_to_the_reply_context_even_without_a_reference() {
         let belief = BeliefSnapshot {

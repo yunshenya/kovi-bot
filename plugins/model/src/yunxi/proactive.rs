@@ -12,8 +12,9 @@ use crate::yunxi::bot_state::BotPersonality;
 use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
 use chrono::{DateTime, Local};
 use yunxi_core::{
-    MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate, ProactiveContext, ProactiveDecision,
-    ProactiveOpportunity, ProactiveSystem, ProactiveTuning, ProactiveValidationError,
+    AffectStore, MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate, ProactiveContext,
+    ProactiveDecision, ProactiveOpportunity, ProactiveSystem, ProactiveTuning,
+    ProactiveValidationError,
 };
 
 const MAX_PROJECTED_MEMORIES: usize = 16;
@@ -33,6 +34,43 @@ pub(crate) fn tuning_from(scoring: &MotiveScoringConfig) -> ProactiveTuning {
         MotiveCriterion::new(scoring.share_salience(), scoring.share_divisor()),
         MotiveCriterion::new(scoring.curiosity_salience(), scoring.curiosity_divisor()),
     )
+}
+
+/// 情境好奇与人设好奇的合成：**加权，不是相加**。
+///
+/// 为什么人设只能拿两成：人设值对所有候选人相同、没有分辨力。把它直接当
+/// `curiosity` 分数时，"情绪一抖门就翻面"——生产 `curiosity_level = 6`
+/// （×10 = 60 < 门限 75）本来永远不成立，而 mood=`curious` 会给它 **+2**
+/// （`mood_system`），于是 80 ≥ 75，开不开门完全由一次情绪抖动决定（2026-09-16
+/// 生产实测）。
+///
+/// 0.8/0.2 的判据是**结构性的，不是调出来的**：门限默认 75，而人设单独最高只给
+/// 20 分，所以它永远不可能自己把这一支打开；反过来情境只要 ≥ 69 就能靠自己过线。
+/// `personality_alone_never_opens_the_curiosity_gate` 把这条钉住。
+#[must_use]
+fn blend_curiosity(situational: u8, personality_level: u8) -> u8 {
+    let situational = u16::from(situational.min(100));
+    let personality = u16::from(personality_level.min(10)) * 10;
+    ((situational * 8 + personality * 2 + 5) / 10).min(100) as u8
+}
+
+/// 情境好奇 = max(这个人此刻的 `affect.curiosity` × 100，他名下未解问题/好奇的强度)。
+///
+/// 取 max 而不是相加：两者说的是同一件事的两面（"她此刻多想知道点什么"），相加会把
+/// 同一份好奇数两遍。affect 读不到就按 0 处理——打分不该因为一次读取失败把这条链路
+/// 带崩（`#删除我的数据` 之后没有 affect 行的人正是这种情形）。
+pub(crate) async fn situational_curiosity(person_id: PersonId, mind_open_curiosity: u8) -> u8 {
+    let from_affect = match crate::yunxi::affect_store() {
+        Some(store) => match store.get(person_id).await {
+            Ok(affect) => (affect.curiosity.clamp(0.0, 1.0) * 100.0).round() as u8,
+            Err(error) => {
+                kovi::log::debug!("Yunxi situational curiosity read failed: {error}");
+                0
+            }
+        },
+        None => 0,
+    };
+    from_affect.max(mind_open_curiosity.min(100))
 }
 
 /// 当前生效配置的判据表。
@@ -64,12 +102,19 @@ impl PeerSignals {
     }
 }
 
+/// 把"她此刻的状态 + 这个人的关系 + 最近的记忆锚点"折成 Core 的候选并判定。
+///
+/// 参数偏多是有意的：这是一个**纯投影**（不碰存储、不发模型），每一项都是调用方
+/// 已经解析好的事实，平铺出来比再包一层只有字段的结构体更好读、也更好单测——
+/// 同文件的 `ProactiveCandidate::new` 出于同样的理由保留了这个例外。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_private_opportunity(
     person_id: PersonId,
     peer: &PeerSignals,
     personality: &BotPersonality,
     memories: &[MessageAnchor],
     mind_salience: u8,
+    situational_curiosity: u8,
     now: DateTime<Local>,
     system_load: u8,
     tuning: ProactiveTuning,
@@ -84,7 +129,7 @@ pub(crate) fn project_private_opportunity(
     let candidate = ProactiveCandidate::new(
         person_id,
         peer.relationship_level.min(10) * 10,
-        personality.curiosity_level.min(10) * 10,
+        blend_curiosity(situational_curiosity, personality.curiosity_level),
         signals.memory_salience,
         signals.recent_event_salience,
         idle_hours,
@@ -195,6 +240,7 @@ mod tests {
             &personality(),
             &[memory(now, "这两天工作太累了，有点忙不过来", 50)],
             0,
+            0,
             now,
             0,
             ProactiveTuning::default(),
@@ -213,6 +259,7 @@ mod tests {
                 &peer(now),
                 &personality(),
                 &[],
+                0,
                 0,
                 now,
                 0,
@@ -233,6 +280,7 @@ mod tests {
             &personality(),
             &[],
             0,
+            0,
             now,
             0,
             ProactiveTuning::default(),
@@ -244,6 +292,7 @@ mod tests {
             &personality(),
             &[],
             80,
+            0,
             now,
             0,
             ProactiveTuning::default(),
@@ -267,6 +316,7 @@ mod tests {
                 &personality(),
                 &[anchor],
                 0,
+                0,
                 now,
                 0,
                 ProactiveTuning::default(),
@@ -286,5 +336,34 @@ mod tests {
             super::tuning_from(&MotiveScoringConfig::default()),
             ProactiveTuning::default()
         );
+    }
+
+    /// 人设（哪怕 mood=`curious` 把它从 6 抬到 8）**单独永远过不了好奇门限**。
+    ///
+    /// 这是"情绪一抖门就翻面"的回归判据：旧写法直接把 `curiosity_level × 10` 当分数
+    /// 喂进去，于是 80 ≥ 75 就开门，开不开门完全由一次情绪抖动决定。
+    #[test]
+    fn personality_alone_never_opens_the_curiosity_gate() {
+        let threshold = crate::config::ProactiveConfig::default()
+            .motive_scoring()
+            .curiosity_salience();
+        for level in 0..=10_u8 {
+            let blended = super::blend_curiosity(0, level);
+            assert!(
+                blended < threshold,
+                "人设单独给到 {blended}（level={level}），不该够到门限 {threshold}"
+            );
+        }
+        // 情境自己就能过线，不必依赖人设——这正是"以情境为主"的意思。
+        assert!(super::blend_curiosity(100, 0) >= threshold);
+    }
+
+    /// 加权而不是相加：两边都拉满也只到 100，同一份好奇不会被数两遍。
+    #[test]
+    fn curiosity_blend_is_weighted_not_summed() {
+        assert_eq!(super::blend_curiosity(0, 0), 0);
+        assert_eq!(super::blend_curiosity(100, 10), 100);
+        // 情境 50、人设满分（100）→ 0.8×50 + 0.2×100 = 60，而不是 150。
+        assert_eq!(super::blend_curiosity(50, 10), 60);
     }
 }

@@ -208,6 +208,12 @@ pub struct ProactiveConfig {
     autonomous_conversation_group_max_turns: u8,
     /// 主动打分的判据表（每个动机的门限与权重）。
     motive_scoring: MotiveScoringConfig,
+    /// "因好奇主动开口"的独立子配额：占当日主动总量的百分比（0 = 关掉这一支）。
+    ///
+    /// 为什么要有它：好奇在动机选择上是最后一位，不会挤掉 `check_in` / `follow_up`；
+    /// 它挤占的是**当日总预算**——多发一条好奇，后面就少一条额度给真正要紧的关怀与
+    /// 跟进。默认 50 就是"最多用掉一半"。
+    curiosity_share_percent: u8,
 }
 
 impl ProactiveConfig {
@@ -331,6 +337,11 @@ impl ProactiveConfig {
         &self.motive_scoring
     }
 
+    /// "因好奇主动开口"能占当日主动总量的百分比上限。
+    pub fn curiosity_share_percent(&self) -> u8 {
+        self.curiosity_share_percent
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.check_interval_secs == 0 {
             return Err(anyhow::anyhow!("主动消息检查间隔必须大于0秒"));
@@ -402,6 +413,12 @@ impl ProactiveConfig {
             return Err(anyhow::anyhow!("自主会话连续续聊上限必须大于0"));
         }
         self.motive_scoring.validate()?;
+        if self.curiosity_share_percent > 100 {
+            return Err(anyhow::anyhow!(
+                "proactive.curiosity_share_percent 必须在 0 到 100 之间（当前 {}）",
+                self.curiosity_share_percent
+            ));
+        }
         Ok(())
     }
 }
@@ -434,6 +451,7 @@ impl Default for ProactiveConfig {
             autonomous_conversation_max_turns: 6,
             autonomous_conversation_group_max_turns: 1,
             motive_scoring: MotiveScoringConfig::default(),
+            curiosity_share_percent: 50,
         }
     }
 }

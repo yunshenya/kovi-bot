@@ -119,6 +119,26 @@ fn main_admin_state_key(subject_id: i64) -> String {
     target_state_key("main_admin", subject_id)
 }
 
+/// "因某个动机开口"的独立配额键（`proactive:motive:<id>`）。
+///
+/// 与目标/主人键同形，于是复用同一个限频账本与同一套按日计数，不必新表；也不会和
+/// 目标冷却的语义搅在一起——它记的是"这类理由今天用掉几次"。
+fn motive_state_key(motive: yunxi_core::ProactiveMotive) -> String {
+    format!("proactive:motive:{}", motive.ledger_id())
+}
+
+/// 一次成功开口要记进账本的键：全局 + 目标，**因好奇开口时再加一个动机键**。
+///
+/// 动机键是好奇子配额的计数来源（[`ProactiveChatManager::curiosity_quota_available`]
+/// 读它）。其余动机暂时没有独立配额，就不记，免得账本里堆没人读的行。
+fn sent_state_keys(target_key: String, motive: yunxi_core::ProactiveMotive) -> Vec<String> {
+    let mut keys = vec![GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key];
+    if motive == yunxi_core::ProactiveMotive::Curiosity {
+        keys.push(motive_state_key(motive));
+    }
+    keys
+}
+
 async fn configured_owner_target() -> Option<i64> {
     match yunxi::canonical_owner_qq_id_authoritative().await {
         Some(route) => route,
@@ -488,12 +508,20 @@ impl ProactiveChatManager {
             .recent_anchors(PeerTarget::User(user_id), None, 16)
             .await?;
         let mind_signals = yunxi::mind_proactive_signals(person_id).await;
+        // 情境好奇在**打分之前**就要算好：它决定"因好奇开口"这一支是否成立，而它自己
+        // 来自这个人的 affect（per-person）与他名下的未解问题/好奇记录。
+        let situational = yunxi::proactive::situational_curiosity(
+            person_id,
+            mind_signals.open_curiosity_salience,
+        )
+        .await;
         yunxi::proactive::project_private_opportunity(
             person_id,
             &peer,
             &personality,
             &memories,
             mind_signals.salience,
+            situational,
             Local::now(),
             crate::model::utils::model_load_percent(),
             yunxi::proactive::configured_tuning(),
@@ -634,6 +662,16 @@ impl ProactiveChatManager {
         if yunxi::canonical_owner_matches_authoritative(main_admin).await != Some(true) {
             return Ok(false);
         }
+        if planned.motive == yunxi_core::ProactiveMotive::Curiosity
+            && !self.curiosity_quota_available().await
+        {
+            ProactiveOutcome::Blocked {
+                motive: Some(planned.motive),
+                reason: ProactiveBlock::CuriosityQuota,
+            }
+            .record(&format!("private:{main_admin}"));
+            return Ok(false);
+        }
         let Some(mind_delivery_permit) =
             yunxi::pin_mind_proactive_reference(planned.mind_reference).await
         else {
@@ -651,7 +689,7 @@ impl ProactiveChatManager {
         // 崩溃时留下半份状态。
         self.record_proactive_event(
             Some(&decision_key),
-            &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+            &sent_state_keys(target_key, planned.motive),
             Local::now(),
         )
         .await?;
@@ -1022,6 +1060,16 @@ impl ProactiveChatManager {
             .record(&target);
             return Ok(false);
         }
+        if planned.motive == yunxi_core::ProactiveMotive::Curiosity
+            && !self.curiosity_quota_available().await
+        {
+            ProactiveOutcome::Blocked {
+                motive: Some(planned.motive),
+                reason: ProactiveBlock::CuriosityQuota,
+            }
+            .record(&target);
+            return Ok(false);
+        }
         let Some(mind_delivery_permit) =
             yunxi::pin_mind_proactive_reference(planned.mind_reference).await
         else {
@@ -1038,7 +1086,7 @@ impl ProactiveChatManager {
         let target_key = target_state_key("private", user_id);
         self.record_proactive_event(
             None,
-            &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+            &sent_state_keys(target_key, planned.motive),
             Local::now(),
         )
         .await?;
@@ -1069,6 +1117,28 @@ impl ProactiveChatManager {
                 None
             }
         }
+    }
+
+    /// "因好奇开口"今天还够不够子配额。
+    ///
+    /// 判据放在**计划之后**：动机只有算完才知道，而子配额是按动机分的。额度 = 当日主动
+    /// 总量上限 × `[proactive] curiosity_share_percent`（默认一半）。
+    ///
+    /// 读不到账本时放行（fail-open）：硬保证是全局日上限，子配额只是**分配策略**，
+    /// 不该因为一次读取失败就永久关掉她这一支。
+    async fn curiosity_quota_available(&self) -> bool {
+        let config = crate::config::get().proactive().clone();
+        let cap =
+            (u32::from(config.daily_limit()) * u32::from(config.curiosity_share_percent())) / 100;
+        if cap == 0 {
+            // 0% = 明确关掉"因好奇开口"这一支，而不是"随便发"。
+            return false;
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        self.proactive_state(&motive_state_key(yunxi_core::ProactiveMotive::Curiosity))
+            .await
+            .map(|state| state.daily_count_for(&today) < cap)
+            .unwrap_or(true)
     }
 
     async fn can_send_to_target(&self, scope: &str, subject_id: i64) -> ProactiveGate {

@@ -27,6 +27,11 @@ pub(super) enum ProactiveBlock {
     DailyLimit,
     /// 其余压制（人设能量、系统负载、近期互动…）。
     Other,
+    /// "因好奇开口"的独立子配额到顶（`[proactive] curiosity_share_percent`）。
+    ///
+    /// 单列一类而不是并进 `DailyLimit`：调参时要看的正是"到底是全局日上限在挡，还是
+    /// 好奇子配额在挡"——并起来就分不清该调哪个。
+    CuriosityQuota,
 }
 
 impl ProactiveBlock {
@@ -35,6 +40,7 @@ impl ProactiveBlock {
             Self::Cooldown => "cooldown",
             Self::DailyLimit => "daily_limit",
             Self::Other => "other",
+            Self::CuriosityQuota => "curiosity_quota",
         }
     }
 }
@@ -90,6 +96,11 @@ impl ProactiveOutcome {
             }),
             Self::Blocked { motive, reason } => match (motive, reason) {
                 (_, ProactiveBlock::Other) => None,
+                // 子配额只在好奇这一支上发生（判据按动机分支），所以不给别的组合留键。
+                (Some(ProactiveMotive::Curiosity), ProactiveBlock::CuriosityQuota) => {
+                    Some("proactive_blocked_curiosity_quota")
+                }
+                (_, ProactiveBlock::CuriosityQuota) => None,
                 (None, ProactiveBlock::Cooldown) => Some("proactive_blocked_none_cooldown"),
                 (None, ProactiveBlock::DailyLimit) => Some("proactive_blocked_none_daily_limit"),
                 (Some(ProactiveMotive::FollowUp), ProactiveBlock::Cooldown) => {
@@ -176,23 +187,35 @@ mod tests {
                 ProactiveBlock::Cooldown,
                 ProactiveBlock::DailyLimit,
                 ProactiveBlock::Other,
+                ProactiveBlock::CuriosityQuota,
             ] {
                 let outcome = ProactiveOutcome::Blocked { motive, reason };
+                // 冷却/日上限：6 种动机归属（5 个动机 + 未归属）全都有键；子配额只在
+                // 好奇这一支上发生；`Other` 一律不进指标。
+                let expected = match reason {
+                    ProactiveBlock::Cooldown | ProactiveBlock::DailyLimit => true,
+                    ProactiveBlock::CuriosityQuota => motive == Some(ProactiveMotive::Curiosity),
+                    ProactiveBlock::Other => false,
+                };
                 match outcome.metric_key() {
                     Some(key) => {
+                        assert!(
+                            expected,
+                            "不该记账的组合却有指标键：{motive:?} / {reason:?}"
+                        );
                         assert!(keys.insert(key), "指标键重复：{key}");
                         blocked_pairs += 1;
                     }
-                    None => assert_eq!(
-                        reason,
-                        ProactiveBlock::Other,
-                        "只有 Other 允许不进指标（{motive:?} / {reason:?}）"
+                    None => assert!(
+                        !expected,
+                        "该记账的组合却没有指标键：{motive:?} / {reason:?}"
                     ),
                 }
             }
         }
-        // 6 种动机归属（5 个动机 + 未归属）× 2 种入指标的原因。
-        assert_eq!(blocked_pairs, 12);
+        // 6 种动机归属里，未归属只有冷却/日上限两类（2），5 个动机各有冷却/日上限（10），
+        // 外加"好奇 × 子配额"（1）。
+        assert_eq!(blocked_pairs, 13);
 
         for motive in MOTIVES {
             let key = ProactiveOutcome::Spoke(motive)
@@ -200,7 +223,7 @@ mod tests {
                 .expect("开口必须有指标键");
             assert!(keys.insert(key), "指标键重复：{key}");
         }
-        assert_eq!(keys.len(), 17);
+        assert_eq!(keys.len(), 18);
     }
 
     /// 被拦下的日志要能直接看出"本来会是哪个动机"，否则排查时又要回代码里推。

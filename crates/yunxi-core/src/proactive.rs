@@ -34,6 +34,23 @@ impl ProactiveMotive {
             Self::Curiosity => "curiosity",
         }
     }
+
+    /// 限频账本里给这个动机用的稳定序号（键形如 `proactive:motive:<id>`）。
+    ///
+    /// 从 1 开始（0 留空，免得与"全局作用域"的编号习惯混起来）。宿主用它给某个动机
+    /// 记独立配额，比如"因好奇开口不超过当日总量的一半"。
+    ///
+    /// **改序号等于把历史拆成两段**，所以它和 [`Self::as_str`] 一样是对外契约。
+    #[must_use]
+    pub const fn ledger_id(self) -> i64 {
+        match self {
+            Self::FollowUp => 1,
+            Self::CheckIn => 2,
+            Self::Share => 3,
+            Self::React => 4,
+            Self::Curiosity => 5,
+        }
+    }
 }
 
 impl fmt::Display for ProactiveMotive {
@@ -815,6 +832,30 @@ mod tests {
         assert!("unknown".parse::<ProactiveMotive>().is_err());
     }
 
+    /// 账本序号要互不相同、且不含 0：宿主拿它当限频账本的 `scope_id`，撞号就等于把两个
+    /// 动机的配额记在一起。取值本身也是契约（改了会把历史拆成两段），所以一并钉住。
+    #[test]
+    fn motive_ledger_ids_are_stable_and_distinct() {
+        let motives = [
+            ProactiveMotive::FollowUp,
+            ProactiveMotive::CheckIn,
+            ProactiveMotive::Share,
+            ProactiveMotive::React,
+            ProactiveMotive::Curiosity,
+        ];
+        let mut ids = Vec::new();
+        for motive in motives {
+            let id = motive.ledger_id();
+            assert!(id > 0, "{motive:?} 的账本序号必须为正，实际 {id}");
+            assert!(
+                !ids.contains(&id),
+                "{motive:?} 的账本序号 {id} 与别的动机撞号"
+            );
+            ids.push(id);
+        }
+        assert_eq!(ProactiveMotive::Curiosity.ledger_id(), 5);
+    }
+
     #[test]
     fn due_open_loop_wins_and_keeps_its_reference() {
         let person = PersonId::new();
@@ -866,6 +907,33 @@ mod tests {
                 ProactiveSilenceReason::NoGroundedSignal
             ))
         );
+    }
+
+    /// 好奇**必须**有据可依：光"好奇"不算理由，得同时有记忆或近期事件做锚点。
+    ///
+    /// 这条前置是 2026-09-16 的用户口径之一，原话是"不许为了让好奇更容易触发而删除
+    /// 它"。所以它不只写在 `score_candidate` 的括号里，也钉在这里：把好奇拉满、锚点清零
+    /// 时必须仍然不开口。
+    #[test]
+    fn curiosity_without_a_grounded_anchor_never_opens() {
+        let person = PersonId::new();
+        let ungrounded =
+            ProactiveCandidate::new(person, 70, 100, 0, 0, 72).expect("valid candidate");
+        assert_eq!(
+            ProactiveSystem.decide(context(), &[ungrounded]),
+            Ok(ProactiveDecision::Silent(
+                ProactiveSilenceReason::NoGroundedSignal
+            ))
+        );
+        // 只给一个最小锚点（记忆显著度 1），好奇这一支就成立。
+        let grounded = ProactiveCandidate::new(person, 70, 100, 1, 0, 72).expect("valid candidate");
+        let decision = ProactiveSystem
+            .decide(context(), &[grounded])
+            .expect("valid decision");
+        let ProactiveDecision::ReachOut(opportunity) = decision else {
+            panic!("有锚点的好奇应当成立：{decision:?}");
+        };
+        assert_eq!(opportunity.motive(), ProactiveMotive::Curiosity);
     }
 
     #[test]
