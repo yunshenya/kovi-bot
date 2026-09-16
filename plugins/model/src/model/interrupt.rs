@@ -75,11 +75,11 @@ impl ReplyTicket {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutgoingSource {
-    Reply,
-    Proactive,
-}
+// **出站来源归 Core**（`yunxi_core::OutgoingSource`）：它带着"必须执行"这条语义
+// （`is_must_execute`），提醒/任务投递/系统告知不能被后来的入站当成可取消的主动消息。
+// 以前宿主自己定了一份 `{Reply, Proactive}`，于是提醒只能以 `Proactive` 发出去——会话一忙
+// 就被取消或推迟，"必须执行"形同虚设（台账 §20.3 F2）。
+pub(crate) use yunxi_core::OutgoingSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutgoingState {
@@ -378,13 +378,20 @@ pub(crate) async fn try_freeze_prepared_for_incoming_locked(
     let (token, source) = state
         .pending_outgoing
         .iter()
+        // **必须执行的出站不参与"被后到者顶掉"这套协调**：提醒/任务投递/系统告知的价值就在于
+        // 它一定会发出去。跳过它们去找下一份可协调的信封（通常没有，于是返回 None）。
+        .filter(|pending| !pending.source.is_must_execute())
         .find(|pending| {
             pending.state == OutgoingState::Prepared && ticket_matches(state, pending.token.ticket)
         })
         .map(|pending| (pending.token, pending.source))?;
     let fail_closed_terminal = match source {
         OutgoingSource::Reply => OutgoingState::Superseded,
-        OutgoingSource::Proactive => OutgoingState::Cancelled,
+        // 走到这里 source 一定不是 must-execute（上面滤掉了），所以只剩主动消息。
+        OutgoingSource::Proactive
+        | OutgoingSource::Reminder
+        | OutgoingSource::TaskDelivery
+        | OutgoingSource::System => OutgoingState::Cancelled,
     };
     state.incoming_sequence = state.incoming_sequence.wrapping_add(1).max(1);
     let reservation_id = state.incoming_sequence;
@@ -1842,6 +1849,11 @@ fn advance_generation_with_active(
     }
     state.pending_precommit = None;
     for pending in &mut state.pending_outgoing {
+        // **必须执行的出站不被换代取消**：提醒/任务投递/系统告知即使此刻有新的入站，
+        // 也要照发（它自己另有投递侧的重试与超时预算）。
+        if pending.source.is_must_execute() {
+            continue;
+        }
         match pending.state {
             OutgoingState::Prepared => {
                 pending.state = prepared_terminal;
@@ -2177,6 +2189,14 @@ mod tests {
         state: OutgoingState,
         terminal_at: Option<std::time::Instant>,
     ) -> PendingOutgoing {
+        outgoing_from(OutgoingSource::Reply, state, terminal_at)
+    }
+
+    fn outgoing_from(
+        source: OutgoingSource,
+        state: OutgoingState,
+        terminal_at: Option<std::time::Instant>,
+    ) -> PendingOutgoing {
         PendingOutgoing {
             token: OutgoingToken {
                 ticket: ReplyTicket {
@@ -2191,12 +2211,46 @@ mod tests {
             effective_fingerprint: 7,
             semantic_preview: None,
             idempotency_key: None,
-            source: OutgoingSource::Reply,
+            source,
             state,
             prepared_at: std::time::Instant::now(),
             committed_at: None,
             terminal_at,
             collision_reported: false,
+        }
+    }
+
+    /// **必须执行的出站不被换代取消**：提醒/任务投递/系统告知即使此刻有新的入站也要发。
+    ///
+    /// 以前宿主只有 `{Reply, Proactive}` 两种来源，提醒只能按主动消息发出去——会话一忙就被
+    /// 取消或推迟，"必须执行"只是 Core 里一个没人用的声明（台账 §20.3 F2）。
+    #[test]
+    fn generation_advance_never_cancels_a_must_execute_outgoing() {
+        let now = std::time::Instant::now();
+        // 换代时调用方给的终态（`interrupt_locked` 给的是 `Superseded`）；关键是
+        // **必须执行的来源不受它影响**。
+        for (source, expected_after) in [
+            (OutgoingSource::Reply, OutgoingState::Superseded),
+            (OutgoingSource::Proactive, OutgoingState::Superseded),
+            (OutgoingSource::Reminder, OutgoingState::Prepared),
+            (OutgoingSource::TaskDelivery, OutgoingState::Prepared),
+            (OutgoingSource::System, OutgoingState::Prepared),
+        ] {
+            let mut state = ReplyState {
+                pending_outgoing: vec![outgoing_from(source, OutgoingState::Prepared, None)].into(),
+                ..ReplyState::default()
+            };
+            super::advance_generation(ReplyScope::Group(1), &mut state, OutgoingState::Superseded);
+            assert_eq!(
+                state.pending_outgoing[0].state, expected_after,
+                "{source:?} 换代之后的状态不对"
+            );
+            assert_eq!(
+                state.pending_outgoing[0].state == OutgoingState::Prepared,
+                source.is_must_execute(),
+                "只有必须执行的来源能活过一次换代"
+            );
+            let _ = now;
         }
     }
 

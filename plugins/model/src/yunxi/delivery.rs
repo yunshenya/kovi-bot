@@ -1095,7 +1095,13 @@ impl QqActionAdapter {
         let (outgoing, source) = match prepared {
             // ReachOut is always proactive. Even an exact content collision
             // must not let it consume a reactive user's prepared reply.
-            Some((_, OutgoingSource::Reply)) if allow_proactive_fallback => return None,
+            // 只有**主动消息**可以在这条回退里被消费：回复不能（原意），提醒/任务投递/系统
+            // 告知更不能——它们必须执行（台账 §20.3 F2）。
+            Some((_, source))
+                if allow_proactive_fallback && source != OutgoingSource::Proactive =>
+            {
+                return None;
+            }
             Some(prepared) => prepared,
             None if allow_proactive_fallback => (
                 prepare_proactive_outgoing_if_idle_with_semantic_preview(

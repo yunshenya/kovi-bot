@@ -349,7 +349,8 @@ async fn dispatch_due(bot: &RuntimeBot) -> Result<()> {
                 bot,
                 destination,
                 Message::from(content.clone()),
-                OutgoingSource::Proactive,
+                // 提醒**必须执行**：不再冒充可取消的主动消息（会话忙时也要发）。
+                OutgoingSource::Reminder,
                 Some(&reminder.delivery_key),
                 || async { begin_delivery(&reminder).await.unwrap_or(false) },
             ),
@@ -472,7 +473,8 @@ async fn send_failure_notice(bot: &RuntimeBot, reminder: &ClaimedReminder, conte
             bot,
             destination,
             Message::from(content.to_string()),
-            OutgoingSource::Proactive,
+            // 提醒失败的告知同样是**系统告知**：不能因为会话忙被静默丢掉。
+            OutgoingSource::System,
             Some(&delivery_key),
             || async { is_failed_reminder(reminder.id).await.unwrap_or(false) },
         ),
