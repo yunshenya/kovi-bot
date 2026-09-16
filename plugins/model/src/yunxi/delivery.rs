@@ -1375,6 +1375,7 @@ impl QqActionAdapter {
                 expected_conversation_id,
                 expected_destination,
             });
+            let execution_started = std::time::Instant::now();
             let result = registry
                 .execute_with_revalidation(
                     &action.tool_name,
@@ -1386,6 +1387,17 @@ impl QqActionAdapter {
                 )
                 .await;
             drop(mind_delivery_permit);
+            // 端口这一侧是"工具结果有没有真的回到 Core"的唯一凭据：Core 内部没有日志，
+            // 而失败之后该有的那一轮跟进一旦丢了，用户看到的就是她莫名不说话
+            // （2026-09-16：一通没拨出去的电话之后全程沉默，日志里查不到痕迹）。
+            // 成功失败都留一行，代价是每个 Core 工具动作一行——工具动作本来就是有
+            // 副作用、值得事后复盘的那一类。
+            kovi::log::info!(
+                "Yunxi Core tool action finished: tool={} succeeded={} elapsed_ms={}",
+                action.tool_name,
+                result.succeeded,
+                execution_started.elapsed().as_millis(),
+            );
             if result.succeeded {
                 return Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
                     operation: action.tool_name.clone(),
