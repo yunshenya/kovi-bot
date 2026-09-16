@@ -1646,10 +1646,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_initialize_database_is_idempotent_under_concurrency() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             crate::agent_runtime::initialize_database()
                 .await
                 .expect("应初始化角色目标表");
@@ -1664,10 +1663,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_task_reservation_is_atomic_and_event_recording_is_idempotent() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             crate::agent_runtime::initialize_database()
                 .await
                 .expect("应初始化角色目标表");
@@ -1842,10 +1840,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_report_send_gate_is_fail_closed_on_failure_and_restart() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             crate::agent_runtime::initialize_database()
                 .await
                 .expect("应初始化角色目标表");

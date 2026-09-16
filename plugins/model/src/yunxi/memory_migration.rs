@@ -4,8 +4,8 @@
 //! is intentionally an offline service: every invocation processes one
 //! bounded, auditable batch and never deletes a legacy row.
 
+use super::legacy_payload::{BotPersonalityPayload, MemoryEntry, MemoryType};
 use super::owner_lock;
-use crate::memory::{MemoryEntry, MemoryType};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -410,9 +410,18 @@ impl MemoryMigrationService {
                 let legacy_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
                 // 旧行可能缺字段（更早的版本没有 `personality_traits`）：交给 serde
                 // 默认值补，而不是让整次迁移失败——少一个装饰字段不该拦住退役。
-                let legacy: crate::memory::BotPersonality = serde_json::from_value(payload)
+                let legacy: BotPersonalityPayload = serde_json::from_value(payload)
                     .context("legacy personality payload 解析失败")?;
-                let state = super::bot_state::BotPersonality::from(legacy);
+                let state = super::bot_state::BotPersonality {
+                    current_mood: legacy.current_mood,
+                    mood_intensity: legacy.mood_intensity,
+                    energy_level: legacy.energy_level,
+                    social_confidence: legacy.social_confidence,
+                    curiosity_level: legacy.curiosity_level,
+                    last_mood_change: legacy.last_mood_change,
+                    personality_traits: legacy.personality_traits,
+                }
+                .bounded();
                 let switched = if dry_run {
                     self.bot_state_would_overwrite(legacy_updated_at).await?
                 } else {
@@ -1377,10 +1386,9 @@ async fn upsert_profile_memory(
 /// payload 解析不出字段时**退回原始 JSON 文本**（截断）：迁移的底线是"别丢"，
 /// 而不是"好看"。
 fn render_user_profile(user_id: i64, payload: &Value) -> String {
-    let Some(profile) = payload
-        .as_object()
-        .and_then(|_| serde_json::from_value::<crate::memory::UserProfile>(payload.clone()).ok())
-    else {
+    let Some(profile) = payload.as_object().and_then(|_| {
+        serde_json::from_value::<super::legacy_payload::UserProfile>(payload.clone()).ok()
+    }) else {
         return format!(
             "[用户档案] QQ {user_id}（原始数据）：{}",
             truncate_chars(&payload.to_string(), PROFILE_CONTENT_CHARS)
@@ -1413,10 +1421,9 @@ fn render_user_profile(user_id: i64, payload: &Value) -> String {
 
 /// 把 legacy 群档案渲染成一段可读正文（解析不出就退回原始 JSON）。
 fn render_group_profile(group_id: i64, payload: &Value) -> String {
-    let Some(profile) = payload
-        .as_object()
-        .and_then(|_| serde_json::from_value::<crate::memory::GroupProfile>(payload.clone()).ok())
-    else {
+    let Some(profile) = payload.as_object().and_then(|_| {
+        serde_json::from_value::<super::legacy_payload::GroupProfile>(payload.clone()).ok()
+    }) else {
         return format!(
             "[群档案] 群 {group_id}（原始数据）：{}",
             truncate_chars(&payload.to_string(), PROFILE_CONTENT_CHARS)
@@ -1734,7 +1741,7 @@ mod tests {
         parse_summary_key, postgres_timestamp_precision, render_user_profile, restrict_directory,
         unowned_counts_match_checklist, write_restricted,
     };
-    use crate::memory::{MemoryEntry, MemoryType};
+    use crate::yunxi::legacy_payload::{MemoryEntry, MemoryType};
     use chrono::Utc;
     use sqlx_core::query::query;
     use sqlx_core::query_scalar::query_scalar;

@@ -5,7 +5,6 @@ use crate::group_cooling::{
     group_cooling_evidence, group_cooling_verdict,
 };
 use crate::health_check::HealthChecker;
-use crate::memory::{GroupProfile, MEMORY_MANAGER};
 use crate::model::coalesce::{MessageCoalescer, MessagePart};
 use crate::model::conversation_coordinator::{
     ConversationCoordinator, IncomingAdmission, PendingTurn, WindowClaim, WindowQueueDecision,
@@ -1322,16 +1321,19 @@ pub(crate) async fn group_message_event_after_ingress(
         // 守住"每一条结束路径都归还名额"这个不变量——将来在上面新增分支
         // （比如新的静默拦截）时也不会漏。
         release_unconfirmed_reply_slot(group_id, group_reply_slot, false).await;
-        if let Err(error) = MEMORY_MANAGER
-            .add_conversation_memory_with_hints(
-                group_id,
-                &format!("{}: {}", sender, model_message),
-                "group_observation",
-                Some(understanding.memory_importance()),
-                &understanding.memory_tags(),
-            )
-            .await
-        {
+        let observation = match crate::yunxi::peer_context::PeerContext::from_runtime() {
+            Some(peer) => peer
+                .append_conversation(
+                    crate::yunxi::peer_context::PeerTarget::Group(group_id),
+                    &format!("{}: {}", sender, model_message),
+                    understanding.memory_importance(),
+                    &understanding.memory_tags(),
+                )
+                .await
+                .map_err(|error| error.to_string()),
+            None => Err("Core 记忆入口尚未就绪".to_string()),
+        };
+        if let Err(error) = observation {
             eprintln!(
                 "[ERROR] 群聊观察记忆记录失败 (群组: {}): {}",
                 group_id, error
@@ -3036,55 +3038,54 @@ fn with_structured_bot_mention_context(message: &str) -> String {
     }
 }
 
+/// 把这一轮群聊里"关于这个群的氛围与话题"的理解结果留下来。
+///
+/// 这里以前维护 `kovi_bot_group_profiles` 一整个结构体（群名、成员列表、群性格、
+/// 常聊话题、最后活跃、活跃度）。按口径 2 第三条（结构化记录是唯一真相），那些字段
+/// 各自有更对的来源：
+///
+/// - **活跃度 / 最后活跃**：`yunxi_world_scenes.activity_level`（Core 实时维护，且是
+///   "此刻"而不是单调累加——主动候选门限已经改读它）；
+/// - **群名**：入站记忆行上的 `group_name:` 标签；
+/// - **群性格 / 常聊话题**：就是这里理解出来的东西，随群记忆落库即可；主动链路读
+///   conversation 作用域的 `Profile` 记忆当语气材料，不再反解字段。
+///
+/// 所以这个函数现在只做一件事：记一条群印象记忆，把理解结果作为标签带上。
+/// 保留函数名是因为调用方读起来仍然是"更新这个群的档案"。
 async fn update_group_profile(group_id: i64, user_id: i64, understanding: &MessageUnderstanding) {
     let topics = understanding.topics.clone();
     let group_atmosphere = understanding.group_atmosphere.trim().to_string();
-    let now = Local::now();
-    if let Err(e) = MEMORY_MANAGER
-        .mutate_group_profile(group_id, move |current| {
-            let mut profile = current.unwrap_or_else(|| GroupProfile {
-                group_id,
-                group_name: format!("群组_{}", group_id),
-                active_members: Vec::new(),
-                group_personality: "friendly".to_string(),
-                conversation_topics: Vec::new(),
-                last_activity: now,
-                activity_level: 1,
-            });
-            profile.last_activity = now;
-            profile.activity_level = profile.activity_level.saturating_add(1).min(10);
-            if !profile.active_members.contains(&user_id) {
-                profile.active_members.push(user_id);
-                if profile.active_members.len() > 100 {
-                    profile.active_members.remove(0);
-                }
-            }
-            for topic in topics
-                .iter()
-                .map(|topic| topic.trim())
-                .filter(|topic| !topic.is_empty())
-            {
-                if !profile
-                    .conversation_topics
-                    .iter()
-                    .any(|existing| existing == topic)
-                {
-                    profile.conversation_topics.push(topic.to_string());
-                }
-            }
-            if profile.conversation_topics.len() > 20 {
-                profile
-                    .conversation_topics
-                    .drain(0..profile.conversation_topics.len() - 20);
-            }
-            if !group_atmosphere.is_empty() {
-                profile.group_personality = group_atmosphere;
-            }
-            profile
-        })
+    if topics.is_empty() && group_atmosphere.is_empty() {
+        return;
+    }
+    let Some(peer) = crate::yunxi::peer_context::PeerContext::from_runtime() else {
+        return;
+    };
+    let tags: Vec<String> = topics.iter().take(4).cloned().collect();
+    let content = format!(
+        "[群印象] 成员 {} 说话时的氛围：{}；提到的话题：{}",
+        user_id,
+        if group_atmosphere.is_empty() {
+            "（无）"
+        } else {
+            group_atmosphere.as_str()
+        },
+        if topics.is_empty() {
+            "（无）".to_string()
+        } else {
+            topics.join("、")
+        },
+    );
+    if let Err(error) = peer
+        .append_conversation(
+            crate::yunxi::peer_context::PeerTarget::Group(group_id),
+            &content,
+            30,
+            &tags,
+        )
         .await
     {
-        eprintln!("[ERROR] 更新群组档案失败 (群组: {}): {}", group_id, e);
+        eprintln!("[ERROR] 群印象记录失败 (群组: {group_id}): {error}");
     }
 }
 

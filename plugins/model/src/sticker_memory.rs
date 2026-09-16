@@ -1725,12 +1725,10 @@ mod tests {
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
-                // 走全局单例：`initialize_database()` 会把连接池登记在**这个**实例上，
-                // 而表情包迁移取的是 `crate::yunxi::database::pool()`。
-                crate::memory::MEMORY_MANAGER
-                    .initialize_database()
+                // 连接池归 Core：表情包迁移取的就是它。
+                crate::yunxi::database::initialize()
                     .await
-                    .expect("应初始化记忆分表并登记连接池");
+                    .expect("应初始化 PostgreSQL 连接池");
                 super::initialize_database()
                     .await
                     .expect("第一次表情包迁移应成功");
@@ -1738,9 +1736,7 @@ mod tests {
                     .await
                     .expect("第二次表情包迁移应幂等成功");
 
-                let pool = crate::memory::MEMORY_MANAGER
-                    .database_pool()
-                    .expect("应已登记连接池");
+                let pool = crate::yunxi::database::pool_ref().expect("应已建立连接池");
                 let columns: Vec<String> = sqlx_core::query::query(
                     r#"
                     SELECT a.attname AS column_name

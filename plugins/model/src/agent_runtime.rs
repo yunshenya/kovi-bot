@@ -3,7 +3,6 @@
 //! 模型只能提出动作；权限、幂等、持久化和真实副作用全部由本模块处理。
 
 use crate::group_access;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::{
     MessageDestination, OutgoingSource, ReplyTicket, is_current,
     send_tracked_message_with_revalidation_guard,
@@ -379,14 +378,20 @@ async fn execute_send_group_message(
     };
 
     crate::model::utils::record_external_group_message(group_id, &content).await;
-    if let Err(error) = MEMORY_MANAGER
-        .add_conversation_memory(
-            group_id,
-            &format!("芸汐受私聊指令发出：{content}"),
-            "group_agent_action",
-        )
-        .await
-    {
+    // 跨群动作 = 她在那个群里说过的话，写 Core 的对话记忆（与回复行同档重要度）。
+    let memory_result = match crate::yunxi::peer_context::PeerContext::from_runtime() {
+        Some(peer) => peer
+            .append_conversation(
+                crate::yunxi::peer_context::PeerTarget::Group(group_id),
+                &format!("芸汐受私聊指令发出：{content}"),
+                40,
+                &[],
+            )
+            .await
+            .map_err(|error| error.to_string()),
+        None => Err("Core 记忆入口尚未就绪".to_string()),
+    };
+    if let Err(error) = memory_result {
         eprintln!(
             "[ERROR] 角色跨群动作写入群聊记忆失败 (目标: {}, 任务: {}): {}",
             group_id, goal_id, error
@@ -734,9 +739,7 @@ fn json_i64(value: &Value) -> Option<i64> {
 }
 
 fn database_pool() -> Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 #[cfg(test)]
@@ -811,10 +814,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_goal_reservation_is_atomic_and_idempotent() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             super::initialize_database()
                 .await
                 .expect("应初始化角色目标表");

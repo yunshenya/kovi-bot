@@ -16,6 +16,8 @@ pub(crate) mod host_mediums;
 pub(crate) mod host_perception; // 宿主自己声明的知觉种类（台账 §1.3）
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
+mod legacy_payload;
+pub(crate) mod memory_lookup;
 pub(crate) mod memory_migration;
 mod memory_store;
 pub(crate) mod memory_writeback;
@@ -162,10 +164,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
         return Ok(());
     }
 
-    let pool = crate::memory::MEMORY_MANAGER
-        .database_pool()
-        .cloned()
-        .context("PostgreSQL 连接池尚未初始化")?;
+    let pool = database::pool().context("PostgreSQL 连接池尚未初始化")?;
     if IDENTITY_STORE.get().is_none() {
         let store = Arc::new(PostgresIdentityStore::new(pool.clone()));
         store.initialize_schema().await?;
@@ -195,11 +194,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
             .get()
             .cloned()
             .context("Yunxi identity store 尚未初始化")?;
-        let store = Arc::new(PostgresMemoryStore::new(
-            Arc::clone(&crate::memory::MEMORY_MANAGER),
-            identities,
-            pool.clone(),
-        ));
+        let store = Arc::new(PostgresMemoryStore::new(identities, pool.clone()));
         store.initialize_schema().await?;
         let _ = MEMORY_STORE.set(store);
     }
@@ -226,17 +221,19 @@ pub(crate) async fn initialize_database() -> Result<()> {
     if BOT_STATE_STORE.get().is_none() {
         let store = Arc::new(bot_state::PostgresBotStateStore::new(pool.clone()));
         store.initialize_schema().await?;
-        // 空表时用 legacy 那行做初值：**只在空表时**，Core 一旦开始演化就不该被初值覆盖。
-        // 取初值失败不拦启动——人格状态缺失时回落到默认值，比整个认知循环起不来强。
-        // 一次性迁移（含准确的 `updated_at`）走离线二进制 `yunxi-memory-migrate bot-state`；
-        // 这里只是"还没迁过、也不该没有状态"时的兜底。
-        let legacy = bot_state::BotPersonality::from(
-            crate::memory::MEMORY_MANAGER.get_bot_personality().await,
-        );
+        // 空表时落一行默认值：人格状态缺失会让每一条主动判据都拿到默认值而不是
+        // "读不到"，但让它显式存在更好排查（`#状态` 与后台都能看到这一行）。
+        //
+        // **真实值来自一次性迁移**：离线二进制 `yunxi-memory-migrate bot-state`
+        // 把 legacy 那行（含准确的 `updated_at`）原值搬进来。这里**不再**从
+        // `MemoryManager` 读初值——它已经删了，而且它的读数本身也是从旧表来的。
         match store.load().await {
             Ok(None) => {
-                if let Err(error) = store.seed_if_absent(&legacy).await {
-                    kovi::log::warn!("Yunxi bot state 初值迁移失败（回落到默认值）: {error}");
+                if let Err(error) = store
+                    .seed_if_absent(&bot_state::BotPersonality::default())
+                    .await
+                {
+                    kovi::log::warn!("Yunxi bot state 初值写入失败（回落到默认值）: {error}");
                 }
             }
             Ok(Some(_)) => {}
@@ -1781,14 +1778,10 @@ mod erasure_tests {
             .initialize_schema()
             .await
             .expect("应初始化身份 schema");
-        crate::yunxi::memory_store::PostgresMemoryStore::new(
-            Arc::clone(&crate::memory::MEMORY_MANAGER),
-            Arc::clone(&store),
-            pool.clone(),
-        )
-        .initialize_schema()
-        .await
-        .expect("应初始化 memory schema");
+        crate::yunxi::memory_store::PostgresMemoryStore::new(Arc::clone(&store), pool.clone())
+            .initialize_schema()
+            .await
+            .expect("应初始化 memory schema");
         crate::yunxi::delivery_ledger::PostgresDeliveryLedger::new(pool.clone())
             .initialize_schema()
             .await

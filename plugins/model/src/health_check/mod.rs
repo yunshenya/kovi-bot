@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Core 存储是否可用（连接池能应答即可）。
-async fn check_core_storage_health() -> Result<(), String> {
+pub(crate) async fn probe_core_storage() -> Result<(), String> {
     let Some(pool) = crate::yunxi::database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_string());
     };
@@ -108,7 +108,7 @@ impl HealthChecker {
     pub async fn check_health(&mut self) -> HealthStatus {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
-        if let Err(error) = check_core_storage_health().await {
+        if let Err(error) = probe_core_storage().await {
             errors.push(error);
         }
 

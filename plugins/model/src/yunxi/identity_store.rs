@@ -168,7 +168,6 @@ impl PostgresIdentityStore {
         // Keep identity unlink ordered with every Core/legacy memory writer.
         // The mapping is re-read after the Person owner lock so a concurrent
         // delete/re-link cannot make us purge a different user's projection.
-        let _legacy_save_guard = crate::memory::MEMORY_MANAGER.acquire_save_lock().await;
         let mut transaction = self
             .pool
             .begin()
@@ -273,14 +272,9 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?;
 
-        // SQL was authoritative; remove only the rows deleted above from the
-        // process cache. Calling the narrow invalidator avoids deleting new
-        // rows if another process reuses the QQ id immediately after commit.
-        for id in purged_legacy_ids {
-            crate::memory::MEMORY_MANAGER
-                .remove_cached_memory(&id)
-                .await;
-        }
+        // 这里曾经还要把删掉的行从 `MemoryManager` 的进程内缓存里摘掉。那个缓存随
+        // legacy 库一起退役，SQL 现在就是唯一真相。
+        let _ = purged_legacy_ids;
         Ok(unlinked)
     }
 
@@ -821,11 +815,6 @@ impl PostgresIdentityStore {
             });
         }
 
-        // Match the lock order used by Core memory writes and cleanup. Holding
-        // the legacy manager guard before opening the transaction prevents a
-        // writer from publishing a compatibility row after this owner purge
-        // has taken its snapshot but before the host's final cache pass.
-        let _legacy_save_guard = crate::memory::MEMORY_MANAGER.acquire_save_lock().await;
         let mut transaction = self
             .pool
             .begin()
@@ -1290,7 +1279,6 @@ impl PostgresIdentityStore {
         // Keep the compatibility table mutation order identical to the Core
         // memory writer/cleanup path while the canonical group owner is
         // removed.
-        let _legacy_save_guard = crate::memory::MEMORY_MANAGER.acquire_save_lock().await;
         let mut transaction = self
             .pool
             .begin()
@@ -2971,8 +2959,105 @@ mod tests {
         ExternalConversationRoute, PortableExternalIdentity, PortablePersonExport,
         PostgresIdentityStore,
     };
-    use crate::memory::MemoryManager;
     use crate::yunxi::affect_store::PostgresAffectStore;
+
+    /// 私聊擦除只清**这个人的**直连会话与属于他的记忆，不能碰到别人的会话。
+    ///
+    /// 这条以前是 `memory::tests::postgres_direct_conversation_delete_removes_only_exact_contexts`
+    /// （legacy 直接会话行的"精确 context"删除），CI 按名字跑它。`MemoryManager` 退役后
+    /// 那条路径不存在了，但**它保护的性质仍然存在**，而且现在由 Core 的级联负责——
+    /// 所以断言搬到 Core 上，而不是把这条性质从门禁里拿掉。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_person_erasure_spares_another_persons_direct_conversation() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect postgres");
+                let store = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                store.initialize_schema().await.expect("identity schema");
+                crate::yunxi::memory_store::PostgresMemoryStore::new(
+                    Arc::clone(&store),
+                    pool.clone(),
+                )
+                .initialize_schema()
+                .await
+                .expect("memory schema");
+
+                let suffix = (Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+                let bot_id = 7_000_000_000_000_i64 + suffix;
+                let target_user = 1_000_000_000_000_i64 + suffix;
+                let other_user = 2_000_000_000_000_i64 + suffix;
+                let target_identity = super::super::qq::person(target_user).expect("identity");
+                let other_identity = super::super::qq::person(other_user).expect("identity");
+                let target_direct = super::super::qq::direct(bot_id, target_user).expect("direct");
+                let other_direct = super::super::qq::direct(bot_id, other_user).expect("direct");
+                let target_person = store
+                    .resolve_identity(&target_identity)
+                    .await
+                    .expect("target person");
+                let other_person = store
+                    .resolve_identity(&other_identity)
+                    .await
+                    .expect("other person");
+                let target_conversation = store
+                    .resolve_direct_for_person(target_person, &target_direct)
+                    .await
+                    .expect("target conversation");
+                let other_conversation = store
+                    .resolve_direct_for_person(other_person, &other_direct)
+                    .await
+                    .expect("other conversation");
+
+                let target_memory = Uuid::new_v4();
+                let other_memory = Uuid::new_v4();
+                for (id, scope_id, content) in [
+                    (target_memory, target_conversation.into_uuid(), "target"),
+                    (other_memory, other_conversation.into_uuid(), "other"),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_memories
+                            (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+                         VALUES ($1, 'conversation', $2, 'conversation', $3, 50, '[]', NOW())",
+                    )
+                    .bind(id)
+                    .bind(scope_id)
+                    .bind(content)
+                    .execute(&pool)
+                    .await
+                    .expect("fixture memory");
+                }
+
+                store
+                    .delete_person_domain_data(&target_identity, &target_direct)
+                    .await
+                    .expect("person erasure");
+
+                let remaining: Vec<Uuid> = sqlx_core::query_scalar::query_scalar(
+                    "SELECT id FROM yunxi_memories WHERE id = ANY($1::uuid[]) ORDER BY id",
+                )
+                .bind(vec![target_memory, other_memory])
+                .fetch_all(&pool)
+                .await
+                .expect("read remaining memories");
+                assert_eq!(
+                    remaining,
+                    vec![other_memory],
+                    "擦除只该删掉目标那一条：别人的直连会话记忆必须原样在"
+                );
+
+                // 收尾：把另一个人也清掉，避免污染共享测试库。
+                store
+                    .delete_person_domain_data(&other_identity, &other_direct)
+                    .await
+                    .expect("cleanup other person");
+            });
+    }
     use crate::yunxi::delivery_ledger::PostgresDeliveryLedger;
     use crate::yunxi::goal_store::PostgresGoalStore;
     use crate::yunxi::memory_store::PostgresMemoryStore;
@@ -3001,14 +3086,10 @@ mod tests {
             .initialize_schema()
             .await
             .expect("应初始化 identity schema");
-        PostgresMemoryStore::new(
-            Arc::clone(&crate::memory::MEMORY_MANAGER),
-            Arc::new(identities.clone()),
-            pool.clone(),
-        )
-        .initialize_schema()
-        .await
-        .expect("应初始化 memory schema");
+        PostgresMemoryStore::new(Arc::new(identities.clone()), pool.clone())
+            .initialize_schema()
+            .await
+            .expect("应初始化 memory schema");
         PostgresRelationStore::new(pool.clone())
             .initialize_schema()
             .await
@@ -3351,14 +3432,10 @@ mod tests {
                     .initialize_schema()
                     .await
                     .expect("应初始化 open-loop schema");
-                PostgresMemoryStore::new(
-                    Arc::clone(&crate::memory::MEMORY_MANAGER),
-                    Arc::clone(&store),
-                    pool.clone(),
-                )
-                .initialize_schema()
-                .await
-                .expect("应初始化 memory schema");
+                PostgresMemoryStore::new(Arc::clone(&store), pool.clone())
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 memory schema");
                 PostgresAffectStore::new(pool.clone())
                     .initialize_schema()
                     .await
@@ -4162,13 +4239,7 @@ mod tests {
                     .initialize_schema()
                     .await
                     .expect("应初始化 open-loop schema");
-                let suffix = Uuid::new_v4().simple().to_string();
-                let legacy_path = std::env::temp_dir()
-                    .join(format!("yunxi-owner-lock-{suffix}.json"))
-                    .to_string_lossy()
-                    .into_owned();
                 let memories = Arc::new(PostgresMemoryStore::new(
-                    Arc::new(MemoryManager::new(&legacy_path)),
                     Arc::clone(&identities),
                     pool.clone(),
                 ));
@@ -4336,7 +4407,6 @@ mod tests {
                     .expect("应核对并发 owner 数据删除");
                     assert_eq!(remaining, 0, "{table} retained owner {owner_id}");
                 }
-                let _ = std::fs::remove_file(legacy_path);
             });
     }
 

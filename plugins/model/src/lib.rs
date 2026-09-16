@@ -105,7 +105,6 @@ pub async fn unlink_yunxi_identity(platform: &str, external_id: &str) -> anyhow:
 // 工具函数模块
 mod utils;
 // 记忆管理系统
-pub mod memory;
 // 话题生成器
 pub mod topic_generator;
 // 情绪系统
@@ -476,24 +475,24 @@ async fn queue_group_continuation(
 #[kovi::plugin]
 async fn main() {
     clear_ready_marker();
-    // 数据库必须先加载完成，避免第一条消息在旧记忆恢复前被处理。
+    // 数据库必须先加载完成，避免第一条消息在存储就绪前被处理。
     //
-    // 顺序是：**先建 Core 的连接池**（它是全进程共享的基础设施，归 `yunxi::database`），
-    // 再让 legacy 初始化用它把我旧表读进内存。旧表随 §4-F 归档后，第二步整段删除，
-    // 只剩建立连接池这一件事。
+    // 这一步现在只做一件事：**建立连接池**（`yunxi::database`，全进程共享的基础设施）。
+    // 它以前是 `MEMORY_MANAGER.initialize_database()`——用那个池把 `kovi_bot_*`
+    // 旧表读进内存；旧表退役后整段删除。
     for attempt in 1..=DATABASE_INIT_MAX_ATTEMPTS {
-        match memory::MEMORY_MANAGER.initialize_database().await {
-            Ok(()) => break,
+        match yunxi::database::initialize().await {
+            Ok(_) => break,
             Err(error) if attempt == DATABASE_INIT_MAX_ATTEMPTS => {
                 panic!(
-                    "PostgreSQL 记忆存储连续 {} 次初始化失败，终止进程交由服务管理器重启: {}",
+                    "PostgreSQL 存储连续 {} 次初始化失败，终止进程交由服务管理器重启: {}",
                     DATABASE_INIT_MAX_ATTEMPTS, error
                 );
             }
             Err(error) => {
                 let delay_secs = (1_u64 << (attempt - 1).min(5)).min(30);
                 eprintln!(
-                    "[ERROR] PostgreSQL 记忆存储初始化失败，第 {}/{} 次，{} 秒后重试: {}",
+                    "[ERROR] PostgreSQL 存储初始化失败，第 {}/{} 次，{} 秒后重试: {}",
                     attempt, DATABASE_INIT_MAX_ATTEMPTS, delay_secs, error
                 );
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(delay_secs)).await;

@@ -12,7 +12,6 @@
 //!
 //! 计数是加法、键是 `(day, metric)`，因此它天然可重放、不会和领域表打架。
 
-use crate::memory::MEMORY_MANAGER;
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate};
 use serde_json::{Value, json};
 use sqlx_core::query::query;
@@ -220,9 +219,7 @@ fn subtract(day: NaiveDate, metric: &'static str, amount: i64) {
 }
 
 fn pool() -> anyhow::Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow::anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow::anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 /// 一周的起止（含今天在内的最近 7 天）。

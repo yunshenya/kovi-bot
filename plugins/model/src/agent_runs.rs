@@ -4,7 +4,6 @@
 //! 当前执行器只开放受限的 `http.get`，后续 MCP 或内置动作可以沿同一状态机扩展。
 
 use crate::config;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::tool_access::{fetch_public_http_response, validate_public_url};
 use crate::model::{MessageDestination, OutgoingSource, send_tracked_message_with_revalidation};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -1901,9 +1900,7 @@ async fn lock_owner(transaction: &mut Transaction<'_, Postgres>, owner_user_id: 
 }
 
 fn database_pool() -> Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 fn notification_delivery_key(run_id: i64) -> String {
@@ -2044,10 +2041,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_notification_gate_failure_reschedules_instead_of_failing_the_run() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             super::initialize_database()
                 .await
                 .expect("应初始化 Agent Run 表");
@@ -2151,10 +2147,9 @@ mod tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_run_creation_and_claim_are_atomic() {
         crate::database_test_support::block_on(async {
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             super::initialize_database()
                 .await
                 .expect("应初始化 Agent Run 表");

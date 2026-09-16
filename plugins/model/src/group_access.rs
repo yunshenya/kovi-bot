@@ -4,7 +4,6 @@
 //! updated through Kovi's runtime API. PostgreSQL is the source of truth; the
 //! in-memory copy only avoids a query for each incoming command.
 
-use crate::memory::MEMORY_MANAGER;
 use anyhow::{Context, Result, anyhow};
 use kovi::PluginBuilder;
 use kovi::RuntimeBot;
@@ -860,9 +859,7 @@ fn configured_friends(bot: &RuntimeBot, plugin_name: &str) -> BTreeSet<i64> {
 }
 
 fn database_pool() -> Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 async fn initialize_schema(

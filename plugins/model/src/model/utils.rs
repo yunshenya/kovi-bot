@@ -28,7 +28,6 @@ use super::thinking::{ThinkingDestination, ThinkingReporter, strip_thinking_noti
 use super::tool_access::{StickerTeachingContext, ToolExecutionContext};
 use crate::config;
 use crate::group_access;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::conversation_coordinator::{FoldedFragment, attributed_transcript};
 use crate::model::semantic::MessageUnderstanding;
 use crate::mood_system::MOOD_SYSTEM;
@@ -4071,7 +4070,7 @@ pub(crate) async fn system_info_content(bot: &RuntimeBot) -> String {
         };
     let postgres_status = match kovi::tokio::time::timeout(
         Duration::from_secs(3),
-        MEMORY_MANAGER.check_storage_health(),
+        crate::health_check::probe_core_storage(),
     )
     .await
     {

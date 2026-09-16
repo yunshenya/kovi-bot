@@ -1,17 +1,18 @@
-//! Compatibility adapter from the platform-neutral MemoryStore port to the
-//! existing bounded MemoryManager. QQ identifiers stay inside this module.
+//! PostgreSQL 实现的记忆存储（Core 的 `MemoryStore` 端口）。
+//!
+//! 它曾经是一个"兼容适配器"：一头写 Core 的表、一头往 legacy 的 `kovi_bot_memories`
+//! 投一份副本，并用 `MemoryManager` 的进程内锁串行化两边的清理。legacy 库退役后
+//! 那些都拆掉了——**这里现在是唯一一份记忆存储**，作用域、向量、保留期全在 Core。
 
 use super::embedding::{EmbeddingClient, cosine, vector_from_bytes, vector_to_bytes};
 use super::identity_store::PostgresIdentityStore;
 use super::owner_lock::{self, DurableOwner};
-use crate::memory::MemoryManager;
 use chrono::{DateTime, Utc};
-use kovi::tokio::sync::Mutex as AsyncMutex;
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use uuid::Uuid;
 use yunxi_core::{
     Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope, MemoryStore, MemoryStoreError,
@@ -25,14 +26,8 @@ const CORE_MEMORY_PROTECTED_IMPORTANCE: i16 = 70;
 /// 而且旧模型还能用的向量直接没了。Core 侧按模型分版本，读取侧只认当前模型的向量。
 const EMBEDDING_TABLE: &str = "yunxi_memory_embeddings";
 
-// A Core write is followed by the compatibility write into MemoryManager.
-// Serializing that short window with maintenance prevents a local cleanup
-// from deleting the Core row and then immediately resurrecting its legacy twin.
-static MEMORY_RECONCILIATION_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
-
 #[derive(Clone)]
 pub(crate) struct PostgresMemoryStore {
-    manager: Arc<MemoryManager>,
     #[allow(dead_code)]
     identities: Arc<PostgresIdentityStore>,
     pool: PgPool,
@@ -45,13 +40,8 @@ pub(crate) struct PostgresMemoryStore {
 }
 
 impl PostgresMemoryStore {
-    pub(crate) fn new(
-        manager: Arc<MemoryManager>,
-        identities: Arc<PostgresIdentityStore>,
-        pool: PgPool,
-    ) -> Self {
+    pub(crate) fn new(identities: Arc<PostgresIdentityStore>, pool: PgPool) -> Self {
         Self {
-            manager,
             identities,
             pool,
             #[cfg(test)]
@@ -80,27 +70,6 @@ impl PostgresMemoryStore {
     pub(crate) async fn initialize_schema(&self) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
         super::schema::lock(&mut transaction).await?;
-        // The compatibility projection participates in the same transactions
-        // as Core memory writes. Keep its minimal schema available even in
-        // isolated tools/tests that initialize the Core adapter directly.
-        query(
-            r#"CREATE TABLE IF NOT EXISTS kovi_bot_memories (
-                id TEXT PRIMARY KEY,
-                subject_id BIGINT,
-                scope_type TEXT CHECK (scope_type IN ('private', 'group') OR scope_type IS NULL),
-                context TEXT NOT NULL,
-                occurred_at TIMESTAMPTZ NOT NULL,
-                importance SMALLINT NOT NULL,
-                payload JSONB NOT NULL
-            )"#,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        query(
-            "ALTER TABLE kovi_bot_memories ADD COLUMN IF NOT EXISTS scope_type TEXT CHECK (scope_type IN ('private', 'group') OR scope_type IS NULL)",
-        )
-        .execute(&mut *transaction)
-        .await?;
         query(
             r#"CREATE TABLE IF NOT EXISTS yunxi_memories (
                 id UUID PRIMARY KEY,
@@ -164,7 +133,6 @@ impl PostgresMemoryStore {
     /// 触发了就打日志。Cleanup is quiet when nothing changed; the maintenance loop
     /// reports only actual removals.
     pub(crate) async fn cleanup(&self, now: DateTime<Utc>) -> Result<u64, MemoryStoreError> {
-        let _reconciliation_guard = MEMORY_RECONCILIATION_LOCK.lock().await;
         let config = crate::config::get().memory().clone();
         self.cleanup_with_limits(now, config.retention_days(), config.max_entries())
             .await
@@ -185,7 +153,6 @@ impl PostgresMemoryStore {
             i64::try_from(max_entries).map_err(|_| MemoryStoreError::InvalidRequest {
                 reason: "memory.max_entries exceeds PostgreSQL BIGINT".to_owned(),
             })?;
-        let _legacy_save_guard = self.manager.acquire_save_lock().await;
         let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
         // Serialize global capacity cleanup with other bot processes.
         owner_lock::lock_memory_maintenance(&mut transaction)
@@ -717,17 +684,12 @@ fn core_memory_from_row(
 impl MemoryStore for PostgresMemoryStore {
     fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory> {
         Box::pin(async move {
-            let _reconciliation_guard = MEMORY_RECONCILIATION_LOCK.lock().await;
             draft
                 .validate()
                 .map_err(|error| MemoryStoreError::InvalidRequest {
                     reason: error.to_string(),
                 })?;
             let id = MemoryId::new();
-            // The manager guard and PostgreSQL advisory lock use the same
-            // order as cleanup, preventing local compaction and other bot
-            // processes from observing only one side of the projection.
-            let _legacy_save_guard = self.manager.acquire_save_lock().await;
             let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
             owner_lock::lock_memory_maintenance(&mut transaction)
                 .await
@@ -741,9 +703,9 @@ impl MemoryStore for PostgresMemoryStore {
                     reason: format!("memory owner {owner:?} does not exist"),
                 });
             }
-            // **只写 Core 这一份。** 这里以前还会往 legacy 的 `kovi_bot_memories`
-            // 投一份兼容副本；legacy 库已退役（2026-09-16：数据全部迁入 Core 之后
-            // 归档），双写只会让那张表继续长、并且让"已迁移"这件事永远不成立。
+            // **只写 Core 这一份，而且现在只有这一份。** 这里曾经还会往 legacy 的
+            // `kovi_bot_memories` 投一份兼容副本（2026-09-16 拆掉），随后那张表与
+            // `MemoryManager` 一起退役。
             self.write_core_memory(&mut transaction, id, draft).await?;
             transaction
                 .commit()
@@ -771,9 +733,8 @@ impl MemoryStore for PostgresMemoryStore {
             // 嵌入没启用时返回 None，召回退回纯词面——**这是降级而不是失败**：
             // 新的外部依赖不该能让每轮对话的记忆召回整条挂掉。
             let embedding = self.recall_embedding_client();
-            // **只读 Core 这一份。** 这里以前还会把 legacy 表的行合并进来（读侧兼容）；
-            // legacy 库已退役（2026-09-16：数据全部迁入 Core 之后归档），留着它会
-            // 双份召回，而且归档后那些查询会直接报错。
+            // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
+            // 那份兼容读已经拆掉，legacy 表随之退役。
             let mut memories = self
                 .read_core_memories(&mut transaction, query, embedding.as_ref())
                 .await?;
@@ -790,7 +751,6 @@ impl MemoryStore for PostgresMemoryStore {
 
     fn forget(&self, scope: MemoryScope, id: MemoryId) -> MemoryStoreFuture<'_, bool> {
         Box::pin(async move {
-            let _reconciliation_guard = MEMORY_RECONCILIATION_LOCK.lock().await;
             let (scope_kind, scope_id) = scope_parts(scope);
             let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
             owner_lock::lock_memory_maintenance(&mut transaction)
@@ -938,7 +898,6 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 #[cfg(test)]
 mod tests {
     use super::{PostgresMemoryStore, memory_candidate_limit, rank_memories, text_relevance};
-    use crate::memory::MemoryManager;
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use chrono::{Duration, Utc};
@@ -1062,16 +1021,7 @@ mod tests {
                 let conversation_id = ConversationId::new();
                 let person_scope = MemoryScope::Person(person_id);
                 let conversation_scope = MemoryScope::Conversation(conversation_id);
-                let legacy_path = std::env::temp_dir()
-                    .join(format!("yunxi-memory-v2-{suffix}.json"))
-                    .to_string_lossy()
-                    .into_owned();
-                let manager = Arc::new(MemoryManager::new(&legacy_path));
-                let store = PostgresMemoryStore::new(
-                    Arc::clone(&manager),
-                    Arc::clone(&identities),
-                    pool.clone(),
-                );
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
                 store
                     .initialize_schema()
                     .await
@@ -1223,12 +1173,7 @@ mod tests {
                     conversation_content
                 );
 
-                let restarted_legacy_path = std::env::temp_dir()
-                    .join(format!("yunxi-memory-v2-restarted-{suffix}.json"))
-                    .to_string_lossy()
-                    .into_owned();
                 let restarted = PostgresMemoryStore::new(
-                    Arc::new(MemoryManager::new(&restarted_legacy_path)),
                     Arc::new(PostgresIdentityStore::new(pool.clone())),
                     pool.clone(),
                 );
@@ -1545,16 +1490,7 @@ mod tests {
                     .initialize_schema()
                     .await
                     .expect("should initialize identity schema");
-                let suffix = Uuid::new_v4().simple().to_string();
-                let legacy_path = std::env::temp_dir()
-                    .join(format!("yunxi-semantic-{suffix}.json"))
-                    .to_string_lossy()
-                    .into_owned();
-                let store = PostgresMemoryStore::new(
-                    Arc::new(MemoryManager::new(&legacy_path)),
-                    Arc::clone(&identities),
-                    pool.clone(),
-                );
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
                 store
                     .initialize_schema()
                     .await
@@ -1651,12 +1587,9 @@ mod tests {
                 // 整条 recall 路径：注入同一个假嵌入端点，语义命中必须出现在**最终
                 // 召回结果**里。只断言 `semantic_memory_ids` 会漏掉"候选没被并进
                 // 查询"这类断链——那正是退役 legacy 之后最容易静默退化的地方。
-                let semantic_store = PostgresMemoryStore::new(
-                    Arc::new(MemoryManager::new(&legacy_path)),
-                    Arc::clone(&identities),
-                    pool.clone(),
-                )
-                .with_embedding_endpoint(&endpoint, model);
+                let semantic_store =
+                    PostgresMemoryStore::new(Arc::clone(&identities), pool.clone())
+                        .with_embedding_endpoint(&endpoint, model);
                 let recalled = semantic_store
                     .recall(&lexical_miss)
                     .await

@@ -5,10 +5,10 @@ use super::message_actions::MessageDestination;
 use super::reply::{MentionResolution, record_mention_resolution, register_mention_target};
 use crate::config::{self, McpServerConfig};
 use crate::health_check::HealthChecker;
-use crate::memory::{MEMORY_MANAGER, MemoryEntry, MemoryLookup};
 use crate::redis_store;
 use crate::reminders;
 use crate::sticker_memory::{self, StickerScope};
+use crate::yunxi::memory_lookup::MemoryLookup;
 use anyhow::{Result, anyhow, ensure};
 use chrono::{Datelike, Duration as ChronoDuration, Local, Utc};
 use chrono_tz::Tz;
@@ -2965,16 +2965,47 @@ async fn search_memory(
     }
 
     let config = config::get();
-    let memories = MEMORY_MANAGER
-        .query_memories_for_model(
-            subject_id,
-            context,
-            lookup,
-            config.memory().autonomous_query_max_results(),
-            config.memory().autonomous_query_max_days(),
-        )
-        .await?;
-    let results = format_memory_results(&memories);
+    // 模型给的参数一律当不可信输入：关键词去重截断、天数与条数夹到配置上限。
+    let lookup = lookup.normalized(
+        config.memory().autonomous_query_max_results(),
+        config.memory().autonomous_query_max_days(),
+    );
+    // 记忆检索走 Core 的召回（词面 + 语义两条路）。`MemoryLookup` 里的关键词是
+    // 模型给的查询词，天数窗口用来过滤掉太老的记忆。
+    let target = peer_target_for_lookup(context, subject_id);
+    let limit = config.memory().autonomous_query_max_results();
+    let max_age_days = config.memory().autonomous_query_max_days();
+    let memories = match (
+        target,
+        crate::yunxi::peer_context::PeerContext::from_runtime(),
+    ) {
+        (Some(target), Some(peer)) => {
+            let query_text = lookup.keywords.join(" ");
+            let wanted_kinds: Vec<&str> =
+                lookup.memory_types.iter().map(|kind| kind.kind()).collect();
+            peer.recall_related(target, &query_text, limit)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|memory| {
+                    // 天数窗口：模型可以要求"只看最近的"。
+                    let age = chrono::Utc::now().signed_duration_since(memory.occurred_at());
+                    age.num_days() <= i64::from(max_age_days)
+                })
+                .filter(|memory| {
+                    // 重要度下限用的是 Core 的 0..=100 刻度。
+                    lookup
+                        .min_importance
+                        .is_none_or(|minimum| memory.importance() >= minimum)
+                })
+                .filter(|memory| {
+                    wanted_kinds.is_empty() || wanted_kinds.contains(&memory.kind().as_str())
+                })
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
+    let results = format_core_memory_results(&memories);
     if person_note.is_empty() {
         return Ok(results);
     }
@@ -4563,21 +4594,43 @@ fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn format_memory_results(memories: &[MemoryEntry]) -> String {
+/// 把 Core 的召回结果渲染成给模型看的一小段。
+///
+/// 重要度统一按 Core 的 0..=100 打印：以前这里写 `{}/10`，而 Core 的刻度是百分制，
+/// 同一条记忆会显示成"重要性 77/10"。
+fn format_core_memory_results(memories: &[yunxi_core::Memory]) -> String {
     let mut output = String::from("长期记忆查询结果：");
     if memories.is_empty() {
         output.push_str("\n没有找到符合条件的记忆。");
     } else {
         for memory in memories {
             output.push_str(&format!(
-                "\n- [{}，重要性 {}/10] {}",
-                memory.timestamp.format("%Y-%m-%d %H:%M"),
-                memory.importance,
-                clean_text(&memory.content)
+                "\n- [{}，重要性 {}/100] {}",
+                memory
+                    .occurred_at()
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M"),
+                memory.importance(),
+                clean_text(memory.content())
             ));
         }
     }
     output
+}
+
+/// 旧版 `context` 字符串 → Core 的作用域目标（与 `model::utils` 里那份同口径）。
+fn peer_target_for_lookup(
+    context: &str,
+    subject_id: i64,
+) -> Option<crate::yunxi::peer_context::PeerTarget> {
+    use crate::yunxi::peer_context::PeerTarget;
+    if context.starts_with("group") {
+        Some(PeerTarget::Group(subject_id))
+    } else if context.starts_with("private") {
+        Some(PeerTarget::User(subject_id))
+    } else {
+        None
+    }
 }
 
 fn clean_text(value: &str) -> String {

@@ -5,7 +5,6 @@
 //! 受限的内置工具接口。
 
 use crate::config;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::{
     MessageDestination, OutgoingSource, ReplyScope, send_tracked_message_with_revalidation,
 };
@@ -1629,9 +1628,7 @@ fn destination_subject_id(destination: MessageDestination) -> i64 {
 }
 
 fn database_pool() -> Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 fn reminder_delivery_key(reminder_id: i64, due_at: DateTime<Utc>) -> String {
@@ -2012,10 +2009,9 @@ mod tests {
     fn postgres_claim_is_atomic_across_concurrent_workers() {
         crate::database_test_support::block_on(async {
             let subject_id = Utc::now().timestamp_micros();
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             super::initialize_database().await.expect("应初始化提醒表");
             let request = super::CreateReminderRequest {
                 due_at: Utc::now() - chrono::Duration::seconds(1),
@@ -2082,10 +2078,9 @@ mod tests {
     fn postgres_restart_settles_expired_sending_without_replay() {
         crate::database_test_support::block_on(async {
             let subject_id = Utc::now().timestamp_micros();
-            crate::memory::MEMORY_MANAGER
-                .initialize_database()
+            crate::yunxi::database::initialize()
                 .await
-                .expect("应初始化 PostgreSQL 记忆连接池");
+                .expect("应初始化 PostgreSQL 连接池");
             super::initialize_database().await.expect("应初始化提醒表");
             let id = super::create(
                 super::MessageDestination::Private(subject_id),

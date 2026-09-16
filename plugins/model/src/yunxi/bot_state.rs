@@ -269,34 +269,6 @@ where
     }
 }
 
-/// 把 legacy 的 `BotPersonality` 投影成本表的类型。
-///
-/// 两套类型在 `MemoryManager` 退役前并存：`memory::BotPersonality` 参与旧表的
-/// JSON 投影，这里是 Core 的权威表示。用 `From` 而不是手工搬字段，是为了让
-/// "新增一个字段却忘了搬"变成编译错误。
-impl From<crate::memory::BotPersonality> for BotPersonality {
-    fn from(value: crate::memory::BotPersonality) -> Self {
-        let crate::memory::BotPersonality {
-            current_mood,
-            mood_intensity,
-            energy_level,
-            social_confidence,
-            curiosity_level,
-            last_mood_change,
-            personality_traits,
-        } = value;
-        Self {
-            current_mood,
-            mood_intensity,
-            energy_level,
-            social_confidence,
-            curiosity_level,
-            last_mood_change,
-            personality_traits,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::BotPersonality;
@@ -329,26 +301,5 @@ mod tests {
         assert_eq!(state.social_confidence, 6);
         assert_eq!(state.curiosity_level, 8);
         assert!(state.last_mood_change <= Local::now());
-    }
-
-    /// 两套类型并存期间，"新增字段忘了搬"必须是编译错误而不是静默丢字段。
-    #[test]
-    fn legacy_projection_carries_every_field() {
-        let legacy = crate::memory::BotPersonality {
-            current_mood: "playful".to_string(),
-            mood_intensity: 4,
-            energy_level: 9,
-            social_confidence: 9,
-            curiosity_level: 6,
-            last_mood_change: Local::now(),
-            personality_traits: vec!["curious".to_string()],
-        };
-        let core = BotPersonality::from(legacy);
-        assert_eq!(core.current_mood, "playful");
-        assert_eq!(core.mood_intensity, 4);
-        assert_eq!(core.energy_level, 9);
-        assert_eq!(core.social_confidence, 9);
-        assert_eq!(core.curiosity_level, 6);
-        assert_eq!(core.personality_traits, ["curious"]);
     }
 }

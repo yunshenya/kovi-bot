@@ -14,7 +14,6 @@ use super::bridge::{BridgeClient, CallPhase, CallState};
 use super::diagnostics;
 use super::vad::Segmenter;
 use crate::config::QqCallConfig;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::tool_access::{ToolAllowance, ToolRegistry};
 use crate::model::utils::{
     ModelPayload, NativeToolCall, assistant_tool_calls_wire, is_model_error_response,
@@ -2472,10 +2471,21 @@ fn truncate_spoken(text: &str, max_chars: usize) -> String {
 }
 
 /// 取来电者最近的私聊记忆，作为电话里的背景资料。
+///
+/// 走 Core 的"读最近历史"（`PeerContext::recent_anchors`）而不是召回：电话里要的是
+/// "我们最近聊过什么"，不是"哪些记忆跟某个关键词相关"——通话一开始没有查询词。
 async fn load_caller_context(caller: i64) -> String {
-    let memories = MEMORY_MANAGER
-        .get_recent_memories_for_subject(caller, Some("private"), CONTEXT_MEMORIES)
-        .await;
+    let memories = match crate::yunxi::peer_context::PeerContext::from_runtime() {
+        Some(peer) => peer
+            .recent_anchors(
+                crate::yunxi::peer_context::PeerTarget::User(caller),
+                None,
+                CONTEXT_MEMORIES,
+            )
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut lines = Vec::new();
     for memory in memories.iter().rev() {
         let content = memory
