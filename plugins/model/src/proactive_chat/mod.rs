@@ -59,7 +59,10 @@ async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
         })
 }
 
+mod observation;
 pub mod startup;
+
+use observation::{ProactiveBlock, ProactiveGate, ProactiveOutcome};
 
 pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
 
@@ -141,6 +144,10 @@ struct PlannedPrivateReachOut {
     /// 这次主动接触本身。`SpeakAction` 就是 Core 的表达动作——收口之后它取代了
     /// 原来的 `ReachOutIntent`，所以"媒介"这件事只有一处定义。
     speak: SpeakAction,
+    /// 这次开口的动机。**由这里显式带上，而不是从 `SpeakAction` 里掏**：动机是 Core
+    /// 打分时定的，观测（以及后面的好奇子配额）都要用它，而 `SpeakAction` 是按表达
+    /// 动作收口的类型，不该为了记账多长一个字段。
+    motive: yunxi_core::ProactiveMotive,
     mind_reference: Option<yunxi::MindProactiveReference>,
 }
 
@@ -297,7 +304,7 @@ impl ProactiveChatManager {
     }
 
     async fn should_initiate_chat(&self) -> bool {
-        if !self.can_send_within_budget().await {
+        if !self.can_send_within_budget().await.is_allowed() {
             return false;
         }
         let probability = crate::config::get().proactive().push_probability_percent() as u32;
@@ -307,12 +314,12 @@ impl ProactiveChatManager {
     /// 全局预算：人设能量、全局冷却与每日上限。它与"群里是不是有人在聊天"
     /// 这类目标相关的时机判断分开，否则群聊的"在场才插话"要求会被"整体最近
     /// 很热闹就别说话"的私聊条件抵消掉。
-    async fn can_send_within_budget(&self) -> bool {
+    async fn can_send_within_budget(&self) -> ProactiveGate {
         let personality = crate::yunxi::bot_state::bot_state().await;
 
         // 检查基本条件
         if personality.energy_level < 5 || personality.social_confidence < 4 {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
         }
 
         let proactive_config = crate::config::get().proactive().clone();
@@ -332,15 +339,15 @@ impl ProactiveChatManager {
             .and_then(|state| state.last_sent_at)
             .is_some_and(|last_sent| last_sent > cooldown_boundary)
         {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
         }
         if global_state.as_ref().is_some_and(|state| {
             state.daily_count_for(&today) >= proactive_config.daily_limit() as u32
         }) {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::DailyLimit);
         }
 
-        true
+        ProactiveGate::Allowed
     }
 
     /// 读一个主动限频状态键。
@@ -402,8 +409,16 @@ impl ProactiveChatManager {
         }
     }
 
-    async fn can_send_regular_chat(&self) -> bool {
-        self.can_send_within_budget().await && self.global_chat_is_quiet().await
+    async fn can_send_regular_chat(&self) -> ProactiveGate {
+        let budget = self.can_send_within_budget().await;
+        if !budget.is_allowed() {
+            return budget;
+        }
+        if !self.global_chat_is_quiet().await {
+            // "整体最近很热闹"是压制，不是冷却也不是配额——归到 Other。
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
+        }
+        ProactiveGate::Allowed
     }
 
     /// 群聊主动消息的"在场"要求：窗口内至少要有这么多条真人消息。
@@ -546,6 +561,7 @@ impl ProactiveChatManager {
             .map(|speak| {
                 Some(PlannedPrivateReachOut {
                     speak,
+                    motive,
                     mind_reference: mind_signals.reference,
                 })
             })
@@ -581,7 +597,13 @@ impl ProactiveChatManager {
         let Some(main_admin) = configured_owner_target().await else {
             return Ok(false);
         };
-        if !self.can_send_main_admin(main_admin).await {
+        let gate = self.can_send_main_admin(main_admin).await;
+        if let Some(reason) = gate.block() {
+            // 观测：门禁跑在动机计算之前，被拦的这一次在现有顺序里没有动机，
+            // 所以补一次只读投影（不发模型调用、不写状态），否则"好奇被挡了几次"
+            // 永远数不出来。
+            let motive = self.observe_would_be_motive(main_admin).await;
+            ProactiveOutcome::Blocked { motive, reason }.record(&format!("private:{main_admin}"));
             return Ok(false);
         }
         if !self.should_decide_main_admin_chat(main_admin).await {
@@ -599,9 +621,16 @@ impl ProactiveChatManager {
 
         // Model generation can take long enough for another event to invalidate
         // cooldown, daily-limit, or recent-interaction state.
-        if !self.can_send_main_admin(main_admin).await
-            || yunxi::canonical_owner_matches_authoritative(main_admin).await != Some(true)
-        {
+        let gate = self.can_send_main_admin(main_admin).await;
+        if let Some(reason) = gate.block() {
+            ProactiveOutcome::Blocked {
+                motive: Some(planned.motive),
+                reason,
+            }
+            .record(&format!("private:{main_admin}"));
+            return Ok(false);
+        }
+        if yunxi::canonical_owner_matches_authoritative(main_admin).await != Some(true) {
             return Ok(false);
         }
         let Some(mind_delivery_permit) =
@@ -626,6 +655,7 @@ impl ProactiveChatManager {
         )
         .await?;
         if delivery.confirms_delivery() {
+            ProactiveOutcome::Spoke(planned.motive).record(&format!("private:{main_admin}"));
             if let Some(reference) = planned.mind_reference {
                 yunxi::mark_mind_proactive_used(reference);
             }
@@ -667,7 +697,7 @@ impl ProactiveChatManager {
         Ok(())
     }
 
-    async fn can_send_main_admin(&self, main_admin: i64) -> bool {
+    async fn can_send_main_admin(&self, main_admin: i64) -> ProactiveGate {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
         let today = now.format("%Y-%m-%d").to_string();
@@ -696,14 +726,14 @@ impl ProactiveChatManager {
                 .and_then(|state| state.last_sent_at)
                 .is_some_and(|last_sent| last_sent > global_boundary)
         {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
         }
         if main_state.as_ref().is_some_and(|state| {
             state.daily_count_for(&today) >= proactive_config.main_admin_daily_limit() as u32
         }) || global_state.as_ref().is_some_and(|state| {
             state.daily_count_for(&today) >= proactive_config.daily_limit() as u32
         }) {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::DailyLimit);
         }
 
         // "最近刚私聊过就先别主动"——从事实推导（person 作用域最近一条对话记忆），
@@ -718,10 +748,10 @@ impl ProactiveChatManager {
                 last_private.is_some_and(|last_private| last_private > interaction_boundary)
             })
         {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
         }
 
-        true
+        ProactiveGate::Allowed
     }
 
     /// 主人专属的"该不该花一次模型决策"判据。
@@ -827,7 +857,7 @@ impl ProactiveChatManager {
         {
             return Ok(());
         }
-        if !self.can_send_within_budget().await {
+        if !self.can_send_within_budget().await.is_allowed() {
             return Ok(());
         }
         // 冷清的群不打扰：只有窗口内确实有人聊天时才考虑插话。放在生成话题
@@ -838,7 +868,11 @@ impl ProactiveChatManager {
             );
             return Ok(());
         }
-        if !self.can_send_to_target("group", group_id).await {
+        if !self
+            .can_send_to_target("group", group_id)
+            .await
+            .is_allowed()
+        {
             return Ok(());
         }
         // 检查是否应该在这个群组发起对话
@@ -862,9 +896,12 @@ impl ProactiveChatManager {
             if !group_access::is_authorized_group(group_id)
                 .await
                 .unwrap_or(false)
-                || !self.can_send_within_budget().await
+                || !self.can_send_within_budget().await.is_allowed()
                 || !self.group_has_live_conversation(group_id).await
-                || !self.can_send_to_target("group", group_id).await
+                || !self
+                    .can_send_to_target("group", group_id)
+                    .await
+                    .is_allowed()
             {
                 return Ok(());
             }
@@ -880,9 +917,12 @@ impl ProactiveChatManager {
                     if !grace.is_zero() {
                         sleep(grace).await;
                     }
-                    self.can_send_within_budget().await
+                    self.can_send_within_budget().await.is_allowed()
                         && self.group_has_live_conversation(group_id).await
-                        && self.can_send_to_target("group", group_id).await
+                        && self
+                            .can_send_to_target("group", group_id)
+                            .await
+                            .is_allowed()
                 },
             )
             .await;
@@ -940,7 +980,11 @@ impl ProactiveChatManager {
     }
 
     async fn initiate_private_chat(&self, user_id: i64) -> Result<bool> {
-        if !self.can_send_to_target("private", user_id).await {
+        let target = format!("private:{user_id}");
+        let gate = self.can_send_to_target("private", user_id).await;
+        if let Some(reason) = gate.block() {
+            let motive = self.observe_would_be_motive(user_id).await;
+            ProactiveOutcome::Blocked { motive, reason }.record(&target);
             return Ok(false);
         }
         // 检查是否应该向这个用户发起对话
@@ -957,8 +1001,24 @@ impl ProactiveChatManager {
         };
         let content = planned.speak.content.as_text().to_string();
 
-        if !self.can_send_regular_chat().await || !self.can_send_to_target("private", user_id).await
-        {
+        // 模型生成可能久到让状态翻面，所以两道门再各判一次。分开写而不是 `||` 连着：
+        // 被拦下时要按**原因**记账，连在一起就只剩一个 bool，原因丢了。
+        let gate = self.can_send_regular_chat().await;
+        if let Some(reason) = gate.block() {
+            ProactiveOutcome::Blocked {
+                motive: Some(planned.motive),
+                reason,
+            }
+            .record(&target);
+            return Ok(false);
+        }
+        let gate = self.can_send_to_target("private", user_id).await;
+        if let Some(reason) = gate.block() {
+            ProactiveOutcome::Blocked {
+                motive: Some(planned.motive),
+                reason,
+            }
+            .record(&target);
             return Ok(false);
         }
         let Some(mind_delivery_permit) =
@@ -982,6 +1042,7 @@ impl ProactiveChatManager {
         )
         .await?;
         if delivery.confirms_delivery() {
+            ProactiveOutcome::Spoke(planned.motive).record(&target);
             if let Some(reference) = planned.mind_reference {
                 yunxi::mark_mind_proactive_used(reference);
             }
@@ -992,7 +1053,24 @@ impl ProactiveChatManager {
         Ok(true)
     }
 
-    async fn can_send_to_target(&self, scope: &str, subject_id: i64) -> bool {
+    /// 被拦下时补算"本来会是哪个动机"。
+    ///
+    /// 只读：`plan_private_reach_out` 不发模型调用、不写任何状态，失败也按"未归属"
+    /// 处理——观测不该把主动链路带崩，更不该因为它多出一条消息。
+    async fn observe_would_be_motive(&self, user_id: i64) -> Option<yunxi_core::ProactiveMotive> {
+        match self.plan_private_reach_out(user_id).await {
+            Ok(Some((opportunity, _))) => Some(opportunity.motive()),
+            Ok(None) => None,
+            Err(error) => {
+                kovi::log::debug!(
+                    "Yunxi proactive observation could not project a motive: user={user_id} error={error}"
+                );
+                None
+            }
+        }
+    }
+
+    async fn can_send_to_target(&self, scope: &str, subject_id: i64) -> ProactiveGate {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
         let boundary =
@@ -1004,7 +1082,7 @@ impl ProactiveChatManager {
             .and_then(|state| state.last_sent_at)
             .is_some_and(|last_sent| last_sent > boundary)
         {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
         }
 
         let interaction_boundary = now
@@ -1018,12 +1096,12 @@ impl ProactiveChatManager {
                     last_private.is_some_and(|last_private| last_private > interaction_boundary)
                 })
         {
-            return false;
+            return ProactiveGate::Blocked(ProactiveBlock::Other);
         }
         // 群聊不再用"最近有过互动"来抑制主动消息：现在的要求正好相反——只有
         // 群里刚刚有人在聊天时才会插话，是否够"热"由
         // `group_has_live_conversation` 判断，这里只保留目标冷却。
-        true
+        ProactiveGate::Allowed
     }
 
     pub async fn handle_user_response(

@@ -25,7 +25,11 @@ const TABLE: &str = "yunxi_metrics_daily";
 /// 保留多少天的历史（周环比只需要 14 天，留一倍余量便于排查）。
 const RETENTION_DAYS: i64 = 90;
 /// 内存缓冲最多攒多少条（指标种类很少，这是防呆上限）。
-const MAX_BUFFERED_METRICS: usize = 32;
+///
+/// 主动链路的观测（每个动机的开口/被拦次数）走 [`record_named`]，名字来自静态表、
+/// 数量有界，所以这里放宽到 64：种类数仍然远低于它，护栏的意义没变——防的是有人
+/// 用**运行时拼出来**的键名记账。
+const MAX_BUFFERED_METRICS: usize = 64;
 
 /// 记账的指标种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +107,23 @@ static BUFFER: LazyLock<Mutex<HashMap<(NaiveDate, &'static str), i64>>> =
 
 /// 记一笔。只动内存，失败也不影响调用方——记账不该拖累聊天。
 pub(crate) fn record(metric: Metric, amount: u64) {
+    record_key(metric.key(), amount);
+}
+
+/// 记一笔**由调用方命名**的计数。
+///
+/// 与 [`record`] 共用同一张表与同一条刷写路径，区别只是名字由调用方给。名字必须是
+/// `'static`（来自静态表，不能是运行时拼出来的字符串）：缓冲区键集合因此仍然有界，
+/// [`MAX_BUFFERED_METRICS`] 那条护栏才成立。主动链路的观测（每个动机的开口次数、
+/// 被冷却/日上限拦下的次数）走这里——它不参与判定，只是把数字攒起来给调参用。
+///
+/// 落库后这些键不会出现在后台的用量卡上（卡片是 [`Metric::ALL`] 策展的），
+/// 要用 SQL 或 `scripts/proactive-observation.sh` 读。
+pub(crate) fn record_named(key: &'static str, amount: u64) {
+    record_key(key, amount);
+}
+
+fn record_key(key: &'static str, amount: u64) {
     if amount == 0 {
         return;
     }
@@ -110,12 +131,12 @@ pub(crate) fn record(metric: Metric, amount: u64) {
     let Ok(mut buffer) = BUFFER.lock() else {
         return;
     };
-    if buffer.len() >= MAX_BUFFERED_METRICS && !buffer.contains_key(&(today, metric.key())) {
-        // 正常永远不会走到这里（指标种类是个位数）；真走到了说明有人在
+    if buffer.len() >= MAX_BUFFERED_METRICS && !buffer.contains_key(&(today, key)) {
+        // 正常永远不会走到这里（指标种类是十位数量级）；真走到了说明有人在
         // 用变化的键名记账，宁可丢这一笔也不要让内存无界增长。
         return;
     }
-    *buffer.entry((today, metric.key())).or_insert(0) += amount as i64;
+    *buffer.entry((today, key)).or_insert(0) += amount as i64;
 }
 
 /// 估算一段文本的 token 数。
