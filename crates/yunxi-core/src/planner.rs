@@ -1670,7 +1670,7 @@ fn validate_topic(topic: &str) -> Result<(), PlannerOutputValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventPriority, EventScope, WorldEventKind};
+    use crate::event::{EventPriority, EventScope};
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
