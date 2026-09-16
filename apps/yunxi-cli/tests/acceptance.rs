@@ -674,3 +674,112 @@ fn cli_drives_a_tool_follow_up_through_the_core_cycle() {
         vec!["cli.lookup".to_owned()]
     );
 }
+
+/// 一个"第一轮要工具、第二轮拿**失败结果**回话"的模型。
+///
+/// 失败那一支在 Core 里是另一条路（`tool_failure_follow_up_event` +
+/// `aggregate_tool_follow_up_events`），不能靠"成功那一支过了"推断。2026-09-16
+/// 生产上正是这一支：她调了 `call.start`，桥受理了但 AVSDK 没给回执，随后她一句
+/// 话都没说——所以这里必须有它自己的端到端用例。
+#[derive(Debug, Clone, Copy)]
+struct ToolFailureThenReplyModel;
+
+impl CoreModelBackend for ToolFailureThenReplyModel {
+    fn plan<'a>(&'a self, input: &'a PlannerInput) -> yunxi_core::ModelBackendFuture<'a> {
+        Box::pin(async move {
+            let intent = match input.event.kind() {
+                WorldEventKind::MessageReceived(message) => yunxi_core::CognitiveIntent::Act {
+                    tool_name: "cli.dial".to_owned(),
+                    input: "{}".to_owned(),
+                    scope: yunxi_core::ActionScope::Conversation(message.conversation_id),
+                    notification_policy: yunxi_core::ToolNotificationPolicy::Final,
+                },
+                WorldEventKind::ToolFailed(tool) if tool.requires_follow_up => {
+                    yunxi_core::CognitiveIntent::reply(
+                        input
+                            .event
+                            .scope()
+                            .conversation_id()
+                            .expect("tool follow-up keeps its conversation"),
+                        MessageContent::text(format!("没办成：{}", tool.error_category)),
+                    )
+                }
+                _ => return Ok(DecisionPlan::silent()),
+            };
+            Ok(DecisionPlan {
+                disposition: DecisionDisposition::Reply,
+                intents: vec![intent],
+                state_updates: Vec::new(),
+                expectations: Vec::new(),
+
+                goal: None,
+            })
+        })
+    }
+}
+
+/// 会失败的工具：端口回 `ToolFailed`，也就是"这一轮没办成"。
+#[derive(Debug, Default)]
+struct FailingToolEnvironment {
+    executions: Mutex<Vec<String>>,
+}
+
+impl ActionPort for FailingToolEnvironment {
+    fn execute_expression<'a>(
+        &'a self,
+        speak: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
+        Box::pin(async move {
+            Ok(yunxi_core::PortAnswer::Outcome(
+                ExpressionOutcome::Delivered {
+                    external_reference: Some("tool-env-delivery".to_owned()),
+                    message_id: Some(yunxi_core::MessageId::new()),
+                    conversation_id: speak.conversation_id(),
+                },
+            ))
+        })
+    }
+
+    fn execute_act<'a>(&'a self, tool: &'a yunxi_core::ActAction) -> yunxi_core::ActPortFuture<'a> {
+        Box::pin(async move {
+            self.executions
+                .lock()
+                .expect("tool environment lock poisoned")
+                .push(tool.tool_name.clone());
+            Ok(yunxi_core::PortAnswer::Outcome(ActOutcome::ToolFailed {
+                operation: tool.tool_name.clone(),
+                error_category: "no_receipt".to_owned(),
+                detail: "桥受理了拨号，但没等到 AVSDK 回执".to_owned(),
+            }))
+        })
+    }
+}
+
+/// 工具失败之后，Core 必须照样给她一轮，让她把"没办成"说出来。
+///
+/// 少了这一轮，用户看到的就是"让她打个电话，她一声不吭"——工具失败本身不可怕，
+/// 可怕的是失败没有任何人告诉用户。
+#[test]
+fn cli_drives_a_failed_tool_follow_up_through_the_core_cycle() {
+    let environment = FailingToolEnvironment::default();
+    let host = CliHost::new(
+        ToolFailureThenReplyModel,
+        environment,
+        ConversationId::new(),
+    )
+    .with_tool("cli.dial", yunxi_core::EffectScope::outward(), false);
+
+    let response = host.process_line("给我打电话").expect("response");
+    assert_eq!(
+        response,
+        HostResponse::Delivered {
+            message: "没办成：no_receipt".to_owned(),
+            external_reference: Some("tool-env-delivery".to_owned()),
+        },
+        "工具失败之后必须有一轮可见回复，而不是沉默"
+    );
+    assert_eq!(
+        host.environment().executions.lock().expect("lock").clone(),
+        vec!["cli.dial".to_owned()]
+    );
+}
