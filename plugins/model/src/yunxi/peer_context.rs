@@ -484,6 +484,11 @@ impl PeerContext {
         }))
     }
 
+    /// 按 QQ 号读关系快照（调用方只有宿主编号时的便捷入口）。
+    pub async fn relation_snapshot(&self, user_id: i64) -> Result<Option<RelationSnapshot>> {
+        self.relation(user_id).await
+    }
+
     /// 最近一次私下互动的时间与累计互动条数——**从事实推导**，不单独维护字段。
     ///
     /// 真相是 person 作用域的对话记忆：最近一条的时间就是"最近互动"，条数就是

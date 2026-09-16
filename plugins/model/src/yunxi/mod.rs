@@ -1285,15 +1285,20 @@ fn bound_status_report(report: String) -> String {
     report.chars().take(MAX_STATUS_CHARS).collect()
 }
 
-/// Bootstrap canonical state from the legacy per-user profile. Existing rows
-/// are Core-owned and must never be replaced by a later legacy projection;
-/// both inserts therefore use an atomic `ON CONFLICT DO NOTHING` boundary.
-/// The legacy bot personality remains global and is not copied into a person.
-pub(crate) async fn project_legacy_user_state(
+/// 用**聊天事实**给这个人在 Core 里建初值（affect / relation 各一行，只在缺行时写）。
+///
+/// 这是 `seed_if_absent`：Core 一旦有了自己的演化（证据通道 nudged 过的行），就永远
+/// 不会被这里的初值盖回去。所以它只做一件事——让"新认识的人"有一行中性起点，而不是
+/// 让后面每一处读关系都拿到 `None`。
+///
+/// **它以前读的是 legacy 档案的 `relationship_level` / `interaction_count`。** 那两个
+/// 数字本身来自档案维护逻辑，而档案已经不再是真相（口径 2 第三条）。现在改成从事实
+/// 推导：聊过多少轮就是熟悉度，最近聊过多久就是 `idle`；等级与好感一律从中性起步
+/// （等级低是"不熟"不是"有仇"，见 `legacy_relation_projection` 的注释）。
+pub(crate) async fn project_user_state_from_chat(
     user_id: i64,
-    mood: Option<(&str, u8)>,
-    relationship_level: u8,
     interaction_count: u32,
+    mood: Option<(&str, u8)>,
 ) {
     let Some(identities) = IDENTITY_STORE.get() else {
         return;
@@ -1308,10 +1313,12 @@ pub(crate) async fn project_legacy_user_state(
         && let Some((mood_name, intensity)) = mood
     {
         let (valence, arousal, curiosity) = legacy_mood_projection(mood_name, intensity);
+        // social_energy 以前由 relationship_level/10 给；那个数字现在不再维护，
+        // 所以改成中性 0.5——它在 Core 里本来就该由证据与情绪演化。
         let state = AffectState {
             valence,
             arousal,
-            social_energy: (f32::from(relationship_level) / 10.0).clamp(0.0, 1.0),
+            social_energy: 0.5,
             curiosity,
         };
         if let Err(error) = affect_store.seed_if_absent(person_id, state).await {
@@ -1319,56 +1326,36 @@ pub(crate) async fn project_legacy_user_state(
         }
     }
     if let Some(relation_store) = RELATION_STORE.get() {
-        let relation = legacy_relation_projection(person_id, relationship_level, interaction_count);
+        let relation = bootstrap_relation_from_chat(person_id, interaction_count);
         if let Err(error) = relation_store.seed_if_absent(relation).await {
             kovi::log::warn!("Yunxi relation bootstrap failed for QQ user {user_id}: {error}");
         }
     }
 }
 
-/// 把 legacy 档案的两个数字投影成 Core 的关系初值。
+/// 新认识一个人时的关系初值：**熟悉度来自事实（聊过多少轮），其余一律中性**。
 ///
-/// 抽成纯函数是为了让两条不变量**可测**：
-///
-/// 1. **投影不许凭空造出张力**：`tension` 的语义是"被持续不友好对待的证据累积"，
-///    只有证据通道能抬升它，legacy 档案里根本没有这个信息。
-/// 2. **投影不许凭空造出负好感**：等级低是"不熟"，不是"有仇"。这里曾经写
-///    `affinity = (level - 5) / 5`，于是 `level = 1`（legacy 里是"礼貌、稍微正式"，
-///    也是新用户的默认值，线上八成档案都是它）被译成好感 **-0.8**。在好感只是
-///    后台一个数字的年代它看起来只是"偏低"；好感接进语气档与放行判据之后，它意味着
-///    "每个新认识的人一建档就是她不喜欢的人"。等级 1..=4 一律给 0（中性起步），
-///    5..=10 才线性给到 0.6——"不熟"与"不喜欢"必须落在刻度两边。
-fn legacy_relation_projection(
-    person_id: PersonId,
-    relationship_level: u8,
-    interaction_count: u32,
-) -> RelationState {
+/// 抽成纯函数是为了让两条不变量可测，见下面的用例。
+#[must_use]
+fn bootstrap_relation_from_chat(person_id: PersonId, interaction_count: u32) -> RelationState {
     let familiarity = (f64::from(interaction_count.min(100)) / 100.0) as f32;
-    let level = f32::from(relationship_level);
-    // 1..=4（礼貌/正式）→ 0；5..=10 → 0.1..=0.6。上界刻意不冲到 1.0：
-    // 建档只是"以前聊得不错"，真正的好感要靠相处证据自己挣。
-    let affinity = if level <= 4.0 {
-        0.0
-    } else {
-        (level - 4.0) / 10.0
-    };
-    let trust = (level - 1.0) / 9.0;
-    let comfort = affinity.max(0.0);
     RelationState {
         person_id,
         familiarity: familiarity.clamp(-1.0, 1.0),
-        affinity: affinity.clamp(-1.0, 1.0),
-        trust: trust.clamp(-1.0, 1.0),
-        comfort: comfort.clamp(-1.0, 1.0),
-        // 恒为 0，不从 `-affinity` 反推。这里曾经写 `(-affinity).max(0.0)`，于是
-        // `relationship_level = 1` 被译成张力 0.8。在静默门控用 0.6 当阈值之前
-        // 那个值只是语气提示，无害；门控上线后它意味着"每个新认识的人一建档就带着
-        // 越线的张力，第一条 @ 她的话就被判不接"。等级低是"不熟"，不是"有仇"，
-        // 这两件事不能共用一根刻度。
+        affinity: 0.0,
+        trust: 0.0,
+        comfort: 0.0,
         tension: 0.0,
     }
 }
 
+/// 关系建档的两条不变量（`legacy_relation_projection` 删除后保留，别丢）：
+///
+/// 1. **建档不许凭空造出张力**——`tension` 的语义是"被持续不友好对待的证据累积"，
+///    只有证据通道能抬升它；
+/// 2. **建档不许凭空造出负好感**——等级低是"不熟"，不是"有仇"。那个函数当年把新用户
+///    的默认等级 1 译成好感 **-0.8**；好感接进语气档与放行判据之后，那意味着"每个新
+///    认识的人一建档就是她不喜欢的人"。现在一律 0（中性起步），好感只能靠证据挣。
 fn legacy_mood_projection(mood: &str, intensity: u8) -> (f32, f32, f32) {
     let valence = match mood {
         "happy" | "excited" | "playful" | "confident" => 0.75,
@@ -1696,52 +1683,37 @@ pub(crate) async fn unlink_external_identity(platform: &str, external_id: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutiveSaveState, finish_executive_erasure_state, legacy_relation_projection};
+    use super::{ExecutiveSaveState, bootstrap_relation_from_chat, finish_executive_erasure_state};
     use yunxi_core::PersonId;
 
     #[test]
-    fn legacy_projection_never_invents_relation_tension() {
-        // 每个等级都不许凭空造出张力。这条不变量是有代价的：静默门控拿 0.6 当
-        // 阈值，而等级 1 是新用户默认值——投影一旦给出张力，等于"新人第一条
-        // @ 她的话就不回"。（2026-09-14 线上事故：等级 1 → 0.8 → 被静默。）
-        for level in 1..=10u8 {
-            let relation = legacy_relation_projection(PersonId::new(), level, 20);
-            assert_eq!(relation.tension, 0.0, "等级 {level} 不该投影出张力");
+    fn chat_bootstrap_never_invents_relation_tension() {
+        // 建档不许凭空造出张力。这条不变量是有代价的：静默门控拿 0.6 当阈值，
+        // 初值一旦给出张力，等于"新人第一条 @ 她的话就不回"（2026-09-14 线上事故）。
+        for count in [0_u32, 1, 20, 100, 10_000] {
+            let relation = bootstrap_relation_from_chat(PersonId::new(), count);
+            assert_eq!(relation.tension, 0.0, "互动 {count} 次不该建出张力");
         }
     }
 
     #[test]
-    fn legacy_projection_still_carries_familiarity_and_warmth_dimensions() {
-        // 亲密度与信任照旧按等级投影，"熟不熟"仍然进得来。
-        let stranger = legacy_relation_projection(PersonId::new(), 1, 100);
-        let intimate = legacy_relation_projection(PersonId::new(), 10, 100);
-        assert_eq!(stranger.familiarity, 1.0, "互动次数应当折算成熟悉度");
-        assert_eq!(stranger.comfort, 0.0, "生分没有舒适度可言，但也不是负的");
-        assert!(intimate.affinity > 0.0);
-        assert!(intimate.trust > stranger.trust);
-    }
+    fn chat_bootstrap_carries_familiarity_but_never_invents_dislike() {
+        // 熟悉度是唯一从事实（聊过多少轮）来的维度，且始终非负、有上界。
+        let stranger = bootstrap_relation_from_chat(PersonId::new(), 0);
+        let acquainted = bootstrap_relation_from_chat(PersonId::new(), 20);
+        let intimate = bootstrap_relation_from_chat(PersonId::new(), 10_000);
+        assert_eq!(stranger.familiarity, 0.0);
+        assert!(acquainted.familiarity > 0.0 && acquainted.familiarity < intimate.familiarity);
+        assert_eq!(intimate.familiarity, 1.0, "100 轮以上就封顶");
 
-    #[test]
-    fn legacy_projection_never_invents_dislike() {
-        // 等级低是"不熟"，不是"有仇"：好感接进语气档与未点名放行之后，
-        // 一个负的初值等于"每个新认识的人一建档就是她不喜欢的人"
-        // （线上八成档案是新用户默认等级 1）。
-        for level in 1..=4u8 {
-            let relation = legacy_relation_projection(PersonId::new(), level, 0);
-            assert_eq!(
-                relation.affinity, 0.0,
-                "等级 {level}（礼貌/正式）应当是中性起步，不是负好感"
-            );
+        // 好感/信任/舒适一律中性起步：好感接进语气档与未点名放行之后，负初值等于
+        // "每个新认识的人一建档就是她不喜欢的人"。
+        for count in [0_u32, 1, 500] {
+            let relation = bootstrap_relation_from_chat(PersonId::new(), count);
+            assert_eq!(relation.affinity, 0.0, "建档不许造出负好感");
+            assert_eq!(relation.trust, 0.0);
+            assert_eq!(relation.comfort, 0.0);
         }
-        // 高等级仍然带得出"以前就处得不错"，但不冲到满值——好感要靠证据挣。
-        let intimate = legacy_relation_projection(PersonId::new(), 10, 0);
-        assert!(
-            intimate.affinity > 0.0 && intimate.affinity < 1.0,
-            "等级 10 应当是正向但不满值：{}",
-            intimate.affinity
-        );
-        let friendly = legacy_relation_projection(PersonId::new(), 7, 0);
-        assert!(friendly.affinity > 0.0 && friendly.affinity < intimate.affinity);
     }
 
     #[test]
