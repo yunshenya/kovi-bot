@@ -2861,30 +2861,21 @@ fn mind_decision_payload(
 }
 
 fn baseline_disposition(input: &PlannerInput) -> DecisionDisposition {
-    match input.event.kind() {
-        WorldEventKind::MessageReceived(message)
-            if message.visible_reply_allowed
-                && !message.stop_requested
-                && !message.content.as_text().trim_start().starts_with('#') =>
-        {
-            if is_ambient_group_message(message) {
-                DecisionDisposition::Silent
-            } else {
-                DecisionDisposition::Reply
-            }
-        }
-        WorldEventKind::ProspectiveMemoryDue(_)
-        | WorldEventKind::AutonomousConversationTick(_)
-        | WorldEventKind::ToolCompleted(_)
-        | WorldEventKind::ToolFailed(_) => DecisionDisposition::Reply,
-        // 宿主声明的种类：档位由宿主在构造事件时声明，这里只读它，不重新判一遍
-        // （判据写在 `host_perception`，只有那一份）。被声明为"必办"、而且声明过任务
-        // 提示的种类才产出一条可见回复——比如她自己拨出去没接的那通电话。
-        WorldEventKind::HostDeclared(host) if host_perception::wants_a_visible_reply(host) => {
-            DecisionDisposition::Reply
-        }
-        _ => DecisionDisposition::Silent,
+    // **领域基线归 Core**（`WorldEvent::baseline_disposition`，无兜底的那张表）。宿主在这里只加
+    // 两类**平台收窄**——它们不是"谁值得回一句"的判据，而是"这一轮由谁处理"：
+    if let WorldEventKind::MessageReceived(message) = input.event.kind()
+        && message.content.as_text().trim_start().starts_with('#')
+    {
+        // 命令归宿主，她不回。
+        return DecisionDisposition::Silent;
     }
+    if let WorldEventKind::HostDeclared(host) = input.event.kind()
+        && !host_perception::wants_a_visible_reply(host)
+    {
+        // 宿主声明为"必办"、但没给它写过话术：让她想一轮，但不产出可见回复。
+        return DecisionDisposition::Silent;
+    }
+    input.event.baseline_disposition()
 }
 
 fn observe_mind_projection(input: &PlannerInput, projection: &MindDecisionProjection) {

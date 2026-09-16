@@ -1021,6 +1021,78 @@ pub enum DecisionDisposition {
     SpecialAction,
 }
 
+/// 一条群消息是不是**没有指向她**的（旁听）。
+///
+/// 判据只用事件自带的字段：群聊 ∧ 没点名 ∧ 没引用她 ∧ 不是接续 ∧ 没明确要求。
+/// 放在 Core：它是会话语义（"这句话是不是对她说的"），不是平台事实。
+#[must_use]
+pub fn is_ambient_group_message(message: &crate::MessageReceivedEvent) -> bool {
+    message.conversation_kind == ConversationKind::Group
+        && !message.addressed_to_agent
+        && !message.replies_to_agent
+        && !message.continuation_to_agent
+        && !message.explicit_request
+}
+
+impl WorldEvent {
+    /// 这一轮**该不该给她一句话**的平台无关基线。
+    ///
+    /// 为什么归 Core：它是一张把"事件 + 它的标志位"映到 `DecisionDisposition` 的表，判据全部
+    /// 来自 Core 自己的字段。以前这张表整个写在 QQ 宿主里（而 `attention.rs` 与
+    /// `mind/decision.rs` 各写了一遍同样的析取），于是第二条宿主必须重写一遍——漏掉旁听那一条，
+    /// 她会对每一条群消息都回话；漏掉"点了名要回"，她想了一轮却一句话不说（静默失败）。
+    ///
+    /// **平台自己的闸门仍然归宿主**：命令前缀（`#`）、只观察不回复的副本、静默时段这类事，
+    /// 由宿主在提交事件或做计划时收窄——它们不是"谁值得回一句"的领域判据。
+    ///
+    /// 这里**故意不留 `_` 兜底**：新增一个事件种类时编译器会拦住，逼人当场判一遍
+    /// （台账 §1.2.1 的两半机制）。
+    #[must_use]
+    pub fn baseline_disposition(&self) -> DecisionDisposition {
+        match self.kind() {
+            crate::WorldEventKind::MessageReceived(message) => {
+                if !message.visible_reply_allowed || message.stop_requested {
+                    // 宿主说了别回，或者她已经被要求停下：观察即可。
+                    DecisionDisposition::Silent
+                } else if is_ambient_group_message(message) {
+                    DecisionDisposition::Silent
+                } else {
+                    DecisionDisposition::Reply
+                }
+            }
+            crate::WorldEventKind::ProspectiveMemoryDue(_)
+            | crate::WorldEventKind::AutonomousConversationTick(_)
+            | crate::WorldEventKind::ToolCompleted(_)
+            | crate::WorldEventKind::ToolFailed(_) => DecisionDisposition::Reply,
+            // 宿主声明的种类：**档位由宿主声明**（`HostDeclaredEvent.attention`）。"必办"才值得
+            // 她说一句话；被声明为观察/关注的只记下来。这个种类有没有话术是宿主的事，
+            // 宿主可以再收窄（它没有话术时不发）。
+            crate::WorldEventKind::HostDeclared(host) => {
+                if host.attention() == crate::AttentionDisposition::MustHandle {
+                    DecisionDisposition::Reply
+                } else {
+                    DecisionDisposition::Silent
+                }
+            }
+            // 以下都是**记录性**事件：她自己动作的回执、别人的动静、宿主生命周期、心跳。
+            // 逐条写出来（不留兜底），新增种类时编译器会在这里拦住。
+            crate::WorldEventKind::MessageSent(_)
+            | crate::WorldEventKind::MessageCollisionDetected(_)
+            | crate::WorldEventKind::InteractionCuesObserved(_)
+            | crate::WorldEventKind::ReminderDue(_)
+            | crate::WorldEventKind::GoalUpdated(_)
+            | crate::WorldEventKind::GoalCompleted(_)
+            | crate::WorldEventKind::ActionSucceeded(_)
+            | crate::WorldEventKind::ActionFailed(_)
+            | crate::WorldEventKind::ActionRejected(_)
+            | crate::WorldEventKind::IdleTick
+            | crate::WorldEventKind::MaintenanceTick
+            | crate::WorldEventKind::HostStarted
+            | crate::WorldEventKind::HostStopping => DecisionDisposition::Silent,
+        }
+    }
+}
+
 /// Model-selected lifecycle for an autonomous conversation turn.
 ///
 /// Disposition describes the visible turn; this directive tells the host
@@ -1602,13 +1674,166 @@ mod tests {
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// "该不该给她一句话"这张表归 Core：判据全部来自事件自己的字段。
+    ///
+    /// 以前它整个写在 QQ 宿主里，于是第二条宿主必须重写一遍——漏掉旁听那一条她会对每条群消息
+    /// 都回话；漏掉"点了名要回"，她想了一轮却一句话不说。
+    #[test]
+    fn the_reply_baseline_is_a_core_rule() {
+        let conversation = ConversationId::new();
+        let sender = PersonId::new();
+        let message = |kind: ConversationKind,
+                       addressed: bool,
+                       replies: bool,
+                       continuation: bool,
+                       explicit: bool,
+                       visible: bool,
+                       stop: bool| {
+            WorldEvent::message_received(
+                EventPriority::Normal,
+                MessageReceivedEvent {
+                    message_id: crate::MessageId::new(),
+                    conversation_id: conversation,
+                    sender,
+                    content: crate::MessageContent::text("在吗"),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: kind,
+                    addressed_to_agent: addressed,
+                    replies_to_agent: replies,
+                    continuation_to_agent: continuation,
+                    stop_requested: stop,
+                    explicit_request: explicit,
+                    visible_reply_allowed: visible,
+                },
+            )
+        };
+        let expect = |event: &WorldEvent, disposition: DecisionDisposition, why: &str| {
+            assert_eq!(event.baseline_disposition(), disposition, "{why}");
+        };
+
+        // 私聊：直接对话要回。
+        expect(
+            &message(
+                ConversationKind::Direct,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            DecisionDisposition::Reply,
+            "私聊直接对话",
+        );
+        // 群聊旁听：不回。
+        expect(
+            &message(
+                ConversationKind::Group,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            DecisionDisposition::Silent,
+            "没点到她的群消息",
+        );
+        // 群聊里点到她 / 引用她 / 接续 / 明确要求：都回。
+        for (addressed, replies, continuation, explicit, why) in [
+            (true, false, false, false, "被点名"),
+            (false, true, false, false, "引用她"),
+            (false, false, true, false, "接续上一轮"),
+            (false, false, false, true, "明确要求"),
+        ] {
+            expect(
+                &message(
+                    ConversationKind::Group,
+                    addressed,
+                    replies,
+                    continuation,
+                    explicit,
+                    true,
+                    false,
+                ),
+                DecisionDisposition::Reply,
+                why,
+            );
+        }
+        // 宿主说"别回"、或者要求停下：不回。
+        expect(
+            &message(
+                ConversationKind::Direct,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            DecisionDisposition::Silent,
+            "宿主标记为只观察",
+        );
+        expect(
+            &message(
+                ConversationKind::Direct,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+            ),
+            DecisionDisposition::Silent,
+            "这一轮被要求停下",
+        );
+        // 记录性事件不回；心跳不回。
+        expect(
+            &WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::Low,
+                crate::WorldEventKind::IdleTick,
+            ),
+            DecisionDisposition::Silent,
+            "心跳",
+        );
+        // 宿主声明的种类：档位由宿主声明，"必办"才值得她说一句。
+        let declared = |attention| {
+            WorldEvent::new(
+                Utc::now(),
+                EventScope::Person { person_id: sender },
+                EventPriority::Normal,
+                crate::WorldEventKind::HostDeclared(
+                    crate::HostDeclaredEvent::new(
+                        "qq.call.ended",
+                        attention,
+                        "她自己拨出的通话没接通",
+                    )
+                    .expect("valid declaration"),
+                ),
+            )
+        };
+        expect(
+            &declared(crate::AttentionDisposition::MustHandle),
+            DecisionDisposition::Reply,
+            "宿主声明为必办",
+        );
+        expect(
+            &declared(crate::AttentionDisposition::ObserveOnly),
+            DecisionDisposition::Silent,
+            "宿主声明为观察",
+        );
+    }
+
     fn input() -> PlannerInput {
         PlannerInput::new(
             WorldEvent::new(
                 Utc::now(),
                 EventScope::Global,
                 EventPriority::High,
-                WorldEventKind::IdleTick,
+                crate::WorldEventKind::IdleTick,
             ),
             PlannerStateSnapshot::empty(),
         )
