@@ -494,6 +494,7 @@ impl QqActionAdapter {
         let context = ToolExecutionContext {
             subject_id: actor_user_id,
             actor_user_id,
+            speaker_person_id: crate::yunxi::person_id_for_qq(actor_user_id).await,
             is_admin: is_main_admin,
             is_main_admin,
             context: "yunxi_core_tool",
@@ -1353,6 +1354,7 @@ impl QqActionAdapter {
                 let context = ToolExecutionContext {
                     subject_id: current_actor_user_id,
                     actor_user_id: current_actor_user_id,
+                    speaker_person_id: crate::yunxi::person_id_for_qq(current_actor_user_id).await,
                     is_admin,
                     is_main_admin,
                     context: "yunxi_core_tool",

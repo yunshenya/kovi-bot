@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use yunxi_core::{
     EventId, IdentityStore, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, Memory,
-    MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryStore,
+    MemoryDraft, MemoryKind, MemoryScope, MemoryStore, PersonId,
 };
 
 /// 暂存多少条"已入站、还没投递"的回合。超出按入站顺序淘汰最旧的。
@@ -452,68 +452,7 @@ async fn write_memory(
     store.remember(&draft).await
 }
 
-/// 长期要求落库时的形状：**重要度拉到保护阈值**、带 `profile:<subject>` 标签。
-///
-/// 为什么重要度是拉而不是照抄：低于保护阈值的记忆会被 `memory.retention_days` 清掉，
-/// 那时"她答应过以后叫我什么"就变成了一条 30 天后自动消失的记忆——这正是要修的病。
-/// 模型给的更高值照用（它可以更强调），更低的值一律抬到阈值。
-fn profile_write_shape(
-    kind: MemoryKind,
-    importance: u8,
-    subject: Option<&str>,
-) -> (u8, Option<String>) {
-    if kind != MemoryKind::Profile {
-        return (importance, None);
-    }
-    (
-        importance.max(yunxi_core::MEMORY_PROTECTED_IMPORTANCE),
-        subject.map(|subject| format!("profile:{subject}")),
-    )
-}
-
-/// 同一个 subject 的旧长期要求作废：档案块只该出现"他现在的要求"。
-///
-/// 它不是事务：`recall` 与 `forget` 之间有窗口，最坏情况留下两条重复（调用方**先写新的**，
-/// 所以永远不会丢要求）。下一轮写同一 subject 时会自愈。为这点代价换的是不引入第 4 个端口
-/// 方法——`MemoryStore` 刚刚才被收敛回"三个方法"。
-async fn supersede_profile_fact(
-    store: &dyn MemoryStore,
-    scope: MemoryScope,
-    subject_tag: &str,
-    keep: MemoryId,
-) {
-    let Ok(existing) = store
-        .recall(&MemoryQuery::profile(
-            scope,
-            yunxi_core::MAX_PERSON_PROFILE_FACTS,
-        ))
-        .await
-    else {
-        return;
-    };
-    for memory in existing {
-        if memory.id() != keep && memory.tags().iter().any(|tag| tag == subject_tag) {
-            let _ = store.forget(scope, memory.id()).await;
-        }
-    }
-}
-
-// ───────────────────────────── 模型自记记忆（memory.remember 工具） ─────────────────────────────
-//
-// 上面那套是"机械流水"：每个投递成功的回合照抄一遍。这一套是"她自己的判断"：把
-// 值得长期留存的东西（对方的偏好、身份细节、约定）写成事实。两者都写 v2，都由适配器
-// 同步回旧表，所以召回路子完全一样。
-//
-// 为什么是工具而不是 Core 的 `StateUpdateProposal::Memory`：工具路线不改 Core 契约，
-// 白拿现成的权限闸门（写工具自动被排除在"工具结果回合只能调只读工具"之外），而且
-// 模型能收到"已记住"的回执、当场知道成没成。取舍见 docs/yunxi-memory-v2-writeback.md。
-
-/// 模型自记记忆的默认重要度。
 const MODEL_MEMORY_DEFAULT_IMPORTANCE: u8 = 50;
-
-/// `subject` 的字节上界：它会变成标签 `profile:<subject>`，而标签限额是 64 字节
-/// （`MAX_MEMORY_TAG_BYTES`）。留足前缀与余量，宁可截断 subject 也不让整条记忆被拒。
-const MAX_PROFILE_SUBJECT_BYTES: usize = 48;
 
 /// 模型要求记住的一条记忆（已解析、已收口）。
 #[derive(Debug, PartialEq, Eq)]
@@ -601,7 +540,7 @@ pub(crate) fn parse_model_memory_request(
         .get("subject")
         .and_then(serde_json::Value::as_str)
         .map(bounded_text)
-        .map(|subject| truncate_to_bytes(&subject, MAX_PROFILE_SUBJECT_BYTES))
+        .map(|subject| truncate_to_bytes(&subject, yunxi_core::MAX_MEMORY_SUBJECT_BYTES))
         .filter(|subject| !subject.is_empty())
         .filter(|_| kind == MemoryKind::Profile);
     Ok(ModelMemoryRequest {
@@ -612,66 +551,111 @@ pub(crate) fn parse_model_memory_request(
     })
 }
 
-/// 执行 `memory.remember`：把模型写下的内容落到**当前会话**对应的作用域。
+/// 一条长期要求归谁。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandingRequirementOwner {
+    /// 这一轮的发言人（Core 事件里就有他，任何会话类型都拿得到）。
+    Speaker(PersonId),
+    /// 没有发言人，但投递目标本身就是一个人（私聊）：用这个 QQ 号去解析。
+    PrivatePeer(i64),
+}
+
+/// **"是谁说的"**：长期要求必须挂到人身上，所以这一步不能含糊。
 ///
-/// 作用域只能由宿主从 `destination` 推出来，模型无法指定——否则它可以往任意私聊对象
-/// 或群里写记忆。返回值是给模型看的回执（成功或失败原因都会进对话）。
+/// - 有发言人：就是他（群聊也一样——那正是修掉的那个洞：以前按投递目标存成**会话**作用域，
+///   而档案块读的是人作用域，群里说的"以后叫我小明"于是永远不进档案）；
+/// - 没有发言人但目标是私聊：投递目标就是那个人；
+/// - 群里又没有发言人（她主动发起的回合）：**拒绝**，而不是退回会话作用域——宁可这一条不写，
+///   也不要让"这个群的要求"冒充"他的要求"。
+fn standing_requirement_owner(
+    speaker_person_id: Option<PersonId>,
+    destination: crate::model::MessageDestination,
+) -> Result<StandingRequirementOwner, String> {
+    match (speaker_person_id, destination) {
+        (Some(person_id), _) => Ok(StandingRequirementOwner::Speaker(person_id)),
+        (None, crate::model::MessageDestination::Private(user_id)) => {
+            Ok(StandingRequirementOwner::PrivatePeer(user_id))
+        }
+        (None, crate::model::MessageDestination::Group(_)) => {
+            Err("这条长期要求需要知道是谁说的，本轮没有发言人".to_string())
+        }
+    }
+}
+
+/// 执行 `memory.remember`：把模型写下的内容落进长期记忆。
+///
+/// 作用域只能由宿主推出来，模型无法指定——否则它可以往任意私聊对象或群里写记忆。
+/// 返回值是给模型看的回执（成功或失败原因都会进对话）。
+///
+/// **长期要求（`kind=profile`）不在这里定策略**：作用域（人）、类别、重要度（保护阈值）、
+/// 同 subject 覆盖，全在 `yunxi_core::remember_standing_requirement` 里。宿主只负责回答
+/// "**是谁说的**"（`speaker_person_id`，来自 Core 事件的发言人），因为那是平台的事。
 pub(crate) async fn remember_model_memory(
     destination: crate::model::MessageDestination,
+    speaker_person_id: Option<PersonId>,
     request: ModelMemoryRequest,
 ) -> Result<String, String> {
-    let scope = model_memory_scope(destination).await?;
     let Some(store) = super::memory_store() else {
         return Err("记忆存储不可用".to_string());
     };
-    // **长期要求（profile）**：这一类是"每轮都摆在她面前"的（`MemoryQuery::profile`），
-    // 所以两条约束要在这里落实：
-    //   1. 重要度拉到保护阈值——低于它的记忆会被 `memory.retention_days`（默认 30 天）
-    //      清掉，那就又变成"她答应了以后又忘"；
-    //   2. 按 subject 覆盖旧的——他改主意时只该剩最新那一条。
-    let (importance, subject_tag) =
-        profile_write_shape(request.kind, request.importance, request.subject.as_deref());
-    let tags: Vec<&str> = subject_tag.iter().map(String::as_str).collect();
+    if request.kind == MemoryKind::Profile {
+        let person_id = match standing_requirement_owner(speaker_person_id, destination)? {
+            StandingRequirementOwner::Speaker(person_id) => person_id,
+            StandingRequirementOwner::PrivatePeer(user_id) => super::person_id_for_qq(user_id)
+                .await
+                .ok_or_else(|| "这条长期要求归不到人：身份存储不可用".to_string())?,
+        };
+        let Some(subject) = request.subject.as_deref() else {
+            return Err("长期要求需要一个 subject（例如“称呼”）".to_string());
+        };
+        let written = yunxi_core::remember_standing_requirement(
+            store.as_ref(),
+            person_id,
+            subject,
+            &request.content,
+            Utc::now(),
+        )
+        .await
+        .map_err(|error| format!("写入失败: {error}"))?;
+        // 留痕：长期要求会**每轮**出现在她面前，改口与覆盖必须可追。
+        println!(
+            "[INFO] 模型自记长期要求 person={person_id} subject={subject:?} importance={}: {}",
+            written.importance(),
+            written.content()
+        );
+        return Ok(format!(
+            "已记住长期要求（{subject}，重要度 {}）：{}",
+            written.importance(),
+            written.content()
+        ));
+    }
+
+    let scope = model_memory_scope(destination).await?;
     let written = write_memory(
         store.as_ref(),
         scope,
         &request.content,
         request.kind,
-        importance,
+        request.importance,
         Utc::now(),
-        &tags,
+        &[],
     )
     .await
     .map_err(|error| format!("写入失败: {error}"))?;
-    if request.kind == MemoryKind::Profile
-        && let Some(subject_tag) = subject_tag.as_deref()
-    {
-        // **先写新的、再作废旧的**：两个调用之间没有事务，顺序决定失败方向——
-        // 中途挂掉最多留下两条（下一轮写同一 subject 时自愈），而反过来会先把要求删掉、
-        // 新的又没写成，那才是真的丢了她必须遵守的事。
-        supersede_profile_fact(store.as_ref(), scope, subject_tag, written.id()).await;
-    }
     // 留痕：她能自己记什么、记成什么重要度，是这类"模型自主写入"最需要可审计的部分。
-    // `profile` 要多记一条 subject：长期要求会**每轮**出现在她面前，改口与覆盖必须可追。
     println!(
-        "[INFO] 模型自记记忆 scope={:?} kind={:?} importance={} subject={:?}: {}",
-        scope, request.kind, importance, request.subject, request.content
+        "[INFO] 模型自记记忆 scope={:?} kind={:?} importance={}: {}",
+        scope,
+        request.kind,
+        written.importance(),
+        request.content
     );
-    Ok(match request.kind {
-        // 回执要说清"这条以后一直生效"：模型才知道自己刚立了一条长期要求。
-        MemoryKind::Profile => format!(
-            "已记住长期要求（{}，重要度 {}）：{}",
-            request.subject.as_deref().unwrap_or("未分类"),
-            importance,
-            request.content
-        ),
-        _ => format!(
-            "已记住（{}，重要度 {}）：{}",
-            model_kind_label(request.kind),
-            importance,
-            request.content
-        ),
-    })
+    Ok(format!(
+        "已记住（{}，重要度 {}）：{}",
+        model_kind_label(request.kind),
+        written.importance(),
+        request.content
+    ))
 }
 
 async fn model_memory_scope(
@@ -713,64 +697,7 @@ const fn model_kind_label(kind: MemoryKind) -> &'static str {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use std::sync::Mutex;
-    use yunxi_core::{MemoryStoreError, MemoryStoreFuture, PersonId};
-
-    fn memory_with_tags(scope: MemoryScope, content: &str, tags: &[&str]) -> Memory {
-        let draft = MemoryDraft::new(scope, MemoryKind::Profile, content, Utc::now())
-            .expect("valid draft")
-            .with_importance(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
-            .and_then(|draft| draft.with_tags(tags.iter().copied()))
-            .expect("valid tags");
-        Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("valid memory")
-    }
-
-    /// 记录"忘了哪几条"的替身：只实现档案覆盖需要的那两条路。
-    #[derive(Default)]
-    struct ProfileRecordingStore {
-        existing: Vec<Memory>,
-        forgotten: Mutex<Vec<MemoryId>>,
-    }
-
-    impl ProfileRecordingStore {
-        fn with(existing: Vec<Memory>) -> Self {
-            Self {
-                existing,
-                forgotten: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn forgotten(&self) -> Vec<MemoryId> {
-            self.forgotten.lock().expect("forgotten lock").clone()
-        }
-    }
-
-    impl MemoryStore for ProfileRecordingStore {
-        fn remember<'a>(&'a self, _draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory> {
-            Box::pin(async { Err(MemoryStoreError::storage(std::io::Error::other("unused"))) })
-        }
-
-        fn recall<'a>(&'a self, query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
-            Box::pin(async move {
-                Ok(self
-                    .existing
-                    .iter()
-                    .filter(|memory| memory.scope() == query.scope())
-                    .filter(|memory| {
-                        query.kinds().is_empty() || query.kinds().contains(&memory.kind())
-                    })
-                    .cloned()
-                    .collect())
-            })
-        }
-
-        fn forget(&self, _scope: MemoryScope, id: MemoryId) -> MemoryStoreFuture<'_, bool> {
-            Box::pin(async move {
-                self.forgotten.lock().expect("forgotten lock").push(id);
-                Ok(true)
-            })
-        }
-    }
+    use yunxi_core::PersonId;
 
     /// 2026-09-13 18:54:08 +08:00。
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
@@ -779,6 +706,30 @@ mod tests {
             .single()
             .expect("有效时间")
             .with_timezone(&Utc)
+    }
+
+    /// 长期要求必须挂到人身上：群聊里说的也归**说话的那个人**，没有发言人就不写。
+    #[test]
+    fn a_standing_requirement_is_owned_by_the_speaker_not_by_the_destination() {
+        let speaker = PersonId::new();
+        let group = crate::model::MessageDestination::Group(9_372_001);
+        let private = crate::model::MessageDestination::Private(9_372_002);
+
+        // 群聊里有发言人 → 归他本人（这就是修掉的那个洞）。
+        assert_eq!(
+            super::standing_requirement_owner(Some(speaker), group),
+            Ok(StandingRequirementOwner::Speaker(speaker))
+        );
+        // 没有发言人但是私聊 → 投递目标就是那个人。
+        assert_eq!(
+            super::standing_requirement_owner(None, private),
+            Ok(StandingRequirementOwner::PrivatePeer(9_372_002))
+        );
+        // 群里又没有发言人 → 拒绝，而不是记成"这个群的要求"。
+        assert!(
+            super::standing_requirement_owner(None, group).is_err(),
+            "群里没有发言人时不许退回会话作用域——那正是她忘记的那个形态"
+        );
     }
 
     #[test]
@@ -1044,7 +995,7 @@ mod tests {
         .expect("应能解析");
         let subject = long.subject.expect("长 subject 应被截断保留");
         assert!(
-            subject.len() <= MAX_PROFILE_SUBJECT_BYTES,
+            subject.len() <= yunxi_core::MAX_MEMORY_SUBJECT_BYTES,
             "subject 必须落在标签限额内，实际 {}",
             subject.len()
         );
@@ -1057,60 +1008,6 @@ mod tests {
         })))
         .expect("应能解析");
         assert_eq!(fact.subject, None);
-    }
-
-    /// 长期要求的重要度：模型给低了也要抬到保护阈值，否则 30 天后它就消失了。
-    #[test]
-    fn profile_facts_are_floored_to_the_protected_importance() {
-        let (importance, tag) = profile_write_shape(MemoryKind::Profile, 10, Some("称呼"));
-        assert_eq!(importance, yunxi_core::MEMORY_PROTECTED_IMPORTANCE);
-        assert_eq!(tag.as_deref(), Some("profile:称呼"));
-
-        // 模型想更强调就照用。
-        let (stronger, _) = profile_write_shape(MemoryKind::Profile, 95, None);
-        assert_eq!(stronger, 95);
-        // 没有 subject 就没有覆盖标签。
-        let (_, no_tag) = profile_write_shape(MemoryKind::Profile, 50, None);
-        assert_eq!(no_tag, None);
-        // 别的类别一个字节都不动。
-        let (untouched, no_tag) = profile_write_shape(MemoryKind::Preference, 10, Some("称呼"));
-        assert_eq!(untouched, 10);
-        assert_eq!(no_tag, None);
-    }
-
-    /// 同一个 subject 只留最新一条：其余的作废，而且**不动**刚写下的那一条。
-    #[test]
-    fn superseding_a_subject_forgets_only_the_older_facts() {
-        let scope = MemoryScope::Person(PersonId::new());
-        let address_old = memory_with_tags(scope, "他让我叫他小明", &["profile:称呼"]);
-        let address_keep = memory_with_tags(scope, "他改主意了，叫他小刚", &["profile:称呼"]);
-        let unrelated = memory_with_tags(scope, "别在群里提他工作", &["profile:群聊禁忌"]);
-        let store = ProfileRecordingStore::with(vec![
-            address_old.clone(),
-            address_keep.clone(),
-            unrelated.clone(),
-        ]);
-
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                super::supersede_profile_fact(&store, scope, "profile:称呼", address_keep.id())
-                    .await;
-            });
-
-        assert_eq!(
-            store.forgotten(),
-            vec![address_old.id()],
-            "只该忘记同一 subject 的旧条目"
-        );
-        assert!(
-            !store.forgotten().contains(&unrelated.id()),
-            "别的 subject 一条都不该动"
-        );
-        assert!(
-            !store.forgotten().contains(&address_keep.id()),
-            "刚写下的那条不能被自己删掉"
-        );
     }
 
     /// 模型给的值一律当不可信输入：空正文、胡编的 kind、越界或非整数的 importance

@@ -27,7 +27,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use url::{Host, Url};
-use yunxi_core::{EventPriority, ToolCompletedEvent, ToolFailedEvent, WorldEventKind};
+use yunxi_core::{EventPriority, PersonId, ToolCompletedEvent, ToolFailedEvent, WorldEventKind};
 
 const MAX_WEB_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_QUERY_CHARS: usize = 300;
@@ -260,6 +260,13 @@ pub(crate) struct StickerTeachingContext {
 pub(crate) struct ToolExecutionContext {
     pub(crate) subject_id: i64,
     pub(crate) actor_user_id: i64,
+    /// 这一轮**说话的人**（Core 的 `PersonId`）。
+    ///
+    /// 为什么工具上下文要带它：`actor_user_id` 在群聊里是 0（那是按**会话**建的），所以
+    /// "关于这个人的长期要求"在群里根本归不到人——宿主只能退回会话作用域，而档案块读的是
+    /// 人作用域，于是群里说的"以后叫我小明"永远不进档案（台账 §18.4 / §19）。Core 的事件
+    /// 本来就带着发言人，这里只是把它传下来。
+    pub(crate) speaker_person_id: Option<PersonId>,
     pub(crate) is_admin: bool,
     pub(crate) is_main_admin: bool,
     pub(crate) context: &'static str,
@@ -945,7 +952,10 @@ pub(crate) async fn initialize() -> Result<()> {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 100,
-                        "description": "重要度，默认 50。≥70 的记忆不会被保留期清理，只在“永远不该忘”时才用（生日、重大忌讳），日常偏好维持默认。"
+                        "description": format!(
+                            "重要度，默认 50。≥{} 的记忆不会被保留期清理，只在“永远不该忘”时才用（生日、重大忌讳），日常偏好维持默认。",
+                            yunxi_core::MEMORY_PROTECTED_IMPORTANCE
+                        )
                     }
                 },
                 "required": ["content"],
@@ -1396,6 +1406,7 @@ impl ToolRegistry {
         let context = ToolExecutionContext {
             subject_id: 0,
             actor_user_id: 0,
+            speaker_person_id: None,
             is_admin: false,
             is_main_admin: false,
             context: "tool_spec_lookup",
@@ -3067,9 +3078,13 @@ async fn remember_memory(
 ) -> Result<String> {
     let request = crate::yunxi::memory_writeback::parse_model_memory_request(arguments)
         .map_err(|error| anyhow!("记忆内容不可用：{error}"))?;
-    crate::yunxi::memory_writeback::remember_model_memory(tool_context.destination, request)
-        .await
-        .map_err(|error| anyhow!("{error}"))
+    crate::yunxi::memory_writeback::remember_model_memory(
+        tool_context.destination,
+        tool_context.speaker_person_id,
+        request,
+    )
+    .await
+    .map_err(|error| anyhow!("{error}"))
 }
 
 async fn search_web(arguments: &Map<String, Value>, max_result_chars: usize) -> Result<String> {
@@ -5206,6 +5221,7 @@ mod tests {
         ToolExecutionContext {
             subject_id: 42,
             actor_user_id: 42,
+            speaker_person_id: None,
             is_admin: true,
             is_main_admin: true,
             context: "tool_access_test",
@@ -5921,6 +5937,7 @@ mod tests {
         ToolExecutionContext {
             subject_id: 1,
             actor_user_id: 1,
+            speaker_person_id: None,
             is_admin: false,
             is_main_admin: false,
             context: "group_chat",

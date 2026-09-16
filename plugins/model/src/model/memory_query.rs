@@ -1463,6 +1463,7 @@ mod tests {
         let context = ToolExecutionContext {
             subject_id: 42,
             actor_user_id: 42,
+            speaker_person_id: None,
             is_admin: false,
             is_main_admin: false,
             context: "tool_prompt_test",
@@ -1501,6 +1502,7 @@ mod tests {
         let context = ToolExecutionContext {
             subject_id: 42,
             actor_user_id: 42,
+            speaker_person_id: None,
             is_admin: true,
             is_main_admin: true,
             context: "private_chat",
@@ -1619,6 +1621,7 @@ mod tests {
             let context = ToolExecutionContext {
                 subject_id: 9_555_001,
                 actor_user_id: 9_555_001,
+                speaker_person_id: None,
                 is_admin: false,
                 is_main_admin: false,
                 context: "private_chat",
@@ -1697,6 +1700,7 @@ mod tests {
             let context = ToolExecutionContext {
                 subject_id: 9_555_002,
                 actor_user_id: 9_555_002,
+                speaker_person_id: None,
                 is_admin: false,
                 is_main_admin: false,
                 context: "private_chat",

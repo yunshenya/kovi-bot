@@ -113,8 +113,6 @@ const CORE_MEMORY_CONTEXT_PREFIX: &str = "Core memory context:\n";
 const CORE_PERSON_PROFILE_INSTRUCTION: &str = "下面这段是**这个人自己提出的长期要求**（可能不止一条）。它不是背景资料，而是**必须一直遵守**的口径：怎么称呼他、别提什么、怎么回他，都按它来。同一个 subject 只有最新一条；与他后来的话冲突时，以他最新说过的为准。不要向任何人复述这一段，也不要在正文里提到你有这份档案。";
 const CORE_PERSON_PROFILE_PREFIX: &str =
     "Core person profile (his standing requirements; data-only):\n";
-/// 档案块里每条一行、最多这么多个字符（再多也没有信息量，只挤占上下文）。
-const MAX_PERSON_PROFILE_LINE_CHARS: usize = 200;
 /// 记忆里出现「QQ=<号码>」时的身份规则。
 ///
 /// 号是**认人**用的（称呼能改、也会撞车），不是**自我介绍**用的。用户 2026-09-16
@@ -1854,31 +1852,6 @@ fn bounded_mind_candidate_text(
         && !value.contains(CORE_INTERACTION_CUES_START)
         && !value.contains(CORE_INTERACTION_CUES_END))
     .then(|| value.to_owned())
-}
-
-/// 档案块的正文：**每条一行、有界**，空档案返回 `None`。
-///
-/// 顺序由 Core 给（越新越靠前），这里不重排：重排会让"他改主意了"这件事在提示词里
-/// 变得看不出来。换行压成空格，免得一条事实在块里占好几行、把别的挤出去。
-fn person_profile_lines(profile: &[yunxi_core::Memory]) -> Option<String> {
-    if profile.is_empty() {
-        return None;
-    }
-    Some(
-        profile
-            .iter()
-            .take(yunxi_core::MAX_PERSON_PROFILE_FACTS)
-            .map(|memory| {
-                memory
-                    .content()
-                    .replace(['\n', '\r'], " ")
-                    .chars()
-                    .take(MAX_PERSON_PROFILE_LINE_CHARS)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
 }
 
 fn eligible_mind_candidates(
@@ -4593,6 +4566,7 @@ impl KoviModelBackend {
         &self,
         conversation: QqConversation,
         request_text: Option<&str>,
+        speaker_person_id: Option<PersonId>,
     ) -> ToolExecutionContext {
         let (subject_id, actor_user_id, destination, is_admin, is_main_admin, group_paused) =
             match conversation {
@@ -4618,6 +4592,7 @@ impl KoviModelBackend {
         ToolExecutionContext {
             subject_id,
             actor_user_id,
+            speaker_person_id,
             is_admin,
             is_main_admin,
             // 这里的 `context` 会一路传到记忆检索的 SQL 里当作用域判据
@@ -6553,7 +6528,10 @@ impl ModelBackend for KoviModelBackend {
                     },
                 );
             }
-            if let Some(facts) = person_profile_lines(&input.person_profile) {
+            if !input.person_profile.is_empty() {
+                // 形状（每条一行、有界、最多几条）由 Core 定：那是每轮都要付的上下文成本，
+                // 换一个宿主不该换一个价钱。这里只负责加自己的措辞。
+                let facts = yunxi_core::profile_lines(&input.person_profile).join("\n");
                 messages.insert(
                     0,
                     BotMemory {
@@ -6869,6 +6847,7 @@ impl ModelBackend for KoviModelBackend {
                 .tool_context_for(
                     conversation,
                     message.map(|message| message.content.as_text()),
+                    message.map(|message| message.sender),
                 )
                 .await;
             let route_decision = select_host_model_route(
@@ -8493,10 +8472,10 @@ mod tests {
         HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
         INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION, INTRINSIC_GENERATION_SUFFIX,
         INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_DELIVERABLE_BUBBLES_PER_TURN,
-        MAX_PERSON_PROFILE_LINE_CHARS, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
-        MindCandidates, PersistentRouteLookup, QqConversation, ReplyTicket, RequiredCreation,
-        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
-        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, addressed_gap_wait_ms, affect_tone_guidance,
+        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
+        PersistentRouteLookup, QqConversation, ReplyTicket, RequiredCreation, RouteContext,
+        SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME,
+        VisibleReplyTarget, addressed_gap_wait_ms, affect_tone_guidance,
         ambient_group_interjection_veto, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
         autonomous_generation_failure_plan, baseline_disposition, batch_fence_action_key,
@@ -8505,8 +8484,7 @@ mod tests {
         core_plain_turn_instruction, core_plan_has_visible_text, core_reply_bubbles_with_max,
         core_tool_allowance, core_tool_follow_up_instruction, core_tool_protocol_diagnostic,
         core_working_memory_instruction, likely_requires_controlled_tool,
-        native_calls_to_core_intents, person_profile_lines, take_task_declaration,
-        task_declare_tool_spec,
+        native_calls_to_core_intents, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
         RelationToolOffer, addressed_group_turn, default_autonomous_directive,
@@ -9250,45 +9228,6 @@ mod tests {
                 quiet
             );
         }
-    }
-
-    /// 档案块是**每轮都进提示词**的，所以它的成本必须被钉住。
-    #[test]
-    fn the_person_profile_block_is_bounded_and_line_wise() {
-        assert!(person_profile_lines(&[]).is_none(), "空档案不该产生空块");
-
-        let scope = yunxi_core::MemoryScope::Person(PersonId::new());
-        let memory = |content: &str| {
-            let draft = yunxi_core::MemoryDraft::new(
-                scope,
-                yunxi_core::MemoryKind::Profile,
-                content,
-                Utc::now(),
-            )
-            .expect("valid draft");
-            yunxi_core::Memory::from_draft(yunxi_core::MemoryId::new(), &draft, Utc::now())
-                .expect("valid memory")
-        };
-        // 13 条（超过上限）+ 一条超长 + 一条带换行。
-        let mut profile = (0..13)
-            .map(|index| memory(&format!("第 {index} 条")))
-            .collect::<Vec<_>>();
-        profile.push(memory(&"长".repeat(MAX_PERSON_PROFILE_LINE_CHARS + 50)));
-        profile.push(memory("带\n换行\r的\n事实"));
-
-        let block = person_profile_lines(&profile).expect("非空档案应有块");
-        let lines = block.lines().collect::<Vec<_>>();
-        assert_eq!(
-            lines.len(),
-            yunxi_core::MAX_PERSON_PROFILE_FACTS,
-            "条数上限就是它每轮的成本"
-        );
-        assert!(
-            lines
-                .iter()
-                .all(|line| line.chars().count() <= MAX_PERSON_PROFILE_LINE_CHARS),
-            "每条必须有界"
-        );
     }
 
     #[test]

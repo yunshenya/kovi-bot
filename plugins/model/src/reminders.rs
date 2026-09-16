@@ -558,6 +558,8 @@ async fn build_generic_task(reminder: &ClaimedReminder) -> Result<String> {
         crate::model::ToolExecutionContext {
             subject_id: destination_subject_id(reminder.destination),
             actor_user_id: reminder.creator_user_id,
+            // 调度回合没有发言人：`memory.remember` 在定时任务里本来就不提供。
+            speaker_person_id: None,
             is_admin: false,
             is_main_admin: false,
             context: "scheduled_task",
