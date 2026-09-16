@@ -32,11 +32,21 @@
       "doc": "登录 Token 所在的环境变量名。为空时回退到 token 字段。",
       "hint": "登录 Token 所在的环境变量名（推荐放在 .env 里）。"
     },
+    "agent_runs.enabled": {
+      "hint": "持续 Agent Run：有开始、预算、截止条件和取消入口的长期任务（例如\"每 30 秒 查一次这个 URL，直到状态变成 ready 再告诉我\"）。状态机与限制见 docs/agent-runs.md。"
+    },
+    "agent_runs.max_consecutive_failures": {
+      "hint": "连续失败到这个次数就停并通知，避免一个坏端点被无限重试。"
+    },
+    "agent_runs.recovery_scan_secs": {
+      "hint": "跨进程恢复兜底；进程内创建或重排会立即唤醒调度器，不靠扫描。"
+    },
     "agent_tasks.default_collect_minutes": {
       "doc": "用户没有指定时的默认等待分钟数。"
     },
     "agent_tasks.enabled": {
-      "doc": "是否启用跨群问答任务调度和回复收集。"
+      "doc": "是否启用跨群问答任务调度和回复收集。",
+      "hint": "跨群问答闭环：在授权群里提问、收集成员回复、汇总回主管理员私聊。"
     },
     "agent_tasks.lease_secs": {
       "doc": "报告任务的数据库租约时间（秒）。"
@@ -60,7 +70,8 @@
       "doc": "私聊汇报最多发送多少字符。"
     },
     "agent_tasks.min_valid_replies": {
-      "doc": "达到多少条有效回复后开始等待安静窗口；0 表示只按最长等待时间收尾。"
+      "doc": "达到多少条有效回复后开始等待安静窗口；0 表示只按最长等待时间收尾。",
+      "hint": "达到这么多条有效回复、且安静 quiet_period_secs 秒后提前汇总； 否则等到最长等待时间再汇总。"
     },
     "agent_tasks.poll_interval_secs": {
       "doc": "调度器扫描间隔（秒）。"
@@ -325,11 +336,19 @@
       "doc": "单条入站消息之后，最多允许连续多少次自主续聊会话。新的入站会把计数 归零，因此它约束的是\"一次想接话的高潮\"，不会在用户再次说话后禁用主动。 默认 6；设为 0 会被校验拒绝。旧版 `autonomous_conversation_group_max_turns` 已不再被读取，本字段取代它并同时作用于私聊与群聊。",
       "hint": "单条入站消息之后最多连续多少次自主续聊（新入站会归零计数，私聊与群聊通用）。 这是防止\"一直想说话\"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。"
     },
+    "proactive.call_motives": {
+      "doc": "哪些主动理由可以用**电话**打出去（取值见 `ProactiveMotive`：`check_in`、 `follow_up`、`share`、`react`、`curiosity`）。留空 = 从不主动打电话。 默认只放 `check_in`：那个动机是\"担心他最近怎么样\"，打电话是贴切的；其余 （分享、好奇、回应、跟进）一条消息就够。 为什么按动机白名单、而不是让模型在生成话题时自己挑媒介：这条路是**定时器** 触发的，而人已经不在对话里了。让一个纯文本生成步决定\"要不要响他手机\"，判错 收不回来；动机则是 Core 已经算好、可审计的结构化输入。真要放开/收紧，改配置 即可，不必碰提示词。",
+      "hint": "哪些主动理由可以用**电话**打出去（可用：follow_up、check_in、share、react、curiosity）。 留空 = 从不主动打电话。主动接触是定时器触发的，所以媒介由这份白名单决定，而不是让 模型在生成话题时挑；默认只有 check_in——\"担心他最近怎么样\"，打电话贴切，其余发消息就够。 拼错的理由名会在启动时报错，不会静默失效。"
+    },
     "proactive.check_interval_secs": {
       "doc": "两次检查之间的间隔（秒）。"
     },
     "proactive.cooldown_secs": {
       "doc": "两次主动消息之间的最短间隔（秒）。"
+    },
+    "proactive.curiosity_share_percent": {
+      "doc": "\"因好奇主动开口\"的独立子配额：占当日主动总量的百分比（0 = 关掉这一支）。 为什么要有它：好奇在动机选择上是最后一位，不会挤掉 `check_in` / `follow_up`； 它挤占的是**当日总预算**——多发一条好奇，后面就少一条额度给真正要紧的关怀与 跟进。默认 50 就是\"最多用掉一半\"。",
+      "hint": "\"因好奇主动开口\"的独立子配额：占当日主动总量的百分比（0 = 关掉这一支）。 好奇在动机选择上是最后一位，不会挤掉 check_in / follow_up；它挤占的是当日总预算 ——多发一条好奇，后面就少一条额度给真正要紧的关怀与跟进。默认 50 = 最多用掉一半。"
     },
     "proactive.daily_limit": {
       "doc": "全部主动消息每天最多发送的条数。"
@@ -360,6 +379,43 @@
       "doc": "两次“是否联系主人”的模型决策之间的最短间隔，避免每轮循环额外消耗 token。",
       "hint": "可选：部署者可在自己的运行时配置中填写 main_admin。"
     },
+    "proactive.motive_scoring": {
+      "doc": "主动打分的判据表（每个动机的门限与权重）。"
+    },
+    "proactive.motive_scoring.check_in_divisor": {
+      "doc": "关怀的**除数**：信号分 = `wellbeing_salience` / 它。"
+    },
+    "proactive.motive_scoring.check_in_salience": {
+      "doc": "关怀（担心他最近怎么样）：`wellbeing_salience` 到多少算该关心一下。"
+    },
+    "proactive.motive_scoring.curiosity_divisor": {
+      "doc": "好奇的**除数**：信号分 = (`curiosity` + `memory_salience`) / 它。"
+    },
+    "proactive.motive_scoring.curiosity_salience": {
+      "doc": "好奇：到多少才算\"有理由因好奇开口\"。 注意它比的是 `ProactiveCandidate.curiosity`，而那个数**不再**是人格值本身 （见 `yunxi::proactive`：情境好奇为主、人格只做小幅调制），所以\"情绪一抖 门就翻面\"那条路径已经断了。",
+      "hint": "好奇这一支的门限。注意参与比较的 `curiosity` **不是**人设值本身，而是\"情境好奇为主、 人设只做两成调制\"的加权结果（情境 = 该人此刻的 affect 好奇，或他名下未解问题/好奇的 强度）。所以调低它不等于\"让她因为情绪好奇就开口\"。"
+    },
+    "proactive.motive_scoring.follow_up_base": {
+      "doc": "跟进信号分 = 这个基数 + 显著度 / `follow_up_divisor`。"
+    },
+    "proactive.motive_scoring.follow_up_divisor": {
+      "doc": "跟进的**除数**（不是百分比）：分母越大，同样的显著度换来的分越少。"
+    },
+    "proactive.motive_scoring.follow_up_salience": {
+      "doc": "跟进：`prospective.salience` 到多少算\"该跟进\"。"
+    },
+    "proactive.motive_scoring.react_divisor": {
+      "doc": "回应的**除数**：信号分 = `recent_event_salience` / 它。"
+    },
+    "proactive.motive_scoring.react_salience": {
+      "doc": "回应最近发生的事：`recent_event_salience` 到多少算值得接一句。"
+    },
+    "proactive.motive_scoring.share_divisor": {
+      "doc": "分享的**除数**：信号分 = `memory_salience` / 它。"
+    },
+    "proactive.motive_scoring.share_salience": {
+      "doc": "分享一条值得说的记忆：`memory_salience` 到多少算值得开口。"
+    },
     "proactive.prepared_grace_ms": {
       "doc": "主动消息进入 Prepared 后的短竞争窗口；0 关闭，否则限 300-1000ms。"
     },
@@ -373,11 +429,16 @@
     "proactive.target_cooldown_secs": {
       "doc": "同一个群组或用户再次收到主动消息前的最短间隔。"
     },
+    "prompt.persona": {
+      "doc": "人格：她是谁、什么脾气、怎么说话。群聊私聊共用这一份。",
+      "hint": "她的人格只有这一份：群聊、私聊、电话、Core 两条链路共用。改这里就是改她是谁。"
+    },
     "prompt.private_prompt": {
-      "doc": "私聊系统提示词"
+      "doc": "私聊场景差异（人格由 `persona` 提供，这里只写私聊特有的部分）。"
     },
     "prompt.system_prompt": {
-      "doc": "群聊系统提示词"
+      "doc": "群聊场景差异（人格由 `persona` 提供，这里只写群里特有的部分）。",
+      "hint": "下面两段只写场景差异，不再重复人格（重复过一次：两份提示词各写了一遍人格，改一处漏一处）。"
     },
     "qq_call.allowed_callers": {
       "doc": "允许来电的 QQ 号白名单；为空时只允许主管理员来电。",
@@ -486,9 +547,21 @@
       "doc": "漏接来电时是否私聊告诉主管理员（默认开启）。 \"漏接\"= 桥看到过邀请、但整通从未进房（对方一直响到放弃）。2026-09-12 实测的 成因是来电被路由到主 QQ 那台设备、AV Host 的 AVSDK 没拿到邀请，接听参数无从 产生。这种失败以前完全静默——只能从\"她没接\"察觉，所以补一条主动通知。",
       "hint": "漏接来电时是否私聊告诉主管理员（默认 true）。 \"漏接\"= 桥看到过邀请、但整通从未进房（对方一直响到放弃）；实测成因是来电被路由到 主 QQ 那台设备、AV Host 的 AVSDK 没拿到邀请，于是接听参数无从产生。这种失败以前 完全静默——只能从\"她没接\"察觉，所以补一条主动通知。"
     },
+    "qq_call.outgoing_daily_limit": {
+      "doc": "每个人每天最多被主动拨几次。0 = 不限。",
+      "hint": "每人每天最多被主动拨几次；0 = 不限。"
+    },
     "qq_call.outgoing_enabled": {
       "doc": "是否允许机器人主动拨打（默认开启）。 触发方式只有一种：**管理员**私聊发 `#打给我`——即\"谁让我打，我就打给谁\"， 不接受任意号码，避免变成骚扰工具。之所以只给管理员，是因为**命令只由管理员下达** （`#打给我` 与 `#系统信息` 同一条规则）；通话授权名单管的是\"谁能打进来\"。 AVSDK 侧的外呼通道（cmd 4 + JSON payload） 已真机验证可用，机器人按 AVSDK 的 `20021` 回执确认\"电话到底有没有响\"， 几秒内没回执就如实回复。注意呼出的通话不会让桥进入 ringing/connected。",
       "hint": "是否允许机器人主动拨打（默认 true）。触发方式只有一种：管理员私聊发 `#打给我`—— \"谁让我打，我就打给谁\"，不接受任意号码。只给管理员是因为命令只由管理员下达； 通话授权名单管的是\"谁能打进来\"。AVSDK 侧的外呼通道（cmd 4 + JSON payload）已真机验证可用；机器人会按 AVSDK 的 20021 回执确认\"电话到底有没有 响\"，几秒内没回执就如实回复，不会空口答应。注意呼出的通话**不会**让桥进入 ringing/connected 阶段，所以排查时别看阶段、要看回执。"
+    },
+    "qq_call.outgoing_min_interval_secs": {
+      "doc": "两次外呼同一个人之间的最短间隔（秒）。0 = 不限。",
+      "hint": "两次外呼同一个人之间的最短间隔（秒）；0 = 不限。"
+    },
+    "qq_call.outgoing_quiet_hours": {
+      "doc": "禁止外呼的时段，例如 `\"23:00-08:00\"`。留空 = 不限时段。 默认放开是**有意的决定**（用户 2026-09-16 明确选了\"只留配置位、先不启用\"）， 但这个开关必须真的生效：打电话和发消息不是一个量级——消息可以不看，电话必须接。 判据放在宿主侧，因为 Core 不知道钟点，也不该知道。",
+      "hint": "禁止外呼的时段（支持跨午夜）。留空 = 不限时段。 默认留空是明确的决定：功能先用起来，要收紧改配置即可，不必改代码。"
     },
     "qq_call.phone_tools_enabled": {
       "doc": "通话中是否允许她使用工具（默认开启）。 打开后，电话模型会拿到与私聊同一套受控工具（按来电者身份做管理员门控： 主管理员才有跨群发消息、持续任务这些），所以电话里让她\"帮我给群里说一声\" 或者\"提醒我明天开会\"会真的执行。关掉即回到旧行为：她只能说话、动不了手， 并且会如实说自己在打电话做不了。",
@@ -686,6 +759,7 @@
     },
     "server_config.wire_api": {
       "doc": "API 协议：chat_completions 或 responses",
+      "hint": "必须用 chat_completions：原生 function-calling（结构化回复动作、注册表工具）只在这条 协议上有实现——填 responses 时宿主发不出 tools，工具轮与结构化回复回合会以模型错误结束。",
       "options": [
         "chat_completions",
         "responses"
@@ -879,7 +953,8 @@
     "gag_ledger": "Gag-ledger (梗账本) config: structured \"promises / running gags / grudges\" the bot owes or holds. Additive and bounded by default.",
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",
-    "prompt": "提示词配置结构体 包含机器人在不同场景下使用的系统提示词",
+    "proactive.motive_scoring": "主动打分的判据表：每个动机的门限与权重。 为什么搬进配置：它们决定\"什么样的状态值得主动开口\"，是产品判断。原来写在 `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且 **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`， 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。",
+    "prompt": "提示词配置结构体 `persona` 是她是谁（两处场景共用、只此一份）；`system_prompt` / `private_prompt` 只写各自场景的差异，不再重复人格。",
     "qq_call": "QQ 实时语音通话配置。 通话媒体链路完全由服务器上的 NapCat AV 桥负责（来电信令、自动接听、 PulseAudio 虚拟声卡）；本插件只做三件事：轮询桥的通话状态、对 PulseAudio 设备收发 PCM、调用本机语音服务做 ASR/TTS。默认关闭， 未配置时不影响任何现有链路。",
     "qq_sing": "芸汐唱歌的配置。 唱歌走一个独立的本地服务（`tools/sing-service`）：它逐字调用本机 TTS，再用 Praat 的 PSOLA 把每个字的基频换成音符、时长对齐到音符时值。这里只放\"怎么找到 它\"和\"多久算超时\"这类接线参数；旋律模板由服务自己维护并通过 `GET /v1/templates` 暴露，避免两处各存一份歌单。 默认关闭。开启时要求 `qq_voice.enabled = true`：音频暂存目录与 NapCat 路径映射 都复用语音消息那一套，不重复配置两份路径。",
     "qq_sticker": "芸汐发表情包用的自有素材库配置。 素材只来自这里配的目录——她不会把聊天里别人的表情存下来再发出去。目录里的 每个图片文件就是一张可用表情包，文件名（去掉扩展名）就是它的标签，例如 `无语又想笑.gif` 的标签是 `无语又想笑`；`开心-1.png`、`开心-2.png` 这类 带编号的名字会归到同一个标签 `开心` 下。 默认关闭。打开后她才能在回复里带表情包；关掉时提示词里根本不会出现这个 出口，模型不知道自己有一个当下用不了的能力。",

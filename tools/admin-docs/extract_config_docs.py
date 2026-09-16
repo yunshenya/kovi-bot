@@ -38,6 +38,7 @@ STRUCT_TO_SECTION = {
     "Prompt": "prompt",
     "ServerConfig": "server_config",
     "ProactiveConfig": "proactive",
+    "MotiveScoringConfig": "proactive.motive_scoring",
     "GroupInterjectionConfig": "group_interjection",
     "MemoryConfig": "memory",
     "MindConfig": "mind",

@@ -17,15 +17,19 @@ pub struct MotiveScoringConfig {
     follow_up_salience: u8,
     /// 跟进信号分 = 这个基数 + 显著度 / `follow_up_divisor`。
     follow_up_base: u16,
+    /// 跟进的**除数**（不是百分比）：分母越大，同样的显著度换来的分越少。
     follow_up_divisor: u16,
-    /// 关怀（担心他最近怎么样）。
+    /// 关怀（担心他最近怎么样）：`wellbeing_salience` 到多少算该关心一下。
     check_in_salience: u8,
+    /// 关怀的**除数**：信号分 = `wellbeing_salience` / 它。
     check_in_divisor: u16,
-    /// 回应最近发生的事。
+    /// 回应最近发生的事：`recent_event_salience` 到多少算值得接一句。
     react_salience: u8,
+    /// 回应的**除数**：信号分 = `recent_event_salience` / 它。
     react_divisor: u16,
-    /// 分享一条值得说的记忆。
+    /// 分享一条值得说的记忆：`memory_salience` 到多少算值得开口。
     share_salience: u8,
+    /// 分享的**除数**：信号分 = `memory_salience` / 它。
     share_divisor: u16,
     /// 好奇：到多少才算"有理由因好奇开口"。
     ///
@@ -33,6 +37,7 @@ pub struct MotiveScoringConfig {
     /// （见 `yunxi::proactive`：情境好奇为主、人格只做小幅调制），所以"情绪一抖
     /// 门就翻面"那条路径已经断了。
     curiosity_salience: u8,
+    /// 好奇的**除数**：信号分 = (`curiosity` + `memory_salience`) / 它。
     curiosity_divisor: u16,
 }
 
