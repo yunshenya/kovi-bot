@@ -637,10 +637,17 @@ mod tests {
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
-                assert!(
-                    std::env::var("DATABASE_URL").is_ok(),
-                    "本用例需要 DATABASE_URL"
-                );
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect postgres");
+                let store = crate::yunxi::bot_state::PostgresBotStateStore::new(pool);
+                store.initialize_schema().await.expect("bot state schema");
+                // 注入这个真库 store：`bot_state()` 在生产走进程级注册，测试里没有
+                // 那一步，所以这里显式给它一个——**不是**退回"没有库就跳过"。
+                crate::yunxi::bot_state::install_test_store(store);
                 let before = crate::yunxi::bot_state::bot_state().await;
                 let understanding = MessageUnderstanding {
                     mood: "happy".to_string(),

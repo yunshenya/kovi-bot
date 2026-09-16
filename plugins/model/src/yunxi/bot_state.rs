@@ -205,12 +205,35 @@ impl PostgresBotStateStore {
     }
 }
 
+/// 测试注入的 store。
+///
+/// 生产路径永远走 `super::bot_state_store()`（进程级注册）；留这个接缝是为了让
+/// "情绪更新确实落进 Core 的表"能在真库上被断言，而不必为了一个测试把整条
+/// `yunxi::initialize` 拉起来。
+#[cfg(test)]
+static TEST_BOT_STATE_STORE: std::sync::OnceLock<PostgresBotStateStore> =
+    std::sync::OnceLock::new();
+
+/// 注入一个 store 供本进程的测试使用（重复调用只有第一次生效）。
+#[cfg(test)]
+pub fn install_test_store(store: PostgresBotStateStore) {
+    let _ = TEST_BOT_STATE_STORE.set(store);
+}
+
+fn resolve_store() -> Option<PostgresBotStateStore> {
+    #[cfg(test)]
+    if let Some(store) = TEST_BOT_STATE_STORE.get() {
+        return Some(store.clone());
+    }
+    super::bot_state_store().map(|store| (*store).clone())
+}
+
 /// 读当前的她。
 ///
 /// 读不到就回落到 [`BotPersonality::default`]：人格状态缺失时她该"是一个状态正常的
 /// 人"，而不是让每一条主动判据都失败。store 未初始化（数据库不可用）时同样回落。
 pub(crate) async fn bot_state() -> BotPersonality {
-    let Some(store) = super::bot_state_store() else {
+    let Some(store) = resolve_store() else {
         return BotPersonality::default();
     };
     match store.load().await {
@@ -231,8 +254,8 @@ pub(crate) async fn mutate_bot_state<F>(mutate: F) -> anyhow::Result<BotPersonal
 where
     F: FnOnce(BotPersonality) -> BotPersonality,
 {
-    let store = super::bot_state_store()
-        .ok_or_else(|| anyhow::anyhow!("Yunxi bot state store 尚未初始化"))?;
+    let store =
+        resolve_store().ok_or_else(|| anyhow::anyhow!("Yunxi bot state store 尚未初始化"))?;
     // 先确认行存在，再把 `mutate` 交给它——`mutate` 是一次性闭包，不能既试"有行"的
     // 路径、又拿它去造初值。
     if store.load().await?.is_none() {
