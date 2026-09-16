@@ -1,8 +1,8 @@
 //! Platform-neutral cognitive intents.
 
 use crate::action::{
-    ActionMetadata, ActionScope, ActionValidationError, ProposedAction, SpeakAction, SpeakMedium,
-    SpeakTarget, ToolAction,
+    ActAction, ActionMetadata, ActionScope, ActionValidationError, ProposedAction, SpeakAction,
+    SpeakMedium, SpeakTarget,
 };
 use crate::proactive::{ProactiveMotive, ProactiveValidationError};
 use crate::{ConversationId, MessageContent, MessageId, PersonId};
@@ -38,7 +38,9 @@ pub enum CognitiveIntent {
         /// 主动接触的动机。非本轮产出必须有。
         motive: Option<ProactiveMotive>,
     },
-    UseTool {
+    /// 作为（台账 §1）。
+    #[serde(rename = "act", alias = "use_tool")]
+    Act {
         tool_name: String,
         input: String,
         scope: ActionScope,
@@ -69,7 +71,8 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
                 #[serde(default)]
                 motive: Option<ProactiveMotive>,
             },
-            UseTool {
+            #[serde(rename = "act", alias = "use_tool")]
+            Act {
                 tool_name: String,
                 input: String,
                 scope: ActionScope,
@@ -95,12 +98,12 @@ impl<'de> Deserialize<'de> for CognitiveIntent {
                 reply_to,
                 motive,
             },
-            Wire::UseTool {
+            Wire::Act {
                 tool_name,
                 input,
                 scope,
                 notification_policy,
-            } => Self::UseTool {
+            } => Self::Act {
                 tool_name,
                 input,
                 scope,
@@ -182,7 +185,7 @@ impl CognitiveIntent {
         scope: ActionScope,
         notification_policy: ToolNotificationPolicy,
     ) -> Self {
-        Self::UseTool {
+        Self::Act {
             tool_name: tool_name.into(),
             input: input.into(),
             scope,
@@ -214,12 +217,12 @@ impl CognitiveIntent {
             )
             .map(|_| ())
             .map_err(IntentValidationError::Action),
-            Self::UseTool {
+            Self::Act {
                 tool_name,
                 input,
                 scope,
                 ..
-            } => ToolAction::new(tool_name.clone(), input.clone(), *scope)
+            } => ActAction::new(tool_name.clone(), input.clone(), *scope)
                 .map(|_| ())
                 .map_err(IntentValidationError::Action),
             Self::Noop => Ok(()),
@@ -246,13 +249,13 @@ impl CognitiveIntent {
             )
             .map(ProposedAction::Speak)
             .map_err(IntentValidationError::Action),
-            Self::UseTool {
+            Self::Act {
                 tool_name,
                 input,
                 scope,
                 ..
-            } => ToolAction::new(tool_name.clone(), input.clone(), *scope)
-                .map(ProposedAction::UseTool)
+            } => ActAction::new(tool_name.clone(), input.clone(), *scope)
+                .map(ProposedAction::Act)
                 .map_err(IntentValidationError::Action),
             Self::Noop => Ok(ProposedAction::Noop),
         }
@@ -262,7 +265,7 @@ impl CognitiveIntent {
     pub const fn action_scope(&self) -> ActionScope {
         match self {
             Self::Speak { target, .. } => target.scope(),
-            Self::UseTool { scope, .. } => *scope,
+            Self::Act { scope, .. } => *scope,
             Self::Noop => ActionScope::Global,
         }
     }
@@ -270,7 +273,7 @@ impl CognitiveIntent {
     #[must_use]
     pub const fn tool_notification_policy(&self) -> Option<ToolNotificationPolicy> {
         match self {
-            Self::UseTool {
+            Self::Act {
                 notification_policy,
                 ..
             } => Some(*notification_policy),

@@ -3266,7 +3266,7 @@ async fn register_core_tool_intents(
 
     let mut registered_keys: Vec<String> = Vec::with_capacity(intents.len());
     for (intent_index, intent) in intents.iter().enumerate() {
-        let CognitiveIntent::UseTool { .. } = intent else {
+        let CognitiveIntent::Act { .. } = intent else {
             return None;
         };
         registered_keys.push(yunxi_core::planned_action_idempotency_key(
@@ -3283,7 +3283,7 @@ async fn register_core_tool_intents(
         .iter()
         .zip(&registered_keys)
         .map(|(intent, idempotency_key)| {
-            let CognitiveIntent::UseTool {
+            let CognitiveIntent::Act {
                 tool_name,
                 input: tool_input,
                 scope,
@@ -10313,7 +10313,7 @@ mod tests {
         let offenders: Vec<&String> = intents
             .iter()
             .filter_map(|intent| match intent {
-                yunxi_core::CognitiveIntent::UseTool { tool_name, .. } => Some(tool_name),
+                yunxi_core::CognitiveIntent::Act { tool_name, .. } => Some(tool_name),
                 _ => None,
             })
             .filter(|tool_name| forbidden.contains(tool_name))

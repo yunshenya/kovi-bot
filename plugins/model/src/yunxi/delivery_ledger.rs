@@ -22,6 +22,21 @@ use yunxi_core::{ConversationId, MessageContent, MessageId, PersonId};
 const DELIVERY_LEDGER_TABLE: &str = "yunxi_action_delivery_ledger";
 const MAX_FAILURE_CATEGORY_BYTES: usize = 1_024;
 
+/// 这次投递属于哪一种表达。
+///
+/// **这两个拼写是冻结的，不要改名**（台账第五步的核查结论，2026-09-16）：
+/// 它们进的是 `FingerprintEnvelope` 的 JSON，而那份 JSON 的 SHA-256 就存在
+/// `yunxi_action_delivery_ledger.envelope_fingerprint` 里，是**跨重启的重放屏障**。
+/// 改一个字母，历史行算出来的指纹就全都对不上——重放会被判成"另一个信封"而拒发
+/// （`EnvelopeConflict`，不可重试），而指纹又**无法重算**：哈希输入里有消息正文，
+/// 而正文刻意不落盘（"The plaintext content is deliberately absent"）。
+///
+/// 生产库 2026-09-16 实测 1997 行全部用它算过；`send_message` 与 schema 版本号
+/// `yunxi-qq-delivery-envelope-v1` 自建表以来从未变过（`git log -S` 只有一次提交）。
+///
+/// 需要新词汇时改**别的**地方：Core 的动作轴是 `Speak`/`Act`，这一列是投递账本的
+/// 历史取值。`pinned_by_test` 见
+/// `the_delivery_fingerprint_input_is_frozen`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeliveryActionKind {
@@ -623,7 +638,7 @@ mod tests {
     use super::{
         DELIVERY_LEDGER_TABLE, DeliveryActionKind, DeliveryAttempt, DeliveryCommitError,
         DeliveryCommitOutcome, DeliveryDestinationKind, DeliveryStatus, DeliveryTarget,
-        PostgresDeliveryLedger,
+        FingerprintEnvelope, PostgresDeliveryLedger,
     };
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use crate::yunxi::owner_lock::{self, DurableOwner};
@@ -675,6 +690,53 @@ mod tests {
             attempt.external_reply_to,
         )
         .expect("same route attempt should be valid")
+    }
+
+    /// **指纹的哈希输入是冻结的**——第五步核查的结论就靠这条测试守着。
+    ///
+    /// 拼写改一个字母，历史行的 `envelope_fingerprint` 就全部作废：重放被判成
+    /// 另一个信封而拒发，而指纹无法重算（正文不落盘）。所以这里逐字钉住进哈希的
+    /// 那两个字符串。谁想把 `send_message` 换成新词汇，会先在这里红。
+    #[test]
+    fn the_delivery_fingerprint_input_is_frozen() {
+        for (kind, frozen) in [
+            (DeliveryActionKind::SendMessage, "send_message"),
+            (DeliveryActionKind::ReachOut, "reach_out"),
+        ] {
+            assert_eq!(
+                kind.as_str(),
+                frozen,
+                "投递账本的 action_kind 拼写进了持久化指纹，不能改名"
+            );
+        }
+
+        // 哈希输入的实际形状：schema 版本号 + action_kind + 其余字段。
+        let attempt = attempt("hello");
+        let encoded = serde_json::to_value(FingerprintEnvelope {
+            schema: "yunxi-qq-delivery-envelope-v1",
+            action_kind: DeliveryActionKind::SendMessage,
+            target: attempt.target,
+            conversation_id: attempt.conversation_id,
+            destination_kind: attempt.destination_kind,
+            destination_id: attempt.destination_id,
+            content: &MessageContent::text("hello"),
+            core_reply_to: None,
+            external_reply_to: None,
+        })
+        .expect("fingerprint envelope serializes");
+        assert_eq!(
+            encoded["schema"],
+            serde_json::json!("yunxi-qq-delivery-envelope-v1")
+        );
+        assert_eq!(encoded["action_kind"], serde_json::json!("send_message"));
+
+        // 正文在哈希输入里，而它**不落盘**——所以历史指纹无法重算。
+        assert_eq!(encoded["content"]["text"], serde_json::json!("hello"));
+        let schema = include_str!("delivery_ledger.rs");
+        assert!(
+            schema.contains("The plaintext content is deliberately absent"),
+            "正文不落盘这条前提变了：历史指纹也许可以重算，本结论需要复核"
+        );
     }
 
     #[test]

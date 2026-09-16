@@ -941,7 +941,7 @@ where
 
     fn execute_act<'a>(
         &'a self,
-        action: &'a yunxi_core::ToolAction,
+        action: &'a yunxi_core::ActAction,
     ) -> yunxi_core::ActPortFuture<'a> {
         self.environment.execute_act(action)
     }
@@ -1001,7 +1001,7 @@ fn intent_message(intent: &yunxi_core::CognitiveIntent) -> Option<String> {
 fn action_message(action: &ProposedAction) -> Option<String> {
     match action {
         ProposedAction::Speak(action) => Some(action.content.as_text().to_owned()),
-        ProposedAction::UseTool(_) | ProposedAction::Noop => None,
+        ProposedAction::Act(_) | ProposedAction::Noop => None,
     }
 }
 

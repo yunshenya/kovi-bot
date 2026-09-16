@@ -2067,7 +2067,7 @@ mod tests {
         let encoded = serde_json::to_value(&input).expect("planner input should serialize");
         assert_eq!(
             encoded["capabilities"][0]["capability"],
-            serde_json::json!("send_message")
+            serde_json::json!("speak")
         );
         let decoded: PlannerInput = serde_json::from_value(encoded).expect("round trip");
         assert_eq!(decoded.capabilities, input.capabilities);

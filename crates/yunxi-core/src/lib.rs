@@ -31,10 +31,10 @@ pub mod world_model;
 pub use world_model::*;
 
 pub use action::{
-    ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError,
+    ActAction, ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError,
     MAX_ACTION_IDEMPOTENCY_KEY_BYTES, MAX_ACTION_IDEMPOTENCY_KEY_CHARS, MAX_TOOL_INPUT_BYTES,
     MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS, PortCall, ProposedAction,
-    SpeakAction, SpeakMedium, SpeakTarget, ToolAction, event_action_idempotency_key,
+    SpeakAction, SpeakMedium, SpeakTarget, event_action_idempotency_key,
 };
 pub use arbiter::{
     Access, ActOutcome, ActPortFuture, ActionArbiter, ActionArbiterConfig, ActionCapability,

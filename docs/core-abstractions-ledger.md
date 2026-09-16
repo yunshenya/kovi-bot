@@ -298,6 +298,25 @@ status           TEXT NOT NULL CHECK (status IN ('prepared','committed','sent','
 顺带注意：`target_kind IN ('conversation','person')` **已经就是"表达"的目标轴**——
 数据模型比代码更早承认了这件事。
 
+> **2026-09-16 执行第五步时核实出的一条，反过来推翻了这一节的前提：这里的取值不该改名。**
+>
+> `DeliveryActionKind` 的拼写**不只是这一列的值**，它还是
+> `FingerprintEnvelope` 的 JSON 字段，而那份 JSON 的 SHA-256 就存在
+> `envelope_fingerprint` 里，是**跨重启的重放屏障**（`row_matches_attempt` 要比对
+> 指纹与列值，不一致就 `EnvelopeConflict`、不可重试地拒发）。所以：
+>
+> - 改一个字母 ⇒ 生产库 1997 行历史（`sent` 1687 / `unknown` 193 / `failed` 117）
+>   算出来的指纹全部对不上 ⇒ 任何重放都被判成"另一个信封"而拒发；
+> - 而且**指纹无法重算**：哈希输入里有 `content`，而正文刻意不落盘
+>   （"The plaintext content is deliberately absent"）；
+> - `send_message` 与 schema 版本号 `yunxi-qq-delivery-envelope-v1` 自建表以来从未
+>   变过（`git log -S` 只有 `b2f7e2f` 一次提交），所以历史行的输入可以确定。
+>
+> **结论：这是一份持久化的哈希输入，不是可以随便改的名字。** 想统一词汇要改别处
+> （Core 的动作轴、决策记录、能力枚举），这一列保持冻结，并由
+> `the_delivery_fingerprint_input_is_frozen` 逐字钉住。于是"第五步需要数据库迁移"
+> 这个前提也就不成立了——见 §13.2 第九步。
+
 ### 5.2 JSONB 里存了会被改名的枚举
 
 | 表 / 列 | 存的内容 | 风险 |
@@ -535,6 +554,14 @@ Deferred { reason }                                             // 两者共用
 先例见下方"为什么第四步与第五步要分开"）。这一步因此**不碰 wire、不碰数据、不碰 schema**。
 
 ### 第五步（可选，**红线②，单独审批**）：连线上取值也改名
+
+> **状态：✅ 已完成，且没有出现台账预想的数据库迁移。** 逐条核实之后，
+> 需要改名的落盘取值只有 `DecisionActionKind`，它在 JSONB 里、没有取值 CHECK，
+> **serde 别名就能读兼容**（不回填、不停写、不改 schema）；而台账原先点名的
+> `yunxi_action_delivery_ledger.action_kind` **不能改**——它是持久化指纹的哈希输入
+> （见 §5.1 的注记）。另把 `ActionCapability` 与 `ProposedAction::UseTool` /
+> `CognitiveIntent::UseTool` 一并换成 `speak` / `act`（都不落盘、不进提示词）。
+> 变异验证 5 处；记录见 §13.2 第九步。
 
 只有想把 `send_message` / `reach_out` 这些**落盘取值**也换掉时才需要：按 §5 处理
 `CHECK` 约束、四处 JSONB、以及 16 个文档章节。**价值是词汇统一，代价是数据库迁移**，
@@ -962,6 +989,42 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 - 对外行为零变化：所有既有测试（含宿主侧 1194 条）一行断言没改就是全绿；唯一的
   语义变化来自第七步（`tool_indeterminate` 类别名）。
 
+**第九步（用户点名加做，台账原定为红线②）：连线上取值也改名**
+
+- **先侦察，再动数据**。只读核过生产库（2026-09-16）：投递账本 1997 行
+  （全部 `action_kind='send_message'`、`target_kind='conversation'`，没有一行
+  `reach_out`）、决策记录 1572 行（`selected_action` 只有 `send_message` 762 /
+  `use_tool` 18 / NULL 792）、执行态快照 1 行（内嵌 8 条决策，取值同上）、
+  `yunxi_expectations` 与 `yunxi_plans` 各 0 行。**没有 `reach_out`，也没有四个
+  承诺类取值**——因为它们从来没有被产出过（第二、三步已经证明）。
+- **发现并推翻了一个前提**：投递账本的 `action_kind` 拼写是**持久化指纹的哈希输入**
+  （§5.1 的注记）。改名会让 1997 行历史的重放屏障失效，而且指纹无法重算（正文不落盘）。
+  所以**不改**，并加一条逐字钉住的测试 `the_delivery_fingerprint_input_is_frozen`。
+- **真正改掉的**（全部不需要 DDL）：
+  - `ActionCapability`：`speak` / `act`（旧 `send_message` / `reach_out` / `use_tool`
+    保留为读别名）。它从不落盘（§5.3），`PlannerInput` 也不进提示词——核过了。
+  - `ProposedAction::UseTool(ToolAction)` → **`Act(ActAction)`**、
+    `CognitiveIntent::UseTool` → **`Act`**（§4 目标表里一直写着 `Act` / `ActAction`，
+    第二步只做了表达那一半）。线上 tag 从 `use_tool` 变 `act`，旧 tag 仍可读。
+  - `DecisionActionKind`：`SendMessage`/`ReachOut` → **`Speak`**（两者都读回它）、
+    `UseTool` → **`Act`**；四个承诺类是**历史取值，保留可读**。JSONB 无取值 CHECK，
+    所以 serde 别名就是全部代价：**零迁移、零回填、零停写**。
+- **一处有意的信息收窄**：决策记录不再区分"回复"与"主动接触"（两者都记 `speak`）。
+  这个区分正是"同一个动作两个变体"的产物（§2.2）；"送给谁"从来不在这条记录里，
+  真正发出去了的东西由投递账本记（`target_kind`）。已写进 `runtime.rs` 的注释。
+- **不动的**：`EventType`（19 个取值没有一个是过时词汇，而且改它会撞上
+  `yunxi_expectations`）、`DecisionDisposition`、`target_kind`（`conversation`/`person`
+  本来就是目标轴）、以及投递账本那两个冻结拼写。
+- **变异验证（5 处）**：① 能力线上名改回旧词 → wire 测试红；② 去掉能力的读别名 →
+  同一个测试红；③ 去掉四个历史取值的 snake_case 拼写（真去掉了 `rename_all` 与显式
+  rename）→ "老记录读得出"测试红，报 `create_open_loop 读不出来`——**这条变异在实现
+  过程中真的抓到过一次**：我先只给两个新变体加了显式 rename，忘了 enum 级的
+  `rename_all`，四个历史取值的拼写就漂了；④ 去掉 `reach_out` 别名 → 同一个测试红
+  （生产库里的老取值）；⑤ 改投递账本的冻结拼写 → 指纹测试红。
+- **对生产数据的证据**：别名覆盖的取值集合与生产库实测集合**完全一致**
+  （`send_message` / `use_tool` / NULL）——测试里逐个读的就是它们，所以"老记录读得出"
+  不是推断，是对着真实取值集合验的。
+
 ### 13.3 红旗、跳过项与遗留
 
 **明确没做（红旗，未请示）**
@@ -993,11 +1056,11 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 
 **还剩下什么**
 
-1. **第五步**：连线上取值一起改名。今天的遗留物是 `DecisionActionKind` 的四个取值
-   （`CreateOpenLoop` / `ResolveOpenLoop` / `StartGoal` / `CancelGoal`）——它们已经不被
-   产出，但仍在 `yunxi_decision_records.record` 与 `yunxi_executive_snapshots.snapshot`
-   里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是收口之后唯一"名不副实"
-   的 Core 类型。
+1. ~~第五步~~ —— **已做**（§13.2 第九步），而且没有出现数据库迁移。留下的两类"旧词"
+   都是**有理由的例外**，不是未完成：
+   - `DecisionActionKind` 的四个承诺类取值：**历史事实**，保留可读（生产库实测 0 行，
+     但删掉会让任何一条老记录读不出）；
+   - 投递账本的 `send_message` / `reach_out`：**持久化指纹的哈希输入**，冻结（§5.1）。
 2. ~~出口类型已拆开，但错配仍然"可表达"~~ —— **第八步已经做掉了**：端口是两个方法，
    错配在类型上不可表达（见 §6.4 的注记与 §13.2 第八步）。
 3. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
@@ -1015,14 +1078,14 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 | 1 | 五个的最终标识符 | 动作轴：`Speak` / `Act`；沉默：`ActionClass::Silence` + `DecisionDisposition::Silent`；承诺：不作动作类型，就是 `StateUpdateProposal`；知觉：`Perception` 仍是建议名，未落地 |
 | 2 | `message.recall` 归哪 | **作为**（按 §1.2：Core 只需授权与路由，不需要理解内容语义）。今天它是宿主工具，本次未改 |
 | 3 | `group.message.send` / `private.message.send` 是否并进 `Speak` | **不并**。见 §13.2 第二步 |
-| 4 | `CHECK` 约束怎么过渡 | **不需要过渡**：第四步保留旧取值，零迁移 |
-| 5 | `EventType` 改名怎么办 | **既有 19 个取值不动**，知觉侧改为只**新增** `HostDeclared`（线上取值 `host_declared`）。改名仍是第五步 |
+| 4 | `CHECK` 约束怎么过渡 | **不需要过渡**：核实后发现唯一有 CHECK 的那张表（投递账本）的取值是指纹哈希输入，不该改名（§5.1）。决策记录在 JSONB 里、无取值 CHECK，serde 别名即可 |
+| 5 | `EventType` 改名怎么办 | **19 个既有取值不动**：逐个核过，没有一个是过时词汇（都描述事件本身），改它只会撞上 `yunxi_expectations`。知觉侧改为只**新增** `HostDeclared` |
 | 6 | 沉默的载体 | **两个都留、各给名字**：`ActionClass::Silence`（动作侧）与 `DecisionDisposition::Silent`（计划侧）。合并会逼计划层构造假动作 |
 | 7 | `ReachOut` 这个概念名是否保留 | **Core 抽象里不保留**：`ReachOutIntent` / `ReachOutAction` / `ReachOutMedium` 已删。宿主侧"主动接触"的词汇保留（见 13.3 第 6 条） |
 | 8 | 知觉侧要不要一起做 | **做了**（第六步）：只加宿主声明通道，现有取值一个没动。见 §13.2 |
 | 9 | 表达的目标集封闭还是有限开放 | **封闭**：`SpeakTarget::{Conversation, Person}`，只含 Core 真正会推理的东西；其余落点走"作为"（§6.3 的倾向） |
 | 10 | 两套失败语义要不要拆开出口类型 | **拆了**（`Expression(ExpressionOutcome) \| Act(ActOutcome) \| Deferred`），并配了"形状必须匹配动作类别"的 fail-closed 校验。见 §6.4 的注记与 §13.2 第七步；编译期不可表达仍留作独立决定 |
-| 11 | 历史落盘取值怎么办 | **保留线上取值、只改类型名**（第四步已按此实现，附 `the_capability_wire_names_are_unchanged`） |
+| 11 | 历史落盘取值怎么办 | **分两类**：能改的（决策记录）改成新词 + 保留旧词读别名、**不回填**；不能改的（投递账本）冻结并加测试钉住。第四步当时"只改类型名"是因为还没查过数据，第五步查清了 |
 | 12 | Core 缺的那半强制机制什么时候补 | **第一步就补了**，见 §13.1 第 2 条 |
 | 13 | 五个还是六个 | **五个**（路 A），见 §13.1 第 1 条 |
 | — | **知觉的注意力档归谁定**（§1.3 的歧义） | **宿主声明它落在哪一档，Core 拥有四档的语义与后果**——与输出侧 `effect` 由宿主声明对称。见 §1.3 的注记与 §13.2 第六步 |

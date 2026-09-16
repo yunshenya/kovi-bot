@@ -719,7 +719,7 @@ mod tests {
                 match input.event.kind() {
                     WorldEventKind::MessageReceived(_) => Ok(DecisionPlan {
                         disposition: DecisionDisposition::Reply,
-                        intents: vec![CognitiveIntent::UseTool {
+                        intents: vec![CognitiveIntent::Act {
                             tool_name: "step.one".to_owned(),
                             input: "{}".to_owned(),
                             scope: ActionScope::Conversation(conversation_id),
@@ -732,7 +732,7 @@ mod tests {
                     }),
                     WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => {
                         let next = if tool.operation == "step.one" {
-                            CognitiveIntent::UseTool {
+                            CognitiveIntent::Act {
                                 tool_name: "step.two".to_owned(),
                                 input: "{}".to_owned(),
                                 scope: ActionScope::Conversation(conversation_id),
@@ -777,7 +777,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
                     operation: tool.tool_name.clone(),
@@ -1029,7 +1029,7 @@ mod tests {
                 match input.event.kind() {
                     WorldEventKind::MessageReceived(_) => Ok(DecisionPlan {
                         disposition: DecisionDisposition::Reply,
-                        intents: vec![CognitiveIntent::UseTool {
+                        intents: vec![CognitiveIntent::Act {
                             tool_name: "step.one".to_owned(),
                             input: "{\"q\":1}".to_owned(),
                             scope: ActionScope::Conversation(conversation_id),
@@ -1042,7 +1042,7 @@ mod tests {
                     }),
                     WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => {
                         let next = if tool.operation == "step.one" {
-                            CognitiveIntent::UseTool {
+                            CognitiveIntent::Act {
                                 tool_name: "step.two".to_owned(),
                                 input: "{\"q\":2}".to_owned(),
                                 scope: ActionScope::Conversation(conversation_id),
@@ -1161,7 +1161,7 @@ mod tests {
                 match input.event.kind() {
                     WorldEventKind::MessageReceived(_) => Ok(DecisionPlan {
                         disposition: DecisionDisposition::Reply,
-                        intents: vec![CognitiveIntent::UseTool {
+                        intents: vec![CognitiveIntent::Act {
                             tool_name: "web.search".to_owned(),
                             input: "{}".to_owned(),
                             scope: ActionScope::Conversation(conversation_id),
@@ -1210,7 +1210,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 Ok(crate::PortAnswer::Outcome(ActOutcome::ToolFailed {
                     operation: tool.tool_name.clone(),

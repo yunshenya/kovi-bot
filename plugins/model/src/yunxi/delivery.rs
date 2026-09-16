@@ -31,12 +31,12 @@ use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 use yunxi_core::{
-    ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
+    ActAction, ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
     ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId, ConversationKind,
     ConversationMemberStore, DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture,
     DeliveryRoute, EnvironmentCapabilities, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
     MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
-    MessageId, PlatformId, PortAnswer, ProposedAction, SpeakAction, SpeakTarget, ToolAction,
+    MessageId, PlatformId, PortAnswer, ProposedAction, SpeakAction, SpeakTarget,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -232,7 +232,7 @@ struct QqSendContext<'a> {
 struct CoreToolEffectRevalidator {
     adapter: QqActionAdapter,
     registry: Arc<ToolRegistry>,
-    action: ToolAction,
+    action: ActAction,
     ticket: crate::model::ReplyTicket,
     source_message_id: Option<i32>,
     expected_actor_user_id: i64,
@@ -1108,7 +1108,7 @@ impl QqActionAdapter {
     /// request is rejected instead of being guessed into a host operation.
     async fn execute_tool(
         &self,
-        action: &ToolAction,
+        action: &ActAction,
     ) -> Result<PortAnswer<ActOutcome>, ActionPortError> {
         let Some(claim) = self
             .tool_turns
@@ -1554,7 +1554,7 @@ impl ActionPort for QqActionAdapter {
 
     fn execute_act<'a>(
         &'a self,
-        action: &'a yunxi_core::ToolAction,
+        action: &'a yunxi_core::ActAction,
     ) -> yunxi_core::ActPortFuture<'a> {
         Box::pin(async move { self.execute_tool(action).await })
     }
@@ -1562,7 +1562,7 @@ impl ActionPort for QqActionAdapter {
     fn release_unexecuted<'a>(&'a self, action: &'a ProposedAction) -> ActionPortReleaseFuture<'a> {
         Box::pin(async move {
             match action {
-                ProposedAction::UseTool(tool) => {
+                ProposedAction::Act(tool) => {
                     self.tool_turns.revoke(tool.idempotency_key()).await;
                     crate::yunxi::discard_mind_outgoing_fence(tool.idempotency_key());
                 }

@@ -41,15 +41,36 @@ pub enum ExecutiveReasonTag {
     OutgoingMerged,
 }
 
+/// 决策记录里"选了哪一类动作"（台账 §5.2）。
+///
+/// **这是落盘词汇**：它存在 `yunxi_decision_records.record` 与
+/// `yunxi_executive_snapshots.snapshot` 的 JSONB 里。第五步把产出取值换成收口后的
+/// 词汇（`speak` / `act`），旧取值保留为**读别名**——已经落盘的记录照样读得出来。
+///
+/// 这一处**不需要数据库迁移**：JSONB 没有 CHECK 约束（只有 `jsonb_typeof='object'`
+/// 与长度上限），所以"读兼容"由 serde alias 承担，不用回填、不用停写、不用改 schema。
+/// 这也是台账 §10.4/§10.11 的落点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionActionKind {
-    SendMessage,
-    ReachOut,
-    UseTool,
+    /// 表达（台账 §1）。旧取值 `send_message` / `reach_out` 都读回它。
+    #[serde(rename = "speak", alias = "send_message", alias = "reach_out")]
+    Speak,
+    /// 作为（台账 §1）。旧取值 `use_tool` 读回它。
+    #[serde(rename = "act", alias = "use_tool")]
+    Act,
+    /// **历史取值**：承诺在第三步之后不再走动作通道，所以新记录不会再产出这四个。
+    ///
+    /// 它们**不能删**：已经落盘的记录里还有（生产库 2026-09-16 实测：`send_message`
+    /// 762 条、`use_tool` 18 条、这四个 0 条），删掉就等于老记录读不出（§5.2 的风险）。
+    /// 保留它们是把"历史事实"与"现在的词汇"分开——不改写历史，也不假装它没发生过。
+    #[serde(rename = "create_open_loop")]
     CreateOpenLoop,
+    #[serde(rename = "resolve_open_loop")]
     ResolveOpenLoop,
+    #[serde(rename = "start_goal")]
     StartGoal,
+    #[serde(rename = "cancel_goal")]
     CancelGoal,
 }
 

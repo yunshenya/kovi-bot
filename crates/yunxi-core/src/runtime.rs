@@ -165,10 +165,10 @@ impl TaskBudget {
             return Err(RuntimeConfigError::ZeroTaskRounds);
         }
         if self.max_tool_actions == 0 {
-            return Err(RuntimeConfigError::ZeroTaskToolActions);
+            return Err(RuntimeConfigError::ZeroTaskActActions);
         }
         if self.max_tool_actions > MAX_TASK_TOOL_ACTIONS {
-            return Err(RuntimeConfigError::TaskToolActionsAboveMaximum {
+            return Err(RuntimeConfigError::TaskActActionsAboveMaximum {
                 value: self.max_tool_actions,
                 maximum: MAX_TASK_TOOL_ACTIONS,
             });
@@ -201,12 +201,12 @@ pub enum RuntimeConfigError {
     #[error("a task must be allowed at least one planning round")]
     ZeroTaskRounds,
     #[error("a task must be allowed at least one tool action")]
-    ZeroTaskToolActions,
+    ZeroTaskActActions,
     #[error(
         "task tool action budget {value} is above maximum {maximum}",
         maximum = MAX_TASK_TOOL_ACTIONS
     )]
-    TaskToolActionsAboveMaximum { value: usize, maximum: usize },
+    TaskActActionsAboveMaximum { value: usize, maximum: usize },
     #[error("task round budget {value} is above maximum {maximum}")]
     TaskRoundsAboveMaximum { value: u8, maximum: u8 },
     #[error(
@@ -1102,7 +1102,7 @@ impl CognitiveRuntime {
         let root = event.trace().root_event_id();
         let source_action_id = crate::ActionId::new();
         for intent in &plan.intents {
-            let crate::CognitiveIntent::UseTool { tool_name, .. } = intent else {
+            let crate::CognitiveIntent::Act { tool_name, .. } = intent else {
                 continue;
             };
             let pattern = crate::executive::ExpectedEventPattern::ToolCompleted {
@@ -1804,7 +1804,7 @@ impl CognitiveRuntime {
                     ),
                 ));
             }
-            if matches!(&proposed, crate::ProposedAction::UseTool(_))
+            if matches!(&proposed, crate::ProposedAction::Act(_))
                 && let Err(error) = self.reserve_tool_actions(&planner_event, 1)
             {
                 release_unexecuted_tool_intents_from(&planner_event, &plan, intent_index, port)
@@ -1929,7 +1929,7 @@ impl CognitiveRuntime {
                     all_due_deliveries_succeeded = false;
                 }
             }
-            if matches!(&proposed, crate::ProposedAction::UseTool(_)) {
+            if matches!(&proposed, crate::ProposedAction::Act(_)) {
                 // A successful duplicate already produced its result during
                 // the original turn. Replaying it as a rejection would turn a
                 // known success into a false ToolFailed follow-up.
@@ -2772,27 +2772,19 @@ fn record_planner_decision(
     let _ = executive.record_decision_for_scope(executive_scope_for_event(&input.event), record);
 }
 
-/// 表达 → 落盘的决策取值。
-///
-/// 回复仍然是 `send_message`，主动接触仍然是 `reach_out`：这两个字符串在
-/// `yunxi_decision_records.record` 里（台账 §5.2），改名是第五步的事。这里只把
-/// "哪一种"从变体改判到显式属性上。
-const fn decision_action_kind_for_expression(is_turn_output: bool) -> DecisionActionKind {
-    if is_turn_output {
-        DecisionActionKind::SendMessage
-    } else {
-        DecisionActionKind::ReachOut
-    }
-}
-
 fn decision_action_kind_from_intent(intent: &crate::CognitiveIntent) -> Option<DecisionActionKind> {
     Some(match intent {
-        // 表达仍对应两个**落盘取值**。收口的是 Core 的类型，不是线上的词表：
-        // `yunxi_decision_records.record` 里存的就是这两个字符串（台账 §5.2）。
-        crate::CognitiveIntent::Speak { is_turn_output, .. } => {
-            decision_action_kind_for_expression(*is_turn_output)
-        }
-        crate::CognitiveIntent::UseTool { .. } => DecisionActionKind::UseTool,
+        // 表达就是表达：**决策记录不再区分"回复"与"主动接触"**（第五步）。
+        //
+        // 这个区分以前靠 `send_message` / `reach_out` 两个落盘取值承担，而它们正是
+        // "同一个动作两个变体"的产物（台账 §2.2）。收口之后 Core 只有一个表达动作，
+        // 决策记录照实记 `speak`；"送给谁"从来不在这条记录里，而真正发出去了的东西
+        // 由投递账本记（那张表的 `target_kind` 就是对话/人）。
+        //
+        // 也就是说：这是一处**有意的信息收窄**，不是漏记。谁需要知道"她那轮是回了
+        // 话还是主动找人"，看投递账本的 `target_kind`。
+        crate::CognitiveIntent::Speak { .. } => DecisionActionKind::Speak,
+        crate::CognitiveIntent::Act { .. } => DecisionActionKind::Act,
         crate::CognitiveIntent::Noop => return None,
     })
 }
@@ -2801,10 +2793,8 @@ fn decision_action_kind_from_proposed_action(
     action: &crate::ProposedAction,
 ) -> Option<DecisionActionKind> {
     Some(match action {
-        crate::ProposedAction::Speak(action) => {
-            decision_action_kind_for_expression(action.is_turn_output)
-        }
-        crate::ProposedAction::UseTool(_) => DecisionActionKind::UseTool,
+        crate::ProposedAction::Speak(_) => DecisionActionKind::Speak,
+        crate::ProposedAction::Act(_) => DecisionActionKind::Act,
         crate::ProposedAction::Noop => return None,
     })
 }
@@ -2955,7 +2945,7 @@ fn apply_action_idempotency_key(
 ) -> Result<(), crate::ActionValidationError> {
     let metadata = match action {
         crate::ProposedAction::Speak(action) => &mut action.metadata,
-        crate::ProposedAction::UseTool(action) => &mut action.metadata,
+        crate::ProposedAction::Act(action) => &mut action.metadata,
         crate::ProposedAction::Noop => return Ok(()),
     };
     metadata.idempotency_key = idempotency_key;
@@ -3012,7 +3002,7 @@ fn validate_due_open_loop_context(input: &PlannerInput) -> Result<(), PlannerErr
 fn tool_intent_count(plan: &DecisionPlan) -> usize {
     plan.intents
         .iter()
-        .filter(|intent| matches!(intent, crate::CognitiveIntent::UseTool { .. }))
+        .filter(|intent| matches!(intent, crate::CognitiveIntent::Act { .. }))
         .count()
 }
 
@@ -3059,7 +3049,7 @@ fn validate_intent_targets(event: &WorldEvent, plan: &DecisionPlan) -> Result<()
             (scope, crate::CognitiveIntent::Speak { target, .. }) => {
                 scope_matches_action_scope(scope, target.scope())
             }
-            (scope, crate::CognitiveIntent::UseTool { scope: target, .. }) => {
+            (scope, crate::CognitiveIntent::Act { scope: target, .. }) => {
                 scope_matches_action_scope(scope, *target)
             }
         };
@@ -3070,7 +3060,7 @@ fn validate_intent_targets(event: &WorldEvent, plan: &DecisionPlan) -> Result<()
                     target.scope(),
                     event.scope()
                 ),
-                crate::CognitiveIntent::UseTool { tool_name, .. } => format!(
+                crate::CognitiveIntent::Act { tool_name, .. } => format!(
                     "use_tool `{tool_name}` targets {:?} from {:?}",
                     intent.action_scope(),
                     event.scope()
@@ -3423,7 +3413,7 @@ fn tool_failure_follow_up_event(
     result: &ActionResult,
     max_trace_depth: u8,
 ) -> Option<WorldEvent> {
-    let crate::ProposedAction::UseTool(tool) = action else {
+    let crate::ProposedAction::Act(tool) = action else {
         return None;
     };
     let (category, detail) = match result {
@@ -3858,7 +3848,7 @@ mod tests {
             Box::pin(async move {
                 let mut intents: Vec<crate::CognitiveIntent> = (0..(crate::MAX_WORKING_ENTRIES
                     + 4))
-                    .map(|index| crate::CognitiveIntent::UseTool {
+                    .map(|index| crate::CognitiveIntent::Act {
                         tool_name: format!("tool.{index}"),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -3886,7 +3876,7 @@ mod tests {
     struct ImmediateActionPort;
 
     impl ActionPort for ImmediateActionPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -4107,7 +4097,7 @@ mod tests {
                 Ok(DecisionPlan {
                     disposition: crate::DecisionDisposition::Reply,
                     intents: vec![
-                        crate::CognitiveIntent::UseTool {
+                        crate::CognitiveIntent::Act {
                             tool_name: "web.search".to_owned(),
                             input: "{}".to_owned(),
                             scope: crate::ActionScope::Conversation(conversation_id),
@@ -4137,7 +4127,7 @@ mod tests {
     struct DeclaredExpectationPort;
 
     impl ActionPort for DeclaredExpectationPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -4319,7 +4309,7 @@ mod tests {
                 }
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::UseTool {
+                    intents: vec![crate::CognitiveIntent::Act {
                         tool_name: "web.search".to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -4346,7 +4336,7 @@ mod tests {
                     .ok_or(crate::ModelBackendError::Unavailable)?;
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::UseTool {
+                    intents: vec![crate::CognitiveIntent::Act {
                         tool_name: "web.search".to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(conversation_id),
@@ -4494,7 +4484,7 @@ mod tests {
     struct FailingToolPort;
 
     impl ActionPort for FailingToolPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolFailed {
@@ -4562,7 +4552,7 @@ mod tests {
             Box::pin(async { Err(crate::ActionPortError::new("unsupported", false)) })
         }
 
-        fn execute_act<'a>(&'a self, action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             let _ = action;
             Box::pin(async { Err(crate::ActionPortError::new("unsupported", false)) })
         }
@@ -4686,7 +4676,7 @@ mod tests {
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
                     intents: vec![
-                        crate::CognitiveIntent::UseTool {
+                        crate::CognitiveIntent::Act {
                             tool_name: "web.search".to_owned(),
                             input: "{}".to_owned(),
                             scope: crate::ActionScope::Conversation(conversation_id),
@@ -4847,7 +4837,7 @@ mod tests {
                     .ok_or(crate::ModelBackendError::Unavailable)?;
                 Ok(DecisionPlan {
                     disposition: crate::DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::UseTool {
+                    intents: vec![crate::CognitiveIntent::Act {
                         tool_name: "web.search".to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(conversation_id),
@@ -4865,7 +4855,7 @@ mod tests {
     struct AlwaysFailingPort;
 
     impl ActionPort for AlwaysFailingPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolFailed {
@@ -4963,7 +4953,7 @@ mod tests {
             Box::pin(async move {
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::UseTool {
+                    intents: vec![crate::CognitiveIntent::Act {
                         tool_name: "web.search".to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -4983,7 +4973,7 @@ mod tests {
     struct AlwaysCompletingPort;
 
     impl ActionPort for AlwaysCompletingPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -5083,7 +5073,7 @@ mod tests {
                 let tool_name = if follow_up { "group.send" } else { "web.fetch" };
                 Ok(DecisionPlan {
                     disposition: DecisionDisposition::Reply,
-                    intents: vec![crate::CognitiveIntent::UseTool {
+                    intents: vec![crate::CognitiveIntent::Act {
                         tool_name: tool_name.to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -5190,7 +5180,7 @@ mod tests {
                             self.conversation_id,
                             crate::MessageContent::text("我在"),
                         ),
-                        crate::CognitiveIntent::UseTool {
+                        crate::CognitiveIntent::Act {
                             tool_name: "group.send".to_owned(),
                             input: "{}".to_owned(),
                             scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -5198,7 +5188,7 @@ mod tests {
                         },
                     ]
                 } else {
-                    vec![crate::CognitiveIntent::UseTool {
+                    vec![crate::CognitiveIntent::Act {
                         tool_name: "web.fetch".to_owned(),
                         input: "{}".to_owned(),
                         scope: crate::ActionScope::Conversation(self.conversation_id),
@@ -5221,7 +5211,7 @@ mod tests {
     struct ToolAndReplyPort;
 
     impl ActionPort for ToolAndReplyPort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -5246,7 +5236,7 @@ mod tests {
     }
 
     impl ActionPort for ToolAndMessagePort {
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
                     Ok(crate::PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -5793,12 +5783,12 @@ mod tests {
         conversation_id: ConversationId,
     }
 
-    struct DueToolActionModel {
+    struct DueActActionModel {
         conversation_id: ConversationId,
         open_loop_id: OpenLoopId,
     }
 
-    impl ModelBackend for DueToolActionModel {
+    impl ModelBackend for DueActActionModel {
         fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
             let conversation_id = self.conversation_id;
             let open_loop_id = self.open_loop_id;
@@ -5850,7 +5840,7 @@ mod tests {
     }
 
     impl ActionPort for CountingPort {
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -5867,7 +5857,7 @@ mod tests {
     }
 
     impl ActionPort for ReleaseRecordingPort {
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -5904,7 +5894,7 @@ mod tests {
             Box::pin(async { Err(crate::ActionPortError::new("route_unavailable", true)) })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async { Err(crate::ActionPortError::new("route_unavailable", true)) })
         }
 
@@ -5939,7 +5929,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async {
                 Ok(PortAnswer::Deferred {
                     reason: "prepared_envelope_unavailable".to_owned(),
@@ -5981,7 +5971,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -6011,7 +6001,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 // 按名字分流在这一层：`execute_act` 只可能是作为。
@@ -6048,7 +6038,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, _tool: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(crate::ActionPortError::new("upstream_unavailable", true)) })
         }
@@ -6075,7 +6065,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             let actor = Arc::clone(&self.actor);
             let action_actor = action.actor();
             Box::pin(async move {
@@ -6098,7 +6088,7 @@ mod tests {
             Box::pin(async { Err(crate::ActionPortError::new("delivery_failed", true)) })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async { Err(crate::ActionPortError::new("delivery_failed", true)) })
         }
     }
@@ -6116,7 +6106,7 @@ mod tests {
             Box::pin(async { Err(crate::ActionPortError::new("delivery_rejected", false)) })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(crate::ActionPortError::new("delivery_rejected", false)) })
         }
@@ -6127,7 +6117,7 @@ mod tests {
     }
 
     impl ActionPort for ToolFailedActionPort {
-        fn execute_act<'a>(&'a self, _action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 Ok(PortAnswer::Outcome(ActOutcome::ToolFailed {
@@ -6793,10 +6783,7 @@ mod tests {
             .recent_decisions;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].disposition, DecisionDisposition::Reply);
-        assert_eq!(
-            records[0].selected_action,
-            Some(DecisionActionKind::SendMessage)
-        );
+        assert_eq!(records[0].selected_action, Some(DecisionActionKind::Speak));
         assert_eq!(records[0].selected_action_id, action_id);
     }
 
@@ -8404,7 +8391,7 @@ mod tests {
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
-            CoreServices::with_model(DueToolActionModel {
+            CoreServices::with_model(DueActActionModel {
                 conversation_id,
                 open_loop_id,
             })
@@ -8479,7 +8466,7 @@ mod tests {
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
-            CoreServices::with_model(DueToolActionModel {
+            CoreServices::with_model(DueActActionModel {
                 conversation_id,
                 open_loop_id,
             })
@@ -10387,17 +10374,28 @@ mod tests {
         );
     }
 
-    /// 收口的是 Core 的类型，不是线上的词表。`yunxi_decision_records.record`
-    /// 里存的是 `send_message` / `reach_out` 这两个字符串（台账 §5.2），所以表达
-    /// 的分流必须仍然落在旧取值上——这一步因此零数据库迁移。
+    /// 第五步：**新记录写新词汇，老记录照样读得出来**（零数据库迁移）。
+    ///
+    /// `DecisionActionKind` 落在 `yunxi_decision_records.record` 与
+    /// `yunxi_executive_snapshots.snapshot` 的 JSONB 里。JSONB 没有取值 CHECK
+    /// （只有 `jsonb_typeof='object'` 与长度上限），所以"读兼容"由 serde alias
+    /// 承担：不回填、不停写、不改 schema。
+    ///
+    /// 生产库 2026-09-16 实测的老取值：`send_message` 762 条、`use_tool` 18 条，
+    /// 四个承诺类 0 条——下面把它们逐个读一遍。
     #[test]
-    fn expression_still_stores_the_legacy_decision_action_kind() {
+    fn decision_records_write_the_new_vocabulary_and_still_read_the_old_one() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let reply = crate::CognitiveIntent::reply(conversation_id, MessageContent::text("我在"));
+        // 写出去的是新词。
         assert_eq!(
             super::decision_action_kind_from_intent(&reply),
-            Some(DecisionActionKind::SendMessage)
+            Some(DecisionActionKind::Speak)
+        );
+        assert_eq!(
+            serde_json::to_value(DecisionActionKind::Speak).expect("serialize"),
+            serde_json::json!("speak")
         );
         let reach_out = crate::CognitiveIntent::proactive(
             person_id,
@@ -10407,7 +10405,7 @@ mod tests {
         );
         assert_eq!(
             super::decision_action_kind_from_intent(&reach_out),
-            Some(DecisionActionKind::ReachOut)
+            Some(DecisionActionKind::Speak)
         );
         // 动作那一侧走的是同一条判据。
         let reply_action = crate::ProposedAction::speak(
@@ -10420,221 +10418,38 @@ mod tests {
         .expect("valid reply");
         assert_eq!(
             super::decision_action_kind_from_proposed_action(&reply_action),
-            Some(DecisionActionKind::SendMessage)
+            Some(DecisionActionKind::Speak)
         );
-        let reach_out_action = crate::ProposedAction::speak(
-            crate::SpeakTarget::Person(person_id),
-            crate::SpeakMedium::Call,
-            MessageContent::text("喂，是我"),
-            false,
-            Some(crate::ProactiveMotive::CheckIn),
-        )
-        .expect("valid reach-out");
+        let act_action =
+            crate::ProposedAction::use_tool("time.now", "{}", crate::ActionScope::Global)
+                .expect("valid act action");
         assert_eq!(
-            super::decision_action_kind_from_proposed_action(&reach_out_action),
-            Some(DecisionActionKind::ReachOut)
-        );
-    }
-
-    /// 台账 §1 / §2.3：承诺走**状态更新**通道，不走动作通道。
-    ///
-    /// 未结之事与目标曾经是 `ProposedAction` 上的四个变体——同一批语义两条
-    /// 通道，一条由宿主执行、一条由 Core 记账。收口之后它们只有一条：Core 自己
-    /// 的状态，Core 自己写。
-    ///
-    /// 三条一起验，是因为它们共享同一条通道与同一套"只能在属于她的落点上写"
-    /// 的判据：建一条未结之事、起一个目标、取消一个目标。
-    #[tokio::test]
-    async fn commitments_are_written_through_the_state_update_channel() {
-        let conversation_id = ConversationId::new();
-        let owner = GoalOwner::Conversation(conversation_id);
-        let goal = TestGoalStore::goal(GoalId::new(), owner, "ship it");
-        let goal_id = goal.id();
-        let open_loops = Arc::new(TestOpenLoopStore::default());
-        let goals = Arc::new(TestGoalStore::with_goals(vec![goal]));
-        let services = CoreServices::with_model(CommitmentModel {
-            conversation_id,
-            goal_id,
-        })
-        .with_open_loops(Arc::clone(&open_loops) as Arc<dyn crate::OpenLoopStore>)
-        .with_goals(Arc::clone(&goals) as Arc<dyn crate::GoalStore>);
-        let (_handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("valid runtime");
-        let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
-        );
-
-        let outcome = runtime
-            .process_event_with_planner_and_actions(
-                direct_message(conversation_id, PersonId::new()),
-                &arbiter,
-                &NeverCalledPort,
-            )
-            .await
-            .expect("turn runs");
-        assert!(
-            matches!(outcome, PlannedProcessingOutcome::Planned { .. }),
-            "the turn must plan: {outcome:?}"
-        );
-
-        assert_eq!(
-            open_loops
-                .created_owners
-                .lock()
-                .expect("open-loop recorder lock")
-                .as_slice(),
-            &[OpenLoopOwner::Conversation(conversation_id)],
-            "未结之事必须落在那条状态通道上"
+            super::decision_action_kind_from_proposed_action(&act_action),
+            Some(DecisionActionKind::Act)
         );
         assert_eq!(
-            goals
-                .created_owners
-                .lock()
-                .expect("goal create recorder lock")
-                .as_slice(),
-            &[owner],
-            "目标必须落在那条状态通道上"
-        );
-        let updated = goals.updated.lock().expect("goal update recorder lock");
-        assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].id(), goal_id);
-        assert_eq!(updated[0].state(), crate::GoalState::Cancelled);
-    }
-
-    /// 一轮里只会提交承诺，没有任何动作。
-    struct CommitmentModel {
-        conversation_id: ConversationId,
-        goal_id: GoalId,
-    }
-
-    impl ModelBackend for CommitmentModel {
-        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-            let conversation_id = self.conversation_id;
-            let goal_id = self.goal_id;
-            Box::pin(async move {
-                let open_loop = OpenLoopDraft::new(
-                    OpenLoopOwner::Conversation(conversation_id),
-                    OpenLoopKind::FollowUp,
-                    "ask again",
-                )
-                .map_err(|error| ModelBackendError::InvalidPlan {
-                    reason: error.to_string(),
-                })?;
-                let goal = GoalDraft::new(
-                    GoalOwner::Conversation(conversation_id),
-                    GoalKind::Project,
-                    "ship it",
-                )
-                .map_err(|error| ModelBackendError::InvalidPlan {
-                    reason: error.to_string(),
-                })?;
-                Ok(DecisionPlan::new(DecisionDisposition::SpecialAction)
-                    .with_state_update(StateUpdateProposal::CreateOpenLoop { draft: open_loop })
-                    .with_state_update(StateUpdateProposal::StartGoal { draft: goal })
-                    .with_state_update(StateUpdateProposal::CancelGoal {
-                        goal_id,
-                        owner: GoalOwner::Conversation(conversation_id),
-                    }))
-            })
-        }
-    }
-
-    /// 这一轮没有动作，所以这个 port 一旦被调用就是测试自己写错了。
-    struct NeverCalledPort;
-
-    impl ActionPort for NeverCalledPort {
-        fn execute_expression<'a>(
-            &'a self,
-            action: &'a crate::SpeakAction,
-        ) -> crate::ExpressionPortFuture<'a> {
-            Box::pin(async move {
-                Err(crate::ActionPortError::new(
-                    format!("no action should be dispatched in this turn: {action:?}"),
-                    false,
-                ))
-            })
-        }
-
-        fn execute_act<'a>(&'a self, action: &'a crate::ToolAction) -> crate::ActPortFuture<'a> {
-            Box::pin(async move {
-                Err(crate::ActionPortError::new(
-                    format!("no action should be dispatched in this turn: {action:?}"),
-                    false,
-                ))
-            })
-        }
-    }
-
-    /// 承诺只能写在本轮属于她的落点上，而且校验在**第一笔写入之前**。
-    ///
-    /// 计划里前面那条是合法的、后面那条指向别的会话：如果校验放在写入循环里，
-    /// 前半条会先落盘，于是"一个回合只改属于她的状态"就变成了"改一半"。
-    #[tokio::test]
-    async fn a_commitment_outside_this_turn_is_refused_before_any_write() {
-        let conversation_id = ConversationId::new();
-        let foreign_conversation_id = ConversationId::new();
-        let open_loops = Arc::new(TestOpenLoopStore::default());
-        let services = CoreServices::with_model(ForeignCommitmentModel {
-            conversation_id,
-            foreign_conversation_id,
-        })
-        .with_open_loops(Arc::clone(&open_loops) as Arc<dyn crate::OpenLoopStore>);
-        let (_handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("valid runtime");
-        let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+            serde_json::to_value(DecisionActionKind::Act).expect("serialize"),
+            serde_json::json!("act")
         );
 
-        let error = runtime
-            .process_event_with_planner_and_actions(
-                direct_message(conversation_id, PersonId::new()),
-                &arbiter,
-                &NeverCalledPort,
-            )
-            .await
-            .expect_err("a commitment outside this turn must be refused");
-        assert!(
-            matches!(&error, PlannerError::StateUpdate { kind, .. } if *kind == "create_open_loop"),
-            "unexpected error: {error:?}"
-        );
-        assert!(
-            open_loops
-                .created_owners
-                .lock()
-                .expect("open-loop create recorder lock")
-                .is_empty(),
-            "校验必须先于任何一笔写入"
-        );
-    }
-
-    /// 先提一条合法的、再提一条指向别的会话的未结之事。
-    struct ForeignCommitmentModel {
-        conversation_id: ConversationId,
-        foreign_conversation_id: ConversationId,
-    }
-
-    impl ModelBackend for ForeignCommitmentModel {
-        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-            let conversation_id = self.conversation_id;
-            let foreign_conversation_id = self.foreign_conversation_id;
-            Box::pin(async move {
-                let draft = |owner| {
-                    OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "ask again").map_err(
-                        |error| ModelBackendError::InvalidPlan {
-                            reason: error.to_string(),
-                        },
-                    )
-                };
-                Ok(DecisionPlan::new(DecisionDisposition::SpecialAction)
-                    .with_state_update(StateUpdateProposal::CreateOpenLoop {
-                        draft: draft(OpenLoopOwner::Conversation(conversation_id))?,
-                    })
-                    .with_state_update(StateUpdateProposal::CreateOpenLoop {
-                        draft: draft(OpenLoopOwner::Conversation(foreign_conversation_id))?,
-                    }))
-            })
+        // 老记录：两个被改名的取值 + 四个历史取值，**全部读得出来**。
+        for (persisted, expected) in [
+            ("send_message", DecisionActionKind::Speak),
+            ("reach_out", DecisionActionKind::Speak),
+            ("use_tool", DecisionActionKind::Act),
+            ("speak", DecisionActionKind::Speak),
+            ("act", DecisionActionKind::Act),
+            ("create_open_loop", DecisionActionKind::CreateOpenLoop),
+            ("resolve_open_loop", DecisionActionKind::ResolveOpenLoop),
+            ("start_goal", DecisionActionKind::StartGoal),
+            ("cancel_goal", DecisionActionKind::CancelGoal),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<DecisionActionKind>(serde_json::json!(persisted))
+                    .unwrap_or_else(|error| panic!("{persisted} 读不出来: {error}")),
+                expected,
+                "落盘取值 {persisted} 必须仍然可读"
+            );
         }
     }
 

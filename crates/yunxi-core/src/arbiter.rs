@@ -6,7 +6,7 @@
 //! calls the platform adapter through [`ActionPort`].
 
 use crate::action::{
-    ActionId, ActionScope, ActionValidationError, ProposedAction, SpeakAction, ToolAction,
+    ActAction, ActionId, ActionScope, ActionValidationError, ProposedAction, SpeakAction,
 };
 use crate::delivery::{DeliveryResolutionError, DeliveryResolver};
 use crate::identity::{ConversationId, MessageId, PersonId};
@@ -42,29 +42,29 @@ fn lock_arbiter_state(state: &Mutex<ArbiterState>) -> std::sync::MutexGuard<'_, 
 /// the payload) or an act (the host declares a tool and Core only authorizes and
 /// routes).
 ///
-/// **The wire names do not change.** `Speak` still serializes as
-/// `send_message` and still reads the old `reach_out` spelling as an alias;
-/// `Act` still serializes as `use_tool`. Nothing persisted or configured sees a
-/// new word — that is what keeps this step free of any database migration
-/// (台账 §7 "为什么第四步与第五步要分开"). `as_str` keeps the same old
-/// spelling for logs and for every stringly-typed surface, deliberately: a log
-/// line is a wire too, and step five is the one that renames values.
+/// **第五步之后，线上取值也是新词汇**：`speak` / `act`。两个旧拼写仍然读得懂
+/// （`send_message` / `reach_out` / `use_tool` 是别名），因为宿主配置和序列化过的
+/// 计划可能还是旧的——读兼容不等于写旧值。
+///
+/// 这一处改名**不需要数据库迁移**：能力从不落盘（台账 §5.3，每轮现建），
+/// `PlannerInput` 也不进提示词，所以换个拼写没有任何历史数据会读不出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum ActionCapability {
     /// 表达（台账 §1）。
-    #[serde(rename = "send_message", alias = "reach_out")]
+    #[serde(rename = "speak", alias = "send_message", alias = "reach_out")]
     Speak,
     /// 作为（台账 §1）。
-    #[serde(rename = "use_tool")]
+    #[serde(rename = "act", alias = "use_tool")]
     Act,
 }
 
 impl ActionCapability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        // 无兜底 match：加一个能力变体时，编译器会拦在这里逼人给日志/线上一个名字。
         match self {
-            Self::Speak => "send_message",
-            Self::Act => "use_tool",
+            Self::Speak => "speak",
+            Self::Act => "act",
         }
     }
 }
@@ -518,7 +518,7 @@ impl AuthorizationPolicy {
                     }
                 }
             }
-            ProposedAction::UseTool(_) => {
+            ProposedAction::Act(_) => {
                 if !self.allow_act {
                     return Err(AuthorizationFailure::ActionNotAllowed);
                 }
@@ -928,7 +928,7 @@ pub trait ActionPort: Send + Sync {
     }
 
     /// 作为：执行一个宿主自己声明的能力。
-    fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
+    fn execute_act<'a>(&'a self, _action: &'a ActAction) -> ActPortFuture<'a> {
         Box::pin(async { Err(ActionPortError::new("host cannot act", false)) })
     }
 
@@ -1156,7 +1156,7 @@ impl ActionArbiter {
         // host declares — and to nothing else. That exemption is now a name
         // (`ActionClass::Expression` / `::Commitment` / `::Silence`) rather than
         // the accident it used to be, when the check happened to be written as
-        // `if let ProposedAction::UseTool(..)`. See the ledger §1.2 and §6.1:
+        // `if let ProposedAction::Act(..)`. See the ledger §1.2 and §6.1:
         // expression is Core's own typed payload, and a turn that read a
         // stranger's text must still be able to answer the person talking to
         // her. Widening the ceiling to cover expression would take that away.
@@ -1601,7 +1601,7 @@ fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionOutcome {
 fn capability_for(action: &ProposedAction) -> Option<ActionCapability> {
     match action {
         ProposedAction::Speak(_) => Some(ActionCapability::Speak),
-        ProposedAction::UseTool(_) => Some(ActionCapability::Act),
+        ProposedAction::Act(_) => Some(ActionCapability::Act),
         ProposedAction::Noop => None,
     }
 }
@@ -1675,8 +1675,8 @@ mod tests {
         let conversation_id = ConversationId::new();
         let scope = ActionScope::Conversation(conversation_id);
         let tool_action = |name: &str| {
-            ProposedAction::UseTool(
-                crate::ToolAction::new(name, "{}", scope).expect("valid tool action"),
+            ProposedAction::Act(
+                crate::ActAction::new(name, "{}", scope).expect("valid tool action"),
             )
         };
         let mut capabilities = EnvironmentCapabilities::all();
@@ -1752,8 +1752,8 @@ mod tests {
             ..ActionArbiterConfig::default()
         });
         let action = |name: &str| {
-            ProposedAction::UseTool(
-                crate::ToolAction::new(name, "{}", scope).expect("valid tool action"),
+            ProposedAction::Act(
+                crate::ActAction::new(name, "{}", scope).expect("valid tool action"),
             )
         };
         arc_ok(&arbiter, &action("web.search"), "read-only stays allowed");
@@ -1813,17 +1813,26 @@ mod tests {
         }
     }
 
-    /// 能力枚举收口成两个，**线上取值一个没动**。
+    /// 能力枚举收口成两个，**第五步之后线上取值也是新词汇**。
     ///
-    /// 这条是"第四步零数据库迁移"的证据：`Speak` 仍旧序列化成 `send_message`，
-    /// 并且仍然读得懂旧的 `reach_out`；`Act` 仍旧是 `use_tool`。落盘的决策记录、
-    /// 投递账本的 CHECK 约束、宿主配置都还认得这些字。
+    /// 第四步当时只改类型名、线上保留旧拼写（`send_message` / `use_tool`），因为
+    /// 那时还没有查过"这些字符串到底有没有落盘"。第五步查过了：**没有**——能力每轮
+    /// 现建、不落盘，`PlannerInput` 也不进提示词，所以换拼写没有任何历史数据会读不出。
+    /// 旧拼写保留为**读别名**：序列化过的旧计划、旧宿主配置仍然读得懂。
+    ///
+    /// 这条测试同时钉住三件事：新拼写、旧拼写可读、以及"写出去的是新词"。
     #[test]
-    fn the_capability_wire_names_are_unchanged() {
+    fn the_capability_wire_uses_the_collapsed_vocabulary_and_reads_the_old_one() {
+        // 写出去的是新词。
         assert_eq!(
             serde_json::to_value(ActionCapability::Speak).expect("serialize"),
-            serde_json::json!("send_message")
+            serde_json::json!("speak")
         );
+        assert_eq!(
+            serde_json::to_value(ActionCapability::Act).expect("serialize"),
+            serde_json::json!("act")
+        );
+        // 旧拼写仍然读得懂（三个都读回新变体）。
         assert_eq!(
             serde_json::from_value::<ActionCapability>(serde_json::json!("send_message"))
                 .expect("old spelling"),
@@ -1831,22 +1840,18 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_value::<ActionCapability>(serde_json::json!("reach_out"))
-                .expect("the other old spelling is an alias"),
+                .expect("old spelling"),
             ActionCapability::Speak
-        );
-        assert_eq!(
-            serde_json::to_value(ActionCapability::Act).expect("serialize"),
-            serde_json::json!("use_tool")
         );
         assert_eq!(
             serde_json::from_value::<ActionCapability>(serde_json::json!("use_tool"))
                 .expect("old spelling"),
             ActionCapability::Act
         );
-        // 显示名同步保留旧拼写：日志也是 wire，第五步才改名。
-        assert_eq!(ActionCapability::Speak.as_str(), "send_message");
-        assert_eq!(ActionCapability::Act.as_str(), "use_tool");
-        assert_eq!(ActionCapability::Speak.to_string(), "send_message");
+        // 显示名与线上名一致：日志不再出现旧词汇。
+        assert_eq!(ActionCapability::Speak.as_str(), "speak");
+        assert_eq!(ActionCapability::Act.as_str(), "act");
+        assert_eq!(ActionCapability::Speak.to_string(), "speak");
     }
 
     /// 工具是**按名字**声明与查询的，不是一个工具一个能力变体。
@@ -2105,7 +2110,7 @@ mod tests {
             Box::pin(async move { Err(ActionPortError::new("adapter_failure", retryable)) })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a ActAction) -> ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let retryable = self.retryable;
             Box::pin(async move { Err(ActionPortError::new("adapter_failure", retryable)) })
@@ -2495,8 +2500,8 @@ mod tests {
             EffectScope::own_state(),
             false,
         ));
-        let read_far = ProposedAction::UseTool(
-            crate::ToolAction::new("web.fetch", "{}", scope).expect("valid tool action"),
+        let read_far = ProposedAction::Act(
+            crate::ActAction::new("web.fetch", "{}", scope).expect("valid tool action"),
         );
 
         for ceiling in [
@@ -2526,8 +2531,8 @@ mod tests {
             effect_ceiling: EffectScope::read(),
             ..ActionArbiterConfig::default()
         });
-        let write_own = ProposedAction::UseTool(
-            crate::ToolAction::new("memory.remember", "{}", scope).expect("valid tool action"),
+        let write_own = ProposedAction::Act(
+            crate::ActAction::new("memory.remember", "{}", scope).expect("valid tool action"),
         );
         assert!(matches!(
             only_reads.validate_at(&write_own, Utc::now()),
@@ -2759,7 +2764,7 @@ mod tests {
     /// 分流点：表达走表达方法，作为走作为方法。
     ///
     /// 拆开之后"错配"在**类型上**已经写不出来（`execute_expression` 只收
-    /// `SpeakAction`、只回 `ExpressionOutcome`；`execute_act` 只收 `ToolAction`、
+    /// `SpeakAction`、只回 `ExpressionOutcome`；`execute_act` 只收 `ActAction`、
     /// 只回 `ActOutcome`）。剩下唯一可能错的地方就是**分流**——把一个工具送到表达
     /// 方法上。这条测试用记录"哪个方法被调用过"的端口把它钉住。
     #[tokio::test]
@@ -2831,7 +2836,7 @@ mod tests {
             })
         }
 
-        fn execute_act<'a>(&'a self, tool: &'a ToolAction) -> ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, tool: &'a ActAction) -> ActPortFuture<'a> {
             self.act_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
@@ -3005,8 +3010,8 @@ mod tests {
     fn tool_with_key(name: &str, key: &str, issued_at: DateTime<Utc>) -> ProposedAction {
         let metadata =
             ActionMetadata::with_idempotency_key(key, issued_at).expect("valid metadata");
-        ProposedAction::UseTool(
-            crate::ToolAction::with_metadata(name, "{}", ActionScope::Global, metadata)
+        ProposedAction::Act(
+            crate::ActAction::with_metadata(name, "{}", ActionScope::Global, metadata)
                 .expect("valid tool action"),
         )
     }
@@ -3030,7 +3035,7 @@ mod tests {
             Box::pin(async move { Ok(answer) })
         }
 
-        fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
+        fn execute_act<'a>(&'a self, _action: &'a ActAction) -> ActPortFuture<'a> {
             let answer = self.act.clone().expect("act answer was configured");
             Box::pin(async move { Ok(answer) })
         }

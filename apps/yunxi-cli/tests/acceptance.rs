@@ -572,7 +572,7 @@ impl CoreModelBackend for ToolThenReplyModel {
     fn plan<'a>(&'a self, input: &'a PlannerInput) -> yunxi_core::ModelBackendFuture<'a> {
         Box::pin(async move {
             let intent = match input.event.kind() {
-                WorldEventKind::MessageReceived(message) => yunxi_core::CognitiveIntent::UseTool {
+                WorldEventKind::MessageReceived(message) => yunxi_core::CognitiveIntent::Act {
                     tool_name: "cli.lookup".to_owned(),
                     input: "{}".to_owned(),
                     scope: yunxi_core::ActionScope::Conversation(message.conversation_id),
@@ -639,10 +639,7 @@ impl ActionPort for ToolEnvironment {
         })
     }
 
-    fn execute_act<'a>(
-        &'a self,
-        tool: &'a yunxi_core::ToolAction,
-    ) -> yunxi_core::ActPortFuture<'a> {
+    fn execute_act<'a>(&'a self, tool: &'a yunxi_core::ActAction) -> yunxi_core::ActPortFuture<'a> {
         Box::pin(async move {
             self.executions
                 .lock()

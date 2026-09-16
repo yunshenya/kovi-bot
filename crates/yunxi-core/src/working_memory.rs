@@ -482,7 +482,7 @@ pub fn attempt_from_intent(
     intent: &CognitiveIntent,
     result: &ActionResult,
 ) -> Option<WorkingAttempt> {
-    let CognitiveIntent::UseTool {
+    let CognitiveIntent::Act {
         tool_name, input, ..
     } = intent
     else {
@@ -739,7 +739,7 @@ mod tests {
         );
         assert!(attempt_from_intent(&send, &result).is_none());
 
-        let use_tool = CognitiveIntent::UseTool {
+        let use_tool = CognitiveIntent::Act {
             tool_name: "time.now".to_owned(),
             input: "{}".to_owned(),
             scope: crate::action::ActionScope::Person(crate::PersonId::new()),

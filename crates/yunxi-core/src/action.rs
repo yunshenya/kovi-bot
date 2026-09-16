@@ -558,14 +558,14 @@ macro_rules! metadata_accessors {
 /// A request to invoke a host-exposed tool with an opaque bounded input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ToolAction {
+pub struct ActAction {
     pub tool_name: String,
     pub input: String,
     pub scope: ActionScope,
     pub metadata: ActionMetadata,
 }
 
-impl ToolAction {
+impl ActAction {
     pub fn new(
         tool_name: impl Into<String>,
         input: impl Into<String>,
@@ -599,7 +599,7 @@ impl ToolAction {
     metadata_accessors!();
 }
 
-impl<'de> Deserialize<'de> for ToolAction {
+impl<'de> Deserialize<'de> for ActAction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -626,7 +626,12 @@ pub enum ProposedAction {
     /// 表达（台账 §1）。
     Speak(SpeakAction),
     /// 作为（台账 §1）。
-    UseTool(ToolAction),
+    /// 作为（台账 §1）：宿主声明的能力。
+    ///
+    /// 线上取值从 `use_tool` 改成 `act`，旧拼写仍可读（别名）——它不落盘，
+    /// 但意图与动作会被序列化过，读兼容比改名本身更重要。
+    #[serde(rename = "act", alias = "use_tool")]
+    Act(ActAction),
     Noop,
 }
 
@@ -673,7 +678,7 @@ impl ProposedAction {
         input: impl Into<String>,
         scope: ActionScope,
     ) -> Result<Self, ActionValidationError> {
-        ToolAction::new(tool_name, input, scope).map(Self::UseTool)
+        ActAction::new(tool_name, input, scope).map(Self::Act)
     }
 
     /// Stamp the trusted actor supplied by the host event onto an action.
@@ -682,7 +687,7 @@ impl ProposedAction {
     pub fn with_actor(mut self, actor: PersonId) -> Self {
         match &mut self {
             Self::Speak(action) => action.metadata.actor = Some(actor),
-            Self::UseTool(action) => action.metadata.actor = Some(actor),
+            Self::Act(action) => action.metadata.actor = Some(actor),
             Self::Noop => {}
         }
         self
@@ -691,7 +696,7 @@ impl ProposedAction {
     pub fn validate(&self) -> Result<(), ActionValidationError> {
         match self {
             Self::Speak(action) => action.validate(),
-            Self::UseTool(action) => action.validate(),
+            Self::Act(action) => action.validate(),
             Self::Noop => Ok(()),
         }
     }
@@ -700,7 +705,7 @@ impl ProposedAction {
     pub const fn action_id(&self) -> Option<ActionId> {
         match self {
             Self::Speak(action) => Some(action.action_id()),
-            Self::UseTool(action) => Some(action.action_id()),
+            Self::Act(action) => Some(action.action_id()),
             Self::Noop => None,
         }
     }
@@ -709,7 +714,7 @@ impl ProposedAction {
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
             Self::Speak(action) => Some(action.idempotency_key()),
-            Self::UseTool(action) => Some(action.idempotency_key()),
+            Self::Act(action) => Some(action.idempotency_key()),
             Self::Noop => None,
         }
     }
@@ -718,7 +723,7 @@ impl ProposedAction {
     pub const fn issued_at(&self) -> Option<DateTime<Utc>> {
         match self {
             Self::Speak(action) => Some(action.issued_at()),
-            Self::UseTool(action) => Some(action.issued_at()),
+            Self::Act(action) => Some(action.issued_at()),
             Self::Noop => None,
         }
     }
@@ -727,7 +732,7 @@ impl ProposedAction {
     pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
         match self {
             Self::Speak(action) => action.expires_at(),
-            Self::UseTool(action) => action.expires_at(),
+            Self::Act(action) => action.expires_at(),
             Self::Noop => None,
         }
     }
@@ -736,7 +741,7 @@ impl ProposedAction {
     pub const fn generation(&self) -> Option<u64> {
         match self {
             Self::Speak(action) => Some(action.generation()),
-            Self::UseTool(action) => Some(action.generation()),
+            Self::Act(action) => Some(action.generation()),
             Self::Noop => None,
         }
     }
@@ -745,7 +750,7 @@ impl ProposedAction {
     pub const fn actor(&self) -> Option<PersonId> {
         match self {
             Self::Speak(action) => action.actor(),
-            Self::UseTool(action) => action.actor(),
+            Self::Act(action) => action.actor(),
             Self::Noop => None,
         }
     }
@@ -754,7 +759,7 @@ impl ProposedAction {
     pub const fn scope(&self) -> ActionScope {
         match self {
             Self::Speak(action) => action.target.scope(),
-            Self::UseTool(action) => action.scope,
+            Self::Act(action) => action.scope,
             Self::Noop => ActionScope::Global,
         }
     }
@@ -775,7 +780,7 @@ impl ProposedAction {
     pub const fn port_call(&self) -> PortCall<'_> {
         match self {
             Self::Speak(action) => PortCall::Speak(action),
-            Self::UseTool(action) => PortCall::Act(action),
+            Self::Act(action) => PortCall::Act(action),
             Self::Noop => PortCall::Silence,
         }
     }
@@ -824,7 +829,7 @@ pub enum PortCall<'a> {
     /// [`ActionPort::execute_expression`](crate::ActionPort::execute_expression)
     Speak(&'a SpeakAction),
     /// [`ActionPort::execute_act`](crate::ActionPort::execute_act)
-    Act(&'a ToolAction),
+    Act(&'a ActAction),
     /// 沉默：不调用端口。
     Silence,
 }
