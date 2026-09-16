@@ -28,11 +28,24 @@ pub struct GroupInterjectionConfig {
     decision_rate_limit: usize,
     /// 未点名接话单次允许生成的最大 token 数。
     interjection_max_output_tokens: u32,
-    /// 连续刷屏后暂停处理该成员直接点名的时间（秒）。
+    /// 连续点名后暂停处理该成员直接点名的时间（秒）。
+    ///
+    /// 计数只认**被点名概率闸门放行**的点名（2026-09-16）：被关系拦下的那些
+    /// 她已经选择这一轮不回，再记一笔会把"这次没回"滚成"接下来这段时间 @ 她
+    /// 都不理"，用户看到的就是故意不理人。因此这里管的是"同一个人反复叫她"，
+    /// 不是"同一个人反复说话"。
+    ///
+    /// 取值从 600 收到 120（2026-09-16 用户口径"有点严了"）：10 分钟整段静默
+    /// 对一次连发来说惩罚过重，两分钟足够让刷屏的人察觉，也不会让正常连问
+    /// 几句的人觉得被拉黑。
     direct_spam_cooldown_secs: u64,
     /// 高频点名计数窗口（秒）。
     direct_rate_window_secs: u64,
     /// 计数窗口内允许同一成员直接触发的最大次数。
+    ///
+    /// 从 4 抬到 6：被点名回复概率本身已经按关系过滤过一遍，正常追问（"在吗"
+    /// →"？"→"看到没"）不该在第 5 条就吃封锁；真正的刷屏还有上一条冷却与
+    /// `[traffic]` 的按人上限兜着。
     direct_rate_limit: usize,
     /// 芸汐发言后，单独表情包可以被视为情绪回应的时间窗口（秒）。
     ///
@@ -65,6 +78,15 @@ pub struct GroupInterjectionConfig {
     familiar_rate_limit: usize,
     /// 被点名（@ / 引用她 / 正文叫她的名字）时**回复概率的下限**（0..=1）。
     ///
+    /// 中性关系（好感与张力都是 0）拿到的就是它：0.8 = 五分之四的点名会被回。
+    /// 为什么是 0.8 而不是更低（2026-09-16 用户口径"有点严了，感觉像故意不回
+    /// 一样"）：生产库里绝大多数群成员的好感与熟悉度都贴在 0 附近，概率公式
+    /// 的其余各项几乎不动，于是下限**就是**他们的实际回复率。下限压到 0.35 时，
+    /// 除张力外没有任何一维在区分人，闸门退化成一个固定的三分之一骰子——聊得
+    /// 熟的、刚认识的、她喜欢的人在同一个概率上随机被静默，回不回看不出理由，
+    /// "好感度"也就失去了区分度。抬高下限让**中性关系默认待得住**，再由好感
+    /// （负的那半）与张力去决定谁被压下去。
+    ///
     /// 为什么需要它：此前被点名是**无摩擦强制**的——`primary_reply_expected`
     /// 一置真就绕开全部关系数值，好感度对"回不回"毫无影响，只在语气上起作用。
     /// 用户 2026-09-16 要求"@ 她、叫她名字也不是必回，要看好感度，不然好感度
@@ -77,6 +99,12 @@ pub struct GroupInterjectionConfig {
     /// 好感是"她多喜欢这个人"。
     addressed_reply_affinity_weight: f64,
     /// 熟悉度（familiarity ∈ 0..=1）对回复概率的权重。
+    ///
+    /// 取值受 floor 约束：`floor` 抬到 0.8 之后，到上限只剩 0.2 的余量，权重
+    /// 高于 0.2 会让"只有熟悉度"的关系被顶到必回——天天在群里说话不等于她喜欢
+    /// 这个人，必回那一档该由好感挣（见同名字段 `addressed_reply_affinity_weight`
+    /// 与 `tests::addressed_reply_chance_is_driven_by_the_relation_dimensions`）。
+    /// 所以它是 0.15 而不是原来的 0.25。
     addressed_reply_familiarity_weight: f64,
     /// 关系张力（tension ∈ 0..=1）对回复概率的**减权**。
     ///
@@ -253,8 +281,8 @@ impl GroupInterjectionConfig {
     ///
     /// 为什么是**概率**而不是阈值：用户要的是"@ 她、叫她名字也不是必回，
     /// 要看好感度"。硬阈值会让行为在阈值附近跳变，而且"不想理"是一种程度，
-    /// 不是开关——好感高的人仍然基本必回（1.0），完全陌生的人在张力为零时
-    /// 约 0.35，正在闹别扭时落回下限。
+    /// 不是开关——好感高的人仍然基本必回（1.0），中性关系的人在张力为零时
+    /// 约等于下限（默认 0.8），正在闹别扭时落回 `MIN_ADDRESSED_REPLY_CHANCE`。
     ///
     /// 下限取 0.05 而不是 0：真的归零会让她看起来像掉线，而不是像在生气。
     /// 权限与命令不经过这里（调用方显式豁免），管理员也不会被这条拦住。
@@ -469,9 +497,9 @@ impl Default for GroupInterjectionConfig {
             decision_rate_window_secs: 600,
             decision_rate_limit: 3,
             interjection_max_output_tokens: 240,
-            direct_spam_cooldown_secs: 600,
+            direct_spam_cooldown_secs: 120,
             direct_rate_window_secs: 60,
-            direct_rate_limit: 4,
+            direct_rate_limit: 6,
             sticker_reaction_window_secs: 90,
             sticker_reaction_cooldown_secs: 30,
             sticker_reaction_rate_window_secs: 300,
@@ -481,9 +509,9 @@ impl Default for GroupInterjectionConfig {
             affinity_threshold: 0.5,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
-            addressed_reply_probability_floor: 0.35,
+            addressed_reply_probability_floor: 0.8,
             addressed_reply_affinity_weight: 0.50,
-            addressed_reply_familiarity_weight: 0.25,
+            addressed_reply_familiarity_weight: 0.15,
             addressed_reply_tension_weight: 1.00,
             continuation_window_secs: 60,
             ambient_requires_mind_intent: true,
@@ -536,19 +564,32 @@ mod tests {
             "好感拉满且有交情时应当基本必回"
         );
         // 只有熟悉度（好感与张力都为零）时**不该**顶满：天天在群里说话不等于
-        // 她喜欢这个人，这正是"好感度要有意义"的那条线。
+        // 她喜欢这个人，这正是"好感度要有意义"的那条线。阈值只看"有没有被顶到
+        // 1.0"——具体数字随 floor 走（floor 0.35 时代是 < 0.7），不该再钉死。
         assert!(
-            config.addressed_reply_chance(Some(&relation(1.0, 0.0, 0.0))) < 0.7,
+            config.addressed_reply_chance(Some(&relation(1.0, 0.0, 0.0))) < 1.0,
             "只有熟悉度不该换来必回"
         );
 
-        // 正在闹别扭（张力拉满）：即使有好感也被压回硬下限。
+        // 正在闹别扭（张力拉满）：张力是减权，拉满时把概率压到很低。
+        //
+        // 注意 floor 抬到 0.8 之后，"好感拉满 + 有交情"的人即使张力拉满也到不了
+        // 硬下限——分母里垫着 0.8，减权最多减 1.0。这不是漏判：关系张力到 0.6
+        // 以上有独立的硬静默门控（`[silence]`，见
+        // docs/memory-driven-silence-2026-09-14.md），"闹到完全不回"由它负责；
+        // 这个概率项负责的是那之前的"语气/频率变冷"。
         let tense = config.addressed_reply_chance(Some(&relation(0.5, 1.0, 1.0)));
         assert!(
-            (tense - super::MIN_ADDRESSED_REPLY_CHANCE).abs() < 1e-9,
-            "张力拉满时应落到硬下限，实际 {tense}"
+            tense < 0.5,
+            "张力拉满时即使好感也高，也该被压到 0.5 以下，实际 {tense}"
         );
         assert!(tense > 0.0, "下限不能归零：那看起来像掉线，不像在生气");
+        // 中性关系（没有好感与熟悉度撑着）在张力拉满时确实落到硬下限。
+        let tense_neutral = config.addressed_reply_chance(Some(&relation(0.0, 0.0, 1.0)));
+        assert!(
+            (tense_neutral - super::MIN_ADDRESSED_REPLY_CHANCE).abs() < 1e-9,
+            "中性关系在张力拉满时应落到硬下限，实际 {tense_neutral}"
+        );
         // 张力必须**压得过**好感：否则"闹别扭"这件事在行为上看不出来。
         assert!(
             config.addressed_reply_chance(Some(&relation(0.5, 0.8, 0.0)))

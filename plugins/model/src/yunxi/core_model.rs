@@ -6505,6 +6505,16 @@ impl ModelBackend for KoviModelBackend {
 
             let mut ticket = if let Some(admission) = incoming_admission {
                 if admission.ticket.scope() != conversation.scope() {
+                    // 三个"静默出口"以前都没有日志，线上只看到"这一轮什么都没发"
+                    // （2026-09-16 群 641996763：被点名的那条等了 18.5 秒后无声
+                    // 收尾，排查时无法区分是被顶替、额度还是权限）。补上 reason，
+                    // 下次直接看得见是哪一条。
+                    kovi::log::info!(
+                        "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=admission_scope_mismatch action=silent",
+                        input.event.id(),
+                        message_id_for_log(input),
+                        conversation_id_for_log(input),
+                    );
                     return Ok(silent_with_interaction_state(input));
                 }
                 admission.ticket
@@ -6512,6 +6522,12 @@ impl ModelBackend for KoviModelBackend {
                 interrupt(conversation.scope()).await
             };
             if !mark_active(ticket).await {
+                kovi::log::info!(
+                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_not_active action=silent",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                );
                 return Ok(silent_with_interaction_state(input));
             }
             let vision_disabled = config::get().vision().disabled();
@@ -6533,6 +6549,14 @@ impl ModelBackend for KoviModelBackend {
                 (Vec::new(), None)
             };
             if !is_current(ticket).await {
+                // 这一条就是"被新消息顶替"的出口：等待回复间隔期间来了下一条，
+                // 租约被顶掉，旧回合以沉默收尾——以前它在日志里完全看不见。
+                kovi::log::info!(
+                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                );
                 crate::model::finish(ticket).await;
                 return Ok(silent_with_interaction_state(input));
             }

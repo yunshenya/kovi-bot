@@ -71,7 +71,7 @@ pub(crate) use crate::model::group::{
     group_reply_budget_available_now, group_reply_budget_snapshot, note_group_conversation_focus,
     record_group_message_observation, record_group_target_experience, release_group_reply_slot,
     reply_budget_class, reserve_group_chat_reply_slot, should_suppress_core_group_message,
-    sweep_group_window_queues,
+    suppress_repeat_direct_trigger, sweep_group_window_queues,
 };
 
 pub(crate) use crate::model::group_context::{

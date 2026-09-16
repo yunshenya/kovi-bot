@@ -62,9 +62,13 @@ decision_cooldown_secs = 60
 decision_rate_window_secs = 600
 decision_rate_limit = 3
 interjection_max_output_tokens = 240
-direct_spam_cooldown_secs = 600
+# 连发点名封锁：只认被点名概率闸门**放行**的点名（被关系拦下的不计入，见
+# 下面 addressed_reply_*）；被拦下的消息也没有点名特权，按普通消息计入
+# [traffic] 的按人上限。120 秒（原 600）/ 6 次（原 4）：10 分钟整段静默对一次
+# 连发惩罚过重，正常追问不该在第 5 条就吃封锁。2026-09-16 用户口径"有点严了"。
+direct_spam_cooldown_secs = 120
 direct_rate_window_secs = 60
-direct_rate_limit = 4
+direct_rate_limit = 6
 sticker_reaction_window_secs = 90
 # 未点名回合要有可见输出，必须由 Mind 提出带由头的开口；判 silent 就只
 # 观察。关掉即回到"模型自己决定接不接"的旧行为。
@@ -125,6 +129,17 @@ reply_rate_limit = 10
 # 一场热闹的来回里她五分钟就把 10 条用光，之后整段窗口对谁都不说话——而丢掉的
 # 恰恰是直接点名她的消息。点名刷屏另有 should_suppress_direct_trigger 防着。
 addressed_reply_rate_limit = 20
+# 被点名（@ / 引用她 / 正文点名）时的回复概率：
+#   floor + 0.5×好感 + 0.25×熟悉度 − 1.0×张力，收口到 [0.05, 1.0]
+# floor 默认 0.8（原 0.35）：群里绝大多数人的好感与熟悉度都贴在 0 附近，其余各项
+# 几乎不动，floor 就是他们的实际回复率。0.35 时闸门退化成固定的三分之一骰子，
+# 熟人/陌生人/她喜欢的人在同一个概率上随机被静默——"像故意不回"。抬高后中性
+# 关系默认待得住，由好感（负的那半）与张力决定谁被压下去。详见
+# bot.conf.example.toml 同一节的完整说明。
+addressed_reply_probability_floor = 0.8
+addressed_reply_affinity_weight = 0.5
+addressed_reply_familiarity_weight = 0.15
+addressed_reply_tension_weight = 1.0
 
 [memory]
 # 数据库连接池：全进程共用。

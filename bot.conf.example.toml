@@ -192,9 +192,16 @@ decision_cooldown_secs = 60
 decision_rate_window_secs = 600
 decision_rate_limit = 3
 interjection_max_output_tokens = 240
-direct_spam_cooldown_secs = 600
+# 连发点名封锁：同一个人在一个窗口内反复点名她（超过 direct_rate_limit 次）后，
+# 接下来 direct_spam_cooldown_secs 内他的点名一律静默。
+# 计数**只认被点名概率闸门放行**的点名：被关系拦下的那些她已经选择这一轮不回，
+# 再记一笔会把"这次没回"滚成"接下来这段时间 @ 她都不理"，用户看到的就是故意
+# 不理人。被拦下的消息也不再有"点名特权"，按普通群消息计入 [traffic] 的按人上限。
+# 120 秒（原 600）与 6 次（原 4）：10 分钟整段静默对一次连发惩罚过重，正常追问
+# （"在吗"→"？"→"看到没"）也不该在第 5 条就吃封锁。
+direct_spam_cooldown_secs = 120
 direct_rate_window_secs = 60
-direct_rate_limit = 4
+direct_rate_limit = 6
 sticker_reaction_window_secs = 90
 # 表情包回应的节流（与上面的文字插话分开计）。**这三项当前不生效**：表情回应的
 # 频次只由 Core 侧的会话节奏约束，代码只读 `sticker_reaction_window_secs`
@@ -278,6 +285,27 @@ reply_rate_limit = 10
 # 收着，点名走这份更宽的额度：直接对她说的请求不该被"她刚刚聊得很热闹"挤掉。
 # 两者都受这份额度封顶，避免"手里全是点名"时无上限。
 addressed_reply_rate_limit = 20
+# 被点名（@ / 引用她 / 正文叫她的名字）时的回复概率：
+#   floor + affinity_weight×好感 + familiarity_weight×熟悉度 − tension_weight×张力
+# 收口到 [0.05, 1.0]。这是"@ 她不是必回，要看好感度"那条口径的落点：好感高的人
+# 基本必回（1.0），中性关系拿到 floor，正在闹别扭（张力高）时被减到下限。
+#
+# floor 默认 0.8（原 0.35）：生产库里绝大多数成员的好感与熟悉度都贴在 0 附近，
+# 公式其余各项几乎不动，于是 floor **就是**他们的实际回复率。压到 0.35 时闸门
+# 退化成固定的三分之一骰子——熟人和刚认识的人在同一个概率上随机被静默，回不回
+# 看不出理由，用户看到的是"像故意不回"。抬高 floor 让中性关系默认待得住，再由
+# 好感（负的那半）与张力去决定谁被压下去。想恢复"轻易不回"就调低它，但别再
+# 低到让好感的区分度消失。
+addressed_reply_probability_floor = 0.8
+# 好感（-1..=1，负的那半是减权）对回复概率的权重，高于熟悉度：熟悉是"见过
+# 多少次"，好感是"她多喜欢这个人"。
+addressed_reply_affinity_weight = 0.5
+# 熟悉度（0..=1）对回复概率的权重。0.15 而不是 0.25：floor 抬到 0.8 之后到上限
+# 只剩 0.2，权重再高会让"只有熟悉度"的关系被顶到必回，而必回那一档该由好感挣。
+addressed_reply_familiarity_weight = 0.15
+# 关系张力（0..=1）的减权。张力高 = 眼下正僵，"不想理"最该在这里起作用，
+# 所以它减得比另两维加得更狠：张力拉满时无论好感多高都会落到下限附近。
+addressed_reply_tension_weight = 1.0
 
 [memory]
 # 数据库连接池：全进程共用。默认 5 条 / 等 30 秒，与一直以来的行为一致。
