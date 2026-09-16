@@ -51,6 +51,11 @@ const CAPTURE_STALL_LIMIT: u32 = 30;
 
 /// 挂断后等待回复链收尾的时间。
 const RESPONDER_DRAIN: Duration = Duration::from_secs(15);
+/// 道别最多播多久。
+///
+/// 对方已经明确要求挂电话，道别只是礼貌；合成或播放卡住时**不能让它拖住收尾**，
+/// 否则这通电话永远不会被我们挂断（对方只能自己挂）。
+const FAREWELL_SPEAK_TIMEOUT: Duration = Duration::from_secs(8);
 /// 取用的过往私聊记忆条数。
 const CONTEXT_MEMORIES: usize = 12;
 /// 每条过往记忆注入提示的最大字数。
@@ -366,9 +371,10 @@ pub(super) async fn run(
     let speech = Arc::new(SpeechClient::new(config)?);
     let transcript: Arc<Mutex<Vec<Turn>>> = Arc::new(Mutex::new(Vec::new()));
     let (job_tx, job_rx) = mpsc::channel::<Job>(JOB_QUEUE);
-    // 登记"这一通正在跟谁通话"，让他在聊天窗口打的字能进电话（退出时自动摘掉）。
+    // 登记"这一通正在跟谁通话"，让他在聊天窗口打的字能进电话。收尾时要**显式摘掉**
+    // （见下面关通道之前那一处）：它能自动摘，但那时已经太晚。
     // 自检那条路用的是负数标记，不是真人，不登记。
-    let _active_call = caller.filter(|peer| *peer > 0).map(|peer| {
+    let mut active_call = caller.filter(|peer| *peer > 0).map(|peer| {
         with_active_call(|slot| *slot = Some((peer, job_tx.clone())));
         ActiveCallGuard { peer }
     });
@@ -573,6 +579,11 @@ pub(super) async fn run(
         }
     }
 
+    // **摘掉通话登记必须早于关通道**：登记里存着一份 `job_tx` 克隆，不摘掉的话任务
+    // 通道永远不关闭，回复链会一直阻塞在 `recv()` 上，收尾白等满 `RESPONDER_DRAIN`。
+    // 2026-09-16 实测代价：用户让她挂电话，她道别之后 19 秒才真的挂断（用户等到自己
+    // 动手挂了）。改这一处之前，收尾是"道别 → 关通道 → 回复链立刻退出"。
+    drop(active_call.take());
     capture.shutdown().await;
     drop(job_tx);
     if kovi::tokio::time::timeout(RESPONDER_DRAIN, responder)
@@ -1047,8 +1058,16 @@ async fn handle_peer_turn(
         );
         let farewell = config.farewell().trim().to_owned();
         if !farewell.is_empty() {
-            match speak(speech, config, &farewell, interrupts).await {
-                Ok(SpeakOutcome::Completed) => push_turn(
+            // 道别是说给**还连着的这通电话**听的，但它绝不能拖住挂断：对方已经明确
+            // 要求挂了，合成/播放卡住也必须走到 `request_end`——否则这通电话根本不会
+            // 结束，只能等对方自己挂（2026-09-16 用户等不到她挂，自己挂了）。
+            match kovi::tokio::time::timeout(
+                FAREWELL_SPEAK_TIMEOUT,
+                speak(speech, config, &farewell, interrupts),
+            )
+            .await
+            {
+                Ok(Ok(SpeakOutcome::Completed)) => push_turn(
                     transcript,
                     Turn {
                         from_peer: false,
@@ -1056,8 +1075,12 @@ async fn handle_peer_turn(
                         tools: Vec::new(),
                     },
                 ),
-                Ok(SpeakOutcome::Interrupted) => {}
-                Err(error) => eprintln!("[ERROR] QQ 通话道别播报失败: {error}"),
+                Ok(Ok(SpeakOutcome::Interrupted)) => {}
+                Ok(Err(error)) => eprintln!("[ERROR] QQ 通话道别播报失败: {error}"),
+                Err(_) => eprintln!(
+                    "[WARN] QQ 通话道别播报超过 {} 秒，直接收尾挂断",
+                    FAREWELL_SPEAK_TIMEOUT.as_secs()
+                ),
             }
         }
         request_end(end_signal, EndTrigger::PeerRequested);
@@ -2565,8 +2588,29 @@ mod tests {
             // 队列满（容量 1，上面那条还没被取走）：退回文字路。
             assert!(deliver_typed_line(1001, "第一句"));
             assert!(!deliver_typed_line(1001, "第二句"), "队列满时退回文字路");
-            // 会话收尾（guard 落地）之后不再接管。
+            // 把那条取走，好让下面的"通道关闭"判据干净。
+            let _ = rx.recv().await;
+
+            // 机制（回归）：登记里存着一份 `job_tx` 克隆。**只要它还在，任务通道就
+            // 不会关闭**——而回复链正是靠"通道关闭"退出收尾的，于是收尾会一直等到
+            // `RESPONDER_DRAIN` 超时才去挂电话（2026-09-16 实测：用户让她挂电话，
+            // 她道别之后 19 秒才真的挂断，用户等不及自己挂了）。
+            // 所以会话收尾必须**先摘登记，再关通道**。
+            drop(tx);
+            assert!(
+                kovi::tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                    .await
+                    .is_err(),
+                "登记活着时通道不会关闭"
+            );
             drop(guard);
+            // 用有界等待：登记没被摘掉时这句应该**失败**，而不是把测试挂死。
+            assert!(
+                kovi::tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                    .await
+                    .is_ok_and(|received| received.is_none()),
+                "摘掉登记之后通道才真的关闭（回复链据此收尾）"
+            );
             assert!(!deliver_typed_line(1001, "通话结束后"));
         });
     }
