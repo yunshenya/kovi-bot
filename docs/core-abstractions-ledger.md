@@ -2184,10 +2184,28 @@ Core 的领域规则要成立，得靠某个宿主恰好按约定调用。而这
 - 按 AGENTS.md 的 CI 正本跑完七步（fmt、`clippy --all-features -D warnings`、依赖边界、门禁名 47 条、
   `--workspace --all-targets --locked`、SSRF、黑盒集成）。
 
-### 19.5 剩下什么
+### 19.5 又收了一处：模型参数的收口（用户选定）
 
-1. **别的"Core 规则散在宿主"的地方**这一轮只修了长期要求这一条线；要不要做一次系统审计
-   （把同类的地方列全），我没有顺手扩大范围——用户当时选的是"一次做齐**这一件**"。
+上一节剩下的第 1 条说"只修了长期要求这条线"。用户接着问"这个兼容其他 host 还是只兼容 qq"，
+核对下来 **Core 侧完全中立**（签名只吃 `PersonId`/`&str`；注入按 Core 事件的发言人取；Core 里
+没有平台词——唯一的味道是我给测试辅助函数起名 `kovi_block_on`，已改成 `#[tokio::test]`，
+commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（`fact/preference/event/profile`）、
+默认重要度、夹取、subject 边界与文案。那是**纯 wire 逻辑 + Core 的语义知识**，第二个宿主必须原样
+抄一遍——抄的时候漏掉 `profile` 不会报错，只会安静地少一类（与"群里作用域"同一类失败形态）。
+
+于是把它也收回 Core：`MemoryRequest::from_arguments(&Map) -> Result<MemoryRequest, MemoryRequestError>`
+（常量 `MAX_MEMORY_REQUEST_CONTENT_CHARS` / `DEFAULT_MEMORY_REQUEST_IMPORTANCE`，
+错误文案与原来逐字一致，所以模型看到的回执不变）。宿主现在只剩两件**平台的事**：
+工具 schema/措辞、把"谁说的"翻译成 `PersonId`。
+
+变异：白名单去掉 `profile`、不夹取 importance、subject 不截断——3 处全部让对应测试转红。
+解析测试随之上移到 Core（宿主侧那四条删除）。
+
+### 19.6 剩下什么
+
+1. **别的"Core 规则散在宿主"的地方**这一轮只修了长期要求 + 模型参数收口这两处；要不要做一次
+   系统审计（把同类的地方列全），我没有顺手扩大范围——用户选的是"一次做齐这一件"。
+   另外：工具**描述文案**仍归宿主（用户没选"连文案片段也收"），这是刻意的边界。
 2. 群里**别人**的长期要求仍不进上下文（作用域按发言人取，隐私口径不变）。要"她主动称呼群里第三个人"
    是另一件事。
 3. 历史行里 `subject` 为 NULL 的（迁移前的档案）不会被校验，读取时按"没有 subject"处理。
