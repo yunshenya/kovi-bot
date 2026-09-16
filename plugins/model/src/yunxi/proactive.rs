@@ -45,8 +45,11 @@ pub(crate) fn tuning_from(scoring: &MotiveScoringConfig) -> ProactiveTuning {
 /// 生产实测）。
 ///
 /// 0.8/0.2 的判据是**结构性的，不是调出来的**：门限默认 75，而人设单独最高只给
-/// 20 分，所以它永远不可能自己把这一支打开；反过来情境只要 ≥ 69 就能靠自己过线。
-/// `personality_alone_never_opens_the_curiosity_gate` 把这条钉住。
+/// 20 分，所以它永远不可能自己打开这一支（`personality_alone_never_opens_the_curiosity_gate`
+/// 把这条钉住）。反过来，**只靠情境**要过线需要 ≈94；而 `affect.curiosity` 的可达上限
+/// 约 87（目标值 = 0.5 + 0.24 问句 + 0.08 明确请求 + 0.05 附件，再按 0.08 的速率逼近），
+/// 所以现实里能开门的是"情境接近上限 + 常人设"（87 + 6 → 82）。这一支本来就该难得开
+/// 一次，真要更常开，应该调门限而不是把情境权重调低。
 #[must_use]
 fn blend_curiosity(situational: u8, personality_level: u8) -> u8 {
     let situational = u16::from(situational.min(100));
@@ -354,8 +357,12 @@ mod tests {
                 "人设单独给到 {blended}（level={level}），不该够到门限 {threshold}"
             );
         }
-        // 情境自己就能过线，不必依赖人设——这正是"以情境为主"的意思。
-        assert!(super::blend_curiosity(100, 0) >= threshold);
+        // 只靠情境要过线需要 ≈94（0.8×94 = 75.2），而 affect 的可达上限约 87——
+        // 所以现实里能开门的是"情境接近上限 + 常人设"（87 + 6 → 82）。
+        assert!(super::blend_curiosity(94, 0) >= threshold);
+        assert!(super::blend_curiosity(87, 6) >= threshold);
+        // 情境一般水平（70）配常人设也**开不了**：这一支难得开一次是有意的。
+        assert!(super::blend_curiosity(70, 6) < threshold);
     }
 
     /// 加权而不是相加：两边都拉满也只到 100，同一份好奇不会被数两遍。

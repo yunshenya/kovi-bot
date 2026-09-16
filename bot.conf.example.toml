@@ -51,6 +51,10 @@ main_admin_decision_interval_secs = 10800
 main_admin_cooldown_secs = 21600
 daily_limit = 4
 main_admin_daily_limit = 2
+# "因好奇主动开口"的独立子配额：占当日主动总量的百分比（0 = 关掉这一支）。
+# 好奇在动机选择上是最后一位，不会挤掉 check_in / follow_up；它挤占的是当日总预算
+# ——多发一条好奇，后面就少一条额度给真正要紧的关怀与跟进。默认 50 = 最多用掉一半。
+curiosity_share_percent = 50
 target_cooldown_secs = 21600
 # 私聊：对方最近主动互动过就先不追加主动消息。
 recent_interaction_cooldown_secs = 7200
@@ -80,6 +84,29 @@ autonomous_conversation_group_max_turns = 1
 # 这是防止"一直想说话"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。
 autonomous_conversation_max_turns = 2
 # 私聊连续回合由宿主根据对话状态处理；模型只生成当前回合的自然正文。
+
+# 主动打分的判据表：每个动机的"门限"与"权重"。
+#
+# 门限 = 信号到多少才算这条理由成立；权重 = 成立后怎么折成信号分（越小越重）。
+# 例：跟进 = follow_up_base + prospective.salience / follow_up_divisor。
+#
+# 调它之前先看数据：`scripts/proactive-observation.sh` 会按动机列出"开口次数 / 占比 /
+# 被冷却、日上限、好奇子配额拦下的次数"（观测不影响行为，可以放心开着跑几天）。
+[proactive.motive_scoring]
+follow_up_salience = 80
+follow_up_base = 35
+follow_up_divisor = 10
+check_in_salience = 60
+check_in_divisor = 3
+react_salience = 75
+react_divisor = 4
+share_salience = 50
+share_divisor = 4
+# 好奇这一支的门限。注意参与比较的 `curiosity` **不是**人设值本身，而是"情境好奇为主、
+# 人设只做两成调制"的加权结果（情境 = 该人此刻的 affect 好奇，或他名下未解问题/好奇的
+# 强度）。所以调低它不等于"让她因为情绪好奇就开口"。
+curiosity_salience = 75
+curiosity_divisor = 10
 
 [traffic]
 enabled = true
