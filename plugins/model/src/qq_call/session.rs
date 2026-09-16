@@ -751,6 +751,8 @@ async fn respond(
                 }
                 println!("[INFO] QQ 通话收到对端打字: {text}");
                 idle_since_peer = 0;
+                // 打字也是"他说的话"：连讲要求（"你别停，继续说"）同样算数。
+                monologue = wants_monologue(&text);
                 handle_peer_turn(
                     &config,
                     &context,
