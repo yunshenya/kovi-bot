@@ -2359,3 +2359,17 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
   新增变体静默降级。
 - **A4**：世界模型 ~15 个 Core 枚举由宿主手写编解码（`toolresult` 与 Core 的 `tool_result` 不一致），
   改用 serde 会**改变已落盘的字符串**，需要数据迁移。
+
+### 22.4 发布记录（2026-09-17）
+
+- 发布通道：`./scripts/deploy-local.sh`（本地交叉编译 → 服务端原子切换 → readiness 校验），
+  revision `78afc31a5cfa6cfc509077255e32d7d101b97649`（= 当时 HEAD，工作区干净），
+  上一版 `7b0d84e6`。发布后 `kovi-bot.service` active、readiness 文件已写、无回滚。
+- **A12 的配置清理是同批做的**：新 release 的 `bot.conf.toml` 从上一版继承，因此里面仍留着
+  `profile_ttl_days`/`summary_ttl_days`。已在服务端备份到
+  `/var/backups/kovi-bot-toml-20260917-035612` 后删掉这两行，再 `POST /api/config/reload`
+  （返回合并后的生效配置里已无这两个键），随后重启服务：启动日志里"配置键 … 不被识别"的
+  两条 WARN 不再出现，启动至今无 WARN/ERROR。
+- 生产库核对（只读）：`yunxi_memories` 的既有约束与 Core 的白名单/边界逐条一致
+  （六种 kind、三种 scope_kind、正文 1..8192、重要度 0..100、subject 1..64 且仍为 `NOT VALID`）；
+  `yunxi_memories` 285 行、`yunxi_relations` 133 行、`yunxi_expectations` 0 行（部署前置判据仍然成立）。
