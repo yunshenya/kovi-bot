@@ -6,6 +6,7 @@
 //! messages; Host handlers remain responsible for specialized capabilities.
 
 use super::qq;
+use crate::config::GroupInterjectionConfig;
 use crate::model::{
     IncomingAdmission, ReplyScope, is_recent_bot_message, restore_message_collisions,
     take_message_collisions,
@@ -16,6 +17,7 @@ use kovi::RuntimeBot;
 use kovi::bot::message::Message;
 use kovi::event::{GroupMsgEvent, PrivateMsgEvent};
 use kovi::tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot};
+use rand::RngExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -317,7 +319,7 @@ fn decision_allowance_available(
     gate.decision_attempts.len() < policy.decision_rate_limit
 }
 
-/// 群成员关系温度的有界缓存：熟悉度与好感。
+/// 群成员关系温度的有界缓存：熟悉度、好感与张力。
 ///
 /// 同步的 `classify_group` 无法安全查库，因此由 ingress worker 在解析
 /// 身份后按 TTL 异步刷新；读不到时按"不认识"处理（fail-soft）。
@@ -327,11 +329,15 @@ struct FamiliarityCache {
     order: VecDeque<i64>,
 }
 
-/// 一次关系读取里路由决策真正需要的两个数。
+/// 一次关系读取里路由决策真正需要的三个数。
+///
+/// 张力也在缓存里：被点名时的回复概率要用它减权——正在闹别扭时"不想理"
+/// 最该起作用，而张力是唯一能表达这件事的维度。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RelationWarmth {
     familiarity: f32,
     affinity: f32,
+    tension: f32,
 }
 
 impl FamiliarityCache {
@@ -372,6 +378,40 @@ impl FamiliarityCache {
             f64::from(warmth.familiarity) >= familiarity_threshold
                 || f64::from(warmth.affinity) >= affinity_threshold
         })
+    }
+
+    /// 被点名（@ / 引用她 / 正文叫她名字）时**这一轮要不要回**。
+    ///
+    /// 为什么要有它：此前被点名是**无摩擦强制**的——`addressed_to_agent` 一置真
+    /// 就绕开全部关系数值，于是好感度对"回不回"毫无影响，只在语气上起作用。
+    /// 用户 2026-09-16 要求"@ 她、叫她名字也不是必回，要看好感度，不然好感度
+    /// 没有意义"。
+    ///
+    /// 概率而不是阈值：好感高的人仍然基本必回（概率收到 1.0），完全陌生的人
+    /// 约 `floor`，正在闹别扭时落回下限——"不想理"是程度，不是开关。
+    /// 读不到关系（缓存未命中/刷新失败）按"不认识"算，fail-soft 到 `floor`。
+    fn admits_addressed_reply(&self, user_id: i64, config: &GroupInterjectionConfig) -> bool {
+        // **没有这个人的测量结果时放行**，不按"陌生人"处理。
+        //
+        // 这两件事必须分开：缓存里有条目（哪怕三维全零）说明真的查过关系，"零"
+        // 是有信息量的答案；没有条目只说明还没轮到刷新。把"没查到"当成"关系差"
+        // 会让闸门在关系库不可用/刚上线时把所有被点名的人都静音——那是故障，
+        // 不是她不想理人。撤回只能来自**测量到的**低好感或高张力。
+        let Some(warmth) = self.warmth(user_id) else {
+            return true;
+        };
+        let chance = config.addressed_reply_chance(Some(&yunxi_core::RelationState {
+            person_id: yunxi_core::PersonId::new(),
+            familiarity: warmth.familiarity,
+            affinity: warmth.affinity,
+            trust: 0.0,
+            comfort: 0.0,
+            tension: warmth.tension,
+        }));
+        // 用整数比率而不是浮点比较：仓库里未点名抽样走的就是 `random_ratio`，
+        // 同一种写法在两处行为一致，也不引入浮点边界问题。
+        let per_million = (chance.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+        per_million > 0 && rand::rng().random_ratio(per_million, 1_000_000)
     }
 }
 
@@ -4040,6 +4080,7 @@ async fn resolve_and_submit_inner(
                 RelationWarmth {
                     familiarity: state.familiarity,
                     affinity: state.affinity,
+                    tension: state.tension,
                 },
             );
         }
@@ -4097,12 +4138,31 @@ async fn resolve_and_submit_inner(
         });
     let recent_agent_reply =
         resolve_recent_agent_reply(message, conversation_id, reply_reference, message_store).await;
+    // 被点名时的概率闸门（用户 2026-09-16 口径："@ 她、叫她名字也不是必回，
+    // 要看好感度，不然好感度没有意义"）。
+    //
+    // 位置选在这里的原因：`addressed_to_agent` 与 `recent_agent_reply` 是
+    // **下游一切"必须回"判定的唯一输入**（`visible_reply_allowed`、事件优先级、
+    // Core 的 `reply_expected_for_incoming`、Host 的 `primary_reply_expected`）。
+    // 在它们进入事件之前把这一次的骰子结果落下来，两条链路就自动一致，不需要
+    // 各自再判一次，也不会出现"Core 说必回、Host 说可沉默"的分叉。
+    //
+    // 豁免：`#` 开头的控制面命令（本来就是给宿主的功能入口，被关系拦掉会让她
+    // 连功能都不可用）与管理员（他的指令不该被"她今天不想理人"吃掉）。
+    let (effective_addressed, recent_agent_reply) = apply_addressed_reply_gate(
+        message,
+        recent_agent_reply,
+        familiarity_refresh
+            .as_ref()
+            .map(|refresh| refresh.cache.as_ref()),
+        crate::config::get().group_interjection(),
+    );
     // 消息通过 at/reply 段指向其他成员（而非芸汐）时只观察不插话。Host 链路
     // 早有一条同名日志，Core 链路此前是静默跳过；离线采集（tools/turngate）
     // 只能看到 kovi 渲染的 `[at]`/`[reply]`、看不到目标是谁，于是把"@别人"
     // 记成"在叫她"。补上这条，两条链路的判定在日志里才一致可查。
     if let ConversationAddress::Group { group_id } = message.address
-        && !message.addressed_to_agent
+        && !effective_addressed
         && !recent_agent_reply
         && message.directed_at_other_members
     {
@@ -4111,10 +4171,11 @@ async fn resolve_and_submit_inner(
             group_id, message.sender_user_id, message.addressing_evidence
         );
     }
-    let visible_reply_allowed = effective_visible_reply_allowed(message, recent_agent_reply);
+    let visible_reply_allowed =
+        effective_visible_reply_allowed(message, effective_addressed, recent_agent_reply);
 
     let priority = if message.address.kind() == ConversationKind::Direct
-        || message.addressed_to_agent
+        || effective_addressed
         || message.continuation_to_agent
         || recent_agent_reply
         || message.stop_requested
@@ -4126,7 +4187,7 @@ async fn resolve_and_submit_inner(
         EventPriority::Normal
     };
     let requested_message_count = (message.address.kind() == ConversationKind::Direct
-        || message.addressed_to_agent
+        || effective_addressed
         || message.continuation_to_agent
         || recent_agent_reply
         || message.explicit_request)
@@ -4144,7 +4205,7 @@ async fn resolve_and_submit_inner(
             reply_to: reply_reference.map(|reference| reference.message_id),
             timestamp: message.timestamp,
             conversation_kind: message.address.kind(),
-            addressed_to_agent: message.addressed_to_agent,
+            addressed_to_agent: effective_addressed,
             replies_to_agent: recent_agent_reply,
             continuation_to_agent: message.continuation_to_agent,
             stop_requested: message.stop_requested,
@@ -4502,10 +4563,70 @@ async fn resolve_recent_agent_reply(
 /// targets Yunxi (or deliberately fails open on a mapping outage). This keeps
 /// replies to other members from bypassing the ambient-attention sampler just
 /// because they carried a syntactically valid OneBot `reply` segment.
-fn effective_visible_reply_allowed(message: &InboundMessage, recent_agent_reply: bool) -> bool {
+/// 被点名时的概率闸门：返回"闸门之后"的点名结论。
+///
+/// 用户 2026-09-16 口径："@ 她、叫她名字也不是必回，要看好感度，不然好感度
+/// 没有意义"。此前被点名是无摩擦强制的——`addressed_to_agent` 一置真就绕开全部
+/// 关系数值。
+///
+/// 位置选在这里的原因：`addressed_to_agent` 与 `recent_agent_reply` 是**下游一切
+/// "必须回"判定的唯一输入**（`visible_reply_allowed`、事件优先级、Core 的
+/// `reply_expected_for_incoming`、Host 的 `primary_reply_expected`）。在它们进入
+/// 事件之前把这一次的骰子落下来，两条链路自动一致，不会出现"Core 说必回、
+/// Host 说可沉默"的分叉。
+///
+/// 豁免两类，**它们不参与抽签**：
+/// - `#` 开头的控制面命令：那是给宿主的功能入口，被关系拦掉会让她连功能都不可用；
+/// - 管理员：他的指令不该被"她今天不想理人"吃掉。
+///
+/// 被拦下的消息**不会被丢弃**：它按未点名处理继续进入观察与记忆，只是这一轮
+/// 不再强制她开口——她仍可能被旁听/接续通道自然捡起来，那才是"不想理但不是
+/// 掉线"该有的样子。
+fn apply_addressed_reply_gate(
+    message: &InboundMessage,
+    recent_agent_reply: bool,
+    cache: Option<&StdMutex<FamiliarityCache>>,
+    config: &GroupInterjectionConfig,
+) -> (bool, bool) {
+    let addressed = message.addressed_to_agent;
+    if !matches!(message.address, ConversationAddress::Group { .. })
+        || !(addressed || recent_agent_reply)
+        || is_host_command_text(&message.text)
+        || message.sender_is_admin
+    {
+        return (addressed, recent_agent_reply);
+    }
+    // 没有缓存时**放行**：闸门是"按关系调概率"的增强，不是新的硬门槛。
+    // 读不到关系数据不该让所有人都忽然收不到回复（fail-soft）。
+    let Some(cache) = cache else {
+        return (addressed, recent_agent_reply);
+    };
+    let admitted = cache.lock().map_or(true, |cache| {
+        cache.admits_addressed_reply(message.sender_user_id, config)
+    });
+    if admitted {
+        return (addressed, recent_agent_reply);
+    }
+    if let ConversationAddress::Group { group_id } = message.address {
+        println!(
+            "[INFO] 群聊被点名但按关系概率保持静默 (群组: {}, 用户: {}, 证据: {})",
+            group_id, message.sender_user_id, message.addressing_evidence
+        );
+    }
+    (false, false)
+}
+
+/// 这一条归 Core 的可见回合吗。`effective_addressed` 是**概率闸门之后**的点名结论：
+/// 被关系概率拦下的消息按未点名处理，因此不再自动获得可见回复权（但仍可能被
+/// 旁听/接续通道捡起）。
+fn effective_visible_reply_allowed(
+    message: &InboundMessage,
+    effective_addressed: bool,
+    recent_agent_reply: bool,
+) -> bool {
     message.visible_reply_allowed
         && (message.address.kind() == ConversationKind::Direct
-            || message.addressed_to_agent
+            || effective_addressed
             || message.continuation_to_agent
             || recent_agent_reply
             || message.stop_requested
@@ -5116,7 +5237,7 @@ mod tests {
         assert_eq!(message.external_message_id, Some(893_183_052));
         assert!(message.text.contains("时差"));
         // 没有它，这条消息连可见回复的资格都没有（见 effective_visible_reply_allowed）。
-        assert!(effective_visible_reply_allowed(&message, false));
+        assert!(effective_visible_reply_allowed(&message, false, false));
 
         // 空正文又没图：不成轮，直接丢弃。
         assert!(
@@ -5158,19 +5279,145 @@ mod tests {
         }
     }
 
+    /// 造一份"把说话人当陌生人"的关系缓存（三维全零，用于闸门用例）。
+    fn stranger_cache() -> std::sync::Mutex<super::FamiliarityCache> {
+        let mut cache = super::FamiliarityCache::default();
+        cache.record(
+            // 与 `inbound()` 里的说话人一致。
+            456,
+            super::RelationWarmth {
+                familiarity: 0.0,
+                affinity: 0.0,
+                tension: 0.0,
+            },
+        );
+        std::sync::Mutex::new(cache)
+    }
+
+    /// 陌生人被 @ 时**不再必然有回复**——这正是"好感度要有意义"的核心断言。
+    ///
+    /// 陌生人（三维全零）的概率是默认下限（约 0.35），所以跑 200 次里必须出现
+    /// 被拦下的轮次。"从来没被拦过"就等于闸门没生效。
+    #[test]
+    fn addressed_reply_gate_actually_silences_a_stranger_sometimes() {
+        let config = super::GroupInterjectionConfig::default();
+        let cache = stranger_cache();
+        let message = inbound(ConversationAddress::Group { group_id: 123 }, true);
+        let silenced = (0..200)
+            .filter(|_| {
+                super::apply_addressed_reply_gate(&message, false, Some(&cache), &config)
+                    == (false, false)
+            })
+            .count();
+        assert!(
+            silenced > 0,
+            "陌生人被 @ 必须有机会不回（实测 200 次一次都没拦下，闸门没生效）"
+        );
+        assert!(
+            silenced < 200,
+            "但也必须还有机会回：全拦等于她掉线（实测 200 次全被拦）"
+        );
+    }
+
+    /// 闸门必须**永远放行**命令与管理员，且只管群聊。
+    ///
+    /// 这几条是"好感度不该让系统不可用"的护栏：`#` 命令是给宿主的功能入口，
+    /// 管理员是能改她配置的人。用同一个"陌生人"缓存跑 200 次——那三类的放行
+    /// 必须来自豁免分支，一次都不该被拦。
+    #[test]
+    fn addressed_reply_gate_exempts_commands_admins_and_non_group() {
+        let config = super::GroupInterjectionConfig::default();
+        let cache = stranger_cache();
+        let group = ConversationAddress::Group { group_id: 123 };
+
+        let command = InboundMessage {
+            text: "#禁言".to_owned(),
+            ..inbound(group, true)
+        };
+        let admin = InboundMessage {
+            sender_is_admin: true,
+            ..inbound(group, true)
+        };
+        let direct = inbound(
+            ConversationAddress::Direct {
+                self_id: 1,
+                peer_user_id: 2,
+            },
+            true,
+        );
+        let not_addressed = inbound(group, false);
+
+        for _ in 0..200 {
+            assert_eq!(
+                super::apply_addressed_reply_gate(&command, false, Some(&cache), &config),
+                (true, false),
+                "# 命令必须豁免：被关系拦掉会让她连功能都不可用"
+            );
+            assert_eq!(
+                super::apply_addressed_reply_gate(&admin, false, Some(&cache), &config),
+                (true, false),
+                "管理员必须豁免"
+            );
+            assert_eq!(
+                super::apply_addressed_reply_gate(&direct, false, Some(&cache), &config),
+                (true, false),
+                "私聊不走这条闸门"
+            );
+            assert_eq!(
+                super::apply_addressed_reply_gate(&not_addressed, false, Some(&cache), &config),
+                (false, false),
+                "没被点名、也不是引用她的消息：闸门不该碰它"
+            );
+        }
+    }
+
+    /// 没有缓存手柄时放行（fail-soft）：闸门是"按关系调概率"的增强，不是新的
+    /// 硬门槛——读不到关系数据不该让所有人忽然收不到回复。
+    #[test]
+    fn addressed_reply_gate_fails_soft_without_relation_data() {
+        let config = super::GroupInterjectionConfig::default();
+        for _ in 0..200 {
+            assert_eq!(
+                super::apply_addressed_reply_gate(
+                    &inbound(ConversationAddress::Group { group_id: 1 }, true),
+                    false,
+                    None,
+                    &config,
+                ),
+                (true, false),
+                "没有缓存手柄时放行"
+            );
+        }
+        // 空缓存（这个人还没刷新到）同样放行：**没测量过**不等于关系差，
+        // 把它当成陌生人会把"关系库不可用"变成"她把所有人都静音"。
+        let empty = std::sync::Mutex::new(super::FamiliarityCache::default());
+        for _ in 0..200 {
+            assert_eq!(
+                super::apply_addressed_reply_gate(
+                    &inbound(ConversationAddress::Group { group_id: 1 }, true),
+                    false,
+                    Some(&empty),
+                    &config,
+                ),
+                (true, false),
+                "没有测量结果时必须放行，不能因为查不到就把人静音"
+            );
+        }
+    }
+
     #[test]
     fn quote_candidate_requires_an_agent_mapping_before_visible_reply() {
         let mut message = inbound(ConversationAddress::Group { group_id: 123 }, false);
         message.reply_to_external_message_id = Some(456);
 
-        assert!(!effective_visible_reply_allowed(&message, false));
-        assert!(effective_visible_reply_allowed(&message, true));
+        assert!(!effective_visible_reply_allowed(&message, false, false));
+        assert!(effective_visible_reply_allowed(&message, false, true));
 
         message.planner_attention_requested = true;
-        assert!(effective_visible_reply_allowed(&message, false));
+        assert!(effective_visible_reply_allowed(&message, false, false));
 
         message.visible_reply_allowed = false;
-        assert!(!effective_visible_reply_allowed(&message, true));
+        assert!(!effective_visible_reply_allowed(&message, false, true));
     }
 
     #[test]
@@ -5625,6 +5872,7 @@ mod tests {
             super::RelationWarmth {
                 familiarity: 0.97,
                 affinity: 0.1,
+                tension: 0.0,
             },
         );
         assert!(!cache.should_refresh(1));
@@ -5633,6 +5881,7 @@ mod tests {
             Some(super::RelationWarmth {
                 familiarity: 0.97,
                 affinity: 0.1,
+                tension: 0.0,
             })
         );
         assert_eq!(cache.warmth(2), None);
@@ -5642,6 +5891,7 @@ mod tests {
                 super::RelationWarmth {
                     familiarity: 0.5,
                     affinity: 0.0,
+                    tension: 0.0,
                 },
             );
         }
@@ -5663,6 +5913,7 @@ mod tests {
             super::RelationWarmth {
                 familiarity: 0.2,
                 affinity: 0.8,
+                tension: 0.0,
             },
         );
         assert!(cache.admits_sampling(7, 0.5, 0.5));
@@ -5672,6 +5923,7 @@ mod tests {
             super::RelationWarmth {
                 familiarity: 0.2,
                 affinity: 0.1,
+                tension: 0.0,
             },
         );
         assert!(!cache.admits_sampling(8, 0.5, 0.5));
@@ -5682,6 +5934,7 @@ mod tests {
             super::RelationWarmth {
                 familiarity: 0.9,
                 affinity: -0.6,
+                tension: 0.0,
             },
         );
         assert!(cache.admits_sampling(9, 0.5, 0.5));

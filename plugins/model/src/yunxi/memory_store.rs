@@ -1323,7 +1323,7 @@ mod tests {
                             MemoryScope::Conversation(_) => "conversation",
                             MemoryScope::Global => "global",
                         })
-                        .bind(scope.0.clone())
+                        .bind(scope.0)
                         .fetch_all(&pool)
                         .await
                         .expect("lexical scan");

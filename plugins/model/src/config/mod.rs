@@ -6,7 +6,7 @@
 //! - 线程安全的配置访问
 //! - 配置验证和错误处理
 
-use crate::config::group_interjection::GroupInterjectionConfig;
+pub(crate) use crate::config::group_interjection::GroupInterjectionConfig;
 use crate::config::memory::MemoryConfig;
 use crate::config::message_batch::MessageBatchConfig;
 use crate::config::mood::MoodConfig;
@@ -397,9 +397,10 @@ impl ModelConfig {
         {
             let build_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bot.conf.toml");
             if build_path.exists() {
-                return build_path;
+                build_path
+            } else {
+                PathBuf::from("bot.conf.toml")
             }
-            return PathBuf::from("bot.conf.toml");
         }
         #[cfg(not(test))]
         PathBuf::from("bot.conf.toml")
