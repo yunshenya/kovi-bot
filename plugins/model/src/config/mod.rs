@@ -433,10 +433,6 @@ impl ModelConfig {
 /// 抽成不打印的纯函数是为了让它可测——"告警本身是否正确"与"告警有没有打出来"
 /// 是两件事，前者才是这条审计要保住的性质。
 fn unknown_config_keys(main_path: &Path, override_path: &Path) -> Vec<(PathBuf, String)> {
-    let known = known_config_key_paths();
-    if known.is_empty() {
-        return Vec::new();
-    }
     let mut unknown = Vec::new();
     for path in [main_path, override_path] {
         if !path.exists() {
@@ -454,44 +450,43 @@ fn unknown_config_keys(main_path: &Path, override_path: &Path) -> Vec<(PathBuf, 
     unknown
 }
 
-/// 原文里 `ModelConfig` 不认识的键路径（已排序）。
+/// 原文里 `ModelConfig` 认不下的键路径（已排序）。
+///
+/// **判据是往返**：把这个文件反序列化成 `ModelConfig`，再序列化回 TOML——写进去的键
+/// 如果回写时没了，就说明它没被认下（拼错、写错段落、或已废弃），这正是
+/// "该值会被忽略"那句话的准确含义。
+///
+/// 为什么不用"默认配置序列化出来的形状"当合法键集合（旧写法）：TOML 没有 null，
+/// `Option::None` 会被整条丢弃，于是 `identity.owner_person_id`、`proactive.main_admin`、
+/// `tools.cwd` 这三个**合法键永远不在集合里**——线上实测 `bot.conf.toml` 里的
+/// `main_admin`（2026-09-16）每次启动都被报"不被识别、该值会被忽略"，管理后台保存时
+/// 更会被当成未知键**拒收**。往返判定不依赖任何静态键表，也不受 `skip_serializing_if`
+/// 之类序列化细节影响。
 ///
 /// 与文件路径版分开，是因为管理后台拿到的是**编辑器里的文本**、还没有落盘：
 /// 它需要在写盘之前就能判断这次改动会不会引入一个会被静默忽略的键。
 pub fn unknown_keys_in_source(source: &str) -> Vec<String> {
-    let known = known_config_key_paths();
-    if known.is_empty() {
-        return Vec::new();
-    }
     // 语法错误由调用方的反序列化负责报，这里不重复。
     let Ok(document) = source.parse::<toml_edit::DocumentMut>() else {
         return Vec::new();
     };
+    // 类型/取值不合法也由调用方报，这里不重复判。
+    let Ok(config) = toml_edit::de::from_str::<ModelConfig>(source) else {
+        return Vec::new();
+    };
+    let Ok(round_trip) = toml_edit::ser::to_document(&config) else {
+        return Vec::new();
+    };
     let mut present = HashSet::new();
     collect_config_key_paths(document.as_table(), "", &mut present);
-    let mut keys = present.difference(known).cloned().collect::<Vec<_>>();
+    let mut accepted = HashSet::new();
+    collect_config_key_paths(round_trip.as_table(), "", &mut accepted);
+    let mut keys = present
+        .difference(&accepted)
+        .cloned()
+        .collect::<Vec<String>>();
     keys.sort();
     keys
-}
-
-/// `ModelConfig` 的合法键路径集合，惰性算一次。
-///
-/// schema 来自"默认配置序列化后的形状"——`ModelConfig` 全字段都有默认值，所以
-/// 不需要另一份手写的键表（手写的必然漂移，那正是这条检查要修的病）。
-fn known_config_key_paths() -> &'static HashSet<String> {
-    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
-        let schema = match toml_edit::ser::to_document(&ModelConfig::default()) {
-            Ok(document) => document,
-            Err(error) => {
-                eprintln!("[WARN] 无法生成配置键 schema，跳过未知键检查: {error}");
-                return HashSet::new();
-            }
-        };
-        let mut known = HashSet::new();
-        collect_config_key_paths(schema.as_table(), "", &mut known);
-        known
-    });
-    &KNOWN
 }
 
 #[cfg(test)]
@@ -538,6 +533,32 @@ autonomous_conversation_group_max_turns = 1
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 回归（2026-09-16 线上实测）：`Option` 型字段默认 `None`，而 TOML 没有 null、
+    /// 序列化会把它们整条丢掉——旧判据（"默认配置的形状"当合法键集合）于是把
+    /// `proactive.main_admin` 这种**合法键**报成"不被识别、该值会被忽略"，管理后台
+    /// 保存时更会当成未知键**拒收**。
+    ///
+    /// 判据改成"反序列化再序列化"的往返之后，这些键必须平静通过。
+    #[test]
+    fn option_typed_keys_are_not_reported_as_unknown() {
+        let source = "[proactive]\nmain_admin = 3052405886\n[identity]\nowner_person_id = \"f3d83f2c-7619-43f5-b462-e0b2f2848902\"\n";
+        let found = unknown_keys_in_source(source);
+        assert!(
+            found.is_empty(),
+            "Option 字段是合法键，不该被报成未知：{found:?}"
+        );
+    }
+
+    /// 上一条不许把门改松：同一个段落里**拼错**的键仍然要报出来。
+    #[test]
+    fn a_typo_next_to_an_option_key_is_still_reported() {
+        assert_eq!(
+            unknown_keys_in_source("[proactive]\nmain_admni = 1\n"),
+            vec!["proactive.main_admni".to_string()],
+            "拼错的键必须仍然被报出来"
+        );
     }
 
     /// 对**仓库里那份真实 bot.conf.toml** 跑一遍：它历史上就有错位键
