@@ -3281,6 +3281,19 @@ mod tests {
     /// 焦点"处理，宁可少接一次），那种写法在并发测试里本来就不确定。
     #[test]
     fn conversation_focus_tracks_who_and_how_many_without_capping() {
+        /// 走 awaited 锁读计数：**不能用** `group_conversation_focus_state_now`，
+        /// 那个读口 `try_lock` 失败即返回 0（见上面那条契约测试）——拿它断言精确正值
+        /// 会在并行测试下偶发失败。生产里"抢不到锁按没有焦点算"是对的，测试不能依赖它。
+        async fn focus_replies(group_id: i64, user_id: i64) -> u32 {
+            GROUP_INTERJECTION_STATE
+                .lock()
+                .await
+                .get(&group_id)
+                .and_then(|state| state.conversation_focus)
+                .filter(|focus| focus.user_id == user_id)
+                .map_or(0, |focus| focus.replies)
+        }
+
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -3295,12 +3308,12 @@ mod tests {
                 assert!(!group_conversation_focus_user_now(group_id, partner));
                 // 她回复被点名的消息：建立焦点，计数从 1 起。
                 note_group_conversation_focus(group_id, partner, false).await;
-                assert_eq!(group_conversation_focus_state_now(group_id, partner), 1);
+                assert_eq!(focus_replies(group_id, partner).await, 1);
 
                 // 接续回复：累加；句数再多也不影响"还算不算接续"。
                 note_group_conversation_focus(group_id, partner, true).await;
                 note_group_conversation_focus(group_id, partner, true).await;
-                assert_eq!(group_conversation_focus_state_now(group_id, partner), 3);
+                assert_eq!(focus_replies(group_id, partner).await, 3);
                 {
                     let states = GROUP_INTERJECTION_STATE.lock().await;
                     let state = states.get(&group_id).expect("focus state");
@@ -3309,7 +3322,7 @@ mod tests {
 
                 // 对方再 @ 一次：计数重置（新的一段对话）。
                 note_group_conversation_focus(group_id, partner, false).await;
-                assert_eq!(group_conversation_focus_state_now(group_id, partner), 1);
+                assert_eq!(focus_replies(group_id, partner).await, 1);
 
                 // TTL 到期：不再算接续。
                 {
@@ -3322,6 +3335,49 @@ mod tests {
                     });
                 }
                 assert!(!group_conversation_focus_user_now(group_id, partner));
+            });
+    }
+
+    /// 读口在**抢不到锁时返回 0**——这是生产的正确语义（"不算接续"是 fail-safe），
+    /// 但它同时意味着：**拿它断言正值就是竞态**。
+    ///
+    /// 这条测试是 2026-09-16 定位一次偶发失败时写的：`conversation_focus_tracks_...`
+    /// 用 `group_conversation_focus_state_now(...) == 1` 断言，而该方法用 `try_lock`，
+    /// 并行跑测试时只要另一个线程恰好持锁，读回来就是 0 —— 断言失败，且**单独跑永远
+    /// 不复现**。这里把那个机制变成确定性的：持锁期间读，必须读到 0。
+    #[test]
+    fn the_focus_read_port_treats_lock_contention_as_no_focus() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let group_id = 95_550_001;
+                note_group_conversation_focus(group_id, 42, false).await;
+                // 真值必须走 awaited 锁读：这里若用 `..._state_now`，那正是被本测试
+                // 证明为竞态的那个读口——第一版就是这么写的，于是它自己偶发失败。
+                let actual = GROUP_INTERJECTION_STATE
+                    .lock()
+                    .await
+                    .get(&group_id)
+                    .and_then(|state| state.conversation_focus)
+                    .map_or(0, |focus| focus.replies);
+                assert_eq!(actual, 1, "锁外读到的真值是 1");
+
+                // 另一个任务持锁；**用握手确认它真的拿到了锁再读**——靠 sleep 等它
+                // 是反向竞态（我第一版就是这么写的，于是这条测试自己偶发失败）。
+                let (acquired_tx, acquired_rx) = kovi::tokio::sync::oneshot::channel();
+                let holder = kovi::tokio::spawn(async move {
+                    let _guard = GROUP_INTERJECTION_STATE.lock().await;
+                    let _ = acquired_tx.send(());
+                    kovi::tokio::time::sleep(Duration::from_millis(50)).await;
+                });
+                acquired_rx.await.expect("持有者必须先拿到锁");
+                let observed = group_conversation_focus_state_now(group_id, 42);
+                holder.await.expect("holder");
+                GROUP_INTERJECTION_STATE.lock().await.remove(&group_id);
+                assert_eq!(
+                    observed, 0,
+                    "锁被占用时读口返回 0——真实值是 1。用它断言正值就是竞态。"
+                );
             });
     }
 
