@@ -8,10 +8,14 @@
 //! - 机器人人格状态维护
 //! - 自动记忆清理和优化
 
-mod embedding;
 mod fusion;
 
-pub(crate) use embedding::{EmbeddingClient, cosine, vector_from_bytes, vector_to_bytes};
+// 向量编解码与嵌入客户端已迁到 `crate::yunxi::embedding`（Core 的召回与回填要用它）。
+// 这里只做 re-export，legacy 的 backfill／语义融合在 `MemoryManager` 退役前仍走同一条实现，
+// 避免同一套协议出现两份。
+pub(crate) use crate::yunxi::embedding::{
+    EmbeddingClient, cosine, vector_from_bytes, vector_to_bytes,
+};
 pub(crate) use fusion::{FusionStrategy, fuse};
 
 use anyhow::Result;

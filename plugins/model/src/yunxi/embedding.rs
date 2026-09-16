@@ -29,6 +29,7 @@ static EMBED_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         })
 });
 
+#[derive(Clone)]
 pub(crate) struct EmbeddingClient {
     endpoint: String,
     model: String,

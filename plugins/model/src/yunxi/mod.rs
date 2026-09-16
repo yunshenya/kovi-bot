@@ -4,6 +4,7 @@ pub(crate) mod bridge;
 pub(crate) mod core_model;
 pub(crate) mod delivery;
 mod delivery_ledger;
+pub(crate) mod embedding;
 pub(crate) mod events;
 mod executive_store;
 pub(crate) mod gag_store;

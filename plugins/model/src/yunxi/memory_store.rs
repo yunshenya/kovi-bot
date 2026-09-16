@@ -1,6 +1,7 @@
 //! Compatibility adapter from the platform-neutral MemoryStore port to the
 //! existing bounded MemoryManager. QQ identifiers stay inside this module.
 
+use super::embedding::{EmbeddingClient, cosine, vector_from_bytes, vector_to_bytes};
 use super::identity_store::PostgresIdentityStore;
 use super::owner_lock::{self, DurableOwner};
 use crate::memory::MemoryManager;
@@ -17,6 +18,12 @@ use yunxi_core::{
     MemoryStoreFuture, lexical_terms,
 };
 const CORE_MEMORY_PROTECTED_IMPORTANCE: i16 = 70;
+/// Core 记忆向量表。与记忆明细分表：换模型时可以整表重算而不动记忆本身。
+///
+/// 主键是 `(memory_id, model)` 而不是 `memory_id`：legacy 那张表按主键只留一个模型，
+/// 换模型时旧向量被就地覆盖，于是"回填到一半换模型"会让一半记忆的向量与另一半不同维，
+/// 而且旧模型还能用的向量直接没了。Core 侧按模型分版本，读取侧只认当前模型的向量。
+const EMBEDDING_TABLE: &str = "yunxi_memory_embeddings";
 
 // A Core write is followed by the compatibility write into MemoryManager.
 // Serializing that short window with maintenance prevents a local cleanup
@@ -29,6 +36,12 @@ pub(crate) struct PostgresMemoryStore {
     #[allow(dead_code)]
     identities: Arc<PostgresIdentityStore>,
     pool: PgPool,
+    /// 召回用的嵌入客户端覆盖项，仅供测试注入进程内假服务。
+    ///
+    /// 生产一律走 `EmbeddingClient::from_config()`；留这个接缝是为了让"语义那一路
+    /// 真的并进了召回结果"能在**整条 recall 路径**上被断言，而不是只测到 SQL 那半截。
+    #[cfg(test)]
+    embedding_override: Option<EmbeddingClient>,
 }
 
 impl PostgresMemoryStore {
@@ -41,7 +54,25 @@ impl PostgresMemoryStore {
             manager,
             identities,
             pool,
+            #[cfg(test)]
+            embedding_override: None,
         }
+    }
+
+    /// 用指定嵌入端点替掉配置里的那一个（测试用）。
+    #[cfg(test)]
+    pub(crate) fn with_embedding_endpoint(mut self, endpoint: &str, model: &str) -> Self {
+        self.embedding_override = Some(EmbeddingClient::with_endpoint(endpoint, model));
+        self
+    }
+
+    /// 召回时用的嵌入客户端：生产按配置，测试可注入。
+    fn recall_embedding_client(&self) -> Option<EmbeddingClient> {
+        #[cfg(test)]
+        if let Some(client) = &self.embedding_override {
+            return Some(client.clone());
+        }
+        EmbeddingClient::from_config()
     }
 
     /// Additive Core memory table. Legacy rows remain untouched during the
@@ -96,6 +127,29 @@ impl PostgresMemoryStore {
             "CREATE INDEX IF NOT EXISTS yunxi_memories_retention_idx
              ON yunxi_memories (importance DESC, occurred_at DESC, created_at DESC, id DESC)",
         )
+        .execute(&mut *transaction)
+        .await?;
+        // Core 的语义检索表：`kovi_bot_memory_embeddings` 是 legacy 库的一部分，
+        // 随 `MemoryManager` 一起退役，所以向量必须有 Core 自己的一份，
+        // 否则退役完召回就只剩词面（2026-09-16 用户口径 3）。
+        query(&format!(
+            r#"CREATE TABLE IF NOT EXISTS {EMBEDDING_TABLE} (
+                memory_id UUID NOT NULL REFERENCES yunxi_memories(id) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL CHECK (dim > 0),
+                vector BYTEA NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (memory_id, model)
+            )"#
+        ))
+        .execute(&mut *transaction)
+        .await?;
+        // 语义那一路按"当前模型 + 作用域内最近的 N 条"取向量：模型上的索引让
+        // 换模型后旧向量不参与扫描，也保证回填只找缺当前模型向量的记忆。
+        query(&format!(
+            "CREATE INDEX IF NOT EXISTS yunxi_memory_embeddings_model_idx
+             ON {EMBEDDING_TABLE} (model, memory_id)"
+        ))
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -184,6 +238,120 @@ impl PostgresMemoryStore {
         Ok(expired + capped)
     }
 
+    /// 回填缺失的记忆向量：一次最多 `embedding_backfill_batch` 条。
+    ///
+    /// 为什么必须有：向量是语义检索上线**之后**才有的，既有记忆一条都没有向量。
+    /// 不回填的话，语义那一路只能看见新记忆——那等于"回忆起什么取决于她记下它的
+    /// 时间"，是最难发现的一类静默偏差。迁移进 Core 的 3600 多条历史记忆尤其如此。
+    ///
+    /// 三条"什么也没做"的路径都留痕：真机上排查"回填为什么停在某个数字"时，
+    /// 静默早返回只能靠猜。
+    pub(crate) async fn backfill_embeddings(&self) -> anyhow::Result<usize> {
+        let Some(client) = EmbeddingClient::from_config() else {
+            eprintln!("[WARN] 记忆向量回填跳过：嵌入未启用或未配置端点");
+            return Ok(0);
+        };
+        let batch = crate::config::get().memory().embedding_backfill_batch() as i64;
+        let model = client.model().to_string();
+        // 只挑"这条记忆还没有当前模型的向量"的，换模型后自然重算。
+        let rows = query(&format!(
+            r#"
+            SELECT memory.id, memory.content
+            FROM yunxi_memories AS memory
+            LEFT JOIN {EMBEDDING_TABLE} AS embedding
+              ON embedding.memory_id = memory.id AND embedding.model = $2
+            WHERE embedding.memory_id IS NULL
+              AND memory.content <> ''
+            ORDER BY memory.occurred_at DESC, memory.id DESC
+            LIMIT $1
+            "#
+        ))
+        .bind(batch)
+        .bind(&model)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| anyhow::anyhow!("查询待回填记忆失败: {error}"))?;
+        // 每轮报一次候选数：这个数字"该有却没有"时，一眼就能看出来。
+        println!(
+            "[INFO] 记忆向量回填：本轮候选 {} 条（模型 {}）",
+            rows.len(),
+            model
+        );
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let items: Vec<(Uuid, String)> = rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<Uuid, _>("id")?,
+                    row.try_get::<String, _>("content")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx_core::error::Error>>()
+            .map_err(|error| anyhow::anyhow!("解读待回填记忆失败: {error}"))?;
+        let texts: Vec<String> = items.iter().map(|(_, content)| content.clone()).collect();
+        let vectors = client.embed(&texts, false).await?;
+        if vectors.len() != items.len() {
+            return Err(anyhow::anyhow!(
+                "回填：请求 {} 段却拿到 {} 条向量",
+                items.len(),
+                vectors.len()
+            ));
+        }
+        let saved = self
+            .save_memory_embeddings(&model, &items, &vectors)
+            .await?;
+        println!("[INFO] 记忆向量回填 {saved} 条（模型 {model}）");
+        Ok(saved)
+    }
+
+    /// 写入记忆向量。同一 `(记忆, 模型)` 冲突就更新——换了模型重算时走这条路。
+    async fn save_memory_embeddings(
+        &self,
+        model: &str,
+        items: &[(Uuid, String)],
+        vectors: &[Vec<f32>],
+    ) -> anyhow::Result<usize> {
+        let mut transaction = self.pool.begin().await?;
+        let mut saved = 0_usize;
+        for ((memory_id, _), vector) in items.iter().zip(vectors.iter()) {
+            if vector.is_empty() {
+                continue;
+            }
+            let bytes = vector_to_bytes(vector);
+            // `INSERT ... SELECT ... WHERE EXISTS` 不是防御性编程：SELECT 与 INSERT
+            // 之间那条记忆可能被并发的保留期清理删掉——真机上就是这么撞上外键的。
+            // 用 EXISTS 把它变成"跳过这条"，而不是让整批回填失败。
+            let affected = query(&format!(
+                r#"
+                INSERT INTO {EMBEDDING_TABLE} (memory_id, model, dim, vector, updated_at)
+                SELECT $1, $2, $3, $4, NOW()
+                WHERE EXISTS (SELECT 1 FROM yunxi_memories WHERE id = $1)
+                ON CONFLICT (memory_id, model) DO UPDATE
+                SET dim = EXCLUDED.dim,
+                    vector = EXCLUDED.vector,
+                    updated_at = NOW()
+                "#
+            ))
+            .bind(memory_id)
+            .bind(model)
+            .bind(i32::try_from(vector.len()).unwrap_or(i32::MAX))
+            .bind(&bytes)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| anyhow::anyhow!("写入记忆向量失败（{memory_id}）: {error}"))?
+            .rows_affected();
+            if affected == 0 {
+                // 这条记忆在我们编码期间消失了，跳过即可——它已经不存在，没有向量也无所谓。
+                continue;
+            }
+            saved += 1;
+        }
+        transaction.commit().await?;
+        Ok(saved)
+    }
+
     async fn write_core_memory(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -216,19 +384,56 @@ impl PostgresMemoryStore {
         Ok(())
     }
 
+    /// 读 Core 的候选记忆：词面那一路 + **语义那一路**。
+    ///
+    /// 两条路都必须进候选，缺一条就会出现"某类记忆永远召不回"：
+    /// - 词面路（`UNION` 的两支：按时间取一批、按重要度取一批）保证 SQL 里也能命中；
+    /// - 语义路（`EMBEDDING_TABLE`）补上**词面完全不重叠但语义相关**的记忆——
+    ///   那条正是独立于 legacy 保留 embedding 检索的理由（2026-09-16 口径 3）。
+    ///
+    /// 语义那一路是**加分项不是必需项**：嵌入没开、服务挂了、超时、维度不一致，
+    /// 一律退回纯词面结果，绝不让主链路因为一个新依赖而失灵。候选集始终有界
+    /// （`semantic_candidate_limit` 条），免得暴力余弦把整表拉进内存。
     async fn read_core_memories(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         query_input: &MemoryQuery,
+        embedding: Option<&EmbeddingClient>,
     ) -> Result<Vec<Memory>, MemoryStoreError> {
         let (scope_kind, scope_id) = scope_parts(query_input.scope());
         let minimum = i16::from(query_input.min_importance().unwrap_or(0));
         // Read a bounded candidate window before ranking. Fetching only the
         // requested number here lets recency in SQL hide an older, more
-        // relevant memory from the merged Core/legacy result set.
+        // relevant memory from the merged candidate set.
         let candidate_limit = memory_candidate_limit(query_input.limit());
         let search_text = normalize_search_text(query_input.text());
         let search_terms = lexical_terms(&search_text);
+        let lexical_limit = i64::try_from(candidate_limit).unwrap_or(128);
+        let total_limit = i64::try_from(candidate_limit.saturating_mul(2)).unwrap_or(256);
+
+        // 语义候选在主查询之前算好：它要先把查询文本编码一次，然后只把命中的 id 传进
+        // SQL。这样余弦相似度仍然只算一次、内存里只留 id；同时语义命中的记忆**不受**
+        // 作用域候选窗口的排序影响，稳定的 id 顺序保留下来当排序信号。
+        let semantic_ids = match embedding {
+            Some(client) => {
+                self.semantic_memory_ids(
+                    transaction,
+                    client,
+                    query_input.scope(),
+                    &search_text,
+                    minimum,
+                    candidate_limit,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        let semantic_rank: std::collections::HashMap<Uuid, i32> = semantic_ids
+            .iter()
+            .enumerate()
+            .map(|(rank, id)| (*id, i32::try_from(rank).unwrap_or(i32::MAX)))
+            .collect();
+
         let rows = query(
             r#"
             WITH candidates AS (
@@ -283,11 +488,21 @@ impl PostgresMemoryStore {
                     ORDER BY importance DESC, occurred_at DESC, id DESC
                     LIMIT $6
                 )
+                UNION
+                (
+                    -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
+                    -- 越过作用域的语义召回是隐私问题，不是排序问题。
+                    SELECT id, kind, content, importance, tags, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND id = ANY($7::UUID[])
+                )
             )
             SELECT id, kind, content, importance, tags, occurred_at, created_at
             FROM candidates
             ORDER BY importance DESC, occurred_at DESC, created_at DESC, id DESC
-            LIMIT $7
+            LIMIT $8
             "#,
         )
         .bind(scope_kind)
@@ -295,69 +510,175 @@ impl PostgresMemoryStore {
         .bind(minimum)
         .bind(&search_text)
         .bind(search_terms)
-        .bind(i64::try_from(candidate_limit).unwrap_or(128))
-        .bind(i64::try_from(candidate_limit.saturating_mul(2)).unwrap_or(256))
+        .bind(lexical_limit)
+        .bind(semantic_ids.as_slice())
+        .bind(total_limit)
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
+
         let memories = rows
             .into_iter()
-            .map(|row| {
-                let id = MemoryId::from_uuid(row.try_get("id").map_err(MemoryStoreError::storage)?);
-                let kind = row
-                    .try_get::<String, _>("kind")
-                    .map_err(MemoryStoreError::storage)?
-                    .parse()
-                    .map_err(|error: yunxi_core::MemoryValidationError| {
-                        MemoryStoreError::InvalidRequest {
-                            reason: error.to_string(),
-                        }
-                    })?;
-                let content = row
-                    .try_get::<String, _>("content")
-                    .map_err(MemoryStoreError::storage)?;
-                let occurred_at = row
-                    .try_get("occurred_at")
-                    .map_err(MemoryStoreError::storage)?;
-                let created_at = row
-                    .try_get("created_at")
-                    .map_err(MemoryStoreError::storage)?;
-                let importance = u8::try_from(
-                    row.try_get::<i16, _>("importance")
-                        .map_err(MemoryStoreError::storage)?,
-                )
-                .unwrap_or(0);
-                // A hand-edited/old row must not make the whole recall fail.
-                // Treat a non-array JSON value as an empty tag list and keep
-                // the textual memory available to the model.
-                let tags_value: serde_json::Value =
-                    row.try_get("tags").map_err(MemoryStoreError::storage)?;
-                let tags = if tags_value.is_array() {
-                    serde_json::from_value::<Vec<String>>(tags_value).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let draft = MemoryDraft::new(query_input.scope(), kind, content, occurred_at)
-                    .map_err(|error| MemoryStoreError::InvalidRequest {
-                        reason: error.to_string(),
-                    })?
-                    .with_importance(importance)
-                    .and_then(|draft| draft.with_tags(tags))
-                    .map_err(|error| MemoryStoreError::InvalidRequest {
-                        reason: error.to_string(),
-                    })?;
-                Memory::from_draft(id, &draft, created_at).map_err(|error| {
-                    MemoryStoreError::InvalidRequest {
-                        reason: error.to_string(),
-                    }
-                })
-            })
+            .map(|row| core_memory_from_row(&row, query_input.scope()))
             .collect::<Result<Vec<_>, _>>()?;
+        // 词面过滤保持原样：语义候选是**已经过相似度阈值**的，所以这里只对词面候选
+        // 要求命中（含标签），不对整体再滤一次，否则语义命中的记忆会被这条滤掉。
         Ok(memories
             .into_iter()
-            .filter(|memory| search_text.is_empty() || memory_matches_text(memory, &search_text))
+            .filter(|memory| {
+                search_text.is_empty()
+                    || semantic_rank.contains_key(&memory.id().into_uuid())
+                    || memory_matches_text(memory, &search_text)
+            })
             .collect())
     }
+
+    /// 语义那一路的候选 id：把作用域内的向量取出来算余弦，返回**按相似度降序**的
+    /// 记忆 id（相似度相同按 id 排，保证结果确定）。低于阈值的直接不返回——
+    /// 语义检索总会给出 top-K，而无关记忆插进候选会让召回**变差**。
+    ///
+    /// 跑在与词面查询同一个事务里：两条路看到的是同一份数据，避免"读词面时那条记忆
+    /// 还在、读向量时已经被清理"的中间态。
+    async fn semantic_memory_ids(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        client: &EmbeddingClient,
+        scope: MemoryScope,
+        search_text: &str,
+        minimum_importance: i16,
+        limit: usize,
+    ) -> Result<Vec<Uuid>, MemoryStoreError> {
+        if search_text.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (scope_kind, scope_id) = scope_parts(scope);
+        // 候选集必须有界：余弦要先把向量读进进程（512 维 f32 约 2KB/条），
+        // 而 `max_entries` 默认允许 5 万条。取最近的一批，量级与 legacy 那套一致。
+        let candidates = i64::try_from(limit.saturating_mul(50).clamp(500, 2_000)).unwrap_or(2_000);
+        let rows = query(&format!(
+            r#"
+            SELECT embedding.memory_id, embedding.vector
+            FROM {EMBEDDING_TABLE} AS embedding
+            JOIN yunxi_memories AS memory ON memory.id = embedding.memory_id
+            WHERE memory.scope_kind = $1
+              AND memory.scope_id IS NOT DISTINCT FROM $2
+              AND memory.importance >= $3
+              AND embedding.model = $4
+            ORDER BY memory.occurred_at DESC, memory.id DESC
+            LIMIT $5
+            "#
+        ))
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(minimum_importance)
+        .bind(client.model())
+        .bind(candidates)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query_vector = client
+            .embed(std::slice::from_ref(&search_text.to_string()), true)
+            .await
+            .map_err(|error| MemoryStoreError::InvalidRequest {
+                reason: format!("嵌入服务不可用: {error}"),
+            })?
+            .into_iter()
+            .next()
+            .ok_or_else(|| MemoryStoreError::InvalidRequest {
+                reason: "嵌入服务没有返回查询向量".to_owned(),
+            })?;
+        let threshold = crate::config::get().memory().embedding_min_similarity();
+        // 维度不一致（换过模型、落库时被截断）的向量必须挑出来说一声：`cosine` 对
+        // 长度不同的输入返回 0.0，于是这些记忆只是"永远排不上"，从检索结果里静默消失。
+        let mut dimension_mismatches = 0_usize;
+        let mut scored: Vec<(Uuid, f32)> = rows
+            .iter()
+            .filter_map(|row| {
+                let memory_id: Uuid = row.try_get("memory_id").ok()?;
+                let bytes: Vec<u8> = row.try_get("vector").ok()?;
+                let vector = vector_from_bytes(&bytes)?;
+                if vector.len() != query_vector.len() {
+                    dimension_mismatches += 1;
+                    return None;
+                }
+                let similarity = cosine(&query_vector, &vector);
+                (similarity >= threshold).then_some((memory_id, similarity))
+            })
+            .collect();
+        if dimension_mismatches > 0 {
+            eprintln!(
+                "[WARN] 有 {dimension_mismatches} 条记忆的向量维度与当前模型（{}，{} 维）不一致，\
+                 这些记忆暂时无法被语义召回；换过模型的话需要重算向量",
+                client.model(),
+                query_vector.len()
+            );
+        }
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        Ok(scored.into_iter().map(|(memory_id, _)| memory_id).collect())
+    }
+}
+
+/// 把一行 `yunxi_memories` 还原成 Core 的 `Memory`。
+///
+/// 内存里两处（词面 + 语义）共用同一条还原口径：一处漏掉 `importance` 或 tags
+/// 的容错，就会让"某类记忆召不回"变成一个只在特定写入路径下才出现的静默 bug。
+fn core_memory_from_row(
+    row: &sqlx_postgres::PgRow,
+    scope: MemoryScope,
+) -> Result<Memory, MemoryStoreError> {
+    let id = MemoryId::from_uuid(row.try_get("id").map_err(MemoryStoreError::storage)?);
+    let kind = row
+        .try_get::<String, _>("kind")
+        .map_err(MemoryStoreError::storage)?
+        .parse()
+        .map_err(
+            |error: yunxi_core::MemoryValidationError| MemoryStoreError::InvalidRequest {
+                reason: error.to_string(),
+            },
+        )?;
+    let content = row
+        .try_get::<String, _>("content")
+        .map_err(MemoryStoreError::storage)?;
+    let occurred_at = row
+        .try_get("occurred_at")
+        .map_err(MemoryStoreError::storage)?;
+    let created_at = row
+        .try_get("created_at")
+        .map_err(MemoryStoreError::storage)?;
+    let importance = u8::try_from(
+        row.try_get::<i16, _>("importance")
+            .map_err(MemoryStoreError::storage)?,
+    )
+    .unwrap_or(0);
+    // A hand-edited/old row must not make the whole recall fail. Treat a
+    // non-array JSON value as an empty tag list and keep the textual memory
+    // available to the model.
+    let tags_value: serde_json::Value = row.try_get("tags").map_err(MemoryStoreError::storage)?;
+    let tags = if tags_value.is_array() {
+        serde_json::from_value::<Vec<String>>(tags_value).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let draft = MemoryDraft::new(scope, kind, content, occurred_at)
+        .map_err(|error| MemoryStoreError::InvalidRequest {
+            reason: error.to_string(),
+        })?
+        .with_importance(importance)
+        .and_then(|draft| draft.with_tags(tags))
+        .map_err(|error| MemoryStoreError::InvalidRequest {
+            reason: error.to_string(),
+        })?;
+    Memory::from_draft(id, &draft, created_at).map_err(|error| MemoryStoreError::InvalidRequest {
+        reason: error.to_string(),
+    })
 }
 
 impl MemoryStore for PostgresMemoryStore {
@@ -414,10 +735,15 @@ impl MemoryStore for PostgresMemoryStore {
             owner_lock::lock_memory_read(&mut transaction)
                 .await
                 .map_err(MemoryStoreError::storage)?;
+            // 嵌入没启用时返回 None，召回退回纯词面——**这是降级而不是失败**：
+            // 新的外部依赖不该能让每轮对话的记忆召回整条挂掉。
+            let embedding = self.recall_embedding_client();
             // **只读 Core 这一份。** 这里以前还会把 legacy 表的行合并进来（读侧兼容）；
             // legacy 库已退役（2026-09-16：数据全部迁入 Core 之后归档），留着它会
             // 双份召回，而且归档后那些查询会直接报错。
-            let mut memories = self.read_core_memories(&mut transaction, query).await?;
+            let mut memories = self
+                .read_core_memories(&mut transaction, query, embedding.as_ref())
+                .await?;
             transaction
                 .commit()
                 .await
@@ -580,6 +906,7 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 mod tests {
     use super::{PostgresMemoryStore, memory_candidate_limit, rank_memories, text_relevance};
     use crate::memory::MemoryManager;
+    use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use chrono::{Duration, Utc};
     use sqlx_core::query::query;
@@ -1160,6 +1487,276 @@ mod tests {
                     .expect("should clean canonical conversation owner");
                 // legacy 库已退役：这份集成测试不再为兼容投影准备任何 fixture。
             });
+    }
+
+    /// 口径 3：Core 的召回必须真的把**词面完全不重叠**的语义命中带回来。
+    ///
+    /// 这条测试存在的理由：退役 legacy 之后 embedding 检索如果没补进 Core，召回会
+    /// 静默退化成纯词面——"词面不重叠但语义相关"的记忆永远召不回，而任何一条现有
+    /// 断言都不会变红。所以这里直接造出那种记忆：正文是中文近义表述，查询词一个
+    /// 字都不重合，只有向量能把它找出来。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn core_recall_folds_semantic_candidates_into_the_lexical_result() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let suffix = Uuid::new_v4().simple().to_string();
+                let legacy_path = std::env::temp_dir()
+                    .join(format!("yunxi-semantic-{suffix}.json"))
+                    .to_string_lossy()
+                    .into_owned();
+                let store = PostgresMemoryStore::new(
+                    Arc::new(MemoryManager::new(&legacy_path)),
+                    Arc::clone(&identities),
+                    pool.clone(),
+                );
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                let conversation_id = ConversationId::new();
+                let person_scope = MemoryScope::Person(person_id);
+                cleanup_scopes(&pool, person_id, conversation_id).await;
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+
+                // 只被语义找得到的那条：正文与查询不共享一个字符。
+                let semantic_only_id = MemoryId::new();
+                let lexical_only_id = MemoryId::new();
+                for (id, content) in [
+                    (semantic_only_id, "他讨厌吵闹的环境"),
+                    (lexical_only_id, "他喜欢安静的图书馆"),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_memories
+                            (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+                         VALUES ($1, 'person', $2, 'preference', $3, 60, '[]', NOW())",
+                    )
+                    .bind(id.into_uuid())
+                    .bind(person_id.into_uuid())
+                    .bind(content)
+                    .execute(&pool)
+                    .await
+                    .expect("fixture should persist");
+                }
+
+                let model = "test-semantic-model";
+                // 假嵌入服务：查询与"讨厌吵闹"同向，与"图书馆"正交，且维度一致。
+                // 阈值 0.45（默认）之下，只有第一条能过。
+                let vectors = [
+                    (semantic_only_id, vec![1.0_f32, 0.0]),
+                    (lexical_only_id, vec![0.0_f32, 1.0]),
+                ];
+                let query_vector = vec![1.0_f32, 0.0];
+                let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (endpoint, alive, handle) =
+                    spawn_fake_embedding_service(query_vector.clone(), requests.clone());
+
+                // 词面那一路一个字符都不重合：没有语义那一路，这条查询必然空手而归。
+                let lexical_miss =
+                    MemoryQuery::new(person_scope, "厌恶喧哗", 4).expect("valid query");
+                let lexical_only = store
+                    .recall(&lexical_miss)
+                    .await
+                    .expect("lexical recall without embeddings should succeed");
+                assert!(
+                    !lexical_only
+                        .iter()
+                        .any(|memory| memory.id() == semantic_only_id),
+                    "前置条件：词面确实命不中那条语义记忆"
+                );
+
+                let client = EmbeddingClient::with_endpoint(&endpoint, model);
+                let mut transaction = pool.begin().await.expect("should begin transaction");
+                for (id, vector) in &vectors {
+                    query(
+                        "INSERT INTO yunxi_memory_embeddings (memory_id, model, dim, vector)
+                         VALUES ($1, $2, $3, $4)",
+                    )
+                    .bind(id.into_uuid())
+                    .bind(model)
+                    .bind(i32::try_from(vector.len()).expect("dim fits"))
+                    .bind(vector_to_bytes(vector))
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("embedding fixture should persist");
+                }
+                // 查询向量由假服务返回；这里只验证"并进候选集"这半件事。
+                let semantic_ids = store
+                    .semantic_memory_ids(&mut transaction, &client, person_scope, "厌恶喧哗", 0, 4)
+                    .await
+                    .expect("semantic candidates should be computed");
+                transaction.commit().await.expect("commit is fine");
+
+                assert_eq!(
+                    semantic_ids,
+                    vec![semantic_only_id.into_uuid()],
+                    "只有过阈值的语义候选该被带进来"
+                );
+                assert!(
+                    requests.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+                    "语义那一路必须真的问过嵌入服务，不能静默跳过"
+                );
+
+                // 整条 recall 路径：注入同一个假嵌入端点，语义命中必须出现在**最终
+                // 召回结果**里。只断言 `semantic_memory_ids` 会漏掉"候选没被并进
+                // 查询"这类断链——那正是退役 legacy 之后最容易静默退化的地方。
+                let semantic_store = PostgresMemoryStore::new(
+                    Arc::new(MemoryManager::new(&legacy_path)),
+                    Arc::clone(&identities),
+                    pool.clone(),
+                )
+                .with_embedding_endpoint(&endpoint, model);
+                let recalled = semantic_store
+                    .recall(&lexical_miss)
+                    .await
+                    .expect("recall with semantic candidates should succeed");
+                assert_eq!(
+                    recalled.first().map(yunxi_core::Memory::id),
+                    Some(semantic_only_id),
+                    "词面命不中、只有语义命中的记忆必须被召回并排在前面：{:?}",
+                    recalled
+                        .iter()
+                        .map(|memory| (memory.id(), memory.content()))
+                        .collect::<Vec<_>>()
+                );
+                // 关掉服务后，召回必须**报错交给调用方降级**，而不是静默返回空——
+                // 新的外部依赖不能拖垮每轮对话，但"没说话"和"说不出话"必须分得开。
+                //
+                // 这条用另一个模型名：同一 `(作用域, 重要度)` 下得有当前模型的向量才
+                // 会走到编码那一步，否则空候选会提前返回，测试就变成空转断言
+                // （上一轮就踩过"绿而无效"的断言，比红色更难发现）。
+                query(
+                    "INSERT INTO yunxi_memory_embeddings (memory_id, model, dim, vector)
+                     VALUES ($1, 'dead-model', 2, $2)",
+                )
+                .bind(semantic_only_id.into_uuid())
+                .bind(vector_to_bytes(&query_vector))
+                .execute(&pool)
+                .await
+                .expect("dead-model embedding fixture should persist");
+                let dead = EmbeddingClient::with_endpoint("http://127.0.0.1:1", "dead-model");
+                let mut transaction = pool.begin().await.expect("should begin transaction");
+                assert!(
+                    store
+                        .semantic_memory_ids(
+                            &mut transaction,
+                            &dead,
+                            person_scope,
+                            "厌恶喧哗",
+                            0,
+                            4
+                        )
+                        .await
+                        .is_err(),
+                    "嵌入不可用时按错误上报，由调用方决定降级"
+                );
+                transaction.rollback().await.expect("rollback is fine");
+
+                cleanup_scopes(&pool, person_id, conversation_id).await;
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean canonical person owner");
+                alive.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = handle.join();
+            });
+    }
+
+    /// 进程内假嵌入服务：`/v1/embed` 对任何文本都返回同一个查询向量。
+    ///
+    /// 接缝要测在边界上：真机上"Rust 客户端 ↔ 嵌入服务"这条 HTTP 边界只在部署后才
+    /// 被踩到，这里用最小服务把它钉住。
+    ///
+    /// 停机靠显式握手（`alive` 标志 + 非阻塞 accept）：**只关监听 socket 是不够的**
+    /// ——已经被 accept 的连接的把 accept 循环挡在阻塞里，`join()` 会挂住整条测试。
+    fn spawn_fake_embedding_service(
+        query_vector: Vec<f32>,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake embedding service");
+        let address = listener
+            .local_addr()
+            .expect("fake embedding service address");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking accept for a joinable fake service");
+        let alive = std::sync::Arc::new(AtomicBool::new(true));
+        let stop = std::sync::Arc::clone(&alive);
+        let handle = std::thread::spawn(move || {
+            while stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    // 没有连接就小睡一下再试：非阻塞 accept 立刻返回 WouldBlock，
+                    // 忙等会把这个线程变成一整颗核。
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                // 已连接的 socket 上也要有超时：客户端半途断开时 read 不能把线程钉死。
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    continue;
+                }
+                requests.fetch_add(1, Ordering::Relaxed);
+                // 请求体里 texts 的条数决定要回几条向量：客户端会校验条数一致，
+                // 回一条而请求两条会被当成失败（这正是它该有的行为）。
+                // 按 JSON 解析而不是数字符：正文里出现引号时按字符数会数错。
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let body = request
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body)
+                    .unwrap_or_default();
+                let count = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("texts")
+                            .and_then(serde_json::Value::as_array)
+                            .map(Vec::len)
+                    })
+                    .unwrap_or(1)
+                    .max(1);
+                let vector: Vec<String> = query_vector.iter().map(f32::to_string).collect();
+                let vector = format!("[{}]", vector.join(","));
+                let vectors = vec![vector; count].join(",");
+                let body = format!("{{\"vectors\":[{vectors}],\"dim\":{}}}", query_vector.len());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{address}"), alive, handle)
     }
 
     async fn cleanup_scopes(

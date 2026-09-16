@@ -1061,6 +1061,42 @@ async fn main() {
             }
         });
 
+        // **Core 记忆库的**向量回填（口径 3，2026-09-16）。
+        //
+        // 上面那条补的是 legacy 表；从今天起生产回复路径读的是 Core 的 `yunxi_memories`
+        // ——迁移进来的 3600 多条历史记忆一条向量都没有，不回填的话独立于 legacy 保留的
+        // 语义检索就只能看见新记忆。两条循环在 legacy 表归档后只剩这一条。
+        kovi::tokio::spawn(async move {
+            let mut consecutive_failures = 0_u32;
+            let mut first_tick = true;
+            loop {
+                let delay = if first_tick { 45 } else { 300 };
+                first_tick = false;
+                kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(delay)).await;
+                let Some(store) = yunxi::memory_store() else {
+                    continue;
+                };
+                // 与上面同一条看门狗：嵌入服务活锁时不能让这条循环永远停在 await 上。
+                let outcome = kovi::tokio::time::timeout(
+                    kovi::tokio::time::Duration::from_secs(120),
+                    store.backfill_embeddings(),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("回填超时（120 秒未返回）")));
+                match outcome {
+                    Ok(_) => consecutive_failures = 0,
+                    Err(error) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures == 1 || consecutive_failures.is_multiple_of(12) {
+                            eprintln!(
+                                "[ERROR] Core 记忆向量回填失败（连续 {consecutive_failures} 次）: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
         let maintenance_memory_manager = Arc::clone(&memory::MEMORY_MANAGER);
         kovi::tokio::spawn(async move {
             loop {
