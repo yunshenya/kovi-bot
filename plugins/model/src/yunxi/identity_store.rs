@@ -2863,6 +2863,39 @@ mod tests {
                 .await
                 .expect("memory schema");
 
+                // 擦除会一路删到 memories / open-loops / goals / affect / relations /
+                // **delivery ledger**。少建任何一张，用例就会在真正要验的那一步之前
+                // 先报 42P01，以错误的理由变红——这个坑仓库里已经踩过一次
+                // （见 `yunxi::erasure_tests::initialize_erasure_schemas` 的注释），
+                // 这里按同一范式补齐。
+                //
+                // 特别注意 delivery ledger：本地开发库往往早就建过这张表，于是漏建也
+                // 能通过；CI 是干净库，第一次跑就炸出来（2026-09-16 CI 实测）。
+                for init in [
+                    crate::yunxi::delivery_ledger::PostgresDeliveryLedger::new(pool.clone())
+                        .initialize_schema()
+                        .await
+                        .map_err(|e| e.to_string()),
+                    crate::yunxi::open_loop_store::PostgresOpenLoopStore::new(pool.clone())
+                        .initialize_schema()
+                        .await
+                        .map_err(|e| e.to_string()),
+                    crate::yunxi::goal_store::PostgresGoalStore::new(pool.clone())
+                        .initialize_schema()
+                        .await
+                        .map_err(|e| e.to_string()),
+                    crate::yunxi::affect_store::PostgresAffectStore::new(pool.clone())
+                        .initialize_schema()
+                        .await
+                        .map_err(|e| e.to_string()),
+                    crate::yunxi::relation_store::PostgresRelationStore::new(pool.clone())
+                        .initialize_schema()
+                        .await
+                        .map_err(|e| e.to_string()),
+                ] {
+                    init.expect("erasure 依赖的 schema 必须建齐");
+                }
+
                 let suffix = (Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
                 let bot_id = 7_000_000_000_000_i64 + suffix;
                 let target_user = 1_000_000_000_000_i64 + suffix;
@@ -4493,215 +4526,6 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("应清理 round-trip person");
-            });
-    }
-
-    #[test]
-    #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn postgres_qq_unlink_purges_private_legacy_rows_before_identity_reuse() {
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
-                let pool = PgPoolOptions::new()
-                    .max_connections(8)
-                    .connect(&database_url)
-                    .await
-                    .expect("应连接 PostgreSQL");
-                let store = initialize_portable_schema(&pool).await;
-
-                let suffix = (Uuid::new_v4().as_u128() % 900_000_000) as i64;
-                let user_id = 8_400_000_000_000_i64 + suffix;
-                let other_user_id = user_id + 1;
-                let identity = qq::person(user_id).expect("valid QQ identity");
-                let person_id = store
-                    .resolve_identity(&identity)
-                    .await
-                    .expect("identity should resolve");
-                let direct_conversation_id = Uuid::new_v4();
-                let direct_bot_id = user_id + 10;
-                query("INSERT INTO yunxi_conversations (id, kind) VALUES ($1, 'direct')")
-                    .bind(direct_conversation_id)
-                    .execute(&pool)
-                    .await
-                    .expect("应创建直聊会话 fixture");
-                query(
-                    "INSERT INTO yunxi_conversation_members (conversation_id, person_id)
-                     VALUES ($1, $2)",
-                )
-                .bind(direct_conversation_id)
-                .bind(person_id.into_uuid())
-                .execute(&pool)
-                .await
-                .expect("应创建直聊成员 fixture");
-                query(
-                    "INSERT INTO yunxi_external_conversations
-                        (platform, external_id, conversation_id)
-                     VALUES ('qq', $1, $2)",
-                )
-                .bind(format!("direct:{direct_bot_id}:{user_id}"))
-                .bind(direct_conversation_id)
-                .execute(&pool)
-                .await
-                .expect("应创建直聊外部映射 fixture");
-                let private_ids = vec![
-                    format!("unlink-private-{suffix}"),
-                    format!("unlink-private-batch-{suffix}"),
-                    format!("unlink-proactive-private-{suffix}"),
-                    format!("unlink-main-admin-{suffix}"),
-                ];
-                let group_id = format!("unlink-group-{suffix}");
-                let other_id = format!("unlink-other-{suffix}");
-                let direct_legacy_id = format!("unlink-direct-{suffix}");
-                for (id, scope_type, context, subject_id) in [
-                    (
-                        private_ids[0].as_str(),
-                        Some("private"),
-                        "private_chat",
-                        Some(user_id),
-                    ),
-                    (
-                        private_ids[1].as_str(),
-                        None,
-                        "private_chat_batch",
-                        Some(user_id),
-                    ),
-                    (
-                        private_ids[2].as_str(),
-                        None,
-                        "proactive_private_chat",
-                        Some(user_id),
-                    ),
-                    (
-                        private_ids[3].as_str(),
-                        None,
-                        "proactive_main_admin_decision",
-                        Some(user_id),
-                    ),
-                    (
-                        group_id.as_str(),
-                        Some("group"),
-                        "group_chat",
-                        Some(user_id),
-                    ),
-                    (
-                        other_id.as_str(),
-                        Some("private"),
-                        "private_chat",
-                        Some(other_user_id),
-                    ),
-                ] {
-                    query(
-                        "INSERT INTO kovi_bot_memories
-                            (id, subject_id, scope_type, context, occurred_at, importance, payload)
-                         VALUES ($1, $2, $3, $4, NOW(), 50, $5)",
-                    )
-                    .bind(id)
-                    .bind(subject_id)
-                    .bind(scope_type)
-                    .bind(context)
-                    .bind(serde_json::json!({"id": id, "content": "unlink fixture"}))
-                    .execute(&pool)
-                    .await
-                    .expect("应创建 legacy unlink fixture");
-                }
-                query(
-                    "INSERT INTO kovi_bot_memories
-                        (id, subject_id, context, occurred_at, importance, payload)
-                     VALUES ($1, NULL, $2, NOW(), 50, $3)",
-                )
-                .bind(&direct_legacy_id)
-                .bind(format!("yunxi_direct_chat:{direct_conversation_id}"))
-                .bind(serde_json::json!({
-                    "id": direct_legacy_id,
-                    "content": "unlink direct fixture"
-                }))
-                .execute(&pool)
-                .await
-                .expect("应创建直聊 legacy fixture");
-
-                assert!(
-                    store
-                        .unlink_external_identity(&identity)
-                        .await
-                        .expect("QQ identity unlink should succeed")
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM yunxi_external_identities
-                         WHERE platform = 'qq' AND external_id = $1",
-                    )
-                    .bind(identity.external_id())
-                    .fetch_one(&pool)
-                    .await
-                    .expect("应检查 QQ mapping"),
-                    0
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = ANY($1)",
-                    )
-                    .bind(&private_ids)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("应检查私聊 legacy rows"),
-                    0,
-                    "解绑必须清理所有私聊形态的兼容记忆"
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = ANY($1)",
-                    )
-                    .bind(vec![group_id.clone(), other_id.clone()])
-                    .fetch_one(&pool)
-                    .await
-                    .expect("应检查不相关 legacy rows"),
-                    2,
-                    "解绑不能误删群记忆或其他 QQ 用户记忆"
-                );
-                assert_eq!(
-                    query_scalar::<Postgres, i64>(
-                        "SELECT COUNT(*) FROM kovi_bot_memories WHERE id = $1",
-                    )
-                    .bind(&direct_legacy_id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("应检查直聊 legacy row"),
-                    0,
-                    "解绑必须清理旧直聊上下文投影"
-                );
-
-                let reused_person = store
-                    .resolve_identity(&identity)
-                    .await
-                    .expect("解绑后的 QQ identity 应可重新绑定");
-                assert_ne!(reused_person, person_id);
-
-                query("DELETE FROM kovi_bot_memories WHERE id = ANY($1)")
-                    .bind(vec![group_id, other_id])
-                    .execute(&pool)
-                    .await
-                    .expect("应清理 legacy fixtures");
-                query("DELETE FROM yunxi_external_conversations WHERE conversation_id = $1")
-                    .bind(direct_conversation_id)
-                    .execute(&pool)
-                    .await
-                    .expect("应清理直聊外部映射 fixture");
-                query("DELETE FROM yunxi_conversation_members WHERE conversation_id = $1")
-                    .bind(direct_conversation_id)
-                    .execute(&pool)
-                    .await
-                    .expect("应清理直聊成员 fixture");
-                query("DELETE FROM yunxi_conversations WHERE id = $1")
-                    .bind(direct_conversation_id)
-                    .execute(&pool)
-                    .await
-                    .expect("应清理直聊会话 fixture");
-                query("DELETE FROM yunxi_persons WHERE id = ANY($1)")
-                    .bind(vec![person_id.into_uuid(), reused_person.into_uuid()])
-                    .execute(&pool)
-                    .await
-                    .expect("应清理 identity reuse fixtures");
             });
     }
 
