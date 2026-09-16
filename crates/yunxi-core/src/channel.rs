@@ -119,26 +119,24 @@ pub fn services_with_model(model: Arc<dyn ModelBackend>) -> CoreServices {
 mod tests {
     use super::*;
     use crate::{
-        ActionPortError, ActionPortFuture, ActionPortOutcome, DeliveryResolutionError,
-        DeliveryResolverFuture, ExpressionOutcome, MessageContent, PersonId, ProposedAction,
+        ActionPortError, DeliveryResolutionError, DeliveryResolverFuture, ExpressionOutcome,
+        MessageContent, PersonId,
     };
     #[derive(Debug)]
     struct FakeAdapter;
 
     impl ActionPort for FakeAdapter {
-        fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
-            let conversation_id = match action {
-                ProposedAction::Speak(message) => message.conversation_id(),
-                _ => None,
-            };
+        fn execute_expression<'a>(
+            &'a self,
+            action: &'a crate::SpeakAction,
+        ) -> crate::ExpressionPortFuture<'a> {
+            let conversation_id = action.conversation_id();
             Box::pin(async move {
-                Ok(ActionPortOutcome::Expression(
-                    ExpressionOutcome::Delivered {
-                        external_reference: Some("fake".to_owned()),
-                        message_id: Some(crate::MessageId::new()),
-                        conversation_id,
-                    },
-                ))
+                Ok(crate::PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                    external_reference: Some("fake".to_owned()),
+                    message_id: Some(crate::MessageId::new()),
+                    conversation_id,
+                }))
             })
         }
     }

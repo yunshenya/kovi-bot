@@ -5,7 +5,9 @@
 //! replayed decisions, reserves cooldown/rate-limit state, and only then
 //! calls the platform adapter through [`ActionPort`].
 
-use crate::action::{ActionId, ActionScope, ActionValidationError, ProposedAction};
+use crate::action::{
+    ActionId, ActionScope, ActionValidationError, ProposedAction, SpeakAction, ToolAction,
+};
 use crate::delivery::{DeliveryResolutionError, DeliveryResolver};
 use crate::identity::{ConversationId, MessageId, PersonId};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -759,7 +761,7 @@ impl ActionRejection {
 
 /// Result returned by a host adapter after it receives an admitted action.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActionPortOutcome {
+pub enum ActionOutcome {
     /// 表达的结果（台账 §6.4）。
     Expression(ExpressionOutcome),
     /// 作为的结果（台账 §6.4）。
@@ -817,32 +819,14 @@ pub enum ActOutcome {
     },
 }
 
-impl ActionPortOutcome {
-    /// 这个结果属于哪个契约（给日志与拒绝理由用）。
+impl ActionOutcome {
+    /// 这个结果属于哪个契约（给日志与诊断用）。
     #[must_use]
     pub const fn contract_name(&self) -> &'static str {
         match self {
             Self::Expression(_) => "expression",
             Self::Act(_) => "act",
             Self::Deferred { .. } => "deferred",
-        }
-    }
-
-    /// 这个结果**能不能**作为这个动作的结果。
-    ///
-    /// 表达只产出表达的形状，作为只产出作为的形状；`Deferred` 两边都能用。宿主
-    /// 返回错配的形状是一次契约违反，不是"另一种成功"（台账 §6.4）——派发时会被
-    /// 拒（见 [`ActionArbiter::dispatch_at`]）。
-    #[must_use]
-    pub fn belongs_to(&self, action: &ProposedAction) -> bool {
-        match (self, action.classify()) {
-            (Self::Deferred { .. }, _) => true,
-            (Self::Expression(_), crate::action::ActionClass::Expression { .. }) => true,
-            (Self::Act(_), crate::action::ActionClass::Act { .. }) => true,
-            // 兜底是**拒绝**：答非所问的形状一律不认，而不是挑一个能解释它的分支。
-            // 新增一个动作类别时这里不会拦（它落在"拒绝"这一侧），这是有意的：
-            // fail-closed 的方向不需要人再判一次。
-            (Self::Expression(_), _) | (Self::Act(_), _) => false,
         }
     }
 }
@@ -864,8 +848,63 @@ impl ActionPortError {
     }
 }
 
-pub type ActionPortFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<ActionPortOutcome, ActionPortError>> + Send + 'a>,
+/// 端口对一次调用的回答：那个契约的结果，或者"此刻不行、以后可以"。
+///
+/// `Deferred` 在泛型参数**外面**，所以它不必为两个契约各写一份——它对两边含义
+/// 完全相同（没执行、没有副作用、没有跨过任何边界）。复制两份只会让人以为它们
+/// 不一样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortAnswer<T> {
+    Outcome(T),
+    Deferred { reason: String },
+}
+
+impl<T> PortAnswer<T> {
+    /// 折进 Core 记录的出口类型。
+    ///
+    /// 这是两个契约各自的答案变成同一个出口类型的**唯一**通道，而 `T` 是编译期
+    /// 定死的：一个端口不可能把作为的结果交给表达的动作，因为它的方法签名只要
+    /// 表达的结果（见 [`ActionPort`]）。
+    #[must_use]
+    pub fn into_outcome(self) -> ActionOutcome
+    where
+        T: Into<ActionOutcome>,
+    {
+        match self {
+            Self::Outcome(outcome) => outcome.into(),
+            Self::Deferred { reason } => ActionOutcome::Deferred { reason },
+        }
+    }
+}
+
+impl From<ExpressionOutcome> for ActionOutcome {
+    fn from(outcome: ExpressionOutcome) -> Self {
+        Self::Expression(outcome)
+    }
+}
+
+impl From<ActOutcome> for ActionOutcome {
+    fn from(outcome: ActOutcome) -> Self {
+        Self::Act(outcome)
+    }
+}
+
+/// 表达调用的返回值：只可能是表达的结果。
+pub type ExpressionPortFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<PortAnswer<ExpressionOutcome>, ActionPortError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// 作为调用的返回值：只可能是作为的结果。
+pub type ActPortFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<PortAnswer<ActOutcome>, ActionPortError>>
+            + Send
+            + 'a,
+    >,
 >;
 
 /// Future returned when a host releases a capability that was materialized by
@@ -874,8 +913,24 @@ pub type ActionPortReleaseFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
 /// Object-safe side-effect boundary implemented by each host adapter.
+///
+/// **两个方法，不是一个。** 表达与作为的失败语义不同（台账 §6.4），所以它们各有
+/// 自己的入口与自己的返回值——"把工具的结果交给一条要说话的动作"在类型上**写不
+/// 出来**，不需要运行时的形状校验。分流点是唯一的：
+/// [`ProposedAction::port_call`]，它无兜底 match，新增动作变体会编译失败。
+///
+/// 两个方法的默认实现都是**拒绝**（不可重试的端口错误），而不是"当作成功"：一个
+/// 没有实现表达的宿主不该能让她"以为说过了"。
 pub trait ActionPort: Send + Sync {
-    fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a>;
+    /// 表达：把这个动作的话送出去。
+    fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
+        Box::pin(async { Err(ActionPortError::new("host cannot express", false)) })
+    }
+
+    /// 作为：执行一个宿主自己声明的能力。
+    fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
+        Box::pin(async { Err(ActionPortError::new("host cannot act", false)) })
+    }
 
     /// Release host-side reservations for an action that was never executed.
     ///
@@ -902,7 +957,7 @@ pub enum ActionResult {
     Noop,
     Executed {
         receipt: ActionReceipt,
-        outcome: ActionPortOutcome,
+        outcome: ActionOutcome,
     },
     Failed {
         receipt: ActionReceipt,
@@ -918,11 +973,11 @@ impl ActionResult {
             self,
             Self::Noop
                 | Self::Executed {
-                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                    outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                     ..
                 }
                 | Self::Executed {
-                    outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
+                    outcome: ActionOutcome::Act(ActOutcome::ToolCompleted { .. }),
                     ..
                 }
         )
@@ -1419,10 +1474,36 @@ impl ActionArbiter {
             Err(rejection) => return ActionResult::Rejected(rejection),
         };
         let mut cancellation_guard = DispatchReservationGuard::new(self, &receipt);
+        // **唯一的分流点。** 端口的两个方法各有自己的返回值类型，所以"这个动作该
+        // 调哪个方法"必须在编译期就定下来——这里靠 `port_call` 的**无兜底 match**
+        // 拿到带类型的载荷，而不是先调用再判断返回值对不对。
+        let port_call: std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ActionOutcome, ActionPortError>>
+                    + Send
+                    + '_,
+            >,
+        > = match action.port_call() {
+            crate::action::PortCall::Speak(speak) => Box::pin(async move {
+                port.execute_expression(speak)
+                    .await
+                    .map(PortAnswer::into_outcome)
+            }),
+            crate::action::PortCall::Act(tool) => {
+                Box::pin(async move { port.execute_act(tool).await.map(PortAnswer::into_outcome) })
+            }
+            // 沉默在派发之前就返回了（`PropertyAction::Noop` 那条早退）。真走到
+            // 这里说明有人绕过了它：什么都不做，也不要假装端口回答了什么。
+            crate::action::PortCall::Silence => Box::pin(async {
+                Ok(ActionOutcome::Deferred {
+                    reason: "silence".to_owned(),
+                })
+            }),
+        };
         let execution = match execution_deadline {
             Some((deadline, timeout)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(remaining, port.execute(&action)).await {
+                match tokio::time::timeout(remaining, port_call).await {
                     Ok(execution) => execution,
                     Err(_) => {
                         // The adapter future has been cancelled. Conservatively
@@ -1444,51 +1525,35 @@ impl ActionArbiter {
                     }
                 }
             }
-            None => port.execute(&action).await,
+            None => port_call.await,
         };
         // From this point on the result is available and no further await can
         // cancel the dispatch before its terminal state is recorded.
         cancellation_guard.disarm();
         match execution {
             Ok(outcome) => {
-                // **契约必须匹配**（台账 §6.4）：表达只产出表达的结果，作为只产出
-                // 作为的结果。宿主答非所问时既不能说它成功了、也不能说它失败了——
-                // 这一轮的结果**未知**。按不可重试的端口错误处理：与"平台报错"走
-                // 同一条安全路径（记终态、不重放），绝不落进任何"当作成功"的分支。
-                //
-                // 记账这一步不能省：预约已经占着幂等键，只 `return` 而不记终态会让
-                // 它一直挂着，直到容量淘汰——那是一个看不见的泄漏。
-                if !outcome.belongs_to(&action) {
-                    self.mark_terminal(&receipt, AdmittedTerminal::Failed);
-                    return ActionResult::Failed {
-                        receipt,
-                        error: ActionPortError::new(
-                            format!(
-                                "action port answered with a {} outcome for an action that is \
-                                 not in that contract; the result is unknown",
-                                outcome.contract_name(),
-                            ),
-                            false,
-                        ),
-                    };
-                }
                 // 终态由**契约**决定，不是由"哪些变体碰巧长这样"决定。
+                //
+                // 这里没有"形状对不对"的校验，因为**不可能不对**：端口是按
+                // `port_call` 给出的类型调用的，表达方法只能回表达的结果
+                // （`PortAnswer<ExpressionOutcome>`），作为方法只能回作为的结果。
+                // 台账 §6.4 要的"两套契约"，现在是签名而不是判据。
                 match &outcome {
-                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. })
-                    | ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }) => {
+                    ActionOutcome::Expression(ExpressionOutcome::Delivered { .. })
+                    | ActionOutcome::Act(ActOutcome::ToolCompleted { .. }) => {
                         self.mark_terminal(&receipt, AdmittedTerminal::Succeeded);
                     }
-                    ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                    ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                         ..
                     })
-                    | ActionPortOutcome::Act(ActOutcome::Indeterminate { .. }) => {
+                    | ActionOutcome::Act(ActOutcome::Indeterminate { .. }) => {
                         self.mark_terminal(&receipt, AdmittedTerminal::Indeterminate);
                     }
-                    ActionPortOutcome::Act(ActOutcome::ToolFailed { .. }) => {
+                    ActionOutcome::Act(ActOutcome::ToolFailed { .. }) => {
                         self.mark_terminal(&receipt, AdmittedTerminal::Failed);
                     }
                     // 共用的那一档：释放预约，什么都不留。
-                    ActionPortOutcome::Deferred { .. } => {
+                    ActionOutcome::Deferred { .. } => {
                         self.release_reservation(&receipt);
                     }
                 }
@@ -1511,10 +1576,10 @@ impl ActionArbiter {
 /// 两种契约都需要这一档：表达的不确定是"她可能说出去了"，作为的不确定是"动作
 /// 可能已经跑了"。它们要回答的问题不同，所以载荷也不同——以前这里对工具也返回
 /// 表达形状的载荷（一个只有 `conversation_id` 的"工具结果"）。
-fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionPortOutcome {
+fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionOutcome {
     match action.classify() {
         crate::action::ActionClass::Expression { .. } => {
-            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+            ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                 reason,
                 conversation_id: match action.scope() {
                     ActionScope::Conversation(conversation_id) => Some(conversation_id),
@@ -1523,13 +1588,13 @@ fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionPortOutco
             })
         }
         crate::action::ActionClass::Act { tool_name } => {
-            ActionPortOutcome::Act(ActOutcome::Indeterminate {
+            ActionOutcome::Act(ActOutcome::Indeterminate {
                 operation: tool_name.to_owned(),
                 reason,
             })
         }
         // `Noop` 在派发之前就返回了；真走到这里说明有人绕过了那条早退。
-        crate::action::ActionClass::Silence => ActionPortOutcome::Deferred { reason },
+        crate::action::ActionClass::Silence => ActionOutcome::Deferred { reason },
     }
 }
 
@@ -1557,7 +1622,7 @@ impl fmt::Display for AuthorizationFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::{ActionClass, ActionMetadata, SpeakAction};
+    use crate::action::{ActionClass, ActionMetadata, PortCall, SpeakAction};
     use crate::delivery::{DeliveryResolverFuture, DeliveryRoute};
     use crate::proactive::ProactiveMotive;
     use crate::{ConversationKind, MessageContent};
@@ -1571,16 +1636,14 @@ mod tests {
     }
 
     impl ActionPort for FakePort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::Expression(
-                    ExpressionOutcome::Delivered {
-                        external_reference: None,
-                        message_id: None,
-                        conversation_id: None,
-                    },
-                ))
+                Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                    external_reference: None,
+                    message_id: None,
+                    conversation_id: None,
+                }))
             })
         }
     }
@@ -2003,9 +2066,9 @@ mod tests {
     struct DeferredPort;
 
     impl ActionPort for DeferredPort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             Box::pin(async {
-                Ok(ActionPortOutcome::Deferred {
+                Ok(PortAnswer::Deferred {
                     reason: "temporarily offline".to_owned(),
                 })
             })
@@ -2017,10 +2080,10 @@ mod tests {
     }
 
     impl ActionPort for IndeterminatePort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::Expression(
+                Ok(PortAnswer::Outcome(
                     ExpressionOutcome::DeliveryIndeterminate {
                         reason: "transport outcome unknown".to_owned(),
                         conversation_id: None,
@@ -2036,7 +2099,13 @@ mod tests {
     }
 
     impl ActionPort for FailingPort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let retryable = self.retryable;
+            Box::pin(async move { Err(ActionPortError::new("adapter_failure", retryable)) })
+        }
+
+        fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let retryable = self.retryable;
             Box::pin(async move { Err(ActionPortError::new("adapter_failure", retryable)) })
@@ -2048,11 +2117,11 @@ mod tests {
     }
 
     impl ActionPort for PendingPort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
             let entered = Arc::clone(&self.entered);
             Box::pin(async move {
                 entered.notify_one();
-                pending::<Result<ActionPortOutcome, ActionPortError>>().await
+                pending::<Result<PortAnswer<ExpressionOutcome>, ActionPortError>>().await
             })
         }
     }
@@ -2119,9 +2188,7 @@ mod tests {
         assert!(matches!(
             first,
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Expression(
-                    ExpressionOutcome::DeliveryIndeterminate { .. }
-                ),
+                outcome: ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }),
                 ..
             }
         ));
@@ -2207,7 +2274,7 @@ mod tests {
                 .dispatch_at(action.clone(), &DeferredPort, now)
                 .await,
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Deferred { .. },
+                outcome: ActionOutcome::Deferred { .. },
                 ..
             }
         ));
@@ -2217,7 +2284,7 @@ mod tests {
         assert!(matches!(
             arbiter.dispatch_at(action, &delivered, now).await,
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                 ..
             }
         ));
@@ -2324,7 +2391,7 @@ mod tests {
         };
         let result = ActionResult::Executed {
             receipt,
-            outcome: ActionPortOutcome::Deferred {
+            outcome: ActionOutcome::Deferred {
                 reason: "offline".to_owned(),
             },
         };
@@ -2689,88 +2756,133 @@ mod tests {
         }
     }
 
-    /// §6.4 的矩阵本身：哪个形状属于哪个契约。
+    /// 分流点：表达走表达方法，作为走作为方法。
     ///
-    /// 这是纯判据，不经过派发——它保证两种出口形状在类型层面就是对立的，而不是
-    /// 碰巧每个宿主都写对了。`Deferred` 是唯一两边都能用的那一档。
-    #[test]
-    fn only_the_matching_contract_may_answer_an_action() {
-        let conversation_id = ConversationId::new();
-        let reply = ProposedAction::send_message(conversation_id, MessageContent::text("在吗"))
+    /// 拆开之后"错配"在**类型上**已经写不出来（`execute_expression` 只收
+    /// `SpeakAction`、只回 `ExpressionOutcome`；`execute_act` 只收 `ToolAction`、
+    /// 只回 `ActOutcome`）。剩下唯一可能错的地方就是**分流**——把一个工具送到表达
+    /// 方法上。这条测试用记录"哪个方法被调用过"的端口把它钉住。
+    #[tokio::test]
+    async fn each_action_goes_to_its_own_port_method() {
+        let now = Utc::now();
+        let port = ContractRecordingPort::default();
+        let tool_arbiter = tool_arbiter();
+
+        // 表达 → execute_expression，而且只有它被调用。
+        let reply = send_with_key(ConversationId::new(), "routing-reply", now);
+        let result = tool_arbiter.dispatch_at(reply, &port, now).await;
+        assert!(matches!(result, ActionResult::Executed { .. }));
+        assert_eq!(port.expression_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            port.act_calls.load(Ordering::SeqCst),
+            0,
+            "工具那条路不该被碰"
+        );
+
+        // 作为 → execute_act，而且只有它被调用。
+        let tool = tool_with_key("time.now", "routing-tool", now);
+        let result = tool_arbiter.dispatch_at(tool, &port, now).await;
+        assert!(matches!(result, ActionResult::Executed { .. }));
+        assert_eq!(port.expression_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(port.act_calls.load(Ordering::SeqCst), 1);
+
+        // 分类点本身也逐个钉住：它同时决定"是什么"和"走哪个方法"。
+        let reply = ProposedAction::send_message(ConversationId::new(), MessageContent::text("x"))
             .expect("valid reply");
+        assert!(matches!(reply.port_call(), PortCall::Speak(_)));
+        assert!(matches!(
+            reply.classify(),
+            ActionClass::Expression {
+                is_turn_output: true
+            }
+        ));
         let tool = ProposedAction::use_tool("time.now", "{}", ActionScope::Global)
             .expect("valid tool action");
-
-        let expression_shapes = [
-            ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
-                external_reference: None,
-                message_id: None,
-                conversation_id: Some(conversation_id),
-            }),
-            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
-                reason: "cancelled".to_owned(),
-                conversation_id: None,
-            }),
-        ];
-        let act_shapes = [
-            ActionPortOutcome::Act(ActOutcome::ToolCompleted {
-                operation: "time.now".to_owned(),
-                output: "12:00".to_owned(),
-            }),
-            ActionPortOutcome::Act(ActOutcome::ToolFailed {
-                operation: "time.now".to_owned(),
-                error_category: "unavailable".to_owned(),
-                detail: String::new(),
-            }),
-            ActionPortOutcome::Act(ActOutcome::Indeterminate {
-                operation: "time.now".to_owned(),
-                reason: "timed out".to_owned(),
-            }),
-        ];
-
-        for shape in &expression_shapes {
-            assert!(shape.belongs_to(&reply), "表达的形状必须能回答表达");
-            assert!(!shape.belongs_to(&tool), "表达的形状不能回答作为");
-        }
-        for shape in &act_shapes {
-            assert!(shape.belongs_to(&tool), "作为的形状必须能回答作为");
-            assert!(!shape.belongs_to(&reply), "作为的形状不能回答表达");
-        }
-        // 两种契约共用的一档：谁都能等一等。
-        let deferred = ActionPortOutcome::Deferred {
-            reason: "later".to_owned(),
-        };
-        assert!(deferred.belongs_to(&reply));
-        assert!(deferred.belongs_to(&tool));
+        assert!(matches!(tool.port_call(), PortCall::Act(_)));
+        assert!(matches!(
+            tool.classify(),
+            ActionClass::Act {
+                tool_name: "time.now"
+            }
+        ));
+        assert!(matches!(
+            ProposedAction::Noop.port_call(),
+            PortCall::Silence
+        ));
+        assert_eq!(ProposedAction::Noop.classify(), ActionClass::Silence);
     }
 
-    /// 答非所问必须 **fail-closed**：既不算成功，也不算"平台报错"。
-    ///
-    /// 这条守的正是 §6.4 想防的事——别让"沉默"和"报错"在某个分支上等价。宿主
-    /// 返回错配的形状时这一轮的结果**未知**：按不可重试的端口错误处理（释放预约），
-    /// 终态记 `Failed`，绝不落进任何"当作成功"的分支。
-    #[tokio::test]
-    async fn a_port_that_answers_with_the_wrong_contract_is_refused() {
-        let now = Utc::now();
-        let action = tool_with_key("time.now", "wrong-contract", now);
-        let action_id = action.action_id().expect("tool action has an id");
-        let arbiter = tool_arbiter();
-        let port = WrongContractPort {
-            calls: AtomicUsize::new(0),
-        };
+    /// 记录"端口的哪个方法被调用过"。
+    #[derive(Default)]
+    struct ContractRecordingPort {
+        expression_calls: AtomicUsize,
+        act_calls: AtomicUsize,
+    }
 
-        let result = arbiter.dispatch_at(action, &port, now).await;
-        assert!(
-            matches!(&result, ActionResult::Failed { error, .. }
-                if !error.retryable && error.category.contains("expression outcome")),
-            "答非所问必须按不可重试的契约违反处理: {result:?}"
-        );
-        // 端口只被调用一次：拒绝发生在结果解读处，不是重试。
-        assert_eq!(port.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            arbiter.terminal_outcome("wrong-contract", action_id),
-            Some(AdmittedTerminal::Failed)
-        );
+    impl ActionPort for ContractRecordingPort {
+        fn execute_expression<'a>(&'a self, speak: &'a SpeakAction) -> ExpressionPortFuture<'a> {
+            self.expression_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                    external_reference: None,
+                    message_id: None,
+                    conversation_id: speak.conversation_id(),
+                }))
+            })
+        }
+
+        fn execute_act<'a>(&'a self, tool: &'a ToolAction) -> ActPortFuture<'a> {
+            self.act_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                    operation: tool.tool_name.clone(),
+                    output: "ok".to_owned(),
+                }))
+            })
+        }
+    }
+
+    /// 契约违反**在类型上写不出来**——这条测试就是那句话的证据。
+    ///
+    /// 旧形态里"用一个表达形状回答工具动作"能编译，只能在派发时拒绝（那时有一条
+    /// 运行时校验）。现在端口的两个方法各要各的返回值，所以 `FixedOutcomePort`
+    /// 的两个字段类型不同：`expression: Option<PortAnswer<ExpressionOutcome>>` 与
+    /// `act: Option<PortAnswer<ActOutcome>>`。**没有**"哪个契约的形状"这种字段可填，
+    /// 也没有 `From<ExpressionOutcome> for ActOutcome` 可借——把一份表达的结果交到
+    /// 作为那一侧，不是"写错了"，是**没有语法能写**。
+    ///
+    /// 这条测试因此守的是签名本身：谁把两个方法的返回值改回同一个类型，谁就得先把
+    /// 这两个字段合并成一个——那一步会在这里红。
+    #[test]
+    fn the_two_contract_slots_have_different_types() {
+        fn expression_slot(port: &FixedOutcomePort) -> Option<&PortAnswer<ExpressionOutcome>> {
+            port.expression.as_ref()
+        }
+        fn act_slot(port: &FixedOutcomePort) -> Option<&PortAnswer<ActOutcome>> {
+            port.act.as_ref()
+        }
+
+        let port = FixedOutcomePort {
+            expression: Some(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: None,
+            })),
+            act: None,
+        };
+        assert!(expression_slot(&port).is_some());
+        assert!(act_slot(&port).is_none());
+        // 反过来也一样：两个槽位不能互相顶替（类型不同，换不了）。
+        let port = FixedOutcomePort {
+            expression: None,
+            act: Some(PortAnswer::Outcome(ActOutcome::ToolFailed {
+                operation: "time.now".to_owned(),
+                error_category: "x".to_owned(),
+                detail: String::new(),
+            })),
+        };
+        assert!(expression_slot(&port).is_none());
+        assert!(act_slot(&port).is_some());
     }
 
     /// 每一档出口形状落到哪一档终态。
@@ -2781,10 +2893,10 @@ mod tests {
     async fn each_outcome_shape_maps_to_its_own_terminal_state() {
         let now = Utc::now();
         // 表达那一侧：投递成功 / 投递不确定都是终态，Deferred 不留终态。
-        for (key, outcome, expected) in [
+        for (key, answer, expected) in [
             (
                 "expression-delivered",
-                ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                PortAnswer::Outcome(ExpressionOutcome::Delivered {
                     external_reference: None,
                     message_id: None,
                     conversation_id: None,
@@ -2793,15 +2905,15 @@ mod tests {
             ),
             (
                 "expression-indeterminate",
-                ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                PortAnswer::Outcome(ExpressionOutcome::DeliveryIndeterminate {
                     reason: "unknown".to_owned(),
                     conversation_id: None,
                 }),
                 Some(AdmittedTerminal::Indeterminate),
             ),
             (
-                "deferred",
-                ActionPortOutcome::Deferred {
+                "expression-deferred",
+                PortAnswer::Deferred {
                     reason: "later".to_owned(),
                 },
                 None,
@@ -2813,7 +2925,14 @@ mod tests {
                 ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
             );
             let result = arbiter
-                .dispatch_at(action, &FixedOutcomePort { outcome }, now)
+                .dispatch_at(
+                    action,
+                    &FixedOutcomePort {
+                        expression: Some(answer),
+                        act: None,
+                    },
+                    now,
+                )
                 .await;
             assert!(
                 matches!(result, ActionResult::Executed { .. }),
@@ -2857,7 +2976,8 @@ mod tests {
                 .dispatch_at(
                     action,
                     &FixedOutcomePort {
-                        outcome: ActionPortOutcome::Act(outcome),
+                        expression: None,
+                        act: Some(PortAnswer::Outcome(outcome)),
                     },
                     now,
                 )
@@ -2891,35 +3011,57 @@ mod tests {
         )
     }
 
-    /// 对任何动作都回一个**表达**形状——一次契约违反。
-    struct WrongContractPort {
-        calls: AtomicUsize,
-    }
-
-    impl ActionPort for WrongContractPort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
-                Ok(ActionPortOutcome::Expression(
-                    ExpressionOutcome::Delivered {
-                        external_reference: None,
-                        message_id: None,
-                        conversation_id: None,
-                    },
-                ))
-            })
-        }
-    }
-
-    /// 固定回一个出口形状，用来把"形状 → 终态"逐档钉住。
+    /// 固定回一个出口，用来把"出口 → 终态"逐档钉住。
+    ///
+    /// 两个契约各存一份，**没有**"哪个契约的形状"这种字段——那正是拆分要去掉的
+    /// 东西：这里存什么类型，就决定了这个端口能回答哪个动作。
+    #[derive(Default)]
     struct FixedOutcomePort {
-        outcome: ActionPortOutcome,
+        expression: Option<PortAnswer<ExpressionOutcome>>,
+        act: Option<PortAnswer<ActOutcome>>,
     }
 
     impl ActionPort for FixedOutcomePort {
-        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
-            let outcome = self.outcome.clone();
-            Box::pin(async move { Ok(outcome) })
+        fn execute_expression<'a>(&'a self, _action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
+            let answer = self
+                .expression
+                .clone()
+                .expect("expression answer was configured");
+            Box::pin(async move { Ok(answer) })
         }
+
+        fn execute_act<'a>(&'a self, _action: &'a ToolAction) -> ActPortFuture<'a> {
+            let answer = self.act.clone().expect("act answer was configured");
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    /// 一个什么都没实现的端口 = 一个什么都不支持的宿主。
+    ///
+    /// 两个方法的默认实现都是**拒绝**（不可重试的端口错误），不是"当作成功"：
+    /// 没有实现表达的宿主不该能让她以为话已经说出去了，没有实现作为的宿主也不该
+    /// 让一次工具调用看起来"完成了"。这条测试把两个默认值都钉住。
+    #[tokio::test]
+    async fn an_unimplemented_port_method_fails_closed() {
+        struct NothingPort;
+
+        impl ActionPort for NothingPort {}
+
+        let now = Utc::now();
+        let arbiter = tool_arbiter();
+
+        let reply = send_with_key(ConversationId::new(), "nothing-port-reply", now);
+        let result = arbiter.dispatch_at(reply, &NothingPort, now).await;
+        assert!(
+            matches!(&result, ActionResult::Failed { error, .. } if !error.retryable),
+            "没实现表达必须失败，不能当成说出来过: {result:?}"
+        );
+
+        let tool = tool_with_key("time.now", "nothing-port-tool", now);
+        let result = arbiter.dispatch_at(tool, &NothingPort, now).await;
+        assert!(
+            matches!(&result, ActionResult::Failed { error, .. } if !error.retryable),
+            "没实现作为必须失败，不能当成工具跑过: {result:?}"
+        );
     }
 }

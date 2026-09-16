@@ -759,6 +759,27 @@ impl ProposedAction {
         }
     }
 
+    /// Which port method this action goes to, with the payload that method takes.
+    ///
+    /// **This is the §1.2 classification point, and it is also the dispatch point.**
+    /// One `match` answers both questions on purpose: splitting them into two
+    /// matches would give them two chances to drift, and the cost of drift is an
+    /// action handed to the wrong contract.
+    ///
+    /// **It deliberately has no `_` arm** (see [`Self::classify`], which is a
+    /// projection of this one). Adding an action variant is a compile error here
+    /// until somebody decides, on the spot, whether it is an expression or an act
+    /// — and the two are not interchangeable: they have different port methods,
+    /// different outcome types and different failure semantics (台账 §6.4).
+    #[must_use]
+    pub const fn port_call(&self) -> PortCall<'_> {
+        match self {
+            Self::Speak(action) => PortCall::Speak(action),
+            Self::UseTool(action) => PortCall::Act(action),
+            Self::Noop => PortCall::Silence,
+        }
+    }
+
     /// The §1.2 classification point: what this action *is*, and which of its
     /// properties Core owns.
     ///
@@ -782,16 +803,30 @@ impl ProposedAction {
     /// which pins one line per variant.
     #[must_use]
     pub fn classify(&self) -> ActionClass<'_> {
-        match self {
-            Self::Speak(action) => ActionClass::Expression {
+        match self.port_call() {
+            PortCall::Speak(action) => ActionClass::Expression {
                 is_turn_output: action.is_turn_output,
             },
-            Self::UseTool(action) => ActionClass::Act {
+            PortCall::Act(action) => ActionClass::Act {
                 tool_name: &action.tool_name,
             },
-            Self::Noop => ActionClass::Silence,
+            PortCall::Silence => ActionClass::Silence,
         }
     }
+}
+
+/// 这个动作走端口的哪一个方法，以及那个方法要的载荷。
+///
+/// 端口的两个方法各有自己的返回值类型，所以"该调哪个"必须由带类型的载荷决定，
+/// 而不是调用之后再检查结果的形状——那样错配就是**可表达**的，只能靠运行时拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortCall<'a> {
+    /// [`ActionPort::execute_expression`](crate::ActionPort::execute_expression)
+    Speak(&'a SpeakAction),
+    /// [`ActionPort::execute_act`](crate::ActionPort::execute_act)
+    Act(&'a ToolAction),
+    /// 沉默：不调用端口。
+    Silence,
 }
 
 /// The §1.2 verdict for one proposed action.

@@ -380,6 +380,21 @@ Deferred { reason }                                             // 两者共用
 > 作为侧因此第一次有了自己的"结果未知"（`ActOutcome::Indeterminate`），事件类别名
 > 也从 `delivery_indeterminate` 改成它自己的 `tool_indeterminate`——**工具超时不再
 > 冒用投递的说法**。
+>
+> **再进一步（同一次收口的第二步）：错配现在在类型上写不出来。** 当时那版还留着
+> 运行时的形状校验，因为端口只有一个 `execute(&ProposedAction)`。现在端口是两个
+> 方法：
+>
+> ```rust
+> fn execute_expression(&self, &SpeakAction) -> ExpressionPortFuture   // 只回 ExpressionOutcome
+> fn execute_act(&self, &ToolAction)          -> ActPortFuture          // 只回 ActOutcome
+> ```
+>
+> 共同的"此刻不行"由 `PortAnswer::{Outcome, Deferred}` 承载（泛型在外，`Deferred`
+> 仍只有一份）。分流点是唯一的 [`ProposedAction::port_call`]，无兜底 match；
+> **把一份表达的结果交到作为那一侧不是"写错了"，是没有语法能写**——试过，编译错误
+> 是 `E0308 mismatched types`（见 §13.2 第八步的变异记录）。运行时的形状校验因此
+> 删掉了：不可能发生的事不需要判据，留着它还多一条测不到的路径。
 
 ### 6.5 "作为"不能变成垃圾桶
 
@@ -919,6 +934,34 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   ④ 作为的不确定冒用投递类别名 → 契约区分测试变红；⑤ 把共用的 `Deferred` 拆成只认
   表达 → 编译失败 `non-exhaustive patterns`（无兜底 match 生效）。
 
+**第八步（用户点名加做）：端口拆成两个方法，错配在类型上不可表达**
+
+- `ActionPort` 从 `execute(&ProposedAction) -> Result<ActionOutcome, _>` 变成
+  `execute_expression(&SpeakAction) -> Result<PortAnswer<ExpressionOutcome>, _>` 与
+  `execute_act(&ToolAction) -> Result<PortAnswer<ActOutcome>, _>`。共同的那一档
+  `Deferred` 由 `PortAnswer<T>` 承载，**仍然只有一份**（泛型在包裹层外面）。
+- 记录出口的类型也跟着改名：`ActionPortOutcome` → **`ActionOutcome`**。名字原来
+  指着"端口返回的东西"，而端口已经不返回它了——留着就是下一个"名不副实"。
+- `ProposedAction::port_call()` 是**唯一的分流点**（无兜底 match），
+  `classify()` 变成它的投影；§1.2.1 要的"逼人决定"因此集中在**一处**而不是两处。
+- **两个方法的默认实现都是拒绝**（不可重试的端口错误），不是"当作成功"：没实现
+  表达的宿主不该能让她以为话已经说出去了。测试
+  `an_unimplemented_port_method_fails_closed` 把两个默认值都钉住。
+- 删掉了第七步那个运行时形状校验（`belongs_to`）。理由：**不可能发生的事不需要
+  判据**，留着它只会多一条永远走不到的路径、且无法测试。它的守卫转移到了签名上。
+- 迁移规模：**42 个 `ActionPort` 实现全部改写**（每个从"一个 match 分派"变成"各自
+  实现自己的契约"）；两个契约的助手函数（QQ 适配器的 `send_to_destination*` /
+  `place_reach_out_call` / `execute_tool` / `recorded_delivery_outcome`）也按契约
+  分了返回类型。顺带修掉三处"用同一个 body 顶替两个契约"的测试端口——那正是旧形态
+  才允许的写法。
+- **变异验证（4 处）**：① 去掉 `port_call` 的一个分支 → 编译失败
+  `non-exhaustive patterns`（分流点的机制）；② 把表达分流到"沉默"（能编译、但分流
+  错）→ `each_action_goes_to_its_own_port_method` 变红；③ 默认实现改成"成功"→
+  fail-closed 测试变红；④ **把 `SpeakAction` 送进 `execute_act`** → 编译失败
+  `E0308 mismatched types`——**这条就是"不可表达"的直接证据**。
+- 对外行为零变化：所有既有测试（含宿主侧 1194 条）一行断言没改就是全绿；唯一的
+  语义变化来自第七步（`tool_indeterminate` 类别名）。
+
 ### 13.3 红旗、跳过项与遗留
 
 **明确没做（红旗，未请示）**
@@ -955,12 +998,8 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
    产出，但仍在 `yunxi_decision_records.record` 与 `yunxi_executive_snapshots.snapshot`
    里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是收口之后唯一"名不副实"
    的 Core 类型。
-2. **出口类型已拆开，但错配仍然"可表达"**：`ActionPortOutcome` 分了两种契约（见 §6.4
-   的注记），派发时会按契约 fail-closed 拒绝答非所问的形状——但**编译期拦不住**它，
-   因为 `ActionPort::execute(&ProposedAction)` 对所有动作是同一个方法。要让错配在类型上
-   不可表达，得把端口改成两个方法（`execute_expression` / `execute_act`），那要重写 42 个
-   端口实现并改动投递边界——**本次没做**，留作独立决定。今天的行为保证是"运行时拒绝 +
-   测试钉住"，这对一个宿主接口是够的（宿主是仓内代码，不是不可信输入）。
+2. ~~出口类型已拆开，但错配仍然"可表达"~~ —— **第八步已经做掉了**：端口是两个方法，
+   错配在类型上不可表达（见 §6.4 的注记与 §13.2 第八步）。
 3. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
    `ReachOutDeliveryOutcome`、`PlannedPrivateReachOut`、`send_reach_out`、
    `compatibility_reach_out_key`。**决定保留**：它们命名的是"主动接触"这个流程（决定、

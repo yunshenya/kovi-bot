@@ -31,13 +31,12 @@ use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 use yunxi_core::{
-    ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError, ActionPortFuture,
-    ActionPortOutcome, ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId,
-    ConversationKind, ConversationMemberStore, DeliveryResolutionError, DeliveryResolver,
-    DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, ExpressionOutcome,
-    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
-    MAX_TOOL_RESULT_CHARS, MessageContent, MessageId, PlatformId, ProposedAction, SpeakAction,
-    SpeakTarget, ToolAction,
+    ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
+    ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId, ConversationKind,
+    ConversationMemberStore, DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture,
+    DeliveryRoute, EnvironmentCapabilities, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
+    MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
+    MessageId, PlatformId, PortAnswer, ProposedAction, SpeakAction, SpeakTarget, ToolAction,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -323,7 +322,7 @@ impl QqActionAdapter {
 
     /// 一次"用电话主动接触"的投递。
     ///
-    /// 映射到 `ActionPortOutcome` 的划分是刻意的：
+    /// 映射到 `ActionOutcome` 的划分是刻意的：
     /// - 拿到 AVSDK 回执 = 邀请真的发出去了 → `Delivered`（"她联系上了他"这件事成立）；
     /// - 桥受理了却没回执 → `DeliveryIndeterminate`（跨过了不可逆边界，但无法证明平台收了）；
     /// - 正在通话中 → `Deferred`（等这通结束还能再来，不是失败）；
@@ -335,7 +334,7 @@ impl QqActionAdapter {
     async fn place_reach_out_call(
         &self,
         speak: &yunxi_core::SpeakAction,
-    ) -> Result<ActionPortOutcome, ActionPortError> {
+    ) -> Result<PortAnswer<ExpressionOutcome>, ActionPortError> {
         // 走到这里说明动作是"说给某个人"（`SpeakTarget::Person`），构造时就把
         // 目标类型钉住了，所以这里不会落空。
         let person = speak
@@ -363,28 +362,28 @@ impl QqActionAdapter {
         )
         .await
         {
-            crate::qq_call::DialOutcome::Dialed => Ok(ActionPortOutcome::Expression(
-                ExpressionOutcome::Delivered {
+            crate::qq_call::DialOutcome::Dialed => {
+                Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
                     external_reference: Some("qq_call".to_string()),
                     message_id: None,
                     conversation_id: Some(route.conversation_id),
-                },
-            )),
-            crate::qq_call::DialOutcome::NoReceipt => Ok(ActionPortOutcome::Expression(
+                }))
+            }
+            crate::qq_call::DialOutcome::NoReceipt => Ok(PortAnswer::Outcome(
                 ExpressionOutcome::DeliveryIndeterminate {
                     reason: "call_no_avsdk_receipt".to_string(),
                     conversation_id: Some(route.conversation_id),
                 },
             )),
-            crate::qq_call::DialOutcome::AlreadyInCall => Ok(ActionPortOutcome::Deferred {
+            crate::qq_call::DialOutcome::AlreadyInCall => Ok(PortAnswer::Deferred {
                 reason: "call_already_in_progress".to_string(),
             }),
             // 静默时段与频次都是"此刻不行、以后可以"：报 Deferred 让主动接触按自己的
             // 冷却重排，而不是记成永久失败。报成非重试错误会让这次机会直接作废。
-            crate::qq_call::DialOutcome::QuietHours => Ok(ActionPortOutcome::Deferred {
+            crate::qq_call::DialOutcome::QuietHours => Ok(PortAnswer::Deferred {
                 reason: "call_quiet_hours".to_string(),
             }),
-            crate::qq_call::DialOutcome::RateLimited => Ok(ActionPortOutcome::Deferred {
+            crate::qq_call::DialOutcome::RateLimited => Ok(PortAnswer::Deferred {
                 reason: "call_rate_limited".to_string(),
             }),
             crate::qq_call::DialOutcome::BridgeUnavailable(error) => {
@@ -635,14 +634,14 @@ impl QqActionAdapter {
     async fn send_to_destination_with_retry(
         &self,
         context: QqSendContext<'_>,
-    ) -> Result<ActionPortOutcome, ActionPortError> {
+    ) -> Result<PortAnswer<ExpressionOutcome>, ActionPortError> {
         retry_definitely_not_sent(|| self.send_to_destination(context)).await
     }
 
     async fn send_to_destination(
         &self,
         context: QqSendContext<'_>,
-    ) -> Result<ActionPortOutcome, ActionPortError> {
+    ) -> Result<PortAnswer<ExpressionOutcome>, ActionPortError> {
         let QqSendContext {
             revalidation_target,
             expected_destination,
@@ -663,7 +662,7 @@ impl QqActionAdapter {
             kovi::log::info!(
                 "Yunxi Core input recalled: conversation_id={expected_conversation_id} action=discard"
             );
-            return Ok(ActionPortOutcome::Deferred {
+            return Ok(PortAnswer::Deferred {
                 reason: "input_recalled_before_delivery".to_string(),
             });
         }
@@ -709,7 +708,7 @@ impl QqActionAdapter {
                         "这一轮没有任何可发送内容，投递已放弃: conversation_id={expected_conversation_id} sticker={:?}",
                         content.sticker_label()
                     );
-                    return Ok(ActionPortOutcome::Deferred {
+                    return Ok(PortAnswer::Deferred {
                         reason: "empty_visible_delivery".to_string(),
                     });
                 }
@@ -728,13 +727,13 @@ impl QqActionAdapter {
             Ok(precommit) => precommit,
             Err(OutgoingCommitRejection::Stale) => {
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "outgoing_superseded_before_revalidation".to_string(),
                 });
             }
             Err(OutgoingCommitRejection::DuplicateIdempotency) => {
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::Expression(
+                return Ok(PortAnswer::Outcome(
                     ExpressionOutcome::DeliveryIndeterminate {
                         reason: "outgoing_duplicate_idempotency_key".to_string(),
                         conversation_id: Some(expected_conversation_id),
@@ -779,7 +778,7 @@ impl QqActionAdapter {
         };
         // 路由与授权是最后两个 await，各自前面再续一次租。
         if !precommit.renew().await {
-            return Ok(ActionPortOutcome::Deferred {
+            return Ok(PortAnswer::Deferred {
                 reason: "outgoing_superseded_before_route_revalidation".to_string(),
             });
         }
@@ -809,7 +808,7 @@ impl QqActionAdapter {
                 drop(route_guard);
                 mark_outgoing_failed(outgoing).await;
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "delivery_route_changed_before_commit".to_string(),
                 });
             }
@@ -880,7 +879,7 @@ impl QqActionAdapter {
             drop(route_guard);
             drop(precommit);
             crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-            return Ok(ActionPortOutcome::Deferred {
+            return Ok(PortAnswer::Deferred {
                 reason: "mind_snapshot_changed_before_commit".to_string(),
             });
         };
@@ -892,7 +891,7 @@ impl QqActionAdapter {
                 drop(authorization);
                 drop(route_guard);
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "outgoing_superseded_before_commit".to_string(),
                 });
             }
@@ -900,7 +899,7 @@ impl QqActionAdapter {
                 drop(authorization);
                 drop(route_guard);
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::Expression(
+                return Ok(PortAnswer::Outcome(
                     ExpressionOutcome::DeliveryIndeterminate {
                         reason: "outgoing_duplicate_idempotency_key".to_string(),
                         conversation_id: Some(conversation_id),
@@ -928,7 +927,7 @@ impl QqActionAdapter {
                     recorded_delivery_outcome(status, external_message_id, conversation_id)?;
                 if matches!(
                     outcome,
-                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. })
+                    PortAnswer::Outcome(ExpressionOutcome::Delivered { .. })
                 ) {
                     committed.mark_sent().await;
                 } else {
@@ -963,7 +962,7 @@ impl QqActionAdapter {
                 kovi::log::warn!("transport timeout could not be marked Unknown: {ledger_error}");
             }
             drop(committed);
-            return Ok(ActionPortOutcome::Expression(
+            return Ok(PortAnswer::Outcome(
                 ExpressionOutcome::DeliveryIndeterminate {
                     reason: "qq_transport_timeout".to_string(),
                     conversation_id: Some(expected_conversation_id),
@@ -1011,7 +1010,7 @@ impl QqActionAdapter {
                         );
                     }
                     drop(committed);
-                    return Ok(ActionPortOutcome::Expression(
+                    return Ok(PortAnswer::Outcome(
                         ExpressionOutcome::DeliveryIndeterminate {
                             reason: "qq_send_indeterminate".to_owned(),
                             conversation_id: Some(conversation_id),
@@ -1054,13 +1053,11 @@ impl QqActionAdapter {
                 "Yunxi outbound message mapping could not be persisted after QQ delivery: {error}"
             );
         }
-        Ok(ActionPortOutcome::Expression(
-            ExpressionOutcome::Delivered {
-                external_reference: Some(format!("qq-message:{message_id}")),
-                message_id: Some(core_message_id),
-                conversation_id: Some(conversation_id),
-            },
-        ))
+        Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+            external_reference: Some(format!("qq-message:{message_id}")),
+            message_id: Some(core_message_id),
+            conversation_id: Some(conversation_id),
+        }))
     }
 
     async fn prepared_outgoing(
@@ -1112,7 +1109,7 @@ impl QqActionAdapter {
     async fn execute_tool(
         &self,
         action: &ToolAction,
-    ) -> Result<ActionPortOutcome, ActionPortError> {
+    ) -> Result<PortAnswer<ActOutcome>, ActionPortError> {
         let Some(claim) = self
             .tool_turns
             .claim_with_context(
@@ -1123,7 +1120,7 @@ impl QqActionAdapter {
             )
             .await
         else {
-            return Ok(ActionPortOutcome::Deferred {
+            return Ok(PortAnswer::Deferred {
                 reason: "tool_turn_capability_missing".to_string(),
             });
         };
@@ -1132,7 +1129,7 @@ impl QqActionAdapter {
             let source_message_id = claim.source_message_id;
             let allowance = claim.allowance;
             let Some(registry) = tool_registry() else {
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_registry_unavailable".to_string(),
                 });
             };
@@ -1179,13 +1176,13 @@ impl QqActionAdapter {
                     (route.conversation_id, destination)
                 }
                 ActionScope::Global => {
-                    return Ok(ActionPortOutcome::Deferred {
+                    return Ok(PortAnswer::Deferred {
                         reason: "global_tool_scope_requires_host_context".to_string(),
                     });
                 }
             };
             if ticket.scope() != expected_destination.reply_scope() {
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_turn_capability_scope_mismatch".to_string(),
                 });
             }
@@ -1208,7 +1205,7 @@ impl QqActionAdapter {
                 Ok(user_id) if user_id == actor_user_id => user_id,
                 Ok(_) => {
                     drop(route_guard);
-                    return Ok(ActionPortOutcome::Deferred {
+                    return Ok(PortAnswer::Deferred {
                         reason: "tool_actor_route_changed_before_commit".to_string(),
                     });
                 }
@@ -1262,7 +1259,7 @@ impl QqActionAdapter {
                 }
                 Ok(_) => {
                     drop(route_guard);
-                    return Ok(ActionPortOutcome::Deferred {
+                    return Ok(PortAnswer::Deferred {
                         reason: "tool_route_changed_before_commit".to_string(),
                     });
                 }
@@ -1273,7 +1270,7 @@ impl QqActionAdapter {
             };
             if ticket.scope() != destination.reply_scope() {
                 drop(route_guard);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_turn_capability_route_mismatch".to_string(),
                 });
             }
@@ -1314,21 +1311,21 @@ impl QqActionAdapter {
             else {
                 drop(group_authorization);
                 drop(route_guard);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "mind_snapshot_changed_before_tool_effect".to_string(),
                 });
             };
             if !mark_active(ticket).await {
                 drop(group_authorization);
                 drop(route_guard);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_turn_capability_stale_before_commit".to_string(),
                 });
             }
             if !is_current(ticket).await {
                 drop(group_authorization);
                 drop(route_guard);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_turn_capability_stale_at_effect_boundary".to_string(),
                 });
             }
@@ -1358,7 +1355,7 @@ impl QqActionAdapter {
                 drop(mind_delivery_permit);
                 drop(group_authorization);
                 drop(route_guard);
-                return Ok(ActionPortOutcome::Deferred {
+                return Ok(PortAnswer::Deferred {
                     reason: "tool_allowance_rejected_at_effect_boundary".to_string(),
                 });
             }
@@ -1387,7 +1384,7 @@ impl QqActionAdapter {
                 .await;
             drop(mind_delivery_permit);
             if result.succeeded {
-                return Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
+                return Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
                     operation: action.tool_name.clone(),
                     output: bounded_core_tool_text(
                         &result.content,
@@ -1396,7 +1393,7 @@ impl QqActionAdapter {
                     ),
                 }));
             }
-            Ok(ActionPortOutcome::Act(ActOutcome::ToolFailed {
+            Ok(PortAnswer::Outcome(ActOutcome::ToolFailed {
                 operation: action.tool_name.clone(),
                 error_category: "tool_execution_failed".to_string(),
                 detail: bounded_core_tool_text(
@@ -1464,16 +1461,16 @@ impl ChannelAdapter for QqActionAdapter {
 }
 
 impl ActionPort for QqActionAdapter {
-    fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
+    fn execute_expression<'a>(
+        &'a self,
+        speak: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
         Box::pin(async move {
-            match action {
-                ProposedAction::Speak(speak) => match speak.target {
-                    // 回复：落点已经是会话本身。
-                    SpeakTarget::Conversation(conversation_id) => {
-                        let destination = match self
-                            .resolve_conversation_destination(conversation_id)
-                            .await
-                        {
+            match speak.target {
+                // 回复：落点已经是会话本身。
+                SpeakTarget::Conversation(conversation_id) => {
+                    let destination =
+                        match self.resolve_conversation_destination(conversation_id).await {
                             Ok(destination) => destination,
                             Err(error) => {
                                 release_prepared_action(&speak.content, speak.idempotency_key())
@@ -1481,47 +1478,45 @@ impl ActionPort for QqActionAdapter {
                                 return Err(error);
                             }
                         };
-                        let reply_to = speak.reply_to;
-                        let Some(outgoing) = self
-                            .prepared_outgoing(
-                                destination.reply_scope(),
-                                &speak.content,
-                                speak.idempotency_key(),
-                                false,
-                            )
-                            .await
-                        else {
-                            return Ok(ActionPortOutcome::Deferred {
-                                reason: "outgoing_not_prepared".to_string(),
-                            });
-                        };
-                        self.send_to_destination_with_retry(QqSendContext {
-                            revalidation_target: DeliveryRevalidationTarget::Conversation(
-                                conversation_id,
-                            ),
-                            expected_destination: destination,
-                            content: &speak.content,
-                            reply_to,
-                            expected_conversation_id: conversation_id,
-                            idempotency_key: speak.idempotency_key(),
-                            outgoing,
-                        })
+                    let reply_to = speak.reply_to;
+                    let Some(outgoing) = self
+                        .prepared_outgoing(
+                            destination.reply_scope(),
+                            &speak.content,
+                            speak.idempotency_key(),
+                            false,
+                        )
                         .await
+                    else {
+                        return Ok(PortAnswer::Deferred {
+                            reason: "outgoing_not_prepared".to_string(),
+                        });
+                    };
+                    self.send_to_destination_with_retry(QqSendContext {
+                        revalidation_target: DeliveryRevalidationTarget::Conversation(
+                            conversation_id,
+                        ),
+                        expected_destination: destination,
+                        content: &speak.content,
+                        reply_to,
+                        expected_conversation_id: conversation_id,
+                        idempotency_key: speak.idempotency_key(),
+                        outgoing,
+                    })
+                    .await
+                }
+                // 主动接触一个人：先把人解析成一个当前可投递的会话。
+                SpeakTarget::Person(person_id) => {
+                    // 媒介是电话：走外呼通道，**不**落回消息。
+                    //
+                    // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
+                    // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
+                    // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
+                    if speak.medium.rings_peer() {
+                        return self.place_reach_out_call(speak).await;
                     }
-                    // 主动接触一个人：先把人解析成一个当前可投递的会话。
-                    SpeakTarget::Person(person_id) => {
-                        // 媒介是电话：走外呼通道，**不**落回消息。
-                        //
-                        // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
-                        // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
-                        // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
-                        if speak.medium.rings_peer() {
-                            return self.place_reach_out_call(speak).await;
-                        }
-                        let (route, destination) = match self
-                            .resolve_person_destination(person_id)
-                            .await
-                        {
+                    let (route, destination) =
+                        match self.resolve_person_destination(person_id).await {
                             Ok(resolved) => resolved,
                             Err(error) => {
                                 release_prepared_action(&speak.content, speak.idempotency_key())
@@ -1529,43 +1524,39 @@ impl ActionPort for QqActionAdapter {
                                 return Err(ActionPortError::new(error.to_string(), true));
                             }
                         };
-                        let Some(outgoing) = self
-                            .prepared_outgoing(
-                                destination.reply_scope(),
-                                &speak.content,
-                                speak.idempotency_key(),
-                                true,
-                            )
-                            .await
-                        else {
-                            return Ok(ActionPortOutcome::Deferred {
-                                reason: "outgoing_not_prepared".to_string(),
-                            });
-                        };
-                        self.send_to_destination_with_retry(QqSendContext {
-                            revalidation_target: DeliveryRevalidationTarget::Person(person_id),
-                            expected_destination: destination,
-                            content: &speak.content,
-                            reply_to: None,
-                            expected_conversation_id: route.conversation_id,
-                            idempotency_key: speak.idempotency_key(),
-                            outgoing,
-                        })
+                    let Some(outgoing) = self
+                        .prepared_outgoing(
+                            destination.reply_scope(),
+                            &speak.content,
+                            speak.idempotency_key(),
+                            true,
+                        )
                         .await
-                    }
-                },
-                ProposedAction::UseTool(action) => self.execute_tool(action).await,
-                // 承诺不从这里过：未结之事与目标由 Core 在状态更新阶段自己写
-                // （`CoreServices::with_open_loops` / `with_goals`，见 bridge）。
-                ProposedAction::Noop => Ok(ActionPortOutcome::Expression(
-                    ExpressionOutcome::Delivered {
-                        external_reference: None,
-                        message_id: None,
-                        conversation_id: None,
-                    },
-                )),
+                    else {
+                        return Ok(PortAnswer::Deferred {
+                            reason: "outgoing_not_prepared".to_string(),
+                        });
+                    };
+                    self.send_to_destination_with_retry(QqSendContext {
+                        revalidation_target: DeliveryRevalidationTarget::Person(person_id),
+                        expected_destination: destination,
+                        content: &speak.content,
+                        reply_to: None,
+                        expected_conversation_id: route.conversation_id,
+                        idempotency_key: speak.idempotency_key(),
+                        outgoing,
+                    })
+                    .await
+                }
             }
         })
+    }
+
+    fn execute_act<'a>(
+        &'a self,
+        action: &'a yunxi_core::ToolAction,
+    ) -> yunxi_core::ActPortFuture<'a> {
+        Box::pin(async move { self.execute_tool(action).await })
     }
 
     fn release_unexecuted<'a>(&'a self, action: &'a ProposedAction) -> ActionPortReleaseFuture<'a> {
@@ -1699,18 +1690,16 @@ fn recorded_delivery_outcome(
     status: DeliveryStatus,
     external_message_id: Option<i64>,
     conversation_id: ConversationId,
-) -> Result<ActionPortOutcome, ActionPortError> {
+) -> Result<PortAnswer<ExpressionOutcome>, ActionPortError> {
     match status {
-        DeliveryStatus::Sent => Ok(ActionPortOutcome::Expression(
-            ExpressionOutcome::Delivered {
-                external_reference: external_message_id
-                    .map(|message_id| format!("qq-message:{message_id}")),
-                message_id: None,
-                conversation_id: Some(conversation_id),
-            },
-        )),
+        DeliveryStatus::Sent => Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+            external_reference: external_message_id
+                .map(|message_id| format!("qq-message:{message_id}")),
+            message_id: None,
+            conversation_id: Some(conversation_id),
+        })),
         DeliveryStatus::Prepared | DeliveryStatus::Committed | DeliveryStatus::Unknown => Ok(
-            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+            PortAnswer::Outcome(ExpressionOutcome::DeliveryIndeterminate {
                 reason: format!("durable_delivery_already_{status}"),
                 conversation_id: Some(conversation_id),
             }),
@@ -2066,7 +2055,7 @@ mod tests {
     use kovi::bot::message::Segment;
     use kovi::serde_json::json;
     use yunxi_core::{
-        ActionPortOutcome, ConversationId, ConversationKind, ExpressionOutcome, MessageContent,
+        ConversationId, ConversationKind, ExpressionOutcome, MessageContent, PortAnswer,
     };
 
     fn ids(values: &[&str]) -> Vec<String> {
@@ -2521,7 +2510,7 @@ mod tests {
         ] {
             assert!(matches!(
                 recorded_delivery_outcome(status, None, conversation_id),
-                Ok(ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                Ok(PortAnswer::Outcome(ExpressionOutcome::DeliveryIndeterminate {
                     conversation_id: Some(actual),
                     ..
                 })) if actual == conversation_id
@@ -2529,7 +2518,7 @@ mod tests {
         }
         assert!(matches!(
             recorded_delivery_outcome(DeliveryStatus::Sent, Some(42), conversation_id),
-            Ok(ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+            Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
                 external_reference: Some(reference),
                 conversation_id: Some(actual),
                 ..

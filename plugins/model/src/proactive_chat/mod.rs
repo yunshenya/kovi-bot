@@ -26,7 +26,7 @@ use rand::prelude::IndexedRandom;
 use std::sync::Arc;
 use std::time::Duration;
 use yunxi_core::{
-    ActionPortOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
+    ActionOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
     ExpressionOutcome, MessageContent, ProactiveOpportunity, ProposedAction, SpeakAction,
     SpeakMedium,
 };
@@ -51,12 +51,12 @@ pub mod startup;
 
 pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
 
-fn bridge_reach_out_outcome(outcome: &ActionPortOutcome) -> ReachOutDeliveryOutcome {
+fn bridge_reach_out_outcome(outcome: &ActionOutcome) -> ReachOutDeliveryOutcome {
     match outcome {
-        ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }) => {
+        ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }) => {
             ReachOutDeliveryOutcome::Delivered
         }
-        ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }) => {
+        ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }) => {
             ReachOutDeliveryOutcome::Indeterminate
         }
         _ => ReachOutDeliveryOutcome::Failed,
@@ -1056,7 +1056,7 @@ mod tests {
         prepared_grace_duration,
     };
     use std::time::Duration;
-    use yunxi_core::{ActionPortOutcome, ExpressionOutcome};
+    use yunxi_core::{ActionOutcome, ExpressionOutcome};
 
     #[test]
     fn skipped_main_admin_decision_does_not_start_global_cooldown() {
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn indeterminate_reach_out_suppresses_retry_without_confirming_memory() {
-        let outcome = bridge_reach_out_outcome(&ActionPortOutcome::Expression(
+        let outcome = bridge_reach_out_outcome(&ActionOutcome::Expression(
             ExpressionOutcome::DeliveryIndeterminate {
                 reason: "response channel cancelled".to_owned(),
                 conversation_id: None,

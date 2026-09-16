@@ -23,8 +23,8 @@ pub use state::{
     MAX_CLI_OPEN_LOOPS, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_CLI_PEOPLE, MAX_CLI_STATE_BYTES,
 };
 use yunxi_core::{
-    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
-    ActionPortError, ActionPortFuture, ActionPortOutcome, ActionRejection, ActionResult,
+    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor,
+    ActionOutcome, ActionPort, ActionPortError, ActionRejection, ActionResult,
     AutonomousConversationTickEvent, AutonomousTurnDisposition, AutonomyPolicy, CognitiveRuntime,
     CognitiveTurnObserver, ConversationId, ConversationKind, ConversationLifecycle,
     ConversationLifecycleError, ConversationTurnDirective, CoreServices, DecisionDisposition,
@@ -230,7 +230,10 @@ impl FakeEnvironment {
 }
 
 impl ActionPort for FakeEnvironment {
-    fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
+    fn execute_expression<'a>(
+        &'a self,
+        action: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
         let action = action.clone();
         Box::pin(async move {
             let mut deliveries = self
@@ -238,12 +241,9 @@ impl ActionPort for FakeEnvironment {
                 .lock()
                 .expect("fake environment lock poisoned");
             let sequence = deliveries.len() + 1;
-            let conversation_id = match &action {
-                ProposedAction::Speak(speak) => speak.conversation_id(),
-                ProposedAction::UseTool(_) | ProposedAction::Noop => None,
-            };
-            deliveries.push(action);
-            Ok(ActionPortOutcome::Expression(
+            let conversation_id = action.conversation_id();
+            deliveries.push(ProposedAction::Speak(action));
+            Ok(yunxi_core::PortAnswer::Outcome(
                 ExpressionOutcome::Delivered {
                     external_reference: Some(format!("fake-delivery-{sequence}")),
                     message_id: Some(yunxi_core::MessageId::new()),
@@ -859,7 +859,7 @@ fn response_from_actions(
             ActionResult::Noop => {}
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                    ActionOutcome::Expression(ExpressionOutcome::Delivered {
                         external_reference, ..
                     }),
                 ..
@@ -873,24 +873,24 @@ fn response_from_actions(
                 }
             }
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Deferred { reason },
+                outcome: ActionOutcome::Deferred { reason },
                 ..
             } => {
                 deferred_reason.get_or_insert(reason);
             }
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { reason, .. }),
+                outcome: ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { reason, .. }),
                 ..
             } => {
                 deferred_reason.get_or_insert_with(|| format!("delivery_indeterminate:{reason}"));
             }
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. })
-                    | ActionPortOutcome::Act(ActOutcome::ToolFailed { .. })
+                    ActionOutcome::Act(ActOutcome::ToolCompleted { .. })
+                    | ActionOutcome::Act(ActOutcome::ToolFailed { .. })
                     // 结果未知的工具同样是**作为**的结果，不是"她说了什么"：
                     // 它不进可见投递，也不该被当成宿主延迟的理由（台账 §6.4）。
-                    | ActionPortOutcome::Act(ActOutcome::Indeterminate { .. }),
+                    | ActionOutcome::Act(ActOutcome::Indeterminate { .. }),
                 ..
             } => {
                 // Tool results are observations for a later planner turn, not
@@ -932,10 +932,25 @@ impl<E> ActionPort for CliActionPort<'_, E>
 where
     E: ActionPort,
 {
-    fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
-        // 承诺不从这里过：未结之事与目标由 Core 在状态更新阶段自己写
-        // （`CoreServices::with_open_loops` 就是上面那个 `core_state`）。
-        self.environment.execute(action)
+    fn execute_expression<'a>(
+        &'a self,
+        action: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
+        self.environment.execute_expression(action)
+    }
+
+    fn execute_act<'a>(
+        &'a self,
+        action: &'a yunxi_core::ToolAction,
+    ) -> yunxi_core::ActPortFuture<'a> {
+        self.environment.execute_act(action)
+    }
+
+    fn release_unexecuted<'a>(
+        &'a self,
+        action: &'a ProposedAction,
+    ) -> yunxi_core::ActionPortReleaseFuture<'a> {
+        self.environment.release_unexecuted(action)
     }
 }
 
@@ -1042,7 +1057,7 @@ mod tests {
             vec![
                 ActionResult::Executed {
                     receipt: receipt.clone(),
-                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                    outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered {
                         external_reference: Some("message-1".to_owned()),
                         message_id: None,
                         conversation_id: Some(conversation_id),
@@ -1050,7 +1065,7 @@ mod tests {
                 },
                 ActionResult::Executed {
                     receipt,
-                    outcome: ActionPortOutcome::Deferred {
+                    outcome: ActionOutcome::Deferred {
                         reason: "state_busy".to_owned(),
                     },
                 },
@@ -1088,11 +1103,11 @@ mod tests {
         };
 
         for outcome in [
-            ActionPortOutcome::Act(ActOutcome::ToolCompleted {
+            ActionOutcome::Act(ActOutcome::ToolCompleted {
                 operation: "time.now".to_owned(),
                 output: "12:00".to_owned(),
             }),
-            ActionPortOutcome::Act(ActOutcome::ToolFailed {
+            ActionOutcome::Act(ActOutcome::ToolFailed {
                 operation: "time.now".to_owned(),
                 error_category: "unavailable".to_owned(),
                 detail: "clock unavailable".to_owned(),

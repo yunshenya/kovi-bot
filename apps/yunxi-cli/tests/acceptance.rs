@@ -12,10 +12,10 @@ use yunxi_cli::{
     JournalRecord, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_JOURNAL_INPUT_BYTES,
 };
 use yunxi_core::{
-    ActOutcome, ActionPort, ActionPortError, ActionPortFuture, ActionPortOutcome, AutonomyPolicy,
-    ConversationId, ConversationTurnDirective, DecisionDisposition, DecisionPlan,
-    ExpressionOutcome, MessageContent, ModelBackend as CoreModelBackend, OpenLoopDraft,
-    OpenLoopKind, OpenLoopOwner, OpenLoopStore, PlannerInput, ProposedAction, WorldEventKind,
+    ActOutcome, ActionPort, AutonomyPolicy, ConversationId, ConversationTurnDirective,
+    DecisionDisposition, DecisionPlan, ExpressionOutcome, MessageContent,
+    ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore,
+    PlannerInput, ProposedAction, WorldEventKind,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -624,29 +624,34 @@ struct ToolEnvironment {
 }
 
 impl ActionPort for ToolEnvironment {
-    fn execute<'a>(&'a self, action: &'a ProposedAction) -> ActionPortFuture<'a> {
-        let action = action.clone();
+    fn execute_expression<'a>(
+        &'a self,
+        speak: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
         Box::pin(async move {
-            match &action {
-                ProposedAction::UseTool(tool) => {
-                    self.executions
-                        .lock()
-                        .expect("tool environment lock poisoned")
-                        .push(tool.tool_name.clone());
-                    Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
-                        operation: tool.tool_name.clone(),
-                        output: "晴，24 度".to_owned(),
-                    }))
-                }
-                ProposedAction::Speak(speak) => Ok(ActionPortOutcome::Expression(
-                    ExpressionOutcome::Delivered {
-                        external_reference: Some("tool-env-delivery".to_owned()),
-                        message_id: Some(yunxi_core::MessageId::new()),
-                        conversation_id: speak.conversation_id(),
-                    },
-                )),
-                _ => Err(ActionPortError::new("unsupported action", false)),
-            }
+            Ok(yunxi_core::PortAnswer::Outcome(
+                ExpressionOutcome::Delivered {
+                    external_reference: Some("tool-env-delivery".to_owned()),
+                    message_id: Some(yunxi_core::MessageId::new()),
+                    conversation_id: speak.conversation_id(),
+                },
+            ))
+        })
+    }
+
+    fn execute_act<'a>(
+        &'a self,
+        tool: &'a yunxi_core::ToolAction,
+    ) -> yunxi_core::ActPortFuture<'a> {
+        Box::pin(async move {
+            self.executions
+                .lock()
+                .expect("tool environment lock poisoned")
+                .push(tool.tool_name.clone());
+            Ok(yunxi_core::PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                operation: tool.tool_name.clone(),
+                output: "晴，24 度".to_owned(),
+            }))
         })
     }
 }

@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arbiter::{ActOutcome, ActionPortOutcome, ActionResult};
+use crate::arbiter::{ActOutcome, ActionOutcome, ActionResult};
 use crate::executive::{ExpectationStatus, ExpectedEventPattern};
 use crate::intent::CognitiveIntent;
 
@@ -122,14 +122,14 @@ impl WorkingAttemptOutcome {
     pub fn from_result(tool: &str, result: &ActionResult) -> Self {
         match result {
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { output, .. }),
+                outcome: ActionOutcome::Act(ActOutcome::ToolCompleted { output, .. }),
                 ..
             } => Self::Succeeded {
                 summary: bounded(output, MAX_WORKING_RESULT_CHARS),
             },
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::Act(ActOutcome::ToolFailed {
+                    ActionOutcome::Act(ActOutcome::ToolFailed {
                         error_category,
                         detail,
                         ..
@@ -517,7 +517,7 @@ mod tests {
     fn every_action_result_maps_to_a_definite_outcome() {
         let completed = ActionResult::Executed {
             receipt: receipt(),
-            outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted {
+            outcome: ActionOutcome::Act(ActOutcome::ToolCompleted {
                 operation: "web.search".to_owned(),
                 output: "found 3 results".to_owned(),
             }),
@@ -554,7 +554,7 @@ mod tests {
         // nor failure.
         let unrelated = ActionResult::Executed {
             receipt: receipt(),
-            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+            outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: None,
                 message_id: None,
                 conversation_id: None,
