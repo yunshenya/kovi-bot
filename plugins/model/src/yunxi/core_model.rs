@@ -23,6 +23,7 @@ use crate::model::{
 // 会漂开。
 use crate::model::tool_access::CALL_TOOL_NAME;
 use crate::sticker_library::TOOL_NAME as STICKER_TOOL_NAME;
+use crate::yunxi::host_perception;
 use crate::yunxi::identity_store::PostgresIdentityStore;
 use crate::yunxi::intrinsic_runtime::IntrinsicHostRuntime;
 use crate::yunxi::mind_runtime::{
@@ -40,10 +41,10 @@ use std::hash::Hash;
 use std::sync::Arc;
 use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 use yunxi_core::{
-    ActionCapability, ActionScope, AttachmentKind, CognitiveIntent, ConversationId,
-    ConversationKind, ConversationTurnDirective, DecisionDisposition, DecisionPlan, EventType,
-    IdentityStoreError, InteractionCues, IntrinsicGenerationControl, MessageContent, MessageId,
-    MindDecisionProjection, MindDecisionReference, MindInfluenceMode, ModelBackend,
+    ActionCapability, ActionScope, AttachmentKind, AttentionDisposition, CognitiveIntent,
+    ConversationId, ConversationKind, ConversationTurnDirective, DecisionDisposition, DecisionPlan,
+    EventType, IdentityStoreError, InteractionCues, IntrinsicGenerationControl, MessageContent,
+    MessageId, MindDecisionProjection, MindDecisionReference, MindInfluenceMode, ModelBackend,
     ModelBackendError, ModelBackendFuture, PersonId, PlannerInput, ProactiveMotive,
     StateUpdateProposal, TextInferenceRequest, ToolNotificationPolicy, VisionInferenceRequest,
     WorldEventKind, apply_interaction_cues, evolve_interaction_state,
@@ -2682,11 +2683,10 @@ fn baseline_disposition(input: &PlannerInput) -> DecisionDisposition {
         | WorldEventKind::AutonomousConversationTick(_)
         | WorldEventKind::ToolCompleted(_)
         | WorldEventKind::ToolFailed(_) => DecisionDisposition::Reply,
-        // 她自己拨出去、对方没接：这是唯一该由她收尾的通话结局。别的一律沉默——
-        // 通话本身已经发生过了，没有需要她补的话。
-        WorldEventKind::CallEnded(call)
-            if call.initiated_by_self && call.outcome == yunxi_core::CallOutcome::Unanswered =>
-        {
+        // 宿主声明的种类：档位由宿主在构造事件时声明，这里只读它，不重新判一遍
+        // （判据写在 `host_perception`，只有那一份）。被声明为"必办"、而且声明过任务
+        // 提示的种类才产出一条可见回复——比如她自己拨出去没接的那通电话。
+        WorldEventKind::HostDeclared(host) if host_perception::wants_a_visible_reply(host) => {
             DecisionDisposition::Reply
         }
         _ => DecisionDisposition::Silent,
@@ -4540,9 +4540,11 @@ impl KoviModelBackend {
             WorldEventKind::AutonomousConversationTick(_) => {
                 self.context_for_scope(input.event.scope()).await
             }
-            // 通话事件按人挂：外呼没接时那条"改发消息"的收尾 reply 要能落回同一个会话，
-            // 否则计划生成了却没有目的地。
-            WorldEventKind::CallEnded(_) => self.context_for_scope(input.event.scope()).await,
+            // 宿主声明的知觉按作用域挂：外呼没接时那条"改发消息"的收尾 reply 要能落回
+            // 同一个会话，否则计划生成了却没有目的地。
+            WorldEventKind::HostDeclared(host) if host_perception::wants_a_visible_reply(host) => {
+                self.context_for_scope(input.event.scope()).await
+            }
             WorldEventKind::ToolCompleted(tool) if tool.requires_follow_up => {
                 self.context_for_scope(input.event.scope()).await
             }
@@ -6009,25 +6011,22 @@ impl ModelBackend for KoviModelBackend {
                         false,
                     )
                 }
-                WorldEventKind::CallEnded(_) => {
-                    let WorldEventKind::CallEnded(call) = input.event.kind() else {
-                        unreachable!("call-ended arm must contain its payload")
-                    };
-                    // 只有"她自己拨出去、对方没接"需要她做点什么：改发一条消息是自然的
-                    // 收尾。通了话、名单外婉拒、别人打来的电话结束了——都只是记下来，
-                    // 不该为它花一轮（她刚说完话，没什么可补的）。
-                    if !(call.initiated_by_self
-                        && call.outcome == yunxi_core::CallOutcome::Unanswered)
-                    {
+                WorldEventKind::HostDeclared(host)
+                    if host.attention() == AttentionDisposition::MustHandle =>
+                {
+                    // 档位与话术都来自宿主自己的声明（`host_perception`）：Core 只知道
+                    // "这件事该占她多少注意力"，所以这里不再问"这是什么事件"。声明过任务
+                    // 提示的种类才有一句话要说，其余的在"必办"档下也只是让她想一轮。
+                    let Some(prompt) = host_perception::task_prompt(host.kind()) else {
                         return Ok(DecisionPlan::silent());
-                    }
+                    };
                     let Some(reply_target) = due_reply_target(input.event.scope()) else {
                         return Ok(DecisionPlan::silent());
                     };
                     (
                         None,
                         reply_target,
-                        "你刚才主动打了一通语音电话，但没能接通，这通已经结束了。要不要改成发一条消息由你决定：可以自然地说一句刚才想找他，也可以完全不提这通电话。现在不适合打扰就什么都不说。".to_owned(),
+                        prompt.to_owned(),
                         OutgoingSource::Proactive,
                         false,
                     )
@@ -8711,6 +8710,45 @@ mod tests {
         assert_eq!(parsed.incoming_impact, None);
         assert_eq!(parsed.conversation_directive, None);
         assert!(parsed.mind_candidates.interest.is_none());
+    }
+
+    /// 宿主声明的知觉种类：该不该产出一条可见回复，只由声明决定。
+    ///
+    /// 这是迁移之后新增的守卫——原先那三处判据（基线档、路由、提示词）各自读一个 Core
+    /// 类型，而通话那一路在宿主侧其实没有测试；现在判据只剩 `host_perception` 一份，
+    /// 这里钉住它确实被基线档读到。
+    #[test]
+    fn host_declared_perceptions_decide_their_own_reply_baseline() {
+        use crate::yunxi::host_perception::{CallOutcome, call_ended_event};
+
+        let person_id = PersonId::new();
+        let call_ended = |initiated_by_self, outcome| {
+            PlannerInput::new(
+                call_ended_event(person_id, initiated_by_self, outcome, 0),
+                yunxi_core::PlannerStateSnapshot::empty(),
+            )
+        };
+
+        // 她自己拨出去、没接：该由她收尾（改成发一条消息），基线是"回"。
+        assert_eq!(
+            baseline_disposition(&call_ended(true, CallOutcome::Unanswered)),
+            yunxi_core::DecisionDisposition::Reply
+        );
+        // 别人打来的、名单外婉拒、话已经通过了的：记下来就够了，不产出一句话。
+        for quiet in [
+            (true, CallOutcome::Completed),
+            (true, CallOutcome::Refused),
+            (false, CallOutcome::Completed),
+            (false, CallOutcome::Unanswered),
+            (false, CallOutcome::Refused),
+        ] {
+            assert_eq!(
+                baseline_disposition(&call_ended(quiet.0, quiet.1)),
+                yunxi_core::DecisionDisposition::Silent,
+                "{:?} 不该产出一条可见回复",
+                quiet
+            );
+        }
     }
 
     #[test]

@@ -5,10 +5,11 @@ use chrono::Utc;
 use kovi::tokio::time::timeout;
 use std::time::Duration;
 use yunxi_core::{
-    Admission, CallOutcome, EventPriority, EventScope, GoalCompletedEvent, GoalState,
-    GoalUpdatedEvent, IdentityStore, InteractionCues, InteractionCuesObservedEvent, WorldEvent,
-    WorldEventKind,
+    Admission, EventPriority, EventScope, GoalCompletedEvent, GoalState, GoalUpdatedEvent,
+    IdentityStore, InteractionCues, InteractionCuesObservedEvent, WorldEvent, WorldEventKind,
 };
+
+use super::host_perception::CallOutcome;
 
 const RELIABLE_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const NORMAL_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -83,16 +84,11 @@ pub(crate) async fn record_call_ended(
         "Yunxi call ended: peer={peer_uin} person={person_id} self_initiated={initiated_by_self} outcome={} duration_secs={duration_secs}",
         outcome.as_str(),
     );
-    let event = WorldEvent::new(
-        Utc::now(),
-        EventScope::Person { person_id },
-        EventPriority::Normal,
-        WorldEventKind::CallEnded(yunxi_core::CallEndedEvent {
-            peer: person_id,
-            initiated_by_self,
-            outcome,
-            duration_secs,
-        }),
+    let event = super::host_perception::call_ended_event(
+        person_id,
+        initiated_by_self,
+        outcome,
+        duration_secs,
     );
     match timeout(
         projection_timeout(EventPriority::Normal),

@@ -137,6 +137,10 @@ impl CompactEvent {
                     .map_or_else(String::new, crate::MessageContent::history_text),
                 WorldEventKind::ToolFailed(tool) => tool.error_category.clone(),
                 WorldEventKind::ActionFailed(action) => action.error_category.clone(),
+                // 宿主声明的种类**自带一句摘要**（台账 §1.3）。它必须留在这里——声明的
+                // 意义就是把"Core 不认识的这件事"用宿主自己的话带进上下文；丢掉摘要，
+                // 留下来的就只有一个 Core 同样不认识的名字。
+                WorldEventKind::HostDeclared(host) => host.summary().to_owned(),
                 _ => String::new(),
             })
             .filter(|value| !value.is_empty())
@@ -708,6 +712,89 @@ mod tests {
             max_compact_text_chars: 4,
             max_compact_text_bytes: 8,
         }
+    }
+
+    fn generous_limits() -> WorkingStateConfig {
+        WorkingStateConfig {
+            max_global_events: 4,
+            max_conversations: 2,
+            max_conversation_events: 4,
+            max_active_people: 2,
+            max_open_loop_refs: 2,
+            max_compact_text_chars: 128,
+            max_compact_text_bytes: 512,
+        }
+    }
+
+    fn host_declared(
+        conversation_id: ConversationId,
+        attention: crate::AttentionDisposition,
+        summary: &str,
+    ) -> WorldEvent {
+        WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Normal,
+            WorldEventKind::HostDeclared(
+                crate::HostDeclaredEvent::new("qq.call.ended", attention, summary)
+                    .expect("fixture declaration should be valid"),
+            ),
+        )
+    }
+
+    /// 宿主声明的种类带着**它自己写的那句摘要**进工作状态。
+    ///
+    /// 声明通道的意义就是把"Core 不认识的这件事"用宿主的话带进这一轮；丢掉摘要，
+    /// 留下来的就只有一个 Core 同样不认识的名字（台账 §1.3）。
+    #[test]
+    fn a_host_declared_event_carries_its_summary_into_the_context() {
+        let mut state = WorkingState::new(generous_limits()).expect("valid limits");
+        let conversation = ConversationId::new();
+        let attention = AttentionSystem;
+        let event = host_declared(
+            conversation,
+            crate::AttentionDisposition::ObserveOnly,
+            "她自己拨出的语音通话没能接通，已经结束了",
+        );
+        state
+            .observe(&event, attention.evaluate(&event))
+            .expect("valid observation");
+
+        let snapshot = state
+            .conversation(conversation)
+            .expect("conversation state");
+        let compact = snapshot.recent_events.last().expect("retained observation");
+        assert_eq!(compact.event_type, crate::EventType::HostDeclared);
+        assert_eq!(
+            compact.text.as_deref(),
+            Some("她自己拨出的语音通话没能接通，已经结束了"),
+            "宿主写的摘要必须留在工作状态里，而不是只留一个种类名字"
+        );
+
+        // 它仍然受工作状态自己的长度上限约束——摘要不是一条绕过边界的通道。
+        let mut tight = WorkingState::new(limits()).expect("valid limits");
+        let bounded = host_declared(
+            conversation,
+            crate::AttentionDisposition::ObserveOnly,
+            "她自己拨出的语音通话没能接通，已经结束了",
+        );
+        tight
+            .observe(&bounded, attention.evaluate(&bounded))
+            .expect("valid observation");
+        let compact = tight
+            .conversation(conversation)
+            .expect("conversation state")
+            .recent_events
+            .last()
+            .expect("retained observation")
+            .text
+            .clone()
+            .expect("bounded summary");
+        assert!(
+            compact.chars().count() <= 4,
+            "摘要必须照工作状态的字符上限截断，实际 {:?}",
+            compact
+        );
     }
 
     #[test]

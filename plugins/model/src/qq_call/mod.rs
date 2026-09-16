@@ -24,6 +24,7 @@ mod vad;
 
 use crate::config;
 use crate::model::{MessageDestination, OutgoingSource, send_tracked_message_with_revalidation};
+use crate::yunxi::host_perception::CallOutcome;
 use bridge::{BridgeClient, CallPhase, CallState};
 use diagnostics::{caller_label, phase_description};
 use session::caller_is_allowed;
@@ -598,18 +599,14 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
 ///   拨号前就查过名单）；
 /// - 进过房 → `Completed`；
 /// - 其余 → `Unanswered`（外呼没接 / 来电漏接）。
-fn call_outcome(
-    initiated_by_self: bool,
-    allowed: Option<bool>,
-    connected: bool,
-) -> yunxi_core::CallOutcome {
+fn call_outcome(initiated_by_self: bool, allowed: Option<bool>, connected: bool) -> CallOutcome {
     if !initiated_by_self && allowed == Some(false) {
-        return yunxi_core::CallOutcome::Refused;
+        return CallOutcome::Refused;
     }
     if connected {
-        yunxi_core::CallOutcome::Completed
+        CallOutcome::Completed
     } else {
-        yunxi_core::CallOutcome::Unanswered
+        CallOutcome::Unanswered
     }
 }
 
@@ -889,7 +886,7 @@ mod tests {
     #[test]
     fn call_outcomes_are_classified_honestly() {
         use super::call_outcome;
-        use yunxi_core::CallOutcome;
+        use crate::yunxi::host_perception::CallOutcome;
 
         // 进了房就是通了话，不管是谁打来的。
         assert_eq!(

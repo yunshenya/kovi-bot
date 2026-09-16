@@ -865,51 +865,6 @@ pub struct ActionFailedEvent {
     pub error_category: String,
 }
 
-/// 一通 QQ 语音电话结束了。
-///
-/// 为什么这件事必须成为 Core 的事件、而不是只留在宿主日志里：它是**她自己做过的事**，
-/// 而她之后要能拿它推理——"半小时前刚打给他、没接，先别再打""昨天电话里答应了他"。
-/// 没有事件，这些推理在认知层无从发生，通话就只是一段谁也不记得的插曲。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallEndedEvent {
-    /// 通话对端。
-    pub peer: PersonId,
-    /// 这通是不是**我们**拨出去的。
-    ///
-    /// 区分它是因为两者的收尾不同：外呼没人接，她该考虑改发一条消息；别人打来的
-    /// 电话结束了，记下来就够了。
-    pub initiated_by_self: bool,
-    pub outcome: CallOutcome,
-    /// 通话时长（秒）。没接通就是 0。
-    pub duration_secs: u64,
-}
-
-/// 一通电话是怎么结束的。
-///
-/// 只分三种是有意的：桥对**外呼**一律回 `ended`，它自己也分不出"对方拒接"和
-/// "接通后很快挂断"（见 `docs/qq-call.md`）。编一个更细的枚举会把猜测说成事实。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallOutcome {
-    /// 真的通了话。
-    Completed,
-    /// 没接通：外呼没等到回执，或来电漏接。
-    Unanswered,
-    /// 通话名单外，根本没进入对话。
-    Refused,
-}
-
-impl CallOutcome {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Unanswered => "unanswered",
-            Self::Refused => "refused",
-        }
-    }
-}
-
 /// A proposed action that was refused before a host attempted a side effect.
 ///
 /// Rejections are events as well as return values so callers can feed the
@@ -930,9 +885,11 @@ pub struct ActionRejectedEvent {
 /// exactly as it decides a tool's reach from the host's declared effect.
 ///
 /// Adding a new perception kind therefore costs Core **zero** edits: one
-/// declaration plus one event. Compare `CallEnded`, which cost 6–8 Core edits
-/// (`WorldEventKind` variant + `EventType` variant + `event_type()` mapping +
-/// attention tier + `baseline_disposition` + prompt branch + persisted value).
+/// declaration plus one event. `CallEnded` is the proof: it used to be a
+/// dedicated Core variant (perception kind + payload type + outcome enum +
+/// `EventType` spelling + attention branch + prompt branch + persisted value,
+/// 6–8 edits), and it now travels through this channel with no Core-side
+/// vocabulary at all — the QQ host owns the kind name, the tier and the prose.
 ///
 /// The names below are deliberately *not* Core's business: `kind` is a key the
 /// host owns and Core only bounds and carries, and `summary` is prose Core
@@ -1029,7 +986,6 @@ pub enum WorldEventKind {
     ActionSucceeded(ActionSucceededEvent),
     ActionFailed(ActionFailedEvent),
     ActionRejected(ActionRejectedEvent),
-    CallEnded(CallEndedEvent),
     /// 宿主声明的种类（台账 §1.3）。Core 不认识它，只按声明的属性对待它。
     HostDeclared(HostDeclaredEvent),
     IdleTick,
@@ -1056,7 +1012,6 @@ impl WorldEventKind {
             Self::ActionSucceeded(_) => EventType::ActionSucceeded,
             Self::ActionFailed(_) => EventType::ActionFailed,
             Self::ActionRejected(_) => EventType::ActionRejected,
-            Self::CallEnded(_) => EventType::CallEnded,
             Self::HostDeclared(_) => EventType::HostDeclared,
             Self::IdleTick => EventType::IdleTick,
             Self::MaintenanceTick => EventType::MaintenanceTick,
@@ -1083,7 +1038,14 @@ pub enum EventType {
     ActionSucceeded,
     ActionFailed,
     ActionRejected,
-    /// 一通语音电话结束（来电或外呼）。
+    /// **历史取值，没有人再产出它**：通话结束这个知觉种类已经迁到宿主声明通道
+    /// （`"qq.call.ended"`，见 `docs/qq-call.md`），核心侧连变体都不再有了。
+    ///
+    /// 保留这一个取值是为了**读旧快照**：有界工作状态里存的是 `EventType`，部署前
+    /// 那个二进制完全可能刚写过一条 `call_ended`，删掉它会让那一行整份快照读不出来。
+    /// 与 `DecisionActionKind` 的四个历史取值同一个道理（台账 §5.2）：不改写历史，
+    /// 也不假装它没发生过。生产库实测 0 行（2026-09-16），但风险不为零——旧二进制
+    /// 会一直写到部署那一刻。
     CallEnded,
     /// 宿主声明的种类。**具体是哪一种由载荷里的名字携带**：`EventType` 是
     /// "这一类"，它保持 `Copy`，而线上取值一个没动（台账 §7 第六步）。
@@ -2360,6 +2322,8 @@ mod tests {
             (EventType::ActionSucceeded, "action_succeeded"),
             (EventType::ActionFailed, "action_failed"),
             (EventType::ActionRejected, "action_rejected"),
+            // 已经没有人产出这个取值了（通话结束走宿主声明通道），但**旧快照里可能还有**，
+            // 所以线上拼写不能动：它是读取兼容的一部分，不是待清理的遗留。
             (EventType::CallEnded, "call_ended"),
             (EventType::IdleTick, "idle_tick"),
             (EventType::MaintenanceTick, "maintenance_tick"),
