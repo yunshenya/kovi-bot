@@ -428,6 +428,37 @@ pub(crate) struct ModelMemoryRequest {
     pub(crate) importance: u8,
 }
 
+/// 往 Core 的长期记忆里写一条**属于某个人**的记忆（按 QQ 号解析成 person 作用域）。
+///
+/// 给"发生在别处、但内容属于这个人"的事实用——目前是通话记录。**必须写进 Core 的
+/// 记忆库**：生产回复路径读的是它，而 legacy 那份只服务旧路径（Core 侧的兼容读路径
+/// 按台账 §15 已删）。只写 legacy 的后果就是"刚通过电话，她一点都不记得"
+/// （2026-09-16 用户实测：私聊与群聊都问不出来）。
+pub(crate) async fn remember_person_memory(
+    user_id: i64,
+    content: &str,
+    kind: MemoryKind,
+    importance: u8,
+    tags: &[&str],
+) -> anyhow::Result<()> {
+    let identities = super::identity_store()
+        .ok_or_else(|| anyhow::anyhow!("身份存储不可用，无法归属这条记忆"))?;
+    let external = super::qq::person(user_id)?;
+    let person_id = identities.resolve_external_identity(&external).await?;
+    let store = super::memory_store().ok_or_else(|| anyhow::anyhow!("记忆存储不可用"))?;
+    write_memory(
+        store.as_ref(),
+        MemoryScope::Person(person_id),
+        content,
+        kind,
+        importance,
+        Utc::now(),
+        tags,
+    )
+    .await?;
+    Ok(())
+}
+
 /// 解析 `memory.remember` 的参数。
 ///
 /// 模型给的值一律当作不可信输入：正文必填且收口、kind 只认白名单（不认识就报错，

@@ -2530,12 +2530,28 @@ async fn archive_call(
         };
         body.push_str(&format!("{speaker}：{}\n", turn.text));
     }
+    // 两处都写，因为读的人不同：
+    // - **Core 的记忆库**（生产回复路径读它）：不写这里，她"刚通过电话"在私聊里也答不出来；
+    // - legacy 那份（旧路径与旁路工具仍读）。
+    // 以前只写 legacy，所以刚通过电话她一点都不记得（2026-09-16 用户实测）。
+    let summary = format!(
+        "[QQ语音通话记录] 结束原因：{end_reason}\n{}",
+        body.trim_end()
+    );
+    if let Err(error) = crate::yunxi::memory_writeback::remember_person_memory(
+        caller,
+        &summary,
+        yunxi_core::MemoryKind::Conversation,
+        7,
+        &["qq_call"],
+    )
+    .await
+    {
+        eprintln!("[ERROR] QQ 通话记录写入 Core 记忆失败: {error}");
+    }
     let entry = MemoryEntry {
         id: format!("qq-call-{}", uuid::Uuid::new_v4()),
-        content: format!(
-            "[QQ语音通话记录] 结束原因：{end_reason}\n{}",
-            body.trim_end()
-        ),
+        content: summary,
         timestamp: chrono::Local::now(),
         memory_type: MemoryType::Conversation,
         importance: 7,
