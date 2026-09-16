@@ -260,9 +260,8 @@ pub async fn group_message_event(event: Arc<GroupMsgEvent>, bot: Arc<RuntimeBot>
         ConversationCoordinator::begin_incoming(ReplyScope::Group(event.group_id)).await;
     crate::model::llm_trace::with_purpose(
         "group_reply",
-        // 这条是 `#[allow(dead_code)]` 的历史直连入口，没有 Core 的路由前抽签：
-        // 闸门结论交给入站闸门现场判定（`None`）。
-        group_message_event_after_ingress(event, bot, admission, None),
+        // 这条是 `#[allow(dead_code)]` 的历史直连入口，入站闸门现场判定点名。
+        group_message_event_after_ingress(event, bot, admission),
     )
     .await;
     ConversationCoordinator::abandon_incoming(admission).await;
@@ -350,22 +349,21 @@ const GROUP_DIRECT_RESPONSE_RETRY_DELAYS_MS: [u64; 3] = [200, 500, 1000];
 
 /// 一条 Core 所有的群消息能不能占用入站与模型额度：与 Host 链路同一份额度。
 ///
-/// `gate_admitted` 是路由前那次点名概率闸门的结论（`true` = 这条点名她被放行）。
+/// `directly_addressed` 是"这条消息在点名她"的原始判据（结构化 at / 正文叫名字）。
 /// 点名她的消息不进"按人限流 + 120 秒整段封锁"：那是对她说的请求，被静默吞掉
 /// 正是"她不回我"最伤的形态（线上 2026-09-14 20:44：不忻一分钟发了 48 条，
 /// 之后 4 次 `[at] 说句话` 全部被整段封锁吃掉，他以为被拉黑了）。
 ///
-/// 但**被关系闸门拦下的点名不再享受这份豁免**（2026-09-16）：她已经按关系选择
-/// 了这一轮不回，那条消息就不该再拿到"点名特权"——否则一个她本就不怎么理的
-/// 人可以无上限地 @ 她，每次都要走一遍入站、观察与模型判定。它按普通群消息
-/// 计入按人限流即可（20 条/60 秒 + 120 秒冷却），额度与群里其他人完全一样。
+/// 这个判据曾经是"关系概率闸门之后"的结论：被关系拦下的点名不再享受点名豁免
+/// （2026-09-16 引入）。那道门已按用户口径整个拆掉——**点名就是点名**，关系只作
+/// 她判断的依据，不再由代码替她静默任何人——所以这里回到原始判据。
 ///
-/// 连发点名封锁不在这里：那条判定只认闸门放行的点名，由路由前的
+/// 连发点名封锁不在这里：那条判定只认 at / 正文点名，由路由前的
 /// [`suppress_repeat_direct_trigger`] 统一执行。
 pub(crate) async fn should_suppress_core_group_message(
     event: &GroupMsgEvent,
     bot: &RuntimeBot,
-    gate_admitted: bool,
+    directly_addressed: bool,
 ) -> bool {
     let sender_is_admin = is_bot_admin(bot, event.user_id);
     should_suppress(
@@ -373,7 +371,7 @@ pub(crate) async fn should_suppress_core_group_message(
             group_id: event.group_id,
             user_id: event.user_id,
         },
-        sender_is_admin || gate_admitted,
+        sender_is_admin || directly_addressed,
     )
     .await
 }
@@ -381,9 +379,8 @@ pub(crate) async fn should_suppress_core_group_message(
 /// 连发点名封锁：同一个人在一个窗口里反复点名她（超过 `direct_rate_limit` 次）
 /// 后，接下来 `direct_spam_cooldown_secs` 内他的点名一律静默。
 ///
-/// 只由**闸门放行**的点名调用（2026-09-16 用户口径）：被关系拦下的点名她已经
-/// 选择不回，再记一笔会把她一次"这一轮不回"滚成"接下来两分钟 @ 她都不理"，
-/// 用户看到的就是故意不理人。引用她那一路仍沿用原来的口径（见调用点）。
+/// 由路由前那一档统一调用，只认 at / 正文点名（纯引用她那一支由 Host 链路按
+/// 同一条消息另判，见 [`group_message_event_after_ingress`]）。
 pub(crate) async fn suppress_repeat_direct_trigger(group_id: i64, user_id: i64) -> bool {
     if should_suppress_direct_trigger(group_id, user_id).await {
         println!(
@@ -399,7 +396,6 @@ pub(crate) async fn group_message_event_after_ingress(
     event: Arc<GroupMsgEvent>,
     bot: Arc<RuntimeBot>,
     initial_admission: IncomingAdmission,
-    addressed_reply_gate: Option<bool>,
 ) {
     let ingress = initial_admission.ticket;
     let group_id = event.group_id;
@@ -411,6 +407,10 @@ pub(crate) async fn group_message_event_after_ingress(
     let bounded_message = bounded_input(event.borrow_text().unwrap_or_default());
     let message = bounded_message.as_str();
     let sender_is_admin = is_bot_admin(&bot, event.user_id);
+    // "这条消息在点名她"的原始判据（结构化 at / 正文叫名字），与 Core 侧
+    // `should_suppress_core_group_message` 同一口径。引用她需要异步解析，不在这里判。
+    let directly_addressed = message_at_self(&event.message, event.self_id)
+        || text_mentions_bot(message);
     let restricted_command = is_restricted_command(message);
     if restricted_command {
         println!(
@@ -512,15 +512,13 @@ pub(crate) async fn group_message_event_after_ingress(
         );
     }
     // 与 Core 侧同一条规则：点名她的消息不受"按人限流 + 整段封锁"影响
-    // （防重复点名另有 `should_suppress_direct_trigger`）。这里用的是**路由前
-    // 抽好的闸门结论**：被关系拦下的点名她已经选择不回，不该再拿点名特权，
-    // 按普通消息计入按人限流即可（2026-09-16）。
+    // （防重复点名另有 `should_suppress_direct_trigger`，见下面路由前那一档）。
     if should_suppress(
         InboundScope::Group {
             group_id,
             user_id: event.user_id,
         },
-        sender_is_admin || addressed_reply_gate == Some(true),
+        sender_is_admin || directly_addressed,
     )
     .await
     {
@@ -645,8 +643,8 @@ pub(crate) async fn group_message_event_after_ingress(
         );
         return;
     }
+    let locally_addressed = directly_addressed;
     let structured_at_self = message_at_self(&event.message, event.self_id);
-    let locally_addressed = structured_at_self || text_mentions_bot(message);
     // 相处证据曾经在这里记账。它只对"指向她"的消息生效，而这批消息在
     // `classify_group` 里判给 Core、走不到这个 Host 入口，所以已经上移到两条路
     // 共同的入站点（`lib.rs` 的 `record_group_target_experience`）。不要在这里
@@ -687,10 +685,9 @@ pub(crate) async fn group_message_event_after_ingress(
         );
         return;
     }
-    // 连发点名封锁不在这里：它只认路由前闸门放行的点名，由 `lib.rs` 在选主之前
-    // 统一执行（`suppress_repeat_direct_trigger`）。放在 Host 链路里的旧写法用的是
-    // 原始 @ 判据，会把被关系闸门拦下的点名也算成一笔，导致"这一轮不回"滚成
-    // "接下来两分钟 @ 她都不理"（2026-09-16）。引用她那一支仍见下面。
+    // 连发点名封锁不在这里：at / 正文点名那一支由 `lib.rs` 在选主之前统一执行
+    // （`suppress_repeat_direct_trigger`），免得同一条消息在两条链路各记一笔。
+    // 引用她那一支仍见下面。
     record_reply_target(
         reply_scope,
         event.message_id,

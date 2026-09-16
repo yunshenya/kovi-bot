@@ -2,10 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 被点名时回复概率的硬下限。低于这个值连"偶尔开口"都没有了，用户看到的是
-/// 掉线而不是生气；这条下限不参与配置，也不受权重影响。
-const MIN_ADDRESSED_REPLY_CHANCE: f64 = 0.05;
-
 /// 控制机器人在未被点名的群聊中偶尔自然接话的频率。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
@@ -30,10 +26,8 @@ pub struct GroupInterjectionConfig {
     interjection_max_output_tokens: u32,
     /// 连续点名后暂停处理该成员直接点名的时间（秒）。
     ///
-    /// 计数只认**被点名概率闸门放行**的点名（2026-09-16）：被关系拦下的那些
-    /// 她已经选择这一轮不回，再记一笔会把"这次没回"滚成"接下来这段时间 @ 她
-    /// 都不理"，用户看到的就是故意不理人。因此这里管的是"同一个人反复叫她"，
-    /// 不是"同一个人反复说话"。
+    /// 计数只认 at / 正文叫名字的点名（纯引用她那一支由 Host 链路另判），
+    /// 因此这里管的是"同一个人反复叫她"，不是"同一个人反复说话"。
     ///
     /// 取值从 600 收到 120（2026-09-16 用户口径"有点严了"）：10 分钟整段静默
     /// 对一次连发来说惩罚过重，两分钟足够让刷屏的人察觉，也不会让正常连问
@@ -43,9 +37,8 @@ pub struct GroupInterjectionConfig {
     direct_rate_window_secs: u64,
     /// 计数窗口内允许同一成员直接触发的最大次数。
     ///
-    /// 从 4 抬到 6：被点名回复概率本身已经按关系过滤过一遍，正常追问（"在吗"
-    /// →"？"→"看到没"）不该在第 5 条就吃封锁；真正的刷屏还有上一条冷却与
-    /// `[traffic]` 的按人上限兜着。
+    /// 从 4 抬到 6：正常追问（"在吗"→"？"→"看到没"）不该在第 5 条就吃封锁；
+    /// 真正的刷屏还有上一条冷却与 `[traffic]` 的按人上限兜着。
     direct_rate_limit: usize,
     /// 芸汐发言后，单独表情包可以被视为情绪回应的时间窗口（秒）。
     ///
@@ -76,40 +69,6 @@ pub struct GroupInterjectionConfig {
     familiar_rate_window_secs: u64,
     /// 限流窗口内同一群最多放行多少条熟人消息进入语义评估。
     familiar_rate_limit: usize,
-    /// 被点名（@ / 引用她 / 正文叫她的名字）时**回复概率的下限**（0..=1）。
-    ///
-    /// 中性关系（好感与张力都是 0）拿到的就是它：0.8 = 五分之四的点名会被回。
-    /// 为什么是 0.8 而不是更低（2026-09-16 用户口径"有点严了，感觉像故意不回
-    /// 一样"）：生产库里绝大多数群成员的好感与熟悉度都贴在 0 附近，概率公式
-    /// 的其余各项几乎不动，于是下限**就是**他们的实际回复率。下限压到 0.35 时，
-    /// 除张力外没有任何一维在区分人，闸门退化成一个固定的三分之一骰子——聊得
-    /// 熟的、刚认识的、她喜欢的人在同一个概率上随机被静默，回不回看不出理由，
-    /// "好感度"也就失去了区分度。抬高下限让**中性关系默认待得住**，再由好感
-    /// （负的那半）与张力去决定谁被压下去。
-    ///
-    /// 为什么需要它：此前被点名是**无摩擦强制**的——`primary_reply_expected`
-    /// 一置真就绕开全部关系数值，好感度对"回不回"毫无影响，只在语气上起作用。
-    /// 用户 2026-09-16 要求"@ 她、叫她名字也不是必回，要看好感度，不然好感度
-    /// 没有意义"。改成概率式之后，这个下限保证**再不想理也会偶尔开口**：
-    /// 归零会让她像掉线，用户看到的不是"她在生气"而是"她坏了"。
-    addressed_reply_probability_floor: f64,
-    /// 好感（affinity ∈ -1..=1）对回复概率的权重。
-    ///
-    /// 权重高于熟悉度：用户说的"好感度"主要指这一维——熟悉是"见过多少次"，
-    /// 好感是"她多喜欢这个人"。
-    addressed_reply_affinity_weight: f64,
-    /// 熟悉度（familiarity ∈ 0..=1）对回复概率的权重。
-    ///
-    /// 取值受 floor 约束：`floor` 抬到 0.8 之后，到上限只剩 0.2 的余量，权重
-    /// 高于 0.2 会让"只有熟悉度"的关系被顶到必回——天天在群里说话不等于她喜欢
-    /// 这个人，必回那一档该由好感挣（见同名字段 `addressed_reply_affinity_weight`
-    /// 与 `tests::addressed_reply_chance_is_driven_by_the_relation_dimensions`）。
-    /// 所以它是 0.15 而不是原来的 0.25。
-    addressed_reply_familiarity_weight: f64,
-    /// 关系张力（tension ∈ 0..=1）对回复概率的**减权**。
-    ///
-    /// 张力高 = 眼下正僵，这时"不想理"最该起作用，所以它减得比另两维加得更狠。
-    addressed_reply_tension_weight: f64,
     /// 接续对话窗口：芸汐最近一次在本群发出可见消息后，未点名消息在
     /// 这个时长内走"接续对话"语义评估（由相关性判定是否回复），窗口外
     /// 回到低频插话抽样。窗口越长，群内每条消息请求模型的概率越高。
@@ -276,32 +235,6 @@ impl GroupInterjectionConfig {
         self.familiar_rate_limit
     }
 
-    /// 被点名时的回复概率：`floor + 好感权重·affinity + 熟悉权重·familiarity
-    /// − 张力权重·tension`，收口到 `[0.05, 1.0]`。
-    ///
-    /// 为什么是**概率**而不是阈值：用户要的是"@ 她、叫她名字也不是必回，
-    /// 要看好感度"。硬阈值会让行为在阈值附近跳变，而且"不想理"是一种程度，
-    /// 不是开关——好感高的人仍然基本必回（1.0），中性关系的人在张力为零时
-    /// 约等于下限（默认 0.8），正在闹别扭时落回 `MIN_ADDRESSED_REPLY_CHANCE`。
-    ///
-    /// 下限取 0.05 而不是 0：真的归零会让她看起来像掉线，而不是像在生气。
-    /// 权限与命令不经过这里（调用方显式豁免），管理员也不会被这条拦住。
-    #[must_use]
-    pub fn addressed_reply_chance(&self, relation: Option<&yunxi_core::RelationState>) -> f64 {
-        let (familiarity, affinity, tension) = relation.map_or((0.0, 0.0, 0.0), |state| {
-            (
-                f64::from(state.familiarity),
-                f64::from(state.affinity),
-                f64::from(state.tension),
-            )
-        });
-        (self.addressed_reply_probability_floor
-            + self.addressed_reply_affinity_weight * affinity
-            + self.addressed_reply_familiarity_weight * familiarity
-            - self.addressed_reply_tension_weight * tension)
-            .clamp(MIN_ADDRESSED_REPLY_CHANCE, 1.0)
-    }
-
     pub fn continuation_window_secs(&self) -> u64 {
         self.continuation_window_secs
     }
@@ -420,33 +353,6 @@ impl GroupInterjectionConfig {
         if self.familiar_rate_window_secs == 0 || self.familiar_rate_limit == 0 {
             return Err(anyhow::anyhow!("熟人放行限流配置必须大于0"));
         }
-        // 概率公式的三个入口都要在 0..=1：下限本身就是概率，两个权重乘的是
-        // 归一化到 0..=1（好感是 -1..=1，负的那半本来就该减，不在此处拒绝）
-        // 的关系维度，超出这个范围会算出无意义的值。
-        for (name, value) in [
-            (
-                "addressed_reply_probability_floor",
-                self.addressed_reply_probability_floor,
-            ),
-            (
-                "addressed_reply_affinity_weight",
-                self.addressed_reply_affinity_weight,
-            ),
-            (
-                "addressed_reply_familiarity_weight",
-                self.addressed_reply_familiarity_weight,
-            ),
-            (
-                "addressed_reply_tension_weight",
-                self.addressed_reply_tension_weight,
-            ),
-        ] {
-            if !(0.0..=1.0).contains(&value) {
-                return Err(anyhow::anyhow!(
-                    "group_interjection.{name} 必须在 0 到 1 之间（当前 {value}）"
-                ));
-            }
-        }
         if self.continuation_window_secs == 0 {
             return Err(anyhow::anyhow!("接续对话窗口必须大于0秒"));
         }
@@ -509,10 +415,6 @@ impl Default for GroupInterjectionConfig {
             affinity_threshold: 0.5,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
-            addressed_reply_probability_floor: 0.8,
-            addressed_reply_affinity_weight: 0.50,
-            addressed_reply_familiarity_weight: 0.15,
-            addressed_reply_tension_weight: 1.00,
             continuation_window_secs: 60,
             ambient_requires_mind_intent: true,
             continuation_enabled: true,
@@ -532,112 +434,6 @@ impl Default for GroupInterjectionConfig {
 #[cfg(test)]
 mod tests {
     use super::GroupInterjectionConfig;
-
-    /// 被点名的回复概率必须由**好感 / 熟悉 / 张力**三者真实决定，而不是恒定值。
-    ///
-    /// 这是"好感度有没有意义"的唯一判据：改动前被点名是无摩擦强制的，无论关系
-    /// 如何都必回；现在陌生人在零张力下只该有 `floor`，好感拉满则基本必回，
-    /// 张力把概率压回下限。任何一个维度不动，用户看到的就是"好感度还是没用"。
-    #[test]
-    fn addressed_reply_chance_is_driven_by_the_relation_dimensions() {
-        let config = GroupInterjectionConfig::default();
-        let relation = |familiarity: f32, affinity: f32, tension: f32| yunxi_core::RelationState {
-            person_id: yunxi_core::PersonId::new(),
-            familiarity,
-            affinity,
-            trust: 0.0,
-            comfort: 0.0,
-            tension,
-        };
-
-        // 读不到关系（陌生人 / 缓存未命中）：只拿到下限，不是必回。
-        let stranger = config.addressed_reply_chance(None);
-        assert!(
-            (stranger - config.addressed_reply_probability_floor).abs() < 1e-9,
-            "无关系信息时应落在下限，实际 {stranger}"
-        );
-        assert!(stranger < 1.0, "陌生人被点名不该是必回");
-
-        // 好感拉满 + 中等熟悉、零张力：概率被顶到上限（必回的那一档）。
-        assert!(
-            config.addressed_reply_chance(Some(&relation(0.5, 1.0, 0.0))) >= 0.95,
-            "好感拉满且有交情时应当基本必回"
-        );
-        // 只有熟悉度（好感与张力都为零）时**不该**顶满：天天在群里说话不等于
-        // 她喜欢这个人，这正是"好感度要有意义"的那条线。阈值只看"有没有被顶到
-        // 1.0"——具体数字随 floor 走（floor 0.35 时代是 < 0.7），不该再钉死。
-        assert!(
-            config.addressed_reply_chance(Some(&relation(1.0, 0.0, 0.0))) < 1.0,
-            "只有熟悉度不该换来必回"
-        );
-
-        // 正在闹别扭（张力拉满）：张力是减权，拉满时把概率压到很低。
-        //
-        // 注意 floor 抬到 0.8 之后，"好感拉满 + 有交情"的人即使张力拉满也到不了
-        // 硬下限——分母里垫着 0.8，减权最多减 1.0。这不是漏判：关系张力到 0.6
-        // 以上有独立的硬静默门控（`[silence]`，见
-        // docs/memory-driven-silence-2026-09-14.md），"闹到完全不回"由它负责；
-        // 这个概率项负责的是那之前的"语气/频率变冷"。
-        let tense = config.addressed_reply_chance(Some(&relation(0.5, 1.0, 1.0)));
-        assert!(
-            tense < 0.5,
-            "张力拉满时即使好感也高，也该被压到 0.5 以下，实际 {tense}"
-        );
-        assert!(tense > 0.0, "下限不能归零：那看起来像掉线，不像在生气");
-        // 中性关系（没有好感与熟悉度撑着）在张力拉满时确实落到硬下限。
-        let tense_neutral = config.addressed_reply_chance(Some(&relation(0.0, 0.0, 1.0)));
-        assert!(
-            (tense_neutral - super::MIN_ADDRESSED_REPLY_CHANCE).abs() < 1e-9,
-            "中性关系在张力拉满时应落到硬下限，实际 {tense_neutral}"
-        );
-        // 张力必须**压得过**好感：否则"闹别扭"这件事在行为上看不出来。
-        assert!(
-            config.addressed_reply_chance(Some(&relation(0.5, 0.8, 0.0)))
-                > config.addressed_reply_chance(Some(&relation(0.5, 0.8, 0.5))),
-            "同样好感下，张力更高的回复概率必须更低"
-        );
-
-        // 单看熟悉度：它确实抬高概率，但权重低于好感。
-        let familiar = config.addressed_reply_chance(Some(&relation(1.0, 0.0, 0.0)));
-        let liked = config.addressed_reply_chance(Some(&relation(0.0, 1.0, 0.0)));
-        assert!(
-            liked > familiar,
-            "同一量级下好感应比熟悉度更有分量（{liked} vs {familiar}）"
-        );
-
-        // 概率永远在合法区间，权重配到极端也不会越界。
-        let clamped_low = config.addressed_reply_chance(Some(&relation(-1.0, -1.0, 1.0)));
-        assert!(clamped_low >= super::MIN_ADDRESSED_REPLY_CHANCE);
-        let clamped_high = config.addressed_reply_chance(Some(&relation(1.0, 1.0, 0.0)));
-        assert!(clamped_high <= 1.0);
-    }
-
-    /// 概率公式的四个配置项越界必须拒绝启动：它们直接乘关系维度，超范围会算出
-    /// 无意义的值（例如负概率或必然回复），静默接受等于把旋钮做成了摆设。
-    #[test]
-    fn addressed_reply_probability_parameters_are_bounded() {
-        for mutate in [
-            |config: &mut GroupInterjectionConfig| {
-                config.addressed_reply_probability_floor = 1.5;
-            },
-            |config: &mut GroupInterjectionConfig| {
-                config.addressed_reply_affinity_weight = -0.1;
-            },
-            |config: &mut GroupInterjectionConfig| {
-                config.addressed_reply_familiarity_weight = 2.0;
-            },
-            |config: &mut GroupInterjectionConfig| {
-                config.addressed_reply_tension_weight = -0.5;
-            },
-        ] {
-            let mut config = GroupInterjectionConfig::default();
-            mutate(&mut config);
-            assert!(
-                config.validate().is_err(),
-                "越界的概率参数必须被拒绝：{config:?}"
-            );
-        }
-    }
 
     /// 点名额度写小了要退回普通额度（宁可严不可松），写超上限直接拒绝启动。
     #[test]

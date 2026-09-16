@@ -459,8 +459,8 @@ async fn queue_group_continuation(
             kovi::log::warn!(
                 "Yunxi Core continuation was not admitted: group_id={group_id} user_id={user_id} outcome={other:?} action=observe"
             );
-            // 这一轮不是点名批次，没有路由前的闸门结论：交给入站闸门自行判定。
-            let _ = bridge.enqueue_group_observation(event, None);
+            // 这一轮不是点名批次：入站闸门自行判定点名。
+            let _ = bridge.enqueue_group_observation(event);
         }
     }
 }
@@ -650,16 +650,15 @@ async fn main() {
                     record_group_message_observation(&event).await;
                 }
             }
-            // 点名概率闸门在这里、也只在这里抽签，抽完随消息一路带到 Host 与
-            // Core 两条链路：被关系拦下的点名按未点名处理，**不再计入连发点名
-            // 封锁**（2026-09-16 用户口径：她已经按关系选择这一轮不回，再叠一个
-            // "接下来两分钟 @ 她都不理"就变成看起来像故意不理人）。同一条消息
-            // 只能有一个结论，所以入站闸门侧只复用、不重掷。
+            // 点名判据在选主之前算一次。这里曾经是"点名概率闸门"的唯一抽签点：
+            // 被关系概率拦下的点名按未点名处理，且不计入连发点名封锁。那道门已
+            // 于 2026-09-16 按用户口径整个拆掉（"很像概率机器……应该是她回复前
+            // 默认调用工具查询那个人的好感度"），现在**点名就是点名**：谁被 @
+            // 或正文叫了名字，就按点名对待，关系只作她判断的依据。
             let sender_is_admin = crate::model::utils::is_bot_admin(&bot, event.user_id);
-            let addressed_reply_gate = bridge.draw_addressed_reply_gate(&event, sender_is_admin);
-            let gate_admitted = addressed_reply_gate == Some(true);
+            let directly_addressed = crate::yunxi::bridge::group_message_directly_addressed(&event);
             if core_supported
-                && should_suppress_core_group_message(&event, &bot, gate_admitted).await
+                && should_suppress_core_group_message(&event, &bot, directly_addressed).await
             {
                 println!(
                     "[INFO] Core 群聊入站流量已抑制 (群组: {}, 用户: {})",
@@ -668,8 +667,9 @@ async fn main() {
                 return;
             }
             // 连发点名封锁也要在选主之前判：被它拦下的消息不该再走 Host 那条
-            // 可见回复权限。只认闸门放行的点名——被关系拦下的那些连一笔都不记。
-            if gate_admitted
+            // 可见回复权限。只认真正的点名（at / 正文叫名字）——纯引用她那一支
+            // 由 Host 链路在同一条消息上判，`!locally_addressed` 保证不重复计数。
+            if directly_addressed
                 && !sender_is_admin
                 && suppress_repeat_direct_trigger(group_id, event.user_id).await
             {
@@ -688,7 +688,7 @@ async fn main() {
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }
-            let group_decision = bridge.classify_group(&event, group_paused, addressed_reply_gate);
+            let group_decision = bridge.classify_group(&event, group_paused);
             if group_decision.handling == yunxi::bridge::GroupCoreHandling::Observe {
                 // Un-addressed group text is observed AND may occasionally be
                 // answered by the host's group_interjection sampler. Routing it
@@ -703,8 +703,8 @@ async fn main() {
                 if !bridge.is_user_blocked(event.user_id) {
                     // Preserve the Host-era observation contract (used by agent
                     // tasks) and let the interjection sampler run.
-                    let _ = bridge.enqueue_group_observation(&ingress_event, addressed_reply_gate);
-                    group_message_event_after_ingress(event, bot, admission, addressed_reply_gate)
+                    let _ = bridge.enqueue_group_observation(&ingress_event);
+                    group_message_event_after_ingress(event, bot, admission)
                         .await;
                 }
                 ConversationCoordinator::abandon_incoming(admission).await;
@@ -731,7 +731,6 @@ async fn main() {
                         // 静默门控要给管理员留通道，而 Core 侧只有 PersonId、
                         // 无法自己判管理员；在这里把结论带进去。
                         sender_is_admin,
-                        addressed_reply_gate,
                     )
                 },
             )
@@ -740,13 +739,13 @@ async fn main() {
                 if !bridge.is_user_blocked(event.user_id) {
                     // Core observes unsupported events while the Host keeps the
                     // only visible reply permission for them.
-                    let _ = bridge.enqueue_group_observation(&ingress_event, addressed_reply_gate);
+                    let _ = bridge.enqueue_group_observation(&ingress_event);
                     if let Err(error) = bridge.flush_group_collisions(&ingress_event).await {
                         kovi::log::warn!(
                             "Yunxi group collision flush failed before Host handling: {error}"
                         );
                     }
-                    group_message_event_after_ingress(event, bot, admission, addressed_reply_gate)
+                    group_message_event_after_ingress(event, bot, admission)
                         .await;
                 }
                 // The erasure barrier can close after owner selection. Host
