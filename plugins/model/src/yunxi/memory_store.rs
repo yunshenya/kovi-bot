@@ -912,6 +912,102 @@ mod tests {
         MemoryStore, PersonId,
     };
 
+    /// 记忆**跨存储实例**的 Postgres 往返：写进去，用另一个 store 实例读回来。
+    ///
+    /// 这条以前是 `memory::tests::normalized_postgres_storage_round_trips`（CI 按名字
+    /// 跑它）：legacy 那套新建一个 `MemoryManager` 来代表"另一个进程"，证明记忆**真的
+    /// 落库了**而不是只活在第一个实例的内存里。`MemoryManager` 退役后那个实现消失了，
+    /// 但它验证的性质对 Core 同样关键——`PostgresMemoryStore` 现在才是有状态的
+    /// 那一处（`recall`/`cleanup`/`backfill` 都在它上面），"写进 A 实例、B 实例读得到"
+    /// 必须继续成立。
+    ///
+    /// 两个实例共用同一个连接池是刻意的：池不是被测对象，**有没有实例内的记忆缓存**才是。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn normalized_postgres_storage_round_trips() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+
+                let writer = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                writer
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+                let content = format!("PostgreSQL roundtrip {}", Uuid::new_v4().simple());
+                let draft =
+                    MemoryDraft::new(scope, MemoryKind::Conversation, content.clone(), Utc::now())
+                        .expect("should build roundtrip memory")
+                        .with_importance(60)
+                        .and_then(|draft| draft.with_tags(["postgres", "roundtrip"]))
+                        .expect("should enrich roundtrip memory");
+                let written = writer
+                    .remember(&draft)
+                    .await
+                    .expect("should persist memory to PostgreSQL");
+
+                // 第二个实例没有任何本地状态，等价于"另一个进程/重启之后"。
+                let reloaded = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                let text_query = MemoryQuery::new(scope, content.clone(), 3).expect("valid query");
+                let found = reloaded
+                    .recall(&text_query)
+                    .await
+                    .expect("a fresh store instance should read the persisted memory")
+                    .into_iter()
+                    .find(|memory| memory.id() == written.id())
+                    .expect("刚写入的记忆必须能被另一个实例读回");
+                assert_eq!(found.content(), content.as_str());
+                assert_eq!(found.importance(), 60);
+                assert_eq!(found.tags(), ["postgres", "roundtrip"]);
+                assert_eq!(found.kind(), MemoryKind::Conversation);
+
+                // 不依赖关键词的那条召回路径也要看得到它（空查询按重要度/时间取候选，
+                // 自主查询走的就是这条路）。
+                let unscoped = MemoryQuery::new(scope, "", 8).expect("valid query");
+                assert!(
+                    reloaded
+                        .recall(&unscoped)
+                        .await
+                        .expect("importance-ordered recall should succeed")
+                        .iter()
+                        .any(|memory| memory.id() == written.id()),
+                    "不依赖关键词的召回路径也要能看到它"
+                );
+
+                // 收尾：删掉本用例的行，避免污染共享测试库。
+                assert!(
+                    reloaded
+                        .forget(scope, written.id())
+                        .await
+                        .expect("forget should succeed")
+                );
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean canonical person owner");
+            });
+    }
+
     #[test]
     fn memory_candidate_window_stays_bounded() {
         assert_eq!(memory_candidate_limit(1), 4);

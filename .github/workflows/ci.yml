@@ -129,9 +129,9 @@ jobs:
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh memory::tests::normalized_postgres_storage_round_trips
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::normalized_postgres_storage_round_trips
           cargo test -p model --lib --locked
-          memory::tests::normalized_postgres_storage_round_trips -- --ignored --exact
+          yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
 
       - name: Run Yunxi identity mapping integration test
         env:
