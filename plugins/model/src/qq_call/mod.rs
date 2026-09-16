@@ -328,6 +328,82 @@ fn remember_opening(peer: i64, opening: &str) {
     });
 }
 
+/// 本进程拨出去过、还没报过收尾的号码。
+///
+/// 判断"这一通是不是我们自己拨的"**不能看桥的 `dialedUin`**：桥是常驻进程（QQ 客户端
+/// 里的 AVSDK 插件），它的通话状态跨 bot 重启存活，上一个进程留下的被叫号会在新进程
+/// 启动时被当成"刚刚发生的事"。判据必须是进程内的——重启即空，只可能来自本进程真的
+/// 拿到过 AVSDK 回执的那次拨号。
+static DIALED_THIS_PROCESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 外呼记录最多留多久。
+///
+/// 正常情况下收尾时会消费掉；这个上限只兜住"桥始终没报告收尾"的异常情形——否则一条
+/// 陈旧记录会把很久以后桥里另一段残留状态认成自己拨的那一通。
+/// 取值比一次通话允许的最长时长（`qq_call.max_call_seconds`，默认 1800 秒）宽裕。
+const DIAL_RECORD_TTL: Duration = Duration::from_secs(3600);
+/// 外呼记录的条数上限。
+const MAX_DIAL_RECORDS: usize = 64;
+
+fn with_dial_records<T>(
+    action: impl FnOnce(&mut std::collections::HashMap<i64, std::time::Instant>) -> T,
+) -> T {
+    let mut guard = DIALED_THIS_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    guard.retain(|_, stored| now.duration_since(*stored) < DIAL_RECORD_TTL);
+    action(&mut guard)
+}
+
+/// 记下"这一通是本进程拨出去的"。只有拿到 AVSDK 回执才记。
+fn remember_dial(peer: i64) {
+    with_dial_records(|records| {
+        if records.len() >= MAX_DIAL_RECORDS
+            && let Some(oldest) = records
+                .iter()
+                .min_by_key(|(_, stored)| **stored)
+                .map(|(peer, _)| *peer)
+        {
+            // 与待用开场白同样处理：丢最早的，保持有界而不是拒绝新的。
+            records.remove(&oldest);
+        }
+        records.insert(peer, std::time::Instant::now());
+    });
+}
+
+/// 取走这个号码的外呼记录（取走即删除：一通电话只报一次收尾）。
+fn take_dial(peer: i64) -> bool {
+    with_dial_records(|records| records.remove(&peer).is_some())
+}
+
+/// 这一通的收尾该不该报给 Core；该报的话报谁。
+///
+/// **只报这个进程亲眼见过的那一通**，两个来源二选一：
+///
+/// - 见过它活跃（振铃 / 进房）——`traced`；
+/// - 这一通是本进程拨出去的——`DIALED_THIS_PROCESS`（呼出的通话不会让桥进入
+///   ringing/connected，所以它永远走不到 `traced`）。
+///
+/// 桥那份终态是跨进程存活的：启动时读到的 `ended` 属于上一个进程，它既不是"刚刚结束
+/// 的通话"，也不该变成她记忆里一通没接的电话（2026-09-16：每次重启都凭空多出一通
+/// "对方打来、未接听、通话 0 秒"）。同理，桥残留的 `dialedUin` 也不能当成自己拨过。
+///
+/// 判成"该报"时**顺手消费掉**这条外呼记录：桥可能在同一个终态上反复上报。
+fn call_end_to_report(traced: bool, state: &CallState) -> Option<i64> {
+    if traced {
+        let peer = state.dialed_uin.or_else(|| state.caller())?;
+        if let Some(dialed) = state.dialed_uin {
+            take_dial(dialed);
+        }
+        return Some(peer);
+    }
+    let dialed = state.dialed_uin?;
+    take_dial(dialed).then_some(dialed)
+}
+
 /// 一次外呼尝试的结局。
 ///
 /// 抽出来是为了让两条触发路径共用**同一份**判定：管理员私聊命令 `#打给我`
@@ -463,6 +539,9 @@ async fn dial_peer_inner(
         {
             // 只有真的拨出去了才记账：没拨出去的不该占用频次额度。
             record_dial(peer, now);
+            // 同一份"真的拨出去了"的判据也用来认领这一通的收尾：呼出的通话不会进
+            // ringing/connected，调度器只能靠这条进程内记录认出"是我们拨的"。
+            remember_dial(peer);
             return DialOutcome::Dialed;
         }
     }
@@ -615,13 +694,21 @@ fn call_outcome(initiated_by_self: bool, allowed: Option<bool>, connected: bool)
 
 /// 把通话结束通报给 Core。
 ///
+/// 判据全在 [`call_end_to_report`] 里：**只报本进程亲眼见过的那一通**。桥的终态跨进程
+/// 存活，启动时读到的那份属于上一个进程，不能当成"刚刚结束"，更不能变成她记忆里一通
+/// 没接的电话。
+///
 /// 只记日志、绝不影响通话收尾（`record_call_ended` 自己吞掉所有失败）。
-async fn record_core_call_ended(state: &CallState, allowed: Option<bool>, connected: bool) {
-    let initiated_by_self = state.dialed_uin.is_some();
-    let Some(peer) = state.dialed_uin.or_else(|| state.caller()) else {
-        // 连对端都解析不出来：没有可归属的人，Core 那边也没法把事件挂到谁身上。
+async fn record_core_call_ended(
+    state: &CallState,
+    allowed: Option<bool>,
+    connected: bool,
+    traced: bool,
+) {
+    let Some(peer) = call_end_to_report(traced, state) else {
         return;
     };
+    let initiated_by_self = state.dialed_uin.is_some();
     let outcome = call_outcome(initiated_by_self, allowed, connected);
     crate::yunxi::events::record_call_ended(
         peer,
@@ -764,7 +851,7 @@ async fn report_phase_change(
             if is_missed_call(previous, connected) {
                 notify_missed_call(bot, config, state, previous).await;
             }
-            record_core_call_ended(state, allowed, connected).await;
+            record_core_call_ended(state, allowed, connected, traced).await;
         }
         CallPhase::Idle if previous.is_live() => {
             if diagnostics::last_call_connected() {
@@ -778,7 +865,7 @@ async fn report_phase_change(
                 diagnostics::note_call_ended("未进房就结束");
                 notify_missed_call(bot, config, state, previous).await;
             }
-            record_core_call_ended(state, allowed, connected).await;
+            record_core_call_ended(state, allowed, connected, traced).await;
         }
         CallPhase::Error => eprintln!("[ERROR] QQ 语音通话桥报告错误阶段: {label}"),
         CallPhase::Unknown => eprintln!(
@@ -1011,6 +1098,13 @@ mod tests {
             assert_eq!(dialed, DialOutcome::Dialed);
             assert!(dialed.reached_peer());
             assert_eq!(bridge.dialed(), vec![peer, peer]);
+            // 同一次成功也要留下"这一通是本进程拨的"记录：呼出的通话不会进
+            // ringing/connected，调度器只能靠它认领收尾——少了它，那通没接的电话
+            // 永远不会被报给 Core（T3 的"改发消息"那条路就废了）。
+            assert!(
+                super::take_dial(peer),
+                "成功拨号必须留下可认领的记录，否则收尾报不出来"
+            );
         });
     }
 
@@ -1184,6 +1278,105 @@ mod tests {
     }
 
     use super::bridge::{CallPhase, CallState};
+
+    /// 本进程没见过的通话，收尾一律不报——这是 2026-09-16 那次的回归测试。
+    ///
+    /// 桥（QQ 客户端里的 AVSDK 插件）是常驻进程，通话状态跨 bot 重启存活：每次重启都会
+    /// 读到上一次通话的 `ended`。那不是"刚刚结束的通话"——既不该变成她记忆里一通没接的
+    /// 电话，也不该凭空触发一轮"要不要改发消息"的规划。
+    #[test]
+    fn a_call_this_process_never_watched_is_not_reported() {
+        use super::call_end_to_report;
+        let _serial = config::config_test_lock();
+
+        // 上一通是别人打来的：桥残留 `callerUin`。
+        let incoming: CallState = serde_json::from_str(
+            r#"{"phase":"ended","callerUin":"3052405886","callerName":"小猫","endReason":12}"#,
+        )
+        .expect("可解析");
+        assert_eq!(
+            call_end_to_report(false, &incoming),
+            None,
+            "没见过的来电不该上报"
+        );
+
+        // 上一通是她自己拨的：桥残留 `dialedUin`。**这个变体更重**——它会判成"必办"，
+        // 一开机就跑一轮规划、可能真的发出一条"刚才没打通"的消息。
+        let outgoing: CallState =
+            serde_json::from_str(r#"{"phase":"ended","dialedUin":3052405886}"#).expect("可解析");
+        assert_eq!(
+            call_end_to_report(false, &outgoing),
+            None,
+            "桥残留的被叫号不等于本进程拨过"
+        );
+    }
+
+    /// 亲眼见过的、以及本进程真的拨出去的那一通，收尾必须照报。
+    #[test]
+    fn a_witnessed_or_self_dialed_call_is_reported() {
+        use super::{call_end_to_report, remember_dial, take_dial};
+        let _serial = config::config_test_lock();
+
+        // 见过它振铃的来电。
+        let incoming: CallState =
+            serde_json::from_str(r#"{"phase":"ended","callerUin":"3052405886"}"#).expect("可解析");
+        assert_eq!(call_end_to_report(true, &incoming), Some(3_052_405_886));
+
+        // 自己拨出去、桥只回 `ended` 的那一通（呼出的通话不进 ringing/connected）。
+        let outgoing: CallState =
+            serde_json::from_str(r#"{"phase":"ended","dialedUin":1824074367}"#).expect("可解析");
+        assert!(!take_dial(1_824_074_367), "前置条件：这条拨号记录还没写过");
+        assert_eq!(
+            call_end_to_report(false, &outgoing),
+            None,
+            "没拨过就不能认领"
+        );
+        remember_dial(1_824_074_367);
+        assert_eq!(call_end_to_report(false, &outgoing), Some(1_824_074_367));
+        assert_eq!(
+            call_end_to_report(false, &outgoing),
+            None,
+            "同一次收尾只报一次：桥可能在同一个终态上反复上报"
+        );
+    }
+
+    /// 外呼记录同样由写入路径收口：过期清掉、超量丢最早，不会无限攒着。
+    #[test]
+    fn dial_records_expire_and_stay_bounded() {
+        use super::{
+            DIAL_RECORD_TTL, DIALED_THIS_PROCESS, MAX_DIAL_RECORDS, remember_dial, take_dial,
+        };
+        let _serial = config::config_test_lock();
+
+        // 塞一条"早就过期"的：下一次读写就该把它清掉（判据用单调时钟，不去 sleep）。
+        {
+            let mut guard = DIALED_THIS_PROCESS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(
+                5001,
+                std::time::Instant::now() - DIAL_RECORD_TTL - Duration::from_secs(1),
+            );
+        }
+        assert!(!take_dial(5001), "过期条目不该还能认领");
+
+        for peer in 0..(MAX_DIAL_RECORDS as i64 + 10) {
+            remember_dial(6000 + peer);
+        }
+        let length = DIALED_THIS_PROCESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert!(
+            length <= MAX_DIAL_RECORDS,
+            "外呼记录必须有界，实际 {length}"
+        );
+        assert!(!take_dial(6000), "最早的应该被挤掉");
+        assert!(
+            take_dial(6000 + MAX_DIAL_RECORDS as i64 + 9),
+            "最后写入的应该还在"
+        );
+    }
 
     #[test]
     fn connected_phase_drives_a_session() {
