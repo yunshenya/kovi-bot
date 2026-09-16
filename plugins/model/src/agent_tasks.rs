@@ -6,7 +6,6 @@
 
 use crate::config;
 use crate::group_access;
-use crate::memory::MEMORY_MANAGER;
 use crate::model::{
     BotMemory, MessageDestination, OutgoingSource, Roles,
     send_tracked_message_with_revalidation_guard,
@@ -426,7 +425,7 @@ pub(crate) async fn reserve_task(request: TaskReservationRequest<'_>) -> Result<
 }
 
 pub(crate) async fn fail_pending_task(task_id: i64, error: &str) {
-    let Some(pool) = MEMORY_MANAGER.database_pool() else {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
         return;
     };
     match query(
@@ -993,7 +992,7 @@ async fn complete_task(task: &ClaimedTask, report_message_id: i32) -> Result<()>
 }
 
 async fn fail_task(task: &ClaimedTask, error: &str) {
-    let Some(pool) = MEMORY_MANAGER.database_pool() else {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
         return;
     };
     let error = truncate_chars(error, 800);
@@ -1486,10 +1485,9 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
+/// 连接池引用。池归 `yunxi::database`——它是全进程共享的基础设施，不属于记忆管理器。
 fn database_pool() -> Result<&'static PgPool> {
-    MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))
+    crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))
 }
 
 fn question_delivery_key(task_id: i64) -> String {

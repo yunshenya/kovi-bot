@@ -26,7 +26,7 @@ use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
-use sqlx_postgres::{PgPool, PgPoolOptions, Postgres};
+use sqlx_postgres::{PgPool, Postgres};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -482,7 +482,8 @@ impl MemoryManager {
 
     /// 初始化 PostgreSQL 存储，并在数据库为空时自动导入旧 JSON 记忆。
     ///
-    /// 连接串只从 `DATABASE_URL` 环境变量读取，避免凭据进入配置文件或源码。
+    /// **连接池已经不归这里**：它迁到 `yunxi::database`（全进程共享的基础设施，
+    /// 与"记忆"无关）。这个方法现在是"用那个池把旧表建好、把数据读进内存"。
     pub async fn initialize_database(&self) -> Result<()> {
         if self.database_pool.get().is_some() {
             return Ok(());
@@ -495,27 +496,7 @@ impl MemoryManager {
             return Ok(());
         }
 
-        let database_url = std::env::var("DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("未设置 DATABASE_URL，无法启用 PostgreSQL 记忆存储"))?;
-        if database_url.trim().is_empty() {
-            return Err(anyhow::anyhow!(
-                "DATABASE_URL 为空，无法启用 PostgreSQL 记忆存储"
-            ));
-        }
-
-        // 池大小与取连接超时都走配置（默认 5 / 30 秒，与历史行为一致）：这两个值
-        // 原来写死在代码里，运维想按整机余量调一次就得发一版。
-        let memory_config = crate::config::get().memory().clone();
-        let pool = PgPoolOptions::new()
-            .max_connections(
-                u32::try_from(memory_config.database_pool_max_connections()).unwrap_or(u32::MAX),
-            )
-            .acquire_timeout(std::time::Duration::from_secs(
-                memory_config.database_acquire_timeout_secs(),
-            ))
-            .connect(&database_url)
-            .await
-            .map_err(|error| anyhow::anyhow!("连接 PostgreSQL 失败: {}", error))?;
+        let pool = crate::yunxi::database::initialize().await?;
 
         // 保留旧快照表作为一次性迁移源，新写入改用按实体拆分的表。
         query(
@@ -560,6 +541,8 @@ impl MemoryManager {
         };
         self.replace_data(data).await;
 
+        // 池是共享的那一个：这里只把它记在自己的 `OnceLock` 里方便本地读，
+        // 不再拥有它（`set` 到同一个 `PgPool` 句柄上，引用计数而已）。
         self.database_pool
             .set(pool)
             .map_err(|_| anyhow::anyhow!("PostgreSQL 记忆存储已被并发初始化"))?;
@@ -567,6 +550,9 @@ impl MemoryManager {
     }
 
     /// 返回已初始化的 PostgreSQL 连接池，供独立的持久化功能复用同一数据库。
+    ///
+    /// **新代码不要用这个**：池归 `yunxi::database`，这里只是退役期间的转发，
+    /// 免得同一件事有两个取池入口。
     pub(crate) fn database_pool(&self) -> Option<&PgPool> {
         self.database_pool.get()
     }

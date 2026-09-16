@@ -109,7 +109,7 @@ impl PeerContext {
     pub(crate) fn from_runtime() -> Option<Self> {
         let identities = super::identity_store()?;
         let store = super::memory_store()?;
-        let pool = crate::memory::MEMORY_MANAGER.database_pool().cloned()?;
+        let pool = super::database::pool()?;
         Some(Self {
             identities,
             store,

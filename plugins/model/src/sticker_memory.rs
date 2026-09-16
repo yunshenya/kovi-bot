@@ -2,7 +2,6 @@
 //!
 //! 保存 OneBot 表情/图片的稳定标识、人工教会的含义和轻量使用记录；不下载或保存图片文件。
 
-use crate::memory::MEMORY_MANAGER;
 use crate::model::utils::{BotMemory, Roles, params_model_without_reply_guidance};
 use crate::vision::{ImageAttachment, extract_image_attachments};
 use anyhow::{Result, anyhow};
@@ -97,9 +96,8 @@ struct FetchedMessage {
 
 /// 创建独立表情包表。该表不属于 JSON 记忆快照，因此可单独查询和更新。
 pub(crate) async fn initialize_database() -> Result<()> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 记忆连接池尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
 
     // 整段迁移放进一个事务并取建议锁：启动路径与测试二进制、重叠的两次部署都可能
     // 同时初始化，而这里的 `DROP CONSTRAINT` + `ADD CONSTRAINT` 是一对——并发时
@@ -286,7 +284,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
 
 /// 清理超过配置 TTL 的表情标签、使用记录、观察样本和候选。
 pub(crate) async fn compact_expired() -> Result<u64> {
-    let Some(pool) = MEMORY_MANAGER.database_pool() else {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
         return Ok(0);
     };
     let cutoff =
@@ -712,9 +710,8 @@ pub(crate) async fn teach(
     learned_by: i64,
     scope: StickerScope,
 ) -> Result<usize> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
 
     let (scope_type, scope_id) = scope.database_values();
     let stored_label = label
@@ -801,9 +798,8 @@ pub(crate) async fn record_usage(
     if stickers.is_empty() {
         return Ok(0);
     }
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let (scope_type, scope_id) = scope.database_values();
     let user_text = bound_observation_text(user_text);
     let bot_context = bound_observation_text(bot_context);
@@ -868,7 +864,7 @@ async fn maybe_generate_candidate(
     scope: StickerScope,
     bot: Arc<RuntimeBot>,
 ) -> Result<()> {
-    let Some(pool) = MEMORY_MANAGER.database_pool() else {
+    let Some(pool) = crate::yunxi::database::pool_ref() else {
         return Ok(());
     };
     let (scope_type, scope_id) = scope.database_values();
@@ -1186,9 +1182,8 @@ pub(crate) async fn has_usage(stickers: &[StickerImage], scope: StickerScope) ->
     if stickers.is_empty() {
         return Ok(false);
     }
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let keys = stickers
         .iter()
         .map(|sticker| sticker.key.clone())
@@ -1296,9 +1291,8 @@ pub(crate) async fn pending_candidates(
     scope: Option<StickerScope>,
     limit: i64,
 ) -> Result<Vec<StickerCandidateSummary>> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let (scope_type, scope_id) = scope
         .map(|scope| {
             let (scope_type, scope_id) = scope.database_values();
@@ -1377,9 +1371,8 @@ pub(crate) async fn confirm_candidate(
     scope: Option<StickerScope>,
 ) -> Result<bool> {
     let label = normalize_review_label(label)?;
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let (scope_type, scope_id) = scope
         .map(|scope| {
             let (scope_type, scope_id) = scope.database_values();
@@ -1455,9 +1448,8 @@ pub(crate) async fn dismiss_candidate(
     ignored: bool,
     days: i64,
 ) -> Result<bool> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let (scope_type, scope_id) = scope
         .map(|scope| {
             let (scope_type, scope_id) = scope.database_values();
@@ -1513,9 +1505,8 @@ fn normalize_review_label(label: &str) -> Result<String> {
 
 /// 删除与指定用户直接关联的表情教学数据，包括教学者身份和私聊作用域标签。
 pub(crate) async fn delete_user_data(user_id: i64) -> Result<u64> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let result = query(
         r#"
         DELETE FROM kovi_bot_sticker_memory
@@ -1565,9 +1556,8 @@ pub(crate) async fn delete_user_data(user_id: i64) -> Result<u64> {
 
 /// 删除指定群聊作用域及来源于该群的表情教学数据。
 pub(crate) async fn delete_group_data(group_id: i64) -> Result<u64> {
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let result = query(
         r#"
         DELETE FROM kovi_bot_sticker_memory
@@ -1623,9 +1613,8 @@ pub(crate) async fn known_labels(
     if stickers.is_empty() {
         return Ok(Vec::new());
     }
-    let pool = MEMORY_MANAGER
-        .database_pool()
-        .ok_or_else(|| anyhow!("PostgreSQL 表情包记忆库尚未初始化"))?;
+    let pool =
+        crate::yunxi::database::pool_ref().ok_or_else(|| anyhow!("PostgreSQL 连接池尚未初始化"))?;
     let mut labels = Vec::new();
     let mut seen = HashSet::new();
     let keys = stickers
@@ -1737,7 +1726,7 @@ mod tests {
             .expect("应创建测试运行时")
             .block_on(async {
                 // 走全局单例：`initialize_database()` 会把连接池登记在**这个**实例上，
-                // 而表情包迁移取的是 `MEMORY_MANAGER.database_pool()`。
+                // 而表情包迁移取的是 `crate::yunxi::database::pool()`。
                 crate::memory::MEMORY_MANAGER
                     .initialize_database()
                     .await

@@ -3,6 +3,7 @@ pub(crate) mod autonomous;
 pub(crate) mod bot_state;
 pub(crate) mod bridge;
 pub(crate) mod core_model;
+pub(crate) mod database;
 pub(crate) mod delivery;
 mod delivery_ledger;
 pub(crate) mod embedding;
