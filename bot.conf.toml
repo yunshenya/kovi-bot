@@ -174,9 +174,6 @@ max_active = 16
 [executive.confidence]
 max_normal_delta = 0.20
 
-[executive.priority]
-aging_enabled = true
-
 [executive.attention_budget]
 capacity = 20.0
 critical_reserve = 6.0
@@ -186,16 +183,6 @@ max_revisions = 3
 
 [executive.expectation]
 max_pending_per_scope = 8
-
-[executive.candidate]
-max_candidates = 4
-
-[executive.reflection]
-deep_budget_per_day = 4
-
-[executive.consistency]
-severe_threshold = 0.70
-blocking_threshold = 0.92
 
 [executive.decision_record]
 recent_limit = 32
@@ -263,6 +250,7 @@ cache_retention_secs = 3600
 natural_drift_after_secs = 7200
 natural_drift_check_secs = 1800
 
+[understanding]
 # Core 接管回合的会话理解（情绪 / 兴趣 / 性格 / 关系等级与关系证据）。
 #
 # 背景：会话理解（`understand`）一直只挂在 Host 的两个入站处理器上，而普通私聊

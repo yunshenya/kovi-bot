@@ -19,6 +19,7 @@ use anyhow::Context;
 use config::{Config, FileFormat};
 use kovi::toml;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -358,7 +359,7 @@ impl ModelConfig {
         let config_path = Self::config_path();
         let override_path = override_file_path();
         let mut builder = Config::builder().add_source(
-            config::File::from(config_path)
+            config::File::from(config_path.clone())
                 .format(FileFormat::Toml)
                 .required(true),
         );
@@ -371,9 +372,18 @@ impl ModelConfig {
                     .required(false),
             );
         }
-        builder
+        let merged = builder
             .build()
-            .with_context(|| anyhow::anyhow!("Failed to load config from file"))?
+            .with_context(|| anyhow::anyhow!("Failed to load config from file"))?;
+        // 先告警再反序列化：**未知键必须看得见**。
+        //
+        // 为什么需要它：`ModelConfig` 及其子结构都是 `#[serde(default)]` 且**没有**
+        // `deny_unknown_fields`，所以拼错的键、或写错段落的键（例如把
+        // `push_probability_percent` 写进 `[model]`）会被 serde 静默丢弃。用户看到
+        // 的是"我明明配了却不生效"，而日志里一个字都没有——实测就撞到过这种夹具。
+        // 这里只告警不拒绝：老配置里可能留着已废弃的键，拒绝启动会让升级变得危险。
+        Self::warn_unknown_config_keys(&config_path, &override_path);
+        merged
             .try_deserialize::<ModelConfig>()
             .with_context(|| anyhow::anyhow!("Failed to deserialize config from file"))
     }
@@ -387,12 +397,23 @@ impl ModelConfig {
         Ok(config_guard.clone())
     }
 
+    /// 找出配置文件里 `ModelConfig` 不认识的键，并逐条告警。
+    ///
+    /// 判据是"默认配置序列化出来的形状"——`ModelConfig` 全字段都有默认值，所以
+    /// `default()` 能完整还原出合法键集合，不需要另一份手写 schema（手写的必然
+    /// 会漂移，那正是这次要修的病）。
+    ///
+    /// 只打印路径，不改行为、不拒绝启动：配置错的代价应该是"看得见"，不是"起不来"。
+    fn warn_unknown_config_keys(main_path: &Path, override_path: &Path) {
+        for (path, key) in unknown_config_keys(main_path, override_path) {
+            eprintln!(
+                "[WARN] 配置键 {key} 不被识别（{}），该值会被忽略——检查是否拼写错误或写错了段落",
+                path.display()
+            );
+        }
+    }
+
     fn config_path() -> PathBuf {
-        // 测试默认读仓库根目录的 `bot.conf.toml`（`cargo test` 时进程在包目录下，
-        // 用编译期常量指回源码树最直接）。但那个路径是**编译机**上的绝对路径：
-        // 测试二进制一旦离开构建目录（例如交叉编译后在服务器上跑诊断），路径就
-        // 不存在，配置加载会直接 panic。所以编译期路径不存在时退回当前目录——
-        // "在哪儿跑就读哪儿的配置"，与生产分支一致。
         #[cfg(test)]
         {
             let build_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bot.conf.toml");
@@ -404,6 +425,166 @@ impl ModelConfig {
         }
         #[cfg(not(test))]
         PathBuf::from("bot.conf.toml")
+    }
+}
+
+/// 找出配置文件里 `ModelConfig` 不认识的键，返回 `(文件, 键路径)`。
+///
+/// 抽成不打印的纯函数是为了让它可测——"告警本身是否正确"与"告警有没有打出来"
+/// 是两件事，前者才是这条审计要保住的性质。
+fn unknown_config_keys(main_path: &Path, override_path: &Path) -> Vec<(PathBuf, String)> {
+    let schema = match toml_edit::ser::to_document(&ModelConfig::default()) {
+        Ok(document) => document,
+        Err(error) => {
+            // 连 schema 都生成不了说明默认配置自身不可序列化，那是个更严重的问题，
+            // 但不该在加载路径上把启动带崩。
+            eprintln!("[WARN] 无法生成配置键 schema，跳过未知键检查: {error}");
+            return Vec::new();
+        }
+    };
+    let mut known = HashSet::new();
+    collect_config_key_paths(schema.as_table(), "", &mut known);
+
+    let mut unknown = Vec::new();
+    for path in [main_path, override_path] {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(document) = content.parse::<toml_edit::DocumentMut>() else {
+            // 语法错误由后面的反序列化负责报，这里不重复。
+            continue;
+        };
+        let mut present = HashSet::new();
+        collect_config_key_paths(document.as_table(), "", &mut present);
+        let mut keys = present.difference(&known).cloned().collect::<Vec<_>>();
+        keys.sort();
+        unknown.extend(keys.into_iter().map(|key| (path.to_path_buf(), key)));
+    }
+    unknown
+}
+
+#[cfg(test)]
+mod unknown_key_tests {
+    use super::*;
+
+    /// 这条用例直接测**发现未知键**这件事——它守的是本次审计暴露的那个静默行为：
+    /// `#[serde(default)]` + 没有 `deny_unknown_fields` 会把拼错或写错段落的键
+    /// 悄悄丢掉（`push_probability_percent` 写进 `[model]` 就是实例）。
+    ///
+    /// 顺带钉住"已废弃但结构里仍保留的键**不算**未知"——否则每次启动都会刷一堆
+    /// 噪音告警，等于把真问题淹掉。
+    #[test]
+    fn unknown_keys_are_reported_and_deprecated_ones_are_not() {
+        let dir = std::env::temp_dir().join(format!("kovi-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("应建临时目录");
+        let main_path = dir.join("main.toml");
+        std::fs::write(
+            &main_path,
+            // 前两条是"写错段落"与"拼错名字"，第三条是已废弃但仍在结构里的键。
+            "[model]
+push_probability_percent = 35
+typo_field = 1
+[proactive]
+autonomous_conversation_group_max_turns = 1
+",
+        )
+        .expect("应写主配置");
+
+        let found = unknown_config_keys(&main_path, &dir.join("missing-override.toml"));
+        let keys = found
+            .iter()
+            .map(|(_, key)| key.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            keys.contains(&"model.push_probability_percent"),
+            "写错段落的键必须被报出来：{keys:?}"
+        );
+        assert!(keys.contains(&"model.typo_field"), "拼错的键必须被报出来");
+        assert_eq!(
+            keys.len(),
+            2,
+            "已废弃但结构里保留的键不该被当成未知：{keys:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 对**仓库里那份真实 bot.conf.toml** 跑一遍：它历史上就有错位键
+    /// （`push_probability_percent` 写在 `[model]` 段），正好当正样本。
+    /// 这条同时是"本地配置与结构体不漂移"的回归检查。
+    #[test]
+    fn repository_configs_have_no_unknown_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["bot.conf.toml", "bot.conf.example.toml"] {
+            let config = root.join(name);
+            if !config.exists() {
+                continue;
+            }
+            let found = unknown_config_keys(&config, &config.with_extension("missing"));
+            let keys = found
+                .iter()
+                .map(|(_, key)| key.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                keys.is_empty(),
+                "{name} 里有结构体不认识的键（会被静默忽略）：{keys:?}"
+            );
+        }
+    }
+}
+
+/// 递归收集 TOML 的键路径（`a.b.c`）。数组按下标逐项展开成同一前缀，
+/// 因此 `[[x]]` 里的键仍然报成 `x.y`，不会被当成未知路径。
+fn collect_config_key_paths(table: &toml_edit::Table, prefix: &str, out: &mut HashSet<String>) {
+    for (key, item) in table {
+        let path = if prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match item {
+            toml_edit::Item::Table(inner) => {
+                out.insert(path.clone());
+                collect_config_key_paths(inner, &path, out);
+            }
+            toml_edit::Item::ArrayOfTables(array) => {
+                out.insert(path.clone());
+                for entry in array.iter() {
+                    collect_config_key_paths(entry, &path, out);
+                }
+            }
+            toml_edit::Item::Value(toml_edit::Value::InlineTable(inner)) => {
+                // 内联表要按表处理：`x = { a = 1 }` 里的 `x.a` 才是真正的键。
+                out.insert(path.clone());
+                for (inner_key, inner_item) in inner.iter() {
+                    let inner_path = format!("{path}.{inner_key}");
+                    out.insert(inner_path.clone());
+                    if let toml_edit::Value::InlineTable(deeper) = inner_item {
+                        collect_inline_table_paths(deeper, &inner_path, out);
+                    }
+                }
+            }
+            _ => {
+                out.insert(path);
+            }
+        }
+    }
+}
+
+fn collect_inline_table_paths(
+    table: &toml_edit::InlineTable,
+    prefix: &str,
+    out: &mut HashSet<String>,
+) {
+    for (key, value) in table.iter() {
+        let path = format!("{prefix}.{key}");
+        out.insert(path.clone());
+        if let toml_edit::Value::InlineTable(inner) = value {
+            collect_inline_table_paths(inner, &path, out);
+        }
     }
 }
 
@@ -722,7 +903,11 @@ mod tests {
         std::fs::write(&override_path, "[vision]\nprovider = \"intrinsic\"\n")
             .expect("应写临时覆盖");
 
-        let main = "[model]\npush_probability_percent = 35\n";
+        // 候选主配置里的**合法**键。原先这里写的是 `[model] push_probability_percent`，
+        // 而那个键属于 `[proactive]`——`ModelConfig` 没有 `deny_unknown_fields`，于是它
+        // 被静默忽略，测试却照样通过（等于没验证任何东西，还让日志刷出一条未知键告警）。
+        // 改成真实存在的键，并顺手断言"覆盖没点名的键来自主配置"，这才是在验合并语义。
+        let main = "[proactive]\npush_probability_percent = 35\n";
 
         // 合并后的结果里，覆盖说了算。
         let merged = super::validate_main_candidate_with_override(main, &override_path)
@@ -731,6 +916,11 @@ mod tests {
             merged.vision().provider(),
             "intrinsic",
             "主配置里的缺省不该盖掉覆盖"
+        );
+        assert_eq!(
+            merged.proactive().push_probability_percent(),
+            35,
+            "覆盖没点名的键必须来自主配置（合并是深合并不是整体替换）"
         );
 
         // 对照：单独解析候选主配置（旧行为）拿不到覆盖的值。

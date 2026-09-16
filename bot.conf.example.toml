@@ -475,6 +475,7 @@ cache_retention_secs = 3600
 natural_drift_after_secs = 7200
 natural_drift_check_secs = 1800
 
+[understanding]
 # Core 接管回合的会话理解（情绪 / 兴趣 / 性格 / 关系等级与关系证据）。
 #
 # 背景：会话理解（`understand`）一直只挂在 Host 的两个入站处理器上，而普通私聊
