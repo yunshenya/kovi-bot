@@ -561,6 +561,19 @@ autonomous_conversation_group_max_turns = 1
         );
     }
 
+    /// 删掉的两个死键（审计 A12）在旧配置里会被报成未知键——这正是要的行为：
+    /// 后台保存会**拒收**并指出是哪两行，而不是把它们静默忽略掉。
+    #[test]
+    fn removed_memory_ttl_keys_are_reported_as_unknown() {
+        assert_eq!(
+            unknown_keys_in_source("[memory]\nprofile_ttl_days = 90\nsummary_ttl_days = 30\n"),
+            vec![
+                "memory.profile_ttl_days".to_string(),
+                "memory.summary_ttl_days".to_string()
+            ]
+        );
+    }
+
     /// 对**仓库里那份真实 bot.conf.toml** 跑一遍：它历史上就有错位键
     /// （`push_probability_percent` 写在 `[model]` 段），正好当正样本。
     /// 这条同时是"本地配置与结构体不漂移"的回归检查。

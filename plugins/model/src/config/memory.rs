@@ -58,8 +58,12 @@ pub struct MemoryConfig {
     /// Salience at or above this value protects an episode from maintenance
     /// cleanup. The same threshold also protects strongly emotional episodes.
     episode_protected_salience: f32,
-    profile_ttl_days: i64,
-    summary_ttl_days: i64,
+    /// 表情包素材的保留天数（有消费点，见 `sticker_ttl_days()`）。
+    ///
+    /// 这里曾经还有 `profile_ttl_days` / `summary_ttl_days`：两个键**全仓没有任何消费点**，
+    /// 却被模板写成"画像/摘要保留天数"，让人以为它们会被清理（审计 A12）。删掉之后，
+    /// 旧配置里残留的键会被往返判据报成未知键（启动只 WARN、后台保存会拒收），所以
+    /// 删键的同一批里也把 `bot.conf.toml` / `bot.conf.example.toml` 里的键清掉了。
     sticker_ttl_days: i64,
     data_minimization: bool,
     runtime_history_ttl_secs: u64,
@@ -177,14 +181,6 @@ impl MemoryConfig {
         self.episode_protected_salience
     }
 
-    pub fn profile_ttl_days(&self) -> i64 {
-        self.profile_ttl_days
-    }
-
-    pub fn summary_ttl_days(&self) -> i64 {
-        self.summary_ttl_days
-    }
-
     pub fn sticker_ttl_days(&self) -> i64 {
         self.sticker_ttl_days
     }
@@ -291,12 +287,6 @@ impl MemoryConfig {
                 "memory.episode_protected_salience 必须在 0 到 1 之间"
             ));
         }
-        if self.profile_ttl_days <= 0 {
-            return Err(anyhow::anyhow!("memory.profile_ttl_days 必须大于 0"));
-        }
-        if self.summary_ttl_days <= 0 {
-            return Err(anyhow::anyhow!("memory.summary_ttl_days 必须大于 0"));
-        }
         if self.sticker_ttl_days <= 0 {
             return Err(anyhow::anyhow!("memory.sticker_ttl_days 必须大于 0"));
         }
@@ -380,8 +370,6 @@ impl Default for MemoryConfig {
             episode_retention_days: 365,
             episode_max_per_scope: 128,
             episode_protected_salience: 0.7,
-            profile_ttl_days: 90,
-            summary_ttl_days: 30,
             sticker_ttl_days: 90,
             data_minimization: true,
             runtime_history_ttl_secs: 3_600,
@@ -441,11 +429,26 @@ mod tests {
     #[test]
     fn older_memory_configuration_uses_episode_defaults() {
         let config: MemoryConfig = kovi::toml::from_str(
-            "max_entries = 50000\nretention_days = 30\nprofile_ttl_days = 90\nsummary_ttl_days = 30\nsticker_ttl_days = 90\nruntime_history_ttl_secs = 3600\nmax_conversation_messages = 25\nmax_conversation_tokens = 6000\ncontextual_memory_limit = 5\nmaintenance_interval_secs = 86400\nsummary_keep_recent_messages = 15\nsummary_max_chars = 1500\nautonomous_query_enabled = true\nautonomous_query_max_rounds = 2\nautonomous_query_max_results = 8\nautonomous_query_max_days = 3650\n",
+            "max_entries = 50000\nretention_days = 30\nsticker_ttl_days = 90\nruntime_history_ttl_secs = 3600\nmax_conversation_messages = 25\nmax_conversation_tokens = 6000\ncontextual_memory_limit = 5\nmaintenance_interval_secs = 86400\nsummary_keep_recent_messages = 15\nsummary_max_chars = 1500\nautonomous_query_enabled = true\nautonomous_query_max_rounds = 2\nautonomous_query_max_results = 8\nautonomous_query_max_days = 3650\n",
         )
         .expect("older memory configuration should remain compatible");
         assert_eq!(config.episode_retention_days(), 365);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
+    }
+
+    /// 删掉的两个死键仍然**能加载**（审计 A12）。
+    ///
+    /// 生产那份 `bot.conf.toml` 是从上一版 release 继承来的，删键那一刻它里面大概率还留着
+    /// 这两行。配置加载不做 `deny_unknown_fields`：未知键只被"往返判据"报出来（启动 WARN、
+    /// 后台保存拒收），不拒绝启动——所以删键不需要与停机/部署同步，但**必须**在部署后把
+    /// 服务端配置里那两行清掉，否则后台改配置会 400。
+    #[test]
+    fn obsolete_ttl_keys_still_load_as_tolerated_unknown_keys() {
+        let config: MemoryConfig =
+            kovi::toml::from_str("profile_ttl_days = 90\nsummary_ttl_days = 30\n")
+                .expect("残留的死键不该让配置加载失败");
+        assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.sticker_ttl_days(), 90);
     }
 }
