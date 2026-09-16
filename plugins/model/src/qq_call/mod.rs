@@ -122,6 +122,22 @@ enum OutgoingDisposition {
     Over,
 }
 
+/// 这通外呼的"结束"证据：`endedAt` 必须**晚于本次 `dialedAt`** 才算这一通的。
+///
+/// 桥的 `endedAt` 会留着上一通的值（通话结束不会清空），把它当成本通的结束，
+/// 会把一通刚拨出去的电话立刻判成"没人接"——2026-09-16 13:07 就这么误报过一次：
+/// 她刚拨出去（`dialedAt=05:07:04.098Z`），上一通的 `endedAt=04:43:34.946Z` 还在，
+/// 于是同一秒就报了"外呼无人接听"，还把这一通标记成已收尾，真接通了也不会开会话。
+fn outgoing_end(state: &CallState) -> Option<&str> {
+    let dialed = parse_bridge_time(state.dialed_at.as_deref()?)?;
+    let ended = parse_bridge_time(state.ended_at.as_deref()?)?;
+    if ended > dialed {
+        state.ended_at.as_deref()
+    } else {
+        None
+    }
+}
+
 /// 判定这通外呼的状态。任一侧时间戳解析不出来都退回"还没接通"：宁可少说，
 /// 也不要凭空宣称接通或结束。
 fn outgoing_disposition(state: &CallState, room_entered_at: Option<&str>) -> OutgoingDisposition {
@@ -129,7 +145,7 @@ fn outgoing_disposition(state: &CallState, room_entered_at: Option<&str>) -> Out
         return OutgoingDisposition::NotYetAnswered;
     }
     let room = room_entered_at.unwrap_or_default();
-    match state.ended_at.as_deref() {
+    match outgoing_end(state) {
         Some(ended) if outgoing_ended_after_grace(room, ended) => OutgoingDisposition::Over,
         _ => OutgoingDisposition::Live,
     }
@@ -751,7 +767,9 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                             .map(|at| at.elapsed() >= ROOM_PROBE_INTERVAL)
                             .unwrap_or(true);
                         // 桥说这通结束了就把探测提前到这一轮，别等节流窗。
-                        let looks_over = phase == CallPhase::Ended || state.ended_at.is_some();
+                        // **只认属于本通的结束证据**：相位对外呼是上一通留下的陈旧值，
+                        // `endedAt` 也可能是（见 `outgoing_end`）。
+                        let looks_over = outgoing_end(&state).is_some();
                         let mut probed: Option<OutgoingDisposition> = None;
                         // 这一轮读到的进房时间：最终判成什么都要留一份，"接通但已结束"
                         // 那条路要靠它算时长。
@@ -1825,6 +1843,40 @@ mod tests {
         assert!(dial_is_after(Some("2026-09-16T12:39:00Z"), started));
         assert!(!dial_is_after(None, started));
         assert!(!dial_is_after(Some("not a time"), started));
+    }
+
+    /// 回归（2026-09-16 13:07）：桥里还留着上一通的 `endedAt` 与进房时刻，新的一通
+    /// 刚拨出去就被判成"没人接"。**证据必须能归属到本通**（晚于 `dialedAt`）。
+    #[test]
+    fn a_previous_calls_evidence_does_not_apply_to_a_brand_new_call() {
+        use super::{OutgoingDisposition, outgoing_disposition, outgoing_end};
+
+        // 这一通刚拨出去（05:07:04.098Z），桥里还留着上一通的一切。
+        let fresh: CallState = serde_json::from_str(
+            r#"{"phase":"ended","dialedUin":3052405886,"dialedAt":"2026-09-16T05:07:04.098Z","endedAt":"2026-09-16T04:43:34.946Z"}"#,
+        )
+        .expect("可解析");
+        assert!(
+            outgoing_end(&fresh).is_none(),
+            "上一通的结束时刻不算这一通结束"
+        );
+        assert_eq!(
+            outgoing_disposition(&fresh, Some("2026-09-16T04:42:22.264Z")),
+            OutgoingDisposition::NotYetAnswered,
+            "上一通的进房时刻也不算这一通接通"
+        );
+
+        // 同一通真接通了：进房 05:07:07.568Z，157 毫秒后那条建立期 destroy 不算结束，
+        // 这一通该起会话——线上那次就是因为误判成"无人接听"而没起。
+        let answered: CallState = serde_json::from_str(
+            r#"{"phase":"ended","dialedUin":3052405886,"dialedAt":"2026-09-16T05:07:04.098Z","endedAt":"2026-09-16T05:07:07.725Z"}"#,
+        )
+        .expect("可解析");
+        assert_eq!(
+            outgoing_disposition(&answered, Some("2026-09-16T05:07:07.568Z")),
+            OutgoingDisposition::Live,
+            "进房之后 157 毫秒那条 destroy 是建立信令，这一通该起会话"
+        );
     }
 
     #[test]
