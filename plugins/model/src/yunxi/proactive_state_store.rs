@@ -41,10 +41,21 @@ impl ProactiveState {
     }
 }
 
+/// 全局作用域在库里的 `scope_id` 占位值。
+///
+/// **为什么不用 NULL**：这张表的主键是 `(scope, scope_id)`，而 PostgreSQL 的唯一
+/// 约束默认把 NULL 当作互不相同——`(global, NULL)` 可以插进去无数行，`ON CONFLICT`
+/// 也匹配不上，于是"全局只有一个冷却账本"这条不变量**根本不被数据库保证**（真机上
+/// 第一次试就是这个报错）。用一个 QQ 号**不可能取到**的负数当占位，主键就是真的主键，
+/// 也不必满仓写 `IS NOT DISTINCT FROM`。QQ 号恒为正，`i64::MIN` 不会撞上任何真实
+/// 用户/群。（备选是 PG15+ 的 `NULLS NOT DISTINCT`，但 CI 之外还有更老的部署，
+/// 不必要地抬高数据库版本门槛。）
+pub const GLOBAL_SCOPE_ID: i64 = i64::MIN;
+
 /// 一个限频状态键。
 ///
 /// 三种作用域就是 legacy 那三种键形状：`proactive:global`、`proactive:<scope>:<id>`
-/// （`group` / `private` / `main_admin`）。`scope_id` 对 `global` 为 `None`。
+/// （`group` / `private` / `main_admin`）。`scope_id` 对 `global` 为 [`GLOBAL_SCOPE_ID`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProactiveStateKey {
     pub scope: String,
@@ -60,6 +71,12 @@ impl ProactiveStateKey {
         }
     }
 
+    /// 落库用的 `scope_id`：`None`（全局）映到 [`GLOBAL_SCOPE_ID`]。
+    #[must_use]
+    pub fn storage_scope_id(&self) -> i64 {
+        self.scope_id.unwrap_or(GLOBAL_SCOPE_ID)
+    }
+
     /// 还原成 legacy 的字符串键（日志用）。
     #[cfg(test)]
     #[must_use]
@@ -73,14 +90,18 @@ impl ProactiveStateKey {
 
 /// 解析 legacy 的字符串键。`global` 之外必须带一个整数 id，否则解析失败——
 /// 解析不出就不猜（同迁移器的口径），调用方按"没有这个键"处理。
+///
+/// 只有 `global` 可以不带 id：`proactive:group` 这种残缺形状会被拒绝，而不是被当成
+/// 一个"没有 id 的 group"。
 #[must_use]
 pub fn decode_state_key(value: &str) -> Option<ProactiveStateKey> {
     let rest = value.strip_prefix("proactive:")?;
     match rest.split_once(':') {
-        None => Some(ProactiveStateKey::new(rest, None)),
+        None => (rest == "global").then(|| ProactiveStateKey::new(rest, None)),
         Some((scope, id)) => id
             .parse::<i64>()
             .ok()
+            .filter(|id| *id != GLOBAL_SCOPE_ID)
             .map(|id| ProactiveStateKey::new(scope, Some(id))),
     }
 }
@@ -102,7 +123,8 @@ impl PostgresProactiveStateStore {
         query(
             r#"CREATE TABLE IF NOT EXISTS yunxi_proactive_states (
                 scope TEXT NOT NULL,
-                scope_id BIGINT,
+                -- 全局行用 `GLOBAL_SCOPE_ID` 占位而不是 NULL：见该常量的注释。
+                scope_id BIGINT NOT NULL,
                 last_decision_at TIMESTAMPTZ,
                 last_sent_at TIMESTAMPTZ,
                 day_key TEXT NOT NULL DEFAULT '',
@@ -124,10 +146,10 @@ impl PostgresProactiveStateStore {
         let Some(row) = query(
             "SELECT last_decision_at, last_sent_at, day_key, daily_sent_count
              FROM yunxi_proactive_states
-             WHERE scope = $1 AND scope_id IS NOT DISTINCT FROM $2",
+             WHERE scope = $1 AND scope_id = $2",
         )
         .bind(&key.scope)
-        .bind(key.scope_id)
+        .bind(key.storage_scope_id())
         .fetch_optional(&self.pool)
         .await?
         else {
@@ -167,7 +189,7 @@ impl PostgresProactiveStateStore {
                     updated_at = NOW()",
             )
             .bind(&key.scope)
-            .bind(key.scope_id)
+            .bind(key.storage_scope_id())
             .bind(occurred_at)
             .execute(&mut *transaction)
             .await?;
@@ -188,7 +210,7 @@ impl PostgresProactiveStateStore {
                     updated_at = NOW()",
             )
             .bind(&key.scope)
-            .bind(key.scope_id)
+            .bind(key.storage_scope_id())
             .bind(occurred_at)
             .bind(&day_key)
             .execute(&mut *transaction)
@@ -226,7 +248,7 @@ impl PostgresProactiveStateStore {
              WHERE yunxi_proactive_states.updated_at < EXCLUDED.updated_at",
         )
         .bind(&key.scope)
-        .bind(key.scope_id)
+        .bind(key.storage_scope_id())
         .bind(state.last_decision_at)
         .bind(state.last_sent_at)
         .bind(&state.day_key)

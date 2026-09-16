@@ -17,6 +17,8 @@ use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, PgPoolOptions, Postgres};
 use std::env;
+use std::fs;
+use std::path::PathBuf;
 use uuid::Uuid;
 use yunxi_core::{ConversationId, MemoryDraft, MemoryKind, MemoryScope, PersonId};
 
@@ -63,6 +65,21 @@ pub(crate) enum MemoryMigrationCommand {
     },
     /// 档案类数据（用户档案 / 群档案 / 会话摘要）的迁移，见 [`ProfileBackfillReport`]。
     Profiles {
+        dry_run: bool,
+    },
+    /// **她自己的状态**的迁移：legacy 的人格行 + 主动限频状态行 → Core 的两张新表。
+    ///
+    /// 与 `profiles` 同一套规矩（幂等、只读 legacy、不编造），但有一条额外的硬要求：
+    /// **原值照搬、不许重置**。`proactive:global` 迁的时候可能已经是"今天已发 3 条"，
+    /// 写成默认值就直接漏掉当天的上限与冷却。
+    BotState {
+        dry_run: bool,
+    },
+    /// 把**没有归属**的 legacy 数据导出留档到受限目录（口径 1）。
+    ///
+    /// 只读；不删任何东西。见 [`UnownedExportReport`]。
+    ExportUnowned {
+        directory: String,
         dry_run: bool,
     },
 }
@@ -119,11 +136,68 @@ impl ProfileBackfillReport {
     }
 }
 
+/// "她自己的状态"迁移的报告。
+///
+/// 人格行与主动状态行**都要报"迁了没"**：前者决定她此刻的心情与三个水位，
+/// 后者决定今天还能不能主动开口；两样漏掉一样，线上都是"她变了个人"。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct BotStateMigrationReport {
+    pub(crate) personality_migrated: bool,
+    pub(crate) personality_existing: bool,
+    pub(crate) personality_missing: bool,
+    pub(crate) proactive_states_migrated: u64,
+    pub(crate) proactive_states_skipped_newer: u64,
+    pub(crate) proactive_states_unparsable: u64,
+}
+
+impl BotStateMigrationReport {
+    #[must_use]
+    pub(crate) fn has_gaps(&self) -> bool {
+        self.personality_missing || self.proactive_states_unparsable > 0
+    }
+}
+
+/// 无归属数据导出的报告。
+///
+/// `memory_rows + profile_rows` 就是"这次留档了多少条"。三个计数**必须**与
+/// §1.4 的清单对得上（55 + 9）：对不上说明口径漂了，导出会 fail-closed 而不是
+/// 让你拿一份看起来完整、实际少了东西的档。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct UnownedExportReport {
+    pub(crate) directory: String,
+    pub(crate) memories_path: Option<String>,
+    pub(crate) profiles_path: Option<String>,
+    pub(crate) manifest_path: Option<String>,
+    /// 全部 legacy 记忆行数（含可归属的）。用来证明"我们看过全表"。
+    pub(crate) memory_rows_scanned: u64,
+    /// 导出的无归属记忆行数。
+    pub(crate) memory_rows: u64,
+    pub(crate) memory_rows_unresolved: u64,
+    pub(crate) memory_rows_invalid: u64,
+    /// 全部 legacy 用户档案行数。
+    pub(crate) profile_rows_scanned: u64,
+    pub(crate) profile_rows: u64,
+    pub(crate) profile_rows_resolved: u64,
+    pub(crate) memory_content_hash: String,
+    pub(crate) profile_content_hash: String,
+    pub(crate) manifest_hash: String,
+    pub(crate) dry_run: bool,
+}
+
 /// 一行 legacy 档案渲染成记忆正文的上限。
 ///
 /// 与 `data_minimization` 同一口径：迁移不是"原样搬"，正文要收口——档案本来就是
 /// 给人看的一小段摘要，几千字的情绪史没有迁移价值，还会挤占每轮召回的预算。
 const PROFILE_CONTENT_CHARS: usize = 400;
+
+/// §1.4 的清单：无归属记忆的条数。
+///
+/// 写死在代码里是**刻意的**：导出留档与"退役后丢弃"之间只隔一次人工确认，如果导出
+/// 时口径悄悄变了（少了几条、或者多出几条），数量对不上要能立刻拦住——一份看起来
+/// 完整、实际缺项的档比没有档更危险。口径若真的变了，改这个常量并说明原因。
+const UNOWNED_MEMORY_ROWS: u64 = 55;
+/// §1.4 的清单：无归属用户档案的份数。
+const UNOWNED_PROFILES: u64 = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ValidationReport {
@@ -148,11 +222,24 @@ pub(crate) struct RollbackReport {
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryMigrationService {
     pool: PgPool,
+    bot_state_store: std::sync::Arc<super::bot_state::PostgresBotStateStore>,
+    proactive_state_store:
+        std::sync::Arc<super::proactive_state_store::PostgresProactiveStateStore>,
 }
 
 impl MemoryMigrationService {
-    pub(crate) const fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub(crate) fn new(
+        pool: PgPool,
+        bot_state_store: std::sync::Arc<super::bot_state::PostgresBotStateStore>,
+        proactive_state_store: std::sync::Arc<
+            super::proactive_state_store::PostgresProactiveStateStore,
+        >,
+    ) -> Self {
+        Self {
+            pool,
+            bot_state_store,
+            proactive_state_store,
+        }
     }
 
     /// 把 legacy 的**档案类数据**搬进 Core：用户档案、群档案、会话摘要。
@@ -294,6 +381,275 @@ impl MemoryMigrationService {
         } else {
             transaction.commit().await?;
         }
+        Ok(report)
+    }
+
+    /// **她自己的状态**：legacy 的人格行 + 主动限频状态行 → Core 的两张新表。
+    ///
+    /// 三条口径（用户明确指定）：
+    /// 1. **原值照搬，不许重置**——主动状态里的 `day_key` / `daily_sent_count` /
+    ///    `last_sent_at` 是"今天还能不能开口"的唯一依据，写成默认值等于放她当天
+    ///    再打扰一遍；
+    /// 2. 冲突按 `updated_at` 取新者——迁移是幂等的，重跑不会把 Core 里更新的状态
+    ///    推回去；
+    /// 3. 只读 legacy，不删不改。
+    pub(crate) async fn migrate_bot_state(&self, dry_run: bool) -> Result<BotStateMigrationReport> {
+        let mut report = BotStateMigrationReport::default();
+        let mut transaction = self.pool.begin().await?;
+
+        // ---- 人格行：`kovi_bot_personality` 只有 id = 1 一行 ----
+        let personality_row =
+            query("SELECT payload, updated_at FROM kovi_bot_personality WHERE id = 1")
+                .fetch_optional(&mut *transaction)
+                .await
+                .context("read legacy kovi_bot_personality")?;
+        match personality_row {
+            None => report.personality_missing = true,
+            Some(row) => {
+                let payload: Value = row.try_get("payload")?;
+                let legacy_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+                // 旧行可能缺字段（更早的版本没有 `personality_traits`）：交给 serde
+                // 默认值补，而不是让整次迁移失败——少一个装饰字段不该拦住退役。
+                let legacy: crate::memory::BotPersonality = serde_json::from_value(payload)
+                    .context("legacy personality payload 解析失败")?;
+                let state = super::bot_state::BotPersonality::from(legacy);
+                let switched = if dry_run {
+                    self.bot_state_would_overwrite(legacy_updated_at).await?
+                } else {
+                    self.bot_state_store
+                        .upsert_from_legacy(&state, legacy_updated_at)
+                        .await?
+                };
+                if switched {
+                    report.personality_migrated = true;
+                } else {
+                    report.personality_existing = true;
+                }
+            }
+        }
+
+        // ---- 主动限频状态行：逐行原值照搬 ----
+        let rows = query(
+            "SELECT state_key, last_decision_at, last_sent_at, day_key, daily_sent_count, updated_at
+             FROM kovi_bot_proactive_state ORDER BY state_key",
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .context("read legacy kovi_bot_proactive_state")?;
+        for row in rows {
+            let raw_key: String = row.try_get("state_key")?;
+            let Some(key) = super::proactive_state_store::decode_state_key(&raw_key) else {
+                // 解析不出作用域的键不猜（同 §1.4 的口径）：只记数，让人来看。
+                report.proactive_states_unparsable += 1;
+                continue;
+            };
+            let state = super::proactive_state_store::ProactiveState {
+                last_decision_at: row
+                    .try_get::<Option<DateTime<Utc>>, _>("last_decision_at")?
+                    .map(|value| value.with_timezone(&chrono::Local)),
+                last_sent_at: row
+                    .try_get::<Option<DateTime<Utc>>, _>("last_sent_at")?
+                    .map(|value| value.with_timezone(&chrono::Local)),
+                day_key: row.try_get("day_key")?,
+                daily_sent_count: u32::try_from(row.try_get::<i32, _>("daily_sent_count")?)
+                    .unwrap_or_default(),
+            };
+            let legacy_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+            let switched = if dry_run {
+                self.proactive_state_would_overwrite(&key, legacy_updated_at)
+                    .await?
+            } else {
+                self.proactive_state_store
+                    .upsert_from_legacy(&key, &state, legacy_updated_at)
+                    .await?
+            };
+            if switched {
+                report.proactive_states_migrated += 1;
+            } else {
+                report.proactive_states_skipped_newer += 1;
+            }
+        }
+
+        if dry_run {
+            transaction.rollback().await?;
+        } else {
+            transaction.commit().await?;
+        }
+        Ok(report)
+    }
+
+    /// dry-run 版：Core 那行是否会被 legacy 覆盖（`updated_at` 更旧就写）。
+    async fn bot_state_would_overwrite(&self, legacy_updated_at: DateTime<Utc>) -> Result<bool> {
+        let current: Option<DateTime<Utc>> =
+            query_scalar::<Postgres, DateTime<Utc>>("SELECT updated_at FROM yunxi_bot_state")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(current.is_none_or(|current| current < legacy_updated_at))
+    }
+
+    async fn proactive_state_would_overwrite(
+        &self,
+        key: &super::proactive_state_store::ProactiveStateKey,
+        legacy_updated_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let current: Option<DateTime<Utc>> = query_scalar::<Postgres, DateTime<Utc>>(
+            "SELECT updated_at FROM yunxi_proactive_states
+             WHERE scope = $1 AND scope_id = $2",
+        )
+        .bind(&key.scope)
+        .bind(key.storage_scope_id())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(current.is_none_or(|current| current < legacy_updated_at))
+    }
+
+    /// 口径 1：把**没有归属**的 legacy 数据导出留档到受限目录。
+    ///
+    /// "没有归属"用的是与 `backfill`／`profiles` **同一套**判定：记忆走
+    /// `classify_scope` → `resolve_scope`，档案走 QQ → person 解析。这是刻意的——
+    /// 导出集必须与迁移时"没能搬过去"的那批逐条一致，否则留的档不是那份数据。
+    ///
+    /// 输出三个文件（都在同一个受限目录里）：
+    /// - `unowned_memories.jsonl`：每行一条记忆（原文 + 它为什么没归属）；
+    /// - `unowned_user_profiles.jsonl`：每行一份用户档案原文；
+    /// - `manifest.json`：计数、两批内容的 sha256、以及生成时间。
+    ///
+    /// 这几个文件是**用户数据**：目录以 0700、文件以 0600 落盘，路径**不进日志**
+    /// （报告里只回显目录，由人决定往哪看）。整次导出只读 legacy，不删任何东西。
+    pub(crate) async fn export_unowned(
+        &self,
+        directory: &str,
+        dry_run: bool,
+    ) -> Result<UnownedExportReport> {
+        let directory = export_directory(PathBuf::from(directory))?;
+        let mut report = UnownedExportReport {
+            directory: directory.to_string_lossy().into_owned(),
+            dry_run,
+            ..UnownedExportReport::default()
+        };
+
+        let mut transaction = self.pool.begin().await?;
+        let mut memory_lines: Vec<Value> = Vec::new();
+        let mut memory_hashes: Vec<String> = Vec::new();
+        let rows = query(
+            "SELECT id, subject_id, scope_type, context, occurred_at, importance, payload
+             FROM kovi_bot_memories ORDER BY id",
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .context("read legacy kovi_bot_memories for export")?;
+        for row in rows {
+            report.memory_rows_scanned += 1;
+            let legacy_id: String = row.try_get("id")?;
+            let parsed = parse_legacy_row(&row);
+            let reason = match &parsed {
+                Err(error) => {
+                    report.memory_rows_invalid += 1;
+                    format!("invalid: {error}")
+                }
+                Ok(legacy) => match classify_scope(
+                    legacy.scope_type.as_deref(),
+                    &legacy.context,
+                    legacy.subject_id,
+                )? {
+                    None => "unclassified".to_string(),
+                    Some(hint) => match resolve_scope(&mut transaction, hint).await? {
+                        None => "unresolved".to_string(),
+                        Some(_) => continue,
+                    },
+                },
+            };
+            report.memory_rows_unresolved += 1;
+            let digest = match &parsed {
+                Ok(legacy) => source_hash(legacy),
+                Err(error) => hash_text(&format!("invalid:{legacy_id}:{error}")),
+            };
+            memory_hashes.push(format!("{legacy_id}:{digest}:{reason}"));
+            memory_lines.push(serde_json::json!({
+                "kind": "memory",
+                "legacy_id": legacy_id,
+                "subject_id": row.try_get::<Option<i64>, _>("subject_id")?,
+                "scope_type": row.try_get::<Option<String>, _>("scope_type")?,
+                "context": row.try_get::<String, _>("context")?,
+                "occurred_at": row.try_get::<DateTime<Utc>, _>("occurred_at")?,
+                "importance": row.try_get::<i16, _>("importance")?,
+                "payload": row.try_get::<Value, _>("payload")?,
+                "reason": reason,
+            }));
+        }
+
+        let mut profile_lines: Vec<Value> = Vec::new();
+        let mut profile_hashes: Vec<String> = Vec::new();
+        let rows = query(
+            "SELECT user_id, payload, updated_at FROM kovi_bot_user_profiles ORDER BY user_id",
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .context("read legacy kovi_bot_user_profiles for export")?;
+        for row in rows {
+            report.profile_rows_scanned += 1;
+            let user_id: i64 = row.try_get("user_id")?;
+            if resolve_scope(&mut transaction, LegacyScopeHint::Person(user_id))
+                .await?
+                .is_some()
+            {
+                report.profile_rows_resolved += 1;
+                continue;
+            }
+            let payload: Value = row.try_get("payload")?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+            let digest = hash_text(&format!(
+                "{user_id}|{}|{}",
+                updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
+                payload,
+            ));
+            profile_hashes.push(format!("{user_id}:{digest}"));
+            profile_lines.push(serde_json::json!({
+                "kind": "user_profile",
+                "user_id": user_id,
+                "updated_at": updated_at,
+                "payload": payload,
+                "reason": "unresolved",
+            }));
+        }
+        transaction.rollback().await?;
+
+        report.memory_rows = u64::try_from(memory_lines.len()).unwrap_or(u64::MAX);
+        report.profile_rows = u64::try_from(profile_lines.len()).unwrap_or(u64::MAX);
+        report.memory_content_hash = aggregate_hash(&memory_hashes);
+        report.profile_content_hash = aggregate_hash(&profile_hashes);
+
+        unowned_counts_match_checklist(report.memory_rows, report.profile_rows)?;
+        if dry_run {
+            return Ok(report);
+        }
+
+        let manifest = serde_json::json!({
+            "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            "source": "kovi_bot_memories / kovi_bot_user_profiles（无归属行）",
+            "why": "§1.4：解析不出 person/conversation 归属；迁移器的口径是不编造归属",
+            "memory_rows_scanned": report.memory_rows_scanned,
+            "memory_rows": report.memory_rows,
+            "memory_rows_invalid": report.memory_rows_invalid,
+            "profile_rows_scanned": report.profile_rows_scanned,
+            "profile_rows": report.profile_rows,
+            "memory_content_hash": report.memory_content_hash,
+            "profile_content_hash": report.profile_content_hash,
+        });
+        fs::create_dir_all(&directory)?;
+        restrict_directory(&directory)?;
+        let memories_path = directory.join("unowned_memories.jsonl");
+        let profiles_path = directory.join("unowned_user_profiles.jsonl");
+        let manifest_path = directory.join("manifest.json");
+        write_restricted(&memories_path, &jsonl(&memory_lines)?)?;
+        write_restricted(&profiles_path, &jsonl(&profile_lines)?)?;
+        let manifest_text = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+        write_restricted(&manifest_path, &manifest_text)?;
+
+        report.manifest_hash = hash_text(&manifest_text);
+        report.memories_path = Some(memories_path.to_string_lossy().into_owned());
+        report.profiles_path = Some(profiles_path.to_string_lossy().into_owned());
+        report.manifest_path = Some(manifest_path.to_string_lossy().into_owned());
         Ok(report)
     }
 
@@ -700,7 +1056,15 @@ pub(crate) async fn run_cli(args: Vec<String>) -> Result<String> {
         .max_connections(4)
         .connect(&database_url)
         .await?;
-    let service = MemoryMigrationService::new(pool);
+    let bot_state_store =
+        std::sync::Arc::new(super::bot_state::PostgresBotStateStore::new(pool.clone()));
+    let proactive_state_store = std::sync::Arc::new(
+        super::proactive_state_store::PostgresProactiveStateStore::new(pool.clone()),
+    );
+    // 两张目标表可能还没建（`yunxi::initialize` 只跑在 bot 进程里），迁移器自己保证。
+    bot_state_store.initialize_schema().await?;
+    proactive_state_store.initialize_schema().await?;
+    let service = MemoryMigrationService::new(pool, bot_state_store, proactive_state_store);
     let value = match command {
         MemoryMigrationCommand::Backfill(options) => {
             serde_json::to_value(service.backfill(options).await?)?
@@ -727,6 +1091,26 @@ pub(crate) async fn run_cli(args: Vec<String>) -> Result<String> {
             }
             serde_json::to_value(report)?
         }
+        MemoryMigrationCommand::BotState { dry_run } => {
+            let report = service.migrate_bot_state(dry_run).await?;
+            if report.has_gaps() {
+                // 状态缺一项就会改变线上的行为（她此刻的心情 / 今天还能不能开口），
+                // 所以这两条都要吵一次。
+                eprintln!(
+                    "[WARN] 她自己的状态没能完整迁移：legacy 人格行{}；主动状态键解析不出作用域 {} 条",
+                    if report.personality_missing {
+                        "缺失"
+                    } else {
+                        "存在"
+                    },
+                    report.proactive_states_unparsable,
+                );
+            }
+            serde_json::to_value(report)?
+        }
+        MemoryMigrationCommand::ExportUnowned { directory, dry_run } => {
+            serde_json::to_value(service.export_unowned(&directory, dry_run).await?)?
+        }
     };
     Ok(serde_json::to_string_pretty(&value)?)
 }
@@ -737,6 +1121,7 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<MemoryMigrationCommand> 
     let mut batch_size = DEFAULT_BATCH_SIZE;
     let mut cursor = None;
     let mut batch_id = None;
+    let mut directory = None;
     let mut index = usize::from(!args.is_empty());
     while index < args.len() {
         let argument = &args[index];
@@ -763,10 +1148,21 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<MemoryMigrationCommand> 
                     "batch-id",
                 )?)
             }
+            "--directory" => {
+                directory = Some(parse_string(
+                    inline.or_else(|| args.get(index + 1).map(String::as_str)),
+                    "directory",
+                )?)
+            }
             "--help" | "-h" => bail!(usage()),
             _ => bail!("unknown migration argument {argument}\n{}", usage()),
         }
-        if inline.is_none() && matches!(key, "--batch-size" | "--cursor" | "--batch-id") {
+        if inline.is_none()
+            && matches!(
+                key,
+                "--batch-size" | "--cursor" | "--batch-id" | "--directory"
+            )
+        {
             index += 1;
         }
         index += 1;
@@ -785,12 +1181,20 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<MemoryMigrationCommand> 
             dry_run,
         }),
         "profiles" => Ok(MemoryMigrationCommand::Profiles { dry_run }),
+        "bot-state" => Ok(MemoryMigrationCommand::BotState { dry_run }),
+        "export-unowned" => Ok(MemoryMigrationCommand::ExportUnowned {
+            directory: directory.context(
+                "export-unowned requires --directory（绝对路径；导出的是用户数据，别落进仓库或日志目录）",
+            )?,
+            dry_run,
+        }),
         _ => bail!("unknown migration command {command}\n{}", usage()),
     }
 }
 
 fn usage() -> &'static str {
-    "usage: yunxi-memory-migrate [backfill|validate|rollback|profiles] [--dry-run] [--batch-size N] [--cursor LEGACY_ID] [--batch-id UUID]"
+    "usage: yunxi-memory-migrate [backfill|validate|rollback|profiles|bot-state|export-unowned] \
+     [--dry-run] [--batch-size N] [--cursor LEGACY_ID] [--batch-id UUID] [--directory ABS_PATH]"
 }
 
 fn parse_i64(value: Option<&str>, name: &str) -> Result<i64> {
@@ -1266,18 +1670,77 @@ async fn fetch_target_from_pool(pool: &PgPool, id: Uuid) -> Result<Option<Target
     }))
 }
 
+/// 导出目录必须是绝对路径：这几个文件是用户数据，落到仓库或日志目录里是事故。
+fn export_directory(directory: PathBuf) -> Result<PathBuf> {
+    ensure!(
+        directory.is_absolute(),
+        "导出目录必须是绝对路径（避免落到仓库或日志目录里）"
+    );
+    Ok(directory)
+}
+
+/// §1.4 的清单就是 55 条记忆 + 9 份档案。数量对不上意味着口径漂了：这时候宁可
+/// 不导出，也不要留一份"看起来完整、实际少了东西"的档——退役是不可逆的。
+fn unowned_counts_match_checklist(memories: u64, profiles: u64) -> Result<()> {
+    ensure!(
+        memories == UNOWNED_MEMORY_ROWS && profiles == UNOWNED_PROFILES,
+        "无归属数据与 §1.4 的清单不符：记忆 {memories} 条（预期 {UNOWNED_MEMORY_ROWS}）、\
+         档案 {profiles} 份（预期 {UNOWNED_PROFILES}）。口径可能已漂移，先查清再导出。",
+    );
+    Ok(())
+}
+
+/// JSONL：一行一个 JSON 对象，末尾带换行（`jq`/`wc -l` 都能直接用）。
+fn jsonl(values: &[Value]) -> Result<String> {
+    let mut out = String::new();
+    for value in values {
+        out.push_str(&serde_json::to_string(value)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// 目录收到 0700（只有属主能进）。这是用户数据的落地目录，不是缓存。
+fn restrict_directory(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("设置导出目录权限失败: {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 文件收到 0600 并写入。
+///
+/// 先建后收权限再写内容：反过来的话，内容会在一个权限更宽的文件里短暂存在过。
+fn write_restricted(path: &std::path::Path, contents: &str) -> Result<()> {
+    fs::write(path, contents).with_context(|| format!("写入导出文件失败: {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("设置导出文件权限失败: {}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         BackfillOptions, LegacyScopeHint, MemoryMigrationCommand, PROFILE_CONTENT_CHARS,
-        aggregate_hash, classify_scope, deterministic_profile_id, deterministic_target_id,
-        parse_cli_args, parse_summary_key, postgres_timestamp_precision, render_user_profile,
+        UNOWNED_MEMORY_ROWS, UNOWNED_PROFILES, aggregate_hash, classify_scope,
+        deterministic_profile_id, deterministic_target_id, export_directory, parse_cli_args,
+        parse_summary_key, postgres_timestamp_precision, render_user_profile, restrict_directory,
+        unowned_counts_match_checklist, write_restricted,
     };
     use crate::memory::{MemoryEntry, MemoryType};
     use chrono::Utc;
     use sqlx_core::query::query;
     use sqlx_core::query_scalar::query_scalar;
     use sqlx_postgres::Postgres;
+    use std::fs;
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     #[test]
@@ -1408,6 +1871,200 @@ mod tests {
         assert!(parse_cli_args(&["backfill".to_owned(), "--batch-size=2001".to_owned()]).is_err());
     }
 
+    /// 新子命令必须能被解析出来，且 `export-unowned` **必须**显式给目录——
+    /// 导出的是用户数据，不允许有"默认落到某处"的行为。
+    #[test]
+    fn cli_parser_wires_the_bot_state_and_export_commands() {
+        assert_eq!(
+            parse_cli_args(&["bot-state".to_owned()]).expect("bot-state"),
+            MemoryMigrationCommand::BotState { dry_run: false }
+        );
+        assert_eq!(
+            parse_cli_args(&["bot-state".to_owned(), "--dry-run".to_owned()]).expect("dry"),
+            MemoryMigrationCommand::BotState { dry_run: true }
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "export-unowned".to_owned(),
+                "--directory".to_owned(),
+                "/var/lib/kovi/retired".to_owned(),
+            ])
+            .expect("export-unowned"),
+            MemoryMigrationCommand::ExportUnowned {
+                directory: "/var/lib/kovi/retired".to_owned(),
+                dry_run: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "export-unowned".to_owned(),
+                "--directory=/var/lib/kovi/retired".to_owned(),
+                "--dry-run".to_owned(),
+            ])
+            .expect("inline directory"),
+            MemoryMigrationCommand::ExportUnowned {
+                directory: "/var/lib/kovi/retired".to_owned(),
+                dry_run: true,
+            }
+        );
+        let error = parse_cli_args(&["export-unowned".to_owned()]).expect_err("缺目录必须报错");
+        assert!(error.to_string().contains("--directory"), "{error}");
+    }
+
+    /// 无归属清单的常量就是 §1.4 的数字；改它必须是有意识的动作。
+    #[test]
+    fn the_unowned_checklist_matches_the_handover_document() {
+        assert_eq!(UNOWNED_MEMORY_ROWS, 55);
+        assert_eq!(UNOWNED_PROFILES, 9);
+    }
+
+    /// 限定权限这两个动作在 unix 上是"能不能把用户数据放对地方"的关键；
+    /// 在非 unix 上是 no-op。这里至少钉住"文件确实按给定内容落盘"。
+    #[test]
+    fn restricted_writes_land_the_exact_bytes() {
+        let directory =
+            std::env::temp_dir().join(format!("kovi-export-perms-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).expect("create temp export dir");
+        restrict_directory(&directory).expect("restrict dir");
+        let path = directory.join("sample.jsonl");
+        write_restricted(&path, "{\"a\":1}\n").expect("write restricted");
+        assert_eq!(fs::read_to_string(&path).expect("read back"), "{\"a\":1}\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "导出文件必须是属主可读写");
+            let dir_mode = fs::metadata(&directory)
+                .expect("stat dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "导出目录必须只有属主能进");
+        }
+        fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    /// 相对路径必须被拒绝：导出的是用户数据，落进仓库或日志目录是事故。
+    ///
+    /// 直接测真正的守卫函数，而不是复述 `PathBuf::is_absolute`——后者是恒真断言
+    /// （上一轮就踩过"绿而无效"的断言，比红色更难发现）。
+    #[test]
+    fn export_directory_must_be_absolute() {
+        assert!(export_directory(PathBuf::from("/var/lib/kovi/retired")).is_ok());
+        for relative in ["retired", "./retired", "logs/retired", ""] {
+            let error = export_directory(PathBuf::from(relative)).expect_err("相对路径必须被拒");
+            assert!(error.to_string().contains("绝对路径"), "{error}");
+        }
+    }
+
+    /// 数量对不上清单时必须拦住：留一份缺项的档比不留档更危险。
+    #[test]
+    fn unowned_counts_must_match_the_handover_checklist() {
+        assert!(unowned_counts_match_checklist(55, 9).is_ok());
+        for (memories, profiles) in [(54, 9), (56, 9), (55, 8), (55, 10), (0, 0)] {
+            let error =
+                unowned_counts_match_checklist(memories, profiles).expect_err("与清单不符必须报错");
+            let message = error.to_string();
+            assert!(message.contains("§1.4"), "{message}");
+        }
+    }
+
+    /// 主动状态迁移必须**原值照搬**：`day_key` / `daily_sent_count` / `last_sent_at`
+    /// 是"今天还能不能开口"的唯一依据，写成默认值等于放她当天再打扰一遍。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn bot_state_migration_copies_legacy_values_verbatim_and_is_idempotent() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect postgres");
+                let bot_store = std::sync::Arc::new(
+                    crate::yunxi::bot_state::PostgresBotStateStore::new(pool.clone()),
+                );
+                let proactive_store = std::sync::Arc::new(
+                    crate::yunxi::proactive_state_store::PostgresProactiveStateStore::new(
+                        pool.clone(),
+                    ),
+                );
+                bot_store.initialize_schema().await.expect("bot state schema");
+                proactive_store
+                    .initialize_schema()
+                    .await
+                    .expect("proactive schema");
+                let service = super::MemoryMigrationService::new(
+                    pool.clone(),
+                    std::sync::Arc::clone(&bot_store),
+                    std::sync::Arc::clone(&proactive_store),
+                );
+
+                // 这条键就用线上真实存在的那个：迁移的意义全在"当天已发几条"上。
+                let key = "proactive:global";
+                query("DELETE FROM yunxi_proactive_states WHERE scope = 'global' AND scope_id IS NULL")
+                    .execute(&pool)
+                    .await
+                    .expect("clean core fixture");
+                query("DELETE FROM kovi_bot_proactive_state WHERE state_key = $1")
+                    .bind(key)
+                    .execute(&pool)
+                    .await
+                    .expect("clean legacy fixture");
+                let sent_at = Utc::now() - chrono::Duration::minutes(5);
+                let day_key = sent_at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string();
+                query(
+                    "INSERT INTO kovi_bot_proactive_state
+                        (state_key, last_decision_at, last_sent_at, day_key, daily_sent_count)
+                     VALUES ($1, NULL, $2, $3, 3)",
+                )
+                .bind(key)
+                .bind(sent_at)
+                .bind(&day_key)
+                .execute(&pool)
+                .await
+                .expect("insert legacy proactive fixture");
+
+                let report = service.migrate_bot_state(false).await.expect("migrate");
+                assert!(report.proactive_states_migrated >= 1, "{report:?}");
+                assert_eq!(report.proactive_states_unparsable, 0);
+
+                let decoded = crate::yunxi::proactive_state_store::decode_state_key(key)
+                    .expect("key decodes");
+                let state = proactive_store
+                    .load(&decoded)
+                    .await
+                    .expect("load")
+                    .expect("core row exists");
+                assert_eq!(state.day_key, day_key);
+                assert_eq!(state.daily_sent_count, 3, "当天已发条数必须原值照搬");
+                assert!(state.last_sent_at.is_some());
+
+                // 幂等：重跑不会把 `daily_sent_count` 再 +1（那是 `record` 的语义，
+                // 不是迁移的语义）。
+                let repeat = service.migrate_bot_state(false).await.expect("migrate again");
+                assert_eq!(repeat.proactive_states_migrated, 0, "{repeat:?}");
+                let after = proactive_store
+                    .load(&decoded)
+                    .await
+                    .expect("load")
+                    .expect("core row exists");
+                assert_eq!(after.daily_sent_count, 3);
+
+                query("DELETE FROM yunxi_proactive_states WHERE scope = 'global' AND scope_id IS NULL")
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup core");
+                query("DELETE FROM kovi_bot_proactive_state WHERE state_key = $1")
+                    .bind(key)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup legacy");
+            });
+    }
+
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_backfill_is_idempotent_and_rollback_keeps_legacy_rows() {
@@ -1509,7 +2166,17 @@ mod tests {
                     cursor: fixture_cursor,
                     ..BackfillOptions::default()
                 };
-                let service = super::MemoryMigrationService::new(pool.clone());
+                let service = super::MemoryMigrationService::new(
+                    pool.clone(),
+                    std::sync::Arc::new(
+                        crate::yunxi::bot_state::PostgresBotStateStore::new(pool.clone()),
+                    ),
+                    std::sync::Arc::new(
+                        crate::yunxi::proactive_state_store::PostgresProactiveStateStore::new(
+                            pool.clone(),
+                        ),
+                    ),
+                );
                 let report = service
                     .backfill(fixture_options.clone())
                     .await

@@ -15,7 +15,7 @@
 //! 单行约束用 `singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton)` 表达：
 //! 与 `yunxi_executive_meta` 同一套写法，数据库自己保证"只能有一行"。
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
@@ -162,6 +162,34 @@ impl PostgresBotStateStore {
             .await?;
         transaction.commit().await?;
         Ok(Some(next))
+    }
+
+    /// 迁移用：把 legacy 那行**原值**写进 Core（含 `updated_at`）。
+    ///
+    /// 与 `seed_if_absent` 的区别就在于"表里已经有行时怎么办"：初值只在空表时生效，
+    /// 而一次性迁移必须把 legacy 的状态**搬过来**——它才是当时真实的状态。
+    /// 冲突按 `updated_at` 取新者，所以重跑不会把 Core 里更新的状态推回去。
+    #[allow(dead_code)] // 由离线迁移子命令调用；二进制与 lib 分开编译时 lib 侧看不到
+    pub(crate) async fn upsert_from_legacy(
+        &self,
+        state: &BotPersonality,
+        legacy_updated_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let payload = serde_json::to_value(state.clone().bounded())?;
+        let affected = query(
+            "INSERT INTO yunxi_bot_state (singleton, payload, updated_at)
+             VALUES (TRUE, $1, $2)
+             ON CONFLICT (singleton) DO UPDATE SET
+                payload = EXCLUDED.payload,
+                updated_at = EXCLUDED.updated_at
+             WHERE yunxi_bot_state.updated_at < EXCLUDED.updated_at",
+        )
+        .bind(payload)
+        .bind(legacy_updated_at)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
     }
 
     pub(crate) async fn save(&self, state: &BotPersonality) -> anyhow::Result<()> {
