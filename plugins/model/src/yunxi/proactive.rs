@@ -7,16 +7,39 @@
 //! `yunxi::peer_context`）：这样"读哪个字段才是真相"只有一处答案，而这个函数
 //! 可以在没有数据库的情况下被单测覆盖。
 
+use crate::config::MotiveScoringConfig;
 use crate::yunxi::bot_state::BotPersonality;
 use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
 use chrono::{DateTime, Local};
 use yunxi_core::{
-    MemoryKind, PersonId, ProactiveCandidate, ProactiveContext, ProactiveDecision,
-    ProactiveOpportunity, ProactiveSystem, ProactiveValidationError,
+    MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate, ProactiveContext, ProactiveDecision,
+    ProactiveOpportunity, ProactiveSystem, ProactiveTuning, ProactiveValidationError,
 };
 
 const MAX_PROJECTED_MEMORIES: usize = 16;
 const MINIMUM_SALIENCE: u8 = 45;
+
+/// 把配置里的判据表折成 Core 的纯数据。
+///
+/// 这是**配置 → Core 的唯一入口**：阈值只有一个答案（配置），而 Core 仍然不读配置、
+/// 可以脱离配置文件被单测覆盖。
+#[must_use]
+pub(crate) fn tuning_from(scoring: &MotiveScoringConfig) -> ProactiveTuning {
+    ProactiveTuning::new(
+        MotiveCriterion::new(scoring.follow_up_salience(), scoring.follow_up_divisor()),
+        scoring.follow_up_base(),
+        MotiveCriterion::new(scoring.check_in_salience(), scoring.check_in_divisor()),
+        MotiveCriterion::new(scoring.react_salience(), scoring.react_divisor()),
+        MotiveCriterion::new(scoring.share_salience(), scoring.share_divisor()),
+        MotiveCriterion::new(scoring.curiosity_salience(), scoring.curiosity_divisor()),
+    )
+}
+
+/// 当前生效配置的判据表。
+#[must_use]
+pub(crate) fn configured_tuning() -> ProactiveTuning {
+    tuning_from(crate::config::get().proactive().motive_scoring())
+}
 
 /// 主动判据要的这个人的状态。
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +72,7 @@ pub(crate) fn project_private_opportunity(
     mind_salience: u8,
     now: DateTime<Local>,
     system_load: u8,
+    tuning: ProactiveTuning,
 ) -> Result<Option<ProactiveOpportunity>, ProactiveValidationError> {
     let mut signals = project_signals(memories, now);
     signals.memory_salience = signals.memory_salience.max(mind_salience);
@@ -70,7 +94,7 @@ pub(crate) fn project_private_opportunity(
         * 5) as u8;
     let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?;
 
-    match ProactiveSystem.decide(context, &[candidate])? {
+    match ProactiveSystem.decide_with(context, &[candidate], tuning)? {
         ProactiveDecision::ReachOut(opportunity) => Ok(Some(opportunity)),
         ProactiveDecision::Silent(_) => Ok(None),
     }
@@ -121,11 +145,11 @@ fn is_grounded_memory(memory: &MessageAnchor) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerSignals, project_private_opportunity};
+    use super::{MotiveScoringConfig, PeerSignals, project_private_opportunity};
     use crate::yunxi::bot_state::BotPersonality;
     use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
     use chrono::{Duration, Local};
-    use yunxi_core::{MemoryKind, PersonId, ProactiveMotive};
+    use yunxi_core::{MemoryKind, PersonId, ProactiveMotive, ProactiveTuning};
 
     fn personality() -> BotPersonality {
         BotPersonality {
@@ -173,6 +197,7 @@ mod tests {
             0,
             now,
             0,
+            ProactiveTuning::default(),
         )
         .expect("valid projection")
         .expect("grounded opportunity");
@@ -191,6 +216,7 @@ mod tests {
                 0,
                 now,
                 0,
+                ProactiveTuning::default(),
             )
             .expect("valid projection")
             .is_none()
@@ -201,12 +227,28 @@ mod tests {
     fn active_mind_salience_can_ground_a_candidate_while_shadow_cannot() {
         let now = Local::now();
         let person_id = PersonId::new();
-        let shadow =
-            project_private_opportunity(person_id, &peer(now), &personality(), &[], 0, now, 0)
-                .expect("valid shadow projection");
-        let active =
-            project_private_opportunity(person_id, &peer(now), &personality(), &[], 80, now, 0)
-                .expect("valid active projection");
+        let shadow = project_private_opportunity(
+            person_id,
+            &peer(now),
+            &personality(),
+            &[],
+            0,
+            now,
+            0,
+            ProactiveTuning::default(),
+        )
+        .expect("valid shadow projection");
+        let active = project_private_opportunity(
+            person_id,
+            &peer(now),
+            &personality(),
+            &[],
+            80,
+            now,
+            0,
+            ProactiveTuning::default(),
+        )
+        .expect("valid active projection");
 
         assert!(shadow.is_none());
         assert!(active.is_some());
@@ -227,9 +269,22 @@ mod tests {
                 0,
                 now,
                 0,
+                ProactiveTuning::default(),
             )
             .expect("valid projection")
             .is_none()
+        );
+    }
+
+    /// 配置默认值必须与 Core 的默认判据表逐项一致。
+    ///
+    /// 这是"判据只是从常量搬进配置、没有顺手改行为"的判据：两边一旦漂移，行为会在
+    /// 没人察觉的情况下改变（配置默认值赢，而代码常量看起来还是"原值"）。
+    #[test]
+    fn config_defaults_match_the_core_default_tuning() {
+        assert_eq!(
+            super::tuning_from(&MotiveScoringConfig::default()),
+            ProactiveTuning::default()
         );
     }
 }

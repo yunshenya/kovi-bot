@@ -2,6 +2,142 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 主动打分的判据表：每个动机的门限与权重。
+///
+/// 为什么搬进配置：它们决定"什么样的状态值得主动开口"，是产品判断。原来写在
+/// `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且
+/// **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`，
+/// 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。
+///
+/// 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct MotiveScoringConfig {
+    /// 跟进：`prospective.salience` 到多少算"该跟进"。
+    follow_up_salience: u8,
+    /// 跟进信号分 = 这个基数 + 显著度 / `follow_up_divisor`。
+    follow_up_base: u16,
+    follow_up_divisor: u16,
+    /// 关怀（担心他最近怎么样）。
+    check_in_salience: u8,
+    check_in_divisor: u16,
+    /// 回应最近发生的事。
+    react_salience: u8,
+    react_divisor: u16,
+    /// 分享一条值得说的记忆。
+    share_salience: u8,
+    share_divisor: u16,
+    /// 好奇：到多少才算"有理由因好奇开口"。
+    ///
+    /// 注意它比的是 `ProactiveCandidate.curiosity`，而那个数**不再**是人格值本身
+    /// （见 `yunxi::proactive`：情境好奇为主、人格只做小幅调制），所以"情绪一抖
+    /// 门就翻面"那条路径已经断了。
+    curiosity_salience: u8,
+    curiosity_divisor: u16,
+}
+
+impl MotiveScoringConfig {
+    pub fn follow_up_salience(&self) -> u8 {
+        self.follow_up_salience
+    }
+
+    pub fn follow_up_base(&self) -> u16 {
+        self.follow_up_base
+    }
+
+    pub fn follow_up_divisor(&self) -> u16 {
+        self.follow_up_divisor
+    }
+
+    pub fn check_in_salience(&self) -> u8 {
+        self.check_in_salience
+    }
+
+    pub fn check_in_divisor(&self) -> u16 {
+        self.check_in_divisor
+    }
+
+    pub fn react_salience(&self) -> u8 {
+        self.react_salience
+    }
+
+    pub fn react_divisor(&self) -> u16 {
+        self.react_divisor
+    }
+
+    pub fn share_salience(&self) -> u8 {
+        self.share_salience
+    }
+
+    pub fn share_divisor(&self) -> u16 {
+        self.share_divisor
+    }
+
+    pub fn curiosity_salience(&self) -> u8 {
+        self.curiosity_salience
+    }
+
+    pub fn curiosity_divisor(&self) -> u16 {
+        self.curiosity_divisor
+    }
+
+    /// 除零与越界都在加载时拒掉：它们让某一支"永远或从不成立"，而运行时看不出来
+    /// （只会表现为"她从来不因为 X 开口"）。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, salience) in [
+            ("follow_up_salience", self.follow_up_salience),
+            ("check_in_salience", self.check_in_salience),
+            ("react_salience", self.react_salience),
+            ("share_salience", self.share_salience),
+            ("curiosity_salience", self.curiosity_salience),
+        ] {
+            if salience > 100 {
+                return Err(anyhow::anyhow!(
+                    "proactive.motive_scoring.{name} 必须在 0 到 100 之间（当前 {salience}）"
+                ));
+            }
+        }
+        for (name, divisor) in [
+            ("follow_up_divisor", self.follow_up_divisor),
+            ("check_in_divisor", self.check_in_divisor),
+            ("react_divisor", self.react_divisor),
+            ("share_divisor", self.share_divisor),
+            ("curiosity_divisor", self.curiosity_divisor),
+        ] {
+            if divisor == 0 {
+                return Err(anyhow::anyhow!(
+                    "proactive.motive_scoring.{name} 必须大于 0（它会做除数）"
+                ));
+            }
+        }
+        if self.follow_up_base > 100 {
+            return Err(anyhow::anyhow!(
+                "proactive.motive_scoring.follow_up_base 必须在 0 到 100 之间（当前 {}）",
+                self.follow_up_base
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MotiveScoringConfig {
+    fn default() -> Self {
+        Self {
+            follow_up_salience: 80,
+            follow_up_base: 35,
+            follow_up_divisor: 10,
+            check_in_salience: 60,
+            check_in_divisor: 3,
+            react_salience: 75,
+            react_divisor: 4,
+            share_salience: 50,
+            share_divisor: 4,
+            curiosity_salience: 75,
+            curiosity_divisor: 10,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProactiveConfig {
@@ -70,6 +206,8 @@ pub struct ProactiveConfig {
     /// 不再读取这个字段，是否继续完全由模型语义与 `autonomous_conversation_max_turns`
     /// 共同决定。
     autonomous_conversation_group_max_turns: u8,
+    /// 主动打分的判据表（每个动机的门限与权重）。
+    motive_scoring: MotiveScoringConfig,
 }
 
 impl ProactiveConfig {
@@ -188,6 +326,11 @@ impl ProactiveConfig {
         self.autonomous_conversation_group_max_turns
     }
 
+    /// 主动打分的判据表。宿主把它折成 `yunxi_core::ProactiveTuning` 后传给 Core。
+    pub fn motive_scoring(&self) -> &MotiveScoringConfig {
+        &self.motive_scoring
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.check_interval_secs == 0 {
             return Err(anyhow::anyhow!("主动消息检查间隔必须大于0秒"));
@@ -258,6 +401,7 @@ impl ProactiveConfig {
         if self.autonomous_conversation_max_turns == 0 {
             return Err(anyhow::anyhow!("自主会话连续续聊上限必须大于0"));
         }
+        self.motive_scoring.validate()?;
         Ok(())
     }
 }
@@ -289,17 +433,54 @@ impl Default for ProactiveConfig {
             autonomous_conversation_group_cooldown_secs: 15,
             autonomous_conversation_max_turns: 6,
             autonomous_conversation_group_max_turns: 1,
+            motive_scoring: MotiveScoringConfig::default(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ProactiveConfig;
+    use super::{MotiveScoringConfig, ProactiveConfig};
 
     #[test]
     fn defaults_are_valid() {
         assert!(ProactiveConfig::default().validate().is_ok());
+    }
+
+    /// 判据表配错了要当场拒：除零会让打分崩溃，门限越界会让某一支"永远或从不成立"
+    /// ——两者运行时都看不出来（只会表现为"她从来不因为 X 开口"）。
+    #[test]
+    fn motive_scoring_rejects_zero_divisors_and_out_of_range_thresholds() {
+        let zero_divisor = ProactiveConfig {
+            motive_scoring: MotiveScoringConfig {
+                curiosity_divisor: 0,
+                ..MotiveScoringConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        let error = zero_divisor.validate().expect_err("除零必须在加载时被拒");
+        assert!(error.to_string().contains("curiosity_divisor"), "{error}");
+
+        let out_of_range = ProactiveConfig {
+            motive_scoring: MotiveScoringConfig {
+                react_salience: 101,
+                ..MotiveScoringConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        let error = out_of_range
+            .validate()
+            .expect_err("门限越界必须在加载时被拒");
+        assert!(error.to_string().contains("react_salience"), "{error}");
+
+        let huge_base = ProactiveConfig {
+            motive_scoring: MotiveScoringConfig {
+                follow_up_base: 101,
+                ..MotiveScoringConfig::default()
+            },
+            ..ProactiveConfig::default()
+        };
+        assert!(huge_base.validate().is_err());
     }
 
     /// 默认只让「担心他最近怎么样」用电话打出去。

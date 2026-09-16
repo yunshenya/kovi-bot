@@ -441,11 +441,28 @@ pub enum ProactiveDecision {
 pub struct ProactiveSystem;
 
 impl ProactiveSystem {
+    /// 用**默认判据表**判定。留着它是因为多数调用方（含测试）只关心"该不该开口"，
+    /// 而默认值就是搬进配置之前的那些常量。
     pub fn decide(
         &self,
         context: ProactiveContext,
         candidates: &[ProactiveCandidate],
     ) -> Result<ProactiveDecision, ProactiveValidationError> {
+        self.decide_with(context, candidates, ProactiveTuning::default())
+    }
+
+    /// 用宿主给定的判据表判定。
+    ///
+    /// 判据表由宿主从配置折成 [`ProactiveTuning`] 传进来——Core 不读配置文件，
+    /// "阈值是多少"因此只有一个答案（配置），而打分仍然可以在没有配置、没有数据库的
+    /// 情况下被单测覆盖。
+    pub fn decide_with(
+        &self,
+        context: ProactiveContext,
+        candidates: &[ProactiveCandidate],
+        tuning: ProactiveTuning,
+    ) -> Result<ProactiveDecision, ProactiveValidationError> {
+        tuning.validate()?;
         if candidates.len() > MAX_PROACTIVE_CANDIDATES {
             return Err(ProactiveValidationError::TooManyCandidates {
                 length: candidates.len(),
@@ -489,7 +506,7 @@ impl ProactiveSystem {
                 && !candidate.daily_limit_reached
         }) {
             eligible_count += 1;
-            let Some(opportunity) = score_candidate(context, *candidate) else {
+            let Some(opportunity) = score_candidate(context, *candidate, tuning) else {
                 continue;
             };
             if best.is_none_or(|current| {
@@ -516,43 +533,186 @@ impl ProactiveSystem {
     }
 }
 
+/// 一个动机的判据：信号到 `salience` 才算这条理由成立；成立后按 `divisor` 折成信号分。
+///
+/// 门限与权重都是**可配置的**（由宿主折进 [`ProactiveTuning`]）——它们决定"什么样的
+/// 状态值得主动开口"，是产品判断，不该埋在代码常量里。默认值只是把它们从常量搬到
+/// 配置的起点，不是推荐值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotiveCriterion {
+    salience: u8,
+    divisor: u16,
+}
+
+impl MotiveCriterion {
+    #[must_use]
+    pub const fn new(salience: u8, divisor: u16) -> Self {
+        Self { salience, divisor }
+    }
+
+    #[must_use]
+    pub const fn salience(self) -> u8 {
+        self.salience
+    }
+
+    #[must_use]
+    pub const fn divisor(self) -> u16 {
+        self.divisor
+    }
+}
+
+/// 主动打分的判据表。
+///
+/// 抽成纯数据是为了让"阈值只有一个答案（配置）"和"打分可以脱离配置被单测"同时成立：
+/// 宿主把配置折成它传进来，Core 自己不读配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveTuning {
+    follow_up: MotiveCriterion,
+    follow_up_base: u16,
+    check_in: MotiveCriterion,
+    react: MotiveCriterion,
+    share: MotiveCriterion,
+    curiosity: MotiveCriterion,
+}
+
+impl Default for ProactiveTuning {
+    /// 默认值 = 2026-09-16 之前写死在 [`score_candidate`] 里的那几个常量（跟进 80/10
+    /// 基数 35、关怀 60/3、回应 75/4、分享 50/4、好奇 75/10）。所以这只是搬家，
+    /// 不是改行为；改这里的默认值等于改行为。
+    fn default() -> Self {
+        Self {
+            follow_up: MotiveCriterion::new(80, 10),
+            follow_up_base: 35,
+            check_in: MotiveCriterion::new(60, 3),
+            react: MotiveCriterion::new(75, 4),
+            share: MotiveCriterion::new(50, 4),
+            curiosity: MotiveCriterion::new(75, 10),
+        }
+    }
+}
+
+impl ProactiveTuning {
+    #[must_use]
+    pub const fn new(
+        follow_up: MotiveCriterion,
+        follow_up_base: u16,
+        check_in: MotiveCriterion,
+        react: MotiveCriterion,
+        share: MotiveCriterion,
+        curiosity: MotiveCriterion,
+    ) -> Self {
+        Self {
+            follow_up,
+            follow_up_base,
+            check_in,
+            react,
+            share,
+            curiosity,
+        }
+    }
+
+    #[must_use]
+    pub const fn follow_up(self) -> MotiveCriterion {
+        self.follow_up
+    }
+
+    #[must_use]
+    pub const fn follow_up_base(self) -> u16 {
+        self.follow_up_base
+    }
+
+    #[must_use]
+    pub const fn check_in(self) -> MotiveCriterion {
+        self.check_in
+    }
+
+    #[must_use]
+    pub const fn react(self) -> MotiveCriterion {
+        self.react
+    }
+
+    #[must_use]
+    pub const fn share(self) -> MotiveCriterion {
+        self.share
+    }
+
+    #[must_use]
+    pub const fn curiosity(self) -> MotiveCriterion {
+        self.curiosity
+    }
+
+    /// 判据表自检。
+    ///
+    /// `divisor = 0` 会让打分除零（那是崩溃而不是"不开口"），门限越界会让这一支永远
+    /// 或从不成立——两者都是"配错了但运行时看不出来"的那类错误，所以在判定入口就拒。
+    pub fn validate(self) -> Result<(), ProactiveValidationError> {
+        for (field, criterion) in [
+            ("follow_up", self.follow_up),
+            ("check_in", self.check_in),
+            ("react", self.react),
+            ("share", self.share),
+            ("curiosity", self.curiosity),
+        ] {
+            validate_score(field, criterion.salience)?;
+            if criterion.divisor == 0 {
+                return Err(ProactiveValidationError::ZeroDivisor { field });
+            }
+        }
+        if self.follow_up_base > 100 {
+            return Err(ProactiveValidationError::TuningTooLarge {
+                field: "follow_up_base",
+                value: self.follow_up_base,
+            });
+        }
+        Ok(())
+    }
+}
+
 fn score_candidate(
     context: ProactiveContext,
     candidate: ProactiveCandidate,
+    tuning: ProactiveTuning,
 ) -> Option<ProactiveOpportunity> {
     let (motive, signal_score, source_open_loop_id) = if let Some(prospective) =
         candidate.prospective
-        && (prospective.due || prospective.salience >= 80)
+        && (prospective.due || prospective.salience >= tuning.follow_up.salience)
     {
         (
             ProactiveMotive::FollowUp,
-            35_u16 + u16::from(prospective.salience) / 10,
+            tuning.follow_up_base + u16::from(prospective.salience) / tuning.follow_up.divisor,
             Some(prospective.open_loop_id),
         )
-    } else if candidate.wellbeing_salience >= 60 {
+    } else if candidate.wellbeing_salience >= tuning.check_in.salience {
         (
             ProactiveMotive::CheckIn,
-            u16::from(candidate.wellbeing_salience) / 3,
+            u16::from(candidate.wellbeing_salience) / tuning.check_in.divisor,
             None,
         )
-    } else if candidate.recent_event_salience >= 75 {
+    } else if candidate.recent_event_salience >= tuning.react.salience {
         (
             ProactiveMotive::React,
-            u16::from(candidate.recent_event_salience) / 4,
+            u16::from(candidate.recent_event_salience) / tuning.react.divisor,
             None,
         )
-    } else if candidate.memory_salience >= 50 {
+    } else if candidate.memory_salience >= tuning.share.salience {
         (
             ProactiveMotive::Share,
-            u16::from(candidate.memory_salience) / 4,
+            u16::from(candidate.memory_salience) / tuning.share.divisor,
             None,
         )
-    } else if candidate.curiosity >= 75
+    } else if candidate.curiosity >= tuning.curiosity.salience
         && (candidate.memory_salience > 0 || candidate.recent_event_salience > 0)
     {
+        // 好奇是**最低优先级**：前面任何一条理由成立时都不会走到这里，所以它不会在
+        // "选哪个理由"上挤掉跟进/关怀。它唯一可能挤占的是当日总预算，那由宿主侧的
+        // 好奇子配额管（见 `proactive_chat`）。
+        //
+        // 括号里那个条件是**有据可依**前置：光"好奇"不算理由，必须同时有记忆或
+        // 近期事件做锚点。别为了让好奇更容易触发把它删掉（2026-09-16 用户口径 3）。
         (
             ProactiveMotive::Curiosity,
-            (u16::from(candidate.curiosity) + u16::from(candidate.memory_salience)) / 10,
+            (u16::from(candidate.curiosity) + u16::from(candidate.memory_salience))
+                / tuning.curiosity.divisor,
             None,
         )
     } else {
@@ -582,6 +742,10 @@ pub enum ProactiveValidationError {
     UnknownMotive { value: String },
     #[error("proactive score `{field}` is {value}, above maximum 100")]
     ScoreOutOfRange { field: &'static str, value: u8 },
+    #[error("proactive tuning `{field}` divisor must be positive")]
+    ZeroDivisor { field: &'static str },
+    #[error("proactive tuning `{field}` is {value}, above maximum 100")]
+    TuningTooLarge { field: &'static str, value: u16 },
     #[error("proactive candidate count {length} is above maximum {maximum}")]
     TooManyCandidates { length: usize, maximum: usize },
     #[error("proactive candidate for {person_id} is duplicated")]

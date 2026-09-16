@@ -496,6 +496,7 @@ impl ProactiveChatManager {
             mind_signals.salience,
             Local::now(),
             crate::model::utils::model_load_percent(),
+            yunxi::proactive::configured_tuning(),
         )
         .map(|opportunity| opportunity.map(|opportunity| (opportunity, mind_signals)))
         .map_err(Into::into)
