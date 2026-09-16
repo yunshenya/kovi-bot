@@ -760,18 +760,43 @@ impl ActionRejection {
 /// Result returned by a host adapter after it receives an admitted action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionPortOutcome {
+    /// 表达的结果（台账 §6.4）。
+    Expression(ExpressionOutcome),
+    /// 作为的结果（台账 §6.4）。
+    Act(ActOutcome),
+    /// 此刻不行、以后可以。
+    ///
+    /// **两种契约共用，而且含义完全相同**：宿主没有执行、没有副作用、没有跨过
+    /// 任何边界。它不是"沉默"，也不是"报错"——它是"还没有"。所以它在两种契约
+    /// 里是同一个形状，不该复制成两份让人以为它们不一样。
+    Deferred { reason: String },
+}
+
+/// 表达的结果：她说出去了，还是没说出来。
+///
+/// 表达失败**对外表现为沉默**——她什么都没说。它绝不能和"她报告了一次失败的
+/// 动作"（[`ActOutcome::ToolFailed`]）在同一个分支上判断（台账 §6.4）：一个是
+/// "这次没开口"，另一个是"我试过了，它坏了"，对外该说的话完全不同。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpressionOutcome {
+    /// 跨过了投递边界，平台收下了。
     Delivered {
         external_reference: Option<String>,
         message_id: Option<MessageId>,
         conversation_id: Option<ConversationId>,
     },
-    /// The adapter crossed an irreversible delivery boundary but cannot prove
-    /// whether the platform accepted the side effect. This is terminal for
-    /// automatic replay, but it is not successful delivery.
+    /// 跨过了不可逆的边界，但无法证明平台收了。
+    ///
+    /// 这是自动重放的终态，但它**不是成功投递**。
     DeliveryIndeterminate {
         reason: String,
         conversation_id: Option<ConversationId>,
     },
+}
+
+/// 作为的结果：她报告一次动作的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActOutcome {
     ToolCompleted {
         operation: String,
         output: String,
@@ -781,9 +806,45 @@ pub enum ActionPortOutcome {
         error_category: String,
         detail: String,
     },
-    Deferred {
+    /// 动作可能已经跑了，但无法证明。
+    ///
+    /// 与表达侧的 `DeliveryIndeterminate` 是不同的事：那里不确定的是"话有没有
+    /// 说出去"，这里不确定的是"工具有没有产生副作用"。载荷因此不同——以前工具
+    /// 超时拿到的是一个只有 `conversation_id` 的表达形状。
+    Indeterminate {
+        operation: String,
         reason: String,
     },
+}
+
+impl ActionPortOutcome {
+    /// 这个结果属于哪个契约（给日志与拒绝理由用）。
+    #[must_use]
+    pub const fn contract_name(&self) -> &'static str {
+        match self {
+            Self::Expression(_) => "expression",
+            Self::Act(_) => "act",
+            Self::Deferred { .. } => "deferred",
+        }
+    }
+
+    /// 这个结果**能不能**作为这个动作的结果。
+    ///
+    /// 表达只产出表达的形状，作为只产出作为的形状；`Deferred` 两边都能用。宿主
+    /// 返回错配的形状是一次契约违反，不是"另一种成功"（台账 §6.4）——派发时会被
+    /// 拒（见 [`ActionArbiter::dispatch_at`]）。
+    #[must_use]
+    pub fn belongs_to(&self, action: &ProposedAction) -> bool {
+        match (self, action.classify()) {
+            (Self::Deferred { .. }, _) => true,
+            (Self::Expression(_), crate::action::ActionClass::Expression { .. }) => true,
+            (Self::Act(_), crate::action::ActionClass::Act { .. }) => true,
+            // 兜底是**拒绝**：答非所问的形状一律不认，而不是挑一个能解释它的分支。
+            // 新增一个动作类别时这里不会拦（它落在"拒绝"这一侧），这是有意的：
+            // fail-closed 的方向不需要人再判一次。
+            (Self::Expression(_), _) | (Self::Act(_), _) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -857,11 +918,11 @@ impl ActionResult {
             self,
             Self::Noop
                 | Self::Executed {
-                    outcome: ActionPortOutcome::Delivered { .. },
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                     ..
                 }
                 | Self::Executed {
-                    outcome: ActionPortOutcome::ToolCompleted { .. },
+                    outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                     ..
                 }
         )
@@ -1372,18 +1433,13 @@ impl ActionArbiter {
                         cancellation_guard.disarm();
                         return ActionResult::Executed {
                             receipt,
-                            outcome: ActionPortOutcome::DeliveryIndeterminate {
-                                reason: format!(
+                            outcome: indeterminate_for(
+                                &action,
+                                format!(
                                     "action execution timed out after {}ms",
                                     timeout.as_millis()
                                 ),
-                                conversation_id: match action.scope() {
-                                    ActionScope::Conversation(conversation_id) => {
-                                        Some(conversation_id)
-                                    }
-                                    ActionScope::Person(_) | ActionScope::Global => None,
-                                },
-                            },
+                            ),
                         };
                     }
                 }
@@ -1394,23 +1450,48 @@ impl ActionArbiter {
         // cancel the dispatch before its terminal state is recorded.
         cancellation_guard.disarm();
         match execution {
-            Ok(
-                outcome @ (ActionPortOutcome::Delivered { .. }
-                | ActionPortOutcome::ToolCompleted { .. }),
-            ) => {
-                self.mark_terminal(&receipt, AdmittedTerminal::Succeeded);
-                ActionResult::Executed { receipt, outcome }
-            }
-            Ok(outcome @ ActionPortOutcome::DeliveryIndeterminate { .. }) => {
-                self.mark_terminal(&receipt, AdmittedTerminal::Indeterminate);
-                ActionResult::Executed { receipt, outcome }
-            }
-            Ok(outcome @ ActionPortOutcome::ToolFailed { .. }) => {
-                self.mark_terminal(&receipt, AdmittedTerminal::Failed);
-                ActionResult::Executed { receipt, outcome }
-            }
-            Ok(outcome @ ActionPortOutcome::Deferred { .. }) => {
-                self.release_reservation(&receipt);
+            Ok(outcome) => {
+                // **契约必须匹配**（台账 §6.4）：表达只产出表达的结果，作为只产出
+                // 作为的结果。宿主答非所问时既不能说它成功了、也不能说它失败了——
+                // 这一轮的结果**未知**。按不可重试的端口错误处理：与"平台报错"走
+                // 同一条安全路径（记终态、不重放），绝不落进任何"当作成功"的分支。
+                //
+                // 记账这一步不能省：预约已经占着幂等键，只 `return` 而不记终态会让
+                // 它一直挂着，直到容量淘汰——那是一个看不见的泄漏。
+                if !outcome.belongs_to(&action) {
+                    self.mark_terminal(&receipt, AdmittedTerminal::Failed);
+                    return ActionResult::Failed {
+                        receipt,
+                        error: ActionPortError::new(
+                            format!(
+                                "action port answered with a {} outcome for an action that is \
+                                 not in that contract; the result is unknown",
+                                outcome.contract_name(),
+                            ),
+                            false,
+                        ),
+                    };
+                }
+                // 终态由**契约**决定，不是由"哪些变体碰巧长这样"决定。
+                match &outcome {
+                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. })
+                    | ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }) => {
+                        self.mark_terminal(&receipt, AdmittedTerminal::Succeeded);
+                    }
+                    ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                        ..
+                    })
+                    | ActionPortOutcome::Act(ActOutcome::Indeterminate { .. }) => {
+                        self.mark_terminal(&receipt, AdmittedTerminal::Indeterminate);
+                    }
+                    ActionPortOutcome::Act(ActOutcome::ToolFailed { .. }) => {
+                        self.mark_terminal(&receipt, AdmittedTerminal::Failed);
+                    }
+                    // 共用的那一档：释放预约，什么都不留。
+                    ActionPortOutcome::Deferred { .. } => {
+                        self.release_reservation(&receipt);
+                    }
+                }
                 ActionResult::Executed { receipt, outcome }
             }
             Err(error) => {
@@ -1422,6 +1503,33 @@ impl ActionArbiter {
                 ActionResult::Failed { receipt, error }
             }
         }
+    }
+}
+
+/// 超时 / 被取消时按**契约**给出的"结果未知"。
+///
+/// 两种契约都需要这一档：表达的不确定是"她可能说出去了"，作为的不确定是"动作
+/// 可能已经跑了"。它们要回答的问题不同，所以载荷也不同——以前这里对工具也返回
+/// 表达形状的载荷（一个只有 `conversation_id` 的"工具结果"）。
+fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionPortOutcome {
+    match action.classify() {
+        crate::action::ActionClass::Expression { .. } => {
+            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                reason,
+                conversation_id: match action.scope() {
+                    ActionScope::Conversation(conversation_id) => Some(conversation_id),
+                    ActionScope::Person(_) | ActionScope::Global => None,
+                },
+            })
+        }
+        crate::action::ActionClass::Act { tool_name } => {
+            ActionPortOutcome::Act(ActOutcome::Indeterminate {
+                operation: tool_name.to_owned(),
+                reason,
+            })
+        }
+        // `Noop` 在派发之前就返回了；真走到这里说明有人绕过了那条早退。
+        crate::action::ActionClass::Silence => ActionPortOutcome::Deferred { reason },
     }
 }
 
@@ -1466,11 +1574,13 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: None,
-                    message_id: None,
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: None,
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -1910,10 +2020,12 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::DeliveryIndeterminate {
-                    reason: "transport outcome unknown".to_owned(),
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate {
+                        reason: "transport outcome unknown".to_owned(),
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -2007,7 +2119,9 @@ mod tests {
         assert!(matches!(
             first,
             ActionResult::Executed {
-                outcome: ActionPortOutcome::DeliveryIndeterminate { .. },
+                outcome: ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate { .. }
+                ),
                 ..
             }
         ));
@@ -2103,7 +2217,7 @@ mod tests {
         assert!(matches!(
             arbiter.dispatch_at(action, &delivered, now).await,
             ActionResult::Executed {
-                outcome: ActionPortOutcome::Delivered { .. },
+                outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                 ..
             }
         ));
@@ -2572,6 +2686,240 @@ mod tests {
                 }
                 None => arc_ok(&undeclared, &action, why),
             }
+        }
+    }
+
+    /// §6.4 的矩阵本身：哪个形状属于哪个契约。
+    ///
+    /// 这是纯判据，不经过派发——它保证两种出口形状在类型层面就是对立的，而不是
+    /// 碰巧每个宿主都写对了。`Deferred` 是唯一两边都能用的那一档。
+    #[test]
+    fn only_the_matching_contract_may_answer_an_action() {
+        let conversation_id = ConversationId::new();
+        let reply = ProposedAction::send_message(conversation_id, MessageContent::text("在吗"))
+            .expect("valid reply");
+        let tool = ProposedAction::use_tool("time.now", "{}", ActionScope::Global)
+            .expect("valid tool action");
+
+        let expression_shapes = [
+            ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            }),
+            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                reason: "cancelled".to_owned(),
+                conversation_id: None,
+            }),
+        ];
+        let act_shapes = [
+            ActionPortOutcome::Act(ActOutcome::ToolCompleted {
+                operation: "time.now".to_owned(),
+                output: "12:00".to_owned(),
+            }),
+            ActionPortOutcome::Act(ActOutcome::ToolFailed {
+                operation: "time.now".to_owned(),
+                error_category: "unavailable".to_owned(),
+                detail: String::new(),
+            }),
+            ActionPortOutcome::Act(ActOutcome::Indeterminate {
+                operation: "time.now".to_owned(),
+                reason: "timed out".to_owned(),
+            }),
+        ];
+
+        for shape in &expression_shapes {
+            assert!(shape.belongs_to(&reply), "表达的形状必须能回答表达");
+            assert!(!shape.belongs_to(&tool), "表达的形状不能回答作为");
+        }
+        for shape in &act_shapes {
+            assert!(shape.belongs_to(&tool), "作为的形状必须能回答作为");
+            assert!(!shape.belongs_to(&reply), "作为的形状不能回答表达");
+        }
+        // 两种契约共用的一档：谁都能等一等。
+        let deferred = ActionPortOutcome::Deferred {
+            reason: "later".to_owned(),
+        };
+        assert!(deferred.belongs_to(&reply));
+        assert!(deferred.belongs_to(&tool));
+    }
+
+    /// 答非所问必须 **fail-closed**：既不算成功，也不算"平台报错"。
+    ///
+    /// 这条守的正是 §6.4 想防的事——别让"沉默"和"报错"在某个分支上等价。宿主
+    /// 返回错配的形状时这一轮的结果**未知**：按不可重试的端口错误处理（释放预约），
+    /// 终态记 `Failed`，绝不落进任何"当作成功"的分支。
+    #[tokio::test]
+    async fn a_port_that_answers_with_the_wrong_contract_is_refused() {
+        let now = Utc::now();
+        let action = tool_with_key("time.now", "wrong-contract", now);
+        let action_id = action.action_id().expect("tool action has an id");
+        let arbiter = tool_arbiter();
+        let port = WrongContractPort {
+            calls: AtomicUsize::new(0),
+        };
+
+        let result = arbiter.dispatch_at(action, &port, now).await;
+        assert!(
+            matches!(&result, ActionResult::Failed { error, .. }
+                if !error.retryable && error.category.contains("expression outcome")),
+            "答非所问必须按不可重试的契约违反处理: {result:?}"
+        );
+        // 端口只被调用一次：拒绝发生在结果解读处，不是重试。
+        assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            arbiter.terminal_outcome("wrong-contract", action_id),
+            Some(AdmittedTerminal::Failed)
+        );
+    }
+
+    /// 每一档出口形状落到哪一档终态。
+    ///
+    /// 拆开之后这张表是**显式**的：以前"哪些变体算成功"靠抄一遍变体名单，现在
+    /// 由契约加上那一档自己的含义决定。
+    #[tokio::test]
+    async fn each_outcome_shape_maps_to_its_own_terminal_state() {
+        let now = Utc::now();
+        // 表达那一侧：投递成功 / 投递不确定都是终态，Deferred 不留终态。
+        for (key, outcome, expected) in [
+            (
+                "expression-delivered",
+                ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                    external_reference: None,
+                    message_id: None,
+                    conversation_id: None,
+                }),
+                Some(AdmittedTerminal::Succeeded),
+            ),
+            (
+                "expression-indeterminate",
+                ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                    reason: "unknown".to_owned(),
+                    conversation_id: None,
+                }),
+                Some(AdmittedTerminal::Indeterminate),
+            ),
+            (
+                "deferred",
+                ActionPortOutcome::Deferred {
+                    reason: "later".to_owned(),
+                },
+                None,
+            ),
+        ] {
+            let action = send_with_key(ConversationId::new(), key, now);
+            let action_id = action.action_id().expect("message action has an id");
+            let arbiter = ActionArbiter::new(
+                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+            );
+            let result = arbiter
+                .dispatch_at(action, &FixedOutcomePort { outcome }, now)
+                .await;
+            assert!(
+                matches!(result, ActionResult::Executed { .. }),
+                "{key} should be an executed action"
+            );
+            assert_eq!(arbiter.terminal_outcome(key, action_id), expected, "{key}");
+        }
+
+        // 作为那一侧：成功 / 失败 / 未知各自一档。
+        for (key, outcome, expected) in [
+            (
+                "act-completed",
+                ActOutcome::ToolCompleted {
+                    operation: "time.now".to_owned(),
+                    output: "12:00".to_owned(),
+                },
+                AdmittedTerminal::Succeeded,
+            ),
+            (
+                "act-failed",
+                ActOutcome::ToolFailed {
+                    operation: "time.now".to_owned(),
+                    error_category: "unavailable".to_owned(),
+                    detail: String::new(),
+                },
+                AdmittedTerminal::Failed,
+            ),
+            (
+                "act-indeterminate",
+                ActOutcome::Indeterminate {
+                    operation: "time.now".to_owned(),
+                    reason: "timed out".to_owned(),
+                },
+                AdmittedTerminal::Indeterminate,
+            ),
+        ] {
+            let action = tool_with_key("time.now", key, now);
+            let action_id = action.action_id().expect("tool action has an id");
+            let arbiter = tool_arbiter();
+            let result = arbiter
+                .dispatch_at(
+                    action,
+                    &FixedOutcomePort {
+                        outcome: ActionPortOutcome::Act(outcome),
+                    },
+                    now,
+                )
+                .await;
+            assert!(
+                matches!(result, ActionResult::Executed { .. }),
+                "{key} should be an executed action"
+            );
+            assert_eq!(
+                arbiter.terminal_outcome(key, action_id),
+                Some(expected),
+                "{key}"
+            );
+        }
+    }
+
+    /// 声明了工具 `time.now` 的仲裁器。
+    fn tool_arbiter() -> ActionArbiter {
+        ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(
+            EnvironmentCapabilities::all().with_tool("time.now", EffectScope::read(), false),
+        ))
+    }
+
+    /// 带幂等键的工具动作。
+    fn tool_with_key(name: &str, key: &str, issued_at: DateTime<Utc>) -> ProposedAction {
+        let metadata =
+            ActionMetadata::with_idempotency_key(key, issued_at).expect("valid metadata");
+        ProposedAction::UseTool(
+            crate::ToolAction::with_metadata(name, "{}", ActionScope::Global, metadata)
+                .expect("valid tool action"),
+        )
+    }
+
+    /// 对任何动作都回一个**表达**形状——一次契约违反。
+    struct WrongContractPort {
+        calls: AtomicUsize,
+    }
+
+    impl ActionPort for WrongContractPort {
+        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: None,
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                ))
+            })
+        }
+    }
+
+    /// 固定回一个出口形状，用来把"形状 → 终态"逐档钉住。
+    struct FixedOutcomePort {
+        outcome: ActionPortOutcome,
+    }
+
+    impl ActionPort for FixedOutcomePort {
+        fn execute<'a>(&'a self, _action: &'a ProposedAction) -> ActionPortFuture<'a> {
+            let outcome = self.outcome.clone();
+            Box::pin(async move { Ok(outcome) })
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::arbiter::{ActionArbiter, ActionPort, ActionResult};
+use crate::arbiter::{ActOutcome, ActionArbiter, ActionPort, ActionResult, ExpressionOutcome};
 use crate::attention::{AttentionResult, AttentionSystem};
 use crate::event::{
     EventPriority, EventScope, EventType, EventValidationError, MAX_TOOL_RESULT_BYTES,
@@ -1879,10 +1879,12 @@ impl CognitiveRuntime {
             let delivery_succeeded = matches!(
                 &result,
                 ActionResult::Executed {
-                    outcome: crate::ActionPortOutcome::Delivered { .. },
+                    outcome: crate::ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered { .. }
+                    ),
                     ..
                 } | ActionResult::Executed {
-                    outcome: crate::ActionPortOutcome::ToolCompleted { .. },
+                    outcome: crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                     ..
                 }
             ) || replay_terminal
@@ -1890,7 +1892,9 @@ impl CognitiveRuntime {
             let delivery_indeterminate = matches!(
                 &result,
                 ActionResult::Executed {
-                    outcome: crate::ActionPortOutcome::DeliveryIndeterminate { .. },
+                    outcome: crate::ActionPortOutcome::Expression(
+                        ExpressionOutcome::DeliveryIndeterminate { .. }
+                    ),
                     ..
                 }
             ) || replay_terminal
@@ -1899,7 +1903,9 @@ impl CognitiveRuntime {
                 || matches!(
                     &result,
                     ActionResult::Executed {
-                        outcome: crate::ActionPortOutcome::ToolFailed { .. },
+                        outcome: crate::ActionPortOutcome::Act(
+                            ActOutcome::ToolFailed { .. } | ActOutcome::Indeterminate { .. },
+                        ),
                         ..
                     } | ActionResult::Rejected(
                         crate::ActionRejection::TargetUnavailable { .. }
@@ -3257,7 +3263,7 @@ fn action_result_event(
     };
     let kind = match result {
         ActionResult::Executed {
-            outcome: crate::ActionPortOutcome::ToolCompleted { operation, output },
+            outcome: crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted { operation, output }),
             ..
         } => crate::WorldEventKind::ToolCompleted(crate::ToolCompletedEvent {
             operation: bounded_tool_text(
@@ -3270,11 +3276,11 @@ fn action_result_event(
         }),
         ActionResult::Executed {
             outcome:
-                crate::ActionPortOutcome::ToolFailed {
+                crate::ActionPortOutcome::Act(ActOutcome::ToolFailed {
                     operation,
                     error_category,
                     detail,
-                },
+                }),
             ..
         } => crate::WorldEventKind::ToolFailed(crate::ToolFailedEvent {
             operation: bounded_tool_text(
@@ -3295,17 +3301,31 @@ fn action_result_event(
             requires_follow_up: true,
         }),
         ActionResult::Executed {
-            outcome: crate::ActionPortOutcome::Delivered { .. },
+            outcome: crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
             ..
         } => {
             crate::WorldEventKind::ActionSucceeded(crate::ActionSucceededEvent { idempotency_key })
         }
         ActionResult::Executed {
-            outcome: crate::ActionPortOutcome::DeliveryIndeterminate { reason, .. },
+            outcome:
+                crate::ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                    reason,
+                    ..
+                }),
             ..
         } => crate::WorldEventKind::ActionFailed(crate::ActionFailedEvent {
             idempotency_key,
             error_category: format!("delivery_indeterminate:{reason}"),
+        }),
+        // 作为的不确定**不再冒用投递的说法**：不确定的是"工具有没有产生副作用"，
+        // 不是"话有没有说出去"（台账 §6.4）。类别名因此分开，模型看到的是
+        // `tool_indeterminate`——它要据此判断"要不要换个办法"，与"话没送到"不同。
+        ActionResult::Executed {
+            outcome: crate::ActionPortOutcome::Act(ActOutcome::Indeterminate { reason, .. }),
+            ..
+        } => crate::WorldEventKind::ActionFailed(crate::ActionFailedEvent {
+            idempotency_key,
+            error_category: format!("tool_indeterminate:{reason}"),
         }),
         ActionResult::Executed {
             outcome: crate::ActionPortOutcome::Deferred { reason },
@@ -3414,28 +3434,30 @@ fn tool_failure_follow_up_event(
             ..
         } => ("deferred".to_owned(), reason.clone()),
         ActionResult::Executed {
-            outcome: crate::ActionPortOutcome::DeliveryIndeterminate { reason, .. },
+            outcome: crate::ActionPortOutcome::Act(ActOutcome::Indeterminate { reason, .. }),
             ..
-        } => ("delivery_indeterminate".to_owned(), reason.clone()),
+        } => ("tool_indeterminate".to_owned(), reason.clone()),
         ActionResult::Failed { error, .. } => (error.category.clone(), error.to_string()),
         ActionResult::Rejected(rejection) => ("rejected".to_owned(), rejection.to_string()),
         ActionResult::Executed {
-            outcome: crate::ActionPortOutcome::Delivered { .. },
+            outcome:
+                crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. })
+                | crate::ActionPortOutcome::Act(ActOutcome::ToolFailed { .. }),
+            ..
+        } => return None,
+        // 一个工具动作拿到表达的形状：派发阶段已经按契约拒了，所以这里是纵深——
+        // 真到了这一步，就记成"答非所问"，绝不落进任何"当作成功"的分支。
+        ActionResult::Executed {
+            outcome: crate::ActionPortOutcome::Expression(_),
             ..
         } => (
             "unexpected_tool_outcome".to_owned(),
-            "tool action returned a message delivery outcome".to_owned(),
+            "tool action returned an expression outcome".to_owned(),
         ),
         ActionResult::Noop => (
             "noop".to_owned(),
             "tool action produced no result".to_owned(),
         ),
-        ActionResult::Executed {
-            outcome:
-                crate::ActionPortOutcome::ToolCompleted { .. }
-                | crate::ActionPortOutcome::ToolFailed { .. },
-            ..
-        } => return None,
     };
     let scope = match tool.scope {
         crate::ActionScope::Conversation(conversation_id) => {
@@ -3716,11 +3738,11 @@ fn message_sent_event(
 ) -> Option<WorldEvent> {
     let crate::ActionResult::Executed {
         outcome:
-            crate::ActionPortOutcome::Delivered {
+            crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 message_id: Some(message_id),
                 conversation_id: delivered_conversation_id,
                 ..
-            },
+            }),
         ..
     } = result
     else {
@@ -3870,18 +3892,18 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                             operation: tool.tool_name.clone(),
                             output: "ok".to_owned(),
-                        })
+                        }))
                     }
-                    crate::ProposedAction::Speak(speak) => {
-                        Ok(crate::ActionPortOutcome::Delivered {
+                    crate::ProposedAction::Speak(speak) => Ok(
+                        crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
                             conversation_id: speak.conversation_id(),
-                        })
-                    }
+                        }),
+                    ),
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
             })
@@ -4033,13 +4055,13 @@ mod tests {
         fn execute<'a>(&'a self, action: &'a crate::ProposedAction) -> crate::ActionPortFuture<'a> {
             Box::pin(async move {
                 match action {
-                    crate::ProposedAction::Speak(speak) => {
-                        Ok(crate::ActionPortOutcome::Delivered {
+                    crate::ProposedAction::Speak(speak) => Ok(
+                        crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
                             conversation_id: speak.conversation_id(),
-                        })
-                    }
+                        }),
+                    ),
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
             })
@@ -4121,18 +4143,18 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                             operation: tool.tool_name.clone(),
                             output: "ok".to_owned(),
-                        })
+                        }))
                     }
-                    crate::ProposedAction::Speak(speak) => {
-                        Ok(crate::ActionPortOutcome::Delivered {
+                    crate::ProposedAction::Speak(speak) => Ok(
+                        crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
                             conversation_id: speak.conversation_id(),
-                        })
-                    }
+                        }),
+                    ),
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
             })
@@ -4476,11 +4498,11 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolFailed {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolFailed {
                             operation: tool.tool_name.clone(),
                             error_category: "network".to_owned(),
                             detail: "timeout".to_owned(),
-                        })
+                        }))
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
@@ -4842,11 +4864,11 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolFailed {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolFailed {
                             operation: tool.tool_name.clone(),
                             error_category: "network".to_owned(),
                             detail: "timeout".to_owned(),
-                        })
+                        }))
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
@@ -4904,7 +4926,7 @@ mod tests {
                         if matches!(
                             actions.as_slice(),
                             [ActionResult::Executed {
-                                outcome: ActionPortOutcome::ToolCompleted { .. },
+                                outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                                 ..
                             }]
                         )
@@ -4963,18 +4985,18 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                             operation: tool.tool_name.clone(),
                             output: "ok".to_owned(),
-                        })
+                        }))
                     }
-                    crate::ProposedAction::Speak(speak) => {
-                        Ok(crate::ActionPortOutcome::Delivered {
+                    crate::ProposedAction::Speak(speak) => Ok(
+                        crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
                             conversation_id: speak.conversation_id(),
-                        })
-                    }
+                        }),
+                    ),
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
             })
@@ -5015,7 +5037,7 @@ mod tests {
                     if matches!(
                         actions.as_slice(),
                         [ActionResult::Executed {
-                            outcome: ActionPortOutcome::ToolCompleted { .. },
+                            outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                             ..
                         }]
                     )
@@ -5113,7 +5135,7 @@ mod tests {
                     if matches!(
                         actions.as_slice(),
                         [ActionResult::Executed {
-                            outcome: ActionPortOutcome::ToolCompleted { .. },
+                            outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                             ..
                         }]
                     )
@@ -5135,7 +5157,7 @@ mod tests {
                 actions.as_slice(),
                 [
                     ActionResult::Executed {
-                        outcome: ActionPortOutcome::Delivered { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                         ..
                     },
                     ActionResult::Rejected(ActionRejection::Unauthorized { reason, .. }),
@@ -5199,18 +5221,18 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                             operation: tool.tool_name.clone(),
                             output: "someone else wrote this".to_owned(),
-                        })
+                        }))
                     }
-                    crate::ProposedAction::Speak(speak) => {
-                        Ok(crate::ActionPortOutcome::Delivered {
+                    crate::ProposedAction::Speak(speak) => Ok(
+                        crate::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                             external_reference: None,
                             message_id: Some(crate::MessageId::new()),
                             conversation_id: speak.conversation_id(),
-                        })
-                    }
+                        }),
+                    ),
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
             })
@@ -5222,10 +5244,10 @@ mod tests {
             Box::pin(async move {
                 match action {
                     crate::ProposedAction::UseTool(tool) => {
-                        Ok(crate::ActionPortOutcome::ToolCompleted {
+                        Ok(crate::ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                             operation: tool.tool_name.clone(),
                             output: "someone else wrote this".to_owned(),
-                        })
+                        }))
                     }
                     _ => Err(crate::ActionPortError::new("unsupported", false)),
                 }
@@ -5262,9 +5284,9 @@ mod tests {
         validate_intent_targets,
     };
     use crate::arbiter::{
-        ActionArbiter, ActionArbiterConfig, ActionPort, ActionPortFuture, ActionPortOutcome,
-        ActionPortReleaseFuture, ActionReceipt, ActionRejection, ActionResult,
-        EnvironmentCapabilities,
+        ActOutcome, ActionArbiter, ActionArbiterConfig, ActionPort, ActionPortFuture,
+        ActionPortOutcome, ActionPortReleaseFuture, ActionReceipt, ActionRejection, ActionResult,
+        EnvironmentCapabilities, ExpressionOutcome,
     };
     use crate::event::{
         EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
@@ -5808,11 +5830,13 @@ mod tests {
     impl ActionPort for FakeActionPort {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             Box::pin(async {
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("fake".to_owned()),
-                    message_id: None,
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("fake".to_owned()),
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -5825,10 +5849,10 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::ToolCompleted {
+                Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                     operation: "calculator".to_owned(),
                     output: "2".to_owned(),
-                })
+                }))
             })
         }
     }
@@ -5842,10 +5866,10 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::ToolCompleted {
+                Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                     operation: "calculator".to_owned(),
                     output: "2".to_owned(),
-                })
+                }))
             })
         }
 
@@ -5924,15 +5948,19 @@ mod tests {
         fn execute<'a>(&'a self, action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let outcome = match action {
-                crate::ProposedAction::UseTool(tool) => ActionPortOutcome::ToolCompleted {
-                    operation: tool.tool_name.clone(),
-                    output: "2".to_string(),
-                },
-                crate::ProposedAction::Speak(speak) => ActionPortOutcome::Delivered {
-                    external_reference: Some("fake-message".to_string()),
-                    message_id: Some(MessageId::new()),
-                    conversation_id: speak.conversation_id(),
-                },
+                crate::ProposedAction::UseTool(tool) => {
+                    ActionPortOutcome::Act(ActOutcome::ToolCompleted {
+                        operation: tool.tool_name.clone(),
+                        output: "2".to_string(),
+                    })
+                }
+                crate::ProposedAction::Speak(speak) => {
+                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                        external_reference: Some("fake-message".to_string()),
+                        message_id: Some(MessageId::new()),
+                        conversation_id: speak.conversation_id(),
+                    })
+                }
                 _ => ActionPortOutcome::Deferred {
                     reason: "unexpected_action".to_string(),
                 },
@@ -5950,19 +5978,21 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let outcome = match action {
                 crate::ProposedAction::UseTool(tool) if tool.tool_name == "weather.current" => {
-                    ActionPortOutcome::ToolCompleted {
+                    ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                         operation: tool.tool_name.clone(),
                         output: "晴".to_owned(),
-                    }
+                    })
                 }
                 crate::ProposedAction::UseTool(_) => ActionPortOutcome::Deferred {
                     reason: "search temporarily unavailable".to_owned(),
                 },
-                crate::ProposedAction::Speak(speak) => ActionPortOutcome::Delivered {
-                    external_reference: Some("fake-message".to_owned()),
-                    message_id: Some(MessageId::new()),
-                    conversation_id: speak.conversation_id(),
-                },
+                crate::ProposedAction::Speak(speak) => {
+                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
+                        external_reference: Some("fake-message".to_owned()),
+                        message_id: Some(MessageId::new()),
+                        conversation_id: speak.conversation_id(),
+                    })
+                }
                 _ => ActionPortOutcome::Deferred {
                     reason: "unexpected_action".to_owned(),
                 },
@@ -5982,11 +6012,13 @@ mod tests {
                 Box::pin(async { Err(crate::ActionPortError::new("upstream_unavailable", true)) })
             } else {
                 Box::pin(async {
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some("fake-message".to_owned()),
-                        message_id: Some(MessageId::new()),
-                        conversation_id: None,
-                    })
+                    Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered {
+                            external_reference: Some("fake-message".to_owned()),
+                            message_id: Some(MessageId::new()),
+                            conversation_id: None,
+                        },
+                    ))
                 })
             }
         }
@@ -6002,11 +6034,13 @@ mod tests {
             let action_actor = action.actor();
             Box::pin(async move {
                 *actor.lock().expect("actor recording lock") = action_actor;
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("tool".to_owned()),
-                    message_id: None,
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("tool".to_owned()),
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -6038,11 +6072,11 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::ToolFailed {
+                Ok(ActionPortOutcome::Act(ActOutcome::ToolFailed {
                     operation: "calculator".to_owned(),
                     error_category: "invalid_expression".to_owned(),
                     detail: "expression rejected".to_owned(),
-                })
+                }))
             })
         }
     }
@@ -6059,10 +6093,12 @@ mod tests {
                 crate::ActionScope::Person(_) | crate::ActionScope::Global => None,
             };
             Box::pin(async move {
-                Ok(ActionPortOutcome::DeliveryIndeterminate {
-                    reason: "durable replay barrier".to_owned(),
-                    conversation_id,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate {
+                        reason: "durable replay barrier".to_owned(),
+                        conversation_id,
+                    },
+                ))
             })
         }
     }
@@ -6080,16 +6116,20 @@ mod tests {
             };
             Box::pin(async move {
                 if attempt == 0 {
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some("fake".to_owned()),
-                        message_id: None,
-                        conversation_id,
-                    })
+                    Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered {
+                            external_reference: Some("fake".to_owned()),
+                            message_id: None,
+                            conversation_id,
+                        },
+                    ))
                 } else {
-                    Ok(ActionPortOutcome::DeliveryIndeterminate {
-                        reason: "second delivery outcome unknown".to_owned(),
-                        conversation_id,
-                    })
+                    Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::DeliveryIndeterminate {
+                            reason: "second delivery outcome unknown".to_owned(),
+                            conversation_id,
+                        },
+                    ))
                 }
             })
         }
@@ -6103,11 +6143,13 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("fake".to_owned()),
-                    message_id: None,
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("fake".to_owned()),
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -6145,11 +6187,13 @@ mod tests {
                         true,
                     ))
                 } else {
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some("fake".to_owned()),
-                        message_id: None,
-                        conversation_id: None,
-                    })
+                    Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered {
+                            external_reference: Some("fake".to_owned()),
+                            message_id: None,
+                            conversation_id: None,
+                        },
+                    ))
                 }
             })
         }
@@ -6169,11 +6213,13 @@ mod tests {
                         true,
                     ))
                 } else {
-                    Ok(ActionPortOutcome::Delivered {
-                        external_reference: Some("fake".to_owned()),
-                        message_id: None,
-                        conversation_id: None,
-                    })
+                    Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered {
+                            external_reference: Some("fake".to_owned()),
+                            message_id: None,
+                            conversation_id: None,
+                        },
+                    ))
                 }
             })
         }
@@ -6187,11 +6233,13 @@ mod tests {
         fn execute<'a>(&'a self, _action: &'a crate::ProposedAction) -> ActionPortFuture<'a> {
             let message_id = self.message_id;
             Box::pin(async move {
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("qq-message:42".to_owned()),
-                    message_id: Some(message_id),
-                    conversation_id: None,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("qq-message:42".to_owned()),
+                        message_id: Some(message_id),
+                        conversation_id: None,
+                    },
+                ))
             })
         }
     }
@@ -6757,7 +6805,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::ToolCompleted { output, .. },
+                        outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { output, .. }),
                         ..
                     }] if output == "2"
                 )
@@ -6779,7 +6827,7 @@ mod tests {
                 && matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::Delivered { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                         ..
                     }]
                 )
@@ -6859,7 +6907,7 @@ mod tests {
             } if matches!(
                 actions.as_slice(),
                 [ActionResult::Executed {
-                    outcome: ActionPortOutcome::Delivered { .. },
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                     ..
                 }]
             )
@@ -7021,7 +7069,7 @@ mod tests {
                         if matches!(
                             actions.as_slice(),
                             [ActionResult::Executed {
-                                outcome: ActionPortOutcome::Delivered { .. },
+                                outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                                 ..
                             }]
                         )
@@ -7070,7 +7118,7 @@ mod tests {
                     && matches!(
                         actions[0],
                         ActionResult::Executed {
-                            outcome: ActionPortOutcome::ToolCompleted { .. },
+                            outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                             ..
                         }
                     )
@@ -7099,7 +7147,7 @@ mod tests {
                 && matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::Delivered { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                         ..
                     }]
                 )
@@ -7160,7 +7208,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::Delivered { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                         ..
                     }]
                 )
@@ -7807,7 +7855,7 @@ mod tests {
             }) if matches!(
                 actions.as_slice(),
                 [ActionResult::Executed {
-                    outcome: ActionPortOutcome::ToolCompleted { .. },
+                    outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                     ..
                 }]
             )
@@ -7825,7 +7873,7 @@ mod tests {
             } if matches!(
                 actions.as_slice(),
                 [ActionResult::Executed {
-                    outcome: ActionPortOutcome::Delivered { .. },
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                     ..
                 }]
             )
@@ -8021,7 +8069,7 @@ mod tests {
             } if matches!(
                 actions.as_slice(),
                 [ActionResult::Executed {
-                    outcome: ActionPortOutcome::DeliveryIndeterminate { .. },
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }),
                     ..
                 }]
             ) && feedback.iter().all(|item| {
@@ -8109,7 +8157,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::DeliveryIndeterminate { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }),
                         ..
                     }]
                 )
@@ -8325,7 +8373,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::ToolFailed { .. },
+                        outcome: ActionPortOutcome::Act(ActOutcome::ToolFailed { .. }),
                         ..
                     }]
                 )
@@ -8400,7 +8448,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::ToolCompleted { .. },
+                        outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. }),
                         ..
                     }]
                 )
@@ -8524,11 +8572,11 @@ mod tests {
                     actions.as_slice(),
                     [
                         ActionResult::Executed {
-                            outcome: ActionPortOutcome::Delivered { .. },
+                            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                             ..
                         },
                         ActionResult::Executed {
-                            outcome: ActionPortOutcome::DeliveryIndeterminate { .. },
+                            outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }),
                             ..
                         }
                     ]
@@ -8674,7 +8722,7 @@ mod tests {
                 if matches!(
                     actions.as_slice(),
                     [ActionResult::Executed {
-                        outcome: ActionPortOutcome::Delivered { .. },
+                        outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                         ..
                     }]
                 )
@@ -8730,7 +8778,7 @@ mod tests {
                     actions.as_slice(),
                     [
                         ActionResult::Executed {
-                            outcome: ActionPortOutcome::Delivered { .. },
+                            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                             ..
                         },
                         ActionResult::Failed { .. }
@@ -8763,7 +8811,7 @@ mod tests {
                     [
                         ActionResult::Rejected(ActionRejection::Duplicate { .. }),
                         ActionResult::Executed {
-                            outcome: ActionPortOutcome::Delivered { .. },
+                            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                             ..
                         }
                     ]
@@ -9641,11 +9689,11 @@ mod tests {
                 idempotency_key: action.idempotency_key().map(ToOwned::to_owned),
                 admitted_at: Utc::now(),
             },
-            outcome: ActionPortOutcome::Delivered {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: Some("qq-message:42".to_owned()),
                 message_id: Some(message_id),
                 conversation_id: Some(conversation_id),
-            },
+            }),
         };
 
         let feedback = message_sent_event(&parent, &action, &result, 8)
@@ -9681,11 +9729,11 @@ mod tests {
                 idempotency_key: action.idempotency_key().map(ToOwned::to_owned),
                 admitted_at: Utc::now(),
             },
-            outcome: ActionPortOutcome::Delivered {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: Some("qq-message:43".to_owned()),
                 message_id: Some(message_id),
                 conversation_id: Some(delivered_conversation_id),
-            },
+            }),
         };
 
         let feedback = message_sent_event(&parent, &action, &result, 8)
@@ -10516,5 +10564,81 @@ mod tests {
                     }))
             })
         }
+    }
+
+    /// 台账 §6.4：两套契约的失败语义**不能混**。
+    ///
+    /// 同一件"结果未知"的事，表达侧说的是"话可能说出去了"，作为侧说的是"动作可能
+    /// 跑了"。模型看到的类别名必须分开，否则"工具没跑出结果"会被当成"消息没送到"，
+    /// 她下一轮的话就会基于一个错误的前提。
+    #[test]
+    fn the_two_contracts_report_indeterminacy_differently() {
+        let conversation_id = ConversationId::new();
+        let parent = direct_message(conversation_id, PersonId::new());
+        let receipt = |key: &str| ActionReceipt {
+            action_id: None,
+            idempotency_key: Some(key.to_owned()),
+            admitted_at: Utc::now(),
+        };
+
+        // 表达的不确定 → 投递的说法。
+        let speak =
+            crate::ProposedAction::send_message(conversation_id, MessageContent::text("在吗"))
+                .expect("valid reply");
+        let expression = super::action_result_event(
+            &parent,
+            &speak,
+            &ActionResult::Executed {
+                receipt: receipt("expression"),
+                outcome: crate::ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate {
+                        reason: "channel cancelled".to_owned(),
+                        conversation_id: Some(conversation_id),
+                    },
+                ),
+            },
+            8,
+        )
+        .expect("an indeterminate expression still produces feedback");
+        assert!(
+            matches!(expression.kind(), WorldEventKind::ActionFailed(failed)
+                if failed.error_category.starts_with("delivery_indeterminate")),
+            "表达的未知必须说'投递不确定': {:?}",
+            expression.kind()
+        );
+
+        // 作为的不确定 → 动作的说法，**而且换一条跟进路径**（工具那条）。
+        let tool = crate::ProposedAction::use_tool(
+            "time.now",
+            "{}",
+            crate::ActionScope::Conversation(conversation_id),
+        )
+        .expect("valid tool action");
+        let act = ActionResult::Executed {
+            receipt: receipt("act"),
+            outcome: crate::ActionPortOutcome::Act(ActOutcome::Indeterminate {
+                operation: "time.now".to_owned(),
+                reason: "adapter timed out".to_owned(),
+            }),
+        };
+        let tool_event = super::tool_failure_follow_up_event(&parent, &tool, &act, 8)
+            .expect("an indeterminate tool must produce a follow-up for the model");
+        assert!(
+            matches!(tool_event.kind(), WorldEventKind::ToolFailed(failed)
+                if failed.error_category == "tool_indeterminate"
+                    && failed.operation == "time.now"),
+            "作为的未知必须说'工具不确定': {:?}",
+            tool_event.kind()
+        );
+        // 同一件事在"事件之类"上也说得出自己的名字。
+        assert!(
+            matches!(
+                super::action_result_event(&parent, &tool, &act, 8)
+                    .map(|event| event.kind().clone()),
+                Some(WorldEventKind::ActionFailed(failed))
+                    if failed.error_category.starts_with("tool_indeterminate")
+            ),
+            "动作层面的类别名也要分开"
+        );
     }
 }

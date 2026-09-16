@@ -120,7 +120,7 @@ mod tests {
     use super::*;
     use crate::{
         ActionPortError, ActionPortFuture, ActionPortOutcome, DeliveryResolutionError,
-        DeliveryResolverFuture, MessageContent, PersonId, ProposedAction,
+        DeliveryResolverFuture, ExpressionOutcome, MessageContent, PersonId, ProposedAction,
     };
     #[derive(Debug)]
     struct FakeAdapter;
@@ -132,11 +132,13 @@ mod tests {
                 _ => None,
             };
             Box::pin(async move {
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("fake".to_owned()),
-                    message_id: Some(crate::MessageId::new()),
-                    conversation_id,
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("fake".to_owned()),
+                        message_id: Some(crate::MessageId::new()),
+                        conversation_id,
+                    },
+                ))
             })
         }
     }

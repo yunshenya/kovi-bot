@@ -25,12 +25,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use yunxi_core::{
-    ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission, Attachment,
-    AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime, CognitiveTurnObserver,
-    ConversationId, ConversationKind, ConversationMemberStore, CoreServices, EventPriority,
-    EventScope, ExternalConversation, IdentityStore, MessageCollisionDetectedEvent, MessageContent,
-    MessageId, MessageReceivedEvent, ModelBackend, OpenLoopStore, PersonId, ProposedAction,
-    RelationStore, RuntimeConfig, RuntimeHandle, TurnHook, TurnReport, WorldEvent, WorldEventKind,
+    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission,
+    Attachment, AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime,
+    CognitiveTurnObserver, ConversationId, ConversationKind, ConversationMemberStore, CoreServices,
+    EventPriority, EventScope, ExpressionOutcome, ExternalConversation, IdentityStore,
+    MessageCollisionDetectedEvent, MessageContent, MessageId, MessageReceivedEvent, ModelBackend,
+    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeHandle, TurnHook,
+    TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// 控制面命令判断:以 # 开头的文本(禁言/授权/删除数据/状态命令等)永远
@@ -2037,7 +2038,8 @@ fn action_result_event(
     };
     let kind = match result {
         ActionResult::Executed {
-            outcome: yunxi_core::ActionPortOutcome::ToolCompleted { operation, output },
+            outcome:
+                yunxi_core::ActionPortOutcome::Act(ActOutcome::ToolCompleted { operation, output }),
             ..
         } => WorldEventKind::ToolCompleted(yunxi_core::ToolCompletedEvent {
             operation: operation.clone(),
@@ -2046,11 +2048,11 @@ fn action_result_event(
         }),
         ActionResult::Executed {
             outcome:
-                yunxi_core::ActionPortOutcome::ToolFailed {
+                yunxi_core::ActionPortOutcome::Act(ActOutcome::ToolFailed {
                     operation,
                     error_category,
                     detail,
-                },
+                }),
             ..
         } => WorldEventKind::ToolFailed(yunxi_core::ToolFailedEvent {
             operation: operation.clone(),
@@ -2059,15 +2061,28 @@ fn action_result_event(
             requires_follow_up: true,
         }),
         ActionResult::Executed {
-            outcome: yunxi_core::ActionPortOutcome::Delivered { .. },
+            outcome: yunxi_core::ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
             ..
         } => WorldEventKind::ActionSucceeded(yunxi_core::ActionSucceededEvent { idempotency_key }),
         ActionResult::Executed {
-            outcome: yunxi_core::ActionPortOutcome::DeliveryIndeterminate { reason, .. },
+            outcome:
+                yunxi_core::ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
+                    reason,
+                    ..
+                }),
             ..
         } => WorldEventKind::ActionFailed(yunxi_core::ActionFailedEvent {
             idempotency_key,
             error_category: format!("delivery_indeterminate:{reason}"),
+        }),
+        // 作为的不确定有自己的类别名：不确定的是"工具有没有产生副作用"，
+        // 不是"话有没有说出去"（台账 §6.4）。
+        ActionResult::Executed {
+            outcome: yunxi_core::ActionPortOutcome::Act(ActOutcome::Indeterminate { reason, .. }),
+            ..
+        } => WorldEventKind::ActionFailed(yunxi_core::ActionFailedEvent {
+            idempotency_key,
+            error_category: format!("tool_indeterminate:{reason}"),
         }),
         ActionResult::Executed {
             outcome: yunxi_core::ActionPortOutcome::Deferred { reason },
@@ -2692,7 +2707,9 @@ async fn run_ingress(
                     if matches!(
                         result,
                         ActionResult::Executed {
-                            outcome: yunxi_core::ActionPortOutcome::DeliveryIndeterminate { .. },
+                            outcome: yunxi_core::ActionPortOutcome::Expression(
+                                ExpressionOutcome::DeliveryIndeterminate { .. }
+                            ),
                             ..
                         }
                     ) {
@@ -3404,10 +3421,10 @@ fn delivered_qq_message_ids(actions: &[ActionResult]) -> Vec<i32> {
         .filter_map(|action| match action {
             ActionResult::Executed {
                 outcome:
-                    yunxi_core::ActionPortOutcome::Delivered {
+                    yunxi_core::ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                         external_reference: Some(reference),
                         ..
-                    },
+                    }),
                 ..
             } => reference.strip_prefix("qq-message:")?.parse::<i32>().ok(),
             _ => None,
@@ -3610,7 +3627,9 @@ impl KoviCoreObserver<'_> {
             if !matches!(
                 action,
                 yunxi_core::ActionResult::Executed {
-                    outcome: yunxi_core::ActionPortOutcome::Delivered { .. },
+                    outcome: yunxi_core::ActionPortOutcome::Expression(
+                        ExpressionOutcome::Delivered { .. }
+                    ),
                     ..
                 }
             ) {
@@ -4647,11 +4666,11 @@ mod tests {
         };
         let delivered = |reference: &str| ActionResult::Executed {
             receipt: receipt.clone(),
-            outcome: ActionPortOutcome::Delivered {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: Some(reference.to_string()),
                 message_id: None,
                 conversation_id: None,
-            },
+            }),
         };
         let deferred = ActionResult::Executed {
             receipt: receipt.clone(),
@@ -4661,10 +4680,10 @@ mod tests {
         };
         let indeterminate = ActionResult::Executed {
             receipt: receipt.clone(),
-            outcome: ActionPortOutcome::DeliveryIndeterminate {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                 reason: "unknown".to_string(),
                 conversation_id: None,
-            },
+            }),
         };
 
         assert_eq!(
@@ -4714,9 +4733,9 @@ mod tests {
         ActionArbiter, ActionArbiterConfig, ActionPort, ActionPortFuture, ActionPortOutcome,
         ActionRejection, ActionResult, Admission, AttachmentKind, AttentionDisposition,
         ConversationId, ConversationKind, EnvironmentCapabilities, EventPriority, EventType,
-        IdentityStore, IdentityStoreError, IdentityStoreFuture, MessageContent, MessageId,
-        MessageReceivedEvent, PersonId, ProcessingOutcome, ProposedAction, RuntimeConfig,
-        WorldEvent,
+        ExpressionOutcome, IdentityStore, IdentityStoreError, IdentityStoreFuture, MessageContent,
+        MessageId, MessageReceivedEvent, PersonId, ProcessingOutcome, ProposedAction,
+        RuntimeConfig, WorldEvent,
     };
 
     struct FakeIdentityStore {
@@ -4760,11 +4779,13 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
                 self.release.notified().await;
-                Ok(ActionPortOutcome::Delivered {
-                    external_reference: None,
-                    message_id: None,
-                    conversation_id: Some(self.conversation_id),
-                })
+                Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: None,
+                        message_id: None,
+                        conversation_id: Some(self.conversation_id),
+                    },
+                ))
             })
         }
     }
@@ -4916,7 +4937,7 @@ mod tests {
             assert!(matches!(
                 result,
                 Ok(Ok(Some(ActionResult::Executed {
-                    outcome: ActionPortOutcome::Delivered { .. },
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }),
                     ..
                 })))
             ));
@@ -4960,7 +4981,9 @@ mod tests {
             assert!(matches!(
                 result,
                 ActionResult::Executed {
-                    outcome: ActionPortOutcome::DeliveryIndeterminate { .. },
+                    outcome: ActionPortOutcome::Expression(
+                        ExpressionOutcome::DeliveryIndeterminate { .. }
+                    ),
                     ..
                 }
             ));
@@ -6782,11 +6805,11 @@ mod tests {
                 idempotency_key: action.idempotency_key().map(ToOwned::to_owned),
                 admitted_at: Utc::now(),
             },
-            outcome: ActionPortOutcome::Delivered {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: Some("qq-message:42".to_owned()),
                 message_id: None,
                 conversation_id: Some(conversation_id),
-            },
+            }),
         };
         let event = action_result_event(&action, &result, Utc::now()).expect("event");
         assert_eq!(

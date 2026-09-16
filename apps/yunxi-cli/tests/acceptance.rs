@@ -12,10 +12,10 @@ use yunxi_cli::{
     JournalRecord, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_JOURNAL_INPUT_BYTES,
 };
 use yunxi_core::{
-    ActionPort, ActionPortError, ActionPortFuture, ActionPortOutcome, AutonomyPolicy,
-    ConversationId, ConversationTurnDirective, DecisionDisposition, DecisionPlan, MessageContent,
-    ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore,
-    PlannerInput, ProposedAction, WorldEventKind,
+    ActOutcome, ActionPort, ActionPortError, ActionPortFuture, ActionPortOutcome, AutonomyPolicy,
+    ConversationId, ConversationTurnDirective, DecisionDisposition, DecisionPlan,
+    ExpressionOutcome, MessageContent, ModelBackend as CoreModelBackend, OpenLoopDraft,
+    OpenLoopKind, OpenLoopOwner, OpenLoopStore, PlannerInput, ProposedAction, WorldEventKind,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -633,16 +633,18 @@ impl ActionPort for ToolEnvironment {
                         .lock()
                         .expect("tool environment lock poisoned")
                         .push(tool.tool_name.clone());
-                    Ok(ActionPortOutcome::ToolCompleted {
+                    Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                         operation: tool.tool_name.clone(),
                         output: "晴，24 度".to_owned(),
-                    })
+                    }))
                 }
-                ProposedAction::Speak(speak) => Ok(ActionPortOutcome::Delivered {
-                    external_reference: Some("tool-env-delivery".to_owned()),
-                    message_id: Some(yunxi_core::MessageId::new()),
-                    conversation_id: speak.conversation_id(),
-                }),
+                ProposedAction::Speak(speak) => Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: Some("tool-env-delivery".to_owned()),
+                        message_id: Some(yunxi_core::MessageId::new()),
+                        conversation_id: speak.conversation_id(),
+                    },
+                )),
                 _ => Err(ActionPortError::new("unsupported action", false)),
             }
         })

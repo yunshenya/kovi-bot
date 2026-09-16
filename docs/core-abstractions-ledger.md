@@ -366,6 +366,21 @@ Deferred { reason }                                             // 两者共用
 这不是必须改的 bug，但它是一个**症状**：两个契约今天共用一个出口类型。收口时要明确
 "哪种动作产出哪种结果"，别让"沉默"和"报错"在某个分支上等价。
 
+> **已收口（2026-09-16）。** `ActionPortOutcome` 现在是
+> `Expression(ExpressionOutcome) | Act(ActOutcome) | Deferred { reason }`：
+> 表达只有 `Delivered` / `DeliveryIndeterminate`，作为只有 `ToolCompleted` /
+> `ToolFailed` / `Indeterminate`，而 `Deferred` 按上面那张表的原话留在顶层——两种
+> 契约共用**且含义完全相同**（没有执行、没有副作用、没有跨过边界），复制成两份
+> 只会让人以为它们不一样。
+>
+> 两件事因此变成机制而不是措辞：① `ActionArbiter::dispatch_at` 在解读结果之前先查
+> `ActionPortOutcome::belongs_to(action)`，宿主答非所问时**记终态 Failed、返回不可
+> 重试的端口错误**——既不算成功也不算平台报错；② 终态由**契约**决定而不是由"哪些
+> 变体碰巧长这样"决定，`Deferred`、表达的不确定、作为的不确定各有各的说法。
+> 作为侧因此第一次有了自己的"结果未知"（`ActOutcome::Indeterminate`），事件类别名
+> 也从 `delivery_indeterminate` 改成它自己的 `tool_indeterminate`——**工具超时不再
+> 冒用投递的说法**。
+
 ### 6.5 "作为"不能变成垃圾桶
 
 见 §1.2 规则 C。这条**不能靠类型防**——只能靠判据写下来 + 评审时问一句。
@@ -534,7 +549,9 @@ Deferred { reason }                                             // 两者共用
 
 
 **本次执行结果**：①②③④ 与 ⑥ 已完成（第三步含一处对外行为变化；第六步只加声明通道、
-现有取值未动）。第五步**未做**——它是红线②（数据库迁移），需要单独审批。详见 §13。
+现有取值未动），另加做了一步不在原计划里的 §6.4 收口（拆开 `ActionPortOutcome` 的两种
+出口形状，见 §13.2 第七步）。第五步**未做**——它是红线②（数据库迁移），需要单独审批。
+详见 §13。
 
 **第六步已完成之后仍然成立的一条**：知觉侧的"加一个新种类 = 0 处 Core 改动"这条度量
 现在有测试守着，但**还没有任何宿主种类真的迁到那条通道上**（见 §13.3 第 4 条）。
@@ -865,6 +882,43 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
   `HostStarted`、`ActionFailed`…）语义都是 Core 认识的，迁过去只会改线上取值（第五步的
   红线）。这条通道是为**下一个**知觉种类准备的——那是 §8 度量的意义所在。
 
+**第七步（§6.4 的收口，用户点名加做）：拆开 `ActionPortOutcome` 的两种出口形状**
+
+- 形状：`ActionPortOutcome::Expression(ExpressionOutcome) | ::Act(ActOutcome) |
+  ::Deferred { reason }`。表达与作为的载荷不再共用；`Deferred` 留在顶层（两者共用、
+  含义相同）。作为侧多出 `Indeterminate`——**以前工具超时拿到的是表达形状的载荷**
+  （一个只有 `conversation_id` 的"工具结果"），那正是两个契约混在一起的证据。
+- **机制（不是改名）**：`belongs_to(action)` 逐条判"这个形状能不能回答这个动作"，
+  派发时先查它。答非所问 → 记终态 `Failed` + 返回不可重试的端口错误：既不能说成功、
+  也不能说"平台报错"，因为这一轮的结果**未知**。
+- 编译器逼出来的四处决定（都是原本含糊、现在必须写明的地方）：
+  1. `driver.rs::autonomous_action_needs_retry`——结果未知的**作为**同样不自动重放；
+  2. `runtime.rs::terminal_non_success`——两种契约的不确定都算"没办成"，但表达那一档
+     仍然只叫 `delivery_indeterminate`（它确实在说投递）；
+  3. `action_result_event` / `bridge.rs` 的同名映射——作为的不确定有自己的类别名
+     `tool_indeterminate`；
+  4. `tool_failure_follow_up_event`——工具动作拿到表达形状的那条分支现在是**纵深**
+     （派发已按契约拒），保留并记成"答非所问"，绝不落进成功。
+- **顺手抓到并修掉一个真 bug（我自己第一版写出来的）**：契约违反原来用提前 `return`
+  实现，跳过了终态记账，于是那次派发占着的幂等键**永远不释放**，要等容量淘汰才会
+  消失——一个看不见的泄漏。是 `a_port_that_answers_with_the_wrong_contract_is_refused`
+  断言终态时抓到的。
+- 迁移规模：`ActionPortOutcome` 的构造/匹配共 135 处（机械改写 + 编译错误逐处收口），
+  42 个 `ActionPort` 实现**一个都没改**：出口类型的拆分不改端口签名，所以宿主侧零改动。
+- **对外行为变化**（一处，与第六步同批复核）：工具动作"结果未知"的**事件类别名**
+  从 `delivery_indeterminate:<reason>` 变成 `tool_indeterminate:<reason>`，而且它现在
+  是 `ActOutcome::Indeterminate` 而不是 `DeliveryIndeterminate`。它出现在跟进事件的
+  `error_category` 里，模型看得见；这是**有意的**：工具不确定和投递不确定要问的问题
+  不同。回滚=回滚本提交（形状与类别名一起退回）。
+- 新增测试：`only_the_matching_contract_may_answer_an_action`（6 种形状 × 两类动作的
+  矩阵）、`a_port_that_answers_with_the_wrong_contract_is_refused`（fail-closed +
+  终态 + 只调用一次）、`each_outcome_shape_maps_to_its_own_terminal_state`（逐档终态）、
+  `the_two_contracts_report_indeterminacy_differently`（模型看到的说法确实分开）。
+- **变异验证（5 处）**：① 去掉契约校验 → 拒绝测试变红（纯矩阵测试保持绿，有区分度）；
+  ② 校验恒真 → 两条都变红；③ 契约违反不记终态 → 拒绝测试变红（就是上面那个泄漏）；
+  ④ 作为的不确定冒用投递类别名 → 契约区分测试变红；⑤ 把共用的 `Deferred` 拆成只认
+  表达 → 编译失败 `non-exhaustive patterns`（无兜底 match 生效）。
+
 ### 13.3 红旗、跳过项与遗留
 
 **明确没做（红旗，未请示）**
@@ -901,12 +955,12 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
    产出，但仍在 `yunxi_decision_records.record` 与 `yunxi_executive_snapshots.snapshot`
    里，删掉就要迁移，所以**保留**并在枚举上注明是 legacy。这是收口之后唯一"名不副实"
    的 Core 类型。
-2. **§6.4 的症状还在（本步之后唯一刻意不做的结构项）**：`ActionPortOutcome` 仍把表达与
-   作为的失败形状放在一个出口类型里（§10 第 10 条）。不做的理由写在这里：拆开只能**命名**
-   两个契约，不能让形状错配变得不可表达（`execute(&ProposedAction)` 是同一个方法，宿主
-   照样能对 `Speak` 返回 `ToolCompleted`），所以收益是可读性而不是行为；而它要动 12 个
-   文件、177 处，并且横跨 §6.6 点名不要碰的投递记账边界。**这是一次有意识的取舍，不是
-   漏项**；真要做，应当连同"出口形状必须匹配动作类别"的校验一起做（那才是真机制）。
+2. **出口类型已拆开，但错配仍然"可表达"**：`ActionPortOutcome` 分了两种契约（见 §6.4
+   的注记），派发时会按契约 fail-closed 拒绝答非所问的形状——但**编译期拦不住**它，
+   因为 `ActionPort::execute(&ProposedAction)` 对所有动作是同一个方法。要让错配在类型上
+   不可表达，得把端口改成两个方法（`execute_expression` / `execute_act`），那要重写 42 个
+   端口实现并改动投递边界——**本次没做**，留作独立决定。今天的行为保证是"运行时拒绝 +
+   测试钉住"，这对一个宿主接口是够的（宿主是仓内代码，不是不可信输入）。
 3. **宿主侧仍有一批"主动接触"的词汇**：`ProactiveDecision::ReachOut`、
    `ReachOutDeliveryOutcome`、`PlannedPrivateReachOut`、`send_reach_out`、
    `compatibility_reach_out_key`。**决定保留**：它们命名的是"主动接触"这个流程（决定、
@@ -928,7 +982,7 @@ Core 必须知道**这一轮她说了什么**（§6.2）。如果回复变成普
 | 7 | `ReachOut` 这个概念名是否保留 | **Core 抽象里不保留**：`ReachOutIntent` / `ReachOutAction` / `ReachOutMedium` 已删。宿主侧"主动接触"的词汇保留（见 13.3 第 6 条） |
 | 8 | 知觉侧要不要一起做 | **做了**（第六步）：只加宿主声明通道，现有取值一个没动。见 §13.2 |
 | 9 | 表达的目标集封闭还是有限开放 | **封闭**：`SpeakTarget::{Conversation, Person}`，只含 Core 真正会推理的东西；其余落点走"作为"（§6.3 的倾向） |
-| 10 | 两套失败语义要不要拆开出口类型 | **本次不做**（`ActionPortOutcome` 仍混着两种形状）。理由与"真要做该怎么做"见 13.3 第 2 条 |
+| 10 | 两套失败语义要不要拆开出口类型 | **拆了**（`Expression(ExpressionOutcome) \| Act(ActOutcome) \| Deferred`），并配了"形状必须匹配动作类别"的 fail-closed 校验。见 §6.4 的注记与 §13.2 第七步；编译期不可表达仍留作独立决定 |
 | 11 | 历史落盘取值怎么办 | **保留线上取值、只改类型名**（第四步已按此实现，附 `the_capability_wire_names_are_unchanged`） |
 | 12 | Core 缺的那半强制机制什么时候补 | **第一步就补了**，见 §13.1 第 2 条 |
 | 13 | 五个还是六个 | **五个**（路 A），见 §13.1 第 1 条 |

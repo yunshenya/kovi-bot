@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use yunxi_core::{
     ActionPortOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
-    MessageContent, ProactiveOpportunity, ProposedAction, SpeakAction, SpeakMedium,
+    ExpressionOutcome, MessageContent, ProactiveOpportunity, ProposedAction, SpeakAction,
+    SpeakMedium,
 };
 
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
@@ -52,8 +53,12 @@ pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
 
 fn bridge_reach_out_outcome(outcome: &ActionPortOutcome) -> ReachOutDeliveryOutcome {
     match outcome {
-        ActionPortOutcome::Delivered { .. } => ReachOutDeliveryOutcome::Delivered,
-        ActionPortOutcome::DeliveryIndeterminate { .. } => ReachOutDeliveryOutcome::Indeterminate,
+        ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. }) => {
+            ReachOutDeliveryOutcome::Delivered
+        }
+        ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. }) => {
+            ReachOutDeliveryOutcome::Indeterminate
+        }
         _ => ReachOutDeliveryOutcome::Failed,
     }
 }
@@ -1051,7 +1056,7 @@ mod tests {
         prepared_grace_duration,
     };
     use std::time::Duration;
-    use yunxi_core::ActionPortOutcome;
+    use yunxi_core::{ActionPortOutcome, ExpressionOutcome};
 
     #[test]
     fn skipped_main_admin_decision_does_not_start_global_cooldown() {
@@ -1069,10 +1074,12 @@ mod tests {
 
     #[test]
     fn indeterminate_reach_out_suppresses_retry_without_confirming_memory() {
-        let outcome = bridge_reach_out_outcome(&ActionPortOutcome::DeliveryIndeterminate {
-            reason: "response channel cancelled".to_owned(),
-            conversation_id: None,
-        });
+        let outcome = bridge_reach_out_outcome(&ActionPortOutcome::Expression(
+            ExpressionOutcome::DeliveryIndeterminate {
+                reason: "response channel cancelled".to_owned(),
+                conversation_id: None,
+            },
+        ));
 
         assert_eq!(outcome, ReachOutDeliveryOutcome::Indeterminate);
         assert!(outcome.is_terminal_attempt());

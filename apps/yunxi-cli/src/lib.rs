@@ -23,15 +23,16 @@ pub use state::{
     MAX_CLI_OPEN_LOOPS, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_CLI_PEOPLE, MAX_CLI_STATE_BYTES,
 };
 use yunxi_core::{
-    ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
+    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
     ActionPortError, ActionPortFuture, ActionPortOutcome, ActionRejection, ActionResult,
     AutonomousConversationTickEvent, AutonomousTurnDisposition, AutonomyPolicy, CognitiveRuntime,
     CognitiveTurnObserver, ConversationId, ConversationKind, ConversationLifecycle,
     ConversationLifecycleError, ConversationTurnDirective, CoreServices, DecisionDisposition,
-    DecisionPlan, EffectScope, EnvironmentCapabilities, EventPriority, EventScope, MemoryStore,
-    MessageContent, ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind, OpenLoopOwner,
-    OpenLoopStore, PersonId, PlannerError, PlannerInput, ProposedAction, RuntimeConfig,
-    RuntimeHandle, StateUpdateProposal, TurnReport, WorldEvent, WorldEventKind,
+    DecisionPlan, EffectScope, EnvironmentCapabilities, EventPriority, EventScope,
+    ExpressionOutcome, MemoryStore, MessageContent, ModelBackend as CoreModelBackend,
+    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerError,
+    PlannerInput, ProposedAction, RuntimeConfig, RuntimeHandle, StateUpdateProposal, TurnReport,
+    WorldEvent, WorldEventKind,
 };
 
 /// Input marker used for autonomous turns in the optional CLI journal.
@@ -242,11 +243,13 @@ impl ActionPort for FakeEnvironment {
                 ProposedAction::UseTool(_) | ProposedAction::Noop => None,
             };
             deliveries.push(action);
-            Ok(ActionPortOutcome::Delivered {
-                external_reference: Some(format!("fake-delivery-{sequence}")),
-                message_id: Some(yunxi_core::MessageId::new()),
-                conversation_id,
-            })
+            Ok(ActionPortOutcome::Expression(
+                ExpressionOutcome::Delivered {
+                    external_reference: Some(format!("fake-delivery-{sequence}")),
+                    message_id: Some(yunxi_core::MessageId::new()),
+                    conversation_id,
+                },
+            ))
         })
     }
 }
@@ -856,9 +859,9 @@ fn response_from_actions(
             ActionResult::Noop => {}
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::Delivered {
+                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                         external_reference, ..
-                    },
+                    }),
                 ..
             } => {
                 delivered = true;
@@ -876,14 +879,18 @@ fn response_from_actions(
                 deferred_reason.get_or_insert(reason);
             }
             ActionResult::Executed {
-                outcome: ActionPortOutcome::DeliveryIndeterminate { reason, .. },
+                outcome: ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { reason, .. }),
                 ..
             } => {
                 deferred_reason.get_or_insert_with(|| format!("delivery_indeterminate:{reason}"));
             }
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::ToolCompleted { .. } | ActionPortOutcome::ToolFailed { .. },
+                    ActionPortOutcome::Act(ActOutcome::ToolCompleted { .. })
+                    | ActionPortOutcome::Act(ActOutcome::ToolFailed { .. })
+                    // 结果未知的工具同样是**作为**的结果，不是"她说了什么"：
+                    // 它不进可见投递，也不该被当成宿主延迟的理由（台账 §6.4）。
+                    | ActionPortOutcome::Act(ActOutcome::Indeterminate { .. }),
                 ..
             } => {
                 // Tool results are observations for a later planner turn, not
@@ -1035,11 +1042,11 @@ mod tests {
             vec![
                 ActionResult::Executed {
                     receipt: receipt.clone(),
-                    outcome: ActionPortOutcome::Delivered {
+                    outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                         external_reference: Some("message-1".to_owned()),
                         message_id: None,
                         conversation_id: Some(conversation_id),
-                    },
+                    }),
                 },
                 ActionResult::Executed {
                     receipt,
@@ -1081,15 +1088,15 @@ mod tests {
         };
 
         for outcome in [
-            ActionPortOutcome::ToolCompleted {
+            ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                 operation: "time.now".to_owned(),
                 output: "12:00".to_owned(),
-            },
-            ActionPortOutcome::ToolFailed {
+            }),
+            ActionPortOutcome::Act(ActOutcome::ToolFailed {
                 operation: "time.now".to_owned(),
                 error_category: "unavailable".to_owned(),
                 detail: "clock unavailable".to_owned(),
-            },
+            }),
         ] {
             let response = response_from_actions(
                 &plan,

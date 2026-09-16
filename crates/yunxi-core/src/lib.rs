@@ -37,11 +37,11 @@ pub use action::{
     SpeakMedium, SpeakTarget, ToolAction, event_action_idempotency_key,
 };
 pub use arbiter::{
-    Access, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor, ActionPort,
-    ActionPortError, ActionPortFuture, ActionPortOutcome, ActionPortReleaseFuture, ActionReceipt,
-    ActionRejection, ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities,
-    MAX_RATE_LIMIT_WINDOW_ENTRIES, MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, RateLimit,
-    Reach, StaleReason,
+    Access, ActOutcome, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor,
+    ActionPort, ActionPortError, ActionPortFuture, ActionPortOutcome, ActionPortReleaseFuture,
+    ActionReceipt, ActionRejection, ActionResult, AuthorizationPolicy, EffectScope,
+    EnvironmentCapabilities, ExpressionOutcome, MAX_RATE_LIMIT_WINDOW_ENTRIES,
+    MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, RateLimit, Reach, StaleReason,
 };
 pub use attention::{AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem};
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};

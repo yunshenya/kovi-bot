@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arbiter::{ActionPortOutcome, ActionResult};
+use crate::arbiter::{ActOutcome, ActionPortOutcome, ActionResult};
 use crate::executive::{ExpectationStatus, ExpectedEventPattern};
 use crate::intent::CognitiveIntent;
 
@@ -122,18 +122,18 @@ impl WorkingAttemptOutcome {
     pub fn from_result(tool: &str, result: &ActionResult) -> Self {
         match result {
             ActionResult::Executed {
-                outcome: ActionPortOutcome::ToolCompleted { output, .. },
+                outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted { output, .. }),
                 ..
             } => Self::Succeeded {
                 summary: bounded(output, MAX_WORKING_RESULT_CHARS),
             },
             ActionResult::Executed {
                 outcome:
-                    ActionPortOutcome::ToolFailed {
+                    ActionPortOutcome::Act(ActOutcome::ToolFailed {
                         error_category,
                         detail,
                         ..
-                    },
+                    }),
                 ..
             } => Self::Failed {
                 category: bounded(error_category, MAX_WORKING_FAILURE_CHARS),
@@ -502,7 +502,7 @@ fn bounded(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arbiter::{ActionPortError, ActionReceipt, ActionRejection};
+    use crate::arbiter::{ActionPortError, ActionReceipt, ActionRejection, ExpressionOutcome};
     use chrono::Utc;
 
     fn receipt() -> ActionReceipt {
@@ -517,10 +517,10 @@ mod tests {
     fn every_action_result_maps_to_a_definite_outcome() {
         let completed = ActionResult::Executed {
             receipt: receipt(),
-            outcome: ActionPortOutcome::ToolCompleted {
+            outcome: ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                 operation: "web.search".to_owned(),
                 output: "found 3 results".to_owned(),
-            },
+            }),
         };
         assert_eq!(
             WorkingAttemptOutcome::from_result("web.search", &completed),
@@ -554,11 +554,11 @@ mod tests {
         // nor failure.
         let unrelated = ActionResult::Executed {
             receipt: receipt(),
-            outcome: ActionPortOutcome::Delivered {
+            outcome: ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: None,
                 message_id: None,
                 conversation_id: None,
-            },
+            }),
         };
         assert!(matches!(
             WorkingAttemptOutcome::from_result("web.search", &unrelated),

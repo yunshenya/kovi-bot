@@ -31,12 +31,13 @@ use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 use yunxi_core::{
-    ActionCapability, ActionDescriptor, ActionPort, ActionPortError, ActionPortFuture,
+    ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError, ActionPortFuture,
     ActionPortOutcome, ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId,
     ConversationKind, ConversationMemberStore, DeliveryResolutionError, DeliveryResolver,
-    DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, MAX_TOOL_ERROR_DETAIL_BYTES,
-    MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
-    MessageId, PlatformId, ProposedAction, SpeakAction, SpeakTarget, ToolAction,
+    DeliveryResolverFuture, DeliveryRoute, EnvironmentCapabilities, ExpressionOutcome,
+    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
+    MAX_TOOL_RESULT_CHARS, MessageContent, MessageId, PlatformId, ProposedAction, SpeakAction,
+    SpeakTarget, ToolAction,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -362,17 +363,19 @@ impl QqActionAdapter {
         )
         .await
         {
-            crate::qq_call::DialOutcome::Dialed => Ok(ActionPortOutcome::Delivered {
-                external_reference: Some("qq_call".to_string()),
-                message_id: None,
-                conversation_id: Some(route.conversation_id),
-            }),
-            crate::qq_call::DialOutcome::NoReceipt => {
-                Ok(ActionPortOutcome::DeliveryIndeterminate {
+            crate::qq_call::DialOutcome::Dialed => Ok(ActionPortOutcome::Expression(
+                ExpressionOutcome::Delivered {
+                    external_reference: Some("qq_call".to_string()),
+                    message_id: None,
+                    conversation_id: Some(route.conversation_id),
+                },
+            )),
+            crate::qq_call::DialOutcome::NoReceipt => Ok(ActionPortOutcome::Expression(
+                ExpressionOutcome::DeliveryIndeterminate {
                     reason: "call_no_avsdk_receipt".to_string(),
                     conversation_id: Some(route.conversation_id),
-                })
-            }
+                },
+            )),
             crate::qq_call::DialOutcome::AlreadyInCall => Ok(ActionPortOutcome::Deferred {
                 reason: "call_already_in_progress".to_string(),
             }),
@@ -731,10 +734,12 @@ impl QqActionAdapter {
             }
             Err(OutgoingCommitRejection::DuplicateIdempotency) => {
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::DeliveryIndeterminate {
-                    reason: "outgoing_duplicate_idempotency_key".to_string(),
-                    conversation_id: Some(expected_conversation_id),
-                });
+                return Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate {
+                        reason: "outgoing_duplicate_idempotency_key".to_string(),
+                        conversation_id: Some(expected_conversation_id),
+                    },
+                ));
             }
         };
         // Resolve the optional quote before the final destination check. Quote
@@ -895,10 +900,12 @@ impl QqActionAdapter {
                 drop(authorization);
                 drop(route_guard);
                 crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
-                return Ok(ActionPortOutcome::DeliveryIndeterminate {
-                    reason: "outgoing_duplicate_idempotency_key".to_string(),
-                    conversation_id: Some(conversation_id),
-                });
+                return Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::DeliveryIndeterminate {
+                        reason: "outgoing_duplicate_idempotency_key".to_string(),
+                        conversation_id: Some(conversation_id),
+                    },
+                ));
             }
         };
         // Mind proposals are tied to the same outgoing action key. Releasing
@@ -919,7 +926,10 @@ impl QqActionAdapter {
             }) => {
                 let outcome =
                     recorded_delivery_outcome(status, external_message_id, conversation_id)?;
-                if matches!(outcome, ActionPortOutcome::Delivered { .. }) {
+                if matches!(
+                    outcome,
+                    ActionPortOutcome::Expression(ExpressionOutcome::Delivered { .. })
+                ) {
                     committed.mark_sent().await;
                 } else {
                     drop(committed);
@@ -953,10 +963,12 @@ impl QqActionAdapter {
                 kovi::log::warn!("transport timeout could not be marked Unknown: {ledger_error}");
             }
             drop(committed);
-            return Ok(ActionPortOutcome::DeliveryIndeterminate {
-                reason: "qq_transport_timeout".to_string(),
-                conversation_id: Some(expected_conversation_id),
-            });
+            return Ok(ActionPortOutcome::Expression(
+                ExpressionOutcome::DeliveryIndeterminate {
+                    reason: "qq_transport_timeout".to_string(),
+                    conversation_id: Some(expected_conversation_id),
+                },
+            ));
         };
         drop(mind_delivery_permit);
         let message_id = match send_result {
@@ -999,10 +1011,12 @@ impl QqActionAdapter {
                         );
                     }
                     drop(committed);
-                    return Ok(ActionPortOutcome::DeliveryIndeterminate {
-                        reason: "qq_send_indeterminate".to_owned(),
-                        conversation_id: Some(conversation_id),
-                    });
+                    return Ok(ActionPortOutcome::Expression(
+                        ExpressionOutcome::DeliveryIndeterminate {
+                            reason: "qq_send_indeterminate".to_owned(),
+                            conversation_id: Some(conversation_id),
+                        },
+                    ));
                 } else {
                     if let Err(ledger_error) =
                         durable_committed.mark_failed("qq_transport_rejected").await
@@ -1040,11 +1054,13 @@ impl QqActionAdapter {
                 "Yunxi outbound message mapping could not be persisted after QQ delivery: {error}"
             );
         }
-        Ok(ActionPortOutcome::Delivered {
-            external_reference: Some(format!("qq-message:{message_id}")),
-            message_id: Some(core_message_id),
-            conversation_id: Some(conversation_id),
-        })
+        Ok(ActionPortOutcome::Expression(
+            ExpressionOutcome::Delivered {
+                external_reference: Some(format!("qq-message:{message_id}")),
+                message_id: Some(core_message_id),
+                conversation_id: Some(conversation_id),
+            },
+        ))
     }
 
     async fn prepared_outgoing(
@@ -1371,16 +1387,16 @@ impl QqActionAdapter {
                 .await;
             drop(mind_delivery_permit);
             if result.succeeded {
-                return Ok(ActionPortOutcome::ToolCompleted {
+                return Ok(ActionPortOutcome::Act(ActOutcome::ToolCompleted {
                     operation: action.tool_name.clone(),
                     output: bounded_core_tool_text(
                         &result.content,
                         MAX_TOOL_RESULT_CHARS,
                         MAX_TOOL_RESULT_BYTES,
                     ),
-                });
+                }));
             }
-            Ok(ActionPortOutcome::ToolFailed {
+            Ok(ActionPortOutcome::Act(ActOutcome::ToolFailed {
                 operation: action.tool_name.clone(),
                 error_category: "tool_execution_failed".to_string(),
                 detail: bounded_core_tool_text(
@@ -1388,7 +1404,7 @@ impl QqActionAdapter {
                     MAX_TOOL_ERROR_DETAIL_CHARS,
                     MAX_TOOL_ERROR_DETAIL_BYTES,
                 ),
-            })
+            }))
         }
         .await;
         // Capability claims carry the active incoming ticket. Every path
@@ -1541,11 +1557,13 @@ impl ActionPort for QqActionAdapter {
                 ProposedAction::UseTool(action) => self.execute_tool(action).await,
                 // 承诺不从这里过：未结之事与目标由 Core 在状态更新阶段自己写
                 // （`CoreServices::with_open_loops` / `with_goals`，见 bridge）。
-                ProposedAction::Noop => Ok(ActionPortOutcome::Delivered {
-                    external_reference: None,
-                    message_id: None,
-                    conversation_id: None,
-                }),
+                ProposedAction::Noop => Ok(ActionPortOutcome::Expression(
+                    ExpressionOutcome::Delivered {
+                        external_reference: None,
+                        message_id: None,
+                        conversation_id: None,
+                    },
+                )),
             }
         })
     }
@@ -1683,18 +1701,20 @@ fn recorded_delivery_outcome(
     conversation_id: ConversationId,
 ) -> Result<ActionPortOutcome, ActionPortError> {
     match status {
-        DeliveryStatus::Sent => Ok(ActionPortOutcome::Delivered {
-            external_reference: external_message_id
-                .map(|message_id| format!("qq-message:{message_id}")),
-            message_id: None,
-            conversation_id: Some(conversation_id),
-        }),
-        DeliveryStatus::Prepared | DeliveryStatus::Committed | DeliveryStatus::Unknown => {
-            Ok(ActionPortOutcome::DeliveryIndeterminate {
+        DeliveryStatus::Sent => Ok(ActionPortOutcome::Expression(
+            ExpressionOutcome::Delivered {
+                external_reference: external_message_id
+                    .map(|message_id| format!("qq-message:{message_id}")),
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            },
+        )),
+        DeliveryStatus::Prepared | DeliveryStatus::Committed | DeliveryStatus::Unknown => Ok(
+            ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                 reason: format!("durable_delivery_already_{status}"),
                 conversation_id: Some(conversation_id),
-            })
-        }
+            }),
+        ),
         DeliveryStatus::Failed => Err(ActionPortError::new(
             "durable_delivery_failed_row_was_not_reacquired",
             false,
@@ -2045,7 +2065,9 @@ mod tests {
     use kovi::Message;
     use kovi::bot::message::Segment;
     use kovi::serde_json::json;
-    use yunxi_core::{ActionPortOutcome, ConversationId, ConversationKind, MessageContent};
+    use yunxi_core::{
+        ActionPortOutcome, ConversationId, ConversationKind, ExpressionOutcome, MessageContent,
+    };
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -2499,19 +2521,19 @@ mod tests {
         ] {
             assert!(matches!(
                 recorded_delivery_outcome(status, None, conversation_id),
-                Ok(ActionPortOutcome::DeliveryIndeterminate {
+                Ok(ActionPortOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                     conversation_id: Some(actual),
                     ..
-                }) if actual == conversation_id
+                })) if actual == conversation_id
             ));
         }
         assert!(matches!(
             recorded_delivery_outcome(DeliveryStatus::Sent, Some(42), conversation_id),
-            Ok(ActionPortOutcome::Delivered {
+            Ok(ActionPortOutcome::Expression(ExpressionOutcome::Delivered {
                 external_reference: Some(reference),
                 conversation_id: Some(actual),
                 ..
-            }) if reference == "qq-message:42" && actual == conversation_id
+            })) if reference == "qq-message:42" && actual == conversation_id
         ));
         assert!(recorded_delivery_outcome(DeliveryStatus::Failed, None, conversation_id).is_err());
     }
