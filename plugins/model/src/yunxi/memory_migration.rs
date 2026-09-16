@@ -1408,21 +1408,23 @@ async fn upsert_profile_memory(
 
 /// 把 legacy 用户档案渲染成一段可读正文。
 ///
+/// **正文里不写这个人的 QQ 号。** 记忆的作用域（person）已经锁定了他，号是冗余的
+/// 身份元数据；而档案正文会作为记忆原文进提示词，她会照着念——2026-09-16 生产实测
+/// 就是这么把群成员的 QQ 号念出来的（`你是乖呀，QQ 3311951766，那个…`）。口径见
+/// `docs/privacy.md`：身份元数据只用最少必要资料。
+///
 /// payload 解析不出字段时**退回原始 JSON 文本**（截断）：迁移的底线是"别丢"，
-/// 而不是"好看"。
+/// 而不是"好看"；原始 JSON 里可能带 `user_id`，一并剔掉。
 fn render_user_profile(user_id: i64, payload: &Value) -> String {
     let Some(profile) = payload.as_object().and_then(|_| {
         serde_json::from_value::<super::legacy_payload::UserProfile>(payload.clone()).ok()
     }) else {
         return format!(
-            "[用户档案] QQ {user_id}（原始数据）：{}",
-            truncate_chars(&payload.to_string(), PROFILE_CONTENT_CHARS)
+            "[用户档案]（原始数据）：{}",
+            truncate_chars(&strip_own_qq(payload, user_id), PROFILE_CONTENT_CHARS)
         );
     };
-    let mut parts = vec![format!(
-        "[用户档案] QQ {user_id}｜昵称：{}",
-        profile.nickname.trim()
-    )];
+    let mut parts = vec![format!("[用户档案] 昵称：{}", profile.nickname.trim())];
     if !profile.personality_traits.is_empty() {
         parts.push(format!("性格：{}", profile.personality_traits.join("、")));
     }
@@ -1442,6 +1444,21 @@ fn render_user_profile(user_id: i64, payload: &Value) -> String {
         parts.push(format!("最近情绪：{}", recent_moods.join("、")));
     }
     truncate_chars(&parts.join("｜"), PROFILE_CONTENT_CHARS)
+}
+
+/// 把退回的原始 JSON 正文里这个人自己的 QQ 号剔干净。
+///
+/// 两步：先按**键**去掉 `user_id`（legacy payload 的顶层字段，与作用域重复），再把
+/// 正文里出现的这个号整串换掉——嵌套结构里也可能带号，只删顶层键不够。剔掉的只是
+/// 身份号本身：归属由作用域与 `yunxi_external_identities` 保留，没有信息丢失。
+fn strip_own_qq(payload: &Value, user_id: i64) -> String {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("user_id");
+    }
+    payload
+        .to_string()
+        .replace(&user_id.to_string(), "[QQ号已隐去]")
 }
 
 /// 把 legacy 群档案渲染成一段可读正文（解析不出就退回原始 JSON）。
@@ -1836,12 +1853,27 @@ mod tests {
         assert!(rendered.contains("关系亲密度：8/10"));
         assert!(rendered.contains("互动 421 次"));
         assert!(rendered.chars().count() <= PROFILE_CONTENT_CHARS);
+        // 正文里不许出现这个人的号：她会照念记忆原文（2026-09-16 线上把群成员的
+        // QQ 号念了出来，根因就是这里的抬头带了号）。
+        assert!(
+            !rendered.contains("3052405886"),
+            "档案正文不该带 QQ 号：{rendered}"
+        );
 
-        // 结构对不上（字段被改过、或者是别的 JSON）：原文照搬，不丢。
-        let raw = serde_json::json!({"unexpected": "shape"});
-        let rendered = render_user_profile(7, &raw);
+        // 结构对不上（字段被改过、或者是别的 JSON）：原文照搬，不丢；号要剔掉，
+        // 顶层 `user_id` 与嵌套里出现的号都不例外。
+        let raw = serde_json::json!({
+            "unexpected": "shape",
+            "user_id": 1234567890_i64,
+            "nested": {"user_id": 1234567890_i64},
+        });
+        let rendered = render_user_profile(1234567890, &raw);
         assert!(rendered.contains("原始数据"), "应退回原始 JSON：{rendered}");
         assert!(rendered.contains("unexpected"));
+        assert!(
+            !rendered.contains("1234567890"),
+            "原始 JSON 里的号该被剔掉：{rendered}"
+        );
     }
 
     /// 确定性 id：同一条 legacy 数据永远映到同一个 id（可重复跑、可对账）。
