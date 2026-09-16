@@ -373,6 +373,8 @@ pub struct MemoryQuery {
     min_importance: Option<u8>,
     /// 只取这些类别；空 = 不限。
     kinds: Vec<MemoryKind>,
+    /// 只取**带 `subject` 的**档案（见 [`MemoryQuery::profile`]）。
+    require_subject: bool,
     limit: usize,
 }
 
@@ -388,6 +390,7 @@ impl MemoryQuery {
             text,
             min_importance: None,
             kinds: Vec::new(),
+            require_subject: false,
             limit: limit.clamp(1, 32),
         })
     }
@@ -408,8 +411,24 @@ impl MemoryQuery {
             text: String::new(),
             min_importance: None,
             kinds: vec![MemoryKind::Profile],
+            // **"档案"这一类是"带 subject 的档案"**，不是"所有 Profile 行"。
+            //
+            // 为什么必须有这一条：`MemoryKind::Profile` 这个名字在库里被三样东西用过——他的
+            // 长期要求（Core 现在唯一的写入者）、迁移过来的旧人物/群画像、以及宿主那种"会话
+            // 摘要"。后两样**没有 subject**，却会被按类别取出来、摆在"必须一直遵守"的那一段里
+            // （旧画像重要度 80 > 保护阈值，甚至排在真正的长期要求前面）。判据放在 Core：
+            // 只有带 subject 的条目才是"他要求的"，其余只是背景。
+            require_subject: true,
             limit: limit.clamp(1, MAX_PERSON_PROFILE_FACTS),
         }
+    }
+
+    /// 这次查询是否只要"带 subject 的档案"（见 [`MemoryQuery::profile`]）。
+    ///
+    /// store 必须在**每一条**取数分支上应用它：漏一处，旧画像就会混进"必须一直遵守"那一段。
+    #[must_use]
+    pub const fn requires_subject(&self) -> bool {
+        self.require_subject
     }
 
     /// 用任意文本构造查询：超长时按字符边界截断，而不是让整次回忆失败。
@@ -436,6 +455,7 @@ impl MemoryQuery {
             text,
             min_importance: None,
             kinds: Vec::new(),
+            require_subject: false,
             limit: limit.clamp(1, 32),
         }
     }
@@ -809,6 +829,8 @@ pub fn world_fact_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 端口方法要显式引入 trait 才能直接调（`store.remember(...)`）。
+    use crate::MemoryStore as _;
     use chrono::Utc;
 
     /// 内存替身：够用来钉"长期要求怎么写、怎么覆盖"。
@@ -859,6 +881,7 @@ mod tests {
                     .filter(|memory| {
                         query.kinds().is_empty() || query.kinds().contains(&memory.kind())
                     })
+                    .filter(|memory| !query.requires_subject() || memory.subject().is_some())
                     .cloned()
                     .collect())
             })
@@ -1026,6 +1049,51 @@ mod tests {
         );
     }
 
+    /// **只有带 subject 的 profile 才算"他要求的"**：旧画像/会话摘要也是 profile 行。
+    ///
+    /// 这条挡的是"必须一直遵守"那一段被别的东西污染：迁移过来的旧人物画像重要度 80
+    /// （高于保护阈值），排在真正的长期要求前面；宿主写的会话摘要同样没有 subject。
+    /// 它们该留在库里当背景，但不该被当成命令每轮摆在她面前。
+    #[tokio::test]
+    async fn only_subject_keyed_profiles_are_standing_requirements() {
+        let store = RecordingMemoryStore::default();
+        let person = PersonId::new();
+        let scope = MemoryScope::Person(person);
+        let legacy = store
+            .remember(
+                &MemoryDraft::new(scope, MemoryKind::Profile, "旧人物画像", Utc::now())
+                    .expect("valid draft")
+                    .with_importance(80)
+                    .expect("valid importance"),
+            )
+            .await
+            .expect("旧画像");
+        let requirement =
+            remember_standing_requirement(&store, person, "称呼", "他让我以后叫他小明", Utc::now())
+                .await
+                .expect("长期要求");
+
+        let facts = store
+            .recall(&MemoryQuery::profile(scope, MAX_PERSON_PROFILE_FACTS))
+            .await
+            .expect("应能取档案");
+        assert_eq!(
+            facts.iter().map(|memory| memory.id()).collect::<Vec<_>>(),
+            vec![requirement.id()],
+            "没有 subject 的 profile 行不该进档案"
+        );
+
+        // 它仍然在库里、仍然能被普通回忆找到——只是不再冒充"他要求的"。
+        let ordinary = store
+            .recall(&MemoryQuery::new_truncating(scope, "", 32))
+            .await
+            .expect("应能普通回忆");
+        assert!(
+            ordinary.iter().any(|memory| memory.id() == legacy.id()),
+            "旧画像该留在库里当背景"
+        );
+    }
+
     /// 同一个 subject 只留最新一条：他改主意时旧的那条作废；别的 subject 一条都不动。
     #[tokio::test]
     async fn a_standing_requirement_replaces_the_older_one_for_the_same_subject() {
@@ -1165,10 +1233,18 @@ mod tests {
             MAX_PERSON_PROFILE_FACTS,
             "档案的上限是它的成本，不能由调用方放大"
         );
+        assert!(
+            profile.requires_subject(),
+            "档案这一类是'带 subject 的档案'：旧画像/会话摘要也是 profile 行，但不是他要求的"
+        );
 
         // 普通回忆不受影响：类别不限、文本照旧。
         let ordinary = MemoryQuery::new_truncating(scope, "在吗", 32);
         assert!(ordinary.kinds().is_empty(), "普通回忆不按类别过滤");
+        assert!(
+            !ordinary.requires_subject(),
+            "普通回忆不该被 subject 谓词限制"
+        );
         assert_eq!(ordinary.text(), "在吗");
     }
 

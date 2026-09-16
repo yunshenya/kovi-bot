@@ -324,7 +324,11 @@ impl PeerContext {
         let Some(scope) = self.scope_for(target).await? else {
             return Ok(Vec::new());
         };
-        let query = MemoryQuery::new(scope, query_text, limit)?;
+        // **必须用 truncating 那份构造器**：查询词常常直接来自消息正文，超过 512 字节时严格
+        // 构造器会报错，而这里每个调用方都 `.unwrap_or_default()` 吞掉错误——结果是"这一轮
+        // 什么都想不起来"，静默、无日志。Core 早就为这个线上症状写了 `new_truncating`
+        // （台账 §19 审计发现 2），这里以前用错了那一份。
+        let query = MemoryQuery::new_truncating(scope, query_text, limit);
         Ok(self.store.recall(&query).await?)
     }
 

@@ -462,6 +462,7 @@ impl PostgresMemoryStore {
             .iter()
             .map(|kind| kind.as_str().to_owned())
             .collect();
+        let require_subject = query_input.requires_subject();
         // Read a bounded candidate window before ranking. Fetching only the
         // requested number here lets recency in SQL hide an older, more
         // relevant memory from the merged candidate set.
@@ -506,6 +507,7 @@ impl PostgresMemoryStore {
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
                       AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
                       AND (
                             $4 = ''
                             OR STRPOS(LOWER(content), LOWER($4)) > 0
@@ -533,6 +535,7 @@ impl PostgresMemoryStore {
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
                       AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
                       AND (
                             $4 = ''
                             OR STRPOS(LOWER(content), LOWER($4)) > 0
@@ -562,6 +565,7 @@ impl PostgresMemoryStore {
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
                       AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
                       AND id = ANY($7::UUID[])
                 )
             )
@@ -580,6 +584,7 @@ impl PostgresMemoryStore {
         .bind(semantic_ids)
         .bind(total_limit)
         .bind(query_kinds)
+        .bind(require_subject)
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
@@ -638,6 +643,7 @@ impl PostgresMemoryStore {
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                AND importance >= $3
                AND (cardinality($5::text[]) = 0 OR kind = ANY($5::text[]))
+               AND (NOT $6::boolean OR subject IS NOT NULL)
              ORDER BY occurred_at DESC, id DESC
              LIMIT $4",
         )
@@ -652,6 +658,7 @@ impl PostgresMemoryStore {
                 .map(|kind| kind.as_str().to_owned())
                 .collect::<Vec<String>>(),
         )
+        .bind(query_input.requires_subject())
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
@@ -1175,20 +1182,31 @@ mod tests {
                     .await
                     .expect("should clear the standing requirement");
 
-                let profile = store
+                // 迁移过来的旧画像：同样是 Profile 行，但没有 subject——它不该进"必须遵守"那一段。
+                let legacy_biography = store
                     .remember(
                         &MemoryDraft::new(
                             scope,
                             MemoryKind::Profile,
-                            format!("他让我以后叫他小明 {}", Uuid::new_v4().simple()),
+                            format!("旧人物画像 {}", Uuid::new_v4().simple()),
                             now,
                         )
-                        .expect("valid profile draft")
-                        .with_importance(MEMORY_PROTECTED_IMPORTANCE)
+                        .expect("valid legacy draft")
+                        .with_importance(MEMORY_PROTECTED_IMPORTANCE + 10)
                         .expect("valid importance"),
                     )
                     .await
-                    .expect("should persist the profile fact");
+                    .expect("should persist the legacy biography");
+
+                let profile = yunxi_core::remember_standing_requirement(
+                    &store,
+                    person_id,
+                    "群聊禁忌",
+                    &format!("他让我别在群里提他的工作 {}", Uuid::new_v4().simple()),
+                    now,
+                )
+                .await
+                .expect("should persist the standing requirement");
 
                 // 新鲜的时候它在场（靠"最近 32 条"补满），先记下这一点。
                 let fresh = store
@@ -1234,7 +1252,13 @@ mod tests {
                 assert_eq!(
                     facts.iter().map(|memory| memory.id()).collect::<Vec<_>>(),
                     vec![profile.id()],
-                    "档案查询只该给出 profile 类别，与文本和新旧都无关"
+                    "档案查询只该给出**带 subject** 的 profile，与文本和新旧都无关"
+                );
+                assert!(
+                    !facts
+                        .iter()
+                        .any(|memory| memory.id() == legacy_biography.id()),
+                    "没有 subject 的 profile 行（旧画像/会话摘要）不该进'必须遵守'那一段"
                 );
 
                 // 推进到保留期之后：低于保护阈值的普通记忆被清掉，档案还在。
