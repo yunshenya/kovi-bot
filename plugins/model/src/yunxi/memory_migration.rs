@@ -1,3 +1,19 @@
+//! legacy 记忆库的**离线**迁移与留档工具（`yunxi-memory-migrate`）。
+//!
+//! **现状（2026-09-16 之后）**：生产上那批 `kovi_bot_*` 记忆表已经归档并 `DROP`
+//! （见 `docs/legacy-memory-retirement-runbook.md`），所以这个模块**不是运行时路径**
+//! ——它只在离线二进制里被调用，不影响任何线上行为。留着有两个理由：
+//!
+//! 1. 它是那次不可逆操作的可审计依据：`yunxi_memory_migration_batches` /
+//!    `_items` 两张账本记录了"哪条旧记忆搬到了哪个新 id"，而回放（`rollback`）与
+//!    再校验（`validate`）需要这套代码；
+//! 2. `bot-state` 与 `export-unowned` 在新部署上仍有意义（Core 空表时搬状态、
+//!    归档留档）。
+//!
+//! **`export-unowned` 的清单守卫是"这一个实例"的实测值**（记忆 55 / 档案 8，见
+//! `UNOWNED_PROFILES` 的注释）。换一个部署实例，这两个数字几乎一定不同——那时要
+//! 先实测再改常量，**不要**为了让它跑起来去调宽守卫。
+
 //! Explicit, non-destructive migration of legacy QQ memories into Memory v2.
 //!
 //! The runtime keeps the legacy table as a compatibility source. This module

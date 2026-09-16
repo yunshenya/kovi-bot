@@ -2018,6 +2018,24 @@ else { world_model::record_tool_retry_outcome(...); }
 （`model/utils.rs`、`model/group.rs`、`memory_repository`）、隐私删除的 legacy 一半、
 后台页与健康检查。
 
+## 28. legacy 记忆库：彻底退役完成（2026-09-16）
+
+§27 之后又把最后一步做完了：生产上那八张 `kovi_bot_*` 记忆表已归档并 `DROP`。
+**生产代码现在不再引用任何 legacy 记忆表**（`identity_store` 里最后两个按人清旧表的
+函数也随这次删除消失了——表已不存在，留着只会在解绑时报 42P01）。
+
+三条留给后续的判断：
+
+1. **有一处内容丢失，是用户明确接受的**：旧的 `group_observation` 是逐条记群消息，
+   新代码的群写入有门控，"未被回应的消息不进长期记忆"是新设计。同时段对照过：
+   旧表里确实有 Core 全库都不存在的消息。台账 §2.9 记了完整的账与恢复途径
+   （`pg_dump`）。**别把这次丢失当成 bug 去"修"**——要改的是设计而不是这段历史。
+2. **`yunxi-memory-migrate` 与 `legacy_payload` 留着，且是有意的**：它们是这次不可逆
+   操作的可审计依据（账本 + 回放/再校验能力），离线运行、不进运行时。
+   `export-unowned` 的 55/8 守卫是"这一个实例"的实测值，换实例要先实测再改。
+3. **`kovi_bot_*` 这个前缀现在只剩非记忆业务表**（agent / reminders / sticker /
+   authorized）。看到这个前缀别再条件反射地当成"legacy 记忆库"。
+
 ## 27. legacy 记忆库退役：代码侧完成（2026-09-16）
 
 `MemoryManager` 与 `plugins/model/src/memory/` 已整体删除。生产代码**不再引用任何

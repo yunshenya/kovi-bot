@@ -58,26 +58,6 @@ const MAX_PORTABLE_EXTERNAL_IDENTITIES: usize = 256;
 const MAX_PORTABLE_MEMORIES: usize = 512;
 const MAX_PORTABLE_OPEN_LOOPS: usize = 512;
 const MAX_PORTABLE_GOALS: usize = 512;
-const DIRECT_MEMORY_CONTEXT_PREFIX: &str = "yunxi_direct_chat:";
-const FACT_MEMORY_CONTEXT_SUFFIX: &str = "|yunxi_kind=fact";
-
-/// Return a positive numeric QQ id when an external identity can own rows in
-/// the legacy per-user memory table.  Other QQ-shaped identifiers are kept out
-/// of this cleanup path deliberately; deleting by a non-canonical string
-/// would make an unlink operation broader than the identity it removes.
-fn qq_numeric_user_id(external: &ExternalIdentity) -> Option<i64> {
-    if external.platform().as_str() != "qq"
-        || external.external_id().is_empty()
-        || !external
-            .external_id()
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let user_id = external.external_id().parse::<i64>().ok()?;
-    (user_id > 0 && user_id.to_string() == external.external_id()).then_some(user_id)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct PortableExternalIdentity {
@@ -212,50 +192,14 @@ impl PostgresIdentityStore {
             }
         }
 
-        // A numeric QQ id is also the subject key used by the compatibility
-        // memory table. Purge every private-shaped row, plus exact direct-chat
-        // contexts owned by this canonical person, in the same transaction as
-        // the unlink. This prevents a later identity reuse from recalling
-        // plaintext that belongs to the previous person.
-        let numeric_user_id = qq_numeric_user_id(external);
-        let mut purged_legacy_ids = if mapped_person.is_some() {
-            if let Some(user_id) = numeric_user_id {
-                Self::purge_qq_private_legacy_rows(&mut transaction, user_id).await?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        if mapped_person.is_some()
-            && let Some(user_id) = numeric_user_id
-        {
-            let mut direct_ids = query_scalar::<Postgres, Uuid>(
-                "SELECT DISTINCT external.conversation_id
-                 FROM yunxi_external_conversations AS external
-                 JOIN yunxi_conversations AS conversation
-                   ON conversation.id = external.conversation_id
-                 WHERE external.platform = 'qq'
-                   AND conversation.kind = 'direct'
-                   AND external.external_id ~ '^direct:[1-9][0-9]*:[1-9][0-9]*$'
-                   AND split_part(external.external_id, ':', 3) = $1
-                 ORDER BY external.conversation_id LIMIT $2",
-            )
-            .bind(user_id.to_string())
-            .bind(i64::try_from(MAX_PERSON_DIRECT_CONVERSATIONS + 1).unwrap_or(i64::MAX))
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(IdentityStoreError::storage)?;
-            direct_ids.sort_unstable();
-            direct_ids.dedup();
-            if direct_ids.len() > MAX_PERSON_DIRECT_CONVERSATIONS {
-                return Err(IdentityStoreError::storage(std::io::Error::other(
-                    "identity has too many direct conversations to purge safely on unlink",
-                )));
-            }
-            purged_legacy_ids
-                .extend(Self::purge_direct_legacy_rows(&mut transaction, &direct_ids).await?);
-        }
+        // 解绑 QQ 号时曾在这里清掉 legacy `kovi_bot_memories` 里属于这个人的行，
+        // 为的是"号被回收后别人拿不到上一个人的原文"。**那批表已经在 §4-F 里
+        // `DROP` 了**，所以这段清理连同 `purge_qq_private_legacy_rows` /
+        // `purge_direct_legacy_rows` 一起删除——再留着它们只会在解绑时报 42P01。
+        //
+        // 注意：Core 侧的数据面不受影响。解绑走的是 Core 的域删除
+        // （`delete_person_domain_data`，带跨进程记忆锁），而"号被回收"这个场景在
+        // Core 里由 `yunxi_external_identities` 的删除 + owner 锁保证。
         let unlinked = query(
             "DELETE FROM yunxi_external_identities
              WHERE platform = $1 AND external_id = $2",
@@ -272,86 +216,7 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?;
 
-        // 这里曾经还要把删掉的行从 `MemoryManager` 的进程内缓存里摘掉。那个缓存随
-        // legacy 库一起退役，SQL 现在就是唯一真相。
-        let _ = purged_legacy_ids;
         Ok(unlinked)
-    }
-
-    /// 清一个 QQ 号在**旧表**里的私聊行。
-    ///
-    /// 保留到 §4-F：这是那批历史行**唯一**的按人删除通道。旧表归档并 `DROP` 时，
-    /// 这个函数（与下面的 `purge_direct_legacy_rows`、以及 `unlink_qq_identity` 里
-    /// 调用它们的收尾）一并删除。提前删掉等于让"删了我的数据"在那段窗口里放过
-    /// 旧表里的个人历史。
-    async fn purge_qq_private_legacy_rows(
-        transaction: &mut Transaction<'_, Postgres>,
-        user_id: i64,
-    ) -> Result<Vec<String>, IdentityStoreError> {
-        let rows = query(
-            r#"
-            DELETE FROM kovi_bot_memories
-            WHERE subject_id = $1
-              AND (
-                    scope_type = 'private'
-                    OR context = 'private'
-                    OR context LIKE 'private\_%' ESCAPE '\'
-                    OR context LIKE 'proactive\_private\_%' ESCAPE '\'
-                    OR context = 'proactive_main_admin_decision'
-                  )
-            RETURNING id
-            "#,
-        )
-        .bind(user_id)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(IdentityStoreError::storage)?;
-        rows.into_iter()
-            .map(|row| {
-                row.try_get::<String, _>("id")
-                    .map_err(IdentityStoreError::storage)
-            })
-            .collect()
-    }
-
-    /// 清旧表里按直连会话上下文存的兼容行（`subject_id IS NULL` 那一批）。
-    ///
-    /// 与 [`Self::purge_qq_private_legacy_rows`] 同一去留：随 §4-F 的 `DROP` 一起删。
-    async fn purge_direct_legacy_rows(
-        transaction: &mut Transaction<'_, Postgres>,
-        conversation_ids: &[Uuid],
-    ) -> Result<Vec<String>, IdentityStoreError> {
-        if conversation_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prefixes = conversation_ids
-            .iter()
-            .map(|id| format!("{DIRECT_MEMORY_CONTEXT_PREFIX}{id}"))
-            .collect::<Vec<_>>();
-        let rows = query(
-            r#"
-            DELETE FROM kovi_bot_memories
-            WHERE subject_id IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM UNNEST($1::TEXT[]) AS prefix(value)
-                  WHERE context = prefix.value
-                     OR context = prefix.value || $2
-              )
-            RETURNING id
-            "#,
-        )
-        .bind(&prefixes)
-        .bind(FACT_MEMORY_CONTEXT_SUFFIX)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(IdentityStoreError::storage)?;
-        rows.into_iter()
-            .map(|row| {
-                row.try_get::<String, _>("id")
-                    .map_err(IdentityStoreError::storage)
-            })
-            .collect()
     }
 
     pub(crate) async fn export_person(

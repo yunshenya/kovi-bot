@@ -1,12 +1,13 @@
 # legacy 记忆库退役台账（2026-09-16 开，同日两轮完成）
 
-> **代码侧已全部完成（§4 的 A–E）。** 生产代码不再引用任何 `kovi_bot_*` 记忆表，
-> `MemoryManager` 与 `memory/` 整目录已删除。
+> **已全部完成（§4 的 A–F）。** 生产上那八张 `kovi_bot_*` 记忆表已于
+> 2026-09-16 **归档并 `DROP`**，`MemoryManager` 与 `memory/` 整目录已删除，
+> 生产代码不再引用任何 legacy 记忆表。
 >
-> **只剩 §4-F：在生产库上归档与 `DROP`。** 那一步不可逆、必须在生产手动执行，
-> 步骤、关卡与回滚写在 **[`docs/legacy-memory-retirement-runbook.md`](legacy-memory-retirement-runbook.md)**。
+> 执行记录见 **[`docs/legacy-memory-retirement-runbook.md`](legacy-memory-retirement-runbook.md)**
+> 的"执行结果"一节：部署版本、备份路径与 sha256、留档路径与 hash、每步实测数字。
 > 在本文件里，§2 的消费者清单是**历史记录**（记录退役前谁读写了什么），
-> 不再是待办清单——现状看 §2.7 与 §2.8。
+> 不再是待办清单——现状看 §2.7 / §2.8 / §2.9。
 
 > 这是一份**给新会话的交接文档**：它假设读者没有上一轮的对话记忆，所以把事实、证据、
 > 清单和口径都写全了。看完这份就能直接开工，不必重新调查。
@@ -229,6 +230,42 @@
 移植到 `yunxi::identity_store::tests::postgres_person_erasure_spares_another_persons_direct_conversation`
 并更新了 `.github/workflows/ci.yml`——门禁仍是 41 条、缺失 0（用仓库自带脚本核对）。
 
+### 2.9 `DROP` 的执行账与一处**明确接受的丢失**
+
+2026-09-16 在生产执行（用户逐次授权）。被 `DROP` 的八张表与当时的行数：
+
+| 表 | 行数 |
+|---|---|
+| `kovi_bot_memories` | 3788 |
+| `kovi_bot_memory`（旧 JSONB 快照） | 1 |
+| `kovi_bot_memory_embeddings` | 3788 |
+| `kovi_bot_user_profiles` | 139 |
+| `kovi_bot_group_profiles` | 5 |
+| `kovi_bot_conversation_summaries` | 5 |
+| `kovi_bot_personality` | 1 |
+| `kovi_bot_proactive_state` | 8 |
+
+**已知且用户明确接受的一处内容丢失。** `DROP` 之前做过"有没有东西只活在归档表里"
+的核对，结论是**有**：
+
+- `group_observation`（旧代码**逐条**记群消息）与新代码的群写入（有门控，未被回应/
+  未进投递回合的消息不落 Core）不是同一批内容。同一群同时段对照：
+  Core 记 23 条、旧表 19 条，**但内容不同**——旧表里有 Core 全库都不存在的消息
+  （例：`[17:45:17] 念期: 更好奇-70的好感怎么做到的了`）。
+- 另有约 1434 条 `group_observation` 的群号在 Core 里没有 conversation 映射。
+- 通话记录（35/35）、档案、群档案、摘要、人格、主动状态**全部能对上**；
+  "无归属"那批（记忆 55 / 档案 8）另有留档。
+
+用户在接受"这批丢失"后授权执行 `DROP`。留档与备份仍在生产：
+
+- 全库备份：`/home/ubuntu/kovi-backups/kovi-before-retirement-20260916.dump`
+  （含八张表的 `TABLE DATA`，`pg_restore --list` 通过）；
+- 无归属留档：`/var/lib/kovi/retired-20260916/`（55 + 8 行，0700/0600）；
+- 丢弃前的行数清单：同目录 `dropped_tables_20260916.txt`。
+
+**如果要找回那批 group_observation**，唯一的途径是从上面那份 `pg_dump` 里恢复——
+它记录了 `DROP` 之前的完整状态。除非真的需要，不要把它删掉。
+
 ## 3. 开工前必须先定的三个口径（问用户，别自己拍）——**已全部拍板**
 
 | # | 口径 | 状态 |
@@ -260,7 +297,7 @@
 | C | 隐私删除只留 Core 一半（2.3），并核对 `docs/privacy.md` 的数据面表述 | **已完成**（commit `58bdf23` / `435ff1c`） |
 | D | 停掉 `lib.rs` 的三条自维护任务与启动初始化（2.4） | **已完成**（commit `58bdf23`） |
 | E | 删 `MemoryManager` 本体与 `memory/` 整个目录，并按编译器清理死代码 | **已完成**（commit `8f11f74`） |
-| F | `pg_dump` 备份 → `ALTER TABLE … RENAME TO *_archived_YYYYMMDD` → 观察几天 → `DROP` | **待做，不可逆**；见 [runbook](legacy-memory-retirement-runbook.md) |
+| F | `pg_dump` 备份 → `ALTER TABLE … RENAME TO *_archived_YYYYMMDD` → 观察 → `DROP` | **已完成**（2026-09-16，用户明确授权；见 runbook 执行结果） |
 
 **下一步只有一件事**：跑 [runbook](legacy-memory-retirement-runbook.md)。
 
