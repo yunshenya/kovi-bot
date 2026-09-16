@@ -230,13 +230,6 @@ impl FakeEnvironment {
 }
 
 impl ActionPort for FakeEnvironment {
-    fn release_unexecuted<'a>(
-        &'a self,
-        _action: &'a yunxi_core::ProposedAction,
-    ) -> yunxi_core::ActionPortReleaseFuture<'a> {
-        yunxi_core::no_host_reservations()
-    }
-
     fn execute_expression<'a>(
         &'a self,
         action: &'a yunxi_core::SpeakAction,
@@ -951,13 +944,6 @@ where
         action: &'a yunxi_core::ActAction,
     ) -> yunxi_core::ActPortFuture<'a> {
         self.environment.execute_act(action)
-    }
-
-    fn release_unexecuted<'a>(
-        &'a self,
-        action: &'a ProposedAction,
-    ) -> yunxi_core::ActionPortReleaseFuture<'a> {
-        self.environment.release_unexecuted(action)
     }
 }
 

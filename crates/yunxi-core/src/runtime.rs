@@ -1705,20 +1705,13 @@ impl CognitiveRuntime {
             .with_capabilities(capabilities);
         validate_due_open_loop_context(&input)?;
         let plan = planner.plan(&input).await?;
-        if let Err(error) = self.validate_tool_action_budget(&planner_event, &plan) {
-            release_unexecuted_tool_intents(&planner_event, &plan, port).await;
-            return Err(error);
-        }
-        if let Err(error) = validate_intent_targets(&planner_event, &plan) {
-            release_unexecuted_tool_intents(&planner_event, &plan, port).await;
-            return Err(error);
-        }
+        self.validate_tool_action_budget(&planner_event, &plan)?;
+        validate_intent_targets(&planner_event, &plan)?;
         // Registered before anything dispatches: a result that arrives before
         // its expectation would be missed, and a prediction registered after
         // the fact predicts nothing.
         self.register_plan_expectations(&planner_event, &plan);
         if guard.is_some_and(|guard| !guard()) {
-            release_unexecuted_tool_intents(&planner_event, &plan, port).await;
             return Ok(PlannedProcessingOutcome::Planned {
                 observation,
                 plan: DecisionPlan::silent(),
@@ -1734,7 +1727,6 @@ impl CognitiveRuntime {
         {
             Ok(applied) => applied,
             Err(error) => {
-                release_unexecuted_tool_intents(&planner_event, &plan, port).await;
                 return Err(error);
             }
         };
@@ -1755,8 +1747,6 @@ impl CognitiveRuntime {
         let action_dispatch_started = std::time::Instant::now();
         for (intent_index, intent) in plan.intents.iter().enumerate() {
             if guard.is_some_and(|guard| !guard()) {
-                release_unexecuted_tool_intents_from(&planner_event, &plan, intent_index, port)
-                    .await;
                 // **已经执行过的那几条不能丢。** 回合中途被顶替（例如自主续聊的
                 // 租约失效）时，前几条动作可能已经真的发出去了；此前这里返回一个
                 // 全空的 plan + actions，宿主于是把一条已经在网上的消息记成"她没
@@ -1781,8 +1771,6 @@ impl CognitiveRuntime {
             let mut proposed = match intent.propose_action() {
                 Ok(proposed) => proposed,
                 Err(error) => {
-                    release_unexecuted_tool_intents_from(&planner_event, &plan, intent_index, port)
-                        .await;
                     return Err(PlannerError::InvalidOutput(
                         PlannerOutputValidationError::InvalidIntent(error),
                     ));
@@ -1796,8 +1784,6 @@ impl CognitiveRuntime {
             if let Err(error) =
                 apply_planned_action_idempotency(&mut proposed, &planner_event, intent_index)
             {
-                release_unexecuted_tool_intents_from(&planner_event, &plan, intent_index, port)
-                    .await;
                 return Err(PlannerError::InvalidOutput(
                     PlannerOutputValidationError::InvalidIntent(
                         crate::IntentValidationError::Action(error),
@@ -1807,8 +1793,6 @@ impl CognitiveRuntime {
             if matches!(&proposed, crate::ProposedAction::Act(_))
                 && let Err(error) = self.reserve_tool_actions(&planner_event, 1)
             {
-                release_unexecuted_tool_intents_from(&planner_event, &plan, intent_index, port)
-                    .await;
                 return Err(error);
             }
             // The ceiling is Core's own judgement and is per task, not per
@@ -1830,7 +1814,6 @@ impl CognitiveRuntime {
                         "tool `{tool_name}` reaches {effect:?}, beyond this task's ceiling"
                     ),
                 });
-                port.release_unexecuted(&proposed).await;
                 if let Some(attempt) = crate::working_memory::attempt_from_intent(intent, &result) {
                     self.working_memory
                         .entry(planner_event.trace().root_event_id())
@@ -1866,7 +1849,6 @@ impl CognitiveRuntime {
                 // only disarms still-Prepared host state. A duplicate may
                 // refer to another dispatch that already crossed this
                 // boundary, so its capability must be left alone.
-                port.release_unexecuted(&proposed).await;
             }
             let replay_terminal = match &result {
                 ActionResult::Rejected(crate::ActionRejection::Duplicate {
@@ -3006,40 +2988,6 @@ fn tool_intent_count(plan: &DecisionPlan) -> usize {
         .count()
 }
 
-/// Release host reservations for intents that were materialized by a planner
-/// but never entered the arbiter/port execution boundary. Most ports only use
-/// this hook for tools, while message-capable hosts also use it to disarm a
-/// prepared multi-message envelope when validation or a guard aborts a turn.
-/// This is best-effort: a malformed custom backend is simply ignored here.
-async fn release_unexecuted_tool_intents(
-    event: &WorldEvent,
-    plan: &DecisionPlan,
-    port: &dyn ActionPort,
-) {
-    release_unexecuted_tool_intents_from(event, plan, 0, port).await;
-}
-
-async fn release_unexecuted_tool_intents_from(
-    event: &WorldEvent,
-    plan: &DecisionPlan,
-    start_index: usize,
-    port: &dyn ActionPort,
-) {
-    for (intent_index, intent) in plan.intents.iter().enumerate().skip(start_index) {
-        let Ok(mut action) = intent.propose_action() else {
-            continue;
-        };
-        if action.actor().is_none()
-            && let Some(actor) = trusted_action_actor(event)
-        {
-            action = action.with_actor(actor);
-        }
-        if apply_planned_action_idempotency(&mut action, event, intent_index).is_ok() {
-            port.release_unexecuted(&action).await;
-        }
-    }
-}
-
 fn validate_intent_targets(event: &WorldEvent, plan: &DecisionPlan) -> Result<(), PlannerError> {
     for intent in &plan.intents {
         let allowed = match (event.scope(), intent) {
@@ -3876,13 +3824,6 @@ mod tests {
     struct ImmediateActionPort;
 
     impl ActionPort for ImmediateActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4049,13 +3990,6 @@ mod tests {
     struct DeliveringPort;
 
     impl ActionPort for DeliveringPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -4141,13 +4075,6 @@ mod tests {
     struct DeclaredExpectationPort;
 
     impl ActionPort for DeclaredExpectationPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4505,13 +4432,6 @@ mod tests {
     struct FailingToolPort;
 
     impl ActionPort for FailingToolPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -4572,13 +4492,6 @@ mod tests {
     struct QuietPort;
 
     impl ActionPort for QuietPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -4890,13 +4803,6 @@ mod tests {
     struct AlwaysFailingPort;
 
     impl ActionPort for AlwaysFailingPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5015,13 +4921,6 @@ mod tests {
     struct AlwaysCompletingPort;
 
     impl ActionPort for AlwaysCompletingPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5260,13 +5159,6 @@ mod tests {
     struct ToolAndReplyPort;
 
     impl ActionPort for ToolAndReplyPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5292,13 +5184,6 @@ mod tests {
     }
 
     impl ActionPort for ToolAndMessagePort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, tool: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async move {
                 {
@@ -5340,9 +5225,8 @@ mod tests {
         validate_intent_targets,
     };
     use crate::arbiter::{
-        ActOutcome, ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort,
-        ActionPortReleaseFuture, ActionReceipt, ActionRejection, ActionResult,
-        EnvironmentCapabilities, ExpressionOutcome, PortAnswer,
+        ActOutcome, ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort, ActionReceipt,
+        ActionRejection, ActionResult, EnvironmentCapabilities, ExpressionOutcome, PortAnswer,
     };
     use crate::event::{
         EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
@@ -5884,13 +5768,6 @@ mod tests {
     struct FakeActionPort;
 
     impl ActionPort for FakeActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -5910,13 +5787,6 @@ mod tests {
     }
 
     impl ActionPort for CountingPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -5930,7 +5800,6 @@ mod tests {
 
     struct ReleaseRecordingPort {
         calls: Arc<AtomicUsize>,
-        released_keys: Arc<Mutex<Vec<String>>>,
     }
 
     impl ActionPort for ReleaseRecordingPort {
@@ -5943,25 +5812,9 @@ mod tests {
                 }))
             })
         }
-
-        fn release_unexecuted<'a>(
-            &'a self,
-            action: &'a crate::ProposedAction,
-        ) -> ActionPortReleaseFuture<'a> {
-            Box::pin(async move {
-                if let Some(key) = action.idempotency_key() {
-                    self.released_keys
-                        .lock()
-                        .expect("released key recorder lock")
-                        .push(key.to_owned());
-                }
-            })
-        }
     }
 
-    struct FailingReleaseRecordingPort {
-        released_keys: Arc<Mutex<Vec<String>>>,
-    }
+    struct FailingReleaseRecordingPort;
 
     impl ActionPort for FailingReleaseRecordingPort {
         fn execute_expression<'a>(
@@ -5974,25 +5827,9 @@ mod tests {
         fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             Box::pin(async { Err(crate::ActionPortError::new("route_unavailable", true)) })
         }
-
-        fn release_unexecuted<'a>(
-            &'a self,
-            action: &'a crate::ProposedAction,
-        ) -> ActionPortReleaseFuture<'a> {
-            Box::pin(async move {
-                if let Some(key) = action.idempotency_key() {
-                    self.released_keys
-                        .lock()
-                        .expect("failed action release recorder lock")
-                        .push(key.to_owned());
-                }
-            })
-        }
     }
 
-    struct DeferredReleaseRecordingPort {
-        released_keys: Arc<Mutex<Vec<String>>>,
-    }
+    struct DeferredReleaseRecordingPort;
 
     impl ActionPort for DeferredReleaseRecordingPort {
         fn execute_expression<'a>(
@@ -6013,20 +5850,6 @@ mod tests {
                 })
             })
         }
-
-        fn release_unexecuted<'a>(
-            &'a self,
-            action: &'a crate::ProposedAction,
-        ) -> ActionPortReleaseFuture<'a> {
-            Box::pin(async move {
-                if let Some(key) = action.idempotency_key() {
-                    self.released_keys
-                        .lock()
-                        .expect("deferred action release recorder lock")
-                        .push(key.to_owned());
-                }
-            })
-        }
     }
 
     struct ToolThenDeliveryPort {
@@ -6034,13 +5857,6 @@ mod tests {
     }
 
     impl ActionPort for ToolThenDeliveryPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -6071,13 +5887,6 @@ mod tests {
     }
 
     impl ActionPort for MixedToolPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             speak: &'a crate::SpeakAction,
@@ -6115,13 +5924,6 @@ mod tests {
     }
 
     impl ActionPort for AllFailedToolPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _speak: &'a crate::SpeakAction,
@@ -6147,13 +5949,6 @@ mod tests {
     }
 
     impl ActionPort for ActorRecordingPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6186,13 +5981,6 @@ mod tests {
     struct FailingActionPort;
 
     impl ActionPort for FailingActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6210,13 +5998,6 @@ mod tests {
     }
 
     impl ActionPort for TerminalFailingActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6236,13 +6017,6 @@ mod tests {
     }
 
     impl ActionPort for ToolFailedActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
@@ -6260,13 +6034,6 @@ mod tests {
     }
 
     impl ActionPort for IndeterminateActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6289,13 +6056,6 @@ mod tests {
     }
 
     impl ActionPort for DeliverThenIndeterminatePort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,
@@ -6326,13 +6086,6 @@ mod tests {
     }
 
     impl ActionPort for CountingDeliveredActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6372,13 +6125,6 @@ mod tests {
     }
 
     impl ActionPort for FailOnceActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6406,13 +6152,6 @@ mod tests {
     }
 
     impl ActionPort for FailSecondActionOncePort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -6440,13 +6179,6 @@ mod tests {
     }
 
     impl ActionPort for MappedActionPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -7662,12 +7394,16 @@ mod tests {
         );
     }
 
+    /// 预检拒绝时**一次都不该碰端口**。
+    ///
+    /// 这条曾经还断言"Core 会通知端口释放它投机领走的票"。那套通知已经不在了（台账 §17）：
+    /// 票由宿主自己领、自己带租期、过期自愈，Core 不再负责逐条路径通知——所以这里只钉
+    /// 真正属于 Core 的那一半：状态更新失败时端口从未被调用。
     #[tokio::test]
-    async fn rejected_preflight_releases_materialized_tool_capabilities() {
+    async fn rejected_preflight_never_dispatches_the_tool() {
         let conversation_id = ConversationId::new();
         let sender = PersonId::new();
         let event = direct_message(conversation_id, sender);
-        let expected_key = crate::planned_action_idempotency_key(&event, 0);
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
             CoreServices::with_model(ToolWithInvalidStateModel {
@@ -7680,10 +7416,8 @@ mod tests {
             ActionArbiterConfig::default().with_capabilities(all_capabilities()),
         );
         let calls = Arc::new(AtomicUsize::new(0));
-        let released_keys = Arc::new(Mutex::new(Vec::new()));
         let port = ReleaseRecordingPort {
             calls: Arc::clone(&calls),
-            released_keys: Arc::clone(&released_keys),
         };
 
         let result = runtime
@@ -7698,22 +7432,15 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            released_keys
-                .lock()
-                .expect("released key recorder lock")
-                .as_slice(),
-            &[expected_key]
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "预检失败不该调度端口");
     }
 
+    /// 端口失败仍然是**结构化结果**，而不是把整轮炸掉。
     #[tokio::test]
-    async fn failed_port_action_releases_materialized_host_capability() {
+    async fn a_failed_port_action_stays_a_structured_result() {
         let conversation_id = ConversationId::new();
         let sender = PersonId::new();
         let event = direct_message(conversation_id, sender);
-        let expected_key = crate::planned_action_idempotency_key(&event, 0);
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
             CoreServices::with_model(DueActionWithoutResolutionModel { conversation_id }),
@@ -7722,13 +7449,9 @@ mod tests {
         let arbiter = ActionArbiter::new(
             ActionArbiterConfig::default().with_capabilities(all_capabilities()),
         );
-        let released_keys = Arc::new(Mutex::new(Vec::new()));
-        let port = FailingReleaseRecordingPort {
-            released_keys: Arc::clone(&released_keys),
-        };
 
         let outcome = runtime
-            .process_event_with_planner_and_actions(event, &arbiter, &port)
+            .process_event_with_planner_and_actions(event, &arbiter, &FailingReleaseRecordingPort)
             .await
             .expect("port failure should remain a structured action result");
 
@@ -7737,21 +7460,14 @@ mod tests {
             PlannedProcessingOutcome::Planned { actions, .. }
                 if matches!(actions.as_slice(), [ActionResult::Failed { .. }])
         ));
-        assert_eq!(
-            released_keys
-                .lock()
-                .expect("failed action release recorder lock")
-                .as_slice(),
-            &[expected_key]
-        );
     }
 
+    /// 端口说"这次先不发"也是结构化结果：它既不冒充成功，也不冒充失败。
     #[tokio::test]
-    async fn deferred_port_action_releases_materialized_host_capability() {
+    async fn a_deferred_port_answer_stays_a_structured_result() {
         let conversation_id = ConversationId::new();
         let sender = PersonId::new();
         let event = direct_message(conversation_id, sender);
-        let expected_key = crate::planned_action_idempotency_key(&event, 0);
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
             CoreServices::with_model(DueActionWithoutResolutionModel { conversation_id }),
@@ -7760,13 +7476,9 @@ mod tests {
         let arbiter = ActionArbiter::new(
             ActionArbiterConfig::default().with_capabilities(all_capabilities()),
         );
-        let released_keys = Arc::new(Mutex::new(Vec::new()));
-        let port = DeferredReleaseRecordingPort {
-            released_keys: Arc::clone(&released_keys),
-        };
 
         let outcome = runtime
-            .process_event_with_planner_and_actions(event, &arbiter, &port)
+            .process_event_with_planner_and_actions(event, &arbiter, &DeferredReleaseRecordingPort)
             .await
             .expect("deferred outcome should remain a structured action result");
 
@@ -7781,13 +7493,6 @@ mod tests {
                     }]
                 )
         ));
-        assert_eq!(
-            released_keys
-                .lock()
-                .expect("deferred action release recorder lock")
-                .as_slice(),
-            &[expected_key]
-        );
     }
 
     #[test]

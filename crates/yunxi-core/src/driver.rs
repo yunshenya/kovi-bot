@@ -764,13 +764,6 @@ mod tests {
     struct ImmediatePort;
 
     impl ActionPort for ImmediatePort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,
@@ -1204,13 +1197,6 @@ mod tests {
     struct FailingToolPort;
 
     impl ActionPort for FailingToolPort {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             _action: &'a crate::SpeakAction,

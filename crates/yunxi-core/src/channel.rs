@@ -126,13 +126,6 @@ mod tests {
     struct FakeAdapter;
 
     impl ActionPort for FakeAdapter {
-        fn release_unexecuted<'a>(
-            &'a self,
-            _action: &'a crate::ProposedAction,
-        ) -> crate::ActionPortReleaseFuture<'a> {
-            crate::arbiter::no_host_reservations()
-        }
-
         fn execute_expression<'a>(
             &'a self,
             action: &'a crate::SpeakAction,

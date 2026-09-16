@@ -32,11 +32,11 @@ use std::sync::Arc;
 use thiserror::Error;
 use yunxi_core::{
     ActAction, ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
-    ActionPortReleaseFuture, ActionScope, ChannelAdapter, ConversationId, ConversationKind,
-    ConversationMemberStore, DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture,
-    DeliveryRoute, EnvironmentCapabilities, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
+    ActionScope, ChannelAdapter, ConversationId, ConversationKind, ConversationMemberStore,
+    DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
+    EnvironmentCapabilities, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
     MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
-    MessageId, PlatformId, PortAnswer, ProposedAction, SpeakAction, SpeakTarget,
+    MessageId, PlatformId, PortAnswer, SpeakAction, SpeakTarget,
 };
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
@@ -1557,21 +1557,6 @@ impl ActionPort for QqActionAdapter {
         action: &'a yunxi_core::ActAction,
     ) -> yunxi_core::ActPortFuture<'a> {
         Box::pin(async move { self.execute_tool(action).await })
-    }
-
-    fn release_unexecuted<'a>(&'a self, action: &'a ProposedAction) -> ActionPortReleaseFuture<'a> {
-        Box::pin(async move {
-            match action {
-                ProposedAction::Act(tool) => {
-                    self.tool_turns.revoke(tool.idempotency_key()).await;
-                    crate::yunxi::discard_mind_outgoing_fence(tool.idempotency_key());
-                }
-                ProposedAction::Speak(speak) => {
-                    release_prepared_action(&speak.content, speak.idempotency_key()).await;
-                }
-                _ => {}
-            }
-        })
     }
 }
 
