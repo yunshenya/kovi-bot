@@ -3937,6 +3937,16 @@ runtime，出站动作走 `adapter`。两份参考实现：QQ 宿主
 `plugins/model/src/yunxi/delivery.rs`（`QqActionAdapter`）、假宿主
 `apps/yunxi-cli/src/lib.rs`（`FakeEnvironment` + `CliHost`）。
 
+## 140.3.1 别忘了把人物档案渲染出来
+
+Core 会把**当前发言人**的常驻档案放在 `PlannerInput.person_profile`（`MemoryScope::Person` +
+`MemoryKind::Profile`，见 `MemoryQuery::profile`）：那是"他自己提出的、必须一直遵守"的稳定
+事实（怎么称呼他、别提什么），**每轮无条件在场**，不参与相似度检索——因为稳定事实与当前这句话
+没有理由相似，放进检索就只在"它还新"的时候侥幸在场（台账 §18）。
+
+新宿主必须把它渲染成独立一段（参考实现：`core_model.rs` 的档案块 + `person_profile_lines`），
+否则 Core 取到了、模型也看不到，等于没做。作用域按**发言人**取：群聊里只带提问者自己的档案。
+
 ## 140.4 知觉：**不要动 Core**
 
 平台上的每一种"事情发生了"（成员加入、被戳、构建失败、通话结束……）都走声明通道：
