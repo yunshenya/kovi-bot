@@ -620,10 +620,7 @@ fn relation_tool_offer(
 /// 只认群聊：私聊本来就是一对一，没有"要不要接这个人"的判断问题。被引用她那一支由
 /// 宿主的 `addressed_to_agent` 给出（`InboundMessage::from_group` 已按结构化 at /
 /// 正文叫名字 / 引用她判过），这里不重复实现一份判据。
-fn addressed_group_turn(
-    kind: &WorldEventKind,
-    conversation: QqConversation,
-) -> bool {
+fn addressed_group_turn(kind: &WorldEventKind, conversation: QqConversation) -> bool {
     matches!(conversation, QqConversation::Group { .. })
         && matches!(
             kind,
@@ -8458,28 +8455,27 @@ mod tests {
         native_calls_to_core_intents, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
-        default_autonomous_directive, defer_unroutable_due, deterministic_route_fallback,
-        drop_internal_decision_sentences, due_reply_target, eligible_mind_candidates,
-        explicit_message_batch_needs_repair, explicit_message_count_for_event,
-        explicit_message_count_for_input, explicit_message_count_instruction,
-        first_person_turn_avoidance, group_reply_gap_secs_for, group_reply_gap_secs_for_sender,
-        insert_persona_context, interaction_state_updates_with_cues,
-        intrinsic_autonomous_intent_prompt, intrinsic_fallback_is_eligible,
-        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
-        is_plain_text_batch_data_context, just_completed_sticker_list,
+        RelationToolOffer, addressed_group_turn, default_autonomous_directive,
+        defer_unroutable_due, deterministic_route_fallback, drop_internal_decision_sentences,
+        due_reply_target, eligible_mind_candidates, explicit_message_batch_needs_repair,
+        explicit_message_count_for_event, explicit_message_count_for_input,
+        explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
+        group_reply_gap_secs_for_sender, insert_persona_context,
+        interaction_state_updates_with_cues, intrinsic_autonomous_intent_prompt,
+        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
+        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
-        RelationToolOffer, addressed_group_turn, mind_context_messages,
-        mind_outgoing_fence_required, offers_sticker_tool_alone, relation_tool_offer,
+        mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
         parse_intrinsic_autonomous_directive, parse_plain_core_response, parse_qq_conversation,
         plain_text_batch_message_prompt, plain_text_batch_repair_context, pre_model_plan,
         prepared_outgoing_semantic_context, purge_group_routes_from_cache,
         recent_conversation_messages, recent_direct_conversation_messages,
         recent_group_conversation_messages, refine_core_incoming, register_core_tool_intents,
-        repair_context_messages, reply_asks_something, reply_expected_for_incoming,
-        reply_looks_complete, reply_recovery_required, reply_text_has_semantic_content,
-        reply_text_is_too_thin, requested_message_count, route_from_lookup,
-        route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
+        relation_tool_offer, repair_context_messages, reply_asks_something,
+        reply_expected_for_incoming, reply_looks_complete, reply_recovery_required,
+        reply_text_has_semantic_content, reply_text_is_too_thin, requested_message_count,
+        route_from_lookup, route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
         sanitize_core_plan_bubbles, sanitize_intrinsic_output, sanitize_plain_text_batch_message,
         select_host_model_route_from_capability, shadow_projection_for_completed_plan,
         should_archive_raw_reply, silence_gate_plan, silence_verdict, silent_wait_plan,
@@ -10637,7 +10633,11 @@ mod tests {
         .map(|offer| offer.reason())
         .collect();
         let unique: std::collections::HashSet<&&str> = reasons.iter().collect();
-        assert_eq!(unique.len(), reasons.len(), "四档 reason 不得重复：{reasons:?}");
+        assert_eq!(
+            unique.len(),
+            reasons.len(),
+            "四档 reason 不得重复：{reasons:?}"
+        );
         assert!(RelationToolOffer::Offered.offered());
         for offer in [
             RelationToolOffer::RouteWithoutTools,

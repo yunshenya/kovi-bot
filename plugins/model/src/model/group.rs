@@ -409,8 +409,8 @@ pub(crate) async fn group_message_event_after_ingress(
     let sender_is_admin = is_bot_admin(&bot, event.user_id);
     // "这条消息在点名她"的原始判据（结构化 at / 正文叫名字），与 Core 侧
     // `should_suppress_core_group_message` 同一口径。引用她需要异步解析，不在这里判。
-    let directly_addressed = message_at_self(&event.message, event.self_id)
-        || text_mentions_bot(message);
+    let directly_addressed =
+        message_at_self(&event.message, event.self_id) || text_mentions_bot(message);
     let restricted_command = is_restricted_command(message);
     if restricted_command {
         println!(

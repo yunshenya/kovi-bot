@@ -4733,10 +4733,7 @@ async fn lookup_relation(
     ];
     let mut rendered = String::from("关系五维（数值是 -1..1 或 0..1，括号里是它的意思）：\n");
     for (label, value, describe) in dims {
-        rendered.push_str(&format!(
-            "- {label}：{value:.2}（{}）\n",
-            describe(value)
-        ));
+        rendered.push_str(&format!("- {label}：{value:.2}（{}）\n", describe(value)));
     }
     rendered.push_str(&format!("一句话：{}", relation_reading(relation)));
     Ok(json!({
@@ -4759,7 +4756,10 @@ async fn lookup_relation(
 /// 这里只描述现状（这正是拆掉那道机械门要的东西）。
 fn relation_reading(relation: yunxi_core::RelationState) -> String {
     let mut parts = Vec::new();
-    parts.push(format!("好感{}", affinity_word(f64::from(relation.affinity))));
+    parts.push(format!(
+        "好感{}",
+        affinity_word(f64::from(relation.affinity))
+    ));
     parts.push(format!("信任{}", trust_word(f64::from(relation.trust))));
     parts.push(format!(
         "熟悉度{}",
@@ -5359,10 +5359,22 @@ mod tests {
                 super::affinity_word as fn(f64) -> &'static str,
                 [-1.0, -0.3, 0.0, 0.3, 1.0],
             ),
-            (super::trust_word as fn(f64) -> &'static str, [-1.0, -0.3, 0.0, 0.5, 1.0]),
-            (super::familiarity_word as fn(f64) -> &'static str, [0.0, 0.2, 0.5, 1.0, 1.0]),
-            (super::comfort_word as fn(f64) -> &'static str, [-0.5, 0.0, 0.4, 1.0, 1.0]),
-            (super::tension_word as fn(f64) -> &'static str, [0.0, 0.4, 0.9, 1.0, 1.0]),
+            (
+                super::trust_word as fn(f64) -> &'static str,
+                [-1.0, -0.3, 0.0, 0.5, 1.0],
+            ),
+            (
+                super::familiarity_word as fn(f64) -> &'static str,
+                [0.0, 0.2, 0.5, 1.0, 1.0],
+            ),
+            (
+                super::comfort_word as fn(f64) -> &'static str,
+                [-0.5, 0.0, 0.4, 1.0, 1.0],
+            ),
+            (
+                super::tension_word as fn(f64) -> &'static str,
+                [0.0, 0.4, 0.9, 1.0, 1.0],
+            ),
         ] {
             for value in ladder {
                 assert!(!f(value).is_empty(), "分档文案不能为空（值 {value}）");
@@ -5410,7 +5422,8 @@ mod tests {
     /// 声明出去就等于告诉 Core"宿主能打电话"（能力快照与效果声明都从注册表来），
     /// 所以开关必须真的被读，而不是恒真。
     #[test]
-    fn the_call_tool_availability_follows_the_call_channel_switch() {        let config = crate::config::get();
+    fn the_call_tool_availability_follows_the_call_channel_switch() {
+        let config = crate::config::get();
         let call = config.qq_call();
         assert_eq!(
             call_channel_configured(),

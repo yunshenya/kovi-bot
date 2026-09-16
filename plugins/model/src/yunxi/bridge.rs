@@ -377,7 +377,6 @@ impl FamiliarityCache {
                 || f64::from(warmth.affinity) >= affinity_threshold
         })
     }
-
 }
 
 /// 携带熟悉度缓存与其数据源的手柄，供 ingress worker 刷新使用。
@@ -4519,7 +4518,6 @@ async fn resolve_recent_agent_reply(
         }
     }
 }
-
 
 /// 这一条归 Core 的可见回合吗。点名结论直接来自 `addressed_to_agent`（"点名就是
 /// 点名"，这里不再有任何按关系抽签）：被点名的消息自动获得可见回复权。

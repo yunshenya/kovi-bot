@@ -704,8 +704,7 @@ async fn main() {
                     // Preserve the Host-era observation contract (used by agent
                     // tasks) and let the interjection sampler run.
                     let _ = bridge.enqueue_group_observation(&ingress_event);
-                    group_message_event_after_ingress(event, bot, admission)
-                        .await;
+                    group_message_event_after_ingress(event, bot, admission).await;
                 }
                 ConversationCoordinator::abandon_incoming(admission).await;
                 return;
@@ -745,8 +744,7 @@ async fn main() {
                             "Yunxi group collision flush failed before Host handling: {error}"
                         );
                     }
-                    group_message_event_after_ingress(event, bot, admission)
-                        .await;
+                    group_message_event_after_ingress(event, bot, admission).await;
                 }
                 // The erasure barrier can close after owner selection. Host
                 // still owns the admission in that race and must release it.
