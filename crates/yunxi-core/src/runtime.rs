@@ -547,6 +547,9 @@ pub enum PlannedProcessingOutcome {
     },
 }
 
+/// 迁移日志留几次。16 条足够回答"刚才那几条事件改了什么"，又不至于变成第二本账。
+const MAX_TRANSITION_LOG: usize = 16;
+
 #[derive(Debug)]
 pub struct CognitiveRuntime {
     receiver: mpsc::Receiver<RuntimeCommand>,
@@ -595,7 +598,9 @@ pub struct CognitiveRuntime {
     tool_action_budget_order: VecDeque<EventId>,
     closed_tool_budget_roots: HashSet<EventId>,
     closed_tool_budget_order: VecDeque<EventId>,
-    state: WorkingState,
+    cognitive: crate::CognitiveState,
+    /// 最近几次状态迁移的一行摘要，供诊断面观察一次迁移改了什么。
+    transition_log: VecDeque<String>,
     data_erasure: DataErasureState,
     attention: AttentionSystem,
     /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
@@ -808,7 +813,10 @@ impl CognitiveRuntime {
             });
         }
         config.task_budget.validate()?;
-        let state = WorkingState::new(config.working_state)?;
+        let cognitive = crate::CognitiveState::new(
+            crate::AffectState::default(),
+            WorkingState::new(config.working_state)?,
+        );
         let (sender, receiver) = mpsc::channel(config.event_queue_capacity);
         Ok((
             RuntimeHandle {
@@ -832,7 +840,8 @@ impl CognitiveRuntime {
                 tool_action_budget_order: VecDeque::new(),
                 closed_tool_budget_roots: HashSet::new(),
                 closed_tool_budget_order: VecDeque::new(),
-                state,
+                cognitive,
+                transition_log: VecDeque::new(),
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
                 expression: ExpressionSystem::with_defaults(),
@@ -2227,9 +2236,11 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
-                    let result =
-                        self.data_erasure
-                            .begin(&mut self.state, person_id, conversation_ids);
+                    let result = self.data_erasure.begin(
+                        self.cognitive.working_mut(),
+                        person_id,
+                        conversation_ids,
+                    );
                     let _ = acknowledge.send(result);
                 }
                 RuntimeCommand::EndDataErasure {
@@ -2244,7 +2255,7 @@ impl CognitiveRuntime {
                 } => {
                     let result = self
                         .data_erasure
-                        .begin_conversations(&mut self.state, conversation_ids);
+                        .begin_conversations(self.cognitive.working_mut(), conversation_ids);
                     let _ = acknowledge.send(result);
                 }
                 RuntimeCommand::EndConversationDataErasure {
@@ -2263,12 +2274,20 @@ impl CognitiveRuntime {
         }
 
         let attention = self.attention.evaluate(&event);
-        let state = match self.state.observe(&event, attention) {
-            Ok(state) => state,
+        // **Event → Perception → StateTransition → CognitiveState**：这一条是主干，
+        // 工作状态与注意力都只从这一次迁移里被改。
+        let (state, changes) = match self.cognitive.observe_event(
+            &event,
+            attention,
+            Utc::now(),
+            crate::AffectTuning::default(),
+        ) {
+            Ok(observed) => observed,
             Err(error) => {
                 return ProcessingOutcome::RejectedState { event, error };
             }
         };
+        self.note_state_transition(&changes);
         if matches!(event.kind(), WorldEventKind::MessageSent(_)) {
             // The runtime derives this itself for a delivered message, so it is
             // the direct answer to "did this task say anything".
@@ -2934,7 +2953,7 @@ impl CognitiveRuntime {
         let conversation = event
             .scope()
             .conversation_id()
-            .and_then(|conversation_id| self.state.conversation(conversation_id));
+            .and_then(|conversation_id| self.cognitive.working().conversation(conversation_id));
         let working_memory = self
             .working_memory
             .get(&event.trace().root_event_id())
@@ -2945,7 +2964,7 @@ impl CognitiveRuntime {
         let effect_ceiling = self.effect_ceiling_for(event.trace().root_event_id());
         PlannerInput::new(
             event,
-            PlannerStateSnapshot::new(self.state.global_version(), conversation),
+            PlannerStateSnapshot::new(self.cognitive.working().global_version(), conversation),
         )
         .with_executive(self.executive.snapshot())
         .with_working_memory(working_memory)
@@ -3378,7 +3397,8 @@ impl CognitiveRuntime {
                     conversation_id,
                     topic,
                 } => {
-                    self.state
+                    self.cognitive
+                        .working_mut()
                         .set_current_topic(*conversation_id, topic.clone())
                         .map_err(|error| {
                             state_update_error("set_topic", error.to_string(), applied_updates)
@@ -3407,7 +3427,8 @@ impl CognitiveRuntime {
                                 applied_updates,
                             )
                         })?;
-                    self.state
+                    self.cognitive
+                        .working_mut()
                         .resolve_open_loop_reference(*open_loop_id)
                         .map_err(|error| {
                             state_update_error(
@@ -3543,7 +3564,8 @@ impl CognitiveRuntime {
                     applied_before_failure,
                 )
             })?;
-        self.state
+        self.cognitive
+            .working_mut()
             .resolve_open_loop_reference(open_loop_id)
             .map_err(|error| {
                 state_update_error(
@@ -3594,7 +3616,37 @@ impl CognitiveRuntime {
 
     #[must_use]
     pub const fn state(&self) -> &WorkingState {
-        &self.state
+        self.cognitive.working()
+    }
+
+    /// 她此刻的认知状态。**只读**：改它必须经 `CognitiveState::apply`。
+    #[must_use]
+    pub const fn cognitive_state(&self) -> &crate::CognitiveState {
+        &self.cognitive
+    }
+
+    /// 最近几次状态迁移的一行摘要，**由新到旧**。
+    ///
+    /// 这是"一次 state transition 可以被观察"的对外接口：宿主自己决定往哪写
+    /// （日志、后台面板、诊断命令）——core 没有日志依赖，也不该为这一件事引入一个。
+    #[must_use]
+    pub fn recent_transitions(&self) -> Vec<String> {
+        self.transition_log.iter().rev().cloned().collect()
+    }
+
+    /// 记下这次迁移改了什么。
+    ///
+    /// 只留一行摘要、只留最近 [`MAX_TRANSITION_LOG`] 次：它是给人看的诊断面，不是
+    /// 账本。真要复盘一次决策的因果，请用决策记录与校准账本那几本有界的持久账。
+    fn note_state_transition(&mut self, changes: &[crate::StateChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        if self.transition_log.len() >= MAX_TRANSITION_LOG {
+            self.transition_log.pop_front();
+        }
+        self.transition_log
+            .push_back(crate::cognitive_state::describe_changes(changes));
     }
 }
 
@@ -9675,6 +9727,47 @@ mod tests {
     /// `CalibrationOutcome` 记成"这个工具不准"，于是**一次取消弄坏了她的工具
     /// 名声，尽管工具从没被调用过**。这正是"不要让一次工具失败直接降低自信"
     /// 要防的事，而这里连失败都算不上。
+    /// 一次状态迁移可以被观察：运行时留下最近几次的一行摘要，而且它**说得出**
+    /// 这一条事件把注意力判成了什么、把工作状态推到了第几版。
+    #[tokio::test]
+    async fn a_state_transition_is_observable_through_the_runtime() {
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+        let conversation_id = ConversationId::new();
+        let event = message(conversation_id, PersonId::new(), ConversationKind::Direct);
+        let event_id = event.id();
+        let attention = runtime.attention.evaluate(&event);
+
+        assert!(runtime.recent_transitions().is_empty(), "还没跑过任何事件");
+        let ProcessingOutcome::Observed(observation) = runtime.process_event(event) else {
+            panic!("a well-formed event must be observed");
+        };
+        assert_eq!(observation.event_id, event_id);
+
+        let log = runtime.recent_transitions();
+        assert_eq!(log.len(), 1, "一条事件留下一条迁移摘要：{log:?}");
+        let summary = &log[0];
+        assert!(
+            summary.contains("attention") && summary.contains("working"),
+            "摘要要说清改了哪两样：{summary}"
+        );
+        assert!(
+            summary.contains(&format!("{:?}", attention.disposition)),
+            "摘要要写出知觉给的那一档：{summary}"
+        );
+        assert_eq!(
+            runtime.cognitive_state().last_attention(),
+            Some(attention.disposition),
+            "聚合里的最近一次判定必须与知觉一致"
+        );
+        assert_eq!(
+            runtime.cognitive_state().working().global_version(),
+            observation.state.global_version,
+            "交给宿主的那份更新与聚合里的版本必须是同一个"
+        );
+        assert_eq!(runtime.cognitive_state().load().transitions(), 1);
+    }
+
     #[tokio::test]
     async fn a_cancelled_turn_withdraws_the_tool_expectations_it_never_dispatched() {
         let turn = cancelled_turn_with_two_tools(2).await;

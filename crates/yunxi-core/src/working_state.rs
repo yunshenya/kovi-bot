@@ -222,13 +222,13 @@ impl ConversationSnapshot {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct GlobalWorkingState {
     recent_events: VecDeque<CompactEvent>,
     version: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct ConversationWorkingState {
     conversation_kind: Option<crate::identity::ConversationKind>,
     current_topic: Option<String>,
@@ -290,7 +290,7 @@ pub struct StateUpdate {
     pub evicted_conversation: Option<ConversationId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkingState {
     global: GlobalWorkingState,
     conversations: HashMap<ConversationId, ConversationWorkingState>,
@@ -642,6 +642,15 @@ impl WorkingState {
             .retain(|candidate| !removed.contains(candidate));
         self.global.version = next_global_version;
         Ok(removed.len())
+    }
+
+    /// 最近一条被记下的事件。
+    ///
+    /// 注意力的"最近一次判定"从这里读，**不另存一份**：每条 [`CompactEvent`] 已经
+    /// 带着 `disposition`，再存一遍就是第二个 owner。
+    #[must_use]
+    pub fn latest_event(&self) -> Option<&CompactEvent> {
+        self.global.recent_events.back()
     }
 
     #[must_use]

@@ -1,0 +1,1143 @@
+//! 认知状态聚合与**唯一**的状态迁移入口。
+//!
+//! # 为什么要有这一层
+//!
+//! 在此之前，"她现在是什么状态"散在好几处，而且每一处的更新方式都不一样：
+//! `WorkingState::observe` 就地改工作状态；情绪由宿主直接调
+//! `planner::evolve_interaction_state` / `apply_interaction_cues` /
+//! `drift_affect_state` 再写回端口；关系同理。于是"她为什么是这个状态"要翻好几处
+//! 代码，而且没有任何一处能回答"这一轮到底改了什么"。
+//!
+//! 这一层把那条链路收成一个方向：
+//!
+//! ```text
+//! Event → Perception(AttentionResult) → StateTransition → CognitiveState → 后续认知过程
+//! ```
+//!
+//! **状态更新只有两条合法路径**：
+//!
+//! 1. [`CognitiveState::apply`] / [`transition`]——一次**演化**，产出
+//!    [`StateChange`] 记录，说明"发生了什么、把哪一项从什么改成了什么"；
+//! 2. `hydrate_*`——一次**注水**，把端口里读回来的权威值取回聚合。它不产生
+//!    `StateChange`，因为它不是演化。
+//!
+//! 除此之外没有第三条：聚合的字段是私有的，外部只能读。
+//!
+//! # 不放进来的东西
+//!
+//! 端口与基础设施**不属于**认知状态：`MemoryStore`、数据库连接、模型客户端、
+//! 运行时调度器、各种账本（预期/校准/痕迹）都不在这里。这里的判据是
+//! "**能由 `old_state + 输入` 重新算出来的东西**"，持久化与 I/O 不满足它。
+//!
+//! # 复用的是既有演化，不是新写一套
+//!
+//! 每一支迁移都直接调用已经成熟的那个函数：时间流逝走
+//! [`crate::drift_affect_state_with`] 与 [`crate::drift_relation_state`]，
+//! 消息结构走 [`crate::evolve_interaction_state`]，语义线索走
+//! [`crate::apply_interaction_cues`]，事件观察走 [`WorkingState::observe`]。
+//! 这一层只负责"什么时候按顺序调用它们、以及把结果记下来"。
+
+use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
+use crate::event::{MessageReceivedEvent, WorldEvent};
+use crate::identity::PersonId;
+use crate::planner::{
+    AffectState, AffectTuning, InteractionCueValidationError, InteractionCues, RelationState,
+    apply_interaction_cues, drift_affect_state_with, drift_relation_state,
+    evolve_interaction_state,
+};
+use crate::working_state::{StateUpdate, WorkingState, WorkingStateConfig, WorkingStateError};
+use chrono::{DateTime, Utc};
+use std::time::Duration;
+use thiserror::Error;
+
+/// 一次迁移最多产生多少条变更记录。
+///
+/// 变更记录是给人看的诊断面，不是账本：一次迁移最多动四项（注意、情绪、关系、
+/// 工作状态），留一点余量即可。
+pub const MAX_STATE_CHANGES: usize = 8;
+
+/// [`StateTransition::describe`] 的输出长度上限。
+pub const MAX_TRANSITION_DESCRIBE_CHARS: usize = 240;
+
+/// 这次变更**因为什么**发生。
+///
+/// 只是一个标签：它让诊断面能回答"这一轮是谁改的"，而不必把带引用的
+/// [`StateInput`] 存下来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateCause {
+    /// 只有时间流逝，没有任何事件。
+    Elapsed,
+    /// 一条世界事件被观察。
+    Event,
+    /// 一条入站消息的**结构**信号。
+    Message,
+    /// 宿主那一次语义理解的结果。
+    Cues,
+}
+
+impl StateCause {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elapsed => "elapsed",
+            Self::Event => "event",
+            Self::Message => "message",
+            Self::Cues => "cues",
+        }
+    }
+}
+
+/// 注意力的**持久**部分。
+///
+/// 只放"没有别的地方存"的东西：连续多少条事件没被真正注意到、累计注意到多少条。
+///
+/// **最近一次判定不在这里**：`WorkingState` 记的每条事件自带
+/// [`AttentionDisposition`]（见 `working_state::CompactEvent::disposition`），
+/// 聚合经 [`CognitiveState::last_attention`] 直接读它——再存一份就是第二个 owner。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttentionState {
+    unattended_streak: u32,
+    attended_total: u64,
+}
+
+impl AttentionState {
+    /// 连续未被真正注意到（`Ignore` / `ObserveOnly`）的条数。
+    #[must_use]
+    pub const fn unattended_streak(self) -> u32 {
+        self.unattended_streak
+    }
+
+    /// 累计被真正注意到（`Attend` / `MustHandle`）的条数。
+    #[must_use]
+    pub const fn attended_total(self) -> u64 {
+        self.attended_total
+    }
+
+    fn record(&mut self, attended: bool) {
+        if attended {
+            self.unattended_streak = 0;
+            self.attended_total = self.attended_total.saturating_add(1);
+        } else {
+            self.unattended_streak = self.unattended_streak.saturating_add(1);
+        }
+    }
+}
+
+/// 运行状态（认知负荷）。
+///
+/// 只记状态机自己的账：迁移了几次、上一次是什么时候、因为什么、累计演进过多久。
+/// **它不是第二个 `arousal`**——唤醒度是情绪的一维（[`AffectState::arousal`]），
+/// 这里记的是"这台状态机跑了多久、最近动过没有"。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CognitiveLoad {
+    transitions: u64,
+    last_transition_at: Option<DateTime<Utc>>,
+    last_cause: Option<StateCause>,
+    elapsed_millis: u64,
+}
+
+impl CognitiveLoad {
+    /// 这个聚合被应用过多少次迁移。
+    #[must_use]
+    pub const fn transitions(self) -> u64 {
+        self.transitions
+    }
+
+    /// 最后一次迁移的时刻。
+    #[must_use]
+    pub const fn last_transition_at(self) -> Option<DateTime<Utc>> {
+        self.last_transition_at
+    }
+
+    /// 最后一次迁移因为什么。
+    #[must_use]
+    pub const fn last_cause(self) -> Option<StateCause> {
+        self.last_cause
+    }
+
+    /// 累计演进过多少时间（只统计 [`StateInput::Elapsed`] 那一支）。
+    #[must_use]
+    pub const fn elapsed_millis(self) -> u64 {
+        self.elapsed_millis
+    }
+
+    fn advance(&mut self, now: DateTime<Utc>, cause: StateCause, elapsed: Duration) {
+        self.transitions = self.transitions.saturating_add(1);
+        self.last_transition_at = Some(now);
+        self.last_cause = Some(cause);
+        self.elapsed_millis = self
+            .elapsed_millis
+            .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    }
+}
+
+/// 一次状态迁移的输入。
+///
+/// 每一项都是**发生了什么**，不是"把某个值改成多少"——所以
+/// `valence = -0.3` 这种写法在类型上就写不出来，它必须先说清是哪一类动因。
+#[derive(Debug, Clone, Copy)]
+pub enum StateInput<'a> {
+    /// 只有时间流逝，没有任何事件。
+    Elapsed { elapsed: Duration },
+    /// 一条世界事件，以及知觉给出的注意判定。
+    Event {
+        event: &'a WorldEvent,
+        attention: AttentionResult,
+    },
+    /// 一条入站消息的**结构**信号（长短、标点、私聊还是群聊、有没有要求她停）。
+    ///
+    /// 语义那一半在 [`StateInput::Cues`]：两边各写一次，不重复计入。
+    Message { message: &'a MessageReceivedEvent },
+    /// 宿主那一次语义理解的结果。
+    Cues {
+        person_id: PersonId,
+        cues: InteractionCues,
+    },
+}
+
+impl StateInput<'_> {
+    #[must_use]
+    pub const fn cause(&self) -> StateCause {
+        match self {
+            Self::Elapsed { .. } => StateCause::Elapsed,
+            Self::Event { .. } => StateCause::Event,
+            Self::Message { .. } => StateCause::Message,
+            Self::Cues { .. } => StateCause::Cues,
+        }
+    }
+}
+
+/// 一次原子变更的记录。
+///
+/// 这是"一次迁移可以被观察"的载体：它同时给出了**改了什么**与**从什么改成什么**，
+/// 而且不持有任何引用，可以原样存进诊断面。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StateChange {
+    /// 时间流逝带来的漂移。
+    Elapsed {
+        seconds: i64,
+        affect_before: AffectState,
+        affect_after: AffectState,
+    },
+    /// 注意判定被记下。
+    Attention {
+        disposition: AttentionDisposition,
+        reason: AttentionReason,
+        salience: u8,
+        attended: bool,
+        unattended_streak: u32,
+    },
+    /// 情绪被某类动因改动。
+    Affect {
+        cause: StateCause,
+        before: AffectState,
+        after: AffectState,
+    },
+    /// 关系被改动。
+    Relation {
+        before: RelationState,
+        after: RelationState,
+    },
+    /// 工作状态被改动。
+    ///
+    /// 带上完整的 [`StateUpdate`] 而不是几个字段：运行时要把这份更新原样交给
+    /// 宿主（`RuntimeObservation.state`），重新拼一个只会多出一处会失同步的写法。
+    Working {
+        update: StateUpdate,
+        global_events: usize,
+        conversations: usize,
+    },
+}
+
+impl StateChange {
+    #[must_use]
+    pub const fn cause(&self) -> StateCause {
+        match self {
+            Self::Elapsed { .. } => StateCause::Elapsed,
+            Self::Attention { .. } => StateCause::Event,
+            Self::Affect { cause, .. } => *cause,
+            Self::Relation { .. } | Self::Working { .. } => StateCause::Event,
+        }
+    }
+}
+
+/// 她此刻的状态。
+///
+/// 字段私有：外部只能读，改必须经 [`Self::apply`] 或 `hydrate_*`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CognitiveState {
+    affect: AffectState,
+    relation: Option<RelationState>,
+    attention: AttentionState,
+    load: CognitiveLoad,
+    working: WorkingState,
+}
+
+impl CognitiveState {
+    /// 用一个情绪状态与一份工作状态建起聚合。
+    ///
+    /// 关系是**可选的**：群聊里的一条事件往往没有"当前对话对象"，硬塞一个默认
+    /// 关系进去，会让"她跟这个人什么关系"凭空多出一行零值。
+    #[must_use]
+    pub fn new(affect: AffectState, working: WorkingState) -> Self {
+        Self {
+            affect,
+            relation: None,
+            attention: AttentionState::default(),
+            load: CognitiveLoad::default(),
+            working,
+        }
+    }
+
+    /// 用默认判据表建一份空状态。测试与"还没有任何历史"的宿主用得上。
+    pub fn with_defaults() -> Result<Self, crate::working_state::WorkingStateConfigError> {
+        Ok(Self::new(
+            AffectState::default(),
+            WorkingState::new(WorkingStateConfig::default())?,
+        ))
+    }
+
+    #[must_use]
+    pub const fn affect(&self) -> AffectState {
+        self.affect
+    }
+
+    #[must_use]
+    pub const fn relation(&self) -> Option<RelationState> {
+        self.relation
+    }
+
+    #[must_use]
+    pub const fn attention(&self) -> AttentionState {
+        self.attention
+    }
+
+    #[must_use]
+    pub const fn load(&self) -> CognitiveLoad {
+        self.load
+    }
+
+    /// 工作状态。**只读**：改它必须经 [`Self::apply`]。
+    #[must_use]
+    pub const fn working(&self) -> &WorkingState {
+        &self.working
+    }
+
+    /// 最近一次注意判定。
+    ///
+    /// **从工作状态派生**，不另存一份：`CompactEvent` 已经带着 `disposition`。
+    #[must_use]
+    pub fn last_attention(&self) -> Option<AttentionDisposition> {
+        self.working.latest_event().map(|event| event.disposition)
+    }
+
+    /// 注水：把端口里读回来的情绪取回聚合。
+    ///
+    /// 它**不是一次演化**，所以不产生 [`StateChange`]。端口仍然是持久化的 owner，
+    /// 聚合是这一轮的工作副本——两者分工与 `Core 定判据、宿主落库` 同一条规矩。
+    pub fn hydrate_affect(&mut self, affect: AffectState) {
+        self.affect = affect;
+    }
+
+    /// 注水：把端口里读回来的关系取回聚合。
+    pub fn hydrate_relation(&mut self, relation: Option<RelationState>) {
+        self.relation = relation.filter(|state| state.validate().is_ok());
+    }
+
+    /// 注水：用一份恢复出来的工作状态替换现有的。
+    pub fn hydrate_working(&mut self, working: WorkingState) {
+        self.working = working;
+    }
+
+    /// 工作状态的可变借用——**这是 Phase 1 的过渡接缝，不是长期接口**。
+    ///
+    /// 还有三条路径没有对应的 [`StateInput`]：模型提议的 `SetTopic` /
+    /// `ResolveOpenLoop`，以及数据擦除的清洗。它们**只碰工作状态**，不碰情绪、关系、
+    /// 注意力，所以本阶段让它们照旧经这里改；等那些路径各自收成一个 `StateInput`
+    /// 之后，这个借出会被删掉。它存在一天，就说明"所有更新都走迁移"还没做到。
+    pub fn working_mut(&mut self) -> &mut WorkingState {
+        &mut self.working
+    }
+
+    /// 就地应用一次迁移，返回这次改了哪些东西。
+    ///
+    /// 这是演化唯一被允许的写法：状态只从 [`StateInput`] 说的那件事推出来，
+    /// 而不是由别的模块伸手进来改某一格。
+    pub fn apply(
+        &mut self,
+        input: StateInput<'_>,
+        now: DateTime<Utc>,
+        tuning: AffectTuning,
+    ) -> Result<Vec<StateChange>, StateTransitionError> {
+        Ok(self.step(input, now, tuning)?.changes)
+    }
+
+    /// 观察一条事件：`Event → StateTransition → CognitiveState` 那条主干。
+    ///
+    /// 比 [`Self::apply`] 多返回一份 [`StateUpdate`]：运行时要把"这一条事件把哪一个
+    /// 会话推进到第几版"原样交给宿主，那是对外可观察的契约，不能在聚合里被吃掉。
+    /// 错误类型就是这一支真会产生的那个：**不返回一个它不可能产生的 `Cue` 变体**，
+    /// 调用方因此不用写一个"其实永远不会走到"的分支。
+    pub fn observe_event(
+        &mut self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        now: DateTime<Utc>,
+        tuning: AffectTuning,
+    ) -> Result<(StateUpdate, Vec<StateChange>), WorkingStateError> {
+        match self.step(StateInput::Event { event, attention }, now, tuning) {
+            Ok(outcome) => {
+                // 事件那一支必然产生一条 `Working` 记录：`WorkingState::observe` 成功
+                // 就一定有一份 `StateUpdate`。这是同文件内的结构事实（有单测钉着），
+                // 所以不假装能优雅降级——给 `StateUpdate` 编一个 `Default` 只会造出
+                // 一份"v0 的假更新"。
+                let update = outcome
+                    .working
+                    .expect("event transition always yields a working-state update");
+                Ok((update, outcome.changes))
+            }
+            Err(StateTransitionError::Working(error)) => Err(error),
+            // 结构上不可达：`Event` 那一支根本不解码语义线索。
+            Err(StateTransitionError::Cue(_)) => {
+                unreachable!("an event transition cannot fail on interaction cues")
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        input: StateInput<'_>,
+        now: DateTime<Utc>,
+        tuning: AffectTuning,
+    ) -> Result<StepOutcome, StateTransitionError> {
+        let cause = input.cause();
+        let mut changes = Vec::new();
+        let mut working_update = None;
+        let elapsed = match input {
+            StateInput::Elapsed { elapsed } => {
+                let affect_before = self.affect;
+                self.affect = drift_affect_state_with(self.affect, elapsed, tuning);
+                if let Some(relation) = self.relation {
+                    let drifted = drift_relation_state(relation, elapsed);
+                    if drifted != relation {
+                        changes.push(StateChange::Relation {
+                            before: relation,
+                            after: drifted,
+                        });
+                    }
+                    self.relation = Some(drifted);
+                }
+                if self.affect != affect_before {
+                    changes.push(StateChange::Affect {
+                        cause,
+                        before: affect_before,
+                        after: self.affect,
+                    });
+                }
+                changes.insert(
+                    0,
+                    StateChange::Elapsed {
+                        seconds: i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+                        affect_before,
+                        affect_after: self.affect,
+                    },
+                );
+                elapsed
+            }
+            StateInput::Event { event, attention } => {
+                let update = self
+                    .working
+                    .observe(event, attention)
+                    .map_err(StateTransitionError::Working)?;
+                let attended = attention.should_invoke_planner();
+                self.attention.record(attended);
+                changes.push(StateChange::Attention {
+                    disposition: attention.disposition,
+                    reason: attention.reason,
+                    salience: attention.salience,
+                    attended,
+                    unattended_streak: self.attention.unattended_streak(),
+                });
+                changes.push(StateChange::Working {
+                    update,
+                    global_events: self.working.global_event_count(),
+                    conversations: self.working.conversation_count(),
+                });
+                working_update = Some(update);
+                Duration::ZERO
+            }
+            StateInput::Message { message } => {
+                let before_affect = self.affect;
+                let before_relation = self.relation;
+                let evolution = evolve_interaction_state(message, self.relation, self.affect);
+                self.affect = evolution.affect;
+                self.relation = Some(evolution.relation);
+                if self.affect != before_affect {
+                    changes.push(StateChange::Affect {
+                        cause,
+                        before: before_affect,
+                        after: self.affect,
+                    });
+                }
+                if before_relation != self.relation {
+                    // 之前没有关系时，"改前"要如实写成那个人的零值，不能拿"改后"
+                    // 顶替——否则这条记录会显示成一次没有变化的迁移。
+                    changes.push(StateChange::Relation {
+                        before: before_relation
+                            .unwrap_or_else(|| RelationState::new(evolution.relation.person_id)),
+                        after: evolution.relation,
+                    });
+                }
+                Duration::ZERO
+            }
+            StateInput::Cues { person_id, cues } => {
+                let before_affect = self.affect;
+                let before_relation = self.relation;
+                let evolution = apply_interaction_cues(person_id, self.relation, self.affect, cues)
+                    .map_err(StateTransitionError::Cue)?;
+                self.affect = evolution.affect;
+                // 这条通道**只改情绪**（见 `apply_interaction_cues` 的文档）：
+                // 关系那五维各自只有一个写者，语义 cues 不在其中。
+                if self.affect != before_affect {
+                    changes.push(StateChange::Affect {
+                        cause,
+                        before: before_affect,
+                        after: self.affect,
+                    });
+                }
+                debug_assert_eq!(
+                    before_relation, self.relation,
+                    "语义 cues 不该改关系：那是结构演化与证据 delta 的职责"
+                );
+                Duration::ZERO
+            }
+        };
+        debug_assert!(
+            changes.len() <= MAX_STATE_CHANGES,
+            "一次迁移最多动四项：{}",
+            changes.len()
+        );
+        self.load.advance(now, cause, elapsed);
+        Ok(StepOutcome {
+            changes,
+            working: working_update,
+        })
+    }
+}
+
+/// [`CognitiveState::step`] 的原始产物：变更记录，外加事件那一支特有的工作状态更新。
+#[derive(Debug, Clone, PartialEq)]
+struct StepOutcome {
+    changes: Vec<StateChange>,
+    working: Option<StateUpdate>,
+}
+
+/// 一次迁移的完整结果：新状态 + 它改了什么。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateTransition {
+    state: CognitiveState,
+    changes: Vec<StateChange>,
+}
+
+impl StateTransition {
+    #[must_use]
+    pub const fn state(&self) -> &CognitiveState {
+        &self.state
+    }
+
+    #[must_use]
+    pub fn into_state(self) -> CognitiveState {
+        self.state
+    }
+
+    #[must_use]
+    pub fn changes(&self) -> &[StateChange] {
+        &self.changes
+    }
+
+    /// 这次迁移什么都没改。
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// 一行可读摘要，给日志与诊断面用。
+    ///
+    /// 它**不持有引用**，所以可以原样存起来——一次迁移因此可以被事后观察，
+    /// 而不是只在发生的那个瞬间能被看见。
+    #[must_use]
+    pub fn describe(&self) -> String {
+        describe_changes(&self.changes)
+    }
+}
+
+/// 把一批变更记录折成一行可读摘要。
+///
+/// 单独一个自由函数，是为了让只拿得到 `&[StateChange]` 的调用方（例如运行时的迁移
+/// 日志）也用同一套措辞——两处各写一份摘要，读日志的人迟早会看到两种格式。
+#[must_use]
+pub fn describe_changes(changes: &[StateChange]) -> String {
+    {
+        let mut parts = Vec::new();
+        for change in changes {
+            parts.push(match change {
+                StateChange::Elapsed { seconds, .. } => format!("elapsed {seconds}s"),
+                StateChange::Attention {
+                    disposition,
+                    attended,
+                    unattended_streak,
+                    ..
+                } => format!(
+                    "attention {disposition:?} attended={attended} streak={unattended_streak}"
+                ),
+                StateChange::Affect {
+                    cause,
+                    before,
+                    after,
+                } => format!(
+                    "affect[{}] valence {:.2}->{:.2} arousal {:.2}->{:.2}",
+                    cause.as_str(),
+                    before.valence,
+                    after.valence,
+                    before.arousal,
+                    after.arousal
+                ),
+                StateChange::Relation { before, after } => format!(
+                    "relation familiarity {:.3}->{:.3} comfort {:.2}->{:.2}",
+                    before.familiarity, after.familiarity, before.comfort, after.comfort
+                ),
+                StateChange::Working {
+                    update,
+                    global_events,
+                    conversations,
+                } => format!(
+                    "working v{} events={global_events} conversations={conversations}",
+                    update.global_version
+                ),
+            });
+        }
+        let mut text = if parts.is_empty() {
+            "noop".to_owned()
+        } else {
+            parts.join("; ")
+        };
+        if text.chars().count() > MAX_TRANSITION_DESCRIBE_CHARS {
+            text = text.chars().take(MAX_TRANSITION_DESCRIBE_CHARS).collect();
+        }
+        text
+    }
+}
+
+/// 纯函数形态的迁移：`old_state + 输入 → new_state`。
+///
+/// 与 [`CognitiveState::apply`] 是同一段逻辑的两个形态：这一个把状态吃进来、吐出去，
+/// 适合"给定同一份旧状态与同一个输入，必须得到同一份新状态"这类断言。
+pub fn transition(
+    mut state: CognitiveState,
+    input: StateInput<'_>,
+    now: DateTime<Utc>,
+    tuning: AffectTuning,
+) -> Result<StateTransition, StateTransitionError> {
+    let changes = state.apply(input, now, tuning)?;
+    Ok(StateTransition { state, changes })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum StateTransitionError {
+    /// 工作状态拒绝了这次观察（例如事件校验不过）。
+    #[error("state transition rejected by working state: {0}")]
+    Working(#[from] WorkingStateError),
+    /// 语义线索本身不合法。
+    #[error("state transition rejected invalid interaction cues: {0}")]
+    Cue(#[from] InteractionCueValidationError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::AttentionSystem;
+    use crate::event::{EventPriority, MessageContent};
+    use crate::identity::{ConversationId, MessageId};
+    use chrono::TimeZone;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_700_000_000 + seconds, 0)
+            .single()
+            .expect("valid fixture timestamp")
+    }
+
+    /// 一条入站消息：先建事件体（`StateInput::Message` 要借它），再包成世界事件。
+    fn inbound(
+        sender: PersonId,
+        conversation_kind: crate::identity::ConversationKind,
+        text: &str,
+    ) -> (WorldEvent, MessageReceivedEvent) {
+        let message = MessageReceivedEvent {
+            message_id: MessageId::new(),
+            conversation_id: ConversationId::new(),
+            sender,
+            content: MessageContent::text(text),
+            reply_to: None,
+            timestamp: at(0),
+            conversation_kind,
+            addressed_to_agent: false,
+            replies_to_agent: false,
+            continuation_to_agent: false,
+            stop_requested: false,
+            explicit_request: false,
+            visible_reply_allowed: true,
+        };
+        let event = WorldEvent::message_received(EventPriority::High, message.clone());
+        (event, message)
+    }
+
+    fn attention(disposition: AttentionDisposition) -> AttentionResult {
+        AttentionResult {
+            disposition,
+            reason: AttentionReason::DirectConversation,
+            salience: 40,
+        }
+    }
+
+    fn fresh() -> CognitiveState {
+        CognitiveState::with_defaults().expect("default working state is valid")
+    }
+
+    fn affect_changes(changes: &[StateChange]) -> Vec<StateChange> {
+        changes
+            .iter()
+            .filter(|change| matches!(change, StateChange::Affect { .. }))
+            .copied()
+            .collect()
+    }
+
+    /// 一条**普通消息**不该产生异常的状态变化：数值仍在界内、只按有界的步子动、
+    /// 而且不碰工作状态与注意力（那两样是事件观察的事，不是消息理解的事）。
+    #[test]
+    fn an_ordinary_message_does_not_produce_an_abnormal_state_change() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        let (_, message) = inbound(sender, crate::identity::ConversationKind::Direct, "在吗");
+        let relation_before = state
+            .relation()
+            .unwrap_or_else(|| RelationState::new(sender));
+
+        let changes = state.apply(
+            StateInput::Message { message: &message },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        assert!(
+            state.affect().validate().is_ok(),
+            "普通消息之后情绪仍须在界内：{:?}",
+            state.affect()
+        );
+        assert!(
+            state
+                .relation()
+                .expect("消息之后必然有这一段关系")
+                .validate()
+                .is_ok(),
+            "关系仍须在界内"
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|change| !matches!(change, StateChange::Working { .. })),
+            "消息理解不写工作状态：那是事件观察那一支的事"
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|change| !matches!(change, StateChange::Attention { .. })),
+            "消息理解不改注意力：那是知觉那一支的事"
+        );
+        assert!(changes.len() <= MAX_STATE_CHANGES);
+
+        let relation = state.relation().expect("relation");
+        let gained = relation.familiarity - relation_before.familiarity;
+        assert!(gained > 0.0, "一次真实互动应当让她更熟悉对方：{gained}");
+        assert!(
+            gained < 0.05,
+            "熟悉度必须按有界的步子走，不能一步跳到位：{gained}"
+        );
+        Ok(())
+    }
+
+    /// 消息（事件）能改变 attention，而且是**一条一条**记的：注意到就清零连续计数，
+    /// 没注意到就累加。最近一次判定从工作状态派生，不另存一份。
+    #[test]
+    fn an_event_changes_attention() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        let (event, _) = inbound(sender, crate::identity::ConversationKind::Direct, "喂");
+
+        state.apply(
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::Ignore),
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(state.attention().unattended_streak(), 1);
+        assert_eq!(state.attention().attended_total(), 0);
+
+        let (event, _) = inbound(sender, crate::identity::ConversationKind::Direct, "在吗");
+        let changes = state.apply(
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::Attend),
+            },
+            at(2),
+            AffectTuning::default(),
+        )?;
+
+        assert_eq!(state.attention().unattended_streak(), 0, "被注意到就清零");
+        assert_eq!(state.attention().attended_total(), 1);
+        assert_eq!(
+            state.last_attention(),
+            Some(AttentionDisposition::Attend),
+            "最近一次判定从工作状态派生"
+        );
+        let recorded = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Attention {
+                    disposition,
+                    attended,
+                    unattended_streak,
+                    ..
+                } => Some((*disposition, *attended, *unattended_streak)),
+                _ => None,
+            })
+            .expect("事件迁移必然留下一条 Attention 记录");
+        assert_eq!(
+            recorded,
+            (AttentionDisposition::Attend, true, 0),
+            "变更记录要如实写出改成了什么"
+        );
+        Ok(())
+    }
+
+    /// 事件迁移必然产生一条 `Working` 记录——`observe_event` 的那条 `expect` 靠的就是
+    /// 这条不变量。
+    #[test]
+    fn an_event_transition_always_reports_its_working_update() -> TestResult {
+        let mut state = fresh();
+        let (event, _) = inbound(
+            PersonId::new(),
+            crate::identity::ConversationKind::Direct,
+            "你好",
+        );
+        let (update, changes) = state.observe_event(
+            &event,
+            attention(AttentionDisposition::Attend),
+            at(1),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(update.global_version, state.working().global_version());
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|change| matches!(change, StateChange::Working { .. }))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    /// 语义线索改**情绪**，不动**关系**——这是 `apply_interaction_cues` 的既定分工：
+    /// 关系那五维各自只有一个写者，语义理解不在其中。
+    #[test]
+    fn interaction_cues_change_affect_and_leave_relation_untouched() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        state.hydrate_relation(Some(RelationState {
+            person_id: sender,
+            familiarity: 0.4,
+            affinity: 0.3,
+            trust: 0.3,
+            comfort: 0.2,
+            tension: 0.1,
+        }));
+        state.hydrate_affect(AffectState {
+            valence: -0.5,
+            arousal: 0.0,
+            social_energy: 0.5,
+            curiosity: 0.5,
+        });
+        let relation_before = state.relation().expect("relation");
+        let affect_before = state.affect();
+
+        let changes = state.apply(
+            StateInput::Cues {
+                person_id: sender,
+                cues: InteractionCues {
+                    sentiment_valence: 0.9,
+                    sentiment_arousal: 0.6,
+                    sentiment_confidence: 1.0,
+                    gratitude_strength: 0.8,
+                },
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        assert_ne!(state.affect(), affect_before, "语义线索必须真的改到情绪");
+        assert_eq!(
+            state.relation(),
+            Some(relation_before),
+            "语义线索不该改关系"
+        );
+        assert_eq!(affect_changes(&changes).len(), 1);
+        assert!(
+            changes
+                .iter()
+                .all(|change| !matches!(change, StateChange::Relation { .. })),
+            "一条 Relation 记录都不该出现"
+        );
+        match affect_changes(&changes)[0] {
+            StateChange::Affect { cause, .. } => assert_eq!(cause, StateCause::Cues),
+            _ => unreachable!("上一条断言已经限定是 Affect"),
+        }
+        Ok(())
+    }
+
+    /// 关系的改变走**结构**那一支：一句话要求她停下，相处口径会往下走。
+    #[test]
+    fn a_structural_message_change_moves_relation() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        let (_, message) = inbound(sender, crate::identity::ConversationKind::Direct, "别说了");
+        let mut message = message;
+        message.stop_requested = true;
+
+        let relation_before = state
+            .relation()
+            .unwrap_or_else(|| RelationState::new(sender));
+        let changes = state.apply(
+            StateInput::Message { message: &message },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        let relation = state.relation().expect("relation");
+        assert!(
+            relation.comfort < relation_before.comfort,
+            "被要求停下时相处口径应当往下走：{} -> {}",
+            relation_before.comfort,
+            relation.comfort
+        );
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|change| matches!(change, StateChange::Relation { .. }))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    /// 同一份旧状态 + 同一个输入 + 同一个时刻，必须得到同一份新状态与同一批变更。
+    #[test]
+    fn a_transition_is_repeatable() -> TestResult {
+        let sender = PersonId::new();
+        let (event, message) = inbound(sender, crate::identity::ConversationKind::Direct, "重复");
+        let seed = {
+            let mut state = fresh();
+            state.hydrate_affect(AffectState {
+                valence: 0.2,
+                arousal: 0.3,
+                social_energy: 0.7,
+                curiosity: 0.4,
+            });
+            state.hydrate_relation(Some(RelationState::new(sender)));
+            state
+        };
+
+        for input in [
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::Attend),
+            },
+            StateInput::Message { message: &message },
+            StateInput::Cues {
+                person_id: sender,
+                cues: InteractionCues {
+                    sentiment_valence: 0.4,
+                    sentiment_arousal: 0.2,
+                    sentiment_confidence: 0.8,
+                    gratitude_strength: 0.1,
+                },
+            },
+            StateInput::Elapsed {
+                elapsed: Duration::from_secs(3_600),
+            },
+        ] {
+            let first = transition(seed.clone(), input, at(9), AffectTuning::default())?;
+            let second = transition(seed.clone(), input, at(9), AffectTuning::default())?;
+            assert_eq!(
+                first,
+                second,
+                "同一份旧状态与同一个输入必须得到同一个结果（cause={:?}）",
+                input.cause()
+            );
+            assert_eq!(first.state(), second.state());
+            assert_eq!(first.changes(), second.changes());
+            assert_eq!(first.describe(), second.describe());
+        }
+        Ok(())
+    }
+
+    /// **无事件、只有时间推进**：状态必须按判据表朝基线收敛，既不能越界、也不能崩成
+    /// 非有限值；而工作状态一个字节都不该动（时间流逝不是事件）。
+    #[test]
+    fn time_passing_without_events_does_not_corrupt_state() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        state.hydrate_affect(AffectState {
+            valence: 1.0,
+            arousal: 1.0,
+            social_energy: 1.0,
+            curiosity: 1.0,
+        });
+        state.hydrate_relation(Some(RelationState {
+            person_id: sender,
+            familiarity: 1.0,
+            affinity: 1.0,
+            trust: 1.0,
+            comfort: 1.0,
+            tension: 0.5,
+        }));
+        let version_before = state.working().global_version();
+        let events_before = state.working().global_event_count();
+        let peak = state.affect();
+
+        let mut now = at(0);
+        for _ in 0..48 {
+            now += chrono::Duration::hours(6);
+            let changes = state.apply(
+                StateInput::Elapsed {
+                    elapsed: Duration::from_secs(6 * 3_600),
+                },
+                now,
+                AffectTuning::default(),
+            )?;
+            assert!(
+                changes.iter().all(|change| !matches!(
+                    change,
+                    StateChange::Working { .. } | StateChange::Attention { .. }
+                )),
+                "时间流逝不该改工作状态或注意力"
+            );
+        }
+
+        let settled = state.affect();
+        assert!(
+            settled.validate().is_ok(),
+            "长时间漂移之后仍在界内：{settled:?}"
+        );
+        assert!(
+            settled.valence < peak.valence && settled.arousal < peak.arousal,
+            "峰值应当朝基线回落：{peak:?} -> {settled:?}"
+        );
+        assert!(
+            state.relation().expect("relation").comfort < 1.0,
+            "关系也会随时间朝基线走"
+        );
+        assert_eq!(
+            state.working().global_version(),
+            version_before,
+            "时间流逝不改工作状态的版本"
+        );
+        assert_eq!(state.working().global_event_count(), events_before);
+        assert_eq!(
+            state.load().transitions(),
+            48,
+            "每一次迁移都记一笔，load 才回答得了'跑了多久'"
+        );
+        assert_eq!(state.load().last_cause(), Some(StateCause::Elapsed));
+        assert_eq!(
+            state.load().elapsed_millis(),
+            48 * 6 * 3_600 * 1_000,
+            "累计演进时长按毫秒记，且只统计时间流逝那一支"
+        );
+        Ok(())
+    }
+
+    /// `Event → Perception → StateTransition → CognitiveState` 这条主干要能整段跑通：
+    /// 知觉用真的 [`AttentionSystem`]，迁移如实记下它给出的判定。
+    #[test]
+    fn the_spine_runs_from_perception_through_transition() -> TestResult {
+        let mut state = fresh();
+        let (event, _) = inbound(
+            PersonId::new(),
+            crate::identity::ConversationKind::Direct,
+            "这条会被真的判一次",
+        );
+        let attention = AttentionSystem.evaluate(&event);
+
+        let changes = state.apply(
+            StateInput::Event {
+                event: &event,
+                attention,
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        let recorded = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Attention { disposition, .. } => Some(*disposition),
+                _ => None,
+            })
+            .expect("事件迁移必然留下一条 Attention 记录");
+        assert_eq!(
+            recorded, attention.disposition,
+            "迁移必须如实记下知觉给出的那一档，不能自己另算一个"
+        );
+        assert_eq!(state.last_attention(), Some(attention.disposition));
+        Ok(())
+    }
+
+    /// 一次迁移可以被观察：摘要非空、有界、且说得出**从什么改成什么**。
+    #[test]
+    fn a_transition_can_be_observed() -> TestResult {
+        let mut state = fresh();
+        let sender = PersonId::new();
+        let (event, _) = inbound(sender, crate::identity::ConversationKind::Direct, "可观察");
+        let outcome = transition(
+            {
+                state.hydrate_affect(AffectState {
+                    valence: -0.4,
+                    ..AffectState::default()
+                });
+                state
+            },
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::MustHandle),
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        let described = outcome.describe();
+        assert!(described.contains("attention"), "{described}");
+        assert!(described.contains("working"), "{described}");
+        assert!(
+            described.chars().count() <= MAX_TRANSITION_DESCRIBE_CHARS,
+            "摘要必须有界：{}",
+            described.chars().count()
+        );
+        assert!(!outcome.is_noop());
+        // 自由函数与 `StateTransition::describe` 必须同一套措辞。
+        assert_eq!(described, describe_changes(outcome.changes()));
+        Ok(())
+    }
+}

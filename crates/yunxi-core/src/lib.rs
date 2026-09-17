@@ -33,6 +33,7 @@ pub mod arbiter;
 pub mod attention;
 pub mod calibration;
 pub mod channel;
+pub mod cognitive_state;
 pub mod conversation;
 pub mod delivery;
 pub mod driver;
@@ -78,6 +79,11 @@ pub use calibration::{
     SelfAssessment, WorldConfidence,
 };
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};
+pub use cognitive_state::{
+    AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
+    MAX_TRANSITION_DESCRIBE_CHARS, StateCause, StateChange, StateInput, StateTransition,
+    StateTransitionError, transition,
+};
 pub use conversation::{
     AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
     MAX_LIFECYCLE_PARTICIPANTS,
