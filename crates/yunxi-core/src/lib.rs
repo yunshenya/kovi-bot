@@ -58,6 +58,21 @@
 //!
 //! 这一阶段（Phase 5）**不引入** SelfModel / Thought：自我模型与"她自己在想什么"
 //! 是另外两件事，混进这条链只会让四者边界重新变糊。
+//!
+//! # 置信度：`value + confidence + evidence + updated_at`
+//!
+//! 系统里不许只有 `true / false`，但也不许到处是一个没有出处的分数。凡是"她有多信"
+//! 这件事，四个要素必须同时在场：**信什么**（各领域自己的类型）、**有多信**（一个
+//! `0..=1` 的数）、**凭什么信**（[`EvidenceSource`] 五类来源 + 可靠度 + 条数）、
+//! **什么时候变成这样**（[`ConfidenceRevision::at`]）。
+//!
+//! 共用的只有证据词汇与修订规则（[`confidence`] 模块），**容器各归各的领域**：
+//! [`world_model::Hypothesis`] 装命题、[`RelationState`] 装五个维度、
+//! [`executive::Expectation`] 装一个待兑现的模式、[`CalibrationLedger`]
+//! 装一个作用域的历史命中率。不搞 `Belief<T>`——那只会让每个字段都要解释一遍
+//! "它在这个泛型里算什么"。
+//!
+//! 每一步修订都留下痕迹：旧值 → 证据 → 误差 → 新值（[`ConfidenceRevision::describe`]）。
 
 //! 所有"她多容易开口、多容易淡下去"的数字集中在 [`CognitiveParameters`] 里，
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
@@ -68,6 +83,7 @@ pub mod attention;
 pub mod calibration;
 pub mod channel;
 pub mod cognitive_state;
+pub mod confidence;
 pub mod conversation;
 pub mod delivery;
 pub mod driver;
@@ -117,6 +133,10 @@ pub use cognitive_state::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
     MAX_TRANSITION_DESCRIBE_CHARS, PurgeOutcome, StateCause, StateChange, StateInput,
     StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate, transition,
+};
+pub use confidence::{
+    ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
+    EvidenceSource, MAX_CONFIDENCE_HISTORY,
 };
 pub use conversation::{
     AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
