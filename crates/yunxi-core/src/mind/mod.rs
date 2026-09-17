@@ -143,3 +143,6 @@ pub use snapshot::{
     MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest, MindSnapshotStoreProvider,
     OpenQuestionSnapshot, PreferenceSnapshot, SelfModelSnapshot, SnapshotProviderError,
 };
+
+#[cfg(test)]
+mod reliability_tests;
