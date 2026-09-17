@@ -593,7 +593,6 @@ pub struct CognitiveRuntime {
     ///
     /// Bounded by the same lifecycle as the tool budget ledger: an entry
     /// exists only while its task can still produce a follow-up round.
-    working_memory: HashMap<EventId, crate::working_memory::PlannerWorkingMemory>,
     tool_action_budget_by_trace: HashMap<EventId, usize>,
     tool_action_budget_order: VecDeque<EventId>,
     closed_tool_budget_roots: HashSet<EventId>,
@@ -835,7 +834,6 @@ impl CognitiveRuntime {
                 delivered_roots: HashSet::new(),
                 expectation_notes: HashMap::new(),
                 expectation_note_order: VecDeque::new(),
-                working_memory: HashMap::new(),
                 tool_action_budget_by_trace: HashMap::new(),
                 tool_action_budget_order: VecDeque::new(),
                 closed_tool_budget_roots: HashSet::new(),
@@ -1054,10 +1052,12 @@ impl CognitiveRuntime {
             match resolved.expectation.trace_root() {
                 // The task that formed it is still around to hear the answer.
                 Some(root) => {
-                    self.working_memory
-                        .entry(root)
-                        .or_default()
-                        .record_observation(observation);
+                    let changes = self.cognitive.update_task(
+                        root,
+                        crate::TaskUpdate::Observation(observation),
+                        Utc::now(),
+                    );
+                    self.note_state_transition(&changes);
                 }
                 // The task is over; the news waits for whoever speaks next in
                 // this conversation.
@@ -1705,8 +1705,8 @@ impl CognitiveRuntime {
     fn note_task_self_efficacy(&mut self, root: EventId) {
         let rounds_used = self.rounds_by_trace.get(&root).copied().unwrap_or(0);
         let stuck = self
-            .working_memory
-            .get(&root)
+            .cognitive
+            .task(root)
             .is_some_and(|memory| memory.stuck_on().is_some());
         let unfinished =
             rounds_used >= self.task_budget.max_rounds && !self.delivered_anything(root);
@@ -1779,8 +1779,8 @@ impl CognitiveRuntime {
         // duplicate of an already-succeeded call is not a failure, and the
         // working memory records outcomes, not attempts.
         if self
-            .working_memory
-            .get(&root)
+            .cognitive
+            .task(root)
             .is_some_and(|memory| memory.latest_attempt_failed())
         {
             return crate::EffectScope::own_state();
@@ -1861,10 +1861,12 @@ impl CognitiveRuntime {
             // The task's purpose is set once, by the round that formed it: a
             // task whose purpose can be silently replaced cannot be measured
             // against anything.
-            self.working_memory
-                .entry(root)
-                .or_default()
-                .set_goal_once(goal.summary());
+            let changes = self.cognitive.update_task(
+                root,
+                crate::TaskUpdate::Goal(goal.summary()),
+                Utc::now(),
+            );
+            self.note_state_transition(&changes);
         }
         for declared in &plan.expectations {
             // Declared expectations are what should happen *after this turn* —
@@ -1922,7 +1924,7 @@ impl CognitiveRuntime {
     /// that is only observable from outside the runtime.
     #[must_use]
     pub fn has_working_memory(&self) -> bool {
-        !self.working_memory.is_empty()
+        self.cognitive.task_count() > 0
     }
 
     #[cfg(test)]
@@ -2034,7 +2036,8 @@ impl CognitiveRuntime {
         // task it belonged to is over.
         let _ = self.executive.settle_trace_expectations(root);
         // A terminal task can no longer produce a round that would read this.
-        self.working_memory.remove(&root);
+        let changes = self.cognitive.end_task(root, Utc::now());
+        self.note_state_transition(&changes);
         self.foreign_text_roots.remove(&root);
         self.rounds_by_trace.remove(&root);
         self.delivered_roots.remove(&root);
@@ -2669,10 +2672,12 @@ impl CognitiveRuntime {
                     ),
                 });
                 if let Some(attempt) = crate::working_memory::attempt_from_intent(intent, &result) {
-                    self.working_memory
-                        .entry(planner_event.trace().root_event_id())
-                        .or_default()
-                        .record_round(std::slice::from_ref(&attempt));
+                    let changes = self.cognitive.update_task(
+                        planner_event.trace().root_event_id(),
+                        crate::TaskUpdate::Attempts(std::slice::from_ref(&attempt)),
+                        Utc::now(),
+                    );
+                    self.note_state_transition(&changes);
                 }
                 actions.push(result);
                 continue;
@@ -2809,10 +2814,12 @@ impl CognitiveRuntime {
             // end of the round would file an expectation ahead of the call that
             // caused it.
             if let Some(attempt) = crate::working_memory::attempt_from_intent(intent, &result) {
-                self.working_memory
-                    .entry(planner_event.trace().root_event_id())
-                    .or_default()
-                    .record_round(std::slice::from_ref(&attempt));
+                let changes = self.cognitive.update_task(
+                    planner_event.trace().root_event_id(),
+                    crate::TaskUpdate::Attempts(std::slice::from_ref(&attempt)),
+                    Utc::now(),
+                );
+                self.note_state_transition(&changes);
             }
             actions.push(result);
         }
@@ -2820,19 +2827,19 @@ impl CognitiveRuntime {
         // the next round is the only party that can change approach. Say so,
         // rather than letting it have to notice the pattern in the log.
         if !tool_follow_up_events.is_empty()
-            && let Some(memory) = self
-                .working_memory
-                .get(&planner_event.trace().root_event_id())
+            && let Some(memory) = self.cognitive.task(planner_event.trace().root_event_id())
             && let Some((tool, run)) = memory.stuck_on()
         {
             let note = crate::working_memory::WorkingObservation::new(
                 format!("工具 `{tool}` 已经连续失败 {run} 次"),
                 crate::working_memory::WorkingObservationOutcome::Violated,
             );
-            self.working_memory
-                .entry(planner_event.trace().root_event_id())
-                .or_default()
-                .record_observation(note);
+            let changes = self.cognitive.update_task(
+                planner_event.trace().root_event_id(),
+                crate::TaskUpdate::Observation(note),
+                Utc::now(),
+            );
+            self.note_state_transition(&changes);
         }
         let mut final_tool_follow_ups = Vec::new();
         for tool_event in tool_follow_up_events {
@@ -2955,8 +2962,8 @@ impl CognitiveRuntime {
             .conversation_id()
             .and_then(|conversation_id| self.cognitive.working().conversation(conversation_id));
         let working_memory = self
-            .working_memory
-            .get(&event.trace().root_event_id())
+            .cognitive
+            .task(event.trace().root_event_id())
             .cloned()
             .unwrap_or_default();
         // Read before `event` is moved into the input below.
@@ -4800,8 +4807,8 @@ mod tests {
             .expect("turn runs");
 
         let memory = runtime
-            .working_memory
-            .values()
+            .cognitive_state()
+            .tasks()
             .next()
             .expect("the round left a history");
         assert_eq!(memory.len(), crate::MAX_WORKING_ENTRIES);

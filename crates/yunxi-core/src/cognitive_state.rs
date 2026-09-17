@@ -39,14 +39,16 @@
 
 use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
 use crate::event::{MessageReceivedEvent, WorldEvent};
-use crate::identity::PersonId;
+use crate::identity::{EventId, PersonId};
 use crate::planner::{
     AffectState, AffectTuning, InteractionCueValidationError, InteractionCues, RelationState,
     apply_interaction_cues, drift_affect_state_with, drift_relation_state,
     evolve_interaction_state,
 };
+use crate::working_memory::{PlannerWorkingMemory, WorkingAttempt, WorkingObservation};
 use crate::working_state::{StateUpdate, WorkingState, WorkingStateConfig, WorkingStateError};
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -73,6 +75,10 @@ pub enum StateCause {
     Message,
     /// 宿主那一次语义理解的结果。
     Cues,
+    /// 一趟任务的工作记忆被更新（试过什么、要做什么）。
+    Task,
+    /// 一趟任务结束，它的工作记忆被丢掉。
+    TaskEnded,
 }
 
 impl StateCause {
@@ -83,6 +89,8 @@ impl StateCause {
             Self::Event => "event",
             Self::Message => "message",
             Self::Cues => "cues",
+            Self::Task => "task",
+            Self::TaskEnded => "task_ended",
         }
     }
 }
@@ -207,6 +215,40 @@ impl StateInput<'_> {
     }
 }
 
+/// 一趟任务的工作记忆可以收到的三种更新。
+///
+/// 它们**都没有失败模式**：不校验、不碰端口、不依赖时钟。所以它们不走
+/// [`CognitiveState::apply`] 那条返回 `Result` 的路——用一个永远不为 `Err` 的
+/// `Result` 包着，只会让每个调用方养成吞错误的习惯（`let _ = ...`）。
+#[derive(Debug, Clone)]
+pub enum TaskUpdate<'a> {
+    /// 一条预期的结算结果（如期 / 逾期 / 被违反 / 被撤回）。
+    Observation(WorkingObservation),
+    /// 这一轮真的试过的那些调用。
+    Attempts(&'a [WorkingAttempt]),
+    /// 这趟任务是为了什么。**第一次说的话算数**，后来的不覆盖。
+    Goal(&'a str),
+}
+
+/// [`StateChange::Task`] 里的那一个标签：这一次是哪种更新。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskChangeKind {
+    Observation,
+    Attempts,
+    Goal,
+}
+
+impl TaskChangeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observation => "observation",
+            Self::Attempts => "attempts",
+            Self::Goal => "goal",
+        }
+    }
+}
+
 /// 一次原子变更的记录。
 ///
 /// 这是"一次迁移可以被观察"的载体：它同时给出了**改了什么**与**从什么改成什么**，
@@ -247,6 +289,14 @@ pub enum StateChange {
         global_events: usize,
         conversations: usize,
     },
+    /// 一趟任务的工作记忆被更新。
+    Task {
+        root: EventId,
+        kind: TaskChangeKind,
+        entries: usize,
+    },
+    /// 一趟任务结束，它的工作记忆被丢掉。
+    TaskEnded { root: EventId },
 }
 
 impl StateChange {
@@ -257,6 +307,8 @@ impl StateChange {
             Self::Attention { .. } => StateCause::Event,
             Self::Affect { cause, .. } => *cause,
             Self::Relation { .. } | Self::Working { .. } => StateCause::Event,
+            Self::Task { .. } => StateCause::Task,
+            Self::TaskEnded { .. } => StateCause::TaskEnded,
         }
     }
 }
@@ -271,6 +323,12 @@ pub struct CognitiveState {
     attention: AttentionState,
     load: CognitiveLoad,
     working: WorkingState,
+    /// **任务内**的工作记忆，按 trace root 分开：一趟任务试过什么、要做什么。
+    ///
+    /// 与 `working` 是两件事：`WorkingState` 是"她现在什么状态"（跨任务、按会话），
+    /// 这里是"这一趟任务试过什么"（任务终态即丢）。两者都不是基础设施，所以都在
+    /// 聚合里；端口、账本、调度器在聚合外。
+    tasks: HashMap<EventId, PlannerWorkingMemory>,
 }
 
 impl CognitiveState {
@@ -286,6 +344,7 @@ impl CognitiveState {
             attention: AttentionState::default(),
             load: CognitiveLoad::default(),
             working,
+            tasks: HashMap::new(),
         }
     }
 
@@ -321,6 +380,68 @@ impl CognitiveState {
     #[must_use]
     pub const fn working(&self) -> &WorkingState {
         &self.working
+    }
+
+    /// 一趟任务的工作记忆。**只读**：改它必须经 [`Self::update_task`]。
+    #[must_use]
+    pub fn task(&self, root: EventId) -> Option<&PlannerWorkingMemory> {
+        self.tasks.get(&root)
+    }
+
+    /// 现在有多少趟任务还挂着工作记忆。
+    #[must_use]
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// 现在挂着的那些任务工作记忆。**只读**，顺序不保证（诊断与测试用）。
+    pub fn tasks(&self) -> impl Iterator<Item = &PlannerWorkingMemory> {
+        self.tasks.values()
+    }
+
+    /// 更新一趟任务的工作记忆。
+    ///
+    /// 返回这次产生的变更（0 或 1 条）：`Goal` 只在**第一次说话算数**时才算一次
+    /// 变更——后来那句想改目的的话不改任何东西，如实不记。
+    pub fn update_task(
+        &mut self,
+        root: EventId,
+        update: TaskUpdate<'_>,
+        now: DateTime<Utc>,
+    ) -> Vec<StateChange> {
+        let task = self.tasks.entry(root).or_default();
+        let kind = match update {
+            TaskUpdate::Observation(observation) => {
+                task.record_observation(observation);
+                TaskChangeKind::Observation
+            }
+            TaskUpdate::Attempts(attempts) => {
+                task.record_round(attempts);
+                TaskChangeKind::Attempts
+            }
+            TaskUpdate::Goal(goal) => {
+                if !task.set_goal_once(goal) {
+                    return Vec::new();
+                }
+                TaskChangeKind::Goal
+            }
+        };
+        self.load.advance(now, StateCause::Task, Duration::ZERO);
+        vec![StateChange::Task {
+            root,
+            kind,
+            entries: task.len(),
+        }]
+    }
+
+    /// 一趟任务结束：丢掉它的工作记忆。
+    pub fn end_task(&mut self, root: EventId, now: DateTime<Utc>) -> Vec<StateChange> {
+        if self.tasks.remove(&root).is_none() {
+            return Vec::new();
+        }
+        self.load
+            .advance(now, StateCause::TaskEnded, Duration::ZERO);
+        vec![StateChange::TaskEnded { root }]
     }
 
     /// 最近一次注意判定。
@@ -614,6 +735,16 @@ pub fn describe_changes(changes: &[StateChange]) -> String {
                     "working v{} events={global_events} conversations={conversations}",
                     update.global_version
                 ),
+                StateChange::Task {
+                    root,
+                    kind,
+                    entries,
+                } => {
+                    format!("task {} {kind:?} entries={entries}", root.as_uuid())
+                }
+                StateChange::TaskEnded { root } => {
+                    format!("task {} ended", root.as_uuid())
+                }
             });
         }
         let mut text = if parts.is_empty() {
@@ -1102,6 +1233,77 @@ mod tests {
             "迁移必须如实记下知觉给出的那一档，不能自己另算一个"
         );
         assert_eq!(state.last_attention(), Some(attention.disposition));
+        Ok(())
+    }
+
+    /// 任务内的工作记忆在聚合里，而且**只有经聚合才能改**。
+    #[test]
+    fn a_task_update_lands_in_the_aggregate() -> TestResult {
+        let mut state = fresh();
+        let root = crate::identity::EventId::new();
+        assert_eq!(state.task_count(), 0);
+
+        let changes = state.update_task(
+            root,
+            TaskUpdate::Observation(WorkingObservation::new(
+                "他会回话",
+                crate::working_memory::WorkingObservationOutcome::Satisfied,
+            )),
+            at(1),
+        );
+        assert_eq!(state.task_count(), 1);
+        assert_eq!(state.task(root).expect("task").len(), 1);
+        assert_eq!(
+            changes,
+            vec![StateChange::Task {
+                root,
+                kind: TaskChangeKind::Observation,
+                entries: 1,
+            }]
+        );
+
+        // 只有目标那一支会判"第一次说的话算数"。
+        let first = state.update_task(root, TaskUpdate::Goal("查清楚这件事"), at(2));
+        assert_eq!(first.len(), 1);
+        assert_eq!(state.task(root).expect("task").goal(), Some("查清楚这件事"));
+        let second = state.update_task(root, TaskUpdate::Goal("改成另一件事"), at(3));
+        assert!(second.is_empty(), "目的不能被后来的话悄悄换掉");
+        assert_eq!(state.task(root).expect("task").goal(), Some("查清楚这件事"));
+
+        // 情绪/关系的迁移不该动到任务记忆：同一个聚合，但各改各的。
+        let (_, message) = inbound(
+            PersonId::new(),
+            crate::identity::ConversationKind::Direct,
+            "顺带一句",
+        );
+        state.apply(
+            StateInput::Message { message: &message },
+            at(4),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(state.task_count(), 1, "消息理解不该丢掉任务记忆");
+        assert_eq!(state.task(root).expect("task").len(), 1);
+        Ok(())
+    }
+
+    /// 任务结束就把它的工作记忆丢掉；再结束一次不算一次变更。
+    #[test]
+    fn ending_a_task_drops_its_memory() -> TestResult {
+        let mut state = fresh();
+        let root = crate::identity::EventId::new();
+        state.update_task(root, TaskUpdate::Attempts(&[]), at(1));
+        assert_eq!(state.task_count(), 1);
+
+        let changes = state.end_task(root, at(2));
+        assert_eq!(changes, vec![StateChange::TaskEnded { root }]);
+        assert_eq!(state.task_count(), 0);
+        assert!(state.task(root).is_none());
+
+        assert!(
+            state.end_task(root, at(3)).is_empty(),
+            "已经结束的任务再结束一次，什么都不该记"
+        );
+        assert_eq!(state.load().last_cause(), Some(StateCause::TaskEnded));
         Ok(())
     }
 

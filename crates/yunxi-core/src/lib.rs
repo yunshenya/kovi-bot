@@ -82,7 +82,7 @@ pub use channel::{ChannelAdapter, CoreHost, services_with_model};
 pub use cognitive_state::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
     MAX_TRANSITION_DESCRIBE_CHARS, StateCause, StateChange, StateInput, StateTransition,
-    StateTransitionError, transition,
+    StateTransitionError, TaskChangeKind, TaskUpdate, transition,
 };
 pub use conversation::{
     AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
