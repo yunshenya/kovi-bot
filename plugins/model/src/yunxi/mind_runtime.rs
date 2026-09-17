@@ -2674,9 +2674,19 @@ impl MindRuntime {
             return Ok(());
         };
         let weight = (input.recent_events.len() as f32 / 8.0).clamp(0.0, 1.0);
+        // 标定账本在这里读：`advance_self_model` 是同步的（好让它能被单测直接驱动），
+        // 而读库要 await，所以加载放在这一层。
+        let mut calibration =
+            yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default());
+        if let Some(store) = super::calibration_store()
+            && let Ok(records) = yunxi_core::CalibrationStore::load(store.as_ref()).await
+        {
+            calibration.restore(records);
+        }
         let consolidated = advance_self_model(
             &current,
             self.self_efficacy.snapshot(),
+            &calibration,
             input.requested_at,
             weight,
         )?;
@@ -3512,6 +3522,7 @@ fn proposal_is_empty(proposal: &ReflectionProposal) -> bool {
 fn advance_self_model(
     current: &yunxi_core::SelfModel,
     evidence: SelfEfficacyEvidence,
+    calibration: &yunxi_core::CalibrationLedger,
     now: chrono::DateTime<chrono::Utc>,
     weight: f32,
 ) -> Result<yunxi_core::SelfModel, yunxi_core::MindValidationError> {
@@ -3524,15 +3535,14 @@ fn advance_self_model(
     // 此前整条是断的——类型、校验、快照读侧全在，没有生产者。现在由
     // `self_belief_observations` 从**已经算好的读数**里折出来，**不经过模型**。
     //
-    // 目前只接上了**效能**那一路（没做完 / 卡住的任务计数），因为 `MindRuntime`
-    // 手上没有标定账本。**标定那一路（按作用域的实测命中率）还没接**，而"反证据
-    // 压得回去"这条要求正是由它承担的——效能是累计计数，只能作反对证据。要接它，
-    // 得把宿主的 `calibration_store` 穿进 `MindRuntime`（账本在宿主侧已经有了）。
+    // 两路证据都在这里合起来：效能随 `evidence` 进来，标定由调用方读好传进来
+    // （**"反证据压得回去"这条要求由标定那一路承担**——效能是累计计数，只增不减，
+    // 只能作反对证据）。
     //
-    // 观察在这里**与巩固合进同一次修订**：`put` 要求版本正好是库里那个 + 1，
+    // 观察**与巩固合进同一次修订**：`put` 要求版本正好是库里那个 + 1，
     // 每条观察各走一次 `observe_self_belief` 会各抬一版，串起来就成了 +N。
     let observations = yunxi_core::self_belief_observations(
-        &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
+        calibration,
         evidence,
         now,
         yunxi_core::SelfEvidenceTuning::default(),
@@ -4360,6 +4370,7 @@ mod tests {
                 unfinished_tasks: 1,
                 stuck_tasks: 0,
             },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
             now,
             1.0,
         )
@@ -4378,6 +4389,7 @@ mod tests {
                 unfinished_tasks: yunxi_core::MIN_UNFINISHED_TASKS_FOR_LIMITATION,
                 stuck_tasks: 0,
             },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
             now,
             1.0,
         )
@@ -4407,6 +4419,7 @@ mod tests {
                 unfinished_tasks: yunxi_core::MIN_UNFINISHED_TASKS_FOR_LIMITATION + 5,
                 stuck_tasks: 0,
             },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
             now,
             1.0,
         )
@@ -7101,6 +7114,7 @@ mod tests {
                 unfinished_tasks: 5,
                 stuck_tasks: 0,
             },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
             now,
             1.0,
         )
@@ -7124,6 +7138,7 @@ mod tests {
                 unfinished_tasks: 1,
                 stuck_tasks: 0,
             },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
             now,
             1.0,
         )
@@ -7132,6 +7147,79 @@ mod tests {
             quiet.beliefs().len(),
             before,
             "一次没做完不该让她给自己下结论"
+        );
+    }
+
+    /// **标定那一路真的进了自我看法**——不是接了参数却不用。
+    ///
+    /// 这条补的是上一轮留下的一半：当时宿主没有账本，折叠器里那条分支在生产路径上
+    /// 是空的，而"**反证据压得回去**"这条要求恰恰由它承担（效能是累计计数，
+    /// 只增不减，只能作反对证据）。
+    #[test]
+    fn a_low_calibration_reading_becomes_an_opposing_self_belief() {
+        let now = chrono::Utc::now();
+        let seed = yunxi_core::SelfModel::seed_yunxi(now);
+        let scope = yunxi_core::CalibrationScope::domain("flux.image");
+        let mut ledger =
+            yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default());
+        // 连续没兑现 ⇒ 这个作用域的实测命中率被压到门槛以下。
+        for _ in 0..12 {
+            let outcome = yunxi_core::CalibrationOutcome::from_status(
+                yunxi_core::ExpectationStatus::Violated,
+                1.0,
+            )
+            .expect("violated 折得出读数");
+            ledger
+                .observe(scope.clone(), outcome, now)
+                .expect("observed");
+        }
+
+        // 效能那一路是安静的（计数为 0），所以下面落地的那条只可能来自标定。
+        let advanced = advance_self_model(
+            &seed,
+            SelfEfficacyEvidence {
+                unfinished_tasks: 0,
+                stuck_tasks: 0,
+            },
+            &ledger,
+            now,
+            1.0,
+        )
+        .expect("advanced");
+
+        assert_eq!(
+            advanced.beliefs().len(),
+            1,
+            "命中率读数该变成一条自我看法：{:?}",
+            advanced.beliefs()
+        );
+        assert_eq!(
+            advanced.beliefs()[0].statement(),
+            "我在「flux.image」上判断得准",
+            "陈述必须与作用域绑定，且逐字稳定"
+        );
+        assert!(
+            advanced.beliefs()[0].value() < 0.5,
+            "读数差 ⇒ 这条看法该往否定那头走：{}",
+            advanced.beliefs()[0].value()
+        );
+
+        // 空账本 ⇒ 什么都不该产出。这是配对的一半：证明上面那条确实来自账本。
+        let quiet = advance_self_model(
+            &seed,
+            SelfEfficacyEvidence {
+                unfinished_tasks: 0,
+                stuck_tasks: 0,
+            },
+            &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
+            now,
+            1.0,
+        )
+        .expect("advanced");
+        assert!(
+            quiet.beliefs().is_empty(),
+            "没有读数就不该凭空形成自我看法：{:?}",
+            quiet.beliefs()
         );
     }
 }
