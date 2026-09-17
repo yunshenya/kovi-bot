@@ -172,6 +172,7 @@ biarrow(X+913, 600, X+913, YB)
 
 arrow(X+176, YB+56, X+192, YB+56)
 arrow(X+416, YB+56, X+432, YB+56)
+arrow(X+724, YB+56, X+740, YB+56)
 
 # ⑦ 运行时
 box(X, 792, 1040, 52, "#e8f6f8", "#4dd0e1", r=9, sw=1.4)

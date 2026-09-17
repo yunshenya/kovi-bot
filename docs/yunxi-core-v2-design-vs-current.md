@@ -147,6 +147,7 @@ v9 自治治理、v10 学习适应这几份后续设计，**实现是它们叠�
 | 记忆层 ↕ 执行层 | **缺直接线**（记忆只经 planner 的输入影响决策） | **缺** |
 | 状态转换/归纳器 ↕ 能力层 | **缺**（`model`/`act` 不参与状态转移） | **缺** |
 | `executive →（决策结果）speak / wait / silence` | **有，而且更强**（`ExpressionDecision` 说/等/沉默） | ✅ |
+| `executive →（决策结果）→ 能力层`（决策交给能力层执行） | **有，但被拆成三段**：`expression →（单向门）→ planner（调 model）→ arbiter → act` | ✅ 语义在，路径更长 |
 | `model → action`（模型直接驱动行动） | **没有，而且是故意没有**：`model` 与 `action` 之间隔着 `planner` + `arbiter`；表达判定为沉默时模型**一次都不被调用** | **设计这条是错的**（应当保持缺） |
 | 感知层 ↓ 记忆系统、认知状态层 ↓ 记忆系统 | **有**（事件进工作状态/观察账本，痕迹从经历里攒） | ✅ |
 | `decay & reinforcement ↓ 反思节拍` | **有**（`TickKind::Reflection` 结算痕迹） | ✅ |

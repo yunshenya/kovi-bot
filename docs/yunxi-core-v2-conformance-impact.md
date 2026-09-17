@@ -176,6 +176,7 @@ Executive → Decision`。
 | 删什么 | 会断的线 | 不变量现在挂在哪 | 要接回哪里 |
 |---|---|---|---|
 | `planner` | `expression →（单向门）→ planner → model` 这条**唯一模型调用链** | "判沉默则模型一次都不被调用"（`runtime` 的门 + `Planner::plan` 被调点，两者相邻） | 接进 executive 时，**门与被调点必须写在同一处**，否则这条不变量会碎在两次跳转之间 |
+| `planner` | `executive →（决策结果）→ 能力层`：v2 画成一步，实现里被拆成 `expression →（单向门）→ planner → arbiter → act` 三段 | 表达判定与仲裁（谁有权做、多久能做一次） | 拆成三段是**有意的**：把"要不要说"从"怎么说"里拆出来，中间那道门才是单向的。合并回去等于把门拆了 |
 | `planner` | `world_model / mind / memory / cognition → planner`（~20 条水合线） | `PlannerInput` 的各个上限常量 | 契约搬家时上限要跟着走（评审已发现其中 6 个向量**零上限**，别把缺口一起搬过去） |
 | `arbiter` | `planner → arbiter → action/delivery`（唯一出向链） | 幂等键去重（"不重复发可见消息"）、限频/冷却、`ExecutionTimer` fail-closed | 并入 executive 后，幂等表与**预期账本共享锁**——这条要重新设计，不是搬家 |
 | `proactive` | `proactive → expression`（共用动机词汇） | `ProactiveSilenceReason` 与 `ExpressionSilenceReason` 两套 | 合并成一套，否则"她没开口"会有两种说法 |
