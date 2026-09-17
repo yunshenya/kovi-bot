@@ -3838,7 +3838,6 @@ fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::Executive
             ExpressionSilenceReason::NotForHer => Tag::NotAddressedToHer,
             ExpressionSilenceReason::ReplyNotAllowed => Tag::ReplyNotAllowed,
             ExpressionSilenceReason::NoDeliverableTarget => Tag::NoDeliverableTarget,
-            ExpressionSilenceReason::SuppressedByRisk => Tag::ExpressionRiskSuppressed,
             ExpressionSilenceReason::DailyLimitReached => Tag::ExpressionDailyLimitReached,
             ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
         }],

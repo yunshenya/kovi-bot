@@ -650,8 +650,7 @@ impl ProactiveSystem {
                 }
                 crate::ExpressionDecision::Silence(silence) => {
                     let reason = match silence.reason() {
-                        crate::ExpressionSilenceReason::Suppressed
-                        | crate::ExpressionSilenceReason::SuppressedByRisk => {
+                        crate::ExpressionSilenceReason::Suppressed => {
                             ProactiveSilenceReason::SuppressedByRisk
                         }
                         _ => ProactiveSilenceReason::BelowSalienceThreshold,

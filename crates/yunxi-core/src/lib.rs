@@ -124,8 +124,8 @@ pub use expression::{
     ExpressionMotive, ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence,
     ExpressionSilenceReason, ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait,
     ExpressionWaitReason, ExpressionWeights, ImpulseDisposition, InitiativeSignals,
-    InitiativeSuppression, MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors,
-    RelevanceTable, expression_authority, is_addressed_to_her,
+    MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
+    expression_authority, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,

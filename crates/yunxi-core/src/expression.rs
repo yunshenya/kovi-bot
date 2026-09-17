@@ -476,6 +476,14 @@ pub struct CognitiveParameters {
     pub expectation_pressure_gain: f32,
     /// 预期最多贡献到多少（再多也不该压过一件真正被激活的未结之事）。
     pub expectation_pressure_ceiling: f32,
+    /// 每一件**未完成的目标**给"未结之事"加多少。
+    ///
+    /// 与 [`Self::expectation_pressure_gain`] 同形（按件数加、有上限），刻意不按
+    /// "离 due 还有多久"分档：目标与预期的区别在于前者没有兑现窗口，一件没有期限
+    /// 的长期目标与一件明天到期的目标对她的拉扯是同一档。
+    pub goal_pressure_gain: f32,
+    /// 目标压力最多把"未结之事"抬到多高。
+    pub goal_pressure_ceiling: f32,
     pub open_loop: OpenLoopTuning,
     pub prediction: ExpectationTuning,
     pub memory_encoding: EncodingTuning,
@@ -517,6 +525,8 @@ impl Default for CognitiveParameters {
             trait_influence: 0.4,
             expectation_pressure_gain: 0.15,
             expectation_pressure_ceiling: 0.4,
+            goal_pressure_gain: 0.15,
+            goal_pressure_ceiling: 0.3,
             open_loop: OpenLoopTuning::default(),
             prediction: ExpectationTuning::default(),
             memory_encoding: EncodingTuning::default(),
@@ -570,6 +580,8 @@ impl CognitiveParameters {
                 "expectation_pressure_ceiling",
                 self.expectation_pressure_ceiling,
             ),
+            ("goal_pressure_gain", self.goal_pressure_gain),
+            ("goal_pressure_ceiling", self.goal_pressure_ceiling),
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                 return Err(ExpressionConfigError::OutOfRange { field });
@@ -644,6 +656,8 @@ pub enum ExpressionReasonTag {
     ExpectationPending,
     /// 这话不是冲她来的。
     NotAddressed,
+    /// 她手上有没做完的目标。
+    GoalPending,
 }
 
 /// 她**稳定的人格倾向**在这一次判定里占的分量。
@@ -1136,8 +1150,6 @@ pub enum ExpressionSilenceReason {
     ReplyNotAllowed,
     /// 这一轮没有可投递的落点。结构上就说不出去，不是她的选择。
     NoDeliverableTarget,
-    /// 她主动想开口，但这一轮的社交风险压过了理由。
-    SuppressedByRisk,
     /// 当日配额已经用完。
     DailyLimitReached,
     /// 系统负载过高：这一轮不该再花力气。
@@ -1346,8 +1358,6 @@ pub struct InitiativeSignals {
     pub motive: ExpressionMotive,
     /// 想说的话（落成未结之事、或进发言单）。
     pub summary: String,
-    /// 这一轮已经被外部抑制。
-    pub suppression: Option<InitiativeSuppression>,
 }
 
 impl InitiativeSignals {
@@ -1384,14 +1394,7 @@ impl InitiativeSignals {
             target,
             motive,
             summary: summary.into(),
-            suppression: None,
         })
-    }
-
-    #[must_use]
-    pub const fn with_suppression(mut self, suppression: Option<InitiativeSuppression>) -> Self {
-        self.suppression = suppression;
-        self
     }
 }
 
@@ -1412,7 +1415,6 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             target: SpeakTarget,
             motive: ExpressionMotive,
             summary: String,
-            suppression: Option<InitiativeSuppression>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Self::new(
@@ -1426,23 +1428,8 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             wire.motive,
             wire.summary,
         )
-        .map(|signals| signals.with_suppression(wire.suppression))
         .map_err(serde::de::Error::custom)
     }
-}
-
-/// 外部对"她这一次主动开口"的否决。它不是她的判断，是这一轮的前置约束。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InitiativeSuppression {
-    /// 全局冷却：她最近已经开过口。
-    GlobalCooldown,
-    /// 当日配额用完。
-    DailyLimit,
-    /// 送不到对方（没有可用投递路径）。
-    Unreachable,
-    /// 系统负载过高：这一轮不该再花力气。
-    SystemLoad,
 }
 
 /// 表达判定本身。它没有状态，可以安全地跨运行时共享。
@@ -1674,14 +1661,12 @@ fn hard_silence_of(input: &ExpressionInput<'_>) -> Option<ExpressionSilenceReaso
             // 自主续聊）由既有的注意力闸门决定要不要花一轮，不在这里判。
             _ => None,
         },
-        ExpressionSource::Initiative(signals) => {
-            signals.suppression.map(|suppression| match suppression {
-                InitiativeSuppression::GlobalCooldown => ExpressionSilenceReason::AlreadyExpressed,
-                InitiativeSuppression::DailyLimit => ExpressionSilenceReason::DailyLimitReached,
-                InitiativeSuppression::Unreachable => ExpressionSilenceReason::NoDeliverableTarget,
-                InitiativeSuppression::SystemLoad => ExpressionSilenceReason::SystemBusy,
-            })
-        }
+        // **主动那条路没有"表达层的硬前置"了。** 配额、负载、可达性原先由宿主经
+        // `InitiativeSuppression` 报进来、在这里映射成沉默理由——那是**第二套政策
+        // 判定**，与 `ExpressionVerdict` 重叠。现在它们走裁决层：可达性与负载由
+        // `ExpressionPolicy::evaluate` 裁，冷却与配额由 Executive 记账裁决。
+        // 判定层不再认识"政策"这个词。
+        ExpressionSource::Initiative(_) => None,
     }
 }
 
@@ -1895,8 +1880,22 @@ fn drive_of(
         .source
         .initiative()
         .map_or(0.0, |signals| signals.unresolved.clamp(0.0, 1.0));
+    // **目标也是"没做完的事"。** 它此前被真填进输入却从没被读过——一个只在
+    // 签名上存在的来源。口径与预期那条一致：按件数、有上限、可解释；不按紧迫度
+    // 分档，因为目标本来就没有兑现窗口。
+    let active_goals = input
+        .goals
+        .iter()
+        .filter(|goal| !goal.state().is_terminal())
+        .count();
+    if active_goals > 0 {
+        push_reason(reasons, ExpressionReasonTag::GoalPending);
+    }
+    let goal_pressure =
+        (active_goals as f32 * params.goal_pressure_gain).min(params.goal_pressure_ceiling);
     let unresolved = activation
         .max(expectation_pressure)
+        .max(goal_pressure)
         .max(initiative_unresolved)
         .max(input.prediction_pressure.clamp(0.0, 1.0))
         .clamp(0.0, 1.0);
@@ -2320,6 +2319,69 @@ mod tests {
             .expect("默认参数必须自洽");
         assert!((ExpressionWeights::default().sum() - 1.0).abs() < 1e-4);
         assert!((ExpressionRiskWeights::default().sum() - 1.0).abs() < 1e-4);
+    }
+
+    /// **有未完成的目标，Drive 就该上升。**
+    ///
+    /// `ExpressionInput.goals` 此前被真填进输入却从没被读过——一个只在签名上存在
+    /// 的来源。这一条同时钉住三件事：目标真的进了 `unresolved`、它把冲动抬起来、
+    /// 而且它留下了一个能回答"为什么"的信号标签。
+    #[test]
+    fn an_unfinished_goal_raises_the_drive() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "在吗");
+        let activations = Vec::new();
+        let baseline = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
+        assert!(
+            !baseline
+                .reasons()
+                .contains(&ExpressionReasonTag::GoalPending)
+        );
+
+        let now = Utc::now();
+        let draft = crate::GoalDraft::new(
+            crate::GoalOwner::Global,
+            crate::GoalKind::Project,
+            "把那本书写完",
+        )
+        .expect("valid goal draft");
+        let goal = crate::Goal::from_draft(crate::GoalId::new(), &draft, now).expect("valid goal");
+        let mut with_goal = input(&event, &activations);
+        let goals = [goal.clone()];
+        with_goal.goals = &goals;
+
+        let raised =
+            ExpressionSystem::with_defaults().assess(&with_goal, crate::ExpressionVerdict::Approve);
+
+        assert!(
+            raised.impulse().drive().unresolved > baseline.impulse().drive().unresolved,
+            "没做完的事该把 unresolved 抬起来"
+        );
+        assert!(
+            raised.impulse().strength() > baseline.impulse().strength(),
+            "抬起来的 unresolved 该进冲动"
+        );
+        assert!(
+            raised.reasons().contains(&ExpressionReasonTag::GoalPending),
+            "它还得留下一个说得出'为什么'的信号"
+        );
+        // 完成的目标不算"没做完的事"。
+        let mut done = input(&event, &activations);
+        let mut finished = goal;
+        finished
+            .transition(crate::GoalState::Completed, Utc::now())
+            .expect("goal completes");
+        let finished_goals = [finished];
+        done.goals = &finished_goals;
+        let after =
+            ExpressionSystem::with_defaults().assess(&done, crate::ExpressionVerdict::Approve);
+        assert_eq!(
+            after.impulse().strength(),
+            baseline.impulse().strength(),
+            "做完的目标不该再拽她"
+        );
     }
 
     /// **场景 1：普通消息。** 旁听的"哈哈哈"不产生表达冲动。

@@ -62,7 +62,6 @@ pub enum ExecutiveReasonTag {
     /// Core 判过：她想说，但时机不对，已经落成一件未结之事。
     ExpressionDeferred,
     /// Core 判过：她主动想开口，但这一轮的社交风险压过了理由。
-    ExpressionRiskSuppressed,
     /// Core 判过：当日主动开口的配额已经用完。
     ExpressionDailyLimitReached,
     /// Core 判过：系统负载过高，这一轮不再花力气开口。
