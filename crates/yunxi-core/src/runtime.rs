@@ -688,7 +688,8 @@ struct DataErasureState {
 impl DataErasureState {
     fn begin(
         &mut self,
-        state: &mut WorkingState,
+        cognitive: &mut crate::CognitiveState,
+        now: DateTime<Utc>,
         person_id: PersonId,
         conversation_ids: Vec<ConversationId>,
     ) -> Result<usize, DataErasureError> {
@@ -716,7 +717,9 @@ impl DataErasureState {
             });
         }
 
-        let removed = state.purge_person_domain(person_id, &conversation_ids)?;
+        let removed = cognitive
+            .purge_person(person_id, &conversation_ids, now)?
+            .conversations_removed();
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.conversations_by_person
@@ -736,7 +739,8 @@ impl DataErasureState {
 
     fn begin_conversations(
         &mut self,
-        state: &mut WorkingState,
+        cognitive: &mut crate::CognitiveState,
+        now: DateTime<Utc>,
         conversation_ids: Vec<ConversationId>,
     ) -> Result<usize, DataErasureError> {
         if let Some(conversation_id) = conversation_ids
@@ -755,7 +759,9 @@ impl DataErasureState {
             });
         }
 
-        let removed = state.purge_conversation_domains(&conversation_ids)?;
+        let removed = cognitive
+            .purge_conversations(&conversation_ids, now)?
+            .conversations_removed();
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.standalone_conversations.extend(conversation_ids);
@@ -2240,7 +2246,8 @@ impl CognitiveRuntime {
                     acknowledge,
                 } => {
                     let result = self.data_erasure.begin(
-                        self.cognitive.working_mut(),
+                        &mut self.cognitive,
+                        Utc::now(),
                         person_id,
                         conversation_ids,
                     );
@@ -2256,9 +2263,11 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
-                    let result = self
-                        .data_erasure
-                        .begin_conversations(self.cognitive.working_mut(), conversation_ids);
+                    let result = self.data_erasure.begin_conversations(
+                        &mut self.cognitive,
+                        Utc::now(),
+                        conversation_ids,
+                    );
                     let _ = acknowledge.send(result);
                 }
                 RuntimeCommand::EndConversationDataErasure {
@@ -3405,8 +3414,14 @@ impl CognitiveRuntime {
                     topic,
                 } => {
                     self.cognitive
-                        .working_mut()
-                        .set_current_topic(*conversation_id, topic.clone())
+                        .apply(
+                            crate::StateInput::SetTopic {
+                                conversation_id: *conversation_id,
+                                topic,
+                            },
+                            Utc::now(),
+                            crate::AffectTuning::default(),
+                        )
                         .map_err(|error| {
                             state_update_error("set_topic", error.to_string(), applied_updates)
                         })?;
@@ -3435,8 +3450,13 @@ impl CognitiveRuntime {
                             )
                         })?;
                     self.cognitive
-                        .working_mut()
-                        .resolve_open_loop_reference(*open_loop_id)
+                        .apply(
+                            crate::StateInput::ResolveOpenLoop {
+                                open_loop_id: *open_loop_id,
+                            },
+                            Utc::now(),
+                            crate::AffectTuning::default(),
+                        )
                         .map_err(|error| {
                             state_update_error(
                                 "resolve_open_loop",
@@ -3572,8 +3592,11 @@ impl CognitiveRuntime {
                 )
             })?;
         self.cognitive
-            .working_mut()
-            .resolve_open_loop_reference(open_loop_id)
+            .apply(
+                crate::StateInput::ResolveOpenLoop { open_loop_id },
+                Utc::now(),
+                crate::AffectTuning::default(),
+            )
             .map_err(|error| {
                 state_update_error(
                     "resolve_open_loop",

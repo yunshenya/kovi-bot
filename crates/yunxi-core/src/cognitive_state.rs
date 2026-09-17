@@ -39,7 +39,7 @@
 
 use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
 use crate::event::{MessageReceivedEvent, WorldEvent};
-use crate::identity::{EventId, PersonId};
+use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
 use crate::planner::{
     AffectState, AffectTuning, InteractionCueValidationError, InteractionCues, RelationState,
     apply_interaction_cues, drift_affect_state_with, drift_relation_state,
@@ -79,6 +79,15 @@ pub enum StateCause {
     Task,
     /// 一趟任务结束，它的工作记忆被丢掉。
     TaskEnded,
+    /// 一个模型提议被采纳、落进状态（改话题、清掉已了结的未完成引用）。
+    ///
+    /// 与 [`Self::Event`] 分开：这一支没有"发生了一件事"，是宿主那一次理解主动提的
+    /// 改写，诊断面上必须能区分"世界推着变"与"她决定这么记"。
+    Proposal,
+    /// 数据擦除控制路径要求清掉某个范围的痕迹。
+    ///
+    /// 它不是一次演化（没有任何输入推着状态变），但确实改了状态，所以也要留痕。
+    Erasure,
 }
 
 impl StateCause {
@@ -91,6 +100,8 @@ impl StateCause {
             Self::Cues => "cues",
             Self::Task => "task",
             Self::TaskEnded => "task_ended",
+            Self::Proposal => "proposal",
+            Self::Erasure => "erasure",
         }
     }
 }
@@ -201,6 +212,19 @@ pub enum StateInput<'a> {
         person_id: PersonId,
         cues: InteractionCues,
     },
+    /// 一个模型提议被采纳：把这个会话的当前话题定下来。
+    ///
+    /// 主题借用进来而不是拿走一个 `String`：`StateInput` 是逐轮传下去的瞬时值，
+    /// 让它 `Copy` 比让它持有堆内存更省事，也更难被误存起来。
+    SetTopic {
+        conversation_id: ConversationId,
+        topic: &'a str,
+    },
+    /// 一个模型提议被采纳：一条持久的未完成事项已经了结。
+    ///
+    /// 持久化那一侧由端口负责（`OpenLoopStore::resolve`）；这里只管把**工作副本**里
+    /// 已经陈旧的引用清掉，免得下一轮又照着它去提一件早就做完的事。
+    ResolveOpenLoop { open_loop_id: OpenLoopId },
 }
 
 impl StateInput<'_> {
@@ -211,6 +235,7 @@ impl StateInput<'_> {
             Self::Event { .. } => StateCause::Event,
             Self::Message { .. } => StateCause::Message,
             Self::Cues { .. } => StateCause::Cues,
+            Self::SetTopic { .. } | Self::ResolveOpenLoop { .. } => StateCause::Proposal,
         }
     }
 }
@@ -284,11 +309,28 @@ pub enum StateChange {
     ///
     /// 带上完整的 [`StateUpdate`] 而不是几个字段：运行时要把这份更新原样交给
     /// 宿主（`RuntimeObservation.state`），重新拼一个只会多出一处会失同步的写法。
+    ///
+    /// `cause` 显式带着：这一支有两个来源（观察到事件、采纳模型提议），写死成
+    /// [`StateCause::Event`] 会让诊断面把"她决定改了话题"报成"世界发生了一件事"。
     Working {
+        cause: StateCause,
         update: StateUpdate,
         global_events: usize,
         conversations: usize,
     },
+    /// 一条持久未完成事项的了结被反映到工作状态。
+    OpenLoopReference {
+        open_loop_id: OpenLoopId,
+        /// 工作副本里**确实**有这条引用可清吗；没有就是一次空操作，如实记 `false`。
+        resolved: bool,
+    },
+    /// 某个人的痕迹被清洗出工作状态（数据擦除）。
+    PersonPurged {
+        person_id: PersonId,
+        conversations_removed: usize,
+    },
+    /// 若干会话的痕迹被清洗出工作状态（数据擦除）。
+    ConversationsPurged { conversations_removed: usize },
     /// 一趟任务的工作记忆被更新。
     Task {
         root: EventId,
@@ -306,7 +348,10 @@ impl StateChange {
             Self::Elapsed { .. } => StateCause::Elapsed,
             Self::Attention { .. } => StateCause::Event,
             Self::Affect { cause, .. } => *cause,
-            Self::Relation { .. } | Self::Working { .. } => StateCause::Event,
+            Self::Relation { .. } => StateCause::Event,
+            Self::Working { cause, .. } => *cause,
+            Self::OpenLoopReference { .. } => StateCause::Proposal,
+            Self::PersonPurged { .. } | Self::ConversationsPurged { .. } => StateCause::Erasure,
             Self::Task { .. } => StateCause::Task,
             Self::TaskEnded { .. } => StateCause::TaskEnded,
         }
@@ -376,7 +421,8 @@ impl CognitiveState {
         self.load
     }
 
-    /// 工作状态。**只读**：改它必须经 [`Self::apply`]。
+    /// 工作状态。**只读**：改它只有两条路——演化经 [`Self::apply`]，
+    /// 数据擦除的清洗经 [`Self::purge_person`] / [`Self::purge_conversations`]。
     #[must_use]
     pub const fn working(&self) -> &WorkingState {
         &self.working
@@ -470,14 +516,48 @@ impl CognitiveState {
         self.working = working;
     }
 
-    /// 工作状态的可变借用——**这是 Phase 1 的过渡接缝，不是长期接口**。
+    /// 清洗：把某个人的痕迹从工作状态里去掉（数据擦除控制路径）。
     ///
-    /// 还有三条路径没有对应的 [`StateInput`]：模型提议的 `SetTopic` /
-    /// `ResolveOpenLoop`，以及数据擦除的清洗。它们**只碰工作状态**，不碰情绪、关系、
-    /// 注意力，所以本阶段让它们照旧经这里改；等那些路径各自收成一个 `StateInput`
-    /// 之后，这个借出会被删掉。它存在一天，就说明"所有更新都走迁移"还没做到。
-    pub fn working_mut(&mut self) -> &mut WorkingState {
-        &mut self.working
+    /// 它**不走 [`StateInput`]**，因为它不是一次演化：没有任何输入推着状态变，只有一个
+    /// 必须照办的要求（`Event → Perception → StateTransition` 那条主干描述不了它）。
+    /// 但改的确实是状态，所以照样返回变更记录、照样进 [`CognitiveLoad`]，只是标记成
+    /// [`StateCause::Erasure`]，让诊断面能把它与"世界推着变"分开。
+    ///
+    /// 返回的是**移除了几个会话快照**；若命中的只是留存在共享会话里的 id 与文本，
+    /// 那个数就是 0——清洗确实发生了，而"移除了 0 个会话"也如实。
+    pub fn purge_person(
+        &mut self,
+        person_id: PersonId,
+        conversation_ids: &[ConversationId],
+        now: DateTime<Utc>,
+    ) -> Result<PurgeOutcome, WorkingStateError> {
+        let conversations_removed = self
+            .working
+            .purge_person_domain(person_id, conversation_ids)?;
+        self.load.advance(now, StateCause::Erasure, Duration::ZERO);
+        Ok(PurgeOutcome {
+            conversations_removed,
+            changes: vec![StateChange::PersonPurged {
+                person_id,
+                conversations_removed,
+            }],
+        })
+    }
+
+    /// 清洗：把若干会话的痕迹从工作状态里去掉（数据擦除控制路径）。
+    pub fn purge_conversations(
+        &mut self,
+        conversation_ids: &[ConversationId],
+        now: DateTime<Utc>,
+    ) -> Result<PurgeOutcome, WorkingStateError> {
+        let conversations_removed = self.working.purge_conversation_domains(conversation_ids)?;
+        self.load.advance(now, StateCause::Erasure, Duration::ZERO);
+        Ok(PurgeOutcome {
+            conversations_removed,
+            changes: vec![StateChange::ConversationsPurged {
+                conversations_removed,
+            }],
+        })
     }
 
     /// 就地应用一次迁移，返回这次改了哪些东西。
@@ -580,6 +660,7 @@ impl CognitiveState {
                     unattended_streak: self.attention.unattended_streak(),
                 });
                 changes.push(StateChange::Working {
+                    cause,
                     update,
                     global_events: self.working.global_event_count(),
                     conversations: self.working.conversation_count(),
@@ -632,6 +713,34 @@ impl CognitiveState {
                 );
                 Duration::ZERO
             }
+            StateInput::SetTopic {
+                conversation_id,
+                topic,
+            } => {
+                let update = self
+                    .working
+                    .set_current_topic(conversation_id, topic.to_owned())
+                    .map_err(StateTransitionError::Working)?;
+                changes.push(StateChange::Working {
+                    cause,
+                    update,
+                    global_events: self.working.global_event_count(),
+                    conversations: self.working.conversation_count(),
+                });
+                working_update = Some(update);
+                Duration::ZERO
+            }
+            StateInput::ResolveOpenLoop { open_loop_id } => {
+                let resolved = self
+                    .working
+                    .resolve_open_loop_reference(open_loop_id)
+                    .map_err(StateTransitionError::Working)?;
+                changes.push(StateChange::OpenLoopReference {
+                    open_loop_id,
+                    resolved,
+                });
+                Duration::ZERO
+            }
         };
         debug_assert!(
             changes.len() <= MAX_STATE_CHANGES,
@@ -651,6 +760,38 @@ impl CognitiveState {
 struct StepOutcome {
     changes: Vec<StateChange>,
     working: Option<StateUpdate>,
+}
+
+/// 一次清洗的产物。
+///
+/// 清洗走的是控制路径（`purge_*`），不是演化（[`StateInput`]），所以它不返回
+/// [`StateTransition`]：没有"新状态"这回事，只有"移除了几个会话快照"与这次清洗的
+/// 变更记录。两样都给出来，是因为调用方要的正是前者（擦除回执要报数），而诊断面要的
+/// 是后者——让其中一个从另一个里猜，只会多出一处会失同步的写法。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PurgeOutcome {
+    conversations_removed: usize,
+    changes: Vec<StateChange>,
+}
+
+impl PurgeOutcome {
+    /// 移除了几个会话快照。只清掉留存在共享会话里的 id 与文本时是 0。
+    #[must_use]
+    pub const fn conversations_removed(&self) -> usize {
+        self.conversations_removed
+    }
+
+    /// 这次清洗的变更记录（恰好一条）。
+    #[must_use]
+    pub fn changes(&self) -> &[StateChange] {
+        &self.changes
+    }
+
+    /// 把这次清洗的变更记录取走。
+    #[must_use]
+    pub fn into_changes(self) -> Vec<StateChange> {
+        self.changes
+    }
 }
 
 /// 一次迁移的完整结果：新状态 + 它改了什么。
@@ -728,13 +869,32 @@ pub fn describe_changes(changes: &[StateChange]) -> String {
                     before.familiarity, after.familiarity, before.comfort, after.comfort
                 ),
                 StateChange::Working {
+                    cause,
                     update,
                     global_events,
                     conversations,
                 } => format!(
-                    "working v{} events={global_events} conversations={conversations}",
+                    "working[{}] v{} events={global_events} conversations={conversations}",
+                    cause.as_str(),
                     update.global_version
                 ),
+                StateChange::OpenLoopReference {
+                    open_loop_id,
+                    resolved,
+                } => format!(
+                    "open-loop {} reference resolved={resolved}",
+                    open_loop_id.as_uuid()
+                ),
+                StateChange::PersonPurged {
+                    person_id,
+                    conversations_removed,
+                } => format!(
+                    "erased person {} conversations={conversations_removed}",
+                    person_id.as_uuid()
+                ),
+                StateChange::ConversationsPurged {
+                    conversations_removed,
+                } => format!("erased conversations={conversations_removed}"),
                 StateChange::Task {
                     root,
                     kind,
@@ -1340,6 +1500,185 @@ mod tests {
         assert!(!outcome.is_noop());
         // 自由函数与 `StateTransition::describe` 必须同一套措辞。
         assert_eq!(described, describe_changes(outcome.changes()));
+        Ok(())
+    }
+
+    /// 把一条 `ProspectiveMemoryDue` 事件观察进状态，让目标会话挂上一条未完成引用。
+    fn attach_open_loop(
+        state: &mut CognitiveState,
+        conversation_id: ConversationId,
+        open_loop_id: OpenLoopId,
+    ) -> TestResult {
+        let event = WorldEvent::new(
+            at(0),
+            crate::event::EventScope::Conversation { conversation_id },
+            EventPriority::Normal,
+            crate::event::WorldEventKind::ProspectiveMemoryDue(
+                crate::event::ProspectiveMemoryEvent { open_loop_id },
+            ),
+        );
+        state.apply(
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::ObserveOnly),
+            },
+            at(0),
+            AffectTuning::default(),
+        )?;
+        Ok(())
+    }
+
+    /// 模型提议改话题也是**一次演化**：走迁移、留痕，而且动因是"提议"——
+    /// 诊断面必须能把它与"世界发生了一件事"分开。
+    #[test]
+    fn a_topic_proposal_moves_state_through_a_transition() -> TestResult {
+        let mut state = fresh();
+        let conversation_id = ConversationId::new();
+
+        let changes = state.apply(
+            StateInput::SetTopic {
+                conversation_id,
+                topic: "周末的雨",
+            },
+            at(0),
+            AffectTuning::default(),
+        )?;
+
+        let (cause, update) = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Working { cause, update, .. } => Some((*cause, *update)),
+                _ => None,
+            })
+            .expect("改话题必须报出它推进了哪一个会话");
+        assert_eq!(cause, StateCause::Proposal);
+        assert_eq!(update.conversation_id, Some(conversation_id));
+        assert_eq!(state.load().last_cause(), Some(StateCause::Proposal));
+        let snapshot = state
+            .working()
+            .conversation(conversation_id)
+            .expect("会话快照仍在");
+        assert_eq!(snapshot.current_topic.as_deref(), Some("周末的雨"));
+        Ok(())
+    }
+
+    /// 一条未完成事项了结后，工作副本里的陈旧引用要清掉；已经清干净之后再了结一次，
+    /// 就是一次空操作，如实记 `resolved=false`，而不是假装又清了一次。
+    #[test]
+    fn resolving_an_open_loop_reference_clears_it_exactly_once() -> TestResult {
+        let mut state = fresh();
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+        attach_open_loop(&mut state, conversation_id, open_loop_id)?;
+
+        let first = state.apply(
+            StateInput::ResolveOpenLoop { open_loop_id },
+            at(1),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(
+            first,
+            vec![StateChange::OpenLoopReference {
+                open_loop_id,
+                resolved: true,
+            }]
+        );
+        assert!(
+            state
+                .working()
+                .conversation(conversation_id)
+                .expect("会话快照仍在")
+                .open_loops
+                .is_empty(),
+            "陈旧的未完成引用必须被清掉"
+        );
+
+        let second = state.apply(
+            StateInput::ResolveOpenLoop { open_loop_id },
+            at(2),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(
+            second,
+            vec![StateChange::OpenLoopReference {
+                open_loop_id,
+                resolved: false,
+            }]
+        );
+        assert_eq!(state.load().last_cause(), Some(StateCause::Proposal));
+        Ok(())
+    }
+
+    /// 数据擦除的清洗**不是演化**，所以它不走 `StateInput`，但改的确实是状态：会话快照
+    /// 被移除、数量如实返回、变更记录标成 erasure，诊断面能与演化区分开。
+    #[test]
+    fn purging_conversations_removes_snapshots_and_is_recorded_as_erasure() -> TestResult {
+        let mut state = fresh();
+        let kept = ConversationId::new();
+        let erased = ConversationId::new();
+        for conversation_id in [kept, erased] {
+            state.apply(
+                StateInput::SetTopic {
+                    conversation_id,
+                    topic: "话题",
+                },
+                at(0),
+                AffectTuning::default(),
+            )?;
+        }
+
+        let outcome = state.purge_conversations(&[erased, ConversationId::new()], at(1))?;
+
+        // 只有确实存在的那个被移除，"不存在"的那个不算数。
+        assert_eq!(outcome.conversations_removed(), 1);
+        assert_eq!(outcome.changes().len(), 1);
+        assert_eq!(
+            outcome.changes(),
+            [StateChange::ConversationsPurged {
+                conversations_removed: 1,
+            }]
+        );
+        assert_eq!(outcome.changes()[0].cause(), StateCause::Erasure);
+        assert!(state.working().conversation(erased).is_none());
+        assert!(state.working().conversation(kept).is_some());
+        assert_eq!(state.working().conversation_count(), 1);
+        assert_eq!(state.load().last_cause(), Some(StateCause::Erasure));
+        Ok(())
+    }
+
+    /// 擦除某个人：他的直接会话快照被移除，人数如实返回。
+    #[test]
+    fn purging_a_person_removes_his_conversation_scope() -> TestResult {
+        let mut state = fresh();
+        let person_id = PersonId::new();
+        let (event, message) = inbound(
+            person_id,
+            crate::identity::ConversationKind::Direct,
+            "留个痕",
+        );
+        let conversation_id = message.conversation_id;
+        state.apply(
+            StateInput::Event {
+                event: &event,
+                attention: attention(AttentionDisposition::MustHandle),
+            },
+            at(0),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(state.working().conversation_count(), 1);
+
+        let outcome = state.purge_person(person_id, &[conversation_id], at(1))?;
+
+        assert_eq!(outcome.conversations_removed(), 1);
+        assert_eq!(
+            outcome.changes(),
+            [StateChange::PersonPurged {
+                person_id,
+                conversations_removed: 1,
+            }]
+        );
+        assert_eq!(state.working().conversation_count(), 0);
+        assert_eq!(state.load().last_cause(), Some(StateCause::Erasure));
         Ok(())
     }
 }
