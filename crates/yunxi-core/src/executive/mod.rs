@@ -77,7 +77,8 @@ mod persistence;
 mod policy;
 mod snapshot;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -94,7 +95,7 @@ pub use persistence::{
     DecisionRecordPersistence, ExecutivePersistenceError, ExecutiveScope, ExecutiveStore,
     ExecutiveStoreFuture, ExpectationStore,
 };
-pub use policy::{ExecutivePolicy, ExecutivePolicyError};
+pub use policy::{ExecutivePolicy, ExecutivePolicyError, ExpressionPolicy};
 pub use snapshot::{
     ExecutiveSnapshot, ExpectationSnapshot as SnapshotExpectation, MAX_SNAPSHOT_ITEMS,
 };
@@ -107,6 +108,91 @@ struct ExecutiveState {
     decision_scopes: HashMap<DecisionRecordId, ExecutiveScope>,
     capability: crate::CognitiveCapabilitySnapshot,
     version: u64,
+    /// 各作用域最近几次**真的开了口**的时刻（进程内限流用）。
+    ///
+    /// 与 `calibration` / `prediction` 两个账本同一条先例：**不落盘**。跨重启
+    /// 记住"她昨天说过几句"不是这里要解决的问题，而把限流状态持久化会带来
+    /// 一个没人读的快照字段。重启之后冷却从头算，这是如实的。
+    expression_marks: HashMap<ExecutiveScope, VecDeque<DateTime<Utc>>>,
+    expression_order: VecDeque<ExecutiveScope>,
+}
+
+/// 每个作用域最多记住几次开口；更早的不再参与限流判定。
+const MAX_EXPRESSION_MARKS_PER_SCOPE: usize = 64;
+/// 限流最多覆盖多少个作用域（与预期配额同一量级的保守上限）。
+const MAX_EXPRESSION_SCOPES: usize = 256;
+/// 24 小时窗口，配额判据用它。
+const EXPRESSION_QUOTA_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// **一次表达请求**：要裁决的是"这一轮许不许开口"。
+///
+/// 它刻意**不含冲动强度**：许不许开口与她有多想说是两件事，把冲动传进来只会
+/// invite 一个"冲动够高就放行"的滑坡——那正是把政策混回判定的老路。冲动由
+/// 调用方自己留着，用于记账与发言单。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpressionRequest {
+    /// 这一轮是不是冲她来的。冷却**只压她自己的主动**，从不压答话。
+    pub addressed: bool,
+    /// 紧急度（`0..=1`）：够高可以打破冷却与负载这两道"时机不对"的闸门。
+    pub urgency: f32,
+    /// 结构上投得出去吗（没有落点时不必问政策）。
+    pub deliverable: bool,
+    /// 宿主报来的系统负载（`0..=100`）；`None` = 没有读数，不因此否决。
+    pub system_load: Option<u8>,
+}
+
+impl ExpressionRequest {
+    /// 一条入站消息：冲她来的、结构上有落点、没有负载读数。
+    #[must_use]
+    pub const fn inbound(deliverable: bool) -> Self {
+        Self {
+            addressed: true,
+            urgency: 0.0,
+            deliverable,
+            system_load: None,
+        }
+    }
+}
+
+/// 政策否决的理由。它只回答"为什么不许"，不回答"她有多想说"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionVetoReason {
+    /// 24 小时配额用完。
+    DailyLimitReached,
+    /// 系统负载过高。
+    SystemBusy,
+    /// 冷却还没过（只对主动开口生效）。
+    CooldownActive,
+    /// 这一轮没有可投递的落点。
+    TargetUnavailable,
+}
+
+/// **Executive 对一次表达的裁决。**
+///
+/// 它是"Executive 拥有最终行为决策权"的载体：表达判定给出"她有多想说"，这里给出
+/// "许不许说"。两者都同意才轮到模型——`Veto` 一票否决，而 `Approve` **不是**
+/// "必须说"（她仍然可以对一次批准选择沉默，那是判定自己的事）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionVerdict {
+    Approve,
+    Veto(ExpressionVetoReason),
+}
+
+impl ExpressionVerdict {
+    #[must_use]
+    pub const fn is_approved(self) -> bool {
+        matches!(self, Self::Approve)
+    }
+
+    #[must_use]
+    pub const fn veto_reason(self) -> Option<ExpressionVetoReason> {
+        match self {
+            Self::Approve => None,
+            Self::Veto(reason) => Some(reason),
+        }
+    }
 }
 
 /// Thread-safe synchronous state holder. Callers take a clone snapshot before
@@ -138,6 +224,8 @@ impl ExecutiveController {
                 decision_scopes: HashMap::new(),
                 capability: crate::CognitiveCapabilitySnapshot::default(),
                 version: 0,
+                expression_marks: HashMap::new(),
+                expression_order: VecDeque::new(),
             })),
         })
     }
@@ -235,6 +323,33 @@ impl ExecutiveController {
                     .is_none_or(|owner| owner == scope || owner == &ExecutiveScope::Global)
             })
             .count()
+    }
+
+    /// 这个作用域里还没结算的那几条预期（最旧的在前，最多 `limit` 条）。
+    ///
+    /// 与 [`Self::pending_expectation_count_for`] 是一对：计数回答"有几件"，
+    /// 这一份回答"是哪几件"。表达判定要记下"她在等什么"时用的是后者——
+    /// 只说"还在等"而说不出等的是哪一条，到点重新评估时就无从对上。
+    #[must_use]
+    pub fn pending_expectation_ids_for(
+        &self,
+        scope: &ExecutiveScope,
+        limit: usize,
+    ) -> Vec<ExpectationId> {
+        let state = self.state.lock().expect("executive state lock");
+        state
+            .expectations
+            .iter()
+            .filter(|expectation| expectation.status == ExpectationStatus::Pending)
+            .filter(|expectation| {
+                state
+                    .expectation_scopes
+                    .get(&expectation.id)
+                    .is_some_and(|owner| owner == scope || matches!(owner, ExecutiveScope::Global))
+            })
+            .map(|expectation| expectation.id)
+            .take(limit)
+            .collect()
     }
 
     /// Register an expectation with an explicit owner for scoped erasure.
@@ -470,6 +585,78 @@ impl ExecutiveController {
         withdrawn
     }
 
+    /// **这一轮许不许开口。**
+    ///
+    /// 这是 Executive 在表达链上的**唯一裁决入口**，也是"她想说"与"她该说"
+    /// 的分界：判定层回答前者，这里回答后者。判据只有政策四样——有没有落点、
+    /// 负载、冷却、24 小时配额；**冲动强度不参与**，因为"很想说"永远不是
+    /// "可以说"的理由。
+    ///
+    /// 紧急度可以打破冷却与负载这两道"时机不对"的闸门，但**破不了配额**：
+    /// 时机可以商量，上限不行。
+    #[must_use]
+    pub fn evaluate_expression(
+        &self,
+        scope: &ExecutiveScope,
+        request: &ExpressionRequest,
+        now: DateTime<Utc>,
+    ) -> ExpressionVerdict {
+        let policy = self.policy.expression;
+        // 无状态的那一半（落点 / 负载 / 紧急豁免）与主动路径共用同一份判据。
+        let stateless = policy.evaluate(request);
+        if !stateless.is_approved() {
+            return stateless;
+        }
+        let urgent = request.urgency.is_finite() && request.urgency >= policy.urgency_override;
+        // 冷却与配额是"她最近说过几次"，只有 Executive 记着账。
+        if !request.addressed && !urgent {
+            let state = self.state.lock().expect("executive state lock");
+            if let Some(marks) = state.expression_marks.get(scope)
+                && let Some(last) = marks.back()
+                && !cooldown_elapsed(*last, now, policy.cooldown)
+            {
+                return ExpressionVerdict::Veto(ExpressionVetoReason::CooldownActive);
+            }
+        }
+        if let Some(limit) = policy.daily_limit {
+            let state = self.state.lock().expect("executive state lock");
+            let used = state.expression_marks.get(scope).map_or(0, |marks| {
+                marks
+                    .iter()
+                    .filter(|mark| within_quota_window(**mark, now))
+                    .count()
+            });
+            if used >= limit as usize {
+                return ExpressionVerdict::Veto(ExpressionVetoReason::DailyLimitReached);
+            }
+        }
+        ExpressionVerdict::Approve
+    }
+
+    /// 记下"她这一轮真的开了口"。
+    ///
+    /// 冷却与配额都从这一份标记里读出来，所以它必须在**动作真的派发之后**调用，
+    /// 而不是判定批准的时候：一次被模型丢掉、或被投递拒绝的开口没有发生，
+    /// 记成发生会让冷却白白吃掉下一步。
+    pub fn record_expression(&self, scope: &ExecutiveScope, now: DateTime<Utc>) {
+        let mut state = self.state.lock().expect("executive state lock");
+        if !state.expression_marks.contains_key(scope) {
+            state.expression_order.push_back(scope.clone());
+            while state.expression_order.len() > MAX_EXPRESSION_SCOPES {
+                if let Some(expired) = state.expression_order.pop_front() {
+                    state.expression_marks.remove(&expired);
+                }
+            }
+        }
+        let marks = state.expression_marks.entry(scope.clone()).or_default();
+        while marks.len() >= MAX_EXPRESSION_MARKS_PER_SCOPE {
+            marks.pop_front();
+        }
+        marks.push_back(now);
+        let version = &mut state.version;
+        bump(version);
+    }
+
     pub fn record_decision(&self, record: DecisionRecord) -> Result<bool, &'static str> {
         self.record_decision_for_scope(ExecutiveScope::Global, record)
     }
@@ -562,6 +749,9 @@ impl ExecutiveController {
         })
         .expect("validated Executive decision policy must remain valid");
         state.decision_scopes.clear();
+        // 限流标记也是那个人的数据：留着它等于擦除之后她还占着冷却与配额。
+        state.expression_marks.clear();
+        state.expression_order.clear();
         bump(&mut state.version);
     }
 
@@ -617,12 +807,33 @@ impl ExecutiveController {
             }
             changed = true;
         }
+        if state.expression_marks.remove(scope).is_some() {
+            state.expression_order.retain(|existing| existing != scope);
+            changed = true;
+        }
         prune_scope_indexes(&mut state);
         if changed {
             bump(&mut state.version);
         }
         changed
     }
+}
+
+/// 冷却过了吗。
+fn cooldown_elapsed(
+    last: DateTime<Utc>,
+    now: DateTime<Utc>,
+    cooldown: std::time::Duration,
+) -> bool {
+    let Ok(cooldown) = chrono::Duration::from_std(cooldown) else {
+        return true;
+    };
+    now.signed_duration_since(last) >= cooldown
+}
+
+/// 这条标记还在 24 小时配额窗口里吗。
+fn within_quota_window(mark: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(mark) < chrono::Duration::seconds(EXPRESSION_QUOTA_WINDOW_SECS)
 }
 
 impl Default for ExecutiveController {
@@ -659,6 +870,145 @@ fn prune_scope_indexes(state: &mut ExecutiveState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(addressed: bool, urgency: f32) -> super::ExpressionRequest {
+        super::ExpressionRequest {
+            addressed,
+            urgency,
+            deliverable: true,
+            system_load: None,
+        }
+    }
+
+    fn with_policy(expression: super::ExpressionPolicy) -> ExecutiveController {
+        ExecutiveController::new(ExecutivePolicy {
+            decision_record_limit: 32,
+            expectation_limit: 8,
+            expression,
+        })
+        .expect("valid policy")
+    }
+
+    /// **Executive 能否决一个活生生的冲动**，而紧急破不了配额。
+    ///
+    /// 这一条钉的是"Executive 拥有最终行为决策权"：判定层说她很想开口，
+    /// 政策说这一轮不行，结果就是不行——而且紧急度只能打破"时机不对"那两道
+    /// 闸门（冷却、负载），打不破配额。
+    #[test]
+    fn the_executive_vetoes_a_live_impulse() {
+        let now = Utc::now();
+        let scope = ExecutiveScope::Global;
+        // 冷却显式关掉：这一条要钉的是配额，而冷却是一道更近的闸门
+        // （它先判，因为"刚刚才说过"比"今天说够了"更即时）。
+        let executive = with_policy(super::ExpressionPolicy {
+            daily_limit: Some(1),
+            cooldown: std::time::Duration::ZERO,
+            ..super::ExpressionPolicy::default()
+        });
+
+        assert!(
+            executive
+                .evaluate_expression(&scope, &request(false, 0.0), now)
+                .is_approved(),
+            "还没用过配额时该批准"
+        );
+        executive.record_expression(&scope, now);
+
+        let vetoed = executive.evaluate_expression(&scope, &request(false, 0.0), now);
+        assert_eq!(
+            vetoed,
+            super::ExpressionVerdict::Veto(super::ExpressionVetoReason::DailyLimitReached)
+        );
+        assert_eq!(
+            executive.evaluate_expression(&scope, &request(false, 1.0), now),
+            super::ExpressionVerdict::Veto(super::ExpressionVetoReason::DailyLimitReached),
+            "紧急破不了配额：时机可以商量，上限不行"
+        );
+        // 冲她来的话也不破配额——它破的是**不可用**，不是政策。
+        assert!(
+            !executive
+                .evaluate_expression(&scope, &request(true, 1.0), now)
+                .is_approved()
+        );
+    }
+
+    /// 冷却与负载只压**主动**开口，紧急可以破；没有落点是硬否决。
+    #[test]
+    fn cooldown_and_load_only_press_her_own_initiative() {
+        let now = Utc::now();
+        let scope = ExecutiveScope::Global;
+        let executive = with_policy(super::ExpressionPolicy {
+            cooldown: std::time::Duration::from_secs(600),
+            busy_load: 90,
+            ..super::ExpressionPolicy::default()
+        });
+        executive.record_expression(&scope, now - chrono::Duration::seconds(30));
+
+        assert_eq!(
+            executive.evaluate_expression(&scope, &request(false, 0.0), now),
+            super::ExpressionVerdict::Veto(super::ExpressionVetoReason::CooldownActive)
+        );
+        assert!(
+            executive
+                .evaluate_expression(&scope, &request(true, 0.0), now)
+                .is_approved(),
+            "冷却是防她连着冒泡的，不是防她答话的"
+        );
+        assert!(
+            executive
+                .evaluate_expression(&scope, &request(false, 0.9), now)
+                .is_approved(),
+            "够紧急就能打破冷却"
+        );
+
+        let busy = super::ExpressionRequest {
+            addressed: false,
+            urgency: 0.0,
+            deliverable: true,
+            system_load: Some(95),
+        };
+        assert_eq!(
+            executive.evaluate_expression(&scope, &busy, now),
+            super::ExpressionVerdict::Veto(super::ExpressionVetoReason::SystemBusy)
+        );
+
+        let unreachable = super::ExpressionRequest {
+            deliverable: false,
+            ..busy
+        };
+        assert_eq!(
+            executive.evaluate_expression(&scope, &unreachable, now),
+            super::ExpressionVerdict::Veto(super::ExpressionVetoReason::TargetUnavailable),
+            "没有落点是硬否决，负载与紧急都轮不到"
+        );
+    }
+
+    /// 擦除要连限流标记一起清，否则擦掉的人还占着冷却与配额。
+    #[test]
+    fn erasure_clears_the_expression_marks() {
+        let now = Utc::now();
+        let person_id = crate::PersonId::new();
+        let scope = ExecutiveScope::Person { person_id };
+        let executive = with_policy(super::ExpressionPolicy {
+            daily_limit: Some(1),
+            cooldown: std::time::Duration::ZERO,
+            ..super::ExpressionPolicy::default()
+        });
+        executive.record_expression(&scope, now);
+        assert!(
+            !executive
+                .evaluate_expression(&scope, &request(false, 0.0), now)
+                .is_approved()
+        );
+
+        assert!(executive.clear_for_scope_data_erasure(&scope));
+        assert!(
+            executive
+                .evaluate_expression(&scope, &request(false, 0.0), now)
+                .is_approved(),
+            "擦除之后配额与冷却都该从头算"
+        );
+    }
     use crate::model::{CognitiveCapabilitySnapshot, ModelHealth};
     use crate::{
         ActionId, ConversationId, DecisionDisposition, EventId, EventPriority, EventScope,

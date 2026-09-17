@@ -603,20 +603,34 @@ impl ProactiveSystem {
             };
             let signals = initiative_signals(*candidate, grounding, motive)?;
             // **同一套冲动、同一张权重表、同一组阈值。**
-            let assessment = expression.assess(&crate::ExpressionInput {
-                source: crate::ExpressionSource::Initiative(&signals),
-                affect,
-                personality: state.personality,
-                self_assurance: state.self_assurance,
-                relation: None,
-                activations: &[],
-                goals: &[],
-                pending_expectations: 0,
-                conversation: None,
-                prediction_pressure: 0.0,
-                now,
-            });
-            let impulse = assessment.appraisal().impulse();
+            // **政策先裁，判定后判**：主动开口这条路上，"有没有落点 / 负载高不高"
+            // 是政策的事，与"她有多想说"分开。冷却与配额由宿主在更早处挡掉
+            // （见 `decide_with_state` 开头那一段闸门）。
+            let verdict =
+                crate::executive::ExpressionPolicy::default().evaluate(&crate::ExpressionRequest {
+                    addressed: false,
+                    urgency: 0.0,
+                    deliverable: candidate.delivery_available,
+                    system_load: Some(context.system_load()),
+                });
+            let assessment = expression.assess(
+                &crate::ExpressionInput {
+                    source: crate::ExpressionSource::Initiative(&signals),
+                    affect,
+                    personality: state.personality,
+                    self_assurance: state.self_assurance,
+                    relation: None,
+                    activations: &[],
+                    goals: &[],
+                    pending_expectations: 0,
+                    pending_expectation_ids: &[],
+                    conversation: None,
+                    prediction_pressure: 0.0,
+                    now,
+                },
+                verdict,
+            );
+            let impulse = assessment.impulse().strength();
             let salience = (impulse * 100.0).round().clamp(0.0, 100.0) as u8;
             match assessment.decision() {
                 crate::ExpressionDecision::Speak => {
@@ -1074,24 +1088,28 @@ mod tests {
                 .expect("valid activation"),
             ];
             expression
-                .assess(&crate::ExpressionInput {
-                    source: crate::ExpressionSource::Inbound {
-                        event: &event,
-                        attention: crate::AttentionSystem.evaluate(&event),
+                .assess(
+                    &crate::ExpressionInput {
+                        source: crate::ExpressionSource::Inbound {
+                            event: &event,
+                            attention: crate::AttentionSystem.evaluate(&event),
+                        },
+                        affect: AffectState::default(),
+                        personality: None,
+                        self_assurance: crate::SelfAssessment::steady(),
+                        relation: None,
+                        activations: &activations,
+                        goals: &[],
+                        pending_expectations: 0,
+                        pending_expectation_ids: &[],
+                        conversation: None,
+                        prediction_pressure: 0.0,
+                        now: Utc::now(),
                     },
-                    affect: AffectState::default(),
-                    personality: None,
-                    self_assurance: crate::SelfAssessment::steady(),
-                    relation: None,
-                    activations: &activations,
-                    goals: &[],
-                    pending_expectations: 0,
-                    conversation: None,
-                    prediction_pressure: 0.0,
-                    now: Utc::now(),
-                })
-                .appraisal()
+                    crate::ExpressionVerdict::Approve,
+                )
                 .impulse()
+                .strength()
         };
 
         let balanced = crate::ExpressionWeights::default();
@@ -1118,24 +1136,28 @@ mod tests {
         let (motive, grounding, _) = grounding_of(candidate, tuning).expect("有理由");
         let signals = initiative_signals(candidate, grounding, motive).expect("valid");
         let impulse = expression
-            .assess(&crate::ExpressionInput {
-                source: crate::ExpressionSource::Initiative(&signals),
-                affect: AffectState {
-                    social_energy: 0.7,
-                    ..AffectState::default()
+            .assess(
+                &crate::ExpressionInput {
+                    source: crate::ExpressionSource::Initiative(&signals),
+                    affect: AffectState {
+                        social_energy: 0.7,
+                        ..AffectState::default()
+                    },
+                    personality: None,
+                    self_assurance: crate::SelfAssessment::steady(),
+                    relation: None,
+                    activations: &[],
+                    goals: &[],
+                    pending_expectations: 0,
+                    pending_expectation_ids: &[],
+                    conversation: None,
+                    prediction_pressure: 0.0,
+                    now: Utc::now(),
                 },
-                personality: None,
-                self_assurance: crate::SelfAssessment::steady(),
-                relation: None,
-                activations: &[],
-                goals: &[],
-                pending_expectations: 0,
-                conversation: None,
-                prediction_pressure: 0.0,
-                now: Utc::now(),
-            })
-            .appraisal()
-            .impulse();
+                crate::ExpressionVerdict::Approve,
+            )
+            .impulse()
+            .strength();
 
         let ProactiveDecision::ReachOut(opportunity) = ProactiveSystem
             .decide_with_state(

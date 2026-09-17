@@ -76,6 +76,12 @@ impl ExecutiveConfig {
         ExecutivePolicy {
             decision_record_limit: self.decision_record.recent_limit,
             expectation_limit: self.expectation.max_pending_per_scope,
+            // 表达闸门的政策**暂时取默认值**：配置文件里还没有对应字段。
+            // 内核侧已经有 `[executive.expression]` 的全部判据（冷却 / 日限 /
+            // 负载 / 紧急豁免），但把宿主配置接上要另开一轮——见 Phase 3 报告里
+            // "明说没做"的那一节。默认值是"冷却 15 分钟、不设日限、负载 90"，
+            // 也就是说线上行为与这一轮之前一致。
+            expression: yunxi_core::ExpressionPolicy::standard(),
         }
     }
 }

@@ -114,17 +114,18 @@ pub use executive::{
     ExecutivePersistenceError, ExecutivePolicy, ExecutivePolicyError, ExecutiveReasonTag,
     ExecutiveRuntime, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore, ExecutiveStoreFuture,
     Expectation, ExpectationId, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationStore, ExpectationSubject, MAX_REASON_TAGS, MAX_SNAPSHOT_ITEMS, OutgoingSource,
-    ResolvedExpectation, SnapshotExpectation,
+    ExpectationStore, ExpectationSubject, ExpressionPolicy, ExpressionRequest, ExpressionVerdict,
+    ExpressionVetoReason, MAX_REASON_TAGS, MAX_SNAPSHOT_ITEMS, OutgoingSource, ResolvedExpectation,
+    SnapshotExpectation,
 };
 pub use expression::{
-    CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionAuthority,
-    ExpressionBrief, ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionInput,
+    CognitiveParameters, ExpressionAssessment, ExpressionAuthority, ExpressionBrief,
+    ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionImpulse, ExpressionInput,
     ExpressionMotive, ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence,
     ExpressionSilenceReason, ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait,
-    ExpressionWaitReason, ExpressionWeights, InitiativeSignals, InitiativeSuppression,
-    MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
-    expression_authority, is_addressed_to_her,
+    ExpressionWaitReason, ExpressionWeights, ImpulseDisposition, InitiativeSignals,
+    InitiativeSuppression, MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors,
+    RelevanceTable, expression_authority, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,

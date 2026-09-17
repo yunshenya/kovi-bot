@@ -64,6 +64,12 @@ const MAX_EXPECTATION_NOTE_SCOPES: usize = 1_024;
 ///
 /// 它只服务一件事：预期落空时，那笔情绪增量要落在这个人头上。没有它，
 /// "等的人没来"就只会改一处内部压力，而不会真的改变她面对这个人时的情绪。
+/// 表达判定最多记下"她在等哪几条预期"。
+///
+/// 与 `pending_expectation_count_for` 那份计数同源；这里要的是身份而不是数量，
+/// 所以有界地取最旧的几条——`Wait` 只需要说出它在等哪一条。
+const MAX_PENDING_EXPECTATION_IDS: usize = 4;
+
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
 /// 一轮最多列出多少条痕迹来找同一条。
 const MAX_MEMORY_TRACE_LIST: usize = crate::MAX_MEMORY_TRACE_LIST;
@@ -1402,25 +1408,42 @@ impl CognitiveRuntime {
         }
         let now = Utc::now();
         let scope = executive_scope_for_event(event);
-        let assessment = self.expression.assess(&ExpressionInput {
-            source: crate::ExpressionSource::Inbound { event, attention },
-            affect: input.affect,
-            // **她是谁，和"她现在怎么样"一样是判定的输入。** 自模型缺席
-            // （V1 宿主、空快照、`MindInfluenceMode::Disabled`）时是 `None`，
-            // 判定就只按当下状态走——与接线之前逐位相同。
-            personality: input
-                .mind
-                .self_model()
-                .map(crate::PersonalityFactors::from_snapshot),
-            self_assurance: self.calibration.self_assessment(now),
-            relation: input.relation,
-            activations: &input.activated_open_loops,
-            goals: &input.goals,
-            pending_expectations: self.executive.pending_expectation_count_for(&scope),
-            conversation: input.state.conversation.as_ref(),
-            prediction_pressure: self.predictions.pressure_for(&scope, now),
+        // **裁决先于判定**：这一轮许不许开口是 Executive 的事（配额 / 冷却 /
+        // 负载 / 有没有落点），"她有多想说"才是判定的事。两者都会算，但只有
+        // 都点头才轮到模型。
+        //
+        // 入站消息总是"冲她来的"，所以冷却与负载那两道只压主动开口的闸门
+        // 在这里不参与；真正会挡下它的只有配额与落点。
+        let verdict = self.executive.evaluate_expression(
+            &scope,
+            &crate::ExpressionRequest::inbound(target_of_event(event).is_some()),
             now,
-        });
+        );
+        let assessment = self.expression.assess(
+            &ExpressionInput {
+                source: crate::ExpressionSource::Inbound { event, attention },
+                affect: input.affect,
+                // **她是谁，和"她现在怎么样"一样是判定的输入。** 自模型缺席
+                // （V1 宿主、空快照、`MindInfluenceMode::Disabled`）时是 `None`，
+                // 判定就只按当下状态走——与接线之前逐位相同。
+                personality: input
+                    .mind
+                    .self_model()
+                    .map(crate::PersonalityFactors::from_snapshot),
+                self_assurance: self.calibration.self_assessment(now),
+                relation: input.relation,
+                activations: &input.activated_open_loops,
+                goals: &input.goals,
+                pending_expectations: self.executive.pending_expectation_count_for(&scope),
+                pending_expectation_ids: &self
+                    .executive
+                    .pending_expectation_ids_for(&scope, MAX_PENDING_EXPECTATION_IDS),
+                conversation: input.state.conversation.as_ref(),
+                prediction_pressure: self.predictions.pressure_for(&scope, now),
+                now,
+            },
+            verdict,
+        );
         let evidence = self.encoding_evidence(event, attention, input, &assessment, now);
         let encoding = crate::EncodingStrength::compute(
             evidence,
@@ -1462,7 +1485,7 @@ impl CognitiveRuntime {
             emotional_intensity: (input.affect.valence.abs() * 0.6
                 + input.affect.arousal.max(0.0) * 0.4)
                 .clamp(0.0, 1.0),
-            relevance: assessment.appraisal().drive().relevance,
+            relevance: assessment.impulse().drive().relevance,
             prediction_error: self.predictions.pressure_for(&scope, now),
             // 关系重要性取绝对值与张力：**让她难受的人同样值得记住**，
             // 只按"好关系"算会让她忘掉每一次冲突。
@@ -1665,7 +1688,7 @@ impl CognitiveRuntime {
         let mut record =
             crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
         record.reason_tags = vec![crate::ExecutiveReasonTag::ExpressionProtected];
-        record.confidence = pass.assessment.appraisal().impulse();
+        record.confidence = pass.assessment.impulse().strength();
         let _ = self
             .executive
             .record_decision_for_scope(executive_scope_for_event(event), record);
@@ -1680,7 +1703,7 @@ impl CognitiveRuntime {
         let mut record =
             crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
         record.reason_tags = expression_reason_tags(pass.assessment.decision());
-        record.confidence = pass.assessment.appraisal().impulse();
+        record.confidence = pass.assessment.impulse().strength();
         let _ = self
             .executive
             .record_decision_for_scope(executive_scope_for_event(event), record);
@@ -3946,7 +3969,18 @@ fn record_planner_decision(
             .push(crate::ExecutiveReasonTag::ExpressionDropped);
     }
 
-    let _ = executive.record_decision_for_scope(executive_scope_for_event(&input.event), record);
+    let scope = executive_scope_for_event(&input.event);
+    // **真的开了口才记账。** 冷却与 24 小时配额都从这一份标记里读出来，所以它
+    // 记在"计划里确实有一条表达"之后，而不是判定批准的那一刻：一个被模型丢掉
+    // 或被投递拒绝的开口没有发生，记成发生会让冷却白白吃掉下一步。
+    if plan
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, crate::CognitiveIntent::Speak { .. }))
+    {
+        executive.record_expression(&scope, Utc::now());
+    }
+    let _ = executive.record_decision_for_scope(scope, record);
 }
 
 fn decision_action_kind_from_intent(intent: &crate::CognitiveIntent) -> Option<DecisionActionKind> {
@@ -4063,6 +4097,15 @@ fn autonomous_direct_person(input: &PlannerInput) -> Option<PersonId> {
             .as_ref()
             .and_then(|conversation| conversation.active_people.first().copied())
     })
+}
+
+/// 这一轮有没有可投递的落点。
+///
+/// 入站消息的落点就是它自己所在的会话，所以只要有会话作用域就投得出去；
+/// 真正的"这个人现在可达吗"是**派发时**由 `DeliveryResolver` 回答的（见
+/// `arbiter`），这里只回答结构问题。
+fn target_of_event(event: &WorldEvent) -> Option<()> {
+    event.scope().conversation_id().map(|_| ())
 }
 
 fn executive_scope_for_event(event: &WorldEvent) -> ExecutiveScope {

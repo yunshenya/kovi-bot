@@ -32,8 +32,9 @@
 //! [`CognitiveParameters`] 里有名字和口径。散在各处的 `score += 0.17` 才是要避免的东西。
 
 use crate::attention::AttentionResult;
+use crate::executive::ExpectationId;
 use crate::goal::Goal;
-use crate::identity::{ConversationId, PersonId};
+use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
 use crate::memory::EncodingTuning;
 use crate::open_loop::{OpenLoopActivation, OpenLoopTuning};
 use crate::planner::{AffectState, AffectTuning, RelationState};
@@ -435,8 +436,6 @@ pub struct CognitiveParameters {
     pub low_energy_floor: f32,
     /// 紧急到这个程度时，社交电量低也照说。
     pub low_energy_override_urgency: f32,
-    /// 冷却之内，紧急到这个程度才允许打破它。
-    pub cooldown_override_urgency: f32,
     /// 缓一缓时，她给自己定的重新考虑时间。
     pub energy_recovery_delay: Duration,
     /// 同一会话里刚说完话之后的静默窗口。
@@ -499,7 +498,6 @@ impl Default for CognitiveParameters {
             ambient_impulse_ceiling: 0.45,
             low_energy_floor: 0.25,
             low_energy_override_urgency: 0.7,
-            cooldown_override_urgency: 0.6,
             energy_recovery_delay: Duration::from_secs(30 * 60),
             // 15 分钟：与 `AutonomyPolicy::group_cooldown` 同量级，取自现有的
             // 会话节奏，而不是另拍一个数。
@@ -551,7 +549,6 @@ impl CognitiveParameters {
                 "low_energy_override_urgency",
                 self.low_energy_override_urgency,
             ),
-            ("cooldown_override_urgency", self.cooldown_override_urgency),
             ("emotional_valence_weight", self.emotional_valence_weight),
             ("emotional_arousal_weight", self.emotional_arousal_weight),
             ("expected_value_base", self.expected_value_base),
@@ -776,26 +773,57 @@ impl PersonalityFactors {
 /// 详见 [`crate::calibration`]。
 pub type SelfAssurance = crate::SelfAssessment;
 
-/// 一次判定的完整结果：**她有多想说**（[`ExpressionAppraisal`]）与/// 一次判定的完整结果：**她有多想说**（[`ExpressionAppraisal`]）与
+/// 一次判定的完整结果：**她有多想说**（[`ExpressionImpulse`]）与
 /// **她决定怎么办**（[`ExpressionDecision`]）都在这里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpressionAssessment {
-    appraisal: ExpressionAppraisal,
+    impulse: ExpressionImpulse,
     decision: ExpressionDecision,
     /// 这一轮该说的那句话的约束。**总是算好**，因为硬约束层在判定不是
     /// `Speak` 时也要用它（见 [`ExpressionAuthority`]）。
     brief: ExpressionBrief,
+    /// 这次判定里**哪些信号真的响了**。
+    ///
+    /// 六个因子给出"她有多想说"的**量**，这一份给出**为什么**：是有人点了她的名、
+    /// 还是有一件未结之事在拽她、还是情绪上来了。没有它，"冲动 0.42"是一个没有
+    /// 出处的数字——而这条链最常被问的恰恰是"她这次为什么想说/为什么没说"。
+    ///
+    /// 它是一份**投影**（判定过程中顺带记下，不是第二套判据）：有它就答得出
+    /// 出处，去掉它判定结果一个比特都不会变。
+    reasons: Vec<ExpressionReasonTag>,
 }
 
 impl ExpressionAssessment {
     #[must_use]
-    pub const fn appraisal(&self) -> &ExpressionAppraisal {
-        &self.appraisal
+    pub const fn impulse(&self) -> &ExpressionImpulse {
+        &self.impulse
+    }
+
+    /// 冲动与决定合起来落在四种组合里的哪一种（见 [`ImpulseDisposition`]）。
+    ///
+    /// 要一个判据表，是因为"有没有冲动"本身是阈值判断
+    /// （[`ExpressionImpulse::had_impulse`]）——它不该在这里被重新猜一遍。
+    #[must_use]
+    pub fn disposition(&self, params: CognitiveParameters) -> ImpulseDisposition {
+        if !self.impulse.had_impulse(params) {
+            return ImpulseDisposition::NoImpulse;
+        }
+        match self.decision {
+            ExpressionDecision::Speak => ImpulseDisposition::Spoken,
+            ExpressionDecision::Wait(_) => ImpulseDisposition::Waited,
+            ExpressionDecision::Silence(_) => ImpulseDisposition::Silenced,
+        }
     }
 
     #[must_use]
     pub const fn decision(&self) -> &ExpressionDecision {
         &self.decision
+    }
+
+    /// 这次判定里真的响过的信号（去重、有界）。
+    #[must_use]
+    pub fn reasons(&self) -> &[ExpressionReasonTag] {
+        &self.reasons
     }
 
     #[must_use]
@@ -819,11 +847,28 @@ impl ExpressionAssessment {
     }
 }
 
-/// 冲动与风险的分解结果。它只描述状态，不描述决定。
+/// **四段链的第二段：她有多想说，以及这个"想说"是从哪来的。**
+///
+/// ```text
+/// ExpressionDrive（六个理由，各自 0..=1）
+///        ↓  按 ExpressionWeights 折
+/// ExpressionImpulse（一个强度 + 压住它的风险 + 紧急度 + 被未结之事抬高多少）
+///        ↓  Executive 评估
+/// ExpressionDecision（Speak / Wait / Silence）
+/// ```
+///
+/// 这一层只回答"她想不想说"，**不回答"该不该说"**——后者是 executive 与 decision
+/// 的事。分成两层是因为它们会给出相反答案：一个社交电量满格、情绪高涨，但她根本
+/// 没被搭理的场合，冲动可以很高而结论仍然是沉默。
+///
+/// 权重随冲动一起带着（[`Self::weights`]），所以"为什么是 0.42"永远能当场算出来：
+/// 六个理由与那张折表都在手上，不必去别处找一句话解释。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ExpressionAppraisal {
+pub struct ExpressionImpulse {
     drive: ExpressionDrive,
-    impulse: f32,
+    weights: ExpressionWeights,
+    /// 六项按 [`Self::weights`] 折出来的强度，`0..=1`。
+    strength: f32,
     social_risk: f32,
     urgency: f32,
     /// 未结之事把这一条观察抬到多扎眼（0 = 没有抬高）。
@@ -832,17 +877,49 @@ pub struct ExpressionAppraisal {
     personality_influence: f32,
 }
 
-impl ExpressionAppraisal {
+impl ExpressionImpulse {
+    #[must_use]
+    const fn new(
+        drive: ExpressionDrive,
+        weights: ExpressionWeights,
+        strength: f32,
+        social_risk: f32,
+        urgency: f32,
+        attention_escalation: f32,
+        personality_influence: f32,
+    ) -> Self {
+        Self {
+            drive,
+            weights,
+            strength,
+            social_risk,
+            urgency,
+            attention_escalation,
+            personality_influence,
+        }
+    }
+
     #[must_use]
     pub const fn drive(&self) -> ExpressionDrive {
         self.drive
     }
 
+    /// 折出这个强度用的那张权重表。
     #[must_use]
-    pub const fn impulse(&self) -> f32 {
-        self.impulse
+    pub const fn weights(&self) -> ExpressionWeights {
+        self.weights
     }
 
+    /// 冲动的强度（六个理由按 [`Self::weights`] 折出来的结果）。
+    #[must_use]
+    pub const fn strength(&self) -> f32 {
+        self.strength
+    }
+
+    /// 压住她的那份风险。
+    ///
+    /// 它**不是**冲动的第七个理由：风险高不构成"想说"，只构成"不该说"。
+    /// 把它并进 Drive 会让"她为什么想说"与"她为什么没说"混成一个数。
     #[must_use]
     pub const fn social_risk(&self) -> f32 {
         self.social_risk
@@ -863,15 +940,87 @@ impl ExpressionAppraisal {
     pub const fn personality_influence(&self) -> f32 {
         self.personality_influence
     }
+
+    /// 她到底有没有产生表达冲动。这是"想说"与"压根没想接"的分界。
+    #[must_use]
+    pub fn had_impulse(&self, params: CognitiveParameters) -> bool {
+        self.strength >= params.expression_threshold
+    }
+
+    /// 想说是真的，但风险压过了它。这是"想说"与"应该说"的分界。
+    #[must_use]
+    pub fn is_suppressed(&self, params: CognitiveParameters) -> bool {
+        self.social_risk >= self.strength + params.silence_risk_margin
+    }
 }
 
-/// 她决定开口。
+/// 冲动与决定合起来落在**四种组合**里的哪一种。
+///
+/// 前三种在外人看来都是"她没说话"，成因却完全不同：
+///
+/// - [`Self::NoImpulse`]：她压根没想接——省下的模型调用就是这一类的；
+/// - [`Self::Silenced`]：她想说，但判断这一轮不该说；
+/// - [`Self::Waited`]：她想说、也该说，但不是现在（会落成一件未结之事）；
+/// - [`Self::Spoken`]：她想说，而且说了。
+///
+/// 压成一个布尔值，运维侧就再也答不出"她今天为什么这么安静"——而那正是这条链
+/// 最常被问的问题。
+///
+/// 它是一份**投影**（由 [`ExpressionAssessment::disposition`] 当场从冲动与决定
+/// 算出来），不是第二套决策：这里没有独立状态，也就没有第二个真相。名字不叫
+/// `ExpressionOutcome` 是因为那个名字已经归 [`crate::arbiter::ExpressionOutcome`]
+/// ——"这条表达最后投出去了没有"，是下游的另一个问题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpulseDisposition {
+    NoImpulse,
+    Silenced,
+    Waited,
+    Spoken,
+}
+
+impl ImpulseDisposition {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoImpulse => "no_impulse",
+            Self::Silenced => "impulse_silenced",
+            Self::Waited => "impulse_waited",
+            Self::Spoken => "impulse_spoken",
+        }
+    }
+
+    /// 有没有产生过表达冲动。
+    #[must_use]
+    pub const fn has_impulse(self) -> bool {
+        !matches!(self, Self::NoImpulse)
+    }
+}
+
+/// **她决定等一等。**
+///
+/// 它不是"沉默"的别名，而是一个**真状态**：想说、也该说，但不是现在。因此它
+/// 必须答得出四件事——为什么等、什么时候重新考虑、在等谁/等什么、以及当时是
+/// 哪件事触发的。少任何一件，这个状态就只能被当成沉默处理，而"她本来想说的
+/// 那句话"就真的丢了。
+///
+/// 它同时是未结之事的来源：runtime 拿 `summary` 与 `until` 落成一件
+/// [`crate::OpenLoopKind::FollowUp`]，到点后她会带着它重新进入判定——这就是
+/// "Wait 之后还能转 Speak"的实现方式。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpressionWait {
     reason: ExpressionWaitReason,
     until: Option<DateTime<Utc>>,
     summary: String,
     urgency: f32,
+    /// 这个"等一等"是什么时候定下的。
+    created_at: DateTime<Utc>,
+    /// 她是被哪条事件触发的（有事件的那条路才带）。
+    source_event_id: Option<EventId>,
+    /// 她在等哪件未结之事（`DeferredToDeadline` 那一支带着它）。
+    open_loop_id: Option<OpenLoopId>,
+    /// 她在等哪一条预期兑现（`AwaitingOtherPerson` 那一支带着它）。
+    expectation_id: Option<ExpectationId>,
 }
 
 impl ExpressionWait {
@@ -895,6 +1044,35 @@ impl ExpressionWait {
     #[must_use]
     pub const fn urgency(&self) -> f32 {
         self.urgency
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// 触发这次等待的那条事件。
+    #[must_use]
+    pub const fn source_event_id(&self) -> Option<EventId> {
+        self.source_event_id
+    }
+
+    /// 她在等的未结之事。
+    #[must_use]
+    pub const fn open_loop_id(&self) -> Option<OpenLoopId> {
+        self.open_loop_id
+    }
+
+    /// 她在等的预期（"等的人没来"那一支）。
+    #[must_use]
+    pub const fn expectation_id(&self) -> Option<ExpectationId> {
+        self.expectation_id
+    }
+
+    /// 有没有一个"到点重新考虑"的时刻。没有的话，她等的是"下一件相关的事"。
+    #[must_use]
+    pub const fn has_deadline(&self) -> bool {
+        self.until.is_some()
     }
 }
 
@@ -1083,6 +1261,11 @@ pub struct ExpressionInput<'a> {
     pub goals: &'a [Goal],
     /// 仍未结算的预期条数（已按作用域过滤）。
     pub pending_expectations: usize,
+    /// 那几条未结算预期的 id（她"在等什么"的具体所指）。
+    ///
+    /// 计数回答"有几件"，这一份回答"是哪几件"：`Wait` 要记的正是后者——
+    /// 只说"还在等"而说不出等的是哪一条，到点重新评估时就无从对上。
+    pub pending_expectation_ids: &'a [ExpectationId],
     pub conversation: Option<&'a ConversationSnapshot>,
     /// 这一作用域里尚未消退的预测误差压力（见 [`crate::ExpectationLedger`]）。
     pub prediction_pressure: f32,
@@ -1293,9 +1476,17 @@ impl ExpressionSystem {
         self.params
     }
 
-    /// 判定一次。纯函数：同样的输入永远给同样的输出。
+    /// 判定一次：**冲动 → Executive 裁决 → 决定**。
+    ///
+    /// 纯函数（同样的输入与裁决永远给同样的输出），但**裁决是输入的一部分**：
+    /// 判定层不再自己判"许不许说"——配额、冷却、负载都归 [`ExpressionVerdict`]。
+    /// 这条分界就是四段链里 `Impulse → Executive → Decision` 那一跳。
     #[must_use]
-    pub fn assess(&self, input: &ExpressionInput<'_>) -> ExpressionAssessment {
+    pub fn assess(
+        &self,
+        input: &ExpressionInput<'_>,
+        verdict: crate::ExpressionVerdict,
+    ) -> ExpressionAssessment {
         let params = self.params;
         let mut reasons = Vec::new();
 
@@ -1306,25 +1497,26 @@ impl ExpressionSystem {
         let impulse = drive.impulse(params.drive_weights);
         let urgency = urgency_of(input, params);
 
-        let appraisal = ExpressionAppraisal {
+        let impulse = ExpressionImpulse::new(
             drive,
+            params.drive_weights,
             impulse,
             social_risk,
             urgency,
-            attention_escalation: escalation,
-            personality_influence: if input.personality.is_some() {
+            escalation,
+            if input.personality.is_some() {
                 params.trait_influence
             } else {
                 0.0
             },
-        };
-        let decision = self.decide(input, &appraisal, &mut reasons);
+        );
+        let decision = self.decide(input, &impulse, verdict, &mut reasons);
         // 发言单**无条件**算出来：硬约束层需要它在判定不是 `Speak` 时也作数。
         // 没有可投递落点时退回"对当前会话"，那和判定给出的
         // `NoDeliverableTarget` 是一致的——它仍然是一张说明"她想说什么"的单子。
         let brief = brief_of(
             input,
-            &appraisal,
+            &impulse,
             &mut reasons,
             target_of(&input.source).unwrap_or(SpeakTarget::Conversation(
                 input
@@ -1335,16 +1527,18 @@ impl ExpressionSystem {
             )),
         );
         ExpressionAssessment {
-            appraisal,
+            impulse,
             decision,
             brief,
+            reasons,
         }
     }
 
     fn decide(
         &self,
         input: &ExpressionInput<'_>,
-        appraisal: &ExpressionAppraisal,
+        impulse: &ExpressionImpulse,
+        verdict: crate::ExpressionVerdict,
         reasons: &mut Vec<ExpressionReasonTag>,
     ) -> ExpressionDecision {
         let params = self.params;
@@ -1353,8 +1547,8 @@ impl ExpressionSystem {
         if let Some(reason) = hard_silence_of(input) {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
             });
         }
 
@@ -1365,66 +1559,57 @@ impl ExpressionSystem {
 
         // 1. 旁听，而且没有与她有关的未结之事：这条不是在跟她说话。
         if !addressed
-            && appraisal.drive.unresolved < params.expectation_pressure_gain
-            && appraisal.impulse < params.ambient_impulse_ceiling
+            && impulse.drive.unresolved < params.expectation_pressure_gain
+            && impulse.strength < params.ambient_impulse_ceiling
         {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NotForHer,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
+            });
+        }
+
+        // 1.5 **Executive 的裁决。** 政策层在冲动层之上：这一轮配额用完、负载过高、
+        //     冷却没过、或者根本没有落点，那么"她多想说"都不再是问题——
+        //     用户要的优先级是 Hard Stop > MustHandle > Executive > Drive，
+        //     这一道就是 Executive 那一层。
+        if let Some(reason) = verdict.veto_reason() {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: silence_reason_for(reason),
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
             });
         }
 
         // 2. 没有产生表达冲动。
-        if appraisal.impulse < params.expression_threshold {
+        if impulse.strength < params.expression_threshold {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoImpulse,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
             });
         }
 
         // 3. 有冲动，但社交风险压过了它——"想说"与"应该说"的分界。
-        if appraisal.social_risk >= appraisal.impulse + params.silence_risk_margin {
+        if impulse.social_risk >= impulse.strength + params.silence_risk_margin {
             push_reason(reasons, ExpressionReasonTag::HighTension);
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::Suppressed,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
-            });
-        }
-
-        // 4. 刚说过话：同一会话里的冷却。
-        //
-        //    它**只压她自己的主动**，从不压"别人正在跟她说话"。冷却是防她连着
-        //    冒泡的，不是防她答话的：把私聊里的一句问话按冷却驳回去，等于她
-        //    因为三十秒前回过一句话就无视了对方。
-        //
-        //    注意"刚说过话"这件事本来就已经通过 `social_risk` 里的
-        //    `repetition` 参与了判定——那一条对所有人一视同仁。这里的冷却
-        //    是更硬的一道闸，所以它的适用范围必须更窄。
-        if !addressed
-            && cooldown_active(input, params)
-            && appraisal.urgency < params.cooldown_override_urgency
-        {
-            push_reason(reasons, ExpressionReasonTag::RecentExpression);
-            return ExpressionDecision::Silence(ExpressionSilence {
-                reason: ExpressionSilenceReason::AlreadyExpressed,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
             });
         }
 
         // 5. 想说，也该说，但不是现在 → 变成一件未结之事。
-        if let Some(wait) = wait_of(input, appraisal, params, reasons) {
+        if let Some(wait) = wait_of(input, impulse, params, reasons) {
             return ExpressionDecision::Wait(wait);
         }
 
         if target_of(&input.source).is_none() {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoDeliverableTarget,
-                impulse: appraisal.impulse,
-                social_risk: appraisal.social_risk,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
             });
         }
         ExpressionDecision::Speak
@@ -1454,6 +1639,24 @@ fn personality_value(
 fn push_reason(reasons: &mut Vec<ExpressionReasonTag>, reason: ExpressionReasonTag) {
     if !reasons.contains(&reason) {
         reasons.push(reason);
+    }
+}
+
+/// 政策的否决理由落回判定的沉默理由。
+///
+/// 两套词汇表各自服务于不同的读者：`ExpressionVetoReason` 是"政策为什么不许"
+/// （给配置与审计看），`ExpressionSilenceReason` 是"这一轮为什么没说话"
+/// （给诊断面看）。这一处是唯一的转换点。
+fn silence_reason_for(reason: crate::ExpressionVetoReason) -> ExpressionSilenceReason {
+    match reason {
+        crate::ExpressionVetoReason::DailyLimitReached => {
+            ExpressionSilenceReason::DailyLimitReached
+        }
+        crate::ExpressionVetoReason::SystemBusy => ExpressionSilenceReason::SystemBusy,
+        crate::ExpressionVetoReason::CooldownActive => ExpressionSilenceReason::AlreadyExpressed,
+        crate::ExpressionVetoReason::TargetUnavailable => {
+            ExpressionSilenceReason::NoDeliverableTarget
+        }
     }
 }
 
@@ -1812,10 +2015,6 @@ fn repetition_pressure(input: &ExpressionInput<'_>, params: CognitiveParameters)
     (1.0 - elapsed.as_secs_f32() / cooldown).clamp(0.0, 1.0)
 }
 
-fn cooldown_active(input: &ExpressionInput<'_>, params: CognitiveParameters) -> bool {
-    repetition_pressure(input, params) > 0.0
-}
-
 fn urgency_of(input: &ExpressionInput<'_>, params: CognitiveParameters) -> f32 {
     let due = input
         .activations
@@ -1836,7 +2035,7 @@ fn urgency_of(input: &ExpressionInput<'_>, params: CognitiveParameters) -> f32 {
 
 fn wait_of(
     input: &ExpressionInput<'_>,
-    appraisal: &ExpressionAppraisal,
+    impulse: &ExpressionImpulse,
     params: CognitiveParameters,
     reasons: &mut Vec<ExpressionReasonTag>,
 ) -> Option<ExpressionWait> {
@@ -1847,16 +2046,18 @@ fn wait_of(
     //
     //     那个"而且"是关键：等到那件事真的到点了，等待就该结束——否则一条
     //     未结算的预期会把她永久地钉在"再等等"上，那比不开口更糟。
-    if !source_is_for_her(&input.source)
-        && input.pending_expectations > 0
-        && appraisal.urgency <= 0.0
+    if !source_is_for_her(&input.source) && input.pending_expectations > 0 && impulse.urgency <= 0.0
     {
         push_reason(reasons, ExpressionReasonTag::ExpectationPending);
         return Some(ExpressionWait {
             reason: ExpressionWaitReason::AwaitingOtherPerson,
             until: None,
             summary,
-            urgency: appraisal.urgency,
+            urgency: impulse.urgency,
+            created_at: input.now,
+            source_event_id: input.source.event().map(WorldEvent::id),
+            open_loop_id: None,
+            expectation_id: input.pending_expectation_ids.first().copied(),
         });
     }
 
@@ -1871,20 +2072,28 @@ fn wait_of(
             reason: ExpressionWaitReason::DeferredToDeadline,
             until: activation.until(),
             summary: activation.summary().to_owned(),
-            urgency: appraisal.urgency,
+            urgency: impulse.urgency,
+            created_at: input.now,
+            source_event_id: input.source.event().map(WorldEvent::id),
+            open_loop_id: Some(activation.open_loop_id()),
+            expectation_id: None,
         });
     }
 
     // (c) 社交电量低，这件事又不紧急：缓一缓，而不是彻底放弃。
     if input.affect.social_energy < params.low_energy_floor
-        && appraisal.urgency < params.low_energy_override_urgency
+        && impulse.urgency < params.low_energy_override_urgency
     {
         push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
         return Some(ExpressionWait {
             reason: ExpressionWaitReason::LowEnergyMoment,
             until: Some(input.now + chrono::Duration::from_std(params.energy_recovery_delay).ok()?),
             summary,
-            urgency: appraisal.urgency,
+            urgency: impulse.urgency,
+            created_at: input.now,
+            source_event_id: input.source.event().map(WorldEvent::id),
+            open_loop_id: None,
+            expectation_id: None,
         });
     }
 
@@ -1913,11 +2122,11 @@ fn wait_summary(input: &ExpressionInput<'_>) -> String {
 
 fn brief_of(
     input: &ExpressionInput<'_>,
-    appraisal: &ExpressionAppraisal,
+    impulse: &ExpressionImpulse,
     reasons: &mut Vec<ExpressionReasonTag>,
     target: SpeakTarget,
 ) -> ExpressionBrief {
-    let motive = motive_of(input, appraisal);
+    let motive = motive_of(input, impulse);
     let relation = input.relation;
     let warmth = relation
         .map_or(0.0, |state| {
@@ -1926,7 +2135,7 @@ fn brief_of(
         .clamp(0.0, 1.0);
     let tone = ExpressionTone {
         warmth,
-        restraint: appraisal.social_risk.clamp(0.0, 1.0),
+        restraint: impulse.social_risk.clamp(0.0, 1.0),
         energy: ((input.affect.arousal.max(0.0) + input.affect.social_energy) / 2.0)
             .clamp(0.0, 1.0),
     };
@@ -1950,8 +2159,8 @@ fn brief_of(
     ExpressionBrief {
         motive,
         target,
-        urgency: appraisal.urgency,
-        impulse: appraisal.impulse,
+        urgency: impulse.urgency,
+        impulse: impulse.strength,
         tone: if tone.validate() {
             tone
         } else {
@@ -1965,12 +2174,12 @@ fn brief_of(
     }
 }
 
-fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> ExpressionMotive {
+fn motive_of(input: &ExpressionInput<'_>, impulse: &ExpressionImpulse) -> ExpressionMotive {
     // 主动开口：理由由调用方给出（它才是"有据可依"的判官）。
     if let Some(signals) = input.source.initiative() {
         return signals.motive;
     }
-    if appraisal.drive.unresolved > 0.0
+    if impulse.drive.unresolved > 0.0
         && input
             .activations
             .iter()
@@ -2088,6 +2297,7 @@ mod tests {
             activations,
             goals: &[],
             pending_expectations: 0,
+            pending_expectation_ids: &[],
             conversation: None,
             prediction_pressure: 0.0,
             now: Utc::now(),
@@ -2117,7 +2327,10 @@ mod tests {
     fn ambient_chatter_produces_no_impulse() {
         let event = message_event(crate::ConversationKind::Group, false, false, "哈哈哈");
         let activations = Vec::new();
-        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let assessment = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
         let silence = assessment
             .decision()
             .silence()
@@ -2137,7 +2350,10 @@ mod tests {
             "我今天辞职了。",
         );
         let activations = Vec::new();
-        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let assessment = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
         assert!(
             assessment.is_speak(),
             "私聊必须换来一次开口，实际 {:?}",
@@ -2179,7 +2395,8 @@ mod tests {
             curiosity: 0.7,
         };
 
-        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        let assessment =
+            ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         let silence = assessment.decision().silence().expect("张力拉满时不该开口");
         assert_eq!(silence.reason(), ExpressionSilenceReason::Suppressed);
         assert!(
@@ -2207,7 +2424,8 @@ mod tests {
             },
         };
         view.pending_expectations = 1;
-        let waiting = ExpressionSystem::with_defaults().assess(&view);
+        let waiting =
+            ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         let wait = waiting.decision().wait().expect("时机不对应当 Wait");
         assert_eq!(wait.reason(), ExpressionWaitReason::AwaitingOtherPerson);
         assert!(!waiting.decision().calls_the_model());
@@ -2223,7 +2441,8 @@ mod tests {
                 .expect("the inbound source always carries its attention"),
         };
         due_view.pending_expectations = 1;
-        let speaking = ExpressionSystem::with_defaults().assess(&due_view);
+        let speaking =
+            ExpressionSystem::with_defaults().assess(&due_view, crate::ExpressionVerdict::Approve);
         assert!(
             speaking.is_speak(),
             "到点之后应当开口，实际 {:?}",
@@ -2242,7 +2461,8 @@ mod tests {
                 .expect("valid"),
         ];
         let view = input(&event, &activations);
-        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        let assessment =
+            ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         let wait = assessment.decision().wait().expect("还没到点就该等");
         assert_eq!(wait.reason(), ExpressionWaitReason::DeferredToDeadline);
         assert_eq!(wait.until(), Some(due));
@@ -2260,7 +2480,10 @@ mod tests {
         message.stop_requested = true;
         event = WorldEvent::message_received(EventPriority::Normal, message);
         let activations = Vec::new();
-        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let assessment = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
         assert_eq!(
             assessment
                 .decision()
@@ -2327,7 +2550,29 @@ mod tests {
             tension: 0.0,
         });
         view.now = now;
-        let assessment = ExpressionSystem::with_defaults().assess(&view);
+
+        // **冷却是 Executive 的裁决，不是判定的结论。** 判定层只回答"她有多想说"，
+        // 这一条测试因此分两半：先问 Executive 许不许开口，再把它喂给判定。
+        let executive = crate::ExecutiveController::default();
+        let scope = crate::ExecutiveScope::Conversation { conversation_id };
+        executive.record_expression(&scope, now - chrono::Duration::seconds(30));
+        let verdict = executive.evaluate_expression(
+            &scope,
+            &crate::ExpressionRequest {
+                addressed: false,
+                urgency: 0.0,
+                deliverable: true,
+                system_load: None,
+            },
+            now,
+        );
+        assert_eq!(
+            verdict,
+            crate::ExpressionVerdict::Veto(crate::ExpressionVetoReason::CooldownActive),
+            "刚说过话就不该再主动开口"
+        );
+
+        let assessment = ExpressionSystem::with_defaults().assess(&view, verdict);
         assert_eq!(
             assessment
                 .decision()
@@ -2336,6 +2581,11 @@ mod tests {
             Some(ExpressionSilenceReason::AlreadyExpressed)
         );
         assert!(!assessment.decision().calls_the_model());
+
+        // 冲她来的话不受冷却影响：Executive 那道闸只压主动开口。
+        let addressed =
+            executive.evaluate_expression(&scope, &crate::ExpressionRequest::inbound(true), now);
+        assert!(addressed.is_approved(), "答话不该被自己的冷却挡住");
     }
 
     /// **被搭话永远不被冷却压住。**
@@ -2372,7 +2622,9 @@ mod tests {
         view.conversation = Some(&conversation);
         view.now = now;
         assert!(
-            ExpressionSystem::with_defaults().assess(&view).is_speak(),
+            ExpressionSystem::with_defaults()
+                .assess(&view, crate::ExpressionVerdict::Approve)
+                .is_speak(),
             "五秒前说过话不该让她无视一句私聊"
         );
     }
@@ -2382,15 +2634,19 @@ mod tests {
     fn an_activated_loop_escalates_attention_and_the_drive() {
         let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
         let quiet = Vec::new();
-        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &quiet));
+        let baseline = ExpressionSystem::with_defaults()
+            .assess(&input(&event, &quiet), crate::ExpressionVerdict::Approve);
 
         let activations = vec![activation(crate::OpenLoopId::new(), 0.9, true)];
-        let escalated = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let escalated = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
 
-        assert!(escalated.appraisal().attention_escalation() > 0.0);
-        assert!(escalated.appraisal().drive().relevance > baseline.appraisal().drive().relevance);
-        assert!(escalated.appraisal().drive().unresolved > baseline.appraisal().drive().unresolved);
-        assert!(escalated.appraisal().impulse() > baseline.appraisal().impulse());
+        assert!(escalated.impulse().attention_escalation() > 0.0);
+        assert!(escalated.impulse().drive().relevance > baseline.impulse().drive().relevance);
+        assert!(escalated.impulse().drive().unresolved > baseline.impulse().drive().unresolved);
+        assert!(escalated.impulse().strength() > baseline.impulse().strength());
     }
 
     /// **她是谁，和"她现在怎么样"一样是判定的输入。**
@@ -2417,27 +2673,27 @@ mod tests {
         let mut with_shy = input(&event, &activations);
         with_shy.personality = Some(shy);
 
-        let without = system.assess(&without);
-        let with_bold = system.assess(&with_bold);
-        let with_shy = system.assess(&with_shy);
+        let without = system.assess(&without, crate::ExpressionVerdict::Approve);
+        let with_bold = system.assess(&with_bold, crate::ExpressionVerdict::Approve);
+        let with_shy = system.assess(&with_shy, crate::ExpressionVerdict::Approve);
 
         assert_eq!(
-            without.appraisal().personality_influence(),
+            without.impulse().personality_influence(),
             0.0,
             "没有自模型时，人格不该凭空参与"
         );
-        assert!(with_bold.appraisal().personality_influence() > 0.0);
+        assert!(with_bold.impulse().personality_influence() > 0.0);
         assert!(
-            with_bold.appraisal().impulse() > without.appraisal().impulse(),
+            with_bold.impulse().strength() > without.impulse().strength(),
             "外向那一套应当让她更想说：{} vs {}",
-            with_bold.appraisal().impulse(),
-            without.appraisal().impulse()
+            with_bold.impulse().strength(),
+            without.impulse().strength()
         );
         assert!(
-            with_shy.appraisal().impulse() < without.appraisal().impulse(),
+            with_shy.impulse().strength() < without.impulse().strength(),
             "含蓄那一套应当让她更不想说：{} vs {}",
-            with_shy.appraisal().impulse(),
-            without.appraisal().impulse()
+            with_shy.impulse().strength(),
+            without.impulse().strength()
         );
         // 三档都还是"该说"——人格移动的是门槛附近的判断，不是把私聊变成不回。
         assert!(with_bold.is_speak() && without.is_speak() && with_shy.is_speak());
@@ -2448,7 +2704,10 @@ mod tests {
     fn an_absent_self_model_changes_nothing() {
         let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
         let activations = Vec::new();
-        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let baseline = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
 
         // 把 `trait_influence` 调到两个极端：没有自模型时它都不该起作用。
         for influence in [0.0_f32, 1.0] {
@@ -2459,13 +2718,13 @@ mod tests {
             let system = ExpressionSystem::new(params).expect("valid parameters");
             let mut view = input(&event, &activations);
             view.personality = None;
-            let assessment = system.assess(&view);
+            let assessment = system.assess(&view, crate::ExpressionVerdict::Approve);
             assert_eq!(
-                assessment.appraisal().impulse(),
-                baseline.appraisal().impulse(),
+                assessment.impulse().strength(),
+                baseline.impulse().strength(),
                 "trait_influence={influence} 在没有自模型时不该改变任何东西"
             );
-            assert_eq!(assessment.appraisal().personality_influence(), 0.0);
+            assert_eq!(assessment.impulse().personality_influence(), 0.0);
         }
     }
 
@@ -2487,20 +2746,20 @@ mod tests {
         let mut perfect = input(&event, &activations);
         perfect.self_assurance = confident_assessment();
 
-        let unknown = system.assess(&no_samples);
-        let poor = system.assess(&poor);
-        let perfect = system.assess(&perfect);
+        let unknown = system.assess(&no_samples, crate::ExpressionVerdict::Approve);
+        let poor = system.assess(&poor, crate::ExpressionVerdict::Approve);
+        let perfect = system.assess(&perfect, crate::ExpressionVerdict::Approve);
 
         assert!(
-            poor.appraisal().drive().expected_value < unknown.appraisal().drive().expected_value,
+            poor.impulse().drive().expected_value < unknown.impulse().drive().expected_value,
             "最近老判断错，她开口的期望价值必须降下来"
         );
         assert_eq!(
-            perfect.appraisal().drive().expected_value,
-            unknown.appraisal().drive().expected_value,
+            perfect.impulse().drive().expected_value,
+            unknown.impulse().drive().expected_value,
             "校准满分与没有样本都不该打折"
         );
-        assert!(poor.appraisal().impulse() < unknown.appraisal().impulse());
+        assert!(poor.impulse().strength() < unknown.impulse().strength());
         assert!(
             poor.is_speak(),
             "判断力差不该把一句私聊判成不回——该收敛，不该闭嘴"
@@ -2548,13 +2807,17 @@ mod tests {
     fn unknown_assurance_leaves_every_factor_alone() {
         let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
         let activations = Vec::new();
-        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let baseline = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
         let mut view = input(&event, &activations);
         view.self_assurance = SelfAssessment::steady();
-        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        let assessment =
+            ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         assert_eq!(
-            assessment.appraisal().impulse(),
-            baseline.appraisal().impulse()
+            assessment.impulse().strength(),
+            baseline.impulse().strength()
         );
         assert_eq!(SelfAssessment::steady().confidence_factor(), 1.0);
         assert_eq!(SelfAssessment::steady().confidence(), None);
