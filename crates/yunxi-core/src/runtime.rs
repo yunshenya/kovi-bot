@@ -1629,6 +1629,58 @@ impl CognitiveRuntime {
         }
     }
 
+    /// **未结之事抬知觉。** 在注意力闸门之前问一句"有没有一件没做完的事跟这条有关"。
+    ///
+    /// 为什么必须在闸门**之前**：本身就是 `Ignore` / `ObserveOnly` 的事件，原先在
+    /// 闸门处直接返回，永远走不到后面那段"装载未结之事、算激活度"。于是一条提到
+    /// 旧事的普通群聊消息，恰恰在她最该被提醒的时候被丢掉——这正是"未完成的事"
+    /// 该有的作用没落到 attention 上的原因。
+    ///
+    /// 代价是有界的：只在**本来就要被丢掉**的那一分支上多读一次未结之事（上限
+    /// 32 条），够扎眼的事件一次都不多花。抬起来的上限是 `Attend`，永远不会变成
+    /// `MustHandle`（见 [`crate::open_loop::escalate_attention`]）。
+    async fn attention_with_unfinished_business(
+        &self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+    ) -> AttentionResult {
+        if attention.should_invoke_planner() {
+            return attention;
+        }
+        let Some(services) = self.services.as_ref() else {
+            return attention;
+        };
+        // 没有正文的事件（心跳、工具结果）没有"相关"可言：拿什么跟未结之事比？
+        let Some(text) = event
+            .kind()
+            .message_text()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return attention;
+        };
+        let owner = open_loop_owner_for_event(event);
+        let Ok(loops) = services.open_loops.list(&owner, 32).await else {
+            // 读失败就当没有未结之事：它是加分项，不该让这一轮出岔子。
+            return attention;
+        };
+        let now = Utc::now();
+        // **只让"现在就在跑"的那些参与**：等待中的时点还没到（它不该在这一轮
+        // 抬任何东西），终态的更不该。这一句就是"什么算还没做完"的唯一判据——
+        // 抬知觉这边不另写一套 `status` 判断。
+        let unfinished = loops
+            .iter()
+            .filter(|open_loop| open_loop.lifecycle_at(now).is_unfinished())
+            .cloned()
+            .collect::<Vec<_>>();
+        let activations = crate::activate_open_loops(
+            &unfinished,
+            text,
+            now,
+            self.expression.parameters().open_loop,
+        );
+        crate::open_loop::escalate_attention(attention, &activations)
+    }
+
     /// 表达闸门的**判定链**：这一轮到底放不放模型过去。
     ///
     /// 三层，顺序就是优先级（见 [`crate::ExpressionAuthority`]）：
@@ -2479,7 +2531,7 @@ impl CognitiveRuntime {
     ) -> Result<PlannedProcessingOutcome, PlannerError> {
         let planner_event = event.clone();
         let observed = self.process_event(event);
-        let ProcessingOutcome::Observed(observation) = observed else {
+        let ProcessingOutcome::Observed(mut observation) = observed else {
             return Ok(match observed {
                 ProcessingOutcome::RejectedEvent { event, error } => {
                     PlannedProcessingOutcome::RejectedEvent { event, error }
@@ -2490,6 +2542,11 @@ impl CognitiveRuntime {
                 ProcessingOutcome::Observed(_) => unreachable!("observed outcome matched above"),
             });
         };
+        // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
+        // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
+        observation.attention = self
+            .attention_with_unfinished_business(&planner_event, observation.attention)
+            .await;
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
@@ -2621,7 +2678,7 @@ impl CognitiveRuntime {
     ) -> Result<PlannedProcessingOutcome, PlannerError> {
         let planner_event = event.clone();
         let observed = self.process_event(event);
-        let observation = match observed {
+        let mut observation = match observed {
             ProcessingOutcome::Observed(observation) => observation,
             ProcessingOutcome::RejectedEvent { event, error } => {
                 return Ok(PlannedProcessingOutcome::RejectedEvent { event, error });
@@ -2642,6 +2699,11 @@ impl CognitiveRuntime {
                 feedback: Vec::new(),
             });
         }
+        // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
+        // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
+        observation.attention = self
+            .attention_with_unfinished_business(&planner_event, observation.attention)
+            .await;
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
@@ -6046,6 +6108,79 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// **普通事件不会创建 durable Goal，哪怕这一轮的计划里明确写了一个目的。**
+    ///
+    /// 这是"Goal 提供长期方向、不由普通事件反复生成"的落点。两侧一起断言，才
+    /// 排除"压根没提 goal"这种巧合：
+    ///
+    /// - 计划里那个 `goal` **确实**进了这一趟任务的记忆（探针在后续轮次里看得到它）；
+    /// - 但 durable 目标账本**一次写入都没有**（`created_owners` 为空）。
+    ///
+    /// 通道是存在的（`StateUpdateProposal::StartGoal`），只是没有任何东西构造它；
+    /// 一旦将来有人在 planner 那条路上接上它，这一条就会红。
+    #[tokio::test]
+    async fn an_ordinary_turn_never_creates_a_durable_goal() {
+        let conversation_id = ConversationId::new();
+        let probe = Arc::new(TaskShapeProbe::default());
+        let goals = Arc::new(TestGoalStore::default());
+        let (handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig {
+                task_budget: crate::TaskBudget {
+                    max_rounds: 3,
+                    ..crate::TaskBudget::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            CoreServices::new(Arc::clone(&probe) as Arc<dyn ModelBackend>)
+                .with_goals(Arc::clone(&goals) as Arc<dyn crate::GoalStore>),
+        )
+        .expect("valid runtime");
+        assert_eq!(
+            handle
+                .submit(direct_message(conversation_id, PersonId::new()))
+                .await,
+            Ok(Admission::Accepted)
+        );
+        let mut capabilities = EnvironmentCapabilities::all();
+        capabilities.actions.push(crate::ActionDescriptor::tool(
+            "web.search",
+            crate::EffectScope::read(),
+            false,
+        ));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+
+        while let Some(round) = runtime
+            .process_next_with_planner_and_actions(&arbiter, &AlwaysFailingPort)
+            .await
+        {
+            let Ok(PlannedProcessingOutcome::Planned { actions, .. }) = round else {
+                break;
+            };
+            if actions.is_empty() {
+                break;
+            }
+        }
+
+        // ① 计划里的目的确实成了这一趟任务的目的。
+        let probe_seen = probe.seen.lock().expect("probe lock");
+        assert!(
+            probe_seen
+                .iter()
+                .any(|round| round.goal.as_deref() == Some("查清楚这件事")),
+            "任务级目的该进任务工作记忆，探针却没见过它"
+        );
+        drop(probe_seen);
+        // ② 长期目标账本一次都没被写过。
+        assert!(
+            goals.created_owners.lock().expect("goal lock").is_empty(),
+            "普通事件不该创建 durable Goal"
+        );
     }
 
     /// Fails every tool call, so the task keeps repeating one failing call.

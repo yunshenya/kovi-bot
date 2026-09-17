@@ -25,6 +25,40 @@
 //! 或等待的那一轮，模型一次都不会被调用，而且这个方向是**单向**的：Core
 //! 可以说不，模型没有机会让 Core 重新问它一次。
 //!
+//! # 四种"未来 / 过去"的东西，不要混
+//!
+//! 它们是四个不同的类型、四个不同的 owner，各自回答一个不同的问题。
+//! **这份表是唯一定义处**；四个模块的类型文档只指过来，不各写一份。
+//!
+//! | 类型 | 回答的问题 | 时间朝向 | 谁写 | 谁结算 |
+//! |---|---|---|---|---|
+//! | [`Goal`] | **我希望未来达到什么** | 未来（长期方向） | 人 / 会话 / 宿主的目标账本（`GoalStore`） | 人（完成 / 暂停 / 取消），Core 只管状态机不合法就拒 |
+//! | [`OpenLoop`] | **我已经开始、但还没做完的事** | 从现在指向未来，且**现在仍占着认知资源** | Core（表达等待落成 FollowUp、宿主记承诺、感知层记到期） | 做了、放弃了、或错过了 |
+//! | [`Expectation`](executive::Expectation) | **我预测接下来会发生什么** | 从现在指向**某个具体事件** | Core（每轮派发动作前自动登记） | 那个事件来了 / 到点了没来 / 被否定 / 她自己撤回 |
+//! | [`Memory`] | **过去发生过什么** | 过去 | 宿主落档 + 归纳（见 [`memory_trace`]） | 不结算：只会衰减、被强化、被淘汰 |
+//!
+//! 四条最容易混的界线：
+//!
+//! - **Goal 与 OpenLoop**：Goal 是**方向**（"把那本书写完"），OpenLoop 是**手上
+//!   这件没做完的事**（"他答应今晚回话，还没回"）。一件事做完了，Goal 可能还在；
+//!   OpenLoop 了结不改变任何 Goal。
+//! - **OpenLoop 与 Expectation**：OpenLoop 说的是"我还有事没了"，Expectation 说的是
+//!   "我猜接下来会发生某件事"。**等一个结果**会同时有两者：OpenLoop 记"我在等"，
+//!   Expectation 记"我猜他会回话"。前者的了结由人或 Core 决定，后者的了结由**现实**
+//!   决定——现实没来，预期就作废，但那件事还在她手上。
+//! - **Expectation 与 Memory**：只有现实发生之后才有记忆；预期是**事前**写下的赌注，
+//!   它的价值恰恰在于事后能对账（见 [`prediction`] 的 `PredictionError`）。
+//! - **OpenLoop 与 Memory**：未结之事**不是**记忆条目。它可以将来变成一条记忆
+//!   （做完了、或有结论了），但在此之前它影响的是 attention / 表达 / 召回，
+//!   而不是"她记得什么"。
+//!
+//! 一条红线：**未结之事不等于必须回复**。它最多把一条事件的知觉抬到 `Attend`
+//! （见 [`attention::AttentionDisposition`]），永远不会把它抬到 `MustHandle`——
+//! 那一路是"这话是冲她说的"独占的。
+//!
+//! 这一阶段（Phase 5）**不引入** SelfModel / Thought：自我模型与"她自己在想什么"
+//! 是另外两件事，混进这条链只会让四者边界重新变糊。
+
 //! 所有"她多容易开口、多容易淡下去"的数字集中在 [`CognitiveParameters`] 里，
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
@@ -163,8 +197,9 @@ pub use model::*;
 pub use open_loop::{
     DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
     MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
-    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopTuning,
-    OpenLoopTuningError, OpenLoopValidationError, activate_open_loops, world_loop_draft,
+    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopOwner,
+    OpenLoopStatus, OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError,
+    activate_open_loops, world_loop_draft,
 };
 pub use planner::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,

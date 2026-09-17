@@ -1,8 +1,24 @@
-//! Platform-neutral prospective memory ("open loop") domain types.
+//! Platform-neutral "unfinished business" (open loop) domain types.
+//!
+//! **它不是记忆条目**："前瞻记忆"这个旧称容易让人以为它属于 `crate::Memory`，
+//! 实际上它只影响 attention / 表达 / 召回，不进"她记得什么"。
 //!
 //! An open loop is an internal future attention point.  It is deliberately
 //! separate from reminders: a reminder is a user-mandated delivery task,
 //! while an open loop only creates a future observation for the Core.
+//!
+//! **它是四种"未来 / 过去"的东西之一**：OpenLoop 是"我已经开始、但还没做完的
+//! 事"——重点在**它现在仍占着认知资源**，而不是"我预测什么会发生"（那是
+//! [`crate::executive::Expectation`]）、也不是"我希望达到什么"（那是
+//! [`crate::Goal`]）。四者界线见 crate 文档的「四种"未来 / 过去"的东西，不要混」。
+//!
+//! 两条它自己的红线：
+//!
+//! - **未结之事不等于必须回复。** 它最多把一条事件的知觉抬到 `Attend`
+//!   （见 [`OpenLoop::lifecycle_at`] 的产物如何被消费），永远不会抬到
+//!   `MustHandle`——那一路是"这话是冲她说的"独占的。
+//! - **它不是记忆条目。** 它影响 attention / 表达 / 召回，但不进"她记得什么"；
+//!   做完了才可能变成一条记忆。
 
 use crate::identity::{ConversationId, MessageId, OpenLoopId, PersonId};
 use chrono::{DateTime, Utc};
@@ -128,6 +144,93 @@ impl OpenLoopStatus {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Resolved | Self::Expired | Self::Cancelled)
+    }
+}
+
+/// 未结之事把知觉抬起来所需要的激活度。
+///
+/// 取在"确实跟这一轮有关、而且已经到点"的量级上：`due_boost` 是 0.55，光到点
+/// 还差一点，得再加上话题相关或够老才够得着。这样"她手上有一堆事"不会让每条
+/// 群聊都进规划。
+pub const ATTENTION_ESCALATION_ACTIVATION: f32 = 0.6;
+
+/// 被抬起来的那一档的显著性，与 [`crate::attention`] 里 `Attend` 的取值一致。
+const ESCALATED_ATTENTION_SALIENCE: u8 = 70;
+
+/// **未结之事把这一轮的知觉抬一档。**
+///
+/// 用途只有一条：一条本身不够扎眼的消息，如果跟她手上某件没做完的事有关，
+/// 不该在注意力闸门处被丢掉。这是"未完成的事会提高 attention"的落点。
+///
+/// 三条不许越过的界线：
+///
+/// - **只抬不压**：本来就已经 `Attend` / `MustHandle` 的原样返回。
+/// - **最多抬到 `Attend`**：永远不会产出 `MustHandle`。"她有件没做完的事"不是
+///   "这话是冲她说的"，把它升格成必须处理，等于让任何一条提到旧事的群聊都
+///   逼她开口。
+/// - **要真的到点且够扎眼**（[`ATTENTION_ESCALATION_ACTIVATION`]）：光"手上有事"
+///   不算，否则她永远在被打扰。
+#[must_use]
+pub fn escalate_attention(
+    base: crate::attention::AttentionResult,
+    activations: &[OpenLoopActivation],
+) -> crate::attention::AttentionResult {
+    use crate::attention::{AttentionDisposition, AttentionReason};
+    if !matches!(
+        base.disposition,
+        AttentionDisposition::Ignore | AttentionDisposition::ObserveOnly
+    ) {
+        return base;
+    }
+    let unfinished = activations.iter().any(|activation| {
+        activation.due() && activation.activation() >= ATTENTION_ESCALATION_ACTIVATION
+    });
+    if !unfinished {
+        return base;
+    }
+    crate::attention::AttentionResult {
+        disposition: AttentionDisposition::Attend,
+        reason: AttentionReason::RelevantEvent,
+        salience: base.salience.max(ESCALATED_ATTENTION_SALIENCE),
+    }
+}
+
+/// 一件未结之事的**生命周期阶段**（[`OpenLoop::lifecycle_at`] 的产物）。
+///
+/// 它把"这件事现在算哪一段"说清楚，好让 attention / 表达 / 召回各自按阶段取用，
+/// 而不是各自去解释 `status` 加 `due_at` 的组合。**它不是持久化状态**：
+/// 落库的仍然只有 [`OpenLoopStatus`] 那五个值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenLoopLifecycle {
+    /// 到点了（或本就没有时点），现在占着认知资源。
+    Active,
+    /// 在等一个尚未到来的时点。
+    Waiting,
+    /// 了结了。
+    Completed,
+    /// 她（或宿主）主动放弃。
+    Abandoned,
+    /// 错过了，且不再复活。
+    Expired,
+}
+
+impl OpenLoopLifecycle {
+    /// 还在跑吗（
+    /// [`Active`](Self::Active) 或 [`Waiting`](Self::Waiting)）。
+    #[must_use]
+    pub const fn is_unfinished(self) -> bool {
+        matches!(self, Self::Active | Self::Waiting)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+            Self::Abandoned => "abandoned",
+            Self::Expired => "expired",
+        }
     }
 }
 
@@ -583,6 +686,47 @@ impl OpenLoop {
         })
     }
 
+    /// **这件未结之事现在处在生命周期的哪一段。**
+    ///
+    /// 它是 `(status, due_at, now)` 的一个**投影**，不是第六个持久化状态：库里的
+    /// `status` 列只有 `open/triggered/resolved/expired/cancelled` 五个取值（宿主
+    /// 那份 DDL 的 CHECK 就是照它写的），再加一个状态要迁移一遍数据。
+    ///
+    /// 六种语义落成五段，外加一条说明：
+    ///
+    /// | 语义 | 这里的表达 |
+    /// |---|---|
+    /// | Created | **不是一个独立阶段**：一件未结之事被记下的那一刻就在跑。落库之前
+    /// |         | 的形态是 [`OpenLoopDraft`]，那才是"创建"。硬造一个"已创建但未生效"
+    /// |         | 的状态只会让每个读它的人多问一句"那它到底算不算数" |
+    /// | Active | 到点了（或本来就没有时点），现在占着认知资源 |
+    /// | Waiting | 在等一个**尚未到来**的时点（`defer` 之后就是这一段） |
+    /// | Completed | 了结了 |
+    /// | Abandoned | 她（或宿主）主动放弃 |
+    /// | Expired | 错过了，且不再复活 |
+    ///
+    /// `Waiting` 与 `Active` 的区别就是 `due_at` 在不在未来——这正是
+    /// [`Self::deferred`] 与 `activate_open_loops` 各自读的那个字段，所以这条投影
+    /// 与判定用的是同一份真相，不是另写一套。
+    #[must_use]
+    pub fn lifecycle_at(&self, now: DateTime<Utc>) -> OpenLoopLifecycle {
+        match self.status {
+            OpenLoopStatus::Resolved => OpenLoopLifecycle::Completed,
+            OpenLoopStatus::Cancelled => OpenLoopLifecycle::Abandoned,
+            OpenLoopStatus::Expired => OpenLoopLifecycle::Expired,
+            OpenLoopStatus::Open | OpenLoopStatus::Triggered => match self.due_at {
+                Some(due_at) if due_at > now => OpenLoopLifecycle::Waiting,
+                _ => OpenLoopLifecycle::Active,
+            },
+        }
+    }
+
+    /// 还在等她做点什么吗（即"活跃或等待"，未终结）。
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool {
+        !self.status.is_terminal()
+    }
+
     pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
         self.is_active() && self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
@@ -649,7 +793,7 @@ pub struct OpenLoopTuning {
     pub due_boost: f32,
     /// 这一轮的话正好说到它头上时额外抬多少。
     ///
-    /// 这是"用户重新出现 → 旧 expectation 被激活"的主通道：他回来说的第一句
+    /// 这是"用户重新出现 → 她那件没做完的事被激活"的主通道：他回来说的第一句
     /// 话不必与那件事字面相同，只要够相关（`lexical_relevance`）就会被拽起来。
     pub topic_boost: f32,
     /// 等了多久之后她开始反复想起它。
@@ -1267,5 +1411,214 @@ mod tests {
             serde_json::from_str::<OpenLoop>(&encoded).expect("deserialize"),
             item
         );
+    }
+    /// **一件未结之事的生命周期：创建 → 等待 → 活跃 → 了结 / 放弃 / 过期。**
+    ///
+    /// 六种语义落成五段（`Created` 不是独立阶段，见 [`OpenLoop::lifecycle_at`]），
+    /// 这一条把它们逐段走一遍。
+    #[test]
+    fn the_lifecycle_covers_waiting_completion_abandonment_and_expiry() {
+        let now = Utc::now();
+        let owner = OpenLoopOwner::Conversation(crate::ConversationId::new());
+        let draft = OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "他答应今晚回话")
+            .expect("valid draft")
+            .with_due_at(Some(now + Duration::hours(3)));
+        let loop_ = OpenLoop::from_draft(OpenLoopId::new(), &draft, now).expect("valid loop");
+
+        // ① 创建即活跃？不——它有一个**尚未到来**的时点，所以是"等待中"。
+        assert_eq!(loop_.lifecycle_at(now), OpenLoopLifecycle::Waiting);
+        assert!(loop_.lifecycle_at(now).is_unfinished());
+        assert!(loop_.is_active(), "等待中仍然是活跃的未结之事");
+
+        // ② 到点了：同一件未结之事转入 Active，不需要任何写入。
+        assert_eq!(
+            loop_.lifecycle_at(now + Duration::hours(4)),
+            OpenLoopLifecycle::Active
+        );
+
+        // ③ 没有时点的那种（"等他回话"没有截止）一直是 Active。
+        let waiting_forever =
+            OpenLoop::from_draft(OpenLoopId::new(), &draft.clone().with_due_at(None), now)
+                .expect("valid loop");
+        assert_eq!(waiting_forever.lifecycle_at(now), OpenLoopLifecycle::Active);
+
+        // ④ 持续存在：判定是纯函数，读多少次都一样，也不会把它读掉。
+        assert_eq!(
+            loop_.lifecycle_at(now + Duration::hours(4)),
+            loop_.lifecycle_at(now + Duration::hours(5))
+        );
+        assert!(loop_.is_unfinished(), "没有谁碰它，它就一直在");
+
+        // ⑤ 了结 / ⑥ 放弃 / ⑦ 过期：三个终态各有自己的名字。
+        assert_eq!(
+            loop_
+                .clone()
+                .transition(OpenLoopStatus::Resolved, now)
+                .expect("resolvable")
+                .lifecycle_at(now),
+            OpenLoopLifecycle::Completed
+        );
+        assert_eq!(
+            loop_
+                .clone()
+                .transition(OpenLoopStatus::Cancelled, now)
+                .expect("cancellable")
+                .lifecycle_at(now),
+            OpenLoopLifecycle::Abandoned
+        );
+        assert_eq!(
+            loop_
+                .clone()
+                .transition(OpenLoopStatus::Expired, now)
+                .expect("expirable")
+                .lifecycle_at(now),
+            OpenLoopLifecycle::Expired
+        );
+        // 三个终态都不再"没做完"。
+        for status in [
+            OpenLoopStatus::Resolved,
+            OpenLoopStatus::Cancelled,
+            OpenLoopStatus::Expired,
+        ] {
+            let settled = loop_.clone().transition(status, now).expect("terminal");
+            assert!(!settled.is_unfinished(), "{status:?} 不该还算没做完");
+            assert!(!settled.lifecycle_at(now).is_unfinished());
+        }
+    }
+
+    fn activation_of(due: bool, activation: f32) -> OpenLoopActivation {
+        OpenLoopActivation::new(OpenLoopId::new(), activation, due, None, "那件事")
+            .expect("valid activation")
+    }
+
+    /// **未结之事能把这一轮的知觉抬一档——但永远抬不到"必须处理"。**
+    ///
+    /// 这是要求里那条红线的落点：她有件没做完的事，不等于任何提到旧事的群聊都
+    /// 逼她开口。
+    #[test]
+    fn unfinished_business_lifts_attention_but_never_to_must_handle() {
+        use crate::attention::{AttentionDisposition, AttentionReason};
+        let background = crate::attention::AttentionResult {
+            disposition: AttentionDisposition::ObserveOnly,
+            reason: AttentionReason::BackgroundObservation,
+            salience: 20,
+        };
+
+        // 到点、而且确实扎眼 → 抬到 Attend。
+        let lifted = escalate_attention(
+            background,
+            &[activation_of(true, ATTENTION_ESCALATION_ACTIVATION)],
+        );
+        assert_eq!(lifted.disposition, AttentionDisposition::Attend);
+        assert!(lifted.salience >= 70, "抬起来那一档的显著度该跟着上去");
+        assert_ne!(lifted.disposition, AttentionDisposition::MustHandle);
+
+        // 没到点、或不够扎眼 → 一点都不动。"她手上有事"本身不是被打扰的理由。
+        assert_eq!(
+            escalate_attention(background, &[activation_of(false, 1.0)]).disposition,
+            AttentionDisposition::ObserveOnly
+        );
+        assert_eq!(
+            escalate_attention(
+                background,
+                &[activation_of(true, ATTENTION_ESCALATION_ACTIVATION - 0.01)]
+            )
+            .disposition,
+            AttentionDisposition::ObserveOnly
+        );
+        assert_eq!(
+            escalate_attention(background, &[]).disposition,
+            AttentionDisposition::ObserveOnly
+        );
+
+        // 只抬不压：本来就在更高档的原样返回。
+        for disposition in [
+            AttentionDisposition::Attend,
+            AttentionDisposition::MustHandle,
+        ] {
+            let base = crate::attention::AttentionResult {
+                disposition,
+                reason: AttentionReason::DirectConversation,
+                salience: 100,
+            };
+            assert_eq!(
+                escalate_attention(base, &[activation_of(true, 1.0)]),
+                base,
+                "{disposition:?} 不该被未结之事改动"
+            );
+        }
+        // 无论怎么组合，产出里都不会出现 MustHandle。
+        for activation in [0.0, 0.5, 0.6, 1.0] {
+            for due in [true, false] {
+                assert_ne!(
+                    escalate_attention(background, &[activation_of(due, activation)]).disposition,
+                    AttentionDisposition::MustHandle
+                );
+            }
+        }
+    }
+
+    /// **一条被兑现的预期不会了结一件未结之事。**
+    ///
+    /// 这是 `Expectation` 与 `OpenLoop` 最容易混的一处：现实答应了她猜的那件事
+    /// （预期 `Satisfied`），但那件"我在等他回话"的事仍然在她手上——了结它需要
+    /// 有人做决定，不是现实替她做。
+    #[test]
+    fn a_satisfied_expectation_does_not_finish_an_open_loop() {
+        use crate::executive::{Expectation, ExpectationStatus, ExpectedEventPattern};
+        let now = Utc::now();
+        let conversation_id = crate::ConversationId::new();
+        let owner = OpenLoopOwner::Conversation(conversation_id);
+
+        // 同一件现实的事，两本账各记一份。
+        let mut expectation = Expectation::new(
+            crate::ActionId::new(),
+            ExpectedEventPattern::MessageContains("我回来了".to_owned()),
+            0.8,
+            Some(now + Duration::hours(1)),
+        );
+        let loop_ = OpenLoop::from_draft(
+            OpenLoopId::new(),
+            &OpenLoopDraft::new(owner, OpenLoopKind::AwaitingOutcome, "等他回话")
+                .expect("valid draft"),
+            now,
+        )
+        .expect("valid loop");
+
+        // 现实来了：预期被兑现。
+        let arrived = crate::WorldEvent::message_received(
+            crate::EventPriority::High,
+            crate::MessageReceivedEvent {
+                message_id: crate::MessageId::new(),
+                conversation_id,
+                sender: crate::PersonId::new(),
+                content: crate::event::MessageContent::text("我回来了"),
+                reply_to: None,
+                timestamp: now,
+                conversation_kind: crate::identity::ConversationKind::Direct,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        assert_eq!(
+            expectation.observe(&arrived, now),
+            ExpectationStatus::Satisfied
+        );
+
+        // 未结之事一点没动：它只有"有人决定它了结了"才会了结。
+        assert_eq!(loop_.status(), OpenLoopStatus::Open);
+        assert!(loop_.is_unfinished());
+        assert_eq!(loop_.lifecycle_at(now), OpenLoopLifecycle::Active);
+        // 反过来，了结未结之事也不改那条预期的状态——两个类型之间没有通路。
+        let settled = loop_
+            .clone()
+            .transition(OpenLoopStatus::Resolved, now)
+            .expect("resolvable");
+        assert_eq!(expectation.status, ExpectationStatus::Satisfied);
+        assert_eq!(settled.lifecycle_at(now), OpenLoopLifecycle::Completed);
     }
 }

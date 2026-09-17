@@ -363,7 +363,7 @@ pub const DEFAULT_OPEN_LOOP_CLAIM_LEASE: Duration = Duration::from_secs(15 * 60)
 pub type OpenLoopStoreFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, OpenLoopStoreError>> + Send + 'a>>;
 
-/// Persistence boundary for prospective memory. Implementations must make
+/// Persistence boundary for unfinished business (open loops). Implementations must make
 /// `claim_due` an atomic claim, so two scheduler instances cannot emit the
 /// same due item concurrently.
 pub trait OpenLoopStore: Send + Sync {

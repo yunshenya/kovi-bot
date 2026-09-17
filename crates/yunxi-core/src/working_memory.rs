@@ -11,6 +11,22 @@
 //! is one task — and is bounded on every axis so a hostile or looping model
 //! cannot grow it without limit. It is working state, never durable memory:
 //! the runtime drops it when the task reaches a terminal state.
+//!
+//! # 它不是 Goal，也不是 OpenLoop
+//!
+//! [`PlannerWorkingMemory`] 里的 `goal` 是**这一趟任务的目的**（"这一轮我打算
+//! 干什么"），随任务终结即丢；[`crate::Goal`] 是**长期方向**，活在人 / 会话 /
+//! 宿主的目标账本里。两者同名但不是一件事：
+//!
+//! - 一趟任务的目的可以来自一个 durable Goal，也可以只是"回答这句话"；
+//! - 任务结束了，durable Goal 照样在；反过来，durable Goal 完成了，并不要求
+//!   任何任务记忆跟着变。
+//! - **普通事件不会生成 durable Goal**：planner 每轮产出的那个 `goal` 只落到
+//!   这里（`TaskUpdate::Goal`），它是任务级的、一次说话算数的目的。
+//!
+//! [`WorkingObservation`] 记的是"这一趟里我试过什么、结成了什么"，它既不是
+//! [`crate::OpenLoop`]（她手上没做完的事）也不是 durable 记忆。四者的完整界线
+//! 见 crate 文档的「四种"未来 / 过去"的东西，不要混」一节。
 
 use serde::{Deserialize, Serialize};
 

@@ -3,6 +3,16 @@
 //! Goals are durable intentions owned by a person, conversation, or the Core
 //! itself.  They are deliberately independent from agent-task or reminder
 //! schemas used by a host.
+//!
+//! **它是四种"未来 / 过去"的东西之一**：Goal 是"我希望未来达到什么"（方向），
+//! 与 [`crate::OpenLoop`]（手上没做完的事）、[`crate::executive::Expectation`]
+//! （我预测会发生什么）、[`crate::Memory`]（过去发生了什么）的界线见 crate 文档
+//! 的「四种"未来 / 过去"的东西，不要混」一节。
+//!
+//! **Goal 提供长期方向，不由普通事件反复生成**：一颗事件最多推进或了结一个已有
+//! Goal，不新建它。"每一轮 planner 都要有 goal"说的是**这一趟任务的目的**
+//! （[`crate::working_memory::PlannerWorkingMemory`]），那是任务级的工作记忆，
+//! 随任务结束即消失，与这里的 durable Goal 是两件事。
 
 use crate::identity::{ConversationId, GoalId, PersonId};
 use chrono::{DateTime, Utc};

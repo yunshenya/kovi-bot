@@ -1,4 +1,9 @@
 //! Platform-neutral long-term memory records and persistence port.
+//!
+//! **它是四种"未来 / 过去"的东西里唯一朝后的那一种**：Memory 是"过去发生过
+//! 什么"。朝前的三种是 [`crate::Goal`]（我希望达到什么）、
+//! [`crate::OpenLoop`]（我还没做完什么）与 [`crate::executive::Expectation`]
+//! （我预测会发生什么）；四者界线见 crate 文档的「四种"未来 / 过去"的东西，不要混」。
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
 use chrono::{DateTime, Utc};

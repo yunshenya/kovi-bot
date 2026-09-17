@@ -1,4 +1,15 @@
-//! Bounded workflow expectations, distinct from OpenLoop memory.
+//! Bounded workflow expectations — what she predicts will happen next.
+//!
+//! **它是四种"未来 / 过去"的东西之一**：Expectation 是"我预测接下来会发生什么"，
+//! 而且预测的是**某个具体事件**（模式写在 [`ExpectedEventPattern`] 里）。它既不是
+//! [`crate::OpenLoop`]（我手上没做完的事），也不是 [`crate::Goal`]（我希望达到
+//! 什么），更不是 [`crate::Memory`]（过去发生了什么）。四者界线见 crate 文档的
+//! 「四种"未来 / 过去"的东西，不要混」一节。
+//!
+//! 与 OpenLoop 最容易混的一处，写在这里：**"等一个结果"会同时有两者**——
+//! OpenLoop 记"我在等"（了结由人决定），Expectation 记"我猜他会回话"（了结由
+//! **现实**决定）。现实没来，预期作废；但那件事仍然在她手上。谁都不许拿一条
+//! 出来代表另一条。
 
 use super::ExpectationId;
 use crate::{ActionId, EventType, WorldEvent, WorldEventKind};
