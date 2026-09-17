@@ -80,6 +80,14 @@ pub struct SelfModelSnapshot {
     traits: Vec<SelfTrait>,
     values: ValueProfile,
     limitations: Vec<String>,
+    /// **她自己从经历里总结出来的那些看法**（动态的那一半）。
+    ///
+    /// 带上它，是为了让"她觉得自己是什么样"真的能被读到：此前快照只带 identity /
+    /// traits / values / limitations，Phase 7 新加的自我看法一条也出不去。
+    /// 每一条是 `(那句话, 她认为有多符合自己, 有多确定)`——**把握一起给出去**，
+    /// 读的人才知道哪条是她的定论、哪条只是她隐约觉得。
+    #[serde(default)]
+    beliefs: Vec<(String, f32, f32)>,
     version: u64,
 }
 
@@ -95,8 +103,25 @@ impl SelfModelSnapshot {
                 .iter()
                 .map(|limitation| limitation.description().to_owned())
                 .collect(),
+            beliefs: model
+                .beliefs()
+                .iter()
+                .map(|belief| {
+                    (
+                        belief.statement().to_owned(),
+                        belief.value(),
+                        belief.confidence(),
+                    )
+                })
+                .collect(),
             version: model.version(),
         })
+    }
+
+    /// 她自己总结出来的那些看法：`(那句话, 有多符合自己, 有多确定)`。
+    #[must_use]
+    pub fn beliefs(&self) -> &[(String, f32, f32)] {
+        &self.beliefs
     }
 
     pub fn validate(&self) -> Result<(), MindValidationError> {
@@ -115,6 +140,18 @@ impl SelfModelSnapshot {
                 length: self.limitations.len(),
                 maximum: super::self_model::MAX_SELF_LIMITATIONS,
             });
+        }
+        if self.beliefs.len() > super::self_model::MAX_SELF_BELIEFS {
+            return Err(MindValidationError::TooManyItems {
+                field: "self-model snapshot beliefs",
+                length: self.beliefs.len(),
+                maximum: super::self_model::MAX_SELF_BELIEFS,
+            });
+        }
+        for (statement, value, confidence) in &self.beliefs {
+            super::common::validate_mind_text(statement.clone(), "self-model snapshot belief")?;
+            super::common::validate_unit(*value, "self-model snapshot belief value")?;
+            super::common::validate_unit(*confidence, "self-model snapshot belief confidence")?;
         }
         if self.version == 0 {
             return Err(MindValidationError::ZeroVersion);

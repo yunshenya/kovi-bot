@@ -1144,6 +1144,26 @@ mod learned_limitation_tests {
         );
     }
 
+    /// **自我看法真的跟着快照出去**——否则它只是 Core 内部的一个字段。
+    #[test]
+    fn self_beliefs_reach_the_snapshot_with_their_confidence() {
+        let now = Utc::now();
+        let model = SelfModel::seed_yunxi(now)
+            .with_self_belief(belief("我不擅长解释复杂概念", 0.35, 0.4, now), now)
+            .expect("recorded");
+        let snapshot =
+            crate::mind::snapshot::SelfModelSnapshot::from_model(&model).expect("snapshot");
+        let beliefs = snapshot.beliefs();
+        assert_eq!(beliefs.len(), 1);
+        let (statement, value, confidence) = &beliefs[0];
+        assert_eq!(statement, "我不擅长解释复杂概念");
+        assert!((*value - 0.35).abs() < f32::EPSILON);
+        assert!(
+            (*confidence - 0.4).abs() < f32::EPSILON,
+            "把握必须跟着一起出去：读的人才知道这是定论还是隐约觉得"
+        );
+    }
+
     /// **identity 是稳定的那一半：证据改不动它。**
     #[test]
     fn evidence_never_touches_identity_or_the_seeded_ground() {
