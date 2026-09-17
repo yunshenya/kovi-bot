@@ -376,15 +376,23 @@ Executive 快照往返丢 per-item scope；`relation_read`/`affect_read` 的 `#[
 | #10 手搓 ChatML | **已修**（core 分类器 + 宿主主回复路径） | `6d65e32` | `the_classifier_prompt_neutralizes_chatml_markers_in_the_body` + `untrusted_message_text_cannot_forge_chatml_turns`（变异验证） |
 | #6 私聊人级快照失效 | **已修** | `22ace60` | `a_snapshot_context_can_carry_both_a_conversation_and_a_person` |
 | #8 tool_batch 预期匹配 | **已修** | `e1d7fda` | `a_tool_batch_envelope_covers_every_tool_inside_it`（变异验证） |
-| #9 `CheckIn` 无生产者 | **未修——需要你的产品口径** | — | 见下 |
+| #9 `CheckIn` 无生产者 | **已修**（口径：亲近度 × 多久没聊） | `1d081a1` | `check_in_salience_needs_both_closeness_and_time` |
 
-### #9 为什么没有动手
+### #9 落地口径（用户拍板：亲近度 × 多久没聊）
 
 `ProactiveMotive::CheckIn` 的形状是对的（Core 有 `with_wellbeing_salience`，校验也在），
-缺的只是**宿主从来没有喂过它**。但"什么时候该主动关心一个人"是一条**产品规则**，不是
-一个可判对错的缺陷：可以按"多久没私聊"、按"关系亲近度"、按"她手上有没有关于他的未结之事"，
-都说得通，代价各不相同（喂得太松会变成骚扰，太紧则这条入口等于没有）。按仓规 §5，这类
-取舍做成选项题交给用户，而不是替用户拍板。
+缺的只是**宿主从来没有喂过它**。"什么时候该主动关心一个人"是产品规则不是缺陷，所以按仓规
+§5 做成选项题让用户拍板，选定"亲近度 × 多久没聊"：
+
+- 规则放在 **Core** 的 `CheckInTuning`（`salience(familiarity, idle_hours)`），两个维度
+  各自线性归一后**相乘**——相加会让"非常亲近但刚聊过"也攒出分数，而对刚认识的人突然问候
+  是骚扰不是关心；
+- **宿主只供读数**（`last_private_interaction` 与关系档，都是已有的），不新增采集面；
+- 默认偏保守：熟悉度 ≥ 30、隔两天起算、最多再攒一周到满格；配合默认
+  `check_in = MotiveCriterion::new(60, 3)`，最亲近的人约 6 天没私聊触发一次。
+
+新测试里有一条是**自检**：满格读数必须真的够得着 `check_in` 的门槛——否则这套折算是
+自说自话，「改了参数但那一支仍然不触发」会被静默放过。
 
 ### 与评审同期发现的一处新问题（顺手修了）
 
