@@ -2070,6 +2070,50 @@ mod tests {
                     std::sync::Arc::clone(&proactive_store),
                 );
 
+                // **legacy 表要自己建。** 这张表是上线前的旧程序建的，今天没有任何
+                // 代码会创建它——所以此前这条用例只能在"恰好跑过旧程序"的库上通过，
+                // 在全新库（以及 CI 的干净容器）上第一步就 `42P01` 挂掉。而它又不在
+                // CI 的门禁名单里，于是**没有人跑过它，也就没有人发现**。
+                // 用例自己把夹具建出来，才是自足的。
+                query(
+                    "CREATE TABLE IF NOT EXISTS kovi_bot_proactive_state (
+                        state_key TEXT PRIMARY KEY,
+                        last_decision_at TIMESTAMPTZ,
+                        last_sent_at TIMESTAMPTZ,
+                        day_key TEXT,
+                        daily_sent_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                )
+                .execute(&pool)
+                .await
+                .expect("create legacy fixture table");
+                // 迁移会**逐张读**这些旧表，缺一张就整趟失败。判据是迁移自己的
+                // SELECT：列名与它读的完全一致，够用即可——这里是夹具，不是 schema 正本。
+                for ddl in [
+                    "CREATE TABLE IF NOT EXISTS kovi_bot_personality (
+                        id INTEGER PRIMARY KEY, payload JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                    "CREATE TABLE IF NOT EXISTS kovi_bot_user_profiles (
+                        user_id BIGINT PRIMARY KEY, payload JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                    "CREATE TABLE IF NOT EXISTS kovi_bot_group_profiles (
+                        group_id BIGINT PRIMARY KEY, payload JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                    "CREATE TABLE IF NOT EXISTS kovi_bot_conversation_summaries (
+                        summary_key TEXT PRIMARY KEY, summary TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )",
+                ] {
+                    query(ddl)
+                        .execute(&pool)
+                        .await
+                        .expect("create legacy fixture table");
+                }
+
                 // 这条键就用线上真实存在的那个：迁移的意义全在"当天已发几条"上。
                 let key = "proactive:global";
                 query("DELETE FROM yunxi_proactive_states WHERE scope = 'global' AND scope_id IS NULL")
