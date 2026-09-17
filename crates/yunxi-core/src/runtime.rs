@@ -1130,7 +1130,12 @@ impl CognitiveRuntime {
         let magnitude =
             crate::ExpectationError::from_resolved(resolved, now, self.expectation_tuning())
                 .map_or(0.0, |error| error.magnitude);
-        let outcome = crate::CalibrationOutcome::from_status(resolved.status, magnitude);
+        // 折不出读数就**什么都不记**：撤回（她自己撤的、或这一轮被顶掉）不是
+        // "工具不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
+        let Some(outcome) = crate::CalibrationOutcome::from_status(resolved.status, magnitude)
+        else {
+            return;
+        };
         let _ = self.calibration.observe(
             crate::CalibrationScope::tool(operation.clone()),
             outcome,
@@ -1173,7 +1178,7 @@ impl CognitiveRuntime {
         status: crate::ExpectationStatus,
         now: DateTime<Utc>,
     ) -> Option<crate::ConfidenceRecord> {
-        let outcome = crate::CalibrationOutcome::from_status(status, 1.0);
+        let outcome = crate::CalibrationOutcome::from_status(status, 1.0)?;
         let record = self
             .calibration
             .observe(crate::CalibrationScope::tool(operation), outcome, now)
@@ -1787,9 +1792,15 @@ impl CognitiveRuntime {
     ///   honoured. Only the plan can know these, and nothing else in Core could
     ///   report them, because an event that never happens produces nothing to
     ///   observe.
-    fn register_plan_expectations(&mut self, event: &WorldEvent, plan: &DecisionPlan) {
+    /// 返回登记成功的每一条预期 id——一轮被顶掉时要靠它们把这一轮许下的愿收回
+    /// （见 [`Self::withdraw_plan_expectations`]）。
+    fn register_plan_expectations(
+        &mut self,
+        event: &WorldEvent,
+        plan: &DecisionPlan,
+    ) -> Vec<crate::ExpectationId> {
         let root = event.trace().root_event_id();
-        let source_action_id = crate::ActionId::new();
+        let mut registered = Vec::new();
         for intent in &plan.intents {
             let crate::CognitiveIntent::Act { tool_name, .. } = intent else {
                 continue;
@@ -1797,12 +1808,17 @@ impl CognitiveRuntime {
             let pattern = crate::executive::ExpectedEventPattern::ToolCompleted {
                 operation: tool_name.clone(),
             };
-            if self
-                .executive
-                .has_pending_expectation(source_action_id, &pattern)
-            {
-                continue;
-            }
+            // **每个意图一个自己的 `source_action_id`，不能整份计划共用一个。**
+            //
+            // 控制器的契约是"一个动作最多预测一件事"：`register_expectation_for_scope`
+            // 按 `(source_action_id, scope)` 去重，同源的第二条直接返回 `Ok(false)`。
+            // 共用 id 时，一个计划里**只有第一条工具调用会被预测**——后面几条调用
+            // 既不产生预期，失败得再离谱也没有预测误差、不进校准、不进情绪。
+            // 多动作计划里最该被盯住的恰恰是后面那几条。
+            //
+            // 工具调用本来就是各自独立的动作（每条有各自的 action id、各自的结果
+            // 事件），所以"一意图一 id"也是语义上对的那个。
+            let source_action_id = crate::ActionId::new();
             // **预期带多少把握，来自校准账本。** 这一条把
             // `Calibration → FuturePrediction` 真正闭上：她在某个工具上的实测
             // 可靠性，就是"我叫了它、它应该会回话"这件事的置信度。
@@ -1822,12 +1838,13 @@ impl CognitiveRuntime {
             )
             .for_trace(root);
             let id = expectation.id;
-            if self
+            let registered_ok = self
                 .executive
                 .register_expectation(expectation)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            if registered_ok {
                 self.remember_expectation_subject(id, event);
+                registered.push(id);
             }
         }
         if let Some(goal) = plan.goal.as_ref() {
@@ -1844,17 +1861,49 @@ impl CognitiveRuntime {
             // a reply, a reaction — so they are owned by the conversation and
             // outlive the task. Binding them to the task would expire them the
             // moment it finished, which is exactly when they start to matter.
+            //
+            // 声明式的那几条同样**各给自己一个 id**：它们背后没有某一次具体动作，
+            // 但"一个动作最多预测一件事"这条去重判据认的是 id，共用一个 id 会让
+            // 计划里第二条声明被静默拒收（见上面工具预期那一段）。
             let window = chrono::Duration::seconds(i64::from(declared.window_secs()));
-            let _ = self.register_conversation_expectation(
-                event,
-                crate::Expectation::new(
-                    source_action_id,
-                    declared.pattern(),
-                    1.0,
-                    Some(Utc::now() + window),
-                ),
+            let expectation = crate::Expectation::new(
+                crate::ActionId::new(),
+                declared.pattern(),
+                1.0,
+                Some(Utc::now() + window),
             );
+            let id = expectation.id;
+            if self
+                .register_conversation_expectation(event, expectation)
+                .unwrap_or(false)
+            {
+                registered.push(id);
+            }
         }
+        registered
+    }
+
+    /// 撤回被顶掉的那一轮许下的全部预期。
+    ///
+    /// **这一轮整体作废，所以是"全撤"而不是"按已派发的前缀切"。** 被顶掉时
+    /// `tool_follow_up_events` 是一个还没处理的局部量，随早退一起丢掉——已派发
+    /// 那几步的结果同样永远不会到达。留一半在账上只会得到一堆谁也满足不了的
+    /// 悬空预期。
+    ///
+    /// 为什么值得显式撤回，而不是交给回合结束时那次结算：那一次（
+    /// [`Self::release_tool_budget_root_if_terminal`] → `settle_trace_expectations`）
+    /// 把剩下的判成 `Violated` 之后**刻意把结果丢掉**——因为"任务已经结束，
+    /// 没有下一轮能读到它"。但**取消的那一刻这一轮还没结束**：工作记忆还在，
+    /// 这一轮还有话要说。此刻结清才是准确的说法，顺带把
+    /// `expectation_subjects` 里那一格真正清掉（那张表只在
+    /// `record_expectation_results` 里删条目，靠回合末那次静默结算清不掉，
+    /// 只能等它被容量淘汰）。
+    ///
+    /// `Withdrawn` 不产生任何校准读数（见 [`crate::CalibrationOutcome::from_status`]）：
+    /// 没被尝试过的东西，既不算准也不算不准。
+    fn withdraw_plan_expectations(&mut self, registered: &[crate::ExpectationId]) {
+        let withdrawn = self.executive.withdraw_expectations(registered);
+        self.record_expectation_results(withdrawn);
     }
 
     /// Whether any task still holds working memory.
@@ -2365,6 +2414,15 @@ impl CognitiveRuntime {
         guard: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<PlannedProcessingOutcome, PlannerError> {
         let root = event.trace().root_event_id();
+        // **回合入口先认一次钟。** 到期的预期在这里结算，而不是只靠"有事件路过时
+        // 顺手看一眼"：事件被拒（`RejectedEvent`）或状态不接受（`RejectedState`）
+        // 时，`process_event` 会在到达那处顺手检查**之前**就返回，于是一串被拒的
+        // 事件可以让钟白走。
+        //
+        // 位置也讲究：它必须在 `process_event` **之前**，这样"这个回合之前就到期的"
+        // 与"这个回合刚刚发生的"是两件事，迟到时长按前者的钟算，不会被这个回合
+        // 的到达时间稀释。
+        self.settle_due_expectations();
         let result = self
             .process_event_with_planner_and_actions_inner(event, arbiter, port, guard)
             .await;
@@ -2373,6 +2431,17 @@ impl CognitiveRuntime {
         // failure traffic exhaust the bounded ledger and deny new requests.
         self.release_tool_budget_root_if_terminal(root);
         result
+    }
+
+    /// 把到期未兑现的预期结成预测误差。
+    ///
+    /// 这是 `Prediction → Outcome → Error → Expectation Update/Expiry` 里
+    /// **到期**那一支的生产者：`Expired` 折成 `Overdue`，迟到越久误差越大。
+    /// 只认钟、不需要事件，所以它补上的正是"她一直在等、而那件事始终没来"这种
+    /// 什么都没发生的情况——没有事件可以观察，但钟走了。
+    fn settle_due_expectations(&mut self) {
+        let expired = self.executive.expire_expectations();
+        self.record_expectation_results(expired);
     }
 
     async fn process_event_with_planner_and_actions_inner(
@@ -2469,8 +2538,10 @@ impl CognitiveRuntime {
         // Registered before anything dispatches: a result that arrives before
         // its expectation would be missed, and a prediction registered after
         // the fact predicts nothing.
-        self.register_plan_expectations(&planner_event, &plan);
+        let plan_expectations = self.register_plan_expectations(&planner_event, &plan);
         if guard.is_some_and(|guard| !guard()) {
+            // 这一轮一条动作都不会发出去：刚登记的预期当场收回，不留悬空预期。
+            self.withdraw_plan_expectations(&plan_expectations);
             return Ok(PlannedProcessingOutcome::Planned {
                 observation,
                 plan: DecisionPlan::silent(),
@@ -2513,6 +2584,10 @@ impl CognitiveRuntime {
                 //
                 // 返回"已执行的前缀"，让宿主看得见真正发生过什么；未执行的部分
                 // 连同状态更新一起丢掉——这一轮已经不属于她了。
+                //
+                // 预期整轮收回：这一轮作废，连已派发那几步的结果事件都还压在
+                // `tool_follow_up_events` 里、随这次早退一起丢，留着谁也满足不了。
+                self.withdraw_plan_expectations(&plan_expectations);
                 return Ok(PlannedProcessingOutcome::Planned {
                     observation,
                     plan: DecisionPlan {
@@ -6723,6 +6798,36 @@ mod tests {
         }
     }
 
+    /// 两个工具动作，用来钉住"撤回要按**已派发的前缀**切"。
+    ///
+    /// 一个工具不够：那样只能测"全撤"；而真正的判据是"已经发出去的留着等结果、
+    /// 没发出去的撤回"，两者必须在同一轮里同时成立才说明下标切对了。
+    struct DueTwoToolModel {
+        conversation_id: ConversationId,
+        open_loop_id: OpenLoopId,
+    }
+
+    impl ModelBackend for DueTwoToolModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            let conversation_id = self.conversation_id;
+            let open_loop_id = self.open_loop_id;
+            Box::pin(async move {
+                Ok(DecisionPlan::new(DecisionDisposition::SpecialAction)
+                    .with_intent(crate::CognitiveIntent::use_tool(
+                        "step.one",
+                        "{}",
+                        crate::ActionScope::Conversation(conversation_id),
+                    ))
+                    .with_intent(crate::CognitiveIntent::use_tool(
+                        "step.two",
+                        "{}",
+                        crate::ActionScope::Conversation(conversation_id),
+                    ))
+                    .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
+            })
+        }
+    }
+
     impl ModelBackend for DueActionWithoutResolutionModel {
         fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
             let conversation_id = self.conversation_id;
@@ -6749,6 +6854,26 @@ mod tests {
                     external_reference: Some("fake".to_owned()),
                     message_id: None,
                     conversation_id: None,
+                }))
+            })
+        }
+    }
+
+    /// 把动作里的工具名**原样**回成一个成功结果。
+    ///
+    /// `FakeActionPort` 没实现 `execute_act`（trait 默认是 `Err("host cannot act")`），
+    /// 而 `CountingPort` 把工具名写死成 `calculator`——两者都做不了"每个工具各自
+    /// 成功"。多工具用例要的正是这个：只有名字对得上，`ToolCompleted` 那条预期
+    /// 才会被兑现。
+    struct EchoingActPort;
+
+    impl ActionPort for EchoingActPort {
+        fn execute_act<'a>(&'a self, action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
+            let operation = action.tool_name.clone();
+            Box::pin(async move {
+                Ok(PortAnswer::Outcome(ActOutcome::ToolCompleted {
+                    operation,
+                    output: "ok".to_owned(),
                 }))
             })
         }
@@ -9569,6 +9694,179 @@ mod tests {
             plan.state_updates.is_empty(),
             "被顶替的回合不再写状态：未执行部分连同状态更新一起丢掉"
         );
+    }
+
+    /// 被顶掉的回合：**没发出去的工具预期必须撤回**。
+    ///
+    /// 计划在派发之前就登记了"我叫了工具、它应该回话"。这一轮随后被守卫顶掉、
+    /// 那个工具一次都没被调用——预期若留在账上，到点会以 `Expired` 收场，被
+    /// `CalibrationOutcome` 记成"这个工具不准"，于是**一次取消弄坏了她的工具
+    /// 名声，尽管工具从没被调用过**。这正是"不要让一次工具失败直接降低自信"
+    /// 要防的事，而这里连失败都算不上。
+    #[tokio::test]
+    async fn a_cancelled_turn_withdraws_the_tool_expectations_it_never_dispatched() {
+        let turn = cancelled_turn_with_two_tools(2).await;
+        assert_eq!(turn.checks, 3, "守卫问三次就该停在这里");
+        assert_eq!(turn.actions, 0, "这一轮一条动作都没发出去");
+        assert!(
+            turn.pending_tools.is_empty(),
+            "没发出去的工具预期必须被撤回，不能留着等它到点变成'工具不准'：{:?}",
+            turn.pending_tools
+        );
+    }
+
+    /// 中途被顶掉：**已经派发过的那条也不留**。
+    ///
+    /// 与上一条合起来是两条时刻（一条都没派发 / 派发了一条之后），结论同一条：
+    /// 被顶掉的回合不留悬空预期。已派发那几步的结果事件此时还压在
+    /// `tool_follow_up_events` 里、随早退一起丢掉，所以那条预期同样永远等不到
+    /// 答案——留着它只是让账上多一条谁也满足不了的条目。
+    #[tokio::test]
+    async fn a_mid_turn_cancellation_leaves_no_dangling_expectation() {
+        let turn = cancelled_turn_with_two_tools(3).await;
+        assert_eq!(turn.checks, 4, "守卫问四次就该停在第二条");
+        assert_eq!(turn.actions, 1, "第一条已经发出去了");
+        assert!(
+            turn.pending_tools.is_empty(),
+            "这一轮作废，预期整轮收回：{:?}",
+            turn.pending_tools
+        );
+    }
+
+    /// 计划里**每一条**工具调用都要有自己的预期，不能只有第一条。
+    ///
+    /// 控制器的契约是"一个动作最多预测一件事"（`register_expectation_for_scope`
+    /// 按 `(source_action_id, scope)` 去重）。整份计划共用一个 id 时，第二条及其
+    /// 之后的工具调用会被静默拒收：没有预期，于是它们**失败得再离谱也不产生预测
+    /// 误差、不进校准、不进情绪**——而多动作计划里最该被盯住的恰恰是后面那几条。
+    ///
+    /// 判据直接看**账上挂着谁**：这一轮的工具结果还在队列里没被消费，所以两条
+    /// 预期都该还挂着。只有第一条挂着，就说明第二条根本没被预测过。
+    #[tokio::test]
+    async fn every_tool_call_in_a_plan_gets_its_own_prediction() {
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+        let open_loops = Arc::new(TestOpenLoopStore::with_visible(
+            open_loop_id,
+            OpenLoopOwner::Conversation(conversation_id),
+        ));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(DueTwoToolModel {
+                conversation_id,
+                open_loop_id,
+            })
+            .with_open_loops(open_loops),
+        )
+        .expect("valid runtime");
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+
+        runtime
+            .process_event_with_planner_and_actions(
+                due_event(conversation_id, open_loop_id),
+                &arbiter,
+                &EchoingActPort,
+            )
+            .await
+            .expect("a full turn should complete");
+
+        let mut predicted = runtime
+            .executive()
+            .snapshot()
+            .pending_expectations
+            .iter()
+            .filter_map(|expectation| match &expectation.expected_event {
+                crate::executive::ExpectedEventPattern::ToolCompleted { operation } => {
+                    Some(operation.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        predicted.sort();
+        assert_eq!(
+            predicted,
+            vec!["step.one".to_owned(), "step.two".to_owned()],
+            "计划里每一条工具调用都要有自己的预期，不能只有第一条"
+        );
+    }
+
+    /// 一轮"两个工具动作 + 守卫在第 `allow` 次询问后失效"的回合跑完之后，
+    /// 这一轮真正发生了什么。
+    struct CancelledTurn {
+        /// 守卫被问了几次。
+        checks: usize,
+        /// 真正派发出去的动作数。
+        actions: usize,
+        /// 结算之后还挂在账上的工具预期（按工具名排序）。
+        pending_tools: Vec<String>,
+    }
+
+    /// 跑这样一轮。守卫的询问次序是固定的：观察后一次、计划后一次、每条动作前
+    /// 一次。所以 `allow = 2` 是"计划完就失效"（第一条动作之前），`allow = 3`
+    /// 是"放行第一条、在第二条之前失效"。
+    async fn cancelled_turn_with_two_tools(allow: usize) -> CancelledTurn {
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+        let open_loops = Arc::new(TestOpenLoopStore::with_visible(
+            open_loop_id,
+            OpenLoopOwner::Conversation(conversation_id),
+        ));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(DueTwoToolModel {
+                conversation_id,
+                open_loop_id,
+            })
+            .with_open_loops(open_loops),
+        )
+        .expect("valid runtime");
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+        let port = FakeActionPort;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let guard = {
+            let checks = Arc::clone(&checks);
+            move || checks.fetch_add(1, Ordering::SeqCst) < allow
+        };
+        let outcome = runtime
+            .process_event_with_planner_and_actions_guarded(
+                due_event(conversation_id, open_loop_id),
+                &arbiter,
+                &port,
+                &guard,
+            )
+            .await
+            .expect("cancellation stays a structured outcome");
+        let PlannedProcessingOutcome::Planned { actions, .. } = &outcome else {
+            panic!("expected a planned outcome");
+        };
+        // 撤回与到期都会把条目从待办里摘掉，所以"还挂着哪些工具"就是
+        // "哪几条被留下了"。必须在 runtime 还活着的时候读。
+        let mut pending_tools = runtime
+            .executive()
+            .snapshot()
+            .pending_expectations
+            .iter()
+            .filter_map(|expectation| match &expectation.expected_event {
+                crate::executive::ExpectedEventPattern::ToolCompleted { operation } => {
+                    Some(operation.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        pending_tools.sort();
+        CancelledTurn {
+            checks: checks.load(Ordering::SeqCst),
+            actions: actions.len(),
+            pending_tools,
+        }
     }
 
     #[tokio::test]

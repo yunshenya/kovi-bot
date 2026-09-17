@@ -637,15 +637,35 @@ impl ExecutiveController {
         resolved
     }
 
-    /// Expire pending expectations against the current wall clock and return
-    /// their IDs. This is used by maintenance paths that have no event.
-    pub fn expire_expectations(&self) -> Vec<ExpectationId> {
+    /// 按**挂钟**结算到期的预期，返回完整结算结果。
+    ///
+    /// 与 [`Self::observe_expectations_resolved`] 的分工：那一条是"有事件路过时
+    /// 顺手看一眼钟"，这一条只认钟、不需要任何事件。差别在**什么时候**用得着：
+    /// 事件被拒（`RejectedEvent`）或状态不接受（`RejectedState`）时，运行时会在
+    /// 到达那条顺手检查**之前**就返回，于是"钟一直在走"这件事没人负责。回合入口
+    /// 显式调这一条，把"这个回合之前就到期的预期"先结掉。
+    ///
+    /// **必须返回 [`ResolvedExpectation`] 而不是 id。** 到期的意义是把"我以为会
+    /// 发生、结果没发生"变成一条可以进情绪与账本的误差（见
+    /// [`crate::ExpectationError::from_resolved`]），而那条误差要的是预期本身的
+    /// 形状与作用域；只回一串 id 的话，调用方拿不到足够的信息，过期就只是"删掉
+    /// 一行"，闭环断在这里。
+    pub fn expire_expectations(&self) -> Vec<ResolvedExpectation> {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
         let now = Utc::now();
+        let scopes = state.expectation_scopes.clone();
         let mut expired = Vec::new();
         for expectation in &mut state.expectations {
             if expectation.expire_if_due(now) {
-                expired.push(expectation.id);
+                let scope = scopes
+                    .get(&expectation.id)
+                    .cloned()
+                    .unwrap_or(ExecutiveScope::Global);
+                expired.push(ResolvedExpectation {
+                    expectation: expectation.clone(),
+                    status: expectation.status,
+                    scope,
+                });
             }
         }
         if !expired.is_empty() {
@@ -656,6 +676,47 @@ impl ExecutiveController {
             bump(&mut state.version);
         }
         expired
+    }
+
+    /// 撤回指定预期：它们**从来没有被尝试过**，所以不该被当成落空。
+    ///
+    /// 用途只有一个，但那一个是非有不可的：计划在派发**之前**就把预期登记好了
+    /// （"结果比预期先到就没人能发现"，见 `CognitiveRuntime::register_plan_expectations`），
+    /// 而这一轮随后可能被顶掉（stop、租约失效、宿主守卫）——那些行动从未发出。
+    /// 不撤回的话，它们会在到点时以 `Expired` 收场，被 [`crate::CalibrationOutcome`]
+    /// 记成"这个工具不准"，于是**一次取消把她的工具名声弄坏了，尽管工具一次都没被调用**。
+    ///
+    /// 只有仍然是 `Pending` 的会被撤回；已经结算的交给既有的结算路径，不在这里
+    /// 抢答。落进终态的会与其它结算一样从待办里摘掉。
+    pub fn withdraw_expectations(&self, ids: &[ExpectationId]) -> Vec<ResolvedExpectation> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        let scopes = state.expectation_scopes.clone();
+        let mut withdrawn = Vec::new();
+        for expectation in &mut state.expectations {
+            if !ids.contains(&expectation.id) || !expectation.cancel() {
+                continue;
+            }
+            let scope = scopes
+                .get(&expectation.id)
+                .cloned()
+                .unwrap_or(ExecutiveScope::Global);
+            withdrawn.push(ResolvedExpectation {
+                expectation: expectation.clone(),
+                status: expectation.status,
+                scope,
+            });
+        }
+        if !withdrawn.is_empty() {
+            state
+                .expectations
+                .retain(|expectation| expectation.status == ExpectationStatus::Pending);
+            prune_scope_indexes(&mut state);
+            bump(&mut state.version);
+        }
+        withdrawn
     }
 
     pub fn record_decision(&self, record: DecisionRecord) -> Result<bool, &'static str> {
@@ -1493,5 +1554,83 @@ mod tests {
         assert!(snapshot.recent_decisions.is_empty());
         assert_eq!(snapshot.cognitive_capability, capability);
         assert!(snapshot.version > before_version);
+    }
+    /// `expire_expectations` 必须交出**完整的结算结果**，不能只给一串 id。
+    ///
+    /// 到期的意义是把"我以为会发生、结果没发生"变成一条可以进情绪与账本的误差
+    /// （[`crate::ExpectationError::from_resolved`]），而那条误差要的是预期本身的
+    /// 形状（结局标签、关于谁）与作用域。只回 id 的话调用方拿不到足够信息，
+    /// 过期就只剩"删掉一行"——闭环正好断在这里。这条用例把"结果够用"钉住：
+    /// 拿返回的第一条直接折，必须折得出来。
+    #[test]
+    fn expiry_reports_a_full_resolution_not_just_an_id() {
+        let controller = ExecutiveController::default();
+        let deadline = Utc::now() - chrono::Duration::minutes(5);
+        let expectation = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::ToolCompleted {
+                operation: "time.now".to_owned(),
+            },
+            0.8,
+            Some(deadline),
+        );
+        let id = expectation.id;
+        controller
+            .register_expectation_for_scope(ExecutiveScope::Global, expectation)
+            .expect("valid expectation");
+
+        let expired = controller.expire_expectations();
+        assert_eq!(expired.len(), 1, "到点的那条必须被结算");
+        let resolved = &expired[0];
+        assert_eq!(resolved.expectation.id, id);
+        assert_eq!(resolved.status, ExpectationStatus::Expired);
+        assert_eq!(resolved.scope, ExecutiveScope::Global);
+        assert_eq!(
+            resolved.expectation.confidence, 0.8,
+            "把握要跟着结果一起出来"
+        );
+
+        // 直接折成预测误差——这正是"只回 id"做不到的那一步。
+        let error = crate::ExpectationError::from_resolved(
+            resolved,
+            Utc::now(),
+            crate::ExpectationTuning::default(),
+        )
+        .expect("到期要折出一条误差");
+        assert_eq!(error.outcome, crate::ExpectationOutcome::Overdue);
+
+        // 已经结算过的不会再来一次。
+        assert!(controller.expire_expectations().is_empty());
+    }
+
+    /// 还没到点的不会被提前结算，撤回过的也不会被算成到期。
+    #[test]
+    fn expiry_only_touches_what_is_actually_due() {
+        let controller = ExecutiveController::default();
+        let future = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::ToolCompleted {
+                operation: "weather.current".to_owned(),
+            },
+            0.5,
+            Some(Utc::now() + chrono::Duration::hours(1)),
+        );
+        let no_deadline = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            },
+            0.5,
+            None,
+        );
+        for expectation in [future, no_deadline] {
+            controller
+                .register_expectation_for_scope(ExecutiveScope::Global, expectation)
+                .expect("valid expectation");
+        }
+        assert!(
+            controller.expire_expectations().is_empty(),
+            "没到点的、以及压根没有期限的，都不该被钟结算掉"
+        );
     }
 }

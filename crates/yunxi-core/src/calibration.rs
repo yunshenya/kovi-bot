@@ -122,31 +122,31 @@ impl CalibrationOutcome {
         matches!(self, Self::Missed { .. })
     }
 
-    /// 把一次预期结算折成校准读数。
+    /// 把一次预期结算折成校准读数。**折不出读数的返回 `None`。**
     ///
     /// **`Confirmed` 也要记。** 一个工具一直好用本身是信息；只记失败会让置信度
     /// 单向衰减，用久了的工具必然被判成不可靠。
+    ///
+    /// 两个 `None` 各自有理由，都不是"省略"，而是"这次没有证据"：
+    ///
+    /// - `Cancelled`（她自己撤回了预期）：**那条行动从来没被尝试过**。工具没被
+    ///   调用，凭什么说它不可靠？把它算成落空，会让"这一轮被 stop 顶掉"变成
+    ///   "她的工具不好使"——这正是"不要让一次工具失败直接降低自信"要防的事，
+    ///   而且这里连失败都算不上。算成命中同样错：白送一次信任。
+    /// - `Pending`：还没结算，本来就没有读数。
+    ///
+    /// 读数的**有无**因此是一个独立的判据，不能像以前那样被压成"命中/落空"
+    /// 二选一——二选一里没有"不知道"的位置，于是"没试过"必然被误记成其中一种。
     #[must_use]
-    pub fn from_status(status: crate::ExpectationStatus, magnitude: f32) -> Self {
+    pub fn from_status(status: crate::ExpectationStatus, magnitude: f32) -> Option<Self> {
         match status {
-            crate::ExpectationStatus::Satisfied => Self::Confirmed,
-            crate::ExpectationStatus::Expired
-            | crate::ExpectationStatus::Violated
-            | crate::ExpectationStatus::Cancelled => Self::Missed {
-                magnitude: magnitude.clamp(0.0, 1.0),
-            },
-            crate::ExpectationStatus::Pending => Self::Confirmed,
-        }
-    }
-
-    #[must_use]
-    pub fn from_error(outcome: crate::ExpectationOutcome, magnitude: f32) -> Self {
-        if outcome.is_a_miss() {
-            Self::Missed {
-                magnitude: magnitude.clamp(0.0, 1.0),
+            crate::ExpectationStatus::Satisfied => Some(Self::Confirmed),
+            crate::ExpectationStatus::Expired | crate::ExpectationStatus::Violated => {
+                Some(Self::Missed {
+                    magnitude: magnitude.clamp(0.0, 1.0),
+                })
             }
-        } else {
-            Self::Confirmed
+            crate::ExpectationStatus::Cancelled | crate::ExpectationStatus::Pending => None,
         }
     }
 }
@@ -624,6 +624,78 @@ mod tests {
 
     fn tool(name: impl Into<String>) -> CalibrationScope {
         CalibrationScope::tool(name)
+    }
+
+    /// **撤回不是落空，也不是命中——它没有读数。**
+    ///
+    /// 这条判据以前是错的：`from_status(Cancelled)` 返回 `Missed`，而
+    /// `ExpectationError::from_resolved` 对同一个状态返回 `None`。同一份结算在
+    /// 两条路上说法相反，说明"没被尝试过"这件事在二选一的枚举里没有位置。
+    ///
+    /// 代价很具体：一次被 stop 顶掉的回合、或者她自己撤回的预期，会让那个工具的
+    /// 置信度白掉一档——而她根本没调用过那个工具。这正是"不要让一次工具失败直接
+    /// 降低自信"要防的事，而且这里连失败都算不上。反过来记成 `Confirmed` 同样错：
+    /// 白送一次信任。
+    #[test]
+    fn a_withdrawn_expectation_yields_no_calibration_reading() {
+        // 撤回与未结算都不给读数。
+        for status in [
+            crate::ExpectationStatus::Cancelled,
+            crate::ExpectationStatus::Pending,
+        ] {
+            assert!(
+                CalibrationOutcome::from_status(status, 1.0).is_none(),
+                "{status:?} 没有可用的读数"
+            );
+        }
+        // 结算了的两种各给各的。
+        assert_eq!(
+            CalibrationOutcome::from_status(crate::ExpectationStatus::Satisfied, 0.0),
+            Some(CalibrationOutcome::Confirmed)
+        );
+        for status in [
+            crate::ExpectationStatus::Expired,
+            crate::ExpectationStatus::Violated,
+        ] {
+            assert_eq!(
+                CalibrationOutcome::from_status(status, 0.8),
+                Some(CalibrationOutcome::Missed { magnitude: 0.8 }),
+                "{status:?} 是一次落空"
+            );
+        }
+        // 幅度照样夹在 0..=1。
+        assert_eq!(
+            CalibrationOutcome::from_status(crate::ExpectationStatus::Expired, 3.0),
+            Some(CalibrationOutcome::Missed { magnitude: 1.0 })
+        );
+    }
+
+    /// 撤回**不动**任何工具的置信度：这就是上一条在账本层面的样子。
+    #[test]
+    fn withdrawing_never_moves_the_tool_confidence() {
+        let mut ledger = CalibrationLedger::default();
+        let now = Utc::now();
+        let scope = tool("web.search");
+        for _ in 0..4 {
+            ledger
+                .observe(scope.clone(), CalibrationOutcome::Confirmed, now)
+                .expect("valid observation");
+        }
+        let before = ledger.confidence(&scope, now).expect("observed");
+
+        // 连撤十次：没有读数进来，置信度一个数都不该变。
+        for _ in 0..10 {
+            if let Some(outcome) =
+                CalibrationOutcome::from_status(crate::ExpectationStatus::Cancelled, 1.0)
+            {
+                ledger.observe(scope.clone(), outcome, now).expect("valid");
+            }
+        }
+        assert_eq!(
+            ledger.confidence(&scope, now),
+            Some(before),
+            "撤回不该改变任何读数"
+        );
     }
 
     /// **一个工具坏掉，不该动摇她对自己的判断。**
