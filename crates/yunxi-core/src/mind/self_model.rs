@@ -203,6 +203,39 @@ impl SelfBeliefEvidence {
     }
 }
 
+/// 把一条观察应用到一批信念上：**有这条陈述就修订，没有就建**。
+///
+/// 这是 [`SelfModel::observe_self_belief`] 与
+/// [`SelfModel::with_consolidated_limitations_and_beliefs`] 的**唯一**实现——
+/// 两处各写一遍的话，版本自增的账迟早会分叉（`6c8fa27` 修过一次同类的账）。
+fn apply_self_belief_observation(
+    beliefs: &[SelfBelief],
+    observation: &crate::mind::SelfBeliefObservation,
+    tuning: ConfidenceTuning,
+    now: DateTime<Utc>,
+) -> Result<Vec<SelfBelief>, MindValidationError> {
+    let key = normalized_statement(&observation.statement);
+    if let Some(index) = beliefs.iter().position(|belief| belief.key() == key) {
+        let (revised, _revision) = beliefs[index].revise(&observation.evidence, tuning, now)?;
+        let mut next = beliefs.to_vec();
+        next[index] = revised;
+        return Ok(next);
+    }
+    // 第一次听说这条看法：以中性值、零把握起步，再把这条证据走一遍**同一个**
+    // `revise`——初值、把握、证据链与修订记录于是全都与后续修订同源。
+    let seeded = SelfBelief::new(
+        observation.dimension,
+        observation.statement.clone(),
+        NEUTRAL_SELF_BELIEF_VALUE,
+        0.0,
+        now,
+    )?;
+    let (revised, _revision) = seeded.revise(&observation.evidence, tuning, now)?;
+    let mut next = beliefs.to_vec();
+    next.push(revised);
+    Ok(next)
+}
+
 /// 一条**全新的**自我看法的起点：不偏不倚、零把握。
 ///
 /// 取 0.5 而不是 0 或 1：她第一次听说这条看法时对它没有立场，是**证据**把它推向
@@ -712,30 +745,52 @@ impl SelfModel {
         now: DateTime<Utc>,
         consolidation_weight: f32,
     ) -> Result<SelfModel, MindValidationError> {
-        self.with_consolidated_and_limitations(
+        self.with_consolidated_limitations_and_beliefs(
             now,
             consolidation_weight,
             std::iter::empty::<String>(),
+            &[],
+            ConfidenceTuning::default(),
         )
     }
 
-    /// 一次巩固：把"这次所见"与"新学到的局限"合进**同一次**修订。
+    /// 一次巩固：把"这次所见"、"新学到的局限"**与若干条自我看法**合进同一次修订。
     ///
-    /// 存在的理由是一条契约，不是图方便：存储要求"带上去的版本必须**正好**是库里
-    /// 那个 + 1"（乐观并发），而 [`Self::with_consolidated`] 与
-    /// [`Self::with_learned_limitation`] 每调一次都会 +1。宿主把两者串起来再存
-    /// 一次，版本就成了 +2——`put` 被如实拒成 `VersionConflict`，于是**自我模型
-    /// 永久冻结**：局限永远落不进去、去重分支永不命中，它自己不会好。
+    /// 与 [`Self::with_consolidated`] 同一条契约（版本**正好** +1），
+    /// 多出来的只是自我看法那一路。为什么必须合在一起：`SelfBelief` 由证据修正，
+    /// 而**每条观察各调一次 [`Self::observe_self_belief`] 就会各抬一版**，宿主串起来
+    /// 再存就成了 +N，`put` 被如实拒成 `VersionConflict`——自我模型又冻回去。
     ///
-    /// 所以要有一条"一次修订"的入口：批内做完所有改动，只抬一次版本。
-    /// 已经有过的局限不会重复添加（与 [`Self::with_learned_limitation`] 同规矩），
-    /// 列表满时也不再学新的——两者都只是**少改一点**，不影响版本仍然 +1。
-    pub fn with_consolidated_and_limitations<I, S>(
+    /// 观察的出处见 [`crate::mind::self_belief_observations`]：纯函数，不调模型。
+    pub fn with_consolidated_limitations_and_beliefs<I, S>(
         &self,
         now: DateTime<Utc>,
         consolidation_weight: f32,
         limitations: I,
+        observations: &[crate::mind::SelfBeliefObservation],
+        tuning: ConfidenceTuning,
     ) -> Result<SelfModel, MindValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let (traits, values, learned) =
+            self.consolidated_parts(consolidation_weight, limitations)?;
+        let mut beliefs = self.beliefs.clone();
+        for observation in observations {
+            beliefs = apply_self_belief_observation(&beliefs, observation, tuning, now)?;
+        }
+        self.assembled_with(traits, values, learned, beliefs, now)
+    }
+
+    /// 巩固那三样的公共部分（人格特质、价值取向、局限表）。
+    ///
+    /// 抽出来是为了让两个公开组合子**共用同一份算术**：两者都只 `assembled` 一次。
+    fn consolidated_parts<I, S>(
+        &self,
+        consolidation_weight: f32,
+        limitations: I,
+    ) -> Result<(Vec<SelfTrait>, ValueProfile, Vec<SelfLimitation>), MindValidationError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -774,13 +829,25 @@ impl SelfModel {
             }
             learned.push(limitation);
         }
+        Ok((traits, values, learned))
+    }
+
+    /// 用抽好的三样 + 一批信念组装，**版本正好 +1**。
+    fn assembled_with(
+        &self,
+        traits: Vec<SelfTrait>,
+        values: ValueProfile,
+        learned: Vec<SelfLimitation>,
+        beliefs: Vec<SelfBelief>,
+        now: DateTime<Utc>,
+    ) -> Result<SelfModel, MindValidationError> {
         Self::assembled(
             self.identity.clone(),
             traits,
             values,
             learned,
             self.long_term_goals.clone(),
-            self.beliefs.clone(),
+            beliefs,
             self.source,
             now,
             self.version
@@ -987,15 +1054,13 @@ impl SelfModel {
         tuning: ConfidenceTuning,
         now: DateTime<Utc>,
     ) -> Result<Self, MindValidationError> {
-        let statement = statement.into();
-        if let Some((revised, _revision)) =
-            self.revise_self_belief(&statement, evidence, tuning, now)?
-        {
-            return Ok(revised);
-        }
-        let seeded = SelfBelief::new(dimension, statement, NEUTRAL_SELF_BELIEF_VALUE, 0.0, now)?;
-        let (revised, _revision) = seeded.revise(evidence, tuning, now)?;
-        self.with_self_belief(revised, now)
+        let observation = crate::mind::SelfBeliefObservation {
+            dimension,
+            statement: statement.into(),
+            evidence: *evidence,
+        };
+        let beliefs = apply_self_belief_observation(&self.beliefs, &observation, tuning, now)?;
+        self.rebuilt(beliefs, now)
     }
 
     pub fn revise_self_belief(
@@ -1296,10 +1361,12 @@ mod learned_limitation_tests {
         let before = seed.version();
 
         let consolidated = seed
-            .with_consolidated_and_limitations(
+            .with_consolidated_limitations_and_beliefs(
                 now,
                 0.5,
                 ["我在需要多步的任务上容易用尽步数", "我不擅长同时跟两件事"],
+                &[],
+                ConfidenceTuning::default(),
             )
             .expect("consolidation stays valid");
 
@@ -1316,10 +1383,12 @@ mod learned_limitation_tests {
 
         // 同样的两条再来一次：不重复添加，但版本仍然 +1（这是一次真实的修订）。
         let again = consolidated
-            .with_consolidated_and_limitations(
+            .with_consolidated_limitations_and_beliefs(
                 now,
                 0.5,
                 ["我在需要多步的任务上容易用尽步数", "我不擅长同时跟两件事"],
+                &[],
+                ConfidenceTuning::default(),
             )
             .expect("consolidation stays valid");
         assert_eq!(again.version(), before + 2);
@@ -1495,6 +1564,55 @@ mod learned_limitation_tests {
             "支持证据该把它推回来：{} → {}",
             created_value,
             revised.beliefs()[0].value()
+        );
+    }
+
+    /// **巩固 + N 条自我看法，总共只抬一版。**
+    ///
+    /// 这是宿主接线的前提：`put` 要求带上去的版本**正好**是库里那个 + 1。若每条
+    /// 观察各走一次 `observe_self_belief`（各 +1），宿主串起来就成了 +N，
+    /// `put` 被如实拒成 `VersionConflict`——自我模型又冻回去，正是 `6c8fa27`
+    /// 修过的那类账。所以这里同时钉两件事：**N 条观察都落地**、**版本只 +1**。
+    #[test]
+    fn consolidation_with_beliefs_lands_them_all_in_one_version_bump() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let tuning = ConfidenceTuning::default();
+        let evidence = SelfBeliefEvidence::new(SelfBeliefSource::GoalOutcome, 0.8, 0.7, false, now);
+        let observations = vec![
+            crate::mind::SelfBeliefObservation {
+                dimension: SelfBeliefDimension::Capability,
+                statement: "我在多步任务上容易用尽步数".to_owned(),
+                evidence,
+            },
+            crate::mind::SelfBeliefObservation {
+                dimension: SelfBeliefDimension::Tendency,
+                statement: "我容易在同一个调用上反复试".to_owned(),
+                evidence,
+            },
+        ];
+
+        let model = seed
+            .with_consolidated_limitations_and_beliefs(
+                now,
+                1.0,
+                ["我在多步任务上容易用尽步数"],
+                &observations,
+                tuning,
+            )
+            .expect("consolidated");
+        assert_eq!(model.beliefs().len(), 2, "两条观察都要落地，不能只落第一条");
+        assert_eq!(
+            model.version(),
+            seed.version() + 1,
+            "巩固 + N 条观察总共只抬一版，否则宿主的 put 会被拒成 VersionConflict"
+        );
+        assert!(
+            model
+                .limitations()
+                .iter()
+                .any(|limitation| limitation.description() == "我在多步任务上容易用尽步数"),
+            "局限那一路也要一起落地"
         );
     }
 }

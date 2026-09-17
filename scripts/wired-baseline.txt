@@ -1,9 +1,13 @@
 # 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。
 # 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。
+# 逐条说明（只对需要解释的条目）：
 # - fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
-#   2026-09-18 第 7 项新增的"新建或修订"入口。它**是有意先落 core、再接宿主**的：
-#   宿主接线（mind_runtime 的反思节拍）是同一项的后半步，接完这一行就该删掉。
+#   2026-09-18 第 7 项：单条观察的入口。宿主的批量路径走
+#   with_consolidated_limitations_and_beliefs（同一次修订、同一实现），
+#   所以它当前只有测试在用。留着是因为它承载"新建或修订"这条契约的文档；
+#   若长期无人从生产路径调用，应按门禁的第二条出路撤成私有。
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
+fn activation_at @ crates/yunxi-core/src/memory_trace.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
 fn add_causal_proposal @ crates/yunxi-core/src/world_model/mod.rs
 fn add_uncertainty @ crates/yunxi-core/src/world_model/mod.rs
@@ -41,7 +45,9 @@ fn is_stale_against @ crates/yunxi-core/src/world_model/simulation.rs
 fn is_suppressed @ crates/yunxi-core/src/expression.rs
 fn is_valid_at @ crates/yunxi-core/src/world_model/entity.rs
 fn matches_kind_and_links @ crates/yunxi-core/src/world_model/entity.rs
+fn next_tick_at @ crates/yunxi-core/src/runtime/mod.rs
 fn nominal_probability @ crates/yunxi-core/src/world_model/prediction.rs
+fn observe_expectations @ crates/yunxi-core/src/executive/mod.rs
 fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn observe_tool_outcome @ crates/yunxi-core/src/runtime/mod.rs
 fn overlaps @ crates/yunxi-core/src/world_model/temporal.rs
@@ -57,10 +63,12 @@ fn process_next_with_planner_and_actions_with_event @ crates/yunxi-core/src/runt
 fn process_next_with_planner_and_actions_with_event_and_guard @ crates/yunxi-core/src/runtime/mod.rs
 fn proposed_scope @ crates/yunxi-core/src/world_model/causal.rs
 fn push_timeline_entry @ crates/yunxi-core/src/world_model/mod.rs
+fn recent_transitions @ crates/yunxi-core/src/runtime/mod.rs
 fn record_decision @ crates/yunxi-core/src/executive/mod.rs
 fn record_response @ crates/yunxi-core/src/model/turn_gate.rs
 fn register_conversation_expectation @ crates/yunxi-core/src/runtime/mod.rs
 fn revise_self_belief @ crates/yunxi-core/src/mind/self_model.rs
+fn run_due_ticks @ crates/yunxi-core/src/runtime/mod.rs
 fn thresholds @ crates/yunxi-core/src/model/turn_gate.rs
 fn tick_log @ crates/yunxi-core/src/runtime/mod.rs
 fn to_confidence_evidence @ crates/yunxi-core/src/mind/self_model.rs
@@ -68,6 +76,7 @@ fn utility @ crates/yunxi-core/src/world_model/prediction.rs
 fn validate_directory @ crates/yunxi-core/src/model/intrinsic/loader.rs
 fn validate_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn validate_without_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
+fn verify_assets @ crates/yunxi-core/src/model/manifest.rs
 fn weights_sum @ crates/yunxi-core/src/memory.rs
 fn with_action_id @ crates/yunxi-core/src/action.rs
 fn with_action_metadata @ crates/yunxi-core/src/action.rs
@@ -90,6 +99,7 @@ fn with_reply_to @ crates/yunxi-core/src/event.rs
 fn with_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn with_version @ crates/yunxi-core/src/model/intrinsic/generation.rs
 struct HostSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
+struct SelfBelief @ crates/yunxi-core/src/mind/self_model.rs
 struct StatePropertySnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct TickLine @ crates/yunxi-core/src/cognitive_tick.rs
 struct ToolSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs

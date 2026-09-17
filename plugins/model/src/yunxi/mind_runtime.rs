@@ -3519,7 +3519,31 @@ fn advance_self_model(
     // 库里那个 + 1"，而两个 `with_*` 组合子各自都会 +1：串起来再存一次就变成 +2，
     // `put` 会被如实拒成 `VersionConflict`，于是自我模型永久冻结——局限永远落不
     // 进去，去重分支永不命中，自己不会好。所以走 Core 那条"一次修订"的入口。
-    current.with_consolidated_and_limitations(now, weight, learned_limitations(evidence))
+    //
+    // **自我看法那一路（2026-09-18 第 7 项）**：`SelfBelief`（"她觉得自己是什么样"）
+    // 此前整条是断的——类型、校验、快照读侧全在，没有生产者。现在由
+    // `self_belief_observations` 从**已经算好的读数**里折出来，**不经过模型**。
+    //
+    // 目前只接上了**效能**那一路（没做完 / 卡住的任务计数），因为 `MindRuntime`
+    // 手上没有标定账本。**标定那一路（按作用域的实测命中率）还没接**，而"反证据
+    // 压得回去"这条要求正是由它承担的——效能是累计计数，只能作反对证据。要接它，
+    // 得把宿主的 `calibration_store` 穿进 `MindRuntime`（账本在宿主侧已经有了）。
+    //
+    // 观察在这里**与巩固合进同一次修订**：`put` 要求版本正好是库里那个 + 1，
+    // 每条观察各走一次 `observe_self_belief` 会各抬一版，串起来就成了 +N。
+    let observations = yunxi_core::self_belief_observations(
+        &yunxi_core::CalibrationLedger::new(yunxi_core::CalibrationTuning::default()),
+        evidence,
+        now,
+        yunxi_core::SelfEvidenceTuning::default(),
+    );
+    current.with_consolidated_limitations_and_beliefs(
+        now,
+        weight,
+        learned_limitations(evidence),
+        &observations,
+        yunxi_core::ConfidenceTuning::default(),
+    )
 }
 
 /// How a tally of unfinished work turns into something she knows about herself.
@@ -7055,5 +7079,59 @@ mod tests {
             assert_eq!(second.reflections, first.reflections);
             assert_eq!(second.reflection_failures, 0);
         });
+    }
+
+    /// **自我看法真的落地了**——这是第 7 项"接上了"的证明。
+    ///
+    /// 此前 `SelfBelief` 整条是断的：类型、校验、快照读侧全在，**没有生产者**，
+    /// 于是"她觉得自己是什么样"从出厂到现在没变过。现在效能读数会折成观察、
+    /// 与巩固合进**同一次**修订。
+    ///
+    /// 同时钉住版本账：`put` 要求版本正好是库里那个 + 1，所以巩固 + N 条观察
+    /// 必须总共只抬一版。
+    #[test]
+    fn an_unfinished_task_run_becomes_a_self_belief_in_one_version_bump() {
+        let now = chrono::Utc::now();
+        let seed = yunxi_core::SelfModel::seed_yunxi(now);
+        let before = seed.beliefs().len();
+
+        let advanced = advance_self_model(
+            &seed,
+            SelfEfficacyEvidence {
+                unfinished_tasks: 5,
+                stuck_tasks: 0,
+            },
+            now,
+            1.0,
+        )
+        .expect("advanced");
+
+        assert_eq!(
+            advanced.beliefs().len(),
+            before + 1,
+            "没做完的任务够多了，她该对自己形成一条看法"
+        );
+        assert_eq!(
+            advanced.version(),
+            seed.version() + 1,
+            "巩固与观察必须合进同一次修订，否则 put 会被拒成 VersionConflict"
+        );
+
+        // 不到门槛时不该凭空多出一条。
+        let quiet = advance_self_model(
+            &seed,
+            SelfEfficacyEvidence {
+                unfinished_tasks: 1,
+                stuck_tasks: 0,
+            },
+            now,
+            1.0,
+        )
+        .expect("advanced");
+        assert_eq!(
+            quiet.beliefs().len(),
+            before,
+            "一次没做完不该让她给自己下结论"
+        );
     }
 }

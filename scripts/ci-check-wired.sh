@@ -56,7 +56,13 @@ corpus = []
 for base in (os.path.join(root, "crates"), os.path.join(root, "plugins"), os.path.join(root, "apps")):
     for path in rust_files(base):
         with open(path, encoding="utf-8", errors="replace") as handle:
-            corpus.append((os.path.relpath(path, root), handle.read()))
+            # **剥掉行注释再计数**：注释里提到一个名字不算"接线了"。
+            # （2026-09-18 真踩到：宿主的一句说明里写了 `observe_self_belief`，
+            # 门禁于是误报 `[FIXED]`——那条路其实还没有调用者。）
+            body = "\n".join(
+                line.split("//", 1)[0] for line in handle.read().split("\n")
+            )
+            corpus.append((os.path.relpath(path, root), body))
 
 unwired = []
 for name, (kind, rel) in sorted(defining.items()):
