@@ -242,7 +242,9 @@ where
                 addressed_to_agent: batch.addressed,
                 replies_to_agent: context.replies_to_agent,
                 has_image: !batch.images.is_empty(),
-                has_sticker: batch.sticker_reaction,
+                // 宿主自己的媒介判定（QQ：表情包/face）——`has_host_media` 在 Core 里是通用字段，
+                // 具体拿什么算由这里决定。
+                has_host_media: batch.sticker_reaction,
                 policy_override: if batch.addressed || context.replies_to_agent {
                     TurnPolicyOverride::MustReply
                 } else {
@@ -446,7 +448,7 @@ fn turn_gate_input(
         addressed_to_agent: context.addressed_to_agent,
         replies_to_agent: context.replies_to_agent,
         has_image: !part.images.is_empty(),
-        has_sticker: part.sticker_reaction,
+        has_host_media: part.sticker_reaction,
         policy_override: if context.addressed_to_agent || context.replies_to_agent {
             TurnPolicyOverride::MustReply
         } else {

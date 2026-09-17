@@ -200,7 +200,17 @@ pub struct TurnGateInput {
     pub addressed_to_agent: bool,
     pub replies_to_agent: bool,
     pub has_image: bool,
-    pub has_sticker: bool,
+    /// **宿主声明的自有媒介**在不在这条消息里（QQ 那边是表情包 / face）。
+    ///
+    /// 语义归宿主：Core 只编码"有/没有"，`plugins/model/src/model/coalesce.rs` 决定
+    /// 拿什么算。这个字段以前叫 `has_sticker`，那是一个宿主的词汇（评审 P-D）。
+    ///
+    /// **wire 上的键名冻结为 `has_sticker`**，因为它是跨语言契约：已采集的数据集、
+    /// 已训练权重、`tools/turngate/` 与后台标注导出（`admin/annotation_api.rs` 的
+    /// `FLAG_NAMES`，其注释写明"顺序与 `review.py` 一致"）都按这个键读写。改键名要连
+    /// 数据集一起迁移，不属于"改个名字"。
+    #[serde(rename = "has_sticker")]
+    pub has_host_media: bool,
     pub policy_override: TurnPolicyOverride,
 }
 
@@ -257,7 +267,14 @@ pub mod context_feature_index {
     pub const PENDING_OUTGOING: u16 = 11;
     pub const PENDING_TASK: u16 = 12;
     pub const HAS_IMAGE: u16 = 13;
-    pub const HAS_STICKER: u16 = 14;
+    /// **宿主声明的自有媒介**（QQ：表情包 / face）。语义与 `TurnGateInput::has_host_media`
+    /// 相同：Core 只拥有"这一位是宿主声明的媒介"，不拥有"贴纸"这个概念。
+    ///
+    /// **下标 14 与已训练权重绑定，禁止改动**：它按位置进特征向量，改位置或改这一位的
+    /// 语义都等于让现有权重失效。重命名（`HAS_STICKER` → 这里）不改变布局，所以
+    /// [`TURN_GATE_FEATURE_VERSION`] **不动**；真要按媒介种类细分（多个位）就必须重新
+    /// 采集 + 重训，那是一件排期的事，不是重命名。
+    pub const HAS_HOST_MEDIA: u16 = 14;
     pub const POLICY_MUST_REPLY: u16 = 15;
     pub const POLICY_COMMAND: u16 = 16;
     pub const POLICY_STOP: u16 = 17;
@@ -398,7 +415,7 @@ pub fn extract_features(input: &TurnGateInput) -> TurnGateFeatures {
     );
     push(context_feature_index::PENDING_TASK, input.pending_task);
     push(context_feature_index::HAS_IMAGE, input.has_image);
-    push(context_feature_index::HAS_STICKER, input.has_sticker);
+    push(context_feature_index::HAS_HOST_MEDIA, input.has_host_media);
     push(
         context_feature_index::POLICY_MUST_REPLY,
         input.policy_override == TurnPolicyOverride::MustReply,
@@ -1776,5 +1793,37 @@ mod tests {
                 size_bytes: Some(0),
             }],
         }
+    }
+
+    /// `has_host_media` 改的只是 **Rust 侧的名字**，wire 上的键与特征下标都没动。
+    ///
+    /// 这条是两个契约的钉子：
+    /// - **键名**：已采集的数据集、`tools/turngate/` 与后台标注导出
+    ///   （`admin/annotation_api.rs` 的 `FLAG_NAMES`）都按 `has_sticker` 读写，改名会让
+    ///   历史数据读不回来；
+    /// - **下标**：第 14 位按位置进特征向量，与已训练权重绑定，动它等于让权重失效。
+    ///
+    /// 所以"把单宿主词汇从 Core 里去掉"这件事只能做到重命名 + 文档，不能顺手改布局。
+    #[test]
+    fn the_host_media_flag_keeps_its_frozen_wire_key_and_index() {
+        let input = TurnGateInput {
+            has_host_media: true,
+            ..TurnGateInput::default()
+        };
+        let encoded = serde_json::to_value(&input).expect("应能序列化");
+        assert_eq!(encoded["has_sticker"], serde_json::json!(true));
+        assert!(
+            encoded.get("has_host_media").is_none(),
+            "改 Rust 字段名不能改 wire 键名"
+        );
+        let decoded: TurnGateInput = serde_json::from_value(encoded).expect("应能反序列化");
+        assert!(decoded.has_host_media);
+
+        assert_eq!(context_feature_index::HAS_HOST_MEDIA, 14);
+        let features = TurnGateFeatures {
+            text_features: Vec::new(),
+            context_indices: vec![context_feature_index::HAS_HOST_MEDIA],
+        };
+        assert!(features.context_indices.contains(&14));
     }
 }

@@ -256,7 +256,7 @@ content-addressed key, or another adapter-owned locator`）。
 | P-E arbiter 按宿主运行时决定超时 | **已修** | `7643dd0` | 预算无条件上膛；`#[should_panic]` 哨兵 + 5 次变异验证 |
 | P-F `CoreHost`/`ChannelAdapter` 接进 yunxi-cli | **已修** | `7643dd0` | CLI 27→31 条测试；接缝证据是适配器上的**真计数**（capability_reads/expression_calls/resolution_calls） |
 | 测试卫生：共享表 DB 用例并行竞态 | **已修** | `0549047` | 进程级 `db_test_serial()`；`world_model` 过滤词 6/6 绿（改前 8 次 5 次红） |
-| P-D `turn_gate` 的 `HAS_STICKER` 特征位 | **待拍板** | — | 见下 |
+| P-D `turn_gate` 的宿主媒介特征位 | **半个已做**（重命名 + 冻结键/下标；布局泛化待重训） | 见下 | 变异验证：去掉 `serde(rename)` 立刻变红 |
 
 ### 本轮同时发现的两件"过程"事实
 
@@ -278,13 +278,35 @@ content-addressed key, or another adapter-owned locator`）。
   `PersonDomainDeletion` 的返回结构（产品口径），建议与"擦除回执要说什么"一起定。
 - **`-- --ignored` 整批的模块外并行竞态**（见上第 2 条）。
 
-### P-D 为什么单列：它和已训练模型绑定
+### P-D：`turn_gate` 的宿主媒介特征位（已拍板：排期重训；本轮做零成本的那一半）
 
-`crates/yunxi-core/src/model/turn_gate.rs:203` 的 `TurnGateInput.has_sticker` 与
-`:260` 的 `context_feature_index::HAS_STICKER = 14` 是**已训练模型的特征向量下标**。
-把它泛化成"宿主声明的媒介特征集合"会改动特征布局，现有权重就作废了（需要重新采集 +
-重训）。所以它不是能顺手改的纯度问题，得单独决定：要么接受"这个位就是贴纸"并把它写进
-模型的输入契约，要么按"重新训练"的成本排期。**先记在这里，不动代码。**
+`crates/yunxi-core/src/model/turn_gate.rs` 的 `TurnGateInput.has_sticker` 与
+`context_feature_index::HAS_STICKER = 14` 是 core 里第三处单宿主词汇。它与前两处不同：
+它是**已训练模型的特征向量下标**，按位置进向量，改布局就等于让现有权重失效。
+
+用户 2026-09-17 拍板"排期重训，把特征位泛化"。这件事拆成两半，只有前半能在不动权重的
+前提下做：
+
+**已做（本轮，零布局变化）**
+- Rust 侧改名：字段 `has_sticker` → `has_host_media`，常量 `HAS_STICKER` → `HAS_HOST_MEDIA`
+  （值仍是 14）。语义改成"宿主声明的自有媒介在不在"，**具体拿什么算归宿主**
+  （`plugins/model/src/model/coalesce.rs` 用 `batch.sticker_reaction`）。
+- **wire 键名与下标都冻结**，并且各有一条注释 + 一条测试钉住：
+  - 键名 `has_sticker` 是跨语言契约（已采集数据集、`tools/turngate/`、后台标注导出的
+    `FLAG_NAMES`，后者注释写明"顺序与 `review.py` 一致"），所以加了
+    `#[serde(rename = "has_sticker")]`；改键要连数据集一起迁移。
+  - 下标 14 与权重绑定；重命名不改布局，所以 `TURN_GATE_FEATURE_VERSION` **不动**。
+  - 测试 `the_host_media_flag_keeps_its_frozen_wire_key_and_index` 同时钉这两条，
+    变异验证：去掉 `serde(rename)` → 立刻变红。
+
+**待排期（真的"重训"那一半）**
+- 把"一个宿主媒介位"泛化成**按宿主声明的媒介种类**（多个位 / 一个声明集合），需要：
+  重新采集训练数据（`tools/turngate/collector.py` 现在把 `has_sticker` 写成
+  `has_face`，见 `:383`）→ 重训 → 重新标定阈值与 `abstain` 策略。
+- 那是独立一轮的工作量，**不是重命名的收尾**。做完之前，index 14 的语义就是
+  "宿主声明有自有媒介"，宿主换了要跟着换采集与训练。
+
+---
 
 ---
 
