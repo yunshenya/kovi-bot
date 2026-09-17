@@ -5,7 +5,7 @@ use crate::event::{
     MAX_TOOL_RESULT_CHARS, WorldEvent, WorldEventKind,
 };
 use crate::executive::{
-    DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag, ExecutiveScope,
+    DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag,
 };
 use crate::expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionDecision, ExpressionInput,
@@ -1413,7 +1413,7 @@ impl CognitiveRuntime {
             return None;
         }
         let now = Utc::now();
-        let scope = executive_scope_for_event(event);
+        let scope = crate::executive::ExecutiveScope::for_event(event);
         // **裁决先于判定**：这一轮许不许开口是 Executive 的事（配额 / 冷却 /
         // 负载 / 有没有落点），"她有多想说"才是判定的事。两者都会算，但只有
         // 都点头才轮到模型。
@@ -1475,7 +1475,7 @@ impl CognitiveRuntime {
         assessment: &ExpressionAssessment,
         now: DateTime<Utc>,
     ) -> crate::EncodingEvidence {
-        let scope = executive_scope_for_event(event);
+        let scope = crate::executive::ExecutiveScope::for_event(event);
         let repetition = repeated_in_conversation(input, event);
         let repeat_signal = (repetition as f32 / MAX_REPEATS_FOR_ENCODING as f32).clamp(0.0, 1.0);
         let activation = input
@@ -1749,7 +1749,7 @@ impl CognitiveRuntime {
         record.confidence = pass.assessment.impulse().strength();
         let _ = self
             .executive
-            .record_decision_for_scope(executive_scope_for_event(event), record);
+            .record_decision_for_scope(crate::executive::ExecutiveScope::for_event(event), record);
     }
 
     /// 把"她决定不开口 / 再等等"记进决策账本。
@@ -1764,7 +1764,7 @@ impl CognitiveRuntime {
         record.confidence = pass.assessment.impulse().strength();
         let _ = self
             .executive
-            .record_decision_for_scope(executive_scope_for_event(event), record);
+            .record_decision_for_scope(crate::executive::ExecutiveScope::for_event(event), record);
     }
 
     /// Files one conversation-owned outcome, bounded per scope and in scopes.
@@ -3360,7 +3360,7 @@ impl CognitiveRuntime {
         // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
         // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
         let prediction_errors = self.predictions.salient_for(
-            &executive_scope_for_event(&event),
+            &crate::executive::ExecutiveScope::for_event(&event),
             now,
             MAX_PREDICTION_ERRORS_IN_CONTEXT,
         );
@@ -4056,7 +4056,7 @@ fn record_planner_decision(
             .push(crate::ExecutiveReasonTag::ExpressionDropped);
     }
 
-    let scope = executive_scope_for_event(&input.event);
+    let scope = crate::executive::ExecutiveScope::for_event(&input.event);
     // **真的开了口才记账。** 冷却与 24 小时配额都从这一份标记里读出来，所以它
     // 记在"计划里确实有一条表达"之后，而不是判定批准的那一刻：一个被模型丢掉
     // 或被投递拒绝的开口没有发生，记成发生会让冷却白白吃掉下一步。
@@ -4193,17 +4193,6 @@ fn autonomous_direct_person(input: &PlannerInput) -> Option<PersonId> {
 /// `arbiter`），这里只回答结构问题。
 fn target_of_event(event: &WorldEvent) -> Option<()> {
     event.scope().conversation_id().map(|_| ())
-}
-
-fn executive_scope_for_event(event: &WorldEvent) -> ExecutiveScope {
-    match event.scope() {
-        EventScope::Global => ExecutiveScope::Global,
-        EventScope::Conversation { conversation_id } => {
-            ExecutiveScope::Conversation { conversation_id }
-        }
-        EventScope::Person { person_id } => ExecutiveScope::Person { person_id },
-        EventScope::Goal { goal_id } => ExecutiveScope::Goal { goal_id },
-    }
 }
 
 fn due_open_loop_id(event: &WorldEvent) -> Option<crate::OpenLoopId> {
