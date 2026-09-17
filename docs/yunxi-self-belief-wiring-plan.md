@@ -42,7 +42,7 @@
 | # | 证据源 | 折成哪个维度 | 为什么是它 |
 |---|---|---|---|
 | 1 | **`CalibrationLedger`**：按作用域的命中率、`weakest()`、`is_unusable()` | `Capability` | 这是**最硬**的一条：它不是"感觉"，是实测命中率。而且账本已经在持久化、已经在更新，零新增采集 |
-| 2 | **`SelfEfficacyEvidence`**：`unfinished_tasks` / `stuck_tasks` | `Capability` · `Tendency` | 已经在采（只喂 `SelfLimitation`）。同一份证据折成 SelfBelief 的好处是：局限是**一次性写死的句子**，而信念带 `confidence`，**能被后来的反证据压回去** |
+| 2 | **`SelfEfficacyEvidence`**：`unfinished_tasks` / `stuck_tasks` | `Capability` · **`Tendency`** | 已经在采（只喂 `SelfLimitation`）。同一份证据折成 SelfBelief 的好处是：局限是**一次性写死的句子**，而信念带 `confidence`，**能被后来的反证据压回去**。折成 `Tendency` 要额外过一道更严的阻尼（见 §4.5） |
 | 3 | **`PredictionError` 账**（按域聚合） | `Capability` · `Tendency` | `SelfBeliefSource::PredictionError` 这个来源**就是为它留的**；误差账已经在记，只是从没往这边看 |
 
 **明确不产出的**：`SelfBeliefDimension::SocialBelief`（"别人眼里我什么样"）。
@@ -125,6 +125,11 @@ fn advance_self_model(current, evidence, self_observations, now, weight) -> Resu
    做成一次 → 反向证据；同一个域的失败 → 正向证据。**测试要专门钉"压得回去"**。
 3. **有上限。** 每维最多几条（`MAX_SELF_BELIEFS` 之类要显式定），否则清单会无限长。
 4. **`SocialBelief` 不产出**（见 §2）。
+5. **倾向性的阻尼要比能力性更严一个量级**（2026-09-18 拍板"允许倾向性"之后新增的要求）。
+   理由是两者的**误判代价不对称**：能力性判错（"我在 web.search 上不太准"）只影响她挑不挑那个工具，
+   下一次成功就能压回去；倾向性判错（"我一急就容易抢话"）改的是**她怎么看待自己的行为方式**，
+   而它会反过来影响表达判定（`PersonalityFactors` → 表达的人格分量），**容易自我实现**。
+   所以 `SelfEvidenceTuning` 里两组门槛要分开命名、分开标定，不允许共用一个常数。
 
 ---
 
@@ -143,12 +148,23 @@ fn advance_self_model(current, evidence, self_observations, now, weight) -> Resu
 
 ---
 
-## 6. 落地前要定的一件事（产品口径）
+## 6. 产品口径（2026-09-18 已拍板）
 
-**她允不允许形成"负面"的自我看法？** 这决定折叠器的方向与门槛，不是实现细节：
+**决定：允许倾向性（不止能力）。**
 
-- 只允许**中性/能力性**的（"我在 web.search 上判断不太准"）→ 保守，几乎不会伤到人格；
-- 允许**倾向性**的（"我一急就容易抢话"）→ 更像人，但需要更强的阻尼，否则她会越用越自我设限；
-- **不允许任何负面**（只记正向）→ 最安全，但"持续变化的心智"就只剩加分项，且与现实不符时她会一直误判自己。
+她可以形成两类自我看法：
 
-（这一条按仓规 §5 做成选项题问，不替用户拍板。）
+| 允许 | 例子 | 证据源 |
+|---|---|---|
+| `Capability` | "我在 `web.search` 上判断不太准" | 标定账本（实测命中率，最硬） |
+| `Tendency` | "我在多步任务上容易用尽步数" | 自我效能、预测误差账 |
+
+**仍然不产出**：`SocialBelief`（"别人眼里我什么样"——需要外部反馈，内部读数推不出来）、
+以及 `SelfBelief` / `Preference` 两个维度（前者需要一步概括，后者已经有
+`preference_updates` 那条专用通道，不从这里重复写）。
+
+**这条口径带来的两项硬要求**（已并入 §4）：
+
+1. 两组门槛必须**分开命名、分开标定**，不允许共用一个常数——能力性判错的代价只是"挑错工具"，
+   倾向性判错的代价是自我设限；
+2. 倾向性产出的观察必须能**被后续反证据压回**，且压回的速率要 >= 形成的速率（测试里要专门钉这一条）。
