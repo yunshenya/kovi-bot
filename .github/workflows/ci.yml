@@ -244,6 +244,28 @@ jobs:
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
+      # 世界模型"装载 / 擦除"这条不可逆通道（评审 K1 残余 / K2 / K3，`1204cd1`）。
+      # 四条判据都只在真库上成立、单测看不见：坏行必须**只跳过那一行**并计数、按人擦除
+      # 对情境行必须取"涉及其中任意一人"的并集、擦除必须按**写入侧同一套影子作用域 id**
+      # 命中、群擦除的世界模型失败不能把整次群擦除一起带走。判错任何一条的后果都是
+      # "数据没删干净却回执成功"或"持久化世界被清空"，所以逐条按名字跑。
+      - name: Run world-model load and erasure integration tests
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        shell: bash
+        run: |
+          for test in \
+            yunxi::world_model_store::tests::postgres_load_world_skips_a_bad_row_and_reports_it \
+            yunxi::world_model_store::tests::postgres_person_erasure_uses_any_person_semantics_for_situations \
+            yunxi::erasure_tests::person_erasure_purges_world_model_rows_written_under_shadow_scope_ids \
+            yunxi::erasure_tests::group_erasure_purges_world_model_rows_written_under_the_shadow_scope \
+            yunxi::erasure_tests::group_erasure_deletes_relation_notes_for_the_pre_delete_conversation \
+            yunxi::erasure_tests::group_world_store_failure_must_not_take_the_group_erasure_down_with_it
+          do
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
+          done
+
       - name: Run reminder claim integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
