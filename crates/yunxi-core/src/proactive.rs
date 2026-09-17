@@ -242,8 +242,6 @@ pub struct ProactiveCandidate {
     idle_hours: u16,
     prospective: Option<ProspectiveSignal>,
     delivery_available: bool,
-    cooldown_active: bool,
-    daily_limit_reached: bool,
 }
 
 impl ProactiveCandidate {
@@ -274,8 +272,6 @@ impl ProactiveCandidate {
             idle_hours,
             prospective: None,
             delivery_available: true,
-            cooldown_active: false,
-            daily_limit_reached: false,
         })
     }
 
@@ -297,17 +293,6 @@ impl ProactiveCandidate {
     #[must_use]
     pub const fn with_availability(mut self, delivery_available: bool) -> Self {
         self.delivery_available = delivery_available;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_suppression(
-        mut self,
-        cooldown_active: bool,
-        daily_limit_reached: bool,
-    ) -> Self {
-        self.cooldown_active = cooldown_active;
-        self.daily_limit_reached = daily_limit_reached;
         self
     }
 
@@ -364,8 +349,6 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             idle_hours: u16,
             prospective: Option<ProspectiveSignal>,
             delivery_available: bool,
-            cooldown_active: bool,
-            daily_limit_reached: bool,
         }
         let wire = Wire::deserialize(deserializer)?;
         Self::new(
@@ -381,7 +364,6 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             candidate
                 .with_prospective_signal(wire.prospective)
                 .with_availability(wire.delivery_available)
-                .with_suppression(wire.cooldown_active, wire.daily_limit_reached)
         })
         .map_err(serde::de::Error::custom)
     }
@@ -623,11 +605,14 @@ impl ProactiveSystem {
         let mut best: Option<ProactiveOpportunity> = None;
         let mut best_rejection: Option<(u8, ProactiveSilenceReason)> = None;
         let mut eligible_count = 0;
-        for candidate in candidates.iter().filter(|candidate| {
-            candidate.delivery_available
-                && !candidate.cooldown_active
-                && !candidate.daily_limit_reached
-        }) {
+        // **候选只回答"有没有落点"。** 冷却与配额不在这里判：它们是"她最近说过
+        // 几次"，而这件事的账本在 Executive（按作用域记）与宿主（全局账）。候选中
+        // 曾经有两个这样的字段，但生产的 setter 一次都没被调用过——判断"谁被冷却
+        // 挡了"因此永远为假，而真正的闸门发生在更早的宿主调度里。
+        for candidate in candidates
+            .iter()
+            .filter(|candidate| candidate.delivery_available)
+        {
             eligible_count += 1;
             let Some((motive, grounding, source_open_loop_id)) = grounding_of(*candidate, tuning)
             else {

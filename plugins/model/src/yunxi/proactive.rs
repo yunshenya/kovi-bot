@@ -90,6 +90,18 @@ pub(crate) fn configured_tuning() -> ProactiveTuning {
     tuning_from(crate::config::get().proactive().motive_scoring())
 }
 
+/// **宿主自己那两道全局闸门的读数**（只读快照，不改状态）。
+///
+/// 全局冷却与当日配额是部署级的限频（跨所有人），与 Core 按作用域记的冷却/配额
+/// 是两个维度：前者归宿主（它才有那份持久化账本），后者归 Executive。把读数
+/// 送进判定，是为了让"这一轮没开口"的理由在 Core 那边成为结构化输出，而不是
+/// 消失在宿主的一段提前 return 里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostGateReadings {
+    pub(crate) cooldown_active: bool,
+    pub(crate) daily_limit_reached: bool,
+}
+
 /// 主动判据要的这个人的状态。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PeerSignals {
@@ -132,6 +144,7 @@ pub(crate) fn project_private_request(
     situational_curiosity: u8,
     now: DateTime<Local>,
     system_load: u8,
+    gates: HostGateReadings,
     tuning: ProactiveTuning,
 ) -> Result<InitiativeRequest, ProactiveValidationError> {
     let mut signals = project_signals(memories, now);
@@ -152,7 +165,10 @@ pub(crate) fn project_private_request(
     let social_energy = ((u16::from(personality.energy_level.min(10))
         + u16::from(personality.social_confidence.min(10)))
         * 5) as u8;
-    let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?;
+    // 宿主的两道全局闸门随读数一起进判定：Core 因此能答"没开口是因为全局冷却 /
+    // 当日配额"，而不是让这一轮在宿主里被提前 return 掉。
+    let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?
+        .with_global_suppression(gates.cooldown_active, gates.daily_limit_reached);
     Ok(InitiativeRequest::new(
         person_id, context, candidate, tuning,
     ))
@@ -203,7 +219,7 @@ fn is_grounded_memory(memory: &MessageAnchor) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MotiveScoringConfig, PeerSignals, project_private_request};
+    use super::{HostGateReadings, MotiveScoringConfig, PeerSignals, project_private_request};
     use crate::yunxi::bot_state::BotPersonality;
     use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
     use chrono::{Duration, Local};
@@ -275,6 +291,10 @@ mod tests {
             0,
             now,
             0,
+            HostGateReadings {
+                cooldown_active: false,
+                daily_limit_reached: false,
+            },
             ProactiveTuning::default(),
         )
         .expect("valid projection");
@@ -298,6 +318,10 @@ mod tests {
             0,
             now,
             0,
+            HostGateReadings {
+                cooldown_active: false,
+                daily_limit_reached: false,
+            },
             ProactiveTuning::default(),
         )
         .expect("valid projection");
@@ -320,6 +344,10 @@ mod tests {
                 0,
                 now,
                 0,
+                HostGateReadings {
+                    cooldown_active: false,
+                    daily_limit_reached: false,
+                },
                 ProactiveTuning::default(),
             )
             .expect("valid projection")
@@ -343,6 +371,10 @@ mod tests {
             0,
             now,
             0,
+            HostGateReadings {
+                cooldown_active: false,
+                daily_limit_reached: false,
+            },
             ProactiveTuning::default(),
         )
         .expect("valid projection");

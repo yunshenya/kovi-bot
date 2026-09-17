@@ -3234,6 +3234,21 @@ impl CognitiveRuntime {
             // the direct answer to "did this task say anything".
             self.delivered_roots.insert(event.trace().root_event_id());
         }
+        // **真的开了口才记账，而且按"投递成真"记。**
+        //
+        // `ActionSucceeded` 只有一个生产者：`ExpressionOutcome::Delivered`——话确实
+        // 跨过了投递边界。冷却与 24 小时配额从这一份标记里读，所以它必须记在这里，
+        // 而不是"判定批准"或"计划里有一条 Speak"那一刻：被模型丢掉、被裁决拒绝、
+        // 投递失败的开口都没有发生。
+        //
+        // 作用域取自动作（会话或某个人），因此**主动开口也进同一本账**——宿主经
+        // `dispatch_action` 投出去的那条 `Speak` 同样会回灌成这个事件。
+        if matches!(event.kind(), WorldEventKind::ActionSucceeded(_)) {
+            self.executive.record_expression(
+                &crate::executive::ExecutiveScope::for_event(&event),
+                Utc::now(),
+            );
+        }
         // 只有这一条结算路径手里有**现实事件**：那条兑现了预期的东西就是它。
         self.record_expectation_results(
             self.executive.observe_expectations_resolved(&event),
@@ -4836,16 +4851,9 @@ fn record_planner_decision(
     }
 
     let scope = crate::executive::ExecutiveScope::for_event(&input.event);
-    // **真的开了口才记账。** 冷却与 24 小时配额都从这一份标记里读出来，所以它
-    // 记在"计划里确实有一条表达"之后，而不是判定批准的那一刻：一个被模型丢掉
-    // 或被投递拒绝的开口没有发生，记成发生会让冷却白白吃掉下一步。
-    if plan
-        .intents
-        .iter()
-        .any(|intent| matches!(intent, crate::CognitiveIntent::Speak { .. }))
-    {
-        executive.record_expression(&scope, Utc::now());
-    }
+    // 记账不在这里：它记在**投递成真**那一刻（观察到 `ActionSucceeded`）。判出
+    // "要说"而计划里没有、或计划有而投递被拒的那一轮都没有发生，不该吃掉冷却与
+    // 配额——更重要的是，主动开口那条路不经过这里，记在这里它永远看不见。
     let _ = executive.record_decision_for_scope(scope, record);
 }
 
@@ -14508,6 +14516,89 @@ mod tests {
         );
         pump.abort();
         drop(handle);
+    }
+
+    /// **主动开口也进 Executive 那本账——而且只在真的投递成功之后。**
+    ///
+    /// 这条链路以前断在两头：Core 的 `record_expression` 只在"计划里有一条 Speak"
+    /// 时记（早于投递，且主动开口那条路根本不经过它），于是 Executive 的按作用域
+    /// 冷却/配额对主动开口完全无效——宿主只能在自己那边再记一本账（全局那份），
+    /// 而 per-person 那本谁都没有。
+    ///
+    /// 现在记账点在**投递成真**上（观察到 `ActionSucceeded`），两条路共用它。
+    #[tokio::test]
+    async fn a_delivered_reach_out_consumes_her_own_cooldown() {
+        let person_id = PersonId::new();
+        let scope = crate::ExecutiveScope::Person { person_id };
+        let executive = crate::ExecutiveController::new(crate::ExecutivePolicy {
+            expression: crate::executive::ExpressionPolicy {
+                // 一小时冷却、无配额：这一条要钉的是"投递把冷却点着了"。
+                cooldown: std::time::Duration::from_secs(3_600),
+                daily_limit: None,
+                ..crate::executive::ExpressionPolicy::default()
+            },
+            ..crate::ExecutivePolicy::default()
+        })
+        .expect("valid policy");
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime builds");
+        runtime.install_services(CoreServices::with_model(FakeModel));
+        runtime.set_executive(executive.clone());
+
+        let request = || {
+            crate::InitiativeRequest::new(
+                person_id,
+                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
+                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
+                    .expect("valid candidate"),
+                crate::ProactiveTuning::default(),
+            )
+        };
+        assert!(
+            matches!(
+                runtime.decide_initiative(&request()).await,
+                Ok(crate::ProactiveDecision::ReachOut(_))
+            ),
+            "还没开口时她该能开口"
+        );
+
+        // 宿主那边投递成功：Core 观察到这条派生事件（作用域 = 那个人）。
+        let delivered = WorldEvent::new(
+            Utc::now(),
+            EventScope::Person { person_id },
+            EventPriority::High,
+            WorldEventKind::ActionSucceeded(crate::ActionSucceededEvent {
+                idempotency_key: "reach-out:1".to_owned(),
+            }),
+        );
+        let _ = runtime.process_event(delivered);
+
+        assert_eq!(
+            executive.evaluate_expression(
+                &scope,
+                &crate::ExpressionRequest {
+                    addressed: false,
+                    urgency: 0.0,
+                    deliverable: true,
+                    system_load: None,
+                },
+                Utc::now(),
+            ),
+            crate::ExpressionVerdict::Veto(crate::executive::ExpressionVetoReason::CooldownActive),
+            "投递成功该把这个人名下那档冷却点着"
+        );
+        assert!(
+            handle
+                .submit(spoken_message(
+                    ConversationId::new(),
+                    PersonId::new(),
+                    ConversationKind::Group,
+                    "别的事",
+                ))
+                .await
+                .is_ok(),
+            "runtime 仍然接得住事件"
+        );
     }
 
     /// **校准账本要能扛过一次重启。**

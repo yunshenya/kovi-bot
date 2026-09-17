@@ -341,32 +341,49 @@ impl ProactiveChatManager {
             return ProactiveGate::Blocked(ProactiveBlock::Other);
         }
 
+        let readings = self.global_proactive_readings().await;
+        if readings.cooldown_active {
+            return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
+        }
+        if readings.daily_limit_reached {
+            return ProactiveGate::Blocked(ProactiveBlock::DailyLimit);
+        }
+
+        ProactiveGate::Allowed
+    }
+
+    /// **全局冷却与当日配额的读数**（只读，不改状态）。
+    ///
+    /// 它有两个读者，而且必须是同一份读数：
+    ///
+    /// 1. 宿主自己的调度闸门（[`Self::can_send_within_budget`]）——决定"这一轮要
+    ///    不要去找人"；
+    /// 2. **Core 的主动判定**（`ProactiveContext`）——决定"她此刻想不想、许不许
+    ///    开口"。在把读数送过去之前，那两个字段在生产里永远是 `false`，
+    ///    `ProactiveSilenceReason::GlobalCooldown` / `GlobalDailyLimit` 因此从来
+    ///    没有出现过：理由丢在了提前 return 里。
+    ///
+    /// 全局冷却与每日上限都读**持久化**状态（`yunxi_proactive_states`）。
+    ///
+    /// legacy 这里还有一条"最近有没有主动记忆"的兜底，那是升级期的兼容口径：
+    /// 现在只有一个账本（迁移已把 8 行原值搬进 Core），再看记忆只会把
+    /// "她刚刚发过"数两遍。
+    async fn global_proactive_readings(&self) -> yunxi::proactive::HostGateReadings {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
         let cooldown_boundary =
             now - chrono::Duration::seconds(proactive_config.cooldown_secs() as i64);
         let today = now.format("%Y-%m-%d").to_string();
         let global_state = self.proactive_state(GLOBAL_PROACTIVE_STATE_KEY).await;
-
-        // 全局冷却与每日上限都读**持久化**状态（`yunxi_proactive_states`）。
-        //
-        // legacy 这里还有一条"最近有没有主动记忆"的兜底，那是升级期的兼容口径：
-        // 现在只有一个账本（迁移已把 8 行原值搬进 Core），再看记忆只会把
-        // "她刚刚发过"数两遍。
-        if global_state
-            .as_ref()
-            .and_then(|state| state.last_sent_at)
-            .is_some_and(|last_sent| last_sent > cooldown_boundary)
-        {
-            return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
+        yunxi::proactive::HostGateReadings {
+            cooldown_active: global_state
+                .as_ref()
+                .and_then(|state| state.last_sent_at)
+                .is_some_and(|last_sent| last_sent > cooldown_boundary),
+            daily_limit_reached: global_state.as_ref().is_some_and(|state| {
+                state.daily_count_for(&today) >= proactive_config.daily_limit() as u32
+            }),
         }
-        if global_state.as_ref().is_some_and(|state| {
-            state.daily_count_for(&today) >= proactive_config.daily_limit() as u32
-        }) {
-            return ProactiveGate::Blocked(ProactiveBlock::DailyLimit);
-        }
-
-        ProactiveGate::Allowed
     }
 
     /// 读一个主动限频状态键。
@@ -523,6 +540,9 @@ impl ProactiveChatManager {
             situational,
             Local::now(),
             crate::model::utils::model_load_percent(),
+            // 宿主自己的两道全局闸门：**送进判定**而不是在它之前 return，
+            // 这样"为什么这一轮没开口"在 Core 那边是一个结构化理由。
+            self.global_proactive_readings().await,
             yunxi::proactive::configured_tuning(),
         )?;
         // **判定在 Core 里**：她自己的状态（情绪、人格、关系、未结之事、预期
