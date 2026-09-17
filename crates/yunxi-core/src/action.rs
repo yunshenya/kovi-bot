@@ -244,23 +244,23 @@ impl SpeakTarget {
 
 /// How she speaks to that target.
 ///
-/// A voice message, a sticker or a song are not different *media* at this layer:
-/// they ride inside [`MessageContent`] as the marker protocol the host already
-/// parses (`[[VOICE]]` / `[[SING]]` / `[[STICKER]]`, 台账 §6.6), and re-encoding
-/// them here would duplicate that protocol in a second place and give the two
-/// copies a chance to disagree.
-///
-/// **Everything else is a host-declared medium** — a name plus the properties
-/// Core needs. Core owns the *properties* and what follows from them (a medium
-/// that rings needs a person to ring; a medium that only carries speech cannot
-/// carry a picture); the host owns *which* mediums exist. That is the same
-/// division as the other two axes: hosts declare tool effects, hosts declare
-/// which attention tier an event kind takes.
+/// **Everything but `Message` is a host-declared medium** — a name plus the
+/// properties Core needs. Core owns the *properties* and what follows from them
+/// (a medium that rings needs a person to ring; a medium that only carries
+/// speech cannot carry a picture); the host owns *which* mediums exist. That is
+/// the same division as the other two axes: hosts declare tool effects, hosts
+/// declare which attention tier an event kind takes.
 ///
 /// Why this is not a closed Core enum (台账 §1.2 rule A): Core has **no typed
 /// knowledge** of a phone call — no content model, no delivery semantics, and it
 /// never constructs one. `Message` is different: no longer a flag on a shared
 /// enum; it is the one medium whose payload Core fully understands.
+///
+/// **内容形态（语音条 / 唱歌 / 表情包…）不在这条轴上**，它们是
+/// [`crate::HostForm`]：宿主声明名字与属性，Core 只拥有"属性意味着什么"。
+/// 2026-09-17 之前它们是 [`MessageContent`] 上的三个 typed 字段，那是把单个宿主的
+/// 媒介分类固化进了 Core 的对外类型（评审 P-A/P-B）。两处分工的判据一致：
+/// **Core 生产代码从不构造它、且对它的全部认知只是属性 ⇒ 归宿主声明。**
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakMedium {
