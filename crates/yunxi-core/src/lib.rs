@@ -144,10 +144,12 @@ pub use memory::{
     remember_standing_requirement, world_fact_draft,
 };
 pub use memory_trace::{
-    MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST, MAX_MEMORY_TRACE_SUMMARY_CHARS,
-    MAX_REINFORCEMENT_GAIN, MemoryTrace, MemoryTraceStore, TraceAbsorption, TraceError,
-    TraceObservation, TraceSettlement, TraceTuning, TraceTuningError, absorb, decayed_strength,
-    promoted_draft, reinforced_strength, reinforcement_gain, settle, trace_key,
+    ConsolidationEvidence, ConsolidationGroup, MAX_CONSOLIDATION_EVIDENCE,
+    MAX_CONSOLIDATIONS_PER_BEAT, MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST,
+    MAX_MEMORY_TRACE_SUMMARY_CHARS, MAX_REINFORCEMENT_GAIN, MemoryConsolidation, MemoryTrace,
+    MemoryTraceStore, TraceAbsorption, TraceError, TraceObservation, TraceSettlement, TraceTuning,
+    TraceTuningError, absorb, consolidated_draft, decayed_strength, plan_consolidations,
+    promoted_draft, reinforced_strength, reinforcement_gain, settle, source_traces, trace_key,
 };
 pub use mind::*;
 pub use model::*;

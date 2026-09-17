@@ -508,6 +508,215 @@ pub fn settle(
     None
 }
 
+/// 一次 consolidation 要用到的证据：一条痕迹的**可追溯**摘要。
+///
+/// 归纳出的长期记忆必须能回溯到原始事件，否则它就只是"模型说过的一句话"。
+/// 每条证据都带着自己的键与时间跨度，而 `MemoryTraceStore` 里那条痕迹本身也
+/// 仍然在（`promoted` 指回这条记忆）——两边都能查到"这话是从哪几次经历来的"。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsolidationEvidence {
+    /// 痕迹键，也是回溯用的句柄。
+    pub key: String,
+    /// 这件事在她眼前出现时的那句话（**原始措辞，不是 Core 编的**）。
+    pub summary: String,
+    /// 这条痕迹被强化过几次。
+    pub reinforcements: u32,
+    /// 最早 / 最近一次碰到这件事。
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    /// 这几次里最强的那一次编码判据。
+    pub strongest: EncodingStrength,
+}
+
+/// 一批**相关**痕迹合成一条长期记忆时的全部输入。
+///
+/// "相关"的口径是 `(作用域, 类别)`：同一批人在同一类事情上的多次经历才谈得上
+/// 归纳。这个口径由 Core 定，不由模型定——模型只负责把给它的证据组织成一句话。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsolidationGroup {
+    pub scope: MemoryScope,
+    pub kind: MemoryKind,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    /// 这群里最强的那一次编码判据。记忆继承它——与单条升格同一条规矩
+    /// （[`promoted_draft`]）。
+    pub strength: EncodingStrength,
+    /// 给模型的相关证据，按"最近见过"倒序，有界。
+    pub evidence: Vec<ConsolidationEvidence>,
+}
+
+/// 反思节拍上"这一片该写什么长期记忆"的计划。
+///
+/// **名字里带 `Memory` 是必要的**：宿主的反思节拍上已经有一个 `Consolidation`
+/// （固化情节那套，见 `mind_runtime.rs`），两者同处一个作用域时会撞名。这与
+/// `prediction::ExpectationError` 让开 `world_model::PredictionError` 是同一条
+/// 规矩：**Core 的类型名要能被 `use` 进宿主而不与宿主自己的概念冲突**，改名的是
+/// 新来的那个。
+///
+/// 分成两支的**唯一理由是省一次模型调用**：
+///
+/// - 单一成熟痕迹（[`MemoryConsolidation::Direct`]）自己就够——它已经被反复强化过
+///   （`activation` 到门槛本身就意味着"同一件事多次发生"），摘要就是那句话。
+///   没有需要跨经历抽象的模式，**直接落库，不额外调用模型**。
+/// - 同作用域同类别的多条成熟痕迹（[`MemoryConsolidation::Group`]）才是归纳：
+///   "他老是这样"这种稳定事实/行为模式/关系认知，单看任何一条都读不出来，
+///   所以为这一群调用**一次**模型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MemoryConsolidation {
+    Direct { trace: MemoryTrace },
+    Group(ConsolidationGroup),
+}
+
+/// 一次反思节拍上最多处理几群（含 Direct）。超出按"最久没动静"先来。
+pub const MAX_CONSOLIDATIONS_PER_BEAT: usize = 4;
+/// 一群最多带几条证据给模型。多了是噪声，也白烧 token。
+pub const MAX_CONSOLIDATION_EVIDENCE: usize = 8;
+
+/// 这一批痕迹里，哪些该各自直落、哪些该合成一条。
+///
+/// 判据全部来自痕迹自身与 `now`：**纯函数**，宿主在哪个节拍、按什么批量调都行。
+/// 参加归纳的只有**成熟且还没升格过**的痕迹；已经升格过的走强化（见
+/// [`TraceAbsorption::Reinforced`]），不在这里。
+///
+/// 输出顺序是确定的：先按 `(类别, 作用域)` 排序，同一群内部按"最近见过"倒序、
+/// 同刻按痕迹键升序。宿主的节拍不该因为列取顺序变了就写出不同的记忆。
+#[must_use]
+pub fn plan_consolidations(
+    traces: &[MemoryTrace],
+    now: DateTime<Utc>,
+    tuning: TraceTuning,
+) -> Vec<MemoryConsolidation> {
+    let mut ripen = traces
+        .iter()
+        .filter(|trace| trace.promoted.is_none() && trace.is_ripe(now, tuning))
+        .collect::<Vec<_>>();
+    // 最久没动静的先处理：一条反思节拍的处理量有上限，等的就是它。
+    ripen.sort_by(|left, right| {
+        left.last_seen
+            .cmp(&right.last_seen)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+
+    let mut groups: Vec<(String, MemoryScope, MemoryKind, Vec<&MemoryTrace>)> = Vec::new();
+    for trace in ripen {
+        let slot = format!("{:?}|{:?}", trace.kind(), trace.scope());
+        match groups.iter_mut().find(|(key, ..)| *key == slot) {
+            Some((_, _, _, members)) => members.push(trace),
+            None => groups.push((slot, trace.scope(), trace.kind(), vec![trace])),
+        }
+    }
+    groups.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut planned = Vec::new();
+    for (_, scope, kind, mut members) in groups {
+        if planned.len() >= MAX_CONSOLIDATIONS_PER_BEAT {
+            break;
+        }
+        if members.len() == 1 {
+            planned.push(MemoryConsolidation::Direct {
+                trace: members[0].clone(),
+            });
+            continue;
+        }
+        // 最强的那一次，不是最新那一次：与单条升格同一条规矩——她这一批里被打得
+        // 最重的那一次，才是这条记忆该有的分量。
+        let strongest = members
+            .iter()
+            .map(|trace| trace.strongest())
+            .max_by(|left, right| {
+                left.strength()
+                    .partial_cmp(&right.strength())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or_else(|| members[0].strongest());
+        members.sort_by(|left, right| {
+            right
+                .last_seen()
+                .cmp(&left.last_seen())
+                .then_with(|| left.key().cmp(right.key()))
+        });
+        let first_seen = members
+            .iter()
+            .map(|trace| trace.first_seen())
+            .min()
+            .unwrap_or(now);
+        let last_seen = members
+            .iter()
+            .map(|trace| trace.last_seen())
+            .max()
+            .unwrap_or(now);
+        let evidence = members
+            .iter()
+            .take(MAX_CONSOLIDATION_EVIDENCE)
+            .map(|trace| ConsolidationEvidence {
+                key: trace.key().to_owned(),
+                summary: trace.summary().to_owned(),
+                reinforcements: trace.reinforcements(),
+                first_seen: trace.first_seen(),
+                last_seen: trace.last_seen(),
+                strongest: trace.strongest(),
+            })
+            .collect();
+        planned.push(MemoryConsolidation::Group(ConsolidationGroup {
+            scope,
+            kind,
+            first_seen,
+            last_seen,
+            strength: strongest,
+            evidence,
+        }));
+    }
+    planned
+}
+
+/// 一条由一群经历归纳出来的长期记忆该长什么样。
+///
+/// `content` 由**调用方**给——归纳本身是语言工作，属于模型那一侧。Core 只定
+/// 三件事：作用域与类别跟着这一群走、时间取**最近一次**（这条记忆是"到现在为止
+/// 她知道的"）、强度继承这群里最强的那一次。
+///
+/// **内容里不许有人格口吻**：长期记忆描述的是稳定事实、行为模式与关系认知
+/// （"他压力大的时候会主动来找人说话"），不是"我慢慢发现……"。措辞风格属于
+/// 后续的表达阶段，记忆本身要保持中性——否则记忆一被念出来，人格就被写死在了
+/// 几个月前的那次归纳里。
+pub fn consolidated_draft(
+    group: &ConsolidationGroup,
+    content: &str,
+) -> Result<MemoryDraft, TraceError> {
+    if content.trim().is_empty() {
+        return Err(TraceError::InvalidSummary);
+    }
+    let draft = MemoryDraft::new(group.scope, group.kind, content, group.last_seen)
+        .and_then(|draft| draft.with_tags(["trace", "consolidated"]))
+        .map_err(|_| TraceError::InvalidSummary)?;
+    group
+        .strength
+        .apply(draft)
+        .map_err(|_| TraceError::InvalidSummary)?
+        .ok_or(TraceError::InvalidSummary)
+}
+
+/// 这条长期记忆是从哪几条痕迹来的——归纳结果的**证据链**。
+///
+/// 升格时每一条参与的痕迹都会被 `marked_promoted` 记上同一个 `MemoryId`，所以
+/// 反向查得回来：给定一条记忆，它在痕迹表里的来源就是所有 `promoted` 指向它的
+/// 条目。这条链必须留着：归纳是一次语言压缩，压错了要能回到原始那句话去核对，
+/// 否则长期记忆就成了无法追溯的"模型幻觉事实"。
+#[must_use]
+pub fn source_traces(traces: &[MemoryTrace], memory: MemoryId) -> Vec<MemoryTrace> {
+    let mut sources = traces
+        .iter()
+        .filter(|trace| trace.promoted() == Some(memory))
+        .cloned()
+        .collect::<Vec<_>>();
+    sources.sort_by(|left, right| {
+        left.first_seen
+            .cmp(&right.first_seen)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    sources
+}
+
 /// 一次强化把长期记忆的强度抬多少。
 ///
 /// 它按这次经历的强度按比例给，而不是一个固定值：一次很重的同类事件比一次
@@ -1059,5 +1268,360 @@ mod tests {
             trace.summary().chars().count(),
             MAX_MEMORY_TRACE_SUMMARY_CHARS
         );
+    }
+
+    // ---------------- consolidation ----------------
+
+    /// 造一条**成熟**痕迹：一次满格经历就够（`promotion_threshold ≤ 1.0` 是故意的）。
+    ///
+    /// `seen` 是"多久以前见过"。它同时决定成熟度——`activation` 按
+    /// `activation_half_life`（3 天）衰减，而门槛是 0.9，所以这个刻度只能用
+    /// **分钟**：几小时前的经历就已经攒不够门槛了，那正是它该有的样子。
+    fn ripe_trace(
+        key: &str,
+        kind: MemoryKind,
+        summary: &str,
+        seen: chrono::Duration,
+    ) -> MemoryTrace {
+        ripe_trace_in(MemoryScope::Global, key, kind, summary, seen, maximal())
+    }
+
+    fn ripe_trace_in(
+        scope: MemoryScope,
+        key: &str,
+        kind: MemoryKind,
+        summary: &str,
+        seen: chrono::Duration,
+        evidence: EncodingEvidence,
+    ) -> MemoryTrace {
+        let now = Utc::now();
+        let mut trace = absorbed_trace(scope, key, kind, summary, evidence);
+        // 吸收用的是"现在"（成熟度是当下算的），时间跨度另外摆：`seen` 是**最近
+        // 一次**见到的时刻。回溯得越久 `activation` 掉得越多——这正是它该有的样子，
+        // 所以这个刻度只到分钟级：几小时前的经历就已经攒不够门槛了。
+        trace.first_seen = now - seen;
+        trace.last_seen = now - seen;
+        assert!(
+            trace.is_ripe(now, tuning()),
+            "helper 造出来的痕迹必须已经成熟：{key}"
+        );
+        trace
+    }
+
+    /// 吸收一条痕迹，**不保证它成熟**（给"没成熟就不参与归纳"那条用例用）。
+    fn absorbed_trace(
+        scope: MemoryScope,
+        key: &str,
+        kind: MemoryKind,
+        summary: &str,
+        evidence: EncodingEvidence,
+    ) -> MemoryTrace {
+        let now = Utc::now();
+        let observation = TraceObservation {
+            scope,
+            key: key.to_owned(),
+            summary: summary.to_owned(),
+            kind,
+            evidence,
+            occurred_at: now,
+        };
+        match absorb(None, &observation, now, tuning(), EncodingTuning::default())
+            .expect("absorption should succeed")
+        {
+            TraceAbsorption::Accumulating(trace) | TraceAbsorption::Debounced(trace) => *trace,
+            other => panic!("unexpected absorption: {other:?}"),
+        }
+    }
+
+    fn minutes_ago(minutes: i64) -> chrono::Duration {
+        chrono::Duration::minutes(minutes)
+    }
+
+    fn only_group(planned: &[MemoryConsolidation]) -> &ConsolidationGroup {
+        let groups = planned
+            .iter()
+            .filter_map(|consolidation| match consolidation {
+                MemoryConsolidation::Group(group) => Some(group),
+                MemoryConsolidation::Direct { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), 1, "应当正好有一组归纳：{planned:?}");
+        groups[0]
+    }
+
+    fn direct_keys(planned: &[MemoryConsolidation]) -> Vec<String> {
+        let mut keys = planned
+            .iter()
+            .filter_map(|consolidation| match consolidation {
+                MemoryConsolidation::Direct { trace } => Some(trace.key().to_owned()),
+                MemoryConsolidation::Group(_) => None,
+            })
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    /// **单一成熟痕迹直接落库，不额外调用模型。**
+    ///
+    /// 一条痕迹的 `activation` 到门槛本身就意味着"同一件事多次发生"——重复这件事
+    /// 已经由累加表达过了，摘要是它最近一次的原话。没有需要跨经历抽象的东西，
+    /// 就不该为它多花一次模型调用。
+    #[test]
+    fn a_single_ripe_trace_goes_straight_in_without_a_model_call() {
+        let now = Utc::now();
+        let traces = [ripe_trace(
+            "a",
+            MemoryKind::Event,
+            "他今天很晚才回",
+            minutes_ago(3),
+        )];
+        let planned = plan_consolidations(&traces, now, tuning());
+        assert_eq!(planned.len(), 1);
+        assert_eq!(
+            direct_keys(&planned),
+            vec!["a".to_owned()],
+            "单片成熟就是直落"
+        );
+    }
+
+    /// **同作用域、同类别的多条成熟痕迹合成一条**——这才是归纳。
+    ///
+    /// "他老是这样"这种稳定事实，单看任何一条经历都读不出来。
+    #[test]
+    fn related_ripe_traces_are_consolidated_into_one_memory() {
+        let now = Utc::now();
+        let traces = [
+            ripe_trace(
+                "a",
+                MemoryKind::Preference,
+                "他说压力大的时候不想说话",
+                minutes_ago(50),
+            ),
+            ripe_trace(
+                "b",
+                MemoryKind::Preference,
+                "他加班那几天主动来找我聊",
+                minutes_ago(4),
+            ),
+            ripe_trace("c", MemoryKind::Event, "他提过一次搬家", minutes_ago(1)),
+        ];
+        let planned = plan_consolidations(&traces, now, tuning());
+        assert_eq!(planned.len(), 2, "两条相关 + 一条独立");
+        let grouped = only_group(&planned);
+        assert_eq!(grouped.kind, MemoryKind::Preference);
+        assert_eq!(grouped.scope, MemoryScope::Global);
+        assert_eq!(
+            grouped
+                .evidence
+                .iter()
+                .map(|evidence| evidence.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "证据按最近见过倒序：最近的那次最像'他现在还是这样'"
+        );
+        assert_eq!(
+            grouped.first_seen,
+            traces[0].first_seen(),
+            "这一群的时间跨度从最早那条算起"
+        );
+        assert_eq!(grouped.last_seen, traces[1].last_seen());
+        assert_eq!(
+            direct_keys(&planned),
+            vec!["c".to_owned()],
+            "类别不同就不算相关，各自成组"
+        );
+    }
+
+    /// 强度继承**最强的那一次**，与单条升格同一条规矩。
+    #[test]
+    fn a_group_inherits_the_strongest_evidence_not_the_latest() {
+        let now = Utc::now();
+        // 不用"轻一点的证据"去碰运气猜编码权重：成熟度与强度是两件事，这里
+        // 要钉的是"继承哪一次"，所以直接摆出两条强度不同的成熟痕迹。
+        let mut weak = ripe_trace_in(
+            MemoryScope::Global,
+            "a",
+            MemoryKind::Preference,
+            "他随口提过一句工作",
+            minutes_ago(2),
+            maximal(),
+        );
+        weak.strongest = EncodingStrength::restore(0.45, 42, true);
+        let heavy = ripe_trace_in(
+            MemoryScope::Global,
+            "b",
+            MemoryKind::Preference,
+            "他说那阵子整夜睡不着",
+            minutes_ago(20),
+            maximal(),
+        );
+        assert!(weak.strongest().strength() < heavy.strongest().strength());
+        let planned = plan_consolidations(&[weak, heavy.clone()], now, tuning());
+        let grouped = only_group(&planned);
+        assert_eq!(
+            grouped.strength,
+            heavy.strongest(),
+            "被打得最重的那一次才是这条记忆该有的分量"
+        );
+    }
+
+    /// 归纳结果必须**回溯得回原始事件**。
+    #[test]
+    fn a_consolidated_memory_traces_back_to_its_source_traces() {
+        let now = Utc::now();
+        let traces = [
+            ripe_trace(
+                "a",
+                MemoryKind::Preference,
+                "他说压力大的时候不想说话",
+                minutes_ago(50),
+            ),
+            ripe_trace(
+                "b",
+                MemoryKind::Preference,
+                "他加班那几天主动来找我聊",
+                minutes_ago(4),
+            ),
+        ];
+        let planned = plan_consolidations(&traces, now, tuning());
+        let grouped = only_group(&planned);
+        let memory = MemoryId::new();
+        let marked = traces
+            .iter()
+            .map(|trace| trace.marked_promoted(memory))
+            .collect::<Vec<_>>();
+        let sources = source_traces(&marked, memory);
+        assert_eq!(sources.len(), 2, "参与归纳的每一条都指回这条记忆");
+        assert_eq!(sources[0].key(), "a", "按最早见过升序，读起来就是时间线");
+        assert_eq!(
+            sources[0].summary(),
+            "他说压力大的时候不想说话",
+            "原始措辞留着：归纳压错了要能回到那句话去核对"
+        );
+        assert!(
+            source_traces(&marked, MemoryId::new()).is_empty(),
+            "别的记忆不该认领这些痕迹"
+        );
+        // 归纳出来的草稿带着这一群的作用域、类别、时间与强度。
+        let draft = consolidated_draft(grouped, "他压力大的时候会主动来找人说话")
+            .expect("consolidation should produce a draft");
+        assert_eq!(draft.scope(), grouped.scope);
+        assert_eq!(draft.kind(), MemoryKind::Preference);
+        assert_eq!(draft.occurred_at(), grouped.last_seen);
+        assert_eq!(draft.importance(), grouped.strength.importance());
+        assert!(
+            draft.tags().iter().any(|tag| tag == "consolidated"),
+            "归纳出来的记忆要能一眼与单条升格区分开：{:?}",
+            draft.tags()
+        );
+        assert!(
+            consolidated_draft(grouped, "   ").is_err(),
+            "空白内容不该变成一条记忆"
+        );
+    }
+
+    /// 没成熟的、以及已经升格过的都不参与归纳。
+    #[test]
+    fn only_ripe_unpromoted_traces_are_consolidated() {
+        let now = Utc::now();
+        // 没成熟：一次平常经历攒不到门槛。
+        let unripe = absorbed_trace(
+            MemoryScope::Global,
+            "unripe",
+            MemoryKind::Preference,
+            "一件平常事",
+            mundane(),
+        );
+        assert!(!unripe.is_ripe(now, tuning()));
+        // 已经升格过：它走强化，不走再写一条。
+        let promoted = ripe_trace(
+            "done",
+            MemoryKind::Preference,
+            "已经写过的事",
+            minutes_ago(2),
+        )
+        .marked_promoted(MemoryId::new());
+        let fresh = ripe_trace(
+            "fresh",
+            MemoryKind::Preference,
+            "还没写过的事",
+            minutes_ago(1),
+        );
+        let planned = plan_consolidations(&[unripe, promoted, fresh], now, tuning());
+        assert_eq!(
+            direct_keys(&planned),
+            vec!["fresh".to_owned()],
+            "只有那一条又成熟又没升格过的参与"
+        );
+        assert_eq!(planned.len(), 1);
+    }
+
+    /// 计划必须有界：一次节拍的处理量、以及一群带进模型的证据量。
+    #[test]
+    fn the_plan_is_bounded_in_groups_and_in_evidence() {
+        let now = Utc::now();
+        // 每个作用域各成一组：组数有上限。
+        let many_groups = (0..(MAX_CONSOLIDATIONS_PER_BEAT + 4))
+            .map(|index| {
+                ripe_trace_in(
+                    MemoryScope::Person(crate::identity::PersonId::new()),
+                    &format!("scoped-{index:02}"),
+                    MemoryKind::Event,
+                    &format!("第 {index} 个人身上的事"),
+                    minutes_ago(index as i64),
+                    maximal(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plan_consolidations(&many_groups, now, tuning()).len(),
+            MAX_CONSOLIDATIONS_PER_BEAT,
+            "一次节拍的处理量必须有上限"
+        );
+
+        // 同一组里塞很多条：带进模型的证据有上限。
+        let one_big_group = (0..(MAX_CONSOLIDATION_EVIDENCE + 4))
+            .map(|index| {
+                ripe_trace(
+                    &format!("related-{index:02}"),
+                    MemoryKind::Preference,
+                    &format!("同一类事的第 {index} 次"),
+                    minutes_ago(index as i64),
+                )
+            })
+            .collect::<Vec<_>>();
+        let planned = plan_consolidations(&one_big_group, now, tuning());
+        assert_eq!(planned.len(), 1, "同作用域同类别就是一组");
+        assert_eq!(
+            only_group(&planned).evidence.len(),
+            MAX_CONSOLIDATION_EVIDENCE,
+            "带进模型的相关证据也有上限"
+        );
+    }
+
+    /// 计划**不依赖列取顺序**：同一条反思节拍不该因为顺序变了就写出不同的记忆。
+    #[test]
+    fn the_plan_does_not_depend_on_input_order() {
+        let now = Utc::now();
+        let mut traces = Vec::new();
+        for index in 0..6_i64 {
+            traces.push(ripe_trace(
+                &format!("related-{index:02}"),
+                MemoryKind::Preference,
+                &format!("同一类事的第 {index} 次"),
+                minutes_ago(index),
+            ));
+        }
+        traces.push(ripe_trace(
+            "lonely",
+            MemoryKind::Event,
+            "另一类事",
+            minutes_ago(2),
+        ));
+        let forward = plan_consolidations(&traces, now, tuning());
+        let mut reversed_input = traces.clone();
+        reversed_input.reverse();
+        let backward = plan_consolidations(&reversed_input, now, tuning());
+        assert_eq!(forward, backward, "打乱输入顺序，计划不变");
     }
 }
