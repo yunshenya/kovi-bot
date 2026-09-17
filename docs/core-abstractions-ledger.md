@@ -2411,13 +2411,14 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
    修它要动已落盘的字符串（数据迁移）。
 2. **`proactive_chat::bridge_reach_out_outcome` 的 `_ => Failed`**（F8 的一个实例）：
    `ActionOutcome` 上新增一种"送达但非消息"的结果会被当成投递失败 → 可能触发重试/重复发送。
-3. **owner-kind 拼写仍在宿主里复述**：`("person"|"conversation"|"global")` 在 `plugins/model`
+3. ~~**owner-kind 拼写仍在宿主里复述**：`("person"|"conversation"|"global")` 在 `plugins/model`
    的 13 个模块里出现 58 次（`identity_store` 18、`open_loop_store`/`goal_store`/
    `memory_migration` 各 6…），而 Core 的 `OpenLoopOwner`/`GoalOwner` 只有 `person_id()`/
-   `conversation_id()`、没有拼写表。A3/A9 的原则只落到了 `MemoryKind`/`MemoryScopeKind`/
-   `GoalKind`/`GoalState` 上。**注意其中两处是"冻结拼写"**：`peer_context::deterministic_singular_id`
-   的 `person:<uuid>`（改它会让确定性 id 变化、旧行变孤儿）与 `memory_migration`
-   （读历史数据）——要动必须先有迁移方案，不能顺手统一。
+   `conversation_id()`、没有拼写表。~~ **2026-09-17 已收口**：两个逐字相同的 owner 类型
+   合并成 `yunxi_core::Owner`，落盘拼写由 `Owner::kind()` / `parts()` / `from_parts()`
+   唯一给出，`goal_store` / `open_loop_store` / `identity_store` 里那四份 match 全部删掉。
+   `peer_context::deterministic_singular_id` 的 `person:<uuid>` 与 `memory_migration`
+   读历史数据那两处**仍是冻结拼写**，未动。
 4. **F5/F6：投递账本的状态机与"状态→`ExpressionOutcome`"映射整个在宿主**（large，且指纹
    拼写 `send_message`/`reach_out` 已冻结不能改）。本轮只把"哪些出站必须执行"收进 Core。
 5. **F4**：`ActionDescriptor.allowed_scopes` 装具体值、按相等判断，表达不了"这个 Act 只支持

@@ -1,5 +1,10 @@
 # Yunxi Core：平台无关的持续认知 Agent 架构需求文档
 
+> **历史归档（2026-09-17 加注）。** 这是需求文档的 v2.0 快照，正文里的类型清单
+> 已经漂移：`OpenLoopOwner` / `GoalOwner` 已合并成 `yunxi_core::Owner`（拼写表
+> 由 `Owner::parts()` 唯一给出），`Hypothesis` / `WorldProposition` 整个域已删除。
+> **契约以 `crates/yunxi-core/src` 为准。**
+
 **项目：** `yunshenya/kovi-bot`  
 **文档版本：** 2.0  
 **主要语言：** Rust  

@@ -1,5 +1,11 @@
 # Yunxi Core v1：平台无关持续 Agent 核心架构与迁移开发文档
 
+> **历史归档（2026-09-17 加注）。** 这份文档是 v1 的**规格快照**，不是当前契约：
+> 里面的类型清单已经漂移——例如 `GoalOwner` / `OpenLoopOwner` 已合并成
+> `yunxi_core::Owner`，`Hypothesis` / `WorldProposition` 整个域已删除。
+> **以 `crates/yunxi-core/src` 为准**；要查现在长什么样，读代码与
+> `docs/core-abstractions-ledger.md`（那份台账标了每条的收口状态）。
+
 **文档状态：** 最终整合版  
 
 **项目：** `yunshenya/kovi-bot`  
