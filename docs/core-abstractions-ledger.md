@@ -2511,3 +2511,53 @@ tool_follow_up`）在生产上**是空操作**——两个合取项里第一个�
 "我马上改回来"不成立。正确顺序是先把**正确实现提交**，再在工作区改错跑变异，红了之后
 立刻恢复并 `git diff` 自检——这样 HEAD 在任何时刻都是对的。要更保险就把变异做在
 `/tmp` 的副本上。
+
+---
+
+## 24. 复盘："她记不住别人让她改的称呼"为什么还会发生（2026-09-17）
+
+用户问："现在还会出现'她记忆某个人的时候感觉记不住，比如那个人叫她以后叫她 xxx，但是现在又忘记了'吗？"
+答案是**会**，而且原因不在记忆模块——**在工具通道的意图闸门**。§18 修的"写下来之后不会再忘"
+那一半是成立的；缺的是"根本写不下来"那一半。
+
+### 24.1 链路与实测证据
+
+写入只有一条路：模型调用 `memory_remember` 工具 → `memory_writeback::remember_model_memory`
+（`grep` 全仓只有一个调用点：`tool_access.rs:3115`）→ `kind=profile` + `subject` 时走
+`yunxi_core::remember_standing_requirement`（人作用域、保护阈值、同 subject 覆盖）。
+
+而工具**清单**只在下面这个条件下才下发给模型（`core_model.rs` 的回复回合）：
+
+```
+tool_protocol_authorized_for_turn = route_allows_tool_call && supports_tool && (tool_intent || tool_follow_up)
+```
+
+`tool_intent` 来自 `likely_requires_controlled_tool` → `model/utils.rs::likely_requires_tool_protocol`
+—— 一张**查询/提醒/任务/媒介**类的关键词表（查一下、提醒我、每隔、发到群、天气、几点…）。
+"以后叫我 X"这一类话术**不在表里**。
+
+- 代码探针（临时测试，跑完已还原工作区）：`"以后叫我小明吧"`、`"以后叫我小明"`、
+  `"麻烦你以后叫我小明"`、`"记住了，以后叫我小明"`、`"以后别叫我全名"`、
+  `"从现在起叫我老板"` **全部 false**；对照 `"提醒我明天开会"`、`"帮我查一下天气"` 为 true。
+- 生产实测（部署 `78afc31` 之后约 5.5 小时）：55 次模型调用里只有 4 次带工具调用
+  （`sticker.list` ×2、`relation.lookup` ×2），**`memory_remember` 一次都没有**；
+  `已记住` 日志 0 条；`yunxi_memories` 324 行**全是 conversation/emotion**，
+  `fact/preference/profile` 一行都没有。
+
+结论：§18 那套"长期要求"在**目标话术上根本进不了工具回合**，所以线上和修之前一样会忘。
+`model_memory_enabled = true` 只是"工具已注册"，不等于"这一轮下发了它"。
+
+### 24.2 已经成立的那一半（不必重做）
+
+- 读路径每轮无条件注入：Core runtime 按 `MemoryQuery::profile(person_scope, 12)` 取，
+  宿主用 `profile_lines` 渲染（`core_model.rs:6592`）。
+- 写进去之后：保护阈值 70（保留期不清）、同 subject 覆盖（改口）、滑出最近窗口也不丢——
+  这些由 `profile_facts_survive_the_recent_window_and_retention` 等真库用例钉住。
+- 群聊里也按发言人取他自己那一份（2026-09-16 用户定的口径）。
+
+### 24.3 三个残余缺口
+
+1. **主因**：工具通道的意图闸门把这类话术挡在外面（见 24.1），模型连"能调"都看不到。
+2. 即便通道打开，写不写仍取决于模型选 `kind=profile` + 一个稳定的 `subject`
+   （写成 `kind=fact` 就又回到"会自然老去"的那一类）。
+3. 完全没跑模型的那一轮仍然没有确定性兜底——这是 §20.4 用户明确选定的口径。
