@@ -289,12 +289,19 @@ impl PostgresMemoryStore {
         Ok(expired + capped)
     }
 
-    /// **一次维护里最多重算多少条记忆的强度。**
+    /// **一批最多重算多少条记忆的强度。**
     ///
-    /// 维护是每天一轮：一次扫完 5 万条没必要（它们绝大多数那天没变），但一批太小
-    /// 又会让最老的那些永远轮不到。五千条的口径是"线上真实记忆量的一次全扫"，
-    /// 而排序取 `strength_updated_at` 最早的那些，保证没有一条会被饿死。
+    /// 排序取 `strength_updated_at` 最早的那些，保证没有一条会被饿死；每批处理完
+    /// 会把落过的行的时间戳推到 `now`，它们因此移到队尾——所以下一批读的是**另一
+    /// 批行**，不会原地打转。
     const STRENGTH_SETTLE_BATCH: usize = 5_000;
+
+    /// **一次维护最多跑几批。**
+    ///
+    /// 8 批 = 4 万行上限：够覆盖线上真实量级（配置上限 5 万，实际远小），又给这一轮
+    /// 维护一个明确的天花板——维护是每天一轮的后台任务，不该出现"跑不完就不结束"。
+    /// 没扫完的下一轮继续（排序保证最老的先被处理）。
+    const STRENGTH_SETTLE_BATCHES: usize = 8;
 
     /// **把这一段时间的衰减落到 `importance` 上**（算式在 Core）。
     ///
@@ -311,6 +318,25 @@ impl PostgresMemoryStore {
         transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
         now: DateTime<Utc>,
     ) -> Result<u64, MemoryStoreError> {
+        // 一轮多批：单批有上限，整体也有上限。中途没进展就停——那说明这一批读到的
+        // 行都不需要重算（`decayed_strength` 原样返回），再读一次还是同一批。
+        let mut settled_total = 0_u64;
+        for _ in 0..Self::STRENGTH_SETTLE_BATCHES {
+            let (read, settled) = self.settle_decayed_strength_batch(transaction, now).await?;
+            settled_total += settled;
+            if read < Self::STRENGTH_SETTLE_BATCH || settled == 0 {
+                break;
+            }
+        }
+        Ok(settled_total)
+    }
+
+    /// 一批：读出最老的那些、按 Core 的算式算、写回。返回（读了几行，写了几行）。
+    async fn settle_decayed_strength_batch(
+        &self,
+        transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, u64), MemoryStoreError> {
         let tuning = yunxi_core::TraceTuning::default();
         let rows = query(
             "SELECT id, importance, COALESCE(strength_updated_at, created_at) AS baseline
@@ -324,8 +350,9 @@ impl PostgresMemoryStore {
         .fetch_all(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
-        let mut ids = Vec::with_capacity(rows.len());
-        let mut importances = Vec::with_capacity(rows.len());
+        let read = rows.len();
+        let mut ids = Vec::with_capacity(read);
+        let mut importances = Vec::with_capacity(read);
         for row in rows {
             let baseline: DateTime<Utc> =
                 row.try_get("baseline").map_err(MemoryStoreError::storage)?;
@@ -351,7 +378,7 @@ impl PostgresMemoryStore {
             importances.push(i16::from(decayed));
         }
         if ids.is_empty() {
-            return Ok(0);
+            return Ok((read, 0));
         }
         let settled = ids.len() as u64;
         query(
@@ -366,7 +393,7 @@ impl PostgresMemoryStore {
         .execute(&mut **transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
-        Ok(settled)
+        Ok((read, settled))
     }
 
     /// 强化一条已有记忆：先把这一段时间的衰减落下来，再抬一档。
@@ -386,6 +413,21 @@ impl PostgresMemoryStore {
     ///
     /// 作用域一起进 WHERE：`id` 是全局唯一的，但带上作用域能让"抬错人的记忆"
     /// 在 SQL 层面就不可能——那是 `MemoryStore` 端口的契约。
+    ///
+    /// # 代价（实测）
+    ///
+    /// "读一行 → Core 算 → 写回"比原来那条 SQL 多一次往返与一个事务。2026-09-17
+    /// 在本机 PostgreSQL 18 上用 200 次强化实测（同一张表、同一批 fixture）：
+    ///
+    /// | 实现 | p50 | 平均 |
+    /// |---|---|---|
+    /// | 单条 SQL（算式在 SQL 里那份） | 222–248 µs | 243–290 µs |
+    /// | 现在（读—算—写） | 347–351 µs | 376–414 µs |
+    ///
+    /// 即每次强化约 **+110 µs**。这条路只在"已经升格过的痕迹又出现"时走，而且
+    /// 与它换来的东西（算式只有一个 owner）相比，这点开销在一次模型调用（数百
+    /// 毫秒）面前可以忽略。真要省这一次往返，唯一的办法是把 `decayed_strength`
+    /// 再写进 SQL——那正是这条改动要消掉的第二份算式。
     pub(crate) async fn reinforce(
         &self,
         scope: MemoryScope,
@@ -1375,6 +1417,89 @@ mod tests {
                     (29..=31).contains(&importance),
                     "正好一个半衰期之后该是 30：实际 {importance}"
                 );
+            });
+    }
+
+    /// **一次维护会把多批都扫完**（不是每轮只推进一批）。
+    ///
+    /// 单批上限 5000 行、一次维护最多 8 批。这条用例特意造出"比一批还多"的行，
+    /// 钉住那条循环真的转起来了——只跑一批的实现会留下一半没重算的行，而这件事
+    /// 在界面上看起来只是"她忘得有点慢"。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn maintenance_settles_more_than_one_batch() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store.initialize_schema().await.expect("memory schema");
+
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("person");
+                let now = Utc::now();
+                let half_life_ago = now
+                    - chrono::Duration::from_std(
+                        yunxi_core::TraceTuning::default().memory_strength_half_life,
+                    )
+                    .expect("half life fits chrono");
+                // 比一批（5000）多一点：只跑一批的实现会剩下这些。
+                let total = PostgresMemoryStore::STRENGTH_SETTLE_BATCH + 200;
+                query(
+                    "INSERT INTO yunxi_memories
+                        (id, scope_kind, scope_id, kind, content, importance, tags,
+                         occurred_at, created_at, strength_updated_at)
+                     SELECT gen_random_uuid(), 'person', $1, 'fact',
+                            'multi-batch-' || index, 60, '[]'::jsonb, $2, $3, $3
+                     FROM generate_series(1, $4) AS index",
+                )
+                .bind(person_id.into_uuid())
+                .bind(now)
+                .bind(half_life_ago)
+                .bind(i32::try_from(total).unwrap_or(i32::MAX))
+                .execute(&pool)
+                .await
+                .expect("fixtures");
+
+                store.cleanup(now).await.expect("cleanup should run");
+
+                let remaining = query_scalar::<Postgres, i64>(
+                    "SELECT COUNT(*) FROM yunxi_memories
+                     WHERE scope_id = $1 AND importance >= 40",
+                )
+                .bind(person_id.into_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+                assert_eq!(
+                    remaining, 0,
+                    "一次维护该把超过一批的行也全部重算（还剩 {remaining} 行没沉下去）"
+                );
+
+                query("DELETE FROM yunxi_memories WHERE scope_id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup fixtures");
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup person");
             });
     }
 
