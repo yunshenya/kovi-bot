@@ -1087,8 +1087,7 @@ impl CognitiveRuntime {
         let now = Utc::now();
         let scope = executive_scope_for_event(event);
         let assessment = self.expression.assess(&ExpressionInput {
-            event,
-            attention,
+            source: crate::ExpressionSource::Inbound { event, attention },
             affect: input.affect,
             // **她是谁，和"她现在怎么样"一样是判定的输入。** 自模型缺席
             // （V1 宿主、空快照、`MindInfluenceMode::Disabled`）时是 `None`，
@@ -3134,6 +3133,9 @@ fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::Executive
             ExpressionSilenceReason::NotForHer => Tag::NotAddressedToHer,
             ExpressionSilenceReason::ReplyNotAllowed => Tag::ReplyNotAllowed,
             ExpressionSilenceReason::NoDeliverableTarget => Tag::NoDeliverableTarget,
+            ExpressionSilenceReason::SuppressedByRisk => Tag::ExpressionRiskSuppressed,
+            ExpressionSilenceReason::DailyLimitReached => Tag::ExpressionDailyLimitReached,
+            ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
         }],
     }
 }

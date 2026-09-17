@@ -18,7 +18,16 @@ use yunxi_core::{
 };
 
 const MAX_PROJECTED_MEMORIES: usize = 16;
-const MINIMUM_SALIENCE: u8 = 45;
+/// "值得主动打扰一个人"的显著度门槛。
+///
+/// 2026-09-19 从 45 降到 38：两条表达路径（主动开口 / 回话）合流成同一套
+/// [`yunxi_core::ExpressionWeights`] 之后，显著度的刻度换成了**冲动本身**
+/// （`impulse × 100`）。旧公式里"有据可依 +20"与"闲了很久 +20"是两个平摊的
+/// 加项，加权平均按权重把它们折了进去，于是同一个候选在新刻度上系统性偏低
+/// 约 10 分。门槛跟着刻度搬——而不是把权重往回调去复刻旧的合成分。
+///
+/// 线上的锚点：到点的跟进约 53、关怀约 52、回应约 45、分享约 41、好奇约 40。
+const MINIMUM_SALIENCE: u8 = 38;
 
 /// 把配置里的判据表折成 Core 的纯数据。
 ///
@@ -234,6 +243,19 @@ mod tests {
         }
     }
 
+    /// 一条"够重、但不新近"的锚点。
+    ///
+    /// 两条表达路径合流之后显著度就是冲动本身，一个记忆锚点要够得着
+    /// `MINIMUM_SALIENCE` 需要它在 0..=100 上足够靠上；而 `recent_event_salience`
+    /// 在 72 小时之内会跟着一起抬起来，把动机推到 `React`。需要"只有 `Share`
+    /// 这一条理由成立"的测试因此要把时间拨到窗口之外。
+    fn old_memory(now: chrono::DateTime<Local>, content: &str, importance: u8) -> MessageAnchor {
+        MessageAnchor {
+            occurred_at: now - Duration::hours(96),
+            ..memory(now, content, importance)
+        }
+    }
+
     #[test]
     fn natural_language_content_does_not_override_structured_signal_type() {
         let now = Local::now();
@@ -241,7 +263,7 @@ mod tests {
             PersonId::new(),
             &peer(now),
             &personality(),
-            &[memory(now, "这两天工作太累了，有点忙不过来", 50)],
+            &[old_memory(now, "这两天工作太累了，有点忙不过来", 80)],
             0,
             0,
             now,

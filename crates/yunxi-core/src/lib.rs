@@ -119,9 +119,9 @@ pub use expression::{
     CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionBrief,
     ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionInput, ExpressionMotive,
     ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence, ExpressionSilenceReason,
-    ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason, ExpressionWeights,
-    MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
-    is_addressed_to_her,
+    ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason,
+    ExpressionWeights, InitiativeSignals, InitiativeSuppression, MAX_BRIEF_LINE_CHARS,
+    MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,

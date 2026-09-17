@@ -53,6 +53,12 @@ pub enum ExecutiveReasonTag {
     NoDeliverableTarget,
     /// Core 判过：她想说，但时机不对，已经落成一件未结之事。
     ExpressionDeferred,
+    /// Core 判过：她主动想开口，但这一轮的社交风险压过了理由。
+    ExpressionRiskSuppressed,
+    /// Core 判过：当日主动开口的配额已经用完。
+    ExpressionDailyLimitReached,
+    /// Core 判过：系统负载过高，这一轮不再花力气开口。
+    ExpressionSystemBusy,
     /// Core 已经判过"她要开口"，而这一轮的计划里没有任何表达。
     ///
     /// 这不是错误，是**一处有意的可观测矛盾**：Core 说"她要说话"，模型没让它

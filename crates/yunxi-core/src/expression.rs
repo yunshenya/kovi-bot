@@ -460,6 +460,12 @@ pub struct CognitiveParameters {
     pub social_need_familiarity_weight: f32,
     /// 这一句是个问题时，好奇多多少。
     pub curiosity_question_bonus: f32,
+    /// 主动开口那条路上，"闲了多久"在社交需求里占多少。
+    ///
+    /// 入站那条路没有这一项（有人跟她说话时，"她多久没说话"不是相关信号）；
+    /// 主动那条路有——闲得越久越需要一次连接，这正是 `ProactiveCandidate` 里
+    /// `idle_hours` 一直在表达、而在此之前只以"加几分"的形式出现过的东西。
+    pub initiative_idle_weight: f32,
     /// 稳定人格倾向对这次判定的影响有多大（`0` = 判定的只有当下状态）。
     ///
     /// 0.4 的口径：**她是谁**解释四成，**她现在怎么样**解释六成。调成 0
@@ -509,6 +515,7 @@ impl Default for CognitiveParameters {
             social_need_energy_weight: 0.6,
             social_need_familiarity_weight: 0.4,
             curiosity_question_bonus: 0.25,
+            initiative_idle_weight: 0.3,
             trait_influence: 0.4,
             expectation_pressure_gain: 0.15,
             expectation_pressure_ceiling: 0.4,
@@ -559,6 +566,7 @@ impl CognitiveParameters {
                 self.social_need_familiarity_weight,
             ),
             ("curiosity_question_bonus", self.curiosity_question_bonus),
+            ("initiative_idle_weight", self.initiative_idle_weight),
             ("trait_influence", self.trait_influence),
             ("expectation_pressure_gain", self.expectation_pressure_gain),
             (
@@ -939,6 +947,12 @@ pub enum ExpressionSilenceReason {
     ReplyNotAllowed,
     /// 这一轮没有可投递的落点。结构上就说不出去，不是她的选择。
     NoDeliverableTarget,
+    /// 她主动想开口，但这一轮的社交风险压过了理由。
+    SuppressedByRisk,
+    /// 当日配额已经用完。
+    DailyLimitReached,
+    /// 系统负载过高：这一轮不该再花力气。
+    SystemBusy,
 }
 
 /// 她对"要不要开口"的决定。
@@ -993,8 +1007,8 @@ impl ExpressionDecision {
 /// 判定本身不做 I/O、不 await、不持有锁。
 #[derive(Debug)]
 pub struct ExpressionInput<'a> {
-    pub event: &'a WorldEvent,
-    pub attention: AttentionResult,
+    /// 这一次"要不要开口"的问题是从哪来的。
+    pub source: ExpressionSource<'a>,
     pub affect: AffectState,
     /// 她稳定的人格倾向；`None` = 没有自模型，判定完全按当下状态走。
     pub personality: Option<PersonalityFactors>,
@@ -1008,6 +1022,179 @@ pub struct ExpressionInput<'a> {
     /// 这一作用域里尚未消退的预测误差压力（见 [`crate::ExpectationLedger`]）。
     pub prediction_pressure: f32,
     pub now: DateTime<Utc>,
+}
+
+/// 一次表达判定的来源。
+///
+/// **两条路问的是同一个问题**——"她现在要不要开口"——所以它们共用同一套冲动
+/// 因子、同一张权重表、同一组阈值和同一张发言单。不同的只有"相关性"从哪里来：
+///
+/// - [`Self::Inbound`]：有人刚说了话，相关性看"这话是不是冲她来的"；
+/// - [`Self::Initiative`]：没人说话，是她自己想开口，相关性看"她手上有没有
+///   有据可依的理由"。
+///
+/// 在这之前这是**两套各算各的实现**（`proactive.rs` 的 `score_candidate` 有它
+/// 自己的 `raw` 公式，本模块有 `ExpressionWeights`），于是"她主动找人的门槛"
+/// 和"她回话的门槛"可以调出互相矛盾的组合——把 risk 权重调高、她照样按另一套
+/// 算法去敲人。
+#[derive(Debug)]
+pub enum ExpressionSource<'a> {
+    Inbound {
+        event: &'a WorldEvent,
+        attention: AttentionResult,
+    },
+    Initiative(&'a InitiativeSignals),
+}
+
+impl<'a> ExpressionSource<'a> {
+    /// 这一轮入站的那条消息，主动开口时为 `None`。
+    #[must_use]
+    pub const fn event(&self) -> Option<&'a WorldEvent> {
+        match self {
+            Self::Inbound { event, .. } => Some(event),
+            Self::Initiative(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn attention(&self) -> Option<AttentionResult> {
+        match self {
+            Self::Inbound { attention, .. } => Some(*attention),
+            Self::Initiative(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn initiative(&self) -> Option<&'a InitiativeSignals> {
+        match self {
+            Self::Inbound { .. } => None,
+            Self::Initiative(signals) => Some(signals),
+        }
+    }
+}
+
+/// 她**主动**想开口的理由（没有入站事件）。
+///
+/// 它由调用方从自己的候选信号里折出来——"有据可依"是调用方的判断（今天在
+/// `proactive.rs`：跟进、关怀、回应、分享、好奇五条动机的门限），本模块只负责
+/// 把理由折成**同一套冲动**。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InitiativeSignals {
+    /// 相关性：有据可依的理由有多强，`0..=1`。
+    pub grounding: f32,
+    /// 未闭合：她手上有多少"还没下文"的事——没做完的事、放不下的人、
+    /// 记得住的锚点、刚发生的那件事。四者在调用方那里取最大。
+    pub unresolved: f32,
+    /// 好奇：这件事本身有多勾起她的好奇（不是她此刻有多好奇，那是 `affect`）。
+    pub curiosity: f32,
+    /// 熟悉度：她跟这个人有多熟。主动开口那条路拿不到完整的关系行，
+    /// 所以社交需求与陌生感都由它折出来。
+    pub familiarity: f32,
+    /// 闲了多久，`0..=1`（越久越需要一次连接）。
+    pub idle: f32,
+    /// 这件事发生在公开场合吗（公开会抬高社交风险）。
+    pub public_audience: bool,
+    pub target: SpeakTarget,
+    pub motive: ExpressionMotive,
+    /// 想说的话（落成未结之事、或进发言单）。
+    pub summary: String,
+    /// 这一轮已经被外部抑制。
+    pub suppression: Option<InitiativeSuppression>,
+}
+
+impl InitiativeSignals {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        grounding: f32,
+        unresolved: f32,
+        curiosity: f32,
+        familiarity: f32,
+        idle: f32,
+        public_audience: bool,
+        target: SpeakTarget,
+        motive: ExpressionMotive,
+        summary: impl Into<String>,
+    ) -> Result<Self, ExpressionConfigError> {
+        for (field, value) in [
+            ("grounding", grounding),
+            ("unresolved", unresolved),
+            ("curiosity", curiosity),
+            ("familiarity", familiarity),
+            ("idle", idle),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(ExpressionConfigError::OutOfRange { field });
+            }
+        }
+        Ok(Self {
+            grounding,
+            unresolved,
+            curiosity,
+            familiarity,
+            idle,
+            public_audience,
+            target,
+            motive,
+            summary: summary.into(),
+            suppression: None,
+        })
+    }
+
+    #[must_use]
+    pub const fn with_suppression(mut self, suppression: Option<InitiativeSuppression>) -> Self {
+        self.suppression = suppression;
+        self
+    }
+}
+
+impl<'de> Deserialize<'de> for InitiativeSignals {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            grounding: f32,
+            unresolved: f32,
+            curiosity: f32,
+            familiarity: f32,
+            idle: f32,
+            public_audience: bool,
+            target: SpeakTarget,
+            motive: ExpressionMotive,
+            summary: String,
+            suppression: Option<InitiativeSuppression>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(
+            wire.grounding,
+            wire.unresolved,
+            wire.curiosity,
+            wire.familiarity,
+            wire.idle,
+            wire.public_audience,
+            wire.target,
+            wire.motive,
+            wire.summary,
+        )
+        .map(|signals| signals.with_suppression(wire.suppression))
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// 外部对"她这一次主动开口"的否决。它不是她的判断，是这一轮的前置约束。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitiativeSuppression {
+    /// 全局冷却：她最近已经开过口。
+    GlobalCooldown,
+    /// 当日配额用完。
+    DailyLimit,
+    /// 送不到对方（没有可用投递路径）。
+    Unreachable,
+    /// 系统负载过高：这一轮不该再花力气。
+    SystemLoad,
 }
 
 /// 表达判定本身。它没有状态，可以安全地跨运行时共享。
@@ -1090,7 +1277,7 @@ impl ExpressionSystem {
             });
         }
 
-        let addressed = is_addressed_to_her(input.event);
+        let addressed = source_is_for_her(&input.source);
         if !addressed {
             push_reason(reasons, ExpressionReasonTag::NotAddressed);
         }
@@ -1152,7 +1339,7 @@ impl ExpressionSystem {
             return ExpressionDecision::Wait(wait);
         }
 
-        let Some(target) = target_of(input.event) else {
+        let Some(target) = target_of(&input.source) else {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoDeliverableTarget,
                 impulse: appraisal.impulse,
@@ -1191,16 +1378,26 @@ fn push_reason(reasons: &mut Vec<ExpressionReasonTag>, reason: ExpressionReasonT
 
 /// 这一轮根本不该有输出的情形。它们不是判定，是前置约束。
 fn hard_silence_of(input: &ExpressionInput<'_>) -> Option<ExpressionSilenceReason> {
-    match input.event.kind() {
-        WorldEventKind::MessageReceived(message)
-            if message.stop_requested || !message.visible_reply_allowed =>
-        {
-            Some(ExpressionSilenceReason::ReplyNotAllowed)
+    match &input.source {
+        ExpressionSource::Inbound { event, .. } => match event.kind() {
+            WorldEventKind::MessageReceived(message)
+                if message.stop_requested || !message.visible_reply_allowed =>
+            {
+                Some(ExpressionSilenceReason::ReplyNotAllowed)
+            }
+            WorldEventKind::MessageReceived(_) => None,
+            // 只有入站消息会经过表达闸门；其余事件（工具结果、心跳、提醒、
+            // 自主续聊）由既有的注意力闸门决定要不要花一轮，不在这里判。
+            _ => None,
+        },
+        ExpressionSource::Initiative(signals) => {
+            signals.suppression.map(|suppression| match suppression {
+                InitiativeSuppression::GlobalCooldown => ExpressionSilenceReason::AlreadyExpressed,
+                InitiativeSuppression::DailyLimit => ExpressionSilenceReason::DailyLimitReached,
+                InitiativeSuppression::Unreachable => ExpressionSilenceReason::NoDeliverableTarget,
+                InitiativeSuppression::SystemLoad => ExpressionSilenceReason::SystemBusy,
+            })
         }
-        WorldEventKind::MessageReceived(_) => None,
-        // 只有入站消息会经过表达闸门；其余事件（工具结果、心跳、提醒、
-        // 自主续聊）由既有的注意力闸门决定要不要花一轮，不在这里判。
-        _ => None,
     }
 }
 
@@ -1219,13 +1416,33 @@ pub fn is_addressed_to_her(event: &WorldEvent) -> bool {
     }
 }
 
+/// 判定的"这话是不是冲她说的"那一维。
+///
+/// 主动开口那条路上**没有这个疑问**：是她自己要说，不存在"她在旁听"这回事。
+/// 所以它一律算"冲她说的"——旁听门、激活上限、冷却范围三处口径随之统一。
+fn source_is_for_her(source: &ExpressionSource<'_>) -> bool {
+    match source {
+        ExpressionSource::Inbound { event, .. } => is_addressed_to_her(event),
+        ExpressionSource::Initiative(_) => true,
+    }
+}
+
 fn relevance_of(
     input: &ExpressionInput<'_>,
     params: CognitiveParameters,
     reasons: &mut Vec<ExpressionReasonTag>,
 ) -> f32 {
     let table = params.relevance;
-    let Some(message) = received(input.event) else {
+    // 主动开口那条路：相关性就是"她手上有没有有据可依的理由"。没有入站事件，
+    // 所以下面的档位表整段不适用。
+    if let ExpressionSource::Initiative(signals) = &input.source {
+        let escalation = attention_escalation_of(input);
+        return (signals.grounding + escalation * (1.0 - signals.grounding)).clamp(0.0, 1.0);
+    }
+    let Some(event) = input.source.event() else {
+        return table.attended;
+    };
+    let Some(message) = received(event) else {
         return table.attended;
     };
     let mut relevance = if message.stop_requested {
@@ -1252,17 +1469,19 @@ fn relevance_of(
 
     // 知觉说"值得关注"时，至少按关注档算——否则一条高优先级的群消息
     // 会在她眼里比旁听还轻。
-    if matches!(
-        input.attention.disposition,
-        crate::AttentionDisposition::Attend | crate::AttentionDisposition::MustHandle
-    ) {
-        relevance = relevance.max(table.attended);
-    }
-    if matches!(
-        input.attention.disposition,
-        crate::AttentionDisposition::MustHandle
-    ) {
-        relevance = relevance.max(table.addressed.max(table.attended));
+    if let Some(attention) = input.source.attention() {
+        if matches!(
+            attention.disposition,
+            crate::AttentionDisposition::Attend | crate::AttentionDisposition::MustHandle
+        ) {
+            relevance = relevance.max(table.attended);
+        }
+        if matches!(
+            attention.disposition,
+            crate::AttentionDisposition::MustHandle
+        ) {
+            relevance = relevance.max(table.addressed.max(table.attended));
+        }
     }
 
     // 未结之事被激活时，同一条观察会更"扎眼"——这正是"Attention ↑"的落点。
@@ -1271,7 +1490,7 @@ fn relevance_of(
     // 旁听的一句话从"背景噪音"升到"值得留意"，但不能把它变成"她在跟我说话"。
     // 少了这个上限，一次激活就会把任何一条群消息的相关性推到接近 1，
     // 于是"想说"直接盖过"不该说"——那正是本模块要防的那件事。
-    let ceiling = if is_addressed_to_her(input.event) {
+    let ceiling = if source_is_for_her(&input.source) {
         1.0
     } else {
         table.attended
@@ -1281,10 +1500,18 @@ fn relevance_of(
 }
 
 /// 未结之事对这一条观察的抬高量（`0..=1`）。
+///
+/// 它是"Attention ↑"的落点：同一件事，在她手上有未闭合的事、或者刚被现实
+/// 打中时，会更扎眼。
 fn attention_escalation_of(input: &ExpressionInput<'_>) -> f32 {
     let activation = max_activation(input.activations);
     let pressure = input.prediction_pressure.clamp(0.0, 1.0);
-    activation.max(pressure)
+    // 自己主动开口时，理由本身就是"有据可依"，不需要再靠别人的话把它拽出来。
+    let escalation = activation.max(pressure);
+    match input.source.initiative() {
+        Some(signals) => escalation.max(signals.grounding * 0.5),
+        None => escalation,
+    }
 }
 
 fn max_activation(activations: &[OpenLoopActivation]) -> f32 {
@@ -1302,11 +1529,22 @@ fn drive_of(
     reasons: &mut Vec<ExpressionReasonTag>,
 ) -> ExpressionDrive {
     let affect = input.affect;
-    let familiarity = input.relation.map_or(0.0, |r| r.familiarity).max(0.0);
+    // 主动开口那条路拿不到完整的关系行，它的熟悉度由候选自己带进来。
+    let familiarity = match input.source.initiative() {
+        Some(signals) => signals.familiarity,
+        None => input.relation.map_or(0.0, |r| r.familiarity).max(0.0),
+    };
     let social_need = (affect.social_energy * params.social_need_energy_weight
         + familiarity * params.social_need_familiarity_weight)
         .clamp(0.0, 1.0);
     // 稳定倾向那一半：共情高的人更需要与人连接，独立高的人不那么需要。
+    // 主动开口那条路把"闲了多久"也算进社交需求：闲得越久，越需要一次连接。
+    let social_need = match input.source.initiative() {
+        Some(signals) => (social_need * (1.0 - params.initiative_idle_weight)
+            + signals.idle * params.initiative_idle_weight)
+            .clamp(0.0, 1.0),
+        None => social_need,
+    };
     let social_need = blend_with_personality(
         social_need,
         input.personality.map(|personality| {
@@ -1318,17 +1556,23 @@ fn drive_of(
         push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
     }
 
-    let question = received(input.event).is_some_and(|message| {
-        message
-            .content
-            .as_text()
-            .chars()
-            .take(1_024)
-            .any(|character| matches!(character, '?' | '？'))
+    let question = input.source.event().is_some_and(|event| {
+        received(event).is_some_and(|message| {
+            message
+                .content
+                .as_text()
+                .chars()
+                .take(1_024)
+                .any(|character| matches!(character, '?' | '？'))
+        })
     });
     // "她此刻有多好奇"与"她本来就是个好奇的人"各占一份。
+    let state_curiosity = input
+        .source
+        .initiative()
+        .map_or(affect.curiosity, |signals| signals.curiosity);
     let curiosity = blend_with_personality(
-        affect.curiosity,
+        state_curiosity,
         personality_value(input.personality, PersonalityFactors::curiosity),
         params.trait_influence,
     ) + if question {
@@ -1338,6 +1582,9 @@ fn drive_of(
     };
     let curiosity = curiosity.clamp(0.0, 1.0);
 
+    // **两条路共用同一个公式**：情绪压力读的是她此刻的情绪，与"问题从哪来"无关。
+    // 主动开口那条路的 `recent_event`（刚发生的那件事）不是情绪，是一件
+    // **还有下文的事**，所以它归 `unresolved`。
     let emotional_pressure = (affect.valence.abs() * params.emotional_valence_weight
         + affect.arousal.max(0.0) * params.emotional_arousal_weight)
         .clamp(0.0, 1.0);
@@ -1358,8 +1605,15 @@ fn drive_of(
     let expectation_pressure = (input.pending_expectations as f32
         * params.expectation_pressure_gain)
         .min(params.expectation_pressure_ceiling);
+    // 主动开口那条路把"刚发生的那件事"也算进未闭合：它是"我还有话没说完"
+    // 的第四种来源，和未结之事、记忆锚点、放不下的人并列。
+    let initiative_unresolved = input
+        .source
+        .initiative()
+        .map_or(0.0, |signals| signals.unresolved.clamp(0.0, 1.0));
     let unresolved = activation
         .max(expectation_pressure)
+        .max(initiative_unresolved)
         .max(input.prediction_pressure.clamp(0.0, 1.0))
         .clamp(0.0, 1.0);
 
@@ -1413,11 +1667,17 @@ fn social_risk_of(
     if tension > 0.0 {
         push_reason(reasons, ExpressionReasonTag::HighTension);
     }
-    let familiarity = relation.map_or(0.0, |state| state.familiarity).max(0.0);
+    let familiarity = match input.source.initiative() {
+        Some(signals) => signals.familiarity,
+        None => relation.map_or(0.0, |state| state.familiarity).max(0.0),
+    };
     let comfort = relation.map_or(0.0, |state| state.comfort).max(0.0);
 
-    let public_audience = received(input.event)
-        .is_some_and(|message| message.conversation_kind == crate::ConversationKind::Group);
+    let public_audience = match &input.source {
+        ExpressionSource::Inbound { event, .. } => received(event)
+            .is_some_and(|message| message.conversation_kind == crate::ConversationKind::Group),
+        ExpressionSource::Initiative(signals) => signals.public_audience,
+    };
     if public_audience {
         push_reason(reasons, ExpressionReasonTag::PublicAudience);
     }
@@ -1504,7 +1764,7 @@ fn wait_of(
     //
     //     那个"而且"是关键：等到那件事真的到点了，等待就该结束——否则一条
     //     未结算的预期会把她永久地钉在"再等等"上，那比不开口更糟。
-    if !is_addressed_to_her(input.event)
+    if !source_is_for_her(&input.source)
         && input.pending_expectations > 0
         && appraisal.urgency <= 0.0
     {
@@ -1550,6 +1810,9 @@ fn wait_of(
 
 /// 她"想说但现在不说"的那件事。优先用被激活的未结之事，其次用事件本身。
 fn wait_summary(input: &ExpressionInput<'_>) -> String {
+    if let Some(signals) = input.source.initiative() {
+        return bounded_line(&signals.summary);
+    }
     if let Some(activation) = input
         .activations
         .iter()
@@ -1557,7 +1820,10 @@ fn wait_summary(input: &ExpressionInput<'_>) -> String {
     {
         return bounded_line(activation.summary());
     }
-    received(input.event)
+    input
+        .source
+        .event()
+        .and_then(received)
         .map(|message| bounded_line(message.content.as_text()))
         .unwrap_or_default()
 }
@@ -1617,6 +1883,10 @@ fn brief_of(
 }
 
 fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> ExpressionMotive {
+    // 主动开口：理由由调用方给出（它才是"有据可依"的判官）。
+    if let Some(signals) = input.source.initiative() {
+        return signals.motive;
+    }
     if appraisal.drive.unresolved > 0.0
         && input
             .activations
@@ -1625,7 +1895,7 @@ fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> Ex
     {
         return ExpressionMotive::FollowUp;
     }
-    if !is_addressed_to_her(input.event) {
+    if !source_is_for_her(&input.source) {
         // 没被点名却仍然开口，理由只可能来自她自己：被现实打中之后想跟进，
         // 或者好奇。
         return if input.prediction_pressure > 0.0 {
@@ -1634,7 +1904,10 @@ fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> Ex
             ExpressionMotive::Curiosity
         };
     }
-    if received(input.event)
+    if input
+        .source
+        .event()
+        .and_then(received)
         .is_some_and(|message| message.conversation_kind == crate::ConversationKind::Direct)
     {
         ExpressionMotive::CheckIn
@@ -1644,7 +1917,11 @@ fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> Ex
 }
 
 /// 这一轮能不能落到一个具体的投递点上；`None` 表示结构上就没有落点。
-fn target_of(event: &WorldEvent) -> Option<SpeakTarget> {
+fn target_of(source: &ExpressionSource<'_>) -> Option<SpeakTarget> {
+    if let ExpressionSource::Initiative(signals) = source {
+        return Some(signals.target);
+    }
+    let event = source.event()?;
     match event.kind() {
         WorldEventKind::MessageReceived(message) => {
             Some(SpeakTarget::Conversation(message.conversation_id))
@@ -1716,8 +1993,10 @@ mod tests {
         activations: &'a [OpenLoopActivation],
     ) -> ExpressionInput<'a> {
         ExpressionInput {
-            event,
-            attention: crate::AttentionSystem.evaluate(event),
+            source: ExpressionSource::Inbound {
+                event,
+                attention: crate::AttentionSystem.evaluate(event),
+            },
             affect: AffectState::default(),
             personality: None,
             relation: None,
@@ -1791,10 +2070,13 @@ mod tests {
         let open_loop_id = crate::OpenLoopId::new();
         let activations = vec![activation(open_loop_id, 0.95, true)];
         let mut view = input(&event, &activations);
-        view.attention = AttentionResult {
-            disposition: crate::AttentionDisposition::Attend,
-            reason: crate::AttentionReason::RelevantEvent,
-            salience: 70,
+        view.source = ExpressionSource::Inbound {
+            event: &event,
+            attention: AttentionResult {
+                disposition: crate::AttentionDisposition::Attend,
+                reason: crate::AttentionReason::RelevantEvent,
+                salience: 70,
+            },
         };
         let person = PersonId::new();
         view.relation = Some(RelationState {
@@ -1831,10 +2113,13 @@ mod tests {
         let open_loop_id = crate::OpenLoopId::new();
         let waiting_activations = vec![activation(open_loop_id, 0.8, false)];
         let mut view = input(&event, &waiting_activations);
-        view.attention = AttentionResult {
-            disposition: crate::AttentionDisposition::Attend,
-            reason: crate::AttentionReason::RelevantEvent,
-            salience: 70,
+        view.source = ExpressionSource::Inbound {
+            event: &event,
+            attention: AttentionResult {
+                disposition: crate::AttentionDisposition::Attend,
+                reason: crate::AttentionReason::RelevantEvent,
+                salience: 70,
+            },
         };
         view.pending_expectations = 1;
         let waiting = ExpressionSystem::with_defaults().assess(&view);
@@ -1845,7 +2130,13 @@ mod tests {
         // 同一件未结之事到点了：判定改成开口。
         let due_activations = vec![activation(open_loop_id, 0.8, true)];
         let mut due_view = input(&event, &due_activations);
-        due_view.attention = view.attention;
+        due_view.source = ExpressionSource::Inbound {
+            event: &event,
+            attention: view
+                .source
+                .attention()
+                .expect("the inbound source always carries its attention"),
+        };
         due_view.pending_expectations = 1;
         let speaking = ExpressionSystem::with_defaults().assess(&due_view);
         assert!(
@@ -1933,10 +2224,13 @@ mod tests {
                 .expect("valid"),
         ];
         let mut view = input(&event, &activations);
-        view.attention = AttentionResult {
-            disposition: crate::AttentionDisposition::Attend,
-            reason: crate::AttentionReason::RelevantEvent,
-            salience: 70,
+        view.source = ExpressionSource::Inbound {
+            event: &event,
+            attention: AttentionResult {
+                disposition: crate::AttentionDisposition::Attend,
+                reason: crate::AttentionReason::RelevantEvent,
+                salience: 70,
+            },
         };
         view.conversation = Some(&conversation);
         view.relation = Some(RelationState {
