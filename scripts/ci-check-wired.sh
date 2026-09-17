@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# 「声明了但没接线」的基线门禁。
+#
+# 背景：2026-09-18 的 yunxi-core 全量评审发现，126 条 finding 里最主导的一类不是逻辑错，
+# 而是「机制存在、文档齐、测试绿、但没有生产者或没有读者」——ExpressionBrief 零读者、
+# SelfBelief 零生产者、CheckIn 零生产者、IntrinsicModelBackend 生产零构造……约 24 条。
+# 而工具链完全看不见它：fmt 干净、clippy 干净、653+1261 条测试全绿。
+#
+# 这个脚本把**当前已知的未接线清单冻结成基线**：以后只许变少，不许变多。
+# 新增一条就红，修掉一条就从基线删一行。
+#
+# ## 它抓什么、不抓什么（别把它当万能）
+#
+# - **抓**：整个公开项在定义文件之外**一次都没被引用**（"整块没人用"）。
+# - **不抓**：被引用了但没被**消费**（ExpressionBrief 在 runtime 里只被用来判"在不在"，
+#   有引用、无消费者——这一格靠这个脚本看不见，得靠人读）。
+#   "有引用"不等于"接线了"，这是本脚本的已知盲区。
+# - 引用计数**不区分生产与测试**：只要有引用就算"接线"。这是刻意的保守选择——
+#   宁可漏报也不误报，否则基线里会塞满噪音、没人再看它。
+#
+# 用法：
+#   ./scripts/ci-check-wired.sh              # 与基线比对，新增未接线项则退出码 1
+#   ./scripts/ci-check-wired.sh --update     # 重新生成基线（只应在确实修完之后用）
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CORE="$ROOT/crates/yunxi-core/src"
+BASELINE="$ROOT/scripts/wired-baseline.txt"
+
+python3 - "$ROOT" "$CORE" "$BASELINE" "${1:-}" <<'PY'
+import os, re, sys, pathlib
+
+root, core, baseline_path, mode = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4] if len(sys.argv) > 4 else "")
+
+def rust_files(base):
+    for dirpath, _, names in os.walk(base):
+        for name in names:
+            if name.endswith(".rs"):
+                yield os.path.join(dirpath, name)
+
+# 定义点：只看 crate 根能导出的那些（pub 项）。私有项由 rustc 的 dead_code 管，不归这里。
+# 只抓「机制」：函数与类型。**不抓 `const` / `static`**——`pub const MAX_*` 这类上限常量
+# 天然只在自己文件里用（对外是为了让人看见这个上限存在），把它们算进来会让基线塞满噪音。
+DEF = re.compile(r"^\s*pub (?:async )?(fn|struct|enum|trait|type) ([A-Za-z_][A-Za-z_0-9]*)")
+defining = {}          # name -> (kind, relpath)
+for path in rust_files(core):
+    rel = os.path.relpath(path, root)
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            match = DEF.match(line)
+            if match:
+                defining.setdefault(match.group(2), (match.group(1), rel))
+
+# 引用计数：整个仓库（含宿主与 CLI），**排除定义文件本身**。
+corpus = []
+for base in (os.path.join(root, "crates"), os.path.join(root, "plugins"), os.path.join(root, "apps")):
+    for path in rust_files(base):
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            corpus.append((os.path.relpath(path, root), handle.read()))
+
+unwired = []
+for name, (kind, rel) in sorted(defining.items()):
+    if len(name) < 4:            # 太短的名字（如 `new`）计数没有意义
+        continue
+    pattern = re.compile(r"\b" + re.escape(name) + r"\b")
+    hits = sum(1 for path, text in corpus if path != rel and pattern.search(text))
+    if hits == 0:
+        unwired.append(f"{kind} {name} @ {rel}")
+
+with open(os.path.join(root, "crates/yunxi-core/src/runtime.rs"), encoding="utf-8") as handle:
+    runtime_lines = handle.read().split("\n")
+tests_at = next((i for i, line in enumerate(runtime_lines) if line.startswith("mod tests")), len(runtime_lines))
+now_count = sum(line.count("Utc::now()") for line in runtime_lines[:tests_at])
+
+current = sorted(unwired) + [f"Utc::now() in runtime.rs production = {now_count}"]
+
+if mode == "--update":
+    pathlib.Path(baseline_path).write_text(
+        "# 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。\n"
+        "# 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。\n"
+        + "\n".join(current) + "\n", encoding="utf-8")
+    print(f"基线已写入 {baseline_path}（{len(unwired)} 条未接线 + 1 条计数）")
+    sys.exit(0)
+
+baseline = set()
+if os.path.exists(baseline_path):
+    with open(baseline_path, encoding="utf-8") as handle:
+        baseline = {line.strip() for line in handle if line.strip() and not line.startswith("#")}
+
+added = [item for item in current if item not in baseline]
+gone = [item for item in baseline if item not in set(current)]
+
+for item in added:
+    kind = item.split(" ", 1)[0]
+    if kind == "Utc::now()":
+        print(f"[NEW] {item}", file=sys.stderr)
+    else:
+        print(f"[NEW] 新出现一个没人引用的公开项：{item}", file=sys.stderr)
+for item in gone:
+    print(f"[FIXED] 已不在基线里，请从 wired-baseline.txt 删掉这一行：{item}")
+
+if added:
+    print("", file=sys.stderr)
+    print("这不是「必须修」，是「不许再多」：要么把它接上，要么从公开面撤下来（改回私有），", file=sys.stderr)
+    print("要么在 wired-baseline.txt 里显式记一笔它为什么可以留着。", file=sys.stderr)
+    sys.exit(1)
+
+print(f"未接线基线未增长（基线 {len(baseline)} 条，当前 {len(current)} 条）")
+PY
