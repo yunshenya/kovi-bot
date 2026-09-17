@@ -1646,7 +1646,9 @@ fn sticker_delivery_allowed(
 fn answers_a_source_message(event: &yunxi_core::WorldEvent) -> bool {
     match event.kind() {
         WorldEventKind::MessageReceived(_) => true,
-        WorldEventKind::ToolCompleted(_) | WorldEventKind::ToolFailed(_) => false,
+        WorldEventKind::ToolCompleted(_) | WorldEventKind::ToolFailed(_) => {
+            event.source_message_id().is_some()
+        }
         _ => false,
     }
 }
