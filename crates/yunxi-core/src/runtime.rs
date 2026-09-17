@@ -1090,6 +1090,13 @@ impl CognitiveRuntime {
             event,
             attention,
             affect: input.affect,
+            // **她是谁，和"她现在怎么样"一样是判定的输入。** 自模型缺席
+            // （V1 宿主、空快照、`MindInfluenceMode::Disabled`）时是 `None`，
+            // 判定就只按当下状态走——与接线之前逐位相同。
+            personality: input
+                .mind
+                .self_model()
+                .map(crate::PersonalityFactors::from_snapshot),
             relation: input.relation,
             activations: &input.activated_open_loops,
             goals: &input.goals,
@@ -11398,6 +11405,115 @@ mod tests {
                 .contains(&crate::ExecutiveReasonTag::ExpressionDropped),
             "Core 判了开口而计划里没有表达，必须记为可见的矛盾：{:?}",
             last.reason_tags
+        );
+    }
+
+    /// **她是怎样的人，会真的改变"她有多想说"。**
+    ///
+    /// 同一句话、同一份情绪、同一段关系，只有自模型里的稳定倾向不同。
+    /// 断言用的是交给模型的发言单上那个 `impulse`（它本来就是公开字段），
+    /// 所以这是一条**单调性**断言，不是卡在某个阈值上的脆断言。
+    #[tokio::test]
+    async fn her_traits_move_the_impulse_the_model_receives() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+
+        /// 用给定的稳定倾向造一份自模型快照；`None` 表示没有自模型。
+        fn snapshot_for(
+            personality: Option<crate::PersonalityFactors>,
+            now: chrono::DateTime<Utc>,
+        ) -> Option<MindSnapshot> {
+            let factors = personality?;
+            let traits = [
+                (crate::TraitName::Curiosity, factors.curiosity()),
+                (crate::TraitName::Playfulness, factors.playfulness()),
+                (crate::TraitName::Independence, factors.independence()),
+                (crate::TraitName::Empathy, factors.empathy()),
+                (crate::TraitName::Directness, factors.directness()),
+                (crate::TraitName::Patience, factors.patience()),
+            ]
+            .into_iter()
+            .map(|(name, strength)| {
+                crate::SelfTrait::new(name, strength, 0.8).expect("bounded trait")
+            })
+            .collect();
+            let seed = SelfModel::seed_yunxi(now);
+            let self_model = SelfModel::new(
+                seed.identity().clone(),
+                traits,
+                seed.values().clone(),
+                seed.limitations().to_vec(),
+                Vec::new(),
+                crate::MindSource::Seed,
+                now,
+                1,
+            )
+            .expect("valid self model");
+            Some(
+                MindSnapshot::new(
+                    Some(SelfModelSnapshot::from_model(&self_model).expect("self snapshot")),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    MindInfluenceMode::Shadow,
+                    7,
+                    now,
+                )
+                .expect("valid mind snapshot"),
+            )
+        }
+
+        async fn impulse_for(
+            conversation_id: ConversationId,
+            person_id: PersonId,
+            personality: Option<crate::PersonalityFactors>,
+        ) -> Option<f32> {
+            let (_, mut runtime) =
+                CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime builds");
+            if let Some(snapshot) = snapshot_for(personality, Utc::now()) {
+                runtime =
+                    runtime.with_mind_snapshot_provider(Arc::new(StaticMindProvider { snapshot }));
+            }
+            let (model, _, seen) = RecordingModel::new();
+            runtime = runtime.with_planner(Planner::from_model(model));
+            let _ = runtime
+                .process_event_with_planner_and_actions(
+                    spoken_message(conversation_id, person_id, ConversationKind::Direct, "在吗"),
+                    &ActionArbiter::new(ActionArbiterConfig::default()),
+                    &FakeActionPort,
+                )
+                .await
+                .expect("a direct message must plan");
+            let seen = seen.lock().expect("lock");
+            seen.last()
+                .and_then(|input| input.expression.as_ref())
+                .map(crate::ExpressionBrief::impulse)
+        }
+
+        let without = impulse_for(conversation_id, person_id, None)
+            .await
+            .expect("必须开口");
+        let bold = impulse_for(
+            conversation_id,
+            person_id,
+            Some(crate::PersonalityFactors::new(1.0, 1.0, 0.2, 0.8, 1.0, 0.2, 1.0).expect("valid")),
+        )
+        .await
+        .expect("必须开口");
+        let shy = impulse_for(
+            conversation_id,
+            person_id,
+            Some(crate::PersonalityFactors::new(0.1, 0.1, 0.9, 0.2, 0.5, 1.0, 0.5).expect("valid")),
+        )
+        .await
+        .expect("必须开口");
+
+        assert!(
+            bold > without && without > shy,
+            "自模型必须真的进到判定里：外向 {bold} / 无自模型 {without} / 含蓄 {shy}"
         );
     }
 

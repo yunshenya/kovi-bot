@@ -39,6 +39,7 @@ use crate::open_loop::{OpenLoopActivation, OpenLoopTuning};
 use crate::planner::{AffectState, AffectTuning, RelationState};
 use crate::prediction::ExpectationTuning;
 use crate::working_state::ConversationSnapshot;
+use crate::{SelfModelSnapshot, TraitName};
 use crate::{SpeakTarget, WorldEvent, WorldEventKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -459,6 +460,13 @@ pub struct CognitiveParameters {
     pub social_need_familiarity_weight: f32,
     /// 这一句是个问题时，好奇多多少。
     pub curiosity_question_bonus: f32,
+    /// 稳定人格倾向对这次判定的影响有多大（`0` = 判定的只有当下状态）。
+    ///
+    /// 0.4 的口径：**她是谁**解释四成，**她现在怎么样**解释六成。调成 0
+    /// 等于让表达判定只做情绪的奴隶；调成 1 等于情绪完全不影响她开不开口——
+    /// 两种都是失真。没有自模型时这一项不参与运算（见
+    /// [`ExpressionInput::personality`]）。
+    pub trait_influence: f32,
     /// 每一条尚未结算的预期贡献多少"未闭合"感。
     pub expectation_pressure_gain: f32,
     /// 预期最多贡献到多少（再多也不该压过一件真正被激活的未结之事）。
@@ -501,6 +509,7 @@ impl Default for CognitiveParameters {
             social_need_energy_weight: 0.6,
             social_need_familiarity_weight: 0.4,
             curiosity_question_bonus: 0.25,
+            trait_influence: 0.4,
             expectation_pressure_gain: 0.15,
             expectation_pressure_ceiling: 0.4,
             open_loop: OpenLoopTuning::default(),
@@ -550,6 +559,7 @@ impl CognitiveParameters {
                 self.social_need_familiarity_weight,
             ),
             ("curiosity_question_bonus", self.curiosity_question_bonus),
+            ("trait_influence", self.trait_influence),
             ("expectation_pressure_gain", self.expectation_pressure_gain),
             (
                 "expectation_pressure_ceiling",
@@ -631,6 +641,126 @@ pub enum ExpressionReasonTag {
     NotAddressed,
 }
 
+/// 她**稳定的人格倾向**在这一次判定里占的分量。
+///
+/// 它和 [`AffectState`] 是两样东西，而在此之前表达判定只看得到后者：
+///
+/// - `affect.curiosity` 是"她**此刻**有多好奇"（小时级状态）；
+/// - `curiosity` 是"她**本来**就是个好奇的人"（`SelfTrait::Curiosity`，稳定倾向）。
+///
+/// 用户 §十一 要的是 `Personality = Identity + 经验 + 当下状态 + …`，而在此之前
+/// Core 里恰恰是反的：**决定"要不要说"的那一步看不到她是谁，决定"怎么说"的
+/// 那一步（经 `PlannerInput.mind`）反而看得到。** 这个类型把缺口补上。
+///
+/// `None` 表示"没有自模型"（V1 宿主、空快照、`MindInfluenceMode::Disabled`），
+/// 此时判定完全按当下状态走——与今天的行为逐位相同。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PersonalityFactors {
+    curiosity: f32,
+    playfulness: f32,
+    independence: f32,
+    empathy: f32,
+    directness: f32,
+    patience: f32,
+    honesty: f32,
+}
+
+impl PersonalityFactors {
+    /// 从心智快照里的自模型折出来。缺失的倾向按 `0.5`（中性）算——
+    /// 一个没写进自模型的维度不该替她表态。
+    #[must_use]
+    pub fn from_snapshot(snapshot: &SelfModelSnapshot) -> Self {
+        let strength_of = |name: TraitName| {
+            snapshot
+                .traits()
+                .iter()
+                .find(|personality_trait| personality_trait.name() == name)
+                .map_or(0.5, |personality_trait| personality_trait.strength())
+                .clamp(0.0, 1.0)
+        };
+        let honesty = snapshot.values().honesty().clamp(0.0, 1.0);
+        Self {
+            curiosity: strength_of(TraitName::Curiosity),
+            playfulness: strength_of(TraitName::Playfulness),
+            independence: strength_of(TraitName::Independence),
+            empathy: strength_of(TraitName::Empathy),
+            directness: strength_of(TraitName::Directness),
+            patience: strength_of(TraitName::Patience),
+            honesty,
+        }
+    }
+
+    /// 手工构造（测试、以及没有心智 store 的宿主）。
+    pub fn new(
+        curiosity: f32,
+        playfulness: f32,
+        independence: f32,
+        empathy: f32,
+        directness: f32,
+        patience: f32,
+        honesty: f32,
+    ) -> Result<Self, ExpressionConfigError> {
+        let factors = Self {
+            curiosity,
+            playfulness,
+            independence,
+            empathy,
+            directness,
+            patience,
+            honesty,
+        };
+        for (field, value) in [
+            ("curiosity", curiosity),
+            ("playfulness", playfulness),
+            ("independence", independence),
+            ("empathy", empathy),
+            ("directness", directness),
+            ("patience", patience),
+            ("honesty", honesty),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(ExpressionConfigError::OutOfRange { field });
+            }
+        }
+        Ok(factors)
+    }
+
+    #[must_use]
+    pub const fn curiosity(self) -> f32 {
+        self.curiosity
+    }
+
+    #[must_use]
+    pub const fn playfulness(self) -> f32 {
+        self.playfulness
+    }
+
+    #[must_use]
+    pub const fn independence(self) -> f32 {
+        self.independence
+    }
+
+    #[must_use]
+    pub const fn empathy(self) -> f32 {
+        self.empathy
+    }
+
+    #[must_use]
+    pub const fn directness(self) -> f32 {
+        self.directness
+    }
+
+    #[must_use]
+    pub const fn patience(self) -> f32 {
+        self.patience
+    }
+
+    #[must_use]
+    pub const fn honesty(self) -> f32 {
+        self.honesty
+    }
+}
+
 /// 一次判定的完整结果：**她有多想说**（[`ExpressionAppraisal`]）与
 /// **她决定怎么办**（[`ExpressionDecision`]）都在这里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -679,6 +809,8 @@ pub struct ExpressionAppraisal {
     urgency: f32,
     /// 未结之事把这一条观察抬到多扎眼（0 = 没有抬高）。
     attention_escalation: f32,
+    /// 这一次判定里人格倾向实际起了多大作用（没有自模型时为 0）。
+    personality_influence: f32,
 }
 
 impl ExpressionAppraisal {
@@ -705,6 +837,12 @@ impl ExpressionAppraisal {
     #[must_use]
     pub const fn attention_escalation(&self) -> f32 {
         self.attention_escalation
+    }
+
+    /// 人格倾向对这次判定的影响（`0` = 她这次只是按当下状态反应）。
+    #[must_use]
+    pub const fn personality_influence(&self) -> f32 {
+        self.personality_influence
     }
 }
 
@@ -858,6 +996,8 @@ pub struct ExpressionInput<'a> {
     pub event: &'a WorldEvent,
     pub attention: AttentionResult,
     pub affect: AffectState,
+    /// 她稳定的人格倾向；`None` = 没有自模型，判定完全按当下状态走。
+    pub personality: Option<PersonalityFactors>,
     pub relation: Option<RelationState>,
     /// 这一轮被激活的未结之事（见 [`crate::activate_open_loops`]）。
     pub activations: &'a [OpenLoopActivation],
@@ -912,7 +1052,7 @@ impl ExpressionSystem {
         let escalation = attention_escalation_of(input);
         let drive = drive_of(input, params, relevance, social_risk, &mut reasons);
         let impulse = drive.impulse(params.drive_weights);
-        let urgency = urgency_of(input);
+        let urgency = urgency_of(input, params);
 
         let appraisal = ExpressionAppraisal {
             drive,
@@ -920,6 +1060,11 @@ impl ExpressionSystem {
             social_risk,
             urgency,
             attention_escalation: escalation,
+            personality_influence: if input.personality.is_some() {
+                params.trait_influence
+            } else {
+                0.0
+            },
         };
         let decision = self.decide(input, &appraisal, &mut reasons);
         ExpressionAssessment {
@@ -1016,6 +1161,26 @@ impl ExpressionSystem {
         };
         ExpressionDecision::Speak(brief_of(input, appraisal, reasons, target))
     }
+}
+
+/// 把"当下状态"与"稳定倾向"按 `trait_influence` 混成一个因子。
+///
+/// 没有自模型时**原样返回状态**——这不是"按 0.5 混"，而是"这一维没有信息"，
+/// 两者的区别正是 V1 宿主行为不变的关键。
+fn blend_with_personality(state: f32, trait_value: Option<f32>, influence: f32) -> f32 {
+    match trait_value {
+        Some(trait_value) => {
+            (state * (1.0 - influence) + trait_value.clamp(0.0, 1.0) * influence).clamp(0.0, 1.0)
+        }
+        None => state,
+    }
+}
+
+fn personality_value(
+    personality: Option<PersonalityFactors>,
+    pick: impl Fn(PersonalityFactors) -> f32,
+) -> Option<f32> {
+    personality.map(pick)
 }
 
 fn push_reason(reasons: &mut Vec<ExpressionReasonTag>, reason: ExpressionReasonTag) {
@@ -1141,6 +1306,14 @@ fn drive_of(
     let social_need = (affect.social_energy * params.social_need_energy_weight
         + familiarity * params.social_need_familiarity_weight)
         .clamp(0.0, 1.0);
+    // 稳定倾向那一半：共情高的人更需要与人连接，独立高的人不那么需要。
+    let social_need = blend_with_personality(
+        social_need,
+        input.personality.map(|personality| {
+            (0.5 + 0.5 * (personality.empathy() - personality.independence())).clamp(0.0, 1.0)
+        }),
+        params.trait_influence,
+    );
     if affect.social_energy < params.low_energy_floor {
         push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
     }
@@ -1153,13 +1326,17 @@ fn drive_of(
             .take(1_024)
             .any(|character| matches!(character, '?' | '？'))
     });
-    let curiosity = (affect.curiosity
-        + if question {
-            params.curiosity_question_bonus
-        } else {
-            0.0
-        })
-    .clamp(0.0, 1.0);
+    // "她此刻有多好奇"与"她本来就是个好奇的人"各占一份。
+    let curiosity = blend_with_personality(
+        affect.curiosity,
+        personality_value(input.personality, PersonalityFactors::curiosity),
+        params.trait_influence,
+    ) + if question {
+        params.curiosity_question_bonus
+    } else {
+        0.0
+    };
+    let curiosity = curiosity.clamp(0.0, 1.0);
 
     let emotional_pressure = (affect.valence.abs() * params.emotional_valence_weight
         + affect.arousal.max(0.0) * params.emotional_arousal_weight)
@@ -1195,6 +1372,14 @@ fn drive_of(
     let expected_value = ((params.expected_value_base + params.expected_value_warmth * warmth)
         * (1.0 - params.expected_value_risk_discount * social_risk))
         .clamp(0.0, 1.0);
+    // 爱玩与坦率的人更愿意承担"说一句"的成本。
+    let expected_value = blend_with_personality(
+        expected_value,
+        input.personality.map(|personality| {
+            ((personality.playfulness() + personality.honesty()) / 2.0).clamp(0.0, 1.0)
+        }),
+        params.trait_influence,
+    );
 
     let drive = ExpressionDrive {
         social_need,
@@ -1246,11 +1431,19 @@ fn social_risk_of(
     let unfamiliarity = 1.0 - familiarity.clamp(0.0, 1.0);
     let repetition = repetition_pressure(input, params);
 
-    (tension * weights.tension
+    let risk = (tension * weights.tension
         + public_exposure * weights.public_exposure
         + unfamiliarity * weights.unfamiliarity
         + repetition * weights.repetition)
-        .clamp(0.0, 1.0)
+        .clamp(0.0, 1.0);
+    // 含蓄的人对"说出口要付的代价"估得更高，直率的人估得更低。
+    blend_with_personality(
+        risk,
+        personality_value(input.personality, |personality| {
+            1.0 - personality.directness()
+        }),
+        params.trait_influence,
+    )
 }
 
 /// 刚说完话的重复压力：冷却窗口内线性衰减，窗口外为 0。
@@ -1280,14 +1473,22 @@ fn cooldown_active(input: &ExpressionInput<'_>, params: CognitiveParameters) -> 
     repetition_pressure(input, params) > 0.0
 }
 
-fn urgency_of(input: &ExpressionInput<'_>) -> f32 {
+fn urgency_of(input: &ExpressionInput<'_>, params: CognitiveParameters) -> f32 {
     let due = input
         .activations
         .iter()
         .filter(|activation| activation.due())
         .map(OpenLoopActivation::activation)
         .fold(0.0_f32, f32::max);
-    due.max(input.prediction_pressure.clamp(0.0, 1.0))
+    let urgency = due.max(input.prediction_pressure.clamp(0.0, 1.0));
+    // 有耐性的人不会因为一点点紧迫就插话：同一个 urgency 在她眼里更小。
+    // 阻尼上限就是 `trait_influence`，不另开一个旋钮。
+    match input.personality {
+        Some(personality) => {
+            urgency * (1.0 - params.trait_influence * personality.patience()).clamp(0.0, 1.0)
+        }
+        None => urgency,
+    }
 }
 
 fn wait_of(
@@ -1518,6 +1719,7 @@ mod tests {
             event,
             attention: crate::AttentionSystem.evaluate(event),
             affect: AffectState::default(),
+            personality: None,
             relation: None,
             activations,
             goals: &[],
@@ -1810,6 +2012,96 @@ mod tests {
         assert!(escalated.appraisal().drive().relevance > baseline.appraisal().drive().relevance);
         assert!(escalated.appraisal().drive().unresolved > baseline.appraisal().drive().unresolved);
         assert!(escalated.appraisal().impulse() > baseline.appraisal().impulse());
+    }
+
+    /// **她是谁，和"她现在怎么样"一样是判定的输入。**
+    ///
+    /// 同一个事件、同一份情绪、同一段关系，只有稳定人格倾向不同：
+    /// 好奇、爱玩、坦率的那一套让她更想说；含蓄、独立、有耐性的那一套让她
+    /// 更不想说；没有自模型时落在两者之间。
+    ///
+    /// 这条测试守的是用户 §十一 那条：`Personality = Identity + 经验 + 当下状态`。
+    /// 在此之前 Core 里恰恰是反的——决定"要不要说"的那一步看不到她是谁。
+    #[test]
+    fn her_traits_move_how_much_she_wants_to_speak() {
+        let event = message_event(crate::ConversationKind::Direct, false, false, "在吗");
+        let activations = Vec::new();
+
+        let bold = PersonalityFactors::new(1.0, 1.0, 0.2, 0.8, 1.0, 0.2, 1.0).expect("valid");
+        let shy = PersonalityFactors::new(0.1, 0.1, 0.9, 0.2, 0.5, 1.0, 0.5).expect("valid");
+        let system = ExpressionSystem::with_defaults();
+
+        let mut without = input(&event, &activations);
+        without.personality = None;
+        let mut with_bold = input(&event, &activations);
+        with_bold.personality = Some(bold);
+        let mut with_shy = input(&event, &activations);
+        with_shy.personality = Some(shy);
+
+        let without = system.assess(&without);
+        let with_bold = system.assess(&with_bold);
+        let with_shy = system.assess(&with_shy);
+
+        assert_eq!(
+            without.appraisal().personality_influence(),
+            0.0,
+            "没有自模型时，人格不该凭空参与"
+        );
+        assert!(with_bold.appraisal().personality_influence() > 0.0);
+        assert!(
+            with_bold.appraisal().impulse() > without.appraisal().impulse(),
+            "外向那一套应当让她更想说：{} vs {}",
+            with_bold.appraisal().impulse(),
+            without.appraisal().impulse()
+        );
+        assert!(
+            with_shy.appraisal().impulse() < without.appraisal().impulse(),
+            "含蓄那一套应当让她更不想说：{} vs {}",
+            with_shy.appraisal().impulse(),
+            without.appraisal().impulse()
+        );
+        // 三档都还是"该说"——人格移动的是门槛附近的判断，不是把私聊变成不回。
+        assert!(with_bold.is_speak() && without.is_speak() && with_shy.is_speak());
+    }
+
+    /// 没有自模型时，判定必须与"人格这一项不存在"逐位相同——V1 宿主的行为不变。
+    #[test]
+    fn an_absent_self_model_changes_nothing() {
+        let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
+        let activations = Vec::new();
+        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+
+        // 把 `trait_influence` 调到两个极端：没有自模型时它都不该起作用。
+        for influence in [0.0_f32, 1.0] {
+            let params = CognitiveParameters {
+                trait_influence: influence,
+                ..CognitiveParameters::default()
+            };
+            let system = ExpressionSystem::new(params).expect("valid parameters");
+            let mut view = input(&event, &activations);
+            view.personality = None;
+            let assessment = system.assess(&view);
+            assert_eq!(
+                assessment.appraisal().impulse(),
+                baseline.appraisal().impulse(),
+                "trait_influence={influence} 在没有自模型时不该改变任何东西"
+            );
+            assert_eq!(assessment.appraisal().personality_influence(), 0.0);
+        }
+    }
+
+    /// 人格倾向自己也必须有界：越界要被拒，而不是被夹掉。
+    #[test]
+    fn personality_factors_are_validated() {
+        assert!(PersonalityFactors::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5).is_ok());
+        assert!(matches!(
+            PersonalityFactors::new(1.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+            Err(ExpressionConfigError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            PersonalityFactors::new(f32::NAN, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5),
+            Err(ExpressionConfigError::OutOfRange { .. })
+        ));
     }
 
     /// 冲动权重表必须归一：否则"冲动落在 0..=1"只是碰巧。
