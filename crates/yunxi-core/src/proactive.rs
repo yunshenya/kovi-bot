@@ -572,6 +572,7 @@ impl ProactiveSystem {
         tuning: ProactiveTuning,
         expression: &crate::ExpressionSystem,
         state: InitiativeContext<'_>,
+        policy: crate::executive::ExpressionPolicy,
     ) -> Result<ProactiveDecision, ProactiveValidationError> {
         tuning.validate()?;
         if candidates.len() > MAX_PROACTIVE_CANDIDATES {
@@ -633,17 +634,19 @@ impl ProactiveSystem {
                 continue;
             };
             let signals = initiative_signals(*candidate, grounding, motive)?;
-            // **同一套冲动、同一张权重表、同一组阈值。**
+            // **同一套冲动、同一张权重表、同一组阈值、同一份政策。**
             // **政策先裁，判定后判**：主动开口这条路上，"有没有落点 / 负载高不高"
             // 是政策的事，与"她有多想说"分开。冷却与配额由宿主在更早处挡掉
             // （见 `decide_with_state` 开头那一段闸门）。
-            let verdict =
-                crate::executive::ExpressionPolicy::default().evaluate(&crate::ExpressionRequest {
-                    addressed: false,
-                    urgency: 0.0,
-                    deliverable: candidate.delivery_available,
-                    system_load: Some(context.system_load()),
-                });
+            //
+            // 政策由调用方给：以前这里是 `ExpressionPolicy::default()`——一份**没被
+            // 配置过**的政策，于是 `[executive]` 里调的那些数对主动开口完全无效。
+            let verdict = policy.evaluate(&crate::ExpressionRequest {
+                addressed: false,
+                urgency: 0.0,
+                deliverable: candidate.delivery_available,
+                system_load: Some(context.system_load()),
+            });
             let assessment = expression.assess(
                 &crate::ExpressionInput {
                     source: crate::ExpressionSource::Initiative(&signals),
@@ -1054,6 +1057,7 @@ mod tests {
             ProactiveTuning::default(),
             &crate::ExpressionSystem::with_defaults(),
             InitiativeContext::default(),
+            crate::executive::ExpressionPolicy::standard(),
         )
     }
 
@@ -1102,6 +1106,7 @@ mod tests {
                     tuning,
                     &expression,
                     InitiativeContext::default(),
+                    crate::executive::ExpressionPolicy::standard(),
                 )
                 .expect("valid decision")
             {
@@ -1221,6 +1226,7 @@ mod tests {
                 tuning,
                 &expression,
                 InitiativeContext::default(),
+                crate::executive::ExpressionPolicy::standard(),
             )
             .expect("valid decision")
         else {

@@ -1169,6 +1169,9 @@ impl CognitiveRuntime {
             request.tuning,
             &self.expression,
             context,
+            // **配置过的那份政策**，不是一份新的默认值：`[executive]` 里的冷却、
+            // 配额、负载阈值对主动开口同样有效。
+            self.executive.policy().expression,
         )
     }
 
