@@ -706,18 +706,187 @@ fn stance_proposal(
     }
 }
 
+/// 给提案挂上 `count` 条同向证据，可靠度都是 `reliability`。
+///
+/// Phase 6 起"改多少"由证据质量决定，所以一份没有证据的提案根本推不动这个数——
+/// 下面每一条要考察幅度的用例都必须先说明它凭什么。
+fn with_evidence(
+    mut proposal: BeliefUpdateProposal,
+    polarity: EvidencePolarity,
+    reliability: f32,
+    count: usize,
+) -> BeliefUpdateProposal {
+    proposal.evidence_refs = (0..count)
+        .map(|index| {
+            EvidenceRef::new(
+                EvidenceKind::Event(crate::EventId::new()),
+                polarity,
+                reliability,
+                now() + Duration::seconds(index as i64),
+            )
+            .expect("valid evidence")
+        })
+        .collect();
+    proposal
+}
+
+/// 一份证据齐全的提案：三条同向、可靠度 0.9 的直述。
+fn backed(
+    operation: BeliefOperation,
+    confidence_delta: f32,
+    stability_delta: f32,
+) -> BeliefUpdateProposal {
+    let polarity = if operation == BeliefOperation::Contradict {
+        EvidencePolarity::Contradicts
+    } else {
+        EvidencePolarity::Supports
+    };
+    with_evidence(
+        BeliefUpdateProposal {
+            source: BeliefSource::Conversation,
+            ..stance_proposal(operation, confidence_delta, stability_delta)
+        },
+        polarity,
+        0.9,
+        3,
+    )
+}
+
+/// **没有出处的提议推不动这个数。**
+///
+/// 这是"置信度必须有来源"在 belief 上的落地：模型可以提"该改 0.2"，但只要这次
+/// 提案没有一条方向对得上的证据，她对他的看法一个数都不动。唯一的例外是
+/// 她自己改主意（`Retract`）——那不是关于世界的证据，是一项决定。
+#[test]
+fn a_stance_does_not_move_without_evidence() {
+    let max_delta = 0.2;
+    for operation in [
+        BeliefOperation::Reinforce,
+        BeliefOperation::Contradict,
+        BeliefOperation::Upsert,
+    ] {
+        let (confidence, _) = super::consolidation::stance_deltas(
+            &stance_proposal(operation, 0.2, 0.0),
+            max_delta,
+            0,
+            now(),
+        );
+        assert_eq!(confidence, 0.0, "{operation:?} 没有证据时不该改动置信度");
+    }
+    // 方向对不上的证据也不算：反驳只吃反驳的证据。
+    let wrong_way = with_evidence(
+        stance_proposal(BeliefOperation::Contradict, -0.2, 0.0),
+        EvidencePolarity::Supports,
+        0.9,
+        3,
+    );
+    let (confidence, _) = super::consolidation::stance_deltas(&wrong_way, max_delta, 0, now());
+    assert_eq!(confidence, 0.0, "支持证据不该给一次反驳加码");
+
+    // 改主意照旧：她自己的决定不需要谁批准。
+    let (retracted, _) = super::consolidation::stance_deltas(
+        &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
+        max_delta,
+        0,
+        now(),
+    );
+    assert_eq!(retracted, -max_delta);
+}
+
+/// **方向看的是"这次把数推向哪一边"，不是操作名。**
+///
+/// `Upsert` 带负数增量时它就是在反驳——此时支持证据不该给它加码（宿主那条
+/// "反例候选"路径走的正是 Upsert + 负增量）。
+#[test]
+fn a_negative_upsert_is_judged_by_direction_not_by_its_name() {
+    let max_delta = 0.2;
+    let contradicts = with_evidence(
+        BeliefUpdateProposal {
+            source: BeliefSource::Conversation,
+            ..stance_proposal(BeliefOperation::Upsert, -0.2, 0.0)
+        },
+        EvidencePolarity::Contradicts,
+        0.9,
+        3,
+    );
+    let supports = with_evidence(
+        BeliefUpdateProposal {
+            source: BeliefSource::Conversation,
+            ..stance_proposal(BeliefOperation::Upsert, -0.2, 0.0)
+        },
+        EvidencePolarity::Supports,
+        0.9,
+        3,
+    );
+    let (with_contradiction, _) =
+        super::consolidation::stance_deltas(&contradicts, max_delta, 0, now());
+    let (with_support, _) = super::consolidation::stance_deltas(&supports, max_delta, 0, now());
+    assert!(with_contradiction < 0.0, "有反面证据时它该往下走");
+    assert_eq!(with_support, 0.0, "只有支持证据时它不该动");
+}
+
+/// **证据质量决定这一步走多远。**
+///
+/// 同一个模型幅度、同样三条证据：可靠度 0.2 的猜测与可靠度 0.9 的直述不是一回事。
+#[test]
+fn evidence_quality_decides_how_far_a_stance_moves() {
+    let max_delta = 0.2;
+    let weak = with_evidence(
+        BeliefUpdateProposal {
+            source: BeliefSource::Reflection,
+            ..stance_proposal(BeliefOperation::Reinforce, 0.2, 0.0)
+        },
+        EvidencePolarity::Supports,
+        0.2,
+        1,
+    );
+    let strong = backed(BeliefOperation::Reinforce, 0.2, 0.0);
+
+    let (weak_delta, _) = super::consolidation::stance_deltas(&weak, max_delta, 0, now());
+    let (strong_delta, _) = super::consolidation::stance_deltas(&strong, max_delta, 0, now());
+    assert!(
+        strong_delta > weak_delta * 3.0,
+        "三条可靠直述该比一条低可信猜测推得动得多：{strong_delta} vs {weak_delta}"
+    );
+    assert!(
+        strong_delta <= max_delta,
+        "再强也不能越过策略上限：{strong_delta}"
+    );
+}
+
+/// **已经攒了很多证据的看法，一次新证据推不动多少。**
+///
+/// 同一条提案，只有"这条看法此前有多少证据"不同。这是"单个低质量证据不得大幅
+/// 改变长期 belief"里"长期"那一半。
+#[test]
+fn an_established_stance_resists_a_single_new_piece_of_evidence() {
+    let max_delta = 0.2;
+    let proposal = backed(BeliefOperation::Reinforce, 0.2, 0.0);
+    let (fresh, _) = super::consolidation::stance_deltas(&proposal, max_delta, 0, now());
+    let (established, _) = super::consolidation::stance_deltas(&proposal, max_delta, 10, now());
+    assert!(
+        established < fresh / 3.0,
+        "十条证据垫底时同一个提案该小得多：{established} vs {fresh}"
+    );
+    assert!(established > 0.0, "被压小不等于不动——她不是水泥");
+}
+
 #[test]
 fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
     let max_delta = 0.2;
     // 被挑战：有人不同意而已。只微降，而且更稳固——被反对过还坚持，这个看法才更像"她的"。
     let (challenged_confidence, challenged_stability) = super::consolidation::stance_deltas(
-        &stance_proposal(BeliefOperation::Contradict, -0.2, 0.0),
+        &backed(BeliefOperation::Contradict, -0.2, 0.0),
         max_delta,
+        0,
+        now(),
     );
     // 改主意：她自己改了（或被论据说服），照满幅执行。
     let (retracted_confidence, _) = super::consolidation::stance_deltas(
         &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
         max_delta,
+        0,
+        now(),
     );
 
     assert!(
@@ -725,7 +894,10 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
         "被挑战不该和被说服一样动摇：{challenged_confidence} vs {retracted_confidence}"
     );
     assert_eq!(retracted_confidence, -max_delta);
-    assert_eq!(challenged_confidence, -max_delta * 0.25);
+    assert!(
+        challenged_confidence > -max_delta * 0.25,
+        "被挑战还额外吃一道证据折扣，因此比原来的 0.25 还轻：{challenged_confidence}"
+    );
     assert!(
         challenged_stability > 0.0,
         "被挑战后稳定性必须上升，否则她的立场会随谁反对得多而漂移"
@@ -743,18 +915,76 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
 fn reinforcing_and_upserting_stances_stay_bounded() {
     let max_delta = 0.2;
     let (reinforced, _) = super::consolidation::stance_deltas(
-        &stance_proposal(BeliefOperation::Reinforce, -0.5, 0.0),
+        &backed(BeliefOperation::Reinforce, -0.5, 0.0),
         max_delta,
+        0,
+        now(),
     );
     // Reinforce 取绝对值：提案给负号也不该把"强化"变成削弱。
-    assert_eq!(reinforced, max_delta);
+    assert!(reinforced > 0.0 && reinforced <= max_delta);
 
     let (upserted, stability) = super::consolidation::stance_deltas(
-        &stance_proposal(BeliefOperation::Upsert, 0.9, -0.9),
+        &backed(BeliefOperation::Upsert, 0.9, -0.9),
         max_delta,
+        0,
+        now(),
     );
     assert_eq!(upserted, max_delta, "超出上限的增量必须被夹住");
     assert_eq!(stability, -max_delta, "稳定性同样要被夹住");
+}
+
+/// 置信度的痕迹留在 belief 自己身上：**旧值 → 证据 → 新值**。
+#[tokio::test]
+async fn a_belief_keeps_the_trace_of_why_its_confidence_moved() {
+    let store = Arc::new(InMemoryMindStore::default());
+    let services = MindServices::from_store(Arc::clone(&store));
+    let scope = MindScope::Global;
+    let proposition = "她喜欢在深夜聊天";
+    let seed = EvidenceRef::new(
+        EvidenceKind::Event(crate::EventId::new()),
+        EvidencePolarity::Supports,
+        0.9,
+        now(),
+    )
+    .expect("valid evidence");
+    let belief = Belief::new(
+        BeliefId::new(),
+        scope,
+        proposition,
+        0.5,
+        0.3,
+        BeliefSource::Conversation,
+        vec![seed],
+        None,
+        now(),
+    )
+    .expect("valid belief");
+    let stored = services.beliefs.put(&belief, None).await.expect("stored");
+
+    let supporting = EvidenceRef::new(
+        EvidenceKind::Event(crate::EventId::new()),
+        EvidencePolarity::Supports,
+        0.8,
+        now() + Duration::minutes(1),
+    )
+    .expect("valid evidence");
+    let updated = stored
+        .apply_delta(0.05, 0.05, &[supporting], now() + Duration::minutes(1))
+        .expect("applied");
+
+    let trail = updated.confidence_trail();
+    assert_eq!(trail.len(), 1, "一次带证据的更新该留下一步痕迹");
+    let line = trail.describe();
+    assert!(line.contains("confidence 0.500->0.550"), "{line}");
+    assert!(line.contains("evidence=explicit_user_info"), "{line}");
+    assert!(line.contains("prior=1"), "{line}");
+
+    // 没有证据的那次（她自己改主意）不动这个数，也不编造一条证据痕迹。
+    let retracted = updated
+        .apply_delta(-0.2, 0.0, &[], now() + Duration::minutes(2))
+        .expect("applied");
+    assert!((retracted.confidence() - 0.35).abs() < 0.001);
+    assert_eq!(retracted.confidence_trail().len(), 1);
 }
 
 #[test]
@@ -1146,18 +1376,25 @@ async fn consolidation_clamps_updates_and_rejects_stale_snapshot() {
         trace: event.trace(),
     };
     let mut proposal = ReflectionProposal::empty(&input);
-    proposal.belief_updates.push(BeliefUpdateProposal {
-        operation: BeliefOperation::Upsert,
-        belief_id: None,
-        expected_version: None,
-        scope: MindScope::Global,
-        proposition: "Rust 类型系统总体有价值".to_owned(),
-        confidence_delta: 1.0,
-        stability_delta: 1.0,
-        source: BeliefSource::Reflection,
-        evidence_refs: Vec::new(),
-        valid_until: None,
-    });
+    // 证据得给足：Phase 6 起幅度由证据质量决定，没有证据的提案推不动这个数，
+    // 这条用例要考的"夹上限"就无从发生。
+    proposal.belief_updates.push(with_evidence(
+        BeliefUpdateProposal {
+            operation: BeliefOperation::Upsert,
+            belief_id: None,
+            expected_version: None,
+            scope: MindScope::Global,
+            proposition: "Rust 类型系统总体有价值".to_owned(),
+            confidence_delta: 1.0,
+            stability_delta: 1.0,
+            source: BeliefSource::Conversation,
+            evidence_refs: Vec::new(),
+            valid_until: None,
+        },
+        EvidencePolarity::Supports,
+        1.0,
+        3,
+    ));
     let consolidation = Consolidation::new(ConsolidationConfig::default()).expect("config");
     let result = consolidation
         .consolidate(&services, &proposal)

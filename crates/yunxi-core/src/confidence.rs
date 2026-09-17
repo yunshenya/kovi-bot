@@ -314,7 +314,7 @@ impl ConfidenceRevision {
     ) -> Self {
         let prior = clamp_unit(prior);
         let target = evidence.target();
-        let push = evidence.batch_quality(tuning) * sample_damping(prior_observations, tuning);
+        let push = step_push(evidence, prior_observations, tuning);
         let new = (prior + (target - prior) * push).clamp(0.0, 1.0);
         Self {
             old: prior,
@@ -514,6 +514,20 @@ impl ConfidenceTrail {
             .collect::<Vec<_>>()
             .join(" | ")
     }
+}
+
+/// **这一步能走完剩余距离的多大比例**：证据质量（含同批条数）再被样本阻尼压一道。
+///
+/// 单独暴露它，是为了让**幅度由调用方决定**的那些领域也吃同一套折扣：
+/// `mind` 的 belief 更新是模型提出"该改多少"，Core 只负责按证据质量把这个幅度
+/// 打折——它需要的就是这个数，而不是 [`ConfidenceRevision::revise`] 算出来的新值。
+#[must_use]
+pub fn step_push(
+    evidence: &ConfidenceEvidence,
+    prior_observations: u32,
+    tuning: ConfidenceTuning,
+) -> f32 {
+    (evidence.batch_quality(tuning) * sample_damping(prior_observations, tuning)).clamp(0.0, 1.0)
 }
 
 /// 样本阻尼：`1 / (1 + 已有证据条数 × sample_inertia)`。

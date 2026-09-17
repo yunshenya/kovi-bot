@@ -136,7 +136,7 @@ pub use cognitive_state::{
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
-    EvidenceSource, MAX_CONFIDENCE_HISTORY,
+    EvidenceSource, MAX_CONFIDENCE_HISTORY, step_push,
 };
 pub use conversation::{
     AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,

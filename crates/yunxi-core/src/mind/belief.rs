@@ -3,6 +3,7 @@ use super::common::{
     normalized_key, validate_mind_text, validate_signed_unit, validate_unit,
 };
 use super::episode::EpisodeId;
+use crate::confidence::{ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, EvidenceSource};
 use crate::{EventId, MemoryId, MessageId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,12 @@ pub struct Belief {
     updated_at: DateTime<Utc>,
     version: u64,
     schema_version: u16,
+    /// 最近几步置信度的修订痕迹（**旧值 → 证据 → 误差 → 新值**）。
+    ///
+    /// 落库走的是整条 `Belief` 的 JSONB 载荷，所以它跟着一起存；旧行没有这一项，
+    /// 反序列化时按空痕迹处理（`#[serde(default)]`）。
+    #[serde(default)]
+    confidence_trail: ConfidenceTrail,
 }
 
 impl Belief {
@@ -136,6 +143,7 @@ impl Belief {
             updated_at: now,
             version: 1,
             schema_version: SCHEMA_VERSION,
+            confidence_trail: ConfidenceTrail::new(),
         };
         belief.validate()?;
         Ok(belief)
@@ -199,6 +207,18 @@ impl Belief {
         Ok(())
     }
 
+    /// 最近几步置信度的修订痕迹（"它为什么是这个数"）。
+    #[must_use]
+    pub const fn confidence_trail(&self) -> &ConfidenceTrail {
+        &self.confidence_trail
+    }
+
+    /// 这条看法此刻有多少条证据垫底（样本阻尼用的就是它）。
+    #[must_use]
+    pub fn evidence_refs_len(&self) -> usize {
+        self.evidence_refs.len()
+    }
+
     pub fn apply_delta(
         &self,
         confidence_delta: f32,
@@ -214,8 +234,26 @@ impl Belief {
             });
         }
         let mut updated = self.clone();
+        let before = updated.confidence;
         updated.confidence = (updated.confidence + confidence_delta).clamp(0.0, 1.0);
         updated.stability = (updated.stability + stability_delta).clamp(0.0, 1.0);
+        // **痕迹用的证据就是这一次真正到账的那些。** 没有证据却在动这个数，只有
+        // 一种情况：她自己改了主意（`Retract`）——那不是关于世界的证据，是一项
+        // 决定，所以它不留"证据"痕迹，改动的本身仍然看得见（`updated_at`/版本）。
+        if let Some(evidence) = evidence_of(
+            evidence_refs,
+            evidence_source_of(self.source, confidence_delta >= 0.0),
+            confidence_delta >= 0.0,
+            now,
+        ) {
+            let prior_observations = self.evidence_refs.len().try_into().unwrap_or(u32::MAX);
+            updated.confidence_trail.record(ConfidenceRevision::of_step(
+                before,
+                updated.confidence,
+                &evidence,
+                prior_observations,
+            ));
+        }
         if confidence_delta < 0.0
             || evidence_refs
                 .iter()
@@ -355,6 +393,59 @@ pub enum BeliefOperation {
     Reinforce,
     Contradict,
     Retract,
+}
+
+/// 一批证据引用折成**一条**置信度证据：方向对得上的那些取平均可靠度、数条数。
+///
+/// `EvidenceRef::reliability` 在此之前是"存下来但从没人读"的字段——生产路径上
+/// 每条都写 0.55。这里让它第一次真的参与运算：一条可靠度 0.9 的用户直述与一条
+/// 0.2 的猜测，推动力不再一样。
+///
+/// 方向对不上的一条都不算：`Contradict` 的提案只吃 `Contradicts`（`Neutral` 两边
+/// 都算，它本来就没站边），一条支持证据不该给一次反驳加码。
+pub(crate) fn evidence_of(
+    evidence_refs: &[EvidenceRef],
+    source: EvidenceSource,
+    supports: bool,
+    now: DateTime<Utc>,
+) -> Option<ConfidenceEvidence> {
+    let mut count: u32 = 0;
+    let mut total = 0.0_f32;
+    for reference in evidence_refs {
+        let counted = match reference.polarity() {
+            EvidencePolarity::Neutral => true,
+            EvidencePolarity::Supports => supports,
+            EvidencePolarity::Contradicts => !supports,
+        };
+        if counted {
+            count = count.saturating_add(1);
+            total += reference.reliability();
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    ConfidenceEvidence::new(source, total / count as f32, count, 1.0, supports, now).ok()
+}
+
+/// 一条看法是怎么来的 → 这次修订算哪一类证据。
+///
+/// 这张表是"来源"这道要求在本领域的落点：被人告诉的（`Conversation` / `Seed`）
+/// 按"用户明说"算，工具给的读数按"观察"算，而反思/经验/推断要**攒到两条以上**
+/// 才够"反复看见"——她自己的想法不该比现实更硬。
+#[must_use]
+pub(crate) fn evidence_source_of(source: BeliefSource, supports: bool) -> EvidenceSource {
+    match source {
+        BeliefSource::Conversation | BeliefSource::Seed => EvidenceSource::ExplicitUserInfo,
+        BeliefSource::ToolResult => EvidenceSource::Observation,
+        BeliefSource::Experience | BeliefSource::Reflection | BeliefSource::Inference => {
+            if supports {
+                EvidenceSource::RepeatedEvidence
+            } else {
+                EvidenceSource::Observation
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

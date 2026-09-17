@@ -468,8 +468,11 @@ impl Consolidation {
         now: DateTime<Utc>,
     ) -> Result<MindUpsert<Belief>, ConsolidationError> {
         proposal.validate()?;
+        let prior_evidence = existing
+            .as_ref()
+            .map_or(0, |belief| belief.evidence_refs_len());
         let (directed_delta, stability_delta) =
-            stance_deltas(proposal, self.config.max_belief_delta);
+            stance_deltas(proposal, self.config.max_belief_delta, prior_evidence, now);
         match existing {
             Some(existing) => {
                 check_expected(
@@ -873,20 +876,70 @@ const CHALLENGE_STABILITY_GAIN: f32 = 0.05;
 /// 关键区别是**被挑战 ≠ 被说服**：`Contradict` 只表示"有人不同意 / 出现了相反说法"，
 /// 正确的反应是轻微动摇但更稳固；只有 `Retract`（她自己改了主意，或明确被论据说服）
 /// 才按满幅下调。改主意本身是人格的一部分，不该被当成需要纠正的错误。
-pub(super) fn stance_deltas(proposal: &BeliefUpdateProposal, max_delta: f32) -> (f32, f32) {
+pub(super) fn stance_deltas(
+    proposal: &BeliefUpdateProposal,
+    max_delta: f32,
+    prior_evidence: usize,
+    now: DateTime<Utc>,
+) -> (f32, f32) {
     let stability = proposal.stability_delta;
+    // **幅度由模型提，尺度由证据定。** 在此之前模型说"改 0.2"就改 0.2——一条
+    // 可靠度 0.2 的猜测与三条互相印证的直述推动力完全一样，`reliability` 存了却
+    // 从没人读。现在这一步按证据质量（来源 × 可靠度 × 条数）再被"这件事已经有
+    // 多少证据"压一道，走得动的比例就是 `push`。
+    //
+    // 唯一的例外是 `Retract`：**改主意是她自己的决定，不是关于世界的证据**，
+    // 不需要谁批准，所以不打这个折。
+    let discount = match proposal.operation {
+        BeliefOperation::Retract => 1.0,
+        BeliefOperation::Reinforce | BeliefOperation::Contradict | BeliefOperation::Upsert => {
+            evidence_push_of(proposal, prior_evidence, now)
+        }
+    };
     let (confidence, stability) = match proposal.operation {
-        BeliefOperation::Reinforce => (proposal.confidence_delta.abs(), stability),
+        BeliefOperation::Reinforce => (proposal.confidence_delta.abs() * discount, stability),
         BeliefOperation::Contradict => (
-            -(proposal.confidence_delta.abs().max(0.01) * CHALLENGE_CONFIDENCE_DAMPING),
+            -(proposal.confidence_delta.abs().max(0.01) * CHALLENGE_CONFIDENCE_DAMPING * discount),
             stability.max(CHALLENGE_STABILITY_GAIN),
         ),
         BeliefOperation::Retract => (-proposal.confidence_delta.abs().max(0.01), stability),
-        BeliefOperation::Upsert => (proposal.confidence_delta, stability),
+        BeliefOperation::Upsert => (proposal.confidence_delta * discount, stability),
     };
     (
         confidence.clamp(-max_delta, max_delta),
         stability.clamp(-max_delta, max_delta),
+    )
+}
+
+/// 这次提案里的证据能推动多远（`0..=1`）。
+///
+/// **没有方向对得上的证据就是 0**：模型可以提议，但"她有多信"这件事不会因为
+/// 一次没有出处的提议而改变——这正是"置信度必须有来源"在 belief 上的落地。
+/// `Neutral` 的证据两边都算，它本来就没站边。
+fn evidence_push_of(
+    proposal: &BeliefUpdateProposal,
+    prior_evidence: usize,
+    now: DateTime<Utc>,
+) -> f32 {
+    // 方向由"这次提案要把这个数推向哪一边"决定，而不是只看操作名：
+    // `Upsert` 带负数增量时它就是在反驳，证据也得是反驳的那些。
+    let supports = match proposal.operation {
+        BeliefOperation::Reinforce => true,
+        BeliefOperation::Contradict => false,
+        BeliefOperation::Upsert | BeliefOperation::Retract => proposal.confidence_delta >= 0.0,
+    };
+    let Some(evidence) = super::belief::evidence_of(
+        &proposal.evidence_refs,
+        super::belief::evidence_source_of(proposal.source, supports),
+        supports,
+        now,
+    ) else {
+        return 0.0;
+    };
+    crate::confidence::step_push(
+        &evidence,
+        prior_evidence.try_into().unwrap_or(u32::MAX),
+        crate::ConfidenceTuning::default(),
     )
 }
 
