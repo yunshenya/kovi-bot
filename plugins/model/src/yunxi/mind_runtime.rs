@@ -51,6 +51,68 @@ fn mind_scope_to_memory_scope(scope: MindScope) -> yunxi_core::MemoryScope {
         }
     }
 }
+
+/// 把一条升格出来的长期记忆写进库里，返回它的 id。
+///
+/// 失败只记日志、返回 `None`：升格是加分项，写不进去不该把这次反思一起带走。
+async fn remember_trace_memory(
+    memories: &dyn yunxi_core::ports::MemoryStore,
+    draft: &yunxi_core::MemoryDraft,
+) -> Option<yunxi_core::MemoryId> {
+    match yunxi_core::ports::MemoryStore::remember(memories, draft).await {
+        Ok(memory) => Some(memory.id()),
+        Err(error) => {
+            kovi::log::warn!("Yunxi trace promotion failed: {error}");
+            None
+        }
+    }
+}
+
+/// 归纳的提示词：**只给她证据，不给她口气。**
+///
+/// 三条约束各对应一个已经踩过或明说过的坑：
+///
+/// - **要稳定事实/行为模式/关系认知，不要复述某一次具体事件**——否则归纳出来的
+///   长期记忆和那条痕迹本身没区别，白花一次调用。
+/// - **不许第一人称、不许"我慢慢发现"这种叙述口吻**：记忆保持中性陈述，说话的
+///   语气由之后的表达阶段决定。人格一被写进记忆，几个月后念出来的就是那次归纳
+///   时的口气，而不是她现在的样子。
+/// - **不许"今天""最近"**：长期记忆要能长期成立，时间锚点一旦写死就会过期。
+fn consolidation_messages(group: &yunxi_core::ConsolidationGroup) -> Vec<crate::model::BotMemory> {
+    use crate::model::Roles;
+    let evidence = group
+        .evidence
+        .iter()
+        .map(|evidence| {
+            format!(
+                "- {}（{}，出现过 {} 次）",
+                evidence.summary,
+                evidence.last_seen.format("%Y-%m-%d"),
+                evidence.reinforcements.saturating_add(1),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    vec![
+        crate::model::BotMemory {
+            role: Roles::System,
+            content: "下面是一个人在同一类事情上的若干次经历。把它们归纳成**一条**\
+                      长期记忆，只输出那一句话。\n\
+                      要求：\n\
+                      1. 写**稳定的事实、行为模式或关系认知**（例如「他压力大的时候会\
+                      主动来找人说话」），不要复述某一次具体事件；\n\
+                      2. **不要用第一人称，不要写「我慢慢发现」「我注意到」这类叙述口吻**\
+                      ——记忆是中性的陈述，说话的语气由之后的表达决定；\n\
+                      3. 时间上要能长期成立，不要写「今天」「最近」；\n\
+                      4. 一句话，不超过 60 字。"
+                .to_string(),
+        },
+        crate::model::BotMemory {
+            role: Roles::User,
+            content: format!("以下经历的类别是 `{}`：\n{evidence}", group.kind.as_str()),
+        },
+    ]
+}
 /// 一次"认真回想"里最多形成几条立场。立场越少越像人格，多了就是话痨。
 const MAX_STANCE_PROPOSALS: usize = 3;
 /// 一条立场最多挂几条经历作为根据。
@@ -87,6 +149,13 @@ const MIN_STANCE_EVENTS: usize = 3;
 const STANCE_FORMATION_COOLDOWN_MS: i64 = 6 * 60 * 60 * 1000;
 /// 立场形成的模型调用上限：它是后台过程，绝不能拖住别的东西。
 const STANCE_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+/// 归纳那一群相关经历的输出上限。
+///
+/// 她要的只是**一句话**（稳定事实 / 行为模式 / 关系认知），128 个 token 绰绰有余。
+/// 给多了反而会让模型顺手把证据复述一遍——那就不是归纳了。
+const CONSOLIDATION_MAX_TOKENS: u32 = 128;
+/// 归纳那一次模型调用的上限：与立场形成同样是后台过程，绝不能拖住别的东西。
+const CONSOLIDATION_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// 一次形成里最多几条"相处结论"。
 ///
 /// 与 [`MAX_STANCE_PROPOSALS`] **分开计数**：立场与相处结论是两个出口，让 3 条立场
@@ -2739,18 +2808,30 @@ impl MindRuntime {
         }
     }
 
-    /// **结算痕迹：成熟的那几片各自变成一条长期记忆。**
+    /// **结算痕迹：成熟的那几片变成长期记忆。**
     ///
-    /// 这是 `attention → memory trace → long-term consolidation` 的最后一跳。
-    /// 判据（哪一片成熟了、继承多强的强度）全在 Core 里算好
-    /// （`yunxi_core::settle` / `MemoryTrace::is_ripe`），这里只做宿主才知道的
-    /// 三件事：列哪些作用域的痕迹、给升格出来的记忆**组织内容**、落库并把指向
-    /// 记回痕迹上。
+    /// 这是 `Event → Trace → Accumulation → Reflection → Consolidation →
+    /// Long-term Memory` 的最后一跳。判据（哪几片成熟、谁和谁相关、继承多强的
+    /// 强度、覆盖到哪几条）全在 Core 里算好（`yunxi_core::plan_consolidations`），
+    /// 这里只做宿主才知道的三件事：列哪些作用域的痕迹、给归纳**组织语言**、
+    /// 落库并把指向记回痕迹上。
     ///
-    /// 关于内容：Core **不替模型编措辞**（痕迹自带的摘要只是最近一次的原文）。
-    /// 这里用的是**痕迹自己的摘要**——它是这件事在她眼前真实出现时的那句话。
-    /// 让反思那一轮顺手改写它当然更好，但那需要把痕迹塞进反思的输入里，是下一步；
-    /// 现在这样至少不会由 Core 凭空造一句她没说过的话。
+    /// # 分两支，为的就是省一次模型调用
+    ///
+    /// - [`yunxi_core::MemoryConsolidation::Direct`]：**单片成熟痕迹直接用那句话
+    ///   落库，不调用模型**。它的 `activation` 到门槛本身就意味着"同一件事多次
+    ///   发生"——重复已经由累加表达过了，摘要就是这件事真实出现时的那句话。
+    /// - [`yunxi_core::MemoryConsolidation::Group`]：同作用域同类别的多条相关痕迹
+    ///   **归纳成一条**，为这一群调用**一次**模型（`memory_consolidation`）。
+    ///   "他老是这样"这种稳定事实，单看任何一条经历都读不出来。
+    ///
+    /// # 证据链
+    ///
+    /// 归纳是一次语言压缩，压错了要能回到原始那句话去核对，否则长期记忆就成了
+    /// 无法追溯的"模型幻觉事实"。所以：提示词里给的是痕迹自己的原始措辞，落库后
+    /// **`group.members` 里的每一条痕迹都被记上这条记忆的 id**（包括因为预算没进
+    /// 提示词的那些——漏掉一条，它下一拍又成熟、又独立成组，同一次归纳会被写第二
+    /// 遍）。之后用 `yunxi_core::source_traces` 就能反向查出这条记忆的全部来源。
     ///
     /// 失败只记日志：升格是加分项，不该把已经成功的反思一起带走。
     async fn settle_memory_traces(&self) {
@@ -2788,48 +2869,109 @@ impl MindRuntime {
                 return;
             }
         };
-        let mut promoted = 0usize;
+        // 先清掉早就没动静、又一直没成熟的那几条。这一步不写任何记忆。
         for trace in &listed {
-            match yunxi_core::settle(trace, now, tuning) {
-                Some(yunxi_core::TraceSettlement::Promoted { strength }) => {
-                    let occurred_at = trace.last_seen();
-                    let Ok(draft) = yunxi_core::promoted_draft(trace, trace.summary(), occurred_at)
+            if matches!(
+                yunxi_core::settle(trace, now, tuning),
+                Some(yunxi_core::TraceSettlement::Dropped)
+            ) {
+                let _ = yunxi_core::MemoryTraceStore::delete(
+                    traces.as_ref(),
+                    trace.scope(),
+                    trace.key(),
+                )
+                .await;
+            }
+        }
+
+        let plan = yunxi_core::plan_consolidations(&listed, now, tuning);
+        let mut promoted = 0usize;
+        let mut consolidated = 0usize;
+        for step in &plan {
+            match step {
+                yunxi_core::MemoryConsolidation::Direct { trace } => {
+                    let Ok(draft) =
+                        yunxi_core::promoted_draft(trace, trace.summary(), trace.last_seen())
                     else {
                         continue;
                     };
-                    debug_assert_eq!(draft.importance(), strength.importance());
-                    let written =
-                        match yunxi_core::ports::MemoryStore::remember(memories.as_ref(), &draft)
-                            .await
-                        {
-                            Ok(written) => written,
-                            Err(error) => {
-                                kovi::log::warn!("Yunxi trace promotion failed: {error}");
-                                continue;
-                            }
-                        };
+                    let Some(memory_id) = remember_trace_memory(memories.as_ref(), &draft).await
+                    else {
+                        continue;
+                    };
                     // 指向记回去：下一次同类事走的是强化，不是再写一条。
-                    let marked = trace.marked_promoted(written.id());
+                    let marked = trace.marked_promoted(memory_id);
                     let _ = yunxi_core::MemoryTraceStore::upsert(traces.as_ref(), &marked).await;
                     promoted += 1;
                 }
-                Some(yunxi_core::TraceSettlement::Dropped) => {
-                    let _ = yunxi_core::MemoryTraceStore::delete(
-                        traces.as_ref(),
-                        trace.scope(),
-                        trace.key(),
-                    )
-                    .await;
+                yunxi_core::MemoryConsolidation::Group(group) => {
+                    let Some(content) = self.consolidate_group(group).await else {
+                        continue;
+                    };
+                    let Ok(draft) = yunxi_core::consolidated_draft(group, &content) else {
+                        continue;
+                    };
+                    let Some(memory_id) = remember_trace_memory(memories.as_ref(), &draft).await
+                    else {
+                        continue;
+                    };
+                    // 覆盖到的每一条都指回同一条记忆——**包括没进提示词的那些**。
+                    for key in &group.members {
+                        let Some(trace) = listed
+                            .iter()
+                            .find(|trace| trace.key() == key && trace.scope() == group.scope)
+                        else {
+                            continue;
+                        };
+                        let _ = yunxi_core::MemoryTraceStore::upsert(
+                            traces.as_ref(),
+                            &trace.marked_promoted(memory_id),
+                        )
+                        .await;
+                    }
+                    promoted += 1;
+                    consolidated += 1;
                 }
-                None => {}
             }
         }
         if promoted > 0 {
             kovi::log::info!(
-                "Yunxi trace promotion: {promoted} of {} traces became long-term memories",
+                "Yunxi trace promotion: {promoted} of {} traces became long-term memories \
+                 ({consolidated} of them consolidated from several experiences)",
                 listed.len(),
             );
         }
+    }
+
+    /// 把一群相关经历归纳成**一句**长期记忆。**一次归纳只调用一次模型。**
+    ///
+    /// fail-soft：调用失败、超时、模型报错、空输出，一律返回 `None` 让调用方跳过
+    /// 这一群——归纳是加分项，不该把这次反思里其它确定性的部分一起带走。
+    async fn consolidate_group(&self, group: &yunxi_core::ConsolidationGroup) -> Option<String> {
+        let mut messages = consolidation_messages(group);
+        let response = crate::model::llm_trace::with_purpose(
+            "memory_consolidation",
+            kovi::tokio::time::timeout(
+                CONSOLIDATION_MODEL_TIMEOUT,
+                crate::model::utils::params_model_with_plain_style_context(
+                    &mut messages,
+                    Some(CONSOLIDATION_MAX_TOKENS),
+                    &[],
+                    None,
+                    None,
+                ),
+            ),
+        )
+        .await
+        .ok()?;
+        if crate::model::utils::is_model_error_response(&response.content) {
+            return None;
+        }
+        let content = response.content.trim();
+        if content.is_empty() {
+            return None;
+        }
+        Some(content.to_owned())
     }
 
     /// 这批情节里的人对她有多要紧——取其中**最亲近**的那一个。
@@ -4047,6 +4189,70 @@ fn is_informative_chinese_term(term: &str) -> bool {
 mod tests {
     use super::*;
     use crate::yunxi::relation_note_store::{FailingRelationNoteSink, InMemoryRelationNoteSink};
+
+    /// 造一群人给归纳用：两条同一类经历。
+    fn consolidation_group() -> yunxi_core::ConsolidationGroup {
+        let now = Utc::now();
+        let evidence = |key: &str, summary: &str, reinforcements: u32, days: i64| {
+            yunxi_core::ConsolidationEvidence {
+                key: key.to_owned(),
+                summary: summary.to_owned(),
+                reinforcements,
+                first_seen: now - chrono::Duration::days(days + 5),
+                last_seen: now - chrono::Duration::days(days),
+                strongest: yunxi_core::EncodingStrength::restore(0.8, 60, true),
+            }
+        };
+        yunxi_core::ConsolidationGroup {
+            scope: yunxi_core::MemoryScope::Global,
+            kind: yunxi_core::MemoryKind::Preference,
+            first_seen: now - chrono::Duration::days(14),
+            last_seen: now - chrono::Duration::days(2),
+            strength: yunxi_core::EncodingStrength::restore(0.8, 60, true),
+            evidence: vec![
+                evidence("a", "他说压力大的时候不想说话", 2, 6),
+                evidence("b", "他加班那几天主动来找我聊", 1, 2),
+            ],
+            members: vec!["a".to_owned(), "b".to_owned()],
+        }
+    }
+
+    /// 归纳的提示词必须**只给证据、不给口气**。
+    ///
+    /// 三条约束各对应一个明确的坑：复述某一次具体事件 → 归纳出来的记忆和那条痕迹
+    /// 没区别，白花一次调用；第一人称/"我慢慢发现" → 人格被写死在几个月前那次归纳
+    /// 的口气里；"今天""最近" → 长期记忆一写下来就开始过期。
+    #[test]
+    fn the_consolidation_prompt_keeps_memory_neutral() {
+        let messages = consolidation_messages(&consolidation_group());
+        assert_eq!(messages.len(), 2, "一条系统约束 + 一条证据");
+        let system = &messages[0].content;
+        for required in [
+            "不要复述某一次具体事件",
+            "不要用第一人称",
+            "我慢慢发现",
+            "不要写「今天」「最近」",
+            "一句话",
+        ] {
+            assert!(
+                system.contains(required),
+                "系统提示漏了这条约束：{required}\n实际：{system}"
+            );
+        }
+        let user = &messages[1].content;
+        assert!(
+            user.contains("他说压力大的时候不想说话") && user.contains("他加班那几天主动来找我聊"),
+            "给模型的必须是痕迹自己的原始措辞：{user}"
+        );
+        assert!(
+            user.contains("出现过 3 次") && user.contains("出现过 2 次"),
+            "次数要一起给：它决定这条模式有多稳：{user}"
+        );
+        assert!(
+            !user.contains("我慢慢发现") && !user.contains("我觉得"),
+            "证据里不许混进叙述口吻：{user}"
+        );
+    }
 
     /// 只有成为模式的事才变成她对自己的认识。
     #[test]

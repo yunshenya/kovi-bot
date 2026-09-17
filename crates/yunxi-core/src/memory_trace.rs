@@ -541,8 +541,18 @@ pub struct ConsolidationGroup {
     /// 这群里最强的那一次编码判据。记忆继承它——与单条升格同一条规矩
     /// （[`promoted_draft`]）。
     pub strength: EncodingStrength,
-    /// 给模型的相关证据，按"最近见过"倒序，有界。
+    /// 给模型的相关证据，按"最近见过"倒序，**有界**（[`MAX_CONSOLIDATION_EVIDENCE`]）。
+    ///
+    /// 它是**提示词预算**，不是"这次归纳覆盖了谁"。
     pub evidence: Vec<ConsolidationEvidence>,
+    /// 这次归纳**覆盖到的全部痕迹键**，同样有界
+    /// （[`MAX_CONSOLIDATION_MEMBERS`]），但比 `evidence` 宽。
+    ///
+    /// 与 `evidence` 分开是必须的，不是冗余：升格时每一条参与的痕迹都要被记上
+    /// 这条记忆的 id，**包括那些因为预算没进提示词的**。漏掉一条，它就不是
+    /// `promoted`，下一拍又成熟、又独立成组，于是同一次归纳被写第二遍。
+    /// "给模型看多少"与"这次归纳算在谁头上"是两件事。
+    pub members: Vec<String>,
 }
 
 /// 反思节拍上"这一片该写什么长期记忆"的计划。
@@ -571,6 +581,11 @@ pub enum MemoryConsolidation {
 pub const MAX_CONSOLIDATIONS_PER_BEAT: usize = 4;
 /// 一群最多带几条证据给模型。多了是噪声，也白烧 token。
 pub const MAX_CONSOLIDATION_EVIDENCE: usize = 8;
+/// 一次归纳最多覆盖多少条痕迹。
+///
+/// 比 [`MAX_CONSOLIDATION_EVIDENCE`] 宽：这一条管的是**归属**（哪几条痕迹算在
+/// 这条记忆头上），不是提示词预算，所以它只受"一批痕迹本来就有界"的约束。
+pub const MAX_CONSOLIDATION_MEMBERS: usize = 32;
 
 /// 这一批痕迹里，哪些该各自直落、哪些该合成一条。
 ///
@@ -645,6 +660,11 @@ pub fn plan_consolidations(
             .map(|trace| trace.last_seen())
             .max()
             .unwrap_or(now);
+        let all_keys = members
+            .iter()
+            .take(MAX_CONSOLIDATION_MEMBERS)
+            .map(|trace| trace.key().to_owned())
+            .collect::<Vec<_>>();
         let evidence = members
             .iter()
             .take(MAX_CONSOLIDATION_EVIDENCE)
@@ -664,6 +684,7 @@ pub fn plan_consolidations(
             last_seen,
             strength: strongest,
             evidence,
+            members: all_keys,
         }));
     }
     planned
@@ -1596,6 +1617,34 @@ mod tests {
             only_group(&planned).evidence.len(),
             MAX_CONSOLIDATION_EVIDENCE,
             "带进模型的相关证据也有上限"
+        );
+        // **但覆盖范围不能跟着证据一起被截断**：被截掉的那几条若不算在这次归纳
+        // 头上，下一拍它们又成熟、又独立成组，同一次归纳会被写第二遍。
+        assert_eq!(
+            only_group(&planned).members.len(),
+            MAX_CONSOLIDATION_EVIDENCE + 4,
+            "没进提示词的那几条也要算在这次归纳头上"
+        );
+    }
+
+    /// 覆盖范围与提示词预算都在幅度内时，两者就是同一批痕迹。
+    #[test]
+    fn members_cover_every_trace_the_group_was_built_from() {
+        let now = Utc::now();
+        let traces = [
+            ripe_trace("a", MemoryKind::Preference, "第一件", minutes_ago(30)),
+            ripe_trace("b", MemoryKind::Preference, "第二件", minutes_ago(2)),
+        ];
+        let planned = plan_consolidations(&traces, now, tuning());
+        let grouped = only_group(&planned);
+        assert_eq!(
+            grouped.members,
+            grouped
+                .evidence
+                .iter()
+                .map(|evidence| evidence.key.clone())
+                .collect::<Vec<_>>(),
+            "没被截断时两者同序同内容"
         );
     }
 
