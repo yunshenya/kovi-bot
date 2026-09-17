@@ -5,6 +5,24 @@
 //! never be more certain than the state it was derived from, v4 §82), and
 //! never fake precision (v4 §224): probabilities are quantized to 0.05 steps
 //! and kept inside the band they claim (Low/Medium/High).
+//!
+//! ## 这里的 `WorldModelPredictionError` 只拥有世界模型 domain 内部的语义
+//!
+//! 认知层那个预测误差是 [`crate::PredictionError`]——它比较的是"她登记的预期"
+//! 与"到来的事件"，产出情绪、关系、校准与记忆上的后果。**那个才是唯一的全局
+//! owner**，本模块不跟它争：
+//!
+//! | | [`crate::PredictionError`] | 本模块的 [`WorldModelPredictionError`] |
+//! |---|---|---|
+//! | 比较的两侧 | 一条 [`crate::Expectation`] vs 一条 `WorldEvent` | `expected: OutcomeKind` vs `observed: OutcomeKind` |
+//! | 谁产生 | Core（`runtime` 结算预期时折算） | 宿主（世界模型的调用方） |
+//! | 谁消费 | 情绪 / 关系 / 校准 / 表达闸门 / 记忆强度 | 世界模型自己的 `calibration_accuracy()` 与诊断面 |
+//! | 会不会改她的状态 | 会（经域内解释 → `StateChange`） | **不会**：不产生情绪、不改关系、不进表达判定 |
+//!
+//! 两者**不共享可变状态**。世界模型这本账要进认知层，只能经**显式转换**：
+//! [`crate::ToolExpectationEvidence`] 是现成的一例（方向是 Core → 世界模型，
+//! 把工具类的认知层误差折成世界模型的观察）。反向要接也得照这个形状——在边界上
+//! 折成认知层的值，而不是把两边的状态并成一份。
 
 use super::{
     WorldScope, WorldValidationError,
@@ -334,6 +352,12 @@ impl Prediction {
 
 /// Prediction vs observed result: a calibration signal, never a judgement
 /// about the agent (v4 §52, §202).
+///
+/// **owner 是世界模型这一域，不是认知层。** 认知层那一个是
+/// [`crate::PredictionError`]，它带 domain / magnitude / direction / 现实与关联 id，
+/// 并且是唯一能改她状态的那一个；本类型只回指 `prediction_id`、只报
+/// `expected` vs `observed`，供世界模型自己算准确率。两者怎么分工、要接通必须走
+/// 什么形状，见本模块头部那张表。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WorldModelPredictionError {
     prediction_id: super::PredictionId,
