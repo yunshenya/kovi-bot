@@ -140,8 +140,8 @@ pub use observation::{
 };
 pub use prediction::{
     MAX_PREDICTED_OUTCOMES, MAX_RUNTIME_PREDICTION_ERRORS, MAX_RUNTIME_PREDICTIONS, OutcomeKind,
-    PredictedOutcome, Prediction, PredictionCalibration, PredictionError, PredictionHorizon,
-    ProbabilityBand, quantize_probability,
+    PredictedOutcome, Prediction, PredictionCalibration, PredictionHorizon, ProbabilityBand,
+    WorldModelPredictionError, quantize_probability,
 };
 pub use simulation::{
     ExecutionMode, MAX_SIMULATION_CACHE_ENTRIES, MAX_SIMULATION_CANDIDATES,
@@ -382,7 +382,7 @@ pub struct WorldModel {
     uncertainties: Vec<WorldUncertainty>,
     causal: CausalKnowledge,
     predictions: Vec<Prediction>,
-    prediction_errors: Vec<PredictionError>,
+    prediction_errors: Vec<WorldModelPredictionError>,
     version: u64,
 }
 
@@ -551,7 +551,7 @@ impl WorldModel {
     }
 
     #[must_use]
-    pub fn prediction_errors(&self) -> &[PredictionError] {
+    pub fn prediction_errors(&self) -> &[WorldModelPredictionError] {
         &self.prediction_errors
     }
 
@@ -572,7 +572,7 @@ impl WorldModel {
     /// Record a prediction error (bounded calibration signal, v4 §123).
     pub fn record_prediction_error(
         &mut self,
-        error: PredictionError,
+        error: WorldModelPredictionError,
     ) -> Result<(), WorldValidationError> {
         error.validate()?;
         if self.prediction_errors.len() >= prediction::MAX_RUNTIME_PREDICTION_ERRORS {

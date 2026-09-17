@@ -559,7 +559,7 @@ pub struct ConsolidationGroup {
 ///
 /// **名字里带 `Memory` 是必要的**：宿主的反思节拍上已经有一个 `Consolidation`
 /// （固化情节那套，见 `mind_runtime.rs`），两者同处一个作用域时会撞名。这与
-/// `prediction::ExpectationError` 让开 `world_model::PredictionError` 是同一条
+/// `prediction::PredictionError` 让开 `world_model::PredictionError` 是同一条
 /// 规矩：**Core 的类型名要能被 `use` 进宿主而不与宿主自己的概念冲突**，改名的是
 /// 新来的那个。
 ///

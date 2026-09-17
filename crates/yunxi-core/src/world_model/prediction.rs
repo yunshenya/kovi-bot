@@ -335,7 +335,7 @@ impl Prediction {
 /// Prediction vs observed result: a calibration signal, never a judgement
 /// about the agent (v4 §52, §202).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PredictionError {
+pub struct WorldModelPredictionError {
     prediction_id: super::PredictionId,
     expected: OutcomeKind,
     observed: OutcomeKind,
@@ -343,7 +343,7 @@ pub struct PredictionError {
     observed_at: DateTime<Utc>,
 }
 
-impl PredictionError {
+impl WorldModelPredictionError {
     pub fn new(
         prediction_id: super::PredictionId,
         expected: OutcomeKind,
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn prediction_error_records_calibration_signal() {
         let now = Utc::now();
-        let error = PredictionError::new(
+        let error = WorldModelPredictionError::new(
             super::super::PredictionId::new(),
             OutcomeKind::Success,
             OutcomeKind::Failure,

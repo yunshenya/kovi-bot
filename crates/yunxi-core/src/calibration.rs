@@ -111,7 +111,7 @@ pub enum CalibrationOutcome {
     Confirmed,
     /// 她猜错了，而且知道错了多少（`0..=1`）。
     ///
-    /// `magnitude` 用 [`crate::ExpectationError`] 的读数：迟到越久、她原本越
+    /// `magnitude` 用 [`crate::PredictionError`] 的读数：迟到越久、她原本越
     /// 确定，掉得越多。
     Missed { magnitude: f32 },
 }
@@ -629,7 +629,7 @@ mod tests {
     /// **撤回不是落空，也不是命中——它没有读数。**
     ///
     /// 这条判据以前是错的：`from_status(Cancelled)` 返回 `Missed`，而
-    /// `ExpectationError::from_resolved` 对同一个状态返回 `None`。同一份结算在
+    /// `PredictionError::from_resolved` 对同一个状态返回 `None`。同一份结算在
     /// 两条路上说法相反，说明"没被尝试过"这件事在二选一的枚举里没有位置。
     ///
     /// 代价很具体：一次被 stop 顶掉的回合、或者她自己撤回的预期，会让那个工具的

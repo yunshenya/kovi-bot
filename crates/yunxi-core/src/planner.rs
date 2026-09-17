@@ -445,7 +445,7 @@ pub enum AffectInfluence<'a> {
     /// 关系要一起带进来，因为同一记落空对不同的人不是同一件事——被一个她在意的
     /// 人放鸽子，和一条无关的工具超时，不该产生同样的情绪。
     PredictionMiss {
-        error: &'a crate::ExpectationError,
+        error: &'a crate::PredictionError,
         relationship: Option<RelationState>,
     },
     /// 她自己（模型）提出的更新。
@@ -589,7 +589,7 @@ impl AffectTransition {
     fn apply_prediction_miss(
         self,
         state: AffectState,
-        error: &crate::ExpectationError,
+        error: &crate::PredictionError,
         relationship: Option<RelationState>,
     ) -> AffectState {
         let tuning = self.prediction_miss;
@@ -1204,7 +1204,7 @@ pub struct PlannerInput {
     pub activated_open_loops: Vec<crate::OpenLoopActivation>,
     /// 她对自己判断力的把握（**算出来的**，见 [`crate::calibration`]）。
     ///
-    /// 与 [`Self::expectation_errors`] 配成一对：那些是"这一轮她发现现实和预期
+    /// 与 [`Self::prediction_errors`] 配成一对：那些是"这一轮她发现现实和预期
     /// 不一样"，这一条是"**她总体上还准不准**"。它只由持续、跨领域的失败推动，
     /// 所以一个工具坏掉时它是 `None`——**不动**。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1227,7 +1227,7 @@ pub struct PlannerInput {
     /// 与 [`Self::expectation_notes`] 的区别是性质：notes 说"结果是什么"，
     /// 这里说"差了多少、往哪个方向"。模型需要后者才能理解她为什么情绪不对。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expectation_errors: Vec<crate::ExpectationError>,
+    pub prediction_errors: Vec<crate::PredictionError>,
 }
 
 impl PlannerInput {
@@ -1256,7 +1256,7 @@ impl PlannerInput {
             self_assessment: None,
             tool_reliability: Vec::new(),
             world_confidence: Vec::new(),
-            expectation_errors: Vec::new(),
+            prediction_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
         }
     }
@@ -1288,8 +1288,8 @@ impl PlannerInput {
 
     /// Attaches the prediction errors still weighing on this subject.
     #[must_use]
-    pub fn with_expectation_errors(mut self, errors: Vec<crate::ExpectationError>) -> Self {
-        self.expectation_errors = errors;
+    pub fn with_prediction_errors(mut self, errors: Vec<crate::PredictionError>) -> Self {
+        self.prediction_errors = errors;
         self
     }
 
@@ -2732,8 +2732,8 @@ mod tests {
         confidence: f32,
         magnitude: f32,
         direction: f32,
-    ) -> crate::ExpectationError {
-        crate::ExpectationError {
+    ) -> crate::PredictionError {
+        crate::PredictionError {
             outcome: if direction < 0.0 {
                 crate::ExpectationOutcome::Overdue
             } else {
@@ -2832,7 +2832,7 @@ mod tests {
         let transition = AffectTransition::default();
         let neutral = AffectState::default();
         let pull = |confidence: f32| {
-            // 幅度按 `ExpectationError` 的算法随把握走（这里直接用它的读数）。
+            // 幅度按 `PredictionError` 的算法随把握走（这里直接用它的读数）。
             let error = expectation_error(confidence, confidence, -1.0);
             transition
                 .evolve(

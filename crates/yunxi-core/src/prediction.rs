@@ -10,16 +10,26 @@
 //! - 而"等的人没来"必须留下痕迹——它要抬高情绪、让那个人的下次出现更扎眼、
 //!   让这件事更值得被记住。这些痕迹的性质是**误差**，不是事实。
 //!
-//! ## 名字为什么是 `ExpectationError` 而不是 `PredictionError`
+//! ## 本模块的 `PredictionError` 是**认知层唯一**的那一个
 //!
-//! 本 crate 里**已经有一个** [`crate::world_model::PredictionError`]：那是
-//! 世界模型给自己打的校准记录（"我猜工具会成功，结果失败了"），比较的两侧是
-//! `OutcomeKind`。这里比较的两侧是**一条登记的预期**与**现实**，它服务的是
-//! 情绪、注意与记忆，不是模型校准。两者同名会让人以为可以互换，所以在根导出上
-//! 必须有一个改名——改的是这一侧，因为"预期"才是这里真正被比较的东西。
+//! 这个 crate 里有两本"预测 — 现实"的账，给它们各自一个名字与 owner：
+//!
+//! - **本模块的 [`PredictionError`]**：她**自己登记的预期**与现实之间的差。
+//!   比较的两侧是一条 [`crate::Expectation`] 与一条到来的事件（见
+//!   [`PredictionError::from_resolved`]）。它服务的是情绪、注意、关系、记忆与
+//!   校准，是认知层**唯一**的预测误差 owner——要影响她的状态，只能从它出发。
+//! - **[`crate::WorldModelPredictionError`]**：世界模型给它自己的预测打的校准
+//!   记录（"我猜工具会成功，结果失败了"），比较的两侧是 `OutcomeKind`。它只拥有
+//!   世界模型 domain 内部的语义：不产生情绪、不改关系、不进她的表达判定。
+//!
+//! 两者**不共享可变状态**，也不是同一个概念的两种写法：一本关于"她的期待"，
+//! 一本关于"世界的规律"。世界那本要进来只能经**显式转换**
+//! （[`crate::ToolExpectationEvidence`] 是现成的一例，方向是 Core → 世界模型），
+//! 不许有第二个模块声称自己是全局预测误差 owner。
 //!
 //! 边界：本模块是纯计算 + 一个有界账本，不碰任何 store、不认识宿主、不调度。
-//! 落库与调度由 `runtime` 负责（它只按这里给出的结论行事）。
+//! 落库与调度由 `runtime` 负责（它只按这里给出的结论行事）；把一条误差变成状态
+//! 变更则由 [`crate::CognitiveState`] 负责（域内解释 → `StateChange`）。
 
 use crate::executive::{ExecutiveScope, ExpectationStatus, ResolvedExpectation};
 use crate::planner::AffectState;
@@ -215,7 +225,7 @@ pub enum ExpectationTuningError {
 
 /// 现实与预期之间的那一段差（也就是用户口中的"预测误差"）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExpectationError {
+pub struct PredictionError {
     /// 结局。
     pub outcome: ExpectationOutcome,
     /// 她原来对这个预期有多确定（登记时写下的 `confidence`）。
@@ -248,7 +258,7 @@ pub struct ExpectationError {
 /// `World Model → Prediction → Prediction Error` 那一段断掉的地方。
 ///
 /// 这个类型是那条通道的 Core 侧端点：runtime 已经在
-/// [`crate::PlannerInput::expectation_errors`] 里给出了误差，宿主只要挑出
+/// [`crate::PlannerInput::prediction_errors`] 里给出了误差，宿主只要挑出
 /// [`ExpectationSubject::Tool`] 的那些、折成这个形状，就能喂给世界模型的校准。
 /// **两套状态都留着**（一个关于世界规律、一个关于她的期待），只是不再互不相识。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,7 +274,7 @@ pub struct ToolExpectationEvidence {
 
 /// 从一条预期误差里取出世界模型要的那一份；不是工具类的返回 `None`。
 #[must_use]
-pub fn tool_expectation_evidence(error: &ExpectationError) -> Option<ToolExpectationEvidence> {
+pub fn tool_expectation_evidence(error: &PredictionError) -> Option<ToolExpectationEvidence> {
     let crate::ExpectationSubject::Tool { operation } = &error.subject else {
         return None;
     };
@@ -310,7 +320,7 @@ impl AffectPull {
     }
 }
 
-impl ExpectationError {
+impl PredictionError {
     /// 从一条已结算的预期折出误差。`Pending` 与 `Cancelled` 折不出东西。
     ///
     /// `now` 在逾期那一支里还有第二个用途：它决定"迟到了多久"。一个早就
@@ -434,7 +444,7 @@ fn describe(pattern: &crate::executive::ExpectedEventPattern) -> String {
 #[derive(Debug, Clone)]
 pub struct ExpectationLedger {
     tuning: ExpectationTuning,
-    entries: HashMap<ExecutiveScope, VecDeque<ExpectationError>>,
+    entries: HashMap<ExecutiveScope, VecDeque<PredictionError>>,
     order: VecDeque<ExecutiveScope>,
 }
 
@@ -460,7 +470,7 @@ impl ExpectationLedger {
     }
 
     /// 记下一次误差。同一作用域的旧条目超过上限时丢最旧的。
-    pub fn record(&mut self, error: ExpectationError) {
+    pub fn record(&mut self, error: PredictionError) {
         let scope = error.scope.clone();
         if !self.entries.contains_key(&scope) {
             self.order.push_back(scope.clone());
@@ -507,7 +517,7 @@ impl ExpectationLedger {
 
     /// 此刻还没消退的误差，最重的在前，最多 `limit` 条。
     #[must_use]
-    pub fn salient(&self, now: DateTime<Utc>, limit: usize) -> Vec<ExpectationError> {
+    pub fn salient(&self, now: DateTime<Utc>, limit: usize) -> Vec<PredictionError> {
         let mut errors = self
             .entries
             .values()
@@ -534,7 +544,7 @@ impl ExpectationLedger {
         scope: &ExecutiveScope,
         now: DateTime<Utc>,
         limit: usize,
-    ) -> Vec<ExpectationError> {
+    ) -> Vec<PredictionError> {
         let mut errors = self
             .entries
             .iter()
@@ -616,7 +626,7 @@ mod tests {
     #[test]
     fn a_confident_prediction_that_never_happens_hurts() {
         let now = Utc::now();
-        let error = ExpectationError::from_resolved(
+        let error = PredictionError::from_resolved(
             &resolved(ExpectationStatus::Expired, 0.9, Some(now)),
             now,
             ExpectationTuning::default(),
@@ -633,7 +643,7 @@ mod tests {
     fn lateness_makes_a_miss_heavier() {
         let now = Utc::now();
         let tuning = ExpectationTuning::default();
-        let an_hour_late = ExpectationError::from_resolved(
+        let an_hour_late = PredictionError::from_resolved(
             &resolved(
                 ExpectationStatus::Expired,
                 0.8,
@@ -643,7 +653,7 @@ mod tests {
             tuning,
         )
         .expect("逾期");
-        let three_days_late = ExpectationError::from_resolved(
+        let three_days_late = PredictionError::from_resolved(
             &resolved(
                 ExpectationStatus::Expired,
                 0.8,
@@ -666,7 +676,7 @@ mod tests {
     #[test]
     fn being_right_is_a_small_positive_error() {
         let now = Utc::now();
-        let error = ExpectationError::from_resolved(
+        let error = PredictionError::from_resolved(
             &resolved(ExpectationStatus::Satisfied, 0.9, None),
             now,
             ExpectationTuning::default(),
@@ -682,7 +692,7 @@ mod tests {
     fn a_withdrawn_expectation_is_not_a_prediction_error() {
         let now = Utc::now();
         assert!(
-            ExpectationError::from_resolved(
+            PredictionError::from_resolved(
                 &resolved(ExpectationStatus::Cancelled, 0.9, None),
                 now,
                 ExpectationTuning::default()
@@ -700,7 +710,7 @@ mod tests {
         let scope = ExecutiveScope::Conversation {
             conversation_id: crate::ConversationId::new(),
         };
-        let mut error = ExpectationError::from_resolved(
+        let mut error = PredictionError::from_resolved(
             &resolved(ExpectationStatus::Expired, 0.8, Some(now)),
             now,
             tuning,
@@ -724,7 +734,7 @@ mod tests {
         let now = Utc::now();
         let tuning = ExpectationTuning::default();
         let mut ledger = ExpectationLedger::new(tuning);
-        let error = ExpectationError::from_resolved(
+        let error = PredictionError::from_resolved(
             &resolved(ExpectationStatus::Violated, 0.7, None),
             now,
             tuning,
@@ -753,7 +763,7 @@ mod tests {
         let mut ledger = ExpectationLedger::new(tuning);
         for _ in 0..10 {
             for index in 0..6 {
-                let mut error = ExpectationError::from_resolved(
+                let mut error = PredictionError::from_resolved(
                     &resolved(ExpectationStatus::Expired, 0.5, Some(now)),
                     now,
                     tuning,
@@ -771,7 +781,7 @@ mod tests {
 
     /// **"工具没有按预期收场"必须能被机器认出来、并且只认工具那一类。**
     ///
-    /// 这是世界模型那条通道的 Core 侧端点：runtime 已经在 `expectation_errors`
+    /// 这是世界模型那条通道的 Core 侧端点：runtime 已经在 `prediction_errors`
     /// 里给出了误差，宿主只要挑出工具类的喂给世界模型。没有这个字段，宿主只能
     /// 去匹配中文字符串。
     #[test]
@@ -789,7 +799,7 @@ mod tests {
                 Some(now - chrono::Duration::minutes(1)),
             );
             expectation.status = status;
-            ExpectationError::from_resolved(
+            PredictionError::from_resolved(
                 &ResolvedExpectation {
                     expectation,
                     status,
@@ -817,7 +827,7 @@ mod tests {
             Some(now - chrono::Duration::minutes(1)),
         );
         host_expectation.status = ExpectationStatus::Expired;
-        let host_miss = ExpectationError::from_resolved(
+        let host_miss = PredictionError::from_resolved(
             &ResolvedExpectation {
                 expectation: host_expectation,
                 status: ExpectationStatus::Expired,
@@ -843,7 +853,7 @@ mod tests {
     #[test]
     fn the_routable_subject_is_not_the_human_label() {
         let now = Utc::now();
-        let error = ExpectationError::from_resolved(
+        let error = PredictionError::from_resolved(
             &resolved(ExpectationStatus::Expired, 0.8, Some(now)),
             now,
             ExpectationTuning::default(),

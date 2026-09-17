@@ -638,7 +638,7 @@ pub enum ExpressionReasonTag {
     /// 公开场合。
     PublicAudience,
     /// 刚被现实打过（预测误差还没消退）。
-    ExpectationError,
+    PredictionError,
     /// 一件未结之事被激活。
     OpenLoopActivated,
     /// 一件未结之事已经到点。
@@ -1678,7 +1678,7 @@ fn drive_of(
         push_reason(reasons, ExpressionReasonTag::OpenLoopDue);
     }
     if input.prediction_pressure > 0.0 {
-        push_reason(reasons, ExpressionReasonTag::ExpectationError);
+        push_reason(reasons, ExpressionReasonTag::PredictionError);
     }
     if input.pending_expectations > 0 {
         push_reason(reasons, ExpressionReasonTag::ExpectationPending);
@@ -1944,7 +1944,7 @@ fn brief_of(
         }
     }
     if input.prediction_pressure > 0.0 {
-        push_reason(reasons, ExpressionReasonTag::ExpectationError);
+        push_reason(reasons, ExpressionReasonTag::PredictionError);
     }
 
     ExpressionBrief {

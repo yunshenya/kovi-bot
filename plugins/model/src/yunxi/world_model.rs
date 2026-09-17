@@ -1060,7 +1060,7 @@ fn promote_tool_failure_causal(world: &mut WorldModel, tool_name: &str, occurren
 
 /// Compare an actual tool-call outcome with the stored recovery prediction
 /// (v4 §51–§52, §232: Predict → Act → Observe → Compare). Records a
-/// `PredictionError` used purely as a calibration signal.
+/// `WorldModelPredictionError` used purely as a calibration signal.
 pub(crate) fn record_tool_retry_outcome(tool_name: &str, succeeded: bool) {
     with_world(|world, _max_scenes| {
         let observed = if succeeded {
@@ -1093,7 +1093,7 @@ pub(crate) fn record_tool_retry_outcome(tool_name: &str, succeeded: bool) {
                 .map_or(yunxi_core::OutcomeKind::Unknown, |outcome| {
                     outcome.description()
                 });
-            let error = yunxi_core::PredictionError::new(
+            let error = yunxi_core::WorldModelPredictionError::new(
                 prediction.id(),
                 expected,
                 observed,

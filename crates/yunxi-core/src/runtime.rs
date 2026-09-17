@@ -635,7 +635,7 @@ pub struct CognitiveRuntime {
     ///
     /// 不在观测那一刻直接写库：`process_event` 是同步的，而情绪是一次状态演化，
     /// 它只该在她真正要面对这个人之前发生。
-    pending_prediction_affect: HashMap<PersonId, Vec<crate::ExpectationError>>,
+    pending_prediction_affect: HashMap<PersonId, Vec<crate::PredictionError>>,
     /// 每条预期是关于谁的。用来在它落空时找对情绪的落点。
     ///
     /// 不放进 `Expectation` 本身：那会改持久化契约，而"这条预期属于谁"是
@@ -1130,7 +1130,7 @@ impl CognitiveRuntime {
         now: DateTime<Utc>,
         tuning: crate::ExpectationTuning,
     ) {
-        let Some(error) = crate::ExpectationError::from_resolved(resolved, now, tuning) else {
+        let Some(error) = crate::PredictionError::from_resolved(resolved, now, tuning) else {
             return;
         };
         let subject = self
@@ -1176,7 +1176,7 @@ impl CognitiveRuntime {
             return;
         };
         let magnitude =
-            crate::ExpectationError::from_resolved(resolved, now, self.expectation_tuning())
+            crate::PredictionError::from_resolved(resolved, now, self.expectation_tuning())
                 .map_or(0.0, |error| error.magnitude);
         // 折不出读数就**什么都不记**：撤回（她自己撤的、或这一轮被顶掉）不是
         // "工具不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
@@ -3170,7 +3170,7 @@ impl CognitiveRuntime {
         );
         // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
         // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
-        let expectation_errors = self.predictions.salient_for(
+        let prediction_errors = self.predictions.salient_for(
             &executive_scope_for_event(&event),
             now,
             MAX_PREDICTION_ERRORS_IN_CONTEXT,
@@ -3183,7 +3183,7 @@ impl CognitiveRuntime {
             .with_goals(goals)
             .with_participants(participants)
             .with_activated_open_loops(activations)
-            .with_expectation_errors(expectation_errors);
+            .with_prediction_errors(prediction_errors);
 
         if let Some(person_id) = person_id {
             // 读失败与"还没有这一行"必须分开：`Ok(None)` 是新人的正常状态，
@@ -13109,7 +13109,7 @@ mod tests {
         let seen = seen.lock().expect("lock");
         let input = seen.last().expect("模型必须看到一次输入");
         assert!(
-            !input.expectation_errors.is_empty(),
+            !input.prediction_errors.is_empty(),
             "模型必须看得到「她原本以为会怎样」，否则它解释不了她为什么情绪不对"
         );
     }

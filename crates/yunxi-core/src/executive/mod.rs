@@ -398,7 +398,7 @@ impl ExecutiveController {
     ///
     /// **必须返回 [`ResolvedExpectation`] 而不是 id。** 到期的意义是把"我以为会
     /// 发生、结果没发生"变成一条可以进情绪与账本的误差（见
-    /// [`crate::ExpectationError::from_resolved`]），而那条误差要的是预期本身的
+    /// [`crate::PredictionError::from_resolved`]），而那条误差要的是预期本身的
     /// 形状与作用域；只回一串 id 的话，调用方拿不到足够的信息，过期就只是"删掉
     /// 一行"，闭环断在这里。
     pub fn expire_expectations(&self) -> Vec<ResolvedExpectation> {
@@ -857,7 +857,7 @@ mod tests {
     /// `expire_expectations` 必须交出**完整的结算结果**，不能只给一串 id。
     ///
     /// 到期的意义是把"我以为会发生、结果没发生"变成一条可以进情绪与账本的误差
-    /// （[`crate::ExpectationError::from_resolved`]），而那条误差要的是预期本身的
+    /// （[`crate::PredictionError::from_resolved`]），而那条误差要的是预期本身的
     /// 形状（结局标签、关于谁）与作用域。只回 id 的话调用方拿不到足够信息，
     /// 过期就只剩"删掉一行"——闭环正好断在这里。这条用例把"结果够用"钉住：
     /// 拿返回的第一条直接折，必须折得出来。
@@ -890,7 +890,7 @@ mod tests {
         );
 
         // 直接折成预测误差——这正是"只回 id"做不到的那一步。
-        let error = crate::ExpectationError::from_resolved(
+        let error = crate::PredictionError::from_resolved(
             resolved,
             Utc::now(),
             crate::ExpectationTuning::default(),

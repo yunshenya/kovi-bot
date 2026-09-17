@@ -112,7 +112,7 @@ impl ExpectedEventPattern {
 
 /// 一条预期"是关于什么的"的**可判定形态**。
 ///
-/// [`crate::ExpectationError`] 上那个 `outcome_label` 是给人看的一句话；
+/// [`crate::PredictionError`] 上那个 `outcome_label` 是给人看的一句话；
 /// 宿主需要的是能拿去**路由**的东西。最要紧的一条路由是："这个工具没有按预期
 /// 收场"——世界模型的校准记录正等着它（见 [`crate::ToolExpectationEvidence`]）。
 /// 没有这个字段，宿主只能去匹配中文字符串，那是第二个真相。
