@@ -2768,6 +2768,58 @@ fn affect_tone_messages(input: &PlannerInput) -> Vec<BotMemory> {
     }]
 }
 
+/// 这一轮随正文一起塞在她前面的"她自己的状态"块：Mind 快照、语气档、关系数值、世界底噪。
+///
+/// 单独抽成函数是为了能让"关系数值真的进了上下文"这条被单测钉住——它是组装顺序里的一行，
+/// 最容易被后来的人顺手挤掉，而挤掉的症状是"她又开始凭感觉答好感度"，不会报错。
+fn reply_context_messages(
+    input: &PlannerInput,
+    mind_projection: &yunxi_core::MindDecisionProjection,
+) -> Vec<BotMemory> {
+    let mut context = mind_context_messages(input, mind_projection);
+    context.extend(affect_tone_messages(input));
+    context.extend(relation_values_messages(input));
+    context.extend(world_context_messages(
+        input.event.scope().conversation_id(),
+    ));
+    context
+}
+
+/// 把**当前**五维关系数值作为数据交给她，每轮随上下文一起下发。
+///
+/// 为什么不只靠那句定性语气（`affect_tone_guidance`）：关系是动态的——熟悉度随互动持续
+/// 累积（线上 2026-09-17 实测：同一个人 9 小时内 0.07 → 0.166），好感/信任会掉到负值，
+/// 张力会涨；而定性那档只在跨阈值时换词，中间地带**一句都不说**（张力<0.35、好感在
+/// ±0.25 之间、熟悉≥0.25 且自在<0.5 时，那段上下文里关于这个人一个字都没有）。
+///
+/// 更重要的一条：**她日常回复时根本不会去查**。数值只在 `relation_lookup` 里，而线上实测
+/// 一天 20 次下发她只调了 4 次——那 4 次全是用户明确问好感度；16 次普通闲聊一次都没调。
+/// 所以"需要时查得到"实际等于"平时没有"，被问到时还可能凭感觉答"看不到一个准数"
+/// （08:36 那次）。这里把数值直接放进上下文，等于她**每轮都拿着准数**回话。
+///
+/// 口径与数值同批下发，不能只给数不给口径：这是给她判断用的**内心刻度**，不是给别人看的
+/// 分数——**没人问就不必报具体数字**，问到了照实说。
+///
+/// 分档词不在这里重复一份：分档只在 `relation_lookup` 的渲染里（两处阈值会漂开），语气那档
+/// 由 `affect_tone_guidance` 负责。
+fn relation_values_messages(input: &PlannerInput) -> Vec<BotMemory> {
+    let Some(relation) = input.relation.as_ref() else {
+        return Vec::new();
+    };
+    vec![BotMemory {
+        role: Roles::System,
+        content: format!(
+            "你和这个人的关系（每轮更新，给你自己判断语气用；没人问就不必报具体数字，被问到了照实说）：\
+好感 {:.2}、信任 {:.2}、熟悉 {:.2}、自在 {:.2}、张力 {:.2}（都在 -1..1，好感/信任/熟悉/自在越大越亲近，张力越大越僵）。",
+            relation.affinity,
+            relation.trust,
+            relation.familiarity,
+            relation.comfort,
+            relation.tension,
+        ),
+    }]
+}
+
 /// Bounded World Model v4 reply-context messages (v4 §116, §64).
 ///
 /// Gated by `[world_model].reply_context`: disabled → nothing (default),
@@ -6431,11 +6483,7 @@ impl ModelBackend for KoviModelBackend {
             );
             let ambient_group_turn = message.is_some_and(is_ambient_group_message);
             let mut messages = recent_conversation_messages(input);
-            let mut reply_context = mind_context_messages(input, &mind_projection);
-            reply_context.extend(affect_tone_messages(input));
-            reply_context.extend(world_context_messages(
-                input.event.scope().conversation_id(),
-            ));
+            let reply_context = reply_context_messages(input, &mind_projection);
             messages.splice(0..0, reply_context);
             messages.push(BotMemory {
                 role: Roles::User,
@@ -8571,10 +8619,11 @@ mod tests {
         prepared_outgoing_semantic_context, purge_group_routes_from_cache,
         recent_conversation_messages, recent_direct_conversation_messages,
         recent_group_conversation_messages, refine_core_incoming, register_core_tool_intents,
-        relation_tool_offer, repair_context_messages, reply_asks_something,
-        reply_expected_for_incoming, reply_looks_complete, reply_recovery_required,
-        reply_text_has_semantic_content, reply_text_is_too_thin, requested_message_count,
-        route_from_lookup, route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
+        relation_tool_offer, relation_values_messages, repair_context_messages,
+        reply_asks_something, reply_context_messages, reply_expected_for_incoming,
+        reply_looks_complete, reply_recovery_required, reply_text_has_semantic_content,
+        reply_text_is_too_thin, requested_message_count, route_from_lookup,
+        route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
         sanitize_core_plan_bubbles, sanitize_intrinsic_output, sanitize_plain_text_batch_message,
         select_host_model_route_from_capability, shadow_projection_for_completed_plan,
         should_archive_raw_reply, silence_gate_plan, silence_verdict, silent_wait_plan,
@@ -8916,6 +8965,56 @@ mod tests {
         let shadow_projection =
             yunxi_core::MindDecisionProjection::for_input(&shadow, baseline_disposition(&shadow));
         assert!(mind_context_messages(&shadow, &shadow_projection).is_empty());
+    }
+
+    /// 当前关系数值必须每轮进上下文，并且**带着"没人问就不必报"的口径**一起进。
+    ///
+    /// 线上的理由：一天 20 次下发她只调了 4 次关系工具（全是用户明确问），16 次普通闲聊
+    /// 一次都没调；而关系是动态的（熟悉度 9 小时 0.07 → 0.166），定性那档在中间地带
+    /// 一句都不说。所以她手里必须有准数——但数值是内心刻度，不是给别人看的分数。
+    #[test]
+    fn relation_values_ride_along_every_turn_without_a_lookup() {
+        let person = PersonId::new();
+        // 没有关系读数（无 person 作用域 / 读失败）：一句都不加，不能凭空编。
+        assert!(relation_values_messages(&message_input(person, true)).is_empty());
+
+        let input = message_input(person, true).with_relation(Some(RelationState {
+            person_id: person,
+            familiarity: 0.166,
+            affinity: 0.0,
+            trust: 0.0,
+            comfort: 0.02,
+            tension: 0.0,
+        }));
+        let content = relation_values_messages(&input)
+            .first()
+            .map(|message| message.content.clone())
+            .expect("有关系读数就该有这一段");
+        // 五个维度都要在，而且要是**数值**，不是只有分档词。
+        for needle in [
+            "好感 0.00",
+            "信任 0.00",
+            "熟悉 0.17",
+            "自在 0.02",
+            "张力 0.00",
+        ] {
+            assert!(content.contains(needle), "缺少「{needle}」：{content}");
+        }
+        // 口径与数值同批：内心刻度，没人问就不报；被问到要照实说。
+        assert!(content.contains("没人问就不必报具体数字"), "{content}");
+        assert!(content.contains("被问到了照实说"), "{content}");
+
+        // 组装这一行本身也要钉住：删掉 `reply_context_messages` 里的
+        // `relation_values_messages` 就没人答得出好感度了，而编译与日志都不会报。
+        let projection =
+            yunxi_core::MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        let context = reply_context_messages(&input, &projection);
+        assert!(
+            context
+                .iter()
+                .any(|message| message.content.contains("熟悉 0.17")),
+            "关系数值没有进这一轮的上下文"
+        );
     }
 
     #[test]
@@ -11043,6 +11142,59 @@ mod tests {
             !autonomous_call_only(&message),
             "这不是自主回合，不该走这条收窄"
         );
+    }
+
+    /// "以后叫我 X"这一轮要能打开工具意图、并通过工具协议的授权判据。
+    ///
+    /// 钉的是两个判据函数接在一起的结果（正文判据 → `tool_protocol_authorized_for_turn`）。
+    /// **它抓不住"调用点不再用它们"**：把回复回合里那个赋值写成常数，这条照样绿
+    /// （2026-09-17 实测）。接线由下面那条读源码的守卫负责。
+    #[test]
+    fn a_standing_requirement_message_turn_authorizes_the_tool_protocol() {
+        let message_turn = |content: &str| {
+            PlannerInput::new(
+                WorldEvent::message_received(
+                    EventPriority::High,
+                    MessageReceivedEvent {
+                        message_id: MessageId::new(),
+                        conversation_id: ConversationId::new(),
+                        sender: PersonId::new(),
+                        content: MessageContent::text(content),
+                        reply_to: None,
+                        timestamp: Utc::now(),
+                        conversation_kind: ConversationKind::Direct,
+                        addressed_to_agent: true,
+                        replies_to_agent: false,
+                        continuation_to_agent: false,
+                        stop_requested: false,
+                        explicit_request: false,
+                        visible_reply_allowed: true,
+                    },
+                ),
+                PlannerStateSnapshot::empty(),
+            )
+            .with_capabilities(vec![
+                ActionDescriptor::new(ActionCapability::Act),
+                ActionDescriptor::new(ActionCapability::Speak),
+            ])
+        };
+
+        let standing = message_turn("以后叫我小明吧");
+        let tool_intent = likely_requires_controlled_tool(&standing, true);
+        assert!(tool_intent, "长期要求要能打开工具意图");
+        assert!(
+            tool_protocol_authorized_for_turn(
+                true,
+                standing.supports(ActionCapability::Act),
+                tool_intent,
+                false,
+            ),
+            "长期要求这一轮必须拿到工具协议，否则 memory_remember 根本不在清单里"
+        );
+
+        // 反面：陈述句不该把这一轮推进工具轮（那是一次白花的强模型调用）。
+        let plain = message_turn("我叫小明");
+        assert!(!likely_requires_controlled_tool(&plain, true));
     }
 
     /// 声明函数只声明，不做事：它的 schema 里没有动作字段，名字也不在注册表里。
