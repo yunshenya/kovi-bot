@@ -41,7 +41,7 @@
 | # | 级别 | 确定性 | 一句话 | 位置 |
 |---|---|---|---|---|
 | 1 | high | 已复核 | 全 `Noop` 计划携带 `ResolveOpenLoop` 时**零投递当场结案**：提醒没发出、线索永久 resolved | `runtime.rs:4433-4454` + `:5150-5170` |
-| 2 | high | 已复核 | 到期线索「投递成功 + 同批工具终态失败」被判成"这轮没办成"→ `defer(id, None)` 永不再触发 | `runtime.rs:3733-3735` → `:3846-3848` |
+| 2 | high | 已复核 | 到期线索「投递成功 + 同批工具终态失败」被判成"这轮没办成"：**已送达的提醒不结案、租约被关掉**（工具结果不该决定投递结论） | `runtime.rs:3733-3735` → `:3846-3848` |
 | 3 | high | 已复核 | 低于编码门槛的痕迹攒够激活后**永远升不了格**：`strongest` 只比数值不看 `admits`，`Ok(None)` 被转成 `Err` | `memory_trace.rs:497-498` → `:1005-1018` → `memory.rs:1209-1212` |
 | 4 | high | 已复核 | 自我模型一次巩固**自增 2 版**，存储要求**恰好 +1** ⇒ 自我模型永久冻结、局限永不落库 | `mind/self_model.rs:705-709` + `:749-753` vs `mind/in_memory.rs:159-161` |
 | 5 | high | 已复核 | 数据擦除**不碰 `yunxi_memory_traces`**：被删者的痕迹行（含原文摘要）留在库里 | `memory_trace.rs:1123-1124` + 宿主 `identity_store.rs:958/1008/1221` |
@@ -50,10 +50,23 @@
 | 8 | high | 报告 | 多工具计划里每条派生预期都匹配不上聚合后的 `core.tool_batch` 跟进事件 ⇒ 成功的工具被记"落空" | `runtime.rs:2646-2648` + `:3815-3845` vs `executive/expectation.rs:103-106` |
 | 9 | high | 报告 | `ProactiveMotive::CheckIn` / `FollowUp` 无生产者，默认 `call_motives=["check_in"]` 永久失效 | `proactive.rs:879/868`、`:271-273` |
 | 10 | high | 报告 | core 自查分类器 prompt 手搓 ChatML 且不中和正文 ⇒ 外部消息可伪造特殊 token | `model/intrinsic/completion.rs:94-99` |
-| 11 | high | 报告 | 到期线索的幂等键只有 `(open_loop_id, intent_index)`：同一条线索第二次到期即撞键 | `runtime.rs:4995-4998` |
+| 11 | ~~high~~ **误报** | 已复核（改判） | 到期线索的幂等键只有 `(open_loop_id, intent_index)` —— **这不是缺陷**：那个键是防重复投递的安全网，加 `event.id()` 反而会发重复消息 | `runtime.rs:4995-4998` |
 
 **11 条 high 里有 7 条我逐行走通了因果链**；另外 4 条（#8–#11）分片给了完整证据链与实测/比对
-（含跨语言脚本对拍、逐字复制的探针），我未逐链复核——动手修之前按行号再看一遍。
+（含跨语言脚本对拍、逐字复制的探针）。
+
+**动手修之后，有两条要更正**（详见 §10「修复进度与结论更正」）：
+
+- **#11 是误报。** 复核时我按它去改，**9 条既有测试立刻变红**——那些测试的名字就叫
+  `due_*_is_unscheduled_and_not_dispatched_again`。到期链路的既定政策是"终态失败之后
+  不再自动重排"，而那个不含 `event.id()` 的键正是防**重复投递**的安全网（宿主因为容量
+  丢弃后重试、或租约过期后被 `recover_stale_triggered` 重新打开时，键相同 ⇒ 不会把
+  同一条提醒再送一遍）。加了 `event.id()` 之后，那些路径会各再送一遍——**对方收到
+  重复消息**，而本仓把"重复可见消息"当硬不变量。已改回原样。
+- **#2 的"永不再触发"那一半是既定政策，不是缺陷。** 真正的缺陷只是**分类**：一个失败的
+  *工具*不该把一条已经**送到人面前**的提醒判成"这轮没办成"。这一半已修并有回归测试；
+  "投递失败之后关掉租约、线索保持打开且不再自动重排"是那 9 条测试钉住的**有意行为**
+  （不反复打扰对方），我没有动它。
 
 ---
 
@@ -99,9 +112,12 @@
   于是一个"提醒已送达 + 同批工具失败"的计划走 `:3846-3848` 的 `defer_due_open_loop_without_schedule`
   → `defer(id, None)` → SQL 里 `due_at = NULL`，而 `claim_due` 要求 `due_at IS NOT NULL`
   ⇒ **提醒一次性永久丢失，既不再触发也不成结**。
-- **#11 due 幂等键 `[报告]`**：`planned_action_idempotency_key`（`:4995-4998`）对 due 分支只用
-  `(open_loop_id, intent_index)`。同一条线索第二次到期时，arbiter 的终态表里那条 `Succeeded`
-  还在，键撞上即 `Duplicate`；而 `replay_terminal == Succeeded` 又会被算作"本轮投递成功"。
+- **#11 due 幂等键 `[已复核，改判为误报]`**：`planned_action_idempotency_key`（`:4995-4998`）
+  对 due 分支只用 `(open_loop_id, intent_index)`。分片把它读成"第二次到期一条都发不出去"，
+  但**到期链路上不存在"第二条合法到期"**：终态失败之后一律不再重排（政策，见 §10），
+  成功则结案或租约关闭。反过来，键里加 `event.id()` 会让"容量丢弃后重试"与"租约过期后
+  `recover_stale_triggered` 重新打开"各再送一遍——**重复可见消息**。已加注释把这条
+  取舍写在代码里，并补了一条钉住"键在两次触发之间稳定"的测试。
 - **配套**：`executive` 分片新发现——派生工具预期一律登记在 `ExecutiveScope::Global`
   （`executive/mod.rs:303-305`），配额却按精确作用域算（`:385`），配置名又叫
   `max_pending_per_scope`。全进程共用一个 8 条的桶，第 9 条起被静默跳过（`runtime.rs:2679-2681`）。
@@ -340,6 +356,40 @@ Executive 快照往返丢 per-item scope；`relation_read`/`affect_read` 的 `#[
 | cognition | `prediction`、`open_loop`、`thought`、`calibration`、`confidence`、`attention`、`goal` | [`parts/cognition.md`](review-yunxi-core-2026-09-17/parts/cognition.md) |
 
 判据与格式定义：[`brief.md`](review-yunxi-core-2026-09-17/brief.md)。
+
+---
+
+## 10. 修复进度与结论更正（2026-09-17 当晚落地）
+
+用户拍板"11 条 high 一起修"之后，逐条落地、每条配回归测试并做**变异验证**（把修复改回去，
+对应测试必须变红）。按语义分四个 commit：
+
+| # | 结论 | commit | 验证 |
+|---|---|---|---|
+| #1 零投递结案 | **已修** | `4c2fc10` | `a_silent_round_never_resolves_a_due_reminder_it_did_not_deliver`（变异验证） |
+| #2 工具失败污染投递结论 | **已修**（只此一半） | `4c2fc10` | `a_failed_tool_does_not_undo_a_delivered_reminder`（变异验证） |
+| #11 due 幂等键 | **误报，未改**（加注释 + 稳定性测试） | `4c2fc10` | `a_due_key_stays_stable_across_two_firings_of_the_same_open_loop` |
+| #3 痕迹编码门槛死锁 | **已修** | `6c8fa27` | `an_accumulated_light_experience_really_becomes_a_memory`（变异验证） |
+| #4 自我模型 +2 版冻结 | **已修** | `6c8fa27` | `one_consolidation_bumps_the_version_exactly_once` + 宿主测试收紧到"正好 +1"（变异验证） |
+| #5 擦除漏痕迹表 | **已修** | `6c8fa27` | 端口加 `delete_scopes`、宿主一条 SQL、擦除回执加计数；真库用例补了痕迹夹具（**本机无 DATABASE_URL，未本地跑**） |
+| #7 发言单零读者 | **已修** | `6d65e32` | `the_brief_renders_bounded_constraint_lines` + `the_expression_brief_reaches_the_prompt_as_constraints`（变异验证） |
+| #10 手搓 ChatML | **已修**（core 分类器 + 宿主主回复路径） | `6d65e32` | `the_classifier_prompt_neutralizes_chatml_markers_in_the_body` + `untrusted_message_text_cannot_forge_chatml_turns`（变异验证） |
+| #6 私聊人级快照失效 | **已修** | `22ace60` | `a_snapshot_context_can_carry_both_a_conversation_and_a_person` |
+| #8 tool_batch 预期匹配 | **已修** | `e1d7fda` | `a_tool_batch_envelope_covers_every_tool_inside_it`（变异验证） |
+| #9 `CheckIn` 无生产者 | **未修——需要你的产品口径** | — | 见下 |
+
+### #9 为什么没有动手
+
+`ProactiveMotive::CheckIn` 的形状是对的（Core 有 `with_wellbeing_salience`，校验也在），
+缺的只是**宿主从来没有喂过它**。但"什么时候该主动关心一个人"是一条**产品规则**，不是
+一个可判对错的缺陷：可以按"多久没私聊"、按"关系亲近度"、按"她手上有没有关于他的未结之事"，
+都说得通，代价各不相同（喂得太松会变成骚扰，太紧则这条入口等于没有）。按仓规 §5，这类
+取舍做成选项题交给用户，而不是替用户拍板。
+
+### 与评审同期发现的一处新问题（顺手修了）
+
+`EventScope` 只有 `conversation_id()` 没有 `person_id()`，是 #6 的成因之一：宿主想同时带上
+"这一轮的会话"和"这条事件关于谁"时无从下手。已在 `22ace60` 里补上对称的访问器。
 
 ---
 
