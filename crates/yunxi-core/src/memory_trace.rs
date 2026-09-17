@@ -335,6 +335,26 @@ impl MemoryTrace {
     }
 
     /// 记下"它已经升格成哪条记忆了"，并把短期累计清零。
+    /// **按时间把激活度沉下去，写回存下来的那一份。**
+    ///
+    /// 激活度本来是按时间读的（[`Self::activation_at`]），但**读出来的衰减不会
+    /// 自己回到库里**：不落盘的话，一条痕迹放上半年，下次读到的还是当初那个数，
+    /// "她早就该忘了这件事"这件事就没有发生过。维护那一拍做的正是这一次回写。
+    ///
+    /// 仍在 `min_activation` 之上就原样返回（不制造无意义的写），已经沉到底也一样
+    /// ——调用方按"变了没有"决定要不要真的写。
+    #[must_use]
+    pub fn settled_at(&self, now: DateTime<Utc>, tuning: TraceTuning) -> Self {
+        let decayed = self.activation_at(now, tuning);
+        if (decayed - self.stored_activation()).abs() < f32::EPSILON {
+            return self.clone();
+        }
+        let mut settled = self.clone();
+        settled.activation = decayed;
+        settled.version = settled.version.saturating_add(1);
+        settled
+    }
+
     #[must_use]
     pub fn marked_promoted(&self, memory_id: MemoryId) -> Self {
         Self {

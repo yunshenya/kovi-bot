@@ -1558,7 +1558,15 @@ impl CognitiveRuntime {
             }
         }
 
-        // ② 过期：离线想出来的念头到点就该沉下去。
+        // ② **记忆痕迹的衰减落盘。** 激活度按时间读得出来，但读出来的衰减不会
+        //    自己回到库里——不落盘的话，半年前那件事今天读到的还是当初那个数，
+        //    "她早该淡了"就没有发生过。这一拍把它写回，读多少条由预算管着。
+        let settled = self.settle_memory_traces(now).await;
+        if settled > 0 {
+            report.note(format!("memory decay: {settled} traces settled"));
+        }
+
+        // ③ 过期：离线想出来的念头到点就该沉下去。
         let before = self.offline_thoughts.len();
         self.offline_thoughts.retain_alive(now);
         report.note(format!(
@@ -1567,11 +1575,53 @@ impl CognitiveRuntime {
             self.offline_thoughts.len()
         ));
 
-        // ③ 清理：有界缓存按容量修剪（这里只碰自己这一份账）。
+        // ④ 清理：有界缓存按容量修剪（这里只碰自己这一份账）。
         while self.tick_log.len() > MAX_TICK_LOG {
             self.tick_log.pop_front();
         }
         report.note("cleanup: bounded caches trimmed");
+    }
+
+    /// 把按时间沉下去的激活度写回痕迹（每拍最多 `budget.memories` 条）。
+    ///
+    /// 冲突（另一个 runtime 同时改了同一条）直接跳过：那次以对方为准，
+    /// 下一次维护还会再算一遍。
+    async fn settle_memory_traces(&mut self, now: DateTime<Utc>) -> usize {
+        let Some(services) = self.services.as_ref() else {
+            return 0;
+        };
+        let Some(scope) = self.tick_scope() else {
+            return 0;
+        };
+        let Ok(traces) = services
+            .memory_traces
+            .list(&[scope], now - chrono::Duration::days(3650), RECALL_LIMIT)
+            .await
+        else {
+            return 0;
+        };
+        let mut settled = 0;
+        for trace in traces {
+            let decayed = trace.settled_at(now, self.trace_tuning);
+            if decayed.version() == trace.version() {
+                continue;
+            }
+            if services.memory_traces.upsert(&decayed).await.is_ok() {
+                settled += 1;
+            }
+        }
+        settled
+    }
+
+    /// 这一拍按哪个作用域干活（最近见过的那一摊）。
+    fn tick_scope(&self) -> Option<crate::MemoryScope> {
+        self.tick_owners.iter().rev().find_map(|owner| match owner {
+            crate::OpenLoopOwner::Conversation(conversation_id) => {
+                Some(crate::MemoryScope::Conversation(*conversation_id))
+            }
+            crate::OpenLoopOwner::Person(person_id) => Some(crate::MemoryScope::Person(*person_id)),
+            crate::OpenLoopOwner::Global => None,
+        })
     }
 
     /// 离线想一会儿：读一批记忆 → 折出念头 → 在有闸门的前提下再往外想一层。
@@ -1584,19 +1634,7 @@ impl CognitiveRuntime {
         spend: &mut crate::TickSpend,
     ) -> Option<crate::ThoughtSet> {
         let services = self.services.as_ref()?;
-        let scope = self
-            .tick_owners
-            .iter()
-            .rev()
-            .find_map(|owner| match owner {
-                crate::OpenLoopOwner::Conversation(conversation_id) => {
-                    Some(crate::MemoryScope::Conversation(*conversation_id))
-                }
-                crate::OpenLoopOwner::Person(person_id) => {
-                    Some(crate::MemoryScope::Person(*person_id))
-                }
-                crate::OpenLoopOwner::Global => None,
-            })?;
+        let scope = self.tick_scope()?;
         let limit = budget.memories.min(RECALL_LIMIT as u32) as usize;
         if limit == 0 {
             return None;
