@@ -252,7 +252,7 @@ impl PeerContext {
             return Ok(Vec::new());
         };
         let limit = limit.clamp(1, MAX_ANCHOR_LIMIT);
-        let (scope_kind, scope_id) = scope_columns(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         let rows = sqlx_core::query::query(
             "SELECT id, kind, content, importance, tags, occurred_at
              FROM yunxi_memories
@@ -402,7 +402,7 @@ impl PeerContext {
     /// 在并发下会造出两条。确定性 id + `ON CONFLICT` 让数据库自己保证唯一。
     async fn upsert_singular(&self, scope: MemoryScope, tag: &str, content: &str) -> Result<()> {
         let id = deterministic_singular_id(scope, tag);
-        let (scope_kind, scope_id) = scope_columns(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         sqlx_core::query::query(
             "INSERT INTO yunxi_memories
                 (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
@@ -428,7 +428,7 @@ impl PeerContext {
     /// 走 SQL 而不是 `recall`：`recall` 要相关性排序，而这里要的是"这个作用域里
     /// 带这个标签的那一条 Profile"——词面无关，用召回语义去要它只是在碰运气。
     async fn profile_content(&self, scope: MemoryScope, tag: &str) -> Result<Option<String>> {
-        let (scope_kind, scope_id) = scope_columns(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         let row = sqlx_core::query::query(
             "SELECT content FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
@@ -481,7 +481,7 @@ impl PeerContext {
         let Some(scope) = self.scope_for(target).await? else {
             return Ok(Vec::new());
         };
-        let (scope_kind, scope_id) = scope_columns(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         let rows = sqlx_core::query::query(
             "SELECT content FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
@@ -503,7 +503,7 @@ impl PeerContext {
         let Some(scope) = self.scope_for(target).await? else {
             return Ok(Vec::new());
         };
-        let (scope_kind, scope_id) = scope_columns(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         let rows = sqlx_core::query::query(
             "SELECT tags FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
@@ -799,14 +799,6 @@ fn tag_list(value: serde_json::Value) -> Vec<String> {
 fn level_from_trust(trust: f32) -> u8 {
     let level = (trust.clamp(-1.0, 1.0) * 9.0 + 1.0).round();
     level.clamp(0.0, 10.0) as u8
-}
-
-fn scope_columns(scope: MemoryScope) -> (&'static str, Option<uuid::Uuid>) {
-    match scope {
-        MemoryScope::Person(id) => ("person", Some(id.into_uuid())),
-        MemoryScope::Conversation(id) => ("conversation", Some(id.into_uuid())),
-        MemoryScope::Global => ("global", None),
-    }
 }
 
 #[cfg(test)]

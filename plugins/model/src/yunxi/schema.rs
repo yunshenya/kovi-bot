@@ -34,3 +34,20 @@ pub(super) async fn lock_world_snapshot(
     .await?;
     Ok(())
 }
+
+/// `MemoryScope` 落库时的那一列取值与可空 id。
+///
+/// 两个写 Core 记忆表的模块（`peer_context` 的档案/锚点写入、`memory_store` 的通用写入）
+/// 以前各写一份逐字相同的 match：同一个拼写表在同一台宿主里存了两份。现在只有这一处，
+/// 取值本身来自 Core 的 [`yunxi_core::MemoryScopeKind`]（审计 A9 的同一原则：落盘拼写归 Core）。
+pub(super) fn scope_parts(scope: yunxi_core::MemoryScope) -> (&'static str, Option<uuid::Uuid>) {
+    let id = scope
+        .person_id()
+        .map(yunxi_core::PersonId::into_uuid)
+        .or_else(|| {
+            scope
+                .conversation_id()
+                .map(yunxi_core::ConversationId::into_uuid)
+        });
+    (scope.kind().as_str(), id)
+}

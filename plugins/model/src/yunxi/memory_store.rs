@@ -15,9 +15,9 @@ use sqlx_postgres::{PgPool, Postgres};
 use std::sync::Arc;
 use uuid::Uuid;
 use yunxi_core::{
-    ConversationId, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES,
-    Memory, MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind,
-    MemoryStore, MemoryStoreError, MemoryStoreFuture, PersonId, lexical_terms,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
+    MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
+    MemoryStoreFuture, lexical_terms,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -424,7 +424,7 @@ impl PostgresMemoryStore {
         id: MemoryId,
         draft: &MemoryDraft,
     ) -> Result<(), MemoryStoreError> {
-        let (scope_kind, scope_id) = scope_parts(draft.scope());
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(draft.scope());
         let tags = serde_json::to_value(draft.tags()).map_err(|error| {
             MemoryStoreError::InvalidRequest {
                 reason: error.to_string(),
@@ -481,7 +481,7 @@ impl PostgresMemoryStore {
         embedding: Option<&EmbeddingClient>,
         backfill_to: usize,
     ) -> Result<RecalledCandidates, MemoryStoreError> {
-        let (scope_kind, scope_id) = scope_parts(query_input.scope());
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query_input.scope());
         let minimum = i16::from(query_input.min_importance().unwrap_or(0));
         // 类别过滤在**每一条**取数分支上都要应用（词面两支、语义那支、以及下面的补满），
         // 否则档案查询会被普通记忆稀释——那不是"少了几条"，是把别的类别当成档案注进去。
@@ -662,7 +662,7 @@ impl PostgresMemoryStore {
         if memories.len() >= target {
             return Ok(());
         }
-        let (scope_kind, scope_id) = scope_parts(query_input.scope());
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query_input.scope());
         let have: std::collections::HashSet<Uuid> =
             memories.iter().map(|m| m.id().into_uuid()).collect();
         let rows = query(
@@ -721,7 +721,7 @@ impl PostgresMemoryStore {
         if search_text.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let (scope_kind, scope_id) = scope_parts(scope);
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
         // 候选集必须有界：余弦要先把向量读进进程（512 维 f32 约 2KB/条），
         // 而 `max_entries` 默认允许 5 万条。取最近的一批，量级与 legacy 那套一致。
         let candidates = i64::try_from(limit.saturating_mul(50).clamp(500, 2_000)).unwrap_or(2_000);
@@ -933,7 +933,7 @@ impl MemoryStore for PostgresMemoryStore {
 
     fn forget(&self, scope: MemoryScope, id: MemoryId) -> MemoryStoreFuture<'_, bool> {
         Box::pin(async move {
-            let (scope_kind, scope_id) = scope_parts(scope);
+            let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
             let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
             owner_lock::lock_memory_maintenance(&mut transaction)
                 .await
@@ -960,15 +960,6 @@ impl MemoryStore for PostgresMemoryStore {
             Ok(deleted)
         })
     }
-}
-
-/// 作用域拆成"落库那一列 + 可空的 id"。列取值走 Core 的拼写表，不在这里重写一遍。
-fn scope_parts(scope: MemoryScope) -> (&'static str, Option<Uuid>) {
-    let id = scope
-        .person_id()
-        .map(PersonId::into_uuid)
-        .or_else(|| scope.conversation_id().map(ConversationId::into_uuid));
-    (scope.kind().as_str(), id)
 }
 
 const fn memory_owner(scope: MemoryScope) -> DurableOwner {

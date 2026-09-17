@@ -14,8 +14,9 @@ use yunxi_core::{
     AffectState, ConversationId, ConversationKind, ConversationMember, ConversationMemberStore,
     ConversationMemberStoreError, ConversationMemberStoreFuture, ExternalConversation,
     ExternalIdentity, Goal, GoalKind, GoalOwner, GoalState, IdentityStore, IdentityStoreError,
-    IdentityStoreFuture, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryScope, MessageId,
-    OpenLoop, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, PersonId, PlatformId, RelationState,
+    IdentityStoreFuture, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryScope, MemoryScopeKind,
+    MessageId, OpenLoop, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, PersonId, PlatformId,
+    RelationState,
 };
 
 #[derive(Debug, Clone)]
@@ -2489,10 +2490,15 @@ fn row_to_portable_memory(row: &sqlx_postgres::PgRow) -> Result<Memory, Identity
     let scope_id = row
         .try_get::<Option<Uuid>, _>("scope_id")
         .map_err(IdentityStoreError::storage)?;
-    let scope = match (scope_kind.as_str(), scope_id) {
-        ("person", Some(id)) => MemoryScope::Person(PersonId::from_uuid(id)),
-        ("conversation", Some(id)) => MemoryScope::Conversation(ConversationId::from_uuid(id)),
-        ("global", None) => MemoryScope::Global,
+    // 拼写归 Core（`MemoryScopeKind`）：这里只负责"种类 + id 形状"是否自洽。
+    let scope_kind = MemoryScopeKind::from_str(&scope_kind)
+        .map_err(|error| portable_error(format!("stored memory scope is invalid: {error}")))?;
+    let scope = match (scope_kind, scope_id) {
+        (MemoryScopeKind::Person, Some(id)) => MemoryScope::Person(PersonId::from_uuid(id)),
+        (MemoryScopeKind::Conversation, Some(id)) => {
+            MemoryScope::Conversation(ConversationId::from_uuid(id))
+        }
+        (MemoryScopeKind::Global, None) => MemoryScope::Global,
         _ => return Err(portable_error("stored memory scope is invalid")),
     };
     let kind = MemoryKind::from_str(
