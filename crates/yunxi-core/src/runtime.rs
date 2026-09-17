@@ -70,6 +70,12 @@ const MAX_EXPECTATION_NOTE_SCOPES: usize = 1_024;
 /// 所以有界地取最旧的几条——`Wait` 只需要说出它在等哪一条。
 const MAX_PENDING_EXPECTATION_IDS: usize = 4;
 
+/// 一次记忆召回最多取几条。
+///
+/// 会话作用域与个人作用域各一次（见 `planner_input_with_context`），未结之事的
+/// 那次补召回也用同一个数。
+const RECALL_LIMIT: usize = 32;
+
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
 /// 一轮最多列出多少条痕迹来找同一条。
 const MAX_MEMORY_TRACE_LIST: usize = crate::MAX_MEMORY_TRACE_LIST;
@@ -3331,6 +3337,26 @@ impl CognitiveRuntime {
             now,
             self.expression.parameters().open_loop,
         );
+        // **未结之事也要把相关的记忆捞上来。** 这一步是"未完成的事影响 recall"
+        // 的落点：上面那次召回用的是**这一轮说了什么**，答不了"关于这件还没做完
+        // 的事，她记得什么"。所以只在这一轮确实激活了某件未结之事时，再用**那件
+        // 事**当查询词补一次召回——没有激活就不多花这一次读库。
+        //
+        // 合并进的是同一个 `memories`（按 id 去重），所以它不会挤掉按本轮话召回的
+        // 结果；上限仍由 `PlannerInput` 自己那道校验兜着。
+        if let Some(focus) = activations.first()
+            && !focus.summary().trim().is_empty()
+            && let Some(conversation_id) = conversation_id
+        {
+            let query = crate::MemoryQuery::new_truncating(
+                MemoryScope::Conversation(conversation_id),
+                focus.summary().to_owned(),
+                RECALL_LIMIT,
+            );
+            if let Ok(recalled) = services.memory.recall(&query).await {
+                extend_unique_memories(&mut memories, recalled);
+            }
+        }
         // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
         // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
         let prediction_errors = self.predictions.salient_for(
