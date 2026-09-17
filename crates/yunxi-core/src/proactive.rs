@@ -740,6 +740,96 @@ impl MotiveCriterion {
     }
 }
 
+/// "主动关心一下"（[`ProactiveMotive::CheckIn`]）的判据：**关系多近 × 多久没私下说话**。
+///
+/// # 为什么它单独一张表
+///
+/// [`ProactiveTuning::check_in`] 管的是"多少 salience 才算够"（门槛与折算），
+/// 这里管的是"salience 从哪来"。两者分开是因为它们回答两个问题：前者是判定口径，
+/// 后者是**读数的来源规则**。
+///
+/// # 为什么规则在 Core、读数在宿主
+///
+/// "熟人久了没说话就问候一声"是产品口径，换一个宿主不该换一套算法；而"多久没说话"
+/// 和"关系多近"是宿主手里的两个读数（`last_private_interaction` 与关系档）。
+/// 所以 Core 给规则、宿主给读数——与 [`ProactiveTuning`] 同一条分工。
+///
+/// # 为什么是**相乘**
+///
+/// 两个维度各自为 0 时结果必须是 0：对刚认识的人（熟悉度低于门槛）突然问候是骚扰
+/// 不是关心；刚聊过（时间低于门槛）也没什么可关心的。相乘天然满足这条，相加不满足
+/// ——相加会让"非常亲近但刚聊过"也攒出分数来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckInTuning {
+    /// 熟悉度低于它的人**一律不主动关心**（`0..=100`）。
+    pub familiarity_floor: u8,
+    /// 多久没私下说话才算"有点久了"，单位小时。
+    pub idle_floor_hours: u16,
+    /// 从 `idle_floor_hours` 起再多久升到满格，单位小时。`0` 视为 1。
+    pub idle_span_hours: u16,
+}
+
+impl Default for CheckInTuning {
+    /// 口径：**熟人（熟悉度 ≥ 30）隔两天起算，最多再攒一周到满格。**
+    ///
+    /// 配合默认的 `check_in = MotiveCriterion::new(60, 3)`（门槛 60）：一个熟悉度
+    /// 满格的人要约 6 天没私下说话才会真的触发一次问候；熟悉度 65 的人要约 9 天。
+    /// 两个数字都是"别把人烦到"的方向偏保守——这条入口的代价是不请自来。
+    fn default() -> Self {
+        Self {
+            familiarity_floor: 30,
+            idle_floor_hours: 48,
+            idle_span_hours: 168,
+        }
+    }
+}
+
+impl CheckInTuning {
+    /// 判据表自检：越界的门槛会让这一支**恒不触发或恒触发**，而运行时看不出来。
+    pub fn validate(self) -> Result<(), ProactiveValidationError> {
+        if self.familiarity_floor > 100 {
+            return Err(ProactiveValidationError::ScoreOutOfRange {
+                field: "familiarity_floor",
+                value: self.familiarity_floor,
+            });
+        }
+        if self.idle_floor_hours > 0
+            && self
+                .idle_floor_hours
+                .checked_add(self.idle_span_hours.max(1))
+                .is_none()
+        {
+            return Err(ProactiveValidationError::TuningTooLarge {
+                field: "idle_span_hours",
+                value: self.idle_span_hours,
+            });
+        }
+        Ok(())
+    }
+
+    /// 折出"该关心一下了"的 salience（`0..=100`）。纯函数、无 I/O。
+    ///
+    /// 任一维不到门槛就是 `0`；过了门槛之后两维各自线性归一，再相乘折回 `0..=100`。
+    #[must_use]
+    pub fn salience(self, familiarity: u8, idle_hours: u16) -> u8 {
+        if familiarity < self.familiarity_floor
+            || familiarity > 100
+            || idle_hours < self.idle_floor_hours
+        {
+            return 0;
+        }
+        // 时间那一维：从门槛到"门槛 + span"升到满格。
+        let overdue = u32::from(idle_hours - self.idle_floor_hours);
+        let span = u32::from(self.idle_span_hours.max(1));
+        let time = (overdue * 100 / span).min(100);
+        // 亲近那一维：从门槛到 100 升到满格。
+        let climb = u32::from(familiarity - self.familiarity_floor);
+        let room = u32::from(100u8.saturating_sub(self.familiarity_floor)).max(1);
+        let closeness = (climb * 100 / room).min(100);
+        u8::try_from(time * closeness / 100).unwrap_or(100)
+    }
+}
+
 /// 主动打分的判据表。
 ///
 /// 抽成纯数据是为了让"阈值只有一个答案（配置）"和"打分可以脱离配置被单测"同时成立：
@@ -1025,6 +1115,67 @@ fn validate_score(field: &'static str, value: u8) -> Result<(), ProactiveValidat
 
 #[cfg(test)]
 mod tests {
+    /// **"关心一下"的读数只有两个维度都过门槛才攒得出来。**
+    ///
+    /// 它相乘而不是相加，正是为了这一条：相加会让"非常亲近但刚聊过"也攒出分数，
+    /// 而对刚认识的人突然问候是骚扰不是关心。
+    #[test]
+    fn check_in_salience_needs_both_closeness_and_time() {
+        let tuning = CheckInTuning::default();
+        assert_eq!(
+            tuning.salience(tuning.familiarity_floor - 1, u16::MAX),
+            0,
+            "不熟的人再久没聊也不主动关心"
+        );
+        assert_eq!(
+            tuning.salience(100, tuning.idle_floor_hours - 1),
+            0,
+            "刚聊过就没什么可关心的"
+        );
+        assert_eq!(
+            tuning.salience(100, tuning.idle_floor_hours),
+            0,
+            "恰好到门槛算是刚开始计时"
+        );
+
+        // 单调：同一份亲近度下，越久没聊越大（直到封顶）。
+        let mut previous = 0;
+        for hour in (tuning.idle_floor_hours..=(tuning.idle_floor_hours + 400)).step_by(24) {
+            let current = tuning.salience(100, hour);
+            assert!(current >= previous, "越久没聊不该反而更低：{hour}h");
+            previous = current;
+        }
+        assert_eq!(
+            tuning.salience(100, tuning.idle_floor_hours + tuning.idle_span_hours),
+            100,
+            "最亲近的人攒满一周就该满格"
+        );
+        // 同一份时间下，越亲近越大。
+        let hour = tuning.idle_floor_hours + tuning.idle_span_hours;
+        assert!(tuning.salience(100, hour) > tuning.salience(60, hour));
+
+        // 与判定口径接上：满格读数必须真的够得着 `check_in` 的门槛，
+        // 否则这套折算是自说自话。
+        let criterion = ProactiveTuning::default().check_in();
+        assert!(
+            tuning.salience(100, hour) >= criterion.salience(),
+            "最该问候的情形必须真的触发 CheckIn"
+        );
+    }
+
+    #[test]
+    fn check_in_tuning_rejects_an_impossible_floor() {
+        assert!(
+            CheckInTuning {
+                familiarity_floor: 101,
+                ..CheckInTuning::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(CheckInTuning::default().validate().is_ok());
+    }
+
     use super::*;
 
     /// 用例走**与生产同一个入口**：`decide_with_state`。

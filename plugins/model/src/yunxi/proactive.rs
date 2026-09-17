@@ -154,14 +154,21 @@ pub(crate) fn project_private_request(
         .map(|last| now.signed_duration_since(last).num_hours().max(0))
         .unwrap_or(0)
         .min(i64::from(u16::MAX)) as u16;
+    // **"关心一下"的读数以前从来没有人喂过。** Core 那一支的形状、门槛、校验都在，
+    // 但 `wellbeing_salience` 一直是 0，于是默认 `call_motives = ["check_in"]` 里的
+    // 那一项永远匹配不上——"她自己起意问候一声"这条入口整条是静默的。
+    // 规则（熟悉度 × 多久没私下说话）在 Core 的 `CheckInTuning` 里，这里只给读数。
+    let familiarity = peer.relationship_level.min(10) * 10;
+    let wellbeing_salience = yunxi_core::CheckInTuning::default().salience(familiarity, idle_hours);
     let candidate = ProactiveCandidate::new(
         person_id,
-        peer.relationship_level.min(10) * 10,
+        familiarity,
         blend_curiosity(situational_curiosity, personality.curiosity_level),
         signals.memory_salience,
         signals.recent_event_salience,
         idle_hours,
-    )?;
+    )?
+    .with_wellbeing_salience(wellbeing_salience)?;
     let social_energy = ((u16::from(personality.energy_level.min(10))
         + u16::from(personality.social_confidence.min(10)))
         * 5) as u8;

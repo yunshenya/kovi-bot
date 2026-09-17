@@ -266,7 +266,7 @@ pub use prediction::{
     ToolExpectationEvidence, tool_expectation_evidence,
 };
 pub use proactive::{
-    InitiativeContext, InitiativeRequest, MAX_PROACTIVE_CANDIDATES, MotiveCriterion,
+    CheckInTuning, InitiativeContext, InitiativeRequest, MAX_PROACTIVE_CANDIDATES, MotiveCriterion,
     ProactiveCandidate, ProactiveContext, ProactiveDecision, ProactiveMotive, ProactiveOpportunity,
     ProactiveSilenceReason, ProactiveSystem, ProactiveTuning, ProactiveValidationError,
     ProspectiveSignal, validate_speak_medium,
