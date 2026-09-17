@@ -101,7 +101,9 @@ impl ExpectedEventPattern {
                 _ => false,
             },
             Self::ToolCompleted { operation } => match event.kind() {
-                WorldEventKind::ToolCompleted(result) => &result.operation == operation,
+                WorldEventKind::ToolCompleted(result) => {
+                    tool_batch_covers(&result.operation, &result.output, operation)
+                }
                 _ => false,
             },
             Self::ToolFailed { operation } => match event.kind() {
@@ -119,6 +121,46 @@ impl ExpectedEventPattern {
             }
         }
     }
+}
+
+/// 一轮里两个以上工具结果被打包成一条跟进事件时，那条事件用的 `operation`。
+///
+/// 它是 **Core 自己的信封名**（见 `runtime::serialize_tool_batch`），不是任何一个
+/// 宿主工具的名字——所以不可能与真实工具名撞车。
+pub const TOOL_BATCH_OPERATION: &str = "core.tool_batch";
+
+/// 这次工具结果**有没有覆盖到**点名的那条工具。
+///
+/// 两种情况算覆盖：
+///
+/// 1. 结果本身就是那条工具；
+/// 2. 结果是一批工具的信封（[`TOOL_BATCH_OPERATION`]），而载荷里列出了那条工具。
+///
+/// 第 2 种必须在这里解：载荷结构是 Core 自己定的（`serialize_tool_batch` 产出
+/// `{"results":[{"operation":…,"status":…}]}`），所以这不是"猜格式"。
+///
+/// 少了它，多工具计划里每条派生预期都匹配不上那条聚合事件——**成功的工具会被记成
+/// 落空**：走 `Violated`/`Expired`，校准账本照记一次 `Missed`，情绪上再多吃一记
+/// 冤枉的预测误差。工具确实回话了，只是回在了信封里。
+#[must_use]
+fn tool_batch_covers(result_operation: &str, output: &str, expected: &str) -> bool {
+    if result_operation == expected {
+        return true;
+    }
+    if result_operation != TOOL_BATCH_OPERATION {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(output) else {
+        return false;
+    };
+    payload
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|results| {
+            results.iter().any(|entry| {
+                entry.get("operation").and_then(serde_json::Value::as_str) == Some(expected)
+            })
+        })
 }
 
 /// 一条预期"是关于什么的"的**可判定形态**。
@@ -319,6 +361,91 @@ impl Expectation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **一批工具的回话，要算在每一条被点名的工具头上。**
+    ///
+    /// 一轮里两个以上最终结果会被 runtime 打包成**一条**跟进事件，它的
+    /// `operation` 是 [`TOOL_BATCH_OPERATION`]，真正的工具名在载荷里。而每条工具
+    /// 的派生预期是按**真实工具名**登记的（见 `runtime::register_plan_expectations`）。
+    /// 只比字符串的话，多工具计划里每一条预期都匹配不上那条聚合事件——**成功的
+    /// 工具被记成落空**：走 `Violated`/`Expired`，校准记一次冤枉的 `Missed`，
+    /// 情绪上再多吃一记预测误差。
+    #[test]
+    fn a_tool_batch_envelope_covers_every_tool_inside_it() {
+        let batch = |output: &str| {
+            WorldEvent::new(
+                Utc::now(),
+                crate::EventScope::Conversation {
+                    conversation_id: crate::ConversationId::new(),
+                },
+                crate::EventPriority::Normal,
+                crate::WorldEventKind::ToolCompleted(crate::ToolCompletedEvent {
+                    operation: TOOL_BATCH_OPERATION.to_owned(),
+                    output: output.to_owned(),
+                    requires_follow_up: true,
+                }),
+            )
+        };
+        let envelope = batch(
+            r#"{"results":[{"operation":"web.search","status":"completed"},{"operation":"calculator","status":"failed"}]}"#,
+        );
+
+        for covered in ["web.search", "calculator"] {
+            assert!(
+                ExpectedEventPattern::ToolCompleted {
+                    operation: covered.to_owned(),
+                }
+                .matches(&envelope),
+                "{covered} 明明在这批里，必须算命中"
+            );
+        }
+        assert!(
+            !ExpectedEventPattern::ToolCompleted {
+                operation: "weather.current".to_owned(),
+            }
+            .matches(&envelope),
+            "没在这批里的工具不许被顺手兑现"
+        );
+
+        // 载荷不是 Core 那个形状时**不猜**：只按信封名匹配，不放行任何具体工具。
+        let malformed = batch("not json at all");
+        assert!(
+            !ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&malformed),
+            "解不出载荷就不该兑现任何工具预期"
+        );
+    }
+
+    /// 单条结果仍然按工具名精确匹配（聚合只在两条以上时发生）。
+    #[test]
+    fn a_single_tool_result_still_matches_by_name() {
+        let event = WorldEvent::new(
+            Utc::now(),
+            crate::EventScope::Conversation {
+                conversation_id: crate::ConversationId::new(),
+            },
+            crate::EventPriority::Normal,
+            crate::WorldEventKind::ToolCompleted(crate::ToolCompletedEvent {
+                operation: "calculator".to_owned(),
+                output: "4".to_owned(),
+                requires_follow_up: true,
+            }),
+        );
+        assert!(
+            ExpectedEventPattern::ToolCompleted {
+                operation: "calculator".to_owned(),
+            }
+            .matches(&event)
+        );
+        assert!(
+            !ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&event)
+        );
+    }
 
     #[test]
     fn a_trace_root_never_survives_serialization() {

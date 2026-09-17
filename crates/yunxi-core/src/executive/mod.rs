@@ -88,7 +88,7 @@ pub use decision_record::{
 };
 pub use expectation::{
     Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation,
+    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation, TOOL_BATCH_OPERATION,
 };
 pub use outgoing::OutgoingSource;
 pub use persistence::{

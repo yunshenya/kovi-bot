@@ -5595,7 +5595,7 @@ fn aggregate_tool_follow_up_events(
         parent.scope(),
         EventPriority::High,
         WorldEventKind::ToolCompleted(crate::ToolCompletedEvent {
-            operation: "core.tool_batch".to_owned(),
+            operation: crate::executive::TOOL_BATCH_OPERATION.to_owned(),
             output,
             requires_follow_up: true,
         }),
