@@ -296,8 +296,8 @@ impl PostgresWorldModelStore {
             query(
                 r#"INSERT INTO yunxi_world_observations
                    (id, source_event_id, scope_kind, scope_id, kind, source, content,
-                    facet, confidence, observed_at, expires_at, version)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+                    facet, confidence, reaffirmation_count, observed_at, expires_at, version)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"#,
             )
             .bind(observation.id().into_uuid())
             .bind(observation.source_event_id().into_uuid())
@@ -308,6 +308,7 @@ impl PostgresWorldModelStore {
             .bind(observation.payload().content())
             .bind(observation.payload().facet())
             .bind(observation.confidence())
+            .bind(i32::try_from(observation.reaffirmation_count()).unwrap_or(i32::MAX))
             .bind(observation.observed_at())
             .bind(observation.expires_at())
             .bind(observation.version() as i64)
@@ -479,7 +480,7 @@ impl PostgresWorldModelStore {
                     row.try_get::<String, _>("scope_kind")?.as_str(),
                     row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
                 )?;
-                Ok(Observation::new(
+                Ok(Observation::restore(
                     yunxi_core::ObservationId::from_uuid(row.try_get("id")?),
                     yunxi_core::EventId::from_uuid(row.try_get("source_event_id")?),
                     scope,
@@ -491,8 +492,11 @@ impl PostgresWorldModelStore {
                             .map(|f| f as String),
                     )?,
                     row.try_get::<f32, _>("confidence")?,
+                    u32::try_from(row.try_get::<i32, _>("reaffirmation_count")?.max(0))
+                        .unwrap_or(u32::MAX),
                     row.try_get("observed_at")?,
                     row.try_get("expires_at")?,
+                    u64::try_from(row.try_get::<i64, _>("version")?).unwrap_or(1),
                 )?)
             });
         let rows = query("SELECT * FROM yunxi_world_entities")

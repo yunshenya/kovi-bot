@@ -385,6 +385,14 @@ pub struct WorldModel {
     causal: CausalKnowledge,
     predictions: Vec<Prediction>,
     prediction_errors: Vec<WorldModelPredictionError>,
+    /// **"同一条观察又出现了"值多少。**
+    ///
+    /// 它回答的是世界模型里的置信度修订问题（重复确认推动多远、长期看法多难
+    /// 搬动），用的是与 belief / relation 同一张 [`crate::ConfidenceTuning`]：
+    /// 同一套证据词汇，不同领域不各写一份数字。默认值就是那张表的默认值，
+    /// 宿主与测试可注入。
+    #[serde(default)]
+    confidence_tuning: crate::ConfidenceTuning,
     version: u64,
 }
 
@@ -409,8 +417,16 @@ impl WorldModel {
             causal: CausalKnowledge::default(),
             predictions: Vec::new(),
             prediction_errors: Vec::new(),
+            confidence_tuning: crate::ConfidenceTuning::default(),
             version: 1,
         }
+    }
+
+    /// 换一张置信度判据表（默认值就是 [`crate::ConfidenceTuning::default`]）。
+    #[must_use]
+    pub const fn with_confidence_tuning(mut self, tuning: crate::ConfidenceTuning) -> Self {
+        self.confidence_tuning = tuning;
+        self
     }
 
     /// Restore a persisted world state (adapter use): validates every part
@@ -439,6 +455,9 @@ impl WorldModel {
             causal: CausalKnowledge::default(),
             predictions: Vec::new(),
             prediction_errors: Vec::new(),
+            // 判据表不是世界状态的一部分：它由进程自己的配置决定，不从快照里
+            // 恢复（否则"上一版进程的调参"会盖掉这一版的配置）。
+            confidence_tuning: crate::ConfidenceTuning::default(),
             version: if version == 0 { 1 } else { version },
         };
         world.validate()?;
@@ -613,7 +632,9 @@ impl WorldModel {
             .iter_mut()
             .find(|candidate| candidate.fingerprint() == fingerprint)
         {
-            existing.replace_with(observation.clone())?;
+            // **同一条主张又出现一次 = 确认，不是覆盖。** 语义见
+            // [`Observation::reaffirm`]：置信度只升不降、来源留强的、新鲜度只延长。
+            existing.reaffirm(observation.clone(), self.confidence_tuning)?;
         } else {
             if self.observations.len() >= observation::MAX_RUNTIME_OBSERVATIONS {
                 return Err(WorldValidationError::TooManyItems {
@@ -1138,6 +1159,63 @@ mod tests {
         assert_eq!(world.observations().len(), 1);
         assert_eq!(world.version(), v1 + 1);
         world.validate().expect("world valid");
+    }
+
+    /// **同一条主张的重复是确认，不是覆盖。**
+    ///
+    /// 回归 `replace_with` 那条 last-write-wins：一条低质量的重复会把已经攒下的
+    /// 证据就地改成它自己那个数。现在它只能往上推，而且推多远由证据质量决定。
+    #[test]
+    fn a_repeat_reaffirms_instead_of_overwriting() {
+        let now = Utc::now();
+        let mut world = WorldModel::new();
+        world
+            .observe(observation(WorldScope::Global, "build main passed", now))
+            .expect("first");
+        let before = world.observations()[0].effective_confidence();
+
+        let weak = ObservationDraft::new(
+            WorldScope::Global,
+            ObservationKind::SystemState,
+            ObservationSource::ModelExtraction,
+            ObservationPayload::new("build main passed", None::<&str>).expect("payload"),
+            0.1,
+            Some(3_600),
+        )
+        .expect("draft")
+        .build(super::ObservationId::new(), EventId::new(), now)
+        .expect("weak");
+        world.observe(weak).expect("weak repeat");
+
+        let stored = &world.observations()[0];
+        assert_eq!(stored.reaffirmation_count(), 1, "重复被记下来了");
+        assert!(
+            stored.effective_confidence() >= before,
+            "弱重复把证据降级了：{before} -> {}",
+            stored.effective_confidence()
+        );
+    }
+
+    /// **内容冲突的观察两条都在。** 指纹含正文，所以"同一件事的两种说法"不会互相
+    /// 覆盖——冲突的证据必须同时在场，由读的人看见分歧，而不是谁后到谁说了算。
+    #[test]
+    fn conflicting_observations_are_both_kept() {
+        let now = Utc::now();
+        let mut world = WorldModel::new();
+        world
+            .observe(observation(WorldScope::Global, "服务器恢复了", now))
+            .expect("first");
+        world
+            .observe(observation(WorldScope::Global, "服务器还是不通", now))
+            .expect("second");
+        assert_eq!(world.observations().len(), 2);
+        let contents: Vec<&str> = world
+            .observations()
+            .iter()
+            .map(|observation| observation.payload().content())
+            .collect();
+        assert!(contents.contains(&"服务器恢复了"), "{contents:?}");
+        assert!(contents.contains(&"服务器还是不通"), "{contents:?}");
     }
 
     #[test]
