@@ -2433,3 +2433,70 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
    211 vs Core 的 209（`model` 是 495）。若某天要让 Core 只做纯领域，"本地引擎"必须搬出去。
 9. **`MemoryQuery` 没有时间维**：`memory.search` 的 `since_days` 只能召回之后收窄（本轮已让
    它真的生效）。要按时间取数（而不是事后裁）就得给 Core 的查询加 `since`。
+
+---
+
+## 24. 表情包"说了要发图却只发字"：判据里的"来源消息"取自事件载荷（2026-09-17）
+
+**现场**（用户："看一下日志"）：`journalctl` 里 WARN/ERROR 只有两类，其中一类是**功能 bug**。
+群 641996763 里用户要"给我看看你的照片"，她调 `sticker.list` 成功、跟进轮写了
+`[[STICKER 芸汐的照片]]`，宿主把标记丢了，只发出"给你看，云深。"：
+
+```
+[Warn] Yunxi Core sticker marker dropped: ... label=芸汐的照片 has_message=false
+       requested_tool_turn=true tool_follow_up=true library_available=true
+```
+
+同一形态在 `09-16 01:05:45` 还有一条（四个事实逐字相同）。09-15 19:58 那次丢图之后补的两条
+WARN，本来就是用来定死"是谁挡的"——这次它给出的答案很明确。
+
+**根因**：`sticker_delivery_allowed` 的第一项由调用方传 `message.is_some()`，而
+`WorldEventKind::ToolCompleted`/`ToolFailed` 那条 match 分支绑的 `message` 恒为 `None`
+（工具事件载荷里没有 message）。于是 09-15 那次"放开工具跟进轮"（`!requested_tool_turn ||
+tool_follow_up`）在生产上**是空操作**——两个合取项里第一个恒假。当时的单测没接住，因为它按
+布尔入参测真值表：`sticker_delivery_allowed(false, true, true)` 断言为 false，注释写的是
+"自主续聊、定时任务"，可工具跟进轮不属于这两类——它**有**可回复的源消息。
+
+"这一轮在答谁"的正确来源是事件因果链：`WorldEvent::derived_from` 会把 `source_message_id()`
+从父事件复制下来，工具跟进轮就是 `MessageReceived` 的子事件；`source_message_id_for` 用的
+也是这一份（它已经在跟进轮上用 `input.event.source_message_id()` 把回复绑回源消息）。
+
+**改动**（`bc493ba`）：判据收**事件本身**而不是布尔，"有没有来源消息"只能从
+`answers_a_source_message(event)` 问（`MessageReceived` → true；`ToolCompleted`/`ToolFailed`
+→ `source_message_id().is_some()`；其余 → false，与以前以及"自主/定时不贴"的口径一致）。
+调用方因此拿不到"用载荷蒙混过去"的机会。WARN 字段 `has_message` 随之改名
+`answers_source_message`。
+
+**验证**：
+- 变异验证：把 `answers_a_source_message` 改回"工具事件恒 false"，两条钉子
+  （`sticker_delivery_allows_the_turn_right_after_listing_labels`、
+  `tool_follow_up_turns_answer_the_message_they_were_derived_from`）同时变红。
+- 本地按 `ci.yml` 正本跑完：fmt、clippy（`--workspace --all-targets --all-features -D warnings`）、
+  依赖边界、50 条门禁名单、`--workspace --all-targets`（1709 条通过）、SSRF、
+  `boundary_integration`、三条需要改进程级配置的 `ignored` 门禁（world-model gating、表情包
+  素材库端到端、表情包后台 HTTP），以及本机 PG + Redis 上**全部 46 条**真库/Redis 门禁。全绿。
+- 产物自检：`answers_source_message` 与新 WARN 文本在二进制里，测试名与私有函数名未泄漏。
+
+**发布**（2026-09-17 08:32）：`./scripts/deploy-local.sh`，revision `bc493ba`（工作区干净），
+上一版 `78afc31`；服务 active、readiness 已写、启动 WARN/ERROR 0。启动日志里那条
+`[TURNGATE] bundle 不可用（回退 lexical+MiniMind）` 仍在，是 §11.11 记过的环境事实，未变。
+**同批带上**了并发会话的 A6/A9 自审三个提交（`7a77427`/`0cff134`/`5465b5a`，用户选定"照 HEAD 发"）；
+本次不涉及配置键，`schema.rs` 的改动只是把 `MemoryScope` 落库拼写收进 Core
+（真库那批门禁已覆盖）。部署脚本照例提示"继承的配置缺少模板里的键"，是本地通道的既有行为。
+
+**留给实测**：在群里再发一次"发一张你的照片"。这一轮应当直接带图；若仍不带，
+`sticker marker dropped` 会打出 `answers_source_message=true`（说明挡它的是素材库或轮次，
+不再可能是来源消息），`not leading` 则说明标记没写在最前面。
+
+### 24.1 顺手记下的事故：并发会话把我变异验证中的临时版本提交了
+
+这台机器上同时开着另一条会话（A6/A9/§23 那条线），它与我在**同一个工作区**里并行编辑。
+它 08:23–08:24 连续提交时，把我工作区里**在途、正处于变异验证中间态**的 `core_model.rs`
+一起卷进了 `5788c4a`（一个 docs 提交），其中包含 `ToolCompleted(_) | ToolFailed(_) => false`
+这个**故意写错的临时版本**。发现时它已经进了 HEAD；线上仍是 `78afc31`（那条线没发布），
+所以生产未受影响，已用 `bc493ba` 把正确实现提交回去并在提交信息里写明来龙去脉。
+
+教训：**变异验证的中间态不能留在共享工作区里**。同一个 checkout 有别的会话在提交时，
+"我马上改回来"不成立。正确顺序是先把**正确实现提交**，再在工作区改错跑变异，红了之后
+立刻恢复并 `git diff` 自检——这样 HEAD 在任何时刻都是对的。要更保险就把变异做在
+`/tmp` 的副本上。
