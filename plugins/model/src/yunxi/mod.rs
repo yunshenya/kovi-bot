@@ -2,6 +2,7 @@ mod affect_store;
 pub(crate) mod autonomous;
 pub(crate) mod bot_state;
 pub(crate) mod bridge;
+mod calibration_store;
 pub(crate) mod core_model;
 pub(crate) mod database;
 pub(crate) mod delivery;
@@ -41,6 +42,7 @@ mod world_model_store; // World Model v4 persistence (infrastructure)
 
 use affect_store::PostgresAffectStore;
 use anyhow::{Context, Result};
+use calibration_store::PostgresCalibrationStore;
 use delivery_ledger::PostgresDeliveryLedger;
 use executive_store::PostgresExecutiveStore;
 use gag_store::PostgresGagStore;
@@ -85,6 +87,7 @@ static MEMORY_STORE: OnceLock<Arc<PostgresMemoryStore>> = OnceLock::new();
 /// 一个装不上不该把另一个也拖下水。
 static MEMORY_TRACE_STORE: OnceLock<Arc<PostgresMemoryTraceStore>> = OnceLock::new();
 static AFFECT_STORE: OnceLock<Arc<PostgresAffectStore>> = OnceLock::new();
+static CALIBRATION_STORE: OnceLock<Arc<PostgresCalibrationStore>> = OnceLock::new();
 static RELATION_STORE: OnceLock<Arc<PostgresRelationStore>> = OnceLock::new();
 /// **她自己的人格状态**（mood / 精力 / 社交信心 / 好奇心）与主动消息的持久化限频账本。
 ///
@@ -224,6 +227,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresAffectStore::new(pool.clone()));
         store.initialize_schema().await?;
         let _ = AFFECT_STORE.set(store);
+    }
+    if CALIBRATION_STORE.get().is_none() {
+        let store = Arc::new(PostgresCalibrationStore::new(pool.clone()));
+        store.initialize_schema().await?;
+        let _ = CALIBRATION_STORE.set(store);
     }
     if RELATION_STORE.get().is_none() {
         let store = Arc::new(PostgresRelationStore::new(pool.clone()));
@@ -627,6 +635,13 @@ pub(crate) fn relation_store() -> Option<Arc<PostgresRelationStore>> {
 /// `MindRuntime::persist_relation_notes`）。这些记录**不参与硬门控**。
 pub(crate) fn relation_note_store() -> Option<Arc<PostgresRelationNoteStore>> {
     RELATION_NOTE_STORE.get().cloned()
+}
+
+/// 校准账本的落库出口（`CalibrationLedger` 的持久层）。
+///
+/// 没初始化时 Core 那边退化成"只在内存里"——那是接线之前的行为。
+pub(crate) fn calibration_store() -> Option<Arc<PostgresCalibrationStore>> {
+    CALIBRATION_STORE.get().cloned()
 }
 
 #[allow(dead_code)]

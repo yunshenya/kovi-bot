@@ -1,3 +1,4 @@
+use crate::calibration::ConfidenceRecord;
 use crate::goal::{Goal, GoalDraft};
 use crate::identity::GoalId;
 use crate::identity::Owner;
@@ -144,6 +145,67 @@ fn unavailable_goal_store<'a, T>() -> GoalStoreFuture<'a, T> {
     Box::pin(async { Err(GoalStoreError::Unavailable) })
 }
 
+pub type CalibrationStoreFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, CalibrationStoreError>> + Send + 'a>>;
+
+/// **校准账本的持久化边界。**
+///
+/// 账本记的是"她最近在哪些地方不准"——工具、领域、以及由它们算出来的自我评估。
+/// 它原先只在内存里：进程一重启，每个作用域都回到
+/// [`crate::CalibrationTuning::initial_confidence`]，于是"用过三次都失败的工具"
+/// 每重启一次就重新变得可信。owner 是校准子系统自己：Runtime 只在自己的复盘拍上
+/// 叫它落一次库，Executive 与表达判定只读它算出来的读数。
+///
+/// 两条方法的语义都很窄：整份读出、整份写回。账本最大
+/// [`crate::CalibrationTuning::max_scopes`] 条，整份写回是它能接受的最贵操作，
+/// 而它一次反思拍最多一次。
+pub trait CalibrationStore: Send + Sync {
+    fn load(&self) -> CalibrationStoreFuture<'_, Vec<ConfidenceRecord>>;
+
+    fn save(&self, records: &[ConfidenceRecord]) -> CalibrationStoreFuture<'_, ()>;
+}
+
+#[derive(Debug, Error)]
+pub enum CalibrationStoreError {
+    #[error("calibration storage operation failed")]
+    Storage {
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    #[error("stored calibration record is invalid: {error}")]
+    InvalidRecord {
+        #[source]
+        error: crate::CalibrationError,
+    },
+}
+
+impl CalibrationStoreError {
+    pub fn storage(source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::Storage {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<crate::CalibrationError> for CalibrationStoreError {
+    fn from(error: crate::CalibrationError) -> Self {
+        Self::InvalidRecord { error }
+    }
+}
+
+#[derive(Debug)]
+struct UnavailableCalibrationStore;
+
+impl CalibrationStore for UnavailableCalibrationStore {
+    fn load(&self) -> CalibrationStoreFuture<'_, Vec<ConfidenceRecord>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn save(&self, _records: &[ConfidenceRecord]) -> CalibrationStoreFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Shared, platform-neutral dependencies used by a cognitive runtime.
 ///
 /// The fields intentionally mirror the architecture document: every Core
@@ -161,6 +223,8 @@ pub struct CoreServices {
     pub relations: Arc<dyn RelationStore>,
     pub affect: Arc<dyn AffectStore>,
     pub goals: Arc<dyn GoalStore>,
+    /// 校准账本的落库出口。没装上时退化成"只在内存里"——那是接线之前的行为。
+    pub calibration: Arc<dyn CalibrationStore>,
     /// Optional durable Mind retrieval shared by every host.
     pub mind_snapshot_provider: Option<Arc<dyn MindSnapshotProvider>>,
     pub model: Arc<dyn ModelBackend>,
@@ -177,6 +241,7 @@ impl std::fmt::Debug for CoreServices {
             .field("relations", &true)
             .field("affect", &true)
             .field("goals", &true)
+            .field("calibration", &true)
             .field(
                 "mind_snapshot_provider",
                 &self.mind_snapshot_provider.is_some(),
@@ -197,6 +262,7 @@ impl CoreServices {
             relations: Arc::new(UnavailableRelationStore),
             affect: Arc::new(UnavailableAffectStore),
             goals: Arc::new(UnavailableGoalStore),
+            calibration: Arc::new(UnavailableCalibrationStore),
             mind_snapshot_provider: None,
             model,
         }
@@ -208,6 +274,13 @@ impl CoreServices {
         M: ModelBackend + 'static,
     {
         Self::new(Arc::new(model))
+    }
+
+    /// 装上校准账本的落库出口。
+    #[must_use]
+    pub fn with_calibration(mut self, calibration: Arc<dyn CalibrationStore>) -> Self {
+        self.calibration = calibration;
+        self
     }
 
     #[must_use]

@@ -1050,6 +1050,11 @@ impl CoreBridge {
         if let Some(goals) = super::goal_store() {
             services = services.with_goals(goals);
         }
+        // 校准账本：她"最近在哪些工具/领域上不准"的记录。没装上时退化成纯内存，
+        // 也就是每重启一次都把过去的判断力记录忘掉。
+        if let Some(calibration) = super::calibration_store() {
+            services = services.with_calibration(calibration);
+        }
         if let Some(provider) = super::mind_runtime() {
             services = services.with_mind_snapshot_provider(provider);
         }

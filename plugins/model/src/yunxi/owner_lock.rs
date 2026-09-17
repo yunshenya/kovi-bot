@@ -39,6 +39,20 @@ pub(crate) async fn lock_owner(
     Ok(())
 }
 
+/// Serialize calibration-ledger rewrites across processes.
+///
+/// The ledger is written as a whole (delete + insert inside one transaction):
+/// two writers interleaving without a lock could leave a row from one process's
+/// snapshot and a row from another's in the same table.
+pub(crate) async fn lock_calibration(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx_core::error::Error> {
+    query("SELECT pg_advisory_xact_lock(hashtext('kovi-bot'), hashtext('yunxi-calibration-v1'))")
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 /// Serialize operations that touch both the canonical memory table and its
 /// legacy compatibility projection. This lock is deliberately independent of
 /// an owner lock because retention and migration may span many owners.

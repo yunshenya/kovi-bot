@@ -634,6 +634,11 @@ pub struct CognitiveRuntime {
     /// 世界知识那一半归宿主的世界模型所有，只通过 [`crate::CalibrationSource`]
     /// 读进来，不复制。
     calibration: crate::CalibrationLedger,
+    /// 账本有没有从持久层装回来过（见 [`Self::restore_calibration`]）。
+    ///
+    /// 它是"只装一次"的闸门：账本自己不知道它是刚开机的还是已经跑了一整天，
+    /// 而每次落库界面上重装一遍会把这一段时间新记的读数冲掉。
+    calibration_restored: bool,
     /// 宿主那一侧（世界模型）的置信度读数的来源。
     world_confidence: Option<InstalledCalibrationSource>,
     thought_tuning: crate::ThoughtTuning,
@@ -918,6 +923,7 @@ impl CognitiveRuntime {
                 expression: ExpressionSystem::new(config.cognitive)
                     .expect("RuntimeConfig carries validated cognitive parameters"),
                 calibration: crate::CalibrationLedger::default(),
+                calibration_restored: false,
                 world_confidence: None,
                 thought_tuning: crate::ThoughtTuning::default(),
                 ticks: crate::TickScheduler::new(crate::TickTuning::default(), Utc::now()),
@@ -1012,6 +1018,47 @@ impl CognitiveRuntime {
     #[must_use]
     pub fn self_assessment(&self) -> crate::SelfAssessment {
         self.calibration.self_assessment(Utc::now())
+    }
+
+    /// **启动时把校准账本从持久层装回来。**
+    ///
+    /// 在此之前账本只在内存里：进程一重启，每个工具/领域都回到"没有证据"
+    /// （`initial_confidence`），于是"试过三次都失败的工具"每重启一次就重新
+    /// 变得可信——她忘了自己刚刚学会的东西。装回来的是**已经落库的状态**，
+    /// 不是新变化，所以装完立刻标成干净。
+    ///
+    /// 只装一次（宿主可能在自己的启动序列里也调一遍）；没装校准存储时是
+    /// 空操作，返回 0。
+    pub async fn restore_calibration(&mut self) -> Result<usize, crate::CalibrationStoreError> {
+        if self.calibration_restored {
+            return Ok(0);
+        }
+        self.calibration_restored = true;
+        let Some(services) = self.services.clone() else {
+            return Ok(0);
+        };
+        let records = services.calibration.load().await?;
+        let loaded = self.calibration.restore(records);
+        self.calibration.mark_flushed();
+        Ok(loaded)
+    }
+
+    /// **定期把校准账本落库。**
+    ///
+    /// 由复盘那一拍调用（见 [`Self::tick_reflection`]）：账本变过才写，写完整份
+    /// 写回。owner 是校准子系统自己——Runtime 只负责"到点了没有"，Executive 与
+    /// 表达判定只读它算出来的读数。
+    async fn flush_calibration(&mut self) -> Result<usize, crate::CalibrationStoreError> {
+        if !self.calibration.is_dirty() {
+            return Ok(0);
+        }
+        let Some(services) = self.services.clone() else {
+            return Ok(0);
+        };
+        let records = self.calibration.records().cloned().collect::<Vec<_>>();
+        services.calibration.save(&records).await?;
+        self.calibration.mark_flushed();
+        Ok(records.len())
     }
 
     /// 尚未消退的预测误差（只读，供诊断与测试断言）。
@@ -1507,6 +1554,15 @@ impl CognitiveRuntime {
             assessment.struggling_scopes(),
             assessment.confidence()
         ));
+        // ②′ **账本落库。** 落库这件事归校准子系统，节奏归这一拍：复盘是它唯一
+        //     的写入点，所以"重启之后就忘了自己记过什么"只可能漏掉最后六小时。
+        //     写失败如实记在账上（诊断面看得见），但这一拍照常跑完——它不该因为
+        //     一次存储抖动而中断。
+        match self.flush_calibration().await {
+            Ok(0) => {}
+            Ok(written) => report.note(format!("calibration flush: {written} scopes")),
+            Err(_) => report.note("calibration flush failed"),
+        }
 
         // ③ 未结之事复盘：她手上那几摊事里还有多少件没做完。
         if let Some(services) = self.services.clone() {
@@ -4345,6 +4401,23 @@ impl CognitiveRuntime {
     ///
     /// 只留一行摘要、只留最近 [`MAX_TRANSITION_LOG`] 次：它是给人看的诊断面，不是
     /// 账本。真要复盘一次决策的因果，请用决策记录与校准账本那几本有界的持久账。
+    /// 记一条**开机期**的存储失败。
+    ///
+    /// 这些失败没有事件可以挂靠（那时还没有任何一轮），但"她带着多少过去的记录
+    /// 开机"是诊断面必须看得见的一件事：没有这一行，一次读库失败与"本来就是空
+    /// 账本"在界面上完全一样。
+    pub(crate) fn note_startup_failure(&mut self, what: impl Into<String>) {
+        self.note_diagnostic(what);
+    }
+
+    /// 记一条给人看的诊断行（有界，最新的在后）。
+    pub(crate) fn note_diagnostic(&mut self, what: impl Into<String>) {
+        if self.transition_log.len() >= MAX_TRANSITION_LOG {
+            self.transition_log.pop_front();
+        }
+        self.transition_log.push_back(what.into());
+    }
+
     fn note_state_transition(&mut self, changes: &[crate::StateChange]) {
         if changes.is_empty() {
             return;
@@ -8384,6 +8457,31 @@ mod tests {
             _limit: usize,
         ) -> OpenLoopStoreFuture<'_, usize> {
             Box::pin(async { Ok(0) })
+        }
+    }
+
+    /// 校准账本的假落库：只留一份内存里的拷贝，够断言"写出去的是什么"。
+    #[derive(Default)]
+    struct TestCalibrationStore {
+        saved: Mutex<Vec<crate::ConfidenceRecord>>,
+        writes: AtomicUsize,
+    }
+
+    impl crate::CalibrationStore for TestCalibrationStore {
+        fn load(&self) -> crate::CalibrationStoreFuture<'_, Vec<crate::ConfidenceRecord>> {
+            Box::pin(async move { Ok(self.saved.lock().expect("calibration store lock").clone()) })
+        }
+
+        fn save(
+            &self,
+            records: &[crate::ConfidenceRecord],
+        ) -> crate::CalibrationStoreFuture<'_, ()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let records = records.to_vec();
+            Box::pin(async move {
+                *self.saved.lock().expect("calibration store lock") = records;
+                Ok(())
+            })
         }
     }
 
@@ -13808,6 +13906,87 @@ mod tests {
         assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "到点就该真的想一想");
         let _ = seen;
+    }
+
+    /// **校准账本要能扛过一次重启。**
+    ///
+    /// 在此之前它只在内存里：进程一起来，每个工具/领域都回到 `initial_confidence`
+    /// ——"试过三次都失败的工具"重新变得可信，而她并没有学到任何新东西。这条用例
+    /// 走的是完整的两端：复盘那一拍落库，新进程把它装回来，读数与停机前一致。
+    #[tokio::test]
+    async fn the_calibration_ledger_survives_a_restart() {
+        let store = Arc::new(TestCalibrationStore::default());
+        let scope = crate::CalibrationScope::tool("web.search");
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_calibration(store.clone()),
+        )
+        .expect("runtime builds");
+
+        for _ in 0..4 {
+            let _ = runtime.calibration.observe(
+                scope.clone(),
+                crate::CalibrationOutcome::Missed { magnitude: 1.0 },
+                Utc::now(),
+            );
+        }
+        let before = runtime.calibration.confidence(&scope, Utc::now());
+        assert!(before.is_some(), "账本里该有这条记录");
+        assert!(runtime.calibration.is_dirty(), "变过了就该是脏的");
+
+        // 复盘那一拍是它唯一的落库点。
+        let reports = runtime
+            .run_due_ticks(Utc::now() + chrono::Duration::hours(7))
+            .await;
+        assert!(
+            reports.iter().any(|report| report
+                .lines()
+                .iter()
+                .any(|line| line.what.contains("calibration flush"))),
+            "复盘那一拍该把账本落库：{reports:?}"
+        );
+        assert!(!runtime.calibration.is_dirty(), "落过库就不再是脏的");
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+
+        // 重启：新的 runtime，同一个库。
+        let (_handle, mut restarted) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_calibration(store.clone()),
+        )
+        .expect("runtime builds");
+        assert!(
+            restarted
+                .calibration
+                .confidence(&scope, Utc::now())
+                .is_none(),
+            "还没装回来之前，账本是空的"
+        );
+        assert_eq!(restarted.restore_calibration().await.expect("restore"), 1);
+        let after = restarted
+            .calibration
+            .confidence(&scope, Utc::now())
+            .expect("restored record");
+        assert!(
+            (after - before.expect("recorded")).abs() < 1e-6,
+            "装回来的读数该与停机前一致：{after} vs {before:?}"
+        );
+        assert!(
+            restarted.calibration.is_unusable(&scope, Utc::now()),
+            "她该记得这个工具不好使"
+        );
+        assert!(!restarted.calibration.is_dirty(), "装回来的是已落库的状态");
+
+        // 只装一次：第二次调用不会把这一段时间新记的读数冲掉。
+        let _ = restarted.calibration.observe(
+            scope.clone(),
+            crate::CalibrationOutcome::Confirmed,
+            Utc::now(),
+        );
+        assert_eq!(
+            restarted.restore_calibration().await.expect("idempotent"),
+            0
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1, "重装不该产生写库");
     }
 
     /// **工具失败只降它自己那一档的置信度**：不碰别的域，也不碰她的情绪与关系。

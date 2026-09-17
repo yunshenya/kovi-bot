@@ -270,13 +270,42 @@ pub struct ConfidenceRecord {
     updated_at: DateTime<Utc>,
     /// 最近一次修订的完整读数：**旧值 → 证据 → 误差 → 新值**。
     ///
-    /// 它不落库（账本本身就在内存里，见 [`CalibrationLedger`]），但它是"这个读数
-    /// 为什么变了"的唯一现场记录——诊断面读它，而不是重新推一遍算式。
+    /// 它是"这个读数为什么变了"的唯一现场记录——诊断面读它，而不是重新推一遍
+    /// 算式。它随记录一起落库（见 [`crate::CalibrationStore`]）：重启之后
+    /// "上一次为什么变"不该只剩一个数字。
     #[serde(default)]
     last_revision: Option<ConfidenceRevision>,
 }
 
 impl ConfidenceRecord {
+    /// 适配器用：把存过的一条记录原样恢复。
+    ///
+    /// `last_revision` 也一起回来——它是"这个读数上一次为什么变"的唯一现场
+    /// 记录，丢了它，重启之后每个作用域的解释都要重新攒（见 [`Self::last_revision`]）。
+    pub fn restore(
+        scope: CalibrationScope,
+        confidence: f32,
+        hits: u32,
+        misses: u32,
+        updated_at: DateTime<Utc>,
+        last_revision: Option<ConfidenceRevision>,
+    ) -> Result<Self, CalibrationError> {
+        scope.validate()?;
+        if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return Err(CalibrationError::OutOfRange {
+                field: "stored_confidence",
+            });
+        }
+        Ok(Self {
+            scope,
+            confidence,
+            hits,
+            misses,
+            updated_at,
+            last_revision,
+        })
+    }
+
     #[must_use]
     pub const fn scope(&self) -> &CalibrationScope {
         &self.scope
@@ -395,6 +424,12 @@ pub struct CalibrationLedger {
     tuning: CalibrationTuning,
     records: HashMap<CalibrationScope, ConfidenceRecord>,
     order: VecDeque<CalibrationScope>,
+    /// 自上次落库以来有没有变过。
+    ///
+    /// **它是"定期 flush"的判据**：账本自己是纯内存的，写库有代价，而两次
+    /// 反思拍之间往往一次读数都没有。没有这个标志，宿主只能"每次都写"或
+    /// "从不写"。
+    dirty: bool,
 }
 
 impl Default for CalibrationLedger {
@@ -410,7 +445,51 @@ impl CalibrationLedger {
             tuning,
             records: HashMap::new(),
             order: VecDeque::new(),
+            dirty: false,
         }
+    }
+
+    /// 存过的记录（适配器落库用）。
+    pub fn records(&self) -> impl Iterator<Item = &ConfidenceRecord> {
+        self.order
+            .iter()
+            .filter_map(|scope| self.records.get(scope))
+    }
+
+    /// 把存过的记录装回来（启动时调用一次）。
+    ///
+    /// 超过 [`CalibrationTuning::max_scopes`] 的部分按**最后更新的那些**留下：
+    /// 与内存里那条 LRU 淘汰同一条口径（最近在用的才值得留），而不是按读库顺序
+    /// 随机截断。无效记录直接跳过——一行坏数据不该让整个账本起不来。
+    pub fn restore(&mut self, restored: impl IntoIterator<Item = ConfidenceRecord>) -> usize {
+        let mut accepted = restored
+            .into_iter()
+            .filter(|record| record.scope.validate().is_ok())
+            .collect::<Vec<_>>();
+        accepted.sort_by_key(|record| record.updated_at);
+        let start = accepted.len().saturating_sub(self.tuning.max_scopes);
+        let mut loaded = 0;
+        for record in accepted.into_iter().skip(start) {
+            if self.records.contains_key(&record.scope) {
+                continue;
+            }
+            self.order.push_back(record.scope.clone());
+            self.records.insert(record.scope.clone(), record);
+            loaded += 1;
+        }
+        self.dirty = self.dirty || loaded > 0;
+        loaded
+    }
+
+    /// 有没有还没落库的变化。
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 落库完成：从现在起又是干净的。
+    pub const fn mark_flushed(&mut self) {
+        self.dirty = false;
     }
 
     #[must_use]
@@ -481,6 +560,7 @@ impl CalibrationLedger {
         };
         record.confidence = settled.clamp(0.0, 1.0);
         record.updated_at = now;
+        self.dirty = true;
         // 痕迹用**共用词汇**记这一次实际走了多远：校准的算式是自己的领域知识
         // （不该被换掉），但读日志的人该用同一套措辞看所有置信度的变化。
         let evidence = ConfidenceEvidence::new(
@@ -599,13 +679,16 @@ impl CalibrationLedger {
     /// 丢掉一个作用域（数据擦除用）。
     pub fn forget_scope(&mut self, scope: &CalibrationScope) -> bool {
         self.order.retain(|known| known != scope);
-        self.records.remove(scope).is_some()
+        let removed = self.records.remove(scope).is_some();
+        self.dirty = self.dirty || removed;
+        removed
     }
 
     /// 丢掉全部（全局数据擦除用）。
     pub fn clear(&mut self) {
         self.records.clear();
         self.order.clear();
+        self.dirty = true;
     }
 
     #[must_use]

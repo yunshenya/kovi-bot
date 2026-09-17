@@ -138,6 +138,7 @@ pub use calibration::{
     CalibrationTuning, ConfidenceRecord, MAX_CALIBRATION_KEY_CHARS, MAX_CALIBRATION_RECORDS,
     SelfAssessment, WorldConfidence,
 };
+
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};
 pub use cognitive_state::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
@@ -252,12 +253,12 @@ pub use planner::{
     relation_half_lives, structural_message_signals,
 };
 pub use ports::{
-    AffectStore, AffectStoreError, AffectStoreFuture, Clock, ConversationMemberStore,
-    ConversationMemberStoreError, ConversationMemberStoreFuture, CoreServices,
-    DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore, GoalStoreError, GoalStoreFuture, IdentityStore,
-    IdentityStoreError, IdentityStoreFuture, MemoryStore, MemoryStoreError, MemoryStoreFuture,
-    OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, RelationStore, RelationStoreError,
-    RelationStoreFuture, SystemClock,
+    AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,
+    CalibrationStoreFuture, Clock, ConversationMemberStore, ConversationMemberStoreError,
+    ConversationMemberStoreFuture, CoreServices, DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore,
+    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
+    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
+    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
 };
 pub use prediction::{
     ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,

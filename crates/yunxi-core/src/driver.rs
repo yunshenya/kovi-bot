@@ -306,6 +306,7 @@ async fn drive(
     observer: &mut dyn CognitiveTurnObserver,
     max_turns: Option<usize>,
 ) -> usize {
+    restore_durable_state(runtime).await;
     let limit = match max_turns {
         Some(0) => return 0,
         Some(limit) => limit,
@@ -322,6 +323,20 @@ async fn drive(
         driven += 1;
     }
     driven
+}
+
+/// 开机那一件事：把一个进程能带走、但进程自己不拥有的状态装回来。
+///
+/// 只有校准账本。它不是"世界状态"（那是宿主的世界模型）、也不是"她记得什么"
+/// （那是记忆库），而是**她对自己判断力的记录**——丢了它，重启之后每个工具都
+/// 重新变得可信，而这件事在界面上看起来跟"她本来就不知道"一模一样。
+///
+/// 装不回来不阻断循环：账本退化成"从今天重新记账"，而这次失败进
+/// [`CognitiveRuntime::recent_transitions`]（诊断面看得见），不是静默吞掉。
+async fn restore_durable_state(runtime: &mut CognitiveRuntime) {
+    if let Err(error) = runtime.restore_calibration().await {
+        runtime.note_startup_failure(format!("calibration restore failed: {error}"));
+    }
 }
 
 /// Advances the runtime by exactly one event.
@@ -400,6 +415,7 @@ async fn observe(
     max_turns: Option<usize>,
     resident: bool,
 ) -> usize {
+    restore_durable_state(runtime).await;
     let limit = match max_turns {
         Some(0) => return 0,
         Some(limit) => limit,
