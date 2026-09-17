@@ -1781,10 +1781,13 @@ impl MindRuntime {
             } else {
                 EvidencePolarity::Supports
             };
+            // **可靠度按来源取，不再写死。** 这条证据是模型从对话里推断出来的
+            // （`BeliefSource::Inference`），与"用户当面说的"不是一回事；
+            // 唯一的那张表在 `mind::belief::reliability_of`。
             let evidence = EvidenceRef::new(
                 EvidenceKind::Event(pending.context.event_id),
                 polarity,
-                0.55,
+                yunxi_core::reliability_of(BeliefSource::Inference),
                 pending.context.occurred_at,
             )?;
             global.belief_updates.push(BeliefUpdateProposal {
@@ -4018,7 +4021,8 @@ fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Ve
             EvidenceRef::new(
                 EvidenceKind::Event(event.event_id),
                 polarity,
-                0.55,
+                // 这条路是"她把几段经历总结成一条立场"，所以是反思那一档。
+                yunxi_core::reliability_of(BeliefSource::Reflection),
                 event.occurred_at,
             )
             .ok()

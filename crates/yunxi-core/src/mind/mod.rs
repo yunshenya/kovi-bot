@@ -103,7 +103,7 @@ pub use agenda::{
 };
 pub use belief::{
     Belief, BeliefId, BeliefOperation, BeliefSource, BeliefUpdateProposal, EvidenceKind,
-    EvidencePolarity, EvidenceRef,
+    EvidencePolarity, EvidenceRef, reliability_of,
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,
