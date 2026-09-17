@@ -162,6 +162,17 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema -- --ignored --exact
 
+      # 强化的写入语义：先按"强度时钟"衰减、再抬一档、最后推进那个时钟。
+      # 三处偏差都只能靠真 SQL 才现形——按 occurred_at 衰减、把上界夹在加之前
+      # （算出 105 撞 CHECK）、以及让过了保护线的记忆越强化越忘。
+      - name: Run memory reinforcement ordering integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::reinforcement_decays_by_the_strength_clock_before_raising
+          cargo test -p model --lib --locked
+          yunxi::memory_store::tests::reinforcement_decays_by_the_strength_clock_before_raising -- --ignored --exact
+
       # 漂移死区的边界（台账 §21 A11）：SQL 写路径与 Rust 读路径必须是同一个数。
       # 死区内一点不减、出了死区立刻开始减——把死区写死成字面量或改成 0 都会红。
       - name: Run relation drift dead-band integration test

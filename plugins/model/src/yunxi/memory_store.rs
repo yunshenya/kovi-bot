@@ -319,6 +319,20 @@ impl PostgresMemoryStore {
     /// 两步的顺序有讲究：**先衰减、再强化**。反过来的话，一条放了半年的记忆
     /// 会在被抬起来之后立刻按全部年龄掉一次，强化等于白做。
     ///
+    /// 三处细节都必须与 Core 的规则逐字对齐（`decayed_strength` /
+    /// `reinforced_strength`），否则"读出来的强度"和"库里落的强度"会走两条曲线：
+    ///
+    /// 1. **衰减量按 `strength_updated_at` 算**，不从 `occurred_at` 起算——
+    ///    后者量的是内容有多旧，会让"很久以前发生、但最近被反复召回"的记忆
+    ///    按全部年龄一次抹掉。老行没有这一列时回退 `created_at`。
+    /// 2. **上界夹在加完之后**：`LEAST(max, decayed + gain)`，不是
+    ///    `LEAST(max, decayed) + gain`。后者能算出 120 这种越界值，撞上
+    ///    `importance BETWEEN 0 AND 100` 的检查约束，让强化**直接报错**。
+    /// 3. **过了保护线的记忆不衰减**：`decayed_strength` 对
+    ///    `MEMORY_PROTECTED_IMPORTANCE` 及以上是原样返回（"永远不该忘"），
+    ///    保留期清理那条批量衰减也用 `importance < protected` 把它们排除在外。
+    ///    这里若照常衰减，一条 85 的记忆被"强化"一次会掉到 62——越强化越忘。
+    ///
     /// 作用域一起进 WHERE：`id` 是全局唯一的，但带上作用域能让"抬错人的记忆"
     /// 在 SQL 层面就不可能——那是 `MemoryStore` 端口的契约。
     pub(crate) async fn reinforce(
@@ -331,11 +345,16 @@ impl PostgresMemoryStore {
         let now = Utc::now();
         let result = query(
             "UPDATE yunxi_memories
-             SET importance = LEAST($5, GREATEST(0, ROUND(importance * EXP(
-                     -0.6931471805599453
-                     * EXTRACT(EPOCH FROM ($4 - COALESCE(strength_updated_at, created_at)))
-                     / $6
-                 ))::int) + $3),
+             SET importance = LEAST($5, CASE
+                     WHEN importance >= $8 THEN importance + $3
+                     ELSE GREATEST(0, ROUND(
+                              importance * EXP(
+                                  -0.6931471805599453
+                                  * EXTRACT(EPOCH FROM ($4 - COALESCE(strength_updated_at, created_at)))
+                                  / $6
+                              )
+                          )::int + $3)
+                 END),
                  strength_updated_at = $4
              WHERE id = $1 AND scope_kind = $2
                AND scope_id IS NOT DISTINCT FROM $7",
@@ -347,6 +366,7 @@ impl PostgresMemoryStore {
         .bind(i16::from(yunxi_core::MAX_MEMORY_IMPORTANCE))
         .bind(memory_strength_half_life_seconds())
         .bind(scope_id)
+        .bind(protected_importance())
         .execute(&self.pool)
         .await
         .map_err(MemoryStoreError::storage)?;
@@ -1208,6 +1228,176 @@ mod tests {
         MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
         MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
     };
+
+    /// **强化的写入语义：先按"强度时钟"衰减、再抬一档、最后推进那个时钟。**
+    ///
+    /// 三行 fixture 各钉一条性质，任何一条错了都会让"被反复召回的变得更稳"落空：
+    ///
+    /// | 行 | 初始 | 期望 | 错了会得到什么 |
+    /// |---|---|---|---|
+    /// | A | 60，三个时钟都在半年前 | 35，再强化一次 → 40 | 按 `occurred_at` 衰减则第二次只剩 22；先抬后衰则第一次只有 33 |
+    /// | B | 100（顶格），强度时钟是现在 | 100，且**不报错** | 上界夹在加之前会算出 105，撞检查约束直接失败 |
+    /// | C | 85（过了保护线），强度时钟半年前 | 90 | 不特判保护线会掉到 48——越强化越忘 |
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn reinforcement_decays_by_the_strength_clock_before_raising() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                let conversation_id = ConversationId::new();
+                let scope = MemoryScope::Person(person_id);
+                cleanup_scopes(&pool, person_id, conversation_id).await;
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+
+                let now = Utc::now();
+                let six_months_ago = now - Duration::days(180);
+                // (重要度, occurred_at, created_at, strength_updated_at)
+                let fixtures = [
+                    (60_i16, six_months_ago, six_months_ago, six_months_ago),
+                    (i16::from(MAX_MEMORY_IMPORTANCE), now, now, now),
+                    (
+                        i16::from(MEMORY_PROTECTED_IMPORTANCE) + 15,
+                        six_months_ago,
+                        six_months_ago,
+                        six_months_ago,
+                    ),
+                ];
+                let mut ids = Vec::new();
+                for (index, (importance, occurred_at, created_at, strength_at)) in
+                    fixtures.into_iter().enumerate()
+                {
+                    let id = MemoryId::new();
+                    query(
+                        "INSERT INTO yunxi_memories
+                            (id, scope_kind, scope_id, kind, content, importance, tags,
+                             occurred_at, created_at, strength_updated_at)
+                         VALUES ($1, 'person', $2, 'fact', $3, $4, '[]', $5, $6, $7)",
+                    )
+                    .bind(id.into_uuid())
+                    .bind(person_id.into_uuid())
+                    .bind(format!("强化顺序 fixture {index}"))
+                    .bind(importance)
+                    .bind(occurred_at)
+                    .bind(created_at)
+                    .bind(strength_at)
+                    .execute(&pool)
+                    .await
+                    .expect("fixture should persist");
+                    ids.push(id);
+                }
+
+                let read_back = |id: MemoryId| {
+                    let pool = pool.clone();
+                    async move {
+                        let row = query(
+                            "SELECT importance, occurred_at, created_at, strength_updated_at
+                             FROM yunxi_memories WHERE id = $1",
+                        )
+                        .bind(id.into_uuid())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("fixture should be readable");
+                        (
+                            row.try_get::<i16, _>("importance").expect("importance"),
+                            row.try_get::<chrono::DateTime<Utc>, _>("occurred_at")
+                                .expect("occurred_at"),
+                            row.try_get::<chrono::DateTime<Utc>, _>("created_at")
+                                .expect("created_at"),
+                            row.try_get::<chrono::DateTime<Utc>, _>("strength_updated_at")
+                                .expect("strength_updated_at"),
+                        )
+                    }
+                };
+
+                // A 第一次：decay(60, 半年) + 5 = 30 + 5 = 35。
+                assert!(
+                    PostgresMemoryStore::reinforce(&store, scope, ids[0], 5)
+                        .await
+                        .expect("reinforcement should succeed"),
+                    "强化必须命中那一行"
+                );
+                let (importance, occurred_at, created_at, strength_at) = read_back(ids[0]).await;
+                assert!(
+                    (34..=36).contains(&importance),
+                    "半年（正好一个半衰期）后先衰减再抬：期望 ≈35，实际 {importance}"
+                );
+                assert_eq!(
+                    occurred_at, six_months_ago,
+                    "occurred_at 是内容的时间，强化不该碰它"
+                );
+                assert_eq!(
+                    created_at, six_months_ago,
+                    "created_at 是落库的时间，强化不该碰它"
+                );
+                assert!(
+                    (strength_at - now).num_seconds().abs() < 60,
+                    "强度时钟要推进到现在，实际 {strength_at}"
+                );
+
+                // A 第二次：这一片"最近老在发生"，年龄不该再算一遍——期望 40，不是 22。
+                assert!(
+                    PostgresMemoryStore::reinforce(&store, scope, ids[0], 5)
+                        .await
+                        .expect("second reinforcement should succeed"),
+                    "第二次强化也该命中"
+                );
+                let (importance, ..) = read_back(ids[0]).await;
+                assert!(
+                    (39..=41).contains(&importance),
+                    "第二次强化不该再按半年前衰减一次：期望 ≈40，实际 {importance}"
+                );
+
+                // B：顶格 + 增益。夹在加之前会算出 105，撞 `importance BETWEEN 0 AND 100`。
+                assert!(
+                    PostgresMemoryStore::reinforce(&store, scope, ids[1], 5)
+                        .await
+                        .expect("顶格记忆的强化不该失败"),
+                    "顶格那一行也要被命中"
+                );
+                let (importance, ..) = read_back(ids[1]).await;
+                assert_eq!(
+                    importance,
+                    i16::from(MAX_MEMORY_IMPORTANCE),
+                    "上界必须夹在加完之后"
+                );
+
+                // C：过了保护线就是"永远不该忘"，衰减那一步要跳过。
+                assert!(
+                    PostgresMemoryStore::reinforce(&store, scope, ids[2], 5)
+                        .await
+                        .expect("protected reinforcement should succeed"),
+                    "保护线以上那一行也要被命中"
+                );
+                let (importance, ..) = read_back(ids[2]).await;
+                assert_eq!(
+                    importance,
+                    i16::from(MEMORY_PROTECTED_IMPORTANCE) + 20,
+                    "保护线以上的记忆强化时不该先衰减（85 + 5 = 90）"
+                );
+            });
+    }
 
     /// 稳定事实会**滑出"最近窗口"**，而档案不会；档案也不随保留期老去。
     ///

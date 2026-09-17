@@ -552,6 +552,21 @@ pub fn promoted_draft(
 /// [`TraceTuning::memory_strength_half_life`] 朝零衰减，于是"淡忘"发生在
 /// "删除"之前——过了 [`crate::MEMORY_PROTECTED_IMPORTANCE`] 的那条不在此列，
 /// 那是"永远不该忘"的意思。
+///
+/// # `elapsed` 从哪来
+///
+/// **从"这条强度上一次被重算"到现在的距离**，不是从事情发生到现在。
+/// 一条记忆身上有三个时刻，它们回答的是三个不同的问题，不可互换：
+///
+/// - `occurred_at`：这件事**发生**在什么时候——衡量内容有多旧，用来排序、
+///   算新鲜度、判保留期；
+/// - `created_at`：这条记忆**落库**在什么时候——不可变，只在缺失时兜底；
+/// - `strength_updated_at`：这条强度**最后一次被重算**在什么时候——每次强化
+///   都会推进它，**衰减只认它**。
+///
+/// 拿 `occurred_at` 当衰减起点，等于把"很久以前发生、但最近被反复召回"的记忆
+/// 按全部年龄一次抹掉，[`reinforced_strength`] 抬起来的那一档白抬。宿主侧的
+/// 列语义与写入顺序见 [`crate::ports::MemoryStore::reinforce`]。
 #[must_use]
 pub fn decayed_strength(importance: u8, elapsed: Duration, tuning: TraceTuning) -> u8 {
     if importance >= crate::MEMORY_PROTECTED_IMPORTANCE {
