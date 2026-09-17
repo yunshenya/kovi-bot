@@ -694,6 +694,33 @@ impl MindSnapshotRequest {
         })
     }
 
+    /// **主动开口那条路用：没有入站事件，落点是某个人。**
+    ///
+    /// 那条路不由事件驱动——她就是想找某个人说话——所以没有来信正文可当检索词，
+    /// 也没有会话作用域。作用域取 `Person`，检索词留空（`mind` 那边按"没有查询词"
+    /// 退化到按显著度取，与离线念头同一条口径）。
+    pub fn for_person(
+        person_id: PersonId,
+        limits: MindSnapshotLimits,
+        influence_mode: MindInfluenceMode,
+    ) -> Result<Self, MindValidationError> {
+        limits.validate()?;
+        Ok(Self {
+            event_id: EventId::new(),
+            event_scope: EventScope::Person { person_id },
+            person_id: Some(person_id),
+            conversation_id: None,
+            query: String::new(),
+            topic: None,
+            at: Utc::now(),
+            // 私聊作用域：她的自我看法与这个人的私有状态都该看见。
+            include_private_person_state: true,
+            limits,
+            influence_mode,
+            self_efficacy: crate::SelfEfficacyEvidence::default(),
+        })
+    }
+
     /// Builds the snapshot request for a host-generated autonomous heartbeat.
     /// Such an event is scoped to a conversation and therefore has no sender
     /// field; a direct conversation may provide its already-resolved person so

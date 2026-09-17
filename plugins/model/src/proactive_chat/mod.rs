@@ -514,7 +514,7 @@ impl ProactiveChatManager {
             mind_signals.open_curiosity_salience,
         )
         .await;
-        yunxi::proactive::project_private_opportunity(
+        let request = yunxi::proactive::project_private_request(
             person_id,
             &peer,
             &personality,
@@ -524,9 +524,29 @@ impl ProactiveChatManager {
             Local::now(),
             crate::model::utils::model_load_percent(),
             yunxi::proactive::configured_tuning(),
-        )
-        .map(|opportunity| opportunity.map(|opportunity| (opportunity, mind_signals)))
-        .map_err(Into::into)
+        )?;
+        // **判定在 Core 里**：她自己的状态（情绪、人格、关系、未结之事、预期
+        // 压力、念头）只有 runtime 有，宿主这边算不出来。宿主只出候选。
+        let Some(bridge) = &self.yunxi_bridge else {
+            kovi::log::debug!("Yunxi proactive decision skipped: Core bridge is unavailable");
+            return Ok(None);
+        };
+        match bridge.decide_initiative(request).await {
+            Some(Ok(yunxi_core::ProactiveDecision::ReachOut(opportunity))) => {
+                Ok(Some((opportunity, mind_signals)))
+            }
+            Some(Ok(yunxi_core::ProactiveDecision::Silent(reason))) => {
+                kovi::log::debug!("Yunxi proactive decision stayed silent: {reason:?}");
+                Ok(None)
+            }
+            Some(Err(error)) => {
+                kovi::log::warn!("Yunxi proactive decision was rejected: {error}");
+                Ok(None)
+            }
+            // 通道关闭或应答丢失：这一轮不开口。主动开口本来就可以被放弃，
+            // 不该因为它把主动循环带崩。
+            None => Ok(None),
+        }
     }
 
     /// 这次主动接触用消息还是电话。

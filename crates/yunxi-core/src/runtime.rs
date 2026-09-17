@@ -305,7 +305,8 @@ impl RuntimeHandle {
                     RuntimeCommand::BeginDataErasure { .. }
                     | RuntimeCommand::EndDataErasure { .. }
                     | RuntimeCommand::BeginConversationDataErasure { .. }
-                    | RuntimeCommand::EndConversationDataErasure { .. } => {
+                    | RuntimeCommand::EndConversationDataErasure { .. }
+                    | RuntimeCommand::Initiative { .. } => {
                         unreachable!("submit only sends event commands")
                     }
                 })
@@ -320,7 +321,8 @@ impl RuntimeHandle {
                     RuntimeCommand::BeginDataErasure { .. }
                     | RuntimeCommand::EndDataErasure { .. }
                     | RuntimeCommand::BeginConversationDataErasure { .. }
-                    | RuntimeCommand::EndConversationDataErasure { .. },
+                    | RuntimeCommand::EndConversationDataErasure { .. }
+                    | RuntimeCommand::Initiative { .. },
                 )) => unreachable!("submit only sends event commands"),
             }
         }
@@ -453,6 +455,26 @@ impl RuntimeHandle {
             .await
             .map_err(|_| DataErasureError::AcknowledgementDropped)
     }
+
+    /// **请她判定"现在要不要主动找这个人说话"。**
+    ///
+    /// 判定用的是 runtime 手里的真实状态（表达系统、校准读数、预期压力、未结
+    /// 之事、目标、关系、念头），宿主只把候选端过来。runtime 关闭或应答丢失时
+    /// 返回 `None`——宿主按"这次不开口"处理，而不是当成一次故障。
+    pub async fn decide_initiative(
+        &self,
+        request: crate::proactive::InitiativeRequest,
+    ) -> Option<Result<crate::ProactiveDecision, crate::ProactiveValidationError>> {
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.sender
+            .send(RuntimeCommand::Initiative {
+                request: Box::new(request),
+                acknowledge,
+            })
+            .await
+            .ok()?;
+        acknowledged.await.ok()
+    }
 }
 
 fn bounded_conversation_ids<I>(conversation_ids: I) -> Result<Vec<ConversationId>, DataErasureError>
@@ -494,6 +516,12 @@ enum RuntimeCommand {
     EndConversationDataErasure {
         conversation_ids: Vec<ConversationId>,
         acknowledge: oneshot::Sender<usize>,
+    },
+    /// **一次主动开口判定。** 她自己的状态在 runtime 里，宿主要在那边判定。
+    Initiative {
+        request: Box<crate::proactive::InitiativeRequest>,
+        acknowledge:
+            oneshot::Sender<Result<crate::ProactiveDecision, crate::ProactiveValidationError>>,
     },
 }
 
@@ -1044,6 +1072,105 @@ impl CognitiveRuntime {
     #[must_use]
     pub const fn calibration(&self) -> &crate::CalibrationLedger {
         &self.calibration
+    }
+
+    /// **主动开口的判定，用她自己的状态。**
+    ///
+    /// 这条路以前是宿主拿着候选直接调 Core 的策略函数，而她"那一半"状态全是默认
+    /// 值：同一张表达权重表取 `with_defaults()`，情绪、人格、关系、未结之事、预期
+    /// 压力、念头压力一律为空。于是"她主不主动找人"与"她回不回话"名义上共用一套
+    /// 判据，实际量的是两个不同的东西。
+    ///
+    /// 现在判定发生在 Runtime 里：表达系统、校准读数、预期账本、未结之事、目标、
+    /// 关系、念头都是**这一份真实状态**，宿主只负责把候选端过来（它手里才有
+    /// "谁最近有动静""关系等级""记忆锚点"这些宿主侧事实）。
+    ///
+    /// 落点是**一个人**：主动开口总是冲着某个具体的人去的，所以作用域取
+    /// `Person(person_id)`，与私聊那条路一致。
+    pub async fn decide_initiative(
+        &mut self,
+        request: &crate::proactive::InitiativeRequest,
+    ) -> Result<crate::ProactiveDecision, crate::ProactiveValidationError> {
+        let now = Utc::now();
+        let person_id = request.person_id;
+        let owner = Owner::Person(person_id);
+        let scope = crate::executive::ExecutiveScope::Person { person_id };
+        let mut context = crate::InitiativeContext {
+            affect: self.cognitive.affect(),
+            personality: None,
+            // 判定与复盘读的是同一本账：她对自己判断力的把握只有这一个出处。
+            self_assurance: self.calibration.self_assessment(now),
+            relation: None,
+            activations: &[],
+            goals: &[],
+            pending_expectations: self.executive.pending_expectation_count_for(&scope),
+            pending_expectation_ids: &[],
+            conversation: None,
+            prediction_pressure: self.predictions.pressure_for(&scope, now),
+            thought_pressure: crate::thought::expression_pressure(
+                &self.offline_thoughts,
+                now,
+                self.thought_tuning,
+            ),
+        };
+        let mut activations = Vec::new();
+        let mut goals = Vec::new();
+        if let Some(services) = self.services.clone() {
+            // 情绪与关系：**按人读**，不读"上一轮那个人的"。主动开口没有事件，
+            // 聚合里那份 per-turn 的副本属于上一次互动，可能根本是另一个人。
+            if let Ok(affect) = services.affect.get(person_id).await {
+                context.affect = affect;
+            }
+            context.relation = services.relations.get(person_id).await.ok().flatten();
+            if let Ok(listed) = services.open_loops.list(&owner, RECALL_LIMIT).await {
+                let unfinished = listed
+                    .into_iter()
+                    .filter(|open_loop| open_loop.lifecycle_at(now).is_unfinished())
+                    .collect::<Vec<_>>();
+                // 没有"这一轮说了什么"，所以相关度按到期与显著度算——与离线念头
+                // 同一条口径。
+                activations = crate::activate_open_loops(
+                    &unfinished,
+                    "",
+                    now,
+                    self.expression.parameters().open_loop,
+                );
+            }
+            if let Ok(listed) = services.goals.list(&owner, RECALL_LIMIT).await {
+                goals = listed
+                    .into_iter()
+                    .filter(|goal| !goal.state().is_terminal())
+                    .collect();
+            }
+        }
+        let expectation_ids = self
+            .executive
+            .pending_expectation_ids_for(&scope, MAX_PENDING_EXPECTATION_IDS);
+        context.activations = &activations;
+        context.goals = &goals;
+        context.pending_expectation_ids = &expectation_ids;
+        // 人格倾向来自自模型（宿主拥有的那一半），与入站那条路同一个请求类型：
+        // 没有自模型时是 `None`，判定只按当下状态走。
+        if let Some(mind) = self.mind.as_ref()
+            && mind.influence_mode != MindInfluenceMode::Disabled
+            && let Ok(request) =
+                crate::MindSnapshotRequest::for_person(person_id, mind.limits, mind.influence_mode)
+        {
+            let request = request.with_self_efficacy(self.self_efficacy);
+            if let Ok(Ok(snapshot)) = timeout(mind.timeout, mind.provider.snapshot(&request)).await
+            {
+                context.personality = snapshot
+                    .self_model()
+                    .map(crate::PersonalityFactors::from_snapshot);
+            }
+        }
+        crate::ProactiveSystem.decide_with_state(
+            request.context,
+            std::slice::from_ref(&request.candidate),
+            request.tuning,
+            &self.expression,
+            context,
+        )
     }
 
     /// 她此刻对自己判断力的把握（算出来的，见 [`crate::calibration`]）。
@@ -2907,7 +3034,8 @@ impl CognitiveRuntime {
             RuntimeCommand::BeginDataErasure { .. }
             | RuntimeCommand::EndDataErasure { .. }
             | RuntimeCommand::BeginConversationDataErasure { .. }
-            | RuntimeCommand::EndConversationDataErasure { .. } => false,
+            | RuntimeCommand::EndConversationDataErasure { .. }
+            | RuntimeCommand::Initiative { .. } => false,
         })
     }
 
@@ -3030,6 +3158,13 @@ impl CognitiveRuntime {
                     acknowledge,
                 } => {
                     let _ = acknowledge.send(self.data_erasure.end_conversations(conversation_ids));
+                }
+                RuntimeCommand::Initiative {
+                    request,
+                    acknowledge,
+                } => {
+                    let decision = self.decide_initiative(&request).await;
+                    let _ = acknowledge.send(decision);
                 }
             }
         }
@@ -13998,6 +14133,104 @@ mod tests {
         assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "到点就该真的想一想");
         let _ = seen;
+    }
+
+    /// **主动开口的判定看见的是她自己真实的状态。**
+    ///
+    /// 这条路以前由宿主拿着候选直接调策略函数，她"那一半"（情绪、人格、关系、
+    /// 未结之事、没结算的预期、预测压力、念头）全是默认值——于是"她心里正压着
+    /// 事"对她主不主动找人完全没有影响。这条用例钉住的是接线本身：同一个人、
+    /// 同一个候选，只因为**他名下多了一件没做完的事**，显著度就不一样了。
+    #[tokio::test]
+    async fn initiative_reads_her_real_state_instead_of_defaults() {
+        let person_id = PersonId::new();
+        let person = Owner::Person(person_id);
+        let services = CoreServices::with_model(FakeModel)
+            .with_affect(Arc::new(TestAffectStore::default()))
+            .with_relations(Arc::new(TestRelationStore::default()))
+            .with_open_loops(Arc::new(TestOpenLoopStore::default()));
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let request = || {
+            crate::InitiativeRequest::new(
+                person_id,
+                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
+                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
+                    .expect("valid candidate"),
+                crate::ProactiveTuning::default(),
+            )
+        };
+        let salience = |decision: Result<
+            crate::ProactiveDecision,
+            crate::ProactiveValidationError,
+        >| match decision {
+            Ok(crate::ProactiveDecision::ReachOut(opportunity)) => opportunity.salience(),
+            other => panic!("这个候选应当过线：{other:?}"),
+        };
+
+        let without = salience(runtime.decide_initiative(&request()).await);
+
+        // 他名下一件**到点且没做完**的事：它该实打实地抬她的冲动。
+        let draft = OpenLoopDraft::new(person, OpenLoopKind::FollowUp, "他说过今晚告诉我面试结果")
+            .expect("valid draft")
+            .with_salience(90)
+            .expect("valid salience")
+            .with_due_at(Some(Utc::now() - chrono::Duration::hours(2)));
+        let pending = OpenLoop::from_draft(
+            OpenLoopId::new(),
+            &draft,
+            Utc::now() - chrono::Duration::hours(3),
+        )
+        .expect("valid open loop");
+        let store = TestOpenLoopStore::with_loops(vec![pending]);
+        let services = CoreServices::with_model(FakeModel)
+            .with_affect(Arc::new(TestAffectStore::default()))
+            .with_relations(Arc::new(TestRelationStore::default()))
+            .with_open_loops(Arc::new(store));
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let with_state = salience(runtime.decide_initiative(&request()).await);
+        assert!(
+            with_state > without,
+            "同一件未结之事该抬高主动开口的冲动：{without} -> {with_state}"
+        );
+    }
+
+    /// **这条问题走的是通道**：宿主只有 `RuntimeHandle`，判定必须发生在
+    /// runtime 自己那条循环里。通道关掉或应答丢失时返回 `None`（宿主按"不开口"
+    /// 处理），而不是永远挂着。
+    #[tokio::test]
+    async fn the_initiative_question_travels_through_the_runtime_channel() {
+        let person_id = PersonId::new();
+        let services = CoreServices::with_model(FakeModel);
+        let (handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let pump = tokio::spawn(async move {
+            loop {
+                match runtime.wait_for_work().await {
+                    crate::runtime::Waited::Closed => break,
+                    crate::runtime::Waited::Event(_) | crate::runtime::Waited::Ticked(_) => {}
+                }
+            }
+        });
+        let decision = handle
+            .decide_initiative(crate::InitiativeRequest::new(
+                person_id,
+                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
+                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
+                    .expect("valid candidate"),
+                crate::ProactiveTuning::default(),
+            ))
+            .await;
+        assert!(
+            matches!(decision, Some(Ok(crate::ProactiveDecision::ReachOut(_)))),
+            "判定该从 runtime 里回来：{decision:?}"
+        );
+        pump.abort();
+        drop(handle);
     }
 
     /// **校准账本要能扛过一次重启。**

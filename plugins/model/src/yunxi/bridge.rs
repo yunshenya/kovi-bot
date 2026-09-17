@@ -1283,6 +1283,21 @@ impl CoreBridge {
         self.runtime.submit(event).await
     }
 
+    /// **请 Core 判定"现在要不要主动找这个人说话"。**
+    ///
+    /// 判定在 Core 那条循环里发生：表达系统、校准读数、预期压力、未结之事、
+    /// 目标、关系、念头都是它手里的真实状态。宿主只把候选端过去——那是它才有的
+    /// 事实（谁最近有动静、关系等级、记忆锚点）。
+    ///
+    /// 通道关闭或应答丢失时返回 `None`：调用方按"这次不开口"处理。主动开口本来
+    /// 就是可以被放弃的一轮，不该因为它把主循环带崩。
+    pub(crate) async fn decide_initiative(
+        &self,
+        request: yunxi_core::InitiativeRequest,
+    ) -> Option<Result<yunxi_core::ProactiveDecision, yunxi_core::ProactiveValidationError>> {
+        self.runtime.decide_initiative(request).await
+    }
+
     /// Submit one autonomous conversation turn. The caller has already
     /// claimed the conversation in the host-side autonomous registry; Core
     /// still applies its normal event queue, attention, planner, arbiter, and

@@ -12,9 +12,8 @@ use crate::yunxi::bot_state::BotPersonality;
 use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
 use chrono::{DateTime, Local};
 use yunxi_core::{
-    AffectStore, MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate, ProactiveContext,
-    ProactiveDecision, ProactiveOpportunity, ProactiveSystem, ProactiveTuning,
-    ProactiveValidationError,
+    AffectStore, InitiativeRequest, MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate,
+    ProactiveContext, ProactiveTuning, ProactiveValidationError,
 };
 
 const MAX_PROJECTED_MEMORIES: usize = 16;
@@ -114,13 +113,17 @@ impl PeerSignals {
     }
 }
 
-/// 把"她此刻的状态 + 这个人的关系 + 最近的记忆锚点"折成 Core 的候选并判定。
+/// 把"这个人此刻的样子 + 他名下最近的记忆锚点"折成 Core 的候选与判定输入。
 ///
-/// 参数偏多是有意的：这是一个**纯投影**（不碰存储、不发模型），每一项都是调用方
-/// 已经解析好的事实，平铺出来比再包一层只有字段的结构体更好读、也更好单测——
-/// 同文件的 `ProactiveCandidate::new` 出于同样的理由保留了这个例外。
+/// **它只做投影**：不碰存储、不发模型、也不判定。判定发生在 Core 的 runtime 里
+/// （见 `CoreBridge::decide_initiative`）——她自己的状态（情绪、人格、关系、未结
+/// 之事、预期压力、念头）只有那边有，宿主这边算不出来。
+///
+/// 参数偏多是有意的：每一项都是调用方已经解析好的事实，平铺出来比再包一层只有
+/// 字段的结构体更好读、也更好单测——同文件的 `ProactiveCandidate::new` 出于同样
+/// 的理由保留了这个例外。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn project_private_opportunity(
+pub(crate) fn project_private_request(
     person_id: PersonId,
     peer: &PeerSignals,
     personality: &BotPersonality,
@@ -130,7 +133,7 @@ pub(crate) fn project_private_opportunity(
     now: DateTime<Local>,
     system_load: u8,
     tuning: ProactiveTuning,
-) -> Result<Option<ProactiveOpportunity>, ProactiveValidationError> {
+) -> Result<InitiativeRequest, ProactiveValidationError> {
     let mut signals = project_signals(memories, now);
     signals.memory_salience = signals.memory_salience.max(mind_salience);
     let idle_hours = peer
@@ -150,11 +153,9 @@ pub(crate) fn project_private_opportunity(
         + u16::from(personality.social_confidence.min(10)))
         * 5) as u8;
     let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?;
-
-    match ProactiveSystem.decide_with(context, &[candidate], tuning)? {
-        ProactiveDecision::ReachOut(opportunity) => Ok(Some(opportunity)),
-        ProactiveDecision::Silent(_) => Ok(None),
-    }
+    Ok(InitiativeRequest::new(
+        person_id, context, candidate, tuning,
+    ))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -202,11 +203,11 @@ fn is_grounded_memory(memory: &MessageAnchor) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MotiveScoringConfig, PeerSignals, project_private_opportunity};
+    use super::{MotiveScoringConfig, PeerSignals, project_private_request};
     use crate::yunxi::bot_state::BotPersonality;
     use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
     use chrono::{Duration, Local};
-    use yunxi_core::{MemoryKind, PersonId, ProactiveMotive, ProactiveTuning};
+    use yunxi_core::{MemoryKind, PersonId, ProactiveTuning};
 
     fn personality() -> BotPersonality {
         BotPersonality {
@@ -256,10 +257,16 @@ mod tests {
         }
     }
 
+    /// **投影只带事实，不带判定。**
+    ///
+    /// 这条以前断言的是"动机是 Share"——那是 Core 的策略结论。判定搬回 runtime
+    /// 之后，宿主这一层该被钉住的是它真正负责的那件事：一条够重但不新近的记忆锚点
+    /// 让 `memory_salience` 抬起来、而 `recent_event_salience` 保持为 0（72 小时
+    /// 之外不算"刚发生的事"）。动机由 Core 按这些事实去挑，见 `proactive::tests`。
     #[test]
-    fn natural_language_content_does_not_override_structured_signal_type() {
+    fn projection_carries_grounding_facts_without_deciding() {
         let now = Local::now();
-        let opportunity = project_private_opportunity(
+        let request = project_private_request(
             PersonId::new(),
             &peer(now),
             &personality(),
@@ -270,85 +277,77 @@ mod tests {
             0,
             ProactiveTuning::default(),
         )
-        .expect("valid projection")
-        .expect("grounded opportunity");
-        assert_eq!(opportunity.motive(), ProactiveMotive::Share);
+        .expect("valid projection");
+        assert_eq!(request.candidate.memory_salience(), 80);
+        assert_eq!(
+            request.candidate.recent_event_salience(),
+            0,
+            "九十六小时前的锚点不是\"刚发生的事\""
+        );
     }
 
     #[test]
-    fn profile_without_grounded_memory_stays_silent() {
+    fn profile_without_grounded_memory_carries_no_signal() {
         let now = Local::now();
-        assert!(
-            project_private_opportunity(
-                PersonId::new(),
+        let request = project_private_request(
+            PersonId::new(),
+            &peer(now),
+            &personality(),
+            &[],
+            0,
+            0,
+            now,
+            0,
+            ProactiveTuning::default(),
+        )
+        .expect("valid projection");
+        assert_eq!(request.candidate.memory_salience(), 0);
+        assert_eq!(request.candidate.recent_event_salience(), 0);
+        assert_eq!(request.candidate.wellbeing_salience(), 0);
+    }
+
+    #[test]
+    fn active_mind_salience_reaches_the_candidate_while_shadow_does_not() {
+        let now = Local::now();
+        let person_id = PersonId::new();
+        let project = |mind_salience: u8| {
+            project_private_request(
+                person_id,
                 &peer(now),
                 &personality(),
                 &[],
-                0,
+                mind_salience,
                 0,
                 now,
                 0,
                 ProactiveTuning::default(),
             )
             .expect("valid projection")
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn active_mind_salience_can_ground_a_candidate_while_shadow_cannot() {
-        let now = Local::now();
-        let person_id = PersonId::new();
-        let shadow = project_private_opportunity(
-            person_id,
-            &peer(now),
-            &personality(),
-            &[],
-            0,
-            0,
-            now,
-            0,
-            ProactiveTuning::default(),
-        )
-        .expect("valid shadow projection");
-        let active = project_private_opportunity(
-            person_id,
-            &peer(now),
-            &personality(),
-            &[],
-            80,
-            0,
-            now,
-            0,
-            ProactiveTuning::default(),
-        )
-        .expect("valid active projection");
-
-        assert!(shadow.is_none());
-        assert!(active.is_some());
+        };
+        assert_eq!(project(0).candidate.memory_salience(), 0);
+        assert_eq!(project(80).candidate.memory_salience(), 80);
     }
 
     /// 她自己主动发出去的开场白不是"新事实"，不能拿它给自己找下一个开口理由。
     #[test]
-    fn her_own_proactive_lines_cannot_ground_a_new_reach_out() {
+    fn her_own_proactive_lines_ground_nothing() {
         let now = Local::now();
         let mut anchor = memory(now, "主动发起话题: 今天天气不错呀", 60);
         anchor.proactive = true;
-        assert!(
-            project_private_opportunity(
-                PersonId::new(),
-                &peer(now),
-                &personality(),
-                &[anchor],
-                0,
-                0,
-                now,
-                0,
-                ProactiveTuning::default(),
-            )
-            .expect("valid projection")
-            .is_none()
-        );
+        let request = project_private_request(
+            PersonId::new(),
+            &peer(now),
+            &personality(),
+            &[anchor],
+            0,
+            0,
+            now,
+            0,
+            ProactiveTuning::default(),
+        )
+        .expect("valid projection");
+        assert_eq!(request.candidate.memory_salience(), 0);
+        assert_eq!(request.candidate.recent_event_salience(), 0);
     }
 
     /// 配置默认值必须与 Core 的默认判据表逐项一致。

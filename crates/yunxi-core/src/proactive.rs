@@ -481,10 +481,16 @@ pub enum ProactiveDecision {
 
 /// 主动开口判定里"她自己那一半"的状态。
 ///
-/// 它和入站那条路读的是同一批东西：此刻的情绪、以及稳定的人格倾向。分开成
-/// 一个类型只是为了让 `decide_with_state` 的参数表还读得下去。
+/// **它和入站那条路读的是同一批东西**：此刻的情绪、稳定的人格倾向、她对这个人的
+/// 关系、手上没做完的事、没结算的预期、刚被现实打脸留下的压力、以及她自己的念头。
+/// 在此之前，这条路上的后五项在 Core 里恒为空——宿主手里只有候选和它自己的几个
+/// 读数，于是"她心里正压着事"对她主不主动开口完全没有影响。
+///
+/// 这些字段**由 Runtime 填**（见 [`crate::CognitiveRuntime::decide_initiative`]），
+/// 宿主只负责把候选端过来。`Default` 是给测试与"没有运行时状态"的宿主用的，
+/// 生产路径不再经过它。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct InitiativeContext {
+pub struct InitiativeContext<'a> {
     /// 她此刻的情绪。默认值是中性的——但没有情绪信息时判定照样成立。
     pub affect: AffectState,
     /// 她稳定的人格倾向；`None` = 没有自模型。
@@ -492,43 +498,70 @@ pub struct InitiativeContext {
     /// 她对自己判断力的把握（由 [`crate::CalibrationLedger`] 算出来）。
     /// 默认"不做判断"，不影响判定。
     pub self_assurance: crate::SelfAssessment,
+    /// 她与这个人的关系。
+    pub relation: Option<crate::planner::RelationState>,
+    /// 这个人名下正被激活的未结之事（见 [`crate::activate_open_loops`]）。
+    pub activations: &'a [crate::OpenLoopActivation],
+    /// 这个人名下没做完的目标。
+    pub goals: &'a [crate::Goal],
+    /// 这个人名下没结算的预期条数与具体所指。
+    pub pending_expectations: usize,
+    pub pending_expectation_ids: &'a [crate::ExpectationId],
+    /// 她跟他的会话快照（有的话）。
+    pub conversation: Option<&'a crate::ConversationSnapshot>,
+    /// 这个作用域里尚未消退的预测误差压力。
+    pub prediction_pressure: f32,
+    /// 她此刻那些念头折出来的压力（见 [`crate::thought::expression_pressure`]）。
+    pub thought_pressure: f32,
+}
+
+/// **一次主动开口判定的完整输入**（宿主 → Runtime）。
+///
+/// 宿主能提供的是"谁值得被找"这件事的宿主侧事实：候选（关系等级、好奇、记忆与
+/// 近期事件的显著度、闲了多久）与它自己的三道闸门（全局冷却、当日配额、负载），
+/// 加上判据表。**她自己的状态不在这个结构里**——那是 Runtime 的事，由
+/// [`crate::CognitiveRuntime::decide_initiative`] 从真实状态里取。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitiativeRequest {
+    /// 落点。一次判定只针对一个人：动作、关系、未结之事都挂在他名下。
+    pub person_id: crate::PersonId,
+    /// 宿主的三道闸门与它自己的读数。
+    pub context: ProactiveContext,
+    /// 这个人的候选信号。
+    pub candidate: ProactiveCandidate,
+    /// 判据表（宿主从配置折进来）。
+    pub tuning: ProactiveTuning,
+}
+
+impl InitiativeRequest {
+    #[must_use]
+    pub const fn new(
+        person_id: crate::PersonId,
+        context: ProactiveContext,
+        candidate: ProactiveCandidate,
+        tuning: ProactiveTuning,
+    ) -> Self {
+        Self {
+            person_id,
+            context,
+            candidate,
+            tuning,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProactiveSystem;
 
 impl ProactiveSystem {
-    /// 用**默认判据表**判定。留着它是因为多数调用方（含测试）只关心"该不该开口"，
-    /// 而默认值就是搬进配置之前的那些常量。
-    pub fn decide(
-        &self,
-        context: ProactiveContext,
-        candidates: &[ProactiveCandidate],
-    ) -> Result<ProactiveDecision, ProactiveValidationError> {
-        self.decide_with(context, candidates, ProactiveTuning::default())
-    }
-
-    /// 用宿主给定的判据表判定。
-    ///
-    /// 判据表由宿主从配置折成 [`ProactiveTuning`] 传进来——Core 不读配置文件，
-    /// "阈值是多少"因此只有一个答案（配置），而打分仍然可以在没有配置、没有数据库的
-    /// 情况下被单测覆盖。
-    pub fn decide_with(
-        &self,
-        context: ProactiveContext,
-        candidates: &[ProactiveCandidate],
-        tuning: ProactiveTuning,
-    ) -> Result<ProactiveDecision, ProactiveValidationError> {
-        self.decide_with_state(
-            context,
-            candidates,
-            tuning,
-            &crate::ExpressionSystem::with_defaults(),
-            InitiativeContext::default(),
-        )
-    }
-
     /// 用宿主给定的判据表**和**她自己的状态判定。
+    ///
+    /// **这是主动开口唯一的判定入口。** 以前还有两个"用默认状态"的便利版本，
+    /// 而生产路径走的正是它们：同一张表达权重表取的是 `with_defaults()`，情绪、
+    /// 人格、关系、未结之事、预期压力全是默认值——于是"她主动找人的门槛"与
+    /// "她回话的门槛"名义上共用一套判据，实际上量的是两个不同的东西。
+    /// 现在 Runtime 拿自己的表达系统与真实状态调这一个入口（见
+    /// [`crate::CognitiveRuntime::decide_initiative`]）。
     ///
     /// `expression` 与 `state` 就是入站那条路用的同一套东西：同一个
     /// [`crate::CognitiveParameters`]、同一张 [`crate::ExpressionWeights`]、同一组
@@ -540,7 +573,7 @@ impl ProactiveSystem {
         candidates: &[ProactiveCandidate],
         tuning: ProactiveTuning,
         expression: &crate::ExpressionSystem,
-        state: InitiativeContext,
+        state: InitiativeContext<'_>,
     ) -> Result<ProactiveDecision, ProactiveValidationError> {
         tuning.validate()?;
         if candidates.len() > MAX_PROACTIVE_CANDIDATES {
@@ -619,23 +652,16 @@ impl ProactiveSystem {
                     affect,
                     personality: state.personality,
                     self_assurance: state.self_assurance,
-                    // **以下五项在这里恒为空**，因为这条路由宿主驱动，而宿主手里
-                    // 只有候选（`ProactiveCandidate`）与它自己的几个读数，没有
-                    // Core 的运行时状态。代价是明确的：主动开口时"她手上有没结算的
-                    // 预期"、"有没有没做完的目标"、"有没有正被激活的未结之事"、
-                    // "刚被现实打脸没有"这四个信号一律为 0，只有候选自带的
-                    // grounding / familiarity / curiosity / idle 与情绪（仅
-                    // social_energy）参与打分。要接上需要宿主把运行时句柄带进来
-                    // （或在 `ProactiveCandidate` 上补这几个信号），那是宿主侧的
-                    // 一轮改动，不是这里能补的。
-                    relation: None,
-                    activations: &[],
-                    goals: &[],
-                    pending_expectations: 0,
-                    pending_expectation_ids: &[],
-                    conversation: None,
-                    prediction_pressure: 0.0,
-                    thought_pressure: 0.0,
+                    // 这五项现在是**真值**：Runtime 在判定之前把它们从自己的状态
+                    // 与端口里取出来（见 [`crate::CognitiveRuntime::decide_initiative`]）。
+                    relation: state.relation,
+                    activations: state.activations,
+                    goals: state.goals,
+                    pending_expectations: state.pending_expectations,
+                    pending_expectation_ids: state.pending_expectation_ids,
+                    conversation: state.conversation,
+                    prediction_pressure: state.prediction_pressure,
+                    thought_pressure: state.thought_pressure,
                     now,
                 },
                 verdict,
@@ -1013,6 +1039,24 @@ fn validate_score(field: &'static str, value: u8) -> Result<(), ProactiveValidat
 mod tests {
     use super::*;
 
+    /// 用例走**与生产同一个入口**：`decide_with_state`。
+    ///
+    /// 判据表与表达系统用默认值、她自己的状态留空——这几个用例问的是策略本身
+    /// （候选筛选、宿主闸门、门槛），不是"她的状态怎么进来"。后者由
+    /// `runtime::tests` 里那条端到端用例回答。
+    fn decide(
+        context: ProactiveContext,
+        candidates: &[ProactiveCandidate],
+    ) -> Result<ProactiveDecision, ProactiveValidationError> {
+        ProactiveSystem.decide_with_state(
+            context,
+            candidates,
+            ProactiveTuning::default(),
+            &crate::ExpressionSystem::with_defaults(),
+            InitiativeContext::default(),
+        )
+    }
+
     /// 门槛用**宿主线上真正用的那个数**（`plugins/model` 的 `MINIMUM_SALIENCE`），
     /// 否则这一组测试量的是一把不存在的尺子。
     fn context() -> ProactiveContext {
@@ -1239,9 +1283,7 @@ mod tests {
             ProspectiveSignal::new(open_loop, 80, true).expect("valid signal"),
         ));
         let other = candidate(PersonId::new());
-        let decision = ProactiveSystem
-            .decide(context(), &[other, due])
-            .expect("valid decision");
+        let decision = decide(context(), &[other, due]).expect("valid decision");
         let ProactiveDecision::ReachOut(opportunity) = decision else {
             panic!("due open loop should produce an opportunity");
         };
@@ -1255,13 +1297,13 @@ mod tests {
         let person = PersonId::new();
         let unavailable = candidate(person).with_availability(false);
         assert_eq!(
-            ProactiveSystem.decide(context(), &[unavailable]),
+            decide(context(), &[unavailable]),
             Ok(ProactiveDecision::Silent(
                 ProactiveSilenceReason::NoEligibleCandidate
             ))
         );
         assert_eq!(
-            ProactiveSystem.decide(
+            decide(
                 context().with_global_suppression(true, false),
                 &[candidate(person)]
             ),
@@ -1277,7 +1319,7 @@ mod tests {
         let relationship_only =
             ProactiveCandidate::new(person, 100, 100, 0, 0, 72).expect("valid candidate");
         assert_eq!(
-            ProactiveSystem.decide(context(), &[relationship_only]),
+            decide(context(), &[relationship_only]),
             Ok(ProactiveDecision::Silent(
                 ProactiveSilenceReason::NoGroundedSignal
             ))
@@ -1295,16 +1337,14 @@ mod tests {
         let ungrounded =
             ProactiveCandidate::new(person, 70, 100, 0, 0, 72).expect("valid candidate");
         assert_eq!(
-            ProactiveSystem.decide(context(), &[ungrounded]),
+            decide(context(), &[ungrounded]),
             Ok(ProactiveDecision::Silent(
                 ProactiveSilenceReason::NoGroundedSignal
             ))
         );
         // 只给一个最小锚点（记忆显著度 1），好奇这一支就成立。
         let grounded = ProactiveCandidate::new(person, 70, 100, 1, 0, 72).expect("valid candidate");
-        let decision = ProactiveSystem
-            .decide(context(), &[grounded])
-            .expect("valid decision");
+        let decision = decide(context(), &[grounded]).expect("valid decision");
         let ProactiveDecision::ReachOut(opportunity) = decision else {
             panic!("有锚点的好奇应当成立：{decision:?}");
         };
@@ -1350,9 +1390,8 @@ mod tests {
         // 同一个形状，但记忆锚点只刚够门槛——冲动明显更低。
         let barely_grounded =
             ProactiveCandidate::new(PersonId::new(), 70, 60, 50, 0, 4).expect("valid candidate");
-        let decision = ProactiveSystem
-            .decide(context(), &[barely_grounded, strongly_grounded])
-            .expect("valid decision");
+        let decision =
+            decide(context(), &[barely_grounded, strongly_grounded]).expect("valid decision");
         let ProactiveDecision::ReachOut(opportunity) = decision else {
             panic!("至少那条强的候选应当成立");
         };
@@ -1364,14 +1403,14 @@ mod tests {
     fn candidate_input_is_bounded_and_unique() {
         let person = PersonId::new();
         assert!(matches!(
-            ProactiveSystem.decide(context(), &[candidate(person), candidate(person)]),
+            decide(context(), &[candidate(person), candidate(person)]),
             Err(ProactiveValidationError::DuplicateCandidate { .. })
         ));
         let candidates = (0..=MAX_PROACTIVE_CANDIDATES)
             .map(|_| candidate(PersonId::new()))
             .collect::<Vec<_>>();
         assert!(matches!(
-            ProactiveSystem.decide(context(), &candidates),
+            decide(context(), &candidates),
             Err(ProactiveValidationError::TooManyCandidates { .. })
         ));
     }
