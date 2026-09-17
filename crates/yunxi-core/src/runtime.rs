@@ -15349,9 +15349,9 @@ mod tests {
             "{maintenance_lines}"
         );
         assert_eq!(
-            maintenance.spend().model_calls,
+            maintenance.spend().tool_calls,
             0,
-            "衰减、过期、清理都是纯算术，一次模型都不该花"
+            "维护那一拍只读状态与账本：工具与模型都不该动"
         );
         // 十三个小时没人说话：Idle——整理与复盘照跑，省下的是模型的钱。
         assert_eq!(runtime.activity_state(quiet), crate::ActivityState::Idle);

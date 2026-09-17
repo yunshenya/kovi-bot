@@ -15,8 +15,13 @@
 //! 1. **Runtime 只调度，不做思考。** 这个模块决定"该不该跑、跑得起跑不起"，至于
 //!    跑什么，是各领域自己的事（`memory` 的衰减、`open_loop` 的复盘、`calibration`
 //!    的重算）。调度器里没有一句领域逻辑。
-//! 2. **离线认知一律带预算**（[`TickBudget`]）：时间、模型/工具调用、读多少条记忆、
+//! 2. **离线认知一律带预算**（[`TickBudget`]）：时间、工具调用、读多少条记忆、
 //!    想多少条念头。超了就是超了，这一拍停下来而不是"再想一会儿"。
+//!
+//!    **今天每一拍都不调模型**：衰减、过期、清理、校准是纯算术，离线念头是纯函数，
+//!    复盘只读账本。所以预算里没有"模型调用"这一维——留一个永远为 0 的上限只会让
+//!    人以为"她安静时在花钱"。真要有人把语义工作（归纳一类）挪进某一拍，那时再加
+//!    回这一维，并同时给出它的**消费者**。
 //! 3. **没有无限递归的思考。** 念头可以从念头里长出来，但必须同时过四道闸门：
 //!    深度上限、显著度门槛、条数预算、寿命。四道都过了才允许再想一层
 //!    （见 [`crate::thought::think_deeper`]）。
@@ -59,16 +64,6 @@ impl TickKind {
             Self::Reflection => "reflection",
             Self::Maintenance => "maintenance",
         }
-    }
-
-    /// 这一拍需不需要语义处理（也就是**允不允许调模型**）。
-    ///
-    /// 只有归纳、复盘、抽象这些真要读懂内容的地方需要模型；衰减、过期、清理、
-    /// 校准全是纯算术，一次模型都不该花。这是"LLM 只在明确需要语义处理时调用"
-    /// 在调度层的落点。
-    #[must_use]
-    pub const fn needs_semantics(self) -> bool {
-        matches!(self, Self::Normal | Self::Reflection)
     }
 }
 
@@ -200,8 +195,6 @@ pub enum TickError {
 pub struct TickBudget {
     /// 这一拍最多花多少时间。
     pub time: Duration,
-    /// 这一拍最多调几次模型。
-    pub model_calls: u32,
     /// 这一拍最多调几次工具。
     pub tool_calls: u32,
     /// 这一拍最多读多少条记忆。
@@ -217,16 +210,17 @@ pub struct TickBudget {
 impl TickBudget {
     /// 每一拍的口径。
     ///
+    /// 每一拍的口径。四拍都不含模型调用（见模块文档）。
+    ///
     /// - `Fast`：即时事件本来就有预算，这里给得很小，只够把队列里的活干完。
-    /// - `Normal`：允许**一次**模型调用（常规整理里真的有需要语义的地方）。
-    /// - `Reflection`：允许**两次**——归纳一次、复盘一次，再多就该问"是不是在空转"。
-    /// - `Maintenance`：**零次模型调用**。衰减、过期、清理、校准全是纯算术。
+    /// - `Normal`：常规整理，读得比快拍多一点。
+    /// - `Reflection`：复盘与离线念头，额度和深度都最宽。
+    /// - `Maintenance`：衰减、过期、清理，只要时间与少量记忆读取。
     #[must_use]
     pub const fn for_kind(kind: TickKind) -> Self {
         match kind {
             TickKind::Fast => Self {
                 time: Duration::seconds(2),
-                model_calls: 1,
                 tool_calls: 0,
                 memories: 16,
                 thoughts: 4,
@@ -235,7 +229,6 @@ impl TickBudget {
             },
             TickKind::Normal => Self {
                 time: Duration::seconds(10),
-                model_calls: 1,
                 tool_calls: 0,
                 memories: 32,
                 thoughts: 6,
@@ -244,7 +237,6 @@ impl TickBudget {
             },
             TickKind::Reflection => Self {
                 time: Duration::seconds(30),
-                model_calls: 2,
                 tool_calls: 0,
                 memories: 64,
                 thoughts: 8,
@@ -253,7 +245,6 @@ impl TickBudget {
             },
             TickKind::Maintenance => Self {
                 time: Duration::seconds(15),
-                model_calls: 0,
                 tool_calls: 0,
                 memories: 8,
                 thoughts: 0,
@@ -263,22 +254,20 @@ impl TickBudget {
         }
     }
 
-    /// **不在场时的预算：模型调用一律归零。**
+    /// **不在场时的预算：想得少一点、读得少一点。**
     ///
-    /// "没人跟她说话的时候她自己想点事"是允许的；"没人跟她说话的时候她自己花钱"
-    /// 不是。Offline 更狠一步：连念头都不再生成，只留维护。
+    /// Idle 之后念头额度减半（她仍然可以想点事，但不再铺开）；Offline 更狠一步：
+    /// 连念头都不再生成，只留维护。
     #[must_use]
     pub const fn quietened(self, activity: ActivityState) -> Self {
         match activity {
             ActivityState::Active => self,
             ActivityState::Idle => Self {
-                model_calls: 0,
                 tool_calls: 0,
                 thoughts: if self.thoughts > 4 { 4 } else { self.thoughts },
                 ..self
             },
             ActivityState::Offline => Self {
-                model_calls: 0,
                 tool_calls: 0,
                 memories: if self.memories > 8 { 8 } else { self.memories },
                 thoughts: 0,
@@ -299,24 +288,12 @@ impl TickBudget {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TickSpend {
     pub elapsed: Duration,
-    pub model_calls: u32,
     pub tool_calls: u32,
     pub memories: u32,
     pub thoughts: u32,
 }
 
 impl TickSpend {
-    /// 记一笔模型调用；超预算就是错误，调用方据此停下。
-    pub fn charge_model(&mut self, budget: TickBudget) -> Result<(), TickError> {
-        if self.model_calls >= budget.model_calls {
-            return Err(TickError::BudgetExhausted {
-                field: "model_calls",
-            });
-        }
-        self.model_calls += 1;
-        Ok(())
-    }
-
     pub fn charge_tool(&mut self, budget: TickBudget) -> Result<(), TickError> {
         if self.tool_calls >= budget.tool_calls {
             return Err(TickError::BudgetExhausted {
@@ -499,7 +476,6 @@ impl TickReport {
     pub fn charge(&mut self, spend: TickSpend) {
         self.spend.memories = self.spend.memories.saturating_add(spend.memories);
         self.spend.thoughts = self.spend.thoughts.saturating_add(spend.thoughts);
-        self.spend.model_calls = self.spend.model_calls.saturating_add(spend.model_calls);
         self.spend.tool_calls = self.spend.tool_calls.saturating_add(spend.tool_calls);
     }
 
@@ -541,11 +517,10 @@ impl TickReport {
             .stopped_by_budget
             .map_or_else(String::new, |field| format!(" stopped_by={field}"));
         format!(
-            "tick[{}] activity={} elapsed={}ms model={} tool={} memories={} thoughts={} did={}{stopped}",
+            "tick[{}] activity={} elapsed={}ms tool={} memories={} thoughts={} did={}{stopped}",
             self.kind.as_str(),
             self.activity.as_str(),
             self.spend.elapsed.num_milliseconds(),
-            self.spend.model_calls,
             self.spend.tool_calls,
             self.spend.memories,
             self.spend.thoughts,
@@ -633,32 +608,26 @@ mod tests {
         assert_eq!(schedule.due_at(offline_now), vec![TickKind::Maintenance]);
     }
 
-    /// **Idle 不等于什么都不做**：整理与维护照跑，省下的是模型的钱。
+    /// **Idle 不等于什么都不做**：整理与维护照跑，省下的是"想得多"的那部分。
     #[test]
-    fn idle_still_does_maintenance_but_never_pays_for_a_model() {
+    fn idle_still_does_maintenance_with_a_smaller_allowance() {
         assert!(ActivityState::Idle.allows(TickKind::Maintenance));
         assert!(ActivityState::Idle.allows(TickKind::Reflection));
         assert!(!ActivityState::Idle.allows(TickKind::Fast));
 
         let reflection = TickBudget::for_kind(TickKind::Reflection);
-        assert!(reflection.model_calls > 0, "在场时复盘允许用模型");
         let idle = reflection.quietened(ActivityState::Idle);
-        assert_eq!(idle.model_calls, 0, "不在场时一次模型都不许调");
-        assert!(idle.thoughts > 0, "但她仍然可以想点事");
+        assert!(idle.thoughts > 0, "她仍然可以想点事");
+        assert!(
+            idle.thoughts < reflection.thoughts,
+            "但额度减半：{} -> {}",
+            reflection.thoughts,
+            idle.thoughts
+        );
 
         let offline = reflection.quietened(ActivityState::Offline);
-        assert_eq!(offline.model_calls, 0);
         assert_eq!(offline.thoughts, 0, "离线时连念头都不再生成");
         assert!(offline.memories <= 8, "读库也要更省");
-    }
-
-    /// **维护那一拍一次模型都不调**：衰减、过期、清理、校准都是纯算术。
-    #[test]
-    fn maintenance_and_fast_ticks_do_not_need_semantics() {
-        assert!(!TickKind::Maintenance.needs_semantics());
-        assert!(!TickKind::Fast.needs_semantics());
-        assert_eq!(TickBudget::for_kind(TickKind::Maintenance).model_calls, 0);
-        assert!(TickKind::Reflection.needs_semantics());
     }
 
     /// **预算超了就是超了**：这一拍停下来，不"再想一会儿"。
@@ -666,12 +635,6 @@ mod tests {
     fn the_budget_stops_runaway_cognition() {
         let budget = TickBudget::for_kind(TickKind::Maintenance);
         let mut spend = TickSpend::default();
-        assert_eq!(
-            spend.charge_model(budget),
-            Err(TickError::BudgetExhausted {
-                field: "model_calls"
-            })
-        );
         assert_eq!(
             spend.charge_memories(budget, budget.memories + 1),
             Err(TickError::BudgetExhausted { field: "memories" })
