@@ -3,7 +3,7 @@
 use super::DecisionRecordId;
 use crate::model::{CognitiveTier, IntrinsicModelVersion};
 use crate::planner::DecisionDisposition;
-use crate::{ActionId, EventId, GoalId};
+use crate::{ActionId, EventId};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -103,7 +103,6 @@ pub struct DecisionRecord {
     pub selected_action: Option<DecisionActionKind>,
     pub selected_action_id: Option<ActionId>,
     pub reason_tags: Vec<ExecutiveReasonTag>,
-    pub relevant_goals: Vec<GoalId>,
     pub relevant_agenda_items: Vec<crate::AgendaItemId>,
     pub confidence: f32,
     pub selected_cognitive_tier: CognitiveTier,
@@ -124,7 +123,6 @@ impl DecisionRecord {
             selected_action: None,
             selected_action_id: None,
             reason_tags: Vec::new(),
-            relevant_goals: Vec::new(),
             relevant_agenda_items: Vec::new(),
             confidence: 0.0,
             selected_cognitive_tier: CognitiveTier::Reflex,

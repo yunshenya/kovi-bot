@@ -2,21 +2,16 @@
 
 use super::decision_record::DecisionRecord;
 use super::expectation::Expectation;
-use super::plan::PlanState;
-use super::priority::GoalPrioritySnapshot;
 use crate::model::CognitiveCapabilitySnapshot;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SNAPSHOT_ITEMS: usize = 8;
 
-pub type PlanSnapshot = PlanState;
 pub type ExpectationSnapshot = Expectation;
 pub type DecisionRecordSnapshot = DecisionRecord;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExecutiveSnapshot {
-    pub prioritized_goals: Vec<GoalPrioritySnapshot>,
-    pub active_plan: Option<PlanSnapshot>,
     pub pending_expectations: Vec<ExpectationSnapshot>,
     pub recent_decisions: Vec<DecisionRecordSnapshot>,
     pub cognitive_capability: CognitiveCapabilitySnapshot,
@@ -26,32 +21,20 @@ pub struct ExecutiveSnapshot {
 impl ExecutiveSnapshot {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version == 0
-            && (!self.prioritized_goals.is_empty()
-                || self.active_plan.is_some()
-                || !self.pending_expectations.is_empty()
-                || !self.recent_decisions.is_empty())
+            && (!self.pending_expectations.is_empty() || !self.recent_decisions.is_empty())
         {
             return Err("non-empty Executive snapshot must have a version");
         }
         for (name, length) in [
-            ("goals", self.prioritized_goals.len()),
             ("expectations", self.pending_expectations.len()),
             ("decisions", self.recent_decisions.len()),
         ] {
             if length > MAX_SNAPSHOT_ITEMS {
                 return Err(match name {
-                    "goals" => "Executive snapshot has too many goals",
                     "expectations" => "Executive snapshot has too many expectations",
                     _ => "Executive snapshot has too many decisions",
                 });
             }
-        }
-        for goal in &self.prioritized_goals {
-            goal.validate()?;
-        }
-        if let Some(plan) = &self.active_plan {
-            plan.validate()
-                .map_err(|_| "Executive snapshot contains an invalid plan")?;
         }
         for expectation in &self.pending_expectations {
             expectation

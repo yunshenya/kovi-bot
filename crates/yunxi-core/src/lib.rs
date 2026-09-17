@@ -108,11 +108,10 @@ pub use executive::{
     ExecutivePersistenceError, ExecutivePolicy, ExecutivePolicyError, ExecutiveReasonTag,
     ExecutiveRuntime, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore, ExecutiveStoreFuture,
     Expectation, ExpectationId, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationStore, ExpectationSubject, GoalPrioritySnapshot, MAX_ACTIVE_PLANS,
-    MAX_PLAN_REVISIONS, MAX_PLAN_STEPS, MAX_REASON_TAGS, MAX_SNAPSHOT_ITEMS, OutgoingSource,
-    PlanError, PlanId, PlanRevision, PlanSnapshot, PlanStaleReason, PlanState, PlanStatus,
-    PlanStep, PlanStepId, PlanStepKind, PlanStepStatus, PlanStore, PlanValidationError,
-    ResolvedExpectation, RetryPolicy, SnapshotExpectation, SnapshotPlan,
+    ExpectationStore, ExpectationSubject, MAX_PLAN_REVISIONS, MAX_PLAN_STEPS, MAX_REASON_TAGS,
+    MAX_SNAPSHOT_ITEMS, OutgoingSource, PlanError, PlanId, PlanRevision, PlanSnapshot,
+    PlanStaleReason, PlanState, PlanStatus, PlanStep, PlanStepId, PlanStepKind, PlanStepStatus,
+    PlanStore, PlanValidationError, ResolvedExpectation, RetryPolicy, SnapshotExpectation,
 };
 pub use expression::{
     CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionAuthority,

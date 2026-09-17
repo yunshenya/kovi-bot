@@ -1197,26 +1197,6 @@ pub(crate) fn executive_status_report() -> String {
             )
         })
         .unwrap_or_else(|| ("unavailable".to_owned(), 0, 0, 0, 0));
-    let goal_summary = snapshot
-        .prioritized_goals
-        .iter()
-        .take(yunxi_core::MAX_SNAPSHOT_ITEMS)
-        .map(|goal| format!("{}:{:?}:{:.2}", goal.goal_id, goal.state, goal.score))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let plan_summary = snapshot.active_plan.as_ref().map_or_else(
-        || "none".to_owned(),
-        |plan| {
-            format!(
-                "status={:?} version={} step={}/{} revisions={}",
-                plan.status,
-                plan.version,
-                plan.current_step,
-                plan.steps.len(),
-                plan.revision_count
-            )
-        },
-    );
     let decision_tags = snapshot
         .recent_decisions
         .iter()
@@ -1236,7 +1216,7 @@ pub(crate) fn executive_status_report() -> String {
         },
     );
     bound_status_report(format!(
-        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n目标({})：{}\n计划：{}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}\n策略：max_plan_revisions={}",
+        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}\n策略：max_plan_revisions={}",
         snapshot.version,
         capability.current_tier,
         capability.preferred_tier,
@@ -1264,9 +1244,6 @@ pub(crate) fn executive_status_report() -> String {
         vision_inferences,
         failures,
         fallbacks,
-        snapshot.prioritized_goals.len(),
-        goal_summary,
-        plan_summary,
         snapshot.pending_expectations.len(),
         snapshot.recent_decisions.len(),
         decision_tags,

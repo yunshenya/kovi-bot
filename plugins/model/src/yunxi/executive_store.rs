@@ -762,14 +762,6 @@ impl PostgresExecutiveStore {
         let Some(mut snapshot) = self.load(&ExecutiveScope::Global).await? else {
             return Ok(None);
         };
-        if let Some(plan) = self
-            .active_plans_for_scope(&ExecutiveScope::Global, 1)
-            .await?
-            .into_iter()
-            .next()
-        {
-            snapshot.active_plan = Some(plan);
-        }
         let expectations = self
             .pending_expectations_for_scope(&ExecutiveScope::Global, 8)
             .await?;
@@ -814,11 +806,6 @@ impl PostgresExecutiveStore {
             .validate()
             .map_err(|reason| invalid(reason.to_owned()))?;
         let snapshot_value = encode_value(&normalized, MAX_SNAPSHOT_BYTES, "snapshot")?;
-        let plan_value = normalized
-            .active_plan
-            .as_ref()
-            .map(|plan| encode_value(plan, MAX_PLAN_BYTES, "plan"))
-            .transpose()?;
         let expectation_values = normalized
             .pending_expectations
             .iter()
@@ -916,37 +903,6 @@ impl PostgresExecutiveStore {
             return Err(ExecutivePersistenceError::Conflict);
         }
 
-        if let Some(plan) = normalized.active_plan.as_ref() {
-            query(
-                "DELETE FROM yunxi_plans
-                 WHERE scope_key = $1
-                   AND status IN ('draft', 'active', 'paused', 'needs_revision')
-                   AND id <> $2",
-            )
-            .bind(&parts.key)
-            .bind(plan.id.into_uuid())
-            .execute(&mut *transaction)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-            upsert_plan_in_transaction(
-                &mut transaction,
-                plan,
-                &parts,
-                plan_value.expect("encoded active plan is present"),
-            )
-            .await?;
-        } else {
-            query(
-                "DELETE FROM yunxi_plans
-                 WHERE scope_key = $1
-                   AND status IN ('draft', 'active', 'paused', 'needs_revision')",
-            )
-            .bind(&parts.key)
-            .execute(&mut *transaction)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-        }
-
         // Pending expectations are a projection, not an append-only log.
         // Replacing only this scope removes rows that were satisfied,
         // cancelled, or evicted from the bounded in-memory snapshot.
@@ -988,28 +944,6 @@ impl PostgresExecutiveStore {
             .await
             .map_err(ExecutivePersistenceError::storage)?;
         Ok(())
-    }
-
-    async fn active_plans_for_scope(
-        &self,
-        scope: &ExecutiveScope,
-        limit: usize,
-    ) -> Result<Vec<PlanState>, ExecutivePersistenceError> {
-        let parts = scope_parts(scope)?;
-        let limit = bounded_limit(limit);
-        let rows = query(
-            "SELECT payload AS plan FROM yunxi_plans
-             WHERE scope_key = $1
-               AND status IN ('draft', 'active', 'paused', 'needs_revision')
-             ORDER BY updated_at DESC, id
-             LIMIT $2",
-        )
-        .bind(&parts.key)
-        .bind(checked_i64(limit, "scoped plan list limit")?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(ExecutivePersistenceError::storage)?;
-        decode_rows(rows, "plan", MAX_PLAN_BYTES)
     }
 
     async fn pending_expectations_for_scope(
@@ -1628,54 +1562,6 @@ impl PostgresExecutiveStore {
     ) -> Result<PlanState, ExecutivePersistenceError> {
         create_plan_with_scope(self, plan, scope).await
     }
-}
-
-async fn upsert_plan_in_transaction(
-    transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
-    plan: &PlanState,
-    parts: &ScopeParts,
-    value: Value,
-) -> Result<(), ExecutivePersistenceError> {
-    let version = checked_i64(plan.version, "plan version")?;
-    let current_step = checked_i32(plan.current_step, "plan current step")?;
-    let result = query(
-        r#"INSERT INTO yunxi_plans
-           (id, scope_key, scope_kind, scope_id, goal_id, status, current_step, version, revision_count,
-            payload, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (id) DO UPDATE SET
-             scope_key = EXCLUDED.scope_key,
-             scope_kind = EXCLUDED.scope_kind,
-             scope_id = EXCLUDED.scope_id,
-             goal_id = EXCLUDED.goal_id,
-             status = EXCLUDED.status,
-             current_step = EXCLUDED.current_step,
-             version = EXCLUDED.version,
-             revision_count = EXCLUDED.revision_count,
-             payload = EXCLUDED.payload,
-             created_at = EXCLUDED.created_at,
-             updated_at = EXCLUDED.updated_at
-           WHERE yunxi_plans.scope_key = EXCLUDED.scope_key"#,
-    )
-    .bind(plan.id.into_uuid())
-    .bind(&parts.key)
-    .bind(parts.kind)
-    .bind(parts.id)
-    .bind(plan.goal_id.into_uuid())
-    .bind(enum_text(&plan.status)?)
-    .bind(current_step)
-    .bind(version)
-    .bind(i16::from(plan.revision_count))
-    .bind(value)
-    .bind(plan.created_at)
-    .bind(plan.updated_at)
-    .execute(&mut **transaction)
-    .await
-    .map_err(ExecutivePersistenceError::storage)?;
-    if result.rows_affected() == 0 {
-        return Err(ExecutivePersistenceError::Conflict);
-    }
-    replace_plan_steps(transaction, plan).await
 }
 
 async fn update_plan_in_transaction(
@@ -2428,6 +2314,16 @@ mod tests {
         .expect("fixture plan should be valid")
     }
 
+    /// 一个合法的待结算预期：当"让两份快照内容不同"的道具用。
+    fn expectation(now: chrono::DateTime<Utc>) -> yunxi_core::Expectation {
+        yunxi_core::Expectation::new(
+            yunxi_core::ActionId::new(),
+            yunxi_core::executive::ExpectedEventPattern::Custom("fixture".to_owned()),
+            0.7,
+            Some(now + chrono::Duration::hours(1)),
+        )
+    }
+
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn replaying_a_decision_record_is_idempotent_and_changed_replays_conflict() {
@@ -2502,7 +2398,7 @@ mod tests {
 
             // 同版本、不同内容：必须冲突，而不是静默覆盖。
             let mut changed = snapshot(2);
-            changed.active_plan = Some(plan(Utc::now()));
+            changed.pending_expectations.push(expectation(Utc::now()));
             assert!(
                 matches!(
                     ExecutiveStore::save(&store, &scope, &changed).await,
@@ -2515,11 +2411,14 @@ mod tests {
                 .await
                 .expect("应能读回")
                 .expect("应存在快照");
-            assert!(loaded.active_plan.is_none(), "被拒绝的写入不该落库");
+            assert!(
+                loaded.pending_expectations.is_empty(),
+                "被拒绝的写入不该落库"
+            );
 
             // 更高版本照旧可以覆盖。
             let mut newer = snapshot(3);
-            newer.active_plan = Some(plan(Utc::now()));
+            newer.pending_expectations.push(expectation(Utc::now()));
             ExecutiveStore::save(&store, &scope, &newer)
                 .await
                 .expect("更高版本应当能写入");
@@ -2539,86 +2438,6 @@ mod tests {
     /// 字段补齐。防丢更新那一侧由兄弟测试 `..._with_different_content_conflict` 钉着。
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn postgres_a_document_written_before_a_field_existed_restores_at_the_same_version() {
-        database_test_support::block_on(async {
-            let database = TestDatabase::connect().await;
-            let store = PostgresExecutiveStore::new(database.pool.clone());
-            store
-                .initialize_schema()
-                .await
-                .expect("Executive migration should succeed");
-
-            let scope = ExecutiveScope::Global;
-            let mut recorded = snapshot(4);
-            recorded.active_plan = Some(plan(Utc::now()));
-            ExecutiveStore::save(&store, &scope, &recorded)
-                .await
-                .expect("首次保存应成功");
-
-            // 把库里那一份改成"长出 `revision_count` 之前"的形态：这个字段带
-            // `#[serde(default)]`，缺席可读。结构化地拿掉一个键，不做文本替换。
-            let mut older = serde_json::to_value(&recorded).expect("encode snapshot");
-            assert!(
-                older["active_plan"]
-                    .as_object_mut()
-                    .expect("plan object")
-                    .remove("revision_count")
-                    .is_some(),
-                "夹具里应当有这个待拿掉的字段"
-            );
-            let older = serde_json::to_string(&older).expect("encode the older shape");
-            let rewritten = query("UPDATE yunxi_executive_snapshots SET snapshot = $1::jsonb")
-                .bind(&older)
-                .execute(&database.pool)
-                .await
-                .expect("should rewrite the stored row into the older shape");
-            assert_eq!(rewritten.rows_affected(), 1, "隔离 schema 里应当只有这一行");
-
-            // 读：缺席的字段由 `default` 补上，逻辑状态完好。
-            let loaded = ExecutiveStore::load(&store, &scope)
-                .await
-                .expect("读取应成功")
-                .expect("应存在快照");
-            assert_eq!(loaded.version, 4);
-            let loaded_plan = loaded.active_plan.as_ref().expect("plan should be present");
-            assert_eq!(loaded_plan.revision_count, 0);
-
-            // 同版本重存：这次进来的是**补齐了字段**的当前编码。字节不同、状态相同——
-            // 必须幂等成功，而不是像线上那样每秒报一次冲突。
-            ExecutiveStore::save(&store, &scope, &loaded)
-                .await
-                .expect("同版本、同状态的重新编码必须幂等成功");
-
-            // 而且这次重存顺手把库里那份补成了当前编码：边自己愈合。
-            // （比的是 JSON 值而不是 `::text`：jsonb 的文本形态会在冒号后加空格。）
-            let stored: serde_json::Value =
-                query_scalar("SELECT snapshot FROM yunxi_executive_snapshots")
-                    .fetch_one(&database.pool)
-                    .await
-                    .expect("should read the stored snapshot");
-            assert_eq!(
-                stored,
-                serde_json::to_value(&recorded).expect("encode snapshot"),
-                "重存应当把库里那份补成当前编码"
-            );
-
-            // 防丢更新没有被放松：同版本、状态确实不同时仍然冲突。
-            let mut different = loaded.clone();
-            different.active_plan = None;
-            assert!(
-                matches!(
-                    ExecutiveStore::save(&store, &scope, &different).await,
-                    Err(ExecutivePersistenceError::Conflict)
-                ),
-                "同版本不同状态必须仍然冲突"
-            );
-
-            database.cleanup().await;
-        });
-    }
-
-    #[test]
-    #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_executive_store_contracts_are_durable_bounded_and_scoped() {
         database_test_support::block_on(async {
             let database = TestDatabase::connect().await;
@@ -2633,7 +2452,6 @@ mod tests {
                 .expect("Executive migration should be idempotent");
 
             let now = Utc::now();
-            let global_plan = plan(now);
             let global_expectation = Expectation::new(
                 ActionId::new(),
                 ExpectedEventPattern::Custom("global-test-event".to_owned()),
@@ -2643,7 +2461,6 @@ mod tests {
             let global_decision =
                 DecisionRecord::new(EventId::new(), DecisionDisposition::Reply, now);
             let mut global_snapshot = snapshot(2);
-            global_snapshot.active_plan = Some(global_plan.clone());
             global_snapshot
                 .pending_expectations
                 .push(global_expectation.clone());

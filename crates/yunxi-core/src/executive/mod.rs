@@ -78,7 +78,6 @@ mod outgoing;
 mod persistence;
 mod plan;
 mod policy;
-mod priority;
 mod snapshot;
 
 use chrono::Utc;
@@ -104,29 +103,12 @@ pub use plan::{
     RetryPolicy,
 };
 pub use policy::{ExecutivePolicy, ExecutivePolicyError};
-pub use priority::GoalPrioritySnapshot;
 pub use snapshot::{
     ExecutiveSnapshot, ExpectationSnapshot as SnapshotExpectation, MAX_SNAPSHOT_ITEMS,
-    PlanSnapshot as SnapshotPlan,
 };
-
-/// Maximum number of simultaneously retained active plans across all scopes.
-/// Each scope owns at most one plan; this second bound keeps a stream of
-/// short-lived scopes from growing the process indefinitely.
-pub const MAX_ACTIVE_PLANS: usize = 64;
-
-/// 跨作用域的目标投影总量上限。
-///
-/// `MAX_SNAPSHOT_ITEMS` 管的是"一次调用能传多少"，管不住"N 个会话各传 8 条"：
-/// 没有这个上限时目标列表会随会话数单调增长，而每个回合的 `snapshot_for_scopes`
-/// 都要克隆整份列表。
-pub const MAX_GOALS_PER_CONTROLLER: usize = 256;
 
 #[derive(Debug)]
 struct ExecutiveState {
-    goals: Vec<GoalPrioritySnapshot>,
-    goal_scopes: HashMap<crate::GoalId, ExecutiveScope>,
-    active_plans: HashMap<ExecutiveScope, PlanState>,
     expectations: VecDeque<Expectation>,
     expectation_scopes: HashMap<ExpectationId, ExecutiveScope>,
     decisions: DecisionRecordStore,
@@ -158,9 +140,6 @@ impl ExecutiveController {
         Ok(Self {
             policy,
             state: Arc::new(Mutex::new(ExecutiveState {
-                goals: Vec::new(),
-                goal_scopes: HashMap::new(),
-                active_plans: HashMap::new(),
                 expectations: VecDeque::new(),
                 expectation_scopes: HashMap::new(),
                 decisions,
@@ -176,39 +155,23 @@ impl ExecutiveController {
         self.policy
     }
 
+    /// 这个回合能看见的执行层状态。
+    ///
+    /// **它不再分作用域。** 之前有一对 `snapshot_for_scope{s}`，存在的唯一理由是
+    /// "按作用域挑出那一个 active_plan"——目标/计划那两份投影删掉之后，剩下的
+    /// （待结算的预期、最近的决策、能力快照）本来就是全局的，按作用域取只会给出
+    /// 一个会变的视图。作用域仍然管**写入归属**（`record_decision_for_scope`、
+    /// 擦除），但不再管读取。
     #[must_use]
     pub fn snapshot(&self) -> ExecutiveSnapshot {
-        self.snapshot_for_scope(&ExecutiveScope::Global)
-    }
-
-    /// Return the bounded planner projection for one scope. The global plan
-    /// is used as a fallback when the requested scope has no own plan.
-    #[must_use]
-    pub fn snapshot_for_scope(&self, scope: &ExecutiveScope) -> ExecutiveSnapshot {
-        self.snapshot_for_scopes(std::slice::from_ref(scope))
-    }
-
-    /// Return a projection for an ordered list of scopes. The first matching
-    /// plan wins, which lets a host prefer conversation/goal state and fall
-    /// back to global policy without exposing a second active plan field.
-    #[must_use]
-    pub fn snapshot_for_scopes(&self, scopes: &[ExecutiveScope]) -> ExecutiveSnapshot {
         let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let mut goals = state.goals.clone();
-        goals.truncate(MAX_SNAPSHOT_ITEMS);
         let mut expectations = state.expectations.iter().cloned().collect::<Vec<_>>();
         expectations.truncate(MAX_SNAPSHOT_ITEMS);
         let mut decisions = state.decisions.recent();
         if decisions.len() > MAX_SNAPSHOT_ITEMS {
             decisions = decisions.split_off(decisions.len() - MAX_SNAPSHOT_ITEMS);
         }
-        let active_plan = scopes
-            .iter()
-            .find_map(|scope| state.active_plans.get(scope).cloned())
-            .or_else(|| state.active_plans.get(&ExecutiveScope::Global).cloned());
         ExecutiveSnapshot {
-            prioritized_goals: goals,
-            active_plan,
             pending_expectations: expectations,
             recent_decisions: decisions,
             cognitive_capability: state.capability.clone(),
@@ -234,116 +197,6 @@ impl ExecutiveController {
             state.capability = capability;
             bump(&mut state.version);
         }
-        Ok(())
-    }
-
-    pub fn set_prioritized_goals(
-        &self,
-        goals: Vec<GoalPrioritySnapshot>,
-    ) -> Result<(), &'static str> {
-        self.set_prioritized_goals_for_scope(ExecutiveScope::Global, goals)
-    }
-
-    /// Replace the prioritized goal projection for one scope while retaining
-    /// projections belonging to other scopes in the bounded controller.
-    pub fn set_prioritized_goals_for_scope(
-        &self,
-        scope: ExecutiveScope,
-        goals: Vec<GoalPrioritySnapshot>,
-    ) -> Result<(), &'static str> {
-        if goals.len() > MAX_SNAPSHOT_ITEMS {
-            return Err("too many prioritized goals");
-        }
-        for goal in &goals {
-            goal.validate()?;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        // 两个分支做的是同一件事：**只替换这个作用域自己的那一份**。Global 此前
-        // 走的是 `state.goals = goals; state.goal_scopes.clear();`——把其它作用域
-        // 的目标与归属索引一起清掉，与上面那句文档承诺的"retain projections
-        // belonging to other scopes"正好相反。
-        let removed = state
-            .goals
-            .iter()
-            .filter(|goal| {
-                state
-                    .goal_scopes
-                    .get(&goal.goal_id)
-                    .is_some_and(|existing| existing == &scope)
-            })
-            .map(|goal| goal.goal_id)
-            .collect::<Vec<_>>();
-        state.goals.retain(|goal| !removed.contains(&goal.goal_id));
-        for goal_id in removed {
-            state.goal_scopes.remove(&goal_id);
-        }
-        for goal in goals {
-            state.goal_scopes.insert(goal.goal_id, scope.clone());
-            state.goals.push(goal);
-        }
-        // 跨作用域的总量上限：单次调用的 `MAX_SNAPSHOT_ITEMS` 只管住"这一次传了
-        // 多少"，N 个会话各传 8 条就会一直涨下去。超出时淘汰最旧的作用域（按
-        // `goal_scopes` 里最先出现的顺序），与其它有界集合同一套思路。
-        while state.goals.len() > MAX_GOALS_PER_CONTROLLER {
-            let Some(oldest_scope) = state
-                .goals
-                .iter()
-                .find_map(|goal| state.goal_scopes.get(&goal.goal_id).cloned())
-            else {
-                break;
-            };
-            let before = state.goals.len();
-            let dropped: Vec<_> = state
-                .goals
-                .iter()
-                .filter(|goal| {
-                    state
-                        .goal_scopes
-                        .get(&goal.goal_id)
-                        .is_some_and(|existing| existing == &oldest_scope)
-                })
-                .map(|goal| goal.goal_id)
-                .collect();
-            state.goals.retain(|goal| !dropped.contains(&goal.goal_id));
-            for goal_id in dropped {
-                state.goal_scopes.remove(&goal_id);
-            }
-            if state.goals.len() == before {
-                // 索引与列表不一致时不要死循环：请调用方看见并修。
-                break;
-            }
-        }
-        prune_scope_indexes(&mut state);
-        bump(&mut state.version);
-        Ok(())
-    }
-
-    pub fn set_active_plan(&self, plan: Option<PlanState>) -> Result<(), &'static str> {
-        self.set_active_plan_for_scope(ExecutiveScope::Global, plan)
-    }
-
-    /// Install an active plan with an explicit owner for scoped erasure.
-    pub fn set_active_plan_for_scope(
-        &self,
-        scope: ExecutiveScope,
-        plan: Option<PlanState>,
-    ) -> Result<(), &'static str> {
-        if let Some(plan) = &plan {
-            plan.validate().map_err(|_| "active plan is invalid")?;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        if plan.is_some()
-            && !state.active_plans.contains_key(&scope)
-            && state.active_plans.len() >= MAX_ACTIVE_PLANS
-        {
-            return Err("active plan capacity is exhausted");
-        }
-        if let Some(plan) = plan {
-            state.active_plans.insert(scope, plan);
-        } else {
-            state.active_plans.remove(&scope);
-        }
-        bump(&mut state.version);
         Ok(())
     }
 
@@ -661,12 +514,6 @@ impl ExecutiveController {
         .map_err(|_| "current Executive decision policy is invalid")?;
         decisions.restore(snapshot.recent_decisions.clone(), now)?;
 
-        let mut goals = snapshot.prioritized_goals;
-        goals.truncate(MAX_SNAPSHOT_ITEMS);
-        for goal in &goals {
-            goal.validate()?;
-        }
-
         let mut expectations = VecDeque::new();
         for expectation in snapshot.pending_expectations {
             expectation.validate()?;
@@ -683,26 +530,9 @@ impl ExecutiveController {
             expectations.push_back(expectation);
         }
 
-        if let Some(plan) = &snapshot.active_plan {
-            plan.validate().map_err(|_| "active plan is invalid")?;
-        }
         snapshot.cognitive_capability.validate()?;
 
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        state.goals = goals;
-        state.goal_scopes.clear();
-        let goal_ids = state
-            .goals
-            .iter()
-            .map(|goal| goal.goal_id)
-            .collect::<Vec<_>>();
-        for goal_id in goal_ids {
-            state.goal_scopes.insert(goal_id, ExecutiveScope::Global);
-        }
-        state.active_plans.clear();
-        if let Some(plan) = snapshot.active_plan {
-            state.active_plans.insert(ExecutiveScope::Global, plan);
-        }
         state.expectations = expectations;
         state.expectation_scopes.clear();
         let expectation_ids = state
@@ -732,9 +562,6 @@ impl ExecutiveController {
     /// user-scoped content, so they remain available for the next turn.
     pub fn clear_for_data_erasure(&self) {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        state.goals.clear();
-        state.goal_scopes.clear();
-        state.active_plans.clear();
         state.expectations.clear();
         state.expectation_scopes.clear();
         state.decisions = DecisionRecordStore::new(DecisionRecordRetention {
@@ -756,42 +583,6 @@ impl ExecutiveController {
         }
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
         let mut changed = false;
-        let goal_ids = state
-            .goals
-            .iter()
-            .filter(|goal| {
-                state
-                    .goal_scopes
-                    .get(&goal.goal_id)
-                    .is_some_and(|existing| existing == scope)
-                    || matches!(scope, ExecutiveScope::Goal { goal_id } if *goal_id == goal.goal_id)
-            })
-            .map(|goal| goal.goal_id)
-            .collect::<Vec<_>>();
-        if !goal_ids.is_empty() {
-            state.goals.retain(|goal| !goal_ids.contains(&goal.goal_id));
-            for goal_id in goal_ids {
-                state.goal_scopes.remove(&goal_id);
-            }
-            changed = true;
-        }
-
-        let plan_scopes = state
-            .active_plans
-            .iter()
-            .filter(|(plan_scope, plan)| {
-                *plan_scope == scope
-                    || matches!(scope, ExecutiveScope::Goal { goal_id } if *goal_id == plan.goal_id)
-            })
-            .map(|(plan_scope, _)| plan_scope.clone())
-            .collect::<Vec<_>>();
-        if !plan_scopes.is_empty() {
-            for plan_scope in plan_scopes {
-                state.active_plans.remove(&plan_scope);
-            }
-            changed = true;
-        }
-
         let expectation_ids = state
             .expectations
             .iter()
@@ -853,13 +644,6 @@ fn bump(version: &mut u64) {
 }
 
 fn prune_scope_indexes(state: &mut ExecutiveState) {
-    let goal_ids = state
-        .goals
-        .iter()
-        .map(|goal| goal.goal_id)
-        .collect::<std::collections::HashSet<_>>();
-    state.goal_scopes.retain(|id, _| goal_ids.contains(id));
-
     let expectation_ids = state
         .expectations
         .iter()
@@ -886,190 +670,8 @@ mod tests {
     use crate::model::{CognitiveCapabilitySnapshot, ModelHealth};
     use crate::{
         ActionId, ConversationId, DecisionDisposition, EventId, EventPriority, EventScope,
-        GoalState, PlanStep, PlanStepKind, WorldEvent, WorldEventKind,
+        WorldEvent, WorldEventKind,
     };
-
-    fn goal(goal_id: crate::GoalId) -> GoalPrioritySnapshot {
-        GoalPrioritySnapshot {
-            goal_id,
-            score: 0.8,
-            state: GoalState::Active,
-        }
-    }
-
-    #[test]
-    fn a_global_goal_projection_keeps_other_scopes_goals() {
-        // Global 分支此前写的是 `state.goals = goals; state.goal_scopes.clear();`
-        // ——把其它作用域的目标与归属索引一起清掉，与那句"retain projections
-        // belonging to other scopes"的文档承诺正好相反。
-        let controller = ExecutiveController::default();
-        let conversation = ConversationId::new();
-        let scope = ExecutiveScope::Conversation {
-            conversation_id: conversation,
-        };
-        let scoped_goal = crate::GoalId::new();
-        controller
-            .set_prioritized_goals_for_scope(scope.clone(), vec![goal(scoped_goal)])
-            .expect("会话目标");
-
-        let global_goal = crate::GoalId::new();
-        controller
-            .set_prioritized_goals(vec![goal(global_goal)])
-            .expect("全局目标");
-
-        let snapshot = controller.snapshot_for_scopes(std::slice::from_ref(&scope));
-        assert!(
-            snapshot
-                .prioritized_goals
-                .iter()
-                .any(|item| item.goal_id == scoped_goal),
-            "全局投影不得清掉会话作用域的目标"
-        );
-        assert!(
-            snapshot
-                .prioritized_goals
-                .iter()
-                .any(|item| item.goal_id == global_goal),
-            "全局目标本身要写进去"
-        );
-
-        // 反过来：会话作用域的替换不该动全局目标。
-        controller
-            .set_prioritized_goals_for_scope(scope, vec![goal(crate::GoalId::new())])
-            .expect("替换会话目标");
-        let snapshot = controller.snapshot_for_scopes(&[ExecutiveScope::Global]);
-        assert!(
-            snapshot
-                .prioritized_goals
-                .iter()
-                .any(|item| item.goal_id == global_goal),
-            "会话作用域的替换不得动到全局目标"
-        );
-    }
-
-    #[test]
-    fn the_goal_projection_is_bounded_across_scopes() {
-        // 单次调用的 MAX_SNAPSHOT_ITEMS 只管住"这一次传了多少"；
-        // N 个会话各传一条就会一直涨，而每个回合都要克隆整份列表。
-        let controller = ExecutiveController::default();
-        for _ in 0..(MAX_GOALS_PER_CONTROLLER / 8 + 8) {
-            let scope = ExecutiveScope::Conversation {
-                conversation_id: ConversationId::new(),
-            };
-            let goals = (0..8).map(|_| goal(crate::GoalId::new())).collect();
-            controller
-                .set_prioritized_goals_for_scope(scope, goals)
-                .expect("每批都合法");
-        }
-        let snapshot = controller.snapshot_for_scopes(&[ExecutiveScope::Global]);
-        assert!(
-            snapshot.prioritized_goals.len() <= MAX_GOALS_PER_CONTROLLER,
-            "跨作用域总量必须有上限，实测 {}",
-            snapshot.prioritized_goals.len()
-        );
-    }
-
-    #[test]
-    fn scoped_erasure_only_removes_owned_goals() {
-        let controller = ExecutiveController::default();
-        let conversation_a = ConversationId::new();
-        let conversation_b = ConversationId::new();
-        let scope_a = ExecutiveScope::Conversation {
-            conversation_id: conversation_a,
-        };
-        let scope_b = ExecutiveScope::Conversation {
-            conversation_id: conversation_b,
-        };
-        let goal_a = crate::GoalId::new();
-        let goal_b = crate::GoalId::new();
-
-        controller
-            .set_prioritized_goals_for_scope(scope_a.clone(), vec![goal(goal_a)])
-            .expect("scope A goal is valid");
-        controller
-            .set_prioritized_goals_for_scope(scope_b.clone(), vec![goal(goal_b)])
-            .expect("scope B goal is valid");
-
-        assert!(controller.clear_for_scope_data_erasure(&scope_a));
-
-        let snapshot = controller.snapshot();
-        assert_eq!(snapshot.prioritized_goals.len(), 1);
-        assert_eq!(snapshot.prioritized_goals[0].goal_id, goal_b);
-        assert!(!controller.clear_for_scope_data_erasure(&scope_a));
-    }
-
-    #[test]
-    fn active_plans_are_isolated_by_scope_and_global_plan_is_only_a_fallback() {
-        let controller = ExecutiveController::default();
-        let scope_a = ExecutiveScope::Conversation {
-            conversation_id: ConversationId::new(),
-        };
-        let scope_b = ExecutiveScope::Conversation {
-            conversation_id: ConversationId::new(),
-        };
-        let plan_a = PlanState::new(
-            PlanId::new(),
-            crate::GoalId::new(),
-            vec![PlanStep::new(PlanStepKind::Observe)],
-            Utc::now(),
-        )
-        .expect("scope A plan is valid");
-        let plan_b = PlanState::new(
-            PlanId::new(),
-            crate::GoalId::new(),
-            vec![PlanStep::new(PlanStepKind::Wait)],
-            Utc::now(),
-        )
-        .expect("scope B plan is valid");
-        let plan_global = PlanState::new(
-            PlanId::new(),
-            crate::GoalId::new(),
-            vec![PlanStep::new(PlanStepKind::Evaluate)],
-            Utc::now(),
-        )
-        .expect("global plan is valid");
-
-        controller
-            .set_active_plan_for_scope(scope_a.clone(), Some(plan_a.clone()))
-            .expect("scope A plan can be installed");
-        controller
-            .set_active_plan_for_scope(scope_b.clone(), Some(plan_b.clone()))
-            .expect("scope B plan can be installed");
-        assert_eq!(
-            controller.snapshot_for_scope(&scope_a).active_plan,
-            Some(plan_a.clone())
-        );
-        assert_eq!(
-            controller.snapshot_for_scope(&scope_b).active_plan,
-            Some(plan_b.clone())
-        );
-        assert!(controller.snapshot().active_plan.is_none());
-
-        controller
-            .set_active_plan(Some(plan_global.clone()))
-            .expect("global plan can be installed");
-        assert_eq!(
-            controller
-                .snapshot_for_scope(&scope_a)
-                .active_plan
-                .as_ref()
-                .map(|plan| plan.id),
-            Some(plan_a.id)
-        );
-        assert_eq!(controller.snapshot().active_plan, Some(plan_global));
-
-        assert!(controller.clear_for_scope_data_erasure(&scope_a));
-        assert!(
-            controller
-                .snapshot_for_scope(&scope_a)
-                .active_plan
-                .is_some()
-        );
-        assert_eq!(
-            controller.snapshot_for_scope(&scope_b).active_plan,
-            Some(plan_b)
-        );
-    }
 
     #[test]
     fn expectation_quota_is_per_scope_and_observation_releases_capacity() {
@@ -1224,15 +826,11 @@ mod tests {
         let scope = ExecutiveScope::Conversation {
             conversation_id: ConversationId::new(),
         };
-        let goal_id = crate::GoalId::new();
         let capability = CognitiveCapabilitySnapshot::intrinsic(ModelHealth::Healthy, None, true);
 
         controller
             .set_capability(capability.clone())
             .expect("capability is valid");
-        controller
-            .set_prioritized_goals_for_scope(scope.clone(), vec![goal(goal_id)])
-            .expect("goal is valid");
         controller
             .register_expectation_for_scope(
                 scope.clone(),
@@ -1254,23 +852,11 @@ mod tests {
             .expect("decision is valid")
             .then_some(())
             .expect("decision was recorded");
-        let plan = PlanState::new(
-            PlanId::new(),
-            goal_id,
-            vec![PlanStep::new(PlanStepKind::Observe)],
-            Utc::now(),
-        )
-        .expect("plan is valid");
-        controller
-            .set_active_plan_for_scope(scope, Some(plan))
-            .expect("plan is valid");
         let before_version = controller.version();
 
         controller.clear_for_data_erasure();
 
         let snapshot = controller.snapshot();
-        assert!(snapshot.prioritized_goals.is_empty());
-        assert!(snapshot.active_plan.is_none());
         assert!(snapshot.pending_expectations.is_empty());
         assert!(snapshot.recent_decisions.is_empty());
         assert_eq!(snapshot.cognitive_capability, capability);

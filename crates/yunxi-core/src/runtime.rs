@@ -2935,7 +2935,6 @@ impl CognitiveRuntime {
             .scope()
             .conversation_id()
             .and_then(|conversation_id| self.state.conversation(conversation_id));
-        let executive_scope = executive_scope_for_event(&event);
         let working_memory = self
             .working_memory
             .get(&event.trace().root_event_id())
@@ -2948,7 +2947,7 @@ impl CognitiveRuntime {
             event,
             PlannerStateSnapshot::new(self.state.global_version(), conversation),
         )
-        .with_executive(self.executive.snapshot_for_scope(&executive_scope))
+        .with_executive(self.executive.snapshot())
         .with_working_memory(working_memory)
         .with_expectation_notes(self.expectation_notes_for(&event_for_notes))
         .with_effect_ceiling(effect_ceiling)
@@ -3724,13 +3723,6 @@ fn record_planner_decision(
                 .find_map(decision_action_kind_from_intent)
         });
     record.selected_action_id = materialized_action.and_then(crate::ProposedAction::action_id);
-    record.relevant_goals = input
-        .executive
-        .prioritized_goals
-        .iter()
-        .take(crate::MAX_SNAPSHOT_ITEMS)
-        .map(|goal| goal.goal_id)
-        .collect();
     record.relevant_agenda_items = input
         .mind
         .agenda()
@@ -3822,14 +3814,6 @@ fn decision_reason_tags(
     }
     if !input.executive.pending_expectations.is_empty() {
         add(ExecutiveReasonTag::ExpectationPending);
-    }
-    if input
-        .executive
-        .active_plan
-        .as_ref()
-        .is_some_and(|plan| plan.stale_reason.is_some())
-    {
-        add(ExecutiveReasonTag::PlanStale);
     }
     tags
 }
@@ -7873,10 +7857,7 @@ mod tests {
             } if actions.len() == 1 && feedback.len() == 1
         ));
         assert_eq!(runtime.state().global_version(), 2);
-        let records = runtime
-            .executive()
-            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-            .recent_decisions;
+        let records = runtime.executive().snapshot().recent_decisions;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].disposition, DecisionDisposition::Reply);
         assert_eq!(records[0].selected_action, Some(DecisionActionKind::Speak));
@@ -12028,10 +12009,7 @@ mod tests {
         );
         assert!(seen.lock().expect("lock").is_empty());
         // 判定本身仍然留下了痕迹，否则"她为什么没说话"在运维侧不可见。
-        let decisions = runtime
-            .executive()
-            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-            .recent_decisions;
+        let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert_eq!(last.disposition, DecisionDisposition::Silent);
         assert!(
@@ -12088,10 +12066,7 @@ mod tests {
             0,
             "这一轮不该有输出，模型就不该被叫醒"
         );
-        let decisions = runtime
-            .executive()
-            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-            .recent_decisions;
+        let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert!(
             last.reason_tags
@@ -12152,10 +12127,7 @@ mod tests {
 
         // 这一轮的模型只说了一句 `Noop`：Core 说"她要开口"，而计划里一个字都没有。
         // 那处矛盾必须**留下痕迹**——"谁决定要不要说话"不能重新变得看不清。
-        let decisions = runtime
-            .executive()
-            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-            .recent_decisions;
+        let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert!(
             last.reason_tags
@@ -12607,10 +12579,7 @@ mod tests {
                 )
                 .await
                 .expect("the turn must not fail");
-            let decisions = runtime
-                .executive()
-                .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-                .recent_decisions;
+            let decisions = runtime.executive().snapshot().recent_decisions;
             let tags = decisions
                 .last()
                 .map(|record| record.reason_tags.clone())
@@ -12706,10 +12675,7 @@ mod tests {
 
         assert!(silent_plan(&outcome), "张力拉满时她不该开口：{outcome:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "沉默不该花模型调用");
-        let decisions = runtime
-            .executive()
-            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
-            .recent_decisions;
+        let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert!(
             last.reason_tags
