@@ -240,6 +240,54 @@ content-addressed key, or another adapter-owned locator`）。
 
 ---
 
+## 5.1 修复进度（滚动更新）
+
+用户 2026-09-17 拍板了四条工作线，落地进度：
+
+| 项 | 状态 | commit | 验证 |
+|---|---|---|---|
+| P-A / P-B `voice`/`sing`/`sticker` 并回宿主声明轴 | **已修** | `d96d93c` | Core 新增 `HostForm`（宿主声明名字 + 属性，载荷不透明）；三个 QQ 形态移到 `host_mediums.rs`；新增"Core 只按声明属性判一个它从没听说过的形态"的泛化测试；QQ 行为逐字不变（6 条原有渲染/往返测试改写后仍钉住同样的输出） |
+| K7 `relation_store::nudge` 丢更新 | **已修** | `051bcd4` | 真库并发回归 + 变异验证（旧代码得 0.6、修复得 0.95） |
+| K1 `Situation::restore` 拒绝终态 | **已修** | `be887aa` | 三种终态往返 + 变异验证（改回走 `new` 立刻变红） |
+| K1 残余 `load_world` 单行坏数据整份中止 | **已修** | `1204cd1` | 逐行 fail-soft + 计数 + 日志；`LoadedWorld.report` 把"装载不完整"报给调用方；真库坏行用例 |
+| K2 影子 id 让世界模型擦除失效 | **已修** | `1204cd1` | 新增唯一派生入口 `ShadowScope`，写入侧与擦除侧都调它；canonical + 影子 id 一起进谓词；`total()` 计入 `world_model`；真库用例 + 变异验证 |
+| K3 群擦除 no-op + 重建会话 | **已修** | `1204cd1` | 包装改收**删除前**取好的 id，删掉会创建行的 `resolve_conversation`；真库用例 |
+| P-C core 硬编码 `#` 命令前缀 | **已修** | `6a68081` | core 侧新测试 + 变异验证；收窄改由宿主用 `visible_reply_allowed` 表达 |
+| P-E arbiter 按宿主运行时决定超时 | **已修** | `7643dd0` | 预算无条件上膛；`#[should_panic]` 哨兵 + 5 次变异验证 |
+| P-F `CoreHost`/`ChannelAdapter` 接进 yunxi-cli | **已修** | `7643dd0` | CLI 27→31 条测试；接缝证据是适配器上的**真计数**（capability_reads/expression_calls/resolution_calls） |
+| 测试卫生：共享表 DB 用例并行竞态 | **已修** | `0549047` | 进程级 `db_test_serial()`；`world_model` 过滤词 6/6 绿（改前 8 次 5 次红） |
+| P-D `turn_gate` 的 `HAS_STICKER` 特征位 | **待拍板** | — | 见下 |
+
+### 本轮同时发现的两件"过程"事实
+
+1. **分片审查员报的"27/27 真库用例通过"是逐条 `--exact` 跑出来的**，按过滤词跑整批时
+   8 次里 5 次红。CI 每个门禁恰好就是单独一次 `--exact` 调用，所以这个竞态在 CI 里看不见。
+   已修（`0549047`）。
+2. **`cargo test --lib -- --ignored` 全量并行跑仍有 6 条红**，逐条单独跑全部通过，且都不是
+   本轮改动引入：2 条需要真模型密钥（`live_model_*`）、1 条需要 `KOVI_DIAG_QUERIES`
+   （手动诊断用例）、1 条需要已退役的 legacy 表 `kovi_bot_proactive_state`、2 条是
+   `mind_store` / `erasure_tests` 的**模块外**并行竞态。CI 不按整批跑，所以不影响门禁；
+   但本地"跑一遍 ignored"会看到红，值得单开一轮把 DB 用例的串行化补全。
+
+### 待办（本轮明确留下的）
+
+- **P-D**（见下）。
+- **人级世界模型擦除 fail-open**（H5 的 #11）：目前失败只打 `[WARN]`、返回 0，且不重载内存。
+  复核后判断**影响弱于报告描述**：删除失败时行仍在库里，内存里那份与库一致，下一次整表
+  重写写回的是同样的行，不产生"擦除后复活"；真正的问题只是回执不体现失败。修法需要动
+  `PersonDomainDeletion` 的返回结构（产品口径），建议与"擦除回执要说什么"一起定。
+- **`-- --ignored` 整批的模块外并行竞态**（见上第 2 条）。
+
+### P-D 为什么单列：它和已训练模型绑定
+
+`crates/yunxi-core/src/model/turn_gate.rs:203` 的 `TurnGateInput.has_sticker` 与
+`:260` 的 `context_feature_index::HAS_STICKER = 14` 是**已训练模型的特征向量下标**。
+把它泛化成"宿主声明的媒介特征集合"会改动特征布局，现有权重就作废了（需要重新采集 +
+重训）。所以它不是能顺手改的纯度问题，得单独决定：要么接受"这个位就是贴纸"并把它写进
+模型的输入契约，要么按"重新训练"的成本排期。**先记在这里，不动代码。**
+
+---
+
 ## 6. 变更本文的规矩
 
 本文是**一次评审的快照**，记录的是 `664bcdb` 上的事实。修掉某条之后，请在对应条目前加
