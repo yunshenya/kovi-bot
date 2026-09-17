@@ -61,6 +61,16 @@ fn core_memory_table_ddl() -> String {
 }
 /// 保留期只删**低于** Core 那条保护阈值的记忆。数值本身归 Core 定义
 /// （`MEMORY_PROTECTED_IMPORTANCE`），这里只把它转成列类型。
+/// 长期记忆强度的半衰期（秒），来自 Core 的判据表。
+///
+/// 绑定而不是重写：`decayed_strength` 与这里算的必须是同一个数，否则"读出来的
+/// 强度"和"库里落的强度"会走两条曲线（`relation_half_lives` 的注释里记着同一个坑）。
+fn memory_strength_half_life_seconds() -> f64 {
+    yunxi_core::TraceTuning::default()
+        .memory_strength_half_life
+        .as_secs_f64()
+}
+
 fn protected_importance() -> i16 {
     i16::from(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
 }
@@ -123,6 +133,13 @@ impl PostgresMemoryStore {
         // 所以部署顺序不敏感——先跑迁移还是先上新二进制都可以。
         for statement in [
             "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS subject TEXT",
+            // **长期强度最后被抬过的时刻。** 没有它，衰减只能拿 `created_at`
+            // 当计时起点，而被强化过的老记忆会在下一次结算时按全部年龄一次性
+            // 掉光——强化等于白做。
+            //
+            // 加列而不是建表：这是本表已有的做法（`subject` / `tags` 都这么来的），
+            // `IF NOT EXISTS` + 可空默认值，对老行完全无破坏。
+            "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS strength_updated_at TIMESTAMPTZ",
             "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb",
         ] {
             query(statement).execute(&mut *transaction).await?;
@@ -224,6 +241,32 @@ impl PostgresMemoryStore {
         owner_lock::lock_memory_maintenance(&mut transaction)
             .await
             .map_err(MemoryStoreError::storage)?;
+        // **先把这一段时间的衰减落到 `importance` 上，再按保留期删。**
+        //
+        // 顺序不能反：保留期那条判据是"低于保护线**且**太久没动"，而强度是
+        // 会随时间自己掉的——不先落衰减就删，等于一条记忆永远停在入库那天的
+        // 强度上，只有"出生时间"在推动它被删掉。
+        //
+        // 半衰期由 Core 定义（`TraceTuning::memory_strength_half_life`），这里
+        // 绑定它的值而不是重写一遍数字：两份数字就是两条会分叉的路
+        // （与 `relation_half_lives` 同一条规矩）。
+        let half_life_seconds = memory_strength_half_life_seconds();
+        query(
+            "UPDATE yunxi_memories
+             SET importance = GREATEST(0, ROUND(importance * EXP(
+                     -0.6931471805599453
+                     * EXTRACT(EPOCH FROM ($1 - COALESCE(strength_updated_at, created_at)))
+                     / $2
+                 ))::int),
+                 strength_updated_at = $1
+             WHERE importance > 0 AND importance < $3",
+        )
+        .bind(now)
+        .bind(half_life_seconds)
+        .bind(protected_importance())
+        .execute(&mut *transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
         let cutoff = now - chrono::Duration::days(retention_days);
         let expired = query(
             "DELETE FROM yunxi_memories
@@ -269,6 +312,45 @@ impl PostgresMemoryStore {
             .await
             .map_err(MemoryStoreError::storage)?;
         Ok(expired + capped)
+    }
+
+    /// 强化一条已有记忆：先把这一段时间的衰减落下来，再抬一档。
+    ///
+    /// 两步的顺序有讲究：**先衰减、再强化**。反过来的话，一条放了半年的记忆
+    /// 会在被抬起来之后立刻按全部年龄掉一次，强化等于白做。
+    ///
+    /// 作用域一起进 WHERE：`id` 是全局唯一的，但带上作用域能让"抬错人的记忆"
+    /// 在 SQL 层面就不可能——那是 `MemoryStore` 端口的契约。
+    pub(crate) async fn reinforce(
+        &self,
+        scope: MemoryScope,
+        id: MemoryId,
+        gain: u8,
+    ) -> Result<bool, MemoryStoreError> {
+        let (scope_kind, scope_id) = super::schema::scope_parts(scope);
+        let now = Utc::now();
+        let result = query(
+            "UPDATE yunxi_memories
+             SET importance = LEAST($5, GREATEST(0, ROUND(importance * EXP(
+                     -0.6931471805599453
+                     * EXTRACT(EPOCH FROM ($4 - COALESCE(strength_updated_at, created_at)))
+                     / $6
+                 ))::int) + $3),
+                 strength_updated_at = $4
+             WHERE id = $1 AND scope_kind = $2
+               AND scope_id IS NOT DISTINCT FROM $7",
+        )
+        .bind(id.into_uuid())
+        .bind(scope_kind)
+        .bind(i32::from(gain))
+        .bind(now)
+        .bind(i16::from(yunxi_core::MAX_MEMORY_IMPORTANCE))
+        .bind(memory_strength_half_life_seconds())
+        .bind(scope_id)
+        .execute(&self.pool)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// **记忆总数**（Core 的表）。
@@ -959,6 +1041,17 @@ impl MemoryStore for PostgresMemoryStore {
                 .map_err(MemoryStoreError::storage)?;
             Ok(deleted)
         })
+    }
+
+    /// 见 [`PostgresMemoryStore::reinforce`]：先衰减、再强化，
+    /// 并带上作用域，让"抬错人的记忆"在 SQL 层面就不可能。
+    fn reinforce(
+        &self,
+        scope: MemoryScope,
+        id: MemoryId,
+        gain: u8,
+    ) -> yunxi_core::ports::MemoryStoreFuture<'_, bool> {
+        Box::pin(async move { PostgresMemoryStore::reinforce(self, scope, id, gain).await })
     }
 }
 

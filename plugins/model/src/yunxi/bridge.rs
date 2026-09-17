@@ -1036,6 +1036,11 @@ impl CoreBridge {
         if let Some(memory) = super::memory_store() {
             services = services.with_memory(memory);
         }
+        // 痕迹那本账：它不是"她记得什么"，而是"最近老在发生什么"。
+        // 没装上时 runtime 会退化成"只按这一轮编码"——那是接线之前的行为。
+        if let Some(traces) = super::memory_trace_store() {
+            services = services.with_memory_traces(traces);
+        }
         if let Some(relations) = super::relation_store() {
             services = services.with_relations(relations);
         }

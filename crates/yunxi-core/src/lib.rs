@@ -154,8 +154,8 @@ pub use memory::{
 pub use memory_trace::{
     MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST, MAX_MEMORY_TRACE_SUMMARY_CHARS,
     MAX_REINFORCEMENT_GAIN, MemoryTrace, MemoryTraceStore, TraceAbsorption, TraceError,
-    TraceObservation, TraceTuning, TraceTuningError, absorb, decayed_strength, promoted_draft,
-    reinforced_strength, reinforcement_gain, trace_key,
+    TraceObservation, TraceSettlement, TraceTuning, TraceTuningError, absorb, decayed_strength,
+    promoted_draft, reinforced_strength, reinforcement_gain, settle, trace_key,
 };
 pub use mind::*;
 pub use model::*;

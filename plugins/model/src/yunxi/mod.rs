@@ -20,6 +20,7 @@ mod legacy_payload;
 pub(crate) mod memory_lookup;
 pub(crate) mod memory_migration;
 mod memory_store;
+mod memory_trace_store;
 pub(crate) mod memory_writeback;
 mod mind_runtime;
 mod mind_store;
@@ -48,6 +49,7 @@ use group_cooling_store::PostgresGroupCoolingStore;
 use identity_store::PostgresIdentityStore;
 use kovi::tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, RwLockReadGuard};
 use memory_store::PostgresMemoryStore;
+use memory_trace_store::PostgresMemoryTraceStore;
 use mind_runtime::{
     MindCandidateContext, MindCandidates, MindContextServices, MindDeliveryPermit,
     MindErasureGuard, MindRuntime,
@@ -77,6 +79,11 @@ const EXECUTIVE_SAVE_RETRY_DELAY: Duration = Duration::from_secs(1);
 static IDENTITY_STORE: OnceLock<Arc<PostgresIdentityStore>> = OnceLock::new();
 static OPEN_LOOP_STORE: OnceLock<Arc<PostgresOpenLoopStore>> = OnceLock::new();
 static MEMORY_STORE: OnceLock<Arc<PostgresMemoryStore>> = OnceLock::new();
+/// 近期事件痕迹那本账（见 `yunxi_core::memory_trace`）。
+///
+/// 与 `MEMORY_STORE` 分开注册：两张表、两套生命周期（天级 vs 年级），
+/// 一个装不上不该把另一个也拖下水。
+static MEMORY_TRACE_STORE: OnceLock<Arc<PostgresMemoryTraceStore>> = OnceLock::new();
 static AFFECT_STORE: OnceLock<Arc<PostgresAffectStore>> = OnceLock::new();
 static RELATION_STORE: OnceLock<Arc<PostgresRelationStore>> = OnceLock::new();
 /// **她自己的人格状态**（mood / 精力 / 社交信心 / 好奇心）与主动消息的持久化限频账本。
@@ -197,6 +204,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresMemoryStore::new(identities, pool.clone()));
         store.initialize_schema().await?;
         let _ = MEMORY_STORE.set(store);
+    }
+    if MEMORY_TRACE_STORE.get().is_none() {
+        let store = Arc::new(PostgresMemoryTraceStore::new(pool.clone()));
+        store.initialize_schema().await?;
+        let _ = MEMORY_TRACE_STORE.set(store);
     }
     // World Model v4 persistence: additive tables, only when the feature is
     // enabled (shadow/disabled deployments never touch these tables).
@@ -472,6 +484,11 @@ pub(crate) fn world_model_store() -> Option<Arc<world_model_store::PostgresWorld
 }
 
 #[allow(dead_code)]
+/// 近期事件痕迹那本账；没初始化时返回 `None`。
+pub(crate) fn memory_trace_store() -> Option<Arc<PostgresMemoryTraceStore>> {
+    MEMORY_TRACE_STORE.get().cloned()
+}
+
 pub(crate) fn memory_store() -> Option<Arc<PostgresMemoryStore>> {
     MEMORY_STORE.get().cloned()
 }

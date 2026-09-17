@@ -137,6 +137,7 @@ jobs:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
         run: >-
           ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::normalized_postgres_storage_round_trips
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
 

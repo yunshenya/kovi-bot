@@ -35,6 +35,22 @@ const MAX_REFLECTION_DECAYS: usize = 8;
 /// 它是每次反思里的关系查询次数上限：情节的参与者本来就有界，但要紧程度按
 /// **最亲近的那一个**算，看过几个就够定调了。
 const MAX_PROMOTION_PARTICIPANTS: usize = 4;
+/// 结算痕迹时往前看多久。
+///
+/// 比 `TraceTuning::trace_retention`（30 天）宽一截：落在窗口外的痕迹本来也快
+/// 到期了，而"没被结算到"与"没成熟"是两回事，前者会让她漏掉一件本该记住的事。
+const TRACE_SETTLEMENT_LOOKBACK_DAYS: i64 = 60;
+
+/// 心智作用域 → 记忆作用域。两者描述的是同一件事，只是各自服务一套端口。
+fn mind_scope_to_memory_scope(scope: MindScope) -> yunxi_core::MemoryScope {
+    match scope {
+        MindScope::Global => yunxi_core::MemoryScope::Global,
+        MindScope::Person { person_id } => yunxi_core::MemoryScope::Person(person_id),
+        MindScope::Conversation { conversation_id } => {
+            yunxi_core::MemoryScope::Conversation(conversation_id)
+        }
+    }
+}
 /// 一次"认真回想"里最多形成几条立场。立场越少越像人格，多了就是话痨。
 const MAX_STANCE_PROPOSALS: usize = 3;
 /// 一条立场最多挂几条经历作为根据。
@@ -2663,6 +2679,10 @@ impl MindRuntime {
                     // 的最后一环。放在这里而不是别处，是因为"哪一批情节属于同一次
                     // 反思"只有这里知道。
                     self.promote_reflected_episodes(&episodes).await;
+                    // 痕迹那本账在**同一个节拍**上结算：成熟的那几片各自变成
+                    // 一条长期记忆。放在这里而不是每条消息的热路径上，是因为
+                    // 写记忆是有代价的动作（见 `yunxi_core::memory_trace`）。
+                    self.settle_memory_traces().await;
                     return Ok(());
                 }
                 Err(ConsolidationError::StaleSnapshot { .. }) if attempt == 0 => {
@@ -2716,6 +2736,99 @@ impl MindRuntime {
             Err(error) => {
                 kovi::log::warn!("Yunxi Memory promotion failed: {error}");
             }
+        }
+    }
+
+    /// **结算痕迹：成熟的那几片各自变成一条长期记忆。**
+    ///
+    /// 这是 `attention → memory trace → long-term consolidation` 的最后一跳。
+    /// 判据（哪一片成熟了、继承多强的强度）全在 Core 里算好
+    /// （`yunxi_core::settle` / `MemoryTrace::is_ripe`），这里只做宿主才知道的
+    /// 三件事：列哪些作用域的痕迹、给升格出来的记忆**组织内容**、落库并把指向
+    /// 记回痕迹上。
+    ///
+    /// 关于内容：Core **不替模型编措辞**（痕迹自带的摘要只是最近一次的原文）。
+    /// 这里用的是**痕迹自己的摘要**——它是这件事在她眼前真实出现时的那句话。
+    /// 让反思那一轮顺手改写它当然更好，但那需要把痕迹塞进反思的输入里，是下一步；
+    /// 现在这样至少不会由 Core 凭空造一句她没说过的话。
+    ///
+    /// 失败只记日志：升格是加分项，不该把已经成功的反思一起带走。
+    async fn settle_memory_traces(&self) {
+        let (Some(traces), Some(memories)) = (
+            crate::yunxi::memory_trace_store(),
+            crate::yunxi::memory_store(),
+        ) else {
+            return;
+        };
+        let now = Utc::now();
+        let tuning = yunxi_core::TraceTuning::default();
+        // 最近动过的那些；结算本身不关心它是哪个作用域的。
+        let scopes = self
+            .last_reflections
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .keys()
+            .copied()
+            .map(mind_scope_to_memory_scope)
+            .collect::<Vec<_>>();
+        if scopes.is_empty() {
+            return;
+        }
+        let listed = match yunxi_core::MemoryTraceStore::list(
+            traces.as_ref(),
+            &scopes,
+            now - chrono::Duration::days(TRACE_SETTLEMENT_LOOKBACK_DAYS),
+            yunxi_core::MAX_MEMORY_TRACE_LIST,
+        )
+        .await
+        {
+            Ok(listed) => listed,
+            Err(error) => {
+                kovi::log::debug!("Yunxi memory traces unavailable: {error}");
+                return;
+            }
+        };
+        let mut promoted = 0usize;
+        for trace in &listed {
+            match yunxi_core::settle(trace, now, tuning) {
+                Some(yunxi_core::TraceSettlement::Promoted { strength }) => {
+                    let occurred_at = trace.last_seen();
+                    let Ok(draft) = yunxi_core::promoted_draft(trace, trace.summary(), occurred_at)
+                    else {
+                        continue;
+                    };
+                    debug_assert_eq!(draft.importance(), strength.importance());
+                    let written =
+                        match yunxi_core::ports::MemoryStore::remember(memories.as_ref(), &draft)
+                            .await
+                        {
+                            Ok(written) => written,
+                            Err(error) => {
+                                kovi::log::warn!("Yunxi trace promotion failed: {error}");
+                                continue;
+                            }
+                        };
+                    // 指向记回去：下一次同类事走的是强化，不是再写一条。
+                    let marked = trace.marked_promoted(written.id());
+                    let _ = yunxi_core::MemoryTraceStore::upsert(traces.as_ref(), &marked).await;
+                    promoted += 1;
+                }
+                Some(yunxi_core::TraceSettlement::Dropped) => {
+                    let _ = yunxi_core::MemoryTraceStore::delete(
+                        traces.as_ref(),
+                        trace.scope(),
+                        trace.key(),
+                    )
+                    .await;
+                }
+                None => {}
+            }
+        }
+        if promoted > 0 {
+            kovi::log::info!(
+                "Yunxi trace promotion: {promoted} of {} traces became long-term memories",
+                listed.len(),
+            );
         }
     }
 

@@ -1148,6 +1148,28 @@ impl EncodingStrength {
         }
     }
 
+    /// 从落库的读数还原。
+    ///
+    /// 痕迹表要把它存下来（升格时长期记忆继承的就是**最强那一次**的读数），
+    /// 读取时自然要能原样还原——不是"重新算一遍"，那会让存下来的那个数
+    /// 与读出来的那个数成为两件事。
+    ///
+    /// 越界的输入被**夹回**而不是报错：它是从库里读出来的，宁可还原成一个
+    /// 有界的读数，也不要让一整行痕迹因为一个坏数字消失。
+    #[must_use]
+    pub fn restore(strength: f32, importance: u8, admits: bool) -> Self {
+        let strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            strength,
+            importance: importance.min(MAX_MEMORY_IMPORTANCE),
+            admits,
+        }
+    }
+
     /// 这一次经历**不进入长期记忆**。
     #[must_use]
     pub fn rejected(tuning: EncodingTuning) -> Self {
