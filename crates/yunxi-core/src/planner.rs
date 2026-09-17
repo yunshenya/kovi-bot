@@ -880,6 +880,81 @@ impl RelationPull {
     pub fn apply(self, current: f32) -> f32 {
         blend_bounded(current, self.target, self.rate, -1.0, 1.0)
     }
+
+    /// **按底子打折之后的一次拉拽。**
+    ///
+    /// `push` 来自 [`RelationConfidence`]：这套关系值有多少证据垫底。新认识的人
+    /// 一句话就能改动印象，相处很久的人不会——但**永远不会到零**（她不是水泥）。
+    #[must_use]
+    pub fn apply_damped(self, current: f32, push: f32) -> f32 {
+        let rate = self.rate * push.clamp(0.0, 1.0);
+        blend_bounded(current, self.target, rate, -1.0, 1.0)
+    }
+}
+
+/// 关系值的**证据底子**：这套读数有多少相处垫底，以及由此决定的"抗推动"程度。
+///
+/// `RelationState` 在此之前只有五个数，没有"这些数凭什么"这一层：一条刚加上的
+/// 好友和相处了一年的人，被同一句刻薄话推动的幅度完全一样。这里补上那一层。
+///
+/// **底子不新增一列。** `familiarity` 本身就是一条按交互次数累积的量——每收到一条
+/// 消息就朝 1 混 `0.012`（私聊）/ `0.005`（群聊），见
+/// [`evolve_interaction_state`]。也就是说"见过多少面"这件事**已经有主**，再存一个
+/// 计数就是第二个真相，还要一次数据库迁移。读它一次就够。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelationConfidence {
+    exposure: f32,
+    push: f32,
+}
+
+/// 底子折算成"抗推动"时的口径。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelationConfidenceTuning {
+    /// 处得最久的那种关系，单条证据最多被打掉多少推动力。
+    ///
+    /// 0.6 的口径：再熟的关系，一次证据也还能走完四成——**长期关系该稳，但不该
+    /// 封死**。证据足够多、方向一致时她仍然会改观。
+    pub max_damping: f32,
+}
+
+impl Default for RelationConfidenceTuning {
+    fn default() -> Self {
+        Self { max_damping: 0.6 }
+    }
+}
+
+impl RelationConfidence {
+    /// 从这套读数里读出底子。
+    #[must_use]
+    pub fn of(state: RelationState, tuning: RelationConfidenceTuning) -> Self {
+        let exposure = state.familiarity.clamp(0.0, 1.0);
+        let max_damping = tuning.max_damping.clamp(0.0, 1.0);
+        Self {
+            exposure,
+            push: (1.0 - max_damping * exposure).clamp(0.0, 1.0),
+        }
+    }
+
+    /// 她跟这个人打过多少交道（`0..=1`）。
+    #[must_use]
+    pub const fn exposure(&self) -> f32 {
+        self.exposure
+    }
+
+    /// 单条证据最多能走完剩余距离的多大比例（`1 - max_damping × 底子`）。
+    #[must_use]
+    pub const fn push(&self) -> f32 {
+        self.push
+    }
+
+    /// 一行可读的底子读数，给日志与诊断面用。
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "relation exposure={:.2} push={:.2}",
+            self.exposure, self.push
+        )
+    }
 }
 
 /// The relation dimensions one piece of evidence moves.
@@ -983,20 +1058,40 @@ pub fn relation_evidence_nudge(signed_hostility: f32) -> RelationNudge {
 /// this; the PostgreSQL adapter applies the same pulls inside one UPDATE
 /// instead, so that overlapping writers compose.
 #[must_use]
-pub fn apply_relation_nudge(mut state: RelationState, nudge: RelationNudge) -> RelationState {
+pub fn apply_relation_nudge(state: RelationState, nudge: RelationNudge) -> RelationState {
+    apply_relation_nudge_damped(state, nudge, RelationConfidenceTuning::default()).0
+}
+
+/// 同一次推动，但按给定的底子口径打折，并把**实际用掉的推动力**交回调用方。
+///
+/// 分开成两个入口是为了让持久化适配器说得出它该绑定什么：它在自己的 UPDATE 里
+/// 复现的是同一个 `push`，不是另一套规则。宿主那条 SQL 路径因此需要把
+/// [`RelationConfidence::of`] 算出的 `push` 绑进语句（`familiarity` 已在行里，
+/// 不需要迁移）。
+#[must_use]
+pub fn apply_relation_nudge_damped(
+    mut state: RelationState,
+    nudge: RelationNudge,
+    tuning: RelationConfidenceTuning,
+) -> (RelationState, RelationConfidence) {
     if state.validate().is_err() || !nudge.validate() {
-        return RelationState::new(state.person_id);
+        return (
+            RelationState::new(state.person_id),
+            RelationConfidence::of(state, tuning),
+        );
     }
+    let confidence = RelationConfidence::of(state, tuning);
+    let push = confidence.push();
     if let Some(pull) = nudge.tension {
-        state.tension = pull.apply(state.tension);
+        state.tension = pull.apply_damped(state.tension, push);
     }
     if let Some(pull) = nudge.affinity {
-        state.affinity = pull.apply(state.affinity);
+        state.affinity = pull.apply_damped(state.affinity, push);
     }
     if let Some(pull) = nudge.trust {
-        state.trust = pull.apply(state.trust);
+        state.trust = pull.apply_damped(state.trust, push);
     }
-    state
+    (state, confidence)
 }
 
 /// Adjust only the tension dimension of a relation by an explicit signed
@@ -2509,6 +2604,74 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// **同一句刻薄话，落在刚认识的人与相处很久的人身上，推动力不一样。**
+    ///
+    /// 关系此前只有五个数、没有"这些数凭什么"这一层：一条刚加上的好友和相处了
+    /// 一年的人，被同一句刻薄话推动的幅度完全一样。底子由 `familiarity` 读出来
+    /// （它本身就是按交互次数累积的量），不新增一列。
+    #[test]
+    fn evidence_moves_a_new_relationship_further_than_an_established_one() {
+        let person_id = PersonId::new();
+        let fresh_belief = RelationConfidence::of(
+            RelationState::new(person_id),
+            RelationConfidenceTuning::default(),
+        );
+        assert_eq!(fresh_belief.push(), 1.0, "刚认识时没有底子，推动力满格");
+        assert_eq!(fresh_belief.exposure(), 0.0);
+
+        let mut established_state = RelationState::new(person_id);
+        established_state.familiarity = 1.0;
+        let established_belief =
+            RelationConfidence::of(established_state, RelationConfidenceTuning::default());
+        assert!(
+            (established_belief.push() - 0.4).abs() < 0.001,
+            "处得最久时仍留四成推动力：{}",
+            established_belief.push()
+        );
+
+        let evidence = relation_evidence_nudge(0.6);
+        let (chilled_new, _) = apply_relation_nudge_damped(
+            RelationState::new(person_id),
+            evidence,
+            RelationConfidenceTuning::default(),
+        );
+        let (chilled_old, belief) = apply_relation_nudge_damped(
+            established_state,
+            evidence,
+            RelationConfidenceTuning::default(),
+        );
+        assert!(
+            chilled_old.tension < chilled_new.tension,
+            "同一条证据该更推不动老关系：{} vs {}",
+            chilled_old.tension,
+            chilled_new.tension
+        );
+        assert!(
+            chilled_old.tension > 0.0,
+            "推不动不等于推不动一点——她不是水泥：{}",
+            chilled_old.tension
+        );
+        assert!(
+            belief.describe().contains("push=0.40"),
+            "{}",
+            belief.describe()
+        );
+
+        // 三个维度一起按同一个底子打折：好感与信任不会各自算一套。
+        assert!(chilled_old.affinity > chilled_new.affinity);
+        assert!(chilled_old.trust > chilled_new.trust);
+
+        // 底子坏了（读到一条非法读数）时不放大也不崩：回到零值行，推动力满格。
+        let broken = RelationState {
+            trust: f32::NAN,
+            ..RelationState::new(person_id)
+        };
+        let (reset, confidence) =
+            apply_relation_nudge_damped(broken, evidence, RelationConfidenceTuning::default());
+        assert_eq!(reset, RelationState::new(person_id));
+        assert_eq!(confidence.push(), 1.0);
     }
 
     #[test]

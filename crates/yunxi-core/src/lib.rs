@@ -231,10 +231,11 @@ pub use planner::{
     MINIMUM_DRIFT, ModelBackend, ModelBackendError, ModelBackendFuture, PersonStateRead,
     PlanExpectation, PlanGoal, Planner, PlannerError, PlannerInput, PlannerInputValidationError,
     PlannerOutput, PlannerOutputValidationError, PlannerStateSnapshot, PredictionMissTuning,
-    RelationNudge, RelationPull, RelationState, StateUpdateProposal, StructuralMessageSignals,
-    adjust_relation_tension, apply_interaction_cues, apply_relation_nudge, drift_affect_state,
-    drift_affect_state_with, drift_relation_state, evolve_interaction_state, exponential_retention,
-    relation_evidence_nudge, relation_half_lives, structural_message_signals,
+    RelationConfidence, RelationConfidenceTuning, RelationNudge, RelationPull, RelationState,
+    StateUpdateProposal, StructuralMessageSignals, adjust_relation_tension, apply_interaction_cues,
+    apply_relation_nudge, apply_relation_nudge_damped, drift_affect_state, drift_affect_state_with,
+    drift_relation_state, evolve_interaction_state, exponential_retention, relation_evidence_nudge,
+    relation_half_lives, structural_message_signals,
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, Clock, ConversationMemberStore,
