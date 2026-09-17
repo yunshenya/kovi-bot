@@ -41,10 +41,11 @@ use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
 use crate::event::{MessageReceivedEvent, WorldEvent};
 use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
 use crate::planner::{
-    AffectState, AffectTuning, InteractionCueValidationError, InteractionCues, RelationState,
-    apply_interaction_cues, drift_affect_state_with, drift_relation_state,
-    evolve_interaction_state,
+    AffectInfluence, AffectState, AffectTransition, AffectTuning, InteractionCueValidationError,
+    InteractionCues, RelationState, adjust_relation_tension, apply_interaction_cues,
+    drift_affect_state_with, drift_relation_state, evolve_interaction_state,
 };
+use crate::prediction::PredictionError;
 use crate::working_memory::{PlannerWorkingMemory, WorkingAttempt, WorkingObservation};
 use crate::working_state::{StateUpdate, WorkingState, WorkingStateConfig, WorkingStateError};
 use chrono::{DateTime, Utc};
@@ -75,6 +76,8 @@ pub enum StateCause {
     Message,
     /// 宿主那一次语义理解的结果。
     Cues,
+    /// 现实与某一条预期差了这一段（预测误差落到状态上）。
+    Prediction,
     /// 一趟任务的工作记忆被更新（试过什么、要做什么）。
     Task,
     /// 一趟任务结束，它的工作记忆被丢掉。
@@ -98,6 +101,7 @@ impl StateCause {
             Self::Event => "event",
             Self::Message => "message",
             Self::Cues => "cues",
+            Self::Prediction => "prediction",
             Self::Task => "task",
             Self::TaskEnded => "task_ended",
             Self::Proposal => "proposal",
@@ -212,6 +216,21 @@ pub enum StateInput<'a> {
         person_id: PersonId,
         cues: InteractionCues,
     },
+    /// 一条预测误差落到状态上。
+    ///
+    /// 误差本身是**事实**，这一支负责把它交给**域内解释**：先问这个域许碰什么
+    /// （[`PredictionDomain::moves_affect`] / [`PredictionDomain::moves_relation`]），
+    /// 再问碰多少。工具超时是工具的事，不是"她今天不顺"——域这一层就是那道闸，
+    /// 没有它，所有误差都会走进同一条解释、把情绪与关系一起改掉。
+    PredictionMiss {
+        error: &'a PredictionError,
+        /// 这条预期关于谁。只有它与聚合当前的关系对象是同一个人时，才可能落到
+        /// 关系上；`None` 表示"找不到落点"，那时误差照样算数，但不改某个人的关系。
+        person_id: Option<PersonId>,
+        /// 情绪那一支的判据表。它是这次输入的属性，不是聚合的状态：
+        /// "她多容易被现实改变"与"她现在什么状态"是两件事。
+        transition: AffectTransition,
+    },
     /// 一个模型提议被采纳：把这个会话的当前话题定下来。
     ///
     /// 主题借用进来而不是拿走一个 `String`：`StateInput` 是逐轮传下去的瞬时值，
@@ -235,6 +254,7 @@ impl StateInput<'_> {
             Self::Event { .. } => StateCause::Event,
             Self::Message { .. } => StateCause::Message,
             Self::Cues { .. } => StateCause::Cues,
+            Self::PredictionMiss { .. } => StateCause::Prediction,
             Self::SetTopic { .. } | Self::ResolveOpenLoop { .. } => StateCause::Proposal,
         }
     }
@@ -711,6 +731,61 @@ impl CognitiveState {
                     before_relation, self.relation,
                     "语义 cues 不该改关系：那是结构演化与证据 delta 的职责"
                 );
+                Duration::ZERO
+            }
+            StateInput::PredictionMiss {
+                error,
+                person_id,
+                transition,
+            } => {
+                // **域内解释分两步：先问这个域许碰什么，再问碰多少。**
+                // 第一步就是下面那两个 `moves_*` 闸门；它才是"预测误差不是全局
+                // 扣分器"的落点——叫的工具没回话，不该改她的心情，也不该改她跟
+                // 谁的关系。
+                if error.domain.moves_affect() {
+                    let relationship = person_id.and_then(|person_id| {
+                        self.relation
+                            .filter(|relation| relation.person_id == person_id)
+                    });
+                    let before = self.affect;
+                    let next = transition.evolve(
+                        self.affect,
+                        &[AffectInfluence::PredictionMiss {
+                            error,
+                            relationship,
+                        }],
+                    );
+                    if next != before {
+                        self.affect = next;
+                        changes.push(StateChange::Affect {
+                            cause,
+                            before,
+                            after: next,
+                        });
+                    }
+                }
+                if error.domain.moves_relation()
+                    && let Some(relation) = self.relation
+                    && person_id == Some(relation.person_id)
+                {
+                    // **方向的符号要翻一次。** 误差里 `direction < 0` 是"比预期差"，
+                    // 而关系证据里 `> 0` 才是"不友好"（见 `relation_evidence_nudge`
+                    // 的符号约定）。两套约定各自都对，直接相乘会让"等的人没来"变成
+                    // 一次温暖——所以这一行必须显式取反，并由单测钉住。
+                    //
+                    // 只动张力，不动好感与信任：一条没被兑现的预期是"这件事还悬着"
+                    // 的证据，不是"这个人有恶意"的证据。让迟到压低信任，会让"他很忙"
+                    // 与"他不在乎"变得无法区分——那是另一个判据的事。
+                    let signed_hostility = -(error.direction * error.magnitude);
+                    let next = adjust_relation_tension(relation, signed_hostility);
+                    if next != relation {
+                        self.relation = Some(next);
+                        changes.push(StateChange::Relation {
+                            before: relation,
+                            after: next,
+                        });
+                    }
+                }
                 Duration::ZERO
             }
             StateInput::SetTopic {
@@ -1525,6 +1600,152 @@ mod tests {
             at(0),
             AffectTuning::default(),
         )?;
+        Ok(())
+    }
+
+    /// 一条预测误差：给定预期模式与把握，折成"到点了没来"那一支的误差。
+    fn prediction_error(
+        pattern: crate::executive::ExpectedEventPattern,
+        confidence: f32,
+    ) -> PredictionError {
+        let mut expectation = crate::executive::Expectation::new(
+            crate::ActionId::new(),
+            pattern,
+            confidence,
+            Some(at(-60)),
+        );
+        expectation.status = crate::executive::ExpectationStatus::Expired;
+        let resolved = crate::executive::ResolvedExpectation {
+            expectation,
+            status: crate::executive::ExpectationStatus::Expired,
+            scope: crate::ExecutiveScope::Global,
+        };
+        PredictionError::from_resolved(&resolved, None, at(0), crate::ExpectationTuning::default())
+            .expect("逾期是一条误差")
+    }
+
+    /// 社交域的误差落到状态上，工具域的误差**什么都不改**。
+    ///
+    /// 这是"预测误差不是全局扣分器"最直接的证据：同一份逻辑、同样的幅度，只因为
+    /// 域不同，一边改了情绪与关系，另一边一个字段都没动。
+    #[test]
+    fn a_prediction_error_crosses_the_domain_gate() -> TestResult {
+        let person_id = PersonId::new();
+        let mut state = fresh();
+        state.hydrate_relation(Some(RelationState {
+            tension: 0.1,
+            ..RelationState::new(person_id)
+        }));
+
+        // 社交：等的人没来。
+        let social = prediction_error(
+            crate::executive::ExpectedEventPattern::MessageContains("我回来了".to_owned()),
+            0.9,
+        );
+        let changes = state.apply(
+            StateInput::PredictionMiss {
+                error: &social,
+                person_id: Some(person_id),
+                transition: AffectTransition::default(),
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        let affect = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Affect {
+                    cause,
+                    before,
+                    after,
+                } => Some((*cause, *before, *after)),
+                _ => None,
+            })
+            .expect("社交落空必须改情绪");
+        assert_eq!(affect.0, StateCause::Prediction);
+        assert!(affect.2.valence < affect.1.valence, "落空该把情绪压低");
+        let relation = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Relation { before, after } => Some((*before, *after)),
+                _ => None,
+            })
+            .expect("社交落空必须留在关系上");
+        assert!(
+            relation.1.tension > relation.0.tension,
+            "等的人没来该抬高张力：{:?} -> {:?}",
+            relation.0.tension,
+            relation.1.tension
+        );
+        // 只动张力：它不是"这个人有恶意"的证据。
+        assert_eq!(relation.1.trust, relation.0.trust);
+        assert_eq!(relation.1.affinity, relation.0.affinity);
+        assert_eq!(state.load().last_cause(), Some(StateCause::Prediction));
+
+        // 工具：同一个人的一次工具超时，什么都不许动。
+        let mut untouched = fresh();
+        untouched.hydrate_relation(Some(RelationState {
+            tension: 0.1,
+            ..RelationState::new(person_id)
+        }));
+        let before_affect = untouched.affect();
+        let before_relation = untouched.relation();
+        let tool = prediction_error(
+            crate::executive::ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            },
+            0.9,
+        );
+        assert_eq!(tool.domain, crate::PredictionDomain::Tool);
+        let tool_changes = untouched.apply(
+            StateInput::PredictionMiss {
+                error: &tool,
+                person_id: Some(person_id),
+                transition: AffectTransition::default(),
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+        assert!(
+            tool_changes.is_empty(),
+            "工具域的误差不该产生任何状态变更：{tool_changes:?}"
+        );
+        assert_eq!(untouched.affect(), before_affect);
+        assert_eq!(untouched.relation(), before_relation);
+        Ok(())
+    }
+
+    /// **高置信度的落空必须比低置信度的落空更重。**
+    ///
+    /// 权重来自预期自己登记的把握（`magnitude` 里已经含了它），所以这一条同时
+    /// 钉住了"低置信度的预测即使失败，也不该产生与高置信度预测相同的误差"。
+    #[test]
+    fn a_confident_miss_moves_her_further_than_a_tentative_one() -> TestResult {
+        let person_id = PersonId::new();
+        let pattern = || crate::executive::ExpectedEventPattern::MessageContains("在".to_owned());
+        let mut deltas = Vec::new();
+        for confidence in [0.9_f32, 0.2] {
+            let mut state = fresh();
+            let error = prediction_error(pattern(), confidence);
+            let before = state.affect();
+            let changes = state.apply(
+                StateInput::PredictionMiss {
+                    error: &error,
+                    person_id: Some(person_id),
+                    transition: AffectTransition::default(),
+                },
+                at(1),
+                AffectTuning::default(),
+            )?;
+            assert!(!changes.is_empty(), "落空必须改点什么");
+            deltas.push(before.valence - state.affect().valence);
+        }
+        assert!(
+            deltas[0] > deltas[1],
+            "0.9 把握的落空该比 0.2 把握的重：{deltas:?}"
+        );
+        assert!(deltas[1] > 0.0, "低把握的落空仍然是一次落空");
         Ok(())
     }
 

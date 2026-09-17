@@ -1082,7 +1082,7 @@ impl CognitiveRuntime {
             // 是另一样东西——它只能从还攥在手里的这条预期上读出来，控制器在
             // 同一趟里就把终态删掉了。
             self.note_prediction_error(&resolved, observed, now, tuning);
-            self.note_tool_calibration(&resolved, observed, now);
+            self.note_prediction_calibration(&resolved, observed, now);
             self.expectation_subjects.remove(&resolved.expectation.id);
 
             let Some(outcome) = crate::working_memory::observation_outcome(resolved.status) else {
@@ -1128,6 +1128,10 @@ impl CognitiveRuntime {
     /// 结算时才知道该把这一记落在谁头上。找不到落点时误差**照样进账本**
     /// （它仍然抬高内部压力、仍然让下次判定更想开口），只是不改某个人的情绪——
     /// 那比猜一个人来改更诚实。
+    ///
+    /// **只有社交域的误差排队。** 工具与动作那几支一个都不排：工具超时是工具的事，
+    /// 不是"她今天不顺"。排队与否由 [`crate::PredictionDomain::moves_affect`] 判，
+    /// 与聚合里那道闸门是同一个判据——这里不另写一份"哪些算社交"的名单。
     fn note_prediction_error(
         &mut self,
         resolved: &crate::ResolvedExpectation,
@@ -1143,7 +1147,8 @@ impl CognitiveRuntime {
             .expectation_subjects
             .get(&resolved.expectation.id)
             .copied();
-        if let Some(person_id) = subject
+        if error.domain.moves_affect()
+            && let Some(person_id) = subject
             && (self.pending_prediction_affect.contains_key(&person_id)
                 || self.pending_prediction_affect.len() < MAX_PENDING_AFFECT_PULLS)
         {
@@ -1163,29 +1168,25 @@ impl CognitiveRuntime {
         self.predictions.tuning()
     }
 
-    /// 记一次**工具/领域**的校准结果。
+    /// 记一次**分域**的校准结果。
     ///
-    /// 这是 `Prediction → Outcome → PredictionError → Calibration` 里的第三步：
-    /// 一条 `ToolCompleted { operation }` 预期与真实结果比较之后，误差**记在
-    /// 那个工具头上**，而不是记在"她自己"头上——后者只有持续、跨领域的失败
-    /// 才够得着（见 [`crate::CalibrationLedger::self_assessment`]）。
+    /// 这是 `Prediction → Reality → PredictionError → Calibration` 里的第三步：
+    /// 一条误差**记在它自己那个域头上**，而不是记在"她自己"头上——后者只有持续、
+    /// 跨领域的失败才够得着（见 [`crate::CalibrationLedger::self_assessment`]）。
     ///
     /// **命中也要记。** 一个一直好用的工具本身是信息；只记失败会让置信度单向
     /// 衰减，用久了的工具必然被判成不可靠。
     ///
-    /// 领域那一层只有在宿主给工具贴了标签时才记：没有标签的工具只留下自己
-    /// 那一份记录，这不影响它被正确地收起来，只是不参与跨领域判断。
-    fn note_tool_calibration(
+    /// 路由规则只有一条：工具域记两层（工具本身 + 宿主给它贴的领域标签，标签只有
+    /// 宿主声明过才有），其余可校准的域各记自己那一档领域（`social` / `host` /
+    /// `action`）。不在 [`crate::PredictionDomain::calibrates`] 里的域什么都不记——
+    /// 这里不另写一份名单，与聚合里那道域闸门是同一个判据。
+    fn note_prediction_calibration(
         &mut self,
         resolved: &crate::ResolvedExpectation,
         observed: Option<&WorldEvent>,
         now: DateTime<Utc>,
     ) {
-        let crate::ExpectationSubject::Tool { operation } =
-            resolved.expectation.expected_event.subject()
-        else {
-            return;
-        };
         let magnitude = crate::PredictionError::from_resolved(
             resolved,
             observed,
@@ -1194,27 +1195,43 @@ impl CognitiveRuntime {
         )
         .map_or(0.0, |error| error.magnitude);
         // 折不出读数就**什么都不记**：撤回（她自己撤的、或这一轮被顶掉）不是
-        // "工具不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
+        // "这次不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
         let Some(outcome) = crate::CalibrationOutcome::from_status(resolved.status, magnitude)
         else {
             return;
         };
-        let _ = self.calibration.observe(
-            crate::CalibrationScope::tool(operation.clone()),
-            outcome,
-            now,
-        );
-        if let Some(domain) = self
-            .tool_domains
-            .get(&operation)
-            .filter(|domain| !domain.trim().is_empty())
-        {
+        let subject = resolved.expectation.expected_event.subject();
+        let domain = crate::PredictionDomain::from(&subject);
+        if !domain.calibrates() {
+            return;
+        }
+        if domain == crate::PredictionDomain::Tool {
+            let crate::ExpectationSubject::Tool { operation } = subject else {
+                return;
+            };
             let _ = self.calibration.observe(
-                crate::CalibrationScope::domain(domain.clone()),
+                crate::CalibrationScope::tool(operation.clone()),
                 outcome,
                 now,
             );
+            if let Some(label) = self
+                .tool_domains
+                .get(&operation)
+                .filter(|label| !label.trim().is_empty())
+            {
+                let _ = self.calibration.observe(
+                    crate::CalibrationScope::domain(label.clone()),
+                    outcome,
+                    now,
+                );
+            }
+            return;
         }
+        let _ = self.calibration.observe(
+            crate::CalibrationScope::domain(domain.as_str()),
+            outcome,
+            now,
+        );
     }
 
     /// 记下宿主声明的"哪些工具属于同一片"。
@@ -1231,7 +1248,7 @@ impl CognitiveRuntime {
     }
 
     /// 记一次工具结果（供测试与宿主诊断；生产路径上由
-    /// [`Self::note_tool_calibration`] 在每次预期结算时调用）。
+    /// [`Self::note_prediction_calibration`] 在每次预期结算时调用）。
     ///
     /// 它同时记工具与领域两层，所以在没有 store、没有事件的场景里也能复现
     /// 完整的校准行为。
@@ -1292,17 +1309,18 @@ impl CognitiveRuntime {
         self.expectation_subjects.insert(id, person_id);
     }
 
-    /// 把排队的预测误差落进情绪里。
+    /// 把排队的预测误差落进状态里。
     ///
-    /// **它不是第二个 Affect 写入器。** 落到状态上的那一步走的是
-    /// [`crate::AffectTransition::evolve`]——和回合结构、语义 cues、时间漂移、
-    /// 模型提议**同一个入口**。这里只做两件演化本身不该知道的事：从 store
-    /// 读当前状态、把结果写回去。
+    /// **它不是第二个 Affect 写入器。** 落到状态上的那一步是
+    /// `StateInput::PredictionMiss` → [`crate::CognitiveState`] 的域内解释 →
+    /// `StateChange`——和回合结构、语义 cues、时间漂移、模型提议**同一条主干**。
+    /// 这里只做三件演化本身不该知道的事：从端口读当前状态、把它注进聚合、
+    /// 把聚合算出来的结果写回端口。
     ///
-    /// 影响的大小由入口结合三件事算出来：她原本有多确定（`error.magnitude`
+    /// 影响的大小由那条主干结合三件事算出来：她原本有多确定（`error.magnitude`
     /// 里已经含了 confidence）、这件事关于谁（关系一起带进去）、以及她此刻
     /// 在哪一边（同侧饱和）。所以 `PredictionError → valence -= 0.3` 这种写法
-    /// 在这里写不出来。
+    /// 在这里写不出来——这里连"要改情绪"都不判，那是域闸门的事。
     ///
     /// 不再叠加一次时间漂移：store 的读路径已经应用过漂移（这正是
     /// `drift_affect_state` 与 `MINIMUM_DRIFT` 存在的意义），再漂一次等于让
@@ -1326,15 +1344,39 @@ impl CognitiveRuntime {
             // 关系要一起带进演化：被一个她在意的人放鸽子，和一条无关的工具
             // 超时，不该产生同样的情绪。
             let relationship = services.relations.get(person_id).await.ok().flatten();
-            let influences = errors
-                .iter()
-                .map(|error| crate::AffectInfluence::PredictionMiss {
-                    error,
-                    relationship,
-                })
-                .collect::<Vec<_>>();
-            let next = transition.evolve(current, &influences);
+            // 端口是持久化的 owner，聚合是这一轮的工作副本：先把当前值取回来，
+            // 让**这一批**误差经同一条主干落到它身上，再整份写回去。一次注水
+            // 一次写回，是因为 store 的读路径已经带漂移，逐条读写会把同一段
+            // 时间算很多遍。
+            self.cognitive.hydrate_affect(current);
+            self.cognitive.hydrate_relation(relationship);
+            for error in &errors {
+                let changes = self
+                    .cognitive
+                    .apply(
+                        crate::StateInput::PredictionMiss {
+                            error,
+                            person_id: Some(person_id),
+                            transition,
+                        },
+                        Utc::now(),
+                        crate::AffectTuning::default(),
+                    )
+                    // 这一支没有可失败的步骤（域内解释全是纯计算）。真走到这里，
+                    // 说明那一支被改成了可失败而调用方没跟上——当场炸出来，
+                    // 而不是把一次状态变更悄悄吞掉。
+                    .expect("a prediction miss has no fallible step");
+                self.note_state_transition(&changes);
+            }
+            let next = self.cognitive.affect();
             let _ = services.affect.set(person_id, next).await;
+            // 关系只在真的被改过时才写回：无谓的写会让 store 的版本白白前进。
+            let next_relation = self.cognitive.relation();
+            if next_relation != relationship
+                && let Some(relation) = next_relation
+            {
+                let _ = services.relations.set(relation).await;
+            }
         }
     }
 
@@ -1932,10 +1974,25 @@ impl CognitiveRuntime {
             // 但"一个动作最多预测一件事"这条去重判据认的是 id，共用一个 id 会让
             // 计划里第二条声明被静默拒收（见上面工具预期那一段）。
             let window = chrono::Duration::seconds(i64::from(declared.window_secs()));
+            // **这一条带多少把握，同样来自校准账本**（与工具预期同一条口径）：
+            // 她在这一类事情上实测的兑现率，就是"我觉得这会发生"的置信度。
+            //
+            // 写死 `1.0` 会让"误差大小要考虑把握"对声明式预期整个失效——不管她
+            // 多没把握，落空都按满格算，等于把这一类误差永远记成最重的那一档。
+            // 没用过的一档取账本的中性起点，而不是"一定成"。
+            let pattern = declared.pattern();
+            let domain = crate::PredictionDomain::from(&pattern.subject());
+            let confidence = self
+                .calibration
+                .confidence(
+                    &crate::CalibrationScope::domain(domain.as_str()),
+                    Utc::now(),
+                )
+                .unwrap_or_else(|| self.calibration.tuning().initial_confidence);
             let expectation = crate::Expectation::new(
                 crate::ActionId::new(),
-                declared.pattern(),
-                1.0,
+                pattern,
+                confidence,
                 Some(Utc::now() + window),
             );
             let id = expectation.id;
@@ -13032,6 +13089,362 @@ mod tests {
         assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "到点就该真的想一想");
         let _ = seen;
+    }
+
+    /// **工具失败只降它自己那一档的置信度**：不碰别的域，也不碰她的情绪与关系。
+    ///
+    /// 这是要求里那条"工具失败不能直接降低整个芸汐的自信"的落点——它连"改她的
+    /// 情绪"都不该发生。
+    #[tokio::test]
+    async fn a_tool_miss_moves_only_that_tools_calibration() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let operation = "web.search";
+        let affect = Arc::new(TestAffectStore::default());
+        let relations = Arc::new(TestRelationStore::default());
+        let services = CoreServices::with_model(FakeModel)
+            .with_affect(affect.clone())
+            .with_relations(relations.clone());
+        let (handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+
+        // 一条**工具**预期，且已经过期：等的那个结果没有来。
+        let promised = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "帮我查一下",
+        );
+        assert!(
+            runtime
+                .register_conversation_expectation(
+                    &promised,
+                    crate::Expectation::new(
+                        crate::ActionId::new(),
+                        crate::executive::ExpectedEventPattern::ToolCompleted {
+                            operation: operation.to_owned(),
+                        },
+                        0.9,
+                        Some(Utc::now() - chrono::Duration::minutes(5)),
+                    ),
+                )
+                .expect("registering the tool expectation")
+        );
+
+        // 任何一个事件路过，都会顺手结算已经过期的预期。
+        handle
+            .submit(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::Normal,
+                WorldEventKind::IdleTick,
+            ))
+            .await
+            .expect("submitting an idle tick");
+        let _ = runtime.process_next().await.expect("the tick is observed");
+
+        // **必须真的走一趟回合**：排队的误差是在回合装配上下文之前落盘的
+        // （`flush_prediction_affect`）。没有这一趟，"情绪没被改"只证明队列是空的，
+        // 证明不了那道域闸门拦住了它。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Direct,
+                    "查到了吗",
+                ),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await;
+        assert!(outcome.is_ok(), "a direct message must plan: {outcome:?}");
+
+        let now = Utc::now();
+        let tool = runtime
+            .calibration()
+            .confidence(&crate::CalibrationScope::tool(operation), now)
+            .expect("工具那一档必须留下读数");
+        assert!(
+            tool < crate::CalibrationTuning::default().initial_confidence,
+            "落空该把那个工具的置信度压低：{tool}"
+        );
+        assert!(
+            runtime
+                .calibration()
+                .confidence(&crate::CalibrationScope::domain("social"), now)
+                .is_none(),
+            "工具域的事不许在社交域留下读数"
+        );
+        assert!(
+            affect
+                .updates
+                .lock()
+                .expect("affect recorder lock")
+                .is_empty(),
+            "工具超时不是她情绪的事"
+        );
+        assert!(
+            relations
+                .updates
+                .lock()
+                .expect("relation recorder lock")
+                .is_empty(),
+            "工具超时不是关系的事"
+        );
+        // 但它照样进误差账本：内部压力仍然被抬高，她仍然更想开口。
+        assert!(runtime.predictions().tracked_scopes() > 0);
+    }
+
+    /// **没有预测就不许伪造预测误差。**
+    ///
+    /// 一条被撤回的预期（她自己撤的、或这一轮被顶掉）不是"现实打了她一下"：
+    /// 它既不该进误差账本，也不该进校准账本，更不该动她的情绪。
+    #[tokio::test]
+    async fn a_withdrawn_expectation_fabricates_no_prediction_error() {
+        let (_, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+        let person_id = PersonId::new();
+        let mut expectation = crate::Expectation::new(
+            crate::ActionId::new(),
+            crate::executive::ExpectedEventPattern::MessageContains("我回来了".to_owned()),
+            0.9,
+            None,
+        );
+        expectation.status = crate::ExpectationStatus::Cancelled;
+        // 落点先登记好：这样"队列为空"证明的是**撤回**拦住了它，
+        // 而不是"找不到人"顺手挡掉的。
+        let promised = spoken_message(
+            ConversationId::new(),
+            person_id,
+            ConversationKind::Direct,
+            "我晚上再跟你说",
+        );
+        runtime.remember_expectation_subject(expectation.id, &promised);
+        let resolved = crate::ResolvedExpectation {
+            expectation,
+            status: crate::ExpectationStatus::Cancelled,
+            scope: ExecutiveScope::Global,
+        };
+        let before = runtime.cognitive_state().affect();
+        let transitions = runtime.cognitive_state().load().transitions();
+
+        runtime.record_expectation_results(vec![resolved], None);
+
+        assert_eq!(
+            runtime.predictions().tracked_scopes(),
+            0,
+            "撤回不是一次误差，账本里不该多出一条"
+        );
+        assert_eq!(
+            runtime.calibration().tracked_scopes(),
+            0,
+            "撤回不是一次读数：没试过的东西不给置信度"
+        );
+        assert!(runtime.pending_prediction_affect.is_empty(), "也不该排队");
+        assert_eq!(runtime.cognitive_state().affect(), before);
+        assert_eq!(
+            runtime.cognitive_state().load().transitions(),
+            transitions,
+            "没有误差就没有状态迁移"
+        );
+    }
+
+    /// **预测成功也是一次校准信号。**
+    ///
+    /// 只记失败会让置信度单向衰减，一个用久了的工具必然被判成不可靠——
+    /// 而"它又成了"本身就是信息。
+    #[tokio::test]
+    async fn a_satisfied_prediction_is_also_a_calibration_signal() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let operation = "web.search";
+        let services = CoreServices::with_model(FakeModel);
+        let (handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let initial = crate::CalibrationTuning::default().initial_confidence;
+
+        // 她在等这个工具回话，窗口还没到。
+        let promised = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "帮我查一下",
+        );
+        assert!(
+            runtime
+                .register_conversation_expectation(
+                    &promised,
+                    crate::Expectation::new(
+                        crate::ActionId::new(),
+                        crate::executive::ExpectedEventPattern::ToolCompleted {
+                            operation: operation.to_owned(),
+                        },
+                        0.5,
+                        Some(Utc::now() + chrono::Duration::minutes(5)),
+                    ),
+                )
+                .expect("registering the tool expectation")
+        );
+
+        // 现实来了：那个工具真的完成了。
+        handle
+            .submit(WorldEvent::new(
+                Utc::now(),
+                EventScope::Conversation { conversation_id },
+                EventPriority::High,
+                WorldEventKind::ToolCompleted(crate::ToolCompletedEvent {
+                    operation: operation.to_owned(),
+                    output: "ok".to_owned(),
+                    requires_follow_up: false,
+                }),
+            ))
+            .await
+            .expect("submitting the tool result");
+        let _ = runtime
+            .process_next()
+            .await
+            .expect("the result is observed");
+
+        let now = Utc::now();
+        let tool = runtime
+            .calibration()
+            .confidence(&crate::CalibrationScope::tool(operation), now)
+            .expect("命中必须在工具那一档留下读数");
+        assert!(
+            tool > initial,
+            "被兑现该抬高置信度，而不是只记失败：{tool} <= {initial}"
+        );
+        // 被证实也是一次（很弱的、正方向的）误差，所以账本里也该有它。
+        let errors = runtime.predictions().salient(now, 4);
+        assert!(
+            errors.iter().any(
+                |error| error.outcome == crate::ExpectationOutcome::Confirmed
+                    && error.direction > 0.0
+                    && error.domain == crate::PredictionDomain::Tool
+            ),
+            "被证实该留下一条正方向的误差：{errors:?}"
+        );
+    }
+
+    /// 社交落空端到端：她的情绪被改、与那个人的张力被抬高，而且两样都写回了端口。
+    ///
+    /// `TestRelationStore` 永远返回"没有关系"，所以这一个用真的存得住的关系。
+    #[tokio::test]
+    async fn a_social_miss_reaches_her_mood_and_the_tension_with_that_person() {
+        #[derive(Default)]
+        struct FixedRelationStore {
+            relation: Mutex<Option<RelationState>>,
+            updates: Mutex<Vec<RelationState>>,
+        }
+
+        impl RelationStore for FixedRelationStore {
+            fn get<'a>(
+                &'a self,
+                _person_id: PersonId,
+            ) -> RelationStoreFuture<'a, Option<RelationState>> {
+                Box::pin(async move { Ok(*self.relation.lock().expect("relation store lock")) })
+            }
+
+            fn set<'a>(&'a self, state: RelationState) -> RelationStoreFuture<'a, RelationState> {
+                Box::pin(async move {
+                    *self.relation.lock().expect("relation store lock") = Some(state);
+                    self.updates
+                        .lock()
+                        .expect("relation recorder lock")
+                        .push(state);
+                    Ok(state)
+                })
+            }
+        }
+
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let affect = Arc::new(TestAffectStore::default());
+        let relations = Arc::new(FixedRelationStore::default());
+        *relations.relation.lock().expect("relation store lock") = Some(RelationState {
+            person_id,
+            familiarity: 0.4,
+            affinity: 0.3,
+            trust: 0.3,
+            comfort: 0.2,
+            tension: 0.0,
+        });
+        let services = CoreServices::with_model(FakeModel)
+            .with_affect(affect.clone())
+            .with_relations(relations.clone());
+        let (handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+
+        // 她说"我晚上再跟你说"，而那个晚上过去了。
+        let promised = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "我晚上再跟你说",
+        );
+        assert!(
+            runtime
+                .register_conversation_expectation(
+                    &promised,
+                    crate::Expectation::new(
+                        crate::ActionId::new(),
+                        crate::executive::ExpectedEventPattern::MessageContains(
+                            "我回来了".to_owned(),
+                        ),
+                        0.8,
+                        Some(Utc::now() - chrono::Duration::minutes(5)),
+                    ),
+                )
+                .expect("registering the expectation")
+        );
+        handle
+            .submit(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::Normal,
+                WorldEventKind::IdleTick,
+            ))
+            .await
+            .expect("submitting an idle tick");
+        let _ = runtime.process_next().await.expect("the tick is observed");
+
+        // 下一轮她带着这记误差面对他：`flush` 在装配上下文之前跑。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Direct,
+                    "抱歉，昨天有事",
+                ),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await;
+        assert!(outcome.is_ok(), "a direct message must plan: {outcome:?}");
+
+        let updates = relations
+            .updates
+            .lock()
+            .expect("relation recorder lock")
+            .clone();
+        assert!(
+            updates.iter().any(|state| state.tension > 0.0),
+            "等的人没来该把张力写回端口：{updates:?}"
+        );
+        assert!(
+            affect
+                .updates
+                .lock()
+                .expect("affect recorder lock")
+                .iter()
+                .any(|(id, _)| *id == person_id),
+            "社交落空也要落到她的情绪上"
+        );
     }
 
     /// **场景 5：预测错误。**

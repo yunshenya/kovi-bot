@@ -301,11 +301,12 @@ impl PredictionDomain {
 
     /// 这个域的误差该不该进校准账本。
     ///
-    /// `Other` 不进：宿主自定义的模式没有对应的能力可以收窄，记下去只会让
-    /// 自我评估被一批无法归类的读数稀释。
+    /// 四个"有对应能力"的域才进：工具、宿主、动作、社交。`Internal` 不进——
+    /// "我以为会有一次心跳"落空不说明她哪里不准；`Other` 也不进——宿主自定义的
+    /// 模式没有可收窄的能力，记下去只会把自我评估稀释成一批无法归类的读数。
     #[must_use]
     pub const fn calibrates(self) -> bool {
-        !matches!(self, Self::Other)
+        matches!(self, Self::Tool | Self::Host | Self::Action | Self::Social)
     }
 }
 
@@ -865,7 +866,15 @@ mod tests {
             assert!(!domain.moves_relation(), "{domain:?} 不该动关系");
         }
         assert!(!PredictionDomain::Other.calibrates());
-        assert!(PredictionDomain::Tool.calibrates());
+        assert!(!PredictionDomain::Internal.calibrates());
+        for domain in [
+            PredictionDomain::Tool,
+            PredictionDomain::Host,
+            PredictionDomain::Action,
+            PredictionDomain::Social,
+        ] {
+            assert!(domain.calibrates(), "{domain:?} 该进校准账本");
+        }
     }
 
     /// 现实那一侧给了什么，必须如实记下来：有见证者就记那一条事件，
