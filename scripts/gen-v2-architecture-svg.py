@@ -31,6 +31,11 @@ def node(x, y, w, h, name, sub, fill, stroke, dash=None, ns=10.5, ss=8.5):
         T(x + w/2, y + 28, sub, ss, "#4b5563", "400", "middle")
     else:
         T(x + w/2, y + h/2 + 4, name, ns, "#111827", "700", "middle", mono=True)
+def biarrow(x1, y1, x2, y2, col="#64748b", sw=2.0):
+    """双向箭头（原图里记忆层↔动机/表达/执行、状态转换↕能力层、支撑⇄外部能力都是这种）。"""
+    add(f'<path d="M{x1} {y1} L{x2} {y2}" stroke="{col}" stroke-width="{sw}" fill="none" '
+        f'marker-start="url(#arw)" marker-end="url(#arw)"/>')
+
 def arrow(x1, y1, x2, y2, col="#64748b", sw=1.4, dash=None, mid="arw"):
     d = f' stroke-dasharray="{dash}"' if dash else ''
     add(f'<path d="M{x1} {y1} L{x2} {y2}" stroke="{col}" stroke-width="{sw}" fill="none"{d} marker-end="url(#{mid})"/>')
@@ -104,6 +109,11 @@ T(X+980, 388, "（事实化）⚠待核", 8.5, "#b91c1c", "700", "middle")
 arrow(X+950, 314, X+950, 336, "#94a3b8", 1.3, dash="5 3")
 arrow(X+900, 353, X+930, 353, "#94a3b8", 1.3, dash="5 3")
 
+arrow(X+215, 410, X+215, 432)
+arrow(X+520, 410, X+520, 432)
+
+YB, HB = 626, 150
+
 # ④ 记忆系统
 box(X, 432, 720, 168, "#fdf7e6", "#e0c97f", r=9, sw=1.3)
 T(X+12, 452, "记忆系统（Memory）", 12.5, "#a16207", "700")
@@ -111,7 +121,8 @@ mem = [("memory_trace","痕迹\n（短期）"),("encoding","编码"),("promotion
        ("consolidation","归纳"),("long_term_memory","长期记忆"),("decay & reinforcement","衰减 / 强化")]
 for i, (n, s) in enumerate(mem):
     node(X+16+i*116, 462, 104, 46, n, s, "#fff", "#e0c97f", ns=9)
-    if i: arrow(X+16+i*116-12, 485, X+16+i*116, 485)
+    if i: arrow(X+16+i*116-12, 485, X+16+i*116, 485, dash="5 3" if i == 1 else None)
+arrow(X+620, 508, X+620, 524)
 box(X+16, 524, 680, 62, "#fdfbf2", "#e8d9a8", r=6, sw=1.0, dash="6 4")
 T(X+356, 544, "反思节拍（Reflection Tick）", 11, "#a16207", "700", "middle")
 T(X+356, 562, "结算痕迹 · 判断升格 · 归纳重组 · 更新记忆", 9.5, "#78350f", "400", "middle")
@@ -123,10 +134,13 @@ T(X+906, 458, "状态转换 / 归纳器", 12.5, "#6b21a8", "700", "middle")
 node(X+800, 472, 226, 34, "state_transition", "", "#fff", "#b39ddb")
 T(X+913, 528, "将预测误差转化为", 9.5, "#4b5563", "400", "middle")
 T(X+913, 544, "各模块的状态变化", 9.5, "#4b5563", "400", "middle")
-T(X+913, 574, "↑ 触发状态更新", 8.5, "#94a3b8", "400", "middle")
+arrow(X+980, 376, X+980, 432)
+T(X+986, 404, "触发状态更新", 9, "#475569", "600")
+
+for bx in (X+88, X+304, X+580):
+    biarrow(bx, 600, bx, YB)
 
 # ⑥ 动机 / 表达 / 执行 / 能力 四栏
-YB, HB = 626, 150
 box(X, YB, 176, HB, "#eaf7f0", "#81c995", r=9, sw=1.3)
 T(X+12, YB+20, "动机与目标层", 12, "#047857", "700")
 node(X+14, YB+34, 66, 44, "goal", "目标", "#fff", "#81c995", ns=9.5)
@@ -154,10 +168,18 @@ node(X+748, YB+40, 130, 44, "model", "大模型（LLM）", "#fff", "#90a4ae", ns
 node(X+902, YB+40, 120, 44, "action", "行动", "#fff", "#90a4ae", ns=9.5)
 arrow(X+878, YB+62, X+902, YB+62)
 
+biarrow(X+913, 600, X+913, YB)
+
+arrow(X+176, YB+56, X+192, YB+56)
+arrow(X+416, YB+56, X+432, YB+56)
+
 # ⑦ 运行时
 box(X, 792, 1040, 52, "#e8f6f8", "#4dd0e1", r=9, sw=1.4)
 T(X+520, 814, "运行时（Runtime）", 12.5, "#0e7490", "700", "middle")
 T(X+520, 832, "节拍调度 · 事件队列 · 反思触发 · 资源管理", 10, "#155e75", "400", "middle")
+
+arrow(X+578, 776, X+578, 792)
+arrow(X+890, 776, X+890, 792)
 
 # ⑧ 支撑模块
 box(X, 858, 400, 76, "#eef2f7", "#94a3b8", r=9, sw=1.3)

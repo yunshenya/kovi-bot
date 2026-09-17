@@ -93,6 +93,8 @@
 <text x="1050" y="388" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#b91c1c" font-weight="700" text-anchor="middle">（事实化）⚠待核</text>
 <path d="M1020 314 L1020 336" stroke="#94a3b8" stroke-width="1.3" fill="none" stroke-dasharray="5 3" marker-end="url(#arw)"/>
 <path d="M970 353 L1000 353" stroke="#94a3b8" stroke-width="1.3" fill="none" stroke-dasharray="5 3" marker-end="url(#arw)"/>
+<path d="M285 410 L285 432" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M590 410 L590 432" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <rect x="70" y="432" width="720" height="168" rx="9" fill="#fdf7e6" stroke="#e0c97f" stroke-width="1.3"/>
 <text x="82" y="452" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12.5" fill="#a16207" font-weight="700" text-anchor="start">记忆系统（Memory）</text>
 <rect x="86" y="462" width="104" height="46" rx="6" fill="#fff" stroke="#e0c97f" stroke-width="1.1"/>
@@ -102,7 +104,7 @@
 <rect x="202" y="462" width="104" height="46" rx="6" fill="#fff" stroke="#e0c97f" stroke-width="1.1"/>
 <text x="254.0" y="478" font-family="'SF Mono','Menlo',monospace" font-size="9" fill="#111827" font-weight="700" text-anchor="middle">encoding</text>
 <text x="254.0" y="490" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">编码</text>
-<path d="M190 485 L202 485" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M190 485 L202 485" stroke="#64748b" stroke-width="1.4" fill="none" stroke-dasharray="5 3" marker-end="url(#arw)"/>
 <rect x="318" y="462" width="104" height="46" rx="6" fill="#fff" stroke="#e0c97f" stroke-width="1.1"/>
 <text x="370.0" y="478" font-family="'SF Mono','Menlo',monospace" font-size="9" fill="#111827" font-weight="700" text-anchor="middle">promotion</text>
 <text x="370.0" y="490" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">升格</text>
@@ -119,6 +121,7 @@
 <text x="718.0" y="478" font-family="'SF Mono','Menlo',monospace" font-size="9" fill="#111827" font-weight="700" text-anchor="middle">decay &amp; reinforcement</text>
 <text x="718.0" y="490" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">衰减 / 强化</text>
 <path d="M654 485 L666 485" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M690 508 L690 524" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <rect x="86" y="524" width="680" height="62" rx="6" fill="#fdfbf2" stroke="#e8d9a8" stroke-width="1.0" stroke-dasharray="6 4"/>
 <text x="426" y="544" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="11" fill="#a16207" font-weight="700" text-anchor="middle">反思节拍（Reflection Tick）</text>
 <text x="426" y="562" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="9.5" fill="#78350f" font-weight="400" text-anchor="middle">结算痕迹 · 判断升格 · 归纳重组 · 更新记忆</text>
@@ -129,7 +132,11 @@
 <text x="983.0" y="493.0" font-family="'SF Mono','Menlo',monospace" font-size="10.5" fill="#111827" font-weight="700" text-anchor="middle">state_transition</text>
 <text x="983" y="528" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="9.5" fill="#4b5563" font-weight="400" text-anchor="middle">将预测误差转化为</text>
 <text x="983" y="544" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="9.5" fill="#4b5563" font-weight="400" text-anchor="middle">各模块的状态变化</text>
-<text x="983" y="574" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#94a3b8" font-weight="400" text-anchor="middle">↑ 触发状态更新</text>
+<path d="M1050 376 L1050 432" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<text x="1056" y="404" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="9" fill="#475569" font-weight="600" text-anchor="start">触发状态更新</text>
+<path d="M158 600 L158 626" stroke="#64748b" stroke-width="2.0" fill="none" marker-start="url(#arw)" marker-end="url(#arw)"/>
+<path d="M374 600 L374 626" stroke="#64748b" stroke-width="2.0" fill="none" marker-start="url(#arw)" marker-end="url(#arw)"/>
+<path d="M650 600 L650 626" stroke="#64748b" stroke-width="2.0" fill="none" marker-start="url(#arw)" marker-end="url(#arw)"/>
 <rect x="70" y="626" width="176" height="150" rx="9" fill="#eaf7f0" stroke="#81c995" stroke-width="1.3"/>
 <text x="82" y="646" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" fill="#047857" font-weight="700" text-anchor="start">动机与目标层</text>
 <rect x="84" y="660" width="66" height="44" rx="6" fill="#fff" stroke="#81c995" stroke-width="1.1"/>
@@ -174,9 +181,14 @@
 <text x="1032.0" y="682" font-family="'SF Mono','Menlo',monospace" font-size="9.5" fill="#111827" font-weight="700" text-anchor="middle">action</text>
 <text x="1032.0" y="694" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">行动</text>
 <path d="M948 688 L972 688" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M983 600 L983 626" stroke="#64748b" stroke-width="2.0" fill="none" marker-start="url(#arw)" marker-end="url(#arw)"/>
+<path d="M246 682 L262 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M486 682 L502 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <rect x="70" y="792" width="1040" height="52" rx="9" fill="#e8f6f8" stroke="#4dd0e1" stroke-width="1.4"/>
 <text x="590" y="814" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12.5" fill="#0e7490" font-weight="700" text-anchor="middle">运行时（Runtime）</text>
 <text x="590" y="832" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10" fill="#155e75" font-weight="400" text-anchor="middle">节拍调度 · 事件队列 · 反思触发 · 资源管理</text>
+<path d="M648 776 L648 792" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M960 776 L960 792" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <rect x="70" y="858" width="400" height="76" rx="9" fill="#eef2f7" stroke="#94a3b8" stroke-width="1.3"/>
 <text x="82" y="878" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" fill="#334155" font-weight="700" text-anchor="start">支撑模块（基础设施）</text>
 <rect x="86" y="886" width="118" height="38" rx="6" fill="#fff" stroke="#94a3b8" stroke-width="1.1"/>
