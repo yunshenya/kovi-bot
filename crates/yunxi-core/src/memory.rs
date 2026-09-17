@@ -927,6 +927,251 @@ pub fn world_fact_draft(
     draft.with_importance(importance.clamp(0, MAX_MEMORY_IMPORTANCE))
 }
 
+/// 一条经历在决定"要不要记"时提供的证据。
+///
+/// 每一项都在 `0..=1`，且都有明确的来源——**不是模型随手填的那个 `importance`**。
+/// 这是用户 §10 那条要求的落点：
+///
+/// > 不是所有芸汐看到的事情都应该变成长期记忆。
+///
+/// 在此之前 Core 里**根本不存在编码判据**：`MemoryDraft::new` 只校验"非空、不超长"，
+/// 任何一条写入都直接落库，而唯一的重要度来源是模型在 `memory.remember` 工具里
+/// 自己填的数字。于是"她记得什么"实际上由模型决定，而不是由她的认知状态决定。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EncodingEvidence {
+    /// 这一轮她注意到多少（知觉显著性 / 100）。
+    pub attention: f32,
+    /// 有多新：她原本没有预期到它。
+    pub novelty: f32,
+    /// 情绪强度：`|valence|` 与唤醒度的合成。
+    pub emotional_intensity: f32,
+    /// 与当前处境的相关性。
+    pub relevance: f32,
+    /// 现实与预期的差有多大（见 [`crate::PredictionError`]）。
+    pub prediction_error: f32,
+    /// 关系重要性：这个人对她有多要紧。
+    pub relationship_weight: f32,
+    /// 这件事最近已经发生过几次（同一会话里的重复）。
+    pub repetition: u32,
+}
+
+impl Default for EncodingEvidence {
+    /// 全零：一条"什么都没发生"的经历。
+    fn default() -> Self {
+        Self {
+            attention: 0.0,
+            novelty: 0.0,
+            emotional_intensity: 0.0,
+            relevance: 0.0,
+            prediction_error: 0.0,
+            relationship_weight: 0.0,
+            repetition: 0,
+        }
+    }
+}
+
+impl EncodingEvidence {
+    #[must_use]
+    pub fn validate(self) -> bool {
+        [
+            self.attention,
+            self.novelty,
+            self.emotional_intensity,
+            self.relevance,
+            self.prediction_error,
+            self.relationship_weight,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+    }
+}
+
+/// 编码强度的判据表。和 [`crate::ProactiveTuning`] 同一个道理：阈值只有一个答案
+/// （宿主的配置），而打分可以脱离配置被单测覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EncodingTuning {
+    pub attention: f32,
+    pub novelty: f32,
+    pub emotional_intensity: f32,
+    pub relevance: f32,
+    /// 预测误差的权重**刻意给得高**：她会记住的，主要是那些让她意外的事。
+    /// 一条"如期发生"的经历即使很相关，也不该和"我等的人没来"一样重。
+    pub prediction_error: f32,
+    pub relationship_weight: f32,
+    /// 编码门槛：折出来的强度低于它的经历**不进入长期记忆**。
+    ///
+    /// 0.34 这个位置对照着两个已知点：
+    ///
+    /// - 一句**陌生人的**平常问候（注意高、相关高，但新颖度与情绪都为零）
+    ///   折出来约 0.31，落在门槛之下——"说过话"本身还不构成记忆；
+    /// - 同一句话来自一个**她熟悉的人**时，`relationship_weight` 一项就把它
+    ///   抬到 0.5 以上，稳稳通过。
+    ///
+    /// 也就是说：决定"记不记得住"的不是发生了什么，而是**这件事对她意味着什么**。
+    pub encoding_threshold: f32,
+    /// 重复一次把强度打掉多少（重复的事不值得反复记）。
+    pub repetition_discount: f32,
+    /// 强度 1.0 对应的落库重要度。
+    pub max_importance: u8,
+    /// 强度刚好跨过门槛时对应的落库重要度。
+    pub min_importance: u8,
+}
+
+impl Default for EncodingTuning {
+    /// 口径：**意外与情绪决定"记不记得住"，注意与相关性决定"值不值得记"，
+    /// 关系决定"这件事对她意味着什么"。**
+    ///
+    /// 门槛的位置见 [`Self::encoding_threshold`]。
+    fn default() -> Self {
+        Self {
+            attention: 0.22,
+            novelty: 0.18,
+            emotional_intensity: 0.2,
+            relevance: 0.15,
+            prediction_error: 0.15,
+            relationship_weight: 0.1,
+            encoding_threshold: 0.34,
+            repetition_discount: 0.35,
+            max_importance: 80,
+            min_importance: 20,
+        }
+    }
+}
+
+impl EncodingTuning {
+    #[must_use]
+    pub fn weights_sum(self) -> f32 {
+        self.attention
+            + self.novelty
+            + self.emotional_intensity
+            + self.relevance
+            + self.prediction_error
+            + self.relationship_weight
+    }
+
+    pub fn validate(self) -> Result<(), EncodingTuningError> {
+        for (field, value) in [
+            ("attention", self.attention),
+            ("novelty", self.novelty),
+            ("emotional_intensity", self.emotional_intensity),
+            ("relevance", self.relevance),
+            ("prediction_error", self.prediction_error),
+            ("relationship_weight", self.relationship_weight),
+            ("encoding_threshold", self.encoding_threshold),
+            ("repetition_discount", self.repetition_discount),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(EncodingTuningError::OutOfRange { field });
+            }
+        }
+        if (self.weights_sum() - 1.0).abs() > 1e-4 {
+            return Err(EncodingTuningError::WeightsNotNormalized);
+        }
+        if self.min_importance > self.max_importance {
+            return Err(EncodingTuningError::ImportanceRangeInverted);
+        }
+        if self.max_importance > MAX_MEMORY_IMPORTANCE {
+            return Err(EncodingTuningError::OutOfRange {
+                field: "max_importance",
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EncodingTuningError {
+    #[error("encoding tuning `{field}` is outside its supported range")]
+    OutOfRange { field: &'static str },
+    #[error("encoding weights must sum to 1")]
+    WeightsNotNormalized,
+    #[error("encoding `min_importance` must not exceed `max_importance`")]
+    ImportanceRangeInverted,
+}
+
+/// 一条经历值不值得记，以及记下来的话它有多重。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EncodingStrength {
+    strength: f32,
+    importance: u8,
+    admits: bool,
+}
+
+impl EncodingStrength {
+    /// 折出编码强度。纯函数、无 I/O：同样的证据永远给同样的结论。
+    ///
+    /// 重复的折扣是**乘性的**：一件事第二次发生就已经明显不值得单独记一条，
+    /// 第五次基本只剩"有这么回事"。
+    #[must_use]
+    pub fn compute(evidence: EncodingEvidence, tuning: EncodingTuning) -> Self {
+        if !evidence.validate() || tuning.validate().is_err() {
+            return Self {
+                strength: 0.0,
+                importance: tuning.min_importance,
+                admits: false,
+            };
+        }
+        let raw = evidence.attention * tuning.attention
+            + evidence.novelty * tuning.novelty
+            + evidence.emotional_intensity * tuning.emotional_intensity
+            + evidence.relevance * tuning.relevance
+            + evidence.prediction_error * tuning.prediction_error
+            + evidence.relationship_weight * tuning.relationship_weight;
+        let retention = (1.0 - tuning.repetition_discount).clamp(0.0, 1.0);
+        let discounted = raw.clamp(0.0, 1.0) * retention.powi(evidence.repetition.min(8) as i32);
+        let strength = discounted.clamp(0.0, 1.0);
+        let admits = strength >= tuning.encoding_threshold;
+        let span = tuning.max_importance.saturating_sub(tuning.min_importance);
+        let importance = tuning
+            .min_importance
+            .saturating_add((span as f32 * strength).round() as u8)
+            .min(MAX_MEMORY_IMPORTANCE);
+        Self {
+            strength,
+            importance,
+            admits,
+        }
+    }
+
+    /// 这一次经历**不进入长期记忆**。
+    #[must_use]
+    pub fn rejected(tuning: EncodingTuning) -> Self {
+        Self {
+            strength: 0.0,
+            importance: tuning.min_importance,
+            admits: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn strength(self) -> f32 {
+        self.strength
+    }
+
+    #[must_use]
+    pub const fn admits(self) -> bool {
+        self.admits
+    }
+
+    /// 落库时该写的重要度。
+    ///
+    /// **`admits()` 为假时它没有意义**——调用方应当先看 `admits()`。
+    #[must_use]
+    pub const fn importance(self) -> u8 {
+        self.importance
+    }
+
+    /// 把编码强度套到一份草稿上：重要度由 Core 的判据决定，而不是模型随手填的数字。
+    ///
+    /// 返回 `None` 表示"这条不该被记住"——调用方应当直接丢弃草稿。
+    pub fn apply(self, draft: MemoryDraft) -> Result<Option<MemoryDraft>, MemoryValidationError> {
+        if !self.admits {
+            return Ok(None);
+        }
+        draft.with_importance(self.importance).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1542,5 +1787,169 @@ mod tests {
         assert!(query.text().chars().all(|character| character == '好'));
         // NUL 会剔除，而不是报错。
         assert_eq!(MemoryQuery::new_truncating(scope, "a\0b", 4).text(), "ab");
+    }
+
+    /// 编码强度必须**分辨得出**"值得记"与"不值得记"，而不是把所有事情
+    /// 一律收下——那正是这条判据存在的理由。
+    ///
+    /// 三档对照讲的是同一件事：**决定她记不记得住的不是"发生了什么"，
+    /// 而是"这件事对她意味着什么"。**
+    #[test]
+    fn encoding_is_decided_by_what_it_means_to_her() {
+        let tuning = EncodingTuning::default();
+
+        // 群里一句没点她名的闲话：注意到了，但仅此而已。
+        let ambient = EncodingEvidence {
+            attention: 0.2,
+            novelty: 0.0,
+            emotional_intensity: 0.0,
+            relevance: 0.15,
+            prediction_error: 0.0,
+            relationship_weight: 0.2,
+            repetition: 0,
+        };
+        // 一个陌生人平平常常地跟她打了个招呼。
+        let stranger = EncodingEvidence {
+            attention: 0.7,
+            novelty: 0.0,
+            emotional_intensity: 0.0,
+            relevance: 0.9,
+            prediction_error: 0.0,
+            relationship_weight: 0.2,
+            repetition: 0,
+        };
+        // 同一句话，来自一个她在意的人。
+        let close = EncodingEvidence {
+            attention: 0.9,
+            relationship_weight: 1.0,
+            ..stranger
+        };
+        // 她等了一整天的人回来了，而且现实与预期差得很远。
+        let surprising = EncodingEvidence {
+            novelty: 0.9,
+            emotional_intensity: 0.9,
+            prediction_error: 0.9,
+            ..close
+        };
+
+        let ambient = EncodingStrength::compute(ambient, tuning);
+        let stranger = EncodingStrength::compute(stranger, tuning);
+        let close = EncodingStrength::compute(close, tuning);
+        let surprising = EncodingStrength::compute(surprising, tuning);
+
+        assert!(!ambient.admits(), "旁听的闲话不该成为记忆");
+        assert!(
+            !stranger.admits(),
+            "陌生人一句平常的问候还不构成记忆（strength={}）",
+            stranger.strength()
+        );
+        assert!(
+            close.admits(),
+            "同样一句问候，来自她在意的人就该被记住（strength={}）",
+            close.strength()
+        );
+        assert!(surprising.admits());
+        assert!(surprising.importance() > close.importance());
+        assert!(close.importance() > stranger.importance());
+    }
+
+    /// 重复的事不该被反复记成新的一条。
+    #[test]
+    fn repetition_makes_an_experience_less_worth_encoding() {
+        let tuning = EncodingTuning::default();
+        let base = EncodingEvidence {
+            attention: 0.8,
+            novelty: 0.9,
+            emotional_intensity: 0.5,
+            relevance: 0.8,
+            prediction_error: 0.2,
+            relationship_weight: 0.6,
+            repetition: 0,
+        };
+        let first = EncodingStrength::compute(base, tuning);
+        let fourth = EncodingStrength::compute(
+            EncodingEvidence {
+                repetition: 4,
+                ..base
+            },
+            tuning,
+        );
+        assert!(first.admits());
+        assert!(fourth.strength() < first.strength());
+        assert!(
+            !fourth.admits(),
+            "同一件事说到第五遍不该再单独记一条（strength={}）",
+            fourth.strength()
+        );
+    }
+
+    /// 被否决的经历不会产出草稿；通过的才带上 Core 算的重要度。
+    #[test]
+    fn only_admitted_experiences_produce_a_draft() {
+        let tuning = EncodingTuning::default();
+        let draft = MemoryDraft::new(
+            MemoryScope::Global,
+            MemoryKind::Event,
+            "她在门口站了很久",
+            Utc::now(),
+        )
+        .expect("valid draft");
+        let rejected = EncodingStrength::rejected(tuning);
+        assert!(
+            rejected
+                .apply(draft.clone())
+                .expect("apply never fails on a valid draft")
+                .is_none()
+        );
+
+        let admitted = EncodingStrength::compute(
+            EncodingEvidence {
+                attention: 0.9,
+                novelty: 0.9,
+                emotional_intensity: 0.9,
+                relevance: 0.9,
+                prediction_error: 0.9,
+                relationship_weight: 0.9,
+                repetition: 0,
+            },
+            tuning,
+        );
+        let applied = admitted
+            .apply(draft)
+            .expect("apply never fails on a valid draft")
+            .expect("通过的判据必须产出草稿");
+        assert_eq!(applied.importance(), admitted.importance());
+        assert!(applied.importance() > 0);
+    }
+
+    /// 判据表必须自洽：权重归一、重要度区间不反、越界要被拒。
+    #[test]
+    fn encoding_tuning_is_validated_instead_of_trusted() {
+        assert!(EncodingTuning::default().validate().is_ok());
+        assert!(matches!(
+            EncodingTuning {
+                attention: 0.9,
+                ..EncodingTuning::default()
+            }
+            .validate(),
+            Err(EncodingTuningError::WeightsNotNormalized)
+        ));
+        assert!(matches!(
+            EncodingTuning {
+                min_importance: 90,
+                max_importance: 10,
+                ..EncodingTuning::default()
+            }
+            .validate(),
+            Err(EncodingTuningError::ImportanceRangeInverted)
+        ));
+        assert!(matches!(
+            EncodingTuning {
+                encoding_threshold: f32::NAN,
+                ..EncodingTuning::default()
+            }
+            .validate(),
+            Err(EncodingTuningError::OutOfRange { .. })
+        ));
     }
 }

@@ -389,22 +389,139 @@ fn evolve_interaction_state_inner(
 /// the elapsed duration, while Core owns the stable equilibrium and rates.
 #[must_use]
 pub fn drift_affect_state(state: AffectState, elapsed: Duration) -> AffectState {
+    drift_affect_state_with(state, elapsed, AffectTuning::default())
+}
+
+/// 情绪时间演化的参数表。
+///
+/// 它把此前直接写在 [`drift_affect_state`] 函数体里的那几个 `12.0 * 60.0 * 60.0`
+/// 搬出来，给了名字与口径——**数值一个都没改**，改的只是它们现在可以被宿主
+/// 覆盖、可以被单测直接读到。
+///
+/// 为什么要按维度分开：价键与唤醒度是分钟/小时级的当下状态，社交电量是半天级的
+/// 储备，好奇是接近一天的性格倾向。合用一个半衰期会让"刚被夸"和"今天精神好"
+/// 以同样的速度消失。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AffectTuning {
+    /// 价键回到平衡点（中性）的半衰期。
+    pub valence_half_life: Duration,
+    /// 唤醒度回落的半衰期。
+    pub arousal_half_life: Duration,
+    /// 社交电量恢复的半衰期。
+    pub social_energy_half_life: Duration,
+    /// 好奇回到基线性格水平的半衰期。
+    pub curiosity_half_life: Duration,
+    /// 价键的平衡点（中性）。
+    pub valence_equilibrium: f32,
+    /// 唤醒度的平衡点（平静）。
+    pub arousal_equilibrium: f32,
+    /// 社交电量的平衡点（休息够了）。
+    pub social_energy_equilibrium: f32,
+    /// 好奇的平衡点（性格基线）。
+    pub curiosity_equilibrium: f32,
+}
+
+impl Default for AffectTuning {
+    /// 默认值 = 2026-09 之前写在 [`drift_affect_state`] 里的那几个常量。
+    /// **改这里等于改行为。**
+    fn default() -> Self {
+        Self {
+            valence_half_life: Duration::from_secs(12 * 60 * 60),
+            arousal_half_life: Duration::from_secs(2 * 60 * 60),
+            social_energy_half_life: Duration::from_secs(6 * 60 * 60),
+            curiosity_half_life: Duration::from_secs(24 * 60 * 60),
+            valence_equilibrium: 0.0,
+            arousal_equilibrium: 0.0,
+            social_energy_equilibrium: 1.0,
+            curiosity_equilibrium: 0.5,
+        }
+    }
+}
+
+impl AffectTuning {
+    pub fn validate(self) -> Result<(), AffectTuningError> {
+        for (field, value) in [
+            ("valence_half_life", self.valence_half_life),
+            ("arousal_half_life", self.arousal_half_life),
+            ("social_energy_half_life", self.social_energy_half_life),
+            ("curiosity_half_life", self.curiosity_half_life),
+        ] {
+            if value.is_zero() {
+                return Err(AffectTuningError::ZeroHalfLife { field });
+            }
+        }
+        for (field, value) in [
+            ("valence_equilibrium", self.valence_equilibrium),
+            ("arousal_equilibrium", self.arousal_equilibrium),
+        ] {
+            if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
+                return Err(AffectTuningError::OutOfRange { field });
+            }
+        }
+        for (field, value) in [
+            ("social_energy_equilibrium", self.social_energy_equilibrium),
+            ("curiosity_equilibrium", self.curiosity_equilibrium),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(AffectTuningError::OutOfRange { field });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AffectTuningError {
+    #[error("affect half-life `{field}` must be greater than zero")]
+    ZeroHalfLife { field: &'static str },
+    #[error("affect equilibrium `{field}` is outside its supported range")]
+    OutOfRange { field: &'static str },
+}
+
+/// [`drift_affect_state`] 的可配置版本。
+#[must_use]
+pub fn drift_affect_state_with(
+    state: AffectState,
+    elapsed: Duration,
+    tuning: AffectTuning,
+) -> AffectState {
     let mut state = if state.validate().is_ok() {
         state
     } else {
         AffectState::default()
     };
-    state.valence = decay_toward(state.valence, 0.0, elapsed, 12.0 * 60.0 * 60.0, -1.0, 1.0);
-    state.arousal = decay_toward(state.arousal, 0.0, elapsed, 2.0 * 60.0 * 60.0, -1.0, 1.0);
+    state.valence = decay_toward(
+        state.valence,
+        tuning.valence_equilibrium,
+        elapsed,
+        tuning.valence_half_life.as_secs_f64(),
+        -1.0,
+        1.0,
+    );
+    state.arousal = decay_toward(
+        state.arousal,
+        tuning.arousal_equilibrium,
+        elapsed,
+        tuning.arousal_half_life.as_secs_f64(),
+        -1.0,
+        1.0,
+    );
     state.social_energy = decay_toward(
         state.social_energy,
-        1.0,
+        tuning.social_energy_equilibrium,
         elapsed,
-        6.0 * 60.0 * 60.0,
+        tuning.social_energy_half_life.as_secs_f64(),
         0.0,
         1.0,
     );
-    state.curiosity = decay_toward(state.curiosity, 0.5, elapsed, 24.0 * 60.0 * 60.0, 0.0, 1.0);
+    state.curiosity = decay_toward(
+        state.curiosity,
+        tuning.curiosity_equilibrium,
+        elapsed,
+        tuning.curiosity_half_life.as_secs_f64(),
+        0.0,
+        1.0,
+    );
     state
 }
 
@@ -663,6 +780,19 @@ fn blend_bounded(current: f32, target: f32, rate: f32, minimum: f32, maximum: f3
     (current + (target - current) * rate).clamp(minimum, maximum)
 }
 
+/// 指数保持率：经过 `elapsed` 之后还剩多少比例，半衰期为 `half_life_seconds`。
+///
+/// **这是全 crate 唯一的衰减公式。** 情绪漂移、关系漂移、未结之事的激活、
+/// 预测误差的余压都走它——各写一份的结果是"同一个半衰期"在四条路上有四个
+/// 略微不同的解释，而那种偏差看不出来、只会在几个月后表现为手感不一致。
+#[must_use]
+pub fn exponential_retention(elapsed: Duration, half_life_seconds: f64) -> f64 {
+    if !half_life_seconds.is_finite() || half_life_seconds <= 0.0 {
+        return 0.0;
+    }
+    (-std::f64::consts::LN_2 * elapsed.as_secs_f64() / half_life_seconds).exp()
+}
+
 fn decay_toward(
     current: f32,
     target: f32,
@@ -671,7 +801,7 @@ fn decay_toward(
     minimum: f32,
     maximum: f32,
 ) -> f32 {
-    let retention = (-std::f64::consts::LN_2 * elapsed.as_secs_f64() / half_life_seconds).exp();
+    let retention = exponential_retention(elapsed, half_life_seconds);
     (f64::from(target) + (f64::from(current) - f64::from(target)) * retention)
         .clamp(f64::from(minimum), f64::from(maximum)) as f32
 }
@@ -808,6 +938,32 @@ pub struct PlannerInput {
     /// conversation learns whether the thing she was waiting for ever arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expectation_notes: Vec<crate::WorkingObservation>,
+    /// Core 已经判过的那件事：**她要开口**，以及开口要满足什么约束。
+    ///
+    /// 这个字段是"Core 决定是否表达、模型只决定如何表达"的落点。它出现时，
+    /// `None` 那一侧已经不存在了——Core 不会带着一个"也许别说"的问题去找模型；
+    /// 判 Silence 或 Wait 的那一轮根本不会走到这里（见 [`crate::ExpressionDecision`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<crate::ExpressionBrief>,
+    /// Core 对这一轮经历的编码判定（记忆的"要不要记"与"记多重"）。
+    ///
+    /// `None` 表示这次经历**不值得进入长期记忆**——不是"模型可以自己决定"，
+    /// 而是 Core 已经算过并否决了。见 [`crate::EncodingStrength`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<crate::EncodingStrength>,
+    /// 这一轮被当前这句话重新激活的未结之事，按激活度降序、有界。
+    ///
+    /// 它和 [`Self::open_loops`] 不是一回事：后者是"她名下所有还没闭合的事"，
+    /// 前者是"其中此刻真正在拽她的那几件"。列出全部会让每一次判定都被
+    /// 无关的待办稀释。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activated_open_loops: Vec<crate::OpenLoopActivation>,
+    /// 她原本以为会发生、而现实给出了别的答案的那些事。
+    ///
+    /// 与 [`Self::expectation_notes`] 的区别是性质：notes 说"结果是什么"，
+    /// 这里说"差了多少、往哪个方向"。模型需要后者才能理解她为什么情绪不对。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expectation_errors: Vec<crate::ExpectationError>,
 }
 
 impl PlannerInput {
@@ -830,8 +986,44 @@ impl PlannerInput {
             executive: ExecutiveSnapshot::default(),
             working_memory: PlannerWorkingMemory::new(),
             expectation_notes: Vec::new(),
+            expression: None,
+            encoding: None,
+            activated_open_loops: Vec::new(),
+            expectation_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
         }
+    }
+
+    /// Attaches the brief Core already decided on (see [`Self::expression`]).
+    #[must_use]
+    pub fn with_expression(mut self, expression: crate::ExpressionBrief) -> Self {
+        self.expression = Some(expression);
+        self
+    }
+
+    /// Attaches Core's memory-encoding verdict (see [`Self::encoding`]).
+    #[must_use]
+    pub const fn with_encoding(mut self, encoding: crate::EncodingStrength) -> Self {
+        self.encoding = if encoding.admits() {
+            Some(encoding)
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Attaches the open loops this turn's message actually re-activated.
+    #[must_use]
+    pub fn with_activated_open_loops(mut self, activated: Vec<crate::OpenLoopActivation>) -> Self {
+        self.activated_open_loops = activated;
+        self
+    }
+
+    /// Attaches the prediction errors still weighing on this subject.
+    #[must_use]
+    pub fn with_expectation_errors(mut self, errors: Vec<crate::ExpectationError>) -> Self {
+        self.expectation_errors = errors;
+        self
     }
 
     /// Attaches this person's standing profile (see [`Self::person_profile`]).
@@ -2211,6 +2403,43 @@ mod tests {
         assert!(evolved.affect.social_energy > affect.social_energy);
     }
 
+    /// 情绪的时间常数现在有名字、可覆盖，而**同一份状态用不同常数会走出
+    /// 不同的曲线**——这正是"状态惯性"可被产品调的地方。
+    #[test]
+    fn affect_half_lives_are_named_and_actually_matter() {
+        let peak = AffectState {
+            valence: 0.9,
+            arousal: 0.9,
+            social_energy: 0.2,
+            curiosity: 1.0,
+        };
+        let elapsed = Duration::from_secs(60 * 60);
+        let brisk = AffectTuning {
+            valence_half_life: Duration::from_secs(60 * 60),
+            ..AffectTuning::default()
+        };
+        let slow = AffectTuning {
+            valence_half_life: Duration::from_secs(30 * 24 * 60 * 60),
+            ..AffectTuning::default()
+        };
+        let after_brisk = drift_affect_state_with(peak, elapsed, brisk);
+        let after_slow = drift_affect_state_with(peak, elapsed, slow);
+        assert!(
+            after_slow.valence > after_brisk.valence,
+            "半衰期越长，同一段时间之后留得越多"
+        );
+        assert_eq!(after_brisk.valence, 0.45, "一个半衰期之后正好剩一半");
+        assert!(AffectTuning::default().validate().is_ok());
+        assert!(
+            AffectTuning {
+                arousal_half_life: Duration::ZERO,
+                ..AffectTuning::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
     #[test]
     fn elapsed_drift_is_deterministic_bounded_and_moves_toward_baselines() {
         let person_id = PersonId::new();
@@ -2235,6 +2464,12 @@ mod tests {
         let affect_elapsed = Duration::from_secs(24 * 60 * 60);
         let drifted_affect = drift_affect_state(affect, affect_elapsed);
         assert_eq!(drifted_affect, drift_affect_state(affect, affect_elapsed));
+        // 带参数的那条路与不带参数的那条**必须逐位相同**：把半衰期搬进
+        // `AffectTuning` 是搬家，不是改行为。默认值一旦与旧常量分叉，这里先红。
+        assert_eq!(
+            drifted_affect,
+            drift_affect_state_with(affect, affect_elapsed, AffectTuning::default())
+        );
         assert!(drifted_affect.valence.abs() < affect.valence.abs());
         assert!(drifted_affect.arousal.abs() < affect.arousal.abs());
         assert!(drifted_affect.social_energy > affect.social_energy);

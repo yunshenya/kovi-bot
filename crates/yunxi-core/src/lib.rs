@@ -1,8 +1,32 @@
-//! Platform-neutral domain primitives and the observe-only Yunxi runtime.
+//! Platform-neutral domain primitives and the Yunxi cognitive core.
 //!
 //! This crate describes what Yunxi observes and keeps in working state. Hosts
 //! translate environment-specific events into these types and own all concrete
 //! side effects and infrastructure.
+//!
+//! # 认知闭环
+//!
+//! 有一条链路贯穿整个 crate。每个阶段只回答一个问题，而且**都不依赖模型**：
+//!
+//! | 阶段 | 问的问题 | 落在哪里 |
+//! |---|---|---|
+//! | 知觉 | 这条事件是什么？ | [`attention::AttentionSystem`] |
+//! | 注意 | 它现在有多扎眼？ | [`AttentionResult::salience`] + [`activate_open_loops`] |
+//! | 状态 | 她现在是什么状态？ | [`AffectState`] / [`RelationState`] + [`drift_affect_state`] |
+//! | 预测 | 她原本以为接下来会怎样？ | [`ExecutiveController`](executive::ExecutiveController) |
+//! | 误差 | 现实差了多少、往哪个方向？ | [`prediction`] |
+//! | 未闭合 | 她脑子里还剩什么事？ | [`open_loop`] |
+//! | 编码 | 这段经历值不值得记住？ | [`EncodingStrength`] |
+//! | **表达** | **她现在要不要开口？** | [`ExpressionSystem`] |
+//! | 措辞 | 开口的话具体怎么说？ | [`ModelBackend`]（唯一会调用模型的一步） |
+//!
+//! **最重要的一条边界是"表达"那一行**：`yunxi-core` 决定她**是否**表达——
+//! 什么时候说、对谁说、要满足什么约束；模型只决定**如何**表达。判定为沉默
+//! 或等待的那一轮，模型一次都不会被调用，而且这个方向是**单向**的：Core
+//! 可以说不，模型没有机会让 Core 重新问它一次。
+//!
+//! 所有"她多容易开口、多容易淡下去"的数字集中在 [`CognitiveParameters`] 里，
+//! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
 pub mod action;
 pub mod arbiter;
@@ -13,6 +37,7 @@ pub mod delivery;
 pub mod driver;
 pub mod event;
 pub mod executive;
+pub mod expression;
 pub mod goal;
 pub mod identity;
 pub mod intent;
@@ -22,6 +47,7 @@ pub mod model;
 pub mod open_loop;
 pub mod planner;
 pub mod ports;
+pub mod prediction;
 pub mod proactive;
 pub mod runtime;
 pub mod working_memory;
@@ -89,6 +115,13 @@ pub use executive::{
     ResolvedExpectation, RetryPolicy, SelfConsistencyConflict, SnapshotExpectation, SnapshotPlan,
     confidence_level, hypothesis_state, update_confidence,
 };
+pub use expression::{
+    CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionBrief,
+    ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionInput, ExpressionMotive,
+    ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence, ExpressionSilenceReason,
+    ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason, ExpressionWeights,
+    MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, RelevanceTable, is_addressed_to_her,
+};
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
     MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
@@ -101,23 +134,25 @@ pub use identity::{
 };
 pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
-    DEFAULT_MEMORY_REQUEST_IMPORTANCE, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS,
-    MAX_MEMORY_IMPORTANCE, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS,
-    MAX_MEMORY_SUBJECT_BYTES, MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS,
-    MAX_PERSON_PROFILE_LINE_CHARS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind,
-    MemoryQuery, MemoryRequest, MemoryRequestError, MemoryScope, MemoryScopeKind,
-    MemoryValidationError, profile_lines, remember_standing_requirement, world_fact_draft,
+    DEFAULT_MEMORY_REQUEST_IMPORTANCE, EncodingEvidence, EncodingStrength, EncodingTuning,
+    EncodingTuningError, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE,
+    MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES,
+    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
+    MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
+    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, profile_lines,
+    remember_standing_requirement, world_fact_draft,
 };
 pub use mind::*;
 pub use model::*;
 pub use open_loop::{
-    DeferOutcome, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES, MAX_OPEN_LOOP_SALIENCE,
-    MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop, OpenLoopDraft,
-    OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopValidationError, world_loop_draft,
+    DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
+    MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
+    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopTuning,
+    OpenLoopTuningError, OpenLoopValidationError, activate_open_loops, world_loop_draft,
 };
 pub use planner::{
-    AffectState, ConversationTurnDirective, DecisionDisposition, DecisionPlan,
-    InteractionCueValidationError, InteractionCues, InteractionStateEvolution,
+    AffectState, AffectTuning, AffectTuningError, ConversationTurnDirective, DecisionDisposition,
+    DecisionPlan, InteractionCueValidationError, InteractionCues, InteractionStateEvolution,
     MAX_PLAN_EXPECTATION_WINDOW_SECS, MAX_PLAN_EXPECTATIONS, MAX_PLAN_GOAL_BYTES,
     MAX_PLAN_GOAL_CHARS, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_MEMORIES,
     MAX_PLANNER_OPEN_LOOPS, MAX_PLANNER_STATE_UPDATES, MAX_PLANNER_TOPIC_BYTES,
@@ -126,8 +161,8 @@ pub use planner::{
     PlannerError, PlannerInput, PlannerInputValidationError, PlannerOutput,
     PlannerOutputValidationError, PlannerStateSnapshot, RelationNudge, RelationPull, RelationState,
     StateUpdateProposal, adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
-    drift_affect_state, drift_relation_state, evolve_interaction_state, relation_evidence_nudge,
-    relation_half_lives,
+    drift_affect_state, drift_affect_state_with, drift_relation_state, evolve_interaction_state,
+    exponential_retention, relation_evidence_nudge, relation_half_lives,
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, Clock, ConversationMemberStore,
@@ -136,6 +171,10 @@ pub use ports::{
     IdentityStoreError, IdentityStoreFuture, MemoryStore, MemoryStoreError, MemoryStoreFuture,
     OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, RelationStore, RelationStoreError,
     RelationStoreFuture, SystemClock,
+};
+pub use prediction::{
+    AffectPull, ExpectationError, ExpectationLedger, ExpectationOutcome, ExpectationTuning,
+    ExpectationTuningError,
 };
 pub use proactive::{
     MAX_PROACTIVE_CANDIDATES, MotiveCriterion, ProactiveCandidate, ProactiveContext,

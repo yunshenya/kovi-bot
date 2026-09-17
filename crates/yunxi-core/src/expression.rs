@@ -1,0 +1,1845 @@
+//! 表达冲动与"说不说、什么时候说"的判定。
+//!
+//! **这是本次演进里最重要的一条边界**：`yunxi-core` 决定她**是否表达**，
+//! 模型只决定**如何表达**。在它之前，一次入站消息要不要回话，最终是由模型
+//! 在 `DecisionDisposition` 里自己填的；Core 只提供一条"基线"，模型可以不听。
+//! 那等于把"她想不想说话"外包给了语言模型。
+//!
+//! 本模块把这件事拿回来，做成一条可测、可解释、可配置的判定：
+//!
+//! ```text
+//! Event → Attention → Appraisal（六项冲动 + 社交风险）→ Decision
+//!                                                      ├─ Speak → 才调用模型
+//!                                                      ├─ Wait  → 落成未结之事
+//!                                                      └─ Silence → 模型一次都不调用
+//! ```
+//!
+//! ## 三种"不说话"必须分得开
+//!
+//! 把三者压成 `impulse < threshold` 是这套设计最容易犯的错：
+//!
+//! 1. [`ExpressionSilenceReason::NoImpulse`]——**她压根没想说什么**（"哈哈哈"）；
+//! 2. [`ExpressionSilenceReason::Suppressed`]——**她很想说，但现在的场合不适合**；
+//! 3. [`ExpressionWaitReason`]——**她想说，而且会说，只是不是现在**，于是它变成
+//!    一件未结之事，在未来的某个时刻重新回到她眼前。
+//!
+//! 三种情况的后续行为完全不同：第一种应当尽快忘掉，第三种必须跨时间活下来。
+//!
+//! ## 冲动不是一个神秘总分
+//!
+//! [`ExpressionDrive`] 的六项各自有明确的来源（情绪 / 关系 / 未结之事 / 知觉），
+//! 它们怎么合成冲动由 [`ExpressionWeights`] 决定，而每个数字都在
+//! [`CognitiveParameters`] 里有名字和口径。散在各处的 `score += 0.17` 才是要避免的东西。
+
+use crate::attention::AttentionResult;
+use crate::goal::Goal;
+use crate::identity::{ConversationId, PersonId};
+use crate::memory::EncodingTuning;
+use crate::open_loop::{OpenLoopActivation, OpenLoopTuning};
+use crate::planner::{AffectState, AffectTuning, RelationState};
+use crate::prediction::ExpectationTuning;
+use crate::working_state::ConversationSnapshot;
+use crate::{SpeakTarget, WorldEvent, WorldEventKind};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thiserror::Error;
+
+/// 一次判定里最多带几条"她本来就想提的事"。
+pub const MAX_BRIEF_MUST_ADDRESS: usize = 3;
+/// 每条最多这么多个字符。
+pub const MAX_BRIEF_LINE_CHARS: usize = 160;
+
+/// 她开口的理由。平台无关，且与 [`crate::ProactiveMotive`] 共用同一套词汇。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionMotive {
+    /// 回应当前这条消息。
+    Reply,
+    /// 把一件未结之事接上（"你昨天说的那件事"）。
+    FollowUp,
+    /// 主动关心。
+    CheckIn,
+    /// 分享。
+    Share,
+    /// 对刚发生的事作出反应。
+    React,
+    /// 好奇。
+    Curiosity,
+}
+
+impl ExpressionMotive {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::FollowUp => "follow_up",
+            Self::CheckIn => "check_in",
+            Self::Share => "share",
+            Self::React => "react",
+            Self::Curiosity => "curiosity",
+        }
+    }
+
+    /// 主动接触的那几种动机折成已有的动机词汇；纯粹回应没有对应项。
+    #[must_use]
+    pub const fn proactive_motive(self) -> Option<crate::ProactiveMotive> {
+        match self {
+            Self::Reply => None,
+            Self::FollowUp => Some(crate::ProactiveMotive::FollowUp),
+            Self::CheckIn => Some(crate::ProactiveMotive::CheckIn),
+            Self::Share => Some(crate::ProactiveMotive::Share),
+            Self::React => Some(crate::ProactiveMotive::React),
+            Self::Curiosity => Some(crate::ProactiveMotive::Curiosity),
+        }
+    }
+}
+
+/// 表达要满足的语气约束。它是**从她自己的状态折出来的**，不是提示词里的形容词：
+/// 关系冷淡与关系亲近说同一句话，措辞不该一样。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionTone {
+    /// 亲密度：关系里的好感与舒适度。
+    pub warmth: f32,
+    /// 克制：张力与社交风险越高，越少说、越轻说。
+    pub restraint: f32,
+    /// 能量：唤醒度与社交电量。
+    pub energy: f32,
+}
+
+impl ExpressionTone {
+    #[must_use]
+    pub fn validate(self) -> bool {
+        [self.warmth, self.restraint, self.energy]
+            .into_iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+    }
+}
+
+/// Core 交给模型的那张"发言单"。
+///
+/// **它是约束，不是建议。** Core 已经决定了她要开口、对谁说、因为什么、
+/// 必须提到什么；模型只负责把这些变成她真正会说的那句话。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionBrief {
+    motive: ExpressionMotive,
+    target: SpeakTarget,
+    urgency: f32,
+    impulse: f32,
+    tone: ExpressionTone,
+    must_address: Vec<String>,
+}
+
+impl ExpressionBrief {
+    #[must_use]
+    pub const fn motive(&self) -> ExpressionMotive {
+        self.motive
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> SpeakTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub const fn urgency(&self) -> f32 {
+        self.urgency
+    }
+
+    /// 她此刻有多想说（`0..=1`）。不是"应该说"，是"想说"。
+    #[must_use]
+    pub const fn impulse(&self) -> f32 {
+        self.impulse
+    }
+
+    #[must_use]
+    pub const fn tone(&self) -> ExpressionTone {
+        self.tone
+    }
+
+    /// 这一轮她本来就打算提的事（未结之事 / 刚被打中的预测误差），有界。
+    #[must_use]
+    pub fn must_address(&self) -> &[String] {
+        &self.must_address
+    }
+
+    #[must_use]
+    pub const fn conversation_id(&self) -> Option<ConversationId> {
+        match self.target {
+            SpeakTarget::Conversation(id) => Some(id),
+            SpeakTarget::Person(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn person_id(&self) -> Option<PersonId> {
+        match self.target {
+            SpeakTarget::Conversation(_) => None,
+            SpeakTarget::Person(id) => Some(id),
+        }
+    }
+}
+
+/// 表达冲动的六个来源。每一项都在 `0..=1`。
+///
+/// 分开写而不是直接给一个总分，是为了让"她为什么想说"永远能回答：
+/// 是社交电量满了（`social_need`）、好奇（`curiosity`）、情绪上来了
+/// （`emotional_pressure`）、这话确实是对她说的（`relevance`）、
+/// 还是有一件没闭合的事在拽她（`unresolved`）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionDrive {
+    pub social_need: f32,
+    pub curiosity: f32,
+    pub emotional_pressure: f32,
+    pub relevance: f32,
+    pub unresolved: f32,
+    pub expected_value: f32,
+}
+
+impl ExpressionDrive {
+    #[must_use]
+    pub fn validate(self) -> bool {
+        [
+            self.social_need,
+            self.curiosity,
+            self.emotional_pressure,
+            self.relevance,
+            self.unresolved,
+            self.expected_value,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+    }
+
+    /// 按权重折成冲动。权重由调用方给出，本类型不藏默认值。
+    #[must_use]
+    pub fn impulse(self, weights: ExpressionWeights) -> f32 {
+        if !self.validate() || !weights.validate() {
+            return 0.0;
+        }
+        (self.social_need * weights.social_need
+            + self.curiosity * weights.curiosity
+            + self.emotional_pressure * weights.emotional_pressure
+            + self.relevance * weights.relevance
+            + self.unresolved * weights.unresolved
+            + self.expected_value * weights.expected_value)
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// 六项冲动因子的权重。**和必须是 1**，否则"冲动落在 `0..=1`"只是碰巧成立。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionWeights {
+    pub social_need: f32,
+    pub curiosity: f32,
+    pub emotional_pressure: f32,
+    pub relevance: f32,
+    pub unresolved: f32,
+    pub expected_value: f32,
+}
+
+impl Default for ExpressionWeights {
+    /// 口径：**"这话是不是对她说的"最重，其次才是她自己的状态。**
+    ///
+    /// 一个社交电量满格、情绪高涨但她根本没被搭理的场合，不该比一句
+    /// 直接冲她来的平淡问话更容易让她开口。所以 `relevance` 占 0.28；
+    /// 六项里的三项状态量（社交 / 情绪 / 未结）合计 0.52，构成"她自己的
+    /// 推力"；`expected_value` 只占 0.08——它是**刹车与油门之外的配平**，
+    /// 不该单独把任何一次判定推向开口。
+    fn default() -> Self {
+        Self {
+            social_need: 0.18,
+            curiosity: 0.12,
+            emotional_pressure: 0.18,
+            relevance: 0.28,
+            unresolved: 0.16,
+            expected_value: 0.08,
+        }
+    }
+}
+
+impl ExpressionWeights {
+    #[must_use]
+    pub fn sum(self) -> f32 {
+        self.social_need
+            + self.curiosity
+            + self.emotional_pressure
+            + self.relevance
+            + self.unresolved
+            + self.expected_value
+    }
+
+    #[must_use]
+    pub fn validate(self) -> bool {
+        let values = [
+            self.social_need,
+            self.curiosity,
+            self.emotional_pressure,
+            self.relevance,
+            self.unresolved,
+            self.expected_value,
+        ];
+        values
+            .into_iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            && (self.sum() - 1.0).abs() <= 1e-4
+    }
+}
+
+/// 社交风险的四个来源。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionRiskWeights {
+    /// 关系里的张力（吵过架、被呛过）。
+    pub tension: f32,
+    /// 公开场合的暴露度（群聊减去她在这个群里的舒适度）。
+    pub public_exposure: f32,
+    /// 陌生人程度（不熟的人面前更收敛）。
+    pub unfamiliarity: f32,
+    /// 刚说过话（同一会话里的重复开口）。
+    pub repetition: f32,
+}
+
+impl Default for ExpressionRiskWeights {
+    fn default() -> Self {
+        Self {
+            tension: 0.4,
+            public_exposure: 0.25,
+            unfamiliarity: 0.2,
+            repetition: 0.15,
+        }
+    }
+}
+
+impl ExpressionRiskWeights {
+    #[must_use]
+    pub fn sum(self) -> f32 {
+        self.tension + self.public_exposure + self.unfamiliarity + self.repetition
+    }
+
+    #[must_use]
+    pub fn validate(self) -> bool {
+        let values = [
+            self.tension,
+            self.public_exposure,
+            self.unfamiliarity,
+            self.repetition,
+        ];
+        values
+            .into_iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            && (self.sum() - 1.0).abs() <= 1e-4
+    }
+}
+
+/// 知觉档位折成"相关性"的那张表。
+///
+/// 这张表是**分档绑定**的落点：`MustHandle`（私聊、点名、回她、明确要求、
+/// 停）意味着 Core 已经判过"这条是给她的"，所以它的相关性下限很高——只有
+/// 明确抑制或社交风险压制才压得住。而 `Attend` / 旁听必须自己挣来一次开口。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelevanceTable {
+    /// 私聊。
+    pub direct_conversation: f32,
+    /// 群里点了她的名。
+    pub addressed: f32,
+    /// 引用/回复她。
+    pub reply_to_agent: f32,
+    /// 接着她的话说。
+    pub continuation: f32,
+    /// 明确的请求。
+    pub explicit_request: f32,
+    /// 要求她停下：仍然算"对她说"，压住它的是 [`ExpressionSilenceReason::ReplyNotAllowed`]。
+    pub stop_requested: f32,
+    /// 值得关注、但没点名（高优先级的群消息）。
+    pub attended: f32,
+    /// 旁听。
+    pub ambient: f32,
+}
+
+impl Default for RelevanceTable {
+    /// 口径：**私聊与"要求我停"是 1.0，点名 0.9。** 半心半意地回一句私聊
+    /// 和彻底无视它一样糟，所以这一档没有留出犹豫的余地；真正的刹车在
+    /// `social_risk` 与 `silence_risk_margin` 那两条上。
+    fn default() -> Self {
+        Self {
+            direct_conversation: 1.0,
+            addressed: 0.9,
+            reply_to_agent: 0.95,
+            continuation: 0.85,
+            explicit_request: 0.95,
+            stop_requested: 1.0,
+            attended: 0.55,
+            ambient: 0.15,
+        }
+    }
+}
+
+impl RelevanceTable {
+    #[must_use]
+    pub fn validate(self) -> bool {
+        [
+            self.direct_conversation,
+            self.addressed,
+            self.reply_to_agent,
+            self.continuation,
+            self.explicit_request,
+            self.stop_requested,
+            self.attended,
+            self.ambient,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+    }
+}
+
+/// 认知参数总表。
+///
+/// 存在的理由就是用户 §15 那条：**不要有散落各处的 magic number。** 每一条
+/// 决定"她多容易开口、多容易淡下去"的数字都在这里，有名字、有口径、可注入。
+///
+/// Core 自己不读配置文件：宿主把配置折成这张表传进来（和
+/// [`crate::ProactiveTuning`] 同一个道理），所以判定能在没有配置、没有数据库的
+/// 情况下被单测覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CognitiveParameters {
+    /// 表达冲动的门槛：低于它就算"她压根没想说什么"。
+    pub expression_threshold: f32,
+    /// 冲动要超出社交风险多少，才允许真的开口。
+    ///
+    /// **这一条就是"想说"与"应该说"的分界。** 它是正的，意味着风险不必
+    /// 超过冲动就能压住它——场合不合适时，一点点顾虑就够了。
+    pub silence_risk_margin: f32,
+    /// 旁听（不是冲她来的）时，冲动高到这个数以下就归为
+    /// [`ExpressionSilenceReason::NotForHer`]，而不是"她没话说"。
+    pub ambient_impulse_ceiling: f32,
+    /// 社交电量低于它时，不紧急的事缓一缓而不是硬说。
+    pub low_energy_floor: f32,
+    /// 紧急到这个程度时，社交电量低也照说。
+    pub low_energy_override_urgency: f32,
+    /// 冷却之内，紧急到这个程度才允许打破它。
+    pub cooldown_override_urgency: f32,
+    /// 缓一缓时，她给自己定的重新考虑时间。
+    pub energy_recovery_delay: Duration,
+    /// 同一会话里刚说完话之后的静默窗口。
+    pub expression_cooldown: Duration,
+    pub drive_weights: ExpressionWeights,
+    pub risk_weights: ExpressionRiskWeights,
+    pub relevance: RelevanceTable,
+    /// 情绪价键折算成情绪压力时占多少。
+    pub emotional_valence_weight: f32,
+    /// 唤醒度折算成情绪压力时占多少。
+    pub emotional_arousal_weight: f32,
+    /// 开口的期望价值基线（哪怕关系很淡，说话本身也有价值）。
+    pub expected_value_base: f32,
+    /// 关系越暖，开口的期望价值多多少。
+    pub expected_value_warmth: f32,
+    /// 社交风险把期望价值折掉多少。
+    pub expected_value_risk_discount: f32,
+    /// 社交电量在"社交需求"里占多少。
+    pub social_need_energy_weight: f32,
+    /// 熟悉度在"社交需求"里占多少。
+    pub social_need_familiarity_weight: f32,
+    /// 这一句是个问题时，好奇多多少。
+    pub curiosity_question_bonus: f32,
+    /// 每一条尚未结算的预期贡献多少"未闭合"感。
+    pub expectation_pressure_gain: f32,
+    /// 预期最多贡献到多少（再多也不该压过一件真正被激活的未结之事）。
+    pub expectation_pressure_ceiling: f32,
+    pub open_loop: OpenLoopTuning,
+    pub prediction: ExpectationTuning,
+    pub memory_encoding: EncodingTuning,
+    /// 情绪的时间常数。它**不在判定里用**，放在这里是为了让"她的状态怎么演化"
+    /// 只有一个入口——宿主拿到一份 [`CognitiveParameters`] 就够了，不必再去
+    /// 别处找那几个半衰期。
+    pub affect: AffectTuning,
+}
+
+impl Default for CognitiveParameters {
+    /// 默认值只是**把此前散落在代码里的常量搬到配置这一侧的起点**，不是推荐值。
+    /// 改这里的默认值等于改行为。
+    fn default() -> Self {
+        Self {
+            // 冲动门槛 0.35：低于它的组合是"只有一点点社交需求 + 一点点好奇"，
+            // 那正是"哈哈哈"这类旁观噪音的位置。
+            expression_threshold: 0.35,
+            // 0.12 的正余量：风险不必赢过冲动，只要逼近它就够了。
+            silence_risk_margin: 0.12,
+            ambient_impulse_ceiling: 0.45,
+            low_energy_floor: 0.25,
+            low_energy_override_urgency: 0.7,
+            cooldown_override_urgency: 0.6,
+            energy_recovery_delay: Duration::from_secs(30 * 60),
+            // 15 分钟：与 `AutonomyPolicy::group_cooldown` 同量级，取自现有的
+            // 会话节奏，而不是另拍一个数。
+            expression_cooldown: Duration::from_secs(15 * 60),
+            drive_weights: ExpressionWeights::default(),
+            risk_weights: ExpressionRiskWeights::default(),
+            relevance: RelevanceTable::default(),
+            emotional_valence_weight: 0.7,
+            emotional_arousal_weight: 0.3,
+            expected_value_base: 0.25,
+            expected_value_warmth: 0.75,
+            expected_value_risk_discount: 0.5,
+            social_need_energy_weight: 0.6,
+            social_need_familiarity_weight: 0.4,
+            curiosity_question_bonus: 0.25,
+            expectation_pressure_gain: 0.15,
+            expectation_pressure_ceiling: 0.4,
+            open_loop: OpenLoopTuning::default(),
+            prediction: ExpectationTuning::default(),
+            memory_encoding: EncodingTuning::default(),
+            affect: AffectTuning::default(),
+        }
+    }
+}
+
+impl CognitiveParameters {
+    pub fn validate(self) -> Result<(), ExpressionConfigError> {
+        if !self.drive_weights.validate() {
+            return Err(ExpressionConfigError::WeightsNotNormalized {
+                field: "drive_weights",
+            });
+        }
+        if !self.risk_weights.validate() {
+            return Err(ExpressionConfigError::WeightsNotNormalized {
+                field: "risk_weights",
+            });
+        }
+        if !self.relevance.validate() {
+            return Err(ExpressionConfigError::OutOfRange { field: "relevance" });
+        }
+        for (field, value) in [
+            ("expression_threshold", self.expression_threshold),
+            ("silence_risk_margin", self.silence_risk_margin),
+            ("ambient_impulse_ceiling", self.ambient_impulse_ceiling),
+            ("low_energy_floor", self.low_energy_floor),
+            (
+                "low_energy_override_urgency",
+                self.low_energy_override_urgency,
+            ),
+            ("cooldown_override_urgency", self.cooldown_override_urgency),
+            ("emotional_valence_weight", self.emotional_valence_weight),
+            ("emotional_arousal_weight", self.emotional_arousal_weight),
+            ("expected_value_base", self.expected_value_base),
+            ("expected_value_warmth", self.expected_value_warmth),
+            (
+                "expected_value_risk_discount",
+                self.expected_value_risk_discount,
+            ),
+            ("social_need_energy_weight", self.social_need_energy_weight),
+            (
+                "social_need_familiarity_weight",
+                self.social_need_familiarity_weight,
+            ),
+            ("curiosity_question_bonus", self.curiosity_question_bonus),
+            ("expectation_pressure_gain", self.expectation_pressure_gain),
+            (
+                "expectation_pressure_ceiling",
+                self.expectation_pressure_ceiling,
+            ),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(ExpressionConfigError::OutOfRange { field });
+            }
+        }
+        if self.energy_recovery_delay.is_zero() {
+            return Err(ExpressionConfigError::ZeroDuration {
+                field: "energy_recovery_delay",
+            });
+        }
+        self.open_loop
+            .validate()
+            .map_err(|error| ExpressionConfigError::OpenLoop(error.to_string()))?;
+        self.affect
+            .validate()
+            .map_err(|error| ExpressionConfigError::Affect(error.to_string()))?;
+        self.prediction
+            .validate()
+            .map_err(|error| ExpressionConfigError::Prediction(error.to_string()))?;
+        self.memory_encoding
+            .validate()
+            .map_err(|error| ExpressionConfigError::Encoding(error.to_string()))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ExpressionConfigError {
+    #[error("expression parameters `{field}` are outside their supported range")]
+    OutOfRange { field: &'static str },
+    #[error("expression weights `{field}` must be non-negative and sum to 1")]
+    WeightsNotNormalized { field: &'static str },
+    #[error("expression parameter `{field}` must be greater than zero")]
+    ZeroDuration { field: &'static str },
+    #[error("invalid affect tuning: {0}")]
+    Affect(String),
+    #[error("invalid open-loop tuning: {0}")]
+    OpenLoop(String),
+    #[error("invalid prediction tuning: {0}")]
+    Prediction(String),
+    #[error("invalid memory encoding tuning: {0}")]
+    Encoding(String),
+}
+
+/// 这次判定里出现过的认知理由，只服务诊断与日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionReasonTag {
+    /// 私聊。
+    DirectConversation,
+    /// 群里点了她。
+    AddressedToAgent,
+    /// 回了她的话。
+    ReplyToAgent,
+    /// 明确要求。
+    ExplicitRequest,
+    /// 她刚在这个会话里说过话。
+    RecentExpression,
+    /// 社交电量低。
+    LowSocialEnergy,
+    /// 关系里有张力。
+    HighTension,
+    /// 公开场合。
+    PublicAudience,
+    /// 刚被现实打过（预测误差还没消退）。
+    ExpectationError,
+    /// 一件未结之事被激活。
+    OpenLoopActivated,
+    /// 一件未结之事已经到点。
+    OpenLoopDue,
+    /// 还有没结算的预期。
+    ExpectationPending,
+    /// 这话不是冲她来的。
+    NotAddressed,
+}
+
+/// 一次判定的完整结果：**她有多想说**（[`ExpressionAppraisal`]）与
+/// **她决定怎么办**（[`ExpressionDecision`]）都在这里。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionAssessment {
+    appraisal: ExpressionAppraisal,
+    decision: ExpressionDecision,
+}
+
+impl ExpressionAssessment {
+    #[must_use]
+    pub const fn appraisal(&self) -> &ExpressionAppraisal {
+        &self.appraisal
+    }
+
+    #[must_use]
+    pub const fn decision(&self) -> &ExpressionDecision {
+        &self.decision
+    }
+
+    #[must_use]
+    pub fn into_decision(self) -> ExpressionDecision {
+        self.decision
+    }
+
+    /// 决定开口时的那张发言单。
+    #[must_use]
+    pub const fn brief(&self) -> Option<&ExpressionBrief> {
+        match &self.decision {
+            ExpressionDecision::Speak(brief) => Some(brief),
+            ExpressionDecision::Wait(_) | ExpressionDecision::Silence(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_speak(&self) -> bool {
+        matches!(self.decision, ExpressionDecision::Speak(_))
+    }
+}
+
+/// 冲动与风险的分解结果。它只描述状态，不描述决定。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionAppraisal {
+    drive: ExpressionDrive,
+    impulse: f32,
+    social_risk: f32,
+    urgency: f32,
+    /// 未结之事把这一条观察抬到多扎眼（0 = 没有抬高）。
+    attention_escalation: f32,
+}
+
+impl ExpressionAppraisal {
+    #[must_use]
+    pub const fn drive(&self) -> ExpressionDrive {
+        self.drive
+    }
+
+    #[must_use]
+    pub const fn impulse(&self) -> f32 {
+        self.impulse
+    }
+
+    #[must_use]
+    pub const fn social_risk(&self) -> f32 {
+        self.social_risk
+    }
+
+    #[must_use]
+    pub const fn urgency(&self) -> f32 {
+        self.urgency
+    }
+
+    #[must_use]
+    pub const fn attention_escalation(&self) -> f32 {
+        self.attention_escalation
+    }
+}
+
+/// 她决定开口。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionWait {
+    reason: ExpressionWaitReason,
+    until: Option<DateTime<Utc>>,
+    summary: String,
+    urgency: f32,
+}
+
+impl ExpressionWait {
+    #[must_use]
+    pub const fn reason(&self) -> ExpressionWaitReason {
+        self.reason
+    }
+
+    /// 她打算什么时候重新考虑；`None` 表示"等下一件相关的事发生"。
+    #[must_use]
+    pub const fn until(&self) -> Option<DateTime<Utc>> {
+        self.until
+    }
+
+    /// 她想说的那件事，用来落成未结之事。
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn urgency(&self) -> f32 {
+        self.urgency
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionWaitReason {
+    /// 她在等这个会话里的某件事，而这句话不是冲她来的：现在插话会打断别人。
+    AwaitingOtherPerson,
+    /// 想说的话自带了更合适的时机（未结之事的 `due_at` 还在未来）。
+    DeferredToDeadline,
+    /// 社交电量低，这件事又不紧急：缓一缓。
+    LowEnergyMoment,
+}
+
+/// 她决定不说。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionSilence {
+    reason: ExpressionSilenceReason,
+    impulse: f32,
+    social_risk: f32,
+}
+
+impl ExpressionSilence {
+    #[must_use]
+    pub const fn reason(&self) -> ExpressionSilenceReason {
+        self.reason
+    }
+
+    #[must_use]
+    pub const fn impulse(&self) -> f32 {
+        self.impulse
+    }
+
+    #[must_use]
+    pub const fn social_risk(&self) -> f32 {
+        self.social_risk
+    }
+
+    /// **区分"没想说"与"想说但忍住了"的判据。**
+    ///
+    /// 前者可以尽快忘掉，后者应该留一点余味——忍住的次数多了，那件事就更
+    /// 倾向于变成一件未结之事。
+    #[must_use]
+    pub fn had_impulse(&self, params: CognitiveParameters) -> bool {
+        self.impulse >= params.expression_threshold
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionSilenceReason {
+    /// **1. 没有产生表达冲动。** 她压根没想回应。
+    NoImpulse,
+    /// **2. 有冲动，但社交风险压过了它。** 场合不合适。
+    Suppressed,
+    /// 她刚在这个会话里说过话，冷却还没过。
+    AlreadyExpressed,
+    /// 这话不是冲她来的，而她也没有非提不可的事。
+    NotForHer,
+    /// 这一轮不该有输出：宿主不给回、或者对方要求她停下。
+    ReplyNotAllowed,
+    /// 这一轮没有可投递的落点。结构上就说不出去，不是她的选择。
+    NoDeliverableTarget,
+}
+
+/// 她对"要不要开口"的决定。
+///
+/// 注意它**不是** [`crate::DecisionDisposition`]：后者是模型对这一轮措辞
+/// 形态的选择（回、问、换话题、延后……），本类型是 Core 在模型之前就已经
+/// 定下的**门**。两者是先后关系，不是同义词。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ExpressionDecision {
+    Speak(ExpressionBrief),
+    Wait(ExpressionWait),
+    Silence(ExpressionSilence),
+}
+
+impl ExpressionDecision {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Speak(_) => "speak",
+            Self::Wait(_) => "wait",
+            Self::Silence(_) => "silence",
+        }
+    }
+
+    #[must_use]
+    pub const fn silence(&self) -> Option<&ExpressionSilence> {
+        match self {
+            Self::Silence(silence) => Some(silence),
+            Self::Speak(_) | Self::Wait(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn wait(&self) -> Option<&ExpressionWait> {
+        match self {
+            Self::Wait(wait) => Some(wait),
+            Self::Speak(_) | Self::Silence(_) => None,
+        }
+    }
+
+    /// 这一轮要不要花一次模型调用。
+    #[must_use]
+    pub const fn calls_the_model(&self) -> bool {
+        matches!(self, Self::Speak(_))
+    }
+}
+
+/// 判定所需的、有界的当下状态。
+///
+/// 它**只借不取**：所有切片都由调用方保证有界（和 `PlannerInput` 同一条规矩），
+/// 判定本身不做 I/O、不 await、不持有锁。
+#[derive(Debug)]
+pub struct ExpressionInput<'a> {
+    pub event: &'a WorldEvent,
+    pub attention: AttentionResult,
+    pub affect: AffectState,
+    pub relation: Option<RelationState>,
+    /// 这一轮被激活的未结之事（见 [`crate::activate_open_loops`]）。
+    pub activations: &'a [OpenLoopActivation],
+    pub goals: &'a [Goal],
+    /// 仍未结算的预期条数（已按作用域过滤）。
+    pub pending_expectations: usize,
+    pub conversation: Option<&'a ConversationSnapshot>,
+    /// 这一作用域里尚未消退的预测误差压力（见 [`crate::ExpectationLedger`]）。
+    pub prediction_pressure: f32,
+    pub now: DateTime<Utc>,
+}
+
+/// 表达判定本身。它没有状态，可以安全地跨运行时共享。
+#[derive(Debug, Clone, Copy)]
+pub struct ExpressionSystem {
+    params: CognitiveParameters,
+}
+
+impl Default for ExpressionSystem {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl ExpressionSystem {
+    /// 用默认参数构造。默认值一定合法，所以这里不返回 `Result`。
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self {
+            params: CognitiveParameters::default(),
+        }
+    }
+
+    pub fn new(params: CognitiveParameters) -> Result<Self, ExpressionConfigError> {
+        params.validate()?;
+        Ok(Self { params })
+    }
+
+    #[must_use]
+    pub const fn parameters(&self) -> CognitiveParameters {
+        self.params
+    }
+
+    /// 判定一次。纯函数：同样的输入永远给同样的输出。
+    #[must_use]
+    pub fn assess(&self, input: &ExpressionInput<'_>) -> ExpressionAssessment {
+        let params = self.params;
+        let mut reasons = Vec::new();
+
+        let relevance = relevance_of(input, params, &mut reasons);
+        let social_risk = social_risk_of(input, params, &mut reasons);
+        let escalation = attention_escalation_of(input);
+        let drive = drive_of(input, params, relevance, social_risk, &mut reasons);
+        let impulse = drive.impulse(params.drive_weights);
+        let urgency = urgency_of(input);
+
+        let appraisal = ExpressionAppraisal {
+            drive,
+            impulse,
+            social_risk,
+            urgency,
+            attention_escalation: escalation,
+        };
+        let decision = self.decide(input, &appraisal, &mut reasons);
+        ExpressionAssessment {
+            appraisal,
+            decision,
+        }
+    }
+
+    fn decide(
+        &self,
+        input: &ExpressionInput<'_>,
+        appraisal: &ExpressionAppraisal,
+        reasons: &mut Vec<ExpressionReasonTag>,
+    ) -> ExpressionDecision {
+        let params = self.params;
+
+        // 0. 这一轮不该有输出：这不是"她决定沉默"，是这一轮根本不存在输出。
+        if let Some(reason) = hard_silence_of(input) {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        }
+
+        let addressed = is_addressed_to_her(input.event);
+        if !addressed {
+            push_reason(reasons, ExpressionReasonTag::NotAddressed);
+        }
+
+        // 1. 旁听，而且没有与她有关的未结之事：这条不是在跟她说话。
+        if !addressed
+            && appraisal.drive.unresolved < params.expectation_pressure_gain
+            && appraisal.impulse < params.ambient_impulse_ceiling
+        {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::NotForHer,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        }
+
+        // 2. 没有产生表达冲动。
+        if appraisal.impulse < params.expression_threshold {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::NoImpulse,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        }
+
+        // 3. 有冲动，但社交风险压过了它——"想说"与"应该说"的分界。
+        if appraisal.social_risk >= appraisal.impulse + params.silence_risk_margin {
+            push_reason(reasons, ExpressionReasonTag::HighTension);
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::Suppressed,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        }
+
+        // 4. 刚说过话：同一会话里的冷却。
+        //
+        //    它**只压她自己的主动**，从不压"别人正在跟她说话"。冷却是防她连着
+        //    冒泡的，不是防她答话的：把私聊里的一句问话按冷却驳回去，等于她
+        //    因为三十秒前回过一句话就无视了对方。
+        //
+        //    注意"刚说过话"这件事本来就已经通过 `social_risk` 里的
+        //    `repetition` 参与了判定——那一条对所有人一视同仁。这里的冷却
+        //    是更硬的一道闸，所以它的适用范围必须更窄。
+        if !addressed
+            && cooldown_active(input, params)
+            && appraisal.urgency < params.cooldown_override_urgency
+        {
+            push_reason(reasons, ExpressionReasonTag::RecentExpression);
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::AlreadyExpressed,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        }
+
+        // 5. 想说，也该说，但不是现在 → 变成一件未结之事。
+        if let Some(wait) = wait_of(input, appraisal, params, reasons) {
+            return ExpressionDecision::Wait(wait);
+        }
+
+        let Some(target) = target_of(input.event) else {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::NoDeliverableTarget,
+                impulse: appraisal.impulse,
+                social_risk: appraisal.social_risk,
+            });
+        };
+        ExpressionDecision::Speak(brief_of(input, appraisal, reasons, target))
+    }
+}
+
+fn push_reason(reasons: &mut Vec<ExpressionReasonTag>, reason: ExpressionReasonTag) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+/// 这一轮根本不该有输出的情形。它们不是判定，是前置约束。
+fn hard_silence_of(input: &ExpressionInput<'_>) -> Option<ExpressionSilenceReason> {
+    match input.event.kind() {
+        WorldEventKind::MessageReceived(message)
+            if message.stop_requested || !message.visible_reply_allowed =>
+        {
+            Some(ExpressionSilenceReason::ReplyNotAllowed)
+        }
+        WorldEventKind::MessageReceived(_) => None,
+        // 只有入站消息会经过表达闸门；其余事件（工具结果、心跳、提醒、
+        // 自主续聊）由既有的注意力闸门决定要不要花一轮，不在这里判。
+        _ => None,
+    }
+}
+
+/// 这一轮的话是不是冲她说的。
+#[must_use]
+pub fn is_addressed_to_her(event: &WorldEvent) -> bool {
+    match event.kind() {
+        WorldEventKind::MessageReceived(message) => {
+            message.conversation_kind == crate::ConversationKind::Direct
+                || message.addressed_to_agent
+                || message.replies_to_agent
+                || message.continuation_to_agent
+                || message.explicit_request
+        }
+        _ => true,
+    }
+}
+
+fn relevance_of(
+    input: &ExpressionInput<'_>,
+    params: CognitiveParameters,
+    reasons: &mut Vec<ExpressionReasonTag>,
+) -> f32 {
+    let table = params.relevance;
+    let Some(message) = received(input.event) else {
+        return table.attended;
+    };
+    let mut relevance = if message.stop_requested {
+        push_reason(reasons, ExpressionReasonTag::ExplicitRequest);
+        table.stop_requested
+    } else if message.conversation_kind == crate::ConversationKind::Direct {
+        push_reason(reasons, ExpressionReasonTag::DirectConversation);
+        table.direct_conversation
+    } else if message.replies_to_agent {
+        push_reason(reasons, ExpressionReasonTag::ReplyToAgent);
+        table.reply_to_agent
+    } else if message.explicit_request {
+        push_reason(reasons, ExpressionReasonTag::ExplicitRequest);
+        table.explicit_request
+    } else if message.addressed_to_agent {
+        push_reason(reasons, ExpressionReasonTag::AddressedToAgent);
+        table.addressed
+    } else if message.continuation_to_agent {
+        table.continuation
+    } else {
+        push_reason(reasons, ExpressionReasonTag::NotAddressed);
+        table.ambient
+    };
+
+    // 知觉说"值得关注"时，至少按关注档算——否则一条高优先级的群消息
+    // 会在她眼里比旁听还轻。
+    if matches!(
+        input.attention.disposition,
+        crate::AttentionDisposition::Attend | crate::AttentionDisposition::MustHandle
+    ) {
+        relevance = relevance.max(table.attended);
+    }
+    if matches!(
+        input.attention.disposition,
+        crate::AttentionDisposition::MustHandle
+    ) {
+        relevance = relevance.max(table.addressed.max(table.attended));
+    }
+
+    // 未结之事被激活时，同一条观察会更"扎眼"——这正是"Attention ↑"的落点。
+    //
+    // **抬高有上限，而且上限是"这话算不算冲她说的"。** 一件到期的事可以让
+    // 旁听的一句话从"背景噪音"升到"值得留意"，但不能把它变成"她在跟我说话"。
+    // 少了这个上限，一次激活就会把任何一条群消息的相关性推到接近 1，
+    // 于是"想说"直接盖过"不该说"——那正是本模块要防的那件事。
+    let ceiling = if is_addressed_to_her(input.event) {
+        1.0
+    } else {
+        table.attended
+    };
+    let escalation = attention_escalation_of(input);
+    (relevance + escalation * (ceiling - relevance).max(0.0)).clamp(0.0, 1.0)
+}
+
+/// 未结之事对这一条观察的抬高量（`0..=1`）。
+fn attention_escalation_of(input: &ExpressionInput<'_>) -> f32 {
+    let activation = max_activation(input.activations);
+    let pressure = input.prediction_pressure.clamp(0.0, 1.0);
+    activation.max(pressure)
+}
+
+fn max_activation(activations: &[OpenLoopActivation]) -> f32 {
+    activations
+        .iter()
+        .map(|activation| activation.activation())
+        .fold(0.0_f32, f32::max)
+}
+
+fn drive_of(
+    input: &ExpressionInput<'_>,
+    params: CognitiveParameters,
+    relevance: f32,
+    social_risk: f32,
+    reasons: &mut Vec<ExpressionReasonTag>,
+) -> ExpressionDrive {
+    let affect = input.affect;
+    let familiarity = input.relation.map_or(0.0, |r| r.familiarity).max(0.0);
+    let social_need = (affect.social_energy * params.social_need_energy_weight
+        + familiarity * params.social_need_familiarity_weight)
+        .clamp(0.0, 1.0);
+    if affect.social_energy < params.low_energy_floor {
+        push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
+    }
+
+    let question = received(input.event).is_some_and(|message| {
+        message
+            .content
+            .as_text()
+            .chars()
+            .take(1_024)
+            .any(|character| matches!(character, '?' | '？'))
+    });
+    let curiosity = (affect.curiosity
+        + if question {
+            params.curiosity_question_bonus
+        } else {
+            0.0
+        })
+    .clamp(0.0, 1.0);
+
+    let emotional_pressure = (affect.valence.abs() * params.emotional_valence_weight
+        + affect.arousal.max(0.0) * params.emotional_arousal_weight)
+        .clamp(0.0, 1.0);
+
+    let activation = max_activation(input.activations);
+    if activation > 0.0 {
+        push_reason(reasons, ExpressionReasonTag::OpenLoopActivated);
+    }
+    if input.activations.iter().any(OpenLoopActivation::due) {
+        push_reason(reasons, ExpressionReasonTag::OpenLoopDue);
+    }
+    if input.prediction_pressure > 0.0 {
+        push_reason(reasons, ExpressionReasonTag::ExpectationError);
+    }
+    if input.pending_expectations > 0 {
+        push_reason(reasons, ExpressionReasonTag::ExpectationPending);
+    }
+    let expectation_pressure = (input.pending_expectations as f32
+        * params.expectation_pressure_gain)
+        .min(params.expectation_pressure_ceiling);
+    let unresolved = activation
+        .max(expectation_pressure)
+        .max(input.prediction_pressure.clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+
+    let warmth = input
+        .relation
+        .map_or(0.0, |relation| {
+            (relation.affinity.max(0.0) + relation.trust.max(0.0) + relation.comfort.max(0.0)) / 3.0
+        })
+        .clamp(0.0, 1.0);
+    let expected_value = ((params.expected_value_base + params.expected_value_warmth * warmth)
+        * (1.0 - params.expected_value_risk_discount * social_risk))
+        .clamp(0.0, 1.0);
+
+    let drive = ExpressionDrive {
+        social_need,
+        curiosity,
+        emotional_pressure,
+        relevance,
+        unresolved,
+        expected_value,
+    };
+    if !drive.validate() {
+        return ExpressionDrive {
+            social_need: 0.0,
+            curiosity: 0.0,
+            emotional_pressure: 0.0,
+            relevance: 0.0,
+            unresolved: 0.0,
+            expected_value: 0.0,
+        };
+    }
+    drive
+}
+
+fn social_risk_of(
+    input: &ExpressionInput<'_>,
+    params: CognitiveParameters,
+    reasons: &mut Vec<ExpressionReasonTag>,
+) -> f32 {
+    let weights = params.risk_weights;
+    let relation = input.relation;
+    let tension = relation.map_or(0.0, |state| state.tension.max(0.0));
+    if tension > 0.0 {
+        push_reason(reasons, ExpressionReasonTag::HighTension);
+    }
+    let familiarity = relation.map_or(0.0, |state| state.familiarity).max(0.0);
+    let comfort = relation.map_or(0.0, |state| state.comfort).max(0.0);
+
+    let public_audience = received(input.event)
+        .is_some_and(|message| message.conversation_kind == crate::ConversationKind::Group);
+    if public_audience {
+        push_reason(reasons, ExpressionReasonTag::PublicAudience);
+    }
+    // 熟悉的群里"公开"这件事本身不构成风险：暴露度是"公开"减去"她在
+    // 这个场合的舒适度"，而不是一个平摊的常数。
+    let public_exposure = if public_audience {
+        1.0 - comfort.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let unfamiliarity = 1.0 - familiarity.clamp(0.0, 1.0);
+    let repetition = repetition_pressure(input, params);
+
+    (tension * weights.tension
+        + public_exposure * weights.public_exposure
+        + unfamiliarity * weights.unfamiliarity
+        + repetition * weights.repetition)
+        .clamp(0.0, 1.0)
+}
+
+/// 刚说完话的重复压力：冷却窗口内线性衰减，窗口外为 0。
+fn repetition_pressure(input: &ExpressionInput<'_>, params: CognitiveParameters) -> f32 {
+    if params.expression_cooldown.is_zero() {
+        return 0.0;
+    }
+    let Some(last) = input
+        .conversation
+        .and_then(|snapshot| snapshot.last_bot_action_at)
+    else {
+        return 0.0;
+    };
+    let elapsed = input
+        .now
+        .signed_duration_since(last)
+        .to_std()
+        .unwrap_or_default();
+    if elapsed >= params.expression_cooldown {
+        return 0.0;
+    }
+    let cooldown = params.expression_cooldown.as_secs_f32();
+    (1.0 - elapsed.as_secs_f32() / cooldown).clamp(0.0, 1.0)
+}
+
+fn cooldown_active(input: &ExpressionInput<'_>, params: CognitiveParameters) -> bool {
+    repetition_pressure(input, params) > 0.0
+}
+
+fn urgency_of(input: &ExpressionInput<'_>) -> f32 {
+    let due = input
+        .activations
+        .iter()
+        .filter(|activation| activation.due())
+        .map(OpenLoopActivation::activation)
+        .fold(0.0_f32, f32::max);
+    due.max(input.prediction_pressure.clamp(0.0, 1.0))
+}
+
+fn wait_of(
+    input: &ExpressionInput<'_>,
+    appraisal: &ExpressionAppraisal,
+    params: CognitiveParameters,
+    reasons: &mut Vec<ExpressionReasonTag>,
+) -> Option<ExpressionWait> {
+    let summary = wait_summary(input);
+
+    // (a) 她在等这个会话里的某件事/某个人，这句话不是冲她来的，而且她手上
+    //     **没有到点的事**：现在开口会打断别人正在做的事。
+    //
+    //     那个"而且"是关键：等到那件事真的到点了，等待就该结束——否则一条
+    //     未结算的预期会把她永久地钉在"再等等"上，那比不开口更糟。
+    if !is_addressed_to_her(input.event)
+        && input.pending_expectations > 0
+        && appraisal.urgency <= 0.0
+    {
+        push_reason(reasons, ExpressionReasonTag::ExpectationPending);
+        return Some(ExpressionWait {
+            reason: ExpressionWaitReason::AwaitingOtherPerson,
+            until: None,
+            summary,
+            urgency: appraisal.urgency,
+        });
+    }
+
+    // (b) 想说的话自带更合适的时机：某件未结之事还没到点。
+    if let Some(activation) = input
+        .activations
+        .iter()
+        .filter(|activation| !activation.due() && activation.until().is_some())
+        .max_by(|left, right| left.activation().total_cmp(&right.activation()))
+    {
+        return Some(ExpressionWait {
+            reason: ExpressionWaitReason::DeferredToDeadline,
+            until: activation.until(),
+            summary: activation.summary().to_owned(),
+            urgency: appraisal.urgency,
+        });
+    }
+
+    // (c) 社交电量低，这件事又不紧急：缓一缓，而不是彻底放弃。
+    if input.affect.social_energy < params.low_energy_floor
+        && appraisal.urgency < params.low_energy_override_urgency
+    {
+        push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
+        return Some(ExpressionWait {
+            reason: ExpressionWaitReason::LowEnergyMoment,
+            until: Some(input.now + chrono::Duration::from_std(params.energy_recovery_delay).ok()?),
+            summary,
+            urgency: appraisal.urgency,
+        });
+    }
+
+    None
+}
+
+/// 她"想说但现在不说"的那件事。优先用被激活的未结之事，其次用事件本身。
+fn wait_summary(input: &ExpressionInput<'_>) -> String {
+    if let Some(activation) = input
+        .activations
+        .iter()
+        .max_by(|left, right| left.activation().total_cmp(&right.activation()))
+    {
+        return bounded_line(activation.summary());
+    }
+    received(input.event)
+        .map(|message| bounded_line(message.content.as_text()))
+        .unwrap_or_default()
+}
+
+fn brief_of(
+    input: &ExpressionInput<'_>,
+    appraisal: &ExpressionAppraisal,
+    reasons: &mut Vec<ExpressionReasonTag>,
+    target: SpeakTarget,
+) -> ExpressionBrief {
+    let motive = motive_of(input, appraisal);
+    let relation = input.relation;
+    let warmth = relation
+        .map_or(0.0, |state| {
+            (state.affinity.max(0.0) + state.comfort.max(0.0)) / 2.0
+        })
+        .clamp(0.0, 1.0);
+    let tone = ExpressionTone {
+        warmth,
+        restraint: appraisal.social_risk.clamp(0.0, 1.0),
+        energy: ((input.affect.arousal.max(0.0) + input.affect.social_energy) / 2.0)
+            .clamp(0.0, 1.0),
+    };
+
+    let mut must_address = Vec::new();
+    let mut activated = input.activations.to_vec();
+    activated.sort_by(|left, right| right.activation().total_cmp(&left.activation()));
+    for activation in activated.iter().take(MAX_BRIEF_MUST_ADDRESS) {
+        if activation.activation() <= 0.0 {
+            continue;
+        }
+        let line = bounded_line(activation.summary());
+        if !line.is_empty() && !must_address.contains(&line) {
+            must_address.push(line);
+        }
+    }
+    if input.prediction_pressure > 0.0 {
+        push_reason(reasons, ExpressionReasonTag::ExpectationError);
+    }
+
+    ExpressionBrief {
+        motive,
+        target,
+        urgency: appraisal.urgency,
+        impulse: appraisal.impulse,
+        tone: if tone.validate() {
+            tone
+        } else {
+            ExpressionTone {
+                warmth: 0.0,
+                restraint: 0.0,
+                energy: 0.0,
+            }
+        },
+        must_address,
+    }
+}
+
+fn motive_of(input: &ExpressionInput<'_>, appraisal: &ExpressionAppraisal) -> ExpressionMotive {
+    if appraisal.drive.unresolved > 0.0
+        && input
+            .activations
+            .iter()
+            .any(|activation| activation.activation() > 0.0)
+    {
+        return ExpressionMotive::FollowUp;
+    }
+    if !is_addressed_to_her(input.event) {
+        // 没被点名却仍然开口，理由只可能来自她自己：被现实打中之后想跟进，
+        // 或者好奇。
+        return if input.prediction_pressure > 0.0 {
+            ExpressionMotive::FollowUp
+        } else {
+            ExpressionMotive::Curiosity
+        };
+    }
+    if received(input.event)
+        .is_some_and(|message| message.conversation_kind == crate::ConversationKind::Direct)
+    {
+        ExpressionMotive::CheckIn
+    } else {
+        ExpressionMotive::Reply
+    }
+}
+
+/// 这一轮能不能落到一个具体的投递点上；`None` 表示结构上就没有落点。
+fn target_of(event: &WorldEvent) -> Option<SpeakTarget> {
+    match event.kind() {
+        WorldEventKind::MessageReceived(message) => {
+            Some(SpeakTarget::Conversation(message.conversation_id))
+        }
+        _ => match event.scope() {
+            crate::EventScope::Conversation { conversation_id } => {
+                Some(SpeakTarget::Conversation(conversation_id))
+            }
+            crate::EventScope::Person { person_id } => Some(SpeakTarget::Person(person_id)),
+            crate::EventScope::Goal { .. } | crate::EventScope::Global => None,
+        },
+    }
+}
+
+fn received(event: &WorldEvent) -> Option<&crate::MessageReceivedEvent> {
+    match event.kind() {
+        WorldEventKind::MessageReceived(message) => Some(message),
+        _ => None,
+    }
+}
+
+fn bounded_line(value: &str) -> String {
+    value
+        .replace(['\n', '\r'], " ")
+        .chars()
+        .take(MAX_BRIEF_LINE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{
+        EventPriority, EventScope, MessageContent, MessageReceivedEvent, WorldEvent,
+    };
+    use crate::identity::{MessageId, PersonId};
+    use crate::open_loop::{OpenLoop, OpenLoopKind, OpenLoopOwner};
+
+    fn message_event(
+        kind: crate::ConversationKind,
+        addressed: bool,
+        replies: bool,
+        text: &str,
+    ) -> WorldEvent {
+        WorldEvent::message_received(
+            EventPriority::Normal,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: PersonId::new(),
+                content: MessageContent::text(text),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: kind,
+                addressed_to_agent: addressed,
+                replies_to_agent: replies,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        )
+    }
+
+    fn input<'a>(
+        event: &'a WorldEvent,
+        activations: &'a [OpenLoopActivation],
+    ) -> ExpressionInput<'a> {
+        ExpressionInput {
+            event,
+            attention: crate::AttentionSystem.evaluate(event),
+            affect: AffectState::default(),
+            relation: None,
+            activations,
+            goals: &[],
+            pending_expectations: 0,
+            conversation: None,
+            prediction_pressure: 0.0,
+            now: Utc::now(),
+        }
+    }
+
+    fn activation(
+        open_loop_id: crate::OpenLoopId,
+        activation: f32,
+        due: bool,
+    ) -> OpenLoopActivation {
+        OpenLoopActivation::new(open_loop_id, activation, due, None, "那件事")
+            .expect("valid activation")
+    }
+
+    #[test]
+    fn the_default_parameter_table_is_valid() {
+        CognitiveParameters::default()
+            .validate()
+            .expect("默认参数必须自洽");
+        assert!((ExpressionWeights::default().sum() - 1.0).abs() < 1e-4);
+        assert!((ExpressionRiskWeights::default().sum() - 1.0).abs() < 1e-4);
+    }
+
+    /// **场景 1：普通消息。** 旁听的"哈哈哈"不产生表达冲动。
+    #[test]
+    fn ambient_chatter_produces_no_impulse() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "哈哈哈");
+        let activations = Vec::new();
+        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let silence = assessment
+            .decision()
+            .silence()
+            .expect("旁听的闲聊不该让她开口");
+        assert_eq!(silence.reason(), ExpressionSilenceReason::NotForHer);
+        assert!(!silence.had_impulse(CognitiveParameters::default()));
+        assert!(!assessment.decision().calls_the_model());
+    }
+
+    /// **场景 2：高相关消息。** 一句直接冲她来的话会让她开口。
+    #[test]
+    fn a_direct_message_earns_a_reply() {
+        let event = message_event(
+            crate::ConversationKind::Direct,
+            false,
+            false,
+            "我今天辞职了。",
+        );
+        let activations = Vec::new();
+        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        assert!(
+            assessment.is_speak(),
+            "私聊必须换来一次开口，实际 {:?}",
+            assessment.decision()
+        );
+        assert!(assessment.decision().calls_the_model());
+        let brief = assessment.brief().expect("开口必须带一张发言单");
+        assert_eq!(brief.motive(), ExpressionMotive::CheckIn);
+    }
+
+    /// **场景 3：想说但不适合说。** 冲动很高，社交风险更高 → 沉默。
+    #[test]
+    fn high_impulse_with_higher_social_risk_stays_silent() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "在吗");
+        let open_loop_id = crate::OpenLoopId::new();
+        let activations = vec![activation(open_loop_id, 0.95, true)];
+        let mut view = input(&event, &activations);
+        view.attention = AttentionResult {
+            disposition: crate::AttentionDisposition::Attend,
+            reason: crate::AttentionReason::RelevantEvent,
+            salience: 70,
+        };
+        let person = PersonId::new();
+        view.relation = Some(RelationState {
+            person_id: person,
+            familiarity: 0.1,
+            affinity: -0.4,
+            trust: -0.5,
+            comfort: -0.6,
+            tension: 0.95,
+        });
+        view.affect = AffectState {
+            valence: -0.6,
+            arousal: 0.8,
+            social_energy: 0.9,
+            curiosity: 0.7,
+        };
+
+        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        let silence = assessment.decision().silence().expect("张力拉满时不该开口");
+        assert_eq!(silence.reason(), ExpressionSilenceReason::Suppressed);
+        assert!(
+            silence.had_impulse(CognitiveParameters::default()),
+            "这必须是\"想说但忍住了\"，不是\"没想说\"（impulse={}）",
+            silence.impulse()
+        );
+        assert!(silence.social_risk() > silence.impulse());
+    }
+
+    /// **场景 4：等待。** 有话想说、时机不对 → Wait；到点之后同一个未结之事
+    /// 会让判定变成 Speak。
+    #[test]
+    fn waiting_becomes_speaking_when_the_loop_comes_due() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "随便聊聊");
+        let open_loop_id = crate::OpenLoopId::new();
+        let waiting_activations = vec![activation(open_loop_id, 0.8, false)];
+        let mut view = input(&event, &waiting_activations);
+        view.attention = AttentionResult {
+            disposition: crate::AttentionDisposition::Attend,
+            reason: crate::AttentionReason::RelevantEvent,
+            salience: 70,
+        };
+        view.pending_expectations = 1;
+        let waiting = ExpressionSystem::with_defaults().assess(&view);
+        let wait = waiting.decision().wait().expect("时机不对应当 Wait");
+        assert_eq!(wait.reason(), ExpressionWaitReason::AwaitingOtherPerson);
+        assert!(!waiting.decision().calls_the_model());
+
+        // 同一件未结之事到点了：判定改成开口。
+        let due_activations = vec![activation(open_loop_id, 0.8, true)];
+        let mut due_view = input(&event, &due_activations);
+        due_view.attention = view.attention;
+        due_view.pending_expectations = 1;
+        let speaking = ExpressionSystem::with_defaults().assess(&due_view);
+        assert!(
+            speaking.is_speak(),
+            "到点之后应当开口，实际 {:?}",
+            speaking.decision()
+        );
+    }
+
+    /// 一个还没到点的未结之事会把判定推成"等到那个时间点再说"，
+    /// 而那个时间点会随 Wait 一起交出去，落成未结之事。
+    #[test]
+    fn a_future_deadline_is_carried_into_the_wait() {
+        let event = message_event(crate::ConversationKind::Direct, false, false, "在吗");
+        let due = Utc::now() + chrono::Duration::hours(3);
+        let activations = vec![
+            OpenLoopActivation::new(crate::OpenLoopId::new(), 0.7, false, Some(due), "晚上再聊")
+                .expect("valid"),
+        ];
+        let view = input(&event, &activations);
+        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        let wait = assessment.decision().wait().expect("还没到点就该等");
+        assert_eq!(wait.reason(), ExpressionWaitReason::DeferredToDeadline);
+        assert_eq!(wait.until(), Some(due));
+        assert_eq!(wait.summary(), "晚上再聊");
+    }
+
+    /// 要求她停下时，这一轮不是"她决定沉默"，是根本不该有输出。
+    #[test]
+    fn a_stop_request_is_not_her_decision_to_stay_quiet() {
+        let mut event = message_event(crate::ConversationKind::Direct, false, false, "别说了");
+        let WorldEventKind::MessageReceived(message) = event.kind().clone() else {
+            unreachable!()
+        };
+        let mut message = message;
+        message.stop_requested = true;
+        event = WorldEvent::message_received(EventPriority::Normal, message);
+        let activations = Vec::new();
+        let assessment = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        assert_eq!(
+            assessment
+                .decision()
+                .silence()
+                .map(ExpressionSilence::reason),
+            Some(ExpressionSilenceReason::ReplyNotAllowed)
+        );
+    }
+
+    /// 刚说完话的冷却期内她不会**主动**再说一遍，除非事情紧急。
+    ///
+    /// 用的是群聊里一条没点她名的高优先级消息：那是冷却真正要压住的场合——
+    /// 她刚在群里说过话，接着又插一句。私聊不在此列（见下一条测试）。
+    #[test]
+    fn a_recent_utterance_costs_her_an_unprompted_turn() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "在吗");
+        let conversation_id = match event.scope() {
+            EventScope::Conversation { conversation_id } => conversation_id,
+            _ => unreachable!(),
+        };
+        // 用真实的 `WorkingState` 造快照：`ConversationSnapshot` 的构造器是私有的，
+        // 而且这样做顺带证明了"她刚说过话"这件事确实是从工作状态读出来的。
+        let now = Utc::now();
+        let mut state =
+            crate::WorkingState::new(crate::WorkingStateConfig::default()).expect("valid config");
+        let sent = WorldEvent::new(
+            now - chrono::Duration::seconds(30),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Normal,
+            WorldEventKind::MessageSent(crate::MessageSentEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                timestamp: now - chrono::Duration::seconds(30),
+                content: None,
+            }),
+        );
+        state
+            .observe(&sent, crate::AttentionSystem.evaluate(&sent))
+            .expect("observing a sent message");
+        let conversation = state
+            .conversation(conversation_id)
+            .expect("刚刚观察过的会话");
+        let due = now + chrono::Duration::hours(4);
+        let activations = vec![
+            OpenLoopActivation::new(crate::OpenLoopId::new(), 0.9, false, Some(due), "那件事")
+                .expect("valid"),
+        ];
+        let mut view = input(&event, &activations);
+        view.attention = AttentionResult {
+            disposition: crate::AttentionDisposition::Attend,
+            reason: crate::AttentionReason::RelevantEvent,
+            salience: 70,
+        };
+        view.conversation = Some(&conversation);
+        view.relation = Some(RelationState {
+            person_id: PersonId::new(),
+            familiarity: 0.9,
+            affinity: 0.5,
+            trust: 0.5,
+            comfort: 0.9,
+            tension: 0.0,
+        });
+        view.now = now;
+        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        assert_eq!(
+            assessment
+                .decision()
+                .silence()
+                .map(ExpressionSilence::reason),
+            Some(ExpressionSilenceReason::AlreadyExpressed)
+        );
+        assert!(!assessment.decision().calls_the_model());
+    }
+
+    /// **被搭话永远不被冷却压住。**
+    ///
+    /// 冷却是防她连着冒泡的，不是防她答话的。把私聊里的一句问话按冷却驳回去，
+    /// 就等于她因为三十秒前回过一句话而无视了对方——那是行为回归，不是克制。
+    #[test]
+    fn being_addressed_is_never_blocked_by_her_own_cooldown() {
+        let event = message_event(crate::ConversationKind::Direct, false, false, "在吗");
+        let conversation_id = match event.scope() {
+            EventScope::Conversation { conversation_id } => conversation_id,
+            _ => unreachable!(),
+        };
+        let now = Utc::now();
+        let mut state =
+            crate::WorkingState::new(crate::WorkingStateConfig::default()).expect("valid config");
+        let sent = WorldEvent::new(
+            now - chrono::Duration::seconds(5),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Normal,
+            WorldEventKind::MessageSent(crate::MessageSentEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                timestamp: now - chrono::Duration::seconds(5),
+                content: None,
+            }),
+        );
+        state
+            .observe(&sent, crate::AttentionSystem.evaluate(&sent))
+            .expect("observing a sent message");
+        let conversation = state.conversation(conversation_id).expect("快照");
+        let activations = Vec::new();
+        let mut view = input(&event, &activations);
+        view.conversation = Some(&conversation);
+        view.now = now;
+        assert!(
+            ExpressionSystem::with_defaults().assess(&view).is_speak(),
+            "五秒前说过话不该让她无视一句私聊"
+        );
+    }
+
+    /// 未结之事被激活时，"同一条观察"在她眼里更扎眼——这是 Attention ↑ 的落点。
+    #[test]
+    fn an_activated_loop_escalates_attention_and_the_drive() {
+        let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
+        let quiet = Vec::new();
+        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &quiet));
+
+        let activations = vec![activation(crate::OpenLoopId::new(), 0.9, true)];
+        let escalated = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+
+        assert!(escalated.appraisal().attention_escalation() > 0.0);
+        assert!(escalated.appraisal().drive().relevance > baseline.appraisal().drive().relevance);
+        assert!(escalated.appraisal().drive().unresolved > baseline.appraisal().drive().unresolved);
+        assert!(escalated.appraisal().impulse() > baseline.appraisal().impulse());
+    }
+
+    /// 冲动权重表必须归一：否则"冲动落在 0..=1"只是碰巧。
+    #[test]
+    fn a_non_normalized_weight_table_is_refused() {
+        let params = CognitiveParameters {
+            drive_weights: ExpressionWeights {
+                relevance: 0.9,
+                ..ExpressionWeights::default()
+            },
+            ..CognitiveParameters::default()
+        };
+        assert!(matches!(
+            params.validate(),
+            Err(ExpressionConfigError::WeightsNotNormalized { .. })
+        ));
+        assert!(ExpressionSystem::new(params).is_err());
+    }
+
+    /// 未结之事的激活度：越老、越到点、越贴题，越容易被想起来。
+    #[test]
+    fn activation_ranks_a_due_and_relevant_loop_above_a_stale_unrelated_one() {
+        let now = Utc::now();
+        let tuning = OpenLoopTuning::default();
+        let owner = OpenLoopOwner::Global;
+        let relevant = OpenLoop::from_draft(
+            crate::OpenLoopId::new(),
+            &crate::OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "辞职那件事怎么样了")
+                .expect("valid draft")
+                .with_salience(70)
+                .expect("valid salience"),
+            now - chrono::Duration::days(3),
+        )
+        .expect("valid open loop");
+        let unrelated = OpenLoop::from_draft(
+            crate::OpenLoopId::new(),
+            &crate::OpenLoopDraft::new(owner, OpenLoopKind::FutureEvent, "下个月的展会")
+                .expect("valid draft")
+                .with_salience(70)
+                .expect("valid salience"),
+            now,
+        )
+        .expect("valid open loop");
+
+        let activations =
+            crate::activate_open_loops(&[unrelated, relevant.clone()], "辞职", now, tuning);
+        let best = activations.first().expect("至少有一条被激活");
+        assert_eq!(best.open_loop_id(), relevant.id());
+        assert!(best.activation() > 0.0);
+    }
+}

@@ -7,6 +7,10 @@ use crate::event::{
 use crate::executive::{
     DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag, ExecutiveScope,
 };
+use crate::expression::{
+    CognitiveParameters, ExpressionAssessment, ExpressionDecision, ExpressionInput,
+    ExpressionSilenceReason, ExpressionSystem, ExpressionWait,
+};
 use crate::goal::GoalOwner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
 use crate::memory::{MemoryQuery, MemoryScope};
@@ -23,7 +27,7 @@ use crate::ports::CoreServices;
 use crate::working_state::{
     StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use thiserror::Error;
@@ -56,6 +60,24 @@ const MAX_ENDED_TRACE_TOMBSTONES: usize = 4_096;
 const MAX_EXPECTATION_NOTES_PER_SCOPE: usize = 8;
 /// How many subjects may hold waiting expectation outcomes at once.
 const MAX_EXPECTATION_NOTE_SCOPES: usize = 1_024;
+/// 最多记多少条"这条预期是关于谁的"。
+///
+/// 它只服务一件事：预期落空时，那笔情绪增量要落在这个人头上。没有它，
+/// "等的人没来"就只会改一处内部压力，而不会真的改变她面对这个人时的情绪。
+const MAX_EXPECTATION_SUBJECTS: usize = 512;
+/// 一轮最多带几条尚未消退的预测误差进提示词。
+const MAX_PREDICTION_ERRORS_IN_CONTEXT: usize = 4;
+/// 一次"等一等"最多给她多长的重新考虑窗口。
+///
+/// 上界存在的理由和 `MAX_PLAN_EXPECTATION_WINDOW_SECS` 一样：一个没有上限的
+/// 推迟会把一次冲动变成一件永远不再被想起的事。
+const MAX_EXPRESSION_WAIT_SECS: i64 = 24 * 60 * 60;
+/// 同一句话在这个会话里重复到几次，就算"完全谈不上新"。
+const MAX_REPEATS_FOR_ENCODING: usize = 3;
+/// 一次没落地的情绪增量最多为一多少人排队。
+///
+/// 它是一个漏桶：只有在"有 store、而她真的要去面对那个人"时才会排空。
+const MAX_PENDING_AFFECT_PULLS: usize = 256;
 /// How long a derived tool-outcome expectation waits for its result.
 ///
 /// An action port answers in the same turn, so this only has to outlast a slow
@@ -565,6 +587,22 @@ pub struct CognitiveRuntime {
     state: WorkingState,
     data_erasure: DataErasureState,
     attention: AttentionSystem,
+    /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
+    expression: ExpressionSystem,
+    /// 尚未消退的预测误差。预期一结算就从控制器里移除（那是配额管理），
+    /// 而"她还在为那件事分神"要比预期本身活得久，所以它另存一份有界账本。
+    predictions: crate::ExpectationLedger,
+    /// 排好队、等着落进某个人情绪里的预测误差增量。
+    ///
+    /// 不在观测那一刻直接写库：`process_event` 是同步的，而情绪是一次
+    /// **状态演化**（要先漂移、再叠加），它只该在她真正要面对这个人之前发生。
+    pending_prediction_affect: HashMap<PersonId, crate::AffectPull>,
+    /// 每条预期是关于谁的。用来在它落空时找对情绪的落点。
+    ///
+    /// 不放进 `Expectation` 本身：那会改持久化契约，而"这条预期属于谁"是
+    /// 进程内的路由信息，和 `trace_root` 同一性质。
+    expectation_subjects: HashMap<crate::ExpectationId, PersonId>,
+    expectation_subject_order: VecDeque<crate::ExpectationId>,
     max_trace_depth: u8,
     planner: Option<Planner>,
     services: Option<Arc<CoreServices>>,
@@ -752,6 +790,11 @@ impl CognitiveRuntime {
                 state,
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
+                expression: ExpressionSystem::with_defaults(),
+                predictions: crate::ExpectationLedger::default(),
+                pending_prediction_affect: HashMap::new(),
+                expectation_subjects: HashMap::new(),
+                expectation_subject_order: VecDeque::new(),
                 max_trace_depth: config.max_trace_depth,
                 planner: None,
                 services: None,
@@ -796,6 +839,29 @@ impl CognitiveRuntime {
     #[must_use]
     pub fn executive(&self) -> &ExecutiveController {
         &self.executive
+    }
+
+    /// Core 的表达判定（只读，供诊断与测试断言）。
+    #[must_use]
+    pub const fn expression(&self) -> &ExpressionSystem {
+        &self.expression
+    }
+
+    /// 换一套认知参数。**它只影响之后发生的判定**，不改任何已落库的状态。
+    pub fn set_cognitive_parameters(
+        &mut self,
+        parameters: CognitiveParameters,
+    ) -> Result<(), crate::ExpressionConfigError> {
+        let expression = ExpressionSystem::new(parameters)?;
+        self.expression = expression;
+        self.predictions = crate::ExpectationLedger::new(parameters.prediction);
+        Ok(())
+    }
+
+    /// 尚未消退的预测误差（只读，供诊断与测试断言）。
+    #[must_use]
+    pub const fn predictions(&self) -> &crate::ExpectationLedger {
+        &self.predictions
     }
 
     /// Installs Core services and uses their model backend for planning.
@@ -877,7 +943,16 @@ impl CognitiveRuntime {
     /// "the tool reported an error" from "the thing I was waiting for never
     /// arrived" — the second is invisible in raw events.
     fn record_expectation_results(&mut self, resolved: Vec<crate::ResolvedExpectation>) {
+        let now = Utc::now();
+        let tuning = self.predictions.tuning();
         for resolved in resolved {
+            // **预测误差先取，再折成观察。** `observation_outcome` 把结算折成
+            // "如期发生 / 没有发生"两种事实，而"她原以为会怎样、现实差了多少"
+            // 是另一样东西——它只能从还攥在手里的这条预期上读出来，控制器在
+            // 同一趟里就把终态删掉了。
+            self.note_prediction_error(&resolved, now, tuning);
+            self.expectation_subjects.remove(&resolved.expectation.id);
+
             let Some(outcome) = crate::working_memory::observation_outcome(resolved.status) else {
                 continue;
             };
@@ -898,6 +973,238 @@ impl CognitiveRuntime {
                 None => self.push_expectation_note(resolved.scope, observation),
             }
         }
+    }
+
+    /// 记下一次预测误差，并把它的情绪增量排进队。
+    ///
+    /// 情绪落点来自 `expectation_subjects`：预期登记时记下"这件事是关于谁的"，
+    /// 结算时才知道该把这一记落在谁头上。找不到落点时误差**照样进账本**
+    /// （它仍然抬高内部压力、仍然让下次判定更想开口），只是不改某个人的情绪——
+    /// 那比猜一个人来改更诚实。
+    fn note_prediction_error(
+        &mut self,
+        resolved: &crate::ResolvedExpectation,
+        now: DateTime<Utc>,
+        tuning: crate::ExpectationTuning,
+    ) {
+        let Some(error) = crate::ExpectationError::from_resolved(resolved, now, tuning) else {
+            return;
+        };
+        let subject = self
+            .expectation_subjects
+            .get(&resolved.expectation.id)
+            .copied();
+        if let Some(person_id) = subject
+            && (self.pending_prediction_affect.contains_key(&person_id)
+                || self.pending_prediction_affect.len() < MAX_PENDING_AFFECT_PULLS)
+        {
+            let pull = error.affect_pull(tuning);
+            if !pull.is_zero() {
+                let entry = self
+                    .pending_prediction_affect
+                    .entry(person_id)
+                    .or_insert(crate::AffectPull::new(0.0, 0.0));
+                *entry = crate::AffectPull::new(
+                    entry.valence + pull.valence,
+                    entry.arousal + pull.arousal,
+                );
+            }
+        }
+        self.predictions.record(error);
+    }
+
+    /// 记下"这条预期是关于谁的"，供它落空时找情绪的落点。
+    fn remember_expectation_subject(&mut self, id: crate::ExpectationId, event: &WorldEvent) {
+        let Some(person_id) = event_person_id(event).or_else(|| match event.scope() {
+            EventScope::Person { person_id } => Some(person_id),
+            _ => None,
+        }) else {
+            return;
+        };
+        if !self.expectation_subjects.contains_key(&id) {
+            // 淘汰按**表里的活条目**数，而不是队列长度：已经结算掉的 id 会留在
+            // 队列里当墓碑，按队列长度淘汰会把还活着的条目挤掉，而表其实没满。
+            while self.expectation_subjects.len() >= MAX_EXPECTATION_SUBJECTS {
+                let Some(expired) = self.expectation_subject_order.pop_front() else {
+                    break;
+                };
+                self.expectation_subjects.remove(&expired);
+            }
+            self.expectation_subject_order.push_back(id);
+        }
+        self.expectation_subjects.insert(id, person_id);
+    }
+
+    /// 把排队的预测误差落进情绪里。
+    ///
+    /// **这里是这条通道唯一的写者。** 模型提的情绪更新在它之后才被读出来
+    /// （`planner_input_with_context` 读的是 store），所以模型看到的是叠加之后
+    /// 的状态、并且是在它上面继续改，而不是把它抹掉。
+    ///
+    /// 不再叠加一次时间漂移：store 的读路径已经应用过漂移（这正是
+    /// `drift_affect_state` 与 `MINIMUM_DRIFT` 存在的意义），再漂一次等于让
+    /// 同一段流逝的时间算两遍。
+    ///
+    /// 没有 store 时**直接丢掉**而不是留在内存里：没有落点的一次情绪变化
+    /// 迟早会因为进程重启而消失，那与"它从来没有影响过她"没有区别。
+    async fn flush_prediction_affect(&mut self) {
+        if self.pending_prediction_affect.is_empty() {
+            return;
+        }
+        let pulls = std::mem::take(&mut self.pending_prediction_affect);
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        for (person_id, pull) in pulls {
+            let Ok(current) = services.affect.get(person_id).await else {
+                continue;
+            };
+            let next = pull.apply(current);
+            let _ = services.affect.set(person_id, next).await;
+        }
+    }
+
+    /// **Core 的表达闸门。**
+    ///
+    /// 它读的是她自己的状态——情绪、关系、尚未闭合的事、还没消化的预测误差——
+    /// 而不是模型。判出 `Silence` / `Wait` 的那一轮，模型**一次都不会被调用**：
+    /// 这既是"LLM 不决定要不要说话"的落点，也是 token 效率的落点。
+    ///
+    /// 只有入站消息经过它。工具结果、提醒、心跳、自主续聊不是"表达机会"：
+    /// 它们要不要花一轮，仍然由既有的注意力闸门决定。
+    ///
+    /// 顺带把这一轮的记忆编码判据一起算出来：两件事读的是同一批状态，
+    /// 分两处算只会让它们慢慢漂开。
+    fn appraise_expression(
+        &self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        input: &PlannerInput,
+    ) -> Option<ExpressionPass> {
+        if !matches!(event.kind(), WorldEventKind::MessageReceived(_)) {
+            return None;
+        }
+        let now = Utc::now();
+        let scope = executive_scope_for_event(event);
+        let assessment = self.expression.assess(&ExpressionInput {
+            event,
+            attention,
+            affect: input.affect,
+            relation: input.relation,
+            activations: &input.activated_open_loops,
+            goals: &input.goals,
+            pending_expectations: self.executive.pending_expectation_count_for(&scope),
+            conversation: input.state.conversation.as_ref(),
+            prediction_pressure: self.predictions.pressure_for(&scope, now),
+            now,
+        });
+        let encoding = self.encoding_strength(event, attention, input, &assessment, now);
+        Some(ExpressionPass {
+            assessment,
+            encoding,
+        })
+    }
+
+    /// Core 对这一轮经历的编码判定：**这件事值不值得变成长期记忆。**
+    ///
+    /// 它不写库——记忆的写入仍然走宿主那条 `remember` 通道——但"记不记、记多重"
+    /// 从模型手里拿了回来：`PlannerInput.encoding` 里那个数字是这里算的，
+    /// `None` 就是"这次不值得记"。
+    fn encoding_strength(
+        &self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        input: &PlannerInput,
+        assessment: &ExpressionAssessment,
+        now: DateTime<Utc>,
+    ) -> crate::EncodingStrength {
+        let tuning = self.expression.parameters().memory_encoding;
+        let scope = executive_scope_for_event(event);
+        let repetition = repeated_in_conversation(input, event);
+        let repeat_signal = (repetition as f32 / MAX_REPEATS_FOR_ENCODING as f32).clamp(0.0, 1.0);
+        let activation = input
+            .activated_open_loops
+            .first()
+            .map_or(0.0, crate::OpenLoopActivation::activation);
+        let relation = input.relation;
+        let evidence = crate::EncodingEvidence {
+            attention: f32::from(attention.salience) / 100.0,
+            // 她已经等了很久、这话正好接上，或者刚刚原样说过一遍——三种都
+            // 说明它不新。新颖度不是"重不重要"，是"这件事有没有给她新信息"。
+            novelty: (1.0 - activation.max(repeat_signal)).clamp(0.0, 1.0),
+            emotional_intensity: (input.affect.valence.abs() * 0.6
+                + input.affect.arousal.max(0.0) * 0.4)
+                .clamp(0.0, 1.0),
+            relevance: assessment.appraisal().drive().relevance,
+            prediction_error: self.predictions.pressure_for(&scope, now),
+            // 关系重要性取绝对值与张力：**让她难受的人同样值得记住**，
+            // 只按"好关系"算会让她忘掉每一次冲突。
+            relationship_weight: relation.map_or(0.0, |state| {
+                ((state.familiarity.max(0.0)
+                    + state.affinity.abs()
+                    + state.tension.clamp(0.0, 1.0))
+                    / 3.0)
+                    .clamp(0.0, 1.0)
+            }),
+            repetition,
+        };
+        crate::EncodingStrength::compute(evidence, tuning)
+    }
+
+    /// 把一次"想说但现在不说"落成一件未结之事。
+    ///
+    /// **这是 Wait 与 Silence 的分界线。** 沉默结束于这一轮，而等待必须跨过
+    /// 时间活下来——所以它写进 `OpenLoopStore`，由同一套到点机制在之后某个
+    /// 时刻把她重新叫回来。不落库的"等一等"只是一次措辞更委婉的放弃。
+    async fn note_expression_wait(&mut self, event: &WorldEvent, wait: &ExpressionWait) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let summary = wait.summary().trim();
+        if summary.is_empty() {
+            return;
+        }
+        let owner = open_loop_owner_for_event(event);
+        // 同一件事已经在等，就不再记一条：否则每一条旁听消息都会多出一件
+        // "未结之事"，下一轮的上下文会被她自己的回声填满。
+        if let Ok(existing) = services.open_loops.list(&owner, 32).await
+            && existing
+                .iter()
+                .any(|open_loop| open_loop.is_active() && open_loop.summary() == summary)
+        {
+            return;
+        }
+        let now = Utc::now();
+        let due_at = wait
+            .until()
+            .map(|until| until.min(now + chrono::Duration::seconds(MAX_EXPRESSION_WAIT_SECS)));
+        let salience = (40.0 + wait.urgency() * 50.0).round().clamp(0.0, 100.0) as u8;
+        let draft = crate::OpenLoopDraft::new(owner, crate::OpenLoopKind::FollowUp, summary)
+            .and_then(|draft| draft.with_salience(salience))
+            .and_then(|draft| {
+                draft.with_dedupe_key(Some(format!("expression-wait:{}", event.id())))
+            });
+        if let Ok(draft) = draft {
+            let draft = draft
+                .with_due_at(due_at)
+                .with_source_message_id(event.source_message_id());
+            let _ = services.open_loops.create(&draft).await;
+        }
+    }
+
+    /// 把"她决定不开口 / 再等等"记进决策账本。
+    ///
+    /// 决策记录此前只覆盖"模型想了什么"：判 Silence 的那一轮什么都没留下，
+    /// 于是"她为什么没说话"在运维侧不可见。这条通道补上它，也让测试能直接
+    /// 断言"这一轮没花模型调用，理由是哪一个"。
+    fn record_expression_decision(&self, event: &WorldEvent, pass: &ExpressionPass) {
+        let mut record =
+            crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
+        record.reason_tags = expression_reason_tags(pass.assessment.decision());
+        record.confidence = pass.assessment.appraisal().impulse();
+        let _ = self
+            .executive
+            .record_decision_for_scope(executive_scope_for_event(event), record);
     }
 
     /// Files one conversation-owned outcome, bounded per scope and in scopes.
@@ -962,8 +1269,15 @@ impl CognitiveRuntime {
         {
             return Ok(false);
         }
-        self.executive
-            .register_expectation(expectation.for_trace(root))
+        let id = expectation.id;
+        let registered = self
+            .executive
+            .register_expectation(expectation.for_trace(root))?;
+        if registered {
+            // 记下"这条预期是关于谁的"：它落空时才知道该把那一记落在谁头上。
+            self.remember_expectation_subject(id, event);
+        }
+        Ok(registered)
     }
 
     /// Registers what a turn expects to happen *after it is over*.
@@ -988,8 +1302,14 @@ impl CognitiveRuntime {
             return Ok(false);
         }
         let scope = crate::executive::ExecutiveScope::for_event(event);
-        self.executive
-            .register_expectation_for_scope(scope, expectation)
+        let id = expectation.id;
+        let registered = self
+            .executive
+            .register_expectation_for_scope(scope, expectation)?;
+        if registered {
+            self.remember_expectation_subject(id, event);
+        }
+        Ok(registered)
     }
 
     /// Records what this finished task says about her ability to finish tasks.
@@ -1114,15 +1434,21 @@ impl CognitiveRuntime {
             {
                 continue;
             }
-            let _ = self.executive.register_expectation(
-                crate::Expectation::new(
-                    source_action_id,
-                    pattern,
-                    1.0,
-                    Some(Utc::now() + TOOL_OUTCOME_EXPECTATION_WINDOW),
-                )
-                .for_trace(root),
-            );
+            let expectation = crate::Expectation::new(
+                source_action_id,
+                pattern,
+                1.0,
+                Some(Utc::now() + TOOL_OUTCOME_EXPECTATION_WINDOW),
+            )
+            .for_trace(root);
+            let id = expectation.id;
+            if self
+                .executive
+                .register_expectation(expectation)
+                .unwrap_or(false)
+            {
+                self.remember_expectation_subject(id, event);
+            }
         }
         if let Some(goal) = plan.goal.as_ref() {
             // The task's purpose is set once, by the round that formed it: a
@@ -1571,6 +1897,38 @@ impl CognitiveRuntime {
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
+        // **表达闸门。** 在花掉一次模型调用之前，先由 Core 回答"她现在要不要开口"。
+        //
+        // 顺序是有意的：先把还没消化的预测误差落进情绪里，再读状态——否则她这一轮
+        // 会带着上一次结算之前的情绪去面对同一个人。
+        //
+        // 判定读的是**已经装配好的输入**，而不是另起一条只读少数几项的快路。
+        // 代价是判 Silence / Wait 的那一轮也多付了一次上下文装配（记忆召回、
+        // 心智快照）；换来的是"判定看到的"与"模型看到的"永远是同一份状态，
+        // 不会因为两条装配路径各自演化而在某天悄悄分叉。真正省下的那一笔是
+        // 模型调用本身，而闸门只对 `Attend` / `MustHandle` 的入站消息生效——
+        // 旁听噪音在更前面那道知觉闸门就已经被挡住了。
+        self.flush_prediction_affect().await;
+        let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        let pass = self.appraise_expression(&planner_event, observation.attention, &input);
+        if let Some(pass) = pass.as_ref()
+            && !pass.assessment.decision().calls_the_model()
+        {
+            self.record_expression_decision(&planner_event, pass);
+            if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
+                self.note_expression_wait(&planner_event, wait).await;
+            }
+            return Ok(observed_without_planning(observation));
+        }
+        if let Some(pass) = pass.as_ref() {
+            input = input.with_encoding(pass.encoding);
+        }
+        if let Some(brief) = pass
+            .as_ref()
+            .and_then(|pass| pass.assessment.brief().cloned())
+        {
+            input = input.with_expression(brief);
+        }
         if !self.claim_task_round(&planner_event) {
             return Ok(observed_without_planning(observation));
         }
@@ -1578,10 +1936,7 @@ impl CognitiveRuntime {
             .planner
             .as_ref()
             .ok_or(PlannerError::Model(crate::ModelBackendError::Unavailable))?;
-        let input = self
-            .planner_input_with_context(planner_event.clone())
-            .await
-            .with_capabilities(Vec::new());
+        let input = input.with_capabilities(Vec::new());
         validate_due_open_loop_context(&input)?;
         let plan = planner.plan(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
@@ -1678,6 +2033,30 @@ impl CognitiveRuntime {
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
+        // **表达闸门。** 与 planning-only 那条路同一处判定、同一套理由
+        // （装配顺序的取舍见那一条的注释）：Core 先回答"她现在要不要开口"，
+        // 判 Silence / Wait 时模型一次都不调用。
+        self.flush_prediction_affect().await;
+        let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        let pass = self.appraise_expression(&planner_event, observation.attention, &input);
+        if let Some(pass) = pass.as_ref()
+            && !pass.assessment.decision().calls_the_model()
+        {
+            self.record_expression_decision(&planner_event, pass);
+            if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
+                self.note_expression_wait(&planner_event, wait).await;
+            }
+            return Ok(observed_without_planning(observation));
+        }
+        if let Some(pass) = pass.as_ref() {
+            input = input.with_encoding(pass.encoding);
+        }
+        if let Some(brief) = pass
+            .as_ref()
+            .and_then(|pass| pass.assessment.brief().cloned())
+        {
+            input = input.with_expression(brief);
+        }
         if !self.claim_task_round(&planner_event) {
             // The task has taken all the steps it is allowed. Let it settle
             // rather than planning another one; budget is a safety valve, not
@@ -1699,10 +2078,7 @@ impl CognitiveRuntime {
             })
             .cloned()
             .collect();
-        let input = self
-            .planner_input_with_context(planner_event.clone())
-            .await
-            .with_capabilities(capabilities);
+        let input = input.with_capabilities(capabilities);
         validate_due_open_loop_context(&input)?;
         let plan = planner.plan(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
@@ -2200,7 +2576,7 @@ impl CognitiveRuntime {
         // 与静默门控正是靠它工作的。
         if let Some(person_id) = person_id {
             let scope = MemoryScope::Person(person_id);
-            let query = MemoryQuery::new_truncating(scope, recall_query, 32);
+            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
@@ -2240,12 +2616,32 @@ impl CognitiveRuntime {
             EventScope::Conversation { .. } | EventScope::Person { .. } => {}
         }
 
+        // 未结之事的**激活**：把这一轮的话与她名下那些还没闭合的事接起来。
+        // 它必须在 `open_loops` 装好之后算——激活度是"相对这句话"的性质，
+        // 而 `open_loops` 是"她手上所有还没闭合的事"。
+        let now = Utc::now();
+        let activations = crate::activate_open_loops(
+            &open_loops,
+            &recall_query,
+            now,
+            self.expression.parameters().open_loop,
+        );
+        // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
+        // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
+        let expectation_errors = self.predictions.salient_for(
+            &executive_scope_for_event(&event),
+            now,
+            MAX_PREDICTION_ERRORS_IN_CONTEXT,
+        );
+
         input = input
             .with_memories(memories)
             .with_person_profile(person_profile)
             .with_open_loops(open_loops)
             .with_goals(goals)
-            .with_participants(participants);
+            .with_participants(participants)
+            .with_activated_open_loops(activations)
+            .with_expectation_errors(expectation_errors);
 
         if let Some(person_id) = person_id {
             // 读失败与"还没有这一行"必须分开：`Ok(None)` 是新人的正常状态，
@@ -2712,6 +3108,73 @@ impl CognitiveRuntime {
     }
 }
 
+/// 一次表达闸门的产物：判定本身 + 同一批状态上算出来的记忆编码判据。
+struct ExpressionPass {
+    assessment: ExpressionAssessment,
+    encoding: crate::EncodingStrength,
+}
+
+/// 一次判定落进决策账本时用的理由标签。
+fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::ExecutiveReasonTag> {
+    use crate::ExecutiveReasonTag as Tag;
+    match decision {
+        ExpressionDecision::Speak(_) => Vec::new(),
+        ExpressionDecision::Wait(_) => vec![Tag::ExpressionDeferred],
+        ExpressionDecision::Silence(silence) => vec![match silence.reason() {
+            ExpressionSilenceReason::NoImpulse => Tag::NoExpressionImpulse,
+            ExpressionSilenceReason::Suppressed => Tag::ExpressionSuppressed,
+            ExpressionSilenceReason::AlreadyExpressed => Tag::ExpressionCooldown,
+            ExpressionSilenceReason::NotForHer => Tag::NotAddressedToHer,
+            ExpressionSilenceReason::ReplyNotAllowed => Tag::ReplyNotAllowed,
+            ExpressionSilenceReason::NoDeliverableTarget => Tag::NoDeliverableTarget,
+        }],
+    }
+}
+
+/// 一件未结之事该挂在谁名下：会话作用域的事件挂在会话上。
+fn open_loop_owner_for_event(event: &WorldEvent) -> crate::OpenLoopOwner {
+    match event.scope() {
+        EventScope::Conversation { conversation_id } => {
+            crate::OpenLoopOwner::Conversation(conversation_id)
+        }
+        EventScope::Person { person_id } => crate::OpenLoopOwner::Person(person_id),
+        EventScope::Goal { .. } | EventScope::Global => crate::OpenLoopOwner::Global,
+    }
+}
+
+/// 这一轮的话在这个会话里最近原样出现过几次。
+///
+/// 重复是**她自己的**工作状态里已经有的信号（有界的历史窗口），不需要再查一次库。
+fn repeated_in_conversation(input: &PlannerInput, event: &WorldEvent) -> u32 {
+    let Some(message) = (match event.kind() {
+        WorldEventKind::MessageReceived(message) => Some(message),
+        _ => None,
+    }) else {
+        return 0;
+    };
+    let Some(conversation) = input.state.conversation.as_ref() else {
+        return 0;
+    };
+    let text = message.content.as_text().trim();
+    if text.is_empty() {
+        return 0;
+    }
+    u32::try_from(
+        conversation
+            .recent_events
+            .iter()
+            .filter(|compact| compact.event_type == crate::EventType::MessageReceived)
+            .filter(|compact| {
+                compact
+                    .text
+                    .as_deref()
+                    .is_some_and(|line| line.trim() == text)
+            })
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 fn observed_without_planning(observation: RuntimeObservation) -> PlannedProcessingOutcome {
     PlannedProcessingOutcome::Planned {
         observation,
@@ -2774,6 +3237,17 @@ fn record_planner_decision(
             None
         };
     record.reason_tags = decision_reason_tags(input, selected_cognitive_tier, fallback_used);
+    // Core 说"她要开口"，而计划里一个字都没有：留下痕迹，不要静默吞掉。
+    if input.expression.is_some()
+        && !plan
+            .intents
+            .iter()
+            .any(|intent| matches!(intent, crate::CognitiveIntent::Speak { .. }))
+    {
+        record
+            .reason_tags
+            .push(crate::ExecutiveReasonTag::ExpressionDropped);
+    }
 
     let _ = executive.record_decision_for_scope(executive_scope_for_event(&input.event), record);
 }
@@ -5302,7 +5776,7 @@ mod tests {
     use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus};
     use crate::planner::{
         AffectState, DecisionDisposition, DecisionPlan, InteractionCues, ModelBackend,
-        ModelBackendError, ModelBackendFuture, PlannerError, PlannerInput, RelationState,
+        ModelBackendError, ModelBackendFuture, Planner, PlannerError, PlannerInput, RelationState,
         StateUpdateProposal,
     };
     use crate::ports::{
@@ -6380,6 +6854,8 @@ mod tests {
 
     #[derive(Default)]
     struct TestOpenLoopStore {
+        /// 配置成"列出来的就是这几条"。空的时候退回一条默认的。
+        loops: Vec<OpenLoop>,
         listed_owners: Mutex<Vec<OpenLoopOwner>>,
         created_owners: Mutex<Vec<OpenLoopOwner>>,
         resolved: Mutex<Vec<OpenLoopId>>,
@@ -6397,6 +6873,14 @@ mod tests {
         fn with_visible(id: OpenLoopId, owner: OpenLoopOwner) -> Self {
             Self {
                 visible: Some((id, owner)),
+                ..Self::default()
+            }
+        }
+
+        /// 列出这几条（而不是那条默认生成的）。
+        fn with_loops(loops: Vec<OpenLoop>) -> Self {
+            Self {
+                loops,
                 ..Self::default()
             }
         }
@@ -6439,6 +6923,9 @@ mod tests {
                     .lock()
                     .expect("open-loop recorder lock")
                     .push(*owner);
+                if !self.loops.is_empty() {
+                    return Ok(self.loops.clone());
+                }
                 let id = self
                     .visible
                     .filter(|(_, visible_owner)| visible_owner == owner)
@@ -6582,6 +7069,88 @@ mod tests {
                     .lock()
                     .expect("relation recorder lock")
                     .push(state);
+                Ok(state)
+            })
+        }
+    }
+
+    /// 真的存得住的情绪 store。
+    ///
+    /// `TestAffectStore` 是**记录器**：`get` 永远回默认值。连续人格的场景需要
+    /// "上一轮写下去的东西这一轮读得回来"，所以另起一个会往返的。
+    #[derive(Default)]
+    struct RoundTripAffectStore {
+        states: Mutex<Vec<(PersonId, AffectState)>>,
+    }
+
+    impl RoundTripAffectStore {
+        fn set(&self, person_id: PersonId, state: AffectState) {
+            let mut states = self.states.lock().expect("affect state lock");
+            states.retain(|(id, _)| *id != person_id);
+            states.push((person_id, state));
+        }
+
+        fn get(&self, person_id: PersonId) -> Option<AffectState> {
+            self.states
+                .lock()
+                .expect("affect state lock")
+                .iter()
+                .find(|(id, _)| *id == person_id)
+                .map(|(_, state)| *state)
+        }
+    }
+
+    impl AffectStore for RoundTripAffectStore {
+        fn get<'a>(&'a self, person_id: PersonId) -> AffectStoreFuture<'a, AffectState> {
+            Box::pin(async move { Ok(self.get(person_id).unwrap_or_default()) })
+        }
+
+        fn set<'a>(
+            &'a self,
+            person_id: PersonId,
+            state: AffectState,
+        ) -> AffectStoreFuture<'a, AffectState> {
+            Box::pin(async move {
+                self.set(person_id, state);
+                Ok(state)
+            })
+        }
+    }
+
+    /// 真的存得住的关系 store，理由同上。
+    #[derive(Default)]
+    struct RoundTripRelationStore {
+        states: Mutex<Vec<RelationState>>,
+    }
+
+    impl RoundTripRelationStore {
+        fn set(&self, state: RelationState) {
+            let mut states = self.states.lock().expect("relation state lock");
+            states.retain(|existing| existing.person_id != state.person_id);
+            states.push(state);
+        }
+
+        fn get(&self, person_id: PersonId) -> Option<RelationState> {
+            self.states
+                .lock()
+                .expect("relation state lock")
+                .iter()
+                .find(|state| state.person_id == person_id)
+                .copied()
+        }
+    }
+
+    impl RelationStore for RoundTripRelationStore {
+        fn get<'a>(
+            &'a self,
+            person_id: PersonId,
+        ) -> RelationStoreFuture<'a, Option<RelationState>> {
+            Box::pin(async move { Ok(self.get(person_id)) })
+        }
+
+        fn set<'a>(&'a self, state: RelationState) -> RelationStoreFuture<'a, RelationState> {
+            Box::pin(async move {
+                self.set(state);
                 Ok(state)
             })
         }
@@ -10552,6 +11121,589 @@ mod tests {
                     if failed.error_category.starts_with("tool_indeterminate")
             ),
             "动作层面的类别名也要分开"
+        );
+    }
+
+    // ======================================================================
+    // 人格连续性场景
+    //
+    // 上面那些测试问的是"某个机制对不对"；这一组问的是另一件事：
+    // **她是不是一直存在。** 每一条都同时断言"她决定了什么"和"她为此花了
+    // 多少代价（模型调用次数）"，因为"该沉默时沉默"和"该说话时说话"一样是行为。
+    // ======================================================================
+
+    /// 记下它看到的每一次 `PlannerInput`，并复读它被要求说的话。
+    struct RecordingModel {
+        calls: Arc<AtomicUsize>,
+        seen: Arc<Mutex<Vec<PlannerInput>>>,
+    }
+
+    impl RecordingModel {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<Mutex<Vec<PlannerInput>>>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    calls: calls.clone(),
+                    seen: seen.clone(),
+                },
+                calls,
+                seen,
+            )
+        }
+    }
+
+    impl ModelBackend for RecordingModel {
+        fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .expect("planner input recorder lock")
+                .push(input.clone());
+            Box::pin(async {
+                Ok(DecisionPlan::silent().with_intent(crate::CognitiveIntent::noop()))
+            })
+        }
+    }
+
+    /// 一条**没点她名**的群消息：她注意到了，但这句话不是冲她说的。
+    ///
+    /// 用 `High` 优先级是刻意的——它让这条消息走到 `Attend`，于是**表达闸门
+    /// 真的会被执行**；如果它只是 `Normal`，注意力那一关就已经把它挡在模型之外，
+    /// 测到的就不是本模块的判定了。
+    fn ambient_group_message(
+        conversation_id: ConversationId,
+        sender: PersonId,
+        text: &str,
+    ) -> WorldEvent {
+        WorldEvent::message_received(
+            EventPriority::High,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender,
+                content: MessageContent::text(text),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        )
+    }
+
+    fn spoken_message(
+        conversation_id: ConversationId,
+        sender: PersonId,
+        kind: ConversationKind,
+        text: &str,
+    ) -> WorldEvent {
+        WorldEvent::message_received(
+            EventPriority::Normal,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender,
+                content: MessageContent::text(text),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: kind,
+                addressed_to_agent: kind == ConversationKind::Group,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        )
+    }
+
+    fn silent_plan(outcome: &PlannedProcessingOutcome) -> bool {
+        matches!(
+            outcome,
+            PlannedProcessingOutcome::Planned { plan, actions, .. }
+                if actions.is_empty() && plan.intents.is_empty()
+        )
+    }
+
+    /// **场景 1：普通消息。**
+    ///
+    /// 群里一句"哈哈哈"，没点她名，她也没有任何非提不可的事。
+    ///
+    /// 期望：`SILENCE`，**而且一次模型调用都不花**。这是用户 §16 那条
+    /// "不要让 LLM 参与所有事件"的落点。
+    #[tokio::test]
+    async fn scenario_1_ambient_chatter_costs_no_model_call() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let services = CoreServices::new(Arc::new(FakeModel));
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                ambient_group_message(conversation_id, person_id, "哈哈哈"),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+
+        assert!(silent_plan(&outcome), "旁听闲聊不该产出动作：{outcome:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "她没想说话时，模型不该被叫醒"
+        );
+        assert!(seen.lock().expect("lock").is_empty());
+        // 判定本身仍然留下了痕迹，否则"她为什么没说话"在运维侧不可见。
+        let decisions = runtime
+            .executive()
+            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
+            .recent_decisions;
+        let last = decisions.last().expect("一次判定必须留下记录");
+        assert_eq!(last.disposition, DecisionDisposition::Silent);
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::NotAddressedToHer),
+            "理由应当是「这话不是冲她来的」：{:?}",
+            last.reason_tags
+        );
+    }
+
+    /// **场景 2：高相关消息。**
+    ///
+    /// 私聊里一句"我今天辞职了。"——注意、情绪、表达冲动都该动起来，
+    /// 并且 Core 必须把**一张写好的发言单**交给模型，而不是让它自己决定要不要回。
+    #[tokio::test]
+    async fn scenario_2_a_direct_message_earns_a_brief_and_a_call() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let (model, calls, seen) = RecordingModel::new();
+        let services = CoreServices::new(Arc::new(FakeModel));
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Direct,
+                    "我今天辞职了。",
+                ),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("a direct message must plan");
+
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let seen = seen.lock().expect("lock");
+        let input = seen.first().expect("模型必须看到一次输入");
+        let brief = input
+            .expression
+            .as_ref()
+            .expect("Core 必须先替她决定开口，并把约束交出去");
+        assert_eq!(brief.motive(), crate::ExpressionMotive::CheckIn);
+        assert!(
+            brief.impulse() > 0.0,
+            "交给模型的发言单必须带着她此刻有多想说"
+        );
+        // 记忆编码判据也一起交出去了：模型不必自己猜这件事值不值得记。
+        assert!(
+            input.encoding.is_none_or(|encoding| encoding.admits()),
+            "`encoding` 只带通过的判据；被否决的经历是 `None`"
+        );
+        drop(seen);
+
+        // 这一轮的模型只说了一句 `Noop`：Core 说"她要开口"，而计划里一个字都没有。
+        // 那处矛盾必须**留下痕迹**——"谁决定要不要说话"不能重新变得看不清。
+        let decisions = runtime
+            .executive()
+            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
+            .recent_decisions;
+        let last = decisions.last().expect("一次判定必须留下记录");
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::ExpressionDropped),
+            "Core 判了开口而计划里没有表达，必须记为可见的矛盾：{:?}",
+            last.reason_tags
+        );
+    }
+
+    /// **场景 3：想说，但不适合说。**
+    ///
+    /// 冲动很高（有一件到期的事在拽她、情绪也在），但社交风险更高
+    /// ——熟悉度低、舒适度为负、张力拉满、又是公开场合，而且这话不是冲她来的。
+    ///
+    /// 期望：`SILENCE`，理由是 `Suppressed`（"想说但忍住了"），
+    /// **不是** `NoImpulse`（"没想说"）。这两者后续行为完全不同。
+    #[tokio::test]
+    async fn scenario_3_wanting_to_speak_does_not_beat_the_room() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let open_loop = OpenLoop::from_draft(
+            OpenLoopId::new(),
+            &OpenLoopDraft::new(
+                OpenLoopOwner::Conversation(conversation_id),
+                OpenLoopKind::FollowUp,
+                "那件一直没说完的事",
+            )
+            .expect("valid draft")
+            .with_due_at(Some(Utc::now() - chrono::Duration::hours(1))),
+            Utc::now() - chrono::Duration::days(1),
+        )
+        .expect("valid open loop");
+
+        let relations = Arc::new(RoundTripRelationStore::default());
+        let affect = Arc::new(RoundTripAffectStore::default());
+        let services = CoreServices::new(Arc::new(FakeModel))
+            .with_open_loops(Arc::new(TestOpenLoopStore::with_loops(vec![open_loop])))
+            .with_relations(relations.clone())
+            .with_affect(affect.clone());
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, _) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        // 先把关系做成"刚吵过、还不熟"，再让那一记落空的预期把情绪压下去。
+        let hostile = RelationState {
+            person_id,
+            familiarity: 0.05,
+            affinity: -0.5,
+            trust: -0.6,
+            comfort: -0.7,
+            tension: 0.95,
+        };
+        // 上一轮留下的关系与情绪：这一轮她读得回来。
+        relations.set(hostile);
+        affect.set(
+            person_id,
+            AffectState {
+                valence: -0.8,
+                arousal: 0.7,
+                social_energy: 0.9,
+                curiosity: 0.6,
+            },
+        );
+
+        // 一条**没点她名**的群消息：她有话想说，但这个房间不是说话的地方。
+        // 用它而不是"点名问她"，是因为点名本身就意味着她该答话——那时忍住
+        // 才是错的（见 `expression::tests::being_addressed_is_never_blocked_by_her_own_cooldown`）。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                ambient_group_message(conversation_id, person_id, "你们怎么看这件事"),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn must not fail");
+
+        assert!(silent_plan(&outcome), "张力拉满时她不该开口：{outcome:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "沉默不该花模型调用");
+        let decisions = runtime
+            .executive()
+            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
+            .recent_decisions;
+        let last = decisions.last().expect("一次判定必须留下记录");
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::ExpressionSuppressed),
+            "必须是「想说但忍住了」：{:?}",
+            last.reason_tags
+        );
+    }
+
+    /// **场景 4：等待，然后在合适的时刻开口。**
+    ///
+    /// 她手上还悬着一件没结算的事，而眼前这句话不是冲她来的 →
+    /// `WAIT`（不花模型调用），并且**这件事会落成一件未结之事**；
+    /// 之后同一件未结之事到点了 → `SPEAK`（这一次真的花掉一轮）。
+    ///
+    /// 这一条测的就是"等她重新考虑"不会随这一轮一起消失。
+    #[tokio::test]
+    async fn scenario_4_waiting_survives_the_turn_and_then_speaks() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        // 她名下挂着一件事。用固定 id 是为了在"到点"那一半里让同一件事
+        // 真的被她自己认出来。
+        let open_loop_id = OpenLoopId::new();
+        let open_loops = Arc::new(TestOpenLoopStore::with_visible(
+            open_loop_id,
+            OpenLoopOwner::Conversation(conversation_id),
+        ));
+        let services = CoreServices::new(Arc::new(FakeModel)).with_open_loops(open_loops.clone());
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        // 她正在等这个会话里的一件（或两件）事有结果。
+        let waiting_for = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Group,
+            "晚上再跟你说",
+        );
+        for needle in ["结果出来了", "我到家了"] {
+            assert!(
+                runtime
+                    .register_conversation_expectation(
+                        &waiting_for,
+                        crate::Expectation::new(
+                            crate::ActionId::new(),
+                            crate::executive::ExpectedEventPattern::MessageContains(
+                                needle.to_owned(),
+                            ),
+                            0.8,
+                            Some(Utc::now() + chrono::Duration::hours(6)),
+                        ),
+                    )
+                    .expect("registering the expectation")
+            );
+        }
+
+        // 眼下这句话不是冲她来的，而她手上没有到点的事：等。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                ambient_group_message(conversation_id, person_id, "随便聊聊"),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn must not fail");
+        assert!(silent_plan(&outcome), "时机不对时不该开口：{outcome:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "等待不该花模型调用");
+        assert!(
+            open_loops
+                .created_owners
+                .lock()
+                .expect("lock")
+                .contains(&OpenLoopOwner::Conversation(conversation_id)),
+            "一次「等一等」必须落成一件未结之事，否则它只是一次措辞更委婉的放弃"
+        );
+
+        // 那件事到点了：她该开口了。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                due_event(conversation_id, open_loop_id),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("a due loop must plan");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "到点就该真的想一想");
+        let _ = seen;
+    }
+
+    /// **场景 5：预测错误。**
+    ///
+    /// 她以为对方今天会回来（一条 1 小时窗口的预期），结果那条预期过期了。
+    ///
+    /// 期望：产生一条预期误差，它至少改变一样内部状态——这里断言三样：
+    /// 账本里的压力、下一次判定看到的误差、以及**这个人的情绪真的被改动了**。
+    #[tokio::test]
+    async fn scenario_5_a_prediction_that_never_happens_changes_her() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let affect = Arc::new(TestAffectStore::default());
+        let services = CoreServices::new(Arc::new(FakeModel)).with_affect(affect.clone());
+        let (handle, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        // 她等的那件事**已经过期**：对方说今晚会回来，而今晚过去了。
+        let promised = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "我晚上再跟你说",
+        );
+        assert!(
+            runtime
+                .register_conversation_expectation(
+                    &promised,
+                    crate::Expectation::new(
+                        crate::ActionId::new(),
+                        crate::executive::ExpectedEventPattern::MessageContains(
+                            "我回来了".to_owned(),
+                        ),
+                        0.8,
+                        Some(Utc::now() - chrono::Duration::minutes(5)),
+                    ),
+                )
+                .expect("registering the expectation")
+        );
+        assert_eq!(runtime.predictions().tracked_scopes(), 0);
+
+        // 任何一个事件路过，都会顺手结算已经过期的预期——她这里没有别的时钟。
+        handle
+            .submit(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::Normal,
+                WorldEventKind::IdleTick,
+            ))
+            .await
+            .expect("submitting an idle tick");
+        let _ = runtime.process_next().await.expect("the tick is observed");
+
+        let pressure = runtime.predictions().pressure_for(
+            &ExecutiveScope::Conversation { conversation_id },
+            Utc::now(),
+        );
+        assert!(
+            pressure > 0.0,
+            "等的人没来必须留下一条预期误差，而不是无声无息"
+        );
+
+        // 对方真的回来了：这一轮她带着那记误差去面对他，情绪也因此被改动。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Direct,
+                    "抱歉，昨天有事",
+                ),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("a direct message must plan");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let writes = affect.updates.lock().expect("affect recorder lock").clone();
+        let pull = writes
+            .iter()
+            .find(|(id, _)| *id == person_id)
+            .map(|(_, state)| *state)
+            .expect("那一记误差必须落到这个人的情绪上");
+        assert!(
+            pull.valence < 0.0,
+            "等的人没来该让价键往下走，实际 {}",
+            pull.valence
+        );
+        assert!(pull.arousal > 0.0, "意外也该抬高唤醒度");
+
+        let seen = seen.lock().expect("lock");
+        let input = seen.last().expect("模型必须看到一次输入");
+        assert!(
+            !input.expectation_errors.is_empty(),
+            "模型必须看得到「她原本以为会怎样」，否则它解释不了她为什么情绪不对"
+        );
+    }
+
+    /// **场景 6：时间衰减。**
+    ///
+    /// 情绪必须随时间淡下去，但**不是瞬间归零**：昨天发生的事今天还在，
+    /// 只是轻了。
+    #[test]
+    fn scenario_6_affect_decays_without_snapping_to_zero() {
+        let peak = AffectState {
+            valence: 0.9,
+            arousal: 0.9,
+            social_energy: 0.2,
+            curiosity: 1.0,
+        };
+        let an_hour = crate::drift_affect_state(peak, std::time::Duration::from_secs(60 * 60));
+        let a_day = crate::drift_affect_state(peak, std::time::Duration::from_secs(24 * 60 * 60));
+        let a_month =
+            crate::drift_affect_state(peak, std::time::Duration::from_secs(30 * 24 * 60 * 60));
+
+        assert!(an_hour.valence < peak.valence && an_hour.valence > 0.0);
+        assert!(an_hour.arousal < peak.arousal && an_hour.arousal > 0.0);
+        assert!(
+            hourly_energy_recovered(peak.social_energy, an_hour.social_energy),
+            "社交电量低时该往回恢复，而不是继续掉"
+        );
+        assert!(a_day.valence < an_hour.valence);
+        assert!(a_day.valence > 0.0, "一天之后还没到中性");
+        assert!(a_month.valence.abs() < 0.05, "一个月后基本回到平衡点");
+        // 平衡点不是零：社交电量与好奇各自有各自的基线。
+        assert!(a_month.social_energy > 0.4);
+        assert!(a_month.curiosity >= 0.45 && a_month.curiosity <= 0.55);
+    }
+
+    fn hourly_energy_recovered(before: f32, after: f32) -> bool {
+        after > before
+    }
+
+    /// **场景 7：跨天的连续性。**
+    ///
+    /// 第一天她说了一件没说完的事（未结之事）。第二天那个人回来说起了它。
+    ///
+    /// 期望：那件旧事被**这一句话**重新激活，进了上下文，并且被她带进了
+    /// 交给模型的发言单里——她不是每一次都从零开始。
+    #[tokio::test]
+    async fn scenario_7_yesterdays_unfinished_thing_comes_back_today() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let open_loop = OpenLoop::new(
+            OpenLoopId::new(),
+            OpenLoopOwner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "辞职那件事后来怎么样了",
+            // 昨天留下的：它已经在她脑子里挂了一整天。
+            Utc::now() - chrono::Duration::hours(20),
+        )
+        .expect("valid open loop");
+
+        let services = CoreServices::new(Arc::new(FakeModel))
+            .with_open_loops(Arc::new(TestOpenLoopStore::with_loops(vec![open_loop])));
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Direct,
+                    "辞职的手续终于办完了",
+                ),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("a direct message must plan");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let seen = seen.lock().expect("lock");
+        let input = seen.first().expect("模型必须看到一次输入");
+        assert!(
+            !input.activated_open_loops.is_empty(),
+            "她说到了那件旧事，它必须被重新激活"
+        );
+        let brief = input.expression.as_ref().expect("她应当决定开口");
+        assert!(
+            brief
+                .must_address()
+                .iter()
+                .any(|line| line.contains("辞职")),
+            "她本来就打算提这件事，发言单里必须带着它：{:?}",
+            brief.must_address()
         );
     }
 }

@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const MAX_OPEN_LOOP_SUMMARY_BYTES: usize = 4 * 1_024;
@@ -627,6 +628,288 @@ impl OpenLoop {
             .ok_or(OpenLoopValidationError::VersionExhausted)?;
         Ok(self)
     }
+}
+
+/// 一次判定里最多带回几条被激活的未结之事。
+///
+/// 它每轮都在场（进 `PlannerInput`、进表达判定），所以条数就是它的价钱。
+pub const MAX_OPEN_LOOP_ACTIVATIONS: usize = 8;
+
+/// 未结之事"重新回到她眼前"的判据。
+///
+/// 这一层此前完全不存在：`OpenLoop` 只是一张带 `due_at` 的待办表，唯一能让它
+/// 重新被注意到的通道是宿主主动投一条 `ProspectiveMemoryDue`。于是"她脑子里那件
+/// 还没闭合的事"与"她此刻正在听的这句话"之间没有任何联系——**这正是跨时间连续性
+/// 断掉的地方**。补上它之后，同一个人隔几小时重新开口，那件旧事会自己浮上来。
+///
+/// 有界、纯计算、不认识宿主；数字都有名字，口径见各自文档。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OpenLoopTuning {
+    /// 已经到点（或早该到点）的未结之事额外抬多少。
+    pub due_boost: f32,
+    /// 这一轮的话正好说到它头上时额外抬多少。
+    ///
+    /// 这是"用户重新出现 → 旧 expectation 被激活"的主通道：他回来说的第一句
+    /// 话不必与那件事字面相同，只要够相关（`lexical_relevance`）就会被拽起来。
+    pub topic_boost: f32,
+    /// 等了多久之后她开始反复想起它。
+    ///
+    /// 低于它的未结之事是"刚记下的"，她还没有开始等——所以它**不**贡献激活度。
+    /// 没有这个下限，任何一条刚落库的未结之事都会立刻给每次判定加噪声。
+    pub age_floor: Duration,
+    /// 等了多久算"等了很久"，超过它的不再继续加码。
+    pub age_full_scale: Duration,
+    /// "等了很久"最多额外抬多少。
+    pub age_gain: f32,
+    /// 她自己给这件事的显著度占多大比重。
+    pub salience_weight: f32,
+}
+
+impl Default for OpenLoopTuning {
+    /// 口径：**"到点了"最要紧，"这话正好说到它"次之，"放了很久"再次之。**
+    ///
+    /// 半小时起步、12 小时封顶：一条搁了几小时的未结之事已经有分量，但不会
+    /// 压过一件真正到期的事。`salience_weight` 0.45 让宿主写下的显著度决定
+    /// 它的底子，三项加成决定它此刻有多容易被想起来。
+    fn default() -> Self {
+        Self {
+            due_boost: 0.55,
+            topic_boost: 0.35,
+            age_floor: Duration::from_secs(30 * 60),
+            age_full_scale: Duration::from_secs(12 * 60 * 60),
+            age_gain: 0.35,
+            salience_weight: 0.45,
+        }
+    }
+}
+
+impl OpenLoopTuning {
+    pub fn validate(self) -> Result<(), OpenLoopTuningError> {
+        for (field, value) in [
+            ("due_boost", self.due_boost),
+            ("topic_boost", self.topic_boost),
+            ("age_gain", self.age_gain),
+            ("salience_weight", self.salience_weight),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(OpenLoopTuningError::OutOfRange { field });
+            }
+        }
+        if self.age_full_scale.is_zero() {
+            return Err(OpenLoopTuningError::ZeroDuration {
+                field: "age_full_scale",
+            });
+        }
+        if self.age_floor >= self.age_full_scale {
+            return Err(OpenLoopTuningError::FloorAboveScale);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum OpenLoopTuningError {
+    #[error("open-loop tuning `{field}` is outside its supported range")]
+    OutOfRange { field: &'static str },
+    #[error("open-loop tuning `{field}` must be greater than zero")]
+    ZeroDuration { field: &'static str },
+    #[error("open-loop tuning `age_floor` must be below `age_full_scale`")]
+    FloorAboveScale,
+}
+
+/// 一件此刻重新回到她眼前的未结之事。
+///
+/// 它**不是**未结之事本身，也不是一个决定：它只回答"这件事现在有多抓她"。
+/// 表达判定拿它当六项冲动因子里的 `unresolved`，并把它抬进 `PlannerInput`，
+/// 让模型知道她本来就想提这件事。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpenLoopActivation {
+    open_loop_id: OpenLoopId,
+    activation: f32,
+    due: bool,
+    until: Option<DateTime<Utc>>,
+    summary: String,
+    age_secs: u64,
+}
+
+impl OpenLoopActivation {
+    /// 唯一的失败来源是摘要本身（空、超长、含 NUL）。
+    ///
+    /// 激活度**夹取而不报错**：它是浮点运算的产物，不是调用方的输入判断，
+    /// 而调用方（[`activate_open_loops`]）已经在自己的表达式里夹过一次。
+    pub fn new(
+        open_loop_id: OpenLoopId,
+        activation: f32,
+        due: bool,
+        until: Option<DateTime<Utc>>,
+        summary: impl Into<String>,
+    ) -> Result<Self, OpenLoopValidationError> {
+        let activation = if activation.is_finite() {
+            activation.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Ok(Self {
+            open_loop_id,
+            activation,
+            due,
+            until,
+            summary: validate_summary(summary.into())?,
+            age_secs: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn open_loop_id(&self) -> OpenLoopId {
+        self.open_loop_id
+    }
+
+    /// 此刻它有多抓她，`0..=1`。
+    #[must_use]
+    pub const fn activation(&self) -> f32 {
+        self.activation
+    }
+
+    /// 它已经到点了。
+    #[must_use]
+    pub const fn due(&self) -> bool {
+        self.due
+    }
+
+    /// 她自己给这件事定的时间点（如果有）。
+    #[must_use]
+    pub const fn until(&self) -> Option<DateTime<Utc>> {
+        self.until
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// 这件事在她脑子里挂了多久。
+    #[must_use]
+    pub const fn age_secs(&self) -> u64 {
+        self.age_secs
+    }
+
+    #[must_use]
+    pub const fn with_age_secs(mut self, age_secs: u64) -> Self {
+        self.age_secs = age_secs;
+        self
+    }
+}
+
+impl<'de> Deserialize<'de> for OpenLoopActivation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            open_loop_id: OpenLoopId,
+            activation: f32,
+            due: bool,
+            until: Option<DateTime<Utc>>,
+            summary: String,
+            #[serde(default)]
+            age_secs: u64,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(
+            wire.open_loop_id,
+            wire.activation,
+            wire.due,
+            wire.until,
+            wire.summary,
+        )
+        .map(|activation| activation.with_age_secs(wire.age_secs))
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// 把**当前这一轮的话**与**她脑子里还没闭合的事**接上。
+///
+/// 判据只有三条，全部有名字、可配置，且都单调：
+///
+/// 1. **到点了**（`due_at <= now`）——最重的一条；
+/// 2. **这话正好说到它**（`lexical_relevance(summary, current_text)`）——
+///    "用户重新出现"这条通道；
+/// 3. **已经等了很久**（超过 `age_floor` 之后按 `age_full_scale` 爬满）；
+///
+/// 三条都没有理由的未结之事**不会被激活**——它还在她脑子里，但此刻没有
+/// 任何东西把它拽出来。这就是"不是所有没做完的事都该随时被想起"。
+///
+/// 已经过期（`expires_at <= now`）或已终结的不再参与：错过的承诺不该复活，
+/// 这是 [`OpenLoop::deferred`] 已经定下的同一条口径。
+#[must_use]
+pub fn activate_open_loops(
+    open_loops: &[OpenLoop],
+    current_text: &str,
+    now: DateTime<Utc>,
+    tuning: OpenLoopTuning,
+) -> Vec<OpenLoopActivation> {
+    let mut activations = open_loops
+        .iter()
+        .filter(|open_loop| open_loop.is_active() && !open_loop.is_expired_at(now))
+        .filter_map(|open_loop| activation_of(open_loop, current_text, now, tuning))
+        .collect::<Vec<_>>();
+    activations.sort_by(|left, right| {
+        right
+            .activation
+            .total_cmp(&left.activation)
+            // 同分时按 id 定序，让结果可复现（和 `ProactiveSystem` 选人同一条规矩）。
+            .then_with(|| left.open_loop_id.cmp(&right.open_loop_id))
+    });
+    activations.truncate(MAX_OPEN_LOOP_ACTIVATIONS);
+    activations
+}
+
+fn activation_of(
+    open_loop: &OpenLoop,
+    current_text: &str,
+    now: DateTime<Utc>,
+    tuning: OpenLoopTuning,
+) -> Option<OpenLoopActivation> {
+    let due = open_loop.due_at.is_some_and(|due_at| due_at <= now);
+    let topical = if current_text.trim().is_empty() {
+        0.0
+    } else {
+        crate::mind::lexical_relevance(open_loop.summary(), current_text).clamp(0.0, 1.0)
+    };
+    let age = now
+        .signed_duration_since(open_loop.created_at())
+        .to_std()
+        .unwrap_or_default();
+    let waited = age.saturating_sub(tuning.age_floor);
+    let wait_span = tuning
+        .age_full_scale
+        .saturating_sub(tuning.age_floor)
+        .as_secs_f32();
+    let aged = if wait_span <= 0.0 {
+        0.0
+    } else {
+        (waited.as_secs_f32() / wait_span).clamp(0.0, 1.0)
+    };
+
+    let signal = if due { tuning.due_boost } else { 0.0 }
+        + topical * tuning.topic_boost
+        + aged * tuning.age_gain;
+    if signal <= 0.0 {
+        return None;
+    }
+    let base = tuning.salience_weight * (f32::from(open_loop.salience()) / 100.0);
+    let activation = (base + signal).clamp(0.0, 1.0);
+    OpenLoopActivation::new(
+        open_loop.id(),
+        activation,
+        due,
+        open_loop.due_at(),
+        open_loop.summary(),
+    )
+    .ok()
+    .map(|activation| activation.with_age_secs(age.as_secs()))
 }
 
 impl<'de> Deserialize<'de> for OpenLoopDraft {

@@ -464,6 +464,27 @@ impl ExecutiveController {
         self.register_expectation_for_scope(ExecutiveScope::Global, expectation)
     }
 
+    /// 这个作用域里还有多少条没结算的预期。
+    ///
+    /// 表达判定要拿它当"她手上还有没有悬着的事"的判据。用 `snapshot_for_scope`
+    /// 数是不行的：那个投影按全局列表截断，不按作用域过滤，于是别的会话里的
+    /// 待办会算到她头上。
+    #[must_use]
+    pub fn pending_expectation_count_for(&self, scope: &ExecutiveScope) -> usize {
+        let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
+        state
+            .expectations
+            .iter()
+            .filter(|expectation| expectation.status == ExpectationStatus::Pending)
+            .filter(|expectation| {
+                state
+                    .expectation_scopes
+                    .get(&expectation.id)
+                    .is_none_or(|owner| owner == scope || owner == &ExecutiveScope::Global)
+            })
+            .count()
+    }
+
     /// Register an expectation with an explicit owner for scoped erasure.
     pub fn register_expectation_for_scope(
         &self,

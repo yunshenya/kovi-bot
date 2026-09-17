@@ -39,6 +39,27 @@ pub enum ExecutiveReasonTag {
     OutgoingDeferred,
     OutgoingRewritten,
     OutgoingMerged,
+    /// Core 判过：这一轮没有产生表达冲动（她压根没想说什么）。
+    NoExpressionImpulse,
+    /// Core 判过：有冲动，但社交风险压过了它（"想说"没赢过"应该说"）。
+    ExpressionSuppressed,
+    /// Core 判过：她刚说过话，同一会话的冷却还没过。
+    ExpressionCooldown,
+    /// Core 判过：这条不是冲她来的，而她也没有非提不可的事。
+    NotAddressedToHer,
+    /// Core 判过：这一轮不该有输出（对方要求她停、或宿主不给回）。
+    ReplyNotAllowed,
+    /// Core 判过：这一轮没有可投递的落点。
+    NoDeliverableTarget,
+    /// Core 判过：她想说，但时机不对，已经落成一件未结之事。
+    ExpressionDeferred,
+    /// Core 已经判过"她要开口"，而这一轮的计划里没有任何表达。
+    ///
+    /// 这不是错误，是**一处有意的可观测矛盾**：Core 说"她要说话"，模型没让它
+    /// 发生。它现在只被记下来、不被强制执行——因为模型看得见比表达闸门更多的
+    /// 东西（记忆、心智快照、工具结果），它改成不回有时是对的。但"她该说话而
+    /// 没说"必须留下痕迹，否则"谁决定要不要说话"这件事会重新变得看不清。
+    ExpressionDropped,
 }
 
 /// 决策记录里"选了哪一类动作"（台账 §5.2）。
