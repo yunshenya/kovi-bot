@@ -694,9 +694,8 @@ mod tests {
     use crate::event::{EventPriority, MessageContent, MessageReceivedEvent, WorldEventKind};
     use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
     use crate::intent::{CognitiveIntent, ToolNotificationPolicy};
-    use crate::planner::{
-        DecisionDisposition, ModelBackend, ModelBackendError, ModelBackendFuture, PlannerInput,
-    };
+    use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
+    use crate::planner::{DecisionDisposition, PlannerInput};
     use crate::ports::CoreServices;
     use crate::runtime::RuntimeConfig;
     use chrono::Utc;

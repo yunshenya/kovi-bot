@@ -21,8 +21,6 @@ use crate::working_memory::PlannerWorkingMemory;
 use crate::working_state::ConversationSnapshot;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -2065,44 +2063,11 @@ impl DecisionPlan {
     }
 }
 
-pub type ModelBackendFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<PlannerOutput, ModelBackendError>> + Send + 'a>>;
-
-/// Platform-neutral model boundary.  An implementation may use a local
-/// model, a remote service, or a deterministic policy engine.  It receives
-/// typed Core data and returns a declarative plan only.
-pub trait ModelBackend: Send + Sync {
-    /// Produces one declarative plan.  Backends that use a different
-    /// vocabulary can implement [`Self::complete`] instead; the default
-    /// methods keep both names available without coupling Core to a vendor.
-    fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-        Box::pin(async { Err(ModelBackendError::Unavailable) })
-    }
-
-    fn complete<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-        self.plan(input)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ModelBackendError {
-    #[error("model backend is unavailable")]
-    Unavailable,
-    #[error("model backend returned an invalid plan: {reason}")]
-    InvalidPlan { reason: String },
-    #[error("model backend failed: {message}")]
-    Failed { message: String, retryable: bool },
-}
-
-impl ModelBackendError {
-    #[must_use]
-    pub fn failed(message: impl Into<String>, retryable: bool) -> Self {
-        Self::Failed {
-            message: message.into(),
-            retryable,
-        }
-    }
-}
+// 模型端口住在 `model/`（它有自己的变化原因：换模型/换宿主，与换规划策略无关）。
+// 这里只**使用**它：规划需要一个语言/语义能力，但不拥有这个能力的契约。
+// 之所以接受 `model` 与 `planner` 的模块级双向引用（端口的签名提到
+// `PlannerInput`/`PlannerOutput`），见 `model/backend.rs` 顶部的取舍说明。
+use crate::model::{ModelBackend, ModelBackendError};
 
 /// Planner orchestration and output validation.  The planner owns no runtime
 /// state, so the same instance can safely be shared by multiple runtimes.
@@ -2471,6 +2436,8 @@ mod tests {
             visible_reply_allowed: true,
         }
     }
+
+    use crate::model::ModelBackendFuture;
 
     struct FakeModel {
         calls: AtomicUsize,

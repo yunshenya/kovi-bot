@@ -2,9 +2,8 @@
 
 use super::{CognitiveCapabilitySnapshot, CognitiveTier};
 use crate::event::{AttachmentKind, WorldEventKind};
-use crate::planner::{
-    ModelBackend, ModelBackendError, ModelBackendFuture, PlannerInput, PlannerOutput,
-};
+use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
+use crate::planner::{PlannerInput, PlannerOutput};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

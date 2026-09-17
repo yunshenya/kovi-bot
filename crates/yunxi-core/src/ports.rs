@@ -7,8 +7,9 @@ use crate::identity::{
     OpenLoopId, PersonId,
 };
 use crate::mind::MindSnapshotProvider;
+use crate::model::ModelBackend;
 use crate::open_loop::{OpenLoop, OpenLoopDraft};
-use crate::planner::{AffectState, ModelBackend, RelationState};
+use crate::planner::{AffectState, RelationState};
 use crate::{Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope};
 use chrono::{DateTime, Utc};
 use std::error::Error as StdError;

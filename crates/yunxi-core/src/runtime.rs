@@ -7453,11 +7453,11 @@ mod tests {
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
+    use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
     use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
     use crate::planner::{
-        AffectState, DecisionDisposition, DecisionPlan, InteractionCues, ModelBackend,
-        ModelBackendError, ModelBackendFuture, Planner, PlannerError, PlannerInput, RelationState,
-        StateUpdateProposal,
+        AffectState, DecisionDisposition, DecisionPlan, InteractionCues, Planner, PlannerError,
+        PlannerInput, RelationState, StateUpdateProposal,
     };
     use crate::ports::{
         AffectStore, AffectStoreFuture, CoreServices, GoalStore, GoalStoreFuture, MemoryStore,

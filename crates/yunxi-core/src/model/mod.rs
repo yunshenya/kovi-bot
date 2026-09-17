@@ -1,5 +1,6 @@
 //! Platform-neutral model capability and Intrinsic runtime boundaries.
 
+mod backend;
 mod capability;
 mod fallback;
 mod health;
@@ -11,6 +12,7 @@ mod turn_gate;
 
 use serde::{Deserialize, Serialize};
 
+pub use backend::{ModelBackend, ModelBackendError, ModelBackendFuture};
 pub use capability::{IntrinsicCapability, IntrinsicCapabilitySet, ModelCapability};
 pub use fallback::{
     CognitiveModelStack, CognitiveStackMetrics, CognitiveStackMetricsSnapshot, ModelFallbackPolicy,
@@ -180,9 +182,7 @@ impl CognitiveCapabilitySnapshot {
 mod tests {
     use super::*;
     use crate::event::{EventPriority, EventScope, WorldEvent, WorldEventKind};
-    use crate::planner::{
-        ModelBackend, ModelBackendError, ModelBackendFuture, PlannerInput, PlannerOutput,
-    };
+    use crate::planner::{PlannerInput, PlannerOutput};
     use chrono::Utc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
