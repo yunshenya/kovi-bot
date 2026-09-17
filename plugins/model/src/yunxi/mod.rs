@@ -1682,6 +1682,23 @@ pub(crate) async fn unlink_external_identity(platform: &str, external_id: &str) 
     Ok(unlinked)
 }
 
+/// 世界模型那几张表是**跨模块共享**的物理表：`save_world` 会整表 `DELETE` 后
+/// 按快照重写，擦除用例会按谓词删行。同一进程里的 DB 用例因此必须串行——否则
+/// "整表重写"会把另一个用例刚插入的行擦掉，表现为随机变红（实测：并行跑
+/// `world_model` 这个过滤词时，8 次里有 5 次 `deleted` 读到 0）。
+///
+/// 这个锁是**进程级**的（模块间共享），不是模块内的 `TEST_SERIAL`：DB 用例分布在
+/// `world_model_store`、`identity_store` 与这里三个测试模块里，各自加一把锁等于
+/// 没加。CI 里每个门禁用例是单独的 `--exact` 调用，所以这个竞态只在本地按过滤词
+/// 跑整批时现形——正因为如此它更容易在"本地全绿"里被漏掉。
+#[cfg(test)]
+pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static DB_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DB_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ExecutiveSaveState, bootstrap_relation_from_chat, finish_executive_erasure_state};
@@ -2158,6 +2175,7 @@ mod erasure_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn erasure_then_persist_does_not_resurrect_the_deleted_person() {
+        let _guard = crate::yunxi::db_test_serial();
         use crate::yunxi::world_model_store::PostgresWorldModelStore;
         use sqlx_postgres::PgPoolOptions;
         use std::sync::Arc;
@@ -2259,6 +2277,7 @@ mod erasure_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn world_store_failure_must_not_take_the_person_erasure_down_with_it() {
+        let _guard = crate::yunxi::db_test_serial();
         use crate::yunxi::world_model_store::PostgresWorldModelStore;
         use sqlx_postgres::PgPoolOptions;
         use std::sync::Arc;
@@ -2352,6 +2371,7 @@ mod erasure_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn person_erasure_purges_world_model_rows_written_under_shadow_scope_ids() {
+        let _guard = super::db_test_serial();
         use crate::yunxi::world_model::ShadowScope;
         use crate::yunxi::world_model_store::PostgresWorldModelStore;
         use sqlx_postgres::PgPoolOptions;
@@ -2415,6 +2435,7 @@ mod erasure_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn group_erasure_purges_world_model_rows_written_under_the_shadow_scope() {
+        let _guard = super::db_test_serial();
         use crate::yunxi::world_model::ShadowScope;
         use crate::yunxi::world_model_store::PostgresWorldModelStore;
         use sqlx_postgres::PgPoolOptions;
@@ -2478,6 +2499,7 @@ mod erasure_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn group_erasure_deletes_relation_notes_for_the_pre_delete_conversation() {
+        let _guard = super::db_test_serial();
         use crate::yunxi::relation_note_store::{PostgresRelationNoteStore, RelationNoteDraft};
         use sqlx_postgres::PgPoolOptions;
         use std::sync::Arc;

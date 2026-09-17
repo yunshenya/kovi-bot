@@ -2903,6 +2903,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_erasure_spares_another_persons_direct_conversation() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("test runtime")
             .block_on(async {
@@ -3379,6 +3382,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_domain_deletion_removes_core_data_transactionally() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -3672,6 +3678,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_domain_deletion_purges_only_attributable_delivery_rows() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -3828,6 +3837,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_group_domain_deletion_removes_canonical_and_delivery_rows() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -3929,6 +3941,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_missing_person_deletion_rejects_another_person_direct_member() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -4061,6 +4076,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_deletion_blocks_then_rejects_missing_direct_route_creation() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -4185,6 +4203,9 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_domain_deletion_serializes_concurrent_owner_writes() {
+        // 这些用例会从世界模型那几张共享物理表里删行，而 `save_world` 是整表重写：
+        // 不串行就会互相擦掉对方的行（评审 K1 残余那一轮实测到的随机变红）。
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {

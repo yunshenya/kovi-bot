@@ -1181,6 +1181,8 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_world_snapshot_and_erasure_share_one_lock_without_blocking_migrations() {
+        // 这些用例共享世界模型那几张物理表：`save_world` 整表重写会擦掉别人的行。
+        let _guard = crate::yunxi::db_test_serial();
         use sqlx_core::query_scalar::query_scalar;
 
         kovi::tokio::runtime::Runtime::new()
@@ -1269,6 +1271,7 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_save_world_is_a_full_rewrite_so_erasure_must_resync_the_runtime() {
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -1331,6 +1334,7 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_hypothesis_status_and_version_survive_a_reload() {
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -1413,6 +1417,7 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_load_world_skips_a_bad_row_and_reports_it() {
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -1501,6 +1506,7 @@ mod tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn postgres_person_erasure_uses_any_person_semantics_for_situations() {
+        let _guard = crate::yunxi::db_test_serial();
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
