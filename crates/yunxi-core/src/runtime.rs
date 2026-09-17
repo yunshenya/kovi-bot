@@ -187,6 +187,12 @@ pub struct RuntimeConfig {
     /// 在此之前这几个表永远取 `default()`——`set_cognitive_parameters` 全仓没有
     /// 一个调用者，于是"调参"这件事在生产里根本不存在。
     pub cognitive: CognitiveParameters,
+    /// **她自己那几拍隔多久。**
+    ///
+    /// 与 `cognitive` 同一条规矩：这几个数字真的决定行为（多久算安静、多久复盘、
+    /// 多久落一次账），所以它们有名字、由构造方给出，而不是 Runtime 里再写一遍
+    /// `TickTuning::default()`。宿主不传就是默认值。
+    pub ticks: crate::TickTuning,
 }
 
 /// How much work one task may do before it has to settle.
@@ -247,6 +253,7 @@ impl Default for RuntimeConfig {
             working_state: WorkingStateConfig::default(),
             task_budget: TaskBudget::default(),
             cognitive: CognitiveParameters::default(),
+            ticks: crate::TickTuning::default(),
         }
     }
 }
@@ -273,6 +280,8 @@ pub enum RuntimeConfigError {
     QueueCapacityTooLarge { value: usize },
     #[error(transparent)]
     WorkingState(#[from] WorkingStateConfigError),
+    #[error(transparent)]
+    Ticks(#[from] crate::TickError),
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +578,28 @@ pub enum PlannedProcessingOutcome {
         event: WorldEvent,
         error: WorkingStateError,
     },
+}
+
+/// 等待的结果：一件事件、一拍认知节拍、或者队列关闭。
+///
+/// 三者**不可互换**：事件要走完整的知觉→规划→裁决；节拍只是她维护自己，不产生
+/// 动作、也不该被当成一个回合记账；队列关闭才是收工。
+#[derive(Debug)]
+// 事件在热路径上按值传，不为一个变体的大小差多走一次分配——与
+// `RuntimeCommand` 同一条取舍。
+#[allow(clippy::large_enum_variant)]
+pub enum Waited {
+    Event(WorldEvent),
+    Ticked(Vec<crate::TickReport>),
+    Closed,
+}
+
+/// 内部等待结果（含"到点了"这一支）。
+#[allow(clippy::large_enum_variant)]
+enum EventWait {
+    Event(WorldEvent),
+    Deadline,
+    Closed,
 }
 
 /// 迁移日志留几次。16 条足够回答"刚才那几条事件改了什么"，又不至于变成第二本账。
@@ -890,6 +921,7 @@ impl CognitiveRuntime {
             });
         }
         config.task_budget.validate()?;
+        config.ticks.validate().map_err(RuntimeConfigError::Ticks)?;
         let cognitive = crate::CognitiveState::new(
             crate::AffectState::default(),
             WorkingState::new(config.working_state)?,
@@ -926,7 +958,7 @@ impl CognitiveRuntime {
                 calibration_restored: false,
                 world_confidence: None,
                 thought_tuning: crate::ThoughtTuning::default(),
-                ticks: crate::TickScheduler::new(crate::TickTuning::default(), Utc::now()),
+                ticks: crate::TickScheduler::new(config.ticks, Utc::now()),
                 tick_log: std::collections::VecDeque::new(),
                 offline_thoughts: crate::ThoughtSet::new(),
                 tick_owners: std::collections::VecDeque::new(),
@@ -2881,9 +2913,50 @@ impl CognitiveRuntime {
 
     async fn next_event(&mut self) -> Option<WorldEvent> {
         loop {
+            match self.wait_for_event(None).await {
+                EventWait::Event(event) => return Some(event),
+                // 没有截止时刻就不可能到点，这里只是把类型收干净。
+                EventWait::Deadline => continue,
+                EventWait::Closed => return None,
+            }
+        }
+    }
+
+    /// **等到下一件要做的事**：一件事件、一拍到点的认知节拍、或者队列关闭。
+    ///
+    /// 这是常驻驱动的等待原语，也是"她没有收到任何消息时仍然在维护自己"的落点：
+    /// Runtime 只管调度（到点了没有），跑什么由 [`Self::run_due_ticks`] 交给各领域。
+    /// 宿主不需要自己起定时器——它只要跑驱动循环。
+    pub async fn wait_for_work(&mut self) -> Waited {
+        loop {
+            let now = Utc::now();
+            if let Some((_, due_at)) = self.next_tick_at(now)
+                && due_at <= now
+            {
+                return Waited::Ticked(self.run_due_ticks(now).await);
+            }
+            let deadline = self.next_tick_at(now).map(|(_, due_at)| due_at);
+            match self.wait_for_event(deadline).await {
+                EventWait::Event(event) => return Waited::Event(event),
+                // 到点了：下一圈会把它跑掉。
+                EventWait::Deadline => continue,
+                EventWait::Closed => return Waited::Closed,
+            }
+        }
+    }
+
+    /// **等到一件事件，或者等到 `deadline`。**
+    ///
+    /// 这是"她自己按节拍维护"能插进那条常驻循环的接缝：没有它，驱动只能永远
+    /// 阻塞在 `recv()` 上，于是"没人跟她说话"就等于"她停止存在"。
+    ///
+    /// 取消是安全的：`recv()` 在超时被丢掉时不会吃掉消息（tokio mpsc 的契约），
+    /// 而已经取出来的命令在 `probed_commands` 里，不会被这一次超时丢掉。
+    async fn wait_for_event(&mut self, deadline: Option<DateTime<Utc>>) -> EventWait {
+        loop {
             if let Some(event) = self.pending_tool_follow_ups.pop_front() {
                 if !self.data_erasure.blocks(&event) {
-                    return Some(event);
+                    return EventWait::Event(event);
                 }
                 self.release_tool_budget_root_if_terminal(event.trace().root_event_id());
                 continue;
@@ -2892,12 +2965,31 @@ impl CognitiveRuntime {
             // on the channel so a probe never reorders or loses work.
             let command = match self.probed_commands.pop_front() {
                 Some(command) => command,
-                None => self.receiver.recv().await?,
+                None => match deadline {
+                    Some(deadline) => {
+                        let now = Utc::now();
+                        if deadline <= now {
+                            return EventWait::Deadline;
+                        }
+                        let wait = (deadline - now)
+                            .to_std()
+                            .unwrap_or(std::time::Duration::ZERO);
+                        match timeout(wait, self.receiver.recv()).await {
+                            Ok(Some(command)) => command,
+                            Ok(None) => return EventWait::Closed,
+                            Err(_) => return EventWait::Deadline,
+                        }
+                    }
+                    None => match self.receiver.recv().await {
+                        Some(command) => command,
+                        None => return EventWait::Closed,
+                    },
+                },
             };
             match command {
                 RuntimeCommand::Event(event) => {
                     if !self.data_erasure.blocks(&event) {
-                        return Some(event);
+                        return EventWait::Event(event);
                     }
                     self.release_tool_budget_root_if_terminal(event.trace().root_event_id());
                 }

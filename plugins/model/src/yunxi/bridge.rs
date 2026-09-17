@@ -3598,6 +3598,22 @@ impl CognitiveTurnObserver for KoviCoreObserver<'_> {
     fn on_turn_end(&mut self) -> TurnHook<'_> {
         Box::pin(persist_executive_after_turn())
     }
+
+    /// **她安静的时候按自己的节拍维护了自己。**
+    ///
+    /// 宿主在这里只做两件事：留一行可查的账，以及把可能被动过的 Executive
+    /// 状态落盘（预期结算会改它）。**不投递、不调模型、不算一个回合**——那些
+    /// 都是回合才有的东西。
+    fn on_tick<'a>(&'a mut self, reports: &'a [yunxi_core::TickReport]) -> TurnHook<'a> {
+        Box::pin(async move {
+            for report in reports {
+                kovi::log::debug!("Yunxi cognitive tick: {}", report.describe());
+            }
+            if reports.iter().any(|report| !report.is_noop()) {
+                persist_executive_after_turn().await;
+            }
+        })
+    }
 }
 
 impl KoviCoreObserver<'_> {

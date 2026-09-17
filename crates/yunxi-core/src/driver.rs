@@ -230,6 +230,15 @@ pub trait CognitiveTurnObserver: Send + Sync {
     fn on_turn_end(&mut self) -> TurnHook<'_> {
         Box::pin(async {})
     }
+
+    /// **她没有收到任何事件，按自己的节拍维护了一下自己。**
+    ///
+    /// 这不是一个回合：没有知觉、没有规划、没有动作，也没有"她说没说话"这件事。
+    /// 宿主在这里能做的只有记录与持久化（Executive 快照、日志）。默认什么都不做——
+    /// 一个只关心回合的宿主可以完全忽略它。
+    fn on_tick<'a>(&'a mut self, _reports: &'a [crate::TickReport]) -> TurnHook<'a> {
+        Box::pin(async {})
+    }
 }
 
 /// A host hook in progress.
@@ -289,12 +298,23 @@ pub async fn drain(
     let mut driven = 0;
     while runtime.has_pending_event() {
         observer.before_turn().await;
-        let Some((event, result, dismissed)) = step(runtime, arbiter, port, observer).await else {
+        let Some(step) = step(runtime, arbiter, port, observer).await else {
             return driven;
         };
-        record(result, dismissed, &event, observer).await;
-        observer.on_turn_end().await;
-        driven += 1;
+        match step {
+            Step::Turn {
+                event,
+                result,
+                dismissed,
+            } => {
+                record(result, dismissed, &event, observer).await;
+                observer.on_turn_end().await;
+                driven += 1;
+            }
+            // 队列不空时不会走到这里（`wait_for_work` 先看事件）。真走到了，
+            // 也照样按"她维护了自己"处理：节拍永远不是一个回合。
+            Step::Ticked(reports) => observer.on_tick(&reports).await,
+        }
     }
     driven
 }
@@ -315,12 +335,23 @@ async fn drive(
     let mut driven = 0;
     while driven < limit {
         observer.before_turn().await;
-        let Some((event, result, dismissed)) = step(runtime, arbiter, port, observer).await else {
+        let Some(step) = step(runtime, arbiter, port, observer).await else {
             return driven;
         };
-        record(result, dismissed, &event, observer).await;
-        observer.on_turn_end().await;
-        driven += 1;
+        match step {
+            Step::Turn {
+                event,
+                result,
+                dismissed,
+            } => {
+                record(result, dismissed, &event, observer).await;
+                observer.on_turn_end().await;
+                driven += 1;
+            }
+            // **节拍不算一个回合。** 它没有事件、没有动作、也没有账要记在
+            // 回合那一栏里——把两者混在一起会让"她说了几句话"这类读数失真。
+            Step::Ticked(reports) => observer.on_tick(&reports).await,
+        }
     }
     driven
 }
@@ -350,22 +381,26 @@ async fn step(
     arbiter: &ActionArbiter,
     port: &dyn ActionPort,
     observer: &mut dyn CognitiveTurnObserver,
-) -> Option<(
-    WorldEvent,
-    Result<PlannedProcessingOutcome, PlannerError>,
-    bool,
-)> {
+) -> Option<Step> {
+    // **先等，再判。** `wait_for_work` 会把"到点的认知节拍"跑掉并原样交回来，
+    // 于是"没人跟她说话"不再是"她停止存在"——衰减、预期结算、校准落库、未结
+    // 之事复盘都在这些拍里发生。
+    let event = match runtime.wait_for_work().await {
+        crate::runtime::Waited::Event(event) => event,
+        crate::runtime::Waited::Ticked(reports) => return Some(Step::Ticked(reports)),
+        crate::runtime::Waited::Closed => return None,
+    };
     // An atomic flag keeps the guard a shared, cross-thread `Fn` while still
     // recording its answer. Core may consult the guard before planning, after
     // planning, and before each dispatched intent, so what matters is whether
     // it ever said no. The first consultation happens before the first await,
     // so a refusal can never be published late.
     let dismissed = AtomicBool::new(false);
-    let next_step = {
+    let result = {
         let observer = &*observer;
         let dismissed = &dismissed;
-        let guard = move |event: &WorldEvent| {
-            if observer.should_process(event) {
+        let guard = || {
+            if observer.should_process(&event) {
                 true
             } else {
                 dismissed.store(true, Ordering::Relaxed);
@@ -373,11 +408,27 @@ async fn step(
             }
         };
         runtime
-            .process_next_with_planner_and_actions_with_event_and_guard(arbiter, port, &guard)
+            .process_event_with_planner_and_actions_guarded(event.clone(), arbiter, port, &guard)
             .await
     };
-    let (event, result) = next_step?;
-    Some((event, result, dismissed.load(Ordering::Relaxed)))
+    Some(Step::Turn {
+        event,
+        result,
+        dismissed: dismissed.load(Ordering::Relaxed),
+    })
+}
+
+/// 驱动循环走到的一步。
+#[allow(clippy::large_enum_variant)]
+enum Step {
+    /// 一个完整的回合：事件 → 知觉 → 规划 → 裁决 → 投递。
+    Turn {
+        event: WorldEvent,
+        result: Result<PlannedProcessingOutcome, PlannerError>,
+        dismissed: bool,
+    },
+    /// 一拍认知节拍（没有事件）。
+    Ticked(Vec<crate::TickReport>),
 }
 
 /// Drives a runtime that has no planner installed, until the queue closes.
@@ -427,8 +478,16 @@ async fn observe(
             return driven;
         }
         observer.before_turn().await;
-        let Some((event, outcome)) = runtime.process_next_with_event().await else {
-            return driven;
+        let (event, outcome) = match runtime.wait_for_work().await {
+            crate::runtime::Waited::Event(event) => {
+                let outcome = runtime.process_event(event.clone());
+                (event, outcome)
+            }
+            crate::runtime::Waited::Ticked(reports) => {
+                observer.on_tick(&reports).await;
+                continue;
+            }
+            crate::runtime::Waited::Closed => return driven,
         };
         // A compatibility runtime has no planner, so it never produces a
         // continuation and there is no superseded work to skip: the host's
@@ -814,6 +873,8 @@ mod tests {
         delivered: Vec<Vec<String>>,
         planner_errors: usize,
         turn_ends: usize,
+        /// 她自己在等消息的时候跑了几拍（不是回合）。
+        ticks: Vec<crate::TickKind>,
         /// `should_process` is a shared query, so recording uses interior
         /// mutability exactly as a real host would.
         authorized: Mutex<Vec<bool>>,
@@ -854,6 +915,12 @@ mod tests {
 
         fn on_turn_end(&mut self) -> TurnHook<'_> {
             self.turn_ends += 1;
+            Box::pin(async {})
+        }
+
+        fn on_tick<'a>(&'a mut self, reports: &'a [crate::TickReport]) -> TurnHook<'a> {
+            self.ticks
+                .extend(reports.iter().map(crate::TickReport::kind));
             Box::pin(async {})
         }
     }
@@ -1015,6 +1082,51 @@ mod tests {
         ));
         assert_eq!(resumed, 2);
         assert_eq!(fixture.observer.turn_ends, 3);
+    }
+
+    /// **常驻驱动会为了她自己的节拍醒过来——即使没有任何消息。**
+    ///
+    /// 这是"Runtime 是调度器、宿主不需要自己起定时器"的落点：等待事件与等待下一
+    /// 拍是同一个 `select`，到点了就先跑一拍，再回去等消息。在此之前 `next_tick_at`
+    /// 与 `run_due_ticks` 两个方法在全仓**没有一个调用者**——衰减、预期结算、校准
+    /// 落库、未结之事复盘全都只在测试里跑过。
+    #[test]
+    fn a_resident_driver_wakes_up_for_cognitive_ticks() {
+        let conversation_id = ConversationId::new();
+        let (handle, mut runtime) = CognitiveRuntime::new(RuntimeConfig {
+            // 快节拍压到毫秒级，用例才不用等三十秒。
+            ticks: crate::TickTuning {
+                fast_interval: chrono::Duration::milliseconds(1),
+                ..crate::TickTuning::default()
+            },
+            ..RuntimeConfig::default()
+        })
+        .expect("runtime builds");
+        runtime.install_services(CoreServices::with_model(ThreeStepModel));
+        // 事件已经排队，但先让时间走过一整拍：驱动第一圈该先跑节拍。
+        block_on(handle.submit(message_event(conversation_id))).expect("submit");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        // 只跑一个回合：节拍不计数，所以它必须在处理完事件之后才停。
+        let driven = block_on(run_bounded(
+            &mut runtime,
+            &arbiter,
+            &ImmediatePort,
+            &mut observer,
+            Some(1),
+        ));
+        assert_eq!(driven, 1, "回合照常算一个");
+        assert_eq!(observer.turn_ends, 1, "节拍不该被当成回合记账");
+        assert!(
+            observer.ticks.contains(&crate::TickKind::Fast),
+            "等消息的时候该跑过快节拍：{:?}",
+            observer.ticks
+        );
     }
 
     /// Records what each round could see of the task's own history, then
