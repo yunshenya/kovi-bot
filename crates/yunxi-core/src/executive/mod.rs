@@ -73,10 +73,7 @@ executive_id!(PlanStepId);
 executive_id!(ExpectationId);
 executive_id!(DecisionRecordId);
 
-mod attention_budget;
-mod confidence;
 mod conflict;
-mod consistency;
 mod decision_record;
 mod expectation;
 mod outgoing;
@@ -90,29 +87,19 @@ use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-pub use attention_budget::{
-    AttentionBudget, AttentionBudgetSnapshot, AttentionCost, BudgetError, BudgetGrant,
-    CognitiveBudget,
-};
-pub use confidence::{
-    ConfidenceCalibration, ConfidenceLevel, ConfidenceUpdate, EvidencePolarity, EvidenceSource,
-    EvidenceWeight, HypothesisState, confidence_level, hypothesis_state, update_confidence,
-};
 pub use conflict::{
     ConflictKind, ConflictMonitor, ConflictMonitorConfig, ConflictRef, ConflictStatus,
     ConflictValidationError, ExecutiveConflict, MAX_CONFLICT_PARTICIPANTS,
 };
-pub use consistency::{ConsistencyKind, ConsistencySeverity, SelfConsistencyConflict};
 pub use decision_record::{
     DecisionActionKind, DecisionRecord, DecisionRecordRetention, DecisionRecordSnapshot,
     DecisionRecordStore, ExecutiveReasonTag, MAX_REASON_TAGS,
 };
 pub use expectation::{
     Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationSubject, ExpectationTracker, ExpectationTrackerConfig, ExpectedEventPattern,
-    ResolvedExpectation,
+    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation,
 };
-pub use outgoing::{OutgoingSource, PendingOutgoing};
+pub use outgoing::OutgoingSource;
 pub use persistence::{
     DecisionRecordPersistence, ExecutivePersistenceError, ExecutiveScope, ExecutiveStore,
     ExecutiveStoreFuture, ExpectationStore, PlanStore,
@@ -122,7 +109,7 @@ pub use plan::{
     PlanState, PlanStatus, PlanStep, PlanStepKind, PlanStepStatus, PlanValidationError,
     RetryPolicy,
 };
-pub use policy::{ExecutivePolicy, ExecutivePolicyError, ExecutiveTierDecision, HardPriority};
+pub use policy::{ExecutivePolicy, ExecutivePolicyError};
 pub use priority::GoalPrioritySnapshot;
 pub use snapshot::{
     ConflictSnapshot, ExecutiveSnapshot, ExpectationSnapshot as SnapshotExpectation,
@@ -147,7 +134,6 @@ struct ExecutiveState {
     conflict_scopes: HashMap<ConflictId, ExecutiveScope>,
     goals: Vec<GoalPrioritySnapshot>,
     goal_scopes: HashMap<crate::GoalId, ExecutiveScope>,
-    attention_budget: AttentionBudget,
     active_plans: HashMap<ExecutiveScope, PlanState>,
     expectations: VecDeque<Expectation>,
     expectation_scopes: HashMap<ExpectationId, ExecutiveScope>,
@@ -170,12 +156,6 @@ pub type ExecutiveRuntime = ExecutiveController;
 impl ExecutiveController {
     pub fn new(policy: ExecutivePolicy) -> Result<Self, ExecutivePolicyError> {
         policy.validate()?;
-        let attention_budget = AttentionBudget::new(
-            policy.attention_budget_capacity,
-            policy.critical_attention_reserve,
-            1.0,
-        )
-        .map_err(|_| ExecutivePolicyError::InvalidBudget)?;
         let conflicts = ConflictMonitor::new(ConflictMonitorConfig {
             threshold: policy.conflict_threshold,
             max_active: policy.max_active_conflicts,
@@ -198,7 +178,6 @@ impl ExecutiveController {
                 conflict_scopes: HashMap::new(),
                 goals: Vec::new(),
                 goal_scopes: HashMap::new(),
-                attention_budget,
                 active_plans: HashMap::new(),
                 expectations: VecDeque::new(),
                 expectation_scopes: HashMap::new(),
@@ -250,7 +229,6 @@ impl ExecutiveController {
         ExecutiveSnapshot {
             active_conflicts: conflicts,
             prioritized_goals: goals,
-            attention_budget: state.attention_budget.snapshot(),
             active_plan,
             pending_expectations: expectations,
             recent_decisions: decisions,
@@ -741,38 +719,12 @@ impl ExecutiveController {
         Ok(recorded)
     }
 
-    pub fn try_consume_attention(
-        &self,
-        cost: f32,
-        critical: bool,
-    ) -> Result<BudgetGrant, BudgetError> {
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let grant = state.attention_budget.try_consume(cost, critical)?;
-        if grant.is_granted() {
-            bump(&mut state.version);
-        }
-        Ok(grant)
-    }
-
-    pub fn replenish_attention(&self, elapsed: std::time::Duration) {
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        state.attention_budget.replenish(elapsed);
-        bump(&mut state.version);
-    }
-
     /// Restore a bounded persisted snapshot without holding the state lock
     /// across any asynchronous boundary.  The persisted representation is
     /// validated before the live state is replaced, so a corrupt row leaves
     /// the current controller untouched and the host can safely discard it.
     pub fn restore_snapshot(&self, snapshot: ExecutiveSnapshot) -> Result<(), &'static str> {
         snapshot.validate()?;
-        let attention_budget = AttentionBudget::from_snapshot(snapshot.attention_budget)
-            .map_err(|_| "Executive snapshot contains an invalid attention budget")?;
-        if attention_budget.total > self.policy.attention_budget_capacity
-            || attention_budget.reserved_for_critical > self.policy.critical_attention_reserve
-        {
-            return Err("Executive snapshot exceeds the current policy budget");
-        }
         let now = Utc::now();
         let mut conflicts = ConflictMonitor::new(ConflictMonitorConfig {
             threshold: self.policy.conflict_threshold,
@@ -836,7 +788,6 @@ impl ExecutiveController {
         for goal_id in goal_ids {
             state.goal_scopes.insert(goal_id, ExecutiveScope::Global);
         }
-        state.attention_budget = attention_budget;
         state.active_plans.clear();
         if let Some(plan) = snapshot.active_plan {
             state.active_plans.insert(ExecutiveScope::Global, plan);
@@ -879,12 +830,6 @@ impl ExecutiveController {
         state.conflict_scopes.clear();
         state.goals.clear();
         state.goal_scopes.clear();
-        state.attention_budget = AttentionBudget::new(
-            self.policy.attention_budget_capacity,
-            self.policy.critical_attention_reserve,
-            1.0,
-        )
-        .expect("validated Executive budget policy must remain valid");
         state.active_plans.clear();
         state.expectations.clear();
         state.expectation_scopes.clear();
@@ -1090,7 +1035,6 @@ mod tests {
         GoalPrioritySnapshot {
             goal_id,
             score: 0.8,
-            hard_priority: None,
             state: GoalState::Active,
         }
     }

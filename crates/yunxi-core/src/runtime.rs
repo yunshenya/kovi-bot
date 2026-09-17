@@ -1792,6 +1792,7 @@ impl CognitiveRuntime {
     ///   honoured. Only the plan can know these, and nothing else in Core could
     ///   report them, because an event that never happens produces nothing to
     ///   observe.
+    ///
     /// 返回登记成功的每一条预期 id——一轮被顶掉时要靠它们把这一轮许下的愿收回
     /// （见 [`Self::withdraw_plan_expectations`]）。
     fn register_plan_expectations(

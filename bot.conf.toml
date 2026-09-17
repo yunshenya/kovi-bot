@@ -172,13 +172,6 @@ shadow_mode = true
 threshold = 0.60
 max_active = 16
 
-[executive.confidence]
-max_normal_delta = 0.20
-
-[executive.attention_budget]
-capacity = 20.0
-critical_reserve = 6.0
-
 [executive.plan]
 max_revisions = 3
 

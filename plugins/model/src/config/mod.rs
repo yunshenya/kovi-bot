@@ -58,8 +58,7 @@ pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use executive::{
-    ExecutiveAttentionBudgetConfig, ExecutiveConfidenceConfig, ExecutiveConfig,
-    ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig, ExecutivePlanConfig,
+    ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig, ExecutivePlanConfig,
 };
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;

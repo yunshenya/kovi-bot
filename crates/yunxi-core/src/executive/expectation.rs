@@ -4,7 +4,6 @@ use super::ExpectationId;
 use crate::{ActionId, EventType, WorldEvent, WorldEventKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
 pub const MAX_EXPECTATIONS: usize = 64;
 pub const MAX_EXPECTATION_TEXT_BYTES: usize = 2 * 1_024;
@@ -303,99 +302,6 @@ impl Expectation {
         }
         self.status = ExpectationStatus::Violated;
         true
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExpectationTrackerConfig {
-    pub max_pending: usize,
-}
-
-impl Default for ExpectationTrackerConfig {
-    fn default() -> Self {
-        Self { max_pending: 8 }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct ExpectationTracker {
-    config: ExpectationTrackerConfig,
-    pending: VecDeque<Expectation>,
-}
-
-impl ExpectationTracker {
-    pub fn new(config: ExpectationTrackerConfig) -> Result<Self, &'static str> {
-        if config.max_pending == 0 || config.max_pending > MAX_EXPECTATIONS {
-            return Err("expectation capacity is out of bounds");
-        }
-        Ok(Self {
-            config,
-            pending: VecDeque::new(),
-        })
-    }
-
-    pub fn register(&mut self, expectation: Expectation) -> Result<bool, &'static str> {
-        expectation.validate()?;
-        if self.pending.iter().any(|item| {
-            item.source_action_id == expectation.source_action_id
-                && item.status == ExpectationStatus::Pending
-        }) {
-            return Ok(false);
-        }
-        if self.pending.len() >= self.config.max_pending {
-            return Ok(false);
-        }
-        self.pending.push_back(expectation);
-        Ok(true)
-    }
-
-    pub fn observe(&mut self, event: &WorldEvent, now: DateTime<Utc>) -> Vec<ExpectationId> {
-        let mut satisfied = Vec::new();
-        for expectation in &mut self.pending {
-            if expectation.observe(event, now) == ExpectationStatus::Satisfied {
-                satisfied.push(expectation.id);
-            }
-        }
-        self.prune_terminal();
-        satisfied
-    }
-
-    pub fn expire(&mut self, now: DateTime<Utc>) -> usize {
-        let mut expired = 0;
-        for expectation in &mut self.pending {
-            expired += usize::from(expectation.expire_if_due(now));
-        }
-        self.prune_terminal();
-        expired
-    }
-
-    pub fn cancel(&mut self, id: ExpectationId) -> bool {
-        let Some(expectation) = self.pending.iter_mut().find(|item| item.id == id) else {
-            return false;
-        };
-        let changed = expectation.cancel();
-        self.prune_terminal();
-        changed
-    }
-
-    fn prune_terminal(&mut self) {
-        self.pending
-            .retain(|expectation| expectation.status == ExpectationStatus::Pending);
-    }
-
-    #[must_use]
-    pub fn pending(&self) -> Vec<Expectation> {
-        self.pending.iter().cloned().collect()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
     }
 }
 

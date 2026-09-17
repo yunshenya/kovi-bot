@@ -1,6 +1,5 @@
 //! Deterministic goal-priority snapshot used by the Executive snapshot.
 
-use super::policy::HardPriority;
 use crate::{GoalId, GoalState};
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub struct GoalPrioritySnapshot {
     pub goal_id: GoalId,
     pub score: f32,
-    pub hard_priority: Option<HardPriority>,
     pub state: GoalState,
 }
 

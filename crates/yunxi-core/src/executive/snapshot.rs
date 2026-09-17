@@ -1,6 +1,5 @@
 //! Bounded, serializable Executive state exposed to planners.
 
-use super::attention_budget::{AttentionBudget, AttentionBudgetSnapshot};
 use super::conflict::ExecutiveConflict;
 use super::decision_record::DecisionRecord;
 use super::expectation::Expectation;
@@ -16,31 +15,15 @@ pub type PlanSnapshot = PlanState;
 pub type ExpectationSnapshot = Expectation;
 pub type DecisionRecordSnapshot = DecisionRecord;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExecutiveSnapshot {
     pub active_conflicts: Vec<ConflictSnapshot>,
     pub prioritized_goals: Vec<GoalPrioritySnapshot>,
-    pub attention_budget: AttentionBudgetSnapshot,
     pub active_plan: Option<PlanSnapshot>,
     pub pending_expectations: Vec<ExpectationSnapshot>,
     pub recent_decisions: Vec<DecisionRecordSnapshot>,
     pub cognitive_capability: CognitiveCapabilitySnapshot,
     pub version: u64,
-}
-
-impl Default for ExecutiveSnapshot {
-    fn default() -> Self {
-        Self {
-            active_conflicts: Vec::new(),
-            prioritized_goals: Vec::new(),
-            attention_budget: AttentionBudget::default().snapshot(),
-            active_plan: None,
-            pending_expectations: Vec::new(),
-            recent_decisions: Vec::new(),
-            cognitive_capability: CognitiveCapabilitySnapshot::default(),
-            version: 0,
-        }
-    }
 }
 
 impl ExecutiveSnapshot {
@@ -54,8 +37,6 @@ impl ExecutiveSnapshot {
         {
             return Err("non-empty Executive snapshot must have a version");
         }
-        AttentionBudget::from_snapshot(self.attention_budget)
-            .map_err(|_| "Executive snapshot contains an invalid attention budget")?;
         for (name, length) in [
             ("conflicts", self.active_conflicts.len()),
             ("goals", self.prioritized_goals.len()),
