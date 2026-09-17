@@ -475,6 +475,17 @@ pub(crate) const CALL_TOOL_NAME: &str = "call.start";
 /// 单独下发它时要查清单、要据此算档位），而注册表里那一份是字面量。各写一份迟早会漂开。
 pub(crate) const RELATION_TOOL_NAME: &str = "relation.lookup";
 
+/// `relation.lookup` 的描述文案。
+///
+/// 单独抽成常量是为了能钉住它：**这条描述是"数字要去哪查"的唯一出处之一**，另一处是
+/// `core_model::CORE_ADDRESSED_RELATION_INSTRUCTION`，两者必须同批改。
+///
+/// 2026-09-17 之前它只写了"拿不准该不该回这个人、该用什么语气对他时"这一格——那是
+/// *她要判断*的场景。用户直接问"好感度是多少"时不落在这格里，于是同一句问法她有时查、
+/// 有时不查（线上 08:36 那轮工具已下发、她却 `tool_calls=0`，凭感觉答"看不到一个准数"）。
+/// 现在补上"有人问就先调再答"，与表情包那句"想发哪张就先调 sticker_list"同一个写法。
+pub(crate) const RELATION_TOOL_DESCRIPTION: &str = "查你和某个人现在的关系怎么样，返回好感、信任、熟悉、自在、张力五个维度的数值和一句人话解读。**拿不准该不该回这个人、该用什么语气对他时，先查一下再自己决定**——关系是给你判断用的依据，不是替你做决定的开关；查出关系冷也不等于要装作没看见。**有人直接问你和他的关系怎么样、好感度是多少、熟不熟时，也先调这个工具再回答**：这几个数值只在这里，不查就只能凭感觉，不要声称自己看不到或者查不出来。默认查当前正在跟你说话的人，省略 person 即可；只有要查**别人**（群里另一个人）时才填写 person。person 填的是 QQ 号（记忆行里的 `QQ=<号码>`），只能用号认人：名字随时能改，同名不代表同一个人。返回里没有号也不会给你号：要指人请用你平时称呼他的那个名字，不要主动把号码说进正文。还没有关系记录时结果是 relation=none，那表示你们还没建立关系，按刚认识对待即可，不要当成关系很差。";
+
 /// 主动外呼这个工具的声明。
 ///
 /// 抽成函数同样是为了让测试复用同一份 schema 与 description。
@@ -794,8 +805,7 @@ pub(crate) async fn initialize() -> Result<()> {
     });
     definitions.push(ToolDefinition {
         name: RELATION_TOOL_NAME.to_string(),
-        description: "查你和某个人现在的关系怎么样，返回好感、信任、熟悉、自在、张力五个维度的数值和一句人话解读。**拿不准该不该回这个人、该用什么语气对他时，先查一下再自己决定**——关系是给你判断用的依据，不是替你做决定的开关；查出关系冷也不等于要装作没看见。默认查当前正在跟你说话的人，省略 person 即可；只有要查**别人**（群里另一个人）时才填写 person。person 填的是 QQ 号（记忆行里的 `QQ=<号码>`），只能用号认人：名字随时能改，同名不代表同一个人。返回里没有号也不会给你号：要指人请用你平时称呼他的那个名字，不要主动把号码说进正文。还没有关系记录时结果是 relation=none，那表示你们还没建立关系，按刚认识对待即可，不要当成关系很差。"
-            .to_string(),
+        description: RELATION_TOOL_DESCRIPTION.to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -5142,13 +5152,13 @@ mod tests {
 
     use super::{
         BuiltinTool, GroupMemberMatchKind, MAX_OUTGOING_MESSAGE_CHARS, MessageDestination,
-        ToolAllowance, ToolDefinition, ToolExecutionContext, ToolRegistry, ToolSource, WriteScope,
-        ambiguous_member_message, calculate, call_channel_configured, current_time,
-        format_bing_results, format_duckduckgo_results, mcp_tool_is_read_only_for_follow_up,
-        normalize_duckduckgo_url, normalize_outgoing_text, person_memory_keywords,
-        private_contacts_result, push_call_tool_definitions, render_dial_outcome,
-        search_group_member_candidates, tool_is_explicitly_read_only, tool_name_looks_destructive,
-        validate_public_url,
+        RELATION_TOOL_DESCRIPTION, ToolAllowance, ToolDefinition, ToolExecutionContext,
+        ToolRegistry, ToolSource, WriteScope, ambiguous_member_message, calculate,
+        call_channel_configured, current_time, format_bing_results, format_duckduckgo_results,
+        mcp_tool_is_read_only_for_follow_up, normalize_duckduckgo_url, normalize_outgoing_text,
+        person_memory_keywords, private_contacts_result, push_call_tool_definitions,
+        render_dial_outcome, search_group_member_candidates, tool_is_explicitly_read_only,
+        tool_name_looks_destructive, validate_public_url,
     };
     use crate::model::ReplyScope;
     use crate::model::interrupt::{finish, interrupt};
@@ -5423,6 +5433,26 @@ mod tests {
         // 群聊与私聊都可用：判据里的 `_ => true` 分支就是"不限上下文"。
         assert!(source.available_for_context(MessageDestination::Group(1), false));
         assert!(source.available_for_context(MessageDestination::Private(1), false));
+    }
+
+    /// `relation.lookup` 的描述必须覆盖"有人直接问关系／好感度"这一格。
+    ///
+    /// 数值只在这个工具里（`affect_tone_guidance` 按设计只给定性语气），描述不写这一格，
+    /// 用户明确问"好感度是多少"时她就不去查、凭感觉答"看不到一个准数"——线上
+    /// 2026-09-17 08:36 那轮就是：工具已下发（`reason=offered`），她 `tool_calls=0`。
+    #[test]
+    fn the_relation_tool_description_covers_a_direct_question() {
+        for needle in ["好感度是多少", "也先调这个工具再回答", "不要声称自己看不到"]
+        {
+            assert!(
+                RELATION_TOOL_DESCRIPTION.contains(needle),
+                "描述里缺少「{needle}」：有人直接问，她就只剩凭感觉"
+            );
+        }
+        // 拆门那条旧口径不能被新句子顶掉：关系仍是判断依据，不是新的静默理由。
+        assert!(RELATION_TOOL_DESCRIPTION.contains("拿不准该不该回这个人"));
+        assert!(RELATION_TOOL_DESCRIPTION.contains("不是替你做决定的开关"));
+        assert!(RELATION_TOOL_DESCRIPTION.contains("relation=none"));
     }
 
     /// 五维的分档文案必须覆盖到每一维的每一档，且**不产出"该不该回"的结论**。

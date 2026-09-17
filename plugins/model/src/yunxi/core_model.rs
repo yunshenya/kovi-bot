@@ -544,7 +544,15 @@ fn just_completed_sticker_list(kind: &WorldEventKind) -> bool {
 ///
 /// 末句"不要因为关系冷就假装没看见"是这条提示词的**重点**，不是附注：拆门要拆干净
 /// ——关系是判断依据，不是一个更软的静默理由。
-const CORE_ADDRESSED_RELATION_INSTRUCTION: &str = "被点名（@ 你或叫你的名字）就是要回应：这几条是对你说的，默认接住。拿不准该不该接、该用什么语气时，可以先调用 relation_lookup 查一下你和这个人的关系，再自己决定怎么说——关系只是给你参考的依据，不是替你做决定的开关；**不要因为关系冷就假装没看见。**";
+///
+/// 第二处重点（2026-09-17 补）：**有人直接问关系／好感度时先去查再答**。原先这条只写了
+/// "拿不准该不该接、该用什么语气"，那是"她要判断"的场景；而"用户点名要看"这一格没写，
+/// 于是同一句问法她有时查、有时不查——线上 08:36 那轮工具已下发（`reason=offered`）
+/// 她却 `tool_calls=0`，凭感觉答"好感度我这边看不到一个准数"。数字只在工具里
+/// （每轮的 `affect_tone_guidance` 按设计只给定性语气、不给数值），不查就是真的没有，
+/// 所以这一格必须显式写出来——与表情包那句"想发哪张就先调 sticker_list"同一个写法：
+/// 把"用户要看"这个动作直接绑到工具上。
+const CORE_ADDRESSED_RELATION_INSTRUCTION: &str = "被点名（@ 你或叫你的名字）就是要回应：这几条是对你说的，默认接住。拿不准该不该接、该用什么语气时，可以先调用 relation_lookup 查一下你和这个人的关系，再自己决定怎么说——关系只是给你参考的依据，不是替你做决定的开关；**不要因为关系冷就假装没看见。**有人直接问你和他的关系怎么样、好感度是多少、熟不熟时，**先调 relation_lookup 查，再按查到的说**：五维数值就在这个工具里，查得到——不要凭感觉回答，也不要声称自己看不到或者查不出来。";
 
 /// 普通可见回合要不要单独带上 `sticker.list`。
 ///
@@ -8536,16 +8544,16 @@ mod tests {
         native_calls_to_core_intents, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
-        RelationToolOffer, addressed_group_turn, answers_a_source_message,
-        default_autonomous_directive, defer_unroutable_due, deterministic_route_fallback,
-        drop_internal_decision_sentences, due_reply_target, eligible_mind_candidates,
-        explicit_message_batch_needs_repair, explicit_message_count_for_event,
-        explicit_message_count_for_input, explicit_message_count_instruction,
-        first_person_turn_avoidance, group_reply_gap_secs_for, group_reply_gap_secs_for_sender,
-        insert_persona_context, interaction_state_updates_with_cues,
-        intrinsic_autonomous_intent_prompt, intrinsic_fallback_is_eligible,
-        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
-        is_plain_text_batch_data_context, just_completed_sticker_list,
+        CORE_ADDRESSED_RELATION_INSTRUCTION, RelationToolOffer, addressed_group_turn,
+        answers_a_source_message, default_autonomous_directive, defer_unroutable_due,
+        deterministic_route_fallback, drop_internal_decision_sentences, due_reply_target,
+        eligible_mind_candidates, explicit_message_batch_needs_repair,
+        explicit_message_count_for_event, explicit_message_count_for_input,
+        explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
+        group_reply_gap_secs_for_sender, insert_persona_context,
+        interaction_state_updates_with_cues, intrinsic_autonomous_intent_prompt,
+        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
+        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
@@ -10648,6 +10656,29 @@ mod tests {
             false,
             true
         ));
+    }
+
+    /// "有人直接问关系／好感度"必须写进这条提示词，与工具描述同批。
+    ///
+    /// 数字只在 `relation_lookup` 里（每轮的 `affect_tone_guidance` 按设计只给定性语气、
+    /// 不给数值），不写这一格她就凭感觉答"我这边看不到一个准数"——线上 2026-09-17 08:36：
+    /// 工具已下发（`reason=offered`），她 `tool_calls=0`。
+    #[test]
+    fn the_addressed_relation_instruction_covers_a_direct_question() {
+        for needle in [
+            "好感度是多少",
+            "先调 relation_lookup 查",
+            "不要凭感觉回答",
+            "不要声称自己看不到",
+        ] {
+            assert!(
+                CORE_ADDRESSED_RELATION_INSTRUCTION.contains(needle),
+                "提示词里缺少「{needle}」：有人直接问，她就只剩凭感觉"
+            );
+        }
+        // 拆门那两句不能被新句子顶掉：关系仍是判断依据，不是新的静默理由。
+        assert!(CORE_ADDRESSED_RELATION_INSTRUCTION.contains("不是替你做决定的开关"));
+        assert!(CORE_ADDRESSED_RELATION_INSTRUCTION.contains("不要因为关系冷就假装没看见"));
     }
 
     /// 被点名的群聊回合要不要单独带 `relation_lookup`：这是 ③ 那件工具**唯一**的
