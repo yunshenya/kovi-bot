@@ -2373,3 +2373,63 @@ commit `d341289`），而**参数收口**留在 QQ 宿主里：kind 白名单（
 - 生产库核对（只读）：`yunxi_memories` 的既有约束与 Core 的白名单/边界逐条一致
   （六种 kind、三种 scope_kind、正文 1..8192、重要度 0..100、subject 1..64 且仍为 `NOT VALID`）；
   `yunxi_memories` 285 行、`yunxi_relations` 133 行、`yunxi_expectations` 0 行（部署前置判据仍然成立）。
+
+---
+
+## 23. 代码审读：耦合与收口现状（2026-09-17，用户要求"耦合了吗，code review 一下"）
+
+审读范围：`crates/yunxi-core`（是否被宿主/平台污染）+ 两个宿主（是否复述 Core 的规则）+
+本轮 §21/§22 的改动本身。结论分三层。
+
+### 23.1 结构上没有被污染
+
+- **依赖方向干净**：`apps/yunxi-cli`（第二宿主）的依赖只有 `yunxi-core` + `chrono/serde/
+  serde_json/thiserror`，**不认识** `plugins/model`；全仓只有根 crate 依赖 `model`。
+  "换一个宿主"这件事在依赖图上已经成立。
+- **Core 里没有平台词汇**：`qq`/`kovi`/`onebot`/`sqlx`/`postgres`/`redis`/`axum`/`reqwest`
+  的命中全部落在测试夹具（`"qq-message:42"`）、doc 注释的举例（"such as `qq` or `wechat`"）
+  与非法输入用例（`"QQ.Call"`）上，生产代码没有分支依赖平台。
+- **CI 的依赖边界拦得住**：`cargo tree -p yunxi-core/yunxi-cli` 里出现 kovi/onebot/sqlx/
+  postgres/sea-orm/diesel 即失败（AGENTS.md §1 第 3 步），本轮仍是绿的。
+- CLI 宿主的源码里**没有**任何 Core 的枚举拼写字符串——它只用 Core 的类型与 API。
+
+### 23.2 本轮改动自审发现并修掉的三处（各自一个提交）
+
+| 提交 | 问题 | 性质 |
+|---|---|---|
+| `7a77427` | A6 把判据收回 Core 时，顺手把错误**变体**压成了字符串：PG 侧 `InvalidTransition` → `InvalidRequest`，CLI 侧 `OpenLoopTransition` → `Invalid`。判据对、接口退步，编译与测试都不会报 | **静默接口退步** |
+| `0cff134` | A9 那条"第二份穷举列表"是**恒真**断言（`ALL` 映射回 `ALL` 再比一次），删掉一种类别照样绿——正是仓库里记过的"假保证" | 测试假保证 |
+| `5465b5a` | A9 加了 `MemoryScopeKind` 却只在 `memory_store` 采用：同宿主里 `peer_context::scope_columns` 与它逐字重复（4 个调用点），`identity_store` 还手写解析这一列，而 Core 的 `FromStr` 当时**零消费点** | 收口只做了一半 |
+
+三处都补了可判别的钉子，并做了变异验证（见 §22.1 的口径）。
+
+### 23.3 仍然存在的耦合／重复（按风险排序，未改）
+
+1. **`world_model_store` 手写枚举编解码 + 具体兜底值**（A4，未变）：`EntityKind::Unknown`、
+   `ObservationKind::SystemState`、`SituationKind::Unknown`… 新增 Core 变体会被**静默降级
+   成一个具体的错值**；标签还用 `{:?}` 小写（`toolresult` ≠ Core 的 `tool_result`）。
+   修它要动已落盘的字符串（数据迁移）。
+2. **`proactive_chat::bridge_reach_out_outcome` 的 `_ => Failed`**（F8 的一个实例）：
+   `ActionOutcome` 上新增一种"送达但非消息"的结果会被当成投递失败 → 可能触发重试/重复发送。
+3. **owner-kind 拼写仍在宿主里复述**：`("person"|"conversation"|"global")` 在 `plugins/model`
+   的 13 个模块里出现 58 次（`identity_store` 18、`open_loop_store`/`goal_store`/
+   `memory_migration` 各 6…），而 Core 的 `OpenLoopOwner`/`GoalOwner` 只有 `person_id()`/
+   `conversation_id()`、没有拼写表。A3/A9 的原则只落到了 `MemoryKind`/`MemoryScopeKind`/
+   `GoalKind`/`GoalState` 上。**注意其中两处是"冻结拼写"**：`peer_context::deterministic_singular_id`
+   的 `person:<uuid>`（改它会让确定性 id 变化、旧行变孤儿）与 `memory_migration`
+   （读历史数据）——要动必须先有迁移方案，不能顺手统一。
+4. **F5/F6：投递账本的状态机与"状态→`ExpressionOutcome`"映射整个在宿主**（large，且指纹
+   拼写 `send_message`/`reach_out` 已冻结不能改）。本轮只把"哪些出站必须执行"收进 Core。
+5. **F4**：`ActionDescriptor.allowed_scopes` 装具体值、按相等判断，表达不了"这个 Act 只支持
+   会话/人"。
+6. **`decay_sql` 的四个位置参数全是 `&'static str`**（列名 / 半衰期占位符 / 表限定符 / 死区
+   占位符）+ 手写编号 `$1..$13`：本轮为死区又加了一个编号。目前只有真库用例能发现编号错位；
+   建议改成命名结构体或至少加一条"占位符集合"断言。
+7. **两个近义方法**：`PeerContext::recall_related` 与 `recall_filtered`（后者是前者 + 类别/
+   重要度）。可以把前者实现成 `recall_filtered(target, text, limit, &[], None)`，只留一条构造路径。
+8. **Core 不是纯领域 crate**：它带 `candle-core`/`tokenizers`/`image`/`tokio`/`sha2`/`toml`
+   并直接读文件（`model/` 下的本地推理与 manifest）。这是既定设计（Core 拥有模型后端端口与
+   本地引擎），但代价可测：`yunxi-cli` 因此被拉着链接 candle/tokenizers/image——依赖数
+   211 vs Core 的 209（`model` 是 495）。若某天要让 Core 只做纯领域，"本地引擎"必须搬出去。
+9. **`MemoryQuery` 没有时间维**：`memory.search` 的 `since_days` 只能召回之后收窄（本轮已让
+   它真的生效）。要按时间取数（而不是事后裁）就得给 Core 的查询加 `since`。

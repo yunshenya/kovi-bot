@@ -1618,14 +1618,37 @@ fn core_tool_follow_up_instruction(sticker: Option<&str>) -> String {
 ///   标签，所以能贴图的正是查完之后这一轮；
 /// - 其余"这一轮明确要调工具"的回合 → 不发，先办工具的事。
 ///
-/// 单独抽出来是因为这条判据曾经写错一次：`requested_tool_turn` 对跟进轮也是 true，
-/// 于是 `!requested_tool_turn` 把跟进轮一起挡了（见调用点注释）。
+/// 这条判据的两半各写错过一次，都表现为"查完清单那张图贴不出去"：
+/// 1. `!requested_tool_turn` 把跟进轮一起挡了（`requested_tool_turn` 对跟进轮
+///    也是 true）；
+/// 2. "有没有在答谁"取自事件**载荷**里的 message，而跟进轮的载荷恒为 `None`，
+///    于是修好第 1 条之后判据仍然恒假（线上 2026-09-15 19:58 丢图，09-16、09-17
+///    各留一条 `sticker marker dropped` 的 WARN）。
+///
+/// 所以这里收的是**事件本身**而不是两个布尔：来源消息只能从事件因果链上问
+/// （`answers_a_source_message`），调用方拿不到"用载荷蒙混过去"的机会。
 fn sticker_delivery_allowed(
-    has_message: bool,
+    event: &yunxi_core::WorldEvent,
     requested_tool_turn: bool,
     tool_follow_up: bool,
 ) -> bool {
-    has_message && (!requested_tool_turn || tool_follow_up)
+    answers_a_source_message(event) && (!requested_tool_turn || tool_follow_up)
+}
+
+/// 这一轮是否在答一条**具体的来信**（表情包能不能贴出去的判据之一）。
+///
+/// 不能拿 `message.is_some()` 顶替它：工具结果跟进事件（`ToolCompleted`/
+/// `ToolFailed`）的载荷里没有 message，那个分支绑的就是 `None`，可那一轮确实在答
+/// 用户那条消息——`source_message_id_for` 靠的正是事件因果链上的
+/// `source_message_id`（`WorldEvent::derived_from` 会把它复制下来）把回复绑回源消息。
+///
+/// 自主续聊、定时任务、世界感知这些轮次本来就没有源消息，与以前一样：不贴。
+fn answers_a_source_message(event: &yunxi_core::WorldEvent) -> bool {
+    match event.kind() {
+        WorldEventKind::MessageReceived(_) => true,
+        WorldEventKind::ToolCompleted(_) | WorldEventKind::ToolFailed(_) => false,
+        _ => false,
+    }
 }
 
 /// 正文最前面那串投递标记的解析结果。
@@ -7479,8 +7502,8 @@ impl ModelBackend for KoviModelBackend {
             let (voice_requested, sing_requested) =
                 (delivery_markers.voice, delivery_markers.sing.clone());
             let sticker_requested = delivery_markers.sticker.clone();
-            // 表情包能不能贴出去，是"这一轮是什么轮次"的事，与下面走哪条分支无关，
-            // 所以在这里算一次、报一次；两个分支只用结果。
+            // 表情包能不能贴出去，是"这一轮是什么轮次 + 有没有在答谁"的事，与下面
+            // 走哪条分支无关，所以在这里算一次、报一次；两个分支只用结果。
             //
             // `requested_tool_turn` 对**任何**工具结果跟进事件都是 true
             // （`likely_requires_controlled_tool`），所以判据必须显式放行
@@ -7488,8 +7511,13 @@ impl ModelBackend for KoviModelBackend {
             // `sticker.list` 那一轮永远挡在门外——线上 2026-09-15 19:58 就是这样，
             // "发一张你的照片"查完清单写了标记却一张图都没贴出去，直到用户催一句
             // "照片呢"（那是新的消息回合，不满足 requested_tool_turn）才发。
+            //
+            // "有没有在答谁"必须问事件因果链（`answers_a_source_message`），
+            // **不能**用 `message.is_some()`：跟进轮的载荷是 `None`。用载荷的话，
+            // 上面那次放宽等于空操作——09-16、09-17 两条 `has_message=false` 的
+            // WARN 就是它。判据收的是事件本身，就是为了不给这个写法留机会。
             let sticker_allowed =
-                sticker_delivery_allowed(message.is_some(), requested_tool_turn, tool_follow_up)
+                sticker_delivery_allowed(&input.event, requested_tool_turn, tool_follow_up)
                     && crate::sticker_library::is_available();
             if let Some(label) = sticker_requested.as_deref()
                 && !sticker_allowed
@@ -7498,11 +7526,11 @@ impl ModelBackend for KoviModelBackend {
                 // 字节，够不到原始正文留档的阈值）。这条日志专门补这个洞：下次只要
                 // 出现，就能一眼看出是谁挡的。
                 kovi::log::warn!(
-                    "Yunxi Core sticker marker dropped: event_id={} conversation_id={} label={} has_message={} requested_tool_turn={} tool_follow_up={} library_available={}",
+                    "Yunxi Core sticker marker dropped: event_id={} conversation_id={} label={} answers_source_message={} requested_tool_turn={} tool_follow_up={} library_available={}",
                     input.event.id(),
                     conversation_id_for_log(input),
                     label,
-                    message.is_some(),
+                    answers_a_source_message(&input.event),
                     requested_tool_turn,
                     tool_follow_up,
                     crate::sticker_library::is_available(),
@@ -8506,15 +8534,16 @@ mod tests {
         native_calls_to_core_intents, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
-        RelationToolOffer, addressed_group_turn, default_autonomous_directive,
-        defer_unroutable_due, deterministic_route_fallback, drop_internal_decision_sentences,
-        due_reply_target, eligible_mind_candidates, explicit_message_batch_needs_repair,
-        explicit_message_count_for_event, explicit_message_count_for_input,
-        explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
-        group_reply_gap_secs_for_sender, insert_persona_context,
-        interaction_state_updates_with_cues, intrinsic_autonomous_intent_prompt,
-        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
-        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
+        RelationToolOffer, addressed_group_turn, answers_a_source_message,
+        default_autonomous_directive, defer_unroutable_due, deterministic_route_fallback,
+        drop_internal_decision_sentences, due_reply_target, eligible_mind_candidates,
+        explicit_message_batch_needs_repair, explicit_message_count_for_event,
+        explicit_message_count_for_input, explicit_message_count_instruction,
+        first_person_turn_avoidance, group_reply_gap_secs_for, group_reply_gap_secs_for_sender,
+        insert_persona_context, interaction_state_updates_with_cues,
+        intrinsic_autonomous_intent_prompt, intrinsic_fallback_is_eligible,
+        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
+        is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
@@ -10792,24 +10821,96 @@ mod tests {
         }
     }
 
-    /// 表情包能不能真的贴出去，只看"这一轮是什么轮次"。
+    /// 表情包能不能真的贴出去，只看"这一轮是什么轮次 + 有没有在答谁"。
     ///
-    /// 这条判据写错过一次，代价是"查完清单那一轮永远贴不出图"：`requested_tool_turn`
-    /// 对**工具结果跟进轮也是 true**，所以 `!requested_tool_turn` 把它一起挡了。
+    /// 造三个事件给表情包判据用：来信本身、由它派生出的工具跟进轮、以及没有任何
+    /// 来源消息的工具轮（自主/定时链路那种）。
+    fn sticker_delivery_probe_events() -> (WorldEvent, WorldEvent, WorldEvent) {
+        let conversation_id = ConversationId::new();
+        let root = WorldEvent::message_received(
+            EventPriority::High,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender: PersonId::new(),
+                content: MessageContent::text("给我看看你的照片"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: true,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let tool_completed = WorldEventKind::ToolCompleted(yunxi_core::ToolCompletedEvent {
+            operation: "sticker.list".to_owned(),
+            output: "芸汐的照片".to_owned(),
+            requires_follow_up: true,
+        });
+        let follow_up = WorldEvent::derived_from(
+            &root,
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::High,
+            tool_completed.clone(),
+            8,
+        )
+        .expect("tool follow-up should retain the root trace");
+        let orphan = WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::High,
+            tool_completed,
+        );
+        (root, follow_up, orphan)
+    }
+
+    /// 这条判据的**两个**输入各写错过一次，代价都是"查完清单那一轮永远贴不出图"：
+    /// `requested_tool_turn` 对**工具结果跟进轮也是 true**，所以 `!requested_tool_turn`
+    /// 把它一起挡了；而修掉那一处之后判据仍然不成立，因为调用方拿事件载荷里的
+    /// message 当"有来源消息"（跟进轮的载荷是 `None`）——见
+    /// `tool_follow_up_turns_answer_the_message_they_were_derived_from`。
     #[test]
     fn sticker_delivery_allows_the_turn_right_after_listing_labels() {
+        let (root, follow_up, orphan) = sticker_delivery_probe_events();
         // 普通可见回合：发。
-        assert!(sticker_delivery_allowed(true, false, false));
+        assert!(sticker_delivery_allowed(&root, false, false));
         // 工具结果跟进轮：**必须发**——她刚查完 `sticker.list`，这一轮才是贴图那一轮。
         assert!(
-            sticker_delivery_allowed(true, true, true),
+            sticker_delivery_allowed(&follow_up, true, true),
             "跟进轮被挡住的话，查完清单就永远贴不出图（线上 2026-09-15 19:58）"
         );
         // 明确要调工具的回合：先办工具的事，不贴图。
-        assert!(!sticker_delivery_allowed(true, true, false));
+        assert!(!sticker_delivery_allowed(&root, true, false));
         // 没有来源消息（自主续聊、定时任务）：没有可回复的对象。
-        assert!(!sticker_delivery_allowed(false, false, false));
-        assert!(!sticker_delivery_allowed(false, true, true));
+        assert!(!sticker_delivery_allowed(&orphan, false, false));
+        assert!(!sticker_delivery_allowed(&orphan, true, true));
+    }
+
+    /// "这一轮有没有在答谁"必须问事件因果链，不能问事件载荷里有没有 message：
+    /// 工具结果跟进事件的载荷恒为 `None`，而它正是"查完 `sticker.list`、该贴图"的
+    /// 那一轮。线上 2026-09-16 01:05 与 2026-09-17 08:17 两条
+    /// `sticker marker dropped ... answers_source_message=false` 的 WARN 就是这条判据。
+    #[test]
+    fn tool_follow_up_turns_answer_the_message_they_were_derived_from() {
+        let (root, follow_up, orphan) = sticker_delivery_probe_events();
+        assert!(answers_a_source_message(&root), "来信轮永远在答谁");
+        assert!(
+            answers_a_source_message(&follow_up),
+            "跟进轮的载荷里没有 message，但因果链上有源消息（`derived_from` 复制的就是它）"
+        );
+        assert!(
+            matches!(follow_up.kind(), WorldEventKind::ToolCompleted(_))
+                && follow_up.source_message_id().is_some(),
+            "这条钉子的前提：跟进轮确实是工具事件、且确实带着源消息"
+        );
+        assert!(
+            !answers_a_source_message(&orphan),
+            "没有源消息的工具轮（自主、定时链路）与以前一样不贴"
+        );
     }
 
     /// 写对但**不在最前面**的表情包标记：不生效，而且会被当"残留标记"删掉。
