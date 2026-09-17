@@ -649,6 +649,14 @@ impl ExpectationLedger {
             .filter(|error| error.retention(now, self.tuning) > 0.0)
             .cloned()
             .collect::<Vec<_>>();
+        // 先按预期 id 排一遍，再按压力**稳定**排序：并列时保留的就是 id 序。
+        // 少了这一条，同分的几条谁进 `truncate(limit)` 由 `HashMap` 迭代序决定，
+        // 而那个序每个实例都不同。（2026-09-18 第 5 项）
+        errors.sort_by(|left, right| {
+            left.correlation
+                .expectation_id
+                .cmp(&right.correlation.expectation_id)
+        });
         errors.sort_by(|left, right| {
             right
                 .pressure(now, self.tuning)
@@ -677,6 +685,14 @@ impl ExpectationLedger {
             .filter(|error| error.retention(now, self.tuning) > 0.0)
             .cloned()
             .collect::<Vec<_>>();
+        // 先按预期 id 排一遍，再按压力**稳定**排序：并列时保留的就是 id 序。
+        // 少了这一条，同分的几条谁进 `truncate(limit)` 由 `HashMap` 迭代序决定，
+        // 而那个序每个实例都不同。（2026-09-18 第 5 项）
+        errors.sort_by(|left, right| {
+            left.correlation
+                .expectation_id
+                .cmp(&right.correlation.expectation_id)
+        });
         errors.sort_by(|left, right| {
             right
                 .pressure(now, self.tuning)
@@ -1334,5 +1350,43 @@ mod tests {
             .is_err()
         );
         assert!(ExpectationTuning::default().validate().is_ok());
+    }
+
+    /// **并列压力下，"最重的几条"必须可复现。**
+    ///
+    /// `salient` 是"排序后截断"：同分的几条谁进 `take(limit)`，在补上次级判据之前
+    /// 由 `HashMap` 迭代序决定——而那个序**每个 `HashMap` 实例都不同**。所以这里建
+    /// 12 次全新的账本（每次的种子都不一样），断言**每一轮**给出的都是该轮
+    /// id 升序的前三条——也就是"并列时按 id 兜底"，而不是"碰巧这一轮的
+    /// HashMap 序恰好如此"。
+    ///
+    /// 判据是"改错会红"：把 `salient` 里那次 id 预排序删掉，这条测试会在某一次
+    /// 迭代上失败（单次约 50% 概率，12 次几乎必红）。旧测试测不到这一格。
+    #[test]
+    fn tied_prediction_errors_come_out_in_a_reproducible_order() {
+        let now = Utc::now();
+        let tuning = ExpectationTuning::default();
+        for round in 0..12 {
+            let mut ledger = ExpectationLedger::new(tuning);
+            let mut all_ids = Vec::new();
+            for _ in 0..6 {
+                // 同一份置信度、同一个时刻 ⇒ 六条误差**压力完全相同**，只剩 id 可分。
+                let resolved = resolved(ExpectationStatus::Violated, 0.8, None);
+                all_ids.push(resolved.expectation.id);
+                let error = fold(&resolved, now, tuning).expect("violated 折得出误差");
+                ledger.record(error);
+            }
+            all_ids.sort();
+            let got: Vec<_> = ledger
+                .salient(now, 3)
+                .iter()
+                .map(|error| error.correlation.expectation_id)
+                .collect();
+            assert_eq!(
+                got,
+                all_ids[..3].to_vec(),
+                "第 {round} 轮：并列时没有按 id 兜底，取前 3 由 HashMap 序决定了"
+            );
+        }
     }
 }

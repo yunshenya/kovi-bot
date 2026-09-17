@@ -255,6 +255,12 @@ impl BeliefStore for InMemoryMindStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| {
                 score_cmp(
                     belief_score(right, query, now),
@@ -325,6 +331,12 @@ impl PreferenceStore for InMemoryMindStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| {
                 score_cmp(
                     preference_score(right, query),
@@ -391,6 +403,12 @@ impl InterestStore for InMemoryMindStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| {
                 score_cmp(interest_score(right, query), interest_score(left, query))
             });
@@ -468,6 +486,12 @@ impl CuriosityStore for InMemoryMindStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| {
                 score_cmp(right.salience(), left.salience())
                     .then_with(|| right.updated_at().cmp(&left.updated_at()))
@@ -543,6 +567,12 @@ impl OpenQuestionStore for InMemoryMindStore {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| {
                 score_cmp(right.salience(), left.salience())
                     .then_with(|| right.updated_at().cmp(&left.updated_at()))
@@ -614,6 +644,12 @@ impl AgendaStore for InMemoryMindStore {
                 .filter(|item| scopes.contains(&item.scope()) && item.is_available_at(now))
                 .cloned()
                 .collect::<Vec<_>>();
+            // 先按 id 排一遍，再按分数**稳定**排序：`sort_by` 是稳定排序，于是并列
+            // 时保留的就是 id 序。少了这一行，同分的几条谁进 `truncate(limit)`
+            // 由 `HashMap` 迭代序决定，而那个序每个实例都不同——同一份状态在两次
+            // 运行里会给出不同的结果，而 Postgres 那边有 id tiebreak，两边因此还会
+            // 互相打架。（2026-09-18 第 5 项）
+            values.sort_by_key(|item| item.id());
             values.sort_by(|left, right| score_cmp(right.rank_score(), left.rank_score()));
             values.truncate(limit);
             Ok(values)
