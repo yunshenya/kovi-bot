@@ -253,9 +253,10 @@ content-addressed key, or another adapter-owned locator`）。
 | K2 影子 id 让世界模型擦除失效 | **已修** | `1204cd1` | 新增唯一派生入口 `ShadowScope`，写入侧与擦除侧都调它；canonical + 影子 id 一起进谓词；`total()` 计入 `world_model`；真库用例 + 变异验证 |
 | K3 群擦除 no-op + 重建会话 | **已修** | `1204cd1` | 包装改收**删除前**取好的 id，删掉会创建行的 `resolve_conversation`；真库用例 |
 | P-C core 硬编码 `#` 命令前缀 | **已修** | `6a68081` | core 侧新测试 + 变异验证；收窄改由宿主用 `visible_reply_allowed` 表达 |
-| P-E arbiter 按宿主运行时决定超时 | **已修** | `7643dd0` | 预算无条件上膛；`#[should_panic]` 哨兵 + 5 次变异验证 |
+| P-E arbiter 按宿主运行时决定超时 | **已修** | `7643dd0` + `c9ac331` | 先无条件上膛；随后按用户拍板换成**宿主显式声明**（`ExecutionTimer{Declared,Undeclared}`，默认 fail-closed）+ typed error `ActionRejection::ExecutionTimerUnavailable`，两个宿主各自声明、`CoreHost`/`bridge` 从适配器派生（声明只写一份）；3 组变异验证 |
 | P-F `CoreHost`/`ChannelAdapter` 接进 yunxi-cli | **已修** | `7643dd0` | CLI 27→31 条测试；接缝证据是适配器上的**真计数**（capability_reads/expression_calls/resolution_calls） |
 | 测试卫生：共享表 DB 用例并行竞态 | **已修** | `0549047` | 进程级 `db_test_serial()`；`world_model` 过滤词 6/6 绿（改前 8 次 5 次红） |
+| 门禁：本轮新增的真库回归接进 CI | **已修** | `6df87ce` + `5610999` | 世界模型装载/擦除 6 条 + K7 并发 1 条；门禁名 50 → **57**，全部存在 |
 | P-D `turn_gate` 的宿主媒介特征位 | **半个已做**（重命名 + 冻结键/下标；布局泛化待重训） | 见下 | 变异验证：去掉 `serde(rename)` 立刻变红 |
 
 ### 本轮同时发现的两件"过程"事实
@@ -277,6 +278,13 @@ content-addressed key, or another adapter-owned locator`）。
   重写写回的是同样的行，不产生"擦除后复活"；真正的问题只是回执不体现失败。修法需要动
   `PersonDomainDeletion` 的返回结构（产品口径），建议与"擦除回执要说什么"一起定。
 - **`-- --ignored` 整批的模块外并行竞态**（见上第 2 条）。
+- **Kovi 生产点的计时器声明没有测试守着**（P-E 收尾留下的缺口）：把
+  `QqActionAdapter::execution_timer` 改成 `Undeclared`，`cargo test -p model --lib`
+  仍 1250 passed 一条不红——因为仓库里没有测试构造 `QqActionAdapter`（它要
+  `RuntimeBot` + 真 `PostgresIdentityStore`）。当下的兜底是：声明只写一份
+  （`bridge.rs` 从适配器派生，不重抄），且失败形态是**显式 typed error** 而不是静默，
+  所以真配错时会在第一轮派发上响亮地报出来。要补的话需要给该适配器造 bot/真库夹具，
+  或把 `start_inner` 里合成 arbiter 那段抽成可测的自由函数 + 假适配器用例。
 
 ### P-D：`turn_gate` 的宿主媒介特征位（已拍板：排期重训；本轮做零成本的那一半）
 
