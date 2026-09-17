@@ -20,7 +20,8 @@ use yunxi_core::{
     OpenQuestionOperation, OpenQuestionStatus, OpenQuestionUpdateProposal, PlannerInput,
     Preference, PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
     ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue, ReflectionQueueConfig,
-    ReflectionTrigger, SelfEfficacyEvidence, TraceContext, WorldEvent, WorldEventKind,
+    ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence, TraceContext, WorldEvent,
+    WorldEventKind,
 };
 
 const MAX_TRACKED_SCOPES: usize = 512;
@@ -29,6 +30,11 @@ const PENDING_CANDIDATE_TTL_MINUTES: i64 = 10;
 const MAX_REFLECTIONS_PER_TICK: usize = 8;
 const MAX_REFLECTION_SCOPES_PER_TICK: usize = 32;
 const MAX_REFLECTION_DECAYS: usize = 8;
+/// 折"这段情节里的人对她有多要紧"时，一段情节最多看几个参与者。
+///
+/// 它是每次反思里的关系查询次数上限：情节的参与者本来就有界，但要紧程度按
+/// **最亲近的那一个**算，看过几个就够定调了。
+const MAX_PROMOTION_PARTICIPANTS: usize = 4;
 /// 一次"认真回想"里最多形成几条立场。立场越少越像人格，多了就是话痨。
 const MAX_STANCE_PROPOSALS: usize = 3;
 /// 一条立场最多挂几条经历作为根据。
@@ -2643,13 +2649,22 @@ impl MindRuntime {
         &self,
         mut proposal: ReflectionProposal,
     ) -> Result<(), ConsolidationError> {
+        let episodes = proposal.episodes.clone();
         for attempt in 0..2 {
             match self
                 .consolidation
                 .consolidate(&self.services, &proposal)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // **固化**：把这一批情节里最值得的那几条升格成长期记忆。
+                    // `Consolidation` 只把情节写进 `EpisodeStore`，而情节永远不会
+                    // 自己变成她能回忆起来的东西——这一步是"经历 → 记忆"那条链
+                    // 的最后一环。放在这里而不是别处，是因为"哪一批情节属于同一次
+                    // 反思"只有这里知道。
+                    self.promote_reflected_episodes(&episodes).await;
+                    return Ok(());
+                }
                 Err(ConsolidationError::StaleSnapshot { .. }) if attempt == 0 => {
                     proposal.base_snapshot_version =
                         self.services.consolidation.current_version().await?;
@@ -2658,6 +2673,78 @@ impl MindRuntime {
             }
         }
         unreachable!("bounded consolidation retry returns from each branch")
+    }
+
+    /// 把刚固化的那批情节升格成长期记忆。
+    ///
+    /// 判据（记什么、记多重、几条）全部在 Core 里算好
+    /// （[`yunxi_core::promote_episodes`]），这里只做两件宿主才知道的事：
+    /// 从关系状态折出"这段情节里的人对她有多要紧"，以及落库的时机。
+    ///
+    /// 失败只记日志、不影响这次反思：升格是**加分项**，它挂掉不该把已经成功的
+    /// 固化一起带走。
+    async fn promote_reflected_episodes(&self, episodes: &[Episode]) {
+        if episodes.is_empty() {
+            return;
+        }
+        let Some(store) = crate::yunxi::memory_store() else {
+            return;
+        };
+        let context = match self.promotion_relationship_weight(episodes).await {
+            Ok(weight) => weight,
+            Err(error) => {
+                kovi::log::debug!("Yunxi Memory promotion weight unavailable: {error}");
+                yunxi_core::EpisodePromotionContext::default()
+            }
+        };
+        match yunxi_core::promote_episodes_into(
+            episodes,
+            store.as_ref(),
+            context,
+            yunxi_core::EncodingTuning::default(),
+            yunxi_core::MAX_EPISODE_PROMOTIONS,
+        )
+        .await
+        {
+            Ok(promoted) if !promoted.is_empty() => kovi::log::info!(
+                "Yunxi Memory promotion: {} of {} episodes became long-term memories (weight={:.2})",
+                promoted.len(),
+                episodes.len(),
+                context.relationship_weight,
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                kovi::log::warn!("Yunxi Memory promotion failed: {error}");
+            }
+        }
+    }
+
+    /// 这批情节里的人对她有多要紧——取其中**最亲近**的那一个。
+    ///
+    /// 取最大而不是平均：一段情节里只要有一个她在意的人，它就比一段全是生人的
+    /// 情节更值得记住；平均会被"顺便在场的陌生人"稀释掉。
+    async fn promotion_relationship_weight(
+        &self,
+        episodes: &[Episode],
+    ) -> anyhow::Result<yunxi_core::EpisodePromotionContext> {
+        let Some(store) = crate::yunxi::relation_store() else {
+            return Ok(yunxi_core::EpisodePromotionContext::default());
+        };
+        let mut weight: f32 = 0.0;
+        for episode in episodes {
+            for person_id in episode
+                .participants()
+                .iter()
+                .take(MAX_PROMOTION_PARTICIPANTS)
+            {
+                let Ok(Some(relation)) = store.get(*person_id).await else {
+                    continue;
+                };
+                let closeness = (relation.familiarity + relation.affinity + relation.trust) / 3.0;
+                weight = weight.max(closeness.clamp(0.0, 1.0));
+            }
+        }
+        Ok(yunxi_core::EpisodePromotionContext::new(weight)?)
     }
 
     async fn can_upsert_belief(

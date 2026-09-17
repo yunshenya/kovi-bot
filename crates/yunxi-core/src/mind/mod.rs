@@ -88,6 +88,7 @@ mod interest;
 mod open_question;
 mod ports;
 mod preference;
+mod promotion;
 mod reflection;
 mod relevance;
 mod self_model;
@@ -126,6 +127,11 @@ pub use ports::{
     MindStoreFuture, OpenQuestionStore, PreferenceStore, SelfModelStore,
 };
 pub use preference::{Preference, PreferenceId, PreferenceSource};
+pub use promotion::{
+    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
+    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
+    promote_episodes_into, promoted_memory,
+};
 pub use reflection::{
     ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue,
     ReflectionQueueConfig, ReflectionTrigger,
