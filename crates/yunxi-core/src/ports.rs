@@ -459,6 +459,19 @@ pub trait MemoryStore: Send + Sync {
     fn recall<'a>(&'a self, query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>>;
 
     fn forget(&self, scope: MemoryScope, id: MemoryId) -> MemoryStoreFuture<'_, bool>;
+
+    /// 强化一条已有记忆：把它的强度抬一档。
+    ///
+    /// 它服务的正是"**同一件事又发生了，抬那条已有的记忆，不要写第二条**"
+    /// （见 [`crate::memory_trace::TraceAbsorption::Reinforced`]）。
+    ///
+    /// 默认返回 `Ok(false)`（"这个宿主还不支持强化"），和 [`GoalStore`] 那些
+    /// 默认方法同一条规矩：端口没上线时宿主照样编译、照样跑，退化成"不强化"
+    /// 而不是报错。那条记忆的强度此后只按 [`crate::decayed_strength`] 淡下去。
+    fn reinforce(&self, scope: MemoryScope, id: MemoryId, gain: u8) -> MemoryStoreFuture<'_, bool> {
+        let _ = (scope, id, gain);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 #[derive(Debug, Error)]

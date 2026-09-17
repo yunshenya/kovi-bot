@@ -77,6 +77,12 @@ pub struct TraceTuning {
     ///
     /// 群里连着刷三句相似的话是一次事件，不是三次。
     pub debounce: Duration,
+    /// 一条没成熟、也没再动过的痕迹留多久。
+    ///
+    /// 它和 `activation_half_life` 是两件事：后者管"忘得多快"，这条管"什么时候
+    /// 可以不再留着这条记录"。默认 30 天——远长于半衰期，因为"一个月前提过一嘴"
+    /// 在判断"他老是这样"时仍然有用。
+    pub trace_retention: Duration,
     /// 长期记忆强度的半衰期。
     ///
     /// Core 只提供**规则**（[`decayed_strength`]），在谁身上按什么节拍执行是
@@ -100,6 +106,7 @@ impl Default for TraceTuning {
             activation_half_life: Duration::from_secs(3 * 24 * 60 * 60),
             max_activation: 1.5,
             debounce: Duration::from_secs(5 * 60),
+            trace_retention: Duration::from_secs(30 * 24 * 60 * 60),
             memory_strength_half_life: Duration::from_secs(180 * 24 * 60 * 60),
         }
     }
@@ -120,6 +127,7 @@ impl TraceTuning {
         for (field, value) in [
             ("activation_half_life", self.activation_half_life),
             ("debounce", self.debounce),
+            ("trace_retention", self.trace_retention),
             ("memory_strength_half_life", self.memory_strength_half_life),
         ] {
             if value.is_zero() {
@@ -171,6 +179,12 @@ pub struct MemoryTrace {
     /// 这一片痕迹会升格成什么类别。
     kind: MemoryKind,
     activation: f32,
+    /// 这些次里**最强的那一次**编码判据。
+    ///
+    /// 升格时长期记忆继承的就是它——"继承经过编码后的稳定强度"要有一个明确的
+    /// 所指：不是最后一次（可能很轻），不是累加值（那不是单次编码的刻度），
+    /// 而是**最强的那一次**。
+    strongest: EncodingStrength,
     reinforcements: u32,
     first_seen: DateTime<Utc>,
     last_seen: DateTime<Utc>,
@@ -195,6 +209,7 @@ impl MemoryTrace {
             summary,
             kind,
             activation: 0.0,
+            strongest: EncodingStrength::rejected(encoding_default()),
             reinforcements: 0,
             first_seen: now,
             last_seen: now,
@@ -210,6 +225,7 @@ impl MemoryTrace {
         summary: impl Into<String>,
         kind: MemoryKind,
         activation: f32,
+        strongest: EncodingStrength,
         reinforcements: u32,
         first_seen: DateTime<Utc>,
         last_seen: DateTime<Utc>,
@@ -226,6 +242,7 @@ impl MemoryTrace {
             } else {
                 0.0
             },
+            strongest,
             reinforcements,
             first_seen,
             last_seen,
@@ -259,6 +276,12 @@ impl MemoryTrace {
     #[must_use]
     pub const fn stored_activation(&self) -> f32 {
         self.activation
+    }
+
+    /// 这些次里最强的那一次编码判据——升格时长期记忆继承的就是它。
+    #[must_use]
+    pub const fn strongest(&self) -> EncodingStrength {
+        self.strongest
     }
 
     /// 一共吸收过几次。
@@ -303,10 +326,28 @@ impl MemoryTrace {
     }
 
     /// 这一刻它够不够格升格。
+    ///
+    /// **它不写任何东西**——只回答"成熟了没有"。真正的升格是一次长期记忆的
+    /// 写入，那件事发生在宿主的反思节拍上（见 [`settle`]）。
     #[must_use]
     pub fn is_ripe(&self, now: DateTime<Utc>, tuning: TraceTuning) -> bool {
-        self.activation_at(now, tuning) >= tuning.promotion_threshold
+        self.promoted.is_none() && self.activation_at(now, tuning) >= tuning.promotion_threshold
     }
+
+    /// 记下"它已经升格成哪条记忆了"，并把短期累计清零。
+    #[must_use]
+    pub fn marked_promoted(&self, memory_id: MemoryId) -> Self {
+        Self {
+            promoted: Some(memory_id),
+            activation: 0.0,
+            version: self.version.saturating_add(1),
+            ..self.clone()
+        }
+    }
+}
+
+fn encoding_default() -> EncodingTuning {
+    EncodingTuning::default()
 }
 
 /// 一次吸收的输入。
@@ -321,18 +362,15 @@ pub struct TraceObservation {
 }
 
 /// 一次吸收的结果。
+///
+/// **吸收本身不升格。** 它只累积并记下"这一片最近老在发生"；成熟与否由
+/// [`MemoryTrace::is_ripe`] 回答，而升格是一次**长期记忆的写入**，那件事发生在
+/// 宿主的反思节拍上（[`settle`]）。把这两件事分开的理由：写记忆是有代价的
+/// 动作，不该由每一条消息的热路径触发。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceAbsorption {
-    /// 还在攒：更新后的痕迹，不产生记忆。
+    /// 还在攒：更新后的痕迹。
     Accumulating(Box<MemoryTrace>),
-    /// 攒够了：**该升格成一条新的长期记忆**。
-    ///
-    /// `strength` 是继承给那条长期记忆的稳定强度——**不是零，也不是满值**，
-    /// 就是这次编码判据算出来的那个数。
-    Promoted {
-        trace: Box<MemoryTrace>,
-        strength: EncodingStrength,
-    },
     /// 这一片早就升格过了：**把那条已有的记忆抬一档，不要再写一条**。
     Reinforced {
         trace: Box<MemoryTrace>,
@@ -341,6 +379,22 @@ pub enum TraceAbsorption {
     },
     /// 刚落过一次、还没过防抖窗口：什么都不做。
     Debounced(Box<MemoryTrace>),
+}
+
+/// 反思节拍上的一次结算。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TraceSettlement {
+    /// 成熟了：**该写一条长期记忆**。
+    ///
+    /// `strength` 是继承给那条记忆的稳定强度——就是这些次里最强的那一次编码
+    /// （见 [`MemoryTrace::strongest`]）。**不是零**（痕迹清零不代表记忆从头
+    /// 开始），**也不是满值**（升格不等于永久记住）。
+    ///
+    /// 调用方拿 [`promoted_draft`] 造出草稿、写库、再 [`MemoryTrace::marked_promoted`]
+    /// 把指向记回去。
+    Promoted { strength: EncodingStrength },
+    /// 一直没成熟、也早就没动静了：可以丢掉。
+    Dropped,
 }
 
 /// 吸收一次事件。
@@ -412,18 +466,46 @@ pub fn absorb(
         });
     }
 
-    // 3. 累加 → 看够不够。
+    // 3. 累加。**不在这里升格**——成熟与否由 `is_ripe` 回答，升格在反思节拍上。
     let prior = existing.map_or(0.0, |trace| trace.activation_at(now, tuning));
-    let activation = (prior + strength.strength()).min(tuning.max_activation);
-    trace.activation = activation;
-    if activation >= tuning.promotion_threshold {
-        trace.activation = 0.0;
-        return Ok(TraceAbsorption::Promoted {
-            trace: Box::new(trace),
-            strength,
-        });
+    trace.activation = (prior + strength.strength()).min(tuning.max_activation);
+    if strength.strength() > trace.strongest.strength() {
+        trace.strongest = strength;
     }
     Ok(TraceAbsorption::Accumulating(Box::new(trace)))
+}
+
+/// 反思节拍上的结算：这一片现在该不该变成一条长期记忆。
+///
+/// 三个出口：
+///
+/// - 已经升格过 → `None`（它走的是强化，不是再写一条）；
+/// - 成熟了（[`MemoryTrace::is_ripe`]）→ [`TraceSettlement::Promoted`]；
+/// - 一直没成熟、而且早就没动静 → [`TraceSettlement::Dropped`]。
+///
+/// 判据全部来自痕迹自身与 `now`：**纯函数**，宿主在哪个节拍、按什么批量调都行。
+#[must_use]
+pub fn settle(
+    trace: &MemoryTrace,
+    now: DateTime<Utc>,
+    tuning: TraceTuning,
+) -> Option<TraceSettlement> {
+    if trace.promoted.is_some() {
+        return None;
+    }
+    if trace.is_ripe(now, tuning) {
+        return Some(TraceSettlement::Promoted {
+            strength: trace.strongest(),
+        });
+    }
+    let idle = now
+        .signed_duration_since(trace.last_seen)
+        .to_std()
+        .unwrap_or_default();
+    if idle >= tuning.trace_retention {
+        return Some(TraceSettlement::Dropped);
+    }
+    None
 }
 
 /// 一次强化把长期记忆的强度抬多少。
@@ -443,14 +525,17 @@ pub fn reinforcement_gain(strength: EncodingStrength) -> u8 {
 /// 没有反思通道的宿主可以直接传 [`MemoryTrace::summary`]，那是最近一次的措辞，
 /// 不完美但诚实（Core 不替模型编内容）。
 ///
-/// 强度用的是 `strength`（这次编码判据的读数），**不是零**：痕迹清零不代表
-/// 记忆从头开始；也**不是满值**：升格不等于永久记住。
+/// 强度继承的是 [`MemoryTrace::strongest`]——这些次里**最强的那一次**编码判据。
+///
+/// **不是零**：痕迹清零不代表记忆从头开始。**也不是满值**：升格不等于永久记住，
+/// 它之后还要按 [`decayed_strength`] 自己淡下去，要靠 [`reinforced_strength`]
+/// 反复强化才站得住。
 pub fn promoted_draft(
     trace: &MemoryTrace,
     content: &str,
-    strength: EncodingStrength,
     occurred_at: DateTime<Utc>,
 ) -> Result<MemoryDraft, TraceError> {
+    let strength = trace.strongest();
     let draft = MemoryDraft::new(trace.scope(), trace.kind(), content, occurred_at)
         .and_then(|draft| draft.with_tags(["trace"]))
         .map_err(|_| TraceError::InvalidSummary)?;
@@ -612,9 +697,10 @@ mod tests {
 
     /// **一次足够重的经历，一次就能过线。**
     ///
-    /// 这是用户口径里最容易被"必须攒几次"破坏的一条，所以单独钉住。
+    /// 这是用户口径里最容易被"必须攒几次"破坏的一条，所以单独钉住：
+    /// 吸收之后它**立刻就是成熟的**，反思节拍上的结算必须升格它。
     #[test]
-    fn one_heavy_experience_promotes_immediately() {
+    fn one_heavy_experience_is_ripe_immediately() {
         let now = Utc::now();
         let absorbed = absorb(
             None,
@@ -624,28 +710,33 @@ mod tests {
             EncodingTuning::default(),
         )
         .expect("valid observation");
-        assert!(
-            matches!(absorbed, TraceAbsorption::Promoted { .. }),
-            "满强度的经历必须一次过线：{absorbed:?}"
-        );
-        if let TraceAbsorption::Promoted { trace, strength } = absorbed {
-            assert_eq!(trace.stored_activation(), 0.0, "升格之后短期累计要清零");
-            assert!(
-                strength.admits(),
-                "继承给长期记忆的强度不是零，也不是满值，就是编码判据算出来的那个数"
-            );
-            assert!(strength.strength() < 1.5);
-        }
+        let TraceAbsorption::Accumulating(trace) = absorbed else {
+            panic!("吸收只负责累积：{absorbed:?}");
+        };
+        assert!(trace.is_ripe(now, tuning()), "满强度的经历必须一次就成熟");
+        assert!(trace.strongest().admits(), "最强那一次要记下来给升格继承");
+
+        // 结算：成熟 → 升格，强度继承最强那一次。
+        let Some(TraceSettlement::Promoted { strength }) = settle(&trace, now, tuning()) else {
+            panic!("成熟的痕迹该被结算成升格");
+        };
+        assert!(strength.strength() > 0.0 && strength.strength() <= 1.0);
+        // 结算本身**不写任何东西**：升格是一次长期记忆的写入，由调用方做。
+        assert!(trace.promoted().is_none(), "结算不该改痕迹，改由调用方标记");
     }
 
-    /// **轻的事要攒**，但攒够就升格。
+    /// **轻的事要攒**，但攒够就成熟——而且**成熟要当场结算**。
+    ///
+    /// 后半句是这条测试真正的价值：`activation` 一直在衰减，所以拖几天再结算时
+    /// 它可能已经掉回门槛之下，得重新攒。这不是缺陷（"最近老在发生"本来就该
+    /// 随时间松开），但它意味着**反思节拍不能拖太久**。
     #[test]
-    fn light_experiences_accumulate_until_they_matter() {
+    fn light_experiences_accumulate_until_they_are_ripe() {
         let now = Utc::now();
         let mut trace: Option<MemoryTrace> = None;
-        let mut promotions = 0;
+        let mut ripe_at = None;
         // 每次往前挪一天，避免落进防抖窗口。
-        for day in 0..4 {
+        for day in 0..8 {
             let at = now + chrono::Duration::days(day);
             let absorbed = absorb(
                 trace.as_ref(),
@@ -655,16 +746,39 @@ mod tests {
                 EncodingTuning::default(),
             )
             .expect("valid observation");
-            match absorbed {
-                TraceAbsorption::Accumulating(next) => trace = Some(*next),
-                TraceAbsorption::Promoted { .. } => {
-                    promotions += 1;
-                    break;
-                }
-                other => panic!("不该走到别的出口：{other:?}"),
+            let TraceAbsorption::Accumulating(next) = absorbed else {
+                panic!("吸收只负责累积：{absorbed:?}");
+            };
+            let ripe = next.is_ripe(at, tuning());
+            trace = Some(*next);
+            if ripe {
+                ripe_at = Some((at, day));
+                break;
             }
         }
-        assert_eq!(promotions, 1, "攒够之后必须升格");
+        let (at, day) = ripe_at.expect("攒够之后必须成熟");
+        let trace = trace.expect("有痕迹");
+        assert_eq!(
+            trace.reinforcements(),
+            u32::try_from(day + 1).expect("bounded")
+        );
+        assert!(
+            matches!(
+                settle(&trace, at, tuning()),
+                Some(TraceSettlement::Promoted { .. })
+            ),
+            "当场结算必须升格"
+        );
+        // 拖五天再结算：它已经淡回门槛之下，得重新攒。
+        let late = at + chrono::Duration::days(5);
+        assert!(!trace.is_ripe(late, tuning()), "拖久了会松开");
+        assert!(settle(&trace, late, tuning()).is_none());
+        // 再拖到保留期之外，就该被丢掉。
+        let stale = trace.last_seen() + chrono::Duration::days(40);
+        assert!(matches!(
+            settle(&trace, stale, tuning()),
+            Some(TraceSettlement::Dropped)
+        ));
     }
 
     /// **累计有稳态：太弱的信号再怎么频繁也到不了门槛。**
@@ -756,12 +870,13 @@ mod tests {
 
     /// **已经升格过的痕迹走强化，不再产生第二条记忆。**
     ///
-    /// 这条同时守住两件事：长期记忆不靠原痕迹活着（痕迹清零了它还在），
-    /// 以及"他老是这样"看得见（条目保留、次数在涨）。
+    /// 这条同时守住三件事：长期记忆不靠原痕迹活着（痕迹清零了它还在）、
+    /// "他老是这样"看得见（条目保留、次数在涨）、以及结算不会再把它当成
+    /// 一条待升格的新痕迹。
     #[test]
     fn a_promoted_trace_reinforces_instead_of_duplicating() {
         let now = Utc::now();
-        let TraceAbsorption::Promoted { trace, strength } = absorb(
+        let TraceAbsorption::Accumulating(trace) = absorb(
             None,
             &observation("他老是忘记回消息", maximal()),
             now,
@@ -769,11 +884,18 @@ mod tests {
             EncodingTuning::default(),
         )
         .expect("valid observation") else {
-            panic!("满强度必须先升格");
+            panic!("吸收只负责累积");
         };
-        let memory_id = MemoryId::new();
-        let mut promoted = *trace;
-        promoted.promoted = Some(memory_id);
+        // 反思节拍上：造草稿、写库、把指向记回去。
+        let promoted = trace.marked_promoted(MemoryId::new());
+        let memory_id = promoted.promoted().expect("刚标记过");
+        assert_eq!(promoted.stored_activation(), 0.0, "升格之后短期累计要清零");
+        let draft = promoted_draft(&promoted, promoted.summary(), now).expect("valid draft");
+        assert!(draft.importance() > 0, "继承的强度不是零");
+        assert!(
+            draft.importance() < crate::MEMORY_PROTECTED_IMPORTANCE,
+            "也不是满值：升格不等于永久记住"
+        );
 
         // 几天之后同类事情又发生了。
         let later = now + chrono::Duration::days(3);
@@ -798,16 +920,11 @@ mod tests {
         assert_eq!(after.stored_activation(), 0.0, "强化之后短期累计同样清零");
         assert!(after.reinforcements() > promoted.reinforcements());
         assert_eq!(after.promoted(), Some(memory_id), "指向还在");
-
-        // 强度继承与强化都体现在数字上，而不是"满值"。
-        let draft =
-            promoted_draft(&promoted, "他老是忘记回消息", strength, now).expect("valid draft");
-        assert!(draft.importance() > 0);
-        assert!(draft.importance() < crate::MEMORY_PROTECTED_IMPORTANCE);
         assert!(
-            reinforced_strength(draft.importance(), gain) > draft.importance(),
-            "强化要真的把那条记忆抬一档"
+            settle(&after, later, tuning()).is_none(),
+            "已经升格过的不该再被结算成一次升格"
         );
+        assert!(reinforced_strength(draft.importance(), gain) > draft.importance());
     }
 
     /// 升格出来的草稿是一条**真的能落库**的记忆，类别与作用域跟着痕迹走。
@@ -815,10 +932,24 @@ mod tests {
     fn a_promoted_draft_is_a_valid_memory() {
         let now = Utc::now();
         let scope = MemoryScope::Conversation(crate::ConversationId::new());
-        let trace = MemoryTrace::new(scope, "key", "他连着三次说项目要黄", MemoryKind::Event, now)
-            .expect("valid trace");
-        let strength = EncodingStrength::compute(maximal(), EncodingTuning::default());
-        let draft = promoted_draft(&trace, trace.summary(), strength, now).expect("valid draft");
+        let TraceAbsorption::Accumulating(trace) = absorb(
+            None,
+            &TraceObservation {
+                scope,
+                key: "key".to_owned(),
+                summary: "他连着三次说项目要黄".to_owned(),
+                kind: MemoryKind::Event,
+                evidence: maximal(),
+                occurred_at: now,
+            },
+            now,
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation") else {
+            panic!("吸收只负责累积");
+        };
+        let draft = promoted_draft(&trace, trace.summary(), now).expect("valid draft");
         draft.validate().expect("升格出来的草稿必须自洽");
         assert_eq!(draft.scope(), scope);
         assert_eq!(draft.kind(), MemoryKind::Event);

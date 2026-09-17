@@ -65,6 +65,13 @@ const MAX_EXPECTATION_NOTE_SCOPES: usize = 1_024;
 /// 它只服务一件事：预期落空时，那笔情绪增量要落在这个人头上。没有它，
 /// "等的人没来"就只会改一处内部压力，而不会真的改变她面对这个人时的情绪。
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
+/// 一轮最多列出多少条痕迹来找同一条。
+const MAX_MEMORY_TRACE_LIST: usize = crate::MAX_MEMORY_TRACE_LIST;
+/// 找同一条痕迹时往前看多久。
+///
+/// 它比 `TraceTuning::trace_retention` 宽，是为了"读不到就当没有"这件事尽量少发生：
+/// 落在窗口外的痕迹本来也快到期了。
+const MEMORY_TRACE_LOOKBACK_DAYS: i64 = 120;
 /// 一轮最多带几条分域可靠性读数进规划输入（见 `crate::calibration`）。
 const MAX_CALIBRATION_RECORDS: usize = crate::MAX_CALIBRATION_RECORDS;
 /// 一轮最多带几条尚未消退的预测误差进提示词。
@@ -603,6 +610,14 @@ pub struct CognitiveRuntime {
     world_confidence: Option<InstalledCalibrationSource>,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
     tool_domains: HashMap<String, String>,
+    /// 痕迹这一层的判据表。
+    trace_tuning: crate::TraceTuning,
+    /// 这一轮已经吸收过痕迹的事件。
+    ///
+    /// 两条 planner 路径（planning-only 与带动作的那条）都会装配一次输入，
+    /// 没有这个标记时同一件事会被吸收两次——"连着刷三句算一次"的防抖是对
+    /// **同类事件之间**的，拦不住"同一个事件走了两条路"。
+    traced_events: HashSet<EventId>,
     /// 情绪演化的**唯一入口**（见 [`crate::AffectTransition`]）。
     affect_transition: crate::AffectTransition,
     /// 尚未消退的预测误差。预期一结算就从控制器里移除（那是配额管理），
@@ -824,6 +839,8 @@ impl CognitiveRuntime {
                 calibration: crate::CalibrationLedger::default(),
                 world_confidence: None,
                 tool_domains: HashMap::new(),
+                trace_tuning: crate::TraceTuning::default(),
+                traced_events: HashSet::new(),
                 predictions: crate::ExpectationLedger::default(),
                 pending_prediction_affect: HashMap::new(),
                 affect_transition: crate::AffectTransition::default(),
@@ -1294,10 +1311,15 @@ impl CognitiveRuntime {
             prediction_pressure: self.predictions.pressure_for(&scope, now),
             now,
         });
-        let encoding = self.encoding_strength(event, attention, input, &assessment, now);
+        let evidence = self.encoding_evidence(event, attention, input, &assessment, now);
+        let encoding = crate::EncodingStrength::compute(
+            evidence,
+            self.expression.parameters().memory_encoding,
+        );
         Some(ExpressionPass {
             assessment,
             encoding,
+            encoding_evidence: evidence,
         })
     }
 
@@ -1306,15 +1328,14 @@ impl CognitiveRuntime {
     /// 它不写库——记忆的写入仍然走宿主那条 `remember` 通道——但"记不记、记多重"
     /// 从模型手里拿了回来：`PlannerInput.encoding` 里那个数字是这里算的，
     /// `None` 就是"这次不值得记"。
-    fn encoding_strength(
+    fn encoding_evidence(
         &self,
         event: &WorldEvent,
         attention: AttentionResult,
         input: &PlannerInput,
         assessment: &ExpressionAssessment,
         now: DateTime<Utc>,
-    ) -> crate::EncodingStrength {
-        let tuning = self.expression.parameters().memory_encoding;
+    ) -> crate::EncodingEvidence {
         let scope = executive_scope_for_event(event);
         let repetition = repeated_in_conversation(input, event);
         let repeat_signal = (repetition as f32 / MAX_REPEATS_FOR_ENCODING as f32).clamp(0.0, 1.0);
@@ -1323,7 +1344,7 @@ impl CognitiveRuntime {
             .first()
             .map_or(0.0, crate::OpenLoopActivation::activation);
         let relation = input.relation;
-        let evidence = crate::EncodingEvidence {
+        crate::EncodingEvidence {
             attention: f32::from(attention.salience) / 100.0,
             // 她已经等了很久、这话正好接上，或者刚刚原样说过一遍——三种都
             // 说明它不新。新颖度不是"重不重要"，是"这件事有没有给她新信息"。
@@ -1343,8 +1364,7 @@ impl CognitiveRuntime {
                     .clamp(0.0, 1.0)
             }),
             repetition,
-        };
-        crate::EncodingStrength::compute(evidence, tuning)
+        }
     }
 
     /// 把一次"想说但现在不说"落成一件未结之事。
@@ -1385,6 +1405,94 @@ impl CognitiveRuntime {
                 .with_due_at(due_at)
                 .with_source_message_id(event.source_message_id());
             let _ = services.open_loops.create(&draft).await;
+        }
+    }
+
+    /// 把这一轮的经历**喂进痕迹账本**。
+    ///
+    /// 这是 `attention → memory trace → long-term consolidation` 的中间那一跳：
+    /// 它**不写记忆**，只累积"这件事最近老在发生"。成熟与否由
+    /// [`crate::MemoryTrace::is_ripe`] 回答，而升格是一次记忆写入，发生在宿主的
+    /// 反思节拍上（[`crate::settle`]）——写记忆有代价，不该由每条消息的热路径触发。
+    ///
+    /// 已经升格过的那一片走**强化**：抬那条已有的记忆，不再写第二条。
+    async fn absorb_memory_trace(&mut self, event: &WorldEvent, pass: &ExpressionPass) {
+        if !self.traced_events.insert(event.id()) {
+            return;
+        }
+        // 痕迹挂在她名下：会话作用域的事件挂会话，其余按人。
+        let scope = match event.scope() {
+            EventScope::Conversation { conversation_id } => {
+                crate::MemoryScope::Conversation(conversation_id)
+            }
+            EventScope::Person { person_id } => crate::MemoryScope::Person(person_id),
+            EventScope::Goal { .. } | EventScope::Global => return,
+        };
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let summary = trace_summary(event);
+        if summary.trim().is_empty() {
+            return;
+        }
+        let key = crate::trace_key(&summary);
+        if key.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let existing = match crate::MemoryTraceStore::list(
+            services.memory_traces.as_ref(),
+            &[scope],
+            now - chrono::Duration::days(MEMORY_TRACE_LOOKBACK_DAYS),
+            MAX_MEMORY_TRACE_LIST,
+        )
+        .await
+        {
+            Ok(listed) => listed.into_iter().find(|trace| trace.key() == key),
+            // 读不到就这一轮不吸收：拿"没有痕迹"当起点会把它从零重算，
+            // 而库里那条真实的累计量会被覆盖成一小截。
+            Err(_) => return,
+        };
+        let observation = crate::TraceObservation {
+            scope,
+            key,
+            summary,
+            kind: crate::MemoryKind::Event,
+            evidence: pass.encoding_evidence,
+            occurred_at: now,
+        };
+        let Ok(absorption) = crate::absorb(
+            existing.as_ref(),
+            &observation,
+            now,
+            self.trace_tuning,
+            self.expression.parameters().memory_encoding,
+        ) else {
+            return;
+        };
+        match absorption {
+            crate::TraceAbsorption::Accumulating(trace)
+            | crate::TraceAbsorption::Debounced(trace) => {
+                let _ =
+                    crate::MemoryTraceStore::upsert(services.memory_traces.as_ref(), &trace).await;
+            }
+            crate::TraceAbsorption::Reinforced {
+                trace,
+                memory_id,
+                gain,
+            } => {
+                // 强化先于记账：抬不动那条记忆时痕迹仍要如实记下"又发生了一次"，
+                // 否则下一次还会照着同一个数再试。
+                let _ = crate::ports::MemoryStore::reinforce(
+                    services.memory.as_ref(),
+                    scope,
+                    memory_id,
+                    gain,
+                )
+                .await;
+                let _ =
+                    crate::MemoryTraceStore::upsert(services.memory_traces.as_ref(), &trace).await;
+            }
         }
     }
 
@@ -2194,6 +2302,7 @@ impl CognitiveRuntime {
             input = input
                 .with_encoding(pass.encoding)
                 .with_expression(pass.assessment.brief().clone());
+            self.absorb_memory_trace(&planner_event, pass).await;
         }
         if !self.claim_task_round(&planner_event) {
             return Ok(observed_without_planning(observation));
@@ -2316,6 +2425,7 @@ impl CognitiveRuntime {
             input = input
                 .with_encoding(pass.encoding)
                 .with_expression(pass.assessment.brief().clone());
+            self.absorb_memory_trace(&planner_event, pass).await;
         }
         if !self.claim_task_round(&planner_event) {
             // The task has taken all the steps it is allowed. Let it settle
@@ -3417,6 +3527,9 @@ impl CognitiveRuntime {
 struct ExpressionPass {
     assessment: ExpressionAssessment,
     encoding: crate::EncodingStrength,
+    /// 折出 `encoding` 的那份证据。痕迹那一层直接复用它——重算一次会让两层
+    /// 对"这一轮是什么"有两份可能分叉的看法。
+    encoding_evidence: crate::EncodingEvidence,
 }
 
 /// 一次判定落进决策账本时用的理由标签。
@@ -3436,6 +3549,26 @@ fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::Executive
             ExpressionSilenceReason::DailyLimitReached => Tag::ExpressionDailyLimitReached,
             ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
         }],
+    }
+}
+
+/// 这一轮经历了什么——痕迹那一层要的那一句话。
+///
+/// 它**由 Core 从事件本身折出来**，不是模型写的：痕迹的键要稳定，才能把
+/// "同一件事"认出来，而模型的措辞每次都会变（见 `trace_key`）。
+fn trace_summary(event: &WorldEvent) -> String {
+    if let Some(text) = event.kind().message_text() {
+        return text
+            .trim()
+            .chars()
+            .take(crate::MAX_MEMORY_TRACE_SUMMARY_CHARS)
+            .collect();
+    }
+    match event.kind() {
+        WorldEventKind::HostDeclared(host) => host.summary().to_owned(),
+        WorldEventKind::ToolCompleted(tool) => format!("{} 完成", tool.operation),
+        WorldEventKind::ToolFailed(tool) => format!("{} 失败", tool.operation),
+        _ => String::new(),
     }
 }
 
@@ -11933,6 +12066,191 @@ mod tests {
                 .any(|record| record.scope().name() == "web.search"),
             "她最近在哪个工具上不准，规划必须看得见"
         );
+    }
+
+    /// **同一件事连着发生，第二次是强化那条记忆，不是再写一条。**
+    ///
+    /// 这条测试走的是生产路径：一个会话里同一条消息来两次，第二次让痕迹那层
+    /// 认出"同一件事又发生了"。它守的是 `memory_trace::absorb` 在运行时里的接线
+    /// ——痕迹账本读得到、吸收落得下、强化打到那条已有的记忆上。
+    #[tokio::test]
+    async fn a_recurring_experience_reinforces_instead_of_duplicating() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingTraceStore {
+            traces: Mutex<Vec<crate::MemoryTrace>>,
+        }
+
+        impl crate::MemoryTraceStore for RecordingTraceStore {
+            fn list<'a>(
+                &'a self,
+                _scopes: &'a [crate::MemoryScope],
+                _since: chrono::DateTime<Utc>,
+                _limit: usize,
+            ) -> crate::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+                Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
+            }
+
+            fn upsert<'a>(
+                &'a self,
+                trace: &'a crate::MemoryTrace,
+            ) -> crate::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+                Box::pin(async move {
+                    let mut traces = self.traces.lock().expect("traces lock");
+                    traces.retain(|existing| existing.key() != trace.key());
+                    traces.push(trace.clone());
+                    Ok(trace.clone())
+                })
+            }
+
+            fn delete(
+                &self,
+                _scope: crate::MemoryScope,
+                key: &str,
+            ) -> crate::ports::MemoryTraceStoreFuture<'_, bool> {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    let mut traces = self.traces.lock().expect("traces lock");
+                    let before = traces.len();
+                    traces.retain(|trace| trace.key() != key);
+                    Ok(traces.len() != before)
+                })
+            }
+        }
+
+        /// 记下每一次强化请求。
+        #[derive(Default)]
+        struct RecordingReinforceStore {
+            reinforcements: Mutex<Vec<(crate::MemoryId, u8)>>,
+        }
+
+        impl MemoryStore for RecordingReinforceStore {
+            fn remember<'a>(
+                &'a self,
+                draft: &'a MemoryDraft,
+            ) -> crate::ports::MemoryStoreFuture<'a, Memory> {
+                Box::pin(async move {
+                    Memory::from_draft(crate::MemoryId::new(), draft, Utc::now()).map_err(|error| {
+                        crate::MemoryStoreError::InvalidRequest {
+                            reason: error.to_string(),
+                        }
+                    })
+                })
+            }
+
+            fn recall<'a>(
+                &'a self,
+                _query: &'a MemoryQuery,
+            ) -> crate::ports::MemoryStoreFuture<'a, Vec<Memory>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn forget(
+                &self,
+                _scope: crate::MemoryScope,
+                _id: crate::MemoryId,
+            ) -> crate::ports::MemoryStoreFuture<'_, bool> {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn reinforce(
+                &self,
+                _scope: crate::MemoryScope,
+                id: crate::MemoryId,
+                gain: u8,
+            ) -> crate::ports::MemoryStoreFuture<'_, bool> {
+                Box::pin(async move {
+                    self.reinforcements
+                        .lock()
+                        .expect("reinforcement lock")
+                        .push((id, gain));
+                    Ok(true)
+                })
+            }
+        }
+
+        let conversation_id = ConversationId::new();
+        let person = PersonId::new();
+        let traces = Arc::new(RecordingTraceStore::default());
+        let memories = Arc::new(RecordingReinforceStore::default());
+        let services = CoreServices::new(Arc::new(FakeModel))
+            .with_memory(memories.clone())
+            .with_memory_traces(traces.clone());
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, _, _) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+        let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+
+        // 第一轮：留下一条痕迹。
+        let first = spoken_message(
+            conversation_id,
+            person,
+            ConversationKind::Direct,
+            "项目又延期了",
+        );
+        let _ = runtime
+            .process_event_with_planner_and_actions(first, &arbiter, &FakeActionPort)
+            .await
+            .expect("第一轮不该失败");
+        let recorded = traces.traces.lock().expect("traces lock").clone();
+        assert_eq!(recorded.len(), 1, "一件事该留下一条痕迹");
+        assert_eq!(recorded[0].reinforcements(), 1);
+
+        // 第二轮：把这条痕迹当成"早就升格过"，看下一句同类的话会不会走强化。
+        let memory_id = crate::MemoryId::new();
+        let mut promoted = recorded[0].clone().marked_promoted(memory_id);
+        promoted = crate::MemoryTrace::restore(
+            promoted.scope(),
+            promoted.key(),
+            promoted.summary(),
+            promoted.kind(),
+            promoted.stored_activation(),
+            promoted.strongest(),
+            promoted.reinforcements(),
+            promoted.first_seen(),
+            // 把最后活跃时间推远，越过防抖窗口。
+            promoted.last_seen() - chrono::Duration::minutes(10),
+            promoted.promoted(),
+            promoted.version(),
+        )
+        .expect("valid trace");
+        traces
+            .traces
+            .lock()
+            .expect("traces lock")
+            .retain(|trace| trace.key() != promoted.key());
+        traces
+            .traces
+            .lock()
+            .expect("traces lock")
+            .push(promoted.clone());
+        // 会话里的历史也推远一点，免得落到同一秒。
+        let second = spoken_message(
+            conversation_id,
+            person,
+            ConversationKind::Direct,
+            "项目又延期了",
+        );
+        let _ = runtime
+            .process_event_with_planner_and_actions(second, &arbiter, &FakeActionPort)
+            .await
+            .expect("第二轮不该失败");
+
+        let reinforcements = memories
+            .reinforcements
+            .lock()
+            .expect("reinforcement lock")
+            .clone();
+        assert_eq!(
+            reinforcements.len(),
+            1,
+            "第二句该走强化，而不是再写一条记忆：{reinforcements:?}"
+        );
+        assert_eq!(reinforcements[0].0, memory_id, "抬的是那条已有的记忆");
+        assert!(reinforcements[0].1 > 0);
     }
 
     /// **MustHandle 是独立的硬约束层：认知模型判沉默也吞不掉它。**
