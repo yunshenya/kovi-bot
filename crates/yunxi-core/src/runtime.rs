@@ -1105,7 +1105,6 @@ impl CognitiveRuntime {
             goals: &[],
             pending_expectations: self.executive.pending_expectation_count_for(&scope),
             pending_expectation_ids: &[],
-            conversation: None,
             prediction_pressure: self.predictions.pressure_for(&scope, now),
             thought_pressure: crate::thought::expression_pressure(
                 &self.offline_thoughts,

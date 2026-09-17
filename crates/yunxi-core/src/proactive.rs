@@ -507,8 +507,6 @@ pub struct InitiativeContext<'a> {
     /// 这个人名下没结算的预期条数与具体所指。
     pub pending_expectations: usize,
     pub pending_expectation_ids: &'a [crate::ExpectationId],
-    /// 她跟他的会话快照（有的话）。
-    pub conversation: Option<&'a crate::ConversationSnapshot>,
     /// 这个作用域里尚未消退的预测误差压力。
     pub prediction_pressure: f32,
     /// 她此刻那些念头折出来的压力（见 [`crate::thought::expression_pressure`]）。
@@ -659,7 +657,9 @@ impl ProactiveSystem {
                     goals: state.goals,
                     pending_expectations: state.pending_expectations,
                     pending_expectation_ids: state.pending_expectation_ids,
-                    conversation: state.conversation,
+                    // 主动开口这条路上没有"当前会话"：落点是一个人，不是一段对话
+                    // （发起之后落在哪个会话由动作自己决定）。
+                    conversation: None,
                     prediction_pressure: state.prediction_pressure,
                     thought_pressure: state.thought_pressure,
                     now,
