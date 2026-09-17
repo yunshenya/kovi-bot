@@ -673,6 +673,34 @@ impl SelfModel {
         now: DateTime<Utc>,
         consolidation_weight: f32,
     ) -> Result<SelfModel, MindValidationError> {
+        self.with_consolidated_and_limitations(
+            now,
+            consolidation_weight,
+            std::iter::empty::<String>(),
+        )
+    }
+
+    /// 一次巩固：把"这次所见"与"新学到的局限"合进**同一次**修订。
+    ///
+    /// 存在的理由是一条契约，不是图方便：存储要求"带上去的版本必须**正好**是库里
+    /// 那个 + 1"（乐观并发），而 [`Self::with_consolidated`] 与
+    /// [`Self::with_learned_limitation`] 每调一次都会 +1。宿主把两者串起来再存
+    /// 一次，版本就成了 +2——`put` 被如实拒成 `VersionConflict`，于是**自我模型
+    /// 永久冻结**：局限永远落不进去、去重分支永不命中，它自己不会好。
+    ///
+    /// 所以要有一条"一次修订"的入口：批内做完所有改动，只抬一次版本。
+    /// 已经有过的局限不会重复添加（与 [`Self::with_learned_limitation`] 同规矩），
+    /// 列表满时也不再学新的——两者都只是**少改一点**，不影响版本仍然 +1。
+    pub fn with_consolidated_and_limitations<I, S>(
+        &self,
+        now: DateTime<Utc>,
+        consolidation_weight: f32,
+        limitations: I,
+    ) -> Result<SelfModel, MindValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         let weight = consolidation_weight.clamp(0.0, 1.0);
         let traits = self
             .traits
@@ -693,11 +721,25 @@ impl SelfModel {
             self.values.independence(),
             self.values.playfulness(),
         )?;
+        let mut learned = self.limitations.clone();
+        for description in limitations {
+            let limitation = SelfLimitation::new(description)?;
+            if learned
+                .iter()
+                .any(|current| current.description() == limitation.description())
+            {
+                continue;
+            }
+            if learned.len() >= MAX_SELF_LIMITATIONS {
+                break;
+            }
+            learned.push(limitation);
+        }
         Self::assembled(
             self.identity.clone(),
             traits,
             values,
-            self.limitations.clone(),
+            learned,
             self.long_term_goals.clone(),
             self.beliefs.clone(),
             self.source,
@@ -1161,6 +1203,54 @@ mod learned_limitation_tests {
         assert!(
             (*confidence - 0.4).abs() < f32::EPSILON,
             "把握必须跟着一起出去：读的人才知道这是定论还是隐约觉得"
+        );
+    }
+
+    /// **一次巩固只抬一次版本，哪怕同时学了好几条局限。**
+    ///
+    /// 存储的乐观并发契约是"带上去的版本必须**正好**是库里那个 + 1"。宿主以前的
+    /// 写法是 `with_consolidated(..)` 之后再循环 `with_learned_limitation(..)`，
+    /// 每个组合子各自 +1，于是一次巩固得到 +2 或 +3：`put` 被如实拒成
+    /// `VersionConflict`，**局限永远落不进去**，去重分支也永不命中，自我模型就此
+    /// 永久冻结且不会自愈。这条测试把"一次修订 = +1"钉死在 Core 侧。
+    #[test]
+    fn one_consolidation_bumps_the_version_exactly_once() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let before = seed.version();
+
+        let consolidated = seed
+            .with_consolidated_and_limitations(
+                now,
+                0.5,
+                ["我在需要多步的任务上容易用尽步数", "我不擅长同时跟两件事"],
+            )
+            .expect("consolidation stays valid");
+
+        assert_eq!(
+            consolidated.version(),
+            before + 1,
+            "一次巩固只能抬一次版本，否则宿主那一次 put 必然 VersionConflict"
+        );
+        assert_eq!(
+            consolidated.limitations().len(),
+            seed.limitations().len() + 2,
+            "两条局限都要真的学进去"
+        );
+
+        // 同样的两条再来一次：不重复添加，但版本仍然 +1（这是一次真实的修订）。
+        let again = consolidated
+            .with_consolidated_and_limitations(
+                now,
+                0.5,
+                ["我在需要多步的任务上容易用尽步数", "我不擅长同时跟两件事"],
+            )
+            .expect("consolidation stays valid");
+        assert_eq!(again.version(), before + 2);
+        assert_eq!(
+            again.limitations().len(),
+            consolidated.limitations().len(),
+            "同一句话不该被学第二遍"
         );
     }
 

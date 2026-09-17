@@ -19,6 +19,20 @@
 //! `schema::lock` 拿建表锁（`CREATE TABLE IF NOT EXISTS` 在多进程下不是无竞争的），
 //! 且 `activation` **读取时按流逝时间衰减但不写回**，由下一次吸收把衰减后的值
 //! 带进库里。
+//!
+
+/// 按作用域批量删痕迹的语句。
+///
+/// **只此一份**：端口实现（`delete_scopes`）与数据擦除路径
+///（`identity_store` 的 `delete_memory_traces_for`）都用它。两处各写一条 SQL
+/// 迟早会漂开，而这一条漂开的后果是"擦除报成功、原文还在库里"。
+///
+/// `Global` 作用域的 `scope_id` 是 NULL，元组比较会把 NULL 判成未知，所以这里
+/// 用 `UNNEST ... AS target(kind, id)` 加逐列 `IS NOT DISTINCT FROM`。
+pub(super) const DELETE_TRACES_BY_SCOPES: &str = "DELETE FROM yunxi_memory_traces AS trace
+     USING UNNEST($1::text[], $2::uuid[]) AS target(kind, id)
+     WHERE trace.scope_kind = target.kind
+       AND trace.scope_id IS NOT DISTINCT FROM target.id";
 
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
@@ -278,6 +292,41 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
             .await
             .map_err(|error| TraceError::Store(error.to_string()))?;
             Ok(result.rows_affected() > 0)
+        })
+    }
+
+    /// 按作用域批量删——**数据擦除走的是这一条**。
+    ///
+    /// 一条 `DELETE ... WHERE (scope_kind, scope_id) IN (...)`，而不是按 key 循环：
+    /// 擦除是隐私面，中途失败把几行原文留在库里，比慢一点严重得多。
+    /// `Global` 作用域的 `scope_id` 是 NULL，而 `UNNEST` 出来的行与原表做元组比较
+    /// 时 NULL 不等于 NULL——所以这里用 `IS NOT DISTINCT FROM` 的等价写法在子查询里
+    /// 先把目标行选出来。擦除路径实际上只会传 person / conversation 两种作用域，
+    /// 但把 Global 一起兜住，免得将来有人扩了调用方才发现这一格是空的。
+    fn delete_scopes<'a>(
+        &'a self,
+        scopes: &'a [MemoryScope],
+    ) -> yunxi_core::ports::MemoryTraceStoreFuture<'a, usize> {
+        Box::pin(async move {
+            if scopes.is_empty() {
+                return Ok(0);
+            }
+            let mut scope_kinds = Vec::with_capacity(scopes.len());
+            let mut scope_ids = Vec::with_capacity(scopes.len());
+            for scope in scopes {
+                let (kind, id) = super::schema::scope_parts(*scope);
+                scope_kinds.push(kind.to_owned());
+                scope_ids.push(id);
+            }
+            // `UNNEST(...) AS target(kind, id)` 之后用 `IS NOT DISTINCT FROM` 逐列比较：
+            // 元组 `IN` 会把 NULL 判成未知，Global 的痕迹就一条都删不掉。
+            let result = query(DELETE_TRACES_BY_SCOPES)
+                .bind(&scope_kinds)
+                .bind(&scope_ids)
+                .execute(&self.pool)
+                .await
+                .map_err(|error| TraceError::Store(error.to_string()))?;
+            Ok(usize::try_from(result.rows_affected()).unwrap_or(usize::MAX))
         })
     }
 }

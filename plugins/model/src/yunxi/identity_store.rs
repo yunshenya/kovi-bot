@@ -1,4 +1,5 @@
 use super::delivery_ledger::{delete_group_domain_rows, delete_person_domain_rows};
+use super::memory_trace_store::DELETE_TRACES_BY_SCOPES;
 use super::owner_lock::{self, DurableOwner};
 use super::world_model::ShadowScope;
 use chrono::{DateTime, Utc};
@@ -36,6 +37,11 @@ pub(crate) struct PersonDomainDeletion {
     pub(crate) message_mappings: u64,
     pub(crate) delivery_ledger: u64,
     pub(crate) memories: u64,
+    /// 痕迹表删掉的行数。
+    ///
+    /// 痕迹存的是**原文摘要**（`summary`）与作用域 UUID，而且没有外键级联；不单独
+    /// 计数，擦除回执就看不出"这两本账里有一本没擦"。
+    pub(crate) memory_traces: u64,
     pub(crate) open_loops: u64,
     pub(crate) affect_states: u64,
     pub(crate) relations: u64,
@@ -127,12 +133,45 @@ impl PersonDomainDeletion {
             + self.message_mappings
             + self.delivery_ledger
             + self.memories
+            + self.memory_traces
             + self.open_loops
             + self.affect_states
             + self.relations
             + self.goals
             + self.world_model
     }
+}
+
+/// 痕迹表里这些作用域的行一并删掉。
+///
+/// 痕迹（`yunxi_memory_traces`）存的是**原文摘要**与作用域 UUID，而且没有外键
+/// 级联：不显式删，被删者的痕迹会一直留在库里，`promoted_memory_id` 还会指向一条
+/// 已经不在的记忆。这是隐私面，必须与 `yunxi_memories` 在同一批里删掉，并把行数
+/// 如实计进擦除回执。
+///
+/// SQL 与端口实现共用一份（[`DELETE_TRACES_BY_SCOPES`]）：两处各写一条迟早会漂开，
+/// 而这一条漂开的后果正是"回执说擦干净了、原文还在库里"。
+async fn delete_memory_traces_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    scopes: &[MemoryScope],
+) -> Result<u64, IdentityStoreError> {
+    if scopes.is_empty() {
+        return Ok(0);
+    }
+    let mut scope_kinds = Vec::with_capacity(scopes.len());
+    let mut scope_ids = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let (kind, id) = super::schema::scope_parts(*scope);
+        scope_kinds.push(kind.to_owned());
+        scope_ids.push(id);
+    }
+    let result = query(DELETE_TRACES_BY_SCOPES)
+        .bind(&scope_kinds)
+        .bind(&scope_ids)
+        .execute(&mut **transaction)
+        .await
+        .map_err(IdentityStoreError::storage)?;
+    Ok(result.rows_affected())
 }
 
 impl PostgresIdentityStore {
@@ -961,6 +1000,18 @@ impl PostgresIdentityStore {
                     .await
                     .map_err(IdentityStoreError::storage)?
                     .rows_affected();
+            // 痕迹与记忆是两本账，但擦除必须一起擦：痕迹里存的是**原文摘要**，
+            // 而且它没有外键级联，漏掉这一句就是"回执说擦干净了、原文还在库里"。
+            // 命中的作用域既包括这个人本身，也包括他名下的直接会话。
+            let mut trace_scopes = vec![MemoryScope::Person(PersonId::from_uuid(person_id))];
+            trace_scopes.extend(
+                conversation_ids
+                    .iter()
+                    .copied()
+                    .map(|id| MemoryScope::Conversation(ConversationId::from_uuid(id))),
+            );
+            deleted.memory_traces +=
+                delete_memory_traces_for(&mut transaction, &trace_scopes).await?;
             deleted.open_loops +=
                 query("DELETE FROM yunxi_open_loops WHERE owner_kind = 'person' AND owner_id = $1")
                     .bind(person_id)
@@ -1013,6 +1064,14 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?
             .rows_affected();
+            // 会话名下的痕迹同批删掉（同样存着原文摘要、同样没有外键级联）。
+            deleted.memory_traces += delete_memory_traces_for(
+                &mut transaction,
+                &[MemoryScope::Conversation(ConversationId::from_uuid(
+                    *conversation_id,
+                ))],
+            )
+            .await?;
             deleted.open_loops += query(
                 "DELETE FROM yunxi_open_loops
                  WHERE owner_kind = 'conversation' AND owner_id = $1",
@@ -1226,6 +1285,14 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?
             .rows_affected();
+            // 群会话名下的痕迹同批删掉（存着原文摘要、没有外键级联）。
+            deleted += delete_memory_traces_for(
+                &mut transaction,
+                &[MemoryScope::Conversation(ConversationId::from_uuid(
+                    conversation_id,
+                ))],
+            )
+            .await?;
             deleted += query(
                 "DELETE FROM yunxi_open_loops
                  WHERE owner_kind = 'conversation' AND owner_id = $1",
@@ -3497,6 +3564,29 @@ mod tests {
                     .await
                     .expect("应创建测试 memory");
                 }
+                // 痕迹表也各来一条：它存的是**原文摘要**，且没有外键级联，所以
+                // "擦除有没有擦到它"必须被钉住，而不是靠"记忆删了痕迹自然也删了"。
+                for (scope_kind, scope_id) in [
+                    ("person", person_uuid),
+                    ("conversation", first_conversation_uuid),
+                    ("conversation", second_conversation_uuid),
+                    ("conversation", alias_conversation_uuid),
+                    ("conversation", matrix_conversation_uuid),
+                    ("conversation", group_conversation_uuid),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_memory_traces
+                            (scope_kind, scope_id, trace_key, summary, kind,
+                             first_seen, last_seen)
+                         VALUES ($1, $2, $3, 'deletion test trace', 'fact', NOW(), NOW())",
+                    )
+                    .bind(scope_kind)
+                    .bind(scope_id)
+                    .bind(Uuid::new_v4().to_string())
+                    .execute(&pool)
+                    .await
+                    .expect("应创建测试 memory trace");
+                }
                 for (owner_kind, owner_id) in [
                     ("person", person_uuid),
                     ("conversation", first_conversation_uuid),
@@ -3595,11 +3685,14 @@ mod tests {
                 assert_eq!(deleted.message_mappings, 4);
                 assert_eq!(deleted.delivery_ledger, 1);
                 assert_eq!(deleted.memories, 5);
+                // 痕迹与记忆命中同一批作用域：person + 4 个直接会话（群会话不在这
+                // 次擦除范围里，它的那条痕迹必须活下来，见下面的保留断言）。
+                assert_eq!(deleted.memory_traces, 5);
                 assert_eq!(deleted.open_loops, 5);
                 assert_eq!(deleted.affect_states, 1);
                 assert_eq!(deleted.relations, 1);
                 assert_eq!(deleted.goals, 5);
-                assert_eq!(deleted.total(), 33);
+                assert_eq!(deleted.total(), 38);
 
                 for (table, column, id) in [
                     ("yunxi_persons", "id", person_uuid),
@@ -3630,6 +3723,7 @@ mod tests {
                 );
                 for (table, owner_column) in [
                     ("yunxi_memories", "scope_id"),
+                    ("yunxi_memory_traces", "scope_id"),
                     ("yunxi_open_loops", "owner_id"),
                     ("yunxi_goals", "owner_id"),
                     ("yunxi_message_mappings", "conversation_id"),
@@ -3647,6 +3741,7 @@ mod tests {
 
                 for (table, owner_column) in [
                     ("yunxi_memories", "scope_id"),
+                    ("yunxi_memory_traces", "scope_id"),
                     ("yunxi_open_loops", "owner_id"),
                     ("yunxi_goals", "owner_id"),
                     ("yunxi_message_mappings", "conversation_id"),

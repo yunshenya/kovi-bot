@@ -3515,13 +3515,11 @@ fn advance_self_model(
     now: chrono::DateTime<chrono::Utc>,
     weight: f32,
 ) -> Result<yunxi_core::SelfModel, yunxi_core::MindValidationError> {
-    let mut model = current.with_consolidated(now, weight)?;
-    for learned in learned_limitations(evidence) {
-        // Idempotent: a limitation already stated in these words is not added
-        // again, so noticing the same pattern every day does not fill the list.
-        model = model.with_learned_limitation(now, learned)?;
-    }
-    Ok(model)
+    // **一次修订、一次版本自增。** 存储的乐观并发契约是"带上去的版本必须正好是
+    // 库里那个 + 1"，而两个 `with_*` 组合子各自都会 +1：串起来再存一次就变成 +2，
+    // `put` 会被如实拒成 `VersionConflict`，于是自我模型永久冻结——局限永远落不
+    // 进去，去重分支永不命中，自己不会好。所以走 Core 那条"一次修订"的入口。
+    current.with_consolidated_and_limitations(now, weight, learned_limitations(evidence))
 }
 
 /// How a tally of unfinished work turns into something she knows about herself.
@@ -4343,7 +4341,11 @@ mod tests {
         )
         .expect("valid model");
         assert_eq!(quiet.limitations().len(), seeded);
-        assert!(quiet.version() > seed.version(), "巩固本身照常发生");
+        assert_eq!(
+            quiet.version(),
+            seed.version() + 1,
+            "巩固本身照常发生，而且**只抬一次版本**：存储的乐观并发要求正好 +1"
+        );
 
         // 成了模式：多出一条，而且是能指导行为的措辞。
         let learned = advance_self_model(
@@ -4357,6 +4359,12 @@ mod tests {
         )
         .expect("valid model");
         assert_eq!(learned.limitations().len(), seeded + 1);
+        assert_eq!(
+            learned.version(),
+            seed.version() + 1,
+            "学到一条局限也只是一次修订：+2 会让 put 被 VersionConflict 拒掉，\
+             于是局限永远落不进去、自我模型永久冻结"
+        );
         let written = learned
             .limitations()
             .last()

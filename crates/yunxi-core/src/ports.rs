@@ -632,6 +632,15 @@ impl crate::memory_trace::MemoryTraceStore for UnavailableMemoryTraceStore {
     fn delete(&self, _scope: MemoryScope, _key: &str) -> MemoryTraceStoreFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
+
+    /// 没接端口就没有落过盘的痕迹，所以"擦掉 0 行"是**如实回答**而不是 fail-open：
+    /// 与 `delete` 一致返回 0。
+    fn delete_scopes<'a>(
+        &'a self,
+        _scopes: &'a [MemoryScope],
+    ) -> MemoryTraceStoreFuture<'a, usize> {
+        Box::pin(async { Ok(0) })
+    }
 }
 
 struct UnavailableMemoryStore;

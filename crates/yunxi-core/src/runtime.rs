@@ -14146,6 +14146,18 @@ mod tests {
                 Ok(traces.len() != before)
             })
         }
+
+        fn delete_scopes<'a>(
+            &'a self,
+            scopes: &'a [crate::MemoryScope],
+        ) -> crate::ports::MemoryTraceStoreFuture<'a, usize> {
+            Box::pin(async move {
+                let mut traces = self.traces.lock().expect("traces lock");
+                let before = traces.len();
+                traces.retain(|trace| !scopes.contains(&trace.scope()));
+                Ok(before - traces.len())
+            })
+        }
     }
 
     /// **维护那一拍把沉下去的痕迹写回库里——阈值因此真的会翻面。**
@@ -14291,6 +14303,18 @@ mod tests {
                     let before = traces.len();
                     traces.retain(|trace| trace.key() != key);
                     Ok(traces.len() != before)
+                })
+            }
+
+            fn delete_scopes<'a>(
+                &'a self,
+                scopes: &'a [crate::MemoryScope],
+            ) -> crate::ports::MemoryTraceStoreFuture<'a, usize> {
+                Box::pin(async move {
+                    let mut traces = self.traces.lock().expect("traces lock");
+                    let before = traces.len();
+                    traces.retain(|trace| !scopes.contains(&trace.scope()));
+                    Ok(before - traces.len())
                 })
             }
         }

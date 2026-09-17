@@ -1212,6 +1212,25 @@ impl EncodingStrength {
         }
         draft.with_importance(self.importance).map(Some)
     }
+
+    /// 把编码强度套到一份草稿上，**由调用方保证这条该被记住**。
+    ///
+    /// 与 [`Self::apply`] 只差一件事：它不看 `admits`。痕迹那条路要用它，因为
+    /// 两个门槛回答的是**两个不同的问题**：
+    ///
+    /// - `admits` 问的是"**单次**经历够不够重到值得单独记一条"（默认门槛 0.34）；
+    /// - `TraceTuning::promotion_threshold` 问的是"**这一类事反复出现之后**攒够了
+    ///   没有"（默认 0.9，且作用在累计激活上）。
+    ///
+    /// "轻的经历才需要攒"这条设计只有在升格时**不拿单次门槛去否累计结论**时才成立；
+    /// 否则一条每次都够不着 0.34 的经历永远停在"成熟了、却写不出去"：每一拍重新进
+    /// 计划、占掉一个升格名额，Group 分支还白烧一次模型调用。
+    ///
+    /// 重要度仍然继承那份读数（调用方给的是"最强的那一次"），所以攒出来的记忆分量
+    /// 如实偏轻——这是对的：她确实没被单独打动过，只是老提这件事。
+    pub fn apply_admitted(self, draft: MemoryDraft) -> Result<MemoryDraft, MemoryValidationError> {
+        draft.with_importance(self.importance)
+    }
 }
 
 #[cfg(test)]

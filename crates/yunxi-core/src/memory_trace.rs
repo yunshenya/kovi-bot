@@ -735,11 +735,12 @@ pub fn consolidated_draft(
     let draft = MemoryDraft::new(group.scope, group.kind, content, group.last_seen)
         .and_then(|draft| draft.with_tags(["trace", "consolidated"]))
         .map_err(|_| TraceError::InvalidSummary)?;
+    // 同 `promoted_draft`：一组痕迹被归纳出来，admission 已经由"成员都成熟了"
+    // 这个事实给出，不能再拿单次门槛否一次。
     group
         .strength
-        .apply(draft)
-        .map_err(|_| TraceError::InvalidSummary)?
-        .ok_or(TraceError::InvalidSummary)
+        .apply_admitted(draft)
+        .map_err(|_| TraceError::InvalidSummary)
 }
 
 /// 归纳出来的那一句话最多多少字符。
@@ -1011,10 +1012,13 @@ pub fn promoted_draft(
     let draft = MemoryDraft::new(trace.scope(), trace.kind(), content, occurred_at)
         .and_then(|draft| draft.with_tags(["trace"]))
         .map_err(|_| TraceError::InvalidSummary)?;
+    // 用 `apply_admitted` 而不是 `apply`：能走到这里就说明调用方已经用**痕迹自己的**
+    // 判据（`is_ripe`，作用在累计激活上）认定了它该被记住。`EncodingStrength::admits`
+    // 判的是**单次**够不够重，拿它再来否一次，等于"轻的经历才需要攒"这条设计根本
+    // 走不通——攒够了也永远写不出去。
     strength
-        .apply(draft)
-        .map_err(|_| TraceError::InvalidSummary)?
-        .ok_or(TraceError::InvalidSummary)
+        .apply_admitted(draft)
+        .map_err(|_| TraceError::InvalidSummary)
 }
 
 /// 折成"长期记忆的稳定强度"。
@@ -1120,8 +1124,19 @@ pub trait MemoryTraceStore: Send + Sync {
     /// 累计量抹掉。
     fn upsert<'a>(&'a self, trace: &'a MemoryTrace) -> MemoryTraceStoreFuture<'a, MemoryTrace>;
 
-    /// 丢掉一条（数据擦除用）。
+    /// 丢掉一条（按 `(scope, key)`）。
     fn delete(&self, scope: MemoryScope, key: &str) -> MemoryTraceStoreFuture<'_, bool>;
+
+    /// 按作用域**批量**丢掉——**这是数据擦除走的那一条**。
+    ///
+    /// [`Self::delete`] 是按 key 的单条删，擦除路径用不上它：一次擦除牵涉的不止
+    /// 一条痕迹（某个人名下的、以及他所在会话名下的都算命中），而擦除是隐私面，
+    /// 逐条循环既慢又会在半途失败时把几行原文留在库里。宿主实现应当是**一条语句**
+    /// （`DELETE ... WHERE (scope_kind, scope_id) IN (...)`）。
+    ///
+    /// 返回真正删掉的行数，供擦除回执如实汇报。**失败必须报错、不许吞掉**：
+    /// "回执说擦干净了、行还在库里"是这轮评审专门修的一类问题。
+    fn delete_scopes<'a>(&'a self, scopes: &'a [MemoryScope]) -> MemoryTraceStoreFuture<'a, usize>;
 }
 
 #[cfg(test)]
@@ -1266,6 +1281,61 @@ mod tests {
             settle(&trace, stale, tuning()),
             Some(TraceSettlement::Dropped)
         ));
+    }
+
+    /// **攒够激活的轻经历必须真的写得出去。**
+    ///
+    /// 上面那条只钉住了 `settle` 说"该升格"；真正把长期记忆造出来的是
+    /// [`promoted_draft`]，而它以前会在这里失败：`strongest` 收的是"最强的那一次"
+    /// 单次读数（`mundane()` = 0.329 < `EncodingTuning` 的单次门槛 0.34），
+    /// `EncodingStrength::apply` 对 `admits == false` 返回 `None`，于是被
+    /// `.ok_or(InvalidSummary)?` 变成一个错误——宿主那侧只记一条 debug 就 `continue`，
+    /// **这条痕迹从此每一拍都"成熟"，却永远升不了格**，还占着升格名额。
+    ///
+    /// 两个门槛回答两个不同的问题：单次够不够重（0.34）与反复出现之后攒够没有
+    /// （0.9，作用在累计激活上）。升格时只能用后者。
+    #[test]
+    fn an_accumulated_light_experience_really_becomes_a_memory() {
+        let now = Utc::now();
+        let mut trace: Option<MemoryTrace> = None;
+        let mut ripe = None;
+        for day in 0..8 {
+            let at = now + chrono::Duration::days(day);
+            let absorbed = absorb(
+                trace.as_ref(),
+                &observation("他抱怨工作", mundane()),
+                at,
+                tuning(),
+                EncodingTuning::default(),
+            )
+            .expect("valid observation");
+            let TraceAbsorption::Accumulating(next) = absorbed else {
+                panic!("吸收只负责累积：{absorbed:?}");
+            };
+            let is_ripe = next.is_ripe(at, tuning());
+            trace = Some(*next);
+            if is_ripe {
+                ripe = Some(at);
+                break;
+            }
+        }
+        let at = ripe.expect("攒够之后必须成熟");
+        let trace = trace.expect("有痕迹");
+
+        // 前提：这一次的单次读数确实够不着单次门槛——否则这条测试测不到那一格。
+        assert!(
+            !trace.strongest().admits(),
+            "夹具必须落在单次门槛之下，否则测不到\"靠累积成熟\"这条路径"
+        );
+
+        let draft = promoted_draft(&trace, "他最近老在抱怨工作", at)
+            .expect("攒够了就该写得出去，而不是被单次门槛否掉");
+        assert_eq!(draft.importance(), trace.strongest().importance());
+        assert_eq!(draft.content(), "他最近老在抱怨工作");
+        // 升格之后它不再成熟，也不再重复进计划。
+        let promoted = trace.marked_promoted(MemoryId::new());
+        assert!(!promoted.is_ripe(at, tuning()));
+        assert!(settle(&promoted, at, tuning()).is_none());
     }
 
     /// **累计有稳态：太弱的信号再怎么频繁也到不了门槛。**
