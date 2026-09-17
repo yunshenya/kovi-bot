@@ -14,10 +14,9 @@ use uuid::Uuid;
 use yunxi_core::{
     AffectState, ConversationId, ConversationKind, ConversationMember, ConversationMemberStore,
     ConversationMemberStoreError, ConversationMemberStoreFuture, ExternalConversation,
-    ExternalIdentity, Goal, GoalKind, GoalOwner, GoalState, IdentityStore, IdentityStoreError,
+    ExternalIdentity, Goal, GoalKind, GoalState, IdentityStore, IdentityStoreError,
     IdentityStoreFuture, Memory, MemoryDraft, MemoryId, MemoryKind, MemoryScope, MemoryScopeKind,
-    MessageId, OpenLoop, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, PersonId, PlatformId,
-    RelationState,
+    MessageId, OpenLoop, OpenLoopKind, OpenLoopStatus, Owner, PersonId, PlatformId, RelationState,
 };
 
 #[derive(Debug, Clone)]
@@ -332,7 +331,7 @@ impl PostgresIdentityStore {
         ensure_portable_bound("open loops", open_loops.len(), MAX_PORTABLE_OPEN_LOOPS)?;
         if open_loops
             .iter()
-            .any(|item| item.owner() != OpenLoopOwner::Person(person_id))
+            .any(|item| item.owner() != Owner::Person(person_id))
         {
             return Err(portable_error(
                 "stored open-loop owner does not match exported person",
@@ -354,7 +353,7 @@ impl PostgresIdentityStore {
         ensure_portable_bound("goals", goals.len(), MAX_PORTABLE_GOALS)?;
         if goals
             .iter()
-            .any(|goal| goal.owner() != GoalOwner::Person(person_id))
+            .any(|goal| goal.owner() != Owner::Person(person_id))
         {
             return Err(portable_error(
                 "stored goal owner does not match exported person",
@@ -2525,7 +2524,7 @@ fn validate_portable_export(export: &PortablePersonExport) -> Result<(), Identit
 
     let mut open_loop_ids = HashSet::with_capacity(export.open_loops.len());
     for item in &export.open_loops {
-        if item.owner() != OpenLoopOwner::Person(export.person_id) {
+        if item.owner() != Owner::Person(export.person_id) {
             return Err(portable_error(
                 "portable open-loop owner does not match exported person",
             ));
@@ -2540,7 +2539,7 @@ fn validate_portable_export(export: &PortablePersonExport) -> Result<(), Identit
 
     let mut goal_ids = HashSet::with_capacity(export.goals.len());
     for goal in &export.goals {
-        if goal.owner() != GoalOwner::Person(export.person_id) {
+        if goal.owner() != Owner::Person(export.person_id) {
             return Err(portable_error(
                 "portable goal owner does not match exported person",
             ));
@@ -2667,12 +2666,8 @@ fn row_to_portable_open_loop(row: &sqlx_postgres::PgRow) -> Result<OpenLoop, Ide
     let owner_id = row
         .try_get::<Option<Uuid>, _>("owner_id")
         .map_err(IdentityStoreError::storage)?;
-    let owner = match (owner_kind.as_str(), owner_id) {
-        ("person", Some(id)) => OpenLoopOwner::Person(PersonId::from_uuid(id)),
-        ("conversation", Some(id)) => OpenLoopOwner::Conversation(ConversationId::from_uuid(id)),
-        ("global", None) => OpenLoopOwner::Global,
-        _ => return Err(portable_error("stored open-loop owner is invalid")),
-    };
+    let owner = Owner::from_parts(&owner_kind, owner_id)
+        .ok_or_else(|| portable_error("stored open-loop owner is invalid"))?;
     let kind = OpenLoopKind::from_str(
         &row.try_get::<String, _>("kind")
             .map_err(IdentityStoreError::storage)?,
@@ -2791,12 +2786,8 @@ fn row_to_portable_goal(row: &sqlx_postgres::PgRow) -> Result<Goal, IdentityStor
     let owner_id = row
         .try_get::<Option<Uuid>, _>("owner_id")
         .map_err(IdentityStoreError::storage)?;
-    let owner = match (owner_kind.as_str(), owner_id) {
-        ("person", Some(id)) => GoalOwner::Person(PersonId::from_uuid(id)),
-        ("conversation", Some(id)) => GoalOwner::Conversation(ConversationId::from_uuid(id)),
-        ("global", None) => GoalOwner::Global,
-        _ => return Err(portable_error("stored goal owner is invalid")),
-    };
+    let owner = Owner::from_parts(&owner_kind, owner_id)
+        .ok_or_else(|| portable_error("stored goal owner is invalid"))?;
     let kind = parse_portable_goal_kind(
         &row.try_get::<String, _>("kind")
             .map_err(IdentityStoreError::storage)?,
@@ -3043,10 +3034,10 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
     use yunxi_core::{
-        ConversationKind, ExternalConversation, ExternalIdentity, GoalDraft, GoalKind, GoalOwner,
-        GoalStore, GoalStoreError, IdentityStoreError, MemoryDraft, MemoryKind, MemoryScope,
-        MemoryStore, MemoryStoreError, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore,
-        OpenLoopStoreError, PersonId, PlatformId,
+        ConversationKind, ExternalConversation, ExternalIdentity, GoalDraft, GoalKind, GoalStore,
+        GoalStoreError, IdentityStoreError, MemoryDraft, MemoryKind, MemoryScope, MemoryStore,
+        MemoryStoreError, OpenLoopDraft, OpenLoopKind, OpenLoopStore, OpenLoopStoreError, Owner,
+        PersonId, PlatformId,
     };
 
     async fn initialize_portable_schema(pool: &PgPool) -> PostgresIdentityStore {
@@ -4278,25 +4269,25 @@ mod tests {
                 )
                 .expect("valid conversation memory");
                 let person_open_loop = OpenLoopDraft::new(
-                    OpenLoopOwner::Person(person_id),
+                    Owner::Person(person_id),
                     OpenLoopKind::FollowUp,
                     "concurrent person open loop",
                 )
                 .expect("valid person open loop");
                 let conversation_open_loop = OpenLoopDraft::new(
-                    OpenLoopOwner::Conversation(conversation_id),
+                    Owner::Conversation(conversation_id),
                     OpenLoopKind::FollowUp,
                     "concurrent conversation open loop",
                 )
                 .expect("valid conversation open loop");
                 let person_goal = GoalDraft::new(
-                    GoalOwner::Person(person_id),
+                    Owner::Person(person_id),
                     GoalKind::Personal,
                     "concurrent person goal",
                 )
                 .expect("valid person goal");
                 let conversation_goal = GoalDraft::new(
-                    GoalOwner::Conversation(conversation_id),
+                    Owner::Conversation(conversation_id),
                     GoalKind::Conversation,
                     "concurrent conversation goal",
                 )
@@ -4472,7 +4463,7 @@ mod tests {
                 let open_loop = open_loops
                     .create(
                         &OpenLoopDraft::new(
-                            OpenLoopOwner::Person(person_id),
+                            Owner::Person(person_id),
                             OpenLoopKind::AwaitingOutcome,
                             "portable open loop",
                         )
@@ -4488,7 +4479,7 @@ mod tests {
                 let goal = goals
                     .create(
                         &GoalDraft::new(
-                            GoalOwner::Person(person_id),
+                            Owner::Person(person_id),
                             GoalKind::Project,
                             "portable goal",
                         )

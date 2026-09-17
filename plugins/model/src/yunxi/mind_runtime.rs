@@ -12,13 +12,13 @@ use yunxi_core::{
     BeliefId, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
     ConsolidationConfig, ConsolidationError, CuriosityId, CuriosityItem, CuriosityStatus, Episode,
     EpisodeId, EventId, EventPriority, EventScope, EvidenceKind, EvidencePolarity, EvidenceRef,
-    Goal, GoalOwner, GoalState, GoalStore, Interest, InterestOperation, InterestUpdateProposal,
-    Memory, MemoryQuery, MemoryScope, MemoryStore, MindDecisionProjection, MindDecisionReference,
+    Goal, GoalState, GoalStore, Interest, InterestOperation, InterestUpdateProposal, Memory,
+    MemoryQuery, MemoryScope, MemoryStore, MindDecisionProjection, MindDecisionReference,
     MindInfluenceMode, MindReasonTag, MindScope, MindServices, MindSnapshot, MindSnapshotFuture,
     MindSnapshotProvider, MindSnapshotRequest, MindSnapshotStoreProvider, MindSource, OpenLoop,
-    OpenLoopKind, OpenLoopOwner, OpenLoopStore, OpenQuestion, OpenQuestionId,
-    OpenQuestionOperation, OpenQuestionStatus, OpenQuestionUpdateProposal, PlannerInput,
-    Preference, PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
+    OpenLoopKind, OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation,
+    OpenQuestionStatus, OpenQuestionUpdateProposal, Owner, PlannerInput, Preference,
+    PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
     ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue, ReflectionQueueConfig,
     ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence, TraceContext, WorldEvent,
     WorldEventKind,
@@ -1066,22 +1066,15 @@ impl MindRuntime {
     ///
     /// 抽出来是因为"只读其中一个 store"的轻量路径（见 [`Self::load_v1_open_loops`]）
     /// 必须和完整读取用同一套映射，否则两条路会悄悄读成不同的 scope。
-    fn scope_owners(scope: MindScope) -> (MemoryScope, OpenLoopOwner, GoalOwner) {
+    fn scope_owners(scope: MindScope) -> (MemoryScope, Owner) {
         match scope {
-            MindScope::Global => (
-                MemoryScope::Global,
-                OpenLoopOwner::Global,
-                GoalOwner::Global,
-            ),
-            MindScope::Person { person_id } => (
-                MemoryScope::Person(person_id),
-                OpenLoopOwner::Person(person_id),
-                GoalOwner::Person(person_id),
-            ),
+            MindScope::Global => (MemoryScope::Global, Owner::Global),
+            MindScope::Person { person_id } => {
+                (MemoryScope::Person(person_id), Owner::Person(person_id))
+            }
             MindScope::Conversation { conversation_id } => (
                 MemoryScope::Conversation(conversation_id),
-                OpenLoopOwner::Conversation(conversation_id),
-                GoalOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
             ),
         }
     }
@@ -1101,10 +1094,10 @@ impl MindRuntime {
         let Some(services) = self.context_services.as_ref() else {
             return Vec::new();
         };
-        let (_, open_loop_owner, _) = Self::scope_owners(scope);
+        let (_, owner) = Self::scope_owners(scope);
         services
             .open_loops
-            .list(&open_loop_owner, 16)
+            .list(&owner, 16)
             .await
             .unwrap_or_else(|error| {
                 kovi::log::warn!("Yunxi Mind V1 open-loop context failed soft: {error}");
@@ -1116,7 +1109,7 @@ impl MindRuntime {
         let Some(services) = self.context_services.as_ref() else {
             return V1MindContext::default();
         };
-        let (memory_scope, open_loop_owner, goal_owner) = Self::scope_owners(scope);
+        let (memory_scope, owner) = Self::scope_owners(scope);
         let mut degraded = false;
         // 查询文本直接来自消息正文（粘贴长文、长转发都可能超过查询上限），
         // 超长时按字符边界截断——超出部分对检索没有帮助，不该让这一轮回忆整批失败。
@@ -1132,7 +1125,7 @@ impl MindRuntime {
             });
         let open_loops = services
             .open_loops
-            .list(&open_loop_owner, 16)
+            .list(&owner, 16)
             .await
             .unwrap_or_else(|error| {
                 kovi::log::warn!("Yunxi Mind V1 open-loop context failed soft: {error}");
@@ -1141,7 +1134,7 @@ impl MindRuntime {
             });
         let goals = services
             .goals
-            .list(&goal_owner, 16)
+            .list(&owner, 16)
             .await
             .unwrap_or_else(|error| {
                 kovi::log::warn!("Yunxi Mind V1 goal context failed soft: {error}");
@@ -5257,11 +5250,7 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
 
-        fn list<'a>(
-            &'a self,
-            _owner: &'a GoalOwner,
-            _limit: usize,
-        ) -> GoalStoreFuture<'a, Vec<Goal>> {
+        fn list<'a>(&'a self, _owner: &'a Owner, _limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
             Box::pin(async { Ok(Vec::new()) })
         }
     }
@@ -5330,7 +5319,7 @@ mod tests {
 
         fn list<'a>(
             &'a self,
-            owner: &'a OpenLoopOwner,
+            owner: &'a Owner,
             limit: usize,
         ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>> {
             Box::pin(async move {
@@ -6706,7 +6695,7 @@ mod tests {
             let created_at = Utc::now() - Duration::hours(3);
             let open_loop = OpenLoop::new(
                 yunxi_core::OpenLoopId::new(),
-                OpenLoopOwner::Person(person_id),
+                Owner::Person(person_id),
                 OpenLoopKind::FollowUp,
                 "你今天面试结果怎么样？",
                 created_at,

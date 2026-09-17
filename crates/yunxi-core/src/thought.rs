@@ -818,7 +818,7 @@ mod tests {
         let goal = Goal::from_draft(
             GoalId::new(),
             &crate::goal::GoalDraft::new(
-                crate::GoalOwner::Global,
+                crate::Owner::Global,
                 crate::goal::GoalKind::Personal,
                 "把那本书写完",
             )

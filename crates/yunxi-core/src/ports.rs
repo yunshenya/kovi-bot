@@ -1,11 +1,12 @@
-use crate::goal::{Goal, GoalDraft, GoalOwner};
+use crate::goal::{Goal, GoalDraft};
 use crate::identity::GoalId;
+use crate::identity::Owner;
 use crate::identity::{
     ConversationId, ConversationKind, ConversationMember, ExternalConversation, ExternalIdentity,
     OpenLoopId, PersonId,
 };
 use crate::mind::MindSnapshotProvider;
-use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopOwner};
+use crate::open_loop::{OpenLoop, OpenLoopDraft};
 use crate::planner::{AffectState, ModelBackend, RelationState};
 use crate::{Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope};
 use chrono::{DateTime, Utc};
@@ -99,7 +100,7 @@ pub trait GoalStore: Send + Sync {
         unavailable_goal_store()
     }
 
-    fn list<'a>(&'a self, _owner: &'a GoalOwner, _limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
+    fn list<'a>(&'a self, _owner: &'a Owner, _limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
         unavailable_goal_store()
     }
 
@@ -124,7 +125,7 @@ pub enum GoalStoreError {
     #[error("goal {id} was not found")]
     NotFound { id: GoalId },
     #[error("goal owner capacity exceeded (limit {limit})")]
-    CapacityExceeded { owner: GoalOwner, limit: usize },
+    CapacityExceeded { owner: Owner, limit: usize },
     #[error("goal operation conflicts with another update")]
     Conflict,
     #[error("invalid goal operation: {reason}")]
@@ -371,11 +372,8 @@ pub trait OpenLoopStore: Send + Sync {
 
     fn get<'a>(&'a self, id: OpenLoopId) -> OpenLoopStoreFuture<'a, Option<OpenLoop>>;
 
-    fn list<'a>(
-        &'a self,
-        owner: &'a OpenLoopOwner,
-        limit: usize,
-    ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>>;
+    fn list<'a>(&'a self, owner: &'a Owner, limit: usize)
+    -> OpenLoopStoreFuture<'a, Vec<OpenLoop>>;
 
     fn claim_due(&self, now: DateTime<Utc>, limit: usize)
     -> OpenLoopStoreFuture<'_, Vec<OpenLoop>>;
@@ -422,7 +420,7 @@ pub enum OpenLoopStoreError {
     #[error("open loop {id} was not found")]
     NotFound { id: OpenLoopId },
     #[error("open-loop owner capacity exceeded (limit {limit})")]
-    CapacityExceeded { owner: OpenLoopOwner, limit: usize },
+    CapacityExceeded { owner: Owner, limit: usize },
     #[error("open-loop operation conflicts with another update")]
     Conflict,
     #[error("invalid open-loop operation: {reason}")]
@@ -676,7 +674,7 @@ impl OpenLoopStore for UnavailableOpenLoopStore {
 
     fn list<'a>(
         &'a self,
-        _owner: &'a OpenLoopOwner,
+        _owner: &'a Owner,
         _limit: usize,
     ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>> {
         Box::pin(async {
@@ -814,8 +812,8 @@ mod tests {
     };
     use crate::{
         ConversationId, ConversationKind, ConversationMember, ExternalConversation,
-        ExternalIdentity, GoalDraft, GoalId, GoalKind, GoalOwner, Memory, MemoryDraft, MemoryId,
-        MemoryQuery, MemoryScope, PersonId, PlatformId,
+        ExternalIdentity, GoalDraft, GoalId, GoalKind, Memory, MemoryDraft, MemoryId, MemoryQuery,
+        MemoryScope, Owner, PersonId, PlatformId,
     };
     use chrono::Utc;
     use std::sync::Arc;
@@ -1014,7 +1012,7 @@ mod tests {
     #[tokio::test]
     async fn goal_store_defaults_remain_usable_as_a_trait_object() {
         let store: Arc<dyn GoalStore> = Arc::new(MarkerGoalStore);
-        let draft = GoalDraft::new(GoalOwner::Global, GoalKind::Project, "ship core")
+        let draft = GoalDraft::new(Owner::Global, GoalKind::Project, "ship core")
             .expect("valid goal draft");
         assert!(matches!(
             store.create(&draft).await,
@@ -1025,7 +1023,7 @@ mod tests {
             Err(GoalStoreError::Unavailable)
         ));
         assert!(matches!(
-            store.list(&GoalOwner::Global, 4).await,
+            store.list(&Owner::Global, 4).await,
             Err(GoalStoreError::Unavailable)
         ));
         let goal = crate::Goal::from_draft(GoalId::new(), &draft, Utc::now()).expect("valid goal");

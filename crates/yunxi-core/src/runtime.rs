@@ -11,13 +11,12 @@ use crate::expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionDecision, ExpressionInput,
     ExpressionSilenceReason, ExpressionSystem, ExpressionWait,
 };
-use crate::goal::GoalOwner;
+use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
 use crate::memory::{MemoryQuery, MemoryScope};
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
 };
-use crate::open_loop::OpenLoopOwner;
 use crate::planner::{
     DecisionPlan, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_PARTICIPANTS, Planner,
     PlannerError, PlannerInput, PlannerOutputValidationError, PlannerStateSnapshot,
@@ -646,7 +645,7 @@ pub struct CognitiveRuntime {
     /// **她自己按节拍想出来的念头**：离线时生成，下一轮跟着进上下文。
     offline_thoughts: crate::ThoughtSet,
     /// 最近见过的未结之事归属（有界）：复盘那一拍按它去查她手上有什么没做完的。
-    tick_owners: std::collections::VecDeque<crate::OpenLoopOwner>,
+    tick_owners: std::collections::VecDeque<crate::Owner>,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
     tool_domains: HashMap<String, String>,
     /// 痕迹这一层的判据表。
@@ -1634,11 +1633,11 @@ impl CognitiveRuntime {
     /// 这一拍按哪个作用域干活（最近见过的那一摊）。
     fn tick_scope(&self) -> Option<crate::MemoryScope> {
         self.tick_owners.iter().rev().find_map(|owner| match owner {
-            crate::OpenLoopOwner::Conversation(conversation_id) => {
+            crate::Owner::Conversation(conversation_id) => {
                 Some(crate::MemoryScope::Conversation(*conversation_id))
             }
-            crate::OpenLoopOwner::Person(person_id) => Some(crate::MemoryScope::Person(*person_id)),
-            crate::OpenLoopOwner::Global => None,
+            crate::Owner::Person(person_id) => Some(crate::MemoryScope::Person(*person_id)),
+            crate::Owner::Global => None,
         })
     }
 
@@ -3686,13 +3685,13 @@ impl CognitiveRuntime {
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
-            let owner = OpenLoopOwner::Conversation(conversation_id);
+            let owner = Owner::Conversation(conversation_id);
             if let Ok(listed) = services.open_loops.list(&owner, 32).await {
                 extend_unique_open_loops(&mut open_loops, listed);
             }
             hydrate_goal_owner(
                 services.goals.as_ref(),
-                GoalOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
                 &mut goals,
             )
             .await;
@@ -3730,13 +3729,13 @@ impl CognitiveRuntime {
                 person_profile = recalled;
             }
             if event_is_private_to(&event, person_id) {
-                let owner = OpenLoopOwner::Person(person_id);
+                let owner = Owner::Person(person_id);
                 if let Ok(listed) = services.open_loops.list(&owner, 32).await {
                     extend_unique_open_loops(&mut open_loops, listed);
                 }
                 hydrate_goal_owner(
                     services.goals.as_ref(),
-                    GoalOwner::Person(person_id),
+                    Owner::Person(person_id),
                     &mut goals,
                 )
                 .await;
@@ -3745,7 +3744,7 @@ impl CognitiveRuntime {
 
         match event.scope() {
             EventScope::Global => {
-                hydrate_goal_owner(services.goals.as_ref(), GoalOwner::Global, &mut goals).await;
+                hydrate_goal_owner(services.goals.as_ref(), Owner::Global, &mut goals).await;
             }
             EventScope::Goal { goal_id } => {
                 if let Ok(Some(goal)) = services.goals.get(goal_id).await
@@ -3965,7 +3964,7 @@ impl CognitiveRuntime {
                 StateUpdateProposal::CreateOpenLoop { draft }
                     if !scope_matches_action_scope(
                         event.scope(),
-                        crate::ActionScope::for_open_loop_owner(draft.owner()),
+                        crate::ActionScope::for_owner(draft.owner()),
                     ) =>
                 {
                     return Err(state_update_error(
@@ -3978,7 +3977,7 @@ impl CognitiveRuntime {
                 StateUpdateProposal::StartGoal { draft }
                     if !scope_matches_action_scope(
                         event.scope(),
-                        crate::ActionScope::for_goal_owner(draft.owner()),
+                        crate::ActionScope::for_owner(draft.owner()),
                     ) =>
                 {
                     return Err(state_update_error(
@@ -3991,7 +3990,7 @@ impl CognitiveRuntime {
                 StateUpdateProposal::CancelGoal { owner, .. }
                     if !scope_matches_action_scope(
                         event.scope(),
-                        crate::ActionScope::for_goal_owner(*owner),
+                        crate::ActionScope::for_owner(*owner),
                     ) =>
                 {
                     return Err(state_update_error(
@@ -4407,13 +4406,11 @@ fn trace_summary(event: &WorldEvent) -> String {
 }
 
 /// 一件未结之事该挂在谁名下：会话作用域的事件挂在会话上。
-fn open_loop_owner_for_event(event: &WorldEvent) -> crate::OpenLoopOwner {
+fn open_loop_owner_for_event(event: &WorldEvent) -> crate::Owner {
     match event.scope() {
-        EventScope::Conversation { conversation_id } => {
-            crate::OpenLoopOwner::Conversation(conversation_id)
-        }
-        EventScope::Person { person_id } => crate::OpenLoopOwner::Person(person_id),
-        EventScope::Goal { .. } | EventScope::Global => crate::OpenLoopOwner::Global,
+        EventScope::Conversation { conversation_id } => crate::Owner::Conversation(conversation_id),
+        EventScope::Person { person_id } => crate::Owner::Person(person_id),
+        EventScope::Goal { .. } | EventScope::Global => crate::Owner::Global,
     }
 }
 
@@ -4843,14 +4840,14 @@ fn planner_input_contains_open_loop(input: &PlannerInput, open_loop_id: crate::O
     })
 }
 
-fn open_loop_owner_is_visible(owner: OpenLoopOwner, event: &WorldEvent) -> bool {
+fn open_loop_owner_is_visible(owner: Owner, event: &WorldEvent) -> bool {
     match owner {
-        OpenLoopOwner::Person(owner) => {
+        Owner::Person(owner) => {
             event_person_id(event) == Some(owner)
                 || matches!(event.scope(), EventScope::Person { person_id } if person_id == owner)
         }
-        OpenLoopOwner::Conversation(owner) => event.scope().conversation_id() == Some(owner),
-        OpenLoopOwner::Global => matches!(event.scope(), EventScope::Global),
+        Owner::Conversation(owner) => event.scope().conversation_id() == Some(owner),
+        Owner::Global => matches!(event.scope(), EventScope::Global),
     }
 }
 
@@ -4887,7 +4884,7 @@ fn extend_unique_open_loops(target: &mut Vec<crate::OpenLoop>, values: Vec<crate
 
 async fn hydrate_goal_owner(
     store: &dyn crate::GoalStore,
-    owner: GoalOwner,
+    owner: Owner,
     target: &mut Vec<crate::Goal>,
 ) {
     let remaining = MAX_PLANNER_GOALS.saturating_sub(target.len());
@@ -7096,16 +7093,16 @@ mod tests {
         InteractionCuesObservedEvent, MessageContent, MessageReceivedEvent, WorldEvent,
         WorldEventKind,
     };
-    use crate::goal::{Goal, GoalDraft, GoalKind, GoalOwner};
+    use crate::goal::{Goal, GoalDraft, GoalKind};
     use crate::identity::{
-        ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, PersonId,
+        ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, Owner, PersonId,
     };
     use crate::memory::{Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryScope};
     use crate::mind::{
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
-    use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus};
+    use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
     use crate::planner::{
         AffectState, DecisionDisposition, DecisionPlan, InteractionCues, ModelBackend,
         ModelBackendError, ModelBackendFuture, Planner, PlannerError, PlannerInput, RelationState,
@@ -8170,8 +8167,8 @@ mod tests {
     struct TestGoalStore {
         goals: Vec<Goal>,
         fetched_ids: Mutex<Vec<GoalId>>,
-        listed_owners: Mutex<Vec<(GoalOwner, usize)>>,
-        created_owners: Mutex<Vec<GoalOwner>>,
+        listed_owners: Mutex<Vec<(Owner, usize)>>,
+        created_owners: Mutex<Vec<Owner>>,
         updated: Mutex<Vec<Goal>>,
     }
 
@@ -8183,7 +8180,7 @@ mod tests {
             }
         }
 
-        fn goal(id: GoalId, owner: GoalOwner, title: impl Into<String>) -> Goal {
+        fn goal(id: GoalId, owner: Owner, title: impl Into<String>) -> Goal {
             let draft =
                 GoalDraft::new(owner, GoalKind::Project, title).expect("valid test goal draft");
             Goal::from_draft(id, &draft, Utc::now()).expect("valid test goal")
@@ -8225,11 +8222,7 @@ mod tests {
             })
         }
 
-        fn list<'a>(
-            &'a self,
-            owner: &'a GoalOwner,
-            limit: usize,
-        ) -> GoalStoreFuture<'a, Vec<Goal>> {
+        fn list<'a>(&'a self, owner: &'a Owner, limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
             Box::pin(async move {
                 self.listed_owners
                     .lock()
@@ -8245,21 +8238,21 @@ mod tests {
     struct TestOpenLoopStore {
         /// 配置成"列出来的就是这几条"。空的时候退回一条默认的。
         loops: Vec<OpenLoop>,
-        listed_owners: Mutex<Vec<OpenLoopOwner>>,
-        created_owners: Mutex<Vec<OpenLoopOwner>>,
+        listed_owners: Mutex<Vec<Owner>>,
+        created_owners: Mutex<Vec<Owner>>,
         resolved: Mutex<Vec<OpenLoopId>>,
         deferred: Mutex<Vec<(OpenLoopId, Option<chrono::DateTime<Utc>>)>>,
-        visible: Option<(OpenLoopId, OpenLoopOwner)>,
+        visible: Option<(OpenLoopId, Owner)>,
         resolve_failures_remaining: AtomicUsize,
     }
 
     impl TestOpenLoopStore {
-        fn open_loop(id: OpenLoopId, owner: OpenLoopOwner) -> OpenLoop {
+        fn open_loop(id: OpenLoopId, owner: Owner) -> OpenLoop {
             OpenLoop::new(id, owner, OpenLoopKind::FollowUp, "follow up", Utc::now())
                 .expect("valid test open loop")
         }
 
-        fn with_visible(id: OpenLoopId, owner: OpenLoopOwner) -> Self {
+        fn with_visible(id: OpenLoopId, owner: Owner) -> Self {
             Self {
                 visible: Some((id, owner)),
                 ..Self::default()
@@ -8274,7 +8267,7 @@ mod tests {
             }
         }
 
-        fn with_resolve_failures(id: OpenLoopId, owner: OpenLoopOwner, failures: usize) -> Self {
+        fn with_resolve_failures(id: OpenLoopId, owner: Owner, failures: usize) -> Self {
             Self {
                 visible: Some((id, owner)),
                 resolve_failures_remaining: AtomicUsize::new(failures),
@@ -8304,7 +8297,7 @@ mod tests {
 
         fn list<'a>(
             &'a self,
-            owner: &'a OpenLoopOwner,
+            owner: &'a Owner,
             _limit: usize,
         ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>> {
             Box::pin(async move {
@@ -8342,7 +8335,7 @@ mod tests {
                     .lock()
                     .expect("open-loop recorder lock")
                     .push((id, due_at));
-                Ok(Self::open_loop(id, OpenLoopOwner::Global))
+                Ok(Self::open_loop(id, Owner::Global))
             })
         }
 
@@ -8363,7 +8356,7 @@ mod tests {
                         "temporary resolve failure",
                     )));
                 }
-                Self::open_loop(id, OpenLoopOwner::Global)
+                Self::open_loop(id, Owner::Global)
                     .transition(OpenLoopStatus::Resolved, now)
                     .map_err(|error| crate::OpenLoopStoreError::InvalidRequest {
                         reason: error.to_string(),
@@ -8377,7 +8370,7 @@ mod tests {
             now: chrono::DateTime<Utc>,
         ) -> OpenLoopStoreFuture<'_, OpenLoop> {
             Box::pin(async move {
-                Self::open_loop(id, OpenLoopOwner::Global)
+                Self::open_loop(id, Owner::Global)
                     .transition(OpenLoopStatus::Cancelled, now)
                     .map_err(|error| crate::OpenLoopStoreError::InvalidRequest {
                         reason: error.to_string(),
@@ -9856,7 +9849,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -9896,7 +9889,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Person(foreign_person),
+            Owner::Person(foreign_person),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -9939,7 +9932,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10002,7 +9995,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10099,7 +10092,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10159,7 +10152,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10237,7 +10230,7 @@ mod tests {
             let open_loop_id = OpenLoopId::new();
             let open_loops = Arc::new(TestOpenLoopStore::with_visible(
                 open_loop_id,
-                OpenLoopOwner::Person(person_id),
+                Owner::Person(person_id),
             ));
             let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
                 RuntimeConfig::default(),
@@ -10317,7 +10310,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10394,7 +10387,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10463,7 +10456,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10609,7 +10602,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10674,7 +10667,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10736,7 +10729,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10805,7 +10798,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_resolve_failures(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             1,
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
@@ -10875,7 +10868,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -10947,7 +10940,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -11039,7 +11032,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -11119,11 +11112,11 @@ mod tests {
         let open_loops = Arc::new(TestOpenLoopStore::default());
         let conversation_goal = TestGoalStore::goal(
             GoalId::new(),
-            GoalOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             "conversation goal",
         );
         let person_goal =
-            TestGoalStore::goal(GoalId::new(), GoalOwner::Person(person_id), "person goal");
+            TestGoalStore::goal(GoalId::new(), Owner::Person(person_id), "person goal");
         let goals = Arc::new(TestGoalStore::with_goals(vec![
             conversation_goal.clone(),
             person_goal.clone(),
@@ -11161,8 +11154,8 @@ mod tests {
                 .expect("open-loop recorder lock")
                 .as_slice(),
             &[
-                OpenLoopOwner::Conversation(conversation_id),
-                OpenLoopOwner::Person(person_id),
+                Owner::Conversation(conversation_id),
+                Owner::Person(person_id),
             ]
         );
         assert_eq!(input.memories.len(), 2);
@@ -11202,13 +11195,13 @@ mod tests {
             input
                 .open_loops
                 .iter()
-                .any(|open_loop| open_loop.owner() == OpenLoopOwner::Conversation(conversation_id))
+                .any(|open_loop| open_loop.owner() == Owner::Conversation(conversation_id))
         );
         assert!(
             input
                 .open_loops
                 .iter()
-                .any(|open_loop| open_loop.owner() == OpenLoopOwner::Person(person_id))
+                .any(|open_loop| open_loop.owner() == Owner::Person(person_id))
         );
         assert_eq!(input.goals, vec![conversation_goal, person_goal]);
         assert_eq!(
@@ -11219,10 +11212,10 @@ mod tests {
                 .as_slice(),
             &[
                 (
-                    GoalOwner::Conversation(conversation_id),
+                    Owner::Conversation(conversation_id),
                     MAX_GOALS_PER_CONTEXT_OWNER,
                 ),
-                (GoalOwner::Person(person_id), MAX_GOALS_PER_CONTEXT_OWNER),
+                (Owner::Person(person_id), MAX_GOALS_PER_CONTEXT_OWNER),
             ]
         );
     }
@@ -11243,10 +11236,10 @@ mod tests {
         let goals = Arc::new(TestGoalStore::with_goals(vec![
             TestGoalStore::goal(
                 GoalId::new(),
-                GoalOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
                 "conversation goal",
             ),
-            TestGoalStore::goal(GoalId::new(), GoalOwner::Person(person_id), "person goal"),
+            TestGoalStore::goal(GoalId::new(), Owner::Person(person_id), "person goal"),
         ]));
         let (_handle, runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -11282,7 +11275,7 @@ mod tests {
                 .lock()
                 .expect("open-loop recorder lock")
                 .as_slice(),
-            &[OpenLoopOwner::Conversation(conversation_id)]
+            &[Owner::Conversation(conversation_id)]
         );
         assert!(
             input
@@ -11295,14 +11288,14 @@ mod tests {
             !input
                 .open_loops
                 .iter()
-                .any(|open_loop| matches!(open_loop.owner(), OpenLoopOwner::Person(_))),
+                .any(|open_loop| matches!(open_loop.owner(), Owner::Person(_))),
             "群聊回合不得带上这个人名下的未完结线索"
         );
         assert!(
             !input
                 .goals
                 .iter()
-                .any(|goal| matches!(goal.owner(), GoalOwner::Person(_))),
+                .any(|goal| matches!(goal.owner(), Owner::Person(_))),
             "群聊回合不得带上这个人名下的目标"
         );
         // 关系与情绪仍然要读：那是她自己的状态，群聊的语气档与静默门控靠它工作。
@@ -11331,7 +11324,7 @@ mod tests {
         let open_loops = Arc::new(TestOpenLoopStore::with_loops(vec![
             OpenLoop::new(
                 OpenLoopId::new(),
-                OpenLoopOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
                 OpenLoopKind::FollowUp,
                 summary,
                 Utc::now() - chrono::Duration::hours(20),
@@ -11399,7 +11392,7 @@ mod tests {
     #[tokio::test]
     async fn goal_events_load_the_exact_goal_and_its_owner_context() {
         let person_id = PersonId::new();
-        let owner = GoalOwner::Person(person_id);
+        let owner = Owner::Person(person_id);
         let goal_id = GoalId::new();
         let goal = TestGoalStore::goal(goal_id, owner, "changed goal");
         let sibling = TestGoalStore::goal(GoalId::new(), owner, "related goal");
@@ -11445,11 +11438,7 @@ mod tests {
     async fn goal_hydration_enforces_the_per_owner_bound_locally() {
         let visible = (0..MAX_GOALS_PER_CONTEXT_OWNER + 5)
             .map(|index| {
-                TestGoalStore::goal(
-                    GoalId::new(),
-                    GoalOwner::Global,
-                    format!("global goal {index}"),
-                )
+                TestGoalStore::goal(GoalId::new(), Owner::Global, format!("global goal {index}"))
             })
             .collect();
         let goals = Arc::new(TestGoalStore::with_goals(visible));
@@ -11470,7 +11459,7 @@ mod tests {
                 .lock()
                 .expect("goal list recorder lock")
                 .as_slice(),
-            &[(GoalOwner::Global, MAX_GOALS_PER_CONTEXT_OWNER)]
+            &[(Owner::Global, MAX_GOALS_PER_CONTEXT_OWNER)]
         );
         input.validate(8).expect("hydrated input remains bounded");
     }
@@ -11561,7 +11550,7 @@ mod tests {
         };
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let affects = Arc::new(TestAffectStore::default());
         let relations = Arc::new(TestRelationStore::default());
@@ -11875,10 +11864,8 @@ mod tests {
 
         let foreign_open_loop_id = OpenLoopId::new();
         let foreign_person = PersonId::new();
-        let foreign_open_loop = TestOpenLoopStore::open_loop(
-            foreign_open_loop_id,
-            OpenLoopOwner::Person(foreign_person),
-        );
+        let foreign_open_loop =
+            TestOpenLoopStore::open_loop(foreign_open_loop_id, Owner::Person(foreign_person));
         let foreign_input = runtime
             .planner_input(direct_message(conversation_id, person_id))
             .with_open_loops(vec![foreign_open_loop]);
@@ -11902,7 +11889,7 @@ mod tests {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let open_loop_id = OpenLoopId::new();
-        let owner = OpenLoopOwner::Conversation(conversation_id);
+        let owner = Owner::Conversation(conversation_id);
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(open_loop_id, owner));
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
             RuntimeConfig::default(),
@@ -13672,7 +13659,7 @@ mod tests {
         let open_loop = OpenLoop::from_draft(
             OpenLoopId::new(),
             &OpenLoopDraft::new(
-                OpenLoopOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
                 OpenLoopKind::FollowUp,
                 "那件一直没说完的事",
             )
@@ -13755,7 +13742,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loops = Arc::new(TestOpenLoopStore::with_visible(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
         ));
         let services = CoreServices::new(Arc::new(FakeModel)).with_open_loops(open_loops.clone());
         let (_, mut runtime) =
@@ -13805,7 +13792,7 @@ mod tests {
                 .created_owners
                 .lock()
                 .expect("lock")
-                .contains(&OpenLoopOwner::Conversation(conversation_id)),
+                .contains(&Owner::Conversation(conversation_id)),
             "一次「等一等」必须落成一件未结之事，否则它只是一次措辞更委婉的放弃"
         );
 
@@ -14327,7 +14314,7 @@ mod tests {
         let person_id = PersonId::new();
         let open_loop = OpenLoop::new(
             OpenLoopId::new(),
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             OpenLoopKind::FollowUp,
             "辞职那件事后来怎么样了",
             // 昨天留下的：它已经在她脑子里挂了一整天。
@@ -14393,7 +14380,7 @@ mod tests {
         let text = "辞职的手续办完了吗";
         let open_loop = OpenLoop::new(
             OpenLoopId::new(),
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             OpenLoopKind::FollowUp,
             "辞职那件事后来怎么样了",
             Utc::now() - chrono::Duration::hours(20),
@@ -14516,7 +14503,7 @@ mod tests {
         let open_loops = Arc::new(TestOpenLoopStore::with_loops(vec![
             OpenLoop::new(
                 OpenLoopId::new(),
-                OpenLoopOwner::Conversation(conversation_id),
+                Owner::Conversation(conversation_id),
                 OpenLoopKind::FollowUp,
                 "他答应今晚回话",
                 Utc::now() - chrono::Duration::hours(20),
@@ -14861,7 +14848,7 @@ mod tests {
         let person_id = PersonId::new();
         let open_loop = OpenLoop::new(
             OpenLoopId::new(),
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             OpenLoopKind::FollowUp,
             "他答应今晚回话",
             Utc::now() - chrono::Duration::hours(20),

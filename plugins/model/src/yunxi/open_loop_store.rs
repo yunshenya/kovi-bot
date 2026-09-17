@@ -8,8 +8,8 @@ use std::time::Duration;
 use uuid::Uuid;
 use yunxi_core::DeferOutcome;
 use yunxi_core::{
-    MAX_OPEN_LOOP_SALIENCE, OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus,
-    OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, OpenLoopValidationError,
+    MAX_OPEN_LOOP_SALIENCE, OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus, OpenLoopStore,
+    OpenLoopStoreError, OpenLoopStoreFuture, OpenLoopValidationError, Owner,
 };
 
 const MAX_LIST_LIMIT: usize = 128;
@@ -525,7 +525,7 @@ impl PostgresOpenLoopStore {
 
     async fn list_inner(
         &self,
-        owner: &OpenLoopOwner,
+        owner: &Owner,
         limit: usize,
     ) -> Result<Vec<OpenLoop>, OpenLoopStoreError> {
         if limit > MAX_LIST_LIMIT {
@@ -815,7 +815,7 @@ impl OpenLoopStore for PostgresOpenLoopStore {
 
     fn list<'a>(
         &'a self,
-        owner: &'a OpenLoopOwner,
+        owner: &'a Owner,
         limit: usize,
     ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>> {
         Box::pin(async move { self.list_inner(owner, limit).await })
@@ -890,19 +890,18 @@ fn validation_error(error: OpenLoopValidationError) -> OpenLoopStoreError {
     }
 }
 
-fn owner_parts(owner: OpenLoopOwner) -> (&'static str, Option<Uuid>) {
-    match owner {
-        OpenLoopOwner::Person(id) => ("person", Some(id.into_uuid())),
-        OpenLoopOwner::Conversation(id) => ("conversation", Some(id.into_uuid())),
-        OpenLoopOwner::Global => ("global", None),
-    }
+/// 归属的两列由 Core 的 [`Owner::parts`] 唯一给出：以前 `goal_store` 与
+/// `open_loop_store` 各写一份逐字相同的 match，加上 `identity_store` 里两份
+/// 反向解析，同一个概念的拼写表在同一台宿主里存了四份。
+fn owner_parts(owner: Owner) -> (&'static str, Option<Uuid>) {
+    owner.parts()
 }
 
-const fn durable_owner(owner: OpenLoopOwner) -> DurableOwner {
+const fn durable_owner(owner: Owner) -> DurableOwner {
     match owner {
-        OpenLoopOwner::Person(id) => DurableOwner::Person(id.into_uuid()),
-        OpenLoopOwner::Conversation(id) => DurableOwner::Conversation(id.into_uuid()),
-        OpenLoopOwner::Global => DurableOwner::Global,
+        Owner::Person(id) => DurableOwner::Person(id.into_uuid()),
+        Owner::Conversation(id) => DurableOwner::Conversation(id.into_uuid()),
+        Owner::Global => DurableOwner::Global,
     }
 }
 
@@ -1054,16 +1053,11 @@ fn row_to_open_loop(row: &sqlx_postgres::PgRow) -> Result<OpenLoop, OpenLoopStor
     let owner_id = row
         .try_get::<Option<Uuid>, _>("owner_id")
         .map_err(OpenLoopStoreError::storage)?;
-    let owner = match (owner_kind.as_str(), owner_id) {
-        ("person", Some(id)) => OpenLoopOwner::Person(id.into()),
-        ("conversation", Some(id)) => OpenLoopOwner::Conversation(id.into()),
-        ("global", None) => OpenLoopOwner::Global,
-        _ => {
-            return Err(OpenLoopStoreError::InvalidRequest {
-                reason: "stored open-loop owner shape is invalid".to_string(),
-            });
+    let owner = Owner::from_parts(&owner_kind, owner_id).ok_or_else(|| {
+        OpenLoopStoreError::InvalidRequest {
+            reason: "stored open-loop owner shape is invalid".to_string(),
         }
-    };
+    })?;
     let kind = row
         .try_get::<String, _>("kind")
         .map_err(OpenLoopStoreError::storage)?
@@ -1127,8 +1121,7 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
     use yunxi_core::{
-        OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopStore,
-        OpenLoopValidationError,
+        OpenLoopDraft, OpenLoopKind, OpenLoopStatus, OpenLoopStore, OpenLoopValidationError, Owner,
     };
 
     /// Core 的"终态不能推迟"要**原样**落到 store 的结构化错误上（A6 自审）。
@@ -1197,7 +1190,7 @@ mod tests {
                 let now = Utc::now();
                 let marker = Uuid::new_v4();
                 let draft = OpenLoopDraft::new(
-                    OpenLoopOwner::Global,
+                    Owner::Global,
                     OpenLoopKind::FutureEvent,
                     format!("global unscheduled test {marker}"),
                 )

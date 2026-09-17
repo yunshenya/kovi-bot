@@ -8751,11 +8751,11 @@ mod tests {
         EventPriority, EventScope, IdentityStoreError, InteractionCues,
         InteractionCuesObservedEvent, InterestId, InterestSnapshot, MessageContent, MessageId,
         MessageReceivedEvent, MessageSentEvent, MindDecisionProjection, MindInfluenceMode,
-        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OpenLoopOwner,
-        PersonId, PlannerInput, PlannerStateSnapshot, ProactiveMotive, ProspectiveMemoryEvent,
-        RelationState, SelfModel, SelfModelSnapshot, SpeakTarget, StateUpdateProposal,
-        ToolNotificationPolicy, WorkingState, WorkingStateConfig, WorldEvent, WorldEventKind,
-        event_action_idempotency_key, evolve_interaction_state, planned_action_idempotency_key,
+        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, Owner, PersonId,
+        PlannerInput, PlannerStateSnapshot, ProactiveMotive, ProspectiveMemoryEvent, RelationState,
+        SelfModel, SelfModelSnapshot, SpeakTarget, StateUpdateProposal, ToolNotificationPolicy,
+        WorkingState, WorkingStateConfig, WorldEvent, WorldEventKind, event_action_idempotency_key,
+        evolve_interaction_state, planned_action_idempotency_key,
     };
 
     fn message_input(person_id: PersonId, visible_reply_allowed: bool) -> PlannerInput {
@@ -14599,7 +14599,7 @@ mod tests {
         let open_loop_id = OpenLoopId::new();
         let open_loop = OpenLoop::new(
             open_loop_id,
-            OpenLoopOwner::Conversation(conversation_id),
+            Owner::Conversation(conversation_id),
             OpenLoopKind::FollowUp,
             "follow up",
             Utc::now(),

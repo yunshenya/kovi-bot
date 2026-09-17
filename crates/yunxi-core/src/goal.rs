@@ -14,7 +14,7 @@
 //! （[`crate::working_memory::PlannerWorkingMemory`]），那是任务级的工作记忆，
 //! 随任务结束即消失，与这里的 durable Goal 是两件事。
 
-use crate::identity::{ConversationId, GoalId, PersonId};
+use crate::identity::{GoalId, Owner};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::str::FromStr;
@@ -24,32 +24,6 @@ pub const MAX_GOAL_TITLE_BYTES: usize = 4 * 1_024;
 pub const MAX_GOAL_TITLE_CHARS: usize = 1_024;
 pub const MAX_GOAL_DETAILS_BYTES: usize = 16 * 1_024;
 pub const MAX_GOAL_DETAILS_CHARS: usize = 8 * 1_024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalOwner {
-    Person(PersonId),
-    Conversation(ConversationId),
-    Global,
-}
-
-impl GoalOwner {
-    #[must_use]
-    pub const fn person_id(self) -> Option<PersonId> {
-        match self {
-            Self::Person(id) => Some(id),
-            Self::Conversation(_) | Self::Global => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn conversation_id(self) -> Option<ConversationId> {
-        match self {
-            Self::Conversation(id) => Some(id),
-            Self::Person(_) | Self::Global => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,7 +139,7 @@ pub enum GoalValidationError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GoalDraft {
-    owner: GoalOwner,
+    owner: Owner,
     kind: GoalKind,
     title: String,
     details: Option<String>,
@@ -174,7 +148,7 @@ pub struct GoalDraft {
 
 impl GoalDraft {
     pub fn new(
-        owner: GoalOwner,
+        owner: Owner,
         kind: GoalKind,
         title: impl Into<String>,
     ) -> Result<Self, GoalValidationError> {
@@ -193,7 +167,7 @@ impl GoalDraft {
     }
 
     #[must_use]
-    pub const fn owner(&self) -> GoalOwner {
+    pub const fn owner(&self) -> Owner {
         self.owner
     }
     #[must_use]
@@ -256,7 +230,7 @@ impl<'de> Deserialize<'de> for GoalDraft {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
-            owner: GoalOwner,
+            owner: Owner,
             kind: GoalKind,
             title: String,
             details: Option<String>,
@@ -280,7 +254,7 @@ impl<'de> Deserialize<'de> for GoalDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Goal {
     id: GoalId,
-    owner: GoalOwner,
+    owner: Owner,
     kind: GoalKind,
     title: String,
     details: Option<String>,
@@ -328,7 +302,7 @@ impl Goal {
         self.id
     }
     #[must_use]
-    pub const fn owner(&self) -> GoalOwner {
+    pub const fn owner(&self) -> Owner {
         self.owner
     }
     #[must_use]
@@ -397,7 +371,7 @@ impl<'de> Deserialize<'de> for Goal {
         #[serde(deny_unknown_fields)]
         struct Wire {
             id: GoalId,
-            owner: GoalOwner,
+            owner: Owner,
             kind: GoalKind,
             title: String,
             details: Option<String>,
@@ -507,7 +481,7 @@ mod tests {
 
     #[test]
     fn goal_lifecycle_is_bounded() {
-        let draft = GoalDraft::new(GoalOwner::Global, GoalKind::Project, "ship core").unwrap();
+        let draft = GoalDraft::new(Owner::Global, GoalKind::Project, "ship core").unwrap();
         let now = Utc::now();
         let mut goal = Goal::from_draft(GoalId::new(), &draft, now).unwrap();
         goal.transition(GoalState::Paused, now).unwrap();
@@ -520,7 +494,7 @@ mod tests {
     #[test]
     fn serde_cannot_bypass_goal_text_bounds() {
         let draft =
-            GoalDraft::new(GoalOwner::Global, GoalKind::Project, "ship core").expect("valid draft");
+            GoalDraft::new(Owner::Global, GoalKind::Project, "ship core").expect("valid draft");
         let mut encoded = serde_json::to_value(draft).expect("serialize draft");
         encoded["title"] = serde_json::Value::String("x".repeat(MAX_GOAL_TITLE_BYTES + 1));
         assert!(serde_json::from_value::<GoalDraft>(encoded).is_err());

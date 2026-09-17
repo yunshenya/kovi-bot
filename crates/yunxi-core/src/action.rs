@@ -4,9 +4,9 @@
 //! adapter is responsible for translating these values into a concrete
 //! platform operation after the action arbiter has admitted the action.
 
-use crate::goal::{GoalOwner, GoalValidationError};
-use crate::identity::{ConversationId, MessageId, PersonId};
-use crate::open_loop::{OpenLoopOwner, OpenLoopValidationError};
+use crate::goal::GoalValidationError;
+use crate::identity::{ConversationId, MessageId, Owner, PersonId};
+use crate::open_loop::OpenLoopValidationError;
 use crate::proactive::ProactiveMotive;
 use crate::{EventId, MessageContent, MessageValidationError};
 use chrono::{DateTime, Utc};
@@ -45,21 +45,17 @@ pub enum ActionScope {
 }
 
 impl ActionScope {
+    /// 把一个长期归属折成动作作用域。
+    ///
+    /// 以前这是**两个逐字相同**的构造函数（`for_goal_owner` /
+    /// `for_open_loop_owner`），因为那时有两个逐字相同的 owner 类型。合并之后
+    /// 这里也只剩一个：归属怎么变成动作作用域只有一个答案。
     #[must_use]
-    pub const fn for_open_loop_owner(owner: OpenLoopOwner) -> Self {
+    pub const fn for_owner(owner: Owner) -> Self {
         match owner {
-            OpenLoopOwner::Conversation(id) => Self::Conversation(id),
-            OpenLoopOwner::Person(id) => Self::Person(id),
-            OpenLoopOwner::Global => Self::Global,
-        }
-    }
-
-    #[must_use]
-    pub const fn for_goal_owner(owner: GoalOwner) -> Self {
-        match owner {
-            GoalOwner::Conversation(id) => Self::Conversation(id),
-            GoalOwner::Person(id) => Self::Person(id),
-            GoalOwner::Global => Self::Global,
+            Owner::Conversation(id) => Self::Conversation(id),
+            Owner::Person(id) => Self::Person(id),
+            Owner::Global => Self::Global,
         }
     }
 }

@@ -15,8 +15,8 @@ use yunxi_core::{
     ActOutcome, ActionPort, AutonomyPolicy, ChannelAdapter, ConversationId, ConversationKind,
     ConversationTurnDirective, DecisionDisposition, DecisionPlan, DeliveryResolutionError,
     DeliveryResolver, ExpressionOutcome, MessageContent, ModelBackend as CoreModelBackend,
-    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerInput,
-    ProposedAction, WorldEventKind,
+    OpenLoopDraft, OpenLoopKind, OpenLoopStore, Owner, PersonId, PlannerInput, ProposedAction,
+    WorldEventKind,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -531,7 +531,7 @@ fn secondary_open_loop_failure_is_not_reported_as_delivered() {
         yunxi_core::PersonId::new(),
         ConversationId::new(),
     ));
-    let owner = OpenLoopOwner::Conversation(state.conversation_id());
+    let owner = Owner::Conversation(state.conversation_id());
     for index in 0..MAX_CLI_OPEN_LOOPS_PER_OWNER {
         let draft = OpenLoopDraft::new(
             owner,

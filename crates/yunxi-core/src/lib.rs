@@ -196,14 +196,14 @@ pub use expression::{
     expression_authority, is_addressed_to_her,
 };
 pub use goal::{
-    Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
+    Goal, GoalDraft, GoalKind, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
     MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
 };
 pub use identity::{
     ConversationId, ConversationKind, ConversationMember, ConversationMemberValidationError,
     EventId, ExternalConversation, ExternalIdentity, ExternalReferenceError, GoalId,
     MAX_CONVERSATION_MEMBER_ROLE_BYTES, MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES,
-    MAX_PLATFORM_ID_BYTES, MemoryId, MessageId, OpenLoopId, PersonId, PlatformId,
+    MAX_PLATFORM_ID_BYTES, MemoryId, MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
 pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
@@ -231,9 +231,9 @@ pub use model::*;
 pub use open_loop::{
     DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
     MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
-    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopOwner,
-    OpenLoopStatus, OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError,
-    activate_open_loops, world_loop_draft,
+    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
+    OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
+    world_loop_draft,
 };
 pub use planner::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,

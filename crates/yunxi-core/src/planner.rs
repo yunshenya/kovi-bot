@@ -8,7 +8,8 @@ use crate::arbiter::ActionCapability;
 use crate::arbiter::ActionDescriptor;
 use crate::event::{MessageReceivedEvent, WorldEvent};
 use crate::executive::ExecutiveSnapshot;
-use crate::goal::{Goal, GoalDraft, GoalOwner};
+use crate::goal::{Goal, GoalDraft};
+use crate::identity::Owner;
 use crate::identity::{
     ConversationId, ConversationKind, ConversationMember, GoalId, OpenLoopId, PersonId,
 };
@@ -1758,7 +1759,7 @@ pub enum StateUpdateProposal {
     /// 取消一个目标。
     CancelGoal {
         goal_id: GoalId,
-        owner: GoalOwner,
+        owner: Owner,
     },
 }
 
@@ -3316,7 +3317,7 @@ mod tests {
     #[test]
     fn planner_input_goal_context_is_bounded() {
         let draft = crate::GoalDraft::new(
-            crate::GoalOwner::Global,
+            crate::Owner::Global,
             crate::GoalKind::Project,
             "bounded planner goal",
         )
@@ -3340,7 +3341,7 @@ mod tests {
     #[test]
     fn planner_input_goal_context_round_trips_and_defaults_for_older_payloads() {
         let draft = crate::GoalDraft::new(
-            crate::GoalOwner::Global,
+            crate::Owner::Global,
             crate::GoalKind::Project,
             "serialize planner goal",
         )

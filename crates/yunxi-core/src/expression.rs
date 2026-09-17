@@ -2274,8 +2274,9 @@ mod tests {
     use crate::event::{
         EventPriority, EventScope, MessageContent, MessageReceivedEvent, WorldEvent,
     };
+    use crate::identity::Owner;
     use crate::identity::{MessageId, PersonId};
-    use crate::open_loop::{OpenLoop, OpenLoopKind, OpenLoopOwner};
+    use crate::open_loop::{OpenLoop, OpenLoopKind};
 
     fn message_event(
         kind: crate::ConversationKind,
@@ -2427,7 +2428,7 @@ mod tests {
 
         let now = Utc::now();
         let draft = crate::GoalDraft::new(
-            crate::GoalOwner::Global,
+            crate::Owner::Global,
             crate::GoalKind::Project,
             "把那本书写完",
         )
@@ -3006,7 +3007,7 @@ mod tests {
     fn activation_ranks_a_due_and_relevant_loop_above_a_stale_unrelated_one() {
         let now = Utc::now();
         let tuning = OpenLoopTuning::default();
-        let owner = OpenLoopOwner::Global;
+        let owner = Owner::Global;
         let relevant = OpenLoop::from_draft(
             crate::OpenLoopId::new(),
             &crate::OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "辞职那件事怎么样了")

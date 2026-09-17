@@ -81,6 +81,82 @@ domain_id!(GoalId);
 domain_id!(OpenLoopId);
 domain_id!(MemoryId);
 
+/// **一件长期认知对象归谁。**
+///
+/// Goal 与 OpenLoop 说的是同一个归属维度：这件事挂在一个具体的人身上、挂在一次
+/// 会话上，还是挂在她自己身上（不属于任何一段关系）。两者以前各有一个逐字相同的
+/// 枚举（`GoalOwner` / `OpenLoopOwner`），连落库映射、`ActionScope` 转换、以及
+/// "同一个 `MindScope` 折出两个 owner"的调用点都各写一份——同一个概念在同一个
+/// 宿主里存了两份。现在只有这一个，落盘拼写由 [`Self::kind`] 唯一给出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Person(PersonId),
+    Conversation(ConversationId),
+    Global,
+}
+
+impl Owner {
+    #[must_use]
+    pub const fn person_id(self) -> Option<PersonId> {
+        match self {
+            Self::Person(id) => Some(id),
+            Self::Conversation(_) | Self::Global => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn conversation_id(self) -> Option<ConversationId> {
+        match self {
+            Self::Conversation(id) => Some(id),
+            Self::Person(_) | Self::Global => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_global(self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// 落盘拼写。**唯一出处**：宿主以前在 `goal_store` 与 `open_loop_store` 里
+    /// 各手写一份同样的 match（连 `owner_parts` / `durable_owner` 都是两份）。
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Person(_) => "person",
+            Self::Conversation(_) => "conversation",
+            Self::Global => "global",
+        }
+    }
+
+    /// 这一归属的标识列（`Global` 没有 id）。
+    #[must_use]
+    pub fn scope_id(self) -> Option<Uuid> {
+        match self {
+            Self::Person(id) => Some(id.into_uuid()),
+            Self::Conversation(id) => Some(id.into_uuid()),
+            Self::Global => None,
+        }
+    }
+
+    /// 落库用的两列（`kind` 与可空 id），顺序与拼写都只有这一处答案。
+    #[must_use]
+    pub fn parts(self) -> (&'static str, Option<Uuid>) {
+        (self.kind(), self.scope_id())
+    }
+
+    /// 从落库的两列还原。未知拼写与"global 带 id"都拒绝，而不是猜一个。
+    #[must_use]
+    pub fn from_parts(kind: &str, id: Option<Uuid>) -> Option<Self> {
+        match (kind, id) {
+            ("person", Some(id)) => Some(Self::Person(PersonId::from_uuid(id))),
+            ("conversation", Some(id)) => Some(Self::Conversation(ConversationId::from_uuid(id))),
+            ("global", None) => Some(Self::Global),
+            _ => None,
+        }
+    }
+}
+
 /// Stable identifier for a platform or identity provider.
 ///
 /// Platform IDs use the deliberately narrow `[a-z][a-z0-9_-]*` format so
@@ -472,9 +548,35 @@ mod tests {
         ConversationId, ConversationKind, ConversationMember, ConversationMemberValidationError,
         ExternalConversation, ExternalIdentity, ExternalReferenceError,
         MAX_CONVERSATION_MEMBER_ROLE_BYTES, MAX_CONVERSATION_MEMBER_ROLE_CHARS,
-        MAX_EXTERNAL_ID_BYTES, MAX_PLATFORM_ID_BYTES, MessageId, PersonId, PlatformId,
+        MAX_EXTERNAL_ID_BYTES, MAX_PLATFORM_ID_BYTES, MessageId, Owner, PersonId, PlatformId,
     };
     use std::str::FromStr;
+
+    /// 归属只有一处拼写表：写出去的两列必须原样读得回来，而形状不对的行
+    /// （未知拼写、`global` 带 id、`person` 没 id）一律拒绝而不是猜一个。
+    #[test]
+    fn owner_round_trips_through_its_two_columns() {
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        for owner in [
+            Owner::Person(person),
+            Owner::Conversation(conversation),
+            Owner::Global,
+        ] {
+            let (kind, id) = owner.parts();
+            assert_eq!(Owner::from_parts(kind, id), Some(owner), "{owner:?}");
+        }
+        assert_eq!(Owner::Person(person).person_id(), Some(person));
+        assert_eq!(
+            Owner::Conversation(conversation).conversation_id(),
+            Some(conversation)
+        );
+        assert!(Owner::Global.is_global());
+        assert_eq!(Owner::from_parts("person", None), None);
+        assert_eq!(Owner::from_parts("conversation", None), None);
+        assert_eq!(Owner::from_parts("global", Some(person.into_uuid())), None);
+        assert_eq!(Owner::from_parts("group", Some(person.into_uuid())), None);
+    }
 
     #[test]
     fn ids_have_value_semantics_and_distinct_values() {

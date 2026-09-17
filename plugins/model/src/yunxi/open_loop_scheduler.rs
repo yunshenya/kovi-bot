@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
 use yunxi_core::{
-    Admission, EventPriority, EventScope, OpenLoop, OpenLoopOwner, OpenLoopStore, RuntimeHandle,
+    Admission, EventPriority, EventScope, OpenLoop, OpenLoopStore, Owner, RuntimeHandle,
     WorldEvent, WorldEventKind,
 };
 
@@ -143,13 +143,11 @@ async fn submit_due(
 }
 
 #[must_use]
-pub(crate) const fn event_scope(owner: OpenLoopOwner) -> Option<EventScope> {
+pub(crate) const fn event_scope(owner: Owner) -> Option<EventScope> {
     match owner {
-        OpenLoopOwner::Person(person_id) => Some(EventScope::Person { person_id }),
-        OpenLoopOwner::Conversation(conversation_id) => {
-            Some(EventScope::Conversation { conversation_id })
-        }
-        OpenLoopOwner::Global => None,
+        Owner::Person(person_id) => Some(EventScope::Person { person_id }),
+        Owner::Conversation(conversation_id) => Some(EventScope::Conversation { conversation_id }),
+        Owner::Global => None,
     }
 }
 
@@ -158,7 +156,7 @@ mod tests {
     use super::{DueSubmitError, event_scope, retry_due_at, submit_due};
     use chrono::{Duration, Utc};
     use yunxi_core::{
-        ConversationId, EventPriority, EventScope, OpenLoop, OpenLoopKind, OpenLoopOwner, PersonId,
+        ConversationId, EventPriority, EventScope, OpenLoop, OpenLoopKind, Owner, PersonId,
         ProcessingOutcome, RuntimeConfig,
     };
 
@@ -167,14 +165,14 @@ mod tests {
         let person_id = PersonId::new();
         let conversation_id = ConversationId::new();
         assert_eq!(
-            event_scope(OpenLoopOwner::Person(person_id)),
+            event_scope(Owner::Person(person_id)),
             Some(EventScope::Person { person_id })
         );
         assert_eq!(
-            event_scope(OpenLoopOwner::Conversation(conversation_id)),
+            event_scope(Owner::Conversation(conversation_id)),
             Some(EventScope::Conversation { conversation_id })
         );
-        assert_eq!(event_scope(OpenLoopOwner::Global), None);
+        assert_eq!(event_scope(Owner::Global), None);
     }
 
     #[test]
@@ -182,7 +180,7 @@ mod tests {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
             let draft = yunxi_core::OpenLoopDraft::new(
-                OpenLoopOwner::Person(PersonId::new()),
+                Owner::Person(PersonId::new()),
                 OpenLoopKind::AwaitingOutcome,
                 "interview",
             )
@@ -211,7 +209,7 @@ mod tests {
         let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
             let draft = yunxi_core::OpenLoopDraft::new(
-                OpenLoopOwner::Global,
+                Owner::Global,
                 OpenLoopKind::AwaitingOutcome,
                 "host-independent work",
             )

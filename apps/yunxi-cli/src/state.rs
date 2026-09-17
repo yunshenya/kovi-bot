@@ -21,8 +21,8 @@ use thiserror::Error;
 use yunxi_core::{
     AffectState, AffectStore, AffectStoreError, AffectStoreFuture, ConversationId, Memory,
     MemoryDraft, MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, OpenLoop, OpenLoopDraft, OpenLoopId, OpenLoopOwner, OpenLoopStatus,
-    OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, PersonId, RelationState, RelationStore,
+    MemoryStoreFuture, OpenLoop, OpenLoopDraft, OpenLoopId, OpenLoopStatus, OpenLoopStore,
+    OpenLoopStoreError, OpenLoopStoreFuture, Owner, PersonId, RelationState, RelationStore,
     RelationStoreError, RelationStoreFuture,
 };
 
@@ -146,7 +146,7 @@ impl StateSnapshot {
 
         let mut open_loop_ids = HashSet::with_capacity(self.open_loops.len());
         let mut active_dedupe = HashSet::new();
-        let mut active_by_owner = HashMap::<OpenLoopOwner, usize>::new();
+        let mut active_by_owner = HashMap::<Owner, usize>::new();
         for item in &self.open_loops {
             if !open_loop_ids.insert(item.id()) {
                 return Err(invalid_state(format!(
@@ -537,7 +537,7 @@ impl CliCoreState {
 
     fn list_open_loops_inner(
         &self,
-        owner: OpenLoopOwner,
+        owner: Owner,
         limit: usize,
     ) -> Result<Vec<OpenLoop>, CliStateError> {
         validate_operation_limit("open-loop list", limit)?;
@@ -800,7 +800,7 @@ impl OpenLoopStore for CliCoreState {
 
     fn list<'a>(
         &'a self,
-        owner: &'a OpenLoopOwner,
+        owner: &'a Owner,
         limit: usize,
     ) -> OpenLoopStoreFuture<'a, Vec<OpenLoop>> {
         Box::pin(async move {
@@ -1082,10 +1082,10 @@ fn relation_store_error(error: CliStateError) -> RelationStoreError {
     }
 }
 
-fn open_loop_store_error(error: CliStateError, owner: Option<OpenLoopOwner>) -> OpenLoopStoreError {
+fn open_loop_store_error(error: CliStateError, owner: Option<Owner>) -> OpenLoopStoreError {
     match error {
         CliStateError::Capacity { maximum, .. } => OpenLoopStoreError::CapacityExceeded {
-            owner: owner.unwrap_or(OpenLoopOwner::Global),
+            owner: owner.unwrap_or(Owner::Global),
             limit: maximum,
         },
         CliStateError::Invalid { reason } => OpenLoopStoreError::InvalidRequest { reason },
@@ -1155,7 +1155,7 @@ mod tests {
         state
             .create_open_loop_inner(
                 &OpenLoopDraft::new(
-                    OpenLoopOwner::Conversation(conversation_id),
+                    Owner::Conversation(conversation_id),
                     yunxi_core::OpenLoopKind::FollowUp,
                     "persistent loop",
                 )
@@ -1183,7 +1183,7 @@ mod tests {
         );
         assert_eq!(
             reopened
-                .list_open_loops_inner(OpenLoopOwner::Conversation(conversation_id), 10)
+                .list_open_loops_inner(Owner::Conversation(conversation_id), 10)
                 .expect("list")
                 .len(),
             1
@@ -1243,10 +1243,7 @@ mod tests {
                 .expect("foreign forget")
         );
 
-        for owner in [
-            OpenLoopOwner::Person(person_a),
-            OpenLoopOwner::Person(person_b),
-        ] {
+        for owner in [Owner::Person(person_a), Owner::Person(person_b)] {
             state
                 .create_open_loop_inner(
                     &OpenLoopDraft::new(
@@ -1260,14 +1257,14 @@ mod tests {
         }
         assert_eq!(
             state
-                .list_open_loops_inner(OpenLoopOwner::Person(person_a), 10)
+                .list_open_loops_inner(Owner::Person(person_a), 10)
                 .expect("list a")
                 .len(),
             1
         );
         assert_eq!(
             state
-                .list_open_loops_inner(OpenLoopOwner::Person(person_b), 10)
+                .list_open_loops_inner(Owner::Person(person_b), 10)
                 .expect("list b")
                 .len(),
             1
@@ -1285,7 +1282,7 @@ mod tests {
         let open_loop = state
             .create_open_loop_inner(
                 &OpenLoopDraft::new(
-                    OpenLoopOwner::Global,
+                    Owner::Global,
                     yunxi_core::OpenLoopKind::Promise,
                     "已经结掉的承诺",
                 )
@@ -1375,7 +1372,7 @@ mod tests {
             "已被淘汰的记忆不该凭空回来"
         );
         assert!(matches!(
-            state.list_open_loops_inner(OpenLoopOwner::Global, 129),
+            state.list_open_loops_inner(Owner::Global, 129),
             Err(CliStateError::Invalid { .. })
         ));
 
@@ -1403,7 +1400,7 @@ mod tests {
         snapshot.memories.clear();
         for index in 0..=MAX_CLI_OPEN_LOOPS_PER_OWNER {
             let draft = OpenLoopDraft::new(
-                OpenLoopOwner::Conversation(conversation),
+                Owner::Conversation(conversation),
                 yunxi_core::OpenLoopKind::FollowUp,
                 format!("injected loop {index}"),
             )

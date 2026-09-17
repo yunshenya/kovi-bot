@@ -5,8 +5,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::{PgPool, Postgres};
 use uuid::Uuid;
 use yunxi_core::{
-    Goal, GoalDraft, GoalId, GoalKind, GoalOwner, GoalState, GoalStore, GoalStoreError,
-    GoalStoreFuture,
+    Goal, GoalDraft, GoalId, GoalKind, GoalState, GoalStore, GoalStoreError, GoalStoreFuture, Owner,
 };
 
 const MAX_LIST_LIMIT: usize = 128;
@@ -92,7 +91,7 @@ impl PostgresGoalStore {
         title: &str,
     ) -> Result<Goal, GoalStoreError> {
         validate_external_link(source_kind, source_key)?;
-        let draft = GoalDraft::new(GoalOwner::Person(person_id), GoalKind::FollowUp, title)
+        let draft = GoalDraft::new(Owner::Person(person_id), GoalKind::FollowUp, title)
             .map_err(validation_error)?;
         let mut transaction = self.pool.begin().await.map_err(GoalStoreError::storage)?;
         lock_external_link(&mut transaction, source_kind, source_key).await?;
@@ -288,11 +287,7 @@ impl PostgresGoalStore {
             .transpose()
     }
 
-    async fn list_inner(
-        &self,
-        owner: &GoalOwner,
-        limit: usize,
-    ) -> Result<Vec<Goal>, GoalStoreError> {
+    async fn list_inner(&self, owner: &Owner, limit: usize) -> Result<Vec<Goal>, GoalStoreError> {
         if limit > MAX_LIST_LIMIT {
             return Err(GoalStoreError::InvalidRequest {
                 reason: format!("list limit exceeds {MAX_LIST_LIMIT}"),
@@ -407,7 +402,7 @@ impl GoalStore for PostgresGoalStore {
         Box::pin(async move { self.get_inner(id).await })
     }
 
-    fn list<'a>(&'a self, owner: &'a GoalOwner, limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
+    fn list<'a>(&'a self, owner: &'a Owner, limit: usize) -> GoalStoreFuture<'a, Vec<Goal>> {
         Box::pin(async move { self.list_inner(owner, limit).await })
     }
 
@@ -448,19 +443,18 @@ fn validate_external_link(source_kind: &str, source_key: &str) -> Result<(), Goa
     Ok(())
 }
 
-fn owner_parts(owner: GoalOwner) -> (&'static str, Option<Uuid>) {
-    match owner {
-        GoalOwner::Person(id) => ("person", Some(id.into_uuid())),
-        GoalOwner::Conversation(id) => ("conversation", Some(id.into_uuid())),
-        GoalOwner::Global => ("global", None),
-    }
+/// 归属的两列由 Core 的 [`Owner::parts`] 唯一给出：以前 `goal_store` 与
+/// `open_loop_store` 各写一份逐字相同的 match，加上 `identity_store` 里两份
+/// 反向解析，同一个概念的拼写表在同一台宿主里存了四份。
+fn owner_parts(owner: Owner) -> (&'static str, Option<Uuid>) {
+    owner.parts()
 }
 
-const fn durable_owner(owner: GoalOwner) -> DurableOwner {
+const fn durable_owner(owner: Owner) -> DurableOwner {
     match owner {
-        GoalOwner::Person(id) => DurableOwner::Person(id.into_uuid()),
-        GoalOwner::Conversation(id) => DurableOwner::Conversation(id.into_uuid()),
-        GoalOwner::Global => DurableOwner::Global,
+        Owner::Person(id) => DurableOwner::Person(id.into_uuid()),
+        Owner::Conversation(id) => DurableOwner::Conversation(id.into_uuid()),
+        Owner::Global => DurableOwner::Global,
     }
 }
 
@@ -489,12 +483,7 @@ fn row_to_goal(row: &sqlx_postgres::PgRow) -> Result<Goal, GoalStoreError> {
     let owner_id = row
         .try_get::<Option<Uuid>, _>("owner_id")
         .map_err(GoalStoreError::storage)?;
-    let owner = match (owner_kind.as_str(), owner_id) {
-        ("person", Some(id)) => GoalOwner::Person(id.into()),
-        ("conversation", Some(id)) => GoalOwner::Conversation(id.into()),
-        ("global", None) => GoalOwner::Global,
-        _ => return Err(invalid_stored("owner")),
-    };
+    let owner = Owner::from_parts(&owner_kind, owner_id).ok_or_else(|| invalid_stored("owner"))?;
     let kind = parse_kind(
         &row.try_get::<String, _>("kind")
             .map_err(GoalStoreError::storage)?,
@@ -556,7 +545,7 @@ mod tests {
     use sqlx_core::query::query;
     use sqlx_postgres::PgPoolOptions;
     use uuid::Uuid;
-    use yunxi_core::{GoalDraft, GoalKind, GoalOwner, GoalState, GoalStore, PersonId};
+    use yunxi_core::{GoalDraft, GoalKind, GoalState, GoalStore, Owner, PersonId};
 
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
@@ -586,7 +575,7 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("should create canonical goal owner");
-                let owner = GoalOwner::Person(person_id);
+                let owner = Owner::Person(person_id);
                 let suffix = Uuid::new_v4();
                 let due_at = Utc::now() + Duration::days(1);
                 let draft = GoalDraft::new(

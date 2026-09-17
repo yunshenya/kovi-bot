@@ -20,7 +20,7 @@
 //! - **它不是记忆条目。** 它影响 attention / 表达 / 召回，但不进"她记得什么"；
 //!   做完了才可能变成一条记忆。
 
-use crate::identity::{ConversationId, MessageId, OpenLoopId, PersonId};
+use crate::identity::{MessageId, OpenLoopId, Owner};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -32,37 +32,6 @@ pub const MAX_OPEN_LOOP_SUMMARY_BYTES: usize = 4 * 1_024;
 pub const MAX_OPEN_LOOP_SUMMARY_CHARS: usize = 1_024;
 pub const MAX_OPEN_LOOP_DEDUPE_KEY_BYTES: usize = 512;
 pub const MAX_OPEN_LOOP_SALIENCE: u8 = 100;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenLoopOwner {
-    Person(PersonId),
-    Conversation(ConversationId),
-    Global,
-}
-
-impl OpenLoopOwner {
-    #[must_use]
-    pub const fn person_id(self) -> Option<PersonId> {
-        match self {
-            Self::Person(id) => Some(id),
-            Self::Conversation(_) | Self::Global => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn conversation_id(self) -> Option<ConversationId> {
-        match self {
-            Self::Conversation(id) => Some(id),
-            Self::Person(_) | Self::Global => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn is_global(self) -> bool {
-        matches!(self, Self::Global)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,7 +281,7 @@ pub enum OpenLoopValidationError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenLoopDraft {
-    owner: OpenLoopOwner,
+    owner: Owner,
     kind: OpenLoopKind,
     summary: String,
     source_message_id: Option<MessageId>,
@@ -324,7 +293,7 @@ pub struct OpenLoopDraft {
 
 impl OpenLoopDraft {
     pub fn new(
-        owner: OpenLoopOwner,
+        owner: Owner,
         kind: OpenLoopKind,
         summary: impl Into<String>,
     ) -> Result<Self, OpenLoopValidationError> {
@@ -342,7 +311,7 @@ impl OpenLoopDraft {
     }
 
     #[must_use]
-    pub const fn owner(&self) -> OpenLoopOwner {
+    pub const fn owner(&self) -> Owner {
         self.owner
     }
 
@@ -441,7 +410,7 @@ impl OpenLoopDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenLoop {
     id: OpenLoopId,
-    owner: OpenLoopOwner,
+    owner: Owner,
     kind: OpenLoopKind,
     summary: String,
     source_message_id: Option<MessageId>,
@@ -461,7 +430,7 @@ impl OpenLoop {
     /// Creates a new open item with the default draft options.
     pub fn new(
         id: OpenLoopId,
-        owner: OpenLoopOwner,
+        owner: Owner,
         kind: OpenLoopKind,
         summary: impl Into<String>,
         now: DateTime<Utc>,
@@ -497,7 +466,7 @@ impl OpenLoop {
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         id: OpenLoopId,
-        owner: OpenLoopOwner,
+        owner: Owner,
         kind: OpenLoopKind,
         summary: impl Into<String>,
         source_message_id: Option<MessageId>,
@@ -570,7 +539,7 @@ impl OpenLoop {
     }
 
     #[must_use]
-    pub const fn owner(&self) -> OpenLoopOwner {
+    pub const fn owner(&self) -> Owner {
         self.owner
     }
 
@@ -1110,7 +1079,7 @@ impl<'de> Deserialize<'de> for OpenLoopDraft {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
-            owner: OpenLoopOwner,
+            owner: Owner,
             kind: OpenLoopKind,
             summary: String,
             source_message_id: Option<MessageId>,
@@ -1141,7 +1110,7 @@ impl<'de> Deserialize<'de> for OpenLoop {
         #[serde(deny_unknown_fields)]
         struct Wire {
             id: OpenLoopId,
-            owner: OpenLoopOwner,
+            owner: Owner,
             kind: OpenLoopKind,
             summary: String,
             source_message_id: Option<MessageId>,
@@ -1224,7 +1193,7 @@ fn validate_dedupe_key(value: String) -> Result<String, OpenLoopValidationError>
 /// summary is bounded, salience is clamped, and a dedupe key keeps repeats from
 /// piling up the same loop.
 pub fn world_loop_draft(
-    owner: OpenLoopOwner,
+    owner: Owner,
     summary: &str,
     salience: u8,
     due_at: Option<DateTime<Utc>>,
@@ -1239,6 +1208,7 @@ pub fn world_loop_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::{ConversationId, PersonId};
     use chrono::{DateTime, Duration, Utc};
 
     /// 推迟与回收的判据归 Core：两个 store 以前各写一遍，漏掉"已过期"就会让错过的承诺复活。
@@ -1251,7 +1221,7 @@ mod tests {
                          triggered_at: Option<DateTime<Utc>>| {
             OpenLoop::restore(
                 OpenLoopId::new(),
-                OpenLoopOwner::Global,
+                Owner::Global,
                 OpenLoopKind::Promise,
                 "提醒她喝水",
                 None,
@@ -1306,7 +1276,7 @@ mod tests {
         // 终态不能推迟（终态行必须带 resolved_at，否则连构造都不合法）。
         let done = OpenLoop::restore(
             OpenLoopId::new(),
-            OpenLoopOwner::Global,
+            Owner::Global,
             OpenLoopKind::Promise,
             "提醒她喝水",
             None,
@@ -1367,7 +1337,7 @@ mod tests {
     fn world_loop_draft_is_bounded_dedupable_and_low_salience() {
         let now = Utc::now();
         let loop_draft = world_loop_draft(
-            OpenLoopOwner::Person(PersonId::new()),
+            Owner::Person(PersonId::new()),
             "kovi-bot 构建在 main 上通过",
             200,
             Some(now + Duration::hours(1)),
@@ -1380,21 +1350,18 @@ mod tests {
         assert_eq!(loop_draft.dedupe_key(), Some("world:build:kovi-bot:main"));
         // An over-long summary is rejected.
         let too_long = "x".repeat(MAX_OPEN_LOOP_SUMMARY_CHARS + 1);
-        assert!(
-            world_loop_draft(OpenLoopOwner::Global, &too_long, 50, None, "world:too-long",)
-                .is_err()
-        );
+        assert!(world_loop_draft(Owner::Global, &too_long, 50, None, "world:too-long",).is_err());
     }
 
     #[test]
     fn draft_bounds_and_expiry_are_validated() {
         assert!(matches!(
-            OpenLoopDraft::new(OpenLoopOwner::Global, OpenLoopKind::FollowUp, "  "),
+            OpenLoopDraft::new(Owner::Global, OpenLoopKind::FollowUp, "  "),
             Err(OpenLoopValidationError::EmptySummary)
         ));
         assert!(matches!(
             OpenLoopDraft::new(
-                OpenLoopOwner::Global,
+                Owner::Global,
                 OpenLoopKind::FollowUp,
                 "x".repeat(MAX_OPEN_LOOP_SUMMARY_CHARS + 1)
             ),
@@ -1402,7 +1369,7 @@ mod tests {
         ));
         let now = Utc::now();
         let draft = OpenLoopDraft::new(
-            OpenLoopOwner::Person(PersonId::new()),
+            Owner::Person(PersonId::new()),
             OpenLoopKind::AwaitingOutcome,
             "interview",
         )
@@ -1421,7 +1388,7 @@ mod tests {
         let loop_item = OpenLoop::from_draft(
             OpenLoopId::new(),
             &OpenLoopDraft::new(
-                OpenLoopOwner::Conversation(ConversationId::new()),
+                Owner::Conversation(ConversationId::new()),
                 OpenLoopKind::PendingQuestion,
                 "answer",
             )
@@ -1441,7 +1408,7 @@ mod tests {
     #[test]
     fn serde_round_trip_uses_validated_constructors() {
         let now = Utc::now();
-        let draft = OpenLoopDraft::new(OpenLoopOwner::Global, OpenLoopKind::FutureEvent, "event")
+        let draft = OpenLoopDraft::new(Owner::Global, OpenLoopKind::FutureEvent, "event")
             .expect("valid draft")
             .with_dedupe_key(Some("source".to_string()))
             .expect("valid key");
@@ -1465,7 +1432,7 @@ mod tests {
     #[test]
     fn the_lifecycle_covers_waiting_completion_abandonment_and_expiry() {
         let now = Utc::now();
-        let owner = OpenLoopOwner::Conversation(crate::ConversationId::new());
+        let owner = Owner::Conversation(crate::ConversationId::new());
         let draft = OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "他答应今晚回话")
             .expect("valid draft")
             .with_due_at(Some(now + Duration::hours(3)));
@@ -1659,7 +1626,7 @@ mod tests {
             reason: AttentionReason::BackgroundObservation,
             salience: 20,
         };
-        let owner = OpenLoopOwner::Conversation(crate::ConversationId::new());
+        let owner = Owner::Conversation(crate::ConversationId::new());
         let loop_at = |created_at| {
             OpenLoop::from_draft(
                 OpenLoopId::new(),
@@ -1711,7 +1678,7 @@ mod tests {
         use crate::executive::{Expectation, ExpectationStatus, ExpectedEventPattern};
         let now = Utc::now();
         let conversation_id = crate::ConversationId::new();
-        let owner = OpenLoopOwner::Conversation(conversation_id);
+        let owner = Owner::Conversation(conversation_id);
 
         // 同一件现实的事，两本账各记一份。
         let mut expectation = Expectation::new(

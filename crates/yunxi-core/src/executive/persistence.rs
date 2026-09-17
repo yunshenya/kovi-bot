@@ -5,7 +5,7 @@
 //!
 //! [`ExecutiveScope`] 只回答"这份账记在谁名下"（预期与决策记录的作用域）。
 //! 它**不是** [`crate::Goal`] / [`crate::OpenLoop`] / [`crate::Memory`] 的归属：
-//! 那三者各有自己的 owner 类型（`GoalOwner` / `OpenLoopOwner` / `MemoryScope`），
+//! 那三者各有自己的 owner 类型（`Owner` / `Owner` / `MemoryScope`），
 //! 四者边界见 crate 文档的「四种"未来 / 过去"的东西，不要混」一节。
 
 use super::{ExecutiveSnapshot, Expectation};

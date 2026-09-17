@@ -35,9 +35,9 @@ use yunxi_core::{
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute, EffectScope,
     EnvironmentCapabilities, EventPriority, EventScope, ExecutionTimer, ExpressionOutcome,
     ExpressionPortFuture, MemoryStore, MessageContent, ModelBackend as CoreModelBackend,
-    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerError,
-    PlannerInput, PlatformId, ProposedAction, RuntimeConfig, SpeakAction, StateUpdateProposal,
-    TurnReport, WorldEvent, WorldEventKind,
+    OpenLoopDraft, OpenLoopKind, OpenLoopStore, Owner, PersonId, PlannerError, PlannerInput,
+    PlatformId, ProposedAction, RuntimeConfig, SpeakAction, StateUpdateProposal, TurnReport,
+    WorldEvent, WorldEventKind,
 };
 
 /// Input marker used for autonomous turns in the optional CLI journal.
@@ -155,7 +155,7 @@ impl CoreModelBackend for FakeModel {
                 && !summary.is_empty()
             {
                 let draft = OpenLoopDraft::new(
-                    OpenLoopOwner::Conversation(message.conversation_id),
+                    Owner::Conversation(message.conversation_id),
                     OpenLoopKind::FollowUp,
                     summary,
                 )

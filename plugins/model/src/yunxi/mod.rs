@@ -518,13 +518,11 @@ pub(crate) async fn observe_world_fact(
     let memory = store.remember(&draft).await?;
     if watch && let Some(open_loops) = open_loop_store() {
         let owner = match scope {
-            yunxi_core::MemoryScope::Person(person_id) => {
-                yunxi_core::OpenLoopOwner::Person(person_id)
-            }
+            yunxi_core::MemoryScope::Person(person_id) => yunxi_core::Owner::Person(person_id),
             yunxi_core::MemoryScope::Conversation(conversation_id) => {
-                yunxi_core::OpenLoopOwner::Conversation(conversation_id)
+                yunxi_core::Owner::Conversation(conversation_id)
             }
-            yunxi_core::MemoryScope::Global => yunxi_core::OpenLoopOwner::Global,
+            yunxi_core::MemoryScope::Global => yunxi_core::Owner::Global,
         };
         let now = chrono::Utc::now();
         let open_loop = yunxi_core::world_loop_draft(
