@@ -13695,6 +13695,165 @@ mod tests {
         );
     }
 
+    /// 痕迹的假账本：只留一份内存里的拷贝，够断言"维护写回了什么"。
+    #[derive(Default)]
+    struct TestTraceStore {
+        traces: Mutex<Vec<crate::MemoryTrace>>,
+        writes: AtomicUsize,
+    }
+
+    impl TestTraceStore {
+        fn with(trace: crate::MemoryTrace) -> Self {
+            Self {
+                traces: Mutex::new(vec![trace]),
+                writes: AtomicUsize::new(0),
+            }
+        }
+
+        fn stored(&self, key: &str) -> Option<crate::MemoryTrace> {
+            self.traces
+                .lock()
+                .expect("traces lock")
+                .iter()
+                .find(|trace| trace.key() == key)
+                .cloned()
+        }
+    }
+
+    impl crate::MemoryTraceStore for TestTraceStore {
+        fn list<'a>(
+            &'a self,
+            _scopes: &'a [crate::MemoryScope],
+            _since: chrono::DateTime<Utc>,
+            _limit: usize,
+        ) -> crate::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+            Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
+        }
+
+        fn upsert<'a>(
+            &'a self,
+            trace: &'a crate::MemoryTrace,
+        ) -> crate::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let mut traces = self.traces.lock().expect("traces lock");
+                traces.retain(|existing| existing.key() != trace.key());
+                traces.push(trace.clone());
+                Ok(trace.clone())
+            })
+        }
+
+        fn delete(
+            &self,
+            _scope: crate::MemoryScope,
+            key: &str,
+        ) -> crate::ports::MemoryTraceStoreFuture<'_, bool> {
+            let key = key.to_owned();
+            Box::pin(async move {
+                let mut traces = self.traces.lock().expect("traces lock");
+                let before = traces.len();
+                traces.retain(|trace| trace.key() != key);
+                Ok(traces.len() != before)
+            })
+        }
+    }
+
+    /// **维护那一拍把沉下去的痕迹写回库里——阈值因此真的会翻面。**
+    ///
+    /// 激活度是按时间读出来的（`activation_at`），但读出来的衰减不会自己回到库里：
+    /// 不落盘的话，一条半年前攒到 0.8 的痕迹今天还是 0.8，于是"他最近又提了一次"
+    /// 会从半年前那个高度继续累加，一次平常的提起就能把它推过升格门槛。这条用例
+    /// 走的是完整的那条路：喂一条老痕迹 → 跑维护那一拍 → 断言库里那个数真的沉了，
+    /// 而**没沉的那些一条都不写**。
+    #[tokio::test]
+    async fn maintenance_settles_decayed_memory_traces() {
+        let conversation_id = ConversationId::new();
+        let scope = crate::MemoryScope::Conversation(conversation_id);
+        let tuning = crate::TraceTuning::default();
+        let now = Utc::now();
+        let six_months_ago = now - chrono::Duration::days(180);
+        // 维护那一拍跑在 13 小时之后：那一刻没人动过的痕迹都该沉一点。
+        let tick_at = now + chrono::Duration::hours(13);
+        let stale = crate::MemoryTrace::restore(
+            scope,
+            "项目又延期了",
+            "项目又延期了",
+            crate::MemoryKind::Event,
+            // 半年前攒到 0.8：早该沉下去了。
+            0.8,
+            crate::EncodingStrength::restore(0.6, 60, true),
+            2,
+            six_months_ago,
+            six_months_ago,
+            None,
+            3,
+        )
+        .expect("valid trace");
+        let fresh = crate::MemoryTrace::restore(
+            scope,
+            "刚刚说过的事",
+            "刚刚说过的事",
+            crate::MemoryKind::Event,
+            0.4,
+            crate::EncodingStrength::restore(0.5, 50, true),
+            1,
+            now,
+            // 就在这一拍之前刚被提起过：它没有可沉的量，因此不该被写。
+            tick_at,
+            None,
+            1,
+        )
+        .expect("valid trace");
+        let store = Arc::new(TestTraceStore {
+            traces: Mutex::new(vec![stale.clone(), fresh.clone()]),
+            writes: AtomicUsize::new(0),
+        });
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory_traces(store.clone()),
+        )
+        .expect("runtime builds");
+        // 维护那一拍按"最近见过的归属"挑作用域：先让她见过这个会话。
+        let _ = runtime.process_event(ambient_group_message(
+            conversation_id,
+            PersonId::new(),
+            "在吗",
+        ));
+
+        let reports = runtime.run_due_ticks(tick_at).await;
+        assert!(
+            reports.iter().any(|report| report
+                .lines()
+                .iter()
+                .any(|line| line.what.contains("memory decay"))),
+            "维护那一拍该把痕迹落盘这件事记在账上：{reports:?}"
+        );
+
+        let settled = store.stored("项目又延期了").expect("trace survives");
+        assert!(
+            settled.stored_activation() < 0.01,
+            "半年没动过的痕迹该沉到底：{}",
+            settled.stored_activation()
+        );
+        assert!(settled.version() > stale.version(), "写回要推进版本");
+        assert!(
+            !settled.is_ripe(tick_at, tuning),
+            "沉下去之后它不该还够升格门槛"
+        );
+
+        let untouched = store.stored("刚刚说过的事").expect("trace survives");
+        assert_eq!(
+            untouched.version(),
+            fresh.version(),
+            "没有沉的那些一条都不该被写"
+        );
+        assert_eq!(
+            store.writes.load(Ordering::SeqCst),
+            1,
+            "一次维护只写真正变过的那一条"
+        );
+    }
+
     /// **同一件事连着发生，第二次是强化那条记忆，不是再写一条。**
     ///
     /// 这条测试走的是生产路径：一个会话里同一条消息来两次，第二次让痕迹那层
