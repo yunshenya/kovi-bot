@@ -47,6 +47,27 @@ done
 `ignored` 跳过；CI 里由 service 容器提供。**不要把"本机跑不了"当成"可以跳过 fmt 与 clippy"**——
 这两样恰恰不需要任何服务。
 
+### 1.1 真库用例：不要拿"读回来的时间"跟内存里的 `Utc::now()` 比
+
+Postgres 的 `TIMESTAMPTZ` 只到**微秒**，sqlx 绑 `chrono::DateTime<Utc>` 时按微秒截断，而
+**Linux 的 `Utc::now()` 是纳秒**（macOS 恰好微秒对齐）。所以
+
+```rust
+let now = Utc::now();
+… INSERT …  .bind(now) …
+assert_eq!(读回来的 occurred_at, now);   // ← CI 上稳定红，本机永远绿
+```
+
+会在 CI 上以 `left: …025367Z` vs `right: …025367832Z` 的形式失败（2026-09-17 在
+`reinforcement_decays_by_the_strength_clock_before_raising` 上真实发生过）。
+判据要写成**与时钟精度无关**的样子：入库后先读一遍，动完之后再读一遍对拍（"没碰它"的
+本意就是这个）；确实需要跟内存值比的，就把夹具**故意加一点纳秒残留**
+（`Utc::now() + Duration::nanoseconds(123)`），让这类写法在本地也必然失败，而不是留给 CI。
+
+同理：**本机 `cargo test -- --ignored` 全绿不代表 CI 全绿**——本机是把 58 条门禁当成一整批
+并行跑的，CI 是**逐条 `--exact`** 跑的，两者的隔离条件不同（共享库里的残留行会让"整批跑"
+出现互相干扰的假失败，也会掩盖真实的顺序依赖）。要复现 CI，就逐条按名字跑。
+
 ## 2. 工具链是钉住的，别让本地与 CI 漂开
 
 `rust-toolchain.toml` 把 channel 钉在 `1.97.1`（components: clippy、rustfmt），CI 也显式装同一个版本。

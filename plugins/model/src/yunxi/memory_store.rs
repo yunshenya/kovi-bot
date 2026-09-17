@@ -1545,7 +1545,14 @@ mod tests {
                     .await
                     .expect("should create canonical person owner");
 
-                let now = Utc::now();
+                // **故意带上纳秒残留。**
+                //
+                // Postgres 的 `TIMESTAMPTZ` 只到微秒，sqlx 绑 `DateTime<Utc>` 时按微秒
+                // 截断，而 Linux 上的 `Utc::now()` 给的是纳秒。夹具留一点亚微秒残留，
+                // 于是"拿读回来的时间跟内存里那个 `now` 做相等断言"这种写法在这个用例里
+                // **必然**失败——本机 macOS 的 `Utc::now()` 恰好微秒对齐，不加这一下就
+                // 只能等 CI（Linux）来发现（2026-09-17 实测：CI 红在本用例上）。
+                let now = Utc::now() + chrono::Duration::nanoseconds(123);
                 let six_months_ago = now - Duration::days(180);
                 // (重要度, occurred_at, created_at, strength_updated_at)
                 let fixtures = [
@@ -1605,6 +1612,17 @@ mod tests {
                     }
                 };
 
+                // **"没碰它"要跟它自己入库之后的值比，不能跟内存里那个 `now` 比。**
+                //
+                // Postgres 的 `TIMESTAMPTZ` 是**微秒**精度，而 sqlx 绑
+                // `chrono::DateTime<Utc>` 时按微秒截断、`Utc::now()` 在 Linux 上给的是
+                // 纳秒。于是 `assert_eq!(读回来的 occurred_at, six_months_ago)` 会拿
+                // `.025367` 去比 `.025367832`——在 CI（Linux）上稳定失败，而 macOS 的
+                // `Utc::now()` 恰好是微秒对齐，本地永远看不见。这里改成入库后先读一遍，
+                // 强化之后再读一遍对拍：这条判据与时钟精度无关，也正是"强化不该碰它"
+                // 的本意。
+                let (_, occurred_before, created_before, _) = read_back(ids[0]).await;
+
                 // A 第一次：decay(60, 半年) + 5 = 30 + 5 = 35。
                 assert!(
                     PostgresMemoryStore::reinforce(&store, scope, ids[0], 5)
@@ -1618,11 +1636,11 @@ mod tests {
                     "半年（正好一个半衰期）后先衰减再抬：期望 ≈35，实际 {importance}"
                 );
                 assert_eq!(
-                    occurred_at, six_months_ago,
+                    occurred_at, occurred_before,
                     "occurred_at 是内容的时间，强化不该碰它"
                 );
                 assert_eq!(
-                    created_at, six_months_ago,
+                    created_at, created_before,
                     "created_at 是落库的时间，强化不该碰它"
                 );
                 assert!(
