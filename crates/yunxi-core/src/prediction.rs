@@ -989,6 +989,101 @@ mod tests {
         assert_eq!(error.observed, ObservedReality::Nothing);
     }
 
+    /// **同一个落空，她当时越确定，更新越明显。**
+    ///
+    /// 这是要求里"高置信度预测失败应该比低置信度预测失败产生更明显的更新"的
+    /// 落点，而且它**在三个下游都成立**——误差只算一次，往下的每一处都用它：
+    /// 校准按幅度扣、情绪按幅度动、关系张力按幅度走。所以这条用例同时断言
+    /// "把握进可靠度、差多少进幅度"，以及两处下游读数的次序。
+    #[test]
+    fn a_confident_miss_updates_more_than_a_hedged_one() {
+        let now = Utc::now();
+        let tuning = ExpectationTuning::default();
+        let confident = fold(
+            &resolved(ExpectationStatus::Expired, 0.9, Some(now)),
+            now,
+            tuning,
+        )
+        .expect("逾期是一条误差");
+        let hedged = fold(
+            &resolved(ExpectationStatus::Expired, 0.2, Some(now)),
+            now,
+            tuning,
+        )
+        .expect("逾期是一条误差");
+
+        assert_eq!(confident.confidence, 0.9);
+        assert_eq!(hedged.confidence, 0.2);
+        assert!(
+            confident.magnitude > hedged.magnitude,
+            "越确定的落空误差越大：{} vs {}",
+            confident.magnitude,
+            hedged.magnitude
+        );
+
+        // 下游一：校准账本按幅度扣，扣得更多。
+        // 两条独立账本：同一个作用域连着记两次，第二次的起点已经被第一次压低，
+        // 那样比出来的差距不是"把握"造成的。
+        let scope = crate::CalibrationScope::domain("social");
+        let mut heavy_ledger = crate::CalibrationLedger::new(crate::CalibrationTuning::default());
+        let mut light_ledger = crate::CalibrationLedger::new(crate::CalibrationTuning::default());
+        let heavy = heavy_ledger
+            .observe(
+                scope.clone(),
+                crate::CalibrationOutcome::Missed {
+                    magnitude: confident.magnitude,
+                },
+                now,
+            )
+            .expect("heavy");
+        let light = light_ledger
+            .observe(
+                scope,
+                crate::CalibrationOutcome::Missed {
+                    magnitude: hedged.magnitude,
+                },
+                now,
+            )
+            .expect("light");
+        assert!(
+            heavy.stored_confidence() < light.stored_confidence(),
+            "确定的落空扣得更多：{} vs {}",
+            heavy.stored_confidence(),
+            light.stored_confidence()
+        );
+        assert_eq!(
+            heavy.last_revision().and_then(|step| step.error()),
+            Some(confident.magnitude),
+            "痕迹里带着那次误差"
+        );
+
+        // 下游二：情绪按幅度动，确定的落空推得更远。
+        let affect = crate::planner::AffectState::default();
+        let relation = crate::planner::RelationState::new(crate::PersonId::new());
+        let transition = crate::planner::AffectTransition::default();
+        let moved_by_confident = transition.evolve(
+            affect,
+            &[crate::planner::AffectInfluence::PredictionMiss {
+                error: &confident,
+                relationship: Some(relation),
+            }],
+        );
+        let moved_by_hedged = transition.evolve(
+            affect,
+            &[crate::planner::AffectInfluence::PredictionMiss {
+                error: &hedged,
+                relationship: Some(relation),
+            }],
+        );
+        assert!(
+            (moved_by_confident.valence - affect.valence).abs()
+                > (moved_by_hedged.valence - affect.valence).abs(),
+            "确定的落空该把情绪推得更远：{} vs {}",
+            moved_by_confident.valence,
+            moved_by_hedged.valence
+        );
+    }
+
     /// **"消失三天"必须比"迟到一小时"更重。**
     #[test]
     fn lateness_makes_a_miss_heavier() {

@@ -35,6 +35,7 @@
 //! 的工具"会被永久除名——而那既不真实，也会让一次上游抖动变成一次永久的能力
 //! 丧失。
 
+use crate::confidence::{ConfidenceEvidence, ConfidenceRevision, EvidenceSource};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -267,6 +268,12 @@ pub struct ConfidenceRecord {
     hits: u32,
     misses: u32,
     updated_at: DateTime<Utc>,
+    /// 最近一次修订的完整读数：**旧值 → 证据 → 误差 → 新值**。
+    ///
+    /// 它不落库（账本本身就在内存里，见 [`CalibrationLedger`]），但它是"这个读数
+    /// 为什么变了"的唯一现场记录——诊断面读它，而不是重新推一遍算式。
+    #[serde(default)]
+    last_revision: Option<ConfidenceRevision>,
 }
 
 impl ConfidenceRecord {
@@ -300,6 +307,12 @@ impl ConfidenceRecord {
     #[must_use]
     pub const fn updated_at(&self) -> DateTime<Utc> {
         self.updated_at
+    }
+
+    /// 最近一次修订的痕迹（"这个读数为什么变了"）。
+    #[must_use]
+    pub const fn last_revision(&self) -> Option<&ConfidenceRevision> {
+        self.last_revision.as_ref()
     }
 
     /// 此刻的置信度：从记账时的值朝 [`CalibrationTuning::initial_confidence`]
@@ -434,6 +447,7 @@ impl CalibrationLedger {
                     hits: 0,
                     misses: 0,
                     updated_at: now,
+                    last_revision: None,
                 },
             );
         }
@@ -445,18 +459,52 @@ impl CalibrationLedger {
         // 先让它在时间里恢复，再叠加这一次的结果——顺序不能反，否则"攒了很久
         // 没动"的那一段会被这次结果一次性盖掉。
         let recovered = record.confidence_at(now, tuning);
+        let magnitude = match outcome {
+            CalibrationOutcome::Confirmed => 1.0,
+            CalibrationOutcome::Missed { magnitude } => magnitude.clamp(0.0, 1.0),
+        };
+        // **零幅度的落空不算一次落空。** 它说的是"现实差得不多"，把这种读数记成
+        // misses 会让计数上涨而置信度纹丝不动——计数与读数从此对不上账，而
+        // `is_unusable` 与自我评估都读计数。
+        if matches!(outcome, CalibrationOutcome::Missed { .. }) && magnitude <= 0.0 {
+            return Ok(record.clone());
+        }
         let settled = match outcome {
             CalibrationOutcome::Confirmed => {
                 record.hits = record.hits.saturating_add(1).min(saturation);
                 recovered + (1.0 - recovered) * tuning.hit_rate
             }
-            CalibrationOutcome::Missed { magnitude } => {
+            CalibrationOutcome::Missed { .. } => {
                 record.misses = record.misses.saturating_add(1).min(saturation);
-                recovered - recovered * tuning.miss_rate * magnitude.clamp(0.0, 1.0)
+                recovered - recovered * tuning.miss_rate * magnitude
             }
         };
         record.confidence = settled.clamp(0.0, 1.0);
         record.updated_at = now;
+        // 痕迹用**共用词汇**记这一次实际走了多远：校准的算式是自己的领域知识
+        // （不该被换掉），但读日志的人该用同一套措辞看所有置信度的变化。
+        let evidence = ConfidenceEvidence::new(
+            if outcome.is_miss() {
+                EvidenceSource::PredictionError
+            } else {
+                EvidenceSource::PredictionSuccess
+            },
+            // 这一次读数有多可信，就是账本当时有多信它：`recovered` 既是修订的
+            // 起点，也是这次预测"当时有多大把握"的最好读数。
+            recovered,
+            1,
+            magnitude,
+            !outcome.is_miss(),
+            now,
+        );
+        if let Ok(evidence) = evidence {
+            record.last_revision = Some(ConfidenceRevision::of_step(
+                recovered,
+                record.confidence,
+                &evidence,
+                record.observations(),
+            ));
+        }
         Ok(record.clone())
     }
 
@@ -861,6 +909,80 @@ mod tests {
     }
 
     /// 幅度会被用上：一次轻微的迟到与一次彻底的没来不该扣得一样多。
+    /// **高置信度的落空扣得更多——同一次修订的痕迹里看得见。**
+    ///
+    /// 两个作用域的唯一区别是这次落空有多重（`magnitude` 就是"她当时多确定 ×
+    /// 差了多少"）。这是"高置信度预测失败应当比低置信度失败产生更明显的更新"
+    /// 在账本这一侧的落点。
+    #[test]
+    fn a_heavier_miss_deducts_more_and_leaves_a_trace() {
+        let now = Utc::now();
+        let tuning = CalibrationTuning::default();
+        let mut confident = CalibrationLedger::new(tuning);
+        let mut hedged = CalibrationLedger::new(tuning);
+
+        let heavy = confident
+            .observe(
+                CalibrationScope::tool("web.search"),
+                CalibrationOutcome::Missed { magnitude: 0.9 },
+                now,
+            )
+            .expect("heavy miss");
+        let light = hedged
+            .observe(
+                CalibrationScope::tool("web.search"),
+                CalibrationOutcome::Missed { magnitude: 0.2 },
+                now,
+            )
+            .expect("light miss");
+
+        assert!(
+            heavy.stored_confidence() < light.stored_confidence(),
+            "越确定的落空该扣得越多：{} vs {}",
+            heavy.stored_confidence(),
+            light.stored_confidence()
+        );
+        let revision = heavy.last_revision().expect("账本必须留下这一步的痕迹");
+        assert_eq!(revision.source(), EvidenceSource::PredictionError);
+        assert_eq!(revision.error(), Some(0.9), "痕迹里要带着那次误差");
+        assert!(revision.changed());
+        assert!(
+            revision.describe().contains("confidence 0.500->"),
+            "{}",
+            revision.describe()
+        );
+        assert!(light.last_revision().is_some());
+    }
+
+    /// **零幅度的落空不记。** "现实差得不多"不是一次落空；记上去会让 `misses`
+    /// 上涨而置信度不动，而 `is_unusable` 与自我评估都读计数。
+    #[test]
+    fn a_zero_magnitude_miss_is_not_a_miss_at_all() {
+        let now = Utc::now();
+        let mut ledger = CalibrationLedger::new(CalibrationTuning::default());
+        let scope = CalibrationScope::domain("social");
+        ledger
+            .observe(
+                scope.clone(),
+                CalibrationOutcome::Missed { magnitude: 0.0 },
+                now,
+            )
+            .expect("zero miss");
+        let record = ledger
+            .weakest(now, 4)
+            .into_iter()
+            .find(|record| record.scope() == &scope)
+            .expect("record");
+        assert_eq!(record.misses(), 0, "零幅度不该记成一次落空");
+        assert_eq!(record.observations(), 0);
+        assert_eq!(
+            record.stored_confidence(),
+            CalibrationTuning::default().initial_confidence,
+            "一个数都不该动"
+        );
+        assert!(record.last_revision().is_none(), "没发生的事不留痕迹");
+    }
+
     #[test]
     fn the_magnitude_of_a_miss_matters() {
         let now = Utc::now();

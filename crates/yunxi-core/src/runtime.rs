@@ -1199,13 +1199,19 @@ impl CognitiveRuntime {
         observed: Option<&WorldEvent>,
         now: DateTime<Utc>,
     ) {
-        let magnitude = crate::PredictionError::from_resolved(
+        // **没有误差就没有读数。** `from_resolved` 返回 `None` 说的是"这次现实
+        // 与预期没有差距"（被证实且她本来就有把握），把它压成 0.0 会白送一次命中
+        // 或白记一次落空——计数与读数从此对不上账。它与
+        // `CalibrationOutcome::from_status` 的"没试过不给读数"是同一条口径。
+        let Some(magnitude) = crate::PredictionError::from_resolved(
             resolved,
             observed,
             now,
             self.expectation_tuning(),
         )
-        .map_or(0.0, |error| error.magnitude);
+        .map(|error| error.magnitude) else {
+            return;
+        };
         // 折不出读数就**什么都不记**：撤回（她自己撤的、或这一轮被顶掉）不是
         // "这次不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
         let Some(outcome) = crate::CalibrationOutcome::from_status(resolved.status, magnitude)
