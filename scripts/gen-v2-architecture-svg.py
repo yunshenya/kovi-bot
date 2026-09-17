@@ -162,17 +162,17 @@ for i, (n, s) in enumerate([("speak","说话"),("wait","等待"),("silence","沉
     node(X+550+i*54, YB+56, 48, 40, n, s, "#fff", "#f48fb1", ns=8.5, ss=8)
 arrow(X+532, YB+62, X+544, YB+62)
 
-box(X+740, YB, 300, HB, "#eceff4", "#90a4ae", r=9, sw=1.3)
-T(X+752, YB+20, "能力层", 12, "#334155", "700")
-node(X+748, YB+40, 130, 44, "model", "大模型（LLM）", "#fff", "#90a4ae", ns=9.5)
-node(X+902, YB+40, 120, 44, "action", "行动", "#fff", "#90a4ae", ns=9.5)
-arrow(X+878, YB+62, X+902, YB+62)
+box(X+756, YB, 284, HB, "#eceff4", "#90a4ae", r=9, sw=1.3)
+T(X+768, YB+20, "能力层", 12, "#334155", "700")
+node(X+762, YB+40, 124, 44, "model", "大模型（LLM）", "#fff", "#90a4ae", ns=9.5)
+node(X+900, YB+40, 128, 44, "action", "行动", "#fff", "#90a4ae", ns=9.5)
+arrow(X+886, YB+62, X+900, YB+62)
 
 biarrow(X+913, 600, X+913, YB)
 
 arrow(X+176, YB+56, X+192, YB+56)
 arrow(X+416, YB+56, X+432, YB+56)
-arrow(X+724, YB+56, X+740, YB+56)
+arrow(X+724, YB+56, X+756, YB+56)
 
 # ⑦ 运行时
 box(X, 792, 1040, 52, "#e8f6f8", "#4dd0e1", r=9, sw=1.4)

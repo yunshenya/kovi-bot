@@ -172,19 +172,19 @@
 <text x="752.0" y="698" font-family="'SF Mono','Menlo',monospace" font-size="8.5" fill="#111827" font-weight="700" text-anchor="middle">silence</text>
 <text x="752.0" y="710" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">沉默</text>
 <path d="M602 688 L614 688" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
-<rect x="810" y="626" width="300" height="150" rx="9" fill="#eceff4" stroke="#90a4ae" stroke-width="1.3"/>
-<text x="822" y="646" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" fill="#334155" font-weight="700" text-anchor="start">能力层</text>
-<rect x="818" y="666" width="130" height="44" rx="6" fill="#fff" stroke="#90a4ae" stroke-width="1.1"/>
-<text x="883.0" y="682" font-family="'SF Mono','Menlo',monospace" font-size="9.5" fill="#111827" font-weight="700" text-anchor="middle">model</text>
-<text x="883.0" y="694" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">大模型（LLM）</text>
-<rect x="972" y="666" width="120" height="44" rx="6" fill="#fff" stroke="#90a4ae" stroke-width="1.1"/>
-<text x="1032.0" y="682" font-family="'SF Mono','Menlo',monospace" font-size="9.5" fill="#111827" font-weight="700" text-anchor="middle">action</text>
-<text x="1032.0" y="694" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">行动</text>
-<path d="M948 688 L972 688" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<rect x="826" y="626" width="284" height="150" rx="9" fill="#eceff4" stroke="#90a4ae" stroke-width="1.3"/>
+<text x="838" y="646" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12" fill="#334155" font-weight="700" text-anchor="start">能力层</text>
+<rect x="832" y="666" width="124" height="44" rx="6" fill="#fff" stroke="#90a4ae" stroke-width="1.1"/>
+<text x="894.0" y="682" font-family="'SF Mono','Menlo',monospace" font-size="9.5" fill="#111827" font-weight="700" text-anchor="middle">model</text>
+<text x="894.0" y="694" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">大模型（LLM）</text>
+<rect x="970" y="666" width="128" height="44" rx="6" fill="#fff" stroke="#90a4ae" stroke-width="1.1"/>
+<text x="1034.0" y="682" font-family="'SF Mono','Menlo',monospace" font-size="9.5" fill="#111827" font-weight="700" text-anchor="middle">action</text>
+<text x="1034.0" y="694" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">行动</text>
+<path d="M956 688 L970 688" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <path d="M983 600 L983 626" stroke="#64748b" stroke-width="2.0" fill="none" marker-start="url(#arw)" marker-end="url(#arw)"/>
 <path d="M246 682 L262 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <path d="M486 682 L502 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
-<path d="M794 682 L810 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
+<path d="M794 682 L826 682" stroke="#64748b" stroke-width="1.4" fill="none" marker-end="url(#arw)"/>
 <rect x="70" y="792" width="1040" height="52" rx="9" fill="#e8f6f8" stroke="#4dd0e1" stroke-width="1.4"/>
 <text x="590" y="814" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="12.5" fill="#0e7490" font-weight="700" text-anchor="middle">运行时（Runtime）</text>
 <text x="590" y="832" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif" font-size="10" fill="#155e75" font-weight="400" text-anchor="middle">节拍调度 · 事件队列 · 反思触发 · 资源管理</text>
