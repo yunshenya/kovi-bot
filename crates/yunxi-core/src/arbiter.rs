@@ -1385,6 +1385,14 @@ impl ActionArbiter {
     /// budget. A timeout after admission is returned as an indeterminate
     /// outcome, and the reservation guard prevents the same action from being
     /// replayed while its platform result is unknown.
+    ///
+    /// The budget is armed for **every** host: how long a host may occupy the
+    /// runtime worker is a safety property, not a function of which executor
+    /// it happens to run on. It is enforced with Tokio's timer (the same
+    /// requirement the Mind snapshot budget already has), so Core must be
+    /// driven from a Tokio runtime context. A host that drives Core from
+    /// another executor fails loudly here instead of silently losing the
+    /// budget.
     pub async fn dispatch_with_timeout(
         &self,
         action: ProposedAction,
@@ -1419,12 +1427,16 @@ impl ActionArbiter {
         if let Err(rejection) = self.validate_at(&action, now) {
             return ActionResult::Rejected(rejection);
         }
-        // The standalone CLI intentionally uses a tiny non-Tokio executor.
-        // Keep that host compatible; production hosts with a Tokio reactor get
-        // the bounded resolver + adapter budget below.
-        let execution_deadline = execution_timeout
-            .filter(|_| tokio::runtime::Handle::try_current().is_ok())
-            .map(|timeout| (Instant::now() + timeout, timeout));
+        // 执行预算是**所有宿主**都成立的安全性质：一个挂死的适配器不能永久占住
+        // runtime worker。这里不探测调用方的运行时拓扑——按"宿主有没有 Tokio
+        // reactor"决定要不要设预算，正是"为单个宿主降级"的形态，代价是超时与
+        // `Indeterminate` 两条路径在该宿主上静默不可达。
+        //
+        // 兑现预算用的是 Tokio 的定时器（`runtime.rs` 的 Mind snapshot 预算早已是
+        // 同一前提）。宿主若在没有 reactor 的 executor 上驱动 Core，这里会当场
+        // 响亮地失败，而不是把预算悄悄变成"无预算等待"。
+        let execution_deadline =
+            execution_timeout.map(|timeout| (Instant::now() + timeout, timeout));
         // 只有"说给某个人"才需要先把人解析成一个当前可投递的会话；
         // 回复的落点已经是会话本身。
         if let ProposedAction::Speak(speak) = &action
@@ -2346,6 +2358,32 @@ mod tests {
             .admit_at(&action, Utc::now())
             .expect("resolver timeout must happen before idempotency admission");
         arbiter.release_reservation(&receipt);
+    }
+
+    /// 没有 reactor 的宿主不能把执行预算**静默**降级成"无预算等待"。
+    ///
+    /// 旧实现是 `execution_timeout.filter(|_| Handle::try_current().is_ok())`：
+    /// 非 Tokio 宿主上 `execution_deadline` 直接是 `None`，于是超时分支与
+    /// `Indeterminate` 路径不可达，挂死的适配器永久阻塞该轮，而调用方拿不到任何
+    /// 信号。这个用例是那条静默分支的哨兵：预算在**任何**宿主上都要成立，兑现不了
+    /// 就当场响亮地失败（Tokio 的定时器没有 reactor 时会 panic），而不是悄悄丢掉。
+    #[test]
+    #[should_panic(expected = "there is no reactor running")]
+    fn an_execution_budget_never_silently_disappears_without_a_reactor() {
+        let action = send_with_key(ConversationId::new(), "no-reactor", Utc::now());
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+        );
+        let port = FakePort {
+            calls: AtomicUsize::new(0),
+        };
+        let future = arbiter.dispatch_with_timeout(action, &port, Duration::from_secs(1));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut future = Box::pin(future);
+        // 端口是立即就绪的 fake：旧实现会在这一次 poll 里直接返回 `Executed`（预算
+        // 被静默跳过），因此"用例没 panic"就是那条静默路径复活的证据。
+        let _ = std::pin::Pin::new(&mut future).poll(&mut context);
     }
 
     #[tokio::test]

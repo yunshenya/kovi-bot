@@ -8,14 +8,15 @@ use std::thread;
 
 use chrono::{Duration, Utc};
 use yunxi_cli::{
-    CliCoreState, CliError, CliHost, CliJournal, FakeEnvironment, FakeModel, HostResponse,
-    JournalRecord, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_JOURNAL_INPUT_BYTES,
+    CliCoreState, CliError, CliHost, CliJournal, ContinueAfterReplyModel, FakeEnvironment,
+    FakeModel, HostResponse, JournalRecord, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_JOURNAL_INPUT_BYTES,
 };
 use yunxi_core::{
-    ActOutcome, ActionPort, AutonomyPolicy, ConversationId, ConversationTurnDirective,
-    DecisionDisposition, DecisionPlan, ExpressionOutcome, MessageContent,
-    ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore,
-    PlannerInput, ProposedAction, WorldEventKind,
+    ActOutcome, ActionPort, AutonomyPolicy, ChannelAdapter, ConversationId, ConversationKind,
+    ConversationTurnDirective, DecisionDisposition, DecisionPlan, DeliveryResolutionError,
+    DeliveryResolver, ExpressionOutcome, MessageContent, ModelBackend as CoreModelBackend,
+    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerInput,
+    ProposedAction, WorldEventKind,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +73,13 @@ impl CoreModelBackend for SilentAutonomousModel {
                     message.conversation_id,
                     MessageContent::text("初始回复"),
                 )],
-                state_updates: Vec::new(),
+                // 显式要一轮续聊：这条用例要验的是"自主回合里模型选择沉默时
+                // 宿主不会热循环"，前提是**先有一个**自主回合——而缺 directive
+                // 的回复按 core 契约是 `Wait`，不会排自主回合。
+                state_updates: vec![yunxi_core::StateUpdateProposal::ConversationDirective {
+                    conversation_id: message.conversation_id,
+                    directive: ConversationTurnDirective::Continue,
+                }],
                 expectations: Vec::new(),
 
                 goal: None,
@@ -149,7 +156,7 @@ fn noop_decision_does_not_call_the_environment() {
 }
 
 #[test]
-fn autonomous_ticks_continue_a_direct_conversation_after_idle() {
+fn a_reply_without_a_directive_waits_instead_of_starting_an_autonomous_loop() {
     let start = Utc::now();
     let policy = AutonomyPolicy {
         direct_idle: Duration::seconds(1),
@@ -161,6 +168,44 @@ fn autonomous_ticks_continue_a_direct_conversation_after_idle() {
     let host = CliHost::new(FakeModel, FakeEnvironment::default(), ConversationId::new())
         .try_with_autonomy_policy(policy)
         .expect("test policy should be valid");
+
+    assert!(matches!(
+        host.process_line_at("hello", start).expect("initial reply"),
+        HostResponse::Delivered { .. }
+    ));
+    // Core's contract: a plan without a `ConversationDirective` is a decision to
+    // `Wait`, not an undecided state. The host used to substitute `Continue`
+    // here, which scheduled an autonomous turn after *every* visible reply —
+    // the hot loop core's own documentation warns about.
+    let lifecycle = host.lifecycle().expect("lifecycle snapshot");
+    assert_eq!(lifecycle.directive(), ConversationTurnDirective::Wait);
+    assert_eq!(lifecycle.autonomous_turns(), 0);
+
+    assert!(
+        host.process_autonomous_tick_at(start + Duration::hours(1))
+            .expect("tick after a directive-less reply")
+            .is_none(),
+        "a reply that did not ask to continue must not earn an autonomous turn"
+    );
+}
+
+#[test]
+fn an_explicit_continue_schedules_the_autonomous_turn() {
+    let start = Utc::now();
+    let policy = AutonomyPolicy {
+        direct_idle: Duration::seconds(1),
+        direct_cooldown: Duration::seconds(1),
+        group_idle: Duration::seconds(1),
+        group_cooldown: Duration::seconds(1),
+        ..AutonomyPolicy::default()
+    };
+    let host = CliHost::new(
+        ContinueAfterReplyModel,
+        FakeEnvironment::default(),
+        ConversationId::new(),
+    )
+    .try_with_autonomy_policy(policy)
+    .expect("test policy should be valid");
 
     assert!(matches!(
         host.process_line_at("hello", start).expect("initial reply"),
@@ -258,9 +303,13 @@ fn a_new_inbound_turn_resets_autonomous_due_state() {
         direct_cooldown: Duration::seconds(1),
         ..AutonomyPolicy::default()
     };
-    let host = CliHost::new(FakeModel, FakeEnvironment::default(), ConversationId::new())
-        .try_with_autonomy_policy(policy)
-        .expect("test policy should be valid");
+    let host = CliHost::new(
+        ContinueAfterReplyModel,
+        FakeEnvironment::default(),
+        ConversationId::new(),
+    )
+    .try_with_autonomy_policy(policy)
+    .expect("test policy should be valid");
     host.process_line_at("first", start).expect("first reply");
     host.process_autonomous_tick_at(start + Duration::seconds(2))
         .expect("autonomous turn")
@@ -781,5 +830,95 @@ fn cli_drives_a_failed_tool_follow_up_through_the_core_cycle() {
     assert_eq!(
         host.environment().executions.lock().expect("lock").clone(),
         vec!["cli.dial".to_owned()]
+    );
+}
+
+/// 这个宿主真的走 `ChannelAdapter`/`CoreHost` 接缝：Core 通过**适配器自己的**
+/// `ActionPort` 投递（计数与投递数一致），构造时读过适配器的能力声明，投递落点
+/// 由适配器自己的 `DeliveryResolver` 回答。
+///
+/// 断言的是"接缝上的东西真的被调用"，不是"类型存在"。
+#[test]
+fn core_reaches_this_host_through_its_channel_adapter() {
+    let host = CliHost::new(FakeModel, FakeEnvironment::default(), ConversationId::new());
+    assert_eq!(host.adapter().platform_id().as_str(), "cli");
+    assert!(
+        host.adapter().capability_reads() >= 1,
+        "`CoreHost::new` must read the adapter's capability declaration"
+    );
+
+    let response = host
+        .process_line("hello through the adapter")
+        .expect("response");
+    assert!(matches!(response, HostResponse::Delivered { .. }));
+    assert_eq!(
+        host.adapter().expression_calls(),
+        1,
+        "Core must dispatch the visible reply through the adapter's action port"
+    );
+    assert_eq!(host.environment().deliveries().len(), 1);
+    assert_eq!(
+        host.adapter().resolution_calls(),
+        0,
+        "a conversation reply needs no person resolution"
+    );
+}
+
+/// 主动接触的落点由适配器回答，而且只回答它自己的那个人。
+#[test]
+fn the_cli_adapter_resolves_only_its_own_person() {
+    let host = CliHost::new(FakeModel, FakeEnvironment::default(), ConversationId::new());
+    let adapter = host.adapter();
+    let route = block_on(DeliveryResolver::resolve(adapter, host.person_id())).expect("route");
+    assert_eq!(route.conversation_id, host.conversation_id());
+    assert_eq!(route.conversation_kind, ConversationKind::Direct);
+
+    let stranger = PersonId::new();
+    assert!(matches!(
+        block_on(DeliveryResolver::resolve(adapter, stranger)),
+        Err(DeliveryResolutionError::Unavailable { person_id }) if person_id == stranger
+    ));
+    assert_eq!(adapter.resolution_calls(), 2);
+}
+
+/// 一个永远不回答的表达端口：挂死的适配器。
+#[derive(Debug, Default)]
+struct HangingEnvironment;
+
+impl ActionPort for HangingEnvironment {
+    fn execute_expression<'a>(
+        &'a self,
+        _speak: &'a yunxi_core::SpeakAction,
+    ) -> yunxi_core::ExpressionPortFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Core 的执行预算在**这个宿主**上真的生效。
+///
+/// 旧实现按"宿主有没有 Tokio reactor"决定要不要设执行超时；CLI 当时用手搓的
+/// 自旋执行器，于是预算被静默丢弃——挂死的适配器会让这一轮永久卡住（`turn_gate`
+/// 与 core host 锁都被持有，整个宿主死掉），而调用方拿不到任何信号。
+///
+/// `start_paused` 让 Core 自己的 30s 预算在暂停时钟下立刻到期：只有预算真的被
+/// 装上，`process_line_async` 才会带着 `delivery_indeterminate` 回来。外层
+/// 40s 守门是给"预算没装上"的那种版本一个**变红**的失败，而不是永远挂住。
+#[tokio::test(start_paused = true)]
+async fn a_hanging_environment_cannot_outlast_the_core_action_budget() {
+    let host = CliHost::new(FakeModel, HangingEnvironment, ConversationId::new());
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        host.process_line_async("hello"),
+    )
+    .await
+    .expect("Core's execution budget must fire; without it the host hangs forever")
+    .expect("host response");
+    let HostResponse::Deferred { reason, .. } = response else {
+        panic!("a timed-out delivery must be reported as indeterminate, got {response:?}");
+    };
+    assert!(reason.contains("delivery_indeterminate"), "{reason}");
+    assert!(
+        reason.contains("timed out after 30000ms"),
+        "the timeout must be Core's own action budget, got {reason}"
     );
 }

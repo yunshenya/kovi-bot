@@ -7,9 +7,9 @@
 //! planner code.
 
 use crate::{
-    ActionArbiter, ActionArbiterConfig, ActionPort, Admission, CognitiveRuntime, CoreServices,
-    DeliveryResolver, EnvironmentCapabilities, ModelBackend, PlannedProcessingOutcome,
-    PlannerError, PlatformId, RuntimeConfig, SubmitError, WorldEvent,
+    ActionArbiter, ActionArbiterConfig, ActionPort, Admission, CognitiveRuntime,
+    CognitiveTurnObserver, CoreServices, DeliveryResolver, EnvironmentCapabilities, ModelBackend,
+    PlannedProcessingOutcome, PlannerError, PlatformId, RuntimeConfig, SubmitError, WorldEvent,
 };
 use std::sync::Arc;
 
@@ -80,6 +80,53 @@ impl CoreHost {
             .await
     }
 
+    /// Submits one event and drives Core's own host-agnostic loop until the
+    /// queue is quiescent, reporting every turn to `observer`.
+    ///
+    /// This is the driver-backed counterpart of [`Self::process_event`], and
+    /// it is what a host that needs turn reports (delivered replies, the
+    /// planner's continuation directive, the autonomous-turn disposition)
+    /// should call. Multi-round tool follow-ups, the host cancellation guard,
+    /// and Core's disposition rules stay inside Core instead of being
+    /// re-implemented by each adapter.
+    ///
+    /// Returns how many turns were driven.
+    pub async fn process_event_observed(
+        &mut self,
+        event: WorldEvent,
+        observer: &mut dyn CognitiveTurnObserver,
+    ) -> Result<usize, SubmitError> {
+        self.handle.submit(event).await?;
+        Ok(crate::driver::drain(
+            &mut self.runtime,
+            &self.arbiter,
+            self.adapter.as_ref(),
+            observer,
+        )
+        .await)
+    }
+
+    /// Replaces the adapter's declared capability set inside Core.
+    ///
+    /// A host whose action surface changes at runtime updates its adapter and
+    /// calls this so Core's admission check and the adapter keep one
+    /// declaration. The arbiter's policy (ceiling, cooldown, limits) is
+    /// preserved; admission bookkeeping is not, so call this while configuring
+    /// the host rather than in the middle of a turn.
+    pub fn set_capabilities(&mut self, capabilities: EnvironmentCapabilities) {
+        let config = self
+            .arbiter
+            .config()
+            .clone()
+            .with_capabilities(capabilities);
+        self.arbiter = ActionArbiter::new(config).with_delivery_resolver(self.adapter.clone());
+    }
+
+    /// Replaces the service container while keeping Core's in-flight state.
+    pub fn install_services(&mut self, services: CoreServices) {
+        self.runtime.install_services(services);
+    }
+
     /// Drain the next queued event. Returns `None` after the ingress channel
     /// is closed and all pending tool follow-ups have been consumed.
     pub async fn process_next(&mut self) -> Option<Result<PlannedProcessingOutcome, PlannerError>> {
@@ -122,6 +169,7 @@ mod tests {
         ActionPortError, DeliveryResolutionError, DeliveryResolverFuture, ExpressionOutcome,
         MessageContent, PersonId,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Debug)]
     struct FakeAdapter;
 
@@ -177,6 +225,131 @@ mod tests {
     #[test]
     fn platform_id_rejects_host_specific_uppercase_names() {
         assert!(PlatformId::new("QQ").is_err());
+    }
+
+    /// 一个真的会数自己有没有被调用的适配器。
+    ///
+    /// `CoreHost` 是 Core 许诺的宿主接缝，但它长时间没有任何构造点与用例；
+    /// 这个测试让接缝上的东西**真的被调用**（动作经适配器的 `ActionPort` 出去、
+    /// 人目标表达查适配器的 `DeliveryResolver`），而不是只读代码断言类型存在。
+    #[derive(Debug)]
+    struct CountingAdapter {
+        person_id: PersonId,
+        route: crate::DeliveryRoute,
+        resolutions: AtomicUsize,
+        expressions: AtomicUsize,
+    }
+
+    impl ActionPort for CountingAdapter {
+        fn execute_expression<'a>(
+            &'a self,
+            _action: &'a crate::SpeakAction,
+        ) -> crate::ExpressionPortFuture<'a> {
+            self.expressions.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(crate::PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                    external_reference: Some("counting-adapter".to_owned()),
+                    message_id: None,
+                    conversation_id: None,
+                }))
+            })
+        }
+    }
+
+    impl DeliveryResolver for CountingAdapter {
+        fn resolve<'a>(&'a self, person_id: PersonId) -> DeliveryResolverFuture<'a> {
+            self.resolutions.fetch_add(1, Ordering::SeqCst);
+            let resolved = if person_id == self.person_id {
+                Ok(self.route)
+            } else {
+                Err(DeliveryResolutionError::Unavailable { person_id })
+            };
+            Box::pin(async move { resolved })
+        }
+    }
+
+    impl ChannelAdapter for CountingAdapter {
+        fn platform_id(&self) -> PlatformId {
+            PlatformId::new("counting").expect("valid platform")
+        }
+
+        fn capabilities(&self) -> EnvironmentCapabilities {
+            EnvironmentCapabilities::new([crate::ActionDescriptor::new(
+                crate::ActionCapability::Speak,
+            )])
+        }
+    }
+
+    /// 人目标表达：只有真的把适配器接上（含 delivery resolver）才走得通。
+    #[derive(Debug)]
+    struct ReachOutModel {
+        person_id: PersonId,
+    }
+
+    impl ModelBackend for ReachOutModel {
+        fn plan<'a>(&'a self, _input: &'a crate::PlannerInput) -> crate::ModelBackendFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::DecisionPlan {
+                    disposition: crate::DecisionDisposition::SpecialAction,
+                    intents: vec![crate::CognitiveIntent::Speak {
+                        target: crate::SpeakTarget::Person(self.person_id),
+                        medium: crate::SpeakMedium::Message,
+                        content: MessageContent::text("checking in"),
+                        is_turn_output: false,
+                        reply_to: None,
+                        motive: Some(crate::ProactiveMotive::CheckIn),
+                    }],
+                    state_updates: Vec::new(),
+                    expectations: Vec::new(),
+                    goal: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn core_host_drives_its_adapter_and_resolves_person_targets() {
+        let person_id = PersonId::new();
+        let conversation_id = crate::ConversationId::new();
+        let adapter = Arc::new(CountingAdapter {
+            person_id,
+            route: crate::DeliveryRoute::new(conversation_id, crate::ConversationKind::Direct),
+            resolutions: AtomicUsize::new(0),
+            expressions: AtomicUsize::new(0),
+        });
+        let model: Arc<dyn ModelBackend> = Arc::new(ReachOutModel { person_id });
+        let mut host = CoreHost::new(
+            RuntimeConfig::default(),
+            CoreServices::new(model),
+            adapter.clone(),
+        )
+        .expect("valid host");
+        assert_eq!(host.platform_id().as_str(), "counting");
+        let event = WorldEvent::new(
+            chrono::Utc::now(),
+            crate::EventScope::Person { person_id },
+            crate::EventPriority::High,
+            crate::WorldEventKind::InteractionCuesObserved(
+                crate::InteractionCuesObservedEvent::new(
+                    person_id,
+                    crate::InteractionCues::default(),
+                )
+                .expect("valid cues"),
+            ),
+        );
+
+        let outcome = host.process_event(event).await.expect("planned turn");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(
+            adapter.resolutions.load(Ordering::SeqCst),
+            1,
+            "a person-targeted speak must go through the adapter's delivery resolver"
+        );
+        assert_eq!(
+            adapter.expressions.load(Ordering::SeqCst),
+            1,
+            "the action must reach the same adapter's action port"
+        );
     }
 
     #[allow(dead_code)]

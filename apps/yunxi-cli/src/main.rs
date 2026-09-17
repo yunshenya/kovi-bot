@@ -5,7 +5,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use yunxi_cli::{CliCoreState, CliHost, CliJournal, FakeEnvironment, FakeModel, HostResponse};
+use yunxi_cli::{
+    CliCoreState, CliHost, CliJournal, ContinueAfterReplyModel, FakeEnvironment, HostResponse,
+};
 use yunxi_core::{AutonomyPolicy, ConversationId};
 
 fn main() -> io::Result<()> {
@@ -23,9 +25,16 @@ fn main() -> io::Result<()> {
         .as_deref()
         .map_or_else(ConversationId::new, CliCoreState::conversation_id);
     let policy = autonomy_policy_from_env();
-    let host = CliHost::new(FakeModel, FakeEnvironment::default(), conversation_id)
-        .try_with_autonomy_policy(policy)
-        .map_err(io::Error::other)?;
+    // The demo model **explicitly** asks for a continuation on a visible reply;
+    // core reads a missing directive as `Wait`, so a host that wants the
+    // autonomous loop has to get it from the model.
+    let host = CliHost::new(
+        ContinueAfterReplyModel,
+        FakeEnvironment::default(),
+        conversation_id,
+    )
+    .try_with_autonomy_policy(policy)
+    .map_err(io::Error::other)?;
     let host = if let Some(core_state) = core_state {
         if let Some(path) = core_state.path() {
             eprintln!("Yunxi CLI state: {}", path.display());

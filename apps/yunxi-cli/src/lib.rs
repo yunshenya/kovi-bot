@@ -4,16 +4,20 @@
 //! records admitted message actions. Optional host-owned JSON state supplies
 //! the durable Core ports without adding filesystem concerns to `yunxi-core`.
 //! The executable therefore remains independent from Kovi and QQ.
+//!
+//! The host reaches Core through the same seam every other adapter uses: one
+//! [`ChannelAdapter`] (this host's action port + delivery resolver + capability
+//! declaration) installed into a [`CoreHost`]. Core drives the loop, and the
+//! host only keeps the bookkeeping Core cannot do (identity, journal, lifecycle
+//! snapshot, autonomous scheduling).
 
 mod journal;
 mod state;
 
 use std::fmt;
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 pub use journal::{CliJournal, JournalError, JournalRecord, MAX_JOURNAL_INPUT_BYTES};
@@ -23,16 +27,16 @@ pub use state::{
     MAX_CLI_OPEN_LOOPS, MAX_CLI_OPEN_LOOPS_PER_OWNER, MAX_CLI_PEOPLE, MAX_CLI_STATE_BYTES,
 };
 use yunxi_core::{
-    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionCapability, ActionDescriptor,
-    ActionOutcome, ActionPort, ActionPortError, ActionRejection, ActionResult,
-    AutonomousConversationTickEvent, AutonomousTurnDisposition, AutonomyPolicy, CognitiveRuntime,
-    CognitiveTurnObserver, ConversationId, ConversationKind, ConversationLifecycle,
-    ConversationLifecycleError, ConversationTurnDirective, CoreServices, DecisionDisposition,
-    DecisionPlan, EffectScope, EnvironmentCapabilities, EventPriority, EventScope,
-    ExpressionOutcome, MemoryStore, MessageContent, ModelBackend as CoreModelBackend,
-    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerError,
-    PlannerInput, ProposedAction, RuntimeConfig, RuntimeHandle, StateUpdateProposal, TurnReport,
-    WorldEvent, WorldEventKind,
+    ActAction, ActOutcome, ActPortFuture, ActionCapability, ActionDescriptor, ActionOutcome,
+    ActionPort, ActionPortError, ActionRejection, ActionResult, AutonomousConversationTickEvent,
+    AutonomousTurnDisposition, AutonomyPolicy, ChannelAdapter, CognitiveTurnObserver,
+    ConversationId, ConversationKind, ConversationLifecycle, ConversationLifecycleError,
+    ConversationTurnDirective, CoreHost, CoreServices, DecisionDisposition, DecisionPlan,
+    DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute, EffectScope,
+    EnvironmentCapabilities, EventPriority, EventScope, ExpressionOutcome, ExpressionPortFuture,
+    MemoryStore, MessageContent, ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind,
+    OpenLoopOwner, OpenLoopStore, PersonId, PlannerError, PlannerInput, PlatformId, ProposedAction,
+    RuntimeConfig, SpeakAction, StateUpdateProposal, TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// Input marker used for autonomous turns in the optional CLI journal.
@@ -40,6 +44,12 @@ pub const AUTONOMOUS_TICK_INPUT: &str = "[autonomous tick]";
 const AUTONOMOUS_RETRY_BACKOFF: ChronoDuration = ChronoDuration::seconds(1);
 
 /// Deterministic model used by the standalone demo and acceptance tests.
+///
+/// Its reactive replies carry **no** `ConversationDirective`: core reads a
+/// missing directive as `Wait`, so the host answers and then waits for the
+/// human instead of scheduling another autonomous turn. Use
+/// [`ContinueAfterReplyModel`] when the scenario needs the model to ask for a
+/// continuation explicitly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FakeModel;
 
@@ -213,6 +223,35 @@ impl CoreModelBackend for FakeModel {
     }
 }
 
+/// [`FakeModel`] plus an **explicit** request to keep talking.
+///
+/// The distinction is the whole point of core's contract: a plan without a
+/// `ConversationDirective` means `Wait`, so a host must not manufacture a
+/// continuation. A model that wants one has to say so, which is what this
+/// fixture does — it is what the standalone demo runs, and what the acceptance
+/// tests use when they need the autonomous loop to be reachable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContinueAfterReplyModel;
+
+impl CoreModelBackend for ContinueAfterReplyModel {
+    fn plan<'a>(&'a self, input: &'a PlannerInput) -> yunxi_core::ModelBackendFuture<'a> {
+        Box::pin(async move {
+            let WorldEventKind::MessageReceived(message) = input.event.kind() else {
+                return FakeModel.plan(input).await;
+            };
+            let mut plan = FakeModel.plan(input).await?;
+            if !matches!(plan.disposition, DecisionDisposition::Silent) {
+                plan.state_updates
+                    .push(StateUpdateProposal::ConversationDirective {
+                        conversation_id: message.conversation_id,
+                        directive: ConversationTurnDirective::Continue,
+                    });
+            }
+            Ok(plan)
+        })
+    }
+}
+
 /// An in-memory environment that records every action delivered by Core.
 #[derive(Debug, Default)]
 pub struct FakeEnvironment {
@@ -251,6 +290,187 @@ impl ActionPort for FakeEnvironment {
                 },
             ))
         })
+    }
+}
+
+/// The CLI host's Core channel adapter.
+///
+/// This is the object Core reaches the host through: the action port delivers
+/// the host's own messages, the delivery resolver answers which conversation a
+/// person is currently reachable at, and the capability snapshot is the
+/// declaration Core's admission check reads. The call counters exist so a test
+/// can show the seam is really on the path, not merely implemented.
+pub struct CliChannelAdapter<E> {
+    environment: Arc<E>,
+    identity: Mutex<CliRoute>,
+    capabilities: Mutex<EnvironmentCapabilities>,
+    capabilities_reads: AtomicUsize,
+    resolutions: AtomicUsize,
+    expressions: AtomicUsize,
+    acts: AtomicUsize,
+}
+
+impl<E> fmt::Debug for CliChannelAdapter<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CliChannelAdapter")
+            .field("platform", &"cli")
+            .field("capabilities_reads", &self.capabilities_reads)
+            .field("resolutions", &self.resolutions)
+            .field("expressions", &self.expressions)
+            .field("acts", &self.acts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where this host's one person is currently reachable.
+#[derive(Debug, Clone, Copy)]
+struct CliRoute {
+    person_id: PersonId,
+    route: DeliveryRoute,
+}
+
+impl<E> CliChannelAdapter<E> {
+    fn new(environment: Arc<E>, person_id: PersonId, conversation_id: ConversationId) -> Self {
+        Self {
+            environment,
+            identity: Mutex::new(CliRoute {
+                person_id,
+                route: DeliveryRoute::new(conversation_id, ConversationKind::Direct),
+            }),
+            capabilities: Mutex::new(EnvironmentCapabilities::empty()),
+            capabilities_reads: AtomicUsize::new(0),
+            resolutions: AtomicUsize::new(0),
+            expressions: AtomicUsize::new(0),
+            acts: AtomicUsize::new(0),
+        }
+    }
+
+    /// Follows the persistent snapshot's stable identity after a restart.
+    fn set_identity(&self, person_id: PersonId, conversation_id: ConversationId) {
+        *self
+            .identity
+            .lock()
+            .expect("CLI channel identity lock poisoned") = CliRoute {
+            person_id,
+            route: DeliveryRoute::new(conversation_id, ConversationKind::Direct),
+        };
+    }
+
+    fn declare(&self, descriptor: ActionDescriptor) {
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .expect("CLI capability lock poisoned");
+        if !capabilities.actions.contains(&descriptor) {
+            capabilities.actions.push(descriptor);
+        }
+    }
+
+    /// How many times Core has read this adapter's capability declaration.
+    #[must_use]
+    pub fn capability_reads(&self) -> usize {
+        self.capabilities_reads.load(Ordering::SeqCst)
+    }
+
+    /// How many person reach-outs Core has asked this adapter to resolve.
+    #[must_use]
+    pub fn resolution_calls(&self) -> usize {
+        self.resolutions.load(Ordering::SeqCst)
+    }
+
+    /// How many 表达 Core has dispatched through this adapter.
+    #[must_use]
+    pub fn expression_calls(&self) -> usize {
+        self.expressions.load(Ordering::SeqCst)
+    }
+
+    /// How many 作为 Core has dispatched through this adapter.
+    #[must_use]
+    pub fn act_calls(&self) -> usize {
+        self.acts.load(Ordering::SeqCst)
+    }
+}
+
+impl<E> ActionPort for CliChannelAdapter<E>
+where
+    E: ActionPort,
+{
+    fn execute_expression<'a>(&'a self, action: &'a SpeakAction) -> ExpressionPortFuture<'a> {
+        self.expressions.fetch_add(1, Ordering::SeqCst);
+        self.environment.execute_expression(action)
+    }
+
+    fn execute_act<'a>(&'a self, action: &'a ActAction) -> ActPortFuture<'a> {
+        self.acts.fetch_add(1, Ordering::SeqCst);
+        self.environment.execute_act(action)
+    }
+}
+
+impl<E> DeliveryResolver for CliChannelAdapter<E>
+where
+    E: ActionPort,
+{
+    fn resolve<'a>(&'a self, person_id: PersonId) -> DeliveryResolverFuture<'a> {
+        self.resolutions.fetch_add(1, Ordering::SeqCst);
+        // The CLI has exactly one conversation and one participant, so anything
+        // else is honestly unavailable rather than silently routed to it.
+        let identity = *self
+            .identity
+            .lock()
+            .expect("CLI channel identity lock poisoned");
+        let resolved = if person_id == identity.person_id {
+            Ok(identity.route)
+        } else {
+            Err(DeliveryResolutionError::Unavailable { person_id })
+        };
+        Box::pin(async move { resolved })
+    }
+}
+
+impl<E> ChannelAdapter for CliChannelAdapter<E>
+where
+    E: ActionPort,
+{
+    fn platform_id(&self) -> PlatformId {
+        PlatformId::new("cli").expect("`cli` is a valid platform id")
+    }
+
+    fn capabilities(&self) -> EnvironmentCapabilities {
+        self.capabilities_reads.fetch_add(1, Ordering::SeqCst);
+        self.capabilities
+            .lock()
+            .expect("CLI capability lock poisoned")
+            .clone()
+    }
+}
+
+/// The CLI host's Tokio reactor, built on first use.
+///
+/// Core enforces its action-execution budget with Tokio's timer (the Mind
+/// snapshot budget already had the same requirement), so this host drives Core
+/// on a real single-threaded Tokio runtime instead of a hand-rolled spin loop.
+/// That is what makes it an ordinary host: the same seam and the same timeout
+/// promise as every other adapter. Lazy so a host driven only through the async
+/// entry points never builds one.
+#[derive(Debug, Default)]
+struct CliExecutor {
+    runtime: OnceLock<tokio::runtime::Runtime>,
+}
+
+impl CliExecutor {
+    fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        self.runtime
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .expect("CLI Tokio runtime must build")
+            })
+            .block_on(future)
     }
 }
 
@@ -300,18 +520,18 @@ impl std::error::Error for CliError {}
 /// A minimal host that connects a model decision to Core's action boundary.
 pub struct CliHost<M, E> {
     model: Arc<M>,
-    environment: E,
-    arbiter: ActionArbiter,
+    environment: Arc<E>,
+    adapter: Arc<CliChannelAdapter<E>>,
+    core_host: tokio::sync::Mutex<CoreHost>,
+    executor: CliExecutor,
     person_id: PersonId,
     conversation_id: ConversationId,
-    runtime_handle: RuntimeHandle,
-    runtime: Mutex<CognitiveRuntime>,
     journal: Option<Arc<CliJournal>>,
     core_state: Arc<CliCoreState>,
     autonomy_policy: AutonomyPolicy,
     lifecycle: Mutex<ConversationLifecycle>,
     autonomy_retry_after: Mutex<Option<DateTime<Utc>>>,
-    turn_gate: Mutex<()>,
+    turn_gate: tokio::sync::Mutex<()>,
 }
 
 impl<M, E> fmt::Debug for CliHost<M, E>
@@ -324,6 +544,7 @@ where
             .debug_struct("CliHost")
             .field("model", &self.model)
             .field("environment", &self.environment)
+            .field("adapter", &self.adapter)
             .field("person_id", &self.person_id)
             .field("conversation_id", &self.conversation_id)
             .field("autonomy_policy", &self.autonomy_policy)
@@ -336,39 +557,46 @@ where
 impl<M, E> CliHost<M, E>
 where
     M: CoreModelBackend + 'static,
-    E: ActionPort,
+    E: ActionPort + 'static,
 {
     #[must_use]
     pub fn new(model: M, environment: E, conversation_id: ConversationId) -> Self {
-        let capabilities =
-            EnvironmentCapabilities::new([ActionDescriptor::new(ActionCapability::Speak)]);
         let model = Arc::new(model);
+        let environment = Arc::new(environment);
         let person_id = PersonId::new();
         let core_state = Arc::new(CliCoreState::in_memory_for(person_id, conversation_id));
-        let (runtime_handle, runtime) = CognitiveRuntime::new_with_services(
+        let adapter = Arc::new(CliChannelAdapter::new(
+            Arc::clone(&environment),
+            person_id,
+            conversation_id,
+        ));
+        adapter.declare(ActionDescriptor::new(ActionCapability::Speak));
+        // Every host seam concern lives on the adapter: Core's runtime, the
+        // action port it dispatches through, the delivery resolver it asks
+        // about people, and the capability set it admits against.
+        let core_host = CoreHost::new(
             RuntimeConfig::default(),
             core_services(&model, &core_state),
+            adapter.clone(),
         )
         .expect("default CLI runtime configuration must be valid");
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
         let autonomy_policy = AutonomyPolicy::default();
         let lifecycle = ConversationLifecycle::new(conversation_id, ConversationKind::Direct)
             .expect("default CLI autonomy policy must be valid");
         Self {
             model,
             environment,
-            arbiter,
+            adapter,
+            core_host: tokio::sync::Mutex::new(core_host),
+            executor: CliExecutor::default(),
             person_id,
             conversation_id,
-            runtime_handle,
-            runtime: Mutex::new(runtime),
             journal: None,
             core_state,
             autonomy_policy,
             lifecycle: Mutex::new(lifecycle),
             autonomy_retry_after: Mutex::new(None),
-            turn_gate: Mutex::new(()),
+            turn_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -379,9 +607,10 @@ where
     pub fn with_core_state(mut self, core_state: Arc<CliCoreState>) -> Self {
         self.person_id = core_state.person_id();
         self.conversation_id = core_state.conversation_id();
-        self.runtime
+        self.adapter
+            .set_identity(self.person_id, self.conversation_id);
+        self.core_host
             .get_mut()
-            .expect("owned CLI runtime lock cannot be poisoned")
             .install_services(core_services(&self.model, &core_state));
         let lifecycle = ConversationLifecycle::new(self.conversation_id, ConversationKind::Direct)
             .expect("default CLI autonomy policy must be valid");
@@ -405,20 +634,15 @@ where
     /// follow-up path without changing the default demo surface.
     #[must_use]
     pub fn with_action_capability(mut self, capability: ActionCapability) -> Self {
-        let mut config = self.arbiter.config().clone();
-        if !config
-            .capabilities
-            .actions()
-            .iter()
-            .any(|descriptor| descriptor.capability == capability)
-        {
-            config
-                .capabilities
-                .actions
-                .push(ActionDescriptor::new(capability));
-        }
-        self.arbiter = ActionArbiter::new(config);
+        self.adapter.declare(ActionDescriptor::new(capability));
+        self.publish_capabilities();
         self
+    }
+
+    /// Pushes the adapter's current declaration into Core's admission check.
+    fn publish_capabilities(&mut self) {
+        let capabilities = self.adapter.capabilities();
+        self.core_host.get_mut().set_capabilities(capabilities);
     }
 
     /// Declares one tool this host exposes, and how far its effects reach.
@@ -432,24 +656,11 @@ where
         effect: EffectScope,
         may_carry_foreign_text: bool,
     ) -> Self {
-        let mut config = self.arbiter.config().clone();
-        if !config
-            .capabilities
-            .actions()
-            .iter()
-            .any(|descriptor| descriptor.capability == ActionCapability::Act)
-        {
-            config
-                .capabilities
-                .actions
-                .push(ActionDescriptor::new(ActionCapability::Act));
-        }
-        config.capabilities.actions.push(ActionDescriptor::tool(
-            name,
-            effect,
-            may_carry_foreign_text,
-        ));
-        self.arbiter = ActionArbiter::new(config);
+        self.adapter
+            .declare(ActionDescriptor::new(ActionCapability::Act));
+        self.adapter
+            .declare(ActionDescriptor::tool(name, effect, may_carry_foreign_text));
+        self.publish_capabilities();
         self
     }
 
@@ -510,14 +721,28 @@ where
     }
 
     #[must_use]
-    pub const fn environment(&self) -> &E {
+    pub fn environment(&self) -> &E {
         &self.environment
+    }
+
+    /// The host's Core channel adapter: its platform identity, its live
+    /// capability declaration, and the call counters that show Core really
+    /// reaches this host through it.
+    #[must_use]
+    pub fn adapter(&self) -> &CliChannelAdapter<E> {
+        &self.adapter
     }
 
     /// Processes one line of user input through model, intent, arbiter, and
     /// environment boundaries.
     pub fn process_line(&self, input: &str) -> Result<HostResponse, CliError> {
-        self.process_line_at(input, Utc::now())
+        self.executor
+            .block_on(self.process_line_at_async(input, Utc::now()))
+    }
+
+    /// Async variant of [`Self::process_line`].
+    pub async fn process_line_async(&self, input: &str) -> Result<HostResponse, CliError> {
+        self.process_line_at_async(input, Utc::now()).await
     }
 
     /// Deterministic-clock variant of [`Self::process_line`]. Hosts and tests
@@ -527,10 +752,21 @@ where
         input: &str,
         occurred_at: DateTime<Utc>,
     ) -> Result<HostResponse, CliError> {
-        let _turn_guard = self
-            .turn_gate
-            .lock()
-            .map_err(|_| CliError::Runtime("CLI turn gate poisoned".to_owned()))?;
+        self.executor
+            .block_on(self.process_line_at_async(input, occurred_at))
+    }
+
+    /// Async variant of [`Self::process_line_at`].
+    ///
+    /// This is the host's real entry point: the caller supplies the runtime
+    /// (which is also what arms Core's action-execution budget), and the sync
+    /// wrappers above drive it on the host's own single-threaded Tokio runtime.
+    pub async fn process_line_at_async(
+        &self,
+        input: &str,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<HostResponse, CliError> {
+        let _turn_guard = self.turn_gate.lock().await;
         let input = input.trim();
         if input.is_empty() {
             return Ok(HostResponse::Empty);
@@ -578,17 +814,27 @@ where
                 visible_reply_allowed: true,
             },
         );
-        let result = self
-            .core_state
-            .remember_message(self.conversation_id, input, occurred_at)
-            .map_err(CliError::State)
-            .and_then(|_| self.run_event(event))
-            .and_then(|(report, response)| {
+        if let Err(error) =
+            self.core_state
+                .remember_message(self.conversation_id, input, occurred_at)
+        {
+            return finish_journal(
+                journal.as_deref(),
+                journal_sequence,
+                Err(CliError::State(error)),
+            );
+        }
+        let result = match self.run_event(event).await {
+            Ok((report, response)) => {
                 if response_is_delivered(&response) {
-                    self.record_reactive_outbound(occurred_at, &report)?;
+                    self.record_reactive_outbound(occurred_at, &report)
+                        .map(|()| response)
+                } else {
+                    Ok(response)
                 }
-                Ok(response)
-            });
+            }
+            Err(error) => Err(error),
+        };
 
         finish_journal(journal.as_deref(), journal_sequence, result)
     }
@@ -596,7 +842,8 @@ where
     /// Runs one due autonomous conversation turn, if the lifecycle says the
     /// conversation is idle and its continuation cooldown has elapsed.
     pub fn process_autonomous_tick(&self) -> Result<Option<HostResponse>, CliError> {
-        self.process_autonomous_tick_at(Utc::now())
+        self.executor
+            .block_on(self.process_autonomous_tick_at_async(Utc::now()))
     }
 
     /// Deterministic-clock variant used by hosts and acceptance tests.
@@ -606,10 +853,16 @@ where
         &self,
         occurred_at: DateTime<Utc>,
     ) -> Result<Option<HostResponse>, CliError> {
-        let _turn_guard = self
-            .turn_gate
-            .lock()
-            .map_err(|_| CliError::Runtime("CLI turn gate poisoned".to_owned()))?;
+        self.executor
+            .block_on(self.process_autonomous_tick_at_async(occurred_at))
+    }
+
+    /// Async variant of [`Self::process_autonomous_tick_at`].
+    pub async fn process_autonomous_tick_at_async(
+        &self,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<Option<HostResponse>, CliError> {
+        let _turn_guard = self.turn_gate.lock().await;
         if self
             .autonomy_retry_after
             .lock()
@@ -654,8 +907,7 @@ where
                 claim_token: None,
             }),
         );
-        let result = self.run_event(event);
-        let host_result = match result {
+        let host_result = match self.run_event(event).await {
             Ok((report, response)) => {
                 // Core classified the turn: it decided whether the claim may be
                 // retried and, if not, what continuation this turn earned. A
@@ -700,28 +952,17 @@ where
     /// Submits one event to Core and drives the resulting cycle.
     ///
     /// Returns what Core decided for the final turn along with the host
-    /// response. The driver owns the loop: it plans, dispatches, and feeds
-    /// action results back as follow-up events, so a plan that asks for a tool
-    /// carries its result back to the model instead of ending the cycle.
-    fn run_event(&self, event: WorldEvent) -> Result<(TurnReport, HostResponse), CliError> {
-        let mut runtime = self
-            .runtime
-            .lock()
-            .map_err(|_| CliError::Runtime("runtime lock poisoned".to_owned()))?;
-        // The event must be in Core's queue before the driver runs: the driver
-        // pulls work, it is not handed a single event.
-        block_on(self.runtime_handle.submit(event))
-            .map_err(|error| CliError::Runtime(format!("core event submission failed: {error}")))?;
-        let action_port = CliActionPort {
-            environment: &self.environment,
-        };
+    /// response. Core owns the loop: it plans, dispatches through this host's
+    /// channel adapter, and feeds action results back as follow-up events, so a
+    /// plan that asks for a tool carries its result back to the model instead of
+    /// ending the cycle.
+    async fn run_event(&self, event: WorldEvent) -> Result<(TurnReport, HostResponse), CliError> {
+        let mut core_host = self.core_host.lock().await;
         let mut observer = CliTurnObserver::default();
-        block_on(yunxi_core::drain(
-            &mut runtime,
-            &self.arbiter,
-            &action_port,
-            &mut observer,
-        ));
+        core_host
+            .process_event_observed(event, &mut observer)
+            .await
+            .map_err(|error| CliError::Runtime(format!("core event submission failed: {error}")))?;
         if let Some(error) = observer.planner_error {
             return Err(CliError::Runtime(format!("planner error: {error}")));
         }
@@ -758,17 +999,17 @@ where
         occurred_at: DateTime<Utc>,
         report: &TurnReport,
     ) -> Result<(), CliError> {
-        // Core already extracted the planner's continuation directive for this
-        // turn; a visible reply without one continues the exchange.
-        let directive = report
-            .expected_directive
-            .unwrap_or(ConversationTurnDirective::Continue);
+        // Core's contract: a plan without a `ConversationDirective` means the
+        // model answered without asking to continue, so the session waits for
+        // the human. Pass the directive through unchanged and let Core's
+        // `record_outbound` apply its own default — substituting `Continue` here
+        // would schedule an autonomous turn after every visible reply.
         let mut lifecycle = self
             .lifecycle
             .lock()
             .map_err(|_| CliError::Runtime("autonomy lifecycle lock poisoned".to_owned()))?;
         lifecycle
-            .record_outbound(occurred_at, Some(directive), self.autonomy_policy)
+            .record_outbound(occurred_at, report.expected_directive, self.autonomy_policy)
             .map_err(CliError::Autonomy)
     }
 
@@ -924,29 +1165,6 @@ where
         .with_affect(Arc::clone(core_state) as Arc<dyn yunxi_core::AffectStore>)
 }
 
-struct CliActionPort<'a, E> {
-    environment: &'a E,
-}
-
-impl<E> ActionPort for CliActionPort<'_, E>
-where
-    E: ActionPort,
-{
-    fn execute_expression<'a>(
-        &'a self,
-        action: &'a yunxi_core::SpeakAction,
-    ) -> yunxi_core::ExpressionPortFuture<'a> {
-        self.environment.execute_expression(action)
-    }
-
-    fn execute_act<'a>(
-        &'a self,
-        action: &'a yunxi_core::ActAction,
-    ) -> yunxi_core::ActPortFuture<'a> {
-        self.environment.execute_act(action)
-    }
-}
-
 /// Records what Core decided while the CLI drives its loop.
 ///
 /// The CLI keeps no external lease, so its cancellation query never refuses an
@@ -995,24 +1213,6 @@ fn action_message(action: &ProposedAction) -> Option<String> {
     match action {
         ProposedAction::Speak(action) => Some(action.content.as_text().to_owned()),
         ProposedAction::Act(_) | ProposedAction::Noop => None,
-    }
-}
-
-// `yunxi-core` deliberately exposes async ports while this tiny host keeps
-// its dependency surface to only `yunxi-core`.  The fake port is immediately
-// ready, so a compact single-threaded executor is sufficient here.
-fn block_on<F>(future: F) -> F::Output
-where
-    F: Future,
-{
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
-    loop {
-        match Pin::new(&mut future).poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => thread::yield_now(),
-        }
     }
 }
 

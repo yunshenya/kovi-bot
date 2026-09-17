@@ -9,4 +9,13 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Core enforces its action-execution budget with Tokio's timer and the Mind
+# snapshot budget already assumes a reactor, so this host drives Core on a real
+# (single-threaded) Tokio runtime instead of a hand-rolled spin loop.
+tokio.workspace = true
 yunxi-core.workspace = true
+
+[dev-dependencies]
+# `#[tokio::test(start_paused = true)]` lets the action-budget test observe
+# Core's 30s dispatch timeout without waiting 30s of wall clock.
+tokio = { workspace = true, features = ["test-util"] }

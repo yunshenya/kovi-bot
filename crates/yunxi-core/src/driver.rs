@@ -626,10 +626,15 @@ mod tests {
     use crate::runtime::RuntimeConfig;
     use chrono::Utc;
     use std::future::Future;
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
-    use std::thread;
+
+    thread_local! {
+        static DRIVER_TEST_RUNTIME: tokio::runtime::Runtime =
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("driver test runtime must build");
+    }
 
     #[test]
     fn autonomous_retry_follows_evidence_not_optimism() {
@@ -855,15 +860,12 @@ mod tests {
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
-        let waker = Waker::noop();
-        let mut context = Context::from_waker(waker);
-        let mut future = Box::pin(future);
-        loop {
-            match Pin::new(&mut future).poll(&mut context) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => thread::yield_now(),
-            }
-        }
+        // Core's action-execution budget is enforced with Tokio's timer, so any
+        // harness that dispatches actions runs on a real reactor — the same
+        // requirement every production host has. The hand-rolled spin executor
+        // this replaced only worked while the arbiter silently skipped the
+        // budget for hosts without a reactor.
+        DRIVER_TEST_RUNTIME.with(|runtime| runtime.block_on(future))
     }
 
     fn message_event(conversation_id: ConversationId) -> WorldEvent {
