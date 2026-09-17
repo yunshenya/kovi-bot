@@ -685,10 +685,33 @@ struct DataErasureState {
     blocked_conversations: HashSet<ConversationId>,
 }
 
+/// 一次擦除请求要点掉哪些预测误差作用域。
+///
+/// **集中在一处**，因为"擦除范围"是一个判据而不是一串复制粘贴：漏掉一个作用域
+/// 不会报错，只会让那个范围的误差继续留在账本里影响她的下一轮判断。人那一支带上
+/// 他的直接会话作用域（会话级预期登记在会话作用域下，见 `register_conversation_expectation`）；
+/// 会话那一支只点会话。共享群聊不在请求里，与工作状态的清洗口径一致：
+/// 共享会话里的历史是共同经历，不是某一个人的痕迹。
+fn erasure_scopes(
+    person_id: Option<PersonId>,
+    conversation_ids: impl Iterator<Item = ConversationId>,
+) -> Vec<crate::ExecutiveScope> {
+    let mut scopes = Vec::new();
+    if let Some(person_id) = person_id {
+        scopes.push(crate::ExecutiveScope::Person { person_id });
+    }
+    scopes.extend(
+        conversation_ids
+            .map(|conversation_id| crate::ExecutiveScope::Conversation { conversation_id }),
+    );
+    scopes
+}
+
 impl DataErasureState {
     fn begin(
         &mut self,
         cognitive: &mut crate::CognitiveState,
+        predictions: &mut crate::ExpectationLedger,
         now: DateTime<Utc>,
         person_id: PersonId,
         conversation_ids: Vec<ConversationId>,
@@ -720,6 +743,14 @@ impl DataErasureState {
         let removed = cognitive
             .purge_person(person_id, &conversation_ids, now)?
             .conversations_removed();
+        // 误差账本里的作用域也必须一起清。它的条目带着**给人看的结局标签**
+        // （`outcome_label` 可能是"消息里出现 <正文>"），而且继续参与这个作用域的
+        // 压力读数——留着它等于擦除之后那个人的痕迹还在影响她的下一轮判断。
+        // 清哪些由这里集中决定，见 `erasure_scopes`。
+        predictions.forget_scopes(&erasure_scopes(
+            Some(person_id),
+            conversation_ids.iter().copied(),
+        ));
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.conversations_by_person
@@ -740,6 +771,7 @@ impl DataErasureState {
     fn begin_conversations(
         &mut self,
         cognitive: &mut crate::CognitiveState,
+        predictions: &mut crate::ExpectationLedger,
         now: DateTime<Utc>,
         conversation_ids: Vec<ConversationId>,
     ) -> Result<usize, DataErasureError> {
@@ -762,6 +794,7 @@ impl DataErasureState {
         let removed = cognitive
             .purge_conversations(&conversation_ids, now)?
             .conversations_removed();
+        predictions.forget_scopes(&erasure_scopes(None, conversation_ids.iter().copied()));
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.standalone_conversations.extend(conversation_ids);
@@ -2247,6 +2280,7 @@ impl CognitiveRuntime {
                 } => {
                     let result = self.data_erasure.begin(
                         &mut self.cognitive,
+                        &mut self.predictions,
                         Utc::now(),
                         person_id,
                         conversation_ids,
@@ -2265,6 +2299,7 @@ impl CognitiveRuntime {
                 } => {
                     let result = self.data_erasure.begin_conversations(
                         &mut self.cognitive,
+                        &mut self.predictions,
                         Utc::now(),
                         conversation_ids,
                     );
@@ -11281,6 +11316,92 @@ mod tests {
                 maximum: MAX_DATA_ERASURE_CONVERSATIONS,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn data_erasure_forgets_the_prediction_errors_of_the_erased_scope() {
+        let erased_person = PersonId::new();
+        let erased_conversation = ConversationId::new();
+        let kept_conversation = ConversationId::new();
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+
+        // 两个作用域各留一条已经过期的预期：一条属于要被擦掉的那个人，一条不属于他。
+        for conversation_id in [erased_conversation, kept_conversation] {
+            let promised = spoken_message(
+                conversation_id,
+                PersonId::new(),
+                ConversationKind::Direct,
+                "我晚上再跟你说",
+            );
+            assert!(
+                runtime
+                    .register_conversation_expectation(
+                        &promised,
+                        crate::Expectation::new(
+                            crate::ActionId::new(),
+                            crate::executive::ExpectedEventPattern::MessageContains(
+                                "我回来了".to_owned(),
+                            ),
+                            0.8,
+                            Some(Utc::now() - chrono::Duration::minutes(5)),
+                        ),
+                    )
+                    .expect("registering the expectation")
+            );
+        }
+
+        // 任何一个事件路过，都会顺手结算已经过期的预期——她这里没有别的时钟。
+        handle
+            .submit(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::Normal,
+                WorldEventKind::IdleTick,
+            ))
+            .await
+            .expect("submitting an idle tick");
+        let _ = runtime.process_next().await.expect("the tick is observed");
+        assert_eq!(
+            runtime.predictions().tracked_scopes(),
+            2,
+            "两条落空的预期各留下一个作用域"
+        );
+
+        // 擦除命令要靠运行时自己的循环消化（它处理完命令会继续等下一条，不返回），
+        // 所以把循环交给一个驱动器，回执由它送到。
+        let driver = tokio::spawn(async move {
+            while runtime.process_next().await.is_some() {}
+            runtime
+        });
+        let erasure = handle
+            .begin_data_erasure(erased_person, [erased_conversation])
+            .await;
+        assert!(erasure.is_ok(), "begin erasure: {erasure:?}");
+        drop(handle);
+        let runtime = driver.await.expect("runtime driver should join");
+
+        let now = Utc::now();
+        assert_eq!(
+            runtime.predictions().pressure_for(
+                &ExecutiveScope::Conversation {
+                    conversation_id: erased_conversation,
+                },
+                now,
+            ),
+            0.0,
+            "擦掉的那个作用域不该还有误差压力"
+        );
+        assert!(
+            runtime.predictions().pressure_for(
+                &ExecutiveScope::Conversation {
+                    conversation_id: kept_conversation,
+                },
+                now,
+            ) > 0.0,
+            "擦除不能顺手清掉别人的误差"
+        );
+        assert_eq!(runtime.predictions().tracked_scopes(), 1);
     }
 
     #[tokio::test]

@@ -558,6 +558,19 @@ impl ExpectationLedger {
         self.entries.remove(scope).is_some()
     }
 
+    /// 丢掉一批作用域，返回真的丢掉几个。
+    ///
+    /// 擦除要的是"请求里点到的范围**全部**消失"，所以这里收一批而不是让调用方
+    /// 自己在循环里逐个调 [`Self::forget_scope`]：漏掉一个作用域不会报错，只会
+    /// 让那个人的误差继续留在账本里影响她的下一轮判断——那是静默的隐私缺口。
+    /// 收一批至少把"要清哪些"集中在一处，能被一条断言钉住。
+    pub fn forget_scopes(&mut self, scopes: &[ExecutiveScope]) -> usize {
+        scopes
+            .iter()
+            .filter(|scope| self.forget_scope(scope))
+            .count()
+    }
+
     /// 丢掉所有人的误差（全局数据擦除用）。
     pub fn clear(&mut self) {
         self.entries.clear();
