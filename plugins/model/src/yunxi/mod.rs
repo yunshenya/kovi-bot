@@ -1197,18 +1197,6 @@ pub(crate) fn executive_status_report() -> String {
             )
         })
         .unwrap_or_else(|| ("unavailable".to_owned(), 0, 0, 0, 0));
-    let conflict_summary = snapshot
-        .active_conflicts
-        .iter()
-        .take(yunxi_core::MAX_SNAPSHOT_ITEMS)
-        .map(|conflict| {
-            format!(
-                "{}:{:?}:{:.2}",
-                conflict.id, conflict.kind, conflict.severity
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
     let goal_summary = snapshot
         .prioritized_goals
         .iter()
@@ -1248,7 +1236,7 @@ pub(crate) fn executive_status_report() -> String {
         },
     );
     bound_status_report(format!(
-        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n冲突({})：{}\n目标({})：{}\n计划：{}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}\n策略：max_plan_revisions={} conflict_threshold={:.2}",
+        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n目标({})：{}\n计划：{}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}\n策略：max_plan_revisions={}",
         snapshot.version,
         capability.current_tier,
         capability.preferred_tier,
@@ -1276,8 +1264,6 @@ pub(crate) fn executive_status_report() -> String {
         vision_inferences,
         failures,
         fallbacks,
-        snapshot.active_conflicts.len(),
-        conflict_summary,
         snapshot.prioritized_goals.len(),
         goal_summary,
         plan_summary,
@@ -1286,7 +1272,6 @@ pub(crate) fn executive_status_report() -> String {
         decision_tags,
         reflection,
         policy.max_plan_revisions,
-        policy.conflict_threshold,
     ))
 }
 

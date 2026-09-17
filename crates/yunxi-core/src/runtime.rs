@@ -3738,13 +3738,6 @@ fn record_planner_decision(
         .take(crate::MAX_SNAPSHOT_ITEMS)
         .map(|item| item.id)
         .collect();
-    record.relevant_conflicts = input
-        .executive
-        .active_conflicts
-        .iter()
-        .take(crate::MAX_SNAPSHOT_ITEMS)
-        .map(|conflict| conflict.id)
-        .collect();
     record.selected_cognitive_tier = selected_cognitive_tier;
     record.fallback_used = fallback_used;
     record.intrinsic_model_version =
@@ -3826,9 +3819,6 @@ fn decision_reason_tags(
     }
     if fallback_used {
         add(ExecutiveReasonTag::IntrinsicFallbackUsed);
-    }
-    if !input.executive.active_conflicts.is_empty() {
-        add(ExecutiveReasonTag::ConflictHigh);
     }
     if !input.executive.pending_expectations.is_empty() {
         add(ExecutiveReasonTag::ExpectationPending);

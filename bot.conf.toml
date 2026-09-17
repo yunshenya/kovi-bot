@@ -168,10 +168,6 @@ influence_mode = "active"
 enabled = true
 shadow_mode = true
 
-[executive.conflict]
-threshold = 0.60
-max_active = 16
-
 [executive.plan]
 max_revisions = 3
 

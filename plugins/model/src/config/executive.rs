@@ -7,17 +7,9 @@ use yunxi_core::ExecutivePolicy;
 pub struct ExecutiveConfig {
     enabled: bool,
     shadow_mode: bool,
-    conflict: ExecutiveConflictConfig,
     plan: ExecutivePlanConfig,
     expectation: ExecutiveExpectationConfig,
     decision_record: ExecutiveDecisionRecordConfig,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
-#[serde(default)]
-pub struct ExecutiveConflictConfig {
-    threshold: f32,
-    max_active: usize,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -43,19 +35,9 @@ impl Default for ExecutiveConfig {
         Self {
             enabled: true,
             shadow_mode: true,
-            conflict: ExecutiveConflictConfig::default(),
             plan: ExecutivePlanConfig::default(),
             expectation: ExecutiveExpectationConfig::default(),
             decision_record: ExecutiveDecisionRecordConfig::default(),
-        }
-    }
-}
-
-impl Default for ExecutiveConflictConfig {
-    fn default() -> Self {
-        Self {
-            threshold: 0.60,
-            max_active: 16,
         }
     }
 }
@@ -82,14 +64,6 @@ impl Default for ExecutiveDecisionRecordConfig {
 
 impl ExecutiveConfig {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.conflict.threshold.is_finite() && (0.0..=1.0).contains(&self.conflict.threshold),
-            "executive.conflict.threshold 必须在 0..=1"
-        );
-        ensure!(
-            (1..=128).contains(&self.conflict.max_active),
-            "executive.conflict.max_active 必须在 1..=128"
-        );
         ensure!(
             (1..=16).contains(&self.plan.max_revisions),
             "executive.plan.max_revisions 必须在 1..=16"
@@ -119,8 +93,6 @@ impl ExecutiveConfig {
     pub const fn policy(&self) -> ExecutivePolicy {
         ExecutivePolicy {
             max_plan_revisions: self.plan.max_revisions,
-            conflict_threshold: self.conflict.threshold,
-            max_active_conflicts: self.conflict.max_active,
             decision_record_limit: self.decision_record.recent_limit,
             expectation_limit: self.expectation.max_pending_per_scope,
         }

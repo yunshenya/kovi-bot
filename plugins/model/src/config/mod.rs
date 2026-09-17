@@ -1072,6 +1072,14 @@ mod tests {
         // GoalArbitrator and SelfConsistencyMonitor, were removed). serde
         // without deny_unknown_fields must ignore those keys so a live
         // bot.conf.toml keeps loading.
+        //
+        // 2026-09-19 又删了三段，它们是同一条路上的后来者，所以一并钉在这里：
+        // `[executive.confidence]`（读者是已被 `calibration.rs` 取代的
+        // `executive::confidence`）、`[executive.attention_budget]`（唯一入口
+        // `try_consume_attention` 从没有调用方）、`[executive.conflict]`
+        // （冲突那条线整体删除：没有生产端登记过任何一条冲突）。线上那份
+        // bot.conf.toml 还留着这三段，**加载必须照样成功**——否则一次二进制
+        // 升级就会让已经在跑的部署起不来。
         let source = r#"
             [executive]
             enabled = true
@@ -1084,6 +1092,14 @@ mod tests {
             max_candidates = 4
             [executive.reflection]
             deep_budget_per_day = 4
+            [executive.confidence]
+            max_normal_delta = 0.20
+            [executive.attention_budget]
+            capacity = 20.0
+            critical_reserve = 6.0
+            [executive.conflict]
+            threshold = 0.60
+            max_active = 16
         "#;
         let config = Config::builder()
             .add_source(config::File::from_str(source, FileFormat::Toml))

@@ -67,13 +67,11 @@ macro_rules! executive_id {
     };
 }
 
-executive_id!(ConflictId);
 executive_id!(PlanId);
 executive_id!(PlanStepId);
 executive_id!(ExpectationId);
 executive_id!(DecisionRecordId);
 
-mod conflict;
 mod decision_record;
 mod expectation;
 mod outgoing;
@@ -87,10 +85,6 @@ use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-pub use conflict::{
-    ConflictKind, ConflictMonitor, ConflictMonitorConfig, ConflictRef, ConflictStatus,
-    ConflictValidationError, ExecutiveConflict, MAX_CONFLICT_PARTICIPANTS,
-};
 pub use decision_record::{
     DecisionActionKind, DecisionRecord, DecisionRecordRetention, DecisionRecordSnapshot,
     DecisionRecordStore, ExecutiveReasonTag, MAX_REASON_TAGS,
@@ -112,8 +106,8 @@ pub use plan::{
 pub use policy::{ExecutivePolicy, ExecutivePolicyError};
 pub use priority::GoalPrioritySnapshot;
 pub use snapshot::{
-    ConflictSnapshot, ExecutiveSnapshot, ExpectationSnapshot as SnapshotExpectation,
-    MAX_SNAPSHOT_ITEMS, PlanSnapshot as SnapshotPlan,
+    ExecutiveSnapshot, ExpectationSnapshot as SnapshotExpectation, MAX_SNAPSHOT_ITEMS,
+    PlanSnapshot as SnapshotPlan,
 };
 
 /// Maximum number of simultaneously retained active plans across all scopes.
@@ -130,8 +124,6 @@ pub const MAX_GOALS_PER_CONTROLLER: usize = 256;
 
 #[derive(Debug)]
 struct ExecutiveState {
-    conflicts: ConflictMonitor,
-    conflict_scopes: HashMap<ConflictId, ExecutiveScope>,
     goals: Vec<GoalPrioritySnapshot>,
     goal_scopes: HashMap<crate::GoalId, ExecutiveScope>,
     active_plans: HashMap<ExecutiveScope, PlanState>,
@@ -156,14 +148,6 @@ pub type ExecutiveRuntime = ExecutiveController;
 impl ExecutiveController {
     pub fn new(policy: ExecutivePolicy) -> Result<Self, ExecutivePolicyError> {
         policy.validate()?;
-        let conflicts = ConflictMonitor::new(ConflictMonitorConfig {
-            threshold: policy.conflict_threshold,
-            max_active: policy.max_active_conflicts,
-            ..ConflictMonitorConfig::default()
-        })
-        .map_err(|_| ExecutivePolicyError::InvalidBound {
-            field: "max_active_conflicts",
-        })?;
         let decisions = DecisionRecordStore::new(DecisionRecordRetention {
             max_records: policy.decision_record_limit,
             ..DecisionRecordRetention::default()
@@ -174,8 +158,6 @@ impl ExecutiveController {
         Ok(Self {
             policy,
             state: Arc::new(Mutex::new(ExecutiveState {
-                conflicts,
-                conflict_scopes: HashMap::new(),
                 goals: Vec::new(),
                 goal_scopes: HashMap::new(),
                 active_plans: HashMap::new(),
@@ -212,8 +194,6 @@ impl ExecutiveController {
     #[must_use]
     pub fn snapshot_for_scopes(&self, scopes: &[ExecutiveScope]) -> ExecutiveSnapshot {
         let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let mut conflicts = state.conflicts.active();
-        conflicts.truncate(MAX_SNAPSHOT_ITEMS);
         let mut goals = state.goals.clone();
         goals.truncate(MAX_SNAPSHOT_ITEMS);
         let mut expectations = state.expectations.iter().cloned().collect::<Vec<_>>();
@@ -227,7 +207,6 @@ impl ExecutiveController {
             .find_map(|scope| state.active_plans.get(scope).cloned())
             .or_else(|| state.active_plans.get(&ExecutiveScope::Global).cloned());
         ExecutiveSnapshot {
-            active_conflicts: conflicts,
             prioritized_goals: goals,
             active_plan,
             pending_expectations: expectations,
@@ -256,57 +235,6 @@ impl ExecutiveController {
             bump(&mut state.version);
         }
         Ok(())
-    }
-
-    pub fn detect_conflict(
-        &self,
-        kind: conflict::ConflictKind,
-        severity: f32,
-        confidence: f32,
-        participants: Vec<conflict::ConflictRef>,
-    ) -> Option<ExecutiveConflict> {
-        self.detect_conflict_for_scope(
-            ExecutiveScope::Global,
-            kind,
-            severity,
-            confidence,
-            participants,
-        )
-    }
-
-    /// Record a conflict with an explicit erasure scope. The original method
-    /// remains global for compatibility with callers that do not carry a
-    /// user/conversation owner yet.
-    pub fn detect_conflict_for_scope(
-        &self,
-        scope: ExecutiveScope,
-        kind: conflict::ConflictKind,
-        severity: f32,
-        confidence: f32,
-        participants: Vec<conflict::ConflictRef>,
-    ) -> Option<ExecutiveConflict> {
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let conflict = state
-            .conflicts
-            .detect(kind, severity, confidence, participants, Utc::now());
-        if let Some(conflict) = &conflict {
-            // 合并到已有冲突（同 kind、同参与者）时**不要改写归属**：`conflict_scopes`
-            // 记的是"这条冲突属于谁、擦除时跟谁走"，用最后触碰它的调用方覆盖，会让
-            // 同一条冲突在不同时刻归到不同人名下，按作用域擦除时就会漏掉。
-            state.conflict_scopes.entry(conflict.id).or_insert(scope);
-            prune_scope_indexes(&mut state);
-            bump(&mut state.version);
-        }
-        conflict
-    }
-
-    pub fn resolve_conflict(&self, id: ConflictId, status: conflict::ConflictStatus) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let changed = state.conflicts.resolve(id, status);
-        if changed {
-            bump(&mut state.version);
-        }
-        changed
     }
 
     pub fn set_prioritized_goals(
@@ -726,16 +654,6 @@ impl ExecutiveController {
     pub fn restore_snapshot(&self, snapshot: ExecutiveSnapshot) -> Result<(), &'static str> {
         snapshot.validate()?;
         let now = Utc::now();
-        let mut conflicts = ConflictMonitor::new(ConflictMonitorConfig {
-            threshold: self.policy.conflict_threshold,
-            max_active: self.policy.max_active_conflicts,
-            ..ConflictMonitorConfig::default()
-        })
-        .map_err(|_| "current Executive conflict policy is invalid")?;
-        conflicts
-            .restore(snapshot.active_conflicts.clone(), now)
-            .map_err(|_| "Executive snapshot contains an invalid conflict")?;
-
         let mut decisions = DecisionRecordStore::new(DecisionRecordRetention {
             max_records: self.policy.decision_record_limit,
             ..DecisionRecordRetention::default()
@@ -771,13 +689,6 @@ impl ExecutiveController {
         snapshot.cognitive_capability.validate()?;
 
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        state.conflicts = conflicts;
-        state.conflict_scopes.clear();
-        for conflict in state.conflicts.active() {
-            state
-                .conflict_scopes
-                .insert(conflict.id, ExecutiveScope::Global);
-        }
         state.goals = goals;
         state.goal_scopes.clear();
         let goal_ids = state
@@ -821,13 +732,6 @@ impl ExecutiveController {
     /// user-scoped content, so they remain available for the next turn.
     pub fn clear_for_data_erasure(&self) {
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        state.conflicts = ConflictMonitor::new(ConflictMonitorConfig {
-            threshold: self.policy.conflict_threshold,
-            max_active: self.policy.max_active_conflicts,
-            ..ConflictMonitorConfig::default()
-        })
-        .expect("validated Executive conflict policy must remain valid");
-        state.conflict_scopes.clear();
         state.goals.clear();
         state.goal_scopes.clear();
         state.active_plans.clear();
@@ -851,27 +755,7 @@ impl ExecutiveController {
             return true;
         }
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let conflict_ids = state
-            .conflicts
-            .active()
-            .into_iter()
-            .filter(|conflict| {
-                state
-                    .conflict_scopes
-                    .get(&conflict.id)
-                    .is_some_and(|existing| existing == scope)
-                    || conflict_participates_in_scope(conflict, scope)
-            })
-            .map(|conflict| conflict.id)
-            .collect::<Vec<_>>();
-        let mut changed = state
-            .conflicts
-            .remove_where(|conflict| conflict_ids.contains(&conflict.id))
-            > 0;
-        for id in conflict_ids {
-            state.conflict_scopes.remove(&id);
-        }
-
+        let mut changed = false;
         let goal_ids = state
             .goals
             .iter()
@@ -968,33 +852,7 @@ fn bump(version: &mut u64) {
     *version = version.saturating_add(1).max(1);
 }
 
-fn conflict_participates_in_scope(conflict: &ExecutiveConflict, scope: &ExecutiveScope) -> bool {
-    match scope {
-        ExecutiveScope::Global | ExecutiveScope::Person { .. } => false,
-        ExecutiveScope::Conversation { conversation_id } => conflict
-            .participants
-            .iter()
-            .any(|participant| {
-                matches!(participant, ConflictRef::Conversation(id) if id == conversation_id)
-            }),
-        ExecutiveScope::Goal { goal_id } => conflict
-            .participants
-            .iter()
-            .any(|participant| matches!(participant, ConflictRef::Goal(id) if id == goal_id)),
-    }
-}
-
 fn prune_scope_indexes(state: &mut ExecutiveState) {
-    let conflict_ids = state
-        .conflicts
-        .active()
-        .into_iter()
-        .map(|conflict| conflict.id)
-        .collect::<std::collections::HashSet<_>>();
-    state
-        .conflict_scopes
-        .retain(|id, _| conflict_ids.contains(id));
-
     let goal_ids = state
         .goals
         .iter()
@@ -1112,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_erasure_only_removes_owned_goals_and_conflicts() {
+    fn scoped_erasure_only_removes_owned_goals() {
         let controller = ExecutiveController::default();
         let conversation_a = ConversationId::new();
         let conversation_b = ConversationId::new();
@@ -1131,84 +989,13 @@ mod tests {
         controller
             .set_prioritized_goals_for_scope(scope_b.clone(), vec![goal(goal_b)])
             .expect("scope B goal is valid");
-        let conflict_a = controller
-            .detect_conflict_for_scope(
-                scope_a.clone(),
-                ConflictKind::GoalCompetition,
-                0.9,
-                0.8,
-                vec![ConflictRef::Conversation(conversation_a)],
-            )
-            .expect("scope A conflict crosses the threshold");
-        let conflict_b = controller
-            .detect_conflict_for_scope(
-                scope_b.clone(),
-                ConflictKind::GoalCompetition,
-                0.9,
-                0.8,
-                vec![ConflictRef::Conversation(conversation_b)],
-            )
-            .expect("scope B conflict crosses the threshold");
 
         assert!(controller.clear_for_scope_data_erasure(&scope_a));
 
         let snapshot = controller.snapshot();
         assert_eq!(snapshot.prioritized_goals.len(), 1);
         assert_eq!(snapshot.prioritized_goals[0].goal_id, goal_b);
-        assert_eq!(snapshot.active_conflicts.len(), 1);
-        assert_eq!(snapshot.active_conflicts[0].id, conflict_b.id);
-        assert_ne!(snapshot.active_conflicts[0].id, conflict_a.id);
         assert!(!controller.clear_for_scope_data_erasure(&scope_a));
-    }
-
-    #[test]
-    fn coalesced_conflicts_keep_their_original_erasure_scope() {
-        // 同 kind、同参与者会被合并成同一条冲突（`ConflictSet::detect` 返回已有那条）。
-        // 归属若被新调用方的 scope 覆盖，这条冲突"属于谁、擦除时跟谁走"就随最后触碰者
-        // 漂移——参与者里既没有 A 也没有 B 时，兜底判据救不了它，擦除会直接漏掉。
-        let controller = ExecutiveController::default();
-        let conversation_a = ConversationId::new();
-        let conversation_b = ConversationId::new();
-        let scope_a = ExecutiveScope::Conversation {
-            conversation_id: conversation_a,
-        };
-        let scope_b = ExecutiveScope::Conversation {
-            conversation_id: conversation_b,
-        };
-        // 参与者里刻意不含 A/B 两个会话：这样兜底的"参与者命中"判据不成立，
-        // 能不能擦掉完全取决于归属记录。
-        let participants = vec![ConflictRef::Belief(crate::BeliefId::new())];
-
-        let first = controller
-            .detect_conflict_for_scope(
-                scope_a.clone(),
-                ConflictKind::GoalCompetition,
-                0.9,
-                0.8,
-                participants.clone(),
-            )
-            .expect("第一次应记录冲突");
-        let second = controller
-            .detect_conflict_for_scope(
-                scope_b.clone(),
-                ConflictKind::GoalCompetition,
-                0.95,
-                0.9,
-                participants,
-            )
-            .expect("同一冲突应被合并");
-        assert_eq!(first.id, second.id, "同 kind 同参与者应合并成同一条冲突");
-
-        // 归属仍在 A 上：擦 B 不该动它，擦 A 必须清掉它。
-        assert!(
-            !controller.clear_for_scope_data_erasure(&scope_b),
-            "属于 A 的冲突不该被 B 的擦除带走"
-        );
-        assert!(controller.clear_for_scope_data_erasure(&scope_a));
-        assert!(
-            controller.snapshot().active_conflicts.is_empty(),
-            "合并之后归属漂移会让这条冲突永远擦不掉"
-        );
     }
 
     #[test]
@@ -1447,15 +1234,6 @@ mod tests {
             .set_prioritized_goals_for_scope(scope.clone(), vec![goal(goal_id)])
             .expect("goal is valid");
         controller
-            .detect_conflict_for_scope(
-                scope.clone(),
-                ConflictKind::CapabilityConflict,
-                0.9,
-                0.8,
-                Vec::new(),
-            )
-            .expect("conflict crosses the threshold");
-        controller
             .register_expectation_for_scope(
                 scope.clone(),
                 Expectation::new(
@@ -1491,7 +1269,6 @@ mod tests {
         controller.clear_for_data_erasure();
 
         let snapshot = controller.snapshot();
-        assert!(snapshot.active_conflicts.is_empty());
         assert!(snapshot.prioritized_goals.is_empty());
         assert!(snapshot.active_plan.is_none());
         assert!(snapshot.pending_expectations.is_empty());
