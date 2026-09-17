@@ -149,9 +149,9 @@ impl OpenLoopStatus {
 
 /// 未结之事把知觉抬起来所需要的激活度。
 ///
-/// 取在"确实跟这一轮有关、而且已经到点"的量级上：`due_boost` 是 0.55，光到点
-/// 还差一点，得再加上话题相关或够老才够得着。这样"她手上有一堆事"不会让每条
-/// 群聊都进规划。
+/// 它管的是"这件事此刻是否真的抓她"：`activation` 把到点、词面相关、等了多久、
+/// 她给这件事的显著度合成一个数，这一条就是"够重了"的下限。这样"她手上有一堆事"
+/// 本身不会让每条群聊都进规划——还得这一轮的话真去勾它，或者它本来就到点了。
 pub const ATTENTION_ESCALATION_ACTIVATION: f32 = 0.6;
 
 /// 被抬起来的那一档的显著性，与 [`crate::attention`] 里 `Attend` 的取值一致。
@@ -162,14 +162,28 @@ const ESCALATED_ATTENTION_SALIENCE: u8 = 70;
 /// 用途只有一条：一条本身不够扎眼的消息，如果跟她手上某件没做完的事有关，
 /// 不该在注意力闸门处被丢掉。这是"未完成的事会提高 attention"的落点。
 ///
+/// 判据是两条腿，满足一条即可，**两条都要求这件事此刻确实抓她**
+/// （`activation >= ` [`ATTENTION_ESCALATION_ACTIVATION`]）：
+///
+/// - **到点了**：她本来就该开口提这件事；
+/// - **这一轮的话正说到它**（`topical > 0.0`，判据与 `mind` 里"问的是不是同一件事"
+///   同源）：别人把话头递到了这件事上。
+///
+/// 只有"到点"那一条腿是不够的——**没有截止时间的未结之事永远不会 `due`**
+/// （`due_at` 为空时 `activation_of` 里 `due` 为假），而"辞职那件事后来怎么样了"
+/// 这类事恰恰大多没有截止时间。少掉第二条腿，它们就永远抬不起知觉，正好在最该
+/// 被想起来的时候被丢掉。
+///
 /// 三条不许越过的界线：
 ///
 /// - **只抬不压**：本来就已经 `Attend` / `MustHandle` 的原样返回。
 /// - **最多抬到 `Attend`**：永远不会产出 `MustHandle`。"她有件没做完的事"不是
 ///   "这话是冲她说的"，把它升格成必须处理，等于让任何一条提到旧事的群聊都
 ///   逼她开口。
-/// - **要真的到点且够扎眼**（[`ATTENTION_ESCALATION_ACTIVATION`]）：光"手上有事"
-///   不算，否则她永远在被打扰。
+/// - **光有词面重合也不算**：`topical` 只要求"沾到边"，真正的闸门是那个激活度
+///   下限。词面判据本身很粗（"他答应今晚回话"与"今晚吃什么"就有 0.33），单靠它
+///   会让每条带"今晚"的群聊都进规划；合成之后，要么这话几乎就是在说它、要么
+///   它已经在她脑子里挂了几小时、要么它到点了。
 #[must_use]
 pub fn escalate_attention(
     base: crate::attention::AttentionResult,
@@ -183,7 +197,8 @@ pub fn escalate_attention(
         return base;
     }
     let unfinished = activations.iter().any(|activation| {
-        activation.due() && activation.activation() >= ATTENTION_ESCALATION_ACTIVATION
+        activation.activation() >= ATTENTION_ESCALATION_ACTIVATION
+            && (activation.due() || activation.topical() > 0.0)
     });
     if !unfinished {
         return base;
@@ -874,6 +889,13 @@ pub struct OpenLoopActivation {
     until: Option<DateTime<Utc>>,
     summary: String,
     age_secs: u64,
+    /// 这一轮的话在**词面上**有多贴近它（`lexical_relevance(summary, 当前正文)`）。
+    ///
+    /// 它不跟着载荷走（`#[serde(skip)]`）：模型看到的仍然是那五个字段，而它是
+    /// Core 自己的判据——[`escalate_attention`] 要靠它区分"她手上有事"与
+    /// "这一轮的话正说到这件事头上"，后者才配把知觉抬一档。
+    #[serde(skip)]
+    topical: f32,
 }
 
 impl OpenLoopActivation {
@@ -900,6 +922,7 @@ impl OpenLoopActivation {
             until,
             summary: validate_summary(summary.into())?,
             age_secs: 0,
+            topical: 0.0,
         })
     }
 
@@ -940,6 +963,25 @@ impl OpenLoopActivation {
     #[must_use]
     pub const fn with_age_secs(mut self, age_secs: u64) -> Self {
         self.age_secs = age_secs;
+        self
+    }
+
+    /// 这一轮的话在词面上有多贴近它，`0..=1`（见字段文档）。
+    #[must_use]
+    pub const fn topical(&self) -> f32 {
+        self.topical
+    }
+
+    /// 只有 [`activate_open_loops`] 会写它——词面相关度是在那里算出来的，
+    /// 别处重新算一遍就是第二个真相。反序列化回来的激活（模型那份载荷）没有
+    /// 这一项，取默认的 `0.0`：它本来就不是给载荷用的。
+    #[must_use]
+    const fn with_topical(mut self, topical: f32) -> Self {
+        self.topical = if topical.is_finite() {
+            topical.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 }
@@ -1053,7 +1095,11 @@ fn activation_of(
         open_loop.summary(),
     )
     .ok()
-    .map(|activation| activation.with_age_secs(age.as_secs()))
+    .map(|activation| {
+        activation
+            .with_age_secs(age.as_secs())
+            .with_topical(topical)
+    })
 }
 
 impl<'de> Deserialize<'de> for OpenLoopDraft {
@@ -1487,8 +1533,14 @@ mod tests {
     }
 
     fn activation_of(due: bool, activation: f32) -> OpenLoopActivation {
+        activation_with(due, activation, 0.0)
+    }
+
+    /// 词面相关度单独给的那种（两条腿里的第二条要用它）。
+    fn activation_with(due: bool, activation: f32, topical: f32) -> OpenLoopActivation {
         OpenLoopActivation::new(OpenLoopId::new(), activation, due, None, "那件事")
             .expect("valid activation")
+            .with_topical(topical)
     }
 
     /// **未结之事能把这一轮的知觉抬一档——但永远抬不到"必须处理"。**
@@ -1513,7 +1565,37 @@ mod tests {
         assert!(lifted.salience >= 70, "抬起来那一档的显著度该跟着上去");
         assert_ne!(lifted.disposition, AttentionDisposition::MustHandle);
 
-        // 没到点、或不够扎眼 → 一点都不动。"她手上有事"本身不是被打扰的理由。
+        // **没到点也一样能抬**：这一轮的话正说到它头上，而且这件事确实抓她。
+        // 没有这一条，"没有截止时间的未结之事"（它们永远不会 `due`）就永远抬不
+        // 起知觉——而那恰恰是最常见的一种。
+        assert_eq!(
+            escalate_attention(
+                background,
+                &[activation_with(
+                    false,
+                    ATTENTION_ESCALATION_ACTIVATION,
+                    0.125
+                )]
+            )
+            .disposition,
+            AttentionDisposition::Attend
+        );
+
+        // 但**光沾到一个词不算**：这件事此刻得真的有分量。
+        assert_eq!(
+            escalate_attention(
+                background,
+                &[activation_with(
+                    false,
+                    ATTENTION_ESCALATION_ACTIVATION - 0.01,
+                    0.9
+                )]
+            )
+            .disposition,
+            AttentionDisposition::ObserveOnly
+        );
+        // 没到点、没有词面重合、或不够扎眼 → 一点都不动。
+        // "她手上有事"本身不是被打扰的理由。
         assert_eq!(
             escalate_attention(background, &[activation_of(false, 1.0)]).disposition,
             AttentionDisposition::ObserveOnly
@@ -1550,12 +1632,73 @@ mod tests {
         // 无论怎么组合，产出里都不会出现 MustHandle。
         for activation in [0.0, 0.5, 0.6, 1.0] {
             for due in [true, false] {
-                assert_ne!(
-                    escalate_attention(background, &[activation_of(due, activation)]).disposition,
-                    AttentionDisposition::MustHandle
-                );
+                for topical in [0.0, 0.5, 1.0] {
+                    assert_ne!(
+                        escalate_attention(
+                            background,
+                            &[activation_with(due, activation, topical)]
+                        )
+                        .disposition,
+                        AttentionDisposition::MustHandle
+                    );
+                }
             }
         }
+    }
+
+    /// **旧事被这一轮的话说到 → 抬；刚记下的事被说到 → 不抬。**
+    ///
+    /// 上面那条钉的是判据本身，这条钉的是它与 [`activate_open_loops`] 的**接法**：
+    /// 激活度与词面相关度是同一个函数算出来的，不是两处各算一份。
+    #[test]
+    fn an_aged_loop_the_message_touches_lifts_attention_but_a_fresh_one_does_not() {
+        use crate::attention::{AttentionDisposition, AttentionReason};
+        let now = Utc::now();
+        let background = crate::attention::AttentionResult {
+            disposition: AttentionDisposition::ObserveOnly,
+            reason: AttentionReason::BackgroundObservation,
+            salience: 20,
+        };
+        let owner = OpenLoopOwner::Conversation(crate::ConversationId::new());
+        let loop_at = |created_at| {
+            OpenLoop::from_draft(
+                OpenLoopId::new(),
+                &OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "辞职那件事后来怎么样了")
+                    .expect("valid draft"),
+                created_at,
+            )
+            .expect("valid loop")
+        };
+        let lifting = |loop_: &OpenLoop, text: &str| {
+            escalate_attention(
+                background,
+                &activate_open_loops(
+                    std::slice::from_ref(loop_),
+                    text,
+                    now,
+                    OpenLoopTuning::default(),
+                ),
+            )
+            .disposition
+        };
+
+        // 昨天那件事，今天有人接上了话头：抬。哪怕只擦到一个词（"辞职"）。
+        let aged = loop_at(now - Duration::hours(20));
+        assert_eq!(
+            lifting(&aged, "辞职的手续办完了吗"),
+            AttentionDisposition::Attend
+        );
+        // 同一句话，但那件事五分钟前才记下：她还没开始等它，不抬。
+        let fresh = loop_at(now - Duration::minutes(5));
+        assert_eq!(
+            lifting(&fresh, "辞职的手续办完了吗"),
+            AttentionDisposition::ObserveOnly
+        );
+        // 还是那件旧事，但这一轮的话跟它毫无字面关系：不抬。
+        assert_eq!(
+            lifting(&aged, "今晚吃什么"),
+            AttentionDisposition::ObserveOnly
+        );
     }
 
     /// **一条被兑现的预期不会了结一件未结之事。**

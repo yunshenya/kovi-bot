@@ -13846,4 +13846,133 @@ mod tests {
             brief.must_address()
         );
     }
+
+    /// **场景 8：一句没点她的闲聊，正好说到她手上那件没做完的事。**
+    ///
+    /// 场景 1 定过口径：普通群聊（没点她名、优先级普通）连知觉都过不去，一次
+    /// 模型调用都不花。这条守的是**那个口径唯一有意开的例外**——同一句话如果
+    /// 说到她手上某件还没了结的事，它不该在知觉闸门处被丢掉。
+    ///
+    /// 两侧一起断言，才排除"她本来就理这条消息"和"她连相关的都不理"两种巧合：
+    /// 同一句话、同一套运行时，只有"她名下有没有那件未结之事"不同。
+    ///
+    /// 上限也一并钉住：抬起来的是 `Attend`，不是 `MustHandle`——"她有件没做完
+    /// 的事"永远不等于"这话是冲她说的"（见 `crate::open_loop::escalate_attention`）。
+    #[tokio::test]
+    async fn an_ambient_message_about_unfinished_business_is_not_dropped_at_the_gate() {
+        let conversation_id = ConversationId::new();
+        let text = "辞职的手续办完了吗";
+        let open_loop = OpenLoop::new(
+            OpenLoopId::new(),
+            OpenLoopOwner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "辞职那件事后来怎么样了",
+            Utc::now() - chrono::Duration::hours(20),
+        )
+        .expect("valid open loop");
+
+        let (_, mut with_loop) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel))
+                .with_open_loops(Arc::new(TestOpenLoopStore::with_loops(vec![open_loop]))),
+        )
+        .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        with_loop = with_loop.with_planner(Planner::from_model(model));
+        let outcome = with_loop
+            .process_event_with_planner_and_actions(
+                quiet_group_message(conversation_id, PersonId::new(), text),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        let PlannedProcessingOutcome::Planned { observation, .. } = &outcome else {
+            panic!("这一轮该被观察到，实际 {outcome:?}");
+        };
+        assert_eq!(
+            observation.attention.disposition,
+            crate::AttentionDisposition::Attend,
+            "说到那件旧事，它就不该在闸门处被丢掉：{:?}",
+            observation.attention
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "放过闸门之后她确实考虑了这一轮"
+        );
+        let activated = {
+            let seen = seen.lock().expect("lock");
+            seen.first()
+                .expect("模型必须看到一次输入")
+                .activated_open_loops
+                .iter()
+                .map(|activation| activation.summary().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            activated
+                .iter()
+                .any(|summary| summary == "辞职那件事后来怎么样了"),
+            "那句话把这件事拽了回来，它必须跟着进上下文：{activated:?}"
+        );
+
+        // 同一句话、没有那件未结之事：连知觉都过不去，一次都不花。
+        let (_, mut bare) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let (bare_model, bare_calls, bare_seen) = RecordingModel::new();
+        bare = bare.with_planner(Planner::from_model(bare_model));
+        let bare_outcome = bare
+            .process_event_with_planner_and_actions(
+                quiet_group_message(conversation_id, PersonId::new(), text),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        let PlannedProcessingOutcome::Planned { observation, .. } = &bare_outcome else {
+            panic!("这一轮该被观察到，实际 {bare_outcome:?}");
+        };
+        assert_eq!(
+            observation.attention.disposition,
+            crate::AttentionDisposition::ObserveOnly,
+            "没有非提不可的事，普通群聊就只是被观察：{:?}",
+            observation.attention
+        );
+        assert_eq!(
+            bare_calls.load(Ordering::SeqCst),
+            0,
+            "她没理由理它时，模型不该被叫醒"
+        );
+        assert!(bare_seen.lock().expect("lock").is_empty());
+    }
+
+    /// 优先级普通、没点她名的群聊——知觉层最容易直接丢掉的那种。
+    fn quiet_group_message(
+        conversation_id: ConversationId,
+        sender: PersonId,
+        text: &str,
+    ) -> WorldEvent {
+        WorldEvent::message_received(
+            EventPriority::Normal,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender,
+                content: MessageContent::text(text),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        )
+    }
 }
