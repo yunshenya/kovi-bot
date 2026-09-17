@@ -31,8 +31,9 @@
 //! 落库与调度由 `runtime` 负责（它只按这里给出的结论行事）；把一条误差变成状态
 //! 变更则由 [`crate::CognitiveState`] 负责（域内解释 → `StateChange`）。
 
+use crate::event::{EventType, WorldEvent};
 use crate::executive::{ExecutiveScope, ExpectationStatus, ResolvedExpectation};
-use crate::planner::AffectState;
+use crate::identity::EventId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -109,10 +110,6 @@ pub struct ExpectationTuning {
     pub overdue_full_scale: Duration,
     /// 逾期时长最多把误差放大多少（`0.5` = 最多放大到 1.5 倍）。
     pub overdue_gain: f32,
-    /// 一次误差把情绪往它自己的方向推多远（`valence` 的增量上限）。
-    pub affect_valence_gain: f32,
-    /// 一次误差把唤醒度抬高多少。
-    pub affect_arousal_gain: f32,
     /// 误差留下的内部压力按这个半衰期衰减。
     pub pressure_half_life: Duration,
     /// 同一作用域最多记住几条尚未衰减掉的误差。
@@ -124,8 +121,9 @@ pub struct ExpectationTuning {
 impl Default for ExpectationTuning {
     /// 默认值的口径：**一次落空是一次真实的情绪事件，但不是一次判决。**
     ///
-    /// - 情绪增量（`0.30` 的价键 / `0.25` 的唤醒）与 `InteractionCues` 那条
-    ///   通道同量级——一次预测落空和一次明显的语气变化应当一样重；
+    /// - 情绪那一侧的量级（一次落空与一次明显的语气变化应当一样重）不在这里：
+    ///   它是 `planner::PredictionMissTuning`，管的是"落到她此刻的情绪上多少"，
+    ///   而本表管的是"这一次差了多少"。两张表数值上互不派生。
     /// - 压力半衰期三天：昨天的事今天还在，但三天后基本只剩余味；
     /// - `overdue_full_scale` 一天：迟一整天算"彻底没来"，再迟不额外加码。
     fn default() -> Self {
@@ -136,8 +134,6 @@ impl Default for ExpectationTuning {
             contradicted_direction: -1.0,
             overdue_full_scale: Duration::from_secs(24 * 60 * 60),
             overdue_gain: 0.5,
-            affect_valence_gain: 0.3,
-            affect_arousal_gain: 0.25,
             pressure_half_life: Duration::from_secs(3 * 24 * 60 * 60),
             max_entries_per_scope: 8,
             max_scopes: 256,
@@ -153,8 +149,6 @@ impl ExpectationTuning {
             ("overdue_direction", self.overdue_direction),
             ("contradicted_direction", self.contradicted_direction),
             ("overdue_gain", self.overdue_gain),
-            ("affect_valence_gain", self.affect_valence_gain),
-            ("affect_arousal_gain", self.affect_arousal_gain),
         ] {
             if !value.is_finite() {
                 return Err(ExpectationTuningError::NonFinite { field });
@@ -176,14 +170,6 @@ impl ExpectationTuning {
             ("contradicted_direction", self.contradicted_direction),
         ] {
             if !(-1.0..=1.0).contains(&value) {
-                return Err(ExpectationTuningError::OutOfRange { field });
-            }
-        }
-        for (field, value) in [
-            ("affect_valence_gain", self.affect_valence_gain),
-            ("affect_arousal_gain", self.affect_arousal_gain),
-        ] {
-            if !(0.0..=1.0).contains(&value) {
                 return Err(ExpectationTuningError::OutOfRange { field });
             }
         }
@@ -223,9 +209,145 @@ pub enum ExpectationTuningError {
     ZeroCapacity { field: &'static str },
 }
 
+/// 现实那一侧到底给来了什么。
+///
+/// 只记"差了多少"而不记"现实是什么"，事后谁也回答不了"她到底在等什么、等到了什么"——
+/// 而那正是诊断面上最要紧的一格。三种情形互斥且穷尽：
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObservedReality {
+    /// 现实里来了这条事件，它兑现了那条预期。
+    Event {
+        event_id: EventId,
+        event_type: EventType,
+    },
+    /// 到点了，什么都没有来。这是"没发生"唯一诚实的说法。
+    Nothing,
+    /// 没有一条具体事件对上它：任务收尾时被判定的违背、或宿主显式判定的违背。
+    ///
+    /// 与 [`Self::Nothing`] 分开，因为"到点了没来"与"有东西否定了它、但否定它的
+    /// 不是一条被我们看见的事件"是两件事；混成一种会让诊断面丢掉后者。
+    Unattributed,
+}
+
+/// 这条误差与哪一次预测、哪一个动作相关。
+///
+/// 三个 id 在登记预期时就全都有了，只是过去在折算成误差时被丢掉；于是账本里一条
+/// 误差是一段孤立的文字，既回不到"是哪一次预期错了"，也回不到"是哪一个动作错付了"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PredictionCorrelation {
+    /// 被结算的那条预期。
+    pub expectation_id: crate::ExpectationId,
+    /// 当初登记它时归属的那个动作。
+    pub action_id: crate::ActionId,
+    /// 形成它的那一趟任务；重启后为 `None`（理由见 `Expectation::trace_root`）。
+    pub trace_root: Option<EventId>,
+}
+
+/// 这一记误差属于哪个域。
+///
+/// 域不是"给误差分类好看"，它是**解释路由**：不同域的误差只许改各自范围内的东西——
+/// 工具那一路只改这个工具与它所在领域的置信度，社交那一路才轮到情绪与关系。
+/// 没有这一层，"一个工具超时"与"等的人没来"会长得一模一样。
+///
+/// 它是 [`crate::ExpectationSubject`] 的**投影**，不另存一份判断：subject 已经是
+/// "这条预期关于什么"的唯一真相，再存一个独立的分类就会有第二种真相。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredictionDomain {
+    /// 某个工具的结果。
+    Tool,
+    /// 宿主声明的某一种事件（"等构建结果"）。
+    Host,
+    /// 她自己动作的去向（发出去了 / 被拒了 / 失败了）。
+    Action,
+    /// 某个人的行为：他回不回话、他说了什么。
+    Social,
+    /// Core 自己的事件类（心跳、维护、目标、提醒）。
+    Internal,
+    /// 其它（宿主自定义的模式）。
+    Other,
+}
+
+impl PredictionDomain {
+    /// 域的名字。它同时是校准账本里那一档**领域作用域**的键
+    /// （`CalibrationScope::domain`），所以取值必须是稳定的标识符而不是给人看的句子。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tool => "tool",
+            Self::Host => "host",
+            Self::Action => "action",
+            Self::Social => "social",
+            Self::Internal => "internal",
+            Self::Other => "other",
+        }
+    }
+
+    /// 这个域的误差该不该动她的情绪。
+    ///
+    /// 只有社交那一支动：工具超时是工具的事，不是"她今天不顺"。过去所有误差都往
+    /// 情绪上落，于是"叫的工具没回话"会把她的心情改掉——那正是要清掉的那种污染。
+    #[must_use]
+    pub const fn moves_affect(self) -> bool {
+        matches!(self, Self::Social)
+    }
+
+    /// 这个域的误差该不该动她与某个人的关系。
+    #[must_use]
+    pub const fn moves_relation(self) -> bool {
+        matches!(self, Self::Social)
+    }
+
+    /// 这个域的误差该不该进校准账本。
+    ///
+    /// `Other` 不进：宿主自定义的模式没有对应的能力可以收窄，记下去只会让
+    /// 自我评估被一批无法归类的读数稀释。
+    #[must_use]
+    pub const fn calibrates(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+}
+
+impl From<&crate::ExpectationSubject> for PredictionDomain {
+    fn from(subject: &crate::ExpectationSubject) -> Self {
+        match subject {
+            crate::ExpectationSubject::Tool { .. } => Self::Tool,
+            crate::ExpectationSubject::HostEvent { .. } => Self::Host,
+            crate::ExpectationSubject::Action { .. } => Self::Action,
+            crate::ExpectationSubject::Message { .. } => Self::Social,
+            crate::ExpectationSubject::Event { event_type } => Self::from_event_type(*event_type),
+            crate::ExpectationSubject::Other { .. } => Self::Other,
+        }
+    }
+}
+
+impl PredictionDomain {
+    /// 按事件类型分域。
+    ///
+    /// `EventType` 是一个粗粒度的期望模式（"我在等一条消息"），它可能真的是社交；
+    /// 所以这里必须逐个看，不能一律当成 Core 内部事件。
+    const fn from_event_type(event_type: EventType) -> Self {
+        match event_type {
+            EventType::MessageReceived | EventType::MessageSent => Self::Social,
+            EventType::MessageCollisionDetected | EventType::InteractionCuesObserved => {
+                Self::Social
+            }
+            EventType::ToolCompleted | EventType::ToolFailed => Self::Tool,
+            EventType::ActionSucceeded | EventType::ActionFailed | EventType::ActionRejected => {
+                Self::Action
+            }
+            EventType::HostDeclared => Self::Host,
+            _ => Self::Internal,
+        }
+    }
+}
+
 /// 现实与预期之间的那一段差（也就是用户口中的"预测误差"）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PredictionError {
+    /// 这一记误差属于哪个域（解释路由，见 [`PredictionDomain`]）。
+    pub domain: PredictionDomain,
     /// 结局。
     pub outcome: ExpectationOutcome,
     /// 她原来对这个预期有多确定（登记时写下的 `confidence`）。
@@ -236,6 +358,10 @@ pub struct PredictionError {
     pub direction: f32,
     /// 它属于谁（会话 / 人 / 目标 / 全局）。
     pub scope: ExecutiveScope,
+    /// 现实那一侧给了什么。
+    pub observed: ObservedReality,
+    /// 与哪一次预测、哪一个动作相关。
+    pub correlation: PredictionCorrelation,
     /// 她是被什么打中的：一串稳定的、可落盘的结局标签（给人看的）。
     pub outcome_label: String,
     /// 同一条误差的**可路由**形态。
@@ -285,43 +411,14 @@ pub fn tool_expectation_evidence(error: &PredictionError) -> Option<ToolExpectat
         observed_at: error.observed_at,
     })
 }
-///
-/// 写成增量而不是"新的情绪"，是为了让"这一轮模型也提了一个情绪更新"这件事
-/// 不会把它覆盖掉：两个写者相加，而不是后者盖前者。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct AffectPull {
-    pub valence: f32,
-    pub arousal: f32,
-}
-
-impl AffectPull {
-    #[must_use]
-    pub const fn new(valence: f32, arousal: f32) -> Self {
-        Self { valence, arousal }
-    }
-
-    /// 把增量加到一份情绪上（带范围夹取）。
-    #[must_use]
-    pub fn apply(self, state: AffectState) -> AffectState {
-        if !state.validate().is_ok() || !self.valence.is_finite() || !self.arousal.is_finite() {
-            return AffectState::default();
-        }
-        AffectState {
-            valence: (state.valence + self.valence).clamp(-1.0, 1.0),
-            arousal: (state.arousal + self.arousal).clamp(-1.0, 1.0),
-            social_energy: state.social_energy,
-            curiosity: state.curiosity,
-        }
-    }
-
-    #[must_use]
-    pub fn is_zero(self) -> bool {
-        self.valence == 0.0 && self.arousal == 0.0
-    }
-}
-
 impl PredictionError {
     /// 从一条已结算的预期折出误差。`Pending` 与 `Cancelled` 折不出东西。
+    ///
+    /// `observed` 是**现实那一侧的事件**（结算时路过的那一条）。它只在那条预期
+    /// 真的被一条事件兑现时才有值——`observe_expectations_resolved` 拿得到它，
+    /// 而"到点了"与"任务收尾时判定"这两条路没有事件可给，于是如实记
+    /// [`ObservedReality::Nothing`] / [`ObservedReality::Unattributed`]，
+    /// 而不是编一个不存在的见证。
     ///
     /// `now` 在逾期那一支里还有第二个用途：它决定"迟到了多久"。一个早就
     /// 过期、直到三天后才有事件路过才被发现的预期，比一个刚刚过期的预期
@@ -329,25 +426,26 @@ impl PredictionError {
     #[must_use]
     pub fn from_resolved(
         resolved: &ResolvedExpectation,
+        observed: Option<&WorldEvent>,
         now: DateTime<Utc>,
         tuning: ExpectationTuning,
     ) -> Option<Self> {
         let outcome = ExpectationOutcome::from_status(resolved.status)?;
         let confidence = resolved.expectation.confidence.clamp(0.0, 1.0);
-        let error = match outcome {
+        let direction = match outcome {
             ExpectationOutcome::Withdrawn => return None,
-            ExpectationOutcome::Confirmed => Self {
-                outcome,
-                confidence,
-                magnitude: (tuning.confirmation_floor * (1.0 - confidence)).clamp(0.0, 1.0),
-                direction: tuning.confirmation_direction,
-                scope: resolved.scope.clone(),
-                outcome_label: describe(&resolved.expectation.expected_event),
-                subject: resolved.expectation.expected_event.subject(),
-                observed_at: now,
-            },
+            // 越确定的事情落空，误差越大；迟到越久，再放大一点。
+            ExpectationOutcome::Overdue => tuning.overdue_direction,
+            ExpectationOutcome::Contradicted => tuning.contradicted_direction,
+            ExpectationOutcome::Confirmed => tuning.confirmation_direction,
+        };
+        let magnitude = match outcome {
+            ExpectationOutcome::Withdrawn => return None,
+            ExpectationOutcome::Confirmed => {
+                (tuning.confirmation_floor * (1.0 - confidence)).clamp(0.0, 1.0)
+            }
+            ExpectationOutcome::Contradicted => confidence.clamp(0.0, 1.0),
             ExpectationOutcome::Overdue => {
-                // 越确定的事情落空，误差越大；迟到越久，再放大一点。
                 let lateness = resolved
                     .expectation
                     .expires_at
@@ -361,39 +459,31 @@ impl PredictionError {
                         .clamp(0.0, 1.0)
                 };
                 let gain = 1.0 + tuning.overdue_gain * lateness_ratio;
-                Self {
-                    outcome,
-                    confidence,
-                    magnitude: (confidence * gain).clamp(0.0, 1.0),
-                    direction: tuning.overdue_direction,
-                    scope: resolved.scope.clone(),
-                    outcome_label: describe(&resolved.expectation.expected_event),
-                    subject: resolved.expectation.expected_event.subject(),
-                    observed_at: now,
-                }
+                (confidence * gain).clamp(0.0, 1.0)
             }
-            ExpectationOutcome::Contradicted => Self {
-                outcome,
-                confidence,
-                magnitude: confidence.clamp(0.0, 1.0),
-                direction: tuning.contradicted_direction,
-                scope: resolved.scope.clone(),
-                outcome_label: describe(&resolved.expectation.expected_event),
-                subject: resolved.expectation.expected_event.subject(),
-                observed_at: now,
-            },
         };
         // 零误差不是一次"打中"：被证实且她本来就没把握时，什么都不该被改变。
-        (error.magnitude > 0.0).then_some(error)
-    }
-
-    /// 这次误差往情绪里推多少。
-    #[must_use]
-    pub fn affect_pull(&self, tuning: ExpectationTuning) -> AffectPull {
-        AffectPull::new(
-            self.direction * self.magnitude * tuning.affect_valence_gain,
-            self.magnitude * tuning.affect_arousal_gain,
-        )
+        if magnitude <= 0.0 {
+            return None;
+        }
+        let subject = resolved.expectation.expected_event.subject();
+        Some(Self {
+            domain: PredictionDomain::from(&subject),
+            outcome,
+            confidence,
+            magnitude,
+            direction,
+            scope: resolved.scope.clone(),
+            observed: reality(outcome, observed),
+            correlation: PredictionCorrelation {
+                expectation_id: resolved.expectation.id,
+                action_id: resolved.expectation.source_action_id,
+                trace_root: resolved.expectation.trace_root(),
+            },
+            outcome_label: describe(&resolved.expectation.expected_event),
+            subject,
+            observed_at: now,
+        })
     }
 
     /// 现在它还剩多少分量（逾期误差会随时间淡下去）。
@@ -411,6 +501,30 @@ impl PredictionError {
     #[must_use]
     pub fn pressure(&self, now: DateTime<Utc>, tuning: ExpectationTuning) -> f32 {
         (self.magnitude * self.retention(now, tuning)).clamp(0.0, 1.0)
+    }
+}
+
+/// 现实那一侧到底给来了什么。
+///
+/// 结算的三条路里只有一条手里有事件："事件路过"那一条。另外两条（到点了、
+/// 任务收尾判定）都没有见证者，所以它们各得其所地记 `Nothing` 与 `Unattributed`。
+fn reality(outcome: ExpectationOutcome, observed: Option<&WorldEvent>) -> ObservedReality {
+    if let Some(event) = observed {
+        return ObservedReality::Event {
+            event_id: event.id(),
+            event_type: event.kind().event_type(),
+        };
+    }
+    match outcome {
+        // 到点了什么也没来——这是"没发生"唯一诚实的说法。
+        ExpectationOutcome::Overdue => ObservedReality::Nothing,
+        // 有东西否定了它，但否定它的不是一条被我们看见的事件。
+        ExpectationOutcome::Contradicted => ObservedReality::Unattributed,
+        // 结构上只可能来自"事件路过"那一支（匹配到事件才会被判定为如期发生），
+        // 所以走到这里是"预期被标成已兑现、却没留下兑现它的那条事件"。
+        ExpectationOutcome::Confirmed | ExpectationOutcome::Withdrawn => {
+            ObservedReality::Unattributed
+        }
     }
 }
 
@@ -622,11 +736,229 @@ mod tests {
         }
     }
 
+    /// 折一条误差：测试里绝大多数情形没有"兑现它的那条事件"可给，所以默认 `None`。
+    /// 要钉住"现实到底是什么"的用例直接调 `PredictionError::from_resolved`。
+    fn fold(
+        resolved: &ResolvedExpectation,
+        now: DateTime<Utc>,
+        tuning: ExpectationTuning,
+    ) -> Option<PredictionError> {
+        PredictionError::from_resolved(resolved, None, now, tuning)
+    }
+
+    /// 一条入站消息事件——"现实"那一侧最常出现的见证者。
+    fn a_message_event() -> WorldEvent {
+        WorldEvent::message_received(
+            crate::EventPriority::High,
+            crate::event::MessageReceivedEvent {
+                message_id: crate::MessageId::new(),
+                conversation_id: crate::ConversationId::new(),
+                sender: crate::PersonId::new(),
+                content: crate::event::MessageContent::text("我回来了"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: crate::identity::ConversationKind::Direct,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        )
+    }
+
+    fn resolved_with(
+        pattern: ExpectedEventPattern,
+        status: ExpectationStatus,
+    ) -> ResolvedExpectation {
+        let mut expectation = Expectation::new(ActionId::new(), pattern, 0.6, None);
+        expectation.status = status;
+        ResolvedExpectation {
+            expectation,
+            status,
+            scope: ExecutiveScope::Global,
+        }
+    }
+
+    /// **域是 subject 的投影，不是第二份判断。**
+    ///
+    /// 这一条同时钉住"解释路由"的输入：`Tool` 与 `Social` 必须分开，否则
+    /// "工具超时"与"等的人没来"会走进同一条解释，情绪也就被工具改了。
+    #[test]
+    fn the_domain_is_a_projection_of_the_subject() {
+        let cases = [
+            (
+                ExpectedEventPattern::ToolCompleted {
+                    operation: "web.search".to_owned(),
+                },
+                PredictionDomain::Tool,
+            ),
+            (
+                ExpectedEventPattern::ToolFailed {
+                    operation: "web.search".to_owned(),
+                },
+                PredictionDomain::Tool,
+            ),
+            (
+                ExpectedEventPattern::EventType(crate::EventType::ToolCompleted),
+                PredictionDomain::Tool,
+            ),
+            (
+                ExpectedEventPattern::MessageContains("我回来了".to_owned()),
+                PredictionDomain::Social,
+            ),
+            (
+                ExpectedEventPattern::EventType(crate::EventType::MessageReceived),
+                PredictionDomain::Social,
+            ),
+            (
+                ExpectedEventPattern::EventType(crate::EventType::ActionRejected),
+                PredictionDomain::Action,
+            ),
+            (
+                ExpectedEventPattern::ActionSucceeded {
+                    idempotency_key: "k".to_owned(),
+                },
+                PredictionDomain::Action,
+            ),
+            (
+                ExpectedEventPattern::HostEvent {
+                    kind: "build.done".to_owned(),
+                },
+                PredictionDomain::Host,
+            ),
+            (
+                ExpectedEventPattern::EventType(crate::EventType::IdleTick),
+                PredictionDomain::Internal,
+            ),
+            (
+                ExpectedEventPattern::Custom("别的".to_owned()),
+                PredictionDomain::Other,
+            ),
+        ];
+        for (pattern, expected_domain) in cases {
+            let error = fold(
+                &resolved_with(pattern.clone(), ExpectationStatus::Expired),
+                Utc::now(),
+                ExpectationTuning::default(),
+            )
+            .expect("逾期是一条误差");
+            assert_eq!(
+                error.domain, expected_domain,
+                "{pattern:?} 应该落在 {expected_domain:?}"
+            );
+            // 域就是 subject 的投影：两者必须永远一致。
+            assert_eq!(error.domain, PredictionDomain::from(&error.subject));
+        }
+        // 只有社交那一支能动她的情绪与关系，别的域一个都不许。
+        assert!(PredictionDomain::Social.moves_affect());
+        assert!(PredictionDomain::Social.moves_relation());
+        for domain in [
+            PredictionDomain::Tool,
+            PredictionDomain::Host,
+            PredictionDomain::Action,
+            PredictionDomain::Internal,
+            PredictionDomain::Other,
+        ] {
+            assert!(!domain.moves_affect(), "{domain:?} 不该动情绪");
+            assert!(!domain.moves_relation(), "{domain:?} 不该动关系");
+        }
+        assert!(!PredictionDomain::Other.calibrates());
+        assert!(PredictionDomain::Tool.calibrates());
+    }
+
+    /// 现实那一侧给了什么，必须如实记下来：有见证者就记那一条事件，
+    /// 到点了没来就记"没来"，拿不出见证者的否定不许假装成"没来"。
+    #[test]
+    fn reality_says_what_actually_arrived() {
+        let now = Utc::now();
+        let tuning = ExpectationTuning::default();
+
+        // 被一条真事件兑现：记下是哪一条。
+        let event = a_message_event();
+        let confirmed = PredictionError::from_resolved(
+            &resolved_with(
+                ExpectedEventPattern::MessageContains("我回来了".to_owned()),
+                ExpectationStatus::Satisfied,
+            ),
+            Some(&event),
+            now,
+            tuning,
+        )
+        .expect("被证实也是一次（很弱的）误差");
+        assert_eq!(confirmed.outcome, ExpectationOutcome::Confirmed);
+        assert_eq!(
+            confirmed.observed,
+            ObservedReality::Event {
+                event_id: event.id(),
+                event_type: EventType::MessageReceived,
+            }
+        );
+
+        // 到点了：没有见证者，如实说"什么都没有来"。
+        let overdue = fold(
+            &resolved(ExpectationStatus::Expired, 0.9, Some(now)),
+            now,
+            tuning,
+        )
+        .expect("逾期是一条误差");
+        assert_eq!(overdue.observed, ObservedReality::Nothing);
+
+        // 被否定但拿不出是哪条事件否定的（任务收尾判定走这条）。
+        let violated = fold(
+            &resolved(ExpectationStatus::Violated, 0.9, None),
+            now,
+            tuning,
+        )
+        .expect("被否定是一条误差");
+        assert_eq!(violated.observed, ObservedReality::Unattributed);
+    }
+
+    /// 一条误差要能回到"是哪一次预期、哪一个动作、哪一趟任务"。
+    #[test]
+    fn a_prediction_error_carries_its_correlation() {
+        let now = Utc::now();
+        let action_id = ActionId::new();
+        let trace_root = crate::EventId::new();
+        let mut expectation = Expectation::new(
+            action_id,
+            ExpectedEventPattern::EventType(crate::EventType::MessageReceived),
+            0.75,
+            Some(now - chrono::Duration::minutes(1)),
+        )
+        .for_trace(trace_root);
+        expectation.status = ExpectationStatus::Expired;
+        let expectation_id = expectation.id;
+        let resolved = ResolvedExpectation {
+            expectation,
+            status: ExpectationStatus::Expired,
+            scope: ExecutiveScope::Global,
+        };
+
+        let error = fold(&resolved, now, ExpectationTuning::default()).expect("逾期是一条误差");
+
+        assert_eq!(
+            error.correlation,
+            PredictionCorrelation {
+                expectation_id,
+                action_id,
+                trace_root: Some(trace_root),
+            }
+        );
+        // 台账上那句给人看的话与给机器看的 subject 是两样东西，各自都在。
+        assert_eq!(error.outcome_label, "MessageReceived");
+        assert!(matches!(
+            error.subject,
+            crate::ExpectationSubject::Event { .. }
+        ));
+    }
+
     /// 一个她确信的预期落空，误差必须接近她的确信程度。
     #[test]
     fn a_confident_prediction_that_never_happens_hurts() {
         let now = Utc::now();
-        let error = PredictionError::from_resolved(
+        let error = fold(
             &resolved(ExpectationStatus::Expired, 0.9, Some(now)),
             now,
             ExpectationTuning::default(),
@@ -635,7 +967,8 @@ mod tests {
         assert_eq!(error.outcome, ExpectationOutcome::Overdue);
         assert!(error.magnitude >= 0.9, "magnitude={}", error.magnitude);
         assert!(error.direction < 0.0);
-        assert!(error.affect_pull(ExpectationTuning::default()).valence < 0.0);
+        assert_eq!(error.domain, PredictionDomain::Social);
+        assert_eq!(error.observed, ObservedReality::Nothing);
     }
 
     /// **"消失三天"必须比"迟到一小时"更重。**
@@ -643,7 +976,7 @@ mod tests {
     fn lateness_makes_a_miss_heavier() {
         let now = Utc::now();
         let tuning = ExpectationTuning::default();
-        let an_hour_late = PredictionError::from_resolved(
+        let an_hour_late = fold(
             &resolved(
                 ExpectationStatus::Expired,
                 0.8,
@@ -653,7 +986,7 @@ mod tests {
             tuning,
         )
         .expect("逾期");
-        let three_days_late = PredictionError::from_resolved(
+        let three_days_late = fold(
             &resolved(
                 ExpectationStatus::Expired,
                 0.8,
@@ -676,7 +1009,7 @@ mod tests {
     #[test]
     fn being_right_is_a_small_positive_error() {
         let now = Utc::now();
-        let error = PredictionError::from_resolved(
+        let error = fold(
             &resolved(ExpectationStatus::Satisfied, 0.9, None),
             now,
             ExpectationTuning::default(),
@@ -692,7 +1025,7 @@ mod tests {
     fn a_withdrawn_expectation_is_not_a_prediction_error() {
         let now = Utc::now();
         assert!(
-            PredictionError::from_resolved(
+            fold(
                 &resolved(ExpectationStatus::Cancelled, 0.9, None),
                 now,
                 ExpectationTuning::default()
@@ -710,7 +1043,7 @@ mod tests {
         let scope = ExecutiveScope::Conversation {
             conversation_id: crate::ConversationId::new(),
         };
-        let mut error = PredictionError::from_resolved(
+        let mut error = fold(
             &resolved(ExpectationStatus::Expired, 0.8, Some(now)),
             now,
             tuning,
@@ -734,7 +1067,7 @@ mod tests {
         let now = Utc::now();
         let tuning = ExpectationTuning::default();
         let mut ledger = ExpectationLedger::new(tuning);
-        let error = PredictionError::from_resolved(
+        let error = fold(
             &resolved(ExpectationStatus::Violated, 0.7, None),
             now,
             tuning,
@@ -763,7 +1096,7 @@ mod tests {
         let mut ledger = ExpectationLedger::new(tuning);
         for _ in 0..10 {
             for index in 0..6 {
-                let mut error = PredictionError::from_resolved(
+                let mut error = fold(
                     &resolved(ExpectationStatus::Expired, 0.5, Some(now)),
                     now,
                     tuning,
@@ -799,7 +1132,7 @@ mod tests {
                 Some(now - chrono::Duration::minutes(1)),
             );
             expectation.status = status;
-            PredictionError::from_resolved(
+            fold(
                 &ResolvedExpectation {
                     expectation,
                     status,
@@ -827,7 +1160,7 @@ mod tests {
             Some(now - chrono::Duration::minutes(1)),
         );
         host_expectation.status = ExpectationStatus::Expired;
-        let host_miss = PredictionError::from_resolved(
+        let host_miss = fold(
             &ResolvedExpectation {
                 expectation: host_expectation,
                 status: ExpectationStatus::Expired,
@@ -853,7 +1186,7 @@ mod tests {
     #[test]
     fn the_routable_subject_is_not_the_human_label() {
         let now = Utc::now();
-        let error = PredictionError::from_resolved(
+        let error = fold(
             &resolved(ExpectationStatus::Expired, 0.8, Some(now)),
             now,
             ExpectationTuning::default(),

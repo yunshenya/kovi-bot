@@ -186,8 +186,9 @@ pub use ports::{
     RelationStoreFuture, SystemClock,
 };
 pub use prediction::{
-    AffectPull, ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
-    PredictionError, ToolExpectationEvidence, tool_expectation_evidence,
+    ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
+    ObservedReality, PredictionCorrelation, PredictionDomain, PredictionError,
+    ToolExpectationEvidence, tool_expectation_evidence,
 };
 pub use proactive::{
     MAX_PROACTIVE_CANDIDATES, MotiveCriterion, ProactiveCandidate, ProactiveContext,

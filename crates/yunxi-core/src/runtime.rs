@@ -1069,7 +1069,11 @@ impl CognitiveRuntime {
     /// next, so recording its result is the only way the next round can tell
     /// "the tool reported an error" from "the thing I was waiting for never
     /// arrived" — the second is invisible in raw events.
-    fn record_expectation_results(&mut self, resolved: Vec<crate::ResolvedExpectation>) {
+    fn record_expectation_results(
+        &mut self,
+        resolved: Vec<crate::ResolvedExpectation>,
+        observed: Option<&WorldEvent>,
+    ) {
         let now = Utc::now();
         let tuning = self.predictions.tuning();
         for resolved in resolved {
@@ -1077,8 +1081,8 @@ impl CognitiveRuntime {
             // "如期发生 / 没有发生"两种事实，而"她原以为会怎样、现实差了多少"
             // 是另一样东西——它只能从还攥在手里的这条预期上读出来，控制器在
             // 同一趟里就把终态删掉了。
-            self.note_prediction_error(&resolved, now, tuning);
-            self.note_tool_calibration(&resolved, now);
+            self.note_prediction_error(&resolved, observed, now, tuning);
+            self.note_tool_calibration(&resolved, observed, now);
             self.expectation_subjects.remove(&resolved.expectation.id);
 
             let Some(outcome) = crate::working_memory::observation_outcome(resolved.status) else {
@@ -1127,10 +1131,12 @@ impl CognitiveRuntime {
     fn note_prediction_error(
         &mut self,
         resolved: &crate::ResolvedExpectation,
+        observed: Option<&WorldEvent>,
         now: DateTime<Utc>,
         tuning: crate::ExpectationTuning,
     ) {
-        let Some(error) = crate::PredictionError::from_resolved(resolved, now, tuning) else {
+        let Some(error) = crate::PredictionError::from_resolved(resolved, observed, now, tuning)
+        else {
             return;
         };
         let subject = self
@@ -1169,15 +1175,24 @@ impl CognitiveRuntime {
     ///
     /// 领域那一层只有在宿主给工具贴了标签时才记：没有标签的工具只留下自己
     /// 那一份记录，这不影响它被正确地收起来，只是不参与跨领域判断。
-    fn note_tool_calibration(&mut self, resolved: &crate::ResolvedExpectation, now: DateTime<Utc>) {
+    fn note_tool_calibration(
+        &mut self,
+        resolved: &crate::ResolvedExpectation,
+        observed: Option<&WorldEvent>,
+        now: DateTime<Utc>,
+    ) {
         let crate::ExpectationSubject::Tool { operation } =
             resolved.expectation.expected_event.subject()
         else {
             return;
         };
-        let magnitude =
-            crate::PredictionError::from_resolved(resolved, now, self.expectation_tuning())
-                .map_or(0.0, |error| error.magnitude);
+        let magnitude = crate::PredictionError::from_resolved(
+            resolved,
+            observed,
+            now,
+            self.expectation_tuning(),
+        )
+        .map_or(0.0, |error| error.magnitude);
         // 折不出读数就**什么都不记**：撤回（她自己撤的、或这一轮被顶掉）不是
         // "工具不准"，没试过的东西不给读数。见 `CalibrationOutcome::from_status`。
         let Some(outcome) = crate::CalibrationOutcome::from_status(resolved.status, magnitude)
@@ -1954,7 +1969,8 @@ impl CognitiveRuntime {
     /// 没被尝试过的东西，既不算准也不算不准。
     fn withdraw_plan_expectations(&mut self, registered: &[crate::ExpectationId]) {
         let withdrawn = self.executive.withdraw_expectations(registered);
-        self.record_expectation_results(withdrawn);
+        // 撤回没有见证者：她（或这一轮被顶掉这件事）自己撤的，不是现实给的。
+        self.record_expectation_results(withdrawn, None);
     }
 
     /// Whether any task still holds working memory.
@@ -2340,7 +2356,11 @@ impl CognitiveRuntime {
             // the direct answer to "did this task say anything".
             self.delivered_roots.insert(event.trace().root_event_id());
         }
-        self.record_expectation_results(self.executive.observe_expectations_resolved(&event));
+        // 只有这一条结算路径手里有**现实事件**：那条兑现了预期的东西就是它。
+        self.record_expectation_results(
+            self.executive.observe_expectations_resolved(&event),
+            Some(&event),
+        );
         ProcessingOutcome::Observed(RuntimeObservation {
             event_id: event.id(),
             event_type: event.kind().event_type(),
@@ -2508,7 +2528,8 @@ impl CognitiveRuntime {
     /// 什么都没发生的情况——没有事件可以观察，但钟走了。
     fn settle_due_expectations(&mut self) {
         let expired = self.executive.expire_expectations();
-        self.record_expectation_results(expired);
+        // 按钟结算：到点了，没有事件可指。
+        self.record_expectation_results(expired, None);
     }
 
     async fn process_event_with_planner_and_actions_inner(

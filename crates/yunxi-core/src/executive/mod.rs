@@ -892,6 +892,7 @@ mod tests {
         // 直接折成预测误差——这正是"只回 id"做不到的那一步。
         let error = crate::PredictionError::from_resolved(
             resolved,
+            None,
             Utc::now(),
             crate::ExpectationTuning::default(),
         )

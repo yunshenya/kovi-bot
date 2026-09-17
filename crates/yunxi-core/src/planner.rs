@@ -2734,6 +2734,7 @@ mod tests {
         direction: f32,
     ) -> crate::PredictionError {
         crate::PredictionError {
+            domain: crate::PredictionDomain::Social,
             outcome: if direction < 0.0 {
                 crate::ExpectationOutcome::Overdue
             } else {
@@ -2743,6 +2744,12 @@ mod tests {
             magnitude,
             direction,
             scope: crate::ExecutiveScope::Global,
+            observed: crate::ObservedReality::Unattributed,
+            correlation: crate::PredictionCorrelation {
+                expectation_id: crate::ExpectationId::new(),
+                action_id: crate::ActionId::new(),
+                trace_root: None,
+            },
             outcome_label: "测试用的预期".to_owned(),
             subject: crate::ExpectationSubject::Event {
                 event_type: crate::EventType::MessageReceived,
