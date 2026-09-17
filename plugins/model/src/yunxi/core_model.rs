@@ -1727,7 +1727,7 @@ fn split_core_delivery_markers(content: &str) -> (CoreDeliveryMarkers, &str) {
 fn normalize_core_sticker_label(raw: &str) -> Option<String> {
     let label = raw.trim();
     if label.is_empty()
-        || label.chars().count() > yunxi_core::MAX_STICKER_LABEL_CHARS
+        || label.chars().count() > yunxi_core::MAX_HOST_FORM_DETAIL_CHARS
         || label.chars().any(char::is_control)
     {
         return None;
@@ -5064,13 +5064,24 @@ fn visible_reply_intents(
     for (index, message) in messages.iter().enumerate() {
         // 表情包跟着第一条消息走，第二条起只是正文。
         let sticker_label = if index == 0 { sticker } else { None };
-        let content = match sing {
-            Some(template) => MessageContent::sing(message.clone(), template),
-            None if voice => MessageContent::voice(message.clone()),
-            None => match sticker_label {
-                Some(label) => MessageContent::sticker(message.clone(), label),
-                None => MessageContent::text(message.clone()),
+        // 投递形态由宿主声明（`host_mediums`），Core 不认识语音/唱歌/表情包。
+        let form = match sing {
+            Some(template) => Some(crate::yunxi::host_mediums::sing_form(template)),
+            None if voice => Some(crate::yunxi::host_mediums::voice_form()),
+            None => sticker_label.map(crate::yunxi::host_mediums::sticker_form),
+        };
+        // 载荷在上游已经按形状归一过（`normalize_core_sticker_label`、服务返回的模板名），
+        // 所以这里的失败是"声明与内容配不上"的编程错误：记一条 WARN 并退回纯正文，
+        // 绝不因为一个投递提示把整轮回复丢掉。
+        let content = match form {
+            Some(form) => match MessageContent::text(message.clone()).with_form(form) {
+                Ok(content) => content,
+                Err(error) => {
+                    kovi::log::warn!("Yunxi Core form rejected, falling back to text: {error}");
+                    MessageContent::text(message.clone())
+                }
             },
+            None => MessageContent::text(message.clone()),
         };
         let intent = match target {
             VisibleReplyTarget::Response {
@@ -10569,9 +10580,9 @@ mod tests {
         assert!(matches!(
             &intents[0],
             CognitiveIntent::Speak { content, .. }
-                if content.is_sing()
-                    && !content.is_voice()
-                    && content.sing_template() == Some("xiaoxingxing")
+                if crate::yunxi::host_mediums::is_sing(content)
+                    && !crate::yunxi::host_mediums::is_voice(content)
+                    && crate::yunxi::host_mediums::sing_template(content) == Some("xiaoxingxing")
         ));
     }
 
@@ -11481,7 +11492,7 @@ mod tests {
         assert!(matches!(
             &intents[0],
             CognitiveIntent::Speak { content, .. }
-                if content.sticker_label() == Some("无语又想笑")
+                if crate::yunxi::host_mediums::sticker_label(content) == Some("无语又想笑")
                     && content.as_text().is_empty()
                     && !content.is_empty()
         ));
@@ -11518,12 +11529,12 @@ mod tests {
         assert!(matches!(
             &intents[0],
             CognitiveIntent::Speak { content, .. }
-                if content.sticker_label() == Some("开心")
+                if crate::yunxi::host_mediums::sticker_label(content) == Some("开心")
                     && content.as_text() == "先接住你。"
         ));
         assert!(matches!(
             &intents[1],
-            CognitiveIntent::Speak { content, .. } if content.sticker_label().is_none()
+            CognitiveIntent::Speak { content, .. } if crate::yunxi::host_mediums::sticker_label(content).is_none()
         ));
     }
 
@@ -11545,7 +11556,7 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert!(intents.iter().all(|intent| matches!(
             intent,
-            CognitiveIntent::Speak { content, .. } if content.is_voice()
+            CognitiveIntent::Speak { content, .. } if crate::yunxi::host_mediums::is_voice(content)
         )));
         // 引用仍然挂在第一条上：语音投递时由宿主决定丢掉这个段。
         assert!(matches!(
@@ -11575,7 +11586,7 @@ mod tests {
         .expect("plain text should still become an intent");
         assert!(intents.iter().all(|intent| matches!(
             intent,
-            CognitiveIntent::Speak { content, .. } if !content.is_voice()
+            CognitiveIntent::Speak { content, .. } if !crate::yunxi::host_mediums::is_voice(content)
         )));
     }
 

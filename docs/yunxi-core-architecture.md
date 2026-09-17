@@ -3978,14 +3978,26 @@ Core 只做长度与字符校验，**不认识 `kind` 里的名字**。所以加
 - **作为**（`Act`）：宿主声明的能力。具体动作靠工具名区分——`call.start` 这类仍然是
   `ActionCapability::Act` + 工具名，不是新的能力变体（`EnvironmentCapabilities` 的注释写着
   这条）；
-- **`MessageContent` 的提示**：`attachments` / `voice` / `sing` / `sticker`。宿主没有对应
-  通道就忽略它，按文本发——这是提示，不是要求。
+- **`SpeakMedium::HostDeclared(HostMedium)`**：新的**媒介**（电话 / 视频通话 / 弹窗…）。
+  宿主声明名字与属性，Core 只拥有"属性意味着什么"（会响 ⇒ 目标必须是人；只能出声 ⇒
+  不能带说得出来的内容以外的东西）。加一个新媒介只动宿主一个文件；
+- **`MessageContent::with_form(HostForm)`**：新的**内容形态**（语音条 / 唱歌 / 表情包…）。
+  同样是宿主声明名字与属性（`speech_compatible` 能不能搭在只能出声的媒介上、
+  `stands_alone` 自己算不算一条完整回复、`history_label` 进历史与记忆时怎么标），
+  载荷 `detail` 是 Core **只透传不解释**的不透明串。
+  ⚠️ **2026-09-17 起**：这三个具体形态的名字（`qq.voice`/`qq.sing`/`qq.sticker`）
+  **不在 Core 里**，只在 `plugins/model/src/yunxi/host_mediums.rs`。此前它们是
+  `MessageContent` 上的三个 typed 字段（`voice`/`sing`/`sticker`），那是把单个宿主的
+  媒介分类固化进了 Core 的对外领域类型——见 `docs/code-review-2026-09-17-core-purity.md`。
 
-只有 **Core 必须自己拿它推理**的东西才配成为 Core 的枚举。`SpeakMedium` 之所以封闭成
-`{Message, Call}`，是因为 Core 确实要拿这两档做判断："本轮的产出"只能是发给某个会话的消息
-（`TurnOutputMustBeAMessageToAConversation`），而通话只能说不能带附件/贴纸/唱歌
-（`CallRequiresSpeech`）；宿主那边再用 `rings_peer()` 决定怎么送（会不会让对方设备响）。
-`SpeakTarget` 同理封闭成 `{Conversation, Person}`（§13.4 第 9 条），其余落点走作为。
+只有 **Core 必须自己拿它推理**的东西才配成为 Core 的枚举。`SpeakMedium` 之所以保留
+`Message` 这一档，是因为 Core 确实要拿它做判断："本轮的产出"只能是发给某个会话的消息
+（`TurnOutputMustBeAMessageToAConversation`）；`HostMedium` 那半边则由宿主声明属性，
+Core 用 `rings_peer()`（怎么送）与 `speech_only()`（能带什么）判。`SpeakTarget` 同理
+封闭成 `{Conversation, Person}`（§13.4 第 9 条），其余落点走作为。
+
+**新增形态的自检**：加一个内容形态时，Core 的改动处数应当是 **0**（只动
+`host_mediums.rs`）。如果你发现必须改 Core，那不是接入步骤，是设计缺口（§140.7 第 3 条）。
 
 ## 140.6 验收（不能跳）
 
@@ -3995,7 +4007,11 @@ Memory / Affect / Relation / OpenLoop / Goal 一致性；以及跨天、跨进�
 
 ## 140.7 自检：有没有把宿主概念漏进 Core
 
-1. `grep` 平台名（`telegram`…）应当只命中测试夹具，不命中 `crates/yunxi-core` 的生产代码；
+1. `grep` 平台名（`telegram`…）应当只命中测试夹具，不命中 `crates/yunxi-core` 的生产代码。
+   **注意这条只查"名字"，抓不到"按能力泄漏"**：`voice`/`sing`/`sticker` 这类字段里没有
+   任何平台名，却同样是单宿主词汇。按能力查一遍：`grep -rniE
+   "sticker|\bsing\b|\bvoice\b|^\s*(pub )?(fn|const) .*(qq|call|group|friend)" crates/yunxi-core/src`
+   应当只命中测试夹具与注释。
 2. 新增任何 Core 类型或枚举之前，先过 §1.1 的四个问题；
 3. **"必须改 Core 才能接这个宿主"不是接入步骤，是设计缺口**——记进台账，并按 §1.2.1 的两半
    机制补上（分类点不留兜底 match + 逐变体配对测试），而不是在宿主里绕过去。

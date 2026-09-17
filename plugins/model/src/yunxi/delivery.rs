@@ -694,10 +694,13 @@ impl QqActionAdapter {
             let config = crate::config::get();
             speech_message_for(content, config.qq_voice(), config.qq_sing()).await
         };
-        if (content.is_sing() || content.is_voice()) && speech_message.is_none() {
+        if (crate::yunxi::host_mediums::is_sing(content)
+            || crate::yunxi::host_mediums::is_voice(content))
+            && speech_message.is_none()
+        {
             kovi::log::warn!(
                 "语音消息不可用，本轮已回退成文字: conversation_id={expected_conversation_id} singing={}",
-                content.is_sing()
+                crate::yunxi::host_mediums::is_sing(content)
             );
         }
         // 表情包同样在 commit 之前解析：它只取决于 content 与素材库，不依赖路由与
@@ -714,14 +717,14 @@ impl QqActionAdapter {
                 Some(fallback) => {
                     kovi::log::warn!(
                         "只发表情的这一轮表情取不到，改用兜底文字投递: conversation_id={expected_conversation_id} label={:?}",
-                        content.sticker_label()
+                        crate::yunxi::host_mediums::sticker_label(content)
                     );
                     text_override = Some(fallback);
                 }
                 None if sticker_message.is_none() => {
                     kovi::log::warn!(
                         "这一轮没有任何可发送内容，投递已放弃: conversation_id={expected_conversation_id} sticker={:?}",
-                        content.sticker_label()
+                        crate::yunxi::host_mediums::sticker_label(content)
                     );
                     return Ok(PortAnswer::Deferred {
                         reason: "empty_visible_delivery".to_string(),
@@ -1662,7 +1665,7 @@ async fn voice_message_for(
     content: &MessageContent,
     voice_config: &crate::config::QqVoiceConfig,
 ) -> Option<Message> {
-    if !content.is_voice() {
+    if !crate::yunxi::host_mediums::is_voice(content) {
         return None;
     }
     crate::voice_reply::build_voice_message(voice_config, content.as_text()).await
@@ -1675,7 +1678,7 @@ async fn speech_message_for(
     voice_config: &crate::config::QqVoiceConfig,
     sing_config: &crate::config::QqSingConfig,
 ) -> Option<Message> {
-    if let Some(template) = content.sing_template() {
+    if let Some(template) = crate::yunxi::host_mediums::sing_template(content) {
         if let Some(sung) = crate::sing_reply::build_sing_message(
             voice_config,
             sing_config,
@@ -1725,7 +1728,7 @@ fn missing_sticker_fallback(content: &MessageContent, sticker_resolved: bool) ->
     if sticker_resolved || !content.as_text().trim().is_empty() {
         return None;
     }
-    let label = content.sticker_label()?;
+    let label = crate::yunxi::host_mediums::sticker_label(content)?;
     Some(crate::sticker_library::unavailable_sticker_reply(label))
 }
 
@@ -1739,7 +1742,7 @@ fn sticker_segment_for(
     voiced: bool,
     conversation_id: ConversationId,
 ) -> Option<Segment> {
-    let label = content.sticker_label()?;
+    let label = crate::yunxi::host_mediums::sticker_label(content)?;
     if voiced {
         kovi::log::warn!(
             "语音/歌声与表情包同时标记，本轮只发声: conversation_id={conversation_id} label={label}"
@@ -2023,7 +2026,9 @@ mod tests {
     /// 线上 2026-09-15 02:16:10 就是因为没有这条兜底，整轮被丢弃、群里彻底沉默。
     #[test]
     fn a_missing_sticker_only_turn_falls_back_to_text() {
-        let sticker_only = MessageContent::sticker("", "猫猫歪头");
+        let sticker_only = MessageContent::text("")
+            .with_form(crate::yunxi::host_mediums::sticker_form("猫猫歪头"))
+            .expect("form");
         let fallback =
             missing_sticker_fallback(&sticker_only, false).expect("只发表情又取不到时必须有兜底");
         assert!(fallback.contains("猫猫歪头"));
@@ -2031,7 +2036,9 @@ mod tests {
         // 表情正常发得出去：不代替她说话。
         assert_eq!(missing_sticker_fallback(&sticker_only, true), None);
         // 有正文：正文照发，兜底不插嘴。
-        let with_text = MessageContent::sticker("我在的呀。", "猫猫歪头");
+        let with_text = MessageContent::text("我在的呀。")
+            .with_form(crate::yunxi::host_mediums::sticker_form("猫猫歪头"))
+            .expect("form");
         assert_eq!(missing_sticker_fallback(&with_text, false), None);
         // 压根没要求发表情：走原来的"空内容"判定。
         assert_eq!(
@@ -2386,7 +2393,9 @@ mod tests {
                     let voice = voice_config(&staged, &tts_url, true);
                     let sing = sing_config_for(&sing_url);
                     speech_message_for(
-                        &MessageContent::sing("一闪一闪亮晶晶", "xiaoxingxing"),
+                        &MessageContent::text("一闪一闪亮晶晶")
+                            .with_form(crate::yunxi::host_mediums::sing_form("xiaoxingxing"))
+                            .expect("form"),
                         &voice,
                         &sing,
                     )
@@ -2427,7 +2436,9 @@ mod tests {
                     let voice = voice_config(&staged, &tts_url, true);
                     let sing = sing_config_for(&sing_url);
                     speech_message_for(
-                        &MessageContent::sing("一闪一闪亮晶晶", "xiaoxingxing"),
+                        &MessageContent::text("一闪一闪亮晶晶")
+                            .with_form(crate::yunxi::host_mediums::sing_form("xiaoxingxing"))
+                            .expect("form"),
                         &voice,
                         &sing,
                     )
@@ -2449,7 +2460,9 @@ mod tests {
     fn disabled_or_failing_tts_falls_back_to_text() {
         let dir = staging_dir("fallback");
         let staged = dir.display().to_string();
-        let spoken = MessageContent::voice("我在的呀。");
+        let spoken = MessageContent::text("我在的呀。")
+            .with_form(crate::yunxi::host_mediums::voice_form())
+            .expect("form");
 
         // 配置关闭：不发请求，调用方按文字发送。
         let disabled = voice_config(&staged, "http://127.0.0.1:1/v1/tts", false);
@@ -2470,9 +2483,14 @@ mod tests {
             let staged = staged.clone();
             async move {
                 let config = voice_config(&staged, &url, true);
-                voice_message_for(&MessageContent::voice("我在的呀。"), &config)
-                    .await
-                    .expect("stub TTS should produce a voice message")
+                voice_message_for(
+                    &MessageContent::text("我在的呀。")
+                        .with_form(crate::yunxi::host_mediums::voice_form())
+                        .expect("form"),
+                    &config,
+                )
+                .await
+                .expect("stub TTS should produce a voice message")
             }
         });
         let human = message.to_human_string();

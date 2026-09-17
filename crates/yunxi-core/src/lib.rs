@@ -59,14 +59,15 @@ pub use driver::{
 pub use event::{
     ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,
     AutonomousConversationTickEvent, EventPriority, EventScope, EventType, EventValidationError,
-    GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent, InteractionCuesObservedEvent,
-    MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES, MAX_HOST_EVENT_SUMMARY_CHARS,
+    GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent, HostForm,
+    InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
+    MAX_HOST_EVENT_SUMMARY_CHARS, MAX_HOST_FORM_DETAIL_CHARS, MAX_HOST_FORM_NAME_CHARS,
     MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_CONTENT_CHARS,
-    MAX_STICKER_LABEL_CHARS, MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS,
-    MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent,
-    MessageContent, MessageReceivedEvent, MessageSentEvent, MessageValidationError,
-    ProspectiveMemoryEvent, REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent,
-    ToolFailedEvent, TraceContext, TraceError, WorldEvent, WorldEventKind,
+    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
+    MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent, MessageContent,
+    MessageReceivedEvent, MessageSentEvent, MessageValidationError, ProspectiveMemoryEvent,
+    REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
+    TraceContext, TraceError, WorldEvent, WorldEventKind,
 };
 pub use executive::EvidencePolarity as ExecutiveEvidencePolarity;
 pub use executive::{

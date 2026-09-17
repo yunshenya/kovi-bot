@@ -16,8 +16,10 @@ pub const MAX_MESSAGE_CONTENT_BYTES: usize = 32 * 1_024;
 pub const REQUESTED_MESSAGE_COUNT_RANGE: std::ops::RangeInclusive<u8> = 2..=16;
 pub const MAX_MESSAGE_CONTENT_CHARS: usize = 8_192;
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 16;
-/// 表情包标签是素材库的键，不是路径也不是 URL；这个上限只用来挡住模型胡写。
-pub const MAX_STICKER_LABEL_CHARS: usize = 64;
+/// 宿主声明的投递形态：名字的形状上限（稳定、小写点分，与宿主声明的事件种类同规矩）。
+pub const MAX_HOST_FORM_NAME_CHARS: usize = 64;
+/// 形态载荷（素材库标签 / 旋律模板名 ……）的上限。Core 不解释它，只保证有界、单行。
+pub const MAX_HOST_FORM_DETAIL_CHARS: usize = 64;
 pub const MAX_ATTACHMENT_REFERENCE_BYTES: usize = 4 * 1_024;
 pub const MAX_ATTACHMENT_REFERENCE_CHARS: usize = 2 * 1_024;
 pub const MAX_ATTACHMENT_MEDIA_TYPE_BYTES: usize = 256;
@@ -254,10 +256,170 @@ impl<'de> Deserialize<'de> for Attachment {
     }
 }
 
-/// Keeps the optional delivery hint out of serialized content when unset, so
-/// payloads written before the hint existed round-trip unchanged.
-fn is_false(value: &bool) -> bool {
-    !*value
+/// 宿主声明的一个**投递形态**：语音条 / 唱歌 / 表情包 / 将来任意一种。
+///
+/// **为什么 Core 里不再有 `voice` / `sing` / `sticker` 这三个字段**：它们是某一个
+/// 宿主的词汇，不是"表达"这件事的通用结构。写进 Core 的领域类型之后，第二个宿主只能
+/// 忽略它们，而"忽略"不是无害的——`is_empty()`、媒介校验与 `history_text()` 都在按
+/// 这些字段做判断，宿主没有对应通道时 Core 会做出自己没有依据的结论。实测过的形态：
+/// `apps/yunxi-cli`（没有素材库也没有歌声服务）上，Core 认为她发了一条非空可见回复，
+/// 而宿主拿到 `as_text() == ""`，最后渲染出一个空行。
+///
+/// 与 [`crate::HostMedium`] 同一套信任模型：**宿主声明名字与属性，Core 只拥有
+/// "属性意味着什么"**。加一个新的形态因此只动宿主一个文件，Core 零改动——这正是
+/// `docs/core-abstractions-ledger.md` §8 给"泛化成功"定的度量。
+///
+/// 载荷 `detail` 是不透明字符串（素材库的键、旋律模板名……）：Core 只保证它非空、
+/// 单行、有界、不含控制字符，**从不解释它的含义**，也不拿它去查任何东西。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostForm {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// 能不能搭在**只能出声**的媒介上（打电话）。宿主声明的诚实度与它声明工具的
+    /// `effect` 是同一套：声明错了，Core 会放行一个宿主其实做不到的形状。
+    #[serde(default)]
+    speech_compatible: bool,
+    /// 这个形态**自己就是一条完整回复**（"只发一张表情"不是沉默）。为 `false` 时
+    /// 必须有正文或附件，否则这条内容算空。
+    #[serde(default)]
+    stands_alone: bool,
+    /// 进短期上下文与长期记忆时的标记词（宿主话术，如 `表情包`）。`None` = 只写正文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_label: Option<String>,
+    /// 标记后面要不要带上 `detail`（表情包要带素材标签；唱歌不带模板名——模板是投递
+    /// 细节，不是"她唱了"这件事）。
+    #[serde(default)]
+    history_includes_detail: bool,
+}
+
+impl HostForm {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            detail: None,
+            speech_compatible: false,
+            stands_alone: false,
+            history_label: None,
+            history_includes_detail: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_speech_compatible(mut self, value: bool) -> Self {
+        self.speech_compatible = value;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_stands_alone(mut self, value: bool) -> Self {
+        self.stands_alone = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_history_label(mut self, label: impl Into<String>) -> Self {
+        self.history_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_history_detail(mut self, value: bool) -> Self {
+        self.history_includes_detail = value;
+        self
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    #[must_use]
+    pub const fn speech_compatible(&self) -> bool {
+        self.speech_compatible
+    }
+
+    #[must_use]
+    pub const fn stands_alone(&self) -> bool {
+        self.stands_alone
+    }
+
+    #[must_use]
+    pub fn history_label(&self) -> Option<&str> {
+        self.history_label.as_deref()
+    }
+
+    #[must_use]
+    pub const fn history_includes_detail(&self) -> bool {
+        self.history_includes_detail
+    }
+
+    pub fn validate(&self) -> Result<(), MessageValidationError> {
+        validate_host_form_field("form name", &self.name, MAX_HOST_FORM_NAME_CHARS)?;
+        if !self.name.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '_' | '-')
+        }) {
+            return Err(MessageValidationError::InvalidHostFormName {
+                reason: "形状只允许小写字母、数字与 . _ -",
+            });
+        }
+        if let Some(detail) = &self.detail {
+            validate_host_form_field("form detail", detail, MAX_HOST_FORM_DETAIL_CHARS)?;
+        }
+        if let Some(label) = &self.history_label {
+            validate_host_form_field("form history label", label, MAX_HOST_FORM_DETAIL_CHARS)?;
+        }
+        if self.history_includes_detail && self.detail.is_none() {
+            return Err(MessageValidationError::InvalidHostFormName {
+                reason: "history_includes_detail 打开了却没有 detail",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 形态的名字 / 载荷 / 历史标记词共用的形状判据：非空、单行、有界、无控制字符。
+///
+/// 与 [`crate::HostMedium`] 的名字判据同源：这不是"标签在素材库里存不存在"——那是宿主
+/// 说了算；Core 只保证不会把一个畸形字符串（换行、控制字符、超长文本）当成投递提示传下去。
+fn validate_host_form_field(
+    field: &'static str,
+    value: &str,
+    maximum_chars: usize,
+) -> Result<(), MessageValidationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(MessageValidationError::EmptyHostFormField { field });
+    }
+    if trimmed != value {
+        return Err(MessageValidationError::HostFormFieldNotTrimmed { field });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(MessageValidationError::HostFormFieldHasControlCharacter { field });
+    }
+    if trimmed.chars().count() > maximum_chars {
+        return Err(MessageValidationError::HostFormFieldTooLong {
+            field,
+            length: trimmed.chars().count(),
+            maximum: maximum_chars,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -266,31 +428,13 @@ pub struct MessageContent {
     text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<Attachment>,
-    /// Delivery hint: this content should be spoken rather than typed.
+    /// 宿主声明的投递形态；`None` = 按正文投递。
     ///
-    /// The core owns *what* is said, the host owns *how* it reaches the
-    /// platform. A host without a voice channel simply ignores the hint and
-    /// sends `text`, so the flag stays optional and backwards compatible.
-    #[serde(default, skip_serializing_if = "is_false")]
-    voice: bool,
-    /// Delivery hint: sing `text` to the named melody template.
-    ///
-    /// Only set when the host has a singing channel *and* advertised the
-    /// template; a host without one ignores the hint and speaks or types the
-    /// text instead. Singing implies spoken delivery, so `voice` stays false.
+    /// 这是 Core 对"怎么送出去"的**唯一**抽象：Core 不认识任何具体形态（语音条、
+    /// 歌声、表情包都不在它里面），只看宿主声明的属性意味着什么。没有对应通道的宿主
+    /// 直接不声明，于是它在这条内容上看不到任何它做不到的要求。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sing: Option<String>,
-    /// Delivery hint: attach a sticker from the host's own asset library,
-    /// identified by its label (e.g. `无语又想笑`).
-    ///
-    /// The core owns *what* to express, the host owns *which* file that label
-    /// maps to and how the platform carries it. A host without a sticker
-    /// library ignores the hint and sends `text` alone, so the field stays
-    /// optional and backwards compatible. The label is a reference, never a
-    /// path or a URL: the library is host-owned and never accepts model-chosen
-    /// files. `text` may be empty — a sticker on its own is a complete reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sticker: Option<String>,
+    form: Option<HostForm>,
 }
 
 impl Default for MessageContent {
@@ -305,68 +449,21 @@ impl MessageContent {
         Self {
             text: value.into(),
             attachments: Vec::new(),
-            voice: false,
-            sing: None,
-            sticker: None,
+            form: None,
         }
     }
 
-    /// Same as [`Self::text`], but asks the host to speak it instead of typing
-    /// it. Hosts without a voice channel fall back to sending the text.
-    #[must_use]
-    pub fn voice(value: impl Into<String>) -> Self {
-        Self {
-            text: value.into(),
-            attachments: Vec::new(),
-            voice: true,
-            sing: None,
-            sticker: None,
-        }
+    /// 声明这条内容的投递形态。形态的名字与属性由宿主给，Core 只按属性判。
+    pub fn with_form(mut self, form: HostForm) -> Result<Self, MessageValidationError> {
+        self.form = Some(form);
+        self.validate()?;
+        Ok(self)
     }
 
-    /// Same as [`Self::text`], but asks the host to *sing* it to a melody
-    /// template it advertised. Hosts without a singing channel fall back to
-    /// speaking or typing the text.
+    /// 宿主声明的形态，`None` 表示按正文投递。
     #[must_use]
-    pub fn sing(value: impl Into<String>, template: impl Into<String>) -> Self {
-        Self {
-            text: value.into(),
-            attachments: Vec::new(),
-            voice: false,
-            sing: Some(template.into()),
-            sticker: None,
-        }
-    }
-
-    /// Same as [`Self::text`], but asks the host to attach the sticker it
-    /// keeps under `label`. Hosts without a sticker library fall back to
-    /// sending the text alone; `value` may be empty for a sticker-only reply.
-    #[must_use]
-    pub fn sticker(value: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            text: value.into(),
-            attachments: Vec::new(),
-            voice: false,
-            sing: None,
-            sticker: Some(label.into()),
-        }
-    }
-
-    /// The melody template this content should be sung to, when singing.
-    #[must_use]
-    pub fn sing_template(&self) -> Option<&str> {
-        self.sing.as_deref()
-    }
-
-    /// The host-side sticker label this content asks for, when it asks for one.
-    #[must_use]
-    pub fn sticker_label(&self) -> Option<&str> {
-        self.sticker.as_deref()
-    }
-
-    #[must_use]
-    pub fn is_sing(&self) -> bool {
-        self.sing.is_some()
+    pub const fn form(&self) -> Option<&HostForm> {
+        self.form.as_ref()
     }
 
     #[must_use]
@@ -374,40 +471,32 @@ impl MessageContent {
         &self.text
     }
 
-    /// Whether this content should be delivered as speech when the host can.
-    #[must_use]
-    pub fn is_voice(&self) -> bool {
-        self.voice
-    }
-
-    /// 这条内容在**短期上下文与长期记忆**里怎么描述：语音与唱歌带上表达方式前缀，
-    /// 其余只写正文。
+    /// 这条内容在**短期上下文与长期记忆**里怎么描述：宿主声明的标记词 + 正文。
     ///
-    /// 为什么不能只用 [`Self::as_text`]：那会把"怎么说的"抹掉，于是历史里她唱的
-    /// 那首歌看起来像她打了一段歌词。线上 2026-09-14 19:38 就是这么翻车的——她按
-    /// 要求唱了一段（QQ 语音），两分钟后有人回她"这是什么歌"，她答"歌我没听到呀，
-    /// 你发的是文字"。带前缀之后，短期上下文、群/私聊历史与长期记忆都看得出"这条
-    /// 是唱出来的/说出来的"。前缀只进历史与记忆，不参与投递。
+    /// 为什么不能只用 [`Self::as_text`]：那会把"怎么说的"抹掉，于是历史里她唱的那首歌
+    /// 看起来像她打了一段歌词。线上 2026-09-14 19:38 就是这么翻车的——她按要求唱了
+    /// 一段（QQ 语音），两分钟后有人回她"这是什么歌"，她答"歌我没听到呀，你发的是文字"。
+    /// 标记词是**宿主话术**（与 [`crate::HostDeclaredEvent`] 的 `summary` 同源），Core
+    /// 只负责把它摆进历史；前缀只进历史与记忆，不参与投递。
     #[must_use]
     pub fn history_text(&self) -> String {
         let text = self.as_text();
-        if self.is_sing() {
-            return format!("[唱歌] {text}");
+        let Some(label) = self.form.as_ref().and_then(HostForm::history_label) else {
+            return text.to_owned();
+        };
+        let mut marker = format!("[{label}]");
+        let form = self.form.as_ref();
+        if form.is_some_and(HostForm::history_includes_detail)
+            && let Some(detail) = form.and_then(HostForm::detail)
+        {
+            marker.push(' ');
+            marker.push_str(detail);
         }
-        if self.voice {
-            return format!("[语音] {text}");
+        if text.trim().is_empty() {
+            marker
+        } else {
+            format!("{marker} {text}")
         }
-        if let Some(label) = &self.sticker {
-            // 只带表情包、没有正文的回合最容易被记成"她什么都没说"：这里必须留下
-            // 痕迹，否则下一轮她会以为上一个回合是空的。
-            let marker = format!("[表情包] {label}");
-            return if text.trim().is_empty() {
-                marker
-            } else {
-                format!("{marker} {text}")
-            };
-        }
-        text.to_owned()
     }
 
     pub fn with_attachments(
@@ -424,14 +513,23 @@ impl MessageContent {
         &self.attachments
     }
 
+    /// 宿主声明的形态里，有没有一个"自己就是一条完整回复"的形态。
+    ///
+    /// Core 的判断只到这里：它不知道"表情包"是什么，只知道宿主声明了"这个形态没有
+    /// 正文也算说了话"。没有这个声明时，没有正文的消息仍然算空。
+    #[must_use]
+    pub fn form_stands_alone(&self) -> bool {
+        self.form.as_ref().is_some_and(HostForm::stands_alone)
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.attachments.is_empty() && self.sticker.is_none()
+        self.text.trim().is_empty() && self.attachments.is_empty() && !self.form_stands_alone()
     }
 
     pub fn validate(&self) -> Result<(), MessageValidationError> {
-        if let Some(label) = &self.sticker {
-            validate_sticker_label(label)?;
+        if let Some(form) = &self.form {
+            form.validate()?;
         }
         if self.text.contains('\0') {
             return Err(MessageValidationError::TextContainsNul);
@@ -474,20 +572,14 @@ impl<'de> Deserialize<'de> for MessageContent {
             #[serde(default)]
             attachments: Vec<Attachment>,
             #[serde(default)]
-            voice: bool,
-            #[serde(default)]
-            sing: Option<String>,
-            #[serde(default)]
-            sticker: Option<String>,
+            form: Option<HostForm>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
         let mut content = MessageContent::text(wire.text)
             .with_attachments(wire.attachments)
             .map_err(serde::de::Error::custom)?;
-        content.voice = wire.voice;
-        content.sing = wire.sing;
-        content.sticker = wire.sticker;
+        content.form = wire.form;
         content.validate().map_err(serde::de::Error::custom)?;
         Ok(content)
     }
@@ -591,29 +683,20 @@ pub enum MessageValidationError {
         length: usize,
         maximum: usize,
     },
-    #[error("sticker label is invalid: {reason}")]
-    InvalidStickerLabel { reason: &'static str },
-}
-
-/// 标签必须是宿主素材库里真实存在的键的形状：非空、单行、有界。
-///
-/// 这里不做"标签是否真的存在"的判断——那是宿主的素材库说了算；core 只保证不会把
-/// 一个畸形字符串（换行、控制字符、超长文本）当成投递提示传下去。
-fn validate_sticker_label(label: &str) -> Result<(), MessageValidationError> {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return Err(MessageValidationError::InvalidStickerLabel { reason: "empty" });
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(MessageValidationError::InvalidStickerLabel {
-            reason: "control_character",
-        });
-    }
-    let chars = trimmed.chars().count();
-    if chars > MAX_STICKER_LABEL_CHARS {
-        return Err(MessageValidationError::InvalidStickerLabel { reason: "too_long" });
-    }
-    Ok(())
+    #[error("host form name is invalid: {reason}")]
+    InvalidHostFormName { reason: &'static str },
+    #[error("host form {field} must not be empty")]
+    EmptyHostFormField { field: &'static str },
+    #[error("host form {field} must not have leading or trailing whitespace")]
+    HostFormFieldNotTrimmed { field: &'static str },
+    #[error("host form {field} must not contain control characters")]
+    HostFormFieldHasControlCharacter { field: &'static str },
+    #[error("host form {field} is {length} characters, above maximum {maximum}")]
+    HostFormFieldTooLong {
+        field: &'static str,
+        length: usize,
+        maximum: usize,
+    },
 }
 
 fn validate_required_attachment_field(
@@ -1522,6 +1605,31 @@ mod tests {
     /// 历史与记忆里必须看得出"怎么说的"：语音/唱歌带前缀，纯文字不带。
     /// 线上 2026-09-14 19:38 她唱了一段，两分钟后却答"歌我没听到呀，你发的是
     /// 文字"——因为 `as_text()` 把表达方式抹掉了。
+    /// 测试用的宿主形态声明。
+    ///
+    /// **它们故意长得像某个真实宿主的三种形态**，但它们住在测试里——Core 的生产代码
+    /// 里没有任何一个具体形态的名字。宿主怎么声明，见
+    /// `plugins/model/src/yunxi/host_mediums.rs`。
+    fn voice_form() -> HostForm {
+        HostForm::new("test.voice")
+            .with_speech_compatible(true)
+            .with_history_label("语音")
+    }
+
+    fn sing_form(template: &str) -> HostForm {
+        HostForm::new("test.sing")
+            .with_detail(template)
+            .with_history_label("唱歌")
+    }
+
+    fn sticker_form(label: &str) -> HostForm {
+        HostForm::new("test.sticker")
+            .with_detail(label)
+            .with_history_label("表情包")
+            .with_history_detail(true)
+            .with_stands_alone(true)
+    }
+
     #[test]
     fn history_text_keeps_how_it_was_said() {
         assert_eq!(
@@ -1529,82 +1637,214 @@ mod tests {
             "我在的呀。"
         );
         assert_eq!(
-            MessageContent::voice("我在的呀。").history_text(),
+            MessageContent::text("我在的呀。")
+                .with_form(voice_form())
+                .expect("form")
+                .history_text(),
             "[语音] 我在的呀。"
         );
+        // 唱歌的模板名是投递细节，不进历史——历史只记"她唱了"。
         assert_eq!(
-            MessageContent::sing("今天的风轻轻吹过", "xiaoxingxing").history_text(),
+            MessageContent::text("今天的风轻轻吹过")
+                .with_form(sing_form("xiaoxingxing"))
+                .expect("form")
+                .history_text(),
             "[唱歌] 今天的风轻轻吹过"
         );
         // 三种表达方式的正文本身不受影响（投递仍然用它）。
-        assert_eq!(MessageContent::sing("词", "t").as_text(), "词");
-        assert!(MessageContent::voice("词").is_voice());
-        assert!(MessageContent::sing("词", "t").is_sing());
+        assert_eq!(
+            MessageContent::text("词")
+                .with_form(sing_form("t"))
+                .expect("form")
+                .as_text(),
+            "词"
+        );
+        assert_eq!(
+            MessageContent::text("词")
+                .with_form(voice_form())
+                .expect("form")
+                .form()
+                .map(HostForm::name),
+            Some("test.voice")
+        );
+        assert_eq!(
+            MessageContent::text("词")
+                .with_form(sing_form("t"))
+                .expect("form")
+                .form()
+                .and_then(HostForm::detail),
+            Some("t")
+        );
     }
 
-    /// 表情包同样是"怎么说的"：只发一张表情、没有正文时，历史里绝不能是一片空白。
+    /// 只发表情的回合同样是"怎么说的"：没有正文时，历史里绝不能是一片空白。
     #[test]
-    fn history_text_keeps_a_sticker_only_reply_visible() {
+    fn history_text_keeps_a_form_only_reply_visible() {
         assert_eq!(
-            MessageContent::sticker("", "无语又想笑").history_text(),
+            MessageContent::text("")
+                .with_form(sticker_form("无语又想笑"))
+                .expect("form")
+                .history_text(),
             "[表情包] 无语又想笑"
         );
         assert_eq!(
-            MessageContent::sticker("我也是", "无语又想笑").history_text(),
+            MessageContent::text("我也是")
+                .with_form(sticker_form("无语又想笑"))
+                .expect("form")
+                .history_text(),
             "[表情包] 无语又想笑 我也是"
         );
         assert_eq!(
-            MessageContent::sticker("", "无语又想笑").sticker_label(),
+            MessageContent::text("")
+                .with_form(sticker_form("无语又想笑"))
+                .expect("form")
+                .form()
+                .and_then(HostForm::detail),
             Some("无语又想笑")
         );
-        assert_eq!(MessageContent::text("没有表情").sticker_label(), None);
+        assert_eq!(MessageContent::text("没有形态").form(), None);
     }
 
-    /// 只带表情包的内容不是空内容，否则宿主会把它当成"没有可见回复"整轮丢掉。
+    /// 只带"能独立成条"的形态才算非空；不带这个声明的形态仍然需要正文。
+    /// 这条判据完全来自宿主的声明，Core 不认识任何具体形态。
     #[test]
-    fn sticker_only_content_is_not_empty() {
+    fn a_form_only_content_is_not_empty_when_the_host_declares_it_stands_alone() {
         assert!(MessageContent::text("   ").is_empty());
-        assert!(!MessageContent::sticker("   ", "开心").is_empty());
+        assert!(
+            !MessageContent::text("   ")
+                .with_form(sticker_form("开心"))
+                .expect("form")
+                .is_empty()
+        );
+        assert!(
+            MessageContent::text("   ")
+                .with_form(voice_form())
+                .expect("form")
+                .is_empty(),
+            "没有声明 stands_alone 的形态不能把空正文变成一条回复"
+        );
     }
 
     #[test]
-    fn sticker_labels_are_bounded_and_single_line() {
-        assert!(MessageContent::sticker("", "开心").validate().is_ok());
-        assert!(MessageContent::sticker("", "   ").validate().is_err());
+    fn host_form_fields_are_bounded_and_single_line() {
         assert!(
-            MessageContent::sticker("", "开心\n第二行")
+            MessageContent::text("在的")
+                .with_form(sticker_form("开心"))
+                .expect("form")
                 .validate()
+                .is_ok()
+        );
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("test.sticker").with_detail("   "))
+                .is_err(),
+            "空载荷必须 fail-closed"
+        );
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("test.sticker").with_detail("开心\n第二行"))
+                .is_err(),
+            "载荷必须是单行"
+        );
+        let too_long = "开".repeat(super::MAX_HOST_FORM_DETAIL_CHARS + 1);
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("test.sticker").with_detail(too_long))
                 .is_err()
         );
-        let too_long = "开".repeat(super::MAX_STICKER_LABEL_CHARS + 1);
-        assert!(MessageContent::sticker("", too_long).validate().is_err());
+        // 名字只能是稳定的小写点分形状。
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("Test.Sticker").with_detail("开心"))
+                .is_err()
+        );
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("test sticker").with_detail("开心"))
+                .is_err()
+        );
+        // 声明了"历史里带载荷"却没给载荷，是自相矛盾的声明。
+        assert!(
+            MessageContent::text("在的")
+                .with_form(HostForm::new("test.sticker").with_history_detail(true))
+                .is_err()
+        );
     }
 
-    /// 旧版宿主写下的、没有 sticker 字段的载荷必须照旧读得进来。
+    /// **泛化的证明**：Core 只按宿主声明的属性判，不认识任何具体形态。
+    ///
+    /// 一个 Core 从未听说过、也不该听说的形态，四条判据全部成立——这正是
+    /// "加一个新的内容形态，Core 改动处数 = 0"那句话的可执行版本。旧实现里这三条判据
+    /// 读的是 `sticker_label().is_some() || is_sing()` 这类硬编码字段，第二个宿主换个
+    /// 形态就必须改 Core。
     #[test]
-    fn sticker_hint_round_trips_and_stays_optional() {
-        let with_sticker = MessageContent::sticker("在的", "开心");
-        let encoded = serde_json::to_value(&with_sticker).expect("应能序列化");
-        assert_eq!(encoded["sticker"], serde_json::json!("开心"));
+    fn core_reasons_about_a_form_it_has_never_heard_of() {
+        let unknown = HostForm::new("somewhere.else")
+            .with_detail("opaque-payload")
+            .with_history_label("外面来的")
+            .with_history_detail(true)
+            .with_stands_alone(true);
+        let content = MessageContent::text("").with_form(unknown).expect("form");
+
+        // 1) "自己算一条完整回复"来自宿主声明。
+        assert!(
+            !content.is_empty(),
+            "stands_alone 是宿主声明的，Core 不需要知道这个形态是什么"
+        );
+        // 2) 进历史与记忆的标记词也来自宿主声明。
+        assert_eq!(content.history_text(), "[外面来的] opaque-payload");
+        // 3) "能不能搭在只能出声的媒介上"同样来自宿主声明（默认 false）。
+        let speech_only = crate::SpeakMedium::HostDeclared(
+            crate::HostMedium::new("x.y", true, true).expect("medium"),
+        );
+        assert_eq!(
+            crate::proactive::validate_speak_medium(&speech_only, &content)
+                .expect_err("只能出声的媒介带不了它"),
+            crate::ProactiveValidationError::SpeechOnlyMediumRequiresSpeech
+        );
+        // 4) 声明成说得出来之后，同一条内容就能过——Core 的判据真的只看属性。
+        let speakable = MessageContent::text("")
+            .with_form(
+                HostForm::new("somewhere.else")
+                    .with_detail("opaque-payload")
+                    .with_history_label("外面来的")
+                    .with_history_detail(true)
+                    .with_stands_alone(true)
+                    .with_speech_compatible(true),
+            )
+            .expect("form");
+        assert!(crate::proactive::validate_speak_medium(&speech_only, &speakable).is_ok());
+    }
+
+    /// 形态是可选的：没有形态时载荷与改动前的纯文本逐字相同，且仍然能读回旧形状。
+    #[test]
+    fn a_declared_form_round_trips_and_stays_optional() {
+        let with_form = MessageContent::text("在的")
+            .with_form(sticker_form("开心"))
+            .expect("form");
+        let encoded = serde_json::to_value(&with_form).expect("应能序列化");
+        assert_eq!(encoded["form"]["name"], serde_json::json!("test.sticker"));
+        assert_eq!(encoded["form"]["detail"], serde_json::json!("开心"));
         let decoded: MessageContent = serde_json::from_value(encoded).expect("应能反序列化");
-        assert_eq!(decoded, with_sticker);
+        assert_eq!(decoded, with_form);
 
         let plain = MessageContent::text("只有正文");
         let encoded = serde_json::to_value(&plain).expect("应能序列化");
-        assert!(encoded.get("sticker").is_none());
+        assert!(encoded.get("form").is_none());
         let decoded: MessageContent =
             serde_json::from_value(serde_json::json!({"text": "只有正文"}))
-                .expect("旧载荷应能反序列化");
+                .expect("不带形态的载荷应能反序列化");
         assert_eq!(decoded, plain);
     }
 
     use super::{
         Attachment, AttachmentKind, AutonomousConversationTickEvent, EventPriority, EventScope,
         EventType, EventValidationError, GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent,
-        InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
-        MAX_MESSAGE_ATTACHMENTS, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, Message,
-        MessageContent, MessageReceivedEvent, MessageSentEvent, MessageValidationError,
-        ToolCompletedEvent, ToolFailedEvent, TraceError, WorldEvent, WorldEventKind,
+        HostForm, InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES,
+        MAX_HOST_EVENT_SUMMARY_BYTES, MAX_MESSAGE_ATTACHMENTS, MAX_TOOL_ERROR_DETAIL_CHARS,
+        MAX_TOOL_RESULT_BYTES, Message, MessageContent, MessageReceivedEvent, MessageSentEvent,
+        MessageValidationError, ToolCompletedEvent, ToolFailedEvent, TraceError, WorldEvent,
+        WorldEventKind,
     };
     use crate::{
         ConversationId, ConversationKind, EventId, GoalId, InteractionCues, MessageId, PersonId,
@@ -2239,40 +2479,57 @@ mod tests {
             serde_json::json!({"text": "你好"})
         );
 
-        let spoken = MessageContent::voice("你好");
-        assert!(spoken.is_voice());
+        let spoken = MessageContent::text("你好")
+            .with_form(voice_form())
+            .expect("form");
         assert_eq!(spoken.as_text(), "你好");
+        assert_eq!(spoken.form().map(HostForm::name), Some("test.voice"));
         assert_eq!(
             serde_json::to_value(&spoken).expect("serialize content"),
-            serde_json::json!({"text": "你好", "voice": true})
+            serde_json::json!({
+                "text": "你好",
+                "form": {
+                    "name": "test.voice",
+                    "speech_compatible": true,
+                    "stands_alone": false,
+                    "history_label": "语音",
+                    "history_includes_detail": false,
+                },
+            })
         );
-        assert_eq!(
-            serde_json::from_value::<MessageContent>(
-                serde_json::json!({"text": "你好", "voice": true})
-            )
-            .expect("deserialize spoken content"),
-            spoken
-        );
+        let round_tripped: MessageContent =
+            serde_json::from_value(serde_json::to_value(&spoken).expect("serialize content"))
+                .expect("deserialize spoken content");
+        assert_eq!(round_tripped, spoken);
 
-        let sung = MessageContent::sing("一闪一闪亮晶晶", "xiaoxingxing");
-        assert!(sung.is_sing() && !sung.is_voice());
-        assert_eq!(sung.sing_template(), Some("xiaoxingxing"));
+        let sung = MessageContent::text("一闪一闪亮晶晶")
+            .with_form(sing_form("xiaoxingxing"))
+            .expect("form");
+        assert_eq!(sung.form().map(HostForm::name), Some("test.sing"));
+        assert_eq!(sung.form().and_then(HostForm::detail), Some("xiaoxingxing"));
         assert_eq!(
             serde_json::to_value(&sung).expect("serialize content"),
-            serde_json::json!({"text": "一闪一闪亮晶晶", "sing": "xiaoxingxing"})
+            serde_json::json!({
+                "text": "一闪一闪亮晶晶",
+                "form": {
+                    "name": "test.sing",
+                    "detail": "xiaoxingxing",
+                    "speech_compatible": false,
+                    "stands_alone": false,
+                    "history_label": "唱歌",
+                    "history_includes_detail": false,
+                },
+            })
         );
-        assert_eq!(
-            serde_json::from_value::<MessageContent>(
-                serde_json::json!({"text": "一闪一闪亮晶晶", "sing": "xiaoxingxing"})
-            )
-            .expect("deserialize sung content"),
-            sung
-        );
+        let round_tripped: MessageContent =
+            serde_json::from_value(serde_json::to_value(&sung).expect("serialize content"))
+                .expect("deserialize sung content");
+        assert_eq!(round_tripped, sung);
 
-        // A host that predates the hint neither sends nor requires it.
+        // 没有形态的载荷既不带形态也能读回来。
         let legacy: MessageContent =
-            serde_json::from_str(r#"{"text":"legacy"}"#).expect("legacy content without the hint");
-        assert!(!legacy.is_voice());
+            serde_json::from_str(r#"{"text":"legacy"}"#).expect("content without a form");
+        assert_eq!(legacy.form(), None);
         assert_eq!(
             MessageContent::default(),
             MessageContent::text(""),

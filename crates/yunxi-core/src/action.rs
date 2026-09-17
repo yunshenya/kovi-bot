@@ -1000,7 +1000,7 @@ pub enum ActionValidationError {
     ProactiveContactNeedsAMotive,
     #[error("a medium that rings its peer needs a person to ring, not a conversation")]
     RingingMediumRequiresAPersonTarget,
-    #[error("a speech-only medium cannot carry attachments, stickers or singing")]
+    #[error("a speech-only medium cannot carry this content")]
     SpeechOnlyMediumRequiresSpeech,
     #[error("declared medium name must not be empty")]
     EmptyMediumName,
@@ -1129,6 +1129,18 @@ mod tests {
     use crate::identity::ConversationId;
     use chrono::Duration;
 
+    /// 一个"宿主声明了它说不出来"的内容形态，用来测只能出声的媒介。
+    /// Core 不认识任何具体形态，这条判据只来自宿主声明。
+    fn unspeakable_form_content() -> MessageContent {
+        MessageContent::text("cat")
+            .with_form(
+                crate::HostForm::new("test.sticker")
+                    .with_detail("猫猫歪头")
+                    .with_history_label("表情包"),
+            )
+            .expect("form")
+    }
+
     #[test]
     fn actions_reject_invalid_content_and_metadata() {
         let conversation = ConversationId::new();
@@ -1152,18 +1164,20 @@ mod tests {
         assert_eq!(
             SpeakAction::proactive_with_metadata(
                 PersonId::new(),
-                MessageContent::sticker("cat", "猫猫歪头"),
+                unspeakable_form_content(),
                 ProactiveMotive::Share,
                 call_medium(),
                 ActionMetadata::new().expect("metadata"),
             )
             .expect_err("电话承载不了表情"),
-            ActionValidationError::Proactive(crate::ProactiveValidationError::CallRequiresSpeech)
+            ActionValidationError::Proactive(
+                crate::ProactiveValidationError::SpeechOnlyMediumRequiresSpeech
+            )
         );
         assert!(
             SpeakAction::proactive(
                 PersonId::new(),
-                MessageContent::sticker("cat", "猫猫歪头"),
+                unspeakable_form_content(),
                 ProactiveMotive::Share,
                 SpeakMedium::Message,
             )
@@ -1402,7 +1416,7 @@ mod tests {
 
         // 电话只承载说话这条，在**动作**与**意图**两条路上都要挡（§1.2：反序列化路径
         // 不能比意图路径宽松）。
-        let unspeakable = || MessageContent::sticker("cat", "猫猫歪头");
+        let unspeakable = || unspeakable_form_content();
         assert_eq!(
             SpeakAction::with_metadata(
                 SpeakTarget::Person(person),
@@ -1415,7 +1429,8 @@ mod tests {
             )
             .expect_err("电话承载不了表情")
             .to_string(),
-            E::Proactive(crate::ProactiveValidationError::CallRequiresSpeech).to_string(),
+            E::Proactive(crate::ProactiveValidationError::SpeechOnlyMediumRequiresSpeech)
+                .to_string(),
         );
         // 反序列化路径不能比构造函数宽松（§1.2）：把合法的 `Person + Call` 的目标换成
         // 会话，这种组合必须**读不回来**。
@@ -1497,7 +1512,7 @@ mod tests {
         let error = build(
             SpeakTarget::Person(person),
             medium("test.ringing_speech", true, true),
-            MessageContent::sticker("cat", "猫猫歪头"),
+            unspeakable_form_content(),
         )
         .expect_err("只能出声的媒介带不了表情");
         assert!(error.to_string().contains("speech-only"), "{error}");
@@ -1506,7 +1521,7 @@ mod tests {
             build(
                 SpeakTarget::Person(person),
                 medium("test.ringing_rich", true, false),
-                MessageContent::sticker("cat", "猫猫歪头"),
+                unspeakable_form_content(),
             )
             .is_ok(),
             "不是只能出声的媒介不该被内容规则挡住"
@@ -1519,7 +1534,7 @@ mod tests {
             build(
                 SpeakTarget::Conversation(conversation),
                 SpeakMedium::Message,
-                MessageContent::sticker("cat", "猫猫歪头"),
+                unspeakable_form_content(),
             )
             .is_ok()
         );

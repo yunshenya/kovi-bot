@@ -17,7 +17,7 @@
 //! 拆成两层，而反序列化那条路会漏掉"媒介与内容配不配"这条规则。宿主声明自己的媒介属性，
 //! 与它声明工具 `effect` 是同一套信任模型。
 
-use yunxi_core::{HostMedium, SpeakMedium};
+use yunxi_core::{HostForm, HostMedium, MessageContent, SpeakMedium};
 
 /// QQ 语音通话：**会响在对方手机上**，而且只能承载说话。
 ///
@@ -41,6 +41,73 @@ pub(crate) fn qq_call_medium() -> SpeakMedium {
 /// 有意义（比如日志与"这一通是电话"的分支）。
 pub(crate) fn is_call(medium: &SpeakMedium) -> bool {
     medium.declared().map(HostMedium::name) == Some(QQ_CALL_MEDIUM_NAME)
+}
+
+// ------------------------------------------------------------- 内容形态
+//
+// 与媒介同形：宿主声明**名字与属性**，Core 只拥有"属性意味着什么"。
+//
+// Core 里没有任何一个具体内容形态的名字——`voice` / `sing` / `sticker` 是 QQ 这边的
+// 词汇，它们**只住在这个文件里**。加一个新的形态因此只需要在这里加一个常量 + 一条
+// 声明，Core 零改动（这正是 `docs/core-abstractions-ledger.md` §8 定的度量）。
+
+/// 语音条：说得出来，所以能搭在只能出声的媒介（电话）上。
+pub(crate) const QQ_VOICE_FORM: &str = "qq.voice";
+/// 唱歌：要一个旋律模板，而电话那条通道承载不了。
+pub(crate) const QQ_SING_FORM: &str = "qq.sing";
+/// 表情包：素材库的键；只发一张表情本身就是一条完整回复。
+pub(crate) const QQ_STICKER_FORM: &str = "qq.sticker";
+
+/// 声明语音条。
+pub(crate) fn voice_form() -> HostForm {
+    HostForm::new(QQ_VOICE_FORM)
+        .with_speech_compatible(true)
+        .with_history_label("语音")
+}
+
+/// 声明唱歌，并带上宿主侧的旋律模板名。模板名是宿主的（`sing_reply::templates`
+/// 从自建服务取），Core 只把它当不透明载荷透传。
+pub(crate) fn sing_form(template: &str) -> HostForm {
+    HostForm::new(QQ_SING_FORM)
+        .with_detail(template)
+        .with_history_label("唱歌")
+}
+
+/// 声明表情包，并带上素材库里的键。素材库归宿主所有，模型永远不能指定文件。
+pub(crate) fn sticker_form(label: &str) -> HostForm {
+    HostForm::new(QQ_STICKER_FORM)
+        .with_detail(label)
+        .with_history_label("表情包")
+        .with_history_detail(true)
+        .with_stands_alone(true)
+}
+
+fn form_name(content: &MessageContent) -> Option<&str> {
+    content.form().map(HostForm::name)
+}
+
+/// 这条内容的形态是不是宿主声明的语音条。
+pub(crate) fn is_voice(content: &MessageContent) -> bool {
+    form_name(content) == Some(QQ_VOICE_FORM)
+}
+
+/// 这条内容的形态是不是宿主声明的唱歌。
+pub(crate) fn is_sing(content: &MessageContent) -> bool {
+    form_name(content) == Some(QQ_SING_FORM)
+}
+
+/// 唱歌用的旋律模板名；不是唱歌时为 `None`。
+pub(crate) fn sing_template(content: &MessageContent) -> Option<&str> {
+    is_sing(content)
+        .then(|| content.form().and_then(HostForm::detail))
+        .flatten()
+}
+
+/// 这一轮要附带的表情包素材键；不是表情包时为 `None`。
+pub(crate) fn sticker_label(content: &MessageContent) -> Option<&str> {
+    (form_name(content) == Some(QQ_STICKER_FORM))
+        .then(|| content.form().and_then(HostForm::detail))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -109,7 +176,9 @@ mod tests {
         // 带表情打电话：Core 也要挡住（只能出声）。
         let with_sticker = SpeakAction::proactive(
             PersonId::new(),
-            MessageContent::sticker("cat", "猫猫歪头"),
+            MessageContent::text("cat")
+                .with_form(sticker_form("猫猫歪头"))
+                .expect("form"),
             ProactiveMotive::CheckIn,
             qq_call_medium(),
         )

@@ -767,8 +767,8 @@ pub enum ProactiveValidationError {
     TooManyCandidates { length: usize, maximum: usize },
     #[error("proactive candidate for {person_id} is duplicated")]
     DuplicateCandidate { person_id: PersonId },
-    #[error("a speech-only medium cannot carry attachments, stickers or singing")]
-    CallRequiresSpeech,
+    #[error("a speech-only medium cannot carry this content")]
+    SpeechOnlyMediumRequiresSpeech,
 }
 
 /// 只能承载说话的媒介不许带"说不出来"的内容。
@@ -777,19 +777,21 @@ pub enum ProactiveValidationError {
 /// 和动作反序列化（宿主收到的就是动作）。各写一份的话，从动作那头进来的非语音内容
 /// 会绕过检查，"打电话顺便发表情"就变成一通沉默的电话。
 ///
-/// 判据按**媒介声明的属性**（`is_speech_only`）而不是按某个具体媒介：Core 不认识
-/// "电话"，它只认识"这个媒介只能承载说话"这条属性（台账 §1.2）。所以宿主新增一个
-/// 只能出声的媒介时，这条规则自动覆盖它，不必改 Core。
+/// 判据全部来自**宿主声明的属性**，Core 不认识任何具体媒介或具体内容形态：
+///
+/// - 媒介侧："这个媒介只能出声"（[`crate::SpeakMedium::is_speech_only`]）；
+/// - 内容侧：这条内容带的形态有没有声明自己**也说得出来**
+///   （[`crate::HostForm::speech_compatible`]）。
+///
+/// 所以宿主新增一个只能出声的媒介、或一个新的内容形态时，这条规则自动覆盖它，不必改
+/// Core（台账 §1.2）。附件是平台无关的形状，照旧按"有没有带图"判。
 pub fn validate_speak_medium(
     medium: &crate::SpeakMedium,
     message: &MessageContent,
 ) -> Result<(), ProactiveValidationError> {
-    if medium.is_speech_only()
-        && (!message.attachments().is_empty()
-            || message.sticker_label().is_some()
-            || message.is_sing())
-    {
-        return Err(ProactiveValidationError::CallRequiresSpeech);
+    let carries_unspeakable_form = message.form().is_some_and(|form| !form.speech_compatible());
+    if medium.is_speech_only() && (!message.attachments().is_empty() || carries_unspeakable_form) {
+        return Err(ProactiveValidationError::SpeechOnlyMediumRequiresSpeech);
     }
     Ok(())
 }
