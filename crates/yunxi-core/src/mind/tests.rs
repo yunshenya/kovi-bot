@@ -109,6 +109,48 @@ fn projected(event: WorldEvent, snapshot: MindSnapshot) -> MindDecisionProjectio
     MindDecisionProjection::for_input(&input, baseline)
 }
 
+/// Core **不认识**任何宿主的命令前缀。`#` 开头的正文只是一条普通消息，它归不归
+/// 可见回复回合由宿主用中性字段表达（`visible_reply_allowed`）。
+///
+/// 这条守的是判据泄漏：Core 曾经在两处硬编码 `starts_with('#')`（本文件所在的
+/// Mind 投影与 `model/intrinsic`），而 `planner.rs` 自己声明"命令前缀由宿主在提交
+/// 事件或做计划时收窄"。对第二个没有 `#` 命令的宿主（`apps/yunxi-cli` 全仓 0 处
+/// `#`），`## 计划`、`#话题` 这类正常消息会被静默吞掉，宿主还没有开关能关掉它。
+#[test]
+fn a_hash_prefixed_message_is_not_silenced_by_core_itself() {
+    let projection = projected(
+        direct_event(PersonId::new(), ConversationId::new(), "#这不是命令"),
+        active_snapshot(&[], &[], &[], &[], &[]),
+    );
+    assert_eq!(
+        projection.disposition(),
+        DecisionDisposition::Reply,
+        "带 # 的普通消息照旧该回：前缀归宿主，Core 不按它降级"
+    );
+
+    // 宿主说"这条别回"时（中性字段），Core 仍然照办——收窄的通道没有被删掉。
+    let refusal = WorldEvent::message_received(
+        EventPriority::Normal,
+        MessageReceivedEvent {
+            message_id: MessageId::new(),
+            conversation_id: ConversationId::new(),
+            sender: PersonId::new(),
+            content: MessageContent::text("#禁言"),
+            reply_to: None,
+            timestamp: now(),
+            conversation_kind: ConversationKind::Direct,
+            addressed_to_agent: true,
+            replies_to_agent: false,
+            continuation_to_agent: false,
+            stop_requested: false,
+            explicit_request: true,
+            visible_reply_allowed: false,
+        },
+    );
+    let projection = projected(refusal, active_snapshot(&[], &[], &[], &[], &[]));
+    assert_eq!(projection.disposition(), DecisionDisposition::Silent);
+}
+
 #[test]
 fn scenario_a_belief_conflict_shapes_but_does_not_override_explicit_reply() {
     let belief = Belief::new(

@@ -97,7 +97,11 @@ impl IntrinsicModelBackend {
             .attachments()
             .iter()
             .any(|attachment| attachment.kind() == AttachmentKind::Image);
-        if (text.is_empty() && !has_image) || text.starts_with('#') {
+        // 只按 Core 的中性字段判"这条要不要回"。宿主控制面的命令前缀（`#`）由宿主在
+        // 提交事件时收窄成 `visible_reply_allowed = false`（上面那一行已经挡住了），
+        // Core 不该认识某个宿主的语法——否则第二个宿主没有 `#` 命令时，`## 标题`、
+        // `#话题` 这类正常消息会被这里直接拒答。
+        if text.is_empty() && !has_image {
             return None;
         }
         let prompt = if text.is_empty() {

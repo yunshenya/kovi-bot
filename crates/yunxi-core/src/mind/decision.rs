@@ -78,11 +78,13 @@ impl MindDecisionProjection {
 
         match input.event.kind() {
             WorldEventKind::MessageReceived(message) => {
+                // "这一条要不要回"只由 Core 的中性字段决定。**平台自己的命令前缀
+                // （`#`）不在这里**：command 是宿主控制面的词汇，由宿主在提交事件时
+                // 收窄成 `visible_reply_allowed = false`（见 `planner.rs` 的
+                // `baseline_disposition` 文档与台账 §1.2.1）。Core 认识某个宿主的
+                // 前缀，就等于替它把"什么是命令"写进了领域判据，第二个宿主没有这个
+                // 语法时正常消息会被静默降级。
                 if message.stop_requested || !message.visible_reply_allowed {
-                    projection.disposition = DecisionDisposition::Silent;
-                    return projection;
-                }
-                if message.content.as_text().trim_start().starts_with('#') {
                     projection.disposition = DecisionDisposition::Silent;
                     return projection;
                 }

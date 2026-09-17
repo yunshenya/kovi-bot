@@ -4528,6 +4528,16 @@ fn effective_visible_reply_allowed(
     effective_addressed: bool,
     recent_agent_reply: bool,
 ) -> bool {
+    // 控制面命令（`#禁言`/`#删除我的数据`/`#系统信息` 等）归宿主：Core 只观察、不决策。
+    //
+    // 这个收窄**必须在这里做**，而不是让 Core 去判 `#`：前缀是宿主控制面的语法，
+    // Core 认识它等于替宿主把"什么是命令"写进领域判据。收窄用 Core 的中性字段表达
+    // （`visible_reply_allowed = false`），于是 Core 的权威基线与 Mind 投影都会走
+    // 那条"宿主说了别回"的分支——行为与改动前逐字相同，而第二个没有 `#` 命令的宿主
+    // 不再被迫沿用这套语法。
+    if is_host_command_text(&message.text) {
+        return false;
+    }
     message.visible_reply_allowed
         && (message.address.kind() == ConversationKind::Direct
             || effective_addressed
