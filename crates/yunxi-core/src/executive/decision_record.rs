@@ -10,33 +10,35 @@ use std::collections::VecDeque;
 
 pub const MAX_REASON_TAGS: usize = 32;
 
+/// 一次决策**为什么**是这样的——落盘词汇。
+///
+/// # 只留真正会被写出来的取值
+///
+/// 2026-09-19 按"有没有生产者"逐项过了一遍，删掉 16 个**零构造点**的取值
+/// （`GoalPreempted` / `GoalAged` / `ConfidenceLow` / `ExpectationViolated` /
+/// `PlanRevised` / `BudgetLow` / `BudgetReserved` / `SocialInterruptHigh` /
+/// `ReflectionDeferred` / `ReflectionRequired` / `CandidateDominated` /
+/// `DirectPreemptsProactive` / `Outgoing{ Superseded, Deferred, Rewritten, Merged }`）。
+/// 它们各自的机制要么已被取代（置信度 → `calibration.rs`；注意力预算、候选评估、
+/// 冲突线已删），要么归别人所有（出站票据在宿主的 `model/interrupt.rs`；反思节拍
+/// 在宿主的 `mind_runtime`；目标/计划的优先级投影没有生产端），要么在决策记录写成
+/// 的那一刻根本还不知道（`ExpectationViolated` 要等结算，而决策记录在规划时就写了）。
+///
+/// **删它们是数据安全的**：查过生产库，`yunxi_decision_records.record` 与
+/// `yunxi_executive_snapshots.recent_decisions` 里**从来没有出现过任何一个非空
+/// 取值**（1837 行全是 `[]`），所以不存在"旧拼写读不出来"的兼容问题。以后要删
+/// 取值，先做这一步查询；有数据就得先归一化，那是另一件事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutiveReasonTag {
-    GoalPreempted,
-    GoalAged,
-    ConfidenceLow,
     ExpectationPending,
-    ExpectationViolated,
     PlanStale,
-    PlanRevised,
-    BudgetLow,
-    BudgetReserved,
-    SocialInterruptHigh,
-    ReflectionDeferred,
-    ReflectionRequired,
-    CandidateDominated,
     CognitiveTierIntrinsic,
     CognitiveTierDowngraded,
     StrongModelUnavailable,
     IntrinsicModelUnavailable,
     IntrinsicFallbackUsed,
     ReflexOnly,
-    DirectPreemptsProactive,
-    OutgoingSuperseded,
-    OutgoingDeferred,
-    OutgoingRewritten,
-    OutgoingMerged,
     /// Core 判过：这一轮没有产生表达冲动（她压根没想说什么）。
     NoExpressionImpulse,
     /// Core 判过：有冲动，但社交风险压过了它（"想说"没赢过"应该说"）。
