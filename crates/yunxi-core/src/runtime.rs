@@ -11278,6 +11278,65 @@ mod tests {
         );
     }
 
+    /// **"这一轮不该有输出"这条前置约束也要真的省下一次调用。**
+    ///
+    /// 对方要求她停下（`stop_requested`）时，这不是"她决定沉默"，是这一轮
+    /// 根本不存在输出。它走的是表达闸门最前面那道硬前置，而不是任何一条判定，
+    /// 所以单独钉一条：**私聊 + 要求她停，仍然是 0 次模型调用**。
+    #[tokio::test]
+    async fn a_stop_request_never_reaches_the_model() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let services = CoreServices::new(Arc::new(FakeModel));
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        let (model, calls, _) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        let mut event = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "别说了",
+        );
+        let WorldEventKind::MessageReceived(message) = event.kind().clone() else {
+            unreachable!("helper always creates a received message")
+        };
+        let mut message = message;
+        message.stop_requested = true;
+        event = WorldEvent::message_received(EventPriority::Normal, message);
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                event,
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn must not fail");
+        assert!(
+            silent_plan(&outcome),
+            "被要求停下时不该产出动作：{outcome:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "这一轮不该有输出，模型就不该被叫醒"
+        );
+        let decisions = runtime
+            .executive()
+            .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
+            .recent_decisions;
+        let last = decisions.last().expect("一次判定必须留下记录");
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::ReplyNotAllowed),
+            "理由应当是「这一轮不该有输出」：{:?}",
+            last.reason_tags
+        );
+    }
+
     /// **场景 2：高相关消息。**
     ///
     /// 私聊里一句"我今天辞职了。"——注意、情绪、表达冲动都该动起来，

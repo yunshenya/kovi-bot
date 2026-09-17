@@ -120,6 +120,24 @@ impl ExpressionTone {
 ///
 /// **它是约束，不是建议。** Core 已经决定了她要开口、对谁说、因为什么、
 /// 必须提到什么；模型只负责把这些变成她真正会说的那句话。
+///
+/// # 这份契约的强度（**不要顺手改成"更严"**）
+///
+/// 绑定是**单向**的，两个方向强度不同，这是 2026-09-19 定下的：
+///
+/// - [`ExpressionDecision::Silence`] / [`ExpressionDecision::Wait`] → **硬保证**：
+///   模型一次都不会被调用。Core 说不需要她说话，就没有"再问一句模型"这回事。
+/// - `Speak` → **入场券，不是命令**：模型拿到这张发言单，仍然可以在计划里返回
+///   `Noop`。它可以这么做，因为它看得见比本判定更多的东西（记忆召回、心智快照、
+///   工具结果）；表达闸门读的是有界的当下状态，不是全部上下文。
+///
+/// 但"Core 说她要开口、而计划里一个字都没有"这处矛盾**必须留下痕迹**：runtime
+/// 会把它记成 [`crate::ExecutiveReasonTag::ExpressionDropped`]。所以它是被容忍的
+/// 分歧，不是被忽略的分歧。
+///
+/// 什么时候才该把它升级成硬约束（Core 判了开口就不接受空计划）：当统计显示
+/// `ExpressionDropped` 频繁出现、且逐条看下来模型都判错了的时候。在那之前，
+/// 强制执行会把一个"模型知道得更多"的正确判断变成一次静默失败。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpressionBrief {
     motive: ExpressionMotive,

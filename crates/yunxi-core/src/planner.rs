@@ -943,6 +943,11 @@ pub struct PlannerInput {
     /// 这个字段是"Core 决定是否表达、模型只决定如何表达"的落点。它出现时，
     /// `None` 那一侧已经不存在了——Core 不会带着一个"也许别说"的问题去找模型；
     /// 判 Silence 或 Wait 的那一轮根本不会走到这里（见 [`crate::ExpressionDecision`]）。
+    ///
+    /// **绑定是单向的**：这个字段缺席等价于"模型不会被调用"，是硬保证；而它
+    /// 出现**不**要求模型必须产出表达——模型返回空计划是允许的，只是会被记成
+    /// [`crate::ExecutiveReasonTag::ExpressionDropped`]。完整的口径见
+    /// [`crate::ExpressionBrief`] 的文档。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<crate::ExpressionBrief>,
     /// Core 对这一轮经历的编码判定（记忆的"要不要记"与"记多重"）。
