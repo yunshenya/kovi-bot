@@ -34,7 +34,7 @@ use yunxi_core::{
     ActAction, ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
     ActionScope, ChannelAdapter, ConversationId, ConversationKind, ConversationMemberStore,
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
-    EnvironmentCapabilities, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
+    EnvironmentCapabilities, ExecutionTimer, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
     MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
     MessageId, PlatformId, PortAnswer, SpeakAction, SpeakTarget,
 };
@@ -1541,6 +1541,14 @@ impl ChannelAdapter for QqActionAdapter {
                 .map(|(name, effect, foreign)| ActionDescriptor::tool(name, effect, foreign)),
         );
         capabilities
+    }
+
+    fn execution_timer(&self) -> ExecutionTimer {
+        // The QQ host runs on Kovi's Tokio runtime, so it really does provide
+        // the timer Core's action-execution budget needs. Declaring it here
+        // keeps this seam honest for any caller that installs the adapter into
+        // a `CoreHost`.
+        ExecutionTimer::Declared
     }
 }
 

@@ -614,7 +614,7 @@ mod tests {
     use crate::action::ActionScope;
     use crate::arbiter::{
         ActOutcome, ActionArbiterConfig, ActionOutcome, ActionResult, EnvironmentCapabilities,
-        ExpressionOutcome,
+        ExecutionTimer, ExpressionOutcome,
     };
     use crate::event::{EventPriority, MessageContent, MessageReceivedEvent, WorldEventKind};
     use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
@@ -855,6 +855,9 @@ mod tests {
         ]);
         ActionArbiter::new(ActionArbiterConfig {
             capabilities,
+            // `block_on` below drives this fixture on a real Tokio runtime, so
+            // the fixture declares the timer just as a production host does.
+            execution_timer: ExecutionTimer::Declared,
             ..ActionArbiterConfig::default()
         })
     }

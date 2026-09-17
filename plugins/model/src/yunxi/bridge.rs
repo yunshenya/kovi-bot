@@ -1158,7 +1158,12 @@ impl CoreBridge {
         ) = action_adapter.map_or((None, None), |adapter| {
             let resolver: Arc<dyn yunxi_core::DeliveryResolver> = adapter.clone();
             let arbiter = ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(adapter.capabilities()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(adapter.capabilities())
+                    // 宿主声明只写一份：执行计时器（像 capability 一样）来自
+                    // `QqActionAdapter`，不在这里再抄一遍——两处各写一份会漂开，
+                    // 而漂开的方向正是"Kovi 悄悄丢掉执行预算"。
+                    .with_execution_timer(adapter.execution_timer()),
             )
             .with_delivery_resolver(resolver);
             let port: Arc<dyn ActionPort> = adapter;
@@ -4822,10 +4827,10 @@ mod tests {
     use yunxi_core::{
         ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort, ActionRejection,
         ActionResult, Admission, AttachmentKind, AttentionDisposition, ConversationId,
-        ConversationKind, EnvironmentCapabilities, EventPriority, EventType, ExpressionOutcome,
-        IdentityStore, IdentityStoreError, IdentityStoreFuture, MessageContent, MessageId,
-        MessageReceivedEvent, PersonId, ProcessingOutcome, ProposedAction, RuntimeConfig,
-        WorldEvent,
+        ConversationKind, EnvironmentCapabilities, EventPriority, EventType, ExecutionTimer,
+        ExpressionOutcome, IdentityStore, IdentityStoreError, IdentityStoreFuture, MessageContent,
+        MessageId, MessageReceivedEvent, PersonId, ProcessingOutcome, ProposedAction,
+        RuntimeConfig, WorldEvent,
     };
 
     struct FakeIdentityStore {
@@ -4894,7 +4899,9 @@ mod tests {
             let (runtime_handle, _core_runtime) =
                 yunxi_core::CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
             let arbiter = Arc::new(ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(EnvironmentCapabilities::all())
+                    .with_execution_timer(ExecutionTimer::Declared),
             ));
             let port = Arc::new(BlockingActionPort {
                 conversation_id,
@@ -4969,7 +4976,9 @@ mod tests {
             let (runtime_handle, _core_runtime) =
                 yunxi_core::CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
             let arbiter = Arc::new(ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(EnvironmentCapabilities::all())
+                    .with_execution_timer(ExecutionTimer::Declared),
             ));
             let port = Arc::new(BlockingActionPort {
                 conversation_id,
@@ -5051,7 +5060,9 @@ mod tests {
         runtime.block_on(async {
             let conversation_id = ConversationId::new();
             let arbiter = ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(EnvironmentCapabilities::all())
+                    .with_execution_timer(ExecutionTimer::Declared),
             );
             let port = BlockingActionPort {
                 conversation_id,
@@ -5320,7 +5331,8 @@ mod tests {
                 let (api_tx, _api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
                 let arbiter = Arc::new(ActionArbiter::new(
                     ActionArbiterConfig::default()
-                        .with_capabilities(EnvironmentCapabilities::all()),
+                        .with_capabilities(EnvironmentCapabilities::all())
+                        .with_execution_timer(ExecutionTimer::Declared),
                 ));
                 let port = Arc::new(BlockingActionPort {
                     conversation_id: ConversationId::new(),
@@ -6676,7 +6688,9 @@ mod tests {
             let blocked_users = Arc::new(StdMutex::new(HashSet::new()));
             let blocked_groups = Arc::new(StdMutex::new(HashSet::new()));
             let arbiter = Arc::new(ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(EnvironmentCapabilities::all())
+                    .with_execution_timer(ExecutionTimer::Declared),
             ));
             let port = Arc::new(BlockingActionPort {
                 conversation_id,

@@ -8,8 +8,9 @@
 
 use crate::{
     ActionArbiter, ActionArbiterConfig, ActionPort, Admission, CognitiveRuntime,
-    CognitiveTurnObserver, CoreServices, DeliveryResolver, EnvironmentCapabilities, ModelBackend,
-    PlannedProcessingOutcome, PlannerError, PlatformId, RuntimeConfig, SubmitError, WorldEvent,
+    CognitiveTurnObserver, CoreServices, DeliveryResolver, EnvironmentCapabilities, ExecutionTimer,
+    ModelBackend, PlannedProcessingOutcome, PlannerError, PlatformId, RuntimeConfig, SubmitError,
+    WorldEvent,
 };
 use std::sync::Arc;
 
@@ -21,6 +22,18 @@ pub trait ChannelAdapter: ActionPort + DeliveryResolver + Send + Sync {
     /// Actions currently available on this channel. Core uses this snapshot
     /// to expose only actions the adapter can actually execute.
     fn capabilities(&self) -> EnvironmentCapabilities;
+
+    /// Whether this host provides the execution timer Core's action budget
+    /// needs.
+    ///
+    /// The default is [`ExecutionTimer::Undeclared`], and that is deliberate:
+    /// a host that forgets to answer must **fail closed** (Core refuses a
+    /// dispatch that asks for an execution budget) rather than receive an
+    /// unbounded wait. A host that drives Core from a Tokio runtime declares
+    /// [`ExecutionTimer::Declared`] here.
+    fn execution_timer(&self) -> ExecutionTimer {
+        ExecutionTimer::Undeclared
+    }
 }
 
 /// A reusable Core host runner. It owns no platform types: adapters translate
@@ -53,7 +66,9 @@ impl CoreHost {
     ) -> Result<Self, crate::RuntimeConfigError> {
         let (handle, runtime) = CognitiveRuntime::new_with_services(config, services)?;
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(adapter.capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(adapter.capabilities())
+                .with_execution_timer(adapter.execution_timer()),
         )
         .with_delivery_resolver(adapter.clone());
         Ok(Self {
@@ -277,6 +292,13 @@ mod tests {
             EnvironmentCapabilities::new([crate::ActionDescriptor::new(
                 crate::ActionCapability::Speak,
             )])
+        }
+
+        fn execution_timer(&self) -> ExecutionTimer {
+            // The `#[tokio::test]` harness below is this fixture's host, and it
+            // really does provide a reactor, so it declares the timer instead
+            // of relying on the fail-closed default.
+            ExecutionTimer::Declared
         }
     }
 

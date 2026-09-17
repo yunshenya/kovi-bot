@@ -558,9 +558,33 @@ impl RateLimit {
     }
 }
 
+/// 宿主对"我提供执行计时器吗"的**显式声明**。
+///
+/// Core 的执行预算（[`ActionArbiter::dispatch_with_timeout`]）用 Tokio 的定时器
+/// 兑现。这件事不能靠探测调用方的运行时拓扑来猜：按"这次调用背后有没有 Tokio
+/// reactor"决定要不要设预算，等于让某一个宿主把一条**安全性质**变成可选项——
+/// 挂死的适配器会永久占住 runtime worker，而调用方拿不到任何信号。
+///
+/// 所以宿主必须声明。没声明又要预算时，Core 返回
+/// [`ActionRejection::ExecutionTimerUnavailable`]：既不 panic（宿主配错不该炸掉
+/// 进程），也不把预算静默降级成"无预算等待"（那正是这条判据要防的形态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionTimer {
+    /// 宿主没有声明它提供执行计时器（默认，fail closed）。
+    #[default]
+    Undeclared,
+    /// 宿主声明它提供执行计时器；Core 用 Tokio 的定时器兑现预算。
+    Declared,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActionArbiterConfig {
     pub capabilities: EnvironmentCapabilities,
+    /// 宿主是否声明了"我提供执行计时器"。
+    ///
+    /// 默认 [`ExecutionTimer::Undeclared`]：宿主忘了声明时 Core 拒绝任何要求
+    /// 执行预算的派发，而不是替它把预算丢掉。见 [`ExecutionTimer`]。
+    pub execution_timer: ExecutionTimer,
     /// The largest effect any action may have on this turn.
     ///
     /// A turn that has taken in text written by someone else may still read and
@@ -584,6 +608,11 @@ impl Default for ActionArbiterConfig {
             // Hosts must explicitly publish the operations they support. A
             // missing capability declaration must fail closed.
             capabilities: EnvironmentCapabilities::empty(),
+            // Hosts must explicitly declare that they provide an execution
+            // timer. A missing declaration must fail closed too: Core refuses
+            // to arm a budget it cannot enforce, instead of silently dropping
+            // it or panicking on a missing reactor.
+            execution_timer: ExecutionTimer::Undeclared,
             effect_ceiling: EffectScope::outward(),
             authorization: AuthorizationPolicy::allow_all(),
             cooldown: Duration::ZERO,
@@ -600,6 +629,16 @@ impl ActionArbiterConfig {
     #[must_use]
     pub fn with_capabilities(mut self, capabilities: EnvironmentCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// 宿主声明"我提供执行计时器"，Core 因此可以用 Tokio 的定时器兑现执行预算。
+    ///
+    /// 不调用它就是 [`ExecutionTimer::Undeclared`]：任何要求预算的派发都会被
+    /// [`ActionRejection::ExecutionTimerUnavailable`] 拒绝。
+    #[must_use]
+    pub const fn with_execution_timer(mut self, execution_timer: ExecutionTimer) -> Self {
+        self.execution_timer = execution_timer;
         self
     }
 
@@ -747,6 +786,18 @@ pub enum ActionRejection {
         action_id: Option<ActionId>,
         error: String,
     },
+    /// 宿主没有声明它提供执行计时器，所以这一次派发要求的执行预算无法兑现。
+    ///
+    /// 这是**宿主配置**层面的拒绝，不是动作本身的问题：同一条判据的另外两种坏形态
+    /// 是"没有 reactor 就 panic"和"静默把预算变成无预算等待"。运维看到它就应当去
+    /// 检查该宿主是否漏了 `ActionArbiterConfig::with_execution_timer`。
+    #[error(
+        "host did not declare an execution timer, so the requested {timeout_ms}ms action execution budget cannot be enforced"
+    )]
+    ExecutionTimerUnavailable {
+        action_id: Option<ActionId>,
+        timeout_ms: u128,
+    },
 }
 
 impl ActionRejection {
@@ -765,7 +816,8 @@ impl ActionRejection {
             | Self::IdempotencyStateFull { action_id }
             | Self::CooldownStateFull { action_id }
             | Self::TargetUnavailable { action_id, .. }
-            | Self::DeliveryResolutionFailed { action_id, .. } => *action_id,
+            | Self::DeliveryResolutionFailed { action_id, .. }
+            | Self::ExecutionTimerUnavailable { action_id, .. } => *action_id,
         }
     }
 }
@@ -1386,13 +1438,14 @@ impl ActionArbiter {
     /// outcome, and the reservation guard prevents the same action from being
     /// replayed while its platform result is unknown.
     ///
-    /// The budget is armed for **every** host: how long a host may occupy the
-    /// runtime worker is a safety property, not a function of which executor
-    /// it happens to run on. It is enforced with Tokio's timer (the same
-    /// requirement the Mind snapshot budget already has), so Core must be
-    /// driven from a Tokio runtime context. A host that drives Core from
-    /// another executor fails loudly here instead of silently losing the
-    /// budget.
+    /// The budget is armed for **every** host that declares
+    /// [`ExecutionTimer::Declared`]: how long a host may occupy the runtime
+    /// worker is a safety property, not a function of which executor it happens
+    /// to run on. It is enforced with Tokio's timer (the same requirement the
+    /// Mind snapshot budget already has). A host that has **not** declared a
+    /// timer gets [`ActionRejection::ExecutionTimerUnavailable`] instead of a
+    /// silently unbounded wait — and instead of a panic when it drives Core
+    /// from an executor with no reactor.
     pub async fn dispatch_with_timeout(
         &self,
         action: ProposedAction,
@@ -1420,6 +1473,22 @@ impl ActionArbiter {
         now: DateTime<Utc>,
         execution_timeout: Option<Duration>,
     ) -> ActionResult {
+        // 宿主必须先**显式声明**它提供执行计时器，Core 才谈得上兑现预算。这个检查
+        // 放在动作校验之前：它是这一次调用的静态前提（宿主配置），与动作本身对错
+        // 无关，而且它必须**先于任何 await** 返回——宿主的配置错误不能表现为
+        // "sometimes panics"。
+        //
+        // 三种形态只允许一种：声明了 → 用 Tokio 定时器兑现（下面）；没声明又要预算
+        // → 就是这个显式拒绝；**不允许**按"有没有 reactor"猜（那会让单个宿主把一条
+        // 安全性质变成可选），也不允许 panic（宿主配错不该炸掉进程）。
+        if let Some(timeout) = execution_timeout
+            && self.config.execution_timer == ExecutionTimer::Undeclared
+        {
+            return ActionResult::Rejected(ActionRejection::ExecutionTimerUnavailable {
+                action_id: action.action_id(),
+                timeout_ms: timeout.as_millis(),
+            });
+        }
         // Reject malformed, stale, unauthorized, or unsupported actions before
         // consulting a host resolver. This keeps validation and authorization
         // independent from target availability and avoids leaking resolver
@@ -1427,14 +1496,9 @@ impl ActionArbiter {
         if let Err(rejection) = self.validate_at(&action, now) {
             return ActionResult::Rejected(rejection);
         }
-        // 执行预算是**所有宿主**都成立的安全性质：一个挂死的适配器不能永久占住
-        // runtime worker。这里不探测调用方的运行时拓扑——按"宿主有没有 Tokio
-        // reactor"决定要不要设预算，正是"为单个宿主降级"的形态，代价是超时与
-        // `Indeterminate` 两条路径在该宿主上静默不可达。
-        //
-        // 兑现预算用的是 Tokio 的定时器（`runtime.rs` 的 Mind snapshot 预算早已是
-        // 同一前提）。宿主若在没有 reactor 的 executor 上驱动 Core，这里会当场
-        // 响亮地失败，而不是把预算悄悄变成"无预算等待"。
+        // 执行预算是**所有声明了计时器的宿主**都成立的安全性质：一个挂死的适配器
+        // 不能永久占住 runtime worker。兑现预算用的是 Tokio 的定时器（`runtime.rs`
+        // 的 Mind snapshot 预算早已是同一前提）。
         let execution_deadline =
             execution_timeout.map(|timeout| (Instant::now() + timeout, timeout));
         // 只有"说给某个人"才需要先把人解析成一个当前可投递的会话；
@@ -2336,7 +2400,9 @@ mod tests {
             .expect("action"),
         );
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
+            ActionArbiterConfig::default()
+                .with_capabilities(EnvironmentCapabilities::all())
+                .with_execution_timer(ExecutionTimer::Declared),
         )
         .with_delivery_resolver(Arc::new(PendingResolver));
         let port = FakePort {
@@ -2360,30 +2426,77 @@ mod tests {
         arbiter.release_reservation(&receipt);
     }
 
-    /// 没有 reactor 的宿主不能把执行预算**静默**降级成"无预算等待"。
+    /// 没有声明执行计时器的宿主，Core 不能把预算**静默**降级成"无预算等待"，
+    /// 也不该当场 panic。
     ///
-    /// 旧实现是 `execution_timeout.filter(|_| Handle::try_current().is_ok())`：
-    /// 非 Tokio 宿主上 `execution_deadline` 直接是 `None`，于是超时分支与
-    /// `Indeterminate` 路径不可达，挂死的适配器永久阻塞该轮，而调用方拿不到任何
-    /// 信号。这个用例是那条静默分支的哨兵：预算在**任何**宿主上都要成立，兑现不了
-    /// 就当场响亮地失败（Tokio 的定时器没有 reactor 时会 panic），而不是悄悄丢掉。
+    /// 这条判据有三种历史形态，本用例只允许其中一种：
+    /// 1. `execution_timeout.filter(|_| Handle::try_current().is_ok())`（旧）：非 Tokio
+    ///    宿主上 `execution_deadline` 直接是 `None`，超时分支与 `Indeterminate` 路径
+    ///    静默不可达——挂死的适配器永久阻塞该轮，调用方拿不到任何信号。
+    /// 2. `7643dd0`：预算无条件上膛，于是没有 reactor 的宿主在
+    ///    `tokio::time::timeout` 里 **panic**（`there is no reactor running`）。
+    ///    这比静默好，但一个宿主漏配不该炸掉进程。
+    /// 3. 现在：宿主必须显式声明（[`ExecutionTimer`]）。没声明又要求预算 → 返回
+    ///    [`ActionRejection::ExecutionTimerUnavailable`]，且**在任何 await 之前**
+    ///    就返回（所以下面那次 poll 是 Ready，不是 Pending，也不会 panic）。
+    ///
+    /// 变异验证：把"没声明就拒绝"改回 1（跳过预算）或 2（panic）都会让本用例变红。
     #[test]
-    #[should_panic(expected = "there is no reactor running")]
-    fn an_execution_budget_never_silently_disappears_without_a_reactor() {
+    fn an_execution_budget_never_silently_disappears_without_a_declared_timer() {
         let action = send_with_key(ConversationId::new(), "no-reactor", Utc::now());
         let arbiter = ActionArbiter::new(
             ActionArbiterConfig::default().with_capabilities(EnvironmentCapabilities::all()),
         );
+        assert_eq!(
+            arbiter.config().execution_timer,
+            ExecutionTimer::Undeclared,
+            "默认必须是未声明，否则这条判据在默认配置下不成立"
+        );
         let port = FakePort {
             calls: AtomicUsize::new(0),
         };
+        // 没有 reactor：这个测试不是 `#[tokio::test]`，poll 用的是 noop waker。旧形态
+        // 会在这里 panic，静默形态会在这一次 poll 里直接返回 `Executed`（端口是立即
+        // 就绪的 fake）。
         let future = arbiter.dispatch_with_timeout(action, &port, Duration::from_secs(1));
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
         let mut future = Box::pin(future);
-        // 端口是立即就绪的 fake：旧实现会在这一次 poll 里直接返回 `Executed`（预算
-        // 被静默跳过），因此"用例没 panic"就是那条静默路径复活的证据。
-        let _ = std::pin::Pin::new(&mut future).poll(&mut context);
+        let polled = std::pin::Pin::new(&mut future).poll(&mut context);
+        let std::task::Poll::Ready(result) = polled else {
+            panic!("未声明计时器必须在任何 await 之前就被拒绝，而不是挂起");
+        };
+        match result {
+            ActionResult::Rejected(ActionRejection::ExecutionTimerUnavailable {
+                timeout_ms,
+                ..
+            }) => assert_eq!(timeout_ms, 1000),
+            other => panic!("未声明计时器必须得到 typed error，得到的是 {other:?}"),
+        }
+        assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// 声明了计时器就必须照旧兑现预算：同样的 no-reactor 环境下用真 Tokio 定时器
+    /// 是**另一个**测试的事（见 `bounded_dispatch_times_out_delivery_resolution_before_admission`）；
+    /// 这里只钉住"声明把拒绝这条路关掉"。
+    #[tokio::test]
+    async fn a_declared_execution_timer_admits_the_budget() {
+        let action = send_with_key(ConversationId::new(), "declared-timer", Utc::now());
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(EnvironmentCapabilities::all())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+        let port = FakePort {
+            calls: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            arbiter
+                .dispatch_with_timeout(action, &port, Duration::from_secs(1))
+                .await,
+            ActionResult::Executed { .. }
+        ));
+        assert_eq!(port.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

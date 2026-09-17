@@ -3773,7 +3773,9 @@ mod tests {
             Ok(true)
         );
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         runtime
             .process_event_with_planner_and_actions(event, &arbiter, &ImmediateActionPort)
@@ -3895,7 +3897,9 @@ mod tests {
             Ok(Admission::Accepted)
         );
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         // The first round calls a tool, which makes the task continue and gives
         // Core a tool outcome to derive an expectation from.
@@ -3966,7 +3970,9 @@ mod tests {
         .expect("valid runtime");
         let event = direct_message(conversation_id, PersonId::new());
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         runtime
             .process_event_with_planner_and_actions(event, &arbiter, &DeliveringPort)
@@ -4186,8 +4192,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         let event = direct_message(conversation_id, PersonId::new());
         runtime
@@ -4237,8 +4246,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
         let event = direct_message(conversation_id, PersonId::new());
         runtime
             .process_event_with_planner_and_actions(event, &arbiter, &AlwaysCompletingPort)
@@ -4339,7 +4351,9 @@ mod tests {
             }),
         )
         .expect("valid runtime");
-        let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default().with_execution_timer(ExecutionTimer::Declared),
+        );
 
         // The turn declares that it will wait for a reply, and then ends. The
         // declaration is registered after this turn's own event was observed,
@@ -4551,8 +4565,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         let event = direct_message(conversation_id, PersonId::new());
         // Bound to this task, so its result lands in this task's history.
@@ -4683,8 +4700,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         let event = direct_message(conversation_id, PersonId::new());
         assert_eq!(
@@ -4733,8 +4753,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         while let Some(round) = runtime
             .process_next_with_planner_and_actions(&arbiter, &AlwaysFailingPort)
@@ -4873,8 +4896,11 @@ mod tests {
             crate::EffectScope::read(),
             false,
         ));
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         // Every round asks for another tool, so only the budget can stop it.
         for round in 1..=rounds {
@@ -4989,8 +5015,11 @@ mod tests {
             crate::ActionDescriptor::tool("web.fetch", crate::EffectScope::read(), true),
             crate::ActionDescriptor::tool("group.send", crate::EffectScope::outward(), false),
         ]);
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
         let event = direct_message(conversation_id, PersonId::new());
         let first = runtime
             .process_event_with_planner_and_actions(event, &arbiter, &ToolAndMessagePort)
@@ -5083,8 +5112,11 @@ mod tests {
             crate::ActionDescriptor::tool("web.fetch", crate::EffectScope::read(), true),
             crate::ActionDescriptor::tool("group.send", crate::EffectScope::outward(), false),
         ]);
-        let arbiter =
-            ActionArbiter::new(ActionArbiterConfig::default().with_capabilities(capabilities));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
 
         let first = runtime
             .process_event_with_planner_and_actions(
@@ -5250,7 +5282,8 @@ mod tests {
     };
     use crate::arbiter::{
         ActOutcome, ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort, ActionReceipt,
-        ActionRejection, ActionResult, EnvironmentCapabilities, ExpressionOutcome, PortAnswer,
+        ActionRejection, ActionResult, EnvironmentCapabilities, ExecutionTimer, ExpressionOutcome,
+        PortAnswer,
     };
     use crate::event::{
         EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
@@ -6689,7 +6722,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let event = direct_message(conversation_id, PersonId::new());
         let output = runtime
@@ -6732,7 +6767,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let actor = Arc::new(Mutex::new(None));
         let port = ActorRecordingPort {
@@ -6766,7 +6803,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = ToolThenDeliveryPort {
@@ -6833,7 +6872,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = ToolThenDeliveryPort {
@@ -7005,7 +7046,9 @@ mod tests {
             )
             .expect("valid runtime");
             let arbiter = ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(all_capabilities())
+                    .with_execution_timer(ExecutionTimer::Declared),
             );
             let port_calls = Arc::new(AtomicUsize::new(0));
             let port = ToolThenDeliveryPort {
@@ -7078,7 +7121,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = MixedToolPort {
@@ -7154,7 +7199,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = AllFailedToolPort {
@@ -7396,7 +7443,9 @@ mod tests {
             .reserve_tool_actions(&event, super::MAX_TOOL_ACTIONS_PER_TRACE)
             .expect("preload the root trace budget");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = CountingPort {
@@ -7448,7 +7497,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = ReleaseRecordingPort {
@@ -7482,7 +7533,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
 
         let outcome = runtime
@@ -7509,7 +7562,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
 
         let outcome = runtime
@@ -7769,7 +7824,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port_calls = Arc::new(AtomicUsize::new(0));
         let port = ToolThenDeliveryPort {
@@ -7939,7 +7996,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
 
         let failed = runtime
@@ -8000,7 +8059,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = IndeterminateActionPort {
@@ -8092,7 +8153,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -8153,7 +8216,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = TerminalFailingActionPort {
@@ -8229,7 +8294,9 @@ mod tests {
             )
             .expect("valid runtime");
             let arbiter = ActionArbiter::new(
-                ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+                ActionArbiterConfig::default()
+                    .with_capabilities(all_capabilities())
+                    .with_execution_timer(ExecutionTimer::Declared),
             )
             .with_delivery_resolver(Arc::new(RejectingDeliveryResolver { resolution_failed }));
             let calls = Arc::new(AtomicUsize::new(0));
@@ -8307,7 +8374,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = ToolFailedActionPort {
@@ -8382,7 +8451,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = CountingPort {
@@ -8449,7 +8520,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let port = FakeActionPort;
         // 守卫一共问三次就轮到第一条气泡：观察后一次、计划后一次、每条动作前一次。
@@ -8506,7 +8579,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -8574,7 +8649,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = CountingDeliveredActionPort {
@@ -8641,7 +8718,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = FailOnceActionPort {
@@ -8711,7 +8790,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let port = FailSecondActionOncePort {
@@ -8798,7 +8879,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
 
         runtime
@@ -9633,7 +9716,9 @@ mod tests {
         )
         .expect("valid runtime");
         let arbiter = ActionArbiter::new(
-            ActionArbiterConfig::default().with_capabilities(all_capabilities()),
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
         );
         let output = runtime
             .process_event_with_planner_and_actions(

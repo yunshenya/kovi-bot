@@ -33,10 +33,11 @@ use yunxi_core::{
     ConversationId, ConversationKind, ConversationLifecycle, ConversationLifecycleError,
     ConversationTurnDirective, CoreHost, CoreServices, DecisionDisposition, DecisionPlan,
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute, EffectScope,
-    EnvironmentCapabilities, EventPriority, EventScope, ExpressionOutcome, ExpressionPortFuture,
-    MemoryStore, MessageContent, ModelBackend as CoreModelBackend, OpenLoopDraft, OpenLoopKind,
-    OpenLoopOwner, OpenLoopStore, PersonId, PlannerError, PlannerInput, PlatformId, ProposedAction,
-    RuntimeConfig, SpeakAction, StateUpdateProposal, TurnReport, WorldEvent, WorldEventKind,
+    EnvironmentCapabilities, EventPriority, EventScope, ExecutionTimer, ExpressionOutcome,
+    ExpressionPortFuture, MemoryStore, MessageContent, ModelBackend as CoreModelBackend,
+    OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStore, PersonId, PlannerError,
+    PlannerInput, PlatformId, ProposedAction, RuntimeConfig, SpeakAction, StateUpdateProposal,
+    TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// Input marker used for autonomous turns in the optional CLI journal.
@@ -442,6 +443,13 @@ where
             .lock()
             .expect("CLI capability lock poisoned")
             .clone()
+    }
+
+    fn execution_timer(&self) -> ExecutionTimer {
+        // This host drives Core on a real (single-threaded) Tokio runtime — see
+        // `CliExecutor`. Declaring it here is what keeps Core's action-execution
+        // budget armed for this host instead of being refused.
+        ExecutionTimer::Declared
     }
 }
 
