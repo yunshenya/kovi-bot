@@ -203,6 +203,12 @@ impl SelfBeliefEvidence {
     }
 }
 
+/// 一条**全新的**自我看法的起点：不偏不倚、零把握。
+///
+/// 取 0.5 而不是 0 或 1：她第一次听说这条看法时对它没有立场，是**证据**把它推向
+/// 一边的。取 0 会让"反对证据"显得像是"原本就这样"，取 1 反之。
+const NEUTRAL_SELF_BELIEF_VALUE: f32 = 0.5;
+
 /// **一条关于她自己的看法。**
 ///
 /// 四样东西齐全，与 Phase 6 给世界模型的那些看法同一套规矩：
@@ -955,6 +961,43 @@ impl SelfModel {
     ///
     /// 找不到那句话时原样返回（`None`）：第一次形成一条看法是 [`Self::with_self_belief`]
     /// 的事，"凭这一条证据就替她认领一句她没说过的话"是另一回事。
+    /// 用一条证据更新一条自我看法：**没有就新建，有就修订**。
+    ///
+    /// # 为什么需要它
+    ///
+    /// [`Self::revise_self_belief`] 对未知陈述返回 `Ok(None)`——首次必须走
+    /// [`Self::with_self_belief`]。调用方各写一次这个分叉，就会各写一次版本自增，
+    /// 而"一次修订只抬一版"是存储的乐观并发契约（`6c8fa27` 修过一次同类的账）。
+    /// 所以分叉留在这里，调用方只管"给一条证据"。
+    ///
+    /// # 新建路径不另发明算术
+    ///
+    /// 第一次听说这条看法时，以**中性值（0.5）、零把握**起步，然后把这条证据走一遍
+    /// **同一个** [`SelfBelief::revise`]。于是初值、把握、证据链与 `ConfidenceRevision`
+    /// 全都与后续修订同源——不存在"新建走一套、修订走另一套"的分叉。零把握意味着
+    /// `resistance` 是 1，这一条证据能把它推到哪就是哪；看法越是被反复确认，
+    /// 后面同样的证据就越推不动（见 `revise` 的注释）。
+    ///
+    /// 两条路径都只抬**一版**。
+    pub fn observe_self_belief(
+        &self,
+        dimension: SelfBeliefDimension,
+        statement: impl Into<String>,
+        evidence: &SelfBeliefEvidence,
+        tuning: ConfidenceTuning,
+        now: DateTime<Utc>,
+    ) -> Result<Self, MindValidationError> {
+        let statement = statement.into();
+        if let Some((revised, _revision)) =
+            self.revise_self_belief(&statement, evidence, tuning, now)?
+        {
+            return Ok(revised);
+        }
+        let seeded = SelfBelief::new(dimension, statement, NEUTRAL_SELF_BELIEF_VALUE, 0.0, now)?;
+        let (revised, _revision) = seeded.revise(evidence, tuning, now)?;
+        self.with_self_belief(revised, now)
+    }
+
     pub fn revise_self_belief(
         &self,
         statement: &str,
@@ -1394,6 +1437,64 @@ mod learned_limitation_tests {
                 .expect("no error")
                 .is_none(),
             "没有那句话时不该替她认领"
+        );
+    }
+
+    /// **没有这条看法时建一条，有则改它——两条路径各只抬一版。**
+    ///
+    /// 这是接 SelfBelief 时最容易写错的一格：`revise_self_belief` 对未知陈述返回
+    /// `Ok(None)`，调用方若各写一次"没有就 new、有就 revise"的分叉，就会各写一次
+    /// 版本自增，而"一次修订只抬一版"是存储的乐观并发契约。所以分叉留在 core，
+    /// 这里把两条路径的版本账一起钉住。
+    #[test]
+    fn observe_self_belief_creates_once_then_revises_one_version_per_call() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let statement = "我在多步任务上容易用尽步数";
+        let tuning = ConfidenceTuning::default();
+
+        // 第一条证据：此前没有这条看法 ⇒ 新建。
+        let against = SelfBeliefEvidence::new(SelfBeliefSource::GoalOutcome, 0.8, 0.7, false, now);
+        let created = seed
+            .observe_self_belief(
+                SelfBeliefDimension::Capability,
+                statement,
+                &against,
+                tuning,
+                now,
+            )
+            .expect("observed");
+        assert_eq!(
+            created.beliefs().len(),
+            1,
+            "第一条证据要建出一条看法，而不是无声丢掉（这正是断掉的那条路）"
+        );
+        assert_eq!(created.version(), seed.version() + 1, "新建只抬一版");
+        let created_value = created.beliefs()[0].value();
+        assert!(
+            created_value < 0.5,
+            "反对证据该把中性的起点推向另一边，实际 {created_value}"
+        );
+
+        // 第二条证据（方向相反）：已有这条看法 ⇒ 修订，不是再建一条。
+        let later = now + chrono::Duration::minutes(1);
+        let support = SelfBeliefEvidence::new(SelfBeliefSource::GoalOutcome, 0.8, 0.7, true, later);
+        let revised = created
+            .observe_self_belief(
+                SelfBeliefDimension::Capability,
+                statement,
+                &support,
+                tuning,
+                later,
+            )
+            .expect("observed");
+        assert_eq!(revised.beliefs().len(), 1, "同一条陈述不该变成两条看法");
+        assert_eq!(revised.version(), created.version() + 1, "修订同样只抬一版");
+        assert!(
+            revised.beliefs()[0].value() > created_value,
+            "支持证据该把它推回来：{} → {}",
+            created_value,
+            revised.beliefs()[0].value()
         );
     }
 }

@@ -1,5 +1,9 @@
 # 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。
 # 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。
+# 逐条说明（只对需要解释的条目）：
+# - fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
+#   2026-09-18 第 7 项新增的"新建或修订"入口。它**是有意先落 core、再接宿主**的：
+#   宿主接线（mind_runtime 的反思节拍）是同一项的后半步，接完这一行就该删掉。
 enum SelfBeliefDimension @ crates/yunxi-core/src/mind/self_model.rs
 enum SelfBeliefSource @ crates/yunxi-core/src/mind/self_model.rs
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
@@ -42,6 +46,7 @@ fn is_suppressed @ crates/yunxi-core/src/expression.rs
 fn is_valid_at @ crates/yunxi-core/src/world_model/entity.rs
 fn matches_kind_and_links @ crates/yunxi-core/src/world_model/entity.rs
 fn nominal_probability @ crates/yunxi-core/src/world_model/prediction.rs
+fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn observe_tool_outcome @ crates/yunxi-core/src/runtime/mod.rs
 fn overlaps @ crates/yunxi-core/src/world_model/temporal.rs
 fn person_has_floor @ crates/yunxi-core/src/world_model/social_scene.rs
