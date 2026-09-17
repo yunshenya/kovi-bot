@@ -153,26 +153,29 @@ impl PostgresRelationStore {
         if nudge.is_empty() {
             return self.get(person_id).await;
         }
-        let familiarity = decay_sql("familiarity", "$8", "r", "$13");
-        let comfort = decay_sql("comfort", "$9", "r", "$13");
-        let affinity = pull_sql(&decay_sql("affinity", "$10", "r", "$13"), "$2", "$3");
-        let trust = pull_sql(&decay_sql("trust", "$11", "r", "$13"), "$4", "$5");
-        let tension = pull_sql(&decay_sql("tension", "$12", "r", "$13"), "$6", "$7");
+        // 每一列的 SET 表达式都**直接引用被更新的那一行**（`target.`），不要先用
+        // CTE/自连接把旧值算成一张派生表再 `SET col = decayed.col`。
+        //
+        // 为什么：`UPDATE ... FROM` 的自连接版本会先把旧值扫成派生行，取行锁发生在
+        // 那之后。并发提交后 Postgres 的 EPQ 会重新读目标行的**新**版本并重算 SET
+        // 表达式，但派生表里那一份旧值不会被重算——于是整行（五列 + `updated_at`）
+        // 按旧快照写回，把并发写者刚提交的值覆盖掉。直接引用目标行时，EPQ 重算的
+        // 就是新版本，本列的拉拽相对**库里的当前值**计算（这正是这个函数存在的理由，
+        // 见上面的文档注释）。
+        let familiarity = decay_sql("familiarity", "$8", "target", "$13");
+        let comfort = decay_sql("comfort", "$9", "target", "$13");
+        let affinity = pull_sql(&decay_sql("affinity", "$10", "target", "$13"), "$2", "$3");
+        let trust = pull_sql(&decay_sql("trust", "$11", "target", "$13"), "$4", "$5");
+        let tension = pull_sql(&decay_sql("tension", "$12", "target", "$13"), "$6", "$7");
         let sql = format!(
-            "WITH decayed AS (
-                 SELECT r.person_id, {familiarity} AS familiarity, {comfort} AS comfort,
-                        {affinity} AS affinity, {trust} AS trust, {tension} AS tension
-                 FROM yunxi_relations r WHERE r.person_id = $1
-             )
-             UPDATE yunxi_relations AS target SET
-                 familiarity = decayed.familiarity,
-                 comfort = decayed.comfort,
-                 affinity = decayed.affinity,
-                 trust = decayed.trust,
-                 tension = decayed.tension,
+            "UPDATE yunxi_relations AS target SET
+                 familiarity = {familiarity},
+                 comfort = {comfort},
+                 affinity = {affinity},
+                 trust = {trust},
+                 tension = {tension},
                  updated_at = NOW()
-             FROM decayed
-             WHERE target.person_id = decayed.person_id
+             WHERE target.person_id = $1
              RETURNING target.familiarity, target.affinity, target.trust,
                        target.comfort, target.tension",
             familiarity = familiarity,
@@ -332,6 +335,7 @@ mod tests {
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use chrono::{Duration as ChronoDuration, Utc};
     use sqlx_core::query::query;
+    use sqlx_core::query_scalar::query_scalar;
     use sqlx_postgres::PgPoolOptions;
     use yunxi_core::{MINIMUM_DRIFT, PersonId, RelationState, RelationStore};
 
@@ -716,6 +720,156 @@ mod tests {
                     outside.comfort > seeded.comfort * 0.9999,
                     "一分钟的衰减不该是可见的量级：{}",
                     outside.comfort
+                );
+
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean up isolated person");
+            });
+    }
+
+    /// `nudge` 的每一条 SET 表达式都必须读**被更新的那一行**，不能先把旧值算成
+    /// 派生表（CTE / 自连接）再整行写回。
+    ///
+    /// 这条用真实并发复现丢更新：先占住行锁，让 `nudge` 的 UPDATE 排在锁上，再由
+    /// 持锁方提交一个新值。`nudge` 拿到锁之后必须基于**新值**继续拉拽。
+    /// 用自连接 CTE 的版本会按阻塞前的旧快照写回，于是这里的断言会红。
+    ///
+    /// 判据是"SET 表达式在 EPQ 之后被重算"这条 Postgres 语义，所以它不能只靠单线程
+    /// 往返来测——那正是这个 bug 能潜伏至今的原因。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock() {
+        use std::sync::Arc;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                PostgresIdentityStore::new(pool.clone())
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = Arc::new(PostgresRelationStore::new(pool.clone()));
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize relation schema");
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create isolated person");
+                store
+                    .seed_if_absent(RelationState {
+                        person_id,
+                        familiarity: 0.5,
+                        affinity: 0.2,
+                        trust: 0.5,
+                        comfort: 0.4,
+                        tension: 0.0,
+                    })
+                    .await
+                    .expect("should seed the relation row");
+                // 留在漂移死区内，让本例只观察"拉拽相对哪个当前值算"。
+                query(
+                    "UPDATE yunxi_relations
+                     SET updated_at = NOW() - make_interval(secs => 30::float8)
+                     WHERE person_id = $1",
+                )
+                .bind(person_id.into_uuid())
+                .execute(&pool)
+                .await
+                .expect("should age the stored relation");
+
+                // 持锁方用单独一条连接，避免和 `nudge` 抢池里的同一条。
+                let mut holder = pool.acquire().await.expect("should acquire a connection");
+                query("BEGIN")
+                    .execute(&mut *holder)
+                    .await
+                    .expect("should open the lock holder transaction");
+                query("SELECT affinity FROM yunxi_relations WHERE person_id = $1 FOR UPDATE")
+                    .bind(person_id.into_uuid())
+                    .fetch_one(&mut *holder)
+                    .await
+                    .expect("should hold the row lock");
+
+                let nudging = {
+                    let store = Arc::clone(&store);
+                    kovi::tokio::spawn(async move {
+                        // 只碰 affinity：目标 1.0、速率 0.5。
+                        store
+                            .nudge(
+                                person_id,
+                                yunxi_core::RelationNudge {
+                                    tension: None,
+                                    affinity: Some(yunxi_core::RelationPull::new(1.0, 0.5)),
+                                    trust: None,
+                                },
+                            )
+                            .await
+                    })
+                };
+
+                // 等到 `nudge` 的 UPDATE 真的排在行锁上，再放行——不能用固定 sleep 猜。
+                //
+                // 判据故意不看 `pg_stat_activity.query`：那一列被 `track_activity_query_size`
+                // 截断（默认 1024 字节），长语句里想匹配的片段可能在截断点之后，于是这条
+                // 等待永远看不见（实测过：自连接 CTE 版本就是这样漏掉的）。本例里只有
+                // `nudge` 一个后端可能在等锁，所以"同库有后端在 Lock 上等"就是它。
+                let mut waiting = false;
+                for _ in 0..200 {
+                    let count: i64 = query_scalar(
+                        "SELECT COUNT(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND pid <> pg_backend_pid()
+                           AND wait_event_type = 'Lock'",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .expect("should read pg_stat_activity");
+                    if count > 0 {
+                        waiting = true;
+                        break;
+                    }
+                    kovi::tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(
+                    waiting,
+                    "nudge 没有在行锁上等待，本例复现不出并发，判据失效"
+                );
+
+                // 持锁方提交一个新值：0.2 → 0.9。
+                query("UPDATE yunxi_relations SET affinity = 0.9 WHERE person_id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&mut *holder)
+                    .await
+                    .expect("should commit a newer affinity");
+                query("COMMIT")
+                    .execute(&mut *holder)
+                    .await
+                    .expect("should release the row lock");
+
+                let nudged = nudging
+                    .await
+                    .expect("nudge task should not panic")
+                    .expect("should nudge relation")
+                    .expect("relation exists");
+
+                // 基于 0.9 拉向 1.0：0.9 + (1.0 - 0.9) * 0.5 = 0.95。
+                // 基于阻塞前的 0.2 会得到 0.6 —— 那就是被这条测试抓到的丢更新。
+                assert!(
+                    (nudged.affinity - 0.95).abs() < 1e-4,
+                    "nudge 必须基于持锁方刚提交的新值：得到 {}，应为 0.95（0.6 表示按旧快照写回）",
+                    nudged.affinity
                 );
 
                 query("DELETE FROM yunxi_persons WHERE id = $1")
