@@ -3,6 +3,9 @@ use super::common::{
     validate_label, validate_mind_text, validate_unit,
 };
 use crate::GoalId;
+use crate::confidence::{
+    ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning, EvidenceSource,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -10,6 +13,356 @@ use std::collections::HashSet;
 pub const MAX_SELF_TRAITS: usize = 8;
 pub const MAX_SELF_LIMITATIONS: usize = 16;
 pub const MAX_SELF_LONG_TERM_GOALS: usize = 16;
+/// 她最多同时持有多少条关于自己的看法。
+pub const MAX_SELF_BELIEFS: usize = 16;
+/// 一条自我看法最多挂多少条证据。
+pub const MAX_SELF_BELIEF_EVIDENCE: usize = 16;
+
+/// **动态自我认知的五个面向。**
+///
+/// 与 [`SelfIdentity`] 的分工是这个阶段的核心：identity 是"她是谁"（稳定、由人格
+/// 与配置决定、证据改动不了它）；自我看法是"她到现在为止觉得自己是什么样"
+/// （由经历形成、带把握、会被新证据修正）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfBeliefDimension {
+    /// 她能不能做成一类事："我不擅长解释复杂概念"。
+    Capability,
+    /// 她偏好什么："我更喜欢夜里说话"。
+    Preference,
+    /// 她的行事倾向："我一急就容易抢话"。
+    Tendency,
+    /// 关于自己在别人眼里是什么样："他们觉得我话不多"。
+    SocialBelief,
+    /// 关于她自己的一般看法："我是个较真的人"。
+    SelfBelief,
+}
+
+impl SelfBeliefDimension {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Capability => "capability",
+            Self::Preference => "preference",
+            Self::Tendency => "tendency",
+            Self::SocialBelief => "social_belief",
+            Self::SelfBelief => "self_belief",
+        }
+    }
+}
+
+/// **一条自我看法的来源**——题面点名的五类，封闭清单。
+///
+/// 每一类都折到 [`crate::confidence::EvidenceSource`]（共用的证据词汇与权重表），
+/// 所以"这条看法有多硬"不需要在这里再写第二份权重：**一份权重，一个 owner**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfBeliefSource {
+    /// 她自己的经历（做过、试过、失败过）。
+    Experience,
+    /// 预测与现实对不上：她原本以为自己会怎样。
+    PredictionError,
+    /// 被召回的记忆。
+    Memory,
+    /// 别人的反馈：夸她、纠正她、嫌弃她。
+    SocialFeedback,
+    /// 目标的结果：做成了 / 没做成。
+    GoalOutcome,
+}
+
+impl SelfBeliefSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Experience => "experience",
+            Self::PredictionError => "prediction_error",
+            Self::Memory => "memory",
+            Self::SocialFeedback => "social_feedback",
+            Self::GoalOutcome => "goal_outcome",
+        }
+    }
+
+    /// 折到共用的证据来源。
+    ///
+    /// 口径：**别人当面说的，按"明说"算**（最硬的一档）；她自己的经历与记忆是
+    /// "观察"（记忆是反复看见，比一次观察重）；预测落空按落空算；目标的结果是
+    /// 现实对她那次判断的确认。
+    #[must_use]
+    pub const fn evidence_source(self) -> EvidenceSource {
+        match self {
+            Self::SocialFeedback => EvidenceSource::ExplicitUserInfo,
+            Self::Memory => EvidenceSource::RepeatedEvidence,
+            Self::PredictionError => EvidenceSource::PredictionError,
+            Self::GoalOutcome => EvidenceSource::PredictionSuccess,
+            Self::Experience => EvidenceSource::Observation,
+        }
+    }
+}
+
+/// 一条落在这条自我看法上的证据。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SelfBeliefEvidence {
+    source: SelfBeliefSource,
+    reliability: f32,
+    magnitude: f32,
+    supports: bool,
+    observed_at: DateTime<Utc>,
+}
+
+impl SelfBeliefEvidence {
+    /// `reliability` 是"这一条有多可信"，`magnitude` 是"它有多重"。
+    /// 两者都夹取而不报错——它们是上游算出来的读数，不是调用方的输入判断。
+    #[must_use]
+    pub fn new(
+        source: SelfBeliefSource,
+        reliability: f32,
+        magnitude: f32,
+        supports: bool,
+        observed_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            source,
+            reliability: clamp_unit(reliability),
+            magnitude: clamp_unit(magnitude),
+            supports,
+            observed_at,
+        }
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> SelfBeliefSource {
+        self.source
+    }
+
+    #[must_use]
+    pub const fn reliability(&self) -> f32 {
+        self.reliability
+    }
+
+    #[must_use]
+    pub const fn magnitude(&self) -> f32 {
+        self.magnitude
+    }
+
+    #[must_use]
+    pub const fn supports(&self) -> bool {
+        self.supports
+    }
+
+    #[must_use]
+    pub const fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+
+    /// 折成共用词汇里的那一条证据。
+    pub fn to_confidence_evidence(self) -> Result<ConfidenceEvidence, MindValidationError> {
+        ConfidenceEvidence::new(
+            self.source.evidence_source(),
+            self.reliability,
+            1,
+            self.magnitude,
+            self.supports,
+            self.observed_at,
+        )
+        .map_err(|_| MindValidationError::InvalidProposal {
+            reason: "self-belief evidence is out of range",
+        })
+    }
+}
+
+/// **一条关于她自己的看法。**
+///
+/// 四样东西齐全，与 Phase 6 给世界模型的那些看法同一套规矩：
+/// `value`（她认为这句话有多符合自己）+ `confidence`（她有多确定）+
+/// `evidence`（凭什么这么认为）+ `updated_at`（什么时候变成这样）。
+///
+/// 它是**动态**的那一半：种子里的 traits/values 是人格的地基，这里存的是她自己
+/// 从经历里总结出来的东西，会被新证据改动，也会被更强的证据翻过来。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfBelief {
+    dimension: SelfBeliefDimension,
+    statement: String,
+    value: f32,
+    confidence: f32,
+    evidence: Vec<SelfBeliefEvidence>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    version: u64,
+    #[serde(default)]
+    confidence_trail: ConfidenceTrail,
+}
+
+impl SelfBelief {
+    pub fn new(
+        dimension: SelfBeliefDimension,
+        statement: impl Into<String>,
+        value: f32,
+        confidence: f32,
+        now: DateTime<Utc>,
+    ) -> Result<Self, MindValidationError> {
+        let statement = validate_mind_text(statement, "self belief")?;
+        let belief = Self {
+            dimension,
+            statement,
+            value: validate_unit(value, "self belief value")?,
+            confidence: validate_unit(confidence, "self belief confidence")?,
+            evidence: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            version: 1,
+            confidence_trail: ConfidenceTrail::new(),
+        };
+        belief.validate()?;
+        Ok(belief)
+    }
+
+    pub fn validate(&self) -> Result<(), MindValidationError> {
+        validate_mind_text(self.statement.clone(), "self belief")?;
+        validate_unit(self.value, "self belief value")?;
+        validate_unit(self.confidence, "self belief confidence")?;
+        if self.version == 0 {
+            return Err(MindValidationError::ZeroVersion);
+        }
+        if self.updated_at < self.created_at {
+            return Err(MindValidationError::InvalidTimestamp {
+                reason: "self belief updated_at predates created_at",
+            });
+        }
+        if self.evidence.len() > MAX_SELF_BELIEF_EVIDENCE {
+            return Err(MindValidationError::TooManyItems {
+                field: "self belief evidence",
+                length: self.evidence.len(),
+                maximum: MAX_SELF_BELIEF_EVIDENCE,
+            });
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn dimension(&self) -> SelfBeliefDimension {
+        self.dimension
+    }
+
+    #[must_use]
+    pub fn statement(&self) -> &str {
+        &self.statement
+    }
+
+    /// 她认为这句话有多符合自己。
+    #[must_use]
+    pub const fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// 她有多确定。
+    #[must_use]
+    pub const fn confidence(&self) -> f32 {
+        self.confidence
+    }
+
+    #[must_use]
+    pub fn evidence(&self) -> &[SelfBeliefEvidence] {
+        &self.evidence
+    }
+
+    #[must_use]
+    pub const fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// 最近几步修订的痕迹（"她为什么这么看自己"）。
+    #[must_use]
+    pub const fn confidence_trail(&self) -> &ConfidenceTrail {
+        &self.confidence_trail
+    }
+
+    /// 稳定键：同一句话只该有一条看法。
+    #[must_use]
+    pub fn key(&self) -> String {
+        normalized_statement(&self.statement)
+    }
+
+    /// **按证据修订这条看法。**
+    ///
+    /// 两件事一起动，各有各的道理：
+    ///
+    /// - `value` 朝证据指的那一端走（支持 → 更符合自己，反对 → 更不符合）。走多远
+    ///   由共用的修订规则决定：来源权重 × 可靠度 × 幅度，再被"这条看法已经有几条
+    ///   证据"压一道——**一条低质量证据撼不动一条有底子的自我认知**。
+    /// - `confidence` 只升不降地靠近 1：任何一条证据（哪怕是反对的）都让她对
+    ///   "自己到底是什么样"更确定一点。反对证据改的是 `value`，不是"她有多确定"。
+    ///
+    /// 低置信度的看法因此天然更容易被新证据修正：它的 `value` 没有被反复确认过，
+    /// 而 `confidence` 还低——这正是"低置信度 self belief 可以被新证据修正"。
+    pub fn revise(
+        &self,
+        evidence: &SelfBeliefEvidence,
+        tuning: ConfidenceTuning,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, ConfidenceRevision), MindValidationError> {
+        if now < self.updated_at {
+            return Err(MindValidationError::InvalidTimestamp {
+                reason: "self-belief evidence predates stored state",
+            });
+        }
+        if self.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
+            return Err(MindValidationError::TooManyItems {
+                field: "self belief evidence",
+                length: self.evidence.len() + 1,
+                maximum: MAX_SELF_BELIEF_EVIDENCE,
+            });
+        }
+        let confidence_evidence = evidence.to_confidence_evidence()?;
+        let prior_observations = self.evidence.len().try_into().unwrap_or(u32::MAX);
+        // **把握本身也抗推动。** 同一句"我擅长解释复杂概念"，她只是隐约这么觉得
+        // （把握 0.2）时，一条反馈就能把它挪动不少；她已经认准了（把握 0.9）时，
+        // 同样一条证据只能推动一半多一点。这不是又一条凭空的权重：`sample_inertia`
+        // 是共用的那一个（"已有多少东西撑着它"），把握就是"撑着她的东西有多少"的
+        // 另一种说法。下限由它保证——再确定也还能被改，她不是水泥。
+        let resistance = (1.0 - tuning.sample_inertia * self.confidence).clamp(0.0, 1.0);
+        let push = crate::confidence::step_push(&confidence_evidence, prior_observations, tuning)
+            * resistance;
+        let target = if evidence.supports { 1.0 } else { 0.0 };
+        let value = (self.value + (target - self.value) * push).clamp(0.0, 1.0);
+        let revision = ConfidenceRevision::of_step(
+            self.value,
+            value,
+            &confidence_evidence,
+            prior_observations,
+        );
+        let mut updated = self.clone();
+        updated.value = value;
+        updated.confidence =
+            (updated.confidence + (1.0 - updated.confidence) * push).clamp(0.0, 1.0);
+        updated.evidence.push(*evidence);
+        updated.confidence_trail.record(revision);
+        updated.updated_at = now;
+        updated.version = updated.version.saturating_add(1);
+        updated.validate()?;
+        Ok((updated, revision))
+    }
+}
+
+fn normalized_statement(statement: &str) -> String {
+    statement
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// 她的自我认知里"她是谁"那一行。
 ///
@@ -208,6 +561,12 @@ pub struct SelfModel {
     values: ValueProfile,
     limitations: Vec<SelfLimitation>,
     long_term_goals: Vec<GoalId>,
+    /// **动态的那一半**：她自己从经历里总结出来的看法（见 [`SelfBelief`]）。
+    ///
+    /// 与 `traits` / `values` 的分工：那些是人格地基（种子给了就慢慢漂），这里的
+    /// 每一条都带把握与证据，会被新证据修正。旧行没有这一项，反序列化按空处理。
+    #[serde(default)]
+    beliefs: Vec<SelfBelief>,
     source: MindSource,
     updated_at: DateTime<Utc>,
     version: u64,
@@ -226,12 +585,40 @@ impl SelfModel {
         updated_at: DateTime<Utc>,
         version: u64,
     ) -> Result<Self, MindValidationError> {
+        let model = Self::assembled(
+            identity,
+            traits,
+            values,
+            limitations,
+            long_term_goals,
+            Vec::new(),
+            source,
+            updated_at,
+            version,
+        )?;
+        Ok(model)
+    }
+
+    /// 连自我看法一起装配（重建路径用它，好让"改一条看法"不会把别的丢掉）。
+    #[allow(clippy::too_many_arguments)]
+    fn assembled(
+        identity: SelfIdentity,
+        traits: Vec<SelfTrait>,
+        values: ValueProfile,
+        limitations: Vec<SelfLimitation>,
+        long_term_goals: Vec<GoalId>,
+        beliefs: Vec<SelfBelief>,
+        source: MindSource,
+        updated_at: DateTime<Utc>,
+        version: u64,
+    ) -> Result<Self, MindValidationError> {
         let model = Self {
             identity,
             traits,
             values,
             limitations,
             long_term_goals,
+            beliefs,
             source,
             updated_at,
             version,
@@ -306,12 +693,13 @@ impl SelfModel {
             self.values.independence(),
             self.values.playfulness(),
         )?;
-        Self::new(
+        Self::assembled(
             self.identity.clone(),
             traits,
             values,
             self.limitations.clone(),
             self.long_term_goals.clone(),
+            self.beliefs.clone(),
             self.source,
             now,
             self.version
@@ -349,12 +737,13 @@ impl SelfModel {
         }
         let mut limitations = self.limitations.clone();
         limitations.push(limitation);
-        Self::new(
+        Self::assembled(
             self.identity.clone(),
             self.traits.clone(),
             self.values.clone(),
             limitations,
             self.long_term_goals.clone(),
+            self.beliefs.clone(),
             self.source,
             now,
             self.version
@@ -397,6 +786,22 @@ impl SelfModel {
                 maximum: MAX_SELF_LONG_TERM_GOALS,
             });
         }
+        if self.beliefs.len() > MAX_SELF_BELIEFS {
+            return Err(MindValidationError::TooManyItems {
+                field: "self beliefs",
+                length: self.beliefs.len(),
+                maximum: MAX_SELF_BELIEFS,
+            });
+        }
+        let mut belief_keys = HashSet::new();
+        for belief in &self.beliefs {
+            belief.validate()?;
+            if !belief_keys.insert(belief.key()) {
+                return Err(MindValidationError::InvalidProposal {
+                    reason: "self belief statement is recorded twice",
+                });
+            }
+        }
         let mut trait_names = HashSet::new();
         for personality_trait in &self.traits {
             personality_trait.validate()?;
@@ -428,7 +833,93 @@ impl SelfModel {
         &self.identity
     }
 
+    /// 她此刻关于自己的那些看法。
     #[must_use]
+    pub fn beliefs(&self) -> &[SelfBelief] {
+        &self.beliefs
+    }
+
+    /// 按一句话找一条自我看法。
+    #[must_use]
+    pub fn belief(&self, statement: &str) -> Option<&SelfBelief> {
+        let key = normalized_statement(statement);
+        self.beliefs.iter().find(|belief| belief.key() == key)
+    }
+
+    /// 记下（或第一次形成）一条关于自己的看法。
+    ///
+    /// 同一句话已经有看法时走**修订**而不是新增：同一个statement攒成两条，等于让
+    /// "她怎么看自己"随次数悄悄加权。
+    pub fn with_self_belief(
+        &self,
+        belief: SelfBelief,
+        now: DateTime<Utc>,
+    ) -> Result<SelfModel, MindValidationError> {
+        belief.validate()?;
+        let mut beliefs = self.beliefs.clone();
+        match beliefs
+            .iter()
+            .position(|current| current.key() == belief.key())
+        {
+            Some(index) => beliefs[index] = belief,
+            None => {
+                if beliefs.len() >= MAX_SELF_BELIEFS {
+                    return Err(MindValidationError::TooManyItems {
+                        field: "self beliefs",
+                        length: beliefs.len() + 1,
+                        maximum: MAX_SELF_BELIEFS,
+                    });
+                }
+                beliefs.push(belief);
+            }
+        }
+        self.rebuilt(beliefs, now)
+    }
+
+    /// **让一条证据落到某条自我看法上。**
+    ///
+    /// 找不到那句话时原样返回（`None`）：第一次形成一条看法是 [`Self::with_self_belief`]
+    /// 的事，"凭这一条证据就替她认领一句她没说过的话"是另一回事。
+    pub fn revise_self_belief(
+        &self,
+        statement: &str,
+        evidence: &SelfBeliefEvidence,
+        tuning: ConfidenceTuning,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(SelfModel, ConfidenceRevision)>, MindValidationError> {
+        let key = normalized_statement(statement);
+        let Some(index) = self.beliefs.iter().position(|belief| belief.key() == key) else {
+            return Ok(None);
+        };
+        let (revised, revision) = self.beliefs[index].revise(evidence, tuning, now)?;
+        let mut beliefs = self.beliefs.clone();
+        beliefs[index] = revised;
+        Ok(Some((self.rebuilt(beliefs, now)?, revision)))
+    }
+
+    /// 只换掉那批看法，其余原样保留（版本 +1）。
+    fn rebuilt(
+        &self,
+        beliefs: Vec<SelfBelief>,
+        now: DateTime<Utc>,
+    ) -> Result<SelfModel, MindValidationError> {
+        Self::assembled(
+            self.identity.clone(),
+            self.traits.clone(),
+            self.values.clone(),
+            self.limitations.clone(),
+            self.long_term_goals.clone(),
+            beliefs,
+            self.source,
+            now,
+            self.version
+                .checked_add(1)
+                .ok_or(MindValidationError::InvalidProposal {
+                    reason: "self model version exhausted",
+                })?,
+        )
+    }
+
     pub fn traits(&self) -> &[SelfTrait] {
         &self.traits
     }
@@ -527,6 +1018,239 @@ mod learned_limitation_tests {
         assert!(
             seed.with_learned_limitation(now, "   ").is_err(),
             "an empty limitation is not a limitation"
+        );
+    }
+
+    fn belief(statement: &str, value: f32, confidence: f32, now: DateTime<Utc>) -> SelfBelief {
+        SelfBelief::new(
+            SelfBeliefDimension::Capability,
+            statement,
+            value,
+            confidence,
+            now,
+        )
+        .expect("valid self belief")
+    }
+
+    /// **一条自我看法可以凭证据形成，也可以凭证据改。**
+    ///
+    /// 这就是这一阶段要的动态那一半：`SelfLimitation` 只有一句话，改不动；这里
+    /// 每一条都带 value + confidence + evidence + updated_at。
+    #[test]
+    fn a_self_belief_is_updated_by_evidence() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let model = seed
+            .with_self_belief(belief("我不擅长解释复杂概念", 0.35, 0.3, now), now)
+            .expect("recorded");
+        assert_eq!(model.beliefs().len(), 1);
+        assert_eq!(model.version(), seed.version() + 1);
+
+        // 三次成功解释 → 三次"目标达成"的证据 → 看法往上走、把握也跟着涨。
+        let mut current = model;
+        for index in 0..3 {
+            let evidence = SelfBeliefEvidence::new(
+                SelfBeliefSource::GoalOutcome,
+                0.8,
+                0.7,
+                false,
+                now + chrono::Duration::minutes(index + 1),
+            );
+            let (revised, revision) = current
+                .revise_self_belief(
+                    "我不擅长解释复杂概念",
+                    &evidence,
+                    ConfidenceTuning::default(),
+                    now + chrono::Duration::minutes(index + 1),
+                )
+                .expect("revised")
+                .expect("the belief exists");
+            assert!(revision.changed(), "每一次证据都该改动它");
+            current = revised;
+        }
+        let belief = current.belief("我不擅长解释复杂概念").expect("belief");
+        assert!(
+            belief.value() < 0.35,
+            "反面证据该把「我不擅长」往下压：{}",
+            belief.value()
+        );
+        assert!(
+            belief.confidence() > 0.3,
+            "证据越多，她对自己到底是什么样越确定：{}",
+            belief.confidence()
+        );
+        assert_eq!(belief.evidence().len(), 3);
+        assert_eq!(belief.confidence_trail().len(), 3);
+        assert!(belief.updated_at() > now);
+    }
+
+    /// **低置信度的自我看法更容易被新证据修正。**
+    ///
+    /// 两条同样内容、只有把握不同的看法吃同一条证据：没把握的那条动得多。
+    #[test]
+    fn a_low_confidence_self_belief_is_corrected_more_easily() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let tentative = seed
+            .with_self_belief(belief("我说话有点啰嗦", 0.5, 0.2, now), now)
+            .expect("tentative");
+        let settled = seed
+            .with_self_belief(belief("我说话有点啰嗦", 0.5, 0.9, now), now)
+            .expect("settled");
+
+        let evidence = SelfBeliefEvidence::new(
+            SelfBeliefSource::SocialFeedback,
+            0.9,
+            0.9,
+            true,
+            now + chrono::Duration::minutes(1),
+        );
+        let (tentative_after, _) = tentative
+            .revise_self_belief(
+                "我说话有点啰嗦",
+                &evidence,
+                ConfidenceTuning::default(),
+                now + chrono::Duration::minutes(1),
+            )
+            .expect("revised")
+            .expect("belief");
+        let (settled_after, _) = settled
+            .revise_self_belief(
+                "我说话有点啰嗦",
+                &evidence,
+                ConfidenceTuning::default(),
+                now + chrono::Duration::minutes(1),
+            )
+            .expect("revised")
+            .expect("belief");
+
+        // 同一条证据：没把握的那条 value 动得更多（起点相同）。
+        let tentative_belief = tentative_after.belief("我说话有点啰嗦").expect("belief");
+        let settled_belief = settled_after.belief("我说话有点啰嗦").expect("belief");
+        assert!(
+            tentative_belief.value() > settled_belief.value(),
+            "没把握的那条该被同一条证据推得更远：{} vs {}",
+            tentative_belief.value(),
+            settled_belief.value()
+        );
+        // 把握的**增量**更是差着量级：没把握的那条一下子涨了很多，认准的那条几乎不动。
+        assert!(
+            tentative_belief.confidence() - 0.2 > (settled_belief.confidence() - 0.9) * 3.0,
+            "没把握的那条该涨得快得多：{} -> {} vs {} -> {}",
+            0.2,
+            tentative_belief.confidence(),
+            0.9,
+            settled_belief.confidence()
+        );
+    }
+
+    /// **identity 是稳定的那一半：证据改不动它。**
+    #[test]
+    fn evidence_never_touches_identity_or_the_seeded_ground() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let mut current = seed
+            .with_self_belief(belief("我不擅长解释复杂概念", 0.3, 0.3, now), now)
+            .expect("recorded");
+        for index in 0..3 {
+            let evidence = SelfBeliefEvidence::new(
+                SelfBeliefSource::Experience,
+                0.6,
+                0.8,
+                false,
+                now + chrono::Duration::minutes(index + 1),
+            );
+            current = current
+                .revise_self_belief(
+                    "我不擅长解释复杂概念",
+                    &evidence,
+                    ConfidenceTuning::default(),
+                    now + chrono::Duration::minutes(index + 1),
+                )
+                .expect("revised")
+                .expect("belief")
+                .0;
+        }
+        assert_eq!(current.identity(), seed.identity(), "她是谁不由证据改写");
+        assert_eq!(current.traits(), seed.traits(), "人格地基不随看法漂");
+        assert_eq!(current.values(), seed.values());
+        assert_eq!(current.limitations(), seed.limitations());
+    }
+
+    /// 五类来源都收，且各自折到共用的证据词汇（一份权重，一个 owner）。
+    #[test]
+    fn every_update_source_is_accepted_and_mapped() {
+        let now = Utc::now();
+        for (source, expected) in [
+            (SelfBeliefSource::Experience, EvidenceSource::Observation),
+            (
+                SelfBeliefSource::PredictionError,
+                EvidenceSource::PredictionError,
+            ),
+            (SelfBeliefSource::Memory, EvidenceSource::RepeatedEvidence),
+            (
+                SelfBeliefSource::SocialFeedback,
+                EvidenceSource::ExplicitUserInfo,
+            ),
+            (
+                SelfBeliefSource::GoalOutcome,
+                EvidenceSource::PredictionSuccess,
+            ),
+        ] {
+            assert_eq!(source.evidence_source(), expected);
+            let evidence =
+                SelfBeliefEvidence::new(source, 0.7, 0.7, true, now + chrono::Duration::minutes(1));
+            let model = SelfModel::seed_yunxi(now)
+                .with_self_belief(belief("我擅长把话说清楚", 0.5, 0.4, now), now)
+                .expect("recorded");
+            let revised = model
+                .revise_self_belief(
+                    "我擅长把话说清楚",
+                    &evidence,
+                    ConfidenceTuning::default(),
+                    now + chrono::Duration::minutes(1),
+                )
+                .expect("revised");
+            assert!(revised.is_some(), "{:?} 这一路必须能落到看法上", source);
+        }
+    }
+
+    /// 同一句话只留一条看法；没说过的那句不会被一条证据凭空认领。
+    #[test]
+    fn the_same_statement_is_kept_once_and_unknown_statements_are_left_alone() {
+        let now = Utc::now();
+        let seed = SelfModel::seed_yunxi(now);
+        let once = seed
+            .with_self_belief(belief("我记性还行", 0.6, 0.5, now), now)
+            .expect("first");
+        let twice = once
+            .with_self_belief(belief("我记性还行", 0.7, 0.6, now), now)
+            .expect("second");
+        assert_eq!(twice.beliefs().len(), 1, "同一句话只该有一条看法");
+        assert_eq!(
+            twice.belief("我记性还行").expect("belief").value(),
+            0.7,
+            "第二次是替换，不是新增"
+        );
+
+        let evidence = SelfBeliefEvidence::new(
+            SelfBeliefSource::Memory,
+            0.8,
+            0.8,
+            true,
+            now + chrono::Duration::minutes(1),
+        );
+        assert!(
+            twice
+                .revise_self_belief(
+                    "我从没说过的一句话",
+                    &evidence,
+                    ConfidenceTuning::default(),
+                    now + chrono::Duration::minutes(1),
+                )
+                .expect("no error")
+                .is_none(),
+            "没有那句话时不该替她认领"
         );
     }
 }

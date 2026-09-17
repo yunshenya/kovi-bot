@@ -113,6 +113,14 @@ pub struct ThoughtTuning {
     pub attention_pressure: f32,
     /// 压力怎么折进表达冲动（抬多少 `unresolved`）。
     pub expression_gain: f32,
+    /// 念头单独能抬到多高——**它必须低于旁听闸门**。
+    ///
+    /// 0.1 的口径：判定的旁听闸门要求 `unresolved ≥ expectation_pressure_gain`
+    /// （0.15）才会把一句没点她名的话当成"值得考虑"。念头单独抬不过这条线，
+    /// 于是**"她在想这件事"永远不会自己把一句话变成非理不可**——它只能在她本来
+    /// 就该考虑这一轮时（有人点了她、回了她、或未结之事/预期已经把它抬起来）再
+    /// 添一份分量。这正是"Thought 不直接发给用户"在数值上的落点：想，不等于说。
+    pub expression_ceiling: f32,
 }
 
 impl Default for ThoughtTuning {
@@ -130,6 +138,7 @@ impl Default for ThoughtTuning {
             curiosity_floor: 0.6,
             attention_pressure: 0.45,
             expression_gain: 0.5,
+            expression_ceiling: 0.1,
         }
     }
 }
@@ -148,6 +157,7 @@ impl ThoughtTuning {
             ("curiosity_floor", self.curiosity_floor),
             ("attention_pressure", self.attention_pressure),
             ("expression_gain", self.expression_gain),
+            ("expression_ceiling", self.expression_ceiling),
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                 return Err(ThoughtError::OutOfRange { field });
@@ -589,7 +599,8 @@ pub fn expression_pressure_of(
     now: DateTime<Utc>,
     tuning: ThoughtTuning,
 ) -> f32 {
-    (thoughts_pressure(thoughts, now, tuning) * tuning.expression_gain).clamp(0.0, 1.0)
+    let raw = thoughts_pressure(thoughts, now, tuning) * tuning.expression_gain;
+    raw.clamp(0.0, tuning.expression_ceiling.min(1.0))
 }
 
 /// 念头的压力怎么折进表达冲动：抬多少 `unresolved`。
@@ -602,7 +613,7 @@ pub fn expression_pressure(
     now: DateTime<Utc>,
     tuning: ThoughtTuning,
 ) -> f32 {
-    (thoughts.pressure(now, tuning) * tuning.expression_gain).clamp(0.0, 1.0)
+    expression_pressure_of(&thoughts.thoughts, now, tuning)
 }
 
 /// 主题归一化：小写 + 去掉所有空白，用于去重与稳定排序。
@@ -923,6 +934,11 @@ mod tests {
         );
         let pressure = expression_pressure(&set, now(), tuning);
         assert!(pressure > 0.0 && pressure <= 1.0, "压力={pressure}");
+        assert!(
+            pressure <= tuning.expression_ceiling,
+            "念头单独抬不过旁听闸门：{pressure} > {}",
+            tuning.expression_ceiling
+        );
         assert_eq!(
             expression_pressure(&ThoughtSet::new(), now(), tuning),
             0.0,
@@ -967,6 +983,10 @@ mod tests {
             Err(ThoughtError::OutOfRange {
                 field: "expression_gain"
             })
+        );
+        assert!(
+            tuning.expression_ceiling < 0.15,
+            "念头单独能抬到的高度必须低于旁听闸门（expectation_pressure_gain）"
         );
         // 主题空的念头不是念头。
         assert_eq!(

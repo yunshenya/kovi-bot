@@ -786,4 +786,39 @@ mod tests {
         let attempt = attempt_from_intent(&use_tool, &result).expect("attempt");
         assert_eq!(attempt.tool(), "time.now");
     }
+
+    /// **念头进的是工作记忆，不是输出。**
+    ///
+    /// 它和"这一趟任务做过什么"分开存：模型因此看得到她在想什么，而"她在想"
+    /// 本身不是一条要发出去的消息。
+    #[test]
+    fn thoughts_ride_along_with_the_task_working_memory() {
+        let now = Utc::now();
+        let tuning = crate::ThoughtTuning::default();
+        let mut set = crate::ThoughtSet::new();
+        for (source, subject) in [
+            (crate::ThoughtSource::MemoryRecall, "她说过那本书很难读"),
+            (crate::ThoughtSource::OpenLoop, "他答应今晚回话"),
+        ] {
+            set.insert(
+                crate::Thought::new(source, subject, 0.8, 1.0, now, None).expect("thought"),
+                now,
+                tuning,
+            );
+        }
+
+        let mut working = PlannerWorkingMemory::default();
+        assert!(working.is_empty(), "一开始工作记忆是空的");
+        assert_eq!(working.record_thoughts(&set), 2);
+        assert_eq!(working.thoughts().len(), 2);
+        assert!(
+            working.is_empty(),
+            "念头不是步骤：它不该让「这一趟任务做过什么」看起来有内容"
+        );
+        assert_eq!(working.entries().len(), 0);
+
+        // 再装一次是替换而不是累加：工作记忆窗口里只有她此刻在想的事。
+        assert_eq!(working.record_thoughts(&crate::ThoughtSet::new()), 0);
+        assert!(working.thoughts().is_empty());
+    }
 }

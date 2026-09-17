@@ -56,8 +56,16 @@
 //! （见 [`attention::AttentionDisposition`]），永远不会把它抬到 `MustHandle`——
 //! 那一路是"这话是冲她说的"独占的。
 //!
-//! 这一阶段（Phase 5）**不引入** SelfModel / Thought：自我模型与"她自己在想什么"
-//! 是另外两件事，混进这条链只会让四者边界重新变糊。
+//! Phase 5 曾写下"不引入 SelfModel / Thought"——那时它们会把这四者边界搅糊。
+//! Phase 7 把它们补上了，各自有明确的落点，边界因此没有被重新搅糊：
+//!
+//! - **Thought**（[`thought`]）是一条**从已有状态里折出来**的认知项，七类来源封闭、
+//!   有显著度与寿命，**由纯函数产生、不经模型**；它走
+//!   `Thought → WorkingMemory → Attention → （可能）ExpressionDrive → Executive`，
+//!   永不直接变成一条消息。
+//! - **SelfModel** 分成两半：稳定的 [`mind::self_model::SelfIdentity`]（她是谁，
+//!   证据改不动）与动态的 [`mind::self_model::SelfBelief`]（她到现在为止觉得自己
+//!   是什么样，带 value + confidence + evidence + updated_at，会被新证据修正）。
 //!
 //! # 置信度：`value + confidence + evidence + updated_at`
 //!

@@ -474,6 +474,12 @@ pub struct CognitiveParameters {
     pub trait_influence: f32,
     /// 每一条尚未结算的预期贡献多少"未闭合"感。
     pub expectation_pressure_gain: f32,
+    /// 念头单独能把 `unresolved` 抬到多高（**必须低于 [`Self::expectation_pressure_gain`]**）。
+    ///
+    /// 这条上限属于表达判定，不属于念头自己：调用方就算塞进来一个更大的读数，
+    /// 也推不过旁听闸门。于是"她在想这件事"**永远不能自己**把一句没点她名的话
+    /// 变成值得考虑——它只能在她本来就该考虑这一轮时添一份分量。
+    pub thought_pressure_ceiling: f32,
     /// 预期最多贡献到多少（再多也不该压过一件真正被激活的未结之事）。
     pub expectation_pressure_ceiling: f32,
     /// 每一件**未完成的目标**给"未结之事"加多少。
@@ -524,6 +530,7 @@ impl Default for CognitiveParameters {
             initiative_idle_weight: 0.3,
             trait_influence: 0.4,
             expectation_pressure_gain: 0.15,
+            thought_pressure_ceiling: 0.1,
             expectation_pressure_ceiling: 0.4,
             goal_pressure_gain: 0.15,
             goal_pressure_ceiling: 0.3,
@@ -576,6 +583,7 @@ impl CognitiveParameters {
             ("initiative_idle_weight", self.initiative_idle_weight),
             ("trait_influence", self.trait_influence),
             ("expectation_pressure_gain", self.expectation_pressure_gain),
+            ("thought_pressure_ceiling", self.thought_pressure_ceiling),
             (
                 "expectation_pressure_ceiling",
                 self.expectation_pressure_ceiling,
@@ -1908,7 +1916,11 @@ fn drive_of(
         .max(goal_pressure)
         .max(initiative_unresolved)
         .max(input.prediction_pressure.clamp(0.0, 1.0))
-        .max(input.thought_pressure.clamp(0.0, 1.0))
+        .max(
+            input
+                .thought_pressure
+                .clamp(0.0, params.thought_pressure_ceiling),
+        )
         .clamp(0.0, 1.0);
 
     let warmth = input
@@ -2322,6 +2334,67 @@ mod tests {
     ) -> OpenLoopActivation {
         OpenLoopActivation::new(open_loop_id, activation, due, None, "那件事")
             .expect("valid activation")
+    }
+
+    /// **念头会推动表达冲动——但只推动一个因子，不替她决定。**
+    ///
+    /// 同一句话、同一份状态，只多了一份念头压力：`unresolved` 抬起来、冲动更强，
+    /// 但判定仍然是判定（旁听的那句话该沉默还是沉默，模型该不该被叫醒仍由
+    /// 阈值与 Executive 说了算）。
+    #[test]
+    fn a_thought_pressure_moves_the_drive_but_not_the_decision() {
+        let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
+        let activations = Vec::new();
+        let baseline = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
+
+        let mut with_thoughts = input(&event, &activations);
+        with_thoughts.thought_pressure = 0.7;
+        let pushed = ExpressionSystem::with_defaults()
+            .assess(&with_thoughts, crate::ExpressionVerdict::Approve);
+
+        assert!(
+            pushed.impulse().drive().unresolved > baseline.impulse().drive().unresolved,
+            "念头该把 unresolved 抬起来：{} vs {}",
+            pushed.impulse().drive().unresolved,
+            baseline.impulse().drive().unresolved
+        );
+        assert!(pushed.impulse().strength() > baseline.impulse().strength());
+        // 理由里有它一档，读日志的人知道她为什么忽然想说话。
+        assert!(
+            pushed
+                .reasons()
+                .contains(&ExpressionReasonTag::ThoughtPending),
+            "{:?}",
+            pushed.reasons()
+        );
+        // **但它不改变"该不该说"这件事的性质**：两边都还是同一个判定路径的产物。
+        assert_eq!(
+            pushed.is_speak(),
+            baseline.is_speak(),
+            "多想了点事不该把沉默变成开口"
+        );
+    }
+
+    /// **念头不会自动导致发送**：旁听的一句话，哪怕她正被念头推着，也不叫模型。
+    ///
+    /// 这是"Thought 不直接发给用户"在表达这一层的落点：念头抬的是因子，判定与
+    /// Executive 仍然挡在模型与动作前面。
+    #[test]
+    fn thoughts_alone_never_call_the_model_for_ambient_chatter() {
+        let event = message_event(crate::ConversationKind::Group, false, false, "哈哈哈");
+        let activations = Vec::new();
+        let mut view = input(&event, &activations);
+        view.thought_pressure = 0.9;
+        let assessment =
+            ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
+        assert!(
+            !assessment.decision().calls_the_model(),
+            "光有念头不该让一句旁听闲聊变成一次模型调用：{:?}",
+            assessment.decision()
+        );
     }
 
     #[test]
