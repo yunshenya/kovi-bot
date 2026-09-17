@@ -1393,6 +1393,22 @@ pub(crate) fn render_world_context(snapshot: &yunxi_core::WorldModelSnapshot) ->
     {
         parts.push("发消息的主机都不可用".to_owned());
     }
+    // **她刚看到的**：观察账本进决策回路的唯一入口。
+    //
+    // 在此之前观察记下来就没有读者——模型看到的世界那一段只有场合与情境。这里
+    // 只说事实与"有没有相反的说法"，不给数字、不给结论：有争议时她该说"我看到
+    // 的是……"，而不是把话说完。
+    for observation in snapshot.recent_observations() {
+        let content = truncate_chars(observation.content(), 48);
+        if content.trim().is_empty() {
+            continue;
+        }
+        if observation.is_contested() {
+            parts.push(format!("她看到「{content}」，但这件事上还有相反的说法"));
+        } else {
+            parts.push(format!("她看到「{content}」"));
+        }
+    }
     if parts.is_empty() {
         return String::new();
     }

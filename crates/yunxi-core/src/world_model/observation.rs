@@ -534,6 +534,211 @@ impl Observation {
     }
 }
 
+/// 一条观察进快照时的样子（有界、可读、带争议读数）。
+///
+/// 观察在此之前**没有任何读者**：记下来、刷新、落库、过期，但模型与她的状态页都
+/// 看不到它。它是"她看到了什么"的唯一结构化载体，缺了这一跳，"观察 → 证据"这条
+/// 链在决策回路里是断的。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationSnapshot {
+    id: super::ObservationId,
+    scope: WorldScope,
+    kind: ObservationKind,
+    source: ObservationSource,
+    content: String,
+    confidence: f32,
+    effective_confidence: f32,
+    /// 同一作用域里支持这条主张的分量。
+    support: f32,
+    /// 反对它的分量。
+    against: f32,
+    observed_at: DateTime<Utc>,
+    freshness: super::Freshness,
+}
+
+impl ObservationSnapshot {
+    pub(super) fn from_observation(
+        observation: &Observation,
+        support: ObservationSupport,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: observation.id(),
+            scope: observation.scope(),
+            kind: observation.kind(),
+            source: observation.source(),
+            content: observation.payload().content().to_owned(),
+            confidence: observation.confidence(),
+            effective_confidence: observation.effective_confidence(),
+            support: support.support(),
+            against: support.against(),
+            observed_at: observation.observed_at(),
+            freshness: observation.freshness_at(now),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), WorldValidationError> {
+        super::common::validate_unit(self.confidence, "snapshot observation confidence")?;
+        super::common::validate_unit(
+            self.effective_confidence,
+            "snapshot observation effective confidence",
+        )?;
+        super::common::validate_unit(self.support, "snapshot observation support")?;
+        super::common::validate_unit(self.against, "snapshot observation against")?;
+        super::common::validate_text(self.content.clone(), "snapshot observation content")?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> super::ObservationId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> WorldScope {
+        self.scope
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ObservationKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> ObservationSource {
+        self.source
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    #[must_use]
+    pub const fn confidence(&self) -> f32 {
+        self.confidence
+    }
+
+    #[must_use]
+    pub const fn effective_confidence(&self) -> f32 {
+        self.effective_confidence
+    }
+
+    #[must_use]
+    pub const fn support(&self) -> f32 {
+        self.support
+    }
+
+    #[must_use]
+    pub const fn against(&self) -> f32 {
+        self.against
+    }
+
+    /// 这件事有相反的说法吗（读的人凭它决定要不要把话说满）。
+    #[must_use]
+    pub fn is_contested(&self) -> bool {
+        self.against > 0.0
+    }
+
+    #[must_use]
+    pub const fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+
+    #[must_use]
+    pub const fn freshness(&self) -> super::Freshness {
+        self.freshness
+    }
+}
+
+/// **一条命题两侧的分量**：支持它的观察有多重、反对它的观察有多重。
+///
+/// 每条观察自己已经带够了信息（来源权重 × 置信度，见
+/// [`Observation::effective_confidence`]），这里只回答"同一件事的正反两种说法各
+/// 积了多少证据"。累加用**饱和**而不是求和：`1 - Π(1 - q)`——三条各 0.3 的观察
+/// 合起来约 0.66，再多也到不了 1。证据再多也不该让一个判断变得不可动摇。
+///
+/// 只有**明确对立**的说法才算反对（`mind::explicitly_opposes` 的立场词表：
+/// 可靠/不可靠、有价值/没价值这种），"另一件不相干的事"既不加支持也不加反对。
+/// 这一条很重要：世界模型里同时躺着几十条互不相干的观察，把它们都算成"互相冲突"
+/// 等于没有信息。
+///
+/// **词表之外的语义冲突不在这里猜。** 一条"服务器恢复了"与一条"服务器没恢复"在
+/// 词表里不算明确对立——那种判断需要语义理解，交给读这两条的人（模型）自己看；
+/// 这个函数只回答"有没有**说得出口的**相反说法"。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObservationSupport {
+    support: f32,
+    against: f32,
+}
+
+impl ObservationSupport {
+    #[must_use]
+    pub fn new(support: f32, against: f32) -> Self {
+        Self {
+            support: clamp_unit(support),
+            against: clamp_unit(against),
+        }
+    }
+
+    /// 支持这一侧的分量。
+    #[must_use]
+    pub const fn support(self) -> f32 {
+        self.support
+    }
+
+    /// 反对这一侧的分量。
+    #[must_use]
+    pub const fn against(self) -> f32 {
+        self.against
+    }
+
+    /// 净值（`-1..=1`）：她手上有相反的证据时是负的。
+    #[must_use]
+    pub fn net(self) -> f32 {
+        (self.support - self.against).clamp(-1.0, 1.0)
+    }
+
+    /// **这件事有相反的说法吗。**
+    ///
+    /// 读的人（模型或她的状态页）凭这一个判断就知道"要不要把话说满"：有争议时
+    /// 该说"我看到的是……"而不是断言。
+    #[must_use]
+    pub fn is_contested(self) -> bool {
+        self.against > 0.0
+    }
+}
+
+/// 把一批观察按其与 `proposition` 的关系折成 [`ObservationSupport`]。
+///
+/// `observations` 应当是**同一作用域**里的那些（调用方按 scope 过滤），
+/// `proposition` 是被读的那条主张的正文。
+#[must_use]
+pub fn observation_support(observations: &[Observation], proposition: &str) -> ObservationSupport {
+    let mut support = 1.0_f32;
+    let mut against = 1.0_f32;
+    let mut supported = false;
+    let mut opposed = false;
+    for observation in observations {
+        let content = observation.payload().content();
+        let weight = observation.effective_confidence().clamp(0.0, 1.0);
+        if weight <= 0.0 {
+            continue;
+        }
+        if content.trim() == proposition.trim() {
+            support *= 1.0 - weight;
+            supported = true;
+        } else if crate::mind::explicitly_opposes(proposition, content) {
+            against *= 1.0 - weight;
+            opposed = true;
+        }
+    }
+    ObservationSupport::new(
+        if supported { 1.0 - support } else { 0.0 },
+        if opposed { 1.0 - against } else { 0.0 },
+    )
+}
+
 /// 两个过期时刻里更晚的那个，`None`（不过期）视为最晚。
 fn later_expiry(
     existing: Option<DateTime<Utc>>,

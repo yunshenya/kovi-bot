@@ -128,8 +128,9 @@ pub use ids::{
 };
 pub use observation::{
     MAX_OBSERVATION_PAYLOAD_BYTES, MAX_OBSERVATION_PAYLOAD_CHARS, MAX_OBSERVATIONS_PER_EVENT,
-    Observation, ObservationDraft, ObservationKind, ObservationPayload, ObservationSource,
-    ObservationSourceReliability, observation_fingerprint,
+    Observation, ObservationDraft, ObservationKind, ObservationPayload, ObservationSnapshot,
+    ObservationSource, ObservationSourceReliability, ObservationSupport, observation_fingerprint,
+    observation_support,
 };
 pub use prediction::{
     MAX_PREDICTED_OUTCOMES, MAX_RUNTIME_PREDICTION_ERRORS, MAX_RUNTIME_PREDICTIONS, OutcomeKind,
@@ -350,6 +351,12 @@ pub mod limits {
     /// Maximum situations surfaced in one snapshot (v4 §65).
     pub const MAX_SITUATIONS_PER_SNAPSHOT: usize = 8;
     pub const MAX_HYPOTHESES_PER_SNAPSHOT: usize = 8;
+    /// 一次快照最多带几条"她刚看到的"观察。
+    ///
+    /// 3 条的口径：够回答"她眼前这件事有没有相反的说法"，又不至于把世界那一段
+    /// 变成一份流水账。真正的证据账本在 `yunxi_world_observations`，这里只带
+    /// 最该被看见的那几条。
+    pub const MAX_OBSERVATIONS_PER_SNAPSHOT: usize = 3;
     /// Maximum causal relations surfaced in one snapshot (v4 §65).
     pub const MAX_CAUSAL_PER_SNAPSHOT: usize = 8;
     /// Maximum timeline entries surfaced in one snapshot (v4 §65).
@@ -1639,6 +1646,65 @@ mod tests {
             "最久没更新的那个应当被淘汰"
         );
         world.validate().expect("valid");
+    }
+
+    /// **观察进快照，而且带着"有没有相反的说法"。**
+    ///
+    /// 这是观察账本唯一的读者入口：在此之前它记下来、刷新、落库、过期，却从来不
+    /// 影响任何判断（Hypothesis 那条链删掉之后，连名义上的消费者都没有了）。
+    #[test]
+    fn recent_observations_reach_the_snapshot_with_their_contested_reading() {
+        let now = Utc::now();
+        let mut world = WorldModel::new();
+        // 正反两种说法用的是**明确对立**的词（`explicitly_opposes` 的立场词表）：
+        // 更细的语义冲突没有词表可依，那种情况留给读这两条的人自己判断。
+        world
+            .observe(observation(WorldScope::Global, "这个工具很可靠", now))
+            .expect("obs");
+        world
+            .observe(observation(WorldScope::Global, "这个工具不可靠", now))
+            .expect("obs");
+        let snapshot = world
+            .snapshot_for(&WorldSnapshotContext::new(now))
+            .expect("snapshot");
+        let observations = snapshot.recent_observations();
+        assert_eq!(observations.len(), 2, "两条都在（冲突的证据不该被合并）");
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.is_contested()),
+            "正反两种说法都该看到对方：{observations:?}"
+        );
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.against() > 0.0),
+            "反对分量必须真的算出来"
+        );
+    }
+
+    /// 不相干的观察既不加支持也不加反对——世界模型里躺着几十条互不相干的事，
+    /// 把它们都算成"互相冲突"等于没有信息。
+    #[test]
+    fn unrelated_observations_are_not_treated_as_conflicting() {
+        let now = Utc::now();
+        let mut world = WorldModel::new();
+        world
+            .observe(observation(WorldScope::Global, "这个工具很可靠", now))
+            .expect("obs");
+        world
+            .observe(observation(WorldScope::Global, "今天天气不错", now))
+            .expect("obs");
+        let snapshot = world
+            .snapshot_for(&WorldSnapshotContext::new(now))
+            .expect("snapshot");
+        assert!(
+            snapshot
+                .recent_observations()
+                .iter()
+                .all(|observation| !observation.is_contested()),
+            "不相干的观察不该互相算成冲突"
+        );
     }
 
     #[test]

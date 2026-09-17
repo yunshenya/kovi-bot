@@ -3,6 +3,7 @@
 
 use super::entity::{EntityKind, EntityState, StateProperty};
 use super::environment::{ServiceHealth, ToolHealth};
+use super::observation::{Observation, ObservationSnapshot, observation_support};
 use super::situation::Situation;
 use super::social_scene::SocialSceneState;
 use super::temporal::{Freshness, TimeInterval, WorldRef};
@@ -18,6 +19,7 @@ pub const MAX_CONTEXT_OPEN_LOOPS: usize = 8;
 /// Configurable caps for one snapshot (v4 §65).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSnapshotLimits {
+    observations: usize,
     entities: usize,
     situations: usize,
     causal: usize,
@@ -28,6 +30,7 @@ pub struct WorldSnapshotLimits {
 impl Default for WorldSnapshotLimits {
     fn default() -> Self {
         Self {
+            observations: limits::MAX_OBSERVATIONS_PER_SNAPSHOT,
             entities: limits::MAX_ENTITIES_PER_SNAPSHOT,
             situations: limits::MAX_SITUATIONS_PER_SNAPSHOT,
             causal: limits::MAX_CAUSAL_PER_SNAPSHOT,
@@ -39,6 +42,7 @@ impl Default for WorldSnapshotLimits {
 
 impl WorldSnapshotLimits {
     pub fn new(
+        observations: usize,
         entities: usize,
         situations: usize,
         causal: usize,
@@ -46,6 +50,7 @@ impl WorldSnapshotLimits {
         uncertainties: usize,
     ) -> Result<Self, WorldValidationError> {
         let limits = Self {
+            observations,
             entities,
             situations,
             causal,
@@ -93,6 +98,11 @@ impl WorldSnapshotLimits {
             }
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub const fn observations(&self) -> usize {
+        self.observations
     }
 
     #[must_use]
@@ -855,6 +865,8 @@ impl CausalRelationSnapshot {
 /// The bounded relevance-filtered view handed to the planner/executive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldModelSnapshot {
+    /// **她刚看到了什么**（有界、带争议读数）。
+    recent_observations: Vec<ObservationSnapshot>,
     entities: Vec<EntityStateSnapshot>,
     situations: Vec<SituationSnapshot>,
     causal: Vec<CausalRelationSnapshot>,
@@ -868,6 +880,16 @@ pub struct WorldModelSnapshot {
 impl WorldModelSnapshot {
     pub fn validate(&self) -> Result<(), WorldValidationError> {
         let limits = WorldSnapshotLimits::default();
+        if self.recent_observations.len() > limits.observations() {
+            return Err(WorldValidationError::TooManyItems {
+                field: "snapshot observations",
+                length: self.recent_observations.len(),
+                maximum: limits.observations(),
+            });
+        }
+        for observation in &self.recent_observations {
+            observation.validate()?;
+        }
         if self.entities.len() > limits.entities() {
             return Err(WorldValidationError::TooManyItems {
                 field: "snapshot entities",
@@ -920,6 +942,12 @@ impl WorldModelSnapshot {
             return Err(WorldValidationError::ZeroVersion);
         }
         Ok(())
+    }
+
+    /// 最该被看见的那几条观察（按有效置信度与新鲜度取，有界）。
+    #[must_use]
+    pub fn recent_observations(&self) -> &[ObservationSnapshot] {
+        &self.recent_observations
     }
 
     #[must_use]
@@ -1047,6 +1075,36 @@ pub(super) fn build_snapshot(
         .take(limits.situations())
         .map(|situation| situation.id())
         .collect();
+    // **她刚看到的**：与这一轮上下文同作用域、没过期，按有效置信度与新鲜度取前几条。
+    // 每条都带上"支持 / 反对"两侧的分量——同一件事有相反说法时，读的人（模型或
+    // 她的状态页）该知道要不要把话说满。
+    let scoped_observations: Vec<&Observation> = world
+        .observations()
+        .iter()
+        .filter(|observation| {
+            context.matches_scope(observation.scope())
+                && observation.freshness_at(now) != Freshness::Expired
+        })
+        .collect();
+    let observed: Vec<Observation> = scoped_observations.iter().map(|o| (*o).clone()).collect();
+    let mut recent: Vec<&Observation> = scoped_observations.clone();
+    recent.sort_by(|left, right| {
+        right
+            .effective_confidence()
+            .total_cmp(&left.effective_confidence())
+            .then_with(|| right.observed_at().cmp(&left.observed_at()))
+    });
+    let recent_observations = recent
+        .into_iter()
+        .take(limits.observations())
+        .map(|observation| {
+            // 争议读数按**这一作用域里全部观察**算（不是只看进快照的那三条）：
+            // "有没有相反的说法"要问整本账，而不是问被截断后的那一段。
+            let support = observation_support(&observed, observation.payload().content());
+            ObservationSnapshot::from_observation(observation, support, now)
+        })
+        .collect();
+
     let situation_snapshots = situations
         .into_iter()
         .take(limits.situations())
@@ -1136,6 +1194,7 @@ pub(super) fn build_snapshot(
         .collect();
 
     let snapshot = WorldModelSnapshot {
+        recent_observations,
         entities: entity_snapshots,
         situations: situation_snapshots,
         causal,
