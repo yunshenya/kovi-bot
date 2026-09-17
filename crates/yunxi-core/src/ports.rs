@@ -151,6 +151,9 @@ fn unavailable_goal_store<'a, T>() -> GoalStoreFuture<'a, T> {
 /// unavailable adapters so a standalone fake runtime only needs a model.
 pub struct CoreServices {
     pub memory: Arc<dyn MemoryStore>,
+    /// 近期事件痕迹那本账（见 [`crate::memory_trace`]）。与 `memory` 是两本账：
+    /// 一个是"最近老在发生什么"，一个是"她记得什么"。
+    pub memory_traces: Arc<dyn crate::MemoryTraceStore>,
     pub identity: Arc<dyn IdentityStore>,
     pub conversation_members: Arc<dyn ConversationMemberStore>,
     pub open_loops: Arc<dyn OpenLoopStore>,
@@ -186,6 +189,7 @@ impl CoreServices {
     pub fn new(model: Arc<dyn ModelBackend>) -> Self {
         Self {
             memory: Arc::new(UnavailableMemoryStore),
+            memory_traces: Arc::new(UnavailableMemoryTraceStore),
             identity: Arc::new(UnavailableIdentityStore),
             conversation_members: Arc::new(UnavailableConversationMemberStore),
             open_loops: Arc::new(UnavailableOpenLoopStore),
@@ -206,6 +210,12 @@ impl CoreServices {
     }
 
     #[must_use]
+    /// 装上痕迹那本账。
+    pub fn with_memory_traces(mut self, traces: Arc<dyn crate::MemoryTraceStore>) -> Self {
+        self.memory_traces = traces;
+        self
+    }
+
     pub fn with_memory(mut self, memory: Arc<dyn MemoryStore>) -> Self {
         self.memory = memory;
         self
@@ -432,6 +442,9 @@ impl OpenLoopStoreError {
     }
 }
 
+pub type MemoryTraceStoreFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, crate::TraceError>> + Send + 'a>>;
+
 pub type MemoryStoreFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, MemoryStoreError>> + Send + 'a>>;
 
@@ -481,6 +494,34 @@ impl std::fmt::Display for UnavailablePortError {
 impl StdError for UnavailablePortError {}
 
 #[derive(Debug)]
+/// 痕迹的兜底端口：没接痕迹存储的宿主照样跑，只是不留痕。
+///
+/// 它**不报错**：痕迹是"更懂她"的加分项，不是她能不能回话的前提。没接这个端口
+/// 的宿主会退化成"只按这一轮编码"，那是接线之前的行为，不是故障。
+pub struct UnavailableMemoryTraceStore;
+
+impl crate::memory_trace::MemoryTraceStore for UnavailableMemoryTraceStore {
+    fn list<'a>(
+        &'a self,
+        _scopes: &'a [MemoryScope],
+        _since: chrono::DateTime<chrono::Utc>,
+        _limit: usize,
+    ) -> MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert<'a>(
+        &'a self,
+        _trace: &'a crate::MemoryTrace,
+    ) -> MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+        Box::pin(async { Err(crate::TraceError::Store("没有痕迹存储".to_owned())) })
+    }
+
+    fn delete(&self, _scope: MemoryScope, _key: &str) -> MemoryTraceStoreFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
 struct UnavailableMemoryStore;
 
 impl MemoryStore for UnavailableMemoryStore {

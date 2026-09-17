@@ -1018,6 +1018,15 @@ pub struct EncodingTuning {
     /// 重复一次把强度打掉多少（重复的事不值得反复记）。
     pub repetition_discount: f32,
     /// 强度 1.0 对应的落库重要度。
+    ///
+    /// **刻意低于 [`MEMORY_PROTECTED_IMPORTANCE`]。** 那一条线是"永远不该忘"，
+    /// 而**一次经历再重也不该自动变成永远不忘**——不管它当时多震撼，它仍然
+    /// 应该随时间淡下去。要够到保护线只有一条路：**反复强化**
+    /// （[`crate::reinforced_strength`]）。那正是"重复比单次更值得记"这条
+    /// 口径在数字上的落点。
+    ///
+    /// 唯一的例外是 [`remember_standing_requirement`]：长期要求是**她被人明确
+    /// 要求一直遵守**的事，它不走编码判据、直接取保护档，那是另一回事。
     pub max_importance: u8,
     /// 强度刚好跨过门槛时对应的落库重要度。
     pub min_importance: u8,
@@ -1038,7 +1047,7 @@ impl Default for EncodingTuning {
             relationship_weight: 0.1,
             encoding_threshold: 0.34,
             repetition_discount: 0.35,
-            max_importance: 80,
+            max_importance: 65,
             min_importance: 20,
         }
     }

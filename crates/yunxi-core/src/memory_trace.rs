@@ -1,0 +1,917 @@
+//! 记忆痕迹：attention 与长期固化**之间**的那一层。
+//!
+//! # 三层，三个不同的量
+//!
+//! 在此之前 Core 只有两层：注意到的、和已经变成长期记忆的。中间那一层缺失的
+//! 后果是"重复"看不见——`EncodingTuning` 里那个重复折扣只能从 32 条会话窗口里
+//! 数，"他这一个月老是这样"这种判断根本没有依据。
+//!
+//! 现在分成三件**不同**的东西，各有各的时间尺度：
+//!
+//! | 量 | 含义 | 时间尺度 | 升格后 |
+//! |---|---|---|---|
+//! | [`MemoryTrace::activation`] | 近期事件痕迹的累计 | 天级 | **清零**（条目保留）|
+//! | [`Memory::importance`](crate::Memory) | 长期稳定程度 | 半年~年级 | **继承**编码强度，再自己衰减 |
+//! | 召回可见性 | 此刻有没有被想起来 | 分钟~小时级 | 由召回复位/抬升 |
+//!
+//! **升格不等于永久满值**，长期记忆也不靠原痕迹活着：痕迹清零之后它照样在，
+//! 只是靠 [`decayed_strength`] 慢慢淡下去。
+//!
+//! # 判据只有一个数
+//!
+//! `activation` 每次吸收**累加**当前这次经历的 [`EncodingStrength`]，并按
+//! [`crate::exponential_retention`]（和情绪漂移、预期误差余压**同一个公式**）
+//! 随时间衰减。到 [`TraceTuning::promotion_threshold`] 就升格。
+//!
+//! 一个机制同时表达了两件事：**重复**（累加）与**新鲜**（衰减）。所以
+//! **不需要**"N 次"或"N 天窗口"那样的额外判据——没有第二个数要调。
+//!
+//! 而且 `promotion_threshold ≤ 1.0`（有校验）：一次足够重的经历**一次就能过线**，
+//! 不会被"必须攒几次"卡住。轻的经历才需要攒。
+//!
+//! # 已经升格过的痕迹走强化，不走复制
+//!
+//! 一条痕迹升格之后**保留**（`activation` 清零、记下 `promoted` 指向那条记忆）。
+//! 之后再遇到同类事时，吸收的结果是 [`TraceAbsorption::Reinforced`]——它说的是
+//! "把那条已有的记忆抬一档"，而不是"再写一条"。这既让"他老是这样"看得见，
+//! 也避免每次重复都产生一条重复记忆。
+
+use crate::identity::MemoryId;
+use crate::memory::{
+    EncodingEvidence, EncodingStrength, EncodingTuning, MemoryDraft, MemoryKind, MemoryScope,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thiserror::Error;
+
+/// 痕迹键的字符上界。
+pub const MAX_MEMORY_TRACE_KEY_CHARS: usize = 128;
+/// 痕迹摘要的字符上界（它是**模型给的措辞**，不是 Core 编的）。
+pub const MAX_MEMORY_TRACE_SUMMARY_CHARS: usize = 512;
+/// 一次列取最多带回多少条痕迹。
+pub const MAX_MEMORY_TRACE_LIST: usize = 256;
+/// 一次吸收最多把长期记忆的强度抬多少。
+pub const MAX_REINFORCEMENT_GAIN: u8 = 20;
+
+/// 痕迹这一层的判据表。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TraceTuning {
+    /// 升格门槛。
+    ///
+    /// **必须 `≤ 1.0`**：一次足够重的经历（`EncodingStrength` 到 1.0 的那种）
+    /// 要能**一次过线**，而不是被"必须攒几次"卡住。轻的经历才需要攒。
+    /// 校验会拒掉大于 1 的值——那等于说"再重的事也得来两次"。
+    pub promotion_threshold: f32,
+    /// `activation` 朝零衰减的半衰期。
+    ///
+    /// 天级：三天前那次与今天这次，各算一半。这是"最近"与"很久以前"的
+    /// 唯一区分手段——刻意没有"N 天窗口"那样的硬边界。
+    pub activation_half_life: Duration,
+    /// `activation` 的累计上限。
+    ///
+    /// 它防的是"长期不结算"：没有上限时一条痕迹会一路攒到很大，之后任何一次
+    /// 轻微同类事件都会把它推过门槛。有上限则最多相当于一次满强度经历。
+    pub max_activation: f32,
+    /// 防抖窗口：这么短时间内的同类事件不再累加。
+    ///
+    /// 群里连着刷三句相似的话是一次事件，不是三次。
+    pub debounce: Duration,
+    /// 长期记忆强度的半衰期。
+    ///
+    /// Core 只提供**规则**（[`decayed_strength`]），在谁身上按什么节拍执行是
+    /// 宿主的事——它已经有自己的保留期清理（`memory_store::cleanup`），
+    /// 在那里顺带做最省事。
+    pub memory_strength_half_life: Duration,
+}
+
+impl Default for TraceTuning {
+    /// 口径：**门槛 0.9 让"一次很重的事"过线、让"三次一般的事"过线。**
+    ///
+    /// - 一次强度 1.0 的经历 → `activation` 1.0 ≥ 0.9 → 立刻升格；
+    /// - 一次强度 0.35 的平常事 → 要连着三次（且都在半衰期内）才够；
+    /// - 三个月前零星出现的四件事 → 早衰减掉了，不会"迟早必然升格"。
+    ///
+    /// 强度半衰期 180 天：一条长期记忆在没有后续强化的情况下，半年掉一半。
+    /// 它比保留期长得多，所以"淡忘"发生在"删除"之前——那才是记忆该有的样子。
+    fn default() -> Self {
+        Self {
+            promotion_threshold: 0.9,
+            activation_half_life: Duration::from_secs(3 * 24 * 60 * 60),
+            max_activation: 1.5,
+            debounce: Duration::from_secs(5 * 60),
+            memory_strength_half_life: Duration::from_secs(180 * 24 * 60 * 60),
+        }
+    }
+}
+
+impl TraceTuning {
+    pub fn validate(self) -> Result<(), TraceTuningError> {
+        if !self.promotion_threshold.is_finite()
+            || self.promotion_threshold <= 0.0
+            || self.promotion_threshold > 1.0
+        {
+            // > 1.0 等于"再重的事也得来两次"，与"单次高强度可一次过线"冲突。
+            return Err(TraceTuningError::ThresholdAboveSingleObservation);
+        }
+        if !self.max_activation.is_finite() || self.max_activation < self.promotion_threshold {
+            return Err(TraceTuningError::MaxBelowThreshold);
+        }
+        for (field, value) in [
+            ("activation_half_life", self.activation_half_life),
+            ("debounce", self.debounce),
+            ("memory_strength_half_life", self.memory_strength_half_life),
+        ] {
+            if value.is_zero() {
+                return Err(TraceTuningError::ZeroDuration { field });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum TraceTuningError {
+    #[error(
+        "trace `promotion_threshold` must be within 0..=1: above 1 a single maximal experience could never promote"
+    )]
+    ThresholdAboveSingleObservation,
+    #[error("trace `max_activation` must be at least `promotion_threshold`")]
+    MaxBelowThreshold,
+    #[error("trace tuning `{field}` must be greater than zero")]
+    ZeroDuration { field: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TraceError {
+    #[error("memory trace key is empty or longer than {MAX_MEMORY_TRACE_KEY_CHARS} characters")]
+    InvalidKey,
+    #[error("memory trace summary is empty or too long")]
+    InvalidSummary,
+    #[error("memory trace belongs to a different scope than the observation")]
+    ScopeMismatch,
+    #[error("memory trace version conflicts with the stored one")]
+    Conflict,
+    #[error("memory trace store failed: {0}")]
+    Store(String),
+}
+
+/// 一条**近期事件痕迹**。
+///
+/// 它是"这件事最近老在发生"的载体，不是一条记忆：它不进召回池，也不出现在
+/// 提示词里。升格之后它仍然留着（`activation` 清零、[`Self::promoted`] 指向
+/// 那条长期记忆），因为"他老是这样"这个判断需要它。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryTrace {
+    scope: MemoryScope,
+    key: String,
+    /// 最近一次的措辞。**由模型组织**（和长期记忆的内容同一条分工），
+    /// Core 只做有界检查。
+    summary: String,
+    /// 这一片痕迹会升格成什么类别。
+    kind: MemoryKind,
+    activation: f32,
+    reinforcements: u32,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    /// 已经升格出来的那条长期记忆。
+    promoted: Option<MemoryId>,
+    version: u64,
+}
+
+impl MemoryTrace {
+    pub fn new(
+        scope: MemoryScope,
+        key: impl Into<String>,
+        summary: impl Into<String>,
+        kind: MemoryKind,
+        now: DateTime<Utc>,
+    ) -> Result<Self, TraceError> {
+        let key = validate_key(key.into())?;
+        let summary = validate_summary(summary.into())?;
+        Ok(Self {
+            scope,
+            key,
+            summary,
+            kind,
+            activation: 0.0,
+            reinforcements: 0,
+            first_seen: now,
+            last_seen: now,
+            promoted: None,
+            version: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        scope: MemoryScope,
+        key: impl Into<String>,
+        summary: impl Into<String>,
+        kind: MemoryKind,
+        activation: f32,
+        reinforcements: u32,
+        first_seen: DateTime<Utc>,
+        last_seen: DateTime<Utc>,
+        promoted: Option<MemoryId>,
+        version: u64,
+    ) -> Result<Self, TraceError> {
+        Ok(Self {
+            scope,
+            key: validate_key(key.into())?,
+            summary: validate_summary(summary.into())?,
+            kind,
+            activation: if activation.is_finite() {
+                activation.max(0.0)
+            } else {
+                0.0
+            },
+            reinforcements,
+            first_seen,
+            last_seen,
+            promoted,
+            version,
+        })
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> MemoryScope {
+        self.scope
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> MemoryKind {
+        self.kind
+    }
+
+    /// 记账当时写下的累计量。**它不是此刻的值**——要此刻的值用
+    /// [`Self::activation_at`]（它会算上衰减）。
+    #[must_use]
+    pub const fn stored_activation(&self) -> f32 {
+        self.activation
+    }
+
+    /// 一共吸收过几次。
+    #[must_use]
+    pub const fn reinforcements(&self) -> u32 {
+        self.reinforcements
+    }
+
+    #[must_use]
+    pub const fn first_seen(&self) -> DateTime<Utc> {
+        self.first_seen
+    }
+
+    #[must_use]
+    pub const fn last_seen(&self) -> DateTime<Utc> {
+        self.last_seen
+    }
+
+    /// 已经升格出来的那条长期记忆（如果有）。
+    #[must_use]
+    pub const fn promoted(&self) -> Option<MemoryId> {
+        self.promoted
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// 此刻的累计量：记账时的值按半衰期朝零衰减之后的读数。
+    #[must_use]
+    pub fn activation_at(&self, now: DateTime<Utc>, tuning: TraceTuning) -> f32 {
+        let elapsed = now
+            .signed_duration_since(self.last_seen)
+            .to_std()
+            .unwrap_or_default();
+        let retention = crate::planner::exponential_retention(
+            elapsed,
+            tuning.activation_half_life.as_secs_f64(),
+        ) as f32;
+        (self.activation * retention.clamp(0.0, 1.0)).clamp(0.0, tuning.max_activation)
+    }
+
+    /// 这一刻它够不够格升格。
+    #[must_use]
+    pub fn is_ripe(&self, now: DateTime<Utc>, tuning: TraceTuning) -> bool {
+        self.activation_at(now, tuning) >= tuning.promotion_threshold
+    }
+}
+
+/// 一次吸收的输入。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceObservation {
+    pub scope: MemoryScope,
+    pub key: String,
+    pub summary: String,
+    pub kind: MemoryKind,
+    pub evidence: EncodingEvidence,
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// 一次吸收的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TraceAbsorption {
+    /// 还在攒：更新后的痕迹，不产生记忆。
+    Accumulating(Box<MemoryTrace>),
+    /// 攒够了：**该升格成一条新的长期记忆**。
+    ///
+    /// `strength` 是继承给那条长期记忆的稳定强度——**不是零，也不是满值**，
+    /// 就是这次编码判据算出来的那个数。
+    Promoted {
+        trace: Box<MemoryTrace>,
+        strength: EncodingStrength,
+    },
+    /// 这一片早就升格过了：**把那条已有的记忆抬一档，不要再写一条**。
+    Reinforced {
+        trace: Box<MemoryTrace>,
+        memory_id: MemoryId,
+        gain: u8,
+    },
+    /// 刚落过一次、还没过防抖窗口：什么都不做。
+    Debounced(Box<MemoryTrace>),
+}
+
+/// 吸收一次事件。
+///
+/// 判据只有一条：`activation` 累加本次的 [`EncodingStrength`]、按
+/// [`crate::exponential_retention`] 衰减、到 [`TraceTuning::promotion_threshold`]
+/// 就升格。**没有"N 次"或"N 天窗"那样的第二个数。**
+///
+/// 三个出口按顺序判定：
+///
+/// 1. 防抖窗口内 → [`TraceAbsorption::Debounced`]（连着刷三句是一次事件）；
+/// 2. 已经升格过 → [`TraceAbsorption::Reinforced`]（抬那一条，不写新的）；
+/// 3. 到门槛 → [`TraceAbsorption::Promoted`]；否则 `Accumulating`。
+///
+/// 升格与强化**都会清零 `activation` 并保留条目**：
+/// [`MemoryTrace::promoted`] 记下指向，下一次同类事直接走强化那一条。
+pub fn absorb(
+    existing: Option<&MemoryTrace>,
+    observation: &TraceObservation,
+    now: DateTime<Utc>,
+    tuning: TraceTuning,
+    encoding: EncodingTuning,
+) -> Result<TraceAbsorption, TraceError> {
+    if let Some(trace) = existing
+        && trace.scope != observation.scope
+    {
+        return Err(TraceError::ScopeMismatch);
+    }
+    let key = validate_key(observation.key.clone())?;
+    let summary = validate_summary(observation.summary.clone())?;
+    let strength = EncodingStrength::compute(observation.evidence, encoding);
+
+    let mut trace = match existing {
+        Some(trace) => trace.clone(),
+        None => MemoryTrace::new(
+            observation.scope,
+            key,
+            summary.clone(),
+            observation.kind,
+            observation.occurred_at,
+        )?,
+    };
+    // 措辞与类别跟着最近一次走：它描述的是此刻这件事，不是三个月前那件。
+    trace.summary = summary;
+    trace.kind = observation.kind;
+    trace.last_seen = now;
+
+    // 1. 防抖：窗口之内不再累加，但仍然刷新措辞与时间。
+    if let Some(previous) = existing
+        && now
+            .signed_duration_since(previous.last_seen)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed < tuning.debounce)
+    {
+        return Ok(TraceAbsorption::Debounced(Box::new(trace)));
+    }
+
+    trace.reinforcements = trace.reinforcements.saturating_add(1);
+    trace.version = trace.version.saturating_add(1);
+
+    // 2. 已经升格过：强化那一条。
+    if let Some(memory_id) = trace.promoted {
+        let gain = reinforcement_gain(strength);
+        trace.activation = 0.0;
+        return Ok(TraceAbsorption::Reinforced {
+            trace: Box::new(trace),
+            memory_id,
+            gain,
+        });
+    }
+
+    // 3. 累加 → 看够不够。
+    let prior = existing.map_or(0.0, |trace| trace.activation_at(now, tuning));
+    let activation = (prior + strength.strength()).min(tuning.max_activation);
+    trace.activation = activation;
+    if activation >= tuning.promotion_threshold {
+        trace.activation = 0.0;
+        return Ok(TraceAbsorption::Promoted {
+            trace: Box::new(trace),
+            strength,
+        });
+    }
+    Ok(TraceAbsorption::Accumulating(Box::new(trace)))
+}
+
+/// 一次强化把长期记忆的强度抬多少。
+///
+/// 它按这次经历的强度按比例给，而不是一个固定值：一次很重的同类事件比一次
+/// 轻描淡写的更能让那条记忆站得住。上界 [`MAX_REINFORCEMENT_GAIN`]。
+#[must_use]
+pub fn reinforcement_gain(strength: EncodingStrength) -> u8 {
+    (strength.strength() * f32::from(MAX_REINFORCEMENT_GAIN))
+        .round()
+        .clamp(1.0, f32::from(MAX_REINFORCEMENT_GAIN)) as u8
+}
+
+/// 一条升格出来的长期记忆该长什么样。
+///
+/// `content` 由**调用方**给——通常是反思那一轮里模型把这条痕迹组织成的一句话。
+/// 没有反思通道的宿主可以直接传 [`MemoryTrace::summary`]，那是最近一次的措辞，
+/// 不完美但诚实（Core 不替模型编内容）。
+///
+/// 强度用的是 `strength`（这次编码判据的读数），**不是零**：痕迹清零不代表
+/// 记忆从头开始；也**不是满值**：升格不等于永久记住。
+pub fn promoted_draft(
+    trace: &MemoryTrace,
+    content: &str,
+    strength: EncodingStrength,
+    occurred_at: DateTime<Utc>,
+) -> Result<MemoryDraft, TraceError> {
+    let draft = MemoryDraft::new(trace.scope(), trace.kind(), content, occurred_at)
+        .and_then(|draft| draft.with_tags(["trace"]))
+        .map_err(|_| TraceError::InvalidSummary)?;
+    strength
+        .apply(draft)
+        .map_err(|_| TraceError::InvalidSummary)?
+        .ok_or(TraceError::InvalidSummary)
+}
+
+/// 折成"长期记忆的稳定强度"。
+///
+/// Core 提供**规则**，宿主决定**节拍**：它已经有保留期清理
+/// （`memory_store::cleanup`），在那里顺带做最省事。长期记忆的强度按
+/// [`TraceTuning::memory_strength_half_life`] 朝零衰减，于是"淡忘"发生在
+/// "删除"之前——过了 [`crate::MEMORY_PROTECTED_IMPORTANCE`] 的那条不在此列，
+/// 那是"永远不该忘"的意思。
+#[must_use]
+pub fn decayed_strength(importance: u8, elapsed: Duration, tuning: TraceTuning) -> u8 {
+    if importance >= crate::MEMORY_PROTECTED_IMPORTANCE {
+        return importance;
+    }
+    let retention = crate::planner::exponential_retention(
+        elapsed,
+        tuning.memory_strength_half_life.as_secs_f64(),
+    ) as f32;
+    (f32::from(importance) * retention.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, f32::from(crate::MAX_MEMORY_IMPORTANCE)) as u8
+}
+
+/// 强化之后的强度：在现有值上抬一档，不超过上界。
+#[must_use]
+pub fn reinforced_strength(importance: u8, gain: u8) -> u8 {
+    importance
+        .saturating_add(gain)
+        .min(crate::MAX_MEMORY_IMPORTANCE)
+}
+
+fn validate_key(key: String) -> Result<String, TraceError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_MEMORY_TRACE_KEY_CHARS {
+        return Err(TraceError::InvalidKey);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_summary(summary: String) -> Result<String, TraceError> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return Err(TraceError::InvalidSummary);
+    }
+    let bounded = trimmed
+        .chars()
+        .take(MAX_MEMORY_TRACE_SUMMARY_CHARS)
+        .collect::<String>();
+    if bounded.is_empty() {
+        return Err(TraceError::InvalidSummary);
+    }
+    Ok(bounded)
+}
+
+/// 一处痕迹按摘要规范化成键。
+///
+/// 和心智状态（`mind::normalized_key`）、未结之事的去重键同一套写法：空白折叠、
+/// 转小写。**不另造一种键**——"同一件事"在整套系统里只有一个意思。
+#[must_use]
+pub fn trace_key(summary: &str) -> String {
+    crate::mind::normalized_key(summary)
+        .chars()
+        .take(MAX_MEMORY_TRACE_KEY_CHARS)
+        .collect()
+}
+
+use crate::ports::MemoryTraceStoreFuture;
+
+/// 痕迹的持久化端口。
+///
+/// **它和 [`crate::MemoryStore`] 是两本账**：这边是"最近老在发生什么"（天级、
+/// 会清零、不进提示词），那边是"她记得什么"（年级、会衰减、进召回）。合成一本
+/// 会让两边的时间尺度和生命周期互相污染。
+pub trait MemoryTraceStore: Send + Sync {
+    /// 这些作用域里 `since` 之后动过的痕迹，有界。
+    fn list<'a>(
+        &'a self,
+        scopes: &'a [MemoryScope],
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> MemoryTraceStoreFuture<'a, Vec<MemoryTrace>>;
+
+    /// 写回一条痕迹，按 `(scope, key)` 唯一。
+    ///
+    /// **必须做乐观并发**：带上来的 `version` 与库里不一致时返回
+    /// [`TraceError::Conflict`]，而不是覆盖。两个 runtime 同时吸收同一件事时，
+    /// 后到的那个应当放弃这一次（见 `runtime` 侧的处理），而不是把前一个的
+    /// 累计量抹掉。
+    fn upsert<'a>(&'a self, trace: &'a MemoryTrace) -> MemoryTraceStoreFuture<'a, MemoryTrace>;
+
+    /// 丢掉一条（数据擦除用）。
+    fn delete(&self, scope: MemoryScope, key: &str) -> MemoryTraceStoreFuture<'_, bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuning() -> TraceTuning {
+        TraceTuning::default()
+    }
+
+    fn observation(key: &str, evidence: EncodingEvidence) -> TraceObservation {
+        TraceObservation {
+            scope: MemoryScope::Global,
+            key: key.to_owned(),
+            summary: format!("关于 {key} 的一件事"),
+            kind: MemoryKind::Event,
+            evidence,
+            occurred_at: Utc::now(),
+        }
+    }
+
+    /// 强度 1.0 的经历：注意、新颖、情绪、相关、预测误差、关系全满。
+    fn maximal() -> EncodingEvidence {
+        EncodingEvidence {
+            attention: 1.0,
+            novelty: 1.0,
+            emotional_intensity: 1.0,
+            relevance: 1.0,
+            prediction_error: 1.0,
+            relationship_weight: 1.0,
+            repetition: 0,
+        }
+    }
+
+    /// 一件**平常但真实**的事：注意到了、有点相关，但一点也不意外。
+    fn mundane() -> EncodingEvidence {
+        EncodingEvidence {
+            attention: 0.5,
+            novelty: 0.3,
+            emotional_intensity: 0.2,
+            relevance: 0.5,
+            prediction_error: 0.0,
+            relationship_weight: 0.5,
+            repetition: 0,
+        }
+    }
+
+    /// 一件**真的琐碎**的事。
+    fn trivial() -> EncodingEvidence {
+        EncodingEvidence {
+            attention: 0.2,
+            novelty: 0.2,
+            emotional_intensity: 0.0,
+            relevance: 0.2,
+            prediction_error: 0.0,
+            relationship_weight: 0.2,
+            repetition: 0,
+        }
+    }
+
+    /// **一次足够重的经历，一次就能过线。**
+    ///
+    /// 这是用户口径里最容易被"必须攒几次"破坏的一条，所以单独钉住。
+    #[test]
+    fn one_heavy_experience_promotes_immediately() {
+        let now = Utc::now();
+        let absorbed = absorb(
+            None,
+            &observation("一件很重的事", maximal()),
+            now,
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation");
+        assert!(
+            matches!(absorbed, TraceAbsorption::Promoted { .. }),
+            "满强度的经历必须一次过线：{absorbed:?}"
+        );
+        if let TraceAbsorption::Promoted { trace, strength } = absorbed {
+            assert_eq!(trace.stored_activation(), 0.0, "升格之后短期累计要清零");
+            assert!(
+                strength.admits(),
+                "继承给长期记忆的强度不是零，也不是满值，就是编码判据算出来的那个数"
+            );
+            assert!(strength.strength() < 1.5);
+        }
+    }
+
+    /// **轻的事要攒**，但攒够就升格。
+    #[test]
+    fn light_experiences_accumulate_until_they_matter() {
+        let now = Utc::now();
+        let mut trace: Option<MemoryTrace> = None;
+        let mut promotions = 0;
+        // 每次往前挪一天，避免落进防抖窗口。
+        for day in 0..4 {
+            let at = now + chrono::Duration::days(day);
+            let absorbed = absorb(
+                trace.as_ref(),
+                &observation("他抱怨工作", mundane()),
+                at,
+                tuning(),
+                EncodingTuning::default(),
+            )
+            .expect("valid observation");
+            match absorbed {
+                TraceAbsorption::Accumulating(next) => trace = Some(*next),
+                TraceAbsorption::Promoted { .. } => {
+                    promotions += 1;
+                    break;
+                }
+                other => panic!("不该走到别的出口：{other:?}"),
+            }
+        }
+        assert_eq!(promotions, 1, "攒够之后必须升格");
+    }
+
+    /// **累计有稳态：太弱的信号再怎么频繁也到不了门槛。**
+    ///
+    /// `activation` 收敛到 `单次强度 / (1 - 一个间隔的保留率)`——这是本机制的
+    /// 真实性质，不是缺陷：它自动滤掉"每天都要说一句但每句都不值一提"的那类
+    /// 噪音。但**调参的人必须知道这条公式**，否则会以为"重复总能升格"而把门槛
+    /// 往上调，结果什么都升不了。所以它不只写在文档里，也钉在这里。
+    #[test]
+    fn a_signal_too_weak_to_ever_accumulate_never_promotes() {
+        let now = Utc::now();
+        let mut trace: Option<MemoryTrace> = None;
+        // 一天一次、连着两个月。
+        for day in 0..60 {
+            let at = now + chrono::Duration::days(day);
+            match absorb(
+                trace.as_ref(),
+                &observation("每天一句不值一提的寒暄", trivial()),
+                at,
+                tuning(),
+                EncodingTuning::default(),
+            )
+            .expect("valid observation")
+            {
+                TraceAbsorption::Accumulating(next) | TraceAbsorption::Debounced(next) => {
+                    trace = Some(*next)
+                }
+                other => panic!("太弱的信号不该升格：{other:?}"),
+            }
+        }
+    }
+
+    /// **三个月前零星出现的四件事不会"迟早必然升格"。**
+    ///
+    /// 这是刻意不要"纯累计、不衰减"的理由。
+    #[test]
+    fn scattered_occurrences_far_apart_never_promote() {
+        let now = Utc::now();
+        let mut trace: Option<MemoryTrace> = None;
+        for month in 0..4 {
+            let at = now + chrono::Duration::days(30 * month);
+            match absorb(
+                trace.as_ref(),
+                &observation("很久以前的琐事", mundane()),
+                at,
+                tuning(),
+                EncodingTuning::default(),
+            )
+            .expect("valid observation")
+            {
+                TraceAbsorption::Accumulating(next) | TraceAbsorption::Debounced(next) => {
+                    trace = Some(*next)
+                }
+                other => panic!("隔一个月的零星事件不该升格：{other:?}"),
+            }
+        }
+    }
+
+    /// **连着刷三句是一次事件，不是三次。**
+    #[test]
+    fn a_burst_within_the_debounce_window_counts_once() {
+        let now = Utc::now();
+        let first = match absorb(
+            None,
+            &observation("同一句话", mundane()),
+            now,
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation")
+        {
+            TraceAbsorption::Accumulating(trace) => *trace,
+            other => panic!("第一次应当是累加：{other:?}"),
+        };
+        let second = absorb(
+            Some(&first),
+            &observation("同一句话", mundane()),
+            now + chrono::Duration::seconds(30),
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation");
+        let TraceAbsorption::Debounced(after) = second else {
+            panic!("防抖窗口内应当不算一次：{second:?}");
+        };
+        assert_eq!(after.reinforcements(), first.reinforcements());
+        assert_eq!(after.stored_activation(), first.stored_activation());
+    }
+
+    /// **已经升格过的痕迹走强化，不再产生第二条记忆。**
+    ///
+    /// 这条同时守住两件事：长期记忆不靠原痕迹活着（痕迹清零了它还在），
+    /// 以及"他老是这样"看得见（条目保留、次数在涨）。
+    #[test]
+    fn a_promoted_trace_reinforces_instead_of_duplicating() {
+        let now = Utc::now();
+        let TraceAbsorption::Promoted { trace, strength } = absorb(
+            None,
+            &observation("他老是忘记回消息", maximal()),
+            now,
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation") else {
+            panic!("满强度必须先升格");
+        };
+        let memory_id = MemoryId::new();
+        let mut promoted = *trace;
+        promoted.promoted = Some(memory_id);
+
+        // 几天之后同类事情又发生了。
+        let later = now + chrono::Duration::days(3);
+        let absorbed = absorb(
+            Some(&promoted),
+            &observation("他老是忘记回消息", maximal()),
+            later,
+            tuning(),
+            EncodingTuning::default(),
+        )
+        .expect("valid observation");
+        let TraceAbsorption::Reinforced {
+            trace: after,
+            memory_id: target,
+            gain,
+        } = absorbed
+        else {
+            panic!("升格过的痕迹该走强化：{absorbed:?}");
+        };
+        assert_eq!(target, memory_id, "抬的是那条已有的记忆");
+        assert!(gain > 0 && gain <= MAX_REINFORCEMENT_GAIN);
+        assert_eq!(after.stored_activation(), 0.0, "强化之后短期累计同样清零");
+        assert!(after.reinforcements() > promoted.reinforcements());
+        assert_eq!(after.promoted(), Some(memory_id), "指向还在");
+
+        // 强度继承与强化都体现在数字上，而不是"满值"。
+        let draft =
+            promoted_draft(&promoted, "他老是忘记回消息", strength, now).expect("valid draft");
+        assert!(draft.importance() > 0);
+        assert!(draft.importance() < crate::MEMORY_PROTECTED_IMPORTANCE);
+        assert!(
+            reinforced_strength(draft.importance(), gain) > draft.importance(),
+            "强化要真的把那条记忆抬一档"
+        );
+    }
+
+    /// 升格出来的草稿是一条**真的能落库**的记忆，类别与作用域跟着痕迹走。
+    #[test]
+    fn a_promoted_draft_is_a_valid_memory() {
+        let now = Utc::now();
+        let scope = MemoryScope::Conversation(crate::ConversationId::new());
+        let trace = MemoryTrace::new(scope, "key", "他连着三次说项目要黄", MemoryKind::Event, now)
+            .expect("valid trace");
+        let strength = EncodingStrength::compute(maximal(), EncodingTuning::default());
+        let draft = promoted_draft(&trace, trace.summary(), strength, now).expect("valid draft");
+        draft.validate().expect("升格出来的草稿必须自洽");
+        assert_eq!(draft.scope(), scope);
+        assert_eq!(draft.kind(), MemoryKind::Event);
+        assert!(draft.tags().contains(&"trace".to_owned()));
+        crate::Memory::from_draft(MemoryId::new(), &draft, now)
+            .expect("升格出来的草稿必须能变成一条记忆");
+    }
+
+    /// 长期记忆的强度自己会淡——"淡忘"发生在"删除"之前。
+    #[test]
+    fn long_term_strength_decays_but_never_bypasses_the_protected_band() {
+        let tuning = tuning();
+        let six_months = Duration::from_secs(180 * 24 * 60 * 60);
+        assert_eq!(
+            decayed_strength(60, six_months, tuning),
+            30,
+            "一个半衰期之后正好剩一半"
+        );
+        assert_eq!(decayed_strength(60, Duration::ZERO, tuning), 60);
+        assert_eq!(
+            decayed_strength(crate::MEMORY_PROTECTED_IMPORTANCE, six_months * 10, tuning),
+            crate::MEMORY_PROTECTED_IMPORTANCE,
+            "过了保护线的那条是「永远不该忘」的意思，不衰减"
+        );
+        // 单次编码够不到保护线：一次经历再重也会淡下去，只有反复强化能改变它。
+        let strongest = EncodingStrength::compute(maximal(), EncodingTuning::default());
+        assert!(
+            strongest.importance() < crate::MEMORY_PROTECTED_IMPORTANCE,
+            "单次编码的落库重要度必须低于保护线，实际 {}",
+            strongest.importance()
+        );
+        let mut reinforced = strongest.importance();
+        while reinforced < crate::MEMORY_PROTECTED_IMPORTANCE {
+            let next = reinforced_strength(reinforced, MAX_REINFORCEMENT_GAIN);
+            assert!(next > reinforced, "强化必须真的抬得动");
+            reinforced = next;
+        }
+        assert!(
+            decayed_strength(reinforced, six_months * 10, tuning)
+                >= crate::MEMORY_PROTECTED_IMPORTANCE,
+            "反复强化到保护线之后才不衰减"
+        );
+        // 强化不会越过上界。
+        assert_eq!(
+            reinforced_strength(crate::MAX_MEMORY_IMPORTANCE, 20),
+            crate::MAX_MEMORY_IMPORTANCE
+        );
+    }
+
+    /// 门槛大于 1 等于"再重的事也得来两次"——那是与口径冲突的配置，要在入口拒。
+    #[test]
+    fn a_threshold_a_single_experience_could_never_reach_is_refused() {
+        assert!(tuning().validate().is_ok());
+        assert!(matches!(
+            TraceTuning {
+                promotion_threshold: 1.5,
+                ..tuning()
+            }
+            .validate(),
+            Err(TraceTuningError::ThresholdAboveSingleObservation)
+        ));
+        assert!(matches!(
+            TraceTuning {
+                promotion_threshold: 0.0,
+                ..tuning()
+            }
+            .validate(),
+            Err(TraceTuningError::ThresholdAboveSingleObservation)
+        ));
+        assert!(matches!(
+            TraceTuning {
+                max_activation: 0.1,
+                ..tuning()
+            }
+            .validate(),
+            Err(TraceTuningError::MaxBelowThreshold)
+        ));
+    }
+
+    #[test]
+    fn keys_and_summaries_are_bounded_and_normalized() {
+        let now = Utc::now();
+        assert!(MemoryTrace::new(MemoryScope::Global, "  ", "x", MemoryKind::Event, now).is_err());
+        assert!(MemoryTrace::new(MemoryScope::Global, "k", "   ", MemoryKind::Event, now).is_err());
+        assert_eq!(trace_key("  他   老是 忘记 "), trace_key("他 老是 忘记"));
+        assert!(trace_key("他老是忘记").chars().count() <= MAX_MEMORY_TRACE_KEY_CHARS);
+        // 摘要超长会被截而不是报错：它是模型给的一句话，不该让整条痕迹丢掉。
+        let long = "长".repeat(MAX_MEMORY_TRACE_SUMMARY_CHARS + 50);
+        let trace = MemoryTrace::new(MemoryScope::Global, "k", long, MemoryKind::Event, now)
+            .expect("超长摘要应当被截断");
+        assert_eq!(
+            trace.summary().chars().count(),
+            MAX_MEMORY_TRACE_SUMMARY_CHARS
+        );
+    }
+}

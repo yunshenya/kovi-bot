@@ -43,6 +43,7 @@ pub mod goal;
 pub mod identity;
 pub mod intent;
 pub mod memory;
+pub mod memory_trace;
 pub mod mind;
 pub mod model;
 pub mod open_loop;
@@ -99,7 +100,7 @@ pub use event::{
     MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent, MessageContent,
     MessageReceivedEvent, MessageSentEvent, MessageValidationError, ProspectiveMemoryEvent,
     REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
-    TraceContext, TraceError, WorldEvent, WorldEventKind,
+    TraceContext, WorldEvent, WorldEventKind,
 };
 pub use executive::EvidencePolarity as ExecutiveEvidencePolarity;
 pub use executive::{
@@ -149,6 +150,12 @@ pub use memory::{
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
     MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, profile_lines,
     remember_standing_requirement, world_fact_draft,
+};
+pub use memory_trace::{
+    MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST, MAX_MEMORY_TRACE_SUMMARY_CHARS,
+    MAX_REINFORCEMENT_GAIN, MemoryTrace, MemoryTraceStore, TraceAbsorption, TraceError,
+    TraceObservation, TraceTuning, TraceTuningError, absorb, decayed_strength, promoted_draft,
+    reinforced_strength, reinforcement_gain, trace_key,
 };
 pub use mind::*;
 pub use model::*;
