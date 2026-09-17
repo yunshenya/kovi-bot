@@ -11037,6 +11037,32 @@ mod tests {
         );
     }
 
+    /// 中途被顶掉时，**返回给宿主的计划必须带上"已经派发出去的那一段前缀"**。
+    ///
+    /// 这是上面那条测试的盲区：它只数了 `actions`，而 `actions` 与 `plan.intents`
+    /// 是两份数据。生产代码里这两行是配套的（`intents: plan.intents[..intent_index]`
+    /// 与 `actions` 取同一条前缀），但宿主判"她这一轮说过话没有"看的是 **plan**
+    /// （`record_silent_turn` 读的是计划的处置与意图），不是 actions。
+    ///
+    /// 把 `intents` 那行改回 `Vec::new()`，上面那条测试**照样全绿**——这一格就是
+    /// 评审说的"中途取消的回归网只盯工具预期"。所以这里把三件事一起钉住：
+    /// 前缀还在、处置是沉默（这一轮结束）、没执行的部分连同状态更新一起丢干净。
+    #[tokio::test]
+    async fn a_mid_turn_cancellation_returns_the_prefix_it_already_delivered() {
+        let turn = cancelled_turn_with_two_tools(3).await;
+        assert_eq!(turn.actions, 1, "前提：第一条已经发出去了");
+        assert_eq!(
+            turn.plan_intents, 1,
+            "已经发出去的那条意图必须留在返回的计划里：宿主靠它认出这一轮不是沉默，\
+             否则一条已经在网上的消息会被记成「她没说话」（`record_silent_turn`）"
+        );
+        assert_eq!(
+            turn.plan_disposition,
+            crate::DecisionDisposition::Silent,
+            "这一轮到此为止，剩下的不再执行"
+        );
+    }
+
     /// 计划里**每一条**工具调用都要有自己的预期，不能只有第一条。
     ///
     /// 控制器的契约是"一个动作最多预测一件事"（`register_expectation_for_scope`
@@ -11107,6 +11133,11 @@ mod tests {
         actions: usize,
         /// 结算之后还挂在账上的工具预期（按工具名排序）。
         pending_tools: Vec<String>,
+        /// 返回给宿主的计划里**还留着**的意图数——也就是"已经派发出去的那一段前缀"。
+        /// 宿主靠它决定这一轮算"她说过话"还是"她沉默"（`record_silent_turn`）。
+        plan_intents: usize,
+        /// 返回给宿主的计划处置。
+        plan_disposition: crate::DecisionDisposition,
     }
 
     /// 跑这样一轮。守卫的询问次序是固定的：观察后一次、计划后一次、每条动作前
@@ -11148,7 +11179,7 @@ mod tests {
             )
             .await
             .expect("cancellation stays a structured outcome");
-        let PlannedProcessingOutcome::Planned { actions, .. } = &outcome else {
+        let PlannedProcessingOutcome::Planned { plan, actions, .. } = &outcome else {
             panic!("expected a planned outcome");
         };
         // 撤回与到期都会把条目从待办里摘掉，所以"还挂着哪些工具"就是
@@ -11170,6 +11201,8 @@ mod tests {
             checks: checks.load(Ordering::SeqCst),
             actions: actions.len(),
             pending_tools,
+            plan_intents: plan.intents.len(),
+            plan_disposition: plan.disposition,
         }
     }
 
