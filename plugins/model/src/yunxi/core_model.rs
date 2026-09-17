@@ -11197,6 +11197,30 @@ mod tests {
         assert!(!likely_requires_controlled_tool(&plain, true));
     }
 
+    /// 正文判据必须**仍然是**这一轮 `tool_intent` 的来源（台账 §24 的接线守卫）。
+    ///
+    /// 上一条单测钉的是两个判据函数各自正确，却抓不住"调用点不再用它们"——把回复回合里
+    /// 那行改成 `false && …`（或常数），上一条照样绿（2026-09-17 实测过）。所以这里直接读
+    /// 自己的源码把接线钉住，做法同 `tool_access.rs::prompts_name_tools_the_way_the_model_calls_them`。
+    /// 将来重构改了这行的写法，把这里的期望文本一起改掉即可（失败信息就是这句提示）。
+    #[test]
+    fn the_reply_turn_still_takes_its_tool_intent_from_the_message_text() {
+        let source = include_str!("core_model.rs");
+        // 只看**生产代码那一段**：断言字符串自己就在测试模块里，全文件 `contains` 会匹配到
+        // 它自己（第一版就是这么写的，改坏生产代码它照样绿）。`tool_access.rs` 那条同类守卫
+        // 也是按 `mod tests` 边界切的。
+        let production = &source[..source
+            .find("\nmod tests {")
+            .expect("core_model.rs 应当有测试模块")];
+        assert!(
+            production.contains(
+                "let tool_intent = likely_requires_controlled_tool(input, allow_tool_call);"
+            ),
+            "`tool_intent` 不再由正文判据决定了：长期要求（\"以后叫我 X\"）会重新进不了工具轮，\
+             于是又写不下来（台账 §24）"
+        );
+    }
+
     /// 声明函数只声明，不做事：它的 schema 里没有动作字段，名字也不在注册表里。
     #[test]
     fn the_declaration_function_declares_instead_of_acting() {

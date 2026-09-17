@@ -1030,6 +1030,84 @@ fn reply_action_tool_requested(message: &str) -> bool {
 /// 第三人称那几种（"打电话给我妈"）在这里判不掉：子串上它和"打给我"是同一段。
 /// 兜底不靠这层判断——`call.start` 的目标由宿主绑死在 Core 动作的 actor 上，
 /// 所以就算判错了，响的也是**提问者本人的**手机，不会波及无关的人。这条边界是刻意的。
+/// 这句话是不是在提一条**长期要求**（"以后叫我 X"、"别提我工作"、"别在群里叫我真名"）。
+///
+/// 为什么它必须能把这一轮推进工具回合：长期要求唯一的落库入口是 `memory_remember`
+/// 工具，而工具清单只在 `tool_intent` 为真时才下发。这张表以前只认查询/提醒/任务/媒介，
+/// 于是**目标话术本身**反而打不开通道——"以后叫我小明"永远写不下来，她下次照旧忘
+/// （台账 §24 的实测：生产 55 轮模型调用里 `memory_remember` 一次都没被调用）。
+///
+/// 判据分两族，都比扁平关键词表紧：
+///
+/// - **长期口径词 + 行为动词**都要出现（"以后"＋"叫我"）：挡掉"我叫小明"这种陈述句；
+/// - **适用范围限制**（"别在群里…"、"别告诉别人…"）单独成立：它描述的就是一条持续策略，
+///   再要求它同时出现口径词只会漏掉"别在群里叫我真名"这种最自然的说法。
+///
+/// 为什么不更宽：`tool_intent` 为真会把这轮从 Intrinsic 路径推回 Strong
+/// （`intrinsic_turn_is_eligible` 因它而不合格），误报是一整次强模型调用的钱；
+/// 而漏报的代价是"她又忘了"，所以两族都往**能判准的说法**上收，而不是堆词。
+fn requests_a_standing_requirement(text: &str) -> bool {
+    // 长期口径：说的是"以后一直"而不是"这一次"。
+    const STANDING_CUES: &[&str] = &[
+        "以后",
+        "今后",
+        "从现在起",
+        "从今天起",
+        "从今往后",
+        "往后",
+        "永远",
+        "再也",
+        "一直",
+        "每次",
+        "下次",
+        "记住",
+        "记着",
+        "牢记",
+    ];
+    // 行为动词：改变的是"她怎么称呼/怎么提及某个人"，不是这一次的任务。
+    const BEHAVIOUR_VERBS: &[&str] = &[
+        "叫我",
+        "称呼我",
+        "喊我",
+        "称我",
+        "叫我做",
+        "别叫",
+        "不要叫",
+        "别再叫",
+        "别喊",
+        "不要喊",
+        "别称",
+        "别提",
+        "不要提",
+        "别说我",
+        "不要说我",
+        "别用这个称呼",
+        "换个称呼",
+        "改口",
+        "认错人",
+    ];
+    // 适用范围限制：这条要求管的是"在哪些场合能说"，本身就是长期的。
+    const SCOPE_POLICIES: &[&str] = &[
+        "别在群里",
+        "不要在群里",
+        "别在群聊",
+        "不要在群聊",
+        "别当众",
+        "不要当众",
+        "别跟别人说",
+        "不要跟别人说",
+        "别告诉别人",
+        "不要告诉别人",
+        "别跟外人说",
+        "不要跟外人说",
+    ];
+    if SCOPE_POLICIES.iter().any(|policy| text.contains(policy)) {
+        return true;
+    }
+    STANDING_CUES.iter().any(|cue| text.contains(cue))
+        && BEHAVIOUR_VERBS.iter().any(|verb| text.contains(verb))
+}
+
 fn requests_call_to_speaker(text: &str) -> bool {
     // 只收"打给正在跟你说话的人"的说法。"打过来"之类没收：它太容易出现在
     // "他打过来我就接"这种无关句子里。
@@ -1164,6 +1242,18 @@ pub(crate) fn likely_requires_tool_protocol(content: &str) -> bool {
         && !has_explicit_tool_action_before(&text, marker_start)
     {
         return false;
+    }
+
+    // **长期要求**（"以后叫我 X"、"别提我工作"）也要求"工具在手"，而且优先级排在
+    // 否定表**之前**：这条路以前完全没被判据覆盖，后果不是"少带一份 schema"，而是
+    // 那句"以后叫我小明"根本进不了工具回合——模型连 `memory_remember` 都看不到，
+    // 于是长期要求永远写不下来，她下次照旧忘（台账 §24）。
+    //
+    // 判据刻意要**成对**出现（长期口径词 + 行为动词），不是一张扁平表：`tool_intent` 为真
+    // 会把这轮从 Intrinsic 路径推回 Strong（`intrinsic_turn_is_eligible` 因它而不合格），
+    // 误报的代价是"多花一次强模型调用"，所以"我叫小明"这种陈述句必须留在外面。
+    if requests_a_standing_requirement(&text) {
+        return true;
     }
 
     // These are explicit negative instructions.  Do not let a quoted or
@@ -5031,6 +5121,51 @@ mod tests {
             assert!(
                 !likely_requires_tool_protocol(discussion),
                 "讨论动作的说法不该进工具轮：{discussion}"
+            );
+        }
+    }
+
+    /// "以后叫我 X"这类**长期要求**必须能进工具轮（台账 §24）。
+    ///
+    /// 以前它进不去：工具清单只在 `tool_intent` 为真时下发，而这张意图表只认查询/提醒/
+    /// 任务/媒介，于是长期要求的**唯一**落库入口（`memory_remember`）对它自己的目标话术
+    /// 关闭——线上表现就是"那个人让她改称呼，她过几天又忘了"（实测：生产 55 轮模型调用里
+    /// `memory_remember` 一次都没被调用，记忆表里没有一条 `profile`）。
+    ///
+    /// 反面同样要守：陈述句（"我叫小明"）与一句话的任务（"别忘了告诉我"）不能被拉进
+    /// 工具轮——那会把这一轮从 Intrinsic 推回 Strong，白花一次强模型调用。
+    #[test]
+    fn standing_requirement_phrases_reach_the_tool_turn() {
+        for request in [
+            "以后叫我小明吧",
+            "以后叫我小明",
+            "麻烦你以后叫我小明",
+            "记住了，以后叫我小明",
+            "以后别叫我全名",
+            "从现在起叫我老板",
+            "以后别提我工作",
+            "下次喊我阿远就行",
+            "别在群里叫我真名",
+            "别告诉别人我住哪",
+        ] {
+            assert!(
+                likely_requires_tool_protocol(request),
+                "长期要求必须进工具轮：{request}"
+            );
+        }
+        for prose in [
+            "我叫小明",
+            "她问我以后叫她什么",
+            "我们以后再说吧",
+            "以后叫你什么呢",
+            "每次都很开心",
+            "记住这件事",
+            "别忘了告诉我",
+            "以后不要查天气",
+        ] {
+            assert!(
+                !likely_requires_tool_protocol(prose),
+                "陈述、闲聊或一次性请求不该进工具轮：{prose}"
             );
         }
     }

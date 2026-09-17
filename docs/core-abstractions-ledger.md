@@ -2561,3 +2561,32 @@ tool_protocol_authorized_for_turn = route_allows_tool_call && supports_tool && (
 2. 即便通道打开，写不写仍取决于模型选 `kind=profile` + 一个稳定的 `subject`
    （写成 `kind=fact` 就又回到"会自然老去"的那一类）。
 3. 完全没跑模型的那一轮仍然没有确定性兜底——这是 §20.4 用户明确选定的口径。
+
+### 24.4 已修：长期要求话术现在能打开工具通道（用户选定方案 A）
+
+`model/utils.rs` 新增 `requests_a_standing_requirement`，在 `likely_requires_tool_protocol`
+里**排在否定表之前**判一次。判据分两族，故意比扁平关键词表紧：
+
+- **长期口径词 + 行为动词**（"以后"／"从现在起"／"记住"…＋"叫我"／"别提"／"别说我"…）；
+- **适用范围限制**单独成立（"别在群里…"／"别告诉别人…"）——它描述的就是一条持续策略，
+  再要求同时出现口径词只会漏掉"别在群里叫我真名"这种最自然的说法。
+
+为什么收紧而不是放宽：`tool_intent` 为真会把该轮从 Intrinsic 路径推回 Strong
+（`intrinsic_turn_is_eligible` 因它而不合格），误报是一整次强模型调用的钱。所以
+"我叫小明"（陈述）、"别忘了告诉我"（一次性）、"以后不要查天气"（否定的是工具）都留在外面。
+
+守卫三条（都做了变异验证）：
+
+| 守卫 | 变异 |
+|---|---|
+| `utils.rs::standing_requirement_phrases_reach_the_tool_turn`（10 条正例 / 8 条反例） | 删掉新分支 → 红 |
+| `core_model.rs::a_standing_requirement_message_turn_authorizes_the_tool_protocol`（真实 `PlannerInput` 走两个判据） | — |
+| `core_model.rs::the_reply_turn_still_takes_its_tool_intent_from_the_message_text`（读源码钉**接线**） | 把调用点改成 `false && …` → 红 |
+
+第三条是补的：第二条单测只证明"两个判据接起来是对的"，抓不住"调用点不再用它们"
+（实测把调用点改成常数它照样绿）。读源码那条只在 `mod tests` **之前**那一段里找——
+第一版全文件 `contains` 会匹配到断言字符串自己，改坏生产代码照样绿（同一类"假保证"，
+当场改掉了）。
+
+尚未做（留给用户拍板的另两支）：把"只影响本人的写工具"从意图闸门里解耦（方案 B）、
+宿主确定性写入（方案 D，与 §20.4 的既定口径冲突）。
