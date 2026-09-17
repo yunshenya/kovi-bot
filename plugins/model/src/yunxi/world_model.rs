@@ -8,7 +8,7 @@
 //! cancel. That belongs to Executive / Core (v4 §7, §56, §249–§255).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use yunxi_core::PersonId;
@@ -50,6 +50,11 @@ static WORLD_RUNTIME: LazyLock<Mutex<Option<WorldRuntime>>> = LazyLock::new(|| M
 /// Set whenever in-memory world state changed; cleared after a successful
 /// save. Persistence is best-effort and never blocks chat (v4 §248, §252).
 static WORLD_DIRTY: AtomicBool = AtomicBool::new(false);
+/// 最近一次读到的校准准确率（`0..=100` 的定点；`u8::MAX` = 还没有样本）。
+///
+/// 用定点而不是 `AtomicU32` 存浮点：这里只需要两位有效数字，而"把 f32 按位塞进
+/// 原子量"是一类不必要的技巧。
+static SELF_ASSURANCE: AtomicU8 = AtomicU8::new(u8::MAX);
 
 /// Per-conversation recent message timestamps, bounded by
 /// `world_model.max_social_scenes` and the activity window (60s). Deriving
@@ -78,7 +83,32 @@ fn with_world<F: FnOnce(&mut WorldModel, usize /*max scenes*/)>(f: F) {
         world: WorldModel::new(),
     });
     f(&mut runtime.world, config.max_social_scenes());
+    // **世界模型 → 她自己**那条通道的刷新点。
+    //
+    // 这个函数是内存里那份世界模型的**唯一入口**，所以校准记录一变，这里就是
+    // 唯一能便宜地读到它的地方。缓存一个数，`yunxi_core` 在表达判定时读它
+    // （`SelfAssuranceSource`），而不是每次判定都来装一次世界快照。
+    SELF_ASSURANCE.store(
+        runtime
+            .world
+            .calibration_accuracy()
+            .map_or(u8::MAX, |accuracy| {
+                (accuracy.clamp(0.0, 1.0) * 100.0).round() as u8
+            }),
+        Ordering::Relaxed,
+    );
     WORLD_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// 最近一次读到的校准准确率，换算成 `yunxi_core` 要的那个形状。
+///
+/// `predictions` 为 0（还没有样本）时给 `SelfAssurance::unknown()`——
+/// **没把握不等于没信心**，那两种情况在 Core 里必须区分开。
+pub(crate) fn self_assurance() -> yunxi_core::SelfAssurance {
+    let stored = SELF_ASSURANCE.load(Ordering::Relaxed);
+    let calibration = (stored != u8::MAX).then(|| f32::from(stored) / 100.0);
+    yunxi_core::SelfAssurance::new(calibration)
+        .unwrap_or_else(|_| yunxi_core::SelfAssurance::unknown())
 }
 
 /// Restore a previously persisted world into the runtime (v4 §130).

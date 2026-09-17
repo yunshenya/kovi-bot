@@ -589,6 +589,11 @@ pub struct CognitiveRuntime {
     attention: AttentionSystem,
     /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
     expression: ExpressionSystem,
+    /// 她对自己判断力的把握的来源，由宿主安装。
+    ///
+    /// 它是"世界模型 → 她自己"那条通道的 Core 侧端点（见
+    /// [`crate::SelfAssurance`]）。没安装时判定不受影响。
+    self_assurance: Option<InstalledSelfAssurance>,
     /// 尚未消退的预测误差。预期一结算就从控制器里移除（那是配额管理），
     /// 而"她还在为那件事分神"要比预期本身活得久，所以它另存一份有界账本。
     predictions: crate::ExpectationLedger,
@@ -608,6 +613,16 @@ pub struct CognitiveRuntime {
     services: Option<Arc<CoreServices>>,
     mind: Option<InstalledMindProvider>,
     executive: ExecutiveController,
+}
+
+/// 装了 `Debug` 的来源句柄：`CognitiveRuntime` 是 `Debug` 的，而 trait object 不是。
+#[derive(Clone)]
+struct InstalledSelfAssurance(Arc<dyn crate::SelfAssuranceSource>);
+
+impl std::fmt::Debug for InstalledSelfAssurance {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("InstalledSelfAssurance(..)")
+    }
 }
 
 #[derive(Clone)]
@@ -791,6 +806,7 @@ impl CognitiveRuntime {
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
                 expression: ExpressionSystem::with_defaults(),
+                self_assurance: None,
                 predictions: crate::ExpectationLedger::default(),
                 pending_prediction_affect: HashMap::new(),
                 expectation_subjects: HashMap::new(),
@@ -862,6 +878,35 @@ impl CognitiveRuntime {
     #[must_use]
     pub const fn predictions(&self) -> &crate::ExpectationLedger {
         &self.predictions
+    }
+
+    /// 安装"她对自己判断力的把握"的来源。
+    ///
+    /// 宿主在世界模型的校准记录变化时刷新自己的缓存，这里只读那一个数——
+    /// 和 `install_mind_snapshot_provider` 同一条分工：Core 决定这该不该让她
+    /// 收敛，宿主负责算出她还准不准。
+    pub fn install_self_assurance_source(&mut self, source: Arc<dyn crate::SelfAssuranceSource>) {
+        self.self_assurance = Some(InstalledSelfAssurance(source));
+    }
+
+    /// 同一个安装点的链式写法。
+    #[must_use]
+    pub fn with_self_assurance_source(
+        mut self,
+        source: Arc<dyn crate::SelfAssuranceSource>,
+    ) -> Self {
+        self.install_self_assurance_source(source);
+        self
+    }
+
+    /// 她此刻对自己判断力的把握（只读，供诊断与测试断言）。
+    #[must_use]
+    pub fn self_assurance(&self) -> crate::SelfAssurance {
+        self.self_assurance
+            .as_ref()
+            .map_or_else(crate::SelfAssurance::unknown, |installed| {
+                installed.0.assurance()
+            })
     }
 
     /// Installs Core services and uses their model backend for planning.
@@ -1096,6 +1141,7 @@ impl CognitiveRuntime {
                 .mind
                 .self_model()
                 .map(crate::PersonalityFactors::from_snapshot),
+            self_assurance: self.self_assurance(),
             relation: input.relation,
             activations: &input.activated_open_loops,
             goals: &input.goals,

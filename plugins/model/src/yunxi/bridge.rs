@@ -3457,12 +3457,29 @@ fn delivered_qq_message_ids(actions: &[ActionResult]) -> Vec<i32> {
         .collect()
 }
 
+/// `yunxi_core` 读"她对自己判断力的把握"的那个来源。
+///
+/// 与 `MindSnapshotProvider` 同一条分工：算得出世界模型校准准确率的是宿主
+/// （见 `world_model::self_assurance`，它在内存世界模型的唯一入口处刷新缓存），
+/// 而"这该不该让她收敛"是 Core 的判断。
+struct WorldModelAssurance;
+
+impl yunxi_core::SelfAssuranceSource for WorldModelAssurance {
+    fn assurance(&self) -> yunxi_core::SelfAssurance {
+        super::world_model::self_assurance()
+    }
+}
+
 async fn run_runtime(
     mut runtime: CognitiveRuntime,
     action_arbiter: Option<Arc<ActionArbiter>>,
     action_port: Option<Arc<dyn ActionPort>>,
     incoming_releaser: Option<Arc<dyn IncomingAdmissionReleaser>>,
 ) {
+    // 世界模型 → 她自己：**在校准记录变化时**由 Core 读到（见
+    // `WorldModelAssurance`），而不是每次判定都去装一次世界快照。
+    runtime.install_self_assurance_source(std::sync::Arc::new(WorldModelAssurance));
+
     // Core 是文本聊天的**正式回复路径**，但它由这条独立循环消费事件，
     // 所以不在私聊/群聊那些入口的标签范围内。标签设在**最外层**：驱动
     // 内部的每一次模型调用（首轮与每个工具跟进轮）都归到 `core_reply`。

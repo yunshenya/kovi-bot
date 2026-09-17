@@ -489,6 +489,8 @@ pub struct InitiativeContext {
     pub affect: AffectState,
     /// 她稳定的人格倾向；`None` = 没有自模型。
     pub personality: Option<PersonalityFactors>,
+    /// 她对自己判断力的把握。默认"没样本"，不影响判定。
+    pub self_assurance: crate::SelfAssurance,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -604,6 +606,7 @@ impl ProactiveSystem {
                 source: crate::ExpressionSource::Initiative(&signals),
                 affect,
                 personality: state.personality,
+                self_assurance: state.self_assurance,
                 relation: None,
                 activations: &[],
                 goals: &[],
@@ -1077,6 +1080,7 @@ mod tests {
                     },
                     affect: AffectState::default(),
                     personality: None,
+                    self_assurance: crate::SelfAssurance::unknown(),
                     relation: None,
                     activations: &activations,
                     goals: &[],
@@ -1120,6 +1124,7 @@ mod tests {
                     ..AffectState::default()
                 },
                 personality: None,
+                self_assurance: crate::SelfAssurance::unknown(),
                 relation: None,
                 activations: &[],
                 goals: &[],

@@ -48,6 +48,31 @@ impl ExpectedEventPattern {
         }
     }
 
+    /// 这条预期是关于什么的（见 [`ExpectationSubject`]）。
+    #[must_use]
+    pub fn subject(&self) -> ExpectationSubject {
+        match self {
+            Self::ToolCompleted { operation } | Self::ToolFailed { operation } => {
+                ExpectationSubject::Tool {
+                    operation: operation.clone(),
+                }
+            }
+            Self::HostEvent { kind } => ExpectationSubject::HostEvent { kind: kind.clone() },
+            Self::EventType(event_type) => ExpectationSubject::Event {
+                event_type: *event_type,
+            },
+            Self::MessageContains(needle) => ExpectationSubject::Message {
+                needle: needle.clone(),
+            },
+            Self::ActionSucceeded { idempotency_key } => ExpectationSubject::Action {
+                idempotency_key: idempotency_key.clone(),
+            },
+            Self::Custom(label) => ExpectationSubject::Other {
+                label: label.clone(),
+            },
+        }
+    }
+
     #[must_use]
     pub fn matches(&self, event: &WorldEvent) -> bool {
         match self {
@@ -84,6 +109,29 @@ impl ExpectedEventPattern {
             }
         }
     }
+}
+
+/// 一条预期"是关于什么的"的**可判定形态**。
+///
+/// [`crate::ExpectationError`] 上那个 `outcome_label` 是给人看的一句话；
+/// 宿主需要的是能拿去**路由**的东西。最要紧的一条路由是："这个工具没有按预期
+/// 收场"——世界模型的校准记录正等着它（见 [`crate::ToolExpectationEvidence`]）。
+/// 没有这个字段，宿主只能去匹配中文字符串，那是第二个真相。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ExpectationSubject {
+    /// 在等某个工具的结果。
+    Tool { operation: String },
+    /// 在等宿主声明的某一种事件。
+    HostEvent { kind: String },
+    /// 在等某一类 Core 事件。
+    Event { event_type: EventType },
+    /// 在等消息里出现某句话。
+    Message { needle: String },
+    /// 在等某个动作成功。
+    Action { idempotency_key: String },
+    /// 其它（宿主自定义的 `Custom` 模式）。
+    Other { label: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

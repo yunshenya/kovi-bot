@@ -107,8 +107,8 @@ pub use executive::{
     ExecutivePolicyError, ExecutiveReasonTag, ExecutiveRuntime, ExecutiveScope, ExecutiveSnapshot,
     ExecutiveStore, ExecutiveStoreFuture, ExecutiveTierDecision, Expectation, ExpectationId,
     ExpectationObservation, ExpectationSnapshot, ExpectationStatus, ExpectationStore,
-    ExpectationTracker, ExpectationTrackerConfig, GoalPrioritySnapshot, HardPriority,
-    HypothesisState, MAX_ACTIVE_PLANS, MAX_CONFLICT_PARTICIPANTS, MAX_PLAN_REVISIONS,
+    ExpectationSubject, ExpectationTracker, ExpectationTrackerConfig, GoalPrioritySnapshot,
+    HardPriority, HypothesisState, MAX_ACTIVE_PLANS, MAX_CONFLICT_PARTICIPANTS, MAX_PLAN_REVISIONS,
     MAX_PLAN_STEPS, MAX_REASON_TAGS, MAX_SNAPSHOT_ITEMS, OutgoingSource, PendingOutgoing,
     PlanError, PlanId, PlanRevision, PlanSnapshot, PlanStaleReason, PlanState, PlanStatus,
     PlanStep, PlanStepId, PlanStepKind, PlanStepStatus, PlanStore, PlanValidationError,
@@ -121,7 +121,8 @@ pub use expression::{
     ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence, ExpressionSilenceReason,
     ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason,
     ExpressionWeights, InitiativeSignals, InitiativeSuppression, MAX_BRIEF_LINE_CHARS,
-    MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable, is_addressed_to_her,
+    MAX_BRIEF_MUST_ADDRESS, MIN_ASSURANCE_FACTOR, PersonalityFactors, RelevanceTable,
+    SelfAssurance, SelfAssuranceSource, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
@@ -175,7 +176,7 @@ pub use ports::{
 };
 pub use prediction::{
     AffectPull, ExpectationError, ExpectationLedger, ExpectationOutcome, ExpectationTuning,
-    ExpectationTuningError,
+    ExpectationTuningError, ToolExpectationEvidence, tool_expectation_evidence,
 };
 pub use proactive::{
     MAX_PROACTIVE_CANDIDATES, MotiveCriterion, ProactiveCandidate, ProactiveContext,

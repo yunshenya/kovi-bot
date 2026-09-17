@@ -109,7 +109,8 @@ pub use decision_record::{
 };
 pub use expectation::{
     Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationTracker, ExpectationTrackerConfig, ExpectedEventPattern, ResolvedExpectation,
+    ExpectationSubject, ExpectationTracker, ExpectationTrackerConfig, ExpectedEventPattern,
+    ResolvedExpectation,
 };
 pub use outgoing::{OutgoingSource, PendingOutgoing};
 pub use persistence::{

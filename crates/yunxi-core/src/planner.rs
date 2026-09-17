@@ -963,6 +963,13 @@ pub struct PlannerInput {
     /// 无关的待办稀释。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activated_open_loops: Vec<crate::OpenLoopActivation>,
+    /// 她对自己判断力的把握（由宿主从世界模型的校准记录折出来注入）。
+    ///
+    /// 与 [`Self::expectation_errors`] 配成一对：那些是"这一轮她发现现实和预期
+    /// 不一样"，这一条是"**她总体上还准不准**"。没有后者，"她最近老判断错"
+    /// 只能靠模型从一条条误差里自己归纳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_assurance: Option<crate::SelfAssurance>,
     /// 她原本以为会发生、而现实给出了别的答案的那些事。
     ///
     /// 与 [`Self::expectation_notes`] 的区别是性质：notes 说"结果是什么"，
@@ -994,6 +1001,7 @@ impl PlannerInput {
             expression: None,
             encoding: None,
             activated_open_loops: Vec::new(),
+            self_assurance: None,
             expectation_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
         }
@@ -1028,6 +1036,16 @@ impl PlannerInput {
     #[must_use]
     pub fn with_expectation_errors(mut self, errors: Vec<crate::ExpectationError>) -> Self {
         self.expectation_errors = errors;
+        self
+    }
+
+    /// Attaches how well she currently trusts her own judgement.
+    ///
+    /// `SelfAssurance::unknown()` 明确表示"没有样本"，与"没接这条线"是两回事——
+    /// 前者会如实告诉模型她还没把握，后者什么都不说。
+    #[must_use]
+    pub const fn with_self_assurance(mut self, assurance: crate::SelfAssurance) -> Self {
+        self.self_assurance = Some(assurance);
         self
     }
 

@@ -6252,6 +6252,33 @@ fn keeps_existing_prepared_plan(admission: Option<IncomingAdmission>) -> bool {
     admission.is_some_and(|admission| admission.preserved_prepared)
 }
 
+/// 把"工具没有按预期收场"的预期误差喂给世界模型。
+///
+/// 只处理 [`yunxi_core::ExpectationSubject::Tool`] 那一类——别的预期不是关于
+/// 世界规律的（见 `tool_expectation_evidence`）。已经如实到达的工具结果由世界
+/// 模型自己的事件通路记账，这里不重复。
+fn feed_tool_expectation_errors(input: &PlannerInput) {
+    for error in &input.expectation_errors {
+        let Some(evidence) = yunxi_core::tool_expectation_evidence(error) else {
+            continue;
+        };
+        if !evidence.outcome.is_a_miss() {
+            continue;
+        }
+        super::world_model::record_observation(
+            yunxi_core::world_model::WorldScope::Global,
+            yunxi_core::world_model::ObservationKind::ToolResult,
+            yunxi_core::world_model::ObservationSource::DerivedObservation,
+            &format!(
+                "工具 `{}` 没有按预期收场（{}）",
+                evidence.operation,
+                evidence.outcome.as_str(),
+            ),
+            None,
+        );
+    }
+}
+
 impl ModelBackend for KoviModelBackend {
     fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
         let future = async move {
@@ -6270,6 +6297,12 @@ impl ModelBackend for KoviModelBackend {
                     input.affect_read,
                 );
             }
+            // **世界模型 ← 预期误差**：只有 Core 知道"工具压根没回答"。
+            //
+            // 世界模型自己也会在工具事件到达时记一次校准误差，但它是由**事件**
+            // 驱动的——一个超时之后什么也不回的工具不产生事件，它就永远学不到。
+            // Core 那条 60 秒的工具预期窗口正好接住这一种，所以这里只把它喂过去。
+            feed_tool_expectation_errors(input);
             let mind_projection =
                 MindDecisionProjection::for_input(input, baseline_disposition(input));
             if input.mind.influence_mode() != MindInfluenceMode::Shadow {

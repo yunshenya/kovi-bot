@@ -769,6 +769,87 @@ impl PersonalityFactors {
     }
 }
 
+/// 她对自己判断力的把握。
+///
+/// # 它是"世界模型 → 她自己"那条通道的落点
+///
+/// 世界模型记的是"我猜这个工具会成功，结果失败了"——那是关于**世界规律**的账。
+/// 而它对她真正有影响的地方是：**下一次她还敢不敢凭猜测开口**。在此之前这条
+/// 通道不存在：世界模型的 `calibration_accuracy()` 只被打印出来（宿主里
+/// `let Some(accuracy) = world.calibration_accuracy()` 之后就是一句日志），
+/// 没有任何东西因为"她最近老判错"而改变。
+///
+/// 和 [`crate::CognitiveCapabilitySnapshot`] 同一个模式：Core 拥有这个有界证据，
+/// 宿主像 `set_capability` 那样把它注进来——因为"她判断得准不准"只有握有
+/// 世界模型的那一侧算得出来，而"这该不该让她收敛"是 Core 的判断。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SelfAssurance {
+    calibration: Option<f32>,
+}
+
+/// 校准差到极点时，开口的期望价值还剩多少。
+///
+/// 它**不是 0**：判断力差该让她收敛，不该让她闭嘴——一个总猜错的人更需要问一句，
+/// 而不是更不需要。所以最坏情况下期望价值减半，而不是归零。
+pub const MIN_ASSURANCE_FACTOR: f32 = 0.5;
+
+impl Default for SelfAssurance {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl SelfAssurance {
+    /// 还没有样本：**没把握不等于没信心**，此时不影响任何判定。
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self { calibration: None }
+    }
+
+    pub fn new(calibration: Option<f32>) -> Result<Self, ExpressionConfigError> {
+        if let Some(calibration) = calibration
+            && (!calibration.is_finite() || !(0.0..=1.0).contains(&calibration))
+        {
+            return Err(ExpressionConfigError::OutOfRange {
+                field: "calibration",
+            });
+        }
+        Ok(Self { calibration })
+    }
+
+    /// 世界模型给的校准准确率；`None` = 样本还不够。
+    ///
+    /// "最近错了几次"那个**原始条数不在这里**：它不影响开口的判定，而一个只会
+    /// 单调增长的计数器放在判定输入里迟早会被误用。需要它去写一条自我局限的
+    /// （[`crate::SelfModel::with_learned_limitation`]）可以直接读世界模型的
+    /// 误差记录。
+    #[must_use]
+    pub const fn calibration(self) -> Option<f32> {
+        self.calibration
+    }
+
+    /// 折算成"开口的期望价值"要乘的系数（[`MIN_ASSURANCE_FACTOR`]`..=1`）。
+    #[must_use]
+    pub fn confidence_factor(self) -> f32 {
+        match self.calibration {
+            None => 1.0,
+            Some(calibration) => {
+                MIN_ASSURANCE_FACTOR + (1.0 - MIN_ASSURANCE_FACTOR) * calibration.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// 宿主提供的"她对自己判断力的把握"。
+///
+/// 与 [`crate::MindSnapshotProvider`] 同一个模式：它**被安装进来**，而不是每次
+/// 判定去问一次。理由是算得出校准准确率的那一侧要读世界模型（在宿主里是一次
+/// 快照装载），而那条路不该由每一次表达判定来触发。宿主按自己的节奏刷新缓存，
+/// Core 只负责在判定时读那一个数。
+pub trait SelfAssuranceSource: Send + Sync {
+    fn assurance(&self) -> SelfAssurance;
+}
+
 /// 一次判定的完整结果：**她有多想说**（[`ExpressionAppraisal`]）与
 /// **她决定怎么办**（[`ExpressionDecision`]）都在这里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1012,6 +1093,8 @@ pub struct ExpressionInput<'a> {
     pub affect: AffectState,
     /// 她稳定的人格倾向；`None` = 没有自模型，判定完全按当下状态走。
     pub personality: Option<PersonalityFactors>,
+    /// 她对自己判断力的把握。`unknown()` = 没样本，判定不受影响。
+    pub self_assurance: SelfAssurance,
     pub relation: Option<RelationState>,
     /// 这一轮被激活的未结之事（见 [`crate::activate_open_loops`]）。
     pub activations: &'a [OpenLoopActivation],
@@ -1626,6 +1709,8 @@ fn drive_of(
     let expected_value = ((params.expected_value_base + params.expected_value_warmth * warmth)
         * (1.0 - params.expected_value_risk_discount * social_risk))
         .clamp(0.0, 1.0);
+    // **判断力差该让她收敛，不该让她闭嘴**——期望价值按校准打折，而不是归零。
+    let expected_value = expected_value * input.self_assurance.confidence_factor();
     // 爱玩与坦率的人更愿意承担"说一句"的成本。
     let expected_value = blend_with_personality(
         expected_value,
@@ -1999,6 +2084,7 @@ mod tests {
             },
             affect: AffectState::default(),
             personality: None,
+            self_assurance: SelfAssurance::unknown(),
             relation: None,
             activations,
             goals: &[],
@@ -2382,6 +2468,81 @@ mod tests {
             );
             assert_eq!(assessment.appraisal().personality_influence(), 0.0);
         }
+    }
+
+    /// **判断力差该让她收敛，不该让她闭嘴、也不该让她照旧。**
+    ///
+    /// 这是"世界模型 → 她自己"那条通道的落点：世界模型的校准准确度进到这里，
+    /// 改变的是**她开口的期望价值**——而它是有下界的，一个总猜错的人更需要问
+    /// 一句，不是更不需要。
+    #[test]
+    fn poor_calibration_makes_her_hold_back_without_silencing_her() {
+        let event = message_event(crate::ConversationKind::Direct, false, false, "在吗");
+        let activations = Vec::new();
+        let system = ExpressionSystem::with_defaults();
+
+        let mut no_samples = input(&event, &activations);
+        no_samples.self_assurance = SelfAssurance::unknown();
+        let mut poor = input(&event, &activations);
+        poor.self_assurance = SelfAssurance::new(Some(0.1)).expect("valid");
+        let mut perfect = input(&event, &activations);
+        perfect.self_assurance = SelfAssurance::new(Some(1.0)).expect("valid");
+
+        let unknown = system.assess(&no_samples);
+        let poor = system.assess(&poor);
+        let perfect = system.assess(&perfect);
+
+        assert!(
+            poor.appraisal().drive().expected_value < unknown.appraisal().drive().expected_value,
+            "最近老判断错，她开口的期望价值必须降下来"
+        );
+        assert_eq!(
+            perfect.appraisal().drive().expected_value,
+            unknown.appraisal().drive().expected_value,
+            "校准满分与没有样本都不该打折"
+        );
+        assert!(poor.appraisal().impulse() < unknown.appraisal().impulse());
+        assert!(
+            poor.is_speak(),
+            "判断力差不该把一句私聊判成不回——该收敛，不该闭嘴"
+        );
+    }
+
+    /// 没样本就是没样本：`unknown()` 不该影响任何一项。
+    #[test]
+    fn unknown_assurance_leaves_every_factor_alone() {
+        let event = message_event(crate::ConversationKind::Group, true, false, "在吗");
+        let activations = Vec::new();
+        let baseline = ExpressionSystem::with_defaults().assess(&input(&event, &activations));
+        let mut view = input(&event, &activations);
+        view.self_assurance = SelfAssurance::unknown();
+        let assessment = ExpressionSystem::with_defaults().assess(&view);
+        assert_eq!(
+            assessment.appraisal().impulse(),
+            baseline.appraisal().impulse()
+        );
+        assert_eq!(SelfAssurance::unknown().confidence_factor(), 1.0);
+        assert_eq!(SelfAssurance::unknown().calibration(), None);
+    }
+
+    #[test]
+    fn assurance_is_validated_instead_of_trusted() {
+        assert!(SelfAssurance::new(Some(0.5)).is_ok());
+        assert!(SelfAssurance::new(None).is_ok());
+        assert!(matches!(
+            SelfAssurance::new(Some(1.5)),
+            Err(ExpressionConfigError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            SelfAssurance::new(Some(f32::NAN)),
+            Err(ExpressionConfigError::OutOfRange { .. })
+        ));
+        assert_eq!(
+            SelfAssurance::new(Some(0.0))
+                .expect("valid")
+                .confidence_factor(),
+            MIN_ASSURANCE_FACTOR
+        );
     }
 
     /// 人格倾向自己也必须有界：越界要被拒，而不是被夹掉。

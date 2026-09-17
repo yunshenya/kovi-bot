@@ -226,13 +226,55 @@ pub struct ExpectationError {
     pub direction: f32,
     /// 它属于谁（会话 / 人 / 目标 / 全局）。
     pub scope: ExecutiveScope,
-    /// 她是被什么打中的：一串稳定的、可落盘的结局标签。
+    /// 她是被什么打中的：一串稳定的、可落盘的结局标签（给人看的）。
     pub outcome_label: String,
+    /// 同一条误差的**可路由**形态。
+    ///
+    /// `outcome_label` 是一句话，宿主拿它去路由只能靠匹配字符串；这个字段是
+    /// 给机器看的。最要紧的一条路由见 [`ToolExpectationEvidence`]。
+    pub subject: crate::ExpectationSubject,
     /// 到账时间。
     pub observed_at: DateTime<Utc>,
 }
 
-/// 情绪增量的形状：和 [`crate::RelationPull`] 同一个道理——**增量，不是绝对值**。
+/// 一条"工具没有按预期收场"的证据，专门给世界模型吃。
+///
+/// # 为什么需要它
+///
+/// runtime 与世界模型在**预测同一件事**：每次工具调用，runtime 自动登记一条
+/// `ToolCompleted { operation }` 预期（confidence 1.0、60 秒窗口），同时宿主的
+/// 世界模型也 `record_prediction(...)` 猜同一个工具的结果。两边各记各的账，
+/// 任何一边错了另一边都不知道——这就是用户图里
+/// `World Model → Prediction → Prediction Error` 那一段断掉的地方。
+///
+/// 这个类型是那条通道的 Core 侧端点：runtime 已经在
+/// [`crate::PlannerInput::expectation_errors`] 里给出了误差，宿主只要挑出
+/// [`ExpectationSubject::Tool`] 的那些、折成这个形状，就能喂给世界模型的校准。
+/// **两套状态都留着**（一个关于世界规律、一个关于她的期待），只是不再互不相识。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolExpectationEvidence {
+    /// 哪个工具。
+    pub operation: String,
+    /// 它没有按预期收场的方式。
+    pub outcome: ExpectationOutcome,
+    /// 这一次差了多少（`0..=1`）——世界模型要的校准强度就是它。
+    pub magnitude: f32,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// 从一条预期误差里取出世界模型要的那一份；不是工具类的返回 `None`。
+#[must_use]
+pub fn tool_expectation_evidence(error: &ExpectationError) -> Option<ToolExpectationEvidence> {
+    let crate::ExpectationSubject::Tool { operation } = &error.subject else {
+        return None;
+    };
+    Some(ToolExpectationEvidence {
+        operation: operation.clone(),
+        outcome: error.outcome,
+        magnitude: error.magnitude,
+        observed_at: error.observed_at,
+    })
+}
 ///
 /// 写成增量而不是"新的情绪"，是为了让"这一轮模型也提了一个情绪更新"这件事
 /// 不会把它覆盖掉：两个写者相加，而不是后者盖前者。
@@ -291,6 +333,7 @@ impl ExpectationError {
                 direction: tuning.confirmation_direction,
                 scope: resolved.scope.clone(),
                 outcome_label: describe(&resolved.expectation.expected_event),
+                subject: resolved.expectation.expected_event.subject(),
                 observed_at: now,
             },
             ExpectationOutcome::Overdue => {
@@ -315,6 +358,7 @@ impl ExpectationError {
                     direction: tuning.overdue_direction,
                     scope: resolved.scope.clone(),
                     outcome_label: describe(&resolved.expectation.expected_event),
+                    subject: resolved.expectation.expected_event.subject(),
                     observed_at: now,
                 }
             }
@@ -325,6 +369,7 @@ impl ExpectationError {
                 direction: tuning.contradicted_direction,
                 scope: resolved.scope.clone(),
                 outcome_label: describe(&resolved.expectation.expected_event),
+                subject: resolved.expectation.expected_event.subject(),
                 observed_at: now,
             },
         };
@@ -709,6 +754,96 @@ mod tests {
             }
         }
         assert!(ledger.tracked_scopes() <= 3, "{}", ledger.tracked_scopes());
+    }
+
+    /// **"工具没有按预期收场"必须能被机器认出来、并且只认工具那一类。**
+    ///
+    /// 这是世界模型那条通道的 Core 侧端点：runtime 已经在 `expectation_errors`
+    /// 里给出了误差，宿主只要挑出工具类的喂给世界模型。没有这个字段，宿主只能
+    /// 去匹配中文字符串。
+    #[test]
+    fn only_tool_misses_are_routed_to_the_world_model() {
+        let now = Utc::now();
+        let tuning = ExpectationTuning::default();
+
+        let tool_miss = |operation: &str, status: ExpectationStatus| {
+            let mut expectation = Expectation::new(
+                ActionId::new(),
+                ExpectedEventPattern::ToolCompleted {
+                    operation: operation.to_owned(),
+                },
+                0.9,
+                Some(now - chrono::Duration::minutes(1)),
+            );
+            expectation.status = status;
+            ExpectationError::from_resolved(
+                &ResolvedExpectation {
+                    expectation,
+                    status,
+                    scope: ExecutiveScope::Global,
+                },
+                now,
+                tuning,
+            )
+            .expect("一次工具落空是一条误差")
+        };
+
+        let overdue = tool_miss("web.search", ExpectationStatus::Expired);
+        let evidence = tool_expectation_evidence(&overdue).expect("工具类误差必须可路由");
+        assert_eq!(evidence.operation, "web.search");
+        assert_eq!(evidence.outcome, ExpectationOutcome::Overdue);
+        assert!(evidence.magnitude > 0.0);
+
+        // 别的类别的预期**不会**被误喂给世界模型。
+        let mut host_expectation = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::HostEvent {
+                kind: "build.failed".to_owned(),
+            },
+            0.9,
+            Some(now - chrono::Duration::minutes(1)),
+        );
+        host_expectation.status = ExpectationStatus::Expired;
+        let host_miss = ExpectationError::from_resolved(
+            &ResolvedExpectation {
+                expectation: host_expectation,
+                status: ExpectationStatus::Expired,
+                scope: ExecutiveScope::Global,
+            },
+            now,
+            tuning,
+        )
+        .expect("逾期是一条误差");
+        assert!(
+            tool_expectation_evidence(&host_miss).is_none(),
+            "宿主事件不是工具结果，不该进世界模型的校准"
+        );
+        assert_eq!(
+            host_miss.subject,
+            crate::ExpectationSubject::HostEvent {
+                kind: "build.failed".to_owned()
+            }
+        );
+    }
+
+    /// 可路由形态与"给人看的那句话"是两个字段，各管各的。
+    #[test]
+    fn the_routable_subject_is_not_the_human_label() {
+        let now = Utc::now();
+        let error = ExpectationError::from_resolved(
+            &resolved(ExpectationStatus::Expired, 0.8, Some(now)),
+            now,
+            ExpectationTuning::default(),
+        )
+        .expect("逾期");
+        assert!(!error.outcome_label.is_empty(), "给人看的那句话要在");
+        assert_eq!(
+            error.subject,
+            crate::ExpectationSubject::Event {
+                event_type: crate::EventType::MessageReceived
+            },
+            "给机器看的那一侧必须是结构化的"
+        );
     }
 
     #[test]
