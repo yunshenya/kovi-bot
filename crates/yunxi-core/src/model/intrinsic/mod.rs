@@ -35,7 +35,7 @@ pub use runtime::{
     IntrinsicRuntimeError, IntrinsicRuntimeMetrics, IntrinsicRuntimeMetricsSnapshot,
     IntrinsicTokenCallback, TextInferenceRequest, VisionInferenceRequest,
 };
-pub use text::bounded_text_prompt;
+pub use text::{bounded_text_prompt, neutralize_chatml_markers};
 pub use tokenizer::{estimate_tokens, truncate_to_tokens};
 pub use vision::validate_vision_input;
 

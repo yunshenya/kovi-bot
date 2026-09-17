@@ -25,7 +25,7 @@ pub use intrinsic::{
     IntrinsicModelRuntime, IntrinsicRuntimeConfig, IntrinsicRuntimeError, IntrinsicRuntimeMetrics,
     IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback, MiniMindEngine, TextInferenceRequest,
     UnavailableIntrinsicEngine, VisionInferenceRequest, completion_prompt, estimate_tokens,
-    lexical_completion, parse_input_completion, truncate_to_tokens,
+    lexical_completion, neutralize_chatml_markers, parse_input_completion, truncate_to_tokens,
 };
 pub use manifest::{
     INTRINSIC_MANIFEST_VERSION, IntrinsicAsset, IntrinsicModelManifest, MAX_INTRINSIC_ASSETS,

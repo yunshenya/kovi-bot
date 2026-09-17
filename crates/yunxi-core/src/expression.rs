@@ -95,6 +95,22 @@ impl ExpressionMotive {
             Self::Curiosity => Some(crate::ProactiveMotive::Curiosity),
         }
     }
+
+    /// 中文口径，给提示词里的"她为什么想说"用。
+    ///
+    /// 放在 Core 而不是宿主：这七种动机是 Core 的**封闭词汇**，换一个宿主不该换
+    /// 一套说法。宿主只负责把它放进自己的措辞里（与 `profile_lines` 同一条分工）。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Reply => "回应她刚看到的这条消息",
+            Self::FollowUp => "接上一件没说完的事",
+            Self::CheckIn => "关心一下对方",
+            Self::Share => "想分享点什么",
+            Self::React => "对刚发生的事作出反应",
+            Self::Curiosity => "好奇",
+        }
+    }
 }
 
 /// 表达要满足的语气约束。它是**从她自己的状态折出来的**，不是提示词里的形容词：
@@ -197,6 +213,44 @@ impl ExpressionBrief {
             SpeakTarget::Conversation(_) => None,
             SpeakTarget::Person(id) => Some(id),
         }
+    }
+
+    /// 把这张发言单渲染成**有界的约束行**，供提示词使用。
+    ///
+    /// # 它是什么，不是什么（照抄本类型的契约，别在这里加码）
+    ///
+    /// 这是**约束**，不是替模型做决定：Core 已经定了她要说、对谁说、因为什么、
+    /// 必须提到什么；模型只负责把这些变成她真正会说的那句话，**并且仍然可以在
+    /// 计划里返回 `Noop`**——发言单是入场券，不是命令。所以下面每一行都只描述
+    /// "真要说的时候要满足什么"，没有一行能读成"必须开口"。
+    ///
+    /// 形状由 Core 定（几条、每条多长），宿主只负责加自己的措辞——与
+    /// [`crate::memory::profile_lines`] 同一条分工。这也是这张单子以前**生产零读者**
+    /// 的修法：不是把它降级成审计字段，而是让宿主真的把它念给模型听。
+    ///
+    /// 行数上界：3 条固定行 + `must_address`（本身已在 [`Self`] 构造时有界）。
+    #[must_use]
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(3 + self.must_address.len());
+        lines.push(format!("动机：{}", self.motive.label()));
+        lines.push(format!(
+            "想说的程度：想说 {:.2}、该说 {:.2}（都是 0..1，不是必须开口）",
+            self.impulse.clamp(0.0, 1.0),
+            self.urgency.clamp(0.0, 1.0),
+        ));
+        lines.push(format!(
+            "语气：亲近 {:.2}、克制 {:.2}、精神 {:.2}（都是 0..1）",
+            self.tone.warmth.clamp(0.0, 1.0),
+            self.tone.restraint.clamp(0.0, 1.0),
+            self.tone.energy.clamp(0.0, 1.0),
+        ));
+        for item in &self.must_address {
+            let line = bounded_line(item);
+            if !line.is_empty() {
+                lines.push(format!("本来就想提：{line}"));
+            }
+        }
+        lines
     }
 }
 
@@ -2510,6 +2564,49 @@ mod tests {
         assert!(assessment.decision().calls_the_model());
         let brief = assessment.brief();
         assert_eq!(brief.motive(), ExpressionMotive::CheckIn);
+    }
+
+    /// **发言单能渲染成有界的约束行，而且读不成"必须开口"。**
+    ///
+    /// 这张单子以前在生产里零读者（宿主一个字段都没读），修法是把它真的念给模型
+    /// 听——所以"渲染出来长什么样"从此是契约的一部分：动机、想说的程度、语气、
+    /// 本来就想提的事都要在，行数与每行长度都有界，而且**不能有一行读成命令**
+    /// （发言单是入场券不是命令：模型仍然可以返回 `Noop`）。
+    #[test]
+    fn the_brief_renders_bounded_constraint_lines() {
+        let event = message_event(
+            crate::ConversationKind::Direct,
+            false,
+            false,
+            "我今天辞职了。",
+        );
+        let activations = Vec::new();
+        let assessment = ExpressionSystem::with_defaults().assess(
+            &input(&event, &activations),
+            crate::ExpressionVerdict::Approve,
+        );
+        let brief = assessment.brief();
+
+        let lines = brief.render_lines();
+        assert!(!lines.is_empty(), "开口的那一轮必须给得出约束");
+        assert_eq!(lines[0], format!("动机：{}", brief.motive().label()));
+        assert!(
+            lines.iter().any(|line| line.starts_with("想说的程度：")),
+            "有多想说是这张单子存在的理由之一：{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("语气：")),
+            "语气约束要带上：{lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                line.chars().count() <= MAX_BRIEF_LINE_CHARS + "本来就想提：".chars().count(),
+                "每一行都要有界：{line}"
+            );
+            assert!(!line.contains('\n'), "一行就是一行：{line}");
+        }
+        // 固定三行 + 至多 `must_address` 条。
+        assert!(lines.len() <= 3 + brief.must_address().len());
     }
 
     /// **场景 3：想说但不适合说。** 冲动很高，社交风险更高 → 沉默。
