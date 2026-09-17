@@ -1283,4 +1283,69 @@ mod tests {
             "没到点的、以及压根没有期限的，都不该被钟结算掉"
         );
     }
+
+    /// **挂在 goal 上的预期，由那个 goal 自己的完成事件了结。**
+    ///
+    /// 这条判据曾经写死 `false`：goal 作用域的预期永远无法被任何事件兑现，
+    /// 只能等到期或任务静默结束——而"等这个目标完成"恰恰是它唯一该被兑现的方式。
+    #[tokio::test]
+    async fn a_goal_scoped_expectation_is_settled_by_its_own_goal_completion() {
+        let controller = ExecutiveController::new(ExecutivePolicy::default())
+            .expect("default Executive policy is valid");
+        let goal_id = crate::GoalId::new();
+        let other_goal = crate::GoalId::new();
+        let scope = crate::executive::ExecutiveScope::Goal { goal_id };
+        let expectation = Expectation::new(
+            crate::ActionId::new(),
+            ExpectedEventPattern::EventType(crate::EventType::GoalCompleted),
+            0.7,
+            Some(Utc::now() + chrono::Duration::minutes(5)),
+        );
+        let expectation_id = expectation.id;
+        assert!(
+            controller
+                .register_expectation_for_scope(scope.clone(), expectation)
+                .expect("registration succeeds")
+        );
+
+        // ① 另一个 goal 的完成事件不该兑现它：判据是同一个主体，不是"goal 一律不算"。
+        let stranger = crate::WorldEvent::new(
+            Utc::now(),
+            crate::EventScope::Goal {
+                goal_id: other_goal,
+            },
+            crate::EventPriority::High,
+            crate::WorldEventKind::GoalCompleted(crate::event::GoalCompletedEvent {
+                goal_id: other_goal,
+            }),
+        );
+        assert!(
+            controller
+                .observe_expectations_resolved(&stranger)
+                .is_empty(),
+            "别的 goal 完成不该消费它"
+        );
+        assert_eq!(
+            controller.snapshot().pending_expectations.len(),
+            1,
+            "它仍然挂着"
+        );
+
+        // ② 它自己的 goal 完成了：这才是它等的那件事。
+        let mine = crate::WorldEvent::new(
+            Utc::now(),
+            crate::EventScope::Goal { goal_id },
+            crate::EventPriority::High,
+            crate::WorldEventKind::GoalCompleted(crate::event::GoalCompletedEvent { goal_id }),
+        );
+        let resolved = controller.observe_expectations_resolved(&mine);
+        assert_eq!(resolved.len(), 1, "同一个 goal 的完成事件该兑现它");
+        assert_eq!(resolved[0].expectation.id, expectation_id);
+        assert_eq!(resolved[0].status, ExpectationStatus::Satisfied);
+        assert_eq!(resolved[0].scope, scope);
+        assert!(
+            controller.snapshot().pending_expectations.is_empty(),
+            "终态之后不该再挂着"
+        );
+    }
 }

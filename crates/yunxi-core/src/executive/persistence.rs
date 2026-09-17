@@ -50,6 +50,11 @@ impl ExecutiveScope {
     ///
     /// `Global` owns everything, which is what a host that never scopes an
     /// expectation already gets.
+    ///
+    /// **`Goal` 由同一个 goal 自己的事件了结。** 这里曾经写死 `false`，于是挂在
+    /// goal 上的预期永远无法被任何事件兑现——它只能等到期或任务静默结束。
+    /// 判据与另外两档同形：**同一个主体**才算数（一个 goal 的完成事件不该兑现
+    /// 另一个 goal 的预期），而不是"goal 天生不可兑现"。
     #[must_use]
     pub fn admits(&self, event_scope: &Self) -> bool {
         match self {
@@ -66,7 +71,12 @@ impl ExecutiveScope {
                     person_id: candidate
                 } if candidate == person_id
             ),
-            Self::Goal { .. } => false,
+            Self::Goal { goal_id } => matches!(
+                event_scope,
+                Self::Goal {
+                    goal_id: candidate
+                } if candidate == goal_id
+            ),
         }
     }
 }
