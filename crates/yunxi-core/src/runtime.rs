@@ -7668,6 +7668,9 @@ mod tests {
     struct TestMemoryStore {
         recalled_scopes: Mutex<Vec<MemoryScope>>,
         recalled_kinds: Mutex<Vec<Vec<MemoryKind>>>,
+        /// 每次召回用的查询词。作用域能说明"读了哪一片"，只有它才能说明
+        /// **"她为什么去读"**——未结之事那条补召回就靠它认出来。
+        recalled_queries: Mutex<Vec<String>>,
     }
 
     impl MemoryStore for TestMemoryStore {
@@ -7691,6 +7694,10 @@ mod tests {
                     .lock()
                     .expect("memory kind recorder lock")
                     .push(query.kinds().to_vec());
+                self.recalled_queries
+                    .lock()
+                    .expect("memory query recorder lock")
+                    .push(query.text().to_owned());
                 // 端口契约要求按类别返回：档案查询只该拿到 profile，普通回忆拿到别的。
                 let kind = if query.kinds() == [MemoryKind::Profile] {
                     MemoryKind::Profile
@@ -10864,6 +10871,85 @@ mod tests {
                 .as_slice(),
             &[person_id],
             "群聊回合仍然要读关系（语气档与静默门控都用它）"
+        );
+    }
+
+    /// **未结之事也会把"关于这件事"的记忆捞上来。**
+    ///
+    /// 主召回用的查询词是**这一轮说了什么**（这里是 `hello`），它答不了"关于这件
+    /// 还没做完的事，她记得什么"。这条钉的是 Phase 5 补的那一次召回：查询词换成
+    /// 那件未结之事的摘要，作用域仍是**本会话**——和别人说话时不会因此看到她
+    /// 别处的记忆。
+    #[tokio::test]
+    async fn unfinished_business_also_pulls_up_its_own_memories() {
+        let conversation_id = ConversationId::new();
+        let summary = "辞职那件事后来怎么样了";
+        let memory = Arc::new(TestMemoryStore::default());
+        let open_loops = Arc::new(TestOpenLoopStore::with_loops(vec![
+            OpenLoop::new(
+                OpenLoopId::new(),
+                OpenLoopOwner::Conversation(conversation_id),
+                OpenLoopKind::FollowUp,
+                summary,
+                Utc::now() - chrono::Duration::hours(20),
+            )
+            .expect("valid open loop"),
+        ]));
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel)
+                .with_memory(memory.clone())
+                .with_open_loops(open_loops.clone()),
+        )
+        .expect("valid runtime");
+
+        let _input = runtime
+            .planner_input_with_context(group_message(conversation_id, PersonId::new()))
+            .await;
+
+        let queries = memory
+            .recalled_queries
+            .lock()
+            .expect("memory query recorder lock")
+            .clone();
+        assert!(
+            queries.iter().any(|query| query == "hello"),
+            "按本轮正文召回的那一次不该消失：{queries:?}"
+        );
+        assert!(
+            queries.iter().any(|query| query == summary),
+            "那件旧事该把自己那一路的记忆也捞上来：{queries:?}"
+        );
+        // 作用域没有被放宽：多出来的那一次读的仍是本会话。
+        assert!(
+            memory
+                .recalled_scopes
+                .lock()
+                .expect("memory recorder lock")
+                .iter()
+                .all(|scope| *scope == MemoryScope::Conversation(conversation_id)
+                    || matches!(scope, MemoryScope::Person(_))),
+            "补召回不许把作用域扩到本会话与发言人之外"
+        );
+
+        // 没有任何未结之事时，一次都不多花：查询词只有按本轮正文的那一条。
+        let bare_memory = Arc::new(TestMemoryStore::default());
+        let (_handle, bare) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(bare_memory.clone()),
+        )
+        .expect("valid runtime");
+        let _input = bare
+            .planner_input_with_context(group_message(conversation_id, PersonId::new()))
+            .await;
+        let bare_queries = bare_memory
+            .recalled_queries
+            .lock()
+            .expect("memory query recorder lock")
+            .clone();
+        assert!(
+            !bare_queries.iter().any(|query| query == summary),
+            "没有未结之事就不该有那一次补召回：{bare_queries:?}"
         );
     }
 
