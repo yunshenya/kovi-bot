@@ -585,8 +585,8 @@ enum RelationToolOffer {
     RouteWithoutTools,
     /// 没下发：这一轮本来就是工具轮，自带整套工具，不需要单独补。
     AlreadyAToolTurn,
-    /// 没下发：不是"被点名的群聊回合"（没点名、私聊、自主回合等）。
-    NotAnAddressedGroupTurn,
+    /// 没下发：不是"有人正在跟她说话"的回合（没点名的群消息、自主回合等）。
+    NotAnAddressedTurn,
 }
 
 impl RelationToolOffer {
@@ -595,7 +595,7 @@ impl RelationToolOffer {
             Self::Offered => "offered",
             Self::RouteWithoutTools => "route_without_tools",
             Self::AlreadyAToolTurn => "already_a_tool_turn",
-            Self::NotAnAddressedGroupTurn => "not_an_addressed_group_turn",
+            Self::NotAnAddressedTurn => "not_an_addressed_turn",
         }
     }
 
@@ -607,7 +607,7 @@ impl RelationToolOffer {
 fn relation_tool_offer(
     route: HostModelRoute,
     tool_protocol_authorized: bool,
-    addressed_group_turn: bool,
+    addressed_turn: bool,
 ) -> RelationToolOffer {
     if route != HostModelRoute::Strong {
         return RelationToolOffer::RouteWithoutTools;
@@ -615,13 +615,13 @@ fn relation_tool_offer(
     if tool_protocol_authorized {
         return RelationToolOffer::AlreadyAToolTurn;
     }
-    if !addressed_group_turn {
-        return RelationToolOffer::NotAnAddressedGroupTurn;
+    if !addressed_turn {
+        return RelationToolOffer::NotAnAddressedTurn;
     }
     RelationToolOffer::Offered
 }
 
-/// 被点名的群聊回合要不要单独带上 `relation_lookup` 一个工具。
+/// 有人在跟她说话的回合要不要单独带上 `relation_lookup` 一个工具。
 ///
 /// 为什么需要这条：工具原本只在"工具轮"下发（`tool_intent || tool_follow_up`），而
 /// `tool_intent` 是**正文关键词**判出来的（`likely_requires_tool_protocol`）。于是
@@ -634,15 +634,24 @@ fn relation_tool_offer(
 /// 比这个目标大得多。与 `autonomous_call_only` 同一个思路：她要的只是"查一眼关系"。
 ///
 /// 判据与 `offers_sticker_tool_alone` 同一套（Strong / 非工具轮 / 有入站消息），另加
-/// "这一轮确实在点名她"：未点名的旁听回合她本来就不该开口，给她这个工具只会诱使她
+/// "这一轮确实有人在跟她说话"：未点名的旁听回合她本来就不该开口，给她这个工具只会诱使她
 /// 为"要不要插句话"多花一轮。被引用的消息也算点名（`addressed_to_agent` 由宿主判定）。
-/// 这一轮是不是"群里有人在点名她"。
 ///
-/// 只认群聊：私聊本来就是一对一，没有"要不要接这个人"的判断问题。被引用她那一支由
-/// 宿主的 `addressed_to_agent` 给出（`InboundMessage::from_group` 已按结构化 at /
-/// 正文叫名字 / 引用她判过），这里不重复实现一份判据。
-fn addressed_group_turn(kind: &WorldEventKind, conversation: QqConversation) -> bool {
-    matches!(conversation, QqConversation::Group { .. })
+/// **私聊也算**（2026-09-17 补）。原先只认群聊，理由是"私聊一对一，没有'要不要接这个人'
+/// 的判断问题"——那是针对**判断**用途说的；而这条工具还有第二个用途：**查看**，私聊恰恰
+/// 是最自然问出口的地方（"你好感度多少"）。当时私聊落到 `NotAnAddressedTurn`，工具与那句
+/// 口径都不下发，她只能凭感觉答"看不到"。群聊那条路已经这么答过一次（08:36），所以这里
+/// 把两种会话一起放开。被引用她那一支仍由宿主的 `addressed_to_agent` 给出
+/// （`InboundMessage::from_group` 已按结构化 at / 正文叫名字 / 引用她判过），这里不重复
+/// 实现一份判据；私聊那条由 `InboundMessage::from_private` 写死为 true。
+fn addressed_turn(kind: &WorldEventKind, conversation: QqConversation) -> bool {
+    // 穷举写开、不用 `matches!`：将来加会话种类时这里会编译失败，而不是静默把这一格的
+    // 工具收走——"新增变体被静默降级"是这个仓库记过好几次的形态。
+    let conversation_counts = match conversation {
+        QqConversation::Group { .. } => true,
+        QqConversation::Private { .. } => true,
+    };
+    conversation_counts
         && matches!(
             kind,
             WorldEventKind::MessageReceived(message) if message.addressed_to_agent
@@ -7012,21 +7021,21 @@ impl ModelBackend for KoviModelBackend {
                 native_tool_specs = Some(vec![spec.clone()]);
                 core_tool_registry = Some(registry.clone());
             }
-            // 被点名的群聊回合也单独带 `relation_lookup`：见 `relation_tool_offer`
-            // 的说明——拆门之后"她回复前先查一眼这个人"必须真的做得到。与 sticker
-            // 同时成立时两个都带上（都只读），不是互相覆盖。
-            let relation_addressed_group_turn =
-                addressed_group_turn(input.event.kind(), conversation);
+            // 有人在跟她说话的回合（被点名的群聊、私聊）也单独带 `relation_lookup`：
+            // 见 `relation_tool_offer` 的说明——拆门之后"她回复前先查一眼这个人"必须
+            // 真的做得到，而"用户直接问关系"更得查得到。与 sticker 同时成立时两个都
+            // 带上（都只读），不是互相覆盖。
+            let relation_addressed_turn = addressed_turn(input.event.kind(), conversation);
             let relation_offer = relation_tool_offer(
                 route_decision.route,
                 tool_protocol_authorized,
-                relation_addressed_group_turn,
+                relation_addressed_turn,
             );
-            // 只在"群里有人在点名她"时记这一行：没点名的群消息占绝大多数，每轮都打会
-            // 把日志淹掉。而这里要回答的问题只出现在点名回合——她开口了却没查关系，
+            // 只在"有人跟她说话"的回合记这一行：没点名的群消息占绝大多数，每轮都打会
+            // 把日志淹掉。而这里要回答的问题只出现在这种回合——她开口了却没查关系，
             // 到底是工具没下发（reason 会说明是哪一道条件没过）还是下发了她没调
             // （reason=offered，那就该往提示词或工具描述上看）。正文里看不出这件事。
-            if relation_addressed_group_turn {
+            if relation_addressed_turn {
                 kovi::log::info!(
                     "Yunxi relation tool offer: event_id={} message_id={} conversation_id={} reason={} offered={}",
                     input.event.id(),
@@ -8544,7 +8553,7 @@ mod tests {
         native_calls_to_core_intents, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
-        CORE_ADDRESSED_RELATION_INSTRUCTION, RelationToolOffer, addressed_group_turn,
+        CORE_ADDRESSED_RELATION_INSTRUCTION, RelationToolOffer, addressed_turn,
         answers_a_source_message, default_autonomous_directive, defer_unroutable_due,
         deterministic_route_fallback, drop_internal_decision_sentences, due_reply_target,
         eligible_mind_candidates, explicit_message_batch_needs_repair,
@@ -10681,10 +10690,10 @@ mod tests {
         assert!(CORE_ADDRESSED_RELATION_INSTRUCTION.contains("不要因为关系冷就假装没看见"));
     }
 
-    /// 被点名的群聊回合要不要单独带 `relation_lookup`：这是 ③ 那件工具**唯一**的
-    /// 落点，写窄了它就等于不存在。
+    /// "有人在跟她说话"的回合（被点名群聊、私聊）要不要单独带 `relation_lookup`：
+    /// 这是 ③ 那件工具**唯一**的落点，写窄了它就等于不存在。
     #[test]
-    fn relation_tool_is_offered_on_addressed_group_turns_only() {
+    fn relation_tool_is_offered_whenever_someone_is_talking_to_her() {
         let message = |addressed: bool| {
             WorldEventKind::MessageReceived(yunxi_core::MessageReceivedEvent {
                 message_id: yunxi_core::MessageId::new(),
@@ -10705,13 +10714,15 @@ mod tests {
         let group = QqConversation::Group { group_id: 1 };
         let private = QqConversation::Private { user_id: 1 };
 
-        // 被点名的群聊回合：算点名（不然"拿不准该不该接"时她手里没有查关系的工具）。
-        assert!(addressed_group_turn(&message(true), group));
+        // 被点名的群聊回合：算（不然"拿不准该不该接"时她手里没有查关系的工具，
+        // 用户直接问好感度时更查不到）。
+        assert!(addressed_turn(&message(true), group));
         // 没被点名的旁听回合：不算。她本来就不该开口，给她这个工具只会诱使她为
         // "要不要插句话"多花一轮模型调用。
-        assert!(!addressed_group_turn(&message(false), group));
-        // 私聊：一对一，没有"要不要接这个人"的判断问题。
-        assert!(!addressed_group_turn(&message(true), private));
+        assert!(!addressed_turn(&message(false), group));
+        // 私聊：算。她在这里同样会被问"你好感度多少"，而原先只认群聊时这一格连工具
+        // 都不下发（线上 2026-09-17：群聊那次 08:36 已答"看不到"）。
+        assert!(addressed_turn(&message(true), private));
 
         // 分类必须覆盖到每一个分支，并且"没给的原因"各不相同：线上那次点名如果没查
         // 关系，日志里的 reason 就是唯一的线索，四档混成一句等于没诊断。
@@ -10733,14 +10744,14 @@ mod tests {
         );
         assert_eq!(
             relation_tool_offer(HostModelRoute::Strong, false, false),
-            RelationToolOffer::NotAnAddressedGroupTurn
+            RelationToolOffer::NotAnAddressedTurn
         );
         // reason 字符串是线上对账用的，四档必须互不相同且 offered 只在第一档为真。
         let reasons: Vec<&str> = [
             RelationToolOffer::Offered,
             RelationToolOffer::RouteWithoutTools,
             RelationToolOffer::AlreadyAToolTurn,
-            RelationToolOffer::NotAnAddressedGroupTurn,
+            RelationToolOffer::NotAnAddressedTurn,
         ]
         .iter()
         .map(|offer| offer.reason())
@@ -10755,7 +10766,7 @@ mod tests {
         for offer in [
             RelationToolOffer::RouteWithoutTools,
             RelationToolOffer::AlreadyAToolTurn,
-            RelationToolOffer::NotAnAddressedGroupTurn,
+            RelationToolOffer::NotAnAddressedTurn,
         ] {
             assert!(!offer.offered(), "{offer:?} 不该算作已下发");
         }
