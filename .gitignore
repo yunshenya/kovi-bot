@@ -2,6 +2,10 @@ target
 .idea
 server-login
 .env
+# AGENTS.md **故意保持不跟踪**（2026-09-17 用户口径）：它是给本机 agent 会话看的
+# 工作规则，同一份 checkout 上可能有多个会话各自在改它，进仓库只会让每次改规则都变成
+# 一次提交与一次冲突。文件仍在磁盘上、照样被 DSH 逐层加载；要分享规则就贴对话里。
+AGENTS.md
 # 注意：bot.conf.toml **故意保持跟踪**，不是漏网。它是发布配置本身，并且被
 # config::tests::repository_configuration_loads_with_all_sections 当作被测对象
 # 钉住（thinking_mode / max_entries / 冷却时长 / 提示词里不许出现的协议字样）。
