@@ -263,7 +263,7 @@ pub enum WorkingObservationOutcome {
 }
 
 /// What one task has tried, and what came of it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlannerWorkingMemory {
     /// What this task is for, as stated by the round that formed it.
     ///
@@ -275,6 +275,13 @@ pub struct PlannerWorkingMemory {
     goal: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entries: Vec<WorkingEntry>,
+    /// **这一轮她脑子里的事。**（见 [`crate::thought`]）
+    ///
+    /// 它进的是工作记忆，不是输出：模型能看到她在想什么，但"她在想"本身不是
+    /// 一条要发出去的消息。与 `entries` 分开存，因为念头不是"这一趟任务做了什么"，
+    /// 而是"她此刻的状态"——把它塞进步骤日志会让"她想过"和"她做过"混成一回事。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thoughts: Vec<crate::thought::Thought>,
     #[serde(default, skip_serializing_if = "is_zero")]
     next_sequence: u64,
 }
@@ -421,6 +428,21 @@ impl PlannerWorkingMemory {
     /// Records one resolved expectation.
     pub fn record_observation(&mut self, observation: WorkingObservation) {
         self.push(WorkingEntryPayload::Observation(observation));
+    }
+
+    /// 把她此刻的念头装进这一趟任务的工作记忆（有界、按压力排序、同一主题只留一条）。
+    #[must_use]
+    pub fn record_thoughts(&mut self, thoughts: &crate::thought::ThoughtSet) -> usize {
+        self.thoughts.clear();
+        self.thoughts.extend(thoughts.iter().cloned());
+        self.thoughts.truncate(crate::thought::MAX_THOUGHTS);
+        self.thoughts.len()
+    }
+
+    /// 她此刻在想什么。
+    #[must_use]
+    pub fn thoughts(&self) -> &[crate::thought::Thought] {
+        &self.thoughts
     }
 
     /// Appends an entry, dropping the oldest when full.

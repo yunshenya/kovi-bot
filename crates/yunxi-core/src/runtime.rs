@@ -624,6 +624,7 @@ pub struct CognitiveRuntime {
     calibration: crate::CalibrationLedger,
     /// 宿主那一侧（世界模型）的置信度读数的来源。
     world_confidence: Option<InstalledCalibrationSource>,
+    thought_tuning: crate::ThoughtTuning,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
     tool_domains: HashMap<String, String>,
     /// 痕迹这一层的判据表。
@@ -896,6 +897,7 @@ impl CognitiveRuntime {
                 expression: ExpressionSystem::with_defaults(),
                 calibration: crate::CalibrationLedger::default(),
                 world_confidence: None,
+                thought_tuning: crate::ThoughtTuning::default(),
                 tool_domains: HashMap::new(),
                 trace_tuning: crate::TraceTuning::default(),
                 traced_events: HashSet::new(),
@@ -1452,6 +1454,11 @@ impl CognitiveRuntime {
                     .pending_expectation_ids_for(&scope, MAX_PENDING_EXPECTATION_IDS),
                 conversation: input.state.conversation.as_ref(),
                 prediction_pressure: self.predictions.pressure_for(&scope, now),
+                thought_pressure: crate::expression_pressure_of(
+                    &input.thoughts,
+                    now,
+                    self.thought_tuning,
+                ),
                 now,
             },
             verdict,
@@ -3371,7 +3378,24 @@ impl CognitiveRuntime {
             MAX_PREDICTION_ERRORS_IN_CONTEXT,
         );
 
+        // **她此刻想到什么。** 纯函数，一次模型调用都没有：从刚装好的记忆、未结
+        // 之事、预测误差、目标与她此刻的状态里折出来。念头随后走两条路——进这一轮
+        // 的上下文（模型因此看得到她在想什么），以及表达冲动里的一个因子；
+        // **没有任何一条路把它变成一条要发出去的消息**。
+        let thoughts = crate::think(
+            &crate::ThinkInput {
+                memories: &memories,
+                open_loops: &activations,
+                prediction_errors: &prediction_errors,
+                goals: &goals,
+                affect: self.cognitive.affect(),
+                now,
+            },
+            self.thought_tuning,
+        );
+
         input = input
+            .with_thoughts(thoughts.iter().cloned().collect())
             .with_memories(memories)
             .with_person_profile(person_profile)
             .with_open_loops(open_loops)

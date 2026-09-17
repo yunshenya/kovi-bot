@@ -658,6 +658,8 @@ pub enum ExpressionReasonTag {
     NotAddressed,
     /// 她手上有没做完的目标。
     GoalPending,
+    /// 她此刻正想着某件事。
+    ThoughtPending,
 }
 
 /// 她**稳定的人格倾向**在这一次判定里占的分量。
@@ -1281,6 +1283,11 @@ pub struct ExpressionInput<'a> {
     pub conversation: Option<&'a ConversationSnapshot>,
     /// 这一作用域里尚未消退的预测误差压力（见 [`crate::ExpectationLedger`]）。
     pub prediction_pressure: f32,
+    /// 她此刻那些念头折出来的压力（见 [`crate::thought::expression_pressure`]）。
+    ///
+    /// **它是一个因子，不是一个决定**：念头进的是 `unresolved` 这个 `.max()` 折叠，
+    /// 与未结之事、没结算的预期、目标并列。说不说仍然由判定与 Executive 决定。
+    pub thought_pressure: f32,
     pub now: DateTime<Utc>,
 }
 
@@ -1893,11 +1900,15 @@ fn drive_of(
     }
     let goal_pressure =
         (active_goals as f32 * params.goal_pressure_gain).min(params.goal_pressure_ceiling);
+    if input.thought_pressure > 0.0 {
+        push_reason(reasons, ExpressionReasonTag::ThoughtPending);
+    }
     let unresolved = activation
         .max(expectation_pressure)
         .max(goal_pressure)
         .max(initiative_unresolved)
         .max(input.prediction_pressure.clamp(0.0, 1.0))
+        .max(input.thought_pressure.clamp(0.0, 1.0))
         .clamp(0.0, 1.0);
 
     let warmth = input
@@ -2299,6 +2310,7 @@ mod tests {
             pending_expectation_ids: &[],
             conversation: None,
             prediction_pressure: 0.0,
+            thought_pressure: 0.0,
             now: Utc::now(),
         }
     }

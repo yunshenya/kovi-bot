@@ -103,6 +103,7 @@ pub mod ports;
 pub mod prediction;
 pub mod proactive;
 pub mod runtime;
+pub mod thought;
 pub mod working_memory;
 pub mod working_state;
 pub mod world_model;
@@ -263,6 +264,11 @@ pub use runtime::{
     PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeHandle,
     RuntimeObservation, SelfEfficacyEvidence, SubmitError, TaskBudget,
     planned_action_idempotency_key,
+};
+pub use thought::{
+    MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,
+    ThoughtSource, ThoughtTuning, escalate_attention_from_thoughts, expression_pressure,
+    expression_pressure_of, think, thoughts_pressure,
 };
 pub use working_memory::{
     MAX_WORKING_ARGUMENT_CHARS, MAX_WORKING_ENTRIES, MAX_WORKING_EXPECTATION_CHARS,

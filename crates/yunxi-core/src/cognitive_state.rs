@@ -273,6 +273,8 @@ pub enum TaskUpdate<'a> {
     Attempts(&'a [WorkingAttempt]),
     /// 这趟任务是为了什么。**第一次说的话算数**，后来的不覆盖。
     Goal(&'a str),
+    /// 这一轮她想到的事（[`crate::thought`]）。**它只进工作记忆，不进动作。**
+    Thoughts(&'a crate::thought::ThoughtSet),
 }
 
 /// [`StateChange::Task`] 里的那一个标签：这一次是哪种更新。
@@ -281,6 +283,7 @@ pub enum TaskChangeKind {
     Observation,
     Attempts,
     Goal,
+    Thoughts,
 }
 
 impl TaskChangeKind {
@@ -290,6 +293,7 @@ impl TaskChangeKind {
             Self::Observation => "observation",
             Self::Attempts => "attempts",
             Self::Goal => "goal",
+            Self::Thoughts => "thoughts",
         }
     }
 }
@@ -490,6 +494,12 @@ impl CognitiveState {
                     return Vec::new();
                 }
                 TaskChangeKind::Goal
+            }
+            TaskUpdate::Thoughts(thoughts) => {
+                if task.record_thoughts(thoughts) == 0 {
+                    return Vec::new();
+                }
+                TaskChangeKind::Thoughts
             }
         };
         self.load.advance(now, StateCause::Task, Duration::ZERO);

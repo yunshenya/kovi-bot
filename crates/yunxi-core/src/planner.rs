@@ -32,6 +32,8 @@ pub const MAX_PLANNER_INTENTS: usize = 32;
 pub const MAX_PLAN_EXPECTATIONS: usize = 4;
 pub const MAX_PLANNER_STATE_UPDATES: usize = 32;
 pub const MAX_PLANNER_MEMORIES: usize = 128;
+/// 一轮最多带几条念头进上下文（与 [`crate::MAX_THOUGHTS`] 同一个数）。
+pub const MAX_PLANNER_THOUGHTS: usize = crate::thought::MAX_THOUGHTS;
 pub const MAX_PLANNER_OPEN_LOOPS: usize = 128;
 pub const MAX_PLANNER_GOALS: usize = 128;
 pub const MAX_PLANNER_PARTICIPANTS: usize = 256;
@@ -1214,6 +1216,9 @@ impl PersonStateRead {
 pub struct PlannerInput {
     pub event: WorldEvent,
     pub state: PlannerStateSnapshot,
+    /// 她此刻想到的事（[`crate::thought`]）。**它们是认知状态，不是待发的消息。**
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thoughts: Vec<crate::thought::Thought>,
     pub memories: Vec<Memory>,
     pub open_loops: Vec<OpenLoop>,
     #[serde(default)]
@@ -1331,6 +1336,7 @@ impl PlannerInput {
         Self {
             event,
             state,
+            thoughts: Vec::new(),
             memories: Vec::new(),
             person_profile: Vec::new(),
             open_loops: Vec::new(),
@@ -1466,6 +1472,13 @@ impl PlannerInput {
         self
     }
 
+    /// 装上她此刻的念头（有界，超出的截断）。
+    #[must_use]
+    pub fn with_thoughts(mut self, thoughts: Vec<crate::thought::Thought>) -> Self {
+        self.thoughts = thoughts;
+        self
+    }
+
     #[must_use]
     pub fn with_memories(mut self, memories: Vec<Memory>) -> Self {
         self.memories = memories;
@@ -1528,6 +1541,12 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyMemories {
                 length: self.memories.len(),
                 maximum: MAX_PLANNER_MEMORIES,
+            });
+        }
+        if self.thoughts.len() > MAX_PLANNER_THOUGHTS {
+            return Err(PlannerInputValidationError::TooManyThoughts {
+                length: self.thoughts.len(),
+                maximum: MAX_PLANNER_THOUGHTS,
             });
         }
         if self.open_loops.len() > MAX_PLANNER_OPEN_LOOPS {
@@ -2169,6 +2188,8 @@ pub enum PlannerInputValidationError {
     InvalidEvent(crate::EventValidationError),
     #[error("planner received too many memories: {length}, maximum {maximum}")]
     TooManyMemories { length: usize, maximum: usize },
+    #[error("planner received too many thoughts: {length}, maximum {maximum}")]
+    TooManyThoughts { length: usize, maximum: usize },
     #[error("planner received too many open loops: {length}, maximum {maximum}")]
     TooManyOpenLoops { length: usize, maximum: usize },
     #[error("planner received too many goals: {length}, maximum {maximum}")]
