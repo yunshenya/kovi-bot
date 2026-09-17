@@ -625,14 +625,18 @@ impl CliCoreState {
             let item = snapshot.open_loops[index].clone();
             // **判据在 Core**（`OpenLoop::deferred`）：终态不能推迟、已经过期的**不复活**、
             // 推迟到过期之后报错。第二份实现以前把这三条各写了一遍（台账 §20.3 A6）。
+            //
+            // 错误映射走已有的 `open_loop_transition_error`（保留 `from`/`to`）：这里原来用
+            // `invalid_state(error.to_string())`，把"终态不能推迟"那一条压成了字符串——
+            // A6 自审发现的退步。
             match item
                 .deferred(due_at, now)
-                .map_err(|error| invalid_state(error.to_string()))?
+                .map_err(open_loop_transition_error)?
             {
                 yunxi_core::DeferOutcome::Expired => {
                     let expired = item
                         .transition(OpenLoopStatus::Expired, now)
-                        .map_err(|error| invalid_state(error.to_string()))?;
+                        .map_err(open_loop_transition_error)?;
                     snapshot.open_loops[index] = expired.clone();
                     return Ok(expired);
                 }
@@ -640,7 +644,7 @@ impl CliCoreState {
             }
             let reopened = item
                 .transition(OpenLoopStatus::Open, now)
-                .map_err(|error| invalid_state(error.to_string()))?;
+                .map_err(open_loop_transition_error)?;
             let restored = OpenLoop::restore(
                 reopened.id(),
                 reopened.owner(),
@@ -1268,6 +1272,36 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// 推迟一件**已经结掉**的未结之事，必须保住结构化的 `OpenLoopTransition`（A6 自审）。
+    ///
+    /// 收口 A6 时这条被压成了 `Invalid { reason }`：判据（过期不复活）是对的，但调用方
+    /// 从此分不出"已经结掉的事不能重开"和"参数不合法"。这条钉子盯的是错误**变体**。
+    #[test]
+    fn deferring_a_resolved_loop_keeps_the_structured_error() {
+        let state = CliCoreState::in_memory_for(PersonId::new(), ConversationId::new());
+        let now = Utc::now();
+        let open_loop = state
+            .create_open_loop_inner(
+                &OpenLoopDraft::new(
+                    OpenLoopOwner::Global,
+                    yunxi_core::OpenLoopKind::Promise,
+                    "已经结掉的承诺",
+                )
+                .expect("loop draft"),
+            )
+            .expect("create loop");
+        state
+            .transition_open_loop_inner(open_loop.id(), OpenLoopStatus::Resolved, now)
+            .expect("resolve loop");
+        match state.defer_open_loop_inner(open_loop.id(), None, now) {
+            Err(CliStateError::OpenLoopTransition { from, to }) => {
+                assert_eq!(from, OpenLoopStatus::Resolved);
+                assert_eq!(to, OpenLoopStatus::Open);
+            }
+            other => panic!("终态不能推迟必须保住 OpenLoopTransition，实际是：{other:?}"),
+        }
     }
 
     #[test]

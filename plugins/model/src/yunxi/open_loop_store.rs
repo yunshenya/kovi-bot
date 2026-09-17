@@ -873,9 +873,20 @@ impl OpenLoopStore for PostgresOpenLoopStore {
     }
 }
 
+/// Core 的校验错误 → store 的错误类型。
+///
+/// `InvalidTransition` **保留结构**（`from`/`to`）：这个分支以前就是
+/// `OpenLoopStoreError::InvalidTransition`，收口 A6 时被压成字符串属于自审发现的退步——
+/// 调用方（CLI 宿主的 `map_open_loop_id_error`、工具回执）拿不到 `from`/`to` 就没法
+/// 区分"终态不能推迟"与"参数不合法"。
 fn validation_error(error: OpenLoopValidationError) -> OpenLoopStoreError {
-    OpenLoopStoreError::InvalidRequest {
-        reason: error.to_string(),
+    match error {
+        OpenLoopValidationError::InvalidTransition { from, to } => {
+            OpenLoopStoreError::InvalidTransition { from, to }
+        }
+        error => OpenLoopStoreError::InvalidRequest {
+            reason: error.to_string(),
+        },
     }
 }
 
@@ -1109,13 +1120,40 @@ fn row_to_open_loop(row: &sqlx_postgres::PgRow) -> Result<OpenLoop, OpenLoopStor
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenLoopStoreConfig, PostgresOpenLoopStore};
+    use super::{OpenLoopStoreConfig, PostgresOpenLoopStore, validation_error};
     use chrono::{Duration as ChronoDuration, Utc};
     use sqlx_core::query::query;
     use sqlx_postgres::PgPoolOptions;
     use std::time::Duration;
     use uuid::Uuid;
-    use yunxi_core::{OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopStore};
+    use yunxi_core::{
+        OpenLoopDraft, OpenLoopKind, OpenLoopOwner, OpenLoopStatus, OpenLoopStore,
+        OpenLoopValidationError,
+    };
+
+    /// Core 的"终态不能推迟"要**原样**落到 store 的结构化错误上（A6 自审）。
+    ///
+    /// 收口 A6 时这条被压成了 `InvalidRequest { reason }`：编译、测试都不会报，但调用方
+    /// 从此分不出"已经结掉的事不能重开"和"参数不合法"。这条钉子盯的就是那个变体。
+    #[test]
+    fn an_invalid_transition_keeps_its_structured_error() {
+        let mapped = validation_error(OpenLoopValidationError::InvalidTransition {
+            from: OpenLoopStatus::Resolved,
+            to: OpenLoopStatus::Open,
+        });
+        match mapped {
+            yunxi_core::OpenLoopStoreError::InvalidTransition { from, to } => {
+                assert_eq!(from, OpenLoopStatus::Resolved);
+                assert_eq!(to, OpenLoopStatus::Open);
+            }
+            error => panic!("终态不能推迟必须保住 InvalidTransition，实际是：{error:?}"),
+        }
+        // 别的校验错误仍然走 InvalidRequest（它们本来就是"参数不合法"）。
+        match validation_error(OpenLoopValidationError::EmptySummary) {
+            yunxi_core::OpenLoopStoreError::InvalidRequest { .. } => {}
+            error => panic!("参数错误应当映射成 InvalidRequest，实际是：{error:?}"),
+        }
+    }
 
     #[test]
     fn store_config_is_bounded() {
