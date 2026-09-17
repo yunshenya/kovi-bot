@@ -2116,30 +2116,56 @@ impl CognitiveRuntime {
         let Some(services) = self.services.clone() else {
             return;
         };
+        let now = Utc::now();
+        let due_at = wait
+            .until()
+            .map(|until| until.min(now + chrono::Duration::seconds(MAX_EXPRESSION_WAIT_SECS)));
+
+        // **她已经在等的那件事，就不再造第二件。** `Wait` 分三支，前两支各自带着它在
+        // 等的对象（见 `ExpressionWait` 的字段），这里按那个对象去接：
+        //
+        // - `DeferredToDeadline`：等的是**一件已有的未结之事**。正确动作是把它往后排
+        //   （`defer`），而不是照着同一句话再记一条——以前这里只按 summary 字符串去重，
+        //   措辞一变就会多出一件"未结之事"，她的上下文最后被自己的回声填满，而
+        //   **那件事本身从来没被往后排过**。
+        // - `AwaitingOtherPerson`：等的是**某一条预期**。它自己的结算由预期账本管，
+        //   这里只留一件指向那条预期的未结之事（去重键按预期 id，跨事件稳定），好让她
+        //   在那条预期了结之后被叫回来重新判一次。
+        // - `LowEnergyMoment`：没有等待对象，就是"缓一缓"，按这一轮的事件记。
+        if let Some(open_loop_id) = wait.open_loop_id()
+            && services
+                .open_loops
+                .defer(open_loop_id, due_at, now)
+                .await
+                .is_ok()
+        {
+            return;
+        }
+        // 那条已经不在了（被了结或过期）：往下走，按新的一条记。
         let summary = wait.summary().trim();
         if summary.is_empty() {
             return;
         }
         let owner = open_loop_owner_for_event(event);
+        let dedupe_key = wait.expectation_id().map_or_else(
+            || format!("expression-wait:{}", event.id()),
+            |expectation_id| format!("expression-wait:expectation:{expectation_id}"),
+        );
         // 同一件事已经在等，就不再记一条：否则每一条旁听消息都会多出一件
         // "未结之事"，下一轮的上下文会被她自己的回声填满。
         if let Ok(existing) = services.open_loops.list(&owner, 32).await
-            && existing
-                .iter()
-                .any(|open_loop| open_loop.is_active() && open_loop.summary() == summary)
+            && existing.iter().any(|open_loop| {
+                open_loop.is_active()
+                    && (open_loop.summary() == summary
+                        || open_loop.dedupe_key() == Some(dedupe_key.as_str()))
+            })
         {
             return;
         }
-        let now = Utc::now();
-        let due_at = wait
-            .until()
-            .map(|until| until.min(now + chrono::Duration::seconds(MAX_EXPRESSION_WAIT_SECS)));
         let salience = (40.0 + wait.urgency() * 50.0).round().clamp(0.0, 100.0) as u8;
         let draft = crate::OpenLoopDraft::new(owner, crate::OpenLoopKind::FollowUp, summary)
             .and_then(|draft| draft.with_salience(salience))
-            .and_then(|draft| {
-                draft.with_dedupe_key(Some(format!("expression-wait:{}", event.id())))
-            });
+            .and_then(|draft| draft.with_dedupe_key(Some(dedupe_key)));
         if let Ok(draft) = draft {
             let draft = draft
                 .with_due_at(due_at)
@@ -13695,6 +13721,103 @@ mod tests {
         );
     }
 
+    /// **`Wait` 会去接它正在等的那件未结之事，而不是照抄一条新的。**
+    ///
+    /// `ExpressionWait` 带着"我在等谁"——等一件已有的未结之事时，那个 id 就是落点。
+    /// 以前 runtime 不看它，只按 summary 字符串去重（措辞一变就多记一条），而且
+    /// **那件事本身从来没被往后排过**。现在它先 defer 那一条。
+    #[tokio::test]
+    async fn a_wait_re_arms_the_open_loop_it_waits_on() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let open_loop_id = OpenLoopId::new();
+        let due_at = Utc::now() + chrono::Duration::hours(3);
+        let draft = OpenLoopDraft::new(
+            Owner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "面试结果",
+        )
+        .expect("valid draft")
+        .with_salience(100)
+        .expect("valid salience")
+        .with_due_at(Some(due_at));
+        let pending = OpenLoop::from_draft(
+            open_loop_id,
+            &draft,
+            Utc::now() - chrono::Duration::minutes(5),
+        )
+        .expect("valid open loop");
+        let loops = Arc::new(TestOpenLoopStore::with_loops(vec![pending]));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig {
+                // 门槛压低一点，好让这一轮落在"想说"这一侧——用例要测的是 Wait
+                // 之后那一步，不是门槛本身（门槛有自己的用例）。
+                cognitive: crate::CognitiveParameters {
+                    expression_threshold: 0.05,
+                    ..crate::CognitiveParameters::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            CoreServices::with_model(FakeModel).with_open_loops(loops.clone()),
+        )
+        .expect("runtime builds");
+
+        // 一条**旁听**的群聊消息，而它正好接上她手上那件还没到点的事：知觉被那件
+        // 未结之事抬到 Attend，判定落在 Wait 上（有话要说，只是不是现在）。
+        let event = WorldEvent::message_received(
+            EventPriority::Normal,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender: person_id,
+                content: MessageContent::text("面试结果怎么样"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                event,
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("turn completes");
+        assert!(
+            matches!(outcome, crate::PlannedProcessingOutcome::Planned { .. }),
+            "这一轮该正常走完：{outcome:?}"
+        );
+
+        let deferred = loops
+            .deferred
+            .lock()
+            .expect("open-loop recorder lock")
+            .clone();
+        assert_eq!(
+            deferred
+                .iter()
+                .map(|(id, at)| (*id, *at))
+                .collect::<Vec<_>>(),
+            vec![(open_loop_id, Some(due_at))],
+            "等待该去把那件未结之事往后排，而不是另记一条"
+        );
+        assert!(
+            loops
+                .created_owners
+                .lock()
+                .expect("open-loop create recorder lock")
+                .is_empty(),
+            "没有新造第二条未结之事"
+        );
+    }
+
     /// 痕迹的假账本：只留一份内存里的拷贝，够断言"维护写回了什么"。
     #[derive(Default)]
     struct TestTraceStore {
@@ -13703,13 +13826,6 @@ mod tests {
     }
 
     impl TestTraceStore {
-        fn with(trace: crate::MemoryTrace) -> Self {
-            Self {
-                traces: Mutex::new(vec![trace]),
-                writes: AtomicUsize::new(0),
-            }
-        }
-
         fn stored(&self, key: &str) -> Option<crate::MemoryTrace> {
             self.traces
                 .lock()

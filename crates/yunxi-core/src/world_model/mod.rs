@@ -410,13 +410,6 @@ impl WorldModel {
         }
     }
 
-    /// 换一张置信度判据表（默认值就是 [`crate::ConfidenceTuning::default`]）。
-    #[must_use]
-    pub const fn with_confidence_tuning(mut self, tuning: crate::ConfidenceTuning) -> Self {
-        self.confidence_tuning = tuning;
-        self
-    }
-
     /// Restore a persisted world state (adapter use): validates every part
     /// and rebuilds a consistent model; version floored at 1.
     #[allow(clippy::too_many_arguments)]
