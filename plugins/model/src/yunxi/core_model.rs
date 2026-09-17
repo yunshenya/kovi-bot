@@ -11197,7 +11197,7 @@ mod tests {
         assert!(!likely_requires_controlled_tool(&plain, true));
     }
 
-    /// 正文判据必须**仍然是**这一轮 `tool_intent` 的来源（台账 §24 的接线守卫）。
+    /// 正文判据必须**仍然是**这一轮 `tool_intent` 的来源（台账 §25 的接线守卫）。
     ///
     /// 上一条单测钉的是两个判据函数各自正确，却抓不住"调用点不再用它们"——把回复回合里
     /// 那行改成 `false && …`（或常数），上一条照样绿（2026-09-17 实测过）。所以这里直接读
@@ -11217,7 +11217,7 @@ mod tests {
                 "let tool_intent = likely_requires_controlled_tool(input, allow_tool_call);"
             ),
             "`tool_intent` 不再由正文判据决定了：长期要求（\"以后叫我 X\"）会重新进不了工具轮，\
-             于是又写不下来（台账 §24）"
+             于是又写不下来（台账 §25）"
         );
     }
 
