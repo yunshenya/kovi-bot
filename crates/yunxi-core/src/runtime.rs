@@ -65,6 +65,8 @@ const MAX_EXPECTATION_NOTE_SCOPES: usize = 1_024;
 /// 它只服务一件事：预期落空时，那笔情绪增量要落在这个人头上。没有它，
 /// "等的人没来"就只会改一处内部压力，而不会真的改变她面对这个人时的情绪。
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
+/// 一轮最多带几条分域可靠性读数进规划输入（见 `crate::calibration`）。
+const MAX_CALIBRATION_RECORDS: usize = crate::MAX_CALIBRATION_RECORDS;
 /// 一轮最多带几条尚未消退的预测误差进提示词。
 const MAX_PREDICTION_ERRORS_IN_CONTEXT: usize = 4;
 /// 一次"等一等"最多给她多长的重新考虑窗口。
@@ -589,11 +591,16 @@ pub struct CognitiveRuntime {
     attention: AttentionSystem,
     /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
     expression: ExpressionSystem,
-    /// 她对自己判断力的把握的来源，由宿主安装。
+    /// 分域置信度账本：**预测 → 结果 → 误差 → 校准 → 未来的预测**那条闭环。
     ///
-    /// 它是"世界模型 → 她自己"那条通道的 Core 侧端点（见
-    /// [`crate::SelfAssurance`]）。没安装时判定不受影响。
-    self_assurance: Option<InstalledSelfAssurance>,
+    /// 工具/领域那一半由 runtime 自己记账（它直接看得见每一次工具预期的结算）；
+    /// 世界知识那一半归宿主的世界模型所有，只通过 [`crate::CalibrationSource`]
+    /// 读进来，不复制。
+    calibration: crate::CalibrationLedger,
+    /// 宿主那一侧（世界模型）的置信度读数的来源。
+    world_confidence: Option<InstalledCalibrationSource>,
+    /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
+    tool_domains: HashMap<String, String>,
     /// 尚未消退的预测误差。预期一结算就从控制器里移除（那是配额管理），
     /// 而"她还在为那件事分神"要比预期本身活得久，所以它另存一份有界账本。
     predictions: crate::ExpectationLedger,
@@ -617,11 +624,11 @@ pub struct CognitiveRuntime {
 
 /// 装了 `Debug` 的来源句柄：`CognitiveRuntime` 是 `Debug` 的，而 trait object 不是。
 #[derive(Clone)]
-struct InstalledSelfAssurance(Arc<dyn crate::SelfAssuranceSource>);
+struct InstalledCalibrationSource(Arc<dyn crate::CalibrationSource>);
 
-impl std::fmt::Debug for InstalledSelfAssurance {
+impl std::fmt::Debug for InstalledCalibrationSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("InstalledSelfAssurance(..)")
+        formatter.write_str("InstalledCalibrationSource(..)")
     }
 }
 
@@ -806,7 +813,9 @@ impl CognitiveRuntime {
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
                 expression: ExpressionSystem::with_defaults(),
-                self_assurance: None,
+                calibration: crate::CalibrationLedger::default(),
+                world_confidence: None,
+                tool_domains: HashMap::new(),
                 predictions: crate::ExpectationLedger::default(),
                 pending_prediction_affect: HashMap::new(),
                 expectation_subjects: HashMap::new(),
@@ -863,6 +872,36 @@ impl CognitiveRuntime {
         &self.expression
     }
 
+    /// 安装"世界那一边的置信度"的来源。
+    ///
+    /// 和 `install_mind_snapshot_provider` 同一条分工：Core 自己记工具/领域的
+    /// 账（它看得见每一次结算），世界知识那本账归宿主，这里只读一眼、不复制。
+    pub fn install_calibration_source(&mut self, source: Arc<dyn crate::CalibrationSource>) {
+        self.world_confidence = Some(InstalledCalibrationSource(source));
+    }
+
+    /// 同一个安装点的链式写法。
+    #[must_use]
+    pub fn with_calibration_source(mut self, source: Arc<dyn crate::CalibrationSource>) -> Self {
+        self.install_calibration_source(source);
+        self
+    }
+
+    /// 分域置信度账本（只读，供诊断、宿主回读与测试断言）。
+    ///
+    /// 宿主读它是为了那半条反向通道：她在某个工具上反复不准，相关的世界知识
+    /// 置信度也该跟着动——而那本账在宿主手里。
+    #[must_use]
+    pub const fn calibration(&self) -> &crate::CalibrationLedger {
+        &self.calibration
+    }
+
+    /// 她此刻对自己判断力的把握（算出来的，见 [`crate::calibration`]）。
+    #[must_use]
+    pub fn self_assessment(&self) -> crate::SelfAssessment {
+        self.calibration.self_assessment(Utc::now())
+    }
+
     /// 换一套认知参数。**它只影响之后发生的判定**，不改任何已落库的状态。
     pub fn set_cognitive_parameters(
         &mut self,
@@ -878,35 +917,6 @@ impl CognitiveRuntime {
     #[must_use]
     pub const fn predictions(&self) -> &crate::ExpectationLedger {
         &self.predictions
-    }
-
-    /// 安装"她对自己判断力的把握"的来源。
-    ///
-    /// 宿主在世界模型的校准记录变化时刷新自己的缓存，这里只读那一个数——
-    /// 和 `install_mind_snapshot_provider` 同一条分工：Core 决定这该不该让她
-    /// 收敛，宿主负责算出她还准不准。
-    pub fn install_self_assurance_source(&mut self, source: Arc<dyn crate::SelfAssuranceSource>) {
-        self.self_assurance = Some(InstalledSelfAssurance(source));
-    }
-
-    /// 同一个安装点的链式写法。
-    #[must_use]
-    pub fn with_self_assurance_source(
-        mut self,
-        source: Arc<dyn crate::SelfAssuranceSource>,
-    ) -> Self {
-        self.install_self_assurance_source(source);
-        self
-    }
-
-    /// 她此刻对自己判断力的把握（只读，供诊断与测试断言）。
-    #[must_use]
-    pub fn self_assurance(&self) -> crate::SelfAssurance {
-        self.self_assurance
-            .as_ref()
-            .map_or_else(crate::SelfAssurance::unknown, |installed| {
-                installed.0.assurance()
-            })
     }
 
     /// Installs Core services and uses their model backend for planning.
@@ -996,6 +1006,7 @@ impl CognitiveRuntime {
             // 是另一样东西——它只能从还攥在手里的这条预期上读出来，控制器在
             // 同一趟里就把终态删掉了。
             self.note_prediction_error(&resolved, now, tuning);
+            self.note_tool_calibration(&resolved, now);
             self.expectation_subjects.remove(&resolved.expectation.id);
 
             let Some(outcome) = crate::working_memory::observation_outcome(resolved.status) else {
@@ -1018,6 +1029,19 @@ impl CognitiveRuntime {
                 None => self.push_expectation_note(resolved.scope, observation),
             }
         }
+    }
+
+    /// 宿主那一侧（世界模型）此刻的置信度读数。
+    ///
+    /// 读一眼、不复制：世界知识那本账归世界模型所有，Core 只是把它端到规划
+    /// 面前，让"她对世界的判断有多准"和"她叫的工具有多准"同时可被看见。
+    fn world_confidence_readings(&self) -> Vec<crate::WorldConfidence> {
+        let Some(source) = self.world_confidence.as_ref() else {
+            return Vec::new();
+        };
+        let mut readings = source.0.world_confidence();
+        readings.truncate(MAX_CALIBRATION_RECORDS);
+        readings
     }
 
     /// 记下一次预测误差，并把它的情绪增量排进队。
@@ -1056,6 +1080,105 @@ impl CognitiveRuntime {
             }
         }
         self.predictions.record(error);
+    }
+
+    /// 预期误差的判据表。它与校准的判据表是两张表——前者管"差了多少"，
+    /// 后者管"失误该记多久"，数值上互不派生。
+    const fn expectation_tuning(&self) -> crate::ExpectationTuning {
+        self.predictions.tuning()
+    }
+
+    /// 记一次**工具/领域**的校准结果。
+    ///
+    /// 这是 `Prediction → Outcome → PredictionError → Calibration` 里的第三步：
+    /// 一条 `ToolCompleted { operation }` 预期与真实结果比较之后，误差**记在
+    /// 那个工具头上**，而不是记在"她自己"头上——后者只有持续、跨领域的失败
+    /// 才够得着（见 [`crate::CalibrationLedger::self_assessment`]）。
+    ///
+    /// **命中也要记。** 一个一直好用的工具本身是信息；只记失败会让置信度单向
+    /// 衰减，用久了的工具必然被判成不可靠。
+    ///
+    /// 领域那一层只有在宿主给工具贴了标签时才记：没有标签的工具只留下自己
+    /// 那一份记录，这不影响它被正确地收起来，只是不参与跨领域判断。
+    fn note_tool_calibration(&mut self, resolved: &crate::ResolvedExpectation, now: DateTime<Utc>) {
+        let crate::ExpectationSubject::Tool { operation } =
+            resolved.expectation.expected_event.subject()
+        else {
+            return;
+        };
+        let magnitude =
+            crate::ExpectationError::from_resolved(resolved, now, self.expectation_tuning())
+                .map_or(0.0, |error| error.magnitude);
+        let outcome = crate::CalibrationOutcome::from_status(resolved.status, magnitude);
+        let _ = self.calibration.observe(
+            crate::CalibrationScope::tool(operation.clone()),
+            outcome,
+            now,
+        );
+        if let Some(domain) = self
+            .tool_domains
+            .get(&operation)
+            .filter(|domain| !domain.trim().is_empty())
+        {
+            let _ = self.calibration.observe(
+                crate::CalibrationScope::domain(domain.clone()),
+                outcome,
+                now,
+            );
+        }
+    }
+
+    /// 记下宿主声明的"哪些工具属于同一片"。
+    ///
+    /// 每次取能力表时刷新：那是这份声明的唯一来源，也是它可能变化的地方。
+    fn remember_tool_domains(&mut self, descriptors: &[crate::ActionDescriptor]) {
+        for descriptor in descriptors {
+            let (Some(tool), Some(domain)) = (descriptor.tool.as_deref(), descriptor.domain())
+            else {
+                continue;
+            };
+            self.tool_domains.insert(tool.to_owned(), domain.to_owned());
+        }
+    }
+
+    /// 记一次工具结果（供测试与宿主诊断；生产路径上由
+    /// [`Self::note_tool_calibration`] 在每次预期结算时调用）。
+    ///
+    /// 它同时记工具与领域两层，所以在没有 store、没有事件的场景里也能复现
+    /// 完整的校准行为。
+    pub fn observe_tool_outcome(
+        &mut self,
+        operation: &str,
+        status: crate::ExpectationStatus,
+        now: DateTime<Utc>,
+    ) -> Option<crate::ConfidenceRecord> {
+        let outcome = crate::CalibrationOutcome::from_status(status, 1.0);
+        let record = self
+            .calibration
+            .observe(crate::CalibrationScope::tool(operation), outcome, now)
+            .ok()?;
+        if let Some(domain) = self
+            .tool_domains
+            .get(operation)
+            .filter(|domain| !domain.trim().is_empty())
+        {
+            let _ = self.calibration.observe(
+                crate::CalibrationScope::domain(domain.clone()),
+                outcome,
+                now,
+            );
+        }
+        Some(record)
+    }
+
+    /// 她在某个工具上还值不值得试。
+    ///
+    /// 收窄的是**端给模型看的那张表**：反复不准的工具这一轮不再出现，于是
+    /// "预测错了然后照样再错一次"这条最浪费的路被提前掐掉。置信度会随时间
+    /// 恢复，所以她不是被永久除名。
+    fn tool_is_unusable(&self, tool: &str, now: DateTime<Utc>) -> bool {
+        self.calibration
+            .is_unusable(&crate::CalibrationScope::tool(tool), now)
     }
 
     /// 记下"这条预期是关于谁的"，供它落空时找情绪的落点。
@@ -1141,7 +1264,7 @@ impl CognitiveRuntime {
                 .mind
                 .self_model()
                 .map(crate::PersonalityFactors::from_snapshot),
-            self_assurance: self.self_assurance(),
+            self_assurance: self.calibration.self_assessment(now),
             relation: input.relation,
             activations: &input.activated_open_loops,
             goals: &input.goals,
@@ -2115,21 +2238,34 @@ impl CognitiveRuntime {
             // something the model is asked to work around.
             return Ok(observed_without_planning(observation));
         }
+        let tool_actions_remaining = self.tool_actions_remaining(&planner_event);
+        let declared = arbiter.config().capabilities.actions().to_vec();
+        // 宿主声明的"哪些工具属于同一片"是能力表的属性，跟着它一起刷新。
+        self.remember_tool_domains(&declared);
+        let calibration_now = Utc::now();
+        let capabilities = {
+            declared
+                .into_iter()
+                .filter(|descriptor| {
+                    descriptor.capability != crate::ActionCapability::Act
+                        || tool_actions_remaining > 0
+                })
+                // **校准影响工具选择。** 反复不准的工具这一轮不再端到模型面前
+                // ——"预测错了、然后照样再错一次"是最浪费的一条路，提前掐掉它
+                // 比让模型再试一次便宜得多。置信度会随时间恢复，所以这不是
+                // 永久除名。
+                .filter(|descriptor| {
+                    descriptor
+                        .tool
+                        .as_deref()
+                        .is_none_or(|tool| !self.tool_is_unusable(tool, calibration_now))
+                })
+                .collect::<Vec<_>>()
+        };
         let planner = self
             .planner
             .as_ref()
             .ok_or(PlannerError::Model(crate::ModelBackendError::Unavailable))?;
-        let tool_actions_remaining = self.tool_actions_remaining(&planner_event);
-        let capabilities = arbiter
-            .config()
-            .capabilities
-            .actions()
-            .iter()
-            .filter(|descriptor| {
-                descriptor.capability != crate::ActionCapability::Act || tool_actions_remaining > 0
-            })
-            .cloned()
-            .collect();
         let input = input.with_capabilities(capabilities);
         validate_due_open_loop_context(&input)?;
         let plan = planner.plan(&input).await?;
@@ -2570,7 +2706,21 @@ impl CognitiveRuntime {
 
         let mut input = self.planner_input(event.clone());
         let mind = self.retrieve_mind_snapshot(&input).await;
-        input = input.with_mind(mind);
+        // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
+        // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
+        //
+        // 它挂在**服务容器之前**：这几项要么是 runtime 自己记的账，要么来自
+        // 宿主装进来的来源，都不依赖 store——一个没有 store 的宿主同样该看得见
+        // "这个工具她最近老用不准"。
+        let calibration_now = Utc::now();
+        input = input
+            .with_mind(mind)
+            .with_self_assessment(self.calibration.self_assessment(calibration_now))
+            .with_tool_reliability(
+                self.calibration
+                    .weakest(calibration_now, MAX_CALIBRATION_RECORDS),
+            )
+            .with_world_confidence(self.world_confidence_readings());
 
         let Some(services) = self.services.as_ref() else {
             return input;
@@ -11562,6 +11712,89 @@ mod tests {
         assert!(
             bold > without && without > shy,
             "自模型必须真的进到判定里：外向 {bold} / 无自模型 {without} / 含蓄 {shy}"
+        );
+    }
+
+    /// **校准回路必须真的改变后续行为，而不只是活在日志里。**
+    ///
+    /// 一条工具预期反复落空之后：
+    ///
+    /// 1. 那个工具**不再被端到模型面前**（工具选择真的变了）；
+    /// 2. 它的置信度掉到"不值得试"；
+    /// 3. **她自己那一层一动不动**——一个工具坏掉不该动摇全局自信。
+    #[tokio::test]
+    async fn a_repeatedly_failing_tool_is_withdrawn_without_touching_her_self_image() {
+        let conversation_id = ConversationId::new();
+        let person = PersonId::new();
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime builds");
+
+        // 把同一个工具预期的落空写进账本。走的是 `note_tool_calibration` 那条
+        // 同一条路（每一次工具预期结算时由 runtime 自己调），不是绕过它另造一份
+        // 状态——所以这里量的就是生产路径上的行为。
+        let now = Utc::now();
+        for _ in 0..6 {
+            assert!(
+                runtime
+                    .observe_tool_outcome("web.search", crate::ExpectationStatus::Expired, now)
+                    .is_some(),
+                "一次工具结果必须留下校准记录"
+            );
+        }
+
+        assert!(
+            runtime.tool_is_unusable("web.search", now),
+            "连着落空六次的工具该被收起来"
+        );
+        assert_eq!(
+            runtime.self_assessment().confidence(),
+            None,
+            "只坏了一个工具，她自己那一层不该有任何判断"
+        );
+        assert_eq!(runtime.self_assessment().confidence_factor(), 1.0);
+
+        // 端到模型面前的那张表里不再有这个工具。
+        let mut capabilities = all_capabilities();
+        capabilities.actions.push(
+            crate::ActionDescriptor::tool("web.search", crate::EffectScope::read(), false)
+                .with_domain("search"),
+        );
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(capabilities)
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+        let (model, _, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+        handle
+            .submit(spoken_message(
+                conversation_id,
+                person,
+                ConversationKind::Direct,
+                "帮我查一下",
+            ))
+            .await
+            .expect("submitting a message");
+
+        let outcome = runtime
+            .process_next_with_planner_and_actions(&arbiter, &FakeActionPort)
+            .await
+            .expect("the turn is due")
+            .expect("the turn plans");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+
+        let seen = seen.lock().expect("lock");
+        let input = seen.last().expect("模型必须看到一次输入");
+        assert!(
+            !input.declares_tool("web.search"),
+            "反复不准的工具这一轮不该再出现在能力表里"
+        );
+        assert!(
+            input
+                .tool_reliability
+                .iter()
+                .any(|record| record.scope().name() == "web.search"),
+            "她最近在哪个工具上不准，规划必须看得见"
         );
     }
 

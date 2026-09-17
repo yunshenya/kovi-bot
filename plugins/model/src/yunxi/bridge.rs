@@ -3457,16 +3457,20 @@ fn delivered_qq_message_ids(actions: &[ActionResult]) -> Vec<i32> {
         .collect()
 }
 
-/// `yunxi_core` 读"她对自己判断力的把握"的那个来源。
+/// 宿主那一侧（世界模型）的置信度读数。
 ///
-/// 与 `MindSnapshotProvider` 同一条分工：算得出世界模型校准准确率的是宿主
-/// （见 `world_model::self_assurance`，它在内存世界模型的唯一入口处刷新缓存），
-/// 而"这该不该让她收敛"是 Core 的判断。
-struct WorldModelAssurance;
+/// **两套状态各自留着。** 工具/领域那本账归 `yunxi_core`（它看得见每一次工具
+/// 预期的结算）；世界知识这本账归世界模型。这里只把后者读一眼交给 Core，不复制。
+struct WorldModelConfidence;
 
-impl yunxi_core::SelfAssuranceSource for WorldModelAssurance {
-    fn assurance(&self) -> yunxi_core::SelfAssurance {
-        super::world_model::self_assurance()
+impl yunxi_core::CalibrationSource for WorldModelConfidence {
+    fn world_confidence(&self) -> Vec<yunxi_core::WorldConfidence> {
+        super::world_model::world_confidence()
+            .into_iter()
+            .filter_map(|(subject, confidence)| {
+                yunxi_core::WorldConfidence::new(subject, confidence).ok()
+            })
+            .collect()
     }
 }
 
@@ -3476,9 +3480,8 @@ async fn run_runtime(
     action_port: Option<Arc<dyn ActionPort>>,
     incoming_releaser: Option<Arc<dyn IncomingAdmissionReleaser>>,
 ) {
-    // 世界模型 → 她自己：**在校准记录变化时**由 Core 读到（见
-    // `WorldModelAssurance`），而不是每次判定都去装一次世界快照。
-    runtime.install_self_assurance_source(std::sync::Arc::new(WorldModelAssurance));
+    // 世界那一边的置信度：**读一眼，不复制**。工具/领域那本账由 Core 自己记。
+    runtime.install_calibration_source(std::sync::Arc::new(WorldModelConfidence));
 
     // Core 是文本聊天的**正式回复路径**，但它由这条独立循环消费事件，
     // 所以不在私聊/群聊那些入口的标签范围内。标签设在**最外层**：驱动

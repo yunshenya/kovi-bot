@@ -101,6 +101,15 @@ pub struct ActionDescriptor {
     /// true, so a forgotten declaration cannot quietly earn a wider ceiling.
     #[serde(default = "default_may_carry_foreign_text")]
     pub may_carry_foreign_text: bool,
+    /// 宿主给这个工具贴的**领域/能力标签**，用来把校准记在更大的一片上。
+    ///
+    /// 为什么需要它：一次工具失败不该动摇全局自信，但也不该只留在一个工具名下
+    /// ——"搜索这一片今天都不好用"与"`web.search` 这一个端点挂了"是不同的判断，
+    /// 而 Core 分不出这两者，除非宿主告诉它哪些工具属于同一片。
+    ///
+    /// 不声明也完全可以：那样的工具只拿到自己的那一份记录，不参与跨领域判断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 const fn default_may_carry_foreign_text() -> bool {
@@ -229,6 +238,7 @@ impl ActionDescriptor {
             tool: None,
             effect: EffectScope::outward(),
             may_carry_foreign_text: false,
+            domain: None,
         }
     }
 
@@ -243,6 +253,7 @@ impl ActionDescriptor {
             tool: None,
             effect: EffectScope::outward(),
             may_carry_foreign_text: false,
+            domain: None,
         }
     }
 
@@ -260,7 +271,21 @@ impl ActionDescriptor {
             tool: Some(name.into()),
             effect,
             may_carry_foreign_text,
+            domain: None,
         }
+    }
+
+    /// 贴上领域/能力标签（见 [`Self::domain`]）。
+    #[must_use]
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = Some(domain.into());
+        self
+    }
+
+    /// 这一条声明属于哪一片；没贴标签时为 `None`。
+    #[must_use]
+    pub fn domain(&self) -> Option<&str> {
+        self.domain.as_deref()
     }
 
     #[must_use]

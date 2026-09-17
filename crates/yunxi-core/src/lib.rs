@@ -31,6 +31,7 @@
 pub mod action;
 pub mod arbiter;
 pub mod attention;
+pub mod calibration;
 pub mod channel;
 pub mod conversation;
 pub mod delivery;
@@ -70,6 +71,11 @@ pub use arbiter::{
     MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, PortAnswer, RateLimit, Reach, StaleReason,
 };
 pub use attention::{AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem};
+pub use calibration::{
+    CalibrationError, CalibrationLedger, CalibrationOutcome, CalibrationScope, CalibrationSource,
+    CalibrationTuning, ConfidenceRecord, MAX_CALIBRATION_KEY_CHARS, MAX_CALIBRATION_RECORDS,
+    SelfAssessment, WorldConfidence,
+};
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};
 pub use conversation::{
     AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
@@ -121,8 +127,7 @@ pub use expression::{
     ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence, ExpressionSilenceReason,
     ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason,
     ExpressionWeights, InitiativeSignals, InitiativeSuppression, MAX_BRIEF_LINE_CHARS,
-    MAX_BRIEF_MUST_ADDRESS, MIN_ASSURANCE_FACTOR, PersonalityFactors, RelevanceTable,
-    SelfAssurance, SelfAssuranceSource, is_addressed_to_her,
+    MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,

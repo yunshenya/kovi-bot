@@ -963,13 +963,26 @@ pub struct PlannerInput {
     /// 无关的待办稀释。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activated_open_loops: Vec<crate::OpenLoopActivation>,
-    /// 她对自己判断力的把握（由宿主从世界模型的校准记录折出来注入）。
+    /// 她对自己判断力的把握（**算出来的**，见 [`crate::calibration`]）。
     ///
     /// 与 [`Self::expectation_errors`] 配成一对：那些是"这一轮她发现现实和预期
-    /// 不一样"，这一条是"**她总体上还准不准**"。没有后者，"她最近老判断错"
-    /// 只能靠模型从一条条误差里自己归纳。
+    /// 不一样"，这一条是"**她总体上还准不准**"。它只由持续、跨领域的失败推动，
+    /// 所以一个工具坏掉时它是 `None`——**不动**。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_assurance: Option<crate::SelfAssurance>,
+    pub self_assessment: Option<crate::SelfAssessment>,
+    /// 分域的可靠性读数，最不可靠的在前、有界。
+    ///
+    /// 这是校准回路"影响未来的预测与选择"的那一头：规划看得见"她在哪个工具、
+    /// 哪片领域上最近不准"，于是可以换个工具、换个说法，或者干脆说实话
+    /// （"这个我不太确定"）。在这之前这些数字只活在日志里。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_reliability: Vec<crate::ConfidenceRecord>,
+    /// 宿主那一侧（世界模型）的置信度读数。
+    ///
+    /// 与 [`Self::tool_reliability`] 并列而不是合并：**两套状态各自留着**，
+    /// 一个是"她叫的工具准不准"，一个是"她对世界的判断准不准"。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub world_confidence: Vec<crate::WorldConfidence>,
     /// 她原本以为会发生、而现实给出了别的答案的那些事。
     ///
     /// 与 [`Self::expectation_notes`] 的区别是性质：notes 说"结果是什么"，
@@ -1001,7 +1014,9 @@ impl PlannerInput {
             expression: None,
             encoding: None,
             activated_open_loops: Vec::new(),
-            self_assurance: None,
+            self_assessment: None,
+            tool_reliability: Vec::new(),
+            world_confidence: Vec::new(),
             expectation_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
         }
@@ -1041,11 +1056,25 @@ impl PlannerInput {
 
     /// Attaches how well she currently trusts her own judgement.
     ///
-    /// `SelfAssurance::unknown()` 明确表示"没有样本"，与"没接这条线"是两回事——
-    /// 前者会如实告诉模型她还没把握，后者什么都不说。
+    /// `SelfAssessment::steady()` 明确表示"没有跨领域失败"或"样本不够"，
+    /// 与"没接这条线"是两回事——前者会如实告诉模型她还没把握，后者什么都不说。
     #[must_use]
-    pub const fn with_self_assurance(mut self, assurance: crate::SelfAssurance) -> Self {
-        self.self_assurance = Some(assurance);
+    pub const fn with_self_assessment(mut self, assessment: crate::SelfAssessment) -> Self {
+        self.self_assessment = Some(assessment);
+        self
+    }
+
+    /// Attaches the per-scope reliability readings she has earned so far.
+    #[must_use]
+    pub fn with_tool_reliability(mut self, records: Vec<crate::ConfidenceRecord>) -> Self {
+        self.tool_reliability = records;
+        self
+    }
+
+    /// Attaches the host's world-model confidence readings.
+    #[must_use]
+    pub fn with_world_confidence(mut self, readings: Vec<crate::WorldConfidence>) -> Self {
+        self.world_confidence = readings;
         self
     }
 

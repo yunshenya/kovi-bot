@@ -1534,12 +1534,23 @@ impl ChannelAdapter for QqActionAdapter {
         let Some(registry) = crate::model::tool_registry() else {
             return capabilities;
         };
-        capabilities.actions.extend(
-            registry
-                .declared_effects()
-                .into_iter()
-                .map(|(name, effect, foreign)| ActionDescriptor::tool(name, effect, foreign)),
-        );
+        // 每个工具顺带贴上它属于哪一片：`yunxi_core` 的校准账本要靠它把
+        // "这一片都不好用"和"这一个端点挂了"分开（见 `declared_domains`）。
+        let domains = registry.declared_domains();
+        capabilities
+            .actions
+            .extend(
+                registry
+                    .declared_effects()
+                    .into_iter()
+                    .map(|(name, effect, foreign)| {
+                        let descriptor = ActionDescriptor::tool(name.clone(), effect, foreign);
+                        match domains.get(&name) {
+                            Some(domain) => descriptor.with_domain(domain.clone()),
+                            None => descriptor,
+                        }
+                    }),
+            );
         capabilities
     }
 

@@ -1393,6 +1393,28 @@ impl ToolRegistry {
     /// MCP tools are declared as [`EffectScope::outward`] unless the server was
     /// configured read-only, matching the existing rule that a remote tool's
     /// effects cannot be audited.
+    /// 每个工具**属于哪一片**，用来把校准记在更大的一片上。
+    ///
+    /// 分组用工具的来源：MCP 按**服务器名**（同一台服务器上的一片工具本来
+    /// 就是一荣俱荣、一损俱损），内建工具各按自己的类别。
+    ///
+    /// 为什么这件事值得单独一条通道：`yunxi_core` 的校准账本需要它来区分
+    /// "搜索这一片今天都不好用"与"`web.search` 这一个端点挂了"——前者该影响
+    /// 她对相关世界知识的把握，后者只该让那一个工具被收起来。宿主不说，
+    /// Core 就分不出这两者。
+    pub(crate) fn declared_domains(&self) -> std::collections::HashMap<String, String> {
+        self.definitions
+            .iter()
+            .map(|definition| {
+                let domain = match &definition.source {
+                    ToolSource::Mcp { server, .. } => format!("mcp:{server}"),
+                    ToolSource::Builtin(tool) => format!("builtin:{}", tool.domain_label()),
+                };
+                (definition.name.clone(), domain)
+            })
+            .collect()
+    }
+
     pub(crate) fn declared_effects(&self) -> Vec<(String, yunxi_core::EffectScope, bool)> {
         use yunxi_core::EffectScope;
         self.definitions
@@ -1871,6 +1893,40 @@ impl ToolRegistry {
             .await
             .map_err(|_| anyhow!("MCP 视觉工具调用超时（工具：{name}）"))??;
         Ok(truncate_chars(&result, self.max_result_chars))
+    }
+}
+
+impl BuiltinTool {
+    /// 内建工具的分片标签——**同一片能力一起被校准**。
+    ///
+    /// 粒度取"她做这件事时会一起倒的那几样"：搜索/抓取/新闻是同一片（同一个
+    /// 上游挂了它们一起挂），时间是一类，记忆是一类，群管理是一类……
+    /// 单个工具坏掉时只有它自己被收起来；一整片都坏，才说明那片的能力边界
+    /// 出了问题。
+    const fn domain_label(self) -> &'static str {
+        match self {
+            Self::WebSearch | Self::WebFetch | Self::NewsSearch => "web",
+            Self::WeatherCurrent | Self::WeatherForecast => "weather",
+            Self::TimeNow | Self::TimeResolve => "time",
+            Self::MemorySearch | Self::MemoryRemember | Self::StickerMemoryTeach => "memory",
+            Self::StickerList => "sticker",
+            Self::MessageRecall | Self::MessageRecallCandidates => "recall",
+            Self::ReminderCreate | Self::ReminderList | Self::ReminderCancel => "reminder",
+            Self::AgentRunCreate | Self::AgentRunStatus | Self::AgentRunCancel => "agent_run",
+            Self::Calculator => "calculator",
+            Self::HelpCommands | Self::SystemInfo => "self",
+            Self::GroupPause
+            | Self::GroupResume
+            | Self::GroupMemberSearch
+            | Self::GroupMessageTargets
+            | Self::GroupMessageSend
+            | Self::GroupQuestionStatus
+            | Self::GroupQuestionCancel => "group",
+            Self::PrivateContactsSearch | Self::PrivateMessageSend => "private",
+            Self::RelationLookup => "relation",
+            Self::CallStart => "call",
+            Self::HealthCheck => "self",
+        }
     }
 }
 

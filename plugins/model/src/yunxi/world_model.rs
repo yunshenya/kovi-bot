@@ -100,15 +100,21 @@ fn with_world<F: FnOnce(&mut WorldModel, usize /*max scenes*/)>(f: F) {
     WORLD_DIRTY.store(true, Ordering::Relaxed);
 }
 
-/// 最近一次读到的校准准确率，换算成 `yunxi_core` 要的那个形状。
+/// 世界那一边此刻的置信度读数：`(主体, 置信度)`。
 ///
-/// `predictions` 为 0（还没有样本）时给 `SelfAssurance::unknown()`——
-/// **没把握不等于没信心**，那两种情况在 Core 里必须区分开。
-pub(crate) fn self_assurance() -> yunxi_core::SelfAssurance {
+/// 这是"两套状态各自留着、中间架一条窄接口"里**世界这一侧**的出口：
+/// 世界模型自己知道"关于这个话题我有多确定"，Core 不复制它，只在规划时读一眼。
+///
+/// 今天给出的是**整体校准准确率**这一个读数——世界模型内部还只有一份全局校准
+/// 记录。等它按主体分开记账时，这个函数的签名不用改，多返回几条就是了；
+/// Core 那一侧收的是一个列表。
+pub(crate) fn world_confidence() -> Vec<(String, f32)> {
     let stored = SELF_ASSURANCE.load(Ordering::Relaxed);
-    let calibration = (stored != u8::MAX).then(|| f32::from(stored) / 100.0);
-    yunxi_core::SelfAssurance::new(calibration)
-        .unwrap_or_else(|_| yunxi_core::SelfAssurance::unknown())
+    if stored == u8::MAX {
+        // 还没有样本：**没把握不等于没信心**，不报任何读数。
+        return Vec::new();
+    }
+    vec![("world_model".to_owned(), f32::from(stored) / 100.0)]
 }
 
 /// Restore a previously persisted world into the runtime (v4 §130).

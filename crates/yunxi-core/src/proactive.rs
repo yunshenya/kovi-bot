@@ -489,8 +489,9 @@ pub struct InitiativeContext {
     pub affect: AffectState,
     /// 她稳定的人格倾向；`None` = 没有自模型。
     pub personality: Option<PersonalityFactors>,
-    /// 她对自己判断力的把握。默认"没样本"，不影响判定。
-    pub self_assurance: crate::SelfAssurance,
+    /// 她对自己判断力的把握（由 [`crate::CalibrationLedger`] 算出来）。
+    /// 默认"不做判断"，不影响判定。
+    pub self_assurance: crate::SelfAssessment,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1080,7 +1081,7 @@ mod tests {
                     },
                     affect: AffectState::default(),
                     personality: None,
-                    self_assurance: crate::SelfAssurance::unknown(),
+                    self_assurance: crate::SelfAssessment::steady(),
                     relation: None,
                     activations: &activations,
                     goals: &[],
@@ -1124,7 +1125,7 @@ mod tests {
                     ..AffectState::default()
                 },
                 personality: None,
-                self_assurance: crate::SelfAssurance::unknown(),
+                self_assurance: crate::SelfAssessment::steady(),
                 relation: None,
                 activations: &[],
                 goals: &[],
