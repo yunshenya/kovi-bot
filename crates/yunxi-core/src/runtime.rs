@@ -75,6 +75,12 @@ const MAX_PENDING_EXPECTATION_IDS: usize = 4;
 /// 会话作用域与个人作用域各一次（见 `planner_input_with_context`），未结之事的
 /// 那次补召回也用同一个数。
 const RECALL_LIMIT: usize = 32;
+/// 最近几拍的账留多少条。
+const MAX_TICK_LOG: usize = 16;
+/// 复盘那一拍最多查几个归属的未结之事（她手上那几摊事，不是全库）。
+const MAX_TICK_OWNERS_REVIEWED: usize = 4;
+/// 最近见过的未结之事归属记多少个（有界）。
+const MAX_TICK_OWNERS: usize = 16;
 
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
 /// 一轮最多列出多少条痕迹来找同一条。
@@ -625,6 +631,15 @@ pub struct CognitiveRuntime {
     /// 宿主那一侧（世界模型）的置信度读数的来源。
     world_confidence: Option<InstalledCalibrationSource>,
     thought_tuning: crate::ThoughtTuning,
+    /// 分时间尺度的认知节拍（见 [`crate::cognitive_tick`]）。**Runtime 只调度**：
+    /// 决定该不该跑、跑得起跑不起，跑什么由各领域自己负责。
+    ticks: crate::TickScheduler,
+    /// 最近几拍的账（有界）。诊断面读它回答"她安静的时候到底做了什么"。
+    tick_log: std::collections::VecDeque<crate::TickReport>,
+    /// **她自己按节拍想出来的念头**：离线时生成，下一轮跟着进上下文。
+    offline_thoughts: crate::ThoughtSet,
+    /// 最近见过的未结之事归属（有界）：复盘那一拍按它去查她手上有什么没做完的。
+    tick_owners: std::collections::VecDeque<crate::OpenLoopOwner>,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
     tool_domains: HashMap<String, String>,
     /// 痕迹这一层的判据表。
@@ -898,6 +913,10 @@ impl CognitiveRuntime {
                 calibration: crate::CalibrationLedger::default(),
                 world_confidence: None,
                 thought_tuning: crate::ThoughtTuning::default(),
+                ticks: crate::TickScheduler::new(crate::TickTuning::default(), Utc::now()),
+                tick_log: std::collections::VecDeque::new(),
+                offline_thoughts: crate::ThoughtSet::new(),
+                tick_owners: std::collections::VecDeque::new(),
                 tool_domains: HashMap::new(),
                 trace_tuning: crate::TraceTuning::default(),
                 traced_events: HashSet::new(),
@@ -1348,6 +1367,305 @@ impl CognitiveRuntime {
     ///
     /// 没有 store 时**直接丢掉**而不是留在内存里：没有落点的一次情绪变化
     /// 迟早会因为进程重启而消失，那与"它从来没有影响过她"没有区别。
+    /// 记下最近见过的未结之事归属（有界、去重、最近的在后面）。
+    fn remember_tick_owner(&mut self, event: &WorldEvent) {
+        let owner = open_loop_owner_for_event(event);
+        if let Some(index) = self.tick_owners.iter().position(|known| *known == owner) {
+            self.tick_owners.remove(index);
+        }
+        self.tick_owners.push_back(owner);
+        while self.tick_owners.len() > MAX_TICK_OWNERS {
+            self.tick_owners.pop_front();
+        }
+    }
+
+    /// 她此刻在不在场（安静多久了）。
+    #[must_use]
+    pub fn activity_state(&self, now: DateTime<Utc>) -> crate::ActivityState {
+        self.ticks.activity_at(now)
+    }
+
+    /// 下一拍什么时候到——宿主据此决定要不要叫醒她，而不是自己定周期。
+    #[must_use]
+    pub fn next_tick_at(&self, now: DateTime<Utc>) -> Option<(crate::TickKind, DateTime<Utc>)> {
+        self.ticks.next_due_at(now)
+    }
+
+    /// 最近几拍的账（新的在后）。
+    pub fn tick_log(&self) -> impl Iterator<Item = &crate::TickReport> {
+        self.tick_log.iter()
+    }
+
+    /// 她离线时想出来的念头：下一轮装上下文时会跟着进去。
+    #[must_use]
+    pub const fn offline_thoughts(&self) -> &crate::ThoughtSet {
+        &self.offline_thoughts
+    }
+
+    /// **没有外部消息时，她自己按节拍维护。**
+    ///
+    /// 一次调用把到点的每一拍各跑一遍（从快到慢），每一拍**自带预算**：
+    /// 时间、模型/工具调用、读多少条记忆、想多少条念头。预算用尽就停下，
+    /// 剩下的留到下一拍——这是"低频维护"与"无限思考"的分界。
+    ///
+    /// 调度在这里，**思考内容不在这里**：衰减交回 `CognitiveState` 的 Elapsed 迁移、
+    /// 预期结算交回 `ExecutiveController`、校准读数是账本自己算的、念头由
+    /// [`crate::think`] 生成。这个方法只负责"到点了没有、跑得起跑不起、跑完记一笔"。
+    pub async fn run_due_ticks(&mut self, now: DateTime<Utc>) -> Vec<crate::TickReport> {
+        let due = self.ticks.due_at(now);
+        let mut reports = Vec::with_capacity(due.len());
+        for kind in due {
+            let activity = self.ticks.activity_at(now);
+            let budget = crate::TickBudget::for_kind(kind).quietened(activity);
+            let mut spend = crate::TickSpend::default();
+            let mut report = crate::TickReport::new(kind, activity, now);
+            match kind {
+                crate::TickKind::Fast => {
+                    self.tick_fast(&mut report).await;
+                }
+                crate::TickKind::Normal => {
+                    self.tick_normal(&mut report).await;
+                }
+                crate::TickKind::Reflection => {
+                    self.tick_reflection(&mut report, now, budget, &mut spend)
+                        .await;
+                }
+                crate::TickKind::Maintenance => {
+                    self.tick_maintenance(&mut report, now).await;
+                }
+            }
+            // 时间那一项预算：超了就如实记下来，但这一拍该做的已经做完了——
+            // 记下来是为了让下一拍的手更紧，而不是把工作丢掉一半。
+            if budget.expired(report.spend().elapsed) {
+                report.stop_for_budget("time");
+            }
+            self.ticks.mark_ran(kind, now);
+            report.charge(spend);
+            report.finish(now);
+            if self.tick_log.len() >= MAX_TICK_LOG {
+                self.tick_log.pop_front();
+            }
+            self.tick_log.push_back(report.clone());
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// 快节拍：把即时路径上攒下的东西落干净。
+    async fn tick_fast(&mut self, report: &mut crate::TickReport) {
+        if self.services.is_some() {
+            self.flush_prediction_affect().await;
+            report.note("flushed pending prediction errors");
+        }
+        self.settle_due_expectations();
+        report.note("settled due expectations");
+    }
+
+    /// 常规节拍：结算 + 收拾工作痕迹。
+    async fn tick_normal(&mut self, report: &mut crate::TickReport) {
+        self.settle_due_expectations();
+        report.note("settled due expectations");
+        let pending = self.executive.snapshot().pending_expectations.len();
+        report.note(format!("pending expectations: {pending}"));
+    }
+
+    /// 复盘节拍：预期复盘、校准复查、未结之事复盘、**她自己想点事**。
+    async fn tick_reflection(
+        &mut self,
+        report: &mut crate::TickReport,
+        now: DateTime<Utc>,
+        budget: crate::TickBudget,
+        spend: &mut crate::TickSpend,
+    ) {
+        // ① 预期复盘：到点的先结算，再看还剩几件没兑现的。
+        self.settle_due_expectations();
+        let pending = self.executive.snapshot().pending_expectations.len();
+        report.note(format!("expectation review: {pending} still pending"));
+
+        // ② 预测校准复查：她最近准不准。账本自己是按时间读的，这里只读一次读数。
+        let assessment = self.calibration.self_assessment(now);
+        report.note(format!(
+            "calibration review: observed={} struggling={} confidence={:?}",
+            assessment.observed_scopes(),
+            assessment.struggling_scopes(),
+            assessment.confidence()
+        ));
+
+        // ③ 未结之事复盘：她手上那几摊事里还有多少件没做完。
+        if let Some(services) = self.services.clone() {
+            let owners = self
+                .tick_owners
+                .iter()
+                .rev()
+                .take(MAX_TICK_OWNERS_REVIEWED)
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut unfinished = 0;
+            let mut reviewed = 0;
+            for owner in owners {
+                let Ok(loops) = services.open_loops.list(&owner, RECALL_LIMIT).await else {
+                    continue;
+                };
+                reviewed += loops.len();
+                unfinished += loops
+                    .iter()
+                    .filter(|open_loop| open_loop.lifecycle_at(now).is_unfinished())
+                    .count();
+            }
+            report.note(format!(
+                "open-loop review: {unfinished} unfinished of {reviewed} reviewed"
+            ));
+        }
+
+        // ④ **她自己想点事**（只要这一拍还有念头额度）。这是离线认知的落点：
+        //    先按低成本的读法取一批记忆，再从它们与未结之事里折出念头，然后
+        //    在深度上限/显著度门槛/条数额度三道闸门下**最多再往外想一层**。
+        if budget.thoughts > 0
+            && let Some(thoughts) = self.think_offline(now, budget, spend).await
+        {
+            report.note(format!(
+                "thought: {} offline, deepest depth {}",
+                thoughts.len(),
+                thoughts
+                    .iter()
+                    .map(crate::Thought::depth)
+                    .max()
+                    .unwrap_or(0)
+            ));
+        }
+    }
+
+    /// 维护节拍：衰减、过期、清理、陈旧状态。
+    async fn tick_maintenance(&mut self, report: &mut crate::TickReport, now: DateTime<Utc>) {
+        // ① 衰减：把"过了多久"交回认知状态自己演进（情绪漂移、关系漂移都吃它）。
+        //    在此之前，`StateInput::Elapsed` 在生产路径上**没有任何生产者**——
+        //    她只有收到消息时才变，安静的时候状态是冻住的。
+        let elapsed = now
+            .signed_duration_since(self.ticks.last_run_at(crate::TickKind::Maintenance))
+            .to_std()
+            .unwrap_or_default();
+        if !elapsed.is_zero() {
+            match self.cognitive.apply(
+                crate::cognitive_state::StateInput::Elapsed { elapsed },
+                now,
+                crate::AffectTuning::default(),
+            ) {
+                Ok(changes) => {
+                    self.note_state_transition(&changes);
+                    report.note(format!("decay: elapsed {}s applied", elapsed.as_secs()));
+                }
+                Err(_) => report.note("decay: elapsed application rejected"),
+            }
+        }
+
+        // ② 过期：离线想出来的念头到点就该沉下去。
+        let before = self.offline_thoughts.len();
+        self.offline_thoughts.retain_alive(now);
+        report.note(format!(
+            "expiration: thoughts {} -> {}",
+            before,
+            self.offline_thoughts.len()
+        ));
+
+        // ③ 清理：有界缓存按容量修剪（这里只碰自己这一份账）。
+        while self.tick_log.len() > MAX_TICK_LOG {
+            self.tick_log.pop_front();
+        }
+        report.note("cleanup: bounded caches trimmed");
+    }
+
+    /// 离线想一会儿：读一批记忆 → 折出念头 → 在有闸门的前提下再往外想一层。
+    ///
+    /// 返回 `None` 表示这一拍没想（没有可读的东西、或预算不允许）。
+    async fn think_offline(
+        &mut self,
+        now: DateTime<Utc>,
+        budget: crate::TickBudget,
+        spend: &mut crate::TickSpend,
+    ) -> Option<crate::ThoughtSet> {
+        let services = self.services.as_ref()?;
+        let scope = self
+            .tick_owners
+            .iter()
+            .rev()
+            .find_map(|owner| match owner {
+                crate::OpenLoopOwner::Conversation(conversation_id) => {
+                    Some(crate::MemoryScope::Conversation(*conversation_id))
+                }
+                crate::OpenLoopOwner::Person(person_id) => {
+                    Some(crate::MemoryScope::Person(*person_id))
+                }
+                crate::OpenLoopOwner::Global => None,
+            })?;
+        let limit = budget.memories.min(RECALL_LIMIT as u32) as usize;
+        if limit == 0 {
+            return None;
+        }
+        // 查询词是空的：离线时没有"这一轮说了什么"，按重要度取她最放不下的那几条。
+        let query = crate::MemoryQuery::new_truncating(scope, String::new(), limit);
+        let memories = services.memory.recall(&query).await.ok()?;
+        spend.charge_memories(budget, memories.len() as u32).ok()?;
+
+        let unfinished = self.unfinished_open_loops(now).await;
+        let fresh = crate::think(
+            &crate::ThinkInput {
+                memories: &memories,
+                open_loops: &unfinished,
+                prediction_errors: &[],
+                goals: &[],
+                affect: self.cognitive.affect(),
+                now,
+            },
+            self.thought_tuning,
+        );
+        let mut set = fresh.clone();
+        // 再往外想一层：`think_deeper` 自己按深度/显著度/额度闸门停，这里循环
+        // 到它想不出来为止——**每一轮都从预算里扣**，所以循环次数天然有界。
+        for _ in 0..budget.max_thought_depth {
+            let derived =
+                crate::thought::think_deeper(&set, now, self.thought_tuning, budget, spend);
+            if derived.is_empty() {
+                break;
+            }
+            for thought in derived {
+                set.insert(thought, now, self.thought_tuning);
+            }
+        }
+        // 这一拍想出来的就是她此刻脑子里的事：旧的按寿命留着，新的并进去。
+        for thought in set.iter() {
+            self.offline_thoughts
+                .insert(thought.clone(), now, self.thought_tuning);
+        }
+        self.offline_thoughts.retain_alive(now);
+        Some(set)
+    }
+
+    /// 她名下还没做完的事（按最近见过的归属查，有界）。
+    async fn unfinished_open_loops(&self, now: DateTime<Utc>) -> Vec<crate::OpenLoopActivation> {
+        let Some(services) = self.services.as_ref() else {
+            return Vec::new();
+        };
+        let owners = self
+            .tick_owners
+            .iter()
+            .rev()
+            .take(MAX_TICK_OWNERS_REVIEWED)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut loops = Vec::new();
+        for owner in owners {
+            let Ok(listed) = services.open_loops.list(&owner, RECALL_LIMIT).await else {
+                continue;
+            };
+            loops.extend(
+                listed
+                    .into_iter()
+                    .filter(|open_loop| open_loop.lifecycle_at(now).is_unfinished()),
+            );
+        }
+        crate::activate_open_loops(&loops, "", now, self.expression.parameters().open_loop)
+    }
+
     async fn flush_prediction_affect(&mut self) {
         if self.pending_prediction_affect.is_empty() {
             return;
@@ -2370,6 +2688,14 @@ impl CognitiveRuntime {
 
     pub async fn process_next(&mut self) -> Option<ProcessingOutcome> {
         let event = self.next_event().await?;
+        // 宿主送来的节拍事件只是"叫她去维护自己"：跑哪几拍由 [`Self::run_due_ticks`]
+        // 按各自的时间尺度决定，宿主不需要知道她有几档节奏。
+        if matches!(
+            event.kind(),
+            crate::WorldEventKind::IdleTick | crate::WorldEventKind::MaintenanceTick
+        ) {
+            let _ = self.run_due_ticks(Utc::now()).await;
+        }
         let root = event.trace().root_event_id();
         let outcome = self.process_event(event);
         // This observe-only queue API consumes the event without handing it to
@@ -2508,6 +2834,17 @@ impl CognitiveRuntime {
         if let Err(error) = event.validate(self.max_trace_depth) {
             return ProcessingOutcome::RejectedEvent { event, error };
         }
+        // **只有外部动静算"她还在场"**：节拍事件是宿主叫她去维护自己的信号，
+        // 把它也算成动静的话，她永远不会安静下来，Idle 那一档就永远进不去。
+        if !matches!(
+            event.kind(),
+            crate::WorldEventKind::IdleTick
+                | crate::WorldEventKind::MaintenanceTick
+                | crate::WorldEventKind::AutonomousConversationTick(_)
+        ) {
+            self.ticks.record_activity(Utc::now());
+        }
+        self.remember_tick_owner(&event);
 
         let attention = self.attention.evaluate(&event);
         // **Event → Perception → StateTransition → CognitiveState**：这一条是主干，
@@ -3416,6 +3753,11 @@ impl CognitiveRuntime {
             self.thought_tuning,
         );
 
+        // **离线时想出来的事也跟着进这一轮**：她安静的时候没有闲着，只是没有输出。
+        let mut thoughts = thoughts;
+        for thought in self.offline_thoughts.iter() {
+            thoughts.insert(thought.clone(), now, self.thought_tuning);
+        }
         input = input
             .with_thoughts(thoughts.iter().cloned().collect())
             .with_memories(memories)
@@ -14101,5 +14443,200 @@ mod tests {
                 visible_reply_allowed: true,
             },
         )
+    }
+
+    /// **没有外部事件时，她自己照样维护。**
+    ///
+    /// 这是 Phase 8 的总目标：安静不等于死机，也不等于无限思考。一次调用把到点的
+    /// 每一拍各跑一遍，每一拍都留下账目；维护那一拍一次模型都不该花。
+    #[tokio::test]
+    async fn a_quiet_afternoon_still_runs_reflection_and_maintenance() {
+        let conversation_id = ConversationId::new();
+        let memory = Arc::new(TestMemoryStore::default());
+        let open_loops = Arc::new(TestOpenLoopStore::with_loops(vec![
+            OpenLoop::new(
+                OpenLoopId::new(),
+                OpenLoopOwner::Conversation(conversation_id),
+                OpenLoopKind::FollowUp,
+                "他答应今晚回话",
+                Utc::now() - chrono::Duration::hours(20),
+            )
+            .expect("valid open loop"),
+        ]));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel))
+                .with_memory(memory)
+                .with_open_loops(open_loops),
+        )
+        .expect("runtime builds");
+
+        // 一条入站消息把归属记下来（她手上那摊事挂在哪个会话上）。
+        let _ = runtime.process_event(ambient_group_message(
+            conversation_id,
+            PersonId::new(),
+            "在吗",
+        ));
+        // 之后很久没有任何输入。
+        let quiet = Utc::now() + chrono::Duration::hours(13);
+        let reports = runtime.run_due_ticks(quiet).await;
+
+        let kinds = reports
+            .iter()
+            .map(crate::TickReport::kind)
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&crate::TickKind::Reflection), "{kinds:?}");
+        assert!(kinds.contains(&crate::TickKind::Maintenance), "{kinds:?}");
+
+        let reflection = reports
+            .iter()
+            .find(|report| report.kind() == crate::TickKind::Reflection)
+            .expect("reflection report");
+        let lines = reflection
+            .lines()
+            .iter()
+            .map(|line| line.what.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(lines.contains("expectation review"), "{lines}");
+        assert!(lines.contains("calibration review"), "{lines}");
+        assert!(lines.contains("open-loop review"), "{lines}");
+
+        let maintenance = reports
+            .iter()
+            .find(|report| report.kind() == crate::TickKind::Maintenance)
+            .expect("maintenance report");
+        let maintenance_lines = maintenance
+            .lines()
+            .iter()
+            .map(|line| line.what.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            maintenance_lines.contains("decay: elapsed"),
+            "{maintenance_lines}"
+        );
+        assert!(
+            maintenance_lines.contains("expiration: thoughts"),
+            "{maintenance_lines}"
+        );
+        assert_eq!(
+            maintenance.spend().model_calls,
+            0,
+            "衰减、过期、清理都是纯算术，一次模型都不该花"
+        );
+        // 十三个小时没人说话：Idle——整理与复盘照跑，省下的是模型的钱。
+        assert_eq!(runtime.activity_state(quiet), crate::ActivityState::Idle);
+
+        // 再久一点（一整天以上）→ Offline：只剩维护那一拍。
+        let offline = Utc::now() + chrono::Duration::hours(25);
+        let reports = runtime.run_due_ticks(offline).await;
+        assert_eq!(
+            runtime.activity_state(offline),
+            crate::ActivityState::Offline
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(crate::TickReport::kind)
+                .collect::<Vec<_>>(),
+            vec![crate::TickKind::Maintenance],
+            "离线时只该跑维护"
+        );
+    }
+
+    /// **安静久了，记忆里的东西反而更淡——衰减真的跑了。**
+    ///
+    /// 在此之前 `StateInput::Elapsed` 在生产路径上没有任何生产者：她只有收到消息
+    /// 时才变，安静的时候状态是冻住的。维护那一拍就是它现在的生产者。
+    #[tokio::test]
+    async fn maintenance_decays_what_nothing_has_touched() {
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        runtime
+            .cognitive
+            .hydrate_affect(crate::planner::AffectState {
+                valence: -0.9,
+                arousal: 0.9,
+                social_energy: 0.2,
+                curiosity: 0.9,
+            });
+        let before = runtime.cognitive.affect();
+
+        let reports = runtime
+            .run_due_ticks(Utc::now() + chrono::Duration::hours(13))
+            .await;
+        assert!(
+            reports
+                .iter()
+                .any(|report| report.kind() == crate::TickKind::Maintenance),
+            "维护那一拍必须跑到"
+        );
+        let after = runtime.cognitive.affect();
+        assert!(
+            (after.valence - before.valence).abs() > f32::EPSILON
+                || (after.arousal - before.arousal).abs() > f32::EPSILON
+                || (after.social_energy - before.social_energy).abs() > f32::EPSILON,
+            "过了十三个小时，情绪该往基线漂：{before:?} -> {after:?}"
+        );
+        assert!(
+            after.arousal < before.arousal,
+            "兴奋该退下去：{} -> {}",
+            before.arousal,
+            after.arousal
+        );
+    }
+
+    /// **离线想事有额度、有深度、有寿命。**
+    ///
+    /// 连着跑好几拍复盘，念头不会无限长：集合有界、深度不超过这一拍的预算、
+    /// 而且每一拍都记得住自己花了多少。
+    #[tokio::test]
+    async fn offline_thinking_stays_inside_the_tick_budget() {
+        let conversation_id = ConversationId::new();
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel))
+                .with_memory(Arc::new(TestMemoryStore::default())),
+        )
+        .expect("runtime builds");
+        let _ = runtime.process_event(ambient_group_message(
+            conversation_id,
+            PersonId::new(),
+            "在吗",
+        ));
+
+        let mut spent_thoughts = 0;
+        for round in 1..=4 {
+            let now = Utc::now() + chrono::Duration::hours(7 * round);
+            for report in runtime.run_due_ticks(now).await {
+                spent_thoughts += report.spend().thoughts;
+                if report.kind() == crate::TickKind::Reflection {
+                    let budget = crate::TickBudget::for_kind(crate::TickKind::Reflection);
+                    assert!(
+                        report.spend().thoughts <= budget.thoughts,
+                        "这一拍想的念头数超了预算：{}",
+                        report.spend().thoughts
+                    );
+                }
+            }
+            assert!(
+                runtime.offline_thoughts().len() <= crate::MAX_THOUGHTS,
+                "念头集合必须有界：{}",
+                runtime.offline_thoughts().len()
+            );
+            assert!(
+                runtime
+                    .offline_thoughts()
+                    .iter()
+                    .all(|thought| thought.depth() <= 3),
+                "离线想出来的念头不该越过深度上限"
+            );
+        }
+        assert!(runtime.tick_log().count() <= 16, "节拍的账也要有界");
+        let _ = spent_thoughts;
     }
 }

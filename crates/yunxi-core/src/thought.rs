@@ -113,6 +113,11 @@ pub struct ThoughtTuning {
     pub attention_pressure: f32,
     /// 压力怎么折进表达冲动（抬多少 `unresolved`）。
     pub expression_gain: f32,
+    /// 从两条已有的念头里再联想出第三条时，新念头比它们轻多少。
+    ///
+    /// 0.8 的口径：二次联想是"顺着想下去"，不是"越想越激动"——每深一层都更轻，
+    /// 于是它在深度上限之外还有一条自己的衰减，够不着门槛就自己停。
+    pub derivation_gain: f32,
     /// 念头单独能抬到多高——**它必须低于旁听闸门**。
     ///
     /// 0.1 的口径：判定的旁听闸门要求 `unresolved ≥ expectation_pressure_gain`
@@ -138,6 +143,7 @@ impl Default for ThoughtTuning {
             curiosity_floor: 0.6,
             attention_pressure: 0.45,
             expression_gain: 0.5,
+            derivation_gain: 0.8,
             expression_ceiling: 0.1,
         }
     }
@@ -157,6 +163,7 @@ impl ThoughtTuning {
             ("curiosity_floor", self.curiosity_floor),
             ("attention_pressure", self.attention_pressure),
             ("expression_gain", self.expression_gain),
+            ("derivation_gain", self.derivation_gain),
             ("expression_ceiling", self.expression_ceiling),
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -190,6 +197,11 @@ pub struct Thought {
     relevance: f32,
     created_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
+    /// 它是从别的念头里想出来的第几层（自己冒出来的那一批是 0）。
+    ///
+    /// 这一项是"禁止无限递归思考"的第一道闸门：深度上限一到，链条就断在这里。
+    #[serde(default)]
+    depth: u8,
 }
 
 impl Thought {
@@ -220,7 +232,27 @@ impl Thought {
             relevance: clamp_unit(relevance),
             created_at,
             expires_at: lifetime.and_then(|lifetime| created_at.checked_add_signed(lifetime)),
+            depth: 0,
         })
+    }
+
+    /// **从另一条念头里再想出一层。**
+    ///
+    /// 深度是父节点的 +1，寿命跟着父节点走（父念头过期，链上的一切都不再算数）。
+    /// 能不能长出来由调用方那四道闸门决定，见
+    /// [`crate::cognitive_tick::may_derive_thought`]。
+    pub fn derived_from(
+        parent: &Thought,
+        subject: impl Into<String>,
+        salience: f32,
+        relevance: f32,
+        now: DateTime<Utc>,
+    ) -> Result<Self, ThoughtError> {
+        let mut derived = Self::new(parent.source, subject, salience, relevance, now, None)?;
+        derived.depth = parent.depth.saturating_add(1);
+        // 寿命不重新起算：父念头什么时候不该再被想起，子念头也一样。
+        derived.expires_at = parent.expires_at;
+        Ok(derived)
     }
 
     #[must_use]
@@ -256,6 +288,12 @@ impl Thought {
     #[must_use]
     pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.expires_at
+    }
+
+    /// 它在联想链上的第几层（0 = 自己冒出来的）。
+    #[must_use]
+    pub const fn depth(&self) -> u8 {
+        self.depth
     }
 
     /// 它还在她的脑子里吗。过了期限的念头不再参与任何判定——但她也不会"忘掉
@@ -550,6 +588,62 @@ pub fn think(input: &ThinkInput<'_>, tuning: ThoughtTuning) -> ThoughtSet {
 
     set.retain_alive(now);
     set
+}
+
+/// **从已有念头里再想一层**——把两件正在想的事连起来。
+///
+/// 这是唯一允许"念头生念头"的地方，也是它必须被拦住的地方。四道闸门一起判
+/// （[`crate::cognitive_tick::may_derive_thought`]）：深度没到顶、父念头够抓人、
+/// 这一拍还有条数额度、父念头还没过期。额度用尽即刻返回，**不"再想一会儿"**。
+///
+/// 新念头比父念头轻（[`ThoughtTuning::derivation_gain`]）：顺着想下去该越来越淡，
+/// 而不是越想越激动。判据仍是字面重合——真正的语义联想该由模型按需来做。
+#[must_use]
+pub fn think_deeper(
+    thoughts: &ThoughtSet,
+    now: DateTime<Utc>,
+    tuning: ThoughtTuning,
+    budget: crate::cognitive_tick::TickBudget,
+    spend: &mut crate::cognitive_tick::TickSpend,
+) -> Vec<Thought> {
+    let list = thoughts.iter().collect::<Vec<_>>();
+    let mut derived = Vec::new();
+    for (index, parent) in list.iter().enumerate() {
+        for other in list.iter().skip(index + 1) {
+            if !crate::cognitive_tick::may_derive_thought(
+                parent,
+                parent.depth(),
+                budget,
+                *spend,
+                now,
+                tuning,
+            ) {
+                // 深度到顶或额度用尽：链条就断在这里。
+                if spend.thoughts_left(budget) == 0 {
+                    return derived;
+                }
+                continue;
+            }
+            if crate::mind::lexical_relevance(parent.subject(), other.subject()) <= 0.0 {
+                continue;
+            }
+            let salience = parent.salience().min(other.salience()) * tuning.derivation_gain;
+            if salience < budget.min_thought_salience {
+                continue;
+            }
+            let subject = format!("{} ↔ {}", parent.subject(), other.subject());
+            let Ok(thought) =
+                Thought::derived_from(parent, subject, salience, parent.relevance(), now)
+            else {
+                continue;
+            };
+            if spend.charge_thoughts(budget, 1).is_err() {
+                return derived;
+            }
+            derived.push(thought);
+        }
+    }
+    derived
 }
 
 /// **念头把这一轮的知觉抬一档。**
@@ -959,6 +1053,117 @@ mod tests {
         let first = think(&view, ThoughtTuning::default());
         let second = think(&view, ThoughtTuning::default());
         assert_eq!(first, second, "同样的状态必须想出同样的念头");
+    }
+
+    /// **念头可以从念头里长出来，但不会无限长下去。**
+    ///
+    /// 这是"禁止 Thought → Thought → Thought → …"那条要求的落点：深度上限一到，
+    /// 链条断在那里；就算深度没到，条数预算也会把这一拍封顶。
+    #[test]
+    fn derived_thoughts_stop_at_the_depth_limit_and_the_budget() {
+        use crate::cognitive_tick::{TickBudget, TickKind, TickSpend};
+        let tuning = ThoughtTuning::default();
+        let now = now();
+        let mut set = ThoughtSet::new();
+        for subject in [
+            "他答应今晚回话",
+            "今晚回话这件事他忘了",
+            "今晚的约定还算不算",
+        ] {
+            set.insert(
+                Thought::new(ThoughtSource::OpenLoop, subject, 0.9, 1.0, now, None)
+                    .expect("thought"),
+                now,
+                tuning,
+            );
+        }
+
+        let budget = TickBudget::for_kind(TickKind::Reflection);
+        let mut spend = TickSpend::default();
+        let first = think_deeper(&set, now, tuning, budget, &mut spend);
+        assert!(!first.is_empty(), "字面重合的两条念头该能连起来");
+        assert!(first.iter().all(|thought| thought.depth() == 1));
+        assert!(
+            first.iter().all(|thought| thought.salience() < 0.9),
+            "顺着想下去该越来越轻"
+        );
+
+        // 把派生出来的也放进心里，再想一层——深度到顶就必须停下。
+        for thought in &first {
+            set.insert(thought.clone(), now, tuning);
+        }
+        let mut deeper = Vec::new();
+        for _ in 0..8 {
+            let next = think_deeper(&set, now, tuning, budget, &mut spend);
+            if next.is_empty() {
+                break;
+            }
+            for thought in &next {
+                set.insert(thought.clone(), now, tuning);
+                deeper.push(thought.depth());
+            }
+        }
+        assert!(
+            deeper
+                .iter()
+                .all(|depth| *depth <= budget.max_thought_depth),
+            "深度不该越过上限：{deeper:?}"
+        );
+        assert!(
+            spend.thoughts <= budget.thoughts,
+            "这一拍想出来的念头数不该超预算：{} > {}",
+            spend.thoughts,
+            budget.thoughts
+        );
+
+        // 预算归零的那一刻，再想一层什么都长不出来。
+        let exhausted = TickBudget {
+            thoughts: 0,
+            ..TickBudget::for_kind(TickKind::Reflection)
+        };
+        assert!(
+            think_deeper(&set, now, tuning, exhausted, &mut TickSpend::default()).is_empty(),
+            "没有额度就不该再想"
+        );
+    }
+
+    /// **够不着门槛、或已经过期的念头都不会再往外长。**
+    #[test]
+    fn faint_or_expired_thoughts_do_not_spawn_more() {
+        use crate::cognitive_tick::{TickBudget, TickKind, TickSpend};
+        let tuning = ThoughtTuning::default();
+        let now = now();
+        let mut set = ThoughtSet::new();
+        for (subject, salience) in [("那件小事", 0.05), ("小事一桩", 0.05)] {
+            set.insert(
+                Thought::new(ThoughtSource::Goal, subject, salience, 1.0, now, None)
+                    .expect("thought"),
+                now,
+                tuning,
+            );
+        }
+        let budget = TickBudget::for_kind(TickKind::Reflection);
+        assert!(
+            think_deeper(&set, now, tuning, budget, &mut TickSpend::default()).is_empty(),
+            "太轻的念头不该再长出新的"
+        );
+
+        // 过期之后连父念头自己都不算了。
+        let expired = Thought::new(
+            ThoughtSource::OpenLoop,
+            "早该结束的事",
+            0.95,
+            1.0,
+            now - Duration::hours(4),
+            Some(Duration::minutes(1)),
+        )
+        .expect("thought");
+        let mut stale = ThoughtSet::new();
+        stale.insert(expired, now - Duration::hours(4), tuning);
+        assert!(
+            think_deeper(&stale, now, tuning, budget, &mut TickSpend::default()).is_empty(),
+            "过期念头不再派生"
+        );
     }
 
     /// 规则表本身要过关。

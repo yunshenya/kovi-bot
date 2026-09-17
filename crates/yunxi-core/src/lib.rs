@@ -91,6 +91,7 @@ pub mod attention;
 pub mod calibration;
 pub mod channel;
 pub mod cognitive_state;
+pub mod cognitive_tick;
 pub mod confidence;
 pub mod conversation;
 pub mod delivery;
@@ -142,6 +143,10 @@ pub use cognitive_state::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
     MAX_TRANSITION_DESCRIBE_CHARS, PurgeOutcome, StateCause, StateChange, StateInput,
     StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate, transition,
+};
+pub use cognitive_tick::{
+    ActivityState, TickBudget, TickError, TickKind, TickReport, TickScheduler, TickSpend,
+    TickTuning, may_derive_thought,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
