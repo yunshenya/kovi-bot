@@ -24,6 +24,15 @@ pub const MAX_REASON_TAGS: usize = 32;
 /// 在宿主的 `mind_runtime`；目标/计划的优先级投影没有生产端），要么在决策记录写成
 /// 的那一刻根本还不知道（`ExpectationViolated` 要等结算，而决策记录在规划时就写了）。
 ///
+/// 随后删掉执行层那份目标/计划投影时，`PlanStale` 的判据（"这份计划过期了"）也一起
+/// 没了——**它是被那次删除变成孤儿的**，所以在同一次清理里一并删掉。规矩照旧：先查库
+/// （`plan_stale` 在 `yunxi_decision_records` 与快照里都是 0 行），确认没有历史拼写
+/// 才动手。
+///
+/// **删掉"现在没人写"的取值，不等于"这条线不需要可观测性"。** Core 还在铺，这些取值
+/// 里有一部分是等对应的机制真正接上之后再回来的；届时应届的是"给一条真实信号接上
+/// 记录"，而不是把删掉的拼写重新加回来——拼写可以再定，历史数据不能回溯。
+///
 /// **删它们是数据安全的**：查过生产库，`yunxi_decision_records.record` 与
 /// `yunxi_executive_snapshots.recent_decisions` 里**从来没有出现过任何一个非空
 /// 取值**（1837 行全是 `[]`），所以不存在"旧拼写读不出来"的兼容问题。以后要删
@@ -32,7 +41,6 @@ pub const MAX_REASON_TAGS: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub enum ExecutiveReasonTag {
     ExpectationPending,
-    PlanStale,
     CognitiveTierIntrinsic,
     CognitiveTierDowngraded,
     StrongModelUnavailable,
