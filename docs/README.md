@@ -83,6 +83,7 @@
   `chat-turn-refusal-leak-2026-09-13.md` · `group-addressing-silence-2026-09-14.md` ·
   `memory-driven-silence-2026-09-14.md`
 - `agent-runs.md` · `build-cache.md`
+- **本机跑真库用例**：`local-database-tests.md`（含实测步骤与踩过的坑）
 
 ---
 
