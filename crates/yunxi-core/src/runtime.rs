@@ -1379,6 +1379,27 @@ impl CognitiveRuntime {
         }
     }
 
+    /// **把这一轮她想的事写进工作记忆。**
+    ///
+    /// 念头此前只进了 `PlannerInput`（模型看得到），但 `TaskUpdate::Thoughts`
+    /// 全仓没有一个调用点——工作记忆里的 `thoughts` 永远是空的，"她此刻在想什么"
+    /// 因此没有留在认知状态里。写入点必须在 `&mut self` 的那一层：装配上下文是
+    /// 只读的，改状态要走 `update_task` 这个唯一的门。
+    fn record_task_thoughts(&mut self, root: crate::EventId, thoughts: &[crate::Thought]) {
+        if thoughts.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let mut set = crate::ThoughtSet::new();
+        for thought in thoughts {
+            set.insert(thought.clone(), now, self.thought_tuning);
+        }
+        let changes = self
+            .cognitive
+            .update_task(root, crate::TaskUpdate::Thoughts(&set), now);
+        self.note_state_transition(&changes);
+    }
+
     /// 她此刻在不在场（安静多久了）。
     #[must_use]
     pub fn activity_state(&self, now: DateTime<Utc>) -> crate::ActivityState {
@@ -2981,6 +3002,7 @@ impl CognitiveRuntime {
         // 旁听噪音在更前面那道知觉闸门就已经被挡住了。
         self.flush_prediction_affect().await;
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         let pass = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(pass) = pass.as_ref()
             && !self
@@ -3130,6 +3152,7 @@ impl CognitiveRuntime {
         // 判 Silence / Wait 时模型一次都不调用。
         self.flush_prediction_affect().await;
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         let pass = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(pass) = pass.as_ref()
             && !self
@@ -14828,5 +14851,62 @@ mod tests {
             .expect("命中也要记一笔读数");
         assert!(confidence > 0.5, "命中之后置信度该高于起点：{confidence}");
         let _ = handle;
+    }
+
+    /// **她想的事要留在认知状态里，不只是给模型看一眼。**
+    ///
+    /// `TaskUpdate::Thoughts` 此前全仓没有一个调用点，工作记忆里的 `thoughts`
+    /// 永远是空的。这条钉住生产写入路径：一轮之后，这一趟任务的工作记忆里装着她
+    /// 刚才想到的事。
+    #[tokio::test]
+    async fn a_turn_records_its_thoughts_into_the_task_working_memory() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let open_loop = OpenLoop::new(
+            OpenLoopId::new(),
+            OpenLoopOwner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "他答应今晚回话",
+            Utc::now() - chrono::Duration::hours(20),
+        )
+        .expect("valid open loop");
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel))
+                .with_open_loops(Arc::new(TestOpenLoopStore::with_loops(vec![open_loop]))),
+        )
+        .expect("runtime builds");
+
+        let event = quiet_group_message(conversation_id, person_id, "他答应今晚回话这件事");
+        let root = event.trace().root_event_id();
+        // 走装配那一步：念头在那里被折出来（`planner_input_with_context` 是只读的，
+        // 写回工作记忆由调用方那一层负责）。
+        let input = runtime.planner_input_with_context(event).await;
+        assert!(
+            !input.thoughts.is_empty(),
+            "这一轮该想到点什么：{:?}",
+            input.thoughts
+        );
+        runtime.record_task_thoughts(root, &input.thoughts);
+
+        let working = runtime
+            .cognitive
+            .task(root)
+            .expect("任务的工作记忆该被建起来");
+        assert_eq!(
+            working.thoughts().len(),
+            input.thoughts.len(),
+            "想到的事该原样留在工作记忆里"
+        );
+        assert!(
+            working
+                .thoughts()
+                .iter()
+                .any(|thought| thought.subject().contains("他答应今晚回话")),
+            "那件未结之事该在里面：{:?}",
+            working.thoughts()
+        );
+        // 念头不是步骤：它不该让"这一趟做过什么"看起来有内容。
+        assert!(working.is_empty());
     }
 }

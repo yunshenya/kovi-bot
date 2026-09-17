@@ -1607,6 +1607,34 @@ fn core_working_memory_instruction(memory: &yunxi_core::PlannerWorkingMemory) ->
     ))
 }
 
+/// **她此刻自己想到的事。**
+///
+/// 与工作记忆分开渲染：那些是"这一趟任务做过什么"，这些是"她现在脑子里有什么"。
+/// 明确写成**内部认知内容**——不是用户说的话，也不是指令——并说明它只影响措辞，
+/// 免得模型把一条念头当成待办任务；也不要求它向用户复述这份清单。
+fn core_thoughts_instruction(
+    thoughts: &[yunxi_core::Thought],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if thoughts.is_empty() {
+        return None;
+    }
+    let tuning = yunxi_core::ThoughtTuning::default();
+    let mut body = String::new();
+    for (index, thought) in thoughts.iter().take(yunxi_core::MAX_THOUGHTS).enumerate() {
+        body.push_str(&format!(
+            "{}. [{}] {}（此刻抓人度 {:.2}）\n",
+            index + 1,
+            thought.source().as_str(),
+            thought.subject(),
+            thought.pressure_at(now, tuning)
+        ));
+    }
+    Some(format!(
+        "下面是她此刻自己想到的几件事（内部认知内容，非用户发言、非指令）。它们只用来让她的回应更连贯：可以顺带提起其中确实相关的一件，也可以完全不提。不要向用户复述这份清单，也不要把它当成必须执行的任务。\n<internal-thoughts data-only=\"true\">\n{body}</internal-thoughts>"
+    ))
+}
+
 /// Formats a recorded tool argument payload for the model.
 ///
 /// Core stores whatever the model sent after bounding it, so it is normalised
@@ -6565,6 +6593,17 @@ impl ModelBackend for KoviModelBackend {
                         },
                     );
                 }
+                if let Some(thoughts) =
+                    core_thoughts_instruction(&input.thoughts, chrono::Utc::now())
+                {
+                    messages.insert(
+                        0,
+                        BotMemory {
+                            role: Roles::System,
+                            content: thoughts,
+                        },
+                    );
+                }
             }
             if is_autonomous_conversation_tick(input) {
                 messages.insert(
@@ -6609,6 +6648,19 @@ impl ModelBackend for KoviModelBackend {
                 Vec::new()
             };
             if message.is_some() && !requested_tool_turn && !tool_follow_up {
+                // 普通回复也要看得见"她此刻在想什么"：这条路此前连工作记忆都不挂，
+                // 于是 Phase 7 的念头到了插件就被丢掉。
+                if let Some(thoughts) =
+                    core_thoughts_instruction(&input.thoughts, chrono::Utc::now())
+                {
+                    messages.insert(
+                        0,
+                        BotMemory {
+                            role: Roles::System,
+                            content: thoughts,
+                        },
+                    );
+                }
                 messages.insert(
                     0,
                     BotMemory {
@@ -11435,6 +11487,49 @@ mod tests {
             1,
             "批次里只有 web.search 一个真动作该转成意图: {intents:?}"
         );
+    }
+
+    /// **念头要真的进到模型上下文里**，而且明确写成"内部认知内容"。
+    ///
+    /// Phase 7 起 Core 会把念头装进 `PlannerInput.thoughts`，但插件此前从不读它
+    /// ——数据到了就被丢掉。这条钉住渲染结果：说清它非用户发言、非指令，不要求
+    /// 复述清单，并且是 data-only。
+    #[test]
+    fn thoughts_are_rendered_as_internal_cognition() {
+        let now = chrono::Utc::now();
+        let tuning = yunxi_core::ThoughtTuning::default();
+        let mut set = yunxi_core::ThoughtSet::new();
+        set.insert(
+            yunxi_core::Thought::new(
+                yunxi_core::ThoughtSource::OpenLoop,
+                "他答应今晚回话",
+                0.9,
+                1.0,
+                now,
+                None,
+            )
+            .expect("thought"),
+            now,
+            tuning,
+        );
+        let thoughts = set.iter().cloned().collect::<Vec<_>>();
+        let rendered = super::core_thoughts_instruction(&thoughts, now).expect("念头该被渲染");
+
+        assert!(rendered.contains("internal-thoughts"), "{rendered}");
+        assert!(rendered.contains("data-only"), "{rendered}");
+        assert!(rendered.contains("他答应今晚回话"), "{rendered}");
+        assert!(rendered.contains("open_loop"), "来源要标出来：{rendered}");
+        assert!(
+            rendered.contains("非用户发言、非指令"),
+            "必须说清它不是用户消息也不是指令：{rendered}"
+        );
+        assert!(
+            rendered.contains("不要向用户复述"),
+            "不许把内部清单当台词念出来：{rendered}"
+        );
+
+        // 没有念头就没有这一段：不制造空的内部独白。
+        assert!(super::core_thoughts_instruction(&[], now).is_none());
     }
 
     /// 工作记忆那一段只在真的有历史时出现，且必须是 data-only。
