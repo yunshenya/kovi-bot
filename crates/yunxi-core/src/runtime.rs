@@ -171,7 +171,7 @@ impl SelfEfficacyEvidence {
 /// bad day.
 pub const MIN_UNFINISHED_TASKS_FOR_LIMITATION: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RuntimeConfig {
     pub event_queue_capacity: usize,
     /// Structural bound on how deep a trace's derived events may nest.
@@ -182,6 +182,12 @@ pub struct RuntimeConfig {
     pub max_trace_depth: u8,
     pub working_state: WorkingStateConfig,
     pub task_budget: TaskBudget,
+    /// **认知判据表**（表达门槛、冲动权重、预期压力、记忆编码…）。
+    ///
+    /// 它是 Core 自己的配置：构造时就确定，Runtime 用它建表达系统与预期账本。
+    /// 在此之前这几个表永远取 `default()`——`set_cognitive_parameters` 全仓没有
+    /// 一个调用者，于是"调参"这件事在生产里根本不存在。
+    pub cognitive: CognitiveParameters,
 }
 
 /// How much work one task may do before it has to settle.
@@ -241,6 +247,7 @@ impl Default for RuntimeConfig {
             max_trace_depth: 8,
             working_state: WorkingStateConfig::default(),
             task_budget: TaskBudget::default(),
+            cognitive: CognitiveParameters::default(),
         }
     }
 }
@@ -909,7 +916,8 @@ impl CognitiveRuntime {
                 transition_log: VecDeque::new(),
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
-                expression: ExpressionSystem::with_defaults(),
+                expression: ExpressionSystem::new(config.cognitive)
+                    .expect("RuntimeConfig carries validated cognitive parameters"),
                 calibration: crate::CalibrationLedger::default(),
                 world_confidence: None,
                 thought_tuning: crate::ThoughtTuning::default(),
@@ -1005,17 +1013,6 @@ impl CognitiveRuntime {
     #[must_use]
     pub fn self_assessment(&self) -> crate::SelfAssessment {
         self.calibration.self_assessment(Utc::now())
-    }
-
-    /// 换一套认知参数。**它只影响之后发生的判定**，不改任何已落库的状态。
-    pub fn set_cognitive_parameters(
-        &mut self,
-        parameters: CognitiveParameters,
-    ) -> Result<(), crate::ExpressionConfigError> {
-        let expression = ExpressionSystem::new(parameters)?;
-        self.expression = expression;
-        self.predictions = crate::ExpectationLedger::new(parameters.prediction);
-        Ok(())
     }
 
     /// 尚未消退的预测误差（只读，供诊断与测试断言）。
@@ -14908,5 +14905,105 @@ mod tests {
         );
         // 念头不是步骤：它不该让"这一趟做过什么"看起来有内容。
         assert!(working.is_empty());
+    }
+
+    /// **认知判据表在生产里真的生效。**
+    ///
+    /// 在此之前 `set_cognitive_parameters` 全仓没有一个调用者：表达门槛、冲动权重
+    /// 永远是 `default()`——"调参"这件事在生产里不存在。现在它由 `RuntimeConfig`
+    /// 在构造时确定，测试必须能证明改它真的改变行为，而不是只换了一个字段。
+    #[tokio::test]
+    async fn custom_cognitive_parameters_change_production_behaviour() {
+        let tuning = crate::expression::CognitiveParameters {
+            // 把门槛抬到几乎不可能越过：同一句话，她就不该再开口。
+            expression_threshold: 0.99,
+            ..crate::expression::CognitiveParameters::default()
+        };
+        let eager = crate::expression::CognitiveParameters {
+            // 反过来：门槛压到极低，同一句话她一定开口。两侧一起钉，才排除
+            // "这句话本来就说不说都行"这种巧合。
+            expression_threshold: 0.02,
+            ..crate::expression::CognitiveParameters::default()
+        };
+        assert!(tuning.validate().is_ok(), "这份判据表本身要合法");
+
+        let strict = RuntimeConfig {
+            cognitive: tuning,
+            ..RuntimeConfig::default()
+        };
+        let (_handle, runtime) =
+            CognitiveRuntime::new_with_services(strict, CoreServices::new(Arc::new(FakeModel)))
+                .expect("runtime builds");
+        assert_eq!(
+            runtime.expression.parameters().expression_threshold,
+            0.99,
+            "构造时传进去的判据表必须在 runtime 里生效"
+        );
+
+        let (_handle, relaxed) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        assert_eq!(
+            relaxed.expression.parameters().expression_threshold,
+            crate::expression::CognitiveParameters::default().expression_threshold,
+            "不传时仍然是默认那一份"
+        );
+
+        // 而且它真的改变判定：同一句话、同一份状态，只有门槛不同。
+        let event = crate::WorldEvent::message_received(
+            crate::EventPriority::Normal,
+            crate::event::MessageReceivedEvent {
+                message_id: crate::MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: PersonId::new(),
+                content: crate::event::MessageContent::text("在吗"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: crate::ConversationKind::Direct,
+                addressed_to_agent: true,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let view = |system: &crate::ExpressionSystem| {
+            system.assess(
+                &crate::ExpressionInput {
+                    source: crate::ExpressionSource::Inbound {
+                        event: &event,
+                        attention: crate::AttentionSystem.evaluate(&event),
+                    },
+                    affect: crate::planner::AffectState::default(),
+                    personality: None,
+                    self_assurance: crate::SelfAssessment::steady(),
+                    relation: None,
+                    activations: &[],
+                    goals: &[],
+                    pending_expectations: 0,
+                    pending_expectation_ids: &[],
+                    conversation: None,
+                    prediction_pressure: 0.0,
+                    thought_pressure: 0.0,
+                    now: Utc::now(),
+                },
+                crate::ExpressionVerdict::Approve,
+            )
+        };
+        let strict_expression =
+            crate::ExpressionSystem::new(tuning).expect("同一份判据表能建出表达系统");
+        let eager_expression =
+            crate::ExpressionSystem::new(eager).expect("同一份判据表能建出表达系统");
+        assert!(
+            !view(&strict_expression).is_speak(),
+            "门槛抬到 0.99 之后，同一句话不该再让她开口"
+        );
+        assert!(
+            view(&eager_expression).is_speak(),
+            "门槛压到 0.02 之后，同一句话该让她开口——判据表真的在起作用，而不只是换了个字段"
+        );
     }
 }
