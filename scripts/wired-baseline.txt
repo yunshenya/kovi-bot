@@ -1,11 +1,8 @@
 # 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。
 # 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。
-# 逐条说明（只对需要解释的条目）：
 # - fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 #   2026-09-18 第 7 项新增的"新建或修订"入口。它**是有意先落 core、再接宿主**的：
 #   宿主接线（mind_runtime 的反思节拍）是同一项的后半步，接完这一行就该删掉。
-enum SelfBeliefDimension @ crates/yunxi-core/src/mind/self_model.rs
-enum SelfBeliefSource @ crates/yunxi-core/src/mind/self_model.rs
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
 fn add_causal_proposal @ crates/yunxi-core/src/world_model/mod.rs
@@ -17,7 +14,6 @@ fn batch_quality @ crates/yunxi-core/src/confidence.rs
 fn begin_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
 fn charge_tool @ crates/yunxi-core/src/cognitive_tick.rs
 fn clear_for_data_erasure @ crates/yunxi-core/src/executive/mod.rs
-fn confidence_at @ crates/yunxi-core/src/calibration.rs
 fn deny_all @ crates/yunxi-core/src/arbiter.rs
 fn dispatch_at @ crates/yunxi-core/src/arbiter.rs
 fn end_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
@@ -94,7 +90,6 @@ fn with_reply_to @ crates/yunxi-core/src/event.rs
 fn with_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn with_version @ crates/yunxi-core/src/model/intrinsic/generation.rs
 struct HostSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
-struct SelfBeliefEvidence @ crates/yunxi-core/src/mind/self_model.rs
 struct StatePropertySnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct TickLine @ crates/yunxi-core/src/cognitive_tick.rs
 struct ToolSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
