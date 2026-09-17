@@ -126,8 +126,9 @@ pub use environment::{
 };
 pub use hypothesis::{
     Hypothesis, HypothesisStatus, MAX_ACTIVE_HYPOTHESES_PER_CONVERSATION,
-    MAX_ACTIVE_HYPOTHESES_PER_PERSON, MAX_HYPOTHESIS_TEXT_BYTES, MAX_HYPOTHESIS_TEXT_CHARS,
-    MIN_HYPOTHESIS_CREATE_CONFIDENCE, WorldProposition, normalized_proposition,
+    MAX_ACTIVE_HYPOTHESES_PER_PERSON, MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION,
+    MAX_HYPOTHESIS_TEXT_BYTES, MAX_HYPOTHESIS_TEXT_CHARS, MIN_HYPOTHESIS_CREATE_CONFIDENCE,
+    WorldProposition, normalized_proposition,
 };
 pub use ids::{
     CausalRelationId, EntityId, HypothesisId, ObservationId, PredictionId, SituationId,
@@ -172,6 +173,7 @@ pub use update::{
     WorldUpdateProposal, WorldUpdateState,
 };
 
+use crate::confidence::ConfidenceTuning;
 use crate::{ConversationId, PersonId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -598,6 +600,11 @@ impl WorldModel {
     }
 
     /// Record one observation (dedupe by fingerprint, TTL-aware).
+    ///
+    /// **它同时是假设的证据。** 一条观察落地之后，同作用域里命题与它相同（支持）
+    /// 或正好相反（反对）的活跃假设会被就地修订置信度——见
+    /// [`Hypothesis::apply_observation`]。没有这一步，`evidence_for` /
+    /// `evidence_against` 就只是两个记了 id 却从不影响判断的列表。
     pub fn observe(&mut self, observation: Observation) -> Result<(), WorldValidationError> {
         observation.validate()?;
         let fingerprint = observation.fingerprint();
@@ -606,7 +613,7 @@ impl WorldModel {
             .iter_mut()
             .find(|candidate| candidate.fingerprint() == fingerprint)
         {
-            existing.replace_with(observation)?;
+            existing.replace_with(observation.clone())?;
         } else {
             if self.observations.len() >= observation::MAX_RUNTIME_OBSERVATIONS {
                 return Err(WorldValidationError::TooManyItems {
@@ -615,10 +622,50 @@ impl WorldModel {
                     maximum: observation::MAX_RUNTIME_OBSERVATIONS,
                 });
             }
-            self.observations.push(observation);
+            self.observations.push(observation.clone());
         }
         self.version = self.version.saturating_add(1);
+        self.revise_hypotheses_from(&observation);
         Ok(())
+    }
+
+    /// 把一条观察记到相关假设的账上。
+    ///
+    /// 三道闸门，都是为了"这条观察确实在说那件事"：命题字面相同才算支持，正好
+    /// 相反才算反对，作用域不同的一律不碰（另一个会话里的假设不该被这里的一句话
+    /// 改动）。一条观察最多修订 [`MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION`] 条假设：
+    /// 一句话不该同时撼动一整片看法。
+    fn revise_hypotheses_from(&mut self, observation: &Observation) {
+        let Ok(stated) = WorldProposition::new(observation.payload().content()) else {
+            return;
+        };
+        // 证据的时间是它自己被观察到的时刻；但这个"现在"必须是单调的，否则一条
+        // 迟到的观察会被 `apply_observation` 的时间检查挡掉（那是对的，但会让
+        // 修订静默丢失）。取两者中较晚的那个。
+        let now = Utc::now().max(observation.observed_at());
+        let mut revised = 0;
+        for hypothesis in self.hypotheses.iter_mut() {
+            if revised >= MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION {
+                break;
+            }
+            if hypothesis.status() != HypothesisStatus::Active
+                || hypothesis.scope() != observation.scope()
+            {
+                continue;
+            }
+            let Some(supports) = hypothesis.evidence_direction_for(&stated) else {
+                continue;
+            };
+            if hypothesis
+                .apply_observation(observation, supports, ConfidenceTuning::default(), now)
+                .is_ok()
+            {
+                revised += 1;
+            }
+        }
+        if revised > 0 {
+            self.version = self.version.saturating_add(1);
+        }
     }
 
     pub fn apply_entity_update(
@@ -1177,6 +1224,97 @@ mod tests {
             .expect("upsert");
         assert_eq!(world.hypotheses().len(), 1);
         assert_eq!(world.hypotheses()[0].confidence(), 0.6);
+    }
+
+    /// **观察落到假设上：置信度真的跟着证据走。**
+    ///
+    /// 这是世界模型这一腿的端到端落点：`observe` 之后，同作用域里命题相同的那条
+    /// 假设被抬、正好相反的那条被压，无关的与**别的作用域**的一条都不动。
+    ///
+    /// 假设是直接放进 `hypotheses` 的，没走 `upsert_hypothesis`：那条路按命题 key
+    /// 去重，而 key 不看作用域——同一个命题在两个作用域里会被合并成一条，
+    /// "作用域不同"这道闸门因此永远碰不到。这里要测的正是那道闸门本身。
+    #[test]
+    fn an_observation_revises_the_hypotheses_it_bears_on() {
+        let now = Utc::now();
+        let mut world = WorldModel::new();
+        let other_scope = WorldScope::Person {
+            person_id: PersonId::new(),
+        };
+        let planted = [
+            ("她今天会来", WorldScope::Global),
+            ("not她今天会来", WorldScope::Global),
+            ("今天天气不错", WorldScope::Global),
+            ("她今天会来", other_scope),
+        ];
+        for (text, scope) in planted {
+            world.hypotheses.push(
+                Hypothesis::new(
+                    super::HypothesisId::new(),
+                    WorldProposition::new(text).expect("proposition"),
+                    scope,
+                    0.5,
+                    now,
+                    None,
+                )
+                .expect("hypothesis"),
+            );
+        }
+
+        let payload =
+            ObservationPayload::new("她今天会来", None::<&str>).expect("observation payload");
+        let observation = ObservationDraft::new(
+            WorldScope::Global,
+            ObservationKind::MessageReceived,
+            ObservationSource::DirectUserStatement,
+            payload,
+            0.9,
+            None,
+        )
+        .expect("draft")
+        .build(super::ObservationId::new(), EventId::new(), now)
+        .expect("observation");
+        world.observe(observation).expect("observe");
+
+        let confidence_of = |text: &str, scope: WorldScope| {
+            world
+                .hypotheses()
+                .iter()
+                .find(|hypothesis| {
+                    hypothesis.proposition().text() == text && hypothesis.scope() == scope
+                })
+                .expect("hypothesis")
+                .confidence()
+        };
+        assert!(
+            confidence_of("她今天会来", WorldScope::Global) > 0.5,
+            "支持它的观察该把这条抬上去"
+        );
+        assert!(
+            confidence_of("not她今天会来", WorldScope::Global) < 0.5,
+            "正好相反的观察该把那条压下去"
+        );
+        assert_eq!(
+            confidence_of("她今天会来", other_scope),
+            0.5,
+            "另一个作用域的假设不该被这里的一句话改动"
+        );
+        assert_eq!(
+            confidence_of("今天天气不错", WorldScope::Global),
+            0.5,
+            "无关的假设一条都不该动"
+        );
+        // 被修订的那条留下了痕迹。
+        let lifted = world
+            .hypotheses()
+            .iter()
+            .find(|hypothesis| hypothesis.proposition().text() == "她今天会来")
+            .expect("hypothesis");
+        assert_eq!(lifted.confidence_trail().len(), 1);
+        assert!(
+            lifted.evidence_for().len() == 1 && lifted.evidence_against().is_empty(),
+            "支持的那条记的是「支持」"
+        );
     }
 
     #[test]

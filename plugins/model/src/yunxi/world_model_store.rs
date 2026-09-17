@@ -1366,8 +1366,37 @@ mod tests {
                 )
                 .expect("假设");
                 // 判定成 Supported 需要至少一条支持证据（validate 会拦）。
+                // Phase 6 起证据是一条**观察**，不是光秃秃一个 id：置信度要按证据
+                // 自己的来源与把握修订，所以这里真的造一条观察出来。
+                let payload = yunxi_core::world_model::ObservationPayload::new(
+                    "重启后仍应记得已经判定过",
+                    None::<&str>,
+                )
+                .expect("观察载荷");
+                let observation = yunxi_core::world_model::ObservationDraft::new(
+                    WorldScope::Person {
+                        person_id: PersonId::new(),
+                    },
+                    yunxi_core::world_model::ObservationKind::MessageReceived,
+                    yunxi_core::world_model::ObservationSource::DirectUserStatement,
+                    payload,
+                    0.9,
+                    None,
+                )
+                .expect("观察草稿")
+                .build(
+                    yunxi_core::ObservationId::new(),
+                    yunxi_core::EventId::new(),
+                    now,
+                )
+                .expect("观察");
                 hypothesis
-                    .add_evidence(yunxi_core::ObservationId::new(), true, now)
+                    .apply_observation(
+                        &observation,
+                        true,
+                        yunxi_core::ConfidenceTuning::default(),
+                        now,
+                    )
                     .expect("证据");
                 hypothesis
                     .resolve(HypothesisStatus::Supported, now)
