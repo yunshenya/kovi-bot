@@ -591,7 +591,9 @@ async fn seed_world_interest(topic: &str) -> anyhow::Result<()> {
     )?;
     let topic_key = draft.topic_key().to_owned();
     if let Some(existing) = store.find_by_key(&topic_key).await? {
-        let activated = existing.activate(0.15, 0.05, 0.6, now)?;
+        // 世界事实这条路的证据是工具结果本身：一次正面观察走 0.15 激活 / 0.05 好感，
+        // novelty 朝 0.6 走四成——它是"这件事又出现了"的读数，不是新发现。
+        let activated = existing.activate(0.15, 0.05, 0.6, 0.4, now)?;
         store.put(&activated, Some(existing.version())).await?;
     } else if store.relevant("", MAX_WORLD_INTERESTS).await?.len() < MAX_WORLD_INTERESTS {
         store.put(&draft, None).await?;

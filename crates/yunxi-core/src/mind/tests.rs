@@ -534,9 +534,8 @@ async fn scenario_i_single_preference_proposal_is_clamped_by_consolidation() {
         expected_version: None,
         subject: "严格类型系统".to_owned(),
         valence_delta: 1.0,
-        intensity_delta: 1.0,
-        confidence_delta: 1.0,
         source: PreferenceSource::Experience,
+        evidence_refs: Vec::new(),
     });
 
     let plan = Consolidation::new(ConsolidationConfig::default())
@@ -548,6 +547,243 @@ async fn scenario_i_single_preference_proposal_is_clamped_by_consolidation() {
     assert!(preference.valence() <= 0.1);
     assert!(preference.intensity() <= 0.1);
     assert!(preference.confidence() < 1.0);
+}
+
+/// 造一条带证据的提议：`polarity` 指方向，`reliability` 是它有多硬。
+fn evidence(polarity: EvidencePolarity, reliability: f32) -> EvidenceRef {
+    EvidenceRef::new(
+        EvidenceKind::Event(crate::EventId::new()),
+        polarity,
+        reliability,
+        now(),
+    )
+    .expect("valid evidence")
+}
+
+/// 一个只有这一条更新、作用域为全局的反思提案。
+async fn global_proposal(services: &MindServices) -> ReflectionProposal {
+    let base = services
+        .consolidation
+        .current_version()
+        .await
+        .expect("mind version");
+    let event = direct_event(PersonId::new(), ConversationId::new(), "经验");
+    let input = ReflectionInput {
+        trigger: ReflectionTrigger::HighSalienceEvent,
+        depth: ReflectionDepth::Deep,
+        scope: MindScope::Global,
+        recent_events: Vec::new(),
+        salient_memories: Vec::new(),
+        open_loop_summaries: Vec::new(),
+        goal_summaries: Vec::new(),
+        mind: MindSnapshot::new(
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            MindInfluenceMode::Shadow,
+            base,
+            now(),
+        )
+        .expect("versioned snapshot"),
+        requested_at: now(),
+        trace: event.trace(),
+    };
+    ReflectionProposal::empty(&input)
+}
+
+/// **没有出处的偏好提议推不动任何东西。**
+///
+/// 这是"偏好改成 evidence-driven"的判据：模型可以说"他喜欢这个"，但"她喜不喜欢"
+/// 不会因为一次没有来源的提议而改变——与 belief 那边同一条规矩。
+#[tokio::test]
+async fn a_preference_without_evidence_moves_nothing() {
+    let store = Arc::new(InMemoryMindStore::new());
+    let services = MindServices::from_store(Arc::clone(&store));
+    let mut proposal = global_proposal(&services).await;
+    proposal.preference_updates.push(PreferenceUpdateProposal {
+        operation: PreferenceOperation::Upsert,
+        preference_id: None,
+        expected_version: None,
+        subject: "严格类型系统".to_owned(),
+        valence_delta: 1.0,
+        source: PreferenceSource::Experience,
+        evidence_refs: Vec::new(),
+    });
+    let plan = Consolidation::new(ConsolidationConfig::default())
+        .expect("consolidation")
+        .prepare(&services, &proposal)
+        .await
+        .expect("bounded plan");
+    let preference = &plan.preferences[0].value;
+    assert_eq!(preference.valence(), 0.0, "没有证据就没有方向");
+    assert_eq!(preference.intensity(), 0.0, "没有证据就没有强度");
+}
+
+/// **有证据的偏好按证据质量走**：同样一条提议，证据硬的那次走得远。
+#[tokio::test]
+async fn preference_movement_follows_evidence_quality() {
+    let movement = |reliability: f32| async move {
+        let store = Arc::new(InMemoryMindStore::new());
+        let services = MindServices::from_store(Arc::clone(&store));
+        let mut proposal = global_proposal(&services).await;
+        proposal.preference_updates.push(PreferenceUpdateProposal {
+            operation: PreferenceOperation::Upsert,
+            preference_id: None,
+            expected_version: None,
+            subject: "严格类型系统".to_owned(),
+            valence_delta: 1.0,
+            source: PreferenceSource::Experience,
+            evidence_refs: vec![evidence(EvidencePolarity::Supports, reliability)],
+        });
+        let plan = Consolidation::new(ConsolidationConfig::default())
+            .expect("consolidation")
+            .prepare(&services, &proposal)
+            .await
+            .expect("bounded plan");
+        plan.preferences[0].value.valence()
+    };
+    let weak = movement(0.2).await;
+    let strong = movement(0.95).await;
+    assert!(weak > 0.0, "弱证据也要能动一点：{weak}");
+    assert!(strong > weak, "证据硬的那次该走得更远：{weak} -> {strong}");
+}
+
+/// **她自己改主意不需要谁批准**（与 `BeliefOperation::Retract` 同一条规矩）。
+#[tokio::test]
+async fn a_deliberate_preference_change_is_not_discounted() {
+    let store = Arc::new(InMemoryMindStore::new());
+    let services = MindServices::from_store(Arc::clone(&store));
+    let mut proposal = global_proposal(&services).await;
+    proposal.preference_updates.push(PreferenceUpdateProposal {
+        operation: PreferenceOperation::Upsert,
+        preference_id: None,
+        expected_version: None,
+        subject: "早起".to_owned(),
+        valence_delta: 0.1,
+        source: PreferenceSource::DeliberateChange,
+        evidence_refs: Vec::new(),
+    });
+    let plan = Consolidation::new(ConsolidationConfig::default())
+        .expect("consolidation")
+        .prepare(&services, &proposal)
+        .await
+        .expect("bounded plan");
+    // 满量程走完：0.1 的方向读数是配置里 `max_preference_delta` 之内最大的一步。
+    assert!(
+        (plan.preferences[0].value.valence() - 0.1).abs() < 1e-6,
+        "她自己的决定该按满量程落地：{}",
+        plan.preferences[0].value.valence()
+    );
+}
+
+/// **兴趣跟着证据的方向走：支持抬、反对压。**
+///
+/// 在此之前两个增量都是正的常数——同一件事反复在她面前以负面出现，兴趣照样
+/// 只升不降。
+#[tokio::test]
+async fn interest_follows_evidence_direction() {
+    let activation_after = |polarity: EvidencePolarity| async move {
+        let store = Arc::new(InMemoryMindStore::new());
+        let services = MindServices::from_store(Arc::clone(&store));
+        let existing = Interest::new(
+            InterestId::new(),
+            "AI Agent",
+            0.5,
+            0.5,
+            0.5,
+            MindSource::Seed,
+            now(),
+        )
+        .expect("valid interest");
+        services
+            .interests
+            .put(&existing, None)
+            .await
+            .expect("stored interest");
+        let mut proposal = global_proposal(&services).await;
+        proposal.interest_updates.push(InterestUpdateProposal {
+            operation: InterestOperation::Activate,
+            interest_id: Some(existing.id()),
+            expected_version: Some(existing.version()),
+            topic: existing.topic().to_owned(),
+            novelty: 0.5,
+            source: MindSource::Conversation,
+            evidence_refs: vec![evidence(polarity, 0.9)],
+        });
+        let plan = Consolidation::new(ConsolidationConfig::default())
+            .expect("consolidation")
+            .prepare(&services, &proposal)
+            .await
+            .expect("bounded plan");
+        plan.interests[0].value.activation()
+    };
+    let supported = activation_after(EvidencePolarity::Supports).await;
+    let opposed = activation_after(EvidencePolarity::Contradicts).await;
+    assert!(supported > 0.5, "支持证据该抬激活度：{supported}");
+    assert!(opposed < 0.5, "反对证据该压低激活度：{opposed}");
+}
+
+/// **novelty 朝这一次的读数移动，而不是被直接赋值。**
+///
+/// 它以前是绝对赋值：一条没出处的提议能把"她早就熟得不能再熟的事"重置成刚听说。
+#[test]
+fn novelty_moves_toward_the_reading_instead_of_being_assigned() {
+    let interest = Interest::new(
+        InterestId::new(),
+        "AI Agent",
+        0.5,
+        0.5,
+        0.1,
+        MindSource::Seed,
+        now(),
+    )
+    .expect("valid interest");
+    let moved = interest
+        .activate(0.0, 0.0, 0.9, 0.5, now() + Duration::minutes(1))
+        .expect("valid activation");
+    assert!(
+        moved.novelty() > 0.1 && moved.novelty() < 0.9,
+        "走了一半，而不是直接变成 0.9：{}",
+        moved.novelty()
+    );
+    // 一步都不许走的（gain=0）连 novelty 也不动。
+    let held = interest
+        .activate(0.0, 0.0, 0.9, 0.0, now() + Duration::minutes(1))
+        .expect("valid activation");
+    assert_eq!(held.novelty(), interest.novelty());
+}
+
+/// **长期好感比激活度淡得慢。**
+#[test]
+fn affinity_decays_much_slower_than_activation() {
+    let interest = Interest::new(
+        InterestId::new(),
+        "AI Agent",
+        1.0,
+        1.0,
+        1.0,
+        MindSource::Seed,
+        now(),
+    )
+    .expect("valid interest");
+    let decayed = interest
+        .decay(now() + Duration::days(1), InterestTuning::default())
+        .expect("valid decay");
+    assert!(
+        decayed.activation() < 0.1,
+        "一天之后热情该退下去（4 个 6 小时半衰期）：{}",
+        decayed.activation()
+    );
+    assert!(
+        decayed.long_term_affinity() > 0.9,
+        "但「她一直喜欢这个」不该跟着掉：{}",
+        decayed.long_term_affinity()
+    );
+    assert!(decayed.novelty() < 0.1, "新意同样按快尺度退");
 }
 
 #[test]
@@ -1036,10 +1272,15 @@ fn preference_and_interest_evolve_at_bounded_rates() {
     )
     .expect("valid interest");
     let decayed = interest
-        .decay(now() + Duration::hours(6), 6.0 * 60.0 * 60.0)
+        .decay(now() + Duration::hours(6), InterestTuning::default())
         .expect("valid decay");
     assert!((decayed.activation() - 0.5).abs() < 0.001);
-    assert_eq!(decayed.long_term_affinity(), 0.85);
+    // 长期好感走的是慢尺度：六个小时几乎不动（30 天的半衰期）。
+    assert!(
+        decayed.long_term_affinity() > 0.84,
+        "好感不该按激活度的速度掉：{}",
+        decayed.long_term_affinity()
+    );
 }
 
 #[test]
@@ -1687,10 +1928,10 @@ fn batch_timestamps_never_rewind_interest_or_agenda_state() {
     assert_eq!(interest.operation_time(updated_at), updated_at);
     assert_eq!(interest.operation_time(later), later);
     // 直接用批次时间会失败，套上 operation_time 就没事——这正是修复前后的差别。
-    assert!(interest.decay(earlier, 6.0 * 60.0 * 60.0).is_err());
+    assert!(interest.decay(earlier, InterestTuning::default()).is_err());
     assert!(
         interest
-            .decay(interest.operation_time(earlier), 6.0 * 60.0 * 60.0)
+            .decay(interest.operation_time(earlier), InterestTuning::default())
             .is_ok()
     );
 

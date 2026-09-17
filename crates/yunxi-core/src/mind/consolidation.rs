@@ -1,8 +1,8 @@
 use super::{
     AgendaItem, AgendaItemId, AgendaSource, AgendaStatus, AgendaSubject, Belief, BeliefId,
-    BeliefOperation, BeliefSource, BeliefUpdateProposal, Episode, Interest, InterestId,
-    MindReasonTag, MindScope, MindServices, MindStoreError, MindValidationError, OpenQuestion,
-    OpenQuestionId, OpenQuestionStatus, Preference, PreferenceId, PreferenceSource,
+    BeliefOperation, BeliefSource, BeliefUpdateProposal, Episode, EvidenceRef, Interest,
+    InterestId, MindReasonTag, MindScope, MindServices, MindStoreError, MindValidationError,
+    OpenQuestion, OpenQuestionId, OpenQuestionStatus, Preference, PreferenceId, PreferenceSource,
     ReflectionProposal,
 };
 use crate::TraceContext;
@@ -18,16 +18,27 @@ pub enum PreferenceOperation {
     Weaken,
 }
 
+/// **一条偏好的提案：方向由模型读，走多远由证据定。**
+///
+/// 在此之前，幅度是宿主里的三个常数（`valence ±0.1` / `intensity 0.05` /
+/// `confidence 0.05`）加上一个上限——"她有多喜欢"这件事与"凭什么这么觉得"完全
+/// 无关：一条她自己反复体验过的事，和模型顺口猜的一句，推动力一模一样。
+///
+/// 现在提案带的是**证据**（来源 + 可靠度 + 条数 + 方向）与**方向**，真的走多远由
+/// [`Consolidation::prepare`] 按证据质量算（见 `preference_push_of`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreferenceUpdateProposal {
     pub operation: PreferenceOperation,
     pub preference_id: Option<PreferenceId>,
     pub expected_version: Option<u64>,
     pub subject: String,
+    /// 模型读到的方向与相对幅度（"他喜欢这个"为正）。真正落多少由证据质量缩放。
     pub valence_delta: f32,
-    pub intensity_delta: f32,
-    pub confidence_delta: f32,
     pub source: PreferenceSource,
+    /// 凭什么这么觉得。**空的一律推不动任何东西**——与 belief 同一条规矩：
+    /// 没有出处的提议不该改变她的偏好。
+    #[serde(default)]
+    pub evidence_refs: Vec<EvidenceRef>,
 }
 
 impl PreferenceUpdateProposal {
@@ -37,14 +48,16 @@ impl PreferenceUpdateProposal {
             self.valence_delta,
             "preference proposal valence delta",
         )?;
-        super::common::validate_signed_unit(
-            self.intensity_delta,
-            "preference proposal intensity delta",
-        )?;
-        super::common::validate_signed_unit(
-            self.confidence_delta,
-            "preference proposal confidence delta",
-        )?;
+        for reference in &self.evidence_refs {
+            reference.validate()?;
+        }
+        if self.evidence_refs.len() > super::common::MAX_RELATED_IDS {
+            return Err(MindValidationError::TooManyItems {
+                field: "preference proposal evidence",
+                length: self.evidence_refs.len(),
+                maximum: super::common::MAX_RELATED_IDS,
+            });
+        }
         if self.expected_version == Some(0) {
             return Err(MindValidationError::ZeroVersion);
         }
@@ -54,6 +67,13 @@ impl PreferenceUpdateProposal {
             });
         }
         Ok(())
+    }
+
+    /// 带上它凭什么成立。
+    #[must_use]
+    pub fn with_evidence(mut self, evidence_refs: Vec<EvidenceRef>) -> Self {
+        self.evidence_refs = evidence_refs;
+        self
     }
 }
 
@@ -65,30 +85,42 @@ pub enum InterestOperation {
     Decay,
 }
 
+/// **一条兴趣的提案：方向由证据定，走多远也由证据定。**
+///
+/// 与偏好同一条改动：`activation_delta: 0.2` / `affinity_delta: 0.03` 两个宿主常数
+/// 没了——激活与长期好感各自能走多远，由证据质量乘上
+/// [`ConsolidationConfig`] 里的满量程决定。支持与反对的证据各按各的方向推：
+/// 同一件事反复在她面前**以负面**出现，兴趣会真的降下去。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterestUpdateProposal {
     pub operation: InterestOperation,
     pub interest_id: Option<InterestId>,
     pub expected_version: Option<u64>,
     pub topic: String,
-    pub activation_delta: f32,
-    pub affinity_delta: f32,
+    /// 这一次看到的内容对她有多新（`0..=1`）。它是"这次的内容新不新"的读数，
+    /// 不是"这个兴趣整体有多新"——后者由 [`Interest::activate`] 朝它移动。
     pub novelty: f32,
     pub source: super::MindSource,
+    /// 凭什么这么觉得。**空的一律推不动任何东西**（`Decay` 除外——那是时间做的，
+    /// 不需要谁批准）。
+    #[serde(default)]
+    pub evidence_refs: Vec<EvidenceRef>,
 }
 
 impl InterestUpdateProposal {
     pub fn validate(&self) -> Result<(), MindValidationError> {
         super::common::validate_mind_text(self.topic.clone(), "interest proposal topic")?;
-        super::common::validate_signed_unit(
-            self.activation_delta,
-            "interest proposal activation delta",
-        )?;
-        super::common::validate_signed_unit(
-            self.affinity_delta,
-            "interest proposal affinity delta",
-        )?;
         super::common::validate_unit(self.novelty, "interest proposal novelty")?;
+        for reference in &self.evidence_refs {
+            reference.validate()?;
+        }
+        if self.evidence_refs.len() > super::common::MAX_RELATED_IDS {
+            return Err(MindValidationError::TooManyItems {
+                field: "interest proposal evidence",
+                length: self.evidence_refs.len(),
+                maximum: super::common::MAX_RELATED_IDS,
+            });
+        }
         if self.expected_version == Some(0) {
             return Err(MindValidationError::ZeroVersion);
         }
@@ -98,6 +130,13 @@ impl InterestUpdateProposal {
             });
         }
         Ok(())
+    }
+
+    /// 带上它凭什么成立。
+    #[must_use]
+    pub fn with_evidence(mut self, evidence_refs: Vec<EvidenceRef>) -> Self {
+        self.evidence_refs = evidence_refs;
+        self
     }
 }
 
@@ -201,7 +240,14 @@ impl AgendaUpdateProposal {
 pub struct ConsolidationConfig {
     pub max_belief_delta: f32,
     pub max_preference_delta: f32,
+    /// 一次兴趣激活最多抬多少**激活度**。
+    pub max_interest_activation_delta: f32,
+    /// 一次兴趣激活最多抬多少**长期好感**（比激活度小一个量级：好感是慢变量）。
     pub max_interest_affinity_delta: f32,
+    /// 兴趣的两档衰减半衰期。时间做的事，不需要谁的批准，但需要有个名字。
+    pub interest: super::interest::InterestTuning,
+    /// 证据质量的判据表（与 belief 共用同一张 [`crate::ConfidenceTuning`]）。
+    pub confidence: crate::ConfidenceTuning,
     pub max_updates_per_reflection: usize,
 }
 
@@ -216,7 +262,10 @@ pub fn storage_validation_config() -> ConsolidationConfig {
     ConsolidationConfig {
         max_belief_delta: 1.0,
         max_preference_delta: 1.0,
+        max_interest_activation_delta: 1.0,
         max_interest_affinity_delta: 1.0,
+        interest: super::interest::InterestTuning::default(),
+        confidence: crate::ConfidenceTuning::default(),
         max_updates_per_reflection: 128,
     }
 }
@@ -226,7 +275,12 @@ impl Default for ConsolidationConfig {
         Self {
             max_belief_delta: 0.2,
             max_preference_delta: 0.1,
-            max_interest_affinity_delta: 0.1,
+            // 满量程：证据足够硬时激活度一次可以走 0.5、好感 0.05。真的走多远由
+            // 证据质量缩放（见 `interest_push`），这两个数只是各自的**天花板**。
+            max_interest_activation_delta: 0.5,
+            max_interest_affinity_delta: 0.05,
+            interest: super::interest::InterestTuning::default(),
+            confidence: crate::ConfidenceTuning::default(),
             max_updates_per_reflection: 32,
         }
     }
@@ -237,14 +291,31 @@ impl ConsolidationConfig {
         super::common::validate_unit(self.max_belief_delta, "maximum belief delta")?;
         super::common::validate_unit(self.max_preference_delta, "maximum preference delta")?;
         super::common::validate_unit(
+            self.max_interest_activation_delta,
+            "maximum interest activation delta",
+        )?;
+        super::common::validate_unit(
             self.max_interest_affinity_delta,
             "maximum interest affinity delta",
         )?;
-        if self.max_updates_per_reflection == 0 || self.max_updates_per_reflection > 128 {
-            return Err(MindValidationError::InvalidProposal {
-                reason: "consolidation update limit must be within 1..=128",
-            });
-        }
+        self.interest.validate()?;
+        // 判据表本身的问题如实报出来：它决定"证据能推动多远"，悄悄退回默认值
+        // 等于让调用方以为自己的配置生效了。
+        self.confidence
+            .validate()
+            .map_err(|error| MindValidationError::InvalidProposal {
+                reason: match error {
+                    crate::ConfidenceError::OutOfRange { .. } => {
+                        "confidence tuning value is out of range"
+                    }
+                    crate::ConfidenceError::EvidenceOutOfRange { .. } => {
+                        "confidence evidence value is out of range"
+                    }
+                    crate::ConfidenceError::NoObservations => {
+                        "confidence evidence needs at least one observation"
+                    }
+                },
+            })?;
         Ok(())
     }
 }
@@ -546,17 +617,18 @@ impl Consolidation {
         now: DateTime<Utc>,
     ) -> Result<MindUpsert<Preference>, ConsolidationError> {
         proposal.validate()?;
+        let push = preference_push_of(proposal, existing.as_ref(), now);
+        let scale = self.config.max_preference_delta;
+        // **方向由提案给，幅度由证据给。** 三个增量乘同一个 `push`：
+        // 一条只值 0.03 的证据不会因为她"读到了"就把偏好推动满量程。
         let direction = if proposal.operation == PreferenceOperation::Weaken {
             -1.0
         } else {
             1.0
         };
-        let clamp = |value: f32| {
-            (value.abs() * direction).clamp(
-                -self.config.max_preference_delta,
-                self.config.max_preference_delta,
-            )
-        };
+        let valence_delta = direction * proposal.valence_delta.abs().min(scale) * push;
+        let intensity_delta = direction * scale * push;
+        let confidence_delta = scale * push;
         match existing {
             Some(existing) => {
                 check_expected(
@@ -573,20 +645,9 @@ impl Consolidation {
                 // 否则整批反思会因为这一条而失败（Interest 那边早就这么做了）。
                 let effective_at = now.max(existing.updated_at());
                 let value = existing.apply_delta(
-                    if proposal.operation == PreferenceOperation::Weaken {
-                        -proposal.valence_delta.signum()
-                            * proposal
-                                .valence_delta
-                                .abs()
-                                .min(self.config.max_preference_delta)
-                    } else {
-                        proposal.valence_delta.clamp(
-                            -self.config.max_preference_delta,
-                            self.config.max_preference_delta,
-                        )
-                    },
-                    clamp(proposal.intensity_delta),
-                    clamp(proposal.confidence_delta),
+                    valence_delta.clamp(-scale, scale),
+                    intensity_delta.clamp(-scale, scale),
+                    confidence_delta.clamp(-scale, scale),
                     effective_at,
                 )?;
                 Ok(MindUpsert {
@@ -607,20 +668,10 @@ impl Consolidation {
                 let value = Preference::new(
                     proposal.preference_id.unwrap_or_default(),
                     proposal.subject.clone(),
-                    proposal.valence_delta.clamp(
-                        -self.config.max_preference_delta,
-                        self.config.max_preference_delta,
-                    ),
-                    proposal
-                        .intensity_delta
-                        .abs()
-                        .min(self.config.max_preference_delta),
-                    (0.4 + proposal.confidence_delta.clamp(
-                        -self.config.max_preference_delta,
-                        self.config.max_preference_delta,
-                    ))
-                    .clamp(0.0, 1.0),
-                    0.25,
+                    valence_delta.clamp(-scale, scale),
+                    intensity_delta.abs().min(scale),
+                    (PREFERENCE_PRIOR_CONFIDENCE + confidence_delta).clamp(0.0, 1.0),
+                    PREFERENCE_PRIOR_STABILITY,
                     proposal.source,
                     now,
                 )?;
@@ -655,16 +706,24 @@ impl Consolidation {
                 // 否则整批反思会因为这一条而失败。
                 let effective_at = existing.operation_time(now);
                 let value = match proposal.operation {
-                    InterestOperation::Decay => existing.decay(effective_at, 6.0 * 60.0 * 60.0)?,
-                    InterestOperation::Upsert | InterestOperation::Activate => existing.activate(
-                        proposal.activation_delta.clamp(-0.5, 0.5),
-                        proposal.affinity_delta.clamp(
-                            -self.config.max_interest_affinity_delta,
-                            self.config.max_interest_affinity_delta,
-                        ),
-                        proposal.novelty,
-                        effective_at,
-                    )?,
+                    // **衰减是时间做的，不需要谁批准**：证据质量在这一支上不参与。
+                    InterestOperation::Decay => {
+                        existing.decay(effective_at, self.config.interest)?
+                    }
+                    InterestOperation::Upsert | InterestOperation::Activate => {
+                        let (activation, affinity) =
+                            self.interest_movement(proposal, Some(&existing), now);
+                        existing.activate(
+                            activation,
+                            affinity,
+                            proposal.novelty,
+                            // novelty 朝这一次的读数走多远＝证据质量（取绝对值：
+                            // 朝哪边走是激活度的事，novelty 只问"走多远"）。
+                            // 一条没出处的提议不该把"这个兴趣有多新"重置成它说的数。
+                            self.interest_push(proposal, Some(&existing), now).abs(),
+                            effective_at,
+                        )?
+                    }
                 };
                 Ok(MindUpsert {
                     value,
@@ -681,13 +740,12 @@ impl Consolidation {
                     }
                     .into());
                 }
+                let (activation, affinity) = self.interest_movement(proposal, None, now);
                 let value = Interest::new(
                     proposal.interest_id.unwrap_or_default(),
                     proposal.topic.clone(),
-                    proposal.activation_delta.clamp(0.0, 1.0),
-                    proposal
-                        .affinity_delta
-                        .clamp(0.0, self.config.max_interest_affinity_delta),
+                    activation.max(0.0),
+                    affinity.max(0.0),
                     proposal.novelty,
                     proposal.source,
                     now,
@@ -700,10 +758,39 @@ impl Consolidation {
         }
     }
 
-    /// 返回 `None` 表示这条提案什么都没改（例如对已经 Resolved 的问题再发一次
-    /// `Resolve`）：存储层要求每次 upsert 的版本**恰好** `expected + 1`，而
-    /// `transition` 在状态本就相同时原样返回、版本不涨，硬塞进去只会让整批反思
-    /// 以 `VersionConflict` 回滚。跳过它才是"这条已经满足了"的正确表达。
+    /// 这一次激活往两边各推多少：**支持与反对各按各的方向算，取净值。**
+    ///
+    /// 同一件事反复在她面前以负面出现时，反对证据的净推力会让兴趣真的降下去
+    /// ——在此之前它只会升（`activate` 的两个增量都是正的常数）。
+    fn interest_movement(
+        &self,
+        proposal: &InterestUpdateProposal,
+        existing: Option<&Interest>,
+        now: DateTime<Utc>,
+    ) -> (f32, f32) {
+        let activation =
+            self.interest_push(proposal, existing, now) * self.config.max_interest_activation_delta;
+        let affinity =
+            self.interest_push(proposal, existing, now) * self.config.max_interest_affinity_delta;
+        (activation, affinity)
+    }
+
+    /// 这一次提案里的证据能推动多远（`-1..=1`，负数表示反对占优）。
+    fn interest_push(
+        &self,
+        proposal: &InterestUpdateProposal,
+        existing: Option<&Interest>,
+        now: DateTime<Utc>,
+    ) -> f32 {
+        net_evidence_push(
+            &proposal.evidence_refs,
+            interest_evidence_source(proposal.source),
+            interest_prior_inertia(existing),
+            self.config.confidence,
+            now,
+        )
+    }
+
     fn prepare_open_question(
         &self,
         proposal: &OpenQuestionUpdateProposal,
@@ -851,6 +938,119 @@ impl Consolidation {
             }
         }
     }
+}
+
+/// 新偏好落库时的起点置信度。
+///
+/// 与 belief 的 `0.5` 不同，这里给 **0.4**：偏好是"她喜欢什么"，比"事情是什么样"
+/// 更需要她自己的经历来支撑——一条刚记下的偏好不该顶着中位数到处影响判断。
+const PREFERENCE_PRIOR_CONFIDENCE: f32 = 0.4;
+/// 新偏好的起点稳定性（0.25，与 belief 同档：都是"刚形成、还没被时间验过"）。
+const PREFERENCE_PRIOR_STABILITY: f32 = 0.25;
+/// 她已经有多确定，就在多大程度上抵抗新证据。
+///
+/// `1.0` 意味着一条完全确定的偏好推不动，`0.5` 是"确定时只走一半"。取 0.5：
+/// 已经形成的偏好抗单条证据，但**永远不是搬不动**——她不是水泥。
+const PREFERENCE_CONFIDENCE_INERTIA: f32 = 0.5;
+
+/// 这一次偏好提案能推动多远（`0..=1`）。
+///
+/// 三条规矩，与 belief 那边同源但不同形：
+///
+/// 1. **没有证据就是 0**：模型可以提议，但"她喜不喜欢"不因为一次没有出处的提议
+///    而改变。
+/// 2. **她自己改主意不需要批准**（[`PreferenceSource::DeliberateChange`]，与
+///    `BeliefOperation::Retract` 同一条规矩）——那是她的决定，不是关于世界的证据。
+/// 3. **已经形成的偏好抗单条证据**：起点置信度越高，这一步走得越短
+///    （[`PREFERENCE_CONFIDENCE_INERTIA`]）。
+fn preference_push_of(
+    proposal: &PreferenceUpdateProposal,
+    existing: Option<&Preference>,
+    now: DateTime<Utc>,
+) -> f32 {
+    if proposal.source == PreferenceSource::DeliberateChange {
+        return 1.0;
+    }
+    let supports = proposal.operation != PreferenceOperation::Weaken;
+    let prior = existing.map_or(0.0, |preference| {
+        preference.confidence() * PREFERENCE_CONFIDENCE_INERTIA
+    });
+    net_evidence_push(
+        &proposal.evidence_refs,
+        preference_evidence_source(proposal.source, supports),
+        prior,
+        crate::ConfidenceTuning::default(),
+        now,
+    )
+    .abs()
+}
+
+/// 偏好这一行的来源 → 这次修订算哪一类证据。
+///
+/// 与 belief 那张表同一条口径：被人告诉的按"用户明说"算，她自己经历过的按
+/// "观察"算，反思是二次加工、要攒到两条以上才算"反复看见"。`Seed` 是身份地基，
+/// 与"她本来就是这样"同级。
+#[must_use]
+pub(crate) fn preference_evidence_source(
+    source: PreferenceSource,
+    supports: bool,
+) -> crate::EvidenceSource {
+    match source {
+        PreferenceSource::Seed | PreferenceSource::DeliberateChange => {
+            crate::EvidenceSource::ExplicitUserInfo
+        }
+        PreferenceSource::Experience => crate::EvidenceSource::Observation,
+        PreferenceSource::Reflection => {
+            if supports {
+                crate::EvidenceSource::RepeatedEvidence
+            } else {
+                crate::EvidenceSource::PredictionError
+            }
+        }
+    }
+}
+
+/// 兴趣这一行的来源 → 这次修订算哪一类证据（口径同 [`preference_evidence_source`]）。
+#[must_use]
+pub(crate) fn interest_evidence_source(source: super::MindSource) -> crate::EvidenceSource {
+    match source {
+        super::MindSource::Seed | super::MindSource::Admin | super::MindSource::Conversation => {
+            crate::EvidenceSource::ExplicitUserInfo
+        }
+        super::MindSource::ToolResult => crate::EvidenceSource::Observation,
+        super::MindSource::Experience | super::MindSource::Reflection => {
+            crate::EvidenceSource::RepeatedEvidence
+        }
+        super::MindSource::Inference => crate::EvidenceSource::Observation,
+    }
+}
+
+/// 这一条兴趣已经有多确定（`0..=1`）：激活度与长期好感各占一半。
+fn interest_prior_inertia(existing: Option<&Interest>) -> f32 {
+    existing.map_or(0.0, |interest| {
+        ((interest.activation() + interest.long_term_affinity()) / 2.0).clamp(0.0, 1.0)
+    })
+}
+
+/// **证据的净推力**：支持的那一份减去反对的那一份（`-1..=1`）。
+///
+/// 两条方向各自按 [`crate::confidence::step_push`] 算质量（来源权威 × 可靠度 ×
+/// 条数 × 样本阻尼），再相减——"有人喜欢"与"有人讨厌"同时出现时，净效果是两者的
+/// 差，而不是后到的那条说了算。`prior_inertia` 是"她已经有多确定"。
+fn net_evidence_push(
+    evidence_refs: &[EvidenceRef],
+    source: crate::EvidenceSource,
+    prior_inertia: f32,
+    tuning: crate::ConfidenceTuning,
+    now: DateTime<Utc>,
+) -> f32 {
+    let push_for = |supports: bool| {
+        super::belief::evidence_of(evidence_refs, source, supports, now).map_or(0.0, |evidence| {
+            crate::confidence::step_push(&evidence, 0, tuning)
+        })
+    };
+    let net = push_for(true) - push_for(false);
+    (net * (1.0 - prior_inertia.clamp(0.0, 1.0))).clamp(-1.0, 1.0)
 }
 
 fn ensure_scope(expected: MindScope, actual: MindScope) -> Result<(), ConsolidationError> {

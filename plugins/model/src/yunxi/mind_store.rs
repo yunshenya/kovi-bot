@@ -1987,11 +1987,11 @@ mod tests {
     use uuid::Uuid;
     use yunxi_core::{
         AgendaItem, AgendaItemId, AgendaSource, AgendaStore, AgendaSubject, Belief, BeliefId,
-        BeliefSource, BeliefStore, ConsolidationConfig, ConsolidationPlan, ConversationId,
-        CuriosityId, CuriosityItem, CuriosityStore, Episode, EpisodeId, EpisodeStore, EventId,
-        Interest, InterestId, InterestStore, MindConsolidationStore, MindDataErasure, MindScope,
-        MindSource, MindStoreError, MindUpsert, OpenQuestion, OpenQuestionId, OpenQuestionStore,
-        PersonId, SelfModelStore, TraceContext,
+        BeliefSource, BeliefStore, ConsolidationPlan, ConversationId, CuriosityId, CuriosityItem,
+        CuriosityStore, Episode, EpisodeId, EpisodeStore, EventId, Interest, InterestId,
+        InterestStore, MindConsolidationStore, MindDataErasure, MindScope, MindSource,
+        MindStoreError, MindUpsert, OpenQuestion, OpenQuestionId, OpenQuestionStore, PersonId,
+        SelfModelStore, TraceContext,
     };
 
     fn belief(
@@ -2724,12 +2724,7 @@ mod tests {
 
             delete_test_rows(&pool, &cleanup_ids).await;
             success_plan
-                .validate(ConsolidationConfig {
-                    max_belief_delta: 1.0,
-                    max_preference_delta: 1.0,
-                    max_interest_affinity_delta: 1.0,
-                    max_updates_per_reflection: 128,
-                })
+                .validate(yunxi_core::mind::storage_validation_config())
                 .expect("successful plan should remain structurally valid");
         });
     }

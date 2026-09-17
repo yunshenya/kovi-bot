@@ -119,6 +119,7 @@ pub use curiosity::{CuriosityId, CuriosityItem, CuriosityStatus};
 pub use decision::{MindDecisionProjection, MindDecisionReference};
 pub use episode::{Episode, EpisodeId};
 pub use in_memory::InMemoryMindStore;
+pub use interest::InterestTuning;
 pub use interest::{Interest, InterestId};
 pub use open_question::{OpenQuestion, OpenQuestionId, OpenQuestionStatus};
 pub use ports::{

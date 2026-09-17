@@ -1317,10 +1317,16 @@ impl MindRuntime {
                 interest_id: Some(interest.id()),
                 expected_version: None,
                 topic: interest.topic().to_owned(),
-                activation_delta: bonus,
-                affinity_delta: 0.0,
                 novelty: interest.novelty(),
                 source: MindSource::Conversation,
+                // **走多远由证据定。** 这里的证据就是这一轮互动本身：感谢与情绪
+                // 强度折出来的 `bonus` 是它有多重，来源是"在对话里发生的"。
+                evidence_refs: vec![EvidenceRef::new(
+                    EvidenceKind::Event(EventId::new()),
+                    EvidencePolarity::Supports,
+                    bonus.clamp(0.0, 1.0),
+                    now,
+                )?],
             });
             self.consolidate_retry(proposal).await?;
             self.metrics
@@ -1819,9 +1825,19 @@ impl MindRuntime {
                 expected_version: None,
                 subject: candidate.subject,
                 valence_delta: candidate.valence_delta.clamp(-0.1, 0.1),
-                intensity_delta: 0.05,
-                confidence_delta: 0.05,
                 source: PreferenceSource::Experience,
+                // **凭什么这么觉得**：这条候选是模型从这一批经历里读出来的，
+                // 可靠度按来源取（`reliability_of`），走多远由 Core 按证据质量算。
+                evidence_refs: vec![EvidenceRef::new(
+                    EvidenceKind::Event(pending.context.event_id),
+                    if candidate.valence_delta < 0.0 {
+                        EvidencePolarity::Contradicts
+                    } else {
+                        EvidencePolarity::Supports
+                    },
+                    yunxi_core::reliability_of(BeliefSource::Inference),
+                    pending.context.occurred_at,
+                )?],
             });
         }
         let interest_candidate = match pending.candidates.interest {
@@ -1846,10 +1862,14 @@ impl MindRuntime {
                 interest_id: None,
                 expected_version: None,
                 topic: candidate.topic,
-                activation_delta: 0.2,
-                affinity_delta: 0.03,
                 novelty: candidate.novelty,
                 source: MindSource::Inference,
+                evidence_refs: vec![EvidenceRef::new(
+                    EvidenceKind::Event(pending.context.event_id),
+                    EvidencePolarity::Supports,
+                    yunxi_core::reliability_of(BeliefSource::Inference),
+                    pending.context.occurred_at,
+                )?],
             });
         }
         if !proposal_is_empty(&global) {
@@ -2323,10 +2343,10 @@ impl MindRuntime {
                     interest_id: Some(interest.id),
                     expected_version: Some(interest.version),
                     topic: interest.topic.clone(),
-                    activation_delta: 0.0,
-                    affinity_delta: 0.0,
                     novelty: interest.novelty,
                     source: MindSource::Reflection,
+                    // 衰减是时间做的，不需要证据。
+                    evidence_refs: Vec::new(),
                 });
             }
         }
