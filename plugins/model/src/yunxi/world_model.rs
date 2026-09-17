@@ -219,7 +219,7 @@ pub(crate) async fn persist_if_dirty() {
             return;
         };
         // TTL maintenance before persisting (v4 §131): expired observations
-        // and hypotheses must not survive a save/restore cycle.
+        // and predictions must not survive a save/restore cycle.
         runtime.world.prune_expired(chrono::Utc::now());
         Some(runtime.world.clone())
     };
@@ -566,7 +566,7 @@ pub(crate) fn status_summary() -> Option<String> {
     let context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now());
     let snapshot = world.snapshot_for(&context).ok()?;
     Some(format!(
-        "version={} entities={} situations={} live={} hypotheses={} scenes={} hosts={} tools={} uncertainties={}{}",
+        "version={} entities={} situations={} live={} scenes={} hosts={} tools={} uncertainties={}{}",
         world.version(),
         snapshot.entities().len(),
         snapshot.situations().len(),
@@ -575,7 +575,6 @@ pub(crate) fn status_summary() -> Option<String> {
             .iter()
             .filter(|s| s.status() == yunxi_core::world_model::SituationStatus::Active)
             .count(),
-        snapshot.hypotheses().len(),
         snapshot.social_scene().map_or(0, |_| 1),
         snapshot.environment().hosts().len(),
         snapshot.environment().tools().len(),
@@ -1408,7 +1407,6 @@ pub(crate) struct ConversationWorldSummary {
     pub interruption_cost: f32,
     pub bot_addressed: bool,
     pub active_situations: Vec<String>,
-    pub active_hypotheses: usize,
     pub degraded_tools: usize,
     pub unavailable_hosts: usize,
 }
@@ -1421,12 +1419,11 @@ impl ConversationWorldSummary {
             None => "none".to_owned(),
         };
         format!(
-            "scene={scene} activity={:.2} interrupt={:.2} addressed={} situations={} hypotheses={} tools_degraded={} hosts_unavailable={}",
+            "scene={scene} activity={:.2} interrupt={:.2} addressed={} situations={} tools_degraded={} hosts_unavailable={}",
             self.activity_level,
             self.interruption_cost,
             self.bot_addressed,
             self.active_situations.len(),
-            self.active_hypotheses,
             self.degraded_tools,
             self.unavailable_hosts,
         )
@@ -1464,7 +1461,6 @@ pub(crate) fn conversation_world_summary(
         interruption_cost: scene.map_or(0.0, |scene| scene.interruption_cost()),
         bot_addressed: scene.is_some_and(|scene| scene.bot_addressed()),
         active_situations,
-        active_hypotheses: snapshot.hypotheses().len(),
         degraded_tools: environment
             .tools()
             .iter()
@@ -1499,27 +1495,20 @@ pub(crate) fn world_status_text() -> String {
 
 /// Pure renderer (unit-testable without the config-gated runtime).
 fn render_world_status(world: &WorldModel, now: chrono::DateTime<chrono::Utc>) -> String {
-    use yunxi_core::{HypothesisStatus, SituationStatus};
+    use yunxi_core::SituationStatus;
     let shadow = if world_config().shadow_mode() {
         " shadow=true"
     } else {
         ""
     };
     let active_situations = world.situations().iter().filter(|s| s.is_active()).count();
-    let active_hypotheses = world
-        .hypotheses()
-        .iter()
-        .filter(|h| h.status() == HypothesisStatus::Active)
-        .count();
     let environment = world.environment();
     let mut text = format!(
-        "World Model v4 状态\nversion={} entities={} situations={} live={} hypotheses={} active_hyp={} scenes={} hosts={} tools={} predictions={} causal={} uncertainties={}{}\n",
+        "World Model v4 状态\nversion={} entities={} situations={} live={} scenes={} hosts={} tools={} predictions={} causal={} uncertainties={}{}\n",
         world.version(),
         world.entities().len(),
         world.situations().len(),
         active_situations,
-        world.hypotheses().len(),
-        active_hypotheses,
         world.social_scenes().len(),
         environment.hosts().len(),
         environment.tools().len(),

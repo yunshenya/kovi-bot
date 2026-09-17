@@ -7,7 +7,6 @@
 world_id!(EntityId);
 world_id!(ObservationId);
 world_id!(SituationId);
-world_id!(HypothesisId);
 world_id!(PredictionId);
 world_id!(CausalRelationId);
 world_id!(UncertaintyId);

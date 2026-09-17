@@ -5,7 +5,6 @@
 
 use super::entity::EntityUpdateProposal;
 use super::environment::EnvironmentUpdate;
-use super::hypothesis::Hypothesis;
 use super::observation::Observation;
 use super::situation::{Situation, SituationTransitionProposal};
 use super::social_scene::SocialSceneUpdate;
@@ -22,7 +21,6 @@ pub const MAX_REASON_TAGS_PER_BATCH: usize = 8;
 pub enum WorldReasonTag {
     StateStale,
     StateUnknown,
-    HypothesisLowConfidence,
     SituationTransition,
     SocialInterruptHigh,
     HostUnavailable,
@@ -41,7 +39,6 @@ pub enum WorldUpdate {
     Entity(EntityUpdateProposal),
     SituationTransition(SituationTransitionProposal),
     SituationNew(Situation),
-    Hypothesis(Hypothesis),
     SocialScene(SocialSceneUpdate),
     Environment(EnvironmentUpdate),
     Uncertainty(WorldUncertainty),
@@ -55,7 +52,6 @@ impl WorldUpdate {
             Self::Entity(proposal) => proposal.validate(),
             Self::SituationTransition(proposal) => proposal.validate(),
             Self::SituationNew(situation) => situation.validate(),
-            Self::Hypothesis(hypothesis) => hypothesis.validate(),
             Self::SocialScene(update) => update.validate(),
             Self::Environment(update) => update.validate(),
             Self::Uncertainty(uncertainty) => uncertainty.validate(),

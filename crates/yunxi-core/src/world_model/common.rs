@@ -5,10 +5,9 @@ use thiserror::Error;
 /// Bounded long text (observation payloads, situation detail, notes).
 pub const MAX_WORLD_TEXT_BYTES: usize = 2 * 1_024;
 pub const MAX_WORLD_TEXT_CHARS: usize = 1_024;
-/// Bounded short value text (property values, hypothesis propositions).
+/// Bounded short value text (property values, propositions).
 pub const MAX_WORLD_VALUE_BYTES: usize = 512;
 pub const MAX_WORLD_VALUE_CHARS: usize = 256;
-/// Maximum observation references on a hypothesis.
 pub const MAX_EVIDENCE_REFS: usize = 32;
 /// Maximum related ids (goals / open loops) on one record.
 pub const MAX_RELATED_IDS: usize = 16;

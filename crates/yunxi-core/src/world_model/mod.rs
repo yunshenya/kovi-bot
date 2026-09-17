@@ -9,7 +9,7 @@
 //! - bounded (text, counts, confidence), see [`limits`];
 //! - validated at construction — 但**反序列化本身不校验**：这些类型的 `Deserialize`
 //!   都是普通派生，直接从 JSON 读回来的值可能越界。凡是从存储/快照读回的状态，都必须
-//!   走该类型的 `validate()` 或它专门的恢复入口（例如 `Hypothesis::restore`）之后才能
+//!   走该类型的 `validate()` 或它专门的恢复入口（例如 `Observation::restore`）之后才能
 //!   当作可信状态使用；
 //! - confidence-aware (0..=1, never silently upgraded to fact);
 //! - freshness-aware (TTL / expiry / stale / unknown are first-class).
@@ -94,7 +94,6 @@ mod causal;
 mod common;
 mod entity;
 mod environment;
-mod hypothesis;
 mod ids;
 mod observation;
 mod prediction;
@@ -124,15 +123,8 @@ pub use environment::{
     MAX_ENVIRONMENT_TOOLS, MAX_HOST_ID_BYTES, MAX_HOST_ID_CHARS, MAX_TOOL_NAME_BYTES,
     MAX_TOOL_NAME_CHARS, RuntimeLoad, ServiceHealth, ToolHealth,
 };
-pub use hypothesis::{
-    Hypothesis, HypothesisStatus, MAX_ACTIVE_HYPOTHESES_PER_CONVERSATION,
-    MAX_ACTIVE_HYPOTHESES_PER_PERSON, MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION,
-    MAX_HYPOTHESIS_TEXT_BYTES, MAX_HYPOTHESIS_TEXT_CHARS, MIN_HYPOTHESIS_CREATE_CONFIDENCE,
-    WorldProposition, normalized_proposition,
-};
 pub use ids::{
-    CausalRelationId, EntityId, HypothesisId, ObservationId, PredictionId, SituationId,
-    UncertaintyId,
+    CausalRelationId, EntityId, ObservationId, PredictionId, SituationId, UncertaintyId,
 };
 pub use observation::{
     MAX_OBSERVATION_PAYLOAD_BYTES, MAX_OBSERVATION_PAYLOAD_CHARS, MAX_OBSERVATIONS_PER_EVENT,
@@ -155,9 +147,9 @@ pub use situation::{
     SituationTransitionProposal, can_transition,
 };
 pub use snapshot::{
-    CausalRelationSnapshot, EntityStateSnapshot, EnvironmentSnapshot, HypothesisSnapshot,
-    SituationSnapshot, SocialSceneSnapshot, TemporalSnapshotEntry, WorldModelSnapshot,
-    WorldSnapshotContext, WorldSnapshotLimits, WorldUncertaintySnapshot,
+    CausalRelationSnapshot, EntityStateSnapshot, EnvironmentSnapshot, SituationSnapshot,
+    SocialSceneSnapshot, TemporalSnapshotEntry, WorldModelSnapshot, WorldSnapshotContext,
+    WorldSnapshotLimits, WorldUncertaintySnapshot,
 };
 pub use social_scene::{
     MAX_SCENE_ACTIVITY_PARTICIPANTS, MAX_SCENE_CURRENT_FLOOR, MAX_SCENE_RECENT_SPEAKERS,
@@ -173,7 +165,6 @@ pub use update::{
     WorldUpdateProposal, WorldUpdateState,
 };
 
-use crate::confidence::ConfidenceTuning;
 use crate::{ConversationId, PersonId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -210,7 +201,7 @@ pub enum WorldInfluenceMode {
     Active,
 }
 
-/// The scope an observation/state/hypothesis belongs to.
+/// The scope an observation or state belongs to.
 ///
 /// The World Model never invents a new identity system: it reuses
 /// [`PersonId`] / [`ConversationId`] from Core.
@@ -243,7 +234,7 @@ impl WorldScope {
 /// Kinds of "we do not know" the World Model can name explicitly.
 ///
 /// Unknown is a legal, first-class state. The model must never be forced to
-/// fill the gap with a low-quality hypothesis.
+/// fill the gap with a low-quality guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UncertaintyType {
@@ -358,7 +349,6 @@ pub mod limits {
     pub const MAX_ENTITIES_PER_SNAPSHOT: usize = 16;
     /// Maximum situations surfaced in one snapshot (v4 §65).
     pub const MAX_SITUATIONS_PER_SNAPSHOT: usize = 8;
-    /// Maximum hypotheses surfaced in one snapshot (v4 §65).
     pub const MAX_HYPOTHESES_PER_SNAPSHOT: usize = 8;
     /// Maximum causal relations surfaced in one snapshot (v4 §65).
     pub const MAX_CAUSAL_PER_SNAPSHOT: usize = 8;
@@ -377,7 +367,6 @@ pub struct WorldModel {
     observations: Vec<Observation>,
     entities: EntityStateIndex,
     situations: Vec<Situation>,
-    hypotheses: Vec<Hypothesis>,
     social_scene: Vec<SocialSceneState>,
     environment: EnvironmentState,
     timeline: TimelineState,
@@ -409,7 +398,6 @@ impl WorldModel {
             observations: Vec::new(),
             entities: EntityStateIndex::default(),
             situations: Vec::new(),
-            hypotheses: Vec::new(),
             social_scene: Vec::new(),
             environment: EnvironmentState::default(),
             timeline: TimelineState::default(),
@@ -436,7 +424,6 @@ impl WorldModel {
         observations: Vec<Observation>,
         entities: Vec<EntityState>,
         situations: Vec<Situation>,
-        hypotheses: Vec<Hypothesis>,
         social_scene: Vec<SocialSceneState>,
         environment: EnvironmentState,
         timeline_entries: Vec<TimelineEntry>,
@@ -447,7 +434,6 @@ impl WorldModel {
             observations,
             entities: EntityStateIndex::from_entities(entities)?,
             situations,
-            hypotheses,
             social_scene,
             environment,
             timeline: TimelineState::from_entries(timeline_entries)?,
@@ -471,9 +457,6 @@ impl WorldModel {
         self.entities.validate()?;
         for situation in &self.situations {
             situation.validate()?;
-        }
-        for hypothesis in &self.hypotheses {
-            hypothesis.validate()?;
         }
         for scene in &self.social_scene {
             scene.validate()?;
@@ -514,11 +497,6 @@ impl WorldModel {
     #[must_use]
     pub fn situations(&self) -> &[Situation] {
         &self.situations
-    }
-
-    #[must_use]
-    pub fn hypotheses(&self) -> &[Hypothesis] {
-        &self.hypotheses
     }
 
     #[must_use]
@@ -620,10 +598,9 @@ impl WorldModel {
 
     /// Record one observation (dedupe by fingerprint, TTL-aware).
     ///
-    /// **它同时是假设的证据。** 一条观察落地之后，同作用域里命题与它相同（支持）
-    /// 或正好相反（反对）的活跃假设会被就地修订置信度——见
-    /// [`Hypothesis::apply_observation`]。没有这一步，`evidence_for` /
-    /// `evidence_against` 就只是两个记了 id 却从不影响判断的列表。
+    /// 同一条主张再次出现走 [`Observation::reaffirm`]（确认，不是覆盖）。观察本身
+    /// 只落在这一张表里；"她信什么"由 `mind` 的 belief 账本负责，两者不做隐式
+    /// 互推。
     pub fn observe(&mut self, observation: Observation) -> Result<(), WorldValidationError> {
         observation.validate()?;
         let fingerprint = observation.fingerprint();
@@ -646,47 +623,7 @@ impl WorldModel {
             self.observations.push(observation.clone());
         }
         self.version = self.version.saturating_add(1);
-        self.revise_hypotheses_from(&observation);
         Ok(())
-    }
-
-    /// 把一条观察记到相关假设的账上。
-    ///
-    /// 三道闸门，都是为了"这条观察确实在说那件事"：命题字面相同才算支持，正好
-    /// 相反才算反对，作用域不同的一律不碰（另一个会话里的假设不该被这里的一句话
-    /// 改动）。一条观察最多修订 [`MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION`] 条假设：
-    /// 一句话不该同时撼动一整片看法。
-    fn revise_hypotheses_from(&mut self, observation: &Observation) {
-        let Ok(stated) = WorldProposition::new(observation.payload().content()) else {
-            return;
-        };
-        // 证据的时间是它自己被观察到的时刻；但这个"现在"必须是单调的，否则一条
-        // 迟到的观察会被 `apply_observation` 的时间检查挡掉（那是对的，但会让
-        // 修订静默丢失）。取两者中较晚的那个。
-        let now = Utc::now().max(observation.observed_at());
-        let mut revised = 0;
-        for hypothesis in self.hypotheses.iter_mut() {
-            if revised >= MAX_HYPOTHESIS_REVISIONS_PER_OBSERVATION {
-                break;
-            }
-            if hypothesis.status() != HypothesisStatus::Active
-                || hypothesis.scope() != observation.scope()
-            {
-                continue;
-            }
-            let Some(supports) = hypothesis.evidence_direction_for(&stated) else {
-                continue;
-            };
-            if hypothesis
-                .apply_observation(observation, supports, ConfidenceTuning::default(), now)
-                .is_ok()
-            {
-                revised += 1;
-            }
-        }
-        if revised > 0 {
-            self.version = self.version.saturating_add(1);
-        }
     }
 
     pub fn apply_entity_update(
@@ -754,26 +691,6 @@ impl WorldModel {
             });
         }
         self.situations.push(situation);
-        self.version = self.version.saturating_add(1);
-        Ok(())
-    }
-
-    pub fn upsert_hypothesis(
-        &mut self,
-        hypothesis: Hypothesis,
-    ) -> Result<(), WorldValidationError> {
-        hypothesis.validate()?;
-        // Dedupe: a hypothesis with the same proposition key merges evidence
-        // rather than adding a duplicate (v4 §148).
-        if let Some(existing) = self
-            .hypotheses
-            .iter_mut()
-            .find(|existing| existing.same_proposition(&hypothesis))
-        {
-            existing.merge(hypothesis)?;
-        } else {
-            self.hypotheses.push(hypothesis);
-        }
         self.version = self.version.saturating_add(1);
         Ok(())
     }
@@ -899,9 +816,6 @@ impl WorldModel {
                 WorldUpdate::SituationNew(situation) => {
                     self.add_situation(situation.clone())?;
                 }
-                WorldUpdate::Hypothesis(hypothesis) => {
-                    self.upsert_hypothesis(hypothesis.clone())?;
-                }
                 WorldUpdate::SocialScene(update) => {
                     self.update_social_scene(update.clone())?;
                 }
@@ -972,7 +886,7 @@ impl WorldModel {
         expired
     }
 
-    /// TTL maintenance (v4 §131): drop expired observations and hypotheses,
+    /// TTL maintenance (v4 §131): drop expired observations and predictions,
     /// and retire situations that are no longer part of the live world.
     ///
     /// Situations were previously never removed at all, which turned into a
@@ -988,8 +902,6 @@ impl WorldModel {
         let before = self.live_record_count();
         self.observations
             .retain(|observation| observation.freshness_at(now) != Freshness::Expired);
-        self.hypotheses
-            .retain(|hypothesis| hypothesis.freshness_at(now) != Freshness::Expired);
         self.uncertainties
             .retain(|uncertainty| uncertainty.freshness_at(now) != Freshness::Expired);
         self.predictions
@@ -1017,7 +929,6 @@ impl WorldModel {
 
     fn live_record_count(&self) -> usize {
         self.observations.len()
-            + self.hypotheses.len()
             + self.uncertainties.len()
             + self.predictions.len()
             + self.situations.len()
@@ -1060,7 +971,7 @@ impl WorldModel {
     /// flows (v4 §242).
     ///
     /// **"Every" is the contract, and a test asserts it.** The version that
-    /// shipped only cleared entities, situations, hypotheses, uncertainties and
+    /// shipped only cleared entities, situations, uncertainties and
     /// scenes — observations (which carry the user's own words), predictions
     /// and causal knowledge stayed behind, so someone who asked to be
     /// forgotten was still described in the world model. Anything linked to a
@@ -1072,8 +983,6 @@ impl WorldModel {
             .retain(|situation| !situation.involves_person(person_id));
         self.observations
             .retain(|observation| scoped(observation.scope()));
-        self.hypotheses
-            .retain(|hypothesis| scoped(hypothesis.scope()));
         self.uncertainties
             .retain(|uncertainty| scoped(uncertainty.scope()));
         self.predictions
@@ -1098,8 +1007,6 @@ impl WorldModel {
             .retain(|situation| situation.conversation_id() != Some(conversation_id));
         self.observations
             .retain(|observation| scoped(observation.scope()));
-        self.hypotheses
-            .retain(|hypothesis| scoped(hypothesis.scope()));
         self.uncertainties
             .retain(|uncertainty| scoped(uncertainty.scope()));
         self.predictions
@@ -1270,132 +1177,6 @@ mod tests {
     }
 
     #[test]
-    fn hypothesis_dedupe_merges_in_world_model() {
-        let now = Utc::now();
-        let mut world = WorldModel::new();
-        let proposition = WorldProposition::new("tool A 可能恢复").expect("proposition");
-        world
-            .upsert_hypothesis(
-                Hypothesis::new(
-                    super::HypothesisId::new(),
-                    proposition.clone(),
-                    WorldScope::Global,
-                    0.3,
-                    now,
-                    None,
-                )
-                .expect("hypothesis"),
-            )
-            .expect("upsert");
-        world
-            .upsert_hypothesis(
-                Hypothesis::new(
-                    super::HypothesisId::new(),
-                    proposition,
-                    WorldScope::Global,
-                    0.6,
-                    now,
-                    None,
-                )
-                .expect("hypothesis"),
-            )
-            .expect("upsert");
-        assert_eq!(world.hypotheses().len(), 1);
-        assert_eq!(world.hypotheses()[0].confidence(), 0.6);
-    }
-
-    /// **观察落到假设上：置信度真的跟着证据走。**
-    ///
-    /// 这是世界模型这一腿的端到端落点：`observe` 之后，同作用域里命题相同的那条
-    /// 假设被抬、正好相反的那条被压，无关的与**别的作用域**的一条都不动。
-    ///
-    /// 假设是直接放进 `hypotheses` 的，没走 `upsert_hypothesis`：那条路按命题 key
-    /// 去重，而 key 不看作用域——同一个命题在两个作用域里会被合并成一条，
-    /// "作用域不同"这道闸门因此永远碰不到。这里要测的正是那道闸门本身。
-    #[test]
-    fn an_observation_revises_the_hypotheses_it_bears_on() {
-        let now = Utc::now();
-        let mut world = WorldModel::new();
-        let other_scope = WorldScope::Person {
-            person_id: PersonId::new(),
-        };
-        let planted = [
-            ("她今天会来", WorldScope::Global),
-            ("not她今天会来", WorldScope::Global),
-            ("今天天气不错", WorldScope::Global),
-            ("她今天会来", other_scope),
-        ];
-        for (text, scope) in planted {
-            world.hypotheses.push(
-                Hypothesis::new(
-                    super::HypothesisId::new(),
-                    WorldProposition::new(text).expect("proposition"),
-                    scope,
-                    0.5,
-                    now,
-                    None,
-                )
-                .expect("hypothesis"),
-            );
-        }
-
-        let payload =
-            ObservationPayload::new("她今天会来", None::<&str>).expect("observation payload");
-        let observation = ObservationDraft::new(
-            WorldScope::Global,
-            ObservationKind::MessageReceived,
-            ObservationSource::DirectUserStatement,
-            payload,
-            0.9,
-            None,
-        )
-        .expect("draft")
-        .build(super::ObservationId::new(), EventId::new(), now)
-        .expect("observation");
-        world.observe(observation).expect("observe");
-
-        let confidence_of = |text: &str, scope: WorldScope| {
-            world
-                .hypotheses()
-                .iter()
-                .find(|hypothesis| {
-                    hypothesis.proposition().text() == text && hypothesis.scope() == scope
-                })
-                .expect("hypothesis")
-                .confidence()
-        };
-        assert!(
-            confidence_of("她今天会来", WorldScope::Global) > 0.5,
-            "支持它的观察该把这条抬上去"
-        );
-        assert!(
-            confidence_of("not她今天会来", WorldScope::Global) < 0.5,
-            "正好相反的观察该把那条压下去"
-        );
-        assert_eq!(
-            confidence_of("她今天会来", other_scope),
-            0.5,
-            "另一个作用域的假设不该被这里的一句话改动"
-        );
-        assert_eq!(
-            confidence_of("今天天气不错", WorldScope::Global),
-            0.5,
-            "无关的假设一条都不该动"
-        );
-        // 被修订的那条留下了痕迹。
-        let lifted = world
-            .hypotheses()
-            .iter()
-            .find(|hypothesis| hypothesis.proposition().text() == "她今天会来")
-            .expect("hypothesis");
-        assert_eq!(lifted.confidence_trail().len(), 1);
-        assert!(
-            lifted.evidence_for().len() == 1 && lifted.evidence_against().is_empty(),
-            "支持的那条记的是「支持」"
-        );
-    }
-
-    #[test]
     fn apply_batch_validates_before_mutating() {
         let now = Utc::now();
         let mut world = WorldModel::new();
@@ -1457,19 +1238,6 @@ mod tests {
             ))
             .expect("obs");
         world
-            .upsert_hypothesis(
-                Hypothesis::new(
-                    super::HypothesisId::new(),
-                    WorldProposition::new("user 可能忙").expect("proposition"),
-                    WorldScope::Person { person_id },
-                    0.3,
-                    now,
-                    None,
-                )
-                .expect("hypothesis"),
-            )
-            .expect("hyp");
-        world
             .update_social_scene(
                 SocialSceneUpdate::new(
                     conversation_id,
@@ -1485,13 +1253,8 @@ mod tests {
             )
             .expect("scene");
         world.erase_person(person_id);
-        assert!(
-            world.hypotheses().iter().all(
-                |h| !matches!(h.scope(), WorldScope::Person { person_id: p } if p == person_id)
-            )
-        );
         // **观察也在契约之内。** 观察正文是用户自己的话；此前 erase_person 只清
-        // 实体/情境/假设/不确定/场景，观察与预测原样留着——要求被忘记的人在世界
+        // 实体/情境/不确定/场景，观察与预测原样留着——要求被忘记的人在世界
         // 模型里仍然被描述着。删除路径（宿主侧先删 SQL 行、再 restore_from_store）
         // 不经过这个函数，但公共 API 的承诺必须为真。
         assert!(
@@ -1585,23 +1348,14 @@ mod tests {
         // The observation helper uses a 1h TTL from its observed_at, so it is
         // already expired now.
         world.observe(ttl_observation).expect("obs");
+        // 同一作用域里还有一条**没过期**的观察：它不该被顺手清掉。
         world
-            .upsert_hypothesis(
-                Hypothesis::new(
-                    super::HypothesisId::new(),
-                    WorldProposition::new("可能忙").expect("proposition"),
-                    WorldScope::Global,
-                    0.3,
-                    now - Duration::hours(2),
-                    Some(now - Duration::hours(1)),
-                )
-                .expect("hypothesis"),
-            )
-            .expect("hyp");
+            .observe(observation(WorldScope::Global, "still live", now))
+            .expect("obs");
         let removed = world.prune_expired(now);
-        assert_eq!(removed, 2);
-        assert!(world.observations().is_empty());
-        assert!(world.hypotheses().is_empty());
+        assert_eq!(removed, 1);
+        assert_eq!(world.observations().len(), 1);
+        assert_eq!(world.observations()[0].payload().content(), "still live");
     }
 
     #[test]

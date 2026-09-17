@@ -12,9 +12,9 @@ use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, PgRow, Postgres};
 use yunxi_core::WorldModel;
 use yunxi_core::world_model::{
-    EntityKind, EntityState, Hypothesis, HypothesisStatus, Observation, ObservationKind,
-    ObservationSource, Situation, SituationKind, SituationState, SocialSceneKind, SocialSceneState,
-    StateProperty, UncertaintyType, WorldScope, WorldUncertainty,
+    EntityKind, EntityState, Observation, ObservationKind, ObservationSource, Situation,
+    SituationKind, SituationState, SocialSceneKind, SocialSceneState, StateProperty,
+    UncertaintyType, WorldScope, WorldUncertainty,
 };
 use yunxi_core::{ConversationId, PersonId};
 
@@ -111,6 +111,7 @@ impl PostgresWorldModelStore {
                 content TEXT NOT NULL,
                 facet TEXT,
                 confidence REAL NOT NULL,
+                reaffirmation_count INTEGER NOT NULL DEFAULT 0,
                 observed_at TIMESTAMPTZ NOT NULL,
                 expires_at TIMESTAMPTZ,
                 version BIGINT NOT NULL,
@@ -174,31 +175,6 @@ impl PostgresWorldModelStore {
         query(
             "CREATE INDEX IF NOT EXISTS yunxi_world_situations_conv_idx
              ON yunxi_world_situations (conversation_id, updated_at DESC)",
-        )
-        .execute(&mut *transaction)
-        .await?;
-        query(
-            r#"CREATE TABLE IF NOT EXISTS yunxi_world_hypotheses (
-                id UUID PRIMARY KEY,
-                proposition_key TEXT NOT NULL,
-                proposition_text TEXT NOT NULL,
-                scope_kind TEXT NOT NULL CHECK (scope_kind IN ('person', 'conversation', 'global')),
-                scope_id UUID,
-                confidence REAL NOT NULL,
-                status TEXT NOT NULL,
-                evidence_for JSONB NOT NULL DEFAULT '[]'::jsonb,
-                evidence_against JSONB NOT NULL DEFAULT '[]'::jsonb,
-                created_at TIMESTAMPTZ NOT NULL,
-                updated_at TIMESTAMPTZ NOT NULL,
-                expires_at TIMESTAMPTZ,
-                version BIGINT NOT NULL
-            )"#,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        query(
-            "CREATE INDEX IF NOT EXISTS yunxi_world_hypotheses_scope_idx
-             ON yunxi_world_hypotheses (scope_kind, scope_id, status)",
         )
         .execute(&mut *transaction)
         .await?;
@@ -282,7 +258,6 @@ impl PostgresWorldModelStore {
             "yunxi_world_observations",
             "yunxi_world_entities",
             "yunxi_world_situations",
-            "yunxi_world_hypotheses",
             "yunxi_world_scenes",
             "yunxi_world_uncertainties",
             "yunxi_world_causal",
@@ -355,31 +330,6 @@ impl PostgresWorldModelStore {
             .bind(situation.updated_at())
             .bind(situation.ended_at())
             .bind(situation.version() as i64)
-            .execute(&mut *transaction)
-            .await?;
-        }
-        for hypothesis in world.hypotheses() {
-            let (scope_kind, scope_id) = encode_scope(hypothesis.scope());
-            query(
-                r#"INSERT INTO yunxi_world_hypotheses
-                   (id, proposition_key, proposition_text, scope_kind, scope_id,
-                    confidence, status, evidence_for, evidence_against, created_at,
-                    updated_at, expires_at, version)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"#,
-            )
-            .bind(hypothesis.id().into_uuid())
-            .bind(hypothesis.proposition().key())
-            .bind(hypothesis.proposition().text())
-            .bind(scope_kind)
-            .bind(scope_id)
-            .bind(hypothesis.confidence())
-            .bind(hypothesis_status_label(hypothesis.status()))
-            .bind(serde_json::to_value(hypothesis.evidence_for())?)
-            .bind(serde_json::to_value(hypothesis.evidence_against())?)
-            .bind(hypothesis.created_at())
-            .bind(hypothesis.updated_at())
-            .bind(hypothesis.expires_at())
-            .bind(hypothesis.version() as i64)
             .execute(&mut *transaction)
             .await?;
         }
@@ -549,36 +499,6 @@ impl PostgresWorldModelStore {
                 row.try_get::<i64, _>("version")? as u64,
             )?)
         });
-        let rows = query("SELECT * FROM yunxi_world_hypotheses")
-            .fetch_all(&self.pool)
-            .await?;
-        let hypotheses = collect_rows(&mut report, "yunxi_world_hypotheses", rows, "id", |row| {
-            let proposition = yunxi_core::world_model::WorldProposition::new(
-                row.try_get::<String, _>("proposition_text")?,
-            )?;
-            // `restore` 而不是 `new` + `add_evidence`：后者会把 status 重置成
-            // Active、updated_at 拉回 created_at、version 归 1——已经判定过的
-            // 假设重启后会被当成"还在观察"，而基于 updated_at 的 freshness 分级
-            // （喂着 prune_expired 与快照）也随之偏移。库里这三列本来就存着。
-            Ok(Hypothesis::restore(
-                yunxi_core::HypothesisId::from_uuid(row.try_get("id")?),
-                proposition,
-                decode_scope(
-                    row.try_get::<String, _>("scope_kind")?.as_str(),
-                    row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
-                )?,
-                row.try_get::<f32, _>("confidence")?,
-                serde_json::from_value(row.try_get("evidence_for")?)
-                    .map_err(json_error("evidence_for"))?,
-                serde_json::from_value(row.try_get("evidence_against")?)
-                    .map_err(json_error("evidence_against"))?,
-                decode_hypothesis_status(row.try_get::<String, _>("status")?.as_str()),
-                row.try_get("created_at")?,
-                row.try_get("updated_at")?,
-                row.try_get("expires_at")?,
-                row.try_get::<i64, _>("version")? as u64,
-            )?)
-        });
         let rows = query("SELECT * FROM yunxi_world_scenes")
             .fetch_all(&self.pool)
             .await?;
@@ -667,7 +587,6 @@ impl PostgresWorldModelStore {
         if observations.is_empty()
             && entities.is_empty()
             && situations.is_empty()
-            && hypotheses.is_empty()
             && scenes.is_empty()
             && uncertainties.is_empty()
             && causal.is_empty()
@@ -681,7 +600,6 @@ impl PostgresWorldModelStore {
             observations,
             entities,
             situations,
-            hypotheses,
             scenes,
             yunxi_core::EnvironmentState::default(),
             Vec::new(),
@@ -731,16 +649,6 @@ impl PostgresWorldModelStore {
         let mut deleted = 0;
         deleted += query(
             r#"DELETE FROM yunxi_world_observations
-               WHERE (scope_kind = 'person' AND scope_id = ANY($1::uuid[]))
-                  OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
-        )
-        .bind(person_scope_ids)
-        .bind(conversation_scope_ids)
-        .execute(&mut **transaction)
-        .await?
-        .rows_affected();
-        deleted += query(
-            r#"DELETE FROM yunxi_world_hypotheses
                WHERE (scope_kind = 'person' AND scope_id = ANY($1::uuid[]))
                   OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
         )
@@ -822,7 +730,6 @@ impl PostgresWorldModelStore {
         let mut deleted = 0;
         for query_sql in [
             "DELETE FROM yunxi_world_observations WHERE scope_kind = 'conversation' AND scope_id = ANY($1::uuid[])",
-            "DELETE FROM yunxi_world_hypotheses WHERE scope_kind = 'conversation' AND scope_id = ANY($1::uuid[])",
             "DELETE FROM yunxi_world_entities WHERE linked_conversation = ANY($1::uuid[])",
             "DELETE FROM yunxi_world_situations WHERE conversation_id = ANY($1::uuid[])",
             "DELETE FROM yunxi_world_scenes WHERE conversation_id = ANY($1::uuid[])",
@@ -972,30 +879,6 @@ fn decode_situation_state(label: String) -> SituationState {
         "failed" => SituationState::Failed,
         "expired" => SituationState::Expired,
         _ => SituationState::Unknown,
-    }
-}
-
-fn hypothesis_status_label(status: HypothesisStatus) -> &'static str {
-    match status {
-        HypothesisStatus::Active => "active",
-        HypothesisStatus::Supported => "supported",
-        HypothesisStatus::Rejected => "rejected",
-        HypothesisStatus::Superseded => "superseded",
-        HypothesisStatus::Expired => "expired",
-        HypothesisStatus::Unknown => "unknown",
-    }
-}
-
-/// 与 [`hypothesis_status_label`] 成对：装载路径要按库里那个字符串还原状态，
-/// 而不是一律当 Active（那会让已经判定过的假设在重启后"复活"）。
-fn decode_hypothesis_status(label: &str) -> HypothesisStatus {
-    match label {
-        "active" => HypothesisStatus::Active,
-        "supported" => HypothesisStatus::Supported,
-        "rejected" => HypothesisStatus::Rejected,
-        "superseded" => HypothesisStatus::Superseded,
-        "expired" => HypothesisStatus::Expired,
-        _ => HypothesisStatus::Unknown,
     }
 }
 
@@ -1329,117 +1212,6 @@ mod tests {
                 );
             });
     }
-
-    /// 假设的 `status` / `updated_at` / `version` 必须真的读回来。
-    ///
-    /// 装载路径此前用 `new` + `add_evidence` 重建：三列全部归零回到初始状态，
-    /// 于是已经判定过（Supported / Refuted）的假设重启后"复活"成还在观察，
-    /// 基于 `updated_at` 的 freshness 分级（喂着 prune_expired 与快照）也跟着偏移。
-    #[test]
-    #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn postgres_hypothesis_status_and_version_survive_a_reload() {
-        let _guard = crate::yunxi::db_test_serial();
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
-                let pool = sqlx_postgres::PgPoolOptions::new()
-                    .max_connections(4)
-                    .connect(&database_url)
-                    .await
-                    .expect("应连接 PostgreSQL");
-                let store = PostgresWorldModelStore::new(pool.clone());
-                store
-                    .initialize_schema()
-                    .await
-                    .expect("应初始化 world schema");
-
-                let now = chrono::Utc::now();
-                let observed_at = now - chrono::Duration::hours(2);
-                let mut world = WorldModel::new();
-                let mut hypothesis = Hypothesis::new(
-                    yunxi_core::HypothesisId::new(),
-                    yunxi_core::world_model::WorldProposition::new("重启后仍应记得已经判定过")
-                        .expect("命题"),
-                    WorldScope::Person {
-                        person_id: PersonId::new(),
-                    },
-                    0.6,
-                    observed_at,
-                    None,
-                )
-                .expect("假设");
-                // 判定成 Supported 需要至少一条支持证据（validate 会拦）。
-                // Phase 6 起证据是一条**观察**，不是光秃秃一个 id：置信度要按证据
-                // 自己的来源与把握修订，所以这里真的造一条观察出来。
-                let payload = yunxi_core::world_model::ObservationPayload::new(
-                    "重启后仍应记得已经判定过",
-                    None::<&str>,
-                )
-                .expect("观察载荷");
-                let observation = yunxi_core::world_model::ObservationDraft::new(
-                    WorldScope::Person {
-                        person_id: PersonId::new(),
-                    },
-                    yunxi_core::world_model::ObservationKind::MessageReceived,
-                    yunxi_core::world_model::ObservationSource::DirectUserStatement,
-                    payload,
-                    0.9,
-                    None,
-                )
-                .expect("观察草稿")
-                .build(
-                    yunxi_core::ObservationId::new(),
-                    yunxi_core::EventId::new(),
-                    now,
-                )
-                .expect("观察");
-                hypothesis
-                    .apply_observation(
-                        &observation,
-                        true,
-                        yunxi_core::ConfidenceTuning::default(),
-                        now,
-                    )
-                    .expect("证据");
-                hypothesis
-                    .resolve(HypothesisStatus::Supported, now)
-                    .expect("判定");
-                world
-                    .upsert_hypothesis(hypothesis.clone())
-                    .expect("写入世界");
-                store.save_world(&world).await.expect("持久化");
-
-                let loaded = store.load_world().await.expect("应能装载");
-                assert!(loaded.report.is_complete(), "这条用例不该有坏行被跳过");
-                let reloaded = loaded.world.expect("应有持久化状态");
-                let stored = reloaded
-                    .hypotheses()
-                    .iter()
-                    .find(|candidate| candidate.id() == hypothesis.id())
-                    .expect("假设应当被装载回来");
-                assert_eq!(
-                    stored.status(),
-                    HypothesisStatus::Supported,
-                    "判定过的状态不该在重启后回到 Active"
-                );
-                assert_eq!(stored.version(), hypothesis.version(), "版本要读回来");
-                assert_eq!(
-                    stored.updated_at(),
-                    hypothesis.updated_at(),
-                    "updated_at 要读回来（freshness 分级用它）"
-                );
-                assert_eq!(stored.created_at(), hypothesis.created_at());
-                assert_eq!(stored.evidence_for(), hypothesis.evidence_for());
-
-                query("DELETE FROM yunxi_world_hypotheses WHERE id = $1")
-                    .bind(hypothesis.id().into_uuid())
-                    .execute(&pool)
-                    .await
-                    .expect("清理");
-            });
-    }
-
     /// 单行坏数据不能让**整份** `load_world` 失败，也不能被静默忽略。
     ///
     /// 旧行为是逐行 `?`：一行旧版本写下的超长正文就让整份装载返回 Err，宿主
@@ -1712,19 +1484,6 @@ mod tests {
             SocialSceneKind::Unknown,
         ] {
             assert_eq!(decode_scene_kind(scene_kind_label(scene).to_owned()), scene);
-        }
-        for status in [
-            HypothesisStatus::Active,
-            HypothesisStatus::Supported,
-            HypothesisStatus::Rejected,
-            HypothesisStatus::Superseded,
-            HypothesisStatus::Expired,
-            HypothesisStatus::Unknown,
-        ] {
-            assert_eq!(
-                decode_hypothesis_status(hypothesis_status_label(status)),
-                status
-            );
         }
     }
 }

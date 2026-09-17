@@ -3,7 +3,6 @@
 
 use super::entity::{EntityKind, EntityState, StateProperty};
 use super::environment::{ServiceHealth, ToolHealth};
-use super::hypothesis::{Hypothesis, HypothesisStatus};
 use super::situation::Situation;
 use super::social_scene::SocialSceneState;
 use super::temporal::{Freshness, TimeInterval, WorldRef};
@@ -21,7 +20,6 @@ pub const MAX_CONTEXT_OPEN_LOOPS: usize = 8;
 pub struct WorldSnapshotLimits {
     entities: usize,
     situations: usize,
-    hypotheses: usize,
     causal: usize,
     temporal: usize,
     uncertainties: usize,
@@ -32,7 +30,6 @@ impl Default for WorldSnapshotLimits {
         Self {
             entities: limits::MAX_ENTITIES_PER_SNAPSHOT,
             situations: limits::MAX_SITUATIONS_PER_SNAPSHOT,
-            hypotheses: limits::MAX_HYPOTHESES_PER_SNAPSHOT,
             causal: limits::MAX_CAUSAL_PER_SNAPSHOT,
             temporal: limits::MAX_TEMPORAL_PER_SNAPSHOT,
             uncertainties: limits::MAX_UNCERTAINTIES_PER_SNAPSHOT,
@@ -44,7 +41,6 @@ impl WorldSnapshotLimits {
     pub fn new(
         entities: usize,
         situations: usize,
-        hypotheses: usize,
         causal: usize,
         temporal: usize,
         uncertainties: usize,
@@ -52,7 +48,6 @@ impl WorldSnapshotLimits {
         let limits = Self {
             entities,
             situations,
-            hypotheses,
             causal,
             temporal,
             uncertainties,
@@ -72,11 +67,6 @@ impl WorldSnapshotLimits {
                 "snapshot situations",
                 self.situations,
                 limits::MAX_SITUATIONS_PER_SNAPSHOT,
-            ),
-            (
-                "snapshot hypotheses",
-                self.hypotheses,
-                limits::MAX_HYPOTHESES_PER_SNAPSHOT,
             ),
             (
                 "snapshot causal",
@@ -113,11 +103,6 @@ impl WorldSnapshotLimits {
     #[must_use]
     pub const fn situations(&self) -> usize {
         self.situations
-    }
-
-    #[must_use]
-    pub const fn hypotheses(&self) -> usize {
-        self.hypotheses
     }
 
     #[must_use]
@@ -514,92 +499,6 @@ impl SituationSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HypothesisSnapshot {
-    id: super::HypothesisId,
-    proposition: String,
-    scope: WorldScope,
-    confidence: f32,
-    status: HypothesisStatus,
-    evidence_for_count: usize,
-    evidence_against_count: usize,
-    updated_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
-    freshness: Freshness,
-}
-
-impl HypothesisSnapshot {
-    fn from_hypothesis(hypothesis: &Hypothesis, now: DateTime<Utc>) -> Self {
-        Self {
-            id: hypothesis.id(),
-            proposition: hypothesis.proposition().text().to_owned(),
-            scope: hypothesis.scope(),
-            confidence: hypothesis.confidence(),
-            status: hypothesis.status(),
-            evidence_for_count: hypothesis.evidence_for().len(),
-            evidence_against_count: hypothesis.evidence_against().len(),
-            updated_at: hypothesis.updated_at(),
-            expires_at: hypothesis.expires_at(),
-            freshness: hypothesis.freshness_at(now),
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), WorldValidationError> {
-        super::common::validate_unit(self.confidence, "snapshot hypothesis confidence")?;
-        Ok(())
-    }
-
-    #[must_use]
-    pub const fn id(&self) -> super::HypothesisId {
-        self.id
-    }
-
-    #[must_use]
-    pub fn proposition(&self) -> &str {
-        &self.proposition
-    }
-
-    #[must_use]
-    pub const fn scope(&self) -> WorldScope {
-        self.scope
-    }
-
-    #[must_use]
-    pub const fn confidence(&self) -> f32 {
-        self.confidence
-    }
-
-    #[must_use]
-    pub const fn status(&self) -> HypothesisStatus {
-        self.status
-    }
-
-    #[must_use]
-    pub const fn evidence_for_count(&self) -> usize {
-        self.evidence_for_count
-    }
-
-    #[must_use]
-    pub const fn evidence_against_count(&self) -> usize {
-        self.evidence_against_count
-    }
-
-    #[must_use]
-    pub const fn updated_at(&self) -> DateTime<Utc> {
-        self.updated_at
-    }
-
-    #[must_use]
-    pub const fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.expires_at
-    }
-
-    #[must_use]
-    pub const fn freshness(&self) -> Freshness {
-        self.freshness
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SocialSceneSnapshot {
     conversation_id: ConversationId,
     scene_kind: super::social_scene::SocialSceneKind,
@@ -958,7 +857,6 @@ impl CausalRelationSnapshot {
 pub struct WorldModelSnapshot {
     entities: Vec<EntityStateSnapshot>,
     situations: Vec<SituationSnapshot>,
-    hypotheses: Vec<HypothesisSnapshot>,
     causal: Vec<CausalRelationSnapshot>,
     social_scene: Option<SocialSceneSnapshot>,
     environment: EnvironmentSnapshot,
@@ -982,13 +880,6 @@ impl WorldModelSnapshot {
                 field: "snapshot situations",
                 length: self.situations.len(),
                 maximum: limits.situations(),
-            });
-        }
-        if self.hypotheses.len() > limits.hypotheses() {
-            return Err(WorldValidationError::TooManyItems {
-                field: "snapshot hypotheses",
-                length: self.hypotheses.len(),
-                maximum: limits.hypotheses(),
             });
         }
         if self.causal.len() > limits.causal() {
@@ -1018,9 +909,6 @@ impl WorldModelSnapshot {
         for situation in &self.situations {
             situation.validate()?;
         }
-        for hypothesis in &self.hypotheses {
-            hypothesis.validate()?;
-        }
         for causal in &self.causal {
             causal.validate()?;
         }
@@ -1042,11 +930,6 @@ impl WorldModelSnapshot {
     #[must_use]
     pub fn situations(&self) -> &[SituationSnapshot] {
         &self.situations
-    }
-
-    #[must_use]
-    pub fn hypotheses(&self) -> &[HypothesisSnapshot] {
-        &self.hypotheses
     }
 
     #[must_use]
@@ -1090,7 +973,6 @@ impl WorldModelSnapshot {
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
             && self.situations.is_empty()
-            && self.hypotheses.is_empty()
             && self.causal.is_empty()
             && self.social_scene.is_none()
             && self.temporal.is_empty()
@@ -1169,25 +1051,6 @@ pub(super) fn build_snapshot(
         .into_iter()
         .take(limits.situations())
         .map(SituationSnapshot::from_situation)
-        .collect();
-
-    // Hypotheses: active/supported, scope matched, not yet expired.
-    let mut hypotheses: Vec<_> = world
-        .hypotheses()
-        .iter()
-        .filter(|hypothesis| {
-            matches!(
-                hypothesis.status(),
-                HypothesisStatus::Active | HypothesisStatus::Supported
-            ) && hypothesis.freshness_at(now) != Freshness::Expired
-                && context.matches_scope(hypothesis.scope())
-        })
-        .collect();
-    hypotheses.sort_by(|a, b| b.confidence().total_cmp(&a.confidence()));
-    let hypothesis_snapshots = hypotheses
-        .into_iter()
-        .take(limits.hypotheses())
-        .map(|hypothesis| HypothesisSnapshot::from_hypothesis(hypothesis, now))
         .collect();
 
     // Social scene for the current conversation only.
@@ -1275,7 +1138,6 @@ pub(super) fn build_snapshot(
     let snapshot = WorldModelSnapshot {
         entities: entity_snapshots,
         situations: situation_snapshots,
-        hypotheses: hypothesis_snapshots,
         causal,
         social_scene,
         environment,

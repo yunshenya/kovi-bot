@@ -61,16 +61,6 @@ fn core_memory_table_ddl() -> String {
 }
 /// 保留期只删**低于** Core 那条保护阈值的记忆。数值本身归 Core 定义
 /// （`MEMORY_PROTECTED_IMPORTANCE`），这里只把它转成列类型。
-/// 长期记忆强度的半衰期（秒），来自 Core 的判据表。
-///
-/// 绑定而不是重写：`decayed_strength` 与这里算的必须是同一个数，否则"读出来的
-/// 强度"和"库里落的强度"会走两条曲线（`relation_half_lives` 的注释里记着同一个坑）。
-fn memory_strength_half_life_seconds() -> f64 {
-    yunxi_core::TraceTuning::default()
-        .memory_strength_half_life
-        .as_secs_f64()
-}
-
 fn protected_importance() -> i16 {
     i16::from(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
 }
@@ -247,26 +237,11 @@ impl PostgresMemoryStore {
         // 会随时间自己掉的——不先落衰减就删，等于一条记忆永远停在入库那天的
         // 强度上，只有"出生时间"在推动它被删掉。
         //
-        // 半衰期由 Core 定义（`TraceTuning::memory_strength_half_life`），这里
-        // 绑定它的值而不是重写一遍数字：两份数字就是两条会分叉的路
-        // （与 `relation_half_lives` 同一条规矩）。
-        let half_life_seconds = memory_strength_half_life_seconds();
-        query(
-            "UPDATE yunxi_memories
-             SET importance = GREATEST(0, ROUND(importance * EXP(
-                     -0.6931471805599453
-                     * EXTRACT(EPOCH FROM ($1 - COALESCE(strength_updated_at, created_at)))
-                     / $2
-                 ))::int),
-                 strength_updated_at = $1
-             WHERE importance > 0 AND importance < $3",
-        )
-        .bind(now)
-        .bind(half_life_seconds)
-        .bind(protected_importance())
-        .execute(&mut *transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
+        // **算式在 Core，不在这里。** 这条以前是 SQL 里的
+        // `EXP(-ln2 × Δt / half_life)`：与 `decayed_strength` 逐字重复的第二个
+        // owner，改一处就会让"读出来的强度"和"库里落的强度"走两条曲线。现在这里
+        // 只做三件宿主该做的事——读出需要重算的行、调 Core 算、写回。
+        self.settle_decayed_strength(&mut transaction, now).await?;
         let cutoff = now - chrono::Duration::days(retention_days);
         let expired = query(
             "DELETE FROM yunxi_memories
@@ -314,24 +289,100 @@ impl PostgresMemoryStore {
         Ok(expired + capped)
     }
 
+    /// **一次维护里最多重算多少条记忆的强度。**
+    ///
+    /// 维护是每天一轮：一次扫完 5 万条没必要（它们绝大多数那天没变），但一批太小
+    /// 又会让最老的那些永远轮不到。五千条的口径是"线上真实记忆量的一次全扫"，
+    /// 而排序取 `strength_updated_at` 最早的那些，保证没有一条会被饿死。
+    const STRENGTH_SETTLE_BATCH: usize = 5_000;
+
+    /// **把这一段时间的衰减落到 `importance` 上**（算式在 Core）。
+    ///
+    /// 宿主在这里只做 I/O：读出这一批需要重算的行、调
+    /// [`yunxi_core::decayed_strength`] 算、写回。以前这条算式是 SQL 里的一份
+    /// 副本（`EXP(-ln2 × Δt / half_life)`），与 Core 那份是两个 owner——漂开之后
+    /// "读出来的强度"和"库里落的强度"会走两条曲线，而这件事在界面上看起来只是
+    /// "她忘得有点快"。
+    ///
+    /// 只碰**低于保护线**的那些：保护线以上是"永远不该忘"，Core 的
+    /// `decayed_strength` 对它们原样返回，这里就不必读进来。
+    async fn settle_decayed_strength(
+        &self,
+        transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, MemoryStoreError> {
+        let tuning = yunxi_core::TraceTuning::default();
+        let rows = query(
+            "SELECT id, importance, COALESCE(strength_updated_at, created_at) AS baseline
+             FROM yunxi_memories
+             WHERE importance > 0 AND importance < $1
+             ORDER BY baseline ASC
+             LIMIT $2",
+        )
+        .bind(protected_importance())
+        .bind(i64::try_from(Self::STRENGTH_SETTLE_BATCH).unwrap_or(i64::MAX))
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut importances = Vec::with_capacity(rows.len());
+        for row in rows {
+            let baseline: DateTime<Utc> =
+                row.try_get("baseline").map_err(MemoryStoreError::storage)?;
+            let importance = u8::try_from(
+                row.try_get::<i16, _>("importance")
+                    .map_err(MemoryStoreError::storage)?
+                    .max(0),
+            )
+            .unwrap_or(u8::MAX);
+            let elapsed = now
+                .signed_duration_since(baseline)
+                .to_std()
+                .unwrap_or_default();
+            let decayed = yunxi_core::decayed_strength(importance, elapsed, tuning);
+            // 没变的不写：一次维护不该把整张表都标成"刚动过"。
+            if decayed == importance {
+                continue;
+            }
+            ids.push(
+                row.try_get::<uuid::Uuid, _>("id")
+                    .map_err(MemoryStoreError::storage)?,
+            );
+            importances.push(i16::from(decayed));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let settled = ids.len() as u64;
+        query(
+            "UPDATE yunxi_memories AS memory
+             SET importance = settled.importance, strength_updated_at = $3
+             FROM UNNEST($1::uuid[], $2::smallint[]) AS settled(id, importance)
+             WHERE memory.id = settled.id",
+        )
+        .bind(&ids)
+        .bind(&importances)
+        .bind(now)
+        .execute(&mut **transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        Ok(settled)
+    }
+
     /// 强化一条已有记忆：先把这一段时间的衰减落下来，再抬一档。
     ///
     /// 两步的顺序有讲究：**先衰减、再强化**。反过来的话，一条放了半年的记忆
     /// 会在被抬起来之后立刻按全部年龄掉一次，强化等于白做。
     ///
-    /// 三处细节都必须与 Core 的规则逐字对齐（`decayed_strength` /
-    /// `reinforced_strength`），否则"读出来的强度"和"库里落的强度"会走两条曲线：
+    /// **算式在 Core，不在这里。** 这条以前把 `decayed_strength` 与
+    /// `reinforced_strength` 各在 SQL 里重写了一遍（连同"保护线以上不衰减"
+    /// 那条判据）——两份实现就是两条会分叉的曲线，而分叉的表现只是"她有时忘得
+    /// 比该忘的快一点"。现在这里只做三件事：读出这一行、调 Core 的两个函数、
+    /// 写回。
     ///
-    /// 1. **衰减量按 `strength_updated_at` 算**，不从 `occurred_at` 起算——
-    ///    后者量的是内容有多旧，会让"很久以前发生、但最近被反复召回"的记忆
-    ///    按全部年龄一次抹掉。老行没有这一列时回退 `created_at`。
-    /// 2. **上界夹在加完之后**：`LEAST(max, decayed + gain)`，不是
-    ///    `LEAST(max, decayed) + gain`。后者能算出 120 这种越界值，撞上
-    ///    `importance BETWEEN 0 AND 100` 的检查约束，让强化**直接报错**。
-    /// 3. **过了保护线的记忆不衰减**：`decayed_strength` 对
-    ///    `MEMORY_PROTECTED_IMPORTANCE` 及以上是原样返回（"永远不该忘"），
-    ///    保留期清理那条批量衰减也用 `importance < protected` 把它们排除在外。
-    ///    这里若照常衰减，一条 85 的记忆被"强化"一次会掉到 62——越强化越忘。
+    /// 三个时刻的语义见 [`yunxi_core::decayed_strength`] 与 `MemoryStore::reinforce`
+    /// 的文档：衰减一律按 `strength_updated_at` 算（缺失时回退 `created_at`），
+    /// 绝不用 `occurred_at` 顶替。
     ///
     /// 作用域一起进 WHERE：`id` 是全局唯一的，但带上作用域能让"抬错人的记忆"
     /// 在 SQL 层面就不可能——那是 `MemoryStore` 端口的契约。
@@ -343,34 +394,58 @@ impl PostgresMemoryStore {
     ) -> Result<bool, MemoryStoreError> {
         let (scope_kind, scope_id) = super::schema::scope_parts(scope);
         let now = Utc::now();
-        let result = query(
-            "UPDATE yunxi_memories
-             SET importance = LEAST($5, CASE
-                     WHEN importance >= $8 THEN importance + $3
-                     ELSE GREATEST(0, ROUND(
-                              importance * EXP(
-                                  -0.6931471805599453
-                                  * EXTRACT(EPOCH FROM ($4 - COALESCE(strength_updated_at, created_at)))
-                                  / $6
-                              )
-                          )::int + $3)
-                 END),
-                 strength_updated_at = $4
+        let mut transaction = self.pool.begin().await.map_err(MemoryStoreError::storage)?;
+        let row = query(
+            "SELECT importance, COALESCE(strength_updated_at, created_at) AS baseline
+             FROM yunxi_memories
              WHERE id = $1 AND scope_kind = $2
-               AND scope_id IS NOT DISTINCT FROM $7",
+               AND scope_id IS NOT DISTINCT FROM $3
+             FOR UPDATE",
         )
         .bind(id.into_uuid())
         .bind(scope_kind)
-        .bind(i32::from(gain))
-        .bind(now)
-        .bind(i16::from(yunxi_core::MAX_MEMORY_IMPORTANCE))
-        .bind(memory_strength_half_life_seconds())
         .bind(scope_id)
-        .bind(protected_importance())
-        .execute(&self.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(MemoryStoreError::storage)?;
-        Ok(result.rows_affected() > 0)
+        let Some(row) = row else {
+            // 作用域对不上（或这条已经被删）：端口契约要求如实返回"没抬到"。
+            transaction
+                .commit()
+                .await
+                .map_err(MemoryStoreError::storage)?;
+            return Ok(false);
+        };
+        let importance = u8::try_from(
+            row.try_get::<i16, _>("importance")
+                .map_err(MemoryStoreError::storage)?
+                .clamp(0, i16::from(yunxi_core::MAX_MEMORY_IMPORTANCE)),
+        )
+        .unwrap_or(0);
+        let baseline: DateTime<Utc> = row.try_get("baseline").map_err(MemoryStoreError::storage)?;
+        let elapsed = now
+            .signed_duration_since(baseline)
+            .to_std()
+            .unwrap_or_default();
+        let decayed =
+            yunxi_core::decayed_strength(importance, elapsed, yunxi_core::TraceTuning::default());
+        let raised = yunxi_core::reinforced_strength(decayed, gain);
+        query(
+            "UPDATE yunxi_memories
+             SET importance = $2, strength_updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(id.into_uuid())
+        .bind(i16::from(raised))
+        .bind(now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(MemoryStoreError::storage)?;
+        transaction
+            .commit()
+            .await
+            .map_err(MemoryStoreError::storage)?;
+        Ok(true)
     }
 
     /// **记忆总数**（Core 的表）。
@@ -1228,6 +1303,80 @@ mod tests {
         MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
         MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
     };
+
+    /// **批量衰减也是 Core 的算式。**
+    ///
+    /// 维护那一轮会把"这段时间的衰减"落到 `importance` 上。它以前是 SQL 里的
+    /// 一份 `EXP(-ln2 × Δt / half_life)` 副本——与 `decayed_strength` 逐字重复的
+    /// 第二个 owner。现在算式归 Core，宿主只读行、算、写回；这条用例钉住那条路
+    /// 真的被走到了（而不是只在没有行需要重算时早返回）。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn bulk_decay_settles_through_the_core_formula() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                let id = MemoryId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let now = Utc::now();
+                let half_life_ago = now
+                    - chrono::Duration::from_std(
+                        yunxi_core::TraceTuning::default().memory_strength_half_life,
+                    )
+                    .expect("half life fits chrono");
+                // 内容很新（`occurred_at` 是现在），但强度时钟停在半年前——这正是
+                // "很久以前发生、但最近没被重新确认过"的那一条。
+                query(
+                    "INSERT INTO yunxi_memories
+                        (id, scope_kind, scope_id, kind, content, importance, tags,
+                         occurred_at, created_at, strength_updated_at)
+                     VALUES ($1, 'person', $2, 'fact', $3, 60, '[]', $4, $5, $5)",
+                )
+                .bind(id.into_uuid())
+                .bind(person_id.into_uuid())
+                .bind("批量衰减 fixture")
+                .bind(now)
+                .bind(half_life_ago)
+                .execute(&pool)
+                .await
+                .expect("fixture should persist");
+
+                store.cleanup(now).await.expect("cleanup should run");
+
+                let row = query("SELECT importance FROM yunxi_memories WHERE id = $1")
+                    .bind(id.into_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("fixture should survive");
+                let importance = row.try_get::<i16, _>("importance").expect("importance");
+                assert!(
+                    (29..=31).contains(&importance),
+                    "正好一个半衰期之后该是 30：实际 {importance}"
+                );
+            });
+    }
 
     /// **强化的写入语义：先按"强度时钟"衰减、再抬一档、最后推进那个时钟。**
     ///
