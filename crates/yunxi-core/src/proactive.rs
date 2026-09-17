@@ -619,6 +619,15 @@ impl ProactiveSystem {
                     affect,
                     personality: state.personality,
                     self_assurance: state.self_assurance,
+                    // **以下五项在这里恒为空**，因为这条路由宿主驱动，而宿主手里
+                    // 只有候选（`ProactiveCandidate`）与它自己的几个读数，没有
+                    // Core 的运行时状态。代价是明确的：主动开口时"她手上有没结算的
+                    // 预期"、"有没有没做完的目标"、"有没有正被激活的未结之事"、
+                    // "刚被现实打脸没有"这四个信号一律为 0，只有候选自带的
+                    // grounding / familiarity / curiosity / idle 与情绪（仅
+                    // social_energy）参与打分。要接上需要宿主把运行时句柄带进来
+                    // （或在 `ProactiveCandidate` 上补这几个信号），那是宿主侧的
+                    // 一轮改动，不是这里能补的。
                     relation: None,
                     activations: &[],
                     goals: &[],
