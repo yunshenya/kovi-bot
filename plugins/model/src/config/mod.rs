@@ -57,9 +57,7 @@ pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
-pub use executive::{
-    ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig, ExecutivePlanConfig,
-};
+pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
 pub use mind::MindConfig;
@@ -1077,8 +1075,9 @@ mod tests {
         // `[executive.confidence]`（读者是已被 `calibration.rs` 取代的
         // `executive::confidence`）、`[executive.attention_budget]`（唯一入口
         // `try_consume_attention` 从没有调用方）、`[executive.conflict]`
-        // （冲突那条线整体删除：没有生产端登记过任何一条冲突）。线上那份
-        // bot.conf.toml 还留着这三段，**加载必须照样成功**——否则一次二进制
+        // （冲突那条线整体删除：没有生产端登记过任何一条冲突）、`[executive.plan]`
+        // （计划那份投影同样没有生产端，端口与类型一起删了）。线上那份
+        // bot.conf.toml 还留着这几段，**加载必须照样成功**——否则一次二进制
         // 升级就会让已经在跑的部署起不来。
         let source = r#"
             [executive]
@@ -1100,6 +1099,8 @@ mod tests {
             [executive.conflict]
             threshold = 0.60
             max_active = 16
+            [executive.plan]
+            max_revisions = 3
         "#;
         let config = Config::builder()
             .add_source(config::File::from_str(source, FileFormat::Toml))

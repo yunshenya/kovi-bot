@@ -3,7 +3,7 @@
 //! These traits intentionally stop at Core domain values. PostgreSQL, Redis,
 //! migrations, and transaction policy belong to host infrastructure.
 
-use super::{ExecutiveSnapshot, Expectation, PlanState};
+use super::{ExecutiveSnapshot, Expectation};
 use crate::{ActionId, ConversationId, GoalId, PersonId};
 use std::error::Error as StdError;
 use std::future::Future;
@@ -107,13 +107,6 @@ pub trait ExecutiveStore: Send + Sync {
     ) -> ExecutiveStoreFuture<'a, ()>;
 
     fn erase<'a>(&'a self, scope: &'a ExecutiveScope) -> ExecutiveStoreFuture<'a, usize>;
-}
-
-pub trait PlanStore: Send + Sync {
-    fn create<'a>(&'a self, plan: &'a PlanState) -> ExecutiveStoreFuture<'a, PlanState>;
-    fn get(&self, id: super::PlanId) -> ExecutiveStoreFuture<'_, Option<PlanState>>;
-    fn update<'a>(&'a self, plan: &'a PlanState) -> ExecutiveStoreFuture<'a, PlanState>;
-    fn delete(&self, id: super::PlanId) -> ExecutiveStoreFuture<'_, bool>;
 }
 
 pub trait ExpectationStore: Send + Sync {

@@ -67,8 +67,6 @@ macro_rules! executive_id {
     };
 }
 
-executive_id!(PlanId);
-executive_id!(PlanStepId);
 executive_id!(ExpectationId);
 executive_id!(DecisionRecordId);
 
@@ -76,7 +74,6 @@ mod decision_record;
 mod expectation;
 mod outgoing;
 mod persistence;
-mod plan;
 mod policy;
 mod snapshot;
 
@@ -95,12 +92,7 @@ pub use expectation::{
 pub use outgoing::OutgoingSource;
 pub use persistence::{
     DecisionRecordPersistence, ExecutivePersistenceError, ExecutiveScope, ExecutiveStore,
-    ExecutiveStoreFuture, ExpectationStore, PlanStore,
-};
-pub use plan::{
-    MAX_PLAN_REVISIONS, MAX_PLAN_STEPS, PlanError, PlanRevision, PlanSnapshot, PlanStaleReason,
-    PlanState, PlanStatus, PlanStep, PlanStepKind, PlanStepStatus, PlanValidationError,
-    RetryPolicy,
+    ExecutiveStoreFuture, ExpectationStore,
 };
 pub use policy::{ExecutivePolicy, ExecutivePolicyError};
 pub use snapshot::{

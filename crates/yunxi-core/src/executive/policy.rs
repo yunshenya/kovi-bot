@@ -16,11 +16,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const DEFAULT_MAX_PLAN_REVISIONS: u8 = 3;
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ExecutivePolicy {
-    pub max_plan_revisions: u8,
     pub decision_record_limit: usize,
     pub expectation_limit: usize,
 }
@@ -28,7 +25,6 @@ pub struct ExecutivePolicy {
 impl Default for ExecutivePolicy {
     fn default() -> Self {
         Self {
-            max_plan_revisions: DEFAULT_MAX_PLAN_REVISIONS,
             decision_record_limit: 32,
             expectation_limit: 8,
         }
@@ -37,11 +33,6 @@ impl Default for ExecutivePolicy {
 
 impl ExecutivePolicy {
     pub fn validate(self) -> Result<(), ExecutivePolicyError> {
-        if self.max_plan_revisions == 0 || self.max_plan_revisions > 16 {
-            return Err(ExecutivePolicyError::InvalidBound {
-                field: "max_plan_revisions",
-            });
-        }
         if self.decision_record_limit == 0 || self.decision_record_limit > 256 {
             return Err(ExecutivePolicyError::InvalidBound {
                 field: "decision_record_limit",
@@ -69,13 +60,6 @@ mod tests {
     #[test]
     fn every_bound_is_rejected_at_the_policy_layer() {
         for (policy, field) in [
-            (
-                ExecutivePolicy {
-                    max_plan_revisions: 0,
-                    ..ExecutivePolicy::default()
-                },
-                "max_plan_revisions",
-            ),
             (
                 ExecutivePolicy {
                     decision_record_limit: 0,

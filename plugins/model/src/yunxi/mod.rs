@@ -1177,7 +1177,6 @@ pub(crate) fn executive_status_report() -> String {
         return "Yunxi Executive 状态\n加载状态：尚未安装".to_owned();
     };
     let snapshot = controller.snapshot();
-    let policy = controller.policy();
     let capability = &snapshot.cognitive_capability;
     let intrinsic = intrinsic_runtime::get();
     let (queue, inferences, vision_inferences, failures, fallbacks) = intrinsic
@@ -1216,7 +1215,7 @@ pub(crate) fn executive_status_report() -> String {
         },
     );
     bound_status_report(format!(
-        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}\n策略：max_plan_revisions={}",
+        "Yunxi Executive 状态\n版本：{}\n当前/偏好 tier：{}/{}\nIntrinsic：health={:?} text={} vision={} version={} adapter={} manifest={}\nStrong：{}\n队列/指标：{}；text={} vision={} failures={} fallbacks={}\n期待({})：pending-only metadata\n最近决策({}) tags：{}\n反思：{}",
         snapshot.version,
         capability.current_tier,
         capability.preferred_tier,
@@ -1248,7 +1247,6 @@ pub(crate) fn executive_status_report() -> String {
         snapshot.recent_decisions.len(),
         decision_tags,
         reflection,
-        policy.max_plan_revisions,
     ))
 }
 

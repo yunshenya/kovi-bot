@@ -168,9 +168,6 @@ influence_mode = "active"
 enabled = true
 shadow_mode = true
 
-[executive.plan]
-max_revisions = 3
-
 [executive.expectation]
 max_pending_per_scope = 8
 

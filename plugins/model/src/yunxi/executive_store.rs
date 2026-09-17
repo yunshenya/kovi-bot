@@ -17,11 +17,9 @@ use sqlx_postgres::{PgPool, Postgres};
 use yunxi_core::{
     DecisionRecord, DecisionRecordPersistence, ExecutivePersistenceError, ExecutiveScope,
     ExecutiveSnapshot, ExecutiveStore, ExecutiveStoreFuture, Expectation, ExpectationStore,
-    PlanState, PlanStore,
 };
 
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
-const MAX_PLAN_BYTES: usize = 128 * 1024;
 const MAX_EXPECTATION_BYTES: usize = 16 * 1024;
 const MAX_DECISION_BYTES: usize = 32 * 1024;
 const MAX_LIST_LIMIT: usize = 128;
@@ -1161,135 +1159,6 @@ impl ExecutiveStore for PostgresExecutiveStore {
     }
 }
 
-impl PlanStore for PostgresExecutiveStore {
-    fn create<'a>(&'a self, plan: &'a PlanState) -> ExecutiveStoreFuture<'a, PlanState> {
-        Box::pin(self.create_plan(plan, &ExecutiveScope::Global))
-    }
-
-    fn get(&self, id: yunxi_core::PlanId) -> ExecutiveStoreFuture<'_, Option<PlanState>> {
-        Box::pin(async move {
-            let row = query(
-                "SELECT scope_key, scope_kind, scope_id, payload
-                 FROM yunxi_plans WHERE id = $1",
-            )
-            .bind(id.into_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            row_scope(&row)?;
-            let value: Value = row
-                .try_get("payload")
-                .map_err(ExecutivePersistenceError::storage)?;
-            decode_value(value, MAX_PLAN_BYTES, "plan").map(Some)
-        })
-    }
-
-    fn update<'a>(&'a self, plan: &'a PlanState) -> ExecutiveStoreFuture<'a, PlanState> {
-        Box::pin(async move {
-            plan.validate()
-                .map_err(|error| invalid(error.to_string()))?;
-            let value = encode_value(plan, MAX_PLAN_BYTES, "plan")?;
-            let version = checked_i64(plan.version, "plan version")?;
-            let current_step = checked_i32(plan.current_step, "plan current step")?;
-            let mut transaction = self
-                .pool
-                .begin()
-                .await
-                .map_err(ExecutivePersistenceError::storage)?;
-            let row = query(
-                "SELECT scope_key, scope_kind, scope_id
-                 FROM yunxi_plans WHERE id = $1",
-            )
-            .bind(plan.id.into_uuid())
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-            let Some(row) = row else {
-                return Err(ExecutivePersistenceError::NotFound);
-            };
-            let parts = row_scope(&row)?;
-            lock_scope_owner_for_write(&mut transaction, &parts).await?;
-            let stored = query(
-                "SELECT scope_key, scope_kind, scope_id, version
-                 FROM yunxi_plans WHERE id = $1 FOR UPDATE",
-            )
-            .bind(plan.id.into_uuid())
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-            let Some(stored) = stored else {
-                return Err(ExecutivePersistenceError::NotFound);
-            };
-            let stored_parts = row_scope(&stored)?;
-            if stored_parts.key != parts.key {
-                return Err(ExecutivePersistenceError::Conflict);
-            }
-            let stored_version = stored
-                .try_get::<i64, _>("version")
-                .map_err(ExecutivePersistenceError::storage)?;
-            let stored_version = u64::try_from(stored_version)
-                .map_err(|_| invalid("stored plan version is negative"))?;
-            if stored_version > plan.version {
-                return Err(ExecutivePersistenceError::Conflict);
-            }
-            update_plan_in_transaction(
-                &mut transaction,
-                plan,
-                &parts,
-                value,
-                version,
-                current_step,
-            )
-            .await?;
-            transaction
-                .commit()
-                .await
-                .map_err(ExecutivePersistenceError::storage)?;
-            Ok(plan.clone())
-        })
-    }
-
-    fn delete(&self, id: yunxi_core::PlanId) -> ExecutiveStoreFuture<'_, bool> {
-        Box::pin(async move {
-            let mut transaction = self
-                .pool
-                .begin()
-                .await
-                .map_err(ExecutivePersistenceError::storage)?;
-            let row = query(
-                "SELECT scope_key, scope_kind, scope_id
-                 FROM yunxi_plans WHERE id = $1",
-            )
-            .bind(id.into_uuid())
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(ExecutivePersistenceError::storage)?;
-            let Some(row) = row else {
-                transaction
-                    .commit()
-                    .await
-                    .map_err(ExecutivePersistenceError::storage)?;
-                return Ok(false);
-            };
-            let parts = row_scope(&row)?;
-            lock_scope_owner_for_write(&mut transaction, &parts).await?;
-            let result = query("DELETE FROM yunxi_plans WHERE id = $1")
-                .bind(id.into_uuid())
-                .execute(&mut *transaction)
-                .await
-                .map_err(ExecutivePersistenceError::storage)?;
-            transaction
-                .commit()
-                .await
-                .map_err(ExecutivePersistenceError::storage)?;
-            Ok(result.rows_affected() == 1)
-        })
-    }
-}
-
 impl ExpectationStore for PostgresExecutiveStore {
     fn create<'a>(&'a self, expectation: &'a Expectation) -> ExecutiveStoreFuture<'a, Expectation> {
         Box::pin(async move {
@@ -1504,142 +1373,7 @@ impl DecisionRecordPersistence for PostgresExecutiveStore {
     }
 }
 
-async fn create_plan_with_scope(
-    store: &PostgresExecutiveStore,
-    plan: &PlanState,
-    scope: &ExecutiveScope,
-) -> Result<PlanState, ExecutivePersistenceError> {
-    plan.validate()
-        .map_err(|error| invalid(error.to_string()))?;
-    let value = encode_value(plan, MAX_PLAN_BYTES, "plan")?;
-    let parts = scope_parts(scope)?;
-    let version = checked_i64(plan.version, "plan version")?;
-    let current_step = checked_i32(plan.current_step, "plan current step")?;
-    let mut transaction = store
-        .pool
-        .begin()
-        .await
-        .map_err(ExecutivePersistenceError::storage)?;
-    lock_scope_owner_for_write(&mut transaction, &parts).await?;
-    let result = query(
-        r#"INSERT INTO yunxi_plans
-           (id, scope_key, scope_kind, scope_id, goal_id, status, current_step, version, revision_count,
-            payload, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (id) DO NOTHING"#,
-    )
-    .bind(plan.id.into_uuid())
-    .bind(&parts.key)
-    .bind(parts.kind)
-    .bind(parts.id)
-    .bind(plan.goal_id.into_uuid())
-    .bind(enum_text(&plan.status)?)
-    .bind(current_step)
-    .bind(version)
-    .bind(i16::from(plan.revision_count))
-    .bind(value)
-    .bind(plan.created_at)
-    .bind(plan.updated_at)
-    .execute(&mut *transaction)
-    .await
-    .map_err(ExecutivePersistenceError::storage)?;
-    if result.rows_affected() == 0 {
-        return Err(ExecutivePersistenceError::Conflict);
-    }
-    insert_plan_steps(&mut transaction, plan).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(ExecutivePersistenceError::storage)?;
-    Ok(plan.clone())
-}
-
-impl PostgresExecutiveStore {
-    async fn create_plan(
-        &self,
-        plan: &PlanState,
-        scope: &ExecutiveScope,
-    ) -> Result<PlanState, ExecutivePersistenceError> {
-        create_plan_with_scope(self, plan, scope).await
-    }
-}
-
-async fn update_plan_in_transaction(
-    transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
-    plan: &PlanState,
-    parts: &ScopeParts,
-    value: Value,
-    version: i64,
-    current_step: i32,
-) -> Result<(), ExecutivePersistenceError> {
-    let result = query(
-        r#"UPDATE yunxi_plans
-           SET scope_kind = $3, scope_id = $4, goal_id = $5, status = $6,
-               current_step = $7, version = $8, revision_count = $9,
-               payload = $10, created_at = $11, updated_at = $12
-           WHERE id = $1 AND scope_key = $2"#,
-    )
-    .bind(plan.id.into_uuid())
-    .bind(&parts.key)
-    .bind(parts.kind)
-    .bind(parts.id)
-    .bind(plan.goal_id.into_uuid())
-    .bind(enum_text(&plan.status)?)
-    .bind(current_step)
-    .bind(version)
-    .bind(i16::from(plan.revision_count))
-    .bind(value)
-    .bind(plan.created_at)
-    .bind(plan.updated_at)
-    .execute(&mut **transaction)
-    .await
-    .map_err(ExecutivePersistenceError::storage)?;
-    if result.rows_affected() != 1 {
-        return Err(ExecutivePersistenceError::Conflict);
-    }
-    replace_plan_steps(transaction, plan).await
-}
-
-async fn insert_plan_steps(
-    transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
-    plan: &PlanState,
-) -> Result<(), ExecutivePersistenceError> {
-    for (index, step) in plan.steps.iter().enumerate() {
-        let kind = serde_json::to_value(&step.kind).map_err(ExecutivePersistenceError::storage)?;
-        query(
-            r#"INSERT INTO yunxi_plan_steps
-               (plan_id, step_index, step_id, kind, status, expected_result, max_attempts, backoff_seconds)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
-        )
-        .bind(plan.id.into_uuid())
-        .bind(checked_i32(index, "plan step index")?)
-        .bind(step.id.into_uuid())
-        .bind(kind)
-        .bind(enum_text(&step.status)?)
-        .bind(step.expected_result.map(|id| id.into_uuid()))
-        .bind(i16::from(step.retry_policy.max_attempts))
-        .bind(checked_i64(
-            step.retry_policy.backoff_seconds,
-            "plan step backoff",
-        )?)
-        .execute(&mut **transaction)
-        .await
-        .map_err(ExecutivePersistenceError::storage)?;
-    }
-    Ok(())
-}
-
-async fn replace_plan_steps(
-    transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
-    plan: &PlanState,
-) -> Result<(), ExecutivePersistenceError> {
-    query("DELETE FROM yunxi_plan_steps WHERE plan_id = $1")
-        .bind(plan.id.into_uuid())
-        .execute(&mut **transaction)
-        .await
-        .map_err(ExecutivePersistenceError::storage)?;
-    insert_plan_steps(transaction, plan).await
-}
+impl PostgresExecutiveStore {}
 
 async fn insert_or_update_expectation_in_transaction(
     transaction: &mut sqlx_core::transaction::Transaction<'_, Postgres>,
@@ -2057,15 +1791,6 @@ where
         .map_err(|_| invalid(format!("{label} exceeds the PostgreSQL BIGINT boundary")))
 }
 
-fn checked_i32<T>(value: T, label: &str) -> Result<i32, ExecutivePersistenceError>
-where
-    T: TryInto<i32>,
-{
-    value
-        .try_into()
-        .map_err(|_| invalid(format!("{label} exceeds the PostgreSQL INTEGER boundary")))
-}
-
 fn checked_usize(value: u64, label: &str) -> Result<usize, ExecutivePersistenceError> {
     usize::try_from(value).map_err(|_| invalid(format!("{label} exceeds the host usize boundary")))
 }
@@ -2195,13 +1920,6 @@ impl ValidateValue for ExecutiveSnapshot {
     }
 }
 
-impl ValidateValue for PlanState {
-    fn validate_value(&self, label: &str) -> Result<(), ExecutivePersistenceError> {
-        self.validate()
-            .map_err(|reason| invalid(format!("stored {label} is invalid: {reason}")))
-    }
-}
-
 impl ValidateValue for Expectation {
     fn validate_value(&self, label: &str) -> Result<(), ExecutivePersistenceError> {
         self.validate()
@@ -2230,8 +1948,7 @@ mod tests {
     use yunxi_core::{
         ActionId, ConversationId, DecisionDisposition, DecisionRecord, DecisionRecordPersistence,
         EventId, ExecutivePersistenceError, ExecutiveScope, ExecutiveSnapshot, ExecutiveStore,
-        Expectation, ExpectationStore, GoalId, PersonId, PlanId, PlanState, PlanStatus, PlanStep,
-        PlanStepKind, PlanStore,
+        Expectation, ExpectationStore, GoalId, PersonId,
     };
 
     struct TestDatabase {
@@ -2302,16 +2019,6 @@ mod tests {
             version,
             ..ExecutiveSnapshot::default()
         }
-    }
-
-    fn plan(now: chrono::DateTime<Utc>) -> PlanState {
-        PlanState::new(
-            PlanId::new(),
-            GoalId::new(),
-            vec![PlanStep::new(PlanStepKind::Observe)],
-            now,
-        )
-        .expect("fixture plan should be valid")
     }
 
     /// 一个合法的待结算预期：当"让两份快照内容不同"的道具用。
@@ -2514,34 +2221,6 @@ mod tests {
                     .expect("conversation snapshot should load"),
                 Some(conversation_snapshot)
             );
-
-            let mut stored_plan = plan(now);
-            let created_plan = PlanStore::create(&store, &stored_plan)
-                .await
-                .expect("plan should persist");
-            assert_eq!(
-                PlanStore::get(&store, created_plan.id)
-                    .await
-                    .expect("plan should load"),
-                Some(created_plan.clone())
-            );
-            stored_plan = created_plan.clone();
-            stored_plan.version = 2;
-            stored_plan.status = PlanStatus::Active;
-            stored_plan
-                .activate(now + Duration::seconds(1))
-                .expect("fixture plan should activate");
-            let updated_plan = PlanStore::update(&store, &stored_plan)
-                .await
-                .expect("plan update should persist");
-            assert_eq!(updated_plan.version, 2);
-            let step_count: i64 =
-                query_scalar("SELECT COUNT(*) FROM yunxi_plan_steps WHERE plan_id = $1")
-                    .bind(created_plan.id.into_uuid())
-                    .fetch_one(&database.pool)
-                    .await
-                    .expect("plan steps should be durable");
-            assert_eq!(step_count, 1);
 
             let mut expectation = Expectation::new(
                 ActionId::new(),

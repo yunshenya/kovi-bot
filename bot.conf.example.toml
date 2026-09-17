@@ -396,9 +396,6 @@ enabled = true
 # Standard 以下）。
 shadow_mode = false
 
-[executive.plan]
-max_revisions = 3
-
 [executive.expectation]
 max_pending_per_scope = 8
 

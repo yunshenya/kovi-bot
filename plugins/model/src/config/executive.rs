@@ -7,15 +7,8 @@ use yunxi_core::ExecutivePolicy;
 pub struct ExecutiveConfig {
     enabled: bool,
     shadow_mode: bool,
-    plan: ExecutivePlanConfig,
     expectation: ExecutiveExpectationConfig,
     decision_record: ExecutiveDecisionRecordConfig,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
-#[serde(default)]
-pub struct ExecutivePlanConfig {
-    max_revisions: u8,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
@@ -35,16 +28,9 @@ impl Default for ExecutiveConfig {
         Self {
             enabled: true,
             shadow_mode: true,
-            plan: ExecutivePlanConfig::default(),
             expectation: ExecutiveExpectationConfig::default(),
             decision_record: ExecutiveDecisionRecordConfig::default(),
         }
-    }
-}
-
-impl Default for ExecutivePlanConfig {
-    fn default() -> Self {
-        Self { max_revisions: 3 }
     }
 }
 
@@ -64,10 +50,6 @@ impl Default for ExecutiveDecisionRecordConfig {
 
 impl ExecutiveConfig {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            (1..=16).contains(&self.plan.max_revisions),
-            "executive.plan.max_revisions 必须在 1..=16"
-        );
         ensure!(
             (1..=64).contains(&self.expectation.max_pending_per_scope),
             "executive.expectation.max_pending_per_scope 必须在 1..=64"
@@ -92,7 +74,6 @@ impl ExecutiveConfig {
     #[must_use]
     pub const fn policy(&self) -> ExecutivePolicy {
         ExecutivePolicy {
-            max_plan_revisions: self.plan.max_revisions,
             decision_record_limit: self.decision_record.recent_limit,
             expectation_limit: self.expectation.max_pending_per_scope,
         }
