@@ -164,3 +164,25 @@ Executive → Decision`。
 
 *配套：`yunxi-core-v2-design-vs-current.md`（设计 vs 现状逐项对照）·
 `yunxi-core-architecture-current.svg`（现状架构图）· `code-review-2026-09-17-yunxi-core-full.md`（评审）。*
+
+---
+
+## 11. 删掉之后会断哪根线，断在哪里，要接回哪里（2026-09-18 补）
+
+第 1–8 节算的是"要动多少行"；这一节算的是"**删完之后图上的线还剩几根**"。
+每删一个模块，都有若干连线随之消失，而**它们承载的不变量必须有人接手**——否则线断了、
+行为静默改变，测试还全绿。
+
+| 删什么 | 会断的线 | 不变量现在挂在哪 | 要接回哪里 |
+|---|---|---|---|
+| `planner` | `expression →（单向门）→ planner → model` 这条**唯一模型调用链** | "判沉默则模型一次都不被调用"（`runtime` 的门 + `Planner::plan` 被调点，两者相邻） | 接进 executive 时，**门与被调点必须写在同一处**，否则这条不变量会碎在两次跳转之间 |
+| `planner` | `world_model / mind / memory / cognition → planner`（~20 条水合线） | `PlannerInput` 的各个上限常量 | 契约搬家时上限要跟着走（评审已发现其中 6 个向量**零上限**，别把缺口一起搬过去） |
+| `arbiter` | `planner → arbiter → action/delivery`（唯一出向链） | 幂等键去重（"不重复发可见消息"）、限频/冷却、`ExecutionTimer` fail-closed | 并入 executive 后，幂等表与**预期账本共享锁**——这条要重新设计，不是搬家 |
+| `proactive` | `proactive → expression`（共用动机词汇） | `ProactiveSilenceReason` 与 `ExpressionSilenceReason` 两套 | 合并成一套，否则"她没开口"会有两种说法 |
+| `working_state` | `event → state.working → runtime.kernel`（水合线） | `is_snapshot_stale` 的版本语义（评审已发现 LRU 淘汰后版本回到 1） | 合并后版本概念更易混，**建议不删** |
+| `expectation` | `expectation → prediction_error →（触发状态更新）→ state_transition` | 误差的源头：**没有预期就没有误差** | **不能删**。v2 图自己画着这条链，与"删 expectation"的建议矛盾 |
+| `Thought` / `SelfModel` | `thought → attention / working_memory`、`self_model → PersonalityFactors → expression` | 表达的人格分量、注意的念头来源 | **不删**（用户 2026-09-18 拍板） |
+
+**一句话**：真正"删了就断、且没人接手"的线只有两类——**唯一模型调用链**（`expression → planner → model`）
+与**误差源头链**（`expectation → prediction_error → state_transition`）。前者的门必须在搬家时
+与被调点写在一起；后者**根本不该删**。

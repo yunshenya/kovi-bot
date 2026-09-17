@@ -126,6 +126,44 @@ v9 自治治理、v10 学习适应这几份后续设计，**实现是它们叠�
 
 ---
 
+## 8. 箭头层对照：v2 画的线，实现里有几根（2026-09-18 补）
+
+前面几节比的是**模块**；这一节比**连线**。凡是"设计里画了、实现里没有"的，都单列出来——
+它们才是"改完之后要接回哪里"的清单。
+
+| v2 画的线 | 实现里 | 判定 |
+|---|---|---|
+| `event → intent → attention → channel`（感知层单向链） | `event`/`attention` 有；**`intent` 不在这条链上**（它是模型输出的动作意图，在决策侧） | **缺前半段** |
+| 感知层 ─→ 认知状态层（横向汇聚） | 感知直接落到 `world`/`state.working`，**没有"认知状态层"这个汇聚点** | **缺** |
+| 认知状态层 ─→ 预测与世界模型 | 方向相反且绕路：`world.snapshot → runtime.kernel`（水合）→ planner | **缺** |
+| `cognitive_state` 容器内含 affect / relation / attention / working_memory | 四者**不在一个容器里**：affect/relation 在 `planner.rs`，attention 与 working_memory 各自独立 | **缺（容器）** |
+| `world_model → expectation` | `Expectation` 住在 `executive/`（决策账本），**不在 world_model 之下** | **缺** |
+| `expectation ↓ prediction_error` | **有**（预期结算成误差） | ✅ |
+| `prediction_error ─（触发状态更新）→ state_transition` | **有**（`drives_affect` / `moves_affect`：误差驱动情绪、关系、校准） | ✅ |
+| `memory_trace ⇢ encoding`（**虚线**） | `encoding` 不是独立模块，是 `memory.rs::EncodingStrength` | ✅（以类型形式） |
+| `consolidation → long_term_memory` | **有，而且是两条**：痕迹巩固（`memory_trace`）+ 心智巩固（`mind/consolidation`） | ✅ 加倍 |
+| 记忆层 ↕ 动机与目标层 | **缺**（记忆不直接改目标） | **缺** |
+| 记忆层 ↕ 表达驱动层 | **有**（念头→注意、未结之事→表达压力） | ✅ |
+| 记忆层 ↕ 执行层 | **缺直接线**（记忆只经 planner 的输入影响决策） | **缺** |
+| 状态转换/归纳器 ↕ 能力层 | **缺**（`model`/`act` 不参与状态转移） | **缺** |
+| `executive →（决策结果）speak / wait / silence` | **有，而且更强**（`ExpressionDecision` 说/等/沉默） | ✅ |
+| `model → action`（模型直接驱动行动） | **没有，而且是故意没有**：`model` 与 `action` 之间隔着 `planner` + `arbiter`；表达判定为沉默时模型**一次都不被调用** | **设计这条是错的**（应当保持缺） |
+| 感知层 ↓ 记忆系统、认知状态层 ↓ 记忆系统 | **有**（事件进工作状态/观察账本，痕迹从经历里攒） | ✅ |
+| `decay & reinforcement ↓ 反思节拍` | **有**（`TickKind::Reflection` 结算痕迹） | ✅ |
+| 执行层 ↓ 运行时、能力层 ↓ 运行时 | **有**（`driver → runtime.kernel`） | ✅ |
+| 支撑模块 ⇄ 外部能力 | **有**（`channel` / `ports` 就是宿主接缝） | ✅ |
+
+**反向（实现有、v2 没有的线，且都是承重的）**：`expression → planner`（**单一模型调用点**，
+而且是**单向门**：判沉默则模型不被调用）、`runtime.kernel → 其余各层`（编排）、
+`turn_gate → planner`、`mind.consolidation → belief / preference / interest / agenda`、
+`calibration → expression`（自评影响人格分量）、`thought → attention / working_memory`。
+
+**一条自相矛盾**：v2 一边画着 `prediction_error ─（事实化）→ 触发状态更新 → state_transition`
+这条链，一边在右下角建议**删掉 `expectation`**。可误差正是从预期结算出来的——
+删了预期，这条链就断了源头。**两者不能同时成立**，今天的实现选择了留预期（并把它升格成核心四要素之一）。
+
+---
+
 ## 7. 图上那份"建议"里，现在仍然值得做的一件事
 
 图右下「其他注意点」写着"先保证证据归集"。这一条放到今天仍然成立，而且**当前实现里正好有一批
