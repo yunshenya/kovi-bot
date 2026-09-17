@@ -116,8 +116,15 @@ pub struct Situation {
 }
 
 impl Situation {
+    /// 组装一条情境记录：只做逐字段的规范化（文本校验、去重、夹取），
+    /// **不做整体校验**。
+    ///
+    /// 为什么把这一步单独拎出来：整体校验里有"终态必须有结束时间、非终态不能有结束
+    /// 时间"这条**跨字段**判据，而 `new` 与 `restore` 要在不同的时刻填
+    /// `ended_at`/`updated_at`/`version`。先走 `new` 再补字段的写法，会让持久化记录在
+    /// `ended_at` 填回去之前就被校验一次——那正是 `restore` 曾经对终态必然失败的根因。
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn assemble(
         id: super::SituationId,
         kind: SituationKind,
         state: SituationState,
@@ -130,7 +137,7 @@ impl Situation {
         confidence: f32,
         started_at: DateTime<Utc>,
     ) -> Result<Self, WorldValidationError> {
-        let situation = Self {
+        Ok(Self {
             id,
             kind,
             state,
@@ -148,13 +155,48 @@ impl Situation {
             updated_at: started_at,
             ended_at: None,
             version: 1,
-        };
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: super::SituationId,
+        kind: SituationKind,
+        state: SituationState,
+        detail: Option<String>,
+        participants: Vec<EntityId>,
+        persons: Vec<PersonId>,
+        conversation_id: Option<ConversationId>,
+        related_goals: Vec<GoalId>,
+        related_open_loops: Vec<OpenLoopId>,
+        confidence: f32,
+        started_at: DateTime<Utc>,
+    ) -> Result<Self, WorldValidationError> {
+        let situation = Self::assemble(
+            id,
+            kind,
+            state,
+            detail,
+            participants,
+            persons,
+            conversation_id,
+            related_goals,
+            related_open_loops,
+            confidence,
+            started_at,
+        )?;
         situation.validate()?;
         Ok(situation)
     }
 
     /// Restore a persisted situation (adapter use): validates the whole
     /// record including terminal-state consistency.
+    ///
+    /// **持久化字段必须先填回去，再做整体校验。** "终态必须有结束时间"与"非终态不能
+    /// 有结束时间"是跨字段判据，而 `ended_at` 只存在于持久化记录里；借道按
+    /// `ended_at = None` 组装的 `new` 会让任何 `Completed`/`Failed`/`Expired` 的行
+    /// 必然重建失败。宿主 `load_world` 又对每一行用 `?`，于是一行终态就让**整份**世界
+    /// 模型装载失败、内存退回空世界，下一次整表重写把持久化世界清空。
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         id: super::SituationId,
@@ -172,7 +214,7 @@ impl Situation {
         ended_at: Option<DateTime<Utc>>,
         version: u64,
     ) -> Result<Self, WorldValidationError> {
-        let mut situation = Self::new(
+        let mut situation = Self::assemble(
             id,
             kind,
             state,
@@ -758,5 +800,96 @@ mod tests {
         )
         .expect("proposal");
         assert!(situation.apply_transition(&contradicting).is_err());
+    }
+
+    /// `restore` 必须能把**终态**情境原样重建回来。
+    ///
+    /// 这条守的是一次真实的不可逆事故：`restore` 曾经借道 `new`，而 `new` 按
+    /// `ended_at = None` 组装并**立刻**校验（终态要求有结束时间），于是任何
+    /// `Completed`/`Failed`/`Expired` 的行都必然重建失败；宿主 `load_world` 又对每一
+    /// 行用 `?`，一行终态就让整份世界模型装载失败、内存退回空世界，下一次整表重写把
+    /// 持久化世界清空。终态行是现实存在的：`expire_stale_situations` 会产出 `Expired`，
+    /// `prune_expired` 还刻意把终态保留一个宽限窗口。
+    #[test]
+    fn restore_rebuilds_terminal_situations_instead_of_rejecting_them() {
+        let started = Utc::now() - chrono::Duration::hours(2);
+        let updated = started + chrono::Duration::hours(1);
+        let ended = updated + chrono::Duration::minutes(5);
+        for state in [
+            SituationState::Completed,
+            SituationState::Failed,
+            SituationState::Expired,
+        ] {
+            let restored = Situation::restore(
+                super::super::SituationId::new(),
+                SituationKind::FutureEvent,
+                state,
+                Some("面试".into()),
+                vec![],
+                vec![PersonId::new()],
+                None,
+                vec![GoalId::new()],
+                vec![OpenLoopId::new()],
+                0.6,
+                started,
+                updated,
+                Some(ended),
+                7,
+            )
+            .unwrap_or_else(|error| panic!("{state:?} 必须能重建: {error}"));
+            assert_eq!(restored.state(), state);
+            assert_eq!(restored.ended_at(), Some(ended));
+            assert_eq!(restored.updated_at(), updated);
+            assert_eq!(restored.version(), 7);
+        }
+
+        // 非终态行照旧能重建，且 `ended_at` 必须仍为空。
+        let active = Situation::restore(
+            super::super::SituationId::new(),
+            SituationKind::FutureEvent,
+            SituationState::InProgress,
+            None,
+            vec![],
+            vec![],
+            None,
+            vec![],
+            vec![],
+            0.4,
+            started,
+            updated,
+            None,
+            3,
+        )
+        .expect("在途情境必须能重建");
+        assert_eq!(active.ended_at(), None);
+        assert_eq!(active.version(), 3);
+    }
+
+    /// 跨字段一致性仍然 fail-closed：终态缺结束时间、非终态带结束时间都要拒绝。
+    /// `restore` 的修复不能把这条判据一起放松掉。
+    #[test]
+    fn restore_still_rejects_inconsistent_terminal_records() {
+        let started = Utc::now() - chrono::Duration::hours(2);
+        let restore = |state, ended_at| {
+            Situation::restore(
+                super::super::SituationId::new(),
+                SituationKind::FutureEvent,
+                state,
+                None,
+                vec![],
+                vec![],
+                None,
+                vec![],
+                vec![],
+                0.4,
+                started,
+                started,
+                ended_at,
+                1,
+            )
+        };
+        assert!(restore(SituationState::Completed, None).is_err());
+        assert!(restore(SituationState::InProgress, Some(started)).is_err());
+        assert!(restore(SituationState::OutcomeUnknown, Some(started)).is_err());
     }
 }
