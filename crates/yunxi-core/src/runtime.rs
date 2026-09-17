@@ -3728,16 +3728,20 @@ impl CognitiveRuntime {
                     }
                 )
                 || replay_terminal == Some(crate::arbiter::AdmittedTerminal::Failed);
-            // 只有"真的往人面前送"的那个动作才决定这条到期线索结不结。工具成功
-            // 不是投递成功：它之后还有一轮可见回复，线索要等那一轮。
-            if due_open_loop.is_some() && terminal_non_success {
-                due_terminal_non_success = true;
-            }
+            // 只有"真的往人面前送"的那个动作才决定这条到期线索结不结。
+            //
+            // 两半都要按这条判据：工具成功不是投递成功（它之后还有一轮可见回复，
+            // 线索要等那一轮），**工具失败也不是投递失败**——同批里一个失败的工具
+            // 曾经会把一条已经送到人面前的提醒判成"这轮没办成"，于是刚发出去的
+            // 提醒又被重排一遍。
             if due_open_loop.is_some() && action_delivers_to_target(&proposed) {
                 // 真的有一个"送到人面前"的动作：它的结果决定这条线索结不结。
                 due_delivery_attempted = true;
                 if terminal_non_success || !delivery_succeeded {
                     all_due_deliveries_succeeded = false;
+                }
+                if terminal_non_success {
+                    due_terminal_non_success = true;
                 }
             }
             if matches!(&proposed, crate::ProposedAction::Act(_)) {
@@ -3844,6 +3848,9 @@ impl CognitiveRuntime {
             self.enqueue_tool_follow_up(tool_follow_up, &mut feedback);
         }
         if due_open_loop.is_some() && due_terminal_non_success {
+            // 有一次**投递**终态失败（工具的成败不算）：这条线索这一轮没办成。
+            // 按本模块既定政策，终态失败之后不再自动重排——关掉调度租约、
+            // 线索保持打开，不反复打扰对方。
             self.defer_due_open_loop_without_schedule(&input, applied_state_updates)
                 .await?;
         } else if deferred_due_resolution.is_some() {
@@ -4610,6 +4617,14 @@ impl CognitiveRuntime {
         Ok(())
     }
 
+    /// 这一轮没能把到期线索送到人面前：关掉它的调度租约、让线索保持打开。
+    ///
+    /// `defer(id, None, ..)` 会把 `due_at` 清成 NULL，而 `claim_due` 要求
+    /// `due_at IS NOT NULL`——也就是**不再自动重排**。这是本模块的既定政策
+    /// （`due_*_is_unscheduled_and_not_dispatched_again` 那一组测试钉着它）：
+    /// 一次提醒送不到就不再自动重试，避免反复打扰对方；线索本身仍然开着，
+    /// 她想起来时还看得见它。它**不等于**结案：结案另有判据（真的送达过），
+    /// 见 [`Self::resolve_due_open_loop`]。
     async fn defer_due_open_loop_without_schedule(
         &mut self,
         input: &PlannerInput,
@@ -4994,6 +5009,15 @@ fn due_open_loop_id(event: &WorldEvent) -> Option<crate::OpenLoopId> {
 #[must_use]
 pub fn planned_action_idempotency_key(event: &WorldEvent, intent_index: usize) -> String {
     if let Some(open_loop_id) = due_open_loop_id(event) {
+        // 到期线索的键**故意不含 `event.id()`**：同一条线索的键在它的整个生命周期
+        // 里是稳定的，这样"宿主因为容量丢弃后重试、或租约过期后被 `recover_stale_triggered`
+        // 重新打开"都不会把同一条提醒再送一遍——那会变成给对方发重复消息，而本仓把
+        // "重复可见消息"当成硬不变量。
+        //
+        // 代价写在明处：如果一条线索真的需要**第二次**到期（同一个 `(open_loop_id,
+        // intent_index)` 再送一次），它会撞上上一次那条终态而被判 `Duplicate`。当前
+        // 到期链路上没有任何路径会产生"第二条合法到期"——终态失败之后一律不再重排
+        // （见 `defer_due_open_loop_without_schedule`），成功则结案或租约关闭。
         return format!("open-loop:{open_loop_id}:delivery:{intent_index}");
     }
     // Bind only the ROOT message event to the stable message identity. A
@@ -5030,18 +5054,6 @@ fn apply_planned_action_idempotency(
     intent_index: usize,
 ) -> Result<(), crate::ActionValidationError> {
     apply_action_idempotency_key(action, planned_action_idempotency_key(event, intent_index))
-}
-
-#[cfg(test)]
-fn apply_due_action_idempotency(
-    action: &mut crate::ProposedAction,
-    open_loop_id: crate::OpenLoopId,
-    intent_index: usize,
-) -> Result<(), crate::ActionValidationError> {
-    apply_action_idempotency_key(
-        action,
-        format!("open-loop:{open_loop_id}:delivery:{intent_index}"),
-    )
 }
 
 #[cfg(test)]
@@ -5159,14 +5171,17 @@ fn deferred_due_open_loop_resolution(
                 if *candidate == open_loop_id
         )
     });
-    // 计划里只要还有动作，本轮就"可能"把线索办掉，因此结案必须推迟到投递结果
-    // 出来之后（真正的准入判据在 `all_due_deliveries_succeeded`：只有真的送达
-    // 才算办完）。
-    let requires_delivery = plan
-        .intents
-        .iter()
-        .any(|intent| !matches!(intent, crate::CognitiveIntent::Noop));
-    (resolves_due && requires_delivery).then_some(open_loop_id)
+    // 计划只要提出结案，结案就**一律**推迟到本轮投递结果出来之后——不再看
+    // "计划里有没有动作"。
+    //
+    // 这里曾经要求"计划里还有非 Noop 意图"才推迟，理由是"没有动作就不可能办成，
+    // 那就当场结掉"。那条推理是反的：没有动作恰恰意味着**这一轮一个字都没送到
+    // 人面前**（模型这一轮决定沉默，或者只打算用工具），当场结案等于把一条从没
+    // 发出去的提醒记成"已办完"，而且因为 `due_at` 被清掉，它再也不会回来。
+    //
+    // 真正的准入判据只有一个，就在下面：`due_delivery_attempted &&
+    // all_due_deliveries_succeeded`——只有真的送达才算办完；其余一切情况走重排。
+    resolves_due.then_some(open_loop_id)
 }
 
 fn planner_input_contains_open_loop(input: &PlannerInput, open_loop_id: crate::OpenLoopId) -> bool {
@@ -7414,8 +7429,8 @@ mod tests {
         Admission, CognitiveRuntime, DataErasureError, MAX_DATA_ERASURE_CONVERSATIONS,
         MAX_GOALS_PER_CONTEXT_OWNER, PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig,
         RuntimeConfigError, SubmitError, action_dispatch_timeout_for_elapsed,
-        aggregate_tool_follow_up_events, apply_due_action_idempotency,
-        apply_event_action_idempotency, bounded_conversation_ids,
+        aggregate_tool_follow_up_events, apply_event_action_idempotency,
+        apply_planned_action_idempotency, bounded_conversation_ids,
         duplicate_action_already_succeeded, message_sent_event, tool_follow_up_event,
         validate_intent_targets,
     };
@@ -7942,6 +7957,80 @@ mod tests {
                         r#"{"expression":"1+1"}"#,
                         crate::ActionScope::Conversation(conversation_id),
                     ))
+                    .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
+            })
+        }
+    }
+
+    /// 一轮里同时有一条投递和一条工具，用来钉住"两条轴分开判"。
+    struct DeliveredReplyThenFailedToolModel {
+        conversation_id: ConversationId,
+        open_loop_id: OpenLoopId,
+    }
+
+    impl ModelBackend for DeliveredReplyThenFailedToolModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            let conversation_id = self.conversation_id;
+            let open_loop_id = self.open_loop_id;
+            Box::pin(async move {
+                Ok(DecisionPlan::new(DecisionDisposition::Reply)
+                    .with_intent(crate::CognitiveIntent::reply(
+                        conversation_id,
+                        crate::event::MessageContent::text("提醒你一下"),
+                    ))
+                    .with_intent(crate::CognitiveIntent::use_tool(
+                        "calculator",
+                        r#"{"expression":"1+1"}"#,
+                        crate::ActionScope::Conversation(conversation_id),
+                    ))
+                    .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
+            })
+        }
+    }
+
+    /// 表达那条轴成功、作为那条轴失败。
+    struct DeliveredExpressionThenFailedToolPort {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ActionPort for DeliveredExpressionThenFailedToolPort {
+        fn execute_expression<'a>(
+            &'a self,
+            _action: &'a crate::SpeakAction,
+        ) -> crate::ExpressionPortFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(PortAnswer::Outcome(ExpressionOutcome::Delivered {
+                    external_reference: Some("fake".to_owned()),
+                    message_id: None,
+                    conversation_id: None,
+                }))
+            })
+        }
+
+        fn execute_act<'a>(&'a self, _action: &'a crate::ActAction) -> crate::ActPortFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(PortAnswer::Outcome(ActOutcome::ToolFailed {
+                    operation: "calculator".to_owned(),
+                    error_category: "invalid_expression".to_owned(),
+                    detail: "expression rejected".to_owned(),
+                }))
+            })
+        }
+    }
+
+    /// 沉默的一轮，却顺手要求给这条线索结案。
+    struct SilentResolveDueModel {
+        open_loop_id: OpenLoopId,
+    }
+
+    impl ModelBackend for SilentResolveDueModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            let open_loop_id = self.open_loop_id;
+            Box::pin(async move {
+                Ok(DecisionPlan::new(DecisionDisposition::Silent)
+                    .with_intent(crate::CognitiveIntent::noop())
                     .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
             })
         }
@@ -11424,10 +11513,154 @@ mod tests {
         );
     }
 
+    /// 一轮里"投递成功 + 工具失败"同时发生时，**只看投递那一条**。
+    ///
+    /// 这一格以前没有测试守：`due_terminal_non_success` 在判"这个动作是不是送到人
+    /// 面前"**之前**就被置位，于是一个失败的工具会把一条**已经送到人面前**的提醒
+    /// 判成"这轮没办成"——线索不结案、租约被关掉，而人其实已经收到提醒了。
+    /// 工具结果不是投递结果，两个轴必须分开判。
+    #[tokio::test]
+    async fn a_failed_tool_does_not_undo_a_delivered_reminder() {
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+        let open_loops = Arc::new(TestOpenLoopStore::with_visible(
+            open_loop_id,
+            Owner::Conversation(conversation_id),
+        ));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(DeliveredReplyThenFailedToolModel {
+                conversation_id,
+                open_loop_id,
+            })
+            .with_open_loops(open_loops.clone()),
+        )
+        .expect("valid runtime");
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                due_event(conversation_id, open_loop_id),
+                &arbiter,
+                &DeliveredExpressionThenFailedToolPort {
+                    calls: calls.clone(),
+                },
+            )
+            .await
+            .expect("a mixed round is still a structured outcome");
+
+        // 两个动作都真的派发过：投递成功，工具失败。
+        assert!(matches!(
+            outcome,
+            PlannedProcessingOutcome::Planned { actions, .. }
+                if actions.len() == 2
+                    && matches!(
+                        actions.first(),
+                        Some(ActionResult::Executed {
+                            outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                            ..
+                        })
+                    )
+                    && matches!(
+                        actions.get(1),
+                        Some(ActionResult::Executed {
+                            outcome: ActionOutcome::Act(ActOutcome::ToolFailed { .. }),
+                            ..
+                        })
+                    )
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // 提醒**已经送到人面前**了 ⇒ 结案。工具的失败是另一条轴上的事。
+        assert_eq!(
+            open_loops
+                .resolved
+                .lock()
+                .expect("open-loop recorder lock")
+                .as_slice(),
+            &[open_loop_id],
+            "投递成功就该结案：工具失败不能把已送达的提醒判成没办成"
+        );
+        assert!(
+            open_loops
+                .deferred
+                .lock()
+                .expect("open-loop defer recorder lock")
+                .is_empty(),
+            "已经送达的提醒不该被重排或关掉租约"
+        );
+    }
+
+    /// 模型这一轮决定沉默、却顺手提了 `ResolveOpenLoop`：**不许当场结案**。
+    ///
+    /// 计划里一个实际动作都没有，就意味着这一轮**一个字都没送到人面前**。以前
+    /// 只有"计划里还有非 Noop 意图"时才把结案推迟到投递结果，于是这条路径当场把
+    /// 线索 `resolve` 掉：人从没收到提醒，线索却被标成办完了。
+    #[tokio::test]
+    async fn a_silent_round_never_resolves_a_due_reminder_it_did_not_deliver() {
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+        let open_loops = Arc::new(TestOpenLoopStore::with_visible(
+            open_loop_id,
+            Owner::Conversation(conversation_id),
+        ));
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(SilentResolveDueModel { open_loop_id })
+                .with_open_loops(open_loops.clone()),
+        )
+        .expect("valid runtime");
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                due_event(conversation_id, open_loop_id),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("a silent round is still a structured outcome");
+
+        // 这一轮**什么也没真的做**：没有一个动作被派发出去。
+        assert!(matches!(
+            outcome,
+            PlannedProcessingOutcome::Planned { ref actions, .. }
+                if !actions
+                    .iter()
+                    .any(|result| matches!(result, ActionResult::Executed { .. }))
+        ));
+        assert!(
+            open_loops
+                .resolved
+                .lock()
+                .expect("open-loop recorder lock")
+                .is_empty(),
+            "什么都没送出去的一轮不能把提醒标成办完"
+        );
+        assert_eq!(
+            open_loops
+                .deferred
+                .lock()
+                .expect("open-loop defer recorder lock")
+                .as_slice(),
+            &[(open_loop_id, None)],
+            "没送达就该按既定政策关掉调度租约、把线索留在打开状态"
+        );
+    }
+
     #[test]
     fn due_idempotency_keys_are_stable_and_distinguish_intent_positions() {
         let conversation_id = ConversationId::new();
         let open_loop_id = OpenLoopId::new();
+        let event = due_event(conversation_id, open_loop_id);
         let mut first =
             crate::ProposedAction::send_message(conversation_id, MessageContent::text("first"))
                 .expect("valid action");
@@ -11435,8 +11668,11 @@ mod tests {
             crate::ProposedAction::send_message(conversation_id, MessageContent::text("second"))
                 .expect("valid action");
 
-        apply_due_action_idempotency(&mut first, open_loop_id, 0).expect("valid metadata");
-        apply_due_action_idempotency(&mut second, open_loop_id, 1).expect("valid metadata");
+        // 走**生产那条派生**（`planned_action_idempotency_key`），不在这里手搓一份：
+        // 这条测试以前自带一个 `format!("open-loop:...")` 的副本，副本与生产漂开
+        // 之后测试仍然全绿。
+        apply_planned_action_idempotency(&mut first, &event, 0).expect("valid metadata");
+        apply_planned_action_idempotency(&mut second, &event, 1).expect("valid metadata");
 
         assert_eq!(
             first.idempotency_key(),
@@ -11447,6 +11683,34 @@ mod tests {
             Some(format!("open-loop:{open_loop_id}:delivery:1").as_str())
         );
         assert_ne!(first.idempotency_key(), second.idempotency_key());
+    }
+
+    /// **同一条线索的键在两次触发之间是稳定的。**
+    ///
+    /// 宿主每次轮询都会 `WorldEvent::new` 现造一条到期事件；如果键里带上
+    /// `event.id()`，"容量丢弃后重试"与"租约过期后被 reopen"就会各自再送一遍，
+    /// 变成对方收到重复提醒。这条测试钉住"键不随时间/事件变化"。
+    #[test]
+    fn a_due_key_stays_stable_across_two_firings_of_the_same_open_loop() {
+        let conversation_id = ConversationId::new();
+        let open_loop_id = OpenLoopId::new();
+
+        let key = |event: &WorldEvent| {
+            let mut action =
+                crate::ProposedAction::send_message(conversation_id, MessageContent::text("x"))
+                    .expect("valid action");
+            apply_planned_action_idempotency(&mut action, event, 0).expect("valid metadata");
+            action
+                .idempotency_key()
+                .expect("key was applied")
+                .to_owned()
+        };
+
+        assert_eq!(
+            key(&due_event(conversation_id, open_loop_id)),
+            key(&due_event(conversation_id, open_loop_id)),
+            "键必须只跟着 (线索, 意图序号) 走，否则重放会变成第二次可见投递"
+        );
     }
 
     #[test]
