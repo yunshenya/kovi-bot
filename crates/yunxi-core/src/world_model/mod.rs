@@ -1707,6 +1707,61 @@ mod tests {
         );
     }
 
+    /// **会话与人可以同时给，而且是"两个都要匹配"。**
+    ///
+    /// 私聊那一轮正是这种形状：会话 id 在回合状态里，人的作用域在事件作用域里
+    ///（`EventScope::Person`），而私聊的消息正文按**人**记。宿主只取会话 id 时，
+    /// 人级观察/不确定项/人级因果一条都匹配不上——"她刚看到的 + 有没有相反的说法"
+    /// 对私聊整段失效。这条测试钉住"两个维度是并列的"这个语义，宿主那边的调用点
+    /// 就是照它写的。
+    #[test]
+    fn a_snapshot_context_can_carry_both_a_conversation_and_a_person() {
+        let now = Utc::now();
+        let person_id = PersonId::new();
+        let other_person = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let mut world = WorldModel::new();
+        for (scope, text) in [
+            (WorldScope::Person { person_id }, "他刚说他换了工作"),
+            (
+                WorldScope::Conversation { conversation_id },
+                "这个会话在聊换工作",
+            ),
+            (
+                WorldScope::Person {
+                    person_id: other_person,
+                },
+                "别人的事",
+            ),
+        ] {
+            world
+                .observe(observation(scope, text, now))
+                .expect("observation");
+        }
+
+        let context = WorldSnapshotContext::new(now)
+            .with_conversation(conversation_id)
+            .with_person(person_id);
+        let snapshot = world.snapshot_for(&context).expect("snapshot");
+        let seen = snapshot
+            .recent_observations()
+            .iter()
+            .map(|observation| observation.content().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            seen.iter().any(|content| content == "他刚说他换了工作"),
+            "人级观察必须进得来：{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|content| content == "这个会话在聊换工作"),
+            "会话级观察也必须进得来：{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|content| content == "别人的事"),
+            "没点名的人不该被带进来：{seen:?}"
+        );
+    }
+
     #[test]
     fn snapshot_context_bounds_and_relevance() {
         let now = Utc::now();

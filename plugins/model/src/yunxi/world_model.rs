@@ -1320,17 +1320,32 @@ fn simulate_tool_recovery_internal(
     Some(batch)
 }
 
-/// Read the raw bounded snapshot for a conversation (reply-context input).
+/// Read the raw bounded snapshot for one turn (reply-context input).
 /// `None` when disabled/unavailable (fail-soft, v4 §249).
-pub(crate) fn conversation_world_snapshot(
-    conversation_id: yunxi_core::ConversationId,
+///
+/// **两个维度都要给。** 私聊那一轮的会话 id 在回合状态里，人的作用域在事件
+/// 作用域里（`EventScope::Person`），而私聊的消息正文是按**人**记的
+///（`record_private_message` → `WorldScope::Person`）。以前这里只取会话 id，
+/// 于是"她刚看到的 + 有没有相反的说法"对私聊**完全失效**——观察、不确定项、
+/// 人级因果一条都匹配不上（`WorldSnapshotContext::matches_scope`）。
+pub(crate) fn world_snapshot_for_turn(
+    conversation_id: Option<yunxi_core::ConversationId>,
+    person_id: Option<yunxi_core::PersonId>,
 ) -> Option<yunxi_core::WorldModelSnapshot> {
+    if conversation_id.is_none() && person_id.is_none() {
+        return None;
+    }
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let world = &guard.as_ref()?.world;
-    let context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now())
-        .with_conversation(conversation_id);
+    let mut context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now());
+    if let Some(conversation_id) = conversation_id {
+        context = context.with_conversation(conversation_id);
+    }
+    if let Some(person_id) = person_id {
+        context = context.with_person(person_id);
+    }
     world.snapshot_for(&context).ok()
 }
 

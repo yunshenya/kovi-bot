@@ -62,6 +62,20 @@ impl EventScope {
             Self::Global | Self::Person { .. } | Self::Goal { .. } => None,
         }
     }
+
+    /// 这条事件挂在谁名下（私聊就是那个人的作用域）。
+    ///
+    /// 与 [`Self::conversation_id`] 对称存在：**两个维度是并列的，不是二选一**。
+    /// 私聊消息的作用域是 `Person`，而那一轮同样属于一个直接会话——只读会话 id 的
+    /// 调用方会看到 `None`，于是"按人记下"的世界记录（观察、不确定项、人级因果）
+    /// 一条都进不了快照。要的是两个都取，不是取到哪个算哪个。
+    #[must_use]
+    pub const fn person_id(self) -> Option<PersonId> {
+        match self {
+            Self::Person { person_id } => Some(person_id),
+            Self::Global | Self::Conversation { .. } | Self::Goal { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

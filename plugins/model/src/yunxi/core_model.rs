@@ -2848,9 +2848,7 @@ fn reply_context_messages(
     let mut context = mind_context_messages(input, mind_projection);
     context.extend(affect_tone_messages(input));
     context.extend(relation_values_messages(input));
-    context.extend(world_context_messages(
-        input.event.scope().conversation_id(),
-    ));
+    context.extend(world_context_messages(input));
     context
 }
 
@@ -2895,16 +2893,17 @@ fn relation_values_messages(input: &PlannerInput) -> Vec<BotMemory> {
 /// shadow → log what would be injected, active → inject a short objective
 /// "external world" note so the reply's pacing/register can follow the
 /// room without ever imitating internal state. Always fail-soft.
-fn world_context_messages(conversation_id: Option<yunxi_core::ConversationId>) -> Vec<BotMemory> {
+fn world_context_messages(input: &PlannerInput) -> Vec<BotMemory> {
     let config = crate::config::get().world_model().clone();
     if !config.enabled() {
         return Vec::new();
     }
-    let Some(conversation_id) = conversation_id else {
-        return Vec::new();
-    };
-    let Some(snapshot) = crate::yunxi::world_model::conversation_world_snapshot(conversation_id)
-    else {
+    // 会话来自**回合状态**、人来自**事件作用域**：私聊那条事件的作用域是 `Person`，
+    // 从它身上拿不到会话 id；而私聊的消息正文是按人记的，只看会话就一条也匹配不上。
+    let Some(snapshot) = crate::yunxi::world_model::world_snapshot_for_turn(
+        input.state.conversation_id(),
+        input.event.scope().person_id(),
+    ) else {
         return Vec::new();
     };
     let text = crate::yunxi::world_model::render_world_context(&snapshot);
