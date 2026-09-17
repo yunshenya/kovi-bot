@@ -10,6 +10,14 @@
 //! Thought → WorkingMemory → Attention → （可能）ExpressionDrive → Executive
 //! ```
 //!
+//! ## 它**不是** SelfModel
+//!
+//! Thought 是"**我此刻在想什么**"（暂时的、有寿命、会死）；`SelfModel` 是"**我是
+//! 什么样的人**"（长期的、由经验巩固而来）。两者互为镜像，界线在
+//! [`crate::mind`] 顶部那张表里。要表达"她当前的自我感觉"用 Thought，
+//! 要表达"她认为自己是怎样的人"改 `SelfBelief`——**不要**再造第二套
+//! `thought` / `self_belief` 同义结构。
+//!
 //! **它永远不会直接变成一条消息。** 这条链路上没有"发送"这个动作：念头最多把
 //! attention 抬一档（上限 `Attend`，见 [`escalate_attention_from_thoughts`]）、把
 //! 表达冲动抬一点；说不说、怎么说，仍然是 Executive 与模型的事。这不是靠自觉，

@@ -2,6 +2,33 @@
 //!
 //! Mind state is deliberately separate from [`crate::WorkingState`]. It is
 //! durable, retrieved as a bounded snapshot, and never owns external actions.
+//!
+//! # 门面契约：**外部只走这一层，子模块是内部实现**
+//!
+//! ```text
+//! 外部（core 其它模块、宿主）
+//!         │  只允许经下面这些入口
+//!         ▼
+//!     Mind 的公开面：MindSnapshot / MindServices / MindStoreError
+//!                    + 本文件 `pub use` 出去的领域类型
+//!         │
+//!         ▼
+//!   20 个内部文件（belief / preference / interest / agenda / …）
+//! ```
+//!
+//! **这条契约不是靠自觉，是靠编译器**：所有子模块一律声明成私有 `mod`，只有
+//! `pub use` 出去的名字对外可见。所以 `mind::belief::X` 这种写法**根本编译不过**，
+//! 谁也不必在评审时盯着。
+//!
+//! 于是维护规则只有两条：
+//!
+//! 1. **不要**把 `mod x;` 改成 `pub mod x;`。要暴露什么，就在本文件加一条
+//!    `pub use`——那样"对外面是什么"永远只有这一处答案。
+//! 2. 内部继续按 20 个文件拆，**不要**为了"像个门面"把它们压成一个文件：
+//!    门面是**访问边界**，不是文件数量。belief / interest / agenda 是真实存在的
+//!    不同东西，各有自己的生命周期与持久化。
+//!
+//! （2026-09-18 用户口径：*"Mind 作为门面应该定义为概念边界，而不是代码目录边界"*。）
 
 macro_rules! mind_id {
     ($name:ident) => {

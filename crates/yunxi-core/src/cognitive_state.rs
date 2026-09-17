@@ -219,7 +219,7 @@ pub enum StateInput<'a> {
     /// 一条预测误差落到状态上。
     ///
     /// 误差本身是**事实**，这一支负责把它交给**域内解释**：先问这个域许碰什么
-    /// （[`PredictionDomain::moves_affect`] / [`PredictionDomain::moves_relation`]），
+    /// （[`crate::PredictionDomain::moves_affect`] / [`crate::PredictionDomain::moves_relation`]），
     /// 再问碰多少。工具超时是工具的事，不是"她今天不顺"——域这一层就是那道闸，
     /// 没有它，所有误差都会走进同一条解释、把情绪与关系一起改掉。
     PredictionMiss {

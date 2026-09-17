@@ -63,8 +63,8 @@
 //!   有显著度与寿命，**由纯函数产生、不经模型**；它走
 //!   `Thought → WorkingMemory → Attention → （可能）ExpressionDrive → Executive`，
 //!   永不直接变成一条消息。
-//! - **SelfModel** 分成两半：稳定的 [`mind::self_model::SelfIdentity`]（她是谁，
-//!   证据改不动）与动态的 [`mind::self_model::SelfBelief`]（她到现在为止觉得自己
+//! - **SelfModel** 分成两半：稳定的 [`mind::SelfIdentity`]（她是谁，
+//!   证据改不动）与动态的 `SelfBelief`（**故意不经 `mind` 门面导出**：她到现在为止觉得自己
 //!   是什么样，带 value + confidence + evidence + updated_at，会被新证据修正）。
 //!
 //! # 置信度：`value + confidence + evidence + updated_at`
@@ -75,7 +75,7 @@
 //! **什么时候变成这样**（[`ConfidenceRevision::at`]）。
 //!
 //! 共用的只有证据词汇与修订规则（[`confidence`] 模块），**容器各归各的领域**：
-//! [`world_model::Hypothesis`] 装命题、[`RelationState`] 装五个维度、
+//! `WorldProposition`（该域已删除，见文件顶部历史归档横幅） 装命题、[`RelationState`] 装五个维度、
 //! [`executive::Expectation`] 装一个待兑现的模式、[`CalibrationLedger`]
 //! 装一个作用域的历史命中率。不搞 `Belief<T>`——那只会让每个字段都要解释一遍
 //! "它在这个泛型里算什么"。

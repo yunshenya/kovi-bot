@@ -1,3 +1,36 @@
+//! SelfModel：**关于"我自己"的长期与动态认知**。
+//!
+//! 它回答的是"**我是什么样的人**"，而不是"我此刻在想什么"。分成两半，两半的变化
+//! 速度差一个数量级：
+//!
+//! | | 是什么 | 谁会改它 |
+//! |---|---|---|
+//! | [`SelfIdentity`] | 她是谁（名字、存在形式、几条固定标记） | **没有人**。证据改不动它；三个装配路径都只 `clone` |
+//! | `SelfBelief` | 她**到现在为止**觉得自己是什么样，带 value + confidence + evidence + updated_at | 新证据。按四要素修订，不覆盖 |
+//!
+//! # 它**不是** Thought
+//!
+//! 这两个类型最容易被混成一件东西，界线写在下面（也是 [`crate::thought`] 那一侧的
+//! 镜像）：
+//!
+//! | | SelfModel（这里） | [`crate::Thought`] |
+//! |---|---|---|
+//! | 回答 | **我是什么样的人** | **我此刻在想什么** |
+//! | 时间尺度 | 长期（身份不变，信念慢慢修） | 暂时（有显著度、有寿命，会死） |
+//! | 怎么产生 | 由经验**巩固**而来（[`crate::mind::Consolidation`]） | 由已有状态**折**出来（纯函数，不经模型） |
+//! | 活多久 | 跟着她的整个存在 | 几分钟到几小时（[`crate::Thought::is_alive_at`]） |
+//! | 通向哪里 | 人格分量 → 表达判定 | 念头 → 工作记忆 → 注意 →（可能）表达 |
+//!
+//! 一条红线：**不要**再造第二套 `thought` / `self_belief` / `reflection` 同义结构。
+//! 要表达"她当前的自我感觉"，用 Thought；要表达"她认为自己是怎样的人"，改
+//! `SelfBelief`。两者互相**不能替代**，也都不是模型的自由文本。
+//!
+//! # 它怎么出去
+//!
+//! `SelfBelief` 故意**不经 `mind` 门面导出**：对外只有
+//! [`crate::mind::SelfModelSnapshot`]，信念在里面以 `(陈述, 值, 置信度)` 的元组形式
+//! 出去。也就是说"她对自己的看法"这件事，外面看得到**读数**、看不到**类型**。
+
 use super::common::{
     MAX_MIND_TEXT_BYTES, MAX_MIND_TEXT_CHARS, MindSource, MindValidationError, SCHEMA_VERSION,
     validate_label, validate_mind_text, validate_unit,

@@ -1535,7 +1535,7 @@ impl ExpressionSystem {
     /// 判定一次：**冲动 → Executive 裁决 → 决定**。
     ///
     /// 纯函数（同样的输入与裁决永远给同样的输出），但**裁决是输入的一部分**：
-    /// 判定层不再自己判"许不许说"——配额、冷却、负载都归 [`ExpressionVerdict`]。
+    /// 判定层不再自己判"许不许说"——配额、冷却、负载都归 [`crate::ExpressionVerdict`]。
     /// 这条分界就是四段链里 `Impulse → Executive → Decision` 那一跳。
     #[must_use]
     pub fn assess(

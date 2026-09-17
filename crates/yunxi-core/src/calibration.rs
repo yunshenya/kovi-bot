@@ -21,7 +21,7 @@
 //!
 //! 置信度按**最早能解释这次失败的那一层**记账：先是工具，然后是它所属的领域
 //! （宿主在动作声明里给出的标签）。只有**持续、跨领域**的失败才允许爬到
-//! [`CalibrationScope::`] 之上的自我评估（[`SelfAssessment`]）——而且那一层是
+//! [`CalibrationScope`] 之上的自我评估（[`SelfAssessment`]）——而且那一层是
 //! **算出来的**，不是加出来的：它要求足够多的、各自观察够多次的领域里，
 //! 有过半低于 [`CalibrationTuning::struggling_threshold`]。
 //!

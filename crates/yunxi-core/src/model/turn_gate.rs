@@ -246,7 +246,7 @@ pub struct TurnGateFeatures {
     /// 非零文本特征,字段序 → n-gram 长度序 → 位置序,上限 512。
     pub text_features: Vec<TextFeature>,
     /// 激活的结构化特征位置 (升序),固定位置见表
-    /// [`CONTEXT_FEATURE_INDEX`]。
+    /// [`context_feature_index`]。
     pub context_indices: Vec<u16>,
 }
 
@@ -272,7 +272,7 @@ pub mod context_feature_index {
     ///
     /// **下标 14 与已训练权重绑定，禁止改动**：它按位置进特征向量，改位置或改这一位的
     /// 语义都等于让现有权重失效。重命名（`HAS_STICKER` → 这里）不改变布局，所以
-    /// [`TURN_GATE_FEATURE_VERSION`] **不动**；真要按媒介种类细分（多个位）就必须重新
+    /// [`super::TURN_GATE_FEATURE_VERSION`] **不动**；真要按媒介种类细分（多个位）就必须重新
     /// 采集 + 重训，那是一件排期的事，不是重命名。
     pub const HAS_HOST_MEDIA: u16 = 14;
     pub const POLICY_MUST_REPLY: u16 = 15;

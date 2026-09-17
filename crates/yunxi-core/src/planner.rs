@@ -1228,7 +1228,7 @@ pub struct PlannerInput {
     #[serde(default)]
     pub participants: Vec<ConversationMember>,
     /// 这个人的**常驻档案**：他自己说过的、必须一直遵守的稳定事实（怎么称呼、
-    /// 边界、忌讳、长期要求）。见 [`MemoryQuery::profile`]。
+    /// 边界、忌讳、长期要求）。见 [`crate::memory::MemoryQuery::profile`]。
     ///
     /// 它和 [`Self::memories`] 不是一回事：`memories` 是**按这一轮的话搜出来的**
     /// 背景（候选不足时用最近的记忆补满），档案是**每轮都在场**的状态。稳定事实与当前

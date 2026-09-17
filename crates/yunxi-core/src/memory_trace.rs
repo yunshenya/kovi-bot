@@ -427,7 +427,7 @@ pub enum TraceSettlement {
 ///
 /// 1. 防抖窗口内 → [`TraceAbsorption::Debounced`]（连着刷三句是一次事件）；
 /// 2. 已经升格过 → [`TraceAbsorption::Reinforced`]（抬那一条，不写新的）；
-/// 3. 到门槛 → [`TraceAbsorption::Promoted`]；否则 `Accumulating`。
+/// 3. 到门槛 → [`TraceSettlement::Promoted`]；否则 `Accumulating`。
 ///
 /// 升格与强化**都会清零 `activation` 并保留条目**：
 /// [`MemoryTrace::promoted`] 记下指向，下一次同类事直接走强化那一条。

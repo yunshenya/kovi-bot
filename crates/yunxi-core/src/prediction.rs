@@ -395,7 +395,7 @@ pub struct PredictionError {
 ///
 /// 这个类型是那条通道的 Core 侧端点：runtime 已经在
 /// [`crate::PlannerInput::prediction_errors`] 里给出了误差，宿主只要挑出
-/// [`ExpectationSubject::Tool`] 的那些、折成这个形状，就能喂给世界模型的校准。
+/// [`crate::ExpectationSubject::Tool`] 的那些、折成这个形状，就能喂给世界模型的校准。
 /// **两套状态都留着**（一个关于世界规律、一个关于她的期待），只是不再互不相识。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolExpectationEvidence {

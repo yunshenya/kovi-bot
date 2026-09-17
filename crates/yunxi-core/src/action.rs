@@ -27,7 +27,7 @@ pub const MAX_TOOL_INPUT_CHARS: usize = 16 * 1_024;
 /// Stable, event-local idempotency key for one planned action.
 ///
 /// Hosts that retain ingress capabilities can derive this before a
-/// [`CognitiveIntent`] is materialized, while the runtime applies the same key
+/// [`crate::CognitiveIntent`] is materialized, while the runtime applies the same key
 /// to the resulting action. `EventId` makes equal intents from different turns
 /// unambiguously distinct.
 #[must_use]

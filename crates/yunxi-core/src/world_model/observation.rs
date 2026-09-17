@@ -465,8 +465,8 @@ impl Observation {
     /// 0.95 打到 0.6，而证据本身并没有变。这里做的是**确认**：
     ///
     /// 1. **置信度只升不降。** 同一件事又出现一次，按
-    ///    [`EvidenceSource::RepeatedEvidence`] 走一次共用的修订规则
-    ///    （[`ConfidenceRevision::revise`]）：可靠度取这一次的
+    ///    [`crate::EvidenceSource::RepeatedEvidence`] 走一次共用的修订规则
+    ///    （[`crate::ConfidenceRevision::revise`]）：可靠度取这一次的
     ///    [`Self::effective_confidence`]，条数是累计确认次数，long-term
     ///    看法因此抗单条证据。低质量的重复只能推动很小的一步，**永远不能把
     ///    已经拿到的高质量证据降级**。
