@@ -59,6 +59,10 @@ pub enum ExecutiveReasonTag {
     ExpressionDailyLimitReached,
     /// Core 判过：系统负载过高，这一轮不再花力气开口。
     ExpressionSystemBusy,
+    /// 表达判定说沉默，但**硬约束层把它顶回来了**：知觉已经判过"这条必须
+    /// 处理"，认知模型无权让一句冲她来的话完全消失。这一轮仍然交给了模型，
+    /// 只是带着克制的语气约束。
+    ExpressionProtected,
     /// Core 已经判过"她要开口"，而这一轮的计划里没有任何表达。
     ///
     /// 这不是错误，是**一处有意的可观测矛盾**：Core 说"她要说话"，模型没让它

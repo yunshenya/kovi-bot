@@ -224,38 +224,7 @@ pub fn apply_interaction_cues(
     let relation = relation
         .filter(|state| state.person_id == person_id && state.validate().is_ok())
         .unwrap_or_else(|| RelationState::new(person_id));
-    let mut affect = if affect.validate().is_ok() {
-        affect
-    } else {
-        AffectState::default()
-    };
-
-    let gratitude = cues.gratitude_strength;
-    if gratitude > 0.0 {
-        affect.social_energy = blend_bounded(
-            affect.social_energy,
-            (affect.social_energy + 0.04 * gratitude).clamp(0.0, 1.0),
-            0.04,
-            0.0,
-            1.0,
-        );
-    }
-
-    let confidence = cues.sentiment_confidence;
-    let valence_rate = 0.075 * confidence + 0.03 * gratitude;
-    if valence_rate > 0.0 {
-        let target = (cues.sentiment_valence * confidence + 0.25 * gratitude).clamp(-1.0, 1.0);
-        affect.valence = blend_bounded(affect.valence, target, valence_rate, -1.0, 1.0);
-    }
-    if confidence > 0.0 {
-        affect.arousal = blend_bounded(
-            affect.arousal,
-            cues.sentiment_arousal,
-            0.12 * confidence,
-            -1.0,
-            1.0,
-        );
-    }
+    let affect = AffectTransition::default().evolve(affect, &[AffectInfluence::Cues(cues)]);
 
     // **这条通道只改情绪，不改关系。** `affect` 是小时级的当下状态，由这一轮
     // 语义理解直接写；而 `relation` 的五个维度各自只有一个写者，由宿主的两条
@@ -286,28 +255,9 @@ fn evolve_interaction_state_inner(
     relation: Option<RelationState>,
     affect: AffectState,
 ) -> InteractionStateEvolution {
-    const MAX_SIGNAL_CHARS: usize = 1_024;
-
     let mut relation = relation
         .filter(|state| state.person_id == message.sender && state.validate().is_ok())
         .unwrap_or_else(|| RelationState::new(message.sender));
-    let mut affect = if affect.validate().is_ok() {
-        affect
-    } else {
-        AffectState::default()
-    };
-
-    let mut character_count = 0usize;
-    let mut question = false;
-    let mut emphasis_count = 0usize;
-    for character in message.content.as_text().chars().take(MAX_SIGNAL_CHARS + 1) {
-        character_count = character_count.saturating_add(1);
-        question |= matches!(character, '?' | '？');
-        if matches!(character, '!' | '！') {
-            emphasis_count = emphasis_count.saturating_add(1).min(3);
-        }
-    }
-    character_count = character_count.min(MAX_SIGNAL_CHARS);
 
     let base_familiarity = match message.conversation_kind {
         ConversationKind::Direct => 0.012,
@@ -349,38 +299,7 @@ fn evolve_interaction_state_inner(
 
     // 没有语义 cues 时，情绪只被结构信号往基线拉。语义那部分由
     // `apply_interaction_cues` 在同一次理解里补上，两边各写一次，不重复计入。
-    affect.valence = blend_bounded(affect.valence, 0.0, 0.025, -1.0, 1.0);
-    let structural_arousal = if question { 0.18 } else { 0.0 } + emphasis_count as f32 * 0.12;
-    let arousal_target = structural_arousal
-        .clamp(-1.0, 1.0)
-        .max(if message.stop_requested { 0.65 } else { -1.0 });
-    affect.arousal = blend_bounded(affect.arousal, arousal_target, 0.12, -1.0, 1.0);
-
-    let length_load = match character_count {
-        0..=40 => 0.0,
-        41..=160 => 0.06,
-        161..=480 => 0.13,
-        _ => 0.2,
-    };
-    let attachment_load = (message.content.attachments().len().min(4) as f32) * 0.05;
-    let social_energy_target = (0.88 - length_load - attachment_load
-        + if message.replies_to_agent { 0.04 } else { 0.0 }
-        - if message.stop_requested { 0.12 } else { 0.0 })
-    .clamp(0.25, 0.95);
-    affect.social_energy =
-        blend_bounded(affect.social_energy, social_energy_target, 0.04, 0.0, 1.0);
-
-    let curiosity_target = (0.5_f32
-        + if message.explicit_request { 0.08 } else { 0.0 }
-        + if question { 0.24 } else { 0.0 }
-        + if message.content.attachments().is_empty() {
-            0.0
-        } else {
-            0.05
-        }
-        - if message.stop_requested { 0.16 } else { 0.0 })
-    .clamp(0.0, 1.0);
-    affect.curiosity = blend_bounded(affect.curiosity, curiosity_target, 0.08, 0.0, 1.0);
+    let affect = AffectTransition::default().evolve(affect, &[AffectInfluence::Message(message)]);
 
     InteractionStateEvolution { affect, relation }
 }
@@ -485,44 +404,11 @@ pub fn drift_affect_state_with(
     elapsed: Duration,
     tuning: AffectTuning,
 ) -> AffectState {
-    let mut state = if state.validate().is_ok() {
-        state
-    } else {
-        AffectState::default()
-    };
-    state.valence = decay_toward(
-        state.valence,
-        tuning.valence_equilibrium,
-        elapsed,
-        tuning.valence_half_life.as_secs_f64(),
-        -1.0,
-        1.0,
-    );
-    state.arousal = decay_toward(
-        state.arousal,
-        tuning.arousal_equilibrium,
-        elapsed,
-        tuning.arousal_half_life.as_secs_f64(),
-        -1.0,
-        1.0,
-    );
-    state.social_energy = decay_toward(
-        state.social_energy,
-        tuning.social_energy_equilibrium,
-        elapsed,
-        tuning.social_energy_half_life.as_secs_f64(),
-        0.0,
-        1.0,
-    );
-    state.curiosity = decay_toward(
-        state.curiosity,
-        tuning.curiosity_equilibrium,
-        elapsed,
-        tuning.curiosity_half_life.as_secs_f64(),
-        0.0,
-        1.0,
-    );
-    state
+    AffectTransition {
+        equilibrium: tuning,
+        ..AffectTransition::default()
+    }
+    .evolve(state, &[AffectInfluence::Elapsed(elapsed)])
 }
 
 /// 漂移的**死区**：流逝时间短于它的，一律当作没有流逝。
@@ -535,6 +421,359 @@ pub fn drift_affect_state_with(
 /// 又按另一条死区算一次（审计 A11）。所以适配器要么绑定这个常量，要么别在 SQL 里
 /// 自己算漂移。
 pub const MINIMUM_DRIFT: Duration = Duration::from_secs(60);
+
+/// 一次情绪演化的**动因**。
+///
+/// **所有会改变她情绪的东西都从这里进，没有第二个写者。** 在这之前有五个地方
+/// 各自改 `AffectState`：回合结构、语义 cues、时间漂移、预测误差、模型提议——
+/// 于是"她为什么是这个心情"永远要翻五处代码，而且每一处的写法都不一样
+/// （有的是混合、有的是增量、有的是整行覆盖）。
+///
+/// 每一项都是**评价（appraisal）而不是增量**：调用方说"发生了什么"，由
+/// [`AffectTransition::evolve`] 说"这让她变成什么样"。所以
+/// `PredictionError → valence -= 0.3` 这种写法在类型上就写不出来。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AffectInfluence<'a> {
+    /// 时间流逝。
+    Elapsed(Duration),
+    /// 一条入站消息的结构信号（长短、标点、私聊还是群聊、有没有要求她停）。
+    Message(&'a crate::MessageReceivedEvent),
+    /// 宿主那一次语义理解的结果。
+    Cues(InteractionCues),
+    /// 现实与预期的差，以及这件事**关于谁**。
+    ///
+    /// 关系要一起带进来，因为同一记落空对不同的人不是同一件事——被一个她在意的
+    /// 人放鸽子，和一条无关的工具超时，不该产生同样的情绪。
+    PredictionMiss {
+        error: &'a crate::ExpectationError,
+        relationship: Option<RelationState>,
+    },
+    /// 她自己（模型）提出的更新。
+    ///
+    /// 它**不是**"把情绪设成这个值"，而是一次有界的靠拢：模型提的是意图，
+    /// 落到状态上仍然走同一个混合公式，于是它和别的动因是相加关系，
+    /// 而不是"后者盖前者"。
+    Deliberate(AffectState),
+}
+
+/// 预测误差那一支的判据。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PredictionMissTuning {
+    /// 落空把她往那个方向推多远（`valence` 的上限）。
+    pub valence_gain: f32,
+    /// 落空把唤醒度抬高多少。
+    pub arousal_gain: f32,
+    /// 她**已经**在那一边时，同样的落空还要打多少折。
+    ///
+    /// 0.7 的口径：已经很难过的时候，再一记坏消息只落到三成——不是因为她不在意，
+    /// 而是同一侧的感受会钝。反向的一记（在她难过时来一件好事）**不打折**：
+    /// 那是转向，不是叠加。
+    pub same_side_saturation: f32,
+    /// 关系要紧程度对落空幅度的加权上限。
+    ///
+    /// 相关的人（熟悉的、在意的、信任的）身上的落空可以放大到
+    /// `1 + relationship_gain` 倍；陌生人的落空按原样。
+    pub relationship_gain: f32,
+}
+
+impl Default for PredictionMissTuning {
+    fn default() -> Self {
+        Self {
+            valence_gain: 0.3,
+            arousal_gain: 0.25,
+            same_side_saturation: 0.7,
+            relationship_gain: 0.5,
+        }
+    }
+}
+
+/// 情绪演化的**唯一入口**。
+///
+/// ```text
+/// Prediction → Reality → PredictionError → StateUpdate → FuturePrediction
+/// ```
+///
+/// 顺序就是 [`AffectTransition::evolve`] 里 influence 的应用顺序；调用方给一串
+/// 动因，得到下一个状态。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AffectTransition {
+    /// 各维度的平衡点与半衰期（时间这一支用它）。
+    pub equilibrium: AffectTuning,
+    pub prediction_miss: PredictionMissTuning,
+    /// 模型提议的靠拢速率。
+    pub deliberate_rate: f32,
+}
+
+impl Default for AffectTransition {
+    fn default() -> Self {
+        Self {
+            equilibrium: AffectTuning::default(),
+            prediction_miss: PredictionMissTuning::default(),
+            deliberate_rate: 0.35,
+        }
+    }
+}
+
+impl AffectTransition {
+    pub fn validate(self) -> Result<(), AffectTuningError> {
+        self.equilibrium.validate()?;
+        for (field, value) in [
+            ("prediction_valence_gain", self.prediction_miss.valence_gain),
+            ("prediction_arousal_gain", self.prediction_miss.arousal_gain),
+            (
+                "same_side_saturation",
+                self.prediction_miss.same_side_saturation,
+            ),
+            ("relationship_gain", self.prediction_miss.relationship_gain),
+            ("deliberate_rate", self.deliberate_rate),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(AffectTuningError::OutOfRange { field });
+            }
+        }
+        Ok(())
+    }
+
+    /// 把一串动因按顺序作用到当前状态上。
+    #[must_use]
+    pub fn evolve(self, state: AffectState, influences: &[AffectInfluence<'_>]) -> AffectState {
+        let mut state = if state.validate().is_ok() {
+            state
+        } else {
+            AffectState::default()
+        };
+        for influence in influences {
+            state = self.apply(state, *influence);
+        }
+        state
+    }
+
+    fn apply(self, state: AffectState, influence: AffectInfluence<'_>) -> AffectState {
+        match influence {
+            AffectInfluence::Elapsed(elapsed) => self.apply_elapsed(state, elapsed),
+            AffectInfluence::Message(message) => self.apply_message(state, message),
+            AffectInfluence::Cues(cues) => self.apply_cues(state, cues),
+            AffectInfluence::PredictionMiss {
+                error,
+                relationship,
+            } => self.apply_prediction_miss(state, error, relationship),
+            AffectInfluence::Deliberate(proposed) => {
+                if proposed.validate().is_err() {
+                    return state;
+                }
+                let rate = self.deliberate_rate.clamp(0.0, 1.0);
+                AffectState {
+                    valence: blend_bounded(state.valence, proposed.valence, rate, -1.0, 1.0),
+                    arousal: blend_bounded(state.arousal, proposed.arousal, rate, -1.0, 1.0),
+                    social_energy: blend_bounded(
+                        state.social_energy,
+                        proposed.social_energy,
+                        rate,
+                        0.0,
+                        1.0,
+                    ),
+                    curiosity: blend_bounded(state.curiosity, proposed.curiosity, rate, 0.0, 1.0),
+                }
+            }
+        }
+    }
+
+    /// 现实与预期的那一记差——**大小由当前状态决定，不由一个常数决定**。
+    ///
+    /// 三件事一起决定它有多重：
+    ///
+    /// 1. `error.magnitude` 里已经含了她**原本有多确定**（20% 把握与 95% 把握
+    ///    的落空不是同一件事）；
+    /// 2. 这件事关于谁——她在意的人身上的落空更重；
+    /// 3. 她**此刻**在哪一边——已经在负侧时，再一记负向的只落到三成。
+    fn apply_prediction_miss(
+        self,
+        state: AffectState,
+        error: &crate::ExpectationError,
+        relationship: Option<RelationState>,
+    ) -> AffectState {
+        let tuning = self.prediction_miss;
+        let magnitude = error.magnitude.clamp(0.0, 1.0);
+        if magnitude <= 0.0 {
+            return state;
+        }
+        let closeness = relationship.map_or(0.0, |relation| {
+            ((relation.familiarity.max(0.0) + relation.affinity.max(0.0) + relation.trust.max(0.0))
+                / 3.0)
+                .clamp(0.0, 1.0)
+        });
+        let weighted = (magnitude * (1.0 + tuning.relationship_gain * closeness)).min(1.0);
+        let direction = error.direction.clamp(-1.0, 1.0);
+        // 同侧饱和：她已经在那个方向时，同样的消息只落到剩下的那部分。
+        let already_there = (state.valence * direction).max(0.0);
+        let headroom = 1.0 - tuning.same_side_saturation * already_there;
+        let headroom = headroom.clamp(0.0, 1.0);
+        AffectState {
+            valence: (state.valence + direction * weighted * headroom * tuning.valence_gain)
+                .clamp(-1.0, 1.0),
+            arousal: (state.arousal + weighted * headroom * tuning.arousal_gain).clamp(-1.0, 1.0),
+            social_energy: state.social_energy,
+            curiosity: state.curiosity,
+        }
+    }
+
+    /// 时间这一支：每一维朝各自的平衡点按各自的半衰期回去。
+    fn apply_elapsed(self, mut state: AffectState, elapsed: Duration) -> AffectState {
+        let tuning = self.equilibrium;
+        state.valence = decay_toward(
+            state.valence,
+            tuning.valence_equilibrium,
+            elapsed,
+            tuning.valence_half_life.as_secs_f64(),
+            -1.0,
+            1.0,
+        );
+        state.arousal = decay_toward(
+            state.arousal,
+            tuning.arousal_equilibrium,
+            elapsed,
+            tuning.arousal_half_life.as_secs_f64(),
+            -1.0,
+            1.0,
+        );
+        state.social_energy = decay_toward(
+            state.social_energy,
+            tuning.social_energy_equilibrium,
+            elapsed,
+            tuning.social_energy_half_life.as_secs_f64(),
+            0.0,
+            1.0,
+        );
+        state.curiosity = decay_toward(
+            state.curiosity,
+            tuning.curiosity_equilibrium,
+            elapsed,
+            tuning.curiosity_half_life.as_secs_f64(),
+            0.0,
+            1.0,
+        );
+        state
+    }
+
+    fn apply_cues(self, mut affect: AffectState, cues: InteractionCues) -> AffectState {
+        let gratitude = cues.gratitude_strength;
+        if gratitude > 0.0 {
+            affect.social_energy = blend_bounded(
+                affect.social_energy,
+                (affect.social_energy + 0.04 * gratitude).clamp(0.0, 1.0),
+                0.04,
+                0.0,
+                1.0,
+            );
+        }
+        let confidence = cues.sentiment_confidence;
+        let valence_rate = 0.075 * confidence + 0.03 * gratitude;
+        if valence_rate > 0.0 {
+            let target = (cues.sentiment_valence * confidence + 0.25 * gratitude).clamp(-1.0, 1.0);
+            affect.valence = blend_bounded(affect.valence, target, valence_rate, -1.0, 1.0);
+        }
+        if confidence > 0.0 {
+            affect.arousal = blend_bounded(
+                affect.arousal,
+                cues.sentiment_arousal,
+                0.12 * confidence,
+                -1.0,
+                1.0,
+            );
+        }
+        affect
+    }
+
+    fn apply_message(
+        self,
+        mut affect: AffectState,
+        message: &crate::MessageReceivedEvent,
+    ) -> AffectState {
+        let structural = structural_message_signals(message);
+        affect.valence = blend_bounded(affect.valence, 0.0, 0.025, -1.0, 1.0);
+        affect.arousal = blend_bounded(affect.arousal, structural.arousal_target, 0.12, -1.0, 1.0);
+        affect.social_energy = blend_bounded(
+            affect.social_energy,
+            structural.social_energy_target,
+            0.04,
+            0.0,
+            1.0,
+        );
+        affect.curiosity = blend_bounded(
+            affect.curiosity,
+            structural.curiosity_target,
+            0.08,
+            0.0,
+            1.0,
+        );
+        affect
+    }
+}
+
+/// 一条消息的**结构**信号（与语义 cues 分开：这一半只看形状）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StructuralMessageSignals {
+    pub arousal_target: f32,
+    pub social_energy_target: f32,
+    pub curiosity_target: f32,
+    pub question: bool,
+    pub character_count: usize,
+}
+
+/// 从消息的结构折出它对情绪的影响面。
+///
+/// 只看消息自己的形状：长短、标点、私聊还是群聊、有没有要求她停。语义那一半
+/// 归 [`apply_interaction_cues`]。两条路各自只写一次，不重复计入。
+#[must_use]
+pub fn structural_message_signals(
+    message: &crate::MessageReceivedEvent,
+) -> StructuralMessageSignals {
+    const MAX_SIGNAL_CHARS: usize = 1_024;
+    let mut character_count = 0usize;
+    let mut question = false;
+    let mut emphasis_count = 0usize;
+    for character in message.content.as_text().chars().take(MAX_SIGNAL_CHARS + 1) {
+        character_count = character_count.saturating_add(1);
+        question |= matches!(character, '?' | '？');
+        if matches!(character, '!' | '！') {
+            emphasis_count = emphasis_count.saturating_add(1).min(3);
+        }
+    }
+    character_count = character_count.min(MAX_SIGNAL_CHARS);
+
+    let structural_arousal = if question { 0.18 } else { 0.0 } + emphasis_count as f32 * 0.12;
+    let arousal_target = structural_arousal
+        .clamp(-1.0, 1.0)
+        .max(if message.stop_requested { 0.65 } else { -1.0 });
+    let length_load = match character_count {
+        0..=40 => 0.0,
+        41..=160 => 0.06,
+        161..=480 => 0.13,
+        _ => 0.2,
+    };
+    let attachment_load = (message.content.attachments().len().min(4) as f32) * 0.05;
+    let social_energy_target = (0.88 - length_load - attachment_load
+        + if message.replies_to_agent { 0.04 } else { 0.0 }
+        - if message.stop_requested { 0.12 } else { 0.0 })
+    .clamp(0.25, 0.95);
+    let curiosity_target = (0.5_f32
+        + if message.explicit_request { 0.08 } else { 0.0 }
+        + if question { 0.24 } else { 0.0 }
+        + if message.content.attachments().is_empty() {
+            0.0
+        } else {
+            0.05
+        }
+        - if message.stop_requested { 0.16 } else { 0.0 })
+    .clamp(0.0, 1.0);
+    StructuralMessageSignals {
+        arousal_target,
+        social_energy_target,
+        curiosity_target,
+        question,
+        character_count,
+    }
+}
 
 /// Half-lives of the five relation dimensions, in seconds.
 ///
@@ -2453,6 +2692,195 @@ mod tests {
         assert!(evolved.affect.valence > affect.valence);
         assert!(evolved.affect.arousal > affect.arousal);
         assert!(evolved.affect.social_energy > affect.social_energy);
+    }
+
+    /// **所有情绪变化都从同一个入口进。**
+    ///
+    /// 这条测试守的是"没有第二个 Affect 写入器"：时间漂移、回合结构、语义 cues
+    /// 三条老路径现在都是 [`AffectTransition::evolve`] 的薄包装，把同一串动因
+    /// 交给它，结果必须逐位相同。
+    #[test]
+    fn every_affect_writer_goes_through_one_entry_point() {
+        let transition = AffectTransition::default();
+        let elapsed = Duration::from_secs(3 * 60 * 60);
+        let peak = AffectState {
+            valence: 0.7,
+            arousal: -0.4,
+            social_energy: 0.3,
+            curiosity: 0.9,
+        };
+        assert_eq!(
+            drift_affect_state(peak, elapsed),
+            transition.evolve(peak, &[AffectInfluence::Elapsed(elapsed)])
+        );
+
+        let cues = InteractionCues {
+            sentiment_valence: -0.8,
+            sentiment_arousal: 0.7,
+            sentiment_confidence: 0.9,
+            gratitude_strength: 0.0,
+        };
+        let evolution =
+            apply_interaction_cues(PersonId::new(), None, peak, cues).expect("valid cues");
+        assert_eq!(
+            evolution.affect,
+            transition.evolve(peak, &[AffectInfluence::Cues(cues)])
+        );
+    }
+
+    fn expectation_error(
+        confidence: f32,
+        magnitude: f32,
+        direction: f32,
+    ) -> crate::ExpectationError {
+        crate::ExpectationError {
+            outcome: if direction < 0.0 {
+                crate::ExpectationOutcome::Overdue
+            } else {
+                crate::ExpectationOutcome::Confirmed
+            },
+            confidence,
+            magnitude,
+            direction,
+            scope: crate::ExecutiveScope::Global,
+            outcome_label: "测试用的预期".to_owned(),
+            subject: crate::ExpectationSubject::Event {
+                event_type: crate::EventType::MessageReceived,
+            },
+            observed_at: Utc::now(),
+        }
+    }
+
+    /// **一记落空有多重，由她此刻的状态决定，不由一个常数决定。**
+    #[test]
+    fn a_prediction_miss_is_weighed_through_her_current_state() {
+        let transition = AffectTransition::default();
+        let error = expectation_error(0.8, 0.8, -1.0);
+        let neutral = AffectState::default();
+
+        // 关系越要紧，同一记落空越重。
+        let stranger = transition.evolve(
+            neutral,
+            &[AffectInfluence::PredictionMiss {
+                error: &error,
+                relationship: None,
+            }],
+        );
+        let person = PersonId::new();
+        let close = transition.evolve(
+            neutral,
+            &[AffectInfluence::PredictionMiss {
+                error: &error,
+                relationship: Some(RelationState {
+                    person_id: person,
+                    familiarity: 0.9,
+                    affinity: 0.9,
+                    trust: 0.9,
+                    comfort: 0.6,
+                    tension: 0.0,
+                }),
+            }],
+        );
+        assert!(
+            close.valence < stranger.valence,
+            "被她在意的人放鸽子该比一条无关的落空更难受：{} vs {}",
+            close.valence,
+            stranger.valence
+        );
+
+        // 同侧饱和：已经很难过时，再一记坏消息只落到剩下的一部分。
+        let already_low = AffectState {
+            valence: -0.9,
+            ..neutral
+        };
+        let from_low = transition.evolve(
+            already_low,
+            &[AffectInfluence::PredictionMiss {
+                error: &error,
+                relationship: None,
+            }],
+        );
+        let from_neutral = transition.evolve(
+            neutral,
+            &[AffectInfluence::PredictionMiss {
+                error: &error,
+                relationship: None,
+            }],
+        );
+        let low_step = (from_low.valence - already_low.valence).abs();
+        let neutral_step = (from_neutral.valence - neutral.valence).abs();
+        assert!(
+            low_step < neutral_step * 0.6,
+            "已经在负侧时同一记落空该明显更轻：{low_step} vs {neutral_step}"
+        );
+
+        // 反向的一记**不打折**：那是转向，不是叠加。
+        let good_news = expectation_error(0.8, 0.8, 1.0);
+        let turned = transition.evolve(
+            already_low,
+            &[AffectInfluence::PredictionMiss {
+                error: &good_news,
+                relationship: None,
+            }],
+        );
+        assert!(turned.valence > already_low.valence);
+    }
+
+    /// **把握越小，落空越轻。** 20% 把握与 95% 把握的落空不是同一件事。
+    #[test]
+    fn a_tentative_prediction_failing_hurts_less_than_a_confident_one() {
+        let transition = AffectTransition::default();
+        let neutral = AffectState::default();
+        let pull = |confidence: f32| {
+            // 幅度按 `ExpectationError` 的算法随把握走（这里直接用它的读数）。
+            let error = expectation_error(confidence, confidence, -1.0);
+            transition
+                .evolve(
+                    neutral,
+                    &[AffectInfluence::PredictionMiss {
+                        error: &error,
+                        relationship: None,
+                    }],
+                )
+                .valence
+        };
+        let tentative = pull(0.2);
+        let confident = pull(0.95);
+        assert!(
+            confident < tentative,
+            "越有把握的事落空，掉得越多：{confident} vs {tentative}"
+        );
+        assert!(
+            tentative > -transition.prediction_miss.valence_gain,
+            "两成把握的落空几乎不该动她"
+        );
+    }
+
+    /// 模型提的是意图，不是"把情绪设成这个值"：它按有界速率靠拢，
+    /// 于是和别的动因是相加关系，而不是把刚发生的事整行抹掉。
+    #[test]
+    fn a_deliberate_update_blends_instead_of_overwriting() {
+        let transition = AffectTransition::default();
+        let after_a_miss = AffectState {
+            valence: -0.6,
+            arousal: 0.5,
+            social_energy: 0.3,
+            curiosity: 0.2,
+        };
+        // 模型想把情绪"设回"一个完全不同的值。
+        let proposed = AffectState {
+            valence: 0.9,
+            arousal: 0.0,
+            social_energy: 1.0,
+            curiosity: 1.0,
+        };
+        let next = transition.evolve(after_a_miss, &[AffectInfluence::Deliberate(proposed)]);
+        assert!(next.valence < 0.0, "刚发生的那一记不该被整行抹掉");
+        assert!(
+            next.valence > after_a_miss.valence,
+            "但它确实在往模型那边走"
+        );
+        assert!(next.social_energy < proposed.social_energy);
     }
 
     /// 情绪的时间常数现在有名字、可覆盖，而**同一份状态用不同常数会走出

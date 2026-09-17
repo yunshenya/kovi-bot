@@ -619,7 +619,7 @@ impl ProactiveSystem {
             let impulse = assessment.appraisal().impulse();
             let salience = (impulse * 100.0).round().clamp(0.0, 100.0) as u8;
             match assessment.decision() {
-                crate::ExpressionDecision::Speak(_) => {
+                crate::ExpressionDecision::Speak => {
                     let opportunity = ProactiveOpportunity {
                         person_id: candidate.person_id,
                         motive,

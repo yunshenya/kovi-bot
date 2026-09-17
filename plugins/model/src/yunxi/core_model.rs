@@ -4664,6 +4664,7 @@ impl KoviModelBackend {
         conversation: QqConversation,
         request_text: Option<&str>,
         speaker_person_id: Option<PersonId>,
+        encoding: Option<yunxi_core::EncodingStrength>,
     ) -> ToolExecutionContext {
         let (subject_id, actor_user_id, destination, is_admin, is_main_admin, group_paused) =
             match conversation {
@@ -4690,6 +4691,9 @@ impl KoviModelBackend {
             subject_id,
             actor_user_id,
             speaker_person_id,
+            // 本轮 Core 的记忆编码判据：`memory.remember` 用它定重要度，
+            // 模型自己不填那个数。
+            encoding,
             is_admin,
             is_main_admin,
             // 这里的 `context` 会一路传到记忆检索的 SQL 里当作用域判据
@@ -7001,6 +7005,7 @@ impl ModelBackend for KoviModelBackend {
                     conversation,
                     message.map(|message| message.content.as_text()),
                     message.map(|message| message.sender),
+                    input.encoding,
                 )
                 .await;
             let route_decision = select_host_model_route(

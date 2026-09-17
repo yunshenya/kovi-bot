@@ -122,12 +122,13 @@ pub use executive::{
     confidence_level, hypothesis_state, update_confidence,
 };
 pub use expression::{
-    CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionBrief,
-    ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionInput, ExpressionMotive,
-    ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence, ExpressionSilenceReason,
-    ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait, ExpressionWaitReason,
-    ExpressionWeights, InitiativeSignals, InitiativeSuppression, MAX_BRIEF_LINE_CHARS,
-    MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable, is_addressed_to_her,
+    CognitiveParameters, ExpressionAppraisal, ExpressionAssessment, ExpressionAuthority,
+    ExpressionBrief, ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionInput,
+    ExpressionMotive, ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence,
+    ExpressionSilenceReason, ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait,
+    ExpressionWaitReason, ExpressionWeights, InitiativeSignals, InitiativeSuppression,
+    MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
+    expression_authority, is_addressed_to_her,
 };
 pub use goal::{
     Goal, GoalDraft, GoalKind, GoalOwner, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
@@ -141,8 +142,8 @@ pub use identity::{
 };
 pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
-    DEFAULT_MEMORY_REQUEST_IMPORTANCE, EncodingEvidence, EncodingStrength, EncodingTuning,
-    EncodingTuningError, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE,
+    EncodingEvidence, EncodingStrength, EncodingTuning, EncodingTuningError,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE,
     MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES,
     MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
@@ -158,18 +159,19 @@ pub use open_loop::{
     OpenLoopTuningError, OpenLoopValidationError, activate_open_loops, world_loop_draft,
 };
 pub use planner::{
-    AffectState, AffectTuning, AffectTuningError, ConversationTurnDirective, DecisionDisposition,
-    DecisionPlan, InteractionCueValidationError, InteractionCues, InteractionStateEvolution,
-    MAX_PLAN_EXPECTATION_WINDOW_SECS, MAX_PLAN_EXPECTATIONS, MAX_PLAN_GOAL_BYTES,
-    MAX_PLAN_GOAL_CHARS, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_MEMORIES,
-    MAX_PLANNER_OPEN_LOOPS, MAX_PLANNER_STATE_UPDATES, MAX_PLANNER_TOPIC_BYTES,
-    MAX_PLANNER_TOPIC_CHARS, MIN_PLAN_EXPECTATION_WINDOW_SECS, MINIMUM_DRIFT, ModelBackend,
-    ModelBackendError, ModelBackendFuture, PersonStateRead, PlanExpectation, PlanGoal, Planner,
-    PlannerError, PlannerInput, PlannerInputValidationError, PlannerOutput,
-    PlannerOutputValidationError, PlannerStateSnapshot, RelationNudge, RelationPull, RelationState,
-    StateUpdateProposal, adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
-    drift_affect_state, drift_affect_state_with, drift_relation_state, evolve_interaction_state,
-    exponential_retention, relation_evidence_nudge, relation_half_lives,
+    AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,
+    ConversationTurnDirective, DecisionDisposition, DecisionPlan, InteractionCueValidationError,
+    InteractionCues, InteractionStateEvolution, MAX_PLAN_EXPECTATION_WINDOW_SECS,
+    MAX_PLAN_EXPECTATIONS, MAX_PLAN_GOAL_BYTES, MAX_PLAN_GOAL_CHARS, MAX_PLANNER_GOALS,
+    MAX_PLANNER_INTENTS, MAX_PLANNER_MEMORIES, MAX_PLANNER_OPEN_LOOPS, MAX_PLANNER_STATE_UPDATES,
+    MAX_PLANNER_TOPIC_BYTES, MAX_PLANNER_TOPIC_CHARS, MIN_PLAN_EXPECTATION_WINDOW_SECS,
+    MINIMUM_DRIFT, ModelBackend, ModelBackendError, ModelBackendFuture, PersonStateRead,
+    PlanExpectation, PlanGoal, Planner, PlannerError, PlannerInput, PlannerInputValidationError,
+    PlannerOutput, PlannerOutputValidationError, PlannerStateSnapshot, PredictionMissTuning,
+    RelationNudge, RelationPull, RelationState, StateUpdateProposal, StructuralMessageSignals,
+    adjust_relation_tension, apply_interaction_cues, apply_relation_nudge, drift_affect_state,
+    drift_affect_state_with, drift_relation_state, evolve_interaction_state, exponential_retention,
+    relation_evidence_nudge, relation_half_lives, structural_message_signals,
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, Clock, ConversationMemberStore,

@@ -540,6 +540,7 @@ pub(crate) async fn remember_model_memory(
     destination: crate::model::MessageDestination,
     speaker_person_id: Option<PersonId>,
     request: yunxi_core::MemoryRequest,
+    encoding: Option<yunxi_core::EncodingStrength>,
 ) -> Result<String, String> {
     let Some(store) = super::memory_store() else {
         return Err("记忆存储不可用".to_string());
@@ -577,17 +578,22 @@ pub(crate) async fn remember_model_memory(
     }
 
     let scope = model_memory_scope(destination).await?;
-    let written = write_memory(
-        store.as_ref(),
-        scope,
-        request.content(),
-        request.kind(),
-        request.importance(),
-        Utc::now(),
-        &[],
-    )
-    .await
-    .map_err(|error| format!("写入失败: {error}"))?;
+    // **重要度由 Core 的编码判据定，模型只给内容。** 没有判据就不写——
+    // 退回某个默认值等于让"她记得住什么"重新变成一个拍出来的数。
+    let Some(strength) = encoding else {
+        return Err("这一轮没有 Core 的记忆编码判据，不写".to_string());
+    };
+    let Some(draft) = request
+        .encoded_draft(scope, Utc::now(), strength)
+        .map_err(|error| format!("记忆内容不可用：{error}"))?
+    else {
+        // Core 判过：这件事不值得进长期记忆。模型想记也不行。
+        return Ok("这件事不值得长期记住，没写。".to_string());
+    };
+    let written = store
+        .remember(&draft)
+        .await
+        .map_err(|error| format!("写入失败: {error}"))?;
     // 留痕：她能自己记什么、记成什么重要度，是这类"模型自主写入"最需要可审计的部分。
     println!(
         "[INFO] 模型自记记忆 scope={:?} kind={:?} importance={}: {}",

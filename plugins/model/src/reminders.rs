@@ -562,6 +562,7 @@ async fn build_generic_task(reminder: &ClaimedReminder) -> Result<String> {
             actor_user_id: reminder.creator_user_id,
             // 调度回合没有发言人：`memory.remember` 在定时任务里本来就不提供。
             speaker_person_id: None,
+            encoding: None,
             is_admin: false,
             is_main_admin: false,
             context: "scheduled_task",

@@ -28,9 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::{Host, Url};
 use yunxi_core::{
-    DEFAULT_MEMORY_REQUEST_IMPORTANCE, EventPriority, MAX_MEMORY_IMPORTANCE,
-    MEMORY_PROTECTED_IMPORTANCE, MemoryKind, PersonId, ToolCompletedEvent, ToolFailedEvent,
-    WorldEventKind,
+    EventPriority, MAX_MEMORY_IMPORTANCE, MEMORY_PROTECTED_IMPORTANCE, MemoryKind, PersonId,
+    ToolCompletedEvent, ToolFailedEvent, WorldEventKind,
 };
 
 const MAX_WEB_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -271,6 +270,16 @@ pub(crate) struct ToolExecutionContext {
     /// 人作用域，于是群里说的"以后叫我小明"永远不进档案（台账 §18.4 / §19）。Core 的事件
     /// 本来就带着发言人，这里只是把它传下来。
     pub(crate) speaker_person_id: Option<PersonId>,
+    /// 本轮 Core 算出来的记忆编码判据。
+    ///
+    /// **模型不决定 `importance`**：`memory.remember` 给的是**内容**，记多重由
+    /// Core 的 `EncodingStrength` 定（见 `MemoryRequest::encoded_draft`）。
+    /// 它由 `core_model::plan` 从本轮的 `PlannerInput.encoding` 里带下来——
+    /// 只有那里同时看得见"这一轮发生了什么"和"Core 怎么判它"。
+    ///
+    /// `None` 表示这一轮没有 Core 的判据（例如提醒投递那条非模型路径），
+    /// 此时写入会被拒绝而不是按某个默认值落库。
+    pub(crate) encoding: Option<yunxi_core::EncodingStrength>,
     pub(crate) is_admin: bool,
     pub(crate) is_main_admin: bool,
     pub(crate) context: &'static str,
@@ -368,8 +377,8 @@ fn memory_search_schema() -> Value {
                 "minimum": 0,
                 "maximum": MAX_MEMORY_IMPORTANCE,
                 "description": format!(
-                    "重要度下限，与 memory_remember 同一刻度（0-{MAX_MEMORY_IMPORTANCE}，\
-                     {DEFAULT_MEMORY_REQUEST_IMPORTANCE} 是默认档）。想只找\
+                    "重要度下限，与 memory_remember 同一刻度（0-{MAX_MEMORY_IMPORTANCE}）。\
+                     重要度由 Core 的编码判据写入，不是模型填的。想只找\
                      「很重要、不该忘」的那种就填 {MEMORY_PROTECTED_IMPORTANCE} 以上。"
                 )
             },
@@ -1461,6 +1470,7 @@ impl ToolRegistry {
             subject_id: 0,
             actor_user_id: 0,
             speaker_person_id: None,
+            encoding: None,
             is_admin: false,
             is_main_admin: false,
             context: "tool_spec_lookup",
@@ -3172,6 +3182,7 @@ async fn remember_memory(
         tool_context.destination,
         tool_context.speaker_person_id,
         request,
+        tool_context.encoding,
     )
     .await
     .map_err(|error| anyhow!("{error}"))
@@ -5347,6 +5358,7 @@ mod tests {
             subject_id: 42,
             actor_user_id: 42,
             speaker_person_id: None,
+            encoding: None,
             is_admin: true,
             is_main_admin: true,
             context: "tool_access_test",
@@ -6083,6 +6095,7 @@ mod tests {
             subject_id: 1,
             actor_user_id: 1,
             speaker_person_id: None,
+            encoding: None,
             is_admin: false,
             is_main_admin: false,
             context: "group_chat",

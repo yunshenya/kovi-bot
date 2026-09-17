@@ -76,6 +76,8 @@ const MAX_PREDICTION_ERRORS_IN_CONTEXT: usize = 4;
 const MAX_EXPRESSION_WAIT_SECS: i64 = 24 * 60 * 60;
 /// 同一句话在这个会话里重复到几次，就算"完全谈不上新"。
 const MAX_REPEATS_FOR_ENCODING: usize = 3;
+/// 一个人的情绪上最多排几记还没消化的预测误差。
+const MAX_PENDING_PREDICTION_MISSES: usize = 4;
 /// 一次没落地的情绪增量最多为一多少人排队。
 ///
 /// 它是一个漏桶：只有在"有 store、而她真的要去面对那个人"时才会排空。
@@ -601,14 +603,20 @@ pub struct CognitiveRuntime {
     world_confidence: Option<InstalledCalibrationSource>,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
     tool_domains: HashMap<String, String>,
+    /// 情绪演化的**唯一入口**（见 [`crate::AffectTransition`]）。
+    affect_transition: crate::AffectTransition,
     /// 尚未消退的预测误差。预期一结算就从控制器里移除（那是配额管理），
     /// 而"她还在为那件事分神"要比预期本身活得久，所以它另存一份有界账本。
     predictions: crate::ExpectationLedger,
-    /// 排好队、等着落进某个人情绪里的预测误差增量。
+    /// 排好队、等着作用到某个人情绪上的预测误差。
     ///
-    /// 不在观测那一刻直接写库：`process_event` 是同步的，而情绪是一次
-    /// **状态演化**（要先漂移、再叠加），它只该在她真正要面对这个人之前发生。
-    pending_prediction_affect: HashMap<PersonId, crate::AffectPull>,
+    /// 排的是**动因**（发生了什么、关于谁），不是"valence 减多少"——
+    /// 后者会让这里变成第二个独立的 Affect 写入器，而影响的大小必须由
+    /// [`crate::AffectTransition`] 结合她此刻的状态算出来。
+    ///
+    /// 不在观测那一刻直接写库：`process_event` 是同步的，而情绪是一次状态演化，
+    /// 它只该在她真正要面对这个人之前发生。
+    pending_prediction_affect: HashMap<PersonId, Vec<crate::ExpectationError>>,
     /// 每条预期是关于谁的。用来在它落空时找对情绪的落点。
     ///
     /// 不放进 `Expectation` 本身：那会改持久化契约，而"这条预期属于谁"是
@@ -818,6 +826,7 @@ impl CognitiveRuntime {
                 tool_domains: HashMap::new(),
                 predictions: crate::ExpectationLedger::default(),
                 pending_prediction_affect: HashMap::new(),
+                affect_transition: crate::AffectTransition::default(),
                 expectation_subjects: HashMap::new(),
                 expectation_subject_order: VecDeque::new(),
                 max_trace_depth: config.max_trace_depth,
@@ -1067,16 +1076,11 @@ impl CognitiveRuntime {
             && (self.pending_prediction_affect.contains_key(&person_id)
                 || self.pending_prediction_affect.len() < MAX_PENDING_AFFECT_PULLS)
         {
-            let pull = error.affect_pull(tuning);
-            if !pull.is_zero() {
-                let entry = self
-                    .pending_prediction_affect
-                    .entry(person_id)
-                    .or_insert(crate::AffectPull::new(0.0, 0.0));
-                *entry = crate::AffectPull::new(
-                    entry.valence + pull.valence,
-                    entry.arousal + pull.arousal,
-                );
+            // 排的是**动因**：大小由统一的演化入口结合她此刻的状态算，
+            // 这里不做任何"valence 减多少"的判断。
+            let queued = self.pending_prediction_affect.entry(person_id).or_default();
+            if queued.len() < MAX_PENDING_PREDICTION_MISSES {
+                queued.push(error.clone());
             }
         }
         self.predictions.record(error);
@@ -1205,9 +1209,15 @@ impl CognitiveRuntime {
 
     /// 把排队的预测误差落进情绪里。
     ///
-    /// **这里是这条通道唯一的写者。** 模型提的情绪更新在它之后才被读出来
-    /// （`planner_input_with_context` 读的是 store），所以模型看到的是叠加之后
-    /// 的状态、并且是在它上面继续改，而不是把它抹掉。
+    /// **它不是第二个 Affect 写入器。** 落到状态上的那一步走的是
+    /// [`crate::AffectTransition::evolve`]——和回合结构、语义 cues、时间漂移、
+    /// 模型提议**同一个入口**。这里只做两件演化本身不该知道的事：从 store
+    /// 读当前状态、把结果写回去。
+    ///
+    /// 影响的大小由入口结合三件事算出来：她原本有多确定（`error.magnitude`
+    /// 里已经含了 confidence）、这件事关于谁（关系一起带进去）、以及她此刻
+    /// 在哪一边（同侧饱和）。所以 `PredictionError → valence -= 0.3` 这种写法
+    /// 在这里写不出来。
     ///
     /// 不再叠加一次时间漂移：store 的读路径已经应用过漂移（这正是
     /// `drift_affect_state` 与 `MINIMUM_DRIFT` 存在的意义），再漂一次等于让
@@ -1219,15 +1229,26 @@ impl CognitiveRuntime {
         if self.pending_prediction_affect.is_empty() {
             return;
         }
-        let pulls = std::mem::take(&mut self.pending_prediction_affect);
+        let queued = std::mem::take(&mut self.pending_prediction_affect);
         let Some(services) = self.services.clone() else {
             return;
         };
-        for (person_id, pull) in pulls {
+        let transition = self.affect_transition;
+        for (person_id, errors) in queued {
             let Ok(current) = services.affect.get(person_id).await else {
                 continue;
             };
-            let next = pull.apply(current);
+            // 关系要一起带进演化：被一个她在意的人放鸽子，和一条无关的工具
+            // 超时，不该产生同样的情绪。
+            let relationship = services.relations.get(person_id).await.ok().flatten();
+            let influences = errors
+                .iter()
+                .map(|error| crate::AffectInfluence::PredictionMiss {
+                    error,
+                    relationship,
+                })
+                .collect::<Vec<_>>();
+            let next = transition.evolve(current, &influences);
             let _ = services.affect.set(person_id, next).await;
         }
     }
@@ -1365,6 +1386,71 @@ impl CognitiveRuntime {
                 .with_source_message_id(event.source_message_id());
             let _ = services.open_loops.create(&draft).await;
         }
+    }
+
+    /// 表达闸门的**判定链**：这一轮到底放不放模型过去。
+    ///
+    /// 三层，顺序就是优先级（见 [`crate::ExpressionAuthority`]）：
+    ///
+    /// 1. `Prohibited`——政策禁止（对方要她停、宿主不给回）。不放行，也不记账
+    ///    之外的任何动作。
+    /// 2. `Protected`——**知觉已经判过"这条必须处理"**。这时表达判定无权让它
+    ///    空掉：判 `Silence` / `Wait` 也照样放行，那张发言单（带着如实反映风险
+    ///    的语气）一起交给模型。认知模型最坏只能让她说得更克制。
+    /// 3. `Ordinary`——判定说了算。判 `Silence` / `Wait` 直接跳过模型，这正是
+    ///    省下来的那一笔。
+    ///
+    /// 返回 `true` 表示这一轮继续往下走（要么 Speak，要么被保护）。
+    async fn expression_lets_the_model_through(
+        &mut self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        pass: &ExpressionPass,
+    ) -> bool {
+        use crate::ExpressionAuthority::{Ordinary, Prohibited, Protected};
+        let authority = crate::expression_authority(
+            attention,
+            pass.assessment
+                .decision()
+                .silence()
+                .map(crate::ExpressionSilence::reason),
+        );
+        match authority {
+            Prohibited => {
+                self.record_expression_decision(event, pass);
+                false
+            }
+            Protected => {
+                // 放行，但仍然把"她本来判的是什么"记下来——否则"这一轮是被
+                // 硬约束层顶回来的"在运维侧看不见，而它恰恰是硬约束层存在的
+                // 证据。
+                if !pass.assessment.decision().calls_the_model() {
+                    self.record_protected_expression(event, pass);
+                }
+                true
+            }
+            Ordinary => {
+                if pass.assessment.decision().calls_the_model() {
+                    return true;
+                }
+                self.record_expression_decision(event, pass);
+                if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
+                    self.note_expression_wait(event, wait).await;
+                }
+                false
+            }
+        }
+    }
+
+    /// 记一次"判定说沉默，但硬约束层把它顶回来了"。
+    fn record_protected_expression(&self, event: &WorldEvent, pass: &ExpressionPass) {
+        let mut record =
+            crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
+        record.reason_tags = vec![crate::ExecutiveReasonTag::ExpressionProtected];
+        record.confidence = pass.assessment.appraisal().impulse();
+        let _ = self
+            .executive
+            .record_decision_for_scope(executive_scope_for_event(event), record);
     }
 
     /// 把"她决定不开口 / 再等等"记进决策账本。
@@ -1609,10 +1695,21 @@ impl CognitiveRuntime {
             {
                 continue;
             }
+            // **预期带多少把握，来自校准账本。** 这一条把
+            // `Calibration → FuturePrediction` 真正闭上：她在某个工具上的实测
+            // 可靠性，就是"我叫了它、它应该会回话"这件事的置信度。
+            //
+            // 在此之前这里写死 1.0，于是"误差大小要考虑把握"那一条从来没起过
+            // 作用——不管她多不信这个工具，落空都按满格算。没用过的工具取账本
+            // 的中性起点（0.5），而不是"一定成"。
+            let confidence = self
+                .calibration
+                .confidence(&crate::CalibrationScope::tool(tool_name), Utc::now())
+                .unwrap_or_else(|| self.calibration.tuning().initial_confidence);
             let expectation = crate::Expectation::new(
                 source_action_id,
                 pattern,
-                1.0,
+                confidence,
                 Some(Utc::now() + TOOL_OUTCOME_EXPECTATION_WINDOW),
             )
             .for_trace(root);
@@ -2087,22 +2184,16 @@ impl CognitiveRuntime {
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
         let pass = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(pass) = pass.as_ref()
-            && !pass.assessment.decision().calls_the_model()
+            && !self
+                .expression_lets_the_model_through(&planner_event, observation.attention, pass)
+                .await
         {
-            self.record_expression_decision(&planner_event, pass);
-            if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
-                self.note_expression_wait(&planner_event, wait).await;
-            }
             return Ok(observed_without_planning(observation));
         }
         if let Some(pass) = pass.as_ref() {
-            input = input.with_encoding(pass.encoding);
-        }
-        if let Some(brief) = pass
-            .as_ref()
-            .and_then(|pass| pass.assessment.brief().cloned())
-        {
-            input = input.with_expression(brief);
+            input = input
+                .with_encoding(pass.encoding)
+                .with_expression(pass.assessment.brief().clone());
         }
         if !self.claim_task_round(&planner_event) {
             return Ok(observed_without_planning(observation));
@@ -2215,22 +2306,16 @@ impl CognitiveRuntime {
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
         let pass = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(pass) = pass.as_ref()
-            && !pass.assessment.decision().calls_the_model()
+            && !self
+                .expression_lets_the_model_through(&planner_event, observation.attention, pass)
+                .await
         {
-            self.record_expression_decision(&planner_event, pass);
-            if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
-                self.note_expression_wait(&planner_event, wait).await;
-            }
             return Ok(observed_without_planning(observation));
         }
         if let Some(pass) = pass.as_ref() {
-            input = input.with_encoding(pass.encoding);
-        }
-        if let Some(brief) = pass
-            .as_ref()
-            .and_then(|pass| pass.assessment.brief().cloned())
-        {
-            input = input.with_expression(brief);
+            input = input
+                .with_encoding(pass.encoding)
+                .with_expression(pass.assessment.brief().clone());
         }
         if !self.claim_task_round(&planner_event) {
             // The task has taken all the steps it is allowed. Let it settle
@@ -3047,9 +3132,27 @@ impl CognitiveRuntime {
                             applied_updates,
                         )
                     })?;
+                    // **模型提的是意图，不是"把情绪设成这个值"。** 它走同一个
+                    // 演化入口、按一个有界的速率靠拢，于是它和别的动因是相加
+                    // 关系——而不是由它整行覆盖掉刚刚发生的那一记落空。
+                    let current = match services.affect.get(person_id).await {
+                        Ok(current) => current,
+                        // 读不到当前状态时**不写**：写下去的就是"她此刻刚好是
+                        // 模型提的那个值"，而库里那份真实情绪会被直接覆盖。
+                        Err(error) => {
+                            return Err(state_update_error(
+                                "affect",
+                                error.to_string(),
+                                applied_updates,
+                            ));
+                        }
+                    };
+                    let next = self
+                        .affect_transition
+                        .evolve(current, &[crate::AffectInfluence::Deliberate(*affect)]);
                     services
                         .affect
-                        .set(person_id, *affect)
+                        .set(person_id, next)
                         .await
                         .map_err(|error| {
                             state_update_error("affect", error.to_string(), applied_updates)
@@ -3320,7 +3423,7 @@ struct ExpressionPass {
 fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::ExecutiveReasonTag> {
     use crate::ExecutiveReasonTag as Tag;
     match decision {
-        ExpressionDecision::Speak(_) => Vec::new(),
+        ExpressionDecision::Speak => Vec::new(),
         ExpressionDecision::Wait(_) => vec![Tag::ExpressionDeferred],
         ExpressionDecision::Silence(silence) => vec![match silence.reason() {
             ExpressionSilenceReason::NoImpulse => Tag::NoExpressionImpulse,
@@ -10133,14 +10236,27 @@ mod tests {
             .expect("conversation state");
         assert_eq!(snapshot.current_topic.as_deref(), Some("runtime closure"));
         assert!(!snapshot.open_loops.contains(&open_loop_id));
-        assert_eq!(
-            affects
-                .updates
-                .lock()
-                .expect("affect recorder lock")
-                .as_slice(),
-            &[(person_id, affect)]
+        // **模型提的是意图，不是"把情绪设成这个值"。** 它走统一的演化入口、
+        // 按 `deliberate_rate` 靠拢（`TestAffectStore::get` 回默认状态，
+        // 所以起点是中性的）。整行覆盖会让这一轮刚发生的那一记落空被抹掉。
+        let written = affects
+            .updates
+            .lock()
+            .expect("affect recorder lock")
+            .clone();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, person_id);
+        let rate = crate::AffectTransition::default().deliberate_rate;
+        let start = AffectState::default();
+        assert!(
+            (written[0].1.valence - start.valence - (affect.valence - start.valence) * rate).abs()
+                < 1e-5
         );
+        assert!(
+            (written[0].1.arousal - start.arousal - (affect.arousal - start.arousal) * rate).abs()
+                < 1e-5
+        );
+        assert!(written[0].1.social_energy < start.social_energy);
         assert_eq!(
             relations
                 .updates
@@ -10260,13 +10376,16 @@ mod tests {
             PlannedProcessingOutcome::Planned { plan, .. }
                 if plan.intents.is_empty() && plan.state_updates.len() == 2
         ));
+        // **读两次是有意的**：一次是这一轮装配上下文，一次是模型提更新时的
+        // 读—改—写。少了后者，整行覆盖会把这一轮刚发生的落空一起抹掉。
+        // 这里守的是原意——**只写一次**（下面那条断言），不是"只读一次"。
         assert_eq!(
             affects
                 .reads
                 .lock()
                 .expect("affect recorder lock")
                 .as_slice(),
-            &[person_id]
+            &[person_id, person_id]
         );
         assert_eq!(
             relations
@@ -10276,13 +10395,25 @@ mod tests {
                 .as_slice(),
             &[person_id]
         );
-        assert_eq!(
-            affects
-                .updates
-                .lock()
-                .expect("affect recorder lock")
-                .as_slice(),
-            &[(person_id, expected.affect)]
+        // 写下去的是**靠拢之后**的状态，不是模型提的那个值本身：
+        // `TestAffectStore::get` 回默认状态，所以它落在中性到 `expected.affect`
+        // 之间的那一段上。关系那一侧不受影响（它本来就走 delta 通道）。
+        let written = affects
+            .updates
+            .lock()
+            .expect("affect recorder lock")
+            .clone();
+        assert_eq!(written.len(), 1, "语义理解只该写一次情绪");
+        assert_eq!(written[0].0, person_id);
+        let start = AffectState::default();
+        let rate = crate::AffectTransition::default().deliberate_rate;
+        assert!(
+            (written[0].1.valence
+                - (start.valence + (expected.affect.valence - start.valence) * rate))
+                .abs()
+                < 1e-5,
+            "实际 {:?}",
+            written[0].1
         );
         assert_eq!(
             relations
@@ -10469,14 +10600,20 @@ mod tests {
                 ..
             })
         ));
+        let written = affects
+            .updates
+            .lock()
+            .expect("affect recorder lock")
+            .clone();
         assert_eq!(
-            affects
-                .updates
-                .lock()
-                .expect("affect recorder lock")
-                .as_slice(),
-            &[(person_id, affect)],
+            written.len(),
+            1,
             "fail-fast batches report, but cannot roll back, prior port commits"
+        );
+        assert_eq!(written[0].0, person_id);
+        assert!(
+            written[0].1.valence.abs() < affect.valence.abs(),
+            "靠拢而不是覆盖：写下去的是朝模型那个值走了一步的状态"
         );
     }
 
@@ -11795,6 +11932,99 @@ mod tests {
                 .iter()
                 .any(|record| record.scope().name() == "web.search"),
             "她最近在哪个工具上不准，规划必须看得见"
+        );
+    }
+
+    /// **MustHandle 是独立的硬约束层：认知模型判沉默也吞不掉它。**
+    ///
+    /// 这是与"表达判定说了算"并列的一条边界。表达判定读的是有界的当下状态，
+    /// 它会误判；而它误判的代价不该是**一句直接对她说的话被完全吞掉**。
+    ///
+    /// 这里用一个**必然被判沉默**的熟人场景（张力拉满、陌生感高、又是公开
+    /// 场合）来验证：`Attend` 的同类消息会被判 Silence 跳过模型，而 `MustHandle`
+    /// 的那条照样走完一轮，并且账本上留下"是硬约束层顶回来的"。
+    #[tokio::test]
+    async fn a_must_handle_message_is_never_swallowed_by_the_expression_gate() {
+        async fn calls_for(
+            attention_is_mandatory: bool,
+        ) -> (usize, Vec<crate::ExecutiveReasonTag>) {
+            let conversation_id = ConversationId::new();
+            let person_id = PersonId::new();
+            let relations = Arc::new(RoundTripRelationStore::default());
+            let affect = Arc::new(RoundTripAffectStore::default());
+            let services = CoreServices::new(Arc::new(FakeModel))
+                .with_relations(relations.clone())
+                .with_affect(affect.clone());
+            let (_, mut runtime) =
+                CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                    .expect("runtime builds");
+            let (model, calls, _) = RecordingModel::new();
+            runtime = runtime.with_planner(Planner::from_model(model));
+
+            // 一个"必然想忍住"的场景：张力拉满、不熟、情绪很差。
+            relations.set(RelationState {
+                person_id,
+                familiarity: 0.05,
+                affinity: -0.5,
+                trust: -0.6,
+                comfort: -0.7,
+                tension: 0.95,
+            });
+            affect.set(
+                person_id,
+                AffectState {
+                    valence: -0.9,
+                    arousal: 0.8,
+                    social_energy: 0.9,
+                    curiosity: 0.6,
+                },
+            );
+
+            let event = if attention_is_mandatory {
+                // 点名了她：`MustHandle`。
+                spoken_message(
+                    conversation_id,
+                    person_id,
+                    ConversationKind::Group,
+                    "你怎么看",
+                )
+            } else {
+                // 同一条消息，但没点她名：`Attend`。
+                ambient_group_message(conversation_id, person_id, "你怎么看")
+            };
+            let _ = runtime
+                .process_event_with_planner_and_actions(
+                    event,
+                    &ActionArbiter::new(ActionArbiterConfig::default()),
+                    &FakeActionPort,
+                )
+                .await
+                .expect("the turn must not fail");
+            let decisions = runtime
+                .executive()
+                .snapshot_for_scope(&ExecutiveScope::Conversation { conversation_id })
+                .recent_decisions;
+            let tags = decisions
+                .last()
+                .map(|record| record.reason_tags.clone())
+                .unwrap_or_default();
+            (calls.load(Ordering::SeqCst), tags)
+        }
+
+        let (ordinary_calls, ordinary_tags) = calls_for(false).await;
+        assert_eq!(
+            ordinary_calls, 0,
+            "普通路径上判了沉默就该省下这次调用：{ordinary_tags:?}"
+        );
+
+        let (protected_calls, protected_tags) = calls_for(true).await;
+        assert_eq!(
+            protected_calls, 1,
+            "被点名的消息即使判定想沉默，也必须走到模型那里：{protected_tags:?}"
+        );
+        assert!(
+            protected_tags.contains(&crate::ExecutiveReasonTag::ExpressionProtected),
+            "硬约束层顶回来的那一轮必须在账本上留下痕迹：{protected_tags:?}"
         );
     }
 

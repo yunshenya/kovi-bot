@@ -782,6 +782,9 @@ pub type SelfAssurance = crate::SelfAssessment;
 pub struct ExpressionAssessment {
     appraisal: ExpressionAppraisal,
     decision: ExpressionDecision,
+    /// 这一轮该说的那句话的约束。**总是算好**，因为硬约束层在判定不是
+    /// `Speak` 时也要用它（见 [`ExpressionAuthority`]）。
+    brief: ExpressionBrief,
 }
 
 impl ExpressionAssessment {
@@ -800,18 +803,19 @@ impl ExpressionAssessment {
         self.decision
     }
 
-    /// 决定开口时的那张发言单。
+    /// 这一轮开口要满足的约束。
+    ///
+    /// 判定是 `Silence` / `Wait` 时它依然在，而且语气里的 `restraint` 会如实
+    /// 反映压住她的那份风险——硬约束层正是拿它去让模型"克制地说"，而不是
+    /// 自己去编一个。
     #[must_use]
-    pub const fn brief(&self) -> Option<&ExpressionBrief> {
-        match &self.decision {
-            ExpressionDecision::Speak(brief) => Some(brief),
-            ExpressionDecision::Wait(_) | ExpressionDecision::Silence(_) => None,
-        }
+    pub const fn brief(&self) -> &ExpressionBrief {
+        &self.brief
     }
 
     #[must_use]
     pub const fn is_speak(&self) -> bool {
-        matches!(self.decision, ExpressionDecision::Speak(_))
+        matches!(self.decision, ExpressionDecision::Speak)
     }
 }
 
@@ -970,7 +974,10 @@ pub enum ExpressionSilenceReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ExpressionDecision {
-    Speak(ExpressionBrief),
+    /// 她会开口。具体那张发言单在
+    /// [`ExpressionAssessment::brief`] 上——它**总是**算好，因为硬约束层
+    /// （见 [`ExpressionAuthority`]）在判定不是 `Speak` 时也可能要用它。
+    Speak,
     Wait(ExpressionWait),
     Silence(ExpressionSilence),
 }
@@ -979,7 +986,7 @@ impl ExpressionDecision {
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Speak(_) => "speak",
+            Self::Speak => "speak",
             Self::Wait(_) => "wait",
             Self::Silence(_) => "silence",
         }
@@ -989,7 +996,7 @@ impl ExpressionDecision {
     pub const fn silence(&self) -> Option<&ExpressionSilence> {
         match self {
             Self::Silence(silence) => Some(silence),
-            Self::Speak(_) | Self::Wait(_) => None,
+            Self::Speak | Self::Wait(_) => None,
         }
     }
 
@@ -997,14 +1004,63 @@ impl ExpressionDecision {
     pub const fn wait(&self) -> Option<&ExpressionWait> {
         match self {
             Self::Wait(wait) => Some(wait),
-            Self::Speak(_) | Self::Silence(_) => None,
+            Self::Speak | Self::Silence(_) => None,
         }
     }
 
-    /// 这一轮要不要花一次模型调用。
+    /// 这一轮要不要花一次模型调用——**在普通路径上**。
+    ///
+    /// 硬约束层（[`ExpressionAuthority::Protected`]）会覆盖这个答案：那条路上
+    /// 无论判定是什么都要花一次，否则一次认知误判就能让她把一句直接对她说的话
+    /// 整个吞掉。
     #[must_use]
     pub const fn calls_the_model(&self) -> bool {
-        matches!(self, Self::Speak(_))
+        matches!(self, Self::Speak)
+    }
+}
+
+/// 一次判定的**约束力**：谁有权决定这一轮有没有输出。
+///
+/// 三层，顺序就是优先级。加进来是因为"Core 决定要不要说话"这条边界还差最后
+/// 一块：认知模型（表达判定）本身也会误判，而它误判的代价不该是"一句直接对
+/// 她说的话被完全吞掉"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionAuthority {
+    /// **最高**：政策禁止。对方要求她停下、宿主明说这一轮不给回——这一轮不
+    /// 存在输出，任何判定都无权推翻。
+    Prohibited,
+    /// **硬约束层**：知觉已经判过"这条必须处理"（私聊、点名、回她、明确要求）。
+    /// 表达判定仍然作数，但它给的是**约束**（语气克制到什么程度、要提到什么），
+    /// 不是否决。
+    ///
+    /// 为什么这一层必须独立存在：表达判定读的是有界的当下状态，它**会**误判
+    /// ——一次社交风险估计偏高、一次情绪读数不准，都不该让一句冲她来的话消失。
+    /// 有了这一层，认知模型最坏只能让她的措辞更克制，不能让那一轮空掉。
+    Protected,
+    /// **普通**：表达判定说了算。`Silence` / `Wait` 直接跳过模型——省下的正是
+    /// 那些她本来就没想接的旁听噪音。
+    Ordinary,
+}
+
+/// 这一轮属于哪一层。
+///
+/// 判据只有两个来源：知觉档位（[`AttentionResult`]）与政策禁令
+/// （[`ExpressionSilenceReason::ReplyNotAllowed`]）。**表达判定本身不参与**
+/// ——这正是"独立"的意思：它没法把自己的失误升格成一次吞掉。
+#[must_use]
+pub fn expression_authority(
+    attention: AttentionResult,
+    silence: Option<ExpressionSilenceReason>,
+) -> ExpressionAuthority {
+    if matches!(silence, Some(ExpressionSilenceReason::ReplyNotAllowed)) {
+        return ExpressionAuthority::Prohibited;
+    }
+    match attention.disposition {
+        crate::AttentionDisposition::MustHandle => ExpressionAuthority::Protected,
+        crate::AttentionDisposition::Ignore
+        | crate::AttentionDisposition::ObserveOnly
+        | crate::AttentionDisposition::Attend => ExpressionAuthority::Ordinary,
     }
 }
 
@@ -1263,9 +1319,25 @@ impl ExpressionSystem {
             },
         };
         let decision = self.decide(input, &appraisal, &mut reasons);
+        // 发言单**无条件**算出来：硬约束层需要它在判定不是 `Speak` 时也作数。
+        // 没有可投递落点时退回"对当前会话"，那和判定给出的
+        // `NoDeliverableTarget` 是一致的——它仍然是一张说明"她想说什么"的单子。
+        let brief = brief_of(
+            input,
+            &appraisal,
+            &mut reasons,
+            target_of(&input.source).unwrap_or(SpeakTarget::Conversation(
+                input
+                    .source
+                    .event()
+                    .and_then(|event| event.scope().conversation_id())
+                    .unwrap_or_default(),
+            )),
+        );
         ExpressionAssessment {
             appraisal,
             decision,
+            brief,
         }
     }
 
@@ -1348,14 +1420,14 @@ impl ExpressionSystem {
             return ExpressionDecision::Wait(wait);
         }
 
-        let Some(target) = target_of(&input.source) else {
+        if target_of(&input.source).is_none() {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoDeliverableTarget,
                 impulse: appraisal.impulse,
                 social_risk: appraisal.social_risk,
             });
-        };
-        ExpressionDecision::Speak(brief_of(input, appraisal, reasons, target))
+        }
+        ExpressionDecision::Speak
     }
 }
 
@@ -2072,7 +2144,7 @@ mod tests {
             assessment.decision()
         );
         assert!(assessment.decision().calls_the_model());
-        let brief = assessment.brief().expect("开口必须带一张发言单");
+        let brief = assessment.brief();
         assert_eq!(brief.motive(), ExpressionMotive::CheckIn);
     }
 

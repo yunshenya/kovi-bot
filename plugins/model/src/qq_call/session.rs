@@ -1538,6 +1538,7 @@ impl PhoneTools {
             subject_id: caller,
             actor_user_id: caller,
             speaker_person_id: crate::yunxi::person_id_for_qq(caller).await,
+            encoding: None,
             is_admin: crate::model::utils::is_bot_admin(bot, caller),
             is_main_admin: crate::model::utils::is_main_admin(bot, caller),
             context: "private",

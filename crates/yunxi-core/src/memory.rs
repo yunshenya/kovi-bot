@@ -36,8 +36,6 @@ pub const MAX_PERSON_PROFILE_LINE_CHARS: usize = 200;
 /// 一句话，不是要落库的散文。收口放在 Core 而不是各宿主的工具实现里——白名单与边界属于
 /// Core 的记忆语义，第二个宿主不该再抄一遍（抄的时候漏一种类别不会报错，只会安静地少一类）。
 pub const MAX_MEMORY_REQUEST_CONTENT_CHARS: usize = 1_000;
-/// 模型没指定重要度时的缺省值。
-pub const DEFAULT_MEMORY_REQUEST_IMPORTANCE: u8 = 50;
 /// 一轮最多带多少条"关于这个人"的常驻档案（见 [`MemoryQuery::profile`]）。
 ///
 /// 档案块**不参与相似度排名**，所以它的成本是恒定的：每轮都在提示词里。上限就是它的价钱。
@@ -708,7 +706,6 @@ fn validate_subject(subject: String) -> Result<String, MemoryValidationError> {
 pub struct MemoryRequest {
     content: String,
     kind: MemoryKind,
-    importance: u8,
     subject: Option<String>,
 }
 
@@ -736,16 +733,11 @@ impl MemoryRequest {
                 });
             }
         };
-        let importance = match arguments.get("importance") {
-            None | Some(serde_json::Value::Null) => DEFAULT_MEMORY_REQUEST_IMPORTANCE,
-            Some(value) => {
-                let Some(number) = value.as_i64() else {
-                    return Err(MemoryRequestError::ImportanceNotAnInteger);
-                };
-                u8::try_from(number.clamp(0, i64::from(MAX_MEMORY_IMPORTANCE)))
-                    .unwrap_or(DEFAULT_MEMORY_REQUEST_IMPORTANCE)
-            }
-        };
+        // **`importance` 不在线上契约里。** 模型给的是**内容**（记什么），
+        // 记多重由 Core 的编码判据决定（见 `MemoryRequest::encoded_draft`）。
+        // 以前这个键由模型填，于是"她记得住什么"实际上由语言模型说了算——
+        // 那是用户 §10 明确不要的分工。多写这个键现在被当成未知键忽略，
+        // 而不是"按模型说的算"。
         // `subject` 只有长期要求用得上；别的类别给了就当没给——**不报错**：模型多写一个键
         // 不该让整条记忆丢掉（工具的 schema 已经把可写字段圈住了）。
         let subject = arguments
@@ -758,7 +750,6 @@ impl MemoryRequest {
         Ok(Self {
             content,
             kind,
-            importance,
             subject,
         })
     }
@@ -774,13 +765,30 @@ impl MemoryRequest {
     }
 
     #[must_use]
-    pub const fn importance(&self) -> u8 {
-        self.importance
-    }
-
-    #[must_use]
     pub fn subject(&self) -> Option<&str> {
         self.subject.as_deref()
+    }
+
+    /// 把模型给的**内容**与 Core 的**编码判据**合成一条草稿。
+    ///
+    /// 这是"Core 拥有记忆编码的决策权、模型只负责组织内容"的落点：
+    ///
+    /// - 重要度**只**来自 `strength`（它由 [`EncodingEvidence`] 折出来，
+    ///   含新颖度、注意、相关、情绪、预测误差、重复）；
+    /// - `strength` 没通过门槛时返回 `Ok(None)`——**模型想记，而 Core 判不值得记，
+    ///   就不记**。不是"按模型说的算"，也不是"按某个默认值算"。
+    pub fn encoded_draft(
+        &self,
+        scope: MemoryScope,
+        occurred_at: DateTime<Utc>,
+        strength: EncodingStrength,
+    ) -> Result<Option<MemoryDraft>, MemoryValidationError> {
+        let draft = MemoryDraft::new(scope, self.kind, self.content.clone(), occurred_at)?;
+        let draft = match self.subject.as_deref() {
+            Some(subject) => draft.with_subject(subject)?,
+            None => draft,
+        };
+        strength.apply(draft)
     }
 }
 
@@ -790,8 +798,6 @@ pub enum MemoryRequestError {
     EmptyContent,
     #[error("kind 只支持 fact / preference / event / profile，收到 {value}")]
     UnknownKind { value: String },
-    #[error("importance 必须是整数")]
-    ImportanceNotAnInteger,
 }
 
 /// 模型传进来的自由文本：去两端空白、按字符截断（不劈开多字节字符）。
@@ -1366,6 +1372,8 @@ mod tests {
     /// 一遍——抄的时候漏一种类别不会报错，只会安静地少一类（和"群里作用域"是同一类失败）。
     #[test]
     fn memory_requests_parse_the_documented_shape_and_default_values() {
+        // `importance` **不在线上契约里**：模型给的是内容，记多重由 Core 判。
+        // 多写这个键被当成未知键忽略，而不是"按模型说的算"。
         let request = MemoryRequest::from_arguments(&model_args(serde_json::json!({
             "content": " 她不吃香菜 ",
             "kind": "preference",
@@ -1374,7 +1382,6 @@ mod tests {
         .expect("应能解析");
         assert_eq!(request.content(), "她不吃香菜");
         assert_eq!(request.kind(), MemoryKind::Preference);
-        assert_eq!(request.importance(), 80);
         assert_eq!(request.subject(), None, "非 profile 不带 subject");
 
         let default = MemoryRequest::from_arguments(&model_args(
@@ -1382,7 +1389,59 @@ mod tests {
         ))
         .expect("应能解析");
         assert_eq!(default.kind(), MemoryKind::Fact, "缺省是事实");
-        assert_eq!(default.importance(), DEFAULT_MEMORY_REQUEST_IMPORTANCE);
+    }
+
+    /// **模型想记，而 Core 判不值得记，就不记。**
+    ///
+    /// 这是"Core 拥有记忆编码的决策权"最直接的一条：内容由模型组织，要不要留、
+    /// 留多重由 Core 的编码判据说。不是"按模型说的算"，也不是"按某个默认值算"。
+    #[test]
+    fn the_model_proposes_content_and_core_decides_whether_it_is_kept() {
+        let request = MemoryRequest::from_arguments(&model_args(serde_json::json!({
+            "content": "他随口说了一句今天天气不错",
+            "kind": "event"
+        })))
+        .expect("应能解析");
+        let scope = MemoryScope::Global;
+        let tuning = EncodingTuning::default();
+
+        // 平铺直叙：Core 判不值得记 → 不写。
+        let dull = EncodingStrength::compute(
+            EncodingEvidence {
+                attention: 0.2,
+                relevance: 0.2,
+                ..EncodingEvidence::default()
+            },
+            tuning,
+        );
+        assert!(
+            request
+                .encoded_draft(scope, Utc::now(), dull)
+                .expect("valid draft")
+                .is_none(),
+            "Core 判不值得记时，模型提的内容不该落库"
+        );
+
+        // 同一句话，但它是一次有分量的经历 → 记，而且重要度是 Core 算的。
+        let weighty = EncodingStrength::compute(
+            EncodingEvidence {
+                attention: 0.9,
+                novelty: 0.9,
+                emotional_intensity: 0.9,
+                relevance: 0.9,
+                prediction_error: 0.9,
+                relationship_weight: 0.9,
+                repetition: 0,
+            },
+            tuning,
+        );
+        let draft = request
+            .encoded_draft(scope, Utc::now(), weighty)
+            .expect("valid draft")
+            .expect("通过的判据必须产出草稿");
+        assert_eq!(draft.importance(), weighty.importance());
+        assert_eq!(draft.content(), "他随口说了一句今天天气不错");
+        assert_eq!(draft.kind(), MemoryKind::Event);
     }
 
     /// 长期要求：`subject` 只为 profile 保留，且收口到稳定键的字节上界。
@@ -1454,24 +1513,19 @@ mod tests {
             "{unknown}"
         );
 
-        let high = MemoryRequest::from_arguments(&model_args(
-            serde_json::json!({"content": "x", "importance": 250}),
-        ))
-        .expect("应能解析");
-        assert_eq!(high.importance(), 100, "越界要夹到 0..=100");
-        let low = MemoryRequest::from_arguments(&model_args(
-            serde_json::json!({"content": "x", "importance": -5}),
-        ))
-        .expect("应能解析");
-        assert_eq!(low.importance(), 0);
-        assert_eq!(
-            MemoryRequest::from_arguments(&model_args(
-                serde_json::json!({"content": "x", "importance": "很高"})
+        // 模型写什么类型的 importance 都不再影响结果——这个键根本不在契约里。
+        for importance in [
+            serde_json::json!(250),
+            serde_json::json!(-5),
+            serde_json::json!("很高"),
+            serde_json::json!(null),
+        ] {
+            let parsed = MemoryRequest::from_arguments(&model_args(
+                serde_json::json!({"content": "x", "importance": importance}),
             ))
-            .unwrap_err(),
-            MemoryRequestError::ImportanceNotAnInteger,
-            "非整数 importance 必须报错"
-        );
+            .expect("importance 不再参与解析，任何取值都不该让整条记忆丢掉");
+            assert_eq!(parsed.content(), "x");
+        }
 
         // 正文按字符收口（不劈开多字节字符）。
         let long = "长".repeat(MAX_MEMORY_REQUEST_CONTENT_CHARS + 500);

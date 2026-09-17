@@ -716,6 +716,7 @@ pub async fn control_model(
             actor_user_id: user_id,
             // V1 路也要给"关于这个人的长期要求"一个归属：QQ 号 → Core PersonId。
             speaker_person_id: crate::yunxi::person_id_for_qq(user_id).await,
+            encoding: None,
             is_admin: crate::model::utils::is_bot_admin(&bot, user_id),
             is_main_admin,
             context: "group_chat",
@@ -4440,6 +4441,7 @@ async fn private_chat_inner(
             subject_id: user_id,
             actor_user_id: user_id,
             speaker_person_id: crate::yunxi::person_id_for_qq(user_id).await,
+            encoding: None,
             is_admin: crate::model::utils::is_bot_admin(&bot, user_id),
             is_main_admin,
             context: "private_chat",
