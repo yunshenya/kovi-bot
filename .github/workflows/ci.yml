@@ -132,14 +132,20 @@ jobs:
           cargo test -p model --features integration-tests --test boundary_integration --locked
           redis_runtime_store_round_trips_through_the_black_box_api -- --ignored --exact
 
+      # 两条断言**必须各自一条命令**。它们以前被写进同一个 `>-` 折叠标量里，
+      # 于是第二个脚本变成了第一个脚本的**参数**：外层按 memory_store 跑测试、
+      # 内层却断言 memory_trace 的名字，必然报"跑过的测试里没有这条"。
+      # 这里的 `|` 块把两条命令分成两次独立调用，各自带自己的名字与 cargo 过滤词。
       - name: Run PostgreSQL integration tests
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::normalized_postgres_storage_round_trips
-          ./scripts/ci-assert-tests-ran.sh yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes
-          cargo test -p model --lib --locked
-          yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
+        run: |
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::normalized_postgres_storage_round_trips \
+            cargo test -p model --lib --locked \
+            yunxi::memory_store::tests::normalized_postgres_storage_round_trips -- --ignored --exact
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes \
+            cargo test -p model --lib --locked \
+            yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes -- --ignored --exact
 
       # 人物档案那条路：纯文本召回**带不上**滑出最近窗口的稳定事实，档案查询带得上，
       # 而且达到保护阈值的那条不会被保留期清掉（台账 §18）。
