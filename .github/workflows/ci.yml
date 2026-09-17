@@ -171,6 +171,17 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band -- --ignored --exact
 
+      # 并发丢更新（评审 K7）：`nudge` 的 SET 表达式必须直接读**被更新的那一行**。
+      # 用自连接 CTE 先把旧值算成派生表时，EPQ 不会重算它，于是整行按阻塞前的快照
+      # 写回、把并发写者刚提交的值覆盖掉——这条用例用一个占住行锁的连接把它钉住。
+      - name: Run relation nudge concurrency integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock
+          cargo test -p model --lib --locked
+          yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock -- --ignored --exact
+
       # 类别过滤必须进查询（台账 §21 A8）：后置筛选会先被别的类别占满候选窗口，
       # 模型要的那一类就在库里也拿不回来。
       - name: Run kind-scoped recall integration test
