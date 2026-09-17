@@ -184,9 +184,15 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
                 .begin()
                 .await
                 .map_err(|error| TraceError::Store(error.to_string()))?;
-            // **乐观并发**：带上来的 `version` 与库里不一致时返回 Conflict 而不是
-            // 覆盖。两个 runtime 同时吸收同一件事时，后到的那个应当放弃这一次，
-            // 而不是把前一个的累计量抹掉。
+            // **乐观并发**：带上来的 `version` 必须是"库里那个 + 1"，否则返回
+            // Conflict 而不是覆盖。两个 runtime 同时吸收同一件事时，后到的那个应当
+            // 放弃这一次，而不是把前一个的累计量抹掉。
+            //
+            // **严格到"相等也算冲突"**（`checked_sub` 而不是 `saturating_sub`）：
+            // 这一条以前用的是 `saturating_sub(1)`，于是"两个 runtime 都从零开始、
+            // 都提交 version 0"这个最典型的并发首写，后到的那个会匹配上
+            // `version = 0` 而**覆盖**先到的——正是这段注释说它要防的事。version 0
+            // 没有"前一个版本"，绑成 NULL 让 `version = NULL` 恒不成立即可。
             let row = query(
                 "INSERT INTO yunxi_memory_traces (
                      scope_kind, scope_id, trace_key, summary, kind, activation,
@@ -223,7 +229,14 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
             .bind(trace.last_seen())
             .bind(trace.promoted().map(yunxi_core::MemoryId::into_uuid))
             .bind(i64::try_from(trace.version()).unwrap_or(i64::MAX))
-            .bind(i64::try_from(trace.version().saturating_sub(1)).unwrap_or(0))
+            // `version == 0` → 绑 NULL：库里任何一行都不该匹配（`version = NULL`
+            // 在 SQL 里恒为 NULL，即"不成立"），于是它必然走 Conflict 分支。
+            .bind(
+                trace
+                    .version()
+                    .checked_sub(1)
+                    .and_then(|expected| i64::try_from(expected).ok()),
+            )
             .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| TraceError::Store(error.to_string()))?;
@@ -486,6 +499,76 @@ mod tests {
                 assert!(
                     matches!(store.upsert(&stale).await, Err(TraceError::Conflict)),
                     "版本对不上必须是 Conflict"
+                );
+
+                // **契约是"必须正好是库里那个 + 1"**，所以这不是"旧"版本，而是
+                // "已经用掉的"版本：两个 runtime 都从零开始、都提交 `version 0` 时，
+                // 后到的那个必须放弃——这一条以前被 `saturating_sub(1)` 放过，
+                // 后到的会覆盖先到的。
+
+                // 而"库里那个 + 1"是允许的：这才是正常的推进。
+                let advanced = MemoryTrace::restore(
+                    scope_a,
+                    key.clone(),
+                    "项目又延期了",
+                    MemoryKind::Event,
+                    0.5,
+                    EncodingStrength::restore(0.5, 40, true),
+                    2,
+                    now,
+                    now,
+                    None,
+                    1,
+                )
+                .expect("valid trace");
+                let stored = store.upsert(&advanced).await.expect("版本 +1 该被接受");
+                assert_eq!(stored.version(), 1);
+                assert_eq!(stored.reinforcements(), 2);
+
+                // 库里已经是 1 了：再拿 1 来（相等）照样是冲突——**"相等"不是
+                // "新版本"**，它同样会让后写的那个把先写的覆盖掉。
+                let replay = MemoryTrace::restore(
+                    scope_a,
+                    key.clone(),
+                    "项目又延期了",
+                    MemoryKind::Event,
+                    0.5,
+                    EncodingStrength::restore(0.5, 40, true),
+                    9,
+                    now,
+                    now,
+                    None,
+                    1,
+                )
+                .expect("valid trace");
+                assert!(
+                    matches!(store.upsert(&replay).await, Err(TraceError::Conflict)),
+                    "拿已经用掉的版本号重放必须被拒"
+                );
+                // 而被拒的这次没有改到库里那一行。
+                let after = store
+                    .upsert(
+                        &MemoryTrace::restore(
+                            scope_a,
+                            key.clone(),
+                            "项目又延期了",
+                            MemoryKind::Event,
+                            0.5,
+                            EncodingStrength::restore(0.5, 40, true),
+                            3,
+                            now,
+                            now,
+                            None,
+                            2,
+                        )
+                        .expect("valid trace"),
+                    )
+                    .await
+                    .expect("版本 +1 该被接受");
+                assert_eq!(
+                    after.reinforcements(),
+                    3,
+                    "被 Conflict 拒掉的那次写入不该留下任何痕迹"
                 );
 
                 // 清理这两条探针。

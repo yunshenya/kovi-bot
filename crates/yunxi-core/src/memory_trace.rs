@@ -469,6 +469,11 @@ pub fn absorb(
             .to_std()
             .is_ok_and(|elapsed| elapsed < tuning.debounce)
     {
+        // **这一支照样推进版本。** 它确实改了状态（措辞与 `last_seen`），而存储层
+        // 的乐观并发契约是"带上去的版本必须正好是库里那个 + 1"：不改版本就是拿一个
+        // 已经用掉的版本去写，会被如实拒成 `Conflict`（那是对的——不这样，两个
+        // runtime 同时吸收同一件事时会互相覆盖）。
+        trace.version = trace.version.saturating_add(1);
         return Ok(TraceAbsorption::Debounced(Box::new(trace)));
     }
 
@@ -1348,6 +1353,10 @@ mod tests {
         };
         assert_eq!(after.reinforcements(), first.reinforcements());
         assert_eq!(after.stored_activation(), first.stored_activation());
+        // 但**版本要推进**：这一支改了措辞与 `last_seen`，而存储层的乐观并发
+        // 契约要求"任何一次写入都带新版本"（`upsert` 期望的正是 stored + 1）。
+        // 不推进的话这次写会被如实拒成 Conflict，措辞的刷新就丢了。
+        assert_eq!(after.version(), first.version() + 1);
     }
 
     /// **已经升格过的痕迹走强化，不再产生第二条记忆。**
