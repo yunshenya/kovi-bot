@@ -402,6 +402,46 @@ max_pending_per_scope = 8
 [executive.decision_record]
 recent_limit = 32
 
+
+[expression]
+# 表达判定的运维面阈值。**默认值取自 Core 的判据表**（`CognitiveParameters`），
+# 这里不抄第二份数字：不写这一段时，下面每个值都等于 Core 的默认值。
+#
+# 只有真正决定行为方向的那几个阈值在这里；权重表、相关性表、情绪折算留在 Core——
+# 它们是一整套互相配平的数字，单独拧一个会让别的刻度失去意义。
+#
+# 冲动门槛（0..=1）。低于它 = "她压根没想说什么"。
+expression_threshold = 0.35
+# 旁听（不是冲她来的）时的冲动上限。低于它归为"这条不是给她的"。
+ambient_impulse_ceiling = 0.45
+# 每一条没结算的预期给"未闭合"加多少，以及它最多能抬到多高。
+expectation_pressure_gain = 0.15
+expectation_pressure_ceiling = 0.4
+# 社交电量低于它时，不紧急的事缓一缓而不是硬说。
+low_energy_floor = 0.25
+
+[cognition.ticks]
+# 她多久维护一次自己（秒）。四拍必须递增：快 < 常规 <= 复盘 <= 维护。
+# 安静阈值也必须有序：idle_after < offline_after。
+fast_interval_secs = 30
+normal_interval_secs = 600
+reflection_interval_secs = 21600
+maintenance_interval_secs = 43200
+idle_after_secs = 1800
+offline_after_secs = 86400
+
+[cognition.evidence]
+# 一条证据能推动多远：来源权威 × 可靠度 × 条数，再被"已有多少条证据"阻尼。
+# 它同时喂给世界模型（同一条观察再次被确认时能推多远）与 mind 的巩固
+# （belief / preference / interest 的幅度缩放），所以同一台机器里只有一套口径。
+explicit_user_info = 1.0
+prediction_error = 0.85
+prediction_success = 0.6
+repeated_evidence = 0.5
+observation = 0.3
+# 每多一条已有证据，这一步的推动力再除以 (1 + 条数 × 它)。
+sample_inertia = 0.5
+
 [model.intrinsic]
 enabled = true
 # 见 [executive].shadow_mode：两者取或。

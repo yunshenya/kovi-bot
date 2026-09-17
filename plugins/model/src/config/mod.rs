@@ -27,8 +27,10 @@ use std::sync::{Arc, LazyLock, RwLock};
 mod admin;
 mod agent_runs;
 mod agent_tasks;
+mod cognition;
 mod cognitive_model;
 mod executive;
+mod expression;
 mod gag_ledger;
 mod group_interjection;
 mod identity;
@@ -56,8 +58,10 @@ mod world_sensors;
 pub use admin::AdminConfig;
 pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
+pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
+pub use expression::ExpressionConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
 pub use mind::MindConfig;
@@ -142,6 +146,10 @@ pub struct ModelConfig {
     qq_sticker: QqStickerConfig,
     /// Executive v3 deterministic control configuration.
     executive: ExecutiveConfig,
+    /// 表达判定的运维面阈值（默认值取自 Core 的判据表）。
+    expression: ExpressionConfig,
+    /// 认知节拍与证据判据（默认值取自 Core 的判据表）。
+    cognition: CognitionConfig,
     /// Intrinsic model and bounded fallback configuration.
     #[serde(rename = "model")]
     model: CognitiveModelConfig,
@@ -207,6 +215,8 @@ impl ModelConfig {
             ));
         }
         self.executive.validate()?;
+        self.expression.validate()?;
+        self.cognition.validate()?;
         self.model.validate()?;
         self.admin.validate()?;
         if !self.vision.mcp_server().is_empty() && !self.tools.enabled() {
@@ -332,6 +342,18 @@ impl ModelConfig {
 
     pub fn executive(&self) -> &ExecutiveConfig {
         &self.executive
+    }
+
+    /// 表达判定的阈值（默认值就是 Core 那套判据表）。
+    #[must_use]
+    pub const fn expression(&self) -> &ExpressionConfig {
+        &self.expression
+    }
+
+    /// 认知节拍与证据判据。
+    #[must_use]
+    pub const fn cognition(&self) -> &CognitionConfig {
+        &self.cognition
     }
 
     pub fn model(&self) -> &CognitiveModelConfig {
@@ -1015,6 +1037,24 @@ mod tests {
             "仓库配置里 Core 回合的会话理解默认开启"
         );
         assert_eq!(config.topic().recent_topic_cooldown_secs(), 604_800);
+        // 新加的两段真的被读到了（配置默认值 = Core 默认值，所以这里比的是 Core）。
+        assert_eq!(
+            config
+                .expression()
+                .apply(yunxi_core::CognitiveParameters::default()),
+            yunxi_core::CognitiveParameters::default(),
+            "仓库配置里的 [expression] 应与 Core 判据表一致"
+        );
+        assert_eq!(
+            config.cognition().tick_tuning().expect("valid ticks"),
+            yunxi_core::TickTuning::default(),
+            "仓库配置里的 [cognition.ticks] 应与 Core 节拍表一致"
+        );
+        assert_eq!(
+            config.cognition().confidence_tuning(),
+            yunxi_core::ConfidenceTuning::default(),
+            "仓库配置里的 [cognition.evidence] 应与 Core 证据表一致"
+        );
         assert!(!config.prompt().system_prompt().contains("NEXT_MESSAGE"));
         assert!(!config.prompt().private_prompt().contains("NEXT_MESSAGE"));
         assert!(!config.prompt().system_prompt().contains("回复协议"));

@@ -410,6 +410,15 @@ impl WorldModel {
         }
     }
 
+    /// 换一张置信度判据表（宿主从配置折进来；默认值就是
+    /// [`crate::ConfidenceTuning::default`]）。它决定的只有一件事：**同一条观察
+    /// 又被确认一次时能推动多远**（见 [`Observation::reaffirm`]）。
+    #[must_use]
+    pub const fn with_confidence_tuning(mut self, tuning: crate::ConfidenceTuning) -> Self {
+        self.confidence_tuning = tuning;
+        self
+    }
+
     /// Restore a persisted world state (adapter use): validates every part
     /// and rebuilds a consistent model; version floored at 1.
     #[allow(clippy::too_many_arguments)]

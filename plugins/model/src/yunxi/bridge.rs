@@ -1108,6 +1108,16 @@ impl CoreBridge {
                 max_rounds: crate::config::get().tools().max_rounds(),
                 ..yunxi_core::TaskBudget::default()
             },
+            // **判据表来自配置，而不是 Core 的默认值。** 它在加载时已经校验过
+            // （`ModelConfig::validate` → Core 自己的 `validate`），所以这里能直接
+            // 构造；构造不出来就是配置校验漏了一道，当场炸出来比悄悄退回默认值好。
+            cognitive: crate::config::get()
+                .expression()
+                .apply(yunxi_core::CognitiveParameters::default()),
+            ticks: crate::config::get()
+                .cognition()
+                .tick_tuning()
+                .expect("validated cognition.ticks must be constructible"),
             ..RuntimeConfig::default()
         };
         let (runtime_handle, mut runtime) = services.map_or_else(

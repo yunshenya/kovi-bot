@@ -642,7 +642,11 @@ impl MindRuntime {
             snapshot_provider,
             config,
             context_services: None,
-            consolidation: Consolidation::new(ConsolidationConfig::default())?,
+            // 幅度缩放用的证据判据表来自配置（与世界模型同一份）。
+            consolidation: Consolidation::new(ConsolidationConfig {
+                confidence: crate::config::get().cognition().confidence_tuning(),
+                ..ConsolidationConfig::default()
+            })?,
             reflection_queue: ReflectionQueue::new(ReflectionQueueConfig::default())?,
             self_efficacy: SelfEfficacyEvidenceCell::default(),
             barrier: RwLock::new(BarrierState::default()),

@@ -80,7 +80,10 @@ fn with_world<F: FnOnce(&mut WorldModel, usize /*max scenes*/)>(f: F) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let runtime = guard.get_or_insert_with(|| WorldRuntime {
-        world: WorldModel::new(),
+        // 证据判据表与 mind 的巩固共用同一份配置（`[cognition.evidence]`）：
+        // 同一台机器里不该出现"世界模型信 0.5、她的看法信 0.3"。
+        world: WorldModel::new()
+            .with_confidence_tuning(crate::config::get().cognition().confidence_tuning()),
     });
     f(&mut runtime.world, config.max_social_scenes());
     // **世界模型 → 她自己**那条通道的刷新点。
