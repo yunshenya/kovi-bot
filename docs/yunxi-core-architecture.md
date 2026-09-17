@@ -4,6 +4,11 @@
 > 已经漂移：`OpenLoopOwner` / `GoalOwner` 已合并成 `yunxi_core::Owner`（拼写表
 > 由 `Owner::parts()` 唯一给出），`Hypothesis` / `WorldProposition` 整个域已删除。
 > **契约以 `crates/yunxi-core/src` 为准。**
+>
+> **想看"这份 v2 设想 vs 今天的实现"：** 见
+> [`yunxi-core-v2-design-vs-current.md`](yunxi-core-v2-design-vs-current.md)（逐项对照）
+> 与 [`yunxi-core-architecture-current.svg`](yunxi-core-architecture-current.svg) /
+> [`.png`](yunxi-core-architecture-current.png)（现状架构图）。
 
 **项目：** `yunshenya/kovi-bot`  
 **文档版本：** 2.0  
