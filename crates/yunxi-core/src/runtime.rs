@@ -1697,7 +1697,29 @@ impl CognitiveRuntime {
             now,
             self.expression.parameters().open_loop,
         );
-        crate::open_loop::escalate_attention(attention, &activations)
+        let lifted = crate::open_loop::escalate_attention(attention, &activations);
+        // **念头也抬一档。** 这里只算得起"便宜的那部分"状态（被激活的未结之事 +
+        // 还没消化的预测误差 + 她此刻的情绪）：记忆与目标要读库，那是装上下文时的
+        // 事。够用——把一条本来会被丢掉的旁听消息抬起来的，正是这两样东西。
+        //
+        // 上限与未结之事那条完全一致：最多 `Attend`，**永远不产出 `MustHandle`**。
+        let errors = self.predictions.salient_for(
+            &crate::executive::ExecutiveScope::for_event(event),
+            now,
+            MAX_PREDICTION_ERRORS_IN_CONTEXT,
+        );
+        let thoughts = crate::think(
+            &crate::ThinkInput {
+                memories: &[],
+                open_loops: &activations,
+                prediction_errors: &errors,
+                goals: &[],
+                affect: self.cognitive.affect(),
+                now,
+            },
+            self.thought_tuning,
+        );
+        crate::escalate_attention_from_thoughts(lifted, &thoughts, now, self.thought_tuning)
     }
 
     /// 表达闸门的**判定链**：这一轮到底放不放模型过去。
