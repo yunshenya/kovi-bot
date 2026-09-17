@@ -67,8 +67,20 @@ for name, (kind, rel) in sorted(defining.items()):
     if hits == 0:
         unwired.append(f"{kind} {name} @ {rel}")
 
-with open(os.path.join(root, "crates/yunxi-core/src/runtime.rs"), encoding="utf-8") as handle:
-    runtime_lines = handle.read().split("\n")
+# runtime 现在是目录模块（`runtime/mod.rs` + `runtime/invariants.rs`），但将来还可能再拆。
+# 所以这里**按目录聚合**而不是写死一个文件名：找不到就报错退出，不要静默把计数当成 0
+# ——那会让这条基线悄悄失效。（2026-09-18 第 4 项搬运时真被这个写死的路径打断过。）
+runtime_dir = os.path.join(core, "runtime")
+runtime_files = sorted(rust_files(runtime_dir)) if os.path.isdir(runtime_dir) else [os.path.join(core, "runtime.rs")]
+runtime_files = [path for path in runtime_files if os.path.exists(path)]
+if not runtime_files:
+    print("找不到 runtime 模块源码，基线计数无法进行", file=sys.stderr)
+    sys.exit(2)
+runtime_lines = []
+for path in runtime_files:
+    with open(path, encoding="utf-8") as handle:
+        runtime_lines.extend(handle.read().split("\n"))
+    runtime_lines.append("")
 tests_at = next((i for i, line in enumerate(runtime_lines) if line.startswith("mod tests")), len(runtime_lines))
 now_count = sum(line.count("Utc::now()") for line in runtime_lines[:tests_at])
 
