@@ -717,6 +717,223 @@ pub fn consolidated_draft(
         .ok_or(TraceError::InvalidSummary)
 }
 
+/// 归纳出来的那一句话最多多少字符。
+///
+/// 提示词里要的是"不超过 60 字"；这里放到 120 是**留一点余量给模型**，
+/// 而不是放弃上界——记忆是要被反复念出来的东西，无界的句子迟早挤掉别的记忆。
+pub const MAX_CONSOLIDATION_CONTENT_CHARS: usize = 120;
+
+/// 一条归纳结果被拒的原因。
+///
+/// 提示词里的四条要求（写稳定事实、不用第一人称、不用相对时间、一句话）在
+/// **这里才有强制力**：提示词只是请求，模型不照做的时候，落库前必须有人拦。
+/// 归纳是长期的、会被反复念出来的东西，一次幻觉会在几个月里一直影响她。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConsolidationRejection {
+    /// 空的归纳。
+    Empty,
+    /// 超过 [`MAX_CONSOLIDATION_CONTENT_CHARS`]。
+    TooLong { chars: usize },
+    /// 第一人称或叙述口吻（"我慢慢发现""我注意到"）。
+    ///
+    /// 记忆本身是中性陈述，语气属于之后的表达阶段。只对**不需要叙事**的类别
+    /// 强制（见 [`consolidation_allows_narrative`]）。
+    PersonaVoice,
+    /// 相对时间（"今天""最近"）——记忆要能长期成立。
+    RelativeTime,
+    /// 引入了证据里不存在的**具体事实**（专名、数字、引语）。
+    ///
+    /// 抽象用词可以自由（那正是归纳在做的事），但具体的东西必须有出处：
+    /// 这是"不许模型凭空补充不存在的事实"的落点。
+    Ungrounded,
+}
+
+/// 这一类长期记忆允不允许叙事口吻。
+///
+/// 情绪与对话本身就是"她经历过什么"，用第一人称记下来是诚实的；而事实、
+/// 偏好、档案、事件要的是中性陈述。用户点名的例外就是这个：**除非 MemoryKind
+/// 明确需要**。
+#[must_use]
+pub const fn consolidation_allows_narrative(kind: MemoryKind) -> bool {
+    matches!(kind, MemoryKind::Emotion | MemoryKind::Conversation)
+}
+
+/// 叙述口吻的标记词。命中的是"她在讲自己的心路"，不是"她在陈述事实"。
+const NARRATIVE_MARKERS: [&str; 7] = [
+    "慢慢发现",
+    "渐渐",
+    "注意到",
+    "意识到",
+    "似乎",
+    "好像",
+    "感觉",
+];
+
+/// 相对时间的标记词。长期记忆里出现它们就意味着这句话会过期。
+const RELATIVE_TIME_MARKERS: [&str; 9] = [
+    "今天", "昨天", "明天", "今晚", "前天", "后天", "最近", "刚才", "上周",
+];
+
+/// 这条归纳结果能不能落库。
+///
+/// 四道判据，全部确定性、全部可单测：
+/// 1. 非空且不超长；
+/// 2. 不需要叙事的类别里不许有第一人称或叙述口吻；
+/// 3. 不许有相对时间；
+/// 4. **具体事实必须有出处**——内容里的专名、数字与引语都要能在这一群的证据里
+///    找到（大小写不敏感）。抽象措辞不受限。
+pub fn validate_consolidated_content(
+    group: &ConsolidationGroup,
+    content: &str,
+) -> Result<(), ConsolidationRejection> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(ConsolidationRejection::Empty);
+    }
+    let chars = trimmed.chars().count();
+    if chars > MAX_CONSOLIDATION_CONTENT_CHARS {
+        return Err(ConsolidationRejection::TooLong { chars });
+    }
+    // 引语里的"我"是别人说的话，不算她的叙述口吻——先把引号里的内容摘出去。
+    let unquoted = strip_quoted(trimmed);
+    if !consolidation_allows_narrative(group.kind)
+        && (unquoted.contains('我')
+            || NARRATIVE_MARKERS
+                .iter()
+                .any(|marker| unquoted.contains(marker)))
+    {
+        return Err(ConsolidationRejection::PersonaVoice);
+    }
+    if RELATIVE_TIME_MARKERS
+        .iter()
+        .any(|marker| unquoted.contains(marker))
+    {
+        return Err(ConsolidationRejection::RelativeTime);
+    }
+    let evidence = group
+        .evidence
+        .iter()
+        .map(|evidence| format!("{} {}", evidence.key, evidence.summary))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    if concrete_tokens(trimmed)
+        .iter()
+        .any(|token| !evidence.contains(&token.to_lowercase()))
+    {
+        return Err(ConsolidationRejection::Ungrounded);
+    }
+    Ok(())
+}
+
+/// **模型不可用时的确定性兜底。**
+///
+/// 归纳是加分项，成熟痕迹不能因为一次模型故障就永远停在原地——它们已经攒够了
+/// 分量，只是这一拍没人替它们组织语言。兜底的做法是**取证据里最强的那一条，
+/// 原样用它的措辞**：那句话是真实发生过的一次经历，因此天然有出处、不含任何
+/// 编造；它不抽象（归纳该做的事没做），但它诚实，而且不会输。
+///
+/// 排序完全确定：强度 → 强化次数 → 最近的在后 → key，保证同样的输入给同样的输出。
+#[must_use]
+pub fn fallback_consolidation_content(group: &ConsolidationGroup) -> String {
+    let anchor = group
+        .evidence
+        .iter()
+        .max_by(|left, right| {
+            left.strongest
+                .strength()
+                .partial_cmp(&right.strongest.strength())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.reinforcements.cmp(&right.reinforcements))
+                .then_with(|| right.last_seen.cmp(&left.last_seen))
+                .then_with(|| right.key.cmp(&left.key))
+        })
+        .or_else(|| group.evidence.first());
+    let Some(anchor) = anchor else {
+        // 结构上不可达：`plan_consolidations` 只从非空成员里造组。真到了这里，
+        // 用成员的 key 兜底——它同样是从一句真实措辞里归一化出来的。
+        return group
+            .members
+            .first()
+            .cloned()
+            .unwrap_or_else(|| group.kind.as_str().to_owned());
+    };
+    anchor
+        .summary
+        .trim()
+        .chars()
+        .take(MAX_CONSOLIDATION_CONTENT_CHARS)
+        .collect()
+}
+
+/// 这一条记忆的措辞是哪来的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConsolidationSource {
+    /// 模型归纳的，且通过了 [`validate_consolidated_content`]。
+    Model,
+    /// 确定性兜底（模型失败、超时，或它给的句子没过校验）。
+    Fallback,
+}
+
+/// **落库前最后一道**：模型给的先校验，不行就用兜底，并如实记下用了哪条路。
+///
+/// 调用方因此永远拿得到一个可以落库的句子——不需要在失败分支里丢掉这一群成熟
+/// 痕迹，也不需要自己再写一遍"失败了怎么办"。
+#[must_use]
+pub fn resolve_consolidation_content(
+    group: &ConsolidationGroup,
+    proposed: Option<&str>,
+) -> (String, ConsolidationSource) {
+    if let Some(content) = proposed
+        && validate_consolidated_content(group, content).is_ok()
+    {
+        return (content.trim().to_owned(), ConsolidationSource::Model);
+    }
+    (
+        fallback_consolidation_content(group),
+        ConsolidationSource::Fallback,
+    )
+}
+
+/// 去掉引号里的内容（`"…"` / `“…”` / `「…」`）。
+fn strip_quoted(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut depth = 0usize;
+    for character in content.chars() {
+        match character {
+            '"' | '“' | '「' => depth += 1,
+            '”' | '」' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(character),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 内容里的**具体事实**：ASCII 词（专名、工具名、数字串）与连续数字。
+///
+/// 抽象措辞（中文的普通词）不在此列——归纳本来就要换词。这里挑的是"不可能
+/// 凭空长出来"的那一类：名字、数字、引语。它们必须能在证据里找到。
+fn concrete_tokens(content: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for character in content.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+            current.push(character);
+        } else {
+            if current.chars().count() >= 2 {
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if current.chars().count() >= 2 {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// 这条长期记忆是从哪几条痕迹来的——归纳结果的**证据链**。
 ///
 /// 升格时每一条参与的痕迹都会被 `marked_promoted` 记上同一个 `MemoryId`，所以
@@ -1672,5 +1889,173 @@ mod tests {
         reversed_input.reverse();
         let backward = plan_consolidations(&reversed_input, now, tuning());
         assert_eq!(forward, backward, "打乱输入顺序，计划不变");
+    }
+    fn group_of(traces: Vec<MemoryTrace>) -> ConsolidationGroup {
+        let now = Utc::now();
+        match plan_consolidations(&traces, now, tuning())
+            .into_iter()
+            .find_map(|step| match step {
+                MemoryConsolidation::Group(group) => Some(group),
+                MemoryConsolidation::Direct { .. } => None,
+            }) {
+            Some(group) => group,
+            None => panic!("这几条痕迹该被归纳成一组"),
+        }
+    }
+
+    /// **提示词里的规则必须有人强制。**
+    ///
+    /// 归纳是长期的、会被反复念出来的东西：一次幻觉或一句"我慢慢发现"，会在
+    /// 几个月里一直影响她。这里逐条钉住四道判据。
+    #[test]
+    fn a_consolidated_line_is_checked_against_the_evidence() {
+        let group = group_of(vec![
+            ripe_trace(
+                "a",
+                MemoryKind::Fact,
+                "他压力大的时候会主动来找人说话",
+                minutes_ago(2),
+            ),
+            ripe_trace(
+                "b",
+                MemoryKind::Fact,
+                "他项目忙完会先睡一整天",
+                minutes_ago(2),
+            ),
+        ]);
+        let allowed = "压力大的时候会主动来找人说话";
+        assert_eq!(validate_consolidated_content(&group, allowed), Ok(()));
+        // 引语里的"我"是别人说的话，不算她的叙述口吻。
+        assert_eq!(
+            validate_consolidated_content(&group, "他说过\"我会回来\""),
+            Ok(())
+        );
+
+        assert_eq!(
+            validate_consolidated_content(&group, "   "),
+            Err(ConsolidationRejection::Empty)
+        );
+        assert_eq!(
+            validate_consolidated_content(
+                &group,
+                &"长".repeat(MAX_CONSOLIDATION_CONTENT_CHARS + 1)
+            ),
+            Err(ConsolidationRejection::TooLong {
+                chars: MAX_CONSOLIDATION_CONTENT_CHARS + 1
+            })
+        );
+        assert_eq!(
+            validate_consolidated_content(&group, "我慢慢发现他压力大时会来找人"),
+            Err(ConsolidationRejection::PersonaVoice)
+        );
+        assert_eq!(
+            validate_consolidated_content(&group, "他最近压力大时会来找人"),
+            Err(ConsolidationRejection::RelativeTime)
+        );
+        // 凭空补出来的具体事实：证据里没有这个名字。
+        assert_eq!(
+            validate_consolidated_content(&group, "他压力大时会找 Alice 说话"),
+            Err(ConsolidationRejection::Ungrounded)
+        );
+        // 抽象措辞是自由的——那正是归纳在做的事。
+        assert_eq!(
+            validate_consolidated_content(&group, "状态不好的时候倾向于找人倾诉"),
+            Ok(())
+        );
+        // 情绪与对话本来就是她自己的经历，第一人称在这里是诚实的。
+        let emotional = group_of(vec![
+            ripe_trace(
+                "c",
+                MemoryKind::Emotion,
+                "我说不清那是什么感觉",
+                minutes_ago(2),
+            ),
+            ripe_trace(
+                "d",
+                MemoryKind::Emotion,
+                "我觉得自己有点被落下",
+                minutes_ago(2),
+            ),
+        ]);
+        assert!(consolidation_allows_narrative(MemoryKind::Emotion));
+        assert_eq!(
+            validate_consolidated_content(&emotional, "我觉得自己有点被落下"),
+            Ok(()),
+            "需要叙事的类别不该被这条规则挡住"
+        );
+    }
+
+    /// **模型不可用不该让成熟的痕迹停在原地。**
+    ///
+    /// 兜底取证据里最强的那一条、原样用它的措辞：那句话真实发生过，所以天然
+    /// 有出处、不含编造。它不抽象，但它诚实、确定、而且不会输。
+    #[test]
+    fn a_failed_consolidation_still_produces_one_grounded_line() {
+        let group = group_of(vec![
+            ripe_trace(
+                "a",
+                MemoryKind::Fact,
+                "他答应过的事基本都会做",
+                minutes_ago(2),
+            ),
+            ripe_trace(
+                "b",
+                MemoryKind::Fact,
+                "他上次说要帮忙结果忘了",
+                minutes_ago(2),
+            ),
+        ]);
+
+        // 模型失败（`None`）时照样给得出一句可落库的内容。
+        let (content, source) = resolve_consolidation_content(&group, None);
+        assert_eq!(source, ConsolidationSource::Fallback);
+        assert!(!content.trim().is_empty());
+        assert_eq!(
+            validate_consolidated_content(&group, &content),
+            Ok(()),
+            "兜底出来的句子必须自己过得了校验：{content}"
+        );
+        // 确定性：同样的输入给同样的输出。
+        assert_eq!(resolve_consolidation_content(&group, None).0, content);
+
+        // 模型给的句子没过校验时，同样走兜底，而不是把幻觉写进长期记忆。
+        let (hallucinated, source) =
+            resolve_consolidation_content(&group, Some("他最近跟 Bob 聊过这件事"));
+        assert_eq!(source, ConsolidationSource::Fallback);
+        assert!(!hallucinated.contains("Bob"));
+
+        // 过了校验的归纳原样采用。
+        let good = "答应过的事通常都会做到";
+        let (kept, source) = resolve_consolidation_content(&group, Some(good));
+        assert_eq!(source, ConsolidationSource::Model);
+        assert_eq!(kept, good);
+    }
+
+    /// 兜底选的是**最强**的那一条，不是最新或第一条。
+    #[test]
+    fn the_fallback_quotes_the_strongest_evidence() {
+        let now = Utc::now();
+        let mut strong = absorbed_trace(
+            MemoryScope::Global,
+            "strong",
+            MemoryKind::Fact,
+            "最重的那一次",
+            maximal(),
+        );
+        strong.first_seen = now - minutes_ago(2);
+        strong.last_seen = now - minutes_ago(2);
+        let mut weak = absorbed_trace(
+            MemoryScope::Global,
+            "weak",
+            MemoryKind::Fact,
+            "很轻的那一次",
+            mundane(),
+        );
+        weak.first_seen = now - minutes_ago(2);
+        weak.last_seen = now - minutes_ago(2);
+        // 让它确实成熟：`strongest` 仍然是弱的那一次，所以兜底必须挑 `strong`。
+        weak.activation = tuning().max_activation;
+        let group = group_of(vec![weak, strong]);
+        assert_eq!(fallback_consolidation_content(&group), "最重的那一次");
     }
 }

@@ -2905,9 +2905,23 @@ impl MindRuntime {
                     promoted += 1;
                 }
                 yunxi_core::MemoryConsolidation::Group(group) => {
-                    let Some(content) = self.consolidate_group(group).await else {
-                        continue;
-                    };
+                    // **模型给的先校验，不行就用确定性兜底。** 成熟痕迹不能因为
+                    // 一次模型故障、一次超时，或一句不中性的归纳就停在原地——它们
+                    // 已经攒够了分量，只是这一拍没人替它们组织语言。四道判据
+                    // （非空/超长、第一人称与叙述口吻、相对时间、具体事实必须有
+                    // 出处）与兜底都在 Core 里，这里只负责落库。
+                    let proposed = self.consolidate_group(group).await;
+                    let (content, source) =
+                        yunxi_core::resolve_consolidation_content(group, proposed.as_deref());
+                    if source == yunxi_core::ConsolidationSource::Fallback {
+                        kovi::log::warn!(
+                            "Yunxi memory consolidation fell back to the strongest experience \
+                             (scope={:?} kind={} proposed={})",
+                            group.scope,
+                            group.kind.as_str(),
+                            proposed.is_some(),
+                        );
+                    }
                     let Ok(draft) = yunxi_core::consolidated_draft(group, &content) else {
                         continue;
                     };

@@ -148,12 +148,15 @@ pub use memory::{
     remember_standing_requirement, world_fact_draft,
 };
 pub use memory_trace::{
-    ConsolidationEvidence, ConsolidationGroup, MAX_CONSOLIDATION_EVIDENCE,
-    MAX_CONSOLIDATIONS_PER_BEAT, MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST,
-    MAX_MEMORY_TRACE_SUMMARY_CHARS, MAX_REINFORCEMENT_GAIN, MemoryConsolidation, MemoryTrace,
-    MemoryTraceStore, TraceAbsorption, TraceError, TraceObservation, TraceSettlement, TraceTuning,
-    TraceTuningError, absorb, consolidated_draft, decayed_strength, plan_consolidations,
-    promoted_draft, reinforced_strength, reinforcement_gain, settle, source_traces, trace_key,
+    ConsolidationEvidence, ConsolidationGroup, ConsolidationRejection, ConsolidationSource,
+    MAX_CONSOLIDATION_CONTENT_CHARS, MAX_CONSOLIDATION_EVIDENCE, MAX_CONSOLIDATIONS_PER_BEAT,
+    MAX_MEMORY_TRACE_KEY_CHARS, MAX_MEMORY_TRACE_LIST, MAX_MEMORY_TRACE_SUMMARY_CHARS,
+    MAX_REINFORCEMENT_GAIN, MemoryConsolidation, MemoryTrace, MemoryTraceStore, TraceAbsorption,
+    TraceError, TraceObservation, TraceSettlement, TraceTuning, TraceTuningError, absorb,
+    consolidated_draft, consolidation_allows_narrative, decayed_strength,
+    fallback_consolidation_content, plan_consolidations, promoted_draft, reinforced_strength,
+    reinforcement_gain, resolve_consolidation_content, settle, source_traces, trace_key,
+    validate_consolidated_content,
 };
 pub use mind::*;
 pub use model::*;
