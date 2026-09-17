@@ -2615,10 +2615,12 @@ impl CognitiveRuntime {
         // place a deadline is checked with no event to trigger it: a task that
         // goes quiet emits nothing to hang the check on.
         //
-        // The resolution is deliberately not recorded. It would be dropped by
-        // the very next line, and no follow-up round can ever read it — the
-        // task it belonged to is over.
-        let _ = self.executive.settle_trace_expectations(root);
+        // **结算结果必须走同一套链条。** 此前这里写着"结果反正没人读"就丢掉了，
+        // 代价是 `Violated`（`Contradicted`：她原本确信的事被现实否掉）那一整支
+        // 在生产里成了死代码——没有预测误差、没有校准读数、没有工作记忆观察，
+        // 而那些预期挂着的 subject 也再没人清。任务结束不代表这件事没发生过。
+        let resolved = self.executive.settle_trace_expectations(root);
+        self.record_expectation_results(resolved, None);
         // A terminal task can no longer produce a round that would read this.
         let changes = self.cognitive.end_task(root, Utc::now());
         self.note_state_transition(&changes);
@@ -14676,5 +14678,155 @@ mod tests {
         }
         assert!(runtime.tick_log().count() <= 16, "节拍的账也要有界");
         let _ = spent_thoughts;
+    }
+
+    /// **任务静默结束时，那批预期必须走完整的结算链。**
+    ///
+    /// 这里曾经写着"结果反正没人读"就丢掉——代价是 `Violated`（`Contradicted`：
+    /// 她原本确信的事被现实否掉）那一整支在生产里成了死代码：没有预测误差、
+    /// 没有校准读数、没有工作记忆观察，挂着的 subject 也再没人清。
+    #[tokio::test]
+    async fn a_quiet_task_still_settles_its_expectations_into_the_prediction_pipeline() {
+        let (handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let root = crate::EventId::new();
+        let scope = crate::executive::ExecutiveScope::Global;
+        let expectation = crate::Expectation::new(
+            crate::ActionId::new(),
+            crate::executive::ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            },
+            0.8,
+            Some(Utc::now() + chrono::Duration::minutes(5)),
+        )
+        .for_trace(root);
+        let expectation_id = expectation.id;
+        assert!(
+            runtime
+                .executive
+                .register_expectation(expectation)
+                .unwrap_or(false),
+            "预期该注册成功"
+        );
+        assert_eq!(
+            runtime.executive.snapshot().pending_expectations.len(),
+            1,
+            "注册之后它是挂着的"
+        );
+
+        // 这一趟任务就此安静下来：没有任何事件来兑现它。
+        runtime.release_tool_budget_root_if_terminal(root);
+
+        assert!(
+            runtime.executive.snapshot().pending_expectations.is_empty(),
+            "任务结束后它不该再挂着"
+        );
+        let errors = runtime.predictions.salient_for(&scope, Utc::now(), 8);
+        let contradicted = errors
+            .iter()
+            .find(|error| error.correlation.expectation_id == expectation_id)
+            .expect("静默结束必须留下一条预测误差");
+        assert_eq!(
+            contradicted.outcome,
+            crate::prediction::ExpectationOutcome::Contradicted,
+            "没有兑现就是被否定"
+        );
+        assert!(
+            (contradicted.magnitude - 0.8).abs() < 0.01,
+            "误差大小该是她当时的把握：{}",
+            contradicted.magnitude
+        );
+        assert_eq!(contradicted.domain, crate::PredictionDomain::Tool);
+
+        // 同一记误差必须同时落进校准账本：0.5 - 0.5×0.5×0.8 = 0.3。
+        let tool = crate::CalibrationScope::tool("web.search");
+        let confidence = runtime
+            .calibration
+            .confidence(&tool, Utc::now())
+            .expect("工具该有校准读数");
+        assert!(
+            (confidence - 0.3).abs() < 0.01,
+            "校准账本要按同一条误差扣：{confidence}"
+        );
+        assert!(
+            !runtime.calibration.is_unusable(&tool, Utc::now()),
+            "一次静默不该把一个工具打成不可用（观察次数还不够）"
+        );
+        let _ = handle;
+    }
+
+    /// **兑现也要走同一条链**：成功不是"没什么可记的"。
+    ///
+    /// 与上面那条配对：一条工具预期被真的兑现时，同样要留下预测误差（这次是
+    /// `Confirmed`）、同样要让校准账本记一笔命中——只记失败会让"一直好用"的工具
+    /// 永远停在起点。
+    #[tokio::test]
+    async fn a_fulfilled_expectation_still_writes_its_success_into_the_pipeline() {
+        let (handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let expectation = crate::Expectation::new(
+            crate::ActionId::new(),
+            crate::executive::ExpectedEventPattern::ToolCompleted {
+                operation: "time.now".to_owned(),
+            },
+            0.6,
+            Some(Utc::now() + chrono::Duration::minutes(5)),
+        );
+        let expectation_id = expectation.id;
+        assert!(
+            runtime
+                .executive
+                .register_expectation(expectation)
+                .unwrap_or(false)
+        );
+
+        // 现实来了：那条工具真的完成了。
+        let event = WorldEvent::new(
+            Utc::now(),
+            crate::EventScope::Global,
+            EventPriority::Normal,
+            WorldEventKind::ToolCompleted(crate::event::ToolCompletedEvent {
+                operation: "time.now".to_owned(),
+                output: "2026-09-17".to_owned(),
+                requires_follow_up: false,
+            }),
+        );
+        let resolved = runtime.executive.observe_expectations_resolved(&event);
+        assert_eq!(resolved.len(), 1, "这条事件该兑现那一条预期");
+        runtime.record_expectation_results(resolved, Some(&event));
+
+        let errors = runtime.predictions.salient_for(
+            &crate::executive::ExecutiveScope::Global,
+            Utc::now(),
+            8,
+        );
+        let confirmed = errors
+            .iter()
+            .find(|error| error.correlation.expectation_id == expectation_id)
+            .expect("兑现同样是一条预测误差（这次是正的）");
+        assert_eq!(
+            confirmed.outcome,
+            crate::prediction::ExpectationOutcome::Confirmed
+        );
+        assert!(confirmed.direction > 0.0, "兑现的方向是正的");
+        assert!(
+            (confirmed.magnitude - 0.25 * (1.0 - 0.6)).abs() < 0.01,
+            "被证实的误差按确认下限算：{}",
+            confirmed.magnitude
+        );
+
+        let tool = crate::CalibrationScope::tool("time.now");
+        let confidence = runtime
+            .calibration
+            .confidence(&tool, Utc::now())
+            .expect("命中也要记一笔读数");
+        assert!(confidence > 0.5, "命中之后置信度该高于起点：{confidence}");
+        let _ = handle;
     }
 }
