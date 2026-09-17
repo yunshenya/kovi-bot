@@ -959,27 +959,34 @@ mod tests {
                 MemoryScopeKind::Global => "global",
             }
         }
-        // 第二份**独立**的穷举列表：与 `ALL` 逐项比对。Rust 没法在编译期证明"ALL 不漏变体"
-        // （`ALL` 就是个数组字面量），所以这里用一个没有 `_` 的 match 兜住另一半：新增变体
-        // 会先让上面那个 `spelled` 编译不过，逼你逐条更新；更新时若忘了 `ALL`，这条比对就红。
-        // 反方向（`ALL` 多写一个）由去重与逐项匹配拦住；真库那一侧还有宿主用例比对约束文本。
-        fn by_hand() -> Vec<MemoryKind> {
-            let mut kinds = Vec::new();
-            for kind in MemoryKind::ALL {
-                kinds.push(match kind {
-                    MemoryKind::Conversation => MemoryKind::Conversation,
-                    MemoryKind::Profile => MemoryKind::Profile,
-                    MemoryKind::Event => MemoryKind::Event,
-                    MemoryKind::Preference => MemoryKind::Preference,
-                    MemoryKind::Emotion => MemoryKind::Emotion,
-                    MemoryKind::Fact => MemoryKind::Fact,
-                });
-            }
-            kinds
-        }
+        // 第二份**独立**的逐变体列表（手写字面量，不是从 `ALL` 推出来的）。
+        //
+        // 为什么要手写：Rust 没法在编译期证明"`ALL` 不漏变体"（它就是个数组字面量），
+        // 而"从 `ALL` 映射到 `ALL` 再比一次"是**恒真**的断言，等于没有保证。这里手写一份，
+        // 漏项才是红灯：新增变体会让上面两个 `spelled` 编译不过（逼你逐条更新），更新时
+        // 漏了 `ALL` 或漏了这份列表，下面的比对都会红。反方向（`ALL` 里写重）由去重拦住；
+        // 真库那一侧还有宿主用例把库里**既有**的约束与 Core 的穷举表对一遍。
+        let by_hand = [
+            MemoryKind::Conversation,
+            MemoryKind::Profile,
+            MemoryKind::Event,
+            MemoryKind::Preference,
+            MemoryKind::Emotion,
+            MemoryKind::Fact,
+        ];
         assert_eq!(
-            by_hand(),
+            by_hand.to_vec(),
             MemoryKind::ALL.to_vec(),
+            "ALL 必须与逐变体列出来的那份一致"
+        );
+        let scope_by_hand = [
+            MemoryScopeKind::Person,
+            MemoryScopeKind::Conversation,
+            MemoryScopeKind::Global,
+        ];
+        assert_eq!(
+            scope_by_hand.to_vec(),
+            MemoryScopeKind::ALL.to_vec(),
             "ALL 必须与逐变体列出来的那份一致"
         );
         for kind in MemoryKind::ALL {
