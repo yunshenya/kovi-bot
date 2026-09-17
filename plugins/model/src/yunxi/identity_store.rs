@@ -1,5 +1,6 @@
 use super::delivery_ledger::{delete_group_domain_rows, delete_person_domain_rows};
 use super::owner_lock::{self, DurableOwner};
+use super::world_model::ShadowScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx_core::query::query;
@@ -131,6 +132,7 @@ impl PersonDomainDeletion {
             + self.affect_states
             + self.relations
             + self.goals
+            + self.world_model
     }
 }
 
@@ -827,6 +829,23 @@ impl PostgresIdentityStore {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // 世界模型写入用的是**影子作用域 id**（`ShadowScope` 派生的确定性 UUIDv5，
+        // 种子 `person:{qq}` / `direct:{qq}`），不是这里的 canonical person_id /
+        // conversation_ids（随机 v4）。两组 id 永不相交，所以擦除必须把影子 id
+        // 一并派生进谓词；否则 `rows_affected` 恒为 0，而回执照样报成功（评审 K2）。
+        // 一个人可以有多个 QQ 别名，所以两套都是"每个别名一个 id"。
+        let shadow_person_scope_ids: Vec<Uuid> = qq_user_ids
+            .iter()
+            .map(|qq_user_id| ShadowScope::Person(*qq_user_id).person_id().into_uuid())
+            .collect();
+        let shadow_conversation_scope_ids: Vec<Uuid> = qq_user_ids
+            .iter()
+            .map(|qq_user_id| {
+                ShadowScope::Direct(*qq_user_id)
+                    .conversation_id()
+                    .into_uuid()
+            })
+            .collect();
 
         let mut conversation_routes = if conversation_ids.is_empty() {
             Vec::new()
@@ -1041,8 +1060,20 @@ impl PostgresIdentityStore {
         // World Model v4 data follows the same erasure boundary (v4 §242), but it
         // runs in its **own** transaction, after the identity erasure above has
         // committed. See `purge_world_model_domain` for why it cannot share ours.
-        deleted.world_model =
-            Self::purge_world_model_domain(&self.pool, person_id, &conversation_ids).await;
+        // 谓词里必须同时有 canonical id 与影子 id：世界模型写入按影子 id 存
+        // （`ShadowScope`），只传 canonical 一侧会一条都删不到（评审 K2）。
+        let mut world_person_scope_ids = shadow_person_scope_ids;
+        if let Some(person_id) = person_id {
+            world_person_scope_ids.push(person_id);
+        }
+        let mut world_conversation_scope_ids = conversation_ids.clone();
+        world_conversation_scope_ids.extend(shadow_conversation_scope_ids);
+        deleted.world_model = Self::purge_world_model_domain(
+            &self.pool,
+            &world_person_scope_ids,
+            &world_conversation_scope_ids,
+        )
+        .await;
         Ok(deleted)
     }
 
@@ -1064,8 +1095,8 @@ impl PostgresIdentityStore {
     /// 内存里还留着，等于没删）。
     async fn purge_world_model_domain(
         pool: &PgPool,
-        person_id: Option<Uuid>,
-        conversation_ids: &[Uuid],
+        person_scope_ids: &[Uuid],
+        conversation_scope_ids: &[Uuid],
     ) -> u64 {
         if super::world_model_store().is_none() {
             return 0;
@@ -1080,8 +1111,8 @@ impl PostgresIdentityStore {
                 }
                 match super::world_model_store::PostgresWorldModelStore::delete_person_domain_rows(
                     &mut transaction,
-                    person_id,
-                    conversation_ids,
+                    person_scope_ids,
+                    conversation_scope_ids,
                 )
                 .await
                 {
@@ -1186,20 +1217,6 @@ impl PostgresIdentityStore {
         let mut deleted = delete_group_domain_rows(&mut transaction, conversation_id, group_id)
             .await
             .map_err(IdentityStoreError::storage)?;
-        // World Model v4 conversation rows follow the same group erasure
-        // boundary (v4 §242); only run when the world store tables exist,
-        // otherwise the SQL would abort the caller's transaction.
-        if super::world_model_store().is_some()
-            && let Some(conversation_id) = conversation_id
-            && let Ok(rows) =
-                super::world_model_store::PostgresWorldModelStore::delete_conversation_domain_rows(
-                    &mut transaction,
-                    conversation_id,
-                )
-                .await
-        {
-            deleted += rows;
-        }
         if let Some(conversation_id) = conversation_id {
             deleted += query(
                 "DELETE FROM yunxi_memories
@@ -1251,7 +1268,62 @@ impl PostgresIdentityStore {
             .commit()
             .await
             .map_err(IdentityStoreError::storage)?;
+        // World Model v4 conversation rows follow the same group erasure boundary
+        // (v4 §242) — 但必须在**独立事务**里删，且失败要上抛。
+        //
+        // 原来它在共享事务里写成 `let Ok(rows) = ...`：PostgreSQL 里任何语句失败都会
+        // 中止整个事务（后续一律 25P02），于是世界模型删失败会把整次群擦除一起带走，
+        // 六条 DELETE 一条都不提交，而 `commit()` 在已中止的事务上仍返回 `Ok`。
+        // 拆到提交之后，身份/记忆擦除的成败与世界模型互不牵连；世界模型删失败则
+        // 由调用方决定（保持群入口关闭 + 回执写"未全部完成"），不再被吞掉。
+        deleted +=
+            Self::purge_group_world_model_domain(&self.pool, group_id, conversation_id).await?;
         Ok(deleted)
+    }
+
+    /// Purge the World Model projection for one erased QQ group.
+    ///
+    /// 影子作用域 id 必须由 [`ShadowScope::Group`] 派生：写入侧
+    /// （`model/group.rs`）用的就是 `group:{gid}` 的确定性 UUIDv5，规范化
+    /// conversation id 删不到（评审 K2）。canonical conversation id 也一并进谓词，
+    /// 覆盖任何历史上按 canonical id 写入的行。
+    ///
+    /// 独立事务 + 与 `save_world` 同一把快照锁（否则"擦除已提交、快照还在路上"
+    /// 会把刚删掉的群整表写回）。这里的错误**不吞**：调用方要靠它保持群入口关闭，
+    /// 并把"未全部完成"写进回执。
+    async fn purge_group_world_model_domain(
+        pool: &PgPool,
+        group_id: i64,
+        canonical_conversation_id: Option<Uuid>,
+    ) -> Result<u64, IdentityStoreError> {
+        if super::world_model_store().is_none() {
+            return Ok(0);
+        }
+        let mut conversation_scope_ids =
+            vec![ShadowScope::Group(group_id).conversation_id().into_uuid()];
+        if let Some(conversation_id) = canonical_conversation_id {
+            conversation_scope_ids.push(conversation_id);
+        }
+        let mut transaction = pool.begin().await.map_err(IdentityStoreError::storage)?;
+        // `world_model_store` 的错误是 `anyhow::Error`，端口错误要 `StdError`。
+        let storage =
+            |error: anyhow::Error| IdentityStoreError::storage(std::io::Error::other(error));
+        super::schema::lock_world_snapshot(&mut transaction)
+            .await
+            .map_err(storage)?;
+        let rows =
+            super::world_model_store::PostgresWorldModelStore::delete_conversation_domain_rows(
+                &mut transaction,
+                &conversation_scope_ids,
+            )
+            .await
+            .map_err(storage)?;
+        transaction
+            .commit()
+            .await
+            .map_err(IdentityStoreError::storage)?;
+        super::world_model::restore_from_store().await;
+        Ok(rows)
     }
 
     /// Resolve the only safe QQ ReachOut route while serializing against

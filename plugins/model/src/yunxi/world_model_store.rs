@@ -9,7 +9,7 @@
 use sqlx_core::query::query;
 use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
-use sqlx_postgres::{PgPool, Postgres};
+use sqlx_postgres::{PgPool, PgRow, Postgres};
 use yunxi_core::WorldModel;
 use yunxi_core::world_model::{
     EntityKind, EntityState, Hypothesis, HypothesisStatus, Observation, ObservationKind,
@@ -25,6 +25,71 @@ const SCOPE_GLOBAL: &str = "global";
 
 pub(crate) struct PostgresWorldModelStore {
     pool: PgPool,
+}
+
+/// 一次 [`PostgresWorldModelStore::load_world`] 的结果。
+///
+/// 把"装载出来的世界"与"跳过了多少坏行"分开返回：调用方必须能区分
+/// "库里本来就空"和"装载不完整"，否则单行坏数据会被当成"没有持久化状态"，
+/// 下一次整表重写就把世界历史清空了。
+pub(crate) struct LoadedWorld {
+    /// `None` = 没有任何一行被成功重建（库里本来就空，或所有行都坏了——后者看
+    /// [`WorldLoadReport::skipped_rows`]）。
+    pub(crate) world: Option<WorldModel>,
+    /// 本次装载的坏行统计。
+    pub(crate) report: WorldLoadReport,
+}
+
+/// [`PostgresWorldModelStore::load_world`] 的坏行统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorldLoadReport {
+    /// 被跳过的坏行条数；`0` 表示装载完整。
+    pub(crate) skipped_rows: u64,
+}
+
+impl WorldLoadReport {
+    /// 装载是否完整（没有任何一行因坏数据被跳过）。
+    #[must_use]
+    pub(crate) const fn is_complete(self) -> bool {
+        self.skipped_rows == 0
+    }
+}
+
+/// 逐行重建 + 坏行跳过计数。
+///
+/// `build` 只在**单行**范围内失败时返回 `Err`：这里把它记成一次跳过（带表名、行
+/// id/key 与错误的 `[YUNXI_WORLD]` 日志），而不是让整个 `load_world` 返回 `Err`。
+/// 表级/连接级错误仍由调用方的 `fetch_all(..)?` 上抛。
+fn collect_rows<T>(
+    report: &mut WorldLoadReport,
+    table: &'static str,
+    rows: Vec<PgRow>,
+    key_column: &str,
+    build: impl Fn(&PgRow) -> anyhow::Result<T>,
+) -> Vec<T> {
+    let mut collected = Vec::with_capacity(rows.len());
+    for row in rows {
+        match build(&row) {
+            Ok(value) => collected.push(value),
+            Err(error) => {
+                report.skipped_rows += 1;
+                eprintln!(
+                    "[YUNXI_WORLD] load_world 跳过坏行 table={table} key={} error={error}",
+                    row_key(&row, key_column)
+                );
+            }
+        }
+    }
+    collected
+}
+
+/// 坏行日志用的行标识：能读出 id/conversation_id 就打出来，读不出就标明列不可读。
+/// 定位坏行本身也必须 fail-soft，否则日志会变成新的 panic 点。
+fn row_key(row: &PgRow, column: &str) -> String {
+    match row.try_get::<uuid::Uuid, _>(column) {
+        Ok(id) => id.to_string(),
+        Err(_) => format!("<{column} 不可读>"),
+    }
 }
 
 impl PostgresWorldModelStore {
@@ -391,39 +456,49 @@ impl PostgresWorldModelStore {
         Ok(())
     }
 
-    /// Restore the persisted world (v4 §130). `None` when no state exists.
-    pub(crate) async fn load_world(&self) -> anyhow::Result<Option<WorldModel>> {
-        let mut observations = Vec::new();
+    /// Restore the persisted world (v4 §130).
+    ///
+    /// **逐行 fail-soft**：单行坏数据（旧版本写下的超长文本、`version = 0`、认不出的
+    /// 枚举串、终态情境缺 `ended_at`……）只跳过该行并计数，不让整份装载失败。失败的
+    /// 下场不是"少读一行"：宿主 `restore_from_store` 是 fail-soft（只打日志、内存留空），
+    /// 下一条新观察置脏后 `save_world` 会七张表 `DELETE` + 按空快照全量重写，把整份
+    /// 世界历史清掉——**不可逆**。
+    ///
+    /// 只有真正无法继续的情况才返回 `Err`（例如表不存在、连接失败：那是整表
+    /// `fetch_all` 的错误，不在这里被吞）。跳过的每一行都有一条 `[YUNXI_WORLD]` 日志
+    /// （表名 + 行 id/key + 错误），条数在 [`WorldLoadReport::skipped_rows`] 里返回，
+    /// 调用方据此判断"装载不完整"，而不是把"跳过"降级成静默忽略。
+    pub(crate) async fn load_world(&self) -> anyhow::Result<LoadedWorld> {
+        let mut report = WorldLoadReport::default();
         let rows = query("SELECT * FROM yunxi_world_observations")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
-            let scope = decode_scope(
-                row.try_get::<String, _>("scope_kind")?.as_str(),
-                row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
-            )?;
-            let observation = Observation::new(
-                yunxi_core::ObservationId::from_uuid(row.try_get("id")?),
-                yunxi_core::EventId::from_uuid(row.try_get("source_event_id")?),
-                scope,
-                decode_observation_kind(row.try_get::<String, _>("kind")?),
-                decode_observation_source(row.try_get::<String, _>("source")?),
-                yunxi_core::world_model::ObservationPayload::new(
-                    row.try_get::<String, _>("content")?,
-                    row.try_get::<Option<String>, _>("facet")?
-                        .map(|f| f as String),
-                )?,
-                row.try_get::<f32, _>("confidence")?,
-                row.try_get("observed_at")?,
-                row.try_get("expires_at")?,
-            )?;
-            observations.push(observation);
-        }
-        let mut entities = Vec::new();
+        let observations =
+            collect_rows(&mut report, "yunxi_world_observations", rows, "id", |row| {
+                let scope = decode_scope(
+                    row.try_get::<String, _>("scope_kind")?.as_str(),
+                    row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
+                )?;
+                Ok(Observation::new(
+                    yunxi_core::ObservationId::from_uuid(row.try_get("id")?),
+                    yunxi_core::EventId::from_uuid(row.try_get("source_event_id")?),
+                    scope,
+                    decode_observation_kind(row.try_get::<String, _>("kind")?),
+                    decode_observation_source(row.try_get::<String, _>("source")?),
+                    yunxi_core::world_model::ObservationPayload::new(
+                        row.try_get::<String, _>("content")?,
+                        row.try_get::<Option<String>, _>("facet")?
+                            .map(|f| f as String),
+                    )?,
+                    row.try_get::<f32, _>("confidence")?,
+                    row.try_get("observed_at")?,
+                    row.try_get("expires_at")?,
+                )?)
+            });
         let rows = query("SELECT * FROM yunxi_world_entities")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
+        let entities = collect_rows(&mut report, "yunxi_world_entities", rows, "id", |row| {
             let properties: Vec<StateProperty> = serde_json::from_value(row.try_get("properties")?)
                 .map_err(json_error("yunxi_world_entities.properties"))?;
             let mut entity = EntityState::new(
@@ -442,14 +517,13 @@ impl PostgresWorldModelStore {
                     entity.last_observed_at(),
                 )?;
             }
-            entities.push(entity);
-        }
-        let mut situations = Vec::new();
+            Ok(entity)
+        });
         let rows = query("SELECT * FROM yunxi_world_situations")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
-            let situation = Situation::restore(
+        let situations = collect_rows(&mut report, "yunxi_world_situations", rows, "id", |row| {
+            Ok(Situation::restore(
                 yunxi_core::SituationId::from_uuid(row.try_get("id")?),
                 decode_situation_kind(row.try_get::<String, _>("kind")?),
                 decode_situation_state(row.try_get::<String, _>("state")?),
@@ -469,14 +543,12 @@ impl PostgresWorldModelStore {
                 row.try_get("updated_at")?,
                 row.try_get("ended_at")?,
                 row.try_get::<i64, _>("version")? as u64,
-            )?;
-            situations.push(situation);
-        }
-        let mut hypotheses = Vec::new();
+            )?)
+        });
         let rows = query("SELECT * FROM yunxi_world_hypotheses")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
+        let hypotheses = collect_rows(&mut report, "yunxi_world_hypotheses", rows, "id", |row| {
             let proposition = yunxi_core::world_model::WorldProposition::new(
                 row.try_get::<String, _>("proposition_text")?,
             )?;
@@ -484,7 +556,7 @@ impl PostgresWorldModelStore {
             // Active、updated_at 拉回 created_at、version 归 1——已经判定过的
             // 假设重启后会被当成"还在观察"，而基于 updated_at 的 freshness 分级
             // （喂着 prune_expired 与快照）也随之偏移。库里这三列本来就存着。
-            hypotheses.push(Hypothesis::restore(
+            Ok(Hypothesis::restore(
                 yunxi_core::HypothesisId::from_uuid(row.try_get("id")?),
                 proposition,
                 decode_scope(
@@ -501,46 +573,56 @@ impl PostgresWorldModelStore {
                 row.try_get("updated_at")?,
                 row.try_get("expires_at")?,
                 row.try_get::<i64, _>("version")? as u64,
-            )?);
-        }
-        let mut scenes = Vec::new();
+            )?)
+        });
         let rows = query("SELECT * FROM yunxi_world_scenes")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
-            let scene = SocialSceneState::restore(
-                ConversationId::from_uuid(row.try_get("conversation_id")?),
-                serde_json::from_value(row.try_get("participants")?)
-                    .map_err(json_error("scene participants"))?,
-                serde_json::from_value(row.try_get("floor")?).map_err(json_error("scene floor"))?,
-                serde_json::from_value(row.try_get("recent_speakers")?)
-                    .map_err(json_error("scene recent_speakers"))?,
-                row.try_get("bot_addressed")?,
-                row.try_get::<f32, _>("activity_level")?,
-                row.try_get::<f32, _>("interruption_cost")?,
-                decode_scene_kind(row.try_get::<String, _>("scene_kind")?),
-                row.try_get::<i64, _>("conversation_version")? as u64,
-                row.try_get("updated_at")?,
-            )?;
-            scenes.push(scene);
-        }
-        let mut uncertainties = Vec::new();
+        let scenes = collect_rows(
+            &mut report,
+            "yunxi_world_scenes",
+            rows,
+            "conversation_id",
+            |row| {
+                Ok(SocialSceneState::restore(
+                    ConversationId::from_uuid(row.try_get("conversation_id")?),
+                    serde_json::from_value(row.try_get("participants")?)
+                        .map_err(json_error("scene participants"))?,
+                    serde_json::from_value(row.try_get("floor")?)
+                        .map_err(json_error("scene floor"))?,
+                    serde_json::from_value(row.try_get("recent_speakers")?)
+                        .map_err(json_error("scene recent_speakers"))?,
+                    row.try_get("bot_addressed")?,
+                    row.try_get::<f32, _>("activity_level")?,
+                    row.try_get::<f32, _>("interruption_cost")?,
+                    decode_scene_kind(row.try_get::<String, _>("scene_kind")?),
+                    row.try_get::<i64, _>("conversation_version")? as u64,
+                    row.try_get("updated_at")?,
+                )?)
+            },
+        );
         let rows = query("SELECT * FROM yunxi_world_uncertainties")
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
-            uncertainties.push(WorldUncertainty::new(
-                yunxi_core::UncertaintyId::from_uuid(row.try_get("id")?),
-                decode_uncertainty_type(row.try_get::<String, _>("uncertainty_type")?),
-                decode_scope(
-                    row.try_get::<String, _>("scope_kind")?.as_str(),
-                    row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
-                )?,
-                row.try_get::<String, _>("note")?,
-                row.try_get("observed_at")?,
-                row.try_get("expires_at")?,
-            )?);
-        }
+        let uncertainties = collect_rows(
+            &mut report,
+            "yunxi_world_uncertainties",
+            rows,
+            "id",
+            |row| {
+                Ok(WorldUncertainty::new(
+                    yunxi_core::UncertaintyId::from_uuid(row.try_get("id")?),
+                    decode_uncertainty_type(row.try_get::<String, _>("uncertainty_type")?),
+                    decode_scope(
+                        row.try_get::<String, _>("scope_kind")?.as_str(),
+                        row.try_get::<Option<uuid::Uuid>, _>("scope_id")?,
+                    )?,
+                    row.try_get::<String, _>("note")?,
+                    row.try_get("observed_at")?,
+                    row.try_get("expires_at")?,
+                )?)
+            },
+        );
         let version: u64 = query("SELECT value FROM yunxi_world_meta WHERE key = 'version'")
             .fetch_optional(&self.pool)
             .await?
@@ -586,7 +668,10 @@ impl PostgresWorldModelStore {
             && uncertainties.is_empty()
             && causal.is_empty()
         {
-            return Ok(None);
+            return Ok(LoadedWorld {
+                world: None,
+                report,
+            });
         }
         let mut world = WorldModel::restore_from_parts(
             observations,
@@ -602,122 +687,154 @@ impl PostgresWorldModelStore {
         for relation in causal {
             // Duplicates are impossible after a snapshot restore; errors here
             // mean corrupted rows → fail-soft by skipping that relation.
+            let relation_id = relation.id().into_uuid();
             if let Err(error) = world.add_causal_relation(relation) {
-                eprintln!("[YUNXI_WORLD] causal restore skipped: {error}");
+                report.skipped_rows += 1;
+                eprintln!(
+                    "[YUNXI_WORLD] load_world 跳过坏行 table=yunxi_world_causal key={relation_id} error={error}"
+                );
             }
         }
-        Ok(Some(world))
+        Ok(LoadedWorld {
+            world: Some(world),
+            report,
+        })
     }
 
     /// Delete person-linked world rows inside the caller's erasure
     /// transaction (v4 §242). Returns the number of rows removed.
+    ///
+    /// **规范化 id 与影子 id 都必须进谓词。** 写入侧存的是
+    /// [`super::world_model::ShadowScope`] 派生的确定性 UUIDv5（种子
+    /// `person:{qq}` / `direct:{qq}`），而 canonical `yunxi_persons.id` /
+    /// `yunxi_conversations.id` 是随机 v4；两组 id 永不相交，只传 canonical 一侧
+    /// 会让 `rows_affected` 恒为 0（评审 K2）。所以调用方把两套都放进切片，
+    /// 这里只做 `= ANY(..)`。
     pub(crate) async fn delete_person_domain_rows(
         transaction: &mut Transaction<'_, Postgres>,
-        person_id: Option<uuid::Uuid>,
-        direct_conversation_ids: &[uuid::Uuid],
+        person_scope_ids: &[uuid::Uuid],
+        conversation_scope_ids: &[uuid::Uuid],
     ) -> anyhow::Result<u64> {
-        let mut deleted = 0;
-        if let Some(person_id) = person_id {
-            deleted += query(
-                r#"DELETE FROM yunxi_world_observations
-                   WHERE (scope_kind = 'person' AND scope_id = $1)
-                      OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
-            )
-            .bind(person_id)
-            .bind(direct_conversation_ids)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                r#"DELETE FROM yunxi_world_hypotheses
-                   WHERE (scope_kind = 'person' AND scope_id = $1)
-                      OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
-            )
-            .bind(person_id)
-            .bind(direct_conversation_ids)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                r#"DELETE FROM yunxi_world_entities
-                   WHERE linked_person = $1 OR linked_conversation = ANY($2::uuid[])"#,
-            )
-            .bind(person_id)
-            .bind(direct_conversation_ids)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                r#"DELETE FROM yunxi_world_situations
-                   WHERE conversation_id = ANY($1::uuid[]) OR persons @> $2::jsonb"#,
-            )
-            .bind(direct_conversation_ids)
-            .bind(serde_json::json!([person_id]))
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                r#"DELETE FROM yunxi_world_scenes
-                   WHERE conversation_id = ANY($1::uuid[])"#,
-            )
-            .bind(direct_conversation_ids)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                r#"DELETE FROM yunxi_world_uncertainties
-                   WHERE (scope_kind = 'person' AND scope_id = $1)
-                      OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
-            )
-            .bind(person_id)
-            .bind(direct_conversation_ids)
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
-            deleted += query(
-                "DELETE FROM yunxi_world_causal
-                 WHERE (scope_kind = 'person_specific' AND scope_id = $1::text)
-                    OR (scope_kind = 'conversation_specific' AND scope_id = ANY($2::text[]))",
-            )
-            .bind(person_id.to_string())
-            .bind(
-                direct_conversation_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
+        if person_scope_ids.is_empty() && conversation_scope_ids.is_empty() {
+            return Ok(0);
         }
+        let person_scope_text: Vec<String> =
+            person_scope_ids.iter().map(|id| id.to_string()).collect();
+        let conversation_scope_text: Vec<String> = conversation_scope_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let mut deleted = 0;
+        deleted += query(
+            r#"DELETE FROM yunxi_world_observations
+               WHERE (scope_kind = 'person' AND scope_id = ANY($1::uuid[]))
+                  OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
+        )
+        .bind(person_scope_ids)
+        .bind(conversation_scope_ids)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        deleted += query(
+            r#"DELETE FROM yunxi_world_hypotheses
+               WHERE (scope_kind = 'person' AND scope_id = ANY($1::uuid[]))
+                  OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
+        )
+        .bind(person_scope_ids)
+        .bind(conversation_scope_ids)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        deleted += query(
+            r#"DELETE FROM yunxi_world_entities
+               WHERE linked_person = ANY($1::uuid[])
+                  OR linked_conversation = ANY($2::uuid[])"#,
+        )
+        .bind(person_scope_ids)
+        .bind(conversation_scope_ids)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        // `persons` 是 JSONB 的 UUID 字符串数组。`@>`（"包含全部"）在收多个 id 时
+        // 语义是错的——它要求同一行同时列出**每一个**人。擦除要的是"包含其中任意
+        // 一个"：`?|` 对 jsonb 数组判"这些字符串里有没有一个在顶层元素中"，配
+        // text[] 正好。
+        deleted += query(
+            r#"DELETE FROM yunxi_world_situations
+               WHERE conversation_id = ANY($1::uuid[]) OR persons ?| $2::text[]"#,
+        )
+        .bind(conversation_scope_ids)
+        .bind(&person_scope_text)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        deleted += query(
+            r#"DELETE FROM yunxi_world_scenes
+               WHERE conversation_id = ANY($1::uuid[])"#,
+        )
+        .bind(conversation_scope_ids)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        deleted += query(
+            r#"DELETE FROM yunxi_world_uncertainties
+               WHERE (scope_kind = 'person' AND scope_id = ANY($1::uuid[]))
+                  OR (scope_kind = 'conversation' AND scope_id = ANY($2::uuid[]))"#,
+        )
+        .bind(person_scope_ids)
+        .bind(conversation_scope_ids)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        deleted += query(
+            "DELETE FROM yunxi_world_causal
+             WHERE (scope_kind = 'person_specific' AND scope_id = ANY($1::text[]))
+                OR (scope_kind = 'conversation_specific' AND scope_id = ANY($2::text[]))",
+        )
+        .bind(&person_scope_text)
+        .bind(&conversation_scope_text)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
         Ok(deleted)
     }
 
     /// Delete one conversation's world rows (group erasure).
+    ///
+    /// 与 [`Self::delete_person_domain_rows`] 同因：写入侧的群作用域是
+    /// `group:{gid}` 的确定性影子 id，规范化 conversation id 删不到，所以调用方
+    /// 把两者一起放进切片。
     pub(crate) async fn delete_conversation_domain_rows(
         transaction: &mut Transaction<'_, Postgres>,
-        conversation_id: uuid::Uuid,
+        conversation_scope_ids: &[uuid::Uuid],
     ) -> anyhow::Result<u64> {
+        if conversation_scope_ids.is_empty() {
+            return Ok(0);
+        }
+        let conversation_scope_text: Vec<String> = conversation_scope_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
         let mut deleted = 0;
         for query_sql in [
-            "DELETE FROM yunxi_world_observations WHERE scope_kind = 'conversation' AND scope_id = $1",
-            "DELETE FROM yunxi_world_hypotheses WHERE scope_kind = 'conversation' AND scope_id = $1",
-            "DELETE FROM yunxi_world_entities WHERE linked_conversation = $1",
-            "DELETE FROM yunxi_world_situations WHERE conversation_id = $1",
-            "DELETE FROM yunxi_world_scenes WHERE conversation_id = $1",
-            "DELETE FROM yunxi_world_uncertainties WHERE scope_kind = 'conversation' AND scope_id = $1",
+            "DELETE FROM yunxi_world_observations WHERE scope_kind = 'conversation' AND scope_id = ANY($1::uuid[])",
+            "DELETE FROM yunxi_world_hypotheses WHERE scope_kind = 'conversation' AND scope_id = ANY($1::uuid[])",
+            "DELETE FROM yunxi_world_entities WHERE linked_conversation = ANY($1::uuid[])",
+            "DELETE FROM yunxi_world_situations WHERE conversation_id = ANY($1::uuid[])",
+            "DELETE FROM yunxi_world_scenes WHERE conversation_id = ANY($1::uuid[])",
+            "DELETE FROM yunxi_world_uncertainties WHERE scope_kind = 'conversation' AND scope_id = ANY($1::uuid[])",
         ] {
             let rows = query(query_sql)
-                .bind(conversation_id)
+                .bind(conversation_scope_ids)
                 .execute(&mut **transaction)
                 .await?;
             deleted += rows.rows_affected();
         }
         deleted += query(
             "DELETE FROM yunxi_world_causal
-             WHERE scope_kind = 'conversation_specific' AND scope_id = $1::text",
+             WHERE scope_kind = 'conversation_specific' AND scope_id = ANY($1::text[])",
         )
-        .bind(conversation_id.to_string())
+        .bind(&conversation_scope_text)
         .execute(&mut **transaction)
         .await?
         .rows_affected();
@@ -1183,7 +1300,7 @@ mod tests {
                 let mut transaction = pool.begin().await.expect("应开启事务");
                 PostgresWorldModelStore::delete_person_domain_rows(
                     &mut transaction,
-                    Some(person_uuid),
+                    &[person_uuid],
                     &[],
                 )
                 .await
@@ -1256,11 +1373,9 @@ mod tests {
                     .expect("写入世界");
                 store.save_world(&world).await.expect("持久化");
 
-                let reloaded = store
-                    .load_world()
-                    .await
-                    .expect("应能装载")
-                    .expect("应有持久化状态");
+                let loaded = store.load_world().await.expect("应能装载");
+                assert!(loaded.report.is_complete(), "这条用例不该有坏行被跳过");
+                let reloaded = loaded.world.expect("应有持久化状态");
                 let stored = reloaded
                     .hypotheses()
                     .iter()
@@ -1285,6 +1400,184 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("清理");
+            });
+    }
+
+    /// 单行坏数据不能让**整份** `load_world` 失败，也不能被静默忽略。
+    ///
+    /// 旧行为是逐行 `?`：一行旧版本写下的超长正文就让整份装载返回 Err，宿主
+    /// `restore_from_store` 的 fail-soft 分支只打日志、内存留空，下一条新观察置脏后
+    /// `save_world` 七张表 `DELETE` + 全量重写，把世界历史清掉（评审 K1 残余）。
+    /// 修法要求"跳过 + 计数 + 可见日志"，所以这条同时钉住 `Ok`（不整份中止）与
+    /// `report.skipped_rows == 1`（不静默忽略），并确认好行照常装载。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_load_world_skips_a_bad_row_and_reports_it() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = PostgresWorldModelStore::new(pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 world schema");
+
+                let good = PersonId::new();
+                let bad = PersonId::new();
+                let now = chrono::Utc::now();
+                let mut world = WorldModel::new();
+                world
+                    .observe(person_observation(good, "好行应当被装载回来", now))
+                    .expect("应写入观察");
+                store.save_world(&world).await.expect("持久化");
+
+                // 直接写一行"当下校验过不了"的旧数据：`save_world` 先 validate 再整份
+                // 写库，所以这种行只可能来自旧版本/手工迁移——正是要 fail-soft 的场景。
+                let bad_id = uuid::Uuid::new_v4();
+                let bad_content = "长".repeat(2_048);
+                query(
+                    "INSERT INTO yunxi_world_observations
+                        (id, source_event_id, scope_kind, scope_id, kind, source,
+                         content, facet, confidence, observed_at, expires_at, version)
+                     VALUES ($1, $2, 'person', $3, 'systemstate', 'systemstate',
+                             $4, NULL, 0.8, NOW(), NULL, 1)",
+                )
+                .bind(bad_id)
+                .bind(uuid::Uuid::new_v4())
+                .bind(bad.into_uuid())
+                .bind(&bad_content)
+                .execute(&pool)
+                .await
+                .expect("应写入坏行");
+
+                let loaded = store
+                    .load_world()
+                    .await
+                    .expect("一行坏数据不该让整份装载失败");
+                assert_eq!(
+                    loaded.report.skipped_rows, 1,
+                    "坏行必须被跳过并计数（不能静默忽略）"
+                );
+                assert!(
+                    !loaded.report.is_complete(),
+                    "跳过了坏行就必须报告装载不完整"
+                );
+                let world = loaded.world.expect("好行还在，必须返回 Some");
+                assert!(
+                    world
+                        .observations()
+                        .iter()
+                        .any(|observation| observation.scope()
+                            == WorldScope::Person { person_id: good }),
+                    "好行必须被装载回来"
+                );
+                assert!(
+                    !world
+                        .observations()
+                        .iter()
+                        .any(|observation| observation.scope()
+                            == WorldScope::Person { person_id: bad }),
+                    "坏行必须被跳过"
+                );
+
+                query("DELETE FROM yunxi_world_observations WHERE id = ANY($1)")
+                    .bind(vec![bad_id])
+                    .execute(&pool)
+                    .await
+                    .expect("清理坏行");
+            });
+    }
+
+    /// `yunxi_world_situations.persons` 是 JSONB 数组。一次擦除收多个 person id 时，
+    /// 语义必须是"包含其中**任意一个**"：旧的 `persons @> $2::jsonb`（"包含全部"）
+    /// 要求同一行同时列出每一个 id，于是"只涉及其中一个人"的情境行一条都删不掉
+    /// （评审 K2 里的多别名场景必然命中）。修法用 `?|` 配 text[]，这条把语义钉住。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_person_erasure_uses_any_person_semantics_for_situations() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = PostgresWorldModelStore::new(pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 world schema");
+
+                let first = PersonId::new();
+                let second = PersonId::new();
+                let unrelated = PersonId::new();
+                let only_first = uuid::Uuid::new_v4();
+                let both = uuid::Uuid::new_v4();
+                let only_unrelated = uuid::Uuid::new_v4();
+                for (situation_id, persons) in [
+                    (only_first, vec![first]),
+                    (both, vec![first, second]),
+                    (only_unrelated, vec![unrelated]),
+                ] {
+                    query(
+                        "INSERT INTO yunxi_world_situations
+                            (id, kind, state, detail, conversation_id, persons,
+                             participants, related_goals, related_open_loops,
+                             confidence, started_at, updated_at, ended_at, version)
+                         VALUES ($1, 'conversation_state', 'planned', NULL, NULL, $2,
+                                 '[]', '[]', '[]', 0.8, NOW(), NOW(), NULL, 1)",
+                    )
+                    .bind(situation_id)
+                    .bind(
+                        serde_json::to_value(
+                            persons
+                                .iter()
+                                .map(|person| person.into_uuid().to_string())
+                                .collect::<Vec<_>>(),
+                        )
+                        .expect("persons 应能序列化"),
+                    )
+                    .execute(&pool)
+                    .await
+                    .expect("应写入情境");
+                }
+
+                let mut transaction = pool.begin().await.expect("应开启事务");
+                let deleted = PostgresWorldModelStore::delete_person_domain_rows(
+                    &mut transaction,
+                    &[first.into_uuid(), second.into_uuid()],
+                    &[],
+                )
+                .await
+                .expect("擦除应成功");
+                transaction.commit().await.expect("应提交");
+
+                assert_eq!(
+                    deleted, 2,
+                    "只含其中一个人的情境行也必须被删：语义是\"包含任意一个\"而不是\"包含全部\""
+                );
+                let surviving = sqlx_core::query_scalar::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM yunxi_world_situations WHERE id = $1",
+                )
+                .bind(only_unrelated)
+                .fetch_one(&pool)
+                .await
+                .expect("应统计情境行");
+                assert_eq!(surviving, 1, "与擦除目标无关的情境行必须留着");
+
+                query("DELETE FROM yunxi_world_situations WHERE id = ANY($1)")
+                    .bind(vec![only_first, both, only_unrelated])
+                    .execute(&pool)
+                    .await
+                    .expect("应清理情境行");
             });
     }
 

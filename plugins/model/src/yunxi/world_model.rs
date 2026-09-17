@@ -88,6 +88,10 @@ fn with_world<F: FnOnce(&mut WorldModel, usize /*max scenes*/)>(f: F) {
 /// 持久化（按内存快照整表重写）会把刚删掉的行原样写回来。所以三个分支都要落到
 /// "内存 == 库"：库里有就装载，库里一条都没有就**清空运行时**——只在 `Ok(None)`
 /// 时打一行日志、却留着内存里那份，正好是被删者唯一的证据还在内存里的情形。
+///
+/// `load_world` 现在是**逐行 fail-soft** 的：坏行被跳过并计数，不再让整份装载
+/// 失败。所以这里必须把 `skipped_rows` 显式打出来——"装载不完整"是一个必须被
+/// 看见的状态（否则下一次整表重写会把没读回来的那些行一起删掉），而不是静默忽略。
 pub(crate) async fn restore_from_store() {
     let Some(store) = super::world_model_store() else {
         return;
@@ -96,22 +100,38 @@ pub(crate) async fn restore_from_store() {
         return;
     }
     match store.load_world().await {
-        Ok(Some(world)) => {
-            let mut guard = WORLD_RUNTIME
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some(WorldRuntime { world });
-            println!(
-                "{WORLD_LOG_PREFIX} restore 完成: version={}",
-                guard.as_ref().map(|r| r.world.version()).unwrap_or(1)
-            );
-        }
-        Ok(None) => {
-            let mut guard = WORLD_RUNTIME
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = None;
-            println!("{WORLD_LOG_PREFIX} 无持久化状态，从空开始");
+        Ok(loaded) => {
+            let skipped_rows = loaded.report.skipped_rows;
+            if !loaded.report.is_complete() {
+                eprintln!(
+                    "{WORLD_LOG_PREFIX} 装载不完整：跳过 {skipped_rows} 行坏数据（其余状态已恢复，坏行将在下一次落盘时被整表重写清掉）"
+                );
+            }
+            match loaded.world {
+                Some(world) => {
+                    let mut guard = WORLD_RUNTIME
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some(WorldRuntime { world });
+                    println!(
+                        "{WORLD_LOG_PREFIX} restore 完成: version={}",
+                        guard.as_ref().map(|r| r.world.version()).unwrap_or(1)
+                    );
+                }
+                None => {
+                    let mut guard = WORLD_RUNTIME
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = None;
+                    if skipped_rows > 0 {
+                        eprintln!(
+                            "{WORLD_LOG_PREFIX} 无可用状态：{skipped_rows} 行全部被跳过，从空开始"
+                        );
+                    } else {
+                        println!("{WORLD_LOG_PREFIX} 无持久化状态，从空开始");
+                    }
+                }
+            }
         }
         Err(error) => eprintln!("{WORLD_LOG_PREFIX} 恢复失败（fail-soft，从空开始）: {error}"),
     }
@@ -408,27 +428,55 @@ pub(crate) fn record_direct_scene(
     });
 }
 
-/// Deterministic shadow-scene PersonId derived from a host numeric user id.
-/// Stable across restarts; used only for scene/floor bookkeeping in shadow
-/// mode. Canonical identity linking remains the identity store's job.
-pub(crate) fn scene_person_id(user_id: i64) -> PersonId {
-    PersonId::from_uuid(scene_namespace_uuid(&format!("person:{user_id}")))
-}
-
-/// Deterministic shadow-scene ConversationId for a QQ group.
-pub(crate) fn scene_group_conversation_id(group_id: i64) -> yunxi_core::ConversationId {
-    yunxi_core::ConversationId::from_uuid(scene_namespace_uuid(&format!("group:{group_id}")))
-}
-
-/// Deterministic shadow-scene ConversationId for a QQ private chat with
-/// `user_id` — stable per peer, distinct per peer.
-pub(crate) fn scene_direct_conversation_id(user_id: i64) -> yunxi_core::ConversationId {
-    yunxi_core::ConversationId::from_uuid(scene_namespace_uuid(&format!("direct:{user_id}")))
-}
-
-fn scene_namespace_uuid(seed: &str) -> uuid::Uuid {
+/// 影子作用域 id 的**唯一派生入口**：宿主数字标识（QQ 号 / 群号）→ 确定性
+/// 影子作用域 id。
+///
+/// 影子 id 是 UUIDv5（固定命名空间 + `person:{qq}` / `direct:{qq}` / `group:{gid}`
+/// 种子），**可由 QQ 号/群号确定性重算**。写入侧（`model/private.rs`、
+/// `model/group.rs`）与擦除侧（`yunxi/identity_store.rs`）都必须经这里派生；
+/// **任何地方都不要自己再拼一次种子或换命名空间**——两处一旦漂开，擦除谓词就一条
+/// 也匹配不上，而回执照样报成功（评审 K2）。
+///
+/// 这也解释了为什么擦除不能只按规范化 id 删：写入用的从来不是
+/// `yunxi_persons.id` / `yunxi_conversations.id`（随机 v4），两组 id 永不相交。
+#[must_use]
+pub(crate) fn shadow_scope_uuid(scope: ShadowScope) -> uuid::Uuid {
     const NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x9e2c_6f6a_4c3b_4f7e_9a10_0d5c_2b8e_4a19);
-    uuid::Uuid::new_v5(&NAMESPACE, seed.as_bytes())
+    uuid::Uuid::new_v5(&NAMESPACE, scope.seed().as_bytes())
+}
+
+/// 影子作用域的三种形状。种子字符串只在这里生成一份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShadowScope {
+    /// `person:{qq}` —— 人级影子 person 作用域。
+    Person(i64),
+    /// `direct:{qq}` —— 私聊影子会话作用域。
+    Direct(i64),
+    /// `group:{gid}` —— 群影子会话作用域。
+    Group(i64),
+}
+
+impl ShadowScope {
+    fn seed(self) -> String {
+        match self {
+            Self::Person(id) => format!("person:{id}"),
+            Self::Direct(id) => format!("direct:{id}"),
+            Self::Group(id) => format!("group:{id}"),
+        }
+    }
+
+    /// 该影子作用域对应的 `PersonId`（只对 [`ShadowScope::Person`] 有意义）。
+    #[must_use]
+    pub(crate) fn person_id(self) -> PersonId {
+        PersonId::from_uuid(shadow_scope_uuid(self))
+    }
+
+    /// 该影子作用域对应的 `ConversationId`（[`ShadowScope::Direct`] /
+    /// [`ShadowScope::Group`]）。
+    #[must_use]
+    pub(crate) fn conversation_id(self) -> yunxi_core::ConversationId {
+        yunxi_core::ConversationId::from_uuid(shadow_scope_uuid(self))
+    }
 }
 
 /// Push a message timestamp for the conversation and compute activity
@@ -1564,12 +1612,32 @@ mod tests {
     #[test]
     fn scene_person_id_is_stable_and_distinct() {
         let _guard = serial();
-        let a = scene_person_id(10001);
-        let b = scene_person_id(10001);
-        let c = scene_person_id(10002);
+        let a = ShadowScope::Person(10001).person_id();
+        let b = ShadowScope::Person(10001).person_id();
+        let c = ShadowScope::Person(10002).person_id();
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.into_uuid().get_variant(), uuid::Variant::RFC4122);
+    }
+
+    /// 影子作用域 id 的**唯一派生入口**必须把三种形状分得开：同一个数字在
+    /// `person:` / `direct:` / `group:` 三个种子下必须是三个不同的 UUID。
+    /// 写入侧与擦除侧共用这一个入口，所以这条同时钉住"擦除谓词能命中写入行"。
+    #[test]
+    fn shadow_scopes_are_distinct_per_shape() {
+        let _guard = serial();
+        let person = ShadowScope::Person(10001).person_id().into_uuid();
+        let direct = ShadowScope::Direct(10001).conversation_id().into_uuid();
+        let group = ShadowScope::Group(10001).conversation_id().into_uuid();
+        assert_ne!(person, direct);
+        assert_ne!(person, group);
+        assert_ne!(direct, group);
+        // 同形状、同输入 → 同输出（跨重启稳定，可由 QQ 号重算）。
+        assert_eq!(
+            group,
+            ShadowScope::Group(10001).conversation_id().into_uuid()
+        );
+        assert_eq!(person, shadow_scope_uuid(ShadowScope::Person(10001)));
     }
 
     #[test]

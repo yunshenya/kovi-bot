@@ -110,18 +110,14 @@ pub(crate) async fn private_message_event_after_ingress(
     let sender_is_admin = is_bot_admin(&bot, user_id);
     // Shadow-mode World Model direct-conversation scene feed (no-op when
     // disabled; deterministic; never influences the reply itself).
-    crate::yunxi::world_model::record_direct_scene(
-        crate::yunxi::world_model::scene_direct_conversation_id(user_id),
-        crate::yunxi::world_model::scene_person_id(user_id),
-        true,
-    );
+    // 影子作用域 id = `ShadowScope`（`yunxi/world_model.rs`）派生的确定性 UUIDv5；
+    // 擦除侧调的是同一个入口，所以这里不能就地拼种子。
+    let shadow_person = crate::yunxi::world_model::ShadowScope::Person(user_id).person_id();
+    let shadow_direct = crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id();
+    crate::yunxi::world_model::record_direct_scene(shadow_direct, shadow_person, true);
     // Shadow-mode World Model: the user's own words, not an inference
     // (v4 §10), plus deterministic situation derivation.
-    crate::yunxi::world_model::record_private_message(
-        crate::yunxi::world_model::scene_direct_conversation_id(user_id),
-        crate::yunxi::world_model::scene_person_id(user_id),
-        message,
-    );
+    crate::yunxi::world_model::record_private_message(shadow_direct, shadow_person, message);
     if is_restricted_command(message) && !sender_is_admin {
         // 这一刀切是**规则**，不是疏漏：**命令只由管理员下达**。授权好友能和她聊天、
         // 能打进来，但不能指挥她做事——`#打给我` 和 `#系统信息` 是同一条规则，不是特例。

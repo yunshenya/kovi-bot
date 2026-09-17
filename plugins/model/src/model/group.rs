@@ -651,19 +651,21 @@ pub(crate) async fn group_message_event_after_ingress(
     // 加回来：那会让 Host 路重复记账，而 Core 路继续漏。
     // Shadow-mode World Model social scene feed: deterministic, no model
     // call, no reply influence (v4 §145–146). No-op when disabled.
+    // 影子作用域 id 走 `ShadowScope`（`yunxi/world_model.rs`）这一个入口：
+    // 擦除侧按同一个确定性 UUIDv5 删，就地拼种子会让擦除一条也删不到。
+    let shadow_group = crate::yunxi::world_model::ShadowScope::Group(group_id).conversation_id();
+    let shadow_member = crate::yunxi::world_model::ShadowScope::Person(event.user_id).person_id();
     crate::yunxi::world_model::record_group_scene(
-        crate::yunxi::world_model::scene_group_conversation_id(group_id),
-        crate::yunxi::world_model::scene_person_id(event.user_id),
-        vec![crate::yunxi::world_model::scene_person_id(event.user_id)],
+        shadow_group,
+        shadow_member,
+        vec![shadow_member],
         locally_addressed,
     );
     // R4 shadow soft signal: read the world back and log what an Executive
     // would see. Log only — the behavioral wiring stays disabled until the
     // shadow metrics are reviewed (v4 §217).
     if crate::config::get().world_model().enabled()
-        && let Some(summary) = crate::yunxi::world_model::conversation_world_summary(
-            crate::yunxi::world_model::scene_group_conversation_id(group_id),
-        )
+        && let Some(summary) = crate::yunxi::world_model::conversation_world_summary(shadow_group)
     {
         kovi::log::debug!("[YUNXI_WORLD] soft_signal {}", summary.render());
     }
@@ -671,11 +673,7 @@ pub(crate) async fn group_message_event_after_ingress(
     // world says this is a rapid unaddressed discussion with the floor held
     // by others, stay silent instead of interjecting. Default disabled → no
     // behavioral change. 与普通成员一致：管理员也不越过这条场合判断。
-    if !locally_addressed
-        && crate::yunxi::world_model::interruption_guard(
-            crate::yunxi::world_model::scene_group_conversation_id(group_id),
-        ) > 0.7
-    {
+    if !locally_addressed && crate::yunxi::world_model::interruption_guard(shadow_group) > 0.7 {
         println!(
             "[INFO] 世界模型场合抑制插话 (群组: {}, 用户: {})",
             group_id, event.user_id
@@ -1640,7 +1638,12 @@ async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {
     // **Core 是唯一一半。** 这里曾经还有两趟 legacy 群清理（屏障前一趟、屏障后一趟），
     // 为的是堵住"兼容投影落在两次清理之间"的窗口；`MemoryManager` 退役、旧表归档后
     // 那两趟只是对着空表跑。屏障本身还在（`delete_qq_group_domain_data` 内部取锁）。
-    let core_result = crate::yunxi::delete_qq_group_domain_data(group_id).await;
+    //
+    // 把屏障里**已经解析好的** canonical 会话 id 传进去（`:1612`）：Core 那一步会把
+    // 会话行硬删，删完再回头 `resolve_conversation` 会"缺映射即 INSERT"凭空重建一条
+    // 新会话，相处结论就恒删 0 行、刚删掉的会话也复活（评审 K3）。
+    let core_result =
+        crate::yunxi::delete_qq_group_domain_data(group_id, &mind_conversation_ids).await;
     match (
         sticker_result,
         reminder_result,

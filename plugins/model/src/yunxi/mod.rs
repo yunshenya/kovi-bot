@@ -1588,24 +1588,25 @@ fn relation_note_erasure_keys(user_id: i64, external_identity: &str) -> Vec<Stri
     vec![user_id.to_string(), external_identity.to_string()]
 }
 
-/// 解析某个 QQ 群在 Core 里的会话 id（相处结论与群级压力都按会话作用域存）。
-///
-/// 解析失败不算错误：群数据擦除本身已经完成，附加清理拿不到 id 时只记日志。
-async fn conversation_ids_for_group(group_id: i64) -> Option<Vec<uuid::Uuid>> {
-    let store = IDENTITY_STORE.get()?;
-    let external = qq::group(group_id).ok()?;
-    match store.resolve_conversation(&external).await {
-        Ok(conversation_id) => Some(vec![conversation_id.into_uuid()]),
-        Err(error) => {
-            eprintln!("[WARN] 解析群会话 id 失败，相处结论未清理 (群组: {group_id}): {error}");
-            None
-        }
-    }
-}
-
 /// Remove canonical Core group data while pinning in-process delivery routes;
 /// the storage transaction also serializes cross-process commits by owner.
-pub(crate) async fn delete_qq_group_domain_data(group_id: i64) -> Result<u64> {
+///
+/// `conversation_ids` 必须由调用方在**删除之前**取好（`group.rs` 用的是
+/// `GroupDataErasure::conversation_ids()`，里面的 canonical 群会话来自只查不建的
+/// `qq_group_conversation_id`）。这条顺序约束不能省：
+///
+/// 1. 相处结论按 `conversation:{id}` 作用域存，而紧接着的
+///    `store.delete_qq_group_domain_data` 会把该群的 canonical conversation 行**硬删**；
+/// 2. 删完之后再"解析"会话 id 会走 `resolve_conversation` 的"缺映射即 INSERT"分支，
+///    凭空建出一条全新会话——于是相处结论删的是新作用域（恒 0 行），刚删掉的会话
+///    也被重建，还抵消了删除屏障的安全前提（"删掉 canonical conversation 才能让
+///    跨进程在途发送的 existence revalidation 失败"）。
+///
+/// 所以这里不接受"再查一次"：只用调用方传进来的 id，既不解析也不创建。
+pub(crate) async fn delete_qq_group_domain_data(
+    group_id: i64,
+    conversation_ids: &[ConversationId],
+) -> Result<u64> {
     let _route_guard = DELIVERY_ROUTE_LOCK.write().await;
     let store = IDENTITY_STORE
         .get()
@@ -1617,10 +1618,13 @@ pub(crate) async fn delete_qq_group_domain_data(group_id: i64) -> Result<u64> {
     // 群级相处结论按会话作用域存，不在上面那套外键级联里，必须显式删：
     // 否则同一个群被重建、或群号被复用时会继承上一个群的判断。
     if let Some(notes) = relation_note_store()
-        && let Some(conversations) = conversation_ids_for_group(group_id).await
-        && !conversations.is_empty()
+        && !conversation_ids.is_empty()
     {
-        match notes.delete_conversations(&conversations).await {
+        let conversation_ids: Vec<uuid::Uuid> = conversation_ids
+            .iter()
+            .map(|conversation_id| conversation_id.into_uuid())
+            .collect();
+        match notes.delete_conversations(&conversation_ids).await {
             Ok(deleted) if deleted > 0 => {
                 println!("[INFO] 已删除本群相处结论 {deleted} 条 (群组: {group_id})");
             }
@@ -2301,6 +2305,336 @@ mod erasure_tests {
                 assert_eq!(
                     remaining, 0,
                     "世界模型删失败不该把整次擦除带走（本次调用返回：{result:?}）"
+                );
+            });
+    }
+
+    async fn insert_world_observation(
+        pool: &PgPool,
+        scope_kind: &str,
+        scope_id: uuid::Uuid,
+        content: &str,
+    ) {
+        sqlx_core::query::query(
+            "INSERT INTO yunxi_world_observations
+                (id, source_event_id, scope_kind, scope_id, kind, source,
+                 content, facet, confidence, observed_at, expires_at, version)
+             VALUES ($1, $2, $3, $4, 'messagereceived', 'directuserstatement',
+                     $5, NULL, 0.8, NOW(), NULL, 1)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(uuid::Uuid::new_v4())
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(content)
+        .execute(pool)
+        .await
+        .expect("应写入世界模型观察");
+    }
+
+    async fn world_observation_rows_for_scopes(pool: &PgPool, scope_ids: &[uuid::Uuid]) -> i64 {
+        sqlx_core::query_scalar::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM yunxi_world_observations WHERE scope_id = ANY($1::uuid[])",
+        )
+        .bind(scope_ids)
+        .fetch_one(pool)
+        .await
+        .expect("应统计世界模型观察行")
+    }
+
+    /// 世界模型**写入**用的是可由 QQ 号确定性重算的影子作用域 id
+    /// （`ShadowScope` 的 UUIDv5），而擦除曾把它们换成规范化的 `yunxi_persons.id` /
+    /// `yunxi_conversations.id`（随机 v4）——两组 id 永不相交，`rows_affected` 恒为 0，
+    /// 而 `PersonDomainDeletion::total()` 还吞掉了 `world_model`，回执照样报成功（评审 K2）。
+    ///
+    /// 这条按生产写入的形状造数据（影子 person + 影子 direct 会话 + 一条按规范化 id
+    /// 写的行），断言三处都被删：规范化 id 与影子 id 必须**都**在谓词里。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn person_erasure_purges_world_model_rows_written_under_shadow_scope_ids() {
+        use crate::yunxi::world_model::ShadowScope;
+        use crate::yunxi::world_model_store::PostgresWorldModelStore;
+        use sqlx_postgres::PgPoolOptions;
+        use std::sync::Arc;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+
+                let world_store = Arc::new(PostgresWorldModelStore::new(pool.clone()));
+                world_store
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 world schema");
+                let _ = super::WORLD_MODEL_STORE.set(Arc::clone(&world_store));
+
+                let (identity, direct, person_uuid) = seed_person_with_memory(&pool, &store).await;
+                let user_id: i64 = identity
+                    .external_id()
+                    .parse()
+                    .expect("QQ external_id 是数字 QQ 号");
+                let shadow_person = ShadowScope::Person(user_id).person_id().into_uuid();
+                let shadow_direct = ShadowScope::Direct(user_id).conversation_id().into_uuid();
+
+                // 生产写入（`model/private.rs`）：影子 person + 影子 direct 会话。
+                insert_world_observation(&pool, "person", shadow_person, "私聊里说过的原话").await;
+                insert_world_observation(&pool, "conversation", shadow_direct, "私聊里的另一条")
+                    .await;
+                // 历史上按规范化 person 作用域写的行也必须一起删（回归：只改影子一侧）。
+                insert_world_observation(&pool, "person", person_uuid, "按规范化 id 写的行").await;
+                let scopes = [shadow_person, shadow_direct, person_uuid];
+                assert_eq!(world_observation_rows_for_scopes(&pool, &scopes).await, 3);
+
+                let deleted = store
+                    .delete_person_domain_data(&identity, &direct)
+                    .await
+                    .expect("擦除应成功");
+
+                assert_eq!(
+                    world_observation_rows_for_scopes(&pool, &scopes).await,
+                    0,
+                    "擦除必须同时命中规范化和影子作用域；只按规范化 id 删会一条都删不到"
+                );
+                assert!(
+                    deleted.world_model >= 3,
+                    "回执要计入世界模型删除行数（实际 {}）",
+                    deleted.world_model
+                );
+            });
+    }
+
+    /// 群级同理：群影子会话 id 是 `group:{gid}` 的确定性 UUIDv5，规范化 conversation
+    /// id 删不到它（评审 K2）。群擦除必须两者都进谓词。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn group_erasure_purges_world_model_rows_written_under_the_shadow_scope() {
+        use crate::yunxi::world_model::ShadowScope;
+        use crate::yunxi::world_model_store::PostgresWorldModelStore;
+        use sqlx_postgres::PgPoolOptions;
+        use std::sync::Arc;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+
+                let world_store = Arc::new(PostgresWorldModelStore::new(pool.clone()));
+                world_store
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 world schema");
+                let _ = super::WORLD_MODEL_STORE.set(Arc::clone(&world_store));
+
+                let suffix = (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+                let group_id = 4_000_000_000_000_i64 + suffix;
+                let external = super::qq::group(group_id).expect("valid group");
+                let canonical = store
+                    .resolve_conversation(&external)
+                    .await
+                    .expect("group conversation should resolve")
+                    .into_uuid();
+                let shadow = ShadowScope::Group(group_id).conversation_id().into_uuid();
+                insert_world_observation(&pool, "conversation", canonical, "规范化会话作用域行")
+                    .await;
+                insert_world_observation(&pool, "conversation", shadow, "影子会话作用域行").await;
+                let scopes = [canonical, shadow];
+                assert_eq!(world_observation_rows_for_scopes(&pool, &scopes).await, 2);
+
+                let deleted = store
+                    .delete_qq_group_domain_data(group_id)
+                    .await
+                    .expect("群擦除应成功");
+
+                assert_eq!(
+                    world_observation_rows_for_scopes(&pool, &scopes).await,
+                    0,
+                    "群擦除必须同时命中规范化和影子会话作用域"
+                );
+                assert!(
+                    deleted >= 2,
+                    "群擦除回执要计入世界模型删除行数（实际 {deleted}）"
+                );
+            });
+    }
+
+    /// 群擦除的**顺序约束**：相处结论按 canonical 会话作用域存，而 Core 那一步会把
+    /// 该群的会话行硬删。删完再"解析"会话 id 会走 `resolve_conversation` 的"缺映射即
+    /// INSERT"分支，凭空建出一条全新会话——于是相处结论删的是新作用域（恒 0 行），
+    /// 刚删掉的会话也被重建（评审 K3）。这条按生产入口调宿主包装函数，断言两件事都
+    /// 不发生。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn group_erasure_deletes_relation_notes_for_the_pre_delete_conversation() {
+        use crate::yunxi::relation_note_store::{PostgresRelationNoteStore, RelationNoteDraft};
+        use sqlx_postgres::PgPoolOptions;
+        use std::sync::Arc;
+        use yunxi_core::EventId;
+        use yunxi_core::mind::MindScope;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+
+                let notes = Arc::new(PostgresRelationNoteStore::new(pool.clone()));
+                notes
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化相处结论 schema");
+                // 生产入口读的是这两个进程级 store。
+                let _ = super::IDENTITY_STORE.set(Arc::clone(&store));
+                let _ = super::RELATION_NOTE_STORE.set(Arc::clone(&notes));
+
+                let suffix = (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+                let group_id = 4_000_000_000_000_i64 + suffix;
+                let external = super::qq::group(group_id).expect("valid group");
+                let conversation_id = store
+                    .resolve_conversation(&external)
+                    .await
+                    .expect("group conversation should resolve");
+                let conversation_uuid = conversation_id.into_uuid();
+
+                let draft = RelationNoteDraft::new(
+                    MindScope::Conversation { conversation_id },
+                    "本群某人",
+                    "她怎么看这个群",
+                    100,
+                    Some(EventId::new()),
+                    chrono::Utc::now(),
+                )
+                .expect("测试用的相处结论应当有效");
+                notes.upsert_notes(&[draft]).await.expect("应写入相处结论");
+
+                super::delete_qq_group_domain_data(group_id, &[conversation_id])
+                    .await
+                    .expect("群擦除应成功");
+
+                let remaining_notes = sqlx_core::query_scalar::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM yunxi_relation_notes WHERE scope_key = $1",
+                )
+                .bind(format!("conversation:{conversation_uuid}"))
+                .fetch_one(&pool)
+                .await
+                .expect("应统计相处结论");
+                assert_eq!(
+                    remaining_notes, 0,
+                    "群擦除必须删掉 canonical 会话作用域下的相处结论"
+                );
+
+                let recreated = sqlx_core::query_scalar::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM yunxi_external_conversations
+                     WHERE platform = 'qq' AND external_id = $1",
+                )
+                .bind(format!("group:{group_id}"))
+                .fetch_one(&pool)
+                .await
+                .expect("应统计群会话映射");
+                assert_eq!(
+                    recreated, 0,
+                    "擦除之后不得再解析/重建该群的 canonical 会话映射"
+                );
+            });
+    }
+
+    /// 群级世界模型删除失败**不能把整次群擦除带走**，而且必须让调用方知道。
+    ///
+    /// 旧实现把它放在**共享事务**里写成 `let Ok(rows) = ...`：PostgreSQL 里任何语句
+    /// 失败都会中止整个事务（后续一律 25P02），于是世界模型一失败，群记忆/开放环/
+    /// 目标/…一条都不提交，而 `commit()` 在已中止的事务上仍返回 `Ok`——错误被吞掉，
+    /// 回执照报成功。修法把世界模型挪进独立事务；失败要上抛，调用方据此保持群入口
+    /// 关闭并把"未全部完成"写进回执。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn group_world_store_failure_must_not_take_the_group_erasure_down_with_it() {
+        use crate::yunxi::world_model_store::PostgresWorldModelStore;
+        use sqlx_postgres::PgPoolOptions;
+        use std::sync::Arc;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+
+                let world_store = Arc::new(PostgresWorldModelStore::new(pool.clone()));
+                world_store
+                    .initialize_schema()
+                    .await
+                    .expect("应初始化 world schema");
+                let _ = super::WORLD_MODEL_STORE.set(Arc::clone(&world_store));
+
+                let suffix = (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+                let group_id = 4_000_000_000_000_i64 + suffix;
+                let external = super::qq::group(group_id).expect("valid group");
+                let conversation_uuid = store
+                    .resolve_conversation(&external)
+                    .await
+                    .expect("group conversation should resolve")
+                    .into_uuid();
+                // 一条属于该群的记忆：世界模型删失败之后它必须已经真的被删掉。
+                sqlx_core::query::query(
+                    "INSERT INTO yunxi_memories
+                        (id, scope_kind, scope_id, kind, content, importance, tags, occurred_at)
+                     VALUES ($1, 'conversation', $2, 'fact', '群擦除故障注入', 50, '[]', NOW())",
+                )
+                .bind(uuid::Uuid::new_v4())
+                .bind(conversation_uuid)
+                .execute(&pool)
+                .await
+                .expect("应创建测试记忆");
+
+                // 故障注入：世界模型那条 DELETE 必然失败（表不存在）。
+                sqlx_core::query::query("DROP TABLE yunxi_world_observations")
+                    .execute(&pool)
+                    .await
+                    .expect("应删表以注入失败");
+
+                let result = store.delete_qq_group_domain_data(group_id).await;
+                let remaining = sqlx_core::query_scalar::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM yunxi_memories
+                     WHERE scope_kind = 'conversation' AND scope_id = $1",
+                )
+                .bind(conversation_uuid)
+                .fetch_one(&pool)
+                .await
+                .expect("应统计群记忆行");
+                // 把表建回来，免得污染的库影响后续用例。
+                world_store
+                    .initialize_schema()
+                    .await
+                    .expect("应重建 world schema");
+
+                assert_eq!(
+                    remaining, 0,
+                    "世界模型删失败不该把整次群擦除带走（本次调用返回：{result:?}）"
+                );
+                assert!(
+                    result.is_err(),
+                    "世界模型删除失败必须让调用方知道，否则回执照报成功：{result:?}"
                 );
             });
     }
