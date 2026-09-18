@@ -31,6 +31,9 @@
   `~/normify-yunxi-core`）。
 - `yunxi-core-v2-design-redraw.svg` / `.png` — v2 设计图的**照抄重绘**（供逐字核对，
   不是现状图）。生成器 `scripts/gen-v2-architecture-svg.py`。
+- `yunxi-core-v2-design-redraw.md` — 同一张图的 **Markdown 版**：等宽 ASCII 主图（只用 ASCII 边框，
+  刻意避开 East Asian Ambiguous 字符；46 行边框等宽 144 列）+ Mermaid 版 + 右栏的依赖链 /
+  删除合并建议 / 图例 + 「怎么读这张图」。**读图先读这一份。**
 
 ## 2. v2 设计 vs 现状（2026-09-18）
 
