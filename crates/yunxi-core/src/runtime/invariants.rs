@@ -17,7 +17,7 @@
 //! 明确不做：那要等缝上的测试先画出边界。）
 
 use crate::planner::PlannerOutputValidationError;
-use crate::{DecisionPlan, EventScope, PlannerError, WorldEvent};
+use crate::{DecisionPlan, PlannerError, WorldEvent};
 
 /// 这一轮有没有可投递的落点。
 ///
@@ -129,23 +129,11 @@ pub(super) fn validate_intent_targets(
     Ok(())
 }
 
-pub(super) fn scope_matches_action_scope(
-    event_scope: EventScope,
-    action_scope: crate::ActionScope,
-) -> bool {
-    match (event_scope, action_scope) {
-        (EventScope::Global, crate::ActionScope::Global) => true,
-        (
-            EventScope::Conversation { conversation_id },
-            crate::ActionScope::Conversation(target),
-        ) => conversation_id == target,
-        (EventScope::Person { person_id }, crate::ActionScope::Person(target)) => {
-            person_id == target
-        }
-        (EventScope::Goal { .. }, crate::ActionScope::Global) => false,
-        _ => false,
-    }
-}
+/// 事件作用域与动作落点是不是同一个地方。
+///
+/// 唯一实现在 `crate::state_transition::scope_matches_action_scope`（那边同时管状态越界
+/// 判据）：这里只是 runtime 内部的转口，免得同一份判断有两个版本。
+pub(super) use crate::state_transition::scope_matches_action_scope;
 
 /// 这个动作有没有**真的把东西送到人面前**。
 ///

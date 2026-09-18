@@ -112,6 +112,7 @@ pub mod ports;
 pub mod prediction;
 pub mod proactive;
 pub mod runtime;
+pub mod state_transition;
 pub mod thought;
 pub mod working_memory;
 pub mod working_state;
@@ -277,6 +278,7 @@ pub use runtime::{
     RuntimeObservation, SelfEfficacyEvidence, SubmitError, TaskBudget,
     planned_action_idempotency_key,
 };
+pub use state_transition::{StateUpdateViolation, StateWriteScope};
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,
     ThoughtSource, ThoughtTuning, escalate_attention_from_thoughts, expression_pressure,

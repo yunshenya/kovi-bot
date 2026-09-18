@@ -5,8 +5,8 @@ mod invariants;
 pub(crate) use invariants::apply_event_action_idempotency;
 pub use invariants::planned_action_idempotency_key;
 use invariants::{
-    action_delivers_to_target, apply_planned_action_idempotency, due_open_loop_id,
-    scope_matches_action_scope, target_of_event, validate_intent_targets,
+    action_delivers_to_target, apply_planned_action_idempotency, due_open_loop_id, target_of_event,
+    validate_intent_targets,
 };
 
 use crate::attention::{AttentionResult, AttentionSystem};
@@ -33,6 +33,7 @@ use crate::planner::{
     StateUpdateProposal,
 };
 use crate::ports::CoreServices;
+use crate::state_transition::{event_person_id, planner_input_contains_open_loop};
 use crate::working_state::{
     StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };
@@ -4268,115 +4269,14 @@ impl CognitiveRuntime {
         // otherwise one bad later proposal could leave earlier store updates
         // partially applied or cross a conversation/person boundary.
         //
-        // 这个 `match` **故意不留 `_` 兜底**（每个变体先是"带判据"的那一条，
-        // 再跟一条"这个变体不需要额外判据"）。新增一个状态更新变体时编译器会
-        // 在这里拦住，逼着人当场判一遍"它能写到谁的头上"——和动作轴的分类点是
-        // 同一套两半机制（台账 §1.2.1）。留兜底看着省事，但兜到"放行"意味着一
-        // 个没人审过的更新可以越界写别人的状态。
+        // 判据本身住在 `state_transition`（v2 那条 StateChange / StateReducer 通道的入口）：
+        // 那边只有判据、不碰端口，所以能被单独测；这里只负责把它包成 `PlannerError`。
+        // 那个 `match` 仍然**不留 `_` 兜底**——新增状态更新变体时编译器会在那边拦住。
+        let write_scope = crate::StateWriteScope::for_turn(input);
         for update in &plan.state_updates {
-            match update {
-                StateUpdateProposal::Affect(_) if person_id.is_none() => {
-                    return Err(state_update_error(
-                        "affect",
-                        "the event has no person identity",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::Affect(_) => {}
-                StateUpdateProposal::Relation(relation)
-                    if person_id != Some(relation.person_id) =>
-                {
-                    return Err(state_update_error(
-                        "relation",
-                        "the update targets a person outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::Relation(_) => {}
-                StateUpdateProposal::SetTopic {
-                    conversation_id, ..
-                } if event.scope().conversation_id() != Some(*conversation_id) => {
-                    return Err(state_update_error(
-                        "set_topic",
-                        "the update targets a conversation outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::SetTopic { .. } => {}
-                StateUpdateProposal::ConversationDirective {
-                    conversation_id, ..
-                } if event.scope().conversation_id() != Some(*conversation_id) => {
-                    return Err(state_update_error(
-                        "conversation_directive",
-                        "the update targets a conversation outside this turn",
-                        0,
-                    ));
-                }
-                // 指令只影响她**下次何时说话**，落点由 `ConversationDirective` 自己
-                // 在应用阶段消费；它不像上面几条那样改别人的状态。
-                StateUpdateProposal::ConversationDirective { .. } => {}
-                StateUpdateProposal::ResolveOpenLoop { open_loop_id }
-                    if !planner_input_contains_open_loop(input, *open_loop_id) =>
-                {
-                    return Err(state_update_error(
-                        "resolve_open_loop",
-                        "the update targets an open loop outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::ResolveOpenLoop { .. } => {}
-                StateUpdateProposal::DeferOpenLoop { open_loop_id, .. }
-                    if !planner_input_contains_open_loop(input, *open_loop_id) =>
-                {
-                    return Err(state_update_error(
-                        "defer_open_loop",
-                        "the update targets an open loop outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::DeferOpenLoop { .. } => {}
-                // 承诺只能建在**这一轮属于她**的落点上：和动作一样，一个回合
-                // 不该凭空往别的会话/别的目标上写状态。
-                StateUpdateProposal::CreateOpenLoop { draft }
-                    if !scope_matches_action_scope(
-                        event.scope(),
-                        crate::ActionScope::for_owner(draft.owner()),
-                    ) =>
-                {
-                    return Err(state_update_error(
-                        "create_open_loop",
-                        "the update targets an owner outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::CreateOpenLoop { .. } => {}
-                StateUpdateProposal::StartGoal { draft }
-                    if !scope_matches_action_scope(
-                        event.scope(),
-                        crate::ActionScope::for_owner(draft.owner()),
-                    ) =>
-                {
-                    return Err(state_update_error(
-                        "start_goal",
-                        "the update targets an owner outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::StartGoal { .. } => {}
-                StateUpdateProposal::CancelGoal { owner, .. }
-                    if !scope_matches_action_scope(
-                        event.scope(),
-                        crate::ActionScope::for_owner(*owner),
-                    ) =>
-                {
-                    return Err(state_update_error(
-                        "cancel_goal",
-                        "the update targets an owner outside this turn",
-                        0,
-                    ));
-                }
-                StateUpdateProposal::CancelGoal { .. } => {}
-            }
+            write_scope
+                .validate(update)
+                .map_err(|violation| state_update_error(violation.kind, violation.message, 0))?;
         }
 
         // Core service ports are intentionally independent. We therefore use
@@ -5043,15 +4943,6 @@ fn decision_reason_tags(
     tags
 }
 
-fn event_person_id(event: &WorldEvent) -> Option<PersonId> {
-    match event.kind() {
-        crate::WorldEventKind::MessageReceived(message) => Some(message.sender),
-        crate::WorldEventKind::InteractionCuesObserved(cues) => Some(cues.person_id),
-        crate::WorldEventKind::AutonomousConversationTick(tick) => tick.person_id,
-        _ => None,
-    }
-}
-
 /// 这个事件是不是发生在"只属于这个人"的场合。
 ///
 /// 私聊，或明确以他为作用域的事件，才算；群聊消息一律不算，哪怕它来自同一个人。
@@ -5140,24 +5031,6 @@ fn deferred_due_open_loop_resolution(
     // 真正的准入判据只有一个，就在下面：`due_delivery_attempted &&
     // all_due_deliveries_succeeded`——只有真的送达才算办完；其余一切情况走重排。
     resolves_due.then_some(open_loop_id)
-}
-
-fn planner_input_contains_open_loop(input: &PlannerInput, open_loop_id: crate::OpenLoopId) -> bool {
-    input.open_loops.iter().any(|open_loop| {
-        open_loop.id() == open_loop_id
-            && open_loop_owner_is_visible(open_loop.owner(), &input.event)
-    })
-}
-
-fn open_loop_owner_is_visible(owner: Owner, event: &WorldEvent) -> bool {
-    match owner {
-        Owner::Person(owner) => {
-            event_person_id(event) == Some(owner)
-                || matches!(event.scope(), EventScope::Person { person_id } if person_id == owner)
-        }
-        Owner::Conversation(owner) => event.scope().conversation_id() == Some(owner),
-        Owner::Global => matches!(event.scope(), EventScope::Global),
-    }
 }
 
 fn state_update_error(
