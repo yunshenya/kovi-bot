@@ -67,6 +67,14 @@ struct PendingTurn {
     occurred_at: DateTime<Utc>,
     /// 入站顺序，用于容量淘汰。
     sequence: u64,
+    /// 入站行是不是已经被写过了。
+    ///
+    /// 一个回合会跑**多轮**（工具轮 + 跟进轮，共用同一个 `event_id`）：跟进轮真正
+    /// 发出可见回复时，入站行不能再写第二遍——但那条回复必须写。所以"写过没有"
+    /// 是这条暂存自己的状态，不再靠"取走即销毁"来表达（那个做法会把跟进轮的
+    /// 可见回复整条丢掉，2026-09-18 线上：她说"看到你发的照片"，因为那张照片是
+    /// 她上一轮发的，而那一轮没进历史）。
+    inbound_written: bool,
     /// 这一轮是不是**归 Core** 的（`visible_reply_allowed`）。
     ///
     /// 观察副本（Host 路为了让 Core 也看到而注入的那一份）是 false：它偶尔也会
@@ -74,6 +82,21 @@ struct PendingTurn {
     /// 但它什么都没说时，这条消息的记忆归 Host 的观察流，Core 再写一份就是同一句
     /// 话落两份。所以区别只在 [`MemoryWriteback::record_silent_turn`] 里生效。
     core_owned: bool,
+}
+
+/// [`MemoryWriteback::claim_pending`] 的结果。
+enum PendingClaim {
+    /// 第一次认领：入站行还没写过，这条给你，连同她的回复一起写。
+    Fresh {
+        scope: MemoryScope,
+        line: String,
+        occurred_at: DateTime<Utc>,
+    },
+    /// 同一个 `event_id` 的**后续轮**（工具轮之后的跟进轮）：入站行已经在写了，
+    /// 这一轮只负责把她说的话补上。
+    FollowUp { scope: MemoryScope },
+    /// 没有暂存：主动消息（已知缺口）或进程重启后丢了暂存。
+    Missing,
 }
 
 #[derive(Default)]
@@ -135,33 +158,59 @@ impl MemoryWriteback {
                 occurred_at,
                 sequence,
                 core_owned,
+                inbound_written: false,
             },
         );
     }
 
     /// 投递侧：这一轮真的发出去了，把「对方说的 + 她回的」写进长期记忆。
     ///
-    /// 没有暂存（主动消息、或进程重启后丢了暂存）就是空操作。
+    /// **一个回合可能跑多轮**（工具轮 + 跟进轮，共用同一个 `event_id`）：入站行只写
+    /// 第一次，后面每一轮把她真正说出去的话补上。以前这里用"取走即销毁"表达"只写
+    /// 一次"，于是跟进轮的可见回复整条丢掉——2026-09-18 线上就是这么让她把自己发的
+    /// 照片说成"你发的"（那张照片不在她的历史里）。
+    ///
+    /// 没有暂存时：主动消息（已知缺口，见 `docs/yunxi-memory-v2-writeback.md`）保持安静；
+    /// **手上明明有话说却没有暂存**才是异常，记一行 warn（以前它静默 `return`，所以
+    /// 这个缺口在日志里完全看不见）。
     pub(crate) async fn record_delivered_turn(&self, event_id: EventId, reply: &str) {
         if !crate::config::get().memory().core_writeback_enabled() {
             return;
         }
-        let Some(turn) = self.take_pending(event_id) else {
-            return;
+        let reply = reply_line(reply);
+        let claim = self.claim_pending(event_id);
+        let scope = match &claim {
+            PendingClaim::Fresh { scope, .. } | PendingClaim::FollowUp { scope } => *scope,
+            PendingClaim::Missing => {
+                if !reply.is_empty() {
+                    kovi::log::warn!(
+                        "Yunxi memory writeback skipped: no stashed inbound line for event_id={event_id} (her reply is not entering history)"
+                    );
+                }
+                return;
+            }
         };
         let Some(store) = super::memory_store() else {
             kovi::log::warn!("Yunxi memory writeback skipped: memory store is unavailable");
             return;
         };
-        let reply = reply_line(reply);
-        let mut lines: Vec<(&str, DateTime<Utc>)> = vec![(turn.line.as_str(), turn.occurred_at)];
+        let mut lines: Vec<(&str, DateTime<Utc>)> = Vec::new();
+        if let PendingClaim::Fresh {
+            line, occurred_at, ..
+        } = &claim
+        {
+            lines.push((line.as_str(), *occurred_at));
+        }
         if !reply.is_empty() {
             lines.push((reply.as_str(), Utc::now()));
+        }
+        if lines.is_empty() {
+            return;
         }
         for (line, occurred_at) in lines {
             match write_memory(
                 store.as_ref(),
-                turn.scope,
+                scope,
                 line,
                 MemoryKind::Conversation,
                 WRITEBACK_IMPORTANCE,
@@ -172,8 +221,7 @@ impl MemoryWriteback {
             {
                 Ok(_) => {}
                 Err(error) => kovi::log::warn!(
-                    "Yunxi memory writeback failed: event_id={event_id} scope={:?} error={error}",
-                    turn.scope
+                    "Yunxi memory writeback failed: event_id={event_id} scope={scope:?} error={error}"
                 ),
             }
         }
@@ -240,6 +288,27 @@ impl MemoryWriteback {
     }
 
     /// 取走这一轮的入站暂存（投递与沉默两条收尾路径共用）。
+    /// 认领这一轮的入站行（**第一次**才拿到），条目留在暂存里给同一轮的后续轮用。
+    fn claim_pending(&self, event_id: EventId) -> PendingClaim {
+        let Ok(mut pending) = self.pending.lock() else {
+            kovi::log::warn!("Yunxi memory writeback stash is poisoned; skipping turn");
+            return PendingClaim::Missing;
+        };
+        let Some(turn) = pending.entries.get_mut(&event_id) else {
+            return PendingClaim::Missing;
+        };
+        if turn.inbound_written {
+            return PendingClaim::FollowUp { scope: turn.scope };
+        }
+        turn.inbound_written = true;
+        PendingClaim::Fresh {
+            scope: turn.scope,
+            line: turn.line.clone(),
+            occurred_at: turn.occurred_at,
+        }
+    }
+
+    /// 把这一轮的暂存丢掉（沉默那条路用：它写完整条就结束，不会再有后续轮）。
     fn take_pending(&self, event_id: EventId) -> Option<PendingTurn> {
         let Ok(mut pending) = self.pending.lock() else {
             kovi::log::warn!("Yunxi memory writeback stash is poisoned; skipping turn");
@@ -826,10 +895,54 @@ mod tests {
         );
     }
 
+    /// **同一回合的后续轮也要拿得到自己的那一条。**
+    ///
+    /// 一个回合会跑多轮（工具轮 + 跟进轮，共用 `event_id`）：第一轮认领入站行，
+    /// 跟进轮真正发出可见回复时必须还能认领到——否则那句回复**整条丢掉**。
+    /// 2026-09-18 线上：她 15:39:43 发的照片（工具轮的跟进轮）没进历史，下一轮
+    /// 她便把自己发的照片说成"你发的"。
+    #[test]
+    fn a_follow_up_round_still_claims_its_own_reply() {
+        let writeback = MemoryWriteback::new();
+        let event_id = EventId::new();
+        writeback.stash_inbound(
+            event_id,
+            MemoryScope::Global,
+            "对方说的话".to_string(),
+            Utc::now(),
+            true,
+        );
+
+        match writeback.claim_pending(event_id) {
+            PendingClaim::Fresh { line, .. } => assert_eq!(line, "对方说的话"),
+            _ => panic!("第一轮应该认领到入站行"),
+        }
+        // 跟进轮：入站行不再重复给，但**必须不是 Missing**——不然那句回复写不出去。
+        assert!(
+            matches!(
+                writeback.claim_pending(event_id),
+                PendingClaim::FollowUp { .. }
+            ),
+            "同一 event 的后续轮要能继续认领"
+        );
+        assert!(
+            matches!(
+                writeback.claim_pending(event_id),
+                PendingClaim::FollowUp { .. }
+            ),
+            "多轮之后仍然有效（一个回合可以有三轮以上）"
+        );
+        // 没暂存过的 event 才是 Missing。
+        assert!(matches!(
+            writeback.claim_pending(EventId::new()),
+            PendingClaim::Missing
+        ));
+    }
+
+    /// 沉默那条路仍然"取走即销毁"：投递与沉默是两条互斥的收尾路径，
+    /// 谁先取到谁写，取过之后不能再被另一条路径取一次，否则同一轮会被写两遍。
     #[test]
     fn taking_a_pending_turn_consumes_it_exactly_once() {
-        // 投递与沉默是两条互斥的收尾路径，谁先取到谁写；取过之后不能再被另一条
-        // 路径取一次，否则同一轮会被写两遍。
         let writeback = MemoryWriteback::new();
         let event_id = EventId::new();
         writeback.stash_inbound(

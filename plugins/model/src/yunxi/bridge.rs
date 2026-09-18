@@ -4461,6 +4461,21 @@ async fn resolve_and_submit_inner(
         // 都没说时不能写——那条消息的记忆归 Host 的观察流，所以所有权标记随暂存
         // 一起带上，由 `record_silent_turn` 自己跳过。
         stash_pending_memory_line(message, person_id, conversation_id, event_id);
+        // **入站诊断**：这条事件是谁发的、平台消息号是多少、说了什么。
+        //
+        // 为什么值得一行 info：日志里以前只有内部 UUID（event_id / message_id），
+        // 与平台对不上——2026-09-18 排查"她把自己发的照片说成主人发的"时，只能靠
+        // `yunxi_message_mappings` 反查才能把两边对上，而"这一轮到底是哪条消息触发的"
+        // 在日志里根本没有答案。外部号 + 发送者 QQ + 正文前 40 字是回答这个问题的最小集。
+        kovi::log::info!(
+            "Yunxi inbound: event_id={} platform_msg_id={:?} conversation_id={} sender_qq={} chars={} text={}",
+            event_id,
+            message.external_message_id,
+            conversation_id,
+            message.sender_user_id,
+            message.text.chars().count(),
+            message.text.chars().take(40).collect::<String>(),
+        );
     }
     if registered_incoming
         && !matches!(admission, Admission::Accepted)

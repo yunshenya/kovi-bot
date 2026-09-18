@@ -120,6 +120,18 @@ impl PostgresWorldModelStore {
         )
         .execute(&mut *transaction)
         .await?;
+        // **配套的增列**：`CREATE TABLE IF NOT EXISTS` 对已存在的表什么都不做，所以新增
+        // 列必须在这里显式补一条，否则老库上的 INSERT 会因为缺列整批失败。2026-09-18
+        // 线上就是这么炸的：`column "reaffirmation_count" of relation
+        // "yunxi_world_observations" does not exist`，世界模型从部署那刻起一直写不进去
+        // （保留脏标记重试，但一直失败）。`memory_store` / `executive_store` 早就是这个
+        // 写法，这里补齐。
+        query(
+            "ALTER TABLE yunxi_world_observations
+             ADD COLUMN IF NOT EXISTS reaffirmation_count INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *transaction)
+        .await?;
         query(
             "CREATE INDEX IF NOT EXISTS yunxi_world_observations_scope_idx
              ON yunxi_world_observations (scope_kind, scope_id, observed_at DESC)",
