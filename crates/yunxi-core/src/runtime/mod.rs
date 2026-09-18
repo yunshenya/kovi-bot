@@ -1621,11 +1621,12 @@ impl CognitiveRuntime {
         self.tick_log.iter()
     }
 
-    /// 她离线时想出来的念头（全部归属的合计，诊断面用）。
+    /// 她离线时想出来的念头（全部归属的合计）。
     ///
-    /// 装配走 [`Self::hydrate_planner_context`] 里那条按归属过滤的路，不是这一条：
-    /// 这里返回的是"她脑子里所有的事"，不是"这一轮看得见的那些"。
-    pub fn offline_thoughts(&self) -> impl Iterator<Item = &crate::Thought> {
+    /// **私有**：唯一的读者是同文件的测试与诊断面，宿主没有任何一处读它——装配
+    /// 走的是 [`Self::hydrate_planner_context`] 里那条**按归属过滤**的路，不是这一条。
+    /// 一条没有生产读者的公开项只会被 `ci-check-wired.sh` 记成新债，所以不上公开面。
+    fn offline_thoughts(&self) -> impl Iterator<Item = &crate::Thought> {
         self.offline_thoughts.iter()
     }
 
