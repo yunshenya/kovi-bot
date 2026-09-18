@@ -86,6 +86,7 @@
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
 pub mod action;
+pub mod adapter;
 pub mod arbiter;
 pub mod attention;
 pub mod calibration;
