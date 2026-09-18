@@ -189,7 +189,34 @@ yunxi-core（认知核心）
 `note_state_transition`，让"由提案触发的迁移"也出现在诊断面。用户 2026-09-18 决定：
 跟 P6 的"预测误差 → 状态转换"一起做（那条通道本来就要改，一次对拍完）。
 ### P2 —— 表达轴拆三层（C1 + C2）
-- 拆出 `expression_drive`（表达驱动力）与 `impulse`（冲动）两个模块，判定结果（speak / wait / silence）归 executive。
+
+**已落地（第一步，commit `015a7db`）：驱动层独立成模块。**
+- 新模块 `crates/yunxi-core/src/expression_drive.rs`（`wc -l` = **1261**，提交信息里写的 1262 是
+  fmt 前的数）：26 个条目、1123 行整段搬出，含六项来源与折表（ExpressionDrive / ExpressionWeights /
+  ExpressionRiskWeights / RelevanceTable / CognitiveParameters / PersonalityFactors /
+  ExpressionConfigError）、驱动层的输入与词汇（ExpressionInput / ExpressionSource /
+  InitiativeSignals / ExpressionMotive / ExpressionReasonTag / SelfAssurance）、
+  以及计算函数（drive_of / social_risk_of / repetition_pressure / urgency_of / relevance_of /
+  attention_escalation_of / max_activation / blend_with_personality / personality_value /
+  source_is_for_her）。
+- `expression.rs` **3219 → 1995 行**（提交信息里写的 2028 是 fmt 前的数），只留判定与转口：
+  `pub use crate::expression_drive::{...}` + 私有 import，全仓调用点与 lib.rs 导出一个都不用改。
+- 搬完方向是单向的：`expression → expression_drive`（motive 等词汇跟着走，驱动层不反向依赖判定层）。
+- **保真对拍 26/26 一致**（空白归一化后与搬迁前备份逐条比对；唯一一处"不一致"是提取脚本的
+  启发式问题，逐行 diff 证明无差异）。
+- **顺手修**：测试模块自己用到的 `OpenLoopActivation`/`OpenLoopTuning`/`AffectState`/`RelationState`
+  改到 `mod tests` 内引入——`clippy --fix` 会把 lib 构建里未使用的模块级 import 删掉，而它们确实是测试专用。
+- 全套 CI 通过；workspace **1957 passed / 0 failed / 86 ignored**；结构库新建容器
+  `deliberation.expression-drive`（10 子模块）+ 迁移 5 个既有叶子 + 4 个叶子重锚 source 行号，
+  validate **0 error / 29 warning**。
+
+**待做（第二步）：`impulse` 独立成层。** `ExpressionImpulse` / `ImpulseDisposition` 与
+"drive 按权重折成强度、再由风险压住"那一步；判定侧仍留在 expression.rs。
+
+**待做（第三步，C1）：判定搬进 executive。** speak / wait / silence 的产物与
+`ExpressionSystem::assess` 的判定段迁到 `deliberation.executive.decision`（P0 已建壳）。
+硬约束：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 名字与语义不变；
+主动开口频率要对拍（这是 C1+C2 的直接代价）。
 - **词表不分裂**：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 保持原名与语义。
 - **验收**：这轮新增的 5 组用例（含 `event::tests::autonomous_conversation_ticks_allow_only_the_two_shapes_they_come_in`）全绿或按新分层等价迁移；沉默词表条目数不增。
 - **行为变化**：判定分三段后，若任一中间段的阈值语义变化，主动开口频率会变——必须用同一批读数对拍（改动前后各跑一次真库用例，记录差异）。
@@ -277,3 +304,4 @@ yunxi-core（认知核心）
 | 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
 | P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
+| P2 表达轴拆三层 | **第一步已落地**（驱动层独立） | `015a7db`；expression.rs 3219 → 1995 行；0 error / 29 warning |
