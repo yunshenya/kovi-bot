@@ -118,10 +118,31 @@ yunxi-core（认知核心）
 > 每个阶段都是**可独立回滚**的若干 commit；每个 commit 前跑 `AGENTS.md` §1 全套 CI，
 > 每个阶段收尾时跑本机真库逐条 `--exact --ignored`，并更新结构库（refresh → validate 0 error）。
 
-### P0 —— 把图变成会红的判据（0 代码，1 commit）✅ 先做
-- 把 v2 右栏 12 条单向依赖写成 `normify-yunxi-core/policy.yml` 规则；图上盒子建成 `state=planned` 空壳模块。
-- 本文即台账正本；结构库 `change_open` 记录本次变更。
-- **验收**：`normify_validate` 0 error；规则能对一条**故意写反的边**报错（变异验证：把 `expression → planner` 改成 `planner → expression` 必须红）。
+### P0 —— 把图变成会红的判据（0 代码）✅ 已落地
+- **已做**：`normify-yunxi-core/policy.yml` 从 2 条规则扩到 7 条，新增
+  `v2-single-direction`（`dependency-direction`，十层：adapter → perception → state → world →
+  memory → mind → motivation → expression → executive → act）、`v2-adapter-ports-first`、
+  `v2-adapter-channel-last`、`v2-executive-does-not-call-expression`、`v2-memory-stays-out-of-mind`。
+  **runtime 与 model 故意不入层**——它们是底座与能力，既调用又被调用，塞进任何一层都会误报
+  （这也是 v2 那张「单向依赖」列表里没有它们的原因）。
+- **迁移期全部 `severity: warning`**：现在就设成 error 会一路红到 P9，规则反而失去分辨力。
+  每个阶段的判据是"违规数只许变少"，P9 归零后翻成 error。
+- **基线**：迁移期**唯一**违规 = `mind.promotion → memory.long-term`（mind → memory 反向）——
+  正是 C5 要修的那条，P5 后应降为 0。warning 总数 30（其中 12 条来自 14 个 planned 空壳的
+  `api/leaf-empty`，随激活消失；15 条 `leaf-too-coarse` + 1 条 `dep/unanchored` 是既有基线）。
+- **14 个计划态空壳**：`adapter{ports,driver,channel}`、`motivation{goal,open-loop}`、
+  `state.transition`、`deliberation.executive.{plan,arbiter,decision}`、`memory.{encoding,decay}`、
+  `world.expectation`；补齐 5 层渲染数据。`expression_drive` / `impulse` 不建壳——库里已有
+  `deliberation.expression.drive` 与 `expression.weights`，P2 用 promote/move 处理，避免重复概念；
+  `mind.promotion` / `mind.consolidation` 同理，P5 用 move 迁往 memory。
+- **变异验证（已做）**：把真实边 `attention → expression` 反向写成
+  `expression → perception.attention`，`normify_validate` 报出
+  `policy/v2-single-direction：yunxi-core.deliberation.expression（expression）→
+  yunxi-core.perception.attention（perception）`（方向、层名、两端 id 全对）；验后还原，
+  warning 数回到 30。
+- **验收**：`normify_validate` **0 error / 30 warning**；`normify_build` 通过
+  （203 模块 / 163 叶子 / 47 依赖 / 40 布局 / 14 planned）；变更记录
+  `2026-09-18-v2-strict-conformance`（in_progress）。
 
 ### P1 —— `state_transition` 独立 + 词表合一（首个代码阶段）
 - **动谁**：`runtime/mod.rs:4254 apply_state_updates`（至 `:4609`，约 355 行，含逐变体越界校验）→ 新模块 `state/transition.rs`；`planner` 输出的 `StateUpdateProposal` 与 `cognitive_state.rs:306 StateChange` 合并成一个词表；新增 `StateReducer`（`reduce(state, change, scope) -> Result<_, _>`）；runtime 只留"拿提案 → 交给 reducer → 落库（端口）→ `note_state_transition`"。
@@ -208,7 +229,9 @@ yunxi-core（认知核心）
 
 ## 8. 落地记录
 
-| 阶段 | 状态 | commit |
+| 阶段 | 状态 | commit / 变更 |
 |---|---|---|
-| 方案正本 | 已写 | 见本文件 |
-| P0 结构与判据 | 待做 | |
+| 方案正本 | 已写 | `091ebae`（四条拍板 + A/B/C/D 台账） |
+| 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
+| P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
+| P1 state_transition | 进行中 | |
