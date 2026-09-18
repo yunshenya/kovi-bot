@@ -589,8 +589,24 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 - 结构图：`~/normify-yunxi-core/normify.html`（交互下钻）+ `docs/yunxi-core-architecture-by-code.{html,png}`（第三版海报）。
 - 代码：`crates/yunxi-core/src/{adapter,perception,state,memory,mind,motivation,act,world_model,executive,deliberation…}`。
 
-### 9.5 三条仍然诚实挂着的账
+### 9.5 观测面（2026-09-18 追加，commit `514cec2`）
 
-1. **主动开口频率**只有等价性论证，没有流量观测（仓库没有频率类自动化用例）。
+**改之前**：Core 早就给了 `CognitiveRuntime::recent_transitions()`（注释写着"这是'一次 state
+transition 可以被观察'的对外接口"），但**全仓零调用**；驱动循环又由 `yunxi_core::run` 持有，
+宿主拿不到运行时引用 ⇒ 状态迁移实际上无处可见（AGENTS.md §1.2 那类"机制在、没有读者"）。
+
+**改之后**，一轮里改了什么可以在这三个地方看到：
+1. **回合报告**：`TurnReport::state_transitions`（本轮产出，正常与取消两条路径都带）；
+2. **日志**：宿主观察者非空时打一行 info `Yunxi state transitions: event_id=… count=… [...]`；
+3. **后台面板**：`GET /api/status` 的 `cognitive.recent_state_transitions`（由新到旧，容量 200）。
+
+顺带：这条通道**同时让 P9 追加的压力规则可见**——积压越门槛改情绪时会以
+`StateCause::Prediction` 的差分出现在上面三处。测试 3 条 + 变异验证 2 次（其中"报告不再带迁移"
+这一变异**杀不掉 runtime 那条用例**，因此补了驱动级用例，否则这段接线没有网）。
+
+### 9.6 三条仍然诚实挂着的账
+
+1. **主动开口频率**只有等价性论证，没有流量观测（仓库没有频率类自动化用例）——
+   不过 §9.5 之后，**状态迁移本身**已经看得见了，频率的观测只差一个计数器。
 2. **"站不住的看法会被了结"**只有单元级证据（真库场景需要真实对话里反复出现方向一致的强证据）。
 3. **18 个旧路径转口**仍在（`pub use`，不是副本）；删它们要改 200+ 处调用点，属于可选收尾。
