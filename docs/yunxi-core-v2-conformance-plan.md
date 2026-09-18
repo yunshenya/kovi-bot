@@ -298,12 +298,25 @@ yunxi-core（认知核心）
   "顶层编排 / 门面"），巩固写回五本账正是它的职责，而方向规则已保证反向违规。留着它只会
   逼人去做没有收益的端口反转。
 
-**待做（第二步）：encoding / decay 提成模块 + 动机与目标层。**
-- `encoding`：把 `runtime.kernel.encoding` 与 `EncodingStrength`/`EncodingEvidence` 归入记忆层；
-  `decay`：把强度时钟（`reinforcement_decays_by_the_strength_clock_before_raising` 覆盖的那套逻辑）
-  从 memory 提成独立模块。
-- 动机与目标层：`goal → open_loop`，新增"由目标生成未结之事"这条**逻辑**（今天两者是彼此无关的
-  独立输入）——P5 里第一次新增语义而不是纯搬家，会单独一个 commit 并做变异验证。
+**已落地（第二步 A，commit `87f1e0a`）：编码判定与衰减强化归位。**
+- `memory/encoding.rs`（88 行）从 runtime 搬来：`encoding_evidence`（去掉 `&self`/`now`，改收
+  `prediction_error: f32`，压力由 runtime 算好递进来）+ `repeated_in_conversation` +
+  `MAX_REPEATS_FOR_ENCODING`；runtime/mod.rs 少 118 行。
+- `memory/decay.rs`（67 行）从 `memory_trace.rs` 搬来三个函数（`decayed_strength` /
+  `reinforced_strength` / `reinforcement_gain`），`memory_trace` 留转口，宿主 `memory_store.rs` 零改动。
+- 保真对拍：decay 三函数**逐字一致**（311/1133/170 字符）；`repeated_in_conversation` 逐行一致；
+  `encoding_evidence` 只差设计内的签名与两处路径简化。
+- 结构库：`memory.encoding` 由 `memory.long-term.encoding` 上提（v2 的链上它在 long-term 之前）并
+  挂上判定源码；`memory.decay` 由计划态激活；记忆层按 v2 的链重排。
+
+**已落地（第二步 B，commit `023dcd7`）：动机与目标层成形。**
+- `git mv goal.rs motivation/goal.rs`、`git mv open_loop.rs motivation/open_loop.rs`（两个文件
+  **0 行内容变更**），新 `motivation/mod.rs` 写清目标与未结之事为什么要分开；旧路径留转口，
+  仓内 20 处引用零改动。结构库：`cognition.{goal,open-loop}` 整棵迁入 `motivation.*`。
+
+**待做（第二步 C）：`goal → open_loop` 那条产生关系本身。**
+- 今天两者是彼此无关的独立输入；v2 要求"目标产生未结之事"。这是 P5 里第一次**新增语义**而不是
+  纯搬家，会改行为（目标何时变成未结之事），单独一个 commit + 变异验证 + 行为变化记录。
 
 ### P6 —— 世界模型与预测链（C6）
 - expectation 从 executive 迁到 world；`prediction_error` 成为 `state_transition`（P1 的模块）的输入之一；
@@ -376,4 +389,4 @@ yunxi-core（认知核心）
 | P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
 | P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
 | P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
-| P5 记忆层与动机目标 | **第一步已落地**（巩固/晋级进记忆层） | `361b272`；**方向违规 1 → 0**；policy 7 → 6 条（删掉一条我自己写错的规则）；0 error / 25 warning |
+| P5 记忆层与动机目标 | **一、二步已落地**（记忆链齐 + 动机层成形） | `361b272`、`87f1e0a`、`023dcd7`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning；剩 `goal → open_loop` 产生关系 |
