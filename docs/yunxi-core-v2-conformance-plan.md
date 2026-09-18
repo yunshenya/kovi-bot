@@ -314,9 +314,18 @@ yunxi-core（认知核心）
   **0 行内容变更**），新 `motivation/mod.rs` 写清目标与未结之事为什么要分开；旧路径留转口，
   仓内 20 处引用零改动。结构库：`cognition.{goal,open-loop}` 整棵迁入 `motivation.*`。
 
-**待做（第二步 C）：`goal → open_loop` 那条产生关系本身。**
-- 今天两者是彼此无关的独立输入；v2 要求"目标产生未结之事"。这是 P5 里第一次**新增语义**而不是
-  纯搬家，会改行为（目标何时变成未结之事），单独一个 commit + 变异验证 + 行为变化记录。
+**已落地（第二步 C，commit `61ab433` + `75e309a`）：`goal → open_loop` 接上了。**
+- 机制（`61ab433`）：`open_loop_draft_for_goal(goal)` 纯函数——终态目标返回 `Ok(None)`；
+  活跃目标按种类映射（`FollowUp` 对 `FollowUp`，其余落 `AwaitingOutcome`），主人与截止时间带过去，
+  **去重键 `goal:<id>`**（未结之事那侧没有 goal 字段，加字段是持久化契约变更，这是"反复派生只得
+  一条"且认得回目标的办法）。3 条测试 + 变异验证（终态判据取反 ⇒ 只有终态那条红）。
+- 接线（`75e309a`，用户拍板 **1:1 强绑定**）：`StartGoal` 落库成功后派生并落库；
+  `CancelGoal` 之后按去重键找回并 `cancel`——**这是接线自带的必要收尾**，不加就会留下一条永远
+  活着的交代。端口没有"按去重键查"的方法，所以是 `list(owner, 64)` 线性扫。2 条新用例
+  （自带内存账本）+ 两次变异验证（去掉派生 ⇒ 两条红；去掉取消 ⇒ 取消那条红）。
+- **行为变化（如实记录）**：从此每个新建目标多一条未结之事；可见影响是"主动开口的素材变多"
+  与"规划上下文里的未结之事变多"。本机跑不了真实流量，**只有单元级证据**（1962 passed，含 5 条
+  新用例），没有真库/真流量的频率观测——P9 的对齐度表会照此标注。
 
 ### P6 —— 世界模型与预测链（C6）
 - expectation 从 executive 迁到 world；`prediction_error` 成为 `state_transition`（P1 的模块）的输入之一；
@@ -389,4 +398,4 @@ yunxi-core（认知核心）
 | P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
 | P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
 | P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
-| P5 记忆层与动机目标 | **一、二步已落地**（记忆链齐 + 动机层成形） | `361b272`、`87f1e0a`、`023dcd7`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning；剩 `goal → open_loop` 产生关系 |
+| P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
