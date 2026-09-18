@@ -346,16 +346,25 @@ yunxi-core（认知核心）
   其余九层照旧受管（含"执行层不得回头调用表达判定"）。
 - 行为变化：无。validate 方向违规 0 条、0 error / 20 warning。
 
-**待做（之三，用户已拍板"真接"）：预测误差真的进 state_transition。**
-- 现状：`runtime::flush_prediction_affect`（runtime/mod.rs 约 1822 行）已经在做"误差 → 状态变化"
-  ——hydrate 情绪与关系 → 逐条 `cognitive.apply(StateInput::PredictionMiss{..})` →
-  `note_state_transition` → 写回端口。也就是说这一跳今天**存在**，只是不在 v2 指名的那个模块里。
-- 计划：把其中"折成状态变化"的那一段搬进 `state_transition`（`StateReducer::apply_prediction_misses`），
-  runtime 只留端口读写与排队；这样 v2 那句"state_transition 把预测误差转化为各模块的状态变化"
-  在代码里成立，且**行为不变**（同一个计算、同一个结果、可对拍）。
-- **仍需你拍板的一点**：那条"新增行为"的读法——即 reducer 额外读一份预测误差**压力**、按阈值
-  自己产出状态差分（例如情绪压上一档）。那是新规则、会改行为；搬运那一步不含它。
-- **验收**：预期到期（`expire_expectations`）用例；搬运用例 + 变异验证；若加阈值规则则真库对拍。
+**已落地（之三，commit `c489101`）：预测误差折成状态变化这一步归 state_transition。**
+- 这一跳今天**已经存在**，只是住在 runtime 的 `flush_prediction_affect` 里；这一步把它搬到 v2
+  指名的模块，**算法与逐条顺序一字未改**：`StateReducer::apply_prediction_misses(person_id, errors,
+  transition, current, relationship)` 负责注水 + 逐条 `StateInput::PredictionMiss` + 收差分，
+  runtime 只留排队、端口读写与写回（原有的 `.expect("a prediction miss has no fallible step")`
+  原样保留——那是"有人把这支改成可失败却没更新调用方"的当场炸点，不能降级成静默）。
+- 新增 1 条 reducer 级用例（社交域的一记落空要产出 `StateCause::Prediction` 的差分）+ 变异验证
+  （把差分换成"丢掉" ⇒ 只有它红）。**行为变化：无**——既有那批预测误差/情绪用例（含真库的
+  ignored 用例）全绿就是对照证据。
+
+**已拍板不做（2026-09-18）：不加"预测误差压力按阈值自己产出状态差分"那条新规则。**
+- 理由：**具体误差已经会改状态**（域内解释 `PredictionMiss` → `moves_affect`/`moves_relation` 闸门
+  → 情绪/关系差分），再加一条读**压力**的阈值规则会把同一批落空算两次：情绪强度与衰减速度都会变，
+  而收益不明。压力继续只做读数（进编码判定与规划器上下文）。
+- 因此 v2 的 `prediction_error → state_transition` 由**域内解释那条路**满足，不新增压力规则；
+  P9 的对齐度表按此登记。
+
+**验收**：预期到期（`expire_expectations`）用例在全套里照旧绿；搬运用例 + 变异验证如上；
+workspace **1964 passed · 0 failed · 86 ignored**。
 - **同时收掉 P1 留下的诊断缺口**（用户 2026-09-18 拍板并到这里）：`SetTopic` /
   `ResolveOpenLoop` 经 `CognitiveState::apply` 返回的 `Vec<StateChange>` 现在在提案这条路径上被丢掉，
   要把它们接进 `note_state_transition`。这是**诊断面的行为变化**（transition_log 会多出条目），
@@ -425,4 +434,4 @@ yunxi-core（认知核心）
 | P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
 | P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
 | P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
-| P6 世界模型与预测链 | **一、二步已落地**（诊断缺口 + expectation 进世界层） | `2f76981`、`c69f0d7`；world 层从单向层序移出（用户批准）；0 error / 20 warning；剩“预测误差进 reducer” |
+| P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
