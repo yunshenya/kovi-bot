@@ -102,6 +102,7 @@ pub mod expression;
 pub mod expression_drive;
 pub mod goal;
 pub mod identity;
+pub mod impulse;
 pub mod intent;
 pub mod memory;
 pub mod memory_trace;

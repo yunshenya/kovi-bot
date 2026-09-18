@@ -52,6 +52,10 @@ use crate::expression_drive::{
     urgency_of,
 };
 
+// 冲动层同样已独立（v2：驱动层的第二格 `impulse`）。
+use crate::impulse::impulse_of;
+pub use crate::impulse::{ExpressionImpulse, ImpulseDisposition};
+
 /// 一次判定里最多带几条"她本来就想提的事"。
 pub const MAX_BRIEF_MUST_ADDRESS: usize = 3;
 /// 每条最多这么多个字符。
@@ -312,156 +316,6 @@ impl ExpressionAssessment {
     #[must_use]
     pub const fn is_speak(&self) -> bool {
         matches!(self.decision, ExpressionDecision::Speak)
-    }
-}
-
-/// **四段链的第二段：她有多想说，以及这个"想说"是从哪来的。**
-///
-/// ```text
-/// ExpressionDrive（六个理由，各自 0..=1）
-///        ↓  按 ExpressionWeights 折
-/// ExpressionImpulse（一个强度 + 压住它的风险 + 紧急度 + 被未结之事抬高多少）
-///        ↓  Executive 评估
-/// ExpressionDecision（Speak / Wait / Silence）
-/// ```
-///
-/// 这一层只回答"她想不想说"，**不回答"该不该说"**——后者是 executive 与 decision
-/// 的事。分成两层是因为它们会给出相反答案：一个社交电量满格、情绪高涨，但她根本
-/// 没被搭理的场合，冲动可以很高而结论仍然是沉默。
-///
-/// 权重随冲动一起带着（[`Self::weights`]），所以"为什么是 0.42"永远能当场算出来：
-/// 六个理由与那张折表都在手上，不必去别处找一句话解释。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ExpressionImpulse {
-    drive: ExpressionDrive,
-    weights: ExpressionWeights,
-    /// 六项按 [`Self::weights`] 折出来的强度，`0..=1`。
-    strength: f32,
-    social_risk: f32,
-    urgency: f32,
-    /// 未结之事把这一条观察抬到多扎眼（0 = 没有抬高）。
-    attention_escalation: f32,
-    /// 这一次判定里人格倾向实际起了多大作用（没有自模型时为 0）。
-    personality_influence: f32,
-}
-
-impl ExpressionImpulse {
-    #[must_use]
-    const fn new(
-        drive: ExpressionDrive,
-        weights: ExpressionWeights,
-        strength: f32,
-        social_risk: f32,
-        urgency: f32,
-        attention_escalation: f32,
-        personality_influence: f32,
-    ) -> Self {
-        Self {
-            drive,
-            weights,
-            strength,
-            social_risk,
-            urgency,
-            attention_escalation,
-            personality_influence,
-        }
-    }
-
-    #[must_use]
-    pub const fn drive(&self) -> ExpressionDrive {
-        self.drive
-    }
-
-    /// 折出这个强度用的那张权重表。
-    #[must_use]
-    pub const fn weights(&self) -> ExpressionWeights {
-        self.weights
-    }
-
-    /// 冲动的强度（六个理由按 [`Self::weights`] 折出来的结果）。
-    #[must_use]
-    pub const fn strength(&self) -> f32 {
-        self.strength
-    }
-
-    /// 压住她的那份风险。
-    ///
-    /// 它**不是**冲动的第七个理由：风险高不构成"想说"，只构成"不该说"。
-    /// 把它并进 Drive 会让"她为什么想说"与"她为什么没说"混成一个数。
-    #[must_use]
-    pub const fn social_risk(&self) -> f32 {
-        self.social_risk
-    }
-
-    #[must_use]
-    pub const fn urgency(&self) -> f32 {
-        self.urgency
-    }
-
-    #[must_use]
-    pub const fn attention_escalation(&self) -> f32 {
-        self.attention_escalation
-    }
-
-    /// 人格倾向对这次判定的影响（`0` = 她这次只是按当下状态反应）。
-    #[must_use]
-    pub const fn personality_influence(&self) -> f32 {
-        self.personality_influence
-    }
-
-    /// 她到底有没有产生表达冲动。这是"想说"与"压根没想接"的分界。
-    #[must_use]
-    pub fn had_impulse(&self, params: CognitiveParameters) -> bool {
-        self.strength >= params.expression_threshold
-    }
-
-    /// 想说是真的，但风险压过了它。这是"想说"与"应该说"的分界。
-    #[must_use]
-    pub fn is_suppressed(&self, params: CognitiveParameters) -> bool {
-        self.social_risk >= self.strength + params.silence_risk_margin
-    }
-}
-
-/// 冲动与决定合起来落在**四种组合**里的哪一种。
-///
-/// 前三种在外人看来都是"她没说话"，成因却完全不同：
-///
-/// - [`Self::NoImpulse`]：她压根没想接——省下的模型调用就是这一类的；
-/// - [`Self::Silenced`]：她想说，但判断这一轮不该说；
-/// - [`Self::Waited`]：她想说、也该说，但不是现在（会落成一件未结之事）；
-/// - [`Self::Spoken`]：她想说，而且说了。
-///
-/// 压成一个布尔值，运维侧就再也答不出"她今天为什么这么安静"——而那正是这条链
-/// 最常被问的问题。
-///
-/// 它是一份**投影**（由 [`ExpressionAssessment::disposition`] 当场从冲动与决定
-/// 算出来），不是第二套决策：这里没有独立状态，也就没有第二个真相。名字不叫
-/// `ExpressionOutcome` 是因为那个名字已经归 [`crate::arbiter::ExpressionOutcome`]
-/// ——"这条表达最后投出去了没有"，是下游的另一个问题。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImpulseDisposition {
-    NoImpulse,
-    Silenced,
-    Waited,
-    Spoken,
-}
-
-impl ImpulseDisposition {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NoImpulse => "no_impulse",
-            Self::Silenced => "impulse_silenced",
-            Self::Waited => "impulse_waited",
-            Self::Spoken => "impulse_spoken",
-        }
-    }
-
-    /// 有没有产生过表达冲动。
-    #[must_use]
-    pub const fn has_impulse(self) -> bool {
-        !matches!(self, Self::NoImpulse)
     }
 }
 
@@ -800,22 +654,7 @@ impl ExpressionSystem {
         let social_risk = social_risk_of(input, params, &mut reasons);
         let escalation = attention_escalation_of(input);
         let drive = drive_of(input, params, relevance, social_risk, &mut reasons);
-        let impulse = drive.impulse(params.drive_weights);
-        let urgency = urgency_of(input, params);
-
-        let impulse = ExpressionImpulse::new(
-            drive,
-            params.drive_weights,
-            impulse,
-            social_risk,
-            urgency,
-            escalation,
-            if input.personality.is_some() {
-                params.trait_influence
-            } else {
-                0.0
-            },
-        );
+        let impulse = impulse_of(input, params, drive, social_risk, escalation);
         let decision = self.decide(input, &impulse, verdict, &mut reasons);
         // 发言单**无条件**算出来：硬约束层需要它在判定不是 `Speak` 时也作数。
         // 没有可投递落点时退回"对当前会话"，那和判定给出的
@@ -853,8 +692,8 @@ impl ExpressionSystem {
         if let Some(reason) = hard_silence_of(input) {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
 
@@ -865,13 +704,13 @@ impl ExpressionSystem {
 
         // 1. 旁听，而且没有与她有关的未结之事：这条不是在跟她说话。
         if !addressed
-            && impulse.drive.unresolved < params.expectation_pressure_gain
-            && impulse.strength < params.ambient_impulse_ceiling
+            && impulse.drive().unresolved < params.expectation_pressure_gain
+            && impulse.strength() < params.ambient_impulse_ceiling
         {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NotForHer,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
 
@@ -882,27 +721,27 @@ impl ExpressionSystem {
         if let Some(reason) = verdict.veto_reason() {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: silence_reason_for(reason),
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
 
         // 2. 没有产生表达冲动。
-        if impulse.strength < params.expression_threshold {
+        if impulse.strength() < params.expression_threshold {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoImpulse,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
 
         // 3. 有冲动，但社交风险压过了它——"想说"与"应该说"的分界。
-        if impulse.social_risk >= impulse.strength + params.silence_risk_margin {
+        if impulse.social_risk() >= impulse.strength() + params.silence_risk_margin {
             push_reason(reasons, ExpressionReasonTag::HighTension);
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::Suppressed,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
 
@@ -914,20 +753,20 @@ impl ExpressionSystem {
         if target_of(&input.source).is_none() {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoDeliverableTarget,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
         // 6. **宿主那把尺子。** 主动开口那一轮多一道宿主自己配的门槛（它比表达阈值
         //    高一点点，是"她主动找人"与"她回话"分开调的那一处）。它量的是同一个冲动，
         //    所以理由与表达阈值共用 `NoImpulse`——两把尺子不构成两种答案。
         if let Some(signals) = input.source.initiative()
-            && (impulse.strength * 100.0).round() < f32::from(signals.minimum_salience)
+            && (impulse.strength() * 100.0).round() < f32::from(signals.minimum_salience)
         {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoImpulse,
-                impulse: impulse.strength,
-                social_risk: impulse.social_risk,
+                impulse: impulse.strength(),
+                social_risk: impulse.social_risk(),
             });
         }
         ExpressionDecision::Speak
@@ -988,14 +827,16 @@ fn wait_of(
     //
     //     那个"而且"是关键：等到那件事真的到点了，等待就该结束——否则一条
     //     未结算的预期会把她永久地钉在"再等等"上，那比不开口更糟。
-    if !source_is_for_her(&input.source) && input.pending_expectations > 0 && impulse.urgency <= 0.0
+    if !source_is_for_her(&input.source)
+        && input.pending_expectations > 0
+        && impulse.urgency() <= 0.0
     {
         push_reason(reasons, ExpressionReasonTag::ExpectationPending);
         return Some(ExpressionWait {
             reason: ExpressionWaitReason::AwaitingOtherPerson,
             until: None,
             summary,
-            urgency: impulse.urgency,
+            urgency: impulse.urgency(),
             created_at: input.now,
             source_event_id: input.source.event().map(WorldEvent::id),
             open_loop_id: None,
@@ -1014,7 +855,7 @@ fn wait_of(
             reason: ExpressionWaitReason::DeferredToDeadline,
             until: activation.until(),
             summary: activation.summary().to_owned(),
-            urgency: impulse.urgency,
+            urgency: impulse.urgency(),
             created_at: input.now,
             source_event_id: input.source.event().map(WorldEvent::id),
             open_loop_id: Some(activation.open_loop_id()),
@@ -1024,14 +865,14 @@ fn wait_of(
 
     // (c) 社交电量低，这件事又不紧急：缓一缓，而不是彻底放弃。
     if input.affect.social_energy < params.low_energy_floor
-        && impulse.urgency < params.low_energy_override_urgency
+        && impulse.urgency() < params.low_energy_override_urgency
     {
         push_reason(reasons, ExpressionReasonTag::LowSocialEnergy);
         return Some(ExpressionWait {
             reason: ExpressionWaitReason::LowEnergyMoment,
             until: Some(input.now + chrono::Duration::from_std(params.energy_recovery_delay).ok()?),
             summary,
-            urgency: impulse.urgency,
+            urgency: impulse.urgency(),
             created_at: input.now,
             source_event_id: input.source.event().map(WorldEvent::id),
             open_loop_id: None,
@@ -1077,7 +918,7 @@ fn brief_of(
         .clamp(0.0, 1.0);
     let tone = ExpressionTone {
         warmth,
-        restraint: impulse.social_risk.clamp(0.0, 1.0),
+        restraint: impulse.social_risk().clamp(0.0, 1.0),
         energy: ((input.affect.arousal.max(0.0) + input.affect.social_energy) / 2.0)
             .clamp(0.0, 1.0),
     };
@@ -1101,8 +942,8 @@ fn brief_of(
     ExpressionBrief {
         motive,
         target,
-        urgency: impulse.urgency,
-        impulse: impulse.strength,
+        urgency: impulse.urgency(),
+        impulse: impulse.strength(),
         tone: if tone.validate() {
             tone
         } else {
@@ -1121,7 +962,7 @@ fn motive_of(input: &ExpressionInput<'_>, impulse: &ExpressionImpulse) -> Expres
     if let Some(signals) = input.source.initiative() {
         return signals.motive;
     }
-    if impulse.drive.unresolved > 0.0
+    if impulse.drive().unresolved > 0.0
         && input
             .activations
             .iter()
