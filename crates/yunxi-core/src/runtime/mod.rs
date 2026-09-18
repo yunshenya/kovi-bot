@@ -876,12 +876,17 @@ impl OfflineThoughts {
             .flat_map(|set| set.iter())
     }
 
-    /// 全部归属合计几条（诊断面用；装配用 [`Self::visible`]）。
+    /// 全部归属合计几条。维护那一拍读它打日志（"这一拍过期了几条"）。
     fn len(&self) -> usize {
         self.by_owner.values().map(crate::ThoughtSet::len).sum()
     }
 
-    /// 全部归属的所有念头（诊断面用；装配用 [`Self::visible`]）。
+    /// 全部归属的所有念头。
+    ///
+    /// **只有测试读它**（装配走 [`Self::visible`]，维护走 [`Self::len`]），所以它
+    /// 跟着测试一起编译——留在生产构建里就是一段死代码，而 `dead_code` 只在
+    /// release 那种不带 `cfg(test)` 的构建里才看得见。
+    #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &crate::Thought> {
         self.by_owner.values().flat_map(|set| set.iter())
     }
@@ -1623,9 +1628,10 @@ impl CognitiveRuntime {
 
     /// 她离线时想出来的念头（全部归属的合计）。
     ///
-    /// **私有**：唯一的读者是同文件的测试与诊断面，宿主没有任何一处读它——装配
-    /// 走的是 [`Self::hydrate_planner_context`] 里那条**按归属过滤**的路，不是这一条。
-    /// 一条没有生产读者的公开项只会被 `ci-check-wired.sh` 记成新债，所以不上公开面。
+    /// **只有测试读它**，所以它跟着测试一起编译（见 [`OfflineThoughts::iter`]）；
+    /// 生产侧的装配走 [`Self::hydrate_planner_context`] 里那条**按归属过滤**的路，
+    /// 不是这一条，宿主也没有任何一处读它。
+    #[cfg(test)]
     fn offline_thoughts(&self) -> impl Iterator<Item = &crate::Thought> {
         self.offline_thoughts.iter()
     }
