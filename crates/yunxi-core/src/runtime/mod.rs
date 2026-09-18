@@ -17552,6 +17552,76 @@ mod tests {
         let _ = spent_thoughts;
     }
 
+    /// **高压力的离线念头要进入宿主可轮询的唤醒通道。**
+    ///
+    /// 这里走真实的 reflection → `think_offline` 路径，不直接构造
+    /// `WakeRequest` 或调用队列。宿主拿到请求后确认一次即可；确认之前同一去重键
+    /// 不能重复消费，确认之后下一次新的 reflection 才能再次唤醒。
+    #[tokio::test]
+    async fn offline_thinking_emits_a_host_wake_request_once_per_claim() {
+        let conversation_id = ConversationId::new();
+        let base = Utc::now();
+        let draft = OpenLoopDraft::new(
+            Owner::Conversation(conversation_id),
+            OpenLoopKind::FollowUp,
+            "等待面试结果",
+        )
+        .expect("valid open-loop draft")
+        .with_salience(100)
+        .expect("valid salience")
+        .with_due_at(Some(base - chrono::Duration::hours(1)));
+        let open_loop =
+            OpenLoop::from_draft(OpenLoopId::new(), &draft, base - chrono::Duration::hours(2))
+                .expect("valid open loop");
+        let (handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel))
+                .with_memory(Arc::new(TestMemoryStore::default()))
+                .with_open_loops(Arc::new(TestOpenLoopStore::with_loops(vec![open_loop]))),
+        )
+        .expect("runtime builds");
+
+        let _ = runtime.process_event(ambient_group_message(
+            conversation_id,
+            PersonId::new(),
+            "在吗",
+        ));
+
+        let first_reports = runtime
+            .run_due_ticks(base + chrono::Duration::hours(7))
+            .await;
+        let first_reflection = first_reports
+            .iter()
+            .find(|report| report.kind() == crate::TickKind::Reflection)
+            .expect("reflection tick");
+        assert_eq!(first_reflection.wake_requests().len(), 1);
+
+        let first = handle.drain_wake_requests();
+        assert_eq!(first.len(), 1);
+        let request = &first[0];
+        assert_eq!(request.owner, Owner::Conversation(conversation_id));
+        assert!(matches!(
+            request.reason,
+            super::WakeReason::ThoughtPressure {
+                source: crate::ThoughtSource::OpenLoop
+            }
+        ));
+        assert!(request.salience >= super::WAKE_PRESSURE_THRESHOLD);
+        assert!(request.expires_at > request.created_at);
+        assert!(handle.drain_wake_requests().is_empty());
+
+        handle.acknowledge_wake_request(&request.dedupe_key);
+        let second_reports = runtime
+            .run_due_ticks(base + chrono::Duration::hours(13))
+            .await;
+        assert!(
+            second_reports
+                .iter()
+                .any(|report| !report.wake_requests().is_empty())
+        );
+        assert_eq!(handle.drain_wake_requests().len(), 1);
+    }
+
     /// **任务静默结束时，那批预期必须走完整的结算链。**
     ///
     /// 这里曾经写着"结果反正没人读"就丢掉——代价是 `Violated`（`Contradicted`：
