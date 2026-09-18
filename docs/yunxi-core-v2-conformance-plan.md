@@ -371,8 +371,29 @@ workspace **1964 passed · 0 failed · 86 ignored**。
   按 `AGENTS.md` §5 记在案；影响面先跑一遍快照类用例确认。
 
 ### P7 —— 认知状态层（C7）
-- working_state 并入 cognitive_state，键设计成 **(person, conversation)**；affect / relation 从 planner 迁入。
-- **验收**：作用域相关用例（`ScopeMismatch` 一族）全绿；专门补一条"跨会话不串状态"的回归测试并变异验证。
+
+**已落地（第一步，commit `b237d97`）：状态层收成一个模块（纯 rename）。**
+- `cognitive_state.rs → state/cognitive.rs`、`working_state.rs → state/working.rs`、
+  `working_memory.rs → state/working_memory.rs`、`cognitive_tick.rs → state/tick.rs`、
+  `state_transition.rs → state/transition.rs`——`git diff` 五条全是 `{ => state/} | 0`。
+- 新 `state/mod.rs` 写明这一层的两条边界，也正是 P0 那条冲突的答案：
+  ① **聚合是这一轮的工作副本，端口才是持久化的 owner**（每轮注水、整份写回）——所以"状态属于谁"
+  不是靠一个复合键表达的，而是靠**注水的那一份是谁的**；
+  ② **按会话与按人是两件事**——工作状态内部按 `ConversationId` 分桶（群聊与私聊互不串味），
+  关系是按人的 `Option`（群聊里常常没有"当前对话对象"）。把两者压成一个键会同时丢掉这两句里的信息。
+- 五个旧路径留转口，仓内 31 处引用与 lib.rs 导出的零改动；结构库按 v2 的聚合形状把
+  `working` / `working-memory` 收进 `state.cognitive` 之下。
+
+**待做（第二步）：affect / relation 从 planner 迁进状态层。**
+- `AffectState` / `AffectTuning` / `AffectInfluence` / `AffectTransition` 与 `drift_affect_state*`、
+  `RelationState` / `RelationPull` / `RelationConfidence` / `RelationNudge` 与 `relation_*` /
+  `apply_relation_*` / `adjust_relation_tension`、以及交互信号那两个函数，现在都在
+  `executive/plan.rs`（约 44–1115 行区间），要搬到 `state/affect.rs` / `state/relation.rs`。
+- 这是本次重构里第三次**从大文件里切片**（前两次：expression.rs、runtime/mod.rs），
+  按 §8 的做法：花括号配对定界、先断言首尾内容、一次一个语义单元、搬完立刻编译，
+  并对每个条目做保真对拍。
+- **验收**（连同第二步一起）：作用域用例（`ScopeMismatch` 一族）全绿 + 新补一条"跨会话不串状态"
+  的回归测试并变异验证。
 
 ### P8 —— 适配器层与感知链（B + D）
 - ports / driver / channel 并成适配器层（文件位置与依赖方向按图：`ports → driver → channel`）；
@@ -435,3 +456,4 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
 | P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
+| P7 认知状态层 | **第一步已落地**（状态层成模块） | `b237d97`；五个文件纯 rename；结构库按 v2 聚合形状归位；剩 affect/relation 搬迁 + 跨会话隔离用例 |
