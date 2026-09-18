@@ -333,6 +333,29 @@ impl ConversationLifecycle {
         Ok(due)
     }
 
+    /// Claim a host-mediated wake without requiring the ordinary idle or
+    /// continuation deadline. A wake is still bounded by the same lifecycle
+    /// invariants as a normal autonomous turn: the conversation must have a
+    /// real inbound context, must not be a System conversation, and must not
+    /// have exhausted its autonomous-turn cap.
+    pub fn claim_autonomous_for_wake(
+        &mut self,
+        _now: DateTime<Utc>,
+        policy: AutonomyPolicy,
+    ) -> Result<bool, ConversationLifecycleError> {
+        policy.validate()?;
+        if self.in_flight
+            || self.kind == ConversationKind::System
+            || self.last_inbound_at.is_none()
+            || self.autonomous_turns >= policy.max_autonomous_turns
+        {
+            return Ok(false);
+        }
+        self.in_flight = true;
+        self.bump_version()?;
+        Ok(true)
+    }
+
     /// Check whether an autonomous turn is eligible without mutating state.
     /// Hosts use this to choose a candidate; `claim_autonomous` performs the
     /// atomic state transition after the candidate has been selected.
@@ -626,5 +649,21 @@ mod tests {
                 .autonomous_due(start + Duration::days(7), policy)
                 .expect("System 不应报错")
         );
+    }
+
+    #[test]
+    fn wake_claim_can_bypass_idle_deadline_but_needs_inbound_context() {
+        let start = Utc::now();
+        let policy = AutonomyPolicy::default();
+        let person = PersonId::new();
+        let mut lifecycle =
+            ConversationLifecycle::new(ConversationId::new(), ConversationKind::Direct).unwrap();
+
+        assert!(!lifecycle.claim_autonomous_for_wake(start, policy).unwrap());
+        lifecycle
+            .observe_inbound(ConversationKind::Direct, person, start)
+            .unwrap();
+        assert!(lifecycle.claim_autonomous_for_wake(start, policy).unwrap());
+        assert!(lifecycle.is_in_flight());
     }
 }
