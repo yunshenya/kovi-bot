@@ -13,7 +13,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use yunxi_core::{
     AutonomyPolicy, ConversationId, ConversationKind, ConversationLifecycle,
-    ConversationTurnDirective, PersonId,
+    ConversationTurnDirective, Owner, PersonId, WakeRequest,
 };
 
 const MAX_TRACKED_CONVERSATIONS: usize = 512;
@@ -28,6 +28,7 @@ const AUTONOMOUS_MODEL_PHASES: u32 = 2;
 const IN_FLIGHT_LEASE_MARGIN: Duration = Duration::from_secs(30);
 const TRANSIENT_FAILURE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_TRANSIENT_FAILURE_RETRIES: u8 = 6;
+const MAX_PENDING_WAKE_REQUESTS: usize = 256;
 
 /// Return the sum of the retry sleeps used by `model/utils.rs` for a single
 /// gateway call. The gateway uses 350ms * 2^min(attempt, 4) after every
@@ -123,6 +124,12 @@ struct ConversationActivity {
     suspended: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingWake {
+    request: WakeRequest,
+    retry_after: Instant,
+}
+
 /// Immutable routing context captured at the same time as an autonomous
 /// lifecycle claim. The context travels with the tick so Core can still
 /// resolve a direct recipient after its bounded working-state snapshot has
@@ -139,6 +146,8 @@ pub(crate) struct AutonomousConversationClaim {
 struct Registry {
     entries: HashMap<ConversationId, ConversationActivity>,
     order: VecDeque<ConversationId>,
+    pending_wakes: HashMap<String, PendingWake>,
+    wake_order: VecDeque<String>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -154,6 +163,132 @@ fn next_claim_token() -> u64 {
         {
             return current.max(1);
         }
+    }
+}
+
+fn cancel_pending_wakes(registry: &mut Registry, owners: &[Owner]) {
+    registry
+        .pending_wakes
+        .retain(|_, pending| !owners.contains(&pending.request.owner));
+    registry
+        .wake_order
+        .retain(|dedupe_key| registry.pending_wakes.contains_key(dedupe_key));
+}
+
+/// Accept a Core wake signal into the host scheduler. The Core request stays
+/// claimed until the scheduler admits a tick, so this queue is the host-owned
+/// retry boundary for routing, budget, and transport failures.
+pub(crate) fn enqueue_wake_request(request: WakeRequest) -> bool {
+    let now = Utc::now();
+    if request.owner.is_global() || request.is_expired_at(now) {
+        return false;
+    }
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return false;
+    };
+    if registry.pending_wakes.contains_key(&request.dedupe_key) {
+        return false;
+    }
+    if registry.pending_wakes.len() >= MAX_PENDING_WAKE_REQUESTS {
+        return false;
+    }
+    let dedupe_key = request.dedupe_key.clone();
+    registry.pending_wakes.insert(
+        dedupe_key.clone(),
+        PendingWake {
+            request,
+            retry_after: Instant::now(),
+        },
+    );
+    registry.wake_order.push_back(dedupe_key);
+    true
+}
+
+pub(crate) fn take_due_wake_requests(now: DateTime<Utc>, limit: usize) -> Vec<WakeRequest> {
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return Vec::new();
+    };
+    let mut due = Vec::new();
+    let rounds = registry.wake_order.len();
+    for _ in 0..rounds {
+        let Some(dedupe_key) = registry.wake_order.pop_front() else {
+            break;
+        };
+        let Some(pending) = registry.pending_wakes.get(&dedupe_key) else {
+            continue;
+        };
+        if pending.request.is_expired_at(now) {
+            registry.pending_wakes.remove(&dedupe_key);
+            continue;
+        }
+        if pending.retry_after > Instant::now() || due.len() >= limit {
+            registry.wake_order.push_back(dedupe_key);
+            continue;
+        }
+        let Some(pending) = registry.pending_wakes.remove(&dedupe_key) else {
+            continue;
+        };
+        due.push(pending.request);
+    }
+    due
+}
+
+/// Reinsert a failed wake with the same bounded retry schedule used by normal
+/// autonomous claims. Returning false means the request has exhausted its
+/// retry budget or expired and must not be retried again.
+pub(crate) fn retry_wake_request(mut request: WakeRequest) -> bool {
+    let now = Utc::now();
+    request.attempts = request.attempts.saturating_add(1);
+    if request.attempts >= MAX_TRANSIENT_FAILURE_RETRIES || request.is_expired_at(now) {
+        return false;
+    }
+    let exponent = u32::from(request.attempts.saturating_sub(1)).min(6);
+    let multiplier = 1_u64 << exponent;
+    let seconds = TRANSIENT_FAILURE_RETRY_BACKOFF
+        .as_secs()
+        .saturating_mul(multiplier)
+        .min(300);
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return false;
+    };
+    if registry.pending_wakes.contains_key(&request.dedupe_key)
+        || registry.pending_wakes.len() >= MAX_PENDING_WAKE_REQUESTS
+    {
+        return false;
+    }
+    let dedupe_key = request.dedupe_key.clone();
+    registry.pending_wakes.insert(
+        dedupe_key.clone(),
+        PendingWake {
+            request,
+            retry_after: Instant::now() + Duration::from_secs(seconds),
+        },
+    );
+    registry.wake_order.push_back(dedupe_key);
+    true
+}
+
+fn recover_stale_claims(registry: &mut Registry, in_flight_timeout: Duration) {
+    let stale = registry
+        .order
+        .iter()
+        .copied()
+        .filter(|conversation_id| {
+            registry
+                .entries
+                .get(conversation_id)
+                .and_then(|entry| entry.in_flight_since)
+                .is_some_and(|started| started.elapsed() >= in_flight_timeout)
+        })
+        .collect::<Vec<_>>();
+    for conversation_id in stale {
+        let Some(entry) = registry.entries.get_mut(&conversation_id) else {
+            continue;
+        };
+        entry.in_flight_since = None;
+        entry.in_flight_token = None;
+        let _ = entry.lifecycle.release_autonomous_claim();
+        schedule_retry(entry);
     }
 }
 
@@ -196,12 +331,17 @@ fn observe_inbound_with_person(
     eligible: bool,
     person_id: Option<PersonId>,
 ) {
-    if !eligible {
-        return;
-    }
     let Ok(mut registry) = REGISTRY.lock() else {
         return;
     };
+    let mut owners = vec![Owner::Conversation(conversation_id)];
+    if let Some(person_id) = person_id {
+        owners.push(Owner::Person(person_id));
+    }
+    cancel_pending_wakes(&mut registry, &owners);
+    if !eligible {
+        return;
+    }
     touch(&mut registry.order, conversation_id);
     if !registry.entries.contains_key(&conversation_id)
         && registry.entries.len() >= MAX_TRACKED_CONVERSATIONS
@@ -246,6 +386,7 @@ pub(crate) fn observe_group_activity(conversation_id: ConversationId, occurred_a
     let Ok(mut registry) = REGISTRY.lock() else {
         return;
     };
+    cancel_pending_wakes(&mut registry, &[Owner::Conversation(conversation_id)]);
     let Some(entry) = registry.entries.get_mut(&conversation_id) else {
         return;
     };
@@ -311,30 +452,7 @@ pub(crate) fn claim_due_with_context(
         return None;
     };
     let policy = autonomy_policy(config);
-    let stale = registry
-        .order
-        .iter()
-        .copied()
-        .filter(|conversation_id| {
-            registry
-                .entries
-                .get(conversation_id)
-                .and_then(|entry| entry.in_flight_since)
-                .is_some_and(|started| started.elapsed() >= in_flight_timeout)
-        })
-        .collect::<Vec<_>>();
-    for conversation_id in stale {
-        let Some(entry) = registry.entries.get_mut(&conversation_id) else {
-            continue;
-        };
-        // A stale lease represents a failed host/model attempt just like an
-        // explicit retry result. Invalidate its token and consume the same
-        // bounded retry budget before another scheduler pass may reclaim it.
-        entry.in_flight_since = None;
-        entry.in_flight_token = None;
-        let _ = entry.lifecycle.release_autonomous_claim();
-        schedule_retry(entry);
-    }
+    recover_stale_claims(&mut registry, in_flight_timeout);
     let candidate = registry.order.iter().copied().find(|conversation_id| {
         let Some(entry) = registry.entries.get(conversation_id) else {
             return false;
@@ -390,6 +508,77 @@ pub(crate) fn claim_due_with_context(
 #[allow(dead_code)]
 pub(crate) fn claim_due(config: &ProactiveConfig, now: DateTime<Utc>) -> Option<ConversationId> {
     claim_due_with_context(config, now).map(|claim| claim.conversation_id)
+}
+
+/// Claim one Core-originated wake. Unlike an ordinary continuation this does
+/// not require a prior outbound `Continue` directive or an idle deadline, but
+/// it still claims a real host conversation and preserves the lifecycle cap.
+pub(crate) fn claim_wake_with_context(
+    owner: Owner,
+    config: &ProactiveConfig,
+    now: DateTime<Utc>,
+) -> Option<AutonomousConversationClaim> {
+    if !config.autonomous_conversation_enabled() || owner.is_global() {
+        return None;
+    }
+    let in_flight_timeout = autonomous_in_flight_timeout();
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return None;
+    };
+    recover_stale_claims(&mut registry, in_flight_timeout);
+    let candidate = match owner {
+        Owner::Conversation(conversation_id) => Some(conversation_id),
+        Owner::Person(person_id) => registry
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .find(|conversation_id| {
+                registry.entries.get(conversation_id).is_some_and(|entry| {
+                    entry.lifecycle.kind() == ConversationKind::Direct
+                        && entry
+                            .lifecycle
+                            .active_people()
+                            .any(|person| person == person_id)
+                })
+            }),
+        Owner::Global => None,
+    }?;
+    let entry = registry.entries.get_mut(&candidate)?;
+    if entry
+        .in_flight_since
+        .is_some_and(|started| started.elapsed() < in_flight_timeout)
+        || entry
+            .retry_after
+            .is_some_and(|retry_after| Instant::now() < retry_after)
+        || entry.suspended
+    {
+        return None;
+    }
+    let policy = autonomy_policy(config);
+    if entry.lifecycle.claim_autonomous_for_wake(now, policy).ok() != Some(true) {
+        return None;
+    }
+    entry.in_flight_since = Some(Instant::now());
+    let token = next_claim_token();
+    entry.in_flight_token = Some(token);
+    entry.retry_after = None;
+    let conversation_kind = entry.lifecycle.kind();
+    let person_id = match owner {
+        Owner::Person(person_id) => Some(person_id),
+        Owner::Conversation(_) => (conversation_kind == ConversationKind::Direct)
+            .then(|| entry.lifecycle.active_people().last())
+            .flatten(),
+        Owner::Global => None,
+    };
+    let claim = AutonomousConversationClaim {
+        conversation_id: candidate,
+        conversation_kind,
+        person_id,
+        token,
+    };
+    touch(&mut registry.order, candidate);
+    Some(claim)
 }
 
 /// Release a claim when Core could not admit the event. A short retry is safe
@@ -568,6 +757,18 @@ pub(crate) fn forget(conversation_ids: &[ConversationId]) {
         registry
             .order
             .retain(|conversation_id| !conversation_ids.contains(conversation_id));
+        let owners = conversation_ids
+            .iter()
+            .copied()
+            .map(Owner::Conversation)
+            .collect::<Vec<_>>();
+        cancel_pending_wakes(&mut registry, &owners);
+    }
+}
+
+pub(crate) fn forget_person(person_id: PersonId) {
+    if let Ok(mut registry) = REGISTRY.lock() {
+        cancel_pending_wakes(&mut registry, &[Owner::Person(person_id)]);
     }
 }
 
@@ -582,18 +783,19 @@ mod tests {
         AutonomousTickReadings, MAX_TRANSIENT_FAILURE_RETRIES, REGISTRY,
         autonomous_in_flight_timeout, autonomous_in_flight_timeout_for,
         autonomous_model_phase_budget, autonomy_policy, claim_due, claim_due_with_context,
-        claim_is_current, finish_claim, finish_claim_token, model_retry_backoff,
-        observe_group_activity, observe_inbound, observe_inbound_from_person,
-        record_outbound_with_directive, release_claim, release_claim_token, retry_claim,
-        retry_claim_token,
+        claim_is_current, claim_wake_with_context, enqueue_wake_request, finish_claim,
+        finish_claim_token, model_retry_backoff, observe_group_activity, observe_inbound,
+        observe_inbound_from_person, record_outbound_with_directive, release_claim,
+        release_claim_token, retry_claim, retry_claim_token, retry_wake_request,
+        take_due_wake_requests,
     };
     use crate::config::ProactiveConfig;
     use chrono::{Duration, Utc};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration as StdDuration, Instant};
     use yunxi_core::{
-        ConversationId, ConversationKind, ConversationTurnDirective, PersonId, ProactiveCandidate,
-        ProactiveContext, ProactiveTuning,
+        ConversationId, ConversationKind, ConversationTurnDirective, Owner, PersonId,
+        ProactiveCandidate, ProactiveContext, ProactiveTuning, WakeReason, WakeRequest,
     };
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -681,6 +883,22 @@ mod tests {
         let mut registry = REGISTRY.lock().expect("registry lock");
         registry.entries.clear();
         registry.order.clear();
+        registry.pending_wakes.clear();
+        registry.wake_order.clear();
+    }
+
+    fn wake_request(owner: Owner, key: &str, now: chrono::DateTime<Utc>) -> WakeRequest {
+        WakeRequest {
+            owner,
+            reason: WakeReason::ThoughtPressure {
+                source: yunxi_core::ThoughtSource::Prediction,
+            },
+            salience: 0.9,
+            dedupe_key: key.to_owned(),
+            created_at: now,
+            expires_at: now + Duration::hours(1),
+            attempts: 0,
+        }
     }
 
     #[test]
@@ -1095,6 +1313,115 @@ mod tests {
         assert_eq!(claim.conversation_kind, ConversationKind::Direct);
         assert_eq!(claim.person_id, Some(person));
         release_claim(id);
+        clear();
+    }
+
+    #[test]
+    fn thought_wake_routes_to_person_direct_conversation_once() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let now = Utc::now();
+        let config = ProactiveConfig::default();
+        observe_inbound_from_person(
+            conversation_id,
+            ConversationKind::Direct,
+            now,
+            true,
+            person_id,
+        );
+        assert!(enqueue_wake_request(wake_request(
+            Owner::Person(person_id),
+            "wake-person",
+            now,
+        )));
+        let requests = take_due_wake_requests(now, 4);
+        assert_eq!(requests.len(), 1);
+        let claim = claim_wake_with_context(requests[0].owner, &config, now)
+            .expect("registered person should route to direct conversation");
+        assert_eq!(claim.conversation_id, conversation_id);
+        assert_eq!(claim.person_id, Some(person_id));
+        assert!(claim_wake_with_context(requests[0].owner, &config, now).is_none());
+        release_claim_token(claim.conversation_id, claim.token);
+        clear();
+    }
+
+    #[test]
+    fn unrouteable_wake_retries_only_within_the_bounded_budget() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let now = Utc::now();
+        let mut request = wake_request(Owner::Person(PersonId::new()), "wake-retry", now);
+        assert!(enqueue_wake_request(request.clone()));
+        request = take_due_wake_requests(now, 1)
+            .pop()
+            .expect("wake should leave the host queue");
+
+        for attempt in 1..=MAX_TRANSIENT_FAILURE_RETRIES {
+            let retried = retry_wake_request(request.clone());
+            if attempt == MAX_TRANSIENT_FAILURE_RETRIES {
+                assert!(!retried);
+                break;
+            }
+            assert!(retried);
+            {
+                let mut registry = REGISTRY.lock().expect("registry lock");
+                let pending = registry
+                    .pending_wakes
+                    .get_mut(&request.dedupe_key)
+                    .expect("retry should be queued");
+                pending.retry_after = Instant::now()
+                    .checked_sub(StdDuration::from_secs(1))
+                    .expect("one second should fit in Instant");
+            }
+            request = take_due_wake_requests(now, 1)
+                .pop()
+                .expect("backoff should be consumable after the test clock advances");
+            assert_eq!(request.attempts, attempt);
+        }
+        assert!(
+            REGISTRY
+                .lock()
+                .expect("registry lock")
+                .pending_wakes
+                .is_empty()
+        );
+        clear();
+    }
+
+    #[test]
+    fn inbound_turn_cancels_host_pending_wake_for_conversation_and_person() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let now = Utc::now();
+        observe_inbound_from_person(
+            conversation_id,
+            ConversationKind::Direct,
+            now,
+            true,
+            person_id,
+        );
+        assert!(enqueue_wake_request(wake_request(
+            Owner::Conversation(conversation_id),
+            "wake-conversation",
+            now,
+        )));
+        assert!(enqueue_wake_request(wake_request(
+            Owner::Person(person_id),
+            "wake-person-cancel",
+            now,
+        )));
+        observe_inbound_from_person(
+            conversation_id,
+            ConversationKind::Direct,
+            now + Duration::seconds(1),
+            false,
+            person_id,
+        );
+        assert!(take_due_wake_requests(now + Duration::seconds(1), 4).is_empty());
         clear();
     }
 

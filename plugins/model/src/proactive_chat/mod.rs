@@ -38,6 +38,8 @@ use yunxi_core::{
     ConversationId, ConversationKind, ConversationTurnDirective, EventId, MemoryStore, PersonId,
 };
 
+const MAX_WAKE_REQUESTS_PER_TICK: usize = 4;
+
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
 /// 必须按"未知"处理，而不是当作未禁言）。
 async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
@@ -445,6 +447,7 @@ impl ProactiveChatManager {
         let Some(bridge) = &self.yunxi_bridge else {
             return;
         };
+        self.run_wake_requests(bridge, proactive_config).await;
         let Some(claim) =
             yunxi::autonomous::claim_due_with_context(proactive_config, chrono::Utc::now())
         else {
@@ -531,6 +534,120 @@ impl ProactiveChatManager {
                     "Yunxi autonomous conversation tick submission failed; scheduled for retry: conversation_id={} error={error}",
                     claim.conversation_id,
                 );
+            }
+        }
+    }
+
+    async fn run_wake_requests(
+        &self,
+        bridge: &CoreBridge,
+        proactive_config: &crate::config::ProactiveConfig,
+    ) {
+        for request in bridge.drain_wake_requests() {
+            if !yunxi::autonomous::enqueue_wake_request(request.clone())
+                && !yunxi::autonomous::retry_wake_request(request.clone())
+            {
+                bridge.acknowledge_wake_request(&request.dedupe_key);
+            }
+        }
+
+        let requests = yunxi::autonomous::take_due_wake_requests(
+            chrono::Utc::now(),
+            MAX_WAKE_REQUESTS_PER_TICK,
+        );
+        for request in requests {
+            if !self.can_send_within_budget().await.is_allowed() {
+                if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                    bridge.acknowledge_wake_request(&request.dedupe_key);
+                }
+                continue;
+            }
+            let Some(claim) = yunxi::autonomous::claim_wake_with_context(
+                request.owner,
+                proactive_config,
+                chrono::Utc::now(),
+            ) else {
+                if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                    bridge.acknowledge_wake_request(&request.dedupe_key);
+                }
+                continue;
+            };
+            if claim.conversation_kind == ConversationKind::Group
+                && let Some(group_id) = proactive_group_id(claim.conversation_id).await
+            {
+                let paused = crate::model::utils::is_group_paused(group_id).await;
+                let live_conversation = if paused {
+                    false
+                } else {
+                    group_has_live_conversation(&self.context, group_id).await
+                };
+                if !live_conversation {
+                    yunxi::autonomous::release_claim_token(claim.conversation_id, claim.token);
+                    if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                        bridge.acknowledge_wake_request(&request.dedupe_key);
+                    }
+                    continue;
+                }
+            }
+            let readings = match claim.conversation_kind {
+                ConversationKind::Group => {
+                    let group_id = proactive_group_id(claim.conversation_id).await;
+                    match group_id {
+                        Some(group_id) => self
+                            .group_readings_for(group_id)
+                            .await
+                            .map_or_else(AutonomousTickReadings::default, |(_, readings)| readings),
+                        None => AutonomousTickReadings::default(),
+                    }
+                }
+                ConversationKind::Direct | ConversationKind::System => {
+                    self.tick_readings(claim.person_id).await
+                }
+            };
+            if !yunxi::autonomous::claim_is_current(claim.conversation_id, claim.token) {
+                bridge.acknowledge_wake_request(&request.dedupe_key);
+                continue;
+            }
+            match bridge
+                .submit_autonomous_conversation_tick(
+                    claim.conversation_id,
+                    claim.conversation_kind,
+                    claim.person_id,
+                    claim.token,
+                    readings,
+                )
+                .await
+                .map(|(_event_id, admission)| admission)
+            {
+                Ok(yunxi_core::Admission::Accepted) => {
+                    bridge.acknowledge_wake_request(&request.dedupe_key);
+                    kovi::log::info!(
+                        "Yunxi thought wake admitted: conversation_id={} kind={:?} owner={:?}",
+                        claim.conversation_id,
+                        claim.conversation_kind,
+                        request.owner,
+                    );
+                }
+                Ok(admission) => {
+                    yunxi::autonomous::retry_claim_token(claim.conversation_id, claim.token);
+                    if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                        bridge.acknowledge_wake_request(&request.dedupe_key);
+                    }
+                    kovi::log::debug!(
+                        "Yunxi thought wake scheduled for retry: conversation_id={} admission={admission:?}",
+                        claim.conversation_id,
+                    );
+                }
+                Err(error) => {
+                    yunxi::autonomous::retry_claim_token(claim.conversation_id, claim.token);
+                    if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                        bridge.acknowledge_wake_request(&request.dedupe_key);
+                    }
+                    kovi::log::warn!(
+                        "Yunxi thought wake submission failed; scheduled for retry: conversation_id={} error={error}",
+                        claim.conversation_id,
+                    );
+                }
             }
         }
     }

@@ -1301,6 +1301,14 @@ impl CoreBridge {
         self.runtime.submit(event).await
     }
 
+    pub(crate) fn drain_wake_requests(&self) -> Vec<yunxi_core::WakeRequest> {
+        self.runtime.drain_wake_requests()
+    }
+
+    pub(crate) fn acknowledge_wake_request(&self, dedupe_key: &str) {
+        self.runtime.acknowledge_wake_request(dedupe_key);
+    }
+
     /// Submit one autonomous conversation turn. The caller has already
     /// claimed the conversation in the host-side autonomous registry; Core
     /// still applies its normal event queue, attention, planner, arbiter, and
@@ -3105,6 +3113,9 @@ async fn begin_data_erasure_at_ingress_barrier(
         }
     };
     super::autonomous::forget(&targets.direct_conversation_ids);
+    if let Some(person_id) = targets.canonical_person_id {
+        super::autonomous::forget_person(person_id);
+    }
     // From this point onward Core's FIFO barrier is live. Retain the host
     // permits even if a later purge fails, so ingress cannot reopen around
     // data that has not yet been fully erased.
