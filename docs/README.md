@@ -12,11 +12,11 @@
 
 | 你想知道 | 看这个 |
 |---|---|
-| 现在架构长什么样 | `yunxi-core-architecture-current.svg` / `.png`（**2026-09-18 实测**，88 文件 / 83,668 行） |
-| 能下钻、逐模块看的架构图 | `yunxi-core-architecture.html`（normify 生成，188 模块 / 150 叶 / 436 API） |
+| 现在架构长什么样 | `yunxi-core-architecture-current.svg` / `.png`（**2026-09-18 实测**，105 文件 / 87,070 行 · 11 层） |
+| 能下钻、逐模块看的架构图 | `yunxi-core-architecture.html`（normify 生成，201 模块 / 160 叶 / 462 API / 45 条依赖箭头） |
 | 2025-09 的 v2 设计图 vs 今天的实现 | `yunxi-core-v2-design-vs-current.md`（§8 是箭头级对照） |
 | 严格照 v2 图改造要动多少 | `yunxi-core-v2-conformance-impact.md`（§11 是"删了会断哪根线"） |
-| 最近一次全量代码评审 | `code-review-2026-09-17-yunxi-core-full.md`（126 条：0 严重 / 11 high / 47 中 / 68 低） |
+| 最近一次全量代码评审 | `code-review-2026-09-18-yunxi-core-full.md`（含上一轮 11 条 high 的复核） |
 | SelfBelief 怎么接线 | `yunxi-self-belief-wiring-plan.md` |
 | proactive 怎么并入表达 | `proactive-into-expression-plan.md`（含"重复其实在宿主"的勘察结论） |
 | 设计是怎么一路演进过来的 | `yunxi-core-v1.md` → `yunxi-world-model-v4.md` → … → `yunxi-learning-adaptation-v10.md` |
