@@ -404,10 +404,34 @@ workspace **1964 passed · 0 failed · 86 ignored**。
   钉成只能向下看——代码与 v2 的图都不支持后者。
 
 ### P8 —— 适配器层与感知链（B + D）
-- ports / driver / channel 并成适配器层（文件位置与依赖方向按图：`ports → driver → channel`）；
-- 感知链 `event → intent → attention → channel`、能力层 `model → action`；
-- D 类新增：意图识别、冲突检测/决策（`detect_conflict` / `resolve_conflict`）。
-- **落图前会再确认两处**：`channel` 的"宿主接缝 vs 频道上下文"、`intent` 的"意图识别 vs 认知意图"（见 1.4）。
+
+**三处待定项已拍板（2026-09-18）**：
+1. **适配器层**：建模块——`ports / driver / channel` 三处合成 `adapter/`（照图），三个名字各自保留原义。
+2. **`intent`**：走路 A——**把宿主已有的语义理解收编成感知层的 `intent`**。理由：代码里真正的
+   "自然语言理解"一步已经存在但在宿主侧（`InteractionCues`："宿主那一次语义理解的结果"），
+   由宿主那次模型调用产出。路 B（Core 自己调模型识别）会新增一次模型调用、延迟与成本↑，
+   而且要与"模型只决定如何表达"那条边界重新划界——用户选择先用路 A。
+3. **冲突决策**：做**检测 + 裁决**（会改行为，需真库对拍）。
+
+**已落地（之一，commit `8ad4c92`）：适配器层收成一个模块（纯 rename）。**
+- `ports.rs → adapter/ports.rs`（1122 行，持久化接口）、`driver.rs → adapter/driver.rs`（1757 行，
+  回合驱动）、`channel.rs → adapter/channel.rs`（382 行，宿主接缝）；`git diff` 三条全是
+  `{ => adapter/} | 0`，三个旧路径留转口，仓内引用零改动。
+- **写死一条读法**：图上的 `ports → driver → channel` 是**声明**不是调用链——今天三者都由
+  runtime 装配，谁都不调下一个（见 `adapter/mod.rs` 的模块文档）。
+- 结构库：`runtime.ports` / `deliberation.driver` / `act.channel` 三棵子树迁进 `adapter.*`。
+
+**待做（之二）：intent 收编（路 A）。** 把 `state/interaction.rs` 的 `InteractionCues` 族
+迁到 `perception/intent.rs`（感知链改成 `event → intent(宿主理解) → attention → 上下文`），
+原 `intent.rs`（动作意图词汇表，被 act 消费）迁到 `act/intent.rs`——两个"intent"各归其位，
+不再同名两义。行为不变（理解仍发生在宿主那次调用里）。
+
+**待做（之三）：冲突检测 + 裁决。** `detect_conflict` / `resolve_conflict` 在代码里没有对应物
+（P0 时 grep 0 命中）；要新设计"什么算冲突、谁赢"的判据，会改行为（她的立场可能被新证据推翻），
+必须真库对拍。
+
+**待做（之四）：能力层 `model → action` 并置**（纯布局：结构库里把 model 与 act.action 画在一起，
+并说明代码里模型只服务规划器/内置模型，不直接产动作）。
 
 ### P9 —— 收尾
 - 结构库 refresh → validate → render；按新结构重画 `docs/yunxi-core-architecture-by-code.{html,png}`；
@@ -465,3 +489,4 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
 | P7 认知状态层 | **两步都已落地** | `b237d97`（状态层成模块）、`2246a6a`（affect/relation/交互信号归位 + 跨会话隔离用例）；方向规则改为“决策链单向 + 内容层可读”；0 error |
+| P8 适配器层与感知链 | **之一已落地**（适配器层）+ 三处待定项已拍板 | `8ad4c92`；剩 intent 收编（路 A）、冲突检测+裁决、能力层并置 |
