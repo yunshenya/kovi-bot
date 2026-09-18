@@ -128,18 +128,18 @@ pub use action::{
     MAX_TOOL_INPUT_BYTES, MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS, PortCall,
     ProposedAction, SpeakAction, SpeakMedium, SpeakTarget, event_action_idempotency_key,
 };
-pub use arbiter::{
-    Access, ActOutcome, ActPortFuture, ActionArbiter, ActionArbiterConfig, ActionCapability,
-    ActionDescriptor, ActionOutcome, ActionPort, ActionPortError, ActionReceipt, ActionRejection,
-    ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities, ExecutionTimer,
-    ExpressionOutcome, ExpressionPortFuture, MAX_RATE_LIMIT_WINDOW_ENTRIES,
-    MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, PortAnswer, RateLimit, Reach, StaleReason,
-};
 pub use attention::{AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem};
 pub use calibration::{
     CalibrationError, CalibrationLedger, CalibrationOutcome, CalibrationScope, CalibrationSource,
     CalibrationTuning, ConfidenceRecord, MAX_CALIBRATION_KEY_CHARS, MAX_CALIBRATION_RECORDS,
     SelfAssessment, WorldConfidence,
+};
+pub use executive::arbiter::{
+    Access, ActOutcome, ActPortFuture, ActionArbiter, ActionArbiterConfig, ActionCapability,
+    ActionDescriptor, ActionOutcome, ActionPort, ActionPortError, ActionReceipt, ActionRejection,
+    ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities, ExecutionTimer,
+    ExpressionOutcome, ExpressionPortFuture, MAX_RATE_LIMIT_WINDOW_ENTRIES,
+    MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, PortAnswer, RateLimit, Reach, StaleReason,
 };
 
 pub use channel::{ChannelAdapter, CoreHost, services_with_model};
