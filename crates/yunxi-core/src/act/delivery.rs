@@ -31,7 +31,7 @@ impl DeliveryRoute {
 /// The implementation may consult platform identity mappings, but the trait
 /// itself exposes no QQ/OneBot or other host-specific types.
 pub trait DeliveryResolver: Send + Sync {
-    fn resolve(&self, person_id: PersonId) -> DeliveryResolverFuture;
+    fn resolve(&self, person_id: PersonId) -> DeliveryResolverFuture<'_>;
 }
 
 #[derive(Debug, Error)]
@@ -63,7 +63,7 @@ mod tests {
     }
 
     impl DeliveryResolver for FakeResolver {
-        fn resolve(&self, _person_id: PersonId) -> DeliveryResolverFuture {
+        fn resolve(&self, _person_id: PersonId) -> DeliveryResolverFuture<'_> {
             Box::pin(async move { Ok(self.route) })
         }
     }
