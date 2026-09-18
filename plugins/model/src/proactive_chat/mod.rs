@@ -489,10 +489,19 @@ impl ProactiveChatManager {
         Ok(())
     }
 
-    async fn plan_private_reach_out(
+    /// 把主动开口要用的**宿主侧读数**取齐，打包成 Core 的 `InitiativeRequest`。
+    ///
+    /// 抽出来（2026-09-18）是因为它有**两个**使用方，而此前只有私聊那条路能拿到它：
+    /// - 私聊主动接触：拿到之后调 Core 的专用判定 API；
+    /// - 自主会话回合：读数要**挂在 tick 事件上**送进 Core 的回合（见
+    ///   `AutonomousConversationTickEvent`）。
+    ///
+    /// 返回 `None` 的每一种情况都是"这次不必开口"，理由各不相同，所以各自都打了日志
+    /// ——**不要让"为什么不开口"只活在一个 `None` 里**。
+    async fn proactive_request_for(
         &self,
         user_id: i64,
-    ) -> Result<Option<(ProactiveOpportunity, yunxi::MindProactiveSignals)>> {
+    ) -> Result<Option<(yunxi_core::InitiativeRequest, yunxi::MindProactiveSignals)>> {
         let Some(identity_store) = yunxi::identity_store() else {
             kovi::log::warn!("Yunxi proactive identity store is unavailable");
             return Ok(None);
@@ -545,6 +554,16 @@ impl ProactiveChatManager {
             self.global_proactive_readings().await,
             yunxi::proactive::configured_tuning(),
         )?;
+        Ok(Some((request, mind_signals)))
+    }
+
+    async fn plan_private_reach_out(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<(ProactiveOpportunity, yunxi::MindProactiveSignals)>> {
+        let Some((request, mind_signals)) = self.proactive_request_for(user_id).await? else {
+            return Ok(None);
+        };
         // **判定在 Core 里**：她自己的状态（情绪、人格、关系、未结之事、预期
         // 压力、念头）只有 runtime 有，宿主这边算不出来。宿主只出候选。
         let Some(bridge) = &self.yunxi_bridge else {
