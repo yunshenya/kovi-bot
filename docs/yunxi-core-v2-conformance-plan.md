@@ -449,7 +449,28 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 并说明代码里模型只服务规划器/内置模型，不直接产动作）。
 
 ### P9 —— 收尾
-- 结构库 refresh → validate → render；按新结构重画 `docs/yunxi-core-architecture-by-code.{html,png}`；
+
+**已落地（之一）：对齐度与勘误表。**
+- `docs/yunxi-core-v2-alignment.md`：v2 每一格、每一条建议逐条写明判定（✅ 照图做了 / ➖ 判定不做 /
+  🔀 图未区分）与证据；含**证据等级表**（哪些是真观测、哪些只是论证）。
+- 写文档时当场订正了两处自己顺手写错的数字（结构库起始模块数无出处、kernel 子模块数与队列容量），
+  各以独立 commit 订正——**没有出处的数字不写进交付物**。
+
+**已落地（之二）：结构库解冻到冻结。**
+- `normify_build` **成功**：201 模块 / 160 叶子 / 462 API / 45 依赖 / 41 布局 / **0 planned**，
+  `normify_validate` **0 error / 17 warning**（15 条"叶子过粗" + 1 条未锚定箭头 + 1 条汇总，
+  都是既有基线），receipt.json 带 SHA-256 冻结；`normify_render` 出交互图（640 KB，逐层下钻 / 深链 / 双语）。
+- **两条判据从 warning 提升为 error**（迁移期结束的收尾动作）：`v2-decision-chain` 与
+  `v2-executive-does-not-call-expression`。提升后 validate 仍然 **0 违规**——这是"迁移完成"的机器判据。
+
+**待做（之三）：按新结构重画海报**（`docs/yunxi-core-architecture-by-code.{html,png}`）。
+- 现有海报是 P0 之前的结构（planner / arbiter / proactive 都在原位），箭头取自当时结构库的 47 条边；
+  现在结构与边集都变了（201 模块 / 45 条边 / 三个新层），**必须重画**而不是改字。
+- 做法沿用第一版：源文件即 HTML，改完用 headless Chrome 渲染 PNG（命令写在 HTML 头部注释里），
+  图上每根箭头仍然只画结构库里登记的边，推断不画。
+
+**待做（之四）：关闭这次变更记录**（`normify_change_close`）+ 收尾全量 CI，并逐条跑真库
+`--ignored` 用例（AGENTS.md §1.1：本机整批跑不等于 CI 逐条跑）。- 结构库 refresh → validate → render；按新结构重画 `docs/yunxi-core-architecture-by-code.{html,png}`；
 - 出一份 **v2 对齐度 + 勘误表**（哪些格子真的落地、哪些按 C 组结论改了图）；
 - 全套 CI + 真库逐条；`docs/proactive-into-expression-plan.md` 里被本次推翻的口径要回写标注。
 
@@ -505,3 +526,4 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
 | P7 认知状态层 | **两步都已落地** | `b237d97`（状态层成模块）、`2246a6a`（affect/relation/交互信号归位 + 跨会话隔离用例）；方向规则改为“决策链单向 + 内容层可读”；0 error |
 | P8 适配器层与感知链 | **一、二、三步已落地** | `f99156f`、`7b15d4f`、`2c22940`；剩能力层并置（纯布局） |
+| P9 收尾 | **一、二步已落地**（对齐表 + 结构库冻结与判据提升） | 对齐表 `docs/yunxi-core-v2-alignment.md`；validate 0 error / 方向违规 0；两条判据已提为 error；剩重画海报、关闭变更、收尾 CI |
