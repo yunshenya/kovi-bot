@@ -413,7 +413,7 @@ workspace **1964 passed · 0 failed · 86 ignored**。
    而且要与"模型只决定如何表达"那条边界重新划界——用户选择先用路 A。
 3. **冲突决策**：做**检测 + 裁决**（会改行为，需真库对拍）。
 
-**已落地（之一，commit `8ad4c92`）：适配器层收成一个模块（纯 rename）。**
+**已落地（之一，commit `f99156f`）：适配器层收成一个模块（纯 rename）。**
 - `ports.rs → adapter/ports.rs`（1122 行，持久化接口）、`driver.rs → adapter/driver.rs`（1757 行，
   回合驱动）、`channel.rs → adapter/channel.rs`（382 行，宿主接缝）；`git diff` 三条全是
   `{ => adapter/} | 0`，三个旧路径留转口，仓内引用零改动。
@@ -489,4 +489,4 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
 | P7 认知状态层 | **两步都已落地** | `b237d97`（状态层成模块）、`2246a6a`（affect/relation/交互信号归位 + 跨会话隔离用例）；方向规则改为“决策链单向 + 内容层可读”；0 error |
-| P8 适配器层与感知链 | **之一已落地**（适配器层）+ 三处待定项已拍板 | `8ad4c92`；剩 intent 收编（路 A）、冲突检测+裁决、能力层并置 |
+| P8 适配器层与感知链 | **之一已落地**（适配器层）+ 三处待定项已拍板 | `f99156f`；剩 intent 收编（路 A）、冲突检测+裁决、能力层并置 |
