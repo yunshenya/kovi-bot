@@ -572,12 +572,25 @@ impl Consolidation {
                 // 走 `apply_update` 而不是 `apply_delta` + `retired_at`：存储层的契约
                 // 是"每次 upsert 恰好 expected + 1"，两步会自增两次版本，于是每一次
                 // "改主意"都被 VersionConflict 打回、整批反思一起回滚（2026-09-15）。
+                // P8 的那条裁决规则：被强证据反复挑战、且这次掉完已经站不住的看法，
+                // 由 Core 记上有效期让它退休（模型显式给了有效期的，按模型的来）。
+                let retiring = proposal.operation == BeliefOperation::Contradict
+                    && overturns(
+                        &existing,
+                        evidence_discount(proposal, prior_evidence, now),
+                        directed_delta,
+                    );
+                let valid_until = if retiring {
+                    Some(effective_at)
+                } else {
+                    proposal.valid_until
+                };
                 let value = existing.apply_update(
                     directed_delta,
                     stability_delta,
                     &proposal.evidence_refs,
                     effective_at,
-                    proposal.valid_until,
+                    valid_until,
                 )?;
                 Ok(MindUpsert {
                     value,
@@ -1067,6 +1080,36 @@ fn ensure_scope(expected: MindScope, actual: MindScope) -> Result<(), Consolidat
     }
 }
 
+/// 挑战强到什么程度才算"够格推翻"（`0..=1`，与 `evidence_push_of` 同尺度）。
+const OVERTURN_EVIDENCE_FLOOR: f32 = 0.6;
+
+/// 掉完之后还剩多少置信度才算"已经站不住了"（`0..=1`）。
+const OVERTURN_CONFIDENCE_FLOOR: f32 = 0.2;
+
+/// 至少已经被挑战过一次（这一次算第二次）才允许推翻。
+const OVERTURN_MIN_CONTRADICTIONS: u32 = 1;
+
+/// 这条看法是不是**该退休了**（P8 新增的裁决规则，刻意收得很窄）。
+///
+/// 补的是既有机制的一个缺口：`Contradict` 每次只让置信度掉
+/// [`CHALLENGE_CONFIDENCE_DAMPING`]（25%）并抬高稳定性，于是"被反对到只剩一丝置信度"
+/// 的看法会一直活着——它不再是她的看法，却还占着一条 belief、还在进提示词。这条规则给它
+/// 一个了结：记上有效期（"到这儿为止"），让它退出她的活看法。
+///
+/// 三道闸门缺一不可，理由分别是：
+/// - **证据够强**（`discount ≥ 0.6`）：否则那只是"有人这么说"，不是"她是错的"；
+/// - **已被挑战过**（`contradiction_count ≥ 1`，这一次算第二次）：一次反对只该动摇她；
+/// - **这次掉完只剩 ≤ 0.2**：置信度还高说明她仍然站得住，退休就是替她改主意。
+///
+/// 既有语义一个都没改：`Contradict` 仍然是"轻微动摇但更稳固"，只是当它反复落在同一条
+/// 已经站不住的看法上时，那条看法会被了结——**被挑战 ≠ 被说服**仍然成立，被说服的是
+/// "这条已经不该再算她的看法"。
+pub(crate) fn overturns(existing: &Belief, discount: f32, directed_delta: f32) -> bool {
+    existing.contradiction_count() >= OVERTURN_MIN_CONTRADICTIONS
+        && discount >= OVERTURN_EVIDENCE_FLOOR
+        && (existing.confidence() + directed_delta).max(0.0) <= OVERTURN_CONFIDENCE_FLOOR
+}
+
 /// 被挑战时置信度只掉这么多（相对提案给出的幅度）。
 ///
 /// 立场被反对一次就大幅动摇的话，它会随"最近谁跟她聊得多"漂移——那是迎合，不是立场。
@@ -1096,12 +1139,7 @@ pub(crate) fn stance_deltas(
     //
     // 唯一的例外是 `Retract`：**改主意是她自己的决定，不是关于世界的证据**，
     // 不需要谁批准，所以不打这个折。
-    let discount = match proposal.operation {
-        BeliefOperation::Retract => 1.0,
-        BeliefOperation::Reinforce | BeliefOperation::Contradict | BeliefOperation::Upsert => {
-            evidence_push_of(proposal, prior_evidence, now)
-        }
-    };
+    let discount = evidence_discount(proposal, prior_evidence, now);
     let (confidence, stability) = match proposal.operation {
         BeliefOperation::Reinforce => (proposal.confidence_delta.abs() * discount, stability),
         BeliefOperation::Contradict => (
@@ -1115,6 +1153,22 @@ pub(crate) fn stance_deltas(
         confidence.clamp(-max_delta, max_delta),
         stability.clamp(-max_delta, max_delta),
     )
+}
+
+/// 这次提案里的证据能把这几个数推动多远（`0..=1`）。
+///
+/// 唯一的例外是 `Retract`：**改主意是她自己的决定，不是关于世界的证据**，不需要谁批准。
+fn evidence_discount(
+    proposal: &BeliefUpdateProposal,
+    prior_evidence: usize,
+    now: DateTime<Utc>,
+) -> f32 {
+    match proposal.operation {
+        BeliefOperation::Retract => 1.0,
+        BeliefOperation::Reinforce | BeliefOperation::Contradict | BeliefOperation::Upsert => {
+            evidence_push_of(proposal, prior_evidence, now)
+        }
+    }
 }
 
 /// 这次提案里的证据能推动多远（`0..=1`）。

@@ -2245,3 +2245,41 @@ async fn replaying_an_agenda_resolution_is_skipped_instead_of_failing_the_batch(
     assert_eq!(stored.status(), AgendaStatus::Resolved);
     assert_eq!(stored.version(), resolved.version(), "跳过之后版本不该动");
 }
+
+/// P8 新增的裁决规则：被强证据反复挑战、且这次掉完已经站不住的看法，**该退休了**。
+///
+/// 三道闸门各自都要有分量，所以这里逐条证明"缺一条就不推翻"。
+#[test]
+fn a_belief_that_cannot_stand_after_strong_repeated_challenges_is_overturned() {
+    let at = now();
+    let belief = |confidence: f32, challenges: u32| {
+        let mut belief = Belief::new(
+            BeliefId::new(),
+            MindScope::Global,
+            "她会在周五之前回话",
+            confidence,
+            0.4,
+            BeliefSource::Reflection,
+            Vec::new(),
+            None,
+            at,
+        )
+        .expect("bounded belief");
+        for _ in 0..challenges {
+            belief = belief
+                .apply_delta(-0.01, 0.0, &[], at + Duration::seconds(1))
+                .expect("a small negative delta is a challenge");
+        }
+        belief
+    };
+
+    // 三条都满足：证据够强（0.7 ≥ 0.6）、被挑战过（1 ≥ 1）、掉完只剩 0.15 ≤ 0.2。
+    let overturns = crate::memory::consolidation::overturns;
+    assert!(overturns(&belief(0.25, 1), 0.7, -0.10));
+    // 证据不够强：那只是"有人这么说"，不是"她是错的"。
+    assert!(!overturns(&belief(0.25, 1), 0.5, -0.10));
+    // 一次反对不够：被挑战 ≠ 被说服。
+    assert!(!overturns(&belief(0.25, 0), 0.7, -0.10));
+    // 置信度还高：她仍然站得住，退休就是替她改主意。
+    assert!(!overturns(&belief(0.9, 3), 0.7, -0.10));
+}
