@@ -29,9 +29,10 @@ use yunxi_core::{
     Attachment, AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime,
     CognitiveTurnObserver, ConversationId, ConversationKind, ConversationMemberStore, CoreServices,
     EventPriority, EventScope, ExpressionOutcome, ExternalConversation, IdentityStore,
+    InterpretationEvidence, InterpretationTarget, InterpretedMessage,
     MessageCollisionDetectedEvent, MessageContent, MessageId, MessageReceivedEvent, ModelBackend,
-    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeHandle, TurnHook,
-    TurnReport, WorldEvent, WorldEventKind,
+    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeHandle,
+    SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// 控制面命令判断:以 # 开头的文本(禁言/授权/删除数据/状态命令等)永远
@@ -4115,6 +4116,47 @@ async fn resolve_projected_destination(
     .map_err(|error| error.to_string())
 }
 
+/// 宿主**当场**能判出来的那部分解释：规则那一半。
+///
+/// 交给 Core 的是 [`InterpretedMessage`]——哪一类言语行为、对着谁、谁判的、多大把握。
+/// 三个边界：
+///
+/// - **只报规则认得出的**：`stop_requested` ⇒ 拒绝，`explicit_request` ⇒ 请求；其余一律
+///   [`SpeechAct::Unknown`]（置信度 0）。**不猜**——更细的"纠正/承诺"要等那次会话理解
+///   （见 `events.rs` 的 `observe_core_owned_message`），规则这一层没有依据，猜出来的
+///   分类比 `Unknown` 更坏。
+/// - **接续不算点名**：`continuation_to_agent` 落在**会话**上，不是 `Agent`。没有 @、
+///   没有引用的接续被当成点名，会直接改变注意门控。
+/// - **与那五个布尔并存、不替代它们**：Core 的注意力先读标记、再读言语行为，所以挂上
+///   这一格与挂上之前判定逐位相同（Core 侧有单测把这条对拍钉住）。
+fn inbound_interpretation(
+    message: &InboundMessage,
+    conversation_id: ConversationId,
+    addressed_to_agent: bool,
+    replies_to_agent: bool,
+) -> InterpretedMessage {
+    let (speech_act, confidence) = if message.stop_requested {
+        (SpeechAct::Refusal, 1.0)
+    } else if message.explicit_request {
+        (SpeechAct::Request, 1.0)
+    } else {
+        (SpeechAct::Unknown, 0.0)
+    };
+    let target = if addressed_to_agent || replies_to_agent {
+        InterpretationTarget::Agent
+    } else if message.continuation_to_agent {
+        InterpretationTarget::Conversation(conversation_id)
+    } else {
+        InterpretationTarget::Unspecified
+    };
+    InterpretedMessage::new(
+        speech_act,
+        target,
+        InterpretationEvidence::HostRule,
+        confidence,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_and_submit_inner(
     message: &InboundMessage,
@@ -4343,7 +4385,13 @@ async fn resolve_and_submit_inner(
             visible_reply_allowed,
         },
     )
-    .with_requested_message_count(requested_message_count);
+    .with_requested_message_count(requested_message_count)
+    .with_interpretation(inbound_interpretation(
+        message,
+        conversation_id,
+        effective_addressed,
+        recent_agent_reply,
+    ));
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
@@ -4984,11 +5032,11 @@ mod tests {
         core_cutover_enabled_from_value, core_group_payload_is_supported,
         core_private_payload_is_supported, dispatch_action_with_timeout,
         effective_visible_reply_allowed, group_message_requests_explicit_batch, idle_tick_event,
-        merge_data_erasure_targets, message_at_self, message_length_passable,
-        normalize_attachments, pure_group_image, reply_message_id, resolve_and_submit, run_ingress,
-        run_runtime, send_action_ingress_command_with_ack, send_ingress_command_with_ack,
-        send_ingress_command_with_ack_timeouts, submit_message_collisions,
-        submit_runtime_with_timeout, text_mentions_agent, unblock_users,
+        inbound_interpretation, merge_data_erasure_targets, message_at_self,
+        message_length_passable, normalize_attachments, pure_group_image, reply_message_id,
+        resolve_and_submit, run_ingress, run_runtime, send_action_ingress_command_with_ack,
+        send_ingress_command_with_ack, send_ingress_command_with_ack_timeouts,
+        submit_message_collisions, submit_runtime_with_timeout, text_mentions_agent, unblock_users,
     };
     use crate::model::{
         OutgoingSource, ReplyScope, commit_outgoing, interrupt, mark_active, mark_outgoing_sent,
@@ -5398,6 +5446,57 @@ mod tests {
             planner_attention_requested: addressed_to_agent,
             incoming_admission: None,
             sender_is_admin: false,
+        }
+    }
+
+    /// 宿主那份**规则读法**与 Core 的**退回推导**必须给出同一个答案。
+    ///
+    /// 两份都存在各有理由：宿主这份多带一格"这是规则判的"（`HostRule`），Core 那份
+    /// 保证"宿主什么都不给"时主链也走得通。但它们是同一件事的两种说法——一旦漂开，
+    /// 同一条消息就会因为"宿主报没报解释结果"而拿到**不同的门控**，而这种偏差是
+    /// 静默的。所以在这里穷举对拍。
+    #[test]
+    fn the_host_rule_reading_agrees_with_cores_fallback() {
+        for stop in [false, true] {
+            for request in [false, true] {
+                for continuation in [false, true] {
+                    for addressed in [false, true] {
+                        let mut message =
+                            inbound(ConversationAddress::Group { group_id: 1 }, addressed);
+                        message.stop_requested = stop;
+                        message.explicit_request = request;
+                        message.continuation_to_agent = continuation;
+                        let conversation_id = yunxi_core::ConversationId::new();
+                        let host =
+                            inbound_interpretation(&message, conversation_id, addressed, false);
+
+                        let event = yunxi_core::MessageReceivedEvent {
+                            message_id: yunxi_core::MessageId::new(),
+                            conversation_id,
+                            sender: yunxi_core::PersonId::new(),
+                            content: yunxi_core::MessageContent::text("hello"),
+                            reply_to: None,
+                            timestamp: Utc::now(),
+                            conversation_kind: yunxi_core::ConversationKind::Group,
+                            addressed_to_agent: addressed,
+                            replies_to_agent: false,
+                            continuation_to_agent: continuation,
+                            stop_requested: stop,
+                            explicit_request: request,
+                            visible_reply_allowed: true,
+                        };
+                        let derived = yunxi_core::InterpretedMessage::from_legacy_markers(&event);
+                        assert_eq!(
+                            host.speech_act, derived.speech_act,
+                            "言语行为漂了：stop={stop} request={request} continuation={continuation} addressed={addressed}"
+                        );
+                        assert_eq!(
+                            host.target, derived.target,
+                            "对象漂了：stop={stop} request={request} continuation={continuation} addressed={addressed}"
+                        );
+                    }
+                }
+            }
         }
     }
 

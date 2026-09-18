@@ -189,6 +189,10 @@ pub use crate::perception::event::{
     REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
     TraceContext, WorldEvent, WorldEventKind,
 };
+pub use crate::perception::interpretation::{
+    INTERPRETATION_CONFIDENCE_SCALE, InterpretationEvidence, InterpretationTarget,
+    InterpretationValidationError, InterpretedMessage, SpeechAct,
+};
 pub use crate::state::cognitive::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
     MAX_TRANSITION_DESCRIBE_CHARS, PersonStateBase, PersonStateProposal, PurgeOutcome, StateCause,

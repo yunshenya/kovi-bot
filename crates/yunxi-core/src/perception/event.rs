@@ -3,6 +3,7 @@ use crate::executive::plan::{InteractionCueValidationError, InteractionCues};
 use crate::identity::{
     ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, PersonId,
 };
+use crate::perception::interpretation::InterpretedMessage;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -1210,6 +1211,16 @@ pub struct WorldEvent {
     /// input.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     tool_notification_policy: Option<ToolNotificationPolicy>,
+    /// **解释后事件**：宿主那一次会话理解给出的"这条消息是什么意思"。
+    ///
+    /// 与 `actor` / `source_message_id` 同一个理由挂在信封上而不是 payload 结构体上：
+    /// 旧调用方构造 payload 时一个字节都不用改。没带它的事件不会因此掉出主链——
+    /// 入站消息按自己的结构标记退回推导（见 [`WorldEvent::interpreted`]）。
+    ///
+    /// 它**可以被序列化**：这一格的数据本来就来自宿主，不是 Core 自己的信任数据，
+    /// 所以线稿往返没有"伪造权限"的问题（与 `actor` 相反）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interpretation: Option<InterpretedMessage>,
 }
 
 impl WorldEvent {
@@ -1232,6 +1243,7 @@ impl WorldEvent {
             source_message_id: None,
             requested_message_count: None,
             tool_notification_policy: None,
+            interpretation: None,
         }
     }
 
@@ -1270,6 +1282,9 @@ impl WorldEvent {
             source_message_id: parent.source_message_id(),
             requested_message_count: parent.requested_message_count,
             tool_notification_policy: parent.tool_notification_policy(),
+            // 派生事件不是那条入站消息本身：它有自己的种类，把它爹的解释结果一起
+            // 继承下去只会让"这条工具结果是什么意思"这句问不出答案的话看起来像有答案。
+            interpretation: None,
         })
     }
 
@@ -1314,6 +1329,37 @@ impl WorldEvent {
     pub const fn with_actor(mut self, actor: PersonId) -> Self {
         self.actor = Some(actor);
         self
+    }
+
+    /// 给这条事件挂上**解释结果**——解释后事件的唯一写法。
+    ///
+    /// 宿主在**已经跑过**的那一次会话理解里拿到分类，把它交给 Core；Core 不会因为
+    /// 少了这一格就自己去调一次模型（那就把"分类"变成了每条消息的额外成本）。
+    #[must_use]
+    pub fn with_interpretation(mut self, interpretation: InterpretedMessage) -> Self {
+        self.interpretation = Some(interpretation);
+        self
+    }
+
+    /// 这条事件的**解释结果**；没有"消息在说什么"这回事的事件返回 `None`。
+    ///
+    /// 宿主挂了解释结果就用它；没挂时，入站消息按自己的结构标记退回推导
+    /// （[`InterpretedMessage::from_legacy_markers`]，证据来源如实记成
+    /// [`InterpretationEvidence::HostDeclared`]）。
+    ///
+    /// 这是主链上"解释结果"那一格的**唯一读法**：注意力与后面的消费方都从这里取，
+    /// 免得两处各自去读散装标记、慢慢读出两个答案。
+    #[must_use]
+    pub fn interpreted(&self) -> Option<InterpretedMessage> {
+        if let Some(interpretation) = self.interpretation {
+            return Some(interpretation);
+        }
+        match self.kind() {
+            WorldEventKind::MessageReceived(message) => {
+                Some(InterpretedMessage::from_legacy_markers(message))
+            }
+            _ => None,
+        }
     }
 
     /// Returns the originating Core message for this event's causal chain.
@@ -1368,6 +1414,13 @@ impl WorldEvent {
     pub fn validate(&self, max_trace_depth: u8) -> Result<(), EventValidationError> {
         self.validate_trace(max_trace_depth)?;
         self.validate_scope()?;
+        // 解释结果来自宿主/线稿，进门就校验一次：越界的置信度要在门口挡下，
+        // 而不是让它在后面参与判定时悄悄当作满值用。
+        if let Some(interpretation) = self.interpretation {
+            interpretation
+                .validate()
+                .map_err(EventValidationError::InvalidInterpretation)?;
+        }
         self.validate_payload()
     }
 
@@ -1649,6 +1702,8 @@ pub enum EventValidationError {
     InvalidAutonomousTickTuning { field: &'static str },
     #[error("event timestamp does not match its message payload")]
     TimestampMismatch,
+    #[error("event carries an invalid interpretation: {0}")]
+    InvalidInterpretation(crate::InterpretationValidationError),
     #[error("event contains invalid message content: {0}")]
     InvalidMessageContent(MessageValidationError),
     #[error("event payload `{field}` is {length} bytes, above maximum {maximum}")]
