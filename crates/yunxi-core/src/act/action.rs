@@ -4,9 +4,9 @@
 //! adapter is responsible for translating these values into a concrete
 //! platform operation after the action arbiter has admitted the action.
 
-use crate::goal::GoalValidationError;
 use crate::identity::{ConversationId, MessageId, Owner, PersonId};
-use crate::open_loop::OpenLoopValidationError;
+use crate::motivation::goal::GoalValidationError;
+use crate::motivation::open_loop::OpenLoopValidationError;
 use crate::proactive::ProactiveMotive;
 use crate::{EventId, MessageContent, MessageValidationError};
 use chrono::{DateTime, Utc};

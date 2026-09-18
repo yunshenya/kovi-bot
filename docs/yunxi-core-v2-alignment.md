@@ -128,11 +128,14 @@
 
 ## 5. 还留在代码里的东西（P9 之后的清理候选）
 
-1. **旧路径转口**（都是 `pub use`，不是副本）：`planner.rs`、`arbiter.rs`、`cognitive_state.rs`、
-   `working_state.rs`、`working_memory.rs`、`cognitive_tick.rs`、`state_transition.rs`、`event.rs`、
-   `attention.rs`、`intent.rs`、`action.rs`、`delivery.rs`、`ports.rs`、`driver.rs`、`channel.rs`、
-   `goal.rs`、`open_loop.rs`、`expression.rs` 里的表达族转口。
-   **删它们要改 200+ 处调用点**，收益是"路径只剩一套"；建议单独一轮、按模块逐个来。
+1. ~~**旧路径转口**~~ → **已清完（2026-09-18）**：17 个转口文件（`planner.rs`、`arbiter.rs`、
+   `cognitive_state.rs`、`working_state.rs`、`working_memory.rs`、`cognitive_tick.rs`、
+   `state_transition.rs`、`event.rs`、`attention.rs`、`intent.rs`、`action.rs`、`delivery.rs`、
+   `ports.rs`、`driver.rs`、`channel.rs`、`goal.rs`、`open_loop.rs`）全部删除，41 个文件里的
+   调用点改到新路径，**路径只剩一套**；全仓 grep 旧路径引用 = 0。
+   过程中的一个坑记在这里：批量替换 `pub use <模块>::` 时**不能一律加 `crate::`**——
+   `mind/mod.rs` 那句 `pub use ports::` 指的是 `mind::ports`（本地子模块），不是 crate 根的转口，
+   误改会让 13 个心智存储 trait 找不到（应写成 `pub use self::ports::`）。
 2. **两个判据仍是 warning**：`v2-decision-chain` 与 `v2-executive-does-not-call-expression`
    应提升为 `error`（当前违规 0 条，提升后是纯保险）。
 3. **`deliberation.expression` 仍在**：编排（读输入 → 折冲动 → 交执行层判 → 组装发言单）。

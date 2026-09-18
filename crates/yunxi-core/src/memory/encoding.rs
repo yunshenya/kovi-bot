@@ -7,9 +7,9 @@
 //! 这一格住在记忆层是因为它答的是记忆的问题：新颖度不是"重不重要"，而是"这件事有没有
 //! 给她新信息"——她已经等了很久、这话正好接上、或者刚刚原样说过一遍，三种都说明它不新。
 
-use crate::attention::AttentionResult;
 use crate::expression::ExpressionAssessment;
 use crate::memory::EncodingEvidence;
+use crate::perception::attention::AttentionResult;
 use crate::{OpenLoopActivation, PlannerInput, WorldEvent, WorldEventKind};
 
 const MAX_REPEATS_FOR_ENCODING: usize = 3;

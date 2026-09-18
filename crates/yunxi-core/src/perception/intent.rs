@@ -5,9 +5,9 @@
 //! 情绪与关系上的有界变化。结构化信号（长短、标点、私聊还是群聊）走另一条路，见
 //! `executive::plan::structural_message_signals`。
 
-use crate::event::MessageReceivedEvent;
 use crate::identity::ConversationKind;
 use crate::identity::PersonId;
+use crate::perception::event::MessageReceivedEvent;
 use crate::state::affect::{AffectInfluence, AffectState, AffectTransition};
 use crate::state::relation::{RelationState, blend_bounded};
 use serde::{Deserialize, Serialize};

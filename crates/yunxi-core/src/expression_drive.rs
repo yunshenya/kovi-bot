@@ -14,14 +14,14 @@
 //! 这里的每一项都有名字与口径（[`CognitiveParameters`]），不接受散在各处的
 //! `score += 0.17`。本层不判定、不调模型、不落库：它只把"有多想说"算出来。
 
-use crate::attention::AttentionResult;
 use crate::executive::ExpectationId;
-use crate::goal::Goal;
+use crate::executive::plan::{AffectState, AffectTuning, RelationState};
 use crate::memory::EncodingTuning;
-use crate::open_loop::{OpenLoopActivation, OpenLoopTuning};
-use crate::planner::{AffectState, AffectTuning, RelationState};
+use crate::motivation::goal::Goal;
+use crate::motivation::open_loop::{OpenLoopActivation, OpenLoopTuning};
+use crate::perception::attention::AttentionResult;
 use crate::prediction::ExpectationTuning;
-use crate::working_state::ConversationSnapshot;
+use crate::state::working::ConversationSnapshot;
 use crate::{SelfModelSnapshot, TraitName};
 use crate::{SpeakTarget, WorldEvent, WorldEventKind};
 use chrono::{DateTime, Utc};

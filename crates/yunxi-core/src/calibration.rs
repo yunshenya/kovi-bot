@@ -352,9 +352,10 @@ impl ConfidenceRecord {
             .signed_duration_since(self.updated_at)
             .to_std()
             .unwrap_or_default();
-        let retention =
-            crate::planner::exponential_retention(elapsed, tuning.recovery_half_life.as_secs_f64())
-                as f32;
+        let retention = crate::executive::plan::exponential_retention(
+            elapsed,
+            tuning.recovery_half_life.as_secs_f64(),
+        ) as f32;
         (tuning.initial_confidence
             + (self.confidence - tuning.initial_confidence) * retention.clamp(0.0, 1.0))
         .clamp(0.0, 1.0)

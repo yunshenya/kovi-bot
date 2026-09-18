@@ -1,5 +1,5 @@
-use crate::event::{EventPriority, WorldEvent, WorldEventKind};
 use crate::identity::ConversationKind;
+use crate::perception::event::{EventPriority, WorldEvent, WorldEventKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -188,13 +188,13 @@ const fn must_handle(reason: AttentionReason) -> AttentionResult {
 #[cfg(test)]
 mod tests {
     use super::{AttentionDisposition, AttentionReason, AttentionSystem};
-    use crate::event::{
+    use crate::executive::plan::InteractionCues;
+    use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
+    use crate::perception::event::{
         AutonomousConversationTickEvent, EventPriority, EventScope, InteractionCuesObservedEvent,
         MessageContent, MessageReceivedEvent, ProspectiveMemoryEvent, ReminderDueEvent,
         ToolCompletedEvent, ToolFailedEvent, WorldEvent, WorldEventKind,
     };
-    use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
-    use crate::planner::InteractionCues;
     use chrono::Utc;
 
     fn message(kind: ConversationKind, addressed: bool, replied: bool) -> WorldEvent {

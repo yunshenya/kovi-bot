@@ -40,9 +40,9 @@
 //! 落库与调度由 `runtime` 负责（它只按这里给出的结论行事）；把一条误差变成状态
 //! 变更则由 [`crate::CognitiveState`] 负责（域内解释 → `StateChange`）。
 
-use crate::event::{EventType, WorldEvent};
 use crate::executive::{ExecutiveScope, ExpectationStatus, ResolvedExpectation};
 use crate::identity::EventId;
+use crate::perception::event::{EventType, WorldEvent};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -503,8 +503,10 @@ impl PredictionError {
             .signed_duration_since(self.observed_at)
             .to_std()
             .unwrap_or_default();
-        crate::planner::exponential_retention(elapsed, tuning.pressure_half_life.as_secs_f64())
-            as f32
+        crate::executive::plan::exponential_retention(
+            elapsed,
+            tuning.pressure_half_life.as_secs_f64(),
+        ) as f32
     }
 
     /// 现在这一刻的残余压力：`magnitude * retention`。
@@ -776,11 +778,11 @@ mod tests {
     fn a_message_event() -> WorldEvent {
         WorldEvent::message_received(
             crate::EventPriority::High,
-            crate::event::MessageReceivedEvent {
+            crate::perception::event::MessageReceivedEvent {
                 message_id: crate::MessageId::new(),
                 conversation_id: crate::ConversationId::new(),
                 sender: crate::PersonId::new(),
-                content: crate::event::MessageContent::text("我回来了"),
+                content: crate::perception::event::MessageContent::text("我回来了"),
                 reply_to: None,
                 timestamp: Utc::now(),
                 conversation_kind: crate::identity::ConversationKind::Direct,
@@ -1074,19 +1076,19 @@ mod tests {
         );
 
         // 下游二：情绪按幅度动，确定的落空推得更远。
-        let affect = crate::planner::AffectState::default();
-        let relation = crate::planner::RelationState::new(crate::PersonId::new());
-        let transition = crate::planner::AffectTransition::default();
+        let affect = crate::executive::plan::AffectState::default();
+        let relation = crate::executive::plan::RelationState::new(crate::PersonId::new());
+        let transition = crate::executive::plan::AffectTransition::default();
         let moved_by_confident = transition.evolve(
             affect,
-            &[crate::planner::AffectInfluence::PredictionMiss {
+            &[crate::executive::plan::AffectInfluence::PredictionMiss {
                 error: &confident,
                 relationship: Some(relation),
             }],
         );
         let moved_by_hedged = transition.evolve(
             affect,
-            &[crate::planner::AffectInfluence::PredictionMiss {
+            &[crate::executive::plan::AffectInfluence::PredictionMiss {
                 error: &hedged,
                 relationship: Some(relation),
             }],

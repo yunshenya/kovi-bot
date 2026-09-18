@@ -1,9 +1,9 @@
 //! Minimal Strong -> Intrinsic -> Reflex selection.
 
 use super::{CognitiveCapabilitySnapshot, CognitiveTier};
-use crate::event::{AttachmentKind, WorldEventKind};
+use crate::executive::plan::{PlannerInput, PlannerOutput};
 use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
-use crate::planner::{PlannerInput, PlannerOutput};
+use crate::perception::event::{AttachmentKind, WorldEventKind};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

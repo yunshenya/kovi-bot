@@ -30,9 +30,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arbiter::{ActOutcome, ActionOutcome, ActionResult};
+use crate::act::intent::CognitiveIntent;
+use crate::executive::arbiter::{ActOutcome, ActionOutcome, ActionResult};
 use crate::executive::{ExpectationStatus, ExpectedEventPattern};
-use crate::intent::CognitiveIntent;
 
 /// Maximum number of history entries kept per task — attempts and expectation
 /// results together.
@@ -540,7 +540,9 @@ fn bounded(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arbiter::{ActionPortError, ActionReceipt, ActionRejection, ExpressionOutcome};
+    use crate::executive::arbiter::{
+        ActionPortError, ActionReceipt, ActionRejection, ExpressionOutcome,
+    };
     use chrono::Utc;
 
     fn receipt() -> ActionReceipt {
@@ -773,15 +775,15 @@ mod tests {
         let result = ActionResult::Noop;
         let send = CognitiveIntent::reply(
             crate::ConversationId::new(),
-            crate::event::MessageContent::text("hi"),
+            crate::perception::event::MessageContent::text("hi"),
         );
         assert!(attempt_from_intent(&send, &result).is_none());
 
         let use_tool = CognitiveIntent::Act {
             tool_name: "time.now".to_owned(),
             input: "{}".to_owned(),
-            scope: crate::action::ActionScope::Person(crate::PersonId::new()),
-            notification_policy: crate::intent::ToolNotificationPolicy::Final,
+            scope: crate::act::action::ActionScope::Person(crate::PersonId::new()),
+            notification_policy: crate::act::intent::ToolNotificationPolicy::Final,
         };
         let attempt = attempt_from_intent(&use_tool, &result).expect("attempt");
         assert_eq!(attempt.tool(), "time.now");

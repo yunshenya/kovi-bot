@@ -16,7 +16,7 @@
 //! （2026-09-18 六项优化的第 4 项。`runtime/mod.rs` 按测试边界**细拆是另一件事**，
 //! 明确不做：那要等缝上的测试先画出边界。）
 
-use crate::planner::PlannerOutputValidationError;
+use crate::executive::plan::PlannerOutputValidationError;
 use crate::{DecisionPlan, PlannerError, WorldEvent};
 
 /// 这一轮有没有可投递的落点。
@@ -131,9 +131,9 @@ pub(super) fn validate_intent_targets(
 
 /// 事件作用域与动作落点是不是同一个地方。
 ///
-/// 唯一实现在 `crate::state_transition::scope_matches_action_scope`（那边同时管状态越界
+/// 唯一实现在 `crate::state::transition::scope_matches_action_scope`（那边同时管状态越界
 /// 判据）：这里只是 runtime 内部的转口，免得同一份判断有两个版本。
-pub(super) use crate::state_transition::scope_matches_action_scope;
+pub(super) use crate::state::transition::scope_matches_action_scope;
 
 /// 这个动作有没有**真的把东西送到人面前**。
 ///
@@ -146,7 +146,7 @@ pub(super) fn action_delivers_to_target(action: &crate::ProposedAction) -> bool 
     // 再抄一遍变体清单，否则将来新增一个表达变体会在这里被漏掉。
     matches!(
         action.classify(),
-        crate::action::ActionClass::Expression { .. }
+        crate::act::action::ActionClass::Expression { .. }
     )
 }
 

@@ -147,7 +147,7 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
         scopes: &'a [MemoryScope],
         since: DateTime<Utc>,
         limit: usize,
-    ) -> yunxi_core::ports::MemoryTraceStoreFuture<'a, Vec<MemoryTrace>> {
+    ) -> yunxi_core::adapter::ports::MemoryTraceStoreFuture<'a, Vec<MemoryTrace>> {
         Box::pin(async move {
             let limit = i64::try_from(limit.min(MAX_MEMORY_TRACE_LIST)).unwrap_or(0);
             if limit == 0 || scopes.is_empty() {
@@ -189,7 +189,7 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
     fn upsert<'a>(
         &'a self,
         trace: &'a MemoryTrace,
-    ) -> yunxi_core::ports::MemoryTraceStoreFuture<'a, MemoryTrace> {
+    ) -> yunxi_core::adapter::ports::MemoryTraceStoreFuture<'a, MemoryTrace> {
         Box::pin(async move {
             let (scope_kind, scope_id) = super::schema::scope_parts(trace.scope());
             let strongest = trace.strongest();
@@ -277,7 +277,7 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
         &self,
         scope: MemoryScope,
         key: &str,
-    ) -> yunxi_core::ports::MemoryTraceStoreFuture<'_, bool> {
+    ) -> yunxi_core::adapter::ports::MemoryTraceStoreFuture<'_, bool> {
         let key = key.to_owned();
         Box::pin(async move {
             let (scope_kind, scope_id) = super::schema::scope_parts(scope);
@@ -306,7 +306,7 @@ impl MemoryTraceStore for PostgresMemoryTraceStore {
     fn delete_scopes<'a>(
         &'a self,
         scopes: &'a [MemoryScope],
-    ) -> yunxi_core::ports::MemoryTraceStoreFuture<'a, usize> {
+    ) -> yunxi_core::adapter::ports::MemoryTraceStoreFuture<'a, usize> {
         Box::pin(async move {
             if scopes.is_empty() {
                 return Ok(0);

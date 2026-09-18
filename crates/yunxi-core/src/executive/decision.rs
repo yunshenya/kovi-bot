@@ -10,7 +10,6 @@
 //! 2. [`ExpressionSilenceReason::Suppressed`]——她很想说，但场合不适合；
 //! 3. [`ExpressionWaitReason`]——她想说、也会说，只是不是现在（落成未结之事）。
 
-use crate::attention::AttentionResult;
 use crate::executive::ExpectationId;
 use crate::expression_drive::{
     CognitiveParameters, ExpressionInput, ExpressionReasonTag, ExpressionSource, push_reason,
@@ -18,6 +17,7 @@ use crate::expression_drive::{
 };
 use crate::identity::{EventId, OpenLoopId};
 use crate::impulse::ExpressionImpulse;
+use crate::perception::attention::AttentionResult;
 use crate::{ExpressionVerdict, SpeakTarget};
 use crate::{WorldEvent, WorldEventKind};
 use chrono::{DateTime, Utc};

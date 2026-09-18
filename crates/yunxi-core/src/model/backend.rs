@@ -19,7 +19,7 @@
 //!
 //! # 已知取舍：模块级存在一条双向引用
 //!
-//! 端口的签名要提到 [`crate::planner::PlannerInput`] 与 [`crate::planner::PlannerOutput`]
+//! 端口的签名要提到 [`crate::executive::plan::PlannerInput`] 与 [`crate::executive::plan::PlannerOutput`]
 //! （受限快照进、声明式决策出），而 `Planner` 又要持有 `Arc<dyn ModelBackend>`：
 //! 于是 `model` 与 `planner` 互相引用。Rust 在 crate 内部允许这样，而且**概念上
 //! 仍是单向的**——"规划需要一个模型端口"，反过来不成立。
@@ -29,7 +29,7 @@
 //! 全 core 的词汇中心（runtime / executive / mind 都在用 `StateUpdateProposal`、
 //! `DecisionDisposition`），代价大于收益。**2026-09-18 明确选择接受这条双向引用。**
 
-use crate::planner::{PlannerInput, PlannerOutput};
+use crate::executive::plan::{PlannerInput, PlannerOutput};
 use std::future::Future;
 use std::pin::Pin;
 use thiserror::Error;
@@ -80,7 +80,7 @@ impl ModelBackendError {
 #[cfg(test)]
 mod tests {
     use super::{ModelBackend, ModelBackendError, ModelBackendFuture};
-    use crate::planner::{PlannerInput, PlannerStateSnapshot};
+    use crate::executive::plan::{PlannerInput, PlannerStateSnapshot};
 
     /// 默认实现是 **fail-closed**：没实现 `plan` 的后端回 `Unavailable`，
     /// 而不是悄悄回一个空计划——空计划会被下游当成"她决定不说话"。
@@ -90,7 +90,7 @@ mod tests {
         impl ModelBackend for Bare {}
 
         let input = PlannerInput::new(
-            crate::event::WorldEvent::new(
+            crate::perception::event::WorldEvent::new(
                 chrono::Utc::now(),
                 crate::EventScope::Global,
                 crate::EventPriority::High,

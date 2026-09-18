@@ -1,6 +1,8 @@
-use crate::attention::{AttentionDisposition, AttentionResult};
-use crate::event::{EventPriority, EventType, EventValidationError, WorldEvent, WorldEventKind};
 use crate::identity::{ConversationId, MessageId, OpenLoopId, PersonId};
+use crate::perception::attention::{AttentionDisposition, AttentionResult};
+use crate::perception::event::{
+    EventPriority, EventType, EventValidationError, WorldEvent, WorldEventKind,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -717,12 +719,12 @@ mod tests {
         MAX_HOST_HISTORY_LINE_CHARS, MAX_HOST_HISTORY_LINES, WorkingState, WorkingStateConfig,
         WorkingStateConfigError, WorkingStateError, retains_person,
     };
-    use crate::attention::AttentionSystem;
-    use crate::event::{
+    use crate::identity::{ConversationId, ConversationKind, MessageId, OpenLoopId, PersonId};
+    use crate::perception::attention::AttentionSystem;
+    use crate::perception::event::{
         AutonomousConversationTickEvent, EventPriority, EventScope, MessageContent,
         MessageReceivedEvent, ProspectiveMemoryEvent, WorldEvent, WorldEventKind,
     };
-    use crate::identity::{ConversationId, ConversationKind, MessageId, OpenLoopId, PersonId};
     use chrono::Utc;
 
     fn event(conversation_id: ConversationId, sender: PersonId, text: &str) -> WorldEvent {
@@ -981,7 +983,7 @@ mod tests {
         let message = event(message_conversation, PersonId::new(), "secret");
         let mismatched = WorldEvent::new(
             message.occurred_at(),
-            crate::event::EventScope::Conversation {
+            crate::perception::event::EventScope::Conversation {
                 conversation_id: wrong_scope,
             },
             message.priority(),
@@ -992,7 +994,7 @@ mod tests {
         assert!(matches!(
             update,
             Err(super::WorkingStateError::InvalidEvent(
-                crate::event::EventValidationError::ScopeMismatch
+                crate::perception::event::EventValidationError::ScopeMismatch
             ))
         ));
         assert!(state.conversation(message_conversation).is_none());

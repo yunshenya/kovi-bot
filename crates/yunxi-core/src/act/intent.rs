@@ -1,6 +1,6 @@
 //! Platform-neutral cognitive intents.
 
-use crate::action::{
+use crate::act::action::{
     ActAction, ActionMetadata, ActionScope, ActionValidationError, ProposedAction, SpeakAction,
     SpeakMedium, SpeakTarget,
 };

@@ -318,7 +318,7 @@ impl MemoryTrace {
             .signed_duration_since(self.last_seen)
             .to_std()
             .unwrap_or_default();
-        let retention = crate::planner::exponential_retention(
+        let retention = crate::executive::plan::exponential_retention(
             elapsed,
             tuning.activation_half_life.as_secs_f64(),
         ) as f32;
@@ -1045,7 +1045,7 @@ pub fn trace_key(summary: &str) -> String {
         .collect()
 }
 
-use crate::ports::MemoryTraceStoreFuture;
+use crate::adapter::ports::MemoryTraceStoreFuture;
 
 /// 痕迹的持久化端口。
 ///

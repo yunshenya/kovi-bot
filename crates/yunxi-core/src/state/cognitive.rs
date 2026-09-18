@@ -37,17 +37,17 @@
 //! [`crate::apply_interaction_cues`]，事件观察走 [`WorkingState::observe`]。
 //! 这一层只负责"什么时候按顺序调用它们、以及把结果记下来"。
 
-use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
-use crate::event::{MessageReceivedEvent, WorldEvent};
-use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
-use crate::planner::{
+use crate::executive::plan::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, InteractionCueValidationError,
     InteractionCues, RelationState, adjust_relation_tension, apply_interaction_cues,
     drift_affect_state_with, drift_relation_state, evolve_interaction_state,
 };
+use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
+use crate::perception::attention::{AttentionDisposition, AttentionReason, AttentionResult};
+use crate::perception::event::{MessageReceivedEvent, WorldEvent};
 use crate::prediction::PredictionError;
-use crate::working_memory::{PlannerWorkingMemory, WorkingAttempt, WorkingObservation};
-use crate::working_state::{StateUpdate, WorkingState, WorkingStateConfig, WorkingStateError};
+use crate::state::working::{StateUpdate, WorkingState, WorkingStateConfig, WorkingStateError};
+use crate::state::working_memory::{PlannerWorkingMemory, WorkingAttempt, WorkingObservation};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -425,7 +425,7 @@ impl CognitiveState {
     }
 
     /// 用默认判据表建一份空状态。测试与"还没有任何历史"的宿主用得上。
-    pub fn with_defaults() -> Result<Self, crate::working_state::WorkingStateConfigError> {
+    pub fn with_defaults() -> Result<Self, crate::state::working::WorkingStateConfigError> {
         Ok(Self::new(
             AffectState::default(),
             WorkingState::new(WorkingStateConfig::default())?,
@@ -1054,9 +1054,9 @@ pub enum StateTransitionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::AttentionSystem;
-    use crate::event::{EventPriority, MessageContent};
     use crate::identity::{ConversationId, MessageId};
+    use crate::perception::attention::AttentionSystem;
+    use crate::perception::event::{EventPriority, MessageContent};
     use chrono::TimeZone;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1515,7 +1515,7 @@ mod tests {
             root,
             TaskUpdate::Observation(WorkingObservation::new(
                 "他会回话",
-                crate::working_memory::WorkingObservationOutcome::Satisfied,
+                crate::state::working_memory::WorkingObservationOutcome::Satisfied,
             )),
             at(1),
         );
@@ -1619,10 +1619,10 @@ mod tests {
     ) -> TestResult {
         let event = WorldEvent::new(
             at(0),
-            crate::event::EventScope::Conversation { conversation_id },
+            crate::perception::event::EventScope::Conversation { conversation_id },
             EventPriority::Normal,
-            crate::event::WorldEventKind::ProspectiveMemoryDue(
-                crate::event::ProspectiveMemoryEvent { open_loop_id },
+            crate::perception::event::WorldEventKind::ProspectiveMemoryDue(
+                crate::perception::event::ProspectiveMemoryEvent { open_loop_id },
             ),
         );
         state.apply(

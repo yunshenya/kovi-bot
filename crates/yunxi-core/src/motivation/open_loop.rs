@@ -156,10 +156,10 @@ const ESCALATED_ATTENTION_SALIENCE: u8 = 70;
 ///   它已经在她脑子里挂了几小时、要么它到点了。
 #[must_use]
 pub fn escalate_attention(
-    base: crate::attention::AttentionResult,
+    base: crate::perception::attention::AttentionResult,
     activations: &[OpenLoopActivation],
-) -> crate::attention::AttentionResult {
-    use crate::attention::{AttentionDisposition, AttentionReason};
+) -> crate::perception::attention::AttentionResult {
+    use crate::perception::attention::{AttentionDisposition, AttentionReason};
     if !matches!(
         base.disposition,
         AttentionDisposition::Ignore | AttentionDisposition::ObserveOnly
@@ -173,7 +173,7 @@ pub fn escalate_attention(
     if !unfinished {
         return base;
     }
-    crate::attention::AttentionResult {
+    crate::perception::attention::AttentionResult {
         disposition: AttentionDisposition::Attend,
         reason: AttentionReason::RelevantEvent,
         salience: base.salience.max(ESCALATED_ATTENTION_SALIENCE),
@@ -1548,8 +1548,8 @@ mod tests {
     /// 逼她开口。
     #[test]
     fn unfinished_business_lifts_attention_but_never_to_must_handle() {
-        use crate::attention::{AttentionDisposition, AttentionReason};
-        let background = crate::attention::AttentionResult {
+        use crate::perception::attention::{AttentionDisposition, AttentionReason};
+        let background = crate::perception::attention::AttentionResult {
             disposition: AttentionDisposition::ObserveOnly,
             reason: AttentionReason::BackgroundObservation,
             salience: 20,
@@ -1617,7 +1617,7 @@ mod tests {
             AttentionDisposition::Attend,
             AttentionDisposition::MustHandle,
         ] {
-            let base = crate::attention::AttentionResult {
+            let base = crate::perception::attention::AttentionResult {
                 disposition,
                 reason: AttentionReason::DirectConversation,
                 salience: 100,
@@ -1651,9 +1651,9 @@ mod tests {
     /// 激活度与词面相关度是同一个函数算出来的，不是两处各算一份。
     #[test]
     fn an_aged_loop_the_message_touches_lifts_attention_but_a_fresh_one_does_not() {
-        use crate::attention::{AttentionDisposition, AttentionReason};
+        use crate::perception::attention::{AttentionDisposition, AttentionReason};
         let now = Utc::now();
-        let background = crate::attention::AttentionResult {
+        let background = crate::perception::attention::AttentionResult {
             disposition: AttentionDisposition::ObserveOnly,
             reason: AttentionReason::BackgroundObservation,
             salience: 20,
@@ -1734,7 +1734,7 @@ mod tests {
                 message_id: crate::MessageId::new(),
                 conversation_id,
                 sender: crate::PersonId::new(),
-                content: crate::event::MessageContent::text("我回来了"),
+                content: crate::perception::event::MessageContent::text("我回来了"),
                 reply_to: None,
                 timestamp: now,
                 conversation_kind: crate::identity::ConversationKind::Direct,

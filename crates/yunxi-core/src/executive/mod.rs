@@ -1317,7 +1317,7 @@ mod tests {
                 goal_id: other_goal,
             },
             crate::EventPriority::High,
-            crate::WorldEventKind::GoalCompleted(crate::event::GoalCompletedEvent {
+            crate::WorldEventKind::GoalCompleted(crate::perception::event::GoalCompletedEvent {
                 goal_id: other_goal,
             }),
         );
@@ -1338,7 +1338,9 @@ mod tests {
             Utc::now(),
             crate::EventScope::Goal { goal_id },
             crate::EventPriority::High,
-            crate::WorldEventKind::GoalCompleted(crate::event::GoalCompletedEvent { goal_id }),
+            crate::WorldEventKind::GoalCompleted(crate::perception::event::GoalCompletedEvent {
+                goal_id,
+            }),
         );
         let resolved = controller.observe_expectations_resolved(&mine);
         assert_eq!(resolved.len(), 1, "同一个 goal 的完成事件该兑现它");

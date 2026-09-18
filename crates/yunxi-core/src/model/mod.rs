@@ -181,8 +181,8 @@ impl CognitiveCapabilitySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventPriority, EventScope, WorldEvent, WorldEventKind};
-    use crate::planner::{PlannerInput, PlannerOutput};
+    use crate::executive::plan::{PlannerInput, PlannerOutput};
+    use crate::perception::event::{EventPriority, EventScope, WorldEvent, WorldEventKind};
     use chrono::Utc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

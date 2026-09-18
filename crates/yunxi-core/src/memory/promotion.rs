@@ -585,7 +585,7 @@ mod tests {
         fn remember<'a>(
             &'a self,
             draft: &'a MemoryDraft,
-        ) -> crate::ports::MemoryStoreFuture<'a, Memory> {
+        ) -> crate::adapter::ports::MemoryStoreFuture<'a, Memory> {
             Box::pin(async move {
                 self.written
                     .lock()
@@ -602,7 +602,7 @@ mod tests {
         fn recall<'a>(
             &'a self,
             _query: &'a MemoryQuery,
-        ) -> crate::ports::MemoryStoreFuture<'a, Vec<Memory>> {
+        ) -> crate::adapter::ports::MemoryStoreFuture<'a, Vec<Memory>> {
             Box::pin(async move { Ok(self.existing.lock().expect("existing lock").clone()) })
         }
 
@@ -610,7 +610,7 @@ mod tests {
             &self,
             _scope: MemoryScope,
             _id: crate::MemoryId,
-        ) -> crate::ports::MemoryStoreFuture<'_, bool> {
+        ) -> crate::adapter::ports::MemoryStoreFuture<'_, bool> {
             Box::pin(async { Ok(false) })
         }
     }

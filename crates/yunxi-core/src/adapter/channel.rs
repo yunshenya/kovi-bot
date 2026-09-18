@@ -112,7 +112,7 @@ impl CoreHost {
         observer: &mut dyn CognitiveTurnObserver,
     ) -> Result<usize, SubmitError> {
         self.handle.submit(event).await?;
-        Ok(crate::driver::drain(
+        Ok(crate::adapter::driver::drain(
             &mut self.runtime,
             &self.arbiter,
             self.adapter.as_ref(),

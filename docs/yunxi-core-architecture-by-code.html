@@ -267,7 +267,7 @@
     <aside>
       <div class="card">
         <h2><i></i>这一版和上一版的差别（v2 重构 P0–P8）</h2>
-        <div class="change"><b>三个新层</b>：<code>adapter</code> 收 ports/driver/channel；<code>perception</code> 收 event/attention/intent；<code>act</code> 收 action/delivery/intent——三处旧路径都留了转口，行为不变。</div>
+        <div class="change"><b>三个新层</b>：<code>adapter</code> 收 ports/driver/channel；<code>perception</code> 收 event/attention/intent；<code>act</code> 收 action/delivery/intent。旧路径的转口<b>已经全部删掉</b>（2026-09-18）：17 个转口文件、41 个文件的调用点改到新路径，全仓旧路径引用 = 0。</div>
         <div class="change"><b>两个 intent 分开</b>：宿主的语义理解在 <code>perception::intent</code>；动作意图词汇表在 <code>act::intent</code>。以前同名两义。</div>
         <div class="change"><b>状态层成形</b>：<code>state/</code> 收 cognitive · working · working-memory · affect · relation · tick · transition；情绪与关系从规划器搬回家。</div>
         <div class="change"><b>预期进世界层</b>：<code>world::expectation</code> 自述就是「我预测接下来会发生什么」，从执行层迁入。</div>

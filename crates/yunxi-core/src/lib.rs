@@ -86,106 +86,70 @@
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
 pub mod act;
-pub mod action;
 pub mod adapter;
-pub mod arbiter;
-pub mod attention;
 pub mod calibration;
-pub mod channel;
-pub mod cognitive_state;
-pub mod cognitive_tick;
 pub mod confidence;
 pub mod conversation;
-pub mod delivery;
-pub mod driver;
-pub mod event;
 pub mod executive;
 pub mod expression;
 pub mod expression_drive;
-pub mod goal;
 pub mod identity;
 pub mod impulse;
-pub mod intent;
 pub mod memory;
 pub mod memory_trace;
 pub mod mind;
 pub mod model;
 pub mod motivation;
-pub mod open_loop;
 pub mod perception;
-pub mod planner;
-pub mod ports;
 pub mod prediction;
 pub mod proactive;
 pub mod runtime;
 pub mod state;
-pub mod state_transition;
 pub mod thought;
-pub mod working_memory;
-pub mod working_state;
 pub mod world_model;
 
 pub use world_model::*;
 
-pub use action::{
+pub use crate::act::action::{
     ActAction, ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError,
     HostMedium, MAX_ACTION_IDEMPOTENCY_KEY_BYTES, MAX_ACTION_IDEMPOTENCY_KEY_CHARS,
     MAX_TOOL_INPUT_BYTES, MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS, PortCall,
     ProposedAction, SpeakAction, SpeakMedium, SpeakTarget, event_action_idempotency_key,
 };
-pub use attention::{AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem};
-pub use calibration::{
-    CalibrationError, CalibrationLedger, CalibrationOutcome, CalibrationScope, CalibrationSource,
-    CalibrationTuning, ConfidenceRecord, MAX_CALIBRATION_KEY_CHARS, MAX_CALIBRATION_RECORDS,
-    SelfAssessment, WorldConfidence,
-};
-pub use executive::arbiter::{
+pub use crate::executive::arbiter::{
     Access, ActOutcome, ActPortFuture, ActionArbiter, ActionArbiterConfig, ActionCapability,
     ActionDescriptor, ActionOutcome, ActionPort, ActionPortError, ActionReceipt, ActionRejection,
     ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities, ExecutionTimer,
     ExpressionOutcome, ExpressionPortFuture, MAX_RATE_LIMIT_WINDOW_ENTRIES,
     MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, PortAnswer, RateLimit, Reach, StaleReason,
 };
+pub use crate::perception::attention::{
+    AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem,
+};
+pub use calibration::{
+    CalibrationError, CalibrationLedger, CalibrationOutcome, CalibrationScope, CalibrationSource,
+    CalibrationTuning, ConfidenceRecord, MAX_CALIBRATION_KEY_CHARS, MAX_CALIBRATION_RECORDS,
+    SelfAssessment, WorldConfidence,
+};
 
-pub use channel::{ChannelAdapter, CoreHost, services_with_model};
-pub use cognitive_state::{
-    AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
-    MAX_TRANSITION_DESCRIBE_CHARS, PurgeOutcome, StateCause, StateChange, StateInput,
-    StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate, transition,
-};
-pub use cognitive_tick::{
-    ActivityState, TickBudget, TickError, TickKind, TickReport, TickScheduler, TickSpend,
-    TickTuning, may_derive_thought,
-};
-pub use confidence::{
-    ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
-    EvidenceSource, MAX_CONFIDENCE_HISTORY, step_push,
-};
-pub use conversation::{
-    AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
-    MAX_LIFECYCLE_PARTICIPANTS,
-};
-pub use delivery::{
+pub use crate::act::delivery::{
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
 };
-pub use driver::{
+pub use crate::act::intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
+pub use crate::adapter::channel::{ChannelAdapter, CoreHost, services_with_model};
+pub use crate::adapter::driver::{
     AutonomousTurnDisposition, CognitiveTurnObserver, InitiativeTurnOutcome, TurnHook, TurnOutcome,
     TurnReport, drain, drain_observed, run, run_bounded, run_observed, run_observed_bounded,
 };
-pub use event::{
-    ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,
-    AutonomousConversationTickEvent, EventPriority, EventScope, EventType, EventValidationError,
-    GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent, HostForm,
-    InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
-    MAX_HOST_EVENT_SUMMARY_CHARS, MAX_HOST_FORM_DETAIL_CHARS, MAX_HOST_FORM_NAME_CHARS,
-    MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_CONTENT_CHARS,
-    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
-    MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent, MessageContent,
-    MessageReceivedEvent, MessageSentEvent, MessageValidationError, ProspectiveMemoryEvent,
-    REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
-    TraceContext, WorldEvent, WorldEventKind,
+pub use crate::adapter::ports::{
+    AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,
+    CalibrationStoreFuture, Clock, ConversationMemberStore, ConversationMemberStoreError,
+    ConversationMemberStoreFuture, CoreServices, DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore,
+    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
+    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
+    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
 };
-pub use executive::plan::{
+pub use crate::executive::plan::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,
     ConversationTurnDirective, DecisionDisposition, DecisionPlan, InteractionCueValidationError,
     InteractionCues, InteractionStateEvolution, MAX_PLAN_EXPECTATION_WINDOW_SECS,
@@ -200,6 +164,62 @@ pub use executive::plan::{
     apply_relation_nudge_damped, drift_affect_state, drift_affect_state_with, drift_relation_state,
     evolve_interaction_state, exponential_retention, relation_evidence_nudge, relation_half_lives,
     structural_message_signals,
+};
+pub use crate::motivation::goal::{
+    Goal, GoalDraft, GoalKind, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
+    MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
+};
+pub use crate::motivation::open_loop::{
+    DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
+    MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
+    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
+    OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
+    open_loop_draft_for_goal, world_loop_draft,
+};
+pub use crate::perception::event::{
+    ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,
+    AutonomousConversationTickEvent, EventPriority, EventScope, EventType, EventValidationError,
+    GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent, HostForm,
+    InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES, MAX_HOST_EVENT_SUMMARY_BYTES,
+    MAX_HOST_EVENT_SUMMARY_CHARS, MAX_HOST_FORM_DETAIL_CHARS, MAX_HOST_FORM_NAME_CHARS,
+    MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_CONTENT_CHARS,
+    MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
+    MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent, MessageContent,
+    MessageReceivedEvent, MessageSentEvent, MessageValidationError, ProspectiveMemoryEvent,
+    REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
+    TraceContext, WorldEvent, WorldEventKind,
+};
+pub use crate::state::cognitive::{
+    AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
+    MAX_TRANSITION_DESCRIBE_CHARS, PurgeOutcome, StateCause, StateChange, StateInput,
+    StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate, transition,
+};
+pub use crate::state::tick::{
+    ActivityState, TickBudget, TickError, TickKind, TickReport, TickScheduler, TickSpend,
+    TickTuning, may_derive_thought,
+};
+pub use crate::state::transition::{
+    ApplyOutcome, StateReducer, StateUpdateFailure, StateUpdateViolation, StateWriteScope,
+    TurnWrites,
+};
+pub use crate::state::working::{
+    CompactEvent, ConversationSnapshot, MAX_HOST_HISTORY_LINE_CHARS, MAX_HOST_HISTORY_LINES,
+    StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
+};
+pub use crate::state::working_memory::{
+    MAX_WORKING_ARGUMENT_CHARS, MAX_WORKING_ENTRIES, MAX_WORKING_EXPECTATION_CHARS,
+    MAX_WORKING_FAILURE_CHARS, MAX_WORKING_RESULT_CHARS, MAX_WORKING_TOOL_NAME_CHARS,
+    PlannerWorkingMemory, WorkingAttempt, WorkingAttemptOutcome, WorkingEntry, WorkingEntryPayload,
+    WorkingObservation, WorkingObservationOutcome, attempt_from_intent, describe_expectation,
+    observation_outcome,
+};
+pub use confidence::{
+    ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
+    EvidenceSource, MAX_CONFIDENCE_HISTORY, step_push,
+};
+pub use conversation::{
+    AutonomyPolicy, ConversationLifecycle, ConversationLifecycleError, ConversationPhase,
+    MAX_LIFECYCLE_PARTICIPANTS,
 };
 pub use executive::{
     DecisionActionKind, DecisionRecord, DecisionRecordId, DecisionRecordPersistence,
@@ -226,7 +246,6 @@ pub use identity::{
     MAX_CONVERSATION_MEMBER_ROLE_BYTES, MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES,
     MAX_PLATFORM_ID_BYTES, MemoryId, MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
-pub use intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use memory::{
     EncodingEvidence, EncodingStrength, EncodingTuning, EncodingTuningError,
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE,
@@ -249,25 +268,6 @@ pub use memory_trace::{
 };
 pub use mind::*;
 pub use model::*;
-pub use motivation::goal::{
-    Goal, GoalDraft, GoalKind, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
-    MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
-};
-pub use motivation::open_loop::{
-    DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
-    MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
-    OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
-    OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
-    open_loop_draft_for_goal, world_loop_draft,
-};
-pub use ports::{
-    AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,
-    CalibrationStoreFuture, Clock, ConversationMemberStore, ConversationMemberStoreError,
-    ConversationMemberStoreFuture, CoreServices, DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore,
-    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
-    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
-    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
-};
 pub use prediction::{
     ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
     ObservedReality, PredictionCorrelation, PredictionDomain, PredictionError,
@@ -285,23 +285,8 @@ pub use runtime::{
     RuntimeObservation, SelfEfficacyEvidence, SubmitError, TaskBudget,
     planned_action_idempotency_key,
 };
-pub use state_transition::{
-    ApplyOutcome, StateReducer, StateUpdateFailure, StateUpdateViolation, StateWriteScope,
-    TurnWrites,
-};
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,
     ThoughtSource, ThoughtTuning, escalate_attention_from_thoughts, expression_pressure,
     expression_pressure_of, think, thoughts_pressure,
-};
-pub use working_memory::{
-    MAX_WORKING_ARGUMENT_CHARS, MAX_WORKING_ENTRIES, MAX_WORKING_EXPECTATION_CHARS,
-    MAX_WORKING_FAILURE_CHARS, MAX_WORKING_RESULT_CHARS, MAX_WORKING_TOOL_NAME_CHARS,
-    PlannerWorkingMemory, WorkingAttempt, WorkingAttemptOutcome, WorkingEntry, WorkingEntryPayload,
-    WorkingObservation, WorkingObservationOutcome, attempt_from_intent, describe_expectation,
-    observation_outcome,
-};
-pub use working_state::{
-    CompactEvent, ConversationSnapshot, MAX_HOST_HISTORY_LINE_CHARS, MAX_HOST_HISTORY_LINES,
-    StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };

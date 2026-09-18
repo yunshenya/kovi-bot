@@ -1,5 +1,5 @@
 use crate::calibration::ConfidenceRecord;
-use crate::goal::{Goal, GoalDraft};
+use crate::executive::plan::{AffectState, RelationState};
 use crate::identity::GoalId;
 use crate::identity::Owner;
 use crate::identity::{
@@ -8,8 +8,8 @@ use crate::identity::{
 };
 use crate::mind::MindSnapshotProvider;
 use crate::model::ModelBackend;
-use crate::open_loop::{OpenLoop, OpenLoopDraft};
-use crate::planner::{AffectState, RelationState};
+use crate::motivation::goal::{Goal, GoalDraft};
+use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft};
 use crate::{Memory, MemoryDraft, MemoryId, MemoryQuery, MemoryScope};
 use chrono::{DateTime, Utc};
 use std::error::Error as StdError;

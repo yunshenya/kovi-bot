@@ -24,11 +24,13 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arbiter::{
+use crate::executive::arbiter::{
     ActOutcome, ActionArbiter, ActionPort, ActionRejection, ActionResult, ExpressionOutcome,
 };
-use crate::event::{EventType, WorldEvent};
-use crate::planner::{ConversationTurnDirective, DecisionPlan, PlannerError, StateUpdateProposal};
+use crate::executive::plan::{
+    ConversationTurnDirective, DecisionPlan, PlannerError, StateUpdateProposal,
+};
+use crate::perception::event::{EventType, WorldEvent};
 use crate::runtime::{
     CognitiveRuntime, PlannedProcessingOutcome, ProcessingOutcome, RuntimeObservation,
 };
@@ -176,7 +178,7 @@ impl TurnReport {
             // "这一轮她说了什么" = 表达里**本轮产出**的那些。以前这个条件靠
             // `SendMessage` 这个变体表达，现在它是显式属性（台账 §6.2）——把判据
             // 留在这里，是为了让"主动接触不算本轮产出"这件事有一个地方写着。
-            let crate::intent::CognitiveIntent::Speak {
+            let crate::act::intent::CognitiveIntent::Speak {
                 content,
                 is_turn_output: true,
                 ..
@@ -187,7 +189,7 @@ impl TurnReport {
             let crossed_boundary = matches!(
                 action,
                 ActionResult::Executed {
-                    outcome: crate::arbiter::ActionOutcome::Expression(
+                    outcome: crate::executive::arbiter::ActionOutcome::Expression(
                         ExpressionOutcome::Delivered { .. }
                     ),
                     ..
@@ -216,7 +218,7 @@ fn initiative_outcome(
     actions: &[ActionResult],
 ) -> Option<InitiativeTurnOutcome> {
     for (intent, action) in plan.intents.iter().zip(actions.iter()) {
-        let crate::intent::CognitiveIntent::Speak {
+        let crate::act::intent::CognitiveIntent::Speak {
             target: crate::SpeakTarget::Person(person_id),
             is_turn_output: false,
             motive: Some(motive),
@@ -231,12 +233,14 @@ fn initiative_outcome(
         let delivered = match action {
             ActionResult::Executed {
                 outcome:
-                    crate::arbiter::ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                    crate::executive::arbiter::ActionOutcome::Expression(ExpressionOutcome::Delivered {
+                        ..
+                    }),
                 ..
             } => true,
             ActionResult::Executed {
                 outcome:
-                    crate::arbiter::ActionOutcome::Expression(
+                    crate::executive::arbiter::ActionOutcome::Expression(
                         ExpressionOutcome::DeliveryIndeterminate { .. },
                     ),
                 ..
@@ -744,7 +748,7 @@ fn autonomous_turn_should_retry(
 fn autonomous_action_needs_retry(actions: &[ActionResult]) -> bool {
     actions.iter().any(|action| match action {
         ActionResult::Executed {
-            outcome: crate::arbiter::ActionOutcome::Deferred { .. },
+            outcome: crate::executive::arbiter::ActionOutcome::Deferred { .. },
             ..
         } => true,
         ActionResult::Failed { error, .. } => error.retryable,
@@ -762,14 +766,14 @@ fn autonomous_action_needs_retry(actions: &[ActionResult]) -> bool {
         ActionResult::Noop
         | ActionResult::Executed {
             outcome:
-                crate::arbiter::ActionOutcome::Expression(ExpressionOutcome::Delivered { .. })
-                | crate::arbiter::ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. })
-                | crate::arbiter::ActionOutcome::Act(ActOutcome::ToolCompleted { .. })
-                | crate::arbiter::ActionOutcome::Act(ActOutcome::ToolFailed { .. })
+                crate::executive::arbiter::ActionOutcome::Expression(ExpressionOutcome::Delivered { .. })
+                | crate::executive::arbiter::ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate { .. })
+                | crate::executive::arbiter::ActionOutcome::Act(ActOutcome::ToolCompleted { .. })
+                | crate::executive::arbiter::ActionOutcome::Act(ActOutcome::ToolFailed { .. })
                 // 结果未知的**作为**和结果未知的**表达**一样不自动重放：动作可能
                 // 已经跑了。两者的载荷不同（"话可能说出去了" / "动作可能跑了"），
                 // 但对"要不要再来一次"的回答相同。
-                | crate::arbiter::ActionOutcome::Act(ActOutcome::Indeterminate { .. }),
+                | crate::executive::arbiter::ActionOutcome::Act(ActOutcome::Indeterminate { .. }),
             ..
         } => false,
     })
@@ -796,17 +800,19 @@ fn resolved_directive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::ActionScope;
-    use crate::arbiter::{
+    use crate::act::action::ActionScope;
+    use crate::act::intent::{CognitiveIntent, ToolNotificationPolicy};
+    use crate::adapter::ports::CoreServices;
+    use crate::executive::arbiter::{
         ActOutcome, ActionArbiterConfig, ActionOutcome, ActionResult, EnvironmentCapabilities,
         ExecutionTimer, ExpressionOutcome,
     };
-    use crate::event::{EventPriority, MessageContent, MessageReceivedEvent, WorldEventKind};
+    use crate::executive::plan::{DecisionDisposition, PlannerInput};
     use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
-    use crate::intent::{CognitiveIntent, ToolNotificationPolicy};
     use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
-    use crate::planner::{DecisionDisposition, PlannerInput};
-    use crate::ports::CoreServices;
+    use crate::perception::event::{
+        EventPriority, MessageContent, MessageReceivedEvent, WorldEventKind,
+    };
     use crate::runtime::RuntimeConfig;
     use chrono::Utc;
     use std::future::Future;
@@ -849,7 +855,7 @@ mod tests {
 
     #[test]
     fn autonomous_delivery_boundary_decides_retry() {
-        let receipt = crate::arbiter::ActionReceipt {
+        let receipt = crate::executive::arbiter::ActionReceipt {
             action_id: None,
             idempotency_key: None,
             admitted_at: Utc::now(),
@@ -1452,12 +1458,12 @@ mod tests {
                     .entries()
                     .iter()
                     .map(|entry| match &entry.payload {
-                        crate::working_memory::WorkingEntryPayload::Attempt(attempt) => {
+                        crate::state::working_memory::WorkingEntryPayload::Attempt(attempt) => {
                             attempt.tool().to_owned()
                         }
-                        crate::working_memory::WorkingEntryPayload::Observation(observation) => {
-                            observation.describe()
-                        }
+                        crate::state::working_memory::WorkingEntryPayload::Observation(
+                            observation,
+                        ) => observation.describe(),
                     })
                     .collect();
                 self.rounds
@@ -1751,7 +1757,7 @@ mod tests {
                 crate::ProactiveMotive::CheckIn,
                 crate::SpeakMedium::Message,
             ));
-        let receipt = || crate::arbiter::ActionReceipt {
+        let receipt = || crate::executive::arbiter::ActionReceipt {
             action_id: None,
             idempotency_key: None,
             admitted_at: Utc::now(),
@@ -1759,7 +1765,7 @@ mod tests {
         let executed = |outcome| {
             vec![ActionResult::Executed {
                 receipt: receipt(),
-                outcome: crate::arbiter::ActionOutcome::Expression(outcome),
+                outcome: crate::executive::arbiter::ActionOutcome::Expression(outcome),
             }]
         };
 
@@ -1809,7 +1815,7 @@ mod tests {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let delivered = || ActionResult::Executed {
-            receipt: crate::arbiter::ActionReceipt {
+            receipt: crate::executive::arbiter::ActionReceipt {
                 action_id: None,
                 idempotency_key: None,
                 admitted_at: Utc::now(),

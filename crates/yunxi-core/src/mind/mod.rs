@@ -123,6 +123,11 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub use self::ports::{
+    AgendaStore, BeliefStore, CuriosityStore, EpisodeStore, InterestStore, MindConsolidationStore,
+    MindDataErasure, MindDataErasureError, MindDataErasureFuture, MindServices, MindStoreError,
+    MindStoreFuture, OpenQuestionStore, PreferenceStore, SelfModelStore,
+};
 pub use crate::memory::consolidation::{
     AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
     ConsolidationPlan, ConsolidationResult, InterestOperation, InterestUpdateProposal, MindUpsert,
@@ -153,11 +158,6 @@ pub use in_memory::InMemoryMindStore;
 pub use interest::InterestTuning;
 pub use interest::{Interest, InterestId};
 pub use open_question::{OpenQuestion, OpenQuestionId, OpenQuestionStatus};
-pub use ports::{
-    AgendaStore, BeliefStore, CuriosityStore, EpisodeStore, InterestStore, MindConsolidationStore,
-    MindDataErasure, MindDataErasureError, MindDataErasureFuture, MindServices, MindStoreError,
-    MindStoreFuture, OpenQuestionStore, PreferenceStore, SelfModelStore,
-};
 pub use preference::{Preference, PreferenceId, PreferenceSource};
 pub use reflection::{
     ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue,

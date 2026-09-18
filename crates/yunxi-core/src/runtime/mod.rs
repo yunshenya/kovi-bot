@@ -1,4 +1,6 @@
-use crate::arbiter::{ActOutcome, ActionArbiter, ActionPort, ActionResult, ExpressionOutcome};
+use crate::executive::arbiter::{
+    ActOutcome, ActionArbiter, ActionPort, ActionResult, ExpressionOutcome,
+};
 mod invariants;
 
 #[cfg(test)]
@@ -9,10 +11,11 @@ use invariants::{
     validate_intent_targets,
 };
 
-use crate::attention::{AttentionResult, AttentionSystem};
-use crate::event::{
-    EventPriority, EventScope, EventType, EventValidationError, MAX_TOOL_RESULT_BYTES,
-    MAX_TOOL_RESULT_CHARS, WorldEvent, WorldEventKind,
+use crate::adapter::ports::CoreServices;
+use crate::executive::plan::{
+    DecisionPlan, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_PARTICIPANTS, Planner,
+    PlannerError, PlannerInput, PlannerOutputValidationError, PlannerStateSnapshot,
+    StateUpdateProposal,
 };
 use crate::executive::{
     DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag,
@@ -27,14 +30,13 @@ use crate::memory::{MemoryQuery, MemoryScope};
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
 };
-use crate::planner::{
-    DecisionPlan, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_PARTICIPANTS, Planner,
-    PlannerError, PlannerInput, PlannerOutputValidationError, PlannerStateSnapshot,
-    StateUpdateProposal,
+use crate::perception::attention::{AttentionResult, AttentionSystem};
+use crate::perception::event::{
+    EventPriority, EventScope, EventType, EventValidationError, MAX_TOOL_RESULT_BYTES,
+    MAX_TOOL_RESULT_CHARS, WorldEvent, WorldEventKind,
 };
-use crate::ports::CoreServices;
-use crate::state_transition::{event_person_id, planner_input_contains_open_loop};
-use crate::working_state::{
+use crate::state::transition::{event_person_id, planner_input_contains_open_loop};
+use crate::state::working::{
     StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };
 use chrono::{DateTime, Utc};
@@ -1209,11 +1211,14 @@ impl CognitiveRuntime {
             self.note_prediction_calibration(&resolved, observed, now);
             self.expectation_subjects.remove(&resolved.expectation.id);
 
-            let Some(outcome) = crate::working_memory::observation_outcome(resolved.status) else {
+            let Some(outcome) = crate::state::working_memory::observation_outcome(resolved.status)
+            else {
                 continue;
             };
-            let observation = crate::working_memory::WorkingObservation::new(
-                crate::working_memory::describe_expectation(&resolved.expectation.expected_event),
+            let observation = crate::state::working_memory::WorkingObservation::new(
+                crate::state::working_memory::describe_expectation(
+                    &resolved.expectation.expected_event,
+                ),
                 outcome,
             );
             match resolved.expectation.trace_root() {
@@ -1667,7 +1672,7 @@ impl CognitiveRuntime {
             .unwrap_or_default();
         if !elapsed.is_zero() {
             match self.cognitive.apply(
-                crate::cognitive_state::StateInput::Elapsed { elapsed },
+                crate::state::cognitive::StateInput::Elapsed { elapsed },
                 now,
                 crate::AffectTuning::default(),
             ) {
@@ -2242,7 +2247,7 @@ impl CognitiveRuntime {
             } => {
                 // 强化先于记账：抬不动那条记忆时痕迹仍要如实记下"又发生了一次"，
                 // 否则下一次还会照着同一个数再试。
-                let _ = crate::ports::MemoryStore::reinforce(
+                let _ = crate::adapter::ports::MemoryStore::reinforce(
                     services.memory.as_ref(),
                     scope,
                     memory_id,
@@ -2264,7 +2269,7 @@ impl CognitiveRuntime {
     ///
     /// 代价是有界的：只在**本来就要被丢掉**的那一分支上多读一次未结之事（上限
     /// 32 条），够扎眼的事件一次都不多花。抬起来的上限是 `Attend`，永远不会变成
-    /// `MustHandle`（见 [`crate::open_loop::escalate_attention`]）。
+    /// `MustHandle`（见 [`crate::motivation::open_loop::escalate_attention`]）。
     async fn attention_with_unfinished_business(
         &self,
         event: &WorldEvent,
@@ -2304,7 +2309,7 @@ impl CognitiveRuntime {
             now,
             self.expression.parameters().open_loop,
         );
-        let lifted = crate::open_loop::escalate_attention(attention, &activations);
+        let lifted = crate::motivation::open_loop::escalate_attention(attention, &activations);
         // **念头也抬一档。** 这里只算得起"便宜的那部分"状态（被激活的未结之事 +
         // 还没消化的预测误差 + 她此刻的情绪）：记忆与目标要读库，那是装上下文时的
         // 事。够用——把一条本来会被丢掉的旁听消息抬起来的，正是这两样东西。
@@ -3641,7 +3646,7 @@ impl CognitiveRuntime {
             // It applies to **acts** only. Expression (and Core's own state)
             // is exempt by name — see `ActionClass` — so the reply that answers
             // the person talking to her is never the thing the ceiling kills.
-            if let crate::action::ActionClass::Act { tool_name } = proposed.classify()
+            if let crate::act::action::ActionClass::Act { tool_name } = proposed.classify()
                 && let Some(effect) = arbiter.config().capabilities.effect_of(tool_name)
                 && !effect.within(round_effect_ceiling)
             {
@@ -3651,7 +3656,9 @@ impl CognitiveRuntime {
                         "tool `{tool_name}` reaches {effect:?}, beyond this task's ceiling"
                     ),
                 });
-                if let Some(attempt) = crate::working_memory::attempt_from_intent(intent, &result) {
+                if let Some(attempt) =
+                    crate::state::working_memory::attempt_from_intent(intent, &result)
+                {
                     let changes = self.cognitive.update_task(
                         planner_event.trace().root_event_id(),
                         crate::TaskUpdate::Attempts(std::slice::from_ref(&attempt)),
@@ -3707,7 +3714,7 @@ impl CognitiveRuntime {
                     ..
                 }
             ) || replay_terminal
-                == Some(crate::arbiter::AdmittedTerminal::Succeeded);
+                == Some(crate::executive::arbiter::AdmittedTerminal::Succeeded);
             let delivery_indeterminate = matches!(
                 &result,
                 ActionResult::Executed {
@@ -3717,7 +3724,7 @@ impl CognitiveRuntime {
                     ..
                 }
             ) || replay_terminal
-                == Some(crate::arbiter::AdmittedTerminal::Indeterminate);
+                == Some(crate::executive::arbiter::AdmittedTerminal::Indeterminate);
             let terminal_non_success = delivery_indeterminate
                 || matches!(
                     &result,
@@ -3737,7 +3744,7 @@ impl CognitiveRuntime {
                         ..
                     }
                 )
-                || replay_terminal == Some(crate::arbiter::AdmittedTerminal::Failed);
+                || replay_terminal == Some(crate::executive::arbiter::AdmittedTerminal::Failed);
             // 只有"真的往人面前送"的那个动作才决定这条到期线索结不结。
             //
             // 两半都要按这条判据：工具成功不是投递成功（它之后还有一轮可见回复，
@@ -3797,7 +3804,9 @@ impl CognitiveRuntime {
             // derived event observed inline, so batching every attempt to the
             // end of the round would file an expectation ahead of the call that
             // caused it.
-            if let Some(attempt) = crate::working_memory::attempt_from_intent(intent, &result) {
+            if let Some(attempt) =
+                crate::state::working_memory::attempt_from_intent(intent, &result)
+            {
                 let changes = self.cognitive.update_task(
                     planner_event.trace().root_event_id(),
                     crate::TaskUpdate::Attempts(std::slice::from_ref(&attempt)),
@@ -3814,9 +3823,9 @@ impl CognitiveRuntime {
             && let Some(memory) = self.cognitive.task(planner_event.trace().root_event_id())
             && let Some((tool, run)) = memory.stuck_on()
         {
-            let note = crate::working_memory::WorkingObservation::new(
+            let note = crate::state::working_memory::WorkingObservation::new(
                 format!("工具 `{tool}` 已经连续失败 {run} 次"),
-                crate::working_memory::WorkingObservationOutcome::Violated,
+                crate::state::working_memory::WorkingObservationOutcome::Violated,
             );
             let changes = self.cognitive.update_task(
                 planner_event.trace().root_event_id(),
@@ -4431,7 +4440,7 @@ impl CognitiveRuntime {
         if changes.is_empty() {
             return;
         }
-        let described = crate::cognitive_state::describe_changes(changes);
+        let described = crate::state::cognitive::describe_changes(changes);
         if self.transition_log.len() >= MAX_TRANSITION_LOG {
             self.transition_log.pop_front();
         }
@@ -4877,12 +4886,12 @@ fn trusted_action_actor(event: &WorldEvent) -> Option<crate::PersonId> {
 
 fn duplicate_action_already_succeeded(
     result: &ActionResult,
-    terminal: Option<crate::arbiter::AdmittedTerminal>,
+    terminal: Option<crate::executive::arbiter::AdmittedTerminal>,
 ) -> bool {
     matches!(
         result,
         ActionResult::Rejected(crate::ActionRejection::Duplicate { .. })
-    ) && terminal == Some(crate::arbiter::AdmittedTerminal::Succeeded)
+    ) && terminal == Some(crate::executive::arbiter::AdmittedTerminal::Succeeded)
 }
 
 fn action_result_event(
@@ -5543,7 +5552,7 @@ mod tests {
                     .collect();
                 intents.push(crate::CognitiveIntent::reply(
                     self.conversation_id,
-                    crate::event::MessageContent::text("先说一句"),
+                    crate::perception::event::MessageContent::text("先说一句"),
                 ));
                 Ok(crate::DecisionPlan {
                     disposition: crate::DecisionDisposition::Reply,
@@ -5714,10 +5723,10 @@ mod tests {
                     disposition: crate::DecisionDisposition::Reply,
                     intents: vec![crate::CognitiveIntent::reply(
                         self.conversation_id,
-                        crate::event::MessageContent::text("先说一句"),
+                        crate::perception::event::MessageContent::text("先说一句"),
                     )],
                     state_updates: Vec::new(),
-                    expectations: vec![crate::planner::PlanExpectation::ExpectEvent {
+                    expectations: vec![crate::executive::plan::PlanExpectation::ExpectEvent {
                         event_type: crate::EventType::MessageSent,
                         within_secs: 60,
                     }],
@@ -5795,13 +5804,13 @@ mod tests {
                         },
                         crate::CognitiveIntent::reply(
                             conversation_id,
-                            crate::event::MessageContent::text("先说一句"),
+                            crate::perception::event::MessageContent::text("先说一句"),
                         ),
                     ],
                     state_updates: Vec::new(),
                     // The plan declares what should follow: the message it is
                     // about to send should go out.
-                    expectations: vec![crate::planner::PlanExpectation::ExpectEvent {
+                    expectations: vec![crate::executive::plan::PlanExpectation::ExpectEvent {
                         event_type: crate::EventType::MessageSent,
                         within_secs: 60,
                     }],
@@ -6552,7 +6561,9 @@ mod tests {
                     }],
                     state_updates: Vec::new(),
                     expectations: Vec::new(),
-                    goal: Some(crate::planner::PlanGoal::new("查清楚这件事").expect("valid goal")),
+                    goal: Some(
+                        crate::executive::plan::PlanGoal::new("查清楚这件事").expect("valid goal"),
+                    ),
                 })
             })
         }
@@ -7065,17 +7076,20 @@ mod tests {
         duplicate_action_already_succeeded, message_sent_event, tool_follow_up_event,
         validate_intent_targets,
     };
-    use crate::arbiter::{
+    use crate::adapter::ports::{
+        AffectStore, AffectStoreFuture, CoreServices, GoalStore, GoalStoreFuture, MemoryStore,
+        MemoryStoreFuture, OpenLoopStore, OpenLoopStoreFuture, RelationStore, RelationStoreError,
+        RelationStoreFuture,
+    };
+    use crate::executive::arbiter::{
         ActOutcome, ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort, ActionReceipt,
         ActionRejection, ActionResult, EnvironmentCapabilities, ExecutionTimer, ExpressionOutcome,
         PortAnswer,
     };
-    use crate::event::{
-        EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
-        InteractionCuesObservedEvent, MessageContent, MessageReceivedEvent, WorldEvent,
-        WorldEventKind,
+    use crate::executive::plan::{
+        AffectState, DecisionDisposition, DecisionPlan, InteractionCues, Planner, PlannerError,
+        PlannerInput, RelationState, StateUpdateProposal,
     };
-    use crate::goal::{Goal, GoalDraft, GoalKind};
     use crate::identity::{
         ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, Owner, PersonId,
     };
@@ -7085,15 +7099,12 @@ mod tests {
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
     use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
-    use crate::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
-    use crate::planner::{
-        AffectState, DecisionDisposition, DecisionPlan, InteractionCues, Planner, PlannerError,
-        PlannerInput, RelationState, StateUpdateProposal,
-    };
-    use crate::ports::{
-        AffectStore, AffectStoreFuture, CoreServices, GoalStore, GoalStoreFuture, MemoryStore,
-        MemoryStoreFuture, OpenLoopStore, OpenLoopStoreFuture, RelationStore, RelationStoreError,
-        RelationStoreFuture,
+    use crate::motivation::goal::{Goal, GoalDraft, GoalKind};
+    use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
+    use crate::perception::event::{
+        EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
+        InteractionCuesObservedEvent, MessageContent, MessageReceivedEvent, WorldEvent,
+        WorldEventKind,
     };
     use crate::{DecisionActionKind, ExecutiveScope, ToolNotificationPolicy};
     use chrono::Utc;
@@ -7607,7 +7618,7 @@ mod tests {
                 Ok(DecisionPlan::new(DecisionDisposition::Reply)
                     .with_intent(crate::CognitiveIntent::reply(
                         conversation_id,
-                        crate::event::MessageContent::text("提醒你一下"),
+                        crate::perception::event::MessageContent::text("提醒你一下"),
                     ))
                     .with_intent(crate::CognitiveIntent::use_tool(
                         "calculator",
@@ -9446,11 +9457,11 @@ mod tests {
         });
         assert!(duplicate_action_already_succeeded(
             &result,
-            Some(crate::arbiter::AdmittedTerminal::Succeeded)
+            Some(crate::executive::arbiter::AdmittedTerminal::Succeeded)
         ));
         assert!(!duplicate_action_already_succeeded(
             &result,
-            Some(crate::arbiter::AdmittedTerminal::Failed)
+            Some(crate::executive::arbiter::AdmittedTerminal::Failed)
         ));
     }
 
@@ -12925,7 +12936,7 @@ mod tests {
             runtime.process_next().await,
             Some(ProcessingOutcome::RejectedState {
                 event,
-                error: crate::working_state::WorkingStateError::ConversationKindMismatch,
+                error: crate::state::working::WorkingStateError::ConversationKindMismatch,
             }) if event.id() == event_id
         ));
     }
@@ -13780,14 +13791,14 @@ mod tests {
             _scopes: &'a [crate::MemoryScope],
             _since: chrono::DateTime<Utc>,
             _limit: usize,
-        ) -> crate::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
             Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
         }
 
         fn upsert<'a>(
             &'a self,
             trace: &'a crate::MemoryTrace,
-        ) -> crate::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
@@ -13801,7 +13812,7 @@ mod tests {
             &self,
             _scope: crate::MemoryScope,
             key: &str,
-        ) -> crate::ports::MemoryTraceStoreFuture<'_, bool> {
+        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'_, bool> {
             let key = key.to_owned();
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
@@ -13814,7 +13825,7 @@ mod tests {
         fn delete_scopes<'a>(
             &'a self,
             scopes: &'a [crate::MemoryScope],
-        ) -> crate::ports::MemoryTraceStoreFuture<'a, usize> {
+        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, usize> {
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
                 let before = traces.len();
@@ -13940,14 +13951,15 @@ mod tests {
                 _scopes: &'a [crate::MemoryScope],
                 _since: chrono::DateTime<Utc>,
                 _limit: usize,
-            ) -> crate::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>>
+            {
                 Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
             }
 
             fn upsert<'a>(
                 &'a self,
                 trace: &'a crate::MemoryTrace,
-            ) -> crate::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
                     traces.retain(|existing| existing.key() != trace.key());
@@ -13960,7 +13972,7 @@ mod tests {
                 &self,
                 _scope: crate::MemoryScope,
                 key: &str,
-            ) -> crate::ports::MemoryTraceStoreFuture<'_, bool> {
+            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'_, bool> {
                 let key = key.to_owned();
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
@@ -13973,7 +13985,7 @@ mod tests {
             fn delete_scopes<'a>(
                 &'a self,
                 scopes: &'a [crate::MemoryScope],
-            ) -> crate::ports::MemoryTraceStoreFuture<'a, usize> {
+            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, usize> {
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
                     let before = traces.len();
@@ -13993,7 +14005,7 @@ mod tests {
             fn remember<'a>(
                 &'a self,
                 draft: &'a MemoryDraft,
-            ) -> crate::ports::MemoryStoreFuture<'a, Memory> {
+            ) -> crate::adapter::ports::MemoryStoreFuture<'a, Memory> {
                 Box::pin(async move {
                     Memory::from_draft(crate::MemoryId::new(), draft, Utc::now()).map_err(|error| {
                         crate::MemoryStoreError::InvalidRequest {
@@ -14006,7 +14018,7 @@ mod tests {
             fn recall<'a>(
                 &'a self,
                 _query: &'a MemoryQuery,
-            ) -> crate::ports::MemoryStoreFuture<'a, Vec<Memory>> {
+            ) -> crate::adapter::ports::MemoryStoreFuture<'a, Vec<Memory>> {
                 Box::pin(async { Ok(Vec::new()) })
             }
 
@@ -14014,7 +14026,7 @@ mod tests {
                 &self,
                 _scope: crate::MemoryScope,
                 _id: crate::MemoryId,
-            ) -> crate::ports::MemoryStoreFuture<'_, bool> {
+            ) -> crate::adapter::ports::MemoryStoreFuture<'_, bool> {
                 Box::pin(async { Ok(false) })
             }
 
@@ -14023,7 +14035,7 @@ mod tests {
                 _scope: crate::MemoryScope,
                 id: crate::MemoryId,
                 gain: u8,
-            ) -> crate::ports::MemoryStoreFuture<'_, bool> {
+            ) -> crate::adapter::ports::MemoryStoreFuture<'_, bool> {
                 Box::pin(async move {
                     self.reinforcements
                         .lock()
@@ -15702,7 +15714,7 @@ mod tests {
     /// 同一句话、同一套运行时，只有"她名下有没有那件未结之事"不同。
     ///
     /// 上限也一并钉住：抬起来的是 `Attend`，不是 `MustHandle`——"她有件没做完
-    /// 的事"永远不等于"这话是冲她说的"（见 `crate::open_loop::escalate_attention`）。
+    /// 的事"永远不等于"这话是冲她说的"（见 `crate::motivation::open_loop::escalate_attention`）。
     #[tokio::test]
     async fn an_ambient_message_about_unfinished_business_is_not_dropped_at_the_gate() {
         let conversation_id = ConversationId::new();
@@ -15934,7 +15946,7 @@ mod tests {
         .expect("runtime builds");
         runtime
             .cognitive
-            .hydrate_affect(crate::planner::AffectState {
+            .hydrate_affect(crate::executive::plan::AffectState {
                 valence: -0.9,
                 arousal: 0.9,
                 social_energy: 0.2,
@@ -16127,7 +16139,7 @@ mod tests {
             Utc::now(),
             crate::EventScope::Global,
             EventPriority::Normal,
-            WorldEventKind::ToolCompleted(crate::event::ToolCompletedEvent {
+            WorldEventKind::ToolCompleted(crate::perception::event::ToolCompletedEvent {
                 operation: "time.now".to_owned(),
                 output: "2026-09-17".to_owned(),
                 requires_follow_up: false,
@@ -16270,11 +16282,11 @@ mod tests {
         // 而且它真的改变判定：同一句话、同一份状态，只有门槛不同。
         let event = crate::WorldEvent::message_received(
             crate::EventPriority::Normal,
-            crate::event::MessageReceivedEvent {
+            crate::perception::event::MessageReceivedEvent {
                 message_id: crate::MessageId::new(),
                 conversation_id: ConversationId::new(),
                 sender: PersonId::new(),
-                content: crate::event::MessageContent::text("在吗"),
+                content: crate::perception::event::MessageContent::text("在吗"),
                 reply_to: None,
                 timestamp: Utc::now(),
                 conversation_kind: crate::ConversationKind::Direct,
@@ -16293,7 +16305,7 @@ mod tests {
                         event: &event,
                         attention: crate::AttentionSystem.evaluate(&event),
                     },
-                    affect: crate::planner::AffectState::default(),
+                    affect: crate::executive::plan::AffectState::default(),
                     personality: None,
                     self_assurance: crate::SelfAssessment::steady(),
                     relation: None,

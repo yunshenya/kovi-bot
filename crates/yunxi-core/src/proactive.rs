@@ -948,7 +948,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::planner::AffectState;
+    use crate::executive::plan::AffectState;
     use chrono::Utc;
 
     /// 用例走**与生产同一个入口**：回合里那两步投影——先问"哪条理由成立"

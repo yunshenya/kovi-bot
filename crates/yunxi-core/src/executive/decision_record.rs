@@ -1,8 +1,8 @@
 //! Bounded decision metadata. No prompt or hidden reasoning is retained.
 
 use super::DecisionRecordId;
+use crate::executive::plan::DecisionDisposition;
 use crate::model::{CognitiveTier, IntrinsicModelVersion};
-use crate::planner::DecisionDisposition;
 use crate::{ActionId, EventId};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};

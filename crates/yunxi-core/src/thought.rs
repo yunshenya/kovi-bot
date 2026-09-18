@@ -30,11 +30,11 @@
 //! 而不是"每个 tick 生成一段内心戏"——那既贵又假：真正的念头来自她记得什么、
 //! 在等什么、刚被什么打脸，而不是来自一次采样。
 
-use crate::attention::{AttentionDisposition, AttentionReason, AttentionResult};
-use crate::goal::Goal;
+use crate::executive::plan::AffectState;
 use crate::memory::Memory;
-use crate::open_loop::OpenLoopActivation;
-use crate::planner::AffectState;
+use crate::motivation::goal::Goal;
+use crate::motivation::open_loop::OpenLoopActivation;
+use crate::perception::attention::{AttentionDisposition, AttentionReason, AttentionResult};
 use crate::prediction::PredictionError;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -248,7 +248,7 @@ impl Thought {
     ///
     /// 深度是父节点的 +1，寿命跟着父节点走（父念头过期，链上的一切都不再算数）。
     /// 能不能长出来由调用方那四道闸门决定，见
-    /// [`crate::cognitive_tick::may_derive_thought`]。
+    /// [`crate::state::tick::may_derive_thought`]。
     pub fn derived_from(
         parent: &Thought,
         subject: impl Into<String>,
@@ -324,7 +324,7 @@ impl Thought {
             .signed_duration_since(self.created_at)
             .to_std()
             .unwrap_or_default();
-        let retention = crate::planner::exponential_retention(
+        let retention = crate::executive::plan::exponential_retention(
             elapsed,
             tuning.half_life.as_seconds_f64().max(1.0),
         ) as f32;
@@ -601,7 +601,7 @@ pub fn think(input: &ThinkInput<'_>, tuning: ThoughtTuning) -> ThoughtSet {
 /// **从已有念头里再想一层**——把两件正在想的事连起来。
 ///
 /// 这是唯一允许"念头生念头"的地方，也是它必须被拦住的地方。四道闸门一起判
-/// （[`crate::cognitive_tick::may_derive_thought`]）：深度没到顶、父念头够抓人、
+/// （[`crate::state::tick::may_derive_thought`]）：深度没到顶、父念头够抓人、
 /// 这一拍还有条数额度、父念头还没过期。额度用尽即刻返回，**不"再想一会儿"**。
 ///
 /// 新念头比父念头轻（[`ThoughtTuning::derivation_gain`]）：顺着想下去该越来越淡，
@@ -611,14 +611,14 @@ pub fn think_deeper(
     thoughts: &ThoughtSet,
     now: DateTime<Utc>,
     tuning: ThoughtTuning,
-    budget: crate::cognitive_tick::TickBudget,
-    spend: &mut crate::cognitive_tick::TickSpend,
+    budget: crate::state::tick::TickBudget,
+    spend: &mut crate::state::tick::TickSpend,
 ) -> Vec<Thought> {
     let list = thoughts.iter().collect::<Vec<_>>();
     let mut derived = Vec::new();
     for (index, parent) in list.iter().enumerate() {
         for other in list.iter().skip(index + 1) {
-            if !crate::cognitive_tick::may_derive_thought(
+            if !crate::state::tick::may_derive_thought(
                 parent,
                 parent.depth(),
                 budget,
@@ -656,7 +656,7 @@ pub fn think_deeper(
 
 /// **念头把这一轮的知觉抬一档。**
 ///
-/// 与未结之事那条（[`crate::open_loop::escalate_attention`]）同一条界线：
+/// 与未结之事那条（[`crate::motivation::open_loop::escalate_attention`]）同一条界线：
 ///
 /// - **只抬不压**：已经在 `Attend` / `MustHandle` 的原样返回；
 /// - **最多抬到 `Attend`**：念头永远不产出 `MustHandle`——"她在想这件事"不是
@@ -777,7 +777,7 @@ mod tests {
             observed: crate::prediction::ObservedReality::Nothing,
             correlation: crate::prediction::PredictionCorrelation {
                 expectation_id: crate::executive::ExpectationId::new(),
-                action_id: crate::action::ActionId::new(),
+                action_id: crate::act::action::ActionId::new(),
                 trace_root: None,
             },
             outcome_label: "他会回话".to_owned(),
@@ -825,9 +825,9 @@ mod tests {
         let errors = vec![error(0.8)];
         let goal = Goal::from_draft(
             GoalId::new(),
-            &crate::goal::GoalDraft::new(
+            &crate::motivation::goal::GoalDraft::new(
                 crate::Owner::Global,
-                crate::goal::GoalKind::Personal,
+                crate::motivation::goal::GoalKind::Personal,
                 "把那本书写完",
             )
             .expect("draft"),
@@ -1069,7 +1069,7 @@ mod tests {
     /// 链条断在那里；就算深度没到，条数预算也会把这一拍封顶。
     #[test]
     fn derived_thoughts_stop_at_the_depth_limit_and_the_budget() {
-        use crate::cognitive_tick::{TickBudget, TickKind, TickSpend};
+        use crate::state::tick::{TickBudget, TickKind, TickSpend};
         let tuning = ThoughtTuning::default();
         let now = now();
         let mut set = ThoughtSet::new();
@@ -1138,7 +1138,7 @@ mod tests {
     /// **够不着门槛、或已经过期的念头都不会再往外长。**
     #[test]
     fn faint_or_expired_thoughts_do_not_spawn_more() {
-        use crate::cognitive_tick::{TickBudget, TickKind, TickSpend};
+        use crate::state::tick::{TickBudget, TickKind, TickSpend};
         let tuning = ThoughtTuning::default();
         let now = now();
         let mut set = ThoughtSet::new();

@@ -20,19 +20,19 @@ pub use crate::state::relation::{
     drift_relation_state, relation_evidence_nudge,
 };
 
-use crate::arbiter::ActionCapability;
-use crate::arbiter::ActionDescriptor;
-use crate::event::WorldEvent;
+use crate::act::intent::{CognitiveIntent, IntentValidationError};
 use crate::executive::ExecutiveSnapshot;
-use crate::goal::{Goal, GoalDraft};
+use crate::executive::arbiter::ActionCapability;
+use crate::executive::arbiter::ActionDescriptor;
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, ConversationMember, GoalId, OpenLoopId};
-use crate::intent::{CognitiveIntent, IntentValidationError};
 use crate::memory::Memory;
 use crate::mind::{MindSnapshot, MindValidationError};
-use crate::open_loop::{OpenLoop, OpenLoopDraft};
-use crate::working_memory::PlannerWorkingMemory;
-use crate::working_state::ConversationSnapshot;
+use crate::motivation::goal::{Goal, GoalDraft};
+use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft};
+use crate::perception::event::WorldEvent;
+use crate::state::working::ConversationSnapshot;
+use crate::state::working_memory::PlannerWorkingMemory;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1258,8 +1258,8 @@ fn validate_topic(topic: &str) -> Result<(), PlannerOutputValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{EventPriority, EventScope, MessageReceivedEvent};
     use crate::identity::PersonId;
+    use crate::perception::event::{EventPriority, EventScope, MessageReceivedEvent};
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

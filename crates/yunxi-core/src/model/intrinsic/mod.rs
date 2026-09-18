@@ -11,9 +11,9 @@ mod text;
 mod tokenizer;
 mod vision;
 
-use crate::event::{AttachmentKind, WorldEventKind};
+use crate::executive::plan::{DecisionDisposition, PlannerInput, PlannerOutput};
 use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
-use crate::planner::{DecisionDisposition, PlannerInput, PlannerOutput};
+use crate::perception::event::{AttachmentKind, WorldEventKind};
 use crate::{CognitiveIntent, MessageContent};
 use std::sync::Arc;
 

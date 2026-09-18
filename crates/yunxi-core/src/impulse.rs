@@ -163,7 +163,7 @@ impl ExpressionImpulse {
 ///
 /// 它是一份**投影**（由 [`ExpressionAssessment::disposition`] 当场从冲动与决定
 /// 算出来），不是第二套决策：这里没有独立状态，也就没有第二个真相。名字不叫
-/// `ExpressionOutcome` 是因为那个名字已经归 [`crate::arbiter::ExpressionOutcome`]
+/// `ExpressionOutcome` 是因为那个名字已经归 [`crate::executive::arbiter::ExpressionOutcome`]
 /// ——"这条表达最后投出去了没有"，是下游的另一个问题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

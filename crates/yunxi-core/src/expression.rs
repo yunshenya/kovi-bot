@@ -487,20 +487,20 @@ fn motive_of(input: &ExpressionInput<'_>, impulse: &ExpressionImpulse) -> Expres
 
 #[cfg(test)]
 mod tests {
-    use crate::attention::AttentionResult;
-    use crate::event::WorldEventKind;
-    use crate::open_loop::{OpenLoopActivation, OpenLoopTuning};
-    use crate::planner::{AffectState, RelationState};
+    use crate::executive::plan::{AffectState, RelationState};
+    use crate::motivation::open_loop::{OpenLoopActivation, OpenLoopTuning};
+    use crate::perception::attention::AttentionResult;
+    use crate::perception::event::WorldEventKind;
     use chrono::Utc;
 
     use super::*;
     use crate::SelfAssessment;
-    use crate::event::{
-        EventPriority, EventScope, MessageContent, MessageReceivedEvent, WorldEvent,
-    };
     use crate::identity::Owner;
     use crate::identity::{MessageId, PersonId};
-    use crate::open_loop::{OpenLoop, OpenLoopKind};
+    use crate::motivation::open_loop::{OpenLoop, OpenLoopKind};
+    use crate::perception::event::{
+        EventPriority, EventScope, MessageContent, MessageReceivedEvent, WorldEvent,
+    };
 
     fn message_event(
         kind: crate::ConversationKind,
