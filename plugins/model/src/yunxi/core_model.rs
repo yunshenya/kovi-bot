@@ -8933,10 +8933,10 @@ mod tests {
         take_task_declaration, task_declare_tool_spec,
     };
     use super::{
-        CORE_ADDRESSED_RELATION_INSTRUCTION, RelationToolOffer, addressed_turn,
-        answers_a_source_message, default_autonomous_directive, defer_unroutable_due,
-        deterministic_route_fallback, drop_internal_decision_sentences, due_reply_target,
-        eligible_mind_candidates, explicit_message_batch_needs_repair,
+        CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
+        addressed_turn, answers_a_source_message, default_autonomous_directive,
+        defer_unroutable_due, deterministic_route_fallback, drop_internal_decision_sentences,
+        due_reply_target, eligible_mind_candidates, explicit_message_batch_needs_repair,
         explicit_message_count_for_event, explicit_message_count_for_input,
         explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
         group_reply_gap_secs_for_sender, insert_persona_context, interaction_cue_updates,
