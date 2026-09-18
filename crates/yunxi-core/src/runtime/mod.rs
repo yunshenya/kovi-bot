@@ -698,7 +698,9 @@ pub struct CognitiveRuntime {
     /// 最近几拍的账（有界）。诊断面读它回答"她安静的时候到底做了什么"。
     tick_log: std::collections::VecDeque<crate::TickReport>,
     /// **她自己按节拍想出来的念头**：离线时生成，下一轮跟着进上下文。
-    offline_thoughts: crate::ThoughtSet,
+    ///
+    /// 按归属分开存，所以擦除清得掉、装配拦得住（见 [`OfflineThoughts`]）。
+    offline_thoughts: OfflineThoughts,
     /// 最近见过的未结之事归属（有界）：复盘那一拍按它去查她手上有什么没做完的。
     tick_owners: std::collections::VecDeque<crate::Owner>,
     /// 宿主声明的"哪些工具属于同一片"，用来把校准记在更大的一片上。
@@ -774,33 +776,149 @@ struct DataErasureState {
     blocked_conversations: HashSet<ConversationId>,
 }
 
-/// 一次擦除请求要点掉哪些预测误差作用域。
+/// 一次擦除请求要点掉哪些**归属**。
 ///
-/// **集中在一处**，因为"擦除范围"是一个判据而不是一串复制粘贴：漏掉一个作用域
-/// 不会报错，只会让那个范围的误差继续留在账本里影响她的下一轮判断。人那一支带上
-/// 他的直接会话作用域（会话级预期登记在会话作用域下，见 `register_conversation_expectation`）；
+/// **集中在一处**，因为"擦除范围"是一个判据而不是一串复制粘贴：漏掉一个归属
+/// 不会报错，只会让那个范围的痕迹继续留在她的状态里影响下一轮。人那一支带上他的
+/// 直接会话（会话级预期登记在会话作用域下，见 `register_conversation_expectation`）；
 /// 会话那一支只点会话。共享群聊不在请求里，与工作状态的清洗口径一致：
 /// 共享会话里的历史是共同经历，不是某一个人的痕迹。
-fn erasure_scopes(
+fn erasure_owners(
     person_id: Option<PersonId>,
     conversation_ids: impl Iterator<Item = ConversationId>,
-) -> Vec<crate::ExecutiveScope> {
-    let mut scopes = Vec::new();
+) -> Vec<crate::Owner> {
+    let mut owners = Vec::new();
     if let Some(person_id) = person_id {
-        scopes.push(crate::ExecutiveScope::Person { person_id });
+        owners.push(crate::Owner::Person(person_id));
     }
-    scopes.extend(
-        conversation_ids
-            .map(|conversation_id| crate::ExecutiveScope::Conversation { conversation_id }),
-    );
-    scopes
+    owners.extend(conversation_ids.map(crate::Owner::Conversation));
+    owners
+}
+
+/// 同一份归属清单折成预测误差作用域（[`erasure_owners`] 的另一种写法）。
+///
+/// 两个域共用一张清单而不是各写一份：口径一旦分叉，就会出现"擦干净了这个域、
+/// 另一个域还留着"的静默半擦。
+fn erasure_scopes(owners: &[crate::Owner]) -> Vec<crate::ExecutiveScope> {
+    owners
+        .iter()
+        .filter_map(|owner| match owner {
+            crate::Owner::Person(person_id) => Some(crate::ExecutiveScope::Person {
+                person_id: *person_id,
+            }),
+            crate::Owner::Conversation(conversation_id) => {
+                Some(crate::ExecutiveScope::Conversation {
+                    conversation_id: *conversation_id,
+                })
+            }
+            crate::Owner::Global => None,
+        })
+        .collect()
+}
+
+/// **离线想出来的念头，按归属分开存。**
+///
+/// 它存在的唯一理由是"她安静的时候没有闲着，想的事下一轮该跟着进去"。但念头正文是
+/// **从被召回的记忆里抄来的原文**（`thought.rs` 里 `MemoryRecall` 那一支），所以它
+/// 必须回答"这是谁的事"：
+///
+/// - **擦除要按它清。** 此前只有一个全局 `ThoughtSet`，擦除只清认知状态与预测账本，
+///   于是被删会话的原文折成的念头在擦除之后仍然进**任意**会话的提示词——跨会话的
+///   隐私泄漏，而且念头寿命默认 3 小时，不是一眨眼就过去。
+/// - **装配要按它过滤。** 同一个人的两段关系之间也不该串：会话 A 的念头不该出现在
+///   会话 B 的回合里（见 `visible_offline_owners`）。
+///
+/// 归属用与目标/未结之事同一个 [`crate::Owner`]，取值来自想它的那一拍的归属
+/// （`tick_owner`）——那正是"这是谁的事"在这套代码里唯一的定义。
+#[derive(Debug, Default)]
+struct OfflineThoughts {
+    by_owner: HashMap<crate::Owner, crate::ThoughtSet>,
+}
+
+impl OfflineThoughts {
+    fn insert(
+        &mut self,
+        owner: crate::Owner,
+        thought: crate::Thought,
+        now: DateTime<Utc>,
+        tuning: crate::ThoughtTuning,
+    ) {
+        self.by_owner
+            .entry(owner)
+            .or_default()
+            .insert(thought, now, tuning);
+    }
+
+    /// 把过期的那几条请出去；一个归属一条不剩就把那一格也删掉。
+    ///
+    /// 删空格子不只是省内存：`visible` 按归属取值，留着空集合会让"这个归属有没有
+    /// 念头"这件事因为一次过期而变得不可读。
+    fn retain_alive(&mut self, now: DateTime<Utc>) {
+        self.by_owner.retain(|_, set| {
+            set.retain_alive(now);
+            !set.is_empty()
+        });
+    }
+
+    /// 擦除：这几档归属的念头一条不留。
+    fn purge(&mut self, owners: &[crate::Owner]) {
+        self.by_owner.retain(|owner, _| !owners.contains(owner));
+    }
+
+    /// 这一轮看得见的那几批（按归属取，不在清单里的连读都不读）。
+    fn visible<'a>(
+        &'a self,
+        owners: &'a [crate::Owner],
+    ) -> impl Iterator<Item = &'a crate::Thought> {
+        owners
+            .iter()
+            .filter_map(|owner| self.by_owner.get(owner))
+            .flat_map(|set| set.iter())
+    }
+
+    /// 全部归属合计几条（诊断面用；装配用 [`Self::visible`]）。
+    fn len(&self) -> usize {
+        self.by_owner.values().map(crate::ThoughtSet::len).sum()
+    }
+
+    /// 全部归属的所有念头（诊断面用；装配用 [`Self::visible`]）。
+    fn iter(&self) -> impl Iterator<Item = &crate::Thought> {
+        self.by_owner.values().flat_map(|set| set.iter())
+    }
+}
+
+/// 这一轮**看得见**哪些归属的离线念头。
+///
+/// 判据与同一个函数里未结之事、目标的读法一致（`owner == open_loop_owner_for_event`，
+/// 额外的那一档只在私人回合里展开）：念头不是"她自己的状态"，它正文就是被召回记忆的
+/// 原文，所以跨作用域端出去等于把一段私聊放进另一个会话的提示词里。`Global` 的念头
+/// 不存在——`tick_owner` 会跳过它，那一拍根本不落念头。
+fn visible_offline_owners(event: &WorldEvent, person_id: Option<PersonId>) -> Vec<crate::Owner> {
+    let mut owners = Vec::new();
+    let owner = open_loop_owner_for_event(event);
+    if !owner.is_global() {
+        owners.push(owner);
+    }
+    if let Some(person_id) = person_id
+        && owner != crate::Owner::Person(person_id)
+        && event_is_private_to(event, person_id)
+    {
+        owners.push(crate::Owner::Person(person_id));
+    }
+    owners
 }
 
 impl DataErasureState {
+    /// # 擦除的三个读者
+    ///
+    /// `cognitive` / `predictions` / `offline_thoughts` 是同一份"这个人的痕迹"
+    /// 的三个落点，**必须同批清**。第三个此前不在参数里，于是被删会话的原文以
+    /// 一条念头的形式活在提示词里——见 [`OfflineThoughts`]。
     fn begin(
         &mut self,
         cognitive: &mut crate::CognitiveState,
         predictions: &mut crate::ExpectationLedger,
+        offline_thoughts: &mut OfflineThoughts,
         now: DateTime<Utc>,
         person_id: PersonId,
         conversation_ids: Vec<ConversationId>,
@@ -829,17 +947,17 @@ impl DataErasureState {
             });
         }
 
+        let owners = erasure_owners(Some(person_id), conversation_ids.iter().copied());
         let removed = cognitive
             .purge_person(person_id, &conversation_ids, now)?
             .conversations_removed();
         // 误差账本里的作用域也必须一起清。它的条目带着**给人看的结局标签**
         // （`outcome_label` 可能是"消息里出现 <正文>"），而且继续参与这个作用域的
         // 压力读数——留着它等于擦除之后那个人的痕迹还在影响她的下一轮判断。
-        // 清哪些由这里集中决定，见 `erasure_scopes`。
-        predictions.forget_scopes(&erasure_scopes(
-            Some(person_id),
-            conversation_ids.iter().copied(),
-        ));
+        // 清哪些由这里集中决定，见 `erasure_owners`。
+        predictions.forget_scopes(&erasure_scopes(&owners));
+        // 念头是同一份痕迹的第三个落点：正文是记忆的原文，寿命还有三个小时。
+        offline_thoughts.purge(&owners);
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.conversations_by_person
@@ -861,6 +979,7 @@ impl DataErasureState {
         &mut self,
         cognitive: &mut crate::CognitiveState,
         predictions: &mut crate::ExpectationLedger,
+        offline_thoughts: &mut OfflineThoughts,
         now: DateTime<Utc>,
         conversation_ids: Vec<ConversationId>,
     ) -> Result<usize, DataErasureError> {
@@ -880,10 +999,12 @@ impl DataErasureState {
             });
         }
 
+        let owners = erasure_owners(None, conversation_ids.iter().copied());
         let removed = cognitive
             .purge_conversations(&conversation_ids, now)?
             .conversations_removed();
-        predictions.forget_scopes(&erasure_scopes(None, conversation_ids.iter().copied()));
+        predictions.forget_scopes(&erasure_scopes(&owners));
+        offline_thoughts.purge(&owners);
         self.blocked_conversations
             .extend(conversation_ids.iter().copied());
         self.standalone_conversations.extend(conversation_ids);
@@ -980,7 +1101,7 @@ impl CognitiveRuntime {
                 thought_tuning: crate::ThoughtTuning::default(),
                 ticks: crate::TickScheduler::new(config.ticks, Utc::now()),
                 tick_log: std::collections::VecDeque::new(),
-                offline_thoughts: crate::ThoughtSet::new(),
+                offline_thoughts: OfflineThoughts::default(),
                 tick_owners: std::collections::VecDeque::new(),
                 tool_domains: HashMap::new(),
                 trace_tuning: crate::TraceTuning::default(),
@@ -1500,10 +1621,12 @@ impl CognitiveRuntime {
         self.tick_log.iter()
     }
 
-    /// 她离线时想出来的念头：下一轮装上下文时会跟着进去。
-    #[must_use]
-    pub const fn offline_thoughts(&self) -> &crate::ThoughtSet {
-        &self.offline_thoughts
+    /// 她离线时想出来的念头（全部归属的合计，诊断面用）。
+    ///
+    /// 装配走 [`Self::hydrate_planner_context`] 里那条按归属过滤的路，不是这一条：
+    /// 这里返回的是"她脑子里所有的事"，不是"这一轮看得见的那些"。
+    pub fn offline_thoughts(&self) -> impl Iterator<Item = &crate::Thought> {
+        self.offline_thoughts.iter()
     }
 
     /// **没有外部消息时，她自己按节拍维护。**
@@ -1742,15 +1865,22 @@ impl CognitiveRuntime {
         settled
     }
 
-    /// 这一拍按哪个作用域干活（最近见过的那一摊）。
+    /// 这一拍按哪个**归属**干活（最近见过的那一摊）。
+    ///
+    /// `Global` 会被跳过：它不是一个"她跟谁/在哪个会话里"的位置，按它读记忆读不到
+    /// 任何一片，折出来的念头也就说不出自己是谁的事。这与未结之事的归属取法是同一条
+    /// （`open_loop_owner_for_event` 之外没有第三套）。
+    fn tick_owner(&self) -> Option<crate::Owner> {
+        self.tick_owners
+            .iter()
+            .rev()
+            .copied()
+            .find(|owner| !owner.is_global())
+    }
+
+    /// 这一拍按哪个记忆作用域读库（[`Self::tick_owner`] 的另一种写法）。
     fn tick_scope(&self) -> Option<crate::MemoryScope> {
-        self.tick_owners.iter().rev().find_map(|owner| match owner {
-            crate::Owner::Conversation(conversation_id) => {
-                Some(crate::MemoryScope::Conversation(*conversation_id))
-            }
-            crate::Owner::Person(person_id) => Some(crate::MemoryScope::Person(*person_id)),
-            crate::Owner::Global => None,
-        })
+        self.tick_owner().map(memory_scope_for_owner)
     }
 
     /// 离线想一会儿：读一批记忆 → 折出念头 → 在有闸门的前提下再往外想一层。
@@ -1763,7 +1893,8 @@ impl CognitiveRuntime {
         spend: &mut crate::TickSpend,
     ) -> Option<crate::ThoughtSet> {
         let services = self.services.as_ref()?;
-        let scope = self.tick_scope()?;
+        let owner = self.tick_owner()?;
+        let scope = memory_scope_for_owner(owner);
         let limit = budget.memories.min(RECALL_LIMIT as u32) as usize;
         if limit == 0 {
             return None;
@@ -1799,9 +1930,11 @@ impl CognitiveRuntime {
             }
         }
         // 这一拍想出来的就是她此刻脑子里的事：旧的按寿命留着，新的并进去。
+        // **归属是这一拍读库的那一个**——念头正文就是从那一份记忆里抄来的，
+        // 所以它属于谁不靠猜。
         for thought in set.iter() {
             self.offline_thoughts
-                .insert(thought.clone(), now, self.thought_tuning);
+                .insert(owner, thought.clone(), now, self.thought_tuning);
         }
         self.offline_thoughts.retain_alive(now);
         Some(set)
@@ -3165,16 +3298,17 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
-                    let scopes = erasure_scopes(Some(person_id), conversation_ids.iter().copied());
+                    let owners = erasure_owners(Some(person_id), conversation_ids.iter().copied());
                     let result = self.data_erasure.begin(
                         &mut self.cognitive,
                         &mut self.predictions,
+                        &mut self.offline_thoughts,
                         Utc::now(),
                         person_id,
                         conversation_ids,
                     );
                     if result.is_ok() {
-                        self.forget_pending_predictions(Some(person_id), &scopes);
+                        self.forget_pending_predictions(Some(person_id), &erasure_scopes(&owners));
                     }
                     let _ = acknowledge.send(result);
                 }
@@ -3188,15 +3322,16 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
-                    let scopes = erasure_scopes(None, conversation_ids.iter().copied());
+                    let owners = erasure_owners(None, conversation_ids.iter().copied());
                     let result = self.data_erasure.begin_conversations(
                         &mut self.cognitive,
                         &mut self.predictions,
+                        &mut self.offline_thoughts,
                         Utc::now(),
                         conversation_ids,
                     );
                     if result.is_ok() {
-                        self.forget_pending_predictions(None, &scopes);
+                        self.forget_pending_predictions(None, &erasure_scopes(&owners));
                     }
                     let _ = acknowledge.send(result);
                 }
@@ -4251,8 +4386,15 @@ impl CognitiveRuntime {
         );
 
         // **离线时想出来的事也跟着进这一轮**：她安静的时候没有闲着，只是没有输出。
+        //
+        // **但只带这一轮看得见的那几批**（见 `visible_offline_owners`）。念头正文是
+        // 被召回记忆的原文，全量并进来等于让一个会话的私事出现在另一个会话的提示词里；
+        // 擦除之后更是直接把删掉的那段话端给外部模型。
         let mut thoughts = thoughts;
-        for thought in self.offline_thoughts.iter() {
+        for thought in self
+            .offline_thoughts
+            .visible(&visible_offline_owners(&event, person_id))
+        {
             thoughts.insert(thought.clone(), now, self.thought_tuning);
         }
         input = input
@@ -4651,6 +4793,21 @@ fn open_loop_owner_for_event(event: &WorldEvent) -> crate::Owner {
         EventScope::Conversation { conversation_id } => crate::Owner::Conversation(conversation_id),
         EventScope::Person { person_id } => crate::Owner::Person(person_id),
         EventScope::Goal { .. } | EventScope::Global => crate::Owner::Global,
+    }
+}
+
+/// 归属折成记忆作用域。
+///
+/// 两个枚举是同一个维度（人 / 会话 / 不属于任何一段关系），只是落库那一侧叫
+/// `MemoryScope`、认知对象那一侧叫 `Owner`。转换写在这里而不是各处 `match`，
+/// 免得某一天有一处把 `Person` 和 `Conversation` 接反。
+const fn memory_scope_for_owner(owner: crate::Owner) -> crate::MemoryScope {
+    match owner {
+        crate::Owner::Person(person_id) => crate::MemoryScope::Person(person_id),
+        crate::Owner::Conversation(conversation_id) => {
+            crate::MemoryScope::Conversation(conversation_id)
+        }
+        crate::Owner::Global => crate::MemoryScope::Global,
     }
 }
 
@@ -13105,6 +13262,132 @@ mod tests {
         assert_eq!(runtime.predictions().tracked_scopes(), 1);
     }
 
+    /// 往 `runtime` 的离线念头里塞一条**指定归属**的念头（测试夹具）。
+    ///
+    /// 走的是生产同一入口 `OfflineThoughts::insert`：念头本身按 `think_offline`
+    /// 那条路造（`ThoughtSource::MemoryRecall` 的正文就是记忆的原文），只是绕开了
+    /// "先让复盘那一拍真的想出来"这一段与本题无关的准备。
+    fn seed_offline_thought(runtime: &mut CognitiveRuntime, owner: Owner, subject: &str) {
+        let now = Utc::now();
+        let thought = crate::Thought::new(
+            crate::ThoughtSource::MemoryRecall,
+            subject,
+            0.9,
+            1.0,
+            now,
+            Some(runtime.thought_tuning.half_life),
+        )
+        .expect("valid thought");
+        let tuning = runtime.thought_tuning;
+        runtime.offline_thoughts.insert(owner, thought, now, tuning);
+    }
+
+    /// **擦除一个人，连他折成的念头一起带走。**
+    ///
+    /// 念头正文是被召回记忆的原文，所以"擦除只清认知状态与预测账本"留下的是一条
+    /// 跨会话的隐私泄漏：他删掉的那段话会以一条念头的形式出现在**另一个会话**的
+    /// 提示词里，而且念头寿命默认三个小时，不是一眨眼就过去。
+    ///
+    /// 判据三侧一起给，才排除"压根什么都没清"这种巧合：被点名的两档归属（他本人、
+    /// 他的直接会话）一条不剩，**别人的那条必须还在**。
+    #[tokio::test]
+    async fn erasure_takes_the_offline_thoughts_of_the_erased_scope_with_it() {
+        let erased_person = PersonId::new();
+        let erased_conversation = ConversationId::new();
+        let kept_conversation = ConversationId::new();
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+
+        seed_offline_thought(
+            &mut runtime,
+            Owner::Person(erased_person),
+            "他私下跟我说的那件事",
+        );
+        seed_offline_thought(
+            &mut runtime,
+            Owner::Conversation(erased_conversation),
+            "他要删掉的那段话",
+        );
+        seed_offline_thought(
+            &mut runtime,
+            Owner::Conversation(kept_conversation),
+            "别人跟我说的事",
+        );
+
+        let driver = tokio::spawn(async move {
+            while runtime.process_next().await.is_some() {}
+            runtime
+        });
+        let erasure = handle
+            .begin_data_erasure(erased_person, [erased_conversation])
+            .await;
+        assert!(erasure.is_ok(), "begin erasure: {erasure:?}");
+        drop(handle);
+        let runtime = driver.await.expect("runtime driver should join");
+
+        let subjects = runtime.offline_thoughts().map(crate::Thought::subject);
+        let subjects = subjects.collect::<Vec<_>>();
+        assert!(
+            !subjects.contains(&"他私下跟我说的那件事"),
+            "擦掉的那个人本人名下的念头还在：{subjects:?}"
+        );
+        assert!(
+            !subjects.contains(&"他要删掉的那段话"),
+            "被擦会话的念头还在：{subjects:?}"
+        );
+        assert!(
+            subjects.contains(&"别人跟我说的事"),
+            "擦除不能顺手清掉别人的念头：{subjects:?}"
+        );
+    }
+
+    /// **一个会话的念头不会进另一个会话的回合。**
+    ///
+    /// 擦除清的是"已经被删的人"，这一条管的是更前面那道门：装配时必须按归属取，
+    /// 否则 A 的关系里的心事会出现在 B 的回合里——同一个人删不掉的那部分也一样。
+    #[tokio::test]
+    async fn a_turn_only_carries_the_offline_thoughts_of_its_own_scope() {
+        let conversation_id = ConversationId::new();
+        let other_conversation = ConversationId::new();
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+
+        seed_offline_thought(
+            &mut runtime,
+            Owner::Conversation(conversation_id),
+            "这一段关系里的心事",
+        );
+        seed_offline_thought(
+            &mut runtime,
+            Owner::Conversation(other_conversation),
+            "另一段关系里的心事",
+        );
+
+        // 走生产上同一段装配：路由那一段 + 上下文水合那一段（离线念头是在后一段里
+        // 按归属并进来的）。
+        let input = runtime
+            .prepare_turn_input(direct_message(conversation_id, PersonId::new()))
+            .await
+            .expect("turn input");
+        let input = runtime.hydrate_planner_context(input).await;
+        let subjects = input
+            .thoughts
+            .iter()
+            .map(crate::Thought::subject)
+            .collect::<Vec<_>>();
+        assert!(
+            subjects.contains(&"这一段关系里的心事"),
+            "本会话的离线念头必须进这一轮：{subjects:?}"
+        );
+        assert!(
+            !subjects.contains(&"另一段关系里的心事"),
+            "另一个会话的念头不该进这一轮：{subjects:?}"
+        );
+    }
+
     #[tokio::test]
     async fn data_erasure_commands_form_a_fifo_blocking_barrier() {
         let person_id = PersonId::new();
@@ -17031,14 +17314,13 @@ mod tests {
                 }
             }
             assert!(
-                runtime.offline_thoughts().len() <= crate::MAX_THOUGHTS,
+                runtime.offline_thoughts().count() <= crate::MAX_THOUGHTS,
                 "念头集合必须有界：{}",
-                runtime.offline_thoughts().len()
+                runtime.offline_thoughts().count()
             );
             assert!(
                 runtime
                     .offline_thoughts()
-                    .iter()
                     .all(|thought| thought.depth() <= 3),
                 "离线想出来的念头不该越过深度上限"
             );
