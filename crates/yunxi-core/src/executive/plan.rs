@@ -700,6 +700,7 @@ impl WorldEvent {
             crate::WorldEventKind::MessageSent(_)
             | crate::WorldEventKind::MessageCollisionDetected(_)
             | crate::WorldEventKind::InteractionCuesObserved(_)
+            | crate::WorldEventKind::MessageInterpreted(_)
             | crate::WorldEventKind::ReminderDue(_)
             | crate::WorldEventKind::GoalUpdated(_)
             | crate::WorldEventKind::GoalCompleted(_)

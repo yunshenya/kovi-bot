@@ -212,6 +212,7 @@ pub(crate) fn event_person_id(event: &WorldEvent) -> Option<PersonId> {
     match event.kind() {
         crate::WorldEventKind::MessageReceived(message) => Some(message.sender),
         crate::WorldEventKind::InteractionCuesObserved(cues) => Some(cues.person_id),
+        crate::WorldEventKind::MessageInterpreted(interpreted) => Some(interpreted.person_id),
         crate::WorldEventKind::AutonomousConversationTick(tick) => tick.person_id,
         _ => None,
     }

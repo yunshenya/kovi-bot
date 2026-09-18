@@ -6,7 +6,8 @@ use kovi::tokio::time::timeout;
 use std::time::Duration;
 use yunxi_core::{
     Admission, EventPriority, EventScope, GoalCompletedEvent, GoalState, GoalUpdatedEvent,
-    IdentityStore, InteractionCues, InteractionCuesObservedEvent, WorldEvent, WorldEventKind,
+    IdentityStore, InteractionCues, InteractionCuesObservedEvent, InterpretedMessage,
+    MessageInterpretedEvent, WorldEvent, WorldEventKind,
 };
 
 use super::host_perception::CallOutcome;
@@ -156,6 +157,9 @@ pub(crate) fn observe_core_owned_message(
             }
         };
         project_interaction_cues(user_id, understanding.interaction_cues());
+        // 同一次理解的第二个出口：**这句话在做什么**。它与 cues 走同一条晚到通道，
+        // 但只在真的认出什么时才发（见 `project_interpretation`）。
+        project_interpretation(user_id, understanding.interpretation());
         crate::model::learn_user_profile_from_message(
             user_id,
             &text,
@@ -204,6 +208,61 @@ pub(crate) fn project_interaction_cues(user_id: i64, cues: InteractionCues) {
             Err(_) => kovi::log::warn!("Yunxi interaction-cue projection timed out"),
         }
     });
+}
+
+/// 把会话理解的**解释结果**投影进 Core。
+///
+/// 与 [`project_interaction_cues`] 成对：同一次分类调用的两个出口，一个交情绪证据、
+/// 一个交言语行为。**只发真的认出什么的结果**——`unknown` 什么都不发：往 Core 塞一条
+/// "我不知道这是什么"只是噪音，而 Core 那一侧本来就会按标记退回推导。
+pub(crate) fn project_interpretation(user_id: i64, interpretation: InterpretedMessage) {
+    if interpretation.speech_act.is_unknown() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        match timeout(
+            NORMAL_EVENT_TIMEOUT,
+            project_interpretation_inner(user_id, interpretation),
+        )
+        .await
+        {
+            Ok(Ok(Admission::Accepted)) => {}
+            Ok(Ok(Admission::DroppedAtCapacity)) => {
+                kovi::log::warn!("Yunxi interpretation projection dropped at runtime capacity");
+            }
+            Ok(Err(error)) => {
+                kovi::log::warn!("Yunxi interpretation projection failed: {error}");
+            }
+            Err(_) => kovi::log::warn!("Yunxi interpretation projection timed out"),
+        }
+    });
+}
+
+async fn project_interpretation_inner(
+    user_id: i64,
+    interpretation: InterpretedMessage,
+) -> Result<Admission, String> {
+    let identities = super::IDENTITY_STORE
+        .get()
+        .ok_or_else(|| "identity store is not installed".to_string())?;
+    let bridge = super::CORE_BRIDGE
+        .get()
+        .ok_or_else(|| "Core bridge is not installed".to_string())?;
+    let external = super::qq::person(user_id).map_err(|error| error.to_string())?;
+    let person_id = identities
+        .resolve_external_identity(&external)
+        .await
+        .map_err(|error| error.to_string())?;
+    let observed = MessageInterpretedEvent::new(person_id, interpretation);
+    bridge
+        .submit_event(WorldEvent::new(
+            Utc::now(),
+            EventScope::Person { person_id },
+            EventPriority::Normal,
+            WorldEventKind::MessageInterpreted(observed),
+        ))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn has_interaction_evidence(cues: InteractionCues) -> bool {

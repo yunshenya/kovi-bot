@@ -701,6 +701,7 @@ pub(crate) async fn private_message_event_after_ingress(
         understand(batch_request.clone()).await
     };
     crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
+    crate::yunxi::events::project_interpretation(user_id, understanding.interpretation());
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         stop_private_reply(user_id, ingress).await;

@@ -12,7 +12,9 @@
 use super::utils::{BotMemory, Roles, params_model_without_reply_guidance};
 use serde::Deserialize;
 use serde_json::json;
-use yunxi_core::InteractionCues;
+use yunxi_core::{
+    InteractionCues, InterpretationEvidence, InterpretationTarget, InterpretedMessage, SpeechAct,
+};
 
 const MAX_SEMANTIC_OUTPUT_TOKENS: u32 = 420;
 const MAX_CONTEXT_CHARS: usize = 6_000;
@@ -83,6 +85,10 @@ pub(crate) struct MessageUnderstanding {
     pub(crate) mood: String,
     pub(crate) mood_intensity: u8,
     pub(crate) mood_confidence: u8,
+    /// 这条消息在**做什么**（言语行为），不是"什么语气"。
+    pub(crate) speech_act: SpeechAct,
+    /// 对 `speech_act` 的把握（0-100）；`speech_act` 是 `unknown` 时必须是 0。
+    pub(crate) speech_act_confidence: u8,
     pub(crate) wants_no_reply: bool,
     pub(crate) wants_stop: bool,
     pub(crate) cross_group_message_request: bool,
@@ -113,6 +119,8 @@ impl Default for MessageUnderstanding {
             mood: "neutral".to_string(),
             mood_intensity: 3,
             mood_confidence: 0,
+            speech_act: SpeechAct::Unknown,
+            speech_act_confidence: 0,
             wants_no_reply: false,
             wants_stop: false,
             cross_group_message_request: false,
@@ -167,6 +175,23 @@ impl MessageUnderstanding {
             sentiment_confidence: confidence,
             gratitude_strength: if self.gratitude { 0.75 } else { 0.0 },
         }
+    }
+
+    /// 把这次理解折算成 Core 的**解释后事件**。
+    ///
+    /// 这是"复用已有理解结果"的落点：它读的是**同一次**分类调用的输出，
+    /// 不为它多调一次模型。
+    ///
+    /// 对象那一格留 `Unspecified`：点名 / 引用 / 对话焦点是宿主**当场**按规则判的
+    /// （`bridge.rs` 的 `inbound_interpretation`），理解层手上没有更强的依据，
+    /// 在这里编一个只会更坏——真正知道对象的是那一层，它已经交过了。
+    pub(crate) fn interpretation(&self) -> InterpretedMessage {
+        InterpretedMessage::new(
+            self.speech_act,
+            InterpretationTarget::Unspecified,
+            InterpretationEvidence::HostModel,
+            f32::from(self.speech_act_confidence.min(100)) / 100.0,
+        )
     }
 
     pub(crate) fn should_understand_image(&self, request: &UnderstandingRequest) -> bool {
@@ -233,6 +258,8 @@ struct RawUnderstanding {
     mood: String,
     mood_intensity: i16,
     mood_confidence: i16,
+    speech_act: String,
+    speech_act_confidence: i16,
     wants_no_reply: bool,
     wants_stop: bool,
     cross_group_message_request: bool,
@@ -266,6 +293,8 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
   "mood": "happy|sad|angry|excited|calm|curious|playful|thoughtful|lonely|confident|shy|neutral",
   "mood_intensity": 0,
   "mood_confidence": 0,
+  "speech_act": "request|correction|refusal|promise|statement|unknown",
+  "speech_act_confidence": 0,
   "wants_no_reply": false,
   "wants_stop": false,
   "cross_group_message_request": false,
@@ -286,6 +315,12 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
 }
 
 字段含义：
+- speech_act：这条消息在**做什么**（言语行为），不是"什么语气"。
+  request＝要芸汐做一件事；correction＝纠正她（指出她说错、记错、做错）；refusal＝拒绝、不答应，或要她停下；
+  promise＝对方答应**自己**会做什么（方向与 request 相反：request 要她记住，promise 要她等）；
+  statement＝陈述或告知，不要求动作；unknown＝判断不了。
+  **判断不了就填 unknown，不要挑一个最像的**：这一格会抬她的知觉档位（纠正是必须处理的话），猜错比不判更坏。
+- speech_act_confidence：对 speech_act 的把握（0-100）。speech_act 为 unknown 时填 0。
 - wants_no_reply：用户明确希望这条不产生可见回复；普通陈述、犹豫或礼貌结束不算。
 - wants_stop：用户希望停止当前正在生成或发送的回复。
 - cross_group_message_request：用户是否明确要求芸汐现在去另一个群发言、通知或转述。只有立即执行的明确请求才为 true；询问能否做到、讨论实现方式、假设、引用他人的话、取消请求和未来定时发送都为 false。
@@ -370,6 +405,14 @@ fn parse_understanding(content: &str, request: &UnderstandingRequest) -> Message
         mood: normalize_mood(&raw.mood),
         mood_intensity: raw.mood_intensity.clamp(0, 10) as u8,
         mood_confidence: raw.mood_confidence.clamp(0, 100) as u8,
+        speech_act: SpeechAct::parse(&raw.speech_act),
+        // **没识别出来就没有把握**：`unknown` 报一个非零置信度是自相矛盾的，
+        // 而且会让"未知"在下游看起来像一次分类。
+        speech_act_confidence: if SpeechAct::parse(&raw.speech_act).is_unknown() {
+            0
+        } else {
+            raw.speech_act_confidence.clamp(0, 100) as u8
+        },
         wants_no_reply: raw.wants_no_reply,
         wants_stop: raw.wants_stop,
         cross_group_message_request: raw.cross_group_message_request
@@ -479,6 +522,7 @@ mod tests {
         ImageReferenceIntent, MessageUnderstanding, SemanticImageIntent, UnderstandingRequest,
         parse_understanding,
     };
+    use yunxi_core::{InterpretationEvidence, InterpretationTarget, SpeechAct};
 
     #[test]
     fn parses_semantic_json_without_keyword_rules() {
@@ -625,6 +669,47 @@ mod tests {
             &request,
         );
         assert_eq!(tool_result.mood, MessageUnderstanding::default().mood);
+    }
+
+    /// 言语行为来自**同一次**分类调用的输出，不是新的一次调用；解析宽容
+    /// （认不出落 `unknown`），而 `unknown` 的把握必须记 0——否则"没识别出来"
+    /// 会带着一个非零置信度往下游走，看起来像一次分类。
+    #[test]
+    fn speech_act_comes_from_the_same_call_and_never_claims_confidence_when_unknown() {
+        let request = UnderstandingRequest::text("你把日期写错了", "private_chat");
+        let corrected = parse_understanding(
+            r#"{"speech_act":"correction","speech_act_confidence":88}"#,
+            &request,
+        );
+        assert_eq!(corrected.speech_act, SpeechAct::Correction);
+        assert_eq!(corrected.speech_act_confidence, 88);
+        let interpretation = corrected.interpretation();
+        assert_eq!(interpretation.speech_act, SpeechAct::Correction);
+        assert_eq!(interpretation.evidence, InterpretationEvidence::HostModel);
+        assert!((interpretation.confidence() - 0.88).abs() < f32::EPSILON);
+        assert_eq!(
+            interpretation.target,
+            InterpretationTarget::Unspecified,
+            "对象由规则那一层当场判，理解层不编"
+        );
+
+        // 认不出来（拼错、缺失、模型胡说）一律 unknown，且把握为 0。
+        for raw in [
+            r#"{"speech_act":"refuse","speech_act_confidence":90}"#,
+            r#"{"speech_act_confidence":90}"#,
+            r#"{"speech_act":"promise","speech_act_confidence":150}"#,
+        ] {
+            let understood = parse_understanding(raw, &request);
+            if understood.speech_act.is_unknown() {
+                assert_eq!(understood.speech_act_confidence, 0, "{raw}");
+                assert_eq!(understood.interpretation().confidence_millis, 0, "{raw}");
+            } else {
+                assert_eq!(understood.speech_act_confidence, 100, "越界按上限收：{raw}");
+            }
+        }
+        let nonsense = parse_understanding(r#"{"speech_act":"refuse"}"#, &request);
+        assert!(nonsense.speech_act.is_unknown());
+        assert_eq!(nonsense.speech_act_confidence, 0);
     }
 
     #[test]

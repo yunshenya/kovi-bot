@@ -6271,6 +6271,8 @@ fn parse_positive_i64(value: &str) -> Option<i64> {
 fn pre_model_plan(input: &PlannerInput) -> Result<Option<DecisionPlan>, ModelBackendError> {
     match input.event.kind() {
         WorldEventKind::InteractionCuesObserved(_) => Ok(Some(DecisionPlan::silent())),
+        // 晚到的解释结果与 cues 同类：观察型事件，不产生可见回复。
+        WorldEventKind::MessageInterpreted(_) => Ok(Some(DecisionPlan::silent())),
         WorldEventKind::MessageReceived(message) if !message.visible_reply_allowed => {
             Ok(Some(DecisionPlan::silent()))
         }

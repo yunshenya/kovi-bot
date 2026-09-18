@@ -902,6 +902,45 @@ impl InteractionCuesObservedEvent {
     }
 }
 
+/// 宿主那次会话理解给出的**解释结果**，作为一条独立事件晚到。
+///
+/// # 为什么它是一条独立事件，而不是挂在入站消息上
+///
+/// 会话理解是**后台**跑的（宿主不等待它，见 `events.rs` 的
+/// `observe_core_owned_message`）：结果到账时，那条消息的事件早已被处理过。
+/// 所以它走与 [`InteractionCuesObservedEvent`] 同一条**晚到通道**——同一次理解
+/// 的两个出口：一个交情绪证据（cues），一个交"这句话在做什么"（本事件）。
+///
+/// 挂不上入站消息还有第二个理由：`WorldEvent` 的信封注解是给"事件进场时就知道"
+/// 的东西准备的（[`WorldEvent::with_interpretation`]）；这一格是**事后**才有的。
+///
+/// # 它是观察型事件
+///
+/// 与 cues 一样，运行时对它**不买模型轮**（`observed_without_planning`）：
+/// 它补齐的是上下文与诊断面，不是一次表达机会。所以它的注意力档位是一份**记录**，
+/// 不是一笔开销。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageInterpretedEvent {
+    /// 这条解释关于谁。
+    pub person_id: PersonId,
+    /// 解释结果本体。
+    pub interpretation: InterpretedMessage,
+}
+
+impl MessageInterpretedEvent {
+    #[must_use]
+    pub const fn new(person_id: PersonId, interpretation: InterpretedMessage) -> Self {
+        Self {
+            person_id,
+            interpretation,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), crate::InterpretationValidationError> {
+        self.interpretation.validate()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReminderDueEvent {
     pub reference: String,
@@ -1094,6 +1133,7 @@ pub enum WorldEventKind {
     MessageSent(MessageSentEvent),
     MessageCollisionDetected(MessageCollisionDetectedEvent),
     InteractionCuesObserved(InteractionCuesObservedEvent),
+    MessageInterpreted(MessageInterpretedEvent),
     ToolCompleted(ToolCompletedEvent),
     ToolFailed(ToolFailedEvent),
     ReminderDue(ReminderDueEvent),
@@ -1133,6 +1173,7 @@ impl WorldEventKind {
             Self::MessageSent(_) => EventType::MessageSent,
             Self::MessageCollisionDetected(_) => EventType::MessageCollisionDetected,
             Self::InteractionCuesObserved(_) => EventType::InteractionCuesObserved,
+            Self::MessageInterpreted(_) => EventType::MessageInterpreted,
             Self::ToolCompleted(_) => EventType::ToolCompleted,
             Self::ToolFailed(_) => EventType::ToolFailed,
             Self::ReminderDue(_) => EventType::ReminderDue,
@@ -1159,6 +1200,8 @@ pub enum EventType {
     MessageSent,
     MessageCollisionDetected,
     InteractionCuesObserved,
+    /// 晚到的解释结果（见 [`MessageInterpretedEvent`]）。
+    MessageInterpreted,
     ToolCompleted,
     ToolFailed,
     ReminderDue,
@@ -1492,6 +1535,14 @@ impl WorldEvent {
         {
             return Err(EventValidationError::ScopeMismatch);
         }
+        if let WorldEventKind::MessageInterpreted(interpreted) = &self.kind
+            && self.scope
+                != (EventScope::Person {
+                    person_id: interpreted.person_id,
+                })
+        {
+            return Err(EventValidationError::ScopeMismatch);
+        }
         if matches!(
             self.kind,
             WorldEventKind::IdleTick
@@ -1567,6 +1618,9 @@ impl WorldEvent {
                 )
             }
             WorldEventKind::InteractionCuesObserved(cues) => cues.validate(),
+            WorldEventKind::MessageInterpreted(interpreted) => interpreted
+                .validate()
+                .map_err(EventValidationError::InvalidInterpretation),
             WorldEventKind::ReminderDue(reminder) => check_payload_size(
                 "reminder_reference",
                 reminder.reference.len(),

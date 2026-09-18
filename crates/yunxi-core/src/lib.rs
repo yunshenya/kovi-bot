@@ -185,9 +185,9 @@ pub use crate::perception::event::{
     MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_CONTENT_CHARS,
     MAX_TOOL_ERROR_DETAIL_BYTES, MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES,
     MAX_TOOL_RESULT_CHARS, Message, MessageCollisionDetectedEvent, MessageContent,
-    MessageReceivedEvent, MessageSentEvent, MessageValidationError, ProspectiveMemoryEvent,
-    REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
-    TraceContext, WorldEvent, WorldEventKind,
+    MessageInterpretedEvent, MessageReceivedEvent, MessageSentEvent, MessageValidationError,
+    ProspectiveMemoryEvent, REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent,
+    ToolFailedEvent, TraceContext, WorldEvent, WorldEventKind,
 };
 pub use crate::perception::interpretation::{
     INTERPRETATION_CONFIDENCE_SCALE, InterpretationEvidence, InterpretationTarget,

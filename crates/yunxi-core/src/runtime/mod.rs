@@ -3332,7 +3332,7 @@ impl CognitiveRuntime {
         let input = self.prepare_turn_input(planner_event.clone()).await?;
         if matches!(
             planner_event.kind(),
-            WorldEventKind::InteractionCuesObserved(_)
+            WorldEventKind::InteractionCuesObserved(_) | WorldEventKind::MessageInterpreted(_)
         ) {
             return Ok(observed_without_planning(observation));
         }
@@ -3500,7 +3500,7 @@ impl CognitiveRuntime {
         let input = self.prepare_turn_input(planner_event.clone()).await?;
         if matches!(
             planner_event.kind(),
-            WorldEventKind::InteractionCuesObserved(_)
+            WorldEventKind::InteractionCuesObserved(_) | WorldEventKind::MessageInterpreted(_)
         ) {
             return Ok(observed_without_planning(observation));
         }
@@ -7179,8 +7179,11 @@ mod tests {
     use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
     use crate::perception::event::{
         EventPriority, EventScope, EventValidationError, GoalUpdatedEvent,
-        InteractionCuesObservedEvent, MessageContent, MessageReceivedEvent, WorldEvent,
-        WorldEventKind,
+        InteractionCuesObservedEvent, MessageContent, MessageInterpretedEvent,
+        MessageReceivedEvent, WorldEvent, WorldEventKind,
+    };
+    use crate::perception::interpretation::{
+        InterpretationEvidence, InterpretationTarget, InterpretedMessage, SpeechAct,
     };
     use crate::{DecisionActionKind, ExecutiveScope, ToolNotificationPolicy};
     use chrono::Utc;
@@ -12453,6 +12456,59 @@ mod tests {
             2,
             "affect remains writable for both observation and deliberate proposal"
         );
+    }
+
+    /// 晚到的解释结果是**观察型**事件：它补齐上下文与诊断面，**不买一轮模型**。
+    ///
+    /// 这条判据是"同一份理解不重复花钱"的落点：解释与 cues 同出宿主那一次分类调用，
+    /// 两者都必须是 0 次模型调用——否则每个非 Core 接管的回合都会多花一轮。
+    #[tokio::test]
+    async fn late_interpretation_events_are_observed_without_buying_a_model_turn() {
+        for with_actions in [false, true] {
+            let person_id = PersonId::new();
+            let interpretation = InterpretedMessage::new(
+                SpeechAct::Correction,
+                InterpretationTarget::Unspecified,
+                InterpretationEvidence::HostModel,
+                0.9,
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let services = CoreServices::with_model(CountingModel {
+                calls: calls.clone(),
+            });
+            let (_handle, mut runtime) =
+                CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                    .expect("valid runtime");
+            let event = WorldEvent::new(
+                Utc::now(),
+                EventScope::Person { person_id },
+                EventPriority::Normal,
+                WorldEventKind::MessageInterpreted(MessageInterpretedEvent::new(
+                    person_id,
+                    interpretation,
+                )),
+            );
+
+            let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+            let outcome = if with_actions {
+                runtime
+                    .process_event_with_planner_and_actions(event, &arbiter, &ImmediateActionPort)
+                    .await
+            } else {
+                runtime.process_event_with_planner(event).await
+            }
+            .expect("a late interpretation is observed, not rejected");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "晚到的解释结果不许买一轮模型"
+            );
+            assert!(matches!(
+                outcome,
+                PlannedProcessingOutcome::Planned { plan, .. }
+                    if plan.intents.is_empty() && plan.state_updates.is_empty()
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1003,6 +1003,7 @@ pub(crate) async fn group_message_event_after_ingress(
         MessageUnderstanding::default()
     };
     crate::yunxi::events::project_interaction_cues(event.user_id, understanding.interaction_cues());
+    crate::yunxi::events::project_interpretation(event.user_id, understanding.interpretation());
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         if let Some(attempt) = sampled_for_interjection.take() {

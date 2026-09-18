@@ -129,6 +129,27 @@ impl AttentionSystem {
                 reason: AttentionReason::RelevantEvent,
                 salience: 60,
             },
+            // **晚到的解释结果**：与 cues 一样是观察型事件（运行时不为它买模型轮），
+            // 所以这一档是**记录**而不是开销。档位按言语行为给：
+            // "纠正"是一条必须被处理的话，"承诺"是要她等，"请求/拒绝"本来就是要回应的；
+            // 陈述与未知只补齐上下文，不该在诊断面上冒充一次值得处理的事。
+            WorldEventKind::MessageInterpreted(interpreted) => {
+                match interpreted.interpretation.speech_act {
+                    SpeechAct::Correction => must_handle(AttentionReason::Correction),
+                    SpeechAct::Refusal => must_handle(AttentionReason::StopRequested),
+                    SpeechAct::Request => must_handle(AttentionReason::ExplicitRequest),
+                    SpeechAct::Promise => AttentionResult {
+                        disposition: AttentionDisposition::Attend,
+                        reason: AttentionReason::Promise,
+                        salience: 65,
+                    },
+                    SpeechAct::Statement | SpeechAct::Unknown => AttentionResult {
+                        disposition: AttentionDisposition::ObserveOnly,
+                        reason: AttentionReason::BackgroundObservation,
+                        salience: 20,
+                    },
+                }
+            }
             WorldEventKind::ToolCompleted(_)
             | WorldEventKind::ToolFailed(_)
             | WorldEventKind::ReminderDue(_)
@@ -228,8 +249,8 @@ mod tests {
     use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
     use crate::perception::event::{
         AutonomousConversationTickEvent, EventPriority, EventScope, InteractionCuesObservedEvent,
-        MessageContent, MessageReceivedEvent, ProspectiveMemoryEvent, ReminderDueEvent,
-        ToolCompletedEvent, ToolFailedEvent, WorldEvent, WorldEventKind,
+        MessageContent, MessageInterpretedEvent, MessageReceivedEvent, ProspectiveMemoryEvent,
+        ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent, WorldEvent, WorldEventKind,
     };
     use crate::perception::interpretation::{
         InterpretationEvidence, InterpretationTarget, InterpretedMessage, SpeechAct,
@@ -453,6 +474,68 @@ mod tests {
         );
         assert_eq!(raised.disposition, AttentionDisposition::MustHandle);
         assert_eq!(raised.reason, AttentionReason::AddressedToAgent);
+    }
+
+    /// 晚到的解释结果**按言语行为定档**：纠正 / 拒绝 / 请求是该处理的，
+    /// 承诺只到 `Attend`（要她等，不是要她做），陈述与未知只补齐上下文。
+    ///
+    /// 这一档同时是**记录**而不是开销：运行时对这条事件走
+    /// `observed_without_planning`（与 cues 同一档），所以档位高低不买模型轮。
+    #[test]
+    fn a_late_interpretation_is_graded_by_its_speech_act() {
+        let attention = AttentionSystem;
+        for (speech_act, disposition, reason) in [
+            (
+                SpeechAct::Correction,
+                AttentionDisposition::MustHandle,
+                AttentionReason::Correction,
+            ),
+            (
+                SpeechAct::Refusal,
+                AttentionDisposition::MustHandle,
+                AttentionReason::StopRequested,
+            ),
+            (
+                SpeechAct::Request,
+                AttentionDisposition::MustHandle,
+                AttentionReason::ExplicitRequest,
+            ),
+            (
+                SpeechAct::Promise,
+                AttentionDisposition::Attend,
+                AttentionReason::Promise,
+            ),
+            (
+                SpeechAct::Statement,
+                AttentionDisposition::ObserveOnly,
+                AttentionReason::BackgroundObservation,
+            ),
+            (
+                SpeechAct::Unknown,
+                AttentionDisposition::ObserveOnly,
+                AttentionReason::BackgroundObservation,
+            ),
+        ] {
+            let person_id = PersonId::new();
+            let interpretation = InterpretedMessage::new(
+                speech_act,
+                InterpretationTarget::Unspecified,
+                InterpretationEvidence::HostModel,
+                0.9,
+            );
+            let event = WorldEvent::new(
+                Utc::now(),
+                EventScope::Person { person_id },
+                EventPriority::Normal,
+                WorldEventKind::MessageInterpreted(MessageInterpretedEvent::new(
+                    person_id,
+                    interpretation,
+                )),
+            );
+            let result = attention.evaluate(&event);
+            assert_eq!(result.disposition, disposition, "{speech_act:?}");
+            assert_eq!(result.reason, reason, "{speech_act:?}");
+        }
     }
 
     #[test]

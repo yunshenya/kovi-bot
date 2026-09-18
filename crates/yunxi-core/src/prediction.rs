@@ -340,9 +340,9 @@ impl PredictionDomain {
     const fn from_event_type(event_type: EventType) -> Self {
         match event_type {
             EventType::MessageReceived | EventType::MessageSent => Self::Social,
-            EventType::MessageCollisionDetected | EventType::InteractionCuesObserved => {
-                Self::Social
-            }
+            EventType::MessageCollisionDetected
+            | EventType::InteractionCuesObserved
+            | EventType::MessageInterpreted => Self::Social,
             EventType::ToolCompleted | EventType::ToolFailed => Self::Tool,
             EventType::ActionSucceeded | EventType::ActionFailed | EventType::ActionRejected => {
                 Self::Action
