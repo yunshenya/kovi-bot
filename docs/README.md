@@ -18,6 +18,7 @@
 | 严格照 v2 图改造要动多少 | `yunxi-core-v2-conformance-impact.md`（§11 是"删了会断哪根线"） |
 | 最近一次全量代码评审 | `code-review-2026-09-17-yunxi-core-full.md`（126 条：0 严重 / 11 high / 47 中 / 68 低） |
 | SelfBelief 怎么接线 | `yunxi-self-belief-wiring-plan.md` |
+| proactive 怎么并入表达 | `proactive-into-expression-plan.md`（含"重复其实在宿主"的勘察结论） |
 | 设计是怎么一路演进过来的 | `yunxi-core-v1.md` → `yunxi-world-model-v4.md` → … → `yunxi-learning-adaptation-v10.md` |
 
 ---
