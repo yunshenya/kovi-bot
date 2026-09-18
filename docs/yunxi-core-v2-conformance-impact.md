@@ -53,6 +53,10 @@ Executive → Decision`。
 
 ## 3. `proactive` → 改为事件源，并入表达/目标（1,559 行）
 
+> **2026-09-19 已完成。** 做法与本文当初的估计不同：判定早就在 Core 里（重复在**宿主**：
+> 私聊主动那条整条绕开了 Core 的回合）。实际的四个 commit 与口径决定见
+> `docs/proactive-into-expression-plan.md`。下面这一节保留的是当时的判断，作为对照。
+
 **这是四条里唯一语义顺、且我认可能有净收益的一条。**
 
 - 实现里 **`proactive` 与 `expression` 已经共用动机词汇**（`ExpressionMotive::proactive_motive`
