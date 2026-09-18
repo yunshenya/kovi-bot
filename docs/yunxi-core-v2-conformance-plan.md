@@ -185,9 +185,9 @@ yunxi-core（认知核心）
   变化，单独一个 commit。
 - 全套 CI 通过：workspace **1957 passed / 0 failed / 86 ignored**；结构库 0 error / 29 warning。
 
-**P1 剩下的一件小事（第三步候选）**：把上面那两条被丢掉的 `StateChange` 接进
-`note_state_transition`，让"由提案触发的迁移"也出现在诊断面。这一步会改变诊断面的可观察输出，
-按 `AGENTS.md` §5 属于"对外契约会动"，做之前会先跟你确认。
+**P1 剩下的一件小事 —— 已拍板留到 P6**：把上面那两条被丢掉的 `StateChange` 接进
+`note_state_transition`，让"由提案触发的迁移"也出现在诊断面。用户 2026-09-18 决定：
+跟 P6 的"预测误差 → 状态转换"一起做（那条通道本来就要改，一次对拍完）。
 ### P2 —— 表达轴拆三层（C1 + C2）
 - 拆出 `expression_drive`（表达驱动力）与 `impulse`（冲动）两个模块，判定结果（speak / wait / silence）归 executive。
 - **词表不分裂**：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 保持原名与语义。
@@ -212,6 +212,10 @@ yunxi-core（认知核心）
 ### P6 —— 世界模型与预测链（C6）
 - expectation 从 executive 迁到 world；`prediction_error` 成为 `state_transition`（P1 的模块）的输入之一；
 - **验收**：预期到期（`expire_expectations`）用例；"预期脱离投递结果"这一行为变化必须用真库对拍并记录。
+- **同时收掉 P1 留下的诊断缺口**（用户 2026-09-18 拍板并到这里）：`SetTopic` /
+  `ResolveOpenLoop` 经 `CognitiveState::apply` 返回的 `Vec<StateChange>` 现在在提案这条路径上被丢掉，
+  要把它们接进 `note_state_transition`。这是**诊断面的行为变化**（transition_log 会多出条目），
+  按 `AGENTS.md` §5 记在案；影响面先跑一遍快照类用例确认。
 
 ### P7 —— 认知状态层（C7）
 - working_state 并入 cognitive_state，键设计成 **(person, conversation)**；affect / relation 从 planner 迁入。
