@@ -713,7 +713,7 @@ impl MindConsolidationStore for InMemoryMindStore {
         plan: &'a ConsolidationPlan,
     ) -> MindStoreFuture<'a, ConsolidationResult> {
         Box::pin(async move {
-            plan.validate(super::consolidation::storage_validation_config())?;
+            plan.validate(crate::memory::consolidation::storage_validation_config())?;
             let mut state = self.write();
             if state.version != plan.base_mind_version {
                 return Err(MindStoreError::VersionConflict {

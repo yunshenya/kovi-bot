@@ -1001,7 +1001,7 @@ fn a_stance_does_not_move_without_evidence() {
         BeliefOperation::Contradict,
         BeliefOperation::Upsert,
     ] {
-        let (confidence, _) = super::consolidation::stance_deltas(
+        let (confidence, _) = crate::memory::consolidation::stance_deltas(
             &stance_proposal(operation, 0.2, 0.0),
             max_delta,
             0,
@@ -1016,11 +1016,12 @@ fn a_stance_does_not_move_without_evidence() {
         0.9,
         3,
     );
-    let (confidence, _) = super::consolidation::stance_deltas(&wrong_way, max_delta, 0, now());
+    let (confidence, _) =
+        crate::memory::consolidation::stance_deltas(&wrong_way, max_delta, 0, now());
     assert_eq!(confidence, 0.0, "支持证据不该给一次反驳加码");
 
     // 改主意照旧：她自己的决定不需要谁批准。
-    let (retracted, _) = super::consolidation::stance_deltas(
+    let (retracted, _) = crate::memory::consolidation::stance_deltas(
         &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
         max_delta,
         0,
@@ -1055,8 +1056,9 @@ fn a_negative_upsert_is_judged_by_direction_not_by_its_name() {
         3,
     );
     let (with_contradiction, _) =
-        super::consolidation::stance_deltas(&contradicts, max_delta, 0, now());
-    let (with_support, _) = super::consolidation::stance_deltas(&supports, max_delta, 0, now());
+        crate::memory::consolidation::stance_deltas(&contradicts, max_delta, 0, now());
+    let (with_support, _) =
+        crate::memory::consolidation::stance_deltas(&supports, max_delta, 0, now());
     assert!(with_contradiction < 0.0, "有反面证据时它该往下走");
     assert_eq!(with_support, 0.0, "只有支持证据时它不该动");
 }
@@ -1078,8 +1080,9 @@ fn evidence_quality_decides_how_far_a_stance_moves() {
     );
     let strong = backed(BeliefOperation::Reinforce, 0.2, 0.0);
 
-    let (weak_delta, _) = super::consolidation::stance_deltas(&weak, max_delta, 0, now());
-    let (strong_delta, _) = super::consolidation::stance_deltas(&strong, max_delta, 0, now());
+    let (weak_delta, _) = crate::memory::consolidation::stance_deltas(&weak, max_delta, 0, now());
+    let (strong_delta, _) =
+        crate::memory::consolidation::stance_deltas(&strong, max_delta, 0, now());
     assert!(
         strong_delta > weak_delta * 3.0,
         "三条可靠直述该比一条低可信猜测推得动得多：{strong_delta} vs {weak_delta}"
@@ -1098,8 +1101,9 @@ fn evidence_quality_decides_how_far_a_stance_moves() {
 fn an_established_stance_resists_a_single_new_piece_of_evidence() {
     let max_delta = 0.2;
     let proposal = backed(BeliefOperation::Reinforce, 0.2, 0.0);
-    let (fresh, _) = super::consolidation::stance_deltas(&proposal, max_delta, 0, now());
-    let (established, _) = super::consolidation::stance_deltas(&proposal, max_delta, 10, now());
+    let (fresh, _) = crate::memory::consolidation::stance_deltas(&proposal, max_delta, 0, now());
+    let (established, _) =
+        crate::memory::consolidation::stance_deltas(&proposal, max_delta, 10, now());
     assert!(
         established < fresh / 3.0,
         "十条证据垫底时同一个提案该小得多：{established} vs {fresh}"
@@ -1111,14 +1115,14 @@ fn an_established_stance_resists_a_single_new_piece_of_evidence() {
 fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
     let max_delta = 0.2;
     // 被挑战：有人不同意而已。只微降，而且更稳固——被反对过还坚持，这个看法才更像"她的"。
-    let (challenged_confidence, challenged_stability) = super::consolidation::stance_deltas(
+    let (challenged_confidence, challenged_stability) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Contradict, -0.2, 0.0),
         max_delta,
         0,
         now(),
     );
     // 改主意：她自己改了（或被论据说服），照满幅执行。
-    let (retracted_confidence, _) = super::consolidation::stance_deltas(
+    let (retracted_confidence, _) = crate::memory::consolidation::stance_deltas(
         &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
         max_delta,
         0,
@@ -1150,7 +1154,7 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
 #[test]
 fn reinforcing_and_upserting_stances_stay_bounded() {
     let max_delta = 0.2;
-    let (reinforced, _) = super::consolidation::stance_deltas(
+    let (reinforced, _) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Reinforce, -0.5, 0.0),
         max_delta,
         0,
@@ -1159,7 +1163,7 @@ fn reinforcing_and_upserting_stances_stay_bounded() {
     // Reinforce 取绝对值：提案给负号也不该把"强化"变成削弱。
     assert!(reinforced > 0.0 && reinforced <= max_delta);
 
-    let (upserted, stability) = super::consolidation::stance_deltas(
+    let (upserted, stability) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Upsert, 0.9, -0.9),
         max_delta,
         0,

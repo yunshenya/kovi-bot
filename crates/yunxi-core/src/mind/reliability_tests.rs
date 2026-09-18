@@ -53,14 +53,18 @@ fn evidence_reliability_follows_the_source_and_moves_the_revision() {
         ],
         valid_until: None,
     };
-    let (from_user, _) = super::consolidation::stance_deltas(
+    let (from_user, _) = crate::memory::consolidation::stance_deltas(
         &proposal(BeliefSource::Conversation),
         max_delta,
         0,
         now,
     );
-    let (from_model, _) =
-        super::consolidation::stance_deltas(&proposal(BeliefSource::Inference), max_delta, 0, now);
+    let (from_model, _) = crate::memory::consolidation::stance_deltas(
+        &proposal(BeliefSource::Inference),
+        max_delta,
+        0,
+        now,
+    );
     assert!(
         from_user > from_model * 2.0,
         "用户明说该比模型推断推得远得多：{from_user} vs {from_model}"

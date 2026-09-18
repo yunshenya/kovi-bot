@@ -5,6 +5,21 @@
 //! [`crate::OpenLoop`]（我还没做完什么）与 [`crate::executive::Expectation`]
 //! （我预测会发生什么）；四者界线见 crate 文档的「四种"未来 / 过去"的东西，不要混」。
 
+pub(crate) mod consolidation;
+pub(crate) mod promotion;
+
+pub use consolidation::{
+    AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
+    ConsolidationPlan, ConsolidationResult, InterestOperation, InterestUpdateProposal, MindUpsert,
+    OpenQuestionOperation, OpenQuestionUpdateProposal, PreferenceOperation,
+    PreferenceUpdateProposal, storage_validation_config,
+};
+pub use promotion::{
+    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
+    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
+    promote_episodes_into, promoted_memory,
+};
+
 use crate::identity::{ConversationId, MemoryId, PersonId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};

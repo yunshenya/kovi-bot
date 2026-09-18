@@ -104,18 +104,16 @@ macro_rules! mind_id {
 }
 
 mod agenda;
-mod belief;
-mod common;
-mod consolidation;
+pub(crate) mod belief;
+pub(crate) mod common;
 mod curiosity;
 mod decision;
 mod episode;
 mod in_memory;
-mod interest;
+pub(crate) mod interest;
 mod open_question;
 mod ports;
 mod preference;
-mod promotion;
 mod reflection;
 mod relevance;
 mod self_evidence;
@@ -125,6 +123,17 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub use crate::memory::consolidation::{
+    AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
+    ConsolidationPlan, ConsolidationResult, InterestOperation, InterestUpdateProposal, MindUpsert,
+    OpenQuestionOperation, OpenQuestionUpdateProposal, PreferenceOperation,
+    PreferenceUpdateProposal, storage_validation_config,
+};
+pub use crate::memory::promotion::{
+    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
+    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
+    promote_episodes_into, promoted_memory,
+};
 pub use agenda::{
     AgendaItem, AgendaItemId, AgendaItemKind, AgendaSource, AgendaStatus, AgendaSubject,
     InnerAgenda, InnerAgendaLimits,
@@ -136,12 +145,6 @@ pub use belief::{
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,
     normalized_key,
-};
-pub use consolidation::{
-    AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
-    ConsolidationPlan, ConsolidationResult, InterestOperation, InterestUpdateProposal, MindUpsert,
-    OpenQuestionOperation, OpenQuestionUpdateProposal, PreferenceOperation,
-    PreferenceUpdateProposal, storage_validation_config,
 };
 pub use curiosity::{CuriosityId, CuriosityItem, CuriosityStatus};
 pub use decision::{MindDecisionProjection, MindDecisionReference};
@@ -156,11 +159,6 @@ pub use ports::{
     MindStoreFuture, OpenQuestionStore, PreferenceStore, SelfModelStore,
 };
 pub use preference::{Preference, PreferenceId, PreferenceSource};
-pub use promotion::{
-    EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
-    SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
-    promote_episodes_into, promoted_memory,
-};
 pub use reflection::{
     ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue,
     ReflectionQueueConfig, ReflectionTrigger,

@@ -4,7 +4,7 @@
 //!
 //! `yunxi-core` 里一直有**两个互不相通的仓库**：
 //!
-//! - [`EpisodeStore`](super::EpisodeStore)：`Consolidation` 反思之后追加的**情节**，
+//! - [`EpisodeStore`](crate::mind::EpisodeStore)：`Consolidation` 反思之后追加的**情节**，
 //!   带 `salience` / `emotional_weight` / `unresolved`，一个进程里越攒越多；
 //! - [`MemoryStore`](crate::MemoryStore)：她真正会**回忆**起来的东西，由
 //!   `recall` 按相关性取出来进提示词。
@@ -22,12 +22,12 @@
 //! 由宿主的反思节奏决定什么时候跑）。这和 [`crate::EncodingStrength`]
 //! 那半边是同一条分工：Core 决定记什么、记多重，宿主负责落库的时机与事务。
 
-use super::{Episode, EpisodeId, MindScope, MindSource};
 use crate::MemoryStore;
 use crate::memory::{
     EncodingEvidence, EncodingStrength, EncodingTuning, Memory, MemoryDraft, MemoryKind,
     MemoryQuery, MemoryScope, MemoryValidationError,
 };
+use crate::mind::{Episode, EpisodeId, MindScope, MindSource};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -275,7 +275,7 @@ fn deduplicated(episodes: &[Episode]) -> Vec<&Episode> {
 
 /// 摘要的规范化键，只用来判"这是不是同一件事"。
 fn summary_key(summary: &str) -> String {
-    super::normalized_key(summary)
+    crate::mind::normalized_key(summary)
 }
 
 /// 把挑出来的情节真的写成长期记忆。

@@ -1,11 +1,11 @@
-use super::{
+use crate::TraceContext;
+use crate::mind::{
     AgendaItem, AgendaItemId, AgendaSource, AgendaStatus, AgendaSubject, Belief, BeliefId,
     BeliefOperation, BeliefSource, BeliefUpdateProposal, Episode, EvidenceRef, Interest,
     InterestId, MindReasonTag, MindScope, MindServices, MindStoreError, MindValidationError,
     OpenQuestion, OpenQuestionId, OpenQuestionStatus, Preference, PreferenceId, PreferenceSource,
     ReflectionProposal,
 };
-use crate::TraceContext;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -43,19 +43,22 @@ pub struct PreferenceUpdateProposal {
 
 impl PreferenceUpdateProposal {
     pub fn validate(&self) -> Result<(), MindValidationError> {
-        super::common::validate_mind_text(self.subject.clone(), "preference proposal subject")?;
-        super::common::validate_signed_unit(
+        crate::mind::common::validate_mind_text(
+            self.subject.clone(),
+            "preference proposal subject",
+        )?;
+        crate::mind::common::validate_signed_unit(
             self.valence_delta,
             "preference proposal valence delta",
         )?;
         for reference in &self.evidence_refs {
             reference.validate()?;
         }
-        if self.evidence_refs.len() > super::common::MAX_RELATED_IDS {
+        if self.evidence_refs.len() > crate::mind::common::MAX_RELATED_IDS {
             return Err(MindValidationError::TooManyItems {
                 field: "preference proposal evidence",
                 length: self.evidence_refs.len(),
-                maximum: super::common::MAX_RELATED_IDS,
+                maximum: crate::mind::common::MAX_RELATED_IDS,
             });
         }
         if self.expected_version == Some(0) {
@@ -100,7 +103,7 @@ pub struct InterestUpdateProposal {
     /// 这一次看到的内容对她有多新（`0..=1`）。它是"这次的内容新不新"的读数，
     /// 不是"这个兴趣整体有多新"——后者由 [`Interest::activate`] 朝它移动。
     pub novelty: f32,
-    pub source: super::MindSource,
+    pub source: crate::mind::MindSource,
     /// 凭什么这么觉得。**空的一律推不动任何东西**（`Decay` 除外——那是时间做的，
     /// 不需要谁批准）。
     #[serde(default)]
@@ -109,16 +112,16 @@ pub struct InterestUpdateProposal {
 
 impl InterestUpdateProposal {
     pub fn validate(&self) -> Result<(), MindValidationError> {
-        super::common::validate_mind_text(self.topic.clone(), "interest proposal topic")?;
-        super::common::validate_unit(self.novelty, "interest proposal novelty")?;
+        crate::mind::common::validate_mind_text(self.topic.clone(), "interest proposal topic")?;
+        crate::mind::common::validate_unit(self.novelty, "interest proposal novelty")?;
         for reference in &self.evidence_refs {
             reference.validate()?;
         }
-        if self.evidence_refs.len() > super::common::MAX_RELATED_IDS {
+        if self.evidence_refs.len() > crate::mind::common::MAX_RELATED_IDS {
             return Err(MindValidationError::TooManyItems {
                 field: "interest proposal evidence",
                 length: self.evidence_refs.len(),
-                maximum: super::common::MAX_RELATED_IDS,
+                maximum: crate::mind::common::MAX_RELATED_IDS,
             });
         }
         if self.expected_version == Some(0) {
@@ -161,13 +164,13 @@ pub struct OpenQuestionUpdateProposal {
 
 impl OpenQuestionUpdateProposal {
     pub fn validate(&self) -> Result<(), MindValidationError> {
-        super::common::validate_mind_text(self.question.clone(), "open-question proposal")?;
-        super::common::validate_unit(self.salience, "open-question proposal salience")?;
-        if self.related_beliefs.len() > super::common::MAX_RELATED_IDS {
+        crate::mind::common::validate_mind_text(self.question.clone(), "open-question proposal")?;
+        crate::mind::common::validate_unit(self.salience, "open-question proposal salience")?;
+        if self.related_beliefs.len() > crate::mind::common::MAX_RELATED_IDS {
             return Err(MindValidationError::TooManyItems {
                 field: "open-question proposal related beliefs",
                 length: self.related_beliefs.len(),
-                maximum: super::common::MAX_RELATED_IDS,
+                maximum: crate::mind::common::MAX_RELATED_IDS,
             });
         }
         if self.expected_version == Some(0) {
@@ -207,9 +210,9 @@ pub struct AgendaUpdateProposal {
 
 impl AgendaUpdateProposal {
     pub fn validate(&self) -> Result<(), MindValidationError> {
-        super::common::validate_unit(self.salience, "agenda proposal salience")?;
-        super::common::validate_unit(self.activation, "agenda proposal activation")?;
-        super::common::validate_unit(self.stability, "agenda proposal stability")?;
+        crate::mind::common::validate_unit(self.salience, "agenda proposal salience")?;
+        crate::mind::common::validate_unit(self.activation, "agenda proposal activation")?;
+        crate::mind::common::validate_unit(self.stability, "agenda proposal stability")?;
         if self.expected_version == Some(0) {
             return Err(MindValidationError::ZeroVersion);
         }
@@ -245,7 +248,7 @@ pub struct ConsolidationConfig {
     /// 一次兴趣激活最多抬多少**长期好感**（比激活度小一个量级：好感是慢变量）。
     pub max_interest_affinity_delta: f32,
     /// 兴趣的两档衰减半衰期。时间做的事，不需要谁的批准，但需要有个名字。
-    pub interest: super::interest::InterestTuning,
+    pub interest: crate::mind::interest::InterestTuning,
     /// 证据质量的判据表（与 belief 共用同一张 [`crate::ConfidenceTuning`]）。
     pub confidence: crate::ConfidenceTuning,
     pub max_updates_per_reflection: usize,
@@ -264,7 +267,7 @@ pub fn storage_validation_config() -> ConsolidationConfig {
         max_preference_delta: 1.0,
         max_interest_activation_delta: 1.0,
         max_interest_affinity_delta: 1.0,
-        interest: super::interest::InterestTuning::default(),
+        interest: crate::mind::interest::InterestTuning::default(),
         confidence: crate::ConfidenceTuning::default(),
         max_updates_per_reflection: 128,
     }
@@ -279,7 +282,7 @@ impl Default for ConsolidationConfig {
             // 证据质量缩放（见 `interest_push`），这两个数只是各自的**天花板**。
             max_interest_activation_delta: 0.5,
             max_interest_affinity_delta: 0.05,
-            interest: super::interest::InterestTuning::default(),
+            interest: crate::mind::interest::InterestTuning::default(),
             confidence: crate::ConfidenceTuning::default(),
             max_updates_per_reflection: 32,
         }
@@ -288,13 +291,13 @@ impl Default for ConsolidationConfig {
 
 impl ConsolidationConfig {
     pub fn validate(self) -> Result<(), MindValidationError> {
-        super::common::validate_unit(self.max_belief_delta, "maximum belief delta")?;
-        super::common::validate_unit(self.max_preference_delta, "maximum preference delta")?;
-        super::common::validate_unit(
+        crate::mind::common::validate_unit(self.max_belief_delta, "maximum belief delta")?;
+        crate::mind::common::validate_unit(self.max_preference_delta, "maximum preference delta")?;
+        crate::mind::common::validate_unit(
             self.max_interest_activation_delta,
             "maximum interest activation delta",
         )?;
-        super::common::validate_unit(
+        crate::mind::common::validate_unit(
             self.max_interest_affinity_delta,
             "maximum interest affinity delta",
         )?;
@@ -450,7 +453,7 @@ impl Consolidation {
                     .beliefs
                     .find_by_key(
                         update.scope,
-                        &super::common::normalized_key(&update.proposition),
+                        &crate::mind::common::normalized_key(&update.proposition),
                     )
                     .await?
             };
@@ -464,7 +467,7 @@ impl Consolidation {
             } else {
                 services
                     .preferences
-                    .find_by_key(&super::common::normalized_key(&update.subject))
+                    .find_by_key(&crate::mind::common::normalized_key(&update.subject))
                     .await?
             };
             plan.preferences.push(self.prepare_preference(
@@ -479,7 +482,7 @@ impl Consolidation {
             } else {
                 services
                     .interests
-                    .find_by_key(&super::common::normalized_key(&update.topic))
+                    .find_by_key(&crate::mind::common::normalized_key(&update.topic))
                     .await?
             };
             plan.interests
@@ -493,7 +496,7 @@ impl Consolidation {
                     .open_questions
                     .find_open_by_key(
                         update.scope,
-                        &super::common::normalized_key(&update.question),
+                        &crate::mind::common::normalized_key(&update.question),
                     )
                     .await?
             };
@@ -554,7 +557,7 @@ impl Consolidation {
                 )?;
                 if existing.scope() != proposal.scope
                     || existing.proposition_key()
-                        != super::common::normalized_key(&proposal.proposition)
+                        != crate::mind::common::normalized_key(&proposal.proposition)
                 {
                     return Err(ConsolidationError::ScopeMismatch);
                 }
@@ -637,7 +640,8 @@ impl Consolidation {
                     proposal.expected_version,
                     existing.version(),
                 )?;
-                if existing.subject_key() != super::common::normalized_key(&proposal.subject) {
+                if existing.subject_key() != crate::mind::common::normalized_key(&proposal.subject)
+                {
                     return Err(ConsolidationError::ScopeMismatch);
                 }
                 let expected = existing.version();
@@ -698,7 +702,7 @@ impl Consolidation {
                     proposal.expected_version,
                     existing.version(),
                 )?;
-                if existing.topic_key() != super::common::normalized_key(&proposal.topic) {
+                if existing.topic_key() != crate::mind::common::normalized_key(&proposal.topic) {
                     return Err(ConsolidationError::ScopeMismatch);
                 }
                 let expected = existing.version();
@@ -807,7 +811,8 @@ impl Consolidation {
                     existing.version(),
                 )?;
                 if existing.scope() != proposal.scope
-                    || existing.question_key() != super::common::normalized_key(&proposal.question)
+                    || existing.question_key()
+                        != crate::mind::common::normalized_key(&proposal.question)
                 {
                     return Err(ConsolidationError::ScopeMismatch);
                 }
@@ -1012,16 +1017,16 @@ pub(crate) fn preference_evidence_source(
 
 /// 兴趣这一行的来源 → 这次修订算哪一类证据（口径同 [`preference_evidence_source`]）。
 #[must_use]
-pub(crate) fn interest_evidence_source(source: super::MindSource) -> crate::EvidenceSource {
+pub(crate) fn interest_evidence_source(source: crate::mind::MindSource) -> crate::EvidenceSource {
     match source {
-        super::MindSource::Seed | super::MindSource::Admin | super::MindSource::Conversation => {
-            crate::EvidenceSource::ExplicitUserInfo
-        }
-        super::MindSource::ToolResult => crate::EvidenceSource::Observation,
-        super::MindSource::Experience | super::MindSource::Reflection => {
+        crate::mind::MindSource::Seed
+        | crate::mind::MindSource::Admin
+        | crate::mind::MindSource::Conversation => crate::EvidenceSource::ExplicitUserInfo,
+        crate::mind::MindSource::ToolResult => crate::EvidenceSource::Observation,
+        crate::mind::MindSource::Experience | crate::mind::MindSource::Reflection => {
             crate::EvidenceSource::RepeatedEvidence
         }
-        super::MindSource::Inference => crate::EvidenceSource::Observation,
+        crate::mind::MindSource::Inference => crate::EvidenceSource::Observation,
     }
 }
 
@@ -1045,9 +1050,10 @@ fn net_evidence_push(
     now: DateTime<Utc>,
 ) -> f32 {
     let push_for = |supports: bool| {
-        super::belief::evidence_of(evidence_refs, source, supports, now).map_or(0.0, |evidence| {
-            crate::confidence::step_push(&evidence, 0, tuning)
-        })
+        crate::mind::belief::evidence_of(evidence_refs, source, supports, now)
+            .map_or(0.0, |evidence| {
+                crate::confidence::step_push(&evidence, 0, tuning)
+            })
     };
     let net = push_for(true) - push_for(false);
     (net * (1.0 - prior_inertia.clamp(0.0, 1.0))).clamp(-1.0, 1.0)
@@ -1076,7 +1082,7 @@ const CHALLENGE_STABILITY_GAIN: f32 = 0.05;
 /// 关键区别是**被挑战 ≠ 被说服**：`Contradict` 只表示"有人不同意 / 出现了相反说法"，
 /// 正确的反应是轻微动摇但更稳固；只有 `Retract`（她自己改了主意，或明确被论据说服）
 /// 才按满幅下调。改主意本身是人格的一部分，不该被当成需要纠正的错误。
-pub(super) fn stance_deltas(
+pub(crate) fn stance_deltas(
     proposal: &BeliefUpdateProposal,
     max_delta: f32,
     prior_evidence: usize,
@@ -1128,9 +1134,9 @@ fn evidence_push_of(
         BeliefOperation::Contradict => false,
         BeliefOperation::Upsert | BeliefOperation::Retract => proposal.confidence_delta >= 0.0,
     };
-    let Some(evidence) = super::belief::evidence_of(
+    let Some(evidence) = crate::mind::belief::evidence_of(
         &proposal.evidence_refs,
-        super::belief::evidence_source_of(proposal.source, supports),
+        crate::mind::belief::evidence_source_of(proposal.source, supports),
         supports,
         now,
     ) else {
