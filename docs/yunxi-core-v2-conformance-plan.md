@@ -210,10 +210,17 @@ yunxi-core（认知核心）
   `deliberation.expression-drive`（10 子模块）+ 迁移 5 个既有叶子 + 4 个叶子重锚 source 行号，
   validate **0 error / 29 warning**。
 
-**待做（第二步）：`impulse` 独立成层。** `ExpressionImpulse` / `ImpulseDisposition` 与
-"drive 按权重折成强度、再由风险压住"那一步；判定侧仍留在 expression.rs。
+**已落地（第二步，commit `4117735`）：`impulse` 独立成层。**
+- 新模块 `crates/yunxi-core/src/impulse.rs`（193 行）：搬走 `ExpressionImpulse`（7 个访问器）
+  与 `ImpulseDisposition`，并把原先散在 `assess` 里的四行折叠抽成
+  `impulse_of(input, params, drive, social_risk, attention_escalation)`——**语句顺序逐字一致**，
+  `assess` 里 17 行变一行。expression.rs 1995 → **1836 行**。
+- 一处必要的写法变更：字段私有后跨模块不能再直接读，29 处 `impulse.strength` / `.social_risk` /
+  `.urgency` / `.drive` 改成访问器调用（语义不变，反而把封装还回来了）。
+- 保真对拍：两个类型与搬迁前**逐字一致**（2224 / 1035 字符）；折叠语句序列一致（只多出签名的两个 `f32`）。
+- 结构库：新建叶子 `deliberation.expression-drive.impulse`（4 个 API）；validate 0 error / 29 warning。
 
-**待做（第三步，C1）：判定搬进 executive。** speak / wait / silence 的产物与
+**待做（第三步，C1）——下一步就做这个：判定搬进 executive。** speak / wait / silence 的产物与
 `ExpressionSystem::assess` 的判定段迁到 `deliberation.executive.decision`（P0 已建壳）。
 硬约束：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 名字与语义不变；
 主动开口频率要对拍（这是 C1+C2 的直接代价）。
@@ -304,4 +311,4 @@ yunxi-core（认知核心）
 | 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
 | P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
-| P2 表达轴拆三层 | **第一步已落地**（驱动层独立） | `015a7db`；expression.rs 3219 → 1995 行；0 error / 29 warning |
+| P2 表达轴拆三层 | **第一、二步已落地**（驱动层 + 冲动层） | `015a7db`、`4117735`；expression.rs 3219 → 1836 行；0 error / 29 warning |
