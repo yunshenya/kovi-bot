@@ -6810,8 +6810,13 @@ mod tests {
     /// - 计划里那个 `goal` **确实**进了这一趟任务的记忆（探针在后续轮次里看得到它）；
     /// - 但 durable 目标账本**一次写入都没有**（`created_owners` 为空）。
     ///
-    /// 通道是存在的（`StateUpdateProposal::StartGoal`），只是没有任何东西构造它；
-    /// 一旦将来有人在 planner 那条路上接上它，这一条就会红。
+    /// 通道是存在的（`StateUpdateProposal::StartGoal`），而**生产侧没有生产者**：
+    /// Core 与两台宿主都不构造它，`goal → open_loop` 因此在生产里不可达——这是
+    /// 尚未启用的扩展点，不是断掉的接线。一旦将来有人在 planner 那条路上接上它，
+    /// 这一条就会红（那正是它该红的时候：口径变了）。
+    ///
+    /// 通道本身通不通由下面那条 `a_plan_that_starts_a_goal_*` 负责证明——两条合起来
+    /// 才是完整的判据："没有生产者时不会被误建" + "有计划带着它时真的落库"。
     #[tokio::test]
     async fn an_ordinary_turn_never_creates_a_durable_goal() {
         let conversation_id = ConversationId::new();
@@ -6872,6 +6877,84 @@ mod tests {
         assert!(
             goals.created_owners.lock().expect("goal lock").is_empty(),
             "普通事件不该创建 durable Goal"
+        );
+    }
+
+    /// 一条**真的带着 `StartGoal`** 的计划：目标与它的跟踪交代一起落库。
+    struct GoalStartingModel {
+        owner: Owner,
+    }
+
+    impl ModelBackend for GoalStartingModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async move {
+                let draft =
+                    crate::GoalDraft::new(self.owner, crate::GoalKind::Project, "把海报画完")
+                        .map_err(|error| crate::ModelBackendError::InvalidPlan {
+                            reason: error.to_string(),
+                        })?;
+                Ok(DecisionPlan {
+                    disposition: DecisionDisposition::Silent,
+                    intents: Vec::new(),
+                    state_updates: vec![StateUpdateProposal::StartGoal { draft }],
+                    expectations: Vec::new(),
+                    goal: None,
+                })
+            })
+        }
+    }
+
+    /// **目标那条通道是通的：凡是有计划带着 `StartGoal`，两张账本都会写。**
+    ///
+    /// 与上面那条配对。`StateUpdateProposal::{StartGoal, CancelGoal}` 在 Core 与
+    /// 宿主里**都没有生产者**（CLI 宿主的 `/todo` 只造 `CreateOpenLoop`），
+    /// `goal → open_loop` 那条动机链因此在生产里不可达——这是**尚未启用的扩展点**，
+    /// 不是断掉的接线。上面那条钉住"没有生产者时不会被误建"，这一条钉住另一面：
+    /// 一旦计划里真的带着它，它会一路走到 `GoalStore` 与 `OpenLoopStore`，
+    /// 并且派生出那条 `goal:<id>` 去重键的跟踪交代。缺了这一面，"将来接上生产者"
+    /// 就只是句空话——没有任何东西证明接上之后会真的生效。
+    ///
+    /// 归属取**这一轮自己的作用域**（会话）：`StateWriteScope` 只放行落在本轮作用域上
+    /// 的提案。将来接生产者时这条约束同样适用，不是测试的将就。
+    #[tokio::test]
+    async fn a_plan_that_starts_a_goal_persists_the_goal_and_its_tracking_open_loop() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let owner = Owner::Conversation(conversation_id);
+        let goals = Arc::new(TestGoalStore::default());
+        let open_loops = Arc::new(TestOpenLoopStore::default());
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(GoalStartingModel { owner }))
+                .with_goals(Arc::clone(&goals) as Arc<dyn crate::GoalStore>)
+                .with_open_loops(Arc::clone(&open_loops) as Arc<dyn crate::OpenLoopStore>),
+        )
+        .expect("valid runtime");
+
+        let outcome = runtime
+            .process_event_with_planner(direct_message(conversation_id, person_id))
+            .await
+            .expect("a plan carrying StartGoal must be applied, not rejected");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+
+        // ① 目标落库，且落在这一轮的作用域上。
+        assert_eq!(
+            goals.created_owners.lock().expect("goal lock").as_slice(),
+            &[owner],
+            "计划说要起的目标必须写进 durable 账本"
+        );
+        let listed = goals.created.lock().expect("goal lock").clone();
+        let goal_id = listed.first().expect("启了目标之后账本里该有一条").id();
+        // ② v2 的 `goal → open_loop`：跟踪条同批派生，去重键是 `goal:<id>`。
+        let created = open_loops
+            .created_dedupe_keys
+            .lock()
+            .expect("open loop lock")
+            .clone();
+        assert_eq!(
+            created,
+            vec![Some(format!("goal:{goal_id}"))],
+            "目标是落库了，但它那条跟踪交代没有按 `goal:<id>` 派生出来"
         );
     }
 
@@ -8472,6 +8555,9 @@ mod tests {
         fetched_ids: Mutex<Vec<GoalId>>,
         listed_owners: Mutex<Vec<(Owner, usize)>>,
         created_owners: Mutex<Vec<Owner>>,
+        /// 每次 `create` 真的落下去的那条目标。归属只说明"记在谁头上"，
+        /// **id 才能跟下游派生出来的 `goal:<id>` 对上账**。
+        created: Mutex<Vec<Goal>>,
         updated: Mutex<Vec<Goal>>,
     }
 
@@ -8497,11 +8583,16 @@ mod tests {
                     .lock()
                     .expect("goal create recorder lock")
                     .push(draft.owner());
-                Goal::from_draft(GoalId::new(), draft, Utc::now()).map_err(|error| {
+                let goal = Goal::from_draft(GoalId::new(), draft, Utc::now()).map_err(|error| {
                     crate::GoalStoreError::InvalidRequest {
                         reason: error.to_string(),
                     }
-                })
+                })?;
+                self.created
+                    .lock()
+                    .expect("goal create recorder lock")
+                    .push(goal.clone());
+                Ok(goal)
             })
         }
 
@@ -8543,6 +8634,9 @@ mod tests {
         loops: Vec<OpenLoop>,
         listed_owners: Mutex<Vec<Owner>>,
         created_owners: Mutex<Vec<Owner>>,
+        /// 每次 `create` 收到的去重键。归属只说明"写给了谁"，**去重键才说明写的是
+        /// 哪一条**（`goal:<id>` 那条跟踪条就靠它认出来）。
+        created_dedupe_keys: Mutex<Vec<Option<String>>>,
         resolved: Mutex<Vec<OpenLoopId>>,
         deferred: Mutex<Vec<(OpenLoopId, Option<chrono::DateTime<Utc>>)>>,
         visible: Option<(OpenLoopId, Owner)>,
@@ -8586,6 +8680,10 @@ mod tests {
                     .lock()
                     .expect("open-loop create recorder lock")
                     .push(draft.owner());
+                self.created_dedupe_keys
+                    .lock()
+                    .expect("open-loop dedupe-key recorder lock")
+                    .push(draft.dedupe_key().map(str::to_owned));
                 OpenLoop::from_draft(OpenLoopId::new(), draft, Utc::now()).map_err(|error| {
                     crate::OpenLoopStoreError::InvalidRequest {
                         reason: error.to_string(),

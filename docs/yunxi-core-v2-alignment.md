@@ -26,7 +26,7 @@
 | **预测与世界模型** world_model → expectation → prediction → prediction_error | ✅ `c69f0d7` | `world_model/expectation.rs`（自述"我预测接下来会发生什么"，P6 从执行层迁入）+ `world_model/prediction.rs` + `cognition/prediction.rs`（误差压力） |
 | **状态转换 / 归纳器** state_transition | ✅ `f90cbda` `7852041` `c489101` | `state/transition.rs`：`StateWriteScope`（判据）+ `StateReducer`（提案与**预测误差**都在这里折成状态差分）+ `ApplyOutcome`（写了 vs 本来就不该写）。runtime 只剩错误映射、`note_state_transition` 与端口读写 |
 | **记忆系统** trace → encoding → promotion → consolidation → long-term → decay | ✅ `361b272` `87f1e0a` | `memory/{mod,trace,encoding,promotion,consolidation,decay}.rs`。巩固/晋级由 mind 迁入（v2 的链就是这么排的） |
-| **动机与目标层** goal → open_loop | ✅ `023dcd7` `61ab433` `75e309a` | `motivation/{goal,open_loop}.rs`；`open_loop_draft_for_goal` 实现那条产生关系，**1:1 接线**（目标一立派生一条跟踪条，去重键 `goal:<id>`；取消目标一并取消） |
+| **动机与目标层** goal → open_loop | ✅ `023dcd7` `61ab433` `75e309a` | `motivation/{goal,open_loop}.rs`；`open_loop_draft_for_goal` 实现那条产生关系，**1:1 接线**（目标一立派生一条跟踪条，去重键 `goal:<id>`；取消目标一并取消）。**生产侧未启用**：`StateUpdateProposal::{StartGoal, CancelGoal}` 在 Core 与两台宿主里**没有生产者**（CLI 宿主的 `/todo` 只造 `CreateOpenLoop`），所以这条链在生产里不可达——扩展点，不是断线。发布链路本身有集成测试兜着（`runtime::tests::a_plan_that_starts_a_goal_persists_the_goal_and_its_tracking_open_loop`） |
 | **表达驱动层** expression_drive → impulse | ✅ `015a7db` `4117735` | `expression_drive.rs`（六项来源）+ `impulse.rs`（折成一次冲动）。风险**不是**第七个理由，是压住它的力 |
 | **执行层** executive → speak / wait / silence | ✅ `141cc97` `c086168` `bed1e10` | `executive/{plan,decision,arbiter}.rs` + 控制器：**规划、判定、仲裁三者都在执行层**（9750 行 / 10 文件）。编排留在 `expression.rs`（执行层不得回头调驱动层，policy 有同名规则） |
 | **能力层** model → action | ➖ 勘误 | 代码里**模型不产行动**：`model.intrinsic → executive.plan`、`expression → model`（发言单），每个动作仍过执行层的仲裁。这一层位置不动 |

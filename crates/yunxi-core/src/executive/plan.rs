@@ -768,14 +768,29 @@ pub enum StateUpdateProposal {
     /// 未结之事是 **Core 自己的状态**，所以它走这条通道——它不是一个动作，
     /// 宿主也不是它的主人（台账 §1、§2.3）。这曾经是 `ProposedAction` 上的四个
     /// 变体之一，于是同一批语义有两条通道：一条给宿主执行，一条给 Core 记账。
+    ///
+    /// **生产侧现状**：唯一的生产者是 CLI 宿主的 `/todo` 命令
+    /// （`apps/yunxi-cli/src/lib.rs`）；QQ 宿主的模型计划不构造它。
     CreateOpenLoop {
         draft: OpenLoopDraft,
     },
     /// 起一个目标。
+    ///
+    /// 通道是完整的（`StateReducer` 会落 `GoalStore`，并按 `goal:<id>` 派生出那条
+    /// 跟踪用的未结之事），但**它是尚未启用的扩展点**：Core 与两台宿主里都没有
+    /// 生产者构造它，所以 `goal → open_loop` 那条动机链在生产里不可达。凡是有计划
+    /// 真的带上它，落库链路是通的——`runtime::tests::a_plan_that_starts_a_goal_*`
+    /// 钉住了这一面（另一面由 `an_ordinary_turn_never_creates_a_durable_goal` 钉住）。
+    ///
+    /// 接生产者时注意两件事：① `draft.owner()` 必须落在**这一轮自己的作用域**上，
+    /// 否则 `StateWriteScope` 整批拒绝；② 目标是长期方向，不该由普通事件反复生成。
     StartGoal {
         draft: GoalDraft,
     },
     /// 取消一个目标。
+    ///
+    /// 与 [`Self::StartGoal`] 同一状态：通道通、**生产侧没有生产者**（真要接就得
+    /// 先回答"什么算她自己决定放弃这件长期的事"）。
     CancelGoal {
         goal_id: GoalId,
         owner: Owner,
