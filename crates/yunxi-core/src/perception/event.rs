@@ -914,25 +914,64 @@ impl InteractionCuesObservedEvent {
 /// 挂不上入站消息还有第二个理由：`WorldEvent` 的信封注解是给"事件进场时就知道"
 /// 的东西准备的（[`WorldEvent::with_interpretation`]）；这一格是**事后**才有的。
 ///
-/// # 它是观察型事件
+/// # 它是观察型事件，但**必须知道自己在说哪条消息**
 ///
 /// 与 cues 一样，运行时对它**不买模型轮**（`observed_without_planning`）：
 /// 它补齐的是上下文与诊断面，不是一次表达机会。所以它的注意力档位是一份**记录**，
 /// 不是一笔开销。
+///
+/// 但"不参与这一轮回复"不等于"可以没有归属"。此前这个事件只带 `person_id`：
+/// 它落进全局工作状态、跑不进任何会话的上下文，于是模型认出来的
+/// [`SpeechAct::Correction`] / [`SpeechAct::Promise`] 在下一轮也读不到——名额花了，
+/// 话没带到。所以因果 ID（`message_id`）与会话归属（`conversation_id`）跟着事件走：
+/// 宿主在**提交时**就知道它们（它是在给某条具体消息补理解），Core 也就能把这条
+/// 解释放进**它说的那个会话**。
+///
+/// 两个字段是 `Option` 但**没有 `serde(default)`**：取值可以是 `null`（确实不知道
+/// 说的是哪条消息），键不能缺——与 `MessageReceivedEvent` 那条"宿主与 Core 同仓同发、
+/// 少一个字段就是坏载荷"是同一条规矩。`scope()` 把它们折成事件作用域，`validate`
+/// 按那个函数判，所以"字段说会话、信封说人"这种自相矛盾的事件进不来。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageInterpretedEvent {
     /// 这条解释关于谁。
     pub person_id: PersonId,
+    /// 这条解释针对的**原消息**（因果 ID）。
+    pub message_id: Option<MessageId>,
+    /// 原消息所在会话。有了它，解释才进得了那个会话的上下文。
+    pub conversation_id: Option<ConversationId>,
     /// 解释结果本体。
     pub interpretation: InterpretedMessage,
 }
 
 impl MessageInterpretedEvent {
+    /// 造一条晚到的解释结果。**两个因果字段必须显式给**——它们不是可选的理解，
+    /// 是"这句话说的是哪条消息"本身；确实不知道就传 `None`，但别默认省略。
     #[must_use]
-    pub const fn new(person_id: PersonId, interpretation: InterpretedMessage) -> Self {
+    pub const fn new(
+        person_id: PersonId,
+        message_id: Option<MessageId>,
+        conversation_id: Option<ConversationId>,
+        interpretation: InterpretedMessage,
+    ) -> Self {
         Self {
             person_id,
+            message_id,
+            conversation_id,
             interpretation,
+        }
+    }
+
+    /// 这条解释该走哪个事件作用域。
+    ///
+    /// 知道会话就按会话走（那样它才进得了那个会话的工作状态），否则退回按人走
+    /// （旧宿主的读法，与 `InteractionCuesObserved` 一致）。
+    #[must_use]
+    pub const fn scope(&self) -> crate::EventScope {
+        match self.conversation_id {
+            Some(conversation_id) => crate::EventScope::Conversation { conversation_id },
+            None => crate::EventScope::Person {
+                person_id: self.person_id,
+            },
         }
     }
 
@@ -1536,10 +1575,7 @@ impl WorldEvent {
             return Err(EventValidationError::ScopeMismatch);
         }
         if let WorldEventKind::MessageInterpreted(interpreted) = &self.kind
-            && self.scope
-                != (EventScope::Person {
-                    person_id: interpreted.person_id,
-                })
+            && self.scope != interpreted.scope()
         {
             return Err(EventValidationError::ScopeMismatch);
         }
@@ -2018,13 +2054,13 @@ mod tests {
         EventType, EventValidationError, GoalCompletedEvent, GoalUpdatedEvent, HostDeclaredEvent,
         HostForm, InteractionCuesObservedEvent, MAX_HOST_EVENT_KIND_BYTES,
         MAX_HOST_EVENT_SUMMARY_BYTES, MAX_MESSAGE_ATTACHMENTS, MAX_TOOL_ERROR_DETAIL_CHARS,
-        MAX_TOOL_RESULT_BYTES, Message, MessageContent, MessageReceivedEvent, MessageSentEvent,
-        MessageValidationError, ToolCompletedEvent, ToolFailedEvent, TraceError, WorldEvent,
-        WorldEventKind,
+        MAX_TOOL_RESULT_BYTES, Message, MessageContent, MessageInterpretedEvent,
+        MessageReceivedEvent, MessageSentEvent, MessageValidationError, ToolCompletedEvent,
+        ToolFailedEvent, TraceError, WorldEvent, WorldEventKind,
     };
     use crate::{
-        ConversationId, ConversationKind, EventId, GoalId, InteractionCues, MessageId, PersonId,
-        ToolNotificationPolicy,
+        ConversationId, ConversationKind, EventId, GoalId, InteractionCues, InterpretedMessage,
+        MessageId, PersonId, ToolNotificationPolicy,
     };
     use chrono::Utc;
 
@@ -2587,6 +2623,78 @@ mod tests {
 
         assert_eq!(
             mismatched.validate(8),
+            Err(EventValidationError::ScopeMismatch)
+        );
+    }
+
+    /// **解释结果的因果字段与信封作用域必须自洽。**
+    ///
+    /// 判据由 `MessageInterpretedEvent::scope()` 唯一给出：知道会话就按会话走，
+    /// 否则按人走。这里三侧一起给——配对的两个都放行，错配的两个都拒——否则
+    /// "只要是人作用域就放行"的旧写法也能过。
+    #[test]
+    fn interpreted_events_require_the_scope_their_causal_ids_imply() {
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let interpretation = InterpretedMessage::new(
+            crate::perception::interpretation::SpeechAct::Correction,
+            crate::perception::interpretation::InterpretationTarget::Agent,
+            crate::perception::interpretation::InterpretationEvidence::HostModel,
+            0.9,
+        );
+        let event = |message_id, scoped_conversation, scope| {
+            WorldEvent::new(
+                Utc::now(),
+                scope,
+                EventPriority::Normal,
+                WorldEventKind::MessageInterpreted(MessageInterpretedEvent::new(
+                    person_id,
+                    message_id,
+                    scoped_conversation,
+                    interpretation,
+                )),
+            )
+        };
+
+        // 知道会话 ⇒ 会话作用域（解释才进得了那个会话的上下文）。
+        assert_eq!(
+            event(
+                Some(MessageId::new()),
+                Some(conversation_id),
+                EventScope::Conversation { conversation_id },
+            )
+            .validate(8),
+            Ok(())
+        );
+        // 不知道会话 ⇒ 人作用域（旧宿主的读法）。
+        assert_eq!(
+            event(None, None, EventScope::Person { person_id }).validate(8),
+            Ok(())
+        );
+        // 字段说会话、信封说人（或反过来）：自相矛盾，不许进。
+        assert_eq!(
+            event(
+                Some(MessageId::new()),
+                Some(conversation_id),
+                EventScope::Person { person_id },
+            )
+            .validate(8),
+            Err(EventValidationError::ScopeMismatch)
+        );
+        assert_eq!(
+            event(None, None, EventScope::Conversation { conversation_id }).validate(8),
+            Err(EventValidationError::ScopeMismatch)
+        );
+        // 会话对不上号也必须拒——"有会话就行"会让解释落进别人的上下文。
+        assert_eq!(
+            event(
+                Some(MessageId::new()),
+                Some(conversation_id),
+                EventScope::Conversation {
+                    conversation_id: ConversationId::new(),
+                },
+            )
+            .validate(8),
             Err(EventValidationError::ScopeMismatch)
         );
     }

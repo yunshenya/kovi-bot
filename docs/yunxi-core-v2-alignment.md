@@ -21,6 +21,7 @@
 |---|---|---|
 | **适配器** ports / driver / channel | ✅ `f99156f` | `crates/yunxi-core/src/adapter/{ports,driver,channel}.rs`。**图上那条 `ports → driver → channel` 是声明不是调用链**：三者都由 runtime 装配，谁都不调下一个（写进了 `adapter/mod.rs`） |
 | **感知与解释层** event / intent / attention / channel | 🔀 `7b15d4f` | `perception/{event,attention,intent}.rs`。两个"intent"曾同名两义，已分开：**语义理解**在 `perception::intent`（宿主产出，`InteractionCues`），**动作意图词汇表**在 `act::intent`。图上那格 `channel（频道/上下文含话题）` 在代码里是**状态层**的会话快照（`state.cognitive.working`），不是感知产物——不改代码，按此登记 |
+| **语义理解（后验观察链，不是主链上的一步）** | 🔀 `7b15d4f` `387aeba` | 图把 `intent` 画在 `event → attention` 之间，**代码里它在主链之外**：宿主那次会话理解是后台跑的（宿主不等待它），结果到账时原消息早已处理完，所以它作为 `MessageInterpretedEvent` 走**晚到通道**，运行时对它 `observed_without_planning`（不买模型轮、不回头改这一轮的回复判定）。它带来的是**后验**：`speech_act` 进注意力读数与诊断面，解释结果按因果 ID（`message_id`）与会话归属（`conversation_id`）落进**原消息所在会话**的上下文，供**后续**回合使用；本轮的"回不回、回什么"不受它影响。**这是刻意契约**（"同一份理解不重复花钱"），不是待补的缺口。宿主两条自有回复路径（`model/{private,group}.rs`）手里没有 Core 的因果 ID，只能按人归属上报——那两条路的解释只服务画像与关系 |
 | **认知状态层** cognitive_state { affect · relation · attention · working_memory } | ✅ `b237d97` `2246a6a` | `state/{cognitive,working,working_memory,affect,relation}.rs`。两条边界写进 `state/mod.rs`：① 聚合是每轮的工作副本、**端口才是持久化的 owner**（所以"状态属于谁"靠注水，不需要复合键）；② 按会话与按人是两件事 |
 | **预测与世界模型** world_model → expectation → prediction → prediction_error | ✅ `c69f0d7` | `world_model/expectation.rs`（自述"我预测接下来会发生什么"，P6 从执行层迁入）+ `world_model/prediction.rs` + `cognition/prediction.rs`（误差压力） |
 | **状态转换 / 归纳器** state_transition | ✅ `f90cbda` `7852041` `c489101` | `state/transition.rs`：`StateWriteScope`（判据）+ `StateReducer`（提案与**预测误差**都在这里折成状态差分）+ `ApplyOutcome`（写了 vs 本来就不该写）。runtime 只剩错误映射、`note_state_transition` 与端口读写 |
@@ -37,7 +38,7 @@
 | v2 那行 | 判定 | 说明 |
 |---|---|---|
 | `ports → driver → channel` | ✅ 归位 / ➖ 边 | 三个模块已在一层；**调用链不存在**（见 1.1） |
-| `event → intent → attention → channel` | 🔀 | `event → attention` 成立；`intent`（宿主理解）与 `channel`（会话上下文）各归其位，见 1.1 |
+| `event → intent → attention → channel` | 🔀 | `event → attention` 成立；`intent`（宿主理解）与 `channel`（会话上下文）各归其位，见 1.1。**`intent` 那一格是后验观察链**：`MessageInterpretedEvent` 晚到、不买模型轮，按 `message_id` / `conversation_id` 落进原会话的上下文，影响的是**后续**回合，不是同一轮的回复决策 |
 | `cognitive_state (affect / relation / attention / working_memory)` | ✅ `2246a6a` | 四格都在聚合里 |
 | `world_model → expectation → prediction` / `prediction_error` | ✅ `c69f0d7` | 链成立；误差的出口是**账本与规划器**（`prediction → executive`） |
 | `memory_trace → encoding → promotion` / `consolidation → long_term_memory → decay` | ✅ `87f1e0a` | 六格齐 |

@@ -149,7 +149,7 @@ flowchart TB
 | # | 依赖链 |
 |---|---|
 | 1 | `ports → driver → channel` |
-| 2 | `event → intent → attention → channel` |
+| 2 | `event → intent → attention → channel`（`intent` 那一格在**后验观察链**上：晚到的解释结果不买模型轮、不回头改本轮的回复判定，只按因果 ID 落进原会话的上下文供后续回合使用——见 `docs/yunxi-core-v2-alignment.md` §1.1/§1.2） |
 | 3 | `cognitive_state`（内含 affect / relation / attention / working_memory） |
 | 4 | `world_model → expectation → prediction` / `prediction_error` |
 | 5 | `memory_trace → encoding → promotion` / `consolidation → long_term_memory → decay` |

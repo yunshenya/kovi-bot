@@ -233,6 +233,26 @@ impl InterpretedMessage {
         Ok(())
     }
 
+    /// 一行可读读数：这句话**在做什么**。
+    ///
+    /// 给晚到的解释结果进会话历史用（见 `state::working` 的 `CompactEvent`）：
+    /// 只留一个事件类型名的话，模型读到的是一行没有内容的历史——分类有了，
+    /// 理解没带到。
+    ///
+    /// [`SpeechAct::Unknown`] 返回空串：它什么都没说，写进历史只是噪音。
+    #[must_use]
+    pub fn describe(self) -> String {
+        if self.speech_act.is_unknown() {
+            return String::new();
+        }
+        format!(
+            "这句话在做什么：{}（把握 {:.2}，{}判定）",
+            self.speech_act.as_str(),
+            self.confidence(),
+            self.evidence.as_str()
+        )
+    }
+
     /// 从散装标记**退回推导**一份解释结果。
     ///
     /// 什么时候走这里：宿主还没有跑（或这一轮不跑）会话理解，只交来了那几个布尔。
@@ -511,5 +531,37 @@ mod tests {
             event.validate(4),
             Err(crate::EventValidationError::InvalidInterpretation(_))
         ));
+    }
+
+    /// 一行可读读数：认出来的要写清楚，没认出来的**一个字都不写**。
+    ///
+    /// 这一行会进会话历史（见 `state::working` 的 `CompactEvent`），所以"什么都没
+    /// 认出来"写进去就是噪音；而认出来的那一档必须带上言语行为，否则模型读到的
+    /// 只是一个事件类型名。
+    #[test]
+    fn describe_names_the_speech_act_and_stays_silent_for_unknown() {
+        let unknown = InterpretedMessage::new(
+            SpeechAct::Unknown,
+            InterpretationTarget::Unspecified,
+            InterpretationEvidence::HostDeclared,
+            0.0,
+        );
+        assert_eq!(unknown.describe(), "");
+
+        let correction = InterpretedMessage::new(
+            SpeechAct::Correction,
+            InterpretationTarget::Agent,
+            InterpretationEvidence::HostModel,
+            0.9,
+        );
+        let line = correction.describe();
+        assert!(
+            line.contains(SpeechAct::Correction.as_str()),
+            "认出来的那一档要带上言语行为：{line:?}"
+        );
+        assert!(
+            line.contains(InterpretationEvidence::HostModel.as_str()),
+            "谁判的也要带上（宿主规则与模型判的要分得开）：{line:?}"
+        );
     }
 }

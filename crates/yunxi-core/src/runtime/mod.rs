@@ -12642,6 +12642,8 @@ mod tests {
                 EventPriority::Normal,
                 WorldEventKind::MessageInterpreted(MessageInterpretedEvent::new(
                     person_id,
+                    None,
+                    None,
                     interpretation,
                 )),
             );
@@ -12666,6 +12668,81 @@ mod tests {
                     if plan.intents.is_empty() && plan.state_updates.is_empty()
             ));
         }
+    }
+
+    /// **"不买模型轮"不等于"可以没有归属"**：解释结果要落进它说的那个会话。
+    ///
+    /// 此前这个事件只带 `person_id`、作用域固定是 `Person`，于是它只进全局工作状态：
+    /// 模型认出来的"纠正/承诺"在**原会话**的下一轮里读不到——名额花了，话没带到。
+    /// 这一条钉住两件事：事件按 `conversation_id` 定作用域，以及那一行在会话历史里
+    /// **有内容**（不是一个光秃秃的事件类型名）。
+    #[tokio::test]
+    async fn a_late_interpretation_lands_in_the_conversation_its_causal_id_names() {
+        let conversation_id = ConversationId::new();
+        let message_id = MessageId::new();
+        let person_id = PersonId::new();
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let interpretation = InterpretedMessage::new(
+            SpeechAct::Correction,
+            InterpretationTarget::Agent,
+            InterpretationEvidence::HostModel,
+            0.9,
+        );
+        let observed = MessageInterpretedEvent::new(
+            person_id,
+            Some(message_id),
+            Some(conversation_id),
+            interpretation,
+        );
+        assert_eq!(
+            observed.scope(),
+            EventScope::Conversation { conversation_id },
+            "知道会话就该按会话走，否则它进不了那个会话的工作状态"
+        );
+        let event = WorldEvent::new(
+            Utc::now(),
+            observed.scope(),
+            EventPriority::Normal,
+            WorldEventKind::MessageInterpreted(observed),
+        );
+        let outcome = runtime.process_event(event);
+        assert!(
+            matches!(outcome, ProcessingOutcome::Observed(_)),
+            "晚到的解释结果该被观察到，而不是被拒：{outcome:?}"
+        );
+
+        let conversation = runtime
+            .state()
+            .conversation(conversation_id)
+            .expect("解释结果该在那个会话的工作状态里");
+        let line = conversation
+            .recent_events
+            .iter()
+            .find(|event| event.event_type == crate::EventType::MessageInterpreted)
+            .expect("会话历史里该有这条解释");
+        let text = line.text.as_deref().unwrap_or_default();
+        assert!(
+            text.contains(SpeechAct::Correction.as_str()),
+            "历史里那行必须有内容（否则模型读到的只是一个事件类型名）：{text:?}"
+        );
+
+        // 旧宿主（两个因果字段都没给）仍然可读，退化成按人归属——不是整条事件被拒。
+        let legacy = MessageInterpretedEvent::new(
+            person_id,
+            None,
+            None,
+            InterpretedMessage::new(
+                SpeechAct::Promise,
+                InterpretationTarget::Agent,
+                InterpretationEvidence::HostModel,
+                0.8,
+            ),
+        );
+        assert_eq!(legacy.scope(), EventScope::Person { person_id });
     }
 
     #[tokio::test]

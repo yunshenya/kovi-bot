@@ -1003,7 +1003,14 @@ pub(crate) async fn group_message_event_after_ingress(
         MessageUnderstanding::default()
     };
     crate::yunxi::events::project_interaction_cues(event.user_id, understanding.interaction_cues());
-    crate::yunxi::events::project_interpretation(event.user_id, understanding.interpretation());
+    // Host 自己的回复路径：手里只有 QQ 的 `group_id`，没有 Core 侧的 `MessageId` /
+    // `ConversationId`，两个因果字段只能是 `None`（见 `private.rs` 同一处的说明）。
+    crate::yunxi::events::project_interpretation(
+        event.user_id,
+        None,
+        None,
+        understanding.interpretation(),
+    );
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         if let Some(attempt) = sampled_for_interjection.take() {

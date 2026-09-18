@@ -5,9 +5,9 @@ use chrono::Utc;
 use kovi::tokio::time::timeout;
 use std::time::Duration;
 use yunxi_core::{
-    Admission, EventPriority, EventScope, GoalCompletedEvent, GoalState, GoalUpdatedEvent,
-    IdentityStore, InteractionCues, InteractionCuesObservedEvent, InterpretedMessage,
-    MessageInterpretedEvent, WorldEvent, WorldEventKind,
+    Admission, ConversationId, EventPriority, EventScope, GoalCompletedEvent, GoalState,
+    GoalUpdatedEvent, IdentityStore, InteractionCues, InteractionCuesObservedEvent,
+    InterpretedMessage, MessageId, MessageInterpretedEvent, WorldEvent, WorldEventKind,
 };
 
 use super::host_perception::CallOutcome;
@@ -119,11 +119,16 @@ pub(crate) async fn record_call_ended(
 /// 三条边界：
 /// - **只补理解，不参与回复**：结果只走 `project_interaction_cues`（关系/情绪）与
 ///   `learn_user_profile_from_message`（画像）；这一轮回不回、回什么完全不受影响。
+///   解释结果本身仍然进**原消息所在会话**的上下文（靠 `message_id` /
+///   `conversation_id` 两个因果字段），只是不回头改这一轮的判定。
 /// - **后台 + 超时**：宿主不等待它，超时/失败只记日志；它也不改变消息去向。
 /// - **只对 Core 接管的回合跑**：Host 那两条路已经跑过一次，重复调用会让
 ///   `interaction_count` 涨两次。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn observe_core_owned_message(
     user_id: i64,
+    message_id: Option<MessageId>,
+    conversation_id: Option<ConversationId>,
     text: String,
     context: &'static str,
     nickname: String,
@@ -159,7 +164,12 @@ pub(crate) fn observe_core_owned_message(
         project_interaction_cues(user_id, understanding.interaction_cues());
         // 同一次理解的第二个出口：**这句话在做什么**。它与 cues 走同一条晚到通道，
         // 但只在真的认出什么时才发（见 `project_interpretation`）。
-        project_interpretation(user_id, understanding.interpretation());
+        project_interpretation(
+            user_id,
+            message_id,
+            conversation_id,
+            understanding.interpretation(),
+        );
         crate::model::learn_user_profile_from_message(
             user_id,
             &text,
@@ -215,14 +225,23 @@ pub(crate) fn project_interaction_cues(user_id: i64, cues: InteractionCues) {
 /// 与 [`project_interaction_cues`] 成对：同一次分类调用的两个出口，一个交情绪证据、
 /// 一个交言语行为。**只发真的认出什么的结果**——`unknown` 什么都不发：往 Core 塞一条
 /// "我不知道这是什么"只是噪音，而 Core 那一侧本来就会按标记退回推导。
-pub(crate) fn project_interpretation(user_id: i64, interpretation: InterpretedMessage) {
+///
+/// `message_id` / `conversation_id` 是**原消息**的因果身份：理解是后台跑的，结果到账
+/// 时那条消息早处理完了，没有这两个字段 Core 就不知道这条解释说的是哪条消息、该进哪个
+/// 会话的上下文。
+pub(crate) fn project_interpretation(
+    user_id: i64,
+    message_id: Option<MessageId>,
+    conversation_id: Option<ConversationId>,
+    interpretation: InterpretedMessage,
+) {
     if interpretation.speech_act.is_unknown() {
         return;
     }
     kovi::tokio::spawn(async move {
         match timeout(
             NORMAL_EVENT_TIMEOUT,
-            project_interpretation_inner(user_id, interpretation),
+            project_interpretation_inner(user_id, message_id, conversation_id, interpretation),
         )
         .await
         {
@@ -240,6 +259,8 @@ pub(crate) fn project_interpretation(user_id: i64, interpretation: InterpretedMe
 
 async fn project_interpretation_inner(
     user_id: i64,
+    message_id: Option<MessageId>,
+    conversation_id: Option<ConversationId>,
     interpretation: InterpretedMessage,
 ) -> Result<Admission, String> {
     let identities = super::IDENTITY_STORE
@@ -253,11 +274,16 @@ async fn project_interpretation_inner(
         .resolve_external_identity(&external)
         .await
         .map_err(|error| error.to_string())?;
-    let observed = MessageInterpretedEvent::new(person_id, interpretation);
+    // **因果 ID 与会话归属跟着事件走**：不给的话，Core 只能把这条解释放进全局
+    // 工作状态，模型认出来的"纠正/承诺"在下一轮也读不到——见
+    // `MessageInterpretedEvent` 的文档。
+    let observed =
+        MessageInterpretedEvent::new(person_id, message_id, conversation_id, interpretation);
+    let scope = observed.scope();
     bridge
         .submit_event(WorldEvent::new(
             Utc::now(),
-            EventScope::Person { person_id },
+            scope,
             EventPriority::Normal,
             WorldEventKind::MessageInterpreted(observed),
         ))

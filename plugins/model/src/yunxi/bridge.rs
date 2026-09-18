@@ -4207,6 +4207,10 @@ async fn resolve_and_submit_inner(
         let is_private = matches!(message.address, ConversationAddress::Direct { .. });
         crate::yunxi::events::observe_core_owned_message(
             message.sender_user_id,
+            // 因果 ID + 会话归属：后台理解的解释结果要落回**这条消息所在的会话**，
+            // 没有它们 Core 只能把它放进全局工作状态（见 `MessageInterpretedEvent`）。
+            Some(message_id),
+            Some(conversation_id),
             message.text.clone(),
             if is_private {
                 "private_chat"

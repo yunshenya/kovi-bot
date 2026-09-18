@@ -529,6 +529,8 @@ mod tests {
                 EventPriority::Normal,
                 WorldEventKind::MessageInterpreted(MessageInterpretedEvent::new(
                     person_id,
+                    None,
+                    None,
                     interpretation,
                 )),
             );

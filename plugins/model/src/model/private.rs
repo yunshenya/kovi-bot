@@ -701,7 +701,16 @@ pub(crate) async fn private_message_event_after_ingress(
         understand(batch_request.clone()).await
     };
     crate::yunxi::events::project_interaction_cues(user_id, understanding.interaction_cues());
-    crate::yunxi::events::project_interpretation(user_id, understanding.interpretation());
+    // 这一条是 **Host 自己的回复路径**（它不经过 Core 的回合），宿主手里只有 QQ 的
+    // `ReplyScope`，没有 Core 侧的 `MessageId` / `ConversationId`，所以两个因果字段
+    // 只能是 `None`：这条解释按人归属落进全局，只服务画像与关系，不进任何会话上下文。
+    // 走 Core 的那条路（`yunxi::events::observe_core_owned_message`）带得出这两个字段。
+    crate::yunxi::events::project_interpretation(
+        user_id,
+        None,
+        None,
+        understanding.interpretation(),
+    );
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         stop_private_reply(user_id, ingress).await;

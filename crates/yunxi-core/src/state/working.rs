@@ -143,6 +143,13 @@ impl CompactEvent {
                 // 意义就是把"Core 不认识的这件事"用宿主自己的话带进上下文；丢掉摘要，
                 // 留下来的就只有一个 Core 同样不认识的名字。
                 WorldEventKind::HostDeclared(host) => host.summary().to_owned(),
+                // 晚到的解释结果：**它存在的意义就是"那句话在做什么"**。只留一个
+                // `message_interpreted` 事件类型名，模型读到的是一行没有内容的历史——
+                // 分类有了，理解没带到。所以把言语行为与把握折成一句可读的话；
+                // `unknown` 不写（它什么都没说，写在历史里只是噪音）。
+                WorldEventKind::MessageInterpreted(interpreted) => {
+                    interpreted.interpretation.describe()
+                }
                 _ => String::new(),
             })
             .filter(|value| !value.is_empty())
