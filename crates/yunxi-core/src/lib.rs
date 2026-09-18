@@ -99,6 +99,7 @@ pub mod driver;
 pub mod event;
 pub mod executive;
 pub mod expression;
+pub mod expression_drive;
 pub mod goal;
 pub mod identity;
 pub mod intent;
