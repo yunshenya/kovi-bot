@@ -72,6 +72,11 @@ pub struct TurnReport {
     pub autonomous_tick: bool,
     /// The autonomous disposition, present only for autonomous ticks.
     pub autonomous: Option<AutonomousTurnDisposition>,
+    /// **这一轮改出来的状态迁移**（有界，一行一条；没有就是空的）。
+    ///
+    /// 与 [`crate::CognitiveRuntime::recent_transitions`] 分开：那是跨回合的尾巴，
+    /// 这个是"刚刚这一轮改了什么"。宿主拿它记日志、上面板——Core 自己不落库、不打印。
+    pub state_transitions: Vec<String>,
     /// **这一次主动接触真的投出去了**（`is_turn_output == false`，落点是人）。
     ///
     /// 与 [`Self::delivered_replies`] 分开：那个集合只装"本轮产出"（回复），而主动
@@ -130,6 +135,7 @@ impl TurnReport {
         observation: Option<RuntimeObservation>,
         plan: Option<&DecisionPlan>,
         actions: &[ActionResult],
+        state_transitions: Vec<String>,
     ) -> Self {
         let delivered_replies =
             plan.map_or_else(Vec::new, |plan| Self::collect_delivered(plan, actions));
@@ -146,6 +152,7 @@ impl TurnReport {
             }),
             autonomous: None,
             initiative,
+            state_transitions,
         }
     }
 
@@ -158,6 +165,7 @@ impl TurnReport {
             autonomous_tick: false,
             autonomous: None,
             initiative: None,
+            state_transitions: Vec::new(),
         }
     }
 
@@ -396,7 +404,7 @@ pub async fn drain(
                 result,
                 dismissed,
             } => {
-                record(result, dismissed, &event, observer).await;
+                record(result, dismissed, &event, observer, runtime).await;
                 observer.on_turn_end().await;
                 driven += 1;
             }
@@ -433,7 +441,7 @@ async fn drive(
                 result,
                 dismissed,
             } => {
-                record(result, dismissed, &event, observer).await;
+                record(result, dismissed, &event, observer, runtime).await;
                 observer.on_turn_end().await;
                 driven += 1;
             }
@@ -594,6 +602,7 @@ async fn observe(
                 autonomous_tick: observation.event_type == EventType::AutonomousConversationTick,
                 autonomous: None,
                 initiative: None,
+                state_transitions: runtime.take_turn_transitions(),
             },
             ProcessingOutcome::RejectedEvent { .. } => {
                 TurnReport::invalid(TurnOutcome::InvalidEvent)
@@ -614,6 +623,7 @@ async fn record(
     dismissed: bool,
     event: &WorldEvent,
     observer: &mut dyn CognitiveTurnObserver,
+    runtime: &mut CognitiveRuntime,
 ) {
     match result {
         // The host refused the event, so Core discarded the turn. A refusal
@@ -626,7 +636,12 @@ async fn record(
             actions,
             ..
         }) if dismissed => {
-            let report = TurnReport::cancelled_turn(Some(observation), Some(&plan), &actions);
+            let report = TurnReport::cancelled_turn(
+                Some(observation),
+                Some(&plan),
+                &actions,
+                runtime.take_turn_transitions(),
+            );
             observer.on_turn(event, &report).await;
         }
         Ok(PlannedProcessingOutcome::Planned {
@@ -635,7 +650,8 @@ async fn record(
             actions,
             ..
         }) => {
-            let report = planned_report(observation, &plan, actions);
+            let state_transitions = runtime.take_turn_transitions();
+            let report = planned_report(observation, &plan, actions, state_transitions);
             observer.on_turn(event, &report).await;
         }
         Ok(PlannedProcessingOutcome::RejectedEvent { .. }) => {
@@ -656,6 +672,7 @@ fn planned_report(
     observation: RuntimeObservation,
     plan: &DecisionPlan,
     actions: Vec<ActionResult>,
+    state_transitions: Vec<String>,
 ) -> TurnReport {
     let autonomous_tick = observation.event_type == EventType::AutonomousConversationTick;
     let conversation_id = observation.scope.conversation_id();
@@ -692,6 +709,7 @@ fn planned_report(
         autonomous_tick,
         autonomous,
         initiative,
+        state_transitions,
     }
 }
 
@@ -966,6 +984,8 @@ mod tests {
         turn_ends: usize,
         /// 她自己在等消息的时候跑了几拍（不是回合）。
         ticks: Vec<crate::TickKind>,
+        /// 每份回合报告里带来的**本轮状态迁移**。
+        transitions: Vec<Vec<String>>,
         /// `should_process` is a shared query, so recording uses interior
         /// mutability exactly as a real host would.
         authorized: Mutex<Vec<bool>>,
@@ -992,6 +1012,7 @@ mod tests {
         ) -> TurnHook<'a> {
             self.turns.push(report.outcome.clone());
             self.delivered.push(report.delivered_replies.clone());
+            self.transitions.push(report.state_transitions.clone());
             Box::pin(async {})
         }
 
@@ -1288,6 +1309,72 @@ mod tests {
                 }
             })
         }
+    }
+
+    /// **状态迁移要真的走到回合报告上。**
+    ///
+    /// 这是"她这一轮改了什么"从 Core 到宿主的唯一通道：runtime 每轮把迁移记进本轮账，
+    /// 驱动在报告构建处取走。少了任何一个环节，宿主就只能看到结果、看不到状态是怎么变的
+    /// （那条链路此前只有机制、没有网）。
+    #[test]
+    fn the_turn_report_carries_this_rounds_state_transitions() {
+        let conversation_id = ConversationId::new();
+
+        /// 一个"改话题"的计划：它必须产出状态差分（`SetTopic` 走 `CognitiveState::apply`）。
+        struct TopicModel {
+            conversation_id: ConversationId,
+        }
+
+        impl ModelBackend for TopicModel {
+            fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+                let conversation_id = self.conversation_id;
+                Box::pin(async move {
+                    Ok(DecisionPlan {
+                        disposition: DecisionDisposition::Reply,
+                        intents: vec![CognitiveIntent::reply(
+                            conversation_id,
+                            MessageContent::text("好"),
+                        )],
+                        state_updates: vec![StateUpdateProposal::SetTopic {
+                            conversation_id,
+                            topic: "体检结果".to_owned(),
+                        }],
+                        expectations: Vec::new(),
+                        goal: None,
+                    })
+                })
+            }
+        }
+
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+        runtime.install_services(CoreServices::new(Arc::new(TopicModel { conversation_id })));
+        block_on(handle.submit(message_event(conversation_id))).expect("submit");
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
+
+        assert_eq!(observer.transitions.len(), 1, "一轮一份报告");
+        let lines = &observer.transitions[0];
+        assert!(
+            !lines.is_empty(),
+            "改话题要产出状态迁移，否则宿主看不到这一轮改了什么"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("working[proposal]")),
+            "迁移里要有那条提案触发的落库：{lines:?}"
+        );
+
+        // 下一轮的账是干净的：本轮账取走即清，不会把上一轮的行再报一遍。
+        assert!(
+            runtime.take_turn_transitions().is_empty(),
+            "报告取走之后，本轮账不该还留着东西"
+        );
     }
 
     #[test]

@@ -665,6 +665,11 @@ pub struct CognitiveRuntime {
     cognitive: crate::CognitiveState,
     /// 最近几次状态迁移的一行摘要，供诊断面观察一次迁移改了什么。
     transition_log: VecDeque<String>,
+    /// **本轮产出的**状态迁移（一轮一清），给回合报告用。
+    ///
+    /// 与 `transition_log` 分开：那本是跨回合的环形诊断账（还混着开机失败之类的行），
+    /// 这一本只装"这一轮改了什么"，由 `take_turn_transitions()` 在报告构建处取走。
+    turn_transitions: Vec<String>,
     data_erasure: DataErasureState,
     attention: AttentionSystem,
     /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
@@ -960,6 +965,7 @@ impl CognitiveRuntime {
                 closed_tool_budget_order: VecDeque::new(),
                 cognitive,
                 transition_log: VecDeque::new(),
+                turn_transitions: Vec::new(),
                 data_erasure: DataErasureState::default(),
                 attention: AttentionSystem,
                 expression: ExpressionSystem::new(config.cognitive)
@@ -4413,21 +4419,41 @@ impl CognitiveRuntime {
 
     /// 记一条给人看的诊断行（有界，最新的在后）。
     pub(crate) fn note_diagnostic(&mut self, what: impl Into<String>) {
+        let what = what.into();
         if self.transition_log.len() >= MAX_TRANSITION_LOG {
             self.transition_log.pop_front();
         }
-        self.transition_log.push_back(what.into());
+        self.transition_log.push_back(what.clone());
+        self.note_turn_transition(what);
     }
 
     fn note_state_transition(&mut self, changes: &[crate::StateChange]) {
         if changes.is_empty() {
             return;
         }
+        let described = crate::cognitive_state::describe_changes(changes);
         if self.transition_log.len() >= MAX_TRANSITION_LOG {
             self.transition_log.pop_front();
         }
-        self.transition_log
-            .push_back(crate::cognitive_state::describe_changes(changes));
+        self.transition_log.push_back(described.clone());
+        self.note_turn_transition(described);
+    }
+
+    /// 把一行诊断同时记进"本轮"那本账（有界，取走即清）。
+    fn note_turn_transition(&mut self, described: String) {
+        if self.turn_transitions.len() >= MAX_TRANSITION_LOG {
+            self.turn_transitions.remove(0);
+        }
+        self.turn_transitions.push(described);
+    }
+
+    /// 取走**本轮**产出的状态迁移（由回合报告调用，取走即清）。
+    ///
+    /// 这是"一次 state transition 在回合边界上可见"的接口：`recent_transitions()`
+    /// 给的是跨回合的尾巴，这个给的是"刚刚这一轮改了什么"——宿主拿它记日志、上面板。
+    #[must_use]
+    pub fn take_turn_transitions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.turn_transitions)
     }
 }
 
@@ -5392,6 +5418,40 @@ fn message_sent_event(
 
 #[cfg(test)]
 mod tests {
+    /// **本轮账一轮一取**：`take_turn_transitions()` 交出的正是这一轮产出的迁移，
+    /// 取走之后就空了；而跨回合那本尾巴（`recent_transitions()`）继续留着。
+    ///
+    /// 这是"状态迁移在回合边界上可见"的机制本身——宿主靠它把每轮改了什么记进日志与面板。
+    #[test]
+    fn turn_transitions_are_drained_once_per_report() {
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+        runtime.note_diagnostic("第一轮的一行");
+
+        assert_eq!(
+            runtime.take_turn_transitions(),
+            vec!["第一轮的一行".to_string()],
+            "取走的是这一轮的那一行"
+        );
+        assert!(
+            runtime.take_turn_transitions().is_empty(),
+            "取走之后本轮就空了——否则同一行会在下一份报告里再出现一次"
+        );
+        assert!(
+            runtime
+                .recent_transitions()
+                .iter()
+                .any(|line| line == "第一轮的一行"),
+            "跨回合那本尾巴不受影响"
+        );
+
+        runtime.note_diagnostic("第二轮的一行");
+        assert_eq!(
+            runtime.take_turn_transitions(),
+            vec!["第二轮的一行".to_string()]
+        );
+    }
+
     /// A round records its tool calls in dispatch order, ahead of any
     /// expectation its later intents resolve.
     ///

@@ -21,6 +21,9 @@ mod memory_api;
 mod model_api;
 mod model_profiles;
 mod status_api;
+
+/// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
+pub(crate) use status_api::record_state_transitions;
 mod sticker_api;
 mod token;
 mod waiting_room_api;

@@ -52,6 +52,11 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
         // 卡住时页面要能自己说出来：哪个会话、排队几条、最老一条等了多久、
         // 排空任务还在不在、这个回合活了多久。
         "waiting_room": waiting_room,
+        "cognitive": {
+            "recent_state_transitions": recent_state_transitions(),
+            "capacity": STATE_TRANSITION_CAPACITY,
+            "note": "Core 每轮产出的状态迁移（含情绪/关系/工作状态/未结之事），由回合报告带出来；空数组=最近还没有变化",
+        },
         "config": {
             "path": config_path.display().to_string(),
             "bytes": metadata.as_ref().map(std::fs::Metadata::len),
@@ -202,6 +207,45 @@ fn format_time(time: SystemTime) -> String {
 ///
 /// `System` 需要至少两次刷新才知道 CPU 使用率（它算的是两次刷新之间的差值），
 /// 所以这里常驻一份并复用，而不是每次请求新建——顺便也省掉重复枚举进程的开销。
+/// 后台面板里"她最近改了什么状态"的那本账（进程内，有界）。
+///
+/// 谁写：Core 的驱动循环每跑完一轮，宿主把 `TurnReport::state_transitions` 记进来
+/// （见 `yunxi/bridge.rs` 的观察者）。谁读：`/api/status` 的 `cognitive` 段。
+///
+/// 为什么是进程内的静态环：写的人在聊天任务里、读的人在后台任务里，两者隔着一个
+/// HTTP 服务，没有一个共同的 owner 可以传；而这一份本来就是**诊断读数**（丢了不影响
+/// 任何行为），所以不值得为它引入共享句柄或落库。
+static STATE_TRANSITIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+/// 诊断环的容量：够看清最近几轮，又不至于把内存吊在历史上。
+const STATE_TRANSITION_CAPACITY: usize = 200;
+
+/// 记下**这一轮**产出的状态迁移（有界，最新的在后）。
+pub(crate) fn record_state_transitions(lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let Ok(mut ring) = STATE_TRANSITIONS.lock() else {
+        return;
+    };
+    for line in lines {
+        if ring.len() >= STATE_TRANSITION_CAPACITY {
+            ring.pop_front();
+        }
+        ring.push_back(line.clone());
+    }
+}
+
+/// 最近的状态迁移，**由新到旧**。
+pub(crate) fn recent_state_transitions() -> Vec<String> {
+    let Ok(ring) = STATE_TRANSITIONS.lock() else {
+        return Vec::new();
+    };
+    ring.iter().rev().cloned().collect()
+}
+
 pub(crate) struct SystemMonitor {
     system: std::sync::Mutex<sysinfo::System>,
 }
@@ -382,4 +426,41 @@ pub(crate) async fn system(State(state): State<Arc<AdminState>>) -> Result<Json<
         );
     }
     Ok(Json(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STATE_TRANSITION_CAPACITY, recent_state_transitions, record_state_transitions};
+
+    /// 面板上那本账：**由新到旧**、**有界**、空输入不动它。
+    ///
+    /// 这三条都是"看得见"的前提：顺序反了读日志的人会以为时间倒流；没有界的话
+    /// 一个长跑进程会把历史吊在内存里；空输入不判就会把每一轮都写一条空行。
+    #[test]
+    fn the_transition_ring_is_newest_first_and_bounded() {
+        let before = recent_state_transitions().len();
+        record_state_transitions(&[]);
+        assert_eq!(
+            recent_state_transitions().len(),
+            before,
+            "空输入不该往环里写东西"
+        );
+
+        record_state_transitions(&["较早的一行".to_string(), "较晚的一行".to_string()]);
+        let recent = recent_state_transitions();
+        assert_eq!(recent[0], "较晚的一行", "最新的在最前");
+        assert_eq!(recent[1], "较早的一行");
+
+        // 灌满到超过容量，环必须截断到容量、且留下的是最新的那些。
+        let flood: Vec<String> = (0..STATE_TRANSITION_CAPACITY + 25)
+            .map(|index| format!("灌水 {index}"))
+            .collect();
+        record_state_transitions(&flood);
+        let recent = recent_state_transitions();
+        assert_eq!(recent.len(), STATE_TRANSITION_CAPACITY, "有界");
+        assert_eq!(
+            recent[0],
+            format!("灌水 {}", STATE_TRANSITION_CAPACITY + 24)
+        );
+    }
 }

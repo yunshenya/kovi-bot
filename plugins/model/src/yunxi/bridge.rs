@@ -3724,6 +3724,19 @@ impl KoviCoreObserver<'_> {
             &report.delivered_replies,
         )
         .await;
+        // **她这一轮改了什么状态。** Core 把本轮产出的状态迁移放进回合报告
+        // （`TurnReport::state_transitions`），宿主负责让它可见：进后台面板的诊断环，
+        // 同时按 info 打一行——被闸门挡下、情绪被推动、话题被改这些事以前只看得到
+        // 结果，看不到"状态是怎么变的"。
+        if !report.state_transitions.is_empty() {
+            crate::admin::record_state_transitions(&report.state_transitions);
+            kovi::log::info!(
+                "Yunxi state transitions: event_id={} count={} [{}]",
+                event.id(),
+                report.state_transitions.len(),
+                report.state_transitions.join(" | "),
+            );
+        }
         match &report.outcome {
             yunxi_core::TurnOutcome::Planned { plan, actions } => {
                 if let Some(observation) = report.observed.as_ref() {
