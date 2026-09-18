@@ -18,7 +18,10 @@
 //!    关系是按人的（群聊里常常没有"当前对话对象"，所以它是 `Option`）。把两者压成一个键
 //!    会同时丢掉这两句里的信息。
 
+pub mod affect;
 pub mod cognitive;
+pub mod interaction;
+pub mod relation;
 pub mod tick;
 pub mod transition;
 pub mod working;

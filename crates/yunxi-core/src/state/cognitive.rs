@@ -1912,4 +1912,68 @@ mod tests {
         assert_eq!(state.load().last_cause(), Some(StateCause::Erasure));
         Ok(())
     }
+
+    /// **跨会话不串状态**：在 A 会话里设的话题，B 会话里看不见；再在 B 里设一个，
+    /// A 也不受影响。工作状态内部按 `ConversationId` 分桶，聚合只把变化落进它自己那一桶——
+    /// 这正是 v2 把"按会话的工作状态"并进聚合时不能丢的那条边界（见 `crate::state` 的模块文档）。
+    #[test]
+    fn a_topic_set_in_one_conversation_never_leaks_into_another() -> TestResult {
+        let mut state = CognitiveState::new(
+            AffectState::default(),
+            WorkingState::new(WorkingStateConfig::default())?,
+        );
+        let a = ConversationId::new();
+        let b = ConversationId::new();
+
+        state.apply(
+            StateInput::SetTopic {
+                conversation_id: a,
+                topic: "体检结果",
+            },
+            at(0),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(
+            state
+                .working()
+                .conversation(a)
+                .expect("A 该有快照")
+                .current_topic
+                .as_deref(),
+            Some("体检结果")
+        );
+        assert!(
+            state.working().conversation(b).is_none(),
+            "B 不该因为 A 设了话题就凭空多出状态"
+        );
+
+        state.apply(
+            StateInput::SetTopic {
+                conversation_id: b,
+                topic: "海报",
+            },
+            at(1),
+            AffectTuning::default(),
+        )?;
+        assert_eq!(
+            state
+                .working()
+                .conversation(a)
+                .expect("A 该有快照")
+                .current_topic
+                .as_deref(),
+            Some("体检结果"),
+            "B 设话题不该改到 A"
+        );
+        assert_eq!(
+            state
+                .working()
+                .conversation(b)
+                .expect("B 该有快照")
+                .current_topic
+                .as_deref(),
+            Some("海报")
+        );
+        Ok(())
+    }
 }
