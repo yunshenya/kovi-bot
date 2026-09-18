@@ -3609,11 +3609,8 @@ fn goal_draft_from_call(
         let due_at = due_at
             .as_str()
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&chrono::Utc));
-        if due_at.is_none() {
-            return None;
-        }
-        draft = draft.with_due_at(due_at);
+            .map(|value| value.with_timezone(&chrono::Utc))?;
+        draft = draft.with_due_at(Some(due_at));
     }
     Some(draft)
 }
