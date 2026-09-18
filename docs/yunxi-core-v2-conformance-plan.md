@@ -220,10 +220,31 @@ yunxi-core（认知核心）
 - 保真对拍：两个类型与搬迁前**逐字一致**（2224 / 1035 字符）；折叠语句序列一致（只多出签名的两个 `f32`）。
 - 结构库：新建叶子 `deliberation.expression-drive.impulse`（4 个 API）；validate 0 error / 29 warning。
 
-**待做（第三步，C1）——下一步就做这个：判定搬进 executive。** speak / wait / silence 的产物与
-`ExpressionSystem::assess` 的判定段迁到 `deliberation.executive.decision`（P0 已建壳）。
-硬约束：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 名字与语义不变；
-主动开口频率要对拍（这是 C1+C2 的直接代价）。
+**已落地（第三步 = C1，commit `141cc97`）：判定归执行层。**
+- 新模块 `crates/yunxi-core/src/executive/decision.rs`（`wc -l` = **566**）：词汇
+  （`ExpressionDecision` / `ExpressionSilence`+`Reason` / `ExpressionWait`+`Reason` /
+  `ExpressionAuthority`+`expression_authority`）与逻辑（`decide` 由方法变自由函数、
+  `hard_silence_of` / `silence_reason_for` / `wait_of` / `wait_summary`，以及它们依赖的
+  `target_of` / `bounded_line`）整段搬入；`MAX_BRIEF_*` 常量跟着走（留原地会造成
+  executive → expression 反向依赖）。expression.rs **1836 → 1303 行**。
+- **编排留在 expression.rs 的理由**：执行层不能回头调用驱动层（P0 的 policy 规则
+  `v2-executive-does-not-call-expression` 正是这条）。于是顺序是
+  expression 调用 驱动层 → 冲动层 → 执行层判定 → 组装发言单，方向全部向前。
+  更严格的读法是让运行时代编排、`expression.rs` 彻底消失——那是 P9 的可选收尾。
+- 保真对拍：13 个条目 11 个逐字一致；两处"不一致"是我把 `target_of` 的文档注释错放到
+  `bounded_line` 头上（**逐行 diff 抓到、编译没抓到**），修正后一致；`decide` 体 69 行语句一致，
+  差异只有签名。
+- **频率对拍 —— 如实记录的缺口**：仓库里**没有**频率类自动化用例
+  （`--ignored --list` 无表达/主动相关项，86 条 ignored 全是真库/真模型用例）。
+  本次的等价证据是：① 纯搬迁（上述对拍）；② 24 条判定用例（阈值 / 账本否决 / 等待 /
+  沉默理由 / 硬约束）全绿；③ workspace 1957 passed · 0 failed · 86 ignored。
+  **没有**做真实流量下的频率观测（需要宿主跑真实对话，不在本次范围）。P3/P4 动到 executive
+  时风险更高，届时会再核一次，并在 P9 的对齐度表里如实标注"频率只做了等价性论证、未做观测"。
+- 结构库：判定叶子从 `deliberation.expression.decision` **移动**到
+  `deliberation.executive.decision`（先删掉 P0 的空壳，保住这条概念自己的 uid 与 API 历史），
+  补 5 个 API 与 5 段源码证据；validate **0 error / 28 warning**。
+
+**P2 到此完整**：驱动层 → 冲动层 → 执行层判定，v2 的表达轴在代码里成形。
 - **词表不分裂**：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 保持原名与语义。
 - **验收**：这轮新增的 5 组用例（含 `event::tests::autonomous_conversation_ticks_allow_only_the_two_shapes_they_come_in`）全绿或按新分层等价迁移；沉默词表条目数不增。
 - **行为变化**：判定分三段后，若任一中间段的阈值语义变化，主动开口频率会变——必须用同一批读数对拍（改动前后各跑一次真库用例，记录差异）。
@@ -311,4 +332,4 @@ yunxi-core（认知核心）
 | 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
 | P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
-| P2 表达轴拆三层 | **第一、二步已落地**（驱动层 + 冲动层） | `015a7db`、`4117735`；expression.rs 3219 → 1836 行；0 error / 29 warning |
+| P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
