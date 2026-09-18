@@ -6,13 +6,13 @@
 
 // 情绪、关系与交互信号已搬进状态层（v2 的聚合 `cognitive_state`）。
 // 这里保留转口，旧的 `crate::executive::plan::X` 路径与 lib.rs 导出照旧可用。
+pub use crate::perception::intent::{
+    InteractionCueValidationError, InteractionCues, InteractionStateEvolution,
+    apply_interaction_cues, evolve_interaction_state,
+};
 pub use crate::state::affect::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError, MINIMUM_DRIFT,
     PredictionMissTuning, drift_affect_state, drift_affect_state_with,
-};
-pub use crate::state::interaction::{
-    InteractionCueValidationError, InteractionCues, InteractionStateEvolution,
-    apply_interaction_cues, evolve_interaction_state,
 };
 pub use crate::state::relation::{
     RelationConfidence, RelationConfidenceTuning, RelationNudge, RelationPull, RelationState,

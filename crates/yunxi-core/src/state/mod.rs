@@ -20,7 +20,6 @@
 
 pub mod affect;
 pub mod cognitive;
-pub mod interaction;
 pub mod relation;
 pub mod tick;
 pub mod transition;

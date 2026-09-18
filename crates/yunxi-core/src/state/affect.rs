@@ -10,7 +10,7 @@
 
 use crate::executive::plan::PlannerInputValidationError;
 use crate::executive::plan::{exponential_retention, structural_message_signals};
-use crate::state::interaction::InteractionCues;
+use crate::perception::intent::InteractionCues;
 use crate::state::relation::{RelationState, blend_bounded};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

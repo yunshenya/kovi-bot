@@ -85,6 +85,7 @@
 //! 所有"她多容易开口、多容易淡下去"的数字集中在 [`CognitiveParameters`] 里，
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
+pub mod act;
 pub mod action;
 pub mod adapter;
 pub mod arbiter;
@@ -111,6 +112,7 @@ pub mod mind;
 pub mod model;
 pub mod motivation;
 pub mod open_loop;
+pub mod perception;
 pub mod planner;
 pub mod ports;
 pub mod prediction;
