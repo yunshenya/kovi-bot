@@ -168,15 +168,26 @@ yunxi-core（认知核心）
 - **行为变化：无**（整段搬迁）。结构库 `state.transition` 由 planned 激活（指纹 `5f55a5bb…`，
   4 个 API），validate **0 error / 29 warning**。
 
-**待做（第二步）：应用半边也搬进来，变成真正的 `StateReducer`。**
-- 现状：`apply_state_updates` 的第二个循环（约 240 行）仍住在 runtime，逐变体读当前状态、
-  演化情绪、写端口、结案未结之事，并靠 `applied_updates` 计数报错。
-- 目标形状：`StateReducer { services, affect_transition }.apply(update) -> Result<Vec<StateChange>, _>`，
-  提案进、`StateChange` 记录出；runtime 只留“拿提案 → reducer → `note_state_transition`”。
-- 为什么要拆成两步：这一步要让 reducer 拿到 `Arc<CoreServices>` 与 `AffectTransition`，
-  接缝（借用/异步/错误归属）得先设计再动；一次搬完会把“判据搬家”与“接缝设计”两件事
-  混进同一个 commit，回滚粒度就没了。
+**已落地（第二步，commit `7852041`）：应用半边也搬进来，通道完整。**
+- `StateReducer { services, cognitive, affect_transition }` + `TurnWrites { input, person_id,
+  deferred_open_loop_resolution }`：9 个变体的执行逻辑整段搬迁；`StateUpdateFailure` 只报事实，
+  `PlannerError` 仍由 runtime 组装；新增 `ApplyOutcome { Written, Skipped }` 把"本来就不该写"
+  与"真写进去了"分开（它决定计数）。
+- runtime 的 `apply_state_updates` **253 行 → 36 行**，只剩"判据 → reducer → 包错误"；
+  runtime/mod.rs 16525 → 16326 行（相对重构开始时 16652 行共少 326 行）。
+- 保真对拍：错误文案字符串序列 **36/36 一致**（顺序也一致）、24 个错误位点对应、3 处 `continue`
+  → `ApplyOutcome::Skipped`。
+- **新测试抓到一处真差异**：`continue` 直译成 `return Ok(())` 会让"被跳过的更新"也被计数
+  （计数在外层）；token 序列对拍没抓住（符号都在、位置语义变了），是 `a_skipped_update_is_not_counted`
+  抓住的。已用 `ApplyOutcome` 修正。新增 3 条回归测试并做变异验证（计数条件取反 ⇒ 两条用例同时红）。
+- 顺带发现（行为未改，代码里留了 NOTE）：`SetTopic` / `ResolveOpenLoop` 经 `CognitiveState::apply`
+  返回的 `Vec<StateChange>` 在**这条路径上被丢掉**，不进 `transition_log`——接上是诊断面的行为
+  变化，单独一个 commit。
+- 全套 CI 通过：workspace **1957 passed / 0 failed / 86 ignored**；结构库 0 error / 29 warning。
 
+**P1 剩下的一件小事（第三步候选）**：把上面那两条被丢掉的 `StateChange` 接进
+`note_state_transition`，让"由提案触发的迁移"也出现在诊断面。这一步会改变诊断面的可观察输出，
+按 `AGENTS.md` §5 属于"对外契约会动"，做之前会先跟你确认。
 ### P2 —— 表达轴拆三层（C1 + C2）
 - 拆出 `expression_drive`（表达驱动力）与 `impulse`（冲动）两个模块，判定结果（speak / wait / silence）归 executive。
 - **词表不分裂**：`DecisionDisposition`（宿主 56 处）与 `ExpressionSilenceReason` 保持原名与语义。
@@ -261,4 +272,4 @@ yunxi-core（认知核心）
 | 方案正本 | 已写 | `091ebae`（四条拍板 + A/B/C/D 台账） |
 | 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
-| P1 state_transition | **第一步已落地**（判据半边） | `f90cbda`；0 error / 29 warning；第二步（应用半边 → StateReducer）待做 |
+| P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
