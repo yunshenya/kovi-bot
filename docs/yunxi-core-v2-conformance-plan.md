@@ -528,4 +528,55 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
 | P7 认知状态层 | **两步都已落地** | `b237d97`（状态层成模块）、`2246a6a`（affect/relation/交互信号归位 + 跨会话隔离用例）；方向规则改为“决策链单向 + 内容层可读”；0 error |
 | P8 适配器层与感知链 | **一、二、三步已落地** | `f99156f`、`7b15d4f`、`2c22940`；剩能力层并置（纯布局） |
-| P9 收尾 | **一、二、三步已落地** | 对齐表 `docs/yunxi-core-v2-alignment.md`；结构库冻结（0 error / 方向违规 0，两条判据已提为 error）；海报重画 `675fe4c`；剩关闭变更记录、收尾 CI |
+| P9 收尾 | **全部落地** | 对齐表 `docs/yunxi-core-v2-alignment.md`；结构库冻结（0 error / 方向违规 0，判据已提为 error）；海报重画 `675fe4c`；变更 `2026-09-18-v2-strict-conformance` 已 **verified**（revision.after `7be1ed5`，open_change 0）；收尾 CI 七步全过 |
+
+---
+
+## 9. 收尾证据汇总（2026-09-18）
+
+**这次重构的完整判据，一次列清——每条都能当场复核。**
+
+### 9.1 分阶段与提交
+
+- **P0–P9 九个阶段全部落地**，`b0718a7` 起共 **46 个提交**（每个阶段的提交信息里都记了当次 CI 结果）。
+- 只 commit、**从未 push**：本地领先 `origin/main` **93 个提交**，远端仍停在 `fe81ca9`。
+- **从未部署**：没跑过 `scripts/deploy-local.sh`。
+
+### 9.2 机器判据（结构库）
+
+| 判据 | 结果 |
+|---|---|
+| `normify_validate` | **0 error** / 17 warning（15 条"叶子过粗" + 1 条未锚定箭头 + 1 条汇总，既有基线） |
+| 方向违规 | **0 条**，且 `v2-decision-chain` 与 `v2-executive-does-not-call-expression` 已提到 **error** |
+| `normify_build` | 201 模块 / 160 叶子 / 462 API / 45 依赖 / 41 布局 / **0 planned**，receipt.json 带 SHA-256 |
+| 变更记录 | `2026-09-18-v2-strict-conformance` → **verified**，`revision.after = 7be1ed5a…`，`open_change_count = 0` |
+
+### 9.3 代码判据（AGENTS.md §1 全套，收尾跑）
+
+| # | 步骤 | 结果 |
+|---|---|---|
+| 1 | `cargo fmt --all -- --check` | OK |
+| 2 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | 通过（无 warning） |
+| 3 | 平台依赖边界（yunxi-core / yunxi-cli） | 无违禁依赖 |
+| 4 | `scripts/ci-check-gate-names.sh` | 59 条门禁名全部存在 |
+| 5 | `cargo test --workspace --all-targets --locked` | **1966 passed / 0 failed / 86 ignored** |
+| 6 | SSRF 边界用例 | 1 passed |
+| 7 | `boundary_integration` | 2 passed / 1 ignored |
+
+**86 条 ignored 本机跑不了，如实说明**：它们全是真库 / HTTP 类（`postgres_*`、`admin::sticker_api` 等），
+需要 `DATABASE_URL` / `REDIS_URL`（本机**未设置**），CI 里由 service 容器提供。按 AGENTS.md §1.1，
+本机既不能整批跑、也不能代替 CI 的逐条 `--exact` 跑——所以这一格的状态是"**未经本机验证，由 CI 覆盖**"，
+不是"通过"。
+
+### 9.4 交付物
+
+- 过程正本：`docs/yunxi-core-v2-conformance-plan.md`（本文件，含每阶段落地记录）。
+- 结果账：`docs/yunxi-core-v2-alignment.md`（逐条对齐 + 四条勘误 + **证据等级表**）。
+- 结构图：`~/normify-yunxi-core/normify.html`（交互下钻）+ `docs/yunxi-core-architecture-by-code.{html,png}`（第三版海报）。
+- 代码：`crates/yunxi-core/src/{adapter,perception,state,memory,mind,motivation,act,world_model,executive,deliberation…}`。
+
+### 9.5 三条仍然诚实挂着的账
+
+1. **主动开口频率**只有等价性论证，没有流量观测（仓库没有频率类自动化用例）。
+2. **"站不住的看法会被了结"**只有单元级证据（真库场景需要真实对话里反复出现方向一致的强证据）。
+3. **18 个旧路径转口**仍在（`pub use`，不是副本）；删它们要改 200+ 处调用点，属于可选收尾。
