@@ -115,6 +115,7 @@ pub mod ports;
 pub mod prediction;
 pub mod proactive;
 pub mod runtime;
+pub mod state;
 pub mod state_transition;
 pub mod thought;
 pub mod working_memory;
