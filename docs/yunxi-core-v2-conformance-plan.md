@@ -145,10 +145,37 @@ yunxi-core（认知核心）
   `2026-09-18-v2-strict-conformance`（in_progress）。
 
 ### P1 —— `state_transition` 独立 + 词表合一（首个代码阶段）
-- **动谁**：`runtime/mod.rs:4254 apply_state_updates`（至 `:4609`，约 355 行，含逐变体越界校验）→ 新模块 `state/transition.rs`；`planner` 输出的 `StateUpdateProposal` 与 `cognitive_state.rs:306 StateChange` 合并成一个词表；新增 `StateReducer`（`reduce(state, change, scope) -> Result<_, _>`）；runtime 只留"拿提案 → 交给 reducer → 落库（端口）→ `note_state_transition`"。
-- **硬约束**：保留现有"每个变体先是带判据那条、再跟一条不需要额外判据"的**两半机制，不留 `_` 兜底**（`runtime/mod.rs` 的原注释写明了理由：兜到放行 = 没人审过的更新可以越界写别人的状态）。
-- **验收**：全套 CI + 真库逐条；`apply_state_updates` 行数与 reducer 覆盖对照写进 commit；新增回归测试做**变异验证**（把某个变体的越界判据改回去必须红）。
-- **行为变化**：无（只搬不改语义）；若错误类型/文案被迫统一，逐条列进 commit。
+
+**已落地（第一步，commit `f90cbda`）：判据半边搬出 runtime。**
+- 新模块 `crates/yunxi-core/src/state_transition.rs`：
+  `StateWriteScope::for_turn(input).validate(update)` —— 把 `apply_state_updates` 开头那段
+  逐变体越界校验（**115 行 / 9 个变体 / 14 个错误位点**）整段搬过来，文案与顺序一字未改；
+  `StateUpdateViolation { kind, message }` 只给静态文案，`PlannerError::StateUpdate` 仍由
+  runtime 组装。
+- **两半机制保留且不留 `_` 兜底**：新增状态更新变体时编译器仍会在这一处拦住。
+- 作用域比较只剩**一份实现**：`scope_matches_action_scope` 与三个谓词
+  （`event_person_id` / `planner_input_contains_open_loop` / `open_loop_owner_is_visible`）
+  集中在 state_transition；runtime 改为 import，`runtime/invariants.rs` 的版本改成转口。
+- runtime/mod.rs 少 120 行；`apply_state_updates` 的校验块从 115 行变成 14 行调用。
+- 新增 5 条回归测试（写别人的关系 / 写别的会话的话题 / 未水合的未结之事 / 已水合的可以结案 /
+  没有人的事件不能写情绪）。**变异验证**：① relation 判据取反 ⇒ 对应用例红；② 未结之事可见性
+  判据取反 ⇒ 正反两条同时红。两次都还原并与备份 `diff` 一致。**旧测试仍绿**：
+  `-p yunxi-core --lib runtime::` 130 passed（证明这一格此前没有网）。
+- 全套 CI 通过：fmt / clippy `-D warnings` / 平台依赖边界 / 门禁名 59 条 /
+  workspace **1954 passed · 0 failed · 86 ignored** / SSRF / `boundary_integration`。
+  通过数口径说明：登记里的 1956 是**过期基线**（早于 proactive 重构最后几个 commit），
+  本次没有删任何测试属性（`git diff` 里 `-#[test]` 为空）；今天 HEAD 真实基线 1949 + 新增 5 = 1954。
+- **行为变化：无**（整段搬迁）。结构库 `state.transition` 由 planned 激活（指纹 `5f55a5bb…`，
+  4 个 API），validate **0 error / 29 warning**。
+
+**待做（第二步）：应用半边也搬进来，变成真正的 `StateReducer`。**
+- 现状：`apply_state_updates` 的第二个循环（约 240 行）仍住在 runtime，逐变体读当前状态、
+  演化情绪、写端口、结案未结之事，并靠 `applied_updates` 计数报错。
+- 目标形状：`StateReducer { services, affect_transition }.apply(update) -> Result<Vec<StateChange>, _>`，
+  提案进、`StateChange` 记录出；runtime 只留“拿提案 → reducer → `note_state_transition`”。
+- 为什么要拆成两步：这一步要让 reducer 拿到 `Arc<CoreServices>` 与 `AffectTransition`，
+  接缝（借用/异步/错误归属）得先设计再动；一次搬完会把“判据搬家”与“接缝设计”两件事
+  混进同一个 commit，回滚粒度就没了。
 
 ### P2 —— 表达轴拆三层（C1 + C2）
 - 拆出 `expression_drive`（表达驱动力）与 `impulse`（冲动）两个模块，判定结果（speak / wait / silence）归 executive。
@@ -234,4 +261,4 @@ yunxi-core（认知核心）
 | 方案正本 | 已写 | `091ebae`（四条拍板 + A/B/C/D 台账） |
 | 日期笔误修正 | 已改 | `e2eb33e`（今天实际是 2026-09-18） |
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
-| P1 state_transition | 进行中 | |
+| P1 state_transition | **第一步已落地**（判据半边） | `f90cbda`；0 error / 29 warning；第二步（应用半边 → StateReducer）待做 |
