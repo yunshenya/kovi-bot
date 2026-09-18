@@ -70,6 +70,7 @@ macro_rules! executive_id {
 executive_id!(ExpectationId);
 executive_id!(DecisionRecordId);
 
+pub mod decision;
 mod decision_record;
 mod expectation;
 mod outgoing;
