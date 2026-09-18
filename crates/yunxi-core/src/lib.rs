@@ -254,7 +254,7 @@ pub use motivation::open_loop::{
     MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
     OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
     OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
-    world_loop_draft,
+    open_loop_draft_for_goal, world_loop_draft,
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,

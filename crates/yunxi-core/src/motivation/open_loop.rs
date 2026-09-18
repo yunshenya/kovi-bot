@@ -21,6 +21,7 @@
 //!   做完了才可能变成一条记忆。
 
 use crate::identity::{MessageId, OpenLoopId, Owner};
+use crate::motivation::goal::{Goal, GoalKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -1205,10 +1206,41 @@ pub fn world_loop_draft(
         .with_dedupe_key(Some(dedupe_key.to_owned()))
 }
 
+/// 一个目标派生出的跟踪用未结之事（v2 的链：`goal → open_loop`）。
+///
+/// 目标说"她想达成什么"，未结之事说"她还欠着一个交代"——所以派生只在目标**还没了结**
+/// 时有意义：完成或取消的目标不欠任何交代，返回 `Ok(None)`。
+///
+/// 两处刻意的地方：
+/// - `dedupe_key` 取 `goal:<id>`。未结之事这一侧没有 goal 字段（加字段是持久化契约变更，
+///   要宿主一起改），这是"同一个目标反复派生只会得到同一条交代"的办法。
+/// - 到期时间原样带过去：目标的截止时间就是这条交代的截止时间。
+pub fn open_loop_draft_for_goal(
+    goal: &Goal,
+) -> Result<Option<OpenLoopDraft>, OpenLoopValidationError> {
+    if goal.state().is_terminal() {
+        return Ok(None);
+    }
+    // 目标种类与未结之事种类的对应：只有"跟进"那条是同一个意思；其余目标等的都是
+    // "这件事的结果"，所以落成 `AwaitingOutcome`。
+    let kind = match goal.kind() {
+        GoalKind::FollowUp => OpenLoopKind::FollowUp,
+        GoalKind::Personal | GoalKind::Conversation | GoalKind::Project | GoalKind::System => {
+            OpenLoopKind::AwaitingOutcome
+        }
+    };
+    let draft = OpenLoopDraft::new(goal.owner(), kind, goal.title())?
+        .with_due_at(goal.due_at())
+        .with_dedupe_key(Some(format!("goal:{}", goal.id())))?;
+    Ok(Some(draft))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GoalId;
     use crate::identity::{ConversationId, PersonId};
+    use crate::motivation::goal::{GoalDraft, GoalState};
     use chrono::{DateTime, Duration, Utc};
 
     /// 推迟与回收的判据归 Core：两个 store 以前各写一遍，漏掉"已过期"就会让错过的承诺复活。
@@ -1730,5 +1762,62 @@ mod tests {
             .expect("resolvable");
         assert_eq!(expectation.status, ExpectationStatus::Satisfied);
         assert_eq!(settled.lifecycle_at(now), OpenLoopLifecycle::Completed);
+    }
+
+    /// v2 的链：目标派生一条跟踪用未结之事，带过来主人、种类与截止时间。
+    #[test]
+    fn an_active_goal_derives_one_open_loop_carrying_owner_and_due_date() {
+        let owner = Owner::Person(PersonId::new());
+        let now = Utc::now();
+        let due = now + Duration::hours(3);
+        let draft = GoalDraft::new(owner, GoalKind::FollowUp, "问她体检结果")
+            .expect("bounded goal draft")
+            .with_due_at(Some(due));
+        let goal = Goal::from_draft(GoalId::new(), &draft, now).expect("bounded goal");
+
+        let loop_draft = open_loop_draft_for_goal(&goal)
+            .expect("derivation is total for a valid goal")
+            .expect("an active goal owes an answer");
+        assert_eq!(loop_draft.owner(), owner);
+        assert_eq!(loop_draft.kind(), OpenLoopKind::FollowUp);
+        assert_eq!(loop_draft.summary(), "问她体检结果");
+        assert_eq!(loop_draft.due_at(), Some(due));
+    }
+
+    /// 完成或取消的目标不欠任何交代——派生应当如实返回"没有"。
+    #[test]
+    fn a_finished_goal_owes_nothing() {
+        let owner = Owner::Person(PersonId::new());
+        let now = Utc::now();
+        let draft = GoalDraft::new(owner, GoalKind::Project, "把海报画完").expect("bounded draft");
+        let mut goal = Goal::from_draft(GoalId::new(), &draft, now).expect("bounded goal");
+        goal.transition(GoalState::Cancelled, now)
+            .expect("valid transition");
+
+        assert!(
+            open_loop_draft_for_goal(&goal)
+                .expect("derivation is total")
+                .is_none()
+        );
+    }
+
+    /// 同一个目标反复派生只该得到同一条交代：宿主按 `dedupe_key` 去重，这里钉住那把 key。
+    #[test]
+    fn deriving_twice_yields_the_same_dedupe_key() {
+        let owner = Owner::Person(PersonId::new());
+        let now = Utc::now();
+        let draft = GoalDraft::new(owner, GoalKind::Conversation, "解释昨天为什么没回")
+            .expect("bounded draft");
+        let goal = Goal::from_draft(GoalId::new(), &draft, now).expect("bounded goal");
+        let id = goal.id();
+
+        let first = open_loop_draft_for_goal(&goal)
+            .expect("total")
+            .expect("active goal owes");
+        let second = open_loop_draft_for_goal(&goal)
+            .expect("total")
+            .expect("active goal owes");
+        assert_eq!(first.dedupe_key(), Some(format!("goal:{id}").as_str()));
+        assert_eq!(first.dedupe_key(), second.dedupe_key());
     }
 }
