@@ -94,6 +94,7 @@ mod causal;
 mod common;
 mod entity;
 mod environment;
+pub(crate) mod expectation;
 mod ids;
 mod observation;
 mod prediction;
@@ -122,6 +123,10 @@ pub use environment::{
     EnvironmentState, EnvironmentUpdate, HostId, HostState, MAX_ENVIRONMENT_HOSTS,
     MAX_ENVIRONMENT_TOOLS, MAX_HOST_ID_BYTES, MAX_HOST_ID_CHARS, MAX_TOOL_NAME_BYTES,
     MAX_TOOL_NAME_CHARS, RuntimeLoad, ServiceHealth, ToolHealth,
+};
+pub use expectation::{
+    Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
+    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation, TOOL_BATCH_OPERATION,
 };
 pub use ids::{
     CausalRelationId, EntityId, ObservationId, PredictionId, SituationId, UncertaintyId,

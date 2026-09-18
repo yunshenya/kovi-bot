@@ -1,8 +1,8 @@
 //! Bounded, serializable Executive state exposed to planners.
 
 use super::decision_record::DecisionRecord;
-use super::expectation::Expectation;
 use crate::model::CognitiveCapabilitySnapshot;
+use crate::world_model::expectation::Expectation;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SNAPSHOT_ITEMS: usize = 8;

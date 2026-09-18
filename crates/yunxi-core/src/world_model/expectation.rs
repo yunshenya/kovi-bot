@@ -11,7 +11,7 @@
 //! **现实**决定）。现实没来，预期作废；但那件事仍然在她手上。谁都不许拿一条
 //! 出来代表另一条。
 
-use super::ExpectationId;
+use crate::executive::ExpectationId;
 use crate::{ActionId, EventType, WorldEvent, WorldEventKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -218,7 +218,7 @@ pub struct ResolvedExpectation {
     ///
     /// A task-owned expectation is routed back to its task; one owned by a
     /// conversation outlives the task and has to find its owner another way.
-    pub scope: super::ExecutiveScope,
+    pub scope: crate::executive::ExecutiveScope,
 }
 
 /// Result of observing one event against the bounded pending set.

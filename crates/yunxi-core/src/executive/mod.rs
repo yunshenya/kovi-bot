@@ -73,7 +73,6 @@ executive_id!(DecisionRecordId);
 pub mod arbiter;
 pub mod decision;
 mod decision_record;
-mod expectation;
 mod outgoing;
 mod persistence;
 pub mod plan;
@@ -85,13 +84,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+pub use crate::world_model::expectation::{
+    Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
+    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation, TOOL_BATCH_OPERATION,
+};
 pub use decision_record::{
     DecisionActionKind, DecisionRecord, DecisionRecordRetention, DecisionRecordSnapshot,
     DecisionRecordStore, ExecutiveReasonTag, MAX_REASON_TAGS,
-};
-pub use expectation::{
-    Expectation, ExpectationObservation, ExpectationSnapshot, ExpectationStatus,
-    ExpectationSubject, ExpectedEventPattern, ResolvedExpectation, TOOL_BATCH_OPERATION,
 };
 pub use outgoing::OutgoingSource;
 pub use persistence::{
@@ -363,7 +362,7 @@ impl ExecutiveController {
     ) -> Result<bool, &'static str> {
         expectation.validate()?;
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        if state.expectations.len() >= expectation::MAX_EXPECTATIONS {
+        if state.expectations.len() >= crate::world_model::expectation::MAX_EXPECTATIONS {
             return Ok(false);
         }
         if state.expectations.iter().any(|existing| {
