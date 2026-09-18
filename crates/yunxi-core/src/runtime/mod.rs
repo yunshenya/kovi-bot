@@ -4250,26 +4250,33 @@ impl CognitiveRuntime {
         //
         // 执行本身住在 `state_transition`（v2 那条 StateChange / StateReducer 通道）：
         // 判据与写入在同一处，runtime 只负责把失败包成 `PlannerError`。
-        let mut reducer = crate::StateReducer::new(
-            self.services.clone(),
-            &mut self.cognitive,
-            &self.affect_transition,
-        );
-        let turn = crate::TurnWrites {
-            input,
-            person_id,
-            deferred_open_loop_resolution,
+        let (applied, changes) = {
+            let mut reducer = crate::StateReducer::new(
+                self.services.clone(),
+                &mut self.cognitive,
+                &self.affect_transition,
+            );
+            let turn = crate::TurnWrites {
+                input,
+                person_id,
+                deferred_open_loop_resolution,
+            };
+            let applied = reducer
+                .apply_all(&plan.state_updates, &turn)
+                .await
+                .map_err(|failure| {
+                    state_update_error(
+                        failure.kind,
+                        failure.message,
+                        failure.applied_before_failure,
+                    )
+                })?;
+            (applied, reducer.into_changes())
         };
-        reducer
-            .apply_all(&plan.state_updates, &turn)
-            .await
-            .map_err(|failure| {
-                state_update_error(
-                    failure.kind,
-                    failure.message,
-                    failure.applied_before_failure,
-                )
-            })
+        // 由提案触发的那两种迁移（话题、了结未结之事）也会产出状态差分——搬家前它们
+        // 在落库路径上被丢掉，于是永远不进 `transition_log`；现在补上这一步。
+        self.note_state_transition(&changes);
+        Ok(applied)
     }
 
     async fn resolve_due_open_loop(

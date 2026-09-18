@@ -232,6 +232,12 @@ pub(crate) fn scope_matches_action_scope(
 pub struct StateReducer<'a> {
     /// Core 的端口集合；没接服务时任何需要落库的更新都会失败（与搬家前一致）。
     services: Option<Arc<CoreServices>>,
+    /// 这一批更新真的改出来的状态差分。
+    ///
+    /// 两条走 `CognitiveState::apply` 的更新（话题、了结未结之事）会**产出**差分；
+    /// 搬家前它们在这里被丢掉，于是这两种由提案触发的迁移永远不进 `transition_log`
+    /// （别处同样的调用都会 `note_state_transition`）。现在收在这里，交给调用方记账。
+    changes: Vec<crate::StateChange>,
     /// 内存态：话题与未结之事的演化都走它——`CognitiveState` 是唯一被允许改状态的写法。
     cognitive: &'a mut CognitiveState,
     /// 情绪演化入口。
@@ -303,7 +309,14 @@ impl<'a> StateReducer<'a> {
             services,
             cognitive,
             affect_transition,
+            changes: Vec::new(),
         }
+    }
+
+    /// 这一批更新改出来的状态差分（调用方拿它去记 `transition_log`）。
+    #[must_use]
+    pub fn into_changes(self) -> Vec<crate::StateChange> {
+        self.changes
     }
 
     /// 逐条应用，返回**真正写进去的条数**（被跳过的更新不算）。
@@ -454,7 +467,8 @@ impl<'a> StateReducer<'a> {
                 conversation_id,
                 topic,
             } => {
-                self.cognitive
+                let changes = self
+                    .cognitive
                     .apply(
                         crate::StateInput::SetTopic {
                             conversation_id: *conversation_id,
@@ -466,6 +480,7 @@ impl<'a> StateReducer<'a> {
                     .map_err(|error| {
                         StateUpdateFailure::new("set_topic", error.to_string(), applied_updates)
                     })?;
+                self.changes.extend(changes);
             }
             StateUpdateProposal::ConversationDirective { .. } => {}
             StateUpdateProposal::ResolveOpenLoop { open_loop_id } => {
@@ -490,7 +505,8 @@ impl<'a> StateReducer<'a> {
                             applied_updates,
                         )
                     })?;
-                self.cognitive
+                let changes = self
+                    .cognitive
                     .apply(
                         crate::StateInput::ResolveOpenLoop {
                             open_loop_id: *open_loop_id,
@@ -505,6 +521,7 @@ impl<'a> StateReducer<'a> {
                             applied_updates,
                         )
                     })?;
+                self.changes.extend(changes);
             }
             StateUpdateProposal::CreateOpenLoop { draft } => {
                 let services = self.services.clone().ok_or_else(|| {
@@ -1143,6 +1160,40 @@ mod tests {
             loops.cancelled.lock().expect("cancel book lock").as_slice(),
             &[tracking[0].id()],
             "取消目标要把它的跟踪条一并取消"
+        );
+    }
+
+    /// 由提案触发的迁移也要留下差分：`SetTopic` 走 `CognitiveState::apply`，
+    /// 它返回的状态差分以前在落库路径上被丢掉，`transition_log` 里是空的。
+    #[tokio::test]
+    async fn a_proposal_driven_transition_reports_its_state_changes() {
+        let sender = PersonId::new();
+        let conversation = ConversationId::new();
+        let input = input_for(message_event(sender, conversation), Vec::new());
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let applied = reducer
+            .apply_all(
+                &[StateUpdateProposal::SetTopic {
+                    conversation_id: conversation,
+                    topic: "换个话题".to_owned(),
+                }],
+                &turn_writes(&input, sender),
+            )
+            .await
+            .expect("setting a topic is a valid write");
+        assert_eq!(applied, 1);
+        let changes = reducer.into_changes();
+        assert!(
+            !changes.is_empty(),
+            "话题迁移要产出状态差分，否则 transition_log 里永远看不到它"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|change| matches!(change, crate::StateChange::Working { .. })),
+            "改话题落在工作状态上：{changes:?}"
         );
     }
 }
