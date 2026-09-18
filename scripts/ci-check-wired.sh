@@ -92,12 +92,35 @@ now_count = sum(line.count("Utc::now()") for line in runtime_lines[:tests_at])
 
 current = sorted(unwired) + [f"Utc::now() in runtime.rs production = {now_count}"]
 
+def preserved_rationale(path):
+    """旧基线顶部的手写说明块，原样保留。
+
+    门禁的第二条出路是"在 wired-baseline.txt 里显式记一笔它为什么可以留着"——
+    那么 `--update` 就不能把它吃掉（2026-09-18 真吃过一次：8 行理由变 2 行）。
+    条目修掉之后，解释那一条的注释要人来删：宁可留一句过期的理由，也不要静默丢掉"为什么"。
+    """
+    if not os.path.exists(path):
+        return []
+    kept = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("#"):
+                kept.append(line.rstrip("\n"))
+            elif not line.strip() and kept:
+                continue
+            else:
+                break
+    return kept
+
+
 if mode == "--update":
+    header = preserved_rationale(baseline_path) or [
+        "# 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。",
+        "# 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。",
+    ]
     pathlib.Path(baseline_path).write_text(
-        "# 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。\n"
-        "# 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。\n"
-        + "\n".join(current) + "\n", encoding="utf-8")
-    print(f"基线已写入 {baseline_path}（{len(unwired)} 条未接线 + 1 条计数）")
+        "\n".join(header) + "\n" + "\n".join(current) + "\n", encoding="utf-8")
+    print(f"基线已写入 {baseline_path}（{len(unwired)} 条未接线 + 1 条计数，保留 {len(header)} 行说明）")
     sys.exit(0)
 
 baseline = set()

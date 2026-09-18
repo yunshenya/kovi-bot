@@ -12,7 +12,7 @@ pub use crate::perception::intent::{
 };
 pub use crate::state::affect::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError, MINIMUM_DRIFT,
-    PredictionMissTuning, drift_affect_state, drift_affect_state_with,
+    PredictionMissTuning, UnsettledPressureTuning, drift_affect_state, drift_affect_state_with,
 };
 pub use crate::state::relation::{
     RelationConfidence, RelationConfidenceTuning, RelationNudge, RelationPull, RelationState,

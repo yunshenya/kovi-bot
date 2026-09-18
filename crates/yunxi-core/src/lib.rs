@@ -196,7 +196,7 @@ pub use executive::plan::{
     PlannerInputValidationError, PlannerOutput, PlannerOutputValidationError, PlannerStateSnapshot,
     PredictionMissTuning, RelationConfidence, RelationConfidenceTuning, RelationNudge,
     RelationPull, RelationState, StateUpdateProposal, StructuralMessageSignals,
-    adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
+    UnsettledPressureTuning, adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
     apply_relation_nudge_damped, drift_affect_state, drift_affect_state_with, drift_relation_state,
     evolve_interaction_state, exponential_retention, relation_evidence_nudge, relation_half_lives,
     structural_message_signals,
