@@ -367,6 +367,25 @@ pub fn adjust_relation_tension(state: RelationState, signed_strength: f32) -> Re
     )
 }
 
+/// Prediction outcomes move tension, never affinity or trust. Return the
+/// already-damped pull so in-memory and atomic store writes share one rule.
+pub(crate) fn prediction_tension_nudge(
+    error: &crate::PredictionError,
+    relation: RelationState,
+) -> RelationNudge {
+    if !error.domain.moves_relation() {
+        return RelationNudge::default();
+    }
+    let push = RelationConfidence::of(relation, RelationConfidenceTuning::default()).push();
+    let tension = relation_evidence_nudge(-(error.direction * error.magnitude))
+        .tension
+        .map(|pull| RelationPull::new(pull.target, pull.rate * push));
+    RelationNudge {
+        tension,
+        ..RelationNudge::default()
+    }
+}
+
 pub(crate) fn blend_bounded(
     current: f32,
     target: f32,

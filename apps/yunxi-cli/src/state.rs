@@ -771,6 +771,35 @@ impl AffectStore for CliCoreState {
 }
 
 impl RelationStore for CliCoreState {
+    fn nudge<'a>(
+        &'a self,
+        person_id: PersonId,
+        nudge: yunxi_core::RelationNudge,
+    ) -> RelationStoreFuture<'a, Option<RelationState>> {
+        Box::pin(async move {
+            if !nudge.validate() {
+                return Err(RelationStoreError::InvalidState);
+            }
+            self.transact(|snapshot| {
+                let Some(relation) = snapshot
+                    .relations
+                    .iter_mut()
+                    .find(|relation| relation.person_id == person_id)
+                else {
+                    return Ok(None);
+                };
+                *relation = yunxi_core::apply_relation_nudge_damped(
+                    *relation,
+                    nudge,
+                    yunxi_core::RelationConfidenceTuning { max_damping: 0.0 },
+                )
+                .0;
+                Ok(Some(*relation))
+            })
+            .map_err(relation_store_error)
+        })
+    }
+
     fn get<'a>(&'a self, person_id: PersonId) -> RelationStoreFuture<'a, Option<RelationState>> {
         Box::pin(async move {
             self.relation_inner(person_id)
@@ -1120,6 +1149,66 @@ mod tests {
 
     fn cleanup(path: &Path) {
         let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn relation_nudges_persist_without_double_damping_or_creating_people() {
+        let path = unique_path("relation-nudge");
+        let state = CliCoreState::open(&path).expect("open");
+        let person = state.person_id();
+        let initial = RelationState {
+            familiarity: 0.8,
+            affinity: 0.4,
+            trust: 0.6,
+            comfort: 0.3,
+            tension: 0.2,
+            ..RelationState::new(person)
+        };
+        state.set_relation_inner(initial).expect("seed");
+        let pull = yunxi_core::RelationPull::new(1.0, 0.2);
+        let nudge = yunxi_core::RelationNudge {
+            tension: Some(pull),
+            ..yunxi_core::RelationNudge::default()
+        };
+        let mut expected = initial;
+        for _ in 0..2 {
+            expected.tension = pull.apply(expected.tension);
+            assert_eq!(
+                RelationStore::nudge(&state, person, nudge)
+                    .await
+                    .expect("nudge"),
+                Some(expected),
+            );
+        }
+        assert_eq!(
+            RelationStore::nudge(&state, PersonId::new(), nudge)
+                .await
+                .expect("missing"),
+            None,
+        );
+        assert!(
+            RelationStore::nudge(
+                &state,
+                person,
+                yunxi_core::RelationNudge {
+                    tension: Some(yunxi_core::RelationPull::new(1.0, f32::NAN)),
+                    ..yunxi_core::RelationNudge::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+        drop(state);
+        let reopened = CliCoreState::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.relation_inner(person).expect("relation"),
+            Some(expected)
+        );
+        assert_eq!(
+            reopened.snapshot.lock().expect("snapshot").relations.len(),
+            1
+        );
+        cleanup(&path);
     }
 
     #[test]

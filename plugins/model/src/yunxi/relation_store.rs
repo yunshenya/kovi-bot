@@ -218,6 +218,14 @@ fn pull_params(pull: Option<yunxi_core::RelationPull>) -> (Option<f64>, Option<f
 }
 
 impl RelationStore for PostgresRelationStore {
+    fn nudge<'a>(
+        &'a self,
+        person_id: PersonId,
+        nudge: RelationNudge,
+    ) -> RelationStoreFuture<'a, Option<RelationState>> {
+        Box::pin(async move { PostgresRelationStore::nudge(self, person_id, nudge).await })
+    }
+
     fn get<'a>(&'a self, person_id: PersonId) -> RelationStoreFuture<'a, Option<RelationState>> {
         Box::pin(async move {
             let row = query(
@@ -473,8 +481,7 @@ mod tests {
                 // 相处证据的 delta 通道：一条 0.15 强度的不友好同时推高张力、压低
                 // 好感与信任，且三者的位移都相对**库里的当前值**计算。
                 let hostile = yunxi_core::relation_evidence_nudge(0.15);
-                let nudged = store
-                    .nudge(person_id, hostile)
+                let nudged = RelationStore::nudge(&store, person_id, hostile)
                     .await
                     .expect("should nudge relation")
                     .expect("relation exists");
@@ -806,16 +813,16 @@ mod tests {
                     let store = Arc::clone(&store);
                     kovi::tokio::spawn(async move {
                         // 只碰 affinity：目标 1.0、速率 0.5。
-                        store
-                            .nudge(
-                                person_id,
-                                yunxi_core::RelationNudge {
-                                    tension: None,
-                                    affinity: Some(yunxi_core::RelationPull::new(1.0, 0.5)),
-                                    trust: None,
-                                },
-                            )
-                            .await
+                        RelationStore::nudge(
+                            store.as_ref(),
+                            person_id,
+                            yunxi_core::RelationNudge {
+                                tension: None,
+                                affinity: Some(yunxi_core::RelationPull::new(1.0, 0.5)),
+                                trust: None,
+                            },
+                        )
+                        .await
                     })
                 };
 

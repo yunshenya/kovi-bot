@@ -41,8 +41,8 @@
 
 use crate::executive::plan::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, InteractionCueValidationError,
-    InteractionCues, RelationState, adjust_relation_tension, apply_interaction_cues,
-    drift_affect_state_with, drift_relation_state, evolve_interaction_state,
+    InteractionCues, RelationState, apply_interaction_cues, drift_affect_state_with,
+    drift_relation_state, evolve_interaction_state,
 };
 use crate::identity::{ConversationId, EventId, OpenLoopId, PersonId};
 use crate::perception::attention::{AttentionDisposition, AttentionReason, AttentionResult};
@@ -849,13 +849,17 @@ impl CognitiveState {
                     // **方向的符号要翻一次。** 误差里 `direction < 0` 是"比预期差"，
                     // 而关系证据里 `> 0` 才是"不友好"（见 `relation_evidence_nudge`
                     // 的符号约定）。两套约定各自都对，直接相乘会让"等的人没来"变成
-                    // 一次温暖——所以这一行必须显式取反，并由单测钉住。
+                    // 一次温暖——所以共享的 prediction_tension_nudge 必须显式取反，
+                    // 并由单测钉住。
                     //
                     // 只动张力，不动好感与信任：一条没被兑现的预期是"这件事还悬着"
                     // 的证据，不是"这个人有恶意"的证据。让迟到压低信任，会让"他很忙"
                     // 与"他不在乎"变得无法区分——那是另一个判据的事。
-                    let signed_hostility = -(error.direction * error.magnitude);
-                    let next = adjust_relation_tension(relation, signed_hostility);
+                    let nudge = crate::state::relation::prediction_tension_nudge(error, relation);
+                    let mut next = relation;
+                    if let Some(pull) = nudge.tension {
+                        next.tension = pull.apply(relation.tension);
+                    }
                     if next != relation {
                         self.relation = Some(next);
                         changes.push(StateChange::Relation {
@@ -1023,12 +1027,14 @@ pub fn describe_changes(changes: &[StateChange]) -> String {
                     before,
                     after,
                 } => format!(
-                    "relation[{}] familiarity {:.3}->{:.3} comfort {:.2}->{:.2}",
+                    "relation[{}] familiarity {:.3}->{:.3} comfort {:.2}->{:.2} tension {:.2}->{:.2}",
                     cause.as_str(),
                     before.familiarity,
                     after.familiarity,
                     before.comfort,
-                    after.comfort
+                    after.comfort,
+                    before.tension,
+                    after.tension
                 ),
                 StateChange::Working {
                     cause,

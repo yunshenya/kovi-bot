@@ -35,7 +35,9 @@ use crate::perception::event::{
     EventPriority, EventScope, EventType, EventValidationError, MAX_TOOL_RESULT_BYTES,
     MAX_TOOL_RESULT_CHARS, WorldEvent, WorldEventKind,
 };
-use crate::state::transition::{event_person_id, planner_input_contains_open_loop};
+use crate::state::transition::{
+    PendingPredictionMiss, event_person_id, planner_input_contains_open_loop,
+};
 use crate::state::working::{
     StateUpdate, WorkingState, WorkingStateConfig, WorkingStateConfigError, WorkingStateError,
 };
@@ -722,7 +724,7 @@ pub struct CognitiveRuntime {
     ///
     /// 不在观测那一刻直接写库：`process_event` 是同步的，而情绪是一次状态演化，
     /// 它只该在她真正要面对这个人之前发生。
-    pending_prediction_affect: HashMap<PersonId, Vec<crate::PredictionError>>,
+    pending_prediction_affect: HashMap<PersonId, Vec<PendingPredictionMiss>>,
     /// 每条预期是关于谁的。用来在它落空时找对情绪的落点。
     ///
     /// 不放进 `Expectation` 本身：那会改持久化契约，而"这条预期属于谁"是
@@ -1285,8 +1287,12 @@ impl CognitiveRuntime {
             // 这里不做任何"valence 减多少"的判断。
             let queued = self.pending_prediction_affect.entry(person_id).or_default();
             if queued.len() < MAX_PENDING_PREDICTION_MISSES {
-                queued.push(error.clone());
+                queued.push(PendingPredictionMiss::new(error.clone()));
+            } else {
+                self.note_diagnostic("prediction retry queue full for person");
             }
+        } else if error.domain.moves_affect() && subject.is_some() {
+            self.note_diagnostic("prediction retry queue person capacity reached");
         }
         self.predictions.record(error);
     }
@@ -1444,25 +1450,6 @@ impl CognitiveRuntime {
         self.expectation_subjects.insert(id, person_id);
     }
 
-    /// 把排队的预测误差落进状态里。
-    ///
-    /// **它不是第二个 Affect 写入器。** 落到状态上的那一步是
-    /// `StateInput::PredictionMiss` → [`crate::CognitiveState`] 的域内解释 →
-    /// `StateChange`——和回合结构、语义 cues、时间漂移、模型提议**同一条主干**。
-    /// 这里只做三件演化本身不该知道的事：从端口读当前状态、把它注进聚合、
-    /// 把聚合算出来的结果写回端口。
-    ///
-    /// 影响的大小由那条主干结合三件事算出来：她原本有多确定（`error.magnitude`
-    /// 里已经含了 confidence）、这件事关于谁（关系一起带进去）、以及她此刻
-    /// 在哪一边（同侧饱和）。所以 `PredictionError → valence -= 0.3` 这种写法
-    /// 在这里写不出来——这里连"要改情绪"都不判，那是域闸门的事。
-    ///
-    /// 不再叠加一次时间漂移：store 的读路径已经应用过漂移（这正是
-    /// `drift_affect_state` 与 `MINIMUM_DRIFT` 存在的意义），再漂一次等于让
-    /// 同一段流逝的时间算两遍。
-    ///
-    /// 没有 store 时**直接丢掉**而不是留在内存里：没有落点的一次情绪变化
-    /// 迟早会因为进程重启而消失，那与"它从来没有影响过她"没有区别。
     /// 记下最近见过的未结之事归属（有界、去重、最近的在后面）。
     fn remember_tick_owner(&mut self, event: &WorldEvent) {
         let owner = open_loop_owner_for_event(event);
@@ -1571,8 +1558,12 @@ impl CognitiveRuntime {
     /// 快节拍：把即时路径上攒下的东西落干净。
     async fn tick_fast(&mut self, report: &mut crate::TickReport) {
         if self.services.is_some() {
-            self.flush_prediction_affect().await;
-            report.note("flushed pending prediction errors");
+            let pending = self.flush_prediction_affect().await;
+            if pending == 0 {
+                report.note("flushed pending prediction errors");
+            } else {
+                report.note(format!("prediction errors awaiting persistence: {pending}"));
+            }
         }
         self.settle_due_expectations();
         report.note("settled due expectations");
@@ -1830,51 +1821,44 @@ impl CognitiveRuntime {
         crate::activate_open_loops(&loops, "", now, self.expression.parameters().open_loop)
     }
 
-    async fn flush_prediction_affect(&mut self) {
-        if self.pending_prediction_affect.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut self.pending_prediction_affect);
-        let Some(services) = self.services.clone() else {
-            return;
-        };
-        let transition = self.affect_transition;
-        for (person_id, errors) in queued {
-            let Ok(current) = services.affect.get(person_id).await else {
-                continue;
-            };
-            // 关系要一起带进演化：被一个她在意的人放鸽子，和一条无关的工具
-            // 超时，不该产生同样的情绪。
-            let relationship = services.relations.get(person_id).await.ok().flatten();
-            // 折成状态变化这一步归 `state_transition`（v2：状态转换把预测误差转化为
-            // 各模块的状态变化）；这里只留"读回当前值 → 交出去 → 整份写回"。
-            // 一次注水一次写回，是因为 store 的读路径已经带漂移，逐条读写会把
-            // 同一段时间算很多遍。
-            let changes = {
+    /// Retry bounded, in-process prediction effects through the reducer.
+    /// Stores own drift; only their confirmed receipts become state changes.
+    async fn flush_prediction_affect(&mut self) -> usize {
+        let people = self
+            .pending_prediction_affect
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for person_id in people {
+            // Keep pending work in place across awaits, including cancellation.
+            // One person's unavailable port must not block the others.
+            while let Some(pending) = self
+                .pending_prediction_affect
+                .get_mut(&person_id)
+                .and_then(|queued| queued.iter_mut().find(|miss| !miss.is_complete()))
+            {
                 let mut reducer = crate::StateReducer::new(
                     self.services.clone(),
                     &mut self.cognitive,
                     &self.affect_transition,
                 );
-                reducer
-                    .apply_prediction_misses(person_id, &errors, transition, current, relationship)
-                    // 这一支没有可失败的步骤（域内解释全是纯计算）。真走到这里，
-                    // 说明那一支被改成了可失败而调用方没跟上——当场炸出来，
-                    // 而不是把一次状态变更悄悄吞掉。
-                    .expect("a prediction miss has no fallible step");
-                reducer.into_changes()
-            };
-            self.note_state_transition(&changes);
-            let next = self.cognitive.affect();
-            let _ = services.affect.set(person_id, next).await;
-            // 关系只在真的被改过时才写回：无谓的写会让 store 的版本白白前进。
-            let next_relation = self.cognitive.relation();
-            if next_relation != relationship
-                && let Some(relation) = next_relation
-            {
-                let _ = services.relations.set(relation).await;
+                let result = reducer.apply_prediction_miss(person_id, pending).await;
+                let changes = reducer.into_changes();
+                self.note_state_transition(&changes);
+                if let Err(failure) = result {
+                    self.note_diagnostic(format!(
+                        "prediction retry pending: person={person_id} port={} committed={}",
+                        failure.kind, failure.applied_before_failure,
+                    ));
+                    break;
+                }
             }
         }
+        self.pending_prediction_affect.retain(|_, queued| {
+            queued.retain(|miss| !miss.is_complete());
+            !queued.is_empty()
+        });
+        self.pending_prediction_affect.values().map(Vec::len).sum()
     }
 
     /// **Core 的表达闸门。**
@@ -3169,6 +3153,7 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
+                    let scopes = erasure_scopes(Some(person_id), conversation_ids.iter().copied());
                     let result = self.data_erasure.begin(
                         &mut self.cognitive,
                         &mut self.predictions,
@@ -3176,6 +3161,9 @@ impl CognitiveRuntime {
                         person_id,
                         conversation_ids,
                     );
+                    if result.is_ok() {
+                        self.forget_pending_predictions(Some(person_id), &scopes);
+                    }
                     let _ = acknowledge.send(result);
                 }
                 RuntimeCommand::EndDataErasure {
@@ -3188,12 +3176,16 @@ impl CognitiveRuntime {
                     conversation_ids,
                     acknowledge,
                 } => {
+                    let scopes = erasure_scopes(None, conversation_ids.iter().copied());
                     let result = self.data_erasure.begin_conversations(
                         &mut self.cognitive,
                         &mut self.predictions,
                         Utc::now(),
                         conversation_ids,
                     );
+                    if result.is_ok() {
+                        self.forget_pending_predictions(None, &scopes);
+                    }
                     let _ = acknowledge.send(result);
                 }
                 RuntimeCommand::EndConversationDataErasure {
@@ -3204,6 +3196,20 @@ impl CognitiveRuntime {
                 }
             }
         }
+    }
+
+    fn forget_pending_predictions(
+        &mut self,
+        person_id: Option<PersonId>,
+        scopes: &[crate::ExecutiveScope],
+    ) {
+        self.pending_prediction_affect.retain(|person, queued| {
+            if Some(*person) == person_id {
+                return false;
+            }
+            queued.retain(|pending| !scopes.contains(&pending.error.scope));
+            !queued.is_empty()
+        });
     }
 
     pub fn process_event(&mut self, event: WorldEvent) -> ProcessingOutcome {
@@ -8539,6 +8545,7 @@ mod tests {
         receipt: Mutex<Option<AffectState>>,
         fail_reads: AtomicBool,
         fail_writes: AtomicBool,
+        read_back_writes: bool,
     }
 
     impl AffectStore for TestAffectStore {
@@ -8552,6 +8559,19 @@ mod tests {
                     return Err(crate::AffectStoreError::storage(std::io::Error::other(
                         "affect read failed",
                     )));
+                }
+                if self.read_back_writes {
+                    let stored = self
+                        .updates
+                        .lock()
+                        .expect("affect writes")
+                        .iter()
+                        .rev()
+                        .find(|(person, _)| *person == person_id)
+                        .map(|(_, state)| *state);
+                    if let Some(stored) = stored {
+                        return Ok(self.receipt.lock().expect("receipt").unwrap_or(stored));
+                    }
                 }
                 Ok(AffectState::default())
             })
@@ -8676,6 +8696,12 @@ mod tests {
     #[derive(Default)]
     struct RoundTripRelationStore {
         states: Mutex<Vec<RelationState>>,
+        fail_reads: AtomicBool,
+        fail_nudges: AtomicBool,
+        pause_nudges: AtomicBool,
+        nudge_started: tokio::sync::Notify,
+        nudges: Mutex<Vec<(PersonId, crate::RelationNudge)>>,
+        receipt: Mutex<Option<RelationState>>,
     }
 
     impl RoundTripRelationStore {
@@ -8700,13 +8726,55 @@ mod tests {
             &'a self,
             person_id: PersonId,
         ) -> RelationStoreFuture<'a, Option<RelationState>> {
-            Box::pin(async move { Ok(self.get(person_id)) })
+            Box::pin(async move {
+                if self.fail_reads.load(Ordering::SeqCst) {
+                    return Err(RelationStoreError::storage(std::io::Error::other(
+                        "relation read failed",
+                    )));
+                }
+                Ok(self.get(person_id))
+            })
         }
 
         fn set<'a>(&'a self, state: RelationState) -> RelationStoreFuture<'a, RelationState> {
             Box::pin(async move {
                 self.set(state);
                 Ok(state)
+            })
+        }
+
+        fn nudge<'a>(
+            &'a self,
+            person_id: PersonId,
+            nudge: crate::RelationNudge,
+        ) -> RelationStoreFuture<'a, Option<RelationState>> {
+            Box::pin(async move {
+                if self.pause_nudges.load(Ordering::SeqCst) {
+                    self.nudge_started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if self.fail_nudges.load(Ordering::SeqCst) {
+                    return Err(RelationStoreError::storage(std::io::Error::other(
+                        "relation nudge failed",
+                    )));
+                }
+                let mut states = self.states.lock().expect("relation state lock");
+                let Some(state) = states.iter_mut().find(|state| state.person_id == person_id)
+                else {
+                    return Ok(None);
+                };
+                let next = crate::apply_relation_nudge_damped(
+                    *state,
+                    nudge,
+                    crate::RelationConfidenceTuning { max_damping: 0.0 },
+                )
+                .0;
+                *state = self.receipt.lock().expect("receipt lock").unwrap_or(next);
+                self.nudges
+                    .lock()
+                    .expect("nudges lock")
+                    .push((person_id, nudge));
+                Ok(Some(*state))
             })
         }
     }
@@ -15852,6 +15920,241 @@ mod tests {
         );
     }
 
+    fn queue_social_miss(
+        runtime: &mut CognitiveRuntime,
+        person_id: PersonId,
+        conversation_id: ConversationId,
+    ) -> crate::PredictionError {
+        runtime
+            .register_conversation_expectation(
+                &direct_message(conversation_id, person_id),
+                crate::Expectation::new(
+                    crate::ActionId::new(),
+                    crate::ExpectedEventPattern::MessageContains("back".to_owned()),
+                    0.8,
+                    Some(Utc::now() - chrono::Duration::minutes(5)),
+                ),
+            )
+            .expect("register social expectation");
+        runtime.settle_due_expectations();
+        runtime.pending_prediction_affect[&person_id]
+            .last()
+            .expect("social miss queued")
+            .error
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn prediction_failures_keep_work_and_publish_only_confirmed_receipts() {
+        for failing_port in 0..3 {
+            let person = PersonId::new();
+            let affects = Arc::new(TestAffectStore {
+                read_back_writes: true,
+                ..TestAffectStore::default()
+            });
+            let relations = Arc::new(RoundTripRelationStore::default());
+            relations.set(RelationState::new(person));
+            affects
+                .fail_reads
+                .store(failing_port == 0, Ordering::SeqCst);
+            affects
+                .fail_writes
+                .store(failing_port == 1, Ordering::SeqCst);
+            relations
+                .fail_reads
+                .store(failing_port == 2, Ordering::SeqCst);
+            let affect_receipt = AffectState {
+                valence: 0.42,
+                ..AffectState::default()
+            };
+            let relation_receipt = RelationState {
+                person_id: person,
+                tension: 0.63,
+                ..RelationState::new(person)
+            };
+            *affects.receipt.lock().expect("receipt") = Some(affect_receipt);
+            *relations.receipt.lock().expect("receipt") = Some(relation_receipt);
+            let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::with_model(FakeModel)
+                    .with_affect(affects.clone())
+                    .with_relations(relations.clone()),
+            )
+            .expect("runtime");
+            queue_social_miss(&mut runtime, person, ConversationId::new());
+            let before = runtime.cognitive.affect();
+            let load = runtime.cognitive.load().transitions();
+            assert_eq!(runtime.flush_prediction_affect().await, 1);
+            assert!(affects.updates.lock().expect("writes").is_empty());
+            assert!(relations.nudges.lock().expect("nudges").is_empty());
+            assert_eq!(runtime.cognitive.affect(), before);
+            assert_eq!(runtime.cognitive.load().transitions(), load);
+            let log = runtime.take_turn_transitions().join(" ");
+            assert!(!log.contains("affect[prediction]"), "{log}");
+            assert!(log.contains("prediction retry pending"), "{log}");
+
+            affects.fail_reads.store(false, Ordering::SeqCst);
+            affects.fail_writes.store(false, Ordering::SeqCst);
+            relations.fail_reads.store(false, Ordering::SeqCst);
+            assert_eq!(runtime.flush_prediction_affect().await, 0);
+            assert_eq!(runtime.cognitive.affect(), affect_receipt);
+            assert_eq!(runtime.cognitive.relation(), Some(relation_receipt));
+            let log = runtime.take_turn_transitions().join(" ");
+            assert!(log.contains("affect[prediction]"), "{log}");
+            assert!(log.contains("relation[prediction]"), "{log}");
+            assert_eq!(runtime.flush_prediction_affect().await, 0);
+            assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+            assert_eq!(relations.nudges.lock().expect("nudges").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn prediction_partial_commit_retries_only_the_unconfirmed_port() {
+        let person = PersonId::new();
+        let affects = Arc::new(TestAffectStore {
+            read_back_writes: true,
+            ..TestAffectStore::default()
+        });
+        let relations = Arc::new(RoundTripRelationStore::default());
+        relations.set(RelationState::new(person));
+        relations.fail_nudges.store(true, Ordering::SeqCst);
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel)
+                .with_affect(affects.clone())
+                .with_relations(relations.clone()),
+        )
+        .expect("runtime");
+        let error = queue_social_miss(&mut runtime, person, ConversationId::new());
+        assert_eq!(runtime.flush_prediction_affect().await, 1);
+        assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+        assert!(relations.nudges.lock().expect("nudges").is_empty());
+        let log = runtime.take_turn_transitions().join(" ");
+        assert!(log.contains("affect[prediction]"), "{log}");
+        assert!(!log.contains("relation[prediction]"), "{log}");
+        assert!(log.contains("committed=1"), "{log}");
+        let committed_affect = runtime.cognitive.affect();
+        runtime.cognitive.hydrate_affect(AffectState {
+            valence: 0.9,
+            ..AffectState::default()
+        });
+        runtime
+            .cognitive
+            .hydrate_relation(Some(RelationState::new(PersonId::new())));
+
+        // Evidence arriving during the outage must survive the retry.
+        let latest = RelationState {
+            person_id: person,
+            familiarity: 0.8,
+            affinity: 0.5,
+            trust: 0.7,
+            comfort: 0.3,
+            tension: 0.25,
+        };
+        relations.set(latest);
+        relations.fail_nudges.store(false, Ordering::SeqCst);
+        let expected = crate::adjust_relation_tension(latest, -(error.direction * error.magnitude));
+        assert_eq!(runtime.flush_prediction_affect().await, 0);
+        assert_eq!(relations.get(person), Some(expected));
+        assert_eq!(runtime.cognitive.relation(), Some(expected));
+        assert_eq!(runtime.cognitive.affect(), committed_affect);
+        let log = runtime.take_turn_transitions().join(" ");
+        assert!(
+            log.contains(&format!(
+                "tension {:.2}->{:.2}",
+                latest.tension, expected.tension
+            )),
+            "{log}"
+        );
+        assert_eq!(affects.reads.lock().expect("reads").len(), 3);
+        assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+        assert_eq!(relations.nudges.lock().expect("nudges").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_prediction_flush_keeps_its_commit_progress_and_log() {
+        let person = PersonId::new();
+        let affects = Arc::new(TestAffectStore {
+            read_back_writes: true,
+            ..TestAffectStore::default()
+        });
+        let relations = Arc::new(RoundTripRelationStore::default());
+        relations.set(RelationState::new(person));
+        relations.pause_nudges.store(true, Ordering::SeqCst);
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel)
+                .with_affect(affects.clone())
+                .with_relations(relations.clone()),
+        )
+        .expect("runtime");
+        queue_social_miss(&mut runtime, person, ConversationId::new());
+        {
+            let flushing = runtime.flush_prediction_affect();
+            tokio::pin!(flushing);
+            tokio::select! {
+                _ = &mut flushing => panic!("relation write should still be pending"),
+                started = tokio::time::timeout(
+                    std::time::Duration::from_secs(2), relations.nudge_started.notified(),
+                ) => started.expect("relation write was reached"),
+            }
+        }
+        assert_eq!(runtime.pending_prediction_affect[&person].len(), 1);
+        assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+        assert!(relations.nudges.lock().expect("nudges").is_empty());
+        let log = runtime.take_turn_transitions().join(" ");
+        assert!(log.contains("affect[prediction]"), "{log}");
+        relations.pause_nudges.store(false, Ordering::SeqCst);
+        assert_eq!(runtime.flush_prediction_affect().await, 0);
+        assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+        assert_eq!(relations.nudges.lock().expect("nudges").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn erasure_removes_only_the_affected_prediction_retries() {
+        for erase_person in [false, true] {
+            let person = PersonId::new();
+            let other = PersonId::new();
+            let conversation = ConversationId::new();
+            let kept_conversation = ConversationId::new();
+            let (handle, mut runtime) =
+                CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+            queue_social_miss(&mut runtime, person, conversation);
+            queue_social_miss(&mut runtime, person, kept_conversation);
+            queue_social_miss(&mut runtime, other, ConversationId::new());
+            let driver = tokio::spawn(async move {
+                while runtime.process_next().await.is_some() {}
+                runtime
+            });
+            if erase_person {
+                handle
+                    .begin_data_erasure(person, [conversation])
+                    .await
+                    .expect("erase person");
+            } else {
+                handle
+                    .begin_conversation_data_erasure(conversation)
+                    .await
+                    .expect("erase conversation");
+            }
+            drop(handle);
+            let runtime = driver.await.expect("driver");
+            assert_eq!(runtime.pending_prediction_affect[&other].len(), 1);
+            if erase_person {
+                assert!(!runtime.pending_prediction_affect.contains_key(&person));
+            } else {
+                let kept = &runtime.pending_prediction_affect[&person];
+                assert_eq!(kept.len(), 1);
+                assert_eq!(
+                    kept[0].error.scope,
+                    ExecutiveScope::Conversation {
+                        conversation_id: kept_conversation
+                    }
+                );
+            }
+        }
+    }
+
     /// 社交落空端到端：她的情绪被改、与那个人的张力被抬高，而且两样都写回了端口。
     ///
     /// `TestRelationStore` 永远返回"没有关系"，所以这一个用真的存得住的关系。
@@ -15864,6 +16167,30 @@ mod tests {
         }
 
         impl RelationStore for FixedRelationStore {
+            fn nudge<'a>(
+                &'a self,
+                _: PersonId,
+                nudge: crate::RelationNudge,
+            ) -> RelationStoreFuture<'a, Option<RelationState>> {
+                Box::pin(async move {
+                    let mut stored = self.relation.lock().expect("relation store lock");
+                    let Some(state) = stored.as_mut() else {
+                        return Ok(None);
+                    };
+                    *state = crate::apply_relation_nudge_damped(
+                        *state,
+                        nudge,
+                        crate::RelationConfidenceTuning { max_damping: 0.0 },
+                    )
+                    .0;
+                    self.updates
+                        .lock()
+                        .expect("relation recorder lock")
+                        .push(*state);
+                    Ok(Some(*state))
+                })
+            }
+
             fn get<'a>(
                 &'a self,
                 _person_id: PersonId,

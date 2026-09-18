@@ -29,6 +29,21 @@ pub trait RelationStore: Send + Sync {
     fn get<'a>(&'a self, person_id: PersonId) -> RelationStoreFuture<'a, Option<RelationState>>;
 
     fn set<'a>(&'a self, state: RelationState) -> RelationStoreFuture<'a, RelationState>;
+
+    /// Apply evidence pulls atomically to the current row, without creating one.
+    /// Rates already include Core's damping; do not damp them a second time.
+    /// A read/modify/set fallback would erase concurrent evidence.
+    fn nudge<'a>(
+        &'a self,
+        _person_id: PersonId,
+        _nudge: crate::RelationNudge,
+    ) -> RelationStoreFuture<'a, Option<RelationState>> {
+        Box::pin(async {
+            Err(RelationStoreError::storage(UnavailablePortError(
+                "atomic relation nudges are unavailable",
+            )))
+        })
+    }
 }
 
 /// Persistence boundary for slow affect state. Implementations may bridge an
@@ -68,6 +83,9 @@ impl AffectStoreError {
 
 #[derive(Debug, Error)]
 pub enum RelationStoreError {
+    /// The optional port is deliberately absent, not a failed storage read.
+    #[error("relation store is not installed")]
+    Unavailable,
     #[error("relation storage operation failed")]
     Storage {
         #[source]
@@ -826,19 +844,11 @@ struct UnavailableRelationStore;
 
 impl RelationStore for UnavailableRelationStore {
     fn get<'a>(&'a self, _person_id: PersonId) -> RelationStoreFuture<'a, Option<RelationState>> {
-        Box::pin(async {
-            Err(RelationStoreError::storage(UnavailablePortError(
-                "relation store is unavailable",
-            )))
-        })
+        Box::pin(async { Err(RelationStoreError::Unavailable) })
     }
 
     fn set<'a>(&'a self, _state: RelationState) -> RelationStoreFuture<'a, RelationState> {
-        Box::pin(async {
-            Err(RelationStoreError::storage(UnavailablePortError(
-                "relation store is unavailable",
-            )))
-        })
+        Box::pin(async { Err(RelationStoreError::Unavailable) })
     }
 }
 

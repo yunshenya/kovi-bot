@@ -256,6 +256,30 @@ pub struct StateReducer<'a> {
     affect_transition: &'a AffectTransition,
 }
 
+/// Retry progress for independent ports. Only acknowledged commits advance it.
+/// This is in-process progress, not crash recovery or an idempotency ledger
+/// for writes whose commit succeeded but whose receipt was lost.
+#[derive(Debug)]
+pub(crate) struct PendingPredictionMiss {
+    pub(crate) error: crate::PredictionError,
+    affect_committed: bool,
+    relation_committed: bool,
+}
+
+impl PendingPredictionMiss {
+    pub(crate) fn new(error: crate::PredictionError) -> Self {
+        Self {
+            affect_committed: !error.domain.moves_affect(),
+            relation_committed: !error.domain.moves_relation(),
+            error,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.affect_committed && self.relation_committed
+    }
+}
+
 /// 取消目标时，最多扫这个主人的多少条未结之事去找那条跟踪条。
 ///
 /// 端口没有"按去重键查"的方法，所以这里是线性扫；一个主人手上同时活着的未结之事
@@ -467,40 +491,95 @@ impl<'a> StateReducer<'a> {
         Ok(applied_updates)
     }
 
-    /// 把一批预测误差折成状态变化（v2：`state_transition` 把预测误差转化为各模块的状态变化）。
-    ///
-    /// 这一段此前住在 runtime 的 `flush_prediction_affect` 里，算法与逐条顺序**一字未改**：
-    /// 端口读回来的当前情绪与关系先注水（端口是持久化的 owner，聚合是这一轮的工作副本），
-    /// 再让**这一批**误差经同一条主干落到它身上——一次注水一次写回，因为 store 的读路径
-    /// 已经带漂移，逐条读写会把同一段时间算很多遍。搬进来只为一件事：v2 指名这一步属于状态转换。
-    ///
-    /// 端口读写仍留给调用方（它才知道什么时候写回、写回给谁）。
-    pub fn apply_prediction_misses(
+    /// Commit one remaining port effect. Returning after each receipt lets the
+    /// runtime publish its changes before awaiting another independent write.
+    pub(crate) async fn apply_prediction_miss(
         &mut self,
         person_id: PersonId,
-        errors: &[crate::PredictionError],
-        transition: AffectTransition,
-        current: crate::AffectState,
-        relationship: Option<crate::RelationState>,
+        pending: &mut PendingPredictionMiss,
     ) -> Result<(), StateUpdateFailure> {
-        self.cognitive.hydrate_affect(current);
-        self.cognitive.hydrate_relation(relationship);
-        for error in errors {
-            let changes = self
-                .cognitive
-                .apply(
-                    crate::StateInput::PredictionMiss {
-                        error,
-                        person_id: Some(person_id),
-                        transition,
-                    },
-                    Utc::now(),
-                    crate::AffectTuning::default(),
-                )
-                .map_err(|failure| {
-                    StateUpdateFailure::new("prediction_miss", failure.to_string(), 0)
+        let applied = usize::from(pending.error.domain.moves_affect() && pending.affect_committed);
+        let services = self.services.clone().ok_or_else(|| {
+            StateUpdateFailure::new("prediction_miss", "Core services are unavailable", applied)
+        })?;
+        let relationship = match services.relations.get(person_id).await {
+            Ok(relation) => relation,
+            // A lightweight host may intentionally omit relations. A failed
+            // installed store is different: never replace its context with None.
+            Err(crate::RelationStoreError::Unavailable) => None,
+            Err(error) => {
+                return Err(StateUpdateFailure::new(
+                    "prediction_relation",
+                    error.to_string(),
+                    applied,
+                ));
+            }
+        };
+        if !pending.affect_committed {
+            let current = services.affect.get(person_id).await.map_err(|error| {
+                StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
+            })?;
+            let next = self.affect_transition.evolve(
+                current,
+                &[crate::AffectInfluence::PredictionMiss {
+                    error: &pending.error,
+                    relationship,
+                }],
+            );
+            let confirmed = services
+                .affect
+                .set(person_id, next)
+                .await
+                .map_err(|error| {
+                    StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
                 })?;
-            self.changes.extend(changes);
+            pending.affect_committed = true;
+            self.cognitive.hydrate_relation(relationship);
+            self.changes.extend(self.cognitive.record_committed_affect(
+                current,
+                confirmed,
+                crate::StateCause::Prediction,
+                Utc::now(),
+            ));
+            return Ok(());
+        }
+        if !pending.relation_committed {
+            // Another person's turn may have replaced the working copy while
+            // this write waited. Refresh this person's affect, without evolving it again.
+            let current_affect = services.affect.get(person_id).await.map_err(|error| {
+                StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
+            })?;
+            if let Some(relation) = relationship {
+                let nudge =
+                    crate::state::relation::prediction_tension_nudge(&pending.error, relation);
+                let confirmed =
+                    services
+                        .relations
+                        .nudge(person_id, nudge)
+                        .await
+                        .map_err(|error| {
+                            StateUpdateFailure::new(
+                                "prediction_relation",
+                                error.to_string(),
+                                applied,
+                            )
+                        })?;
+                self.cognitive.hydrate_relation(relationship);
+                if let Some(confirmed) = confirmed {
+                    self.changes
+                        .extend(self.cognitive.record_committed_relation(
+                            confirmed,
+                            crate::StateCause::Prediction,
+                            Utc::now(),
+                        ));
+                } else {
+                    self.cognitive.hydrate_relation(None);
+                }
+            } else {
+                self.cognitive.hydrate_relation(None);
+            }
+            self.cognitive.hydrate_affect(current_affect);
+            pending.relation_committed = true;
         }
         Ok(())
     }
@@ -1451,18 +1530,54 @@ mod tests {
     }
 
     /// v2 指名的那一跳：**状态转换把预测误差转化为状态变化**（`StateCause::Prediction`）。
-    #[test]
-    fn a_prediction_miss_becomes_a_state_change_here() {
+    #[tokio::test]
+    async fn a_prediction_miss_becomes_a_state_change_here() {
+        struct PredictionPorts;
+        impl crate::AffectStore for PredictionPorts {
+            fn get<'a>(&'a self, _: PersonId) -> crate::AffectStoreFuture<'a, AffectState> {
+                Box::pin(async { Ok(AffectState::default()) })
+            }
+            fn set<'a>(
+                &'a self,
+                _: PersonId,
+                state: AffectState,
+            ) -> crate::AffectStoreFuture<'a, AffectState> {
+                Box::pin(async move { Ok(state) })
+            }
+        }
+        impl crate::RelationStore for PredictionPorts {
+            fn get<'a>(
+                &'a self,
+                _: PersonId,
+            ) -> crate::RelationStoreFuture<'a, Option<RelationState>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn set<'a>(
+                &'a self,
+                _: RelationState,
+            ) -> crate::RelationStoreFuture<'a, RelationState> {
+                Box::pin(async { panic!("a prediction must not create a relation") })
+            }
+        }
         let sender = PersonId::new();
         let now = Utc::now();
         let mut cognitive = cognitive_state();
         let affect = AffectTransition::default();
-        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
-        let current = cognitive_state().affect();
+        let services = CoreServices::with_model(SilentModel)
+            .with_affect(Arc::new(PredictionPorts))
+            .with_relations(Arc::new(PredictionPorts));
+        let mut reducer = StateReducer::new(Some(Arc::new(services)), &mut cognitive, &affect);
+        let mut pending = PendingPredictionMiss::new(a_missed_expectation(now));
 
         reducer
-            .apply_prediction_misses(sender, &[a_missed_expectation(now)], affect, current, None)
-            .expect("域内解释全是纯计算");
+            .apply_prediction_miss(sender, &mut pending)
+            .await
+            .expect("affect commits");
+        reducer
+            .apply_prediction_miss(sender, &mut pending)
+            .await
+            .expect("an absent relation stays absent");
+        assert!(pending.is_complete());
         let changes = reducer.into_changes();
         assert!(
             !changes.is_empty(),
