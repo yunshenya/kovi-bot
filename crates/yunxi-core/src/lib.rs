@@ -180,6 +180,22 @@ pub use event::{
     REQUESTED_MESSAGE_COUNT_RANGE, ReminderDueEvent, ToolCompletedEvent, ToolFailedEvent,
     TraceContext, WorldEvent, WorldEventKind,
 };
+pub use executive::plan::{
+    AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,
+    ConversationTurnDirective, DecisionDisposition, DecisionPlan, InteractionCueValidationError,
+    InteractionCues, InteractionStateEvolution, MAX_PLAN_EXPECTATION_WINDOW_SECS,
+    MAX_PLAN_EXPECTATIONS, MAX_PLAN_GOAL_BYTES, MAX_PLAN_GOAL_CHARS, MAX_PLANNER_GOALS,
+    MAX_PLANNER_INTENTS, MAX_PLANNER_MEMORIES, MAX_PLANNER_OPEN_LOOPS, MAX_PLANNER_STATE_UPDATES,
+    MAX_PLANNER_TOPIC_BYTES, MAX_PLANNER_TOPIC_CHARS, MIN_PLAN_EXPECTATION_WINDOW_SECS,
+    MINIMUM_DRIFT, PersonStateRead, PlanExpectation, PlanGoal, Planner, PlannerError, PlannerInput,
+    PlannerInputValidationError, PlannerOutput, PlannerOutputValidationError, PlannerStateSnapshot,
+    PredictionMissTuning, RelationConfidence, RelationConfidenceTuning, RelationNudge,
+    RelationPull, RelationState, StateUpdateProposal, StructuralMessageSignals,
+    adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
+    apply_relation_nudge_damped, drift_affect_state, drift_affect_state_with, drift_relation_state,
+    evolve_interaction_state, exponential_retention, relation_evidence_nudge, relation_half_lives,
+    structural_message_signals,
+};
 pub use executive::{
     DecisionActionKind, DecisionRecord, DecisionRecordId, DecisionRecordPersistence,
     DecisionRecordRetention, DecisionRecordSnapshot, ExecutiveController,
@@ -238,22 +254,6 @@ pub use open_loop::{
     OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
     OpenLoopTuning, OpenLoopTuningError, OpenLoopValidationError, activate_open_loops,
     world_loop_draft,
-};
-pub use planner::{
-    AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,
-    ConversationTurnDirective, DecisionDisposition, DecisionPlan, InteractionCueValidationError,
-    InteractionCues, InteractionStateEvolution, MAX_PLAN_EXPECTATION_WINDOW_SECS,
-    MAX_PLAN_EXPECTATIONS, MAX_PLAN_GOAL_BYTES, MAX_PLAN_GOAL_CHARS, MAX_PLANNER_GOALS,
-    MAX_PLANNER_INTENTS, MAX_PLANNER_MEMORIES, MAX_PLANNER_OPEN_LOOPS, MAX_PLANNER_STATE_UPDATES,
-    MAX_PLANNER_TOPIC_BYTES, MAX_PLANNER_TOPIC_CHARS, MIN_PLAN_EXPECTATION_WINDOW_SECS,
-    MINIMUM_DRIFT, PersonStateRead, PlanExpectation, PlanGoal, Planner, PlannerError, PlannerInput,
-    PlannerInputValidationError, PlannerOutput, PlannerOutputValidationError, PlannerStateSnapshot,
-    PredictionMissTuning, RelationConfidence, RelationConfidenceTuning, RelationNudge,
-    RelationPull, RelationState, StateUpdateProposal, StructuralMessageSignals,
-    adjust_relation_tension, apply_interaction_cues, apply_relation_nudge,
-    apply_relation_nudge_damped, drift_affect_state, drift_affect_state_with, drift_relation_state,
-    evolve_interaction_state, exponential_retention, relation_evidence_nudge, relation_half_lives,
-    structural_message_signals,
 };
 pub use ports::{
     AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,

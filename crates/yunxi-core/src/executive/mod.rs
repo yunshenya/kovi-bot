@@ -75,6 +75,7 @@ mod decision_record;
 mod expectation;
 mod outgoing;
 mod persistence;
+pub mod plan;
 mod policy;
 mod snapshot;
 
