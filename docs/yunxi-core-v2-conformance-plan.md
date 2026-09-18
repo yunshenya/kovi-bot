@@ -268,9 +268,18 @@ yunxi-core（认知核心）
   已 `cargo fmt --all` 修正并复验（fmt / clippy / 全套测试逐条重跑）。
 - 验收：全套 CI 通过；workspace **1957 passed · 0 failed · 86 ignored**。
 
-### P4 —— arbiter 并进 executive（C4）
-- arbiter.rs 3289 行搬进 `executive/`（`executive::arbiter`）；act 层只剩 action / delivery / channel。
-- **验收**：授权 / 限频 / 冷却 / 派发的既有用例全绿；宿主侧无引用（`ArbiterDecision` 0 处）但要跑一次宿主全量测试确认。
+### P4 —— arbiter 并进 executive（C4）✅ 已落地（commit `bed1e10`）
+- **纯 rename**：`git mv arbiter.rs executive/arbiter.rs`（diff 0 行内容变更），新 `arbiter.rs`
+  只剩 12 行转口。文件里唯一的 `super::` 在它自己的 `mod tests` 里，搬后仍指向本模块。
+- **act 层现在只剩 action / delivery / channel**："动作是什么、落到哪、宿主那道缝"；
+  "许不许执行"归执行层。仓内 29 处 `crate::arbiter::` 旧路径引用零改动
+  （driver 15 / runtime 9 / working_memory 2 等）。
+- **执行层内顺序落定**：`plan（怎么想）→ decision（说不说）→ arbiter（能不能执行）`，
+  三者在代码里是三个平级文件；`mod.rs` 保留控制器作为这一层的门面。
+- **层内子模块化（挂在 P4 的这一项）——现状即达标**：执行层 **9750 行**分布在 10 个文件里
+  （mod 1351 / plan 3342 / arbiter 3289 / decision 566 / 政策·档案·快照·持久化·预期·出站），
+  没有任何单文件膨胀；mod.rs 的门面角色是有意的，不再拆。
+- 验收：全套 CI 通过；workspace **1957 passed · 0 failed · 86 ignored**。
 
 ### P5 —— 记忆系统与动机目标（B + C5）
 - encoding / decay 提成模块；promotion 搬进 memory；consolidation 搬进 memory 并处理 memory → mind 的 5 条写回（用端口/事件，避免硬反向依赖）；
@@ -347,3 +356,4 @@ yunxi-core（认知核心）
 | P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
 | P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
 | P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
+| P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
