@@ -6817,13 +6817,10 @@ mod tests {
     /// - 计划里那个 `goal` **确实**进了这一趟任务的记忆（探针在后续轮次里看得到它）；
     /// - 但 durable 目标账本**一次写入都没有**（`created_owners` 为空）。
     ///
-    /// 通道是存在的（`StateUpdateProposal::StartGoal`），而**生产侧没有生产者**：
-    /// Core 与两台宿主都不构造它，`goal → open_loop` 因此在生产里不可达——这是
-    /// 尚未启用的扩展点，不是断掉的接线。一旦将来有人在 planner 那条路上接上它，
-    /// 这一条就会红（那正是它该红的时候：口径变了）。
-    ///
-    /// 通道本身通不通由下面那条 `a_plan_that_starts_a_goal_*` 负责证明——两条合起来
-    /// 才是完整的判据："没有生产者时不会被误建" + "有计划带着它时真的落库"。
+    /// 这条测试钉住的是另一条边界：普通回合即使有任务级目的，也不会隐式创建
+    /// durable Goal；只有 planner 明确发出 `goal.start`，才会进入下面的状态写入通道。
+    /// 目标生产入口现在由 QQ 宿主的 native planner 提供，CLI `/todo` 仍然只创建
+    /// `CreateOpenLoop`。两条测试合起来覆盖"普通回合不误建"与"显式目标真的落库"。
     #[tokio::test]
     async fn an_ordinary_turn_never_creates_a_durable_goal() {
         let conversation_id = ConversationId::new();
@@ -6913,13 +6910,9 @@ mod tests {
 
     /// **目标那条通道是通的：凡是有计划带着 `StartGoal`，两张账本都会写。**
     ///
-    /// 与上面那条配对。`StateUpdateProposal::{StartGoal, CancelGoal}` 在 Core 与
-    /// 宿主里**都没有生产者**（CLI 宿主的 `/todo` 只造 `CreateOpenLoop`），
-    /// `goal → open_loop` 那条动机链因此在生产里不可达——这是**尚未启用的扩展点**，
-    /// 不是断掉的接线。上面那条钉住"没有生产者时不会被误建"，这一条钉住另一面：
-    /// 一旦计划里真的带着它，它会一路走到 `GoalStore` 与 `OpenLoopStore`，
-    /// 并且派生出那条 `goal:<id>` 去重键的跟踪交代。缺了这一面，"将来接上生产者"
-    /// 就只是句空话——没有任何东西证明接上之后会真的生效。
+    /// 与上面那条配对。QQ 宿主的 native planner 现在可以生产 `StartGoal`；这一条
+    /// 钉住它会一路走到 `GoalStore` 与 `OpenLoopStore`，并派生出那条 `goal:<id>`
+    /// 去重键的跟踪交代。缺了这一面，planner 的工具调用就只是表面接线。
     ///
     /// 归属取**这一轮自己的作用域**（会话）：`StateWriteScope` 只放行落在本轮作用域上
     /// 的提案。将来接生产者时这条约束同样适用，不是测试的将就。

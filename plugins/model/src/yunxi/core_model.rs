@@ -11613,6 +11613,19 @@ mod tests {
             "长期要求这一轮必须拿到工具协议，否则 memory_remember 根本不在清单里"
         );
 
+        let durable_goal = message_turn("请建立一个目标：月底前把论文写完");
+        let goal_tool_intent = likely_requires_controlled_tool(&durable_goal, true);
+        assert!(
+            goal_tool_intent,
+            "durable goal request must enter the controlled tool turn"
+        );
+        assert!(tool_protocol_authorized_for_turn(
+            true,
+            durable_goal.supports(ActionCapability::Act),
+            goal_tool_intent,
+            false,
+        ));
+
         // 反面：陈述句不该把这一轮推进工具轮（那是一次白花的强模型调用）。
         let plain = message_turn("我叫小明");
         assert!(!likely_requires_controlled_tool(&plain, true));
@@ -11640,6 +11653,28 @@ mod tests {
             "`tool_intent` 不再由正文判据决定了：长期要求（\"以后叫我 X\"）会重新进不了工具轮，\
              于是又写不下来（台账 §25）"
         );
+    }
+
+    /// Durable goal 不是只定义了 parser 和 schema：planner 必须把它带进受控工具轮，
+    /// 再把 planner-only 调用落到同一份 DecisionPlan 的 state_updates。
+    #[test]
+    fn durable_goal_tools_are_offered_and_wired_into_state_updates() {
+        let source = include_str!("core_model.rs");
+        let production = &source[..source
+            .find("\nmod tests {")
+            .expect("core_model.rs 应当有测试模块")];
+        for needle in [
+            "specs.push(goal_start_tool_spec());",
+            "specs.push(goal_cancel_tool_spec());",
+            "let goal_state_updates = take_goal_state_updates(input, &native_tool_calls);",
+            "tool_plan.state_updates.extend(goal_state_updates);",
+            "plan.state_updates.extend(goal_state_updates);",
+        ] {
+            assert!(
+                production.contains(needle),
+                "durable goal 的生产接线缺少：{needle}"
+            );
+        }
     }
 
     /// 声明函数只声明，不做事：它的 schema 里没有动作字段，名字也不在注册表里。

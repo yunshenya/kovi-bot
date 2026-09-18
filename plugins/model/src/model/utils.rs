@@ -1109,6 +1109,73 @@ fn requests_a_standing_requirement(text: &str) -> bool {
         && BEHAVIOUR_VERBS.iter().any(|verb| text.contains(verb))
 }
 
+/// 这句话是不是在明确建立、跟踪或取消一条 durable goal。
+///
+/// `goal.start` / `goal.cancel` 是 planner-only 的状态写入口，不应该因为正文里
+/// 偶然出现“目标”二字就把整套工具清单打开。这里认的是动作短语，并把讨论、否定和
+/// “我的目标是……”这类陈述留在普通对话路径。
+fn requests_a_durable_goal(text: &str) -> bool {
+    if (text.contains("怎么") || text.contains("如何")) && text.contains("目标") {
+        return false;
+    }
+
+    const NEGATED_GOAL_ACTIONS: &[&str] = &[
+        "不要建立目标",
+        "不要创建目标",
+        "不要新建目标",
+        "别建立目标",
+        "别创建目标",
+        "不要跟踪目标",
+        "别跟踪目标",
+        "不要跟进目标",
+        "别跟进目标",
+        "不要取消目标",
+        "别取消目标",
+    ];
+    if NEGATED_GOAL_ACTIONS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return false;
+    }
+
+    const START_ACTIONS: &[&str] = &[
+        "建立目标",
+        "建立一个目标",
+        "创建目标",
+        "创建一个目标",
+        "新建目标",
+        "新建一个目标",
+        "设一个目标",
+        "设个目标",
+        "定一个目标",
+        "定个目标",
+        "设为目标",
+        "定为目标",
+        "开始跟踪",
+        "开始跟进",
+        "持续跟踪",
+        "持续跟进",
+        "长期跟踪",
+        "长期跟进",
+        "持续推进",
+    ];
+    const CANCEL_ACTIONS: &[&str] = &[
+        "取消目标",
+        "终止目标",
+        "结束目标",
+        "停止跟踪",
+        "停止跟进",
+        "不再跟踪",
+        "不再跟进",
+        "放弃这个目标",
+        "取消这个目标",
+    ];
+
+    CANCEL_ACTIONS.iter().any(|marker| text.contains(marker))
+        || START_ACTIONS.iter().any(|marker| text.contains(marker))
+}
+
 fn requests_call_to_speaker(text: &str) -> bool {
     // 只收"打给正在跟你说话的人"的说法。"打过来"之类没收：它太容易出现在
     // "他打过来我就接"这种无关句子里。
@@ -1254,6 +1321,9 @@ pub(crate) fn likely_requires_tool_protocol(content: &str) -> bool {
     // 会把这轮从 Intrinsic 路径推回 Strong（`intrinsic_turn_is_eligible` 因它而不合格），
     // 误报的代价是"多花一次强模型调用"，所以"我叫小明"这种陈述句必须留在外面。
     if requests_a_standing_requirement(&text) {
+        return true;
+    }
+    if requests_a_durable_goal(&text) {
         return true;
     }
 
@@ -5149,6 +5219,37 @@ mod tests {
             assert!(
                 !likely_requires_tool_protocol(prose),
                 "陈述、闲聊或一次性请求不该进工具轮：{prose}"
+            );
+        }
+    }
+
+    /// Durable goal 的生产入口也必须能打开 native planner 工具，但普通目标陈述、
+    /// 讨论和否定句不能因此触发一次 Strong 工具回合。
+    #[test]
+    fn durable_goal_actions_reach_the_tool_turn() {
+        for request in [
+            "帮我建立一个目标：月底前把论文写完",
+            "请开始跟踪把发布做完这件事",
+            "持续跟进这个项目，完成后告诉我",
+            "取消目标 2e2f7e8c-7f3c-4d5c-9b1f-2b5b5e7b2c10",
+            "停止跟踪这个目标",
+            "把这件事定为目标",
+        ] {
+            assert!(
+                likely_requires_tool_protocol(request),
+                "durable goal action must reach the tool turn: {request}"
+            );
+        }
+        for prose in [
+            "我的目标是月底前毕业",
+            "目标是什么意思",
+            "怎么创建目标？",
+            "不要建立目标",
+            "我们讨论一下长期目标",
+        ] {
+            assert!(
+                !likely_requires_tool_protocol(prose),
+                "goal prose or discussion must stay on the plain route: {prose}"
             );
         }
     }
