@@ -59,6 +59,14 @@ pub enum ExecutiveReasonTag {
     ReplyNotAllowed,
     /// Core 判过：这一轮没有可投递的落点。
     NoDeliverableTarget,
+    /// Core 判过：她今天剩下的社交电量不够开这个口（"机器忙"是另一条：
+    /// [`Self::ExpressionSystemBusy`]）。
+    ExpressionLowSocialEnergy,
+    /// Core 判过：有人可找，但这个人名下没有任何一条有据可依的理由。
+    ///
+    /// 与 [`Self::NoExpressionImpulse`] 分开是有意的：它答的不是"她有多想说"，
+    /// 而是"这次开口根本没有理由"——调参时要动的东西完全不同。
+    NoGroundedReason,
     /// Core 判过：她想说，但时机不对，已经落成一件未结之事。
     ExpressionDeferred,
     /// Core 判过：她主动想开口，但这一轮的社交风险压过了理由。

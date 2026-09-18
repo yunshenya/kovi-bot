@@ -554,6 +554,13 @@ impl IngressCommandError {
         }
     }
 
+    /// 这次派发是不是"跨过了边界却说不清"（取消 / 应答丢失）。
+    ///
+    /// **生产读者随主动接触并入回合消失了**：那条路以前拿它决定"这一轮要不要吃掉
+    /// 冷却"（`DeliveryIndeterminate`），现在同一件事由 Core 的动作结果表达
+    /// （`InitiativeTurnOutcome::confirms_delivery`）。留着它是因为它钉住的是**传输层
+    /// 的契约**——不确定的派发不许按"没发生"处理——而桥的取消测试正是靠它断言的。
+    #[cfg(test)]
     pub(crate) const fn is_indeterminate(&self) -> bool {
         self.indeterminate
     }
@@ -1293,21 +1300,6 @@ impl CoreBridge {
         self.runtime.submit(event).await
     }
 
-    /// **请 Core 判定"现在要不要主动找这个人说话"。**
-    ///
-    /// 判定在 Core 那条循环里发生：表达系统、校准读数、预期压力、未结之事、
-    /// 目标、关系、念头都是它手里的真实状态。宿主只把候选端过去——那是它才有的
-    /// 事实（谁最近有动静、关系等级、记忆锚点）。
-    ///
-    /// 通道关闭或应答丢失时返回 `None`：调用方按"这次不开口"处理。主动开口本来
-    /// 就是可以被放弃的一轮，不该因为它把主循环带崩。
-    pub(crate) async fn decide_initiative(
-        &self,
-        request: yunxi_core::InitiativeRequest,
-    ) -> Option<Result<yunxi_core::ProactiveDecision, yunxi_core::ProactiveValidationError>> {
-        self.runtime.decide_initiative(request).await
-    }
-
     /// Submit one autonomous conversation turn. The caller has already
     /// claimed the conversation in the host-side autonomous registry; Core
     /// still applies its normal event queue, attention, planner, arbiter, and
@@ -1323,20 +1315,62 @@ impl CoreBridge {
         person_id: Option<PersonId>,
         claim_token: u64,
         readings: super::autonomous::AutonomousTickReadings,
-    ) -> Result<Admission, yunxi_core::SubmitError> {
+    ) -> Result<(yunxi_core::EventId, Admission), yunxi_core::SubmitError> {
+        let event = WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(super::autonomous::tick_event_payload(
+                conversation_kind,
+                person_id,
+                claim_token,
+                readings,
+            )),
+        );
+        let event_id = event.id();
         self.runtime
-            .submit(WorldEvent::new(
-                Utc::now(),
-                EventScope::Conversation { conversation_id },
-                EventPriority::Low,
-                WorldEventKind::AutonomousConversationTick(super::autonomous::tick_event_payload(
-                    conversation_kind,
-                    person_id,
-                    claim_token,
-                    readings,
-                )),
-            ))
+            .submit(event)
             .await
+            .map(|admission| (event_id, admission))
+    }
+
+    /// **提交一次私聊主动接触**：落点是**一个人**，不是一段会话。
+    ///
+    /// 与自主续聊那条共用一个事件种类（两者都是"宿主给她的一个开口机会，没有新入站
+    /// 消息"），差别在作用域与有没有会话租约：
+    ///
+    /// - **作用域是人**：主动接触是"她去找某个人"，投递由宿主解析成那个人的私聊
+    ///   会话；Executive 的冷却与配额也因此记在**这个人名下**（与并进回合之前一致）。
+    /// - **没有 claim token**：租约是自主续聊的会话生命周期，主动接触不占它——
+    ///   它不进那条链，也不需要被更新的入站消息作废。
+    ///
+    /// 返回事件 id：宿主拿它在回合结束时结算自己那本账（见
+    /// `proactive_chat::settle_reach_out_turn`）。
+    pub(crate) async fn submit_private_reach_out_tick(
+        &self,
+        person_id: PersonId,
+        readings: super::autonomous::AutonomousTickReadings,
+    ) -> Result<(yunxi_core::EventId, Admission), yunxi_core::SubmitError> {
+        let event = WorldEvent::new(
+            Utc::now(),
+            EventScope::Person { person_id },
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(
+                yunxi_core::AutonomousConversationTickEvent {
+                    conversation_kind: Some(ConversationKind::Direct),
+                    person_id: Some(person_id),
+                    claim_token: None,
+                    context: readings.context,
+                    candidate: readings.candidate,
+                    tuning: readings.tuning,
+                },
+            ),
+        );
+        let event_id = event.id();
+        self.runtime
+            .submit(event)
+            .await
+            .map(|admission| (event_id, admission))
     }
 
     pub(crate) async fn project_destination(
@@ -3648,6 +3682,11 @@ impl CognitiveTurnObserver for KoviCoreObserver<'_> {
 impl KoviCoreObserver<'_> {
     /// Applies Core's verdict to the host's delivery, memory, and lease state.
     async fn on_turn_inner(&mut self, event: &WorldEvent, report: &TurnReport) {
+        // **主动接触的结算。** Core 把"这一轮真的投出去了一条对人说的主动接触吗"
+        // 交回来（`report.initiative`），宿主据此回填自己那本账（冷却、配额）与那条
+        // `proactive` 记忆——投递由 Core 做，而账本归宿主。没有登记的那一轮
+        // （自主续聊、别人的回合）在这里是空操作。
+        crate::proactive_chat::settle_reach_out_turn(event.id(), report.initiative.as_ref()).await;
         match &report.outcome {
             yunxi_core::TurnOutcome::Planned { plan, actions } => {
                 if let Some(observation) = report.observed.as_ref() {

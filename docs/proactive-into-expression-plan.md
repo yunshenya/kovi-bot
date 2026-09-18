@@ -77,12 +77,49 @@ Core 在回合里根本不知道"这一轮为什么存在"——判定要并进�
 > 候选与读数是在另一条路（`plan_private_reach_out`）里算的。所以 commit 1 之前要先
 > **把候选构造抽成宿主侧一个可复用函数**，让两条路都能拿到它。这是勘察推翻原计划的地方。
 
-### commit 2：回合内用这些读数做判定
+### commit 2：回合内用这些读数做判定 —— 已落地（`draft`，四道闸门都跑过）
 - Core 在 `AutonomousConversationTick` 回合里，用事件上的读数跑 `proactive` 评分，
   结果进**表达判定**（而不是另开一个返回 `ProactiveDecision` 的出口）。
 - 宿主私聊那条改为：不再调 `decide_initiative`，改为**提交带读数的 tick**。
 - **产品行为会变**：`call_motives` 白名单、冷却、配额这些现有口径要重新走一遍，
   确认在新的单一判定点下语义不变。
+
+**动手时定下来的四处（用户拍板的选项题）**：
+
+1. **私聊主动接触那条 tick 的作用域是 `EventScope::Person`**（不是会话）。
+   理由：这样它在 Core 眼里仍然是"主动接触"——`is_turn_output = false`、带动机、
+   Executive 的冷却与配额记在**这个人名下**、投递仍解析到私聊。事件校验因此放开
+   一条：tick 允许"会话"或"主动接触时的那个人"两种作用域。
+2. **用不用电话由宿主在投递层决定**（`delivery::QqActionAdapter`）：Core 决定
+   "说给谁、说什么"，通道归宿主。判据与配置键一字未变（`call_motives` 白名单 +
+   `can_dial`），但从此对 Core 发起的主动接触同样生效。落地方式是**把同一个动作
+   重建成通话媒介**（Core 的 `rings_peer` / `speech_only` 判据因此仍然跑一遍），
+   而不是"照消息的路由拨号"。
+   代价（如实记）：措辞在 Core、通道在宿主，所以**这句话不再按电话开场写**。
+3. **两条 tick 都带读数、都受同一个判定点管**（自主续聊与私聊主动接触）。
+   直接后果：没有有据可依的理由时续聊不再花那一次模型调用。
+4. **群聊那条仍然留在宿主**（`initiate_group_chat`）：它没有"落点是一个人"这个
+   结构，也不参与动机判定。它是"主动开口"里**唯一**还没并进回合的一条，要不要
+   并另说——本轮按方案只动私聊那条。
+
+**口径重新走过的结果**（"语义不变"要一条条对）：
+
+| 口径 | 并进之后 |
+|---|---|
+| 全局冷却 / 当日上限（宿主那本账） | 并进**裁决层**（与 Executive 的裁决同一层），日上限优先于冷却；理由词分别是 `AlreadyExpressed` / `DailyLimitReached` |
+| 目标冷却 / 最近刚聊过 | 宿主在**提交之前**判（它那本账），拦下时照旧记 `proactive_blocked_*` |
+| 好奇子配额 | 宿主在提交前用**纯投影**（`proactive::project_motive`）算动机再判——判据没变、时机没变，只是"动机"由 Core 的投影函数给出 |
+| 主人那条决策间隔 | 不变（提交时写决策键） |
+| 宿主那把显著度尺子（`minimum_salience`） | 随信号进表达判定（`InitiativeSignals::minimum_salience`），**不再由宿主在外面比第二次** |
+| 社会电量硬闸门（< 30） | 搬进 Core 的"判定之前"那一段（`MIN_INITIATIVE_SOCIAL_ENERGY`），理由是新变体 `LowSocialEnergy` |
+| 投递成真才记账 / 落记忆 | 不变：Core 把投递结局回报给宿主（`TurnReport::initiative`），宿主据此回填；**结果不明也算"试过了"**（否则会被立刻重放），但只有送达才落记忆 |
+| 无桥兼容路径（宿主自己发、自己判失败） | 删除：没有桥就没有主动接触（提交不出去），失败由 Core 的动作结果表达 |
+| shadow 世界模型的"发之前模拟一次" | 搬到投递点（`simulate_reach_out_delivery`） |
+| 主人那条"模型生成久到状态翻面，两道门再各判一次" | 不需要了：宿主提交不再花模型调用，Core 手里的裁决读的就是那一刻的账本 |
+
+**仍待 commit 4 收尾**：`decide_initiative` 这条链在宿主侧已经没有调用者，它在
+`scripts/wired-baseline.txt` 里记了一笔（连同 `SpeakAction::from_opportunity`），
+commit 4 删掉整条时把那两行一起撤掉。
 
 ### commit 3：合并两套沉默词汇
 - 把 `ProactiveSilenceReason` 的 9 个变体并进 `ExpressionSilenceReason`。

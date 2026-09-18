@@ -2006,8 +2006,9 @@ impl CognitiveRuntime {
     /// 而不是模型。判出 `Silence` / `Wait` 的那一轮，模型**一次都不会被调用**：
     /// 这既是"LLM 不决定要不要说话"的落点，也是 token 效率的落点。
     ///
-    /// 只有入站消息经过它。工具结果、提醒、心跳、自主续聊不是"表达机会"：
-    /// 它们要不要花一轮，仍然由既有的注意力闸门决定。
+    /// 两条路进这道闸门：入站消息，以及**带了宿主读数的 tick**（自主续聊与主动
+    /// 接触）。其余事件（工具结果、提醒、心跳、没带读数的旧式 tick）不是"表达
+    /// 机会"：它们要不要花一轮，仍然由既有的注意力闸门决定。
     ///
     /// 顺带把这一轮的记忆编码判据一起算出来：两件事读的是同一批状态，
     /// 分两处算只会让它们慢慢漂开。
@@ -2016,11 +2017,16 @@ impl CognitiveRuntime {
         event: &WorldEvent,
         attention: AttentionResult,
         input: &PlannerInput,
-    ) -> Option<ExpressionPass> {
+    ) -> Option<ExpressionGate> {
+        // **一个回合认一次钟**，两条路共用：判定、裁决、决策记录读的必须是同一刻，
+        // 否则"她当时的情绪"与"账本记下的时刻"会差出一次判定的时长。
+        let now = Utc::now();
+        if matches!(event.kind(), WorldEventKind::AutonomousConversationTick(_)) {
+            return self.initiative_expression_gate(event, attention, input, now);
+        }
         if !matches!(event.kind(), WorldEventKind::MessageReceived(_)) {
             return None;
         }
-        let now = Utc::now();
         let scope = crate::executive::ExecutiveScope::for_event(event);
         // **裁决先于判定**：这一轮许不许开口是 Executive 的事（配额 / 冷却 /
         // 负载 / 有没有落点），"她有多想说"才是判定的事。两者都会算，但只有
@@ -2063,16 +2069,150 @@ impl CognitiveRuntime {
             },
             verdict,
         );
+        Some(ExpressionGate::Assessed(self.finish_expression_pass(
+            event, attention, input, assessment, now,
+        )))
+    }
+
+    /// **主动开口那一轮的判定**：用事件上的宿主读数，在回合里判**一次**。
+    ///
+    /// 宿主读数（`context` / `candidate` / `tuning`）全部来自 tick 事件——没有入站
+    /// 消息的回合，这是 Core 唯一能拿到的"为什么这一轮存在"。三条都缺时返回 `None`：
+    /// 那一轮没有可判的依据，表达闸门不参与（旧宿主与群聊续聊正是这样），要不要花
+    /// 一轮仍旧只由注意闸门回答——与读数上事件之前逐位相同。
+    ///
+    /// 判定分两段，边界是"这是不是她有多想说"：
+    ///
+    /// 1. **判定之前**（[`prejudged_initiative_silence`]）：没有落点、没有一条有据可依
+    ///    的理由、电量不够。这三条不产生冲动读数，所以不编一份评估出来。
+    /// 2. **判定**：宿主那三道全局闸门与 Executive 的裁决并成同一个 `verdict`，
+    ///    再跑同一套表达判定。宿主那把显著度尺子随信号进判定
+    ///    （[`crate::InitiativeSignals::minimum_salience`]），不再由宿主在外面比第二次。
+    fn initiative_expression_gate(
+        &self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        input: &PlannerInput,
+        now: DateTime<Utc>,
+    ) -> Option<ExpressionGate> {
+        let WorldEventKind::AutonomousConversationTick(tick) = event.kind() else {
+            return None;
+        };
+        let (Some(context), Some(candidate), Some(tuning)) =
+            (tick.context, tick.candidate, tick.tuning)
+        else {
+            return None;
+        };
+        // 落点：会话里的续聊落在会话上，主动找某个人落在人上。它同时是发言单上的
+        // 目标与"这一轮说给谁听"。
+        let target = match event.scope() {
+            EventScope::Conversation { conversation_id } => {
+                crate::SpeakTarget::Conversation(conversation_id)
+            }
+            EventScope::Person { person_id } => crate::SpeakTarget::Person(person_id),
+            EventScope::Goal { .. } | EventScope::Global => return None,
+        };
+        if let Some(reason) = prejudged_initiative_silence(context, candidate) {
+            return Some(ExpressionGate::Prejudged {
+                reason,
+                judged_at: now,
+            });
+        }
+        // 判据表不合法只可能来自编程错误：它进门时已经在事件校验里过了一遍
+        // （`AutonomousConversationTickEvent::validate`）。真出现时按"没有理由"处理
+        // ——主动开口可以被放弃，不该因为它把回合带崩；留痕在决策账本的理由里。
+        let signals = crate::proactive::project_initiative(
+            candidate,
+            tuning,
+            target,
+            context.minimum_salience(),
+        )
+        .unwrap_or_default();
+        let Some(signals) = signals else {
+            return Some(ExpressionGate::Prejudged {
+                reason: crate::ExpressionSilenceReason::NoGroundedSignal,
+                judged_at: now,
+            });
+        };
+        // **作用域取那个人**：主动开口总是冲着某个具体的人去的，宿主那本按人的冷却
+        // 账、投递之后按人记的那本账都在这个作用域上（与并进回合之前的判定一致）。
+        // 会话作用域的续聊也按人判——候选带的正是那个人的读数。
+        let scope = crate::executive::ExecutiveScope::Person {
+            person_id: candidate.person_id(),
+        };
+        let verdict = self.executive.evaluate_expression(
+            &scope,
+            &crate::ExpressionRequest {
+                addressed: false,
+                urgency: 0.0,
+                deliverable: candidate.delivery_available(),
+                system_load: Some(context.system_load()),
+            },
+            now,
+        );
+        // 宿主那本全局账与 Executive 的裁决**同一层**：两者都是"此刻许不许"，
+        // 不是"她有多想说"。日上限优先于冷却（与并进回合之前那两道的顺序一致）。
+        let verdict = if context.global_daily_limit_reached() {
+            crate::ExpressionVerdict::Veto(crate::ExpressionVetoReason::DailyLimitReached)
+        } else if context.global_cooldown_active() {
+            crate::ExpressionVerdict::Veto(crate::ExpressionVetoReason::CooldownActive)
+        } else {
+            verdict
+        };
+        let assessment = self.expression.assess(
+            &ExpressionInput {
+                source: crate::ExpressionSource::Initiative(&signals),
+                affect: input.affect,
+                personality: input
+                    .mind
+                    .self_model()
+                    .map(crate::PersonalityFactors::from_snapshot),
+                self_assurance: self.calibration.self_assessment(now),
+                relation: input.relation,
+                activations: &input.activated_open_loops,
+                goals: &input.goals,
+                pending_expectations: self.executive.pending_expectation_count_for(&scope),
+                pending_expectation_ids: &self
+                    .executive
+                    .pending_expectation_ids_for(&scope, MAX_PENDING_EXPECTATION_IDS),
+                // 主动开口这条路上"当前会话"只在续聊时有：会话作用域的 tick 带着它，
+                // 于是"她刚在这个会话里说过话"的重复压力照旧参与；主动找某个人时
+                // 没有会话（落点是人），与判定并进回合之前一致。
+                conversation: input.state.conversation.as_ref(),
+                prediction_pressure: self.predictions.pressure_for(&scope, now),
+                thought_pressure: crate::expression_pressure_of(
+                    &input.thoughts,
+                    now,
+                    self.thought_tuning,
+                ),
+                now,
+            },
+            verdict,
+        );
+        Some(ExpressionGate::Assessed(self.finish_expression_pass(
+            event, attention, input, assessment, now,
+        )))
+    }
+
+    /// 判定之后那两件事：这一轮的记忆编码，以及"模型会看到的"那一份。
+    fn finish_expression_pass(
+        &self,
+        event: &WorldEvent,
+        attention: AttentionResult,
+        input: &PlannerInput,
+        assessment: ExpressionAssessment,
+        now: DateTime<Utc>,
+    ) -> ExpressionPass {
         let evidence = self.encoding_evidence(event, attention, input, &assessment, now);
         let encoding = crate::EncodingStrength::compute(
             evidence,
             self.expression.parameters().memory_encoding,
         );
-        Some(ExpressionPass {
+        ExpressionPass {
             assessment,
             encoding,
             encoding_evidence: evidence,
-        })
+        }
     }
 
     /// Core 对这一轮经历的编码判定：**这件事值不值得变成长期记忆。**
@@ -2408,6 +2548,25 @@ impl CognitiveRuntime {
             crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
         record.reason_tags = vec![crate::ExecutiveReasonTag::ExpressionProtected];
         record.confidence = pass.assessment.impulse().strength();
+        let _ = self
+            .executive
+            .record_decision_for_scope(crate::executive::ExecutiveScope::for_event(event), record);
+    }
+
+    /// 把**判定之前**的拦下记进决策账本。
+    ///
+    /// 与 [`Self::record_expression_decision`] 同一本账、同一套理由词，差的是没有
+    /// 冲动读数可记（这一轮根本没跑到那一步），所以置信度留 0——"没有依据"比编一个
+    /// 数字诚实。
+    fn record_prejudged_silence(
+        &self,
+        event: &WorldEvent,
+        reason: ExpressionSilenceReason,
+        judged_at: DateTime<Utc>,
+    ) {
+        let mut record =
+            crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, judged_at);
+        record.reason_tags = vec![reason_tag_of(reason)];
         let _ = self
             .executive
             .record_decision_for_scope(crate::executive::ExecutiveScope::for_event(event), record);
@@ -3335,15 +3494,19 @@ impl CognitiveRuntime {
         self.flush_prediction_affect().await;
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
-        let pass = self.appraise_expression(&planner_event, observation.attention, &input);
-        if let Some(pass) = pass.as_ref()
+        let gate = self.appraise_expression(&planner_event, observation.attention, &input);
+        if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
+            self.record_prejudged_silence(&planner_event, *reason, *judged_at);
+            return Ok(observed_without_planning(observation));
+        }
+        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref()
             && !self
                 .expression_lets_the_model_through(&planner_event, observation.attention, pass)
                 .await
         {
             return Ok(observed_without_planning(observation));
         }
-        if let Some(pass) = pass.as_ref() {
+        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
             input = input
                 .with_encoding(pass.encoding)
                 .with_expression(pass.assessment.brief().clone());
@@ -3485,15 +3648,19 @@ impl CognitiveRuntime {
         self.flush_prediction_affect().await;
         let mut input = self.planner_input_with_context(planner_event.clone()).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
-        let pass = self.appraise_expression(&planner_event, observation.attention, &input);
-        if let Some(pass) = pass.as_ref()
+        let gate = self.appraise_expression(&planner_event, observation.attention, &input);
+        if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
+            self.record_prejudged_silence(&planner_event, *reason, *judged_at);
+            return Ok(observed_without_planning(observation));
+        }
+        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref()
             && !self
                 .expression_lets_the_model_through(&planner_event, observation.attention, pass)
                 .await
         {
             return Ok(observed_without_planning(observation));
         }
-        if let Some(pass) = pass.as_ref() {
+        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
             input = input
                 .with_encoding(pass.encoding)
                 .with_expression(pass.assessment.brief().clone());
@@ -4734,22 +4901,83 @@ struct ExpressionPass {
     encoding_evidence: crate::EncodingEvidence,
 }
 
+/// 一次表达闸门的入口结论。
+// 判定那一支比"判据表怎么填"这一支大得多（评估里带着冲动、决定与发言单）；
+// 它每轮只走一次、不驻留，为它加一层间接（`Box`）换来的只是每次都要解引用。
+#[allow(clippy::large_enum_variant)]
+enum ExpressionGate {
+    /// 判定跑完了：`ExpressionSystem::assess` 给出的决定说了算。
+    Assessed(ExpressionPass),
+    /// **判定之前就被拦下**：这一轮结构上就没有得说——没有可投递的落点、这个人
+    /// 名下没有任何一条有据可依的理由、或者她今天已经没有社交电量。
+    ///
+    /// 这三条都没有冲动读数，所以**不编一份评估出来**：编出来的数字（冲动多少、
+    /// 社交风险多少）只会是假的，而决策账本与运维面读的正是那些数字。
+    Prejudged {
+        reason: ExpressionSilenceReason,
+        /// 判定发生的那一刻（决策记录要它；与评估那条路读的是同一个钟）。
+        judged_at: DateTime<Utc>,
+    },
+}
+
+/// 主动开口那一轮里，"判定之前"就要成立的三件事。
+///
+/// 它们不是"她有多想说"，而是"这一轮有没有得说"：
+///
+/// - **没有落点**（宿主说这个人此刻不可达）：结构上就送不出去；
+/// - **没有理由**（五条动机一条都不成立，见 `proactive::project_motive`）：
+///   光"好奇"不算理由，得有记忆或近期事件做锚点；
+/// - **没有电量**（宿主那本按人设记的社会电量低于它自己那道硬闸门）。
+///
+/// 顺序与并进回合之前那三道一致，理由是诊断面读到的应当是**最先**挡住它的那一条。
+fn prejudged_initiative_silence(
+    context: crate::proactive::ProactiveContext,
+    candidate: crate::proactive::ProactiveCandidate,
+) -> Option<ExpressionSilenceReason> {
+    if !candidate.delivery_available() {
+        return Some(ExpressionSilenceReason::NoDeliverableTarget);
+    }
+    if context.social_energy() < MIN_INITIATIVE_SOCIAL_ENERGY {
+        return Some(ExpressionSilenceReason::LowSocialEnergy);
+    }
+    None
+}
+
+/// 宿主那道"今天还有没有力气主动开口"的下限（`ProactiveContext::social_energy`，
+/// 由人设的能量与社会自信折出来）。
+///
+/// **它原本写在宿主里**（`decide_with_state` 的第一段闸门），并进回合之后搬到这里：
+/// 判定点只能有一个，硬闸门跟着它一起走，否则"她今天不该开口"会在两个地方各判一次。
+const MIN_INITIATIVE_SOCIAL_ENERGY: u8 = 30;
+
 /// 一次判定落进决策账本时用的理由标签。
 fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::ExecutiveReasonTag> {
     use crate::ExecutiveReasonTag as Tag;
     match decision {
         ExpressionDecision::Speak => Vec::new(),
         ExpressionDecision::Wait(_) => vec![Tag::ExpressionDeferred],
-        ExpressionDecision::Silence(silence) => vec![match silence.reason() {
-            ExpressionSilenceReason::NoImpulse => Tag::NoExpressionImpulse,
-            ExpressionSilenceReason::Suppressed => Tag::ExpressionSuppressed,
-            ExpressionSilenceReason::AlreadyExpressed => Tag::ExpressionCooldown,
-            ExpressionSilenceReason::NotForHer => Tag::NotAddressedToHer,
-            ExpressionSilenceReason::ReplyNotAllowed => Tag::ReplyNotAllowed,
-            ExpressionSilenceReason::NoDeliverableTarget => Tag::NoDeliverableTarget,
-            ExpressionSilenceReason::DailyLimitReached => Tag::ExpressionDailyLimitReached,
-            ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
-        }],
+        ExpressionDecision::Silence(silence) => vec![reason_tag_of(silence.reason())],
+    }
+}
+
+/// 沉默理由落进决策账本时用的标签。
+///
+/// 抽出来是因为它现在有两个生产者：判定给出的沉默，以及**判定之前**的拦下
+/// （[`ExpressionGate::Prejudged`]）——两条路必须落同一个词，否则"她为什么没开口"
+/// 会因为走的哪条路而有两种拼写。
+fn reason_tag_of(reason: ExpressionSilenceReason) -> crate::ExecutiveReasonTag {
+    use crate::ExecutiveReasonTag as Tag;
+    match reason {
+        ExpressionSilenceReason::NoImpulse => Tag::NoExpressionImpulse,
+        ExpressionSilenceReason::Suppressed => Tag::ExpressionSuppressed,
+        ExpressionSilenceReason::AlreadyExpressed => Tag::ExpressionCooldown,
+        ExpressionSilenceReason::NotForHer => Tag::NotAddressedToHer,
+        ExpressionSilenceReason::ReplyNotAllowed => Tag::ReplyNotAllowed,
+        ExpressionSilenceReason::NoDeliverableTarget => Tag::NoDeliverableTarget,
+        ExpressionSilenceReason::DailyLimitReached => Tag::ExpressionDailyLimitReached,
+        ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
+        ExpressionSilenceReason::LowSocialEnergy => Tag::ExpressionLowSocialEnergy,
+        ExpressionSilenceReason::NoGroundedSignal => Tag::NoGroundedReason,
     }
 }
 
@@ -14663,6 +14891,247 @@ mod tests {
             with_state > without,
             "同一件未结之事该抬高主动开口的冲动：{without} -> {with_state}"
         );
+    }
+
+    /// 一条带宿主读数的 tick。
+    ///
+    /// `claim_token` 留空是刻意的：主动接触那条路没有宿主侧的会话租约
+    /// （租约只属于自主续聊），而事件校验允许旧式/无租约的 tick。
+    fn initiative_tick(
+        scope: EventScope,
+        person_id: PersonId,
+        context: crate::proactive::ProactiveContext,
+        candidate: crate::proactive::ProactiveCandidate,
+    ) -> WorldEvent {
+        WorldEvent::new(
+            Utc::now(),
+            scope,
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(crate::AutonomousConversationTickEvent {
+                conversation_kind: Some(ConversationKind::Direct),
+                person_id: Some(person_id),
+                claim_token: None,
+                context: Some(context),
+                candidate: Some(candidate),
+                tuning: Some(crate::ProactiveTuning::default()),
+            }),
+        )
+    }
+
+    /// **判定在回合里做一次，而且只在有读数时做。**
+    ///
+    /// 这条钉三件事，都是"读数上事件"之后的第一次接线：
+    ///
+    /// 1. 有读数、但**这个人名下没有任何一条有据可依的理由** ⇒ 一次模型调用都不花。
+    ///    在此之前，这类 tick 一律会把模型叫起来问"要不要续一句"。
+    /// 2. 有读数、理由成立 ⇒ 模型看得到这一轮的表达发言单（动机在里面），
+    ///    也就是说"为什么找这个人"随事件进了规划，而不是宿主在提示词外面拼的。
+    /// 3. **没带读数的 tick（旧宿主 / 群聊续聊）保持原样**：只由注意闸门决定，
+    ///    模型照旧被叫起来——读数上事件之前的行为一位不差。
+    #[tokio::test]
+    async fn initiative_ticks_are_judged_in_the_turn_and_only_when_readings_travel() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let scope = EventScope::Conversation { conversation_id };
+        let gate_open =
+            || crate::proactive::ProactiveContext::new(100, 0, 0).expect("valid context");
+        // 一个什么信号都没有的人：五条动机一条都不成立（好奇不算理由，得有锚点）。
+        let ungrounded = || {
+            crate::proactive::ProactiveCandidate::new(person_id, 0, 0, 0, 0, 0)
+                .expect("valid candidate")
+        };
+        // 到点且没做完的跟进：最硬的那条理由。
+        let grounded = || {
+            crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 80, 40, 26)
+                .expect("valid candidate")
+                .with_prospective_signal(Some(
+                    crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true)
+                        .expect("valid signal"),
+                ))
+        };
+
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+        let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+
+        // 1. 没有理由：判在回合里，模型一次都不叫。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                initiative_tick(scope, person_id, gate_open(), ungrounded()),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("a silent tick is still a valid turn");
+        assert!(
+            silent_plan(&outcome),
+            "没有有据可依的理由时她不该开口：{outcome:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "判定就该拦住这次模型调用");
+
+        // 2. 理由成立：这一轮到模型，而且带着"为什么找这个人"的发言单。
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                initiative_tick(scope, person_id, gate_open(), grounded()),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("a grounded tick must plan");
+        assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "有理由就该真的想一想");
+        let brief = seen
+            .lock()
+            .expect("planner input recorder lock")
+            .last()
+            .and_then(|input| input.expression.clone())
+            .expect("这一轮该带着表达发言单进规划");
+        assert_eq!(
+            brief.motive(),
+            crate::ExpressionMotive::FollowUp,
+            "到点的跟进就该是跟进那条理由"
+        );
+        assert_eq!(
+            brief.target(),
+            crate::SpeakTarget::Conversation(conversation_id),
+            "会话里的续聊落在会话上"
+        );
+
+        // 3. 有理由、但**社会电量低于宿主那道硬闸门**：同样一次模型调用都不花。
+        //    这道闸门以前写在宿主的判定函数里（`decide_with_state` 的第一段），
+        //    并进回合之后它必须仍然拦得住——否则"她今天没力气开口"会变成一句空话。
+        let calls_before_low_energy = calls.load(Ordering::SeqCst);
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                initiative_tick(
+                    scope,
+                    person_id,
+                    crate::proactive::ProactiveContext::new(10, 0, 0).expect("valid context"),
+                    grounded(),
+                ),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("a drained tick is still a valid turn");
+        assert!(silent_plan(&outcome), "电量不够时她不该开口：{outcome:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before_low_energy,
+            "电量不够这一轮不该花模型调用"
+        );
+
+        // 4. 没带读数：与读数上事件之前一样，只受注意闸门管。
+        let legacy = WorldEvent::new(
+            Utc::now(),
+            scope,
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(crate::AutonomousConversationTickEvent {
+                conversation_kind: Some(ConversationKind::Direct),
+                person_id: Some(person_id),
+                claim_token: None,
+                ..Default::default()
+            }),
+        );
+        let before = calls.load(Ordering::SeqCst);
+        runtime
+            .process_event_with_planner_and_actions(legacy, &arbiter, &FakeActionPort)
+            .await
+            .expect("legacy ticks still plan");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before + 1,
+            "没带读数的 tick 保持原样：注意闸门说了算"
+        );
+    }
+
+    /// **宿主那把尺子仍在判定里，而且只比一次。**
+    ///
+    /// `ProactiveContext::minimum_salience` 原本由宿主在自己的判定函数末尾拿来比，
+    /// 并进回合之后它随信号进表达判定（`InitiativeSignals::minimum_salience`）。
+    /// 这条用一个"理由成立但冲动不高"的候选把两端都钉住：尺子抬到冲动之上就沉默
+    /// （而且不花模型调用），放平就开口。
+    #[tokio::test]
+    async fn the_hosts_salience_ruler_still_gates_the_initiative_turn() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let candidate = crate::proactive::ProactiveCandidate::new(person_id, 70, 0, 80, 0, 0)
+            .expect("valid candidate");
+        // 先量一次冲动：它就是这条路上"宿主那把尺子"要量的那个数。
+        let signals = crate::proactive::project_initiative(
+            candidate,
+            crate::ProactiveTuning::default(),
+            crate::SpeakTarget::Conversation(conversation_id),
+            0,
+        )
+        .expect("valid tuning")
+        .expect("这条记忆锚点该给出一条理由");
+        let impulse = crate::ExpressionSystem::with_defaults()
+            .assess(
+                &crate::ExpressionInput {
+                    source: crate::ExpressionSource::Initiative(&signals),
+                    affect: AffectState {
+                        social_energy: 1.0,
+                        ..AffectState::default()
+                    },
+                    personality: None,
+                    self_assurance: crate::SelfAssessment::steady(),
+                    relation: None,
+                    activations: &[],
+                    goals: &[],
+                    pending_expectations: 0,
+                    pending_expectation_ids: &[],
+                    conversation: None,
+                    prediction_pressure: 0.0,
+                    thought_pressure: 0.0,
+                    now: Utc::now(),
+                },
+                crate::ExpressionVerdict::Approve,
+            )
+            .impulse()
+            .strength();
+        let salience = (impulse * 100.0).round() as u8;
+        assert!(salience > 0, "这个候选该有非零的冲动：{salience}");
+
+        let run = |minimum_salience: u8| {
+            let event = initiative_tick(
+                EventScope::Conversation { conversation_id },
+                person_id,
+                crate::proactive::ProactiveContext::new(100, 0, minimum_salience)
+                    .expect("valid context"),
+                candidate,
+            );
+            async move {
+                let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                    RuntimeConfig::default(),
+                    CoreServices::new(Arc::new(FakeModel)),
+                )
+                .expect("runtime builds");
+                let (model, calls, _seen) = RecordingModel::new();
+                runtime = runtime.with_planner(Planner::from_model(model));
+                runtime
+                    .process_event_with_planner_and_actions(
+                        event,
+                        &ActionArbiter::new(ActionArbiterConfig::default()),
+                        &FakeActionPort,
+                    )
+                    .await
+                    .expect("turn runs");
+                calls.load(Ordering::SeqCst)
+            }
+        };
+
+        assert_eq!(
+            run(salience.saturating_add(1)).await,
+            0,
+            "宿主那把尺子高过冲动时，这一轮不该花模型调用"
+        );
+        assert_eq!(run(0).await, 1, "尺子放平时同一条 tick 会真的想一想");
     }
 
     /// **这条问题走的是通道**：宿主只有 `RuntimeHandle`，判定必须发生在

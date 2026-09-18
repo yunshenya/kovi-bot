@@ -29,6 +29,11 @@ pub(crate) const QQ_CALL_MEDIUM_NAME: &str = "qq.call";
 /// 返回 `Result` 是因为名字要过 Core 的形状校验（非空、有界、小写点分、不含 NUL）——
 /// 那是 Core 的判据，不是这里的。调用方直接 `expect`：常量写错了应该在启动/首次使用时
 /// 立刻炸，而不是静默退化成一个没名字的媒介。
+///
+/// **调用点变了**（2026-09-19）：以前是宿主在组织措辞之前选媒介，现在是投递层在
+/// 决定"这次主动接触改走电话"时，用这个声明把**同一个动作**重建成通话动作
+/// （见 `delivery::QqActionAdapter::should_place_reach_out_call`）。声明与 Core 的
+/// 判据（`rings_peer` / `speech_only`）因此仍然作用在这条路上。
 pub(crate) fn qq_call_medium() -> SpeakMedium {
     SpeakMedium::HostDeclared(
         HostMedium::new(QQ_CALL_MEDIUM_NAME, true, true).expect("常量媒介名必须是 Core 认得的形状"),

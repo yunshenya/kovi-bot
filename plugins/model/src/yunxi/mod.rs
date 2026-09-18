@@ -1053,14 +1053,24 @@ pub(crate) fn mark_mind_proactive_used(reference: MindProactiveReference) {
     }
 }
 
-pub(crate) async fn pin_mind_proactive_reference(
+/// **这个念头此刻还成立吗**（还在、也没被擦除拦住）。
+///
+/// 投递搬进 Core 的回合之后，宿主不再握着那道屏障跨越投递——它不再自己做投递。
+/// 但提交之前仍然要问一次：一个已经被擦除或已经过期的念头，不该成为这一轮开口的理由
+/// （这与并进回合之前 `pin_mind_proactive_reference` 拦住的那一档是同一件事）。
+///
+/// 读不到 mind 运行时（未初始化）时按"成立"处理：那是启动早期的正常状态，
+/// 不该因此让主动开口整条停摆。
+pub(crate) async fn mind_proactive_reference_is_current(
     reference: Option<MindProactiveReference>,
-) -> Option<MindDeliveryPermit<'static>> {
+) -> bool {
     let Some(reference) = reference else {
-        return Some(MindDeliveryPermit::untracked());
+        return true;
     };
-    let runtime = MIND_RUNTIME.get()?;
-    runtime.pin_proactive_reference(reference).await
+    let Some(runtime) = MIND_RUNTIME.get() else {
+        return true;
+    };
+    runtime.proactive_reference_current(reference).await
 }
 
 pub(crate) fn observe_mind_maintenance_tick() {

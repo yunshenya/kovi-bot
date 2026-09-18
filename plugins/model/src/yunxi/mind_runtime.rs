@@ -1591,7 +1591,8 @@ impl MindRuntime {
         }
     }
 
-    #[cfg(test)]
+    /// 这个念头此刻还成立吗。生产路径由 `yunxi::mind_proactive_reference_is_current`
+    /// 调用（提交一次主动接触之前问一次）。
     pub(crate) async fn proactive_reference_current(
         &self,
         reference: MindProactiveReference,

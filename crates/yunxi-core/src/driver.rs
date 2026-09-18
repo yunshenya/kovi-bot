@@ -32,6 +32,7 @@ use crate::planner::{ConversationTurnDirective, DecisionPlan, PlannerError, Stat
 use crate::runtime::{
     CognitiveRuntime, PlannedProcessingOutcome, ProcessingOutcome, RuntimeObservation,
 };
+use crate::{PersonId, ProactiveMotive};
 
 /// Upper bound for one `run` call without an explicit `max_turns` limit.
 const MAX_TURNS_WITHOUT_LIMIT: usize = 1_000_000;
@@ -71,6 +72,37 @@ pub struct TurnReport {
     pub autonomous_tick: bool,
     /// The autonomous disposition, present only for autonomous ticks.
     pub autonomous: Option<AutonomousTurnDisposition>,
+    /// **这一次主动接触真的投出去了**（`is_turn_output == false`，落点是人）。
+    ///
+    /// 与 [`Self::delivered_replies`] 分开：那个集合只装"本轮产出"（回复），而主动
+    /// 接触不是本轮的产出——它带自己的动机，宿主要拿它记限频账、按 `proactive`
+    /// 标签落一条记忆。宿主的账本因此仍然**只在投递成真之后**才动（与并进回合之前
+    /// 一致），只是"投递成真"这件事现在由 Core 观察并回报。
+    pub initiative: Option<InitiativeTurnOutcome>,
+}
+
+/// 一条跨过投递边界的主动接触。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitiativeTurnOutcome {
+    /// 这次接触冲着谁。
+    pub person_id: PersonId,
+    /// 判定给出的动机（宿主按它记"因这个理由开口"的子配额）。
+    pub motive: ProactiveMotive,
+    /// 平台确实收了这条 → 那句话本身；`None` = 结果不明（跨过了不可逆边界，
+    /// 但无法证明平台收了）。
+    ///
+    /// **两种都要吃掉宿主的冷却与配额**（否则一次结果不明的投递会被立刻重放，
+    /// 对方收到两条），但只有前者能变成记忆——这与并进回合之前那两条分支逐字相同
+    /// （见 `proactive_chat::settle_reach_out_turn`）。
+    pub delivered: Option<String>,
+}
+
+impl InitiativeTurnOutcome {
+    /// 这一次投递**确实成立了**（可以落记忆、可以标记那个念头用过了）。
+    #[must_use]
+    pub const fn confirms_delivery(&self) -> bool {
+        self.delivered.is_some()
+    }
 }
 
 impl TurnReport {
@@ -101,6 +133,9 @@ impl TurnReport {
     ) -> Self {
         let delivered_replies =
             plan.map_or_else(Vec::new, |plan| Self::collect_delivered(plan, actions));
+        // 取消发生在**投递之后**时，那一条主动接触是实打实出去了的：宿主的账本
+        // 必须照记，否则她会以为这一次从没发生、冷却与配额都白吃。
+        let initiative = plan.and_then(|plan| initiative_outcome(plan, actions));
         Self {
             outcome: TurnOutcome::Cancelled,
             observed: observation,
@@ -110,6 +145,7 @@ impl TurnReport {
                 observation.event_type == EventType::AutonomousConversationTick
             }),
             autonomous: None,
+            initiative,
         }
     }
 
@@ -121,6 +157,7 @@ impl TurnReport {
             expected_directive: None,
             autonomous_tick: false,
             autonomous: None,
+            initiative: None,
         }
     }
 
@@ -159,6 +196,58 @@ impl TurnReport {
         }
         delivered
     }
+}
+
+/// 这一轮里有没有一条**真的投出去**的主动接触。
+///
+/// 判据与 [`TurnReport::collect_delivered`] 同形（意图与动作一一对齐、只认
+/// `Delivered`），差的是它挑的是**非本轮产出**的那一条：主动接触是"她对某个人
+/// 开口"，不是"这一轮她答了什么"。
+fn initiative_outcome(
+    plan: &DecisionPlan,
+    actions: &[ActionResult],
+) -> Option<InitiativeTurnOutcome> {
+    for (intent, action) in plan.intents.iter().zip(actions.iter()) {
+        let crate::intent::CognitiveIntent::Speak {
+            target: crate::SpeakTarget::Person(person_id),
+            is_turn_output: false,
+            motive: Some(motive),
+            content,
+            ..
+        } = intent
+        else {
+            continue;
+        };
+        // 三种结局里只有两种算"试过了"：真的送达，以及**跨过不可逆边界却说不清**
+        // （`DeliveryIndeterminate`）。失败与没派发都没发生，宿主那本账不该动。
+        let delivered = match action {
+            ActionResult::Executed {
+                outcome:
+                    crate::arbiter::ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                ..
+            } => true,
+            ActionResult::Executed {
+                outcome:
+                    crate::arbiter::ActionOutcome::Expression(
+                        ExpressionOutcome::DeliveryIndeterminate { .. },
+                    ),
+                ..
+            } => false,
+            _ => continue,
+        };
+        let line = content.as_text().trim();
+        let line = (!line.is_empty()).then(|| line.to_owned());
+        if delivered && line.is_none() {
+            // 送达了却没有正文（空内容）：没有什么可落进记忆，也就不算一次开口。
+            continue;
+        }
+        return Some(InitiativeTurnOutcome {
+            person_id: *person_id,
+            motive: *motive,
+            delivered: delivered.then_some(line).flatten(),
+        });
+    }
+    None
 }
 
 /// What the host must do with an autonomous conversation turn now that Core
@@ -504,6 +593,7 @@ async fn observe(
                 expected_directive: None,
                 autonomous_tick: observation.event_type == EventType::AutonomousConversationTick,
                 autonomous: None,
+                initiative: None,
             },
             ProcessingOutcome::RejectedEvent { .. } => {
                 TurnReport::invalid(TurnOutcome::InvalidEvent)
@@ -579,6 +669,7 @@ fn planned_report(
         })
     });
     let delivered_replies = TurnReport::collect_delivered(plan, &actions);
+    let initiative = initiative_outcome(plan, &actions);
     let autonomous = autonomous_tick.then(|| {
         let delivered = !delivered_replies.is_empty();
         if autonomous_turn_should_retry(&actions, delivered, expected_directive) {
@@ -600,6 +691,7 @@ fn planned_report(
         expected_directive,
         autonomous_tick,
         autonomous,
+        initiative,
     }
 }
 
@@ -1553,6 +1645,73 @@ mod tests {
             [TurnOutcome::Planned { .. }]
         ));
         assert_eq!(observer.turn_ends, 1);
+    }
+
+    /// **主动接触的投递结局分两种，而且分得对。**
+    ///
+    /// 宿主按这份回报记账：送达与"跨过边界却说不清"**都要吃掉冷却与配额**
+    /// （否则一次结果不明的投递会被立刻重放，对方收到两条），但只有送达能落记忆、
+    /// 能标记那个念头用过了。这条判据以前住在宿主里（`proactive_chat` 拿
+    /// `ReachOutDeliveryOutcome` 分三档），投递搬进 Core 之后它跟着搬到这里——
+    /// 判错的方向是**重复发送**或**凭空写一条她其实没发过的记忆**。
+    #[test]
+    fn initiative_outcome_distinguishes_delivered_indeterminate_and_failed() {
+        let person_id = PersonId::new();
+        let plan =
+            DecisionPlan::new(DecisionDisposition::Reply).with_intent(CognitiveIntent::proactive(
+                person_id,
+                MessageContent::text("在吗"),
+                crate::ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
+            ));
+        let receipt = || crate::arbiter::ActionReceipt {
+            action_id: None,
+            idempotency_key: None,
+            admitted_at: Utc::now(),
+        };
+        let executed = |outcome| {
+            vec![ActionResult::Executed {
+                receipt: receipt(),
+                outcome: crate::arbiter::ActionOutcome::Expression(outcome),
+            }]
+        };
+
+        let delivered = initiative_outcome(
+            &plan,
+            &executed(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: None,
+            }),
+        )
+        .expect("送达的主动接触必须有回报");
+        assert_eq!(delivered.person_id, person_id);
+        assert_eq!(delivered.motive, crate::ProactiveMotive::CheckIn);
+        assert_eq!(delivered.delivered.as_deref(), Some("在吗"));
+        assert!(delivered.confirms_delivery());
+
+        let indeterminate = initiative_outcome(
+            &plan,
+            &executed(ExpressionOutcome::DeliveryIndeterminate {
+                reason: "response channel cancelled".to_owned(),
+                conversation_id: None,
+            }),
+        )
+        .expect("结果不明同样要回报：它必须吃掉冷却，否则会被重放");
+        assert!(!indeterminate.confirms_delivery());
+        assert_eq!(indeterminate.delivered, None);
+
+        assert!(
+            initiative_outcome(
+                &plan,
+                &[ActionResult::Failed {
+                    receipt: receipt(),
+                    error: crate::ActionPortError::new("transport", true),
+                }],
+            )
+            .is_none(),
+            "确定没发出去的那一次什么都没发生，宿主那本账不该动"
+        );
     }
 
     /// 台账 §6.2：Core 必须知道"这一轮她说了什么"。收口之后这句话是

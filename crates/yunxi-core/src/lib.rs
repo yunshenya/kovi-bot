@@ -161,8 +161,8 @@ pub use delivery::{
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
 };
 pub use driver::{
-    AutonomousTurnDisposition, CognitiveTurnObserver, TurnHook, TurnOutcome, TurnReport, drain,
-    drain_observed, run, run_bounded, run_observed, run_observed_bounded,
+    AutonomousTurnDisposition, CognitiveTurnObserver, InitiativeTurnOutcome, TurnHook, TurnOutcome,
+    TurnReport, drain, drain_observed, run, run_bounded, run_observed, run_observed_bounded,
 };
 pub use event::{
     ActionFailedEvent, ActionRejectedEvent, ActionSucceededEvent, Attachment, AttachmentKind,

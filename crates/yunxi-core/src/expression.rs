@@ -1203,10 +1203,17 @@ impl ExpressionSilence {
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionSilenceReason {
     /// **1. 没有产生表达冲动。** 她压根没想回应。
+    ///
+    /// 主动开口那条路上它还有一个来源：冲动过了表达阈值，**但没有过宿主那把尺子**
+    /// （`ProactiveContext::minimum_salience`）。两把尺子量的是同一个量，所以理由
+    /// 只有一个——"没到开口的门槛"，而不是"没过哪一把"。
     NoImpulse,
     /// **2. 有冲动，但社交风险压过了它。** 场合不合适。
     Suppressed,
-    /// 她刚在这个会话里说过话，冷却还没过。
+    /// 她刚说过话，冷却还没过。
+    ///
+    /// 主动开口那条路上它同时覆盖**宿主那本全局账**的冷却：账本不同不构成不同的
+    /// 理由，"她刚开过口"只有一个答案。
     AlreadyExpressed,
     /// 这话不是冲她来的，而她也没有非提不可的事。
     NotForHer,
@@ -1214,10 +1221,21 @@ pub enum ExpressionSilenceReason {
     ReplyNotAllowed,
     /// 这一轮没有可投递的落点。结构上就说不出去，不是她的选择。
     NoDeliverableTarget,
-    /// 当日配额已经用完。
+    /// 当日配额已经用完（Executive 按作用域记的那本，或宿主那本全局账）。
     DailyLimitReached,
     /// 系统负载过高：这一轮不该再花力气。
     SystemBusy,
+    /// 她今天剩下的社交电量不够开这个口。
+    ///
+    /// 与 [`Self::SystemBusy`] 分开：那条是"机器忙"，这条是"她累"。主动开口那条路
+    /// 上它是宿主那道硬闸门（`ProactiveContext::social_energy`）。
+    LowSocialEnergy,
+    /// 有人可找，但**这个人名下没有任何一条有据可依的理由**。
+    ///
+    /// 与 [`Self::NoImpulse`] 分开是有意的：它答的是另一个问题——不是"她有多想说"，
+    /// 而是"这次开口根本没有理由"。调参时看到它，该动的是动机门槛与信号供给，
+    /// 不是表达权重。
+    NoGroundedSignal,
 }
 
 /// 她对"要不要开口"的决定。
@@ -1425,6 +1443,14 @@ pub struct InitiativeSignals {
     pub public_audience: bool,
     pub target: SpeakTarget,
     pub motive: ExpressionMotive,
+    /// 宿主那把尺子：冲动（`0..=100`）低于它就不开口。
+    ///
+    /// **它由宿主给，比较由判定做。** 在此之前这个比较发生在宿主的判定函数里，
+    /// 于是"她主动找人的门槛"与"她回话的门槛"各有一把尺子；现在两把尺子都量
+    /// 同一个冲动，比较也收在同一个地方（见 [`ExpressionSystem::decide`] 最后一步）。
+    /// `0` = 宿主不设门槛。
+    #[serde(default)]
+    pub minimum_salience: u8,
     /// 想说的话（落成未结之事、或进发言单）。
     pub summary: String,
 }
@@ -1440,6 +1466,7 @@ impl InitiativeSignals {
         public_audience: bool,
         target: SpeakTarget,
         motive: ExpressionMotive,
+        minimum_salience: u8,
         summary: impl Into<String>,
     ) -> Result<Self, ExpressionConfigError> {
         for (field, value) in [
@@ -1462,6 +1489,7 @@ impl InitiativeSignals {
             public_audience,
             target,
             motive,
+            minimum_salience,
             summary: summary.into(),
         })
     }
@@ -1483,6 +1511,9 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             public_audience: bool,
             target: SpeakTarget,
             motive: ExpressionMotive,
+            /// 旧载荷没有这一项：那时"宿主的尺子"还在宿主自己的判定里。
+            #[serde(default)]
+            minimum_salience: u8,
             summary: String,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -1495,6 +1526,7 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             wire.public_audience,
             wire.target,
             wire.motive,
+            wire.minimum_salience,
             wire.summary,
         )
         .map_err(serde::de::Error::custom)
@@ -1664,6 +1696,18 @@ impl ExpressionSystem {
         if target_of(&input.source).is_none() {
             return ExpressionDecision::Silence(ExpressionSilence {
                 reason: ExpressionSilenceReason::NoDeliverableTarget,
+                impulse: impulse.strength,
+                social_risk: impulse.social_risk,
+            });
+        }
+        // 6. **宿主那把尺子。** 主动开口那一轮多一道宿主自己配的门槛（它比表达阈值
+        //    高一点点，是"她主动找人"与"她回话"分开调的那一处）。它量的是同一个冲动，
+        //    所以理由与表达阈值共用 `NoImpulse`——两把尺子不构成两种答案。
+        if let Some(signals) = input.source.initiative()
+            && (impulse.strength * 100.0).round() < f32::from(signals.minimum_salience)
+        {
+            return ExpressionDecision::Silence(ExpressionSilence {
+                reason: ExpressionSilenceReason::NoImpulse,
                 impulse: impulse.strength,
                 social_risk: impulse.social_risk,
             });

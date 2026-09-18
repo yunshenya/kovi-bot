@@ -20,13 +20,12 @@ use crate::model::{
     contextual_outgoing_fingerprint, find_prepared_outgoing, find_prepared_outgoing_by_fingerprint,
     finish, is_current, mark_active, mark_outgoing_failed, outgoing_fingerprint,
     prepare_proactive_outgoing_if_idle_with_semantic_preview, record_standalone_bot_message,
-    send_tracked_message_with_revalidation_guard, tool_registry,
+    tool_registry,
 };
 use kovi::bot::message::Segment;
 use kovi::serde_json::json;
 use kovi::tokio::sync::Mutex;
 use kovi::{Message, RuntimeBot};
-use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
@@ -36,8 +35,40 @@ use yunxi_core::{
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
     EnvironmentCapabilities, ExecutionTimer, ExpressionOutcome, MAX_TOOL_ERROR_DETAIL_BYTES,
     MAX_TOOL_ERROR_DETAIL_CHARS, MAX_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_CHARS, MessageContent,
-    MessageId, PlatformId, PortAnswer, SpeakAction, SpeakTarget,
+    MessageId, PlatformId, PortAnswer, SpeakTarget,
 };
+/// **这次主动接触该不该改走电话**——宿主那两条纯配置判据。
+///
+/// 抽成自由函数是为了能单测：剩下的那一步（`can_dial`）要问桥，而"动机在不在白名单、
+/// 通话通道开没开"是纯配置判据。它的错法是**安静的**——配了 `call_motives` 却一直发消息，
+/// 运行时不报任何错，只是"她从来不打"。
+///
+/// 与并进回合之前相比，判据一条没变，变的是**谁来问**：以前是宿主在组织措辞之前问
+/// （它那时自己造动作），现在在投递层问——于是它对 Core 发起的主动接触同样生效。
+pub(crate) fn call_medium_wanted(motive: yunxi_core::ProactiveMotive) -> bool {
+    crate::config::get().proactive().may_call_for(motive) && crate::qq_call::outgoing_available()
+}
+
+/// 把一次主动接触**重建成通话动作**（同一个动作、换宿主声明的通话媒介）。
+///
+/// 重建而不是"照消息的路由拨号"：媒介是动作的一部分，换成通话媒介之后 Core 自己的
+/// 判据（`rings_peer` 要求目标是个人、`speech_only` 要求内容说得出来）仍然在
+/// `validate()` 里跑一遍——宿主因此不需要在投递层再抄一份"什么内容能打电话"。
+///
+/// 重建失败（内容说不出来、目标不是人）时调用方退回消息：那正是"这句话不该用电话说"。
+fn call_action_for(speak: &yunxi_core::SpeakAction) -> Option<yunxi_core::SpeakAction> {
+    yunxi_core::SpeakAction::with_metadata(
+        speak.target,
+        crate::yunxi::host_mediums::qq_call_medium(),
+        speak.content.clone(),
+        speak.is_turn_output,
+        speak.reply_to,
+        speak.motive,
+        speak.metadata.clone(),
+    )
+    .ok()
+}
+
 /// 判断一次发送失败是否像"群被禁言/被平台拒绝"(QQ sendMsg 的
 /// status=failed retcode=1200 / EventChecker Failed 一类)。只有确定拒绝
 /// (非 indeterminate)才进入退避,网络/超时类保持原重试语义。
@@ -318,6 +349,45 @@ impl QqActionAdapter {
             tool_turns,
             self_id: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// 主动接触发出去之前，让世界模型影子模拟一次（不影响发送）。
+    fn simulate_reach_out_delivery(&self) {
+        if crate::config::get().world_model().enabled()
+            && let Ok(host) = yunxi_core::HostId::new("qq")
+            && let Some(batch) = crate::yunxi::world_model::simulate_delivery(&host)
+        {
+            kovi::log::debug!(
+                "[YUNXI_WORLD] delivery_simulate results={}",
+                batch.results().len()
+            );
+        }
+    }
+
+    /// 一次主动接触该按电话投吗。
+    ///
+    /// 四条：**是主动接触**（不是本轮的回复——回话不该因为对方在通话名单里就变成一通
+    /// 电话）、动机过白名单且通道可用、内容说得出来、对方此刻真的拨得通。
+    /// 任何一条不成立都照消息发。
+    async fn should_place_reach_out_call(&self, speak: &yunxi_core::SpeakAction) -> bool {
+        if speak.is_turn_output {
+            return false;
+        }
+        let Some(motive) = speak.motive else {
+            return false;
+        };
+        if !call_medium_wanted(motive) {
+            return false;
+        }
+        let Some(person_id) = speak.person_id() else {
+            return false;
+        };
+        let Ok(peer) = self.resolve_tool_actor_user_id(person_id).await else {
+            return false;
+        };
+        let config = crate::config::get().qq_call().clone();
+        let main_admin = self.bot.get_main_admin().ok();
+        crate::qq_call::can_dial(&config, main_admin, peer).await
     }
 
     async fn resolve_tool_actor_user_id(
@@ -1619,11 +1689,24 @@ impl ActionPort for QqActionAdapter {
                     // 再加一个"会响但走另一条路"的媒介（视频通话），按 `rings_peer` 分派会让
                     // 它错误地走进拨号通道。
                     //
-                    // 退化成消息是有意的"不"：这句话是照电话开场写的（"喂，是我"），
-                    // 当正文发出去读起来很怪。所以"能不能打"在决定媒介时就判过了
-                    // （见 `proactive_chat::reach_out_medium`），走到这里只剩真的拨。
                     if crate::yunxi::host_mediums::is_call(&speak.medium) {
                         return self.place_reach_out_call(speak).await;
+                    }
+                    // **宿主在自己的通道边界上决定用不用电话。** Core 决定"说给谁、
+                    // 说什么"，通道归宿主：所以这一步在投递层，而不是让判定去认一个它
+                    // 不认识的媒介名（`qq.call` 是宿主的词汇，Core 只按属性判）。
+                    //
+                    // 退回消息是安全的那一侧：她的措辞不再按电话开场写（措辞在 Core，
+                    // 它不知道宿主会用哪条通道），所以"当正文发出去很怪"那件事不存在了。
+                    // Shadow-mode World Model：一次高价值主动接触**发出去之前**，
+                    // 让世界模型模拟一遍"现在发 / 缓一缓"（v4 附录 §8）。纯值 +
+                    // 模拟结局，永远不影响这次发送本身。它原本挂在无桥那条
+                    // `send_reach_out` 上，那条路随主动接触并入回合而消失，于是搬到这里。
+                    self.simulate_reach_out_delivery();
+                    if self.should_place_reach_out_call(speak).await
+                        && let Some(call) = call_action_for(speak)
+                    {
+                        return self.place_reach_out_call(&call).await;
                     }
                     let (route, destination) =
                         match self.resolve_person_destination(person_id).await {
@@ -1884,23 +1967,15 @@ fn format_api_return(value: &kovi::ApiReturn) -> String {
     )
 }
 
-/// Parse a delivery lookup result conservatively. A person must have exactly
-/// one positive numeric QQ identity; zero, malformed, and ambiguous mappings
-/// are all unavailable until a delivery policy exists.
-#[must_use]
-pub(crate) fn single_positive_qq_id(external_ids: &[String]) -> Option<i64> {
-    let [external_id] = external_ids else {
-        return None;
-    };
-    let user_id = external_id.parse::<i64>().ok()?;
-    (user_id > 0).then_some(user_id)
-}
-
+/// 一次主动接触的投递结局。
+///
+/// **只有两种**：平台收了，以及"跨过了不可逆边界但说不清"。第三种"确定没发出去"
+/// 没有生产者了——那条无桥兼容路径（宿主自己发、自己判失败）随主动接触并入回合而
+/// 删除，现在的失败由 Core 的动作结果表达（`ActionResult::Failed`），不在这个类型里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReachOutDeliveryOutcome {
     Delivered,
     Indeterminate,
-    Failed,
 }
 
 impl ReachOutDeliveryOutcome {
@@ -1913,92 +1988,115 @@ impl ReachOutDeliveryOutcome {
     }
 }
 
-fn compatibility_reach_out_outcome(
-    result: Result<i32, crate::model::TrackedSendError>,
-) -> ReachOutDeliveryOutcome {
-    match result {
-        Ok(_) => ReachOutDeliveryOutcome::Delivered,
-        Err(
-            crate::model::TrackedSendError::TransportIndeterminate(_)
-            | crate::model::TrackedSendError::DuplicateIdempotency,
-        ) => ReachOutDeliveryOutcome::Indeterminate,
-        Err(_) => ReachOutDeliveryOutcome::Failed,
-    }
-}
-
-pub(crate) async fn send_reach_out(
-    bot: &Arc<RuntimeBot>,
-    identity_store: &PostgresIdentityStore,
-    speak: &SpeakAction,
-    expected_user_id: i64,
-) -> ReachOutDeliveryOutcome {
-    // Shadow-mode World Model: simulate "send now / defer" for the host
-    // before a high-value proactive send (v4 appendix §8). Pure values +
-    // Simulated outcomes only; never affects the send itself.
-    if crate::config::get().world_model().enabled()
-        && let Ok(host) = yunxi_core::HostId::new("qq")
-        && let Some(batch) = crate::yunxi::world_model::simulate_delivery(&host)
-    {
-        kovi::log::debug!(
-            "[YUNXI_WORLD] delivery_simulate results={}",
-            batch.results().len()
-        );
-    }
-    let Some(person_id) = speak.person_id() else {
-        return ReachOutDeliveryOutcome::Failed;
-    };
-    let content: &MessageContent = &speak.content;
-    let delivery_key = compatibility_reach_out_key(speak);
-    compatibility_reach_out_outcome(
-        send_tracked_message_with_revalidation_guard(
-            bot,
-            MessageDestination::Private(expected_user_id),
-            Message::from(content.as_text().to_string()),
-            OutgoingSource::Proactive,
-            Some(&delivery_key),
-            || async {
-                let route_guard = crate::yunxi::pin_delivery_routes().await;
-                let Ok(Some(external_id)) = identity_store
-                    .qq_external_identity_for_delivery(person_id)
-                    .await
-                else {
-                    return None;
-                };
-                (single_positive_qq_id(&[external_id]) == Some(expected_user_id))
-                    .then_some(route_guard)
-            },
-        )
-        .await,
-    )
-}
-
-fn compatibility_reach_out_key(speak: &SpeakAction) -> String {
-    let mut hasher = Sha256::new();
-    match serde_json::to_vec(speak) {
-        Ok(encoded) => hasher.update(encoded),
-        Err(_) => hasher.update(speak.content.as_text().as_bytes()),
-    }
-    let digest = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!(
-        "legacy-reach-out:{}:{}:{}",
-        speak.person_id().unwrap_or_default(),
-        chrono::Utc::now().format("%Y%m%d"),
-        digest
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         ActionPortError, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE, SEND_STAGE_COMMIT,
-        SEND_STAGE_RESOLVE, bounded_tool_action, missing_sticker_fallback,
-        retry_definitely_not_sent, send_failure_is_definitely_not_sent, send_stage_timeout_error,
+        SEND_STAGE_RESOLVE, bounded_tool_action, call_action_for, call_medium_wanted,
+        missing_sticker_fallback, retry_definitely_not_sent, send_failure_is_definitely_not_sent,
+        send_stage_timeout_error,
     };
-    use yunxi_core::ActOutcome;
+    use yunxi_core::{ActOutcome, SpeakAction};
+
+    /// 该不该用电话：动机白名单 + 通道开着，**两条都要**。
+    ///
+    /// 这条测试从 `proactive_chat` 搬过来（2026-09-19）：判定用不用电话的那一步从
+    /// "宿主组织措辞之前"搬到了投递层，判据一字未变。配错的表现是安静的——一直发消息，
+    /// 运行时不报错，只是"她从来不打"。桥那一步（`can_dial`）由 `qq_call` 的替身测试
+    /// 覆盖（见 `qq_call::tests::can_dial_agrees_with_a_real_dial`）。
+    #[test]
+    fn only_whitelisted_motives_can_choose_the_call_medium() {
+        use yunxi_core::ProactiveMotive;
+
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+
+        // 注意两个键分属两节：`outgoing_enabled` 在 `[qq_call]`，`call_motives` 在
+        // `[proactive]`。放错节会被**静默忽略**（未知键当前不报错）——第一版就踩了，
+        // 于是"清空白名单"那条断言读到的是默认白名单。
+        let install = |qq_call_extra: &str, proactive_extra: &str| {
+            let source = format!(
+                "[qq_call]\nenabled = true\nbridge_token_env = \"KOVI_TEST_UNSET\"\n\
+                 bridge_token_file = \"/tmp/kovi-test-token\"\n\
+                 pulse_server = \"unix:/tmp/kovi-test-pulse\"\n{qq_call_extra}\n\
+                 [proactive]\n{proactive_extra}"
+            );
+            crate::config::install(
+                crate::config::validate_candidate(&source).expect("候选配置应合法"),
+            )
+            .expect("应安装测试配置");
+        };
+
+        // 默认 `call_motives = ["check_in"]` 且通道开着。
+        install("", "");
+        assert!(
+            call_medium_wanted(ProactiveMotive::CheckIn),
+            "白名单内的动机可以打电话"
+        );
+        for other in [
+            ProactiveMotive::FollowUp,
+            ProactiveMotive::Share,
+            ProactiveMotive::React,
+            ProactiveMotive::Curiosity,
+        ] {
+            assert!(
+                !call_medium_wanted(other),
+                "{other:?} 不在白名单里，不该选电话"
+            );
+        }
+
+        // 清空白名单 = 从不主动打电话。
+        install("", "call_motives = []\n");
+        assert!(!call_medium_wanted(ProactiveMotive::CheckIn));
+
+        // 动机在白名单、但通道关掉：仍然不发电话（第二条判据也要生效）。
+        install(
+            "outgoing_enabled = false\n",
+            "call_motives = [\"check_in\"]\n",
+        );
+        assert!(
+            !call_medium_wanted(ProactiveMotive::CheckIn),
+            "通道关了就不该选电话"
+        );
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **改成电话是"重建同一个动作"**，不是"照消息的路由拨号"。
+    ///
+    /// 重建的意义在于：Core 自己的那两条判据（目标是个人、内容说得出来）仍然跑一遍，
+    /// 宿主不必在投递层再抄一份。说不出来的内容因此**重建失败**，调用方退回消息——
+    /// 而不是拨过去让对方接起来听不到任何东西。
+    #[test]
+    fn a_message_is_only_rebuilt_into_a_call_when_the_medium_allows_it() {
+        use yunxi_core::{MessageContent, PersonId, ProactiveMotive};
+
+        let spoken = SpeakAction::proactive(
+            PersonId::new(),
+            MessageContent::text("喂，是我"),
+            ProactiveMotive::CheckIn,
+            yunxi_core::SpeakMedium::Message,
+        )
+        .expect("对话合法");
+        let call = call_action_for(&spoken).expect("说得出来的内容可以改走电话");
+        assert!(crate::yunxi::host_mediums::is_call(&call.medium));
+        assert_eq!(call.metadata, spoken.metadata, "重建的是同一个动作");
+        assert_eq!(call.motive, spoken.motive);
+
+        let sticker = SpeakAction::proactive(
+            PersonId::new(),
+            MessageContent::text("")
+                .with_form(crate::yunxi::host_mediums::sticker_form("开心"))
+                .expect("表情形态合法"),
+            ProactiveMotive::CheckIn,
+            yunxi_core::SpeakMedium::Message,
+        )
+        .expect("对话合法");
+        assert!(
+            call_action_for(&sticker).is_none(),
+            "表情包说不出来，不该被改走电话"
+        );
+    }
 
     /// 卡住的工具动作必须变成**一次失败结果**，而不是把回合挂死。
     ///
@@ -2186,12 +2284,10 @@ mod tests {
     }
 
     use super::{
-        QqDestination, ReachOutDeliveryOutcome, compatibility_reach_out_outcome,
-        delivery_authorization_allows, delivery_route_is_unchanged, durable_commit_error,
-        outbound_message, parse_qq_destination, recorded_delivery_outcome, single_positive_qq_id,
+        QqDestination, delivery_authorization_allows, delivery_route_is_unchanged,
+        durable_commit_error, outbound_message, parse_qq_destination, recorded_delivery_outcome,
         speech_message_for, voice_message_for, with_send_stage_budget,
     };
-    use crate::model::TrackedSendError;
     use crate::yunxi::delivery_ledger::{DeliveryCommitError, DeliveryStatus};
     use kovi::Message;
     use kovi::bot::message::Segment;
@@ -2199,10 +2295,6 @@ mod tests {
     use yunxi_core::{
         ConversationId, ConversationKind, ExpressionOutcome, MessageContent, PortAnswer,
     };
-
-    fn ids(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
 
     /// 一份可用的 `[qq_voice]`：暂存目录指向本测试独占的临时目录。
     fn voice_config(
@@ -2548,16 +2640,6 @@ mod tests {
     }
 
     #[test]
-    fn delivery_requires_one_positive_numeric_identity() {
-        assert_eq!(single_positive_qq_id(&ids(&["123456"])), Some(123456));
-        assert_eq!(single_positive_qq_id(&[]), None);
-        assert_eq!(single_positive_qq_id(&ids(&["0"])), None);
-        assert_eq!(single_positive_qq_id(&ids(&["-1"])), None);
-        assert_eq!(single_positive_qq_id(&ids(&["not-a-qq"])), None);
-        assert_eq!(single_positive_qq_id(&ids(&["123", "456"])), None);
-    }
-
-    #[test]
     fn canonical_group_and_direct_routes_are_strictly_parsed() {
         assert_eq!(
             parse_qq_destination("group:123", ConversationKind::Group, None),
@@ -2678,29 +2760,5 @@ mod tests {
             })) if reference == "qq-message:42" && actual == conversation_id
         ));
         assert!(recorded_delivery_outcome(DeliveryStatus::Failed, None, conversation_id).is_err());
-    }
-
-    #[test]
-    fn compatibility_reach_out_preserves_indeterminate_delivery() {
-        assert_eq!(
-            compatibility_reach_out_outcome(Ok(42)),
-            ReachOutDeliveryOutcome::Delivered
-        );
-        assert_eq!(
-            compatibility_reach_out_outcome(Err(TrackedSendError::TransportIndeterminate(
-                "response cancelled".to_owned()
-            ))),
-            ReachOutDeliveryOutcome::Indeterminate
-        );
-        assert_eq!(
-            compatibility_reach_out_outcome(Err(TrackedSendError::DuplicateIdempotency)),
-            ReachOutDeliveryOutcome::Indeterminate
-        );
-        assert_eq!(
-            compatibility_reach_out_outcome(Err(TrackedSendError::Transport(
-                "request rejected".to_owned()
-            ))),
-            ReachOutDeliveryOutcome::Failed
-        );
     }
 }

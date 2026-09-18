@@ -149,6 +149,19 @@ impl ProactiveContext {
     pub const fn minimum_salience(self) -> u8 {
         self.minimum_salience
     }
+
+    /// 宿主那本**全局**账说"她刚开过口"。它按部署记，不按人记——与 Executive
+    /// 按作用域记的那本是两本账，但说的是同一件事，所以在判定里并进同一层裁决。
+    #[must_use]
+    pub const fn global_cooldown_active(self) -> bool {
+        self.global_cooldown_active
+    }
+
+    /// 宿主那本全局账说"当天的主动总量已经用完"。
+    #[must_use]
+    pub const fn global_daily_limit_reached(self) -> bool {
+        self.global_daily_limit_reached
+    }
 }
 
 impl<'de> Deserialize<'de> for ProactiveContext {
@@ -329,6 +342,13 @@ impl ProactiveCandidate {
     #[must_use]
     pub const fn idle_hours(self) -> u16 {
         self.idle_hours
+    }
+
+    /// 他这个落点此刻可达吗。`false` = 结构上就送不出去（宿主说的），
+    /// 不是"她不想送"。
+    #[must_use]
+    pub const fn delivery_available(self) -> bool {
+        self.delivery_available
     }
 }
 
@@ -618,7 +638,13 @@ impl ProactiveSystem {
             else {
                 continue;
             };
-            let signals = initiative_signals(*candidate, grounding, motive)?;
+            let signals = initiative_signals(
+                *candidate,
+                grounding,
+                motive,
+                crate::SpeakTarget::Person(candidate.person_id),
+                context.minimum_salience(),
+            )?;
             // **同一套冲动、同一张权重表、同一组阈值、同一份政策。**
             // **政策先裁，判定后判**：主动开口这条路上，"有没有落点 / 负载高不高"
             // 是政策的事，与"她有多想说"分开。冷却与配额由宿主在更早处挡掉
@@ -1026,6 +1052,8 @@ fn initiative_signals(
     candidate: ProactiveCandidate,
     grounding: f32,
     motive: ProactiveMotive,
+    target: crate::SpeakTarget,
+    minimum_salience: u8,
 ) -> Result<InitiativeSignals, ProactiveValidationError> {
     let initiative_motive = match motive {
         ProactiveMotive::FollowUp => crate::ExpressionMotive::FollowUp,
@@ -1051,16 +1079,72 @@ fn initiative_signals(
         // 候选本身不带会话类型：宿主那边的"公开场合"由它自己的投递面决定，
         // 所以这里按私聊算（保守的那一侧是"更不容易开口"，不是反过来）。
         false,
-        crate::SpeakTarget::Person(candidate.person_id),
+        target,
         initiative_motive,
-        // 主动开口那条路上"想说的那句话"由宿主在拿到机会之后自己组织；
-        // 这里给一句能落进未结之事的最小描述，而不是替它编内容。
+        // 宿主那把尺子由调用方给（见 `project_initiative`）：判定拿它跟冲动比，
+        // 宿主自己不再拿它做第二次判定。
+        minimum_salience,
+        // 主动开口那条路上"想说的那句话"由拿到机会之后那一步组织；这里给一句
+        // 能落进未结之事的最小描述，而不是替它编内容。
         initiative_motive.as_str(),
     )
     .map_err(|_| ProactiveValidationError::ScoreOutOfRange {
         field: "grounding",
         value: 0,
     })
+}
+
+/// **这个候选有没有有据可依的理由，是哪一条。**
+///
+/// 纯投影：只回答"哪条动机成立"，**不判定要不要开口**（那是表达判定的事）。
+/// 宿主用它做两件事，两件都只跟"理由"有关：被自己的闸门拦下时补算归属
+/// （`proactive_blocked_*` 那几个指标键要按动机分），以及"因好奇开口"的子配额
+/// （配额是按动机分的，而动机只有算完才知道）。
+#[must_use]
+pub fn project_motive(
+    candidate: ProactiveCandidate,
+    tuning: ProactiveTuning,
+) -> Option<ProactiveMotive> {
+    grounding_of(candidate, tuning).map(|(motive, _, _)| motive)
+}
+
+/// **主动开口那一轮的表达判定输入。**
+///
+/// 宿主把候选端过来，这一步把它折成表达判定认得的信号——"她有没有理由"是这一步的
+/// 判断（五条动机的门限，见 [`grounding_of`]），"要不要开口"不是。
+///
+/// `target` 是这次开口的落点：会话里的续聊落在会话上，主动找某个人落在人上。
+/// `minimum_salience` 是宿主那把尺子（见 [`crate::InitiativeSignals`]）。
+///
+/// 返回 `Ok(None)` = 这个候选名下**没有任何一条动机成立**，调用方据此报
+/// [`crate::ExpressionSilenceReason::NoGroundedSignal`]，而不是编一份冲动出来。
+pub fn project_initiative(
+    candidate: ProactiveCandidate,
+    tuning: ProactiveTuning,
+    target: crate::SpeakTarget,
+    minimum_salience: u8,
+) -> Result<Option<InitiativeSignals>, ProactiveValidationError> {
+    tuning.validate()?;
+    let Some((motive, grounding, _open_loop)) = grounding_of(candidate, tuning) else {
+        return Ok(None);
+    };
+    initiative_signals(candidate, grounding, motive, target, minimum_salience).map(Some)
+}
+
+impl ProactiveValidationError {
+    /// 出错的那个字段（判据表以外的错误没有字段可指，给 `"tuning"`）。
+    ///
+    /// 存在的理由：有的调用方只能放 `&'static str`（事件的校验错误是 `Copy` 的，
+    /// 不能带 `String`），而"哪个字段配错了"恰恰是排查时唯一要看的东西。
+    #[must_use]
+    pub const fn tuning_field(&self) -> &'static str {
+        match self {
+            Self::ScoreOutOfRange { field, .. }
+            | Self::ZeroDivisor { field }
+            | Self::TuningTooLarge { field, .. } => field,
+            _ => "tuning",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1329,7 +1413,14 @@ mod tests {
                 ProspectiveSignal::new(OpenLoopId::new(), 80, true).expect("valid"),
             ));
         let (motive, grounding, _) = grounding_of(candidate, tuning).expect("有理由");
-        let signals = initiative_signals(candidate, grounding, motive).expect("valid");
+        let signals = initiative_signals(
+            candidate,
+            grounding,
+            motive,
+            crate::SpeakTarget::Person(candidate.person_id()),
+            0,
+        )
+        .expect("valid");
         let impulse = expression
             .assess(
                 &crate::ExpressionInput {

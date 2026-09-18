@@ -1540,6 +1540,13 @@ impl WorldEvent {
                 {
                     return Err(EventValidationError::InvalidAutonomousTickContext);
                 }
+                if let Some(tuning) = tick.tuning
+                    && let Err(error) = tuning.validate()
+                {
+                    return Err(EventValidationError::InvalidAutonomousTickTuning {
+                        field: error.tuning_field(),
+                    });
+                }
                 match (tick.conversation_kind, tick.person_id) {
                     (Some(ConversationKind::Direct), _)
                     | (Some(ConversationKind::Group), None)
@@ -1619,6 +1626,12 @@ pub enum EventValidationError {
     ScopeMismatch,
     #[error("autonomous conversation tick has an invalid routing context")]
     InvalidAutonomousTickContext,
+    /// tick 上带的**宿主判据表**不合法（除零、门限越界），`field` 是出错的字段。
+    ///
+    /// 它在门口就被挡下，而不是等判定跑起来才失败：一张除零的判据表会让"因这条动机
+    /// 开口"整支永远不成立，而那种失效是安静的。
+    #[error("autonomous conversation tick carries an invalid proactive tuning field `{field}`")]
+    InvalidAutonomousTickTuning { field: &'static str },
     #[error("event timestamp does not match its message payload")]
     TimestampMismatch,
     #[error("event contains invalid message content: {0}")]
