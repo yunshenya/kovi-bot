@@ -859,10 +859,23 @@ impl WorldModel {
         snapshot::build_snapshot(self, context)
     }
 
-    /// Deterministic staleness maintenance (v4 §92): expire `Planned` /
-    /// `Unknown` situations of `kind` that were not updated within `max_age`.
+    /// Deterministic staleness maintenance (v4 §92): expire non-terminal
+    /// situations of `kind` that were not updated within `max_age`.
     /// Transitions stay inside the validated state machine. Returns how many
     /// situations expired.
+    ///
+    /// **候选集由转换表说了算，不在这里手写一份状态清单。** 这里原本写死
+    /// `Planned | Unknown`，而转换表里能走到 `Expired` 的是 `Planned` 与
+    /// `OutcomeUnknown`——于是生产上真正会停在那一档的 `OutcomeUnknown`
+    /// （宿主把闲置会话从 `InProgress` 置过去）**永远不在候选集里**，而候选集里
+    /// 的 `Unknown` 又转换失败、失败还被 `.is_ok()` 吞掉。后果不是少清一条记录：
+    /// `OutcomeUnknown` 的 `status()` 是 `Active`，它一直占着该作用域
+    /// `MAX_ACTIVE_SITUATIONS_PER_SCOPE` 的名额，宿主那句 `already` 闩锁还会让这个
+    /// 会话再也记不进新的会话情境。
+    ///
+    /// 判据改成 `can_transition(state, Expired)` 之后，候选与 `Situation::expire`
+    /// 内部的守卫是**同一个函数**，两边不会再各说各话；顺带把表里不允许的
+    /// `Unknown → Expired` 从候选集里去掉。
     pub fn expire_stale_situations(
         &mut self,
         kind: situation::SituationKind,
@@ -878,9 +891,9 @@ impl WorldModel {
             .filter(|situation| {
                 situation.kind() == kind
                     && situation.is_active()
-                    && matches!(
+                    && situation::can_transition(
                         situation.state(),
-                        situation::SituationState::Planned | situation::SituationState::Unknown
+                        situation::SituationState::Expired,
                     )
                     && now - situation.updated_at() > max_age
             })
@@ -888,9 +901,13 @@ impl WorldModel {
             .collect();
         let mut expired = 0;
         for id in stale {
-            if let Some(situation) = self.situations.iter_mut().find(|s| s.id() == id)
-                && situation.expire(now).is_ok()
-            {
+            let Some(situation) = self.situations.iter_mut().find(|s| s.id() == id) else {
+                continue;
+            };
+            // 候选与 `expire()` 用的是同一条判据，年龄又保证 `now > updated_at`，
+            // 所以这里没有失败路径；真失败了也只是不计数——core 没有日志依赖，
+            // 返回值就是它的报错面（调用方读得到）。
+            if situation.expire(now).is_ok() {
                 expired += 1;
             }
         }
@@ -1473,10 +1490,18 @@ mod tests {
     }
 
     fn situation_for(conversation_id: ConversationId, at: DateTime<Utc>) -> Situation {
+        situation_in_state(conversation_id, situation::SituationState::InProgress, at)
+    }
+
+    fn situation_in_state(
+        conversation_id: ConversationId,
+        state: situation::SituationState,
+        at: DateTime<Utc>,
+    ) -> Situation {
         Situation::new(
             super::SituationId::new(),
             situation::SituationKind::ConversationState,
-            situation::SituationState::InProgress,
+            state,
             Some("测试情境".to_owned()),
             Vec::new(),
             vec![PersonId::new()],
@@ -1487,6 +1512,65 @@ mod tests {
             at,
         )
         .expect("situation")
+    }
+
+    /// **过期维护的候选集 = 转换表允许走到 `Expired` 的那几档。**
+    ///
+    /// 这条测的是 `WorldModel::expire_stale_situations` 本身，不是 `Situation::expire`：
+    /// 此前只有后者有用例（`situation.rs:outcome_unknown_can_expire_...`），于是候选集
+    /// 里写死的 `Planned | Unknown` 一直没人管——生产上真正会停住的 `OutcomeUnknown`
+    /// （宿主把闲置会话从 `InProgress` 置过去）不在候选里，而候选里那个 `Unknown`
+    /// 又转换失败。后果不是少清一条记录：`OutcomeUnknown` 的 `status()` 是 `Active`，
+    /// 它一直占着该作用域的名额。
+    ///
+    /// 四档一起给：该清的清、表里没这条边的必须原样留着——只断言"清掉了"会让
+    /// "把 `InProgress` 也一起清掉"这种错法蒙混过关。
+    #[test]
+    fn expire_stale_situations_covers_every_state_the_transition_table_lets_expire() {
+        use situation::SituationState;
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let stale_at = now - Duration::hours(48);
+        let mut world = WorldModel::new();
+        for state in [
+            SituationState::Planned,
+            SituationState::OutcomeUnknown,
+            SituationState::InProgress,
+            SituationState::Unknown,
+        ] {
+            world
+                .add_situation(situation_in_state(conversation_id, state, stale_at))
+                .expect("add situation");
+        }
+
+        let expired = world.expire_stale_situations(
+            situation::SituationKind::ConversationState,
+            Duration::hours(24),
+            now,
+        );
+        assert_eq!(expired, 2, "该过期的只有 Planned 与 OutcomeUnknown 这两档");
+        let states = world
+            .situations()
+            .iter()
+            .map(|situation| (situation.state(), situation.is_active()))
+            .collect::<Vec<_>>();
+        assert!(
+            states.contains(&(SituationState::Expired, false)),
+            "Planned / OutcomeUnknown 过后必须真的退场：{states:?}"
+        );
+        assert_eq!(
+            states
+                .iter()
+                .filter(|(state, _)| *state == SituationState::Expired)
+                .count(),
+            2,
+            "刚好两条过期：{states:?}"
+        );
+        assert!(
+            states.contains(&(SituationState::InProgress, true))
+                && states.contains(&(SituationState::Unknown, true)),
+            "转换表里没有 → Expired 的那两档必须原样留着：{states:?}"
+        );
     }
 
     #[test]

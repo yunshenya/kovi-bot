@@ -719,6 +719,19 @@ fn apply_scene_derivation(
     use yunxi_core::world_model::{
         SituationKind, SituationState, SituationStatus, SituationTransitionProposal,
     };
+    // 0. **先腾名额，再派生。** 会话情境在 `OutcomeUnknown`（下面第 2 步）之后不再
+    //    更新，而它一直算 Active：既占着该会话的作用域名额，又让下面那句 `already`
+    //    闩锁再也不为这个会话建新的会话情境——"已经聊过一轮"于是变成永久状态。
+    //    顺序不能反：放在派生之后的话，这一次调用里旧的刚被清掉、新的又因为
+    //    `already` 为真没建起来，白等一拍。
+    //
+    //    24 小时与 `FutureEvent` 那条到期口径一致：10 分钟不更新就不再是"正在聊"，
+    //    再过一天，这就只是一段早就结束的会话记录。
+    let _ = world.expire_stale_situations(
+        SituationKind::ConversationState,
+        chrono::Duration::hours(24),
+        now,
+    );
     // 1. Derive an active scene situation from the live scene, deduped by
     // (kind, conversation).
     let scene = world
@@ -2107,5 +2120,36 @@ mod tests {
             SituationState::OutcomeUnknown
         );
         assert!(world.situations()[0].is_active());
+
+        // **`OutcomeUnknown` 不会永久占位。** 它是 Active，于是下面那句 `already`
+        // 闩锁会让这个会话再也记不进新的会话情境；过了一天，维护该把它请出去并
+        // 立刻为仍然活跃的会话开一条新的——否则"已经聊过一轮"就是永久状态。
+        let much_later = now + chrono::Duration::hours(25);
+        apply_scene_derivation(&mut world, conversation_id, much_later).expect("release");
+        assert_eq!(
+            world
+                .situations()
+                .iter()
+                .filter(|situation| situation.state() == SituationState::Expired)
+                .count(),
+            1,
+            "过期的会话情境必须退场：{:?}",
+            world
+                .situations()
+                .iter()
+                .map(|situation| situation.state())
+                .collect::<Vec<_>>()
+        );
+        let live = world
+            .situations()
+            .iter()
+            .filter(|situation| situation.is_active())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            live.len(),
+            1,
+            "腾出来的名额该在同一次维护里被新的会话情境用上：{live:?}"
+        );
+        assert_eq!(live[0].state(), SituationState::InProgress);
     }
 }
