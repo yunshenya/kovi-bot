@@ -1466,6 +1466,10 @@ pub struct InitiativeSignals {
     pub idle: f32,
     /// 这件事发生在公开场合吗（公开会抬高社交风险）。
     pub public_audience: bool,
+    /// 她在这个公开场合有多自在（`0..=1`；宿主从"打扰这个场合要付多少代价"的反面
+    /// 折出来）。只被 [`Self::public_audience`] 为真时读到——`0.0` 是最保守的那一侧。
+    #[serde(default)]
+    pub comfort: f32,
     pub target: SpeakTarget,
     pub motive: ExpressionMotive,
     /// 宿主那把尺子：冲动（`0..=100`）低于它就不开口。
@@ -1489,6 +1493,7 @@ impl InitiativeSignals {
         familiarity: f32,
         idle: f32,
         public_audience: bool,
+        comfort: f32,
         target: SpeakTarget,
         motive: ExpressionMotive,
         minimum_salience: u8,
@@ -1500,6 +1505,7 @@ impl InitiativeSignals {
             ("curiosity", curiosity),
             ("familiarity", familiarity),
             ("idle", idle),
+            ("comfort", comfort),
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                 return Err(ExpressionConfigError::OutOfRange { field });
@@ -1512,6 +1518,7 @@ impl InitiativeSignals {
             familiarity,
             idle,
             public_audience,
+            comfort,
             target,
             motive,
             minimum_salience,
@@ -1534,6 +1541,9 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             familiarity: f32,
             idle: f32,
             public_audience: bool,
+            /// 旧载荷没有这一项：那时"公开场合自不自在"还没有人给读数。
+            #[serde(default)]
+            comfort: f32,
             target: SpeakTarget,
             motive: ExpressionMotive,
             /// 旧载荷没有这一项：那时"宿主的尺子"还在宿主自己的判定里。
@@ -1549,6 +1559,7 @@ impl<'de> Deserialize<'de> for InitiativeSignals {
             wire.familiarity,
             wire.idle,
             wire.public_audience,
+            wire.comfort,
             wire.target,
             wire.motive,
             wire.minimum_salience,
@@ -2102,7 +2113,13 @@ fn social_risk_of(
         Some(signals) => signals.familiarity,
         None => relation.map_or(0.0, |state| state.familiarity).max(0.0),
     };
-    let comfort = relation.map_or(0.0, |state| state.comfort).max(0.0);
+    // 主动那条路的"她在这个场合多自在"由**宿主读数**给（会话级：打扰这个场合要付
+    // 多少代价的反面）；入站那条路照旧取发言人的关系舒适度——那是它在群里的既有口径。
+    // 两条路读的都不是"她跟谁熟"（那是 `familiarity`），而是"在这个场合开口自不自在"。
+    let comfort = match &input.source {
+        ExpressionSource::Initiative(signals) => signals.comfort.clamp(0.0, 1.0),
+        ExpressionSource::Inbound { .. } => relation.map_or(0.0, |state| state.comfort).max(0.0),
+    };
 
     let public_audience = match &input.source {
         ExpressionSource::Inbound { event, .. } => received(event)

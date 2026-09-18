@@ -1,6 +1,5 @@
 use crate::proactive_chat::ProactiveChatManager;
 use crate::yunxi::bridge::CoreBridge;
-use kovi::RuntimeBot;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static IS_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) async fn get_or_create_proactive_manager_with_bridge(
-    bot: Arc<RuntimeBot>,
     bridge: Option<Arc<CoreBridge>>,
 ) -> Option<Arc<ProactiveChatManager>> {
     // 原子抢占启动权，避免群聊和私聊事件并发时创建两个循环。
@@ -29,7 +27,6 @@ pub(crate) async fn get_or_create_proactive_manager_with_bridge(
     };
     let manager = Arc::new(ProactiveChatManager::new_with_bridge(
         Arc::new(context),
-        bot,
         bridge,
     ));
 

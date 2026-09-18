@@ -239,9 +239,17 @@ impl<'de> Deserialize<'de> for ProspectiveSignal {
     }
 }
 
+/// **这次开口的落点读数**：落点是谁/哪儿，以及它此刻的样子。
+///
+/// 落点有两种形态，`person_id` 因此可选：
+///
+/// - `Some(person)`：**对人说**（私聊主动接触）。落点就是他，理由也挂在他名下。
+/// - `None`：**对一段会话说**（群里起个话头）。落点由事件作用域给，几条读数
+///   （熟悉度、记忆锚点、闲了多久）都是**这个场合的公共事实**——群聊那条本来就没有
+///   "落点是一个人"这回事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ProactiveCandidate {
-    person_id: PersonId,
+    person_id: Option<PersonId>,
     familiarity: u8,
     curiosity: u8,
     memory_salience: u8,
@@ -250,12 +258,18 @@ pub struct ProactiveCandidate {
     idle_hours: u16,
     prospective: Option<ProspectiveSignal>,
     delivery_available: bool,
+    /// 她在这个**公开场合**的自在程度（`0..=100`，与这个类型其余几项同一个刻度；
+    /// 宿主从"打扰这个场合要付多少代价"的反面折出来）。
+    ///
+    /// `None` = 没人给这个读数（私聊那条不涉及公开场合；旧宿主也没有这项）。
+    /// 给不出读数时判定按 `0` 算——**保守的那一侧是"这个场合不好插话"**。
+    venue_comfort: Option<u8>,
 }
 
 impl ProactiveCandidate {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        person_id: PersonId,
+        person_id: Option<PersonId>,
         familiarity: u8,
         curiosity: u8,
         memory_salience: u8,
@@ -280,7 +294,18 @@ impl ProactiveCandidate {
             idle_hours,
             prospective: None,
             delivery_available: true,
+            venue_comfort: None,
         })
+    }
+
+    /// 她在**这个公开场合**有多自在（`0..=1`）。
+    ///
+    /// 判错的方向很具体：给高了，她会在不好插话的群里贸然开口；给低了，她永远不
+    /// 在公开场合起话头。所以读数缺失时判定按 `0.0`（不好插话）算。
+    pub fn with_venue_comfort(mut self, comfort: u8) -> Result<Self, ProactiveValidationError> {
+        validate_score("venue_comfort", comfort)?;
+        self.venue_comfort = Some(comfort);
+        Ok(self)
     }
 
     #[must_use]
@@ -304,9 +329,16 @@ impl ProactiveCandidate {
         self
     }
 
+    /// 落点（对人说的那条）；`None` = 落点是一段会话，由事件作用域给。
     #[must_use]
-    pub const fn person_id(self) -> PersonId {
+    pub const fn person_id(self) -> Option<PersonId> {
         self.person_id
+    }
+
+    /// 她在这个公开场合有多自在（`0..=100`）；没有读数时 `None`。
+    #[must_use]
+    pub const fn venue_comfort(self) -> Option<u8> {
+        self.venue_comfort
     }
 
     #[must_use]
@@ -355,7 +387,9 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
-            person_id: PersonId,
+            /// 旧载荷总有这一项；群聊那条（落点是会话）没有。
+            #[serde(default)]
+            person_id: Option<PersonId>,
             familiarity: u8,
             curiosity: u8,
             memory_salience: u8,
@@ -364,6 +398,8 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             idle_hours: u16,
             prospective: Option<ProspectiveSignal>,
             delivery_available: bool,
+            #[serde(default)]
+            venue_comfort: Option<u8>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Self::new(
@@ -375,6 +411,11 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             wire.idle_hours,
         )
         .and_then(|candidate| candidate.with_wellbeing_salience(wire.wellbeing_salience))
+        .and_then(|candidate| {
+            wire.venue_comfort.map_or(Ok(candidate), |comfort| {
+                candidate.with_venue_comfort(comfort)
+            })
+        })
         .map(|candidate| {
             candidate
                 .with_prospective_signal(wire.prospective)
@@ -696,6 +737,12 @@ fn initiative_signals(
     target: crate::SpeakTarget,
     minimum_salience: u8,
 ) -> Result<InitiativeSignals, ProactiveValidationError> {
+    // 落点是**公开场合**（一段会话）时，公开性由落点本身决定，不需要宿主声明；
+    // 她在那儿自不自在则只有宿主知道（世界模型里"打扰这个场合要付多少代价"）。
+    let public_audience = matches!(target, crate::SpeakTarget::Conversation(_));
+    let comfort = candidate
+        .venue_comfort()
+        .map_or(0.0, |comfort| f32::from(comfort) / 100.0);
     let initiative_motive = match motive {
         ProactiveMotive::FollowUp => crate::ExpressionMotive::FollowUp,
         ProactiveMotive::CheckIn => crate::ExpressionMotive::CheckIn,
@@ -717,9 +764,8 @@ fn initiative_signals(
         unit(candidate.curiosity),
         unit(candidate.familiarity),
         (f32::from(candidate.idle_hours) / 72.0).clamp(0.0, 1.0),
-        // 候选本身不带会话类型：宿主那边的"公开场合"由它自己的投递面决定，
-        // 所以这里按私聊算（保守的那一侧是"更不容易开口"，不是反过来）。
-        false,
+        public_audience,
+        comfort,
         target,
         initiative_motive,
         // 宿主那把尺子由调用方给（见 `project_initiative`）：判定拿它跟冲动比，
@@ -917,7 +963,7 @@ mod tests {
 
     /// 一个"有理由"的候选：记忆锚点刚够门槛那一档。
     fn candidate(person_id: PersonId) -> ProactiveCandidate {
-        ProactiveCandidate::new(person_id, 70, 60, 60, 30, 24).expect("valid candidate")
+        ProactiveCandidate::new(Some(person_id), 70, 60, 60, 30, 24).expect("valid candidate")
     }
 
     /// **两条表达路径共用一套冲动、一张权重表、一组阈值。**
@@ -929,7 +975,7 @@ mod tests {
     fn both_expression_paths_read_the_same_drive_weights() {
         let tuning = ProactiveTuning::default();
         let candidate =
-            ProactiveCandidate::new(PersonId::new(), 70, 60, 60, 30, 24).expect("valid");
+            ProactiveCandidate::new(Some(PersonId::new()), 70, 60, 60, 30, 24).expect("valid");
 
         // 把"未闭合"那一项加重（其余等量减掉，保持归一）。
         let unresolved_heavy = crate::ExpressionWeights {
@@ -946,17 +992,14 @@ mod tests {
         };
 
         // 主动那条路：**理由由 `project_initiative` 给，冲动由同一套表达判定算**。
+        let target =
+            crate::SpeakTarget::Person(candidate.person_id().expect("对人说的那条总有落点"));
         let initiative_impulse = |weights| -> f32 {
             let expression =
                 crate::ExpressionSystem::new(parameters(weights)).expect("valid parameters");
-            let signals = project_initiative(
-                candidate,
-                tuning,
-                crate::SpeakTarget::Person(candidate.person_id()),
-                0,
-            )
-            .expect("valid tuning")
-            .expect("这个候选有理由");
+            let signals = project_initiative(candidate, tuning, target, 0)
+                .expect("valid tuning")
+                .expect("这个候选有理由");
             expression
                 .assess(
                     &crate::ExpressionInput {
@@ -1114,7 +1157,7 @@ mod tests {
     fn relationship_alone_never_creates_a_groundless_check_in() {
         let person = PersonId::new();
         let relationship_only =
-            ProactiveCandidate::new(person, 100, 100, 0, 0, 72).expect("valid candidate");
+            ProactiveCandidate::new(Some(person), 100, 100, 0, 0, 72).expect("valid candidate");
         assert_eq!(
             motive_of(relationship_only),
             None,
@@ -1131,10 +1174,11 @@ mod tests {
     fn curiosity_without_a_grounded_anchor_never_opens() {
         let person = PersonId::new();
         let ungrounded =
-            ProactiveCandidate::new(person, 70, 100, 0, 0, 72).expect("valid candidate");
+            ProactiveCandidate::new(Some(person), 70, 100, 0, 0, 72).expect("valid candidate");
         assert_eq!(motive_of(ungrounded), None);
         // 只给一个最小锚点（记忆显著度 1），好奇这一支就成立。
-        let grounded = ProactiveCandidate::new(person, 70, 100, 1, 0, 72).expect("valid candidate");
+        let grounded =
+            ProactiveCandidate::new(Some(person), 70, 100, 1, 0, 72).expect("valid candidate");
         assert_eq!(motive_of(grounded), Some(ProactiveMotive::Curiosity));
     }
 
@@ -1156,12 +1200,12 @@ mod tests {
 
         // 去掉关怀，回应与分享同时成立。
         let recent_and_memory =
-            ProactiveCandidate::new(PersonId::new(), 70, 60, 100, 100, 24).expect("valid");
+            ProactiveCandidate::new(Some(PersonId::new()), 70, 60, 100, 100, 24).expect("valid");
         assert_eq!(motive_of(recent_and_memory), Some(ProactiveMotive::React));
 
         // 只剩分享。
         let memory_only =
-            ProactiveCandidate::new(PersonId::new(), 70, 60, 100, 0, 24).expect("valid");
+            ProactiveCandidate::new(Some(PersonId::new()), 70, 60, 100, 0, 24).expect("valid");
         assert_eq!(motive_of(memory_only), Some(ProactiveMotive::Share));
     }
 }

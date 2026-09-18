@@ -93,7 +93,7 @@ static RELATION_STORE: OnceLock<Arc<PostgresRelationStore>> = OnceLock::new();
 ///
 /// 这两样以前都在 legacy 的 `MemoryManager` 里（`kovi_bot_personality` /
 /// `kovi_bot_proactive_state`）。2026-09-16 用户口径：它们是"她此刻的状态"，
-/// 该由 Core 独占，`proactive_chat` / `topic_generator` / `mood_system` 改读这里。
+/// 该由 Core 独占，`proactive_chat` / `mood_system` 改读这里。
 static BOT_STATE_STORE: OnceLock<Arc<bot_state::PostgresBotStateStore>> = OnceLock::new();
 static PROACTIVE_STATE_STORE: OnceLock<Arc<proactive_state_store::PostgresProactiveStateStore>> =
     OnceLock::new();

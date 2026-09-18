@@ -1,4 +1,4 @@
-//! 主动链路（`proactive_chat` / `topic_generator`）读 Core 的**一致性入口**。
+//! 主动链路（`proactive_chat`）读 Core 的**一致性入口**。
 //!
 //! 这一层存在的理由与其它 host 端口一样：把"宿主世界的编号（QQ 号）↔ Core 的
 //! person/conversation 作用域"以及"Core 里到底哪个字段是这条信息的真相"收在一处。
@@ -32,28 +32,14 @@ use yunxi_core::{
 /// 没有"主动"这个维度（也不该新增——那是宿主语义），所以用标签表达。
 pub const PROACTIVE_TAG: &str = "proactive";
 
-/// 用户档案快照记忆的标签（每条 person 作用域只有一条，按 id 幂等覆盖）。
-pub const PROFILE_TAG: &str = "profile";
 /// 会话摘要记忆的标签（同上）。
 pub const SUMMARY_TAG: &str = "summary";
-/// 记忆行上携带昵称的标签前缀。
-///
-/// **生产从来没有写过这个标签**（见 [`PeerContext::nickname`]）：名字实际写在记忆正文里
-/// （私聊行是 JSON 的 `"QQ昵称"`，群聊行是 `群名片=`/`QQ昵称=`）。留着这个常量是为了
-/// 兼容"万一有旧数据写过"的兜底读取，新代码不要往里写。
-pub const NICKNAME_TAG: &str = "nickname_qq:";
 
 /// 从一条私聊入站行里取出 QQ 昵称。
 ///
 /// 新格式是 JSON（`{"发送者":{"QQ昵称":"…"}}`）。这里不猜、不用正则：解析不出来就当
 /// 没有——名字读错比读不到更糟（会被当成"她就是这个人"）。
 #[must_use]
-pub fn private_line_nickname(content: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
-    let nickname = value.get("发送者")?.get("QQ昵称")?.as_str()?.trim();
-    (!nickname.is_empty()).then(|| nickname.to_string())
-}
-
 /// 主动链路能寻址到的两类对象。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerTarget {
@@ -64,14 +50,14 @@ pub enum PeerTarget {
 /// 一条可给主动模块用的记忆锚点。
 ///
 /// 它是 `Memory` 的**只读投影**，只保留主动判据真正读的字段（正文、时间、重要度、
-/// 标签、类型、是否主动消息）。不带 subject/context：那两个字段是 legacy 的寻址方式，
-/// 而现在作用域由调用方按 `PeerTarget` 解析好再查。
+/// 类型、是否主动消息——最后一项由标签折出来，标签本身不往外带）。不带
+/// subject/context：那两个字段是 legacy 的寻址方式，而现在作用域由调用方按
+/// `PeerTarget` 解析好再查。
 #[derive(Debug, Clone)]
 pub struct MessageAnchor {
     pub content: String,
     pub occurred_at: DateTime<Local>,
     pub importance: u8,
-    pub tags: Vec<String>,
     pub kind: MemoryKind,
     /// 这条是不是她自己主动发出去的开场白。
     pub proactive: bool,
@@ -284,7 +270,6 @@ impl PeerContext {
                     .with_timezone(&Local),
                 importance: u8::try_from(row.try_get::<i16, _>("importance")?).unwrap_or(0),
                 proactive: tags.iter().any(|tag| tag == PROACTIVE_TAG),
-                tags,
                 kind,
             });
         }
@@ -363,6 +348,32 @@ impl PeerContext {
         Ok(self.store.recall(&query).await?)
     }
 
+    /// 读一条"单一快照"记忆（`kind = 'profile'` + 指定标签那条）。
+    ///
+    /// 摘要与人物档案共用这一条：两者都是"每个作用域只有一条、按标签覆盖"的记录，
+    /// 差别只在标签。
+    async fn profile_content(&self, scope: MemoryScope, tag: &str) -> Result<Option<String>> {
+        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
+        let row = sqlx_core::query::query(
+            "SELECT content FROM yunxi_memories
+             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+               AND kind = 'profile'
+               AND tags @> $3::jsonb
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(serde_json::json!([tag]))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            use sqlx_core::row::Row;
+            row.try_get::<String, _>("content").map_err(Into::into)
+        })
+        .transpose()
+    }
+
     /// 会话摘要：单一记录，按作用域幂等覆盖。
     ///
     /// 用**确定性 id** 而不是"先查再插"：同一作用域只该有一条摘要，而"查到旧的就更新"
@@ -372,14 +383,6 @@ impl PeerContext {
             return Ok(None);
         };
         self.profile_content(scope, SUMMARY_TAG).await
-    }
-
-    /// person 作用域的档案快照（`profile` 标签那条）。
-    pub async fn profile(&self, target: PeerTarget) -> Result<Option<String>> {
-        let Some(scope) = self.scope_for(target).await? else {
-            return Ok(None);
-        };
-        self.profile_content(scope, PROFILE_TAG).await
     }
 
     /// 覆盖会话摘要（单一记录）。
@@ -421,113 +424,6 @@ impl PeerContext {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    /// 单条 Profile 记忆的正文（按标签取，按时间取最新的一条）。
-    ///
-    /// 走 SQL 而不是 `recall`：`recall` 要相关性排序，而这里要的是"这个作用域里
-    /// 带这个标签的那一条 Profile"——词面无关，用召回语义去要它只是在碰运气。
-    async fn profile_content(&self, scope: MemoryScope, tag: &str) -> Result<Option<String>> {
-        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
-        let row = sqlx_core::query::query(
-            "SELECT content FROM yunxi_memories
-             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-               AND kind = 'profile'
-               AND tags @> $3::jsonb
-             ORDER BY occurred_at DESC, id DESC
-             LIMIT 1",
-        )
-        .bind(scope_kind)
-        .bind(scope_id)
-        .bind(serde_json::json!([tag]))
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(|row| {
-            use sqlx_core::row::Row;
-            row.try_get::<String, _>("content").map_err(Into::into)
-        })
-        .transpose()
-    }
-
-    /// 昵称：从**最近的私聊入站行**里解析（`memory_writeback` 的私聊行是 JSON，
-    /// 带 `"QQ昵称"`）。
-    ///
-    /// 为什么不再读 `nickname_qq:` 标签：**全仓从来没有人写过那个标签**（标签订单来自
-    /// 理解模型的 `memory_tags`，提示词里从没要求它吐这个前缀），于是这个方法恒返回
-    /// `None`，主动链路的画像一直显示"昵称：（未知）"，给私聊记忆行写的 `QQ昵称` 也一直
-    /// 是空串（仓库自己的全仓评审记过这条，`docs/code-review-2026-09-16-full-tree.md`）。
-    /// 名字本来就在记忆正文里，直接读它，不要指望一个没人写的标签。
-    pub async fn nickname(&self, user_id: i64) -> Result<Option<String>> {
-        for content in self
-            .recent_contents(PeerTarget::User(user_id), TAG_SCAN_LIMIT)
-            .await?
-        {
-            if let Some(name) = private_line_nickname(&content) {
-                return Ok(Some(name));
-            }
-        }
-        // 兜底：旧数据里若真有人写过标签，仍然认（生产实测 0 行，留着不吃亏）。
-        Ok(self
-            .tag_values(PeerTarget::User(user_id), NICKNAME_TAG)
-            .await?
-            .into_iter()
-            .next())
-    }
-
-    /// 某个作用域里最近的记忆正文（新的在前）。
-    ///
-    /// 与 [`Self::tag_values`] 同源同序，只是读 `content` 而不是 `tags`：名字写在正文里。
-    async fn recent_contents(&self, target: PeerTarget, limit: usize) -> Result<Vec<String>> {
-        let Some(scope) = self.scope_for(target).await? else {
-            return Ok(Vec::new());
-        };
-        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
-        let rows = sqlx_core::query::query(
-            "SELECT content FROM yunxi_memories
-             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-             ORDER BY occurred_at DESC, id DESC
-             LIMIT $3",
-        )
-        .bind(scope_kind)
-        .bind(scope_id)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        use sqlx_core::row::Row;
-        rows.iter()
-            .map(|row| row.try_get::<String, _>("content").map_err(Into::into))
-            .collect()
-    }
-
-    async fn tag_values(&self, target: PeerTarget, prefix: &str) -> Result<Vec<String>> {
-        let Some(scope) = self.scope_for(target).await? else {
-            return Ok(Vec::new());
-        };
-        let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(scope);
-        let rows = sqlx_core::query::query(
-            "SELECT tags FROM yunxi_memories
-             WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-             ORDER BY occurred_at DESC, id DESC
-             LIMIT $3",
-        )
-        .bind(scope_kind)
-        .bind(scope_id)
-        .bind(TAG_SCAN_LIMIT as i64)
-        .fetch_all(&self.pool)
-        .await?;
-        use sqlx_core::row::Row;
-        let mut values = Vec::new();
-        for row in &rows {
-            for tag in tag_list(row.try_get("tags")?) {
-                if let Some(value) = tag.strip_prefix(prefix)
-                    && !value.trim().is_empty()
-                {
-                    values.push(value.to_string());
-                }
-            }
-        }
-        values.dedup();
-        Ok(values)
     }
 
     /// 把主体的用户标识解析成它属于谁——只在这一个意义上成功。
@@ -778,9 +674,6 @@ fn deterministic_singular_id(scope: MemoryScope, tag: &str) -> uuid::Uuid {
 /// 把内存和提示词一起撑长。硬上限放在这一层，调用方给多少都不会越界。
 const MAX_ANCHOR_LIMIT: usize = 128;
 
-/// 扫描标签（昵称/群名）时最多看多少行：昵称会改，取最近的非空值即可。
-const TAG_SCAN_LIMIT: usize = 32;
-
 /// 从 `yunxi_memories.tags` 里取标签列表；畸形（非数组）当空列表。
 ///
 /// 手改过或更老的行不该让整段历史读失败——同 `PostgresMemoryStore` 的容错口径。
@@ -837,29 +730,5 @@ mod tests {
         for (level, trust) in [(0_u8, -1.0_f32), (1, 0.0), (5, 4.0 / 9.0), (10, 1.0)] {
             assert_eq!(level_from_trust(trust), level, "trust={trust}");
         }
-    }
-
-    /// 私聊行的昵称解析：新格式（JSON）能取到；拿不到或为空就当没有。
-    ///
-    /// 这是主动链路画像"昵称"的唯一来源——它此前读一个全仓没人写过的标签，于是恒为
-    /// `None`，画像一直是"（未知）"。
-    #[test]
-    fn private_line_nickname_reads_the_json_line_only() {
-        let line = crate::yunxi::memory_writeback::private_inbound_line(123, "云深不知处", "在吗");
-        assert_eq!(
-            super::private_line_nickname(&line).as_deref(),
-            Some("云深不知处")
-        );
-
-        // 空昵称（线上那条断链曾写出空串）不算名字。
-        let empty = crate::yunxi::memory_writeback::private_inbound_line(123, "", "在吗");
-        assert_eq!(super::private_line_nickname(&empty), None);
-
-        // 不是 JSON、或形状不对：不猜。
-        assert_eq!(
-            super::private_line_nickname("[18:54:00] 群成员 QQ=1 称呼=\"甲\": 在吗"),
-            None
-        );
-        assert_eq!(super::private_line_nickname("随便一句"), None);
     }
 }

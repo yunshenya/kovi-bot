@@ -609,7 +609,7 @@ mod tests {
             .expect("valid context")
             .with_global_suppression(true, false);
         let candidate =
-            ProactiveCandidate::new(person_id, 70, 60, 80, 20, 26).expect("valid candidate");
+            ProactiveCandidate::new(Some(person_id), 70, 60, 80, 20, 26).expect("valid candidate");
         let tuning = ProactiveTuning::default();
 
         let payload = super::tick_event_payload(

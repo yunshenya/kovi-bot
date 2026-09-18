@@ -2005,12 +2005,15 @@ impl CognitiveRuntime {
                 judged_at: now,
             });
         };
-        // **作用域取那个人**：主动开口总是冲着某个具体的人去的，宿主那本按人的冷却
-        // 账、投递之后按人记的那本账都在这个作用域上（与并进回合之前的判定一致）。
-        // 会话作用域的续聊也按人判——候选带的正是那个人的读数。
-        let scope = crate::executive::ExecutiveScope::Person {
-            person_id: candidate.person_id(),
-        };
+        // **作用域跟着落点走**：对人说的那条记在**那个人**名下（宿主那本按人的冷却
+        // 账、投递之后按人记的那本账都在这个作用域上，与并进回合之前的判定一致）；
+        // 对会话说的一条记在**那段会话**名下——群聊那条的落点本来就是会话，把它记到
+        // 某个成员头上会让"这个群刚开过口"变成"这个人刚开过口"。
+        // **作用域跟着落点走**，而落点就是事件作用域：对人说的那条记在**那个人**
+        // 名下（宿主那本按人的冷却账、投递之后按人记的那本账都在这个作用域上），
+        // 对会话说的一条记在**那段会话**名下——群聊那条的落点本来就是会话，把它记到
+        // 某个成员头上会让"这个群刚开过口"变成"这个人刚开过口"。
+        let scope = crate::executive::ExecutiveScope::for_event(event);
         let verdict = self.executive.evaluate_expression(
             &scope,
             &crate::ExpressionRequest {
@@ -14707,11 +14710,13 @@ mod tests {
     async fn initiative_reads_her_real_state_instead_of_defaults() {
         let person_id = PersonId::new();
         let person = Owner::Person(person_id);
-        let candidate = crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 60, 20, 24)
-            .expect("valid candidate")
-            .with_prospective_signal(Some(
-                crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true).expect("valid signal"),
-            ));
+        let candidate =
+            crate::proactive::ProactiveCandidate::new(Some(person_id), 70, 60, 60, 20, 24)
+                .expect("valid candidate")
+                .with_prospective_signal(Some(
+                    crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true)
+                        .expect("valid signal"),
+                ));
 
         // 这一次开口的冲动：从规划器看到的那张发言单上读——判定给的数就在那里。
         let impulse_after = |loops: Arc<TestOpenLoopStore>| async move {
@@ -14811,12 +14816,12 @@ mod tests {
             || crate::proactive::ProactiveContext::new(100, 0, 0).expect("valid context");
         // 一个什么信号都没有的人：五条动机一条都不成立（好奇不算理由，得有锚点）。
         let ungrounded = || {
-            crate::proactive::ProactiveCandidate::new(person_id, 0, 0, 0, 0, 0)
+            crate::proactive::ProactiveCandidate::new(Some(person_id), 0, 0, 0, 0, 0)
                 .expect("valid candidate")
         };
         // 到点且没做完的跟进：最硬的那条理由。
         let grounded = || {
-            crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 80, 40, 26)
+            crate::proactive::ProactiveCandidate::new(Some(person_id), 70, 60, 80, 40, 26)
                 .expect("valid candidate")
                 .with_prospective_signal(Some(
                     crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true)
@@ -14965,7 +14970,7 @@ mod tests {
                 .with_global_suppression(cooldown, limit)
         };
         let grounded = || {
-            crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 80, 40, 26)
+            crate::proactive::ProactiveCandidate::new(Some(person_id), 70, 60, 80, 40, 26)
                 .expect("valid candidate")
                 .with_prospective_signal(Some(
                     crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true)
@@ -15017,7 +15022,7 @@ mod tests {
         assert_eq!(
             run(
                 context(100, 0, 0, false, false),
-                crate::proactive::ProactiveCandidate::new(person_id, 0, 0, 0, 0, 0)
+                crate::proactive::ProactiveCandidate::new(Some(person_id), 0, 0, 0, 0, 0)
                     .expect("valid candidate"),
                 None
             )
@@ -15082,6 +15087,154 @@ mod tests {
         );
     }
 
+    /// 一条**会话作用域**、带读数的 tick（群聊那条：落点是一段会话）。
+    fn group_initiative_tick(
+        conversation_id: ConversationId,
+        context: crate::proactive::ProactiveContext,
+        candidate: crate::proactive::ProactiveCandidate,
+    ) -> WorldEvent {
+        WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(crate::AutonomousConversationTickEvent {
+                conversation_kind: Some(ConversationKind::Group),
+                person_id: None,
+                claim_token: None,
+                context: Some(context),
+                candidate: Some(candidate),
+                tuning: Some(crate::ProactiveTuning::default()),
+            }),
+        )
+    }
+
+    /// **判定的账记在落点上，不是记在某个成员头上。**
+    ///
+    /// 落点有两种：对人说（私聊主动接触）记在那个人名下，对会话说（群里起话头）记在
+    /// 那段会话名下。判错的方向很具体——把群那条记到候选里偶然带上的人头上，会让
+    /// "这个群刚开过口"变成"这个人刚开过口"：群被问第二次时，冷却根本没生效。
+    #[tokio::test]
+    async fn initiative_ticks_land_on_the_scope_they_came_in_on() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let context = || crate::proactive::ProactiveContext::new(100, 0, 0).expect("valid context");
+        let candidate = || {
+            crate::proactive::ProactiveCandidate::new(None, 70, 60, 80, 40, 26)
+                .expect("valid candidate")
+                .with_venue_comfort(80)
+                .expect("valid comfort")
+        };
+        let speak = |marks: &[crate::ExecutiveScope]| {
+            let executive = crate::ExecutiveController::new(crate::ExecutivePolicy {
+                expression: crate::executive::ExpressionPolicy {
+                    cooldown: std::time::Duration::from_secs(3_600),
+                    daily_limit: None,
+                    ..crate::executive::ExpressionPolicy::standard()
+                },
+                ..crate::ExecutivePolicy::default()
+            })
+            .expect("valid policy");
+            for scope in marks {
+                executive.record_expression(scope, Utc::now());
+            }
+            async move {
+                let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                    RuntimeConfig::default(),
+                    CoreServices::new(Arc::new(FakeModel)),
+                )
+                .expect("runtime builds");
+                let (model, calls, seen) = RecordingModel::new();
+                runtime = runtime.with_planner(Planner::from_model(model));
+                runtime.set_executive(executive);
+                runtime
+                    .process_event_with_planner_and_actions(
+                        group_initiative_tick(conversation_id, context(), candidate()),
+                        &ActionArbiter::new(ActionArbiterConfig::default()),
+                        &FakeActionPort,
+                    )
+                    .await
+                    .expect("turn runs");
+                let _ = person_id;
+                (
+                    calls.load(Ordering::SeqCst),
+                    seen.lock()
+                        .expect("planner input recorder lock")
+                        .last()
+                        .and_then(|input| input.expression.clone()),
+                )
+            }
+        };
+
+        // 1. 没有冷却：这一轮到模型，而且发言单的落点是**那段会话**。
+        let (calls, brief) = speak(&[]).await;
+        assert_eq!(calls, 1, "群里有理由时该真的想一想");
+        let brief = brief.expect("这一轮该带着表达发言单进规划");
+        assert_eq!(
+            brief.target(),
+            crate::SpeakTarget::Conversation(conversation_id),
+            "群聊那条的落点是会话"
+        );
+
+        // 2. 那段会话刚开过口：冷却生效，一次模型调用都不花。
+        let (calls, _) = speak(&[crate::ExecutiveScope::Conversation { conversation_id }]).await;
+        assert_eq!(calls, 0, "这个群刚开过口，就不该再问一次");
+
+        // 3. 冷却是**别人名下**的：不该拦住这个群。
+        let (calls, _) = speak(&[crate::ExecutiveScope::Person { person_id }]).await;
+        assert_eq!(calls, 1, "按人记的冷却不该挡住对会话说的一条");
+    }
+
+    /// **公开场合的风险用宿主给的读数**，而不是没人给就按"公开=最危险"算。
+    ///
+    /// 同一个理由、同一段会话，只改"她在那儿自不自在"这一个读数：自在 = 公开暴露
+    /// 那一项为 0，不自在 = 顶到 1，冲动必须跟着动。这条读数在真实宿主里来自世界模型
+    /// 的"打扰这个场合要付多少代价"（反过面就是自在程度）。
+    #[tokio::test]
+    async fn public_venue_risk_reads_the_hosts_comfort_reading() {
+        let conversation_id = ConversationId::new();
+        let impulse_at = |comfort: u8| {
+            let candidate = crate::proactive::ProactiveCandidate::new(None, 70, 60, 80, 40, 26)
+                .expect("valid candidate")
+                .with_venue_comfort(comfort)
+                .expect("valid comfort");
+            let event = group_initiative_tick(
+                conversation_id,
+                crate::proactive::ProactiveContext::new(100, 0, 0).expect("valid context"),
+                candidate,
+            );
+            async move {
+                let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                    RuntimeConfig::default(),
+                    CoreServices::new(Arc::new(FakeModel)),
+                )
+                .expect("runtime builds");
+                let (model, _calls, seen) = RecordingModel::new();
+                runtime = runtime.with_planner(Planner::from_model(model));
+                runtime
+                    .process_event_with_planner_and_actions(
+                        event,
+                        &ActionArbiter::new(ActionArbiterConfig::default()),
+                        &FakeActionPort,
+                    )
+                    .await
+                    .expect("turn runs");
+                seen.lock()
+                    .expect("planner input recorder lock")
+                    .last()
+                    .and_then(|input| input.expression.clone())
+                    .expect("这一轮该带着表达发言单进规划")
+                    .impulse()
+            }
+        };
+
+        let at_ease = impulse_at(100).await;
+        let uneasy = impulse_at(0).await;
+        assert!(
+            at_ease > uneasy,
+            "同一个理由，她在那儿的自在程度该影响公开开口的冲动：{uneasy} -> {at_ease}"
+        );
+    }
+
     /// **宿主那把尺子仍在判定里，而且只比一次。**
     ///
     /// `ProactiveContext::minimum_salience` 原本由宿主在自己的判定函数末尾拿来比，
@@ -15092,7 +15245,7 @@ mod tests {
     async fn the_hosts_salience_ruler_still_gates_the_initiative_turn() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
-        let candidate = crate::proactive::ProactiveCandidate::new(person_id, 70, 0, 80, 0, 0)
+        let candidate = crate::proactive::ProactiveCandidate::new(Some(person_id), 70, 0, 80, 0, 0)
             .expect("valid candidate");
         // 先量一次冲动：它就是这条路上"宿主那把尺子"要量的那个数。
         let signals = crate::proactive::project_initiative(

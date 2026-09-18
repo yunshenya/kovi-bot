@@ -132,17 +132,76 @@ impl PeerSignals {
 /// 唯一理由是喂给宿主的专用判定 API，而那条路已经并进回合、整条删掉了。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrivateReachOutReadings {
+    /// 这次开口冲着谁。**私聊主动那条的落点始终是一个人**，所以它单独带着，
+    /// 而不是从候选里掏（群聊那条的候选没有落点人）。
+    pub(crate) person_id: PersonId,
     pub(crate) context: ProactiveContext,
     pub(crate) candidate: ProactiveCandidate,
     pub(crate) tuning: ProactiveTuning,
 }
 
-impl PrivateReachOutReadings {
-    /// 这次开口冲着谁（候选自己带着它，投影时已经解析成 Core 的人）。
-    #[must_use]
-    pub(crate) const fn person_id(self) -> PersonId {
-        self.candidate.person_id()
-    }
+/// **一次群聊开口要挂在 tick 事件上的三样读数。**
+///
+/// 与私聊那份的区别只有一个：**落点是一段会话，所以没有 `person_id`**。几条读数都是
+/// 这个场合的公共事实——群最近的锚点、这个群闲了多久、以及"打扰这个群要付多少代价"
+/// （世界模型给的场合读数，反过面就是她在那儿自不自在）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupReachOutReadings {
+    pub(crate) context: ProactiveContext,
+    pub(crate) candidate: ProactiveCandidate,
+    pub(crate) tuning: ProactiveTuning,
+}
+
+/// 把"这个群此刻的样子 + 它最近发生了什么"折成 Core 的读数。
+///
+/// `venue_comfort`（`0..=100`）是宿主的**场合读数**：世界模型说"打扰这个群要付多少
+/// 代价"，它的反面就是她在这儿开口有多自在。它同时进两项——熟悉度（社交需求与陌生感）
+/// 与公开暴露（这个场合有多扎眼）：对一段会话说，这两件事本来就是同一份事实的两个
+/// 名字。世界模型没开、或这个群没有场景行时给 `0`（保守的那一侧：按"不好插话"算）。
+///
+/// 与私聊那份一样：**它只做投影**，不判定、不发模型。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_group_reach_out(
+    personality: &BotPersonality,
+    memories: &[MessageAnchor],
+    now: DateTime<Local>,
+    system_load: u8,
+    gates: HostGateReadings,
+    venue_comfort: u8,
+    tuning: ProactiveTuning,
+) -> Result<GroupReachOutReadings, ProactiveValidationError> {
+    let signals = project_signals(memories, now);
+    // "这个群闲了多久"＝上一条真人消息到现在；没有锚点（读不到记忆）时按 0 算——
+    // "读不到"不等于"闲了很久"，宁可不动这一项。
+    let idle_hours = memories
+        .iter()
+        .map(|memory| {
+            now.signed_duration_since(memory.occurred_at)
+                .num_hours()
+                .max(0)
+        })
+        .min()
+        .unwrap_or(0)
+        .min(i64::from(u16::MAX)) as u16;
+    let candidate = ProactiveCandidate::new(
+        None,
+        venue_comfort.min(100),
+        blend_curiosity(0, personality.curiosity_level),
+        signals.memory_salience,
+        signals.recent_event_salience,
+        idle_hours,
+    )?
+    .with_venue_comfort(venue_comfort.min(100))?;
+    let social_energy = ((u16::from(personality.energy_level.min(10))
+        + u16::from(personality.social_confidence.min(10)))
+        * 5) as u8;
+    let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?
+        .with_global_suppression(gates.cooldown_active, gates.daily_limit_reached);
+    Ok(GroupReachOutReadings {
+        context,
+        candidate,
+        tuning,
+    })
 }
 
 /// 把"这个人此刻的样子 + 他名下最近的记忆锚点"折成 Core 的读数。
@@ -181,7 +240,7 @@ pub(crate) fn project_private_reach_out(
     let familiarity = peer.relationship_level.min(10) * 10;
     let wellbeing_salience = yunxi_core::CheckInTuning::default().salience(familiarity, idle_hours);
     let candidate = ProactiveCandidate::new(
-        person_id,
+        Some(person_id),
         familiarity,
         blend_curiosity(situational_curiosity, personality.curiosity_level),
         signals.memory_salience,
@@ -197,6 +256,7 @@ pub(crate) fn project_private_reach_out(
     let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?
         .with_global_suppression(gates.cooldown_active, gates.daily_limit_reached);
     Ok(PrivateReachOutReadings {
+        person_id,
         context,
         candidate,
         tuning,
@@ -283,7 +343,6 @@ mod tests {
             content: content.to_string(),
             occurred_at: now - Duration::hours(24),
             importance,
-            tags: Vec::new(),
             kind: MemoryKind::Conversation,
             proactive: false,
         }
@@ -409,6 +468,56 @@ mod tests {
         .expect("valid projection");
         assert_eq!(request.candidate.memory_salience(), 0);
         assert_eq!(request.candidate.recent_event_salience(), 0);
+    }
+
+    /// **群聊那条的读数：落点是一段会话，不是某个人。**
+    ///
+    /// 两个判据都钉在这里：候选**没有落点人**（带着一个人会让判定把账记到某个成员头上），
+    /// 以及场合读数同时进"熟悉度"与"公开场合自在一档"——对一段会话说，这两件事本来就是
+    /// 同一份事实的两个名字。宿主给的 `venue_comfort` 写错方向（该给代价却给了自在）
+    /// 不会报错，只会让群里开口的频率悄悄反过来。
+    #[test]
+    fn group_projection_has_no_landing_person_and_carries_the_venue_reading() {
+        let now = Local::now();
+        let memories = vec![
+            old_memory(now, "群里刚说完周末要去爬山，问有没有人一起", 70),
+            memory(now, "另一个话题", 20),
+        ];
+        let readings = super::project_group_reach_out(
+            &personality(),
+            &memories,
+            now,
+            0,
+            HostGateReadings {
+                cooldown_active: false,
+                daily_limit_reached: false,
+            },
+            80,
+            ProactiveTuning::default(),
+        )
+        .expect("valid projection");
+
+        assert_eq!(
+            readings.candidate.person_id(),
+            None,
+            "群聊那条的落点是一段会话，没有落点人"
+        );
+        assert_eq!(readings.candidate.venue_comfort(), Some(80));
+        assert_eq!(
+            readings.candidate.familiarity(),
+            80,
+            "场合读数同时进熟悉度（对一段会话说，熟不熟与好不好插话是同一件事）"
+        );
+        assert_eq!(
+            readings.candidate.memory_salience(),
+            70,
+            "公开锚点进记忆显著度"
+        );
+        assert_eq!(
+            readings.candidate.idle_hours(),
+            24,
+            "闲了多久＝群里最近一条锚点到现在"
+        );
     }
 
     /// 配置默认值必须与 Core 的默认判据表逐项一致。

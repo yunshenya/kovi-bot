@@ -2281,7 +2281,7 @@ mod tests {
                     .with_global_suppression(true, false),
             ),
             candidate: Some(
-                ProactiveCandidate::new(person_id, 70, 60, 80, 20, 26)
+                ProactiveCandidate::new(Some(person_id), 70, 60, 80, 20, 26)
                     .expect("valid candidate")
                     .with_wellbeing_salience(55)
                     .expect("valid wellbeing salience"),

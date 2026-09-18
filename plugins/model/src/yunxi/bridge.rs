@@ -1334,6 +1334,38 @@ impl CoreBridge {
             .map(|admission| (event_id, admission))
     }
 
+    /// **提交一次群聊开口**：落点是**一段会话说的话**，不是某个人。
+    ///
+    /// 与私聊那条同一个事件种类、同一个判定点，差在作用域：会话作用域 + 没有落点人
+    /// （读数里的候选本身也不带人）。投递仍然走正常队列/规划/仲裁/投递——群里那句话
+    /// 因此和她的任何一条可见回复同路，执行层那本冷却与配额也终于看得见它。
+    pub(crate) async fn submit_group_reach_out_tick(
+        &self,
+        conversation_id: ConversationId,
+        readings: super::autonomous::AutonomousTickReadings,
+    ) -> Result<(yunxi_core::EventId, Admission), yunxi_core::SubmitError> {
+        let event = WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation { conversation_id },
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(
+                yunxi_core::AutonomousConversationTickEvent {
+                    conversation_kind: Some(ConversationKind::Group),
+                    person_id: None,
+                    claim_token: None,
+                    context: readings.context,
+                    candidate: readings.candidate,
+                    tuning: readings.tuning,
+                },
+            ),
+        );
+        let event_id = event.id();
+        self.runtime
+            .submit(event)
+            .await
+            .map(|admission| (event_id, admission))
+    }
+
     /// **提交一次私聊主动接触**：落点是**一个人**，不是一段会话。
     ///
     /// 与自主续聊那条共用一个事件种类（两者都是"宿主给她的一个开口机会，没有新入站
@@ -3686,7 +3718,12 @@ impl KoviCoreObserver<'_> {
         // 交回来（`report.initiative`），宿主据此回填自己那本账（冷却、配额）与那条
         // `proactive` 记忆——投递由 Core 做，而账本归宿主。没有登记的那一轮
         // （自主续聊、别人的回合）在这里是空操作。
-        crate::proactive_chat::settle_reach_out_turn(event.id(), report.initiative.as_ref()).await;
+        crate::proactive_chat::settle_reach_out_turn(
+            event.id(),
+            report.initiative.as_ref(),
+            &report.delivered_replies,
+        )
+        .await;
         match &report.outcome {
             yunxi_core::TurnOutcome::Planned { plan, actions } => {
                 if let Some(observation) = report.observed.as_ref() {

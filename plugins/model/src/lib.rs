@@ -107,7 +107,6 @@ pub async fn unlink_yunxi_identity(platform: &str, external_id: &str) -> anyhow:
 mod utils;
 // 记忆管理系统
 // 话题生成器
-pub mod topic_generator;
 // 情绪系统
 pub mod mood_system;
 // 主动聊天功能
@@ -885,10 +884,9 @@ async fn main() {
             }
         }
     });
-    if proactive_chat::startup::get_or_create_proactive_manager_with_bridge(
-        Arc::clone(&proactive_bot),
-        Some(Arc::clone(&yunxi_bridge)),
-    )
+    if proactive_chat::startup::get_or_create_proactive_manager_with_bridge(Some(Arc::clone(
+        &yunxi_bridge,
+    )))
     .await
     .is_some()
     {

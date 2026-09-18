@@ -1952,25 +1952,6 @@ fn compact_incident_text(value: &str, max_chars: usize, empty: &str) -> String {
     }
 }
 
-pub(crate) fn proactive_roleplay_prompt(is_group: bool) -> String {
-    let prompt = config::get().prompt().clone();
-    let base_prompt = if is_group {
-        prompt.group_prompt()
-    } else {
-        prompt.direct_prompt()
-    };
-    let roleplay_guard = if is_group {
-        HUMAN_ROLEPLAY_GUARD
-    } else {
-        PRIVATE_HUMAN_ROLEPLAY_GUARD
-    };
-    // 主动消息同样是"她在群里/私聊里说话"，口气跟普通回合完全一致。
-    let style = crate::model::chat_style::HUMAN_CHAT_STYLE;
-    format!(
-        "{base_prompt}\n\n{style}\n\n{roleplay_guard}\n\n主动聊天：只写一条可以原样发送的自然聊天正文。宿主负责判断是否发送、消息数量、时机和主动理由；不要输出 JSON、字段名、协议标记、舞台动作、分析或实现细节。没有真实想说的内容时保持空白。"
-    )
-}
-
 fn append_recall_history_notice(
     messages: &mut Vec<BotMemory>,
     recalled_messages: &[RecentBotMessage],

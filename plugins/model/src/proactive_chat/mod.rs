@@ -13,18 +13,15 @@
 //! 只决定"这一轮要不要去问、问谁"——那是它独有的事实：谁最近有动静、它自己的账本
 //! 许不许。
 //!
-//! 群聊那条（[`ProactiveChatManager::initiate_group_chat`]）仍然是宿主直接发一条
-//! 消息：它没有"落点是一个人"这个结构，也不参与动机判定，全仓口径见方案文档 §3。
+//! 群聊那条（[`ProactiveChatManager::initiate_group_chat`]）同样是"问 Core"：它提交的
+//! 是一条**会话作用域**的 tick，读数里没有落点人（几条读数都是这个场合的公共事实），
+//! 措辞由规划器给。三个开口入口——私聊找人、会话续聊、群里起话头——因此共用同一个
+//! 判定点。
 
 use crate::group_access;
-use crate::model::{
-    MessageDestination, OutgoingSource, TrackedSendError, send_tracked_message_with_revalidation,
-};
-use crate::topic_generator::TopicGenerator;
 use crate::yunxi;
 use crate::yunxi::autonomous::AutonomousTickReadings;
 use crate::yunxi::bridge::CoreBridge;
-use crate::yunxi::delivery::ReachOutDeliveryOutcome;
 use crate::yunxi::peer_context::{
     ACTIVITY_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_3, PeerContext, PeerTarget,
     TRUST_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_2,
@@ -32,7 +29,6 @@ use crate::yunxi::peer_context::{
 use anyhow::Result;
 use chrono::Local;
 use kovi::tokio::time::sleep;
-use kovi::{Message, RuntimeBot};
 use rand::RngExt;
 use rand::prelude::IndexedRandom;
 use std::collections::HashMap;
@@ -83,16 +79,42 @@ pub mod startup;
 /// 动机子配额）与那条 `proactive` 记忆必须按"真的投出去了"来回填——那是并进回合
 /// 之前就在的语义。事件 id 是两次之间的唯一关联：提交时登记，回合结束时结算。
 struct PendingReachOut {
-    /// Core 的人（对拍用：回报的落点必须还是他）。
-    person_id: PersonId,
-    /// 宿主的编号（那本限频账与记忆都按它记）。
-    user_id: i64,
-    /// 主人那条专用的决策键；普通私聊为 `None`。
+    /// 这次开口落在哪：私聊的某个人，或者某个群。
+    landing: ReachOutLanding,
+    /// 对人说的那条：Core 那个人的身份（结算时对拍用）；群聊那条为 `None`。
+    person_id: Option<PersonId>,
+    /// 主人那条专用的决策键；其余为 `None`。
     decision_key: Option<String>,
     /// 她因为哪个念头开的口（投递成功后标记"用过了"）。
     mind_reference: Option<yunxi::MindProactiveReference>,
-    /// 观测与日志用的目标标识（`private:{user}`）。
-    target: String,
+}
+
+/// 一次主动开口的落点（宿主侧编号：QQ 号或群号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReachOutLanding {
+    Private(i64),
+    Group(i64),
+}
+
+impl ReachOutLanding {
+    /// 限频账本的作用域（与 `target_state_key` 的 `scope` 同一个词）。
+    const fn scope(self) -> &'static str {
+        match self {
+            Self::Private(_) => "private",
+            Self::Group(_) => "group",
+        }
+    }
+
+    const fn subject_id(self) -> i64 {
+        match self {
+            Self::Private(id) | Self::Group(id) => id,
+        }
+    }
+
+    /// 观测与日志用的目标标识。
+    fn target(self) -> String {
+        format!("{}:{}", self.scope(), self.subject_id())
+    }
 }
 
 /// 还没有回音的主动接触，按事件 id 索引。
@@ -152,66 +174,124 @@ async fn record_proactive_event(
     Ok(())
 }
 
-/// **一次主动接触的结算**（Core 的回合把它交回来）。
+/// **一次主动开口的结算**（Core 的回合把它交回来）。
 ///
-/// 三条判据合起来才是"真的开了口"：这一轮是我们提交的那条主动接触、Core 报回来
-/// 一条已经投递的接触、而且宿主还留着它的登记。缺任何一条都什么都不做——
+/// 判据分两种落点，因为两件事本来就不同：
+///
+/// - **对人说的**（私聊主动接触）：Core 报回来一条真的投出去的接触，`Delivered` 与
+///   "结果不明"**都算试过了**——后者不吃冷却就会被立刻重放，对方收到两条；但只有
+///   送达才落记忆。
+/// - **对会话说的一条**（群聊起话头）：它是**这一轮的产出**，所以看"这一轮真的说出去
+///   了吗"（`TurnReport::delivered_replies`）。
+///
 /// 沉默的一轮**不吃冷却也不吃配额**，这与并进回合之前逐字相同。
-///
-/// 记账用的动机以 Core 报回来的为准：它就是判定里成立的那一条。
 pub(crate) async fn settle_reach_out_turn(
     event_id: EventId,
     outcome: Option<&yunxi_core::InitiativeTurnOutcome>,
+    delivered_replies: &[String],
 ) {
     let Some(pending) = take_pending_reach_out(event_id) else {
         return;
     };
-    let Some(outcome) = outcome else {
-        // Core 判了沉默（或这一轮根本没走到规划）：宿主那本账一个数字都不动。
+    let landing = pending.landing;
+    let Some((delivery, motive)) = reach_out_delivery(&pending, outcome, delivered_replies) else {
         return;
     };
-    if outcome.person_id != pending.person_id {
-        // 登记与回报不是同一个人：宁可这一轮不记账，也不能把冷却记到别人头上。
-        kovi::log::warn!(
-            "Yunxi proactive reach-out settlement skipped: reported person does not match the submission"
-        );
-        return;
-    }
-    // **两种结局都吃掉冷却与配额**：结果不明的那一次如果放过去，下一次检查会立刻
+    let target = landing.target();
+    // **两种"试过了"都吃掉冷却与配额**：结果不明的那一次如果放过去，下一次检查会立刻
     // 再来一次，对方可能收到两条。所以账先记，再分"要不要留下痕迹"。
-    let keys = sent_state_keys(target_state_key("private", pending.user_id), outcome.motive);
+    let target_key = target_state_key(landing.scope(), landing.subject_id());
+    let keys = match motive {
+        Some(motive) => sent_state_keys(target_key, motive),
+        // 群聊那条没有动机归属：与并进回合之前一样只记全局与目标两笔。
+        None => vec![GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
+    };
     if let Err(error) =
         record_proactive_event(pending.decision_key.as_deref(), &keys, Local::now()).await
     {
-        kovi::log::warn!(
-            "Yunxi proactive state update failed after a delivered reach-out: {error}"
-        );
+        kovi::log::warn!("Yunxi proactive state update failed after a reach-out: {error}");
     }
-    if !outcome.confirms_delivery() {
+    let ReachOutDelivery::Delivered(line) = delivery else {
         return;
+    };
+    if let Some(motive) = motive {
+        ProactiveOutcome::Spoke(motive).record(&target);
     }
-    ProactiveOutcome::Spoke(outcome.motive).record(&pending.target);
     if let Some(reference) = pending.mind_reference {
         yunxi::mark_mind_proactive_used(reference);
     }
-    let Some(line) = outcome.delivered.as_deref() else {
-        return;
-    };
     let Some(context) = PeerContext::from_runtime() else {
         return;
     };
-    // 主动开口留下的记忆：**低重要度 + `proactive` 标签**。标签是关键——她自己说过
-    // 的话不是"新事实"，不能再被拿来当下一轮开口的理由（见 `is_grounded_memory`）。
-    if let Err(error) = context
-        .append_proactive_line(
-            PeerTarget::User(pending.user_id),
-            &format!("主动关心: {line}"),
-            PROACTIVE_IMPORTANCE,
-        )
-        .await
-    {
-        kovi::log::warn!("Yunxi proactive memory line failed: {error}");
+    match (landing, line) {
+        // 群聊那条：她自己起的话头，没有动机可归属（观测只按动机分私聊那条）。
+        (ReachOutLanding::Group(group_id), Some(line)) => {
+            if let Err(error) = context
+                .append_proactive_line(PeerTarget::Group(group_id), &line, PROACTIVE_IMPORTANCE)
+                .await
+            {
+                kovi::log::warn!("Yunxi proactive memory line failed: {error}");
+            }
+        }
+        (ReachOutLanding::Private(user_id), Some(line)) => {
+            // 主动开口留下的记忆：**低重要度 + `proactive` 标签**。标签是关键——她自己
+            // 说过的话不是"新事实"，不能再被拿来当下一轮开口的理由（见 `is_grounded_memory`）。
+            if let Err(error) = context
+                .append_proactive_line(
+                    PeerTarget::User(user_id),
+                    &format!("主动关心: {line}"),
+                    PROACTIVE_IMPORTANCE,
+                )
+                .await
+            {
+                kovi::log::warn!("Yunxi proactive memory line failed: {error}");
+            }
+        }
+        (_, None) => {}
     }
+}
+
+/// **这次开口算不算"试过了"**，两种落点的判据不同（结算唯一的分叉处）。
+///
+/// 抽成纯函数是为了能单测：判错的方向很具体——把群那条按"对人说的接触"判，它就永远
+/// 记不上账（群聊那条的回报里没有 `initiative`）；把对人说的那条按"本轮产出"判，
+/// 集结果不明的那次就会被立刻重放，对方收到两条。
+fn reach_out_delivery(
+    pending: &PendingReachOut,
+    outcome: Option<&yunxi_core::InitiativeTurnOutcome>,
+    delivered_replies: &[String],
+) -> Option<(ReachOutDelivery, Option<yunxi_core::ProactiveMotive>)> {
+    match (pending.person_id, outcome) {
+        (Some(expected), Some(outcome)) => {
+            if outcome.person_id != expected {
+                // 登记与回报不是同一个人：宁可这一轮不记账，也不能把冷却记到别人头上。
+                kovi::log::warn!(
+                    "Yunxi proactive reach-out settlement skipped: reported person does not match the submission"
+                );
+                return None;
+            }
+            let delivery = if outcome.confirms_delivery() {
+                ReachOutDelivery::Delivered(outcome.delivered.clone())
+            } else {
+                ReachOutDelivery::Indeterminate
+            };
+            Some((delivery, Some(outcome.motive)))
+        }
+        // 对人说的那条没有回报 = Core 判了沉默：这一轮什么都没发生。
+        (Some(_), None) => None,
+        // 对会话说的一条：看"这一轮真的说出去了吗"。
+        (None, _) => delivered_replies
+            .first()
+            .map(|line| (ReachOutDelivery::Delivered(Some(line.clone())), None)),
+    }
+}
+
+/// 一次主动开口的投递结局（结算内部用）。
+enum ReachOutDelivery {
+    /// 平台确实收了 → 那句话本身（群聊那条可能拿不到正文）。
+    Delivered(Option<String>),
+    /// 跨过了不可逆边界，但说不清收没收到。
+    Indeterminate,
 }
 
 use observation::{ProactiveBlock, ProactiveGate, ProactiveOutcome};
@@ -224,14 +304,6 @@ pub(crate) const GLOBAL_PROACTIVE_STATE_KEY: &str = "proactive:global";
 /// 一档（`memory_writeback` 的普通对话是 40，沉默回合更低）。它不该压过真实对话。
 /// 主动接触留下的记忆：明显低于 Core 的保护阈值，属于"该自然老去"的那一档。
 const PROACTIVE_IMPORTANCE: u8 = yunxi_core::MEMORY_PROTECTED_IMPORTANCE.saturating_sub(40);
-
-fn prepared_grace_duration(configured_ms: u64) -> Duration {
-    if configured_ms == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(configured_ms.clamp(300, 1_000))
-    }
-}
 
 fn target_state_key(scope: &str, subject_id: i64) -> String {
     format!("proactive:{scope}:{subject_id}")
@@ -293,29 +365,19 @@ async fn configured_owner_target() -> Option<i64> {
 pub struct ProactiveChatManager {
     /// Core 的一致性读入口（作用域解析、关系、档案、最近记忆、群活跃度）。
     context: Arc<PeerContext>,
-    /// 话题生成器，用于生成个性化话题
-    topic_generator: TopicGenerator,
-    /// 机器人实例，用于发送消息
-    bot: Arc<RuntimeBot>,
     /// Shared Core bridge used only for best-effort idle observations.
     yunxi_bridge: Option<Arc<CoreBridge>>,
 }
 
 impl ProactiveChatManager {
-    pub fn new(context: Arc<PeerContext>, bot: Arc<RuntimeBot>) -> Self {
-        Self::new_with_bridge(context, bot, None)
-    }
-
+    /// **它不再需要机器人句柄**：主动链路一条消息都不自己发——判定与投递都在 Core
+    /// 的回合里（措辞由规划器给、投递走仲裁与宿主投递适配器）。宿主这边只剩读数与账本。
     pub(crate) fn new_with_bridge(
         context: Arc<PeerContext>,
-        bot: Arc<RuntimeBot>,
         yunxi_bridge: Option<Arc<CoreBridge>>,
     ) -> Self {
-        let topic_generator = TopicGenerator::new(Arc::clone(&context));
         Self {
             context,
-            topic_generator,
-            bot,
             yunxi_bridge,
         }
     }
@@ -416,13 +478,31 @@ impl ProactiveChatManager {
                 return;
             }
         }
+        // 续聊也带读数：私聊那条是那个人的读数，群聊那条是这个场合的读数。
+        // 于是"没理由就不开口"对三种入口一视同仁——没有有据可依的理由时，那一轮
+        // 连模型都不会被叫起来。
+        let readings = match claim.conversation_kind {
+            ConversationKind::Group => {
+                let group_id = proactive_group_id(claim.conversation_id).await;
+                match group_id {
+                    Some(group_id) => self
+                        .group_readings_for(group_id)
+                        .await
+                        .map_or_else(AutonomousTickReadings::default, |(_, readings)| readings),
+                    None => AutonomousTickReadings::default(),
+                }
+            }
+            ConversationKind::Direct | ConversationKind::System => {
+                self.tick_readings(claim.person_id).await
+            }
+        };
         match bridge
             .submit_autonomous_conversation_tick(
                 claim.conversation_id,
                 claim.conversation_kind,
                 claim.person_id,
                 claim.token,
-                self.tick_readings(claim.person_id).await,
+                readings,
             )
             .await
             .map(|(_event_id, admission)| admission)
@@ -595,10 +675,6 @@ impl ProactiveChatManager {
     /// 芸汐不在冷清的群里冷不丁发消息，只在别人正在聊天时插一句。窗口与
     /// 条数由 `[proactive] group_activity_window_secs / group_activity_min_messages`
     /// 控制。
-    async fn group_has_live_conversation(&self, group_id: i64) -> bool {
-        group_has_live_conversation(&self.context, group_id).await
-    }
-
     async fn try_initiate_chat(&self) -> Result<()> {
         // 获取所有群组和用户
         let groups = self.get_active_groups().await;
@@ -719,7 +795,7 @@ impl ProactiveChatManager {
         // 两条路各自解析过一次身份：**同一个人才把读数挂上去**。不一致说明映射在这两次
         // 读取之间变了（或映射本身有歧义），那种时候宁可这一轮没有读数，也不能把
         // 另一个人的关系与记忆当成他的。
-        if readings.candidate.person_id() != person_id {
+        if readings.person_id != person_id {
             kovi::log::warn!(
                 "Yunxi autonomous tick readings skipped: person identity changed between lookups"
             );
@@ -748,7 +824,7 @@ impl ProactiveChatManager {
         let Some((readings, mind_signals)) = self.proactive_readings_for(user_id).await? else {
             return Ok(false);
         };
-        let target = format!("private:{user_id}");
+        let target = ReachOutLanding::Private(user_id).target();
         // 好奇子配额：它按**动机**分配，而动机只有投影完才知道。这一步是纯投影
         // （`project_motive` 只回答"哪条理由成立"），判定仍然在 Core 的回合里。
         if yunxi_core::proactive::project_motive(readings.candidate, readings.tuning)
@@ -779,18 +855,17 @@ impl ProactiveChatManager {
             tuning: Some(readings.tuning),
         };
         match bridge
-            .submit_private_reach_out_tick(readings.person_id(), tick_readings)
+            .submit_private_reach_out_tick(readings.person_id, tick_readings)
             .await
         {
             Ok((event_id, _admission)) => {
                 remember_pending_reach_out(
                     event_id,
                     PendingReachOut {
-                        person_id: readings.person_id(),
-                        user_id,
+                        landing: ReachOutLanding::Private(user_id),
+                        person_id: Some(readings.person_id),
                         decision_key,
                         mind_reference: mind_signals.reference,
-                        target,
                     },
                 );
                 Ok(true)
@@ -989,135 +1064,142 @@ impl ProactiveChatManager {
             .unwrap_or(ChatTarget::None)
     }
 
-    async fn initiate_group_chat(&self, group_id: i64) -> Result<()> {
-        // Profile persistence can outlive an authorization revocation. Check the
-        // current allowlist before doing any model work and again before send.
+    /// **群聊那条主动开口：问 Core** 要不要在这个群里起个话头、说什么。
+    ///
+    /// 与私聊主动接触同一个形状（提交带读数的 tick），差的是**落点**：私聊落在一个人
+    /// 身上，群聊落在**这段会话**上。所以读数里的候选没有落点人（`person_id` 为 `None`）
+    /// ——几条读数都是这个场合的公共事实：群最近的锚点、这个群闲了多久、以及"打扰这个群
+    /// 要付多少代价"（世界模型给的场合读数）。
+    ///
+    /// 宿主留下的仍然只有它独有的事实：挑哪个群、群里此刻是否真的有人在聊、它自己那本
+    /// 限频账、以及授权。措辞不再由宿主生成（以前那次 `topic_generator` 的模型调用）：
+    /// 群 tick 的规划提示词分支本来就写着"看看此刻是否有一句对整个群都自然且有公共价值
+    /// 的话"。
+    async fn initiate_group_chat(&self, group_id: i64) -> Result<bool> {
+        // 授权会被撤销，而档案可能活得比它久：做任何事之前先看当前的允许名单。
         if !group_access::is_authorized_group(group_id)
             .await
             .unwrap_or(false)
         {
-            return Ok(());
+            return Ok(false);
         }
         if !self.can_send_within_budget().await.is_allowed() {
-            return Ok(());
+            return Ok(false);
         }
-        // 冷清的群不打扰：只有窗口内确实有人聊天时才考虑插话。放在生成话题
-        // 之前，避免为一次注定不会发送的消息消耗模型调用。
-        if !self.group_has_live_conversation(group_id).await {
+        // 冷清的群不打扰：只有窗口内确实有人聊天时才考虑插话。
+        if !group_has_live_conversation(&self.context, group_id).await {
             kovi::log::debug!(
                 "Yunxi proactive group chat skipped: group {group_id} has no live conversation"
             );
-            return Ok(());
+            return Ok(false);
         }
-        if !self
-            .can_send_to_target("group", group_id)
+        let gate = self.can_send_to_target("group", group_id).await;
+        if let Some(reason) = gate.block() {
+            ProactiveOutcome::Blocked {
+                motive: None,
+                reason,
+            }
+            .record(&format!("group:{group_id}"));
+            return Ok(false);
+        }
+        self.submit_group_reach_out(group_id).await
+    }
+
+    /// 把一次群聊开口交给 Core：读数取齐 → 带读数、**会话作用域**的 tick。
+    ///
+    /// 与私聊那条共用同一个登记表与同一套结算；群聊那条没有"对某个人说的接触"这个
+    /// 动作，所以结算看的是"这一轮真的说出去了吗"（见 [`settle_reach_out_turn`]）。
+    async fn submit_group_reach_out(&self, group_id: i64) -> Result<bool> {
+        let Some(bridge) = &self.yunxi_bridge else {
+            kovi::log::debug!("Yunxi proactive group chat skipped: Core bridge is unavailable");
+            return Ok(false);
+        };
+        let Some((conversation_id, readings)) = self.group_readings_for(group_id).await else {
+            kovi::log::debug!(
+                "Yunxi proactive group chat skipped: no readings for group {group_id}"
+            );
+            return Ok(false);
+        };
+        match bridge
+            .submit_group_reach_out_tick(conversation_id, readings)
             .await
-            .is_allowed()
         {
-            return Ok(());
+            Ok((event_id, _admission)) => {
+                remember_pending_reach_out(
+                    event_id,
+                    PendingReachOut {
+                        landing: ReachOutLanding::Group(group_id),
+                        // 群聊那条没有落点人：结算只认"这一轮说出去了吗"。
+                        person_id: None,
+                        decision_key: None,
+                        mind_reference: None,
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                kovi::log::warn!(
+                    "Yunxi proactive group chat submission failed: group={group_id} error={error}"
+                );
+                Ok(false)
+            }
         }
-        // 检查是否应该在这个群组发起对话
-        if !self
-            .topic_generator
-            .should_initiate_conversation(Some(group_id), None)
+    }
+
+    /// 群聊那条的读数：**这个场合的公共事实**。
+    ///
+    /// - 记忆锚点取**群作用域**的（公开事实：群里最近发生了什么）；
+    /// - "闲了多久"就是群里上一条真人消息到现在；
+    /// - 熟悉度与"公开场合自不自在"取**同一份宿主读数**：世界模型的"打扰这个场合要付
+    ///   多少代价"的反面（见 `yunxi::world_model::interruption_guard`）。对一段会话说，
+    ///   "跟她熟不熟"与"这地方好不好插话"本来就是同一份事实的两个名字；世界模型没开、
+    ///   或没有这个群的场景行时按"不好插话"算（保守的那一侧）。
+    ///
+    /// 读不到群会话 id 或读不到锚点时返回 `None`：没有落点/没有读数就没有这一轮
+    /// ——**不要编一个空候选出来**，它会被判定读成"这个人名下没有任何理由"。
+    async fn group_readings_for(
+        &self,
+        group_id: i64,
+    ) -> Option<(ConversationId, AutonomousTickReadings)> {
+        let identity_store = yunxi::identity_store()?;
+        let conversation_id = identity_store
+            .qq_group_conversation_id(group_id)
             .await
-        {
-            return Ok(());
-        }
-
-        // 生成话题
-        if let Some(topic) = self
-            .topic_generator
-            .generate_memory_based_topic(Some(group_id), None)
-            .await?
-        {
-            let content = topic.content.clone();
-
-            // 发送消息
-            if !group_access::is_authorized_group(group_id)
-                .await
-                .unwrap_or(false)
-                || !self.can_send_within_budget().await.is_allowed()
-                || !self.group_has_live_conversation(group_id).await
-                || !self
-                    .can_send_to_target("group", group_id)
-                    .await
-                    .is_allowed()
-            {
-                return Ok(());
+            .ok()
+            .flatten()?;
+        let memories = self
+            .context
+            .recent_anchors(PeerTarget::Group(group_id), None, 16)
+            .await
+            .ok()?;
+        let personality = crate::yunxi::bot_state::bot_state().await;
+        let comfort = ((1.0 - crate::yunxi::world_model::interruption_guard(conversation_id))
+            .clamp(0.0, 1.0)
+            * 100.0)
+            .round() as u8;
+        let readings = match yunxi::proactive::project_group_reach_out(
+            &personality,
+            &memories,
+            Local::now(),
+            crate::model::utils::model_load_percent(),
+            self.global_proactive_readings().await,
+            comfort,
+            yunxi::proactive::configured_tuning(),
+        ) {
+            Ok(readings) => readings,
+            Err(error) => {
+                kovi::log::warn!("Yunxi group reach-out projection rejected: {error}");
+                return None;
             }
-            let grace =
-                prepared_grace_duration(crate::config::get().proactive().prepared_grace_ms());
-            let send_result = send_tracked_message_with_revalidation(
-                &self.bot,
-                MessageDestination::Group(group_id),
-                Message::from(content.clone()),
-                OutgoingSource::Proactive,
-                None,
-                || async {
-                    if !grace.is_zero() {
-                        sleep(grace).await;
-                    }
-                    self.can_send_within_budget().await.is_allowed()
-                        && self.group_has_live_conversation(group_id).await
-                        && self
-                            .can_send_to_target("group", group_id)
-                            .await
-                            .is_allowed()
-                },
-            )
-            .await;
-            let delivery = match send_result {
-                Ok(_) => ReachOutDeliveryOutcome::Delivered,
-                Err(TrackedSendError::TransportIndeterminate(detail)) => {
-                    eprintln!(
-                        "[WARN] 主动群聊消息投递结果不确定 (群组: {}): {}",
-                        group_id, detail
-                    );
-                    ReachOutDeliveryOutcome::Indeterminate
-                }
-                Err(TrackedSendError::DuplicateIdempotency) => {
-                    ReachOutDeliveryOutcome::Indeterminate
-                }
-                Err(error) => {
-                    if matches!(
-                        error,
-                        TrackedSendError::InvalidTarget | TrackedSendError::Transport(_)
-                    ) {
-                        eprintln!(
-                            "[ERROR] 主动群聊消息发送失败 (群组: {}): {}",
-                            group_id, error
-                        );
-                    }
-                    return Ok(());
-                }
-            };
-            if !delivery.is_terminal_attempt() {
-                return Ok(());
-            }
-
-            let target_key = target_state_key("group", group_id);
-            record_proactive_event(
-                None,
-                &[GLOBAL_PROACTIVE_STATE_KEY.to_string(), target_key],
-                Local::now(),
-            )
-            .await?;
-
-            // Only confirmed delivery may become conversation memory. An
-            // indeterminate attempt still consumes cooldown to prevent replay.
-            if delivery.confirms_delivery() {
-                self.context
-                    .append_proactive_line(
-                        PeerTarget::Group(group_id),
-                        &content,
-                        PROACTIVE_IMPORTANCE,
-                    )
-                    .await?;
-            }
-        }
-
-        Ok(())
+        };
+        Some((
+            conversation_id,
+            AutonomousTickReadings {
+                context: Some(readings.context),
+                candidate: Some(readings.candidate),
+                tuning: Some(readings.tuning),
+            },
+        ))
     }
 
     /// 常规私聊主动接触（不带主人那条专用额度）：**问 Core** 要不要、说什么。
@@ -1126,7 +1208,7 @@ impl ProactiveChatManager {
     /// 再过好奇子配额（在 [`Self::submit_private_reach_out`] 里），最后才提交。
     /// 不同的是提交之后发生的事：判定与措辞在 Core 的回合里，宿主只在投递成真时结算。
     async fn initiate_private_chat(&self, user_id: i64) -> Result<bool> {
-        let target = format!("private:{user_id}");
+        let target = ReachOutLanding::Private(user_id).target();
         let gate = self.can_send_to_target("private", user_id).await;
         if let Some(reason) = gate.block() {
             let motive = self.projected_motive(user_id).await;
@@ -1230,11 +1312,75 @@ enum ChatTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, prepared_grace_duration,
-        remember_pending_reach_out, take_pending_reach_out,
+        MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
+        ReachOutLanding, reach_out_delivery, remember_pending_reach_out, take_pending_reach_out,
     };
-    use std::time::Duration;
     use yunxi_core::{EventId, PersonId};
+
+    /// **两种落点的"算不算试过了"，判据不同，而且各自都对。**
+    ///
+    /// 对人说的那条按 Core 报回来的投递结局判：送达与"结果不明"都算试过了（后者不吃
+    /// 冷却就会被立刻重放，对方收到两条），沉默则什么都不记。对会话说的一条按"这一轮
+    /// 真的说出去了吗"判——它在回报里没有 `initiative`。两处判反了都不会报错，只会让
+    /// 账本悄悄错（群聊永远记不上 / 私聊重复发送）。
+    #[test]
+    fn each_landing_judges_its_own_delivery_signal() {
+        let person = PersonId::new();
+        let private = PendingReachOut {
+            landing: ReachOutLanding::Private(42),
+            person_id: Some(person),
+            decision_key: None,
+            mind_reference: None,
+        };
+        let group = PendingReachOut {
+            landing: ReachOutLanding::Group(7),
+            person_id: None,
+            decision_key: None,
+            mind_reference: None,
+        };
+        let outcome =
+            |person_id: PersonId, delivered: Option<&str>| yunxi_core::InitiativeTurnOutcome {
+                person_id,
+                motive: yunxi_core::ProactiveMotive::CheckIn,
+                delivered: delivered.map(str::to_owned),
+            };
+
+        // 对人说的：送达 ⇒ 记账 + 落记忆；结果不明 ⇒ 记账但不落记忆；沉默 ⇒ 什么都不记。
+        let delivered = outcome(person, Some("在吗"));
+        assert!(matches!(
+            reach_out_delivery(&private, Some(&delivered), &[]),
+            Some((ReachOutDelivery::Delivered(Some(line)), Some(_))) if line == "在吗"
+        ));
+        let indeterminate = outcome(person, None);
+        assert!(matches!(
+            reach_out_delivery(&private, Some(&indeterminate), &[]),
+            Some((ReachOutDelivery::Indeterminate, Some(_)))
+        ));
+        assert!(
+            reach_out_delivery(&private, None, &["群里的话".to_owned()]).is_none(),
+            "对人说的那条判了沉默，就不该拿别处的产出给它记账"
+        );
+        assert!(
+            reach_out_delivery(
+                &private,
+                Some(&outcome(PersonId::new(), Some("别人的话"))),
+                &[]
+            )
+            .is_none(),
+            "回报的落点不是登记的那个人：宁可这一轮不记账"
+        );
+
+        // 对会话说的一条：只有"这一轮真的说出去了"才算，而且不按动机记账。
+        assert!(matches!(
+            reach_out_delivery(&group, None, &["群里的话".to_owned()]),
+            Some((ReachOutDelivery::Delivered(Some(line)), None)) if line == "群里的话"
+        ));
+        assert!(reach_out_delivery(&group, None, &[]).is_none());
+        assert!(
+            reach_out_delivery(&group, Some(&delivered), &[]).is_none(),
+            "群聊那条没有落点人，别人的接触回报不该给它记账"
+        );
+    }
 
     /// 登记表的两条性质：**取一次就没了**（同一条回合不会被结算两次）、**有上界**
     /// （一条收不到回音的登记不该无限攒着）。
@@ -1247,11 +1393,10 @@ mod tests {
         PENDING_REACH_OUTS.lock().expect("pending lock").clear();
 
         let entry = |user_id: i64| PendingReachOut {
-            person_id: PersonId::new(),
-            user_id,
+            landing: ReachOutLanding::Private(user_id),
+            person_id: Some(PersonId::new()),
             decision_key: None,
             mind_reference: None,
-            target: format!("private:{user_id}"),
         };
         let event_id = EventId::new();
         remember_pending_reach_out(event_id, entry(42));
@@ -1281,18 +1426,17 @@ mod tests {
         let first = EventId::new();
         let second = EventId::new();
         let entry = |user_id: i64| PendingReachOut {
-            person_id: PersonId::new(),
-            user_id,
+            landing: ReachOutLanding::Private(user_id),
+            person_id: Some(PersonId::new()),
             decision_key: None,
             mind_reference: None,
-            target: format!("private:{user_id}"),
         };
         remember_pending_reach_out(first, entry(1));
         remember_pending_reach_out(second, entry(2));
 
         assert_eq!(
-            take_pending_reach_out(first).expect("first").user_id,
-            1,
+            take_pending_reach_out(first).expect("first").landing,
+            ReachOutLanding::Private(1),
             "取到的必须是自己那一条"
         );
         assert!(
@@ -1300,13 +1444,5 @@ mod tests {
             "另一条还在原地等它的回合"
         );
         PENDING_REACH_OUTS.lock().expect("pending lock").clear();
-    }
-
-    #[test]
-    fn proactive_prepared_grace_is_disabled_or_tightly_bounded() {
-        assert_eq!(prepared_grace_duration(0), Duration::ZERO);
-        assert_eq!(prepared_grace_duration(1), Duration::from_millis(300));
-        assert_eq!(prepared_grace_duration(500), Duration::from_millis(500));
-        assert_eq!(prepared_grace_duration(5_000), Duration::from_millis(1_000));
     }
 }

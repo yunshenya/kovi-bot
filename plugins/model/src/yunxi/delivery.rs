@@ -1967,27 +1967,6 @@ fn format_api_return(value: &kovi::ApiReturn) -> String {
     )
 }
 
-/// 一次主动接触的投递结局。
-///
-/// **只有两种**：平台收了，以及"跨过了不可逆边界但说不清"。第三种"确定没发出去"
-/// 没有生产者了——那条无桥兼容路径（宿主自己发、自己判失败）随主动接触并入回合而
-/// 删除，现在的失败由 Core 的动作结果表达（`ActionResult::Failed`），不在这个类型里。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReachOutDeliveryOutcome {
-    Delivered,
-    Indeterminate,
-}
-
-impl ReachOutDeliveryOutcome {
-    pub(crate) const fn is_terminal_attempt(self) -> bool {
-        matches!(self, Self::Delivered | Self::Indeterminate)
-    }
-
-    pub(crate) const fn confirms_delivery(self) -> bool {
-        matches!(self, Self::Delivered)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{

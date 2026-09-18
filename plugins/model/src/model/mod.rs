@@ -44,9 +44,7 @@ pub(crate) use interrupt::{
 pub(crate) use interrupt::{
     OutgoingState, commit_outgoing, mark_outgoing_sent, prepare_outgoing, test_outgoing_state,
 };
-pub(crate) use message_actions::{
-    MessageDestination, ReplyPlan, bubbles_are_near_duplicates, normalize_legacy_message_text,
-};
+pub(crate) use message_actions::{MessageDestination, ReplyPlan, bubbles_are_near_duplicates};
 pub(crate) use message_transport::{MessageTransport, MessageTransportError};
 pub(crate) use model_gateway::ModelGateway;
 pub(crate) use recall::record_standalone_bot_message;
@@ -54,8 +52,8 @@ pub(crate) use semantic::{UnderstandingRequest, understand};
 pub(crate) use thinking::strip_thinking_notices;
 pub(crate) use tool_access::{ToolExecutionContext, tool_registry};
 pub(crate) use tracked_send::{
-    TrackedSendError, send_tracked_message_with_revalidation,
-    send_tracked_message_with_revalidation_guard, send_tracked_unrecorded_plain_text,
+    send_tracked_message_with_revalidation, send_tracked_message_with_revalidation_guard,
+    send_tracked_unrecorded_plain_text,
 };
 pub(crate) use utils::{BotMemory, Roles, learn_user_profile_from_message};
 
