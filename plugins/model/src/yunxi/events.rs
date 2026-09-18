@@ -136,14 +136,17 @@ pub(crate) fn observe_core_owned_message(
     ) {
         return;
     }
+    // 预算来自配置（默认 15 秒）：模型延迟在不同部署上差一个数量级，写死会让
+    // "延迟大的那台"稳定丢掉一部分读数。
+    let budget = std::time::Duration::from_secs(
+        crate::config::get()
+            .understanding()
+            .core_owned_timeout_secs()
+            .max(1),
+    );
     kovi::tokio::spawn(async move {
         let request = crate::model::UnderstandingRequest::text(&text, context);
-        let understanding = match timeout(
-            CORE_UNDERSTANDING_TIMEOUT,
-            crate::model::understand(request),
-        )
-        .await
-        {
+        let understanding = match timeout(budget, crate::model::understand(request)).await {
             Ok(understanding) => understanding,
             Err(_) => {
                 kovi::log::warn!(
@@ -163,9 +166,6 @@ pub(crate) fn observe_core_owned_message(
         .await;
     });
 }
-
-/// 这条补跑的理解最多花多久。它纯属观测，宁可不记也不让任务堆积。
-const CORE_UNDERSTANDING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 要不要为这条消息补跑一次会话理解。
 ///
