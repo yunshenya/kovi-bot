@@ -777,10 +777,9 @@ pub enum StateUpdateProposal {
     /// 起一个目标。
     ///
     /// 通道是完整的（`StateReducer` 会落 `GoalStore`，并按 `goal:<id>` 派生出那条
-    /// 跟踪用的未结之事），但**它是尚未启用的扩展点**：Core 与两台宿主里都没有
-    /// 生产者构造它，所以 `goal → open_loop` 那条动机链在生产里不可达。凡是有计划
-    /// 真的带上它，落库链路是通的——`runtime::tests::a_plan_that_starts_a_goal_*`
-    /// 钉住了这一面（另一面由 `an_ordinary_turn_never_creates_a_durable_goal` 钉住）。
+    /// 跟踪用的未结之事）。QQ 宿主的 planner 现在通过原生 `goal.start` 工具生产它；
+    /// CLI 宿主的 `/todo` 仍然只生产 `CreateOpenLoop`。凡是有计划真的带上它，落库
+    /// 链路是通的——`runtime::tests::a_plan_that_starts_a_goal_*` 钉住了这一面。
     ///
     /// 接生产者时注意两件事：① `draft.owner()` 必须落在**这一轮自己的作用域**上，
     /// 否则 `StateWriteScope` 整批拒绝；② 目标是长期方向，不该由普通事件反复生成。
@@ -789,8 +788,8 @@ pub enum StateUpdateProposal {
     },
     /// 取消一个目标。
     ///
-    /// 与 [`Self::StartGoal`] 同一状态：通道通、**生产侧没有生产者**（真要接就得
-    /// 先回答"什么算她自己决定放弃这件长期的事"）。
+    /// 与 [`Self::StartGoal`] 同一状态：QQ 宿主的 planner 通过原生 `goal.cancel` 工具
+    /// 生产它，但只接受当前事件作用域中已水合、且尚未终结的目标 id。
     CancelGoal {
         goal_id: GoalId,
         owner: Owner,
