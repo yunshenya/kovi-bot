@@ -249,11 +249,24 @@ yunxi-core（认知核心）
 - **验收**：这轮新增的 5 组用例（含 `event::tests::autonomous_conversation_ticks_allow_only_the_two_shapes_they_come_in`）全绿或按新分层等价迁移；沉默词表条目数不增。
 - **行为变化**：判定分三段后，若任一中间段的阈值语义变化，主动开口频率会变——必须用同一批读数对拍（改动前后各跑一次真库用例，记录差异）。
 
-### P3 —— planner 并进 executive（C3）
-- planner.rs 3342 行搬进 `executive/`（层内子模块化：`executive::plan`），模型调用点随之迁入；
-- `PlannerInput` / `DecisionPlan` **保留为 `pub use` 别名**，宿主 `core_model.rs` 零改动。
-- **依赖**：P1（`state_updates` 词表已合一）。
-- **验收**：全套 CI；宿主 `cargo test -p model --lib` 与 `--features integration-tests` 边界用例；「只有开口才调模型」这条判据有专门用例（模型调用计数为 0 / 1）。
+### P3 —— planner 并进 executive（C3）✅ 已落地（commit `c086168`）
+- **纯 rename**：`git mv planner.rs executive/plan.rs` —— `git diff` 是
+  `{planner.rs => executive/plan.rs} | 0`，**一行内容都没动**。本次重构里风险最低的一次搬迁：
+  没有切片、没有锚点、没有转写，保真性由 git 自己证明。
+- 新 `planner.rs`（10 行）只剩转口 `pub use crate::executive::plan::*;`；`lib.rs` 的规划器导出
+  改指规范路径 `executive::plan`。**宿主零改动**：`core_model.rs`（14822 行）一个字节没改，
+  `yunxi_core::PlannerInput` / `DecisionPlan` / `DecisionDisposition` 照旧解析，workspace 编译通过。
+- **模型调用点随之归执行层**：`Planner`（持有 `Arc<dyn ModelBackend>`）本来就在这个文件里。
+  执行层因此同时拥有「怎么想」（plan）、「说不说」（decision），P4 再拿走「能不能执行」（arbiter）。
+- 目录规模：executive 现在 **6460 行**（plan 3342 + decision 566 + mod 1351 + policy/记录/快照等），
+  P4 并入 arbiter（3289 行）后约 9700 行——层内子模块化放在 P4 一起做（方案里原先估的 8500 偏低）。
+- **「只有开口才调模型」不需要新补用例**：runtime 已有专门用例逐条断言模型调用计数
+  （`calls == 0`：没有有据可依的理由时判 Silence；`calls == 1`：理由成立才真的想一想；
+  第三段还断言社会电量低于宿主硬闸门时同样 0 次）。按 `AGENTS.md` §1.2 如实记为
+  **「已有覆盖、本轮不重复补」**，不算本轮战果。
+- **踩到的坑（记一笔）**：后台跑 CI 时第 1 步 fmt 报了 diff——我先跑 `--check` 后格式化。
+  已 `cargo fmt --all` 修正并复验（fmt / clippy / 全套测试逐条重跑）。
+- 验收：全套 CI 通过；workspace **1957 passed · 0 failed · 86 ignored**。
 
 ### P4 —— arbiter 并进 executive（C4）
 - arbiter.rs 3289 行搬进 `executive/`（`executive::arbiter`）；act 层只剩 action / delivery / channel。
@@ -333,3 +346,4 @@ yunxi-core（认知核心）
 | P0 结构与判据 | **已落地** | 结构库变更 `2026-09-18-v2-strict-conformance`；0 error / 30 warning；方向违规基线 1 条 |
 | P1 state_transition | **已落地**（判据 + 执行两半） | `f90cbda`（判据）、`7852041`（StateReducer）；0 error / 29 warning |
 | P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
+| P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
