@@ -933,6 +933,20 @@ pub struct ProspectiveMemoryEvent {
 /// this trusted routing context on the event means a tick can still be
 /// planned after the bounded working-state snapshot has evicted the original
 /// inbound message.
+///
+/// # 为什么读数跟着事件走
+///
+/// **没有入站消息的回合，Core 手里只有路由。** 而"她此刻要不要主动开口"要读的那些
+/// 事实——关系等级、记忆锚点、闲了多久、宿主自己的全局闸门——全部只有宿主知道，
+/// 也不进 Core 的持久状态（见 `docs/proactive-into-expression-plan.md` §2）。
+///
+/// 所以宿主在**提交 tick 时**把它们打包挂在事件上，Core 在同一个回合里用它们做**唯一
+/// 一次**判定（注意 → 情境 → 表达判定 → 规划 → 仲裁 → 投递）。三个字段都
+/// `Option` + `serde(default)`：旧宿主（载荷是 `{}`）写的事件仍然可读，读数为空时
+/// 判定退化成"没有读数"而不是报错。
+///
+/// 这三个类型都是**宿主投影**：它们由宿主从配置与读数折出来，Core 不读配置、
+/// 也不修改它们。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AutonomousConversationTickEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -940,10 +954,21 @@ pub struct AutonomousConversationTickEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_id: Option<PersonId>,
     /// Host-side claim token. Older hosts may omit it; current schedulers use
-    /// it to ensure a stale tick cannot finish a newer claim for the same
+    /// it to ensure a stale claim cannot finish a newer claim for the same
     /// conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<u64>,
+    /// 宿主自己的读数与三道全局闸门（社交电量、系统负载、全局冷却、当日配额）
+    /// 以及它那把显著度尺子。`None` = 这个宿主没带读数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::proactive::ProactiveContext>,
+    /// 这次开口的理由读数（关系等级、好奇、记忆与近期事件的显著度、闲了多久）。
+    /// `None` = 宿主没给候选，判定按"没有落点"处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<crate::proactive::ProactiveCandidate>,
+    /// 判据表（宿主从配置折进来）。`None` = 用 Core 的默认判据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<crate::proactive::ProactiveTuning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2125,6 +2150,7 @@ mod tests {
                 conversation_kind: Some(ConversationKind::Direct),
                 person_id: Some(PersonId::new()),
                 claim_token: Some(1),
+                ..Default::default()
             }),
         );
         assert_eq!(direct.validate(8), Ok(()));
@@ -2137,6 +2163,7 @@ mod tests {
                 conversation_kind: Some(ConversationKind::Group),
                 person_id: Some(PersonId::new()),
                 claim_token: Some(1),
+                ..Default::default()
             }),
         );
         assert_eq!(
@@ -2148,6 +2175,103 @@ mod tests {
         assert_eq!(
             serialized["payload"]["conversation_kind"],
             serde_json::json!("direct")
+        );
+        // 没带读数时**一个字段都不写**：旧读到的是同一份载荷，而不是三个 `null`。
+        for absent in ["context", "candidate", "tuning"] {
+            assert!(
+                serialized["payload"].get(absent).is_none(),
+                "空读数不该出现在载荷里：{absent} => {serialized}"
+            );
+        }
+    }
+
+    /// **旧宿主的 `{}` 载荷仍然可读，带读数的新载荷可以原样往返。**
+    ///
+    /// 这条钉的是"读数上事件"这一步本身：三个字段全部 `Option` + `#[serde(default)]`。
+    /// 把任何一个的 `default` 去掉，旧载荷那句就会红——而它是向后兼容的**唯一**保证
+    /// （宿主升级不同步时，旧进程写的事件会被新 Core 读到）。
+    #[test]
+    fn autonomous_tick_readings_round_trip_and_keep_old_payloads_readable() {
+        use crate::proactive::{MotiveCriterion, ProactiveCandidate, ProactiveContext};
+
+        let legacy: AutonomousConversationTickEvent = serde_json::from_value(serde_json::json!({
+            "conversation_kind": "direct",
+            "claim_token": 7,
+        }))
+        .expect("旧载荷必须仍然可读");
+        assert_eq!(legacy.context, None);
+        assert_eq!(legacy.candidate, None);
+        assert_eq!(legacy.tuning, None);
+
+        let person_id = PersonId::new();
+        let event = AutonomousConversationTickEvent {
+            conversation_kind: Some(ConversationKind::Direct),
+            person_id: Some(person_id),
+            claim_token: Some(7),
+            context: Some(
+                ProactiveContext::new(70, 12, 38)
+                    .expect("valid context")
+                    .with_global_suppression(true, false),
+            ),
+            candidate: Some(
+                ProactiveCandidate::new(person_id, 70, 60, 80, 20, 26)
+                    .expect("valid candidate")
+                    .with_wellbeing_salience(55)
+                    .expect("valid wellbeing salience"),
+            ),
+            tuning: Some(crate::proactive::ProactiveTuning::new(
+                MotiveCriterion::new(80, 10),
+                35,
+                MotiveCriterion::new(60, 3),
+                MotiveCriterion::new(75, 4),
+                MotiveCriterion::new(50, 4),
+                MotiveCriterion::new(75, 10),
+            )),
+        };
+        let encoded = serde_json::to_value(event).expect("tick with readings should serialize");
+        // 读数落在**约定的键**上：读者（回合里的表达判定）按这些名字取，改错名字或把
+        // 两个字段写串了，这里就红——"往返相等"本身看不出"两边一起错"。
+        assert_eq!(encoded["context"]["social_energy"], serde_json::json!(70));
+        assert_eq!(
+            encoded["context"]["global_cooldown_active"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            encoded["context"]["minimum_salience"],
+            serde_json::json!(38)
+        );
+        assert_eq!(encoded["candidate"]["idle_hours"], serde_json::json!(26));
+        assert_eq!(
+            encoded["candidate"]["wellbeing_salience"],
+            serde_json::json!(55)
+        );
+        assert_eq!(
+            encoded["tuning"]["follow_up"]["divisor"],
+            serde_json::json!(10)
+        );
+        // 手写的 `Deserialize` 带 `deny_unknown_fields`：往返一旦对不上（多写一个字段、
+        // 少读一个字段）这里就红，而不是等到线上读事件时才炸。
+        let decoded: AutonomousConversationTickEvent =
+            serde_json::from_value(encoded.clone()).expect("tick with readings should be readable");
+        assert_eq!(decoded, event, "读数必须原样往返：{encoded}");
+
+        // 读数也进得了完整事件的那条路（作用域校验与载荷校验一起走一遍）。
+        let world = WorldEvent::new(
+            Utc::now(),
+            EventScope::Conversation {
+                conversation_id: ConversationId::new(),
+            },
+            EventPriority::Low,
+            WorldEventKind::AutonomousConversationTick(event),
+        );
+        assert_eq!(world.validate(8), Ok(()));
+        let world_encoded = serde_json::to_value(&world).expect("world event should serialize");
+        let world_decoded: WorldEvent =
+            serde_json::from_value(world_encoded).expect("world event should round trip");
+        assert_eq!(
+            world_decoded.kind(),
+            world.kind(),
+            "整条事件也要原样往返（读数不能在路上丢）"
         );
     }
 

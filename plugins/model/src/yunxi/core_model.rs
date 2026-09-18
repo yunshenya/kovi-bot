@@ -11344,6 +11344,7 @@ mod tests {
                             conversation_kind: Some(ConversationKind::Direct),
                             person_id: Some(PersonId::new()),
                             claim_token: None,
+                            ..Default::default()
                         },
                     ),
                 ),
@@ -11965,6 +11966,7 @@ mod tests {
                         conversation_kind: Some(ConversationKind::Group),
                         person_id: None,
                         claim_token: None,
+                        ..Default::default()
                     },
                 ),
             ),

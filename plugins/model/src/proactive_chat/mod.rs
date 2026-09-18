@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use yunxi_core::{
     ActionOutcome, ActionResult, ConversationId, ConversationKind, ConversationTurnDirective,
-    ExpressionOutcome, MemoryStore, MessageContent, ProactiveOpportunity, ProposedAction,
+    ExpressionOutcome, MemoryStore, MessageContent, PersonId, ProactiveOpportunity, ProposedAction,
     SpeakAction, SpeakMedium,
 };
 
@@ -55,6 +55,22 @@ async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
                 .then(|| external_id.parse::<i64>().ok())
                 .flatten()
         })
+}
+
+/// 由 Core 的人拿 QQ 号。
+///
+/// 主动读数那条路只有 QQ 号入口（`PeerContext` 的关系、互动与记忆锚点都按宿主编号
+/// 取），而 tick 那条路手上是 `PersonId`。一个人映射到**恰好一个** QQ 号时才算数：
+/// 零个（还没建立外部身份）或多个（换过号、无法判定送给哪个）都返回 `None`——
+/// 这正是 `qq_external_identity_for_delivery` 的 `LIMIT 2` 判据。
+async fn qq_user_id_for_person(person_id: PersonId) -> Option<i64> {
+    let store = crate::yunxi::identity_store()?;
+    store
+        .qq_external_identity_for_delivery(person_id)
+        .await
+        .ok()??
+        .parse::<i64>()
+        .ok()
 }
 
 mod observation;
@@ -291,6 +307,7 @@ impl ProactiveChatManager {
                 claim.conversation_kind,
                 claim.person_id,
                 claim.token,
+                self.tick_readings(claim.person_id).await,
             )
             .await
         {
@@ -555,6 +572,43 @@ impl ProactiveChatManager {
             yunxi::proactive::configured_tuning(),
         )?;
         Ok(Some((request, mind_signals)))
+    }
+
+    /// 这次 tick 要挂在事件上的那份宿主读数。
+    ///
+    /// 与私聊主动那条**同一份投影**（[`Self::proactive_request_for`]）：判定在 Core 的
+    /// 回合里做，读数就得跟着事件走，否则 Core 手上只有路由、"这一轮为什么存在"它一无所知。
+    ///
+    /// 取不到读数时返回空的读数而不是失败：群聊 tick 本来就没有"单个人"这个落点，
+    /// 私聊里也可能出现没有关系行、身份映射零/多个的人。**空的读数不等于"不许开口"**，
+    /// 它只是"这一轮没有可判的依据"——判定那边的行为由 Core 定，这里不替它决定。
+    async fn tick_readings(
+        &self,
+        person_id: Option<PersonId>,
+    ) -> yunxi::autonomous::AutonomousTickReadings {
+        let Some(person_id) = person_id else {
+            return yunxi::autonomous::AutonomousTickReadings::default();
+        };
+        let Some(user_id) = qq_user_id_for_person(person_id).await else {
+            return yunxi::autonomous::AutonomousTickReadings::default();
+        };
+        let Ok(Some((request, _mind_signals))) = self.proactive_request_for(user_id).await else {
+            return yunxi::autonomous::AutonomousTickReadings::default();
+        };
+        // 两条路各自解析过一次身份：**同一个人才把读数挂上去**。不一致说明映射在这两次
+        // 读取之间变了（或映射本身有歧义），那种时候宁可这一轮没有读数，也不能把
+        // 另一个人的关系与记忆当成他的。
+        if request.person_id != person_id {
+            kovi::log::warn!(
+                "Yunxi autonomous tick readings skipped: person identity changed between lookups"
+            );
+            return yunxi::autonomous::AutonomousTickReadings::default();
+        }
+        yunxi::autonomous::AutonomousTickReadings {
+            context: Some(request.context),
+            candidate: Some(request.candidate),
+            tuning: Some(request.tuning),
+        }
     }
 
     async fn plan_private_reach_out(

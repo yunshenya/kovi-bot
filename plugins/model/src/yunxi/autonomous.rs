@@ -77,6 +77,42 @@ fn autonomous_in_flight_timeout() -> Duration {
     autonomous_in_flight_timeout_for(config.server_config(), config.traffic())
 }
 
+/// 挂在 tick 事件上的**宿主侧读数**（`docs/proactive-into-expression-plan.md` §3 commit 1）。
+///
+/// 为什么由宿主打包：主动开口要读的那些事实——关系等级、记忆锚点、闲了多久、宿主
+/// 自己的全局闸门——只有宿主知道，也不进 Core 的持久状态。判定在 Core 的回合里做，
+/// 读数就得跟着事件走。
+///
+/// 三个字段与事件上的三个字段一一对应，各自 `Option`：**取不到读数不是错误**，
+/// 它只意味着"这一轮没有可判的依据"（群聊 tick 没有单个人，正是这种情形）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AutonomousTickReadings {
+    pub(crate) context: Option<yunxi_core::ProactiveContext>,
+    pub(crate) candidate: Option<yunxi_core::ProactiveCandidate>,
+    pub(crate) tuning: Option<yunxi_core::ProactiveTuning>,
+}
+
+/// 把路由上下文与读数折成 tick 事件的载荷。
+///
+/// 抽成自由函数是为了能单测：**"读数真的挂上去了"这件事本身没有别的证据**——它是
+/// 宿主到 Core 之间那根线，写漏一个字段的症状是"判定永远按没有读数走"，运行时不报
+/// 任何错。
+pub(crate) fn tick_event_payload(
+    conversation_kind: ConversationKind,
+    person_id: Option<PersonId>,
+    claim_token: u64,
+    readings: AutonomousTickReadings,
+) -> yunxi_core::AutonomousConversationTickEvent {
+    yunxi_core::AutonomousConversationTickEvent {
+        conversation_kind: Some(conversation_kind),
+        person_id,
+        claim_token: Some(claim_token),
+        context: readings.context,
+        candidate: readings.candidate,
+        tuning: readings.tuning,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ConversationActivity {
     lifecycle: ConversationLifecycle,
@@ -543,10 +579,11 @@ fn touch(order: &mut VecDeque<ConversationId>, conversation_id: ConversationId) 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_TRANSIENT_FAILURE_RETRIES, REGISTRY, autonomous_in_flight_timeout,
-        autonomous_in_flight_timeout_for, autonomous_model_phase_budget, autonomy_policy,
-        claim_due, claim_due_with_context, claim_is_current, finish_claim, finish_claim_token,
-        model_retry_backoff, observe_group_activity, observe_inbound, observe_inbound_from_person,
+        AutonomousTickReadings, MAX_TRANSIENT_FAILURE_RETRIES, REGISTRY,
+        autonomous_in_flight_timeout, autonomous_in_flight_timeout_for,
+        autonomous_model_phase_budget, autonomy_policy, claim_due, claim_due_with_context,
+        claim_is_current, finish_claim, finish_claim_token, model_retry_backoff,
+        observe_group_activity, observe_inbound, observe_inbound_from_person,
         record_outbound_with_directive, release_claim, release_claim_token, retry_claim,
         retry_claim_token,
     };
@@ -554,9 +591,55 @@ mod tests {
     use chrono::{Duration, Utc};
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration as StdDuration, Instant};
-    use yunxi_core::{ConversationId, ConversationKind, ConversationTurnDirective, PersonId};
+    use yunxi_core::{
+        ConversationId, ConversationKind, ConversationTurnDirective, PersonId, ProactiveCandidate,
+        ProactiveContext, ProactiveTuning,
+    };
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    /// 读数**真的挂在事件上**，而且挂的是各自那一个字段。
+    ///
+    /// 这是宿主到 Core 之间那根线，写漏或写串的症状都是安静的：判定按"没有读数"走，
+    /// 运行时不报错、旧测试全绿。空读数则必须原样留空——旧宿主（载荷 `{}`）正是那样。
+    #[test]
+    fn tick_payload_carries_each_reading_and_keeps_empty_readings_empty() {
+        let person_id = PersonId::new();
+        let context = ProactiveContext::new(70, 12, 38)
+            .expect("valid context")
+            .with_global_suppression(true, false);
+        let candidate =
+            ProactiveCandidate::new(person_id, 70, 60, 80, 20, 26).expect("valid candidate");
+        let tuning = ProactiveTuning::default();
+
+        let payload = super::tick_event_payload(
+            ConversationKind::Direct,
+            Some(person_id),
+            42,
+            AutonomousTickReadings {
+                context: Some(context),
+                candidate: Some(candidate),
+                tuning: Some(tuning),
+            },
+        );
+        assert_eq!(payload.conversation_kind, Some(ConversationKind::Direct));
+        assert_eq!(payload.person_id, Some(person_id));
+        assert_eq!(payload.claim_token, Some(42));
+        assert_eq!(payload.context, Some(context));
+        assert_eq!(payload.candidate, Some(candidate));
+        assert_eq!(payload.tuning, Some(tuning));
+
+        let empty = super::tick_event_payload(
+            ConversationKind::Group,
+            None,
+            43,
+            AutonomousTickReadings::default(),
+        );
+        assert_eq!(empty.context, None);
+        assert_eq!(empty.candidate, None);
+        assert_eq!(empty.tuning, None);
+        assert_eq!(empty.person_id, None);
+    }
 
     #[test]
     fn lease_budget_covers_two_sequential_gateway_phases() {

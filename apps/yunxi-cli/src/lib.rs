@@ -913,6 +913,7 @@ where
                 conversation_kind: Some(ConversationKind::Direct),
                 person_id: Some(self.person_id),
                 claim_token: None,
+                ..Default::default()
             }),
         );
         let host_result = match self.run_event(event).await {

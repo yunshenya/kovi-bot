@@ -1091,6 +1091,7 @@ mod tests {
                 conversation_kind: Some(ConversationKind::Direct),
                 person_id: Some(person_id),
                 claim_token: Some(1),
+                ..Default::default()
             }),
         );
 
@@ -1120,6 +1121,7 @@ mod tests {
                 conversation_kind: Some(ConversationKind::Direct),
                 person_id: Some(PersonId::new()),
                 claim_token: Some(1),
+                ..Default::default()
             }),
         );
         assert_eq!(

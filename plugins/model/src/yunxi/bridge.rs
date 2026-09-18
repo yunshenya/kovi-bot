@@ -1312,25 +1312,29 @@ impl CoreBridge {
     /// claimed the conversation in the host-side autonomous registry; Core
     /// still applies its normal event queue, attention, planner, arbiter, and
     /// delivery boundaries.
+    ///
+    /// `readings` 是宿主在提交这一刻取齐的读数（关系、记忆锚点、全局闸门）——
+    /// Core 在这个回合里用它们做**唯一一次**主动开口判定。取不到读数时留空，
+    /// 事件照旧可读（见 `AutonomousConversationTickEvent`）。
     pub(crate) async fn submit_autonomous_conversation_tick(
         &self,
         conversation_id: ConversationId,
         conversation_kind: ConversationKind,
         person_id: Option<PersonId>,
         claim_token: u64,
+        readings: super::autonomous::AutonomousTickReadings,
     ) -> Result<Admission, yunxi_core::SubmitError> {
         self.runtime
             .submit(WorldEvent::new(
                 Utc::now(),
                 EventScope::Conversation { conversation_id },
                 EventPriority::Low,
-                WorldEventKind::AutonomousConversationTick(
-                    yunxi_core::AutonomousConversationTickEvent {
-                        conversation_kind: Some(conversation_kind),
-                        person_id,
-                        claim_token: Some(claim_token),
-                    },
-                ),
+                WorldEventKind::AutonomousConversationTick(super::autonomous::tick_event_payload(
+                    conversation_kind,
+                    person_id,
+                    claim_token,
+                    readings,
+                )),
             ))
             .await
     }
