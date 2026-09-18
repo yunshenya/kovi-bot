@@ -421,10 +421,14 @@ workspace **1964 passed · 0 failed · 86 ignored**。
   runtime 装配，谁都不调下一个（见 `adapter/mod.rs` 的模块文档）。
 - 结构库：`runtime.ports` / `deliberation.driver` / `act.channel` 三棵子树迁进 `adapter.*`。
 
-**待做（之二）：intent 收编（路 A）。** 把 `state/interaction.rs` 的 `InteractionCues` 族
-迁到 `perception/intent.rs`（感知链改成 `event → intent(宿主理解) → attention → 上下文`），
-原 `intent.rs`（动作意图词汇表，被 act 消费）迁到 `act/intent.rs`——两个"intent"各归其位，
-不再同名两义。行为不变（理解仍发生在宿主那次调用里）。
+**已落地（之二，commit `c4d0b1e`）：知觉层与动作层成形，两个 intent 各归其位。**
+- `perception/`：`event.rs`（2884 行）、`attention.rs`（492 行）、`intent.rs`（199 行，来自
+  `state/interaction.rs` 的 `InteractionCues` 族——**宿主那次语义理解的结果**）。
+- `act/`：`action.rs`（1661 行）、`delivery.rs`（80 行）、`intent.rs`（489 行，**动作意图词汇表**）。
+- 五个旧路径留转口，仓内 60+ 处引用与 lib.rs 导出零改动；**两个"intent"不再同名两义**
+  （语义理解在感知层且由宿主产出，动作意图在动作层）。行为不变。
+- 结构库：`perception.intent` 改指新家并改名"意图读数（宿主理解）"，新建 `act.intent`，
+  删掉 `state.cognitive.interaction`，17 个模块 source 重锚。
 
 **待做（之三）：冲突检测 + 裁决。** `detect_conflict` / `resolve_conflict` 在代码里没有对应物
 （P0 时 grep 0 命中）；要新设计"什么算冲突、谁赢"的判据，会改行为（她的立场可能被新证据推翻），
@@ -489,4 +493,4 @@ workspace **1964 passed · 0 failed · 86 ignored**。
 | P5 记忆层与动机目标 | **全部落地**（记忆链齐 + 动机层 + goal→open_loop 接线） | `361b272`、`87f1e0a`、`023dcd7`、`61ab433`、`75e309a`；**方向违规 1 → 0**；policy 7 → 6 条；0 error / 22 warning |
 | P6 世界模型与预测链 | **全部落地** | `2f76981`（诊断缺口）、`c69f0d7`（expectation 进世界层 + 放宽方向规则）、`c489101`（预测误差折状态归 state_transition）；压力阈值规则经拍板**不做**；0 error / 20 warning |
 | P7 认知状态层 | **两步都已落地** | `b237d97`（状态层成模块）、`2246a6a`（affect/relation/交互信号归位 + 跨会话隔离用例）；方向规则改为“决策链单向 + 内容层可读”；0 error |
-| P8 适配器层与感知链 | **之一已落地**（适配器层）+ 三处待定项已拍板 | `f99156f`；剩 intent 收编（路 A）、冲突检测+裁决、能力层并置 |
+| P8 适配器层与感知链 | **一、二步已落地**（适配器层 + 知觉/动作层与 intent 归位） | `f99156f`、`c4d0b1e`；剩冲突检测+裁决（会改行为）、能力层并置 |
