@@ -3311,7 +3311,13 @@ impl CognitiveRuntime {
                 ProcessingOutcome::Observed(_) => unreachable!("observed outcome matched above"),
             });
         };
-        let input = self.prepare_turn_input(planner_event.clone()).await;
+        let input = self.prepare_turn_input(planner_event.clone()).await?;
+        if matches!(
+            planner_event.kind(),
+            WorldEventKind::InteractionCuesObserved(_)
+        ) {
+            return Ok(observed_without_planning(observation));
+        }
         // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
         // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
         observation.attention = self
@@ -3473,7 +3479,13 @@ impl CognitiveRuntime {
                 feedback: Vec::new(),
             });
         }
-        let input = self.prepare_turn_input(planner_event.clone()).await;
+        let input = self.prepare_turn_input(planner_event.clone()).await?;
+        if matches!(
+            planner_event.kind(),
+            WorldEventKind::InteractionCuesObserved(_)
+        ) {
+            return Ok(observed_without_planning(observation));
+        }
         // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
         // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
         observation.attention = self
@@ -3985,14 +3997,34 @@ impl CognitiveRuntime {
         self.hydrate_planner_context(input).await
     }
 
-    async fn prepare_turn_input(&mut self, event: WorldEvent) -> PlannerInput {
+    async fn prepare_turn_input(
+        &mut self,
+        event: WorldEvent,
+    ) -> Result<PlannerInput, PlannerError> {
         self.flush_prediction_affect().await;
-        let input = self.planner_input_with_person_state(event).await;
+        let mut input = self.planner_input_with_person_state(event).await;
         // Replace both fields even for a newcomer or an unavailable store:
         // the previous person's working copy must not enter this turn.
         self.cognitive.hydrate_affect(input.affect);
         self.cognitive.hydrate_relation(input.relation);
-        input
+        let mut reducer = crate::StateReducer::new(
+            self.services.clone(),
+            &mut self.cognitive,
+            &self.affect_transition,
+        );
+        let result = reducer.observe_interaction(&input).await;
+        let changes = reducer.into_changes();
+        self.note_state_transition(&changes);
+        result.map_err(|failure| {
+            state_update_error(
+                failure.kind,
+                failure.message,
+                failure.applied_before_failure,
+            )
+        })?;
+        input.affect = self.cognitive.affect();
+        input.relation = self.cognitive.relation();
+        Ok(input)
     }
 
     async fn planner_input_with_person_state(&self, event: WorldEvent) -> PlannerInput {
@@ -7119,7 +7151,7 @@ mod tests {
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
-    use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
+    use crate::model::{ModelBackend, ModelBackendFuture};
     use crate::motivation::goal::{Goal, GoalDraft, GoalKind};
     use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
     use crate::perception::event::{
@@ -8505,6 +8537,7 @@ mod tests {
         reads: Mutex<Vec<PersonId>>,
         updates: Mutex<Vec<(PersonId, AffectState)>>,
         receipt: Mutex<Option<AffectState>>,
+        fail_reads: AtomicBool,
         fail_writes: AtomicBool,
     }
 
@@ -8515,6 +8548,11 @@ mod tests {
                     .lock()
                     .expect("affect recorder lock")
                     .push(person_id);
+                if self.fail_reads.load(Ordering::SeqCst) {
+                    return Err(crate::AffectStoreError::storage(std::io::Error::other(
+                        "affect read failed",
+                    )));
+                }
                 Ok(AffectState::default())
             })
         }
@@ -8549,6 +8587,7 @@ mod tests {
         updates: Mutex<Vec<RelationState>>,
         receipt: Mutex<Option<RelationState>>,
         fail_reads: AtomicBool,
+        fail_writes: AtomicBool,
     }
 
     impl RelationStore for TestRelationStore {
@@ -8572,6 +8611,11 @@ mod tests {
 
         fn set<'a>(&'a self, state: RelationState) -> RelationStoreFuture<'a, RelationState> {
             Box::pin(async move {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(RelationStoreError::storage(std::io::Error::other(
+                        "relation write failed",
+                    )));
+                }
                 self.updates
                     .lock()
                     .expect("relation recorder lock")
@@ -8689,32 +8733,6 @@ mod tests {
                         topic: "runtime closure".to_owned(),
                     })
                     .with_state_update(StateUpdateProposal::ResolveOpenLoop { open_loop_id }))
-            })
-        }
-    }
-
-    struct InteractionCueModel;
-
-    impl ModelBackend for InteractionCueModel {
-        fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
-            Box::pin(async move {
-                let WorldEventKind::InteractionCuesObserved(observed) = input.event.kind() else {
-                    return Err(ModelBackendError::InvalidPlan {
-                        reason: "expected interaction cue event".to_owned(),
-                    });
-                };
-                let evolved = crate::apply_interaction_cues(
-                    observed.person_id,
-                    input.relation,
-                    input.affect,
-                    observed.cues(),
-                )
-                .map_err(|error| ModelBackendError::InvalidPlan {
-                    reason: error.to_string(),
-                })?;
-                Ok(DecisionPlan::silent()
-                    .with_state_update(StateUpdateProposal::Affect(evolved.affect))
-                    .with_state_update(StateUpdateProposal::Relation(evolved.relation)))
             })
         }
     }
@@ -11497,8 +11515,8 @@ mod tests {
             let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
                 RuntimeConfig::default(),
                 CoreServices::with_model(model)
-                    .with_affect(affects)
-                    .with_relations(relations),
+                    .with_affect(affects.clone())
+                    .with_relations(relations.clone()),
             )
             .expect("valid runtime");
             let arbiter = ActionArbiter::new(
@@ -11506,12 +11524,16 @@ mod tests {
                     .with_capabilities(all_capabilities())
                     .with_execution_timer(ExecutionTimer::Declared),
             );
-            for (person, expected_affect, expected_relation) in [
-                (known_person, affect, Some(relation)),
-                (PersonId::new(), AffectState::default(), None),
-                (known_person, affect, Some(relation)),
-            ] {
+            for person in [known_person, PersonId::new(), known_person] {
                 let event = direct_message(ConversationId::new(), person);
+                let WorldEventKind::MessageReceived(message) = event.kind() else {
+                    unreachable!("message fixture");
+                };
+                let expected = crate::evolve_interaction_state(
+                    message,
+                    relations.get(person),
+                    affects.get(person).unwrap_or_default(),
+                );
                 let result = if with_actions {
                     runtime
                         .process_event_with_planner_and_actions(
@@ -11529,8 +11551,8 @@ mod tests {
                 ));
                 let inputs = seen.lock().expect("recorded inputs");
                 let input = inputs.last().expect("planner was called");
-                assert_eq!(input.affect, expected_affect);
-                assert_eq!(input.relation, expected_relation);
+                assert_eq!(input.affect, expected.affect);
+                assert_eq!(input.relation, Some(expected.relation));
                 assert_eq!(runtime.cognitive.affect(), input.affect);
                 assert_eq!(runtime.cognitive.relation(), input.relation);
             }
@@ -11971,6 +11993,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_evolve_once_even_when_reply_is_prohibited() {
+        for with_actions in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let affects = Arc::new(TestAffectStore::default());
+            let relations = Arc::new(TestRelationStore::default());
+            let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::with_model(CountingModel {
+                    calls: calls.clone(),
+                })
+                .with_affect(affects.clone())
+                .with_relations(relations.clone()),
+            )
+            .expect("valid runtime");
+            let mut message = match direct_message(ConversationId::new(), PersonId::new()).kind() {
+                WorldEventKind::MessageReceived(message) => message.clone(),
+                _ => unreachable!("message fixture"),
+            };
+            message.visible_reply_allowed = false;
+            let expected = crate::evolve_interaction_state(&message, None, AffectState::default());
+            let event = WorldEvent::message_received(EventPriority::Normal, message);
+            let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+            let result = if with_actions {
+                runtime
+                    .process_event_with_planner_and_actions(event, &arbiter, &ImmediateActionPort)
+                    .await
+            } else {
+                runtime.process_event_with_planner(event).await
+            };
+            assert!(result.is_ok());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                affects.updates.lock().expect("affect writes").as_slice(),
+                &[(expected.relation.person_id, expected.affect)]
+            );
+            assert_eq!(
+                relations
+                    .updates
+                    .lock()
+                    .expect("relation writes")
+                    .as_slice(),
+                &[expected.relation]
+            );
+            assert_eq!(runtime.cognitive.affect(), expected.affect);
+            assert_eq!(runtime.cognitive.relation(), Some(expected.relation));
+            let changes = runtime.take_turn_transitions().join(" ");
+            assert!(changes.contains("affect[message]"), "{changes}");
+            assert!(changes.contains("relation[message]"), "{changes}");
+        }
+    }
+
+    struct CueProposalModel {
+        affects: Arc<RoundTripAffectStore>,
+        latest: AffectState,
+        cues: InteractionCues,
+    }
+
+    impl ModelBackend for CueProposalModel {
+        fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async move {
+                let WorldEventKind::MessageReceived(message) = input.event.kind() else {
+                    unreachable!("message fixture");
+                };
+                let structural =
+                    crate::evolve_interaction_state(message, None, AffectState::default());
+                assert_eq!(
+                    input.affect, structural.affect,
+                    "evolution precedes planning"
+                );
+                assert_eq!(input.relation, Some(structural.relation));
+                self.affects.set(message.sender, self.latest);
+                Ok(
+                    DecisionPlan::silent().with_state_update(
+                        StateUpdateProposal::InteractionCues {
+                            person_id: message.sender,
+                            cues: self.cues,
+                        },
+                    ),
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_cues_use_latest_affect_without_repeating_structural_evolution() {
+        let person_id = PersonId::new();
+        let affects = Arc::new(RoundTripAffectStore::default());
+        let relations = Arc::new(TestRelationStore::default());
+        let latest = AffectState {
+            valence: -0.8,
+            arousal: 0.6,
+            social_energy: 0.4,
+            curiosity: 0.7,
+        };
+        let cues = InteractionCues {
+            sentiment_valence: 0.6,
+            sentiment_confidence: 0.9,
+            ..InteractionCues::default()
+        };
+        let expected = crate::apply_interaction_cues(person_id, None, latest, cues)
+            .expect("valid cues")
+            .affect;
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(CueProposalModel {
+                affects: affects.clone(),
+                latest,
+                cues,
+            })
+            .with_affect(affects.clone())
+            .with_relations(relations.clone()),
+        )
+        .expect("valid runtime");
+        runtime
+            .process_event_with_planner(direct_message(ConversationId::new(), person_id))
+            .await
+            .expect("turn");
+        assert_eq!(affects.get(person_id), Some(expected));
+        assert_eq!(runtime.cognitive.affect(), expected);
+        assert_eq!(relations.updates.lock().expect("relation writes").len(), 1);
+        assert!(
+            runtime
+                .take_turn_transitions()
+                .iter()
+                .any(|line| line.contains("affect[cues]"))
+        );
+    }
+
+    #[tokio::test]
+    async fn intrinsic_interaction_respects_independent_store_read_failures() {
+        for (affect_unavailable, relation_unavailable) in
+            [(true, false), (false, true), (true, true)]
+        {
+            let affects = Arc::new(TestAffectStore::default());
+            let relations = Arc::new(TestRelationStore::default());
+            affects
+                .fail_reads
+                .store(affect_unavailable, Ordering::SeqCst);
+            relations
+                .fail_reads
+                .store(relation_unavailable, Ordering::SeqCst);
+            let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::with_model(FakeModel)
+                    .with_affect(affects.clone())
+                    .with_relations(relations.clone()),
+            )
+            .expect("valid runtime");
+            runtime
+                .process_event_with_planner(direct_message(ConversationId::new(), PersonId::new()))
+                .await
+                .expect("available channels still work");
+            assert_eq!(
+                affects.updates.lock().expect("affect writes").len(),
+                usize::from(!affect_unavailable)
+            );
+            assert_eq!(
+                relations.updates.lock().expect("relation writes").len(),
+                usize::from(!relation_unavailable)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn intrinsic_partial_commit_retains_changes_without_running_the_model() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let affects = Arc::new(TestAffectStore::default());
+        let relations = Arc::new(TestRelationStore::default());
+        relations.fail_writes.store(true, Ordering::SeqCst);
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(CountingModel {
+                calls: calls.clone(),
+            })
+            .with_affect(affects.clone())
+            .with_relations(relations),
+        )
+        .expect("valid runtime");
+        let event = direct_message(ConversationId::new(), PersonId::new());
+        assert!(matches!(
+            runtime.process_event_with_planner(event).await,
+            Err(PlannerError::StateUpdate {
+                kind: "relation",
+                applied_before_failure: 1,
+                ..
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let writes = affects.updates.lock().expect("affect writes");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(runtime.cognitive.affect(), writes[0].1);
+        assert_eq!(runtime.cognitive.relation(), None);
+        let changes = runtime.take_turn_transitions().join(" ");
+        assert!(changes.contains("affect[message]"), "{changes}");
+        assert!(!changes.contains("relation[message]"), "{changes}");
+    }
+
+    #[tokio::test]
     async fn planner_state_updates_are_applied_to_ports_and_working_state() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
@@ -12018,8 +12238,13 @@ mod tests {
             runtime.process_event(due),
             ProcessingOutcome::Observed(_)
         ));
+        let event = direct_message(conversation_id, person_id);
+        let WorldEventKind::MessageReceived(message) = event.kind() else {
+            unreachable!("message fixture");
+        };
+        let structural = crate::evolve_interaction_state(message, None, AffectState::default());
         runtime
-            .process_event_with_planner(direct_message(conversation_id, person_id))
+            .process_event_with_planner(event)
             .await
             .expect("state updates should apply");
 
@@ -12037,7 +12262,13 @@ mod tests {
             .lock()
             .expect("affect recorder lock")
             .clone();
-        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written.len(),
+            2,
+            "one intrinsic write and one deliberate proposal"
+        );
+        assert_eq!(written[0], (person_id, structural.affect));
+        let written = &written[1..];
         assert_eq!(written[0].0, person_id);
         let rate = crate::AffectTransition::default().deliberate_rate;
         let start = AffectState::default();
@@ -12056,7 +12287,7 @@ mod tests {
                 .lock()
                 .expect("relation recorder lock")
                 .as_slice(),
-            &[relation]
+            &[structural.relation, relation]
         );
         assert_eq!(
             open_loops
@@ -12127,95 +12358,104 @@ mod tests {
         );
         assert_eq!(
             affects.updates.lock().expect("affect recorder lock").len(),
-            1,
-            "fail-closed 是按存储分开的：情绪这一份读到了，照常写"
+            2,
+            "affect remains writable for both observation and deliberate proposal"
         );
     }
 
     #[tokio::test]
     async fn interaction_cue_events_hydrate_and_persist_their_person_state() {
-        let person_id = PersonId::new();
-        let cues = InteractionCues {
-            sentiment_valence: 0.65,
-            sentiment_arousal: 0.35,
-            sentiment_confidence: 0.9,
-            gratitude_strength: 0.8,
-        };
-        let observed = InteractionCuesObservedEvent::new(person_id, cues).expect("bounded cues");
-        let expected =
-            crate::apply_interaction_cues(person_id, None, AffectState::default(), observed.cues())
-                .expect("fixed-point cues stay bounded");
-        let affects = Arc::new(TestAffectStore::default());
-        let relations = Arc::new(TestRelationStore::default());
-        let services = CoreServices::with_model(InteractionCueModel)
+        for with_actions in [false, true] {
+            let person_id = PersonId::new();
+            let cues = InteractionCues {
+                sentiment_valence: 0.65,
+                sentiment_arousal: 0.35,
+                sentiment_confidence: 0.9,
+                gratitude_strength: 0.8,
+            };
+            let observed =
+                InteractionCuesObservedEvent::new(person_id, cues).expect("bounded cues");
+            let expected = crate::apply_interaction_cues(
+                person_id,
+                None,
+                AffectState::default(),
+                observed.cues(),
+            )
+            .expect("fixed-point cues stay bounded");
+            let affects = Arc::new(TestAffectStore::default());
+            let relations = Arc::new(TestRelationStore::default());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let services = CoreServices::with_model(CountingModel {
+                calls: calls.clone(),
+            })
             .with_affect(affects.clone())
             .with_relations(relations.clone());
-        let (_handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("valid runtime");
-        let event = WorldEvent::new(
-            Utc::now(),
-            EventScope::Person { person_id },
-            EventPriority::Normal,
-            WorldEventKind::InteractionCuesObserved(observed),
-        );
+            let (_handle, mut runtime) =
+                CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                    .expect("valid runtime");
+            let event = WorldEvent::new(
+                Utc::now(),
+                EventScope::Person { person_id },
+                EventPriority::Normal,
+                WorldEventKind::InteractionCuesObserved(observed),
+            );
 
-        let outcome = runtime
-            .process_event_with_planner(event)
-            .await
+            let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+            let outcome = if with_actions {
+                runtime
+                    .process_event_with_planner_and_actions(event, &arbiter, &ImmediateActionPort)
+                    .await
+            } else {
+                runtime.process_event_with_planner(event).await
+            }
             .expect("cue state should persist");
-        assert!(matches!(
-            outcome,
-            PlannedProcessingOutcome::Planned { plan, .. }
-                if plan.intents.is_empty() && plan.state_updates.len() == 2
-        ));
-        // **读两次是有意的**：一次是这一轮装配上下文，一次是模型提更新时的
-        // 读—改—写。少了后者，整行覆盖会把这一轮刚发生的落空一起抹掉。
-        // 这里守的是原意——**只写一次**（下面那条断言），不是"只读一次"。
-        assert_eq!(
-            affects
-                .reads
-                .lock()
-                .expect("affect recorder lock")
-                .as_slice(),
-            &[person_id, person_id]
-        );
-        assert_eq!(
-            relations
-                .reads
-                .lock()
-                .expect("relation recorder lock")
-                .as_slice(),
-            &[person_id]
-        );
-        // 写下去的是**靠拢之后**的状态，不是模型提的那个值本身：
-        // `TestAffectStore::get` 回默认状态，所以它落在中性到 `expected.affect`
-        // 之间的那一段上。关系那一侧不受影响（它本来就走 delta 通道）。
-        let written = affects
-            .updates
-            .lock()
-            .expect("affect recorder lock")
-            .clone();
-        assert_eq!(written.len(), 1, "语义理解只该写一次情绪");
-        assert_eq!(written[0].0, person_id);
-        let start = AffectState::default();
-        let rate = crate::AffectTransition::default().deliberate_rate;
-        assert!(
-            (written[0].1.valence
-                - (start.valence + (expected.affect.valence - start.valence) * rate))
-                .abs()
-                < 1e-5,
-            "实际 {:?}",
-            written[0].1
-        );
-        assert_eq!(
-            relations
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "cue events are handled entirely by Core"
+            );
+            assert!(matches!(
+                outcome,
+                PlannedProcessingOutcome::Planned { plan, .. }
+                    if plan.intents.is_empty() && plan.state_updates.is_empty()
+            ));
+            assert_eq!(
+                affects
+                    .reads
+                    .lock()
+                    .expect("affect recorder lock")
+                    .as_slice(),
+                &[person_id, person_id]
+            );
+            assert_eq!(
+                relations
+                    .reads
+                    .lock()
+                    .expect("relation recorder lock")
+                    .as_slice(),
+                &[person_id]
+            );
+            let written = affects
                 .updates
                 .lock()
-                .expect("relation recorder lock")
-                .as_slice(),
-            &[expected.relation]
-        );
+                .expect("affect recorder lock")
+                .clone();
+            assert_eq!(written.len(), 1, "语义理解只该写一次情绪");
+            assert_eq!(written[0].0, person_id);
+            assert_eq!(
+                written[0].1, expected.affect,
+                "natural evolution is not a deliberate model proposal"
+            );
+            assert_eq!(runtime.cognitive.affect(), expected.affect);
+            assert!(
+                relations
+                    .updates
+                    .lock()
+                    .expect("relation recorder lock")
+                    .is_empty(),
+                "cues must not write or create a relation"
+            );
+        }
     }
 
     #[tokio::test]
@@ -15423,14 +15663,19 @@ mod tests {
         // **必须真的走一趟回合**：排队的误差是在回合装配上下文之前落盘的
         // （`flush_prediction_affect`）。没有这一趟，"情绪没被改"只证明队列是空的，
         // 证明不了那道域闸门拦住了它。
+        let incoming = spoken_message(
+            conversation_id,
+            person_id,
+            ConversationKind::Direct,
+            "查到了吗",
+        );
+        let WorldEventKind::MessageReceived(message) = incoming.kind() else {
+            unreachable!("message fixture");
+        };
+        let structural = crate::evolve_interaction_state(message, None, AffectState::default());
         let outcome = runtime
             .process_event_with_planner_and_actions(
-                spoken_message(
-                    conversation_id,
-                    person_id,
-                    ConversationKind::Direct,
-                    "查到了吗",
-                ),
+                incoming,
                 &ActionArbiter::new(ActionArbiterConfig::default()),
                 &FakeActionPort,
             )
@@ -15453,21 +15698,23 @@ mod tests {
                 .is_none(),
             "工具域的事不许在社交域留下读数"
         );
-        assert!(
+        assert_eq!(
             affect
                 .updates
                 .lock()
                 .expect("affect recorder lock")
-                .is_empty(),
-            "工具超时不是她情绪的事"
+                .as_slice(),
+            &[(person_id, structural.affect)],
+            "only the incoming message, not the tool miss, changes affect"
         );
-        assert!(
+        assert_eq!(
             relations
                 .updates
                 .lock()
                 .expect("relation recorder lock")
-                .is_empty(),
-            "工具超时不是关系的事"
+                .as_slice(),
+            &[structural.relation],
+            "only the incoming message, not the tool miss, changes relation"
         );
         // 但它照样进误差账本：内部压力仍然被抬高，她仍然更想开口。
         assert!(runtime.predictions().tracked_scopes() > 0);

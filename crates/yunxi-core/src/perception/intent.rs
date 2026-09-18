@@ -95,7 +95,8 @@ pub struct InteractionStateEvolution {
 /// message and never accepts a relation belonging to another person.
 ///
 /// This is the structural half of a turn; the semantic half is
-/// [`apply_interaction_cues`]. Hosts apply both once per understood message.
+/// [`apply_interaction_cues`]. Core applies structure on receipt, before reply
+/// gates; a host supplies cues without precomputing the resulting state.
 #[must_use]
 pub fn evolve_interaction_state(
     message: &MessageReceivedEvent,
@@ -121,14 +122,14 @@ pub fn apply_interaction_cues(
     let affect = AffectTransition::default().evolve(affect, &[AffectInfluence::Cues(cues)]);
 
     // **这条通道只改情绪，不改关系。** `affect` 是小时级的当下状态，由这一轮
-    // 语义理解直接写；而 `relation` 的五个维度各自只有一个写者，由宿主的两条
+    // 语义理解直接写；而 `relation` 的五个维度各自只有一个写者，由两条
     // 通道负责（见 `relation_evidence_nudge`）：
     //
-    // - `familiarity` / `comfort`：回合收尾的整行回写（结构演化，本文件的
+    // - `familiarity` / `comfort`：Core 收到消息时的结构演化（本文件的
     //   `evolve_interaction_state_inner`）。
     // - `tension` / `affinity` / `trust`：相处证据的 delta 通道。
     //
-    // 为什么把关系挡在这条通道之外：回合收尾写回的是**回合开始时的快照**。历史上
+    // 为什么把关系挡在这条通道之外：历史上的回合收尾写回使用**回合开始时的快照**，
     // 它同时携带 tension，于是在回合进行中到账的相处证据会被旧快照覆盖
     // （2026-09-14 实测：证据写 0.0256、回合收尾写回 0）。同一个坑对 affinity /
     // trust 一样成立，所以三者一起交给 delta 通道，整行回写不再写它们。
@@ -143,7 +144,7 @@ pub fn apply_interaction_cues(
 /// Structural evolution only: it reads the message's own deterministic shape
 /// (conversation kind, whether it answers her, length, punctuation) and never
 /// the semantic cues. Cue-driven affect lives in [`apply_interaction_cues`],
-/// which the host applies once per understanding pass.
+/// which Core applies once per understanding pass.
 fn evolve_interaction_state_inner(
     message: &MessageReceivedEvent,
     relation: Option<RelationState>,
@@ -188,8 +189,8 @@ fn evolve_interaction_state_inner(
         1.0,
     );
     // 结构演化只碰 familiarity（这次互动本身让她更熟悉对方）与 comfort（这次互动
-    // 的相处口径）。tension / affinity / trust 由证据 delta 通道独占：回合收尾写回的
-    // 是回合开始时的快照，它一旦也写这三列，就会覆盖掉回合进行中到账的证据。
+    // 的相处口径）。tension / affinity / trust 由证据 delta 通道独占：结构快照
+    // 一旦也写这三列，就会覆盖掉读取之后到账的证据。
 
     // 没有语义 cues 时，情绪只被结构信号往基线拉。语义那部分由
     // `apply_interaction_cues` 在同一次理解里补上，两边各写一次，不重复计入。

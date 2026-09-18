@@ -48,7 +48,7 @@ use yunxi_core::{
     MessageId, MindDecisionProjection, MindDecisionReference, MindInfluenceMode, ModelBackend,
     ModelBackendError, ModelBackendFuture, PersonId, PlannerInput, ProactiveMotive,
     StateUpdateProposal, TextInferenceRequest, ToolNotificationPolicy, VisionInferenceRequest,
-    WorldEventKind, apply_interaction_cues, evolve_interaction_state,
+    WorldEventKind,
 };
 
 const FALLBACK_ROUTE_CAPACITY: usize = 256;
@@ -3086,10 +3086,7 @@ fn active_mind_no_output_plan(
             let mut plan = DecisionPlan {
                 disposition: DecisionDisposition::Defer,
                 intents: Vec::new(),
-                state_updates: interaction_state_updates_with_cues(
-                    input,
-                    InteractionCues::default(),
-                ),
+                state_updates: interaction_cue_updates(input, InteractionCues::default()),
                 expectations: Vec::new(),
                 goal: None,
             };
@@ -3143,7 +3140,7 @@ fn ambient_group_interjection_veto(
     if ambient_mind_intent_present(input, projection) {
         return None;
     }
-    Some(silent_with_interaction_state(input))
+    Some(DecisionPlan::silent())
 }
 
 /// 关系张力达到这个值，静默门控才考虑不接这条。
@@ -3208,7 +3205,7 @@ fn silence_gate_plan(input: &PlannerInput, sender_is_admin: bool) -> Option<Deci
             message.sender,
         );
     }
-    Some(silent_with_interaction_state(input))
+    Some(DecisionPlan::silent())
 }
 
 /// 静默判据本体：纯粹、可测，不碰配置也不打日志。
@@ -3675,7 +3672,7 @@ async fn register_core_tool_intents(
     Some(DecisionPlan {
         disposition: DecisionDisposition::SpecialAction,
         intents,
-        state_updates: interaction_state_updates_with_cues(input, interaction_cues),
+        state_updates: interaction_cue_updates(input, interaction_cues),
         expectations: Vec::new(),
         goal: None,
     })
@@ -6273,29 +6270,9 @@ fn parse_positive_i64(value: &str) -> Option<i64> {
 /// model call. This is also the host effect-permission gate for shadow input.
 fn pre_model_plan(input: &PlannerInput) -> Result<Option<DecisionPlan>, ModelBackendError> {
     match input.event.kind() {
-        WorldEventKind::InteractionCuesObserved(observed) => {
-            let evolved = apply_interaction_cues(
-                observed.person_id,
-                input.relation,
-                input.affect,
-                observed.cues(),
-            )
-            .map_err(|error| ModelBackendError::InvalidPlan {
-                reason: error.to_string(),
-            })?;
-            Ok(Some(DecisionPlan {
-                disposition: DecisionDisposition::Silent,
-                intents: Vec::new(),
-                state_updates: vec![
-                    StateUpdateProposal::Affect(evolved.affect),
-                    StateUpdateProposal::Relation(evolved.relation),
-                ],
-                expectations: Vec::new(),
-                goal: None,
-            }))
-        }
+        WorldEventKind::InteractionCuesObserved(_) => Ok(Some(DecisionPlan::silent())),
         WorldEventKind::MessageReceived(message) if !message.visible_reply_allowed => {
-            Ok(Some(silent_with_interaction_state(input)))
+            Ok(Some(DecisionPlan::silent()))
         }
         _ => Ok(None),
     }
@@ -6397,7 +6374,7 @@ impl ModelBackend for KoviModelBackend {
                             );
                             return Ok(silent_wait_plan(input, InteractionCues::default()));
                         }
-                        return Ok(silent_with_interaction_state(input));
+                        return Ok(DecisionPlan::silent());
                     };
                     let vision_attachments = context.vision_attachments.clone();
                     (
@@ -6472,11 +6449,7 @@ impl ModelBackend for KoviModelBackend {
                     if message.stop_requested
                         || message.content.as_text().trim_start().starts_with('#')
                     {
-                        return Ok(if message.stop_requested {
-                            silent_with_interaction_state(input)
-                        } else {
-                            DecisionPlan::silent()
-                        });
+                        return Ok(DecisionPlan::silent());
                     }
                     (
                         Some(message),
@@ -6894,7 +6867,7 @@ impl ModelBackend for KoviModelBackend {
                         message_id_for_log(input),
                         conversation_id_for_log(input),
                     );
-                    return Ok(silent_with_interaction_state(input));
+                    return Ok(DecisionPlan::silent());
                 }
                 admission.ticket
             } else {
@@ -6907,7 +6880,7 @@ impl ModelBackend for KoviModelBackend {
                     message_id_for_log(input),
                     conversation_id_for_log(input),
                 );
-                return Ok(silent_with_interaction_state(input));
+                return Ok(DecisionPlan::silent());
             }
             let vision_disabled = config::get().vision().disabled();
             let carries_images = message.is_some_and(|message| {
@@ -6937,7 +6910,7 @@ impl ModelBackend for KoviModelBackend {
                     conversation_id_for_log(input),
                 );
                 crate::model::finish(ticket).await;
-                return Ok(silent_with_interaction_state(input));
+                return Ok(DecisionPlan::silent());
             }
             // 这一轮的图片既没被视觉 Provider 处理、也没解析成可用地址时，模型
             // 只被告知"有一条图片"却看不到内容，于是只能写出"这张图我还没看懂"
@@ -6959,7 +6932,7 @@ impl ModelBackend for KoviModelBackend {
                     vision_resolution_error.is_some(),
                 );
                 crate::model::finish(ticket).await;
-                return Ok(silent_with_interaction_state(input));
+                return Ok(DecisionPlan::silent());
             }
             // 这一轮在群聊里占用的"可见回复"名额。预留是乐观的（生成之前
             // 先占位），所以拿到 token 之后，回合结束时若确实没有可见正文
@@ -7047,7 +7020,7 @@ impl ModelBackend for KoviModelBackend {
                                 snapshot.rate_limit,
                             );
                             crate::model::finish(ticket).await;
-                            return Ok(silent_with_interaction_state(input));
+                            return Ok(DecisionPlan::silent());
                         }
                     }
                 }
@@ -7516,7 +7489,7 @@ impl ModelBackend for KoviModelBackend {
                     {
                         if ambient_group_turn {
                             crate::model::finish(ticket).await;
-                            return Ok(silent_with_interaction_state(input));
+                            return Ok(DecisionPlan::silent());
                         }
                         kovi::log::warn!(
                             "Yunxi Core vision model fallback: event_id={} message_id={} conversation_id={}",
@@ -7561,7 +7534,7 @@ impl ModelBackend for KoviModelBackend {
                     {
                         if ambient_group_turn {
                             crate::model::finish(ticket).await;
-                            return Ok(silent_with_interaction_state(input));
+                            return Ok(DecisionPlan::silent());
                         }
                         kovi::log::warn!(
                             "Yunxi Core model fallback: event_id={} message_id={} conversation_id={} reason=model_error_response",
@@ -7608,7 +7581,7 @@ impl ModelBackend for KoviModelBackend {
                             && is_current(ticket).await
                         {
                             crate::model::finish(ticket).await;
-                            return Ok(silent_with_interaction_state(input));
+                            return Ok(DecisionPlan::silent());
                         }
                         let parsed = parse_plain_core_response(&response.content);
                         kovi::log::info!(
@@ -7624,7 +7597,7 @@ impl ModelBackend for KoviModelBackend {
                     None if is_current(ticket).await => {
                         if ambient_group_turn {
                             crate::model::finish(ticket).await;
-                            return Ok(silent_with_interaction_state(input));
+                            return Ok(DecisionPlan::silent());
                         }
                         kovi::log::warn!(
                             "Yunxi Core model fallback: event_id={} message_id={} conversation_id={} reason=model_cancelled_or_failed",
@@ -7672,7 +7645,7 @@ impl ModelBackend for KoviModelBackend {
                                 InteractionCues::default(),
                             ));
                         }
-                        return Ok(silent_with_interaction_state(input));
+                        return Ok(DecisionPlan::silent());
                     }
                 }
             };
@@ -8498,7 +8471,7 @@ impl ModelBackend for KoviModelBackend {
                 );
             }
             let mut state_updates = if message.is_some() {
-                interaction_state_updates_with_cues(input, parsed_response.interaction_cues)
+                interaction_cue_updates(input, parsed_response.interaction_cues)
             } else {
                 visible_reply_state_updates(input.event.kind())
             };
@@ -8606,39 +8579,29 @@ fn defer_unroutable_due(input: &PlannerInput) -> DecisionPlan {
     })
 }
 
-/// Convert Core's deterministic sender-scoped evolution into planner updates.
-/// This remains independent of whether the model replied, stayed silent, or
-/// selected a tool; all three outcomes observed the same incoming interaction.
-fn interaction_state_updates_with_cues(
+/// Pass semantic evidence to Core without recomputing structural evolution
+/// or materializing an affect/relation snapshot in the host.
+fn interaction_cue_updates(
     input: &PlannerInput,
     cues: InteractionCues,
 ) -> Vec<StateUpdateProposal> {
     let WorldEventKind::MessageReceived(message) = input.event.kind() else {
         return Vec::new();
     };
-    let structural = evolve_interaction_state(message, input.relation, input.affect);
-    let evolved = apply_interaction_cues(
-        message.sender,
-        Some(structural.relation),
-        structural.affect,
+    if cues == InteractionCues::default() {
+        return Vec::new();
+    }
+    vec![StateUpdateProposal::InteractionCues {
+        person_id: message.sender,
         cues,
-    )
-    .unwrap_or(structural);
-    vec![
-        StateUpdateProposal::Affect(evolved.affect),
-        StateUpdateProposal::Relation(evolved.relation),
-    ]
-}
-
-fn silent_with_interaction_state(input: &PlannerInput) -> DecisionPlan {
-    silent_with_interaction_cues(input, InteractionCues::default())
+    }]
 }
 
 fn silent_with_interaction_cues(input: &PlannerInput, cues: InteractionCues) -> DecisionPlan {
     DecisionPlan {
         disposition: DecisionDisposition::Silent,
         intents: Vec::new(),
-        state_updates: interaction_state_updates_with_cues(input, cues),
+        state_updates: interaction_cue_updates(input, cues),
         expectations: Vec::new(),
         goal: None,
     }
@@ -8755,10 +8718,10 @@ mod tests {
         eligible_mind_candidates, explicit_message_batch_needs_repair,
         explicit_message_count_for_event, explicit_message_count_for_input,
         explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
-        group_reply_gap_secs_for_sender, insert_persona_context,
-        interaction_state_updates_with_cues, intrinsic_autonomous_intent_prompt,
-        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
-        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
+        group_reply_gap_secs_for_sender, insert_persona_context, interaction_cue_updates,
+        intrinsic_autonomous_intent_prompt, intrinsic_fallback_is_eligible,
+        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
+        is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
@@ -8802,7 +8765,7 @@ mod tests {
         PlannerInput, PlannerStateSnapshot, ProactiveMotive, ProspectiveMemoryEvent, RelationState,
         SelfModel, SelfModelSnapshot, SpeakTarget, StateUpdateProposal, ToolNotificationPolicy,
         WorkingState, WorkingStateConfig, WorldEvent, WorldEventKind, event_action_idempotency_key,
-        evolve_interaction_state, planned_action_idempotency_key,
+        planned_action_idempotency_key,
     };
 
     fn message_input(person_id: PersonId, visible_reply_allowed: bool) -> PlannerInput {
@@ -13791,35 +13754,17 @@ mod tests {
     fn semantic_cues_do_not_enter_the_plan_relation_update() {
         let person_id = PersonId::new();
         let input = message_input(person_id, true);
-        let WorldEventKind::MessageReceived(message) = input.event.kind() else {
-            unreachable!("fixture is a message")
+        let cues = InteractionCues {
+            sentiment_valence: 0.7,
+            sentiment_arousal: 0.2,
+            sentiment_confidence: 1.0,
+            gratitude_strength: 0.8,
         };
-        let structural = evolve_interaction_state(message, None, input.affect);
-        let updates = interaction_state_updates_with_cues(
-            &input,
-            InteractionCues {
-                sentiment_valence: 0.7,
-                sentiment_arousal: 0.2,
-                sentiment_confidence: 1.0,
-                gratitude_strength: 0.8,
-            },
+        assert_eq!(
+            interaction_cue_updates(&input, cues),
+            vec![StateUpdateProposal::InteractionCues { person_id, cues }]
         );
-        let relation = updates
-            .iter()
-            .find_map(|update| match update {
-                StateUpdateProposal::Relation(relation) => Some(*relation),
-                _ => None,
-            })
-            .expect("relation update");
-
-        // 回合里的关系更新只有结构那一份：familiarity 与 comfort。好感、信任与张力
-        // 由相处证据的 delta 通道独占——计划里带着它们，就会在回合收尾用回合开始时的
-        // 快照覆盖掉同期到账的证据（2026-09-14 张力事故，好感和信任同形）。
-        assert_eq!(relation.familiarity, structural.relation.familiarity);
-        assert_eq!(relation.comfort, structural.relation.comfort);
-        assert_eq!(relation.affinity, structural.relation.affinity);
-        assert_eq!(relation.trust, structural.relation.trust);
-        assert_eq!(relation.tension, structural.relation.tension);
+        assert!(interaction_cue_updates(&input, InteractionCues::default()).is_empty());
     }
 
     #[test]
@@ -13830,7 +13775,7 @@ mod tests {
             .expect("valid observation plan")
             .expect("reply-disabled messages are handled locally");
         assert!(plan.intents.is_empty());
-        assert_eq!(plan.state_updates.len(), 2);
+        assert!(plan.state_updates.is_empty());
 
         assert!(
             pre_model_plan(&message_input(person_id, true))
@@ -13858,7 +13803,7 @@ mod tests {
             .expect("valid cue plan")
             .expect("cue events are handled locally");
         assert!(cue_plan.intents.is_empty());
-        assert_eq!(cue_plan.state_updates.len(), 2);
+        assert!(cue_plan.state_updates.is_empty());
     }
 
     #[test]

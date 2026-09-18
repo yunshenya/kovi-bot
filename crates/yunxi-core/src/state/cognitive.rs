@@ -21,7 +21,7 @@
 //! 2. `hydrate_*`——一次**注水**，把端口里读回来的权威值取回聚合。它不产生
 //!    `StateChange`，因为它不是演化。
 //! 3. `record_committed_*`——仅供 reducer 接收持久化成功的回执，同步工作副本并
-//!    记录提案的实际变更；失败的写入不能走这条路。
+//!    记录演化的实际变更及其来源；失败的写入不能走这条路。
 //!
 //! 聚合的字段是私有的，外部只能读。
 //!
@@ -555,15 +555,16 @@ impl CognitiveState {
         &mut self,
         before: AffectState,
         after: AffectState,
+        cause: StateCause,
         now: DateTime<Utc>,
     ) -> Option<StateChange> {
         self.affect = after;
         if before == after {
             return None;
         }
-        self.load.advance(now, StateCause::Proposal, Duration::ZERO);
+        self.load.advance(now, cause, Duration::ZERO);
         Some(StateChange::Affect {
-            cause: StateCause::Proposal,
+            cause,
             before,
             after,
         })
@@ -572,6 +573,7 @@ impl CognitiveState {
     pub(crate) fn record_committed_relation(
         &mut self,
         after: RelationState,
+        cause: StateCause,
         now: DateTime<Utc>,
     ) -> Option<StateChange> {
         let before = self
@@ -581,9 +583,9 @@ impl CognitiveState {
         if before == Some(after) {
             return None;
         }
-        self.load.advance(now, StateCause::Proposal, Duration::ZERO);
+        self.load.advance(now, cause, Duration::ZERO);
         Some(StateChange::Relation {
-            cause: StateCause::Proposal,
+            cause,
             before: before.unwrap_or_else(|| RelationState::new(after.person_id)),
             after,
         })

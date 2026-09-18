@@ -123,18 +123,7 @@ impl CoreModelBackend for FakeModel {
                 .filter(|memory| memory.occurred_at() < message.timestamp)
                 .count();
             let relation_before = input.relation;
-            let mut relation =
-                relation_before.unwrap_or_else(|| yunxi_core::RelationState::new(message.sender));
-            relation.familiarity = (relation.familiarity + 0.05).clamp(-1.0, 1.0);
-            relation.comfort = (relation.comfort + 0.02).clamp(-1.0, 1.0);
-            let mut affect = input.affect;
-            affect.arousal = (affect.arousal + 0.01).clamp(-1.0, 1.0);
-            affect.social_energy = (affect.social_energy - 0.01).clamp(0.0, 1.0);
-            affect.curiosity = (affect.curiosity + 0.01).clamp(0.0, 1.0);
-            let state_updates = vec![
-                StateUpdateProposal::Affect(affect),
-                StateUpdateProposal::Relation(relation),
-            ];
+            let state_updates = Vec::new();
 
             let context = if prior_memories == 0
                 && input.open_loops.is_empty()

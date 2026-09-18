@@ -98,6 +98,16 @@ impl<'a> StateWriteScope<'a> {
                 ));
             }
             StateUpdateProposal::Relation(_) => {}
+            StateUpdateProposal::InteractionCues { person_id, .. }
+                if !matches!(event.kind(), crate::WorldEventKind::MessageReceived(message)
+                    if message.sender == *person_id) =>
+            {
+                return Err(StateUpdateViolation::new(
+                    "interaction_cues",
+                    "semantic cues must describe this turn's incoming message",
+                ));
+            }
+            StateUpdateProposal::InteractionCues { .. } => {}
             StateUpdateProposal::SetTopic {
                 conversation_id, ..
             } if event.scope().conversation_id() != Some(*conversation_id) => {
@@ -326,6 +336,103 @@ impl<'a> StateReducer<'a> {
         self.changes
     }
 
+    /// Observe intrinsic interaction effects independently of reply/planner gates.
+    pub(crate) async fn observe_interaction(
+        &mut self,
+        input: &PlannerInput,
+    ) -> Result<usize, StateUpdateFailure> {
+        let Some(services) = self.services.clone() else {
+            return Ok(0);
+        };
+        match input.event.kind() {
+            crate::WorldEventKind::MessageReceived(message) => {
+                let evolved =
+                    crate::evolve_interaction_state(message, input.relation, input.affect);
+                let mut applied = 0;
+                if input.affect_read.is_writable() {
+                    let confirmed = services
+                        .affect
+                        .set(message.sender, evolved.affect)
+                        .await
+                        .map_err(|error| {
+                            StateUpdateFailure::new("affect", error.to_string(), applied)
+                        })?;
+                    self.changes.extend(self.cognitive.record_committed_affect(
+                        input.affect,
+                        confirmed,
+                        crate::StateCause::Message,
+                        Utc::now(),
+                    ));
+                    applied += 1;
+                }
+                if input.relation_read.is_writable() {
+                    let confirmed =
+                        services
+                            .relations
+                            .set(evolved.relation)
+                            .await
+                            .map_err(|error| {
+                                StateUpdateFailure::new("relation", error.to_string(), applied)
+                            })?;
+                    self.changes
+                        .extend(self.cognitive.record_committed_relation(
+                            confirmed,
+                            crate::StateCause::Message,
+                            Utc::now(),
+                        ));
+                    applied += 1;
+                }
+                Ok(applied)
+            }
+            crate::WorldEventKind::InteractionCuesObserved(observed) => {
+                self.apply_cues(input, observed.person_id, observed.cues(), 0)
+                    .await
+            }
+            _ => Ok(0),
+        }
+    }
+
+    async fn apply_cues(
+        &mut self,
+        input: &PlannerInput,
+        person_id: PersonId,
+        cues: crate::InteractionCues,
+        applied: usize,
+    ) -> Result<usize, StateUpdateFailure> {
+        cues.validate().map_err(|error| {
+            StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
+        })?;
+        if !input.affect_read.is_writable() || cues == crate::InteractionCues::default() {
+            return Ok(0);
+        }
+        let services = self.services.clone().ok_or_else(|| {
+            StateUpdateFailure::new("interaction_cues", "Core services are unavailable", applied)
+        })?;
+        // Understanding may finish after other evidence has arrived. Apply
+        // cues to the latest state, never to the model's input snapshot.
+        let current = services.affect.get(person_id).await.map_err(|error| {
+            StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
+        })?;
+        let evolved =
+            crate::apply_interaction_cues(person_id, None, current, cues).map_err(|error| {
+                StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
+            })?;
+        let confirmed = services
+            .affect
+            .set(person_id, evolved.affect)
+            .await
+            .map_err(|error| {
+                StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
+            })?;
+        self.changes.extend(self.cognitive.record_committed_affect(
+            current,
+            confirmed,
+            crate::StateCause::Cues,
+            Utc::now(),
+        ));
+        Ok(1)
+    }
+
     /// 逐条应用，返回**真正写进去的条数**（被跳过的更新不算）。
     pub async fn apply_all(
         &mut self,
@@ -442,6 +549,18 @@ impl<'a> StateReducer<'a> {
         applied_updates: usize,
     ) -> Result<ApplyOutcome, StateUpdateFailure> {
         match update {
+            StateUpdateProposal::InteractionCues { person_id, cues } => {
+                return self
+                    .apply_cues(turn.input, *person_id, *cues, applied_updates)
+                    .await
+                    .map(|applied| {
+                        if applied == 0 {
+                            ApplyOutcome::Skipped
+                        } else {
+                            ApplyOutcome::Written
+                        }
+                    });
+            }
             StateUpdateProposal::Affect(affect) => {
                 // 情绪快照没读到：本轮不写。写下去的就是"她此刻是中性的"，
                 // 而库里那份真实的情绪会被直接覆盖。
@@ -490,6 +609,7 @@ impl<'a> StateReducer<'a> {
                 self.changes.extend(self.cognitive.record_committed_affect(
                     current,
                     confirmed,
+                    crate::StateCause::Proposal,
                     Utc::now(),
                 ));
             }
@@ -525,10 +645,12 @@ impl<'a> StateReducer<'a> {
                 })?;
                 // Stores may preserve evidence-owned fields instead of
                 // accepting the proposal verbatim. Their receipt is canonical.
-                self.changes.extend(
-                    self.cognitive
-                        .record_committed_relation(confirmed, Utc::now()),
-                );
+                self.changes
+                    .extend(self.cognitive.record_committed_relation(
+                        confirmed,
+                        crate::StateCause::Proposal,
+                        Utc::now(),
+                    ));
             }
             StateUpdateProposal::SetTopic {
                 conversation_id,
@@ -756,6 +878,46 @@ mod tests {
                 "relation",
                 "the update targets a person outside this turn"
             ))
+        );
+    }
+
+    #[test]
+    fn semantic_proposals_are_scoped_to_the_incoming_sender() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let scope = StateWriteScope::for_turn(&input);
+        let update = StateUpdateProposal::InteractionCues {
+            person_id: sender,
+            cues: crate::InteractionCues::default(),
+        };
+        assert!(scope.validate(&update).is_ok());
+        assert!(
+            scope
+                .validate(&StateUpdateProposal::InteractionCues {
+                    person_id: PersonId::new(),
+                    cues: crate::InteractionCues::default(),
+                })
+                .is_err()
+        );
+        let non_message = input_for(
+            WorldEvent::new(
+                Utc::now(),
+                EventScope::Person { person_id: sender },
+                EventPriority::Normal,
+                WorldEventKind::InteractionCuesObserved(
+                    crate::InteractionCuesObservedEvent::new(
+                        sender,
+                        crate::InteractionCues::default(),
+                    )
+                    .expect("valid cues"),
+                ),
+            ),
+            Vec::new(),
+        );
+        assert!(
+            StateWriteScope::for_turn(&non_message)
+                .validate(&update)
+                .is_err()
         );
     }
 

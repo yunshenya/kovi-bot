@@ -99,7 +99,7 @@ fn fake_model_and_environment_complete_a_core_action() {
     assert_eq!(
         response,
         HostResponse::Delivered {
-            message: "Yunxi heard: hello from the standalone host".to_owned(),
+            message: "Yunxi heard: hello from the standalone host [context: 0 memories, 0 open loops, familiarity 0.02, energy 1.00]".to_owned(),
             external_reference: Some("fake-delivery-1".to_owned()),
         }
     );
@@ -112,7 +112,7 @@ fn fake_model_and_environment_complete_a_core_action() {
     assert_eq!(action.conversation_id(), Some(host.conversation_id()));
     assert_eq!(
         action.content.as_text(),
-        "Yunxi heard: hello from the standalone host"
+        "Yunxi heard: hello from the standalone host [context: 0 memories, 0 open loops, familiarity 0.02, energy 1.00]"
     );
 }
 
@@ -471,7 +471,7 @@ fn persistent_core_state_restores_model_context_and_open_loops() {
         host.process_line("first persistent turn")
             .expect("first turn"),
         HostResponse::Delivered {
-            message: "Yunxi heard: first persistent turn".to_owned(),
+            message: "Yunxi heard: first persistent turn [context: 0 memories, 0 open loops, familiarity 0.02, energy 1.00]".to_owned(),
             external_reference: Some("fake-delivery-1".to_owned()),
         }
     );
@@ -502,7 +502,7 @@ fn persistent_core_state_restores_model_context_and_open_loops() {
         HostResponse::Delivered { ref message, .. }
             if message.contains("2 memories")
                 && message.contains("1 open loops")
-                && message.contains("familiarity 0.10")
+                && message.contains("familiarity 0.05")
     ));
     let closed = host.process_line("/done").expect("resolve open loop");
     assert!(matches!(

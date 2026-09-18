@@ -351,12 +351,13 @@ mod tests {
             chrono::Utc::now(),
             crate::EventScope::Person { person_id },
             crate::EventPriority::High,
-            crate::WorldEventKind::InteractionCuesObserved(
-                crate::InteractionCuesObservedEvent::new(
-                    person_id,
-                    crate::InteractionCues::default(),
+            crate::WorldEventKind::HostDeclared(
+                crate::HostDeclaredEvent::new(
+                    "contact.requested",
+                    crate::AttentionDisposition::Attend,
+                    "check in with this person",
                 )
-                .expect("valid cues"),
+                .expect("valid host event"),
             ),
         );
 

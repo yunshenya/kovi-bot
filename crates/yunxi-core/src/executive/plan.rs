@@ -25,7 +25,9 @@ use crate::executive::ExecutiveSnapshot;
 use crate::executive::arbiter::ActionCapability;
 use crate::executive::arbiter::ActionDescriptor;
 use crate::identity::Owner;
-use crate::identity::{ConversationId, ConversationKind, ConversationMember, GoalId, OpenLoopId};
+use crate::identity::{
+    ConversationId, ConversationKind, ConversationMember, GoalId, OpenLoopId, PersonId,
+};
 use crate::memory::Memory;
 use crate::mind::{MindSnapshot, MindValidationError};
 use crate::motivation::goal::{Goal, GoalDraft};
@@ -739,6 +741,12 @@ impl DecisionDisposition {
 pub enum StateUpdateProposal {
     Affect(AffectState),
     Relation(RelationState),
+    /// Semantic evidence from this message's existing understanding pass.
+    /// Core computes the affect change; hosts must not pre-evolve a snapshot.
+    InteractionCues {
+        person_id: PersonId,
+        cues: InteractionCues,
+    },
     SetTopic {
         conversation_id: ConversationId,
         topic: String,
@@ -782,6 +790,9 @@ impl StateUpdateProposal {
             Self::Relation(relation) => relation
                 .validate()
                 .map_err(PlannerOutputValidationError::InvalidRelation),
+            Self::InteractionCues { cues, .. } => cues
+                .validate()
+                .map_err(PlannerOutputValidationError::InvalidInteractionCues),
             Self::SetTopic { topic, .. } => validate_topic(topic),
             Self::ConversationDirective { .. } => Ok(()),
             Self::ResolveOpenLoop { .. } | Self::DeferOpenLoop { .. } => Ok(()),
@@ -1044,8 +1055,15 @@ impl DecisionPlan {
                 .validate()
                 .map_err(PlannerOutputValidationError::InvalidIntent)?;
         }
+        let mut has_interaction_cues = false;
         for update in &self.state_updates {
             update.validate()?;
+            if matches!(update, StateUpdateProposal::InteractionCues { .. }) {
+                if has_interaction_cues {
+                    return Err(PlannerOutputValidationError::RepeatedInteractionCues);
+                }
+                has_interaction_cues = true;
+            }
         }
         if self.expectations.len() > MAX_PLAN_EXPECTATIONS {
             return Err(PlannerOutputValidationError::TooManyExpectations {
@@ -1222,6 +1240,10 @@ pub enum PlannerOutputValidationError {
     InvalidAffect(PlannerInputValidationError),
     #[error("planner returned an invalid relation update: {0}")]
     InvalidRelation(PlannerInputValidationError),
+    #[error("planner returned invalid interaction cues: {0}")]
+    InvalidInteractionCues(InteractionCueValidationError),
+    #[error("planner returned semantic cues more than once for the same message")]
+    RepeatedInteractionCues,
     #[error("planner returned an invalid topic: {0}")]
     InvalidTopic(String),
     #[error("planner returned an invalid open-loop update: {0}")]
@@ -1606,6 +1628,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn plans_reject_invalid_or_repeated_semantic_evidence() {
+        let person_id = PersonId::new();
+        let update = StateUpdateProposal::InteractionCues {
+            person_id,
+            cues: InteractionCues::default(),
+        };
+        assert!(
+            DecisionPlan::silent()
+                .with_state_update(update.clone())
+                .validate()
+                .is_ok()
+        );
+        assert!(matches!(
+            DecisionPlan::silent()
+                .with_state_update(update.clone())
+                .with_state_update(update)
+                .validate(),
+            Err(super::PlannerOutputValidationError::RepeatedInteractionCues)
+        ));
+        for value in [f32::NAN, 1.1] {
+            assert!(matches!(
+                DecisionPlan::silent()
+                    .with_state_update(StateUpdateProposal::InteractionCues {
+                        person_id,
+                        cues: InteractionCues {
+                            sentiment_confidence: value,
+                            ..InteractionCues::default()
+                        },
+                    })
+                    .validate(),
+                Err(super::PlannerOutputValidationError::InvalidInteractionCues(
+                    _
+                ))
+            ));
+        }
     }
 
     /// **同一句刻薄话，落在刚认识的人与相处很久的人身上，推动力不一样。**
