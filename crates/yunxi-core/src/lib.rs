@@ -108,6 +108,7 @@ pub mod memory;
 pub mod memory_trace;
 pub mod mind;
 pub mod model;
+pub mod motivation;
 pub mod open_loop;
 pub mod planner;
 pub mod ports;
@@ -215,10 +216,6 @@ pub use expression::{
     MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
     expression_authority, is_addressed_to_her,
 };
-pub use goal::{
-    Goal, GoalDraft, GoalKind, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
-    MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
-};
 pub use identity::{
     ConversationId, ConversationKind, ConversationMember, ConversationMemberValidationError,
     EventId, ExternalConversation, ExternalIdentity, ExternalReferenceError, GoalId,
@@ -248,7 +245,11 @@ pub use memory_trace::{
 };
 pub use mind::*;
 pub use model::*;
-pub use open_loop::{
+pub use motivation::goal::{
+    Goal, GoalDraft, GoalKind, GoalState, GoalValidationError, MAX_GOAL_DETAILS_BYTES,
+    MAX_GOAL_DETAILS_CHARS, MAX_GOAL_TITLE_BYTES, MAX_GOAL_TITLE_CHARS,
+};
+pub use motivation::open_loop::{
     DeferOutcome, MAX_OPEN_LOOP_ACTIVATIONS, MAX_OPEN_LOOP_DEDUPE_KEY_BYTES,
     MAX_OPEN_LOOP_SALIENCE, MAX_OPEN_LOOP_SUMMARY_BYTES, MAX_OPEN_LOOP_SUMMARY_CHARS, OpenLoop,
     OpenLoopActivation, OpenLoopDraft, OpenLoopKind, OpenLoopLifecycle, OpenLoopStatus,
