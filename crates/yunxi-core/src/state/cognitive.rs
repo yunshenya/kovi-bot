@@ -14,14 +14,16 @@
 //! Event → Perception(AttentionResult) → StateTransition → CognitiveState → 后续认知过程
 //! ```
 //!
-//! **状态更新只有两条合法路径**：
+//! **状态更新的合法路径**：
 //!
 //! 1. [`CognitiveState::apply`] / [`transition`]——一次**演化**，产出
 //!    [`StateChange`] 记录，说明"发生了什么、把哪一项从什么改成了什么"；
 //! 2. `hydrate_*`——一次**注水**，把端口里读回来的权威值取回聚合。它不产生
 //!    `StateChange`，因为它不是演化。
+//! 3. `record_committed_*`——仅供 reducer 接收持久化成功的回执，同步工作副本并
+//!    记录提案的实际变更；失败的写入不能走这条路。
 //!
-//! 除此之外没有第三条：聚合的字段是私有的，外部只能读。
+//! 聚合的字段是私有的，外部只能读。
 //!
 //! # 不放进来的东西
 //!
@@ -333,6 +335,7 @@ pub enum StateChange {
     },
     /// 关系被改动。
     Relation {
+        cause: StateCause,
         before: RelationState,
         after: RelationState,
     },
@@ -379,7 +382,7 @@ impl StateChange {
             Self::Elapsed { .. } => StateCause::Elapsed,
             Self::Attention { .. } => StateCause::Event,
             Self::Affect { cause, .. } => *cause,
-            Self::Relation { .. } => StateCause::Event,
+            Self::Relation { cause, .. } => *cause,
             Self::Working { cause, .. } => *cause,
             Self::OpenLoopReference { .. } => StateCause::Proposal,
             Self::PersonPurged { .. } | Self::ConversationsPurged { .. } => StateCause::Erasure,
@@ -548,6 +551,44 @@ impl CognitiveState {
         self.relation = relation.filter(|state| state.validate().is_ok());
     }
 
+    pub(crate) fn record_committed_affect(
+        &mut self,
+        before: AffectState,
+        after: AffectState,
+        now: DateTime<Utc>,
+    ) -> Option<StateChange> {
+        self.affect = after;
+        if before == after {
+            return None;
+        }
+        self.load.advance(now, StateCause::Proposal, Duration::ZERO);
+        Some(StateChange::Affect {
+            cause: StateCause::Proposal,
+            before,
+            after,
+        })
+    }
+
+    pub(crate) fn record_committed_relation(
+        &mut self,
+        after: RelationState,
+        now: DateTime<Utc>,
+    ) -> Option<StateChange> {
+        let before = self
+            .relation
+            .filter(|state| state.person_id == after.person_id);
+        self.relation = Some(after);
+        if before == Some(after) {
+            return None;
+        }
+        self.load.advance(now, StateCause::Proposal, Duration::ZERO);
+        Some(StateChange::Relation {
+            cause: StateCause::Proposal,
+            before: before.unwrap_or_else(|| RelationState::new(after.person_id)),
+            after,
+        })
+    }
+
     /// 注水：用一份恢复出来的工作状态替换现有的。
     pub fn hydrate_working(&mut self, working: WorkingState) {
         self.working = working;
@@ -659,6 +700,7 @@ impl CognitiveState {
                     let drifted = drift_relation_state(relation, elapsed);
                     if drifted != relation {
                         changes.push(StateChange::Relation {
+                            cause,
                             before: relation,
                             after: drifted,
                         });
@@ -722,6 +764,7 @@ impl CognitiveState {
                     // 之前没有关系时，"改前"要如实写成那个人的零值，不能拿"改后"
                     // 顶替——否则这条记录会显示成一次没有变化的迁移。
                     changes.push(StateChange::Relation {
+                        cause,
                         before: before_relation
                             .unwrap_or_else(|| RelationState::new(evolution.relation.person_id)),
                         after: evolution.relation,
@@ -814,6 +857,7 @@ impl CognitiveState {
                     if next != relation {
                         self.relation = Some(next);
                         changes.push(StateChange::Relation {
+                            cause,
                             before: relation,
                             after: next,
                         });
@@ -972,9 +1016,17 @@ pub fn describe_changes(changes: &[StateChange]) -> String {
                     before.arousal,
                     after.arousal
                 ),
-                StateChange::Relation { before, after } => format!(
-                    "relation familiarity {:.3}->{:.3} comfort {:.2}->{:.2}",
-                    before.familiarity, after.familiarity, before.comfort, after.comfort
+                StateChange::Relation {
+                    cause,
+                    before,
+                    after,
+                } => format!(
+                    "relation[{}] familiarity {:.3}->{:.3} comfort {:.2}->{:.2}",
+                    cause.as_str(),
+                    before.familiarity,
+                    after.familiarity,
+                    before.comfort,
+                    after.comfort
                 ),
                 StateChange::Working {
                     cause,
@@ -1701,7 +1753,7 @@ mod tests {
         let relation = changes
             .iter()
             .find_map(|change| match change {
-                StateChange::Relation { before, after } => Some((*before, *after)),
+                StateChange::Relation { before, after, .. } => Some((*before, *after)),
                 _ => None,
             })
             .expect("社交落空必须留在关系上");

@@ -2274,6 +2274,7 @@ impl CognitiveRuntime {
         &self,
         event: &WorldEvent,
         attention: AttentionResult,
+        affect: crate::AffectState,
     ) -> AttentionResult {
         if attention.should_invoke_planner() {
             return attention;
@@ -2326,7 +2327,7 @@ impl CognitiveRuntime {
                 open_loops: &activations,
                 prediction_errors: &errors,
                 goals: &[],
-                affect: self.cognitive.affect(),
+                affect,
                 now,
             },
             self.thought_tuning,
@@ -3310,10 +3311,11 @@ impl CognitiveRuntime {
                 ProcessingOutcome::Observed(_) => unreachable!("observed outcome matched above"),
             });
         };
+        let input = self.prepare_turn_input(planner_event.clone()).await;
         // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
         // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
         observation.attention = self
-            .attention_with_unfinished_business(&planner_event, observation.attention)
+            .attention_with_unfinished_business(&planner_event, observation.attention, input.affect)
             .await;
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
@@ -3329,8 +3331,7 @@ impl CognitiveRuntime {
         // 不会因为两条装配路径各自演化而在某天悄悄分叉。真正省下的那一笔是
         // 模型调用本身，而闸门只对 `Attend` / `MustHandle` 的入站消息生效——
         // 旁听噪音在更前面那道知觉闸门就已经被挡住了。
-        self.flush_prediction_affect().await;
-        let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         let gate = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
@@ -3472,10 +3473,11 @@ impl CognitiveRuntime {
                 feedback: Vec::new(),
             });
         }
+        let input = self.prepare_turn_input(planner_event.clone()).await;
         // **未结之事抬知觉**：在闸门之前，让"跟她手上某件没做完的事有关"的消息
         // 有机会进来。抬起来的上限是 `Attend`，所以它不会变成"必须回复"。
         observation.attention = self
-            .attention_with_unfinished_business(&planner_event, observation.attention)
+            .attention_with_unfinished_business(&planner_event, observation.attention, input.affect)
             .await;
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
@@ -3483,8 +3485,7 @@ impl CognitiveRuntime {
         // **表达闸门。** 与 planning-only 那条路同一处判定、同一套理由
         // （装配顺序的取舍见那一条的注释）：Core 先回答"她现在要不要开口"，
         // 判 Silence / Wait 时模型一次都不调用。
-        self.flush_prediction_affect().await;
-        let mut input = self.planner_input_with_context(planner_event.clone()).await;
+        let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         let gate = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
@@ -3980,8 +3981,48 @@ impl CognitiveRuntime {
     /// intentionally non-fatal during migration: a host can bring the new
     /// runtime online before every legacy store has been moved.
     pub async fn planner_input_with_context(&self, event: WorldEvent) -> PlannerInput {
-        // 长期记忆召回用的查询词 = 这条入站消息的正文。**必须在 `event` 被移进
-        // `planner_input` 之前取**（与下面的 `event_for_notes` 同一个道理）。
+        let input = self.planner_input_with_person_state(event).await;
+        self.hydrate_planner_context(input).await
+    }
+
+    async fn prepare_turn_input(&mut self, event: WorldEvent) -> PlannerInput {
+        self.flush_prediction_affect().await;
+        let input = self.planner_input_with_person_state(event).await;
+        // Replace both fields even for a newcomer or an unavailable store:
+        // the previous person's working copy must not enter this turn.
+        self.cognitive.hydrate_affect(input.affect);
+        self.cognitive.hydrate_relation(input.relation);
+        input
+    }
+
+    async fn planner_input_with_person_state(&self, event: WorldEvent) -> PlannerInput {
+        let mut input = self.planner_input(event);
+        let person_id = event_person_id(&input.event)
+            .or_else(|| match input.event.scope() {
+                EventScope::Person { person_id } => Some(person_id),
+                _ => None,
+            })
+            .or_else(|| autonomous_direct_person(&input));
+        if let Some(services) = self.services.as_ref()
+            && let Some(person_id) = person_id
+        {
+            // Missing rows permit initialization; failed reads must remain
+            // unavailable so a neutral fallback cannot overwrite stored state.
+            match services.relations.get(person_id).await {
+                Ok(relation) => input = input.with_relation(relation),
+                Err(_) => input = input.with_relation_unavailable(true),
+            }
+            match services.affect.get(person_id).await {
+                Ok(affect) => input = input.with_affect(affect),
+                Err(_) => input = input.with_affect_unavailable(true),
+            }
+        }
+        input
+    }
+
+    async fn hydrate_planner_context(&self, mut input: PlannerInput) -> PlannerInput {
+        let event = input.event.clone();
+        // 长期记忆召回用的查询词是入站消息正文。
         //
         // 为什么要用它：召回原先传空串，而空串会让候选集退化成"该作用域按重要度取
         // 前 N 条"——结果是她眼前永远是"最重要的 32 条"，与对方刚说的话无关，语义
@@ -3996,7 +4037,6 @@ impl CognitiveRuntime {
             .unwrap_or_default()
             .to_owned();
 
-        let mut input = self.planner_input(event.clone());
         let mind = self.retrieve_mind_snapshot(&input).await;
         // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
         // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
@@ -4158,7 +4198,7 @@ impl CognitiveRuntime {
                 open_loops: &activations,
                 prediction_errors: &prediction_errors,
                 goals: &goals,
-                affect: self.cognitive.affect(),
+                affect: input.affect,
                 now,
             },
             self.thought_tuning,
@@ -4179,20 +4219,6 @@ impl CognitiveRuntime {
             .with_activated_open_loops(activations)
             .with_prediction_errors(prediction_errors);
 
-        if let Some(person_id) = person_id {
-            // 读失败与"还没有这一行"必须分开：`Ok(None)` 是新人的正常状态，
-            // 由此产生的写就是建档；`Err` 只说明这次没读到，拿默认值回写会把库里
-            // 真实的关系/情绪抹成零。后者标成 `Unavailable`，本轮的写由
-            // `apply_state_updates` 拒绝——详见 `PersonStateRead`。
-            match services.relations.get(person_id).await {
-                Ok(relation) => input = input.with_relation(relation),
-                Err(_) => input = input.with_relation_unavailable(true),
-            }
-            match services.affect.get(person_id).await {
-                Ok(affect) => input = input.with_affect(affect),
-                Err(_) => input = input.with_affect_unavailable(true),
-            }
-        }
         input
     }
 
@@ -4244,9 +4270,8 @@ impl CognitiveRuntime {
         // otherwise one bad later proposal could leave earlier store updates
         // partially applied or cross a conversation/person boundary.
         //
-        // 判据本身住在 `state_transition`（v2 那条 StateChange / StateReducer 通道的入口）：
-        // 那边只有判据、不碰端口，所以能被单独测；这里只负责把它包成 `PlannerError`。
-        // 那个 `match` 仍然**不留 `_` 兜底**——新增状态更新变体时编译器会在那边拦住。
+        // StateWriteScope owns preflight; StateReducer owns the subsequent
+        // port writes and working-copy transitions.
         let write_scope = crate::StateWriteScope::for_turn(input);
         for update in &plan.state_updates {
             write_scope
@@ -4276,22 +4301,18 @@ impl CognitiveRuntime {
                     Utc::now(),
                 ),
             };
-            let applied = reducer
-                .apply_all(&plan.state_updates, &turn)
-                .await
-                .map_err(|failure| {
-                    state_update_error(
-                        failure.kind,
-                        failure.message,
-                        failure.applied_before_failure,
-                    )
-                })?;
+            let applied = reducer.apply_all(&plan.state_updates, &turn).await;
             (applied, reducer.into_changes())
         };
-        // 由提案触发的那两种迁移（话题、了结未结之事）也会产出状态差分——搬家前它们
-        // 在落库路径上被丢掉，于是永远不进 `transition_log`；现在补上这一步。
+        // Earlier independent commits remain real even when a later write fails.
         self.note_state_transition(&changes);
-        Ok(applied)
+        applied.map_err(|failure| {
+            state_update_error(
+                failure.kind,
+                failure.message,
+                failure.applied_before_failure,
+            )
+        })
     }
 
     async fn resolve_due_open_loop(
@@ -8483,6 +8504,8 @@ mod tests {
     struct TestAffectStore {
         reads: Mutex<Vec<PersonId>>,
         updates: Mutex<Vec<(PersonId, AffectState)>>,
+        receipt: Mutex<Option<AffectState>>,
+        fail_writes: AtomicBool,
     }
 
     impl AffectStore for TestAffectStore {
@@ -8502,11 +8525,20 @@ mod tests {
             state: AffectState,
         ) -> AffectStoreFuture<'a, AffectState> {
             Box::pin(async move {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(crate::AffectStoreError::storage(std::io::Error::other(
+                        "affect write failed",
+                    )));
+                }
                 self.updates
                     .lock()
                     .expect("affect recorder lock")
                     .push((person_id, state));
-                Ok(state)
+                Ok(self
+                    .receipt
+                    .lock()
+                    .expect("affect receipt lock")
+                    .unwrap_or(state))
             })
         }
     }
@@ -8515,6 +8547,7 @@ mod tests {
     struct TestRelationStore {
         reads: Mutex<Vec<PersonId>>,
         updates: Mutex<Vec<RelationState>>,
+        receipt: Mutex<Option<RelationState>>,
         fail_reads: AtomicBool,
     }
 
@@ -8543,7 +8576,11 @@ mod tests {
                     .lock()
                     .expect("relation recorder lock")
                     .push(state);
-                Ok(state)
+                Ok(self
+                    .receipt
+                    .lock()
+                    .expect("relation receipt lock")
+                    .unwrap_or(state))
             })
         }
     }
@@ -11405,6 +11442,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planner_context_thoughts_use_the_loaded_person_affect() {
+        let person_id = PersonId::new();
+        let affects = Arc::new(RoundTripAffectStore::default());
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel)
+                .with_affect(affects.clone())
+                .with_memory(Arc::new(TestMemoryStore::default())),
+        )
+        .expect("valid runtime");
+        let intense = AffectState {
+            valence: 0.9,
+            ..AffectState::default()
+        };
+        for (stored, stale, expected) in [
+            (intense, AffectState::default(), true),
+            (AffectState::default(), intense, false),
+        ] {
+            affects.set(person_id, stored);
+            runtime.cognitive.hydrate_affect(stale);
+            let input = runtime
+                .planner_input_with_context(direct_message(ConversationId::new(), person_id))
+                .await;
+            assert_eq!(input.affect, stored);
+            assert_eq!(
+                input
+                    .thoughts
+                    .iter()
+                    .any(|thought| thought.source() == crate::ThoughtSource::Affect),
+                expected,
+                "thoughts must use this person's snapshot, not the preceding turn's affect"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_turns_hydrate_person_state_before_readers() {
+        for with_actions in [false, true] {
+            let known_person = PersonId::new();
+            let affects = Arc::new(RoundTripAffectStore::default());
+            let relations = Arc::new(RoundTripRelationStore::default());
+            let affect = AffectState {
+                valence: 0.9,
+                ..AffectState::default()
+            };
+            let relation = RelationState {
+                familiarity: 0.7,
+                ..RelationState::new(known_person)
+            };
+            affects.set(known_person, affect);
+            relations.set(relation);
+            let (model, _, seen) = RecordingModel::new();
+            let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::with_model(model)
+                    .with_affect(affects)
+                    .with_relations(relations),
+            )
+            .expect("valid runtime");
+            let arbiter = ActionArbiter::new(
+                ActionArbiterConfig::default()
+                    .with_capabilities(all_capabilities())
+                    .with_execution_timer(ExecutionTimer::Declared),
+            );
+            for (person, expected_affect, expected_relation) in [
+                (known_person, affect, Some(relation)),
+                (PersonId::new(), AffectState::default(), None),
+                (known_person, affect, Some(relation)),
+            ] {
+                let event = direct_message(ConversationId::new(), person);
+                let result = if with_actions {
+                    runtime
+                        .process_event_with_planner_and_actions(
+                            event,
+                            &arbiter,
+                            &ImmediateActionPort,
+                        )
+                        .await
+                } else {
+                    runtime.process_event_with_planner(event).await
+                };
+                assert!(matches!(
+                    result,
+                    Ok(PlannedProcessingOutcome::Planned { .. })
+                ));
+                let inputs = seen.lock().expect("recorded inputs");
+                let input = inputs.last().expect("planner was called");
+                assert_eq!(input.affect, expected_affect);
+                assert_eq!(input.relation, expected_relation);
+                assert_eq!(runtime.cognitive.affect(), input.affect);
+                assert_eq!(runtime.cognitive.relation(), input.relation);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn direct_messages_load_both_conversation_and_person_context() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
@@ -12229,6 +12362,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn person_state_commits_use_store_receipts_and_record_changes() {
+        let person_id = PersonId::new();
+        let affects = Arc::new(TestAffectStore::default());
+        let relations = Arc::new(TestRelationStore::default());
+        let confirmed_affect = AffectState {
+            valence: 0.6,
+            ..AffectState::default()
+        };
+        let proposed_relation = RelationState {
+            familiarity: 0.8,
+            trust: 0.9,
+            ..RelationState::new(person_id)
+        };
+        let confirmed_relation = RelationState {
+            trust: 0.3,
+            ..proposed_relation
+        };
+        *affects.receipt.lock().expect("affect receipt") = Some(confirmed_affect);
+        *relations.receipt.lock().expect("relation receipt") = Some(confirmed_relation);
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel)
+                .with_affect(affects)
+                .with_relations(relations),
+        )
+        .expect("valid runtime");
+        let input = runtime.planner_input(direct_message(ConversationId::new(), person_id));
+        let plan = DecisionPlan::silent()
+            .with_state_update(StateUpdateProposal::Affect(AffectState {
+                valence: 1.0,
+                ..AffectState::default()
+            }))
+            .with_state_update(StateUpdateProposal::Relation(proposed_relation));
+
+        assert_eq!(
+            runtime
+                .apply_state_updates(&input, &plan, None)
+                .await
+                .expect("committed"),
+            2
+        );
+        assert_eq!(runtime.cognitive.affect(), confirmed_affect);
+        assert_eq!(runtime.cognitive.relation(), Some(confirmed_relation));
+        let changes = runtime.take_turn_transitions().join(" ");
+        assert!(changes.contains("affect[proposal]"), "{changes}");
+        assert!(changes.contains("relation[proposal]"), "{changes}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_person_state_write_does_not_change_the_working_copy() {
+        let affects = Arc::new(TestAffectStore::default());
+        affects.fail_writes.store(true, Ordering::SeqCst);
+        let (_handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_affect(affects),
+        )
+        .expect("valid runtime");
+        let before = runtime.cognitive.affect();
+        let input = runtime.planner_input(direct_message(ConversationId::new(), PersonId::new()));
+        let plan =
+            DecisionPlan::silent().with_state_update(StateUpdateProposal::Affect(AffectState {
+                valence: 0.9,
+                ..before
+            }));
+
+        assert!(matches!(
+            runtime.apply_state_updates(&input, &plan, None).await,
+            Err(PlannerError::StateUpdate {
+                kind: "affect",
+                applied_before_failure: 0,
+                ..
+            })
+        ));
+        assert_eq!(runtime.cognitive.affect(), before);
+        assert!(runtime.take_turn_transitions().is_empty());
+    }
+
+    #[tokio::test]
     async fn state_update_failure_reports_prior_independent_commits() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
@@ -12273,6 +12484,11 @@ mod tests {
             written[0].1.valence.abs() < affect.valence.abs(),
             "靠拢而不是覆盖：写下去的是朝模型那个值走了一步的状态"
         );
+        assert_eq!(runtime.cognitive.affect(), written[0].1);
+        assert_eq!(runtime.cognitive.relation(), None);
+        let changes = runtime.take_turn_transitions().join(" ");
+        assert!(changes.contains("affect[proposal]"), "{changes}");
+        assert!(!changes.contains("relation[proposal]"), "{changes}");
     }
 
     #[tokio::test]

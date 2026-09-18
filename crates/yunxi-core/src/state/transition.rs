@@ -1,9 +1,11 @@
 //! 状态转换（state transition）：一个回合里"状态能改成什么"的判据入口。
 //!
 //! v2 把状态写入收敛成一条通道——所有状态变化都经过 `StateChange` / `StateReducer`。
-//! 这个模块是那条通道的**判据半边**：每一轮，规划器提出的每一条
+//! 每一轮，规划器提出的每一条
 //! [`StateUpdateProposal`] 都要先过 [`StateWriteScope::validate`]，判它写的是不是
-//! **这一轮看得见的东西**；过了才轮到 runtime 落库（那边才有 Core services 与端口）。
+//! **这一轮看得见的东西**；通过整批预检后，由 [`StateReducer`] 调用 Core 端口落库，
+//! 以成功回执同步认知状态并产出变更记录。runtime 负责调用顺序、记录变更和报告错误，
+//! 即使后续写入失败，也必须保留此前已经提交的变更。
 //!
 //! # 为什么这份判据要独立成一层
 //!
@@ -333,11 +335,6 @@ impl<'a> StateReducer<'a> {
         // Core service ports are intentionally independent. We therefore use
         // fail-fast commits and report how many earlier proposals were already
         // applied instead of pretending the batch is transactional.
-        //
-        // NOTE（P1 搬迁时发现，行为未改）：`StateInput::SetTopic` /
-        // `ResolveOpenLoop` 两条走 `CognitiveState::apply`，它返回的 `Vec<StateChange>`
-        // 在今天这条路径上被丢掉——于是这两种由提案触发的迁移不进 transition_log。
-        // 把它们接进 `note_state_transition` 是**诊断面的行为变化**，留给单独一个 commit。
         let mut applied_updates = 0;
         for update in updates {
             if self.apply(update, turn, applied_updates).await? == ApplyOutcome::Written {
@@ -483,13 +480,18 @@ impl<'a> StateReducer<'a> {
                 let next = self
                     .affect_transition
                     .evolve(current, &[crate::AffectInfluence::Deliberate(*affect)]);
-                services
+                let confirmed = services
                     .affect
                     .set(person_id, next)
                     .await
                     .map_err(|error| {
                         StateUpdateFailure::new("affect", error.to_string(), applied_updates)
                     })?;
+                self.changes.extend(self.cognitive.record_committed_affect(
+                    current,
+                    confirmed,
+                    Utc::now(),
+                ));
             }
             StateUpdateProposal::Relation(relation) => {
                 // 关系快照没读到：本轮不写。整行回写会把这个人的关系抹成
@@ -518,9 +520,15 @@ impl<'a> StateReducer<'a> {
                         applied_updates,
                     )
                 })?;
-                services.relations.set(*relation).await.map_err(|error| {
+                let confirmed = services.relations.set(*relation).await.map_err(|error| {
                     StateUpdateFailure::new("relation", error.to_string(), applied_updates)
                 })?;
+                // Stores may preserve evidence-owned fields instead of
+                // accepting the proposal verbatim. Their receipt is canonical.
+                self.changes.extend(
+                    self.cognitive
+                        .record_committed_relation(confirmed, Utc::now()),
+                );
             }
             StateUpdateProposal::SetTopic {
                 conversation_id,
