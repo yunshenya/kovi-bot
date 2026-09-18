@@ -110,7 +110,6 @@ const MAX_PREDICTION_ERRORS_IN_CONTEXT: usize = 4;
 /// 推迟会把一次冲动变成一件永远不再被想起的事。
 const MAX_EXPRESSION_WAIT_SECS: i64 = 24 * 60 * 60;
 /// 同一句话在这个会话里重复到几次，就算"完全谈不上新"。
-const MAX_REPEATS_FOR_ENCODING: usize = 3;
 /// 一个人的情绪上最多排几记还没消化的预测误差。
 const MAX_PENDING_PREDICTION_MISSES: usize = 4;
 /// 一次没落地的情绪增量最多为一多少人排队。
@@ -2078,7 +2077,17 @@ impl CognitiveRuntime {
         assessment: ExpressionAssessment,
         now: DateTime<Utc>,
     ) -> ExpressionPass {
-        let evidence = self.encoding_evidence(event, attention, input, &assessment, now);
+        // 编码判定住在记忆层（v2：`memory_trace → encoding → …`）；这里只把
+        // 它需要的那份预测误差压力递过去。
+        let scope = crate::executive::ExecutiveScope::for_event(event);
+        let prediction_error = self.predictions.pressure_for(&scope, now);
+        let evidence = crate::memory::encoding::encoding_evidence(
+            event,
+            attention,
+            input,
+            &assessment,
+            prediction_error,
+        );
         let encoding = crate::EncodingStrength::compute(
             evidence,
             self.expression.parameters().memory_encoding,
@@ -2087,50 +2096,6 @@ impl CognitiveRuntime {
             assessment,
             encoding,
             encoding_evidence: evidence,
-        }
-    }
-
-    /// Core 对这一轮经历的编码判定：**这件事值不值得变成长期记忆。**
-    ///
-    /// 它不写库——记忆的写入仍然走宿主那条 `remember` 通道——但"记不记、记多重"
-    /// 从模型手里拿了回来：`PlannerInput.encoding` 里那个数字是这里算的，
-    /// `None` 就是"这次不值得记"。
-    fn encoding_evidence(
-        &self,
-        event: &WorldEvent,
-        attention: AttentionResult,
-        input: &PlannerInput,
-        assessment: &ExpressionAssessment,
-        now: DateTime<Utc>,
-    ) -> crate::EncodingEvidence {
-        let scope = crate::executive::ExecutiveScope::for_event(event);
-        let repetition = repeated_in_conversation(input, event);
-        let repeat_signal = (repetition as f32 / MAX_REPEATS_FOR_ENCODING as f32).clamp(0.0, 1.0);
-        let activation = input
-            .activated_open_loops
-            .first()
-            .map_or(0.0, crate::OpenLoopActivation::activation);
-        let relation = input.relation;
-        crate::EncodingEvidence {
-            attention: f32::from(attention.salience) / 100.0,
-            // 她已经等了很久、这话正好接上，或者刚刚原样说过一遍——三种都
-            // 说明它不新。新颖度不是"重不重要"，是"这件事有没有给她新信息"。
-            novelty: (1.0 - activation.max(repeat_signal)).clamp(0.0, 1.0),
-            emotional_intensity: (input.affect.valence.abs() * 0.6
-                + input.affect.arousal.max(0.0) * 0.4)
-                .clamp(0.0, 1.0),
-            relevance: assessment.impulse().drive().relevance,
-            prediction_error: self.predictions.pressure_for(&scope, now),
-            // 关系重要性取绝对值与张力：**让她难受的人同样值得记住**，
-            // 只按"好关系"算会让她忘掉每一次冲突。
-            relationship_weight: relation.map_or(0.0, |state| {
-                ((state.familiarity.max(0.0)
-                    + state.affinity.abs()
-                    + state.tension.clamp(0.0, 1.0))
-                    / 3.0)
-                    .clamp(0.0, 1.0)
-            }),
-            repetition,
         }
     }
 
@@ -4578,39 +4543,6 @@ fn open_loop_owner_for_event(event: &WorldEvent) -> crate::Owner {
         EventScope::Person { person_id } => crate::Owner::Person(person_id),
         EventScope::Goal { .. } | EventScope::Global => crate::Owner::Global,
     }
-}
-
-/// 这一轮的话在这个会话里最近原样出现过几次。
-///
-/// 重复是**她自己的**工作状态里已经有的信号（有界的历史窗口），不需要再查一次库。
-fn repeated_in_conversation(input: &PlannerInput, event: &WorldEvent) -> u32 {
-    let Some(message) = (match event.kind() {
-        WorldEventKind::MessageReceived(message) => Some(message),
-        _ => None,
-    }) else {
-        return 0;
-    };
-    let Some(conversation) = input.state.conversation.as_ref() else {
-        return 0;
-    };
-    let text = message.content.as_text().trim();
-    if text.is_empty() {
-        return 0;
-    }
-    u32::try_from(
-        conversation
-            .recent_events
-            .iter()
-            .filter(|compact| compact.event_type == crate::EventType::MessageReceived)
-            .filter(|compact| {
-                compact
-                    .text
-                    .as_deref()
-                    .is_some_and(|line| line.trim() == text)
-            })
-            .count(),
-    )
-    .unwrap_or(u32::MAX)
 }
 
 fn observed_without_planning(observation: RuntimeObservation) -> PlannedProcessingOutcome {
