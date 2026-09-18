@@ -491,10 +491,10 @@ impl ProactiveChatManager {
     ///
     /// 1. 宿主自己的调度闸门（[`Self::can_send_within_budget`]）——决定"这一轮要
     ///    不要去找人"；
-    /// 2. **Core 的主动判定**（`ProactiveContext`）——决定"她此刻想不想、许不许
+    /// 2. **Core 的回合内判定**（`ProactiveContext`）——决定"她此刻想不想、许不许
     ///    开口"。在把读数送过去之前，那两个字段在生产里永远是 `false`，
-    ///    `ProactiveSilenceReason::GlobalCooldown` / `GlobalDailyLimit` 因此从来
-    ///    没有出现过：理由丢在了提前 return 里。
+    ///    "全局冷却 / 当日配额"这两条沉默理由因此从来没有出现过：理由丢在了
+    ///    提前 return 里。
     ///
     /// 全局冷却与每日上限都读**持久化**状态（`yunxi_proactive_states`）。
     ///

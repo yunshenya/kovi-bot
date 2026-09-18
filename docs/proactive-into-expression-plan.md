@@ -121,9 +121,27 @@ Core 在回合里根本不知道"这一轮为什么存在"——判定要并进�
 `scripts/wired-baseline.txt` 里记了一笔（连同 `SpeakAction::from_opportunity`），
 commit 4 删掉整条时把那两行一起撤掉。
 
-### commit 3：合并两套沉默词汇
+### commit 3：合并两套沉默词汇 —— 已落地
 - 把 `ProactiveSilenceReason` 的 9 个变体并进 `ExpressionSilenceReason`。
-- 判据：**同一个"没开口"只允许有一个答案**。合并方向见 §4。
+- 判据：**同一个"没开口"只允许有一个答案**。合并方向见 §4（并入表达那套）。
+
+**实际怎么合的**（映射表也写在 `ExpressionSilenceReason` 的文档里）：
+
+| 主动那套（已删） | 并入后 |
+|---|---|
+| `GlobalCooldown` | `AlreadyExpressed`（账本不同不构成不同的理由） |
+| `GlobalDailyLimit` | `DailyLimitReached` |
+| `HighSystemLoad` | `SystemBusy` |
+| `NoEligibleCandidate` | `NoDeliverableTarget` |
+| `BelowSalienceThreshold` | `NoImpulse`（两把尺子量同一个量） |
+| `SuppressedByRisk` | `Suppressed` |
+| `LowSocialEnergy` | `LowSocialEnergy`（commit 2 已加，回合内判定在用它） |
+| `NoGroundedSignal` | `NoGroundedSignal`（同上） |
+| `NotTheRightMoment` | **`ExpressionDecision::Wait` 本身**——"想说但现在不说"是一个决定，不是沉默 |
+
+`NotTheRightMoment` 这个变体仍然存在，但只服务于**还没并进回合的那条旧判定**
+（`decide_with_state` 把三种决定压成两种，`Wait` 只能落成一个沉默理由）；commit 4
+删掉那条判定时，它一起消失。
 
 ### commit 4：删掉整条专用 API
 - 删 `CognitiveRuntime::decide_initiative`（`runtime/mod.rs:1100`）、

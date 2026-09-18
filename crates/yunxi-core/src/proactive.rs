@@ -458,27 +458,19 @@ impl<'de> Deserialize<'de> for ProactiveOpportunity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProactiveSilenceReason {
-    GlobalCooldown,
-    GlobalDailyLimit,
-    LowSocialEnergy,
-    HighSystemLoad,
-    NoEligibleCandidate,
-    BelowSalienceThreshold,
-    NoGroundedSignal,
-    /// 她主动想开口，但这一轮的社交风险压过了理由。
-    SuppressedByRisk,
-    /// 时机不对：她本来想说，但不是现在。
-    NotTheRightMoment,
-}
-
+/// 旧判定的两种结局：开口，或者沉默。
+///
+/// **沉默的理由用的是表达那套词汇**（[`crate::ExpressionSilenceReason`]）：
+/// 两套沉默词汇合并之后，"她为什么没开口"只有一个答案，不再取决于问的是哪条路
+/// （映射表见 `ExpressionSilenceReason` 的文档）。
+///
+/// 它连同 [`ProactiveSystem::decide_with_state`] 一起，只服务于那条**还没并进回合**
+/// 的旧判定（宿主侧的最后一个调用者已在 commit 2 消失，只剩测试在问它）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProactiveDecision {
     ReachOut(ProactiveOpportunity),
-    Silent(ProactiveSilenceReason),
+    Silent(crate::ExpressionSilenceReason),
 }
 
 /// 主动开口判定里"她自己那一半"的状态。
@@ -595,22 +587,22 @@ impl ProactiveSystem {
         // ---- 宿主自己的三道闸门。它们是"这一轮由谁处理"，不是"她想不想说"。 ----
         if context.global_cooldown_active {
             return Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::GlobalCooldown,
+                crate::ExpressionSilenceReason::AlreadyExpressed,
             ));
         }
         if context.global_daily_limit_reached {
             return Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::GlobalDailyLimit,
+                crate::ExpressionSilenceReason::DailyLimitReached,
             ));
         }
         if context.social_energy < 30 {
             return Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::LowSocialEnergy,
+                crate::ExpressionSilenceReason::LowSocialEnergy,
             ));
         }
         if context.system_load >= 90 {
             return Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::HighSystemLoad,
+                crate::ExpressionSilenceReason::SystemBusy,
             ));
         }
 
@@ -623,7 +615,7 @@ impl ProactiveSystem {
         };
         let now = Utc::now();
         let mut best: Option<ProactiveOpportunity> = None;
-        let mut best_rejection: Option<(u8, ProactiveSilenceReason)> = None;
+        let mut best_rejection: Option<(u8, crate::ExpressionSilenceReason)> = None;
         let mut eligible_count = 0;
         // **候选只回答"有没有落点"。** 冷却与配额不在这里判：它们是"她最近说过
         // 几次"，而这件事的账本在 Executive（按作用域记）与宿主（全局账）。候选中
@@ -699,12 +691,9 @@ impl ProactiveSystem {
                     }
                 }
                 crate::ExpressionDecision::Silence(silence) => {
-                    let reason = match silence.reason() {
-                        crate::ExpressionSilenceReason::Suppressed => {
-                            ProactiveSilenceReason::SuppressedByRisk
-                        }
-                        _ => ProactiveSilenceReason::BelowSalienceThreshold,
-                    };
+                    // 判定已经用的是合并后的词汇：这里不再"翻译"，只把
+                    // `Wait`（下一支）之外的那些原样带出去。
+                    let reason = silence.reason();
                     if best_rejection.is_none_or(|(current, _)| salience > current) {
                         best_rejection = Some((salience, reason));
                     }
@@ -712,7 +701,7 @@ impl ProactiveSystem {
                 crate::ExpressionDecision::Wait(_) => {
                     if best_rejection.is_none_or(|(current, _)| salience > current) {
                         best_rejection =
-                            Some((salience, ProactiveSilenceReason::NotTheRightMoment));
+                            Some((salience, crate::ExpressionSilenceReason::NotTheRightMoment));
                     }
                 }
             }
@@ -721,9 +710,9 @@ impl ProactiveSystem {
             return Ok(ProactiveDecision::Silent(best_rejection.map_or_else(
                 || {
                     if eligible_count == 0 {
-                        ProactiveSilenceReason::NoEligibleCandidate
+                        crate::ExpressionSilenceReason::NoDeliverableTarget
                     } else {
-                        ProactiveSilenceReason::NoGroundedSignal
+                        crate::ExpressionSilenceReason::NoGroundedSignal
                     }
                 },
                 |(_, reason)| reason,
@@ -731,7 +720,7 @@ impl ProactiveSystem {
         };
         if best.salience < context.minimum_salience {
             return Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::BelowSalienceThreshold,
+                crate::ExpressionSilenceReason::NoImpulse,
             ));
         }
         Ok(ProactiveDecision::ReachOut(best))
@@ -1281,6 +1270,77 @@ mod tests {
         )
     }
 
+    /// 这一轮她为什么没开口（开口时为 `None`）。
+    fn silence_reason(
+        context: ProactiveContext,
+        candidates: &[ProactiveCandidate],
+    ) -> Option<crate::ExpressionSilenceReason> {
+        match decide(context, candidates).expect("valid decision") {
+            ProactiveDecision::Silent(reason) => Some(reason),
+            ProactiveDecision::ReachOut(opportunity) => {
+                panic!("这一组用例都该是沉默的，却给出了机会：{opportunity:?}")
+            }
+        }
+    }
+
+    /// **两套沉默词汇合并了，而且每一行都落在对的那个词上。**
+    ///
+    /// 合并的判据是"同一个意思只允许有一个变体"（映射表写在
+    /// [`crate::ExpressionSilenceReason`] 的文档里）。这条把需要"翻译"的那几行逐行
+    /// 钉住：翻译写错不会报错、也不会让任何东西崩，只会让"她为什么没开口"换一种
+    /// 说法——而那种漂移正是这次合并要消除的东西。合并之前它们各自有一套词汇，
+    /// 所以这一格此前**没有网可挂**。
+    #[test]
+    fn proactive_silences_all_land_on_the_expression_vocabulary() {
+        use crate::ExpressionSilenceReason as Reason;
+        let person = PersonId::new();
+
+        // 宿主那本全局账说的"她刚开过口 / 今天的量用完了"，与 Executive 按作用域
+        // 说的同一件事共用同一个词。
+        assert_eq!(
+            silence_reason(
+                context().with_global_suppression(true, false),
+                &[candidate(person)]
+            ),
+            Some(Reason::AlreadyExpressed)
+        );
+        assert_eq!(
+            silence_reason(
+                context().with_global_suppression(false, true),
+                &[candidate(person)]
+            ),
+            Some(Reason::DailyLimitReached)
+        );
+        // "机器忙"与"她累"是两条不同的话，不许共用一个词。
+        assert_eq!(
+            silence_reason(
+                ProactiveContext::new(100, 95, 0).expect("valid context"),
+                &[candidate(person)]
+            ),
+            Some(Reason::SystemBusy)
+        );
+        assert_eq!(
+            silence_reason(
+                ProactiveContext::new(10, 0, 0).expect("valid context"),
+                &[candidate(person)]
+            ),
+            Some(Reason::LowSocialEnergy)
+        );
+        // 不可达的落点 ⇒ "没有可投递的落点"（不是"她不想说"）。
+        assert_eq!(
+            silence_reason(context(), &[candidate(person).with_availability(false)]),
+            Some(Reason::NoDeliverableTarget)
+        );
+        // 有人可找、但没有一条理由成立 ⇒ 与"冲动不够"分开的那一个词。
+        assert_eq!(
+            silence_reason(
+                context(),
+                &[ProactiveCandidate::new(person, 100, 100, 0, 0, 72).expect("valid candidate")]
+            ),
+            Some(Reason::NoGroundedSignal)
+        );
+    }
+
     /// 门槛用**宿主线上真正用的那个数**（`plugins/model` 的 `MINIMUM_SALIENCE`），
     /// 否则这一组测试量的是一把不存在的尺子。
     fn context() -> ProactiveContext {
@@ -1532,7 +1592,7 @@ mod tests {
         assert_eq!(
             decide(context(), &[unavailable]),
             Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::NoEligibleCandidate
+                crate::ExpressionSilenceReason::NoDeliverableTarget
             ))
         );
         assert_eq!(
@@ -1541,7 +1601,7 @@ mod tests {
                 &[candidate(person)]
             ),
             Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::GlobalCooldown
+                crate::ExpressionSilenceReason::AlreadyExpressed
             ))
         );
     }
@@ -1554,7 +1614,7 @@ mod tests {
         assert_eq!(
             decide(context(), &[relationship_only]),
             Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::NoGroundedSignal
+                crate::ExpressionSilenceReason::NoGroundedSignal
             ))
         );
     }
@@ -1572,7 +1632,7 @@ mod tests {
         assert_eq!(
             decide(context(), &[ungrounded]),
             Ok(ProactiveDecision::Silent(
-                ProactiveSilenceReason::NoGroundedSignal
+                crate::ExpressionSilenceReason::NoGroundedSignal
             ))
         );
         // 只给一个最小锚点（记忆显著度 1），好奇这一支就成立。

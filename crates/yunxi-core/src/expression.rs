@@ -1199,6 +1199,24 @@ impl ExpressionSilence {
     }
 }
 
+/// **"她为什么没开口"只有这一套词汇。**
+///
+/// 在此之前有两套：入站那条路用本枚举，主动开口那条路用
+/// `proactive::ProactiveSilenceReason`（9 个变体）。同一个"没开口"有两个答案，
+/// 于是"她为什么没说话"取决于问的是哪条路。现在主动那套并进来了，判据是
+/// **同一个意思只允许有一个变体**：
+///
+/// | 主动那套（已删） | 现在 |
+/// |---|---|
+/// | `GlobalCooldown` | [`Self::AlreadyExpressed`]（账本不同不构成不同的理由） |
+/// | `GlobalDailyLimit` | [`Self::DailyLimitReached`] |
+/// | `HighSystemLoad` | [`Self::SystemBusy`] |
+/// | `NoEligibleCandidate` | [`Self::NoDeliverableTarget`]（"没有落点"是同一件事） |
+/// | `BelowSalienceThreshold` | [`Self::NoImpulse`]（两把尺子量同一个量，不该有两种答案） |
+/// | `SuppressedByRisk` | [`Self::Suppressed`] |
+/// | `LowSocialEnergy` | [`Self::LowSocialEnergy`]（搬过来） |
+/// | `NoGroundedSignal` | [`Self::NoGroundedSignal`]（搬过来） |
+/// | `NotTheRightMoment` | **`ExpressionDecision::Wait` 本身**——"想说但现在不说"是一个决定，不是沉默；决策账本里记 [`crate::ExecutiveReasonTag::ExpressionDeferred`] |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionSilenceReason {
@@ -1236,6 +1254,13 @@ pub enum ExpressionSilenceReason {
     /// 而是"这次开口根本没有理由"。调参时看到它，该动的是动机门槛与信号供给，
     /// 不是表达权重。
     NoGroundedSignal,
+    /// 时机不对：她本来想说，但不是现在。
+    ///
+    /// **它只服务于那条还没并进回合的旧判定**（`ProactiveSystem::decide_with_state`
+    /// 把"沉默 / 等待 / 开口"三种决定压成"沉默 / 开口"两种，于是 `Wait` 只能落成
+    /// 一个沉默理由）。并进回合的那条路不需要它——`ExpressionDecision::Wait` 就是
+    /// 那个答案，落成一件未结之事，账本里记 `ExpressionDeferred`。
+    NotTheRightMoment,
 }
 
 /// 她对"要不要开口"的决定。

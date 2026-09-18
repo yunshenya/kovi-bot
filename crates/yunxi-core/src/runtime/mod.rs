@@ -4978,6 +4978,9 @@ fn reason_tag_of(reason: ExpressionSilenceReason) -> crate::ExecutiveReasonTag {
         ExpressionSilenceReason::SystemBusy => Tag::ExpressionSystemBusy,
         ExpressionSilenceReason::LowSocialEnergy => Tag::ExpressionLowSocialEnergy,
         ExpressionSilenceReason::NoGroundedSignal => Tag::NoGroundedReason,
+        // "想说但现在不说"落进账本时用的是**等待**那个词：它是一个决定，不是一个
+        // 沉默理由（见 `ExpressionSilenceReason::NotTheRightMoment` 的说明）。
+        ExpressionSilenceReason::NotTheRightMoment => Tag::ExpressionDeferred,
     }
 }
 
