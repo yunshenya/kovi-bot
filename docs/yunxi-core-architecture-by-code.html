@@ -1,5 +1,5 @@
 <!--
-  yunxi-core 当前架构海报（按代码重绘）· 第二版：补真实箭头 / 合并点 / 两条回路 / runtime 贯穿底座。
+  yunxi-core 当前架构海报（按代码重绘）· 第三版：v2 重构（P0–P8 九个阶段）落地后的结构。
   源文件即本 HTML：改文字/配色直接改它，然后重渲染（macOS，Chrome 已装）：
 
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --disable-gpu \
@@ -9,15 +9,17 @@
 
   force-device-scale-factor=2 出 3440x2360 的高清版；去掉它即 1720x1180（与
   docs/yunxi-core-v2-design-redraw.png 同尺寸，便于对照）。
-  内容依据：~/normify-yunxi-core（结构库 189 模块 / 47 条依赖边，逐条带源码证据）。
-  图上每一根箭头都是那 47 条里的真实边，箭头上的短句就是库里登记的 label（原样引用）；
-  没登记成边的推断一律不画——写进注释或侧栏也不写成箭头。
+  内容依据：~/normify-yunxi-core（结构库 201 模块 / 160 叶子 / 462 API / **45** 条依赖边，
+  逐条带源码证据；validate 0 error，方向违规 0 条）。
+  图上每一根箭头都是那 45 条里的真实边，短句就是库里登记的 label（原样引用）；
+  没登记成边的推断一律不画——写进侧栏或注释，也不画成箭头。
+  与 v2 设计图的逐条对照（含判定不做的四条勘误）见 docs/yunxi-core-v2-alignment.md。
 -->
 <!doctype html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>yunxi-core 当前架构（按代码重绘）</title>
+<title>yunxi-core 当前架构（按代码重绘 · 第三版）</title>
 <style>
   :root{--ink:#0f172a;--dim:#64748b;--line:#cbd5e1;--mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace}
   *{box-sizing:border-box;margin:0;padding:0}
@@ -35,9 +37,9 @@
 
   .body{display:flex;gap:9px;flex:1;min-height:0}
   .main{flex:1;display:flex;flex-direction:column;gap:4px;min-width:0}
-  aside{width:420px;display:flex;flex-direction:column;gap:4px}
+  aside{width:430px;display:flex;flex-direction:column;gap:4px}
 
-  .outside{display:flex;align-items:stretch;gap:6px;height:48px}
+  .outside{display:flex;align-items:stretch;gap:6px;height:46px}
   .obox{border:1px solid #94a3b8;background:#f1f5f9;border-radius:8px;padding:3px 7px;display:flex;flex-direction:column;justify-content:center}
   .obox .t{font-size:10.4px;font-weight:700}
   .obox .s{font-size:8.4px;color:var(--dim);line-height:1.26}
@@ -48,7 +50,7 @@
   .core>.cap{display:flex;justify-content:space-between;align-items:baseline;font-size:12.2px;font-weight:700}
   .core>.cap span{font-weight:400;color:var(--dim);font-size:9.4px}
 
-  .band{display:grid;grid-template-columns:130px 1fr;gap:5px;flex:1;min-height:0}
+  .band{display:grid;grid-template-columns:132px 1fr;gap:5px;flex:1;min-height:0}
   .lab{border-radius:7px;padding:3px 6px;border:1px solid;display:flex;flex-direction:column;justify-content:center}
   .lab b{font-size:10.8px;line-height:1.16}
   .lab em{font-style:normal;font-family:var(--mono);font-size:8px;color:var(--dim);margin-top:1px;word-break:break-all}
@@ -57,30 +59,24 @@
   .chip b{font-size:9.8px;font-weight:600}
   .chip code{font-family:var(--mono);font-size:7.8px;color:var(--dim);margin-left:3px}
   .chip i{display:block;font-style:normal;font-family:var(--mono);font-size:7.5px;color:#7c3aed}
-  .chip i.c{color:#0369a1}.chip i.r{color:#9f1239}
+  .chip i.c{color:#0369a1}.chip i.r{color:#9f1239}.chip i.g{color:#15803d}
   .ar{color:#0f172a;font-size:12px;font-weight:700;padding:0 1px;white-space:nowrap}
   .sep{color:#cbd5e1;font-size:11px;padding:0 2px}
-  .ar.dash{color:#7c3aed}
-  .ar small{font-family:var(--mono);font-size:7.4px;font-weight:400;color:#7c3aed;display:block;text-align:center}
-  .ar.big{font-size:16px;color:#9f1239;padding:0 4px}
-  .stack{display:flex;flex-direction:column;gap:2px}
-  .more{border-style:dashed;background:transparent;color:var(--dim);font-size:9px}
   .note{margin-left:auto;font-size:8.7px;font-weight:600;color:#0c4a6e;padding-left:5px;text-align:right;line-height:1.24}
   .note.red{color:#9f1239}
   .loop{border:1.5px dashed #a16207;background:#fffdf5;border-radius:6px;padding:2px 6px;line-height:1.2;white-space:nowrap}
   .loop b{font-size:9.2px;color:#854d0e}
   .loop i{display:block;font-style:normal;font-family:var(--mono);font-size:7.5px;color:#a16207}
 
+  .p-adapter .lab{background:#eef2f7;border-color:#cbd5e1;color:#0f172a}.p-adapter .chips{background:#fafbfc;border-color:#e2e8f0}
   .p-perception .lab{background:#eef6ff;border-color:#bfdbfe;color:#1e3a8a}.p-perception .chips{background:#f8fbff;border-color:#dbeafe}
   .p-state .lab{background:#f0fdf4;border-color:#bbf7d0;color:#14532d}.p-state .chips{background:#f7fefa;border-color:#dcfce7}
   .p-world .lab{background:#f5f3ff;border-color:#ddd6fe;color:#4c1d95}.p-world .chips{background:#faf9ff;border-color:#ede9fe}
   .p-memory .lab{background:#fefce8;border-color:#fde68a;color:#713f12}.p-memory .chips{background:#fffdf3;border-color:#fef3c7}
   .p-mind .lab{background:#fdf2f8;border-color:#fbcfe8;color:#831843}.p-mind .chips{background:#fef8fb;border-color:#fce7f3}
-  .p-cog .lab{background:#f0fdfa;border-color:#99f6e4;color:#134e4a}.p-cog .chips{background:#f6fefc;border-color:#ccfbf1}
-  .p-judge .lab{background:#ffe4e6;border-color:#fb7185;color:#881337}.p-judge .chips{background:#fff5f6;border-color:#fecdd3}
-  .p-initiative .lab{background:#fff7ed;border-color:#fdba74;color:#7c2d12}.p-initiative .chips{background:#fffbf5;border-color:#fed7aa}
-  .p-plan .lab{background:#eef2ff;border-color:#c7d2fe;color:#312e81}.p-plan .chips{background:#f8f9ff;border-color:#e0e7ff}
-  .p-exec .lab{background:#f8fafc;border-color:#cbd5e1;color:#334155}.p-exec .chips{background:#fcfdfe;border-color:#e2e8f0}
+  .p-motiv .lab{background:#fff7ed;border-color:#fdba74;color:#7c2d12}.p-motiv .chips{background:#fffbf5;border-color:#fed7aa}
+  .p-expr .lab{background:#ffe4e6;border-color:#fb7185;color:#881337}.p-expr .chips{background:#fff5f6;border-color:#fecdd3}
+  .p-exec .lab{background:#eef2ff;border-color:#c7d2fe;color:#312e81}.p-exec .chips{background:#f8f9ff;border-color:#e0e7ff}
   .p-act .lab{background:#f0f9ff;border-color:#bae6fd;color:#0c4a6e}.p-act .chips{background:#f7fcff;border-color:#e0f2fe}
   .p-model .lab{background:#faf5ff;border-color:#e9d5ff;color:#581c87}.p-model .chips{background:#fdfaff;border-color:#f3e8ff}
   .hot{background:#fee2e2!important;border-color:#fb7185!important;border-width:2px!important}
@@ -98,9 +94,6 @@
   .card h2 i{width:8px;height:8px;border-radius:2px;background:#0f172a;display:inline-block;flex:none}
   .card p,.card li{font-size:9.1px;line-height:1.36;color:#334155}
   .card ol{margin-left:13px}
-  .chain{font-family:var(--mono);font-size:8.2px;line-height:1.44;color:#0f172a}
-  .chain b{color:#0369a1}.chain .k{color:#94a3b8}.chain .d{color:#7c3aed}.chain .t{color:#9f1239}
-  .chain .hh{display:block;font-weight:700;color:#0f172a;border-top:1px dashed #cbd5e1;margin-top:2px;padding-top:1px}
   .change{border-left:3px solid #fb7185;padding-left:5px;margin-bottom:2px}
   .change b{font-size:9.4px;color:#9f1239}
   .change code,.card code{font-family:var(--mono);font-size:8.1px}
@@ -114,267 +107,220 @@
 <div class="page">
   <header>
     <div>
-      <h1>yunxi-core 当前架构<small>按代码重绘 · 供核对</small></h1>
+      <h1>yunxi-core 当前架构<small>按代码重绘 · 第三版（v2 重构落地后）</small></h1>
       <div class="goal">目标：<b>让每一次经历都能改变未来的行为</b>——判定只在回合里做一次，模型只负责措辞。</div>
     </div>
     <div class="meta">
-      依据 <b>normify 结构库</b> 189 模块 / 151 叶子 / 439 API / <b>47</b> 条依赖边（逐条带源码证据）<br>
-      锚定 revision <b>0dbcd78</b>　校验 <b>0 error</b>　生成 <b>2026-09-18</b>　图例见最下<br>
-      设计意图对照：<b>docs/yunxi-core-v2-design-redraw.png</b>（2025-09 原图；本图是当前实现）
+      依据 <b>normify 结构库</b> 201 模块 / 160 叶子 / 462 API / <b>45</b> 条依赖边（逐条带源码证据）<br>
+      锚定 revision <b>08f11df</b>　校验 <b>0 error</b>、方向违规 <b>0</b>　生成 <b>2026-09-18</b>　图例见最下<br>
+      对照：<b>docs/yunxi-core-v2-design-redraw.png</b>（设计意图）· <b>docs/yunxi-core-v2-alignment.md</b>（逐条对齐与勘误）
     </div>
   </header>
 
   <div class="body">
     <div class="main">
       <div class="outside">
-        <div class="obox" style="width:92px"><div class="t">外部世界</div><div class="s">用户 · 群 · 平台</div></div>
-        <div class="obox" style="flex:1"><div class="t">QQ / OneBot 适配器</div><div class="s">消息 · 通话 · 素材；宿主翻译成 Core 认得的事件与读数</div></div>
+        <div class="obox" style="width:88px"><div class="t">外部世界</div><div class="s">用户 · 群 · 平台</div></div>
+        <div class="obox" style="flex:1"><div class="t">QQ / OneBot 宿主</div><div class="s">消息 · 通话 · 素材；翻译成 Core 认得的事件与读数（含那次语义理解）</div></div>
         <div class="obox" style="flex:1"><div class="t">工具与 API</div><div class="s">宿主声明的能力表（含影响范围），Core 只决定能不能用</div></div>
-        <div class="obox" style="flex:1"><div class="t">PostgreSQL · Redis</div><div class="s">记忆 / 关系 / 世界 / 各本账（经 runtime.ports 落库）</div></div>
-        <div class="flow" style="width:180px">
-          <div class="down">▼ 事件 + 宿主读数（tick 的 context / candidate / tuning）</div>
-          <div class="up">▲ 动作 · 投递结果 · 回合报告 TurnReport</div>
+        <div class="obox" style="flex:1"><div class="t">PostgreSQL · Redis</div><div class="s">记忆 / 关系 / 世界 / 各本账（经 adapter.ports 落库）</div></div>
+        <div class="flow" style="width:172px">
+          <div class="down">▼ 事件 + 宿主读数</div>
+          <div class="up">▲ 动作 · 投递结果 · 回合报告</div>
         </div>
       </div>
 
       <div class="core">
-        <div class="cap">yunxi-core 认知内核（平台无关）<span>自上而下＝同一个回合内的顺序｜箭头全部取自结构库 47 条真实依赖边，箭头上是库里登记的 label</span></div>
+        <div class="cap">yunxi-core 认知内核（平台无关）<span>自重而下＝同一个回合内的顺序｜箭头全部取自结构库 45 条真实依赖边，短句是库里登记的 label 原样</span></div>
+
+        <div class="band p-adapter">
+          <div class="lab"><b>适配器层</b><em>adapter　P8 新建</em></div>
+          <div class="chips">
+            <div class="chip"><b>持久化接口</b><code>ports</code><i class="c">← runtime.kernel「经端口落库」</i></div>
+            <div class="chip"><b>回合驱动</b><code>driver</code><i class="c">→ runtime.kernel「驱动运行时」</i></div>
+            <div class="chip"><b>宿主接缝</b><code>channel</code><i class="c">→ runtime.kernel「装好运行时」</i></div>
+            <div class="note red">图上的 ports→driver→channel 是<b>声明</b>，不是调用链：三者都由 runtime 装配，谁都不调下一个</div>
+          </div>
+        </div>
 
         <div class="band p-perception">
-          <div class="lab"><b>知觉与注意</b><em>perception</em></div>
+          <div class="lab"><b>知觉与注意</b><em>perception　P8 成型</em></div>
           <div class="chips">
             <div class="chip"><b>事件与外部输入</b><code>event</code><i class="c">┄→ 工作状态 · 世界模型 · 观察账本</i></div>
-            <span class="sep">│</span>
-            <div class="chip"><b>注意判定</b><code>attention</code><i class="t">⇒ 表达判定「档位与显著度」</i></div>
-            <div class="chip"><b>认知意图</b><code>intent</code><i class="c">被 act 校验</i></div>
-            <div class="note">这一层不调模型：只答「是什么 / 多扎眼 / 接哪一件」</div>
+            <div class="chip"><b>意图读数</b><code>intent</code><i class="g">宿主的语义理解 → act.action「意图折成动作」</i></div>
+            <div class="chip"><b>注意判定</b><code>attention</code><i class="t">⇒ expression「档位与显著度」</i></div>
+            <div class="note">这一层不调模型：唯一的「理解」由宿主产出</div>
           </div>
         </div>
 
         <div class="band p-state">
-          <div class="lab"><b>短期状态</b><em>state</em></div>
+          <div class="lab"><b>认知状态层</b><em>state　P7 归位</em></div>
           <div class="chips">
-            <div class="chip"><b>认知状态与负载</b><code>cognitive</code><i class="r">状态转移由 kernel.turn 应用</i></div>
-            <div class="chip"><b>工作状态（每会话）</b><code>working</code><i class="c">┄→ runtime.kernel「进上下文」</i></div>
-            <div class="chip"><b>工作记忆</b><code>working-memory</code></div>
-            <div class="chip"><b>认知节拍</b><code>tick</code><i class="t">⇒ 思维「一拍折出念头」</i></div>
-            <div class="loop"><b>节拍回路</b><i>tick ⇒ 思维 ┄→ 注意判定「念头抬注意」· 工作记忆</i></div>
+            <div class="chip"><b>聚合</b><code>cognitive</code><i>affect · relation · attention · working · working-memory · load</i></div>
+            <div class="chip"><b>状态转换</b><code>transition</code><i class="r">唯一写入口：提案 + 预测误差 ⇒ 状态差分</i></div>
+            <div class="chip"><b>她自己的钟</b><code>tick</code><i class="c">→ cognition.thought「一拍折出念头」</i></div>
+            <div class="note">聚合是这一轮的<b>工作副本</b>，端口才是持久化的 owner</div>
           </div>
         </div>
 
         <div class="band p-world">
-          <div class="lab"><b>世界模型与预测</b><em>world</em></div>
+          <div class="lab"><b>世界与预测</b><em>world　P6 收编预期</em></div>
           <div class="chips">
-            <div class="chip"><b>世界模型本体</b><code>model</code><i class="c">┄→ 快照「世界折成快照」</i></div>
-            <div class="chip"><b>世界快照</b><code>snapshot</code></div>
-            <div class="chip"><b>观察账本</b><code>observation</code></div>
-            <div class="chip"><b>情境 · 社交场景</b><code>situation · social-scene</code></div>
-            <div class="chip"><b>因果 · 预测 · 推演</b><code>causal · prediction · simulation</code></div>
-            <div class="chip"><b>宿主环境</b><code>environment</code><i class="c">┄→ 动作仲裁「宿主与工具健康」</i></div>
-            <div class="chip more">实体 · 时间线 · 更新 +3</div>
+            <div class="chip"><b>世界模型</b><code>model</code><i>observation · entity · causal · situation · social-scene</i></div>
+            <div class="chip"><b>预期</b><code>expectation</code><i class="g">我预测接下来会发生什么（P6 从执行层迁入）</i></div>
+            <div class="chip"><b>预测与误差</b><code>prediction</code><i class="c">→ executive「把预期结算成误差」</i></div>
+            <div class="chip"><b>快照</b><code>snapshot</code><i class="c">← world.model「世界折成快照」</i></div>
           </div>
         </div>
 
         <div class="band p-memory">
-          <div class="lab"><b>记忆与痕迹</b><em>memory</em></div>
+          <div class="lab"><b>记忆系统</b><em>memory</em></div>
           <div class="chips">
-            <div class="chip"><b>痕迹</b><code>trace</code></div>
-            <span class="ar dash">┄→<small>痕迹沉淀成记忆</small></span>
-            <div class="chip"><b>长期记忆</b><code>long-term</code><i class="t">⇐ kernel 落库 · ⇐ 情景晋级</i></div>
-            <div class="loop"><b>反省节拍 ⟲</b><i>巩固 mind.consolidation ⇒ 信念 · 兴趣 · 议程 · 偏好 · 未解之问　｜　晋级 mind.promotion ⇒ 长期记忆「情景晋级成记忆」</i></div>
-            <div class="note">痕迹＝同一条经历的账（衰减 · 强化）；长期记忆＝它沉淀后的样子</div>
+            <div class="chip"><b>痕迹</b><code>trace</code><i class="c">→ long-term「痕迹沉淀成记忆」</i></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>编码</b><code>encoding</code></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>晋级</b><code>promotion</code><i class="c">→ long-term「情景晋级成记忆」</i></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>巩固</b><code>consolidation</code><i class="g">→ mind 五本账（信念 / 偏好 / 兴趣 / 议程 / 未解之间）</i></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>长期</b><code>long-term</code></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>衰减</b><code>decay</code></div>
           </div>
         </div>
 
         <div class="band p-mind">
           <div class="lab"><b>心智</b><em>mind</em></div>
           <div class="chips">
-            <div class="chip"><b>自我模型 · 信念</b><code>self-model · belief</code></div>
-            <div class="chip"><b>好奇 · 未解之问</b><code>curiosity · open-question</code></div>
-            <div class="chip"><b>议程 · 兴趣 · 偏好</b><code>agenda · interest · preference</code></div>
-            <div class="chip"><b>巩固 · 晋级</b><code>consolidation · promotion</code></div>
-            <div class="chip"><b>情景 · 快照 · 投影</b><code>episode · snapshot</code></div>
-            <div class="note">反省节拍回写的就是这一层（5 条 call 边）；另有反思 · 相关性 · 端口 · 参考实现 4 个模块</div>
+            <div class="chip"><b>信念</b><code>belief</code><i class="r">P8：站不住的看法会被了结</i></div>
+            <div class="chip"><b>偏好 / 兴趣 / 议程</b><code>preference · interest · agenda</code></div>
+            <div class="chip"><b>未解之间</b><code>open-question</code></div>
+            <div class="chip"><b>自评 / 关联</b><code>calibration · relevance</code></div>
+            <div class="note">这五本账由巩固写入，回合里只读</div>
           </div>
         </div>
 
-        <div class="band p-cog">
-          <div class="lab"><b>认知基本件</b><em>cognition</em></div>
+        <div class="band p-motiv">
+          <div class="lab"><b>动机与目标</b><em>motivation　P5 新建</em></div>
           <div class="chips">
-            <div class="chip"><b>预测误差 · 预期账</b><code>prediction</code><i class="t">⇒ 执行层「把预期结算成误差」</i></div>
-            <div class="chip"><b>未结之事</b><code>open-loop</code><i class="c">┄→ 表达判定「加表达压力」· 规划器</i></div>
-            <div class="chip"><b>标定账本</b><code>calibration</code><i class="c">┄→ 表达判定「自评影响人格因子」</i></div>
-            <div class="chip"><b>目标</b><code>goal</code><i class="c">┄→ 规划器</i></div>
-            <div class="chip"><b>思维 · 置信度</b><code>thought · confidence</code></div>
-            <div class="note red">预测误差的去处是账本与规划器（不是直接写状态）；状态只有 kernel.turn 能改</div>
+            <div class="chip"><b>目标</b><code>goal</code><i class="c">→ executive.plan「目标进上下文」</i></div>
+            <span class="ar">⇒</span>
+            <div class="loop"><b>未结之事</b>　<b>1:1 派生</b><i>目标一立派生一条跟踪条（去重键 goal:&lt;id&gt;）；取消目标时一并收掉</i></div>
+            <div class="note">目标是「她要达到什么」，<br>未结之事是「她欠谁一个交代」</div>
           </div>
         </div>
 
-        <div class="band p-judge">
-          <div class="lab"><b>表达判定<br>唯一判定点</b><em>deliberation.expression</em></div>
+        <div class="band p-expr">
+          <div class="lab"><b>表达驱动层</b><em>deliberation.expression</em></div>
           <div class="chips">
-            <div class="stack">
-              <div class="chip"><b>注意判定 ⇒</b><code>perception.attention</code></div>
-              <div class="chip"><b>主动投影 ⇒</b><code>proactive.projection</code><i class="c">「同一条表达轴」</i></div>
-            </div>
-            <span class="ar big">⇒</span>
-            <div class="chip hot"><b>说 / 等 / 沉默</b><code>expression.decision</code><i>入站与主动在这里合成一个结论</i></div>
-            <span class="ar big">⇒</span>
-            <div class="stack">
-              <div class="chip"><b>执行层「请账本否决」</b><code>executive</code></div>
-              <div class="chip"><b>规划器「只有开口才调模型」</b><code>planner</code></div>
-            </div>
-            <div class="note red">承接：冲动 · 发言单 · 参数/权重/人格 · 回合内的接线在 runtime.kernel.initiative-gate</div>
-          </div>
-        </div>
-
-        <div class="band p-initiative">
-          <div class="lab"><b>主动开口那条路</b><em>deliberation.proactive</em></div>
-          <div class="chips">
-            <div class="chip"><b>落点读数（人可选）</b><code>candidate</code></div>
-            <div class="chip"><b>判据表</b><code>tuning</code></div>
-            <span class="sep">│</span>
-            <div class="chip"><b>投影：哪条理由成立</b><code>projection</code><i class="t">⇒ 表达判定</i></div>
-            <div class="note">只剩事实与投影——判定已并进上面那一格（原 proactive.system 已删）</div>
-          </div>
-        </div>
-
-        <div class="band p-plan">
-          <div class="lab"><b>规划与轮次闸门</b><em>deliberation.planner<br>turn-gate</em></div>
-          <div class="chips">
-            <div class="chip"><b>规划器本体</b><code>planner.runtime</code><i class="t">⇐ 表达判定「只有开口才调模型」</i></div>
-            <div class="chip"><b>规划输入 · 输出</b><code>input · output</code></div>
-            <div class="chip"><b>情绪 · 关系演化</b><code>affect · relation</code></div>
-            <div class="chip"><b>能力声明 · 边界</b><code>capabilities · boundary</code></div>
-            <div class="chip"><b>轮次闸门</b><code>turn-gate.engine</code><i class="t">⇒ 内置模型</i></div>
-            <div class="note">唯一调模型处：判定说「说」之后才轮到这里</div>
+            <div class="chip"><b>驱动</b><code>expression-drive</code><i>P2 拆出：六项来源</i></div>
+            <span class="ar">⇒</span>
+            <div class="chip"><b>冲动</b><code>impulse</code><i>折成一次冲动（风险是压住它的力）</i></div>
+            <div class="chip"><b>主动开口</b><code>proactive</code><i class="c">→ expression「同一条表达轴」</i></div>
+            <div class="chip"><b>回合闸门</b><code>turn-gate</code><i class="c">→ model.intrinsic「值不值得起一轮」</i></div>
+            <div class="note red">这一层只说「想不想说」，<br>不说「能不能说」</div>
           </div>
         </div>
 
         <div class="band p-exec">
-          <div class="lab"><b>执行层</b><em>deliberation.executive</em></div>
+          <div class="lab"><b>执行层</b><em>deliberation.executive　P3/P4 合并</em></div>
           <div class="chips">
-            <div class="chip"><b>决策控制器</b><code>controller</code></div>
-            <div class="chip"><b>预期账本</b><code>expectation</code><i class="t">⇐ 预测误差「结算成误差」</i></div>
-            <div class="chip"><b>决策档案</b><code>decision-record</code></div>
-            <div class="chip"><b>决策政策 · 持久化 · 快照</b><code>policy · persistence · snapshot</code></div>
-            <div class="note">许不许说：落点 / 负载 / 冷却 / 配额；记账在「投递成真」之后</div>
+            <div class="chip hot"><b>判定</b><code>decision</code><i class="r">六种处置共用一套词表</i></div>
+            <div class="chip"><b>规划</b><code>plan</code><i class="c">← expression「只有开口才调模型」</i></div>
+            <div class="chip"><b>仲裁</b><code>arbiter</code><i class="c">→ act.action「校验动作」→ act.delivery「解析投递点」</i></div>
+            <div class="chip"><b>控制器 / 政策 / 档案</b><code>controller · policy · decision-record</code></div>
+            <div class="note red">规划、判定、仲裁三者都在这一层（P3/P4 合并的结果）</div>
           </div>
         </div>
 
         <div class="band p-act">
-          <div class="lab"><b>动作与仲裁</b><em>act</em></div>
+          <div class="lab"><b>作为与投递</b><em>act　P8 成型</em></div>
           <div class="chips">
-            <div class="chip"><b>动作类型与校验</b><code>action</code><i class="c">⇐ arbiter「校验动作」</i></div>
-            <span class="sep">│</span>
-            <div class="chip"><b>派发与预留</b><code>arbiter.dispatch</code><i>⇐ 规划器 · runtime.kernel</i></div>
-            <span class="ar">→</span>
-            <div class="chip"><b>投递路由解析</b><code>delivery</code></div>
-            <div class="chip"><b>宿主接缝</b><code>channel</code><i class="t">⇒ runtime.kernel「装好运行时」</i></div>
-            <div class="note">Core 不执行副作用：只决定能不能执行（授权 · 限频 · 冷却在 arbiter）</div>
+            <div class="chip"><b>动作类型</b><code>action</code><i>说什么 / 做什么 / 用哪个工具</i></div>
+            <div class="chip"><b>动作意图</b><code>intent</code><i>模型声明的意图，被动作层校验</i></div>
+            <div class="chip"><b>投递</b><code>delivery</code><i class="g">落到哪个平台、哪条会话</i></div>
+            <div class="note">能不能执行是执行层的仲裁，不属于这一层</div>
           </div>
         </div>
 
         <div class="band p-model">
-          <div class="lab"><b>模型层与端口</b><em>model · runtime.ports</em></div>
+          <div class="lab"><b>能力层</b><em>model（勘误见侧栏）</em></div>
           <div class="chips">
-            <div class="chip"><b>模型栈与降级</b><code>model.stack</code><i class="c">⇐ 发言单交给模型</i></div>
-            <div class="chip"><b>内置模型：MiniMind · 视觉</b><code>model.intrinsic</code></div>
-            <div class="chip"><b>清单 · 媒体</b><code>manifest · media</code></div>
-            <span class="sep">│</span>
-            <div class="chip"><b>持久化端口</b><code>runtime.ports</code><i class="c">→ mind.ports「与心智存储同类」</i></div>
-            <div class="chip"><b>身份 · 会话</b><code>identity · conversation</code></div>
-            <div class="note">Core 对模型只有一个方向：可以问，不能由它决定要不要开口</div>
+            <div class="chip"><b>后端</b><code>intrinsic</code><i class="c">→ executive.plan「实现模型后端」</i></div>
+            <div class="chip"><b>模型栈 / 声明 / 媒体</b><code>stack · manifest · media</code><i class="g">← expression「发言单交给模型」</i></div>
+            <div class="note red">代码里模型<b>不产行动</b>：它服务规划与措辞</div>
           </div>
         </div>
 
         <div class="base">
           <div class="row1">
-            <div class="bt">运行时底座　runtime.kernel</div>
-            <div class="bs"><b>职责</b>：节拍调度 · 事件队列与反压 · 上下文水合 · <b>状态更新（唯一写入口 turn → apply_state_updates）</b> · 工具预算 · 擦除闸门 —— 上表每一层都在它的回合里被调用一次；它自己直连 8 个子系统：注意判定 · 表达判定 · 规划器 · 动作仲裁 · 长期记忆 · 心智快照 · 世界快照 · 持久化端口</div>
-            <div class="bc">13 子模块 / runtime/mod.rs 16652 行</div>
+            <div class="bt">运行时 runtime（贯穿底座）</div>
+            <div class="bs">回合驱动 · 事件队列与背压 · 两道闸门（值不值得起一轮 / 她开不开口）· 编码与擦除 · 工具派发 · 资源上限</div>
+            <div class="bc">kernel 12 子模块 + identity + conversation</div>
           </div>
-          <div class="row2">turn 回合派发 · initiative-gate 回合内的主动判定 · expression-gate 表达闸门接线 · context 上下文水合 · ticks 节拍执行 · encoding 编码判定 · expectations 预期记账 · tools 工具记账 · erasure 擦除闸门 · outcome 回合结果 · handle 句柄 · helpers 不变量 · config 配置　｜　事件队列容量 256（上限 4096），满了走反压</div>
-        </div>
-      </div>
-
-      <div class="legend">
-        <div class="row">
-          <span class="sw">线型：</span>
-          <span>→／⇒ 实线＝调用（call，28 条）</span>
-          <span>┄→ 虚线＝数据流（dataflow，16 条）</span>
-          <span>⟲ 点线框＝回路（节拍回路 · 反省节拍）</span>
-          <span>│＝同层并列，这两格之间库里没有登记边</span>
-          <span>箭头下的紫字＝库里登记的 label 原样引用</span>
-          <span class="sw">方框在别的层时：</span><span>标「⇒ 目标名」，不画跨层连线（避免连线穿版）</span>
-        </div>
-        <div class="row">
-          <span class="sw">配色：</span>
-          <span><i style="background:#eef6ff"></i>知觉</span>
-          <span><i style="background:#f0fdf4"></i>短期状态</span>
-          <span><i style="background:#f5f3ff"></i>世界与预测</span>
-          <span><i style="background:#fefce8"></i>记忆</span>
-          <span><i style="background:#fdf2f8"></i>心智</span>
-          <span><i style="background:#f0fdfa"></i>认知基本件</span>
-          <span><i style="background:#ffe4e6;border-color:#fb7185"></i>表达判定（唯一判定点）</span>
-          <span><i style="background:#fff7ed"></i>主动开口</span>
-          <span><i style="background:#eef2ff"></i>规划 · 闸门</span>
-          <span><i style="background:#f8fafc"></i>执行层</span>
-          <span><i style="background:#f0f9ff"></i>动作与仲裁</span>
-          <span><i style="background:#faf5ff"></i>模型层</span>
-          <span><i style="background:#fff5f5;border-color:#f87171"></i>运行时底座</span>
+          <div class="row2">runtime.kernel → adapter.ports「经端口落库」　·　→ executive.plan「调规划器」　·　→ expression「问她开不开口」　·　→ executive.arbiter「经仲裁器派发」　·　→ memory.long-term「召回与写入记忆」　·　→ mind.snapshot「取心智切片」　·　→ world.snapshot「取世界快照」　·　← state.cognitive.working「工作状态进上下文」</div>
         </div>
       </div>
     </div>
 
     <aside>
       <div class="card">
-        <h2><i></i>真实依赖边（结构库 47 条里的主干 · 与图上箭头同源）</h2>
-        <div class="chain">
-          <span class="hh">调用 call（谁在回合里叫谁）</span>
-          <span class="k">call</span> attention → <b>expression</b>「档位与显著度」　<span class="k">call</span> proactive → <b>expression</b>「同一条表达轴」<br>
-          <span class="k">call</span> expression → executive「请账本否决」· planner「只有开口才调模型」<br>
-          <span class="k">call</span> kernel → <b>expression</b>「问她开不开口」· attention · planner · arbiter · long-term · mind.snapshot · world.snapshot · ports<br>
-          <span class="k">call</span> planner → act.arbiter · executive　<span class="k">call</span> arbiter → delivery<br>
-          <span class="k">call</span> channel → kernel「装好运行时」　<span class="k">call</span> driver → kernel「驱动运行时」<br>
-          <span class="k">call</span> <span class="d">consolidation → belief · interest · agenda · preference · open-question</span>「写…」<br>
-          <span class="k">call</span> <span class="d">promotion → long-term</span>「情景晋级成记忆」　<span class="k">call</span> tick → thought「一拍折出念头」<br>
-          <span class="k">call</span> prediction → executive「把预期结算成误差」　<span class="k">call</span> turn-gate → model.intrinsic<br>
-          <span class="hh">数据流 dataflow（东西被交出去）</span>
-          <span class="k">dataflow</span> event → working「压进工作状态」· world.model「变成世界记录」· observation「变成一条观察」<br>
-          <span class="k">dataflow</span> thought → attention「念头抬注意」· working-memory「念头进工作记忆」<br>
-          <span class="k">dataflow</span> open-loop → expression「加表达压力」· planner　<span class="k">dataflow</span> calibration → expression「自评影响人格因子」<br>
-          <span class="k">dataflow</span> prediction → planner「未消化的误差进上下文」　<span class="k">dataflow</span> goal → planner<br>
-          <span class="k">dataflow</span> <span class="d">trace → long-term</span>「痕迹沉淀成记忆」　<span class="k">dataflow</span> working → kernel　<span class="k">dataflow</span> model → snapshot<br>
-          <span class="k">dataflow</span> expression → model「发言单交给模型」　<span class="k">dataflow</span> environment → arbiter「宿主与工具健康」<br>
-          <span class="hh">同类引用 reference</span>
-          <span class="k">reference</span> arbiter → action「校验动作」· ports → mind.ports「与心智存储同类」· identity → conversation「会话用这些 id 作键」<br>
-          <span class="t">未画成箭头：</span>mind.reflection 在库里没有出边（反思与巩固的关系未登记为依赖）
-        </div>
+        <h2><i></i>这一版和上一版的差别（v2 重构 P0–P8）</h2>
+        <div class="change"><b>三个新层</b>：<code>adapter</code> 收 ports/driver/channel；<code>perception</code> 收 event/attention/intent；<code>act</code> 收 action/delivery/intent——三处旧路径都留了转口，行为不变。</div>
+        <div class="change"><b>两个 intent 分开</b>：宿主的语义理解在 <code>perception::intent</code>；动作意图词汇表在 <code>act::intent</code>。以前同名两义。</div>
+        <div class="change"><b>状态层成形</b>：<code>state/</code> 收 cognitive · working · working-memory · affect · relation · tick · transition；情绪与关系从规划器搬回家。</div>
+        <div class="change"><b>预期进世界层</b>：<code>world::expectation</code> 自述就是「我预测接下来会发生什么」，从执行层迁入。</div>
+        <div class="change"><b>唯一写状态处</b>：<code>state::transition</code> 同时吃提案与预测误差；由提案触发的迁移也进 <code>transition_log</code>（P1 发现的缺口已在 P6 补上）。</div>
+        <div class="change"><b>动机层的产生关系</b>：目标一立派生一条跟踪条，取消目标一并收掉（P5 的 1:1 接线）。</div>
       </div>
 
       <div class="card">
-        <h2><i style="background:#fb7185"></i>这轮重构在图上的三处变化</h2>
-        <div class="change"><b>① 主动开口的判定搬进了回合</b><br>原来的主动判定模块（<code>proactive.system</code>）已删，改为 <code>proactive.projection</code>：只给动机、读数与投影。判定落在 <code>runtime.kernel.initiative-gate</code>，与入站那条共用同一个结论（图上那个汇合点）。</div>
-        <div class="change"><b>②「她为什么没开口」只剩一套词</b><br>主动那 9 个沉默理由已折叠进 <code>expression.decision</code> 的 <code>ExpressionSilenceReason</code>：同一个意思不会有两种拼法。</div>
-        <div class="change"><b>③ tick 带上了宿主读数</b><br><code>perception.event.payloads</code> 上的 tick 现在带 context / candidate / tuning；校验要求它要么关于会话、要么关于那个人，且作用域与载荷是同一个人。</div>
+        <h2><i></i>v2 对齐度（逐条见 docs/yunxi-core-v2-alignment.md）</h2>
+        <p><b>✅ 照图做了</b>：左栏 12 格 / 依赖图 11 行 / 删除合并建议 8 条——planner 与 arbiter 并进执行层、proactive 并进表达轴、working_state 并进聚合、三个「暂无明确语义」的模块确认不存在。</p>
+        <p><b>➖ 判定不做（勘误）</b>：① 图上 <code>model → action</code>——代码里模型不产行动；② <code>ports → driver → channel</code> 不是调用链；③ 巩固<b>不</b>调模型（v2 说「需要时调」）；④ 不加「预测误差压力按阈值」那条新规则（会把同一批落空算两次，用户拍板不做）。</p>
+        <p><b>🔀 图未区分</b>：① 两个 <code>intent</code>；② 图上的 <code>channel（频道/上下文）</code>在代码里是状态层的会话快照；③ <code>detect_conflict/resolve_conflict</code> 本来就有（检测被宿主消费、裁决是 <code>stance_deltas</code>），本轮只补了一条更窄的裁决规则。</p>
       </div>
 
       <div class="card">
-        <h2><i style="background:#0369a1"></i>读图顺序（也是运行顺序）</h2>
+        <h2><i></i>三处修正（图与代码的真实冲突）</h2>
         <ol>
-          <li>宿主把事件与读数交进来（最上面那一条），<code>channel</code> 装好运行时</li>
-          <li>知觉层判「是什么、多扎眼」；事件经数据流压进工作状态、世界模型与观察账本</li>
-          <li><b>表达判定只判一次</b>：<code>attention</code> 与 <code>proactive.projection</code> 在那一个方框里合成结论</li>
-          <li>判「说」才轮到规划器（唯一调模型处）→ 执行层裁决 → 动作仲裁 → 投递</li>
-          <li>投递成真之后才有账：<code>driver.turn</code> 把这一轮说出去了什么回报给宿主</li>
+          <li><b>方向规则的前提不成立</b>：执行层<b>早就在读</b> state/memory/mind（<code>PlannerInput</code> 就是快照打包），只是结构库没记这类读。改成「决策链单向（知觉→表达→执行→动作）+ 内容层可读」，并提为 <b>error</b>：严格的是脊柱，不是把每层钉成只能向下看。</li>
+          <li><b>「三层全严格」的一处收窄</b>：图上画了、代码里不存在的边，判为勘误而不是新造——造一条不存在的调用链比图错更糟。</li>
+          <li><b>新增语义的边界</b>：预测误差那一跳本来就存在，先搬进状态转换（行为不变、可对拍），<b>没有</b>再加压力阈值规则。</li>
         </ol>
-        <p style="margin-top:2px">红色虚线那条是<b>运行时底座</b>：它不属于流程里的某一层，而是让上面每一次调用发生的那个回合。</p>
       </div>
 
-      <div class="card" style="background:#fffbeb;border-color:#fde68a">
-        <h2><i style="background:#b45309"></i>与 v2 设计图（2025-09）的关系</h2>
-        <p><b>两张并存</b>：那张是设计意图，这张是当前实现（原图见 <code>docs/yunxi-core-v2-design-redraw.png</code>）。三处刻意不同：① v2 把主动判定画成独立模块，现在它只剩投影，判定在回合里；② v2 的 ports / driver / channel 三件套在代码里分属三处（<code>runtime.ports</code> / <code>deliberation.driver</code> / <code>act.channel</code>）；③ v2 画了「预测误差 → 状态转移」这条通路，代码里预测误差进的是<b>预期账本与规划器</b>（<code>prediction ⇒ executive</code>），改状态的只有 <code>kernel.turn → apply_state_updates</code> 一处。</p>
+      <div class="card">
+        <h2><i></i>证据等级（哪些是真观测，哪些只是论证）</h2>
+        <p><b>强</b>：纯搬迁——逐条保真对拍（如 23/23）+ <code>git mv</code> 的 rename diff 0 行。</p>
+        <p><b>中</b>：判定类改动——单元用例 + <b>变异验证</b>（改回去就红），如判定归执行层、goal→open_loop、冲突规则。</p>
+        <p><b>弱（仅论证，无流量观测）</b>：① <b>主动开口频率</b>——仓库没有频率类自动化用例，只做了等价性论证；② <b>站不住的看法被了结</b>——需要真实对话里反复出现方向一致的强证据，本机无法构造。</p>
+      </div>
+
+      <div class="legend">
+        <div class="row"><span class="sw">图例</span>
+          <span><i style="background:#eef6ff"></i>知觉</span>
+          <span><i style="background:#f0fdf4"></i>状态</span>
+          <span><i style="background:#f5f3ff"></i>世界</span>
+          <span><i style="background:#fefce8"></i>记忆</span>
+          <span><i style="background:#fdf2f8"></i>心智</span>
+          <span><i style="background:#fff7ed"></i>动机</span>
+          <span><i style="background:#ffe4e6"></i>表达</span>
+          <span><i style="background:#eef2ff"></i>执行</span>
+          <span><i style="background:#f0f9ff"></i>动作</span>
+          <span><i style="background:#faf5ff"></i>模型</span>
+        </div>
+        <div class="row"><span class="sw">箭头</span>
+          <span>→ 库里登记的 call／dataflow 边，短句是 label</span>
+          <span>⇒ 同一层内的顺序（不是依赖边）</span>
+          <span>红字＝本轮新增或需注意</span>
+        </div>
+        <div class="row"><span class="sw">数据</span>
+          <span>结构库 <code>~/normify-yunxi-core</code>（201 模块，validate 0 error，方向违规 0）</span>
+          <span>锚定 revision 08f11df</span>
+          <span>docs/yunxi-core-v2-conformance-plan.md 是过程正本</span>
+        </div>
       </div>
     </aside>
   </div>
