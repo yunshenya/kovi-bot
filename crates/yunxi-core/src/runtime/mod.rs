@@ -4282,228 +4282,29 @@ impl CognitiveRuntime {
         // Core service ports are intentionally independent. We therefore use
         // fail-fast commits and report how many earlier proposals were already
         // applied instead of pretending the batch is transactional.
-        let mut applied_updates = 0;
-        for update in &plan.state_updates {
-            match update {
-                StateUpdateProposal::Affect(affect) => {
-                    // 情绪快照没读到：本轮不写。写下去的就是"她此刻是中性的"，
-                    // 而库里那份真实的情绪会被直接覆盖。
-                    if !input.affect_read.is_writable() {
-                        continue;
-                    }
-                    let person_id = person_id.ok_or_else(|| {
-                        state_update_error(
-                            "affect",
-                            "the event has no person identity",
-                            applied_updates,
-                        )
-                    })?;
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "affect",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    // **模型提的是意图，不是"把情绪设成这个值"。** 它走同一个
-                    // 演化入口、按一个有界的速率靠拢，于是它和别的动因是相加
-                    // 关系——而不是由它整行覆盖掉刚刚发生的那一记落空。
-                    let current = match services.affect.get(person_id).await {
-                        Ok(current) => current,
-                        // 读不到当前状态时**不写**：写下去的就是"她此刻刚好是
-                        // 模型提的那个值"，而库里那份真实情绪会被直接覆盖。
-                        Err(error) => {
-                            return Err(state_update_error(
-                                "affect",
-                                error.to_string(),
-                                applied_updates,
-                            ));
-                        }
-                    };
-                    let next = self
-                        .affect_transition
-                        .evolve(current, &[crate::AffectInfluence::Deliberate(*affect)]);
-                    services
-                        .affect
-                        .set(person_id, next)
-                        .await
-                        .map_err(|error| {
-                            state_update_error("affect", error.to_string(), applied_updates)
-                        })?;
-                }
-                StateUpdateProposal::Relation(relation) => {
-                    // 关系快照没读到：本轮不写。整行回写会把这个人的关系抹成
-                    // "刚认识"，而漂移、证据、历史熟悉度都建立在那一行上。
-                    if !input.relation_read.is_writable() {
-                        continue;
-                    }
-                    let person_id = person_id.ok_or_else(|| {
-                        state_update_error(
-                            "relation",
-                            "the event has no person identity",
-                            applied_updates,
-                        )
-                    })?;
-                    if relation.person_id != person_id {
-                        return Err(state_update_error(
-                            "relation",
-                            "the update targets a different person",
-                            applied_updates,
-                        ));
-                    }
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "relation",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    services.relations.set(*relation).await.map_err(|error| {
-                        state_update_error("relation", error.to_string(), applied_updates)
-                    })?;
-                }
-                StateUpdateProposal::SetTopic {
-                    conversation_id,
-                    topic,
-                } => {
-                    self.cognitive
-                        .apply(
-                            crate::StateInput::SetTopic {
-                                conversation_id: *conversation_id,
-                                topic,
-                            },
-                            Utc::now(),
-                            crate::AffectTuning::default(),
-                        )
-                        .map_err(|error| {
-                            state_update_error("set_topic", error.to_string(), applied_updates)
-                        })?;
-                }
-                StateUpdateProposal::ConversationDirective { .. } => {}
-                StateUpdateProposal::ResolveOpenLoop { open_loop_id } => {
-                    if deferred_open_loop_resolution == Some(*open_loop_id) {
-                        continue;
-                    }
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "resolve_open_loop",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    services
-                        .open_loops
-                        .resolve(*open_loop_id, Utc::now())
-                        .await
-                        .map_err(|error| {
-                            state_update_error(
-                                "resolve_open_loop",
-                                error.to_string(),
-                                applied_updates,
-                            )
-                        })?;
-                    self.cognitive
-                        .apply(
-                            crate::StateInput::ResolveOpenLoop {
-                                open_loop_id: *open_loop_id,
-                            },
-                            Utc::now(),
-                            crate::AffectTuning::default(),
-                        )
-                        .map_err(|error| {
-                            state_update_error(
-                                "resolve_open_loop",
-                                error.to_string(),
-                                applied_updates,
-                            )
-                        })?;
-                }
-                StateUpdateProposal::CreateOpenLoop { draft } => {
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "create_open_loop",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    // 落盘才是真的：工作态里那条引用由下一轮的水合从 store 读回来
-                    // （`plan` 里按 owner `list` 一次），这里不另记一份可能会失同步的。
-                    services.open_loops.create(draft).await.map_err(|error| {
-                        state_update_error("create_open_loop", error.to_string(), applied_updates)
-                    })?;
-                }
-                StateUpdateProposal::StartGoal { draft } => {
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "start_goal",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    services.goals.create(draft).await.map_err(|error| {
-                        state_update_error("start_goal", error.to_string(), applied_updates)
-                    })?;
-                }
-                StateUpdateProposal::CancelGoal { goal_id, owner } => {
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "cancel_goal",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    let mut goal = services
-                        .goals
-                        .get(*goal_id)
-                        .await
-                        .map_err(|error| {
-                            state_update_error("cancel_goal", error.to_string(), applied_updates)
-                        })?
-                        .ok_or_else(|| {
-                            state_update_error("cancel_goal", "goal not found", applied_updates)
-                        })?;
-                    if goal.owner() != *owner {
-                        return Err(state_update_error(
-                            "cancel_goal",
-                            "the update targets a different owner",
-                            applied_updates,
-                        ));
-                    }
-                    goal.transition(crate::GoalState::Cancelled, Utc::now())
-                        .map_err(|error| {
-                            state_update_error("cancel_goal", error.to_string(), applied_updates)
-                        })?;
-                    services.goals.update(&goal).await.map_err(|error| {
-                        state_update_error("cancel_goal", error.to_string(), applied_updates)
-                    })?;
-                }
-                StateUpdateProposal::DeferOpenLoop {
-                    open_loop_id,
-                    due_at,
-                } => {
-                    let services = self.services.clone().ok_or_else(|| {
-                        state_update_error(
-                            "defer_open_loop",
-                            "Core services are unavailable",
-                            applied_updates,
-                        )
-                    })?;
-                    services
-                        .open_loops
-                        .defer(*open_loop_id, *due_at, Utc::now())
-                        .await
-                        .map_err(|error| {
-                            state_update_error(
-                                "defer_open_loop",
-                                error.to_string(),
-                                applied_updates,
-                            )
-                        })?;
-                }
-            }
-            applied_updates += 1;
-        }
-        Ok(applied_updates)
+        //
+        // 执行本身住在 `state_transition`（v2 那条 StateChange / StateReducer 通道）：
+        // 判据与写入在同一处，runtime 只负责把失败包成 `PlannerError`。
+        let mut reducer = crate::StateReducer::new(
+            self.services.clone(),
+            &mut self.cognitive,
+            &self.affect_transition,
+        );
+        let turn = crate::TurnWrites {
+            input,
+            person_id,
+            deferred_open_loop_resolution,
+        };
+        reducer
+            .apply_all(&plan.state_updates, &turn)
+            .await
+            .map_err(|failure| {
+                state_update_error(
+                    failure.kind,
+                    failure.message,
+                    failure.applied_before_failure,
+                )
+            })
     }
 
     async fn resolve_due_open_loop(

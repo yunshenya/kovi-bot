@@ -22,10 +22,13 @@
 //! 枚举：意图里没有"之前是什么"，记录里也不该有"我打算"。它们统一在这个模块的入口上
 //! ——**提案进、记录出**，中间只有一个 reducer。
 
+use crate::ports::CoreServices;
 use crate::{
-    ActionScope, EventScope, OpenLoopId, Owner, PersonId, PlannerInput, StateUpdateProposal,
-    WorldEvent,
+    ActionScope, AffectTransition, CognitiveState, EventScope, OpenLoopId, Owner, PersonId,
+    PlannerInput, StateUpdateProposal, WorldEvent,
 };
+use chrono::Utc;
+use std::sync::Arc;
 
 /// 这一轮允许写谁的状态。
 ///
@@ -221,13 +224,342 @@ pub(crate) fn scope_matches_action_scope(
     }
 }
 
+/// 一次状态更新的执行者：提案进，落库出。
+///
+/// 判据（[`StateWriteScope`]）先过，才轮到它——它只负责"写"，不判断"该不该写"。
+/// Core 的端口是并列且各自独立的，所以这里是 **fail-fast**：一条失败就停，并把
+/// "此前已经写进去几条"如实报出来，而不是假装这一批是原子的。
+pub struct StateReducer<'a> {
+    /// Core 的端口集合；没接服务时任何需要落库的更新都会失败（与搬家前一致）。
+    services: Option<Arc<CoreServices>>,
+    /// 内存态：话题与未结之事的演化都走它——`CognitiveState` 是唯一被允许改状态的写法。
+    cognitive: &'a mut CognitiveState,
+    /// 情绪演化入口。
+    affect_transition: &'a AffectTransition,
+}
+
+/// 这一轮写入所需的上下文（搬家前散在 `apply_state_updates` 的参数里）。
+pub struct TurnWrites<'a> {
+    /// 这一轮水合出来的输入。
+    pub input: &'a PlannerInput,
+    /// 这一轮的事件属于谁。
+    pub person_id: Option<PersonId>,
+    /// 这一轮已经决定要推迟结案的未结之事：遇到它就跳过。
+    pub deferred_open_loop_resolution: Option<OpenLoopId>,
+}
+
+/// 一条更新的处置：真写进去了，还是这一轮本来就不该写。
+///
+/// 这个区分不是装饰：`apply_all` 的返回是"真写了几条"，而"读不到快照所以不写"
+/// 不该算数——搬家前它靠 `continue` 跳过计数，现在由这个枚举把同一件事说清楚。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// 真写进去了。
+    Written,
+    /// 这一轮本来就不该写（快照读不到 / 已决定推迟结案）。
+    Skipped,
+}
+
+/// 一条更新没写进去：哪个变体、为什么、此前已经写了几条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateUpdateFailure {
+    /// 变体名。
+    pub kind: &'static str,
+    /// 为什么失败（端口错误会带上原因）。
+    pub message: String,
+    /// 失败之前已经写进去几条。
+    pub applied_before_failure: usize,
+}
+
+impl StateUpdateFailure {
+    #[must_use]
+    pub fn new(
+        kind: &'static str,
+        message: impl Into<String>,
+        applied_before_failure: usize,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            applied_before_failure,
+        }
+    }
+}
+
+impl<'a> StateReducer<'a> {
+    #[must_use]
+    pub fn new(
+        services: Option<Arc<CoreServices>>,
+        cognitive: &'a mut CognitiveState,
+        affect_transition: &'a AffectTransition,
+    ) -> Self {
+        Self {
+            services,
+            cognitive,
+            affect_transition,
+        }
+    }
+
+    /// 逐条应用，返回**真正写进去的条数**（被跳过的更新不算）。
+    pub async fn apply_all(
+        &mut self,
+        updates: &[StateUpdateProposal],
+        turn: &TurnWrites<'_>,
+    ) -> Result<usize, StateUpdateFailure> {
+        // Core service ports are intentionally independent. We therefore use
+        // fail-fast commits and report how many earlier proposals were already
+        // applied instead of pretending the batch is transactional.
+        //
+        // NOTE（P1 搬迁时发现，行为未改）：`StateInput::SetTopic` /
+        // `ResolveOpenLoop` 两条走 `CognitiveState::apply`，它返回的 `Vec<StateChange>`
+        // 在今天这条路径上被丢掉——于是这两种由提案触发的迁移不进 transition_log。
+        // 把它们接进 `note_state_transition` 是**诊断面的行为变化**，留给单独一个 commit。
+        let mut applied_updates = 0;
+        for update in updates {
+            if self.apply(update, turn, applied_updates).await? == ApplyOutcome::Written {
+                applied_updates += 1;
+            }
+        }
+        Ok(applied_updates)
+    }
+
+    /// 应用一条更新。`applied_updates` 只用于组装失败文案（此前已经写进去几条）。
+    async fn apply(
+        &mut self,
+        update: &StateUpdateProposal,
+        turn: &TurnWrites<'_>,
+        applied_updates: usize,
+    ) -> Result<ApplyOutcome, StateUpdateFailure> {
+        match update {
+            StateUpdateProposal::Affect(affect) => {
+                // 情绪快照没读到：本轮不写。写下去的就是"她此刻是中性的"，
+                // 而库里那份真实的情绪会被直接覆盖。
+                if !turn.input.affect_read.is_writable() {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                let person_id = turn.person_id.ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "affect",
+                        "the event has no person identity",
+                        applied_updates,
+                    )
+                })?;
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "affect",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                // **模型提的是意图，不是"把情绪设成这个值"。** 它走同一个
+                // 演化入口、按一个有界的速率靠拢，于是它和别的动因是相加
+                // 关系——而不是由它整行覆盖掉刚刚发生的那一记落空。
+                let current = match services.affect.get(person_id).await {
+                    Ok(current) => current,
+                    // 读不到当前状态时**不写**：写下去的就是"她此刻刚好是
+                    // 模型提的那个值"，而库里那份真实情绪会被直接覆盖。
+                    Err(error) => {
+                        return Err(StateUpdateFailure::new(
+                            "affect",
+                            error.to_string(),
+                            applied_updates,
+                        ));
+                    }
+                };
+                let next = self
+                    .affect_transition
+                    .evolve(current, &[crate::AffectInfluence::Deliberate(*affect)]);
+                services
+                    .affect
+                    .set(person_id, next)
+                    .await
+                    .map_err(|error| {
+                        StateUpdateFailure::new("affect", error.to_string(), applied_updates)
+                    })?;
+            }
+            StateUpdateProposal::Relation(relation) => {
+                // 关系快照没读到：本轮不写。整行回写会把这个人的关系抹成
+                // "刚认识"，而漂移、证据、历史熟悉度都建立在那一行上。
+                if !turn.input.relation_read.is_writable() {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                let person_id = turn.person_id.ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "relation",
+                        "the event has no person identity",
+                        applied_updates,
+                    )
+                })?;
+                if relation.person_id != person_id {
+                    return Err(StateUpdateFailure::new(
+                        "relation",
+                        "the update targets a different person",
+                        applied_updates,
+                    ));
+                }
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "relation",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                services.relations.set(*relation).await.map_err(|error| {
+                    StateUpdateFailure::new("relation", error.to_string(), applied_updates)
+                })?;
+            }
+            StateUpdateProposal::SetTopic {
+                conversation_id,
+                topic,
+            } => {
+                self.cognitive
+                    .apply(
+                        crate::StateInput::SetTopic {
+                            conversation_id: *conversation_id,
+                            topic,
+                        },
+                        Utc::now(),
+                        crate::AffectTuning::default(),
+                    )
+                    .map_err(|error| {
+                        StateUpdateFailure::new("set_topic", error.to_string(), applied_updates)
+                    })?;
+            }
+            StateUpdateProposal::ConversationDirective { .. } => {}
+            StateUpdateProposal::ResolveOpenLoop { open_loop_id } => {
+                if turn.deferred_open_loop_resolution == Some(*open_loop_id) {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "resolve_open_loop",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                services
+                    .open_loops
+                    .resolve(*open_loop_id, Utc::now())
+                    .await
+                    .map_err(|error| {
+                        StateUpdateFailure::new(
+                            "resolve_open_loop",
+                            error.to_string(),
+                            applied_updates,
+                        )
+                    })?;
+                self.cognitive
+                    .apply(
+                        crate::StateInput::ResolveOpenLoop {
+                            open_loop_id: *open_loop_id,
+                        },
+                        Utc::now(),
+                        crate::AffectTuning::default(),
+                    )
+                    .map_err(|error| {
+                        StateUpdateFailure::new(
+                            "resolve_open_loop",
+                            error.to_string(),
+                            applied_updates,
+                        )
+                    })?;
+            }
+            StateUpdateProposal::CreateOpenLoop { draft } => {
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "create_open_loop",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                // 落盘才是真的：工作态里那条引用由下一轮的水合从 store 读回来
+                // （`plan` 里按 owner `list` 一次），这里不另记一份可能会失同步的。
+                services.open_loops.create(draft).await.map_err(|error| {
+                    StateUpdateFailure::new("create_open_loop", error.to_string(), applied_updates)
+                })?;
+            }
+            StateUpdateProposal::StartGoal { draft } => {
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "start_goal",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                services.goals.create(draft).await.map_err(|error| {
+                    StateUpdateFailure::new("start_goal", error.to_string(), applied_updates)
+                })?;
+            }
+            StateUpdateProposal::CancelGoal { goal_id, owner } => {
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "cancel_goal",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                let mut goal = services
+                    .goals
+                    .get(*goal_id)
+                    .await
+                    .map_err(|error| {
+                        StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
+                    })?
+                    .ok_or_else(|| {
+                        StateUpdateFailure::new("cancel_goal", "goal not found", applied_updates)
+                    })?;
+                if goal.owner() != *owner {
+                    return Err(StateUpdateFailure::new(
+                        "cancel_goal",
+                        "the update targets a different owner",
+                        applied_updates,
+                    ));
+                }
+                goal.transition(crate::GoalState::Cancelled, Utc::now())
+                    .map_err(|error| {
+                        StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
+                    })?;
+                services.goals.update(&goal).await.map_err(|error| {
+                    StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
+                })?;
+            }
+            StateUpdateProposal::DeferOpenLoop {
+                open_loop_id,
+                due_at,
+            } => {
+                let services = self.services.clone().ok_or_else(|| {
+                    StateUpdateFailure::new(
+                        "defer_open_loop",
+                        "Core services are unavailable",
+                        applied_updates,
+                    )
+                })?;
+                services
+                    .open_loops
+                    .defer(*open_loop_id, *due_at, Utc::now())
+                    .await
+                    .map_err(|error| {
+                        StateUpdateFailure::new(
+                            "defer_open_loop",
+                            error.to_string(),
+                            applied_updates,
+                        )
+                    })?;
+            }
+        }
+        Ok(ApplyOutcome::Written)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        AutonomousConversationTickEvent, ConversationId, ConversationKind, EventPriority,
-        MessageContent, MessageId, MessageReceivedEvent, OpenLoop, OpenLoopDraft, OpenLoopKind,
-        PlannerStateSnapshot, RelationState, WorldEvent, WorldEventKind,
+        AffectState, AutonomousConversationTickEvent, ConversationId, ConversationKind,
+        ConversationTurnDirective, EventPriority, GoalId, MessageContent, MessageId,
+        MessageReceivedEvent, OpenLoop, OpenLoopDraft, OpenLoopKind, PersonStateRead,
+        PlannerStateSnapshot, RelationState, WorkingState, WorkingStateConfig, WorldEvent,
+        WorldEventKind,
     };
     use chrono::Utc;
 
@@ -364,5 +696,88 @@ mod tests {
                 "the event has no person identity"
             ))
         );
+    }
+
+    fn cognitive_state() -> CognitiveState {
+        CognitiveState::new(
+            AffectState::default(),
+            WorkingState::new(WorkingStateConfig::default()).expect("valid working state config"),
+        )
+    }
+
+    fn turn_writes<'a>(input: &'a PlannerInput, person_id: PersonId) -> TurnWrites<'a> {
+        TurnWrites {
+            input,
+            person_id: Some(person_id),
+            deferred_open_loop_resolution: None,
+        }
+    }
+
+    /// 没接端口时，需要落库的更新必须**大声失败**，而不是悄悄跳过。
+    #[tokio::test]
+    async fn a_write_without_ports_fails_loudly() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let failure = reducer
+            .apply_all(
+                &[StateUpdateProposal::Affect(AffectState::default())],
+                &turn_writes(&input, sender),
+            )
+            .await
+            .expect_err("no ports means no write");
+        assert_eq!(failure.kind, "affect");
+        assert_eq!(failure.message, "Core services are unavailable");
+        assert_eq!(failure.applied_before_failure, 0);
+    }
+
+    /// 被跳过的更新**不算写进去**：读不到关系快照时那条更新本来就不该写。
+    #[tokio::test]
+    async fn a_skipped_update_is_not_counted() {
+        let sender = PersonId::new();
+        let mut input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        input.relation_read = PersonStateRead::Unavailable;
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let applied = reducer
+            .apply_all(
+                &[StateUpdateProposal::Relation(RelationState::new(sender))],
+                &turn_writes(&input, sender),
+            )
+            .await
+            .expect("a skipped update is not a failure");
+        assert_eq!(applied, 0);
+    }
+
+    /// 计数是"真写进去几条"：不需要端口的空操作也算一条，失败时如实报"此前写了几条"。
+    #[tokio::test]
+    async fn the_failure_reports_how_many_updates_were_already_written() {
+        let sender = PersonId::new();
+        let conversation = ConversationId::new();
+        let input = input_for(message_event(sender, conversation), Vec::new());
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let failure = reducer
+            .apply_all(
+                &[
+                    StateUpdateProposal::ConversationDirective {
+                        conversation_id: conversation,
+                        directive: ConversationTurnDirective::Continue,
+                    },
+                    StateUpdateProposal::CancelGoal {
+                        goal_id: GoalId::new(),
+                        owner: Owner::Person(sender),
+                    },
+                ],
+                &turn_writes(&input, sender),
+            )
+            .await
+            .expect_err("cancel_goal needs the goal port");
+        assert_eq!(failure.kind, "cancel_goal");
+        assert_eq!(failure.applied_before_failure, 1);
     }
 }
