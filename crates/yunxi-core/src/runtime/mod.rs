@@ -1835,30 +1835,25 @@ impl CognitiveRuntime {
             // 关系要一起带进演化：被一个她在意的人放鸽子，和一条无关的工具
             // 超时，不该产生同样的情绪。
             let relationship = services.relations.get(person_id).await.ok().flatten();
-            // 端口是持久化的 owner，聚合是这一轮的工作副本：先把当前值取回来，
-            // 让**这一批**误差经同一条主干落到它身上，再整份写回去。一次注水
-            // 一次写回，是因为 store 的读路径已经带漂移，逐条读写会把同一段
-            // 时间算很多遍。
-            self.cognitive.hydrate_affect(current);
-            self.cognitive.hydrate_relation(relationship);
-            for error in &errors {
-                let changes = self
-                    .cognitive
-                    .apply(
-                        crate::StateInput::PredictionMiss {
-                            error,
-                            person_id: Some(person_id),
-                            transition,
-                        },
-                        Utc::now(),
-                        crate::AffectTuning::default(),
-                    )
+            // 折成状态变化这一步归 `state_transition`（v2：状态转换把预测误差转化为
+            // 各模块的状态变化）；这里只留"读回当前值 → 交出去 → 整份写回"。
+            // 一次注水一次写回，是因为 store 的读路径已经带漂移，逐条读写会把
+            // 同一段时间算很多遍。
+            let changes = {
+                let mut reducer = crate::StateReducer::new(
+                    self.services.clone(),
+                    &mut self.cognitive,
+                    &self.affect_transition,
+                );
+                reducer
+                    .apply_prediction_misses(person_id, &errors, transition, current, relationship)
                     // 这一支没有可失败的步骤（域内解释全是纯计算）。真走到这里，
                     // 说明那一支被改成了可失败而调用方没跟上——当场炸出来，
                     // 而不是把一次状态变更悄悄吞掉。
                     .expect("a prediction miss has no fallible step");
-                self.note_state_transition(&changes);
-            }
+                reducer.into_changes()
+            };
+            self.note_state_transition(&changes);
             let next = self.cognitive.affect();
             let _ = services.affect.set(person_id, next).await;
             // 关系只在真的被改过时才写回：无谓的写会让 store 的版本白白前进。

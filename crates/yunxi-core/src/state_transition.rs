@@ -342,6 +342,44 @@ impl<'a> StateReducer<'a> {
         Ok(applied_updates)
     }
 
+    /// 把一批预测误差折成状态变化（v2：`state_transition` 把预测误差转化为各模块的状态变化）。
+    ///
+    /// 这一段此前住在 runtime 的 `flush_prediction_affect` 里，算法与逐条顺序**一字未改**：
+    /// 端口读回来的当前情绪与关系先注水（端口是持久化的 owner，聚合是这一轮的工作副本），
+    /// 再让**这一批**误差经同一条主干落到它身上——一次注水一次写回，因为 store 的读路径
+    /// 已经带漂移，逐条读写会把同一段时间算很多遍。搬进来只为一件事：v2 指名这一步属于状态转换。
+    ///
+    /// 端口读写仍留给调用方（它才知道什么时候写回、写回给谁）。
+    pub fn apply_prediction_misses(
+        &mut self,
+        person_id: PersonId,
+        errors: &[crate::PredictionError],
+        transition: AffectTransition,
+        current: crate::AffectState,
+        relationship: Option<crate::RelationState>,
+    ) -> Result<(), StateUpdateFailure> {
+        self.cognitive.hydrate_affect(current);
+        self.cognitive.hydrate_relation(relationship);
+        for error in errors {
+            let changes = self
+                .cognitive
+                .apply(
+                    crate::StateInput::PredictionMiss {
+                        error,
+                        person_id: Some(person_id),
+                        transition,
+                    },
+                    Utc::now(),
+                    crate::AffectTuning::default(),
+                )
+                .map_err(|failure| {
+                    StateUpdateFailure::new("prediction_miss", failure.to_string(), 0)
+                })?;
+            self.changes.extend(changes);
+        }
+        Ok(())
+    }
+
     /// 取消某个目标那条跟踪用的未结之事（按 `goal:<id>` 去重键找回）。
     ///
     /// 找不到就算了：跟踪条是被 `StartGoal` 派生出来的，只有"目标建成功、派生没落库"
@@ -1194,6 +1232,59 @@ mod tests {
                 .iter()
                 .any(|change| matches!(change, crate::StateChange::Working { .. })),
             "改话题落在工作状态上：{changes:?}"
+        );
+    }
+
+    /// 一条预测误差（社交域：到点了没来）。
+    fn a_missed_expectation(now: DateTime<Utc>) -> crate::PredictionError {
+        let mut expectation = crate::world_model::Expectation::new(
+            crate::ActionId::new(),
+            crate::world_model::ExpectedEventPattern::EventType(crate::EventType::MessageReceived),
+            0.8,
+            Some(now),
+        );
+        expectation.status = crate::world_model::ExpectationStatus::Expired;
+        let resolved = crate::world_model::ResolvedExpectation {
+            expectation,
+            status: crate::world_model::ExpectationStatus::Expired,
+            scope: crate::ExecutiveScope::Global,
+        };
+        crate::PredictionError::from_resolved(
+            &resolved,
+            None,
+            now,
+            crate::ExpectationTuning::default(),
+        )
+        .expect("逾期是一条误差")
+    }
+
+    /// v2 指名的那一跳：**状态转换把预测误差转化为状态变化**（`StateCause::Prediction`）。
+    #[test]
+    fn a_prediction_miss_becomes_a_state_change_here() {
+        let sender = PersonId::new();
+        let now = Utc::now();
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let current = cognitive_state().affect();
+
+        reducer
+            .apply_prediction_misses(sender, &[a_missed_expectation(now)], affect, current, None)
+            .expect("域内解释全是纯计算");
+        let changes = reducer.into_changes();
+        assert!(
+            !changes.is_empty(),
+            "社交域的误差应当改到状态上（工具域才什么都不改）"
+        );
+        assert!(
+            changes.iter().any(|change| matches!(
+                change,
+                crate::StateChange::Affect {
+                    cause: crate::StateCause::Prediction,
+                    ..
+                }
+            )),
+            "这一跳要留下 `StateCause::Prediction` 的差分：{changes:?}"
         );
     }
 }
