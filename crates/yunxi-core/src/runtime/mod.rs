@@ -4255,6 +4255,11 @@ impl CognitiveRuntime {
                 input,
                 person_id,
                 deferred_open_loop_resolution,
+                // 积压读数按这一轮事件的作用域取（与表达驱动那边同一个口径）。
+                prediction_pressure: self.predictions.pressure_for(
+                    &crate::executive::ExecutiveScope::for_event(event),
+                    Utc::now(),
+                ),
             };
             let applied = reducer
                 .apply_all(&plan.state_updates, &turn)

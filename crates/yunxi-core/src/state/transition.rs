@@ -258,6 +258,11 @@ pub struct TurnWrites<'a> {
     pub person_id: Option<PersonId>,
     /// 这一轮已经决定要推迟结案的未结之事：遇到它就跳过。
     pub deferred_open_loop_resolution: Option<OpenLoopId>,
+    /// 账本里积压的未消化误差（`Predictions::pressure_for`，`0..=1`）。
+    ///
+    /// 它是**读数**不是误差对象：由 runtime 算好交给这一轮；门槛与映射在
+    /// [`crate::AffectTransition`] 的参数表里（积压读数本身不知道关于谁、也没有方向）。
+    pub prediction_pressure: f32,
 }
 
 /// 一条更新的处置：真写进去了，还是这一轮本来就不该写。
@@ -339,6 +344,22 @@ impl<'a> StateReducer<'a> {
                 applied_updates += 1;
             }
         }
+        // 提案走完之后，把**积压读数**也交给状态转换（v2：状态转换把预测误差转化为状态变化）。
+        // 门槛在参数表里：压力没到门槛时这一步一个字段都不动，所以平常那种"一条落空"
+        // 不会被这里再改一遍（口径见 `UnsettledPressureTuning` 的文档）。
+        let pressure_changes = self
+            .cognitive
+            .apply(
+                crate::StateInput::PredictionPressure {
+                    pressure: turn.prediction_pressure,
+                },
+                Utc::now(),
+                crate::AffectTuning::default(),
+            )
+            .map_err(|error| {
+                StateUpdateFailure::new("prediction_pressure", error.to_string(), applied_updates)
+            })?;
+        self.changes.extend(pressure_changes);
         Ok(applied_updates)
     }
 
@@ -830,6 +851,7 @@ mod tests {
             input,
             person_id: Some(person_id),
             deferred_open_loop_resolution: None,
+            prediction_pressure: 0.0,
         }
     }
 
@@ -1285,6 +1307,72 @@ mod tests {
                 }
             )),
             "这一跳要留下 `StateCause::Prediction` 的差分：{changes:?}"
+        );
+    }
+
+    /// 积压读数越过门槛时，要真的落到状态上（v2：状态转换把预测误差转化为状态变化）。
+    ///
+    /// 这是 P6 追加的那条规则：账本压力不是某一条落空，它没有落点也没有方向，
+    /// 所以只做一件事——她整体上更不安一点（效价往下、唤醒往上）。
+    #[tokio::test]
+    async fn unsettled_pressure_above_the_onset_moves_affect() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let before = cognitive.affect();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let mut turn = turn_writes(&input, sender);
+        turn.prediction_pressure = 0.9;
+
+        let applied = reducer
+            .apply_all(&[], &turn)
+            .await
+            .expect("积压读数是纯计算");
+        assert_eq!(applied, 0, "没有提案，写进去的条数就是 0");
+        let changes = reducer.into_changes();
+        let moved = changes
+            .iter()
+            .find_map(|change| match change {
+                crate::StateChange::Affect {
+                    cause,
+                    before,
+                    after,
+                } => Some((cause, before, after)),
+                _ => None,
+            })
+            .expect("越过门槛的积压要产出情绪差分");
+        assert_eq!(*moved.0, crate::StateCause::Prediction, "它与落空同族");
+        assert!(moved.2.valence < moved.1.valence, "效价往下");
+        assert!(moved.2.arousal > moved.1.arousal, "唤醒往上");
+        assert!(
+            moved.2.valence < before.valence,
+            "而且要真的比这一轮开始时更低：{before:?} → {:?}",
+            moved.2
+        );
+    }
+
+    /// **门槛之下一个字段都不动**——这是"不把同一批落空算两次"的守门。
+    ///
+    /// 平常那种"一条预期落空"已经由域内解释改过情绪了；如果这里不看门槛也跟着改，
+    /// 同一件事就会被计两遍（强度与衰减都会变）。
+    #[tokio::test]
+    async fn unsettled_pressure_below_the_onset_changes_nothing() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(None, &mut cognitive, &affect);
+        let mut turn = turn_writes(&input, sender);
+        turn.prediction_pressure = 0.1;
+
+        reducer
+            .apply_all(&[], &turn)
+            .await
+            .expect("积压读数是纯计算");
+        assert!(
+            reducer.into_changes().is_empty(),
+            "门槛之下不该有任何状态变化"
         );
     }
 }

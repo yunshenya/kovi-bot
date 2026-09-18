@@ -200,12 +200,53 @@ pub enum AffectInfluence<'a> {
         error: &'a crate::PredictionError,
         relationship: Option<RelationState>,
     },
+    /// **账本里积压的未消化误差**（不是某一条落空）。
+    ///
+    /// 与 [`Self::PredictionMiss`] 的区别是这一格的全部意义：那一条有落点（关于谁）、
+    /// 有方向（比预期好还是差）、还要过域内解释的闸门；这一格是账本聚合出来的**总量读数**
+    /// （跨域、跨作用域、按时间衰减），既不知道关于谁，也没有方向——所以它只做一件事：
+    /// 积压高到门槛之上时，她整体上更不安一点（效价略降、唤醒略升），**关系一个字都不动**。
+    ///
+    /// 门槛写在 [`UnsettledPressureTuning::onset`]：门槛之下一个字段都不碰，所以
+    /// "一条预期落空"那种平常情况不会被这里再改一遍。
+    UnsettledPressure { pressure: f32 },
     /// 她自己（模型）提出的更新。
     ///
     /// 它**不是**"把情绪设成这个值"，而是一次有界的靠拢：模型提的是意图，
     /// 落到状态上仍然走同一个混合公式，于是它和别的动因是相加关系，
     /// 而不是"后者盖前者"。
     Deliberate(AffectState),
+}
+
+/// 积压未消化误差的参数表（P6 追加的那条规则）。
+///
+/// 这一格的**重复计口径**写在 `onset` 上：门槛之下一个字段都不动。具体重叠有多少也写清楚：
+/// `PredictionMiss` 只对**社交域且有落点**的落空改情绪，而压力账本聚合的是**全部域与作用域**，
+/// 所以两者只在"社交域落空"上有交集——门槛就是那层保护，不让平常的一两条落空被算两遍。
+///
+/// 数值不追求心理学精确，只要求次序说得通：积压越多越不安，但她已经很低落时同样的积压
+/// 只落到剩下的那部分（`same_side_saturation`）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UnsettledPressureTuning {
+    /// 门槛：账本压力低于它的，一个字段都不动。
+    pub onset: f32,
+    /// 越过门槛之后，效价往下压多少（越大越明显）。
+    pub valence_gain: f32,
+    /// 越过门槛之后，唤醒往上抬多少。
+    pub arousal_gain: f32,
+    /// 同侧饱和：她已经越低落，同样的积压只落到剩下的那部分。
+    pub same_side_saturation: f32,
+}
+
+impl Default for UnsettledPressureTuning {
+    fn default() -> Self {
+        Self {
+            onset: 0.45,
+            valence_gain: 0.05,
+            arousal_gain: 0.06,
+            same_side_saturation: 0.5,
+        }
+    }
 }
 
 /// 预测误差那一支的判据。
@@ -252,6 +293,7 @@ pub struct AffectTransition {
     /// 各维度的平衡点与半衰期（时间这一支用它）。
     pub equilibrium: AffectTuning,
     pub prediction_miss: PredictionMissTuning,
+    pub unsettled_pressure: UnsettledPressureTuning,
     /// 模型提议的靠拢速率。
     pub deliberate_rate: f32,
 }
@@ -261,6 +303,7 @@ impl Default for AffectTransition {
         Self {
             equilibrium: AffectTuning::default(),
             prediction_miss: PredictionMissTuning::default(),
+            unsettled_pressure: UnsettledPressureTuning::default(),
             deliberate_rate: 0.35,
         }
     }
@@ -277,6 +320,19 @@ impl AffectTransition {
                 self.prediction_miss.same_side_saturation,
             ),
             ("relationship_gain", self.prediction_miss.relationship_gain),
+            ("pressure_onset", self.unsettled_pressure.onset),
+            (
+                "pressure_valence_gain",
+                self.unsettled_pressure.valence_gain,
+            ),
+            (
+                "pressure_arousal_gain",
+                self.unsettled_pressure.arousal_gain,
+            ),
+            (
+                "pressure_same_side_saturation",
+                self.unsettled_pressure.same_side_saturation,
+            ),
             ("deliberate_rate", self.deliberate_rate),
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -309,6 +365,9 @@ impl AffectTransition {
                 error,
                 relationship,
             } => self.apply_prediction_miss(state, error, relationship),
+            AffectInfluence::UnsettledPressure { pressure } => {
+                self.apply_unsettled_pressure(state, pressure)
+            }
             AffectInfluence::Deliberate(proposed) => {
                 if proposed.validate().is_err() {
                     return state;
@@ -327,6 +386,30 @@ impl AffectTransition {
                     curiosity: blend_bounded(state.curiosity, proposed.curiosity, rate, 0.0, 1.0),
                 }
             }
+        }
+    }
+
+    /// 积压的未消化误差落到情绪上：越过门槛之后，效价往下、唤醒往上。
+    ///
+    /// **不改关系**：积压读数没有落点（不知道关于谁），硬塞给某个人就是编。
+    fn apply_unsettled_pressure(self, state: AffectState, pressure: f32) -> AffectState {
+        let tuning = self.unsettled_pressure;
+        if !pressure.is_finite() {
+            return state;
+        }
+        let span = (1.0 - tuning.onset).max(f32::EPSILON);
+        let excess = ((pressure.clamp(0.0, 1.0) - tuning.onset) / span).clamp(0.0, 1.0);
+        if excess <= 0.0 {
+            return state;
+        }
+        // 同侧饱和：她已经在负侧时，同样的积压只落到剩下的那部分。
+        let headroom =
+            (1.0 - tuning.same_side_saturation * (-state.valence).max(0.0)).clamp(0.0, 1.0);
+        AffectState {
+            valence: (state.valence - excess * headroom * tuning.valence_gain).clamp(-1.0, 1.0),
+            arousal: (state.arousal + excess * headroom * tuning.arousal_gain).clamp(-1.0, 1.0),
+            social_energy: state.social_energy,
+            curiosity: state.curiosity,
         }
     }
 

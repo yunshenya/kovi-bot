@@ -235,6 +235,12 @@ pub enum StateInput<'a> {
     ///
     /// 主题借用进来而不是拿走一个 `String`：`StateInput` 是逐轮传下去的瞬时值，
     /// 让它 `Copy` 比让它持有堆内存更省事，也更难被误存起来。
+    /// **账本里积压的未消化误差**（P6 追加的那条规则：压力越过门槛就落到状态上）。
+    ///
+    /// 与 [`Self::PredictionMiss`] 分开：那一条有落点、有方向、过域内解释的闸门；
+    /// 这一格只有总量读数。门槛与映射都在 [`AffectTransition`] 的参数表里，
+    /// 这里只负责把读数递进去。
+    PredictionPressure { pressure: f32 },
     SetTopic {
         conversation_id: ConversationId,
         topic: &'a str,
@@ -255,6 +261,7 @@ impl StateInput<'_> {
             Self::Message { .. } => StateCause::Message,
             Self::Cues { .. } => StateCause::Cues,
             Self::PredictionMiss { .. } => StateCause::Prediction,
+            Self::PredictionPressure { .. } => StateCause::Prediction,
             Self::SetTopic { .. } | Self::ResolveOpenLoop { .. } => StateCause::Proposal,
         }
     }
@@ -741,6 +748,22 @@ impl CognitiveState {
                     before_relation, self.relation,
                     "语义 cues 不该改关系：那是结构演化与证据 delta 的职责"
                 );
+                Duration::ZERO
+            }
+            StateInput::PredictionPressure { pressure } => {
+                let before = self.affect;
+                let tuning = AffectTransition::default();
+                self.affect = tuning.evolve(
+                    self.affect,
+                    &[AffectInfluence::UnsettledPressure { pressure }],
+                );
+                if self.affect != before {
+                    changes.push(StateChange::Affect {
+                        cause,
+                        before,
+                        after: self.affect,
+                    });
+                }
                 Duration::ZERO
             }
             StateInput::PredictionMiss {
