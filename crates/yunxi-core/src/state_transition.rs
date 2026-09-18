@@ -238,6 +238,12 @@ pub struct StateReducer<'a> {
     affect_transition: &'a AffectTransition,
 }
 
+/// 取消目标时，最多扫这个主人的多少条未结之事去找那条跟踪条。
+///
+/// 端口没有"按去重键查"的方法，所以这里是线性扫；一个主人手上同时活着的未结之事
+/// 是个位数到几十条，64 足够，且扫不到也只是"少取消一条"（见助手的注释）。
+const TRACKING_LOOP_SCAN: usize = 64;
+
 /// 这一轮写入所需的上下文（搬家前散在 `apply_state_updates` 的参数里）。
 pub struct TurnWrites<'a> {
     /// 这一轮水合出来的输入。
@@ -321,6 +327,42 @@ impl<'a> StateReducer<'a> {
             }
         }
         Ok(applied_updates)
+    }
+
+    /// 取消某个目标那条跟踪用的未结之事（按 `goal:<id>` 去重键找回）。
+    ///
+    /// 找不到就算了：跟踪条是被 `StartGoal` 派生出来的，只有"目标建成功、派生没落库"
+    /// 这种半截状态才会没有它，而那种情况下本来也没有东西要取消。
+    async fn cancel_goal_tracking_loop(
+        &self,
+        services: &Arc<CoreServices>,
+        goal_id: crate::GoalId,
+        owner: Owner,
+        applied_updates: usize,
+    ) -> Result<(), StateUpdateFailure> {
+        let key = format!("goal:{goal_id}");
+        // `list` 是"按主人查"的（端口里没有"按去重键查"的方法——加方法要宿主一起改），
+        // 而取消目标时我们本来就知道主人是谁。
+        let loops = services
+            .open_loops
+            .list(&owner, TRACKING_LOOP_SCAN)
+            .await
+            .map_err(|error| {
+                StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
+            })?;
+        if let Some(tracking) = loops
+            .into_iter()
+            .find(|item| item.dedupe_key() == Some(key.as_str()))
+        {
+            services
+                .open_loops
+                .cancel(tracking.id(), Utc::now())
+                .await
+                .map_err(|error| {
+                    StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
+                })?;
+        }
+        Ok(())
     }
 
     /// 应用一条更新。`applied_updates` 只用于组装失败文案（此前已经写进去几条）。
@@ -486,9 +528,27 @@ impl<'a> StateReducer<'a> {
                         applied_updates,
                     )
                 })?;
-                services.goals.create(draft).await.map_err(|error| {
+                let goal = services.goals.create(draft).await.map_err(|error| {
                     StateUpdateFailure::new("start_goal", error.to_string(), applied_updates)
                 })?;
+                // v2 的动机层是 `goal → open_loop`：目标一立，就有一条跟踪它的交代。
+                // 未结之事那侧的去重键是 `goal:<id>`，所以同一个目标反复派生只会得到一条。
+                let tracking = crate::open_loop_draft_for_goal(&goal).map_err(|error| {
+                    StateUpdateFailure::new("start_goal", error.to_string(), applied_updates)
+                })?;
+                if let Some(tracking) = tracking {
+                    services
+                        .open_loops
+                        .create(&tracking)
+                        .await
+                        .map_err(|error| {
+                            StateUpdateFailure::new(
+                                "start_goal",
+                                error.to_string(),
+                                applied_updates,
+                            )
+                        })?;
+                }
             }
             StateUpdateProposal::CancelGoal { goal_id, owner } => {
                 let services = self.services.clone().ok_or_else(|| {
@@ -522,6 +582,10 @@ impl<'a> StateReducer<'a> {
                 services.goals.update(&goal).await.map_err(|error| {
                     StateUpdateFailure::new("cancel_goal", error.to_string(), applied_updates)
                 })?;
+                // 目标取消了，它那条跟踪用的交代也就不该再活着——否则它会一直把
+                // 她叫回来做一件她已经决定不做的事。按去重键找回那一条再取消。
+                self.cancel_goal_tracking_loop(&services, *goal_id, *owner, applied_updates)
+                    .await?;
             }
             StateUpdateProposal::DeferOpenLoop {
                 open_loop_id,
@@ -561,6 +625,7 @@ mod tests {
         PlannerStateSnapshot, RelationState, WorkingState, WorkingStateConfig, WorldEvent,
         WorldEventKind,
     };
+    use chrono::DateTime;
     use chrono::Utc;
 
     fn message_event(sender: PersonId, conversation: ConversationId) -> WorldEvent {
@@ -779,5 +844,305 @@ mod tests {
             .expect_err("cancel_goal needs the goal port");
         assert_eq!(failure.kind, "cancel_goal");
         assert_eq!(failure.applied_before_failure, 1);
+    }
+
+    /// 用一个"从不说话"的模型把端口凑齐：这两条用例只关心目标与未结之事的落库。
+    struct SilentModel;
+
+    impl crate::model::ModelBackend for SilentModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> crate::model::ModelBackendFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::DecisionPlan {
+                    disposition: crate::DecisionDisposition::Silent,
+                    intents: Vec::new(),
+                    state_updates: Vec::new(),
+                    expectations: Vec::new(),
+                    goal: None,
+                })
+            })
+        }
+    }
+
+    /// 目标与未结之事的两个内存账本：只实现这两条用例用到的方法
+    /// （端口 trait 的其余方法有默认实现，会返回"存储不可用"）。
+    #[derive(Default)]
+    struct GoalBook {
+        goals: std::sync::Mutex<Vec<crate::Goal>>,
+    }
+
+    impl crate::ports::GoalStore for GoalBook {
+        fn create<'a>(
+            &'a self,
+            draft: &'a crate::GoalDraft,
+        ) -> crate::ports::GoalStoreFuture<'a, crate::Goal> {
+            let goal = crate::Goal::from_draft(crate::GoalId::new(), draft, Utc::now())
+                .expect("a validated draft makes a valid goal");
+            self.goals
+                .lock()
+                .expect("goal book lock")
+                .push(goal.clone());
+            Box::pin(async move { Ok(goal) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            id: crate::GoalId,
+        ) -> crate::ports::GoalStoreFuture<'a, Option<crate::Goal>> {
+            let found = self
+                .goals
+                .lock()
+                .expect("goal book lock")
+                .iter()
+                .find(|goal| goal.id() == id)
+                .cloned();
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn update<'a>(
+            &'a self,
+            goal: &'a crate::Goal,
+        ) -> crate::ports::GoalStoreFuture<'a, crate::Goal> {
+            let mut book = self.goals.lock().expect("goal book lock");
+            if let Some(slot) = book.iter_mut().find(|existing| existing.id() == goal.id()) {
+                *slot = goal.clone();
+                let updated = goal.clone();
+                drop(book);
+                return Box::pin(async move { Ok(updated) });
+            }
+            drop(book);
+            let id = goal.id();
+            Box::pin(async move { Err(crate::ports::GoalStoreError::NotFound { id }) })
+        }
+
+        fn list<'a>(
+            &'a self,
+            owner: &'a Owner,
+            limit: usize,
+        ) -> crate::ports::GoalStoreFuture<'a, Vec<crate::Goal>> {
+            let owned: Vec<crate::Goal> = self
+                .goals
+                .lock()
+                .expect("goal book lock")
+                .iter()
+                .filter(|goal| goal.owner() == *owner)
+                .take(limit)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(owned) })
+        }
+    }
+
+    #[derive(Default)]
+    struct LoopBook {
+        loops: std::sync::Mutex<Vec<crate::OpenLoop>>,
+        cancelled: std::sync::Mutex<Vec<crate::OpenLoopId>>,
+    }
+
+    impl crate::ports::OpenLoopStore for LoopBook {
+        fn create<'a>(
+            &'a self,
+            draft: &'a crate::OpenLoopDraft,
+        ) -> crate::ports::OpenLoopStoreFuture<'a, crate::OpenLoop> {
+            let open_loop =
+                crate::OpenLoop::from_draft(crate::OpenLoopId::new(), draft, Utc::now())
+                    .expect("a validated draft makes a valid open loop");
+            self.loops
+                .lock()
+                .expect("loop book lock")
+                .push(open_loop.clone());
+            Box::pin(async move { Ok(open_loop) })
+        }
+
+        fn list<'a>(
+            &'a self,
+            owner: &'a Owner,
+            limit: usize,
+        ) -> crate::ports::OpenLoopStoreFuture<'a, Vec<crate::OpenLoop>> {
+            let owned: Vec<crate::OpenLoop> = self
+                .loops
+                .lock()
+                .expect("loop book lock")
+                .iter()
+                .filter(|open_loop| open_loop.owner() == *owner)
+                .take(limit)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(owned) })
+        }
+
+        fn cancel(
+            &self,
+            id: crate::OpenLoopId,
+            _now: DateTime<Utc>,
+        ) -> crate::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+            self.cancelled.lock().expect("cancel book lock").push(id);
+            let found = self
+                .loops
+                .lock()
+                .expect("loop book lock")
+                .iter()
+                .find(|open_loop| open_loop.id() == id)
+                .cloned();
+            Box::pin(async move {
+                found.ok_or_else(|| crate::ports::OpenLoopStoreError::NotFound { id })
+            })
+        }
+
+        /// 这几条本用例用不到：返回"什么都没有"的诚实答案，而不是伪造成功。
+        fn get<'a>(
+            &'a self,
+            id: crate::OpenLoopId,
+        ) -> crate::ports::OpenLoopStoreFuture<'a, Option<crate::OpenLoop>> {
+            let found = self
+                .loops
+                .lock()
+                .expect("loop book lock")
+                .iter()
+                .find(|open_loop| open_loop.id() == id)
+                .cloned();
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn claim_due(
+            &self,
+            _now: DateTime<Utc>,
+            _limit: usize,
+        ) -> crate::ports::OpenLoopStoreFuture<'_, Vec<crate::OpenLoop>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn defer(
+            &self,
+            id: crate::OpenLoopId,
+            _due_at: Option<DateTime<Utc>>,
+            _now: DateTime<Utc>,
+        ) -> crate::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+            Box::pin(async move { Err(crate::ports::OpenLoopStoreError::NotFound { id }) })
+        }
+
+        fn resolve(
+            &self,
+            id: crate::OpenLoopId,
+            _now: DateTime<Utc>,
+        ) -> crate::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+            Box::pin(async move { Err(crate::ports::OpenLoopStoreError::NotFound { id }) })
+        }
+
+        fn recover_stale_triggered(
+            &self,
+            _now: DateTime<Utc>,
+            _limit: usize,
+        ) -> crate::ports::OpenLoopStoreFuture<'_, usize> {
+            Box::pin(async move { Ok(0) })
+        }
+    }
+
+    fn services() -> (
+        Arc<crate::ports::CoreServices>,
+        Arc<GoalBook>,
+        Arc<LoopBook>,
+    ) {
+        let goals = Arc::new(GoalBook::default());
+        let loops = Arc::new(LoopBook::default());
+        let mut core = crate::ports::CoreServices::new(Arc::new(SilentModel));
+        core.goals = goals.clone();
+        core.open_loops = loops.clone();
+        (Arc::new(core), goals, loops)
+    }
+
+    /// v2 的 `goal → open_loop`：目标一立，就有一条跟踪它的交代（1:1），
+    /// 而且带着 `goal:<id>` 去重键——同一个目标反复派生只会得到一条。
+    #[tokio::test]
+    async fn starting_a_goal_also_creates_its_tracking_open_loop() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let (services, _goals, _loops) = services();
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(Some(services.clone()), &mut cognitive, &affect);
+        let draft = crate::GoalDraft::new(
+            Owner::Person(sender),
+            crate::GoalKind::FollowUp,
+            "问她体检结果",
+        )
+        .expect("bounded goal draft");
+
+        let applied = reducer
+            .apply_all(
+                &[StateUpdateProposal::StartGoal { draft }],
+                &turn_writes(&input, sender),
+            )
+            .await
+            .expect("starting a goal writes both books");
+        assert_eq!(applied, 1);
+
+        let goals = services
+            .goals
+            .list(&Owner::Person(sender), 8)
+            .await
+            .expect("goal list");
+        assert_eq!(goals.len(), 1, "目标落库了");
+        let listed = services
+            .open_loops
+            .list(&Owner::Person(sender), 8)
+            .await
+            .expect("open loop list");
+        assert_eq!(listed.len(), 1, "目标派生了一条跟踪用的交代");
+        assert_eq!(
+            listed[0].dedupe_key(),
+            Some(format!("goal:{}", goals[0].id()).as_str())
+        );
+    }
+
+    /// 目标取消之后，那条跟踪用的交代不该继续活着——否则她会一直被叫回来做
+    /// 一件她已经决定不做的事。
+    #[tokio::test]
+    async fn cancelling_a_goal_also_cancels_its_tracking_open_loop() {
+        let sender = PersonId::new();
+        let input = input_for(message_event(sender, ConversationId::new()), Vec::new());
+        let (services, _goals, loops) = services();
+        let mut cognitive = cognitive_state();
+        let affect = AffectTransition::default();
+        let mut reducer = StateReducer::new(Some(services.clone()), &mut cognitive, &affect);
+        let draft = crate::GoalDraft::new(
+            Owner::Person(sender),
+            crate::GoalKind::Project,
+            "把海报画完",
+        )
+        .expect("bounded goal draft");
+        let turn = turn_writes(&input, sender);
+        reducer
+            .apply_all(&[StateUpdateProposal::StartGoal { draft }], &turn)
+            .await
+            .expect("goal starts");
+        let goal_id = services
+            .goals
+            .list(&Owner::Person(sender), 8)
+            .await
+            .expect("goal list")[0]
+            .id();
+
+        reducer
+            .apply_all(
+                &[StateUpdateProposal::CancelGoal {
+                    goal_id,
+                    owner: Owner::Person(sender),
+                }],
+                &turn,
+            )
+            .await
+            .expect("goal cancels");
+
+        let tracking = services
+            .open_loops
+            .list(&Owner::Person(sender), 8)
+            .await
+            .expect("open loop list");
+        assert_eq!(tracking.len(), 1);
+        assert_eq!(
+            loops.cancelled.lock().expect("cancel book lock").as_slice(),
+            &[tracking[0].id()],
+            "取消目标要把它的跟踪条一并取消"
+        );
     }
 }
