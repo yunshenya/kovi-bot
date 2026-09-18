@@ -1,19 +1,12 @@
 # 「声明了但没接线」基线（scripts/ci-check-wired.sh 生成）。
 # 规则：新增条目 = CI 红；修掉一条就删掉对应行。见脚本头部说明与盲区。
 # 逐条说明（只对需要解释的条目）：
-# - fn decide_initiative @ crates/yunxi-core/src/runtime/mod.rs
-#   2026-09-19 proactive 并入表达（commit 2/4）：宿主私聊那条改为提交带读数的 tick，
-#   专用判定 API 在宿主侧的最后一个调用者随之消失，于是它在本 crate 之外只剩测试在引用。
-#   它的删除（连同 `Core` 侧整条链）是同一个方案的 commit 4，届时这一行一起撤掉。
-# - fn from_opportunity @ crates/yunxi-core/src/action.rs
-#   同上：`SpeakAction::from_opportunity` 只服务于"宿主拿 ProactiveOpportunity 自己造
-#   表达动作"那条路，它在 commit 2 里被删除，所以这里先记一笔、commit 4 一并撤掉。
 # - fn observe_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 #   2026-09-18 第 7 项：单条观察的入口。宿主的批量路径走
 #   with_consolidated_limitations_and_beliefs（同一次修订、同一实现），
 #   所以它当前只有测试在用。留着是因为它承载"新建或修订"这条契约的文档；
 #   若长期无人从生产路径调用，应按门禁的第二条出路撤成私有。
-Utc::now() in runtime.rs production = 46
+Utc::now() in runtime.rs production = 45
 enum WorldInfluenceMode @ crates/yunxi-core/src/world_model/mod.rs
 fn activation_at @ crates/yunxi-core/src/memory_trace.rs
 fn activity_state @ crates/yunxi-core/src/runtime/mod.rs
@@ -26,7 +19,6 @@ fn batch_quality @ crates/yunxi-core/src/confidence.rs
 fn begin_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
 fn charge_tool @ crates/yunxi-core/src/cognitive_tick.rs
 fn clear_for_data_erasure @ crates/yunxi-core/src/executive/mod.rs
-fn decide_initiative @ crates/yunxi-core/src/runtime/mod.rs
 fn deny_all @ crates/yunxi-core/src/arbiter.rs
 fn dispatch_at @ crates/yunxi-core/src/arbiter.rs
 fn end_conversation_data_erasure @ crates/yunxi-core/src/runtime/mod.rs
@@ -35,7 +27,6 @@ fn expecting_host_event @ crates/yunxi-core/src/planner.rs
 fn for_scopes @ crates/yunxi-core/src/arbiter.rs
 fn form_stands_alone @ crates/yunxi-core/src/event.rs
 fn from_items @ crates/yunxi-core/src/mind/agenda.rs
-fn from_opportunity @ crates/yunxi-core/src/action.rs
 fn from_probability @ crates/yunxi-core/src/world_model/prediction.rs
 fn from_result @ crates/yunxi-core/src/working_memory.rs
 fn from_toml_str @ crates/yunxi-core/src/model/manifest.rs

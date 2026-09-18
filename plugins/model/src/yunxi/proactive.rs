@@ -12,8 +12,8 @@ use crate::yunxi::bot_state::BotPersonality;
 use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
 use chrono::{DateTime, Local};
 use yunxi_core::{
-    AffectStore, InitiativeRequest, MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate,
-    ProactiveContext, ProactiveTuning, ProactiveValidationError,
+    AffectStore, MemoryKind, MotiveCriterion, PersonId, ProactiveCandidate, ProactiveContext,
+    ProactiveTuning, ProactiveValidationError,
 };
 
 const MAX_PROJECTED_MEMORIES: usize = 16;
@@ -125,17 +125,37 @@ impl PeerSignals {
     }
 }
 
-/// 把"这个人此刻的样子 + 他名下最近的记忆锚点"折成 Core 的候选与判定输入。
+/// **一次主动开口要挂在 tick 事件上的三样读数。**
 ///
-/// **它只做投影**：不碰存储、不发模型、也不判定。判定发生在 Core 的 runtime 里
-/// （见 `CoreBridge::decide_initiative`）——她自己的状态（情绪、人格、关系、未结
-/// 之事、预期压力、念头）只有那边有，宿主这边算不出来。
+/// 它们就是 Core 的回合做判定所需要的全部宿主侧输入（`AutonomousConversationTickEvent`
+/// 上的三个字段一一对应）。以前这里打包的是 `InitiativeRequest`——那个 DTO 存在的
+/// 唯一理由是喂给宿主的专用判定 API，而那条路已经并进回合、整条删掉了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrivateReachOutReadings {
+    pub(crate) context: ProactiveContext,
+    pub(crate) candidate: ProactiveCandidate,
+    pub(crate) tuning: ProactiveTuning,
+}
+
+impl PrivateReachOutReadings {
+    /// 这次开口冲着谁（候选自己带着它，投影时已经解析成 Core 的人）。
+    #[must_use]
+    pub(crate) const fn person_id(self) -> PersonId {
+        self.candidate.person_id()
+    }
+}
+
+/// 把"这个人此刻的样子 + 他名下最近的记忆锚点"折成 Core 的读数。
+///
+/// **它只做投影**：不碰存储、不发模型、也不判定。判定发生在 Core 的回合里
+/// （见 `docs/proactive-into-expression-plan.md` §2）——她自己的状态（情绪、人格、
+/// 关系、未结之事、预期压力、念头）只有那边有，宿主这边算不出来。
 ///
 /// 参数偏多是有意的：每一项都是调用方已经解析好的事实，平铺出来比再包一层只有
 /// 字段的结构体更好读、也更好单测——同文件的 `ProactiveCandidate::new` 出于同样
 /// 的理由保留了这个例外。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn project_private_request(
+pub(crate) fn project_private_reach_out(
     person_id: PersonId,
     peer: &PeerSignals,
     personality: &BotPersonality,
@@ -146,7 +166,7 @@ pub(crate) fn project_private_request(
     system_load: u8,
     gates: HostGateReadings,
     tuning: ProactiveTuning,
-) -> Result<InitiativeRequest, ProactiveValidationError> {
+) -> Result<PrivateReachOutReadings, ProactiveValidationError> {
     let mut signals = project_signals(memories, now);
     signals.memory_salience = signals.memory_salience.max(mind_salience);
     let idle_hours = peer
@@ -176,9 +196,11 @@ pub(crate) fn project_private_request(
     // 当日配额"，而不是让这一轮在宿主里被提前 return 掉。
     let context = ProactiveContext::new(social_energy, system_load, MINIMUM_SALIENCE)?
         .with_global_suppression(gates.cooldown_active, gates.daily_limit_reached);
-    Ok(InitiativeRequest::new(
-        person_id, context, candidate, tuning,
-    ))
+    Ok(PrivateReachOutReadings {
+        context,
+        candidate,
+        tuning,
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +248,7 @@ fn is_grounded_memory(memory: &MessageAnchor) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostGateReadings, MotiveScoringConfig, PeerSignals, project_private_request};
+    use super::{HostGateReadings, MotiveScoringConfig, PeerSignals, project_private_reach_out};
     use crate::yunxi::bot_state::BotPersonality;
     use crate::yunxi::peer_context::{MessageAnchor, RelationSnapshot};
     use chrono::{Duration, Local};
@@ -289,7 +311,7 @@ mod tests {
     #[test]
     fn projection_carries_grounding_facts_without_deciding() {
         let now = Local::now();
-        let request = project_private_request(
+        let request = project_private_reach_out(
             PersonId::new(),
             &peer(now),
             &personality(),
@@ -316,7 +338,7 @@ mod tests {
     #[test]
     fn profile_without_grounded_memory_carries_no_signal() {
         let now = Local::now();
-        let request = project_private_request(
+        let request = project_private_reach_out(
             PersonId::new(),
             &peer(now),
             &personality(),
@@ -342,7 +364,7 @@ mod tests {
         let now = Local::now();
         let person_id = PersonId::new();
         let project = |mind_salience: u8| {
-            project_private_request(
+            project_private_reach_out(
                 person_id,
                 &peer(now),
                 &personality(),
@@ -369,7 +391,7 @@ mod tests {
         let now = Local::now();
         let mut anchor = memory(now, "主动发起话题: 今天天气不错呀", 60);
         anchor.proactive = true;
-        let request = project_private_request(
+        let request = project_private_reach_out(
             PersonId::new(),
             &peer(now),
             &personality(),

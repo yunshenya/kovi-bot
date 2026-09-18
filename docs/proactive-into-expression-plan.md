@@ -143,12 +143,41 @@ commit 4 删掉整条时把那两行一起撤掉。
 （`decide_with_state` 把三种决定压成两种，`Wait` 只能落成一个沉默理由）；commit 4
 删掉那条判定时，它一起消失。
 
-### commit 4：删掉整条专用 API
+### commit 4：删掉整条专用 API —— 已落地
 - 删 `CognitiveRuntime::decide_initiative`（`runtime/mod.rs:1100`）、
   `CoreBridge::decide_initiative`（`bridge.rs:1304`）、`InitiativeRequest`、
   `ProactiveDecision`、`ProactiveOpportunity` 里只服务于它的部分。
 - `proactive_chat` 删除话题选择与 `SpeakAction::from_opportunity` 那条宿主构造路径。
 - **验证**：未接线基线（`scripts/ci-check-wired.sh`）里与这条相关的条目应消失。
+
+**实际删掉的整条链**（commit 2 之后它们已经没有生产调用者，只剩测试）：
+
+- `CognitiveRuntime::decide_initiative` / `RuntimeHandle::decide_initiative` /
+  `RuntimeCommand::Initiative`（通道那一支也一起没了）与它的三条用例；
+- `ProactiveSystem` / `decide_with_state` / `ProactiveDecision` / `ProactiveOpportunity` /
+  `InitiativeRequest` / `InitiativeContext` / `MAX_PROACTIVE_CANDIDATES`
+  与只服务于多候选的两个校验错误；
+- `SpeakAction::from_opportunity`、`MindSnapshotRequest::for_person`
+  （后者的唯一调用者是 `decide_initiative`；回合那条路由
+  `for_autonomous_conversation` 覆盖，私聊状态照旧带进快照）；
+- 宿主 `project_private_request`（返回 `InitiativeRequest`）→
+  `project_private_reach_out`（返回三样读数 `PrivateReachOutReadings`）。
+
+**测试重新接线，而不是删掉**：判定链没了，但**理由本身**的判据还在。原来靠
+`decide_with_state` 覆盖的那几条（动机优先级、好奇必须有锚点、关系本身不构成理由、
+两条路共用一套权重）改挂到 `project_motive` / `project_initiative` 上；"哪种情形给
+哪个沉默理由"改在**回合**上钉（`runtime::tests::initiative_silences_name_the_reason_they_blocked_on`，
+逐档读决策账本里的理由标签）。两条随 DTO 一起消失的用例（多条候选里挑谁、候选集的
+边界校验）如实删除——多候选选择现在是宿主的挑人，回合里只有一条候选。
+
+**顺带发现并修掉的一个真缺陷**：commit 2 把私聊主动接触的 tick 定成
+`EventScope::Person`，但事件校验那条"tick 只能是会话作用域"**没有跟着放开**——
+于是那条 tick 会被 `RuntimeHandle::submit` 判成 `ScopeMismatch` 直接退回，宿主只留下
+一条 warn，**私聊主动接触整条路是静默失效的**（commit 2 的用例当时全都用会话作用域，
+所以全绿）。本 commit 放开成"会话，或者主动接触时的那个人"，并且要求**作用域与事件上
+的 `person_id` 是同一个人**（不一致会让判定读一个人的状态、把账记到另一个人头上）。
+这一格用 `event::tests::autonomous_conversation_ticks_allow_only_the_two_shapes_they_come_in`
+钉住（变异：把对拍去掉 ⇒ 红）。
 
 ---
 

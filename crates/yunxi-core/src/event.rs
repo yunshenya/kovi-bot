@@ -1449,10 +1449,25 @@ impl WorldEvent {
         {
             return Err(EventValidationError::ScopeMismatch);
         }
-        if matches!(self.kind, WorldEventKind::AutonomousConversationTick(_))
-            && !matches!(self.scope, EventScope::Conversation { .. })
-        {
-            return Err(EventValidationError::ScopeMismatch);
+        if let WorldEventKind::AutonomousConversationTick(tick) = &self.kind {
+            // tick 有两种形态，作用域各随其形：
+            //
+            // - **会话里的续聊**：作用域是那段会话（"她还在这段对话里，要不要再说一句"）；
+            // - **主动接触一个人**：作用域是**那个人**（"她要不要去找他"）。落点本来就
+            //   是一个人，投递时由宿主解析成他的私聊会话；Executive 的冷却与配额也因此
+            //   记在他名下。
+            //
+            // 两者都要求 `person_id` 与作用域**指向同一个人**：不一致的事件会让判定读
+            // 一个人的状态、却把账记到另一个人头上。
+            let consistent = match (self.scope, tick.person_id) {
+                (EventScope::Conversation { .. }, _) => true,
+                (EventScope::Person { person_id }, Some(tick_person)) => person_id == tick_person,
+                (EventScope::Person { .. }, None)
+                | (EventScope::Goal { .. } | EventScope::Global, _) => false,
+            };
+            if !consistent {
+                return Err(EventValidationError::ScopeMismatch);
+            }
         }
         Ok(())
     }
@@ -2125,27 +2140,66 @@ mod tests {
     }
 
     #[test]
-    fn autonomous_conversation_ticks_require_conversation_scope() {
-        let valid = WorldEvent::new(
-            Utc::now(),
-            EventScope::Conversation {
-                conversation_id: ConversationId::new(),
-            },
-            EventPriority::Low,
-            WorldEventKind::AutonomousConversationTick(AutonomousConversationTickEvent::default()),
-        );
-        assert_eq!(valid.validate(8), Ok(()));
+    fn autonomous_conversation_ticks_allow_only_the_two_shapes_they_come_in() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let tick = |person: Option<PersonId>| AutonomousConversationTickEvent {
+            conversation_kind: Some(ConversationKind::Direct),
+            person_id: person,
+            claim_token: None,
+            ..Default::default()
+        };
+        let at = |scope: EventScope, event: AutonomousConversationTickEvent| {
+            WorldEvent::new(
+                Utc::now(),
+                scope,
+                EventPriority::Low,
+                WorldEventKind::AutonomousConversationTick(event),
+            )
+        };
 
-        let invalid = WorldEvent::new(
-            Utc::now(),
-            EventScope::Global,
-            EventPriority::Low,
-            WorldEventKind::AutonomousConversationTick(AutonomousConversationTickEvent::default()),
-        );
+        // 1. 会话里的续聊：作用域是那段会话。
         assert_eq!(
-            invalid.validate(8),
+            at(
+                EventScope::Conversation { conversation_id },
+                tick(Some(person_id))
+            )
+            .validate(8),
+            Ok(())
+        );
+        // 2. 主动接触一个人：作用域就是**那个人**。
+        assert_eq!(
+            at(EventScope::Person { person_id }, tick(Some(person_id))).validate(8),
+            Ok(())
+        );
+        // 3. 作用域与事件上那个人**必须是同一个人**：不一致会让判定读一个人的状态、
+        //    把账记到另一个人头上（冷却、配额、记忆全按那个作用域走）。
+        assert_eq!(
+            at(
+                EventScope::Person { person_id },
+                tick(Some(PersonId::new()))
+            )
+            .validate(8),
             Err(EventValidationError::ScopeMismatch)
         );
+        // 4. 人作用域却没有说是谁：读不出落点。
+        assert_eq!(
+            at(EventScope::Person { person_id }, tick(None)).validate(8),
+            Err(EventValidationError::ScopeMismatch)
+        );
+        // 5. 既不是会话也不是人。
+        for scope in [
+            EventScope::Global,
+            EventScope::Goal {
+                goal_id: crate::GoalId::new(),
+            },
+        ] {
+            assert_eq!(
+                at(scope, tick(None)).validate(8),
+                Err(EventValidationError::ScopeMismatch),
+                "{scope:?}"
+            );
+        }
     }
 
     #[test]

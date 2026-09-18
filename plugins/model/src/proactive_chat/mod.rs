@@ -631,10 +631,15 @@ impl ProactiveChatManager {
     ///
     /// 返回 `None` 的每一种情况都是"这次不必开口"，理由各不相同，所以各自都打了日志
     /// ——**不要让"为什么不开口"只活在一个 `None` 里**。
-    async fn proactive_request_for(
+    async fn proactive_readings_for(
         &self,
         user_id: i64,
-    ) -> Result<Option<(yunxi_core::InitiativeRequest, yunxi::MindProactiveSignals)>> {
+    ) -> Result<
+        Option<(
+            yunxi::proactive::PrivateReachOutReadings,
+            yunxi::MindProactiveSignals,
+        )>,
+    > {
         let Some(identity_store) = yunxi::identity_store() else {
             kovi::log::warn!("Yunxi proactive identity store is unavailable");
             return Ok(None);
@@ -673,7 +678,7 @@ impl ProactiveChatManager {
             mind_signals.open_curiosity_salience,
         )
         .await;
-        let request = yunxi::proactive::project_private_request(
+        let readings = yunxi::proactive::project_private_reach_out(
             person_id,
             &peer,
             &personality,
@@ -687,7 +692,7 @@ impl ProactiveChatManager {
             self.global_proactive_readings().await,
             yunxi::proactive::configured_tuning(),
         )?;
-        Ok(Some((request, mind_signals)))
+        Ok(Some((readings, mind_signals)))
     }
 
     /// 这次 tick 要挂在事件上的那份宿主读数。
@@ -708,22 +713,22 @@ impl ProactiveChatManager {
         let Some(user_id) = qq_user_id_for_person(person_id).await else {
             return yunxi::autonomous::AutonomousTickReadings::default();
         };
-        let Ok(Some((request, _mind_signals))) = self.proactive_request_for(user_id).await else {
+        let Ok(Some((readings, _mind_signals))) = self.proactive_readings_for(user_id).await else {
             return yunxi::autonomous::AutonomousTickReadings::default();
         };
         // 两条路各自解析过一次身份：**同一个人才把读数挂上去**。不一致说明映射在这两次
         // 读取之间变了（或映射本身有歧义），那种时候宁可这一轮没有读数，也不能把
         // 另一个人的关系与记忆当成他的。
-        if request.person_id != person_id {
+        if readings.candidate.person_id() != person_id {
             kovi::log::warn!(
                 "Yunxi autonomous tick readings skipped: person identity changed between lookups"
             );
             return yunxi::autonomous::AutonomousTickReadings::default();
         }
         yunxi::autonomous::AutonomousTickReadings {
-            context: Some(request.context),
-            candidate: Some(request.candidate),
-            tuning: Some(request.tuning),
+            context: Some(readings.context),
+            candidate: Some(readings.candidate),
+            tuning: Some(readings.tuning),
         }
     }
 
@@ -740,13 +745,13 @@ impl ProactiveChatManager {
         user_id: i64,
         decision_key: Option<String>,
     ) -> Result<bool> {
-        let Some((request, mind_signals)) = self.proactive_request_for(user_id).await? else {
+        let Some((readings, mind_signals)) = self.proactive_readings_for(user_id).await? else {
             return Ok(false);
         };
         let target = format!("private:{user_id}");
         // 好奇子配额：它按**动机**分配，而动机只有投影完才知道。这一步是纯投影
         // （`project_motive` 只回答"哪条理由成立"），判定仍然在 Core 的回合里。
-        if yunxi_core::proactive::project_motive(request.candidate, request.tuning)
+        if yunxi_core::proactive::project_motive(readings.candidate, readings.tuning)
             == Some(yunxi_core::ProactiveMotive::Curiosity)
             && !self.curiosity_quota_available().await
         {
@@ -768,20 +773,20 @@ impl ProactiveChatManager {
             kovi::log::debug!("Yunxi proactive reach-out skipped: Core bridge is unavailable");
             return Ok(false);
         };
-        let readings = AutonomousTickReadings {
-            context: Some(request.context),
-            candidate: Some(request.candidate),
-            tuning: Some(request.tuning),
+        let tick_readings = AutonomousTickReadings {
+            context: Some(readings.context),
+            candidate: Some(readings.candidate),
+            tuning: Some(readings.tuning),
         };
         match bridge
-            .submit_private_reach_out_tick(request.person_id, readings)
+            .submit_private_reach_out_tick(readings.person_id(), tick_readings)
             .await
         {
             Ok((event_id, _admission)) => {
                 remember_pending_reach_out(
                     event_id,
                     PendingReachOut {
-                        person_id: request.person_id,
+                        person_id: readings.person_id(),
                         user_id,
                         decision_key,
                         mind_reference: mind_signals.reference,
@@ -1144,9 +1149,9 @@ impl ProactiveChatManager {
     /// "被冷却/日上限挡下的好奇有几次"——没有归属就数不出来（见 `observation` 模块）。
     /// 读不到就按"未归属"处理：观测不该把主动链路带崩。
     async fn projected_motive(&self, user_id: i64) -> Option<yunxi_core::ProactiveMotive> {
-        match self.proactive_request_for(user_id).await {
-            Ok(Some((request, _))) => {
-                yunxi_core::proactive::project_motive(request.candidate, request.tuning)
+        match self.proactive_readings_for(user_id).await {
+            Ok(Some((readings, _))) => {
+                yunxi_core::proactive::project_motive(readings.candidate, readings.tuning)
             }
             Ok(None) => None,
             Err(error) => {

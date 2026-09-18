@@ -500,20 +500,6 @@ impl SpeakAction {
         )
     }
 
-    /// 从一个主动接触的机会构造。机会携带的是"对谁、为什么"，说什么由调用方给。
-    pub fn from_opportunity(
-        opportunity: crate::ProactiveOpportunity,
-        content: MessageContent,
-        medium: SpeakMedium,
-    ) -> Result<Self, ActionValidationError> {
-        Self::proactive(
-            opportunity.person_id(),
-            content,
-            opportunity.motive(),
-            medium,
-        )
-    }
-
     pub fn with_metadata(
         target: SpeakTarget,
         medium: SpeakMedium,

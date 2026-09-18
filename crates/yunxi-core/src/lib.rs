@@ -266,10 +266,8 @@ pub use prediction::{
     ToolExpectationEvidence, tool_expectation_evidence,
 };
 pub use proactive::{
-    CheckInTuning, InitiativeContext, InitiativeRequest, MAX_PROACTIVE_CANDIDATES, MotiveCriterion,
-    ProactiveCandidate, ProactiveContext, ProactiveDecision, ProactiveMotive, ProactiveOpportunity,
-    ProactiveSystem, ProactiveTuning, ProactiveValidationError, ProspectiveSignal,
-    validate_speak_medium,
+    CheckInTuning, MotiveCriterion, ProactiveCandidate, ProactiveContext, ProactiveMotive,
+    ProactiveTuning, ProactiveValidationError, ProspectiveSignal, validate_speak_medium,
 };
 pub use runtime::{
     Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,

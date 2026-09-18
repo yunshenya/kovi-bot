@@ -22,17 +22,12 @@
 //! 与入站那条路的刻度一致；`ProactiveContext::minimum_salience` 仍然是宿主的那把
 //! 尺子，只是它现在量的是同一件东西。
 
-use crate::expression::{InitiativeSignals, PersonalityFactors};
-use crate::planner::AffectState;
+use crate::expression::InitiativeSignals;
 use crate::{MessageContent, OpenLoopId, PersonId};
-use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
-
-pub const MAX_PROACTIVE_CANDIDATES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -389,344 +384,6 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ProactiveOpportunity {
-    person_id: PersonId,
-    motive: ProactiveMotive,
-    salience: u8,
-    source_open_loop_id: Option<OpenLoopId>,
-}
-
-impl ProactiveOpportunity {
-    pub fn new(
-        person_id: PersonId,
-        motive: ProactiveMotive,
-        salience: u8,
-        source_open_loop_id: Option<OpenLoopId>,
-    ) -> Result<Self, ProactiveValidationError> {
-        validate_score("salience", salience)?;
-        Ok(Self {
-            person_id,
-            motive,
-            salience,
-            source_open_loop_id,
-        })
-    }
-
-    #[must_use]
-    pub const fn person_id(self) -> PersonId {
-        self.person_id
-    }
-
-    #[must_use]
-    pub const fn motive(self) -> ProactiveMotive {
-        self.motive
-    }
-
-    #[must_use]
-    pub const fn salience(self) -> u8 {
-        self.salience
-    }
-
-    #[must_use]
-    pub const fn source_open_loop_id(self) -> Option<OpenLoopId> {
-        self.source_open_loop_id
-    }
-}
-
-impl<'de> Deserialize<'de> for ProactiveOpportunity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            person_id: PersonId,
-            motive: ProactiveMotive,
-            salience: u8,
-            source_open_loop_id: Option<OpenLoopId>,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Self::new(
-            wire.person_id,
-            wire.motive,
-            wire.salience,
-            wire.source_open_loop_id,
-        )
-        .map_err(serde::de::Error::custom)
-    }
-}
-
-/// 旧判定的两种结局：开口，或者沉默。
-///
-/// **沉默的理由用的是表达那套词汇**（[`crate::ExpressionSilenceReason`]）：
-/// 两套沉默词汇合并之后，"她为什么没开口"只有一个答案，不再取决于问的是哪条路
-/// （映射表见 `ExpressionSilenceReason` 的文档）。
-///
-/// 它连同 [`ProactiveSystem::decide_with_state`] 一起，只服务于那条**还没并进回合**
-/// 的旧判定（宿主侧的最后一个调用者已在 commit 2 消失，只剩测试在问它）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProactiveDecision {
-    ReachOut(ProactiveOpportunity),
-    Silent(crate::ExpressionSilenceReason),
-}
-
-/// 主动开口判定里"她自己那一半"的状态。
-///
-/// **它和入站那条路读的是同一批东西**：此刻的情绪、稳定的人格倾向、她对这个人的
-/// 关系、手上没做完的事、没结算的预期、刚被现实打脸留下的压力、以及她自己的念头。
-/// 在此之前，这条路上的后五项在 Core 里恒为空——宿主手里只有候选和它自己的几个
-/// 读数，于是"她心里正压着事"对她主不主动开口完全没有影响。
-///
-/// 这些字段**由 Runtime 填**（见 [`crate::CognitiveRuntime::decide_initiative`]），
-/// 宿主只负责把候选端过来。`Default` 是给测试与"没有运行时状态"的宿主用的，
-/// 生产路径不再经过它。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct InitiativeContext<'a> {
-    /// 她此刻的情绪。默认值是中性的——但没有情绪信息时判定照样成立。
-    pub affect: AffectState,
-    /// 她稳定的人格倾向；`None` = 没有自模型。
-    pub personality: Option<PersonalityFactors>,
-    /// 她对自己判断力的把握（由 [`crate::CalibrationLedger`] 算出来）。
-    /// 默认"不做判断"，不影响判定。
-    pub self_assurance: crate::SelfAssessment,
-    /// 她与这个人的关系。
-    pub relation: Option<crate::planner::RelationState>,
-    /// 这个人名下正被激活的未结之事（见 [`crate::activate_open_loops`]）。
-    pub activations: &'a [crate::OpenLoopActivation],
-    /// 这个人名下没做完的目标。
-    pub goals: &'a [crate::Goal],
-    /// 这个人名下没结算的预期条数与具体所指。
-    pub pending_expectations: usize,
-    pub pending_expectation_ids: &'a [crate::ExpectationId],
-    /// 这个作用域里尚未消退的预测误差压力。
-    pub prediction_pressure: f32,
-    /// 她此刻那些念头折出来的压力（见 [`crate::thought::expression_pressure`]）。
-    pub thought_pressure: f32,
-}
-
-/// **一次主动开口判定的完整输入**（宿主 → Runtime）。
-///
-/// 宿主能提供的是"谁值得被找"这件事的宿主侧事实：候选（关系等级、好奇、记忆与
-/// 近期事件的显著度、闲了多久）与它自己的三道闸门（全局冷却、当日配额、负载），
-/// 加上判据表。**她自己的状态不在这个结构里**——那是 Runtime 的事，由
-/// [`crate::CognitiveRuntime::decide_initiative`] 从真实状态里取。
-#[derive(Debug, Clone, PartialEq)]
-pub struct InitiativeRequest {
-    /// 落点。一次判定只针对一个人：动作、关系、未结之事都挂在他名下。
-    pub person_id: crate::PersonId,
-    /// 宿主的三道闸门与它自己的读数。
-    pub context: ProactiveContext,
-    /// 这个人的候选信号。
-    pub candidate: ProactiveCandidate,
-    /// 判据表（宿主从配置折进来）。
-    pub tuning: ProactiveTuning,
-}
-
-impl InitiativeRequest {
-    #[must_use]
-    pub const fn new(
-        person_id: crate::PersonId,
-        context: ProactiveContext,
-        candidate: ProactiveCandidate,
-        tuning: ProactiveTuning,
-    ) -> Self {
-        Self {
-            person_id,
-            context,
-            candidate,
-            tuning,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ProactiveSystem;
-
-impl ProactiveSystem {
-    /// 用宿主给定的判据表**和**她自己的状态判定。
-    ///
-    /// **这是主动开口唯一的判定入口。** 以前还有两个"用默认状态"的便利版本，
-    /// 而生产路径走的正是它们：同一张表达权重表取的是 `with_defaults()`，情绪、
-    /// 人格、关系、未结之事、预期压力全是默认值——于是"她主动找人的门槛"与
-    /// "她回话的门槛"名义上共用一套判据，实际上量的是两个不同的东西。
-    /// 现在 Runtime 拿自己的表达系统与真实状态调这一个入口（见
-    /// [`crate::CognitiveRuntime::decide_initiative`]）。
-    ///
-    /// `expression` 与 `state` 就是入站那条路用的同一套东西：同一个
-    /// [`crate::CognitiveParameters`]、同一张 [`crate::ExpressionWeights`]、同一组
-    /// 风险与阈值，再加上她此刻的情绪与稳定人格倾向。所以"她主动找人的门槛"和
-    /// "她回话的门槛"从今以后是同一个答案。
-    pub fn decide_with_state(
-        &self,
-        context: ProactiveContext,
-        candidates: &[ProactiveCandidate],
-        tuning: ProactiveTuning,
-        expression: &crate::ExpressionSystem,
-        state: InitiativeContext<'_>,
-        policy: crate::executive::ExpressionPolicy,
-    ) -> Result<ProactiveDecision, ProactiveValidationError> {
-        tuning.validate()?;
-        if candidates.len() > MAX_PROACTIVE_CANDIDATES {
-            return Err(ProactiveValidationError::TooManyCandidates {
-                length: candidates.len(),
-                maximum: MAX_PROACTIVE_CANDIDATES,
-            });
-        }
-        let mut people = HashSet::with_capacity(candidates.len());
-        for candidate in candidates {
-            if !people.insert(candidate.person_id) {
-                return Err(ProactiveValidationError::DuplicateCandidate {
-                    person_id: candidate.person_id,
-                });
-            }
-        }
-
-        // ---- 宿主自己的三道闸门。它们是"这一轮由谁处理"，不是"她想不想说"。 ----
-        if context.global_cooldown_active {
-            return Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::AlreadyExpressed,
-            ));
-        }
-        if context.global_daily_limit_reached {
-            return Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::DailyLimitReached,
-            ));
-        }
-        if context.social_energy < 30 {
-            return Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::LowSocialEnergy,
-            ));
-        }
-        if context.system_load >= 90 {
-            return Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::SystemBusy,
-            ));
-        }
-
-        // 宿主的 `social_energy` 是"她今天还剩多少社交电量"，表达判定读的是
-        // `affect.social_energy`——同一个量，接上它才不会出现"上面按 70 判闸门、
-        // 下面按满格 100 算冲动"这种两套账。
-        let affect = AffectState {
-            social_energy: f32::from(context.social_energy) / 100.0,
-            ..state.affect
-        };
-        let now = Utc::now();
-        let mut best: Option<ProactiveOpportunity> = None;
-        let mut best_rejection: Option<(u8, crate::ExpressionSilenceReason)> = None;
-        let mut eligible_count = 0;
-        // **候选只回答"有没有落点"。** 冷却与配额不在这里判：它们是"她最近说过
-        // 几次"，而这件事的账本在 Executive（按作用域记）与宿主（全局账）。候选中
-        // 曾经有两个这样的字段，但生产的 setter 一次都没被调用过——判断"谁被冷却
-        // 挡了"因此永远为假，而真正的闸门发生在更早的宿主调度里。
-        for candidate in candidates
-            .iter()
-            .filter(|candidate| candidate.delivery_available)
-        {
-            eligible_count += 1;
-            let Some((motive, grounding, source_open_loop_id)) = grounding_of(*candidate, tuning)
-            else {
-                continue;
-            };
-            let signals = initiative_signals(
-                *candidate,
-                grounding,
-                motive,
-                crate::SpeakTarget::Person(candidate.person_id),
-                context.minimum_salience(),
-            )?;
-            // **同一套冲动、同一张权重表、同一组阈值、同一份政策。**
-            // **政策先裁，判定后判**：主动开口这条路上，"有没有落点 / 负载高不高"
-            // 是政策的事，与"她有多想说"分开。冷却与配额由宿主在更早处挡掉
-            // （见 `decide_with_state` 开头那一段闸门）。
-            //
-            // 政策由调用方给：以前这里是 `ExpressionPolicy::default()`——一份**没被
-            // 配置过**的政策，于是 `[executive]` 里调的那些数对主动开口完全无效。
-            let verdict = policy.evaluate(&crate::ExpressionRequest {
-                addressed: false,
-                urgency: 0.0,
-                deliverable: candidate.delivery_available,
-                system_load: Some(context.system_load()),
-            });
-            let assessment = expression.assess(
-                &crate::ExpressionInput {
-                    source: crate::ExpressionSource::Initiative(&signals),
-                    affect,
-                    personality: state.personality,
-                    self_assurance: state.self_assurance,
-                    // 这五项现在是**真值**：Runtime 在判定之前把它们从自己的状态
-                    // 与端口里取出来（见 [`crate::CognitiveRuntime::decide_initiative`]）。
-                    relation: state.relation,
-                    activations: state.activations,
-                    goals: state.goals,
-                    pending_expectations: state.pending_expectations,
-                    pending_expectation_ids: state.pending_expectation_ids,
-                    // 主动开口这条路上没有"当前会话"：落点是一个人，不是一段对话
-                    // （发起之后落在哪个会话由动作自己决定）。
-                    conversation: None,
-                    prediction_pressure: state.prediction_pressure,
-                    thought_pressure: state.thought_pressure,
-                    now,
-                },
-                verdict,
-            );
-            let impulse = assessment.impulse().strength();
-            let salience = (impulse * 100.0).round().clamp(0.0, 100.0) as u8;
-            match assessment.decision() {
-                crate::ExpressionDecision::Speak => {
-                    let opportunity = ProactiveOpportunity {
-                        person_id: candidate.person_id,
-                        motive,
-                        salience,
-                        source_open_loop_id,
-                    };
-                    if best.is_none_or(|current| {
-                        opportunity.salience > current.salience
-                            || (opportunity.salience == current.salience
-                                && opportunity.person_id < current.person_id)
-                    }) {
-                        best = Some(opportunity);
-                    }
-                }
-                crate::ExpressionDecision::Silence(silence) => {
-                    // 判定已经用的是合并后的词汇：这里不再"翻译"，只把
-                    // `Wait`（下一支）之外的那些原样带出去。
-                    let reason = silence.reason();
-                    if best_rejection.is_none_or(|(current, _)| salience > current) {
-                        best_rejection = Some((salience, reason));
-                    }
-                }
-                crate::ExpressionDecision::Wait(_) => {
-                    if best_rejection.is_none_or(|(current, _)| salience > current) {
-                        best_rejection =
-                            Some((salience, crate::ExpressionSilenceReason::NotTheRightMoment));
-                    }
-                }
-            }
-        }
-        let Some(best) = best else {
-            return Ok(ProactiveDecision::Silent(best_rejection.map_or_else(
-                || {
-                    if eligible_count == 0 {
-                        crate::ExpressionSilenceReason::NoDeliverableTarget
-                    } else {
-                        crate::ExpressionSilenceReason::NoGroundedSignal
-                    }
-                },
-                |(_, reason)| reason,
-            )));
-        };
-        if best.salience < context.minimum_salience {
-            return Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::NoImpulse,
-            ));
-        }
-        Ok(ProactiveDecision::ReachOut(best))
-    }
-}
-
 /// 一个动机的判据：信号到 `salience` 才算这条理由成立；成立后按 `divisor` 折成信号分。
 ///
 /// 门限与权重都是**可配置的**（由宿主折进 [`ProactiveTuning`]）——它们决定"什么样的
@@ -967,7 +624,7 @@ const GROUNDING_BASE: u16 = 20;
 fn grounding_of(
     candidate: ProactiveCandidate,
     tuning: ProactiveTuning,
-) -> Option<(ProactiveMotive, f32, Option<OpenLoopId>)> {
+) -> Option<(ProactiveMotive, f32)> {
     // 每条动机的"分量"都是它自己那个信号归一化到 0..=1——base 与 divisor 仍然
     // 来自宿主的配置（`bot.conf.toml`），语义没变：跟进分 = base + 显著度/divisor。
     if let Some(prospective) = candidate.prospective
@@ -978,7 +635,6 @@ fn grounding_of(
         return Some((
             ProactiveMotive::FollowUp,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
-            Some(prospective.open_loop_id),
         ));
     }
     if candidate.wellbeing_salience >= tuning.check_in.salience {
@@ -986,7 +642,6 @@ fn grounding_of(
         return Some((
             ProactiveMotive::CheckIn,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
-            None,
         ));
     }
     if candidate.recent_event_salience >= tuning.react.salience {
@@ -994,7 +649,6 @@ fn grounding_of(
         return Some((
             ProactiveMotive::React,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
-            None,
         ));
     }
     if candidate.memory_salience >= tuning.share.salience {
@@ -1002,7 +656,6 @@ fn grounding_of(
         return Some((
             ProactiveMotive::Share,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
-            None,
         ));
     }
     if candidate.curiosity >= tuning.curiosity.salience
@@ -1016,7 +669,6 @@ fn grounding_of(
         return Some((
             ProactiveMotive::Curiosity,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
-            None,
         ));
     }
     None
@@ -1094,7 +746,7 @@ pub fn project_motive(
     candidate: ProactiveCandidate,
     tuning: ProactiveTuning,
 ) -> Option<ProactiveMotive> {
-    grounding_of(candidate, tuning).map(|(motive, _, _)| motive)
+    grounding_of(candidate, tuning).map(|(motive, _)| motive)
 }
 
 /// **主动开口那一轮的表达判定输入。**
@@ -1114,7 +766,7 @@ pub fn project_initiative(
     minimum_salience: u8,
 ) -> Result<Option<InitiativeSignals>, ProactiveValidationError> {
     tuning.validate()?;
-    let Some((motive, grounding, _open_loop)) = grounding_of(candidate, tuning) else {
+    let Some((motive, grounding)) = grounding_of(candidate, tuning) else {
         return Ok(None);
     };
     initiative_signals(candidate, grounding, motive, target, minimum_salience).map(Some)
@@ -1250,103 +902,20 @@ mod tests {
     }
 
     use super::*;
+    use crate::planner::AffectState;
+    use chrono::Utc;
 
-    /// 用例走**与生产同一个入口**：`decide_with_state`。
+    /// 用例走**与生产同一个入口**：回合里那两步投影——先问"哪条理由成立"
+    /// （[`project_motive`]），再折成表达判定认得的信号（[`project_initiative`]）。
     ///
-    /// 判据表与表达系统用默认值、她自己的状态留空——这几个用例问的是策略本身
-    /// （候选筛选、宿主闸门、门槛），不是"她的状态怎么进来"。后者由
-    /// `runtime::tests` 里那条端到端用例回答。
-    fn decide(
-        context: ProactiveContext,
-        candidates: &[ProactiveCandidate],
-    ) -> Result<ProactiveDecision, ProactiveValidationError> {
-        ProactiveSystem.decide_with_state(
-            context,
-            candidates,
-            ProactiveTuning::default(),
-            &crate::ExpressionSystem::with_defaults(),
-            InitiativeContext::default(),
-            crate::executive::ExpressionPolicy::standard(),
-        )
+    /// 判据表与表达系统用默认值、她自己的状态留空——这一组用例问的是**理由**本身
+    /// （门槛、优先级、宿主闸门），不是"她的状态怎么进来"：后者由
+    /// `runtime::tests` 里那几条端到端用例回答。
+    fn motive_of(candidate: ProactiveCandidate) -> Option<ProactiveMotive> {
+        project_motive(candidate, ProactiveTuning::default())
     }
 
-    /// 这一轮她为什么没开口（开口时为 `None`）。
-    fn silence_reason(
-        context: ProactiveContext,
-        candidates: &[ProactiveCandidate],
-    ) -> Option<crate::ExpressionSilenceReason> {
-        match decide(context, candidates).expect("valid decision") {
-            ProactiveDecision::Silent(reason) => Some(reason),
-            ProactiveDecision::ReachOut(opportunity) => {
-                panic!("这一组用例都该是沉默的，却给出了机会：{opportunity:?}")
-            }
-        }
-    }
-
-    /// **两套沉默词汇合并了，而且每一行都落在对的那个词上。**
-    ///
-    /// 合并的判据是"同一个意思只允许有一个变体"（映射表写在
-    /// [`crate::ExpressionSilenceReason`] 的文档里）。这条把需要"翻译"的那几行逐行
-    /// 钉住：翻译写错不会报错、也不会让任何东西崩，只会让"她为什么没开口"换一种
-    /// 说法——而那种漂移正是这次合并要消除的东西。合并之前它们各自有一套词汇，
-    /// 所以这一格此前**没有网可挂**。
-    #[test]
-    fn proactive_silences_all_land_on_the_expression_vocabulary() {
-        use crate::ExpressionSilenceReason as Reason;
-        let person = PersonId::new();
-
-        // 宿主那本全局账说的"她刚开过口 / 今天的量用完了"，与 Executive 按作用域
-        // 说的同一件事共用同一个词。
-        assert_eq!(
-            silence_reason(
-                context().with_global_suppression(true, false),
-                &[candidate(person)]
-            ),
-            Some(Reason::AlreadyExpressed)
-        );
-        assert_eq!(
-            silence_reason(
-                context().with_global_suppression(false, true),
-                &[candidate(person)]
-            ),
-            Some(Reason::DailyLimitReached)
-        );
-        // "机器忙"与"她累"是两条不同的话，不许共用一个词。
-        assert_eq!(
-            silence_reason(
-                ProactiveContext::new(100, 95, 0).expect("valid context"),
-                &[candidate(person)]
-            ),
-            Some(Reason::SystemBusy)
-        );
-        assert_eq!(
-            silence_reason(
-                ProactiveContext::new(10, 0, 0).expect("valid context"),
-                &[candidate(person)]
-            ),
-            Some(Reason::LowSocialEnergy)
-        );
-        // 不可达的落点 ⇒ "没有可投递的落点"（不是"她不想说"）。
-        assert_eq!(
-            silence_reason(context(), &[candidate(person).with_availability(false)]),
-            Some(Reason::NoDeliverableTarget)
-        );
-        // 有人可找、但没有一条理由成立 ⇒ 与"冲动不够"分开的那一个词。
-        assert_eq!(
-            silence_reason(
-                context(),
-                &[ProactiveCandidate::new(person, 100, 100, 0, 0, 72).expect("valid candidate")]
-            ),
-            Some(Reason::NoGroundedSignal)
-        );
-    }
-
-    /// 门槛用**宿主线上真正用的那个数**（`plugins/model` 的 `MINIMUM_SALIENCE`），
-    /// 否则这一组测试量的是一把不存在的尺子。
-    fn context() -> ProactiveContext {
-        ProactiveContext::new(70, 10, 38).expect("valid context")
-    }
-
+    /// 一个"有理由"的候选：记忆锚点刚够门槛那一档。
     fn candidate(person_id: PersonId) -> ProactiveCandidate {
         ProactiveCandidate::new(person_id, 70, 60, 60, 30, 24).expect("valid candidate")
     }
@@ -1376,23 +945,42 @@ mod tests {
             ..crate::CognitiveParameters::default()
         };
 
-        let initiative_salience = |weights| -> u8 {
+        // 主动那条路：**理由由 `project_initiative` 给，冲动由同一套表达判定算**。
+        let initiative_impulse = |weights| -> f32 {
             let expression =
                 crate::ExpressionSystem::new(parameters(weights)).expect("valid parameters");
-            match ProactiveSystem
-                .decide_with_state(
-                    context(),
-                    &[candidate],
-                    tuning,
-                    &expression,
-                    InitiativeContext::default(),
-                    crate::executive::ExpressionPolicy::standard(),
+            let signals = project_initiative(
+                candidate,
+                tuning,
+                crate::SpeakTarget::Person(candidate.person_id()),
+                0,
+            )
+            .expect("valid tuning")
+            .expect("这个候选有理由");
+            expression
+                .assess(
+                    &crate::ExpressionInput {
+                        source: crate::ExpressionSource::Initiative(&signals),
+                        affect: AffectState {
+                            social_energy: 1.0,
+                            ..AffectState::default()
+                        },
+                        personality: None,
+                        self_assurance: crate::SelfAssessment::steady(),
+                        relation: None,
+                        activations: &[],
+                        goals: &[],
+                        pending_expectations: 0,
+                        pending_expectation_ids: &[],
+                        conversation: None,
+                        prediction_pressure: 0.0,
+                        thought_pressure: 0.0,
+                        now: Utc::now(),
+                    },
+                    crate::ExpressionVerdict::Approve,
                 )
-                .expect("valid decision")
-            {
-                ProactiveDecision::ReachOut(opportunity) => opportunity.salience(),
-                ProactiveDecision::Silent(_) => 0,
-            }
+                .impulse()
+                .strength()
         };
         let inbound_impulse = |weights| -> f32 {
             let expression =
@@ -1453,75 +1041,12 @@ mod tests {
 
         let balanced = crate::ExpressionWeights::default();
         assert!(
-            initiative_salience(unresolved_heavy) > initiative_salience(balanced),
+            initiative_impulse(unresolved_heavy) > initiative_impulse(balanced),
             "调高 `unresolved` 的权重必须让她更想**主动**开口"
         );
         assert!(
             inbound_impulse(unresolved_heavy) > inbound_impulse(balanced),
             "同一处改动必须让**入站**那条路朝同一个方向动——否则还是两张表"
-        );
-    }
-
-    /// 报出去的显著度就是那套冲动的读数，不是另算的一个分。
-    #[test]
-    fn the_reported_salience_is_the_shared_impulse() {
-        let tuning = ProactiveTuning::default();
-        let expression = crate::ExpressionSystem::with_defaults();
-        let candidate = ProactiveCandidate::new(PersonId::new(), 70, 60, 60, 30, 24)
-            .expect("valid")
-            .with_prospective_signal(Some(
-                ProspectiveSignal::new(OpenLoopId::new(), 80, true).expect("valid"),
-            ));
-        let (motive, grounding, _) = grounding_of(candidate, tuning).expect("有理由");
-        let signals = initiative_signals(
-            candidate,
-            grounding,
-            motive,
-            crate::SpeakTarget::Person(candidate.person_id()),
-            0,
-        )
-        .expect("valid");
-        let impulse = expression
-            .assess(
-                &crate::ExpressionInput {
-                    source: crate::ExpressionSource::Initiative(&signals),
-                    affect: AffectState {
-                        social_energy: 0.7,
-                        ..AffectState::default()
-                    },
-                    personality: None,
-                    self_assurance: crate::SelfAssessment::steady(),
-                    relation: None,
-                    activations: &[],
-                    goals: &[],
-                    pending_expectations: 0,
-                    pending_expectation_ids: &[],
-                    conversation: None,
-                    prediction_pressure: 0.0,
-                    thought_pressure: 0.0,
-                    now: Utc::now(),
-                },
-                crate::ExpressionVerdict::Approve,
-            )
-            .impulse()
-            .strength();
-
-        let ProactiveDecision::ReachOut(opportunity) = ProactiveSystem
-            .decide_with_state(
-                context(),
-                &[candidate],
-                tuning,
-                &expression,
-                InitiativeContext::default(),
-                crate::executive::ExpressionPolicy::standard(),
-            )
-            .expect("valid decision")
-        else {
-            panic!("这个候选应当过线");
-        };
-        assert_eq!(
-            opportunity.salience(),
-            (impulse * 100.0).round().clamp(0.0, 100.0) as u8
         );
     }
 
@@ -1569,40 +1094,19 @@ mod tests {
     }
 
     #[test]
-    fn due_open_loop_wins_and_keeps_its_reference() {
+    fn a_due_open_loop_is_the_strongest_reason() {
         let person = PersonId::new();
-        let open_loop = OpenLoopId::new();
         let due = candidate(person).with_prospective_signal(Some(
-            ProspectiveSignal::new(open_loop, 80, true).expect("valid signal"),
+            ProspectiveSignal::new(OpenLoopId::new(), 80, true).expect("valid signal"),
         ));
-        let other = candidate(PersonId::new());
-        let decision = decide(context(), &[other, due]).expect("valid decision");
-        let ProactiveDecision::ReachOut(opportunity) = decision else {
-            panic!("due open loop should produce an opportunity");
-        };
-        assert_eq!(opportunity.person_id(), person);
-        assert_eq!(opportunity.motive(), ProactiveMotive::FollowUp);
-        assert_eq!(opportunity.source_open_loop_id(), Some(open_loop));
-    }
-
-    #[test]
-    fn suppression_and_unavailable_delivery_stay_silent() {
-        let person = PersonId::new();
-        let unavailable = candidate(person).with_availability(false);
+        assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
+        // 未到点但显著度够高，同样算跟进。
+        let not_due_but_strong = candidate(person).with_prospective_signal(Some(
+            ProspectiveSignal::new(OpenLoopId::new(), 80, false).expect("valid signal"),
+        ));
         assert_eq!(
-            decide(context(), &[unavailable]),
-            Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::NoDeliverableTarget
-            ))
-        );
-        assert_eq!(
-            decide(
-                context().with_global_suppression(true, false),
-                &[candidate(person)]
-            ),
-            Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::AlreadyExpressed
-            ))
+            motive_of(not_due_but_strong),
+            Some(ProactiveMotive::FollowUp)
         );
     }
 
@@ -1612,10 +1116,9 @@ mod tests {
         let relationship_only =
             ProactiveCandidate::new(person, 100, 100, 0, 0, 72).expect("valid candidate");
         assert_eq!(
-            decide(context(), &[relationship_only]),
-            Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::NoGroundedSignal
-            ))
+            motive_of(relationship_only),
+            None,
+            "认得这个人、也想说话，都不构成理由——理由得有锚点"
         );
     }
 
@@ -1629,19 +1132,10 @@ mod tests {
         let person = PersonId::new();
         let ungrounded =
             ProactiveCandidate::new(person, 70, 100, 0, 0, 72).expect("valid candidate");
-        assert_eq!(
-            decide(context(), &[ungrounded]),
-            Ok(ProactiveDecision::Silent(
-                crate::ExpressionSilenceReason::NoGroundedSignal
-            ))
-        );
+        assert_eq!(motive_of(ungrounded), None);
         // 只给一个最小锚点（记忆显著度 1），好奇这一支就成立。
         let grounded = ProactiveCandidate::new(person, 70, 100, 1, 0, 72).expect("valid candidate");
-        let decision = decide(context(), &[grounded]).expect("valid decision");
-        let ProactiveDecision::ReachOut(opportunity) = decision else {
-            panic!("有锚点的好奇应当成立：{decision:?}");
-        };
-        assert_eq!(opportunity.motive(), ProactiveMotive::Curiosity);
+        assert_eq!(motive_of(grounded), Some(ProactiveMotive::Curiosity));
     }
 
     /// **动机优先级：关怀 > 回应 > 分享记忆 > 好奇。**
@@ -1654,57 +1148,20 @@ mod tests {
     /// 跨候选人的选择另有 [`the_candidate_she_wants_most_wins`] 守着。
     #[test]
     fn motive_priority_prefers_wellbeing_then_recent_event_then_memory() {
-        let tuning = ProactiveTuning::default();
-        let motive_of = |candidate| grounding_of(candidate, tuning).expect("有理由").0;
-
         // 三条理由同时成立（wellbeing 90 + recent 100 + memory 60）。
         let everything = candidate(PersonId::new())
             .with_wellbeing_salience(90)
             .expect("valid wellbeing score");
-        assert_eq!(motive_of(everything), ProactiveMotive::CheckIn);
+        assert_eq!(motive_of(everything), Some(ProactiveMotive::CheckIn));
 
         // 去掉关怀，回应与分享同时成立。
         let recent_and_memory =
             ProactiveCandidate::new(PersonId::new(), 70, 60, 100, 100, 24).expect("valid");
-        assert_eq!(motive_of(recent_and_memory), ProactiveMotive::React);
+        assert_eq!(motive_of(recent_and_memory), Some(ProactiveMotive::React));
 
         // 只剩分享。
         let memory_only =
             ProactiveCandidate::new(PersonId::new(), 70, 60, 100, 0, 24).expect("valid");
-        assert_eq!(motive_of(memory_only), ProactiveMotive::Share);
-    }
-
-    /// 两个候选都有理由时，选**她更想说**的那一个——合流之后就是冲动高的那个。
-    #[test]
-    fn the_candidate_she_wants_most_wins() {
-        let strongly_grounded = candidate(PersonId::new())
-            .with_wellbeing_salience(95)
-            .expect("valid wellbeing score");
-        // 同一个形状，但记忆锚点只刚够门槛——冲动明显更低。
-        let barely_grounded =
-            ProactiveCandidate::new(PersonId::new(), 70, 60, 50, 0, 4).expect("valid candidate");
-        let decision =
-            decide(context(), &[barely_grounded, strongly_grounded]).expect("valid decision");
-        let ProactiveDecision::ReachOut(opportunity) = decision else {
-            panic!("至少那条强的候选应当成立");
-        };
-        assert_eq!(opportunity.person_id(), strongly_grounded.person_id());
-        assert_eq!(opportunity.motive(), ProactiveMotive::CheckIn);
-    }
-
-    #[test]
-    fn candidate_input_is_bounded_and_unique() {
-        let person = PersonId::new();
-        assert!(matches!(
-            decide(context(), &[candidate(person), candidate(person)]),
-            Err(ProactiveValidationError::DuplicateCandidate { .. })
-        ));
-        let candidates = (0..=MAX_PROACTIVE_CANDIDATES)
-            .map(|_| candidate(PersonId::new()))
-            .collect::<Vec<_>>();
-        assert!(matches!(
-            decide(context(), &candidates),
-            Err(ProactiveValidationError::TooManyCandidates { .. })
-        ));
+        assert_eq!(motive_of(memory_only), Some(ProactiveMotive::Share));
     }
 }

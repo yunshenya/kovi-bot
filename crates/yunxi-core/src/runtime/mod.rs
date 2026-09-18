@@ -315,8 +315,7 @@ impl RuntimeHandle {
                     RuntimeCommand::BeginDataErasure { .. }
                     | RuntimeCommand::EndDataErasure { .. }
                     | RuntimeCommand::BeginConversationDataErasure { .. }
-                    | RuntimeCommand::EndConversationDataErasure { .. }
-                    | RuntimeCommand::Initiative { .. } => {
+                    | RuntimeCommand::EndConversationDataErasure { .. } => {
                         unreachable!("submit only sends event commands")
                     }
                 })
@@ -331,8 +330,7 @@ impl RuntimeHandle {
                     RuntimeCommand::BeginDataErasure { .. }
                     | RuntimeCommand::EndDataErasure { .. }
                     | RuntimeCommand::BeginConversationDataErasure { .. }
-                    | RuntimeCommand::EndConversationDataErasure { .. }
-                    | RuntimeCommand::Initiative { .. },
+                    | RuntimeCommand::EndConversationDataErasure { .. },
                 )) => unreachable!("submit only sends event commands"),
             }
         }
@@ -465,26 +463,6 @@ impl RuntimeHandle {
             .await
             .map_err(|_| DataErasureError::AcknowledgementDropped)
     }
-
-    /// **请她判定"现在要不要主动找这个人说话"。**
-    ///
-    /// 判定用的是 runtime 手里的真实状态（表达系统、校准读数、预期压力、未结
-    /// 之事、目标、关系、念头），宿主只把候选端过来。runtime 关闭或应答丢失时
-    /// 返回 `None`——宿主按"这次不开口"处理，而不是当成一次故障。
-    pub async fn decide_initiative(
-        &self,
-        request: crate::proactive::InitiativeRequest,
-    ) -> Option<Result<crate::ProactiveDecision, crate::ProactiveValidationError>> {
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.sender
-            .send(RuntimeCommand::Initiative {
-                request: Box::new(request),
-                acknowledge,
-            })
-            .await
-            .ok()?;
-        acknowledged.await.ok()
-    }
 }
 
 fn bounded_conversation_ids<I>(conversation_ids: I) -> Result<Vec<ConversationId>, DataErasureError>
@@ -526,12 +504,6 @@ enum RuntimeCommand {
     EndConversationDataErasure {
         conversation_ids: Vec<ConversationId>,
         acknowledge: oneshot::Sender<usize>,
-    },
-    /// **一次主动开口判定。** 她自己的状态在 runtime 里，宿主要在那边判定。
-    Initiative {
-        request: Box<crate::proactive::InitiativeRequest>,
-        acknowledge:
-            oneshot::Sender<Result<crate::ProactiveDecision, crate::ProactiveValidationError>>,
     },
 }
 
@@ -1082,107 +1054,6 @@ impl CognitiveRuntime {
     #[must_use]
     pub const fn calibration(&self) -> &crate::CalibrationLedger {
         &self.calibration
-    }
-
-    /// **主动开口的判定，用她自己的状态。**
-    ///
-    /// 这条路以前是宿主拿着候选直接调 Core 的策略函数，而她"那一半"状态全是默认
-    /// 值：同一张表达权重表取 `with_defaults()`，情绪、人格、关系、未结之事、预期
-    /// 压力、念头压力一律为空。于是"她主不主动找人"与"她回不回话"名义上共用一套
-    /// 判据，实际量的是两个不同的东西。
-    ///
-    /// 现在判定发生在 Runtime 里：表达系统、校准读数、预期账本、未结之事、目标、
-    /// 关系、念头都是**这一份真实状态**，宿主只负责把候选端过来（它手里才有
-    /// "谁最近有动静""关系等级""记忆锚点"这些宿主侧事实）。
-    ///
-    /// 落点是**一个人**：主动开口总是冲着某个具体的人去的，所以作用域取
-    /// `Person(person_id)`，与私聊那条路一致。
-    pub async fn decide_initiative(
-        &mut self,
-        request: &crate::proactive::InitiativeRequest,
-    ) -> Result<crate::ProactiveDecision, crate::ProactiveValidationError> {
-        let now = Utc::now();
-        let person_id = request.person_id;
-        let owner = Owner::Person(person_id);
-        let scope = crate::executive::ExecutiveScope::Person { person_id };
-        let mut context = crate::InitiativeContext {
-            affect: self.cognitive.affect(),
-            personality: None,
-            // 判定与复盘读的是同一本账：她对自己判断力的把握只有这一个出处。
-            self_assurance: self.calibration.self_assessment(now),
-            relation: None,
-            activations: &[],
-            goals: &[],
-            pending_expectations: self.executive.pending_expectation_count_for(&scope),
-            pending_expectation_ids: &[],
-            prediction_pressure: self.predictions.pressure_for(&scope, now),
-            thought_pressure: crate::thought::expression_pressure(
-                &self.offline_thoughts,
-                now,
-                self.thought_tuning,
-            ),
-        };
-        let mut activations = Vec::new();
-        let mut goals = Vec::new();
-        if let Some(services) = self.services.clone() {
-            // 情绪与关系：**按人读**，不读"上一轮那个人的"。主动开口没有事件，
-            // 聚合里那份 per-turn 的副本属于上一次互动，可能根本是另一个人。
-            if let Ok(affect) = services.affect.get(person_id).await {
-                context.affect = affect;
-            }
-            context.relation = services.relations.get(person_id).await.ok().flatten();
-            if let Ok(listed) = services.open_loops.list(&owner, RECALL_LIMIT).await {
-                let unfinished = listed
-                    .into_iter()
-                    .filter(|open_loop| open_loop.lifecycle_at(now).is_unfinished())
-                    .collect::<Vec<_>>();
-                // 没有"这一轮说了什么"，所以相关度按到期与显著度算——与离线念头
-                // 同一条口径。
-                activations = crate::activate_open_loops(
-                    &unfinished,
-                    "",
-                    now,
-                    self.expression.parameters().open_loop,
-                );
-            }
-            if let Ok(listed) = services.goals.list(&owner, RECALL_LIMIT).await {
-                goals = listed
-                    .into_iter()
-                    .filter(|goal| !goal.state().is_terminal())
-                    .collect();
-            }
-        }
-        let expectation_ids = self
-            .executive
-            .pending_expectation_ids_for(&scope, MAX_PENDING_EXPECTATION_IDS);
-        context.activations = &activations;
-        context.goals = &goals;
-        context.pending_expectation_ids = &expectation_ids;
-        // 人格倾向来自自模型（宿主拥有的那一半），与入站那条路同一个请求类型：
-        // 没有自模型时是 `None`，判定只按当下状态走。
-        if let Some(mind) = self.mind.as_ref()
-            && mind.influence_mode != MindInfluenceMode::Disabled
-            && let Ok(request) =
-                crate::MindSnapshotRequest::for_person(person_id, mind.limits, mind.influence_mode)
-        {
-            let request = request.with_self_efficacy(self.self_efficacy);
-            if let Ok(Ok(snapshot)) = timeout(mind.timeout, mind.provider.snapshot(&request)).await
-            {
-                context.personality = snapshot
-                    .self_model()
-                    .map(crate::PersonalityFactors::from_snapshot);
-            }
-        }
-        crate::ProactiveSystem.decide_with_state(
-            request.context,
-            std::slice::from_ref(&request.candidate),
-            request.tuning,
-            &self.expression,
-            context,
-            // **配置过的那份政策**，不是一份新的默认值：`[executive]` 里的冷却、
-            // 配额、负载阈值对主动开口同样有效。
-            self.executive.policy().expression,
-        )
     }
 
     /// 她此刻对自己判断力的把握（算出来的，见 [`crate::calibration`]）。
@@ -3231,8 +3102,7 @@ impl CognitiveRuntime {
             RuntimeCommand::BeginDataErasure { .. }
             | RuntimeCommand::EndDataErasure { .. }
             | RuntimeCommand::BeginConversationDataErasure { .. }
-            | RuntimeCommand::EndConversationDataErasure { .. }
-            | RuntimeCommand::Initiative { .. } => false,
+            | RuntimeCommand::EndConversationDataErasure { .. } => false,
         })
     }
 
@@ -3355,13 +3225,6 @@ impl CognitiveRuntime {
                     acknowledge,
                 } => {
                     let _ = acknowledge.send(self.data_erasure.end_conversations(conversation_ids));
-                }
-                RuntimeCommand::Initiative {
-                    request,
-                    acknowledge,
-                } => {
-                    let decision = self.decide_initiative(&request).await;
-                    let _ = acknowledge.send(decision);
                 }
             }
         }
@@ -14835,39 +14698,54 @@ mod tests {
 
     /// **主动开口的判定看见的是她自己真实的状态。**
     ///
-    /// 这条路以前由宿主拿着候选直接调策略函数，她"那一半"（情绪、人格、关系、
-    /// 未结之事、没结算的预期、预测压力、念头）全是默认值——于是"她心里正压着
-    /// 事"对她主不主动找人完全没有影响。这条用例钉住的是接线本身：同一个人、
-    /// 同一个候选，只因为**他名下多了一件没做完的事**，显著度就不一样了。
+    /// 主动开口那条路曾经由宿主拿着候选直接调策略函数，她"那一半"（情绪、人格、
+    /// 关系、未结之事、没结算的预期、预测压力、念头）全是默认值——于是"她心里正压着
+    /// 事"对她主不主动找人完全没有影响。判定并进回合之后，这条判据不变，只是入口
+    /// 从专用 API 换成了**带读数的 tick**：同一个人、同一份宿主读数，只因为他名下
+    /// 多了一件到点没做完的事，冲动就不一样了。
     #[tokio::test]
     async fn initiative_reads_her_real_state_instead_of_defaults() {
         let person_id = PersonId::new();
         let person = Owner::Person(person_id);
-        let services = CoreServices::with_model(FakeModel)
-            .with_affect(Arc::new(TestAffectStore::default()))
-            .with_relations(Arc::new(TestRelationStore::default()))
-            .with_open_loops(Arc::new(TestOpenLoopStore::default()));
-        let (_handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("runtime builds");
-        let request = || {
-            crate::InitiativeRequest::new(
-                person_id,
-                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
-                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
-                    .expect("valid candidate"),
-                crate::ProactiveTuning::default(),
-            )
-        };
-        let salience = |decision: Result<
-            crate::ProactiveDecision,
-            crate::ProactiveValidationError,
-        >| match decision {
-            Ok(crate::ProactiveDecision::ReachOut(opportunity)) => opportunity.salience(),
-            other => panic!("这个候选应当过线：{other:?}"),
+        let candidate = crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 60, 20, 24)
+            .expect("valid candidate")
+            .with_prospective_signal(Some(
+                crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true).expect("valid signal"),
+            ));
+
+        // 这一次开口的冲动：从规划器看到的那张发言单上读——判定给的数就在那里。
+        let impulse_after = |loops: Arc<TestOpenLoopStore>| async move {
+            let services = CoreServices::with_model(FakeModel)
+                .with_affect(Arc::new(TestAffectStore::default()))
+                .with_relations(Arc::new(TestRelationStore::default()))
+                .with_open_loops(loops);
+            let (_, mut runtime) =
+                CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                    .expect("runtime builds");
+            let (model, _calls, seen) = RecordingModel::new();
+            runtime = runtime.with_planner(Planner::from_model(model));
+            runtime
+                .process_event_with_planner_and_actions(
+                    initiative_tick(
+                        EventScope::Person { person_id },
+                        person_id,
+                        crate::proactive::ProactiveContext::new(100, 0, 0).expect("valid context"),
+                        candidate,
+                    ),
+                    &ActionArbiter::new(ActionArbiterConfig::default()),
+                    &FakeActionPort,
+                )
+                .await
+                .expect("turn runs");
+            seen.lock()
+                .expect("planner input recorder lock")
+                .last()
+                .and_then(|input| input.expression.clone())
+                .expect("这一轮该带着发言单进规划")
+                .impulse()
         };
 
-        let without = salience(runtime.decide_initiative(&request()).await);
+        let without = impulse_after(Arc::new(TestOpenLoopStore::default())).await;
 
         // 他名下一件**到点且没做完**的事：它该实打实地抬她的冲动。
         let draft = OpenLoopDraft::new(person, OpenLoopKind::FollowUp, "他说过今晚告诉我面试结果")
@@ -14881,15 +14759,8 @@ mod tests {
             Utc::now() - chrono::Duration::hours(3),
         )
         .expect("valid open loop");
-        let store = TestOpenLoopStore::with_loops(vec![pending]);
-        let services = CoreServices::with_model(FakeModel)
-            .with_affect(Arc::new(TestAffectStore::default()))
-            .with_relations(Arc::new(TestRelationStore::default()))
-            .with_open_loops(Arc::new(store));
-        let (_handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("runtime builds");
-        let with_state = salience(runtime.decide_initiative(&request()).await);
+        let with_state =
+            impulse_after(Arc::new(TestOpenLoopStore::with_loops(vec![pending]))).await;
         assert!(
             with_state > without,
             "同一件未结之事该抬高主动开口的冲动：{without} -> {with_state}"
@@ -15053,6 +14924,164 @@ mod tests {
         );
     }
 
+    /// 这一轮她为什么没开口（从决策账本里读，按事件 id 找）。
+    fn silence_tag(
+        runtime: &CognitiveRuntime,
+        event_id: crate::EventId,
+    ) -> crate::ExecutiveReasonTag {
+        runtime
+            .executive()
+            .snapshot()
+            .recent_decisions
+            .into_iter()
+            .find(|record| record.event_id == event_id)
+            .and_then(|record| record.reason_tags.first().copied())
+            .unwrap_or_else(|| {
+                panic!(
+                    "判了沉默的回合必须在决策账本里留下理由：{:#?}",
+                    runtime.executive().snapshot().recent_decisions
+                )
+            })
+    }
+
+    /// **"她为什么没开口"每种情形只有一个词，而且是**对的那个词**。
+    ///
+    /// 这条是两套沉默词汇合并之后的网：合并之前，同一个情形在入站那条路与主动那条路
+    /// 里各有一个名字（甚至同一条路上"门槛没过"还有两种说法），所以"她这次为什么没说"
+    /// 取决于问的是谁。理由词写错不会报错、也不会让任何东西崩，只会让运维面读到一句
+    /// 别的话——那正是这次合并要消除的东西，因此逐档钉住。
+    ///
+    /// 覆盖：没有落点、没有理由、电量不够、宿主那把尺子没过、宿主那本全局账的冷却与
+    /// 日上限、Executive 按人记的冷却、负载过高。它们分散在三个地方（前置闸门、
+    /// 裁决层、判定本身），这条用例把三处合成一张表。
+    #[tokio::test]
+    async fn initiative_silences_name_the_reason_they_blocked_on() {
+        use crate::ExecutiveReasonTag as Tag;
+        let person_id = PersonId::new();
+        let scope = EventScope::Person { person_id };
+        let context = |energy: u8, load: u8, floor: u8, cooldown: bool, limit: bool| {
+            crate::proactive::ProactiveContext::new(energy, load, floor)
+                .expect("valid context")
+                .with_global_suppression(cooldown, limit)
+        };
+        let grounded = || {
+            crate::proactive::ProactiveCandidate::new(person_id, 70, 60, 80, 40, 26)
+                .expect("valid candidate")
+                .with_prospective_signal(Some(
+                    crate::ProspectiveSignal::new(OpenLoopId::new(), 90, true)
+                        .expect("valid signal"),
+                ))
+        };
+
+        let run = |context: crate::proactive::ProactiveContext,
+                   candidate: crate::proactive::ProactiveCandidate,
+                   executive: Option<crate::ExecutiveController>| async move {
+            let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::new(Arc::new(FakeModel)),
+            )
+            .expect("runtime builds");
+            let (model, calls, _seen) = RecordingModel::new();
+            runtime = runtime.with_planner(Planner::from_model(model));
+            if let Some(executive) = executive {
+                runtime.set_executive(executive);
+            }
+            let event = initiative_tick(scope, person_id, context, candidate);
+            let event_id = event.id();
+            runtime
+                .process_event_with_planner_and_actions(
+                    event,
+                    &ActionArbiter::new(ActionArbiterConfig::default()),
+                    &FakeActionPort,
+                )
+                .await
+                .expect("turn runs");
+            (
+                silence_tag(&runtime, event_id),
+                calls.load(Ordering::SeqCst),
+            )
+        };
+
+        // 没有可投递的落点。
+        assert_eq!(
+            run(
+                context(100, 0, 0, false, false),
+                grounded().with_availability(false),
+                None
+            )
+            .await
+            .0,
+            Tag::NoDeliverableTarget
+        );
+        // 有人可找，但这个人名下没有任何一条有据可依的理由。
+        assert_eq!(
+            run(
+                context(100, 0, 0, false, false),
+                crate::proactive::ProactiveCandidate::new(person_id, 0, 0, 0, 0, 0)
+                    .expect("valid candidate"),
+                None
+            )
+            .await
+            .0,
+            Tag::NoGroundedReason
+        );
+        // 她今天没有社交电量了（宿主那道硬闸门）。
+        assert_eq!(
+            run(context(10, 0, 0, false, false), grounded(), None)
+                .await
+                .0,
+            Tag::ExpressionLowSocialEnergy
+        );
+        // 宿主那把尺子没过（冲动低于它）。
+        assert_eq!(
+            run(context(100, 0, 100, false, false), grounded(), None)
+                .await
+                .0,
+            Tag::NoExpressionImpulse
+        );
+        // 宿主那本全局账：冷却 / 当日上限 —— 与 Executive 那本共用同一个词。
+        assert_eq!(
+            run(context(100, 0, 0, true, false), grounded(), None)
+                .await
+                .0,
+            Tag::ExpressionCooldown
+        );
+        assert_eq!(
+            run(context(100, 0, 0, false, true), grounded(), None)
+                .await
+                .0,
+            Tag::ExpressionDailyLimitReached
+        );
+        // 负载过高。
+        assert_eq!(
+            run(context(100, 95, 0, false, false), grounded(), None)
+                .await
+                .0,
+            Tag::ExpressionSystemBusy
+        );
+        // Executive 按**这个人**记的冷却：证明主动开口的账落在这个作用域上。
+        let executive = crate::ExecutiveController::new(crate::ExecutivePolicy {
+            expression: crate::executive::ExpressionPolicy {
+                cooldown: std::time::Duration::from_secs(3_600),
+                daily_limit: None,
+                ..crate::executive::ExpressionPolicy::standard()
+            },
+            ..crate::ExecutivePolicy::default()
+        })
+        .expect("valid policy");
+        executive.record_expression(&crate::ExecutiveScope::Person { person_id }, Utc::now());
+        assert_eq!(
+            run(
+                context(100, 0, 0, false, false),
+                grounded(),
+                Some(executive)
+            )
+            .await
+            .0,
+            Tag::ExpressionCooldown
+        );
+    }
+
     /// **宿主那把尺子仍在判定里，而且只比一次。**
     ///
     /// `ProactiveContext::minimum_salience` 原本由宿主在自己的判定函数末尾拿来比，
@@ -15137,41 +15166,6 @@ mod tests {
         assert_eq!(run(0).await, 1, "尺子放平时同一条 tick 会真的想一想");
     }
 
-    /// **这条问题走的是通道**：宿主只有 `RuntimeHandle`，判定必须发生在
-    /// runtime 自己那条循环里。通道关掉或应答丢失时返回 `None`（宿主按"不开口"
-    /// 处理），而不是永远挂着。
-    #[tokio::test]
-    async fn the_initiative_question_travels_through_the_runtime_channel() {
-        let person_id = PersonId::new();
-        let services = CoreServices::with_model(FakeModel);
-        let (handle, mut runtime) =
-            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
-                .expect("runtime builds");
-        let pump = tokio::spawn(async move {
-            loop {
-                match runtime.wait_for_work().await {
-                    crate::runtime::Waited::Closed => break,
-                    crate::runtime::Waited::Event(_) | crate::runtime::Waited::Ticked(_) => {}
-                }
-            }
-        });
-        let decision = handle
-            .decide_initiative(crate::InitiativeRequest::new(
-                person_id,
-                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
-                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
-                    .expect("valid candidate"),
-                crate::ProactiveTuning::default(),
-            ))
-            .await;
-        assert!(
-            matches!(decision, Some(Ok(crate::ProactiveDecision::ReachOut(_)))),
-            "判定该从 runtime 里回来：{decision:?}"
-        );
-        pump.abort();
-        drop(handle);
-    }
-
     /// **主动开口也进 Executive 那本账——而且只在真的投递成功之后。**
     ///
     /// 这条链路以前断在两头：Core 的 `record_expression` 只在"计划里有一条 Speak"
@@ -15198,23 +15192,6 @@ mod tests {
             CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime builds");
         runtime.install_services(CoreServices::with_model(FakeModel));
         runtime.set_executive(executive.clone());
-
-        let request = || {
-            crate::InitiativeRequest::new(
-                person_id,
-                crate::ProactiveContext::new(100, 0, 0).expect("valid context"),
-                crate::ProactiveCandidate::new(person_id, 70, 60, 80, 0, 4)
-                    .expect("valid candidate"),
-                crate::ProactiveTuning::default(),
-            )
-        };
-        assert!(
-            matches!(
-                runtime.decide_initiative(&request()).await,
-                Ok(crate::ProactiveDecision::ReachOut(_))
-            ),
-            "还没开口时她该能开口"
-        );
 
         // 宿主那边投递成功：Core 观察到这条派生事件（作用域 = 那个人）。
         let delivered = WorldEvent::new(
