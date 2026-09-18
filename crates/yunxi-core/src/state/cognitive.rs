@@ -399,6 +399,7 @@ impl StateChange {
 pub struct CognitiveState {
     affect: AffectState,
     relation: Option<RelationState>,
+    person_owner: Option<PersonStateOwner>,
     attention: AttentionState,
     load: CognitiveLoad,
     working: WorkingState,
@@ -408,6 +409,13 @@ pub struct CognitiveState {
     /// 这里是"这一趟任务试过什么"（任务终态即丢）。两者都不是基础设施，所以都在
     /// 聚合里；端口、账本、调度器在聚合外。
     tasks: HashMap<EventId, PlannerWorkingMemory>,
+}
+
+/// The identity behind the loaded pair, including people without a relation row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PersonStateOwner {
+    pub person_id: PersonId,
+    pub conversation_id: Option<ConversationId>,
 }
 
 impl CognitiveState {
@@ -420,6 +428,7 @@ impl CognitiveState {
         Self {
             affect,
             relation: None,
+            person_owner: None,
             attention: AttentionState::default(),
             load: CognitiveLoad::default(),
             working,
@@ -443,6 +452,24 @@ impl CognitiveState {
     #[must_use]
     pub const fn relation(&self) -> Option<RelationState> {
         self.relation
+    }
+
+    pub(crate) const fn person_owner(&self) -> Option<PersonStateOwner> {
+        self.person_owner
+    }
+
+    pub(crate) fn hydrate_person_state(
+        &mut self,
+        owner: Option<PersonStateOwner>,
+        affect: AffectState,
+        relation: Option<RelationState>,
+    ) {
+        self.person_owner = owner;
+        self.affect = affect;
+        self.relation = relation.filter(|state| {
+            owner.is_some_and(|owner| owner.person_id == state.person_id)
+                && state.validate().is_ok()
+        });
     }
 
     #[must_use]
@@ -543,11 +570,14 @@ impl CognitiveState {
     /// 它**不是一次演化**，所以不产生 [`StateChange`]。端口仍然是持久化的 owner，
     /// 聚合是这一轮的工作副本——两者分工与 `Core 定判据、宿主落库` 同一条规矩。
     pub fn hydrate_affect(&mut self, affect: AffectState) {
+        // An unscoped replacement cannot inherit the preceding turn's identity.
+        self.person_owner = None;
         self.affect = affect;
     }
 
     /// 注水：把端口里读回来的关系取回聚合。
     pub fn hydrate_relation(&mut self, relation: Option<RelationState>) {
+        self.person_owner = None;
         self.relation = relation.filter(|state| state.validate().is_ok());
     }
 
@@ -614,6 +644,17 @@ impl CognitiveState {
         let conversations_removed = self
             .working
             .purge_person_domain(person_id, conversation_ids)?;
+        if self.person_owner.is_some_and(|owner| {
+            owner.person_id == person_id
+                || owner
+                    .conversation_id
+                    .is_some_and(|id| conversation_ids.contains(&id))
+        }) || self
+            .relation
+            .is_some_and(|state| state.person_id == person_id)
+        {
+            self.hydrate_person_state(None, AffectState::default(), None);
+        }
         self.load.advance(now, StateCause::Erasure, Duration::ZERO);
         Ok(PurgeOutcome {
             conversations_removed,
@@ -631,6 +672,13 @@ impl CognitiveState {
         now: DateTime<Utc>,
     ) -> Result<PurgeOutcome, WorkingStateError> {
         let conversations_removed = self.working.purge_conversation_domains(conversation_ids)?;
+        if self
+            .person_owner
+            .and_then(|owner| owner.conversation_id)
+            .is_some_and(|id| conversation_ids.contains(&id))
+        {
+            self.hydrate_person_state(None, AffectState::default(), None);
+        }
         self.load.advance(now, StateCause::Erasure, Duration::ZERO);
         Ok(PurgeOutcome {
             conversations_removed,
@@ -1125,6 +1173,68 @@ mod tests {
         Utc.timestamp_opt(1_700_000_000 + seconds, 0)
             .single()
             .expect("valid fixture timestamp")
+    }
+
+    #[test]
+    fn erasure_clears_only_the_matching_person_snapshot_even_without_a_relation() -> TestResult {
+        let person = PersonId::new();
+        let other = PersonId::new();
+        let conversation = ConversationId::new();
+        let unrelated = ConversationId::new();
+        let owner = PersonStateOwner {
+            person_id: person,
+            conversation_id: Some(conversation),
+        };
+        let affect = AffectState {
+            valence: 0.8,
+            ..AffectState::default()
+        };
+        for relation in [None, Some(RelationState::new(person))] {
+            for (erased_person, conversations, clears) in [
+                (Some(person), vec![], true),
+                (Some(other), vec![], false),
+                (Some(other), vec![conversation], true),
+                (None, vec![conversation], true),
+                (None, vec![unrelated], false),
+            ] {
+                let mut state = CognitiveState::with_defaults()?;
+                state.hydrate_person_state(Some(owner), affect, relation);
+                if let Some(person) = erased_person {
+                    state.purge_person(person, &conversations, at(1))?;
+                } else {
+                    state.purge_conversations(&conversations, at(1))?;
+                }
+                if clears {
+                    assert_eq!(state.person_owner(), None);
+                    assert_eq!(state.affect(), AffectState::default());
+                    assert_eq!(state.relation(), None);
+                } else {
+                    assert_eq!(state.person_owner(), Some(owner));
+                    assert_eq!(state.affect(), affect);
+                    assert_eq!(state.relation(), relation);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_hydration_cannot_inherit_a_person_identity() -> TestResult {
+        let owner = PersonStateOwner {
+            person_id: PersonId::new(),
+            conversation_id: Some(ConversationId::new()),
+        };
+        for replace_affect in [false, true] {
+            let mut state = CognitiveState::with_defaults()?;
+            state.hydrate_person_state(Some(owner), AffectState::default(), None);
+            if replace_affect {
+                state.hydrate_affect(AffectState::default());
+            } else {
+                state.hydrate_relation(None);
+            }
+            assert_eq!(state.person_owner(), None);
+        }
+        Ok(())
     }
 
     /// 一条入站消息：先建事件体（`StateInput::Message` 要借它），再包成世界事件。

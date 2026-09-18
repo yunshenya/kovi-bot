@@ -1654,14 +1654,26 @@ impl CognitiveRuntime {
 
     /// 维护节拍：衰减、过期、清理、陈旧状态。
     async fn tick_maintenance(&mut self, report: &mut crate::TickReport, now: DateTime<Utc>) {
-        // ① 衰减：把"过了多久"交回认知状态自己演进（情绪漂移、关系漂移都吃它）。
-        //    在此之前，`StateInput::Elapsed` 在生产路径上**没有任何生产者**——
-        //    她只有收到消息时才变，安静的时候状态是冻住的。
+        // Store-backed state already owns its drift clock. The maintenance
+        // interval may include time before this person's last write.
         let elapsed = now
             .signed_duration_since(self.ticks.last_run_at(crate::TickKind::Maintenance))
             .to_std()
             .unwrap_or_default();
-        if !elapsed.is_zero() {
+        if self.cognitive.person_owner().is_some() {
+            let mut reducer = crate::StateReducer::new(
+                self.services.clone(),
+                &mut self.cognitive,
+                &self.affect_transition,
+            );
+            match reducer.refresh_person_state().await {
+                Ok(()) => report.note("decay: person state refreshed from stores"),
+                Err(failure) => report.note(format!(
+                    "decay: person state refresh pending ({})",
+                    failure.kind
+                )),
+            }
+        } else if !elapsed.is_zero() {
             match self.cognitive.apply(
                 crate::state::cognitive::StateInput::Elapsed { elapsed },
                 now,
@@ -4011,8 +4023,14 @@ impl CognitiveRuntime {
         let mut input = self.planner_input_with_person_state(event).await;
         // Replace both fields even for a newcomer or an unavailable store:
         // the previous person's working copy must not enter this turn.
-        self.cognitive.hydrate_affect(input.affect);
-        self.cognitive.hydrate_relation(input.relation);
+        self.cognitive.hydrate_person_state(
+            planner_person_id(&input).map(|person_id| crate::state::cognitive::PersonStateOwner {
+                person_id,
+                conversation_id: input.event.scope().conversation_id(),
+            }),
+            input.affect,
+            input.relation,
+        );
         let mut reducer = crate::StateReducer::new(
             self.services.clone(),
             &mut self.cognitive,
@@ -4035,12 +4053,7 @@ impl CognitiveRuntime {
 
     async fn planner_input_with_person_state(&self, event: WorldEvent) -> PlannerInput {
         let mut input = self.planner_input(event);
-        let person_id = event_person_id(&input.event)
-            .or_else(|| match input.event.scope() {
-                EventScope::Person { person_id } => Some(person_id),
-                _ => None,
-            })
-            .or_else(|| autonomous_direct_person(&input));
+        let person_id = planner_person_id(&input);
         if let Some(services) = self.services.as_ref()
             && let Some(person_id) = person_id
         {
@@ -4096,12 +4109,7 @@ impl CognitiveRuntime {
             return input;
         };
         let conversation_id = event.scope().conversation_id();
-        let person_id = event_person_id(&event)
-            .or_else(|| match event.scope() {
-                EventScope::Person { person_id } => Some(person_id),
-                _ => None,
-            })
-            .or_else(|| autonomous_direct_person(&input));
+        let person_id = planner_person_id(&input);
 
         let mut memories = Vec::new();
         let mut person_profile = Vec::new();
@@ -4795,6 +4803,15 @@ fn event_is_private_to(event: &WorldEvent, person_id: PersonId) -> bool {
         ),
         EventScope::Global | EventScope::Goal { .. } => false,
     }
+}
+
+fn planner_person_id(input: &PlannerInput) -> Option<PersonId> {
+    event_person_id(&input.event)
+        .or_else(|| match input.event.scope() {
+            EventScope::Person { person_id } => Some(person_id),
+            _ => None,
+        })
+        .or_else(|| autonomous_direct_person(input))
 }
 
 fn autonomous_direct_person(input: &PlannerInput) -> Option<PersonId> {
@@ -11623,6 +11640,13 @@ mod tests {
                 assert_eq!(input.relation, Some(expected.relation));
                 assert_eq!(runtime.cognitive.affect(), input.affect);
                 assert_eq!(runtime.cognitive.relation(), input.relation);
+                assert_eq!(
+                    runtime.cognitive.person_owner(),
+                    Some(crate::state::cognitive::PersonStateOwner {
+                        person_id: person,
+                        conversation_id: input.event.scope().conversation_id(),
+                    }),
+                );
             }
         }
     }
@@ -16058,6 +16082,16 @@ mod tests {
         assert_eq!(relations.get(person), Some(expected));
         assert_eq!(runtime.cognitive.relation(), Some(expected));
         assert_eq!(runtime.cognitive.affect(), committed_affect);
+        assert_eq!(
+            runtime.cognitive.person_owner(),
+            Some(crate::state::cognitive::PersonStateOwner {
+                person_id: person,
+                conversation_id: match error.scope {
+                    ExecutiveScope::Conversation { conversation_id } => Some(conversation_id),
+                    _ => unreachable!("a conversation expectation"),
+                },
+            }),
+        );
         let log = runtime.take_turn_transitions().join(" ");
         assert!(
             log.contains(&format!(
@@ -16723,10 +16757,149 @@ mod tests {
         );
     }
 
-    /// **安静久了，记忆里的东西反而更淡——衰减真的跑了。**
-    ///
-    /// 在此之前 `StateInput::Elapsed` 在生产路径上没有任何生产者：她只有收到消息
-    /// 时才变，安静的时候状态是冻住的。维护那一拍就是它现在的生产者。
+    #[tokio::test]
+    async fn maintenance_refreshes_owned_state_without_drifting_it_twice() {
+        for with_relation_store in [false, true] {
+            let person = PersonId::new();
+            let conversation = ConversationId::new();
+            let affects = Arc::new(TestAffectStore {
+                read_back_writes: true,
+                ..TestAffectStore::default()
+            });
+            let relations = Arc::new(RoundTripRelationStore::default());
+            let mut services = CoreServices::with_model(FakeModel).with_affect(affects.clone());
+            if with_relation_store {
+                services = services.with_relations(relations.clone());
+            }
+            let (_, mut runtime) =
+                CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                    .expect("runtime");
+            let event = direct_message(conversation, person);
+            runtime
+                .prepare_turn_input(event.clone())
+                .await
+                .expect("turn");
+            let projected_affect = AffectState {
+                valence: -0.7,
+                arousal: 0.8,
+                social_energy: 0.3,
+                curiosity: 0.9,
+            };
+            let projected_relation = RelationState {
+                tension: 0.6,
+                ..RelationState::new(person)
+            };
+            *affects.receipt.lock().expect("receipt") = Some(projected_affect);
+            relations.set(projected_relation);
+            drop(runtime.take_turn_transitions());
+
+            for hours in [13, 26] {
+                let reports = runtime
+                    .run_due_ticks(Utc::now() + chrono::Duration::hours(hours))
+                    .await;
+                assert!(reports.iter().any(|report| {
+                    report
+                        .lines()
+                        .iter()
+                        .any(|line| line.what == "decay: person state refreshed from stores")
+                }));
+                assert_eq!(runtime.cognitive.affect(), projected_affect);
+                assert_eq!(
+                    runtime.cognitive.relation(),
+                    with_relation_store.then_some(projected_relation),
+                );
+                assert_eq!(
+                    runtime.cognitive.person_owner(),
+                    Some(crate::state::cognitive::PersonStateOwner {
+                        person_id: person,
+                        conversation_id: Some(conversation),
+                    }),
+                );
+            }
+            assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+            assert!(
+                affects
+                    .reads
+                    .lock()
+                    .expect("reads")
+                    .iter()
+                    .all(|id| *id == person)
+            );
+            let input = runtime.planner_input_with_context(event).await;
+            assert_eq!(runtime.cognitive.affect(), input.affect);
+            assert_eq!(runtime.cognitive.relation(), input.relation);
+            let log = runtime.take_turn_transitions().join(" ");
+            assert!(!log.contains("affect[elapsed]"), "{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_maintenance_refresh_keeps_the_whole_owned_snapshot() {
+        for fail_affect in [false, true] {
+            let person = PersonId::new();
+            let affects = Arc::new(TestAffectStore {
+                read_back_writes: true,
+                ..TestAffectStore::default()
+            });
+            let relations = Arc::new(RoundTripRelationStore::default());
+            let (_, mut runtime) = CognitiveRuntime::new_with_services(
+                RuntimeConfig::default(),
+                CoreServices::with_model(FakeModel)
+                    .with_affect(affects.clone())
+                    .with_relations(relations.clone()),
+            )
+            .expect("runtime");
+            runtime
+                .prepare_turn_input(direct_message(ConversationId::new(), person))
+                .await
+                .expect("turn");
+            let before = (
+                runtime.cognitive.person_owner(),
+                runtime.cognitive.affect(),
+                runtime.cognitive.relation(),
+            );
+            let projected_affect = AffectState {
+                valence: 0.8,
+                ..AffectState::default()
+            };
+            let projected_relation = RelationState {
+                familiarity: 0.7,
+                ..RelationState::new(person)
+            };
+            *affects.receipt.lock().expect("receipt") = Some(projected_affect);
+            relations.set(projected_relation);
+            affects.fail_reads.store(fail_affect, Ordering::SeqCst);
+            relations.fail_reads.store(!fail_affect, Ordering::SeqCst);
+            let reports = runtime
+                .run_due_ticks(Utc::now() + chrono::Duration::hours(13))
+                .await;
+            assert_eq!(
+                (
+                    runtime.cognitive.person_owner(),
+                    runtime.cognitive.affect(),
+                    runtime.cognitive.relation(),
+                ),
+                before,
+            );
+            assert!(reports.iter().any(|report| {
+                report
+                    .lines()
+                    .iter()
+                    .any(|line| line.what.contains("person state refresh pending"))
+            }));
+            affects.fail_reads.store(false, Ordering::SeqCst);
+            relations.fail_reads.store(false, Ordering::SeqCst);
+            runtime
+                .run_due_ticks(Utc::now() + chrono::Duration::hours(26))
+                .await;
+            assert_eq!(runtime.cognitive.person_owner(), before.0);
+            assert_eq!(runtime.cognitive.affect(), projected_affect);
+            assert_eq!(runtime.cognitive.relation(), Some(projected_relation));
+            assert_eq!(affects.updates.lock().expect("writes").len(), 1);
+        }
+    }
+
+    /// A bare, unscoped in-memory state has no storage clock to refresh.
     #[tokio::test]
     async fn maintenance_decays_what_nothing_has_touched() {
         let (_handle, mut runtime) = CognitiveRuntime::new_with_services(

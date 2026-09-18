@@ -280,6 +280,19 @@ impl PendingPredictionMiss {
     }
 }
 
+fn prediction_owner(
+    person_id: PersonId,
+    error: &crate::PredictionError,
+) -> crate::state::cognitive::PersonStateOwner {
+    crate::state::cognitive::PersonStateOwner {
+        person_id,
+        conversation_id: match error.scope {
+            crate::ExecutiveScope::Conversation { conversation_id } => Some(conversation_id),
+            _ => None,
+        },
+    }
+}
+
 /// 取消目标时，最多扫这个主人的多少条未结之事去找那条跟踪条。
 ///
 /// 端口没有"按去重键查"的方法，所以这里是线性扫；一个主人手上同时活着的未结之事
@@ -358,6 +371,36 @@ impl<'a> StateReducer<'a> {
     #[must_use]
     pub fn into_changes(self) -> Vec<crate::StateChange> {
         self.changes
+    }
+
+    /// Stores project their own elapsed time. Refresh the whole owned pair
+    /// atomically in memory; a scheduler interval is not a persistence clock.
+    pub(crate) async fn refresh_person_state(&mut self) -> Result<(), StateUpdateFailure> {
+        let Some(owner) = self.cognitive.person_owner() else {
+            return Ok(());
+        };
+        let services = self.services.clone().ok_or_else(|| {
+            StateUpdateFailure::new("person_state_refresh", "Core services are unavailable", 0)
+        })?;
+        let affect = services
+            .affect
+            .get(owner.person_id)
+            .await
+            .map_err(|error| StateUpdateFailure::new("affect_refresh", error.to_string(), 0))?;
+        let relation = match services.relations.get(owner.person_id).await {
+            Ok(relation) => relation,
+            Err(crate::RelationStoreError::Unavailable) => None,
+            Err(error) => {
+                return Err(StateUpdateFailure::new(
+                    "relation_refresh",
+                    error.to_string(),
+                    0,
+                ));
+            }
+        };
+        self.cognitive
+            .hydrate_person_state(Some(owner), affect, relation);
+        Ok(())
     }
 
     /// Observe intrinsic interaction effects independently of reply/planner gates.
@@ -534,7 +577,11 @@ impl<'a> StateReducer<'a> {
                     StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
                 })?;
             pending.affect_committed = true;
-            self.cognitive.hydrate_relation(relationship);
+            self.cognitive.hydrate_person_state(
+                Some(prediction_owner(person_id, &pending.error)),
+                current,
+                relationship,
+            );
             self.changes.extend(self.cognitive.record_committed_affect(
                 current,
                 confirmed,
@@ -564,7 +611,11 @@ impl<'a> StateReducer<'a> {
                                 applied,
                             )
                         })?;
-                self.cognitive.hydrate_relation(relationship);
+                self.cognitive.hydrate_person_state(
+                    Some(prediction_owner(person_id, &pending.error)),
+                    current_affect,
+                    relationship,
+                );
                 if let Some(confirmed) = confirmed {
                     self.changes
                         .extend(self.cognitive.record_committed_relation(
@@ -573,12 +624,19 @@ impl<'a> StateReducer<'a> {
                             Utc::now(),
                         ));
                 } else {
-                    self.cognitive.hydrate_relation(None);
+                    self.cognitive.hydrate_person_state(
+                        Some(prediction_owner(person_id, &pending.error)),
+                        current_affect,
+                        None,
+                    );
                 }
             } else {
-                self.cognitive.hydrate_relation(None);
+                self.cognitive.hydrate_person_state(
+                    Some(prediction_owner(person_id, &pending.error)),
+                    current_affect,
+                    None,
+                );
             }
-            self.cognitive.hydrate_affect(current_affect);
             pending.relation_committed = true;
         }
         Ok(())
