@@ -191,8 +191,9 @@ pub use crate::perception::event::{
 };
 pub use crate::state::cognitive::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
-    MAX_TRANSITION_DESCRIBE_CHARS, PurgeOutcome, StateCause, StateChange, StateInput,
-    StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate, transition,
+    MAX_TRANSITION_DESCRIBE_CHARS, PersonStateBase, PersonStateProposal, PurgeOutcome, StateCause,
+    StateChange, StateInput, StateTransition, StateTransitionError, TaskChangeKind, TaskUpdate,
+    transition,
 };
 pub use crate::state::tick::{
     ActivityState, TickBudget, TickError, TickKind, TickReport, TickScheduler, TickSpend,

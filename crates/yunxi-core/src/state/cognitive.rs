@@ -16,12 +16,17 @@
 //!
 //! **状态更新的合法路径**：
 //!
-//! 1. [`CognitiveState::apply`] / [`transition`]——一次**演化**，产出
-//!    [`StateChange`] 记录，说明"发生了什么、把哪一项从什么改成了什么"；
-//! 2. `hydrate_*`——一次**注水**，把端口里读回来的权威值取回聚合。它不产生
+//! 1. [`CognitiveState::propose_person_state`]——**演化的唯一算法所在地**：一条
+//!    [`StateInput`] 在「她自己那份状态」（情绪 + 关系）上提出什么改动，只在这里
+//!    回答一次。它只算，不落库、不改聚合。
+//! 2. [`CognitiveState::apply`] / [`transition`]——内存路径的一次**演化**：拿上一条
+//!    算出来的意图落到聚合上，产出 [`StateChange`] 记录，说明"发生了什么、把哪一项
+//!    从什么改成了什么"；
+//! 3. `hydrate_*`——一次**注水**，把端口里读回来的权威值取回聚合。它不产生
 //!    `StateChange`，因为它不是演化。
-//! 3. `record_committed_*`——仅供 reducer 接收持久化成功的回执，同步工作副本并
-//!    记录演化的实际变更及其来源；失败的写入不能走这条路。
+//! 4. `record_committed_*`——**落库路径**的收口：`StateReducer` 拿第 1 步的意图去写
+//!    端口，再按**回执**同步工作副本并记录实际变更及其来源；失败的写入不能走这条路。
+//!    两条路径共用第 1 步，所以它们不可能"各算一套、慢慢漂开"。
 //!
 //! 聚合的字段是私有的，外部只能读。
 //!
@@ -33,11 +38,13 @@
 //!
 //! # 复用的是既有演化，不是新写一套
 //!
-//! 每一支迁移都直接调用已经成熟的那个函数：时间流逝走
-//! [`crate::drift_affect_state_with`] 与 [`crate::drift_relation_state`]，
+//! [`CognitiveState::propose_person_state`] 每一支都直接调用已经成熟的那个函数：
 //! 消息结构走 [`crate::evolve_interaction_state`]，语义线索走
-//! [`crate::apply_interaction_cues`]，事件观察走 [`WorkingState::observe`]。
-//! 这一层只负责"什么时候按顺序调用它们、以及把结果记下来"。
+//! [`crate::apply_interaction_cues`]，情绪各支走 [`AffectTransition::evolve`]，
+//! 预测误差的关系那一半走 `prediction_tension_nudge`；时间流逝走
+//! [`crate::drift_affect_state_with`] 与 [`crate::drift_relation_state`]，事件观察走
+//! [`WorkingState::observe`]。这一层只负责"什么时候按什么顺序调用它们、以及把结果
+//! 记下来"。
 
 use crate::executive::plan::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, InteractionCueValidationError,
@@ -243,6 +250,17 @@ pub enum StateInput<'a> {
     /// 这一格只有总量读数。门槛与映射都在 [`AffectTransition`] 的参数表里，
     /// 这里只负责把读数递进去。
     PredictionPressure { pressure: f32 },
+    /// 她自己（模型）提出的情绪更新。
+    ///
+    /// 它**不是**"把情绪设成这个值"，而是一次有界的靠拢：走同一条混合公式，
+    /// 于是它和别的动因是相加关系，而不是"后者盖前者"。
+    ///
+    /// 判据表随输入带进来，与 [`Self::PredictionMiss`] 同一个理由：它是**这次输入的
+    /// 属性**，不是聚合的状态。
+    Deliberate {
+        affect: AffectState,
+        transition: AffectTransition,
+    },
     SetTopic {
         conversation_id: ConversationId,
         topic: &'a str,
@@ -264,8 +282,68 @@ impl StateInput<'_> {
             Self::Cues { .. } => StateCause::Cues,
             Self::PredictionMiss { .. } => StateCause::Prediction,
             Self::PredictionPressure { .. } => StateCause::Prediction,
+            Self::Deliberate { .. } => StateCause::Proposal,
             Self::SetTopic { .. } | Self::ResolveOpenLoop { .. } => StateCause::Proposal,
         }
+    }
+}
+
+/// 一次演化落在**哪一份**「她自己那份状态」上。
+///
+/// 为什么显式传、而不是让算法直接读聚合自己：两条路的基态来源本来就不一样。
+/// 内存路径（[`CognitiveState::apply`]）用聚合当前值；落库路径必须用**此刻端口里
+/// 那一份**——语义理解可能在别的证据到账之后才回来，拿回合开始时的快照当基态，
+/// 会把中间到账的那几笔抹掉（见 `StateReducer::apply_cues`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PersonStateBase {
+    /// 情绪基态。
+    pub affect: AffectState,
+    /// 关系基态；`None` 表示这一轮没有落点人。
+    pub relation: Option<RelationState>,
+}
+
+/// 一条输入对「她自己那份状态」提出的改动：**意图，不是已落库的事实**。
+///
+/// 它只回答"从什么变成什么"，不碰端口、不改聚合。落库由 `StateReducer` 做，
+/// 写成功之后再由**回执**调 `record_committed_*` 收口——所以库里那一份永远是权威，
+/// 而两条路径（内存 / 落库）用的是同一个 [`CognitiveState::propose_person_state`]。
+///
+/// `Some` 的语义是"这条输入要写这一格"（落库路径据此决定发不发这一次写），
+/// 不是"这一格真的变了"；前后相等的格子照样是 `Some`，只是不产生 [`StateChange`]。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PersonStateProposal {
+    /// 这条输入的动因（写进 [`StateChange`]）。
+    pub cause: StateCause,
+    /// 情绪：`(before, after)`。
+    pub affect: Option<(AffectState, AffectState)>,
+    /// 关系：`(before, after)`。
+    ///
+    /// `before` 一定与 `after` 是**同一个人**：拿聚合里别人的那一行当改前值，
+    /// 会记下一次并不存在的迁移。
+    pub relation: Option<(RelationState, RelationState)>,
+}
+
+impl PersonStateProposal {
+    /// 这条输入一格都不动。
+    #[must_use]
+    pub const fn none(cause: StateCause) -> Self {
+        Self {
+            cause,
+            affect: None,
+            relation: None,
+        }
+    }
+
+    /// 这条输入要写情绪那一格。
+    #[must_use]
+    pub const fn writes_affect(&self) -> bool {
+        self.affect.is_some()
+    }
+
+    /// 这条输入要写关系那一格。
+    #[must_use]
+    pub const fn writes_relation(&self) -> bool {
+        self.relation.is_some()
     }
 }
 
@@ -733,6 +811,166 @@ impl CognitiveState {
         }
     }
 
+    /// **演化算法的唯一所在地。**
+    ///
+    /// 一条输入在「她自己那份状态」（情绪 + 关系）上提出什么改动，只在这里回答一次：
+    /// 内存路径（[`Self::apply`]）拿它的结果改聚合，落库路径（`StateReducer`）拿它的
+    /// 结果写端口。于是"两条路各写一套、慢慢漂开"在结构上不再可能——要盯的判据是
+    /// 这一个函数，而不是两处各自的结果。
+    ///
+    /// 它**只算**：不碰端口、不改聚合、不推进负载。`Some` 的语义是"这条输入要写这一
+    /// 格"，前后相等也照样是 `Some`（那只说明这一次写没有产生变化，不代表这一步不该
+    /// 发生）；落库路径据此决定发不发那一次写。
+    ///
+    /// 不在这条通道上的输入原样返回 [`PersonStateProposal::none`]。这里**不留 `_`
+    /// 兜底**：新增一个变体时编译器会拦在这里，逼着人当场判一遍"它动的是不是她自己
+    /// 那份状态"。
+    pub fn propose_person_state(
+        &self,
+        input: StateInput<'_>,
+        base: PersonStateBase,
+    ) -> Result<PersonStateProposal, StateTransitionError> {
+        let cause = input.cause();
+        match input {
+            StateInput::Message { message } => {
+                let evolution = evolve_interaction_state(message, base.relation, base.affect);
+                Ok(PersonStateProposal {
+                    cause,
+                    affect: Some((base.affect, evolution.affect)),
+                    // 之前没有关系时，"改前"要如实写成那个人的零值，不能拿"改后"顶替，
+                    // 也不能拿聚合里**别人**的那一行顶替——那会记下一次并不存在的迁移。
+                    relation: Some((
+                        base.relation
+                            .filter(|state| state.person_id == evolution.relation.person_id)
+                            .unwrap_or_else(|| RelationState::new(evolution.relation.person_id)),
+                        evolution.relation,
+                    )),
+                })
+            }
+            StateInput::Cues { person_id, cues } => {
+                let evolution = apply_interaction_cues(person_id, base.relation, base.affect, cues)
+                    .map_err(StateTransitionError::Cue)?;
+                // 这条通道**只改情绪**（见 `apply_interaction_cues` 的文档）：关系那五维
+                // 各自只有一个写者，语义 cues 不在其中，所以这里不产出关系那一格。
+                Ok(PersonStateProposal {
+                    cause,
+                    affect: Some((base.affect, evolution.affect)),
+                    relation: None,
+                })
+            }
+            StateInput::PredictionMiss {
+                error,
+                person_id,
+                transition,
+            } => {
+                // **域内解释分两步：先问这个域许碰什么，再问碰多少。**
+                // 第一步就是下面那两个 `moves_*` 闸门；它才是"预测误差不是全局扣分器"
+                // 的落点——叫的工具没回话，不该改她的心情，也不该改她跟谁的关系。
+                let affect = if error.domain.moves_affect() {
+                    let relationship = person_id.and_then(|person_id| {
+                        base.relation
+                            .filter(|relation| relation.person_id == person_id)
+                    });
+                    Some((
+                        base.affect,
+                        transition.evolve(
+                            base.affect,
+                            &[AffectInfluence::PredictionMiss {
+                                error,
+                                relationship,
+                            }],
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                let relation = if error.domain.moves_relation() {
+                    base.relation
+                        .filter(|relation| person_id == Some(relation.person_id))
+                        .map(|relation| {
+                            // **方向的符号要翻一次。** 误差里 `direction < 0` 是"比预期差"，
+                            // 而关系证据里 `> 0` 才是"不友好"（见 `relation_evidence_nudge`
+                            // 的符号约定）。两套约定各自都对，直接相乘会让"等的人没来"变成
+                            // 一次温暖——所以共享的 prediction_tension_nudge 必须显式取反，
+                            // 并由单测钉住。
+                            //
+                            // 只动张力，不动好感与信任：一条没被兑现的预期是"这件事还悬着"
+                            // 的证据，不是"这个人有恶意"的证据。让迟到压低信任，会让"他很忙"
+                            // 与"他不在乎"变得无法区分——那是另一个判据的事。
+                            let nudge =
+                                crate::state::relation::prediction_tension_nudge(error, relation);
+                            let mut next = relation;
+                            if let Some(pull) = nudge.tension {
+                                next.tension = pull.apply(relation.tension);
+                            }
+                            (relation, next)
+                        })
+                } else {
+                    None
+                };
+                Ok(PersonStateProposal {
+                    cause,
+                    affect,
+                    relation,
+                })
+            }
+            StateInput::PredictionPressure { pressure } => Ok(PersonStateProposal {
+                cause,
+                affect: Some((
+                    base.affect,
+                    AffectTransition::default().evolve(
+                        base.affect,
+                        &[AffectInfluence::UnsettledPressure { pressure }],
+                    ),
+                )),
+                relation: None,
+            }),
+            StateInput::Deliberate { affect, transition } => Ok(PersonStateProposal {
+                cause,
+                affect: Some((
+                    base.affect,
+                    transition.evolve(base.affect, &[AffectInfluence::Deliberate(affect)]),
+                )),
+                relation: None,
+            }),
+            StateInput::Elapsed { .. }
+            | StateInput::Event { .. }
+            | StateInput::SetTopic { .. }
+            | StateInput::ResolveOpenLoop { .. } => Ok(PersonStateProposal::none(cause)),
+        }
+    }
+
+    /// 内存路径的收口：把 [`Self::propose_person_state`] 算出来的意图落到聚合上。
+    ///
+    /// 落库路径**不用它**——那边以端口**回执**为准（`record_committed_*`）：库可能不
+    /// 照单全收（它会保留证据拥有的那几列），只有回执才算数。
+    fn apply_person_state_proposal(
+        &mut self,
+        proposal: PersonStateProposal,
+        changes: &mut Vec<StateChange>,
+    ) {
+        if let Some((before, after)) = proposal.affect {
+            self.affect = after;
+            if before != after {
+                changes.push(StateChange::Affect {
+                    cause: proposal.cause,
+                    before,
+                    after,
+                });
+            }
+        }
+        if let Some((before, after)) = proposal.relation {
+            self.relation = Some(after);
+            if before != after {
+                changes.push(StateChange::Relation {
+                    cause: proposal.cause,
+                    before,
+                    after,
+                });
+            }
+        }
+    }
+
     fn step(
         &mut self,
         input: StateInput<'_>,
@@ -797,126 +1035,22 @@ impl CognitiveState {
                 working_update = Some(update);
                 Duration::ZERO
             }
-            StateInput::Message { message } => {
-                let before_affect = self.affect;
-                let before_relation = self.relation;
-                let evolution = evolve_interaction_state(message, self.relation, self.affect);
-                self.affect = evolution.affect;
-                self.relation = Some(evolution.relation);
-                if self.affect != before_affect {
-                    changes.push(StateChange::Affect {
-                        cause,
-                        before: before_affect,
-                        after: self.affect,
-                    });
-                }
-                if before_relation != self.relation {
-                    // 之前没有关系时，"改前"要如实写成那个人的零值，不能拿"改后"
-                    // 顶替——否则这条记录会显示成一次没有变化的迁移。
-                    changes.push(StateChange::Relation {
-                        cause,
-                        before: before_relation
-                            .unwrap_or_else(|| RelationState::new(evolution.relation.person_id)),
-                        after: evolution.relation,
-                    });
-                }
-                Duration::ZERO
-            }
-            StateInput::Cues { person_id, cues } => {
-                let before_affect = self.affect;
-                let before_relation = self.relation;
-                let evolution = apply_interaction_cues(person_id, self.relation, self.affect, cues)
-                    .map_err(StateTransitionError::Cue)?;
-                self.affect = evolution.affect;
-                // 这条通道**只改情绪**（见 `apply_interaction_cues` 的文档）：
-                // 关系那五维各自只有一个写者，语义 cues 不在其中。
-                if self.affect != before_affect {
-                    changes.push(StateChange::Affect {
-                        cause,
-                        before: before_affect,
-                        after: self.affect,
-                    });
-                }
-                debug_assert_eq!(
-                    before_relation, self.relation,
-                    "语义 cues 不该改关系：那是结构演化与证据 delta 的职责"
-                );
-                Duration::ZERO
-            }
-            StateInput::PredictionPressure { pressure } => {
-                let before = self.affect;
-                let tuning = AffectTransition::default();
-                self.affect = tuning.evolve(
-                    self.affect,
-                    &[AffectInfluence::UnsettledPressure { pressure }],
-                );
-                if self.affect != before {
-                    changes.push(StateChange::Affect {
-                        cause,
-                        before,
-                        after: self.affect,
-                    });
-                }
-                Duration::ZERO
-            }
-            StateInput::PredictionMiss {
-                error,
-                person_id,
-                transition,
-            } => {
-                // **域内解释分两步：先问这个域许碰什么，再问碰多少。**
-                // 第一步就是下面那两个 `moves_*` 闸门；它才是"预测误差不是全局
-                // 扣分器"的落点——叫的工具没回话，不该改她的心情，也不该改她跟
-                // 谁的关系。
-                if error.domain.moves_affect() {
-                    let relationship = person_id.and_then(|person_id| {
-                        self.relation
-                            .filter(|relation| relation.person_id == person_id)
-                    });
-                    let before = self.affect;
-                    let next = transition.evolve(
-                        self.affect,
-                        &[AffectInfluence::PredictionMiss {
-                            error,
-                            relationship,
-                        }],
-                    );
-                    if next != before {
-                        self.affect = next;
-                        changes.push(StateChange::Affect {
-                            cause,
-                            before,
-                            after: next,
-                        });
-                    }
-                }
-                if error.domain.moves_relation()
-                    && let Some(relation) = self.relation
-                    && person_id == Some(relation.person_id)
-                {
-                    // **方向的符号要翻一次。** 误差里 `direction < 0` 是"比预期差"，
-                    // 而关系证据里 `> 0` 才是"不友好"（见 `relation_evidence_nudge`
-                    // 的符号约定）。两套约定各自都对，直接相乘会让"等的人没来"变成
-                    // 一次温暖——所以共享的 prediction_tension_nudge 必须显式取反，
-                    // 并由单测钉住。
-                    //
-                    // 只动张力，不动好感与信任：一条没被兑现的预期是"这件事还悬着"
-                    // 的证据，不是"这个人有恶意"的证据。让迟到压低信任，会让"他很忙"
-                    // 与"他不在乎"变得无法区分——那是另一个判据的事。
-                    let nudge = crate::state::relation::prediction_tension_nudge(error, relation);
-                    let mut next = relation;
-                    if let Some(pull) = nudge.tension {
-                        next.tension = pull.apply(relation.tension);
-                    }
-                    if next != relation {
-                        self.relation = Some(next);
-                        changes.push(StateChange::Relation {
-                            cause,
-                            before: relation,
-                            after: next,
-                        });
-                    }
-                }
+            StateInput::Message { .. }
+            | StateInput::Cues { .. }
+            | StateInput::PredictionMiss { .. }
+            | StateInput::PredictionPressure { .. }
+            | StateInput::Deliberate { .. } => {
+                // **演化只有这一处实现。** 这一支不再自己算，而是问
+                // `propose_person_state` 要一份意图，再落到聚合上；落库路径
+                // 问的是同一个函数，只是改用**回执**收口。
+                let proposal = self.propose_person_state(
+                    input,
+                    PersonStateBase {
+                        affect: self.affect,
+                        relation: self.relation,
+                    },
+                )?;
+                self.apply_person_state_proposal(proposal, &mut changes);
                 Duration::ZERO
             }
             StateInput::SetTopic {
@@ -1508,6 +1642,101 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    /// **改动记录里的"改前"必须与"改后"是同一个人。**
+    ///
+    /// 聚合里留着 A 的关系时，B 的一条消息不该把 A 那一行当成自己的改前值——
+    /// 那会记下一次并不存在的迁移，而迁移记录是诊断面上唯一说得出"她为什么变成
+    /// 这样"的东西。这条判据走的是统一演化入口（`propose_person_state`）。
+    #[test]
+    fn a_message_never_borrows_another_persons_relation_as_its_before_value() -> TestResult {
+        let mut state = fresh();
+        let other = PersonId::new();
+        let sender = PersonId::new();
+        state.hydrate_relation(Some(RelationState {
+            person_id: other,
+            familiarity: 0.9,
+            affinity: 0.8,
+            trust: 0.7,
+            comfort: 0.6,
+            tension: 0.5,
+        }));
+        let (_, message) = inbound(sender, crate::identity::ConversationKind::Direct, "在吗");
+
+        let changes = state.apply(
+            StateInput::Message { message: &message },
+            at(1),
+            AffectTuning::default(),
+        )?;
+
+        let before = changes
+            .iter()
+            .find_map(|change| match change {
+                StateChange::Relation { before, .. } => Some(*before),
+                _ => None,
+            })
+            .expect("一条入站消息一定动关系");
+        assert_eq!(
+            before.person_id, sender,
+            "改前值必须属于这条消息的发信人，而不是聚合里恰好留着的那个人"
+        );
+        assert_eq!(
+            before,
+            RelationState::new(sender),
+            "之前没有这个人的关系时，改前要如实写成那个人的零值"
+        );
+        Ok(())
+    }
+
+    /// 统一演化入口对"这条输入要写哪几格"的回答，是落库路径决定发不发写操作的依据。
+    /// 语义线索只写情绪、时间流逝什么都不写——写错一格就是一次越界或一次多余落库。
+    #[test]
+    fn the_proposal_says_which_person_state_grids_an_input_writes() -> TestResult {
+        let state = fresh();
+        let sender = PersonId::new();
+        let (_, message) = inbound(sender, crate::identity::ConversationKind::Direct, "在吗");
+        let base = PersonStateBase {
+            affect: AffectState {
+                valence: -0.4,
+                arousal: 0.2,
+                social_energy: 0.5,
+                curiosity: 0.5,
+            },
+            relation: Some(RelationState::new(sender)),
+        };
+
+        let structural =
+            state.propose_person_state(StateInput::Message { message: &message }, base)?;
+        assert!(structural.writes_affect(), "结构信号要写情绪");
+        assert!(structural.writes_relation(), "结构信号要写关系");
+
+        let semantic = state.propose_person_state(
+            StateInput::Cues {
+                person_id: sender,
+                cues: InteractionCues {
+                    sentiment_valence: 0.7,
+                    sentiment_confidence: 1.0,
+                    ..InteractionCues::default()
+                },
+            },
+            base,
+        )?;
+        assert!(semantic.writes_affect(), "语义线索要写情绪");
+        assert!(
+            !semantic.writes_relation(),
+            "语义线索的写者名单里没有关系那五维"
+        );
+
+        let passive = state.propose_person_state(
+            StateInput::Elapsed {
+                elapsed: Duration::from_secs(60),
+            },
+            base,
+        )?;
+        assert!(!passive.writes_affect(), "时间流逝不在这里动情绪");
+        assert!(!passive.writes_relation(), "时间流逝不在这里动关系");
         Ok(())
     }
 

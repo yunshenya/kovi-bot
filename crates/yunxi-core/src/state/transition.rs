@@ -404,6 +404,9 @@ impl<'a> StateReducer<'a> {
     }
 
     /// Observe intrinsic interaction effects independently of reply/planner gates.
+    ///
+    /// 演化算法不在这里：它问 [`crate::CognitiveState::propose_person_state`] 要一份
+    /// 意图（与内存路径同一个函数），落库之后用**回执**收口。
     pub(crate) async fn observe_interaction(
         &mut self,
         input: &PlannerInput,
@@ -413,34 +416,42 @@ impl<'a> StateReducer<'a> {
         };
         match input.event.kind() {
             crate::WorldEventKind::MessageReceived(message) => {
-                let evolved =
-                    crate::evolve_interaction_state(message, input.relation, input.affect);
+                let proposal = self
+                    .cognitive
+                    .propose_person_state(
+                        crate::StateInput::Message { message },
+                        crate::PersonStateBase {
+                            affect: input.affect,
+                            relation: input.relation,
+                        },
+                    )
+                    .map_err(|error| StateUpdateFailure::new("affect", error.to_string(), 0))?;
                 let mut applied = 0;
-                if input.affect_read.is_writable() {
-                    let confirmed = services
-                        .affect
-                        .set(message.sender, evolved.affect)
-                        .await
-                        .map_err(|error| {
-                            StateUpdateFailure::new("affect", error.to_string(), applied)
-                        })?;
+                if input.affect_read.is_writable()
+                    && let Some((before, next)) = proposal.affect
+                {
+                    let confirmed =
+                        services
+                            .affect
+                            .set(message.sender, next)
+                            .await
+                            .map_err(|error| {
+                                StateUpdateFailure::new("affect", error.to_string(), applied)
+                            })?;
                     self.changes.extend(self.cognitive.record_committed_affect(
-                        input.affect,
+                        before,
                         confirmed,
                         crate::StateCause::Message,
                         Utc::now(),
                     ));
                     applied += 1;
                 }
-                if input.relation_read.is_writable() {
-                    let confirmed =
-                        services
-                            .relations
-                            .set(evolved.relation)
-                            .await
-                            .map_err(|error| {
-                                StateUpdateFailure::new("relation", error.to_string(), applied)
-                            })?;
+                if input.relation_read.is_writable()
+                    && let Some((_, next)) = proposal.relation
+                {
+                    let confirmed = services.relations.set(next).await.map_err(|error| {
+                        StateUpdateFailure::new("relation", error.to_string(), applied)
+                    })?;
                     self.changes
                         .extend(self.cognitive.record_committed_relation(
                             confirmed,
@@ -480,19 +491,30 @@ impl<'a> StateReducer<'a> {
         let current = services.affect.get(person_id).await.map_err(|error| {
             StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
         })?;
-        let evolved =
-            crate::apply_interaction_cues(person_id, None, current, cues).map_err(|error| {
+        let proposal = self
+            .cognitive
+            .propose_person_state(
+                crate::StateInput::Cues { person_id, cues },
+                crate::PersonStateBase {
+                    affect: current,
+                    relation: None,
+                },
+            )
+            .map_err(|error| {
                 StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
             })?;
+        let Some((before, next)) = proposal.affect else {
+            return Ok(0);
+        };
         let confirmed = services
             .affect
-            .set(person_id, evolved.affect)
+            .set(person_id, next)
             .await
             .map_err(|error| {
                 StateUpdateFailure::new("interaction_cues", error.to_string(), applied)
             })?;
         self.changes.extend(self.cognitive.record_committed_affect(
-            current,
+            before,
             confirmed,
             crate::StateCause::Cues,
             Utc::now(),
@@ -562,13 +584,30 @@ impl<'a> StateReducer<'a> {
             let current = services.affect.get(person_id).await.map_err(|error| {
                 StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
             })?;
-            let next = self.affect_transition.evolve(
-                current,
-                &[crate::AffectInfluence::PredictionMiss {
-                    error: &pending.error,
-                    relationship,
-                }],
-            );
+            // 演化算法仍然只有一处（`propose_person_state`）：这里只把它算出来的情绪
+            // 意图写进端口，再按回执收口。关系那一半走端口自己的**增量**接口
+            // （`relations.nudge`），不是整行回写，所以不走这条收口。
+            let proposal = self
+                .cognitive
+                .propose_person_state(
+                    crate::StateInput::PredictionMiss {
+                        error: &pending.error,
+                        person_id: Some(person_id),
+                        transition: *self.affect_transition,
+                    },
+                    crate::PersonStateBase {
+                        affect: current,
+                        relation: relationship,
+                    },
+                )
+                .map_err(|error| {
+                    StateUpdateFailure::new("prediction_affect", error.to_string(), applied)
+                })?;
+            let Some((before, next)) = proposal.affect else {
+                // 这个域不许碰情绪：没有要写的东西，这一步就算完成。
+                pending.affect_committed = true;
+                return Ok(());
+            };
             let confirmed = services
                 .affect
                 .set(person_id, next)
@@ -579,11 +618,11 @@ impl<'a> StateReducer<'a> {
             pending.affect_committed = true;
             self.cognitive.hydrate_person_state(
                 Some(prediction_owner(person_id, &pending.error)),
-                current,
+                before,
                 relationship,
             );
             self.changes.extend(self.cognitive.record_committed_affect(
-                current,
+                before,
                 confirmed,
                 crate::StateCause::Prediction,
                 Utc::now(),
@@ -733,9 +772,24 @@ impl<'a> StateReducer<'a> {
                         ));
                     }
                 };
-                let next = self
-                    .affect_transition
-                    .evolve(current, &[crate::AffectInfluence::Deliberate(*affect)]);
+                let proposal = self
+                    .cognitive
+                    .propose_person_state(
+                        crate::StateInput::Deliberate {
+                            affect: *affect,
+                            transition: *self.affect_transition,
+                        },
+                        crate::PersonStateBase {
+                            affect: current,
+                            relation: None,
+                        },
+                    )
+                    .map_err(|error| {
+                        StateUpdateFailure::new("affect", error.to_string(), applied_updates)
+                    })?;
+                let Some((before, next)) = proposal.affect else {
+                    return Ok(ApplyOutcome::Skipped);
+                };
                 let confirmed = services
                     .affect
                     .set(person_id, next)
@@ -744,7 +798,7 @@ impl<'a> StateReducer<'a> {
                         StateUpdateFailure::new("affect", error.to_string(), applied_updates)
                     })?;
                 self.changes.extend(self.cognitive.record_committed_affect(
-                    current,
+                    before,
                     confirmed,
                     crate::StateCause::Proposal,
                     Utc::now(),
