@@ -2,6 +2,7 @@ use crate::executive::arbiter::{
     ActOutcome, ActionArbiter, ActionPort, ActionResult, ExpressionOutcome,
 };
 mod invariants;
+mod wake;
 
 #[cfg(test)]
 pub(crate) use invariants::apply_event_action_idempotency;
@@ -47,6 +48,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+
+use wake::WakeRequestQueue;
+pub use wake::{WakeReason, WakeRequest};
 
 const MAX_EVENT_QUEUE_CAPACITY: usize = 4_096;
 const MAX_GOALS_PER_CONTEXT_OWNER: usize = 32;
@@ -95,6 +99,10 @@ const MAX_TICK_LOG: usize = 16;
 const MAX_TICK_OWNERS_REVIEWED: usize = 4;
 /// 最近见过的未结之事归属记多少个（有界）。
 const MAX_TICK_OWNERS: usize = 16;
+/// Offline thought pressure above this level asks the host to consider an
+/// autonomous turn. The request is not an expression decision: the host still
+/// checks routing and quotas, and the normal expression gate remains final.
+const WAKE_PRESSURE_THRESHOLD: f32 = 0.70;
 
 const MAX_EXPECTATION_SUBJECTS: usize = 512;
 /// 一轮最多列出多少条痕迹来找同一条。
@@ -302,9 +310,23 @@ pub enum RuntimeConfigError {
 pub struct RuntimeHandle {
     sender: mpsc::Sender<RuntimeCommand>,
     max_trace_depth: u8,
+    wake_requests: WakeRequestQueue,
 }
 
 impl RuntimeHandle {
+    /// Drain Core-originated wake signals. Draining claims each dedupe key once;
+    /// the host must acknowledge a request after it admits the corresponding
+    /// autonomous tick.
+    pub fn drain_wake_requests(&self) -> Vec<WakeRequest> {
+        self.wake_requests.drain(Utc::now())
+    }
+
+    /// Acknowledge a wake signal after the host has accepted its autonomous
+    /// conversation tick into the runtime queue.
+    pub fn acknowledge_wake_request(&self, dedupe_key: &str) {
+        self.wake_requests.acknowledge(dedupe_key);
+    }
+
     pub async fn submit(&self, event: WorldEvent) -> Result<Admission, SubmitError> {
         if let Err(error) = event.validate(self.max_trace_depth) {
             return Err(SubmitError::InvalidEvent { event, error });
@@ -692,6 +714,9 @@ pub struct CognitiveRuntime {
     /// 宿主那一侧（世界模型）的置信度读数的来源。
     world_confidence: Option<InstalledCalibrationSource>,
     thought_tuning: crate::ThoughtTuning,
+    /// Signals produced by offline cognition and claimed by the host through
+    /// [`RuntimeHandle::drain_wake_requests`].
+    wake_requests: WakeRequestQueue,
     /// 分时间尺度的认知节拍（见 [`crate::cognitive_tick`]）。**Runtime 只调度**：
     /// 决定该不该跑、跑得起跑不起，跑什么由各领域自己负责。
     ticks: crate::TickScheduler,
@@ -1072,10 +1097,12 @@ impl CognitiveRuntime {
             WorkingState::new(config.working_state)?,
         );
         let (sender, receiver) = mpsc::channel(config.event_queue_capacity);
+        let wake_requests = WakeRequestQueue::default();
         Ok((
             RuntimeHandle {
                 sender,
                 max_trace_depth: config.max_trace_depth,
+                wake_requests: wake_requests.clone(),
             },
             Self {
                 receiver,
@@ -1104,6 +1131,7 @@ impl CognitiveRuntime {
                 calibration_restored: false,
                 world_confidence: None,
                 thought_tuning: crate::ThoughtTuning::default(),
+                wake_requests,
                 ticks: crate::TickScheduler::new(config.ticks, Utc::now()),
                 tick_log: std::collections::VecDeque::new(),
                 offline_thoughts: OfflineThoughts::default(),
@@ -1768,7 +1796,7 @@ impl CognitiveRuntime {
         //    先按低成本的读法取一批记忆，再从它们与未结之事里折出念头，然后
         //    在深度上限/显著度门槛/条数额度三道闸门下**最多再往外想一层**。
         if budget.thoughts > 0
-            && let Some(thoughts) = self.think_offline(now, budget, spend).await
+            && let Some((thoughts, wake_request)) = self.think_offline(now, budget, spend).await
         {
             report.note(format!(
                 "thought: {} offline, deepest depth {}",
@@ -1779,6 +1807,9 @@ impl CognitiveRuntime {
                     .max()
                     .unwrap_or(0)
             ));
+            if let Some(wake_request) = wake_request {
+                report.note_wake_request(wake_request);
+            }
         }
     }
 
@@ -1898,7 +1929,7 @@ impl CognitiveRuntime {
         now: DateTime<Utc>,
         budget: crate::TickBudget,
         spend: &mut crate::TickSpend,
-    ) -> Option<crate::ThoughtSet> {
+    ) -> Option<(crate::ThoughtSet, Option<WakeRequest>)> {
         let services = self.services.as_ref()?;
         let owner = self.tick_owner()?;
         let scope = memory_scope_for_owner(owner);
@@ -1944,7 +1975,15 @@ impl CognitiveRuntime {
                 .insert(owner, thought.clone(), now, self.thought_tuning);
         }
         self.offline_thoughts.retain_alive(now);
-        Some(set)
+        let pressure = set.pressure(now, self.thought_tuning);
+        let wake_request = (pressure >= WAKE_PRESSURE_THRESHOLD)
+            .then(|| {
+                set.strongest(now, self.thought_tuning)
+                    .and_then(|thought| WakeRequest::from_thought(owner, thought, pressure, now))
+            })
+            .flatten()
+            .filter(|request| self.wake_requests.enqueue(request.clone(), now));
+        Some((set, wake_request))
     }
 
     /// 她名下还没做完的事（按最近见过的归属查，有界）。
@@ -3316,6 +3355,7 @@ impl CognitiveRuntime {
                     );
                     if result.is_ok() {
                         self.forget_pending_predictions(Some(person_id), &erasure_scopes(&owners));
+                        self.wake_requests.cancel_owners(&owners, Utc::now());
                     }
                     let _ = acknowledge.send(result);
                 }
@@ -3339,6 +3379,7 @@ impl CognitiveRuntime {
                     );
                     if result.is_ok() {
                         self.forget_pending_predictions(None, &erasure_scopes(&owners));
+                        self.wake_requests.cancel_owners(&owners, Utc::now());
                     }
                     let _ = acknowledge.send(result);
                 }
@@ -3369,6 +3410,13 @@ impl CognitiveRuntime {
     pub fn process_event(&mut self, event: WorldEvent) -> ProcessingOutcome {
         if let Err(error) = event.validate(self.max_trace_depth) {
             return ProcessingOutcome::RejectedEvent { event, error };
+        }
+        if let WorldEventKind::MessageReceived(message) = event.kind() {
+            let owners = [
+                crate::Owner::Conversation(message.conversation_id),
+                crate::Owner::Person(message.sender),
+            ];
+            self.wake_requests.cancel_owners(&owners, Utc::now());
         }
         // **只有外部动静算"她还在场"**：节拍事件是宿主叫她去维护自己的信号，
         // 把它也算成动静的话，她永远不会安静下来，Idle 那一档就永远进不去。

@@ -442,6 +442,9 @@ pub struct TickReport {
     lines: Vec<TickLine>,
     /// 这一拍为什么停下来了（预算用尽时说明是哪一项）。
     stopped_by_budget: Option<&'static str>,
+    /// Wake signals produced during this tick. The runtime queue is the
+    /// authoritative delivery path; this copy keeps the tick auditable.
+    wake_requests: Vec<crate::runtime::WakeRequest>,
 }
 
 impl TickReport {
@@ -455,12 +458,17 @@ impl TickReport {
             spend: TickSpend::default(),
             lines: Vec::new(),
             stopped_by_budget: None,
+            wake_requests: Vec::new(),
         }
     }
 
     /// 记一行"做了什么"。
     pub fn note(&mut self, what: impl Into<String>) {
         self.lines.push(TickLine { what: what.into() });
+    }
+
+    pub fn note_wake_request(&mut self, request: crate::runtime::WakeRequest) {
+        self.wake_requests.push(request);
     }
 
     pub fn finish(&mut self, now: DateTime<Utc>) {
@@ -500,6 +508,11 @@ impl TickReport {
     }
 
     #[must_use]
+    pub fn wake_requests(&self) -> &[crate::runtime::WakeRequest] {
+        &self.wake_requests
+    }
+
+    #[must_use]
     pub const fn stopped_by_budget(&self) -> Option<&'static str> {
         self.stopped_by_budget
     }
@@ -507,7 +520,7 @@ impl TickReport {
     /// 这一拍是不是什么都没做。
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.lines.is_empty() && self.stopped_by_budget.is_none()
+        self.lines.is_empty() && self.wake_requests.is_empty() && self.stopped_by_budget.is_none()
     }
 
     /// 一行可读账目，给日志与诊断面用。
