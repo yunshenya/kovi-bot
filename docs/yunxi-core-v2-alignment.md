@@ -8,8 +8,8 @@
 > - **🔀 图未区分**：图上画成一格的东西在代码里是两件不同的事，已按代码归位并在此登记。
 >
 > 过程与阶段拆分见 `docs/proactive-into-expression-plan.md`（上一轮）与
-> `docs/yunxi-core-v2-conformance-plan.md`（本轮正本）。结构库（189 → 201 模块）在
-> `~/normify-yunxi-core`，**0 error / 17 warning**，方向违规 0 条。
+> `docs/yunxi-core-v2-conformance-plan.md`（本轮正本）。结构库在 `~/normify-yunxi-core`
+> （**201 模块 / 160 叶子 / 462 API / 45 依赖**），**0 error / 17 warning**，方向违规 0 条。
 
 ---
 
