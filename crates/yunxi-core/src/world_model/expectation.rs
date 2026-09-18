@@ -101,13 +101,24 @@ impl ExpectedEventPattern {
                 _ => false,
             },
             Self::ToolCompleted { operation } => match event.kind() {
-                WorldEventKind::ToolCompleted(result) => {
-                    tool_batch_covers(&result.operation, &result.output, operation)
-                }
+                WorldEventKind::ToolCompleted(result) => tool_result_covers(
+                    &result.operation,
+                    &result.output,
+                    operation,
+                    ToolOutcome::Completed,
+                ),
                 _ => false,
             },
             Self::ToolFailed { operation } => match event.kind() {
                 WorldEventKind::ToolFailed(result) => &result.operation == operation,
+                // 一批里失败的那条也在信封里（信封本身是 `ToolCompleted`，
+                // 逐条 `status` 才是收场方式）。
+                WorldEventKind::ToolCompleted(result) => tool_result_covers(
+                    &result.operation,
+                    &result.output,
+                    operation,
+                    ToolOutcome::Failed,
+                ),
                 _ => false,
             },
             Self::ActionSucceeded { idempotency_key } => match event.kind() {
@@ -129,12 +140,25 @@ impl ExpectedEventPattern {
 /// 宿主工具的名字——所以不可能与真实工具名撞车。
 pub const TOOL_BATCH_OPERATION: &str = "core.tool_batch";
 
-/// 这次工具结果**有没有覆盖到**点名的那条工具。
+/// 一条工具结果是**怎么收场**的。
+///
+/// 单条结果由事件种类自己说（`ToolCompleted` / `ToolFailed`）；一批里的每一条则由
+/// 载荷里那个 `status` 说（[`serialize_tool_batch`](crate::runtime) 写的
+/// `"completed"` / `"failed"`）。两边必须是同一套口径，否则同一次失败会在"单工具轮"
+/// 与"多工具轮"里得到相反的记账——这正是本类型存在的理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolOutcome {
+    Completed,
+    Failed,
+}
+
+/// 这次工具结果**有没有覆盖到**点名的那条工具，**且收场方式与预期一致**。
 ///
 /// 两种情况算覆盖：
 ///
-/// 1. 结果本身就是那条工具；
-/// 2. 结果是一批工具的信封（[`TOOL_BATCH_OPERATION`]），而载荷里列出了那条工具。
+/// 1. 结果本身就是那条工具（单条结果的事件种类就是它的收场方式）；
+/// 2. 结果是一批工具的信封（[`TOOL_BATCH_OPERATION`]），而载荷里列出的那条工具
+///    **就是 `expected_outcome` 这种收场**。
 ///
 /// 第 2 种必须在这里解：载荷结构是 Core 自己定的（`serialize_tool_batch` 产出
 /// `{"results":[{"operation":…,"status":…}]}`），所以这不是"猜格式"。
@@ -142,25 +166,47 @@ pub const TOOL_BATCH_OPERATION: &str = "core.tool_batch";
 /// 少了它，多工具计划里每条派生预期都匹配不上那条聚合事件——**成功的工具会被记成
 /// 落空**：走 `Violated`/`Expired`，校准账本照记一次 `Missed`，情绪上再多吃一记
 /// 冤枉的预测误差。工具确实回话了，只是回在了信封里。
+///
+/// **只看 `operation` 不看 `status` 是反过来的错**：一批里失败的那条在载荷里写的是
+/// `status:"failed"`，只看名字就会把它**兑现成一次成功命中**——校准置信度被推高，
+/// 还产生一条正向的 confirmation 预测误差。同一批里的一成一败于是比单工具轮更"准"，
+/// 这是纯粹的记账错误，不是口径差异。解不出 `status`（载荷形状变了、或没见过的取值）
+/// **一律不算命中**：宁可记落空，也不许把不知道的事记成成功。
 #[must_use]
-fn tool_batch_covers(result_operation: &str, output: &str, expected: &str) -> bool {
+fn tool_result_covers(
+    result_operation: &str,
+    output: &str,
+    expected: &str,
+    expected_outcome: ToolOutcome,
+) -> bool {
     if result_operation == expected {
         return true;
     }
     if result_operation != TOOL_BATCH_OPERATION {
         return false;
     }
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(output) else {
-        return false;
-    };
+    batched_tool_outcome(output, expected) == Some(expected_outcome)
+}
+
+/// 一批工具的信封里，点名的那条工具**以什么状态**收场。
+///
+/// `None` = 载荷解不开、没列出这条工具、或它的 `status` 不是 Core 写的那两个取值
+/// 之一。三种都只能得出"不知道"，而不知道不算命中。
+#[must_use]
+fn batched_tool_outcome(output: &str, expected: &str) -> Option<ToolOutcome> {
+    let payload = serde_json::from_str::<serde_json::Value>(output).ok()?;
     payload
-        .get("results")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|results| {
-            results.iter().any(|entry| {
-                entry.get("operation").and_then(serde_json::Value::as_str) == Some(expected)
-            })
-        })
+        .get("results")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("operation").and_then(serde_json::Value::as_str) == Some(expected))
+        .and_then(
+            |entry| match entry.get("status").and_then(serde_json::Value::as_str) {
+                Some("completed") => Some(ToolOutcome::Completed),
+                Some("failed") => Some(ToolOutcome::Failed),
+                _ => None,
+            },
+        )
 }
 
 /// 一条预期"是关于什么的"的**可判定形态**。
@@ -370,6 +416,11 @@ mod tests {
     /// 只比字符串的话，多工具计划里每一条预期都匹配不上那条聚合事件——**成功的
     /// 工具被记成落空**：走 `Violated`/`Expired`，校准记一次冤枉的 `Missed`，
     /// 情绪上再多吃一记预测误差。
+    ///
+    /// **按收场方式分开兑现**：一批里成的那条兑现 `ToolCompleted`，败的那条兑现
+    /// `ToolFailed`。此前这条用例把 `status:"failed"` 的 `calculator` 也断言成
+    /// `ToolCompleted` 命中——那是把错行为钉成了预期，正是"实现错了、测试却是绿的"
+    /// 那个样本。
     #[test]
     fn a_tool_batch_envelope_covers_every_tool_inside_it() {
         let batch = |output: &str| {
@@ -390,15 +441,34 @@ mod tests {
             r#"{"results":[{"operation":"web.search","status":"completed"},{"operation":"calculator","status":"failed"}]}"#,
         );
 
-        for covered in ["web.search", "calculator"] {
-            assert!(
-                ExpectedEventPattern::ToolCompleted {
-                    operation: covered.to_owned(),
-                }
-                .matches(&envelope),
-                "{covered} 明明在这批里，必须算命中"
-            );
-        }
+        assert!(
+            ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&envelope),
+            "这批里成功的那条必须兑现成功预期"
+        );
+        assert!(
+            !ExpectedEventPattern::ToolCompleted {
+                operation: "calculator".to_owned(),
+            }
+            .matches(&envelope),
+            "这批里失败的那条不许兑现成功预期——否则校准置信度被推高、还多一条正向误差"
+        );
+        assert!(
+            ExpectedEventPattern::ToolFailed {
+                operation: "calculator".to_owned(),
+            }
+            .matches(&envelope),
+            "失败的那条要兑现失败预期，不能因为装在信封里就永远匹配不上"
+        );
+        assert!(
+            !ExpectedEventPattern::ToolFailed {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&envelope),
+            "成功的那条不该兑现失败预期"
+        );
         assert!(
             !ExpectedEventPattern::ToolCompleted {
                 operation: "weather.current".to_owned(),
@@ -415,6 +485,24 @@ mod tests {
             }
             .matches(&malformed),
             "解不出载荷就不该兑现任何工具预期"
+        );
+        assert!(
+            !ExpectedEventPattern::ToolFailed {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&malformed),
+            "解不出载荷也不该把落空兑现成失败"
+        );
+
+        // 逐条 `status` 是 Core 自己写的两个取值。别的取值（换了一版宿主、格式变了）
+        // **一律不算命中**：宁可记落空，也不许把不知道的事记成成功。
+        let unknown_status = batch(r#"{"results":[{"operation":"web.search","status":"ok"}]}"#);
+        assert!(
+            !ExpectedEventPattern::ToolCompleted {
+                operation: "web.search".to_owned(),
+            }
+            .matches(&unknown_status),
+            "认不出的 status 不能当成成功"
         );
     }
 

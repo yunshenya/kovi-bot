@@ -17479,6 +17479,86 @@ mod tests {
         let _ = handle;
     }
 
+    /// **一批里成的那条兑现、败的那条不兑现——连校准账本一起。**
+    ///
+    /// 与上一条同一条链，只是结果装在信封里（[`TOOL_BATCH_OPERATION`]）。此前匹配
+    /// 只比 `operation` 名、不看逐条 `status`，于是同一批里 `status:"failed"` 的那条
+    /// 也**兑现成一次成功命中**：校准置信度被推高、还多一条正向的 confirmation 误差。
+    /// 同一个事实在"单工具轮"记不准、在"多工具轮"记准，那是纯记账错误。
+    ///
+    /// 两侧一起断言才排除蒙对：成功的那条必须真有校准读数，失败的那条必须**一条
+    /// 读数都没有**（它还在挂着等现实，不是"记了一次落空"）。
+    #[tokio::test]
+    async fn a_mixed_tool_batch_settles_only_the_successful_tool_as_confirmed() {
+        let (handle, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        for operation in ["web.search", "calculator"] {
+            let expectation = crate::Expectation::new(
+                crate::ActionId::new(),
+                crate::executive::ExpectedEventPattern::ToolCompleted {
+                    operation: operation.to_owned(),
+                },
+                0.6,
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            );
+            assert!(
+                runtime
+                    .executive
+                    .register_expectation(expectation)
+                    .unwrap_or(false)
+            );
+        }
+
+        let envelope = WorldEvent::new(
+            Utc::now(),
+            crate::EventScope::Global,
+            EventPriority::Normal,
+            WorldEventKind::ToolCompleted(crate::perception::event::ToolCompletedEvent {
+                operation: crate::executive::TOOL_BATCH_OPERATION.to_owned(),
+                output: r#"{"results":[{"operation":"web.search","status":"completed"},{"operation":"calculator","status":"failed"}]}"#
+                    .to_owned(),
+                requires_follow_up: false,
+            }),
+        );
+        let resolved = runtime.executive.observe_expectations_resolved(&envelope);
+        assert_eq!(
+            resolved.len(),
+            1,
+            "这一批里只有成功的那条该被兑现：{:?}",
+            resolved
+                .iter()
+                .map(|resolved| resolved.expectation.expected_event.subject())
+                .collect::<Vec<_>>()
+        );
+        let settled = resolved[0].expectation.expected_event.subject();
+        assert_eq!(
+            settled,
+            crate::ExpectationSubject::Tool {
+                operation: "web.search".to_owned(),
+            },
+            "被兑现的必须是成功的那条"
+        );
+        runtime.record_expectation_results(resolved, Some(&envelope));
+
+        let now = Utc::now();
+        let confirmed = runtime
+            .calibration
+            .confidence(&crate::CalibrationScope::tool("web.search"), now)
+            .expect("成功的那条该留下校准读数");
+        assert!(confirmed > 0.5, "命中之后置信度该高于起点：{confirmed}");
+        assert!(
+            runtime
+                .calibration
+                .confidence(&crate::CalibrationScope::tool("calculator"), now)
+                .is_none(),
+            "失败的那条不许被记成命中——它还在等现实，不该有任何校准读数"
+        );
+        let _ = handle;
+    }
+
     /// **她想的事要留在认知状态里，不只是给模型看一眼。**
     ///
     /// `TaskUpdate::Thoughts` 此前全仓没有一个调用点，工作记忆里的 `thoughts`
