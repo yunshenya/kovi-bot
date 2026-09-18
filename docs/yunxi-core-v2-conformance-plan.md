@@ -282,9 +282,28 @@ yunxi-core（认知核心）
 - 验收：全套 CI 通过；workspace **1957 passed · 0 failed · 86 ignored**。
 
 ### P5 —— 记忆系统与动机目标（B + C5）
-- encoding / decay 提成模块；promotion 搬进 memory；consolidation 搬进 memory 并处理 memory → mind 的 5 条写回（用端口/事件，避免硬反向依赖）；
-- 组"动机与目标层"，新增 `goal ⇒ open_loop`。
-- **验收**：巩固/晋级的既有用例（含真库的 `reinforcement_decays_by_the_strength_clock_before_raising`）逐条跑；新增 `goal ⇒ open_loop` 的用例做变异验证。
+
+**已落地（第一步，commit `361b272`）：巩固与晋级并入记忆层，方向违规归零。**
+- `memory.rs → memory/mod.rs`、`mind/promotion.rs → memory/promotion.rs`、
+  `mind/consolidation.rs → memory/consolidation.rs`（`git mv`，内容除 import 路径外未改）。
+- 路径兼容：`mind/mod.rs` 改为从记忆层转口，`crate::mind::Consolidation` 等旧路径照旧可用；
+  `crate::memory::{...}` 同时导出同一批名字。仓内引用零改动。
+- 机械改写：两个文件里 46 处 `super::` 改指 `crate::mind::`（`mod tests` 里的 `use super::*` 不动）；
+  `mind/{common,belief,interest}` 提为 `pub(crate)`；`stance_deltas` 由 `pub(super)` 提为 `pub(crate)`。
+- **✅ C5 达成**：policy 唯一那条方向违规 `mind.promotion → memory.long-term` 消失，
+  **validate 方向违规 1 → 0**（当前 0 error / 25 warning）。巩固写回五本账是 `memory → mind`，
+  按层序向前，规则允许。
+- **顺带纠正 P0 的一条错规则**：`v2-memory-stays-out-of-mind`（禁止 memory → mind）已**删除**
+  （policy.yml 7 → 6 条）。它是我的过度解读：v2 的链里没有 mind 层（建议列表称 mind 为
+  "顶层编排 / 门面"），巩固写回五本账正是它的职责，而方向规则已保证反向违规。留着它只会
+  逼人去做没有收益的端口反转。
+
+**待做（第二步）：encoding / decay 提成模块 + 动机与目标层。**
+- `encoding`：把 `runtime.kernel.encoding` 与 `EncodingStrength`/`EncodingEvidence` 归入记忆层；
+  `decay`：把强度时钟（`reinforcement_decays_by_the_strength_clock_before_raising` 覆盖的那套逻辑）
+  从 memory 提成独立模块。
+- 动机与目标层：`goal → open_loop`，新增"由目标生成未结之事"这条**逻辑**（今天两者是彼此无关的
+  独立输入）——P5 里第一次新增语义而不是纯搬家，会单独一个 commit 并做变异验证。
 
 ### P6 —— 世界模型与预测链（C6）
 - expectation 从 executive 迁到 world；`prediction_error` 成为 `state_transition`（P1 的模块）的输入之一；
@@ -357,3 +376,4 @@ yunxi-core（认知核心）
 | P2 表达轴拆三层 | **三步全部落地**（驱动层 + 冲动层 + 判定归执行层） | `015a7db`、`4117735`、`141cc97`；expression.rs 3219 → 1303 行；0 error / 28 warning |
 | P3 planner 并进 executive | **已落地**（纯 rename + 转口） | `c086168`；宿主零改动；executive 6460 行；0 error / 27 warning |
 | P4 arbiter 并进 executive | **已落地**（纯 rename + 转口） | `bed1e10`；act 只剩 action/delivery/channel；executive 9750 行 / 10 文件；0 error / 26 warning |
+| P5 记忆层与动机目标 | **第一步已落地**（巩固/晋级进记忆层） | `361b272`；**方向违规 1 → 0**；policy 7 → 6 条（删掉一条我自己写错的规则）；0 error / 25 warning |
