@@ -12,11 +12,13 @@ image_size = 256
 
 [[assets]]
 path = "config.json"
+role = "config"
 sha256 = "13ed7f8f6759d292b1948fc29d03a1ebf5c1b131d26cefcb19e86dad975784b6"
 size_bytes = 1332
 
 [[assets]]
 path = "tokenizer.json"
+role = "tokenizer"
 sha256 = "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668"
 size_bytes = 451182
 
@@ -42,5 +44,6 @@ size_bytes = 3895
 
 [[assets]]
 path = "pytorch_model.bin"
+role = "weights"
 sha256 = "21530f9bbc540f461e2c0e29292ad359781d4d984d1e0c994510945f9b0edaab"
 size_bytes = 226324754

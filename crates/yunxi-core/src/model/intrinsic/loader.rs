@@ -75,11 +75,7 @@ impl IntrinsicAssetLoader {
         match IntrinsicModelManifest::load_from_dir(root) {
             Ok(manifest) => {
                 let version = manifest.version();
-                let engine = match MiniMindEngine::load_from_dir(
-                    root,
-                    version.clone(),
-                    manifest.context_limit,
-                ) {
+                let engine = match MiniMindEngine::load_from_dir(root, &manifest) {
                     Ok(engine) => engine,
                     Err(error) => {
                         let runtime =

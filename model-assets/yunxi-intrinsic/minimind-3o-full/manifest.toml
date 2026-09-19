@@ -12,11 +12,13 @@ image_size = 256
 
 [[assets]]
 path = "config.json"
+role = "config"
 sha256 = "13ed7f8f6759d292b1948fc29d03a1ebf5c1b131d26cefcb19e86dad975784b6"
 size_bytes = 1332
 
 [[assets]]
 path = "tokenizer.json"
+role = "tokenizer"
 sha256 = "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668"
 size_bytes = 451182
 
@@ -42,11 +44,13 @@ size_bytes = 3895
 
 [[assets]]
 path = "pytorch_model.bin"
+role = "weights"
 sha256 = "21530f9bbc540f461e2c0e29292ad359781d4d984d1e0c994510945f9b0edaab"
 size_bytes = 226324754
 
 [[assets]]
 path = "vision/config.json"
+role = "vision_config"
 sha256 = "5ad8dda7d55541c7749f9b1cc43fe8eb8c70d8664588d89f710242ce06b3167e"
 size_bytes = 410
 
@@ -62,5 +66,6 @@ size_bytes = 1432
 
 [[assets]]
 path = "vision/model.safetensors"
+role = "vision_weights"
 sha256 = "c1e9cc19ed6704b87353ee00b9ff5d6191886d741898339984364f789c62810d"
 size_bytes = 189129296

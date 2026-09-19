@@ -12,6 +12,44 @@ pub const INTRINSIC_MANIFEST_VERSION: u16 = 1;
 pub const MAX_INTRINSIC_ASSETS: usize = 64;
 pub const MAX_MANIFEST_TEXT_BYTES: usize = 4 * 1024;
 
+/// 这份资产是**引擎真的会读的那一个文件**里的哪一个。
+///
+/// 存在的理由是"已验证"必须等于"真的加载了"。以前清单只列路径与哈希，
+/// 引擎却按固定文件名读 `config.json` / `tokenizer.json` / `pytorch_model.bin`：
+/// 两者之间没有任何校验关系，于是 `assets = []` 能通过验证，而记录的
+/// manifest hash 并不覆盖这次执行真正用到的字节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntrinsicAssetRole {
+    /// 语言模型权重。
+    Weights,
+    /// 语言模型配置。
+    Config,
+    /// 分词器。
+    Tokenizer,
+    /// 视觉编码器权重。
+    VisionWeights,
+    /// 视觉编码器配置。
+    VisionConfig,
+    /// 其它随包文件：会被校验，但引擎不按角色读它。
+    #[serde(other)]
+    Other,
+}
+
+impl IntrinsicAssetRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Weights => "weights",
+            Self::Config => "config",
+            Self::Tokenizer => "tokenizer",
+            Self::VisionWeights => "vision_weights",
+            Self::VisionConfig => "vision_config",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntrinsicAsset {
@@ -19,6 +57,26 @@ pub struct IntrinsicAsset {
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// 缺省是 [`IntrinsicAssetRole::Other`]：旧清单读得出来，但**满足不了
+    /// 必需角色**，于是它会在验证阶段被拒，而不是等到引擎按固定名字去读一个
+    /// 没人验过的文件。`Other` 不参与序列化，所以只有真的声明了角色才会改变
+    /// manifest hash。
+    #[serde(
+        default = "IntrinsicAssetRole::other",
+        skip_serializing_if = "IntrinsicAssetRole::is_other"
+    )]
+    pub role: IntrinsicAssetRole,
+}
+
+impl IntrinsicAssetRole {
+    const fn other() -> Self {
+        Self::Other
+    }
+
+    #[must_use]
+    pub const fn is_other(&self) -> bool {
+        matches!(self, Self::Other)
+    }
 }
 
 impl IntrinsicAsset {
@@ -109,10 +167,56 @@ impl IntrinsicModelManifest {
         for asset in &self.assets {
             asset.validate()?;
         }
+        for role in self.required_asset_roles() {
+            let count = self
+                .assets
+                .iter()
+                .filter(|asset| asset.role == role)
+                .count();
+            if count == 0 {
+                return Err(ManifestError::MissingRequiredAsset {
+                    role: role.as_str(),
+                });
+            }
+            if count > 1 {
+                return Err(ManifestError::DuplicateAssetRole {
+                    role: role.as_str(),
+                    count,
+                });
+            }
+        }
         if let Some(adapter_version) = &self.adapter_version {
             validate_manifest_text("adapter_version", adapter_version)?;
         }
         Ok(())
+    }
+
+    /// 引擎**真的会按角色读取**的资产。
+    ///
+    /// 这个清单是验证与加载之间唯一的契约：`validate()` 要求它们都在，
+    /// 加载器也只从 `asset_path()` 取路径。两边共用同一个定义，
+    /// 才不会出现"验证了一套文件、加载了另一套文件"。
+    #[must_use]
+    pub fn required_asset_roles(&self) -> Vec<IntrinsicAssetRole> {
+        let mut roles = vec![
+            IntrinsicAssetRole::Weights,
+            IntrinsicAssetRole::Config,
+            IntrinsicAssetRole::Tokenizer,
+        ];
+        if self.supports_vision {
+            roles.push(IntrinsicAssetRole::VisionWeights);
+            roles.push(IntrinsicAssetRole::VisionConfig);
+        }
+        roles
+    }
+
+    /// 某个角色声明的仓库内相对路径。
+    #[must_use]
+    pub fn asset_path_for_role(&self, role: IntrinsicAssetRole) -> Option<&str> {
+        self.assets
+            .iter()
+            .find(|asset| asset.role == role)
+            .map(|asset| asset.path.as_str())
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, ManifestError> {
@@ -230,6 +334,10 @@ pub enum ManifestError {
     InvalidAssetPath { path: String },
     #[error("asset `{path}` has an invalid sha256")]
     InvalidHash { path: String },
+    #[error("manifest declares no asset for required role `{role}`")]
+    MissingRequiredAsset { role: &'static str },
+    #[error("manifest declares {count} assets for role `{role}`, expected exactly one")]
+    DuplicateAssetRole { role: &'static str, count: usize },
     #[error("asset path escapes the model root: {path}")]
     AssetEscapesRoot { path: PathBuf },
     #[error("asset `{path}` has size {actual}, expected {expected}")]

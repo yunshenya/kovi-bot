@@ -12,7 +12,9 @@ use super::runtime::{
     TextInferenceRequest, VisionInferenceRequest,
 };
 use super::vision::SiglipVisionEncoder;
-use crate::model::{IntrinsicModelVersion, ModelHealth};
+use crate::model::{
+    IntrinsicAssetRole, IntrinsicModelManifest, IntrinsicModelVersion, ModelHealth,
+};
 use candle_core::{
     DType, Device, Module, Tensor,
     pickle::PthTensors,
@@ -194,18 +196,26 @@ impl MiniMindEngine {
     /// Load the text Thinker from a verified model directory.
     pub fn load_from_dir(
         root: impl AsRef<Path>,
-        version: IntrinsicModelVersion,
-        manifest_context_limit: usize,
+        manifest: &IntrinsicModelManifest,
     ) -> Result<Self, String> {
         let root = root.as_ref();
-        let config_path = root.join("config.json");
+        // 路径来自清单的角色声明，不来自固定文件名。**验证覆盖的必须是这里
+        // 真正读的那些文件**——以前两边各说各话，`assets = []` 能过验证，
+        // 引擎却照样按固定名字把权重读进来。
+        manifest.validate().map_err(|error| error.to_string())?;
+        let version = manifest.version();
+        let manifest_context_limit = manifest.context_limit;
+        let config_path = root.join(required_asset_path(manifest, IntrinsicAssetRole::Config)?);
         let config_raw = std::fs::read_to_string(&config_path)
             .map_err(|error| format!("read {}: {error}", config_path.display()))?;
         let config: MiniMindConfigFile = serde_json::from_str(&config_raw)
             .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
         validate_config(&config)?;
 
-        let tokenizer_path = root.join("tokenizer.json");
+        let tokenizer_path = root.join(required_asset_path(
+            manifest,
+            IntrinsicAssetRole::Tokenizer,
+        )?);
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|error| format!("load {}: {error}", tokenizer_path.display()))?;
         if tokenizer.get_vocab_size(true) < config.vocab_size {
@@ -217,7 +227,7 @@ impl MiniMindEngine {
         }
         let semantic_start_token_ids = semantic_start_token_ids(&tokenizer, config.vocab_size)?;
 
-        let weights_path = root.join("pytorch_model.bin");
+        let weights_path = root.join(required_asset_path(manifest, IntrinsicAssetRole::Weights)?);
         let tensors = PthTensors::new(&weights_path, None)
             .map_err(|error| format!("index {}: {error}", weights_path.display()))?;
         let device = Device::Cpu;
@@ -317,9 +327,21 @@ impl MiniMindEngine {
             .min(config.max_position_embeddings);
         let (rope_cos, rope_sin) =
             build_rope(context_limit, config.head_dim, config.rope_theta, &device)?;
-        let vision_root = root.join("vision");
-        let vision = if vision_root.exists() {
-            Some(SiglipVisionEncoder::load(&vision_root, &tensors, &device)?)
+        let vision = if manifest.supports_vision {
+            let vision_weights = root.join(required_asset_path(
+                manifest,
+                IntrinsicAssetRole::VisionWeights,
+            )?);
+            let vision_config = root.join(required_asset_path(
+                manifest,
+                IntrinsicAssetRole::VisionConfig,
+            )?);
+            Some(SiglipVisionEncoder::load(
+                vision_weights,
+                vision_config,
+                &tensors,
+                &device,
+            )?)
         } else {
             None
         };
@@ -1210,6 +1232,21 @@ fn generated_completion_label(output: &str) -> Option<InputCompletion> {
     } else {
         None
     }
+}
+
+/// 按角色取清单里声明的路径；角色缺失是**加载期**的硬错误。
+///
+/// `manifest.validate()` 已经保证了必需角色存在，这里再挡一次是为了让
+/// "加载器按角色取路径"这件事本身不依赖调用顺序——少一个角色就报错，
+/// 绝不退回固定文件名。
+fn required_asset_path(
+    manifest: &IntrinsicModelManifest,
+    role: IntrinsicAssetRole,
+) -> Result<String, String> {
+    manifest
+        .asset_path_for_role(role)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("manifest declares no `{}` asset", role.as_str()))
 }
 
 fn semantic_start_token_ids(tokenizer: &Tokenizer, vocab_size: usize) -> Result<Vec<u32>, String> {

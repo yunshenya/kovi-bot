@@ -84,23 +84,25 @@ pub(crate) struct SiglipVisionEncoder {
 }
 
 impl SiglipVisionEncoder {
+    /// 权重与配置的路径都由调用方给出——它们来自清单的角色声明，
+    /// 而不是这里的固定文件名。
     pub(crate) fn load(
-        root: impl AsRef<Path>,
+        weights_path: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
         language_tensors: &PthTensors,
         device: &Device,
     ) -> Result<Self, String> {
-        let root = root.as_ref();
-        let config_path = root.join("config.json");
-        let config_raw = std::fs::read_to_string(&config_path)
+        let model_path = weights_path.as_ref();
+        let config_path = config_path.as_ref();
+        let config_raw = std::fs::read_to_string(config_path)
             .map_err(|error| format!("read {}: {error}", config_path.display()))?;
         let config: SiglipConfigFile = serde_json::from_str(&config_raw)
             .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
         validate_config(&config)?;
 
-        let model_path = root.join("model.safetensors");
         // Mmap only the safetensor header and copy validated tensors into the
         // model device. The mapping can then be released after startup.
-        let tensors = unsafe { MmapedSafetensors::new(&model_path) }
+        let tensors = unsafe { MmapedSafetensors::new(model_path) }
             .map_err(|error| format!("index {}: {error}", model_path.display()))?;
         let patch_flat_size = config
             .num_channels

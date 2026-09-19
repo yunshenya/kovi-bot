@@ -33,8 +33,8 @@ pub use intrinsic::{
     lexical_completion, neutralize_chatml_markers, parse_input_completion, truncate_to_tokens,
 };
 pub use manifest::{
-    INTRINSIC_MANIFEST_VERSION, IntrinsicAsset, IntrinsicModelManifest, MAX_INTRINSIC_ASSETS,
-    ManifestError,
+    INTRINSIC_MANIFEST_VERSION, IntrinsicAsset, IntrinsicAssetRole, IntrinsicModelManifest,
+    MAX_INTRINSIC_ASSETS, ManifestError,
 };
 pub use media::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_PIXELS, DEFAULT_MAX_IMAGES_PER_TURN,
@@ -419,6 +419,140 @@ mod tests {
         assert_eq!(intrinsic.calls.load(Ordering::Relaxed), 1);
     }
 
+    fn asset(role: IntrinsicAssetRole, path: &str) -> IntrinsicAsset {
+        IntrinsicAsset {
+            path: path.to_owned(),
+            sha256: "0".repeat(64),
+            size_bytes: None,
+            role,
+        }
+    }
+
+    /// 引擎会按角色真的去读的这几个文件，必须在清单里。
+    #[test]
+    fn manifest_requires_one_asset_per_role_the_engine_loads() {
+        let mut manifest = IntrinsicModelManifest {
+            manifest_version: INTRINSIC_MANIFEST_VERSION,
+            model_id: "mini".to_owned(),
+            model_version: "v1".to_owned(),
+            architecture: "minimind".to_owned(),
+            upstream_repository: "upstream".to_owned(),
+            upstream_revision: "rev".to_owned(),
+            supports_text: true,
+            supports_vision: true,
+            supports_audio: false,
+            context_limit: 2_048,
+            image_size: 256,
+            assets: vec![
+                asset(IntrinsicAssetRole::Weights, "pytorch_model.bin"),
+                asset(IntrinsicAssetRole::Config, "config.json"),
+                asset(IntrinsicAssetRole::Tokenizer, "tokenizer.json"),
+                asset(
+                    IntrinsicAssetRole::VisionWeights,
+                    "vision/model.safetensors",
+                ),
+                asset(IntrinsicAssetRole::VisionConfig, "vision/config.json"),
+            ],
+            adapter_version: None,
+        };
+        assert!(manifest.validate().is_ok());
+        assert_eq!(
+            manifest.asset_path_for_role(IntrinsicAssetRole::Weights),
+            Some("pytorch_model.bin")
+        );
+
+        // **空清单必须被拒**：以前 `assets = []` 能过验证，而引擎照样按固定
+        // 文件名把权重、配置、分词器读进来——"已校验"于是不覆盖真正执行的资产。
+        let required = std::mem::take(&mut manifest.assets);
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::MissingRequiredAsset { role: "weights" })
+        ));
+
+        // 少一个必需角色同样被拒。
+        manifest.assets = required
+            .iter()
+            .filter(|item| item.role != IntrinsicAssetRole::Tokenizer)
+            .cloned()
+            .collect();
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::MissingRequiredAsset { role: "tokenizer" })
+        ));
+
+        // 同一角色两条：说不清该加载哪一个，也拒。
+        manifest.assets = required.clone();
+        manifest
+            .assets
+            .push(asset(IntrinsicAssetRole::Weights, "other-weights.bin"));
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::DuplicateAssetRole {
+                role: "weights",
+                count: 2
+            })
+        ));
+
+        // 不声明视觉能力就不要求视觉资产。
+        manifest.assets = vec![
+            asset(IntrinsicAssetRole::Weights, "pytorch_model.bin"),
+            asset(IntrinsicAssetRole::Config, "config.json"),
+            asset(IntrinsicAssetRole::Tokenizer, "tokenizer.json"),
+        ];
+        manifest.supports_vision = false;
+        assert!(manifest.validate().is_ok());
+    }
+
+    /// 没有角色的资产（旧清单）读得出来，但满足不了必需角色。
+    #[test]
+    fn a_legacy_manifest_without_roles_cannot_satisfy_the_required_set() {
+        let raw = format!(
+            "manifest_version = {INTRINSIC_MANIFEST_VERSION}\n\
+             model_id = \"mini\"\n\
+             model_version = \"v1\"\n\
+             architecture = \"minimind\"\n\
+             upstream_repository = \"upstream\"\n\
+             upstream_revision = \"rev\"\n\
+             supports_text = true\n\
+             supports_vision = false\n\
+             supports_audio = false\n\
+             context_limit = 2048\n\
+             image_size = 256\n\
+             [[assets]]\n\
+             path = \"pytorch_model.bin\"\n\
+             sha256 = \"{}\"\n",
+            "0".repeat(64)
+        );
+        assert!(matches!(
+            IntrinsicModelManifest::from_toml_str(&raw),
+            Err(ManifestError::MissingRequiredAsset { .. })
+        ));
+    }
+
+    /// 随包发布的 manifest 必须声明加载器真正会读的每一个角色。
+    ///
+    /// 这条把"清单说了什么"和"加载器读什么"钉在一起：谁少写一个 role，
+    /// CI 就红，而不是等到线上 bundle 加载失败或悄悄退回兜底引擎。
+    #[test]
+    fn the_shipped_manifests_declare_every_role_the_loader_reads() {
+        for relative in [
+            "../../model-assets/yunxi-intrinsic/minimind-3o-full/manifest.toml",
+            "../../model-assets/yunxi-intrinsic/minimind-3o-text/manifest.toml",
+        ] {
+            let raw = std::fs::read_to_string(relative)
+                .unwrap_or_else(|error| panic!("read {relative}: {error}"));
+            let manifest = IntrinsicModelManifest::from_toml_str(&raw)
+                .unwrap_or_else(|error| panic!("parse {relative}: {error}"));
+            for role in manifest.required_asset_roles() {
+                assert!(
+                    manifest.asset_path_for_role(role).is_some(),
+                    "{relative} 缺少 `{}` 角色",
+                    role.as_str()
+                );
+            }
+        }
+    }
+
     #[test]
     fn manifest_rejects_audio_and_unsafe_asset_paths() {
         let mut manifest = IntrinsicModelManifest {
@@ -433,7 +567,16 @@ mod tests {
             supports_audio: false,
             context_limit: 2_048,
             image_size: 256,
-            assets: Vec::new(),
+            assets: vec![
+                asset(IntrinsicAssetRole::Weights, "pytorch_model.bin"),
+                asset(IntrinsicAssetRole::Config, "config.json"),
+                asset(IntrinsicAssetRole::Tokenizer, "tokenizer.json"),
+                asset(
+                    IntrinsicAssetRole::VisionWeights,
+                    "vision/model.safetensors",
+                ),
+                asset(IntrinsicAssetRole::VisionConfig, "vision/config.json"),
+            ],
             adapter_version: None,
         };
         assert!(manifest.validate().is_ok());
@@ -447,6 +590,7 @@ mod tests {
                 path: "../weights.bin".to_owned(),
                 sha256: "0".repeat(64),
                 size_bytes: None,
+                role: IntrinsicAssetRole::Weights,
             }
             .validate(),
             Err(ManifestError::InvalidAssetPath { .. })

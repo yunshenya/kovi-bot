@@ -28,7 +28,6 @@ fn form_stands_alone @ crates/yunxi-core/src/perception/event.rs
 fn from_items @ crates/yunxi-core/src/mind/agenda.rs
 fn from_probability @ crates/yunxi-core/src/world_model/prediction.rs
 fn from_result @ crates/yunxi-core/src/state/working_memory.rs
-fn from_toml_str @ crates/yunxi-core/src/model/manifest.rs
 fn goal_progress @ crates/yunxi-core/src/world_model/prediction.rs
 fn history_label @ crates/yunxi-core/src/perception/event.rs
 fn hydrate_working @ crates/yunxi-core/src/state/cognitive.rs
