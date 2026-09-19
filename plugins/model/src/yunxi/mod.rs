@@ -337,6 +337,34 @@ pub(crate) async fn initialize_database() -> Result<()> {
             Ok(_) => {}
             Err(error) => kovi::log::warn!("Yunxi Mind 状态自检失败（不影响启动）: {error}"),
         }
+        // **证据来源账进日志。** 没有它，"模型有没有在用 basis"只能靠有人想起来跑
+        // `#立场`——而"没人看"正是这条链路上所有死条目能活下来的原因。
+        //
+        // 放在启动自检而不是每次反思之后：这段账看的是**累积状态**，即时性不重要；
+        // 而每次反思都查一遍全部立场，等于往认知路径上加一份常态 I/O（这个仓库刚
+        // 因为三路只写不读的输入白读三次库被清理过一次）。启动期一次，成本固定。
+        //
+        // 全限定调用：`BeliefStore` 与 `InterestStore` 等方法同名，引 trait 会让这个
+        // 文件里所有 store 调用变成二义。
+        let capacity = crate::config::get().mind().max_learned_beliefs_per_scope();
+        match yunxi_core::BeliefStore::relevant(
+            store.as_ref(),
+            &[MindScope::Global],
+            "",
+            chrono::Utc::now(),
+            capacity,
+        )
+        .await
+        {
+            Ok(beliefs) if !beliefs.is_empty() => kovi::log::info!(
+                "Yunxi Mind 证据来源账：{}",
+                evidence_provenance_log_line(yunxi_core::summarize_belief_evidence(&beliefs))
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                kovi::log::warn!("Yunxi Mind 证据来源账读取失败（不影响启动）: {error}")
+            }
+        }
         let _ = MIND_STORE.set(store);
     }
     if MIND_RUNTIME.get().is_none() {
@@ -1118,36 +1146,11 @@ pub(crate) fn observe_mind_maintenance_tick() {
 /// 有没有真在用 `basis`）、按指向的分布、按档位的分布。没有证据的立场单独报，因为
 /// 它们在这三个比例里都不出现，容易被读成"没有"。
 fn evidence_provenance_line(summary: yunxi_core::BeliefEvidenceSummary) -> String {
-    let mut line = String::from("\n证据来源：");
-    match summary.memory_cited_ratio() {
-        Some(ratio) => line.push_str(&format!(
-            "记忆命中 {:.0}%（{}/{} 条有证据的立场凭记忆）",
-            ratio * 100.0,
-            summary.beliefs_citing_memories,
-            summary.with_evidence()
-        )),
-        None => line.push_str("还没有任何一条立场带证据"),
-    }
-    line.push_str(&format!(
-        "\n  指向：记忆 {} · 消息 {} · 事件 {} · 情节 {} · 人设种子 {} · 共 {} 条",
-        summary.memories,
-        summary.messages,
-        summary.events,
-        summary.episodes,
-        summary.seeds,
-        summary.evidence
-    ));
-    let tiers = summary
-        .tier_rows()
-        .into_iter()
-        .map(|(source, count)| format!("{} {count}", tier_label(source)))
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let mut line = format!("\n证据来源：{}", memory_hit_headline(summary));
+    line.push_str(&format!("\n  指向：{}", pointer_counts(summary)));
+    let tiers = tier_counts(summary);
     if !tiers.is_empty() {
         line.push_str(&format!("\n  档次：{tiers}"));
-    }
-    if summary.custom_tier > 0 {
-        line.push_str(&format!(" · 自定义值 {}", summary.custom_tier));
     }
     if summary.without_evidence > 0 {
         line.push_str(&format!(
@@ -1156,6 +1159,64 @@ fn evidence_provenance_line(summary: yunxi_core::BeliefEvidenceSummary) -> Strin
         ));
     }
     line
+}
+
+/// 日志用的**单行**版本。同一份口径，只是排版不同——两份各写一遍迟早会分叉。
+fn evidence_provenance_log_line(summary: yunxi_core::BeliefEvidenceSummary) -> String {
+    let mut line = memory_hit_headline(summary);
+    line.push_str(" · 指向 ");
+    line.push_str(&pointer_counts(summary));
+    let tiers = tier_counts(summary);
+    if !tiers.is_empty() {
+        line.push_str(" · 档次 ");
+        line.push_str(&tiers);
+    }
+    if summary.without_evidence > 0 {
+        line.push_str(&format!(" · 无证据 {} 条", summary.without_evidence));
+    }
+    line
+}
+
+/// 有效命中率那一段。**没有分母时说"还没有"，不报 0%**：0% 会被读成"模型完全没用过"，
+/// 那是另一回事。
+fn memory_hit_headline(summary: yunxi_core::BeliefEvidenceSummary) -> String {
+    match summary.memory_cited_ratio() {
+        Some(ratio) => format!(
+            "记忆命中 {:.0}%（{}/{} 条有证据的立场凭记忆）",
+            ratio * 100.0,
+            summary.beliefs_citing_memories,
+            summary.with_evidence()
+        ),
+        None => "还没有任何一条立场带证据".to_string(),
+    }
+}
+
+fn pointer_counts(summary: yunxi_core::BeliefEvidenceSummary) -> String {
+    format!(
+        "记忆 {} · 消息 {} · 事件 {} · 情节 {} · 人设种子 {} · 共 {} 条",
+        summary.memories,
+        summary.messages,
+        summary.events,
+        summary.episodes,
+        summary.seeds,
+        summary.evidence
+    )
+}
+
+fn tier_counts(summary: yunxi_core::BeliefEvidenceSummary) -> String {
+    let mut tiers = summary
+        .tier_rows()
+        .into_iter()
+        .map(|(source, count)| format!("{} {count}", tier_label(source)))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if summary.custom_tier > 0 {
+        if !tiers.is_empty() {
+            tiers.push_str(" · ");
+        }
+        tiers.push_str(&format!("自定义值 {}", summary.custom_tier));
+    }
+    tiers
 }
 
 /// 档位的中文名。**穷举 match**：`BeliefSource` 加了变体而这里漏了，编译就过不去。
@@ -1794,7 +1855,7 @@ pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::{
         ExecutiveSaveState, bootstrap_relation_from_chat, evidence_provenance_line,
-        finish_executive_erasure_state, mind_candidates_look_empty,
+        evidence_provenance_log_line, finish_executive_erasure_state, mind_candidates_look_empty,
     };
     use yunxi_core::PersonId;
 
@@ -1824,6 +1885,34 @@ mod tests {
         // 没有分母时说"还没有"，而不是报 0%——后者会被读成"模型完全没用过"。
         let empty = evidence_provenance_line(yunxi_core::BeliefEvidenceSummary::default());
         assert!(empty.contains("还没有任何一条立场带证据"), "{empty}");
+    }
+
+    /// **日志那一行必须是单行，且与 `#立场` 是同一份口径。**
+    ///
+    /// 多行会在一行一条的日志里断成几截、没法 grep；口径分头写则迟早分叉——两处
+    /// 各写一份正是这个仓库反复踩的那类坑。
+    #[test]
+    fn the_provenance_log_line_is_one_line_with_the_same_numbers() {
+        let summary = yunxi_core::BeliefEvidenceSummary {
+            beliefs: 2,
+            evidence: 3,
+            memories: 2,
+            events: 1,
+            beliefs_citing_memories: 1,
+            by_tier: [0, 2, 0, 1, 0, 0],
+            ..yunxi_core::BeliefEvidenceSummary::default()
+        };
+        let line = evidence_provenance_log_line(summary);
+        assert!(!line.contains('\n'), "日志行不能带换行：{line}");
+        assert!(line.contains("记忆命中 50%"), "{line}");
+        assert!(line.contains("用户明说 2"), "{line}");
+        assert!(line.contains("共 3 条"), "{line}");
+
+        // 与 `#立场` 那份同源：关键数字必须一致。
+        let multi = evidence_provenance_line(summary);
+        for fact in ["记忆命中 50%", "用户明说 2", "共 3 条"] {
+            assert!(multi.contains(fact), "两份排版对不上（{fact}）：{multi}");
+        }
     }
 
     /// **种子看法不得把"候选表为空"这个探测器关掉。**
