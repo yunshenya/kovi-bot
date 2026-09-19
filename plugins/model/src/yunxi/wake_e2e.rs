@@ -49,7 +49,7 @@ use yunxi_core::{
     ModelBackend, ModelBackendFuture, OpenLoop, OpenLoopDraft, OpenLoopId, OpenLoopKind,
     OpenLoopStore, OpenLoopStoreError, OpenLoopStoreFuture, Owner, PersonId,
     PlannedProcessingOutcome, Planner, PlannerInput, PortAnswer, ProactiveCandidate,
-    ProactiveContext, ProactiveTuning, ProspectiveSignal, RuntimeConfig, RuntimeHandle,
+    ProactiveContext, ProactiveTuning, ProspectiveSignal, RuntimeConfig, RuntimeIngress,
     SpeakAction, SpeakTarget, TickKind, TickTuning, WorldEvent, WorldEventKind,
 };
 
@@ -311,7 +311,7 @@ fn core_runtime(
     config: RuntimeConfig,
     conversation_id: ConversationId,
     now: DateTime<Utc>,
-) -> (CognitiveRuntime, RuntimeHandle, TickRecordingModel) {
+) -> (CognitiveRuntime, RuntimeIngress, TickRecordingModel) {
     let draft = OpenLoopDraft::new(
         Owner::Conversation(conversation_id),
         OpenLoopKind::FollowUp,
@@ -368,7 +368,7 @@ fn grounded_readings(person_id: PersonId) -> AutonomousTickReadings {
 
 /// 把一件 tick 事件交给 Core：生产路径是"先 submit 拿接纳结果，再由驱动消费它"。
 async fn run_tick(
-    handle: &RuntimeHandle,
+    handle: &RuntimeIngress,
     runtime: &mut CognitiveRuntime,
     event: WorldEvent,
     port: &dyn ActionPort,

@@ -43,7 +43,7 @@ pub fn reinforcement_gain(strength: EncodingStrength) -> u8 {
 ///
 /// 拿 `occurred_at` 当衰减起点，等于把"很久以前发生、但最近被反复召回"的记忆
 /// 按全部年龄一次抹掉，[`reinforced_strength`] 抬起来的那一档白抬。宿主侧的
-/// 列语义与写入顺序见 [`crate::adapter::ports::MemoryStore::reinforce`]。
+/// 列语义与写入顺序见 [`crate::platform::ports::MemoryStore::reinforce`]。
 #[must_use]
 pub fn decayed_strength(importance: u8, elapsed: Duration, tuning: TraceTuning) -> u8 {
     if importance >= crate::MEMORY_PROTECTED_IMPORTANCE {

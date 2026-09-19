@@ -24,7 +24,7 @@
 //! 枚举：意图里没有"之前是什么"，记录里也不该有"我打算"。它们统一在这个模块的入口上
 //! ——**提案进、记录出**，中间只有一个 reducer。
 
-use crate::adapter::ports::CoreServices;
+use crate::platform::ports::CoreServices;
 use crate::{
     ActionScope, AffectTransition, CognitiveState, EventScope, OpenLoopId, Owner, PersonId,
     PlannerInput, StateUpdateProposal, WorldEvent,
@@ -1309,11 +1309,11 @@ mod tests {
         goals: std::sync::Mutex<Vec<crate::Goal>>,
     }
 
-    impl crate::adapter::ports::GoalStore for GoalBook {
+    impl crate::platform::ports::GoalStore for GoalBook {
         fn create<'a>(
             &'a self,
             draft: &'a crate::GoalDraft,
-        ) -> crate::adapter::ports::GoalStoreFuture<'a, crate::Goal> {
+        ) -> crate::platform::ports::GoalStoreFuture<'a, crate::Goal> {
             let goal = crate::Goal::from_draft(crate::GoalId::new(), draft, Utc::now())
                 .expect("a validated draft makes a valid goal");
             self.goals
@@ -1326,7 +1326,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             id: crate::GoalId,
-        ) -> crate::adapter::ports::GoalStoreFuture<'a, Option<crate::Goal>> {
+        ) -> crate::platform::ports::GoalStoreFuture<'a, Option<crate::Goal>> {
             let found = self
                 .goals
                 .lock()
@@ -1340,7 +1340,7 @@ mod tests {
         fn update<'a>(
             &'a self,
             goal: &'a crate::Goal,
-        ) -> crate::adapter::ports::GoalStoreFuture<'a, crate::Goal> {
+        ) -> crate::platform::ports::GoalStoreFuture<'a, crate::Goal> {
             let mut book = self.goals.lock().expect("goal book lock");
             if let Some(slot) = book.iter_mut().find(|existing| existing.id() == goal.id()) {
                 *slot = goal.clone();
@@ -1350,14 +1350,14 @@ mod tests {
             }
             drop(book);
             let id = goal.id();
-            Box::pin(async move { Err(crate::adapter::ports::GoalStoreError::NotFound { id }) })
+            Box::pin(async move { Err(crate::platform::ports::GoalStoreError::NotFound { id }) })
         }
 
         fn list<'a>(
             &'a self,
             owner: &'a Owner,
             limit: usize,
-        ) -> crate::adapter::ports::GoalStoreFuture<'a, Vec<crate::Goal>> {
+        ) -> crate::platform::ports::GoalStoreFuture<'a, Vec<crate::Goal>> {
             let owned: Vec<crate::Goal> = self
                 .goals
                 .lock()
@@ -1377,11 +1377,11 @@ mod tests {
         cancelled: std::sync::Mutex<Vec<crate::OpenLoopId>>,
     }
 
-    impl crate::adapter::ports::OpenLoopStore for LoopBook {
+    impl crate::platform::ports::OpenLoopStore for LoopBook {
         fn create<'a>(
             &'a self,
             draft: &'a crate::OpenLoopDraft,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'a, crate::OpenLoop> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'a, crate::OpenLoop> {
             let open_loop =
                 crate::OpenLoop::from_draft(crate::OpenLoopId::new(), draft, Utc::now())
                     .expect("a validated draft makes a valid open loop");
@@ -1396,7 +1396,7 @@ mod tests {
             &'a self,
             owner: &'a Owner,
             limit: usize,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'a, Vec<crate::OpenLoop>> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'a, Vec<crate::OpenLoop>> {
             let owned: Vec<crate::OpenLoop> = self
                 .loops
                 .lock()
@@ -1413,7 +1413,7 @@ mod tests {
             &self,
             id: crate::OpenLoopId,
             _now: DateTime<Utc>,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
             self.cancelled.lock().expect("cancel book lock").push(id);
             let found = self
                 .loops
@@ -1423,7 +1423,7 @@ mod tests {
                 .find(|open_loop| open_loop.id() == id)
                 .cloned();
             Box::pin(async move {
-                found.ok_or_else(|| crate::adapter::ports::OpenLoopStoreError::NotFound { id })
+                found.ok_or_else(|| crate::platform::ports::OpenLoopStoreError::NotFound { id })
             })
         }
 
@@ -1431,7 +1431,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             id: crate::OpenLoopId,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'a, Option<crate::OpenLoop>> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'a, Option<crate::OpenLoop>> {
             let found = self
                 .loops
                 .lock()
@@ -1446,7 +1446,7 @@ mod tests {
             &self,
             _now: DateTime<Utc>,
             _limit: usize,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'_, Vec<crate::OpenLoop>> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'_, Vec<crate::OpenLoop>> {
             Box::pin(async move { Ok(Vec::new()) })
         }
 
@@ -1455,35 +1455,39 @@ mod tests {
             id: crate::OpenLoopId,
             _due_at: Option<DateTime<Utc>>,
             _now: DateTime<Utc>,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
-            Box::pin(async move { Err(crate::adapter::ports::OpenLoopStoreError::NotFound { id }) })
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+            Box::pin(
+                async move { Err(crate::platform::ports::OpenLoopStoreError::NotFound { id }) },
+            )
         }
 
         fn resolve(
             &self,
             id: crate::OpenLoopId,
             _now: DateTime<Utc>,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
-            Box::pin(async move { Err(crate::adapter::ports::OpenLoopStoreError::NotFound { id }) })
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'_, crate::OpenLoop> {
+            Box::pin(
+                async move { Err(crate::platform::ports::OpenLoopStoreError::NotFound { id }) },
+            )
         }
 
         fn recover_stale_triggered(
             &self,
             _now: DateTime<Utc>,
             _limit: usize,
-        ) -> crate::adapter::ports::OpenLoopStoreFuture<'_, usize> {
+        ) -> crate::platform::ports::OpenLoopStoreFuture<'_, usize> {
             Box::pin(async move { Ok(0) })
         }
     }
 
     fn services() -> (
-        Arc<crate::adapter::ports::CoreServices>,
+        Arc<crate::platform::ports::CoreServices>,
         Arc<GoalBook>,
         Arc<LoopBook>,
     ) {
         let goals = Arc::new(GoalBook::default());
         let loops = Arc::new(LoopBook::default());
-        let mut core = crate::adapter::ports::CoreServices::new(Arc::new(SilentModel));
+        let mut core = crate::platform::ports::CoreServices::new(Arc::new(SilentModel));
         core.goals = goals.clone();
         core.open_loops = loops.clone();
         (Arc::new(core), goals, loops)

@@ -5,10 +5,10 @@
 //! replayed decisions, reserves cooldown/rate-limit state, and only then
 //! calls the platform adapter through [`ActionPort`].
 
-use crate::act::action::{
+use crate::action::action::{
     ActAction, ActionId, ActionScope, ActionValidationError, ProposedAction, SpeakAction,
 };
-use crate::act::delivery::{DeliveryResolutionError, DeliveryResolver};
+use crate::action::delivery::{DeliveryResolutionError, DeliveryResolver};
 use crate::identity::{ConversationId, MessageId, PersonId};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -1237,7 +1237,7 @@ impl ActionArbiter {
         // declaration for. An undeclared tool therefore fails closed, which
         // also means a hallucinated or injected tool name cannot reach the
         // environment on the strength of the capability alone.
-        if let crate::act::action::ActionClass::Act { tool_name } = action.classify() {
+        if let crate::action::action::ActionClass::Act { tool_name } = action.classify() {
             let Some(effect) = self.config.capabilities.effect_of(tool_name) else {
                 return Err(ActionRejection::Unauthorized {
                     action_id: action.action_id(),
@@ -1587,17 +1587,17 @@ impl ActionArbiter {
                     + '_,
             >,
         > = match action.port_call() {
-            crate::act::action::PortCall::Speak(speak) => Box::pin(async move {
+            crate::action::action::PortCall::Speak(speak) => Box::pin(async move {
                 port.execute_expression(speak)
                     .await
                     .map(PortAnswer::into_outcome)
             }),
-            crate::act::action::PortCall::Act(tool) => {
+            crate::action::action::PortCall::Act(tool) => {
                 Box::pin(async move { port.execute_act(tool).await.map(PortAnswer::into_outcome) })
             }
             // 沉默在派发之前就返回了（`PropertyAction::Noop` 那条早退）。真走到
             // 这里说明有人绕过了它：什么都不做，也不要假装端口回答了什么。
-            crate::act::action::PortCall::Silence => Box::pin(async {
+            crate::action::action::PortCall::Silence => Box::pin(async {
                 Ok(ActionOutcome::Deferred {
                     reason: "silence".to_owned(),
                 })
@@ -1681,7 +1681,7 @@ impl ActionArbiter {
 /// 表达形状的载荷（一个只有 `conversation_id` 的"工具结果"）。
 fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionOutcome {
     match action.classify() {
-        crate::act::action::ActionClass::Expression { .. } => {
+        crate::action::action::ActionClass::Expression { .. } => {
             ActionOutcome::Expression(ExpressionOutcome::DeliveryIndeterminate {
                 reason,
                 conversation_id: match action.scope() {
@@ -1690,14 +1690,14 @@ fn indeterminate_for(action: &ProposedAction, reason: String) -> ActionOutcome {
                 },
             })
         }
-        crate::act::action::ActionClass::Act { tool_name } => {
+        crate::action::action::ActionClass::Act { tool_name } => {
             ActionOutcome::Act(ActOutcome::Indeterminate {
                 operation: tool_name.to_owned(),
                 reason,
             })
         }
         // `Noop` 在派发之前就返回了；真走到这里说明有人绕过了那条早退。
-        crate::act::action::ActionClass::Silence => ActionOutcome::Deferred { reason },
+        crate::action::action::ActionClass::Silence => ActionOutcome::Deferred { reason },
     }
 }
 
@@ -1731,8 +1731,8 @@ impl fmt::Display for AuthorizationFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::act::action::{ActionClass, ActionMetadata, PortCall, SpeakAction};
-    use crate::act::delivery::{DeliveryResolverFuture, DeliveryRoute};
+    use crate::action::action::{ActionClass, ActionMetadata, PortCall, SpeakAction};
+    use crate::action::delivery::{DeliveryResolverFuture, DeliveryRoute};
     use crate::proactive::ProactiveMotive;
     use crate::{ConversationKind, MessageContent};
     use chrono::Duration as ChronoDuration;

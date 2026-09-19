@@ -85,8 +85,7 @@
 //! 所有"她多容易开口、多容易淡下去"的数字集中在 [`CognitiveParameters`] 里，
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
-pub mod act;
-pub mod adapter;
+pub mod action;
 pub mod calibration;
 pub mod confidence;
 pub mod conversation;
@@ -101,6 +100,7 @@ pub mod mind;
 pub mod model;
 pub mod motivation;
 pub mod perception;
+pub mod platform;
 pub mod prediction;
 pub mod proactive;
 pub mod runtime;
@@ -108,9 +108,12 @@ pub mod state;
 pub mod thought;
 pub mod world_model;
 
+// Keep the old public paths usable while the canonical module names follow the v2 architecture.
+pub use action as act;
+pub use platform as adapter;
 pub use world_model::*;
 
-pub use crate::act::action::{
+pub use crate::action::action::{
     ActAction, ActionClass, ActionId, ActionMetadata, ActionScope, ActionValidationError,
     HostMedium, MAX_ACTION_IDEMPOTENCY_KEY_BYTES, MAX_ACTION_IDEMPOTENCY_KEY_CHARS,
     MAX_TOOL_INPUT_BYTES, MAX_TOOL_INPUT_CHARS, MAX_TOOL_NAME_BYTES, MAX_TOOL_NAME_CHARS, PortCall,
@@ -132,23 +135,10 @@ pub use calibration::{
     SelfAssessment, WorldConfidence,
 };
 
-pub use crate::act::delivery::{
+pub use crate::action::delivery::{
     DeliveryResolutionError, DeliveryResolver, DeliveryResolverFuture, DeliveryRoute,
 };
-pub use crate::act::intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
-pub use crate::adapter::channel::{ChannelAdapter, CoreHost, services_with_model};
-pub use crate::adapter::driver::{
-    AutonomousTurnDisposition, CognitiveTurnObserver, InitiativeTurnOutcome, TurnHook, TurnOutcome,
-    TurnReport, drain, drain_observed, run, run_bounded, run_observed, run_observed_bounded,
-};
-pub use crate::adapter::ports::{
-    AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,
-    CalibrationStoreFuture, Clock, ConversationMemberStore, ConversationMemberStoreError,
-    ConversationMemberStoreFuture, CoreServices, DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore,
-    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
-    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
-    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
-};
+pub use crate::action::intent::{CognitiveIntent, IntentValidationError, ToolNotificationPolicy};
 pub use crate::executive::plan::{
     AffectInfluence, AffectState, AffectTransition, AffectTuning, AffectTuningError,
     ConversationTurnDirective, DecisionDisposition, DecisionPlan, InteractionCueValidationError,
@@ -192,6 +182,19 @@ pub use crate::perception::event::{
 pub use crate::perception::interpretation::{
     INTERPRETATION_CONFIDENCE_SCALE, InterpretationEvidence, InterpretationTarget,
     InterpretationValidationError, InterpretedMessage, SpeechAct,
+};
+pub use crate::platform::channel::{ChannelAdapter, CoreHost, services_with_model};
+pub use crate::platform::driver::{
+    AutonomousTurnDisposition, CognitiveTurnObserver, InitiativeTurnOutcome, TurnHook, TurnOutcome,
+    TurnReport, drain, drain_observed, run, run_bounded, run_observed, run_observed_bounded,
+};
+pub use crate::platform::ports::{
+    AffectStore, AffectStoreError, AffectStoreFuture, CalibrationStore, CalibrationStoreError,
+    CalibrationStoreFuture, Clock, ConversationMemberStore, ConversationMemberStoreError,
+    ConversationMemberStoreFuture, CoreServices, DEFAULT_OPEN_LOOP_CLAIM_LEASE, GoalStore,
+    GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
+    MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
+    OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
 };
 pub use crate::state::cognitive::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,
@@ -287,8 +290,8 @@ pub use runtime::{
     MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,
     MAX_TASK_TOOL_ACTIONS, MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION,
     PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeHandle,
-    RuntimeObservation, RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError,
-    TaskBudget, WakeReason, WakeRequest, planned_action_idempotency_key,
+    RuntimeIngress, RuntimeObservation, RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence,
+    SubmitError, TaskBudget, WakeReason, WakeRequest, planned_action_idempotency_key,
 };
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,

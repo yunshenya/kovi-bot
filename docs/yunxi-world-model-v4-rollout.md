@@ -7,7 +7,8 @@
 ## 0. 三条铁律（每条改动必须满足）
 
 1. **有界**：所有新增状态/预测/模拟都带容量、预算、冷却与截止；失败走降级/熔断（v4 §132–138、§248–256）。
-2. **可回退**：新增认知全走**影子模式**（v4 §217/§220：只记录“如果启用会怎样”的指标），达标才 active；一个 flag 就能关。
+2. **可回退**：World Model 运行时本身强制存在、不可关闭；新增的提示词投影和行为影响先走
+   **影子模式**（v4 §217/§220），达标后才切 active，并可分别退回 disabled。
 3. **不阻塞**：WorldModel 相关失败永远 fail-soft，绝不拖慢回复（v4 §249–255）。
 
 ---
@@ -16,6 +17,7 @@
 
 | 能力 | 说明 | 代码 |
 |---|---|---|
+| World Model 强制运行 | 启动即初始化并接收观察；无 `world_model.enabled`，该旧键会被配置校验拒绝 | `config/world_model.rs`、`yunxi/world_model.rs` |
 | 世界“事实”最小闭环 | 传感器/事件 → `observe_world_fact` → Fact 记忆 + 开环 + Mind interest | `memory.rs::world_fact_draft`、`yunxi/mod.rs::observe_world_fact` |
 | 世界传感器（`url_status`、`command`） | 周期采样，状态变化才回喂 | `world_sensors.rs`、`config/world_sensors.rs` |
 | 梗账本（许诺/梗/记仇） | 结构化有界状态；主人 `#记下/#账本/#还账` 管理；回复注入“角色账本” | `yunxi/gag_store.rs`、`model/gag_commands.rs` |

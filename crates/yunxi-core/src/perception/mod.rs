@@ -16,7 +16,7 @@
 //! 适配器的 `PlatformId`（传输属性），**当前会话上下文**是 [`crate::ConversationSnapshot`]
 //! （她自己的工作状态），**解释结果**是 [`interpretation`]（这条消息的语义）。
 //!
-//! 另有一个同名但不是这一层的东西：[`crate::act::intent`] 是**动作意图词汇表**
+//! 另有一个同名但不是这一层的东西：[`crate::action::intent`] 是**动作意图词汇表**
 //! （`CognitiveIntent`，规划输出、被动作层校验）。两者以前同名两义，P8 把它们分开归位。
 
 pub mod attention;

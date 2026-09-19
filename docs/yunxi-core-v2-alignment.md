@@ -19,8 +19,8 @@
 
 | v2 格子 | 判定 | 代码现状与证据 |
 |---|---|---|
-| **适配器** ports / driver / channel | ✅ `f99156f` | `crates/yunxi-core/src/adapter/{ports,driver,channel}.rs`。**图上那条 `ports → driver → channel` 是声明不是调用链**：三者都由 runtime 装配，谁都不调下一个（写进了 `adapter/mod.rs`） |
-| **感知与解释层** event / intent / attention / channel | 🔀 `7b15d4f` | `perception/{event,attention,intent}.rs`。两个"intent"曾同名两义，已分开：**语义理解**在 `perception::intent`（宿主产出，`InteractionCues`），**动作意图词汇表**在 `act::intent`。图上那格 `channel（频道/上下文含话题）` 在代码里是**状态层**的会话快照（`state.cognitive.working`），不是感知产物——不改代码，按此登记 |
+| **平台边界** ports / driver / channel | ✅ `f99156f` | `crates/yunxi-core/src/platform/{ports,driver,channel}.rs`。**图上那条 `ports → driver → channel` 是声明不是调用链**：三者都由 runtime 装配，谁都不调下一个（写进了 `platform/mod.rs`）；旧 `adapter` 路径只保留兼容别名 |
+| **感知与解释层** event / intent / attention / channel | 🔀 `7b15d4f` | `perception/{event,attention,intent}.rs`。两个"intent"曾同名两义，已分开：**语义理解**在 `perception::intent`（宿主产出，`InteractionCues`），**动作意图词汇表**在 `action::intent`。图上那格 `channel（频道/上下文含话题）` 在代码里是**状态层**的会话快照（`state.cognitive.working`），不是感知产物——不改代码，按此登记 |
 | **语义理解（后验观察链，不是主链上的一步）** | 🔀 `7b15d4f` `387aeba` | 图把 `intent` 画在 `event → attention` 之间，**代码里它在主链之外**：宿主那次会话理解是后台跑的（宿主不等待它），结果到账时原消息早已处理完，所以它作为 `MessageInterpretedEvent` 走**晚到通道**，运行时对它 `observed_without_planning`（不买模型轮、不回头改这一轮的回复判定）。它带来的是**后验**：`speech_act` 进注意力读数与诊断面，解释结果按因果 ID（`message_id`）与会话归属（`conversation_id`）落进**原消息所在会话**的上下文，供**后续**回合使用；本轮的"回不回、回什么"不受它影响。**这是刻意契约**（"同一份理解不重复花钱"），不是待补的缺口。宿主两条自有回复路径（`model/{private,group}.rs`）手里没有 Core 的因果 ID，只能按人归属上报——那两条路的解释只服务画像与关系 |
 | **认知状态层** cognitive_state { affect · relation · attention · working_memory } | ✅ `b237d97` `2246a6a` | `state/{cognitive,working,working_memory,affect,relation}.rs`。两条边界写进 `state/mod.rs`：① 聚合是每轮的工作副本、**端口才是持久化的 owner**（所以"状态属于谁"靠注水，不需要复合键）；② 按会话与按人是两件事 |
 | **预测与世界模型** world_model → expectation → prediction → prediction_error | ✅ `c69f0d7` | `world_model/expectation.rs`（自述"我预测接下来会发生什么"，P6 从执行层迁入）+ `world_model/prediction.rs` + `cognition/prediction.rs`（误差压力） |
@@ -31,7 +31,7 @@
 | **执行层** executive → speak / wait / silence | ✅ `141cc97` `c086168` `bed1e10` | `executive/{plan,decision,arbiter}.rs` + 控制器：**规划、判定、仲裁三者都在执行层**（9750 行 / 10 文件）。编排留在 `expression.rs`（执行层不得回头调驱动层，policy 有同名规则） |
 | **能力层** model → action | ➖ 勘误 | 代码里**模型不产行动**：`model.intrinsic → executive.plan`、`expression → model`（发言单），每个动作仍过执行层的仲裁。这一层位置不动 |
 | **运行时** 节拍调度 · 事件队列 · 反思触发 · 资源管理 | ✅ 已满足 | `runtime.kernel` 一族（结构库里 12 个子模块：回合、闸门、编码、预期、工具、擦除、结果、上下文、节拍、配置、处理、不变式） |
-| **支撑模块** ports / driver / channel（与外部能力 ⇄） | ✅ `f99156f` | 同"适配器"一行；外部能力（QQ / 工具 / 库）由宿主实现那三个 trait |
+| **支撑模块** ports / driver / channel（与外部能力 ⇄） | ✅ `f99156f` | 同"平台边界"一行；外部能力（QQ / 工具 / 库）由宿主实现那三个 trait |
 
 ### 1.2 v2 右栏「模块依赖图（单向依赖）」
 

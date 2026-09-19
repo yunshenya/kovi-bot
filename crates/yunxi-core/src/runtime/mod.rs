@@ -1,3 +1,9 @@
+//! Runtime synchronization model.
+//!
+//! Hosts may clone [`RuntimeIngress`] and submit concurrently, but every command enters one
+//! bounded FIFO. [`CognitiveRuntime`] owns the only receiver and all mutable cognitive state, so
+//! state transitions are serialized by construction instead of coordinated through shared locks.
+
 use crate::executive::arbiter::{
     ActOutcome, ActionArbiter, ActionPort, ActionResult, ExpressionOutcome,
 };
@@ -12,7 +18,6 @@ use invariants::{
     validate_intent_targets,
 };
 
-use crate::adapter::ports::CoreServices;
 use crate::executive::plan::{
     DecisionPlan, MAX_PLANNER_GOALS, MAX_PLANNER_INTENTS, MAX_PLANNER_PARTICIPANTS, Planner,
     PlannerError, PlannerInput, PlannerOutputValidationError, PlannerStateSnapshot,
@@ -36,6 +41,7 @@ use crate::perception::event::{
     EventPriority, EventScope, EventType, EventValidationError, MAX_TOOL_RESULT_BYTES,
     MAX_TOOL_RESULT_CHARS, WorldEvent, WorldEventKind,
 };
+use crate::platform::ports::CoreServices;
 use crate::state::transition::{
     PendingPredictionMiss, event_person_id, planner_input_contains_open_loop,
 };
@@ -307,14 +313,18 @@ pub enum RuntimeConfigError {
     Ticks(#[from] crate::TickError),
 }
 
+/// Cloneable multi-producer entrance to the single-writer cognitive runtime.
+///
+/// This type owns no cognitive state. Clones only enqueue commands; callers must drive the one
+/// [`CognitiveRuntime`] returned by [`CognitiveRuntime::new`] to apply them.
 #[derive(Debug, Clone)]
-pub struct RuntimeHandle {
+pub struct RuntimeIngress {
     sender: mpsc::Sender<RuntimeCommand>,
     max_trace_depth: u8,
     wake_requests: WakeRequestQueue,
 }
 
-impl RuntimeHandle {
+impl RuntimeIngress {
     /// Drain Core-originated wake signals. Draining claims each dedupe key once;
     /// the host must acknowledge a request after it admits the corresponding
     /// autonomous tick.
@@ -491,6 +501,9 @@ impl RuntimeHandle {
             .map_err(|_| DataErasureError::AcknowledgementDropped)
     }
 }
+
+/// Compatibility name for callers compiled against the pre-v2 runtime API.
+pub type RuntimeHandle = RuntimeIngress;
 
 fn bounded_conversation_ids<I>(conversation_ids: I) -> Result<Vec<ConversationId>, DataErasureError>
 where
@@ -821,7 +834,7 @@ pub struct CognitiveRuntime {
     world_confidence: Option<InstalledCalibrationSource>,
     thought_tuning: crate::ThoughtTuning,
     /// Signals produced by offline cognition and claimed by the host through
-    /// [`RuntimeHandle::drain_wake_requests`].
+    /// [`RuntimeIngress::drain_wake_requests`].
     wake_requests: WakeRequestQueue,
     /// 分时间尺度的认知节拍（见 [`crate::cognitive_tick`]）。**Runtime 只调度**：
     /// 决定该不该跑、跑得起跑不起，跑什么由各领域自己负责。
@@ -1187,7 +1200,8 @@ impl DataErasureState {
 }
 
 impl CognitiveRuntime {
-    pub fn new(config: RuntimeConfig) -> Result<(RuntimeHandle, Self), RuntimeConfigError> {
+    /// Creates one bounded multi-producer ingress and its sole state-writing runtime.
+    pub fn new(config: RuntimeConfig) -> Result<(RuntimeIngress, Self), RuntimeConfigError> {
         if config.event_queue_capacity == 0 {
             return Err(RuntimeConfigError::ZeroQueueCapacity);
         }
@@ -1205,7 +1219,7 @@ impl CognitiveRuntime {
         let (sender, receiver) = mpsc::channel(config.event_queue_capacity);
         let wake_requests = WakeRequestQueue::default();
         Ok((
-            RuntimeHandle {
+            RuntimeIngress {
                 sender,
                 max_trace_depth: config.max_trace_depth,
                 wake_requests: wake_requests.clone(),
@@ -1265,10 +1279,10 @@ impl CognitiveRuntime {
     pub fn new_with_services(
         config: RuntimeConfig,
         services: CoreServices,
-    ) -> Result<(RuntimeHandle, Self), RuntimeConfigError> {
-        let (handle, mut runtime) = Self::new(config)?;
+    ) -> Result<(RuntimeIngress, Self), RuntimeConfigError> {
+        let (ingress, mut runtime) = Self::new(config)?;
         runtime.install_services(services);
-        Ok((handle, runtime))
+        Ok((ingress, runtime))
     }
 
     /// Installs a planner without changing the bounded event queue or state.
@@ -2528,7 +2542,7 @@ impl CognitiveRuntime {
             } => {
                 // 强化先于记账：抬不动那条记忆时痕迹仍要如实记下"又发生了一次"，
                 // 否则下一次还会照着同一个数再试。
-                let _ = crate::adapter::ports::MemoryStore::reinforce(
+                let _ = crate::platform::ports::MemoryStore::reinforce(
                     services.memory.as_ref(),
                     scope,
                     memory_id,
@@ -3989,7 +4003,7 @@ impl CognitiveRuntime {
             // It applies to **acts** only. Expression (and Core's own state)
             // is exempt by name — see `ActionClass` — so the reply that answers
             // the person talking to her is never the thing the ceiling kills.
-            if let crate::act::action::ActionClass::Act { tool_name } = proposed.classify()
+            if let crate::action::action::ActionClass::Act { tool_name } = proposed.classify()
                 && let Some(effect) = arbiter.config().capabilities.effect_of(tool_name)
                 && !effect.within(round_effect_ceiling)
             {
@@ -7565,11 +7579,6 @@ mod tests {
         duplicate_action_already_succeeded, message_sent_event, tool_follow_up_event,
         validate_intent_targets,
     };
-    use crate::adapter::ports::{
-        AffectStore, AffectStoreFuture, CoreServices, GoalStore, GoalStoreFuture, MemoryStore,
-        MemoryStoreFuture, OpenLoopStore, OpenLoopStoreFuture, RelationStore, RelationStoreError,
-        RelationStoreFuture,
-    };
     use crate::executive::arbiter::{
         ActOutcome, ActionArbiter, ActionArbiterConfig, ActionOutcome, ActionPort, ActionReceipt,
         ActionRejection, ActionResult, EnvironmentCapabilities, ExecutionTimer, ExpressionOutcome,
@@ -7597,6 +7606,11 @@ mod tests {
     };
     use crate::perception::interpretation::{
         InterpretationEvidence, InterpretationTarget, InterpretedMessage, SpeechAct,
+    };
+    use crate::platform::ports::{
+        AffectStore, AffectStoreFuture, CoreServices, GoalStore, GoalStoreFuture, MemoryStore,
+        MemoryStoreFuture, OpenLoopStore, OpenLoopStoreFuture, RelationStore, RelationStoreError,
+        RelationStoreFuture,
     };
     use crate::{DecisionActionKind, ExecutiveScope, ToolNotificationPolicy};
     use chrono::Utc;
@@ -15056,14 +15070,14 @@ mod tests {
             _scopes: &'a [crate::MemoryScope],
             _since: chrono::DateTime<Utc>,
             _limit: usize,
-        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
+        ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>> {
             Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
         }
 
         fn upsert<'a>(
             &'a self,
             trace: &'a crate::MemoryTrace,
-        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+        ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
@@ -15077,7 +15091,7 @@ mod tests {
             &self,
             _scope: crate::MemoryScope,
             key: &str,
-        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'_, bool> {
+        ) -> crate::platform::ports::MemoryTraceStoreFuture<'_, bool> {
             let key = key.to_owned();
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
@@ -15090,7 +15104,7 @@ mod tests {
         fn delete_scopes<'a>(
             &'a self,
             scopes: &'a [crate::MemoryScope],
-        ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, usize> {
+        ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, usize> {
             Box::pin(async move {
                 let mut traces = self.traces.lock().expect("traces lock");
                 let before = traces.len();
@@ -15216,7 +15230,7 @@ mod tests {
                 _scopes: &'a [crate::MemoryScope],
                 _since: chrono::DateTime<Utc>,
                 _limit: usize,
-            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>>
+            ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, Vec<crate::MemoryTrace>>
             {
                 Box::pin(async move { Ok(self.traces.lock().expect("traces lock").clone()) })
             }
@@ -15224,7 +15238,8 @@ mod tests {
             fn upsert<'a>(
                 &'a self,
                 trace: &'a crate::MemoryTrace,
-            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace> {
+            ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, crate::MemoryTrace>
+            {
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
                     traces.retain(|existing| existing.key() != trace.key());
@@ -15237,7 +15252,7 @@ mod tests {
                 &self,
                 _scope: crate::MemoryScope,
                 key: &str,
-            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'_, bool> {
+            ) -> crate::platform::ports::MemoryTraceStoreFuture<'_, bool> {
                 let key = key.to_owned();
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
@@ -15250,7 +15265,7 @@ mod tests {
             fn delete_scopes<'a>(
                 &'a self,
                 scopes: &'a [crate::MemoryScope],
-            ) -> crate::adapter::ports::MemoryTraceStoreFuture<'a, usize> {
+            ) -> crate::platform::ports::MemoryTraceStoreFuture<'a, usize> {
                 Box::pin(async move {
                     let mut traces = self.traces.lock().expect("traces lock");
                     let before = traces.len();
@@ -15270,7 +15285,7 @@ mod tests {
             fn remember<'a>(
                 &'a self,
                 draft: &'a MemoryDraft,
-            ) -> crate::adapter::ports::MemoryStoreFuture<'a, Memory> {
+            ) -> crate::platform::ports::MemoryStoreFuture<'a, Memory> {
                 Box::pin(async move {
                     Memory::from_draft(crate::MemoryId::new(), draft, Utc::now()).map_err(|error| {
                         crate::MemoryStoreError::InvalidRequest {
@@ -15283,7 +15298,7 @@ mod tests {
             fn recall<'a>(
                 &'a self,
                 _query: &'a MemoryQuery,
-            ) -> crate::adapter::ports::MemoryStoreFuture<'a, Vec<Memory>> {
+            ) -> crate::platform::ports::MemoryStoreFuture<'a, Vec<Memory>> {
                 Box::pin(async { Ok(Vec::new()) })
             }
 
@@ -15291,7 +15306,7 @@ mod tests {
                 &self,
                 _scope: crate::MemoryScope,
                 _id: crate::MemoryId,
-            ) -> crate::adapter::ports::MemoryStoreFuture<'_, bool> {
+            ) -> crate::platform::ports::MemoryStoreFuture<'_, bool> {
                 Box::pin(async { Ok(false) })
             }
 
@@ -15300,7 +15315,7 @@ mod tests {
                 _scope: crate::MemoryScope,
                 id: crate::MemoryId,
                 gain: u8,
-            ) -> crate::adapter::ports::MemoryStoreFuture<'_, bool> {
+            ) -> crate::platform::ports::MemoryStoreFuture<'_, bool> {
                 Box::pin(async move {
                     self.reinforcements
                         .lock()

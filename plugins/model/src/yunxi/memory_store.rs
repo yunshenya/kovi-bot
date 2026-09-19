@@ -1187,7 +1187,7 @@ impl MemoryStore for PostgresMemoryStore {
         scope: MemoryScope,
         id: MemoryId,
         gain: u8,
-    ) -> yunxi_core::adapter::ports::MemoryStoreFuture<'_, bool> {
+    ) -> yunxi_core::platform::ports::MemoryStoreFuture<'_, bool> {
         Box::pin(async move { PostgresMemoryStore::reinforce(self, scope, id, gain).await })
     }
 }

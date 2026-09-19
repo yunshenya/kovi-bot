@@ -53,7 +53,7 @@ fn person_has_floor @ crates/yunxi-core/src/world_model/social_scene.rs
 fn planner_input @ crates/yunxi-core/src/runtime/mod.rs
 fn planner_input_with_context @ crates/yunxi-core/src/runtime/mod.rs
 fn predicted_outcomes @ crates/yunxi-core/src/world_model/simulation.rs
-fn proactive_with_metadata @ crates/yunxi-core/src/act/action.rs
+fn proactive_with_metadata @ crates/yunxi-core/src/action/action.rs
 fn process_event_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_event @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner @ crates/yunxi-core/src/runtime/mod.rs
@@ -74,8 +74,8 @@ fn validate_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn validate_without_scope_policy @ crates/yunxi-core/src/world_model/causal.rs
 fn verify_assets @ crates/yunxi-core/src/model/manifest.rs
 fn weights_sum @ crates/yunxi-core/src/memory/mod.rs
-fn with_action_id @ crates/yunxi-core/src/act/action.rs
-fn with_action_metadata @ crates/yunxi-core/src/act/action.rs
+fn with_action_id @ crates/yunxi-core/src/action/action.rs
+fn with_action_metadata @ crates/yunxi-core/src/action/action.rs
 fn with_adapter @ crates/yunxi-core/src/model/mod.rs
 fn with_allowed_actors @ crates/yunxi-core/src/executive/arbiter.rs
 fn with_allowed_conversations @ crates/yunxi-core/src/executive/arbiter.rs
@@ -98,5 +98,5 @@ struct SelfBelief @ crates/yunxi-core/src/mind/self_model.rs
 struct StatePropertySnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct TickLine @ crates/yunxi-core/src/state/tick.rs
 struct ToolSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
-struct UnavailableMemoryTraceStore @ crates/yunxi-core/src/adapter/ports.rs
+struct UnavailableMemoryTraceStore @ crates/yunxi-core/src/platform/ports.rs
 Utc::now() in runtime.rs production = 44

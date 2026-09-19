@@ -12,7 +12,7 @@
 
 # 0. 文档导览与实现状态
 
-> **定位**：本文档是 Yunxi World Model v4 的**权威设计蓝图**（266+ 小节，含 Phase 0–16 建设计划、分组目录与行为场景）。**它描述的是目标状态**——当前代码只实现了其中最小的一层（见 §0.1），其余实现路径按 §175 的 Phase 顺序推进。阅读时请先看本节，避免把“设计”误读为“已上线”。
+> **定位**：本文档是 Yunxi World Model v4 的**权威设计蓝图**（266+ 小节，含 Phase 0–16 建设计划、分组目录与行为场景）。当前代码已经落地领域模型、宿主运行时与持久化主链；行为投影仍按 §175 的阶段逐步接入。阅读时请先看本节，区分“运行时强制存在”和“某项行为影响已 active”。
 >
 > 📌 **实施路线**：按价值密度排序的渐进计划见 [yunxi-world-model-v4-rollout.md](./yunxi-world-model-v4-rollout.md)。
 
@@ -34,7 +34,7 @@
 | 与 OpenLoop/Mind 的接入 | 🔶 部分（watch 开环已接；§93–95、§112 其余未接） | `observe_world_fact` 的 `world_loop_draft` 分支 |
 | **Phase 0–16 建设计划**（§175–193） | 🔶 Phase 0–8 领域层已完成（`cargo test -p yunxi-core` 全绿，零平台耦合，无行为变更）；R1 传感器泛化（file_state）已接入；R2 观测面 `#情境/#world-status` 已可查当前局面；R3 场景喂入+碰撞已接；**R4 行为级接入已就绪（`influence_mode=active` 时用世界 interruption cost 抑制未点名群聊插话，默认 disabled 零行为变更）**；R5 预测领域层+工具失败预测器+**结果回比对校准（Predict→Act→Observe→Compare 闭环）**；R6 模拟领域层+**执行侧工具恢复模拟器**（纯值/Simulated/预算/缓存/陈旧检测）；R7 因果领域层+**工具失败重复≥3 → ObservedRepeatedPattern 晋升**（person-specific 仍禁）；R8 持久化已实现 | `crates/yunxi-core/src/world_model/`；`plugins/model/src/{config/world_model.rs,yunxi/world_model.rs,yunxi/world_model_store.rs,model/world_commands.rs}` |
 
-> **一句话现状**：v4 的**平台无关领域层（Phase 0–8）已全部落地**（有界、构造即校验、280+ 单元测试），插件侧已有**影子模式运行时 + Postgres 持久化**（观察/情境/场景/碰撞喂入、重启恢复、删除联动、`#情境` 观测命令，`[world_model] enabled=false` 默认关闭，绝不阻塞聊天）；**R4 Executive 行为级软信号仍为日志影子状态**，预测/模拟（R5–R7）仍在 rollout 路线图中。下文设计节引用的表结构已在实现中按目标 schema 建表。
+> **一句话现状**：v4 的**平台无关领域层（Phase 0–8）已全部落地**（有界、构造即校验、280+ 单元测试），插件侧 World Model **启动即初始化、不可配置关闭**，并接入 Postgres 持久化（观察/情境/场景/碰撞喂入、重启恢复、删除联动、`#情境` 观测命令）；`reply_context` 与 `influence_mode` 仍分别控制提示词投影和行为软信号，失败保持 fail-soft、不阻塞聊天。下文设计节引用的表结构已在实现中按目标 schema 建表。
 
 ## 0.2 分组目录
 
@@ -3885,41 +3885,21 @@ LIMIT
 
 ---
 
-# 215. Feature Flags
+# 215. Runtime Activation And Behavioral Modes
 
-建议：
+World Model 是认知运行时的强制组成部分，没有总开关。`world_model.enabled` 是已删除的旧键，
+配置校验会把它报告为未知项。可配置的是持久化策略，以及世界状态是否投影到回复上下文或行为判定：
 
 ```toml
 [world_model]
-enabled = true
 shadow_mode = true
-
-[world_model.observation]
-enabled = true
-
-[world_model.entity]
-enabled = true
-
-[world_model.situation]
-enabled = true
-
-[world_model.hypothesis]
-enabled = false
-
-[world_model.social_scene]
-enabled = true
-
-[world_model.environment]
-enabled = true
-
-[world_model.prediction]
-enabled = false
-
-[world_model.simulation]
-enabled = false
-
-[world_model.causal]
-enabled = false
+persist = true
+persist_interval_secs = 30
+reply_context = "disabled"   # disabled / shadow / active
+influence_mode = "disabled"  # disabled / active
+observation_ttl_secs = 86400
+max_social_scenes = 256
+activity_window_secs = 60
 ```
 
 ---

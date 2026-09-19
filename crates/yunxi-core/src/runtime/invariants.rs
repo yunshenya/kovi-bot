@@ -146,7 +146,7 @@ pub(super) fn action_delivers_to_target(action: &crate::ProposedAction) -> bool 
     // 再抄一遍变体清单，否则将来新增一个表达变体会在这里被漏掉。
     matches!(
         action.classify(),
-        crate::act::action::ActionClass::Expression { .. }
+        crate::action::action::ActionClass::Expression { .. }
     )
 }
 

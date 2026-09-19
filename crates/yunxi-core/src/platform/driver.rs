@@ -178,7 +178,7 @@ impl TurnReport {
             // "这一轮她说了什么" = 表达里**本轮产出**的那些。以前这个条件靠
             // `SendMessage` 这个变体表达，现在它是显式属性（台账 §6.2）——把判据
             // 留在这里，是为了让"主动接触不算本轮产出"这件事有一个地方写着。
-            let crate::act::intent::CognitiveIntent::Speak {
+            let crate::action::intent::CognitiveIntent::Speak {
                 content,
                 is_turn_output: true,
                 ..
@@ -218,7 +218,7 @@ fn initiative_outcome(
     actions: &[ActionResult],
 ) -> Option<InitiativeTurnOutcome> {
     for (intent, action) in plan.intents.iter().zip(actions.iter()) {
-        let crate::act::intent::CognitiveIntent::Speak {
+        let crate::action::intent::CognitiveIntent::Speak {
             target: crate::SpeakTarget::Person(person_id),
             is_turn_output: false,
             motive: Some(motive),
@@ -800,9 +800,8 @@ fn resolved_directive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::act::action::ActionScope;
-    use crate::act::intent::{CognitiveIntent, ToolNotificationPolicy};
-    use crate::adapter::ports::CoreServices;
+    use crate::action::action::ActionScope;
+    use crate::action::intent::{CognitiveIntent, ToolNotificationPolicy};
     use crate::executive::arbiter::{
         ActOutcome, ActionArbiterConfig, ActionOutcome, ActionResult, EnvironmentCapabilities,
         ExecutionTimer, ExpressionOutcome,
@@ -813,6 +812,7 @@ mod tests {
     use crate::perception::event::{
         EventPriority, MessageContent, MessageReceivedEvent, WorldEventKind,
     };
+    use crate::platform::ports::CoreServices;
     use crate::runtime::RuntimeConfig;
     use chrono::Utc;
     use std::future::Future;

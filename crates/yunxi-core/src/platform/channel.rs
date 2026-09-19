@@ -39,7 +39,7 @@ pub trait ChannelAdapter: ActionPort + DeliveryResolver + Send + Sync {
 /// A reusable Core host runner. It owns no platform types: adapters translate
 /// normalized Core actions into concrete API calls at the ActionPort boundary.
 pub struct CoreHost {
-    handle: crate::RuntimeHandle,
+    ingress: crate::RuntimeIngress,
     runtime: CognitiveRuntime,
     arbiter: ActionArbiter,
     adapter: Arc<dyn ChannelAdapter>,
@@ -64,7 +64,7 @@ impl CoreHost {
         services: CoreServices,
         adapter: Arc<dyn ChannelAdapter>,
     ) -> Result<Self, crate::RuntimeConfigError> {
-        let (handle, runtime) = CognitiveRuntime::new_with_services(config, services)?;
+        let (ingress, runtime) = CognitiveRuntime::new_with_services(config, services)?;
         let arbiter = ActionArbiter::new(
             ActionArbiterConfig::default()
                 .with_capabilities(adapter.capabilities())
@@ -72,7 +72,7 @@ impl CoreHost {
         )
         .with_delivery_resolver(adapter.clone());
         Ok(Self {
-            handle,
+            ingress,
             runtime,
             arbiter,
             adapter,
@@ -81,7 +81,7 @@ impl CoreHost {
 
     /// Submit an event through Core's bounded ingress queue.
     pub async fn submit(&self, event: WorldEvent) -> Result<Admission, SubmitError> {
-        self.handle.submit(event).await
+        self.ingress.submit(event).await
     }
 
     /// Process one already-normalized event, including planning, arbitration,
@@ -111,8 +111,8 @@ impl CoreHost {
         event: WorldEvent,
         observer: &mut dyn CognitiveTurnObserver,
     ) -> Result<usize, SubmitError> {
-        self.handle.submit(event).await?;
-        Ok(crate::adapter::driver::drain(
+        self.ingress.submit(event).await?;
+        Ok(crate::platform::driver::drain(
             &mut self.runtime,
             &self.arbiter,
             self.adapter.as_ref(),

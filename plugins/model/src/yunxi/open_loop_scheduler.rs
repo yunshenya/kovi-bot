@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
 use yunxi_core::{
-    Admission, EventPriority, EventScope, OpenLoop, OpenLoopStore, Owner, RuntimeHandle,
+    Admission, EventPriority, EventScope, OpenLoop, OpenLoopStore, Owner, RuntimeIngress,
     WorldEvent, WorldEventKind,
 };
 
@@ -24,11 +24,11 @@ fn poll_interval(store: &dyn OpenLoopStore) -> std::time::Duration {
 }
 const OPEN_LOOP_RETRY_DELAY_SECS: i64 = 60;
 
-pub(crate) fn start(store: Arc<dyn OpenLoopStore>, runtime: RuntimeHandle) {
+pub(crate) fn start(store: Arc<dyn OpenLoopStore>, runtime: RuntimeIngress) {
     kovi::tokio::spawn(run(store, runtime));
 }
 
-async fn run(store: Arc<dyn OpenLoopStore>, runtime: RuntimeHandle) {
+async fn run(store: Arc<dyn OpenLoopStore>, runtime: RuntimeIngress) {
     loop {
         let now = Utc::now();
         if let Err(error) = store
@@ -119,7 +119,7 @@ enum DueSubmitError {
 }
 
 async fn submit_due(
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     item: &OpenLoop,
     now: DateTime<Utc>,
 ) -> Result<(), DueSubmitError> {

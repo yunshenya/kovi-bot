@@ -1,4 +1,4 @@
-use crate::act::intent::ToolNotificationPolicy;
+use crate::action::intent::ToolNotificationPolicy;
 use crate::executive::plan::{InteractionCueValidationError, InteractionCues};
 use crate::identity::{
     ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, PersonId,

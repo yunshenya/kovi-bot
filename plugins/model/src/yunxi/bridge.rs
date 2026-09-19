@@ -31,7 +31,7 @@ use yunxi_core::{
     EventPriority, EventScope, ExpressionOutcome, ExternalConversation, IdentityStore,
     InterpretationEvidence, InterpretationTarget, InterpretedMessage,
     MessageCollisionDetectedEvent, MessageContent, MessageId, MessageReceivedEvent, ModelBackend,
-    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeHandle,
+    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeIngress,
     SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
 };
 
@@ -72,7 +72,7 @@ const CORE_ACTION_INITIAL_ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_sec
 /// acknowledgement deadline, including bounded runtime feedback admission.
 const CORE_ACTION_COMPLETION_GRACE: Duration =
     CORE_ACTION_DISPATCH_TIMEOUT.saturating_add(Duration::from_secs(10));
-/// High-priority runtime events use backpressure in `RuntimeHandle::submit`.
+/// High-priority runtime events use backpressure in `RuntimeIngress::submit`.
 /// Keep that wait finite so one unhealthy runtime cannot stop the ingress loop.
 const CORE_RUNTIME_SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A durable reply mapping is authoritative, but it must not turn a transient
@@ -959,7 +959,7 @@ impl Drop for PrivateDataErasurePermit {
 #[derive(Clone)]
 pub(crate) struct CoreBridge {
     ingress: mpsc::Sender<IngressCommand>,
-    runtime: RuntimeHandle,
+    runtime: RuntimeIngress,
     action_arbiter: Option<Arc<ActionArbiter>>,
     action_port: Option<Arc<dyn ActionPort>>,
     blocked_users: Arc<StdMutex<HashSet<i64>>>,
@@ -2650,7 +2650,7 @@ impl IngressRouteTracker {
 async fn run_ingress(
     mut receiver: mpsc::Receiver<IngressCommand>,
     store: Arc<dyn IdentityStore>,
-    runtime: RuntimeHandle,
+    runtime: RuntimeIngress,
     model_backend: Option<Arc<super::core_model::KoviModelBackend>>,
     message_store: Option<Arc<super::identity_store::PostgresIdentityStore>>,
     executive_store: Option<Arc<super::executive_store::PostgresExecutiveStore>>,
@@ -3047,7 +3047,7 @@ async fn dispatch_action_with_timeout(
 #[allow(clippy::too_many_arguments)]
 async fn begin_data_erasure_at_ingress_barrier(
     user_id: i64,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     references: &mut MessageReferenceCache,
     routes: &mut IngressRouteTracker,
     model_backend: Option<&super::core_model::KoviModelBackend>,
@@ -3271,7 +3271,7 @@ fn collect_tracked_routes(
 
 async fn end_data_erasure_at_ingress_barrier(
     runtime_barrier_person_id: yunxi_core::PersonId,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
 ) -> anyhow::Result<()> {
     let resumed = runtime
         .end_data_erasure(runtime_barrier_person_id)
@@ -3286,7 +3286,7 @@ async fn end_data_erasure_at_ingress_barrier(
 
 async fn begin_group_data_erasure_at_ingress_barrier(
     group_id: i64,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     references: &mut MessageReferenceCache,
     model_backend: Option<&super::core_model::KoviModelBackend>,
     message_store: Option<&super::identity_store::PostgresIdentityStore>,
@@ -3348,7 +3348,7 @@ async fn begin_group_data_erasure_at_ingress_barrier(
 async fn end_group_data_erasure_at_ingress_barrier(
     group_id: i64,
     conversation_ids: Vec<ConversationId>,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     active: &mut HashMap<i64, Vec<ConversationId>>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -4079,7 +4079,7 @@ fn stash_pending_memory_line(
 async fn resolve_and_submit(
     message: &InboundMessage,
     store: &dyn IdentityStore,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     references: &mut MessageReferenceCache,
 ) -> anyhow::Result<()> {
     resolve_and_submit_inner(message, store, runtime, references, None, None, None, None).await
@@ -4090,7 +4090,7 @@ async fn resolve_and_submit(
 /// cannot later enqueue it unexpectedly; callers can therefore release any
 /// host-side admission and report a deterministic drop.
 async fn submit_runtime_with_timeout(
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     event: WorldEvent,
     wait: Duration,
 ) -> anyhow::Result<Admission> {
@@ -4124,7 +4124,7 @@ async fn resolve_projected_destination(
     priority: EventPriority,
     kind: WorldEventKind,
     store: &dyn IdentityStore,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
 ) -> Result<Admission, String> {
     let scope = match destination {
         crate::model::MessageDestination::Private(user_id) => {
@@ -4198,7 +4198,7 @@ fn inbound_interpretation(
 async fn resolve_and_submit_inner(
     message: &InboundMessage,
     store: &dyn IdentityStore,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
     references: &mut MessageReferenceCache,
     model_backend: Option<Arc<super::core_model::KoviModelBackend>>,
     message_store: Option<&super::identity_store::PostgresIdentityStore>,
@@ -4619,7 +4619,7 @@ async fn resolve_and_submit_collisions(
     sender_user_id: i64,
     store: &dyn IdentityStore,
     message_store: Option<&super::identity_store::PostgresIdentityStore>,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
 ) -> anyhow::Result<usize> {
     let external_conversation = address.external()?;
     let conversation_id = kovi::tokio::time::timeout(CORE_INGRESS_PROCESSING_TIMEOUT, async {
@@ -4655,7 +4655,7 @@ async fn resolve_and_submit_collisions(
 async fn submit_message_collisions(
     reply_scope: ReplyScope,
     conversation_id: ConversationId,
-    runtime: &RuntimeHandle,
+    runtime: &RuntimeIngress,
 ) -> anyhow::Result<usize> {
     let collisions = take_message_collisions(reply_scope).await;
     let collision_count = collisions.len();

@@ -1045,7 +1045,7 @@ pub fn trace_key(summary: &str) -> String {
         .collect()
 }
 
-use crate::adapter::ports::MemoryTraceStoreFuture;
+use crate::platform::ports::MemoryTraceStoreFuture;
 
 /// 痕迹的持久化端口。
 ///

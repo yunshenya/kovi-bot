@@ -30,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::act::intent::CognitiveIntent;
+use crate::action::intent::CognitiveIntent;
 use crate::executive::arbiter::{ActOutcome, ActionOutcome, ActionResult};
 use crate::executive::{ExpectationStatus, ExpectedEventPattern};
 
@@ -782,8 +782,8 @@ mod tests {
         let use_tool = CognitiveIntent::Act {
             tool_name: "time.now".to_owned(),
             input: "{}".to_owned(),
-            scope: crate::act::action::ActionScope::Person(crate::PersonId::new()),
-            notification_policy: crate::act::intent::ToolNotificationPolicy::Final,
+            scope: crate::action::action::ActionScope::Person(crate::PersonId::new()),
+            notification_policy: crate::action::intent::ToolNotificationPolicy::Final,
         };
         let attempt = attempt_from_intent(&use_tool, &result).expect("attempt");
         assert_eq!(attempt.tool(), "time.now");

@@ -56,10 +56,10 @@ fn mind_scope_to_memory_scope(scope: MindScope) -> yunxi_core::MemoryScope {
 ///
 /// 失败只记日志、返回 `None`：升格是加分项，写不进去不该把这次反思一起带走。
 async fn remember_trace_memory(
-    memories: &dyn yunxi_core::adapter::ports::MemoryStore,
+    memories: &dyn yunxi_core::platform::ports::MemoryStore,
     draft: &yunxi_core::MemoryDraft,
 ) -> Option<yunxi_core::MemoryId> {
-    match yunxi_core::adapter::ports::MemoryStore::remember(memories, draft).await {
+    match yunxi_core::platform::ports::MemoryStore::remember(memories, draft).await {
         Ok(memory) => Some(memory.id()),
         Err(error) => {
             kovi::log::warn!("Yunxi trace promotion failed: {error}");

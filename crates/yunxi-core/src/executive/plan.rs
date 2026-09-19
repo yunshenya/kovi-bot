@@ -20,7 +20,7 @@ pub use crate::state::relation::{
     drift_relation_state, relation_evidence_nudge,
 };
 
-use crate::act::intent::{CognitiveIntent, IntentValidationError};
+use crate::action::intent::{CognitiveIntent, IntentValidationError};
 use crate::executive::ExecutiveSnapshot;
 use crate::executive::arbiter::ActionCapability;
 use crate::executive::arbiter::ActionDescriptor;

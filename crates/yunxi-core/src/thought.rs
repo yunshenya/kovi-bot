@@ -777,7 +777,7 @@ mod tests {
             observed: crate::prediction::ObservedReality::Nothing,
             correlation: crate::prediction::PredictionCorrelation {
                 expectation_id: crate::executive::ExpectationId::new(),
-                action_id: crate::act::action::ActionId::new(),
+                action_id: crate::action::action::ActionId::new(),
                 trace_root: None,
             },
             outcome_label: "他会回话".to_owned(),
