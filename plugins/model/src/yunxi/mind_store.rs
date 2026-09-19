@@ -14,7 +14,7 @@ use yunxi_core::{
     MindConsolidationStore, MindDataErasure, MindDataErasureError, MindDataErasureFuture,
     MindScope, MindServices, MindStoreError, MindStoreFuture, OpenQuestion, OpenQuestionId,
     OpenQuestionStatus, OpenQuestionStore, Preference, PreferenceId, PreferenceStore, SelfIdentity,
-    SelfModel, SelfModelStore, lexical_terms,
+    SelfModel, SelfModelStore, lexical_terms, normalized_key, seeded_beliefs,
 };
 
 const MAX_LIST_LIMIT: usize = 128;
@@ -52,6 +52,38 @@ fn migrate_self_identity(current: &SelfModel, now: DateTime<Utc>) -> Option<Self
 #[derive(Debug, Clone)]
 pub(crate) struct PostgresMindStore {
     pool: PgPool,
+}
+
+/// 把一批种子看法补齐：**逐条按命题键查，缺了才写**。返回 `(本次写入, 补齐后存在)`。
+///
+/// 抽成对 `BeliefStore` 泛型的自由函数，是为了能用 `InMemoryMindStore` 直接测这条
+/// 逻辑：`PostgresMindStore` 的方法要真库、本地跑不了，而"重启不重复播种""不覆盖
+/// 学来的同命题看法""并发启动不当成失败"恰恰是这里最该被守住的三条。
+pub(crate) async fn ensure_seeds_exist(
+    store: &dyn BeliefStore,
+    beliefs: Vec<Belief>,
+) -> Result<(usize, usize), MindStoreError> {
+    let mut written = 0_usize;
+    let mut present = 0_usize;
+    for belief in beliefs {
+        let key = normalized_key(belief.proposition());
+        if store.find_by_key(MindScope::Global, &key).await?.is_some() {
+            present += 1;
+            continue;
+        }
+        match store.put(&belief, None).await {
+            Ok(_) => {
+                written += 1;
+                present += 1;
+            }
+            // 并发启动时另一份进程刚写完同一条：`put` 的回查会命中
+            // (scope_key, dedupe_key) 唯一约束并落成 VersionConflict。那等于
+            // "别人做完了"，不是错误。
+            Err(MindStoreError::VersionConflict { .. }) => present += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((written, present))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +312,29 @@ impl PostgresMindStore {
     #[must_use]
     pub(crate) fn services(self: &std::sync::Arc<Self>) -> MindServices {
         MindServices::from_store(std::sync::Arc::clone(self))
+    }
+
+    /// 确保人设种下的基础看法存在：**每条命题缺了才补**。
+    ///
+    /// 与 [`Self::ensure_self_model`] 同一套契约——查、缺了才写、并发启动不报错。
+    /// 区别只在于幂等的键：自我认知是一行 singleton，种子看法按**命题键**逐条判。
+    ///
+    /// **已有的同命题看法一律让位。** 若这条命题已经由反思学出来（`source` 是
+    /// `Reflection` / `Conversation`），它比种子更贴她此刻的状态；种子这时候插进去
+    /// 就是拿人设覆盖经历。只有"这条命题根本不存在"才写。
+    ///
+    /// 返回值是**库里当前存在的种子条数**（不是本次写入条数），启动自检要靠它把
+    /// 种子从"候选表是否为空"里扣掉，见 `yunxi::initialize`。本次写入多少条只进日志。
+    pub(crate) async fn ensure_seed_beliefs(&self) -> anyhow::Result<usize> {
+        let (written, present) = ensure_seeds_exist(self, seeded_beliefs(Utc::now()))
+            .await
+            .map_err(anyhow::Error::from)?;
+        if written > 0 {
+            kovi::log::info!(
+                "人设种子看法已写入：新增 {written} 条基础立场（当前共 {present} 条）"
+            );
+        }
+        Ok(present)
     }
 
     pub(crate) async fn status(&self) -> Result<MindStoreStatus, MindStoreError> {
@@ -1978,7 +2033,7 @@ fn mind_erasure_store_error(error: MindStoreError) -> MindDataErasureError {
 mod tests {
     use super::{
         LEGACY_SELF_IDENTITY_DESCRIPTION, PostgresMindStore, RecordTable, bump_meta,
-        episode_record, lock_meta, migrate_self_identity, put_record_tx,
+        ensure_seeds_exist, episode_record, lock_meta, migrate_self_identity, put_record_tx,
     };
     use chrono::{Duration, Utc};
     use sqlx_core::query::query;
@@ -1988,11 +2043,132 @@ mod tests {
     use yunxi_core::{
         AgendaItem, AgendaItemId, AgendaSource, AgendaStore, AgendaSubject, Belief, BeliefId,
         BeliefSource, BeliefStore, ConsolidationPlan, ConversationId, CuriosityId, CuriosityItem,
-        CuriosityStore, Episode, EpisodeId, EpisodeStore, EventId, Interest, InterestId,
-        InterestStore, MindConsolidationStore, MindDataErasure, MindScope, MindSource,
+        CuriosityStore, Episode, EpisodeId, EpisodeStore, EventId, InMemoryMindStore, Interest,
+        InterestId, InterestStore, MindConsolidationStore, MindDataErasure, MindScope, MindSource,
         MindStoreError, MindUpsert, OpenQuestion, OpenQuestionId, OpenQuestionStore, PersonId,
-        SelfModelStore, TraceContext,
+        SelfModelStore, TraceContext, normalized_key,
     };
+
+    /// 复现"两份进程同时启动、另一份刚写完同一条"的时序：**查的时候看不见，写的时候必冲突**。
+    ///
+    /// 真库上这是 `(scope_key, dedupe_key)` 唯一约束 → `put` 回查后落成 `VersionConflict`；
+    /// 用 `InMemoryMindStore` 复现不了（它按 id 存，同命题不同 id 不会冲突），所以这里
+    /// 用一个壳把那一刻钉死，免得这条分支只能靠线上偶发。
+    struct RacedSeedStore;
+
+    impl BeliefStore for RacedSeedStore {
+        fn get(&self, _id: BeliefId) -> yunxi_core::MindStoreFuture<'_, Option<Belief>> {
+            Box::pin(async { Ok(None::<Belief>) })
+        }
+
+        fn find_by_key<'a>(
+            &'a self,
+            _scope: MindScope,
+            _proposition_key: &'a str,
+        ) -> yunxi_core::MindStoreFuture<'a, Option<Belief>> {
+            Box::pin(async { Ok(None::<Belief>) })
+        }
+
+        fn put<'a>(
+            &'a self,
+            belief: &'a Belief,
+            _expected_version: Option<u64>,
+        ) -> yunxi_core::MindStoreFuture<'a, Belief> {
+            let conflict = MindStoreError::VersionConflict {
+                kind: "belief",
+                id: belief.id().to_string(),
+                expected: 0,
+                actual: 1,
+            };
+            Box::pin(async move { Err(conflict) })
+        }
+
+        fn relevant<'a>(
+            &'a self,
+            _scopes: &'a [MindScope],
+            _query: &'a str,
+            _now: chrono::DateTime<Utc>,
+            _limit: usize,
+        ) -> yunxi_core::MindStoreFuture<'a, Vec<Belief>> {
+            Box::pin(async { Ok(Vec::<Belief>::new()) })
+        }
+    }
+
+    /// **种子看法：缺了才补、重启不重复、不覆盖学来的同命题看法。**
+    ///
+    /// 用 `InMemoryMindStore` 而不是 `PostgresMindStore` 跑：这三条契约与介质无关，
+    /// 放这儿才能在本地（没有 `DATABASE_URL`）也真的被执行到，而不是只靠 CI 的
+    /// Postgres 用例。
+    #[tokio::test]
+    async fn seeds_are_written_once_and_never_displace_a_learned_belief() {
+        let seeds = yunxi_core::seeded_beliefs(Utc::now());
+        assert!(!seeds.is_empty(), "种子清单不能是空的");
+
+        // (1) 首次播种写满；同一个 store 上再跑一遍，一条都不该写。
+        let store = InMemoryMindStore::new();
+        let first = ensure_seeds_exist(&store, seeds.clone())
+            .await
+            .expect("first seeding");
+        assert_eq!(
+            first,
+            (seeds.len(), seeds.len()),
+            "首次播种应当每条都写进去"
+        );
+        let second = ensure_seeds_exist(&store, seeds.clone())
+            .await
+            .expect("restart seeding");
+        assert_eq!(second, (0, seeds.len()), "重启不该重复播种");
+
+        // (2) 已经有一条**学来的**同命题看法：种子让位，不能把它改口成 Seed。
+        let store = InMemoryMindStore::new();
+        let occupied = seeds[0].proposition().to_owned();
+        let learned = Belief::new(
+            BeliefId::new(),
+            MindScope::Global,
+            occupied.clone(),
+            0.93,
+            0.81,
+            BeliefSource::Reflection,
+            Vec::new(),
+            None,
+            Utc::now(),
+        )
+        .expect("valid learned belief");
+        // 多个 store trait 都在作用域里，方法名会重载，所以写全限定形式。
+        BeliefStore::put(&store, &learned, None)
+            .await
+            .expect("store the learned one");
+
+        let (written, present) = ensure_seeds_exist(&store, seeds.clone())
+            .await
+            .expect("seeding around an existing belief");
+        assert_eq!(written, seeds.len() - 1, "已存在的那条不该被写");
+        assert_eq!(present, seeds.len());
+
+        let stored =
+            BeliefStore::find_by_key(&store, MindScope::Global, &normalized_key(&occupied))
+                .await
+                .expect("lookup")
+                .expect("still present");
+        assert_eq!(stored.id(), learned.id(), "种子不得把学来的那条换掉");
+        assert_eq!(
+            stored.source(),
+            BeliefSource::Reflection,
+            "来源也不该被改成 Seed"
+        );
+        assert!((stored.confidence() - 0.93).abs() < f32::EPSILON);
+    }
+
+    /// **并发启动时另一份进程刚写完，算"做完了"，不算失败。**
+    #[tokio::test]
+    async fn a_concurrent_seed_write_counts_as_done_not_failed() {
+        let seeds = yunxi_core::seeded_beliefs(Utc::now());
+        let (written, present) = ensure_seeds_exist(&RacedSeedStore, seeds.clone())
+            .await
+            .expect("并发冲突必须被当成别人做完了，而不是错误");
+        assert_eq!(written, 0, "一条都没轮到自己写");
+        assert_eq!(present, seeds.len(), "但它们都算已经存在");
+    }
 
     fn belief(
         id: BeliefId,

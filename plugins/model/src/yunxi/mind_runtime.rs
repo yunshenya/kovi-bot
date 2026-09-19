@@ -5663,6 +5663,24 @@ mod tests {
         ));
     }
 
+    /// **人设种子文案必须能过立场的词面闸。**
+    ///
+    /// 种子是直接写库的，不经过 `global_state_text_rejection`；一旦哪条种子含了
+    /// 「你 / 他 / 她 / 用户 / qq」这类词，它就会成为**模型永远造不出来、因而
+    /// `challenge` 的 target 也对不上**的看法——种子与学来的看法就成了两套互不相认
+    /// 的东西。所以这道闸要在测试里对着种子清单跑一遍。
+    #[test]
+    fn seed_beliefs_survive_the_stance_text_guard() {
+        for belief in yunxi_core::seeded_beliefs(Utc::now()) {
+            if let Some(reason) = global_state_text_rejection(belief.proposition()) {
+                panic!(
+                    "种子文案过不了立场词面闸（{reason}）：{}",
+                    belief.proposition()
+                );
+            }
+        }
+    }
+
     #[test]
     fn global_candidate_filter_rejects_person_and_sensitive_inferences() {
         assert!(safe_global_state_text("我认为诚实比迎合更重要"));

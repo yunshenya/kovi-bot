@@ -160,6 +160,19 @@ pub(crate) async fn pin_delivery_routes() -> RwLockReadGuard<'static, ()> {
     DELIVERY_ROUTE_LOCK.read().await
 }
 
+/// 候选表自检的判据：**一条"学来的"看法都没有**才算空。
+///
+/// 抽成纯函数是为了能测。判据本身很容易被写错，而写错的后果是**静默失效**：
+/// 种子看法让 `beliefs == 0` 永远不成立，于是那个探测器（2026-09-06「提示词被摘掉、
+/// 两张表长期 0 行却一声不吭」留下的）从此再也不会响，而没人会注意到。
+///
+/// `beliefs` 是库里全部看法条数，`seeded` 是其中人设种子那几条（按命题键逐条数出来的）。
+/// 种子是固定清单、且不可能与学来的看法共用一行，所以
+/// `beliefs <= seeded` 恰好等价于"学来的条数为 0"。
+fn mind_candidates_look_empty(beliefs: u64, seeded: usize, preferences: u64) -> bool {
+    beliefs <= seeded as u64 && preferences == 0
+}
+
 pub(crate) async fn initialize_database() -> Result<()> {
     if IDENTITY_STORE.get().is_some()
         && OPEN_LOOP_STORE.get().is_some()
@@ -295,15 +308,27 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresMindStore::new(pool.clone()));
         store.initialize_schema().await?;
         store.ensure_self_model().await?;
+        // 人设种下的基础看法：缺了才补。返回的是**库里已有的种子条数**，下面
+        // 那条自检要用它把种子扣掉。
+        let seed_beliefs = store.ensure_seed_beliefs().await?;
         // 候选表（beliefs / preferences）只由模型的 `[[INTERACTION_CUES]]` → mind_candidates
         // 写入。2026-09-06「清理文本协议」把那段提示词一起摘掉之后，这两张表长期 0 行却
         // 一声不吭，直到有人手动跑 `#立场` 才发现（见
         // `docs/yunxi-mind-v2-final-implementation-ready.md` §17.1）。所以启动时看一眼：
         // 空就明说，并指向该查的两处。
+        //
+        // **判据必须扣掉种子。** 上面刚补过人设种子，`status.beliefs` 从此不为 0，直接
+        // 拿它判"候选表为空"就等于把这个探测器永久关掉——而它存在的原因正是"生产者
+        // 掉线时没人发现"。种子是固定的那几条、按命题键逐条数出来的，所以
+        // `beliefs <= seed_beliefs` 恰好等价于"一条学来的看法都没有"。
         match store.status().await {
-            Ok(status) if status.beliefs == 0 && status.preferences == 0 => {
+            Ok(status)
+                if mind_candidates_look_empty(status.beliefs, seed_beliefs, status.preferences) =>
+            {
                 kovi::log::warn!(
-                    "Yunxi Mind 候选表为空（beliefs=0 preferences=0 interests={} open_questions={} active_agenda={}）：先查 Core 回复协议里 CORE_MIND_CANDIDATES_INSTRUCTION 是否还在下发（`#立场` 与日志里的「候选被安全过滤丢弃」是另外两处）",
+                    "Yunxi Mind 候选表为空（beliefs={} 全部是 {} 条人设种子、preferences=0 interests={} open_questions={} active_agenda={}）：先查 Core 回复协议里 CORE_MIND_CANDIDATES_INSTRUCTION 是否还在下发（`#立场` 与日志里的「候选被安全过滤丢弃」是另外两处）",
+                    status.beliefs,
+                    seed_beliefs,
                     status.interests,
                     status.open_questions,
                     status.active_agenda,
@@ -1703,8 +1728,29 @@ pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutiveSaveState, bootstrap_relation_from_chat, finish_executive_erasure_state};
+    use super::{
+        ExecutiveSaveState, bootstrap_relation_from_chat, finish_executive_erasure_state,
+        mind_candidates_look_empty,
+    };
     use yunxi_core::PersonId;
+
+    /// **种子看法不得把"候选表为空"这个探测器关掉。**
+    ///
+    /// 判据一旦退回 `beliefs == 0`，第一次启动播种之后它就永远为假——探测器静默失效，
+    /// 而它存在的理由正是"生产者掉线时没人发现"。所以这里把四种组合都钉住。
+    #[test]
+    fn seeded_beliefs_do_not_silence_the_empty_candidate_warning() {
+        // 只有种子：仍然算空，警告必须继续响。
+        assert!(mind_candidates_look_empty(5, 5, 0));
+        // 一条学来的：不算空。
+        assert!(!mind_candidates_look_empty(6, 5, 0));
+        // 种子还没补上、也没有学来的（库里真空）。
+        assert!(mind_candidates_look_empty(0, 5, 0));
+        // 看法全是种子，但偏好有内容：候选表不空。
+        assert!(!mind_candidates_look_empty(5, 5, 3));
+        // 种子被淘汰掉几条、剩下的全是种子：仍是空。
+        assert!(mind_candidates_look_empty(3, 3, 0));
+    }
 
     #[test]
     fn chat_bootstrap_never_invents_relation_tension() {
