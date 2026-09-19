@@ -93,6 +93,19 @@ jobs:
       - name: Verify CI gate test names exist
         run: ./scripts/ci-check-gate-names.sh
 
+      # TurnGate 训练器是 Python，它在 CI 里从来没有过覆盖：`train.py` 曾把
+      # 「子集内行号」当「全局样本 id」去索引全量特征矩阵，特征与标签因此逐条错位，
+      # 而脚本照常退出 0、照常导出 bundle。Rust 那一套全绿对这条管线没有任何约束力，
+      # 所以这里单独跑它的单元测试。
+      #
+      # 用 venv 而不是直接 `pip install`：ubuntu-latest 的系统 Python 带 PEP 668
+      # 的 EXTERNALLY-MANAGED 标记，直装会被拒绝。
+      - name: Run TurnGate trainer tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/turngate-venv"
+          "$RUNNER_TEMP/turngate-venv/bin/python" -m pip install --quiet --disable-pip-version-check "numpy==2.0.2"
+          "$RUNNER_TEMP/turngate-venv/bin/python" -m unittest discover -s tools/turngate -t tools/turngate -p 'test_*.py'
+
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
