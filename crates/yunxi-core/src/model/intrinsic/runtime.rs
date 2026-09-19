@@ -19,7 +19,7 @@ use tokio::time::timeout;
 pub type IntrinsicInferenceFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, IntrinsicInferenceError>> + Send + 'a>>;
 
-pub use super::grammar::DecisionDraft;
+pub use super::grammar::{DecisionDraft, GrammarTool};
 
 /// Cooperative cancellation for a single generation. Engines check this
 /// between decoding steps so a newer turn can reclaim the CPU promptly.
@@ -241,6 +241,7 @@ pub trait IntrinsicInferenceEngine: Send + Sync {
         &'a self,
         _request: &'a TextInferenceRequest,
         _control: IntrinsicGenerationControl,
+        _tools: Vec<GrammarTool>,
     ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
         Box::pin(async {
             Err(IntrinsicInferenceError::Unsupported {
@@ -475,8 +476,9 @@ impl IntrinsicModelRuntime {
     pub async fn infer_decision(
         &self,
         request: TextInferenceRequest,
+        tools: Vec<GrammarTool>,
     ) -> Result<DecisionDraft, IntrinsicInferenceError> {
-        self.infer_decision_with_control(request, IntrinsicGenerationControl::new())
+        self.infer_decision_with_control(request, IntrinsicGenerationControl::new(), tools)
             .await
     }
 
@@ -486,6 +488,7 @@ impl IntrinsicModelRuntime {
         &self,
         request: TextInferenceRequest,
         control: IntrinsicGenerationControl,
+        tools: Vec<GrammarTool>,
     ) -> Result<DecisionDraft, IntrinsicInferenceError> {
         if !self.config.enabled || !self.health().can_serve() {
             return Err(IntrinsicInferenceError::Unavailable);
@@ -502,7 +505,7 @@ impl IntrinsicModelRuntime {
                     if queued_control.is_cancelled() {
                         return Err(IntrinsicInferenceError::Cancelled);
                     }
-                    engine.infer_decision(&request, queued_control).await
+                    engine.infer_decision(&request, queued_control, tools).await
                 })
             })
             .await;

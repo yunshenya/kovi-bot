@@ -32,11 +32,11 @@ pub use generation::{
 pub use loader::{IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime};
 pub use minimind::MiniMindEngine;
 pub use runtime::{
-    DecisionDraft, IntrinsicCancelOnDrop, IntrinsicGenerationControl, IntrinsicInferenceEngine,
-    IntrinsicInferenceError, IntrinsicInferenceFuture, IntrinsicInferenceOutput,
-    IntrinsicModelRuntime, IntrinsicRuntimeError, IntrinsicRuntimeMetrics,
-    IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback, TextInferenceRequest,
-    VisionInferenceRequest,
+    DecisionDraft, GrammarTool, IntrinsicCancelOnDrop, IntrinsicGenerationControl,
+    IntrinsicInferenceEngine, IntrinsicInferenceError, IntrinsicInferenceFuture,
+    IntrinsicInferenceOutput, IntrinsicModelRuntime, IntrinsicRuntimeError,
+    IntrinsicRuntimeMetrics, IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback,
+    TextInferenceRequest, VisionInferenceRequest,
 };
 pub use text::{bounded_text_prompt, neutralize_chatml_markers};
 pub use tokenizer::{estimate_tokens, truncate_to_tokens};
@@ -225,17 +225,31 @@ impl IntrinsicModelBackend {
         // 工具名必须在本轮能力清单里。模型报一个宿主没声明的工具不是"额外能力"，
         // 是幻觉——放它过去，下游只会当成一次注定失败的调用。
         if let Some(tool) = draft.tool.as_deref()
-            && input
+            && let Some(descriptor) = input
                 .capabilities
                 .iter()
-                .any(|descriptor| descriptor.tool.as_deref() == Some(tool))
+                .find(|descriptor| descriptor.tool.as_deref() == Some(tool))
         {
-            plan.intents.push(CognitiveIntent::Act {
-                tool_name: tool.to_owned(),
-                input: String::new(),
-                scope: crate::ActionScope::Conversation(conversation_id),
-                notification_policy: crate::ToolNotificationPolicy::default(),
-            });
+            let declared = descriptor.params.as_slice();
+            let call = crate::ToolCall {
+                tool: tool.to_owned(),
+                arguments: draft.arguments.clone(),
+            };
+            // 声明了契约就按契约验：必需参数一个不能少、取值一个不能越界。
+            // 没声明契约的工具沿用旧口径——只认名字，不带参数。
+            let accepted = if declared.is_empty() {
+                call.arguments.is_empty()
+            } else {
+                call.validate(declared).is_ok()
+            };
+            if accepted {
+                plan.intents.push(CognitiveIntent::Act {
+                    tool_name: call.tool.clone(),
+                    input: call.render_input(declared),
+                    scope: crate::ActionScope::Conversation(conversation_id),
+                    notification_policy: crate::ToolNotificationPolicy::default(),
+                });
+            }
         }
         if let Some(goal) = draft.goal.as_deref() {
             plan.goal = Some(crate::PlanGoal::new(goal).map_err(|error| {
@@ -290,6 +304,9 @@ impl IntrinsicModelBackend {
         // 才退回文本路径。退回去是**有意的**：拿没训过的权重跑决策通道，
         // 语法照样会逼出一份形状合法但内容无意义的决策，那是退步不是能力。
         if !carries_image {
+            // 这一轮声明了参数契约的工具。空清单表示没有工具可调：
+            // 语法里就不会出现 `工具：` 的合法取值，也就写不出一次调用。
+            let tools = GrammarTool::declared(&input.capabilities);
             let control = IntrinsicGenerationControl::new();
             // 调用方被放弃时把取消传到引擎上：许可延后释放保证不超额，
             // 这个守卫保证被放弃的那次推理尽快收手。
@@ -303,6 +320,7 @@ impl IntrinsicModelBackend {
                         max_new_tokens: config.max_new_tokens,
                     },
                     control,
+                    tools,
                 )
                 .await
             {
@@ -523,6 +541,7 @@ mod tests {
             effect: Default::default(),
             may_carry_foreign_text: true,
             domain: None,
+            params: Vec::new(),
         }];
         let tooled_prompt = IntrinsicModelBackend::prompt(&tooled).expect("prompt").0;
         assert_ne!(baseline, tooled_prompt, "改可用工具必须改输入");
@@ -624,6 +643,7 @@ mod tests {
             &'a self,
             _request: &'a TextInferenceRequest,
             _control: IntrinsicGenerationControl,
+            _tools: Vec<GrammarTool>,
         ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
             let draft = self.draft.clone();
             Box::pin(async move { Ok(draft) })
@@ -705,6 +725,7 @@ mod tests {
             effect: Default::default(),
             may_carry_foreign_text: true,
             domain: None,
+            params: Vec::new(),
         }];
 
         let declared = decision_backend(DecisionDraft {
@@ -737,6 +758,87 @@ mod tests {
                 .iter()
                 .any(|intent| matches!(intent, CognitiveIntent::Act { .. })),
             "宿主没声明过的工具不能进计划"
+        );
+    }
+
+    /// 声明了契约的工具：参数按契约校验，并按**声明顺序**渲染成 `input`。
+    ///
+    /// 顺序由契约决定而不是由模型输出的先后决定——否则同一次调用会因为字段
+    /// 先后不同产生两种形态，下游再也对不上。
+    #[tokio::test]
+    async fn declared_tool_parameters_are_validated_and_rendered_in_contract_order() {
+        let mut input = text_input();
+        input.capabilities = vec![
+            crate::ActionDescriptor::tool("read_file", Default::default(), false).with_params([
+                crate::ToolParameter {
+                    name: "path".to_owned(),
+                    kind: crate::ToolParameterKind::Choice {
+                        options: vec!["a.txt".to_owned(), "b.txt".to_owned()],
+                    },
+                    required: true,
+                },
+                crate::ToolParameter {
+                    name: "mode".to_owned(),
+                    kind: crate::ToolParameterKind::Text { max_chars: 16 },
+                    required: false,
+                },
+            ]),
+        ];
+        // 模型先写 mode 再写 path：渲染出来仍按契约顺序。
+        let backend = decision_backend(DecisionDraft {
+            disposition: Some(DecisionDisposition::Reply),
+            text: Some("我去看看".to_owned()),
+            tool: Some("read_file".to_owned()),
+            arguments: vec![
+                ("mode".to_owned(), "full".to_owned()),
+                ("path".to_owned(), "b.txt".to_owned()),
+            ],
+            ..DecisionDraft::default()
+        });
+        let plan = ModelBackend::plan(&backend, &input)
+            .await
+            .expect("计划应当产出");
+        let act = plan
+            .intents
+            .iter()
+            .find_map(|intent| match intent {
+                CognitiveIntent::Act { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .expect("声明过的工具应当进计划");
+        assert_eq!(act, "path=b.txt\nmode=full");
+    }
+
+    /// 必需参数缺失 ⇒ **整条调用**丢掉，而不是拿半条合法调用去碰运气。
+    #[tokio::test]
+    async fn a_call_missing_a_required_parameter_is_dropped_whole() {
+        let mut input = text_input();
+        input.capabilities = vec![
+            crate::ActionDescriptor::tool("read_file", Default::default(), false).with_params([
+                crate::ToolParameter {
+                    name: "path".to_owned(),
+                    kind: crate::ToolParameterKind::Choice {
+                        options: vec!["a.txt".to_owned()],
+                    },
+                    required: true,
+                },
+            ]),
+        ];
+        let backend = decision_backend(DecisionDraft {
+            disposition: Some(DecisionDisposition::Reply),
+            text: Some("我去看看".to_owned()),
+            tool: Some("read_file".to_owned()),
+            ..DecisionDraft::default()
+        });
+        let plan = ModelBackend::plan(&backend, &input)
+            .await
+            .expect("计划应当产出");
+        assert!(
+            !plan
+                .intents
+                .iter()
+                .any(|intent| matches!(intent, CognitiveIntent::Act { .. })),
+            "缺必需参数的调用不能进计划"
         );
     }
 

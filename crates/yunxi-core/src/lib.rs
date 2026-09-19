@@ -124,6 +124,7 @@ pub use crate::executive::arbiter::{
     ActionResult, AuthorizationPolicy, EffectScope, EnvironmentCapabilities, ExecutionTimer,
     ExpressionOutcome, ExpressionPortFuture, MAX_RATE_LIMIT_WINDOW_ENTRIES,
     MAX_TRACKED_ACTION_KEYS, MAX_TRACKED_ACTION_SCOPES, PortAnswer, RateLimit, Reach, StaleReason,
+    ToolCall, ToolCallError, ToolParameter, ToolParameterKind,
 };
 pub use crate::perception::attention::{
     AttentionDisposition, AttentionReason, AttentionResult, AttentionSystem,

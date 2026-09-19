@@ -6,7 +6,7 @@
 //! the V3 runtime boundary.
 
 use super::completion::InputCompletion;
-use super::grammar::{DecisionDraft, DecisionGrammar};
+use super::grammar::{DecisionDraft, DecisionGrammar, GrammarTool};
 use super::runtime::{
     IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
     IntrinsicInferenceFuture, IntrinsicInferenceOutput, IntrinsicTokenCallback,
@@ -531,6 +531,7 @@ impl IntrinsicInferenceEngine for MiniMindEngine {
         &'a self,
         request: &'a TextInferenceRequest,
         control: IntrinsicGenerationControl,
+        tools: Vec<GrammarTool>,
     ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
         if !self.decision_channel {
             // 没训过就如实说"不会"。让语法逼出一份无意义的决策，
@@ -546,7 +547,7 @@ impl IntrinsicInferenceEngine for MiniMindEngine {
         Box::pin(async move {
             let result = tokio::task::spawn_blocking(move || {
                 inner
-                    .generate_decision(&request, &control)
+                    .generate_decision(&request, &control, tools)
                     .map(|(draft, _)| draft)
             })
             .await
@@ -860,6 +861,7 @@ impl MiniMindInner {
         &self,
         request: &TextInferenceRequest,
         control: &IntrinsicGenerationControl,
+        tools: Vec<GrammarTool>,
     ) -> GenerateResult<(DecisionDraft, usize)> {
         check_cancelled(control)?;
         let context_limit = self.context_limit.min(request.max_context_tokens.max(1));
@@ -873,7 +875,7 @@ impl MiniMindInner {
         let mut logits = self.forward(prompt_hidden, 0, &mut caches, control)?;
         let prompt_len = prompt_ids.len();
 
-        let mut grammar = DecisionGrammar::new();
+        let mut grammar = DecisionGrammar::with_tools(tools);
         let mut generated_ids: Vec<u32> = Vec::with_capacity(generation_limit);
         let mut accepted_text = String::new();
         let mut generated_tokens = 0_usize;

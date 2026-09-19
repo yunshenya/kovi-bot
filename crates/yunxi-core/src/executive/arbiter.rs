@@ -110,6 +110,227 @@ pub struct ActionDescriptor {
     /// 不声明也完全可以：那样的工具只拿到自己的那一份记录，不参与跨领域判断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// 这个工具接受哪些参数、各自允许取什么值。
+    ///
+    /// **契约由宿主声明，Core 只负责校验。** 在它出现之前，工具调用是
+    /// "一个名字 + 一段不透明字符串"：模型没有可学的东西，Core 也没有可校验的
+    /// 东西——名字拼错、参数漏了、取值越界，都要等工具自己失败才知道。
+    /// 声明之后：取值空间可枚举的参数能被受约束解码直接约束，
+    /// 其余的在计划成型之前就按契约拒掉。
+    ///
+    /// 不声明就是"没有契约"：这样的工具收不到 `参数：` 行，行为与以前完全一样。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ToolParameter>,
+}
+
+/// 一个工具参数允许取什么值。
+///
+/// 只留三种，因为它们对应三种**可判定**的约束：能枚举的、有界的、无界但有长度
+/// 上限的。不做嵌套、不做联合类型——契约越复杂，模型越学不动，校验越容易变成
+/// 事实上的猜测。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolParameterKind {
+    /// 从固定取值里挑一个。**可枚举**，所以能被受约束解码直接约束到这几个值上。
+    Choice { options: Vec<String> },
+    /// 闭区间整数。
+    Integer { min: i64, max: i64 },
+    /// 自由文本，带字符上限。
+    Text { max_chars: usize },
+}
+
+impl ToolParameterKind {
+    /// 取值是否落在契约里。**只判断，不猜测、不修正**。
+    #[must_use]
+    pub fn admits(&self, value: &str) -> bool {
+        match self {
+            Self::Choice { options } => options.iter().any(|option| option == value),
+            Self::Integer { min, max } => value
+                .parse::<i64>()
+                .is_ok_and(|parsed| parsed >= *min && parsed <= *max),
+            Self::Text { max_chars } => value.chars().count() <= *max_chars,
+        }
+    }
+
+    /// 生成过程中"到目前为止还合法"的判据，用来做受约束解码。
+    ///
+    /// 与 [`Self::admits`] 的区别：这里允许**还没写完**的前缀。没有它，
+    /// 约束就只能事后校验，等于又回到"让模型写对、写错就丢"。
+    #[must_use]
+    pub fn admits_prefix(&self, prefix: &str) -> bool {
+        match self {
+            Self::Choice { options } => options.iter().any(|option| option.starts_with(prefix)),
+            Self::Integer { min, max } => {
+                if prefix.is_empty() {
+                    return true;
+                }
+                let unsigned = prefix.strip_prefix('-').unwrap_or(prefix);
+                if unsigned.is_empty() {
+                    // 只写了负号：还得看这个区间里到底有没有负数。
+                    return prefix.starts_with('-') && *min < 0;
+                }
+                if !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return false;
+                }
+                // 数值本身还可能是更长数字的前缀；只排除"怎么接都落不进区间"的。
+                unsigned
+                    .parse::<i64>()
+                    .map(|parsed| {
+                        let magnitude = if prefix.starts_with('-') {
+                            -parsed
+                        } else {
+                            parsed
+                        };
+                        magnitude <= *max && magnitude >= *min
+                    })
+                    .unwrap_or(false)
+            }
+            Self::Text { max_chars } => prefix.chars().count() <= *max_chars,
+        }
+    }
+}
+
+/// 宿主声明的一个工具参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolParameter {
+    pub name: String,
+    pub kind: ToolParameterKind,
+    /// 缺省是可选：多一条可选参数报错，比少一条必需参数报错更烦人。
+    #[serde(default)]
+    pub required: bool,
+}
+
+impl ToolParameter {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 64
+            || !self.name.chars().all(is_parameter_name_char)
+        {
+            return Err("tool parameter name must be a short identifier");
+        }
+        match &self.kind {
+            ToolParameterKind::Choice { options } => {
+                if options.is_empty() || options.len() > 64 {
+                    return Err("tool parameter choice must offer between 1 and 64 options");
+                }
+                if options
+                    .iter()
+                    .any(|option| option.is_empty() || option.len() > 128)
+                {
+                    return Err("tool parameter choice option is empty or too long");
+                }
+            }
+            ToolParameterKind::Integer { min, max } => {
+                if min > max {
+                    return Err("tool parameter integer range is inverted");
+                }
+            }
+            ToolParameterKind::Text { max_chars } => {
+                if *max_chars == 0 || *max_chars > 4096 {
+                    return Err("tool parameter text bound is out of range");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 参数名允许的字符，与决策语言里 `参数：name=value` 的写法一致。
+fn is_parameter_name_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
+}
+
+/// 模型对某个工具给出的一次调用。
+///
+/// 它带的是**类型化参数**，不是一段不透明字符串：先按宿主声明的契约校验，
+/// 通过了才渲染成工具看到的形态。任何一条不合法就整条拒掉——半条合法的调用
+/// 比没有调用更危险，因为它看起来像"模型想做对但差一点"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub tool: String,
+    pub arguments: Vec<(String, String)>,
+}
+
+/// 一次工具调用被契约拒掉的原因。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolCallError {
+    #[error("host never declared tool `{tool}`")]
+    UndeclaredTool { tool: String },
+    #[error("tool `{tool}` declares no parameters")]
+    NoDeclaredParameters { tool: String },
+    #[error("tool `{tool}` has no parameter `{parameter}`")]
+    UndeclaredParameter { tool: String, parameter: String },
+    #[error("tool `{tool}` parameter `{parameter}` appears more than once")]
+    RepeatedParameter { tool: String, parameter: String },
+    #[error("tool `{tool}` parameter `{parameter}` is missing")]
+    MissingParameter { tool: String, parameter: String },
+    #[error("tool `{tool}` parameter `{parameter}` rejected value `{value}`")]
+    InvalidValue {
+        tool: String,
+        parameter: String,
+        value: String,
+    },
+}
+
+impl ToolCall {
+    /// 按声明校验。必需参数一个都不能少，取值一个都不能越界。
+    pub fn validate(&self, declared: &[ToolParameter]) -> Result<(), ToolCallError> {
+        if declared.is_empty() {
+            return Err(ToolCallError::NoDeclaredParameters {
+                tool: self.tool.clone(),
+            });
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(self.arguments.len());
+        for (name, value) in &self.arguments {
+            let Some(parameter) = declared.iter().find(|parameter| parameter.name == *name) else {
+                return Err(ToolCallError::UndeclaredParameter {
+                    tool: self.tool.clone(),
+                    parameter: name.clone(),
+                });
+            };
+            if seen.contains(&name.as_str()) {
+                return Err(ToolCallError::RepeatedParameter {
+                    tool: self.tool.clone(),
+                    parameter: name.clone(),
+                });
+            }
+            if !parameter.kind.admits(value) {
+                return Err(ToolCallError::InvalidValue {
+                    tool: self.tool.clone(),
+                    parameter: name.clone(),
+                    value: value.clone(),
+                });
+            }
+            seen.push(name);
+        }
+        for parameter in declared {
+            if parameter.required && !seen.contains(&parameter.name.as_str()) {
+                return Err(ToolCallError::MissingParameter {
+                    tool: self.tool.clone(),
+                    parameter: parameter.name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 渲染成 [`CognitiveIntent::Act`] 的 `input`。
+    ///
+    /// 形态是**每行一条 `name=value`**，顺序与声明一致：顺序由契约决定而不是由
+    /// 模型的输出顺序决定，否则同一次调用会因为字段先后不同而产生两种形态。
+    #[must_use]
+    pub fn render_input(&self, declared: &[ToolParameter]) -> String {
+        declared
+            .iter()
+            .filter_map(|parameter| {
+                self.arguments
+                    .iter()
+                    .find(|(name, _)| *name == parameter.name)
+                    .map(|(name, value)| format!("{name}={value}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 const fn default_may_carry_foreign_text() -> bool {
@@ -239,6 +460,7 @@ impl ActionDescriptor {
             effect: EffectScope::outward(),
             may_carry_foreign_text: false,
             domain: None,
+            params: Vec::new(),
         }
     }
 
@@ -254,6 +476,7 @@ impl ActionDescriptor {
             effect: EffectScope::outward(),
             may_carry_foreign_text: false,
             domain: None,
+            params: Vec::new(),
         }
     }
 
@@ -272,7 +495,21 @@ impl ActionDescriptor {
             effect,
             may_carry_foreign_text,
             domain: None,
+            params: Vec::new(),
         }
+    }
+
+    /// 声明这个工具接受的参数。
+    ///
+    /// 契约是**宿主的事实**：Core 不知道某个工具该收什么，只知道怎么校验。
+    /// 不声明就是没有契约——`参数：` 行不会出现，行为与该字段出现之前一致。
+    #[must_use]
+    pub fn with_params<I>(mut self, params: I) -> Self
+    where
+        I: IntoIterator<Item = ToolParameter>,
+    {
+        self.params = params.into_iter().collect();
+        self
     }
 
     /// 贴上领域/能力标签（见 [`Self::domain`]）。
