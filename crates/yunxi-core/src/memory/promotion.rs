@@ -189,7 +189,11 @@ pub fn promoted_memory(
             episode_id: episode.id(),
             reason: error.to_string(),
         },
-    )?;
+    )?
+    // **情节的身份就是来源**：一条情节是她把几段经历固化成的一段"发生过的事"，
+    // 所以它变成记忆时，来源毫无歧义地是 `Experience`（"真的发生过，但她的解读
+    // 可能有偏差"）。这一档日后被引用为证据时值 0.7，不是来源不明的那一档。
+    .with_source(MindSource::Experience);
     strength
         .apply(draft)
         .map_err(|error| EpisodePromotionError::NotEncodable {
@@ -431,6 +435,13 @@ mod tests {
         draft.validate().expect("升格出来的草稿必须自洽");
         crate::Memory::from_draft(crate::MemoryId::new(), &draft, Utc::now())
             .expect("升格出来的草稿必须能变成一条记忆");
+        // **来源必须标成 Experience。** 不标的话这条记忆日后被引用时会落到"来源不明"
+        // 那一档；标错的后果更直接——它决定证据强度（0.7 还是保守档）。
+        assert_eq!(
+            draft.source(),
+            Some(crate::MindSource::Experience),
+            "情节升格成的记忆，来源就是她自己的经历"
+        );
     }
 
     /// **同一件事被写成四条情节，只升格成一条记忆。**

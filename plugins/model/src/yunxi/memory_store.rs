@@ -17,7 +17,7 @@ use uuid::Uuid;
 use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
     MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, lexical_terms,
+    MemoryStoreFuture, MindSource, lexical_terms,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -50,6 +50,9 @@ fn core_memory_table_ddl() -> String {
                 importance SMALLINT NOT NULL CHECK (importance BETWEEN 0 AND {max_importance}),
                 tags JSONB NOT NULL DEFAULT '[]'::jsonb,
                 subject TEXT,
+                -- 这条记忆从哪来。可空：历史行与手工改过的行都是 NULL = 未知，
+                -- 不拿某一档冒充（见 `MemoryDraft::source`）。
+                source TEXT,
                 occurred_at TIMESTAMPTZ NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 CHECK ((scope_kind = '{global}' AND scope_id IS NULL) OR (scope_kind <> '{global}' AND scope_id IS NOT NULL))
@@ -131,6 +134,10 @@ impl PostgresMemoryStore {
             // `IF NOT EXISTS` + 可空默认值，对老行完全无破坏。
             "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS strength_updated_at TIMESTAMPTZ",
             "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb",
+            // **这条记忆从哪来。** 可空：老行没有这一项，NULL 表示"未知"，消费侧
+            // 必须回退到最保守的那一档，不许当"用户明说"。同 `subject` 一样走
+            // 附加式迁移，部署顺序不敏感。
+            "ALTER TABLE yunxi_memories ADD COLUMN IF NOT EXISTS source TEXT",
         ] {
             query(statement).execute(&mut *transaction).await?;
         }
@@ -651,8 +658,8 @@ impl PostgresMemoryStore {
         })?;
         query(
             "INSERT INTO yunxi_memories
-                (id, scope_kind, scope_id, kind, content, importance, tags, subject, occurred_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                (id, scope_kind, scope_id, kind, content, importance, tags, subject, source, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(id.into_uuid())
@@ -663,6 +670,7 @@ impl PostgresMemoryStore {
         .bind(i16::from(draft.importance()))
         .bind(tags)
         .bind(draft.subject())
+        .bind(draft.source().map(MindSource::as_str))
         .bind(draft.occurred_at())
         .execute(&mut **transaction)
         .await
@@ -749,7 +757,7 @@ impl PostgresMemoryStore {
             r#"
             WITH candidates AS (
                 (
-                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -777,7 +785,7 @@ impl PostgresMemoryStore {
                 )
                 UNION
                 (
-                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -807,7 +815,7 @@ impl PostgresMemoryStore {
                 (
                     -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
                     -- 越过作用域的语义召回是隐私问题，不是排序问题。
-                    SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                       AND importance >= $3
@@ -816,7 +824,7 @@ impl PostgresMemoryStore {
                       AND id = ANY($7::UUID[])
                 )
             )
-            SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
+            SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
             FROM candidates
             ORDER BY importance DESC, occurred_at DESC, created_at DESC, id DESC
             LIMIT $8
@@ -885,7 +893,7 @@ impl PostgresMemoryStore {
         let have: std::collections::HashSet<Uuid> =
             memories.iter().map(|m| m.id().into_uuid()).collect();
         let rows = query(
-            "SELECT id, kind, content, importance, tags, subject, occurred_at, created_at
+            "SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
              FROM yunxi_memories
              WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
                AND importance >= $3
@@ -1060,6 +1068,12 @@ fn core_memory_from_row(
     let subject = row
         .try_get::<Option<String>, _>("subject")
         .map_err(MemoryStoreError::storage)?;
+    // 来源同理，而且**只丢来源、不丢记忆**：认不出的值当"未知"。它是给证据定档用的
+    // 元数据，缺了只是回退到保守档；若为此让整次召回失败，代价与收益完全不成比例。
+    let source = row
+        .try_get::<Option<String>, _>("source")
+        .map_err(MemoryStoreError::storage)?
+        .and_then(|value| value.parse::<MindSource>().ok());
     let draft = MemoryDraft::new(scope, kind, content, occurred_at)
         .map_err(|error| MemoryStoreError::InvalidRequest {
             reason: error.to_string(),
@@ -1072,6 +1086,10 @@ fn core_memory_from_row(
     // 库里存的是收口过的值；解码时再收一次口，坏行只丢 subject、不丢整条记忆。
     let draft = match subject.and_then(|subject| draft.clone().with_subject(subject).ok()) {
         Some(with_subject) => with_subject,
+        None => draft,
+    };
+    let draft = match source {
+        Some(source) => draft.with_source(source),
         None => draft,
     };
     Memory::from_draft(id, &draft, created_at).map_err(|error| MemoryStoreError::InvalidRequest {

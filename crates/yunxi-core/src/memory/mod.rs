@@ -24,6 +24,7 @@ pub use promotion::{
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
+use crate::mind::MindSource;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -254,6 +255,12 @@ pub struct MemoryDraft {
     content: String,
     importance: u8,
     tags: Vec<String>,
+    /// 这条记忆是从哪来的。
+    ///
+    /// `None` = **未知**，不是某个默认档。所有 2026-09 之前写下的历史行都是它，
+    /// 手工改过的行也是。消费侧必须把"未知"当未知处理（回退到最保守的那一档），
+    /// 不许拿它冒充"用户明说"——那会把一条来源不明的记忆算成 0.9。
+    source: Option<MindSource>,
     /// 稳定键：同一个人、同一个 subject 只保留最新的一条（见
     /// [`remember_standing_requirement`]）。只有长期要求那类会带它。
     subject: Option<String>,
@@ -274,6 +281,7 @@ impl MemoryDraft {
             importance: 50,
             tags: Vec::new(),
             subject: None,
+            source: None,
             occurred_at,
         })
     }
@@ -308,6 +316,12 @@ impl MemoryDraft {
         self.subject.as_deref()
     }
 
+    /// 见 [`MemoryDraft::source`] 字段说明：`None` 是未知，不是某一档。
+    #[must_use]
+    pub const fn source(&self) -> Option<MindSource> {
+        self.source
+    }
+
     #[must_use]
     pub const fn occurred_at(&self) -> DateTime<Utc> {
         self.occurred_at
@@ -319,6 +333,17 @@ impl MemoryDraft {
     ) -> Result<Self, MemoryValidationError> {
         self.subject = Some(validate_subject(subject.into())?);
         Ok(self)
+    }
+
+    /// 记下这条记忆的来源。不设就是 `None`（未知）。
+    ///
+    /// 做成 builder 而不是 `new()` 的第五个参数，是为了让**只有知道来源的写入点**才付
+    /// 这次改动：`MemoryDraft::new` 有近四十处调用（多数是测试），它们无从判断来源，
+    /// 硬塞一个参数只会逼人填一个假值——而假来源比没有来源更糟。
+    #[must_use]
+    pub fn with_source(mut self, source: MindSource) -> Self {
+        self.source = Some(source);
+        self
     }
 
     pub fn with_importance(mut self, importance: u8) -> Result<Self, MemoryValidationError> {
@@ -360,6 +385,8 @@ pub struct Memory {
     importance: u8,
     tags: Vec<String>,
     subject: Option<String>,
+    /// 见 [`MemoryDraft::source`]：`None` 是"未知"，不是某一档。
+    source: Option<MindSource>,
     occurred_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -379,6 +406,7 @@ impl Memory {
             importance: draft.importance,
             tags: draft.tags.clone(),
             subject: draft.subject.clone(),
+            source: draft.source,
             occurred_at: draft.occurred_at,
             created_at,
         })
@@ -419,6 +447,12 @@ impl Memory {
         self.subject.as_deref()
     }
 
+    /// 这条记忆的来源；`None` = 未知（历史行、手工改过的行）。
+    #[must_use]
+    pub const fn source(&self) -> Option<MindSource> {
+        self.source
+    }
+
     #[must_use]
     pub const fn occurred_at(&self) -> DateTime<Utc> {
         self.occurred_at
@@ -447,6 +481,9 @@ impl<'de> Deserialize<'de> for Memory {
             /// 旧的状态文档里没有它（2026-09-17 才加）：缺省即"没有 subject"。
             #[serde(default)]
             subject: Option<String>,
+            /// 同上：旧文档没有来源，缺省即"未知"。
+            #[serde(default)]
+            source: Option<MindSource>,
             occurred_at: DateTime<Utc>,
             created_at: DateTime<Utc>,
         }
@@ -460,6 +497,9 @@ impl<'de> Deserialize<'de> for Memory {
             draft = draft
                 .with_subject(subject)
                 .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(source) = wire.source {
+            draft = draft.with_source(source);
         }
         Self::from_draft(wire.id, &draft, wire.created_at).map_err(serde::de::Error::custom)
     }
@@ -1257,6 +1297,65 @@ mod tests {
     // 端口方法要显式引入 trait 才能直接调（`store.remember(...)`）。
     use crate::MemoryStore as _;
     use chrono::Utc;
+
+    /// **来源必须能原样落库、原样读回。**
+    ///
+    /// `Memory` 的 `Deserialize` 是自己写的，里面那个 `Wire` 结构带
+    /// `deny_unknown_fields`——也就是说**加了字段却忘了往 `Wire` 里加，序列化往返会直接
+    /// 失败**，而编译器不会提醒。这条是唯一能挡住它的网：store 那条真库路径在 CI 上才跑。
+    #[test]
+    fn a_memory_source_survives_the_serde_round_trip() {
+        let draft = MemoryDraft::new(
+            MemoryScope::Global,
+            MemoryKind::Event,
+            "他当面说过这件事",
+            now_for_memory_test(),
+        )
+        .expect("valid draft")
+        .with_source(MindSource::Conversation);
+        let memory = Memory::from_draft(MemoryId::new(), &draft, now_for_memory_test())
+            .expect("valid memory");
+        assert_eq!(memory.source(), Some(MindSource::Conversation));
+
+        let payload = serde_json::to_value(&memory).expect("serialize");
+        assert_eq!(payload["source"], "conversation");
+        let decoded: Memory = serde_json::from_value(payload).expect("deserialize");
+        assert_eq!(decoded, memory, "往返之后必须逐字段相等");
+        assert_eq!(decoded.source(), Some(MindSource::Conversation));
+    }
+
+    /// **旧文档没有 `source`，必须读成"未知"，而不是某一档。**
+    ///
+    /// 把未知读成 `Conversation` 这类默认值，等于凭空给一条来源不明的记忆贴上
+    /// "用户明说"（0.9）——那是把元数据的缺失变成证据强度。
+    #[test]
+    fn an_old_memory_without_a_source_reads_back_as_unknown() {
+        let draft = MemoryDraft::new(
+            MemoryScope::Global,
+            MemoryKind::Fact,
+            "旧文档里的一条记忆",
+            now_for_memory_test(),
+        )
+        .expect("valid draft");
+        let memory = Memory::from_draft(MemoryId::new(), &draft, now_for_memory_test())
+            .expect("valid memory");
+        assert_eq!(memory.source(), None, "不设来源就是未知");
+
+        let mut payload = serde_json::to_value(&memory).expect("serialize");
+        let object = payload.as_object_mut().expect("对象");
+        object.remove("source");
+        assert!(!object.contains_key("source"), "这一格是用例的前提");
+
+        let decoded: Memory = serde_json::from_value(payload).expect("旧文档仍要能解码");
+        assert_eq!(decoded.source(), None, "没有 source 的旧行必须读成未知");
+    }
+
+    fn now_for_memory_test() -> DateTime<Utc> {
+        use chrono::TimeZone as _;
+        Utc.with_ymd_and_hms(2026, 9, 20, 12, 0, 0)
+            .single()
+            .expect("fixed test timestamp")
+    }
 
     /// 穷举表与拼写表必须一致：**不重、不漏、可往返**。
     ///

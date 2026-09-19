@@ -59,6 +59,49 @@ pub enum MindSource {
     Admin,
 }
 
+impl MindSource {
+    /// 每一种来源。
+    ///
+    /// 需要**穷举**的地方（记忆表的 CHECK 白名单、迁移）都从这里取，而不是各写一份
+    /// 字符串表：抄漏一份的后果是"第一次写入被拒"，而编译与测试都不会报错。
+    /// `MemoryKind::ALL` 那边写着同一条理由。
+    pub const ALL: [Self; 7] = [
+        Self::Seed,
+        Self::Experience,
+        Self::Conversation,
+        Self::ToolResult,
+        Self::Reflection,
+        Self::Inference,
+        Self::Admin,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seed => "seed",
+            Self::Experience => "experience",
+            Self::Conversation => "conversation",
+            Self::ToolResult => "tool_result",
+            Self::Reflection => "reflection",
+            Self::Inference => "inference",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+impl std::str::FromStr for MindSource {
+    type Err = MindValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str() == value)
+            .ok_or(MindValidationError::InvalidProposal {
+                reason: "unknown mind source",
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MindReasonTag {

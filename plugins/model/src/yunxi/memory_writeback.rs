@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use yunxi_core::{
     EventId, IdentityStore, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, Memory,
-    MemoryDraft, MemoryKind, MemoryScope, MemoryStore, PersonId,
+    MemoryDraft, MemoryKind, MemoryScope, MemoryStore, MindSource, PersonId,
 };
 
 /// 暂存多少条"已入站、还没投递"的回合。超出按入站顺序淘汰最旧的。
@@ -216,6 +216,7 @@ impl MemoryWriteback {
                 WRITEBACK_IMPORTANCE,
                 occurred_at,
                 &[],
+                MindSource::Conversation,
             )
             .await
             {
@@ -273,6 +274,7 @@ impl MemoryWriteback {
             importance,
             turn.occurred_at,
             &[SILENT_TURN_TAG],
+            MindSource::Conversation,
         )
         .await
         {
@@ -504,6 +506,14 @@ pub(crate) fn sender_label(card: Option<&str>, nickname: Option<&str>) -> String
     SenderNames::from_raw(card, nickname).display()
 }
 
+/// `source` 是**必填**参数，不是在这里按 kind 猜的默认值：来源决定这条记忆日后被
+/// 引用时算哪一档证据（0.9 / 0.7 / …），猜错就等于悄悄改了证据强度。每个调用点都
+/// 知道自己的内容从哪来，让它自己说。
+///
+/// 加上 `source` 就撞上 clippy 的参数门槛（8/7）。用豁免而不是打包成一个结构体：
+/// 这几个参数各自独立、没有天然分组，与本仓库其它构造点一致（`SelfModel::new`、
+/// `ProactiveCandidate::new` 同样如此）。
+#[allow(clippy::too_many_arguments)]
 async fn write_memory(
     store: &dyn MemoryStore,
     scope: MemoryScope,
@@ -512,6 +522,7 @@ async fn write_memory(
     importance: u8,
     occurred_at: DateTime<Utc>,
     tags: &[&str],
+    source: MindSource,
 ) -> Result<Memory, yunxi_core::MemoryStoreError> {
     // 渲染后的正文（含 JSON 结构）也必须落在记忆的限额内，否则 `MemoryDraft::new`
     // 会整条拒绝——那样丢的是一条记忆，而不是被截断的正文。这里宁可显式跳过并留痕。
@@ -531,7 +542,8 @@ async fn write_memory(
         .and_then(|draft| draft.with_tags(tags.iter().copied()))
         .map_err(|error| yunxi_core::MemoryStoreError::InvalidRequest {
             reason: error.to_string(),
-        })?;
+        })?
+        .with_source(source);
     store.remember(&draft).await
 }
 
@@ -561,6 +573,7 @@ pub(crate) async fn remember_person_memory(
         importance,
         Utc::now(),
         tags,
+        MindSource::Conversation,
     )
     .await?;
     Ok(())
