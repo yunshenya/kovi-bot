@@ -196,7 +196,15 @@ impl IntrinsicHostRuntime {
             max_context_tokens,
             max_new_tokens: 1,
         };
-        match self.runtime.classify_completion(request).await {
+        // 分类这一支以前完全没有取消来源：调用方的 future 被超时或 abort 掉之后，
+        // 那次分类仍然跑到底。守卫把"这个 future 被放弃"接到引擎的协作取消上。
+        let control = IntrinsicGenerationControl::new();
+        let _cancel_on_drop = control.cancel_on_drop();
+        match self
+            .runtime
+            .classify_completion_with_control(request, control)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
                 kovi::log::debug!("Yunxi input-completion classifier unavailable: {error}");
@@ -209,12 +217,23 @@ impl IntrinsicHostRuntime {
         &self,
         request: VisionInferenceRequest,
     ) -> Result<IntrinsicInferenceOutput, IntrinsicInferenceError> {
+        self.infer_vision_with_control(request, IntrinsicGenerationControl::new())
+            .await
+    }
+
+    pub(crate) async fn infer_vision_with_control(
+        &self,
+        request: VisionInferenceRequest,
+        control: IntrinsicGenerationControl,
+    ) -> Result<IntrinsicInferenceOutput, IntrinsicInferenceError> {
         if !self.supports_vision() {
             return Err(IntrinsicInferenceError::Unsupported {
                 capability: "vision".to_owned(),
             });
         }
-        self.runtime.infer_vision(request).await
+        self.runtime
+            .infer_vision_with_control(request, control)
+            .await
     }
 }
 

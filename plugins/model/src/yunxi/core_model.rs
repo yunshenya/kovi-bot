@@ -4740,8 +4740,9 @@ impl KoviModelBackend {
         // text-only request: doing so would answer a different question while
         // making the failure invisible to the caller.
         let output = if requires_vision {
-            // Vision inference currently owns its cancellation token inside the
-            // engine. Do not repeat it for an explicitly split message batch.
+            // 视觉支路同样按"被新回合顶替就取消"处理。以前这句注释说
+            // "取消令牌由引擎内部持有"——那正是缺陷：宿主无从取消，
+            // 被顶替的那一轮视觉推理会一路跑完。
             if deadline.is_some() {
                 return None;
             }
@@ -4753,14 +4754,28 @@ impl KoviModelBackend {
                 config.media.max_bytes,
             )
             .ok()?;
-            self.intrinsic
-                .infer_vision(VisionInferenceRequest {
-                    prompt,
-                    image,
-                    max_context_tokens: config.max_context_tokens,
-                    max_new_tokens,
-                })
-                .await
+            let control = IntrinsicGenerationControl::new();
+            let watcher_control = control.clone();
+            let watcher = kovi::tokio::spawn(async move {
+                while is_current(ticket).await {
+                    kovi::tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                watcher_control.cancel();
+            });
+            let output = self
+                .intrinsic
+                .infer_vision_with_control(
+                    VisionInferenceRequest {
+                        prompt,
+                        image,
+                        max_context_tokens: config.max_context_tokens,
+                        max_new_tokens,
+                    },
+                    control,
+                )
+                .await;
+            watcher.abort();
+            output
         } else {
             let control = IntrinsicGenerationControl::new();
             let watcher_control = control.clone();

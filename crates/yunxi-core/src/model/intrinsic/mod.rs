@@ -31,10 +31,11 @@ pub use generation::{
 pub use loader::{IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime};
 pub use minimind::MiniMindEngine;
 pub use runtime::{
-    IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
-    IntrinsicInferenceFuture, IntrinsicInferenceOutput, IntrinsicModelRuntime,
-    IntrinsicRuntimeError, IntrinsicRuntimeMetrics, IntrinsicRuntimeMetricsSnapshot,
-    IntrinsicTokenCallback, TextInferenceRequest, VisionInferenceRequest,
+    IntrinsicCancelOnDrop, IntrinsicGenerationControl, IntrinsicInferenceEngine,
+    IntrinsicInferenceError, IntrinsicInferenceFuture, IntrinsicInferenceOutput,
+    IntrinsicModelRuntime, IntrinsicRuntimeError, IntrinsicRuntimeMetrics,
+    IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback, TextInferenceRequest,
+    VisionInferenceRequest,
 };
 pub use text::{bounded_text_prompt, neutralize_chatml_markers};
 pub use tokenizer::{estimate_tokens, truncate_to_tokens};
@@ -293,6 +294,7 @@ mod tests {
         fn infer_vision<'a>(
             &'a self,
             _request: &'a VisionInferenceRequest,
+            _control: IntrinsicGenerationControl,
         ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
             self.vision_calls.fetch_add(1, Ordering::Relaxed);
             let result = self.vision_result.clone();
@@ -427,5 +429,184 @@ mod tests {
         assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
         assert_eq!(engine.text_calls.load(Ordering::Relaxed), 0);
         assert_eq!(engine.vision_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// 守卫析构必须取消；还活着的时候不许取消。
+    #[test]
+    fn the_cancel_on_drop_guard_cancels_exactly_when_it_is_dropped() {
+        let control = IntrinsicGenerationControl::new();
+        assert!(!control.is_cancelled());
+        {
+            let _guard = control.cancel_on_drop();
+            assert!(!control.is_cancelled(), "守卫还活着，不该提前取消");
+        }
+        assert!(control.is_cancelled(), "守卫析构必须取消这次生成");
+    }
+
+    /// 调用方的 future 被放弃（超时、abort、被顶替）时，取消要真的传到引擎上。
+    #[tokio::test]
+    async fn abandoning_the_call_cancels_the_generation_through_the_guard() {
+        let control = IntrinsicGenerationControl::new();
+        let observed = control.clone();
+        let pending = async move {
+            let _guard = control.cancel_on_drop();
+            std::future::pending::<()>().await;
+        };
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), pending).await;
+        assert!(timed_out.is_err(), "这个 future 本来就不该结束");
+        assert!(
+            observed.is_cancelled(),
+            "future 被放弃之后，引擎必须收到取消"
+        );
+    }
+
+    /// 已经取消的调用不许把 worker 启动起来。
+    #[tokio::test]
+    async fn a_cancelled_control_stops_the_call_before_the_worker_starts() {
+        let engine = Arc::new(TrackingEngine::new(Ok(IntrinsicInferenceOutput {
+            text: "vision response".to_owned(),
+            generated_tokens: 1,
+        })));
+        let runtime = IntrinsicModelRuntime::new(
+            Arc::clone(&engine) as Arc<dyn IntrinsicInferenceEngine>,
+            IntrinsicRuntimeConfig {
+                startup_self_test: false,
+                ..IntrinsicRuntimeConfig::default()
+            },
+        )
+        .expect("runtime should build");
+        let control = IntrinsicGenerationControl::new();
+        control.cancel();
+
+        let result = runtime
+            .infer_text_with_control(
+                TextInferenceRequest {
+                    prompt: "already cancelled".to_owned(),
+                    max_context_tokens: 64,
+                    max_new_tokens: 8,
+                },
+                control,
+                None,
+            )
+            .await;
+
+        assert!(matches!(result, Err(IntrinsicInferenceError::Cancelled)));
+        assert_eq!(engine.text_calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// 一个会一直堵到被放行为止的引擎，用来观察"同时有几个 worker 在跑"。
+    #[derive(Debug)]
+    struct BlockingEngine {
+        running: AtomicUsize,
+        peak: AtomicUsize,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl BlockingEngine {
+        fn new() -> Self {
+            Self {
+                running: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                // 零许可起步：`block()` 会一直等到 `release()` 放行。
+                // 用信号量而不是 `Notify`，是因为许可会留着，不存在
+                // "放行信号落在等待者注册之前"这种丢唤醒。
+                gate: tokio::sync::Semaphore::new(0),
+            }
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+
+        fn release(&self) {
+            self.gate.add_permits(8);
+        }
+
+        async fn block(&self) {
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(running, Ordering::SeqCst);
+            // 许可在这一行活到函数结束；返回类型是 Result 还是 Permit
+            // 都无所谓——许可在返回值里被持有。
+            let _permit = self.gate.acquire().await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl IntrinsicInferenceEngine for BlockingEngine {
+        fn health(&self) -> ModelHealth {
+            ModelHealth::Healthy
+        }
+
+        fn version(&self) -> crate::IntrinsicModelVersion {
+            crate::IntrinsicModelVersion::new("blocking-intrinsic", "v1", "test")
+                .expect("test Intrinsic version should be valid")
+        }
+
+        fn infer_text<'a>(
+            &'a self,
+            _request: &'a TextInferenceRequest,
+        ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
+            Box::pin(async move {
+                self.block().await;
+                Ok(IntrinsicInferenceOutput {
+                    text: "unblocked".to_owned(),
+                    generated_tokens: 1,
+                })
+            })
+        }
+    }
+
+    /// 调用方被超时/取消之后，许可**不得**提前释放。
+    ///
+    /// 许可以前跨在调用方的 `.await` 上：future 一被 drop，许可就回去了，
+    /// 可是真正吃 CPU 的那次推理还在跑。后来者于是拿到许可、再起一个 worker，
+    /// `max_parallel = 1` 名存实亡。这里用"堵住的引擎 + 超时丢掉第一个 future"
+    /// 复现：第二个调用必须在第一个 worker 真的结束之后才被放进来。
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_release_the_permit_before_the_worker_stops() {
+        let engine = Arc::new(BlockingEngine::new());
+        let runtime = Arc::new(
+            IntrinsicModelRuntime::new(
+                Arc::clone(&engine) as Arc<dyn IntrinsicInferenceEngine>,
+                IntrinsicRuntimeConfig {
+                    max_parallel: 1,
+                    startup_self_test: false,
+                    ..IntrinsicRuntimeConfig::default()
+                },
+            )
+            .expect("runtime should build"),
+        );
+        let request = || TextInferenceRequest {
+            prompt: "block".to_owned(),
+            max_context_tokens: 64,
+            max_new_tokens: 8,
+        };
+
+        // 第一个调用超时，future 被 drop——worker 仍在跑。
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            runtime.infer_text(request()),
+        )
+        .await;
+        assert!(timed_out.is_err(), "堵住的引擎不该在超时前返回");
+
+        let second = {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move { runtime.infer_text(request()).await })
+        };
+        // 给第二个调用充分的时间去抢许可——抢到就说明上限被突破了。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            engine.peak(),
+            1,
+            "第一个 worker 还没结束，第二个就进来了：并发上限被取消突破了"
+        );
+
+        engine.release();
+        second
+            .await
+            .expect("second call should not panic")
+            .expect("second call should answer once the first worker stops");
+        assert_eq!(engine.peak(), 1);
     }
 }

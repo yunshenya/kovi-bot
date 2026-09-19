@@ -48,6 +48,39 @@ impl IntrinsicGenerationControl {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    /// 一个"被 drop 时取消"的守卫，用来把**调用方被放弃**这件事接到引擎上。
+    ///
+    /// 用法是在 await 所在的那个作用域里持有它：
+    ///
+    /// ```ignore
+    /// let control = IntrinsicGenerationControl::new();
+    /// let _cancel_on_drop = control.cancel_on_drop();
+    /// runtime.infer_text_with_control(request, control, None).await
+    /// ```
+    ///
+    /// 调用方的 future 一旦被超时、abort 或被新回合顶替掉，`async fn` 的局部
+    /// 变量随之析构，守卫触发取消，引擎在下一个解码步收手。它与"许可延后到
+    /// 推理真的结束才释放"是两件事，缺一不可：那一半保证不超额，这一半保证
+    /// 尽快停下、不让被放弃的推理白占 CPU。
+    #[must_use]
+    pub fn cancel_on_drop(&self) -> IntrinsicCancelOnDrop {
+        IntrinsicCancelOnDrop {
+            control: self.clone(),
+        }
+    }
+}
+
+/// [`IntrinsicGenerationControl::cancel_on_drop`] 返回的守卫。
+#[derive(Clone, Debug)]
+pub struct IntrinsicCancelOnDrop {
+    control: IntrinsicGenerationControl,
+}
+
+impl Drop for IntrinsicCancelOnDrop {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
 }
 
 /// Receives a cumulative visible-text snapshot after a generated token. A
@@ -165,6 +198,7 @@ pub trait IntrinsicInferenceEngine: Send + Sync {
     fn classify_completion<'a>(
         &'a self,
         _request: &'a TextInferenceRequest,
+        _control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, InputCompletion> {
         Box::pin(async {
             Err(IntrinsicInferenceError::Unsupported {
@@ -176,8 +210,9 @@ pub trait IntrinsicInferenceEngine: Send + Sync {
     fn infer_vision<'a>(
         &'a self,
         request: &'a VisionInferenceRequest,
+        control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
-        let _ = request;
+        let _ = (request, control);
         Box::pin(async {
             Err(IntrinsicInferenceError::Unsupported {
                 capability: "vision".to_owned(),
@@ -347,23 +382,26 @@ impl IntrinsicModelRuntime {
         if control.is_cancelled() {
             return Err(IntrinsicInferenceError::Cancelled);
         }
-        let permit = timeout(self.config.queue_timeout(), self.permits.acquire())
-            .await
-            .map_err(|_| IntrinsicInferenceError::QueueTimeout)?
-            .map_err(|_| IntrinsicInferenceError::Unavailable)?;
-        if control.is_cancelled() {
-            drop(permit);
-            return Err(IntrinsicInferenceError::Cancelled);
-        }
+        let engine = Arc::clone(&self.engine);
+        let queued_control = control.clone();
+        // 闭包会把请求搬走，校验用的上限得先留下。
+        let max_new_tokens = request.max_new_tokens;
         let result = self
-            .engine
-            .infer_text_with_control(&request, control, on_token)
+            .run_permitted(move || {
+                Box::pin(async move {
+                    if queued_control.is_cancelled() {
+                        return Err(IntrinsicInferenceError::Cancelled);
+                    }
+                    engine
+                        .infer_text_with_control(&request, queued_control, on_token)
+                        .await
+                })
+            })
             .await;
-        drop(permit);
         self.metrics.inferences.fetch_add(1, Ordering::Relaxed);
         match result {
             Ok(output) => {
-                if let Err(error) = output.validate(request.max_new_tokens) {
+                if let Err(error) = output.validate(max_new_tokens) {
                     self.metrics.failures.fetch_add(1, Ordering::Relaxed);
                     Err(error)
                 } else {
@@ -381,16 +419,34 @@ impl IntrinsicModelRuntime {
         &self,
         request: TextInferenceRequest,
     ) -> Result<InputCompletion, IntrinsicInferenceError> {
+        self.classify_completion_with_control(request, IntrinsicGenerationControl::new())
+            .await
+    }
+
+    pub async fn classify_completion_with_control(
+        &self,
+        request: TextInferenceRequest,
+        control: IntrinsicGenerationControl,
+    ) -> Result<InputCompletion, IntrinsicInferenceError> {
         if !self.config.enabled || !self.health().can_serve() {
             return Err(IntrinsicInferenceError::Unavailable);
         }
         request.validate(self.config)?;
-        let permit = timeout(self.config.queue_timeout(), self.permits.acquire())
-            .await
-            .map_err(|_| IntrinsicInferenceError::QueueTimeout)?
-            .map_err(|_| IntrinsicInferenceError::Unavailable)?;
-        let result = self.engine.classify_completion(&request).await;
-        drop(permit);
+        if control.is_cancelled() {
+            return Err(IntrinsicInferenceError::Cancelled);
+        }
+        let engine = Arc::clone(&self.engine);
+        let queued_control = control.clone();
+        let result = self
+            .run_permitted(move || {
+                Box::pin(async move {
+                    if queued_control.is_cancelled() {
+                        return Err(IntrinsicInferenceError::Cancelled);
+                    }
+                    engine.classify_completion(&request, queued_control).await
+                })
+            })
+            .await;
         self.metrics.inferences.fetch_add(1, Ordering::Relaxed);
         result.inspect_err(|_| {
             self.metrics.failures.fetch_add(1, Ordering::Relaxed);
@@ -401,22 +457,42 @@ impl IntrinsicModelRuntime {
         &self,
         request: VisionInferenceRequest,
     ) -> Result<IntrinsicInferenceOutput, IntrinsicInferenceError> {
+        self.infer_vision_with_control(request, IntrinsicGenerationControl::new())
+            .await
+    }
+
+    pub async fn infer_vision_with_control(
+        &self,
+        request: VisionInferenceRequest,
+        control: IntrinsicGenerationControl,
+    ) -> Result<IntrinsicInferenceOutput, IntrinsicInferenceError> {
         if !self.config.enabled || !self.health().can_serve() {
             return Err(IntrinsicInferenceError::Unavailable);
         }
         request.validate(self.config)?;
-        let permit = timeout(self.config.queue_timeout(), self.permits.acquire())
-            .await
-            .map_err(|_| IntrinsicInferenceError::QueueTimeout)?
-            .map_err(|_| IntrinsicInferenceError::Unavailable)?;
-        let result = self.engine.infer_vision(&request).await;
-        drop(permit);
+        if control.is_cancelled() {
+            return Err(IntrinsicInferenceError::Cancelled);
+        }
+        let engine = Arc::clone(&self.engine);
+        let queued_control = control.clone();
+        // 闭包会把请求搬走，校验用的上限得先留下。
+        let max_new_tokens = request.max_new_tokens;
+        let result = self
+            .run_permitted(move || {
+                Box::pin(async move {
+                    if queued_control.is_cancelled() {
+                        return Err(IntrinsicInferenceError::Cancelled);
+                    }
+                    engine.infer_vision(&request, queued_control).await
+                })
+            })
+            .await;
         self.metrics
             .vision_inferences
             .fetch_add(1, Ordering::Relaxed);
         match result {
             Ok(output) => {
-                if let Err(error) = output.validate(request.max_new_tokens) {
+                if let Err(error) = output.validate(max_new_tokens) {
                     self.metrics.failures.fetch_add(1, Ordering::Relaxed);
                     Err(error)
                 } else {
@@ -427,6 +503,45 @@ impl IntrinsicModelRuntime {
                 self.metrics.failures.fetch_add(1, Ordering::Relaxed);
                 Err(error)
             }
+        }
+    }
+
+    /// 拿许可，把工作放到一个**自己持有许可**的独立任务上，然后等它。
+    ///
+    /// 许可必须活到**推理真的结束**为止。以前它跨在调用方的 `.await` 上：
+    /// 调用方一超时或被取消，future 被 drop，许可随之释放，可是 `spawn_blocking`
+    /// 里的那一次推理还在跑——后来者于是拿到许可、再起一个 worker，
+    /// `max_parallel = 1` 名存实亡（两个 worker 同时占用 CPU 与内存）。
+    ///
+    /// 独立任务的 JoinHandle 被 drop **不会** abort 它，所以许可留在它手里直到
+    /// 真正返回。取消走 [`IntrinsicGenerationControl`]，是引擎在解码步之间
+    /// 协作检查的，与许可释放是两件事。
+    ///
+    /// 排队（等许可）仍然属于调用方：调用方在排队期间被取消时，什么都不会启动。
+    async fn run_permitted<T>(
+        &self,
+        work: impl FnOnce() -> IntrinsicInferenceFuture<'static, T> + Send + 'static,
+    ) -> Result<T, IntrinsicInferenceError>
+    where
+        T: Send + 'static,
+    {
+        let permit = timeout(
+            self.config.queue_timeout(),
+            self.permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| IntrinsicInferenceError::QueueTimeout)?
+        .map_err(|_| IntrinsicInferenceError::Unavailable)?;
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            work().await
+        });
+        match handle.await {
+            Ok(result) => result,
+            Err(error) => Err(IntrinsicInferenceError::Engine {
+                message: format!("Intrinsic worker stopped: {error}"),
+                retryable: true,
+            }),
         }
     }
 }

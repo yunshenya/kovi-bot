@@ -396,11 +396,12 @@ impl MiniMindEngine {
     fn classification_future<'a>(
         &'a self,
         request: &'a TextInferenceRequest,
+        control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, InputCompletion> {
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
         Box::pin(async move {
-            let result = tokio::task::spawn_blocking(move || inner.classify(&request))
+            let result = tokio::task::spawn_blocking(move || inner.classify(&request, &control))
                 .await
                 .map_err(|error| IntrinsicInferenceError::Engine {
                     message: format!("MiniMind classifier worker stopped: {error}"),
@@ -420,12 +421,12 @@ impl MiniMindEngine {
     fn vision_generation_future<'a>(
         &'a self,
         request: &'a VisionInferenceRequest,
+        control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
         Box::pin(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let control = IntrinsicGenerationControl::new();
                 inner.generate_vision(&request, &control, None)
             })
             .await
@@ -473,13 +474,15 @@ impl IntrinsicInferenceEngine for MiniMindEngine {
     fn classify_completion<'a>(
         &'a self,
         request: &'a TextInferenceRequest,
+        control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, InputCompletion> {
-        self.classification_future(request)
+        self.classification_future(request, control)
     }
 
     fn infer_vision<'a>(
         &'a self,
         request: &'a VisionInferenceRequest,
+        control: IntrinsicGenerationControl,
     ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
         if !self.supports_vision() {
             return Box::pin(async {
@@ -488,7 +491,7 @@ impl IntrinsicInferenceEngine for MiniMindEngine {
                 })
             });
         }
-        self.vision_generation_future(request)
+        self.vision_generation_future(request, control)
     }
 
     fn self_test<'a>(&'a self) -> IntrinsicInferenceFuture<'a, ()> {
@@ -530,9 +533,12 @@ enum GenerateError {
 type GenerateResult<T> = Result<T, GenerateError>;
 
 impl MiniMindInner {
-    fn classify(&self, request: &TextInferenceRequest) -> GenerateResult<InputCompletion> {
-        let control = IntrinsicGenerationControl::new();
-        let generated = self.generate(request, &control, None)?;
+    fn classify(
+        &self,
+        request: &TextInferenceRequest,
+        control: &IntrinsicGenerationControl,
+    ) -> GenerateResult<InputCompletion> {
+        let generated = self.generate(request, control, None)?;
         if let Some(completion) = generated_completion_label(&generated.text) {
             return Ok(completion);
         }
@@ -556,7 +562,7 @@ impl MiniMindInner {
             ));
         }
         let (complete_score, incomplete_score) =
-            self.score_pair(&prompt_ids, &complete, &incomplete, &control)?;
+            self.score_pair(&prompt_ids, &complete, &incomplete, control)?;
         Ok(if complete_score >= incomplete_score {
             InputCompletion::Complete
         } else {
