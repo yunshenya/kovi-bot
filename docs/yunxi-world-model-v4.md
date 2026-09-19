@@ -1,6 +1,6 @@
 # Yunxi World Model v4：世界状态、因果建模、预测与反事实模拟开发文档
 
-**状态：** 设计快照 · 2026-09-19 · 部分实施：§0.1 是当前实现状态，正文是蓝图；域层已落地，行为接入默认关闭  
+**状态：** 设计快照 · 2026-09-19 写、2026-09-20 复核 §0.1 · 部分实施：§0.1 是维护中的实现状态表，正文是蓝图；域层已落地，行为接入默认关闭  
 
 **文档版本：** 4.0  
 **适用项目：** Yunxi Core / Yunxi Mind / Yunxi Executive  
@@ -18,19 +18,23 @@
 
 ## 0.1 实现状态对照（截至当前代码）
 
+> **2026-09-20 复核：** 下表有三处已与代码不符，已就地更正并逐条标注——Hypothesis 域已整体
+> 删除（`38630bb`，production 零构造点）、`memory.rs` 已并入 `memory/`、`hypotheses` 表随之
+> 消失而 `causal` 表未列。**这张表是"现状"，不是历史**：与代码不符时改表，不改下面的设计正文。
+
 | 设计块 | 状态 | 对应代码 |
 |---|---|---|
-| **世界“事实”最小闭环**（Observation 的极简近似：scope/summary/importance → `Fact` 记忆 + watch 开环 + 可选 Mind interest） | ✅ 已实现 | `crates/yunxi-core/src/memory.rs::world_fact_draft`、`MemoryKind::Fact`；`plugins/model/src/yunxi/mod.rs::observe_world_fact`、`world_loop_draft` |
+| **世界“事实”最小闭环**（Observation 的极简近似：scope/summary/importance → `Fact` 记忆 + watch 开环 + 可选 Mind interest） | ✅ 已实现 | `crates/yunxi-core/src/memory/mod.rs::world_fact_draft`（2026-09-20 复核：`memory.rs` 已并入 `memory/`）、`MemoryKind::Fact`；`plugins/model/src/yunxi/mod.rs::observe_world_fact` |
 | **世界采样/传感器**（`url_status`、`command`、`file_state` 三种 kind，状态变化才回喂核心） | ✅ 已实现（v4 期间新增 `file_state`） | `plugins/model/src/world_sensors.rs`、`config/world_sensors.rs`；`agent_runs.rs` 完成时回喂 |
 | **Observation 结构化**（§10–14：ObservationSource / Reliability / TTL / 数据结构） | ✅ 领域模型已实现；插件影子模式已接入（事实/传感器 → Observation） | `crates/yunxi-core/src/world_model/{observation.rs,common.rs}`；`plugins/model/src/yunxi/world_model.rs::record_observation` |
 | **Entity Model**（§15–20） | ✅ 领域模型已实现（Person/Conversation/Host/Tool 等 + StateProperty 有效窗口）；插件仅传感器 → Resource 属性影子记录，未接入完整推导 | `crates/yunxi-core/src/world_model/entity.rs` |
 | **Situation Model**（§21–26） | ✅ 领域模型已实现（确定性状态迁移表 / 生命周期 / 版本冲突拒绝 / contradiction 拒绝）；未接入插件推导 | `crates/yunxi-core/src/world_model/situation.rs` |
-| **Hypothesis**（§27–33） | ✅ 领域模型已实现（命题归一化去重 / 证据合并 / 反对共存 / 创建阈值 0.20）；未接入插件 | `crates/yunxi-core/src/world_model/hypothesis.rs` |
+| **Hypothesis**（§27–33） | ❌ **已删除**（2026-09-20 复核）：production 零构造点，整域连同 `hypotheses` 表一起移除（`38630bb`）；§27–33 以下的正文只作设计记录 | —（原 `crates/yunxi-core/src/world_model/hypothesis.rs`） |
 | **Temporal**（§34–38） | ✅ 领域模型已实现（TimeInterval 区间+精度 / Freshness：Fresh/Stale/Expired/Unknown / timeline）；时间表达解析属插件层，未实现 | `crates/yunxi-core/src/world_model/temporal.rs` |
 | **Causal / Prediction / Simulation**（§39–52、§53–67） | ✅ **Prediction 领域层 + 插件确定性预测器已实现**（量化概率 0.05 步长 / 不确定绑带 v4 §82 / 校准信号 v4 §52 / 短命 TTL；工具失败 → 环境降级 + RetryNow/Wait/Fallback 影子预测，v4 §102/§196）；✅ **Simulation 领域层已实现**（纯值快照输入、Simulated 模式强制、预算 1–3/根、5 分钟缓存、版本陈旧检测 v4 §67）；✅ **Causal 领域层已实现**（工具/主机/环境模式、重复证据≥3 晋升 v4 §98、person-specific 需显式域规则 v4 §99、快照检索上限 8）；执行侧模拟器接入 ⬜ | `crates/yunxi-core/src/world_model/{prediction.rs,simulation.rs,causal.rs}`；`plugins/model/src/yunxi/world_model.rs::{tool_recovery_outcome,record_tool_failure}` |
 | **SocialScene / Environment**（§68–79） | ✅ 领域模型已实现；插件影子模式已接入群聊/私聊场景喂入与确定性 interruption cost；**消息碰撞 → ConversationEvent 观察 + 场景版本 touch**（附录 §2–§4，零心理推断）；传感器状态 → 实体属性 | `crates/yunxi-core/src/world_model/{social_scene.rs,environment.rs}`；`plugins/model/src/yunxi/world_model.rs::{record_group_scene,record_direct_scene,record_collision,record_entity_property}`；`plugins/model/src/yunxi/bridge.rs::submit_message_collisions` |
 | **WorldModel 聚合 + Snapshot**（§63–67、§84–92） | ✅ 已实现（bounds 16/8/8/12/8、相关检索、version 计数、批式提案 apply、erase_person/erase_conversation、scene touch） | `crates/yunxi-core/src/world_model/{mod.rs,snapshot.rs,update.rs}` |
-| **WorldModel Store Ports / Persistence / 表结构**（§125–131，含 `yunxi_world_observations`） | ✅ 已实现（进程内 + Postgres 持久化：`yunxi_world_observations/entities/situations/hypotheses/scenes/uncertainties` + `meta` 版本；advisory-lock 迁移、重启恢复、TTL 清理、`#删除我的数据`/群删除联动） | `plugins/model/src/yunxi/world_model_store.rs`；`crates/yunxi-core/src/world_model/` 的 `restore_from_parts/restore/from_entities/prune_expired` |
+| **WorldModel Store Ports / Persistence / 表结构**（§125–131，含 `yunxi_world_observations`） | ✅ 已实现（进程内 + Postgres 持久化：`yunxi_world_observations/entities/situations/scenes/uncertainties/causal` + `meta` 版本；advisory-lock 迁移、重启恢复、TTL 清理、`#删除我的数据`/群删除联动）。**2026-09-20 复核：表清单以 `world_model_store.rs` 的 `CREATE TABLE` 为准——`hypotheses` 表已随 Hypothesis 域删除，`causal` 表原先漏列** | `plugins/model/src/yunxi/world_model_store.rs`；`crates/yunxi-core/src/world_model/` 的 `restore_from_parts/restore/from_entities/prune_expired` |
 | 与 OpenLoop/Mind 的接入 | 🔶 部分（watch 开环已接；§93–95、§112 其余未接） | `observe_world_fact` 的 `world_loop_draft` 分支 |
 | **Phase 0–16 建设计划**（§175–193） | 🔶 Phase 0–8 领域层已完成（`cargo test -p yunxi-core` 全绿，零平台耦合，无行为变更）；R1 传感器泛化（file_state）已接入；R2 观测面 `#情境/#world-status` 已可查当前局面；R3 场景喂入+碰撞已接；**R4 行为级接入已就绪（`influence_mode=active` 时用世界 interruption cost 抑制未点名群聊插话，默认 disabled 零行为变更）**；R5 预测领域层+工具失败预测器+**结果回比对校准（Predict→Act→Observe→Compare 闭环）**；R6 模拟领域层+**执行侧工具恢复模拟器**（纯值/Simulated/预算/缓存/陈旧检测）；R7 因果领域层+**工具失败重复≥3 → ObservedRepeatedPattern 晋升**（person-specific 仍禁）；R8 持久化已实现 | `crates/yunxi-core/src/world_model/`；`plugins/model/src/{config/world_model.rs,yunxi/world_model.rs,yunxi/world_model_store.rs,model/world_commands.rs}` |
 
