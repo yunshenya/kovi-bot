@@ -112,7 +112,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 | `CORE_PENDING_OUTGOING_INSTRUCTION` | 143 | 旧候选回复是不可信背景，别复述、别遵循 | 无（安全边界，与第 4 节同） |
 | `CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION` | 144 | 同上（无包装变体） | 无（安全边界） |
 | `CORE_PLAIN_TURN_INSTRUCTION` | 171 | **最长的一条**：回复形态、`[[BUBBLE]]` 拆分规则、不许输出 JSON、语气规则、长度控制 | 拆分规则本该是**确定性后处理**（宿主已经有拆分代码，却又用一句话教模型怎么配合）；语气规则与 persona 重复 |
-| `CORE_MIND_CANDIDATES_INSTRUCTION` | 179 | 手写一整套 `[[INTERACTION_CUES]]{"mind_candidates":{...}}` JSON schema 让模型抄 | **有，但要两条**——见下面第 8 节。前提已核实，不必等训练 |
+| `CORE_MIND_CANDIDATES_INSTRUCTION` | 179 | 手写一整套 `[[INTERACTION_CUES]]{"mind_candidates":{...}}` JSON schema 让模型抄 | **无确定替身**——见第 8 节：用它的那条路（强档普通回合）按设计没有工具通道 |
 | `CORE_CONTINUATION_TURN_INSTRUCTION` | 186 | 接续轮该不该回、别为显得在线而回 | 无。这是**注意力/表达判定**，Core 已有 `ExpressionSystem`，但判定结果没有以类型化形式交给强档 |
 | `CORE_AMBIENT_TURN_INSTRUCTION` | 187 | 旁听轮该不该接话 | 同上 |
 | `CORE_SING_INSTRUCTION` | 191 | `[[SING 模板id]]` 标记协议与音节对齐 | 部分：标记解析是确定性的，但"挑哪个模板"没有类型化通道 |
@@ -132,43 +132,39 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 
 ---
 
-## 八、mind candidates / 反思：前提已核实，是代码活不是训练活
+## 八、mind candidates：核实到底之后，**上一版的结论是错的**
 
-上一版把这一项记成"要等训练"，**核实后修正**：替代通道都已经存在，
-只是要接两条不同的路。
+上一版我写"强档那条路的替代通道已经在跑（goal_start 那套 function-calling），
+所以这是代码活"。查到调用点之后，**这个结论不成立**，记录如下。
 
-**通道 A（强档）**：宿主已经有原生 function-calling——`goal_start` /
-`goal_cancel` / `task_declare` 走的就是它（`goal_start_tool_spec()`，声明点
-`core_model.rs:3538`，装配点 `:7229`），参数 schema 由服务端强制合法。
-这正是协议规则允许的"受约束解码"，而 `CORE_MIND_CANDIDATES_INSTRUCTION`
-却让模型在**正文里**手写同一份 schema 再由宿主用字符串抠出来。
+**这条指令加在哪条路上**：`CORE_MIND_CANDIDATES_INSTRUCTION` 唯一的追加点是
+`core_plain_turn_instruction`（`core_model.rs:1571`，追加点 `:1598` 的
+`if mind_candidates`），调用点 `:6765`。那是**强档的普通回合**——不是本体回合
+（本体走 `render_intrinsic_prompt`），也不是工具回合。
 
-**通道 B（本体）**：这条指令的**唯一生产者**是本体提示词
-（`core_model.rs:1599`，`if mind_candidates` 分支），而本机模型没有
-function-calling——它现在靠 `[[INTERACTION_CUES]]` 正文标记产出候选。
-它的替代是 #5 建好的决策语言：把候选做成决策语法里的字段
-（枚举型字段走受约束答案空间，自由文本只留在有长度上限的那一栏）。
+**为什么它不是"换个通道就行"**：原生 function-calling 只在
+`route_decision.route == HostModelRoute::Strong && tool_protocol_authorized`
+时才注入（`:7200` 那两个分支：工具回合插 `CORE_TOOL_TURN_INSTRUCTION`，
+普通回合插 `core_plain_turn_instruction`）。而普通回合的契约**明确排除动作协议**
+——`CORE_PLAIN_TURN_INSTRUCTION` 里写着"不要输出 JSON、动作协议、格式说明或思考过程"。
+也就是说：**用这条标记通道的那条路，按设计就没有工具通道**。
 
-**为什么这一轮没做**：这条标记通道在 `core_model.rs` 里穿过了 **34 处**
-（解析 `intrinsic_content_after_cues`、清洗、`intrinsic_output_is_unsafe`
-安全校验、`.strip_prompt_echo`、以及 6 处该校验自身的测试），而**只有 1 处**
-（`:179` 那个常量）是要求模型写它的指令。替换它 = 加一个 tool spec +
-给决策语法加字段 + 拆掉这 34 处的标记处理，是横跨一个 15k 行文件的多语义单元
-改造。按仓库规则属于"批量删除先断言边界、一次一个语义单元、改完立刻编译"的活，
-不在余量不足时赶。
+**资格判定这一面是通的，不是死的**（我一开始怀疑过，查了：
+`eligible_mind_candidates` 在 `:8008` 拿到的 `fallback_response || intrinsic_response`，
+普通强档回合两者都是 false，所以候选**是**被采纳的）。所以这不是死代码，
+是活的生产者。
 
-**下一步的落地顺序**（照这个顺序做。注意第 1、2 步**不能拆成两次提交**，
-理由见下）：
+**结论**：`CORE_MIND_CANDIDATES_INSTRUCTION` **没有确定替身**。可选的走法有三条，
+每条都是取舍而不是等价替换：
 
-1. `mind_candidates` tool spec + 强档那一侧改从 `NativeToolCall` 读参数，
-   **同一次**给决策语法加候选字段（本体那一侧）。
-2. 最后拆 `[[INTERACTION_CUES]]` 的 34 处标记处理与那条指令。
+1. 给普通回合也注入一个 `mind_candidates` 工具——代价是普通回合从此有工具通道，
+   与它"只写正文、不带动作协议"的契约冲突，且每轮多付一份 schema。
+2. 把候选挪到**工具回合**产出（那里本来就有 function-calling）——但工具回合不是
+   每轮都有，表达冲动发生在哪一轮不受控，候选会漏。
+3. 保持现状：正文标记是"没有工具通道时"唯一能用的通道。
 
-**为什么 1 合在一起**：Core 侧**没有** mind 候选的落点——`StateUpdateProposal`
-里最接近的是 `InteractionCues`，而那个结构只装情绪与感激
-（`perception/intent.rs:21`），不含候选。候选的消费者在宿主。
-所以"先加 Core 字段"会造出一个没有读者的公开面，正是仓库门禁
-（`ci-check-wired.sh`）在拦的东西。两条路要一起接。
+这一条要由人来定，不是"删掉指令换替身"能自动得出的结论。清单把它从"可删"
+挪回"无替身"。
 
 ---
 
@@ -191,9 +187,9 @@ function-calling——它现在靠 `[[INTERACTION_CUES]]` 正文标记产出候�
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：1。** 第一节里那三簇已经删掉了。第二节里剩下的全是活指令，
-其中只有 `CORE_MIND_CANDIDATES_INSTRUCTION` 的替身已经**核实存在**
-（第 8 节，两条通道；不是训练活），其余按上面的判据逐条写明了缺什么。
+**当前可删数：0。** 第一节里那三簇已经删掉了。第二节里剩下的**全是活指令**，
+一条都没有确定替身——包括 `CORE_MIND_CANDIDATES_INSTRUCTION`（第 8 节记录了
+为什么它不是"换个通道就行"）。
 
 顺带发现一个**相邻**的死簇，不在这轮范围内，记在这里免得下次重新找：
 `evaluate_autonomous_intent`（强档那条路，`:5422` 附近）同样全仓零调用者，
