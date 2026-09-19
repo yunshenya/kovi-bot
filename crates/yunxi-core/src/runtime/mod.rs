@@ -24,7 +24,7 @@ use crate::executive::plan::{
     StateUpdateProposal,
 };
 use crate::executive::{
-    DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag,
+    DecisionActionKind, DecisionRecord, ExecutiveController, ExecutiveReasonTag, ExecutiveScope,
 };
 use crate::expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionDecision, ExpressionInput,
@@ -4327,12 +4327,16 @@ impl CognitiveRuntime {
             .unwrap_or_default();
         // Read before `event` is moved into the input below.
         let event_for_notes = event.clone();
+        // 模型输入按作用域取，而不是拿全局快照：预期与决策账里存着别的作用域的
+        // 私有内容（谁在等什么、上一轮为什么沉默）。快照本身是全局诊断视图，
+        // 可以给运维看，不能给模型看。
+        let executive_scope = ExecutiveScope::for_event(&event_for_notes);
         let effect_ceiling = self.effect_ceiling_for(event.trace().root_event_id());
         PlannerInput::new(
             event,
             PlannerStateSnapshot::new(self.cognitive.working().global_version(), conversation),
         )
-        .with_executive(self.executive.snapshot())
+        .with_executive(self.executive.snapshot_for_scope(&executive_scope))
         .with_working_memory(working_memory)
         .with_expectation_notes(self.expectation_notes_for(&event_for_notes))
         .with_effect_ceiling(effect_ceiling)
@@ -5878,6 +5882,93 @@ fn message_sent_event(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn planner_context_isolates_executive_records_before_truncation() {
+        let (_, runtime) = CognitiveRuntime::new(RuntimeConfig::default()).unwrap();
+        let own = direct_message(ConversationId::new(), PersonId::new());
+        let other = direct_message(ConversationId::new(), PersonId::new());
+        let own_scope = ExecutiveScope::for_event(&own);
+        let other_scope = ExecutiveScope::for_event(&other);
+        let executive = runtime.executive();
+        let expectation = crate::Expectation::new(
+            crate::ActionId::new(),
+            crate::ExpectedEventPattern::MessageContains("private detail".to_owned()),
+            0.8,
+            None,
+        );
+        let decision =
+            crate::DecisionRecord::new(own.id(), DecisionDisposition::Silent, Utc::now());
+        assert!(
+            executive
+                .record_decision_for_scope(own_scope.clone(), decision.clone())
+                .unwrap()
+        );
+        // Fill the opposite ends of the two windows with another owner's data.
+        for _ in 0..8 {
+            assert!(
+                executive
+                    .register_expectation_for_scope(
+                        other_scope.clone(),
+                        crate::Expectation::new(
+                            crate::ActionId::new(),
+                            crate::ExpectedEventPattern::MessageContains(
+                                "other private detail".to_owned()
+                            ),
+                            0.8,
+                            None,
+                        )
+                    )
+                    .unwrap()
+            );
+            assert!(
+                executive
+                    .record_decision_for_scope(
+                        other_scope.clone(),
+                        crate::DecisionRecord::new(
+                            EventId::new(),
+                            DecisionDisposition::Silent,
+                            Utc::now(),
+                        )
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            executive
+                .register_expectation_for_scope(own_scope, expectation.clone())
+                .unwrap()
+        );
+        let global = crate::Expectation::new(
+            crate::ActionId::new(),
+            crate::ExpectedEventPattern::Custom("global state".to_owned()),
+            0.8,
+            None,
+        );
+        assert!(executive.register_expectation(global.clone()).unwrap());
+
+        let input = runtime.planner_input(own);
+        assert_eq!(
+            input.executive.pending_expectations,
+            vec![expectation, global.clone()]
+        );
+        assert_eq!(input.executive.recent_decisions, vec![decision]);
+        let unrelated =
+            runtime.planner_input(direct_message(ConversationId::new(), PersonId::new()));
+        assert_eq!(
+            unrelated.executive.pending_expectations,
+            vec![global.clone()]
+        );
+        assert!(unrelated.executive.recent_decisions.is_empty());
+        let global_input = runtime.planner_input(WorldEvent::new(
+            Utc::now(),
+            EventScope::Global,
+            EventPriority::Normal,
+            WorldEventKind::IdleTick,
+        ));
+        assert_eq!(global_input.executive.pending_expectations, vec![global]);
+        assert!(global_input.executive.recent_decisions.is_empty());
+    }
+
     /// **本轮账一轮一取**：`take_turn_transitions()` 交出的正是这一轮产出的迁移，
     /// 取走之后就空了；而跨回合那本尾巴（`recent_transitions()`）继续留着。
     ///

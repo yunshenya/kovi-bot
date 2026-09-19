@@ -237,23 +237,54 @@ impl ExecutiveController {
         self.policy
     }
 
-    /// 这个回合能看见的执行层状态。
-    ///
-    /// **它不再分作用域。** 之前有一对 `snapshot_for_scope{s}`，存在的唯一理由是
-    /// "按作用域挑出那一个 active_plan"——目标/计划那两份投影删掉之后，剩下的
-    /// （待结算的预期、最近的决策、能力快照）本来就是全局的，按作用域取只会给出
-    /// 一个会变的视图。作用域仍然管**写入归属**（`record_decision_for_scope`、
-    /// 擦除），但不再管读取。
+    /// 全局诊断快照。模型上下文必须使用按作用域过滤的快照。
     #[must_use]
     pub fn snapshot(&self) -> ExecutiveSnapshot {
+        self.snapshot_matching(|_| true)
+    }
+
+    pub(crate) fn snapshot_for_scope(&self, scope: &ExecutiveScope) -> ExecutiveSnapshot {
+        self.snapshot_matching(|owner| {
+            owner.is_some_and(|owner| owner == scope || *owner == ExecutiveScope::Global)
+        })
+    }
+
+    fn snapshot_matching(
+        &self,
+        visible: impl Fn(Option<&ExecutiveScope>) -> bool,
+    ) -> ExecutiveSnapshot {
         let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let mut expectations = state.expectations.iter().cloned().collect::<Vec<_>>();
-        expectations.truncate(MAX_SNAPSHOT_ITEMS);
+        let expectations: Vec<_> = state
+            .expectations
+            .iter()
+            .filter(|item| visible(state.expectation_scopes.get(&item.id)))
+            .take(MAX_SNAPSHOT_ITEMS)
+            .cloned()
+            .collect();
         let mut decisions = state.decisions.recent();
+        decisions.retain(|item| visible(state.decision_scopes.get(&item.id)));
         if decisions.len() > MAX_SNAPSHOT_ITEMS {
             decisions = decisions.split_off(decisions.len() - MAX_SNAPSHOT_ITEMS);
         }
         ExecutiveSnapshot {
+            expectation_scopes: expectations
+                .iter()
+                .filter_map(|item| {
+                    state
+                        .expectation_scopes
+                        .get(&item.id)
+                        .map(|scope| (item.id, scope.clone()))
+                })
+                .collect(),
+            decision_scopes: decisions
+                .iter()
+                .filter_map(|item| {
+                    state
+                        .decision_scopes
+                        .get(&item.id)
+                        .map(|scope| (item.id, scope.clone()))
+                })
+                .collect(),
             pending_expectations: expectations,
             recent_decisions: decisions,
             cognitive_capability: state.capability.clone(),
@@ -309,8 +340,8 @@ impl ExecutiveController {
     /// 这个作用域里还有多少条没结算的预期。
     ///
     /// 表达判定要拿它当"她手上还有没有悬着的事"的判据。用 `snapshot_for_scope`
-    /// 数是不行的：那个投影按全局列表截断，不按作用域过滤，于是别的会话里的
-    /// 待办会算到她头上。
+    /// 数是不行的：那个投影是给模型看的有界视图，只保留 `MAX_SNAPSHOT_ITEMS`
+    /// 条，数出来永远不超过 8；这里要的是这个作用域的真实条数。
     #[must_use]
     pub fn pending_expectation_count_for(&self, scope: &ExecutiveScope) -> usize {
         let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
@@ -715,24 +746,10 @@ impl ExecutiveController {
 
         let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
         state.expectations = expectations;
-        state.expectation_scopes.clear();
-        let expectation_ids = state
-            .expectations
-            .iter()
-            .map(|expectation| expectation.id)
-            .collect::<Vec<_>>();
-        for expectation_id in expectation_ids {
-            state
-                .expectation_scopes
-                .insert(expectation_id, ExecutiveScope::Global);
-        }
+        state.expectation_scopes = snapshot.expectation_scopes;
         state.decisions = decisions;
-        state.decision_scopes.clear();
-        for decision in state.decisions.recent() {
-            state
-                .decision_scopes
-                .insert(decision.id, ExecutiveScope::Global);
-        }
+        state.decision_scopes = snapshot.decision_scopes;
+        prune_scope_indexes(&mut state);
         state.capability = snapshot.cognitive_capability;
         state.version = snapshot.version.max(1);
         Ok(())
@@ -872,6 +889,85 @@ fn prune_scope_indexes(state: &mut ExecutiveState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_snapshot_excludes_records_without_an_owner() {
+        let controller = ExecutiveController::default();
+        let expectation = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::Custom("unowned".to_owned()),
+            0.8,
+            None,
+        );
+        let decision = DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        assert!(
+            controller
+                .register_expectation(expectation.clone())
+                .unwrap()
+        );
+        assert!(controller.record_decision(decision).unwrap());
+        {
+            let mut state = controller.state.lock().unwrap();
+            state.expectation_scopes.clear();
+            state.decision_scopes.clear();
+        }
+        let snapshot = controller.snapshot_for_scope(&ExecutiveScope::Global);
+        assert!(snapshot.pending_expectations.is_empty());
+        assert!(snapshot.recent_decisions.is_empty());
+        assert_eq!(
+            controller.snapshot().pending_expectations,
+            vec![expectation]
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trip_preserves_owners_and_legacy_is_not_global() {
+        let controller = ExecutiveController::default();
+        let scope = ExecutiveScope::Conversation {
+            conversation_id: ConversationId::new(),
+        };
+        let expectation = Expectation::new(
+            ActionId::new(),
+            ExpectedEventPattern::Custom("private".to_owned()),
+            0.8,
+            None,
+        );
+        let decision = DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        assert!(
+            controller
+                .register_expectation_for_scope(scope.clone(), expectation.clone())
+                .unwrap()
+        );
+        assert!(
+            controller
+                .record_decision_for_scope(scope.clone(), decision.clone())
+                .unwrap()
+        );
+        let encoded = serde_json::to_value(controller.snapshot()).unwrap();
+        let restored = ExecutiveController::default();
+        restored
+            .restore_snapshot(serde_json::from_value(encoded.clone()).unwrap())
+            .unwrap();
+        let own = restored.snapshot_for_scope(&scope);
+        assert_eq!(own.pending_expectations, vec![expectation.clone()]);
+        assert_eq!(own.recent_decisions, vec![decision]);
+        let global = restored.snapshot_for_scope(&ExecutiveScope::Global);
+        assert!(global.pending_expectations.is_empty());
+        assert!(global.recent_decisions.is_empty());
+
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("expectation_scopes");
+        legacy.as_object_mut().unwrap().remove("decision_scopes");
+        restored
+            .restore_snapshot(serde_json::from_value(legacy).unwrap())
+            .unwrap();
+        for scope in [&scope, &ExecutiveScope::Global] {
+            let snapshot = restored.snapshot_for_scope(scope);
+            assert!(snapshot.pending_expectations.is_empty());
+            assert!(snapshot.recent_decisions.is_empty());
+        }
+        assert_eq!(restored.snapshot().pending_expectations, vec![expectation]);
+    }
 
     fn request(addressed: bool, urgency: f32) -> super::ExpressionRequest {
         super::ExpressionRequest {

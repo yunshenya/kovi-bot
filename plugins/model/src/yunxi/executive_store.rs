@@ -770,6 +770,17 @@ impl PostgresExecutiveStore {
         if !decisions.is_empty() {
             snapshot.recent_decisions = decisions;
         }
+        // Derived rows may have expired or advanced since the snapshot. Never
+        // invent a Global owner for rows whose provenance is absent.
+        snapshot.expectation_scopes.retain(|id, _| {
+            snapshot
+                .pending_expectations
+                .iter()
+                .any(|item| item.id == *id)
+        });
+        snapshot
+            .decision_scopes
+            .retain(|id, _| snapshot.recent_decisions.iter().any(|item| item.id == *id));
         snapshot
             .validate()
             .map_err(|reason| ExecutivePersistenceError::InvalidRequest {

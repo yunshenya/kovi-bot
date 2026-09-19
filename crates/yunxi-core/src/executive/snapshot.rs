@@ -4,6 +4,7 @@ use super::decision_record::DecisionRecord;
 use crate::model::CognitiveCapabilitySnapshot;
 use crate::world_model::expectation::Expectation;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub const MAX_SNAPSHOT_ITEMS: usize = 8;
 
@@ -14,6 +15,10 @@ pub type DecisionRecordSnapshot = DecisionRecord;
 pub struct ExecutiveSnapshot {
     pub pending_expectations: Vec<ExpectationSnapshot>,
     pub recent_decisions: Vec<DecisionRecordSnapshot>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub expectation_scopes: HashMap<super::ExpectationId, super::ExecutiveScope>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub decision_scopes: HashMap<super::DecisionRecordId, super::ExecutiveScope>,
     pub cognitive_capability: CognitiveCapabilitySnapshot,
     pub version: u64,
 }
@@ -45,6 +50,17 @@ impl ExecutiveSnapshot {
             decision
                 .validate()
                 .map_err(|_| "Executive snapshot contains an invalid decision")?;
+        }
+        if self
+            .expectation_scopes
+            .keys()
+            .any(|id| !self.pending_expectations.iter().any(|item| &item.id == id))
+            || self
+                .decision_scopes
+                .keys()
+                .any(|id| !self.recent_decisions.iter().any(|item| &item.id == id))
+        {
+            return Err("Executive snapshot contains an owner without a record");
         }
         self.cognitive_capability.validate()
     }
