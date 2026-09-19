@@ -157,10 +157,18 @@ function-calling——它现在靠 `[[INTERACTION_CUES]]` 正文标记产出候�
 改造。按仓库规则属于"批量删除先断言边界、一次一个语义单元、改完立刻编译"的活，
 不在余量不足时赶。
 
-**下一步的落地顺序**（照这个顺序做，每步可独立提交）：
-1. 先给决策语法加候选字段（纯 Core，可独立测试）——本体那一侧就绪。
-2. 再加 `mind_candidates` tool spec 并让强档那一侧从 `NativeToolCall` 读参数。
-3. 最后拆 `[[INTERACTION_CUES]]` 的 34 处标记处理与那条指令。
+**下一步的落地顺序**（照这个顺序做。注意第 1、2 步**不能拆成两次提交**，
+理由见下）：
+
+1. `mind_candidates` tool spec + 强档那一侧改从 `NativeToolCall` 读参数，
+   **同一次**给决策语法加候选字段（本体那一侧）。
+2. 最后拆 `[[INTERACTION_CUES]]` 的 34 处标记处理与那条指令。
+
+**为什么 1 合在一起**：Core 侧**没有** mind 候选的落点——`StateUpdateProposal`
+里最接近的是 `InteractionCues`，而那个结构只装情绪与感激
+（`perception/intent.rs:21`），不含候选。候选的消费者在宿主。
+所以"先加 Core 字段"会造出一个没有读者的公开面，正是仓库门禁
+（`ci-check-wired.sh`）在拦的东西。两条路要一起接。
 
 ---
 
