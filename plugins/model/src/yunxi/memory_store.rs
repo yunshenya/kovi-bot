@@ -1361,7 +1361,7 @@ mod tests {
     use yunxi_core::{
         ConversationId, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES,
         MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
-        MemoryKind, MemoryQuery, MemoryScope, MemoryStore, PersonId,
+        MemoryKind, MemoryQuery, MemoryScope, MemoryStore, MindSource, PersonId,
     };
 
     /// **批量衰减也是 Core 的算式。**
@@ -2176,6 +2176,128 @@ mod tests {
                         .forget(scope, written.id())
                         .await
                         .expect("forget should succeed")
+                );
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should clean canonical person owner");
+            });
+    }
+
+    /// **记忆来源真的落了库、也能读回来，认不出的值读成"未知"。**
+    ///
+    /// 这条是"给记忆加来源"那批改动的**真库那一半**：本机没库时，列名写错、五处
+    /// SELECT 里漏一处、INSERT 的绑定顺序错位，编译与单测都不会报——只有真跑一次
+    /// 才知道。它同时钉住"来源未知必须是未知"：认不出的值读成 `None`（回退到最保守
+    /// 的证据档），既不能被当成某一档，也不能让整次召回失败。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn core_memory_source_round_trips_and_unknown_stays_unknown() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let person_id = PersonId::new();
+                let scope = MemoryScope::Person(person_id);
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let writer = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                writer
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                // ① 带来源：必须原样读回。
+                let tagged_marker = format!("带来源 {}", Uuid::new_v4().simple());
+                let tagged = MemoryDraft::new(
+                    scope,
+                    MemoryKind::Conversation,
+                    tagged_marker.clone(),
+                    Utc::now(),
+                )
+                .expect("valid draft")
+                .with_source(MindSource::Conversation);
+                let tagged_written = writer.remember(&tagged).await.expect("remember tagged");
+                assert_eq!(tagged_written.source(), Some(MindSource::Conversation));
+
+                // ② 不带来源 = 未知，不是某一档。
+                let untagged_marker = format!("来源不明 {}", Uuid::new_v4().simple());
+                let untagged =
+                    MemoryDraft::new(scope, MemoryKind::Fact, untagged_marker.clone(), Utc::now())
+                        .expect("valid draft");
+                let untagged_written = writer.remember(&untagged).await.expect("remember untagged");
+                assert_eq!(untagged_written.source(), None);
+
+                // 另一实例读回（等价于另一个进程/重启之后）。
+                let reader = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                let recall = |marker: String| {
+                    let reader = &reader;
+                    async move {
+                        reader
+                            .recall(&MemoryQuery::new(scope, marker, 4).expect("valid query"))
+                            .await
+                            .expect("recall should succeed")
+                    }
+                };
+                let found = recall(tagged_marker.clone())
+                    .await
+                    .into_iter()
+                    .find(|memory| memory.id() == tagged_written.id())
+                    .expect("带来源的记忆必须读得回来");
+                assert_eq!(
+                    found.source(),
+                    Some(MindSource::Conversation),
+                    "来源必须在库里原样往返"
+                );
+                let found = recall(untagged_marker.clone())
+                    .await
+                    .into_iter()
+                    .find(|memory| memory.id() == untagged_written.id())
+                    .expect("不带来源的记忆必须读得回来");
+                assert_eq!(found.source(), None, "没写来源就是未知");
+
+                // ③ 认不出的值：读成"未知"，而且**不让召回失败**。
+                query("UPDATE yunxi_memories SET source = 'nonsense' WHERE id = $1")
+                    .bind(tagged_written.id().into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should be able to plant an unrecognized source");
+                let found = recall(tagged_marker)
+                    .await
+                    .into_iter()
+                    .find(|memory| memory.id() == tagged_written.id())
+                    .expect("认不出来源也不该让这条记忆消失");
+                assert_eq!(
+                    found.source(),
+                    None,
+                    "认不出的来源必须读成未知，而不是猜成某一档"
+                );
+
+                assert!(
+                    reader
+                        .forget(scope, tagged_written.id())
+                        .await
+                        .expect("forget tagged")
+                );
+                assert!(
+                    reader
+                        .forget(scope, untagged_written.id())
+                        .await
+                        .expect("forget untagged")
                 );
                 query("DELETE FROM yunxi_persons WHERE id = $1")
                     .bind(person_id.into_uuid())

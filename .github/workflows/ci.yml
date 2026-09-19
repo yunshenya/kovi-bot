@@ -197,6 +197,16 @@ jobs:
           cargo test -p model --lib --locked
           yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema -- --ignored --exact
 
+      # 记忆的 `source` 列（2026-09 加）只在这一条上被真库验证：列名写错、五处
+      # SELECT 里漏一处、INSERT 绑定错位，编译与单测都不会报。
+      - name: Run memory source provenance integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::memory_store::tests::core_memory_source_round_trips_and_unknown_stays_unknown
+          cargo test -p model --lib --locked
+          yunxi::memory_store::tests::core_memory_source_round_trips_and_unknown_stays_unknown -- --ignored --exact
+
       # 强化的写入语义：先按"强度时钟"衰减、再抬一档、最后推进那个时钟。
       # 三处偏差都只能靠真 SQL 才现形——按 occurred_at 衰减、把上界夹在加之前
       # （算出 105 撞 CHECK）、以及让过了保护线的记忆越强化越忘。
