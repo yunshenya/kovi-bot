@@ -124,6 +124,35 @@ pub(crate) fn extract_first_thinking_notice(content: &str) -> Option<String> {
     Some(content[start..end].trim().to_string())
 }
 
+/// 上游可能把思考混进 content，甚至只给结束标记；只保留最后一个结束标记后的正文。
+/// 未闭合的思考、没有答案的思考或残留的提示词边界不可发送。
+pub(crate) fn strip_prompt_echo(content: &str) -> Option<&str> {
+    let normalized = content.to_ascii_lowercase();
+    let start = ["</think>", "</analysis>"]
+        .iter()
+        .filter_map(|end| normalized.rfind(end).map(|index| index + end.len()))
+        .max()
+        .unwrap_or(0);
+    let tail = &normalized[start..];
+    if (start > 0 && tail.trim().is_empty())
+        || [
+            "<think",
+            "</think",
+            "<analysis",
+            "</analysis",
+            "<参考上下文",
+            "</参考上下文",
+            "<消息正文",
+            "</消息正文",
+        ]
+        .iter()
+        .any(|marker| tail.contains(marker))
+    {
+        return None;
+    }
+    Some(content[start..].trim())
+}
+
 pub(crate) fn strip_thinking_notices(content: &str) -> String {
     let mut clean = content.to_string();
     let mut cursor = 0;
@@ -167,7 +196,50 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_first_thinking_notice, strip_thinking_notices};
+    use super::{extract_first_thinking_notice, strip_prompt_echo, strip_thinking_notices};
+
+    #[test]
+    fn prompt_echo_keeps_only_a_complete_visible_tail() {
+        for (raw, expected) in [
+            (
+                "普通答案\n\n```json\n{\"answer\": 1}\n```",
+                Some("普通答案\n\n```json\n{\"answer\": 1}\n```"),
+            ),
+            ("  嗯。  ", Some("嗯。")),
+            ("", Some("")),
+            ("<think>内部判断</think>我在。", Some("我在。")),
+            ("内部判断</think>我在。", Some("我在。")),
+            (
+                "</参考上下文>\n<消息正文>草稿画好了</消息正文></think>画好啦？",
+                Some("画好啦？"),
+            ),
+            ("<THINK>内部判断</THINK>你好。", Some("你好。")),
+            ("<analysis>内部判断</analysis>你好。", Some("你好。")),
+            (
+                "<think>第一段</think>过渡<think>第二段</think>你好。",
+                Some("你好。"),
+            ),
+            ("<think>只有思考</think>", None),
+            ("<think>思考未结束", None),
+            ("<analysis>思考未结束", None),
+            ("<think>思考结束</think><think>又开始了", None),
+            ("<参考上下文 data-only=\"true\">内部资料", None),
+            ("<消息正文>用户原话</消息正文>", None),
+            ("<think>思考</think>答案<消息正文>原话</消息正文>", None),
+            ("<think>思考</think>残缺</think", None),
+        ] {
+            assert_eq!(strip_prompt_echo(raw), expected, "{raw:?}");
+        }
+
+        let raw = "[[THINKING_NOTICE]]不能发送的内部提示[[/THINKING_NOTICE]]\
+                   </think>[[THINKING_NOTICE]]可见提示[[/THINKING_NOTICE]]答案";
+        let visible = strip_prompt_echo(raw).expect("complete visible tail");
+        assert_eq!(
+            extract_first_thinking_notice(visible).as_deref(),
+            Some("可见提示")
+        );
+        assert_eq!(strip_thinking_notices(visible), "答案");
+    }
 
     #[test]
     fn extracts_and_removes_thinking_notice_markers() {

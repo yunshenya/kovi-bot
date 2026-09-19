@@ -49,7 +49,7 @@ pub(crate) use message_transport::{MessageTransport, MessageTransportError};
 pub(crate) use model_gateway::ModelGateway;
 pub(crate) use recall::record_standalone_bot_message;
 pub(crate) use semantic::{UnderstandingRequest, understand};
-pub(crate) use thinking::strip_thinking_notices;
+pub(crate) use thinking::{strip_prompt_echo, strip_thinking_notices};
 pub(crate) use tool_access::{ToolExecutionContext, tool_registry};
 pub(crate) use tracked_send::{
     send_tracked_message_with_revalidation, send_tracked_message_with_revalidation_guard,

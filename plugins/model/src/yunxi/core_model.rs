@@ -1170,6 +1170,7 @@ fn reply_text_has_semantic_content(content: &str) -> bool {
         || content.contains('\0')
         || intrinsic_output_is_unsafe(content)
         || reply_text_leaks_internal_reasoning(content)
+        || crate::model::strip_prompt_echo(content).is_none()
     {
         return false;
     }
@@ -1309,12 +1310,14 @@ fn intrinsic_content_after_cues(content: &str) -> Option<&str> {
 /// 一条自然消息，多气泡由 Core 逐条生成后自己排序——所以读取器整段删掉了：旧标记留在
 /// 正文里只会被 [`intrinsic_output_is_unsafe`] 判成泄露，不会有人再把它解释成动作。
 fn sanitize_intrinsic_output(content: &str) -> Option<String> {
-    let content = intrinsic_content_after_cues(content.trim())?.trim();
+    let content = crate::model::strip_prompt_echo(content.trim())?;
+    let content = intrinsic_content_after_cues(content)?.trim();
     reply_text_has_semantic_content(content).then(|| content.to_owned())
 }
 
 fn sanitize_autonomous_intrinsic_output(content: &str) -> Option<String> {
-    let content = intrinsic_content_after_cues(content.trim())?.trim();
+    let content = crate::model::strip_prompt_echo(content.trim())?;
+    let content = intrinsic_content_after_cues(content)?.trim();
     // An empty autonomous turn is a valid host-owned decision to stay quiet.
     // Keep provider failures distinct: those never reach this sanitizer.
     if content.is_empty() {
@@ -2188,6 +2191,7 @@ fn plain_text_batch_message_prompt(
 }
 
 fn sanitize_plain_text_batch_message(content: &str) -> Option<String> {
+    let content = crate::model::strip_prompt_echo(content)?;
     let content = crate::model::strip_thinking_notices(content);
     let text = content.trim();
     if text.is_empty()
@@ -2215,6 +2219,7 @@ fn sanitize_plain_text_batch_message(content: &str) -> Option<String> {
 /// not having a conversation, they are testing the plumbing, and truncating
 /// their request to three silently was a real bug (2026-09-13).
 fn core_reply_bubbles_with_max(content: &str, max_bubbles: usize) -> Option<Vec<String>> {
+    let content = crate::model::strip_prompt_echo(content)?;
     let max_bubbles = max_bubbles.max(1);
     let declared = content.matches(CORE_BUBBLE_MARKER).count();
     if declared + 1 > max_bubbles {
@@ -10724,6 +10729,42 @@ mod tests {
         assert!(sanitize_plain_text_batch_message("[[REPLY_ACTION]]{}[[/REPLY_ACTION]]").is_none());
         assert!(sanitize_plain_text_batch_message("[[TOOL_CALL]]{}[[/TOOL_CALL]]").is_none());
         assert!(sanitize_plain_text_batch_message("   ").is_none());
+    }
+
+    #[test]
+    fn core_recovers_answers_without_splitting_reasoning_into_visible_bubbles() {
+        let raw = "内部判断[[BUBBLE]]更多判断</消息正文></think>\
+                   画好啦？[[BUBBLE]]画的是什么？";
+        assert_eq!(
+            core_reply_bubbles_with_max(raw, MAX_CORE_BUBBLES),
+            Some(vec!["画好啦？".to_owned(), "画的是什么？".to_owned()])
+        );
+        for raw in [
+            "内部判断</think>嗯，在。",
+            "<think>内部判断</think>嗯，在。",
+            "<ANALYSIS>内部判断</ANALYSIS>嗯，在。",
+        ] {
+            assert_eq!(
+                sanitize_plain_text_batch_message(raw).as_deref(),
+                Some("嗯，在。")
+            );
+            assert_eq!(sanitize_intrinsic_output(raw).as_deref(), Some("嗯，在。"));
+            assert_eq!(
+                sanitize_autonomous_intrinsic_output(raw).as_deref(),
+                Some("嗯，在。")
+            );
+        }
+        for raw in [
+            "<think>内部判断[[BUBBLE]]不该发送的思考",
+            "<think>只有思考</think>",
+            "<参考上下文>回显</参考上下文>",
+            "<消息正文>回显</消息正文>",
+        ] {
+            assert!(core_reply_bubbles_with_max(raw, MAX_CORE_BUBBLES).is_none());
+            assert!(sanitize_intrinsic_output(raw).is_none());
+            assert!(sanitize_autonomous_intrinsic_output(raw).is_none());
+            assert!(!reply_text_has_semantic_content(raw));
+        }
     }
 
     #[test]

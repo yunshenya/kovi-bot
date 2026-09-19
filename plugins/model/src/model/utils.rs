@@ -24,7 +24,9 @@ use super::recall::{
 use super::reply::{
     ReplyTurn, attach_reply_action_candidates, clear_mention_context, reply_action_tool_spec,
 };
-use super::thinking::{ThinkingDestination, ThinkingReporter, strip_thinking_notices};
+use super::thinking::{
+    ThinkingDestination, ThinkingReporter, strip_prompt_echo, strip_thinking_notices,
+};
 use super::tool_access::{StickerTeachingContext, ToolExecutionContext};
 use crate::config;
 use crate::group_access;
@@ -3318,29 +3320,24 @@ async fn read_model_payload(
         pending.extend_from_slice(&chunk);
         while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
             let line = pending.drain(..=newline).collect::<Vec<_>>();
-            if observe_stream_line(
+            if parse_stream_line(
                 &line,
                 &mut streamed_content,
                 &mut tool_deltas,
                 &mut finish_reason,
-                reporter,
-            )
-            .await?
-            {
+            )? {
                 stream_completed = true;
                 break 'stream;
             }
         }
     }
     if !stream_completed && !pending.is_empty() {
-        stream_completed = observe_stream_line(
+        stream_completed = parse_stream_line(
             &pending,
             &mut streamed_content,
             &mut tool_deltas,
             &mut finish_reason,
-            reporter,
-        )
-        .await?;
+        )?;
     }
 
     if !streamed_content.trim().is_empty() || tool_deltas.iter().any(|delta| delta.saw_delta) {
@@ -3350,15 +3347,15 @@ async fn read_model_payload(
         if is_event_stream && !stream_completed {
             eprintln!("[WARN] 模型流式响应在终态事件前结束，使用已接收的完整正文");
         }
-        let payload = ModelPayload {
-            content: strip_thinking_notices(&streamed_content),
-            tool_calls: finalize_native_tool_calls(&tool_deltas),
-            finish_reason,
-        };
-        if let Some(reporter) = reporter {
-            reporter.observe_model_output(&payload.content).await;
-        }
-        return Ok(payload);
+        return finalize_model_payload(
+            ModelPayload {
+                content: streamed_content,
+                tool_calls: finalize_native_tool_calls(&tool_deltas),
+                finish_reason,
+            },
+            reporter,
+        )
+        .await;
     }
 
     if is_event_stream {
@@ -3378,14 +3375,39 @@ async fn read_model_payload(
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
         .map(str::to_string);
-    if let Some(reporter) = reporter {
-        reporter.observe_model_output(&content).await;
+    finalize_model_payload(
+        ModelPayload {
+            content,
+            tool_calls,
+            finish_reason,
+        },
+        reporter,
+    )
+    .await
+}
+
+async fn finalize_model_payload(
+    mut payload: ModelPayload,
+    reporter: Option<&ThinkingReporter>,
+) -> Result<ModelPayload, String> {
+    let visible = strip_prompt_echo(&payload.content).unwrap_or_default();
+    if visible != payload.content.trim() {
+        kovi::log::warn!(
+            "Model gateway removed internal output: raw_chars={} visible_chars={}",
+            payload.content.chars().count(),
+            visible.chars().count(),
+        );
     }
-    Ok(ModelPayload {
-        content: strip_thinking_notices(&content),
-        tool_calls,
-        finish_reason,
-    })
+    let content = strip_thinking_notices(visible);
+    if content.is_empty() && payload.tool_calls.is_empty() {
+        return Err("模型响应剥离思考或内部标记后缺少可读内容".to_string());
+    }
+    // 结束标记可能在后续 SSE 事件中才到达，完整响应到齐前不能把思考里的状态提示发出去。
+    if let Some(reporter) = reporter {
+        reporter.observe_model_output(visible).await;
+    }
+    payload.content = content;
+    Ok(payload)
 }
 
 /// Extract the `tool_calls` array from a non-streamed chat completion
@@ -3430,23 +3452,6 @@ fn extract_message_tool_calls(value: &Value) -> Vec<NativeToolCall> {
             })
         })
         .collect()
-}
-
-async fn observe_stream_line(
-    line: &[u8],
-    streamed_content: &mut String,
-    tool_deltas: &mut Vec<NativeToolCallDelta>,
-    finish_reason: &mut Option<String>,
-    reporter: Option<&ThinkingReporter>,
-) -> Result<bool, String> {
-    let previous_len = streamed_content.len();
-    let completed = parse_stream_line(line, streamed_content, tool_deltas, finish_reason)?;
-    if streamed_content.len() != previous_len
-        && let Some(reporter) = reporter
-    {
-        reporter.observe_model_output(streamed_content).await;
-    }
-    Ok(completed)
 }
 
 fn parse_stream_line(
@@ -3503,7 +3508,7 @@ fn parse_stream_line(
         }
         _ => {
             if let Some(delta) = extract_stream_delta(&value) {
-                append_stream_delta(streamed_content, delta);
+                streamed_content.push_str(delta);
             }
         }
     }
@@ -4977,6 +4982,115 @@ mod tests {
             });
     }
 
+    #[test]
+    fn gateway_strips_reasoning_before_host_plans_for_sse_and_json() {
+        use kovi::tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                let cases = [
+                    ("普通答案\n\n```json\n{\"answer\":1}\n```", Some("普通答案\n\n```json\n{\"answer\":1}\n```")),
+                    ("</参考上下文>\n<消息正文>草稿画好了</消息正文></think>画好啦？", Some("画好啦？")),
+                    ("<think>内部推理</think>嗯，在。", Some("嗯，在。")),
+                    ("<ANALYSIS>内部推理</ANALYSIS>你好。", Some("你好。")),
+                    ("内部推理</think>[[THINKING_NOTICE]]等一下[[/THINKING_NOTICE]]答案", Some("答案")),
+                    ("<think>只有思考</think>", None),
+                    ("<think>思考未结束", None),
+                    ("<参考上下文>只有上下文</参考上下文>", None),
+                    ("[[THINKING_NOTICE]]只有提示[[/THINKING_NOTICE]]", None),
+                    ("", None),
+                ];
+                for streaming in [false, true] {
+                    for with_tool in [false, true] {
+                        for (raw, expected) in cases {
+                            let tool = json!({
+                                "index": 0,
+                                "id": "call_time",
+                                "type": "function",
+                                "function": {"name": "time_now", "arguments": "{}"}
+                            });
+                            let finish = if with_tool { "tool_calls" } else { "stop" };
+                            let (media_type, body) = if streaming {
+                                // Split even the delimiters across events, as real SSE can.
+                                let mut events = String::new();
+                                for character in raw.chars() {
+                                    let event = json!({"choices": [{
+                                        "delta": {"content": character.to_string()}
+                                    }]});
+                                    events.push_str(&format!("data: {event}\n\n"));
+                                }
+                                let delta = if with_tool {
+                                    json!({"tool_calls": [tool]})
+                                } else {
+                                    json!({})
+                                };
+                                let end = json!({"choices": [{
+                                    "delta": delta, "finish_reason": finish
+                                }]});
+                                events.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+                                ("text/event-stream", events)
+                            } else {
+                                let mut message = json!({
+                                    "content": raw, "reasoning_content": "私有推理不应成为正文"
+                                });
+                                if with_tool {
+                                    message["tool_calls"] = json!([tool]);
+                                }
+                                ("application/json", json!({"choices": [{
+                                    "message": message, "finish_reason": finish
+                                }]}).to_string())
+                            };
+                            let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
+                                .await
+                                .expect("bind mock provider");
+                            let address = listener.local_addr().expect("mock address");
+                            let server = kovi::tokio::spawn(async move {
+                                let (mut socket, _) = listener.accept().await.expect("accept");
+                                let mut request = Vec::new();
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    request.push(socket.read_u8().await.expect("read request"));
+                                    assert!(request.len() <= 4096, "bounded request headers");
+                                }
+                                socket.write_all(format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                ).as_bytes()).await.expect("write response");
+                            });
+                            let response = MODEL_CLIENT
+                                .get(format!("http://{address}"))
+                                .send()
+                                .await
+                                .expect("mock response");
+                            let result = read_model_payload(
+                                response, None, 64 * 1024, std::time::Duration::from_secs(5),
+                            ).await;
+                            server.await.expect("mock server");
+                            if expected.is_none() && !with_tool {
+                                assert!(result.is_err(), "reasoning is not success: {raw:?}");
+                                continue;
+                            }
+                            let payload = result.unwrap_or_else(|error| panic!("{raw:?}: {error}"));
+                            assert_eq!(payload.content, expected.unwrap_or_default(),
+                                "streaming={streaming} with_tool={with_tool} raw={raw:?}");
+                            assert_eq!(payload.finish_reason.as_deref(), Some(finish));
+                            assert_eq!(payload.tool_calls.len(), usize::from(with_tool));
+                            if with_tool {
+                                assert_eq!(payload.tool_calls[0].name, "time_now");
+                                assert_eq!(payload.tool_calls[0].arguments, serde_json::Map::new());
+                            }
+                            let plan = plain_reply_plan_for_host(
+                                crate::model::interrupt::ReplyScope::Group(9_100_002),
+                                &ReplyTurn::plain(&payload.content),
+                            );
+                            assert_eq!(plan.has_visible_reply(), expected.is_some());
+                            assert_eq!(plan.content, expected.unwrap_or_default());
+                        }
+                    }
+                }
+            });
+    }
+
     /// 真机探针：**配置里的那个模型到底会不会用 `reply_action` 工具。**
     ///
     /// 这是整个迁移唯一无法用替身回答的问题——替身返回的是"provider 会返回的东西"，
@@ -6436,6 +6550,28 @@ mod tests {
             cumulative,
             "[[TOOL_CALL]]{\"name\":\"web.search\"}[[/TOOL_CALL]]"
         );
+    }
+
+    #[test]
+    fn streaming_content_deltas_preserve_repeated_prefixes_and_delimiters() {
+        for responses_api in [false, true] {
+            let mut content = String::new();
+            for delta in ["<", "think>", "内部", "<", "/think>", "哈", "哈", "<think>"] {
+                let event = if responses_api {
+                    json!({"type": "response.output_text.delta", "delta": delta})
+                } else {
+                    json!({"choices": [{"delta": {"content": delta}}]})
+                };
+                parse_stream_line(
+                    format!("data: {event}").as_bytes(),
+                    &mut content,
+                    &mut Vec::new(),
+                    &mut None,
+                )
+                .expect("content delta");
+            }
+            assert_eq!(content, "<think>内部</think>哈哈<think>");
+        }
     }
 
     #[test]
