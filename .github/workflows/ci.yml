@@ -113,6 +113,15 @@ jobs:
           yunxi::world_model_mandatory_tests::world_model_records_without_an_enable_switch
           -- --exact
 
+      # World Model 的唯一状态锁不能在锁内再走公开加锁入口；否则一次工具失败就会
+      # 卡住后台记账线程，并在运行时析构时拖住整套测试/认知链路。
+      - name: Run world-model lock reentry regression test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::world_model::tests::tool_failure_recording_does_not_reenter_the_world_lock
+          cargo test -p model --lib --locked
+          yunxi::world_model::tests::tool_failure_recording_does_not_reenter_the_world_lock
+          -- --exact
+
       # 表情包素材库的端到端：真配置 + 真目录 + 真字节，钉住"她到底会发出去哪几个
       # 字节"（image 段 + `base64://`）。同样需要改进程级配置，所以也单独跑一次。
       - name: Run sticker library delivery test

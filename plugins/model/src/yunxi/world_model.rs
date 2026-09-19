@@ -985,7 +985,7 @@ pub(crate) fn record_tool_failure(tool_name: &str, error_category: &str, detail:
         }
         // 3. Shadow top-2 simulation batch for the same decision (pure
         // values; zero side effects, v4 §56–§58).
-        if let Some(batch) = simulate_tool_recovery(tool_name) {
+        if let Some(batch) = simulate_tool_recovery_internal(world, tool_name, now) {
             kovi::log::debug!(
                 "{WORLD_LOG_PREFIX} simulate_note tool={tool_name} results={}",
                 batch.results().len()
@@ -1252,18 +1252,6 @@ fn simulate_delivery_internal(
         return None;
     }
     Some(batch)
-}
-
-/// Deterministic execution-side simulator for a degraded tool (v4 §54–§55,
-/// §101–§102): snapshots are pure values, results are `Simulated` only, the
-/// batch respects max-per-root-trace = 2 (RetryNow + UseFallback; "wait" is
-/// a prediction, not a simulated candidate). Read-only: never mutates state.
-pub(crate) fn simulate_tool_recovery(tool_name: &str) -> Option<yunxi_core::SimulationBatch> {
-    let guard = WORLD_RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let world = &guard.world;
-    simulate_tool_recovery_internal(world, tool_name, chrono::Utc::now())
 }
 
 /// Pure (read-only) simulator body; `world` is only read, never mutated.
@@ -1838,6 +1826,25 @@ mod tests {
         batch.validate().expect("batch valid");
         // Simulation never mutated the world (read-only by construction).
         assert_eq!(world.version(), 2);
+    }
+
+    #[test]
+    fn tool_failure_recording_does_not_reenter_the_world_lock() {
+        let _guard = serial();
+        reset_for_tests();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            record_tool_failure("web_fetch", "timeout", "upstream timeout");
+            done_tx.send(()).expect("completion receiver stays live");
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("tool failure recording must not deadlock on the world lock");
+        worker.join().expect("recording worker");
+        assert!(
+            world_status_text().contains("web_fetch"),
+            "the completed path should still update tool health"
+        );
     }
 
     #[test]
