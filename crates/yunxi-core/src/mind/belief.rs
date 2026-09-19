@@ -515,6 +515,120 @@ pub fn seeded_beliefs(now: DateTime<Utc>) -> Vec<Belief> {
     .collect()
 }
 
+/// **[`reliability_of`] 的档位顺序**：按它反查一条证据落在哪一档。
+///
+/// 固定顺序而不是临时排序：统计要能跨次对比，档位的排列不能随数据漂。
+pub const BELIEF_SOURCE_TIERS: [BeliefSource; 6] = [
+    BeliefSource::Seed,
+    BeliefSource::Conversation,
+    BeliefSource::ToolResult,
+    BeliefSource::Experience,
+    BeliefSource::Reflection,
+    BeliefSource::Inference,
+];
+
+/// 她的立场里，证据**指向什么**、**有多硬**。
+///
+/// 这是"模型到底用没用 `basis`"的可对账口径，从**已存的立场**算出来，不引入计数器：
+/// 计数只活在进程里，重启就归零，也没法回答"现在这些立场凭的是什么"。
+///
+/// 口径是**有效**的而非意图的：模型可能填了 `basis` 却被丢掉（编号越界/为 0），
+/// 那种情况会退回经历，在这里就表现为"没指向记忆"。意图与效果不一致时，要效果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BeliefEvidenceSummary {
+    /// 参与统计的立场条数。
+    pub beliefs: usize,
+    /// 一条证据都没有的立场数（她们就是"她这么说"，追溯不回去）。
+    pub without_evidence: usize,
+    /// 证据引用总数（一条立场可能有多条）。
+    pub evidence: usize,
+    /// 按指向分类。
+    pub events: usize,
+    pub messages: usize,
+    pub memories: usize,
+    pub episodes: usize,
+    pub seeds: usize,
+    /// 证据里**有**记忆引用的立场数（一条立场引用几条记忆都只算一次）。
+    pub beliefs_citing_memories: usize,
+    /// 按档位分类，索引同 [`BELIEF_SOURCE_TIERS`]。
+    pub by_tier: [usize; 6],
+    /// 可靠度对不上任何档位的证据（别处写进来的自定义值）。
+    pub custom_tier: usize,
+}
+
+impl BeliefEvidenceSummary {
+    /// 有证据的立场数。
+    #[must_use]
+    pub const fn with_evidence(&self) -> usize {
+        self.beliefs.saturating_sub(self.without_evidence)
+    }
+
+    /// **有效命中率**：有证据的立场里，有多少条的证据指向**记忆**。
+    ///
+    /// 这是 `basis` 是否真的被用上的答案（有效口径，见类型文档）。没有任何一条立场
+    /// 带证据时返回 `None`——那时"命中率"没有分母，报 0 会被读成"模型完全没用"。
+    #[must_use]
+    pub fn memory_cited_ratio(&self) -> Option<f32> {
+        let with_evidence = self.with_evidence();
+        if with_evidence == 0 {
+            return None;
+        }
+        // 按**立场**数，而不是按证据条数：一条立场引用三条记忆不该被算成三次命中。
+        Some(self.beliefs_citing_memories as f32 / with_evidence as f32)
+    }
+
+    /// 档位分布，只列出非零项，供人读渲染。
+    #[must_use]
+    pub fn tier_rows(&self) -> Vec<(BeliefSource, usize)> {
+        BELIEF_SOURCE_TIERS
+            .into_iter()
+            .zip(self.by_tier)
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+}
+
+/// 统计一批立场的证据来源。见 [`BeliefEvidenceSummary`]。
+#[must_use]
+pub fn summarize_belief_evidence(beliefs: &[Belief]) -> BeliefEvidenceSummary {
+    let mut summary = BeliefEvidenceSummary {
+        beliefs: beliefs.len(),
+        ..BeliefEvidenceSummary::default()
+    };
+    for belief in beliefs {
+        if belief.evidence_refs().is_empty() {
+            summary.without_evidence += 1;
+            continue;
+        }
+        let mut cited_a_memory = false;
+        for reference in belief.evidence_refs() {
+            summary.evidence += 1;
+            match reference.kind() {
+                EvidenceKind::Event(_) => summary.events += 1,
+                EvidenceKind::Message(_) => summary.messages += 1,
+                EvidenceKind::Memory(_) => {
+                    summary.memories += 1;
+                    cited_a_memory = true;
+                }
+                EvidenceKind::Episode(_) => summary.episodes += 1,
+                EvidenceKind::Seed => summary.seeds += 1,
+            }
+            // 反查档位：可靠度是那个函数的唯一输出，所以对上号就是那一档。
+            match BELIEF_SOURCE_TIERS
+                .iter()
+                .position(|source| reliability_of(*source) == reference.reliability())
+            {
+                Some(index) => summary.by_tier[index] += 1,
+                None => summary.custom_tier += 1,
+            }
+        }
+        if cited_a_memory {
+            summary.beliefs_citing_memories += 1;
+        }
+    }
+    summary
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BeliefOperation {

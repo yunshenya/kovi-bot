@@ -1112,6 +1112,65 @@ pub(crate) fn observe_mind_maintenance_tick() {
 ///
 /// 存在的理由有两条：一是**验收**——立场层整条管道曾经静默产出 0 行，没有这个命令
 /// 就只能去查数据库表；二是这件事本身就值得她能"说"出来。
+/// 把证据来源汇总渲染成一行，挂在 `#立场` 的表头。
+///
+/// 三件事按重要性排：**有效命中率**（有证据的立场里有多少条凭的是记忆——也就是模型
+/// 有没有真在用 `basis`）、按指向的分布、按档位的分布。没有证据的立场单独报，因为
+/// 它们在这三个比例里都不出现，容易被读成"没有"。
+fn evidence_provenance_line(summary: yunxi_core::BeliefEvidenceSummary) -> String {
+    let mut line = String::from("\n证据来源：");
+    match summary.memory_cited_ratio() {
+        Some(ratio) => line.push_str(&format!(
+            "记忆命中 {:.0}%（{}/{} 条有证据的立场凭记忆）",
+            ratio * 100.0,
+            summary.beliefs_citing_memories,
+            summary.with_evidence()
+        )),
+        None => line.push_str("还没有任何一条立场带证据"),
+    }
+    line.push_str(&format!(
+        "\n  指向：记忆 {} · 消息 {} · 事件 {} · 情节 {} · 人设种子 {} · 共 {} 条",
+        summary.memories,
+        summary.messages,
+        summary.events,
+        summary.episodes,
+        summary.seeds,
+        summary.evidence
+    ));
+    let tiers = summary
+        .tier_rows()
+        .into_iter()
+        .map(|(source, count)| format!("{} {count}", tier_label(source)))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !tiers.is_empty() {
+        line.push_str(&format!("\n  档次：{tiers}"));
+    }
+    if summary.custom_tier > 0 {
+        line.push_str(&format!(" · 自定义值 {}", summary.custom_tier));
+    }
+    if summary.without_evidence > 0 {
+        line.push_str(&format!(
+            "\n  另有 {} 条立场没有任何证据（追溯不回去）",
+            summary.without_evidence
+        ));
+    }
+    line
+}
+
+/// 档位的中文名。**穷举 match**：`BeliefSource` 加了变体而这里漏了，编译就过不去。
+fn tier_label(source: yunxi_core::BeliefSource) -> &'static str {
+    use yunxi_core::BeliefSource;
+    match source {
+        BeliefSource::Seed => "人设种子",
+        BeliefSource::Conversation => "用户明说",
+        BeliefSource::ToolResult => "工具结果",
+        BeliefSource::Experience => "她的经历",
+        BeliefSource::Reflection => "反思",
+        BeliefSource::Inference => "推断",
+    }
+}
+
 pub(crate) async fn stances_report() -> Result<String> {
     let store = MIND_STORE.get().context("Yunxi Mind store 尚未初始化")?;
     let runtime = MIND_RUNTIME
@@ -1137,6 +1196,11 @@ pub(crate) async fn stances_report() -> Result<String> {
         );
         return Ok(report);
     }
+    // **证据是从哪来的、有多硬**——"模型到底有没有真的用 basis"的可对账口径。
+    // 从已存的立场算，所以重启、换机器、隔几天再查都是同一份账。
+    report.push_str(&evidence_provenance_line(
+        yunxi_core::summarize_belief_evidence(&beliefs),
+    ));
     for (index, belief) in beliefs.iter().enumerate() {
         report.push_str(&format!(
             "\n{}. {}\n   置信 {:.2} · 稳固 {:.2} · 被挑战 {} 次 · 证据 {} 条 · 更新 {}",
@@ -1729,10 +1793,38 @@ pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExecutiveSaveState, bootstrap_relation_from_chat, finish_executive_erasure_state,
-        mind_candidates_look_empty,
+        ExecutiveSaveState, bootstrap_relation_from_chat, evidence_provenance_line,
+        finish_executive_erasure_state, mind_candidates_look_empty,
     };
     use yunxi_core::PersonId;
+
+    /// **证据对账那一行要能读出"模型有没有在用记忆"。**
+    ///
+    /// 这是给人看的最后一步：数算对了但渲染成一句读不出结论的话，等于没做。
+    #[test]
+    fn the_provenance_line_reports_the_effective_memory_hit_rate() {
+        let summary = yunxi_core::BeliefEvidenceSummary {
+            beliefs: 2,
+            evidence: 3,
+            memories: 2,
+            events: 1,
+            beliefs_citing_memories: 1,
+            by_tier: [0, 2, 0, 1, 0, 0],
+            ..yunxi_core::BeliefEvidenceSummary::default()
+        };
+        let line = evidence_provenance_line(summary);
+        assert!(line.contains("记忆命中 50%"), "要报出有效命中率：{line}");
+        assert!(
+            line.contains("1/2 条有证据的立场凭记忆"),
+            "分子分母要写清：{line}"
+        );
+        assert!(line.contains("记忆 2"), "指向分布要有记忆一项：{line}");
+        assert!(line.contains("用户明说 2"), "档位要用人话标出来：{line}");
+
+        // 没有分母时说"还没有"，而不是报 0%——后者会被读成"模型完全没用过"。
+        let empty = evidence_provenance_line(yunxi_core::BeliefEvidenceSummary::default());
+        assert!(empty.contains("还没有任何一条立场带证据"), "{empty}");
+    }
 
     /// **种子看法不得把"候选表为空"这个探测器关掉。**
     ///

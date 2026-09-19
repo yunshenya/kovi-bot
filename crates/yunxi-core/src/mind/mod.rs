@@ -144,9 +144,9 @@ pub use agenda::{
     InnerAgenda, InnerAgendaLimits,
 };
 pub use belief::{
-    Belief, BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal,
-    EvidenceKind, EvidencePolarity, EvidenceRef, evidence_tier_of_memory_source, reliability_of,
-    seeded_beliefs,
+    BELIEF_SOURCE_TIERS, Belief, BeliefEvidenceSummary, BeliefId, BeliefNature, BeliefOperation,
+    BeliefSource, BeliefUpdateProposal, EvidenceKind, EvidencePolarity, EvidenceRef,
+    evidence_tier_of_memory_source, reliability_of, seeded_beliefs, summarize_belief_evidence,
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,

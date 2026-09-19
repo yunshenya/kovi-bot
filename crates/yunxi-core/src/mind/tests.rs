@@ -1505,6 +1505,98 @@ fn seeded_beliefs_are_valid_stances_backed_by_seed_evidence() {
     }
 }
 
+/// **证据来源汇总要真的能对账。**
+///
+/// 这是"模型到底有没有用 `basis`"的落点，口径错了会得出相反的结论——比如把"一条
+/// 记忆引用三条"算成三次命中，就会把一个只在一条立场上用过记忆的模型读成用得很好。
+#[test]
+fn the_evidence_summary_counts_pointers_tiers_and_blind_spots() {
+    let now = now();
+    let memory_ref = |reliability: f32| {
+        EvidenceRef::new(
+            EvidenceKind::Memory(crate::MemoryId::new()),
+            EvidencePolarity::Supports,
+            reliability,
+            now,
+        )
+        .expect("valid evidence")
+    };
+    let event_ref = |reliability: f32| {
+        EvidenceRef::new(
+            EvidenceKind::Event(crate::EventId::new()),
+            EvidencePolarity::Supports,
+            reliability,
+            now,
+        )
+        .expect("valid evidence")
+    };
+    let belief = |proposition: &str, refs: Vec<EvidenceRef>| {
+        Belief::new(
+            BeliefId::new(),
+            MindScope::Global,
+            proposition,
+            0.6,
+            0.5,
+            BeliefSource::Reflection,
+            refs,
+            None,
+            now,
+        )
+        .expect("valid belief")
+    };
+
+    // **三条记忆引用**：少一条的话"按立场算"与"按证据条数算"在这份数据上会得到
+    // 同一个 0.5，那条变异就抓不住（实测踩过）。数据必须让两种口径**分得开**。
+    let citing = belief(
+        "凭记忆得出的看法",
+        vec![
+            memory_ref(reliability_of(BeliefSource::Conversation)),
+            memory_ref(reliability_of(BeliefSource::Experience)),
+            memory_ref(reliability_of(BeliefSource::Reflection)),
+        ],
+    );
+    let from_events = belief(
+        "凭经历得出的看法",
+        vec![
+            event_ref(reliability_of(BeliefSource::Conversation)),
+            // 别处写进来的自定义可靠度：对不上任何档位。
+            event_ref(0.33),
+        ],
+    );
+    let bare = belief("她就是这么说", Vec::new());
+
+    let summary = summarize_belief_evidence(&[citing, from_events, bare.clone()]);
+    assert_eq!(summary.beliefs, 3);
+    assert_eq!(summary.without_evidence, 1, "没有证据的立场要单独算");
+    assert_eq!(summary.evidence, 5);
+    assert_eq!(summary.memories, 3);
+    assert_eq!(summary.events, 2);
+    assert_eq!(summary.beliefs_citing_memories, 1);
+    assert_eq!(summary.custom_tier, 1, "对不上档位的可靠度不能被算进某一档");
+    assert_eq!(summary.with_evidence(), 2);
+    assert_eq!(
+        summary.tier_rows(),
+        vec![
+            (BeliefSource::Conversation, 2),
+            (BeliefSource::Experience, 1),
+            (BeliefSource::Reflection, 1),
+        ],
+        "档位分布按 reliability_of 反查，且只列非零项"
+    );
+
+    // **命中率按立场算，不按证据条数**：那条立场引用了两条记忆，仍然只算一次命中。
+    let ratio = summary.memory_cited_ratio().expect("有证据就有分母");
+    assert!(
+        (ratio - 0.5).abs() < f32::EPSILON,
+        "命中率必须是 1/2（按立场）而不是 3/5（按证据条数），实际 {ratio}"
+    );
+
+    // 一条证据都没有时没有分母：返回 None，而不是 0。
+    // 报 0 会被读成"模型完全没用过 basis"，那是两回事。
+    let none_with_evidence = summarize_belief_evidence(std::slice::from_ref(&bare));
+    assert_eq!(none_with_evidence.memory_cited_ratio(), None);
+}
+
 /// **种子看法必须能原样落库、原样读回。**
 ///
 /// `EvidenceKind` 是相邻标签枚举（`#[serde(tag = "type", content = "id")]`），无载荷的
