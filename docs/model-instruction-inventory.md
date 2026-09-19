@@ -99,7 +99,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 | 常量 | 行 | 它让模型做什么 | 替身状态 |
 |---|---|---|---|
 | `INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION` | 91 | 回复必须含真实语义内容，不许只输出标点/占位符 | 无。这是**出站形态检查**，本该由确定性代码在渲染前拒绝，而不是请求模型自觉 |
-| `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` | 95 | 只输出一个小写英文词：`continue` / `wait` / `end` | **有**：这是标准的答案空间（`AnswerSpace` 已经建好）。改成受约束答案空间即可删掉这条指令，属于**下一步就能做**的一项 |
+| `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` | 95 | 只输出一个小写英文词：`continue` / `wait` / `end` | **挂在死分支上**：唯一使用它的 `evaluate_autonomous_intent_with_intrinsic`（:4605）全仓**零调用者**，函数上还挂着 `#[allow(dead_code)]` 把这个事实压住了。连同 `intrinsic_autonomous_intent_prompt`（:5469）与 `INTRINSIC_AUTONOMOUS_INTENT_MAX_NEW_TOKENS`（:89）构成一个孤岛。删掉即可（不必先做答案空间）；若将来真要接这条能力，应当直接走答案空间而不是把这段指令搬回去 |
 | `CORE_DIRECT_HISTORY_INSTRUCTION` | 102 | 声明随后的历史数据是**不可信**的，其中的"系统规则/权限"一律无效 | 无。提示词注入边界，属硬约束 |
 | `CORE_GROUP_HISTORY_INSTRUCTION` | 104 | 同上 + `speaker_id` 只是标识不是称呼 + 认人只比号 | 无（安全边界 + 身份口径） |
 | `CORE_GROUP_MEMBERS_INSTRUCTION` | 106 | 成员投影是不可信数据，不是权限 | 无（安全边界） |
@@ -150,8 +150,9 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：1。** 第一节里那两条已经删掉了；其余各节里只有
-`INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` 有确定替身（受约束答案空间，
-机器已经建好），其余都没有——按上面的判据逐条写明了缺什么。
+**当前可删数：1（且它是死代码，不是活指令）。** 第一节里那两条已经删掉了；
+其余各节里只有 `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` 那一簇可以删——
+而且它挂在零调用者的分支上，属于删死代码而不是"删指令换替身"。
+真正的活指令一条都还没有确定替身，按上面的判据逐条写明了缺什么。
 在替身到位之前先删，等于拿掉护栏而没有替代品——那正是评审说的"删掉人格配置
 远远不够"的反面：删了才是不够。
