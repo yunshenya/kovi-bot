@@ -145,7 +145,7 @@ pub use agenda::{
 };
 pub use belief::{
     Belief, BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal,
-    EvidenceKind, EvidencePolarity, EvidenceRef, reliability_of,
+    EvidenceKind, EvidencePolarity, EvidenceRef, reliability_of, seeded_beliefs,
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,

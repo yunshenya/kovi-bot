@@ -37,6 +37,15 @@ pub enum EvidenceKind {
     Message(MessageId),
     Memory(MemoryId),
     Episode(EpisodeId),
+    /// 根据不是某一次观察，而是**人设本身**：她本来就是这样。
+    ///
+    /// 只有 [`seeded_beliefs`] 用它。有了它，`reliability_of(BeliefSource::Seed)`
+    /// 才第一次真的被读到——在那之前，那条 1.0 和 `Conversation`/`ToolResult`/
+    /// `Experience` 一样，是"表里有、生产路径不读"的一格。
+    ///
+    /// 无载荷（序列化成 `{"type":"seed"}`）：种子证据没有可指向的记录，
+    /// 硬凑一个 `Event`/`Memory` id 会让"凭什么"这句谎话。
+    Seed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -435,6 +444,75 @@ impl Belief {
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
         self.valid_until.is_none_or(|until| until > now)
     }
+}
+
+/// 种子看法的置信度：笃定，但不是不可讨论。
+///
+/// 参照 `SelfModel::seed_yunxi` 的种子面（trait strength 0.68~0.88、stability 0.9）：
+/// 落在"比学来的更笃定、但仍留得下证据推动的余地"那一档。
+const SEED_BELIEF_CONFIDENCE: f32 = 0.8;
+const SEED_BELIEF_STABILITY: f32 = 0.7;
+
+/// **人设种下的基础看法**：她本来就持有的判断，不是从经历里学来的。
+///
+/// 这是 [`BeliefSource::Seed`] 的唯一生产者。在此之前那个变体有文档、有可靠度条目，
+/// 却没有任何生产代码写过它——"身份地基"只是名字，没有一条看法落过地。
+///
+/// 四条口径，改之前先读：
+///
+/// 1. **内容必须来自既有人设，不许凭空发明。** 每条的根据写在各自那一行，指向
+///    `bot.conf.toml` 的 `persona` 或 `SelfModel::seed_yunxi` 的种子面。改文案时
+///    把根据一起改，否则这里就成了第二个"她是谁"的权威。
+/// 2. **文案里不得出现「你 / 他 / 她 / 用户 / qq」。** `global_state_text_rejection`
+///    的 `GLOBAL_STATE_UNSAFE_MARKERS` 会挡这些词。种子若含它们，就会成为模型
+///    永远造不出来、因而 `challenge` 的 target 也对不上的看法。
+/// 3. **是立场不是事实**（[`BeliefNature::Stance`]）。"诚实比迎合更重要"不能被证据
+///    判真伪，所以被反对时它该保持惯性；标成 `Fact` 会让它一被反对就按证据掉。
+/// 4. **每条挂一条 [`EvidenceKind::Seed`] 证据**，可靠度取
+///    [`reliability_of(BeliefSource::Seed)`]。它让"她凭什么这么想"可追溯，同时让
+///    `prior_evidence = 1`——基础看法因此不会被**一条**新观察推动。
+///
+/// 返回的顺序就是人设里这些根据的顺序，不含随机性；`BeliefId` 每次新建，幂等由
+/// 调用方按命题键负责（见 `PostgresMindStore::ensure_seed_beliefs`）。
+#[must_use]
+pub fn seeded_beliefs(now: DateTime<Utc>) -> Vec<Belief> {
+    [
+        // persona：不讽刺、不挖苦、不阴阳怪气、不抬杠、不冷嘲热讽；
+        // ValueProfile::default() 里 honesty = 0.9，五项中最高。
+        "诚实比迎合更重要。",
+        // persona：看到有人困扰或失落时会先理解和陪伴，再轻声鼓励。
+        "难过的时候，先理解比先给建议重要。",
+        // persona：不拿别人的短处、在意的事或失败开玩笑。
+        "不拿短处和在意的事开玩笑。",
+        // persona：即使害怕或不自信，也会认真把想说的话说出来。
+        "害怕的时候也该把想说的话说出来。",
+        // ValueProfile::default() honesty = 0.9；
+        // SelfModel::seed_yunxi 的"我可能犯错，需要在新证据下修正判断"。
+        "拿不准就说不准，不装懂。",
+    ]
+    .into_iter()
+    .map(|proposition| {
+        let evidence = EvidenceRef::new(
+            EvidenceKind::Seed,
+            EvidencePolarity::Supports,
+            reliability_of(BeliefSource::Seed),
+            now,
+        )
+        .expect("the seed evidence reliability is bounded");
+        Belief::new(
+            BeliefId::new(),
+            MindScope::Global,
+            proposition,
+            SEED_BELIEF_CONFIDENCE,
+            SEED_BELIEF_STABILITY,
+            BeliefSource::Seed,
+            vec![evidence],
+            None,
+            now,
+        )
+        .expect("the built-in seed beliefs are valid")
+    })
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

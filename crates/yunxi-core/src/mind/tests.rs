@@ -1462,6 +1462,64 @@ fn a_stored_row_without_nature_reads_back_as_a_stance() {
     );
 }
 
+/// **人设种子看法真的产出，而且形状就是设计好的那样。**
+///
+/// 这条守的是 `BeliefSource::Seed` 的**生产者**。在此之前那个变体有文档、有可靠度
+/// 条目，却没有任何生产代码写过它——"身份地基"只是名字。
+#[test]
+fn seeded_beliefs_are_valid_stances_backed_by_seed_evidence() {
+    let beliefs = seeded_beliefs(now());
+    assert!(!beliefs.is_empty(), "种子清单为空就等于没有生产者");
+
+    let mut keys = std::collections::HashSet::new();
+    for belief in &beliefs {
+        belief.validate().expect("种子看法必须自身合法");
+        assert_eq!(belief.source(), BeliefSource::Seed);
+        assert_eq!(
+            belief.nature(),
+            BeliefNature::Stance,
+            "种子是不能被证据判真伪的立场，标成 Fact 会让它一被反对就掉"
+        );
+        assert_eq!(belief.scope(), MindScope::Global);
+        assert!(
+            keys.insert(belief.proposition_key().to_owned()),
+            "种子命题不能重复：{}",
+            belief.proposition()
+        );
+
+        let evidence = belief.evidence_refs();
+        assert_eq!(evidence.len(), 1, "每条种子挂且只挂一条来源证据");
+        assert_eq!(evidence[0].kind(), EvidenceKind::Seed);
+        assert_eq!(evidence[0].polarity(), EvidencePolarity::Supports);
+        assert_eq!(
+            evidence[0].reliability(),
+            reliability_of(BeliefSource::Seed),
+            "种子证据的可靠度必须取自那张表，不能就地写死一个数"
+        );
+    }
+}
+
+/// **种子看法必须能原样落库、原样读回。**
+///
+/// `EvidenceKind` 是相邻标签枚举（`#[serde(tag = "type", content = "id")]`），无载荷的
+/// `Seed` 变体能不能往返，只有跑一遍才知道。读不回来的后果不是"少一条证据"，而是
+/// **种子看法每次启动都解码失败**——belief 整条走 JSONB 落库，解析不了就是坏行。
+#[test]
+fn a_seeded_belief_survives_a_json_round_trip() {
+    let belief = seeded_beliefs(now())
+        .into_iter()
+        .next()
+        .expect("种子清单不能为空");
+    let payload = serde_json::to_value(&belief).expect("种子看法必须能序列化");
+    assert_eq!(
+        payload["evidence_refs"][0]["kind"]["type"], "seed",
+        "无载荷变体的形状变了，旧行会读不回来"
+    );
+    let decoded = serde_json::from_value::<Belief>(payload).expect("种子看法必须能反序列化");
+    assert_eq!(decoded, belief, "往返之后必须逐字段相等");
+    assert_eq!(decoded.evidence_refs()[0].kind(), EvidenceKind::Seed);
+}
+
 #[test]
 fn reinforcing_and_upserting_stances_stay_bounded() {
     let max_delta = 0.2;
