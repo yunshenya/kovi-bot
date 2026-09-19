@@ -13,7 +13,11 @@ use super::runtime::{
 };
 use super::vision::SiglipVisionEncoder;
 use crate::model::{IntrinsicModelVersion, ModelHealth};
-use candle_core::{DType, Device, Tensor, pickle::PthTensors};
+use candle_core::{
+    DType, Device, Module, Tensor,
+    pickle::PthTensors,
+    quantized::{GgmlDType, QMatMul, QTensor},
+};
 use serde::Deserialize;
 use std::fmt;
 use std::path::Path;
@@ -126,15 +130,15 @@ fn default_image_special_token() -> String {
 struct MiniMindLayer {
     input_layernorm: Tensor,
     post_attention_layernorm: Tensor,
-    q_proj: Tensor,
-    k_proj: Tensor,
-    v_proj: Tensor,
-    o_proj: Tensor,
+    q_proj: QMatMul,
+    k_proj: QMatMul,
+    v_proj: QMatMul,
+    o_proj: QMatMul,
     q_norm: Tensor,
     k_norm: Tensor,
-    gate_proj: Tensor,
-    down_proj: Tensor,
-    up_proj: Tensor,
+    gate_proj: QMatMul,
+    down_proj: QMatMul,
+    up_proj: QMatMul,
 }
 
 #[derive(Clone)]
@@ -151,7 +155,7 @@ struct MiniMindInner {
     embed_tokens: Tensor,
     layers: Vec<MiniMindLayer>,
     norm: Tensor,
-    lm_head: Tensor,
+    lm_head: QMatMul,
     rope_cos: Tensor,
     rope_sin: Tensor,
     hidden_size: usize,
@@ -228,7 +232,7 @@ impl MiniMindEngine {
             &device,
         )?;
         let norm = load_tensor(&tensors, "model.norm.weight", &[hidden_size], &device)?;
-        let lm_head = load_linear(
+        let lm_head = load_quantized_linear(
             &tensors,
             "lm_head.weight",
             &[config.vocab_size, hidden_size],
@@ -251,25 +255,25 @@ impl MiniMindEngine {
                     &[hidden_size],
                     &device,
                 )?,
-                q_proj: load_linear(
+                q_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.self_attn.q_proj.weight"),
                     &[q_size, hidden_size],
                     &device,
                 )?,
-                k_proj: load_linear(
+                k_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.self_attn.k_proj.weight"),
                     &[kv_size, hidden_size],
                     &device,
                 )?,
-                v_proj: load_linear(
+                v_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.self_attn.v_proj.weight"),
                     &[kv_size, hidden_size],
                     &device,
                 )?,
-                o_proj: load_linear(
+                o_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.self_attn.o_proj.weight"),
                     &[hidden_size, q_size],
@@ -287,19 +291,19 @@ impl MiniMindEngine {
                     &[config.head_dim],
                     &device,
                 )?,
-                gate_proj: load_linear(
+                gate_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.mlp.gate_proj.weight"),
                     &[config.intermediate_size, hidden_size],
                     &device,
                 )?,
-                down_proj: load_linear(
+                down_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.mlp.down_proj.weight"),
                     &[hidden_size, config.intermediate_size],
                     &device,
                 )?,
-                up_proj: load_linear(
+                up_proj: load_quantized_linear(
                     &tensors,
                     &format!("{prefix}.mlp.up_proj.weight"),
                     &[config.intermediate_size, hidden_size],
@@ -1051,23 +1055,22 @@ fn load_tensor(
         .map_err(|error| format!("convert tensor {name}: {error}"))
 }
 
-fn load_linear(
+const MINIMIND_LINEAR_QUANTIZATION: GgmlDType = GgmlDType::Q8_0;
+
+fn load_quantized_linear(
     tensors: &PthTensors,
     name: &str,
     expected_shape: &[usize],
     device: &Device,
-) -> Result<Tensor, String> {
-    load_tensor(tensors, name, expected_shape, device)
-        .and_then(|tensor| {
-            tensor
-                .transpose(0, 1)
-                .map_err(|error| format!("transpose {name}: {error}"))
-        })
-        .and_then(|tensor| {
-            tensor
-                .contiguous()
-                .map_err(|error| format!("contiguous {name}: {error}"))
-        })
+) -> Result<QMatMul, String> {
+    let tensor = load_tensor(tensors, name, expected_shape, device)?;
+    quantize_linear_weight(&tensor).map_err(|error| format!("quantize tensor {name}: {error}"))
+}
+
+fn quantize_linear_weight(tensor: &Tensor) -> Result<QMatMul, String> {
+    let quantized = QTensor::quantize(tensor, MINIMIND_LINEAR_QUANTIZATION)
+        .map_err(|error| error.to_string())?;
+    QMatMul::from_qtensor(quantized).map_err(|error| error.to_string())
 }
 
 fn build_rope(
@@ -1095,9 +1098,9 @@ fn build_rope(
     Ok((cosine, sine))
 }
 
-fn linear(input: &Tensor, weight_transposed: &Tensor) -> GenerateResult<Tensor> {
-    input
-        .matmul(weight_transposed)
+fn linear(input: &Tensor, weight: &QMatMul) -> GenerateResult<Tensor> {
+    weight
+        .forward(input)
         .map_err(|error| GenerateError::Failed(format!("linear projection: {error}")))
 }
 
@@ -1256,10 +1259,15 @@ fn clean_generated_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_generated_text, generated_completion_label, highest_scoring_allowed_token,
-        semantic_start_token_ids, validate_config,
+        MINIMIND_LINEAR_QUANTIZATION, clean_generated_text, generated_completion_label,
+        highest_scoring_allowed_token, linear, quantize_linear_weight, semantic_start_token_ids,
+        validate_config,
     };
     use crate::model::{InputCompletion, IntrinsicAssetLoader, IntrinsicRuntimeConfig};
+    use candle_core::{
+        Device, Tensor,
+        quantized::{GgmlDType, QMatMul},
+    };
     use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
 
     #[test]
@@ -1337,6 +1345,46 @@ mod tests {
         }"#;
         let config: super::MiniMindConfigFile = serde_json::from_str(raw).unwrap();
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn q8_linear_keeps_projection_orientation_and_accuracy() {
+        let device = Device::Cpu;
+        let input = Tensor::from_vec(
+            (0..64).map(|value| (value as f32 - 31.0) / 11.0).collect(),
+            (2, 32),
+            &device,
+        )
+        .expect("input fixture should build");
+        let weight = Tensor::from_vec(
+            (0..96).map(|value| (value as f32 - 47.0) / 13.0).collect(),
+            (3, 32),
+            &device,
+        )
+        .expect("weight fixture should build");
+
+        let quantized = quantize_linear_weight(&weight).expect("Q8_0 weight should build");
+        assert_eq!(MINIMIND_LINEAR_QUANTIZATION, GgmlDType::Q8_0);
+        assert!(matches!(quantized, QMatMul::QTensor(_)));
+
+        let actual = linear(&input, &quantized).expect("quantized projection should run");
+        let expected = input
+            .matmul(&weight.t().expect("weight transpose should build"))
+            .expect("reference projection should run");
+        let max_error = (&expected - &actual)
+            .expect("projection difference should build")
+            .abs()
+            .expect("projection absolute error should build")
+            .max_all()
+            .expect("projection error maximum should build")
+            .to_scalar::<f32>()
+            .expect("projection error should be scalar");
+
+        assert_eq!(actual.dims(), &[2, 3]);
+        assert!(
+            max_error < 0.2,
+            "Q8_0 projection error was too large: {max_error}"
+        );
     }
 
     #[test]
