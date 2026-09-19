@@ -88,6 +88,14 @@ pub fn lexical_completion(text: &str) -> Option<InputCompletion> {
     None
 }
 
+/// 分类器答案空间里的两个取值。
+///
+/// 提示词与**受约束解码**共用这一份定义：提示词要求它说这两个字，
+/// 采样侧也只允许它说出这两个字。两处各写一遍就会出现"要求一个、只认另一个"
+/// 的分叉。
+pub const COMPLETION_COMPLETE_LABEL: &str = "完";
+pub const COMPLETION_INCOMPLETE_LABEL: &str = "未";
+
 /// Prompt for the small model's binary classifier. The output contract is
 /// deliberately tiny so a malformed or verbose answer can fail closed.
 #[must_use]

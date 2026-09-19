@@ -18,6 +18,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 | 承载点 | 原位置 | 为什么能删 |
 |---|---|---|
 | `parse_input_completion` | `crates/yunxi-core/src/model/intrinsic/completion.rs` | **零生产调用者**（全仓只有定义、再导出与它自己的测试；`docs/review-yunxi-core-2026-09-18/parts/model.md:213` 独立复核过同一结论）。它做的是"让模型自由生成 JSON/自然语言，再用 `serde_json` 扫 `{...}` 子串去猜"——正是协议规则禁止的形态，而 `completion_prompt` 从来没有要求过 JSON。删掉它同时移除了一个不该存在的容错面。 |
+| `generated_completion_label` | `crates/yunxi-core/src/model/intrinsic/minimind.rs` | 替身是**受约束答案空间**（`AnswerSpace`）：分类这一步现在由采样侧限制在 `完`/`未` 两个取值上，写不出第三种东西，于是"容错拼写"（`complete` / `incomplete` / `不完整`）整段没有存在理由。删除它不改变判定语义——提示词问的还是同一件事、合法答案还是那两个；`score_pair` 仍然作为答案空间给不出结果时的兜底。 |
 
 保留：`completion_prompt`（活路径）、`generated_completion_label`（活路径）、
 `lexical_completion`（确定性前缀，不是提示词）。
@@ -30,7 +31,10 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 
 - 位置：`crates/yunxi-core/src/model/intrinsic/completion.rs` `completion_prompt`，
   调用点 `plugins/model/src/yunxi/intrinsic_runtime.rs:195`。
-- 内容：手搓 ChatML 少样本，要求最后输出 `完` / `未`。
+- 内容：手搓 ChatML 少样本，要求最后输出 `完` / `未`。**答案侧已经不再是"要求"**：
+  采样被答案空间限制在那两个取值上（`COMPLETION_COMPLETE_LABEL` /
+  `COMPLETION_INCOMPLETE_LABEL` 是提示词与答案空间共用的一份定义）。剩下的
+  指令部分是**这一问本身**——"这条话说完了没有"。
 - 替身状态：**部分**。`crates/yunxi-core/src/model/turn_gate.rs` 的
   `TurnGateEngine` 用权重特征判 completion，是一个真正的替身；但
   `plugins/model/src/yunxi/turn_gate_runtime.rs:132` 的接管条件很窄——
@@ -38,17 +42,6 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
   仍然是**兜底路径**，不是死代码。
 - 缺什么才能删：turn-gate bundle 在部署里稳定 active，且 `Abstain` 分支有
   确定的落点（要么用词法兜底，要么用受约束的答案空间，而不是让模型写自然语言）。
-
-### 2. 分类器输出的容错解析
-
-- 位置：`crates/yunxi-core/src/model/intrinsic/minimind.rs` `generated_completion_label`。
-- 内容：除了 `完`/`未`，还接受 `complete` / `incomplete` / `不完整` 这些
-  **提示词从没要求过的拼写**。
-- 替身状态：**有**。同一个文件里的 `score_pair` 直接对 `完`/`未` 两个标签的
-  logits 打分，不依赖模型把答案写对。但 `generated_completion_label` 是首选路径，
-  先跑。
-- 缺什么才能删：把首选路径也换成受约束的答案空间（#5 那套 logits 掩码已经建好，
-  只差一个面向标签的语法）。在那之前删掉它会让分类从"猜错了也能认出"变成"猜错即失败"。
 
 ### 3. 表达提案渲染成模型指令
 
@@ -119,6 +112,6 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：0。** 第一节里那一条已经删掉了；第二至第六节都没有确定替身。
+**当前可删数：0。** 第一节里那两条已经删掉了；其余各节都没有确定替身。
 在替身到位之前先删，等于拿掉护栏而没有替代品——那正是评审说的"删掉人格配置
 远远不够"的反面：删了才是不够。

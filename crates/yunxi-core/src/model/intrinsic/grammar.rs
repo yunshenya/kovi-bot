@@ -58,6 +58,93 @@ pub const MAX_FREE_FIELD_CHARS: usize = 512;
 /// 工具名的字符上限。
 pub const MAX_TOOL_NAME_CHARS: usize = 64;
 
+/// 一条**受约束的生成语言**：说清楚"下一个字符还合不合法"，
+/// 以及"停在这里算不算一个完整答案"。
+///
+/// 采样侧只需要这三件事就能把生成限制在语言之内；具体是决策语言还是
+/// 一个只有两个取值的答案空间，对采样循环没有区别。
+pub trait TokenLanguage: Clone + Send {
+    /// 吃进一段新文本。`false` 表示这条路已经非法。
+    fn feed_str(&mut self, text: &str) -> bool;
+    /// 停在这里算不算一个完整答案。
+    fn is_complete(&self) -> bool;
+    /// 生成结束时收尾；`false` 表示收不了尾。
+    fn settle(&mut self) -> bool;
+}
+
+/// 一个**只有固定几个取值**的答案空间。
+///
+/// 分类这一类问题适合它：答案本来就那么几个，让模型自由发挥再由上层去猜
+/// 它想说的是哪一个，是把可判定的问题变成不可判定的。这里直接把答案空间
+/// 交给采样，写不出这几个取值之外的东西。
+#[derive(Debug, Clone, Default)]
+pub struct AnswerSpace {
+    options: Vec<String>,
+    answer: String,
+    dead: bool,
+}
+
+impl AnswerSpace {
+    #[must_use]
+    pub fn new<I, S>(options: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            options: options.into_iter().map(Into::into).collect(),
+            answer: String::new(),
+            dead: false,
+        }
+    }
+}
+
+impl TokenLanguage for AnswerSpace {
+    fn feed_str(&mut self, text: &str) -> bool {
+        for character in text.chars() {
+            if self.dead {
+                return false;
+            }
+            // 换行不是答案的一部分：模型习惯在答案后面补一个。
+            if character == '\n' || character == '\r' {
+                continue;
+            }
+            self.answer.push(character);
+            if !self
+                .options
+                .iter()
+                .any(|option| option.starts_with(&self.answer))
+            {
+                self.dead = true;
+                return false;
+            }
+        }
+        !self.dead
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.dead && self.options.contains(&self.answer)
+    }
+
+    fn settle(&mut self) -> bool {
+        !self.dead
+    }
+}
+
+impl TokenLanguage for DecisionGrammar {
+    fn feed_str(&mut self, text: &str) -> bool {
+        Self::feed_str(self, text)
+    }
+
+    fn is_complete(&self) -> bool {
+        Self::is_complete(self)
+    }
+
+    fn settle(&mut self) -> bool {
+        Self::settle(self)
+    }
+}
+
 /// 一个字段行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -583,6 +670,44 @@ mod tests {
         assert!(grammar.feed_str("说\n文本：好\n工具：read_file\n"));
         assert!(grammar.feed_str("参数：path="), "还没写完，生成期不该判死");
         assert!(!grammar.feed_str("\n"), "写完了却是空的，行尾必须否掉");
+    }
+
+    /// 答案空间只认那几个取值，而且**在写下的那一刻**就判。
+    #[test]
+    fn an_answer_space_admits_only_its_own_options() {
+        let mut space = AnswerSpace::new(["完", "未"]);
+        // 不带换行：拒绝必须发生在写坏的那一刻，而不是等收尾时再看。
+        assert!(!space.feed_str("好"), "答案空间外的第一个字就该判死");
+
+        let mut ok = AnswerSpace::new(["完", "未"]);
+        assert!(ok.feed_str("完"));
+        assert!(ok.is_complete());
+        // 已经是完整答案之后再多写，仍然不合法：答案空间里没有"完X"。
+        assert!(!ok.feed_str("了"));
+    }
+
+    /// 还没写完时不算完整——采样侧据此决定 EOS 能不能停。
+    #[test]
+    fn a_partial_answer_is_not_complete() {
+        // 「完」是「完整」的前缀，但它本身不是答案空间里的取值：
+        // 停在"只是前缀"的位置上，采样侧不许收。
+        let mut space = AnswerSpace::new(["完整", "未完成"]);
+        assert!(space.feed_str("完"));
+        assert!(!space.is_complete(), "「完」只是前缀，不是取值");
+        assert!(space.feed_str("整"));
+        assert!(space.is_complete());
+
+        let mut whole = AnswerSpace::new(["完", "未"]);
+        assert!(whole.feed_str("未"));
+        assert!(whole.is_complete(), "「未」本身就是取值");
+    }
+
+    /// 尾随换行不算答案的一部分。
+    #[test]
+    fn a_trailing_newline_does_not_break_the_answer() {
+        let mut space = AnswerSpace::new(["完", "未"]);
+        assert!(space.feed_str("完\n"));
+        assert!(space.is_complete());
     }
 
     #[test]

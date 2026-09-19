@@ -23,7 +23,8 @@ pub use fallback::{
 };
 pub use health::ModelHealth;
 pub use intrinsic::{
-    BoundedInferenceCache, BuiltinIntrinsicEngine, DeterministicIntrinsicEngine, InputCompletion,
+    BoundedInferenceCache, BuiltinIntrinsicEngine, COMPLETION_COMPLETE_LABEL,
+    COMPLETION_INCOMPLETE_LABEL, DeterministicIntrinsicEngine, InputCompletion,
     IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime, IntrinsicCancelOnDrop,
     IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
     IntrinsicInferenceFuture, IntrinsicInferenceOutput, IntrinsicModelBackend,

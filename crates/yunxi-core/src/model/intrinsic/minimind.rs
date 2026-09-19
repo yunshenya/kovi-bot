@@ -5,7 +5,8 @@
 //! present, its fixed-resolution SigLIP2 vision encoder. Audio remains outside
 //! the V3 runtime boundary.
 
-use super::completion::InputCompletion;
+use super::completion::{COMPLETION_COMPLETE_LABEL, COMPLETION_INCOMPLETE_LABEL, InputCompletion};
+use super::grammar::{AnswerSpace, TokenLanguage};
 use super::grammar::{DecisionDraft, DecisionGrammar, GrammarTool};
 use super::runtime::{
     IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
@@ -609,9 +610,17 @@ impl MiniMindInner {
         request: &TextInferenceRequest,
         control: &IntrinsicGenerationControl,
     ) -> GenerateResult<InputCompletion> {
-        let generated = self.generate(request, control, None)?;
-        if let Some(completion) = generated_completion_label(&generated.text) {
-            return Ok(completion);
+        // **受约束答案空间**：这一问只有两个合法答案，就让生成只能在两个里挑，
+        // 而不是先让它自由发挥、再拿容错解析去猜它想说的是哪一个。
+        // 自由生成 + 猜拼写正是"让模型写对、写错就丢"的形态。
+        let space = AnswerSpace::new([COMPLETION_COMPLETE_LABEL, COMPLETION_INCOMPLETE_LABEL]);
+        match self.generate_constrained(request, control, space) {
+            Ok((answer, _, _)) => return Ok(completion_for_answer(&answer)),
+            // 取消必须原样上报，不能被下面的兜底吞掉。
+            Err(GenerateError::Cancelled) => return Err(GenerateError::Cancelled),
+            // 答案空间给不出结果时，退回直接对两个标签的 logits 打分——
+            // 那同样是受约束的：只在两个标签里比大小，不是猜一段自由文本。
+            Err(_) => {}
         }
 
         let prompt_ids = self.prompt_ids(request)?;
@@ -863,6 +872,23 @@ impl MiniMindInner {
         control: &IntrinsicGenerationControl,
         tools: Vec<GrammarTool>,
     ) -> GenerateResult<(DecisionDraft, usize)> {
+        let (_, grammar, tokens) =
+            self.generate_constrained(request, control, DecisionGrammar::with_tools(tools))?;
+        let draft = grammar.finish().ok_or_else(|| {
+            GenerateError::Failed("decision grammar did not produce a complete decision".to_owned())
+        })?;
+        Ok((draft, tokens))
+    }
+
+    /// 受约束解码的**唯一循环**：每一步只在仍在语言里的 token 中取分数最高的那个。
+    ///
+    /// 决策语言与答案空间走的是同一条路——区别只在传给它的语言不同。
+    fn generate_constrained<L: TokenLanguage>(
+        &self,
+        request: &TextInferenceRequest,
+        control: &IntrinsicGenerationControl,
+        mut language: L,
+    ) -> GenerateResult<(String, L, usize)> {
         check_cancelled(control)?;
         let context_limit = self.context_limit.min(request.max_context_tokens.max(1));
         let prompt_ids = self.prompt_ids(request)?;
@@ -875,7 +901,6 @@ impl MiniMindInner {
         let mut logits = self.forward(prompt_hidden, 0, &mut caches, control)?;
         let prompt_len = prompt_ids.len();
 
-        let mut grammar = DecisionGrammar::with_tools(tools);
         let mut generated_ids: Vec<u32> = Vec::with_capacity(generation_limit);
         let mut accepted_text = String::new();
         let mut generated_tokens = 0_usize;
@@ -891,11 +916,11 @@ impl MiniMindInner {
                 .collect();
             order.sort_by(|left, right| scores[*right as usize].total_cmp(&scores[*left as usize]));
 
-            let mut chosen: Option<(u32, String, DecisionGrammar)> = None;
+            let mut chosen: Option<(u32, String, L)> = None;
             for candidate in order.into_iter().take(MAX_CONSTRAINED_SCAN) {
                 if candidate == self.eos_token_id || candidate == DEFAULT_EOS_TOKEN_ID {
                     // EOS 只在"停在这里已经是一个完整决策"时才算合法延续。
-                    if grammar.is_complete() {
+                    if language.is_complete() {
                         finished = true;
                         break;
                     }
@@ -910,7 +935,7 @@ impl MiniMindInner {
                 let Some(delta) = full.strip_prefix(&accepted_text) else {
                     continue;
                 };
-                let mut probe = grammar.clone();
+                let mut probe = language.clone();
                 if !probe.feed_str(delta) {
                     continue;
                 }
@@ -925,7 +950,7 @@ impl MiniMindInner {
                     "decision grammar rejected every candidate token".to_owned(),
                 ));
             };
-            grammar = probe;
+            language = probe;
             accepted_text = full;
             generated_ids.push(token_id);
             generated_tokens = generated_tokens.saturating_add(1);
@@ -943,15 +968,17 @@ impl MiniMindInner {
         check_cancelled(control)?;
         // 模型常常直接给 EOS 而不补换行：把最后一行按"行结束"收尾，
         // 否则最后一条字段会凭空消失。
-        if !grammar.settle() {
+        if !language.settle() {
             return Err(GenerateError::Failed(
-                "decision grammar ended on an incomplete line".to_owned(),
+                "constrained generation ended on an incomplete answer".to_owned(),
             ));
         }
-        let draft = grammar.finish().ok_or_else(|| {
-            GenerateError::Failed("decision grammar did not produce a complete decision".to_owned())
-        })?;
-        Ok((draft, generated_tokens))
+        if !language.is_complete() {
+            return Err(GenerateError::Failed(
+                "constrained generation did not produce a complete answer".to_owned(),
+            ));
+        }
+        Ok((accepted_text, language, generated_tokens))
     }
 
     /// The 0.1B checkpoint can greedily choose a bullet or dash and then EOS,
@@ -1375,25 +1402,23 @@ fn check_cancelled(control: &IntrinsicGenerationControl) -> GenerateResult<()> {
     }
 }
 
-fn generated_completion_label(output: &str) -> Option<InputCompletion> {
-    let output = output.trim_start();
-    if output.starts_with('完') || output.starts_with("complete") {
-        Some(InputCompletion::Complete)
-    } else if output.starts_with('未')
-        || output.starts_with("不完整")
-        || output.starts_with("incomplete")
-    {
-        Some(InputCompletion::Incomplete)
-    } else {
-        None
-    }
-}
-
 /// 按角色取清单里声明的路径；角色缺失是**加载期**的硬错误。
 ///
 /// `manifest.validate()` 已经保证了必需角色存在，这里再挡一次是为了让
 /// "加载器按角色取路径"这件事本身不依赖调用顺序——少一个角色就报错，
 /// 绝不退回固定文件名。
+/// 答案空间给出的那一个字，落到哪个分类上。
+///
+/// **只有两个合法取值**，所以这里不需要容错拼写：不是"完"就是"未"，
+/// 答案空间不可能给出第三种东西。
+fn completion_for_answer(answer: &str) -> InputCompletion {
+    if answer == COMPLETION_COMPLETE_LABEL {
+        InputCompletion::Complete
+    } else {
+        InputCompletion::Incomplete
+    }
+}
+
 fn required_asset_path(
     manifest: &IntrinsicModelManifest,
     role: IntrinsicAssetRole,
@@ -1457,11 +1482,14 @@ fn clean_generated_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MINIMIND_LINEAR_QUANTIZATION, clean_generated_text, generated_completion_label,
+        MINIMIND_LINEAR_QUANTIZATION, clean_generated_text, completion_for_answer,
         highest_scoring_allowed_token, linear, quantize_linear_weight, semantic_start_token_ids,
         validate_config,
     };
-    use crate::model::{InputCompletion, IntrinsicAssetLoader, IntrinsicRuntimeConfig};
+    use crate::model::{
+        COMPLETION_COMPLETE_LABEL, COMPLETION_INCOMPLETE_LABEL, InputCompletion,
+        IntrinsicAssetLoader, IntrinsicRuntimeConfig,
+    };
     use candle_core::{
         Device, Tensor,
         quantized::{GgmlDType, QMatMul},
@@ -1478,16 +1506,15 @@ mod tests {
     }
 
     #[test]
-    fn generated_completion_label_accepts_only_a_leading_known_label() {
+    fn the_answer_space_maps_to_exactly_the_two_labels() {
         assert_eq!(
-            generated_completion_label("未\n用户："),
-            Some(InputCompletion::Incomplete)
+            completion_for_answer(COMPLETION_COMPLETE_LABEL),
+            InputCompletion::Complete
         );
         assert_eq!(
-            generated_completion_label("完整"),
-            Some(InputCompletion::Complete)
+            completion_for_answer(COMPLETION_INCOMPLETE_LABEL),
+            InputCompletion::Incomplete
         );
-        assert_eq!(generated_completion_label("天气不错"), None);
     }
 
     #[test]
