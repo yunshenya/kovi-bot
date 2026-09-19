@@ -6,7 +6,8 @@
 //!
 //! # 认知闭环
 //!
-//! 有一条链路贯穿整个 crate。每个阶段只回答一个问题，而且**都不依赖模型**：
+//! 有一条链路贯穿整个 crate。每个领域阶段只回答一个问题；表达候选会与模型
+//! 完成一次有界复核：
 //!
 //! | 阶段 | 问的问题 | 落在哪里 |
 //! |---|---|---|
@@ -17,13 +18,14 @@
 //! | 误差 | 现实差了多少、往哪个方向？ | [`prediction`] |
 //! | 未闭合 | 她脑子里还剩什么事？ | [`open_loop`] |
 //! | 编码 | 这段经历值不值得记住？ | [`EncodingStrength`] |
-//! | **表达** | **她现在要不要开口？** | [`ExpressionSystem`] |
-//! | 措辞 | 开口的话具体怎么说？ | [`ModelBackend`]（唯一会调用模型的一步） |
+//! | **表达提案** | **她现在倾向于开口、等待还是沉默？** | [`ExpressionSystem`] |
+//! | 模型复核 | 接受候选，还是基于完整上下文请求一次改判？ | [`ModelBackend`] |
+//! | 最终约束 | 这个计划能否真的执行？ | [`ExecutiveController`](executive::ExecutiveController) |
 //!
-//! **最重要的一条边界是"表达"那一行**：`yunxi-core` 决定她**是否**表达——
-//! 什么时候说、对谁说、要满足什么约束；模型只决定**如何**表达。判定为沉默
-//! 或等待的那一轮，模型一次都不会被调用，而且这个方向是**单向**的：Core
-//! 可以说不，模型没有机会让 Core 重新问它一次。
+//! **最重要的一条边界是"表达提案 ⇄ 模型复核"**：`yunxi-core` 先给出开口、
+//! 等待或沉默候选，以及真要表达时的目标与约束；模型可接受候选，也可基于记忆、
+//! 心智与世界状态请求一次改判。反馈只有一轮，最终仍由 Core 的权限、目标、限频、
+//! 预算与仲裁约束决定能否执行。停止请求、无投递目标等硬禁令不会进入模型。
 //!
 //! # 四种"未来 / 过去"的东西，不要混
 //!
@@ -239,9 +241,9 @@ pub use executive::{
 pub use expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionAuthority, ExpressionBrief,
     ExpressionConfigError, ExpressionDecision, ExpressionDrive, ExpressionImpulse, ExpressionInput,
-    ExpressionMotive, ExpressionReasonTag, ExpressionRiskWeights, ExpressionSilence,
-    ExpressionSilenceReason, ExpressionSource, ExpressionSystem, ExpressionTone, ExpressionWait,
-    ExpressionWaitReason, ExpressionWeights, ImpulseDisposition, InitiativeSignals,
+    ExpressionMotive, ExpressionProposal, ExpressionReasonTag, ExpressionRiskWeights,
+    ExpressionSilence, ExpressionSilenceReason, ExpressionSource, ExpressionSystem, ExpressionTone,
+    ExpressionWait, ExpressionWaitReason, ExpressionWeights, ImpulseDisposition, InitiativeSignals,
     MAX_BRIEF_LINE_CHARS, MAX_BRIEF_MUST_ADDRESS, PersonalityFactors, RelevanceTable,
     expression_authority, is_addressed_to_her,
 };

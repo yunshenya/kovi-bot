@@ -130,7 +130,7 @@ const EXPRESSION_QUOTA_WINDOW_SECS: i64 = 24 * 60 * 60;
 ///
 /// 它刻意**不含冲动强度**：许不许开口与她有多想说是两件事，把冲动传进来只会
 /// invite 一个"冲动够高就放行"的滑坡——那正是把政策混回判定的老路。冲动由
-/// 调用方自己留着，用于记账与发言单。
+/// 调用方自己留着，用于记账与表达提案。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpressionRequest {
     /// 这一轮是不是冲她来的。冷却**只压她自己的主动**，从不压答话。

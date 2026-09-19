@@ -99,4 +99,4 @@ struct StatePropertySnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct TickLine @ crates/yunxi-core/src/state/tick.rs
 struct ToolSnapshot @ crates/yunxi-core/src/world_model/snapshot.rs
 struct UnavailableMemoryTraceStore @ crates/yunxi-core/src/platform/ports.rs
-Utc::now() in runtime.rs production = 44
+Utc::now() in runtime.rs production = 43

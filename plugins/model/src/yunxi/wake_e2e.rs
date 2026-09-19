@@ -190,8 +190,8 @@ impl ModelBackend for UnusedModel {}
 
 /// 记下**模型到底有没有被叫醒**，以及每一次它看到的规划输入。
 ///
-/// 这是"表达闸门放没放它过去"唯一的证据面：判 Silence 的那一轮闸门在花掉
-/// 模型调用之前就返回了，宿主侧只看得到"没有产出"。
+/// 这是"表达提案有没有进入模型复核"的证据面：普通的 Speak/Wait/Silence 都
+/// 应带着同一份提案进入；只有 Core 的硬拒绝会在模型调用之前返回。
 #[derive(Default, Clone)]
 struct TickRecordingModel {
     calls: Arc<AtomicUsize>,
@@ -203,13 +203,18 @@ impl TickRecordingModel {
         self.calls.load(Ordering::SeqCst)
     }
 
-    /// 最近一次进规划时的表达发言单（`None` = 模型没被叫醒，或那一轮没带发言单）。
+    /// 最近一次进规划时的表达约束（`None` = 模型没被叫醒，或那一轮没带提案）。
     fn last_expression(&self) -> Option<ExpressionBrief> {
         self.inputs
             .lock()
             .expect("planner input lock")
             .last()
-            .and_then(|input| input.expression.clone())
+            .and_then(|input| {
+                input
+                    .expression_proposal
+                    .as_ref()
+                    .map(|proposal| proposal.brief().clone())
+            })
     }
 }
 
@@ -491,11 +496,11 @@ async fn a_thought_wake_walks_the_whole_loop_and_closes_on_its_own_delivery() {
     // 第二条用例单独钉，这里只走生产的顺序。
     handle.acknowledge_wake_request(&wake.dedupe_key);
 
-    // ⑥ 闸门放行 + 规划器被叫醒，而且带着"为什么找这个人"的发言单。
+    // ⑥ 表达提案进入复核 + 规划器被叫醒，而且带着"为什么找这个人"的约束。
     assert_eq!(model.calls(), 1, "有据可依的一轮就该真的想一想");
     let brief = model
         .last_expression()
-        .expect("过了闸门的那一轮必须带着表达发言单进规划");
+        .expect("进入复核的那一轮必须带着表达提案进规划");
     assert_eq!(brief.motive(), ExpressionMotive::FollowUp);
     assert_eq!(brief.target(), SpeakTarget::Conversation(conversation_id));
 

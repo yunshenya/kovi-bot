@@ -108,7 +108,7 @@
   <header>
     <div>
       <h1>yunxi-core 当前架构<small>按代码重绘 · 第三版（v2 重构落地后）</small></h1>
-      <div class="goal">目标：<b>让每一次经历都能改变未来的行为</b>——判定只在回合里做一次，模型只负责措辞。</div>
+      <div class="goal">目标：<b>让每一次经历都能改变未来的行为</b>——Core 先提表达候选，模型可反馈一次，Core 施加最终硬约束。</div>
     </div>
     <div class="meta">
       依据 <b>normify 结构库</b> 201 模块 / 160 叶子 / 462 API / <b>45</b> 条依赖边（逐条带源码证据）<br>
@@ -228,7 +228,7 @@
           <div class="lab"><b>执行层</b><em>deliberation.executive　P3/P4 合并</em></div>
           <div class="chips">
             <div class="chip hot"><b>判定</b><code>decision</code><i class="r">六种处置共用一套词表</i></div>
-            <div class="chip"><b>规划</b><code>plan</code><i class="c">← expression「只有开口才调模型」</i></div>
+            <div class="chip"><b>规划</b><code>plan</code><i class="c">⇄ expression「候选与一次改判反馈」</i></div>
             <div class="chip"><b>仲裁</b><code>arbiter</code><i class="c">→ action.types「校验动作」→ action.delivery「解析投递点」</i></div>
             <div class="chip"><b>控制器 / 政策 / 档案</b><code>controller · policy · decision-record</code></div>
             <div class="note red">规划、判定、仲裁三者都在这一层（P3/P4 合并的结果）</div>
@@ -249,7 +249,7 @@
           <div class="lab"><b>能力层</b><em>model（勘误见侧栏）</em></div>
           <div class="chips">
             <div class="chip"><b>后端</b><code>intrinsic</code><i class="c">→ executive.plan「实现模型后端」</i></div>
-            <div class="chip"><b>模型栈 / 声明 / 媒体</b><code>stack · manifest · media</code><i class="g">← expression「发言单交给模型」</i></div>
+            <div class="chip"><b>模型栈 / 声明 / 媒体</b><code>stack · manifest · media</code><i class="g">⇄ expression「接受候选或请求改判」</i></div>
             <div class="note red">代码里模型<b>不产行动</b>：它服务规划与措辞</div>
           </div>
         </div>
@@ -260,7 +260,7 @@
             <div class="bs">RuntimeIngress 有界多生产者队列 → CognitiveRuntime 单接收者 / 单状态写者 · 两道闸门 · 编码与擦除 · 工具派发</div>
             <div class="bc">runtime/{wake,invariants} + identity + conversation</div>
           </div>
-          <div class="row2">runtime.kernel → platform.ports「经端口落库」　·　→ executive.plan「调规划器」　·　→ expression「问她开不开口」　·　→ executive.arbiter「经仲裁器派发」　·　→ memory.long-term「召回与写入记忆」　·　→ mind.snapshot「取心智切片」　·　→ world.snapshot「取世界快照」　·　← state.cognitive.working「工作状态进上下文」</div>
+          <div class="row2">runtime.kernel → platform.ports「经端口落库」　·　⇄ expression / executive.plan「候选与一次改判反馈」　·　→ executive.arbiter「经仲裁器派发」　·　→ memory.long-term「召回与写入记忆」　·　→ mind.snapshot「取心智切片」　·　→ world.snapshot「取世界快照」　·　← state.cognitive.working「工作状态进上下文」</div>
         </div>
       </div>
     </div>

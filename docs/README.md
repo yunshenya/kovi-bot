@@ -12,7 +12,7 @@
 
 | 你想知道 | 看这个 |
 |---|---|
-| 现在架构长什么样 | `yunxi-core-architecture-current.svg` / `.png`（**2026-09-18 实测**，105 文件 / 87,070 行 · 11 层） |
+| 现在架构长什么样 | `yunxi-core-architecture-current.svg` / `.png`（**2026-09-19 实测**，107 文件 / 91,659 行 · 11 层） |
 | 能下钻、逐模块看的架构图 | `yunxi-core-architecture.html`（normify 生成，201 模块 / 160 叶 / 462 API / 45 条依赖箭头） |
 | 2025-09 的 v2 设计图 vs 今天的实现 | `yunxi-core-v2-design-vs-current.md`（§8 是箭头级对照） |
 | 严格照 v2 图改造要动多少 | `yunxi-core-v2-conformance-impact.md`（§11 是"删了会断哪根线"） |
@@ -25,7 +25,7 @@
 
 ## 1. 现行状态的快照（2026-09）
 
-- `yunxi-core-architecture-current.svg` / `.png` — 现状架构图（10 层 + 两轴 + 单向边界）。
+- `yunxi-core-architecture-current.svg` / `.png` — 现状架构图（11 层 + 两轴 + 有界双向表达复核）。
   生成器 `scripts/gen-core-architecture-svg.py`，图上每个数字都是实测。
 - `yunxi-core-architecture.html` — normify 产出的可下钻架构图（结构数据在仓库外的
   `~/normify-yunxi-core`）。

@@ -50,7 +50,7 @@ v9 自治治理、v10 学习适应这几份后续设计，**实现是它们叠�
 
 | 图上说 | 现在 | 证据 |
 |---|---|---|
-| `planner`（非通用 CPU）→ 删 | **3 375 行**，而且是 core **唯一调用模型的地方**（"表达"那条单向边界的落脚点） | `planner.rs`；`lib.rs` 顶部认知闭环表最后一行 |
+| `planner`（非通用 CPU）→ 删 | 仍是 core **唯一调用模型的地方**，现在承担 `expression proposal ⇄ model plan` 的一轮有界复核 | `executive/plan.rs`；`lib.rs` 顶部认知闭环表最后一行 |
 | `proactive`（改为事件源并入表达/目标）→ 删 | **1 559 行独立模块** + 主动判定整条链 | `proactive.rs`、`deliberation.proactive` |
 | `arbiter`（并入 executive 决策）→ 删 | **3 289 行**，出向动作的唯一仲裁者（能力声明/授权/限频/冷却/幂等） | `arbiter.rs` |
 | `working_state`（并入 cognitive_state）→ 删 | **两个都在**，各 1 218 / 1 915 行 | — |
@@ -111,18 +111,18 @@ v9 自治治理、v10 学习适应这几份后续设计，**实现是它们叠�
    图把 core 画成"感知 → 认知状态 → 预测 → 记忆 → 表达 → 执行"的一条链。实现里这条链仍然在，
    但被拆成：**"她怎么想"**（perception → world → memory → mind → cognition → state）与
    **"她做不做、怎么做"**（deliberation → act），而 `runtime.rs` 横跨两轴做编排。
-   两侧的交接点是一条**单向边界**：`expression` 判沉默/等待的那一轮，**模型一次都不会被调用**，
-   而且这个方向不可逆——core 可以说不，模型没有机会让 core 重新问它一次。
+   两侧的交接点已经改成**一轮有界双向边界**：`expression` 先给出说/等/沉默候选，
+   模型基于完整上下文接受候选或请求改判，Core 再执行权限、目标、限频、预算与仲裁。
 
 2. **"记忆"从一个记忆系统，长成"世界模型 + 记忆 + 心智"三本账。**
    图上的记忆系统管的是"经历 → 记住"。实现里 `world_model/`（世界现在是什么样）、
    `memory` + `memory_trace`（发生过什么 / 最近老在发生什么）、`mind/`（她因此变成什么样）
    是三个不同的 owner、三种不同的时间尺度与生命周期。
 
-3. **模型层从"能力层里的一个框"变成一整层，而且 core 与模型的关系是单向的。**
+3. **模型层从"能力层里的一个框"变成一整层，而且与表达层是一轮有界双向复核。**
    图里 `model 大模型(LLM)` 与 `action 行动` 并列在能力层。实现里 `model/` 有 19 文件 6 871 行
-   （选路与降级、内置小模型、视觉塔、轮次闸门、清单校验），而**唯一的模型调用点是 `planner`**——
-   且只有 `expression` 判定为"开口"时才走得到。
+   （选路与降级、内置小模型、视觉塔、轮次闸门、清单校验），而**唯一的模型调用点仍是 `planner`**。
+   普通的说/等/沉默候选都能到达这里；Core 的结构与政策硬拒绝仍会在模型前终止。
 
 ---
 
@@ -147,15 +147,15 @@ v9 自治治理、v10 学习适应这几份后续设计，**实现是它们叠�
 | 记忆层 ↕ 执行层 | **缺直接线**（记忆只经 planner 的输入影响决策） | **缺** |
 | 状态转换/归纳器 ↕ 能力层 | **缺**（`model`/`act` 不参与状态转移） | **缺** |
 | `executive →（决策结果）speak / wait / silence` | **有，而且更强**（`ExpressionDecision` 说/等/沉默） | ✅ |
-| `executive →（决策结果）→ 能力层`（决策交给能力层执行） | **有，但被拆成三段**：`expression →（单向门）→ planner（调 model）→ arbiter → act` | ✅ 语义在，路径更长 |
-| `model → action`（模型直接驱动行动） | **没有，而且是故意没有**：`model` 与 `action` 之间隔着 `planner` + `arbiter`；表达判定为沉默时模型**一次都不被调用** | **设计这条是错的**（应当保持缺） |
+| `executive →（决策结果）→ 能力层`（决策交给能力层执行） | **有，但被拆成四段**：`expression proposal ⇄ planner/model → Core constraints → arbiter → act` | ✅ 语义在，路径更长 |
+| `model → action`（模型直接驱动行动） | **没有，而且是故意没有**：`model` 与 `action` 之间隔着 `planner`、Core 最终约束与 `arbiter` | **设计这条是错的**（应当保持缺） |
 | 感知层 ↓ 记忆系统、认知状态层 ↓ 记忆系统 | **有**（事件进工作状态/观察账本，痕迹从经历里攒） | ✅ |
 | `decay & reinforcement ↓ 反思节拍` | **有**（`TickKind::Reflection` 结算痕迹） | ✅ |
 | 执行层 ↓ 运行时、能力层 ↓ 运行时 | **有**（`driver → runtime.kernel`） | ✅ |
 | 支撑模块 ⇄ 外部能力 | **有**（`channel` / `ports` 就是宿主接缝） | ✅ |
 
-**反向（实现有、v2 没有的线，且都是承重的）**：`expression → planner`（**单一模型调用点**，
-而且是**单向门**：判沉默则模型不被调用）、`runtime.kernel → 其余各层`（编排）、
+**反向（实现有、v2 没有的线，且都是承重的）**：`expression ⇄ planner/model`
+（**单一模型调用点 + 一轮有界复核**）、`runtime.kernel → 其余各层`（编排）、
 `turn_gate → planner`、`mind.consolidation → belief / preference / interest / agenda`、
 `calibration → expression`（自评影响人格分量）、`thought → attention / working_memory`。
 

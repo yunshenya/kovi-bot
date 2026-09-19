@@ -502,7 +502,7 @@ text(1008, 194, "输出 / 行动", 10, "#c2410c", "600")
 # 核心大框背景 + 两条轴
 box(28, CY0, 1092, core_bottom - CY0 + 14, "#ffffff", "#475569", r=12, sw=1.8)
 text(44, CY0 + 26, "yunxi-core（认知核心）", 17, "#0f172a", "800")
-text(252, CY0 + 26, "平台无关：core 决定她是否表达，模型只决定如何表达", 11.5, "#64748b")
+text(252, CY0 + 26, "平台无关：core 先提表达候选，模型可反馈，core 施加最终硬约束", 11.5, "#64748b")
 box(38, y_cog0, 20, y_cog1 - y_cog0, "#dbeafe", "#60a5fa", r=6)
 text(48, (y_cog0 + y_cog1) / 2, "她怎么想（认知轴）", 12, "#1d4ed8", "700", "middle",
      rotate=-90)
@@ -514,14 +514,14 @@ text(48, (y_act0 + core_bottom) / 2, "她做不做（行动轴）", 12, "#c2410c
 for p in plans:
     draw_panel(p)
 
-# 关键单向边界
+# 关键双向边界
 box(X, boundary_y, WID, 40, "#fef2f2", "#dc2626", r=8, sw=1.6, dash="7 4")
 add(f'<path d="M{X+18} {boundary_y+20} h34" stroke="#dc2626" stroke-width="2.2" '
-    f'marker-end="url(#arwr)"/>')
-text(X + 62, boundary_y + 17, "最关键的一条单向边界", 11.5, "#b91c1c", "800")
+    f'marker-start="url(#arwr)" marker-end="url(#arwr)"/>')
+text(X + 62, boundary_y + 17, "最关键的一条双向边界", 11.5, "#b91c1c", "800")
 text(X + 62, boundary_y + 32,
-     "expression 判「沉默 / 等待」的那一轮，模型一次都不会被调用；而且方向不可逆——"
-     "core 可以说不，模型没有机会让 core 重新问它一次。", 10.5, "#7f1d1d")
+     "expression 给出「开口 / 等待 / 沉默」候选，model 可接受或请求一次改判；"
+     "core 仍对权限、目标、限频、预算与仲裁作最终裁决。", 10.5, "#7f1d1d")
 for p in band_plans:
     draw_panel(p, force_h=band_h)
 
@@ -582,8 +582,8 @@ add(f'<path d="M{lx} {ly+18} h30" stroke="#2563eb" stroke-width="1.8" '
 text(lx + 36, ly + 22, "数据流 / 调用", 10.5, "#475569")
 lx += 36 + tw("数据流 / 调用", 10.5) + 26
 add(f'<path d="M{lx} {ly+18} h30" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4" '
-    f'marker-end="url(#arwr)"/>')
-text(lx + 36, ly + 22, "单向边界（不可逆）", 10.5, "#475569")
+    f'marker-start="url(#arwr)" marker-end="url(#arwr)"/>')
+text(lx + 36, ly + 22, "双向复核（有界一轮）", 10.5, "#475569")
 
 add('<defs>')
 for mid, col in [("arw", "#64748b"), ("arwb", "#2563eb"), ("arwo", "#c2410c"),

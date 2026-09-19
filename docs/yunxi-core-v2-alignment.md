@@ -29,7 +29,7 @@
 | **动机与目标层** goal → open_loop | ✅ `023dcd7` `61ab433` `75e309a` | `motivation/{goal,open_loop}.rs`；`open_loop_draft_for_goal` 实现那条产生关系，**1:1 接线**（目标一立派生一条跟踪条，去重键 `goal:<id>`；取消目标一并取消）。**生产侧未启用**：`StateUpdateProposal::{StartGoal, CancelGoal}` 在 Core 与两台宿主里**没有生产者**（CLI 宿主的 `/todo` 只造 `CreateOpenLoop`），所以这条链在生产里不可达——扩展点，不是断线。发布链路本身有集成测试兜着（`runtime::tests::a_plan_that_starts_a_goal_persists_the_goal_and_its_tracking_open_loop`） |
 | **表达驱动层** expression_drive → impulse | ✅ `015a7db` `4117735` | `expression_drive.rs`（六项来源）+ `impulse.rs`（折成一次冲动）。风险**不是**第七个理由，是压住它的力 |
 | **执行层** executive → speak / wait / silence | ✅ `141cc97` `c086168` `bed1e10` | `executive/{plan,decision,arbiter}.rs` + 控制器：**规划、判定、仲裁三者都在执行层**（9750 行 / 10 文件）。编排留在 `expression.rs`（执行层不得回头调驱动层，policy 有同名规则） |
-| **能力层** model → action | ➖ 勘误 | 代码里**模型不产行动**：`model.intrinsic → executive.plan`、`expression → model`（发言单），每个动作仍过执行层的仲裁。这一层位置不动 |
+| **能力层** model → action | ➖ 勘误 | 代码里**模型不直接产行动**：`expression_proposal → model → DecisionPlan → Core constraints / arbiter`。Expression 与 Model 之间是一轮有界双向复核，每个动作仍过执行层的校验与仲裁。这一层位置不动 |
 | **运行时** 节拍调度 · 事件队列 · 反思触发 · 资源管理 | ✅ 已满足 | `runtime.kernel` 一族（结构库里 12 个子模块：回合、闸门、编码、预期、工具、擦除、结果、上下文、节拍、配置、处理、不变式） |
 | **支撑模块** ports / driver / channel（与外部能力 ⇄） | ✅ `f99156f` | 同"平台边界"一行；外部能力（QQ / 工具 / 库）由宿主实现那三个 trait |
 
@@ -46,6 +46,7 @@
 | `goal → open_loop` | ✅ `75e309a` | 1:1 派生 + 取消收尾 |
 | `expression_drive → impulse` | ✅ `4117735` | 两格齐 |
 | `executive → (speak / wait / silence)` | ✅ `141cc97` | 判定归执行层 |
+| `expression ⇄ model` | ✅ 2026-09-19 | Core 给出开口 / 等待 / 沉默候选，模型可接受或请求一次改判；停止请求、无投递目标、冷却、配额与系统负载仍由 Core 在模型前硬拒绝，计划返回后继续过目标、预算与仲裁 |
 | `model → action` | ➖ 勘误 | 见 1.1 |
 | `runtime` | ✅ | kernel 一族 12 子模块 + identity + conversation |
 
@@ -139,7 +140,7 @@
    误改会让 13 个心智存储 trait 找不到（应写成 `pub use self::ports::`）。
 2. **两个判据仍是 warning**：`v2-decision-chain` 与 `v2-executive-does-not-call-expression`
    应提升为 `error`（当前违规 0 条，提升后是纯保险）。
-3. **`deliberation.expression` 仍在**：编排（读输入 → 折冲动 → 交执行层判 → 组装发言单）。
+3. **`deliberation.expression` 仍在**：编排（读输入 → 折冲动 → 交执行层判 → 组装表达提案）。
    更严格的读法是让 runtime 代编排、这个模块消失；本轮判定为可选收尾，未做。
 4. **未观测项**（§4 的弱证据两行）：主动开口频率、站不住的看法被了结——要观测得上真实流量。
 

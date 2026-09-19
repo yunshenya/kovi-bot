@@ -290,18 +290,12 @@ pub struct PlannerInput {
     /// conversation learns whether the thing she was waiting for ever arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expectation_notes: Vec<crate::WorkingObservation>,
-    /// Core 已经判过的那件事：**她要开口**，以及开口要满足什么约束。
+    /// Core 对这一轮表达的候选：说、等或沉默，以及真要表达时的约束。
     ///
-    /// 这个字段是"Core 决定是否表达、模型只决定如何表达"的落点。它出现时，
-    /// `None` 那一侧已经不存在了——Core 不会带着一个"也许别说"的问题去找模型；
-    /// 判 Silence 或 Wait 的那一轮根本不会走到这里（见 [`crate::ExpressionDecision`]）。
-    ///
-    /// **绑定是单向的**：这个字段缺席等价于"模型不会被调用"，是硬保证；而它
-    /// 出现**不**要求模型必须产出表达——模型返回空计划是允许的，只是会被记成
-    /// [`crate::ExecutiveReasonTag::ExpressionDropped`]。完整的口径见
-    /// [`crate::ExpressionBrief`] 的文档。
+    /// 模型以计划接受候选或请求改判，Core 再执行最终硬约束。缺席表示这一轮没有
+    /// 经过表达判定（例如记录性事件或旧宿主事件），不再表示"模型不会被调用"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expression: Option<crate::ExpressionBrief>,
+    pub expression_proposal: Option<crate::ExpressionProposal>,
     /// Core 对这一轮经历的编码判定（记忆的"要不要记"与"记多重"）。
     ///
     /// `None` 表示这次经历**不值得进入长期记忆**——不是"模型可以自己决定"，
@@ -364,7 +358,7 @@ impl PlannerInput {
             executive: ExecutiveSnapshot::default(),
             working_memory: PlannerWorkingMemory::new(),
             expectation_notes: Vec::new(),
-            expression: None,
+            expression_proposal: None,
             encoding: None,
             activated_open_loops: Vec::new(),
             self_assessment: None,
@@ -375,10 +369,13 @@ impl PlannerInput {
         }
     }
 
-    /// Attaches the brief Core already decided on (see [`Self::expression`]).
+    /// Attaches Core's expression proposal for one bounded model review.
     #[must_use]
-    pub fn with_expression(mut self, expression: crate::ExpressionBrief) -> Self {
-        self.expression = Some(expression);
+    pub fn with_expression_proposal(
+        mut self,
+        expression_proposal: crate::ExpressionProposal,
+    ) -> Self {
+        self.expression_proposal = Some(expression_proposal);
         self
     }
 
@@ -1095,6 +1092,22 @@ impl DecisionPlan {
         Ok(())
     }
 
+    /// Whether this plan asks Core to revise a `Wait` / `Silence` expression proposal.
+    ///
+    /// `Silent` and `Defer` without a substantive intent accept Core's proposal.
+    /// Any active disposition or real intent requests one bounded reconsideration;
+    /// Core still applies permission, capability, budget and arbitration constraints.
+    #[must_use]
+    pub fn requests_expression_reconsideration(&self) -> bool {
+        !matches!(
+            self.disposition,
+            DecisionDisposition::Silent | DecisionDisposition::Defer
+        ) || self
+            .intents
+            .iter()
+            .any(|intent| !matches!(intent, CognitiveIntent::Noop))
+    }
+
     #[must_use]
     pub fn with_intent(mut self, intent: CognitiveIntent) -> Self {
         self.intents.push(intent);
@@ -1299,6 +1312,35 @@ mod tests {
     use crate::perception::event::{EventPriority, EventScope, MessageReceivedEvent};
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn expression_reconsideration_requires_an_active_plan_or_substantive_intent() {
+        assert!(
+            !DecisionPlan::silent().requests_expression_reconsideration(),
+            "纯静默接受 Core 的候选"
+        );
+        assert!(
+            !DecisionPlan::silent()
+                .with_intent(CognitiveIntent::Noop)
+                .requests_expression_reconsideration(),
+            "Noop 不是反向改判"
+        );
+        assert!(
+            DecisionPlan::new(DecisionDisposition::Reply).requests_expression_reconsideration(),
+            "主动处置会请求一次反向改判"
+        );
+        assert!(
+            DecisionPlan::silent()
+                .with_intent(CognitiveIntent::Act {
+                    tool_name: "world.inspect".to_owned(),
+                    input: "{}".to_owned(),
+                    scope: crate::ActionScope::Global,
+                    notification_policy: crate::ToolNotificationPolicy::Final,
+                })
+                .requests_expression_reconsideration(),
+            "有真实意图时，即使处置仍标静默，也必须算作改判"
+        );
+    }
 
     /// "该不该给她一句话"这张表归 Core：判据全部来自事件自己的字段。
     ///

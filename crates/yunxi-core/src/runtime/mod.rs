@@ -814,7 +814,8 @@ pub struct CognitiveRuntime {
     turn_transitions: Vec<String>,
     data_erasure: DataErasureState,
     attention: AttentionSystem,
-    /// Core 的表达判定：**"她现在要不要开口"由这里回答，模型只回答"怎么说"。**
+    /// Core 的表达判定：先给出说/等/沉默候选，模型做一次有界复核，最终硬约束
+    /// 仍由 Core 执行。
     expression: ExpressionSystem,
     /// 分域置信度账本：**预测 → 结果 → 误差 → 校准 → 未来的预测**那条闭环。
     ///
@@ -2172,8 +2173,8 @@ impl CognitiveRuntime {
     /// **Core 的表达闸门。**
     ///
     /// 它读的是她自己的状态——情绪、关系、尚未闭合的事、还没消化的预测误差——
-    /// 而不是模型。判出 `Silence` / `Wait` 的那一轮，模型**一次都不会被调用**：
-    /// 这既是"LLM 不决定要不要说话"的落点，也是 token 效率的落点。
+    /// 而不是模型。普通的 `Speak` / `Silence` / `Wait` 都形成提案，交给模型做一次
+    /// 有界复核；结构性禁令与自主 tick 的宿主硬门仍在模型前结束。
     ///
     /// 两条路进这道闸门：入站消息，以及**带了宿主读数的 tick**（自主续聊与主动
     /// 接触）。其余事件（工具结果、提醒、心跳、没带读数的旧式 tick）不是"表达
@@ -2272,7 +2273,7 @@ impl CognitiveRuntime {
         else {
             return None;
         };
-        // 落点：会话里的续聊落在会话上，主动找某个人落在人上。它同时是发言单上的
+        // 落点：会话里的续聊落在会话上，主动找某个人落在人上。它同时是表达约束里的
         // 目标与"这一轮说给谁听"。
         let target = match event.scope() {
             EventScope::Conversation { conversation_id } => {
@@ -2627,26 +2628,37 @@ impl CognitiveRuntime {
         crate::escalate_attention_from_thoughts(lifted, &thoughts, now, self.thought_tuning)
     }
 
-    /// 表达闸门的**判定链**：这一轮到底放不放模型过去。
+    /// 表达提案的约束级别：这一轮能不能进入一次模型复核。
     ///
     /// 三层，顺序就是优先级（见 [`crate::ExpressionAuthority`]）：
     ///
-    /// 1. `Prohibited`——政策禁止（对方要她停、宿主不给回）。不放行，也不记账
-    ///    之外的任何动作。
-    /// 2. `Protected`——**知觉已经判过"这条必须处理"**。这时表达判定无权让它
-    ///    空掉：判 `Silence` / `Wait` 也照样放行，那张发言单（带着如实反映风险
-    ///    的语气）一起交给模型。认知模型最坏只能让她说得更克制。
-    /// 3. `Ordinary`——判定说了算。判 `Silence` / `Wait` 直接跳过模型，这正是
-    ///    省下来的那一笔。
+    /// 1. `Prohibited`——政策或结构禁止（停止请求、无投递目标、冷却、配额、
+    ///    系统负载）。不进入模型，也不允许反馈绕过。
+    /// 2. `Protected`——知觉已经判过"这条必须处理"；即使候选是沉默/等待，也
+    ///    必须进入模型复核并留下审计记录，不能被局部判定直接吞掉。
+    /// 3. `Ordinary`——说、等、沉默都会作为候选进入一次模型复核。
     ///
-    /// 返回 `true` 表示这一轮继续往下走（要么 Speak，要么被保护）。
-    async fn expression_lets_the_model_through(
-        &mut self,
+    /// `None` 表示硬拒绝；其余值会随 [`crate::ExpressionProposal`] 交给模型。
+    fn expression_review_authority(
+        &self,
         event: &WorldEvent,
         attention: AttentionResult,
         pass: &ExpressionPass,
-    ) -> bool {
+    ) -> Option<crate::ExpressionAuthority> {
         use crate::ExpressionAuthority::{Ordinary, Prohibited, Protected};
+        // 自主 tick 的 minimum_salience 是宿主决定"值不值得启动这一轮"的硬门，
+        // 不是模型可以反向改判的表达偏好。入站消息的普通 NoImpulse 不走这里：
+        // 它仍会形成提案，让完整上下文获得一次复核机会。
+        if matches!(event.kind(), WorldEventKind::AutonomousConversationTick(_))
+            && matches!(
+                pass.assessment.decision(),
+                ExpressionDecision::Silence(silence)
+                    if silence.reason() == ExpressionSilenceReason::NoImpulse
+            )
+        {
+            self.record_expression_decision(event, pass);
+            return None;
+        }
         let authority = crate::expression_authority(
             attention,
             pass.assessment
@@ -2657,39 +2669,29 @@ impl CognitiveRuntime {
         match authority {
             Prohibited => {
                 self.record_expression_decision(event, pass);
-                false
+                None
             }
-            Protected => {
-                // 放行，但仍然把"她本来判的是什么"记下来——否则"这一轮是被
-                // 硬约束层顶回来的"在运维侧看不见，而它恰恰是硬约束层存在的
-                // 证据。
-                if !pass.assessment.decision().calls_the_model() {
-                    self.record_protected_expression(event, pass);
-                }
-                true
-            }
-            Ordinary => {
-                if pass.assessment.decision().calls_the_model() {
-                    return true;
-                }
-                self.record_expression_decision(event, pass);
-                if let ExpressionDecision::Wait(wait) = pass.assessment.decision() {
-                    self.note_expression_wait(event, wait).await;
-                }
-                false
-            }
+            Protected => Some(Protected),
+            Ordinary => Some(Ordinary),
         }
     }
 
-    /// 记一次"判定说沉默，但硬约束层把它顶回来了"。
-    fn record_protected_expression(&self, event: &WorldEvent, pass: &ExpressionPass) {
-        let mut record =
-            crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
-        record.reason_tags = vec![crate::ExecutiveReasonTag::ExpressionProtected];
-        record.confidence = pass.assessment.impulse().strength();
-        let _ = self
-            .executive
-            .record_decision_for_scope(crate::executive::ExecutiveScope::for_event(event), record);
+    /// 接受模型对表达提案的一次反馈。
+    async fn settle_expression_proposal(
+        &mut self,
+        event: &WorldEvent,
+        input: &PlannerInput,
+        plan: &DecisionPlan,
+    ) {
+        let Some(proposal) = input.expression_proposal.as_ref() else {
+            return;
+        };
+        if plan.requests_expression_reconsideration() {
+            return;
+        }
+        if let ExpressionDecision::Wait(wait) = proposal.decision() {
+            self.note_expression_wait(event, wait).await;
+        }
     }
 
     /// 把**判定之前**的拦下记进决策账本。
@@ -2713,9 +2715,9 @@ impl CognitiveRuntime {
 
     /// 把"她决定不开口 / 再等等"记进决策账本。
     ///
-    /// 决策记录此前只覆盖"模型想了什么"：判 Silence 的那一轮什么都没留下，
+    /// 决策记录此前只覆盖"模型想了什么"：硬拒绝在模型前结束时什么都没留下，
     /// 于是"她为什么没说话"在运维侧不可见。这条通道补上它，也让测试能直接
-    /// 断言"这一轮没花模型调用，理由是哪一个"。
+    /// 断言"哪条不可绕过的约束终止了这一轮"。
     fn record_expression_decision(&self, event: &WorldEvent, pass: &ExpressionPass) {
         let mut record =
             crate::DecisionRecord::new(event.id(), crate::DecisionDisposition::Silent, Utc::now());
@@ -3660,17 +3662,16 @@ impl CognitiveRuntime {
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
-        // **表达闸门。** 在花掉一次模型调用之前，先由 Core 回答"她现在要不要开口"。
+        // **表达提案。** Core 先回答"她现在倾向于说、等还是沉默"，模型再基于
+        // 同一份完整上下文接受候选或请求一次改判。
         //
         // 顺序是有意的：先把还没消化的预测误差落进情绪里，再读状态——否则她这一轮
         // 会带着上一次结算之前的情绪去面对同一个人。
         //
         // 判定读的是**已经装配好的输入**，而不是另起一条只读少数几项的快路。
-        // 代价是判 Silence / Wait 的那一轮也多付了一次上下文装配（记忆召回、
-        // 心智快照）；换来的是"判定看到的"与"模型看到的"永远是同一份状态，
-        // 不会因为两条装配路径各自演化而在某天悄悄分叉。真正省下的那一笔是
-        // 模型调用本身，而闸门只对 `Attend` / `MustHandle` 的入站消息生效——
-        // 旁听噪音在更前面那道知觉闸门就已经被挡住了。
+        // 这样"判定看到的"与"模型看到的"始终是同一份状态，不会因为两条装配
+        // 路径各自演化而分叉。政策与结构性禁令仍在模型之前直接终止；普通的
+        // Silence / Wait 不再不可逆地吞掉完整上下文。
         let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         observation = observation.with_stage(RuntimeStage::ExpressionGate);
@@ -3679,17 +3680,15 @@ impl CognitiveRuntime {
             self.record_prejudged_silence(&planner_event, *reason, *judged_at);
             return Ok(observed_without_planning(observation));
         }
-        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref()
-            && !self
-                .expression_lets_the_model_through(&planner_event, observation.attention, pass)
-                .await
-        {
-            return Ok(observed_without_planning(observation));
-        }
         if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
+            let Some(authority) =
+                self.expression_review_authority(&planner_event, observation.attention, pass)
+            else {
+                return Ok(observed_without_planning(observation));
+            };
             input = input
                 .with_encoding(pass.encoding)
-                .with_expression(pass.assessment.brief().clone());
+                .with_expression_proposal(pass.assessment.proposal(authority));
             self.absorb_memory_trace(&planner_event, pass).await;
         }
         if !self.claim_task_round(&planner_event) {
@@ -3705,6 +3704,8 @@ impl CognitiveRuntime {
         let plan = planner.plan(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
+        self.settle_expression_proposal(&planner_event, &input, &plan)
+            .await;
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
         self.apply_state_updates(&input, &plan, deferred_due_resolution)
             .await?;
@@ -3830,9 +3831,8 @@ impl CognitiveRuntime {
         if !observation.attention.should_invoke_planner() {
             return Ok(observed_without_planning(observation));
         }
-        // **表达闸门。** 与 planning-only 那条路同一处判定、同一套理由
-        // （装配顺序的取舍见那一条的注释）：Core 先回答"她现在要不要开口"，
-        // 判 Silence / Wait 时模型一次都不调用。
+        // **表达提案。** 与 planning-only 那条路同一处判定、同一套有界反馈协议
+        // （装配顺序的取舍见那一条的注释）。
         let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
         observation = observation.with_stage(RuntimeStage::ExpressionGate);
@@ -3841,17 +3841,15 @@ impl CognitiveRuntime {
             self.record_prejudged_silence(&planner_event, *reason, *judged_at);
             return Ok(observed_without_planning(observation));
         }
-        if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref()
-            && !self
-                .expression_lets_the_model_through(&planner_event, observation.attention, pass)
-                .await
-        {
-            return Ok(observed_without_planning(observation));
-        }
         if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
+            let Some(authority) =
+                self.expression_review_authority(&planner_event, observation.attention, pass)
+            else {
+                return Ok(observed_without_planning(observation));
+            };
             input = input
                 .with_encoding(pass.encoding)
-                .with_expression(pass.assessment.brief().clone());
+                .with_expression_proposal(pass.assessment.proposal(authority));
             self.absorb_memory_trace(&planner_event, pass).await;
         }
         if !self.claim_task_round(&planner_event) {
@@ -3908,6 +3906,8 @@ impl CognitiveRuntime {
                 feedback: Vec::new(),
             });
         }
+        self.settle_expression_proposal(&planner_event, &input, &plan)
+            .await;
         let due_open_loop = due_open_loop_id(&planner_event);
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
         let applied_state_updates = match self
@@ -3962,6 +3962,12 @@ impl CognitiveRuntime {
                     actions,
                     feedback,
                 });
+            }
+            // `Noop` is the model accepting a no-action proposal. It has no
+            // capability, port call, receipt, or feedback event, so it must not
+            // cross the action boundary merely to manufacture `ActionResult::Noop`.
+            if matches!(intent, crate::CognitiveIntent::Noop) {
+                continue;
             }
             let tool_notification_policy = intent.tool_notification_policy().unwrap_or_default();
             let mut proposed = match intent.propose_action() {
@@ -4876,7 +4882,7 @@ struct ExpressionPass {
 }
 
 /// 一次表达闸门的入口结论。
-// 判定那一支比"判据表怎么填"这一支大得多（评估里带着冲动、决定与发言单）；
+// 判定那一支比"判据表怎么填"这一支大得多（评估里带着冲动、决定与表达约束）；
 // 它每轮只走一次、不驻留，为它加一层间接（`Box`）换来的只是每次都要解引用。
 #[allow(clippy::large_enum_variant)]
 enum ExpressionGate {
@@ -5050,16 +5056,37 @@ fn record_planner_decision(
             None
         };
     record.reason_tags = decision_reason_tags(input, selected_cognitive_tier, fallback_used);
-    // Core 说"她要开口"，而计划里一个字都没有：留下痕迹，不要静默吞掉。
-    if input.expression.is_some()
-        && !plan
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, crate::CognitiveIntent::Speak { .. }))
-    {
-        record
-            .reason_tags
-            .push(crate::ExecutiveReasonTag::ExpressionDropped);
+    if let Some(proposal) = input.expression_proposal.as_ref() {
+        record.confidence = proposal.brief().impulse();
+        match proposal.decision() {
+            ExpressionDecision::Speak => {
+                // Core 候选开口，而计划里一个表达都没有：留下模型反向改判的痕迹。
+                if !plan
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, crate::CognitiveIntent::Speak { .. }))
+                {
+                    record
+                        .reason_tags
+                        .push(crate::ExecutiveReasonTag::ExpressionDropped);
+                }
+            }
+            ExpressionDecision::Wait(_) | ExpressionDecision::Silence(_) => {
+                record
+                    .reason_tags
+                    .extend(expression_reason_tags(proposal.decision()));
+                if proposal.authority() == crate::ExpressionAuthority::Protected {
+                    record
+                        .reason_tags
+                        .push(crate::ExecutiveReasonTag::ExpressionProtected);
+                }
+                if plan.requests_expression_reconsideration() {
+                    record
+                        .reason_tags
+                        .push(crate::ExecutiveReasonTag::ExpressionReconsidered);
+                }
+            }
+        }
     }
 
     let scope = crate::executive::ExecutiveScope::for_event(&input.event);
@@ -14528,6 +14555,30 @@ mod tests {
         }
     }
 
+    /// 模型用完整上下文把 Core 的沉默候选改成一次可见回复。
+    struct ReconsideringExpressionModel {
+        conversation_id: ConversationId,
+        seen: Arc<Mutex<Vec<PlannerInput>>>,
+    }
+
+    impl ModelBackend for ReconsideringExpressionModel {
+        fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            self.seen
+                .lock()
+                .expect("planner input recorder lock")
+                .push(input.clone());
+            let conversation_id = self.conversation_id;
+            Box::pin(async move {
+                Ok(DecisionPlan::new(DecisionDisposition::Reply).with_intent(
+                    crate::CognitiveIntent::reply(
+                        conversation_id,
+                        MessageContent::text("我想补一句"),
+                    ),
+                ))
+            })
+        }
+    }
+
     /// 一条**没点她名**的群消息：她注意到了，但这句话不是冲她说的。
     ///
     /// 用 `High` 优先级是刻意的——它让这条消息走到 `Attend`，于是**表达闸门
@@ -14588,7 +14639,11 @@ mod tests {
         matches!(
             outcome,
             PlannedProcessingOutcome::Planned { plan, actions, .. }
-                if actions.is_empty() && plan.intents.is_empty()
+                if actions.is_empty()
+                    && plan
+                        .intents
+                        .iter()
+                        .all(|intent| matches!(intent, crate::CognitiveIntent::Noop))
         )
     }
 
@@ -14596,10 +14651,10 @@ mod tests {
     ///
     /// 群里一句"哈哈哈"，没点她名，她也没有任何非提不可的事。
     ///
-    /// 期望：`SILENCE`，**而且一次模型调用都不花**。这是用户 §16 那条
-    /// "不要让 LLM 参与所有事件"的落点。
+    /// 期望：Core 给出 `SILENCE` 候选，模型接受后仍然没有动作；但完整上下文
+    /// 获得恰好一次改判机会。
     #[tokio::test]
-    async fn scenario_1_ambient_chatter_costs_no_model_call() {
+    async fn scenario_1_ambient_chatter_gets_one_bounded_model_review() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let services = CoreServices::new(Arc::new(FakeModel));
@@ -14621,11 +14676,21 @@ mod tests {
         assert!(silent_plan(&outcome), "旁听闲聊不该产出动作：{outcome:?}");
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            0,
-            "她没想说话时，模型不该被叫醒"
+            1,
+            "普通沉默候选应当得到一次有界模型复核"
         );
-        assert!(seen.lock().expect("lock").is_empty());
-        // 判定本身仍然留下了痕迹，否则"她为什么没说话"在运维侧不可见。
+        let seen = seen.lock().expect("lock");
+        let proposal = seen
+            .first()
+            .and_then(|input| input.expression_proposal.as_ref())
+            .expect("模型必须看到 Core 的沉默候选");
+        assert!(matches!(
+            proposal.decision(),
+            crate::ExpressionDecision::Silence(silence)
+                if silence.reason() == crate::ExpressionSilenceReason::NotForHer
+        ));
+        drop(seen);
+        // 候选与模型接受结果都要留下痕迹，否则"她为什么没说话"仍不可见。
         let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert_eq!(last.disposition, DecisionDisposition::Silent);
@@ -14633,6 +14698,81 @@ mod tests {
             last.reason_tags
                 .contains(&crate::ExecutiveReasonTag::NotAddressedToHer),
             "理由应当是「这话不是冲她来的」：{:?}",
+            last.reason_tags
+        );
+    }
+
+    /// 普通沉默候选不是不可逆终点：模型看完完整上下文后可请求一次改判，
+    /// 但产出的表达仍必须穿过 Core 的目标校验、仲裁和投递边界。
+    #[tokio::test]
+    async fn a_silence_candidate_can_be_reconsidered_once_and_still_crosses_core_constraints() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let services = CoreServices::new(Arc::new(FakeModel));
+        let (_, mut runtime) =
+            CognitiveRuntime::new_with_services(RuntimeConfig::default(), services)
+                .expect("runtime builds");
+        runtime = runtime.with_planner(Planner::from_model(ReconsideringExpressionModel {
+            conversation_id,
+            seen: seen.clone(),
+        }));
+        let arbiter = ActionArbiter::new(
+            ActionArbiterConfig::default()
+                .with_capabilities(all_capabilities())
+                .with_execution_timer(ExecutionTimer::Declared),
+        );
+
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                ambient_group_message(conversation_id, person_id, "哈哈哈"),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("the reconsidered turn must complete");
+
+        let PlannedProcessingOutcome::Planned { plan, actions, .. } = outcome else {
+            panic!("the event should produce a planned outcome");
+        };
+        assert!(plan.requests_expression_reconsideration());
+        assert_eq!(actions.len(), 1, "改判后的表达必须真的穿过动作边界");
+        assert!(
+            matches!(
+                &actions[0],
+                ActionResult::Executed {
+                    outcome: crate::ActionOutcome::Expression(ExpressionOutcome::Delivered { .. }),
+                    ..
+                }
+            ),
+            "改判后的表达未成功投递：{:?}",
+            actions[0]
+        );
+
+        let seen = seen.lock().expect("lock");
+        let proposal = seen
+            .first()
+            .and_then(|input| input.expression_proposal.as_ref())
+            .expect("模型必须先看到 Core 的候选");
+        assert!(matches!(
+            proposal.decision(),
+            crate::ExpressionDecision::Silence(silence)
+                if silence.reason() == crate::ExpressionSilenceReason::NotForHer
+        ));
+        drop(seen);
+
+        let decisions = runtime.executive().snapshot().recent_decisions;
+        let last = decisions.last().expect("改判必须留下决策记录");
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::NotAddressedToHer),
+            "原始候选理由不能丢：{:?}",
+            last.reason_tags
+        );
+        assert!(
+            last.reason_tags
+                .contains(&crate::ExecutiveReasonTag::ExpressionReconsidered),
+            "模型的反向反馈必须可审计：{:?}",
             last.reason_tags
         );
     }
@@ -14696,7 +14836,7 @@ mod tests {
     /// **场景 2：高相关消息。**
     ///
     /// 私聊里一句"我今天辞职了。"——注意、情绪、表达冲动都该动起来，
-    /// 并且 Core 必须把**一张写好的发言单**交给模型，而不是让它自己决定要不要回。
+    /// 并且 Core 必须把**一份带候选的表达提案**交给模型，让它做一次有界复核。
     #[tokio::test]
     async fn scenario_2_a_direct_message_earns_a_brief_and_a_call() {
         let conversation_id = ConversationId::new();
@@ -14726,14 +14866,19 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let seen = seen.lock().expect("lock");
         let input = seen.first().expect("模型必须看到一次输入");
-        let brief = input
-            .expression
+        let proposal = input
+            .expression_proposal
             .as_ref()
-            .expect("Core 必须先替她决定开口，并把约束交出去");
+            .expect("Core 必须把表达候选与约束交出去");
+        assert!(matches!(
+            proposal.decision(),
+            crate::ExpressionDecision::Speak
+        ));
+        let brief = proposal.brief();
         assert_eq!(brief.motive(), crate::ExpressionMotive::CheckIn);
         assert!(
             brief.impulse() > 0.0,
-            "交给模型的发言单必须带着她此刻有多想说"
+            "交给模型的表达提案必须带着她此刻有多想说"
         );
         // 记忆编码判据也一起交出去了：模型不必自己猜这件事值不值得记。
         assert!(
@@ -14757,7 +14902,7 @@ mod tests {
     /// **她是怎样的人，会真的改变"她有多想说"。**
     ///
     /// 同一句话、同一份情绪、同一段关系，只有自模型里的稳定倾向不同。
-    /// 断言用的是交给模型的发言单上那个 `impulse`（它本来就是公开字段），
+    /// 断言用的是交给模型的表达提案上那个 `impulse`（它本来就是公开字段），
     /// 所以这是一条**单调性**断言，不是卡在某个阈值上的脆断言。
     #[tokio::test]
     async fn her_traits_move_the_impulse_the_model_receives() {
@@ -14835,7 +14980,8 @@ mod tests {
                 .expect("a direct message must plan");
             let seen = seen.lock().expect("lock");
             seen.last()
-                .and_then(|input| input.expression.as_ref())
+                .and_then(|input| input.expression_proposal.as_ref())
+                .map(crate::ExpressionProposal::brief)
                 .map(crate::ExpressionBrief::impulse)
         }
 
@@ -15412,8 +15558,8 @@ mod tests {
     /// 它会误判；而它误判的代价不该是**一句直接对她说的话被完全吞掉**。
     ///
     /// 这里用一个**必然被判沉默**的熟人场景（张力拉满、陌生感高、又是公开
-    /// 场合）来验证：`Attend` 的同类消息会被判 Silence 跳过模型，而 `MustHandle`
-    /// 的那条照样走完一轮，并且账本上留下"是硬约束层顶回来的"。
+    /// 场合）来验证：`Attend` 与 `MustHandle` 都会得到一次模型复核，但后者
+    /// 明确标成 Protected，不能伪装成普通候选。
     #[tokio::test]
     async fn a_must_handle_message_is_never_swallowed_by_the_expression_gate() {
         async fn calls_for(
@@ -15481,8 +15627,16 @@ mod tests {
 
         let (ordinary_calls, ordinary_tags) = calls_for(false).await;
         assert_eq!(
-            ordinary_calls, 0,
-            "普通路径上判了沉默就该省下这次调用：{ordinary_tags:?}"
+            ordinary_calls, 1,
+            "普通沉默候选也应得到一次有界复核：{ordinary_tags:?}"
+        );
+        assert!(
+            ordinary_tags.contains(&crate::ExecutiveReasonTag::ExpressionSuppressed),
+            "普通候选仍要保留原始沉默理由：{ordinary_tags:?}"
+        );
+        assert!(
+            !ordinary_tags.contains(&crate::ExecutiveReasonTag::ExpressionProtected),
+            "普通候选不能误记成必须处理：{ordinary_tags:?}"
         );
 
         let (protected_calls, protected_tags) = calls_for(true).await;
@@ -15566,7 +15720,11 @@ mod tests {
             .expect("the turn must not fail");
 
         assert!(silent_plan(&outcome), "张力拉满时她不该开口：{outcome:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "沉默不该花模型调用");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "普通沉默候选应得到一次模型复核"
+        );
         let decisions = runtime.executive().snapshot().recent_decisions;
         let last = decisions.last().expect("一次判定必须留下记录");
         assert!(
@@ -15580,8 +15738,8 @@ mod tests {
     /// **场景 4：等待，然后在合适的时刻开口。**
     ///
     /// 她手上还悬着一件没结算的事，而眼前这句话不是冲她来的 →
-    /// `WAIT`（不花模型调用），并且**这件事会落成一件未结之事**；
-    /// 之后同一件未结之事到点了 → `SPEAK`（这一次真的花掉一轮）。
+    /// `WAIT`（模型接受候选），并且**这件事会落成一件未结之事**；
+    /// 之后同一件未结之事到点了 → 它重新进入规划上下文。
     ///
     /// 这一条测的就是"等她重新考虑"不会随这一轮一起消失。
     #[tokio::test]
@@ -15637,7 +15795,20 @@ mod tests {
             .await
             .expect("the turn must not fail");
         assert!(silent_plan(&outcome), "时机不对时不该开口：{outcome:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "等待不该花模型调用");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "等待候选应当先给模型一次接受或改判的机会"
+        );
+        {
+            let seen = seen.lock().expect("lock");
+            assert!(matches!(
+                seen.first()
+                    .and_then(|input| input.expression_proposal.as_ref())
+                    .map(crate::ExpressionProposal::decision),
+                Some(crate::ExpressionDecision::Wait(_))
+            ));
+        }
         assert!(
             open_loops
                 .created_owners
@@ -15647,7 +15818,8 @@ mod tests {
             "一次「等一等」必须落成一件未结之事，否则它只是一次措辞更委婉的放弃"
         );
 
-        // 那件事到点了：她该开口了。
+        // 那件事到点了：同一条未结之事必须重新回到模型眼前。到期事件走的是
+        // `ProspectiveMemoryDue → Planner`，不是入站/主动表达提案入口。
         let outcome = runtime
             .process_event_with_planner_and_actions(
                 due_event(conversation_id, open_loop_id),
@@ -15657,8 +15829,20 @@ mod tests {
             .await
             .expect("a due loop must plan");
         assert!(matches!(outcome, PlannedProcessingOutcome::Planned { .. }));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "到点就该真的想一想");
-        let _ = seen;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "到点后应再完成一轮规划");
+        let seen = seen.lock().expect("lock");
+        let due_input = seen.last().expect("模型必须看到到期事件");
+        assert!(
+            due_input.expression_proposal.is_none(),
+            "到期事件不是 Expression 提案入口"
+        );
+        assert!(
+            due_input
+                .open_loops
+                .iter()
+                .any(|open_loop| open_loop.id() == open_loop_id),
+            "到期时必须把同一条未结之事带回规划上下文"
+        );
     }
 
     /// **主动开口的判定看见的是她自己真实的状态。**
@@ -15680,7 +15864,7 @@ mod tests {
                         .expect("valid signal"),
                 ));
 
-        // 这一次开口的冲动：从规划器看到的那张发言单上读——判定给的数就在那里。
+        // 这一次开口的冲动：从规划器看到的表达提案上读——判定给的数就在那里。
         let impulse_after = |loops: Arc<TestOpenLoopStore>| async move {
             let services = CoreServices::with_model(FakeModel)
                 .with_affect(Arc::new(TestAffectStore::default()))
@@ -15707,8 +15891,9 @@ mod tests {
             seen.lock()
                 .expect("planner input recorder lock")
                 .last()
-                .and_then(|input| input.expression.clone())
-                .expect("这一轮该带着发言单进规划")
+                .and_then(|input| input.expression_proposal.as_ref())
+                .expect("这一轮该带着表达提案进规划")
+                .brief()
                 .impulse()
         };
 
@@ -15765,7 +15950,7 @@ mod tests {
     ///
     /// 1. 有读数、但**这个人名下没有任何一条有据可依的理由** ⇒ 一次模型调用都不花。
     ///    在此之前，这类 tick 一律会把模型叫起来问"要不要续一句"。
-    /// 2. 有读数、理由成立 ⇒ 模型看得到这一轮的表达发言单（动机在里面），
+    /// 2. 有读数、理由成立 ⇒ 模型看得到这一轮的表达提案（动机在里面），
     ///    也就是说"为什么找这个人"随事件进了规划，而不是宿主在提示词外面拼的。
     /// 3. **没带读数的 tick（旧宿主 / 群聊续聊）保持原样**：只由注意闸门决定，
     ///    模型照旧被叫起来——读数上事件之前的行为一位不差。
@@ -15815,7 +16000,7 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "判定就该拦住这次模型调用");
 
-        // 2. 理由成立：这一轮到模型，而且带着"为什么找这个人"的发言单。
+        // 2. 理由成立：这一轮到模型，而且带着"为什么找这个人"的表达提案。
         let outcome = runtime
             .process_event_with_planner_and_actions(
                 initiative_tick(scope, person_id, gate_open(), grounded()),
@@ -15830,8 +16015,10 @@ mod tests {
             .lock()
             .expect("planner input recorder lock")
             .last()
-            .and_then(|input| input.expression.clone())
-            .expect("这一轮该带着表达发言单进规划");
+            .and_then(|input| input.expression_proposal.as_ref())
+            .expect("这一轮该带着表达提案进规划")
+            .brief()
+            .clone();
         assert_eq!(
             brief.motive(),
             crate::ExpressionMotive::FollowUp,
@@ -16122,15 +16309,20 @@ mod tests {
                     seen.lock()
                         .expect("planner input recorder lock")
                         .last()
-                        .and_then(|input| input.expression.clone()),
+                        .and_then(|input| {
+                            input
+                                .expression_proposal
+                                .as_ref()
+                                .map(|proposal| proposal.brief().clone())
+                        }),
                 )
             }
         };
 
-        // 1. 没有冷却：这一轮到模型，而且发言单的落点是**那段会话**。
+        // 1. 没有冷却：这一轮到模型，而且表达提案的落点是**那段会话**。
         let (calls, brief) = speak(&[]).await;
         assert_eq!(calls, 1, "群里有理由时该真的想一想");
-        let brief = brief.expect("这一轮该带着表达发言单进规划");
+        let brief = brief.expect("这一轮该带着表达提案进规划");
         assert_eq!(
             brief.target(),
             crate::SpeakTarget::Conversation(conversation_id),
@@ -16183,8 +16375,9 @@ mod tests {
                 seen.lock()
                     .expect("planner input recorder lock")
                     .last()
-                    .and_then(|input| input.expression.clone())
-                    .expect("这一轮该带着表达发言单进规划")
+                    .and_then(|input| input.expression_proposal.as_ref())
+                    .expect("这一轮该带着表达提案进规划")
+                    .brief()
                     .impulse()
             }
         };
@@ -17201,7 +17394,7 @@ mod tests {
     /// 第一天她说了一件没说完的事（未结之事）。第二天那个人回来说起了它。
     ///
     /// 期望：那件旧事被**这一句话**重新激活，进了上下文，并且被她带进了
-    /// 交给模型的发言单里——她不是每一次都从零开始。
+    /// 交给模型的表达提案里——她不是每一次都从零开始。
     #[tokio::test]
     async fn scenario_7_yesterdays_unfinished_thing_comes_back_today() {
         let conversation_id = ConversationId::new();
@@ -17246,13 +17439,17 @@ mod tests {
             !input.activated_open_loops.is_empty(),
             "她说到了那件旧事，它必须被重新激活"
         );
-        let brief = input.expression.as_ref().expect("她应当决定开口");
+        let brief = input
+            .expression_proposal
+            .as_ref()
+            .expect("她应当拿到表达提案")
+            .brief();
         assert!(
             brief
                 .must_address()
                 .iter()
                 .any(|line| line.contains("辞职")),
-            "她本来就打算提这件事，发言单里必须带着它：{:?}",
+            "她本来就打算提这件事，表达提案里必须带着它：{:?}",
             brief.must_address()
         );
     }

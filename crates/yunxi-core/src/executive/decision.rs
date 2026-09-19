@@ -3,7 +3,7 @@
 //! 判定**归执行层**：这里放的是判定的词汇（决定、沉默理由、等待理由、授权拒绝）与
 //! 判定的逻辑本身（`decide`）。驱动层只负责算"她有多想说"（`expression_drive` →
 //! `impulse`），把冲动**交给**这里；执行层不回头调用驱动层，所以编排留在
-//! `crate::expression`（它按 驱动 → 冲动 → 判定 → 发言单 的顺序调用各层）。
+//! `crate::expression`（它按 驱动 → 冲动 → 判定 → 表达提案 的顺序调用各层）。
 //!
 //! 三种"不说话"必须分得开，这也是它们住在一起的原因：
 //! 1. [`ExpressionSilenceReason::NoImpulse`]——她压根没想说什么；
@@ -218,13 +218,13 @@ pub enum ExpressionSilenceReason {
 
 /// 她对"要不要开口"的决定。
 ///
-/// 注意它**不是** [`crate::DecisionDisposition`]：后者是模型对这一轮措辞
-/// 形态的选择（回、问、换话题、延后……），本类型是 Core 在模型之前就已经
-/// 定下的**门**。两者是先后关系，不是同义词。
+/// 注意它**不是** [`crate::DecisionDisposition`]：后者是模型基于完整上下文
+/// 给出的计划形态（回、问、换话题、延后……），本类型是 Core 先算出的有界
+/// 候选。两者形成一次双向复核，不是同义词。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ExpressionDecision {
-    /// 她会开口。具体那张发言单在
+    /// 她会开口。具体表达约束在
     /// [`ExpressionAssessment::brief`] 上——它**总是**算好，因为硬约束层
     /// （见 [`ExpressionAuthority`]）在判定不是 `Speak` 时也可能要用它。
     Speak,
@@ -257,53 +257,49 @@ impl ExpressionDecision {
             Self::Speak | Self::Silence(_) => None,
         }
     }
-
-    /// 这一轮要不要花一次模型调用——**在普通路径上**。
-    ///
-    /// 硬约束层（[`ExpressionAuthority::Protected`]）会覆盖这个答案：那条路上
-    /// 无论判定是什么都要花一次，否则一次认知误判就能让她把一句直接对她说的话
-    /// 整个吞掉。
-    #[must_use]
-    pub const fn calls_the_model(&self) -> bool {
-        matches!(self, Self::Speak)
-    }
 }
 
 /// 一次判定的**约束力**：谁有权决定这一轮有没有输出。
 ///
-/// 三层，顺序就是优先级。加进来是因为"Core 决定要不要说话"这条边界还差最后
-/// 一块：认知模型（表达判定）本身也会误判，而它误判的代价不该是"一句直接对
-/// 她说的话被完全吞掉"。
+/// 三层，顺序就是优先级。它决定模型反馈能否改写候选，而不是决定要不要把普通
+/// 候选交给模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionAuthority {
-    /// **最高**：政策禁止。对方要求她停下、宿主明说这一轮不给回——这一轮不
-    /// 存在输出，任何判定都无权推翻。
+    /// **最高**：政策或结构禁止。停止请求、宿主不给回、无投递目标、冷却、配额
+    /// 与系统负载都在这里；模型无权绕过。
     Prohibited,
-    /// **硬约束层**：知觉已经判过"这条必须处理"（私聊、点名、回她、明确要求）。
-    /// 表达判定仍然作数，但它给的是**约束**（语气克制到什么程度、要提到什么），
-    /// 不是否决。
+    /// **必须处理层**：知觉已经判过"这条必须处理"（私聊、点名、回她、明确要求）。
+    /// 表达候选仍然提供风险与时机信号，但不能被模型当作普通噪音处理。
     ///
     /// 为什么这一层必须独立存在：表达判定读的是有界的当下状态，它**会**误判
     /// ——一次社交风险估计偏高、一次情绪读数不准，都不该让一句冲她来的话消失。
-    /// 有了这一层，认知模型最坏只能让她的措辞更克制，不能让那一轮空掉。
+    /// 有了这一层，提示协议与审计会明确标出"必须处理"，而不是把局部沉默判定
+    /// 伪装成普通候选。
     Protected,
-    /// **普通**：表达判定说了算。`Silence` / `Wait` 直接跳过模型——省下的正是
-    /// 那些她本来就没想接的旁听噪音。
+    /// **普通**：三种候选都会交给模型做一次有界复核。
     Ordinary,
 }
 
 /// 这一轮属于哪一层。
 ///
-/// 判据只有两个来源：知觉档位（[`AttentionResult`]）与政策禁令
-/// （[`ExpressionSilenceReason::ReplyNotAllowed`]）。**表达判定本身不参与**
-/// ——这正是"独立"的意思：它没法把自己的失误升格成一次吞掉。
+/// 判据来自知觉档位（[`AttentionResult`]）与不可绕过的政策/结构禁令。
+/// **冲动强弱本身不参与**——它没法把自己的局部判断升格成一次硬拒绝。
 #[must_use]
 pub fn expression_authority(
     attention: AttentionResult,
     silence: Option<ExpressionSilenceReason>,
 ) -> ExpressionAuthority {
-    if matches!(silence, Some(ExpressionSilenceReason::ReplyNotAllowed)) {
+    if matches!(
+        silence,
+        Some(
+            ExpressionSilenceReason::ReplyNotAllowed
+                | ExpressionSilenceReason::NoDeliverableTarget
+                | ExpressionSilenceReason::AlreadyExpressed
+                | ExpressionSilenceReason::DailyLimitReached
+                | ExpressionSilenceReason::SystemBusy
+        )
+    ) {
         return ExpressionAuthority::Prohibited;
     }
     match attention.disposition {

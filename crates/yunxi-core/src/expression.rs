@@ -1,17 +1,17 @@
 //! 表达冲动与"说不说、什么时候说"的判定。
 //!
-//! **这是本次演进里最重要的一条边界**：`yunxi-core` 决定她**是否表达**，
-//! 模型只决定**如何表达**。在它之前，一次入站消息要不要回话，最终是由模型
-//! 在 `DecisionDisposition` 里自己填的；Core 只提供一条"基线"，模型可以不听。
-//! 那等于把"她想不想说话"外包给了语言模型。
+//! **这是本次演进里最重要的一条边界**：`yunxi-core` 先给出她**是否表达**
+//! 的有界提案，模型基于完整上下文接受它或请求改判，Core 再执行最终硬约束。
+//! 它不是把"她想不想说话"外包给语言模型，也不是让一次局部判定不可逆地吞掉
+//! 模型能看见的记忆、心智与世界状态。
 //!
 //! 本模块把这件事拿回来，做成一条可测、可解释、可配置的判定：
 //!
 //! ```text
-//! Event → Attention → Appraisal（六项冲动 + 社交风险）→ Decision
-//!                                                      ├─ Speak → 才调用模型
-//!                                                      ├─ Wait  → 落成未结之事
-//!                                                      └─ Silence → 模型一次都不调用
+//! Event → Attention → Appraisal（六项冲动 + 社交风险）→ Proposal
+//!                                                      ⇄ Model plan
+//!                                                      → Core constraints
+//!                                                      → Final decision
 //! ```
 //!
 //! ## 三种"不说话"必须分得开
@@ -126,28 +126,11 @@ impl ExpressionTone {
     }
 }
 
-/// Core 交给模型的那张"发言单"。
+/// Core 交给模型的表达约束。
 ///
-/// **它是约束，不是建议。** Core 已经决定了她要开口、对谁说、因为什么、
-/// 必须提到什么；模型只负责把这些变成她真正会说的那句话。
-///
-/// # 这份契约的强度（**不要顺手改成"更严"**）
-///
-/// 绑定是**单向**的，两个方向强度不同，这是 2026-09-19 定下的：
-///
-/// - [`ExpressionDecision::Silence`] / [`ExpressionDecision::Wait`] → **硬保证**：
-///   模型一次都不会被调用。Core 说不需要她说话，就没有"再问一句模型"这回事。
-/// - `Speak` → **入场券，不是命令**：模型拿到这张发言单，仍然可以在计划里返回
-///   `Noop`。它可以这么做，因为它看得见比本判定更多的东西（记忆召回、心智快照、
-///   工具结果）；表达闸门读的是有界的当下状态，不是全部上下文。
-///
-/// 但"Core 说她要开口、而计划里一个字都没有"这处矛盾**必须留下痕迹**：runtime
-/// 会把它记成 [`crate::ExecutiveReasonTag::ExpressionDropped`]。所以它是被容忍的
-/// 分歧，不是被忽略的分歧。
-///
-/// 什么时候才该把它升级成硬约束（Core 判了开口就不接受空计划）：当统计显示
-/// `ExpressionDropped` 频繁出现、且逐条看下来模型都判错了的时候。在那之前，
-/// 强制执行会把一个"模型知道得更多"的正确判断变成一次静默失败。
+/// **它是输出约束，不是最终处置。** Core 已经算好真要表达时该对谁说、因为什么、
+/// 必须提到什么；模型可以接受 Core 的候选，也可以基于完整上下文请求改判。最终
+/// 能不能执行仍由 Core 的权限、能力、限频、预算与仲裁约束决定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpressionBrief {
     motive: ExpressionMotive,
@@ -207,17 +190,16 @@ impl ExpressionBrief {
         }
     }
 
-    /// 把这张发言单渲染成**有界的约束行**，供提示词使用。
+    /// 把这份表达约束渲染成**有界的约束行**，供提示词使用。
     ///
     /// # 它是什么，不是什么（照抄本类型的契约，别在这里加码）
     ///
-    /// 这是**约束**，不是替模型做决定：Core 已经定了她要说、对谁说、因为什么、
-    /// 必须提到什么；模型只负责把这些变成她真正会说的那句话，**并且仍然可以在
-    /// 计划里返回 `Noop`**——发言单是入场券，不是命令。所以下面每一行都只描述
-    /// "真要说的时候要满足什么"，没有一行能读成"必须开口"。
+    /// 这是**约束**，不是替模型做最终决定：Core 已经算好真要表达时对谁说、
+    /// 因为什么、必须提到什么；模型仍可接受候选或请求改判。所以下面每一行
+    /// 都只描述"真要说的时候要满足什么"，没有一行能读成"必须开口"。
     ///
     /// 形状由 Core 定（几条、每条多长），宿主只负责加自己的措辞——与
-    /// [`crate::memory::profile_lines`] 同一条分工。这也是这张单子以前**生产零读者**
+    /// [`crate::memory::profile_lines`] 同一条分工。这也是这份约束以前**生产零读者**
     /// 的修法：不是把它降级成审计字段，而是让宿主真的把它念给模型听。
     ///
     /// 行数上界：3 条固定行 + `must_address`（本身已在 [`Self`] 构造时有界）。
@@ -243,6 +225,89 @@ impl ExpressionBrief {
             }
         }
         lines
+    }
+}
+
+/// Core 对这一轮"说 / 等 / 沉默"的有界提案。
+///
+/// 这是 Expression 与 Model 的双向契约：模型看见 Core 的候选与发言约束，
+/// 用自己的 [`crate::DecisionPlan`] 接受或请求改判；Core 再施加不可绕过的
+/// 权限、能力、限频、预算与仲裁约束。协议只有这一轮，不产生无界反复询问。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpressionProposal {
+    decision: ExpressionDecision,
+    authority: ExpressionAuthority,
+    brief: ExpressionBrief,
+}
+
+impl ExpressionProposal {
+    #[must_use]
+    pub const fn decision(&self) -> &ExpressionDecision {
+        &self.decision
+    }
+
+    #[must_use]
+    pub const fn authority(&self) -> ExpressionAuthority {
+        self.authority
+    }
+
+    #[must_use]
+    pub const fn brief(&self) -> &ExpressionBrief {
+        &self.brief
+    }
+
+    /// 供模型提示词使用的有界协议行。
+    #[must_use]
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(5 + self.brief.must_address().len());
+        lines.push(match &self.decision {
+            ExpressionDecision::Speak => "Core 候选：开口。".to_owned(),
+            ExpressionDecision::Wait(wait) => format!(
+                "Core 候选：等待（{}）。",
+                expression_wait_reason_label(wait.reason())
+            ),
+            ExpressionDecision::Silence(silence) => format!(
+                "Core 候选：沉默（{}）。",
+                expression_silence_reason_label(silence.reason())
+            ),
+        });
+        lines.push(match self.authority {
+            ExpressionAuthority::Prohibited => {
+                "约束级别：禁止输出；该提案不应进入模型。".to_owned()
+            }
+            ExpressionAuthority::Protected => {
+                "约束级别：必须处理；沉默或等待只能作为风险提示。".to_owned()
+            }
+            ExpressionAuthority::Ordinary => {
+                "约束级别：普通；可接受候选，也可基于完整上下文请求改判。".to_owned()
+            }
+        });
+        lines.extend(self.brief.render_lines());
+        lines
+    }
+}
+
+const fn expression_wait_reason_label(reason: ExpressionWaitReason) -> &'static str {
+    match reason {
+        ExpressionWaitReason::AwaitingOtherPerson => "正在等对方或相关事件",
+        ExpressionWaitReason::DeferredToDeadline => "更合适的时机尚未到",
+        ExpressionWaitReason::LowEnergyMoment => "当前精力不足且并不紧急",
+    }
+}
+
+const fn expression_silence_reason_label(reason: ExpressionSilenceReason) -> &'static str {
+    match reason {
+        ExpressionSilenceReason::NoImpulse => "没有形成足够的表达冲动",
+        ExpressionSilenceReason::Suppressed => "社交风险压过了表达冲动",
+        ExpressionSilenceReason::AlreadyExpressed => "表达冷却仍在生效",
+        ExpressionSilenceReason::NotForHer => "这句话不是冲她来的",
+        ExpressionSilenceReason::ReplyNotAllowed => "本轮不允许回复",
+        ExpressionSilenceReason::NoDeliverableTarget => "没有可投递目标",
+        ExpressionSilenceReason::DailyLimitReached => "当日表达配额已用完",
+        ExpressionSilenceReason::SystemBusy => "系统负载不允许继续表达",
+        ExpressionSilenceReason::LowSocialEnergy => "社交电量不足",
+        ExpressionSilenceReason::NoGroundedSignal => "没有有据可依的表达理由",
+        ExpressionSilenceReason::NotTheRightMoment => "当前时机不合适",
     }
 }
 
@@ -315,6 +380,15 @@ impl ExpressionAssessment {
     }
 
     #[must_use]
+    pub fn proposal(&self, authority: ExpressionAuthority) -> ExpressionProposal {
+        ExpressionProposal {
+            decision: self.decision.clone(),
+            authority,
+            brief: self.brief.clone(),
+        }
+    }
+
+    #[must_use]
     pub const fn is_speak(&self) -> bool {
         matches!(self.decision, ExpressionDecision::Speak)
     }
@@ -373,7 +447,7 @@ impl ExpressionSystem {
         // 判定归执行层（v2：`executive → speak/wait/silence`）。
         let decision =
             crate::executive::decision::decide(input, &impulse, verdict, params, &mut reasons);
-        // 发言单**无条件**算出来：硬约束层需要它在判定不是 `Speak` 时也作数。
+        // 表达约束**无条件**算出来：复核协议需要它在候选不是 `Speak` 时也作数。
         // 没有可投递落点时退回"对当前会话"，那和判定给出的
         // `NoDeliverableTarget` 是一致的——它仍然是一张说明"她想说什么"的单子。
         let brief = brief_of(
@@ -603,12 +677,13 @@ mod tests {
         );
     }
 
-    /// **念头不会自动导致发送**：旁听的一句话，哪怕她正被念头推着，也不叫模型。
+    /// **念头不会自动把候选改成开口**：旁听的一句话，哪怕她正被念头推着，
+    /// Core 给出的仍然是沉默候选。
     ///
     /// 这是"Thought 不直接发给用户"在表达这一层的落点：念头抬的是因子，判定与
     /// Executive 仍然挡在模型与动作前面。
     #[test]
-    fn thoughts_alone_never_call_the_model_for_ambient_chatter() {
+    fn thoughts_alone_do_not_turn_ambient_chatter_into_a_speak_candidate() {
         let event = message_event(crate::ConversationKind::Group, false, false, "哈哈哈");
         let activations = Vec::new();
         let mut view = input(&event, &activations);
@@ -616,8 +691,8 @@ mod tests {
         let assessment =
             ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         assert!(
-            !assessment.decision().calls_the_model(),
-            "光有念头不该让一句旁听闲聊变成一次模型调用：{:?}",
+            matches!(assessment.decision(), ExpressionDecision::Silence(_)),
+            "光有念头不该让一句旁听闲聊变成开口候选：{:?}",
             assessment.decision()
         );
     }
@@ -709,7 +784,6 @@ mod tests {
             .expect("旁听的闲聊不该让她开口");
         assert_eq!(silence.reason(), ExpressionSilenceReason::NotForHer);
         assert!(!silence.had_impulse(CognitiveParameters::default()));
-        assert!(!assessment.decision().calls_the_model());
     }
 
     /// **场景 2：高相关消息。** 一句直接冲她来的话会让她开口。
@@ -731,17 +805,16 @@ mod tests {
             "私聊必须换来一次开口，实际 {:?}",
             assessment.decision()
         );
-        assert!(assessment.decision().calls_the_model());
         let brief = assessment.brief();
         assert_eq!(brief.motive(), ExpressionMotive::CheckIn);
     }
 
-    /// **发言单能渲染成有界的约束行，而且读不成"必须开口"。**
+    /// **表达约束能渲染成有界的约束行，而且读不成"必须开口"。**
     ///
-    /// 这张单子以前在生产里零读者（宿主一个字段都没读），修法是把它真的念给模型
+    /// 这份约束以前在生产里零读者（宿主一个字段都没读），修法是把它真的念给模型
     /// 听——所以"渲染出来长什么样"从此是契约的一部分：动机、想说的程度、语气、
     /// 本来就想提的事都要在，行数与每行长度都有界，而且**不能有一行读成命令**
-    /// （发言单是入场券不是命令：模型仍然可以返回 `Noop`）。
+    /// （表达提案是一次复核输入，不是命令：模型仍然可以返回 `Noop`）。
     #[test]
     fn the_brief_renders_bounded_constraint_lines() {
         let event = message_event(
@@ -843,7 +916,6 @@ mod tests {
             ExpressionSystem::with_defaults().assess(&view, crate::ExpressionVerdict::Approve);
         let wait = waiting.decision().wait().expect("时机不对应当 Wait");
         assert_eq!(wait.reason(), ExpressionWaitReason::AwaitingOtherPerson);
-        assert!(!waiting.decision().calls_the_model());
 
         // 同一件未结之事到点了：判定改成开口。
         let due_activations = vec![activation(open_loop_id, 0.8, true)];
@@ -995,7 +1067,6 @@ mod tests {
                 .map(ExpressionSilence::reason),
             Some(ExpressionSilenceReason::AlreadyExpressed)
         );
-        assert!(!assessment.decision().calls_the_model());
 
         // 冲她来的话不受冷却影响：Executive 那道闸只压主动开口。
         let addressed =
