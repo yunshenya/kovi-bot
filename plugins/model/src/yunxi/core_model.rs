@@ -2939,9 +2939,6 @@ fn relation_values_messages(input: &PlannerInput) -> Vec<BotMemory> {
 /// room without ever imitating internal state. Always fail-soft.
 fn world_context_messages(input: &PlannerInput) -> Vec<BotMemory> {
     let config = crate::config::get().world_model().clone();
-    if !config.enabled() {
-        return Vec::new();
-    }
     // 会话来自**回合状态**、人来自**事件作用域**：私聊那条事件的作用域是 `Person`，
     // 从它身上拿不到会话 id；而私聊的消息正文是按人记的，只看会话就一条也匹配不上。
     let Some(snapshot) = crate::yunxi::world_model::world_snapshot_for_turn(

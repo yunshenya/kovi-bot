@@ -1,11 +1,12 @@
-//! Shadow-mode World Model v4 runtime (host-side adapter).
+//! World Model v4 runtime (host-side adapter).
 //!
 //! This is the platform-specific half of the v4 blueprint: it feeds the
 //! platform-neutral [`yunxi_core::WorldModel`] with observations and social
-//! scenes derived from host events. It is gated by `[world_model].enabled`
-//! (default `false`), never blocks or alters a reply, and when enabled still
-//! only *records* state — nothing in this module decides to act, send, or
-//! cancel. That belongs to Executive / Core (v4 §7, §56, §249–§255).
+//! scenes derived from host events. The runtime is always present and never
+//! blocks or alters a reply by itself; behavior projection is controlled by
+//! the bounded `reply_context` and `influence_mode` policies. Nothing in this
+//! module decides to act, send, or cancel. That belongs to Executive / Core
+//! (v4 §7, §56, §249–§255).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -45,7 +46,20 @@ struct WorldRuntime {
     world: WorldModel,
 }
 
-static WORLD_RUNTIME: LazyLock<Mutex<Option<WorldRuntime>>> = LazyLock::new(|| Mutex::new(None));
+fn new_world_runtime() -> WorldRuntime {
+    WorldRuntime {
+        // 证据判据表与 mind 的巩固共用同一份配置（`[cognition.evidence]`）：
+        // 同一台机器里不该出现"世界模型信 0.5、她的看法信 0.3"。
+        world: WorldModel::new()
+            .with_confidence_tuning(crate::config::get().cognition().confidence_tuning()),
+    }
+}
+
+/// Single authoritative in-memory owner. Callers only hold this lock while
+/// applying a bounded state transition or cloning a snapshot; storage I/O
+/// happens after the guard is released.
+static WORLD_RUNTIME: LazyLock<Mutex<WorldRuntime>> =
+    LazyLock::new(|| Mutex::new(new_world_runtime()));
 
 /// Set whenever in-memory world state changed; cleared after a successful
 /// save. Persistence is best-effort and never blocks chat (v4 §248, §252).
@@ -73,26 +87,17 @@ fn world_config() -> crate::config::WorldModelConfig {
 
 fn with_world<F: FnOnce(&mut WorldModel, usize /*max scenes*/)>(f: F) {
     let config = world_config();
-    if !config.enabled() {
-        return;
-    }
     let mut guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let runtime = guard.get_or_insert_with(|| WorldRuntime {
-        // 证据判据表与 mind 的巩固共用同一份配置（`[cognition.evidence]`）：
-        // 同一台机器里不该出现"世界模型信 0.5、她的看法信 0.3"。
-        world: WorldModel::new()
-            .with_confidence_tuning(crate::config::get().cognition().confidence_tuning()),
-    });
-    f(&mut runtime.world, config.max_social_scenes());
+    f(&mut guard.world, config.max_social_scenes());
     // **世界模型 → 她自己**那条通道的刷新点。
     //
     // 这个函数是内存里那份世界模型的**唯一入口**，所以校准记录一变，这里就是
     // 唯一能便宜地读到它的地方。缓存一个数，`yunxi_core` 在表达判定时读它
     // （`SelfAssuranceSource`），而不是每次判定都来装一次世界快照。
     SELF_ASSURANCE.store(
-        runtime
+        guard
             .world
             .calibration_accuracy()
             .map_or(u8::MAX, |accuracy| {
@@ -135,9 +140,6 @@ pub(crate) async fn restore_from_store() {
     let Some(store) = super::world_model_store() else {
         return;
     };
-    if !world_config().enabled() {
-        return;
-    }
     match store.load_world().await {
         Ok(loaded) => {
             let skipped_rows = loaded.report.skipped_rows;
@@ -151,17 +153,17 @@ pub(crate) async fn restore_from_store() {
                     let mut guard = WORLD_RUNTIME
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *guard = Some(WorldRuntime { world });
+                    guard.world = world;
                     println!(
                         "{WORLD_LOG_PREFIX} restore 完成: version={}",
-                        guard.as_ref().map(|r| r.world.version()).unwrap_or(1)
+                        guard.world.version()
                     );
                 }
                 None => {
                     let mut guard = WORLD_RUNTIME
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *guard = None;
+                    guard.world = new_world_runtime().world;
                     if skipped_rows > 0 {
                         eprintln!(
                             "{WORLD_LOG_PREFIX} 无可用状态：{skipped_rows} 行全部被跳过，从空开始"
@@ -178,7 +180,7 @@ pub(crate) async fn restore_from_store() {
 
 /// Periodic persistence loop: snapshot-dirty → save, bounded interval.
 pub(crate) async fn persistence_loop() {
-    if !world_config().enabled() || !world_config().persist() {
+    if !world_config().persist() {
         return;
     }
     let interval = std::time::Duration::from_secs(world_config().persist_interval_secs().max(10));
@@ -191,16 +193,10 @@ pub(crate) async fn persistence_loop() {
     }
 }
 
-/// 是否该把内存态写回库：**开着且脏**才算。（"有 store"是调用方的前置条件：
+/// 是否该把内存态写回库：**允许持久化且脏**才算。（"有 store"是调用方的前置条件：
 /// 没有 store 就根本没有可写的地方。）
-///
-/// `enabled` 必须算进来。原先只看脏标记：store 是启动时建的 OnceLock，热关
-/// （管理后台改配置后 reload；`world_model` 不在 `RESTART_SECTIONS` 里）并不会拆掉它，
-/// 内存里那份世界与脏标记也都还在——于是"关掉"之后持久化循环仍可能把最后一份世界
-/// 状态写一次盘。其余入口（`with_world`、`restore_from_store`、reply 注入、influence）
-/// 本来就都看这个开关，这是漏掉的一处。
-pub(crate) const fn should_persist(enabled: bool, dirty: bool) -> bool {
-    enabled && dirty
+pub(crate) const fn should_persist(persist: bool, dirty: bool) -> bool {
+    persist && dirty
 }
 
 /// Save the world state when dirty (best-effort; keeps dirty on failure).
@@ -209,7 +205,7 @@ pub(crate) async fn persist_if_dirty() {
         return;
     };
     if !should_persist(
-        world_config().enabled(),
+        world_config().persist(),
         WORLD_DIRTY.load(Ordering::Relaxed),
     ) {
         return;
@@ -218,16 +214,10 @@ pub(crate) async fn persist_if_dirty() {
         let mut guard = WORLD_RUNTIME
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut() else {
-            return;
-        };
         // TTL maintenance before persisting (v4 §131): expired observations
         // and predictions must not survive a save/restore cycle.
-        runtime.world.prune_expired(chrono::Utc::now());
-        Some(runtime.world.clone())
-    };
-    let Some(snapshot) = snapshot else {
-        return;
+        guard.world.prune_expired(chrono::Utc::now());
+        guard.world.clone()
     };
     match store.save_world(&snapshot).await {
         Ok(()) => {
@@ -249,7 +239,7 @@ pub(crate) fn reset_for_tests() {
     let mut guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = None;
+    *guard = new_world_runtime();
     WORLD_DIRTY.store(false, Ordering::Relaxed);
     let mut tracker = ACTIVITY_TRACKER
         .lock()
@@ -564,13 +554,13 @@ pub(crate) fn status_summary() -> Option<String> {
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let runtime = guard.as_ref()?;
-    let world = &runtime.world;
+    let world = &guard.world;
     let context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now());
     let snapshot = world.snapshot_for(&context).ok()?;
     Some(format!(
-        "version={} entities={} situations={} live={} scenes={} hosts={} tools={} uncertainties={}{}",
+        "version={} observations={} entities={} situations={} live={} scenes={} hosts={} tools={} uncertainties={}{}",
         world.version(),
+        world.observations().len(),
         snapshot.entities().len(),
         snapshot.situations().len(),
         snapshot
@@ -664,7 +654,7 @@ fn derive_future_event_situation(
 
 /// Record an inbound private message as a structured observation (v4 §10:
 /// what the user actually said, not an inference). TTL 24h by default;
-/// content truncated; gated by `[world_model].enabled`.
+/// content truncated; the World Model runtime is always present.
 pub(crate) fn record_private_message(
     conversation_id: yunxi_core::ConversationId,
     person_id: PersonId,
@@ -710,7 +700,7 @@ fn derive_and_maintain_scene(conversation_id: yunxi_core::ConversationId) {
     });
 }
 
-/// Pure derivation rules (unit-testable without the config-gated runtime).
+/// Pure derivation rules (unit-testable without the shared runtime).
 fn apply_scene_derivation(
     world: &mut WorldModel,
     conversation_id: yunxi_core::ConversationId,
@@ -893,7 +883,7 @@ pub(crate) fn tool_recovery_outcome(
 /// health source; this gives `#情境` a truthful `Healthy`/`Unavailable`
 /// reading from the actual completion path instead of a permanent
 /// `Unknown`. Debounced: a repeated value does not bump the world version.
-/// Gated by `[world_model].enabled`; never blocks the caller.
+/// Always records into the World Model; never blocks the caller.
 pub(crate) fn record_model_health(health: yunxi_core::ServiceHealth) {
     with_world(|world, _max_scenes| {
         if let Err(error) = apply_model_health(world, health) {
@@ -919,7 +909,7 @@ fn apply_model_health(
 /// Tool failure → world update (v4 §141–§144, §196): mark the tool degraded
 /// with a short TTL, record the failure observation, and record deterministic
 /// shadow predictions for the recovery candidates (what an executive would
-/// compare). Gated by `[world_model].enabled`; never blocks the caller.
+/// compare). Always records into the World Model; never blocks the caller.
 pub(crate) fn record_tool_failure(tool_name: &str, error_category: &str, detail: &str) {
     record_observation(
         WorldScope::Global,
@@ -1138,18 +1128,15 @@ pub(crate) fn record_tool_retry_outcome(tool_name: &str, succeeded: bool) {
 /// enabled or influence_mode is not active. Callers decide suppression.
 pub(crate) fn interruption_guard(conversation_id: yunxi_core::ConversationId) -> f32 {
     let config = world_config();
-    if !config.enabled() || !config.influence_active() {
+    if !config.influence_active() {
         return 0.0;
     }
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = guard.as_ref() else {
-        return 0.0;
-    };
     let context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now())
         .with_conversation(conversation_id);
-    runtime
+    guard
         .world
         .snapshot_for(&context)
         .ok()
@@ -1218,7 +1205,7 @@ pub(crate) fn simulate_delivery(host: &yunxi_core::HostId) -> Option<yunxi_core:
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let world = &guard.as_ref()?.world;
+    let world = &guard.world;
     simulate_delivery_internal(world, host, chrono::Utc::now())
 }
 
@@ -1275,7 +1262,7 @@ pub(crate) fn simulate_tool_recovery(tool_name: &str) -> Option<yunxi_core::Simu
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let world = &guard.as_ref()?.world;
+    let world = &guard.world;
     simulate_tool_recovery_internal(world, tool_name, chrono::Utc::now())
 }
 
@@ -1334,7 +1321,8 @@ fn simulate_tool_recovery_internal(
 }
 
 /// Read the raw bounded snapshot for one turn (reply-context input).
-/// `None` when disabled/unavailable (fail-soft, v4 §249).
+/// `None` when no scope is provided or the snapshot cannot be built
+/// (fail-soft, v4 §249).
 ///
 /// **两个维度都要给。** 私聊那一轮的会话 id 在回合状态里，人的作用域在事件
 /// 作用域里（`EventScope::Person`），而私聊的消息正文是按**人**记的
@@ -1351,7 +1339,7 @@ pub(crate) fn world_snapshot_for_turn(
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let world = &guard.as_ref()?.world;
+    let world = &guard.world;
     let mut context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now());
     if let Some(conversation_id) = conversation_id {
         context = context.with_conversation(conversation_id);
@@ -1478,15 +1466,15 @@ impl ConversationWorldSummary {
 }
 
 /// Compute the soft signal for a decision about `conversation_id`. Returns
-/// `None` when the World Model is disabled or unavailable (fail-soft: the
-/// caller then uses its v3 path, v4 §249).
+/// `None` when the snapshot cannot be built (fail-soft: the caller then uses
+/// its v3 path, v4 §249).
 pub(crate) fn conversation_world_summary(
     conversation_id: yunxi_core::ConversationId,
 ) -> Option<ConversationWorldSummary> {
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let world = &guard.as_ref()?.world;
+    let world = &guard.world;
     let now = chrono::Utc::now();
     let context = yunxi_core::WorldSnapshotContext::new(now).with_conversation(conversation_id);
     let snapshot = world.snapshot_for(&context).ok()?;
@@ -1526,21 +1514,13 @@ pub(crate) fn conversation_world_summary(
 /// full live state (all scenes / hosts / situations), not merely an
 /// empty-context snapshot.
 pub(crate) fn world_status_text() -> String {
-    // 关掉之后运行时对象还留在内存里（它是 OnceLock / 静态），但状态命令不该拿这份
-    // 陈旧数据糊弄人：`enabled=false` 就是"没在跑"。
-    if !world_config().enabled() {
-        return "World Model v4 状态\nWorld Model 未启用".to_owned();
-    }
     let guard = WORLD_RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = guard.as_ref() else {
-        return "World Model v4 状态\nWorld Model 未启用".to_owned();
-    };
-    render_world_status(&runtime.world, chrono::Utc::now())
+    render_world_status(&guard.world, chrono::Utc::now())
 }
 
-/// Pure renderer (unit-testable without the config-gated runtime).
+/// Pure renderer (unit-testable without the shared runtime).
 fn render_world_status(world: &WorldModel, now: chrono::DateTime<chrono::Utc>) -> String {
     use yunxi_core::SituationStatus;
     let shadow = if world_config().shadow_mode() {
@@ -1667,10 +1647,9 @@ mod tests {
     }
 
     #[test]
-    fn disabled_config_is_a_noop() {
+    fn world_model_is_always_live() {
         let _guard = serial();
         reset_for_tests();
-        // Config default: enabled=false → nothing stored.
         record_observation(
             WorldScope::Global,
             ObservationKind::SystemState,
@@ -1678,7 +1657,8 @@ mod tests {
             "build passed",
             None,
         );
-        assert!(status_summary().is_none());
+        assert!(status_summary().is_some());
+        assert!(!world_status_text().contains("未启用"));
     }
 
     #[test]
@@ -1861,9 +1841,10 @@ mod tests {
     }
 
     #[test]
-    fn interruption_guard_is_zero_when_disabled() {
+    fn interruption_guard_is_zero_when_influence_is_disabled() {
         let _guard = serial();
-        // Default config: enabled=false → guard is inert.
+        // Default config keeps behavioral influence disabled, even though the
+        // World Model itself is always live.
         assert_eq!(interruption_guard(yunxi_core::ConversationId::new()), 0.0);
     }
 

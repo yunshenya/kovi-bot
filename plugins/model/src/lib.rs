@@ -908,23 +908,18 @@ async fn main() {
             world_sensors::start_scheduler(world_sensor_bot).await;
         });
 
-        // World Model v4 persistence loop (gated internally by
-        // `world_model.enabled` + `persist`; never blocks chat).
+        // World Model v4 is always live. Persistence is a separate storage
+        // policy and never blocks chat.
         kovi::tokio::spawn(async move {
             yunxi::world_model::persistence_loop().await;
         });
 
-        // Shadow-mode World Model runtime status (observability only; the
-        // runtime itself is fed from inbound events and world facts).
+        // World Model runtime status (observability only; the runtime itself
+        // is fed from inbound events and world facts).
         {
             let world_model = config::get().world_model().clone();
             println!(
-                "[INFO] World Model v4 {}（shadow_mode={}）",
-                if world_model.enabled() {
-                    "已启用"
-                } else {
-                    "关闭"
-                },
+                "[INFO] World Model v4 已启用（shadow_mode={}）",
                 world_model.shadow_mode()
             );
         }

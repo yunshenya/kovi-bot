@@ -657,18 +657,10 @@ cooldown_secs = 600
 # watch = true
 # importance = 60
 
-# World Model v4 运行时（影子模式；默认关闭，开启后也只记录状态，
-# 绝不阻塞/改变回复）：观察/情境/场景的进程内状态 + 可选的 Postgres
-# 持久化（重启恢复、数据删除联动）。持久化表按需创建（additive），
-# 其余组件不受影响。
+# World Model v4 是认知运行时的必选模块：观察/情境/场景始终在进程内维护，
+# 并在数据库可用时初始化 additive 持久化表。是否落盘、是否注入回复、是否影响
+# 行为分别由下面三个策略控制，不再提供关闭整个 World Model 的总开关。
 [world_model]
-# **总开关**。false = 整个世界模型不运行：不建持久化表、不恢复、不记录任何观察
-# （所有记录都走 `with_world`，它第一件事就是看这个开关），两处 soft-signal 日志
-# 也不会打。默认 false 的理由是"新部署不改行为"（v4 §215）。
-#
-# 反过来，改成 false 也**不是**"只是关掉文案"——它会让世界模型彻底停摆，
-# 连带 `persist`（文档写明 enabled=false 时忽略）与数据删除联动一起失效。
-enabled = true
 # 只影响两处**文案**：启动那行 "World Model v4 ...（shadow_mode=...）" 与
 # #world-status 里的 "shadow=true"。全仓只有这两个消费点，且都只是拼字符串——
 # 它**不门控任何行为**，true/false 都不改变世界模型做什么。

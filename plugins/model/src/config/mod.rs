@@ -593,6 +593,15 @@ autonomous_conversation_group_max_turns = 1
         );
     }
 
+    #[test]
+    fn removed_world_model_enable_switch_is_reported_as_unknown() {
+        assert_eq!(
+            unknown_keys_in_source("[world_model]\nenabled = false\n"),
+            vec!["world_model.enabled".to_string()],
+            "World Model 是必选模块，旧总开关必须被明确报为未知键"
+        );
+    }
+
     /// 对**仓库里那份真实 bot.conf.toml** 跑一遍：它历史上就有错位键
     /// （`push_probability_percent` 写在 `[model]` 段），正好当正样本。
     /// 这条同时是"本地配置与结构体不漂移"的回归检查。

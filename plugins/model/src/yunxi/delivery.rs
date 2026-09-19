@@ -353,8 +353,7 @@ impl QqActionAdapter {
 
     /// 主动接触发出去之前，让世界模型影子模拟一次（不影响发送）。
     fn simulate_reach_out_delivery(&self) {
-        if crate::config::get().world_model().enabled()
-            && let Ok(host) = yunxi_core::HostId::new("qq")
+        if let Ok(host) = yunxi_core::HostId::new("qq")
             && let Some(batch) = crate::yunxi::world_model::simulate_delivery(&host)
         {
             kovi::log::debug!(

@@ -107,7 +107,8 @@ static GAG_STORE: OnceLock<Arc<PostgresGagStore>> = OnceLock::new();
 /// 群级降温压力（"这个群还欢迎她主动开口吗"）：只降未点名插话的频率，
 /// 默认只影子观察（`silence.group_cooling_enabled = false`）。
 static GROUP_COOLING_STORE: OnceLock<Arc<PostgresGroupCoolingStore>> = OnceLock::new();
-/// World Model v4 persistence store (None until `world_model.enabled`).
+/// World Model v4 persistence store. It is initialized with the rest of the
+/// mandatory cognitive stores when PostgreSQL is available.
 static WORLD_MODEL_STORE: OnceLock<Arc<world_model_store::PostgresWorldModelStore>> =
     OnceLock::new();
 static DELIVERY_LEDGER: OnceLock<Arc<PostgresDeliveryLedger>> = OnceLock::new();
@@ -216,9 +217,9 @@ pub(crate) async fn initialize_database() -> Result<()> {
         store.initialize_schema().await?;
         let _ = MEMORY_TRACE_STORE.set(store);
     }
-    // World Model v4 persistence: additive tables, only when the feature is
-    // enabled (shadow/disabled deployments never touch these tables).
-    if crate::config::get().world_model().enabled() && WORLD_MODEL_STORE.get().is_none() {
+    // World Model v4 persistence: additive tables initialized with the rest
+    // of the mandatory cognitive stores.
+    if WORLD_MODEL_STORE.get().is_none() {
         let store = Arc::new(world_model_store::PostgresWorldModelStore::new(
             pool.clone(),
         ));
@@ -2182,11 +2183,9 @@ mod erasure_tests {
         use std::sync::Arc;
         use yunxi_core::world_model::{ObservationKind, ObservationSource, WorldScope};
 
-        // 世界模型要打开才会走 with_world / persist / restore。
         let previous_config = crate::config::get();
-        let world_config =
-            crate::config::validate_candidate("[world_model]\nenabled = true\npersist = true\n")
-                .expect("候选配置应合法");
+        let world_config = crate::config::validate_candidate("[world_model]\npersist = true\n")
+            .expect("候选配置应合法");
         let _serial = crate::config::config_test_lock();
         crate::config::install(world_config).expect("应安装测试配置");
         super::world_model::reset_for_tests();
@@ -2663,78 +2662,42 @@ mod erasure_tests {
     }
 }
 
-/// `[world_model] enabled` 是**总开关**，不是文案开关。这条把它钉住。
-///
-/// 起因：`bot.conf.example.toml` 那句注释把这个开关描述成"只影响两处文案、不门控任何
-/// 行为"——那句话其实描述的是 `shadow_mode`（它确实只往两处状态行拼 `shadow=true`），
-/// 但被写在了 `enabled` 这一行下面。照那句话去删门控，就会把总开关拆掉。这里用行为
-/// 断言代替注释：关掉之后无论怎么记录都不该有运行时状态，打开之后同一条记录必须进去。
+/// World Model 是认知运行时的必选模块，不再有总开关。行为影响仍由
+/// `reply_context` / `influence_mode` 独立控制。
 #[cfg(test)]
-mod world_model_gating_tests {
+mod world_model_mandatory_tests {
     use yunxi_core::world_model::{ObservationKind, ObservationSource, WorldScope};
-
-    fn install_world_model_enabled(enabled: bool) {
-        let source = format!("[world_model]\nenabled = {enabled}\n");
-        let candidate = crate::config::validate_candidate(&source).expect("候选配置应合法");
-        let _serial = crate::config::config_test_lock();
-        crate::config::install(candidate).expect("应安装测试配置");
-    }
 
     fn record_one_probe_observation() {
         super::world_model::record_observation(
             WorldScope::Global,
             ObservationKind::SystemState,
             ObservationSource::SystemState,
-            "总开关测试用的观察",
+            "强制启用测试用的观察",
             None,
         );
     }
 
-    /// 需要改全局配置，所以和其它配置类集成用例一样按 `--ignored --exact` 单独跑
-    /// （`ci.yml` 里点名列了它）。它不需要数据库。
     #[test]
-    #[ignore = "mutates the process-global config; run via --ignored --exact"]
-    fn disabled_world_model_records_nothing() {
-        let previous = crate::config::get();
-
-        install_world_model_enabled(false);
+    fn world_model_records_without_an_enable_switch() {
         super::world_model::reset_for_tests();
         record_one_probe_observation();
         assert!(
-            super::world_model::status_summary().is_none(),
-            "enabled=false 时不该存在任何世界模型运行时状态"
-        );
-
-        // 状态命令不该拿内存里那份陈旧数据糊弄人。
-        assert!(
-            super::world_model::world_status_text().contains("未启用"),
-            "enabled=false 时 #world-status 应报未启用，而不是渲染旧快照"
-        );
-
-        // 反面对照：证明上面不是"记录入口本身坏了"。
-        install_world_model_enabled(true);
-        super::world_model::reset_for_tests();
-        record_one_probe_observation();
-        assert!(
-            super::world_model::status_summary().is_some(),
-            "enabled=true 时同一条观察必须被记下来"
+            super::world_model::status_summary()
+                .is_some_and(|summary| summary.contains("observations=1")),
+            "World Model 必须始终记录观察"
         );
         assert!(
             !super::world_model::world_status_text().contains("未启用"),
-            "enabled=true 时状态命令应渲染真实状态"
+            "#world-status 必须始终渲染真实状态"
         );
-
-        // 热关之后持久化不能再写盘：这正是原先漏掉的那一处（store 是启动时建的
-        // OnceLock，热关拆不掉它，脏标记也还在）。真正的写盘分支在持久化函数里，
-        // 所以把它的前置条件抽成纯函数来钉。
         assert!(
             !super::world_model::should_persist(false, true),
-            "关掉之后即使脏也不该写盘"
+            "persist=false 时即使脏也不该写盘"
         );
         assert!(super::world_model::should_persist(true, true));
         assert!(!super::world_model::should_persist(true, false));
 
         super::world_model::reset_for_tests();
-        crate::config::install(previous).expect("应还原配置");
     }
 }

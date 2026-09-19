@@ -104,14 +104,14 @@ jobs:
       - name: Run deterministic concurrency tests
         run: cargo test -p model --features integration-tests --test boundary_integration --locked
 
-      # `[world_model] enabled` 是总开关（关掉就整个世界模型不跑）。它需要改进程级配置，
-      # 所以单独跑一次，避免和并行用例互相看见对方的配置。
-      - name: Run world-model gating test
+      # World Model 是认知运行时的必选模块。这条钉住"没有 enable 开关也始终记录"，
+      # 避免后续重构又把它退回可选旁路。
+      - name: Run mandatory world-model test
         run: >-
-          ./scripts/ci-assert-tests-ran.sh yunxi::world_model_gating_tests::disabled_world_model_records_nothing
+          ./scripts/ci-assert-tests-ran.sh yunxi::world_model_mandatory_tests::world_model_records_without_an_enable_switch
           cargo test -p model --lib --locked
-          yunxi::world_model_gating_tests::disabled_world_model_records_nothing
-          -- --ignored --exact
+          yunxi::world_model_mandatory_tests::world_model_records_without_an_enable_switch
+          -- --exact
 
       # 表情包素材库的端到端：真配置 + 真目录 + 真字节，钉住"她到底会发出去哪几个
       # 字节"（image 段 + `base64://`）。同样需要改进程级配置，所以也单独跑一次。

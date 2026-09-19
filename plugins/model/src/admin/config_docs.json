@@ -881,10 +881,6 @@
     "world_model.activity_window_secs": {
       "doc": "Group activity window used for the social scene bump (seconds)."
     },
-    "world_model.enabled": {
-      "doc": "总开关，见类型文档：false 时记录、持久化、恢复、数据删除联动全都不运行。",
-      "hint": "**总开关**。false = 整个世界模型不运行：不建持久化表、不恢复、不记录任何观察 （所有记录都走 `with_world`，它第一件事就是看这个开关），两处 soft-signal 日志 也不会打。默认 false 的理由是\"新部署不改行为\"（v4 §215）。 反过来，改成 false 也**不是**\"只是关掉文案\"——它会让世界模型彻底停摆， 连带 `persist`（文档写明 enabled=false 时忽略）与数据删除联动一起失效。"
-    },
     "world_model.influence_mode": {
       "doc": "Behavioral influence: \"disabled\" (default) or \"active\". When active, the world's interruption cost can suppress unaddressed group speech (v4 §103, §197). Keep shadow-observed before enabling.",
       "hint": "行为级开关：disabled（行为零影响）/ active（世界 interruption cost >0.7 时抑制未点名群聊插话；请先观察 shadow 指标再开启）"
@@ -896,7 +892,7 @@
       "doc": "TTL (seconds) applied to observations derived from chat world facts."
     },
     "world_model.persist": {
-      "doc": "Persist the in-memory World Model to Postgres (restart recovery, v4 §130). Requires a configured database; ignored when `enabled=false`."
+      "doc": "Persist the always-on in-memory World Model to Postgres (restart recovery, v4 §130). Requires a configured database."
     },
     "world_model.persist_interval_secs": {
       "doc": "Persistence write interval (seconds)."
@@ -962,7 +958,7 @@
     "qq_voice": "芸汐主动发语音消息的配置。 复用通话功能那套本机 TTS 服务（sherpa-onnx，只监听回环），把模型决定用语音 说出来的回复合成成音频，再交给 NapCat 以 QQ 语音消息发出。默认关闭。",
     "reminders": "持久化提醒任务配置。",
     "server_config": "服务器配置结构体 包含连接AI模型服务器所需的配置信息",
-    "world_model": "World Model v4 runtime config (plugins/model side). Follows the blueprint's feature-flag shape (v4 §215/§216). The flag that carries the risk is [`Self::enabled`] — it is the master switch: - `enabled = false`（默认）：整个世界模型不运行。不建持久化表、不恢复、不记录任何 观察（所有记录都走 `with_world`，它第一件事就是看这个开关）。 - `enabled = true`：开始记录观察/情境/场景。**行为仍然不变**，因为会改变聊天行为的 是 [`Self::reply_context`] 与 [`Self::influence_mode`]，两者默认都是 `\"disabled\"`。 注意 [`Self::shadow_mode`] **不门控任何行为**：全仓只有两个消费点（启动日志与 `#world-status`），都只是往状态行里拼一个 `shadow=true` 字样。别把\"影子模式 = 安全\" 的保证寄托在它身上——真正拦住行为的是上面那两个 `*_mode`。",
+    "world_model": "World Model v4 是认知运行时的必选模块，始终维护观察、情境、场景与预测状态，不提供总开关。这里仅配置持久化策略与行为投影：persist 控制是否落盘，reply_context 控制是否把有界世界摘要注入回复，influence_mode 控制是否让世界状态影响执行门控。shadow_mode 只影响状态文案，不门控运行时。",
     "world_sensors": "World-sensor framework config. Additive and disabled by default so it never disturbs the normal chat deployment. When enabled, a bounded background scheduler polls each configured sensor and, on a meaningful state change, feeds a durable world fact (and, when watched, a surfaceable open loop) into the core via `observe_world_fact`."
   }
 }

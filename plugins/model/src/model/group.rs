@@ -649,8 +649,8 @@ pub(crate) async fn group_message_event_after_ingress(
     // `classify_group` 里判给 Core、走不到这个 Host 入口，所以已经上移到两条路
     // 共同的入站点（`lib.rs` 的 `record_group_target_experience`）。不要在这里
     // 加回来：那会让 Host 路重复记账，而 Core 路继续漏。
-    // Shadow-mode World Model social scene feed: deterministic, no model
-    // call, no reply influence (v4 §145–146). No-op when disabled.
+    // World Model social scene feed: deterministic, no model call. Behavioral
+    // influence remains separately controlled by `influence_mode`.
     // 影子作用域 id 走 `ShadowScope`（`yunxi/world_model.rs`）这一个入口：
     // 擦除侧按同一个确定性 UUIDv5 删，就地拼种子会让擦除一条也删不到。
     let shadow_group = crate::yunxi::world_model::ShadowScope::Group(group_id).conversation_id();
@@ -661,12 +661,9 @@ pub(crate) async fn group_message_event_after_ingress(
         vec![shadow_member],
         locally_addressed,
     );
-    // R4 shadow soft signal: read the world back and log what an Executive
-    // would see. Log only — the behavioral wiring stays disabled until the
-    // shadow metrics are reviewed (v4 §217).
-    if crate::config::get().world_model().enabled()
-        && let Some(summary) = crate::yunxi::world_model::conversation_world_summary(shadow_group)
-    {
+    // Read the world back and log what an Executive would see. Log only;
+    // actual behavioral influence stays behind `influence_mode` (v4 §217).
+    if let Some(summary) = crate::yunxi::world_model::conversation_world_summary(shadow_group) {
         kovi::log::debug!("[YUNXI_WORLD] soft_signal {}", summary.render());
     }
     // Behavioral gate (v4 §103/§197): when influence_mode=active and the
