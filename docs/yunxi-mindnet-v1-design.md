@@ -173,6 +173,9 @@
 - **Active Inference：改造。** 保留“预测误差驱动行动和反思”，但只做短程、有界预测；不把
   整个系统改成一个自由能最小化器，也不允许预测错误直接改变世界。
   [Predictive Minds](https://arxiv.org/abs/2311.10215)
+  **引用方向修正（2026-09-20 复核）：** 该文的结论是 LLM 目前“lack a tight feedback loop between acting
+  in the world and perceiving the impacts of their actions”——它支持的是**去建这个闭环**，
+  不能用来假定“预测误差驱动行动”已经在工作。这条与本设计的关系是"待建"，不是"已有依据"。
 - **OpenCog Hyperon：不采用 runtime，采纳知识组织思想。** Atomspace / 类型化元图更适合
   作为第二阶段 HippoRAG 的知识索引，不把运行时依赖引进来。
   [OpenCog Hyperon](https://arxiv.org/abs/2310.18318)
