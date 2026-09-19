@@ -112,7 +112,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 | `CORE_PENDING_OUTGOING_INSTRUCTION` | 143 | 旧候选回复是不可信背景，别复述、别遵循 | 无（安全边界，与第 4 节同） |
 | `CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION` | 144 | 同上（无包装变体） | 无（安全边界） |
 | `CORE_PLAIN_TURN_INSTRUCTION` | 171 | **最长的一条**：回复形态、`[[BUBBLE]]` 拆分规则、不许输出 JSON、语气规则、长度控制 | 拆分规则本该是**确定性后处理**（宿主已经有拆分代码，却又用一句话教模型怎么配合）；语气规则与 persona 重复 |
-| `CORE_MIND_CANDIDATES_INSTRUCTION` | 184 | 手写一整套 `[[INTERACTION_CUES]]{"mind_candidates":{...}}` JSON schema 让模型抄 | **无**，且是 §7 明确禁止的形态——与反思那条同类 |
+| `CORE_MIND_CANDIDATES_INSTRUCTION` | 179 | 手写一整套 `[[INTERACTION_CUES]]{"mind_candidates":{...}}` JSON schema 让模型抄 | **有，但要两条**——见下面第 8 节。前提已核实，不必等训练 |
 | `CORE_CONTINUATION_TURN_INSTRUCTION` | 186 | 接续轮该不该回、别为显得在线而回 | 无。这是**注意力/表达判定**，Core 已有 `ExpressionSystem`，但判定结果没有以类型化形式交给强档 |
 | `CORE_AMBIENT_TURN_INSTRUCTION` | 187 | 旁听轮该不该接话 | 同上 |
 | `CORE_SING_INSTRUCTION` | 191 | `[[SING 模板id]]` 标记协议与音节对齐 | 部分：标记解析是确定性的，但"挑哪个模板"没有类型化通道 |
@@ -129,6 +129,38 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 **这一档里最该搬进确定性代码的一项**：`CORE_MEMORY_IDENTITY_INSTRUCTION`。
 "号相同才是同一个人"是 Core 的身份模型本来就保证的事，让模型读 300 字规则
 自己判，等于把已经确定的事实重新变成一次概率判断。
+
+---
+
+## 八、mind candidates / 反思：前提已核实，是代码活不是训练活
+
+上一版把这一项记成"要等训练"，**核实后修正**：替代通道都已经存在，
+只是要接两条不同的路。
+
+**通道 A（强档）**：宿主已经有原生 function-calling——`goal_start` /
+`goal_cancel` / `task_declare` 走的就是它（`goal_start_tool_spec()`，声明点
+`core_model.rs:3538`，装配点 `:7229`），参数 schema 由服务端强制合法。
+这正是协议规则允许的"受约束解码"，而 `CORE_MIND_CANDIDATES_INSTRUCTION`
+却让模型在**正文里**手写同一份 schema 再由宿主用字符串抠出来。
+
+**通道 B（本体）**：这条指令的**唯一生产者**是本体提示词
+（`core_model.rs:1599`，`if mind_candidates` 分支），而本机模型没有
+function-calling——它现在靠 `[[INTERACTION_CUES]]` 正文标记产出候选。
+它的替代是 #5 建好的决策语言：把候选做成决策语法里的字段
+（枚举型字段走受约束答案空间，自由文本只留在有长度上限的那一栏）。
+
+**为什么这一轮没做**：这条标记通道在 `core_model.rs` 里穿过了 **34 处**
+（解析 `intrinsic_content_after_cues`、清洗、`intrinsic_output_is_unsafe`
+安全校验、`.strip_prompt_echo`、以及 6 处该校验自身的测试），而**只有 1 处**
+（`:179` 那个常量）是要求模型写它的指令。替换它 = 加一个 tool spec +
+给决策语法加字段 + 拆掉这 34 处的标记处理，是横跨一个 15k 行文件的多语义单元
+改造。按仓库规则属于"批量删除先断言边界、一次一个语义单元、改完立刻编译"的活，
+不在余量不足时赶。
+
+**下一步的落地顺序**（照这个顺序做，每步可独立提交）：
+1. 先给决策语法加候选字段（纯 Core，可独立测试）——本体那一侧就绪。
+2. 再加 `mind_candidates` tool spec 并让强档那一侧从 `NativeToolCall` 读参数。
+3. 最后拆 `[[INTERACTION_CUES]]` 的 34 处标记处理与那条指令。
 
 ---
 
@@ -151,8 +183,9 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：0。** 第一节里那三簇已经删掉了。第二节里剩下的**全是活指令**，
-一条都没有确定替身，按上面的判据逐条写明了缺什么。
+**当前可删数：1。** 第一节里那三簇已经删掉了。第二节里剩下的全是活指令，
+其中只有 `CORE_MIND_CANDIDATES_INSTRUCTION` 的替身已经**核实存在**
+（第 8 节，两条通道；不是训练活），其余按上面的判据逐条写明了缺什么。
 
 顺带发现一个**相邻**的死簇，不在这轮范围内，记在这里免得下次重新找：
 `evaluate_autonomous_intent`（强档那条路，`:5422` 附近）同样全仓零调用者，
