@@ -42,13 +42,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 use yunxi_core::{
-    ActionCapability, ActionScope, AttachmentKind, AttentionDisposition, CognitiveIntent,
-    ConversationId, ConversationKind, ConversationTurnDirective, DecisionDisposition, DecisionPlan,
-    EventType, IdentityStoreError, InteractionCues, IntrinsicGenerationControl, MessageContent,
-    MessageId, MindDecisionProjection, MindDecisionReference, MindInfluenceMode, ModelBackend,
-    ModelBackendError, ModelBackendFuture, PersonId, PlannerInput, ProactiveMotive,
-    StateUpdateProposal, TextInferenceRequest, ToolNotificationPolicy, VisionInferenceRequest,
-    WorldEventKind,
+    ActionCapability, ActionScope, AttachmentKind, AttentionDisposition, BeliefNature,
+    CognitiveIntent, ConversationId, ConversationKind, ConversationTurnDirective,
+    DecisionDisposition, DecisionPlan, EventType, IdentityStoreError, InteractionCues,
+    IntrinsicGenerationControl, MessageContent, MessageId, MindDecisionProjection,
+    MindDecisionReference, MindInfluenceMode, ModelBackend, ModelBackendError, ModelBackendFuture,
+    PersonId, PlannerInput, ProactiveMotive, StateUpdateProposal, TextInferenceRequest,
+    ToolNotificationPolicy, VisionInferenceRequest, WorldEventKind,
 };
 
 const FALLBACK_ROUTE_CAPACITY: usize = 256;
@@ -181,7 +181,7 @@ const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮�
 /// 模型猜不到字段名。两条硬约束都对应解析器：整块必须在正文最前面（`parse_core_response`
 /// 要求 `starts_with`）、键名一个字都不能错——`CoreInteractionCues` 是
 /// `deny_unknown_fields`，多一个键整块作废（连同一块里的情绪线索一起丢）。
-const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下新的看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就整段省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"一句话看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选必须写在 mind_candidates 里面。其他字段同样放进去：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity（后两个各一句话）。键名不能改也不能加，多写整块作废；[[STICKER 标签]] 排在它后面；它不展示给任何人，正文里也别提。";
+const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选写在 mind_candidates 里。其他字段：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity。belief 可加 nature:\"fact\"（可判真伪的判断，不写即立场）。键名不能改也不能加，多写整块作废；[[STICKER 标签]] 排在它后面；不展示给任何人，正文别提。";
 /// 接续回合的可见回复契约：可以回，也可以不回；只有具体的新内容值得占一条消息。
 const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
 const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。";
@@ -1382,6 +1382,12 @@ struct CoreMindInterestCandidate {
 struct CoreMindBeliefCandidate {
     proposition: String,
     confidence_delta_milli: i32,
+    /// 可选：`"fact"` 表示这条是**能被证据判真伪**的判断；缺省或别的值都是立场。
+    ///
+    /// `deny_unknown_fields` 让这个字段必须在这里声明——不声明的话模型一写
+    /// `nature`，**整份** `mind_candidates` 都会解析失败（不是只丢这一条）。
+    #[serde(default)]
+    nature: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1921,6 +1927,10 @@ fn parse_mind_candidates(value: Option<serde_json::Value>) -> MindCandidates {
                         MAX_MIND_CANDIDATE_TEXT_CHARS,
                     )?,
                     confidence_delta: candidate.confidence_delta_milli as f32 / 1_000.0,
+                    nature: match candidate.nature.as_deref() {
+                        Some("fact") => BeliefNature::Fact,
+                        _ => BeliefNature::Stance,
+                    },
                 })
             }
             None => None,
@@ -8903,10 +8913,10 @@ fn visible_reply_state_updates(event: &WorldEventKind) -> Vec<StateUpdateProposa
 mod tests {
     use super::tool_access;
     use super::{
-        BoundedCache, BoundedRouteCache, CALL_TOOL_NAME, CORE_ADDRESSED_GAP_MAX_WAIT_MS,
-        CORE_AMBIENT_TURN_INSTRUCTION, CORE_AUTONOMOUS_INTENT_PROTOCOL,
-        CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION, CORE_BUBBLE_MARKER,
-        CORE_CONTINUATION_TURN_INSTRUCTION, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
+        BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,
+        CORE_ADDRESSED_GAP_MAX_WAIT_MS, CORE_AMBIENT_TURN_INSTRUCTION,
+        CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
+        CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
         CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_MEMORY_CONTEXT_PREFIX,
         CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
         CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
@@ -10214,6 +10224,48 @@ mod tests {
                 .as_ref()
                 .map(|candidate| candidate.confidence_delta),
             Some(0.1)
+        );
+    }
+
+    /// **`nature` 是这条 sidecar 允许的唯一新增键，其它未知键照旧整块作废。**
+    ///
+    /// 外层是 `deny_unknown_fields`：`nature` 若不在 `CoreMindBeliefCandidate` 上声明，
+    /// 模型写一次就会让**整块** `mind_candidates`（连同情绪线索）解析失败。
+    #[test]
+    fn a_belief_candidate_may_declare_itself_a_fact() {
+        let declared = parse_core_response(
+            r#"[[INTERACTION_CUES]]{"mind_candidates":{"belief":{"proposition":"这个库用 GPL 授权","confidence_delta_milli":120,"nature":"fact"}}}[[/INTERACTION_CUES]]知道了。"#,
+        );
+        assert_eq!(declared.content, "知道了。");
+        assert_eq!(
+            declared
+                .mind_candidates
+                .belief
+                .as_ref()
+                .map(|candidate| candidate.nature),
+            Some(BeliefNature::Fact),
+            "nature 必须能穿过 deny_unknown_fields 那一层"
+        );
+
+        let omitted = parse_core_response(
+            r#"[[INTERACTION_CUES]]{"mind_candidates":{"belief":{"proposition":"我认为慢一点更好","confidence_delta_milli":120}}}[[/INTERACTION_CUES]]知道了。"#,
+        );
+        assert_eq!(
+            omitted
+                .mind_candidates
+                .belief
+                .as_ref()
+                .map(|candidate| candidate.nature),
+            Some(BeliefNature::Stance),
+            "不写 nature 就是立场"
+        );
+
+        let extra = parse_core_response(
+            r#"[[INTERACTION_CUES]]{"mind_candidates":{"belief":{"proposition":"我认为慢一点更好","confidence_delta_milli":120,"extra":true}}}[[/INTERACTION_CUES]]知道了。"#,
+        );
+        assert!(
+            extra.mind_candidates.belief.is_none(),
+            "别的未知键仍然整块作废——这条防线不该被 nature 松动"
         );
     }
 

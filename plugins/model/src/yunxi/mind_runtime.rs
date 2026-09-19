@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use yunxi_core::{
     AgendaItemId, AgendaOperation, AgendaSource, AgendaSubject, AgendaUpdateProposal, Belief,
-    BeliefId, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
+    BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
     ConsolidationConfig, ConsolidationError, CuriosityId, CuriosityItem, CuriosityStatus, Episode,
     EpisodeId, EventId, EventPriority, EventScope, EvidenceKind, EvidencePolarity, EvidenceRef,
     Goal, GoalState, GoalStore, Interest, InterestOperation, InterestUpdateProposal, Memory,
@@ -179,6 +179,8 @@ pub(crate) struct MindInterestCandidate {
 pub(crate) struct MindBeliefCandidate {
     pub proposition: String,
     pub confidence_delta: f32,
+    /// 见 [`BeliefNature`]：模型没说就是立场。
+    pub nature: BeliefNature,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1805,6 +1807,7 @@ impl MindRuntime {
                 source: BeliefSource::Inference,
                 evidence_refs: vec![evidence],
                 valid_until: None,
+                nature: candidate.nature,
             });
         }
         let preference_candidate = match pending.candidates.preference {
@@ -3653,6 +3656,12 @@ struct StanceCandidate {
     /// 两个出口分开，以后才不会有人顺手把两者混在一起。
     note: Option<String>,
     confidence_milli: i32,
+    /// 这条新命题是评价性立场还是**事实性判断**（可被证据判真伪）。
+    ///
+    /// 只有 `form` / `change` 用得上：它们造新看法。`reinforce` / `challenge` /
+    /// `retract` 打在已有看法上，nature 一律以已存的那条为准
+    /// （`Consolidation::prepare_belief`），模型在这几条上说什么都不作数。
+    nature: BeliefNature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3703,10 +3712,14 @@ fn stance_formation_messages(
 立场最多 3 条，相处结论最多 2 条。\n\
 每条的形式：\n\
 {\"kind\":\"form\",\"proposition\":\"我认为……\",\"confidence_milli\":120}\n\
+{\"kind\":\"form\",\"proposition\":\"……是可验证的事实\",\"nature\":\"fact\",\"confidence_milli\":120}\n\
 {\"kind\":\"reinforce\",\"target\":\"某条已有看法的原文\",\"confidence_milli\":80}\n\
 {\"kind\":\"challenge\",\"target\":\"某条已有看法的原文\",\"confidence_milli\":100}\n\
 {\"kind\":\"change\",\"target\":\"你原来那条看法的原文\",\"proposition\":\"我认为……（以前我觉得……）\",\"confidence_milli\":150}\n\
 {\"kind\":\"relation\",\"target\":\"某个人的显示名或 QQ 号\",\"note\":\"你观察到这个人怎么对你\",\"confidence_milli\":100}\n\
+nature 只在 form/change 上可选，不写就是 stance。**分清楚**：stance 是你怎么想\
+（别人不同意不改变它）；fact 是能被证据判真伪的判断（别人给出反证时你会改）。\
+拿不准、或者这只是你的偏好，就不要写 nature。\n\
 含义：form 是这段经历让你有了新看法；reinforce 是某条看法又被印证；\
 challenge 是**有人不同意**某条看法——只表示有人反对，不代表你改变看法；\
 change 是**你自己真的改主意了**（想清楚了或被论据说服）；\
@@ -3806,6 +3819,13 @@ fn parse_stance_candidate(item: &serde_json::Value) -> Option<StanceCandidate> {
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(100)
         .clamp(0, 200) as i32;
+    // `nature` **认不出就按立场算，不丢这条候选**：立场正是加这个维度之前唯一的
+    // 策略，所以一个拼错的值只会退回既有行为，而丢候选会白扔一次模型判断。
+    // （`kind` 那边是相反的取舍——认不出的操作没法执行，只能丢。）
+    let nature = match item.get("nature").and_then(|value| value.as_str()) {
+        Some("fact") => BeliefNature::Fact,
+        _ => BeliefNature::Stance,
+    };
     // form/change 必须给出新命题；reinforce/challenge 必须给出目标；
     // relation 必须同时给出"谁"和"她观察到了什么"——只有一半的结论没有意义。
     match kind {
@@ -3823,6 +3843,7 @@ fn parse_stance_candidate(item: &serde_json::Value) -> Option<StanceCandidate> {
         target,
         note,
         confidence_milli,
+        nature,
     })
 }
 
@@ -3872,6 +3893,9 @@ fn stance_updates(
                     );
                     updates.push(stance_update(
                         BeliefOperation::Reinforce,
+                        // 打在已有看法上：nature 以已存的那条为准，这里照抄只是为了
+                        // 提案自身自洽——真正生效的是 `prepare_belief` 的裁决。
+                        target.nature(),
                         target.proposition().to_string(),
                         delta,
                         stance_evidence(events, EvidencePolarity::Supports),
@@ -3881,6 +3905,7 @@ fn stance_updates(
                 }
                 updates.push(stance_update(
                     BeliefOperation::Upsert,
+                    candidate.nature,
                     candidate.proposition.clone(),
                     delta,
                     stance_evidence(events, EvidencePolarity::Supports),
@@ -3907,6 +3932,7 @@ fn stance_updates(
                 };
                 updates.push(stance_update(
                     operation,
+                    belief.nature(),
                     belief.proposition().to_string(),
                     delta,
                     stance_evidence(events, polarity),
@@ -3932,6 +3958,7 @@ fn stance_updates(
                 // 所以新命题里通常会保留"以前我觉得……"的痕迹。
                 let mut retired = stance_update(
                     BeliefOperation::Retract,
+                    belief.nature(),
                     belief.proposition().to_string(),
                     delta,
                     stance_evidence(events, EvidencePolarity::Contradicts),
@@ -3943,6 +3970,7 @@ fn stance_updates(
                 updates.push(retired);
                 updates.push(stance_update(
                     BeliefOperation::Upsert,
+                    candidate.nature,
                     candidate.proposition.clone(),
                     delta,
                     stance_evidence(events, EvidencePolarity::Supports),
@@ -4035,6 +4063,7 @@ fn nearest_stance<'a>(proposition: &str, existing: &'a [Belief]) -> Option<&'a B
 
 fn stance_update(
     operation: BeliefOperation,
+    nature: BeliefNature,
     proposition: String,
     confidence_delta: f32,
     evidence_refs: Vec<EvidenceRef>,
@@ -4055,6 +4084,7 @@ fn stance_update(
         source: BeliefSource::Reflection,
         evidence_refs,
         valid_until: None,
+        nature,
     }
 }
 
@@ -4501,6 +4531,42 @@ mod tests {
             r#"[{"kind":"form","proposition":"x","confidence_milli":9999}]"#,
         );
         assert_eq!(extreme[0].confidence_milli, 200);
+    }
+
+    /// **`nature` 得真的有生产者。**
+    ///
+    /// 没有这条，`BeliefNature` 就只是一个没人写的字段：类型、策略、测试全在，
+    /// 而生产路径上永远只会出现缺省值——正是"机制存在但没有生产者"那一类 finding。
+    #[test]
+    fn a_form_candidate_carries_an_optional_fact_nature() {
+        let parsed = parse_stance_candidates(
+            r#"[{"kind":"form","proposition":"这个库用 GPL 授权","nature":"fact"},
+                {"kind":"form","proposition":"显式状态机更可靠"},
+                {"kind":"form","proposition":"拼错的 nature 不该丢整条","nature":"fakt"}]"#,
+        );
+        assert_eq!(parsed.len(), 3, "认不出的 nature 只退回立场，不丢候选");
+        assert_eq!(parsed[0].nature, BeliefNature::Fact);
+        assert_eq!(parsed[1].nature, BeliefNature::Stance, "不写就是立场");
+        assert_eq!(
+            parsed[2].nature,
+            BeliefNature::Stance,
+            "认不出就退回立场，不猜"
+        );
+
+        let updates = stance_updates(
+            &parsed,
+            &[],
+            &[],
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
+        let facts = updates
+            .iter()
+            .filter(|update| update.nature == BeliefNature::Fact)
+            .collect::<Vec<_>>();
+        assert_eq!(facts.len(), 1, "fact 必须一路带到提案上");
+        assert_eq!(facts[0].operation, BeliefOperation::Upsert);
+        assert_eq!(facts[0].proposition, "这个库用 GPL 授权");
     }
 
     #[test]
@@ -5635,6 +5701,7 @@ mod tests {
                         belief: Some(MindBeliefCandidate {
                             proposition: proposition.to_string(),
                             confidence_delta: 0.2,
+                            nature: BeliefNature::Stance,
                         }),
                         ..MindCandidates::default()
                     },
@@ -5666,6 +5733,7 @@ mod tests {
                         belief: Some(MindBeliefCandidate {
                             proposition: proposition.to_string(),
                             confidence_delta: -0.2,
+                            nature: BeliefNature::Stance,
                         }),
                         ..MindCandidates::default()
                     },
