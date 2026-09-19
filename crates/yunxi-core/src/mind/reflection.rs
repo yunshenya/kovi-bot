@@ -1,9 +1,9 @@
 use super::{
     AgendaUpdateProposal, BeliefSource, BeliefUpdateProposal, Episode, EvidenceKind,
-    InterestUpdateProposal, MindReasonTag, MindScope, MindSnapshot, MindValidationError,
-    OpenQuestionUpdateProposal, PreferenceUpdateProposal,
+    InterestUpdateProposal, MindReasonTag, MindScope, MindSnapshot, MindSource,
+    MindValidationError, OpenQuestionUpdateProposal, PreferenceUpdateProposal,
 };
-use crate::{EventId, TraceContext};
+use crate::{EventId, MemoryId, TraceContext};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -30,6 +30,24 @@ pub enum ReflectionTrigger {
 pub enum ReflectionDepth {
     Light,
     Deep,
+}
+
+/// 反思时能看到的一条**记忆**。
+///
+/// 带 id 与来源，所以它可以被**引用为证据**——这正是它与旧的 `Vec<String>` 的区别：
+/// 只有正文的投影无法被引用，于是"这条立场凭的是哪几条记忆"永远追溯不回去，
+/// 上游为它做的三次召回也就白做。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectionMemory {
+    pub memory_id: MemoryId,
+    pub summary: String,
+    /// 这条记忆的来源；`None` = 未知（历史行、手工改过的行）。
+    ///
+    /// 被引用为证据时按 [`evidence_tier_of_memory_source`] 取档次，
+    /// 未知一律走最保守的那一档。
+    ///
+    /// [`evidence_tier_of_memory_source`]: super::belief::evidence_tier_of_memory_source
+    pub source: Option<MindSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,7 +91,7 @@ pub struct ReflectionInput {
     pub depth: ReflectionDepth,
     pub scope: MindScope,
     pub recent_events: Vec<ReflectionEvent>,
-    pub salient_memories: Vec<String>,
+    pub salient_memories: Vec<ReflectionMemory>,
     pub open_loop_summaries: Vec<String>,
     pub goal_summaries: Vec<String>,
     pub mind: MindSnapshot,
@@ -90,8 +108,18 @@ impl ReflectionInput {
                 maximum: MAX_REFLECTION_EVENTS,
             });
         }
+        // 记忆单独校验：它带 id 与来源，不是一串正文投影。
+        if self.salient_memories.len() > MAX_REFLECTION_CONTEXT_ITEMS {
+            return Err(MindValidationError::TooManyItems {
+                field: "reflection memories",
+                length: self.salient_memories.len(),
+                maximum: MAX_REFLECTION_CONTEXT_ITEMS,
+            });
+        }
+        for memory in &self.salient_memories {
+            super::common::validate_summary(memory.summary.clone(), "reflection memories")?;
+        }
         for (field, values) in [
-            ("reflection memories", &self.salient_memories),
             ("reflection open loops", &self.open_loop_summaries),
             ("reflection goals", &self.goal_summaries),
         ] {

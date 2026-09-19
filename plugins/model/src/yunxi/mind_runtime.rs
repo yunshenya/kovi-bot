@@ -19,9 +19,9 @@ use yunxi_core::{
     OpenLoopKind, OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation,
     OpenQuestionStatus, OpenQuestionUpdateProposal, Owner, PlannerInput, Preference,
     PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
-    ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue, ReflectionQueueConfig,
-    ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence, TraceContext, WorldEvent,
-    WorldEventKind,
+    ReflectionEvent, ReflectionInput, ReflectionMemory, ReflectionProposal, ReflectionQueue,
+    ReflectionQueueConfig, ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence,
+    TraceContext, WorldEvent, WorldEventKind,
 };
 
 const MAX_TRACKED_SCOPES: usize = 512;
@@ -117,6 +117,21 @@ fn consolidation_messages(group: &yunxi_core::ConsolidationGroup) -> Vec<crate::
 const MAX_STANCE_PROPOSALS: usize = 3;
 /// 一条立场最多挂几条经历作为根据。
 const MAX_STANCE_EVIDENCE: usize = 3;
+/// 立场形成时最多看几条记忆。
+///
+/// 提示词只看最近 8 条经历，再塞 16 条记忆会把经历挤出窗口。取 6：够覆盖"最近几件
+/// 值得回想的事"，又不至于把那段提示词翻一倍。
+const MAX_REFLECTION_MEMORIES: usize = 6;
+/// 值得进立场提示词的记忆重要度下限（与 `MemoryStore` 的重要度量纲一致）。
+///
+/// 60 是原本就写在这里的口径（此前是行内字面量），现在给它一个名字——它决定哪些
+/// 记忆能被引用为证据，改它等于改证据来源的宽度。
+const MIN_MEMORY_IMPORTANCE_FOR_STANCES: u8 = 60;
+/// 未结事项与目标各最多进提示词几条。
+///
+/// 它们只是背景（"她在等什么、在追什么"），不像记忆那样能被引用为证据，
+/// 所以给得更少：多了只会把 8 条经历和已有看法挤出去。
+const MAX_REFLECTION_CONTEXT_LINES: usize = 4;
 /// 立场形成的输出上限（一句话级别的 JSON）。
 ///
 /// 协议里现在有两种候选（立场 + 相处结论），输出上限跟着抬：截断的数组连 `]` 都没有，
@@ -2250,12 +2265,18 @@ impl MindRuntime {
             },
             scope,
             recent_events: observed.iter().map(|item| item.event.clone()).collect(),
+            // **带 id 与来源，所以这些记忆可以被引用为证据。** 只投影正文的话，
+            // "这条立场凭的是哪几条记忆"永远追溯不回去，上面那三次召回也就白读。
             salient_memories: context
                 .memories
                 .iter()
-                .filter(|memory| memory.importance() >= 60)
-                .take(16)
-                .map(|memory| bounded_summary(memory.content()))
+                .filter(|memory| memory.importance() >= MIN_MEMORY_IMPORTANCE_FOR_STANCES)
+                .take(MAX_REFLECTION_MEMORIES)
+                .map(|memory| ReflectionMemory {
+                    memory_id: memory.id(),
+                    summary: bounded_summary(memory.content()),
+                    source: memory.source(),
+                })
                 .collect(),
             open_loop_summaries: context
                 .open_loops
@@ -2614,6 +2635,7 @@ impl MindRuntime {
             &candidates,
             &existing,
             &input.recent_events,
+            &input.salient_memories,
             now,
             &duplicates,
         );
@@ -3678,6 +3700,12 @@ struct StanceCandidate {
     /// `retract` 打在已有看法上，nature 一律以已存的那条为准
     /// （`Consolidation::prepare_belief`），模型在这几条上说什么都不作数。
     nature: BeliefNature,
+    /// 这条看法凭的是**哪几条记得的事**：`【你还记得的事】`里的编号，已转成 0 基。
+    ///
+    /// 空 = 模型没指明根据，此时退回"按最近的经历算"（也就是一直以来的行为）。
+    /// 越界或重复的编号在解析时就被清掉，解析不了不丢整条候选——看法本身仍然有效，
+    /// 只是证据退回经历那一路。
+    basis: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3711,6 +3739,35 @@ fn stance_formation_messages(
     for event in input.recent_events.iter().rev().take(8) {
         experience.push_str(&format!("- {}\n", candidate_preview(&event.summary)));
     }
+    // **三路上下文从这里开始真的有读者。** 在这之前它们被召回、被投影成字符串、
+    // 然后一路没人看：每个 scope 每次反思白读三次库（见 `load_v1_context`）。
+    //
+    // 记忆带**编号**，模型可以按编号指明"这条看法凭的是哪几件记得的事"，于是
+    // 那些记忆能作为证据落到提案上（`basis`）。未结事项与目标只是背景，不编号、
+    // 也不作为证据——它们是"她在等什么、在追什么"，不是"她凭什么这么想"。
+    let mut memories = String::new();
+    for (index, memory) in input.salient_memories.iter().enumerate() {
+        memories.push_str(&format!(
+            "[{}] {}\n",
+            index + 1,
+            candidate_preview(&memory.summary)
+        ));
+    }
+    let mut pending = String::new();
+    for summary in input
+        .open_loop_summaries
+        .iter()
+        .take(MAX_REFLECTION_CONTEXT_LINES)
+    {
+        pending.push_str(&format!("- {}\n", candidate_preview(summary)));
+    }
+    for title in input
+        .goal_summaries
+        .iter()
+        .take(MAX_REFLECTION_CONTEXT_LINES)
+    {
+        pending.push_str(&format!("- （目标）{}\n", candidate_preview(title)));
+    }
     let mut stances = String::new();
     if existing.is_empty() {
         stances.push_str("（你目前还没有形成任何看法）\n");
@@ -3728,11 +3785,15 @@ fn stance_formation_messages(
 立场最多 3 条，相处结论最多 2 条。\n\
 每条的形式：\n\
 {\"kind\":\"form\",\"proposition\":\"我认为……\",\"confidence_milli\":120}\n\
+{\"kind\":\"form\",\"proposition\":\"我认为……\",\"basis\":[1,3],\"confidence_milli\":120}\n\
 {\"kind\":\"form\",\"proposition\":\"……是可验证的事实\",\"nature\":\"fact\",\"confidence_milli\":120}\n\
 {\"kind\":\"reinforce\",\"target\":\"某条已有看法的原文\",\"confidence_milli\":80}\n\
 {\"kind\":\"challenge\",\"target\":\"某条已有看法的原文\",\"confidence_milli\":100}\n\
 {\"kind\":\"change\",\"target\":\"你原来那条看法的原文\",\"proposition\":\"我认为……（以前我觉得……）\",\"confidence_milli\":150}\n\
 {\"kind\":\"relation\",\"target\":\"某个人的显示名或 QQ 号\",\"note\":\"你观察到这个人怎么对你\",\"confidence_milli\":100}\n\
+basis 只在 form/change 上可选：填【你还记得的事】里那些条目的编号（可以有多个），\
+表示这条看法是凭哪几件记得的事得出的。写了就以它为准，不写就按你最近的经历算。\
+只填你真看过的编号——瞎填的会被丢掉，然后退回按经历算。\n\
 nature 只在 form/change 上可选，不写就是 stance。**分清楚**：stance 是你怎么想\
 （别人不同意不改变它）；fact 是能被证据判真伪的判断（别人给出反证时你会改）。\
 拿不准、或者这只是你的偏好，就不要写 nature。\n\
@@ -3748,7 +3809,10 @@ target 必须与上面列出的某条看法原文完全一致（relation 除外�
 如果你看清的是这个人怎么对你，就用 relation 记一条相处结论；\
 relation 只写你**真的观察到的相处方式**，不写你没法知道的事（他的隐私、他的想法），也不写辱骂和人身攻击；\
 不能凭空编造没发生过的经历；没有值得留下的就输出 []。";
-    let user = format!("【你最近的经历】\n{experience}\n【你目前的看法】\n{stances}");
+    let user = format!(
+        "【你最近的经历】\n{experience}\n【你还记得的事】\n{memories}\n\
+         【你还没放下的事】\n{pending}\n【你目前的看法】\n{stances}"
+    );
     vec![
         crate::model::BotMemory {
             role: Roles::System,
@@ -3835,6 +3899,28 @@ fn parse_stance_candidate(item: &serde_json::Value) -> Option<StanceCandidate> {
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(100)
         .clamp(0, 200) as i32;
+    // `basis`：`【你还记得的事】`里的 1 基编号。写成单个数字也认（模型两种都会写）。
+    // **越界与重复在这里就清掉**：宁可选不出证据，也不能让一个凭空的编号指向别的记忆。
+    let mut basis: Vec<usize> = match item.get("basis") {
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .filter_map(serde_json::Value::as_u64)
+            .filter_map(|value| usize::try_from(value).ok())
+            .collect(),
+        Some(serde_json::Value::Number(value)) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    basis = basis
+        .into_iter()
+        .filter(|value| *value > 0)
+        .map(|value| value - 1)
+        .collect();
+    basis.sort_unstable();
+    basis.dedup();
     // `nature` **认不出就按立场算，不丢这条候选**：立场正是加这个维度之前唯一的
     // 策略，所以一个拼错的值只会退回既有行为，而丢候选会白扔一次模型判断。
     // （`kind` 那边是相反的取舍——认不出的操作没法执行，只能丢。）
@@ -3860,6 +3946,7 @@ fn parse_stance_candidate(item: &serde_json::Value) -> Option<StanceCandidate> {
         note,
         confidence_milli,
         nature,
+        basis,
     })
 }
 
@@ -3875,6 +3962,7 @@ fn stance_updates(
     candidates: &[StanceCandidate],
     existing: &[Belief],
     events: &[ReflectionEvent],
+    memories: &[ReflectionMemory],
     now: DateTime<Utc>,
     duplicates: &std::collections::HashMap<usize, String>,
 ) -> Vec<BeliefUpdateProposal> {
@@ -3914,7 +4002,13 @@ fn stance_updates(
                         target.nature(),
                         target.proposition().to_string(),
                         delta,
-                        stance_evidence(events, EvidencePolarity::Supports),
+                        stance_basis_evidence(
+                            candidate,
+                            memories,
+                            events,
+                            EvidencePolarity::Supports,
+                            now,
+                        ),
                         Some(target),
                     ));
                     continue;
@@ -3924,7 +4018,13 @@ fn stance_updates(
                     candidate.nature,
                     candidate.proposition.clone(),
                     delta,
-                    stance_evidence(events, EvidencePolarity::Supports),
+                    stance_basis_evidence(
+                        candidate,
+                        memories,
+                        events,
+                        EvidencePolarity::Supports,
+                        now,
+                    ),
                     None,
                 ));
             }
@@ -3951,7 +4051,7 @@ fn stance_updates(
                     belief.nature(),
                     belief.proposition().to_string(),
                     delta,
-                    stance_evidence(events, polarity),
+                    stance_basis_evidence(candidate, memories, events, polarity, now),
                     Some(belief),
                 ));
             }
@@ -3977,7 +4077,13 @@ fn stance_updates(
                     belief.nature(),
                     belief.proposition().to_string(),
                     delta,
-                    stance_evidence(events, EvidencePolarity::Contradicts),
+                    stance_basis_evidence(
+                        candidate,
+                        memories,
+                        events,
+                        EvidencePolarity::Contradicts,
+                        now,
+                    ),
                     Some(belief),
                 );
                 // 改主意之后旧的那条要真正退休，否则它永远挂在 active 列表里、
@@ -3989,7 +4095,13 @@ fn stance_updates(
                     candidate.nature,
                     candidate.proposition.clone(),
                     delta,
-                    stance_evidence(events, EvidencePolarity::Supports),
+                    stance_basis_evidence(
+                        candidate,
+                        memories,
+                        events,
+                        EvidencePolarity::Supports,
+                        now,
+                    ),
                     None,
                 ));
             }
@@ -4101,6 +4213,54 @@ fn stance_update(
         evidence_refs,
         valid_until: None,
         nature,
+    }
+}
+
+/// 被引用的**记忆**转成证据。
+///
+/// 可靠度按**这条记忆自己的来源**取（`evidence_tier_of_memory_source`）：用户当面说
+/// 的最硬（0.9），她自己的经历次之（0.7），来源未知的走最保守那一档。这正是
+/// `Memory.source` 这一列存在的理由——没有它就只能一律按最保守的算。
+fn memory_evidence(
+    memories: &[ReflectionMemory],
+    basis: &[usize],
+    polarity: EvidencePolarity,
+    now: DateTime<Utc>,
+) -> Vec<EvidenceRef> {
+    basis
+        .iter()
+        .filter_map(|index| memories.get(*index))
+        .filter_map(|memory| {
+            EvidenceRef::new(
+                EvidenceKind::Memory(memory.memory_id),
+                polarity,
+                yunxi_core::reliability_of(yunxi_core::evidence_tier_of_memory_source(
+                    memory.source,
+                )),
+                now,
+            )
+            .ok()
+        })
+        .collect()
+}
+
+/// 这条看法的证据：**引用了记忆就用记忆，没引用就退回最近的经历**。
+///
+/// 两路不混用。混起来会把同一件事算两遍——记忆本来就是从那些经历里沉淀出来的
+/// （`promoted_memory` / 会话回写），一份根据变两份，正是"同一消息经记忆、摘要、
+/// 反思流转却被算成独立证据"那类问题。
+fn stance_basis_evidence(
+    candidate: &StanceCandidate,
+    memories: &[ReflectionMemory],
+    events: &[ReflectionEvent],
+    polarity: EvidencePolarity,
+    now: DateTime<Utc>,
+) -> Vec<EvidenceRef> {
+    let cited = memory_evidence(memories, &candidate.basis, polarity, now);
+    if cited.is_empty() {
+        stance_evidence(events, polarity)
+    } else {
+        cited
     }
 }
 
@@ -4320,8 +4480,10 @@ fn is_informative_chinese_term(term: &str) -> bool {
 /// **其余事件刻意不进窗口。** 她的 `ActionFailed` / `ActionRejected` / `GoalCompleted`
 /// 之类的载荷是机器标签（`error_category`、裸 `goal_id`），把那些写进反思提示词等于
 /// 把内部实现泄进她的认知；而且反思提示词只看最近 8 条，日常事件会把用户说的话挤出
-/// 窗口。所以 `Experience` 这一档目前**没有生产者**，详见
-/// `reliability_of` 上方的说明。
+/// 窗口。
+///
+/// 所以 `Experience` 这一档**不从这里来**：它走的是记忆那一路——情节升格成的记忆
+/// 带 `MindSource::Experience`，被反思引用为证据时按它取档（见 `memory_evidence`）。
 fn experience_source_for(kind: &WorldEventKind) -> Option<BeliefSource> {
     match kind {
         WorldEventKind::MessageReceived(_) => Some(BeliefSource::Conversation),
@@ -4604,6 +4766,7 @@ mod tests {
             &parsed,
             &[],
             &[],
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4627,6 +4790,7 @@ mod tests {
             ),
             &existing,
             &[],
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4642,6 +4806,7 @@ mod tests {
             ),
             &existing,
             &[],
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4655,6 +4820,7 @@ mod tests {
             &parse_stance_candidates(r#"[{"kind":"form","proposition":"用户 123 喜欢安静"}]"#),
             &[],
             &[],
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4664,6 +4830,7 @@ mod tests {
             &parse_stance_candidates(
                 r#"[{"kind":"form","proposition":"我认为 30 岁之前该多试错"}]"#,
             ),
+            &[],
             &[],
             &[],
             Utc::now(),
@@ -4681,6 +4848,7 @@ mod tests {
                 r#"[{"kind":"change","target":"我认为显式状态机比隐式标记更可靠","proposition":"我认为要看团队规模（以前我迷信状态机）"}]"#,
             ),
             &existing,
+            &[],
             &[],
             Utc::now(),
             &std::collections::HashMap::new(),
@@ -4875,6 +5043,7 @@ mod tests {
             &parse_stance_candidates(r#"[{"kind":"form","proposition":"我认为慢一点更好"}]"#),
             &[],
             &events,
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4891,6 +5060,7 @@ mod tests {
             &parse_stance_candidates(r#"[{"kind":"challenge","target":"诚实比迎合更重要"}]"#),
             &existing,
             &events,
+            &[],
             Utc::now(),
             &std::collections::HashMap::new(),
         );
@@ -4911,7 +5081,7 @@ mod tests {
             parse_stance_candidates(r#"[{"kind":"form","proposition":"我觉得慢一点更好"}]"#);
         let mut duplicates = std::collections::HashMap::new();
         duplicates.insert(0_usize, "我认为慢一点更好".to_string());
-        let updates = stance_updates(&candidates, &existing, &[], Utc::now(), &duplicates);
+        let updates = stance_updates(&candidates, &existing, &[], &[], Utc::now(), &duplicates);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].operation, BeliefOperation::Reinforce);
         assert_eq!(
@@ -4924,6 +5094,7 @@ mod tests {
         let updates = stance_updates(
             &candidates,
             &existing,
+            &[],
             &[],
             Utc::now(),
             &std::collections::HashMap::new(),
@@ -4943,6 +5114,7 @@ mod tests {
                 r#"[{"kind":"challenge","target":"诚实比迎合更重要"},{"kind":"form","proposition":"我认为慢一点更好"}]"#,
             ),
             &existing,
+            &[],
             &[],
             Utc::now(),
             &std::collections::HashMap::new(),
@@ -4988,6 +5160,7 @@ mod tests {
                 r#"[{"kind":"change","target":"我认为显式状态机更可靠","proposition":"我认为要看团队规模"}]"#,
             ),
             &existing,
+            &[],
             &[],
             now,
             &std::collections::HashMap::new(),
@@ -5155,6 +5328,7 @@ mod tests {
             ),
             &[],
             &events,
+            &[],
             now,
             &std::collections::HashMap::new(),
         );
@@ -5791,6 +5965,154 @@ mod tests {
         assert!(matches!(kinds[0], EvidenceKind::Message(_)));
     }
 
+    fn reflection_memory(summary: &str, source: Option<MindSource>) -> ReflectionMemory {
+        ReflectionMemory {
+            memory_id: yunxi_core::MemoryId::new(),
+            summary: summary.to_string(),
+            source,
+        }
+    }
+
+    /// **被引用的记忆成为证据，而且按它自己的来源取档次。**
+    ///
+    /// 这条把"记忆记下来源"那一路改动接上了消费端：没有它，`Memory.source` 那一列
+    /// 只是躺着的数据，`Experience` 这一档也仍然没有生产者。
+    #[test]
+    fn a_cited_memory_becomes_evidence_with_its_own_tier() {
+        let memories = vec![
+            reflection_memory("他当面说过这件事", Some(MindSource::Conversation)),
+            reflection_memory("我自己试过一次", Some(MindSource::Experience)),
+            reflection_memory("很久以前的一条，来源不明", None),
+        ];
+        let candidates = parse_stance_candidates(
+            r#"[{"kind":"form","proposition":"我认为先问清楚再动手","basis":[1,2,3]}]"#,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].basis, vec![0, 1, 2], "编号要转成 0 基");
+
+        let updates = stance_updates(
+            &candidates,
+            &[],
+            &[],
+            &memories,
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(updates.len(), 1);
+        let evidence = updates[0].evidence_refs.clone();
+        assert_eq!(evidence.len(), 3, "三条被引用的记忆都该成为证据");
+        assert!(
+            evidence
+                .iter()
+                .all(|item| matches!(item.kind(), EvidenceKind::Memory(_))),
+            "证据要指向记忆，而不是经历过的事件：{:?}",
+            evidence.iter().map(|item| item.kind()).collect::<Vec<_>>()
+        );
+        let reliabilities: Vec<f32> = evidence.iter().map(|item| item.reliability()).collect();
+        assert_eq!(
+            reliabilities,
+            vec![
+                yunxi_core::reliability_of(BeliefSource::Conversation),
+                yunxi_core::reliability_of(BeliefSource::Experience),
+                // 来源未知走最保守的那一档，不是"用户明说"。
+                yunxi_core::reliability_of(BeliefSource::Reflection),
+            ],
+            "每条证据按它自己那份记忆的来源取档次"
+        );
+    }
+
+    /// **引用不到（没编号、编号越界、编号全是 0）就退回最近的经历。**
+    ///
+    /// 退回而不是"没有证据"：看法本身是有效的，只是它凭什么得按老口径算。若这里
+    /// 变成空证据，一条没有编号的看法就永远推不动置信度——那是静默失效。
+    #[test]
+    fn an_unusable_basis_falls_back_to_the_recent_experiences() {
+        let memories = vec![reflection_memory("只有一条", Some(MindSource::Experience))];
+        let events = vec![ReflectionEvent {
+            event_id: EventId::new(),
+            evidence_kind: EvidenceKind::Event(EventId::new()),
+            scope: MindScope::Global,
+            summary: "一段经历".to_string(),
+            salience: 0.6,
+            occurred_at: Utc::now(),
+            evidence_source: BeliefSource::Conversation,
+        }];
+        for raw in [
+            r#"[{"kind":"form","proposition":"没有编号的看法"}]"#,
+            r#"[{"kind":"form","proposition":"越界的编号","basis":[99]}]"#,
+            r#"[{"kind":"form","proposition":"0 号不存在","basis":[0]}]"#,
+        ] {
+            let candidates = parse_stance_candidates(raw);
+            assert_eq!(candidates.len(), 1, "解析不了编号不该丢掉整条候选：{raw}");
+            let updates = stance_updates(
+                &candidates,
+                &[],
+                &events,
+                &memories,
+                Utc::now(),
+                &std::collections::HashMap::new(),
+            );
+            let evidence = &updates[0].evidence_refs;
+            assert_eq!(evidence.len(), 1, "{raw}");
+            assert!(
+                matches!(evidence[0].kind(), EvidenceKind::Event(_)),
+                "退回的那一路应当是经历：{raw}"
+            );
+        }
+    }
+
+    /// **提示词里记忆带编号、未结事项与目标也真的出现了。**
+    ///
+    /// 三路上下文此前被召回、被投影、然后没有人看（每个 scope 每次反思白读三次库）。
+    /// 这条钉住"真的有读者"；没有编号，模型就没有办法引用它们。
+    #[test]
+    fn the_stance_prompt_shows_numbered_memories_and_pending_items() {
+        let mut input = reflection_input_with_events(1);
+        input.salient_memories = vec![
+            reflection_memory("他答应下周寄东西", Some(MindSource::Conversation)),
+            reflection_memory("我自己试过一次", Some(MindSource::Experience)),
+        ];
+        input.open_loop_summaries = vec!["还欠他一个答复".to_string()];
+        input.goal_summaries = vec!["把延迟压下来".to_string()];
+
+        let messages = stance_formation_messages(&input, &[]);
+        let user = &messages[1].content;
+        assert!(
+            user.contains("[1] 他答应下周寄东西"),
+            "记忆要带编号：{user}"
+        );
+        assert!(user.contains("[2] 我自己试过一次"), "编号要连着排：{user}");
+        assert!(user.contains("还欠他一个答复"), "未结事项要出现：{user}");
+        assert!(user.contains("（目标）把延迟压下来"), "目标要出现：{user}");
+        assert!(
+            messages[0].content.contains("basis"),
+            "协议要说明 basis 怎么填，否则模型不会用"
+        );
+    }
+
+    /// **记忆来源 → 证据档次的口径表。**
+    #[test]
+    fn memory_sources_map_to_the_documented_evidence_tiers() {
+        for (source, expected) in [
+            (Some(MindSource::Seed), BeliefSource::Seed),
+            (Some(MindSource::Experience), BeliefSource::Experience),
+            (Some(MindSource::Conversation), BeliefSource::Conversation),
+            (Some(MindSource::ToolResult), BeliefSource::ToolResult),
+            (Some(MindSource::Reflection), BeliefSource::Reflection),
+            (Some(MindSource::Inference), BeliefSource::Inference),
+            // 管理端写下的记忆与"用户明说"同档（口径同 interest_evidence_source）。
+            (Some(MindSource::Admin), BeliefSource::Conversation),
+            // 未知走最保守那一档。
+            (None, BeliefSource::Reflection),
+        ] {
+            assert_eq!(
+                yunxi_core::evidence_tier_of_memory_source(source),
+                expected,
+                "{source:?} 的档次与口径不一致"
+            );
+        }
+    }
+
     /// **观察器真的把用户消息标成了 0.9 那一档**，不只是那个纯函数写对了。
     ///
     /// 只测 `experience_source_for` 挡不住"观察器绕过它、自己写死一档"这种改法，
@@ -5882,23 +6204,20 @@ mod tests {
         }
     }
 
-    /// **"另外两档还没有生产者"这句必须被钉住，不能只写在注释里。**
+    /// **`ToolResult` 还没有生产者，而 `Experience` 只从记忆那一路来。**
     ///
     /// `reliability_of` 曾经有四个条目在生产路径上从没被读过，而且没有任何东西会因此
     /// 变红——这就是"值写好了、没人用"能活很久的原因。这条测试对着**真实产出代码**
-    /// 断言两件事：
+    /// 钉住三件事：
     ///
-    /// 1. 声称有生产者的那几档，真的产出得到（`Seed` 来自 `seeded_beliefs`，
-    ///    `Conversation` 来自 `experience_source_for`）；
-    /// 2. 声称没有的 `Experience` / `ToolResult`，**确实**从这两条产出点拿不到。
-    ///
-    /// 第 2 条是关键：哪天有人给它们接上了通路，这里会红，逼着把 `reliability_of`
-    /// 上方的文档一起改掉，而不是留下"注释说没有、其实有"的漂移。
-    ///
-    /// 覆盖范围仅限这两个产出点（belief 证据的全部来源就是它们与反思/推断提案），
-    /// 所以它证明的是"这两档没被接种"，不是"全系统都产不出它们"。
+    /// 1. 声称有生产者的几档真的产出得到（`Seed` 来自 `seeded_beliefs`）；
+    /// 2. `ToolResult` **确实**没有任何产出点——哪天有人接上，这里会红，逼着把
+    ///    `reliability_of` 上方的文档一起改掉；
+    /// 3. `Experience` 走的是**记忆**那一路：情节升格成的记忆带
+    ///    `MindSource::Experience`。所以它不该出现在"反思事件"这条产出点上
+    ///    （那是 `Conversation` 与 `Reflection` 的地盘）。
     #[test]
-    fn the_two_missing_reliability_tiers_are_actually_missing() {
+    fn tool_result_stays_unproduced_and_experience_comes_only_from_memories() {
         let seeds = yunxi_core::seeded_beliefs(Utc::now());
         assert!(!seeds.is_empty(), "Seed 这一档必须真的有产出");
         assert!(
@@ -5943,8 +6262,8 @@ mod tests {
                     source,
                     Some(BeliefSource::Experience | BeliefSource::ToolResult)
                 ),
-                "{kind:?} 被接进了 {source:?} 这一档——那说明有生产者了，\
-                 请同步改掉 reliability_of 上方的文档"
+                "{kind:?} 被接进了 {source:?} 这一档——反思事件这一路只该产出 \
+                 Conversation / Reflection，请同步改掉 reliability_of 上方的文档"
             );
         }
 
@@ -5954,7 +6273,16 @@ mod tests {
                 belief.source(),
                 BeliefSource::Experience | BeliefSource::ToolResult
             )),
-            "种子产出点不该产出还没接线的那两档"
+            "种子产出点不该产出这两档"
+        );
+
+        // `ToolResult` 全无产出点：既没有哪个事件来源是它，也没有哪条记忆会标成它。
+        assert!(
+            yunxi_core::MindSource::ALL.into_iter().all(|source| {
+                yunxi_core::evidence_tier_of_memory_source(Some(source)) != BeliefSource::ToolResult
+                    || source == yunxi_core::MindSource::ToolResult
+            }),
+            "记忆来源到证据档次的映射不该凭空造出 ToolResult"
         );
     }
 

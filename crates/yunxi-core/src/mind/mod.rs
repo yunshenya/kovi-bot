@@ -145,7 +145,8 @@ pub use agenda::{
 };
 pub use belief::{
     Belief, BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal,
-    EvidenceKind, EvidencePolarity, EvidenceRef, reliability_of, seeded_beliefs,
+    EvidenceKind, EvidencePolarity, EvidenceRef, evidence_tier_of_memory_source, reliability_of,
+    seeded_beliefs,
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,
@@ -160,8 +161,8 @@ pub use interest::{Interest, InterestId};
 pub use open_question::{OpenQuestion, OpenQuestionId, OpenQuestionStatus};
 pub use preference::{Preference, PreferenceId, PreferenceSource};
 pub use reflection::{
-    ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionProposal, ReflectionQueue,
-    ReflectionQueueConfig, ReflectionTrigger,
+    ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionMemory, ReflectionProposal,
+    ReflectionQueue, ReflectionQueueConfig, ReflectionTrigger,
 };
 pub use relevance::{MAX_LEXICAL_TERMS, explicitly_opposes, lexical_relevance, lexical_terms};
 pub use self_evidence::{

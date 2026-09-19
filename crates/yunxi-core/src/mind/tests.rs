@@ -482,7 +482,11 @@ fn scenario_h_day_boundary_reflects_over_multiple_events_as_one_batch() {
         depth: ReflectionDepth::Deep,
         scope: MindScope::Global,
         recent_events,
-        salient_memories: vec!["当天相关记忆".to_owned()],
+        salient_memories: vec![ReflectionMemory {
+            memory_id: crate::MemoryId::new(),
+            summary: "当天相关记忆".to_owned(),
+            source: Some(MindSource::Conversation),
+        }],
         open_loop_summaries: Vec::new(),
         goal_summaries: vec!["完成同一主题目标".to_owned()],
         mind: MindSnapshot::empty(),

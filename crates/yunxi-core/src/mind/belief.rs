@@ -1,5 +1,5 @@
 use super::common::{
-    MAX_EVIDENCE_REFS, MindScope, MindValidationError, SCHEMA_VERSION, looks_sensitive,
+    MAX_EVIDENCE_REFS, MindScope, MindSource, MindValidationError, SCHEMA_VERSION, looks_sensitive,
     normalized_key, validate_mind_text, validate_signed_unit, validate_unit,
 };
 use super::episode::EpisodeId;
@@ -541,21 +541,43 @@ pub enum BeliefOperation {
 /// | 来源 | 生产路径 |
 /// |---|---|
 /// | `Seed` | `seeded_beliefs()`：启动时补齐的人设基础看法 |
-/// | `Conversation` | `observe_event` 的 `MessageReceived` → `ReflectionEvent.evidence_source` |
-/// | `Reflection` | `observe_event` 的 `MessageCollisionDetected`；反思候选提案本身 |
+/// | `Conversation` | `observe_event` 的 `MessageReceived` → `ReflectionEvent.evidence_source`；会话回写成的记忆被引用时 |
+/// | `Experience` | **情节升格成的记忆**（`promoted_memory`，来源 `MindSource::Experience`）被反思引用为证据时 |
+/// | `Reflection` | `observe_event` 的 `MessageCollisionDetected`；来源未知的记忆（历史行） |
 /// | `Inference` | `[[INTERACTION_CUES]]` 的 mind 候选提案 |
-/// | `Experience` | **还没有**（见下） |
 /// | `ToolResult` | **还没有**（见下） |
 ///
-/// 剩下两个不是漏了，是没有诚实的落点，**刻意留空**：
-/// - `Experience` 要的是"她自己做过的事"。反思窗口目前只收载荷**是自然语言**的事件
-///   （用户消息、一条内部状态说明）；`ActionFailed` / `ActionRejected` /
-///   `GoalCompleted` 的载荷是机器标签（`error_category`、裸 `goal_id`），写进反思
-///   提示词等于把内部实现泄进她的认知。要给这一档找主，得先让记忆/情节的来源与 id
-///   一路带进反思（`ReflectionInput.salient_memories` 现在是 `Vec<String>`，`MemoryId`
-///   在上游就丢了），那是一次独立的改动。
-/// - `ToolResult` 更没有落点：工具结果归 world model，全仓库不存在"工具结果 →
-///   belief 证据"这条路。要接只能凭空造一条设计上不存在的通路。
+/// `ToolResult` 不是漏了，是没有诚实的落点：工具结果归 world model，全仓库不存在
+/// "工具结果 → belief 证据"这条路，今天也没有任何写入点会把记忆标成
+/// `MindSource::ToolResult`。要接只能凭空造一条设计上不存在的通路。
+///
+/// 记忆这一路的档次口径在 [`evidence_tier_of_memory_source`]（含"来源未知"必须落到
+/// 最保守那一档的理由）。
+/// 一条**记忆**的来源 → 它被引用为证据时算哪一档。
+///
+/// 记忆与看法是两套类型（`memory::Memory` 带的是 `MindSource`），所以中间要有一处
+/// 明确的口径，而不是在两个调用点各写一份 match。
+///
+/// `None`（未知：历史行、手工改过的行）落到 [`BeliefSource::Reflection`]——那张表里
+/// 最保守的"她自己的加工"档（0.55）。**绝不许落到 `Conversation`**：那会把一条来源
+/// 不明的记忆当成"用户明说"（0.9），等于把元数据的缺失变成证据强度。
+///
+/// `Admin` 与"用户明说"同档：口径同 `consolidation::interest_evidence_source`
+/// （Admin 与 Seed / Conversation 都算 `ExplicitUserInfo`）。
+#[must_use]
+pub const fn evidence_tier_of_memory_source(source: Option<MindSource>) -> BeliefSource {
+    match source {
+        None => BeliefSource::Reflection,
+        Some(MindSource::Seed) => BeliefSource::Seed,
+        Some(MindSource::Experience) => BeliefSource::Experience,
+        Some(MindSource::Conversation) => BeliefSource::Conversation,
+        Some(MindSource::ToolResult) => BeliefSource::ToolResult,
+        Some(MindSource::Reflection) => BeliefSource::Reflection,
+        Some(MindSource::Inference) => BeliefSource::Inference,
+        Some(MindSource::Admin) => BeliefSource::Conversation,
+    }
+}
+
 #[must_use]
 pub const fn reliability_of(source: BeliefSource) -> f32 {
     match source {
