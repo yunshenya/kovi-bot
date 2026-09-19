@@ -14888,6 +14888,16 @@ mod tests {
             crate::ExpressionDecision::Silence(silence)
                 if silence.reason() == crate::ExpressionSilenceReason::NotForHer
         ));
+        // Core 的候选不只是躺在 `PlannerInput` 里：本体模型的输入必须真的把它渲染
+        // 出来，否则"模型可以基于完整上下文改判"这条承诺没有载体。
+        let rendered = crate::IntrinsicTurnContext::from_planner_input(
+            seen.last().expect("模型看过的那一份输入还在"),
+        )
+        .render();
+        assert!(
+            rendered.contains("Core 的候选") && rendered.contains("这句话不是冲她来的"),
+            "表达候选必须进模型输入：{rendered}"
+        );
         drop(seen);
         // 候选与模型接受结果都要留下痕迹，否则"她为什么没说话"仍不可见。
         let decisions = runtime.executive().snapshot().recent_decisions;

@@ -287,7 +287,10 @@ impl ExpressionProposal {
     }
 }
 
-const fn expression_wait_reason_label(reason: ExpressionWaitReason) -> &'static str {
+/// 等待理由的短标签。**只有这一份定义**：提示词渲染与类型化状态投影共用它，
+/// 免得同一件事在两个地方各写一套措辞。
+#[must_use]
+pub const fn expression_wait_reason_label(reason: ExpressionWaitReason) -> &'static str {
     match reason {
         ExpressionWaitReason::AwaitingOtherPerson => "正在等对方或相关事件",
         ExpressionWaitReason::DeferredToDeadline => "更合适的时机尚未到",
@@ -295,7 +298,9 @@ const fn expression_wait_reason_label(reason: ExpressionWaitReason) -> &'static 
     }
 }
 
-const fn expression_silence_reason_label(reason: ExpressionSilenceReason) -> &'static str {
+/// 沉默理由的短标签。与 [`expression_wait_reason_label`] 同理，只留一份。
+#[must_use]
+pub const fn expression_silence_reason_label(reason: ExpressionSilenceReason) -> &'static str {
     match reason {
         ExpressionSilenceReason::NoImpulse => "没有形成足够的表达冲动",
         ExpressionSilenceReason::Suppressed => "社交风险压过了表达冲动",
