@@ -82,7 +82,7 @@ liken to loading the model with a long-term memory or pseudo-identity." —— �
 | 工作 | 量级 | 结论 |
 |---|---|---|
 | [2402.10962](https://arxiv.org/abs/2402.10962)（COLM 2024） | LLaMA2-chat-70B、GPT-3.5 | "significant instruction drift within **eight rounds** of conversations"；归因于长交换中的注意力衰减 |
-| [2605.24279](https://arxiv.org/abs/2605.24279) ContextEcho | **3,746–9,716 轮、23 个前沿模型、真实会话** | 漂移跨厂商普遍存在；会话内压缩不能可靠重置；**"a single-shot anchor restores the trained register across measured targets"** |
+| [2605.24279](https://arxiv.org/abs/2605.24279) ContextEcho | 真实会话 **3,746–9,716 轮、23 个前沿模型**（**域是长时代码会话**，不是陪伴聊天——迁移到本项目属类比，级别要标明） | 漂移跨厂商普遍存在；会话内压缩不能可靠重置；**"a single-shot anchor restores the trained register across measured targets"** |
 | [2601.10387](https://arxiv.org/abs/2601.10387) The Assistant Axis | persona 激活方向 | 漂移由 "conversations demanding meta-reflection on the model's processes" 与 "emotionally vulnerable users" 驱动——**正是陪伴型机器人的主场景** |
 | [2605.09863](https://arxiv.org/abs/2605.09863) | 生产 coding agent | "forget user-specified constraints, slip into mistakes the user already flagged, and confabulate prior agreements" |
 
