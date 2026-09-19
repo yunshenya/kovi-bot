@@ -12,6 +12,9 @@ TurnGate 特征抽取的 Python 参考实现与离线训练管线（对齐
 - `check_parity.py`：对内置样例计算特征向量并与锁定摘要比对；CI 可调用
   （Rust 侧 golden 测试是权威校验）。
 - `train.py`：训练管线骨架（Phase 1）。
+- `test_train.py`：训练管线回归测试（标准库 `unittest`，依赖 numpy）；守住
+  「特征行与标签必须来自同一条样本」这一格，CI 里由 `Run TurnGate trainer
+  tests` 那一步执行。
 - `dataset/sample.jsonl`：31 条脱敏样例（schema_version 2，含半句/完整/
   群聊逗玩/接续/任务等待等形态），用于闭环联调，**不是**真实训练数据。
 
@@ -33,6 +36,9 @@ TURNGATE_FIXTURE_DIR=/tmp/turngate-bundle \
 
 # Rust 侧全量
 cargo test -p yunxi-core --lib turn_gate
+
+# 训练管线自身的回归测试（CI 里跑的就是这一条）
+python3 -m unittest discover -s tools/turngate -t tools/turngate -p 'test_*.py'
 ```
 
 Bundle 布局（`models/yunxi-turngate/`，生产由部署方放到稳定目录）：

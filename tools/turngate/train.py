@@ -220,7 +220,8 @@ def _toml_value(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    """`argv=None` 时读 `sys.argv`；显式传入参数表才能被测试直接调用。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
@@ -231,7 +232,7 @@ def main() -> int:
     parser.add_argument("--training-data-version", default="local-dataset-v0")
     parser.add_argument("--include-pseudo", action="store_true",
                         help="把 pseudo_lexical_v0 弱标签一并纳入(仅候选,不建议直接训练)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     samples = load_dataset(args.data, args.include_pseudo)
     if len(samples) < 4:
@@ -249,6 +250,9 @@ def main() -> int:
     # n_val 是**验证集**的条数，perm[n_val:] 才是大头（训练集）。上一版把两者写反了：
     # train_all 只拿到 n_val 条、val_all 拿到其余的，于是"用 20% 训练、在 80% 上标定阈值"。
     train_all, val_all = perm[n_val:], perm[:n_val]
+    # `*_positions` 把**全局样本 id** 映射到它在所属子集里的**行号**，而下面的
+    # 特征必须从 `X_train` / `X_val`（已经按子集切好的矩阵）里取，不能从全量
+    # `X` 里取：`X[pos]` 是"第 pos 条样本"，不是"第 pos 条训练样本"，两者错位。
     train_positions = {i: j for j, i in enumerate(train_all)}
     val_positions = {i: j for j, i in enumerate(val_all)}
     X_train = X[train_all]
@@ -261,7 +265,7 @@ def main() -> int:
 
     if comp_train_global:
         W_c = train_head(
-            X[[train_positions[i] for i in comp_train_global]],
+            X_train[[train_positions[i] for i in comp_train_global]],
             _onehot(
                 np.array([COMPLETION_LABELS.index(samples[i][2]) for i in comp_train_global]),
                 len(COMPLETION_LABELS),
@@ -270,7 +274,7 @@ def main() -> int:
         )
         cal_c = calibrate_thresholds(
             W_c,
-            X[[val_positions[i] for i in comp_val_global]] if comp_val_global else X_val,
+            X_val[[val_positions[i] for i in comp_val_global]] if comp_val_global else X_val,
             np.array([COMPLETION_LABELS.index(samples[i][2]) for i in comp_val_global])
             if comp_val_global
             else np.zeros(len(X_val), dtype=np.int64),
@@ -282,7 +286,7 @@ def main() -> int:
 
     if resp_train_global:
         W_r = train_head(
-            X[[train_positions[i] for i in resp_train_global]],
+            X_train[[train_positions[i] for i in resp_train_global]],
             _onehot(
                 np.array([RESPONSE_LABELS.index(samples[i][3]) for i in resp_train_global]),
                 len(RESPONSE_LABELS),
@@ -291,7 +295,7 @@ def main() -> int:
         )
         cal_r = calibrate_thresholds(
             W_r,
-            X[[val_positions[i] for i in resp_val_global]] if resp_val_global else X_val,
+            X_val[[val_positions[i] for i in resp_val_global]] if resp_val_global else X_val,
             np.array([RESPONSE_LABELS.index(samples[i][3]) for i in resp_val_global])
             if resp_val_global
             else np.zeros(len(X_val), dtype=np.int64),
