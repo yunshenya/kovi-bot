@@ -57,7 +57,6 @@ fn proactive_with_metadata @ crates/yunxi-core/src/act/action.rs
 fn process_event_with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_event @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner @ crates/yunxi-core/src/runtime/mod.rs
-fn process_next_with_planner_and_actions_with_event @ crates/yunxi-core/src/runtime/mod.rs
 fn process_next_with_planner_and_actions_with_event_and_guard @ crates/yunxi-core/src/runtime/mod.rs
 fn proposed_scope @ crates/yunxi-core/src/world_model/causal.rs
 fn push_timeline_entry @ crates/yunxi-core/src/world_model/mod.rs
@@ -66,7 +65,6 @@ fn record_decision @ crates/yunxi-core/src/executive/mod.rs
 fn record_response @ crates/yunxi-core/src/model/turn_gate.rs
 fn register_conversation_expectation @ crates/yunxi-core/src/runtime/mod.rs
 fn revise_self_belief @ crates/yunxi-core/src/mind/self_model.rs
-fn run_due_ticks @ crates/yunxi-core/src/runtime/mod.rs
 fn thresholds @ crates/yunxi-core/src/model/turn_gate.rs
 fn tick_log @ crates/yunxi-core/src/runtime/mod.rs
 fn to_confidence_evidence @ crates/yunxi-core/src/mind/self_model.rs
@@ -92,7 +90,6 @@ fn with_media_resolver @ crates/yunxi-core/src/model/intrinsic/mod.rs
 fn with_media_type @ crates/yunxi-core/src/perception/event.rs
 fn with_mind_influence_mode @ crates/yunxi-core/src/runtime/mod.rs
 fn with_open_loop @ crates/yunxi-core/src/world_model/snapshot.rs
-fn with_planner @ crates/yunxi-core/src/runtime/mod.rs
 fn with_reply_to @ crates/yunxi-core/src/perception/event.rs
 fn with_self_belief @ crates/yunxi-core/src/mind/self_model.rs
 fn with_version @ crates/yunxi-core/src/model/intrinsic/generation.rs

@@ -1325,16 +1325,12 @@ impl CoreBridge {
         claim_token: u64,
         readings: super::autonomous::AutonomousTickReadings,
     ) -> Result<(yunxi_core::EventId, Admission), yunxi_core::SubmitError> {
-        let event = WorldEvent::new(
-            Utc::now(),
-            EventScope::Conversation { conversation_id },
-            EventPriority::Low,
-            WorldEventKind::AutonomousConversationTick(super::autonomous::tick_event_payload(
-                conversation_kind,
-                person_id,
-                claim_token,
-                readings,
-            )),
+        let event = autonomous_tick_event(
+            conversation_id,
+            conversation_kind,
+            person_id,
+            claim_token,
+            readings,
         );
         let event_id = event.id();
         self.runtime
@@ -3502,6 +3498,33 @@ impl Drop for IngressAdmissionGuard {
             });
         }
     }
+}
+
+/// The exact `WorldEvent` a host submits for an autonomous turn.
+///
+/// Split out of [`CoreBridge::submit_autonomous_conversation_tick`] so the
+/// host-side end-to-end test drives the **production** event shape — scope,
+/// priority, and payload — instead of re-building it in the test and letting
+/// the two definitions drift apart. A drift here is silent: the tick still
+/// arrives, but the expression gate reads a different scope or drops a reading.
+pub(crate) fn autonomous_tick_event(
+    conversation_id: ConversationId,
+    conversation_kind: ConversationKind,
+    person_id: Option<PersonId>,
+    claim_token: u64,
+    readings: super::autonomous::AutonomousTickReadings,
+) -> WorldEvent {
+    WorldEvent::new(
+        Utc::now(),
+        EventScope::Conversation { conversation_id },
+        EventPriority::Low,
+        WorldEventKind::AutonomousConversationTick(super::autonomous::tick_event_payload(
+            conversation_kind,
+            person_id,
+            claim_token,
+            readings,
+        )),
+    )
 }
 
 fn autonomous_tick_conversation_id(event: &WorldEvent) -> Option<ConversationId> {

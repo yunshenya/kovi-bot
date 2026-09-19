@@ -166,6 +166,38 @@ fn next_claim_token() -> u64 {
     }
 }
 
+/// Serializes every test that touches the process-global scheduler registry.
+///
+/// `REGISTRY` is global, so the scheduler's own tests and the end-to-end
+/// (`wake_e2e`) tests must share one lock. Two unshared locks would let both
+/// suites mutate the same registry concurrently, which shows up as rare,
+/// order-dependent failures rather than as an obvious error.
+#[cfg(test)]
+pub(crate) static REGISTRY_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Test-only: wipe the scheduler registry between cases. It is process-global
+/// state, so a case that leaves entries behind changes what later cases claim.
+#[cfg(test)]
+pub(crate) fn clear_registry() {
+    let mut registry = REGISTRY.lock().expect("registry lock");
+    registry.entries.clear();
+    registry.order.clear();
+    registry.pending_wakes.clear();
+    registry.wake_order.clear();
+}
+
+/// Test-only: drop the bounded retry backoff of one conversation so the next
+/// scheduler pass can claim it again. Production waits the backoff out; a test
+/// cannot advance `Instant`, so it makes the scheduled retry due instead.
+#[cfg(test)]
+pub(crate) fn make_retry_due_for_test(conversation_id: ConversationId) {
+    if let Ok(mut registry) = REGISTRY.lock()
+        && let Some(entry) = registry.entries.get_mut(&conversation_id)
+    {
+        entry.retry_after = None;
+    }
+}
+
 fn cancel_pending_wakes(registry: &mut Registry, owners: &[Owner]) {
     registry
         .pending_wakes
@@ -781,24 +813,21 @@ fn touch(order: &mut VecDeque<ConversationId>, conversation_id: ConversationId) 
 mod tests {
     use super::{
         AutonomousTickReadings, MAX_TRANSIENT_FAILURE_RETRIES, REGISTRY,
-        autonomous_in_flight_timeout, autonomous_in_flight_timeout_for,
-        autonomous_model_phase_budget, autonomy_policy, claim_due, claim_due_with_context,
-        claim_is_current, claim_wake_with_context, enqueue_wake_request, finish_claim,
-        finish_claim_token, model_retry_backoff, observe_group_activity, observe_inbound,
-        observe_inbound_from_person, record_outbound_with_directive, release_claim,
-        release_claim_token, retry_claim, retry_claim_token, retry_wake_request,
-        take_due_wake_requests,
+        REGISTRY_TEST_LOCK as TEST_LOCK, autonomous_in_flight_timeout,
+        autonomous_in_flight_timeout_for, autonomous_model_phase_budget, autonomy_policy,
+        claim_due, claim_due_with_context, claim_is_current, claim_wake_with_context,
+        clear_registry as clear, enqueue_wake_request, finish_claim, finish_claim_token,
+        model_retry_backoff, observe_group_activity, observe_inbound, observe_inbound_from_person,
+        record_outbound_with_directive, release_claim, release_claim_token, retry_claim,
+        retry_claim_token, retry_wake_request, take_due_wake_requests,
     };
     use crate::config::ProactiveConfig;
     use chrono::{Duration, Utc};
-    use std::sync::{LazyLock, Mutex};
     use std::time::{Duration as StdDuration, Instant};
     use yunxi_core::{
         ConversationId, ConversationKind, ConversationTurnDirective, Owner, PersonId,
         ProactiveCandidate, ProactiveContext, ProactiveTuning, WakeReason, WakeRequest,
     };
-
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// 读数**真的挂在事件上**，而且挂的是各自那一个字段。
     ///
@@ -877,14 +906,6 @@ mod tests {
             group_cooldown >= gap as i64,
             "group cooldown {group_cooldown}s 必须 ≥ reply_gap {gap}s"
         );
-    }
-
-    fn clear() {
-        let mut registry = REGISTRY.lock().expect("registry lock");
-        registry.entries.clear();
-        registry.order.clear();
-        registry.pending_wakes.clear();
-        registry.wake_order.clear();
     }
 
     fn wake_request(owner: Owner, key: &str, now: chrono::DateTime<Utc>) -> WakeRequest {

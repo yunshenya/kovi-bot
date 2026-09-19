@@ -39,6 +39,9 @@ pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
 pub(crate) mod world_model; // World Model v4 host-side runtime (shadow)
 mod world_model_store; // World Model v4 persistence (infrastructure)
+// 宿主端全链路证据：离线念头 → 唤醒请求 → 调度 → tick → 闸门 → 规划 → 动作 → 反馈。
+#[cfg(test)]
+mod wake_e2e;
 
 use affect_store::PostgresAffectStore;
 use anyhow::{Context, Result};
