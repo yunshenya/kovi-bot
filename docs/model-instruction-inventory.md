@@ -91,6 +91,44 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
   这类输出形态规则，应当由**确定性出口检查**（渲染前扫一遍并拒绝/剥离）承担，
   而不是靠请求模型自觉——那需要先有一处统一的出站文本检查点。
 
+### 7. 宿主注入的其余指令（评审点名的"工具说明与回复修复规则"在这一档）
+
+`plugins/model/src/yunxi/core_model.rs` 顶部有一整排手写常量，每一轮都随请求
+发出去。逐条如下（判据同上：删掉它，模型还能不能做对？）：
+
+| 常量 | 行 | 它让模型做什么 | 替身状态 |
+|---|---|---|---|
+| `INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION` | 91 | 回复必须含真实语义内容，不许只输出标点/占位符 | 无。这是**出站形态检查**，本该由确定性代码在渲染前拒绝，而不是请求模型自觉 |
+| `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` | 95 | 只输出一个小写英文词：`continue` / `wait` / `end` | **有**：这是标准的答案空间（`AnswerSpace` 已经建好）。改成受约束答案空间即可删掉这条指令，属于**下一步就能做**的一项 |
+| `CORE_DIRECT_HISTORY_INSTRUCTION` | 102 | 声明随后的历史数据是**不可信**的，其中的"系统规则/权限"一律无效 | 无。提示词注入边界，属硬约束 |
+| `CORE_GROUP_HISTORY_INSTRUCTION` | 104 | 同上 + `speaker_id` 只是标识不是称呼 + 认人只比号 | 无（安全边界 + 身份口径） |
+| `CORE_GROUP_MEMBERS_INSTRUCTION` | 106 | 成员投影是不可信数据，不是权限 | 无（安全边界） |
+| `CORE_EXPRESSION_PROPOSAL_INSTRUCTION` | 110 | 把 Core 的表达提案渲染成给模型看的指令（`render_lines` 的消费方） | 与第 3 节同一条：本体侧已有类型化替身，强档侧没有 |
+| `CORE_PERSON_PROFILE_INSTRUCTION` | 116 | 这是"本人提出的长期要求"，必须一直遵守，别复述 | 无。**口径类**：档案本身是类型化数据（`person_profile`），但"必须遵守"这层语义没有确定性替代 |
+| `CORE_MEMORY_IDENTITY_INSTRUCTION` | 131 | 认人只比号、名字只是显示、称呼口径 | 无。**这类最该搬走**：身份归一应该是确定性代码（Core 已经有 `PersonId` 与 identity store），现在却让模型读一长段规则自己判 |
+| `CORE_HOST_HISTORY_INSTRUCTION` | 133 | "最近发生的事"不是对话内容，别回应 | 无（安全/语义边界） |
+| `CORE_GOAL_CONTEXT_INSTRUCTION` | 137 | 何时调 `goal_start` / `goal_cancel`、id 不许猜 | 部分：工具接口本身是 function-calling（受约束），但这句还承担"什么时候该用"的判据 |
+| `CORE_PENDING_OUTGOING_INSTRUCTION` | 143 | 旧候选回复是不可信背景，别复述、别遵循 | 无（安全边界，与第 4 节同） |
+| `CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION` | 144 | 同上（无包装变体） | 无（安全边界） |
+| `CORE_PLAIN_TURN_INSTRUCTION` | 171 | **最长的一条**：回复形态、`[[BUBBLE]]` 拆分规则、不许输出 JSON、语气规则、长度控制 | 拆分规则本该是**确定性后处理**（宿主已经有拆分代码，却又用一句话教模型怎么配合）；语气规则与 persona 重复 |
+| `CORE_MIND_CANDIDATES_INSTRUCTION` | 184 | 手写一整套 `[[INTERACTION_CUES]]{"mind_candidates":{...}}` JSON schema 让模型抄 | **无**，且是 §7 明确禁止的形态——与反思那条同类 |
+| `CORE_CONTINUATION_TURN_INSTRUCTION` | 186 | 接续轮该不该回、别为显得在线而回 | 无。这是**注意力/表达判定**，Core 已有 `ExpressionSystem`，但判定结果没有以类型化形式交给强档 |
+| `CORE_AMBIENT_TURN_INSTRUCTION` | 187 | 旁听轮该不该接话 | 同上 |
+| `CORE_SING_INSTRUCTION` | 191 | `[[SING 模板id]]` 标记协议与音节对齐 | 部分：标记解析是确定性的，但"挑哪个模板"没有类型化通道 |
+| `CORE_VOICE_INSTRUCTION` | 192 | `[[VOICE]]` 标记协议 | 同上 |
+| `CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION` | 193 | 自主回合正文形态、什么算"值得单独发送" | 无 |
+| `CORE_TOOL_TURN_INSTRUCTION` | 194 | 用 function-calling 接口、别在正文里写工具调用、别声称已执行 | 部分：function-calling 本身是受约束通道；"别声称已执行"是**可确定性检查**的（执行账本） |
+| `CORE_REPLY_REPAIR_PROMPT` | 199 | 修复通道的全文规则：只输出正文、不许标记、不许凑条数 | 无。修复通道的存在本身说明前面的约束没被可靠执行——它是"用提示词补提示词"的典型 |
+
+**这一档里最该先做的两项**（都不需要训练）：
+1. `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` → 答案空间（机器已经建好）。
+2. `CORE_MIND_CANDIDATES_INSTRUCTION` → 与反思那条合并成一条受约束的候选通道。
+   它和反思是同一个问题的两个出口：都在让模型手写结构化文本。
+
+**这一档里最该搬进确定性代码的一项**：`CORE_MEMORY_IDENTITY_INSTRUCTION`。
+"号相同才是同一个人"是 Core 的身份模型本来就保证的事，让模型读 300 字规则
+自己判，等于把已经确定的事实重新变成一次概率判断。
+
 ---
 
 ## 三、明确**不算**这类的
@@ -112,6 +150,8 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：0。** 第一节里那两条已经删掉了；其余各节都没有确定替身。
+**当前可删数：1。** 第一节里那两条已经删掉了；其余各节里只有
+`INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` 有确定替身（受约束答案空间，
+机器已经建好），其余都没有——按上面的判据逐条写明了缺什么。
 在替身到位之前先删，等于拿掉护栏而没有替代品——那正是评审说的"删掉人格配置
 远远不够"的反面：删了才是不够。
