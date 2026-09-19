@@ -985,6 +985,10 @@ impl MindRuntime {
         if !self.config.enabled() {
             return Ok(());
         }
+        // 这条经历算哪一档证据；`None` = 它不进反思窗口。
+        let Some(evidence_source) = experience_source_for(event.kind()) else {
+            return Ok(());
+        };
         if let WorldEventKind::MessageCollisionDetected(collision) = event.kind() {
             let scope = MindScope::Conversation {
                 conversation_id: collision.conversation_id,
@@ -1005,6 +1009,9 @@ impl MindRuntime {
                             summary: "message collision changed pending outgoing".to_string(),
                             salience: 0.45,
                             occurred_at: event.occurred_at(),
+                            // 内部状态变化：不是别人说的，也不是她做过的事。它的根据
+                            // 只能是"她对自己处境的观察"，也就是反思那一档。
+                            evidence_source,
                         },
                         trace: event.trace(),
                     },
@@ -1050,6 +1057,10 @@ impl MindRuntime {
                             summary: summary.clone(),
                             salience,
                             occurred_at: event.occurred_at(),
+                            // **用户当面说的那句话**：可靠度表里 0.9 的那一档。
+                            // 注意这不是"把别人的话当成她的看法"——看法仍由她自己下
+                            // （提示词明令如此），这里标的只是**证据本身**有多可信。
+                            evidence_source,
                         },
                         trace: event.trace(),
                     },
@@ -4092,6 +4103,12 @@ fn stance_update(
 ///
 /// 有证据才追溯得回去——`#立场` 里的"证据 N 条"和将来的冲突检测都靠它。
 /// 没有证据的立场等于"她就是这么说"，出了问题连从哪来的都不知道。
+///
+/// **可靠度按每条经历自己的来源取，不再一律 0.55。** 在这之前，反思路径把用户当面
+/// 说的话、她自己做过的事、内部状态变化都按"反思"那一档（`Reflection`，0.55）算，
+/// 于是"用户明确反驳她"与"她自己在心里过了一遍"在证据强度上完全一样——
+/// 而 `reliability_of` 那张表存在的意义就是区分这两者。来源由事件的制造者填
+/// （见 `observe_event`），这里只负责取。
 fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Vec<EvidenceRef> {
     events
         .iter()
@@ -4101,8 +4118,7 @@ fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Ve
             EvidenceRef::new(
                 EvidenceKind::Event(event.event_id),
                 polarity,
-                // 这条路是"她把几段经历总结成一条立场"，所以是反思那一档。
-                yunxi_core::reliability_of(BeliefSource::Reflection),
+                yunxi_core::reliability_of(event.evidence_source),
                 event.occurred_at,
             )
             .ok()
@@ -4281,6 +4297,32 @@ fn is_informative_chinese_term(term: &str) -> bool {
             | "感觉"
             | "一下"
     )
+}
+
+/// 这条世界事件若进了反思窗口，它算哪一档经历；`None` = 不进窗口。
+///
+/// 抽成纯函数是因为**这里是"一条证据有多硬"的唯一决定点**：`observe_event` 只负责
+/// 把结果抄进 `ReflectionEvent`，可靠度由 `reliability_of` 按它取。写错一档，用户
+/// 当面说的话就会被当成她自己想了一遍（0.9 → 0.55），而这种事在日志里完全看不出来。
+///
+/// 只有两类进窗口，理由不同：
+/// - `MessageReceived`：**用户当面说的**，0.9 那一档。注意这不会让"别人的话变成她的
+///   看法"——看法仍由她自己下（立场提示词明令"不能把别人说的话当成你的看法"），
+///   这里标的只是证据本身的可信度。
+/// - `MessageCollisionDetected`：内部状态变化，既不是别人说的也不是她做的，只能算
+///   "她对自己处境的观察"，即反思那一档。
+///
+/// **其余事件刻意不进窗口。** 她的 `ActionFailed` / `ActionRejected` / `GoalCompleted`
+/// 之类的载荷是机器标签（`error_category`、裸 `goal_id`），把那些写进反思提示词等于
+/// 把内部实现泄进她的认知；而且反思提示词只看最近 8 条，日常事件会把用户说的话挤出
+/// 窗口。所以 `Experience` 这一档目前**没有生产者**，详见
+/// `reliability_of` 上方的说明。
+fn experience_source_for(kind: &WorldEventKind) -> Option<BeliefSource> {
+    match kind {
+        WorldEventKind::MessageReceived(_) => Some(BeliefSource::Conversation),
+        WorldEventKind::MessageCollisionDetected(_) => Some(BeliefSource::Reflection),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -4657,6 +4699,7 @@ mod tests {
                     summary: format!("第 {index} 段经历"),
                     salience: 0.6,
                     occurred_at: Utc::now(),
+                    evidence_source: BeliefSource::Reflection,
                 })
                 .collect(),
             salient_memories: Vec::new(),
@@ -4815,6 +4858,7 @@ mod tests {
                 summary: format!("经历 {index}"),
                 salience: 0.6,
                 occurred_at: Utc::now(),
+                evidence_source: BeliefSource::Reflection,
             })
             .collect();
         let existing = vec![test_stance("诚实比迎合更重要")];
@@ -4959,6 +5003,7 @@ mod tests {
                 summary: "他今天说我的回答太敷衍".to_string(),
                 salience: 0.8,
                 occurred_at: Utc::now(),
+                evidence_source: BeliefSource::Reflection,
             }],
             salient_memories: Vec::new(),
             open_loop_summaries: Vec::new(),
@@ -5060,6 +5105,7 @@ mod tests {
                 summary: format!("经历 {index}"),
                 salience: 0.6,
                 occurred_at: now,
+                evidence_source: BeliefSource::Reflection,
             })
             .collect();
         let long_target = "张".repeat(200);
@@ -5679,6 +5725,204 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **证据的可靠度按每条经历自己的来源取，不再一律按"反思"算。**
+    ///
+    /// 在这之前，用户当面说的话与她自己心里过一遍在证据强度上完全一样（都按
+    /// `Reflection` 的 0.55 算），而 `reliability_of` 那张表存在的全部意义就是区分
+    /// 这两者。这条从"事件带来源 → 证据取对可靠度"整条链路钉住。
+    #[test]
+    fn stance_evidence_takes_its_reliability_from_each_experience_source() {
+        let now = Utc::now();
+        let event = |source| ReflectionEvent {
+            event_id: EventId::new(),
+            scope: MindScope::Global,
+            summary: format!("一段来自 {source:?} 的经历"),
+            salience: 0.6,
+            occurred_at: now,
+            evidence_source: source,
+        };
+        let evidence = stance_evidence(
+            &[
+                event(BeliefSource::Conversation),
+                event(BeliefSource::Experience),
+                event(BeliefSource::Reflection),
+            ],
+            EvidencePolarity::Supports,
+        );
+        assert_eq!(evidence.len(), 3, "三条经历都该成为证据");
+        let reliabilities: Vec<f32> = evidence.iter().map(|item| item.reliability()).collect();
+        // `stance_evidence` 取最近的排在前面，所以顺序与输入相反。
+        assert_eq!(
+            reliabilities,
+            vec![
+                yunxi_core::reliability_of(BeliefSource::Reflection),
+                yunxi_core::reliability_of(BeliefSource::Experience),
+                yunxi_core::reliability_of(BeliefSource::Conversation),
+            ],
+            "每条证据必须按它自己那份经历的来源取可靠度"
+        );
+        assert!(
+            reliabilities[2] > reliabilities[0],
+            "用户明说必须比自己想一遍更硬：{} vs {}",
+            reliabilities[2],
+            reliabilities[0]
+        );
+    }
+
+    /// **观察器真的把用户消息标成了 0.9 那一档**，不只是那个纯函数写对了。
+    ///
+    /// 只测 `experience_source_for` 挡不住"观察器绕过它、自己写死一档"这种改法，
+    /// 所以这里从 `observe_event` 一路走到 `reflection_input`，看实际记下来的来源。
+    #[tokio::test]
+    async fn observing_a_user_message_records_it_as_conversation_evidence() {
+        let store = Arc::new(InMemoryMindStore::new());
+        let services = MindServices::from_store(Arc::clone(&store));
+        let runtime = MindRuntime::new(services, active_config()).expect("valid Mind runtime");
+        let person_id = yunxi_core::PersonId::new();
+        let conversation_id = ConversationId::new();
+
+        runtime
+            .observe_event(&direct_message(
+                person_id,
+                conversation_id,
+                "我觉得你刚才答得太敷衍",
+            ))
+            .await
+            .expect("observe message");
+
+        let input = runtime
+            .reflection_input(
+                MindScope::Person { person_id },
+                ReflectionTrigger::Idle,
+                Utc::now(),
+            )
+            .await
+            .expect("reflection input")
+            .expect("消息应当进得了反思窗口");
+        assert!(!input.recent_events.is_empty(), "至少要记下一条经历");
+        assert!(
+            input
+                .recent_events
+                .iter()
+                .all(|event| event.evidence_source == BeliefSource::Conversation),
+            "用户消息必须记为 Conversation（0.9 那一档），实际：{:?}",
+            input
+                .recent_events
+                .iter()
+                .map(|event| event.evidence_source)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// **只有这两类事件进反思窗口，而且各自带对自己的档位。**
+    ///
+    /// 写错一档的后果在日志里完全看不出来：用户当面说的话会被当成她自己想了一遍。
+    #[test]
+    fn only_messages_and_collisions_enter_reflection_and_messages_are_the_hardest() {
+        let person = yunxi_core::PersonId::new();
+        let conversation = ConversationId::new();
+        let message = direct_message(person, conversation, "我觉得你刚才答得太敷衍");
+        assert_eq!(
+            experience_source_for(message.kind()),
+            Some(BeliefSource::Conversation),
+            "用户消息是 0.9 那一档"
+        );
+
+        // 其余事件一律不进窗口——它们的载荷是机器标签，不是她能反思的内容。
+        for kind in [
+            WorldEventKind::ActionFailed(yunxi_core::ActionFailedEvent {
+                idempotency_key: "k".to_string(),
+                error_category: "rate_limited".to_string(),
+            }),
+            WorldEventKind::ActionSucceeded(yunxi_core::ActionSucceededEvent {
+                idempotency_key: "k".to_string(),
+            }),
+            WorldEventKind::IdleTick,
+        ] {
+            assert_eq!(
+                experience_source_for(&kind),
+                None,
+                "这类事件不该进反思窗口：{kind:?}"
+            );
+        }
+    }
+
+    /// **"另外两档还没有生产者"这句必须被钉住，不能只写在注释里。**
+    ///
+    /// `reliability_of` 曾经有四个条目在生产路径上从没被读过，而且没有任何东西会因此
+    /// 变红——这就是"值写好了、没人用"能活很久的原因。这条测试对着**真实产出代码**
+    /// 断言两件事：
+    ///
+    /// 1. 声称有生产者的那几档，真的产出得到（`Seed` 来自 `seeded_beliefs`，
+    ///    `Conversation` 来自 `experience_source_for`）；
+    /// 2. 声称没有的 `Experience` / `ToolResult`，**确实**从这两条产出点拿不到。
+    ///
+    /// 第 2 条是关键：哪天有人给它们接上了通路，这里会红，逼着把 `reliability_of`
+    /// 上方的文档一起改掉，而不是留下"注释说没有、其实有"的漂移。
+    ///
+    /// 覆盖范围仅限这两个产出点（belief 证据的全部来源就是它们与反思/推断提案），
+    /// 所以它证明的是"这两档没被接种"，不是"全系统都产不出它们"。
+    #[test]
+    fn the_two_missing_reliability_tiers_are_actually_missing() {
+        let seeds = yunxi_core::seeded_beliefs(Utc::now());
+        assert!(!seeds.is_empty(), "Seed 这一档必须真的有产出");
+        assert!(
+            seeds
+                .iter()
+                .all(|belief| belief.source() == BeliefSource::Seed),
+            "种子产出点只能产出 Seed"
+        );
+
+        let person = yunxi_core::PersonId::new();
+        let conversation = ConversationId::new();
+        let message = direct_message(person, conversation, "一句话");
+
+        // 每一个可能被观察的世界事件：要么不进窗口，要么只能落进 Conversation/Reflection。
+        let observed_kinds = [
+            message.kind(),
+            &WorldEventKind::MessageCollisionDetected(yunxi_core::MessageCollisionDetectedEvent {
+                conversation_id: conversation,
+                outgoing_generation: 1,
+                conversation_version: 2,
+                fingerprint: 3,
+            }),
+            &WorldEventKind::ActionFailed(yunxi_core::ActionFailedEvent {
+                idempotency_key: "k".to_string(),
+                error_category: "rate_limited".to_string(),
+            }),
+            &WorldEventKind::ToolFailed(yunxi_core::ToolFailedEvent {
+                operation: "weather".to_string(),
+                error_category: "timeout".to_string(),
+                detail: "upstream timeout".to_string(),
+                requires_follow_up: false,
+            }),
+            &WorldEventKind::GoalCompleted(yunxi_core::GoalCompletedEvent {
+                goal_id: yunxi_core::GoalId::new(),
+            }),
+            &WorldEventKind::IdleTick,
+        ];
+        for kind in observed_kinds {
+            let source = experience_source_for(kind);
+            assert!(
+                !matches!(
+                    source,
+                    Some(BeliefSource::Experience | BeliefSource::ToolResult)
+                ),
+                "{kind:?} 被接进了 {source:?} 这一档——那说明有生产者了，\
+                 请同步改掉 reliability_of 上方的文档"
+            );
+        }
+
+        // 种子那一侧同样不产出这两档。
+        assert!(
+            seeds.iter().all(|belief| !matches!(
+                belief.source(),
+                BeliefSource::Experience | BeliefSource::ToolResult
+            )),
+            "种子产出点不该产出还没接线的那两档"
+        );
     }
 
     #[test]

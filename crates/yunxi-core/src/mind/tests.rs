@@ -473,6 +473,7 @@ fn scenario_h_day_boundary_reflects_over_multiple_events_as_one_batch() {
             summary: format!("同一主题事件 {offset}"),
             salience: 0.4,
             occurred_at: now() - Duration::minutes(i64::from(offset)),
+            evidence_source: BeliefSource::Reflection,
         })
         .collect();
     let input = ReflectionInput {

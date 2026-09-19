@@ -1,6 +1,6 @@
 use super::{
-    AgendaUpdateProposal, BeliefUpdateProposal, Episode, InterestUpdateProposal, MindReasonTag,
-    MindScope, MindSnapshot, MindValidationError, OpenQuestionUpdateProposal,
+    AgendaUpdateProposal, BeliefSource, BeliefUpdateProposal, Episode, InterestUpdateProposal,
+    MindReasonTag, MindScope, MindSnapshot, MindValidationError, OpenQuestionUpdateProposal,
     PreferenceUpdateProposal,
 };
 use crate::{EventId, TraceContext};
@@ -34,11 +34,22 @@ pub enum ReflectionDepth {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflectionEvent {
+    /// 这条经历的身份（去重用）。
     pub event_id: EventId,
     pub scope: MindScope,
     pub summary: String,
     pub salience: f32,
     pub occurred_at: DateTime<Utc>,
+    /// **这条经历若是某条看法的根据，它算哪一档证据。**
+    ///
+    /// 在这之前，反思路径把**所有**经历都按 [`BeliefSource::Reflection`]（0.55）挂可靠度：
+    /// 用户当面说的话、她自己做过的事、内部状态变化，在证据强度上完全一样。而那正
+    /// 是 `reliability_of` 想区分的东西——"用户明说"是 0.9，"自己的经历"是 0.7，
+    /// "她对自己经历的二次加工"才是 0.55。
+    ///
+    /// 由**事件的制造者**填（见 `MindRuntime::observe_event`）：它才知道这条经历是
+    /// 别人说的、自己做的，还是内部派生出来的。反思这一侧只负责按它取可靠度。
+    pub evidence_source: BeliefSource,
 }
 
 impl ReflectionEvent {

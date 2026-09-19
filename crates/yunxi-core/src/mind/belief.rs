@@ -533,6 +533,29 @@ pub enum BeliefOperation {
 /// 这张表就是它的唯一 owner：**同一种来源在生产里只有一个可靠度**，值有名字、
 /// 有理由，可以整体校准，不再散落在调用点里。数值不追求心理学精确，只要求次序
 /// 说得通：当事人说的最硬，工具与经历次之，模型推断最软，而种子是身份地基。
+///
+/// # 哪些条目真的有生产者（2026-09 核对，改表前先看这一段）
+///
+/// 这张表曾经有四个条目在生产路径上从没被读过——"值写好了、没人用"。现在逐个有主：
+///
+/// | 来源 | 生产路径 |
+/// |---|---|
+/// | `Seed` | `seeded_beliefs()`：启动时补齐的人设基础看法 |
+/// | `Conversation` | `observe_event` 的 `MessageReceived` → `ReflectionEvent.evidence_source` |
+/// | `Reflection` | `observe_event` 的 `MessageCollisionDetected`；反思候选提案本身 |
+/// | `Inference` | `[[INTERACTION_CUES]]` 的 mind 候选提案 |
+/// | `Experience` | **还没有**（见下） |
+/// | `ToolResult` | **还没有**（见下） |
+///
+/// 剩下两个不是漏了，是没有诚实的落点，**刻意留空**：
+/// - `Experience` 要的是"她自己做过的事"。反思窗口目前只收载荷**是自然语言**的事件
+///   （用户消息、一条内部状态说明）；`ActionFailed` / `ActionRejected` /
+///   `GoalCompleted` 的载荷是机器标签（`error_category`、裸 `goal_id`），写进反思
+///   提示词等于把内部实现泄进她的认知。要给这一档找主，得先让记忆/情节的来源与 id
+///   一路带进反思（`ReflectionInput.salient_memories` 现在是 `Vec<String>`，`MemoryId`
+///   在上游就丢了），那是一次独立的改动。
+/// - `ToolResult` 更没有落点：工具结果归 world model，全仓库不存在"工具结果 →
+///   belief 证据"这条路。要接只能凭空造一条设计上不存在的通路。
 #[must_use]
 pub const fn reliability_of(source: BeliefSource) -> f32 {
     match source {
