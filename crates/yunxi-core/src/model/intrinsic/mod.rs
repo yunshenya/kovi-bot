@@ -12,7 +12,10 @@ mod tokenizer;
 mod vision;
 
 use crate::executive::plan::{DecisionDisposition, PlannerInput, PlannerOutput};
-use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
+use crate::model::{
+    ModelBackend, ModelBackendError, ModelBackendFuture, ModelExecution, ModelResponse,
+    ModelResponseFuture,
+};
 use crate::perception::event::{AttachmentKind, WorldEventKind};
 use crate::{CognitiveIntent, MessageContent};
 use std::sync::Arc;
@@ -175,39 +178,58 @@ impl IntrinsicModelBackend {
 
 impl ModelBackend for IntrinsicModelBackend {
     fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+        Box::pin(self.plan_response(input))
+    }
+
+    fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
         Box::pin(async move {
-            let Some((prompt, reply_to, conversation_id)) = Self::prompt(input) else {
-                return Ok(PlannerOutput::silent());
-            };
-            let output = self
-                .generate(input, prompt)
+            let plan = self.plan_response(input).await?;
+            Ok(ModelResponse {
+                plan,
+                // 本体后端确知来源与自己的版本。`fallback_used` 由复合后端
+                // 在"强档先失败过"时抬高——那一层才知道这次是不是降级来的。
+                execution: ModelExecution::intrinsic(false, Some(self.runtime.version())),
+            })
+        })
+    }
+}
+
+impl IntrinsicModelBackend {
+    async fn plan_response(
+        &self,
+        input: &PlannerInput,
+    ) -> Result<PlannerOutput, ModelBackendError> {
+        let Some((prompt, reply_to, conversation_id)) = Self::prompt(input) else {
+            return Ok(PlannerOutput::silent());
+        };
+        let output =
+            self.generate(input, prompt)
                 .await
                 .map_err(|error| match error {
                     IntrinsicInferenceError::Unavailable
                     | IntrinsicInferenceError::QueueTimeout => ModelBackendError::Unavailable,
                     other => ModelBackendError::failed(other.to_string(), other.retryable()),
                 })?;
-            let text = output.text.trim();
-            if text.is_empty() || is_silent_marker(text) {
-                return Ok(PlannerOutput::silent());
-            }
-            let content = MessageContent::text(text.to_owned());
-            content
-                .validate()
-                .map_err(|error| ModelBackendError::InvalidPlan {
-                    reason: error.to_string(),
-                })?;
-            Ok(PlannerOutput {
-                disposition: DecisionDisposition::Reply,
-                intents: vec![CognitiveIntent::respond_to(
-                    conversation_id,
-                    content,
-                    reply_to,
-                )],
-                state_updates: Vec::new(),
-                expectations: Vec::new(),
-                goal: None,
-            })
+        let text = output.text.trim();
+        if text.is_empty() || is_silent_marker(text) {
+            return Ok(PlannerOutput::silent());
+        }
+        let content = MessageContent::text(text.to_owned());
+        content
+            .validate()
+            .map_err(|error| ModelBackendError::InvalidPlan {
+                reason: error.to_string(),
+            })?;
+        Ok(PlannerOutput {
+            disposition: DecisionDisposition::Reply,
+            intents: vec![CognitiveIntent::respond_to(
+                conversation_id,
+                content,
+                reply_to,
+            )],
+            state_updates: Vec::new(),
+            expectations: Vec::new(),
+            goal: None,
         })
     }
 }

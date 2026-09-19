@@ -123,7 +123,14 @@ pub struct DecisionRecord {
     pub reason_tags: Vec<ExecutiveReasonTag>,
     pub relevant_agenda_items: Vec<crate::AgendaItemId>,
     pub confidence: f32,
-    pub selected_cognitive_tier: CognitiveTier,
+    /// **实际**答了这一轮的那一档；`None` 表示这一轮的执行来源无法归因。
+    ///
+    /// 它以前是非可选的，于是记录代码只能拿**调用前**的能力快照顶上，
+    /// 把"我打算走强档"写成"强档答了"——强档失败、本体接手的那一轮因此
+    /// 被记成 `Standard / fallback_used=false`。宁可如实记"不知道"，
+    /// 也不要给模型评估与训练样本归因喂一个编出来的档位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_cognitive_tier: Option<CognitiveTier>,
     pub fallback_used: bool,
     pub intrinsic_model_version: Option<IntrinsicModelVersion>,
     pub created_at: DateTime<Utc>,
@@ -143,7 +150,9 @@ impl DecisionRecord {
             reason_tags: Vec::new(),
             relevant_agenda_items: Vec::new(),
             confidence: 0.0,
-            selected_cognitive_tier: CognitiveTier::Reflex,
+            // 还没归因。以前这里写 `Reflex`，等于一条刚建出来的记录先声称
+            // 自己是确定性兜底；归因要么由执行来源填上，要么如实留空。
+            selected_cognitive_tier: None,
             fallback_used: false,
             intrinsic_model_version: None,
             created_at: now,
@@ -159,6 +168,17 @@ impl DecisionRecord {
         }
         if let Some(version) = &self.intrinsic_model_version {
             version.validate()?;
+        }
+        // "降级"和"本体版本"只在真的走本体时成立。把这条写成不变量，
+        // 是为了让"档位与执行来源不一致"在写入前就炸，而不是等到评估
+        // 训练样本时才发现归因错了。
+        if self.fallback_used && self.selected_cognitive_tier != Some(CognitiveTier::Intrinsic) {
+            return Err("decision record marks a fallback outside the intrinsic tier");
+        }
+        if self.intrinsic_model_version.is_some()
+            && self.selected_cognitive_tier != Some(CognitiveTier::Intrinsic)
+        {
+            return Err("decision record carries an intrinsic version outside the intrinsic tier");
         }
         Ok(())
     }
@@ -273,5 +293,43 @@ impl DecisionRecordStore {
         }
         self.records = restored;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_record_does_not_claim_a_tier_it_did_not_execute() {
+        let record = DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        assert_eq!(record.selected_cognitive_tier, None);
+        assert!(!record.fallback_used);
+        assert_eq!(record.intrinsic_model_version, None);
+    }
+
+    #[test]
+    fn an_inconsistent_attribution_is_rejected_before_it_is_stored() {
+        let version =
+            IntrinsicModelVersion::new("mini", "v1", "hash").expect("version should validate");
+
+        let mut downgraded_outside_intrinsic =
+            DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        downgraded_outside_intrinsic.selected_cognitive_tier = Some(CognitiveTier::Standard);
+        downgraded_outside_intrinsic.fallback_used = true;
+        assert!(downgraded_outside_intrinsic.validate().is_err());
+
+        let mut version_outside_intrinsic =
+            DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        version_outside_intrinsic.selected_cognitive_tier = Some(CognitiveTier::Standard);
+        version_outside_intrinsic.intrinsic_model_version = Some(version.clone());
+        assert!(version_outside_intrinsic.validate().is_err());
+
+        let mut honest =
+            DecisionRecord::new(EventId::new(), DecisionDisposition::Silent, Utc::now());
+        honest.selected_cognitive_tier = Some(CognitiveTier::Intrinsic);
+        honest.fallback_used = true;
+        honest.intrinsic_model_version = Some(version);
+        assert!(honest.validate().is_ok());
     }
 }

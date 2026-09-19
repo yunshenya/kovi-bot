@@ -1,8 +1,11 @@
 //! Minimal Strong -> Intrinsic -> Reflex selection.
 
 use super::{CognitiveCapabilitySnapshot, CognitiveTier};
-use crate::executive::plan::{PlannerInput, PlannerOutput};
-use crate::model::{ModelBackend, ModelBackendError, ModelBackendFuture};
+use crate::executive::plan::PlannerInput;
+use crate::model::{
+    ModelBackend, ModelBackendError, ModelBackendFuture, ModelExecution, ModelResponse,
+    ModelResponseFuture,
+};
 use crate::perception::event::{AttachmentKind, WorldEventKind};
 use std::sync::{
     Arc,
@@ -161,16 +164,25 @@ impl CognitiveModelStack {
         }
     }
 
+    /// 选定一档并执行，**连同执行来源一起返回**。
+    ///
+    /// 归因落在这里而不是上层：只有这一层知道它把这次调用派给了谁，
+    /// 也只有这一层知道本体是在强档失败之后接手的。子后端自己报告的来源
+    /// 优先（它可能比本层知道得更多，例如本体模型版本）；它若说不出，
+    /// 就用这里确知的派发事实补上。
     pub async fn complete_with_selection(
         &self,
         input: &PlannerInput,
-    ) -> Result<PlannerOutput, ModelBackendError> {
+    ) -> Result<ModelResponse, ModelBackendError> {
         match self.select(input) {
             ModelSelection::Strong => {
                 self.metrics.strong_calls.fetch_add(1, Ordering::Relaxed);
                 let strong = self.strong.as_ref().expect("selection checked presence");
-                match strong.complete(input).await {
-                    Ok(output) => Ok(output),
+                match strong.complete_attributed(input).await {
+                    Ok(response) => Ok(ModelResponse {
+                        execution: response.execution.or(ModelExecution::Strong),
+                        ..response
+                    }),
                     Err(error)
                         if self.policy.strong_to_intrinsic
                             && self.policy.max_model_attempts >= 2
@@ -179,7 +191,7 @@ impl CognitiveModelStack {
                     {
                         self.metrics.fallback_count.fetch_add(1, Ordering::Relaxed);
                         self.metrics.intrinsic_calls.fetch_add(1, Ordering::Relaxed);
-                        self.intrinsic.complete(input).await
+                        self.intrinsic_response(input, true).await
                     }
                     Err(error) => Err(error),
                 }
@@ -207,7 +219,7 @@ impl CognitiveModelStack {
                     }
                 }
                 self.metrics.intrinsic_calls.fetch_add(1, Ordering::Relaxed);
-                self.intrinsic.complete(input).await
+                self.intrinsic_response(input, false).await
             }
             ModelSelection::Reflex => {
                 self.metrics
@@ -216,6 +228,40 @@ impl CognitiveModelStack {
                 Err(ModelBackendError::Unavailable)
             }
         }
+    }
+
+    /// 调本体后端，并把"确实是本体答的"补进它自己的来源报告。
+    async fn intrinsic_response(
+        &self,
+        input: &PlannerInput,
+        fallback_used: bool,
+    ) -> Result<ModelResponse, ModelBackendError> {
+        let response = self.intrinsic.complete_attributed(input).await?;
+        // 版本从子后端拿；它说不出时退回能力快照里**已安装**的那一份——
+        // 那是引擎的属性，不是"我打算走哪一档"的意图。
+        let installed = input
+            .executive
+            .cognitive_capability
+            .intrinsic_version
+            .clone();
+        let known = ModelExecution::intrinsic(
+            fallback_used,
+            response
+                .execution
+                .intrinsic_version()
+                .cloned()
+                .or(installed),
+        );
+        let execution = response.execution.or(known);
+        let execution = if fallback_used {
+            execution.mark_fallback()
+        } else {
+            execution
+        };
+        Ok(ModelResponse {
+            plan: response.plan,
+            execution,
+        })
     }
 }
 
@@ -253,6 +299,14 @@ fn input_requires_vision(input: &PlannerInput) -> bool {
 
 impl ModelBackend for CognitiveModelStack {
     fn complete<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+        Box::pin(async move {
+            self.complete_with_selection(input)
+                .await
+                .map(|response| response.plan)
+        })
+    }
+
+    fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
         Box::pin(self.complete_with_selection(input))
     }
 }

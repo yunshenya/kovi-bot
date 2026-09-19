@@ -12,7 +12,10 @@ mod turn_gate;
 
 use serde::{Deserialize, Serialize};
 
-pub use backend::{ModelBackend, ModelBackendError, ModelBackendFuture};
+pub use backend::{
+    ModelBackend, ModelBackendError, ModelBackendFuture, ModelExecution, ModelResponse,
+    ModelResponseFuture,
+};
 pub use capability::{IntrinsicCapability, IntrinsicCapabilitySet, ModelCapability};
 pub use fallback::{
     CognitiveModelStack, CognitiveStackMetrics, CognitiveStackMetricsSnapshot, ModelFallbackPolicy,
@@ -299,6 +302,56 @@ mod tests {
             let result = self.result.clone();
             Box::pin(async move { result })
         }
+    }
+
+    /// 复合后端必须报告**真的答了**的那一档，而不是它打算走的那一档。
+    #[tokio::test]
+    async fn the_stack_reports_who_actually_answered() {
+        let strong = Arc::new(CountingBackend::success());
+        let intrinsic = Arc::new(CountingBackend::success());
+        let stack = CognitiveModelStack::new(
+            Arc::clone(&intrinsic) as Arc<dyn ModelBackend>,
+            Some(Arc::clone(&strong) as Arc<dyn ModelBackend>),
+            ModelFallbackPolicy::default(),
+        )
+        .expect("fallback policy should validate");
+        let mut strong_input = input();
+        strong_input.executive.cognitive_capability.preferred_tier = CognitiveTier::Standard;
+        let response = stack
+            .complete_with_selection(&strong_input)
+            .await
+            .expect("strong success should pass");
+        assert_eq!(response.execution, ModelExecution::Strong);
+
+        let strong_failure = Arc::new(CountingBackend::retryable_failure());
+        let intrinsic_fallback = Arc::new(CountingBackend::success());
+        let fallback_stack = CognitiveModelStack::new(
+            Arc::clone(&intrinsic_fallback) as Arc<dyn ModelBackend>,
+            Some(Arc::clone(&strong_failure) as Arc<dyn ModelBackend>),
+            ModelFallbackPolicy::default(),
+        )
+        .expect("fallback policy should validate");
+        let response = fallback_stack
+            .complete_with_selection(&strong_input)
+            .await
+            .expect("retryable strong failure should use intrinsic once");
+        assert_eq!(response.execution.tier(), Some(CognitiveTier::Intrinsic));
+        assert!(
+            response.execution.fallback_used(),
+            "强档先失败过，来源必须标出这是降级来的"
+        );
+        assert_eq!(response.execution.intrinsic_version(), None);
+
+        // 子后端说不出自己的版本时，退回能力快照里**已安装**的那一份。
+        let installed = IntrinsicModelVersion::new("mini", "v1", "installed-hash")
+            .expect("version should validate");
+        let mut versioned = strong_input.clone();
+        versioned.executive.cognitive_capability.intrinsic_version = Some(installed.clone());
+        let response = fallback_stack
+            .complete_with_selection(&versioned)
+            .await
+            .expect("retryable strong failure should use intrinsic once");
+        assert_eq!(response.execution.intrinsic_version(), Some(&installed));
     }
 
     #[tokio::test]

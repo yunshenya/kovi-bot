@@ -30,12 +30,115 @@
 //! `DecisionDisposition`），代价大于收益。**2026-09-18 明确选择接受这条双向引用。**
 
 use crate::executive::plan::{PlannerInput, PlannerOutput};
+use crate::model::{CognitiveTier, IntrinsicModelVersion};
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use thiserror::Error;
 
 pub type ModelBackendFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PlannerOutput, ModelBackendError>> + Send + 'a>>;
+
+/// 带执行来源的模型应答。
+pub type ModelResponseFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ModelResponse, ModelBackendError>> + Send + 'a>>;
+
+/// 计划本身回答"决定做什么"，`execution` 回答"这是谁做的"。
+///
+/// 两者必须一起返回。只在计划里回一条文字、让上层拿**调用前**的能力快照去猜
+/// 实际模型，会把"我打算走强档"记成"强档答了"：强档失败、本体接手的那一轮
+/// 于是被账本写成 `Standard / fallback_used=false / version=None`，
+/// 污染后续的模型评估与训练样本归因。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelResponse {
+    pub plan: PlannerOutput,
+    pub execution: ModelExecution,
+}
+
+/// **这一轮的计划实际由谁产生。**
+///
+/// 只能由真的分发了这次调用的那一层报告，不能由上层从调用前的意图推断。
+/// [`Self::Unattributed`] 是一个如实的不确定：宿主中继、测试替身说不出执行
+/// 来源时用它，上层**不得**把它折算成某一档。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelExecution {
+    /// 宿主的强档模型。
+    Strong,
+    /// Core 的本体模型。`fallback_used` 表示强档先失败过。
+    Intrinsic {
+        fallback_used: bool,
+        version: Option<IntrinsicModelVersion>,
+    },
+    /// Core 自己的确定性兜底：这一轮没有任何模型参与。
+    Reflex,
+    /// 这个后端不报告执行来源。
+    Unattributed,
+}
+
+impl ModelExecution {
+    #[must_use]
+    pub const fn intrinsic(fallback_used: bool, version: Option<IntrinsicModelVersion>) -> Self {
+        Self::Intrinsic {
+            fallback_used,
+            version,
+        }
+    }
+
+    /// 执行档位；`None` 表示这一轮没有可归因的模型。
+    #[must_use]
+    pub const fn tier(&self) -> Option<CognitiveTier> {
+        match self {
+            Self::Strong => Some(CognitiveTier::Standard),
+            Self::Intrinsic { .. } => Some(CognitiveTier::Intrinsic),
+            Self::Reflex => Some(CognitiveTier::Reflex),
+            Self::Unattributed => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn fallback_used(&self) -> bool {
+        matches!(
+            self,
+            Self::Intrinsic {
+                fallback_used: true,
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub fn intrinsic_version(&self) -> Option<&IntrinsicModelVersion> {
+        match self {
+            Self::Intrinsic { version, .. } => version.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// 用已知来源替换未知来源；已知来源不被覆盖。
+    ///
+    /// 复合后端拿它把"我把它派给了本体"这条自己确知的事实，补到子后端
+    /// 说不出执行来源的应答上。
+    #[must_use]
+    pub fn or(self, known: Self) -> Self {
+        match self {
+            Self::Unattributed => known,
+            attributed => attributed,
+        }
+    }
+
+    /// 把"这次是降级来的"标上；不改变来源与版本。
+    #[must_use]
+    pub fn mark_fallback(self) -> Self {
+        match self {
+            Self::Intrinsic { version, .. } => Self::Intrinsic {
+                fallback_used: true,
+                version,
+            },
+            other => other,
+        }
+    }
+}
 
 /// Platform-neutral model boundary.  An implementation may use a local
 /// model, a remote service, or a deterministic policy engine.  It receives
@@ -50,6 +153,21 @@ pub trait ModelBackend: Send + Sync {
 
     fn complete<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
         self.plan(input)
+    }
+
+    /// 计划 + 执行来源。决策账本用这一条，不用 [`Self::complete`]。
+    ///
+    /// 默认实现把结果标成 [`ModelExecution::Unattributed`]：一个后端如果不知道
+    /// 该报告什么，就**如实说不确定**，而不是让上层拿调用前的意图当执行事实。
+    /// 复合后端（[`super::CognitiveModelStack`]）与本体后端会覆盖它。
+    fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
+        let future = self.complete(input);
+        Box::pin(async move {
+            future.await.map(|plan| ModelResponse {
+                plan,
+                execution: ModelExecution::Unattributed,
+            })
+        })
     }
 }
 

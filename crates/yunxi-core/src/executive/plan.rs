@@ -1125,7 +1125,7 @@ impl DecisionPlan {
 // 这里只**使用**它：规划需要一个语言/语义能力，但不拥有这个能力的契约。
 // 之所以接受 `model` 与 `planner` 的模块级双向引用（端口的签名提到
 // `PlannerInput`/`PlannerOutput`），见 `model/backend.rs` 顶部的取舍说明。
-use crate::model::{ModelBackend, ModelBackendError};
+use crate::model::{ModelBackend, ModelBackendError, ModelResponse};
 
 /// Planner orchestration and output validation.  The planner owns no runtime
 /// state, so the same instance can safely be shared by multiple runtimes.
@@ -1173,16 +1173,30 @@ impl Planner {
     }
 
     pub async fn plan(&self, input: &PlannerInput) -> Result<PlannerOutput, PlannerError> {
+        Ok(self.plan_attributed(input).await?.plan)
+    }
+
+    /// 与 [`Self::plan`] 相同，但把**执行来源**一起交出来。
+    ///
+    /// 决策账本要的是"谁真的答了"，只有端口能回答；规划这一层只负责校验，
+    /// 不替后端猜。
+    pub async fn plan_attributed(
+        &self,
+        input: &PlannerInput,
+    ) -> Result<ModelResponse, PlannerError> {
         input
             .validate(self.max_trace_depth)
             .map_err(PlannerError::InvalidInput)?;
-        let output = self
+        let response = self
             .model
-            .complete(input)
+            .complete_attributed(input)
             .await
             .map_err(PlannerError::Model)?;
-        output.validate().map_err(PlannerError::InvalidOutput)?;
-        Ok(output)
+        response
+            .plan
+            .validate()
+            .map_err(PlannerError::InvalidOutput)?;
+        Ok(response)
     }
 }
 

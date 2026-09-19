@@ -3701,7 +3701,7 @@ impl CognitiveRuntime {
         let input = input.with_capabilities(Vec::new());
         validate_due_open_loop_context(&input)?;
         observation = observation.with_stage(RuntimeStage::Planning);
-        let plan = planner.plan(&input).await?;
+        let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
         self.settle_expression_proposal(&planner_event, &input, &plan)
@@ -3709,7 +3709,7 @@ impl CognitiveRuntime {
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
         self.apply_state_updates(&input, &plan, deferred_due_resolution)
             .await?;
-        record_planner_decision(&self.executive, &input, &plan, None);
+        record_planner_decision(&self.executive, &input, &plan, None, &execution);
         Ok(PlannedProcessingOutcome::Planned {
             observation,
             plan,
@@ -3889,7 +3889,7 @@ impl CognitiveRuntime {
         let input = input.with_capabilities(capabilities);
         validate_due_open_loop_context(&input)?;
         observation = observation.with_stage(RuntimeStage::Planning);
-        let plan = planner.plan(&input).await?;
+        let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
         // Registered before anything dispatches: a result that arrives before
@@ -4247,7 +4247,13 @@ impl CognitiveRuntime {
                     .await?;
             }
         }
-        record_planner_decision(&self.executive, &input, &plan, selected_action.as_ref());
+        record_planner_decision(
+            &self.executive,
+            &input,
+            &plan,
+            selected_action.as_ref(),
+            &execution,
+        );
         Ok(PlannedProcessingOutcome::Planned {
             observation,
             plan,
@@ -5025,16 +5031,20 @@ fn observed_without_planning(observation: RuntimeObservation) -> PlannedProcessi
 /// PlannerInput deliberately has no model-confidence field, so zero means
 /// "unknown" rather than inventing confidence from event salience or output
 /// quality. A failed record write is telemetry loss, not a runtime failure.
+///
+/// 模型归因取自 `execution`——**实际答了这一轮的那一档**，由分发了这次调用的
+/// 端口层报告。以前它是从 `input` 里调用前的 `current_tier` 推的，于是"强档失败、
+/// 本体接手"的那一轮被记成 `Standard / fallback_used=false / version=None`。
 fn record_planner_decision(
     executive: &ExecutiveController,
     input: &PlannerInput,
     plan: &DecisionPlan,
     materialized_action: Option<&crate::ProposedAction>,
+    execution: &crate::ModelExecution,
 ) {
     let capability = &input.executive.cognitive_capability;
-    let selected_cognitive_tier = capability.current_tier;
-    let fallback_used = selected_cognitive_tier == crate::CognitiveTier::Intrinsic
-        && capability.preferred_tier.is_strong();
+    let selected_cognitive_tier = execution.tier();
+    let fallback_used = execution.fallback_used();
     let mut record = DecisionRecord::new(input.event.id(), plan.disposition, Utc::now());
     record.selected_action = materialized_action
         .and_then(decision_action_kind_from_proposed_action)
@@ -5053,12 +5063,15 @@ fn record_planner_decision(
         .collect();
     record.selected_cognitive_tier = selected_cognitive_tier;
     record.fallback_used = fallback_used;
-    record.intrinsic_model_version =
-        if selected_cognitive_tier == crate::CognitiveTier::Intrinsic || fallback_used {
-            capability.intrinsic_version.clone()
-        } else {
-            None
-        };
+    // 版本只在本体真的答了的时候记。执行来源说不出是哪一档时留空，
+    // 而不是拿快照里"装了哪个本体"冒充"这一轮用了它"。
+    record.intrinsic_model_version = match selected_cognitive_tier {
+        Some(crate::CognitiveTier::Intrinsic) => execution
+            .intrinsic_version()
+            .cloned()
+            .or_else(|| capability.intrinsic_version.clone()),
+        _ => None,
+    };
     record.reason_tags = decision_reason_tags(input, selected_cognitive_tier, fallback_used);
     if let Some(proposal) = input.expression_proposal.as_ref() {
         record.confidence = proposal.brief().impulse();
@@ -5129,7 +5142,7 @@ fn decision_action_kind_from_proposed_action(
 
 fn decision_reason_tags(
     input: &PlannerInput,
-    selected_cognitive_tier: crate::CognitiveTier,
+    selected_cognitive_tier: Option<crate::CognitiveTier>,
     fallback_used: bool,
 ) -> Vec<ExecutiveReasonTag> {
     let capability = &input.executive.cognitive_capability;
@@ -5146,13 +5159,14 @@ fn decision_reason_tags(
     if !capability.intrinsic_health.can_serve() {
         add(ExecutiveReasonTag::IntrinsicModelUnavailable);
     }
-    if selected_cognitive_tier == crate::CognitiveTier::Intrinsic {
+    if selected_cognitive_tier == Some(crate::CognitiveTier::Intrinsic) {
         add(ExecutiveReasonTag::CognitiveTierIntrinsic);
     }
-    if selected_cognitive_tier == crate::CognitiveTier::Reflex {
+    if selected_cognitive_tier == Some(crate::CognitiveTier::Reflex) {
         add(ExecutiveReasonTag::ReflexOnly);
     }
-    if selected_cognitive_tier < capability.preferred_tier {
+    // 来源不可归因时不比档位：`None` 不是"最低档"，说它降级是编的。
+    if selected_cognitive_tier.is_some_and(|tier| tier < capability.preferred_tier) {
         add(ExecutiveReasonTag::CognitiveTierDowngraded);
     }
     if fallback_used {
@@ -7711,7 +7725,10 @@ mod tests {
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
     };
-    use crate::model::{ModelBackend, ModelBackendFuture};
+    use crate::model::{
+        CognitiveCapabilitySnapshot, CognitiveModelStack, CognitiveTier, IntrinsicModelVersion,
+        ModelBackend, ModelBackendFuture, ModelFallbackPolicy, ModelHealth,
+    };
     use crate::motivation::goal::{Goal, GoalDraft, GoalKind};
     use crate::motivation::open_loop::{OpenLoop, OpenLoopDraft, OpenLoopKind, OpenLoopStatus};
     use crate::perception::event::{
@@ -9438,6 +9455,97 @@ mod tests {
         assert_eq!(records[0].disposition, DecisionDisposition::Silent);
         assert_eq!(records[0].selected_action, None);
         assert_eq!(records[0].selected_action_id, None);
+    }
+
+    /// 强档失败、本体接手的那一轮，账本必须记**实际答了的**那一档。
+    ///
+    /// 归因以前是从 `input` 里调用前的 `current_tier` 推的：那条路径会把这一轮
+    /// 写成 `Standard / fallback_used=false / version=None`，于是一次降级被记成
+    /// "强档答了"，后续的模型评估与训练样本归因跟着错。
+    #[tokio::test]
+    async fn the_decision_ledger_records_the_model_that_actually_answered() {
+        let version =
+            IntrinsicModelVersion::new("mini", "v1", "manifest-hash").expect("valid version");
+        let stack = CognitiveModelStack::new(
+            Arc::new(AnsweringModel) as Arc<dyn ModelBackend>,
+            Some(Arc::new(UnavailableStrongModel) as Arc<dyn ModelBackend>),
+            ModelFallbackPolicy::default(),
+        )
+        .expect("fallback policy should validate");
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+        runtime = runtime.with_planner(Planner::new(Arc::new(stack)));
+        runtime
+            .executive()
+            .set_capability(CognitiveCapabilitySnapshot {
+                current_tier: CognitiveTier::Standard,
+                preferred_tier: CognitiveTier::Standard,
+                intrinsic_health: ModelHealth::Healthy,
+                strong_available: true,
+                text_available: true,
+                vision_available: true,
+                intrinsic_version: Some(version.clone()),
+            })
+            .expect("capability should validate");
+
+        runtime
+            .process_event_with_planner(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::High,
+                WorldEventKind::HostStarted,
+            ))
+            .await
+            .expect("attended event should plan");
+
+        let records = runtime.executive().snapshot().recent_decisions;
+        let last = records.last().expect("a decision must be recorded");
+        assert_eq!(
+            last.selected_cognitive_tier,
+            Some(CognitiveTier::Intrinsic),
+            "本体接手的这一轮被记成了别的档位"
+        );
+        assert!(last.fallback_used, "强档先失败过，账本必须记下降级");
+        assert_eq!(last.intrinsic_model_version.as_ref(), Some(&version));
+    }
+
+    /// 后端说不出执行来源时，账本记"不知道"，而不是挑一个档位顶上。
+    #[tokio::test]
+    async fn an_unattributed_backend_leaves_the_ledger_tier_empty() {
+        let (_handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("valid runtime");
+        runtime = runtime.with_planner(Planner::from_model(AnsweringModel));
+        runtime
+            .process_event_with_planner(WorldEvent::new(
+                Utc::now(),
+                EventScope::Global,
+                EventPriority::High,
+                WorldEventKind::HostStarted,
+            ))
+            .await
+            .expect("attended event should plan");
+
+        let records = runtime.executive().snapshot().recent_decisions;
+        let last = records.last().expect("a decision must be recorded");
+        assert_eq!(last.selected_cognitive_tier, None);
+        assert!(!last.fallback_used);
+        assert_eq!(last.intrinsic_model_version, None);
+    }
+
+    struct UnavailableStrongModel;
+
+    impl ModelBackend for UnavailableStrongModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async { Err(crate::ModelBackendError::Unavailable) })
+        }
+    }
+
+    struct AnsweringModel;
+
+    impl ModelBackend for AnsweringModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async { Ok(DecisionPlan::silent()) })
+        }
     }
 
     #[test]
