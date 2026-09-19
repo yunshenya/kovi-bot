@@ -44,6 +44,7 @@ use crate::state::working::{
 };
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -553,6 +554,100 @@ pub enum DataErasureError {
     WorkingState(#[from] WorkingStateError),
 }
 
+/// A bounded record of the Core stages reached by one event.
+///
+/// The trace is deliberately a bitset rather than a growing event log: it is
+/// attached to every [`RuntimeObservation`], stays cheap on the hot path, and
+/// still answers the operational question "which boundary did this turn
+/// cross?". The causal identity remains [`TraceContext`](crate::TraceContext)
+/// on the event itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeStageTrace(u16);
+
+/// Stages in the canonical Core turn pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeStage {
+    Ingress,
+    Perception,
+    Attention,
+    StateTransition,
+    ExpressionGate,
+    Planning,
+    Arbitration,
+    ActionDispatch,
+    Feedback,
+}
+
+impl RuntimeStage {
+    const fn bit(self) -> u16 {
+        match self {
+            Self::Ingress => 1 << 0,
+            Self::Perception => 1 << 1,
+            Self::Attention => 1 << 2,
+            Self::StateTransition => 1 << 3,
+            Self::ExpressionGate => 1 << 4,
+            Self::Planning => 1 << 5,
+            Self::Arbitration => 1 << 6,
+            Self::ActionDispatch => 1 << 7,
+            Self::Feedback => 1 << 8,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Perception => "perception",
+            Self::Attention => "attention",
+            Self::StateTransition => "state_transition",
+            Self::ExpressionGate => "expression_gate",
+            Self::Planning => "planning",
+            Self::Arbitration => "arbitration",
+            Self::ActionDispatch => "action_dispatch",
+            Self::Feedback => "feedback",
+        }
+    }
+}
+
+impl RuntimeStageTrace {
+    #[must_use]
+    pub const fn with(self, stage: RuntimeStage) -> Self {
+        Self(self.0 | stage.bit())
+    }
+
+    #[must_use]
+    pub const fn contains(self, stage: RuntimeStage) -> bool {
+        self.0 & stage.bit() != 0
+    }
+}
+
+impl fmt::Display for RuntimeStageTrace {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for stage in [
+            RuntimeStage::Ingress,
+            RuntimeStage::Perception,
+            RuntimeStage::Attention,
+            RuntimeStage::StateTransition,
+            RuntimeStage::ExpressionGate,
+            RuntimeStage::Planning,
+            RuntimeStage::Arbitration,
+            RuntimeStage::ActionDispatch,
+            RuntimeStage::Feedback,
+        ] {
+            if !self.contains(stage) {
+                continue;
+            }
+            if !first {
+                formatter.write_str("->")?;
+            }
+            formatter.write_str(stage.as_str())?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     Accepted,
@@ -573,11 +668,22 @@ pub enum SubmitError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeObservation {
     pub event_id: EventId,
+    pub trace_id: EventId,
+    pub root_event_id: EventId,
     pub event_type: EventType,
     pub scope: EventScope,
     pub priority: EventPriority,
     pub attention: AttentionResult,
     pub state: StateUpdate,
+    pub stages: RuntimeStageTrace,
+}
+
+impl RuntimeObservation {
+    #[must_use]
+    pub const fn with_stage(mut self, stage: RuntimeStage) -> Self {
+        self.stages = self.stages.with(stage);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3037,7 +3143,7 @@ impl CognitiveRuntime {
             if let Some(stale) = self.pending_tool_follow_ups.pop_front() {
                 let stale_root = stale.trace().root_event_id();
                 if let ProcessingOutcome::Observed(observation) = self.process_event(stale) {
-                    feedback.push(observation);
+                    feedback.push(observation.with_stage(RuntimeStage::Feedback));
                 }
                 // 被挤掉的这一条同样是这个根的最后一次出场机会。别的消费路径都会
                 // 归还工具预算（`release_tool_budget_root_if_terminal` 是唯一会
@@ -3411,6 +3517,12 @@ impl CognitiveRuntime {
         if let Err(error) = event.validate(self.max_trace_depth) {
             return ProcessingOutcome::RejectedEvent { event, error };
         }
+        let trace = event.trace();
+        let stages = RuntimeStageTrace::default()
+            .with(RuntimeStage::Ingress)
+            .with(RuntimeStage::Perception)
+            .with(RuntimeStage::Attention)
+            .with(RuntimeStage::StateTransition);
         if let WorldEventKind::MessageReceived(message) = event.kind() {
             let owners = [
                 crate::Owner::Conversation(message.conversation_id),
@@ -3472,11 +3584,14 @@ impl CognitiveRuntime {
         );
         ProcessingOutcome::Observed(RuntimeObservation {
             event_id: event.id(),
+            trace_id: trace.trace_id(),
+            root_event_id: trace.root_event_id(),
             event_type: event.kind().event_type(),
             scope: event.scope(),
             priority: event.priority(),
             attention,
             state,
+            stages,
         })
     }
 
@@ -3547,6 +3662,7 @@ impl CognitiveRuntime {
         // 旁听噪音在更前面那道知觉闸门就已经被挡住了。
         let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
+        observation = observation.with_stage(RuntimeStage::ExpressionGate);
         let gate = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
             self.record_prejudged_silence(&planner_event, *reason, *judged_at);
@@ -3574,6 +3690,7 @@ impl CognitiveRuntime {
             .ok_or(PlannerError::Model(crate::ModelBackendError::Unavailable))?;
         let input = input.with_capabilities(Vec::new());
         validate_due_open_loop_context(&input)?;
+        observation = observation.with_stage(RuntimeStage::Planning);
         let plan = planner.plan(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
@@ -3707,6 +3824,7 @@ impl CognitiveRuntime {
         // 判 Silence / Wait 时模型一次都不调用。
         let mut input = self.hydrate_planner_context(input).await;
         self.record_task_thoughts(planner_event.trace().root_event_id(), &input.thoughts);
+        observation = observation.with_stage(RuntimeStage::ExpressionGate);
         let gate = self.appraise_expression(&planner_event, observation.attention, &input);
         if let Some(ExpressionGate::Prejudged { reason, judged_at }) = gate.as_ref() {
             self.record_prejudged_silence(&planner_event, *reason, *judged_at);
@@ -3761,6 +3879,7 @@ impl CognitiveRuntime {
             .ok_or(PlannerError::Model(crate::ModelBackendError::Unavailable))?;
         let input = input.with_capabilities(capabilities);
         validate_due_open_loop_context(&input)?;
+        observation = observation.with_stage(RuntimeStage::Planning);
         let plan = planner.plan(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
@@ -3804,6 +3923,9 @@ impl CognitiveRuntime {
         let mut tool_follow_up_events = Vec::new();
         let mut selected_action = None;
         let action_dispatch_started = std::time::Instant::now();
+        if !plan.intents.is_empty() {
+            observation = observation.with_stage(RuntimeStage::Arbitration);
+        }
         for (intent_index, intent) in plan.intents.iter().enumerate() {
             if guard.is_some_and(|guard| !guard()) {
                 // **已经执行过的那几条不能丢。** 回合中途被顶替（例如自主续聊的
@@ -3895,6 +4017,7 @@ impl CognitiveRuntime {
             }
             let action_timeout =
                 action_dispatch_timeout_for_elapsed(action_dispatch_started.elapsed());
+            observation = observation.with_stage(RuntimeStage::ActionDispatch);
             let result = arbiter
                 .dispatch_with_timeout(proposed.clone(), port, action_timeout)
                 .await;
@@ -4008,7 +4131,8 @@ impl CognitiveRuntime {
                 } else if let ProcessingOutcome::Observed(feedback_observation) =
                     self.process_event(feedback_event)
                 {
-                    feedback.push(feedback_observation);
+                    feedback.push(feedback_observation.with_stage(RuntimeStage::Feedback));
+                    observation = observation.with_stage(RuntimeStage::Feedback);
                 }
             }
             if let Some(sent_event) =
@@ -4016,7 +4140,8 @@ impl CognitiveRuntime {
                 && let ProcessingOutcome::Observed(feedback_observation) =
                     self.process_event(sent_event)
             {
-                feedback.push(feedback_observation);
+                feedback.push(feedback_observation.with_stage(RuntimeStage::Feedback));
+                observation = observation.with_stage(RuntimeStage::Feedback);
             }
             // Record what this task just tried at the moment it resolves, not
             // once the round is over.
@@ -7434,7 +7559,7 @@ mod tests {
     use super::{
         Admission, CognitiveRuntime, DataErasureError, MAX_DATA_ERASURE_CONVERSATIONS,
         MAX_GOALS_PER_CONTEXT_OWNER, PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig,
-        RuntimeConfigError, SubmitError, action_dispatch_timeout_for_elapsed,
+        RuntimeConfigError, RuntimeStage, SubmitError, action_dispatch_timeout_for_elapsed,
         aggregate_tool_follow_up_events, apply_event_action_idempotency,
         apply_planned_action_idempotency, bounded_conversation_ids,
         duplicate_action_already_succeeded, message_sent_event, tool_follow_up_event,
@@ -9220,6 +9345,36 @@ mod tests {
             .process_event_with_planner_and_actions(event, &arbiter, &FakeActionPort)
             .await
             .expect("planner and action dispatch should succeed");
+        let PlannedProcessingOutcome::Planned {
+            observation,
+            feedback,
+            ..
+        } = &output
+        else {
+            panic!("expected a planned outcome");
+        };
+        for stage in [
+            RuntimeStage::Ingress,
+            RuntimeStage::Perception,
+            RuntimeStage::Attention,
+            RuntimeStage::StateTransition,
+            RuntimeStage::ExpressionGate,
+            RuntimeStage::Planning,
+            RuntimeStage::Arbitration,
+            RuntimeStage::ActionDispatch,
+            RuntimeStage::Feedback,
+        ] {
+            assert!(
+                observation.stages.contains(stage),
+                "missing stage: {}",
+                stage.as_str()
+            );
+        }
+        assert_eq!(observation.trace_id, observation.root_event_id);
+        assert_eq!(feedback.len(), 1);
+        assert!(feedback[0].stages.contains(RuntimeStage::Feedback));
+        assert_eq!(feedback[0].trace_id, observation.trace_id);
+        assert_eq!(feedback[0].root_event_id, observation.root_event_id);
         let action_id = match &output {
             PlannedProcessingOutcome::Planned { actions, .. } => match actions.first() {
                 Some(ActionResult::Executed { receipt, .. }) => receipt.action_id,

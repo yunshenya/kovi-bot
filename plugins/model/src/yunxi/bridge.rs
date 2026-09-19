@@ -3776,11 +3776,14 @@ impl KoviCoreObserver<'_> {
             yunxi_core::TurnOutcome::Planned { plan, actions } => {
                 if let Some(observation) = report.observed.as_ref() {
                     kovi::log::debug!(
-                        "Yunxi Core event observed: id={} type={:?} scope={:?} priority={:?} attention={:?} state={:?}",
+                        "Yunxi Core event observed: id={} trace={} root={} type={:?} scope={:?} priority={:?} stages={} attention={:?} state={:?}",
                         observation.event_id,
+                        observation.trace_id,
+                        observation.root_event_id,
                         observation.event_type,
                         observation.scope,
                         observation.priority,
+                        observation.stages,
                         observation.attention,
                         observation.state,
                     );

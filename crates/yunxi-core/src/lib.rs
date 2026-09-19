@@ -287,8 +287,8 @@ pub use runtime::{
     MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,
     MAX_TASK_TOOL_ACTIONS, MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION,
     PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeHandle,
-    RuntimeObservation, SelfEfficacyEvidence, SubmitError, TaskBudget, WakeReason, WakeRequest,
-    planned_action_idempotency_key,
+    RuntimeObservation, RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError,
+    TaskBudget, WakeReason, WakeRequest, planned_action_idempotency_key,
 };
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,
