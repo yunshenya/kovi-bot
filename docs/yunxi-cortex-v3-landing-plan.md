@@ -33,10 +33,10 @@
 | 本地 MiniMind 引擎（Candle，Q8_0 量化，CPU 推理）+ 视觉 | `crates/yunxi-core/src/model/intrinsic/minimind.rs` | ✅ 生产承担完成度分类与视觉兜底 |
 | 受约束决策通道（`说/等/沉默 + 文本/理由/工具/目标` 字符级状态机 + 掩码采样） | `model/intrinsic/grammar.rs` | ✅ 三件套就绪、有测试；**未训练权重 + 未接线生产**（`manifest.supports_decision_channel` 缺省 false） |
 | 受约束答案空间（`完/未` 二分类） | `grammar.rs:81`、`minimind.rs:616` | ✅ 已接生产 |
-| TurnGate 学习门（completion/response 双 head，f32 bundle，23µs 级） | `model/turn_gate.rs` + `tools/turngate/` | ⚠️ Phase 0 恒 abstain：bundle 不存在（标注 13/6302 条） |
+| TurnGate 学习门（completion/response 双 head，f32 bundle，23µs 级） | `model/turn_gate.rs` + `tools/turngate/` | ⚠️ Phase 0 恒 abstain：bundle 不存在（**2026-09-20 核实**：仓库里 2000 条候选全部是伪标签 `pseudo_lexical_v0` 且 `review_status=pending`，人工标注 **0** 条；`tools/turngate/dataset/sample.jsonl` 是 31 条骨架夹具，README 注明"不是真实训练数据"） |
 | 预测-误差-修正回路（预期登记→结算→误差→情绪/冲动/校准/编码五条通道） | `runtime/mod.rs:1538-1570` 等 | ✅ 完整；**修正只落手写状态，永不更新参数** |
 | 自循环心跳（四档 tick + WakeRequest + 离线念头） | `runtime/mod.rs:1794-2105`、`state/tick.rs` | ✅ 存在；**每一拍不调模型**（`tick.rs:21-24`） |
-| 主动找人（ProactiveCandidate → AutonomousConversationTick → initiative gate → reach_out） | `proactive.rs` + 宿主 `proactive_chat/mod.rs` | ⚠️ 接线完整；**"何时+找谁"是宿主随机抽签 + 随机目标**（`proactive_chat/mod.rs:655-661, 1169`） |
+| 主动找人（ProactiveCandidate → AutonomousConversationTick → initiative gate → reach_out） | `proactive.rs` + 宿主 `proactive_chat/mod.rs` | ⚠️ 接线完整；**"何时+找谁"是宿主随机抽签 + 随机目标**（`plugins/model/src/proactive_chat/mod.rs:660` 的 `random_ratio(probability, 100)`、`:1179` 的 `targets.choose(&mut rand::rng())`；2026-09-20 复核行号） |
 | 记忆（单表 Scope×Kind + memory_trace 痕迹表 + SQL 三支 UNION 召回 + embedding 候选 + 手写融合排序） | `memory/` + 宿主 `memory_store.rs` | ✅；**召回不回记痕迹**（`memory_store.rs:1341-1347` 只记 metrics） |
 | 心智状态（affect 4 维 / relation 5 维 / SelfModel / Belief / 议程，命名标量 + 符号） | `state/` + `mind/` | ✅；**全仓零 embedding 向量作为状态表示** |
 | persona-v1 LoRA 实验（184 条合成语料，NLL 3.45→2.30，身份内化、质量不稳） | `models/yunxi-intrinsic/experiments/persona-v1-20260919/` | ✅ 管线可复跑；未部署 |
@@ -152,6 +152,11 @@ MindNet v1 的结论"补一层 Cortex、不推倒重写"在本轮被用户**推�
 
 ### 4.2 决策 1 的工程代价（必须提前接受）
 
+> **2026-09-20 复核提示：** 下面引用的 "0.3–0.4 s/token（M2 Pro）" 来自一份自己声明
+> "not a server latency benchmark" 的兼容性产物；同路径 release 构建的两次独立复测是
+> 2.4–7 ms/token 与 10–53 ms/token。**本节结论的方向（本地更慢、要付代价）仍成立，但量级待重测。**
+> 详见 §11.2 第 5 条与 [`research/local-toolchain.md`](research/local-toolchain.md)。
+
 - MiniMind 64M 参数、CPU 推理实测 **0.3–0.4 s/token（M2 Pro）**；4c6g 生产服务器会更慢（估算 1–3 s/token）。一条 15–30 token 的短回复在服务器上要 15–90 秒。**日常聊天从 deepseek（<1s）切到本地，体验会明显变慢。**
 - 质量上限：64M 参数低于 deepseek 一档，复杂推理/长文/工具链仍由云端 teacher 承担。
 - 部署前提三选一（实现 P1 验收时定，不改架构）：① 生产迁到常开的 M2 Pro（训练机兼运行机）；② 升级服务器（带 GPU 或更强 CPU）；③ 接受慢（配合短回复预算：max_new_tokens 压到 64–96、拒绝长文、把"只发一条"变成硬约束）。
@@ -242,7 +247,7 @@ MindNet v1 的结论"补一层 Cortex、不推倒重写"在本轮被用户**推�
 - 改动：
   - `cortex/state.rs`：`CortexState`（§3 布局），命名面从 `state/`+`mind/` 投影，`hidden: [f32; 256]` 由小 MLP 投影器（训练成 bundle，TurnGate 式协议）从命名状态 + 上一轮 hidden 生成；版本化、持久化、与回放协议逐字段对齐。
   - 预测误差回路：`PredictionError` 的五条手写通道（情绪/冲动/校准/编码/念头）改为带参数的调制（先 shadow 对比），参数离线训练、在线原子切换；保留 calibration 账本作为可解释面。
-  - world_model 收口：把目前"宿主侧挂渲染进提示词"的世界快照（`plugins/model/src/yunxi/world_model.rs:1320`）并进 CortexState 输入特征，成为皮层决策的一部分，而不是一段自然语言。
+  - world_model 收口：把目前"宿主侧挂渲染进提示词"的世界快照（`plugins/model/src/yunxi/world_model.rs:1345` 的 `render_world_context`；`:1320` 是它的上游 `world_snapshot_for_turn`，2026-09-20 复核）并进 CortexState 输入特征，成为皮层决策的一部分，而不是一段自然语言。
 - 训练：投影器与调制参数（数据 = P0 回放的 state 序列；目标 = 下一状态预测 + 行为对比，注意区分 prediction error 与学习信号，模型自评不算真值）。
 - 验收：shadow 期行为差异逐条可解释；canary 期沉默率上限不破；hidden 状态重启后可恢复。
 - 回滚：投影器与调制参数都是 bundle，原子切换。
@@ -253,7 +258,7 @@ MindNet v1 的结论"补一层 Cortex、不推倒重写"在本轮被用户**推�
 
 - 改动：
   - `cortex/heads.rs`：候选打分 head（谁值得找：关系档、最近互动、未结之事、记忆重要度——全是现成结构化特征，宿主 `project_private_reach_out` 已组装同类输入）。
-  - 宿主 `proactive_chat/mod.rs`：随机抽签（`:655-661`）与随机目标（`:1169`）替换为内核候选池 + 打分；硬配额（`daily_limit`/`target_cooldown` 等）与"整体安静"闸门保留在脊髓。
+  - 宿主 `proactive_chat/mod.rs`：随机抽签（`plugins/model/src/proactive_chat/mod.rs:660`）与随机目标（同文件 `:1179`）替换为内核候选池 + 打分；硬配额（`daily_limit`/`target_cooldown` 等）与"整体安静"闸门保留在脊髓。
   - WakeRequest 语义：内核提出的接触提案带目标与理由，宿主只做投递与记账（`InitiativeTurnOutcome` 现成）。
 - 训练：接触决策语料（人工复核："这个时点找这个人合不合适"），正样本=被接受的主动接触，负样本=被打断/冷场/越界。
 - 验收：主动接触 precision/recall ≥ 基线；越界率 0；配额永不超。
@@ -338,3 +343,92 @@ MindNet v1 的结论"补一层 Cortex、不推倒重写"在本轮被用户**推�
 - V9（评测/治理）、V10（学习治理）：P6 的实现依据；本方案不重复其内容，只引用。
 - `yunxi-mind-v2-final-implementation-ready.md`（Mind v2，已实现）：Mind 状态保留为 CortexState 的可解释命名面，不重写。
 - 本方案不是台账：每阶段落地时，另建 `docs/cortex-*-ledger.md` 记实际进度与偏差。
+
+---
+
+## 11. 研究复核与偏差（2026-09-20，追加）
+
+本轮按要求对方案的技术依据做了一次**独立复核**：文献部分见 [`docs/research/`](research/)（逐条抓元数据与摘要、
+核对"该文是否真的说了那句话"），代码部分按 HEAD 实测复核 §1.1 的资产表。**三条原则与分阶段路线不变**，
+但下面三类偏差要记录在案：已就更正的事实、与文献冲突因而需要重新拍板的前提、以及只作记录不改方案的部分。
+
+### 11.1 实现事实更正（§1.1 表已就地改正）
+
+| 原写法 | 2026-09-20 实测 |
+|---|---|
+| TurnGate "标注 13/6302 条" | 仓库里 **2000 条候选全部是伪标签**（`pseudo_lexical_v0`）且 `review_status=pending`，**人工标注 0 条**；`tools/turngate/dataset/sample.jsonl` 是 31 条骨架夹具（README 注明"不是真实训练数据"）；磁盘上没有任何 turn-gate bundle |
+| 主动找人"随机抽签 + 随机目标"（`:655-661, 1169`） | 行号更正：`plugins/model/src/proactive_chat/mod.rs:660`（`random_ratio(probability, 100)`）与 `:1179`（`targets.choose(&mut rand::rng())`）；**注意路径里没有 `yunxi/`** |
+| 世界快照"挂渲染进提示词"（`world_model.rs:1320`） | 渲染器是 `render_world_context`（`:1345`），`:1320` 是它的上游 `world_snapshot_for_turn` |
+| "20 余条 `CORE_*_INSTRUCTION` 每轮随请求发" | 实测 **21** 个常驻承载点：19 条 `CORE_*_INSTRUCTION` + `INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION` + `CORE_REPLY_REPAIR_PROMPT`，**全部定义在 `plugins/model/src/yunxi/core_model.rs` 一个文件里**。逐条底账见 [`model-instruction-inventory.md`](model-instruction-inventory.md)——本轮补入了此前漏记的 `CORE_ADDRESSED_RELATION_INSTRUCTION`（`:555`，注入点 `:7355`） |
+| `cortex/` 新目录 | **不存在**（core 下 13 个目录、`lib.rs` 22 个模块）；本方案整体是计划 |
+| 决策通道"三件套就绪" | 就绪但**生产不可达**：`minimind.rs` 由 `manifest.supports_decision_channel` 把门，四份 manifest 都没开 |
+| 本地模型"Q8_0 量化" | 磁盘上是未量化 `pytorch_model.bin`，Q8_0 是**加载后在内存里**的量化 |
+
+### 11.2 需要重新拍板的前提（按影响排序）
+
+1. **P1 的前提"64M 本地模型承担日常聊天"没有一手证据。**
+   已核验的系统提示词蒸馏工作最小 student 是 **3B**（OPCD, 2026）；SLM 综述覆盖 **100M–5B**，64M 在其下界之下；
+   TinyStories 的 <10M 成绩被限定在合成幼儿词汇故事域；NVIDIA 的 SLM 立场论文自己把"通用对话能力必需"
+   划给异构多模型。→ **建议**：正式训 2000–5000 条之前，先用 ~200 条做"64M 里存不存在可被揭示的
+   instruction-response 映射"的探针。证据： [`research/persona-in-weights.md`](research/persona-in-weights.md) §5、§7。
+2. **MVP 第 1 条与第 3 条互相打架。**
+   第 1 条要求生产路径 grep 不到 persona 与 `CORE_*`；而漂移研究里**唯一被量化验证有效**的对策是
+   "一次性锚点"（ContextEcho：3,746–9,716 轮、23 个模型）。→ **建议**：明确"结构 token / 身份锚点"
+   属于机器可读结构化约束，不落在第 1 条的删除范围内。证据：同上 §3、§6。
+3. **P1 的验收口径是聚合判据，会系统性地放过能力崩塌。**
+   "无 system 盲评达标 + 回归集 NLL 不退化"——文献点名模仿模型"风格像、事实不像，且人看不出"，
+   且"聚合指标的改善会掩盖持续没学会的子集"。→ **建议**：改成成对门禁（人格分上升 + 能力/安全逐样本不降）。
+   证据：同上 §7 失效模式 3。
+4. **P3 的顺序。** 实测本仓库召回链路的词面分支是 `STRPOS` 子串匹配、融合是字典序元组
+   （任何词面命中都压过任何语义命中），**学习型 reranker 排在最后而不是最先**；且"回忆即强化"在文献里
+   **被实现过两次、被测量过零次**（唯一带消融的那篇，去掉该机制反而略好）。→ **建议**：P3 倒序做——
+   真词面索引 → 归一化融合 → 候选深度 → 再训 reranker 与 `recall_head`；"回忆即强化"降级为带开关的假设。
+   证据： [`research/memory.md`](research/memory.md) §3、§5、§7。
+
+5. **§4.2 的延迟前提不成立（本轮新增，影响最大的第 5 处）。**
+   §4.2 写"本地 MiniMind 实测 0.3–0.4 s/token（M2 Pro）→ 推算服务器 1–3 s/token → 一条 15–30 token 的
+   短回复要 15–90 秒"，并据此给出"迁到 M2 Pro / 升级服务器 / 接受慢"三选一。
+   **本轮实测：该数字来自 `run-01/rust-runtime-check.json`，而那份产物自己的 `purpose` 字段写着
+   "not a server latency benchmark"；同一条代码路径、同一个 bundle 的 release 构建在本轮两次独立复测里
+   是 2.4–7 ms/token 与 10–53 ms/token（差别来自机器负载与预热）——差两个数量级。**
+   同时另有三条**结构性**成本是真的：Candle 量化 matmul 每输出行调一次线程池导致 prefill ≈1 ms/字、
+   KV 缓存每 token 全量 `Tensor::cat` 拷贝、以及生产 x86_64 交叉编译没有 `target-cpu`
+   （Candle 的 Q8_0 SIMD 由 `target_feature="avx2"` 门控，未设则编译标量内核）。
+   → **建议**：§4.2 改写为量测事实 + "旧数字来自未受控测量、成因未定"，三选一的顺序改为
+   **修构建 → 受控测量 → 再定硬件**。证据： [`research/local-toolchain.md`](research/local-toolchain.md) §1、§3、§8。
+6. **P1 的适配器配置与语料量要重设。** 上游自己的身份 LoRA 只有 **91 条**、只训 `q_proj`/`o_proj`
+   （占参数 0.615%），而本项目 v1 训了七个投影、3.00%、184 条，且类别失衡（warmth 的 NLL 停在 3.84）。
+   30 组超参约 40 分钟，**多跑几组按验证集挑**比扩语料更划算。→ 建议把 DPO 移出 P1 关键路径。
+   证据：同上 §6。
+
+7. **P0 的回放协议缺 propensity，日常速度那一层因此做不了离线评估。**
+   协议字段是 `observation / state_snapshot / action / outcome / prediction_error / metadata`，
+   **没有候选集、没有采样概率、没有探索标记**；而 IPS / 双稳健估计需要 propensity——缺它不是"噪声大"，
+   是**没有定义**（无限时域下 IS 方差甚至无界）。宿主今天唯一的随机性（`proactive_chat/mod.rs:660` 的
+   `random_ratio`、`:1179` 的 `choose`）也没被记成倾向，而且 P5 正要把这段随机替换掉。
+   → **建议**：在 P0 的采集器里就记 `action_set / chosen_action / propensity ∈ (0,1)`。
+   **回放数据无法事后补采**，这是 P0 的阻塞项。证据： [`research/learning-loop.md`](research/learning-loop.md) §6。
+8. **门禁口径三处缺口**（都属 P0）：裁判类指标必须换位/控长/钉版本/人类锚点/报置信区间；
+   需要一套**从不参与训练与选型的隐藏考试集** + 污染门禁；canary 要写清统计量、样本量与功效，
+   而不只是"沉默率与发言率双向上限"。证据：同上 §5。
+9. **治理与状态三处缺口**：① "模型永不自我部署"不足以覆盖风险，需补**预登记停止条件**、
+   自动触发的 kill switch 与回滚演练；② `CortexState.hidden` 会跨 bundle 存活，缺**状态版本兼容门**；
+   ③ 删除承诺要按窄口径措辞（不承诺权重层 unlearn），且"去掉 QQ 号/昵称/URL"**不是**匿名化
+   （属性推断 top-1 可达 85%）。证据：同上 §7、§8。
+10. **`social_energy` 有两套量纲（实测新查出）。** core 的 `AffectState.social_energy` 是 f32 `[0,1]`，
+    而主动开口闸门读的是宿主经 `ProactiveWire` 送来的 **u8（0–100）**，门槛
+    `MIN_INITIATIVE_SOCIAL_ENERGY: u8 = 30`（`runtime/mod.rs:4941`）。
+    → P4 把情绪折进 CortexState 之前，先把这条口径合一，否则"情绪进了状态、闸门读的不是它"。
+    证据： [`research/affect-and-motivation.md`](research/affect-and-motivation.md) §1。
+
+### 11.3 只作记录、不改方案的部分
+
+- **GWT 的依据**：本文引的 `2604.08206` 是 3 页、单作者、无实验结果的预印本，且它自己的贡献
+  （多 agent 群组 + 熵驱动）正是本方案拒绝的部分。已在 mindnet §1.8 补 Baars (1997) / Dehaene (2011)。
+- **`yunxi-mindnet-v1-design.md` §1 的引用**：本轮核出 3 处引错、9 条"引用了但证据不支持"，
+  已就地改正文并留勘误表（该文 §1.10）；其中"冷却/预算"两条是本仓库的工程约束、不是文献结论。
+- **受约束解码的代价**：`Let Me Speak Freely?` 测得格式约束会显著降低推理能力，约束越严越糟。
+  §2.2 把一切决策压进受约束通道是**有价钱的纪律**，不是免费的；这笔税要计入 P2 的验收（
+  [`research/decision-layer.md`](research/decision-layer.md)）。
+- **§9 的防遗忘组合**：EWC / PackNet / Progressive Networks 都在小型视觉或 RL 网络上验证过，
+  LLM 尺度无依据；按证据可用的是回放、低秩短训练与 on-policy 蒸馏。

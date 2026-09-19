@@ -1,6 +1,6 @@
 # Yunxi Runtime Foundation v6：持续 Agent 运行时、任务监督与多通道执行基础设施开发文档
 
-**状态：** 设计快照 · 2026-08-25 · 已实施（runtime/ 是契约）；正文是当时的设计稿  
+**状态：** 设计快照 · 2026-08-25 写、2026-09-20 复核 · 部分实施：任务监督落在宿主 plugins/model/src/{agent_runs.rs,agent_tasks.rs}，core 侧只有串行化与 TaskBudget；TaskSupervisor / TaskRecord 在 core 里零命中  
 
 **版本：** V6  
 **定位：** Yunxi V1～V5 之上的运行时基础设施强化层  
