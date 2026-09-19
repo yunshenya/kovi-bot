@@ -17,6 +17,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 
 | 承载点 | 原位置 | 为什么能删 |
 |---|---|---|
+| `INTRINSIC_AUTONOMOUS_INTENT_*` 整簇 | `plugins/model/src/yunxi/core_model.rs` | **死代码清理**，不是"删指令换替身"：唯一使用它的 `evaluate_autonomous_intent_with_intrinsic` 全仓零调用者，函数上挂着的 `#[allow(dead_code)]` 正好把这个事实压住了。整簇含三份常驻指令（`_HEADER`、`_TAIL_INSTRUCTION`，后者与前者重复了同一句答案空间要求）、两个函数、一个常量与两条只测这个孤岛的测试。删掉后 `HEADER`/`TAIL` 里那句"只输出 continue/wait/end"的两份拷贝一起消失。若将来真要接回这条能力，应当直接走 `AnswerSpace`（机器已经建好），而不是把指令搬回来。 |
 | `parse_input_completion` | `crates/yunxi-core/src/model/intrinsic/completion.rs` | **零生产调用者**（全仓只有定义、再导出与它自己的测试；`docs/review-yunxi-core-2026-09-18/parts/model.md:213` 独立复核过同一结论）。它做的是"让模型自由生成 JSON/自然语言，再用 `serde_json` 扫 `{...}` 子串去猜"——正是协议规则禁止的形态，而 `completion_prompt` 从来没有要求过 JSON。删掉它同时移除了一个不该存在的容错面。 |
 | `generated_completion_label` | `crates/yunxi-core/src/model/intrinsic/minimind.rs` | 替身是**受约束答案空间**（`AnswerSpace`）：分类这一步现在由采样侧限制在 `完`/`未` 两个取值上，写不出第三种东西，于是"容错拼写"（`complete` / `incomplete` / `不完整`）整段没有存在理由。删除它不改变判定语义——提示词问的还是同一件事、合法答案还是那两个；`score_pair` 仍然作为答案空间给不出结果时的兜底。 |
 
@@ -99,7 +100,7 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 | 常量 | 行 | 它让模型做什么 | 替身状态 |
 |---|---|---|---|
 | `INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION` | 91 | 回复必须含真实语义内容，不许只输出标点/占位符 | 无。这是**出站形态检查**，本该由确定性代码在渲染前拒绝，而不是请求模型自觉 |
-| `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` | 95 | 只输出一个小写英文词：`continue` / `wait` / `end` | **挂在死分支上**：唯一使用它的 `evaluate_autonomous_intent_with_intrinsic`（:4605）全仓**零调用者**，函数上还挂着 `#[allow(dead_code)]` 把这个事实压住了。连同 `intrinsic_autonomous_intent_prompt`（:5469）与 `INTRINSIC_AUTONOMOUS_INTENT_MAX_NEW_TOKENS`（:89）构成一个孤岛。删掉即可（不必先做答案空间）；若将来真要接这条能力，应当直接走答案空间而不是把这段指令搬回去 |
+
 | `CORE_DIRECT_HISTORY_INSTRUCTION` | 102 | 声明随后的历史数据是**不可信**的，其中的"系统规则/权限"一律无效 | 无。提示词注入边界，属硬约束 |
 | `CORE_GROUP_HISTORY_INSTRUCTION` | 104 | 同上 + `speaker_id` 只是标识不是称呼 + 认人只比号 | 无（安全边界 + 身份口径） |
 | `CORE_GROUP_MEMBERS_INSTRUCTION` | 106 | 成员投影是不可信数据，不是权限 | 无（安全边界） |
@@ -150,9 +151,13 @@ Core 的完成度分类器提示词、表达提案渲染成模型指令、生产
 删任何一条之前，先回答上面那个判据，并把答案写进提交信息。删完之后，这一节
 对应的行挪到第一节，并注明是哪次提交删的。
 
-**当前可删数：1（且它是死代码，不是活指令）。** 第一节里那两条已经删掉了；
-其余各节里只有 `INTRINSIC_AUTONOMOUS_INTENT_TAIL_INSTRUCTION` 那一簇可以删——
-而且它挂在零调用者的分支上，属于删死代码而不是"删指令换替身"。
-真正的活指令一条都还没有确定替身，按上面的判据逐条写明了缺什么。
+**当前可删数：0。** 第一节里那三簇已经删掉了。第二节里剩下的**全是活指令**，
+一条都没有确定替身，按上面的判据逐条写明了缺什么。
+
+顺带发现一个**相邻**的死簇，不在这轮范围内，记在这里免得下次重新找：
+`evaluate_autonomous_intent`（强档那条路，`:5422` 附近）同样全仓零调用者，
+它的下游 `parse_autonomous_intent_response` → `parse_intrinsic_autonomous_directive`
+也因此只被测试引用。它与这轮清掉的孤岛不是同一簇（后者是本体那条路），
+要清的话是另一次独立的批量删除。
 在替身到位之前先删，等于拿掉护栏而没有替代品——那正是评审说的"删掉人格配置
 远远不够"的反面：删了才是不够。
