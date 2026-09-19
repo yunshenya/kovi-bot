@@ -800,8 +800,8 @@ fn resolved_directive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::action::ActionScope;
     use crate::action::intent::{CognitiveIntent, ToolNotificationPolicy};
+    use crate::action::types::ActionScope;
     use crate::executive::arbiter::{
         ActOutcome, ActionArbiterConfig, ActionOutcome, ActionResult, EnvironmentCapabilities,
         ExecutionTimer, ExpressionOutcome,

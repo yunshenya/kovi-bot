@@ -782,7 +782,7 @@ mod tests {
         let use_tool = CognitiveIntent::Act {
             tool_name: "time.now".to_owned(),
             input: "{}".to_owned(),
-            scope: crate::action::action::ActionScope::Person(crate::PersonId::new()),
+            scope: crate::action::types::ActionScope::Person(crate::PersonId::new()),
             notification_policy: crate::action::intent::ToolNotificationPolicy::Final,
         };
         let attempt = attempt_from_intent(&use_tool, &result).expect("attempt");

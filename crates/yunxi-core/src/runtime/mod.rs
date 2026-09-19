@@ -4003,7 +4003,7 @@ impl CognitiveRuntime {
             // It applies to **acts** only. Expression (and Core's own state)
             // is exempt by name — see `ActionClass` — so the reply that answers
             // the person talking to her is never the thing the ceiling kills.
-            if let crate::action::action::ActionClass::Act { tool_name } = proposed.classify()
+            if let crate::action::types::ActionClass::Act { tool_name } = proposed.classify()
                 && let Some(effect) = arbiter.config().capabilities.effect_of(tool_name)
                 && !effect.within(round_effect_ceiling)
             {
