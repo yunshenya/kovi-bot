@@ -455,6 +455,7 @@ mod tests {
                 asset(IntrinsicAssetRole::VisionConfig, "vision/config.json"),
             ],
             adapter_version: None,
+            supports_decision_channel: false,
         };
         assert!(manifest.validate().is_ok());
         assert_eq!(
@@ -579,6 +580,7 @@ mod tests {
                 asset(IntrinsicAssetRole::VisionConfig, "vision/config.json"),
             ],
             adapter_version: None,
+            supports_decision_channel: false,
         };
         assert!(manifest.validate().is_ok());
         manifest.supports_audio = true;

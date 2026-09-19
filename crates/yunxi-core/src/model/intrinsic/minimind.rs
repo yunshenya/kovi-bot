@@ -6,6 +6,7 @@
 //! the V3 runtime boundary.
 
 use super::completion::InputCompletion;
+use super::grammar::{DecisionDraft, DecisionGrammar};
 use super::runtime::{
     IntrinsicGenerationControl, IntrinsicInferenceEngine, IntrinsicInferenceError,
     IntrinsicInferenceFuture, IntrinsicInferenceOutput, IntrinsicTokenCallback,
@@ -28,6 +29,13 @@ use tokenizers::Tokenizer;
 
 const DEFAULT_BOS_TOKEN_ID: u32 = 1;
 const DEFAULT_EOS_TOKEN_ID: u32 = 2;
+/// 受约束解码每一步最多试多少个候选。
+///
+/// 语法本身很宽（自由文本字段里几乎任何 token 都合法），所以正常情况第一个候选
+/// 就通过；这个上限只用来兜住"模型每一步都在跟语法较劲"的病态输入，
+/// 免得一次生成退化成对整个词表逐个解码。超过上限仍然没有合法延续时按失败处理：
+/// 宁可不说，也不吐一段语法外的文字让上层去猜。
+const MAX_CONSTRAINED_SCAN: usize = 256;
 const DEFAULT_IMAGE_TOKEN_ID: u32 = 12;
 const DEFAULT_IMAGE_TOKEN_LEN: usize = 64;
 const DEFAULT_IMAGE_SPECIAL_TOKEN: &str = "<|image_pad|>";
@@ -178,6 +186,8 @@ struct MiniMindInner {
 /// Candle, so cloning the outer engine does not duplicate the model in memory.
 pub struct MiniMindEngine {
     inner: Arc<MiniMindInner>,
+    /// 见 [`IntrinsicModelManifest::supports_decision_channel`]。
+    decision_channel: bool,
 }
 
 impl fmt::Debug for MiniMindEngine {
@@ -355,6 +365,7 @@ impl MiniMindEngine {
         }
 
         Ok(Self {
+            decision_channel: manifest.supports_decision_channel,
             inner: Arc::new(MiniMindInner {
                 version,
                 tokenizer,
@@ -514,6 +525,43 @@ impl IntrinsicInferenceEngine for MiniMindEngine {
             });
         }
         self.vision_generation_future(request, control)
+    }
+
+    fn infer_decision<'a>(
+        &'a self,
+        request: &'a TextInferenceRequest,
+        control: IntrinsicGenerationControl,
+    ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
+        if !self.decision_channel {
+            // 没训过就如实说"不会"。让语法逼出一份无意义的决策，
+            // 比走回文本路径更糟：它看起来像能力，实际是把噪声当决策执行。
+            return Box::pin(async {
+                Err(IntrinsicInferenceError::Unsupported {
+                    capability: "decision".to_owned(),
+                })
+            });
+        }
+        let inner = Arc::clone(&self.inner);
+        let request = request.clone();
+        Box::pin(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                inner
+                    .generate_decision(&request, &control)
+                    .map(|(draft, _)| draft)
+            })
+            .await
+            .map_err(|error| IntrinsicInferenceError::Engine {
+                message: format!("MiniMind decision worker stopped: {error}"),
+                retryable: true,
+            })?;
+            result.map_err(|error| match error {
+                GenerateError::Cancelled => IntrinsicInferenceError::Cancelled,
+                GenerateError::Failed(message) => IntrinsicInferenceError::Engine {
+                    message: format!("MiniMind decision failed: {message}"),
+                    retryable: false,
+                },
+            })
+        })
     }
 
     fn self_test<'a>(&'a self) -> IntrinsicInferenceFuture<'a, ()> {
@@ -797,6 +845,111 @@ impl MiniMindInner {
             text,
             generated_tokens,
         })
+    }
+
+    /// 受约束解码：每一步只在**仍在决策语法里**的 token 中取分数最高的那个。
+    ///
+    /// 这就是"掩码后 argmax"——贪心解码下，被语法排除的 token 等价于分数负无穷，
+    /// 于是剩下第一个就是分数最高且合法的。整段输出因此**不可能**不合语法：
+    /// 不需要事后解析猜格式，也不存在"解析失败要不要重试"这个问题。
+    ///
+    /// BPE 片段会被邻居改写，所以每个候选都按**整段重解码**再喂给语法，
+    /// 并且要求"新文本以旧文本为前缀"——不满足就换下一个候选，绝不把
+    /// 一个会改写已接受文本的 token 放进来。
+    fn generate_decision(
+        &self,
+        request: &TextInferenceRequest,
+        control: &IntrinsicGenerationControl,
+    ) -> GenerateResult<(DecisionDraft, usize)> {
+        check_cancelled(control)?;
+        let context_limit = self.context_limit.min(request.max_context_tokens.max(1));
+        let prompt_ids = self.prompt_ids(request)?;
+        let generation_limit = request
+            .max_new_tokens
+            .min(context_limit.saturating_sub(prompt_ids.len()).max(1));
+
+        let mut caches = vec![None; self.layers.len()];
+        let prompt_hidden = self.embed(&prompt_ids)?;
+        let mut logits = self.forward(prompt_hidden, 0, &mut caches, control)?;
+        let prompt_len = prompt_ids.len();
+
+        let mut grammar = DecisionGrammar::new();
+        let mut generated_ids: Vec<u32> = Vec::with_capacity(generation_limit);
+        let mut accepted_text = String::new();
+        let mut generated_tokens = 0_usize;
+        let mut finished = false;
+
+        for _ in 0..generation_limit {
+            check_cancelled(control)?;
+            let scores = logits
+                .to_vec1::<f32>()
+                .map_err(|error| GenerateError::Failed(format!("read decision logits: {error}")))?;
+            let mut order: Vec<u32> = (0..scores.len() as u32)
+                .filter(|token_id| scores[*token_id as usize].is_finite())
+                .collect();
+            order.sort_by(|left, right| scores[*right as usize].total_cmp(&scores[*left as usize]));
+
+            let mut chosen: Option<(u32, String, DecisionGrammar)> = None;
+            for candidate in order.into_iter().take(MAX_CONSTRAINED_SCAN) {
+                if candidate == self.eos_token_id || candidate == DEFAULT_EOS_TOKEN_ID {
+                    // EOS 只在"停在这里已经是一个完整决策"时才算合法延续。
+                    if grammar.is_complete() {
+                        finished = true;
+                        break;
+                    }
+                    continue;
+                }
+                let mut ids = generated_ids.clone();
+                ids.push(candidate);
+                let full = self
+                    .tokenizer
+                    .decode(&ids, true)
+                    .map_err(|error| GenerateError::Failed(format!("decode token: {error}")))?;
+                let Some(delta) = full.strip_prefix(&accepted_text) else {
+                    continue;
+                };
+                let mut probe = grammar.clone();
+                if !probe.feed_str(delta) {
+                    continue;
+                }
+                chosen = Some((candidate, full, probe));
+                break;
+            }
+
+            let Some((token_id, full, probe)) = chosen else {
+                // 没有合法延续，而模型也不肯停：宁可什么都不说，也不吐一段
+                // 语法外的文字出去让上层去猜。
+                return Err(GenerateError::Failed(
+                    "decision grammar rejected every candidate token".to_owned(),
+                ));
+            };
+            grammar = probe;
+            accepted_text = full;
+            generated_ids.push(token_id);
+            generated_tokens = generated_tokens.saturating_add(1);
+            if finished {
+                break;
+            }
+            if generated_tokens >= generation_limit {
+                break;
+            }
+            let token_hidden = self.embed(&[token_id])?;
+            let position = prompt_len + generated_ids.len() - 1;
+            logits = self.forward(token_hidden, position, &mut caches, control)?;
+        }
+
+        check_cancelled(control)?;
+        // 模型常常直接给 EOS 而不补换行：把最后一行按"行结束"收尾，
+        // 否则最后一条字段会凭空消失。
+        if !grammar.settle() {
+            return Err(GenerateError::Failed(
+                "decision grammar ended on an incomplete line".to_owned(),
+            ));
+        }
+        let draft = grammar.finish().ok_or_else(|| {
+            GenerateError::Failed("decision grammar did not produce a complete decision".to_owned())
+        })?;
+        Ok((draft, generated_tokens))
     }
 
     /// The 0.1B checkpoint can greedily choose a bullet or dash and then EOS,

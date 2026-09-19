@@ -124,6 +124,14 @@ pub struct IntrinsicModelManifest {
     pub assets: Vec<IntrinsicAsset>,
     #[serde(default)]
     pub adapter_version: Option<String>,
+    /// 这个 bundle 的权重是否**已经学过**受约束决策语言。
+    ///
+    /// 决策通道的合法性由语法保证，但**语义**（`说`/`等`/`沉默` 各自意味着什么）
+    /// 只能来自训练。没训过的权重照样会被语法逼出一份形状合法、内容无意义的
+    /// 决策——那不是能力，是退步。所以缺省 false：通道建好了，但只有声明学过的
+    /// bundle 才会走它。
+    #[serde(default)]
+    pub supports_decision_channel: bool,
 }
 
 impl IntrinsicModelManifest {

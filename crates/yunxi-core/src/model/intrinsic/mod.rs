@@ -5,6 +5,7 @@ mod completion;
 mod config;
 mod context;
 mod generation;
+mod grammar;
 mod loader;
 mod minimind;
 mod runtime;
@@ -33,7 +34,7 @@ pub use generation::{
 pub use loader::{IntrinsicAssetLoadReport, IntrinsicAssetLoader, IntrinsicAssetRuntime};
 pub use minimind::MiniMindEngine;
 pub use runtime::{
-    IntrinsicCancelOnDrop, IntrinsicGenerationControl, IntrinsicInferenceEngine,
+    DecisionDraft, IntrinsicCancelOnDrop, IntrinsicGenerationControl, IntrinsicInferenceEngine,
     IntrinsicInferenceError, IntrinsicInferenceFuture, IntrinsicInferenceOutput,
     IntrinsicModelRuntime, IntrinsicRuntimeError, IntrinsicRuntimeMetrics,
     IntrinsicRuntimeMetricsSnapshot, IntrinsicTokenCallback, TextInferenceRequest,
@@ -183,6 +184,70 @@ impl IntrinsicModelBackend {
             })
             .await
     }
+
+    /// 从决策草稿映射成声明式计划。
+    ///
+    /// 语法只保证**形状**合法；语义在这里再校验一遍，而且校验失败一律
+    /// **fail-closed**：正文为空、工具名不在本轮能力清单里，都不当成
+    /// "模型额外想到的东西"，而是丢掉。
+    fn plan_from_draft(
+        input: &PlannerInput,
+        draft: DecisionDraft,
+        reply_to: Option<crate::MessageId>,
+        conversation_id: crate::ConversationId,
+    ) -> Result<PlannerOutput, ModelBackendError> {
+        let disposition = draft.disposition.unwrap_or(DecisionDisposition::Silent);
+        let mut plan = match disposition {
+            DecisionDisposition::Reply => {
+                let text = draft.text.as_deref().unwrap_or_default().trim();
+                if text.is_empty() {
+                    // 语法上"说"可以不写正文。空正文什么都没说，按沉默处理。
+                    return Ok(PlannerOutput::silent());
+                }
+                let content = MessageContent::text(text.to_owned());
+                content
+                    .validate()
+                    .map_err(|error| ModelBackendError::InvalidPlan {
+                        reason: error.to_string(),
+                    })?;
+                PlannerOutput {
+                    disposition: DecisionDisposition::Reply,
+                    intents: vec![CognitiveIntent::respond_to(
+                        conversation_id,
+                        content,
+                        reply_to,
+                    )],
+                    state_updates: Vec::new(),
+                    expectations: Vec::new(),
+                    goal: None,
+                }
+            }
+            other => PlannerOutput::new(other),
+        };
+        // 工具名必须在本轮能力清单里。模型报一个宿主没声明的工具不是"额外能力"，
+        // 是幻觉——放它过去，下游只会当成一次注定失败的调用。
+        if let Some(tool) = draft.tool.as_deref()
+            && input
+                .capabilities
+                .iter()
+                .any(|descriptor| descriptor.tool.as_deref() == Some(tool))
+        {
+            plan.intents.push(CognitiveIntent::Act {
+                tool_name: tool.to_owned(),
+                input: String::new(),
+                scope: crate::ActionScope::Conversation(conversation_id),
+                notification_policy: crate::ToolNotificationPolicy::default(),
+            });
+        }
+        if let Some(goal) = draft.goal.as_deref() {
+            plan.goal = Some(crate::PlanGoal::new(goal).map_err(|error| {
+                ModelBackendError::InvalidPlan {
+                    reason: error.to_string(),
+                }
+            })?);
+        }
+        Ok(plan)
+    }
 }
 
 impl ModelBackend for IntrinsicModelBackend {
@@ -211,14 +276,49 @@ impl IntrinsicModelBackend {
         let Some((prompt, reply_to, conversation_id)) = Self::prompt(input) else {
             return Ok(PlannerOutput::silent());
         };
-        let output =
-            self.generate(input, prompt)
+        // 带图的这一轮必须走视觉：决策语法是**文本**通道，拿它去回答一个关于图
+        // 的问题，等于对着一个不同的输入给出看起来合理的答案。
+        let carries_image = match input.event.kind() {
+            WorldEventKind::MessageReceived(message) => message
+                .content
+                .attachments()
+                .iter()
+                .any(|attachment| attachment.kind() == AttachmentKind::Image),
+            _ => false,
+        };
+        let config = self.runtime.config();
+        // **先走原生决策通道。** 它由语法保证形状合法，不需要上层去猜格式；
+        // 只有装的是"还没学过这门语言"的权重时（引擎如实回 Unsupported），
+        // 才退回文本路径。退回去是**有意的**：拿没训过的权重跑决策通道，
+        // 语法照样会逼出一份形状合法但内容无意义的决策，那是退步不是能力。
+        if !carries_image {
+            let control = IntrinsicGenerationControl::new();
+            // 调用方被放弃时把取消传到引擎上：许可延后释放保证不超额，
+            // 这个守卫保证被放弃的那次推理尽快收手。
+            let _cancel_on_drop = control.cancel_on_drop();
+            match self
+                .runtime
+                .infer_decision_with_control(
+                    TextInferenceRequest {
+                        prompt: prompt.clone(),
+                        max_context_tokens: config.max_context_tokens,
+                        max_new_tokens: config.max_new_tokens,
+                    },
+                    control,
+                )
                 .await
-                .map_err(|error| match error {
-                    IntrinsicInferenceError::Unavailable
-                    | IntrinsicInferenceError::QueueTimeout => ModelBackendError::Unavailable,
-                    other => ModelBackendError::failed(other.to_string(), other.retryable()),
-                })?;
+            {
+                Ok(draft) => {
+                    return Self::plan_from_draft(input, draft, reply_to, conversation_id);
+                }
+                Err(IntrinsicInferenceError::Unsupported { .. }) => {}
+                Err(error) => return Err(intrinsic_backend_error(error)),
+            }
+        }
+        let output = self
+            .generate(input, prompt)
+            .await
+            .map_err(intrinsic_backend_error)?;
         let text = output.text.trim();
         if text.is_empty() || is_silent_marker(text) {
             return Ok(PlannerOutput::silent());
@@ -240,6 +340,15 @@ impl IntrinsicModelBackend {
             expectations: Vec::new(),
             goal: None,
         })
+    }
+}
+
+fn intrinsic_backend_error(error: IntrinsicInferenceError) -> ModelBackendError {
+    match error {
+        IntrinsicInferenceError::Unavailable | IntrinsicInferenceError::QueueTimeout => {
+            ModelBackendError::Unavailable
+        }
+        other => ModelBackendError::failed(other.to_string(), other.retryable()),
     }
 }
 
@@ -488,6 +597,164 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+
+    /// 一个"学过决策语言"的引擎：直接给出一份草稿，不经过文本生成。
+    #[derive(Debug)]
+    struct DecisionEngine {
+        draft: DecisionDraft,
+    }
+
+    impl IntrinsicInferenceEngine for DecisionEngine {
+        fn health(&self) -> ModelHealth {
+            ModelHealth::Healthy
+        }
+
+        fn version(&self) -> crate::IntrinsicModelVersion {
+            crate::IntrinsicModelVersion::new("decision-intrinsic", "v1", "test")
+                .expect("test Intrinsic version should be valid")
+        }
+
+        fn infer_text<'a>(
+            &'a self,
+            _request: &'a TextInferenceRequest,
+        ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
+            Box::pin(async { panic!("决策通道可用时不该走文本路径") })
+        }
+
+        fn infer_decision<'a>(
+            &'a self,
+            _request: &'a TextInferenceRequest,
+            _control: IntrinsicGenerationControl,
+        ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
+            let draft = self.draft.clone();
+            Box::pin(async move { Ok(draft) })
+        }
+    }
+
+    fn text_input() -> PlannerInput {
+        let mut input = image_input();
+        let content = MessageContent::text("在吗");
+        let WorldEventKind::MessageReceived(message) = input.event.kind().clone() else {
+            unreachable!("测试输入一定是消息事件");
+        };
+        input.event = WorldEvent::message_received(
+            crate::EventPriority::High,
+            MessageReceivedEvent { content, ..message },
+        );
+        input
+    }
+
+    fn decision_backend(draft: DecisionDraft) -> IntrinsicModelBackend {
+        let runtime = IntrinsicModelRuntime::new(
+            Arc::new(DecisionEngine { draft }),
+            IntrinsicRuntimeConfig::default(),
+        )
+        .expect("test runtime should be valid");
+        IntrinsicModelBackend::new(Arc::new(runtime))
+    }
+
+    /// 决策通道可用时，计划来自**类型化草稿**：说、沉默、等各归各的处置。
+    #[tokio::test]
+    async fn an_available_decision_channel_produces_a_typed_plan() {
+        let backend = decision_backend(DecisionDraft {
+            disposition: Some(DecisionDisposition::Reply),
+            text: Some("好呀，我在。".to_owned()),
+            ..DecisionDraft::default()
+        });
+        let plan = ModelBackend::plan(&backend, &text_input())
+            .await
+            .expect("决策通道应当产出计划");
+        assert_eq!(plan.disposition, DecisionDisposition::Reply);
+        assert_eq!(plan.intents.len(), 1);
+
+        // 沉默与等待是两种处置，不能都被压成"回复"。
+        for (draft, expected) in [
+            (
+                DecisionDraft {
+                    disposition: Some(DecisionDisposition::Silent),
+                    reason: Some("这话不是冲我来的".to_owned()),
+                    ..DecisionDraft::default()
+                },
+                DecisionDisposition::Silent,
+            ),
+            (
+                DecisionDraft {
+                    disposition: Some(DecisionDisposition::Defer),
+                    reason: Some("还在等对方说完".to_owned()),
+                    ..DecisionDraft::default()
+                },
+                DecisionDisposition::Defer,
+            ),
+        ] {
+            let backend = decision_backend(draft);
+            let plan = ModelBackend::plan(&backend, &text_input())
+                .await
+                .expect("决策通道应当产出计划");
+            assert_eq!(plan.disposition, expected);
+            assert!(plan.intents.is_empty(), "不说话的一轮不该有动作");
+        }
+    }
+
+    /// 工具名不在本轮能力清单里 ⇒ 丢掉，而不是当成"额外能力"放过去。
+    #[tokio::test]
+    async fn a_tool_the_host_never_declared_is_dropped() {
+        let mut input = text_input();
+        input.capabilities = vec![crate::ActionDescriptor {
+            capability: crate::ActionCapability::Act,
+            allowed_scopes: None,
+            tool: Some("read_file".to_owned()),
+            effect: Default::default(),
+            may_carry_foreign_text: true,
+            domain: None,
+        }];
+
+        let declared = decision_backend(DecisionDraft {
+            disposition: Some(DecisionDisposition::Reply),
+            text: Some("我去看看".to_owned()),
+            tool: Some("read_file".to_owned()),
+            ..DecisionDraft::default()
+        });
+        let plan = ModelBackend::plan(&declared, &input)
+            .await
+            .expect("计划应当产出");
+        assert!(
+            plan.intents
+                .iter()
+                .any(|intent| matches!(intent, CognitiveIntent::Act { tool_name, .. } if tool_name == "read_file"))
+        );
+
+        let hallucinated = decision_backend(DecisionDraft {
+            disposition: Some(DecisionDisposition::Reply),
+            text: Some("我去看看".to_owned()),
+            tool: Some("delete_everything".to_owned()),
+            ..DecisionDraft::default()
+        });
+        let plan = ModelBackend::plan(&hallucinated, &input)
+            .await
+            .expect("计划应当产出");
+        assert!(
+            !plan
+                .intents
+                .iter()
+                .any(|intent| matches!(intent, CognitiveIntent::Act { .. })),
+            "宿主没声明过的工具不能进计划"
+        );
+    }
+
+    /// 引擎如实说"没学过"时，退回文本路径——而不是让语法逼出一份无意义的决策。
+    #[tokio::test]
+    async fn an_engine_without_the_decision_channel_falls_back_to_text() {
+        let engine = Arc::new(TrackingEngine::new(Ok(IntrinsicInferenceOutput {
+            text: "vision response".to_owned(),
+            generated_tokens: 1,
+        })));
+        let backend = backend(Arc::clone(&engine));
+        let plan = ModelBackend::plan(&backend, &text_input())
+            .await
+            .expect("退回文本路径后应当产出计划");
+        assert_eq!(plan.disposition, DecisionDisposition::Reply);
+        assert!(engine.text_calls.load(Ordering::Relaxed) >= 1);
     }
 
     #[tokio::test]

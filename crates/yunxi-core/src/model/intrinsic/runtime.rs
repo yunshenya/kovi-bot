@@ -19,6 +19,8 @@ use tokio::time::timeout;
 pub type IntrinsicInferenceFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, IntrinsicInferenceError>> + Send + 'a>>;
 
+pub use super::grammar::DecisionDraft;
+
 /// Cooperative cancellation for a single generation. Engines check this
 /// between decoding steps so a newer turn can reclaim the CPU promptly.
 #[derive(Clone, Debug)]
@@ -227,6 +229,23 @@ pub trait IntrinsicInferenceEngine: Send + Sync {
             } else {
                 Err(IntrinsicInferenceError::Unavailable)
             }
+        })
+    }
+
+    /// **原生决策**：受约束解码出一条决策语言里合法的认知决策。
+    ///
+    /// 与 [`Self::infer_text`] 的区别不是"输出更短"，而是**合法性由引擎保证**：
+    /// 生成过程被语法约束，不存在"模型写错结构、上层去猜"这一步。
+    /// 默认实现 fail-closed：没实现它的引擎不会被当成能产生决策。
+    fn infer_decision<'a>(
+        &'a self,
+        _request: &'a TextInferenceRequest,
+        _control: IntrinsicGenerationControl,
+    ) -> IntrinsicInferenceFuture<'a, DecisionDraft> {
+        Box::pin(async {
+            Err(IntrinsicInferenceError::Unsupported {
+                capability: "decision".to_owned(),
+            })
         })
     }
 }
@@ -444,6 +463,46 @@ impl IntrinsicModelRuntime {
                         return Err(IntrinsicInferenceError::Cancelled);
                     }
                     engine.classify_completion(&request, queued_control).await
+                })
+            })
+            .await;
+        self.metrics.inferences.fetch_add(1, Ordering::Relaxed);
+        result.inspect_err(|_| {
+            self.metrics.failures.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    pub async fn infer_decision(
+        &self,
+        request: TextInferenceRequest,
+    ) -> Result<DecisionDraft, IntrinsicInferenceError> {
+        self.infer_decision_with_control(request, IntrinsicGenerationControl::new())
+            .await
+    }
+
+    /// 受约束解码出一条决策。走的是和文本一样的许可与取消纪律：
+    /// 许可活到推理真的结束，取消走引擎的协作检查。
+    pub async fn infer_decision_with_control(
+        &self,
+        request: TextInferenceRequest,
+        control: IntrinsicGenerationControl,
+    ) -> Result<DecisionDraft, IntrinsicInferenceError> {
+        if !self.config.enabled || !self.health().can_serve() {
+            return Err(IntrinsicInferenceError::Unavailable);
+        }
+        request.validate(self.config)?;
+        if control.is_cancelled() {
+            return Err(IntrinsicInferenceError::Cancelled);
+        }
+        let engine = Arc::clone(&self.engine);
+        let queued_control = control.clone();
+        let result = self
+            .run_permitted(move || {
+                Box::pin(async move {
+                    if queued_control.is_cancelled() {
+                        return Err(IntrinsicInferenceError::Cancelled);
+                    }
+                    engine.infer_decision(&request, queued_control).await
                 })
             })
             .await;
