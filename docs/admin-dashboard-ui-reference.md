@@ -1,5 +1,7 @@
 # 自托管聊天机器人 Web 管理后台 · UI/UX 设计参考报告
 
+> **状态：** 设计快照 · 2026-09-13 · 外部产品（NapCat WebUI / Hindsight）UI 调研；后台已上线，正文是取证不是规格
+
 > 参考产品：**A) NapCat WebUI**（NapCatQQ 的 Web 管理面板，默认端口 6099）、**B) Hindsight**（Vectorize 的 Agent Memory 产品，记忆/知识页展示参考）
 >
 > 用途：为 kovi-bot 的「配置页 + 记忆页」自托管 Web 管理后台提供可直接照搬的设计依据。

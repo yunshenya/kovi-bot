@@ -1,5 +1,7 @@
 # 日志巡检与修复台账（2026-09-15）
 
+> **状态：** 实验记录 · 2026-09-15 · 巡检时线上 revision 5ee24f9；含可复跑验证脚本
+
 巡检对象：线上 `kovi-bot.service`（systemd，`ubuntu@139.155.156.152`，`REMOTE_APP_DIR=/home/ubuntu/kovi-bot`）。
 
 - 日志窗口：`journalctl -u kovi-bot.service`，2026-09-15 00:00 ~ 13:53，并回看 3 天做趋势

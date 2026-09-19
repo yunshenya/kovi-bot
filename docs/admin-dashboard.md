@@ -1,5 +1,7 @@
 # 管理后台：配置与记忆
 
+> **状态：** 运维 · 2026-09-20 · 使用说明；设计来源见 admin-dashboard-ui-reference.md
+
 随进程一起启动的 Web 控制面。设计来源与逐页出处见
 [管理后台 UI 参考报告](admin-dashboard-ui-reference.md)。
 
@@ -22,7 +24,7 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
 跳转到不含 Token 的地址）。
 
 页面上有七块——概览 / 配置 / 记忆 / 模型 / 表情包 / 标注 / 系统（设计参考与出处见
-[管理后台 UI 参考报告](docs/admin-dashboard-ui-reference.md)）：
+[管理后台 UI 参考报告](admin-dashboard-ui-reference.md)）：
 
 手机也能用（<760px 一档断点，不额外维护一套界面）：侧栏收成一列图标，卡片与表单改成
 单列，记忆页的表格摊成一张张卡片（表头收掉，靠每格的 `data-label` 报列名），标注页把
@@ -41,7 +43,7 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
   （按 `/` 聚焦，`Esc` 清空，右侧实时报"命中几个分区 / 几个参数"），左栏分区导航跟随正文
   高亮，改过的字段会高亮并把「保存并应用」钉在工具行下面，翻到第几个分区都够得到。分区说明
   和字段说明由
-  [`tools/admin-docs/extract_config_docs.py`](tools/admin-docs/extract_config_docs.py) 从源码
+  [`tools/admin-docs/extract_config_docs.py`](../tools/admin-docs/extract_config_docs.py) 从源码
   文档注释与 `bot.conf.example.toml` 机械提取，代码改了重新跑脚本即可，不需要手工维护两份文案。
 - **记忆**：按 Hindsight 的记忆页做——顶部是**本周用量卡**（保存 / 召回 / 反思 / 心智模型 /
   模型调用，单位 tokens 或 calls，带"对比上周"）和统计卡（总数 / 本周新增 / 人物 / 情节 /
@@ -96,7 +98,7 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
   服务端问来的实现与版本（NapCat 版本就在这一块）。停留时每 5 秒自动刷新，离开即停；
   OneBot 信息带 60 秒缓存与 3 秒超时，对端不可达时只显示这一块未知，不影响主机数据。
 
-  用量数字来自按日累计表 `yunxi_metrics_daily`（见[数据与隐私说明](docs/privacy.md)）：事件发生时
+  用量数字来自按日累计表 `yunxi_metrics_daily`（见[数据与隐私说明](privacy.md)）：事件发生时
   只加内存计数器，每 30 秒或读数前落库一次，所以一次聊天里写十条记忆只产生一次入库；
   读的时候按"最近 7 天 / 前 7 天"聚合，周环比因此是真的。token 数是按中文一字≈一 token、
   ASCII 四字符≈一 token 估算的（界面上标了"估算"），不是 provider 返回的精确用量。

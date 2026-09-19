@@ -1,6 +1,7 @@
 # Yunxi Evaluation & Autonomy Governance v9：行为评测、自主权限治理与回归控制开发文档
 
-**文档状态：** 最终设计稿  
+**状态：** 设计快照 · 2026-08-25 · 未实施；治理思想由 yunxi-learning-adaptation-v10.md 与 yunxi-mindnet-v1-design.md 承接  
+
 **版本：** V9  
 **定位：** Yunxi V1～V8 之上的评测、自治权限、回归测试与行为治理控制面  
 **目标：** 在 Yunxi 已经具备长期心智、世界模型、多模型、并发运行、感知闭环和动态 Affordance 之后，建立统一机制来回答：

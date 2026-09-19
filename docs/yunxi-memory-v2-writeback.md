@@ -1,5 +1,7 @@
 # Core 回合的记忆写入（Memory v2 双写的下半截）
 
+> **状态：** 在办方案 · 2026-09-18 · Core 回合记忆写入的下半截；含实测证据
+
 ## 问题
 
 `docs/yunxi-core-v1.md` §63 写的双写策略是「写 new memory + 保留 legacy write」。落地时只做了

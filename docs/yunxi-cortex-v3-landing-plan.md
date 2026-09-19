@@ -1,6 +1,7 @@
 # Yunxi Cortex v3：神经心智框架落地方案
 
-**状态：** 已拍板的设计方案（2026-09-20，用户确认三个关键决策，见 §4）
+**状态：** 已拍板方案 · 2026-09-20 · 用户确认三个关键决策（§4）；尚未实施，落地进度另建 docs/cortex-*-ledger.md
+
 **基线：** HEAD `e8f7024`（`docs: 修正 mind candidates 的判断`）
 **上游设计：** [`yunxi-mindnet-v1-design.md`](yunxi-mindnet-v1-design.md)（研究结论）、[`yunxi-core-architecture.md`](yunxi-core-architecture.md)、[`model-instruction-inventory.md`](model-instruction-inventory.md)、V1～V10 系列文档
 **调研依据：** 本轮三个只读调研（思维循环 / 记忆与心智状态 / 本体模型与决策通道），结论全部带 file:line，行号为 HEAD 实测。

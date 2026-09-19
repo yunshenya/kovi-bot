@@ -1,6 +1,8 @@
 # Yunxi Core v1：平台无关持续 Agent 核心架构与迁移开发文档
 
-> **历史归档（2026-09-17 加注）。** 这份文档是 v1 的**规格快照**，不是当前契约：
+> **状态：** 历史归档 · 2026-09-17 · v1 规格快照，类型清单已漂移；契约以 crates/yunxi-core/src 为准
+
+> 这份文档是 v1 的**规格快照**，不是当前契约：
 > 里面的类型清单已经漂移——例如 `GoalOwner` / `OpenLoopOwner` 已合并成
 > `yunxi_core::Owner`，`Hypothesis` / `WorldProposition` 整个域已删除。
 > **以 `crates/yunxi-core/src` 为准**；要查现在长什么样，读代码与

@@ -1,6 +1,6 @@
 # Yunxi Model Fabric v5：本地模型、多模型路由与可替换推理基础设施开发文档
 
-**文档状态：** 最终整合版  
+**状态：** 设计快照 · 2026-08-25 · 已实施（model/ 与路由是契约）；正文是当时的设计整合版  
 
 **文档版本：** 5.0  
 **适用项目：** Yunxi Core / Yunxi Mind / Yunxi Executive / Yunxi World Model  

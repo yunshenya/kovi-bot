@@ -1,6 +1,6 @@
 # Yunxi Executive v3：执行控制、元认知与内生认知模型开发文档
 
-**文档状态：** 3.1 实施就绪优化版  
+**状态：** 设计快照 · 2026-09-12 · 已实施（executive/ 与 model/intrinsic/ 是契约）；正文是当时的实施就绪稿  
 
 **文档版本：** 3.1  
 **适用项目：** Yunxi Core / Yunxi Mind / Yunxi Executive / Yunxi Intrinsic Model  

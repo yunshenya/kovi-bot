@@ -1,5 +1,7 @@
 # Yunxi Conversation Concurrency v1
 
+> **状态：** 现状 · 2026-08-28 · 并发与投递契约原文；机制已在 plugins/model 落地（正文无日期，此处取文件写入日期）
+
 This document is the executable contract for concurrent inbound messages,
 visible outbound delivery, and causally bound tool side effects. It applies to
 every host adapter; QQ is only one adapter.

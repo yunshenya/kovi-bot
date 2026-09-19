@@ -1,6 +1,6 @@
 # Yunxi TurnGate 小分类器设计
 
-**状态：** 修订设计稿 v0.2
+**状态：** 设计快照 · 2026-09-13 · v0.2 修订稿；引擎（crates/yunxi-core/src/model/turn_gate.rs）已落地，bundle 未产出（Phase 0 恒 abstain），采集与标注闭环见 tools/turngate/README.md
 
 **目标：** 在 2 核 4GB 服务器上，用一个常驻、低延迟、纯本地的小型判别模型，辅助完成两个不同的决定：
 

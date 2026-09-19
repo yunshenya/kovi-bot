@@ -1,5 +1,7 @@
 # yunxi-core v2 认知架构图（Markdown 版）
 
+> **状态：** 设计快照 · 2026-09-19 · 2025-09 v2 设计图的 Markdown 版，不是现状图
+
 > **这是什么**：`docs/yunxi-core-v2-design-redraw.svg` / `.png` 的文字版——同一张图。
 > 原图是用户提供的《yunxi-core v2 认知架构图》（落款 **2025-09**），本仓库照抄重绘供核对
 > （生成器 `scripts/gen-v2-architecture-svg.py`）。

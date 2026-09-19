@@ -1,5 +1,7 @@
 # 本机跑真库用例
 
+> **状态：** 运维 · 2026-09-18 · 本机跑 PostgreSQL / Redis 用例
+
 `cargo test` 默认会把需要 PostgreSQL / Redis 的用例按 `ignored` 跳过。CI 用 service
 容器提供它们；**本机要跑，得自己指一个库**。这份文档记的是 2026-09-18 实际跑通的步骤
 与踩到的坑。

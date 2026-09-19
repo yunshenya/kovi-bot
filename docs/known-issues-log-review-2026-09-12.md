@@ -1,5 +1,7 @@
 # 日志巡检与已知问题（2026-09-12）
 
+> **状态：** 实验记录 · 2026-09-13 · 巡检窗口 09-06→09-12；已被 09-15 巡检覆盖
+
 巡检对象：线上 `kovi-bot.service`（systemd，`ubuntu@139.155.156.152`，`REMOTE_APP_DIR=/home/ubuntu/kovi-bot`）。
 
 - 日志窗口：`journalctl -u kovi-bot.service --since '7 days ago'` —— 72,350 行，2026-09-06 ~ 2026-09-12

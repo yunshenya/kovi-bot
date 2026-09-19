@@ -1,5 +1,7 @@
 # 全仓代码评审（2026-09-17）：core 纯度是第一判据
 
+> **状态：** 评审记录 · 2026-09-17 · 基线 664bcdb；§5.1 是滚动进度表
+
 **基线修订**：`664bcdb`（评审期间未修改任何仓库源码；工作区在评审开始时干净）
 **评审范围**：`crates/yunxi-core`（85 文件 / 60259 行）、`plugins/model`（150286 行）、
 `apps/yunxi-cli`（3935 行）、`scripts/`、`tools/`、`.github/workflows/`、`Cargo.toml` / `deny.toml` / `bot.conf*.toml`
