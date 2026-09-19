@@ -1,7 +1,7 @@
 use super::{
-    AgendaUpdateProposal, BeliefSource, BeliefUpdateProposal, Episode, InterestUpdateProposal,
-    MindReasonTag, MindScope, MindSnapshot, MindValidationError, OpenQuestionUpdateProposal,
-    PreferenceUpdateProposal,
+    AgendaUpdateProposal, BeliefSource, BeliefUpdateProposal, Episode, EvidenceKind,
+    InterestUpdateProposal, MindReasonTag, MindScope, MindSnapshot, MindValidationError,
+    OpenQuestionUpdateProposal, PreferenceUpdateProposal,
 };
 use crate::{EventId, TraceContext};
 use chrono::{DateTime, Utc};
@@ -40,6 +40,13 @@ pub struct ReflectionEvent {
     pub summary: String,
     pub salience: f32,
     pub occurred_at: DateTime<Utc>,
+    /// **这条经历若是某条看法的根据，它指的是谁。**
+    ///
+    /// 与 `event_id` 分开，是因为两者的职责不同：`event_id` 是这条**观察记录**的身份
+    /// （去重、以及情节与相处结论的来源追溯），而这里说的是"拿它当证据时，证据指向
+    /// 什么"。用户消息这条路上两者并不相同：观察的身份是那个路由事件，可证据本身是
+    /// **那条消息**——同一句话若引出多个世界事件，它们该算同一份证据，而不是几份。
+    pub evidence_kind: EvidenceKind,
     /// **这条经历若是某条看法的根据，它算哪一档证据。**
     ///
     /// 在这之前，反思路径把**所有**经历都按 [`BeliefSource::Reflection`]（0.55）挂可靠度：

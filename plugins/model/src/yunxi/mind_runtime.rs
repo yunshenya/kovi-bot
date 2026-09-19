@@ -1009,8 +1009,10 @@ impl MindRuntime {
                             summary: "message collision changed pending outgoing".to_string(),
                             salience: 0.45,
                             occurred_at: event.occurred_at(),
-                            // 内部状态变化：不是别人说的，也不是她做过的事。它的根据
-                            // 只能是"她对自己处境的观察"，也就是反思那一档。
+                            // 内部状态变化没有可指的消息，证据就是这个世界事件本身。
+                            evidence_kind: EvidenceKind::Event(event.id()),
+                            // 它不是别人说的，也不是她做过的事。它的根据只能是
+                            // "她对自己处境的观察"，也就是反思那一档。
                             evidence_source,
                         },
                         trace: event.trace(),
@@ -1057,6 +1059,9 @@ impl MindRuntime {
                             summary: summary.clone(),
                             salience,
                             occurred_at: event.occurred_at(),
+                            // **证据是那条消息本身**，不是"有个消息事件发生过"：
+                            // 同一句话若引出多个世界事件，它们该算同一份证据。
+                            evidence_kind: EvidenceKind::Message(message.message_id),
                             // **用户当面说的那句话**：可靠度表里 0.9 的那一档。
                             // 注意这不是"把别人的话当成她的看法"——看法仍由她自己下
                             // （提示词明令如此），这里标的只是**证据本身**有多可信。
@@ -4116,7 +4121,7 @@ fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Ve
         .take(MAX_STANCE_EVIDENCE)
         .filter_map(|event| {
             EvidenceRef::new(
-                EvidenceKind::Event(event.event_id),
+                event.evidence_kind,
                 polarity,
                 yunxi_core::reliability_of(event.evidence_source),
                 event.occurred_at,
@@ -4699,6 +4704,7 @@ mod tests {
                     summary: format!("第 {index} 段经历"),
                     salience: 0.6,
                     occurred_at: Utc::now(),
+                    evidence_kind: EvidenceKind::Event(EventId::new()),
                     evidence_source: BeliefSource::Reflection,
                 })
                 .collect(),
@@ -4858,6 +4864,7 @@ mod tests {
                 summary: format!("经历 {index}"),
                 salience: 0.6,
                 occurred_at: Utc::now(),
+                evidence_kind: EvidenceKind::Event(EventId::new()),
                 evidence_source: BeliefSource::Reflection,
             })
             .collect();
@@ -5003,6 +5010,7 @@ mod tests {
                 summary: "他今天说我的回答太敷衍".to_string(),
                 salience: 0.8,
                 occurred_at: Utc::now(),
+                evidence_kind: EvidenceKind::Event(EventId::new()),
                 evidence_source: BeliefSource::Reflection,
             }],
             salient_memories: Vec::new(),
@@ -5105,6 +5113,7 @@ mod tests {
                 summary: format!("经历 {index}"),
                 salience: 0.6,
                 occurred_at: now,
+                evidence_kind: EvidenceKind::Event(EventId::new()),
                 evidence_source: BeliefSource::Reflection,
             })
             .collect();
@@ -5737,20 +5746,19 @@ mod tests {
         let now = Utc::now();
         let event = |source| ReflectionEvent {
             event_id: EventId::new(),
+            evidence_kind: EvidenceKind::Message(MessageId::new()),
             scope: MindScope::Global,
             summary: format!("一段来自 {source:?} 的经历"),
             salience: 0.6,
             occurred_at: now,
             evidence_source: source,
         };
-        let evidence = stance_evidence(
-            &[
-                event(BeliefSource::Conversation),
-                event(BeliefSource::Experience),
-                event(BeliefSource::Reflection),
-            ],
-            EvidencePolarity::Supports,
-        );
+        let inputs = [
+            event(BeliefSource::Conversation),
+            event(BeliefSource::Experience),
+            event(BeliefSource::Reflection),
+        ];
+        let evidence = stance_evidence(&inputs, EvidencePolarity::Supports);
         assert_eq!(evidence.len(), 3, "三条经历都该成为证据");
         let reliabilities: Vec<f32> = evidence.iter().map(|item| item.reliability()).collect();
         // `stance_evidence` 取最近的排在前面，所以顺序与输入相反。
@@ -5769,6 +5777,18 @@ mod tests {
             reliabilities[2],
             reliabilities[0]
         );
+        // 指向也要原样带过去，不能在搬运时被换回"事件 id"。
+        let kinds: Vec<EvidenceKind> = evidence.iter().map(|item| item.kind()).collect();
+        assert_eq!(
+            kinds,
+            inputs
+                .iter()
+                .rev()
+                .map(|event| event.evidence_kind)
+                .collect::<Vec<_>>(),
+            "证据必须指向那段经历自己的指向"
+        );
+        assert!(matches!(kinds[0], EvidenceKind::Message(_)));
     }
 
     /// **观察器真的把用户消息标成了 0.9 那一档**，不只是那个纯函数写对了。
@@ -5783,12 +5803,13 @@ mod tests {
         let person_id = yunxi_core::PersonId::new();
         let conversation_id = ConversationId::new();
 
+        let message = direct_message(person_id, conversation_id, "我觉得你刚才答得太敷衍");
+        let WorldEventKind::MessageReceived(received) = message.kind() else {
+            panic!("direct_message 应当造出用户消息事件");
+        };
+        let message_id = received.message_id;
         runtime
-            .observe_event(&direct_message(
-                person_id,
-                conversation_id,
-                "我觉得你刚才答得太敷衍",
-            ))
+            .observe_event(&message)
             .await
             .expect("observe message");
 
@@ -5812,6 +5833,18 @@ mod tests {
                 .recent_events
                 .iter()
                 .map(|event| event.evidence_source)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            input
+                .recent_events
+                .iter()
+                .all(|event| event.evidence_kind == EvidenceKind::Message(message_id)),
+            "**证据要指向那条消息本身**，不是「有个消息事件发生过」：{:?}",
+            input
+                .recent_events
+                .iter()
+                .map(|event| event.evidence_kind)
                 .collect::<Vec<_>>()
         );
     }
