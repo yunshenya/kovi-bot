@@ -939,6 +939,22 @@ fn stance_proposal(
         source: BeliefSource::Reflection,
         evidence_refs: Vec::new(),
         valid_until: None,
+        // 这些用例考察的都是评价性立场那一支的策略；事实性判断另有专门用例。
+        nature: BeliefNature::Stance,
+    }
+}
+
+/// 一条**事实性判断**的提案：其它字段与 [`stance_proposal`] 相同，只换 nature。
+///
+/// `Contradict` 落到事实与落到立场上该走两条不同的路，这条 helper 就是那个对照组。
+fn fact_proposal(
+    operation: BeliefOperation,
+    confidence_delta: f32,
+    stability_delta: f32,
+) -> BeliefUpdateProposal {
+    BeliefUpdateProposal {
+        nature: BeliefNature::Fact,
+        ..stance_proposal(operation, confidence_delta, stability_delta)
     }
 }
 
@@ -1003,6 +1019,7 @@ fn a_stance_does_not_move_without_evidence() {
     ] {
         let (confidence, _) = crate::memory::consolidation::stance_deltas(
             &stance_proposal(operation, 0.2, 0.0),
+            BeliefNature::Stance,
             max_delta,
             0,
             now(),
@@ -1016,13 +1033,19 @@ fn a_stance_does_not_move_without_evidence() {
         0.9,
         3,
     );
-    let (confidence, _) =
-        crate::memory::consolidation::stance_deltas(&wrong_way, max_delta, 0, now());
+    let (confidence, _) = crate::memory::consolidation::stance_deltas(
+        &wrong_way,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
     assert_eq!(confidence, 0.0, "支持证据不该给一次反驳加码");
 
     // 改主意照旧：她自己的决定不需要谁批准。
     let (retracted, _) = crate::memory::consolidation::stance_deltas(
         &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
+        BeliefNature::Stance,
         max_delta,
         0,
         now(),
@@ -1055,10 +1078,20 @@ fn a_negative_upsert_is_judged_by_direction_not_by_its_name() {
         0.9,
         3,
     );
-    let (with_contradiction, _) =
-        crate::memory::consolidation::stance_deltas(&contradicts, max_delta, 0, now());
-    let (with_support, _) =
-        crate::memory::consolidation::stance_deltas(&supports, max_delta, 0, now());
+    let (with_contradiction, _) = crate::memory::consolidation::stance_deltas(
+        &contradicts,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
+    let (with_support, _) = crate::memory::consolidation::stance_deltas(
+        &supports,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
     assert!(with_contradiction < 0.0, "有反面证据时它该往下走");
     assert_eq!(with_support, 0.0, "只有支持证据时它不该动");
 }
@@ -1080,9 +1113,20 @@ fn evidence_quality_decides_how_far_a_stance_moves() {
     );
     let strong = backed(BeliefOperation::Reinforce, 0.2, 0.0);
 
-    let (weak_delta, _) = crate::memory::consolidation::stance_deltas(&weak, max_delta, 0, now());
-    let (strong_delta, _) =
-        crate::memory::consolidation::stance_deltas(&strong, max_delta, 0, now());
+    let (weak_delta, _) = crate::memory::consolidation::stance_deltas(
+        &weak,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
+    let (strong_delta, _) = crate::memory::consolidation::stance_deltas(
+        &strong,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
     assert!(
         strong_delta > weak_delta * 3.0,
         "三条可靠直述该比一条低可信猜测推得动得多：{strong_delta} vs {weak_delta}"
@@ -1101,9 +1145,20 @@ fn evidence_quality_decides_how_far_a_stance_moves() {
 fn an_established_stance_resists_a_single_new_piece_of_evidence() {
     let max_delta = 0.2;
     let proposal = backed(BeliefOperation::Reinforce, 0.2, 0.0);
-    let (fresh, _) = crate::memory::consolidation::stance_deltas(&proposal, max_delta, 0, now());
-    let (established, _) =
-        crate::memory::consolidation::stance_deltas(&proposal, max_delta, 10, now());
+    let (fresh, _) = crate::memory::consolidation::stance_deltas(
+        &proposal,
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
+    let (established, _) = crate::memory::consolidation::stance_deltas(
+        &proposal,
+        BeliefNature::Stance,
+        max_delta,
+        10,
+        now(),
+    );
     assert!(
         established < fresh / 3.0,
         "十条证据垫底时同一个提案该小得多：{established} vs {fresh}"
@@ -1117,6 +1172,7 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
     // 被挑战：有人不同意而已。只微降，而且更稳固——被反对过还坚持，这个看法才更像"她的"。
     let (challenged_confidence, challenged_stability) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Contradict, -0.2, 0.0),
+        BeliefNature::Stance,
         max_delta,
         0,
         now(),
@@ -1124,6 +1180,7 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
     // 改主意：她自己改了（或被论据说服），照满幅执行。
     let (retracted_confidence, _) = crate::memory::consolidation::stance_deltas(
         &stance_proposal(BeliefOperation::Retract, -0.2, 0.0),
+        BeliefNature::Stance,
         max_delta,
         0,
         now(),
@@ -1151,11 +1208,266 @@ fn being_challenged_shakes_a_stance_far_less_than_changing_your_mind() {
     assert!(confidence > 0.3, "被反对三次后仍有立场，实际 {confidence}");
 }
 
+/// **事实被反对就服从证据；立场被反对才变得更稳固。**
+///
+/// 这就是 [`BeliefNature`] 存在的全部理由。同样一条 `Contradict`、同样三条可靠度 0.9
+/// 的反面证据：落到评价性立场上是"有人不同意"（轻动摇 + 更稳固），落到事实性判断上
+/// 是"证据不支持它"（按证据掉，且**不许**变稳）。
+///
+/// 稳定性那一半尤其要紧：它进 `belief_score`（召回排序里占 0.15），所以"被反对之后
+/// 更稳固"等于"越被反驳越容易被想起来"——那不是坚持，那是把"我说过"当成"我对"。
+#[test]
+fn a_fact_yields_to_evidence_instead_of_hardening() {
+    let max_delta = 0.2;
+    let contradictions = |nature| {
+        let proposal = match nature {
+            BeliefNature::Stance => stance_proposal(BeliefOperation::Contradict, -0.2, 0.0),
+            BeliefNature::Fact => fact_proposal(BeliefOperation::Contradict, -0.2, 0.0),
+        };
+        with_evidence(
+            BeliefUpdateProposal {
+                source: BeliefSource::Conversation,
+                ..proposal
+            },
+            EvidencePolarity::Contradicts,
+            0.9,
+            3,
+        )
+    };
+
+    let (stance_confidence, stance_stability) = crate::memory::consolidation::stance_deltas(
+        &contradictions(BeliefNature::Stance),
+        BeliefNature::Stance,
+        max_delta,
+        0,
+        now(),
+    );
+    let (fact_confidence, fact_stability) = crate::memory::consolidation::stance_deltas(
+        &contradictions(BeliefNature::Fact),
+        BeliefNature::Fact,
+        max_delta,
+        0,
+        now(),
+    );
+
+    assert!(
+        fact_confidence < stance_confidence,
+        "同样三条反面证据，事实该掉得比立场多：{fact_confidence} vs {stance_confidence}"
+    );
+    assert!(
+        fact_stability <= 0.0,
+        "事实被反对之后不许变得更稳固，实际 {fact_stability}"
+    );
+    assert!(
+        stance_stability > 0.0,
+        "立场被反对之后仍然更稳固（这一支不该被这次改动碰掉）"
+    );
+}
+
+/// **已经存下来的事实，不会因为下一次提案自称"立场"就改口。**
+///
+/// `nature` 只在创建时由提案说了算；之后一律以已存的那条为准（`prepare_belief`）。
+/// 若听提案的，模型只要在第二次被挑战时把一条事实重新包装成"这只是我的看法"，
+/// 就能让它走回"被反对就更稳固"那一支——那正是这处缺口要堵的路。
+///
+/// 两个方向都钉住：伪装的**事实**不许变稳，伪装的**立场**不许失去它该有的稳定性。
+#[tokio::test]
+async fn a_stored_nature_outranks_whatever_the_next_proposal_claims() {
+    let store = Arc::new(InMemoryMindStore::new());
+    let services = MindServices::from_store(Arc::clone(&store));
+
+    let input = |base| {
+        let event = direct_event(PersonId::new(), ConversationId::new(), "Rust");
+        ReflectionInput {
+            trigger: ReflectionTrigger::HighSalienceEvent,
+            depth: ReflectionDepth::Deep,
+            scope: MindScope::Global,
+            recent_events: Vec::new(),
+            salient_memories: Vec::new(),
+            open_loop_summaries: Vec::new(),
+            goal_summaries: Vec::new(),
+            mind: MindSnapshot::new(
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                MindInfluenceMode::Shadow,
+                base,
+                now(),
+            )
+            .expect("versioned snapshot"),
+            requested_at: now(),
+            trace: event.trace(),
+        }
+    };
+
+    // 立两条看法：一条事实、一条立场。初始稳定性都是 0.25。
+    let create = |proposition: &str, nature: BeliefNature, base| {
+        let mut proposal = ReflectionProposal::empty(&input(base));
+        proposal.belief_updates.push(BeliefUpdateProposal {
+            operation: BeliefOperation::Upsert,
+            belief_id: None,
+            expected_version: None,
+            scope: MindScope::Global,
+            proposition: proposition.to_owned(),
+            confidence_delta: 0.2,
+            stability_delta: 0.0,
+            source: BeliefSource::Conversation,
+            evidence_refs: Vec::new(),
+            valid_until: None,
+            nature,
+        });
+        proposal
+    };
+    let consolidation = Consolidation::new(ConsolidationConfig::default()).expect("config");
+    let base = services
+        .consolidation
+        .current_version()
+        .await
+        .expect("version");
+    consolidation
+        .consolidate(
+            &services,
+            &create("这个库用 GPL 授权", BeliefNature::Fact, base),
+        )
+        .await
+        .expect("fact upsert");
+    let base = services
+        .consolidation
+        .current_version()
+        .await
+        .expect("version");
+    consolidation
+        .consolidate(
+            &services,
+            &create("显式状态机更可靠", BeliefNature::Stance, base),
+        )
+        .await
+        .expect("stance upsert");
+
+    let stored = |proposition: &'static str| {
+        let services = &services;
+        async move {
+            services
+                .beliefs
+                .find_by_key(MindScope::Global, &common::normalized_key(proposition))
+                .await
+                .expect("lookup")
+                .expect("stored belief")
+        }
+    };
+    let fact_before = stored("这个库用 GPL 授权").await;
+    let stance_before = stored("显式状态机更可靠").await;
+    assert_eq!(fact_before.nature(), BeliefNature::Fact);
+    assert_eq!(stance_before.nature(), BeliefNature::Stance);
+
+    // 两次挑战**故意把 nature 说反**：事实那次自称 Stance，立场那次自称 Fact。
+    let challenge = |belief: &Belief, claimed: BeliefNature, base| {
+        let mut proposal = ReflectionProposal::empty(&input(base));
+        proposal.belief_updates.push(BeliefUpdateProposal {
+            operation: BeliefOperation::Contradict,
+            belief_id: Some(belief.id()),
+            expected_version: Some(belief.version()),
+            scope: MindScope::Global,
+            proposition: belief.proposition().to_owned(),
+            confidence_delta: -0.2,
+            stability_delta: 0.0,
+            source: BeliefSource::Conversation,
+            evidence_refs: Vec::new(),
+            valid_until: None,
+            nature: claimed,
+        });
+        proposal
+    };
+    let base = services
+        .consolidation
+        .current_version()
+        .await
+        .expect("version");
+    consolidation
+        .consolidate(
+            &services,
+            &challenge(&fact_before, BeliefNature::Stance, base),
+        )
+        .await
+        .expect("challenge the fact");
+    let base = services
+        .consolidation
+        .current_version()
+        .await
+        .expect("version");
+    consolidation
+        .consolidate(
+            &services,
+            &challenge(&stance_before, BeliefNature::Fact, base),
+        )
+        .await
+        .expect("challenge the stance");
+
+    let fact_after = stored("这个库用 GPL 授权").await;
+    let stance_after = stored("显式状态机更可靠").await;
+    assert_eq!(
+        fact_after.nature(),
+        BeliefNature::Fact,
+        "已存的事实不该被一次自称立场的挑战改口"
+    );
+    assert!(
+        fact_after.stability() <= fact_before.stability(),
+        "事实被挑战后不该变稳：{} → {}",
+        fact_before.stability(),
+        fact_after.stability()
+    );
+    assert!(
+        stance_after.stability() > stance_before.stability(),
+        "立场被挑战后仍该变稳（它才该走那一支）：{} → {}",
+        stance_before.stability(),
+        stance_after.stability()
+    );
+}
+
+/// **旧行没有 `nature` 这一项，必须按立场读。**
+///
+/// belief 整条走 JSONB 落库，加字段不能要求迁移：读不出来就退化成加这个维度之前的
+/// 唯一策略，否则一次升级会把所有历史看法静默改成另一个口径。
+#[test]
+fn a_stored_row_without_nature_reads_back_as_a_stance() {
+    let belief = Belief::new(
+        BeliefId::new(),
+        MindScope::Global,
+        "诚实比迎合更重要",
+        0.5,
+        0.25,
+        BeliefSource::Conversation,
+        Vec::new(),
+        None,
+        now(),
+    )
+    .expect("valid belief");
+
+    let mut payload = serde_json::to_value(&belief).expect("serialize");
+    let object = payload
+        .as_object_mut()
+        .expect("belief serializes to an object");
+    object.remove("nature");
+    assert!(!object.contains_key("nature"), "这一格是本用例的前提");
+
+    let decoded: Belief = serde_json::from_value(payload).expect("old rows still decode");
+    assert_eq!(
+        decoded.nature(),
+        BeliefNature::Stance,
+        "没有 nature 的旧行必须退化成立场策略"
+    );
+}
+
 #[test]
 fn reinforcing_and_upserting_stances_stay_bounded() {
     let max_delta = 0.2;
     let (reinforced, _) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Reinforce, -0.5, 0.0),
+        BeliefNature::Stance,
         max_delta,
         0,
         now(),
@@ -1165,6 +1477,7 @@ fn reinforcing_and_upserting_stances_stay_bounded() {
 
     let (upserted, stability) = crate::memory::consolidation::stance_deltas(
         &backed(BeliefOperation::Upsert, 0.9, -0.9),
+        BeliefNature::Stance,
         max_delta,
         0,
         now(),
@@ -1635,6 +1948,7 @@ async fn consolidation_clamps_updates_and_rejects_stale_snapshot() {
             source: BeliefSource::Conversation,
             evidence_refs: Vec::new(),
             valid_until: None,
+            nature: BeliefNature::Stance,
         },
         EvidencePolarity::Supports,
         1.0,
@@ -1717,6 +2031,7 @@ async fn a_change_of_mind_retires_the_old_belief_in_one_version_bump() {
         source: BeliefSource::Reflection,
         evidence_refs: Vec::new(),
         valid_until: None,
+        nature: BeliefNature::Stance,
     });
     let consolidation = Consolidation::new(ConsolidationConfig::default()).expect("config");
     consolidation
@@ -1751,6 +2066,7 @@ async fn a_change_of_mind_retires_the_old_belief_in_one_version_bump() {
         // 退休时刻必须晚于这条看法的创建时刻（validate 会拦），所以比固定测试
         // 时钟晚一分钟。
         valid_until: Some(now() + chrono::Duration::minutes(1)),
+        nature: BeliefNature::Stance,
     });
     consolidation
         .consolidate(&services, &revision)

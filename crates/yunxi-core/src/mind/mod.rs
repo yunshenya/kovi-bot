@@ -144,8 +144,8 @@ pub use agenda::{
     InnerAgenda, InnerAgendaLimits,
 };
 pub use belief::{
-    Belief, BeliefId, BeliefOperation, BeliefSource, BeliefUpdateProposal, EvidenceKind,
-    EvidencePolarity, EvidenceRef, reliability_of,
+    Belief, BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal,
+    EvidenceKind, EvidencePolarity, EvidenceRef, reliability_of,
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,

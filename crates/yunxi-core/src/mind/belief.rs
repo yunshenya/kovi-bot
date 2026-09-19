@@ -88,6 +88,33 @@ impl EvidenceRef {
     }
 }
 
+/// 一条看法在认识论上是什么，以及**为什么这里只有两类**。
+///
+/// 在此之前 `Contradict` 对所有看法一视同仁：轻动摇 + 提高稳定性。那条策略对
+/// 评价性立场成立，对事实性判断则是反的——事实被推翻该服从证据，而不是变得更难
+/// 推翻。这个维度就是那处缺口的补丁。
+///
+/// **刻意不放第三类"身份"**：身份已经有两个各自称职的出口——[`crate::SelfIdentity`]
+/// （证据改不动它，根本没有修改方法）与 `SelfBelief`（按四要素证据修订）；
+/// 偏好也已经有自己的 `Preference` 与自己的证据驱动更新。在这里再造一类"身份
+/// 看法"，就是同一个模块文档里明令禁止的"第二套同义结构"。
+///
+/// 缺省是 [`BeliefNature::Stance`]：模型没有明说的、以及所有旧行都走这一支。
+/// 于是**加这个维度本身不改变任何既有行为**，它只让"事实"这一个新选项可用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefNature {
+    /// 评价性立场：**她怎么想**（"我觉得显式状态机更可靠"）。
+    ///
+    /// 被反对只说明"有人不同意"，不代表世界变了，所以保持惯性是对的。
+    #[default]
+    Stance,
+    /// 事实性判断：**可以被证据判真伪**（"这个库用 GPL 授权"）。
+    ///
+    /// 被证据推翻就该跟着证据走，而不是变得更硬——"我早就说过"不是可靠性。
+    Fact,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Belief {
     id: BeliefId,
@@ -111,6 +138,12 @@ pub struct Belief {
     /// 反序列化时按空痕迹处理（`#[serde(default)]`）。
     #[serde(default)]
     confidence_trail: ConfidenceTrail,
+    /// 这条看法是评价性立场还是事实性判断。
+    ///
+    /// 同样走整条 `Belief` 的 JSONB 载荷，旧行没有这一项，按 [`BeliefNature::Stance`]
+    /// 读——那正是加这个维度之前所有看法唯一的策略。
+    #[serde(default)]
+    nature: BeliefNature,
 }
 
 impl Belief {
@@ -144,9 +177,21 @@ impl Belief {
             version: 1,
             schema_version: SCHEMA_VERSION,
             confidence_trail: ConfidenceTrail::new(),
+            nature: BeliefNature::default(),
         };
         belief.validate()?;
         Ok(belief)
+    }
+
+    /// 只用于创建：把这条看法标成事实性判断。缺省（不调用它）是评价性立场。
+    ///
+    /// 做成构造期的 builder 而不是可写字段，是因为**改主意要换一条新看法，
+    /// 而不是把已有的那条改口**：`prepare_belief` 只认已存的那条 nature，
+    /// 于是模型无法在第二次被挑战时把一条事实说成立场，用它自己绕开证据。
+    #[must_use]
+    pub fn with_nature(mut self, nature: BeliefNature) -> Self {
+        self.nature = nature;
+        self
     }
 
     pub fn validate(&self) -> Result<(), MindValidationError> {
@@ -345,6 +390,12 @@ impl Belief {
         self.stability
     }
 
+    /// 这条看法是评价性立场还是事实性判断（决定 `Contradict` 走哪条策略）。
+    #[must_use]
+    pub const fn nature(&self) -> BeliefNature {
+        self.nature
+    }
+
     #[must_use]
     pub const fn source(&self) -> BeliefSource {
         self.source
@@ -487,6 +538,12 @@ pub struct BeliefUpdateProposal {
     pub source: BeliefSource,
     pub evidence_refs: Vec<EvidenceRef>,
     pub valid_until: Option<DateTime<Utc>>,
+    /// 这条提案说的是评价性立场还是事实性判断。
+    ///
+    /// 只对**创建**（`Upsert`）有意义：更新已有看法时以已存的那条为准，
+    /// 见 `Consolidation::prepare_belief`。缺省 `Stance`，与加这个维度之前一致。
+    #[serde(default)]
+    pub nature: BeliefNature,
 }
 
 impl BeliefUpdateProposal {

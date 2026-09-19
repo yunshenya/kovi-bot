@@ -5,8 +5,8 @@
 
 use super::belief::reliability_of;
 use super::{
-    BeliefOperation, BeliefSource, BeliefUpdateProposal, EvidenceKind, EvidencePolarity,
-    EvidenceRef, MindScope,
+    BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, EvidenceKind,
+    EvidencePolarity, EvidenceRef, MindScope,
 };
 
 /// **来源决定可靠度，而且真的改变修订幅度。**
@@ -52,15 +52,18 @@ fn evidence_reliability_follows_the_source_and_moves_the_revision() {
             .expect("valid evidence"),
         ],
         valid_until: None,
+        nature: BeliefNature::Stance,
     };
     let (from_user, _) = crate::memory::consolidation::stance_deltas(
         &proposal(BeliefSource::Conversation),
+        BeliefNature::Stance,
         max_delta,
         0,
         now,
     );
     let (from_model, _) = crate::memory::consolidation::stance_deltas(
         &proposal(BeliefSource::Inference),
+        BeliefNature::Stance,
         max_delta,
         0,
         now,

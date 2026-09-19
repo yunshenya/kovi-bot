@@ -1,10 +1,10 @@
 use crate::TraceContext;
 use crate::mind::{
     AgendaItem, AgendaItemId, AgendaSource, AgendaStatus, AgendaSubject, Belief, BeliefId,
-    BeliefOperation, BeliefSource, BeliefUpdateProposal, Episode, EvidenceRef, Interest,
-    InterestId, MindReasonTag, MindScope, MindServices, MindStoreError, MindValidationError,
-    OpenQuestion, OpenQuestionId, OpenQuestionStatus, Preference, PreferenceId, PreferenceSource,
-    ReflectionProposal,
+    BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, Episode, EvidenceRef,
+    Interest, InterestId, MindReasonTag, MindScope, MindServices, MindStoreError,
+    MindValidationError, OpenQuestion, OpenQuestionId, OpenQuestionStatus, Preference,
+    PreferenceId, PreferenceSource, ReflectionProposal,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -545,8 +545,20 @@ impl Consolidation {
         let prior_evidence = existing
             .as_ref()
             .map_or(0, |belief| belief.evidence_refs_len());
-        let (directed_delta, stability_delta) =
-            stance_deltas(proposal, self.config.max_belief_delta, prior_evidence, now);
+        // **nature 以已存的那条为准，提案只在创建时说了算。**
+        //
+        // 若听提案的，模型在第二次被挑战时只要把一条事实重新说成"这只是我的立场"，
+        // 就能让它走回"被反对就更稳固"那一支——那正好是这处缺口要堵的路。
+        let nature = existing
+            .as_ref()
+            .map_or(proposal.nature, crate::Belief::nature);
+        let (directed_delta, stability_delta) = stance_deltas(
+            proposal,
+            nature,
+            self.config.max_belief_delta,
+            prior_evidence,
+            now,
+        );
         match existing {
             Some(existing) => {
                 check_expected(
@@ -617,7 +629,8 @@ impl Consolidation {
                     proposal.evidence_refs.clone(),
                     proposal.valid_until,
                     now,
-                )?;
+                )?
+                .with_nature(nature);
                 Ok(MindUpsert {
                     value,
                     expected_version: None,
@@ -1115,9 +1128,16 @@ pub(crate) fn overturns(existing: &Belief, discount: f32, directed_delta: f32) -
 /// 立场被反对一次就大幅动摇的话，它会随"最近谁跟她聊得多"漂移——那是迎合，不是立场。
 /// 原来的实现让 [`BeliefOperation::Contradict`] 按满幅下调，`confidence` 从 0.5 起步时
 /// 被反对三次就归零。
+///
+/// **只对评价性立场成立**：它衡量的是"有人不同意"值多少，而"有人不同意"对一条
+/// 事实性判断不构成任何东西——见 [`BeliefNature::Fact`] 那一支。
 const CHALLENGE_CONFIDENCE_DAMPING: f32 = 0.25;
 
 /// 被挑战过还坚持，这个看法才更"是她的"：稳定性上升。
+///
+/// **同样只对评价性立场成立**。对事实性判断，"被反对之后更难推翻"正是要修的那处
+/// 反逻辑：稳定性进 `belief_score`（召回排序里占 0.15），于是越被反驳的事实越容易被
+/// 想起来——那不是坚持，那是把"我说过"当成"我对"。
 const CHALLENGE_STABILITY_GAIN: f32 = 0.05;
 
 /// 把提案折算成真正写进 belief 的两个增量。
@@ -1127,6 +1147,7 @@ const CHALLENGE_STABILITY_GAIN: f32 = 0.05;
 /// 才按满幅下调。改主意本身是人格的一部分，不该被当成需要纠正的错误。
 pub(crate) fn stance_deltas(
     proposal: &BeliefUpdateProposal,
+    nature: BeliefNature,
     max_delta: f32,
     prior_evidence: usize,
     now: DateTime<Utc>,
@@ -1140,14 +1161,28 @@ pub(crate) fn stance_deltas(
     // 唯一的例外是 `Retract`：**改主意是她自己的决定，不是关于世界的证据**，
     // 不需要谁批准，所以不打这个折。
     let discount = evidence_discount(proposal, prior_evidence, now);
-    let (confidence, stability) = match proposal.operation {
-        BeliefOperation::Reinforce => (proposal.confidence_delta.abs() * discount, stability),
-        BeliefOperation::Contradict => (
+    let (confidence, stability) = match (nature, proposal.operation) {
+        // **事实被反对 = 证据不支持它，那就按证据走。**
+        //
+        // 既不打"只是有人不同意"那一折（那是评价性立场的口径），也不涨稳定性：一条
+        // 事实被推翻之后变得**更难推翻**，正是这处缺口原来的样子。掉多少仍由证据强度
+        // （`discount`）决定，不是按满幅——"有人这么说"依然不等于"她是错的"。
+        //
+        // 稳定性取 `min(0.0)` 而不是原样透传：提案里的 `stability_delta` 是
+        // `stance_update` 写死的 `0.02`（一条通用默认值），照传就等于"被反对一次、
+        // 稳固一点"，只是幅度小些。事实这一支只允许它**降**，不允许它涨。
+        (BeliefNature::Fact, BeliefOperation::Contradict) => (
+            -(proposal.confidence_delta.abs().max(0.01) * discount),
+            stability.min(0.0),
+        ),
+        // 评价性立场维持原样：轻微动摇 + 更稳固。
+        (_, BeliefOperation::Contradict) => (
             -(proposal.confidence_delta.abs().max(0.01) * CHALLENGE_CONFIDENCE_DAMPING * discount),
             stability.max(CHALLENGE_STABILITY_GAIN),
         ),
-        BeliefOperation::Retract => (-proposal.confidence_delta.abs().max(0.01), stability),
-        BeliefOperation::Upsert => (proposal.confidence_delta * discount, stability),
+        (_, BeliefOperation::Reinforce) => (proposal.confidence_delta.abs() * discount, stability),
+        (_, BeliefOperation::Retract) => (-proposal.confidence_delta.abs().max(0.01), stability),
+        (_, BeliefOperation::Upsert) => (proposal.confidence_delta * discount, stability),
     };
     (
         confidence.clamp(-max_delta, max_delta),
