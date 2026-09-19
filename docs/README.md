@@ -55,7 +55,7 @@
 | 文档 | 覆盖什么 | 复核情况 |
 |---|---|---|
 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) | 循环归属、工作记忆、预期、预算、效果等级与信任 | 2026-09-20 复核模块位置（`planner→runtime` 那处已过期） |
-| [`model-instruction-inventory.md`](model-instruction-inventory.md) | 19 条 `CORE_*` 指令的承载点、可否删除、缺什么替身 | 2026-09-20；Cortex v3 §6 的底账 |
+| [`model-instruction-inventory.md`](model-instruction-inventory.md) | 21 个常驻承载点的承载位置、可否删除、缺什么替身 | 2026-09-20（补入漏记的一条）；Cortex v3 §6 的底账 |
 | [`yunxi-world-model-v4.md`](yunxi-world-model-v4.md) §0.1 | 世界模型的实现状态表（域层 / 插件侧 / 阶段计划） | 2026-09-20 复核并更正三处（Hypothesis 域已删除、`memory.rs` 已并入 `memory/`、表清单含 `causal`） |
 | [`yunxi-core-v2-alignment.md`](yunxi-core-v2-alignment.md) | v2 设计图 × 实现的逐格判定；**模块布局以它为准** | 2026-09-19，写于 09-18 重构之后 |
 | [`yunxi-conversation-concurrency-v1-optimization-spec.md`](yunxi-conversation-concurrency-v1-optimization-spec.md) | 并发入站、可见投递与工具副作用的因果约束（契约原文） | 机制（`ReplyTicket` / `scope_epoch` / `OutgoingState`）已在 `plugins/model/src/model/` 落地；正文无日期 |
