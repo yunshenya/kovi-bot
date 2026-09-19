@@ -68,7 +68,7 @@
   .loop b{font-size:9.2px;color:#854d0e}
   .loop i{display:block;font-style:normal;font-family:var(--mono);font-size:7.5px;color:#a16207}
 
-  .p-adapter .lab{background:#eef2f7;border-color:#cbd5e1;color:#0f172a}.p-adapter .chips{background:#fafbfc;border-color:#e2e8f0}
+  .p-platform .lab{background:#eef2f7;border-color:#cbd5e1;color:#0f172a}.p-platform .chips{background:#fafbfc;border-color:#e2e8f0}
   .p-perception .lab{background:#eef6ff;border-color:#bfdbfe;color:#1e3a8a}.p-perception .chips{background:#f8fbff;border-color:#dbeafe}
   .p-state .lab{background:#f0fdf4;border-color:#bbf7d0;color:#14532d}.p-state .chips{background:#f7fefa;border-color:#dcfce7}
   .p-world .lab{background:#f5f3ff;border-color:#ddd6fe;color:#4c1d95}.p-world .chips{background:#faf9ff;border-color:#ede9fe}
@@ -77,7 +77,7 @@
   .p-motiv .lab{background:#fff7ed;border-color:#fdba74;color:#7c2d12}.p-motiv .chips{background:#fffbf5;border-color:#fed7aa}
   .p-expr .lab{background:#ffe4e6;border-color:#fb7185;color:#881337}.p-expr .chips{background:#fff5f6;border-color:#fecdd3}
   .p-exec .lab{background:#eef2ff;border-color:#c7d2fe;color:#312e81}.p-exec .chips{background:#f8f9ff;border-color:#e0e7ff}
-  .p-act .lab{background:#f0f9ff;border-color:#bae6fd;color:#0c4a6e}.p-act .chips{background:#f7fcff;border-color:#e0f2fe}
+  .p-action .lab{background:#f0f9ff;border-color:#bae6fd;color:#0c4a6e}.p-action .chips{background:#f7fcff;border-color:#e0f2fe}
   .p-model .lab{background:#faf5ff;border-color:#e9d5ff;color:#581c87}.p-model .chips{background:#fdfaff;border-color:#f3e8ff}
   .hot{background:#fee2e2!important;border-color:#fb7185!important;border-width:2px!important}
   .hot b{color:#9f1239;font-size:10.4px}.hot i{color:#9f1239}
@@ -112,7 +112,7 @@
     </div>
     <div class="meta">
       依据 <b>normify 结构库</b> 201 模块 / 160 叶子 / 462 API / <b>45</b> 条依赖边（逐条带源码证据）<br>
-      锚定 revision <b>08f11df</b>　校验 <b>0 error</b>、方向违规 <b>0</b>　生成 <b>2026-09-18</b>　图例见最下<br>
+      结构库 revision <b>08f11df</b>　校验 <b>0 error</b>、方向违规 <b>0</b>　代码复核 <b>2026-09-19</b>　图例见最下<br>
       对照：<b>docs/yunxi-core-v2-design-redraw.png</b>（设计意图）· <b>docs/yunxi-core-v2-alignment.md</b>（逐条对齐与勘误）
     </div>
   </header>
@@ -123,7 +123,7 @@
         <div class="obox" style="width:88px"><div class="t">外部世界</div><div class="s">用户 · 群 · 平台</div></div>
         <div class="obox" style="flex:1"><div class="t">QQ / OneBot 宿主</div><div class="s">消息 · 通话 · 素材；翻译成 Core 认得的事件与读数（含那次语义理解）</div></div>
         <div class="obox" style="flex:1"><div class="t">工具与 API</div><div class="s">宿主声明的能力表（含影响范围），Core 只决定能不能用</div></div>
-        <div class="obox" style="flex:1"><div class="t">PostgreSQL · Redis</div><div class="s">记忆 / 关系 / 世界 / 各本账（经 adapter.ports 落库）</div></div>
+        <div class="obox" style="flex:1"><div class="t">PostgreSQL · Redis</div><div class="s">记忆 / 关系 / 世界 / 各本账（经 platform.ports 落库）</div></div>
         <div class="flow" style="width:172px">
           <div class="down">▼ 事件 + 宿主读数</div>
           <div class="up">▲ 动作 · 投递结果 · 回合报告</div>
@@ -133,8 +133,8 @@
       <div class="core">
         <div class="cap">yunxi-core 认知内核（平台无关）<span>自重而下＝同一个回合内的顺序｜箭头全部取自结构库 45 条真实依赖边，短句是库里登记的 label 原样</span></div>
 
-        <div class="band p-adapter">
-          <div class="lab"><b>适配器层</b><em>adapter　P8 新建</em></div>
+        <div class="band p-platform">
+          <div class="lab"><b>平台层</b><em>platform　P8 归位</em></div>
           <div class="chips">
             <div class="chip"><b>持久化接口</b><code>ports</code><i class="c">← runtime.kernel「经端口落库」</i></div>
             <div class="chip"><b>回合驱动</b><code>driver</code><i class="c">→ runtime.kernel「驱动运行时」</i></div>
@@ -147,8 +147,9 @@
           <div class="lab"><b>知觉与注意</b><em>perception　P8 成型</em></div>
           <div class="chips">
             <div class="chip"><b>事件与外部输入</b><code>event</code><i class="c">┄→ 工作状态 · 世界模型 · 观察账本</i></div>
-            <div class="chip"><b>意图读数</b><code>intent</code><i class="g">宿主的语义理解 → act.action「意图折成动作」</i></div>
+            <div class="chip"><b>意图读数</b><code>intent</code><i class="g">宿主的语义理解 → action.types「意图折成动作」</i></div>
             <div class="chip"><b>注意判定</b><code>attention</code><i class="t">⇒ expression「档位与显著度」</i></div>
+            <div class="chip"><b>后验解释</b><code>interpretation</code><i class="g">事件处理完成后的语义解释，供后续回合使用</i></div>
             <div class="note">这一层不调模型：唯一的「理解」由宿主产出</div>
           </div>
         </div>
@@ -228,16 +229,16 @@
           <div class="chips">
             <div class="chip hot"><b>判定</b><code>decision</code><i class="r">六种处置共用一套词表</i></div>
             <div class="chip"><b>规划</b><code>plan</code><i class="c">← expression「只有开口才调模型」</i></div>
-            <div class="chip"><b>仲裁</b><code>arbiter</code><i class="c">→ act.action「校验动作」→ act.delivery「解析投递点」</i></div>
+            <div class="chip"><b>仲裁</b><code>arbiter</code><i class="c">→ action.types「校验动作」→ action.delivery「解析投递点」</i></div>
             <div class="chip"><b>控制器 / 政策 / 档案</b><code>controller · policy · decision-record</code></div>
             <div class="note red">规划、判定、仲裁三者都在这一层（P3/P4 合并的结果）</div>
           </div>
         </div>
 
-        <div class="band p-act">
-          <div class="lab"><b>作为与投递</b><em>act　P8 成型</em></div>
+        <div class="band p-action">
+          <div class="lab"><b>动作与投递</b><em>action　P8 成型</em></div>
           <div class="chips">
-            <div class="chip"><b>动作类型</b><code>action</code><i>说什么 / 做什么 / 用哪个工具</i></div>
+            <div class="chip"><b>动作类型</b><code>types</code><i>说什么 / 做什么 / 用哪个工具</i></div>
             <div class="chip"><b>动作意图</b><code>intent</code><i>模型声明的意图，被动作层校验</i></div>
             <div class="chip"><b>投递</b><code>delivery</code><i class="g">落到哪个平台、哪条会话</i></div>
             <div class="note">能不能执行是执行层的仲裁，不属于这一层</div>
@@ -256,10 +257,10 @@
         <div class="base">
           <div class="row1">
             <div class="bt">运行时 runtime（贯穿底座）</div>
-            <div class="bs">回合驱动 · 事件队列与背压 · 两道闸门（值不值得起一轮 / 她开不开口）· 编码与擦除 · 工具派发 · 资源上限</div>
-            <div class="bc">kernel 12 子模块 + identity + conversation</div>
+            <div class="bs">RuntimeIngress 有界多生产者队列 → CognitiveRuntime 单接收者 / 单状态写者 · 两道闸门 · 编码与擦除 · 工具派发</div>
+            <div class="bc">runtime/{wake,invariants} + identity + conversation</div>
           </div>
-          <div class="row2">runtime.kernel → adapter.ports「经端口落库」　·　→ executive.plan「调规划器」　·　→ expression「问她开不开口」　·　→ executive.arbiter「经仲裁器派发」　·　→ memory.long-term「召回与写入记忆」　·　→ mind.snapshot「取心智切片」　·　→ world.snapshot「取世界快照」　·　← state.cognitive.working「工作状态进上下文」</div>
+          <div class="row2">runtime.kernel → platform.ports「经端口落库」　·　→ executive.plan「调规划器」　·　→ expression「问她开不开口」　·　→ executive.arbiter「经仲裁器派发」　·　→ memory.long-term「召回与写入记忆」　·　→ mind.snapshot「取心智切片」　·　→ world.snapshot「取世界快照」　·　← state.cognitive.working「工作状态进上下文」</div>
         </div>
       </div>
     </div>
@@ -267,8 +268,8 @@
     <aside>
       <div class="card">
         <h2><i></i>这一版和上一版的差别（v2 重构 P0–P8）</h2>
-        <div class="change"><b>三个新层</b>：<code>adapter</code> 收 ports/driver/channel；<code>perception</code> 收 event/attention/intent；<code>act</code> 收 action/delivery/intent。旧路径的转口<b>已经全部删掉</b>（2026-09-18）：17 个转口文件、41 个文件的调用点改到新路径，全仓旧路径引用 = 0。</div>
-        <div class="change"><b>两个 intent 分开</b>：宿主的语义理解在 <code>perception::intent</code>；动作意图词汇表在 <code>act::intent</code>。以前同名两义。</div>
+        <div class="change"><b>三个新层</b>：<code>platform</code> 收 ports/driver/channel；<code>perception</code> 收 event/attention/intent；<code>action</code> 收 types/delivery/intent。旧路径及兼容别名<b>已经全部删掉</b>（2026-09-19）。</div>
+        <div class="change"><b>两个 intent 分开</b>：宿主的语义理解在 <code>perception::intent</code>；动作意图词汇表在 <code>action::intent</code>。以前同名两义。</div>
         <div class="change"><b>状态层成形</b>：<code>state/</code> 收 cognitive · working · working-memory · affect · relation · tick · transition；情绪与关系从规划器搬回家。</div>
         <div class="change"><b>预期进世界层</b>：<code>world::expectation</code> 自述就是「我预测接下来会发生什么」，从执行层迁入。</div>
         <div class="change"><b>唯一写状态处</b>：<code>state::transition</code> 同时吃提案与预测误差；由提案触发的迁移也进 <code>transition_log</code>（P1 发现的缺口已在 P6 补上）。</div>

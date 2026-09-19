@@ -502,9 +502,6 @@ impl RuntimeIngress {
     }
 }
 
-/// Compatibility name for callers compiled against the pre-v2 runtime API.
-pub type RuntimeHandle = RuntimeIngress;
-
 fn bounded_conversation_ids<I>(conversation_ids: I) -> Result<Vec<ConversationId>, DataErasureError>
 where
     I: IntoIterator<Item = ConversationId>,

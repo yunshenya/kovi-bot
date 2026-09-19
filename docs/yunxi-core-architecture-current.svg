@@ -1,23 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1720" height="1704" viewBox="0 0 1720 1704">
 <rect width="1720" height="1704" fill="#f7f9fc"/>
 <text x="28" y="40" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="26" fill="#0f172a" font-weight="800" text-anchor="start">yunxi-core 现状架构图</text>
-<text x="30" y="64" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#64748b" font-weight="400" text-anchor="start">105 文件 / 87,070 行（生产 ≈56,107 · 测试 ≈30,963） · 22 个顶层模块 · 11 层　|　图上每个数字都是渲染时实测，每个框都绑定真实源码路径</text>
-<text x="1692" y="40" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="13" fill="#94a3b8" font-weight="600" text-anchor="end">2026-09-18</text>
+<text x="30" y="64" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#64748b" font-weight="400" text-anchor="start">107 文件 / 91,374 行（生产 ≈57,932 · 测试 ≈33,442） · 22 个顶层模块 · 11 层　|　图上每个数字都是渲染时实测，每个框都绑定真实源码路径</text>
+<text x="1692" y="40" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="13" fill="#94a3b8" font-weight="600" text-anchor="end">2026-09-19</text>
 <line x1="28" y1="78" x2="1692" y2="78" stroke="#dbe3ee" stroke-width="1.4"/>
 <rect x="28" y="92" width="1092" height="86" rx="10" fill="#eef2f7" stroke="#94a3b8" stroke-width="1.2"/>
 <text x="44" y="118" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="14" fill="#334155" font-weight="700" text-anchor="start">外部世界</text>
 <text x="44" y="136" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">用户 · 平台 · 工具 · 环境</text>
 <rect x="150" y="104" width="610" height="62" rx="8" fill="#e3eaf5" stroke="#7d93b2" stroke-width="1.2"/>
 <text x="164" y="124" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#334155" font-weight="600" text-anchor="start">宿主适配（三件套：平台标识 · 能力声明 · 执行计时器声明）</text>
-<rect x="164" y="130" width="107.00000000000003" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
-<text x="217.5" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">adapter/channel</text>
-<text x="217.5" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">CoreHost</text>
-<rect x="279.0" y="130" width="94.60000000000002" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
-<text x="326.3" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">adapter/ports</text>
-<text x="326.3" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">持久化 8 trait</text>
-<rect x="381.6" y="130" width="100.80000000000003" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
-<text x="432.00000000000006" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">adapter/driver</text>
-<text x="432.00000000000006" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">回合循环 run / drain</text>
+<rect x="164" y="130" width="113.20000000000003" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
+<text x="220.60000000000002" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">platform/channel</text>
+<text x="220.60000000000002" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">CoreHost</text>
+<rect x="285.20000000000005" y="130" width="100.80000000000003" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
+<text x="335.6000000000001" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">platform/ports</text>
+<text x="335.6000000000001" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">持久化 8 trait</text>
+<rect x="394.00000000000006" y="130" width="107.00000000000003" height="30" rx="6" fill="#ffffff" stroke="#7d93b2" stroke-width="1.0"/>
+<text x="447.50000000000006" y="145" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">platform/driver</text>
+<text x="447.50000000000006" y="158" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8" fill="#4b5563" font-weight="400" text-anchor="middle">回合循环 run / drain</text>
 <path d="M768 135 h36" stroke="#64748b" stroke-width="1.6" marker-end="url(#arw)"/>
 <rect x="812" y="104" width="292" height="62" rx="8" fill="#e6eefb" stroke="#6f8fc9" stroke-width="1.2"/>
 <text x="826" y="124" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#334155" font-weight="600" text-anchor="start">外部平台 / 能力</text>
@@ -41,7 +41,7 @@
 <rect x="38" y="1390" width="20" height="244" rx="6" fill="#ffedd5" stroke="#fb923c" stroke-width="1.2"/>
 <text x="48" y="1512.0" transform="rotate(-90 48 1512.0)" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#c2410c" font-weight="700" text-anchor="middle">她做不做（行动轴）</text>
 <rect x="70" y="258" width="1040" height="78" rx="9" fill="#f5f0fd" stroke="#b39ddb" stroke-width="1.3"/>
-<text x="82" y="277" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#5b21b6" font-weight="700" text-anchor="start">① 知觉层  Perception　4 文件 · 3,592 行</text>
+<text x="82" y="277" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#5b21b6" font-weight="700" text-anchor="start">① 知觉层  Perception　5 文件 · 4,707 行</text>
 <rect x="82" y="286" width="208.14000000000001" height="38" rx="6" fill="#ffffff" stroke="#b39ddb" stroke-width="1.0"/>
 <text x="186.07" y="301" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">event</text>
 <text x="186.07" y="314" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">event.rs · 事件类型与校验 · 外部输入第一道门</text>
@@ -51,8 +51,11 @@
 <rect x="529.3199999999999" y="286" width="164.62" height="38" rx="6" fill="#ffffff" stroke="#b39ddb" stroke-width="1.0"/>
 <text x="611.6299999999999" y="301" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">intent</text>
 <text x="611.6299999999999" y="314" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">intent.rs · 宿主那次语义理解的读数</text>
+<rect x="699.9399999999999" y="286" width="194.20000000000005" height="38" rx="6" fill="#ffffff" stroke="#b39ddb" stroke-width="1.0"/>
+<text x="797.04" y="301" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">interpretation</text>
+<text x="797.04" y="314" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">interpretation.rs · 事件处理后的语义解释</text>
 <rect x="70" y="344" width="1040" height="166" rx="9" fill="#e9f6f4" stroke="#80cbc4" stroke-width="1.3"/>
-<text x="82" y="363" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0f766e" font-weight="700" text-anchor="start">② 世界模型层  World Model　15 文件 · 10,148 行</text>
+<text x="82" y="363" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0f766e" font-weight="700" text-anchor="start">② 世界模型层  World Model　15 文件 · 10,320 行</text>
 <rect x="82" y="372" width="153.40000000000003" height="38" rx="6" fill="#ffffff" stroke="#80cbc4" stroke-width="1.0"/>
 <text x="158.70000000000002" y="387" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">model</text>
 <text x="158.70000000000002" y="400" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">mod.rs · 本体 · 情境 · 不确定项</text>
@@ -186,7 +189,7 @@
 <text x="192.02" y="909" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">open_loop</text>
 <text x="192.02" y="922" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">motivation/open_loop.rs · 未结之事 · 手上的事</text>
 <rect x="70" y="952" width="1040" height="122" rx="9" fill="#eaf7f0" stroke="#81c995" stroke-width="1.3"/>
-<text x="82" y="971" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#047857" font-weight="700" text-anchor="start">⑥ 短期状态  State　8 文件 · 7,129 行</text>
+<text x="82" y="971" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#047857" font-weight="700" text-anchor="start">⑥ 短期状态  State　8 文件 · 7,969 行</text>
 <rect x="82" y="980" width="166.66" height="38" rx="6" fill="#ffffff" stroke="#81c995" stroke-width="1.0"/>
 <text x="165.32999999999998" y="995" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">working</text>
 <text x="165.32999999999998" y="1008" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">working.rs · 每会话工作状态 · 版本</text>
@@ -209,7 +212,7 @@
 <text x="143.57" y="1039" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">relation</text>
 <text x="143.57" y="1052" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">relation.rs · 关系动力学</text>
 <rect x="70" y="1082" width="1040" height="166" rx="9" fill="#fef2e8" stroke="#f0a866" stroke-width="1.3"/>
-<text x="82" y="1101" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#c2410c" font-weight="700" text-anchor="start">⑦ 思索与表达  Deliberation　12 文件 · 8,931 行</text>
+<text x="82" y="1101" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#c2410c" font-weight="700" text-anchor="start">⑦ 思索与表达  Deliberation　12 文件 · 9,006 行</text>
 <rect x="82" y="1110" width="223.77999999999997" height="38" rx="6" fill="#ffffff" stroke="#f0a866" stroke-width="1.0"/>
 <text x="193.89" y="1125" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">executive::plan</text>
 <text x="193.89" y="1138" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">executive/plan.rs · 规划器 · core 唯一调模型处</text>
@@ -247,19 +250,19 @@
 <text x="527.48" y="1213" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">impulse</text>
 <text x="527.48" y="1226" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">impulse.rs · 冲动 → 处置</text>
 <rect x="70" y="1256" width="1040" height="78" rx="9" fill="#e9f5fc" stroke="#4fc3f7" stroke-width="1.3"/>
-<text x="82" y="1275" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0369a1" font-weight="700" text-anchor="start">⑧ 作为与投递  Act　5 文件 · 5,530 行</text>
-<rect x="82" y="1284" width="153.40000000000003" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
-<text x="158.70000000000002" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">action</text>
-<text x="158.70000000000002" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">action.rs · 两条轴：表达 / 作为</text>
-<rect x="241.40000000000003" y="1284" width="122.12" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
-<text x="302.46000000000004" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">intent</text>
-<text x="302.46000000000004" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">intent.rs · 动作意图词汇</text>
-<rect x="369.52000000000004" y="1284" width="131.64" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
-<text x="435.34000000000003" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">delivery</text>
-<text x="435.34000000000003" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">delivery.rs · 投递路由解析</text>
-<rect x="507.16" y="1284" width="231.26000000000002" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
-<text x="622.7900000000001" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">executive::arbiter</text>
-<text x="622.7900000000001" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">executive/arbiter.rs · 仲裁：能力·授权·限频·幂等</text>
+<text x="82" y="1275" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0369a1" font-weight="700" text-anchor="start">⑧ 动作与投递  Action　5 文件 · 5,530 行</text>
+<rect x="82" y="1284" width="148.64000000000001" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
+<text x="156.32" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">types</text>
+<text x="156.32" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">types.rs · 两条轴：表达 / 作为</text>
+<rect x="236.64000000000001" y="1284" width="122.12" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
+<text x="297.70000000000005" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">intent</text>
+<text x="297.70000000000005" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">intent.rs · 动作意图词汇</text>
+<rect x="364.76" y="1284" width="131.64" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
+<text x="430.58" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">delivery</text>
+<text x="430.58" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">delivery.rs · 投递路由解析</text>
+<rect x="502.4" y="1284" width="231.26000000000002" height="38" rx="6" fill="#ffffff" stroke="#4fc3f7" stroke-width="1.0"/>
+<text x="618.03" y="1299" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="middle">executive::arbiter</text>
+<text x="618.03" y="1312" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">executive/arbiter.rs · 仲裁：能力·授权·限频·幂等</text>
 <rect x="70" y="1342" width="1040" height="40" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="7 4"/>
 <path d="M88 1362 h34" stroke="#dc2626" stroke-width="2.2" marker-end="url(#arwr)"/>
 <text x="132" y="1359" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11.5" fill="#b91c1c" font-weight="800" text-anchor="start">最关键的一条单向边界</text>
@@ -285,21 +288,24 @@
 <text x="167.75" y="1601" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">intrinsic</text>
 <text x="167.75" y="1614" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">intrinsic/ · 内置 MiniMind + 视觉塔</text>
 <rect x="419" y="1390" width="341" height="244" rx="9" fill="#e9f7fa" stroke="#0e7490" stroke-width="1.3"/>
-<text x="431" y="1409" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0e7490" font-weight="700" text-anchor="start">⑩ 运行时  Runtime　4 文件 · 17,919 行</text>
+<text x="431" y="1409" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#0e7490" font-weight="700" text-anchor="start">⑩ 运行时  Runtime　5 文件 · 20,005 行</text>
 <rect x="429" y="1418" width="160.88000000000002" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
 <text x="509.44" y="1433" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">kernel</text>
 <text x="509.44" y="1446" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">mod.rs · 准入·水合·派发·记账·擦除</text>
 <rect x="595.88" y="1418" width="141.16000000000003" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
 <text x="666.46" y="1433" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">invariants</text>
 <text x="666.46" y="1446" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">invariants.rs · 运行时不变量</text>
-<rect x="429" y="1460" width="120.42000000000002" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
-<text x="489.21000000000004" y="1475" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">identity</text>
-<text x="489.21000000000004" y="1488" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">identity.rs · 身份与 id</text>
-<rect x="555.4200000000001" y="1460" width="150.68" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
-<text x="630.7600000000001" y="1475" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">conversation</text>
-<text x="630.7600000000001" y="1488" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">conversation.rs · 会话生命周期</text>
+<rect x="429" y="1460" width="129.6" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
+<text x="493.8" y="1475" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">wake</text>
+<text x="493.8" y="1488" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">wake.rs · 宿主唤醒请求队列</text>
+<rect x="564.6" y="1460" width="120.42000000000002" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
+<text x="624.8100000000001" y="1475" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">identity</text>
+<text x="624.8100000000001" y="1488" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">identity.rs · 身份与 id</text>
+<rect x="429" y="1502" width="150.68" height="36" rx="6" fill="#ffffff" stroke="#0e7490" stroke-width="1.0"/>
+<text x="504.34000000000003" y="1517" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">conversation</text>
+<text x="504.34000000000003" y="1530" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">conversation.rs · 会话生命周期</text>
 <rect x="768" y="1390" width="341" height="244" rx="9" fill="#f3f0fd" stroke="#a78bfa" stroke-width="1.3"/>
-<text x="780" y="1409" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#7c3aed" font-weight="700" text-anchor="start">⑪ 适配器层  Adapter　4 文件 · 3,373 行</text>
+<text x="780" y="1409" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12.5" fill="#7c3aed" font-weight="700" text-anchor="start">⑪ 平台层  Platform　4 文件 · 3,384 行</text>
 <rect x="778" y="1418" width="152.72" height="36" rx="6" fill="#ffffff" stroke="#a78bfa" stroke-width="1.0"/>
 <text x="854.36" y="1433" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">channel</text>
 <text x="854.36" y="1446" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">channel.rs · 宿主接缝 CoreHost</text>
@@ -309,13 +315,13 @@
 <rect x="778" y="1460" width="200.99999999999991" height="36" rx="6" fill="#ffffff" stroke="#a78bfa" stroke-width="1.0"/>
 <text x="878.5" y="1475" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10" fill="#111827" font-weight="600" text-anchor="middle">ports</text>
 <text x="878.5" y="1488" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="8.5" fill="#4b5563" font-weight="400" text-anchor="middle">ports.rs · 持久化端口（8 个 Store trait）</text>
-<rect x="1136" y="92" width="556" height="551" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+<rect x="1136" y="92" width="556" height="564" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
 <text x="1150" y="116" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="14" fill="#0f172a" font-weight="700" text-anchor="start">模块依赖（结构库实测 45 条箭头 · 单向）</text>
 <text x="1150" y="134" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10" fill="#94a3b8" font-weight="400" text-anchor="start">结构库：~/normify-yunxi-core（可逐模块下钻；validate 0 error）</text>
 <rect x="1150" y="139" width="4" height="30" rx="2" fill="#64748b"/>
 <text x="1162" y="150" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#64748b" font-weight="700" text-anchor="start">外部 / 宿主</text>
-<text x="1162" y="164" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">adapter::channel → { runtime::kernel · executive::arbiter }　adapter::ports → 各 Store</text>
-<text x="1162" y="177" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">adapter::driver → runtime::kernel</text>
+<text x="1162" y="164" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">platform::channel → { runtime::kernel · executive::arbiter }　platform::ports → 各 Store</text>
+<text x="1162" y="177" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">platform::driver → runtime::kernel</text>
 <rect x="1150" y="191" width="4" height="30" rx="2" fill="#7c3aed"/>
 <text x="1162" y="202" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#7c3aed" font-weight="700" text-anchor="start">知觉</text>
 <text x="1162" y="216" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">perception::event → { state::working · world_model::model · world_model::observation }</text>
@@ -342,53 +348,54 @@
 <rect x="1150" y="490" width="4" height="30" rx="2" fill="#c2410c"/>
 <text x="1162" y="501" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#c2410c" font-weight="700" text-anchor="start">思索</text>
 <text x="1162" y="515" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">expression → { executive · executive::plan · model }</text>
-<text x="1162" y="528" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">executive::plan → { act · executive }</text>
+<text x="1162" y="528" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">executive::plan → { action · executive }</text>
 <rect x="1150" y="542" width="4" height="30" rx="2" fill="#0369a1"/>
 <text x="1162" y="553" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#0369a1" font-weight="700" text-anchor="start">作为</text>
-<text x="1162" y="567" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">executive::arbiter → { action · delivery }　adapter::channel → runtime::kernel</text>
-<rect x="1150" y="581" width="4" height="30" rx="2" fill="#0e7490"/>
-<text x="1162" y="592" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#0e7490" font-weight="700" text-anchor="start">运行时</text>
-<text x="1162" y="606" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">kernel → { perception::attention · world::snapshot · mind::snapshot · memory · expression · plan · arbiter · ports }（唯一的编排者）</text>
-<rect x="1136" y="651" width="556" height="644" rx="10" fill="#fff7f7" stroke="#f0a3a3" stroke-width="1.4"/>
-<text x="1150" y="675" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="14" fill="#b91c1c" font-weight="700" text-anchor="start">与 v2 设计图的三类差异（2026-09-18 复核）</text>
-<rect x="1150" y="689" width="528" height="150" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
-<text x="1160" y="708" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#b45309" font-weight="700" text-anchor="start">① 同名不同义（v2 图里含义 → 实现含义）</text>
-<text x="1160" y="729" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">driver</text>
-<text x="1160" y="741" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">平台适配驱动  →  回合驱动循环 adapter/driver.rs</text>
-<text x="1160" y="759" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">intent</text>
-<text x="1160" y="771" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">感知层的意图识别  →  动作词汇 act/intent.rs（感知侧另有 perception/intent.rs）</text>
-<text x="1160" y="789" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">cognitive_state</text>
-<text x="1160" y="801" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">统一状态容器  →  负载与状态机 state/cognitive.rs；情绪/关系各有其文件</text>
-<text x="1160" y="819" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">mind</text>
-<text x="1160" y="831" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">顶层编排 / 门面  →  一整个子系统（mind/ 19 文件）</text>
-<rect x="1150" y="849" width="528" height="180" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
-<text x="1160" y="868" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#0f766e" font-weight="700" text-anchor="start">② v2 图上没有、实现新增的（数字实测）</text>
-<text x="1160" y="889" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">act 层</text>
-<text x="1160" y="901" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">action 1,661 · arbiter 3,289 · delivery 80</text>
-<text x="1160" y="919" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">model 层</text>
-<text x="1160" y="931" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">20 文件 6,972 行（含内置 MiniMind 与视觉塔）</text>
-<text x="1160" y="949" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">认知基本件</text>
-<text x="1160" y="961" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">confidence 806 · calibration 1,158 · thought 1,210</text>
-<text x="1160" y="979" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">其余新增</text>
-<text x="1160" y="991" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">identity 787 · conversation 630 · working_memory 826 · turn_gate 1,829</text>
-<text x="1160" y="1009" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">两条「巩固」链</text>
-<text x="1160" y="1021" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">memory_trace 2,109（经历 → 记忆）与 memory/consolidation 1,226（经历 → 认知）各自独立</text>
-<rect x="1150" y="1039" width="528" height="180" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
-<text x="1160" y="1058" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#be123c" font-weight="700" text-anchor="start">③ v2 建议删、实现反向执行（差得最远）</text>
-<text x="1160" y="1079" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">planner</text>
-<text x="1160" y="1091" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → executive/plan.rs 2,355 行，core 唯一调模型处</text>
-<text x="1160" y="1109" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">arbiter</text>
-<text x="1160" y="1121" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → executive/arbiter.rs 3,289 行，出向动作唯一仲裁者</text>
-<text x="1160" y="1139" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">proactive</text>
-<text x="1160" y="1151" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → proactive.rs 1,211 行（判定已并入表达）</text>
-<text x="1160" y="1169" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">expectation</text>
-<text x="1160" y="1181" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → 升格成四类「未来 / 过去」之一（赌注要事后对账）</text>
-<text x="1160" y="1199" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">StateReducer</text>
-<text x="1160" y="1211" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → state/transition.rs 1,378 行，状态写入的唯一通道</text>
-<rect x="1150" y="1239" width="528" height="62" rx="8" fill="#eef6ff" stroke="#7aa7e0" stroke-width="1.0"/>
-<text x="1160" y="1258" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#1d4ed8" font-weight="700" text-anchor="start">④ 确认与 v2 图无关的旧账</text>
-<text x="1160" y="1273" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#334155" font-weight="400" text-anchor="start">detect_conflict / resolve_conflict：全仓 0 处命中（冲突 = 有争议的观察 + belief_conflicts）</text>
-<text x="1160" y="1286" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#334155" font-weight="400" text-anchor="start">AttentionBudget / HardPriority / CognitiveBudget / Sleep：0 处命中，图上说不要，遵守了</text>
+<text x="1162" y="567" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">executive::arbiter → { action::types · action::delivery }</text>
+<text x="1162" y="580" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">platform::channel → runtime::kernel</text>
+<rect x="1150" y="594" width="4" height="30" rx="2" fill="#0e7490"/>
+<text x="1162" y="605" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#0e7490" font-weight="700" text-anchor="start">运行时</text>
+<text x="1162" y="619" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">kernel → { perception::attention · world::snapshot · mind::snapshot · memory · expression · plan · arbiter · ports }（唯一的编排者）</text>
+<rect x="1136" y="664" width="556" height="644" rx="10" fill="#fff7f7" stroke="#f0a3a3" stroke-width="1.4"/>
+<text x="1150" y="688" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="14" fill="#b91c1c" font-weight="700" text-anchor="start">与 v2 设计图的三类差异（2026-09-19 复核）</text>
+<rect x="1150" y="702" width="528" height="150" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
+<text x="1160" y="721" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#b45309" font-weight="700" text-anchor="start">① 同名不同义（v2 图里含义 → 实现含义）</text>
+<text x="1160" y="742" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">driver</text>
+<text x="1160" y="754" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">平台适配驱动  →  回合驱动循环 platform/driver.rs</text>
+<text x="1160" y="772" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">intent</text>
+<text x="1160" y="784" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">感知层的意图识别  →  动作词汇 action/intent.rs（感知侧另有 perception/intent.rs）</text>
+<text x="1160" y="802" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">cognitive_state</text>
+<text x="1160" y="814" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">统一状态容器  →  负载与状态机 state/cognitive.rs；情绪/关系各有其文件</text>
+<text x="1160" y="832" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">mind</text>
+<text x="1160" y="844" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">顶层编排 / 门面  →  一整个子系统（mind/ 19 文件）</text>
+<rect x="1150" y="862" width="528" height="180" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
+<text x="1160" y="881" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#0f766e" font-weight="700" text-anchor="start">② v2 图上没有、实现新增的（数字实测）</text>
+<text x="1160" y="902" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">action 层</text>
+<text x="1160" y="914" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">types 1,661 · arbiter 3,289 · delivery 80</text>
+<text x="1160" y="932" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">model 层</text>
+<text x="1160" y="944" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">20 文件 6,972 行（含内置 MiniMind 与视觉塔）</text>
+<text x="1160" y="962" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">认知基本件</text>
+<text x="1160" y="974" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">confidence 806 · calibration 1,158 · thought 1,210</text>
+<text x="1160" y="992" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">其余新增</text>
+<text x="1160" y="1004" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">identity 787 · conversation 669 · working_memory 826 · turn_gate 1,829</text>
+<text x="1160" y="1022" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">两条「巩固」链</text>
+<text x="1160" y="1034" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">memory_trace 2,109（经历 → 记忆）与 memory/consolidation 1,226（经历 → 认知）各自独立</text>
+<rect x="1150" y="1052" width="528" height="180" rx="8" fill="#ffffff" stroke="#e5b4b4" stroke-width="1.0"/>
+<text x="1160" y="1071" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#be123c" font-weight="700" text-anchor="start">③ v2 建议删、实现反向执行（差得最远）</text>
+<text x="1160" y="1092" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">planner</text>
+<text x="1160" y="1104" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → executive/plan.rs 2,430 行，core 唯一调模型处</text>
+<text x="1160" y="1122" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">arbiter</text>
+<text x="1160" y="1134" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → executive/arbiter.rs 3,289 行，出向动作唯一仲裁者</text>
+<text x="1160" y="1152" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">proactive</text>
+<text x="1160" y="1164" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → proactive.rs 1,211 行（判定已并入表达）</text>
+<text x="1160" y="1182" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">expectation</text>
+<text x="1160" y="1194" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → 升格成四类「未来 / 过去」之一（赌注要事后对账）</text>
+<text x="1160" y="1212" font-family="'SF Mono','Menlo','Consolas',monospace" font-size="10.5" fill="#111827" font-weight="600" text-anchor="start">StateReducer</text>
+<text x="1160" y="1224" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#64748b" font-weight="400" text-anchor="start">建议删 → state/transition.rs 1,780 行，状态写入的唯一通道</text>
+<rect x="1150" y="1252" width="528" height="62" rx="8" fill="#eef6ff" stroke="#7aa7e0" stroke-width="1.0"/>
+<text x="1160" y="1271" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="12" fill="#1d4ed8" font-weight="700" text-anchor="start">④ 确认与 v2 图无关的旧账</text>
+<text x="1160" y="1286" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#334155" font-weight="400" text-anchor="start">detect_conflict / resolve_conflict：全仓 0 处命中（冲突 = 有争议的观察 + belief_conflicts）</text>
+<text x="1160" y="1299" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="9.5" fill="#334155" font-weight="400" text-anchor="start">AttentionBudget / HardPriority / CognitiveBudget / Sleep：0 处命中，图上说不要，遵守了</text>
 <rect x="28" y="1650" width="1664" height="40" rx="8" fill="#ffffff" stroke="#dbe3ee" stroke-width="1.0"/>
 <text x="42" y="1675" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="11" fill="#334155" font-weight="700" text-anchor="start">图例</text>
 <rect x="88" y="1662" width="12" height="12" rx="3" fill="#b39ddb"/>
@@ -406,17 +413,17 @@
 <rect x="557.5" y="1662" width="12" height="12" rx="3" fill="#f0a866"/>
 <text x="575.5" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">思索与表达</text>
 <rect x="648.0" y="1662" width="12" height="12" rx="3" fill="#4fc3f7"/>
-<text x="666.0" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">作为与投递</text>
+<text x="666.0" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">动作与投递</text>
 <rect x="738.5" y="1662" width="12" height="12" rx="3" fill="#94a3b8"/>
 <text x="756.5" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">模型层</text>
 <rect x="808.0" y="1662" width="12" height="12" rx="3" fill="#0e7490"/>
 <text x="826.0" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">运行时</text>
 <rect x="877.5" y="1662" width="12" height="12" rx="3" fill="#a78bfa"/>
-<text x="895.5" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">适配器层</text>
-<path d="M957.5 1668 h30" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arwb)"/>
-<text x="993.5" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">数据流 / 调用</text>
-<path d="M1089.64 1668 h30" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arwr)"/>
-<text x="1125.64" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">单向边界（不可逆）</text>
+<text x="895.5" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">平台层</text>
+<path d="M947.0 1668 h30" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arwb)"/>
+<text x="983.0" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">数据流 / 调用</text>
+<path d="M1079.14 1668 h30" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arwr)"/>
+<text x="1115.14" y="1672" font-family="'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif" font-size="10.5" fill="#475569" font-weight="400" text-anchor="start">单向边界（不可逆）</text>
 <defs>
 <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker>
 <marker id="arwb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/></marker>

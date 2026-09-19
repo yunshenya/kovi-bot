@@ -19,7 +19,7 @@
 
 | v2 格子 | 判定 | 代码现状与证据 |
 |---|---|---|
-| **平台边界** ports / driver / channel | ✅ `f99156f` | `crates/yunxi-core/src/platform/{ports,driver,channel}.rs`。**图上那条 `ports → driver → channel` 是声明不是调用链**：三者都由 runtime 装配，谁都不调下一个（写进了 `platform/mod.rs`）；旧 `adapter` 路径只保留兼容别名 |
+| **平台边界** ports / driver / channel | ✅ `f99156f` | `crates/yunxi-core/src/platform/{ports,driver,channel}.rs`。**图上那条 `ports → driver → channel` 是声明不是调用链**：三者都由 runtime 装配，谁都不调下一个（写进了 `platform/mod.rs`）；旧 `adapter` 路径及兼容别名已于 2026-09-19 删除 |
 | **感知与解释层** event / intent / attention / channel | 🔀 `7b15d4f` | `perception/{event,attention,intent}.rs`。两个"intent"曾同名两义，已分开：**语义理解**在 `perception::intent`（宿主产出，`InteractionCues`），**动作意图词汇表**在 `action::intent`。图上那格 `channel（频道/上下文含话题）` 在代码里是**状态层**的会话快照（`state.cognitive.working`），不是感知产物——不改代码，按此登记 |
 | **语义理解（后验观察链，不是主链上的一步）** | 🔀 `7b15d4f` `387aeba` | 图把 `intent` 画在 `event → attention` 之间，**代码里它在主链之外**：宿主那次会话理解是后台跑的（宿主不等待它），结果到账时原消息早已处理完，所以它作为 `MessageInterpretedEvent` 走**晚到通道**，运行时对它 `observed_without_planning`（不买模型轮、不回头改这一轮的回复判定）。它带来的是**后验**：`speech_act` 进注意力读数与诊断面，解释结果按因果 ID（`message_id`）与会话归属（`conversation_id`）落进**原消息所在会话**的上下文，供**后续**回合使用；本轮的"回不回、回什么"不受它影响。**这是刻意契约**（"同一份理解不重复花钱"），不是待补的缺口。宿主两条自有回复路径（`model/{private,group}.rs`）手里没有 Core 的因果 ID，只能按人归属上报——那两条路的解释只服务画像与关系 |
 | **认知状态层** cognitive_state { affect · relation · attention · working_memory } | ✅ `b237d97` `2246a6a` | `state/{cognitive,working,working_memory,affect,relation}.rs`。两条边界写进 `state/mod.rs`：① 聚合是每轮的工作副本、**端口才是持久化的 owner**（所以"状态属于谁"靠注水，不需要复合键）；② 按会话与按人是两件事 |
@@ -55,7 +55,7 @@
 |---|---|---|
 | `planner`（非通用 CPU）→ 删 | ✅ `c086168` | **并进执行层**（`executive/plan.rs`），宿主契约 `PlannerInput` / `DecisionPlan` 保留为别名，宿主 14822 行零改动 |
 | `proactive`（改为事件源并入表达/目标） | ✅ 上一轮 | 判定并进 `runtime.kernel.initiative-gate`，9 个沉默理由折进 `ExpressionSilenceReason` |
-| `arbiter`（并入 executive 决策） | ✅ `bed1e10` | 并进执行层；act 层只剩 action / delivery / channel |
+| `arbiter`（并入 executive 决策） | ✅ `bed1e10` | 并进执行层；action 层只剩 types / intent / delivery |
 | `working_state`（并入 cognitive_state） | ✅ `b237d97` | 已在聚合里（`state.cognitive.working`） |
 | `independent ExpectationTracker`（合并） | ✅ 原本就满足 | 只有一份（`world_model/expectation.rs`） |
 | `PendingOutgoing`（合并到 delivery） | ✅ 原本就满足 | 不是独立类型，只在 `executive/outgoing.rs` 的注释里留名 |

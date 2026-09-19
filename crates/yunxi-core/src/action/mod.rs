@@ -9,6 +9,3 @@
 pub mod delivery;
 pub mod intent;
 pub mod types;
-
-// Compatibility path for callers that used `action::action` before the canonical leaf was named.
-pub use types as action;

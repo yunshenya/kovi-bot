@@ -133,6 +133,8 @@ LAYERS = [
             ("attention", "attention.rs · 注意档位：忽略/留意/处理/必须处理",
              ["perception/attention.rs"]),
             ("intent", "intent.rs · 宿主那次语义理解的读数", ["perception/intent.rs"]),
+            ("interpretation", "interpretation.rs · 事件处理后的语义解释",
+             ["perception/interpretation.rs"]),
         ],
     ),
     dict(
@@ -243,12 +245,12 @@ LAYERS = [
         ],
     ),
     dict(
-        title="⑧ 作为与投递  Act", tfill="#0369a1", fill="#e9f5fc", stroke="#4fc3f7",
-        per_row=4, extra=["act/mod.rs"],
+        title="⑧ 动作与投递  Action", tfill="#0369a1", fill="#e9f5fc", stroke="#4fc3f7",
+        per_row=4, extra=["action/mod.rs"],
         chips=[
-            ("action", "action.rs · 两条轴：表达 / 作为", ["act/action.rs"]),
-            ("intent", "intent.rs · 动作意图词汇", ["act/intent.rs"]),
-            ("delivery", "delivery.rs · 投递路由解析", ["act/delivery.rs"]),
+            ("types", "types.rs · 两条轴：表达 / 作为", ["action/types.rs"]),
+            ("intent", "intent.rs · 动作意图词汇", ["action/intent.rs"]),
+            ("delivery", "delivery.rs · 投递路由解析", ["action/delivery.rs"]),
             ("executive::arbiter", "executive/arbiter.rs · 仲裁：能力·授权·限频·幂等",
              ["executive/arbiter.rs"]),
         ],
@@ -282,16 +284,17 @@ BAND = [
         extra=[], chips=[
             ("kernel", "mod.rs · 准入·水合·派发·记账·擦除", ["runtime/mod.rs"]),
             ("invariants", "invariants.rs · 运行时不变量", ["runtime/invariants.rs"]),
+            ("wake", "wake.rs · 宿主唤醒请求队列", ["runtime/wake.rs"]),
             ("identity", "identity.rs · 身份与 id", ["identity.rs"]),
             ("conversation", "conversation.rs · 会话生命周期", ["conversation.rs"]),
         ],
     ),
     dict(
-        title="⑪ 适配器层  Adapter", tfill="#7c3aed", fill="#f3f0fd", stroke="#a78bfa",
-        extra=["adapter/mod.rs"], chips=[
-            ("channel", "channel.rs · 宿主接缝 CoreHost", ["adapter/channel.rs"]),
-            ("driver", "driver.rs · 回合循环 run / drain", ["adapter/driver.rs"]),
-            ("ports", "ports.rs · 持久化端口（8 个 Store trait）", ["adapter/ports.rs"]),
+        title="⑪ 平台层  Platform", tfill="#7c3aed", fill="#f3f0fd", stroke="#a78bfa",
+        extra=["platform/mod.rs"], chips=[
+            ("channel", "channel.rs · 宿主接缝 CoreHost", ["platform/channel.rs"]),
+            ("driver", "driver.rs · 回合循环 run / drain", ["platform/driver.rs"]),
+            ("ports", "ports.rs · 持久化端口（8 个 Store trait）", ["platform/ports.rs"]),
         ],
     ),
 ]
@@ -366,8 +369,8 @@ core_bottom = y + band_h
 
 # 右侧栏排版
 CHAIN = [
-    ("外部 / 宿主", "adapter::channel → { runtime::kernel · executive::arbiter }　"
-                    "adapter::ports → 各 Store　adapter::driver → runtime::kernel", "#64748b"),
+    ("外部 / 宿主", "platform::channel → { runtime::kernel · executive::arbiter }　"
+                    "platform::ports → 各 Store　platform::driver → runtime::kernel", "#64748b"),
     ("知觉", "perception::event → { state::working · world_model::model · "
              "world_model::observation }　perception::attention → deliberation::expression",
      "#7c3aed"),
@@ -384,8 +387,9 @@ CHAIN = [
     ("短期状态", "state::tick → cognition::thought　state::working → runtime::kernel",
      "#047857"),
     ("思索", "expression → { executive · executive::plan · model }　executive::plan → "
-             "{ act · executive }", "#c2410c"),
-    ("作为", "executive::arbiter → { action · delivery }　adapter::channel → runtime::kernel",
+             "{ action · executive }", "#c2410c"),
+    ("作为", "executive::arbiter → { action::types · action::delivery }　"
+             "platform::channel → runtime::kernel",
      "#0369a1"),
     ("运行时", "kernel → { perception::attention · world::snapshot · mind::snapshot · memory · "
                "expression · plan · arbiter · ports }（唯一的编排者）", "#0e7490"),
@@ -409,16 +413,16 @@ CHAIN_ROWS = [(name, wrap(body, RW - 46), color) for (name, body, color) in CHAI
 CHAIN_H = 58 + sum(16 + len(lines) * 13 + 10 for (_n, lines, _c) in CHAIN_ROWS) + 12
 
 DIFF1 = [
-    ("driver", "平台适配驱动  →  回合驱动循环 adapter/driver.rs"),
-    ("intent", "感知层的意图识别  →  动作词汇 act/intent.rs（感知侧另有 perception/intent.rs）"),
+    ("driver", "平台适配驱动  →  回合驱动循环 platform/driver.rs"),
+    ("intent", "感知层的意图识别  →  动作词汇 action/intent.rs（感知侧另有 perception/intent.rs）"),
     ("cognitive_state", "统一状态容器  →  负载与状态机 state/cognitive.rs；情绪/关系各有其文件"),
     ("mind", "顶层编排 / 门面  →  一整个子系统（mind/ 19 文件）"),
 ]
 _in_model = measure(layer_paths(BAND[0]))
 DIFF2 = [
-    ("act 层", f"action {measure(rel('act/action.rs'))[1]:,} · "
+    ("action 层", f"types {measure(rel('action/types.rs'))[1]:,} · "
                f"arbiter {measure(rel('executive/arbiter.rs'))[1]:,} · "
-               f"delivery {measure(rel('act/delivery.rs'))[1]:,}"),
+               f"delivery {measure(rel('action/delivery.rs'))[1]:,}"),
     ("model 层", f"{_in_model[0]} 文件 {_in_model[1]:,} 行（含内置 MiniMind 与视觉塔）"),
     ("认知基本件", f"confidence {measure(rel('confidence.rs'))[1]:,} · "
                    f"calibration {measure(rel('calibration.rs'))[1]:,} · "
@@ -471,7 +475,7 @@ text(30, 64,
      f" · {TOP_MODULES} 个顶层模块 · {len(LAYERS) + len(BAND)} 层　|　"
      f"图上每个数字都是渲染时实测，每个框都绑定真实源码路径",
      12.5, "#64748b")
-text(W - 28, 40, "2026-09-18", 13, "#94a3b8", "600", "end")
+text(W - 28, 40, "2026-09-19", 13, "#94a3b8", "600", "end")
 add(f'<line x1="28" y1="78" x2="{W-28}" y2="78" stroke="#dbe3ee" stroke-width="1.4"/>')
 
 # 外部世界 / 宿主
@@ -481,8 +485,8 @@ text(44, 136, "用户 · 平台 · 工具 · 环境", 10.5, "#64748b")
 box(150, 104, 610, 62, "#e3eaf5", "#7d93b2", r=8)
 text(164, 124, "宿主适配（三件套：平台标识 · 能力声明 · 执行计时器声明）", 11, "#334155", "600")
 cx = 164
-for (n, s) in [("adapter/channel", "CoreHost"), ("adapter/ports", "持久化 8 trait"),
-               ("adapter/driver", "回合循环 run / drain")]:
+for (n, s) in [("platform/channel", "CoreHost"), ("platform/ports", "持久化 8 trait"),
+               ("platform/driver", "回合循环 run / drain")]:
     cx += chip(cx, 130, n, s, "#ffffff", "#7d93b2", size=10, sub_size=8, h=30) + 8
 add('<path d="M768 135 h36" stroke="#64748b" stroke-width="1.6" marker-end="url(#arw)"/>')
 box(812, 104, 292, 62, "#e6eefb", "#6f8fc9", r=8)
@@ -536,7 +540,7 @@ for (name, lines, color) in CHAIN_ROWS:
 # 右侧：与 v2 设计图的差异
 dy = 92 + CHAIN_H + 8
 box(RX, dy, RW, DIFF_H, "#fff7f7", "#f0a3a3", r=10, sw=1.4)
-text(RX + 14, dy + 24, "与 v2 设计图的三类差异（2026-09-18 复核）", 14, "#b91c1c", "700")
+text(RX + 14, dy + 24, "与 v2 设计图的三类差异（2026-09-19 复核）", 14, "#b91c1c", "700")
 
 
 def draw_block(x, y, w, title, color, rows):
