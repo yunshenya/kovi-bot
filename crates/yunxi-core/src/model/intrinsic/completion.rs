@@ -102,66 +102,6 @@ pub fn completion_prompt(text: &str) -> String {
     )
 }
 
-/// Parse the strict classifier result, accepting a few common model variants
-/// while refusing to infer a result from unrelated prose.
-#[must_use]
-pub fn parse_input_completion(output: &str) -> Option<InputCompletion> {
-    let output = output.trim();
-    if output.is_empty() {
-        return None;
-    }
-
-    for (start, character) in output
-        .char_indices()
-        .filter(|(_, character)| *character == '{')
-    {
-        let Some(end) = output[start..].find('}') else {
-            continue;
-        };
-        let candidate = &output[start..start + end + 1];
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) else {
-            continue;
-        };
-        if let Some(complete) = value.get("complete").and_then(serde_json::Value::as_bool) {
-            return Some(if complete {
-                InputCompletion::Complete
-            } else {
-                InputCompletion::Incomplete
-            });
-        }
-        let _ = character;
-    }
-
-    let normalized = output.to_ascii_lowercase();
-    let compact = normalized.split_whitespace().collect::<String>();
-    if output == "完"
-        || output.starts_with("完\n")
-        || output.starts_with("完：")
-        || compact == "true"
-        || compact == "complete"
-        || compact == "completed"
-        || output == "完整"
-        || output.starts_with("完整\n")
-        || output.starts_with("完整：")
-    {
-        return Some(InputCompletion::Complete);
-    }
-    if output == "未"
-        || output.starts_with("未\n")
-        || output.starts_with("未：")
-        || compact == "false"
-        || compact == "incomplete"
-        || compact == "unfinished"
-        || output == "未完成"
-        || output == "还没说完"
-        || output.starts_with("未完成\n")
-        || output.starts_with("未完成：")
-    {
-        return Some(InputCompletion::Incomplete);
-    }
-    None
-}
-
 fn has_unclosed_structure(text: &str) -> bool {
     let mut stack = Vec::new();
     let mut in_ascii_quote = false;
@@ -208,7 +148,7 @@ fn close_structure(stack: &mut Vec<char>, expected: char) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputCompletion, completion_prompt, lexical_completion, parse_input_completion};
+    use super::{InputCompletion, completion_prompt, lexical_completion};
 
     #[test]
     fn lexical_pass_only_flushes_unambiguous_inputs() {
@@ -226,23 +166,6 @@ mod tests {
             lexical_completion("请看一下（"),
             Some(InputCompletion::Incomplete)
         );
-    }
-
-    #[test]
-    fn classifier_parser_requires_a_known_shape() {
-        assert_eq!(
-            parse_input_completion(r#"{"complete":true}"#),
-            Some(InputCompletion::Complete)
-        );
-        assert_eq!(
-            parse_input_completion("未\n用户："),
-            Some(InputCompletion::Incomplete)
-        );
-        assert_eq!(
-            parse_input_completion("<think>done</think>\n{\"complete\":false}"),
-            Some(InputCompletion::Incomplete)
-        );
-        assert_eq!(parse_input_completion("我觉得应该完整"), None);
     }
 
     #[test]

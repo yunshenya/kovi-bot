@@ -23,9 +23,7 @@ use crate::{CognitiveIntent, MessageContent};
 use std::sync::Arc;
 
 pub use cache::BoundedInferenceCache;
-pub use completion::{
-    InputCompletion, completion_prompt, lexical_completion, parse_input_completion,
-};
+pub use completion::{InputCompletion, completion_prompt, lexical_completion};
 pub use config::IntrinsicRuntimeConfig;
 pub use context::IntrinsicTurnContext;
 pub use generation::{
