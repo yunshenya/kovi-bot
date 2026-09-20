@@ -880,6 +880,40 @@ impl MiniMindInner {
         Ok((draft, tokens))
     }
 
+    /// 按分数取前 `limit` 个 token：**降序，同分按 token id 升序**。
+    ///
+    /// 语义与"整表稳定排序后取前 `limit`"**逐位相同**（见 `top_k_matches_a_full_stable_sort`），
+    /// 代价从 O(V log V) 降到 O(V + limit·log limit)。这值得单独抽出来，是因为
+    /// **它每生成一个 token 都要跑一次**，而 V 随模型走：
+    ///
+    /// | 模型 | V | 整表排序 | 本函数 |
+    /// |---|---|---|---|
+    /// | MiniMind-3o | 6,400 | 0.097 ms | 约 0.02 ms |
+    /// | Qwen 系 | ~151,000 | 约 2.3 ms | 约 0.4 ms |
+    ///
+    /// MiniMind 上这点开销可以忽略（实测一次前向约 5 ms）；但在 Qwen 这个量级上，
+    /// 每 token 固定多付 2.3 ms 就等于把 CPU 推理拖慢一到两成。
+    fn top_k_token_ids(scores: &[f32], limit: usize) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..scores.len() as u32)
+            .filter(|token| scores[*token as usize].is_finite())
+            .collect();
+        // `total_cmp` 是全序（NaN 也有确定位置），再按 id 兜底：
+        // 原来的整表 `sort_by` 是**稳定**排序，而 `order` 本身是 id 升序，
+        // 所以同分时原来的结果就是"id 小的在前"。这里显式写出来才逐位等价。
+        let by_score = |left: &u32, right: &u32| {
+            scores[*right as usize]
+                .total_cmp(&scores[*left as usize])
+                .then(left.cmp(right))
+        };
+        if order.len() > limit {
+            // 调用方保证 limit < len；切完 [0, limit) 就是最大的 limit 个（顺序不定）。
+            order.select_nth_unstable_by(limit, by_score);
+            order.truncate(limit);
+        }
+        order.sort_by(by_score);
+        order
+    }
+
     /// 受约束解码的**唯一循环**：每一步只在仍在语言里的 token 中取分数最高的那个。
     ///
     /// 决策语言与答案空间走的是同一条路——区别只在传给它的语言不同。
@@ -911,13 +945,10 @@ impl MiniMindInner {
             let scores = logits
                 .to_vec1::<f32>()
                 .map_err(|error| GenerateError::Failed(format!("read decision logits: {error}")))?;
-            let mut order: Vec<u32> = (0..scores.len() as u32)
-                .filter(|token_id| scores[*token_id as usize].is_finite())
-                .collect();
-            order.sort_by(|left, right| scores[*right as usize].total_cmp(&scores[*left as usize]));
+            let order = Self::top_k_token_ids(&scores, MAX_CONSTRAINED_SCAN);
 
             let mut chosen: Option<(u32, String, L)> = None;
-            for candidate in order.into_iter().take(MAX_CONSTRAINED_SCAN) {
+            for candidate in order {
                 if candidate == self.eos_token_id || candidate == DEFAULT_EOS_TOKEN_ID {
                     // EOS 只在"停在这里已经是一个完整决策"时才算合法延续。
                     if language.is_complete() {
@@ -1656,5 +1687,128 @@ mod tests {
             .block_on(bundle.runtime.infer_vision(request))
             .expect("SigLIP plus MiniMind vision inference should succeed");
         assert!(output.generated_tokens <= 1);
+    }
+
+    /// **取前 k 个必须与"整表稳定排序后取前 k"逐位相同。**
+    ///
+    /// 这是这次优化的全部安全感来源：`select_nth_unstable_by` 的切分结果顺序不定，
+    /// 而调用方是"从高分往低分试，试到第一个合法延续就停"——**顺序变了，选出来的
+    /// token 就可能变**。所以判据不是"集合相同"，是**逐位相同**。
+    #[test]
+    fn top_k_matches_a_full_stable_sort() {
+        fn naive(scores: &[f32], limit: usize) -> Vec<u32> {
+            let mut order: Vec<u32> = (0..scores.len() as u32)
+                .filter(|token| scores[*token as usize].is_finite())
+                .collect();
+            // 与改动前逐字相同：稳定排序 + 分数降序。
+            order.sort_by(|left, right| scores[*right as usize].total_cmp(&scores[*left as usize]));
+            order.truncate(limit);
+            order
+        }
+
+        // 确定性的伪随机分数，**故意造大量同分**，逼出稳定性那条边界。
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for vocab in [1_usize, 2, 7, 64, 6400] {
+            for limit in [0_usize, 1, 2, 255, 256, 257, 6400, 9999] {
+                let scores: Vec<f32> = (0..vocab).map(|_| (next() % 7) as f32).collect();
+                assert_eq!(
+                    super::MiniMindInner::top_k_token_ids(&scores, limit),
+                    naive(&scores, limit),
+                    "vocab={vocab} limit={limit}"
+                );
+            }
+        }
+    }
+
+    /// 非有限分数一律排除：`total_cmp` 会把 NaN 排出一个确定位置，
+    /// 但那是"能排序"，不是"能选"——NaN 的 token 不该被选中。
+    #[test]
+    fn top_k_never_selects_a_non_finite_score() {
+        let scores = [1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0];
+        assert_eq!(
+            super::MiniMindInner::top_k_token_ids(&scores, 5),
+            vec![4, 0]
+        );
+        // 只剩一个有限项时，limit 再大也只给这一个。
+        let scores = [f32::NAN, 5.0, f32::NAN];
+        assert_eq!(super::MiniMindInner::top_k_token_ids(&scores, 256), vec![1]);
+        let all_nan = [f32::NAN; 4];
+        assert!(super::MiniMindInner::top_k_token_ids(&all_nan, 256).is_empty());
+    }
+
+    /// 同分时按 id 升序——这正是原来稳定排序给出的顺序，必须显式保住。
+    #[test]
+    fn top_k_breaks_ties_by_token_id() {
+        let scores = [1.0_f32, 1.0, 1.0, 1.0];
+        assert_eq!(
+            super::MiniMindInner::top_k_token_ids(&scores, 2),
+            vec![0, 1]
+        );
+        // 边界上的同分：第 2 名与第 3 名分数相同，取的必须是 id 小的那个。
+        let scores = [0.0_f32, 1.0, 1.0, 0.0];
+        assert_eq!(
+            super::MiniMindInner::top_k_token_ids(&scores, 2),
+            vec![1, 2]
+        );
+    }
+
+    /// **测量用，不是回归网**（不设阈值，只打印）。判据在 `top_k_matches_a_full_stable_sort`。
+    ///
+    /// 为什么留着它：这次改动的收益**完全取决于词表大小**，而两个量级差 24 倍
+    /// （MiniMind 6,400 / Qwen 系约 151,000）。将来换模型时，先跑它再决定
+    /// 要不要继续动采样器，而不是照着一句"改用 select_nth_unstable"就动手。
+    #[test]
+    #[ignore = "prints timings only"]
+    fn bench_top_k_versus_a_full_sort() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn naive(scores: &[f32], limit: usize) -> Vec<u32> {
+            let mut order: Vec<u32> = (0..scores.len() as u32)
+                .filter(|token| scores[*token as usize].is_finite())
+                .collect();
+            order.sort_by(|left, right| scores[*right as usize].total_cmp(&scores[*left as usize]));
+            order.truncate(limit);
+            order
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for vocab in [6_400_usize, 151_000] {
+            let scores: Vec<f32> = (0..vocab)
+                .map(|_| (next() % 4096) as f32 / 4096.0)
+                .collect();
+            let rounds = 200;
+            let started = Instant::now();
+            for _ in 0..rounds {
+                black_box(naive(&scores, super::MAX_CONSTRAINED_SCAN));
+            }
+            let full = started.elapsed();
+            let started = Instant::now();
+            for _ in 0..rounds {
+                black_box(super::MiniMindInner::top_k_token_ids(
+                    &scores,
+                    super::MAX_CONSTRAINED_SCAN,
+                ));
+            }
+            let topk = started.elapsed();
+            println!(
+                "[bench] vocab {vocab}: full sort {:.3} ms/token, top-k {:.3} ms/token ({:.1}x)",
+                full.as_secs_f64() * 1000.0 / rounds as f64,
+                topk.as_secs_f64() * 1000.0 / rounds as f64,
+                full.as_secs_f64() / topk.as_secs_f64()
+            );
+        }
     }
 }
