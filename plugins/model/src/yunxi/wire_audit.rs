@@ -154,10 +154,15 @@ fn bounded_sample(content: &str) -> String {
 ///    剩下的才是真正没人认领的字节。
 ///
 /// 返回的标签未排序去重，调用方负责。
-pub(super) fn classify(
-    content: &str,
+///
+/// 第三个返回值是**第一段没人认领的正文本身**（`None` = 全被认领）。为什么要返回它：
+/// 2026-09-20 第一版摘录取的是**整条消息的开头**，于是线上报出来的是一段
+/// **已经登记过**的指令的开头——"未登记的是哪一段"这个问题反而更难答了。
+/// 摘录要指向真正没人认领的那几个字节，不是这条消息长什么样。
+pub(super) fn classify<'a>(
+    content: &'a str,
     catalogue: &[(&'static str, &'static str)],
-) -> (Vec<&'static str>, u32) {
+) -> (Vec<&'static str>, u32, Option<&'a str>) {
     let mut labels: Vec<&'static str> = Vec::new();
     let mut covered = vec![false; content.len()];
     for (label, text) in catalogue {
@@ -211,15 +216,34 @@ pub(super) fn classify(
     // 请求都背上一笔假未知，把真信号淹掉。
     // 求和的是 `len_utf8()` 不是字符个数：这一列叫 `unknown_system_bytes`，
     // 中文一个字三字节，按个数记会小两倍，跟 `total_bytes` 没法对账。
+    // 判据与下面那段摘录共用同一个谓词，免得"算出来的字节数"与"摘出来的那段"
+    // 指着两个不同的东西。
+    let is_unclaimed = |offset: usize, character: char| {
+        let end = offset + character.len_utf8();
+        !character.is_whitespace() && covered[offset..end].iter().all(|byte| !*byte)
+    };
     let uncovered: usize = content
         .char_indices()
-        .filter(|(offset, character)| {
-            let end = offset + character.len_utf8();
-            !character.is_whitespace() && covered[*offset..end].iter().all(|byte| !*byte)
-        })
+        .filter(|(offset, character)| is_unclaimed(*offset, *character))
         .map(|(_, character)| character.len_utf8())
         .sum();
-    (labels, u32::try_from(uncovered).unwrap_or(u32::MAX))
+    // 第一段没人认领的正文：从第一个"整字都没被覆盖"的字符起，一直取到**碰回
+    // 已被认领的字节**为止。空白留在这一段里面——它在正文中间，摘出来才读得通。
+    let first_unclaimed = content
+        .char_indices()
+        .find(|(offset, character)| is_unclaimed(*offset, *character))
+        .map(|(start, _)| {
+            let end = content[start..]
+                .char_indices()
+                .find(|(offset, _)| covered[start + offset])
+                .map_or(content.len(), |(offset, _)| start + offset);
+            &content[start..end]
+        });
+    (
+        labels,
+        u32::try_from(uncovered).unwrap_or(u32::MAX),
+        first_unclaimed,
+    )
 }
 
 /// 对最终消息序列取证。
@@ -262,7 +286,7 @@ pub(super) fn inspect(
                 if !persona.is_empty() && message.content == persona {
                     // 它就是人格本身，跳过账本识别。
                 } else {
-                    let (labels, uncovered) = classify(&message.content, catalogue);
+                    let (labels, uncovered, unclaimed) = classify(&message.content, catalogue);
                     for label in labels {
                         if !known_instructions.iter().any(|known| known == label) {
                             known_instructions.push(label.to_owned());
@@ -275,8 +299,10 @@ pub(super) fn inspect(
                         unknown_system_bytes = unknown_system_bytes.saturating_add(uncovered);
                         // 只留**第一条**：一次请求里出现多段未识别正文时，
                         // 第一条通常就是漏登记的那条；全列出来反而看不清。
-                        if unknown_system_sample.is_none() {
-                            unknown_system_sample = Some(bounded_sample(&message.content));
+                        if unknown_system_sample.is_none()
+                            && let Some(unclaimed) = unclaimed
+                        {
+                            unknown_system_sample = Some(bounded_sample(unclaimed));
                         }
                     }
                 }
@@ -595,7 +621,8 @@ mod tests {
             &[("alpha", "甲指令"), ("beta", "乙指令"), ("gamma", "丙指令")];
         // 真实形状：常量直接接常量，`with_chat_style` 会在中间插两个换行。
         let composed = "甲指令\n\n乙指令";
-        let (labels, uncovered) = super::classify(composed, catalogue);
+        let (labels, uncovered, unclaimed) = super::classify(composed, catalogue);
+        assert_eq!(unclaimed, None, "全被认领时没有摘录可说");
         assert!(labels.contains(&"alpha"), "排第一的要在场");
         assert!(
             labels.contains(&"beta"),
@@ -613,9 +640,63 @@ mod tests {
     fn unregistered_prose_appended_to_a_known_instruction_is_not_masked() {
         let catalogue: &[(&'static str, &'static str)] = &[("alpha", "甲指令")];
         let tail = "这段没人登记";
-        let (labels, uncovered) = super::classify(&format!("甲指令{tail}"), catalogue);
+        let composed = format!("甲指令{tail}");
+        let (labels, uncovered, unclaimed) = super::classify(&composed, catalogue);
         assert_eq!(labels, vec!["alpha"]);
         assert_eq!(uncovered as usize, tail.len(), "只该算没人认领的那一段");
+        assert_eq!(
+            unclaimed,
+            Some(tail),
+            "摘录要指向**没人认领的那一段**，不是这条消息的开头"
+        );
+    }
+
+    /// **摘录指向的是没人认领的那一段，不是消息开头。**
+    ///
+    /// 这条是线上真实踩过的：第一版摘录取"整条消息的开头"，于是报出来的是
+    /// 一段**已经登记过**的指令开头——"未登记的是哪一段"反而更难答了。
+    /// 所以夹具特意把未登记的那段放在**中间**（前面一段已登记、后面一段也登记过），
+    /// 只有真的按区间并集找缺口才摘得对。
+    #[test]
+    fn the_excerpt_points_at_the_unclaimed_run_not_the_head_of_the_message() {
+        let catalogue: &[(&'static str, &'static str)] =
+            &[("alpha", "甲指令"), ("omega", "丁指令")];
+        let orphan = "这段没人登记";
+        let content = format!("甲指令{orphan}丁指令");
+        let (labels, uncovered, unclaimed) = super::classify(&content, catalogue);
+        assert_eq!(labels, vec!["alpha", "omega"]);
+        assert_eq!(uncovered as usize, orphan.len());
+        assert_eq!(
+            unclaimed,
+            Some(orphan),
+            "缺口在中间时，摘录不能退回消息开头（{content}）"
+        );
+        // 缺口后面接着的是已登记正文时，摘录必须在那里停住。
+        assert!(
+            !unclaimed.expect("有缺口").contains("丁指令"),
+            "摘录越过了缺口、把已登记正文也带上了"
+        );
+    }
+
+    /// **审计落到库里的摘录也要指向缺口，不是消息开头。**
+    ///
+    /// 与上一条的区别：上一条测的是 `classify` 的返回值，这一条测的是 `inspect`
+    /// **把哪个切片写进了 `unknown_system_sample`**。两者是两处代码：
+    /// 只测前者的话，把 `inspect` 改回"取整条消息开头"（线上第一版就是这样）
+    /// 照样全绿——实测这个变异第一次跑就是绿的，所以补了这一条。
+    #[test]
+    fn the_audit_excerpt_names_the_unclaimed_run_inside_a_longer_message() {
+        let catalogue: &[(&'static str, &'static str)] = &[("greeting", "你好，我是芸汐。")];
+        let orphan = "这段没人登记";
+        let messages = vec![message(Roles::System, &format!("你好，我是芸汐。{orphan}"))];
+        let audit = inspect(&messages, "你叫芸汐。", catalogue);
+        assert_eq!(audit.unknown_system_count, 1);
+        assert_eq!(audit.unknown_system_bytes as usize, orphan.len());
+        assert_eq!(
+            audit.unknown_system_sample.as_deref(),
+            Some(orphan),
+            "摘录必须指向缺口；退化成消息开头就等于没指出是哪一段"
+        );
     }
 
     /// **人格那条 system 不算未知，且未识别只按"真没人认领"记。**
@@ -653,6 +734,14 @@ mod tests {
             audit.unknown_system_sample.as_deref(),
             Some(tail),
             "摘录要指向真没人认领的那条，不能是人格、也不能是登记过的"
+        );
+        assert!(
+            !audit
+                .unknown_system_sample
+                .as_deref()
+                .unwrap_or_default()
+                .contains("你好，我是芸汐"),
+            "摘录不能退化成这条消息的开头"
         );
         assert!(audit.persona_present, "人格在场要如实记");
         // 未识别的字节**不计入**已知标签；两个数一起看才说明问题。
