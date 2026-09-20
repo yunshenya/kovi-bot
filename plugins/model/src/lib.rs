@@ -1248,6 +1248,29 @@ async fn main() {
                     }
                     Err(error) => eprintln!("[WARN] 近况快照失败: {error}"),
                 }
+                // **指标基线**（协议 §2 的 12 条）。它与近况快照的分工：那个报
+                // "机器转了多少"，这个报"她的行为是什么样、还有哪几条量不出来"。
+                //
+                // 两个窗口都报（协议要求 7 天与 30 天双窗口）。抽样框只在 7 天窗口
+                // 里报一次：三条要人判的指标是逐条复核，给人一份 30 天的抽样框
+                // 只会让他不知道该标哪一批。
+                for window in [7_i64, 30] {
+                    match yunxi::metric_baseline(window).await {
+                        Ok((baseline, frame)) => {
+                            println!("[INFO] {}", baseline.describe());
+                            if let Some(headline) = baseline.headline() {
+                                println!("[INFO] {headline}");
+                            }
+                            if window == 7 {
+                                println!(
+                                    "[INFO] 要人判的三条指标抽样框（近 7 天，注意处置×选中动作）：{}",
+                                    yunxi::eval_metrics::LabelFrame::describe_all(&frame)
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!("[WARN] 指标基线（近 {window} 天）失败: {error}"),
+                    }
+                }
                 yunxi::observe_mind_maintenance_tick();
                 let interval = config::get().memory().maintenance_interval_secs();
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(interval)).await;

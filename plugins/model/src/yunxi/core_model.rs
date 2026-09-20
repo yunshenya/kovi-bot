@@ -1347,7 +1347,7 @@ fn is_model_role_placeholder(content: &str) -> bool {
     )
 }
 
-fn reply_text_has_semantic_content(content: &str) -> bool {
+pub(super) fn reply_text_has_semantic_content(content: &str) -> bool {
     let content = content.trim();
     if content.is_empty()
         || content.contains('\0')

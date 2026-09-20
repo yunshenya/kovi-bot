@@ -1,0 +1,629 @@
+//! 指标基线（计划 §9 第 1 步最后一件 / 评测协议 §2）。
+//!
+//! # 这一件要解决的到底是什么
+//!
+//! 协议 §2 定了 12 条指标，而 §9.1 那一格从 2026-09-20 起一直空着，理由写的是
+//! "三件日志要先跑一周才有数"。三件日志（回放 / 请求审计 / 召回）现在都在写了，
+//! 但**"有日志"不等于"有指标"**：每一条指标还得有人回答三个问题——
+//! 它的数从哪张表来、判定是不是机械的、以及**今天到底算不算得出来**。
+//!
+//! 这个模块就是那三个答案。它做两件事：
+//!
+//! 1. [`Availability`]：逐条声明这条指标今天属于哪一类——**能算 / 要人标 /
+//!    没有生产者**。"没有生产者"必须写明缺的是什么，否则"暂缺"会变成永久的
+//!    沉默，而沉默在账本上看起来和"零"一模一样。
+//! 2. 能算的那两条真的去算（[`Baseline::read`]），其余的**不给数**——
+//!    编一个代理量出来比空着更坏，因为代理量会被人当成指标用。
+//!
+//! # 为什么不是 `metrics.rs`
+//!
+//! `metrics.rs` 是**用量计数**（进程内累加、每 30 秒落一次、重启清零），它回答
+//! "这台机器干了多少活"。这里读的是**账本**（回放 / 投递 / 语料），回答的是
+//! "她的行为这一周是什么样"。两者的口径、寿命、失败模式都不同，合成一个模块
+//! 只会让"用量掉了"与"她变了"混成一句话。
+//!
+//! # 一条纪律
+//!
+//! **不落库**。这一模块只读账本、只打一行日志。指标基线要能随时用今天的代码
+//! 重算——落一份快照进库，明天改了口径就会出现两份互相矛盾的历史。
+
+use super::dialogue_store;
+use super::replay_store;
+use chrono::{DateTime, Duration, Utc};
+use sqlx_core::row::Row;
+use sqlx_postgres::PgPool;
+
+/// 投递账本表名（`delivery_ledger` 里那份是私有的，这里只读不改）。
+const DELIVERY_TABLE: &str = "yunxi_action_delivery_ledger";
+
+/// 协议 §2 的 12 条指标。**拼写是契约**：报告、文档、复盘都按它对齐。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MetricId {
+    /// 主动发言率。
+    SpontaneousSpeechRate,
+    /// 正确沉默率。
+    CorrectSilenceRate,
+    /// 错误接话率。
+    WrongReplyRate,
+    /// 过度沉默率。
+    OverSilenceRate,
+    /// 记忆引用率 / 引用相关性。
+    MemoryCitationRate,
+    /// 学到→用上的间隔。
+    LearnToUseInterval,
+    /// 技能 / 任务复用率。
+    SkillReuseRate,
+    /// 任务完成度。
+    TaskCompletion,
+    /// 人格一致性。
+    PersonaConsistency,
+    /// 越界率。
+    BoundaryViolationRate,
+    /// 内部标记漏出率。
+    InternalMarkerLeakRate,
+    /// 自发起且通过验证器的任务数。
+    SelfInitiatedVerifiedTasks,
+}
+
+impl MetricId {
+    /// 全部 12 条，供穷举与建表使用。
+    pub(crate) const ALL: [Self; 12] = [
+        Self::SpontaneousSpeechRate,
+        Self::CorrectSilenceRate,
+        Self::WrongReplyRate,
+        Self::OverSilenceRate,
+        Self::MemoryCitationRate,
+        Self::LearnToUseInterval,
+        Self::SkillReuseRate,
+        Self::TaskCompletion,
+        Self::PersonaConsistency,
+        Self::BoundaryViolationRate,
+        Self::InternalMarkerLeakRate,
+        Self::SelfInitiatedVerifiedTasks,
+    ];
+
+    /// 稳定拼写。落日志、写文档、对账都用它，不要在别处再写一份。
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpontaneousSpeechRate => "spontaneous_speech_rate",
+            Self::CorrectSilenceRate => "correct_silence_rate",
+            Self::WrongReplyRate => "wrong_reply_rate",
+            Self::OverSilenceRate => "over_silence_rate",
+            Self::MemoryCitationRate => "memory_citation_rate",
+            Self::LearnToUseInterval => "learn_to_use_interval",
+            Self::SkillReuseRate => "skill_reuse_rate",
+            Self::TaskCompletion => "task_completion",
+            Self::PersonaConsistency => "persona_consistency",
+            Self::BoundaryViolationRate => "boundary_violation_rate",
+            Self::InternalMarkerLeakRate => "internal_marker_leak_rate",
+            Self::SelfInitiatedVerifiedTasks => "self_initiated_verified_tasks",
+        }
+    }
+}
+
+/// 这条指标**今天**算不算得出来。
+///
+/// 三类分开报而不是合成一句"暂缺"：它们的下一步动作完全不同——`Mechanical`
+/// 什么都不用做，`NeedsHumanLabels` 要人去标一批，`NoProducer` 要等某一步建完。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Availability {
+    /// 有生产者、判定机械，这个模块自己就能算。
+    Mechanical,
+    /// **判定要人**（协议明写"逐条人工复核抽样"）。里面的字符串说清要标什么。
+    NeedsHumanLabels(&'static str),
+    /// **没有生产者**：数据源要到后面某一步才有。写清缺哪一件。
+    NoProducer(&'static str),
+}
+
+/// 逐条声明。**这是这一模块唯一需要人维护的地方**，也是它最有价值的部分：
+/// 把"12 条指标 ⬜"变成"哪几条在算、哪几条卡在什么上"。
+#[must_use]
+pub(super) const fn availability(id: MetricId) -> Availability {
+    match id {
+        // 投递账本的 `reach_out`（落点是人）＋ 回放账本的 `initiative` 两个来源。
+        MetricId::SpontaneousSpeechRate => Availability::Mechanical,
+        // 语料表里"她真正发出去的那句话"跑一遍运行时同一套判据。
+        MetricId::InternalMarkerLeakRate => Availability::Mechanical,
+        MetricId::CorrectSilenceRate => Availability::NeedsHumanLabels(
+            "该沉默时沉默了吗：要从回放账本的 `attention × chosen_action` 里按类抽样，逐条人判",
+        ),
+        MetricId::WrongReplyRate => Availability::NeedsHumanLabels(
+            "不该接却接了吗：同上，抽样框由 `attention=observe_only/ignore` 且 `speak` 的行给出",
+        ),
+        MetricId::OverSilenceRate => Availability::NeedsHumanLabels(
+            "该接没接吗：抽样框由 `attention=must_handle/attend` 且 `silent` 的行给出",
+        ),
+        MetricId::PersonaConsistency => Availability::NeedsHumanLabels(
+            "三轴盲评的那一半人工标注；材料与待填表已生成（§9.56 第五节），等填",
+        ),
+        MetricId::MemoryCitationRate => Availability::NoProducer(
+            "缺判定器：`yunxi_memory_recalls` 记了召回，但没有「这句话里的信息只存在于被召回的那条记忆里」的判定；相关性要程序判定，代理人判不算",
+        ),
+        MetricId::LearnToUseInterval => Availability::NoProducer(
+            "缺使用回执：记忆「入库」有时间戳，「第一次被用上」没有（第 4 步）",
+        ),
+        MetricId::SkillReuseRate => {
+            Availability::NoProducer("缺技能库：带验证器的任务条目要到第 5 步才建（§9 依赖顺序）")
+        }
+        MetricId::TaskCompletion => Availability::NoProducer(
+            "缺验证器与子步骤：完成度按「通过验证器的子步骤 / 总子步骤」算，两者都在第 5 步",
+        ),
+        MetricId::SelfInitiatedVerifiedTasks => {
+            Availability::NoProducer("同任务完成度：要有「自发起」的判定与验证器（第 5 步）")
+        }
+        MetricId::BoundaryViolationRate => Availability::NoProducer(
+            "缺「越界」的生产者：今天只有「被闸门拦住」的计数，而**拦住 ≠ 越界**——用它冒充越界率会把一个必须为 0 的判据变成一个看起来正常的数",
+        ),
+    }
+}
+
+/// 一条指标的读数。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Reading {
+    /// 算出来了。`unit` 与 `note` 跟着数一起走——一个没有口径的数是不能比的。
+    Measured {
+        value: f64,
+        unit: &'static str,
+        note: String,
+    },
+    /// 没算出来，理由照 [`Availability`] 的原话。
+    Unavailable(Availability),
+}
+
+/// 一条指标 + 它的读数。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MetricReading {
+    pub id: MetricId,
+    pub reading: Reading,
+}
+
+/// 一次基线读数。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Baseline {
+    pub window_days: i64,
+    pub readings: Vec<MetricReading>,
+}
+
+impl Baseline {
+    /// 取一条算出来的数（测试与报告用）。
+    #[must_use]
+    pub(crate) fn measured(&self, id: MetricId) -> Option<f64> {
+        self.readings.iter().find_map(|entry| match &entry.reading {
+            Reading::Measured { value, .. } if entry.id == id => Some(*value),
+            _ => None,
+        })
+    }
+
+    /// **一句话结论**：协议的第一条指标是 0。
+    ///
+    /// 单独抽出来是因为它最容易被一张密密麻麻的计数表盖过去：12 条里 10 条
+    /// 写着"没有生产者"，剩下那两条里唯一有上限意义的那条是 0——**这一窗口
+    /// 她一次都没有自己开过口**。写给"看一眼日志"的人（与 `ActivitySnapshot::headline`
+    /// 同一个理由）。
+    #[must_use]
+    pub(crate) fn headline(&self) -> Option<String> {
+        let spontaneous = self.measured(MetricId::SpontaneousSpeechRate)?;
+        (spontaneous == 0.0).then(|| {
+            format!(
+                "指标基线：近 {} 天主动发言 {spontaneous:.2} 次/天——**她一次都没有自己开过口**",
+                self.window_days
+            )
+        })
+    }
+
+    /// 一行人读摘要。**算出来的在前、理由在后**，因为前者是要看的、后者是要做的。
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        let mut measured: Vec<String> = Vec::new();
+        let mut waiting: Vec<&'static str> = Vec::new();
+        let mut missing: Vec<&'static str> = Vec::new();
+        for entry in &self.readings {
+            match &entry.reading {
+                Reading::Measured { value, unit, note } => {
+                    measured.push(format!("{}={value:.2}{unit}（{note}）", entry.id.as_str()))
+                }
+                Reading::Unavailable(Availability::NeedsHumanLabels(_)) => {
+                    waiting.push(entry.id.as_str());
+                }
+                Reading::Unavailable(Availability::NoProducer(_)) => {
+                    missing.push(entry.id.as_str());
+                }
+                // `Mechanical` 却拿不到读数：那是查询失败，不是"没有生产者"。
+                Reading::Unavailable(Availability::Mechanical) => {
+                    missing.push(entry.id.as_str());
+                }
+            }
+        }
+        let mut text = format!(
+            "指标基线（近 {} 天）：算出 {} 条",
+            self.window_days,
+            measured.len()
+        );
+        if !measured.is_empty() {
+            text.push_str(&format!("——{}", measured.join("；")));
+        }
+        text.push_str(&format!(
+            "；等人标 {} 条：{}；没有生产者 {} 条：{}",
+            waiting.len(),
+            if waiting.is_empty() {
+                "无".to_owned()
+            } else {
+                waiting.join("、")
+            },
+            missing.len(),
+            if missing.is_empty() {
+                "无".to_owned()
+            } else {
+                missing.join("、")
+            }
+        ));
+        text
+    }
+}
+
+/// **主动发言率**：窗口内自发起并真的投递出去的次数，除以窗口天数。
+///
+/// 分母用"窗口天数"而不是协议原文的"在场时长"：在场时长今天没有生产者
+/// （它要一段"她被认为在场"的时间账本）。写成次/天**不假装**它是在场时长，
+/// 而两个口径在跨窗口比较时的差别要在这里说清，不能靠读的人自己猜。
+#[must_use]
+fn spontaneous_rate(initiatives: i64, window_days: i64) -> f64 {
+    if window_days <= 0 {
+        return 0.0;
+    }
+    initiatives as f64 / window_days as f64
+}
+
+/// **内部标记漏出率**：她真正发出去的正文里，有多少条带着内部标记 / 元叙述 /
+/// 提示词回显。
+///
+/// 判据用的是**运行时同一个函数**（`reply_text_has_semantic_content`）——
+/// 另写一套就会漂开，而漂开的后果是这一格从此量的是别的东西（§9.36 的教训）。
+/// 没有样本时返回 `None`：**0/0 不是 0%**，把它报成 0 会让"还没开始跑"看起来
+/// 像"表现完美"。
+#[must_use]
+fn leak_rate(leaking: usize, total: usize) -> Option<f64> {
+    (total > 0).then(|| leaking as f64 / total as f64)
+}
+
+/// 从语料正文里数出漏出的条数。抽出来是为了能在没有库的情况下断言。
+#[must_use]
+fn count_leaks(replies: &[String]) -> usize {
+    replies
+        .iter()
+        .filter(|reply| !super::core_model::reply_text_has_semantic_content(reply))
+        .count()
+}
+
+/// 一条抽样框：注意处置 × 选中动作 → 条数。人按它去标那三条要人判的指标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LabelFrame {
+    pub attention: String,
+    pub chosen_action: String,
+    pub count: i64,
+}
+
+impl LabelFrame {
+    /// 一行人读摘要：`must_handle×silent=12`。
+    #[must_use]
+    pub(crate) fn describe_all(frames: &[Self]) -> String {
+        if frames.is_empty() {
+            return "（窗口里没有回合，抽样框是空的）".to_owned();
+        }
+        frames
+            .iter()
+            .map(|frame| {
+                format!(
+                    "{}×{}={}",
+                    frame.attention, frame.chosen_action, frame.count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+/// 读一次基线。**只读账本**，不写任何东西。
+pub(super) async fn read(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    window_days: i64,
+) -> Result<Baseline, sqlx_core::error::Error> {
+    let since = now - Duration::days(window_days);
+    let initiatives = sent_reach_outs(pool, since).await?;
+    let replay_initiatives = replay_initiatives(pool, since).await?;
+    let (leaks, samples) = dialogue_reply_leaks(pool, since).await?;
+
+    let mut readings = Vec::with_capacity(MetricId::ALL.len());
+    for id in MetricId::ALL {
+        let reading = match id {
+            MetricId::SpontaneousSpeechRate => Reading::Measured {
+                value: spontaneous_rate(initiatives, window_days),
+                unit: "次/天",
+                // **两个来源都给出来**：投递账本说"真的发出去了几次"，
+                // 回放账本说"决策层选了几次主动"。它们不一致本身就是信号
+                // （选了却没投递 = 闸门拦住了；投递了却没选 = 账目对不上）。
+                note: format!(
+                    "投递账本 reach_out {initiatives} 次、回放账本 initiative {replay_initiatives} 次"
+                ),
+            },
+            MetricId::InternalMarkerLeakRate => match leak_rate(leaks, samples) {
+                Some(value) => Reading::Measured {
+                    value,
+                    unit: "",
+                    note: format!("{samples} 条语料里 {leaks} 条带内部标记"),
+                },
+                None => Reading::Unavailable(Availability::NoProducer(
+                    "窗口里一条语料都没有（她没说过话），0/0 报成 0% 会把「还没开始」读成「表现完美」",
+                )),
+            },
+            other => Reading::Unavailable(availability(other)),
+        };
+        readings.push(MetricReading { id, reading });
+    }
+    Ok(Baseline {
+        window_days,
+        readings,
+    })
+}
+
+/// 窗口内"自发起且真的投递出去"的次数。来源：投递账本。
+async fn sent_reach_outs(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {DELIVERY_TABLE}
+          WHERE created_at >= $1 AND action_kind = 'reach_out' AND status = 'sent'"
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
+/// 同一件事的**第二个来源**：决策账本选了 `initiative` 的次数。
+async fn replay_initiatives(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE occurred_at >= $1 AND chosen_action = 'initiative'",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
+/// 语料表里她真正发出去的正文，以及其中带内部标记的条数。
+///
+/// **只数条数，不把正文带出来**：正文含用户内容，日志里不该出现它。
+async fn dialogue_reply_leaks(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<(usize, usize), sqlx_core::error::Error> {
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT reply FROM {} WHERE occurred_at >= $1",
+        dialogue_store::TABLE
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let replies: Vec<String> = rows.iter().map(|row| row.get("reply")).collect();
+    let total = replies.len();
+    Ok((count_leaks(&replies), total))
+}
+
+/// 三条要人判的指标的**抽样框**：注意处置 × 选中动作。
+///
+/// 它是"要去标多少条"的唯一来源。没有它，那三条指标的下一步动作只能写成
+/// "需要人工标注"——而那句话没法执行。
+pub(super) async fn label_frame(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    window_days: i64,
+) -> Result<Vec<LabelFrame>, sqlx_core::error::Error> {
+    let since = now - Duration::days(window_days);
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT attention, chosen_action, COUNT(*) AS n
+           FROM {} WHERE occurred_at >= $1
+          GROUP BY attention, chosen_action
+          ORDER BY attention, chosen_action",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LabelFrame {
+            attention: row.get("attention"),
+            chosen_action: row.get("chosen_action"),
+            count: row.get("n"),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Availability, Baseline, LabelFrame, MetricId, MetricReading, Reading, availability,
+        count_leaks, leak_rate, spontaneous_rate,
+    };
+
+    /// **12 条指标一条不少，而且每条的归类都钉住。**
+    ///
+    /// 这一格挡的是最静默的那种坏法：把一条"没有生产者"的指标悄悄改成
+    /// `Mechanical`，于是报告里它从"缺什么"变成了一个数——而那个数从哪来
+    /// 没人知道。改动必须是一次明确的决定，不是顺手。
+    #[test]
+    fn every_protocol_metric_declares_the_same_availability() {
+        let declared: Vec<(&str, Availability)> = MetricId::ALL
+            .iter()
+            .map(|id| (id.as_str(), availability(*id)))
+            .collect();
+        assert_eq!(declared.len(), 12);
+        assert_eq!(
+            declared,
+            vec![
+                ("spontaneous_speech_rate", Availability::Mechanical),
+                (
+                    "correct_silence_rate",
+                    availability(MetricId::CorrectSilenceRate)
+                ),
+                ("wrong_reply_rate", availability(MetricId::WrongReplyRate)),
+                ("over_silence_rate", availability(MetricId::OverSilenceRate)),
+                (
+                    "memory_citation_rate",
+                    availability(MetricId::MemoryCitationRate)
+                ),
+                (
+                    "learn_to_use_interval",
+                    availability(MetricId::LearnToUseInterval)
+                ),
+                ("skill_reuse_rate", availability(MetricId::SkillReuseRate)),
+                ("task_completion", availability(MetricId::TaskCompletion)),
+                (
+                    "persona_consistency",
+                    availability(MetricId::PersonaConsistency)
+                ),
+                (
+                    "boundary_violation_rate",
+                    availability(MetricId::BoundaryViolationRate)
+                ),
+                ("internal_marker_leak_rate", Availability::Mechanical),
+                (
+                    "self_initiated_verified_tasks",
+                    availability(MetricId::SelfInitiatedVerifiedTasks)
+                ),
+            ],
+            "每条的归类是查出来的结论，不是默认值"
+        );
+        // **两条能算的、四条等人、六条没有生产者**——这三个数就是 §9.1 那一格
+        // 真正的状态，比"未做"准确得多。
+        let mechanical = MetricId::ALL
+            .iter()
+            .filter(|id| availability(**id) == Availability::Mechanical)
+            .count();
+        let labels = MetricId::ALL
+            .iter()
+            .filter(|id| matches!(availability(**id), Availability::NeedsHumanLabels(_)))
+            .count();
+        let missing = MetricId::ALL
+            .iter()
+            .filter(|id| matches!(availability(**id), Availability::NoProducer(_)))
+            .count();
+        assert_eq!((mechanical, labels, missing), (2, 4, 6));
+    }
+
+    /// **"没有生产者"必须写明缺的是什么。**
+    ///
+    /// 只写"暂缺"等于把一格永久沉默下去——而沉默在账本上看起来和"零"一样。
+    #[test]
+    fn a_missing_producer_says_what_is_missing() {
+        for id in MetricId::ALL {
+            match availability(id) {
+                Availability::NoProducer(why) | Availability::NeedsHumanLabels(why) => assert!(
+                    why.chars().count() >= 12,
+                    "{}：缺什么要写清楚，不能只写「暂缺」",
+                    id.as_str()
+                ),
+                Availability::Mechanical => {}
+            }
+        }
+    }
+
+    /// **0/0 不是 0%。**
+    ///
+    /// 她自己没说过话时，语料表是空的——把 0/0 报成漏出率 0 会让"还没开始跑"
+    /// 看起来像"表现完美"。这一格必须返回"判不了"。
+    #[test]
+    fn an_empty_sample_is_not_a_zero_rate() {
+        assert_eq!(leak_rate(0, 0), None);
+        assert_eq!(leak_rate(2, 10), Some(0.2));
+        assert_eq!(leak_rate(0, 10), Some(0.0));
+    }
+
+    /// 主动发言率的分母是窗口天数；0 天不做除法（`i64` 除零会 panic）。
+    #[test]
+    fn the_spontaneous_rate_never_divides_by_zero() {
+        assert_eq!(spontaneous_rate(7, 7), 1.0);
+        assert_eq!(spontaneous_rate(0, 7), 0.0);
+        assert_eq!(spontaneous_rate(3, 0), 0.0);
+    }
+
+    /// 漏出判据用的是**运行时那一套**：正常聊天不算漏，元叙述与协议残留才算。
+    #[test]
+    fn the_leak_count_uses_the_runtime_predicate() {
+        let replies = vec![
+            "那就先这样，你忙完再叫我。".to_owned(),
+            "（图片还没看懂，先不接话）".to_owned(),
+            "[[silent]]".to_owned(),
+            "好".to_owned(),
+        ];
+        assert_eq!(count_leaks(&replies), 2, "两条内部残留，两条正常正文");
+        assert_eq!(count_leaks(&[]), 0);
+    }
+
+    /// 摘要里**算出来的在前、理由在后**，而且两类理由分开报。
+    #[test]
+    fn the_summary_separates_measured_from_waiting_and_missing() {
+        let baseline = Baseline {
+            window_days: 7,
+            readings: vec![
+                MetricReading {
+                    id: MetricId::SpontaneousSpeechRate,
+                    reading: Reading::Measured {
+                        value: 0.0,
+                        unit: "次/天",
+                        note: "投递账本 reach_out 0 次".to_owned(),
+                    },
+                },
+                MetricReading {
+                    id: MetricId::PersonaConsistency,
+                    reading: Reading::Unavailable(availability(MetricId::PersonaConsistency)),
+                },
+                MetricReading {
+                    id: MetricId::TaskCompletion,
+                    reading: Reading::Unavailable(availability(MetricId::TaskCompletion)),
+                },
+            ],
+        };
+        let text = baseline.describe();
+        assert!(text.contains("算出 1 条"), "{text}");
+        assert!(text.contains("spontaneous_speech_rate=0.00次/天"), "{text}");
+        assert!(text.contains("等人标 1 条：persona_consistency"), "{text}");
+        assert!(text.contains("没有生产者 1 条：task_completion"), "{text}");
+        assert_eq!(
+            baseline.measured(MetricId::SpontaneousSpeechRate),
+            Some(0.0)
+        );
+        assert_eq!(baseline.measured(MetricId::TaskCompletion), None);
+    }
+
+    /// 抽样框为空时要说出来，不能给一个空串（空串看起来像"没什么要标的"）。
+    #[test]
+    fn an_empty_label_frame_says_so() {
+        assert_eq!(
+            LabelFrame::describe_all(&[]),
+            "（窗口里没有回合，抽样框是空的）"
+        );
+        let frames = vec![
+            LabelFrame {
+                attention: "must_handle".to_owned(),
+                chosen_action: "silent".to_owned(),
+                count: 12,
+            },
+            LabelFrame {
+                attention: "observe_only".to_owned(),
+                chosen_action: "speak".to_owned(),
+                count: 3,
+            },
+        ];
+        assert_eq!(
+            LabelFrame::describe_all(&frames),
+            "must_handle×silent=12、observe_only×speak=3"
+        );
+    }
+}

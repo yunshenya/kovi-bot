@@ -10,6 +10,7 @@ pub(crate) mod delivery;
 mod delivery_ledger;
 pub(crate) mod dialogue_store;
 pub(crate) mod embedding;
+pub(crate) mod eval_metrics;
 pub(crate) mod events;
 mod executive_store;
 pub(crate) mod gag_store;
@@ -1785,6 +1786,26 @@ impl ActivitySnapshot {
              所以下游（语料 / 请求审计 / 零提示词闸门）全都是空的",
         )
     }
+}
+
+/// 读一次**指标基线**（协议 §2 的 12 条），以及三条要人判的指标的抽样框。
+///
+/// 与 [`activity_snapshot`] 的分工：那个报"这台机器转了多少"，这个报"她的行为
+/// 这一周是什么样、还有哪几条量不出来"。两者都只读账本。
+pub(crate) async fn metric_baseline(
+    window_days: i64,
+) -> Result<(eval_metrics::Baseline, Vec<eval_metrics::LabelFrame>), String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    let now = chrono::Utc::now();
+    let baseline = eval_metrics::read(pool, now, window_days)
+        .await
+        .map_err(|error| error.to_string())?;
+    let frame = eval_metrics::label_frame(pool, now, window_days)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((baseline, frame))
 }
 
 /// 读一次近况。**只读，不改任何状态**。
