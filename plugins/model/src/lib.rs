@@ -80,6 +80,17 @@ mod sing_reply;
 mod world_sensors;
 pub(crate) mod yunxi;
 
+/// Entry point for the offline persona-distillation candidate extractor.
+///
+/// 从导出的语料里挖出"真实群聊上下文"候选，交给教师模型补回复（计划 §9.23/§9.24）。
+#[doc(hidden)]
+pub fn run_persona_distill_cli(
+    args: Vec<String>,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<String> {
+    yunxi::corpus_export::run_persona_distill_cli(&args, out)
+}
+
 /// Entry point for the explicit offline Memory v2 migration binary.
 #[doc(hidden)]
 pub async fn run_memory_v2_migration_cli(args: Vec<String>) -> anyhow::Result<String> {

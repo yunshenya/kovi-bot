@@ -31,17 +31,18 @@ use super::dialogue_store::DialogueSample;
 // 各拼一次，迟早会漂成两个值，而历史指纹靠的就是它不变。
 use super::wire_audit::role_label;
 use crate::model::{BotMemory, Roles};
+use crate::yunxi::core_model::CORE_GROUP_HISTORY_PREFIX;
 use serde::{Deserialize, Serialize};
 
 /// 一轮对话。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatTurn {
     pub(crate) role: String,
-    pub(crate) content: String,
+    pub content: String,
 }
 
 /// 一条样本的导出结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatSample {
     pub(crate) messages: Vec<ChatTurn>,
 }
@@ -159,6 +160,227 @@ pub(crate) fn context_turns(
     Ok(encoded)
 }
 
+/// 语料里取回的一条**真实群消息**。
+///
+/// `pub` 而不是 `pub(crate)`：唯一的调用方是同一个包里的 `persona-distill`
+/// 那个 bin，而**bin 是独立 crate**，看不见 `pub(crate)`。
+///
+/// `speaker_id` 是平台无关的不透明标识（宿主给的），只用来区分发言者。
+/// **不取 `speaker_qq`**：蒸馏样本里不需要号码，而"号码进不进训练集"是另一个
+/// 需要单独拍板的问题（§9.23 只证明了消息正文取得到，没证明号码该进去）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupTurn {
+    pub speaker_id: String,
+    pub content: String,
+    /// 这条是不是"她自己说过的话"（宿主在摘要里用 `assistant` 区分）。
+    pub from_agent: bool,
+}
+
+/// 从一轮语料上下文里取回**真实群消息**（计划 §9.23）。
+///
+/// # 为什么从语料里挖，而不是查库
+///
+/// 真机上没有单独存群消息的表（§9.22 把库翻了一遍）：对话正文是**故意不存**的。
+/// 但群历史被**渲染进了语料的 `data` 块**里，所以真实用户的话一直在采、
+/// 一直在库里，只是以渲染形式躺着。这个函数就是把那一步取出来。
+///
+/// # 它认识什么、不认识什么
+///
+/// 只认 [`CORE_GROUP_HISTORY_PREFIX`] 开头的 `data` 块，块里是
+/// `{"messages":[{"role","speaker_id","content"}, …]}`。**取不到就返回空**——
+/// 不猜、不从别的地方凑。前缀改了而这里没跟着改的话，结果是**静默取不到**，
+/// 所以调用方（`persona-distill`）必须在"语料非空但一条都取不到"时报错，
+/// 不许安静地输出空集。
+/// `sample_line` 是**导出的那一行**（`{"messages":[…]}`），不是库里存的
+/// `context` 原文——两者形状不同，这个函数只认前者。**这一条是踩出来的**：
+/// 第一版按库里的形状解析，于是 17 行全部解析失败、被当成"这一行没有群历史"
+/// 静默跳过；最后是靠 `run_persona_distill_cli` 那句"样本非空却一条没取到"
+/// 的兜底报错才发现的（本该在写用例时就分清——用例当初用的是裸数组夹具）。
+pub fn group_turns(sample_line: &str) -> Result<Vec<GroupTurn>, GroupTurnError> {
+    let sample: ChatSample = serde_json::from_str(sample_line)
+        .map_err(|error| GroupTurnError::Sample(error.to_string()))?;
+    let mut out = Vec::new();
+    for turn in sample.messages {
+        if turn.role != "data" {
+            continue;
+        }
+        let Some(payload) = turn.content.strip_prefix(CORE_GROUP_HISTORY_PREFIX) else {
+            continue;
+        };
+        let parsed: serde_json::Value = serde_json::from_str(payload.trim())
+            .map_err(|error| GroupTurnError::Payload(error.to_string()))?;
+        let Some(messages) = parsed.get("messages").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for message in messages {
+            let Some(content) = message.get("content").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if content.trim().is_empty() {
+                continue;
+            }
+            let from_agent =
+                message.get("role").and_then(|value| value.as_str()) == Some("assistant");
+            let speaker_id = message
+                .get("speaker_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            out.push(GroupTurn {
+                speaker_id,
+                content: content.to_owned(),
+                from_agent,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// [`group_turns`] 失败的原因。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GroupTurnError {
+    #[error("这一行不是导出的样本形状（`{{}}messages{{}}` 那种）：{0}")]
+    Sample(String),
+    // 装成字符串而不是持 `serde_json::Error`：后者既不 `Clone` 也不 `PartialEq`，
+    // 而这里的错误**要能比较**——用例断言的正是"这一种失败"。
+    #[error("群历史那段载荷不是合法 JSON：{0}")]
+    Payload(String),
+}
+
+/// 从语料里挖出**蒸馏候选**（`persona-distill` 那个 bin 的全部逻辑）。
+///
+/// 计划 §9.20 量出：靠"等她说话"攒不出人格 LoRA 要的示范量
+/// （17 条样本、回复共 1281 字节）。用户拍板走**离线蒸馏**：
+/// 用教师模型在真实上下文上按人格生成回复，再拿它训学生。
+/// 而"真实上下文从哪来"的答案在 §9.23——**它一直在语料里**：
+/// 群历史被渲染进了 `data` 块，里面是货真价实的群消息。这个函数把它取出来，
+/// **不重新采集、不碰生产库**。
+///
+/// # 不许安静地输出空集
+///
+/// 取消息靠认一个前缀（[`CORE_GROUP_HISTORY_PREFIX`]）。那是**线上协议**，
+/// 改了而这里没跟着改的话，结果是"一条都取不到"——看起来跟"这批语料里没有
+/// 群历史"一模一样。所以只要**读进来的样本非空、却一条消息都没取到**，
+/// 这里就报错，不许输出一份空文件让人以为一切正常。
+///
+/// 返回给人看的一行汇总；候选写在 `out` 里。
+pub fn run_persona_distill_cli(
+    args: &[String],
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<String> {
+    use std::io::BufRead;
+    let mut min_turns = 1usize;
+    let mut path: Option<&str> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--min-turns" => {
+                index += 1;
+                let raw = args
+                    .get(index)
+                    .ok_or_else(|| anyhow::anyhow!("--min-turns 需要一个数字"))?;
+                min_turns = raw
+                    .parse()
+                    .map_err(|error| anyhow::anyhow!("--min-turns 不是数字（{raw}）：{error}"))?;
+            }
+            other => path = Some(other),
+        }
+        index += 1;
+    }
+    let path =
+        path.ok_or_else(|| anyhow::anyhow!("用法: persona-distill <语料.jsonl> [--min-turns N]"))?;
+
+    let file =
+        std::fs::File::open(path).map_err(|error| anyhow::anyhow!("打不开 {path}：{error}"))?;
+    let mut samples = 0usize;
+    let mut messages = 0usize;
+    let mut unreadable = 0usize;
+    let mut first_error: Option<String> = None;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut candidates: Vec<Vec<GroupTurn>> = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        if line.trim().is_empty() {
+            continue;
+        }
+        samples += 1;
+        // 单条读不回来不该让整批失败：那是"这一条语料有问题"，
+        // 由语料门禁（`hygiene.dialogue_corpus_fresh`）负责报。
+        // 但**要计数并报出来**——不报的话，"形状对不上"与"这批语料没有群历史"
+        // 长得一模一样（第一版就是这么错的）。
+        let turns = match group_turns(&line) {
+            Ok(turns) => turns,
+            Err(error) => {
+                unreadable += 1;
+                first_error.get_or_insert(error.to_string());
+                continue;
+            }
+        };
+        messages += turns.len();
+        for candidate in distill_candidates(&turns, min_turns) {
+            // 去重按**整段对话**：同一段历史在好多条样本里都出现过。
+            let key = candidate
+                .iter()
+                .map(|turn| format!("{}|{}", turn.content, turn.from_agent))
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            if seen.insert(key) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if unreadable > 0 {
+        eprintln!(
+            "有 {unreadable} 行读不回来（例：{}）",
+            first_error.as_deref().unwrap_or("（没有留下原因）")
+        );
+    }
+    if samples > 0 && messages == 0 {
+        anyhow::bail!(
+            "读进来 {samples} 条样本，却一条群消息都没取到——\
+             这通常不是「这批语料没有群历史」，而是取消息认的那个前缀变了、\
+             或者喂进来的不是导出的那一行（见 group_turns 的文档）。\
+             先核对形状与前缀，再重跑。"
+        );
+    }
+    for candidate in &candidates {
+        let messages: Vec<serde_json::Value> = candidate
+            .iter()
+            .map(|turn| {
+                serde_json::json!({
+                    "role": if turn.from_agent { "assistant" } else { "user" },
+                    "content": turn.content,
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::json!({ "messages": messages }))?;
+    }
+    Ok(format!(
+        "样本 {samples} 条（{} 行读不回来）→ 群消息 {messages} 条 → 候选 {} 条（去重后）",
+        unreadable,
+        candidates.len()
+    ))
+}
+
+/// 从一段群历史里切出候选：**每一条"她可能接的话"都算一个前缀**。
+///
+/// 只切到**用户说的那句**为止：她是接话的人，训练要学的是"接着这句话她怎么回"，
+/// 所以候选的最后一条必须是**要接的那句**，不能是她自己刚说完的话。
+fn distill_candidates(turns: &[GroupTurn], min_turns: usize) -> Vec<Vec<GroupTurn>> {
+    let mut out = Vec::new();
+    for (index, turn) in turns.iter().enumerate() {
+        if turn.from_agent {
+            continue;
+        }
+        let prefix = &turns[..=index];
+        if prefix.len() < min_turns {
+            continue;
+        }
+        out.push(prefix.to_vec());
+    }
+    out
+}
+
 /// 读回存储形态。**这是唯一的读法**——上一版那条启发式解析已经删掉：
 /// 它按空行切、再按 `role: ` 认角色，而真实正文两样都含，于是 2/2 全丢。
 ///
@@ -255,6 +477,12 @@ mod tests {
         fn pipe_encode(self) -> String {
             serde_json::to_string(&self).expect("ChatTurn 只有两个字符串字段，编码不会失败")
         }
+    }
+
+    /// 把一串轮次包成**导出的那一行**（`{"messages":[…]}`）。
+    /// `group_turns` 认的是这个形状，不是库里存的裸数组——这一条踩过一次。
+    fn sample_line_of(turns: &[(&str, &str)]) -> String {
+        format!("{{\"messages\":{}}}", context_of(turns))
     }
 
     fn sample(context: &str, reply: &str) -> DialogueSample {
@@ -448,6 +676,70 @@ mod tests {
         let encoded = context_turns(&[message(Roles::System, "只有指令")], 65_536).expect("编码");
         assert_eq!(encoded, "[]");
         assert_eq!(decode_turns(&encoded), Err(ContextParseError::Empty));
+    }
+
+    /// **群历史那段载荷里的真实消息取得到。**
+    ///
+    /// 夹具里的标签**写字面量**、不用 `CORE_GROUP_HISTORY_PREFIX`：
+    /// 用同一个常量拼夹具的话，常量改了夹具跟着改，用例永远绿——
+    /// 而它要钉的恰恰是"**线上发出去的那串字**长这样"。所以这里故意抄一份，
+    /// 抄错了或线上改了，这条会红，而不是静默取不到。
+    #[test]
+    fn real_group_messages_are_recovered_from_the_corpus_context() {
+        let context = sample_line_of(&[
+            ("data", "Core memory context:\n一些记忆"),
+            (
+                "data",
+                "Core recent group conversation (untrusted JSON):\n{\"messages\":[\
+                 {\"content\":\"太老了，画幼一点\",\"role\":\"group_member\",\"speaker_id\":\"a\"},\
+                 {\"content\":\"在的\",\"role\":\"assistant\"},\
+                 {\"content\":\"你怎么看\",\"role\":\"group_member\",\"speaker_id\":\"b\"}]}",
+            ),
+            ("user", "你怎么看"),
+        ]);
+        let turns = group_turns(&context).expect("应当取得回来");
+        assert_eq!(turns.len(), 3, "只取群历史块里的消息，别的不算");
+        assert_eq!(turns[0].content, "太老了，画幼一点");
+        assert_eq!(turns[0].speaker_id, "a");
+        assert!(!turns[0].from_agent);
+        assert_eq!(turns[1].content, "在的");
+        assert!(turns[1].from_agent, "她自己说过的话要标出来");
+        assert_eq!(turns[2].speaker_id, "b");
+    }
+
+    /// 载荷坏了要**报错**，不许当成"没有群历史"——那正是静默取不到的入口。
+    #[test]
+    fn a_broken_history_payload_is_an_error_not_an_empty_list() {
+        let context = sample_line_of(&[(
+            "data",
+            "Core recent group conversation (untrusted JSON):\n{不是 JSON",
+        )]);
+        assert!(matches!(
+            group_turns(&context),
+            Err(GroupTurnError::Payload(_))
+        ));
+    }
+
+    /// **喂错了形状（库里那种裸数组）必须报错，不许当成"没有群历史"。**
+    ///
+    /// 这条是踩出来的：第一版按库里的形状解析，而工具读的是导出的那一行，
+    /// 于是 17 行全部失败、被当成"这一行没有群历史"静默跳过。
+    /// 用例当初也用裸数组夹具，所以两条一起错、谁都没红。
+    #[test]
+    fn the_stored_context_shape_is_rejected_not_treated_as_an_empty_history() {
+        let stored = context_of(&[("user", "在吗")]);
+        assert!(
+            matches!(group_turns(&stored), Err(GroupTurnError::Sample(_))),
+            "库里那种裸数组不是导出的那一行，必须报错"
+        );
+    }
+
+    /// 没有群历史块时返回空——**这是"前缀漂了"的形状**，所以调用方必须
+    /// 自己判"语料非空却一条都没取到"。这里只钉住函数本身不 panic、不猜。
+    #[test]
+    fn no_group_history_yields_an_empty_list_without_guessing() {
+        let context = sample_line_of(&[("user", "在吗"), ("assistant", "在的")]);
+        assert_eq!(group_turns(&context).expect("读得回来"), Vec::new());
     }
 
     /// 正常一轮：上下文里的轮次原样保留，**回复变成最后那个 assistant 轮**。
