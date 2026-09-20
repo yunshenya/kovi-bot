@@ -381,6 +381,49 @@ D3 只读巡检（**集合相等**）。
 
 ---
 
+### 9.21 训练工具装上了，而且**和我们的导出格式是对齐的**（2026-09-20）
+
+§9.20 量出"没有能用的训练工具"，用户拍板"装 mlx-lm + 下 HF 底模"。
+工具这一半已经落地并验证：
+
+```
+~/models/venv  （**在仓库外**，不往项目里塞 Python 依赖）
+mlx-lm 0.29.1 / mlx 0.29.3 / transformers 4.57.6，Python 3.9.6
+```
+
+`python -m mlx_lm.lora --help` 确认它**真的能训**：有 `--train`、
+`--fine-tune-type {lora,dora,full}`、`--data`、`--mask-prompt`、`--max-seq-length`。
+
+#### 最要紧的一条：格式不用转
+
+`mlx_lm.lora --data` 要一个装着 `{train,valid,test}.jsonl` 的目录，
+而它读的 chat 格式是（`venv/.../mlx_lm/tuner/datasets.py:41`）：
+
+> A dataset for chat data in the format of `{"messages": [...]}`
+
+**这正是 `corpus_export::export_jsonl` 已经在产的形状。** 也就是说这条链路是通的：
+
+```
+GET /api/corpus/export  →  {"messages":[…]} 每行一条
+                        →  切成 train / valid / test 三个 jsonl
+                        →  mlx_lm.lora --train --data <dir> --mask-prompt
+```
+
+`--mask-prompt` 是关键的一档：**只对回复算 loss、不对那 12 KB 上下文算**——
+人格要学的是"她怎么说话"，不是"怎么复述群聊"。
+
+**这条对齐是量出来的，不是推断的**：先去读了 `datasets.py` 里 chat 数据集的
+期望键名，再对照我们导出的形状。
+
+#### 没做
+
+- **还没下 HF 底模**（磁盘上只有 GGUF，mlx 要 safetensors）。
+- **还没造蒸馏数据**（§9.20 用户选的那个方向），所以**一次训练都还没跑过**。
+- 装的是本机工具链，**不是项目依赖**：仓库里没有加任何 Python 依赖，
+  也没有改 `Cargo.toml`。
+
+---
+
 ### 9.20 "人格进权重"这条路，两个前置条件都还没有：训练工具、以及数据量（2026-09-20）
 
 §9.18 定了"推理放 GPU 机器"，于是我把第 2 步的另一半——**训练**——也按同一套办：
