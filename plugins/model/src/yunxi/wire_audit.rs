@@ -78,6 +78,12 @@ pub(super) fn ddl() -> String {
 
 /// 附加式迁移：老库补三列。与记忆表的 `subject`/`tags` 同一做法——
 /// `ADD COLUMN IF NOT EXISTS` + 可空/默认值，对已有行无破坏，部署顺序不敏感。
+/// 未识别正文摘录的字符上限。
+///
+/// 摘录只为**指出是哪一段**，不是留档：够认出"哦，是那句"就行。
+/// 太长会把日志刷成一片正文，而那是另一种没人看。
+pub(super) const UNKNOWN_SAMPLE_CHARS: usize = 120;
+
 pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_count INTEGER NOT NULL DEFAULT 0",
@@ -104,6 +110,15 @@ pub(super) struct WireAudit {
     /// 未识别的 system 消息条数与字节数。
     pub unknown_system_count: u16,
     pub unknown_system_bytes: u32,
+    /// **那段没人认领的 system 正文的开头**（有上限，见 [`UNKNOWN_SAMPLE_CHARS`]）。
+    ///
+    /// 为什么不落库、只在日志里用：这张表的纪律是"只存指纹与计数"，这里不破例。
+    /// 但它必须存在——否则门禁红了只会说"有 47 字节没人认领"，
+    /// 而**排查的人拿不到任何线索**，只能把整条链路重新读一遍。
+    ///
+    /// 摘录 system 正文不涉及用户内容：system 那一段全是宿主自己写的，
+    /// 用户的话在 `user`/`data` 角色里，而这里只取判定为"没人认领"的 system。
+    pub unknown_system_sample: Option<String>,
     pub fingerprint: String,
     pub message_count: u16,
     pub total_bytes: u32,
@@ -113,6 +128,17 @@ pub(super) struct WireAudit {
     pub assistant_count: u16,
     pub persona_present: bool,
     pub persona_bytes: u32,
+}
+
+/// 摘录一段正文的开头：按**字符**截（不是字节——中文按字节切会切出半个字），
+/// 并把换行压成空格，免得日志里一段正文占好几行。
+fn bounded_sample(content: &str) -> String {
+    let flattened = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut sample: String = flattened.chars().take(UNKNOWN_SAMPLE_CHARS).collect();
+    if flattened.chars().count() > UNKNOWN_SAMPLE_CHARS {
+        sample.push('…');
+    }
+    sample
 }
 
 /// 账本识别：这条 system 消息里**出现了哪些承载点** + **多少字节没人认领**。
@@ -283,6 +309,7 @@ pub(super) fn inspect(
     let mut known_instructions: Vec<String> = Vec::new();
     let mut unknown_system_count: u16 = 0;
     let mut unknown_system_bytes: u32 = 0;
+    let mut unknown_system_sample: Option<String> = None;
     // 与 `insert_persona_context` 对齐：它落进 wire 的是 trim 过的人格，
     // 这里不 trim 的话 `contains` 会因为首尾空白而漏判。
     let persona = persona.trim();
@@ -314,6 +341,11 @@ pub(super) fn inspect(
                     if uncovered > 0 {
                         unknown_system_count = unknown_system_count.saturating_add(1);
                         unknown_system_bytes = unknown_system_bytes.saturating_add(uncovered);
+                        // 只留**第一条**：一次请求里出现多段未识别正文时，
+                        // 第一条通常就是漏登记的那条；全列出来反而看不清。
+                        if unknown_system_sample.is_none() {
+                            unknown_system_sample = Some(bounded_sample(&message.content));
+                        }
                     }
                 }
             }
@@ -331,6 +363,7 @@ pub(super) fn inspect(
         known_instructions,
         unknown_system_count,
         unknown_system_bytes,
+        unknown_system_sample,
         fingerprint: fingerprint
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -683,9 +716,52 @@ mod tests {
         );
         assert_eq!(audit.unknown_system_count, 1, "只有真没人认领的那条算未知");
         assert_eq!(audit.unknown_system_bytes as usize, tail.len());
+        // 光有"1 段 / 47 字节"排查不了任何事：必须看得出**是哪一段**。
+        assert_eq!(
+            audit.unknown_system_sample.as_deref(),
+            Some(tail),
+            "摘录要指向真没人认领的那条，不能是人格、也不能是登记过的"
+        );
         assert!(audit.persona_present, "人格在场要如实记");
         // 未识别的字节**不计入**已知标签；两个数一起看才说明问题。
         assert_eq!(audit.system_count, 5);
+    }
+
+    /// **摘录是有上限的，且不按字节切。**
+    ///
+    /// 两个理由各有一条断言：上限是"别把日志刷成一片正文"，
+    /// 按字符是"别把中文字切成半个"——后者只会在中文上现形，
+    /// 而线上那一段全是中文。
+    #[test]
+    fn the_sample_is_bounded_and_never_splits_a_character() {
+        let limit = super::UNKNOWN_SAMPLE_CHARS;
+        let long: String = "字".repeat(limit + 50);
+        let sample = super::bounded_sample(&long);
+        assert_eq!(
+            sample.chars().count(),
+            limit + 1,
+            "超长只能留 {} 个字，末尾那个是省略号",
+            limit
+        );
+        assert!(sample.ends_with('…'), "截断了就要看得出来被截断了");
+        assert_eq!(
+            sample.chars().take(limit).collect::<String>(),
+            "字".repeat(limit),
+            "留下的必须是开头那几个字"
+        );
+
+        let exact = "字".repeat(limit);
+        assert_eq!(
+            super::bounded_sample(&exact),
+            exact,
+            "刚好到上限不算被截断，不该多一个省略号"
+        );
+
+        // 换行会被压成空格：一段正文横在日志里就没法看了。
+        assert_eq!(
+            super::bounded_sample("第一行\n\n第二行\t第三行"),
+            "第一行 第二行 第三行"
+        );
     }
 
     /// **语料里不许出现宿主指令。**

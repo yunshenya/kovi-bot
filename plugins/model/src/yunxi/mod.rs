@@ -1679,6 +1679,21 @@ pub(crate) async fn record_wire_audit(
     let config = crate::config::get();
     let persona = config.prompt().persona();
     let audit = wire_audit::inspect(messages, persona, core_model::host_instruction_catalogue());
+    // **未登记正文 = 我们自己写漏了**：system 那一段全是宿主写的，用户的话在别的角色里。
+    // 门禁要到下一次维护循环才红，而那时离出错的那次请求已经很远；
+    // 这里当场打一条，把"哪一段"直接抬到日志面上——
+    // 只有计数的话，排查的人拿不到任何线索，只能把整条链路重读一遍。
+    if audit.unknown_system_count > 0 {
+        eprintln!(
+            "[WARN] 线上报文里有 {} 段未登记的 system 正文（共 {} 字节），头一段是：{}",
+            audit.unknown_system_count,
+            audit.unknown_system_bytes,
+            audit
+                .unknown_system_sample
+                .as_deref()
+                .unwrap_or("（这次没留摘录）")
+        );
+    }
     wire_audit::append(pool, chrono::Utc::now(), purpose, &audit)
         .await
         .map_err(|error| error.to_string())
