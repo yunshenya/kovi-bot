@@ -1661,7 +1661,7 @@ pub(crate) async fn record_wire_audit(
     // 配置是个临时值，先落成绑定再借用（`prompt().persona()` 的寿命只到语句末）。
     let config = crate::config::get();
     let persona = config.prompt().persona();
-    let audit = wire_audit::inspect(messages, persona);
+    let audit = wire_audit::inspect(messages, persona, core_model::host_instruction_catalogue());
     wire_audit::append(pool, chrono::Utc::now(), purpose, &audit)
         .await
         .map_err(|error| error.to_string())

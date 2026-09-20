@@ -29,6 +29,16 @@ use sqlx_postgres::PgPool;
 /// 表名。
 pub(super) const TABLE: &str = "yunxi_wire_audits";
 
+/// **生成式承载点**：标签 → 固定开头。开头之后跟的是拼出来的数据
+/// （目前只有唱歌模板表），那部分没有常量可登记，所以识别时整段算作该承载点。
+///
+/// 与 `host_instruction_catalogue` 分开，是因为两者语义不同：
+/// 账本里的条目是"这段字节就是这条指令"，这里是"从这里开始，后面是它的数据"。
+pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 1] = [(
+    "sing_templates",
+    crate::yunxi::core_model::SING_TEMPLATES_PREFIX,
+)];
+
 /// 建表语句。`purpose` 说明这是哪条链路的请求（普通回合 / 工具回合 / 反思……）。
 pub(super) fn ddl() -> String {
     format!(
@@ -50,6 +60,14 @@ pub(super) fn ddl() -> String {
     )
 }
 
+/// 附加式迁移：老库补三列。与记忆表的 `subject`/`tags` 同一做法——
+/// `ADD COLUMN IF NOT EXISTS` + 可空/默认值，对已有行无破坏，部署顺序不敏感。
+pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_bytes INTEGER NOT NULL DEFAULT 0",
+];
+
 /// 保留期清理用的时间索引，以及"按用途看变化"的索引。
 pub(super) const INDEXES: [&str; 2] = [
     "CREATE INDEX IF NOT EXISTS yunxi_wire_audits_retention_idx
@@ -61,6 +79,15 @@ pub(super) const INDEXES: [&str; 2] = [
 /// 一次请求的形状（不含正文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WireAudit {
+    /// 这次请求里出现了哪些**已知的宿主指令承载点**（标签，不是正文）。
+    ///
+    /// 这是"提示词退役"唯一的进度量尺：标签在减少就是真的在退役；
+    /// 而"未识别的 system 正文"是它的反面证据——要么漏登记，要么真有一份
+    /// 没人管的指令。
+    pub known_instructions: Vec<String>,
+    /// 未识别的 system 消息条数与字节数。
+    pub unknown_system_count: u16,
+    pub unknown_system_bytes: u32,
     pub fingerprint: String,
     pub message_count: u16,
     pub total_bytes: u32,
@@ -72,15 +99,106 @@ pub(super) struct WireAudit {
     pub persona_bytes: u32,
 }
 
+/// 账本识别：这条 system 消息里**出现了哪些承载点** + **多少字节没人认领**。
+///
+/// 两条语义都是被真实 wire 逼出来的，不是口味问题：
+///
+/// 1. **包含匹配，不是前缀匹配。** 线上 system 消息是拼出来的：
+///    `core_plain_turn_instruction` 把正文契约、语音、唱歌、贴纸、状态候选接成一条，
+///    `with_chat_style` 又把口语化契约接在后面。按前缀只能认出排第一的那个，
+///    后面几个再活跃也永远不会出现在账上——审计会持续少报，而少报看起来像"在退役"。
+/// 2. **未识别字节按区间并集算。** 若用"整条命中就算已知"，往一条已登记的指令后面
+///    续一段没人管的正文，审计会一声不响地把它算成已知。逐条覆盖再取并集，
+///    剩下的才是真正没人认领的字节。
+///
+/// 返回的标签未排序去重，调用方负责。
+fn classify(content: &str, catalogue: &[(&'static str, &'static str)]) -> (Vec<&'static str>, u32) {
+    let mut labels: Vec<&'static str> = Vec::new();
+    let mut covered = vec![false; content.len()];
+    for (label, text) in catalogue {
+        if text.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        let mut appeared = false;
+        while cursor < content.len() {
+            // `find` 返回的一定是字符边界，所以下面的切片不会在 UTF-8 中间断字。
+            let Some(offset) = content[cursor..].find(text) else {
+                break;
+            };
+            let start = cursor + offset;
+            let end = start + text.len();
+            covered[start..end].fill(true);
+            appeared = true;
+            cursor = end;
+        }
+        if appeared {
+            labels.push(label);
+        }
+    }
+    // 生成式段落（唱歌模板表）后面接的是拼出来的数据，而数据没有常量可以登记。
+    // 把它后面直到**下一个承载点之前**的字节也算作它的一部分；否则每次下发模板
+    // 都会报一笔"没人认领的正文"，那是假信号，会把真信号淹掉。
+    for (_, prefix) in GENERATED_CARRIER_PREFIXES {
+        if prefix.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        while cursor < content.len() {
+            let Some(offset) = content[cursor..].find(prefix) else {
+                break;
+            };
+            let start = cursor + offset;
+            let after_prefix = start + prefix.len();
+            // 从**前缀之后**开始找下一个承载点的开头——前缀自己就是被覆盖的，
+            // 从 start 开始找会立刻命中它自己，于是这段数据永远吸收不进来。
+            let end = (after_prefix..content.len())
+                .find(|index| covered[*index])
+                .unwrap_or(content.len());
+            if end > start {
+                covered[start..end].fill(true);
+            }
+            cursor = after_prefix;
+        }
+    }
+    // 只算**整字**都没被覆盖、且不是空白的字符：拼接处会有 `\n\n` 这类分隔符
+    // （`with_chat_style` 就插了两个换行），把它们算成"没人认领的正文"会让每一次
+    // 请求都背上一笔假未知，把真信号淹掉。
+    // 求和的是 `len_utf8()` 不是字符个数：这一列叫 `unknown_system_bytes`，
+    // 中文一个字三字节，按个数记会小两倍，跟 `total_bytes` 没法对账。
+    let uncovered: usize = content
+        .char_indices()
+        .filter(|(offset, character)| {
+            let end = offset + character.len_utf8();
+            !character.is_whitespace() && covered[*offset..end].iter().all(|byte| !*byte)
+        })
+        .map(|(_, character)| character.len_utf8())
+        .sum();
+    (labels, u32::try_from(uncovered).unwrap_or(u32::MAX))
+}
+
 /// 对最终消息序列取证。
 ///
 /// `persona` 传当前配置里的那一份：模块只回答"它在不在、多少字节"，
 /// **不判断该不该在**——那是验收的事。
-pub(super) fn inspect(messages: &[BotMemory], persona: &str) -> WireAudit {
+///
+/// `catalogue` 是宿主指令承载点账本（标签 → 文本）。识别按**包含**匹配，
+/// 未识别字节按**区间并集**算——两者的理由见 [`classify`]。
+pub(super) fn inspect(
+    messages: &[BotMemory],
+    persona: &str,
+    catalogue: &[(&'static str, &'static str)],
+) -> WireAudit {
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let (mut system, mut user, mut data, mut assistant) = (0u16, 0u16, 0u16, 0u16);
     let mut persona_present = false;
+    let mut known_instructions: Vec<String> = Vec::new();
+    let mut unknown_system_count: u16 = 0;
+    let mut unknown_system_bytes: u32 = 0;
+    // 与 `insert_persona_context` 对齐：它落进 wire 的是 trim 过的人格，
+    // 这里不 trim 的话 `contains` 会因为首尾空白而漏判。
+    let persona = persona.trim();
     for message in messages {
         // 角色与内容一起进哈希：同一段文字换个角色是另一份请求。
         hasher.update(role_label(&message.role).as_bytes());
@@ -89,7 +207,29 @@ pub(super) fn inspect(messages: &[BotMemory], persona: &str) -> WireAudit {
         hasher.update([0x1e]);
         total_bytes += message.content.len() as u64;
         match &message.role {
-            Roles::System => system = system.saturating_add(1),
+            Roles::System => {
+                system = system.saturating_add(1);
+                // 人格那条 system **不算未知**：它自己有 `persona_present` /
+                // `persona_bytes` 两个专门字段（`insert_persona_context` 落进 wire 的
+                // 就是配置原文）。若也算进未知，每次请求都会背上一条假未知，
+                // 真正该盯的数（漏登记的指令）就被淹掉了。
+                if !persona.is_empty() && message.content == persona {
+                    // 它就是人格本身，跳过账本识别。
+                } else {
+                    let (labels, uncovered) = classify(&message.content, catalogue);
+                    for label in labels {
+                        if !known_instructions.iter().any(|known| known == label) {
+                            known_instructions.push(label.to_owned());
+                        }
+                    }
+                    // 只有**真的存在没人认领的字节**才算一条未知消息：
+                    // 一条已登记指令后面被续了一段没登记的正文，也要能看见。
+                    if uncovered > 0 {
+                        unknown_system_count = unknown_system_count.saturating_add(1);
+                        unknown_system_bytes = unknown_system_bytes.saturating_add(uncovered);
+                    }
+                }
+            }
             Roles::User => user = user.saturating_add(1),
             Roles::Data => data = data.saturating_add(1),
             Roles::Assistant => assistant = assistant.saturating_add(1),
@@ -99,7 +239,11 @@ pub(super) fn inspect(messages: &[BotMemory], persona: &str) -> WireAudit {
         }
     }
     let fingerprint: [u8; 32] = hasher.finalize().into();
+    known_instructions.sort();
     WireAudit {
+        known_instructions,
+        unknown_system_count,
+        unknown_system_bytes,
         fingerprint: fingerprint
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -131,6 +275,9 @@ fn role_label(role: &Roles) -> &'static str {
 /// 建表（幂等）。
 pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
     query(&ddl()).execute(pool).await?;
+    for statement in COLUMN_MIGRATIONS {
+        query(statement).execute(pool).await?;
+    }
     for statement in INDEXES {
         query(statement).execute(pool).await?;
     }
@@ -148,8 +295,9 @@ pub(super) async fn append(
         "INSERT INTO {TABLE} (
             occurred_at, purpose, fingerprint, message_count, total_bytes,
             system_count, user_count, data_count, assistant_count,
-            persona_present, persona_bytes
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
+            persona_present, persona_bytes,
+            known_instructions, unknown_system_count, unknown_system_bytes
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"
     ))
     .bind(occurred_at)
     .bind(purpose.to_owned())
@@ -162,6 +310,9 @@ pub(super) async fn append(
     .bind(i32::from(audit.assistant_count))
     .bind(audit.persona_present)
     .bind(i32::try_from(audit.persona_bytes).unwrap_or(i32::MAX))
+    .bind(audit.known_instructions.clone())
+    .bind(i32::from(audit.unknown_system_count))
+    .bind(i32::try_from(audit.unknown_system_bytes).unwrap_or(i32::MAX))
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -207,15 +358,15 @@ mod tests {
             message(Roles::System, persona),
             message(Roles::User, "在吗"),
         ];
-        let first = inspect(&base, persona);
-        let again = inspect(&base, persona);
+        let first = inspect(&base, persona, &[]);
+        let again = inspect(&base, persona, &[]);
         assert_eq!(first.fingerprint, again.fingerprint, "同样的输入必须同值");
 
         let mut with_extra = base.clone();
         with_extra.push(message(Roles::System, "新增的一条指令"));
         assert_ne!(
             first.fingerprint,
-            inspect(&with_extra, persona).fingerprint,
+            inspect(&with_extra, persona, &[]).fingerprint,
             "多一条消息必须换指纹"
         );
 
@@ -225,14 +376,14 @@ mod tests {
         ];
         assert_ne!(
             first.fingerprint,
-            inspect(&edited, persona).fingerprint,
+            inspect(&edited, persona, &[]).fingerprint,
             "改一个字必须换指纹"
         );
 
         let role_flipped = vec![message(Roles::User, persona), message(Roles::User, "在吗")];
         assert_ne!(
             first.fingerprint,
-            inspect(&role_flipped, persona).fingerprint,
+            inspect(&role_flipped, persona, &[]).fingerprint,
             "同一段文字换个角色是另一份请求"
         );
     }
@@ -248,7 +399,7 @@ mod tests {
             message(Roles::Data, "外部资料"),
             message(Roles::Assistant, "在的"),
         ];
-        let audit = inspect(&messages, persona);
+        let audit = inspect(&messages, persona, &[]);
         assert_eq!(audit.message_count, 5);
         assert_eq!(audit.system_count, 2);
         assert_eq!(audit.user_count, 1);
@@ -263,7 +414,7 @@ mod tests {
 
         // 人格不在场时如实记 false——这一格正是"提示词退役"要看的那个数。
         let without = vec![message(Roles::User, "在吗")];
-        let audit = inspect(&without, persona);
+        let audit = inspect(&without, persona, &[]);
         assert!(!audit.persona_present);
         assert_eq!(
             audit.persona_bytes as usize,
@@ -297,12 +448,26 @@ mod tests {
                 initialize_schema(&pool).await.expect("should initialize");
 
                 let persona = "你叫芸汐。";
+                // 三条 system：人格（走自己的字段）、一条登记过的、一条没登记的。
+                // 三列新字段（标签 / 未识别条数 / 未识别字节）都必须真的进得了库。
+                let registered = "登记过的指令";
+                let unregistered = "一段没人登记的系统指令";
+                let catalogue: &[(&'static str, &'static str)] = &[("marker", registered)];
                 let purpose = format!("test-{}", uuid::Uuid::new_v4().simple());
                 let messages = vec![
                     message(Roles::System, persona),
+                    message(Roles::System, registered),
+                    message(Roles::System, unregistered),
                     message(Roles::User, "在吗"),
                 ];
-                let audit = inspect(&messages, persona);
+                let audit = inspect(&messages, persona, catalogue);
+                assert_eq!(audit.known_instructions, vec!["marker".to_owned()]);
+                assert_eq!(audit.unknown_system_count, 1, "只有那条没登记的算未知");
+                assert_eq!(
+                    audit.unknown_system_bytes as usize,
+                    unregistered.len(),
+                    "未识别字节要按字节算，不是按字数"
+                );
                 let now = Utc::now();
                 assert_eq!(
                     append(&pool, now, &purpose, &audit).await.expect("append"),
@@ -311,18 +476,40 @@ mod tests {
 
                 let row = query(
                     "SELECT fingerprint, message_count, system_count, user_count, \
-                     persona_present, persona_bytes FROM yunxi_wire_audits WHERE purpose = $1",
+                     persona_present, persona_bytes, known_instructions, \
+                     unknown_system_count, unknown_system_bytes \
+                     FROM yunxi_wire_audits WHERE purpose = $1",
                 )
                 .bind(purpose.clone())
                 .fetch_one(&pool)
                 .await
                 .expect("should read the audit row");
                 assert_eq!(row.get::<String, _>("fingerprint"), audit.fingerprint);
-                assert_eq!(row.get::<i32, _>("message_count"), 2);
-                assert_eq!(row.get::<i32, _>("system_count"), 1);
+                assert_eq!(row.get::<i32, _>("message_count"), 4);
+                assert_eq!(row.get::<i32, _>("system_count"), 3);
                 assert_eq!(row.get::<i32, _>("user_count"), 1);
                 assert!(row.get::<bool, _>("persona_present"), "人格在场要如实记");
                 assert_eq!(row.get::<i32, _>("persona_bytes") as usize, persona.len());
+                // 新增三列：TEXT[] 的绑定与读回最容易在类型上出错（INTEGER vs BIGINT、
+                // 数组元素类型），所以这三条断言就是这一格的网。
+                assert_eq!(
+                    row.get::<Vec<String>, _>("known_instructions"),
+                    audit.known_instructions,
+                    "已识别标签要按数组原样读回"
+                );
+                assert_eq!(
+                    row.get::<i32, _>("unknown_system_count") as u16,
+                    audit.unknown_system_count
+                );
+                assert_eq!(
+                    row.get::<i32, _>("unknown_system_bytes") as u32,
+                    audit.unknown_system_bytes
+                );
+                assert_eq!(
+                    row.get::<i32, _>("unknown_system_bytes") as usize,
+                    unregistered.len(),
+                    "未识别字节要如实落库"
+                );
 
                 // 保留期 0 = 不清理。
                 assert_eq!(prune(&pool, now, 0).await.expect("noop"), 0);
@@ -345,6 +532,75 @@ mod tests {
             });
     }
 
+    /// **识别是"包含"，不是"前缀"**：线上 system 消息是拼出来的。
+    ///
+    /// `core_plain_turn_instruction` 把正文契约、语音、唱歌、贴纸、状态候选接成一条，
+    /// `with_chat_style` 又把口语化契约接在后面。前缀匹配只能认出排第一的那个，
+    /// 其余几个再活跃也永远不上账——而**少报看起来正好像"已经退役"**。
+    #[test]
+    fn classify_reports_every_carrier_inside_a_composed_message() {
+        let catalogue: &[(&'static str, &'static str)] =
+            &[("alpha", "甲指令"), ("beta", "乙指令"), ("gamma", "丙指令")];
+        // 真实形状：常量直接接常量，`with_chat_style` 会在中间插两个换行。
+        let composed = "甲指令\n\n乙指令";
+        let (labels, uncovered) = super::classify(composed, catalogue);
+        assert!(labels.contains(&"alpha"), "排第一的要在场");
+        assert!(
+            labels.contains(&"beta"),
+            "被拼在后面的也要在场，否则审计会持续少报"
+        );
+        assert!(!labels.contains(&"gamma"), "没出现的不能凭空记上");
+        assert_eq!(uncovered, 0, "拼接处那两个换行不算没人认领的正文");
+    }
+
+    /// **往已登记指令后面续一段没登记的正文，必须被算出来。**
+    ///
+    /// 若按"整条命中就算已知"，这段尾巴会被静默吞掉——而它恰恰是最该看见的东西
+    /// （有人往提示词里加了新指令却忘了登记）。所以未识别字节按**区间并集**算。
+    #[test]
+    fn unregistered_prose_appended_to_a_known_instruction_is_not_masked() {
+        let catalogue: &[(&'static str, &'static str)] = &[("alpha", "甲指令")];
+        let tail = "这段没人登记";
+        let (labels, uncovered) = super::classify(&format!("甲指令{tail}"), catalogue);
+        assert_eq!(labels, vec!["alpha"]);
+        assert_eq!(uncovered as usize, tail.len(), "只该算没人认领的那一段");
+    }
+
+    /// **人格那条 system 不算未知，且未识别只按"真没人认领"记。**
+    ///
+    /// 人格有自己两个字段；若把它也算进未知，每次请求都会背一条假未知，
+    /// 真正该盯的数（漏登记的指令）就被淹掉了。
+    #[test]
+    fn inspect_skips_the_persona_and_counts_only_uncovered_bytes() {
+        let persona = "你叫芸汐。";
+        // 线上 system 消息装的是**完整的指令常量**，数据走 `Roles::Data`。
+        // 夹具用半截文本会凭空造出"未识别字节"，那等于把测试变成自证。
+        let greeting = "你好，我是芸汐。";
+        let rules = "规则如下：只答被问到的，不额外展开。";
+        let catalogue: &[(&'static str, &'static str)] =
+            &[("greeting", greeting), ("rules", rules)];
+        let tail = "一段没人登记的系统指令";
+        let messages = vec![
+            message(Roles::System, persona), // 人格：不算未知
+            message(Roles::System, greeting),
+            message(Roles::System, rules),
+            message(Roles::System, rules), // 同一条出现两次只记一次标签
+            message(Roles::System, tail),  // 完全没登记
+            message(Roles::User, "你好，我是用户"), // user 不参与识别
+        ];
+        let audit = inspect(&messages, persona, catalogue);
+        assert_eq!(
+            audit.known_instructions,
+            vec!["greeting".to_owned(), "rules".to_owned()],
+            "命中的标签去重且有序"
+        );
+        assert_eq!(audit.unknown_system_count, 1, "只有真没人认领的那条算未知");
+        assert_eq!(audit.unknown_system_bytes as usize, tail.len());
+        assert!(audit.persona_present, "人格在场要如实记");
+        // 未识别的字节**不计入**已知标签；两个数一起看才说明问题。
+        assert_eq!(audit.system_count, 5);
+    }
+
     /// 四个角色各有拼写（穷举 `match`：加一个角色会编译不过，而不是静默换掉历史指纹）。
     #[test]
     fn every_role_has_a_stable_label() {
@@ -353,7 +609,7 @@ mod tests {
         assert_eq!(super::role_label(&Roles::Data), "data");
         assert_eq!(super::role_label(&Roles::Assistant), "assistant");
         // 空消息序列也要给出一个确定的指纹，而不是 panic。
-        let empty: WireAudit = inspect(&[], "x");
+        let empty: WireAudit = inspect(&[], "x", &[]);
         assert_eq!(empty.message_count, 0);
         assert_eq!(empty.fingerprint.len(), 64, "SHA-256 十六进制是 64 个字符");
     }

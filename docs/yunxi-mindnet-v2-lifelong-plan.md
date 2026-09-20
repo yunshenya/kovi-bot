@@ -303,6 +303,7 @@ D3 只读巡检（**集合相等**）。
 | **回放协议**（决策账） | ✅ `96e0398` | `crates/yunxi-core/src/replay.rs` + `plugins/model/src/yunxi/replay_store.rs`（表 `yunxi_turn_replays`）：`policy_version` / `propensity` / `action_set` / 决策标签；**取消的回合不进语料** |
 | **召回账本**（检索账） | ✅ `6ddd4c1` | 表 `yunxi_memory_recalls`：名次 + 四个分量 + 查询 + 候选池 + 策略版本；外键级联（删除屏障靠库） |
 | **上线请求审计**（输入账） | ✅ `d86c876` | `plugins/model/src/yunxi/wire_audit.rs`（表 `yunxi_wire_audits`）：对**真正发出去的**消息序列取 SHA-256 + 形状；**只存指纹与计数、不存正文** |
+| **指令承载点识别**（退役量尺） | ✅ 本提交 | 同表三列：`known_instructions`（这次请求出现了哪些**已登记**的宿主指令）/ `unknown_system_count` / `unknown_system_bytes`。账本 `host_instruction_catalogue()` 30 条。它是"提示词退役"唯一可看的数：**标签在减少才是真退役**，而未识别字节增长是反面证据（漏登记，或真有一份没人管的指令） |
 | **验证器注册表** | ⬜ 未做 | 第 5 步（技能与自主任务）的前置，属 P0 余项 |
 | **指标基线 A1–A6** | ⬜ 未做 | 定义见 [`yunxi-eval-protocol.md`](yunxi-eval-protocol.md) §2；三件日志要先跑一周才有数 |
 
