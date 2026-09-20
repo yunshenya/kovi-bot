@@ -737,11 +737,11 @@ impl PostgresMemoryStore {
         // Read a bounded candidate window before ranking. Fetching only the
         // requested number here lets recency in SQL hide an older, more
         // relevant memory from the merged candidate set.
-        let candidate_limit = memory_candidate_limit(query_input.limit());
         let search_text = normalize_search_text(query_input.text());
         let search_terms = lexical_terms(&search_text);
-        let lexical_limit = i64::try_from(candidate_limit).unwrap_or(128);
-        let total_limit = i64::try_from(candidate_limit.saturating_mul(2)).unwrap_or(256);
+        let limits = candidate_limits(query_input.limit());
+        let lexical_limit = i64::try_from(limits.lexical).unwrap_or(128);
+        let total_limit = i64::try_from(limits.total).unwrap_or(384);
 
         // 语义候选在主查询之前算好：它要先把查询文本编码一次，然后只把命中的 id 传进
         // SQL。这样余弦相似度仍然只算一次、内存里只留 id；同时语义命中的记忆**不受**
@@ -754,7 +754,7 @@ impl PostgresMemoryStore {
                     query_input.scope(),
                     &search_text,
                     minimum,
-                    candidate_limit,
+                    limits.semantic,
                 )
                 .await?
             }
@@ -1007,7 +1007,7 @@ impl PostgresMemoryStore {
         // 维度不一致（换过模型、落库时被截断）的向量必须挑出来说一声：`cosine` 对
         // 长度不同的输入返回 0.0，于是这些记忆只是"永远排不上"，从检索结果里静默消失。
         let mut dimension_mismatches = 0_usize;
-        let mut scored: Vec<(Uuid, f32)> = rows
+        let scored: Vec<(Uuid, f32)> = rows
             .iter()
             .filter_map(|row| {
                 let memory_id: Uuid = row.try_get("memory_id").ok()?;
@@ -1029,13 +1029,7 @@ impl PostgresMemoryStore {
                 query_vector.len()
             );
         }
-        scored.sort_by(|left, right| {
-            right
-                .1
-                .total_cmp(&left.1)
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        Ok(scored)
+        Ok(top_semantic_candidates(scored, limit))
     }
 }
 
@@ -1253,6 +1247,59 @@ fn memory_candidate_limit(limit: usize) -> usize {
     limit.saturating_mul(4).clamp(1, 128)
 }
 
+/// 候选预算：三条取数分支各自的上限，以及外层 `LIMIT`。
+///
+/// # 为什么外层上限必须覆盖**最坏情况**的并集
+///
+/// 主查询是 `(词面按时间) UNION (词面按重要度) UNION (语义)`，外层再
+/// `ORDER BY importance DESC, ... LIMIT total`。**外层的排序不是排名**——
+/// 真正的排名在 Rust 的 `rank_memories` 里，用的是
+/// `(词面 → 语义 → 重要度 → 新鲜度)`。所以外层 `LIMIT` 一旦真的截断，
+/// 被丢掉的是"重要度低"的那些，而设计上重要度只是第三顺位。
+///
+/// 这不是理论风险：语义那支曾经**不截断**（它按相似度排完把整窗都返回，
+/// 窗口可达 500–2000 条），于是并集远超外层上限，外层按重要度一刀切下去——
+/// **嵌入算出来的相似度排名在这一步被销毁**，语义召回退化成
+/// "在重要度靠前的那些里顺便挑几条"。
+///
+/// 所以三条分支各自有界、外层上限等于三者之和：截断永远不会发生，
+/// 外层那个 `ORDER BY` 也就永远只是一句"取数顺序"，不影响结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CandidateLimits {
+    /// 两条词面分支各自的上限。
+    lexical: usize,
+    /// 语义分支的上限。**必须真的用在语义那支上**，否则并集无界。
+    semantic: usize,
+    /// 外层 `LIMIT`：不小于最坏情况并集。
+    total: usize,
+}
+
+fn candidate_limits(limit: usize) -> CandidateLimits {
+    let per_branch = memory_candidate_limit(limit);
+    CandidateLimits {
+        lexical: per_branch,
+        semantic: per_branch,
+        // 两条词面分支 + 一条语义分支：并集最大就是三者相加。
+        total: per_branch.saturating_mul(3),
+    }
+}
+
+/// 语义候选按相似度取前 `limit` 条。
+///
+/// 排序口径与调用方原来的写法逐字一致（相似度降序，同分按 id 升序），
+/// 只是**加上了截断**——见 [`CandidateLimits`] 的文档：不截断的话，
+/// 这一支会灌满并集，外层的按重要度截断会把相似度排名整个抹掉。
+fn top_semantic_candidates(mut scored: Vec<(Uuid, f32)>, limit: usize) -> Vec<(Uuid, f32)> {
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    scored.truncate(limit);
+    scored
+}
+
 fn normalize_search_text(value: &str) -> String {
     value
         .split_whitespace()
@@ -1371,7 +1418,11 @@ fn freshness_score(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> u16 {
 /// **改排序就要改它**：离线评估（IPS / 双稳健）靠它区分"这条记录出自哪套策略"，
 /// 混在一起的数据没法用来评估新策略。P3 换成归一化融合 + 学习型 reranker 之后，
 /// 这里应当改成真正的 bundle 版本指针。
-const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09";
+///
+/// `2026-09` → `2026-09.1`：候选池的规模与语义分支的截断方式变了
+/// （见 [`CandidateLimits`]）。它**不是**排序函数的改动，但会改变"哪些条目进入
+/// 排名"，于是产出的名次序列跟着变——按上面那条判据，这也要换版本。
+const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09.1";
 
 /// 把一次召回变成账本事件。
 ///
@@ -1424,8 +1475,8 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PostgresMemoryStore, RECALL_POLICY_VERSION, memory_candidate_limit, memory_rank,
-        rank_memories, recall_event, text_relevance,
+        PostgresMemoryStore, RECALL_POLICY_VERSION, candidate_limits, memory_candidate_limit,
+        memory_rank, rank_memories, recall_event, text_relevance, top_semantic_candidates,
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -2764,6 +2815,67 @@ mod tests {
         assert_eq!(memory_candidate_limit(8), 32);
         assert_eq!(memory_candidate_limit(32), 128);
         assert_eq!(memory_candidate_limit(usize::MAX), 128);
+    }
+
+    /// **外层 `LIMIT` 必须覆盖最坏情况的并集**，否则它会变成一次按重要度的截断。
+    ///
+    /// 主查询的三条分支各自最多返回 `lexical + lexical + semantic` 行；外层一旦
+    /// 小于这个数，被丢掉的按 `importance DESC` 决定——而设计上重要度只是
+    /// 第三顺位（`memory_rank` 的顺序是词面 → 语义 → 重要度 → 新鲜度）。
+    /// 语义那支曾经不截断，于是这条不变式被违反，相似度排名在外层被整个抹掉。
+    #[test]
+    fn the_outer_limit_covers_the_worst_case_union() {
+        for limit in [0_usize, 1, 2, 8, 32, 100, 1_000, usize::MAX] {
+            let limits = candidate_limits(limit);
+            assert!(
+                limits.total >= limits.lexical * 2 + limits.semantic,
+                "limit={limit} 时外层上限 {} 小于最坏并集 {}——它会按重要度截断",
+                limits.total,
+                limits.lexical * 2 + limits.semantic
+            );
+            assert_eq!(
+                limits.semantic, limits.lexical,
+                "三条分支的预算应当同量级：某一条特别大就会把另外两条挤出去"
+            );
+        }
+    }
+
+    /// **语义候选按相似度截断**，而不是把整窗都交出去。
+    ///
+    /// 这是那次缺陷的直接回归网：不截断时这一支会灌满并集，
+    /// 外层的按重要度截断就把相似度排名抹掉了。
+    #[test]
+    fn semantic_candidates_are_truncated_by_similarity() {
+        let ids: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+        // 相似度与 id 顺序刻意相反：截断必须按相似度，不是按 id。
+        let scored: Vec<(Uuid, f32)> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as f32 / 10.0))
+            .collect();
+
+        let top = top_semantic_candidates(scored.clone(), 3);
+        assert_eq!(top.len(), 3, "必须截断到 limit");
+        // 取到的是相似度最高的三条，且降序。
+        assert_eq!(top[0].0, ids[9]);
+        assert_eq!(top[1].0, ids[8]);
+        assert_eq!(top[2].0, ids[7]);
+
+        // limit 大于候选数时不截断（也不 panic）。
+        assert_eq!(top_semantic_candidates(scored.clone(), 99).len(), 10);
+        // limit 为 0 时给空集。
+        assert!(top_semantic_candidates(scored, 0).is_empty());
+    }
+
+    /// 同分按 id 升序（与改动前的写法逐字一致），否则同一批候选会随哈希顺序换序。
+    #[test]
+    fn semantic_candidates_break_ties_by_id() {
+        let low = Uuid::from_u128(1);
+        let high = Uuid::from_u128(2);
+        let scored = vec![(high, 0.5_f32), (low, 0.5)];
+        let top = top_semantic_candidates(scored, 2);
+        assert_eq!(top[0].0, low, "同分时 id 小的在前");
+        assert_eq!(top[1].0, high);
     }
 
     #[test]
