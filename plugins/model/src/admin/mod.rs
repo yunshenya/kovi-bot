@@ -17,6 +17,7 @@ mod annotation_api;
 mod assets;
 mod auth;
 mod config_api;
+mod corpus_api;
 mod memory_api;
 mod model_api;
 mod model_profiles;
@@ -422,6 +423,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/session", get(auth::session))
         .route("/api/logout", post(auth::logout))
         .route("/api/status", get(status_api::status))
+        .route("/api/corpus/export", get(corpus_api::export))
         .route("/api/system", get(status_api::system))
         .route("/api/config/files", get(config_api::list_files))
         .route(

@@ -328,7 +328,8 @@ jobs:
             yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors \
             yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts \
             yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger \
-            yunxi::dialogue_store::tests::dialogue_samples_round_trip_and_respect_the_retention_window
+            yunxi::dialogue_store::tests::dialogue_samples_round_trip_and_respect_the_retention_window \
+            yunxi::dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact

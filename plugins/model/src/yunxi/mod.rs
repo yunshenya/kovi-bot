@@ -3,11 +3,12 @@ pub(crate) mod autonomous;
 pub(crate) mod bot_state;
 pub(crate) mod bridge;
 mod calibration_store;
-pub(crate) mod core_model;
+mod core_model;
+pub(crate) mod corpus_export;
 pub(crate) mod database;
 pub(crate) mod delivery;
 mod delivery_ledger;
-mod dialogue_store;
+pub(crate) mod dialogue_store;
 pub(crate) mod embedding;
 pub(crate) mod events;
 mod executive_store;
@@ -1713,7 +1714,7 @@ pub(crate) async fn record_dialogue_samples(
             conversation_id,
             turn_id: turn_id.clone(),
             purpose,
-            policy_version: yunxi_core::REPLAY_POLICY_VERSION,
+            policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
             context: context.to_owned(),
             reply: reply.clone(),
         })

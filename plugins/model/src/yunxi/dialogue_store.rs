@@ -115,20 +115,23 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
 /// 看到的那份对话**（经 `wire_audit::conversation_projection` 去掉宿主指令），
 /// 而不是"重新拼一份差不多的"。语料一旦落错，事后分不出来。
 #[derive(Debug, Clone)]
-pub(super) struct DialogueSample {
-    pub(super) occurred_at: DateTime<Utc>,
+pub(crate) struct DialogueSample {
+    pub(crate) occurred_at: DateTime<Utc>,
     /// 作用域。**用会话作用域**：两条擦除路径（人 / 群）都覆盖它，
     /// 而人作用域在群擦除里根本不会被删。语料宁可少覆盖，不能删不掉。
-    pub(super) conversation_id: ConversationId,
+    pub(crate) conversation_id: ConversationId,
     /// 这一轮的事件 id：语料的来源凭据。
-    pub(super) turn_id: String,
+    pub(crate) turn_id: String,
     /// 哪条链路（与请求审计同一个词表，便于对账）。
-    pub(super) purpose: &'static str,
+    pub(crate) purpose: &'static str,
     /// 哪套策略产出的。**与回放账本共用** `REPLAY_POLICY_VERSION`，
     /// 否则训练集与决策账本切不开。
-    pub(super) policy_version: &'static str,
-    pub(super) context: String,
-    pub(super) reply: String,
+    ///
+    /// `String` 而不是 `&'static str`：写入侧给的是常量，但**导出侧是从库里读回来的**，
+    /// 读回来的值活不过那一行。为了让两侧共用一个类型，只能要 owned。
+    pub(crate) policy_version: String,
+    pub(crate) context: String,
+    pub(crate) reply: String,
 }
 
 /// 落一轮的样本（一条气泡一行）。调用方负责 best-effort。
@@ -158,7 +161,7 @@ pub(super) async fn append(
         .bind(scope_id)
         .bind(sample.turn_id.clone())
         .bind(sample.purpose.to_owned())
-        .bind(sample.policy_version.to_owned())
+        .bind(sample.policy_version.clone())
         .bind(sample.context.clone())
         .bind(sample.reply.clone())
         .execute(&mut *transaction)
@@ -167,6 +170,45 @@ pub(super) async fn append(
     }
     transaction.commit().await?;
     Ok(inserted)
+}
+
+/// 最近的一批样本，**新的在前**——导出给训练用。
+///
+/// 只读两列正文 + 三列来源。作用域那几列不导出：训练集里不需要身份，
+/// 少带一列就少一分泄漏面（与回放账本"不存 person/conversation 标识"同一条纪律）。
+pub(crate) async fn recent_for_export(
+    pool: &PgPool,
+    limit: usize,
+) -> Result<Vec<DialogueSample>, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let rows = query(&format!(
+        "SELECT occurred_at, scope_id, turn_id, purpose, policy_version, context, reply
+         FROM {TABLE}
+         ORDER BY occurred_at DESC
+         LIMIT $1"
+    ))
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(pool)
+    .await?;
+    let mut samples = Vec::with_capacity(rows.len());
+    for row in rows {
+        // `scope_id` 理论上非空（建表有 CHECK），但这一列在导出里只用来填结构体，
+        // 真缺了也不该让整次导出失败——跳过这一条比整批报错好。
+        let scope_id: Option<uuid::Uuid> = row.get("scope_id");
+        let Some(scope_id) = scope_id else {
+            continue;
+        };
+        samples.push(DialogueSample {
+            occurred_at: row.get("occurred_at"),
+            conversation_id: ConversationId::from_uuid(scope_id),
+            turn_id: row.get("turn_id"),
+            purpose: "core_turn",
+            policy_version: row.get("policy_version"),
+            context: row.get("context"),
+            reply: row.get("reply"),
+        });
+    }
+    Ok(samples)
 }
 
 /// 按保留期清理。`retention_days <= 0` 表示"不清理"。
@@ -212,7 +254,7 @@ mod tests {
                 conversation_id,
                 turn_id: turn_id.to_owned(),
                 purpose: "core_turn",
-                policy_version: yunxi_core::REPLAY_POLICY_VERSION,
+                policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
                 context: "user: 在吗".to_owned(),
                 reply: reply.to_owned(),
             }
@@ -314,6 +356,83 @@ mod tests {
                     .execute(&pool)
                     .await
                     .expect("cleanup");
+            });
+    }
+}
+
+#[cfg(test)]
+mod export_reader_tests {
+    use super::*;
+    use sqlx_postgres::PgPoolOptions;
+
+    /// **真库：导出读取器把库里那两列原样带出来，并如实跳过读不回来的行。**
+    ///
+    /// 这条盯的是"导出端到端能跑"：库里放一条正常样本与一条切不开的样本，
+    /// 导出必须给出 1 条可用 + 1 条解析失败——**失败数就是格式够不够用的证据**。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_export_reader_and_formatter_agree_with_the_database() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                initialize_schema(&pool).await.expect("should initialize");
+                let scope = uuid::Uuid::new_v4();
+                let marker = format!("export-{}", uuid::Uuid::new_v4().simple());
+                for (context, reply) in [
+                    ("user: 在吗".to_owned(), "在的".to_owned()),
+                    (
+                        "user: 第一段\n\n第二段".to_owned(),
+                        "切不开的那条".to_owned(),
+                    ),
+                ] {
+                    query(&format!(
+                        "INSERT INTO {TABLE}
+                            (id, occurred_at, scope_kind, scope_id, turn_id, purpose,
+                             policy_version, context, reply)
+                         VALUES ($1, NOW(), 'conversation', $2, $3, 'core_turn', 'p', $4, $5)"
+                    ))
+                    .bind(uuid::Uuid::new_v4())
+                    .bind(scope)
+                    .bind(&marker)
+                    .bind(context)
+                    .bind(reply)
+                    .execute(&pool)
+                    .await
+                    .expect("should insert a fixture row");
+                }
+
+                let samples = recent_for_export(&pool, 100)
+                    .await
+                    .expect("should read the corpus");
+                let mine: Vec<DialogueSample> = samples
+                    .into_iter()
+                    .filter(|sample| sample.turn_id == marker)
+                    .collect();
+                assert_eq!(mine.len(), 2, "两条夹具都该读出来");
+                assert!(
+                    mine.iter().all(|sample| sample.policy_version == "p"
+                        && sample.purpose == "core_turn"),
+                    "来源列要原样带出来"
+                );
+
+                let (jsonl, stats) = super::super::corpus_export::export_jsonl(&mine);
+                assert_eq!(stats.considered, 2);
+                assert_eq!(stats.exported, 1, "只有正常那条能变成训练样本");
+                assert_eq!(stats.unparsable_context, 1, "切不开那条要如实计数");
+                assert_eq!(jsonl.lines().count(), 1);
+                assert!(jsonl.contains("在的"), "目标是她真正发出去的那句话");
+
+                query(&format!("DELETE FROM {TABLE} WHERE turn_id = $1"))
+                    .bind(&marker)
+                    .execute(&pool)
+                    .await
+                    .expect("should clean up");
             });
     }
 }
