@@ -1034,7 +1034,7 @@ mod tests {
                     &pool,
                     stale_at,
                     "hygiene-gate-test",
-                    &wire_audit::inspect(&[], "", &[]),
+                    &wire_audit::inspect(&[], "", &[], &wire_audit::TurnShape::default()),
                 )
                 .await
                 .expect("should insert a stale row");

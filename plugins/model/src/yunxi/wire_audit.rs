@@ -95,8 +95,12 @@ pub(super) fn ddl() -> String {
 /// 太长会把日志刷成一片正文，而那是另一种没人看。
 pub(super) const UNKNOWN_SAMPLE_CHARS: usize = 120;
 
-pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
+    // 老行没有这一列的内容，而**这是对的**：那些行写下的那一刻没人问过
+    // "这一轮走的是哪条路"，事后也补不出来。空数组的含义是"这一格没有读数"，
+    // 判据那边按"不知道"处理，不许当成"什么都没走过"。
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS turn_paths TEXT[] NOT NULL DEFAULT '{}'",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_bytes INTEGER NOT NULL DEFAULT 0",
 ];
@@ -109,6 +113,167 @@ pub(super) const INDEXES: [&str; 2] = [
      ON yunxi_wire_audits (purpose, occurred_at DESC)",
 ];
 
+/// **这一轮走过了哪几条路**——提示词退役唯一缺的那半张表。
+///
+/// # 为什么需要它
+///
+/// "某条承载点这一窗口没出现"有两种原因：**退役了**，或者**那条路压根没走**。
+/// 2026-09-21 之前的分不出这两种，于是真机上报过"已退役 25 项"而实际退役 0 项
+/// （§9.50：名单里躺着自主回合专用的承载点，而自主回合那次从没跑过）。
+/// 要从"不在场"里得出"退役"，就得先知道**那条路这一窗口跑过没有**。
+///
+/// # 为什么记在账本里，而不是事后从别处推
+///
+/// 这些条件在 `plan()` 里都是现成的局部量，**别的地方推不出来**：
+/// 账本里的 `purpose` 只能说"这是 Core 回合"，形状三个计数也说不出
+/// "这一轮她被点名了没有""是不是自主唤醒的"。所以记在写入的那一刻——
+/// 那也正是唯一还知道答案的时刻。
+///
+/// # 词表
+///
+/// 前九条是"这一轮的形状"，后四条是"这条路今天开着吗"。放在同一张词表里，
+/// 是因为判据要问的是同一件事：**这条承载点这一窗口有没有机会出现**。
+/// 唱歌关掉的那一周，`core_sing` 不在场与"退役"无关。
+pub(super) const TURN_PATHS: [&str; 16] = [
+    "direct",
+    "group",
+    "plain_round",
+    "addressed",
+    "ambient",
+    "continuation",
+    "tool",
+    "tool_follow_up",
+    "autonomous",
+    "explicit_batch",
+    "intrinsic_route",
+    "sing_ready",
+    "voice_ready",
+    "sticker_ready",
+    "mind_active",
+    "world_context_ready",
+];
+
+/// 算 [`TURN_PATHS`] 要看的输入。
+///
+/// **故意是一个只装布尔的纯结构体**：这些量在 `plan()` 里都是现成的，
+/// 抽出来之后"哪种回合带哪几个路径标记"可以在没有模型、没有库的情况下断言。
+///
+/// `direct` / `group` 说的是**这一轮的会话是私聊还是群聊**，与形状无关：
+/// 工具回执与自主回合也要能说清自己在哪个会话里，否则"私聊历史那一段"
+/// （它在这三种形状下都会下发）永远只能声明成"随便哪一轮"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TurnShape {
+    /// 会话是私聊（`Some(false)` = 群聊，`None` = 这一轮认不出会话）。
+    pub direct: Option<bool>,
+    /// 这一轮带一条入站消息。
+    pub has_message: bool,
+    /// 她被点名了（`addressed_turn` 的结论）。
+    pub addressed: bool,
+    /// 群聊里没点名她的那一次候选接话。
+    pub ambient: bool,
+    /// 群聊里"接着往下说"的那一条。
+    pub continuation: bool,
+    /// 这一轮要求用受控工具（所以不带普通正文口径）。
+    pub tool_requested: bool,
+    /// 这一轮进了"受控工具"那一段（Strong 档 + 工具协议获准）。
+    ///
+    /// 注意它**不等于**"工具真的下发了"：素材库里没有可用工具时这一段仍会走，
+    /// 只是改成下发"工具注册表不可用"那句话。十三条工具档位正文都在这一段里，
+    /// 所以判据要的是这一段进没进，不是工具成没成。
+    pub tool_block: bool,
+    /// 上一轮的工具结果回来了。
+    pub tool_follow_up: bool,
+    /// 宿主唤醒的自主回合。
+    pub autonomous: bool,
+    /// 用户明确要 N 条消息。
+    pub explicit_batch: bool,
+    /// 走的是 Intrinsic 档。
+    pub intrinsic_route: bool,
+    /// 唱歌开着、且这一轮会取旋律模板。
+    pub sing_ready: bool,
+    /// 语音开着。
+    pub voice_ready: bool,
+    /// 贴纸库可用（开关开着且库不为空）。
+    pub sticker_ready: bool,
+    /// Mind 是 Active 且有内容（念头/候选那两段的前提）。
+    pub mind_active: bool,
+    /// 世界底噪这一段开着（`reply_context_active`）。
+    pub world_context_ready: bool,
+}
+
+/// 这一轮的路径标记，**去重后按字典序**（顺序稳定，方便逐窗口对账）。
+///
+/// 两条判据都不是"看起来对"，而是照 `core_model.rs` 里那几段 `if` 抄的：
+///
+/// - `plain_round` = 带消息**且**不要求工具：普通正文口径那一整段
+///   （`core_plain_turn` 及其附带的唱歌/语音/贴纸/候选）正是这个条件。
+/// - `sing_ready` / `voice_ready` / `sticker_ready` / `mind_active` 四个布尔
+///   **由调用点判**：它们的含义是"这一轮真的会走到那条路"，不是"开关开着"。
+///   唱歌模板只在普通回合取，这一层由 `core_model.rs` 那几行负责（它那里才有
+///   `message.is_some()`），本函数不再推导第二遍——两处判据漂开时，
+///   账本记的会是其中一个、声明读的是另一个。
+pub(super) fn turn_paths(shape: &TurnShape) -> Vec<&'static str> {
+    let mut paths = Vec::new();
+    match shape.direct {
+        Some(true) => paths.push("direct"),
+        Some(false) => paths.push("group"),
+        // 认不出会话就不记：记成"群聊"会把一个假的事实写进账本，
+        // 而判据会拿它当"那条路跑过"。
+        None => {}
+    }
+    if shape.has_message && !shape.tool_requested && !shape.tool_follow_up {
+        paths.push("plain_round");
+    }
+    if shape.addressed {
+        paths.push("addressed");
+    }
+    if shape.ambient {
+        paths.push("ambient");
+    }
+    if shape.continuation {
+        paths.push("continuation");
+    }
+    if shape.tool_block {
+        paths.push("tool");
+    }
+    if shape.tool_follow_up {
+        paths.push("tool_follow_up");
+    }
+    if shape.autonomous {
+        paths.push("autonomous");
+    }
+    if shape.explicit_batch {
+        paths.push("explicit_batch");
+    }
+    if shape.intrinsic_route {
+        paths.push("intrinsic_route");
+    }
+    if shape.sing_ready {
+        paths.push("sing_ready");
+    }
+    if shape.voice_ready {
+        paths.push("voice_ready");
+    }
+    if shape.sticker_ready {
+        paths.push("sticker_ready");
+    }
+    if shape.mind_active {
+        paths.push("mind_active");
+    }
+    if shape.world_context_ready {
+        paths.push("world_context_ready");
+    }
+    paths.sort_unstable();
+    // 词表与发出点必须一致：打错一个字母（`plain_round` 写成 `plain_turn`）
+    // 不会编译失败，只会让那条承载点永远"判不了"——而那在日志里与"一切正常"
+    // 长得一模一样。所以这里当场拦下，测试里跑得到。
+    debug_assert!(
+        paths.iter().all(|path| TURN_PATHS.contains(path)),
+        "路径标记必须来自 TURN_PATHS 词表：{paths:?}"
+    );
+    paths
+}
+
 /// 一次请求的形状（不含正文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WireAudit {
@@ -118,6 +283,12 @@ pub(super) struct WireAudit {
     /// 而"未识别的 system 正文"是它的反面证据——要么漏登记，要么真有一份
     /// 没人管的指令。
     pub known_instructions: Vec<String>,
+    /// 这一轮走了哪几条路（见 [`TURN_PATHS`]）。
+    ///
+    /// 它与 `known_instructions` 是一对：那一列说"这一轮出现了哪些承载点"，
+    /// 这一列说"这一轮**本该有机会**出现哪些"。缺了后者，
+    /// "某条承载点没出现"就分不出是退役还是那条路没走（§9.50）。
+    pub turn_paths: Vec<String>,
     /// 未识别的 system 消息条数与字节数。
     pub unknown_system_count: u16,
     pub unknown_system_bytes: u32,
@@ -291,6 +462,7 @@ pub(super) fn inspect(
     messages: &[BotMemory],
     persona: &str,
     catalogue: &[(&'static str, &'static str)],
+    shape: &TurnShape,
 ) -> WireAudit {
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
@@ -350,6 +522,7 @@ pub(super) fn inspect(
     known_instructions.sort();
     WireAudit {
         known_instructions,
+        turn_paths: turn_paths(shape).into_iter().map(str::to_owned).collect(),
         unknown_system_count,
         unknown_system_bytes,
         unknown_system_sample,
@@ -405,8 +578,8 @@ pub(super) async fn append(
             occurred_at, purpose, fingerprint, message_count, total_bytes,
             system_count, user_count, data_count, assistant_count,
             persona_present, persona_bytes,
-            known_instructions, unknown_system_count, unknown_system_bytes
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"
+            known_instructions, unknown_system_count, unknown_system_bytes, turn_paths
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)"
     ))
     .bind(occurred_at)
     .bind(purpose.to_owned())
@@ -422,6 +595,7 @@ pub(super) async fn append(
     .bind(audit.known_instructions.clone())
     .bind(i32::from(audit.unknown_system_count))
     .bind(i32::try_from(audit.unknown_system_bytes).unwrap_or(i32::MAX))
+    .bind(audit.turn_paths.clone())
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -446,7 +620,7 @@ pub(super) async fn prune(
 
 #[cfg(test)]
 mod tests {
-    use super::{WireAudit, inspect};
+    use super::{TurnShape, WireAudit, inspect, turn_paths};
     use crate::model::{BotMemory, Roles};
 
     fn message(role: Roles, content: &str) -> BotMemory {
@@ -460,6 +634,73 @@ mod tests {
     ///
     /// 这是它存在的唯一理由：同一份请求永远同一个值，改一个字就变——
     /// 于是"这条请求从哪天开始不一样了"是可回答的。
+    /// **路径标记照条件抄，不是想当然。**
+    ///
+    /// 这一格的判据来自 `core_model.rs` 里那几段 `if`：普通正文口径要
+    /// "带消息且不要求工具"，自主回合与工具回执**都不带**消息，所以它们
+    /// 不许被算进普通回合——算进去，"那条路跑过"就成了假的事实。
+    #[test]
+    fn turn_paths_follow_the_conditions_in_the_planner() {
+        // 私聊普通回合：direct + plain_round + 各开关。
+        let plain = TurnShape {
+            direct: Some(true),
+            has_message: true,
+            sing_ready: true,
+            voice_ready: true,
+            sticker_ready: true,
+            mind_active: true,
+            world_context_ready: true,
+            ..TurnShape::default()
+        };
+        assert_eq!(
+            turn_paths(&plain),
+            vec![
+                "direct",
+                "mind_active",
+                "plain_round",
+                "sing_ready",
+                "sticker_ready",
+                "voice_ready",
+                "world_context_ready",
+            ]
+        );
+
+        // 工具轮：带消息、但要求工具 ⇒ **不是**普通回合。
+        let tool_round = TurnShape {
+            direct: Some(false),
+            has_message: true,
+            tool_requested: true,
+            tool_block: true,
+            ..TurnShape::default()
+        };
+        let paths = turn_paths(&tool_round);
+        assert!(paths.contains(&"tool"), "{paths:?}");
+        assert!(
+            !paths.contains(&"plain_round"),
+            "要求工具的那一轮不走普通正文口径：{paths:?}"
+        );
+
+        // 自主回合：没有消息，所以既不是普通回合，也不带普通回合那几条开关。
+        // 自主回合：没有消息，所以不是普通回合。`sing_ready` / `voice_ready`
+        // 由**调用点**按"这一轮真的会去取模板"给（那里才有 `message.is_some()`），
+        // 所以这里给 false 才是自洽的——本轮这一格没有额外的推导。
+        let autonomous = TurnShape {
+            direct: Some(true),
+            autonomous: true,
+            mind_active: true,
+            ..TurnShape::default()
+        };
+        let paths = turn_paths(&autonomous);
+        assert_eq!(paths, vec!["autonomous", "direct", "mind_active"]);
+
+        // 认不出会话：**不记**，不许默认成群聊。
+        let unknown = TurnShape {
+            has_message: true,
+            ..TurnShape::default()
+        };
+        assert_eq!(turn_paths(&unknown), vec!["plain_round"]);
+    }
+
     #[test]
     fn fingerprint_changes_with_content_and_role_but_not_with_noise() {
         let persona = "你叫芸汐。";
@@ -467,15 +708,15 @@ mod tests {
             message(Roles::System, persona),
             message(Roles::User, "在吗"),
         ];
-        let first = inspect(&base, persona, &[]);
-        let again = inspect(&base, persona, &[]);
+        let first = inspect(&base, persona, &[], &TurnShape::default());
+        let again = inspect(&base, persona, &[], &TurnShape::default());
         assert_eq!(first.fingerprint, again.fingerprint, "同样的输入必须同值");
 
         let mut with_extra = base.clone();
         with_extra.push(message(Roles::System, "新增的一条指令"));
         assert_ne!(
             first.fingerprint,
-            inspect(&with_extra, persona, &[]).fingerprint,
+            inspect(&with_extra, persona, &[], &TurnShape::default()).fingerprint,
             "多一条消息必须换指纹"
         );
 
@@ -485,14 +726,14 @@ mod tests {
         ];
         assert_ne!(
             first.fingerprint,
-            inspect(&edited, persona, &[]).fingerprint,
+            inspect(&edited, persona, &[], &TurnShape::default()).fingerprint,
             "改一个字必须换指纹"
         );
 
         let role_flipped = vec![message(Roles::User, persona), message(Roles::User, "在吗")];
         assert_ne!(
             first.fingerprint,
-            inspect(&role_flipped, persona, &[]).fingerprint,
+            inspect(&role_flipped, persona, &[], &TurnShape::default()).fingerprint,
             "同一段文字换个角色是另一份请求"
         );
     }
@@ -508,7 +749,7 @@ mod tests {
             message(Roles::Data, "外部资料"),
             message(Roles::Assistant, "在的"),
         ];
-        let audit = inspect(&messages, persona, &[]);
+        let audit = inspect(&messages, persona, &[], &TurnShape::default());
         assert_eq!(audit.message_count, 5);
         assert_eq!(audit.system_count, 2);
         assert_eq!(audit.user_count, 1);
@@ -523,7 +764,7 @@ mod tests {
 
         // 人格不在场时如实记 false——这一格正是"提示词退役"要看的那个数。
         let without = vec![message(Roles::User, "在吗")];
-        let audit = inspect(&without, persona, &[]);
+        let audit = inspect(&without, persona, &[], &TurnShape::default());
         assert!(!audit.persona_present);
         assert_eq!(
             audit.persona_bytes as usize,
@@ -569,7 +810,7 @@ mod tests {
                     message(Roles::System, unregistered),
                     message(Roles::User, "在吗"),
                 ];
-                let audit = inspect(&messages, persona, catalogue);
+                let audit = inspect(&messages, persona, catalogue, &TurnShape::default());
                 assert_eq!(audit.known_instructions, vec!["marker".to_owned()]);
                 assert_eq!(audit.unknown_system_count, 1, "只有那条没登记的算未知");
                 assert_eq!(
@@ -720,7 +961,7 @@ mod tests {
         let catalogue: &[(&'static str, &'static str)] = &[("greeting", "你好，我是芸汐。")];
         let orphan = "这段没人登记";
         let messages = vec![message(Roles::System, &format!("你好，我是芸汐。{orphan}"))];
-        let audit = inspect(&messages, "你叫芸汐。", catalogue);
+        let audit = inspect(&messages, "你叫芸汐。", catalogue, &TurnShape::default());
         assert_eq!(audit.unknown_system_count, 1);
         assert_eq!(audit.unknown_system_bytes as usize, orphan.len());
         assert_eq!(
@@ -752,7 +993,7 @@ mod tests {
             message(Roles::System, tail),  // 完全没登记
             message(Roles::User, "你好，我是用户"), // user 不参与识别
         ];
-        let audit = inspect(&messages, persona, catalogue);
+        let audit = inspect(&messages, persona, catalogue, &TurnShape::default());
         assert_eq!(
             audit.known_instructions,
             vec!["greeting".to_owned(), "rules".to_owned()],
@@ -824,7 +1065,7 @@ mod tests {
         assert_eq!(super::role_label(&Roles::Data), "data");
         assert_eq!(super::role_label(&Roles::Assistant), "assistant");
         // 空消息序列也要给出一个确定的指纹，而不是 panic。
-        let empty: WireAudit = inspect(&[], "x", &[]);
+        let empty: WireAudit = inspect(&[], "x", &[], &TurnShape::default());
         assert_eq!(empty.message_count, 0);
         assert_eq!(empty.fingerprint.len(), 64, "SHA-256 十六进制是 64 个字符");
     }

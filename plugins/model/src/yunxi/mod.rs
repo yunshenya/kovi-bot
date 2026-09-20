@@ -1671,6 +1671,7 @@ const WIRE_AUDIT_RETENTION_DAYS: i64 = 30;
 pub(crate) async fn record_wire_audit(
     messages: &[crate::model::BotMemory],
     purpose: &str,
+    shape: &wire_audit::TurnShape,
 ) -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
@@ -1678,7 +1679,12 @@ pub(crate) async fn record_wire_audit(
     // 配置是个临时值，先落成绑定再借用（`prompt().persona()` 的寿命只到语句末）。
     let config = crate::config::get();
     let persona = config.prompt().persona();
-    let audit = wire_audit::inspect(messages, persona, core_model::host_instruction_catalogue());
+    let audit = wire_audit::inspect(
+        messages,
+        persona,
+        core_model::host_instruction_catalogue(),
+        shape,
+    );
     // **未登记正文 = 我们自己写漏了**：system 那一段全是宿主写的，用户的话在别的角色里。
     // 门禁要到下一次维护循环才红，而那时离出错的那次请求已经很远；
     // 这里当场打一条，把"哪一段"直接抬到日志面上——
@@ -1896,10 +1902,17 @@ pub(crate) async fn record_hygiene_verdicts()
 
 /// 跑一轮零提示词闸门（计划 §6 / 第 2 步）。维护轮调用。
 ///
-/// 返回 `(落库行数, 没通过的判定, **不在场的承载点**)`——第三个是**进度**不是判据，
-/// 由调用方按 INFO 报出来：退役每推进一步，这个数就该变大。
-pub(crate) async fn record_prompt_verdicts()
--> Result<(u64, Vec<verifier_store::GateAlert>, Option<Vec<String>>), String> {
+/// 返回 `(落库行数, 没通过的判定, **退役判定**)`——第三个是**进度**不是判据，
+/// 由调用方按 INFO 报出来。它现在是三态（可判退役 / 判不了 / 不在账本），
+/// 不再是"没出现的那些"：§9.50 那次假进度就是后者的形状。
+pub(crate) async fn record_prompt_verdicts() -> Result<
+    (
+        u64,
+        Vec<verifier_store::GateAlert>,
+        Option<prompt_gates::CarrierProgress>,
+    ),
+    String,
+> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
@@ -1907,12 +1920,12 @@ pub(crate) async fn record_prompt_verdicts()
     let verdicts = prompt_gates::verdicts(pool, now).await;
     // 进度读失败（或窗口内没有请求）不该让判定失败：判据已经拿到了，
     // 缺的只是一个数字。`None` = 这一窗口没有请求，进度无从谈起。
-    let absent = prompt_gates::absent_carriers(pool, now)
+    let progress = prompt_gates::carrier_progress(pool, now)
         .await
         .ok()
         .flatten();
     let (recorded, alerts) = record_gate_run(verdicts, "零提示词").await?;
-    Ok((recorded, alerts, absent))
+    Ok((recorded, alerts, progress))
 }
 
 /// Remove the canonical Core person and all QQ direct conversations belonging

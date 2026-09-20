@@ -5921,6 +5921,22 @@ fn conversation_kind_for_turn(input: &PlannerInput) -> Option<ConversationKind> 
     }
 }
 
+/// 这一轮在**哪个会话**里——工具回执与自主回合也要答得出来。
+///
+/// [`conversation_kind_for_turn`] 只管消息回合（它服务的是"这一轮在与谁说话"，
+/// 别的形状没有当前消息）。但"私聊历史那一段"在工具回执与自主回合里同样会下发，
+/// 所以账本要记的会话种类得三种形状都能答。回退到 `state.conversation`：
+/// 那是 Core 为这个作用域记的会话投影，三种形状下都在。
+fn turn_conversation_kind(input: &PlannerInput) -> Option<ConversationKind> {
+    conversation_kind_for_turn(input).or_else(|| {
+        input
+            .state
+            .conversation
+            .as_ref()
+            .and_then(|conversation| conversation.conversation_kind)
+    })
+}
+
 /// 这一轮是不是"必须给个回复"。
 ///
 /// **接续不算**：它只意味着"她可以回"，说不说是她的判断。写进"必须"会带来两个
@@ -7669,7 +7685,40 @@ impl ModelBackend for KoviModelBackend {
             // 显式条数都在上面插完），再往后就是"发给谁、怎么解析"。
             // 存的是**指纹与形状**，不是正文：正文含用户内容，落库就欠一份按人删的能力。
             // best-effort：审计没写成不影响这一轮。
-            if let Err(error) = super::record_wire_audit(&messages, "core_turn").await {
+            // 这一轮走的是哪几条路：**只有在这里还知道**。账本里 `purpose` 只能说
+            // "这是 Core 回合"，形状计数也说不出"她被点名了没有""是不是自主唤醒的"，
+            // 而"某条承载点没出现"要分成"退役"还是"那条路没走"就必须有这一格
+            // （§9.50 报过"已退役 25 项"而实际 0 项）。
+            let audit_shape = super::wire_audit::TurnShape {
+                direct: turn_conversation_kind(input).map(|kind| kind == ConversationKind::Direct),
+                has_message: message.is_some(),
+                addressed: relation_addressed_turn,
+                ambient: ambient_group_turn,
+                continuation: message.is_some_and(|message| {
+                    message.conversation_kind == ConversationKind::Group
+                        && message.continuation_to_agent
+                }),
+                tool_requested: requested_tool_turn,
+                tool_block: route_decision.route == HostModelRoute::Strong
+                    && tool_protocol_authorized,
+                tool_follow_up,
+                autonomous: is_autonomous_conversation_tick(input),
+                explicit_batch: explicit_message_count.is_some(),
+                intrinsic_route: route_decision.route == HostModelRoute::Intrinsic,
+                // 唱歌模板只在这一轮真的会去取的时候才算"走过唱歌这条路"，
+                // 与上面那段 `sing_templates` 的条件逐条相同。
+                sing_ready: message.is_some()
+                    && !requested_tool_turn
+                    && !tool_follow_up
+                    && crate::config::qq_sing_enabled(),
+                voice_ready: message.is_some() && crate::config::qq_voice_enabled(),
+                sticker_ready: crate::sticker_library::is_available(),
+                mind_active: !input.mind.is_empty()
+                    && input.mind.influence_mode() == MindInfluenceMode::Active,
+                world_context_ready: crate::config::get().world_model().reply_context_active(),
+            };
+            if let Err(error) = super::record_wire_audit(&messages, "core_turn", &audit_shape).await
+            {
                 kovi::log::warn!("上线请求审计写入失败（不影响本轮）: {error}");
             }
             // **第 2 步的语料（上下文那一半）。** 在这里取，因为 `messages` 到此定稿；
@@ -9309,7 +9358,12 @@ mod tests {
                 content: "在吗".to_owned(),
             },
         ];
-        let before = crate::yunxi::wire_audit::inspect(&messages, persona, catalogue);
+        let before = crate::yunxi::wire_audit::inspect(
+            &messages,
+            persona,
+            catalogue,
+            &crate::yunxi::wire_audit::TurnShape::default(),
+        );
         assert_eq!(before.unknown_system_bytes, 0, "合成之前就该是 0");
 
         let merged = super::merge_system_messages(messages);
@@ -9323,7 +9377,12 @@ mod tests {
             "两段都要在，且次序不变"
         );
 
-        let after = crate::yunxi::wire_audit::inspect(&merged, persona, catalogue);
+        let after = crate::yunxi::wire_audit::inspect(
+            &merged,
+            persona,
+            catalogue,
+            &crate::yunxi::wire_audit::TurnShape::default(),
+        );
         assert!(after.persona_present, "合成之后必须还认得出人格在场");
         assert_eq!(
             after.unknown_system_bytes, 0,
@@ -15895,7 +15954,12 @@ mod tests {
             role: Roles::System,
             content: instruction,
         }];
-        let audit = wire_audit::inspect(&messages, "", host_instruction_catalogue());
+        let audit = wire_audit::inspect(
+            &messages,
+            "",
+            host_instruction_catalogue(),
+            &wire_audit::TurnShape::default(),
+        );
 
         assert_eq!(
             audit.unknown_system_bytes, 0,
@@ -15973,7 +16037,12 @@ mod tests {
                 role: Roles::System,
                 content,
             }];
-            let audit = wire_audit::inspect(&messages, "", host_instruction_catalogue());
+            let audit = wire_audit::inspect(
+                &messages,
+                "",
+                host_instruction_catalogue(),
+                &wire_audit::TurnShape::default(),
+            );
             assert_eq!(
                 audit.unknown_system_bytes, 0,
                 "{label} 这段没被认全，未识别字节会变成假告警"

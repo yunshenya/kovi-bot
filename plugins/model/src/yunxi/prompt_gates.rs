@@ -116,6 +116,269 @@ const CARRIER_ALLOWLIST: [&str; 49] = [
     "core_thoughts",
 ];
 
+/// 承载点的"所属路径"声明：一条承载点要出现，**哪一轮得先跑过**。
+///
+/// # 这张表存在的唯一理由
+///
+/// "某条承载点这一窗口没出现"有两种原因：**退役了**，或者**那条路压根没走**。
+/// §9.50 之前分不出这两种，于是真机上报过"已退役 25 项"而实际退役 0 项。
+/// 这张表把第二种原因变成可判的：声明里那些条件**同时成立过一行请求**，
+/// 它才"有机会出现"；一次机会都没有的，只能说"判不了"。
+///
+/// # 每条声明的证据在哪
+///
+/// `why` 写的是那条 `if`（函数名 / 常量），照着它读一遍就能核对。
+/// **这台机器只能证伪一个方向**，如实写明：
+///
+/// - **声明写窄了**（漏了一条路）会被账本抓住：它出现在一行不满足声明的请求里
+///   ⇒ 报告里进 `contradictions`。
+/// - **声明写宽了**（多声了一条其实不成立的路）**没有任何东西能抓住**，
+///   而它的后果正是 §9.50 那次的形状：把"没机会"读成"退役了"。
+///   所以每条声明的 `why` 必须指到一个具体的条件，而不是"大概是这样"。
+pub(super) struct CarrierPath {
+    pub label: &'static str,
+    pub gate: CarrierGate,
+    pub why: &'static str,
+}
+
+/// 一条承载点出现的条件。
+pub(super) enum CarrierGate {
+    /// 每个元素是一组**必须同时成立**的路径标记；任何一组成立，它就有机会出现。
+    ///
+    /// 外层的"或"是必要的：`human_chat_style` 跟着普通回合、旁听候选、自主回合、
+    /// 接续四种形状里的任意一种走，写成一组就必然漏。
+    Needs(&'static [&'static [&'static str]]),
+    /// 只要窗口里有请求就有可能——条件在数据里（有没有档案、有没有目标、有没有关系
+    /// 数值），不在回合形状里。
+    AnyRequest,
+    /// **它不在账本里**：要么在取证点之后才拼进去（Intrinsic 档的提示词是渲染时
+    /// 生成的），要么它所在的那次调用根本不进账本（修复轮是本回合的第二次调用）。
+    /// 这些条目的"不在场"不是证据。
+    OutsideLedger(&'static str),
+}
+
+const fn needs(
+    label: &'static str,
+    alternatives: &'static [&'static [&'static str]],
+    why: &'static str,
+) -> CarrierPath {
+    CarrierPath {
+        label,
+        gate: CarrierGate::Needs(alternatives),
+        why,
+    }
+}
+
+const fn any(label: &'static str, why: &'static str) -> CarrierPath {
+    CarrierPath {
+        label,
+        gate: CarrierGate::AnyRequest,
+        why,
+    }
+}
+
+const fn outside(label: &'static str, why: &'static str) -> CarrierPath {
+    CarrierPath {
+        label,
+        gate: CarrierGate::OutsideLedger(why),
+        why,
+    }
+}
+
+/// 49 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
+/// 由 `every_carrier_has_exactly_one_declaration` 钉住（多一条、少一条、重一条都红）。
+pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
+    outside(
+        "intrinsic_semantic_content",
+        "`intrinsic_prompt` 在**取证点之后**才把它拼进提示词，账本里永远看不到它",
+    ),
+    needs(
+        "core_direct_history",
+        &[&["direct"]],
+        "`recent_direct_conversation_messages`（私聊消息回合 / 私聊自主回合 / 私聊工具回执）",
+    ),
+    needs(
+        "core_group_history",
+        &[&["group"]],
+        "`recent_group_conversation_messages`（群聊消息回合 / 群聊自主回合 / 群聊工具回执）",
+    ),
+    needs(
+        "core_group_members",
+        &[&["group"]],
+        "`recent_group_conversation_messages` 里 `!input.participants.is_empty()` 那一段",
+    ),
+    any(
+        "core_expression_proposal",
+        "`input.expression_proposal` 非空就插进 messages，与回合形状无关",
+    ),
+    any(
+        "core_person_profile",
+        "`!input.person_profile.is_empty()`，那是这个人的数据，不是回合形状",
+    ),
+    any(
+        "core_memory_identity",
+        "`!input.memory_identity.is_empty()`，同上",
+    ),
+    any(
+        "core_host_history",
+        "`host_history_lines(input)` 有内容就下发，与回合形状无关",
+    ),
+    any(
+        "core_goal_context",
+        "`goal_context_messages`：这个作用域里有非终态目标才下发",
+    ),
+    any(
+        "core_pending_outgoing",
+        "`frozen_prepared_context` 非空（有一份冻住的候选）才下发",
+    ),
+    outside(
+        "core_pending_outgoing_plain",
+        "`plain_text_batch_repair_context` 把上一条换成它，而那一次是修复调用，不进账本",
+    ),
+    needs(
+        "core_plain_turn",
+        &[&["plain_round"]],
+        "`if message.is_some() && !requested_tool_turn && !tool_follow_up`",
+    ),
+    needs(
+        "core_mind_candidates",
+        &[&["plain_round", "mind_active"]],
+        "`core_plain_turn_instruction(.., mind_candidates_enabled)` 里那个参数",
+    ),
+    needs(
+        "core_continuation_turn",
+        &[&["continuation"]],
+        "`message.continuation_to_agent` 且是群聊那一段",
+    ),
+    needs(
+        "core_ambient_turn",
+        &[&["ambient"]],
+        "`if ambient_group_turn`（`is_ambient_group_message`）",
+    ),
+    needs(
+        "core_sing",
+        &[&["sing_ready"]],
+        "`core_plain_turn_instruction` 里 `!sing_templates.is_empty()` 那一段",
+    ),
+    needs(
+        "core_voice",
+        &[&["voice_ready"]],
+        "`core_plain_turn_instruction` 里 `if voice_enabled`",
+    ),
+    needs(
+        "core_autonomous_plain_turn",
+        &[&["autonomous"]],
+        "`if is_autonomous_conversation_tick(input)`",
+    ),
+    needs(
+        "core_tool_turn",
+        &[&["tool"]],
+        "`if route == Strong && tool_protocol_authorized` 的第一段",
+    ),
+    needs(
+        "core_addressed_relation",
+        &[&["addressed"]],
+        "`if relation_addressed_turn`（`addressed_turn`）",
+    ),
+    needs(
+        "core_tool_follow_up",
+        &[&["tool_follow_up"]],
+        "`if tool_follow_up`（ToolCompleted/ToolFailed 且 requires_follow_up）",
+    ),
+    needs(
+        "core_working_memory",
+        &[&["tool_follow_up"]],
+        "同一个 `if tool_follow_up` 里的 `core_working_memory_instruction`",
+    ),
+    outside(
+        "core_reply_repair",
+        "`reply_context_messages` 的修复版只在**第二次**模型调用里用，那一次不进账本",
+    ),
+    needs(
+        "mind_context",
+        &[&["mind_active"]],
+        "`mind_context_messages`：Mind 非空且 Active",
+    ),
+    needs(
+        "mind_decision",
+        &[&["mind_active"]],
+        "`mind_context_messages` 里 `mind_decision_payload` 出一段才跟着下发",
+    ),
+    outside(
+        "plain_reply_repair",
+        "`plain_reply_repair_context`，同 `core_reply_repair`：修复轮不进账本",
+    ),
+    outside(
+        "plain_text_batch_repair",
+        "`plain_text_batch_repair_context`，同上",
+    ),
+    needs(
+        "world_context",
+        &[&["world_context_ready"]],
+        "`world_context_messages`：底噪开着且有内容",
+    ),
+    needs(
+        "sing_templates",
+        &[&["sing_ready"]],
+        "与 `core_sing` 同一段：模板表跟着它一起拼进去",
+    ),
+    any(
+        "affect_tone",
+        "`affect_tone_messages`：有可说的状态才下发，与回合形状无关",
+    ),
+    any(
+        "relation_values",
+        "`relation_values_messages`：`input.relation` 有值就下发",
+    ),
+    needs(
+        "plain_batch_message",
+        &[&["explicit_batch"]],
+        "`plain_text_batch_message_prompt`：用户明确要 N 条那一条路",
+    ),
+    needs(
+        "sticker",
+        &[&["plain_round", "sticker_ready"]],
+        "`core_plain_turn_instruction(.., sticker_library::prompt_instruction())`",
+    ),
+    needs(
+        "human_chat_style",
+        &[
+            &["plain_round"],
+            &["ambient"],
+            &["autonomous"],
+            &["continuation"],
+        ],
+        "`with_chat_style` 的四处调用点：普通回合、旁听候选、自主回合、接续",
+    ),
+    needs(
+        "tool_registry_unavailable",
+        &[&["tool"]],
+        "`if route == Strong && tool_protocol_authorized` 里 `tool_registry()` 为空那一支",
+    ),
+    needs(
+        "tool_round_read_only",
+        &[&["tool"]],
+        "`ToolRegistry::instruction_for_native` 的档位正文",
+    ),
+    needs("tool_round_user_scoped", &[&["tool"]], "同上"),
+    needs("tool_round_scheduled", &[&["tool"]], "同上"),
+    needs("tool_round_full", &[&["tool"]], "同上"),
+    needs("tool_gate_reminder_create", &[&["tool"]], "同上"),
+    needs("tool_gate_agent_run_create", &[&["tool"]], "同上"),
+    needs("tool_gate_sticker_teaching", &[&["tool"]], "同上"),
+    needs("tool_gate_group_paused", &[&["tool"]], "同上"),
+    needs("tool_gate_builtin_help", &[&["tool"]], "同上"),
+    needs("tool_gate_group_mention", &[&["tool"]], "同上"),
+    needs("tool_gate_cross_conversation", &[&["tool"]], "同上"),
+    needs("tool_gate_private_message", &[&["tool"]], "同上"),
+    needs("tool_gate_continuous_task", &[&["tool"]], "同上"),
+    needs(
+        "core_thoughts",
+        &[&["plain_round"], &["tool_follow_up"]],
+        "`core_thoughts_instruction` 的两个调用点：普通回合那一段、工具回执那一段",
+    ),
+];
+
 fn build() -> Result<VerifierRegistry, RegisterError> {
     let mut registry = VerifierRegistry::new();
     registry.register(VerifierSpec::new(
@@ -263,6 +526,251 @@ fn allowlist() -> BTreeSet<String> {
         .collect()
 }
 
+/// 一行请求的读数：这一轮走了哪几条路、出现了哪些承载点。
+///
+/// **老行没有 `turn_paths`**（那一列是 2026-09-21 才有的），它们读回来是空数组。
+/// 空数组的含义是"这一格没有读数"，**不是"什么都没走过"**：把它们当成
+/// "什么都没走"，窗口里就会凭空多出一批"判不了"；当成"什么都走过"，就会把
+/// 没机会出现的承载点报成退役。所以单独数出来，并在报告里说清楚。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ObservedRequest {
+    pub paths: Vec<String>,
+    pub labels: Vec<String>,
+}
+
+/// 一行请求（或一条承载点）**够不够格**判"退役"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CarrierState {
+    /// 这一窗口出现过。
+    Present,
+    /// 出现了机会、它没出现 ⇒ **可以judge成退役**。
+    Retired,
+    /// 这一窗口它没有机会出现（缺哪个条件写在里面）⇒ **判不了**。
+    NoChance(&'static str),
+    /// 它不在账本里，怎么数都不算证据。
+    OutsideLedger(&'static str),
+}
+
+/// 窗口判据的结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CarrierProgress {
+    pub states: Vec<(&'static str, CarrierState)>,
+    /// **声明与账本对不上**：它出现在一行不满足声明的请求里 ⇒ 声明写窄了。
+    /// 这一格是这张表唯一能自己抓住自己的地方。
+    pub contradictions: Vec<(&'static str, String)>,
+    pub requests: usize,
+    /// 没有路径读数的请求行数（`turn_paths` 为空的老行）。
+    pub unreadable_requests: usize,
+}
+
+impl CarrierProgress {
+    pub(crate) fn retired(&self) -> Vec<&'static str> {
+        self.states
+            .iter()
+            .filter(|(_, state)| *state == CarrierState::Retired)
+            .map(|(label, _)| *label)
+            .collect()
+    }
+
+    pub(crate) fn no_chance(&self) -> Vec<(&'static str, &'static str)> {
+        self.states
+            .iter()
+            .filter_map(|(label, state)| match state {
+                CarrierState::NoChance(missing) => Some((*label, *missing)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 一行人读摘要。**"判不了"与"退役"分开报**：把两者合成"没出现"正是
+    /// §9.50 那次假进度的来路。
+    pub(crate) fn describe(&self) -> String {
+        let retired = self.retired();
+        let no_chance = self.no_chance();
+        let outside: Vec<&str> = self
+            .states
+            .iter()
+            .filter_map(|(label, state)| match state {
+                CarrierState::OutsideLedger(_) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        let mut text = format!(
+            "承载点退役判定（窗口 {} 条请求，其中 {} 条没有路径读数）：可判退役 {} 项、\
+             判不了 {} 项、不在账本 {} 项",
+            self.requests,
+            self.unreadable_requests,
+            retired.len(),
+            no_chance.len(),
+            outside.len(),
+        );
+        if !retired.is_empty() {
+            text.push_str(&format!("；可判退役：{}", retired.join("、")));
+        }
+        if !no_chance.is_empty() {
+            let detail: Vec<String> = no_chance
+                .iter()
+                .map(|(label, missing)| format!("{label}（缺 {missing}）"))
+                .collect();
+            text.push_str(&format!("；判不了：{}", detail.join("、")));
+        }
+        if !self.contradictions.is_empty() {
+            let detail: Vec<String> = self
+                .contradictions
+                .iter()
+                .map(|(label, row)| format!("{label}（出现在 {row}）"))
+                .collect();
+            text.push_str(&format!(
+                "；**声明与账本不符**（声明写窄了，要去改表）：{}",
+                detail.join("、")
+            ));
+            // 报出"表里原来写的是什么"——不然拿到这条日志的人还得自己去翻那张表。
+            for (label, _) in &self.contradictions {
+                if let Some(declaration) = CARRIER_PATHS
+                    .iter()
+                    .find(|declaration| declaration.label == *label)
+                {
+                    text.push_str(&format!("\n  · {label} 的声明依据：{}", declaration.why));
+                }
+            }
+        }
+        text
+    }
+}
+
+/// 逐条判：**退役 / 判不了 / 出现过 / 不在账本**。
+///
+/// # 为什么"有机会"是逐行判的
+///
+/// 不能把窗口里的路径标记并成一个集合："私聊"与"普通回合"分别出现在两行里，
+/// 并起来看像"有一条私聊的普通回合"，而实际可能一次都没有。判据必须是
+/// **存在一行同时满足**。
+///
+/// # 声明写窄了会被抓住
+///
+/// 若某条承载点出现在一行、而那一行不满足它声明的任何一组条件，那声明显然漏了
+/// 一条路——它进 `contradictions`。这是这张表唯一能自我证伪的方向（见
+/// [`CarrierPath`] 的说明：写宽了没人抓得住）。
+pub(super) fn classify_carriers(
+    declarations: &[CarrierPath],
+    observed: &[ObservedRequest],
+) -> CarrierProgress {
+    let requested: Vec<&ObservedRequest> = observed
+        .iter()
+        .filter(|row| !row.paths.is_empty())
+        .collect();
+    let mut states = Vec::with_capacity(declarations.len());
+    let mut contradictions = Vec::new();
+    for declaration in declarations {
+        let appeared = observed
+            .iter()
+            .any(|row| row.labels.iter().any(|label| label == declaration.label));
+        let state = if appeared {
+            CarrierState::Present
+        } else {
+            match &declaration.gate {
+                CarrierGate::OutsideLedger(why) => CarrierState::OutsideLedger(why),
+                CarrierGate::AnyRequest => {
+                    if requested.is_empty() {
+                        CarrierState::NoChance("窗口里没有请求")
+                    } else {
+                        CarrierState::Retired
+                    }
+                }
+                CarrierGate::Needs(alternatives) => {
+                    match alternatives.iter().find(|alternative| {
+                        requested.iter().any(|row| {
+                            alternative
+                                .iter()
+                                .all(|path| row.paths.iter().any(|seen| seen == path))
+                        })
+                    }) {
+                        Some(_) => CarrierState::Retired,
+                        None => CarrierState::NoChance(
+                            alternatives
+                                .first()
+                                .copied()
+                                .unwrap_or(&[])
+                                .join("+")
+                                .leak(),
+                        ),
+                    }
+                }
+            }
+        };
+        states.push((declaration.label, state));
+    }
+    // 声明写窄了：出现的那些**有读数**的行里，没有一行满足它的任何一组条件。
+    for declaration in declarations {
+        let CarrierGate::Needs(alternatives) = &declaration.gate else {
+            continue;
+        };
+        let with_it: Vec<&ObservedRequest> = observed
+            .iter()
+            .filter(|row| row.labels.iter().any(|label| label == declaration.label))
+            .collect();
+        // **没有路径读数的行说明不了声明对不对**：那是"这一格没有读数"，
+        // 不是"条件不成立"。只有有读数的行才能证伪一条声明。
+        let readable: Vec<&&ObservedRequest> =
+            with_it.iter().filter(|row| !row.paths.is_empty()).collect();
+        if readable.is_empty() {
+            continue;
+        }
+        let satisfied = readable.iter().any(|row| {
+            alternatives.iter().any(|alternative| {
+                alternative
+                    .iter()
+                    .all(|path| row.paths.iter().any(|seen| seen == path))
+            })
+        });
+        if !satisfied {
+            let row = readable[0];
+            contradictions.push((declaration.label, row.paths.join("+")));
+        }
+    }
+    CarrierProgress {
+        states,
+        contradictions,
+        requests: observed.len(),
+        unreadable_requests: observed.iter().filter(|row| row.paths.is_empty()).count(),
+    }
+}
+
+/// 窗口里的请求行（路径 + 承载点）。老行的 `turn_paths` 是空数组。
+async fn observed_requests(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<ObservedRequest>, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT turn_paths, known_instructions FROM {} WHERE occurred_at >= $1",
+        wire_audit::TABLE
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ObservedRequest {
+            paths: row.get("turn_paths"),
+            labels: row.get("known_instructions"),
+        })
+        .collect())
+}
+
+/// 这一窗口的退役判定。`None` = 窗口里没有请求，什么都别报。
+pub(super) async fn carrier_progress(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<Option<CarrierProgress>, sqlx_core::error::Error> {
+    let since = now - Duration::days(WINDOW_DAYS);
+    if requests_in_window(pool, since).await? == 0 {
+        return Ok(None);
+    }
+    let observed = observed_requests(pool, since).await?;
+    Ok(Some(classify_carriers(&CARRIER_PATHS, &observed)))
+}
+
 /// 窗口内的请求数。**退役进度要以它为底**。
 async fn requests_in_window(
     pool: &PgPool,
@@ -277,42 +785,247 @@ async fn requests_in_window(
     .await
 }
 
-/// **允许清单里这一窗口没出现的承载点**。报数用，不是判据。
-///
-/// # 它算的**不是**"已退役"（2026-09-21 改名，原名 `retirement_progress`）
-///
-/// "不在场"有**两种**原因，而原实现只挡住了第一种：
-///
-/// 1. **没数据**——窗口里一个请求都没有。停一周生产会让全部承载点都"不在场"，
-///    报成"全部已退役"是假进度，而且方向正好相反（真出事时看起来最像成功）。
-///    这一条从一开始就挡住了：返回 `None`。
-/// 2. **那条路径压根没跑**——只在工具轮出现的承载点，在没有工具轮的窗口里
-///    当然"不在场"。**这一条没挡住**，真机上因此报过"已退役 25 项"而实际退役 0 项
-///    （§9.50：名单里躺着 `core_autonomous_plain_turn`，而自主回合那次从没跑过）。
-///
-/// 要真判"退役"，得能区分"路径跑过而它没出现"与"路径没跑"，
-/// 而那需要一张**承载点 ↔ 所属路径**的表——**现在不存在**。
-/// 所以这个函数只报"不在场"，措辞上也只许叫"不在场"。
-pub(super) async fn absent_carriers(
-    pool: &PgPool,
-    now: DateTime<Utc>,
-) -> Result<Option<Vec<String>>, sqlx_core::error::Error> {
-    let since = now - Duration::days(WINDOW_DAYS);
-    if requests_in_window(pool, since).await? == 0 {
-        return Ok(None);
-    }
-    let observed = observed_carriers(pool, since).await?;
-    let allowlist = allowlist();
-    let mut absent: Vec<String> = yunxi_core::verifier::retired_from(&allowlist, &observed)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    absent.sort();
-    Ok(Some(absent))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::{
+        CARRIER_ALLOWLIST, CARRIER_PATHS, CarrierGate, CarrierProgress, CarrierState,
+        ObservedRequest, classify_carriers,
+    };
+    use crate::yunxi::wire_audit::TURN_PATHS;
+
+    fn row(paths: &[&str], labels: &[&str]) -> ObservedRequest {
+        ObservedRequest {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        }
+    }
+
+    fn state_of(progress: &CarrierProgress, label: &str) -> CarrierState {
+        progress
+            .states
+            .iter()
+            .find(|(seen, _)| *seen == label)
+            .map(|(_, state)| state.clone())
+            .unwrap_or_else(|| panic!("结论里没有 {label}"))
+    }
+
+    /// **这张表与允许清单必须一一对应**：少一条、多一条、重一条都红。
+    ///
+    /// 它挡的是最静默的那种坏法：新登记一条常驻指令（允许清单加一行）而忘了
+    /// 声明它属于哪条路——于是它永远"判不了"，而"判不了"在日志里与"一切正常"
+    /// 长得一模一样。
+    #[test]
+    fn every_carrier_has_exactly_one_declaration() {
+        let declared: Vec<&str> = CARRIER_PATHS.iter().map(|entry| entry.label).collect();
+        let allowed: Vec<&str> = CARRIER_ALLOWLIST.to_vec();
+        let mut sorted_declared = declared.clone();
+        sorted_declared.sort_unstable();
+        let mut sorted_allowed = allowed.clone();
+        sorted_allowed.sort_unstable();
+        assert_eq!(
+            sorted_declared, sorted_allowed,
+            "声明表与允许清单必须逐条对齐（顺序也要一致）"
+        );
+        assert_eq!(declared, allowed, "顺序也要一致——两份清单对着读才快");
+        for entry in &CARRIER_PATHS {
+            assert!(
+                !entry.why.trim().is_empty(),
+                "{}：每条声明都要指到具体的条件，否则写宽了没人抓得住",
+                entry.label
+            );
+        }
+    }
+
+    /// 声明里写的路径标记**必须都在词表里**。
+    ///
+    /// 打错一个字母（`plain_turn` 写成 `plain_round` 之外的什么）不会编译失败，
+    /// 只会让那条承载点永远"判不了"——而这正是这张表要消灭的那种静默。
+    #[test]
+    fn every_declared_path_is_a_real_one() {
+        for entry in &CARRIER_PATHS {
+            let CarrierGate::Needs(alternatives) = &entry.gate else {
+                continue;
+            };
+            assert!(
+                !alternatives.is_empty(),
+                "{}：Needs 至少要给一组条件",
+                entry.label
+            );
+            for alternative in alternatives.iter() {
+                assert!(
+                    !alternative.is_empty(),
+                    "{}：一组条件不能是空的（空组等于「随便哪一轮」，那该写 AnyRequest）",
+                    entry.label
+                );
+                for path in *alternative {
+                    assert!(
+                        TURN_PATHS.contains(path),
+                        "{}：声明的路径 {path} 不在 TURN_PATHS 词表里",
+                        entry.label
+                    );
+                }
+            }
+        }
+    }
+
+    /// **判据本身**：可判退役 / 判不了 / 不在账本，三种必须分得开。
+    #[test]
+    fn a_carrier_is_only_retired_when_its_path_actually_ran() {
+        let declarations = &CARRIER_PATHS;
+
+        // ① 群聊那一轮跑过、而只有工具轮才会出现的承载点一次没出现 ⇒ 判不了。
+        let group_only = vec![row(&["group", "plain_round"], &["core_plain_turn"])];
+        let progress = classify_carriers(declarations, &group_only);
+        assert_eq!(
+            state_of(&progress, "core_plain_turn"),
+            CarrierState::Present
+        );
+        assert_eq!(
+            state_of(&progress, "core_tool_turn"),
+            CarrierState::NoChance("tool"),
+            "工具那一轮没跑过，就不许说它退役了"
+        );
+
+        // ② 工具那一轮跑过、工具轮正文仍然一次没出现 ⇒ 可判退役。
+        let tool_round = vec![row(&["tool", "group"], &["core_tool_turn"])];
+        let progress = classify_carriers(declarations, &tool_round);
+        assert_eq!(
+            state_of(&progress, "tool_round_read_only"),
+            CarrierState::Retired,
+            "同一条路跑过而它没出现，才是退役"
+        );
+
+        // ③ 不在账本里的那三条：**怎么数都不算证据**，哪怕窗口里请求很多。
+        let busy = vec![row(&["direct", "plain_round"], &["core_plain_turn"])];
+        let progress = classify_carriers(declarations, &busy);
+        assert!(
+            matches!(
+                state_of(&progress, "core_reply_repair"),
+                CarrierState::OutsideLedger(_)
+            ),
+            "修复轮不进账本，它的不在场不是证据"
+        );
+        assert!(
+            !progress.retired().contains(&"core_reply_repair"),
+            "不在账本的条目绝不许混进退役名单"
+        );
+
+        // ④ 没有任何请求：连 AnyRequest 那几条也判不了。
+        let progress = classify_carriers(declarations, &[]);
+        assert!(progress.retired().is_empty());
+        assert_eq!(
+            state_of(&progress, "affect_tone"),
+            CarrierState::NoChance("窗口里没有请求")
+        );
+    }
+
+    /// **"一圈条件"要同时成立，不能把窗口里的路径并起来看。**
+    ///
+    /// 两行请求分别带上 `plain_round` 与 `sticker_ready`，看起来"两样都跑过"，
+    /// 但没有一行同时有——`sticker` 一次机会都没有。并起来判会把它报成退役。
+    #[test]
+    fn opportunities_are_judged_per_request_not_by_union() {
+        let split = vec![
+            row(&["direct", "plain_round"], &["core_plain_turn"]),
+            row(&["group", "sticker_ready"], &["core_group_history"]),
+        ];
+        let progress = classify_carriers(&CARRIER_PATHS, &split);
+        assert_eq!(
+            state_of(&progress, "sticker"),
+            CarrierState::NoChance("plain_round+sticker_ready"),
+            "没有一行同时满足，就没有机会——并起来看会误判成退役"
+        );
+
+        // 对照组：真有一行同时满足时，它就该可判退役。
+        let together = vec![row(
+            &["direct", "plain_round", "sticker_ready"],
+            &["core_plain_turn"],
+        )];
+        let progress = classify_carriers(&CARRIER_PATHS, &together);
+        assert_eq!(state_of(&progress, "sticker"), CarrierState::Retired);
+    }
+
+    /// **声明写窄了会被账本抓住**（反过来写宽了抓不住，这一点写在 `CarrierPath` 上）。
+    #[test]
+    fn a_narrow_declaration_shows_up_as_a_contradiction() {
+        // `core_tool_turn` 声明的是 `["tool"]`，而这一行里它出现了却没有 `tool`
+        // ⇒ 声明漏了一条路。
+        let rows = vec![row(&["group", "plain_round"], &["core_tool_turn"])];
+        let progress = classify_carriers(&CARRIER_PATHS, &rows);
+        assert_eq!(progress.contradictions.len(), 1, "{progress:?}");
+        assert_eq!(progress.contradictions[0].0, "core_tool_turn");
+        assert!(
+            progress.describe().contains("声明依据"),
+            "报不符时要把表里原来写的依据一起带出来，人才改得动"
+        );
+
+        // 对得上的一行不该报不符。
+        let ok = vec![row(&["group", "tool"], &["core_tool_turn"])];
+        assert!(
+            classify_carriers(&CARRIER_PATHS, &ok)
+                .contradictions
+                .is_empty()
+        );
+    }
+
+    /// **老行（没有路径读数）不许被当成"什么都没走过"。**
+    ///
+    /// `turn_paths` 是 2026-09-21 才有的列，之前的行读回来是空数组。把它们当成
+    /// "走过"会把没机会出现的承载点报成退役；当成"没走过"会让整窗口判不了。
+    /// 两种都不对——它们是**没有读数**，单独数出来。
+    #[test]
+    fn rows_without_a_path_reading_are_counted_separately() {
+        let rows = vec![
+            row(&[], &["core_plain_turn"]),
+            row(&["group", "plain_round"], &["core_plain_turn"]),
+        ];
+        let progress = classify_carriers(&CARRIER_PATHS, &rows);
+        assert_eq!(progress.requests, 2);
+        assert_eq!(progress.unreadable_requests, 1);
+        // 有读数的那一行满足 `group`，所以群聊那几条仍然可判。
+        assert_eq!(
+            state_of(&progress, "core_group_history"),
+            CarrierState::Retired
+        );
+        // 而老行里出现的标签不算"出现过"吗？算——它确实出现过，只是没有路径读数。
+        assert_eq!(
+            state_of(&progress, "core_plain_turn"),
+            CarrierState::Present
+        );
+
+        // **整窗口全是老行**：一句"退役"都不许说。老行没有读数，不是"什么都没走"，
+        // 也不是"什么都走过"——它什么都说明不了。
+        let only_unreadable = vec![
+            row(&[], &["core_plain_turn"]),
+            row(&[], &["core_group_history"]),
+        ];
+        let progress = classify_carriers(&CARRIER_PATHS, &only_unreadable);
+        assert_eq!(progress.unreadable_requests, 2);
+        assert!(
+            progress.retired().is_empty(),
+            "全是老行时不许判任何一条退役：{:?}",
+            progress.retired()
+        );
+        assert_eq!(
+            state_of(&progress, "affect_tone"),
+            CarrierState::NoChance("窗口里没有请求"),
+            "没有一行有读数 = 一行机会都没看见"
+        );
+    }
+
+    /// 一条承载点**只在老行里出现过**时，不许因为"那行没有读数"就报成不符。
+    #[test]
+    fn a_carrier_seen_only_in_unreadable_rows_is_not_a_contradiction() {
+        let rows = vec![row(&[], &["core_tool_turn"])];
+        let progress = classify_carriers(&CARRIER_PATHS, &rows);
+        assert!(
+            progress.contradictions.is_empty(),
+            "没有路径读数的行说明不了声明对不对：{:?}",
+            progress.contradictions
+        );
+        assert_eq!(state_of(&progress, "core_tool_turn"), CarrierState::Present);
+    }
+
     /// **一次已经修好的旧漏，和"现在还在漏"必须分得开。**
     ///
     /// 判据落在时间范围上：补登记之后闸门还会红 7 天（旧行没出窗口），
@@ -554,9 +1267,11 @@ mod tests {
                 let clean = verdicts(&pool, now).await;
                 assert_eq!(gate(&clean, NO_UNREGISTERED_SYSTEM_TEXT), Verdict::Pass);
                 assert_eq!(gate(&clean, NO_NEW_CARRIER), Verdict::Pass);
-                assert_eq!(
-                    absent_carriers(&pool, now).await.expect("progress"),
-                    None,
+                assert!(
+                    carrier_progress(&pool, now)
+                        .await
+                        .expect("progress")
+                        .is_none(),
                     "窗口内没有请求时进度必须是**未知**，不是'全部已退役'"
                 );
 
@@ -564,6 +1279,13 @@ mod tests {
                 //    用**账本里的真正文**建夹具，不要拿标签冒充内容。
                 let persona = "你叫芸汐。";
                 let (known_label, known_text) = core_model::host_instruction_catalogue()[0];
+                // 这一行的路径读数也要给：空读数意味着"这一格没有读数"，
+                // 那样后面关于退役的断言就什么都证明不了。
+                let shape = audit::TurnShape {
+                    direct: Some(true),
+                    has_message: true,
+                    ..audit::TurnShape::default()
+                };
                 let in_list = audit::inspect(
                     &[
                         BotMemory {
@@ -577,6 +1299,12 @@ mod tests {
                     ],
                     persona,
                     core_model::host_instruction_catalogue(),
+                    &shape,
+                );
+                assert_eq!(
+                    in_list.turn_paths,
+                    vec!["direct".to_owned(), "plain_round".to_owned()],
+                    "夹具要先自证：路径读数真的写进去了"
                 );
                 assert!(
                     in_list
@@ -597,23 +1325,38 @@ mod tests {
                     Verdict::Pass,
                     "人格那条不算未识别"
                 );
-                // 不在场的集合与在场集合必须**互补**：清单 = 在场 ∪ 不在场，且两边不交。
-                // （**别把"不在场"读成"已退役"**——见 `absent_carriers` 的文档。）
-                let observed_now: BTreeSet<String> =
-                    in_list.known_instructions.iter().cloned().collect();
-                let progress = absent_carriers(&pool, now)
+                // **三态判定要接上真库**：出现的进 Present，没出现而不在账本里的
+                // 不许进退役名单，而"这一行只走过 direct/plain_round"这件事要
+                // 真的把工具轮那几条挡在"判不了"里。
+                let progress = carrier_progress(&pool, now)
                     .await
                     .expect("progress")
-                    .expect("窗口内有请求，进度必须是个集合");
-                let progress_set: BTreeSet<String> = progress.iter().cloned().collect();
+                    .expect("窗口内有请求，进度必须给得出来");
+                assert_eq!(progress.requests, 1, "窗口里只有刚才那一行");
+                assert_eq!(progress.unreadable_requests, 0, "这一行有路径读数");
+                assert_eq!(progress.states.len(), CARRIER_ALLOWLIST.len());
                 assert!(
-                    progress_set.is_disjoint(&observed_now),
-                    "在产的承载点不能同时算作不在场"
+                    progress.states.iter().any(|(label, state)| {
+                        label == &known_label && *state == CarrierState::Present
+                    }),
+                    "这一行里真的出现过的承载点必须记成 Present"
                 );
-                assert_eq!(
-                    progress_set.union(&observed_now).count(),
-                    CARRIER_ALLOWLIST.len(),
-                    "清单 = 在场 ∪ 已退役"
+                assert!(
+                    !progress.retired().contains(&"core_tool_turn"),
+                    "这一行没走工具那条路，工具轮正文不许被判成退役"
+                );
+                assert!(
+                    progress
+                        .no_chance()
+                        .iter()
+                        .any(|(label, missing)| *label == "core_tool_turn" && *missing == "tool"),
+                    "它应当带着缺哪个条件进'判不了'：{:?}",
+                    progress.no_chance()
+                );
+                assert!(
+                    progress.contradictions.is_empty(),
+                    "这一行的读数与声明对得上：{:?}",
+                    progress.contradictions
                 );
 
                 // 3. 清单外的承载点 → 红，并点名。
@@ -654,6 +1397,7 @@ mod tests {
                     }],
                     "",
                     core_model::host_instruction_catalogue(),
+                    &audit::TurnShape::default(),
                 );
                 assert_eq!(
                     unregistered.unknown_system_bytes as usize,

@@ -1219,22 +1219,18 @@ async fn main() {
                 // 零提示词闸门（计划 §6 / 第 2 步）：读的是**线上账本**，
                 // 所以它回答的是"生产请求里到底还剩几条人写的指令"，不是源码里数常量。
                 match yunxi::record_prompt_verdicts().await {
-                    Ok((recorded, alerts, retired)) => {
+                    Ok((recorded, alerts, progress)) => {
                         log_gate_alerts(&alerts, recorded);
                         // 进度按 INFO 报：退役到零不做成门禁（长期红着的门等于没人看的门）。
                         // `None` = 这一窗口没有请求，进度无从谈起——**不能报成"全部退役"**。
-                        // **措辞只许说"不在场"，不许说"已退役"。**
-                        // "不在场"有两种原因：退役，**或者那条路径压根没跑**（§9.50 踩过：
-                        // 报"已退役 25 项"而实际退役 0 项，名单里躺着自主回合专用的承载点，
-                        // 而自主回合那次从没跑过）。真退役要等一张"承载点 ↔ 所属路径"的表。
-                        match retired {
-                            Some(absent) if !absent.is_empty() => println!(
-                                "[INFO] 指令承载点：{} 项在窗口内没出现（**不等于已退役**——\
-                                 也可能只是那条路径没跑）：{}",
-                                absent.len(),
-                                absent.join("、")
-                            ),
-                            Some(_) => {}
+                        //
+                        // 措辞从"不在场"改成"可判退役 / 判不了"：账本从 2026-09-21 起
+                        // 记了每一轮走的是哪几条路（`turn_paths`），于是"某条承载点没出现"
+                        // 分得成两种——**那条路跑过而它没出现**（可判退役），
+                        // 与**那条路压根没跑**（判不了）。§9.50 报"已退役 25 项"而实际 0 项，
+                        // 就是因为当时只有前者一个说法。
+                        match progress {
+                            Some(progress) => println!("[INFO] {}", progress.describe()),
                             None => println!("[INFO] 零提示词闸门：窗口内没有请求，进度未知"),
                         }
                     }

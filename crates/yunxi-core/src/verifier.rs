@@ -407,7 +407,11 @@ pub fn set_equality(expected: &BTreeSet<String>, observed: &BTreeSet<String>) ->
 /// 提示词退役要的正是后者：清单随着退役**只减不增**，每减一项就是一次收紧；
 /// 而"清单里某项暂时还没出现"是进度，不是失败。
 ///
-/// [`retired_from`] 给出这次少掉的那些，用来记进度。
+/// **"少掉的那些"曾经由 `retired_from` 直接给出**，2026-09-21 删掉了：
+/// 那个函数把"不在场"直接当成"已退役"，而"不在场"还有第二种原因——那条路
+/// 压根没跑（§9.50 因此报过"已退役 25 项"而实际 0 项）。要判退役得先知道
+/// 每一轮走的是哪几条路，那件事在账本里（`plugins/model` 的 `prompt_gates`），
+/// 不在这个只有集合运算的模块里。
 #[must_use]
 pub fn allowlist_covers(allowlist: &BTreeSet<String>, observed: &BTreeSet<String>) -> Verdict {
     let unexpected: Vec<&str> = observed.difference(allowlist).map(String::as_str).collect();
@@ -421,18 +425,6 @@ pub fn allowlist_covers(allowlist: &BTreeSet<String>, observed: &BTreeSet<String
             unexpected.join(", ")
         ),
     }
-}
-
-/// 这一次**已经不在场**的清单项——退役进度就是它。
-///
-/// 单独一个函数而不是塞进判定：它是**进度**不是判据。把进度也做成门禁，
-/// 就会得到一道长期红着的门，而那正是没人再看门禁的开始。
-#[must_use]
-pub fn retired_from<'a>(
-    allowlist: &'a BTreeSet<String>,
-    observed: &'a BTreeSet<String>,
-) -> Vec<&'a str> {
-    allowlist.difference(observed).map(String::as_str).collect()
 }
 
 /// **植入式真值**：先埋一个已知答案，再看它有没有被找回来。
@@ -620,16 +612,6 @@ mod tests {
             }
             other => panic!("清单外的东西必须红，实际 {other:?}"),
         }
-    }
-
-    #[test]
-    fn retired_from_reports_what_left_the_wire() {
-        let allow: BTreeSet<String> = ["a".to_owned(), "b".to_owned(), "c".to_owned()]
-            .into_iter()
-            .collect();
-        let observed: BTreeSet<String> = ["b".to_owned()].into_iter().collect();
-        assert_eq!(retired_from(&allow, &observed), vec!["a", "c"]);
-        assert!(retired_from(&allow, &allow).is_empty());
     }
 
     /// **"没数据"与"问不出去"必须分得开。**
