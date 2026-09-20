@@ -608,9 +608,16 @@ impl CarrierProgress {
             text.push_str(&format!("；可判退役：{}", retired.join("、")));
         }
         if !no_chance.is_empty() {
-            let detail: Vec<String> = no_chance
+            // **按缺的条件分组**：真机上第一次跑出来是 20 项平铺，其中 11 项缺的是
+            // 同一个 `tool`——那样一行日志既读不完，也看不出"哪条路没跑"这个唯一
+            // 有用的信息。分组之后它变成"缺 tool：11 项"。
+            let mut by_missing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (label, missing) in &no_chance {
+                by_missing.entry(missing).or_default().push(label);
+            }
+            let detail: Vec<String> = by_missing
                 .iter()
-                .map(|(label, missing)| format!("{label}（缺 {missing}）"))
+                .map(|(missing, labels)| format!("缺 {missing}：{} 项", labels.len()))
                 .collect();
             text.push_str(&format!("；判不了：{}", detail.join("、")));
         }
@@ -671,10 +678,16 @@ pub(super) fn classify_carriers(
             match &declaration.gate {
                 CarrierGate::OutsideLedger(why) => CarrierState::OutsideLedger(why),
                 CarrierGate::AnyRequest => {
-                    if requested.is_empty() {
+                    if !requested.is_empty() {
+                        CarrierState::Retired
+                    } else if observed.is_empty() {
                         CarrierState::NoChance("窗口里没有请求")
                     } else {
-                        CarrierState::Retired
+                        // **这两种"没有请求"不是一回事**：一条请求都没有，与
+                        // "有请求但一行路径读数都没有"（`turn_paths` 是刚加的列）。
+                        // 真机上第一次跑出来时，后者被报成了前者，读起来像"这一周
+                        // 没人跟她说话"，而实际是 39 条请求全都没有读数。
+                        CarrierState::NoChance("请求都没有路径读数")
                     }
                 }
                 CarrierGate::Needs(alternatives) => {
@@ -834,6 +847,31 @@ mod tests {
                 entry.label
             );
         }
+    }
+
+    /// **不在账本里的那五条必须逐条点名。**
+    ///
+    /// 这一格挡的是"数量悄悄变了"：往 `OutsideLedger` 里加一条很容易
+    /// （看起来只是补个理由），而每加一条就少一条被真正盯着的承载点——
+    /// 那是把监管面缩小，必须是一次明确的决定。
+    #[test]
+    fn the_carriers_outside_the_ledger_are_named_one_by_one() {
+        let outside: Vec<&str> = CARRIER_PATHS
+            .iter()
+            .filter(|entry| matches!(entry.gate, CarrierGate::OutsideLedger(_)))
+            .map(|entry| entry.label)
+            .collect();
+        assert_eq!(
+            outside,
+            vec![
+                "intrinsic_semantic_content",
+                "core_pending_outgoing_plain",
+                "core_reply_repair",
+                "plain_reply_repair",
+                "plain_text_batch_repair",
+            ],
+            "不在账本里的那几条是查出来的事实，不是省事的出口"
+        );
     }
 
     /// 声明里写的路径标记**必须都在词表里**。
@@ -1008,8 +1046,8 @@ mod tests {
         );
         assert_eq!(
             state_of(&progress, "affect_tone"),
-            CarrierState::NoChance("窗口里没有请求"),
-            "没有一行有读数 = 一行机会都没看见"
+            CarrierState::NoChance("请求都没有路径读数"),
+            "有请求但一行读数都没有——这**不是**「这一周没人跟她说话」，             报成后者会让人去查错方向"
         );
     }
 
