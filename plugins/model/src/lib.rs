@@ -1142,6 +1142,14 @@ async fn main() {
                         Err(error) => eprintln!("[ERROR] Yunxi 消息映射清理失败: {}", error),
                     }
                 }
+                // P0 上线请求审计：与回放账本同批清理。
+                match yunxi::prune_wire_audits().await {
+                    Ok(removed) if removed > 0 => {
+                        println!("[INFO] 上线请求审计清理完成，移除 {} 条", removed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[WARN] 上线请求审计清理失败: {error}"),
+                }
                 // P0 回放账本：按保留期清理（训练数据不是事实来源，保留期比记忆短）。
                 match yunxi::prune_turn_replays().await {
                     Ok(removed) if removed > 0 => {

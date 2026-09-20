@@ -39,6 +39,7 @@ mod replay_store;
 mod schema;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
+mod wire_audit;
 pub(crate) mod world_model; // World Model v4 host-side runtime (shadow)
 mod world_model_store; // World Model v4 persistence (infrastructure)
 // 宿主端全链路证据：离线念头 → 唤醒请求 → 调度 → tick → 闸门 → 规划 → 动作 → 反馈。
@@ -231,6 +232,10 @@ pub(crate) async fn initialize_database() -> Result<()> {
     if let Err(error) = replay_store::initialize_schema(&pool).await {
         // 建表失败不该拦住启动：回放是旁路采集，聊天本身不依赖它。
         eprintln!("[WARN] 回合回放账本初始化失败，本轮的决策数据不会落库: {error}");
+    }
+    // 上线请求审计（P0 第三件）：同样只建表。
+    if let Err(error) = wire_audit::initialize_schema(&pool).await {
+        eprintln!("[WARN] 上线请求审计表初始化失败，请求指纹不会留档: {error}");
     }
     if MEMORY_TRACE_STORE.get().is_none() {
         let store = Arc::new(PostgresMemoryTraceStore::new(pool.clone()));
@@ -1639,6 +1644,38 @@ where
 
 /// 回放账本的保留天数（训练数据不是事实来源，所以比记忆短）。
 const REPLAY_LOG_RETENTION_DAYS: i64 = 30;
+
+/// 上线请求审计的保留天数。它比回放更"取证"，但同样是旁路数据。
+const WIRE_AUDIT_RETENTION_DAYS: i64 = 30;
+
+/// 给"真正要发出去的那份请求"取证（P0 第三件）。
+///
+/// **best-effort**：失败只返回错误字符串。审计是旁路，绝不能因为它没写成而影响这一轮。
+pub(crate) async fn record_wire_audit(
+    messages: &[crate::model::BotMemory],
+    purpose: &str,
+) -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    // 配置是个临时值，先落成绑定再借用（`prompt().persona()` 的寿命只到语句末）。
+    let config = crate::config::get();
+    let persona = config.prompt().persona();
+    let audit = wire_audit::inspect(messages, persona);
+    wire_audit::append(pool, chrono::Utc::now(), purpose, &audit)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 按保留期清理请求审计（维护轮调用）。
+pub(crate) async fn prune_wire_audits() -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    wire_audit::prune(pool, chrono::Utc::now(), WIRE_AUDIT_RETENTION_DAYS)
+        .await
+        .map_err(|error| error.to_string())
+}
 
 /// 落一条回合回放（P0）。**best-effort**：失败只返回错误字符串，调用方记一行日志即可，
 /// 绝不影响回合本身——回放是旁路采集，聊天不依赖它。

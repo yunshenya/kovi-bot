@@ -7378,6 +7378,15 @@ impl ModelBackend for KoviModelBackend {
                     },
                 );
             }
+            // **P0 第三件：给真正要发出去的这份请求取证。**
+            //
+            // 位置就在这里——`messages` 到此定稿（人格、工具口径、关系口径、
+            // 显式条数都在上面插完），再往后就是"发给谁、怎么解析"。
+            // 存的是**指纹与形状**，不是正文：正文含用户内容，落库就欠一份按人删的能力。
+            // best-effort：审计没写成不影响这一轮。
+            if let Err(error) = super::record_wire_audit(&messages, "core_turn").await {
+                kovi::log::warn!("上线请求审计写入失败（不影响本轮）: {error}");
+            }
             // An explicit multi-message request is a transport concern, not
             // a language-model protocol. Generate each bubble as independent
             // plain text and let Core own the count, order, and delivery. This
