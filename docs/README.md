@@ -5,6 +5,12 @@
 **契约是代码**：`crates/yunxi-core/src`（109 文件 / 96,038 行）与 `plugins/model/src`（150 文件 /
 157,061 行）。这里的文档是某一时刻的快照、某一轮的设计意图，或某个专题的记录。
 
+> **2026-09-20 目标升级：** 用户给出新的总目标——**她不是一个 agent，而是一个"人"**：
+> 自己学、学到了真的用得上、能持续做事，**运行时没有提示词（行为全部训进权重）**，
+> 而且**越自由越好**。落地架构、选型与分阶段路线见
+> [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)；
+> Cortex v3 的器官层与硬边界继续有效，本目录的 v3 方案仍是器官层与边界层的现行文档。
+
 **这个目录里的多数文档不描述今天的系统。** 原有 102 份 markdown 里，53 份是评审记录、15 份是设计快照，
 两者占 79% 的字节；描述"现在是什么 / 接下来做什么"的只有 25 份（17%）。本轮新增 7 份研究依据
 （[`docs/research/`](research/)），合计 109 份。所以：
@@ -89,6 +95,10 @@
 | P5 | 自发接触内核化（替换宿主随机抽签） | 未开始 |
 | P6 | 持续闭环 + 治理（三速学习、评测门禁） | 未开始；依据见 [`research/learning-loop.md`](research/learning-loop.md) |
 
+**目标升级后的主方案（2026-09-20）**： [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)
+——本地 3–4B 承担决策/工具/风格、云端保留事实与推理、运行时零提示词（五类允许条件 + 一条哈希锚点）、
+验证器优先的终身学习闭环、三个起步自主任务域、以及"自由最大化但不开放元控制与自我部署"的边界表。
+
 Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核实：core 下 13 个目录、
 `lib.rs` 22 个模块，没有 cortex）——本方案是计划，不是现状。
 
@@ -113,6 +123,9 @@ Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核�
 | [`affect-and-motivation.md`](research/affect-and-motivation.md) | P4：情绪与动机用什么表示、凭什么更新 | 缺的是**评价层**不是维度数；实测出 `social_energy` 的**双量纲**断层 |
 | [`learning-loop.md`](research/learning-loop.md) | P6：三速学习、评测门禁、删除承诺 | 人格头**没有验证器**；回放协议缺 propensity（离线评估因此无定义）；匿名化不成立 |
 | [`local-toolchain.md`](research/local-toolchain.md) | 部署前提：本地推理与训练的物理约束 | 方案里的延迟前提**差两个数量级**；另有 prefill、KV 拷贝、生产构建三条结构性成本 |
+| [`neuro-sama.md`](research/neuro-sama.md) | 参照系：Neuro-sama 公开记录里到底有什么 | "人格在权重里、没有提示词"是**社群传说**；真正可抄的是**注册式动作接口与职责分离** |
+| [`zero-prompt-and-scale.md`](research/zero-prompt-and-scale.md) | 零提示词 + 模型规模 + 放哪台机器 | "零提示词"可行、"零条件"不可行；**3–4B 是可行区间**（工具 3B 已非容量瓶颈、人格下限 ≈2B） |
+| [`autonomy-and-learning.md`](research/autonomy-and-learning.md) | 自主任务从哪来、自由的边界、经验怎么写进权重 | 能力来自**环境的成功信号**；**自建技能库实测无效**；自由最大化 = 抬 C3/C4 配额、不动 C1/C2 |
 
 这些文档与设计文档的**分工**：research 只写"文献与公开资料支持什么、不支持什么"，
 工程结论写在设计文档里；两者冲突时，冲突本身要写进设计文档，不许两边各说一套。
@@ -220,8 +233,11 @@ v2 设计图与对齐过程另有三份：[`yunxi-core-v2-design-redraw.md`](yun
 
 - **没有一份"记忆系统现状"总览**。今天关于记忆的五份文档各说一段（v2 写回、Mind 情节库、
   legacy 退役、相处信号、隐私保留），P3 动手前需要先补一份现状说明。
-- **没有训练/数据治理的操作手册**。P0 的回放协议、P6 的 ExperiencePool→Curator→Dataset→Eval→
-  Shadow→Canary→Release 目前只在方案里；下一步是把它写成可执行脚本 + 门禁。
+- **没有训练/数据治理的操作手册**。P0 的回放协议（含 propensity）、P6 的
+  ExperiencePool→Curator→Dataset→Eval→Shadow→Canary→Release 目前只在方案里；
+  下一步是把它写成可执行脚本 + 门禁（`tools/` 下）。
+- **没有"技能/任务条目"的登记格式与审核流程**。v2 方案 §5/§6 定了原则（人审入库、验证器准入），
+  但登记表、审核入口与退休策略还没落。
 - **没有评测口径文档**。主动发言率、正确沉默率、记忆引用率这些指标只有名字，没有定义、采样与
   采样窗口（见 §9 末：口径应从既有事故记录里取）。
 - **`docs/review-*/` 三个目录共 47 份分片**：其中 09-17 的 19 片已被 09-18 逐片复核，可整体降级为
