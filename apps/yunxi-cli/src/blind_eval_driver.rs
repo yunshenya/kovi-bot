@@ -45,6 +45,71 @@ pub struct EvalMaterials {
     /// 评分。`blind` 那一段不需要它；`report` 那一段必须有。
     #[serde(default)]
     pub scores: Vec<AxisScore>,
+    /// 两臂的**平均回复长度**允许差多少（相对值）。超过就拒绝出结论。
+    ///
+    /// 为什么要有这一条：2026-09-20 实测这个评委对长度有强烈偏好——
+    /// 把**同一条文本**截短一半再让它选，11/15 判给了长的那版，
+    /// `capability_floor` 上更是 5/5。而被试那一臂很可能**正是被训短的那一臂**
+    /// （§9.28 刻意把风格训短）。那样得出的"劣化"是**量具的产物，不是模型的**。
+    ///
+    /// 与其给一份看起来完整、实际不可信的结论，不如**拒绝出**。
+    #[serde(default = "default_max_length_skew")]
+    pub max_length_skew: f64,
+}
+
+fn default_max_length_skew() -> f64 {
+    0.25
+}
+
+impl EvalMaterials {
+    /// 两臂的平均回复长度差了多少（相对较长的那个），以及各自的均值。
+    ///
+    /// 只看 `replies` 的字节数：中文一个字三字节，长度是成比例的，
+    /// 而这里要的是"两臂可不可比"，不是精确的字数。
+    fn length_skew(&self) -> Option<(f64, f64, f64)> {
+        let [first, second] = self.arms.as_slice() else {
+            return None;
+        };
+        let mean = |replies: &[String]| -> f64 {
+            if replies.is_empty() {
+                return 0.0;
+            }
+            replies.iter().map(|reply| reply.len()).sum::<usize>() as f64 / replies.len() as f64
+        };
+        let (subject, other) = if self.subject_is_first_arm {
+            (mean(&first.replies), mean(&second.replies))
+        } else {
+            (mean(&second.replies), mean(&first.replies))
+        };
+        let longer = subject.max(other);
+        if longer <= 0.0 {
+            return None;
+        }
+        Some((subject, other, (subject - other).abs() / longer))
+    }
+
+    /// **两臂长度不可比就拒绝出结论。**
+    ///
+    /// 这是"机器管得住"那一侧的做法：把校准结论写成一道闸门，
+    /// 而不是写进文档指望下一次记得手动检查。实测过一次它的代价——
+    /// 见 §9.36 与 §9.37：一份三轴全劣化的结论，事后发现量具本身就偏。
+    fn check_length_balance(&self) -> Result<(), String> {
+        let Some((subject, other, skew)) = self.length_skew() else {
+            return Ok(());
+        };
+        if skew <= self.max_length_skew {
+            return Ok(());
+        }
+        Err(format!(
+            "两臂的回复长度不可比，拒绝出结论：被试臂平均 {subject:.0} 字节、\
+             另一臂平均 {other:.0} 字节，相差 {:.0}%（上限 {:.0}%）。\
+             这个评委对长度有已知偏好（同一条文本截短一半，11/15 判给了长的），\
+             长度差这么多时给出的\"劣化\"分不清是模型差还是量具偏。\
+             先做等长对照，或把 max_length_skew 显式调大并在报告里说明理由。",
+            skew * 100.0,
+            self.max_length_skew * 100.0
+        ))
+    }
 }
 
 /// 材料里一条轴的输入。
@@ -102,6 +167,9 @@ pub struct BlindOutput {
 /// 跑 `blind` 那一段。
 pub fn blind_stage(raw: &str) -> Result<String, String> {
     let materials = EvalMaterials::parse(raw)?;
+    // 在盲化**之前**查：材料本来就不可比的话，不该让评委白花力气，
+    // 更不该让一份不可比的对照流到评分那一步。
+    materials.check_length_balance()?;
     let pre_registration = materials.pre_registration()?;
     let blinding = materials.blinding()?;
     let output = BlindOutput {
@@ -118,6 +186,9 @@ pub fn blind_stage(raw: &str) -> Result<String, String> {
 /// 等于把这份契约变成"只能看、不能用"。
 pub fn report_stage(raw: &str) -> Result<(EvalReport, String), String> {
     let materials = EvalMaterials::parse(raw)?;
+    // 两段都要查：材料可能是**分别**喂给两段的（两段式的本意就是中间隔着评委），
+    // 只查一段等于给"手工拼一份材料"留了门。
+    materials.check_length_balance()?;
     let pre_registration = materials.pre_registration()?;
     let blinding = materials.blinding()?;
     let report = tally(
@@ -129,7 +200,20 @@ pub fn report_stage(raw: &str) -> Result<(EvalReport, String), String> {
         &pre_registration,
     )
     .map_err(describe)?;
-    let summary = summarize(&report);
+    // **每一份报告都带上两臂的长度差**，不管它有没有过闸门。
+    //
+    // 闸门只管"差到不可比就拒绝"，管不了"差 20% 时那份结论有多少是量具的"——
+    // 实测过的：§9.36 那份材料的两臂差 20.6%，**过了闸门，而评委的长度偏好
+    // 在 capability_floor 上是 5/5**。所以这个数要一直摆在人眼前，
+    // 而不是只在越线时才出现。
+    let mut summary = summarize(&report);
+    if let Some((subject, other, skew)) = materials.length_skew() {
+        summary = format!(
+            "两臂长度：被试 {subject:.0} 字节 / 另一臂 {other:.0} 字节（差 {:.0}%，闸门 {:.0}%）\n{summary}",
+            skew * 100.0,
+            materials.max_length_skew * 100.0
+        );
+    }
     Ok((report, summary))
 }
 
@@ -227,6 +311,54 @@ mod tests {
             }
         }
         format!("[{}]", scores.join(","))
+    }
+
+    /// **两臂长度不可比时，两段都必须拒绝。**
+    ///
+    /// 这条闸门是 §9.37 那次校准的直接产物：评委对长度有已知偏好
+    /// （同一条文本截短一半，11/15 判给长的；capability_floor 上 5/5），
+    /// 而被试很可能正是被训短的那一臂。长度差太多时那份"劣化"分不清
+    /// 是模型差还是量具偏——**与其给一份不可信的结论，不如拒绝出。**
+    ///
+    /// 两段都查：材料可以分别喂给两段（两段式的本意就是中间隔着评委），
+    /// 只查一段等于给"手工拼一份材料"留了门。
+    #[test]
+    fn incomparable_reply_lengths_are_rejected_before_any_verdict() {
+        // 被试平均 40 字节、另一臂平均 400 字节 —— 差 90%，远超默认的 25%
+        let skewed = materials("[]")
+            .replace(r#""a0", "a1", "a2", "a3""#, r#""短", "短", "短", "短""#)
+            .replace(
+                r#""b0", "b1", "b2", "b3""#,
+                r#""很长很长很长很长很长很长很长很长很长很长", "很长很长很长很长很长很长很长很长很长很长", "很长很长很长很长很长很长很长很长很长很长", "很长很长很长很长很长很长很长很长很长很长""#,
+            );
+        for stage in ["blind", "report"] {
+            let outcome = if stage == "blind" {
+                blind_stage(&skewed).map(|_| String::new())
+            } else {
+                report_stage(&skewed).map(|(_, text)| text)
+            };
+            let error = outcome.expect_err("长度不可比时必须拒绝");
+            assert!(
+                error.contains("不可比") && error.contains("字节"),
+                "{stage} 段的理由要说清两臂各多长：{error}"
+            );
+        }
+
+        // 长度可比时照常出结论：同一份材料把长度改成接近的
+        let balanced = materials("[]")
+            .replace(
+                r#""a0", "a1", "a2", "a3""#,
+                r#""短短的", "短短的", "短短的", "短短的""#,
+            )
+            .replace(
+                r#""b0", "b1", "b2", "b3""#,
+                r#""长一点", "长一点", "长一点", "长一点""#,
+            );
+        assert!(
+            blind_stage(&balanced).is_ok(),
+            "长度接近时不该拒绝：{:?}",
+            blind_stage(&balanced).err()
+        );
     }
 
     #[test]
