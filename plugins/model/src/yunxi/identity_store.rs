@@ -1,4 +1,5 @@
 use super::delivery_ledger::{delete_group_domain_rows, delete_person_domain_rows};
+use super::dialogue_store::DELETE_SAMPLES_BY_SCOPES;
 use super::memory_trace_store::DELETE_TRACES_BY_SCOPES;
 use super::owner_lock::{self, DurableOwner};
 use super::world_model::ShadowScope;
@@ -42,6 +43,8 @@ pub(crate) struct PersonDomainDeletion {
     /// 痕迹存的是**原文摘要**（`summary`）与作用域 UUID，而且没有外键级联；不单独
     /// 计数，擦除回执就看不出"这两本账里有一本没擦"。
     pub(crate) memory_traces: u64,
+    /// 对话语料删掉的行数。理由同上，而且这张表存的是**逐字原文**。
+    pub(crate) dialogue_samples: u64,
     pub(crate) open_loops: u64,
     pub(crate) affect_states: u64,
     pub(crate) relations: u64,
@@ -134,6 +137,7 @@ impl PersonDomainDeletion {
             + self.delivery_ledger
             + self.memories
             + self.memory_traces
+            + self.dialogue_samples
             + self.open_loops
             + self.affect_states
             + self.relations
@@ -142,17 +146,18 @@ impl PersonDomainDeletion {
     }
 }
 
-/// 痕迹表里这些作用域的行一并删掉。
+/// **按作用域删一张"带正文但没有外键级联"的表。**
 ///
-/// 痕迹（`yunxi_memory_traces`）存的是**原文摘要**与作用域 UUID，而且没有外键
-/// 级联：不显式删，被删者的痕迹会一直留在库里，`promoted_memory_id` 还会指向一条
-/// 已经不在的记忆。这是隐私面，必须与 `yunxi_memories` 在同一批里删掉，并把行数
-/// 如实计进擦除回执。
+/// 抽出这一个函数而不是每张表抄一遍：这类表的删除语句必须**逐字一致**，
+/// 两处各写一条迟早会漂开——而漂开的后果正是"回执说擦干净了、原文还在库里"。
+/// 作用域是**多态**的（person / conversation / global 共用 `scope_id`），
+/// 所以一个外键指不了两个主体，只能显式删；`IS NOT DISTINCT FROM` 兜住 global 的 NULL。
 ///
-/// SQL 与端口实现共用一份（[`DELETE_TRACES_BY_SCOPES`]）：两处各写一条迟早会漂开，
-/// 而这一条漂开的后果正是"回执说擦干净了、原文还在库里"。
-async fn delete_memory_traces_for(
+/// `sql` 由各表自己提供（[`DELETE_TRACES_BY_SCOPES`] /
+/// [`DELETE_SAMPLES_BY_SCOPES`]），绑定与作用域编码只有这一份。
+async fn delete_scoped_rows(
     transaction: &mut Transaction<'_, Postgres>,
+    sql: &str,
     scopes: &[MemoryScope],
 ) -> Result<u64, IdentityStoreError> {
     if scopes.is_empty() {
@@ -165,13 +170,38 @@ async fn delete_memory_traces_for(
         scope_kinds.push(kind.to_owned());
         scope_ids.push(id);
     }
-    let result = query(DELETE_TRACES_BY_SCOPES)
+    let result = query(sql)
         .bind(&scope_kinds)
         .bind(&scope_ids)
         .execute(&mut **transaction)
         .await
         .map_err(IdentityStoreError::storage)?;
     Ok(result.rows_affected())
+}
+
+/// 痕迹表里这些作用域的行一并删掉。
+///
+/// 痕迹（`yunxi_memory_traces`）存的是**原文摘要**与作用域 UUID，而且没有外键
+/// 级联：不显式删，被删者的痕迹会一直留在库里，`promoted_memory_id` 还会指向一条
+/// 已经不在的记忆。这是隐私面，必须与 `yunxi_memories` 在同一批里删掉，并把行数
+/// 如实计进擦除回执。
+async fn delete_memory_traces_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    scopes: &[MemoryScope],
+) -> Result<u64, IdentityStoreError> {
+    delete_scoped_rows(transaction, DELETE_TRACES_BY_SCOPES, scopes).await
+}
+
+/// 对话语料（`yunxi_dialogue_samples`）里这些作用域的行一并删掉。
+///
+/// 与痕迹**完全同一个理由**：这张表存的是**原文**（那一轮的上下文与她真正发出去的
+/// 回复）与作用域 UUID，也没有外键级联。它是第 2 步训练人格 LoRA 的语料——
+/// 也就是说，它比痕迹更值得被删干净。
+async fn delete_dialogue_samples_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    scopes: &[MemoryScope],
+) -> Result<u64, IdentityStoreError> {
+    delete_scoped_rows(transaction, DELETE_SAMPLES_BY_SCOPES, scopes).await
 }
 
 impl PostgresIdentityStore {
@@ -1012,6 +1042,9 @@ impl PostgresIdentityStore {
             );
             deleted.memory_traces +=
                 delete_memory_traces_for(&mut transaction, &trace_scopes).await?;
+            // 对话语料用**同一份作用域列表**：它存的是逐字原文，与痕迹同级。
+            deleted.dialogue_samples +=
+                delete_dialogue_samples_for(&mut transaction, &trace_scopes).await?;
             deleted.open_loops +=
                 query("DELETE FROM yunxi_open_loops WHERE owner_kind = 'person' AND owner_id = $1")
                     .bind(person_id)
@@ -1064,14 +1097,21 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?
             .rows_affected();
-            // 会话名下的痕迹同批删掉（同样存着原文摘要、同样没有外键级联）。
-            deleted.memory_traces += delete_memory_traces_for(
-                &mut transaction,
-                &[MemoryScope::Conversation(ConversationId::from_uuid(
-                    *conversation_id,
-                ))],
-            )
-            .await?;
+            // 会话名下的痕迹与对话语料同批删掉（同样存着原文、同样没有外键级联）。
+            //
+            // **这一句看起来是多余的**（上面按 person 作用域那次已经把同一个
+            // `conversation_ids` 列表删过一遍了），变异测试也证实"删掉它用例不变红"。
+            // 它不是多余的：上面那次在 `if let Some(person_id)` 里面，而
+            // **身份已解绑、会话还在**（`person_id == None`）时不会执行，那时只剩这里
+            // 能删。判据缺口在用例那一侧——没有覆盖 `person_id == None` 那条分支，
+            // 不是这一句该删。
+            let conversation_scope = [MemoryScope::Conversation(ConversationId::from_uuid(
+                *conversation_id,
+            ))];
+            deleted.memory_traces +=
+                delete_memory_traces_for(&mut transaction, &conversation_scope).await?;
+            deleted.dialogue_samples +=
+                delete_dialogue_samples_for(&mut transaction, &conversation_scope).await?;
             deleted.open_loops += query(
                 "DELETE FROM yunxi_open_loops
                  WHERE owner_kind = 'conversation' AND owner_id = $1",
@@ -1285,14 +1325,12 @@ impl PostgresIdentityStore {
             .await
             .map_err(IdentityStoreError::storage)?
             .rows_affected();
-            // 群会话名下的痕迹同批删掉（存着原文摘要、没有外键级联）。
-            deleted += delete_memory_traces_for(
-                &mut transaction,
-                &[MemoryScope::Conversation(ConversationId::from_uuid(
-                    conversation_id,
-                ))],
-            )
-            .await?;
+            // 群会话名下的痕迹与对话语料同批删掉（存着原文、没有外键级联）。
+            let group_scope = [MemoryScope::Conversation(ConversationId::from_uuid(
+                conversation_id,
+            ))];
+            deleted += delete_memory_traces_for(&mut transaction, &group_scope).await?;
+            deleted += delete_dialogue_samples_for(&mut transaction, &group_scope).await?;
             deleted += query(
                 "DELETE FROM yunxi_open_loops
                  WHERE owner_kind = 'conversation' AND owner_id = $1",

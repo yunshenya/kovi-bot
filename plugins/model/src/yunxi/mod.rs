@@ -7,6 +7,7 @@ pub(crate) mod core_model;
 pub(crate) mod database;
 pub(crate) mod delivery;
 mod delivery_ledger;
+mod dialogue_store;
 pub(crate) mod embedding;
 pub(crate) mod events;
 mod executive_store;
@@ -240,6 +241,10 @@ pub(crate) async fn initialize_database() -> Result<()> {
     if let Err(error) = wire_audit::initialize_schema(&pool).await {
         eprintln!("[WARN] 上线请求审计表初始化失败，请求指纹不会留档: {error}");
     }
+    // 对话语料（第 2 步）：目前**只有建表与擦除**，写入函数在擦除用例通过之后才进来
+    // （顺序理由见 `dialogue_store` 的模块文档）。建表失败要挡住启动：
+    // 它没有既有的降级路径，静默缺表只会让将来的写入以一个更难查的方式失败。
+    dialogue_store::initialize_schema(&pool).await?;
     // 验证器判定账本（P0 第四件）：同样只建表，且**没有保留期**——
     // 它记的是"门禁本身还成不成立"，删掉就看不出无声失效。
     if let Err(error) = verifier_store::initialize_schema(&pool).await {
@@ -2185,6 +2190,15 @@ mod erasure_tests {
             .initialize_schema()
             .await
             .expect("应初始化 relation schema");
+        // 擦除会按作用域删两张**带正文、没有外键级联**的表：痕迹与对话语料。
+        // 缺任何一张都会让用例在真正要验的那一步之前先报 42P01（坑见上面的注释）。
+        crate::yunxi::memory_trace_store::PostgresMemoryTraceStore::new(pool.clone())
+            .initialize_schema()
+            .await
+            .expect("应初始化 memory trace schema");
+        crate::yunxi::dialogue_store::initialize_schema(pool)
+            .await
+            .expect("应初始化 dialogue sample schema");
         store
     }
 
@@ -2790,6 +2804,133 @@ mod erasure_tests {
             });
     }
 
+    /// **对话语料必须与记忆同批擦掉，而且不许碰到别人。**
+    ///
+    /// 这张表存的是**逐字原文**——那一轮她看到的上下文，与她真正发出去的那条回复。
+    /// 它与 `yunxi_memory_traces` 同一个形状：作用域是多态的（person / conversation
+    /// 共用 `scope_id`），所以**一个外键指不了两个主体、没有级联兜底**。
+    /// 少写一句 DELETE，"回执说擦干净了、原文还在库里"，而且**没有任何东西会报错**。
+    ///
+    /// 用例钉三件事：person 作用域的行删掉、该人直接会话作用域的行也删掉、
+    /// **别人的一行都不能少**。第三条同样重要——按 `scope_id` 删的表，谓词写错的
+    /// 典型后果不是"删少了"而是**"删多了"**。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn person_erasure_purges_dialogue_samples_for_person_and_conversation() {
+        let _guard = super::db_test_serial();
+        use sqlx_core::query::query;
+        use sqlx_core::query_scalar::query_scalar;
+        use sqlx_postgres::PgPoolOptions;
+
+        async fn insert_sample(
+            pool: &PgPool,
+            scope_kind: &str,
+            scope_id: uuid::Uuid,
+            context: &str,
+            reply: &str,
+        ) {
+            query(
+                "INSERT INTO yunxi_dialogue_samples
+                    (id, occurred_at, scope_kind, scope_id, turn_id, purpose,
+                     policy_version, context, reply)
+                 VALUES ($1, NOW(), $2, $3, $4, 'core_turn', 'test-policy', $5, $6)",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(scope_kind)
+            .bind(scope_id)
+            .bind(format!("turn-{}", uuid::Uuid::new_v4().simple()))
+            .bind(context)
+            .bind(reply)
+            .execute(pool)
+            .await
+            .expect("应写入一条对话样本");
+        }
+
+        async fn sample_rows(pool: &PgPool, scope_kind: &str, scope_id: uuid::Uuid) -> i64 {
+            query_scalar(
+                "SELECT COUNT(*) FROM yunxi_dialogue_samples
+                 WHERE scope_kind = $1 AND scope_id = $2",
+            )
+            .bind(scope_kind)
+            .bind(scope_id)
+            .fetch_one(pool)
+            .await
+            .expect("应能数出样本行数")
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+
+                let (identity, direct, person_uuid) = seed_person_with_memory(&pool, &store).await;
+                let conversation_uuid: uuid::Uuid = query_scalar(
+                    "SELECT conversation_id FROM yunxi_external_conversations
+                     WHERE platform = 'qq' AND external_id = $1",
+                )
+                .bind(direct.external_id())
+                .fetch_one(&pool)
+                .await
+                .expect("应能查到该人的直接会话");
+
+                // 别人的一行：同一张表、不同 scope_id。删多了会在这里现形。
+                let stranger = uuid::Uuid::new_v4();
+                insert_sample(&pool, "person", person_uuid, "他说在吗", "在的").await;
+                insert_sample(
+                    &pool,
+                    "conversation",
+                    conversation_uuid,
+                    "群里有人问她",
+                    "来了",
+                )
+                .await;
+                insert_sample(&pool, "person", stranger, "别人的原话", "别人的回复").await;
+                assert_eq!(sample_rows(&pool, "person", person_uuid).await, 1);
+                assert_eq!(
+                    sample_rows(&pool, "conversation", conversation_uuid).await,
+                    1
+                );
+
+                let deleted = store
+                    .delete_person_domain_data(&identity, &direct)
+                    .await
+                    .expect("擦除应成功");
+
+                assert_eq!(
+                    sample_rows(&pool, "person", person_uuid).await,
+                    0,
+                    "person 作用域的语料必须清空——这是这次变更的全部理由"
+                );
+                assert_eq!(
+                    sample_rows(&pool, "conversation", conversation_uuid).await,
+                    0,
+                    "该人的直接会话作用域也必须一起清空"
+                );
+                assert_eq!(
+                    sample_rows(&pool, "person", stranger).await,
+                    1,
+                    "别人的一行都不能少：按 scope_id 删的表，谓词写错常常是删多了"
+                );
+                assert_eq!(
+                    deleted.dialogue_samples, 2,
+                    "回执要如实计入对话语料删除行数，否则看不出这两本账里有一本没擦"
+                );
+
+                // 收尾：把陌生人的那一行清掉，别留给同库的下一条用例。
+                query("DELETE FROM yunxi_dialogue_samples WHERE scope_id = $1")
+                    .bind(stranger)
+                    .execute(&pool)
+                    .await
+                    .expect("应清理夹具");
+            });
+    }
+
     /// 群级同理：群影子会话 id 是 `group:{gid}` 的确定性 UUIDv5，规范化 conversation
     /// id 删不到它（评审 K2）。群擦除必须两者都进谓词。
     #[test]
@@ -2934,6 +3075,116 @@ mod erasure_tests {
                     recreated, 0,
                     "擦除之后不得再解析/重建该群的 canonical 会话映射"
                 );
+            });
+    }
+
+    /// **群擦除必须把该群会话的对话语料一并清掉，且不许碰到别的群。**
+    ///
+    /// 群擦除走的是**另一条代码路径**（`delete_qq_group_domain_data`），
+    /// 不是人擦除那条：两条路径各自要显式删一遍，所以各自都要有用例。
+    /// 只测人擦除会让群路径上的漏删静默留在库里——而这张表存的是逐字原文。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn group_erasure_purges_the_dialogue_samples_of_that_group_only() {
+        let _guard = super::db_test_serial();
+        use sqlx_core::query::query;
+        use sqlx_core::query_scalar::query_scalar;
+        use sqlx_postgres::PgPoolOptions;
+
+        async fn insert_sample(pool: &PgPool, scope_id: uuid::Uuid, reply: &str) {
+            query(
+                "INSERT INTO yunxi_dialogue_samples
+                    (id, occurred_at, scope_kind, scope_id, turn_id, purpose,
+                     policy_version, context, reply)
+                 VALUES ($1, NOW(), 'conversation', $2, $3, 'core_turn', 'test-policy',
+                         '群里有人问她', $4)",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(scope_id)
+            .bind(format!("turn-{}", uuid::Uuid::new_v4().simple()))
+            .bind(reply)
+            .execute(pool)
+            .await
+            .expect("应写入一条对话样本");
+        }
+
+        async fn sample_rows(pool: &PgPool, scope_id: uuid::Uuid) -> i64 {
+            query_scalar(
+                "SELECT COUNT(*) FROM yunxi_dialogue_samples
+                 WHERE scope_kind = 'conversation' AND scope_id = $1",
+            )
+            .bind(scope_id)
+            .fetch_one(pool)
+            .await
+            .expect("应能数出样本行数")
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("需要 DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("应连接 PostgreSQL");
+                let store = initialize_erasure_schemas(&pool).await;
+                let _ = super::IDENTITY_STORE.set(std::sync::Arc::clone(&store));
+
+                async fn resolve_group(
+                    store: &std::sync::Arc<crate::yunxi::identity_store::PostgresIdentityStore>,
+                    group_id: i64,
+                ) -> yunxi_core::ConversationId {
+                    store
+                        .resolve_conversation(&super::qq::group(group_id).expect("valid group"))
+                        .await
+                        .expect("group conversation should resolve")
+                }
+
+                let suffix = (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
+                // A：有语料、要擦；B：有语料、**不擦**（"别人的不能少"）；C：没语料（回执基线）。
+                let group_a = 4_000_000_000_000_i64 + suffix;
+                let group_b = 4_500_000_000_000_i64 + suffix;
+                let group_c = 5_000_000_000_000_i64 + suffix;
+                let conversation_a = resolve_group(&store, group_a).await;
+                let conversation_b = resolve_group(&store, group_b).await;
+                let conversation_c = resolve_group(&store, group_c).await;
+
+                insert_sample(&pool, conversation_a.into_uuid(), "本群的那条").await;
+                insert_sample(&pool, conversation_b.into_uuid(), "别的群的那条").await;
+
+                let deleted_with = super::delete_qq_group_domain_data(group_a, &[conversation_a])
+                    .await
+                    .expect("群擦除应成功");
+                let deleted_without =
+                    super::delete_qq_group_domain_data(group_c, &[conversation_c])
+                        .await
+                        .expect("群擦除应成功");
+
+                assert_eq!(
+                    sample_rows(&pool, conversation_a.into_uuid()).await,
+                    0,
+                    "群擦除必须删掉本群会话作用域下的对话语料"
+                );
+                assert_eq!(
+                    sample_rows(&pool, conversation_b.into_uuid()).await,
+                    1,
+                    "别的群的语料一行都不能少"
+                );
+                // 群擦除的回执是一个**总数**（没有分表计数），所以判据用差值：
+                // A 与 C 形状相同，只差那一条语料，回执就该正好差 1。
+                // 少了这一条，"删了但没计数"就完全看不出来——回执会少报。
+                assert_eq!(
+                    deleted_with,
+                    deleted_without + 1,
+                    "回执必须把对话语料算进去（有语料 {deleted_with} / 无语料 {deleted_without}）"
+                );
+
+                query("DELETE FROM yunxi_dialogue_samples WHERE scope_id = $1")
+                    .bind(conversation_b.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("应清理夹具");
             });
     }
 

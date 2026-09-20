@@ -348,7 +348,9 @@ jobs:
             yunxi::erasure_tests::person_erasure_purges_world_model_rows_written_under_shadow_scope_ids \
             yunxi::erasure_tests::group_erasure_purges_world_model_rows_written_under_the_shadow_scope \
             yunxi::erasure_tests::group_erasure_deletes_relation_notes_for_the_pre_delete_conversation \
-            yunxi::erasure_tests::group_world_store_failure_must_not_take_the_group_erasure_down_with_it
+            yunxi::erasure_tests::group_world_store_failure_must_not_take_the_group_erasure_down_with_it \
+            yunxi::erasure_tests::person_erasure_purges_dialogue_samples_for_person_and_conversation \
+            yunxi::erasure_tests::group_erasure_purges_the_dialogue_samples_of_that_group_only
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
