@@ -11,15 +11,23 @@ QQ 机器人。她支持群聊/私聊、兼容 OpenAI Responses 或 Chat Complet
 - 她**拥有自己的认知循环**（怎么走一步、这一步为了什么、试过什么、等到哪一步为止、
   在什么信任档位下可以动手），宿主只声明能力并执行——
   [**Core 拥有什么：边界与理由**](docs/yunxi-core-boundary.md)。
-- Core 应该是什么、分几个阶段： [`docs/yunxi-core-architecture.md`](docs/yunxi-core-architecture.md)。
+- 文档地图与每份文档的状态： [`docs/README.md`](docs/README.md)。Core 的历史需求快照见
+  [`docs/yunxi-core-architecture.md`](docs/yunxi-core-architecture.md)。
+- 下一阶段已拍板的落地方案：
+  [`docs/yunxi-cortex-v3-landing-plan.md`](docs/yunxi-cortex-v3-landing-plan.md)；研究上游见
+  [`docs/yunxi-mindnet-v1-design.md`](docs/yunxi-mindnet-v1-design.md)。
 
 ## 文档地图
 
 | 想了解 | 读这个 |
 | --- | --- |
+| 全部开发文档的状态、演进链与阅读顺序 | [`docs/README.md`](docs/README.md) |
 | 边界切在哪、每条规则为什么这么定 | [`docs/yunxi-core-boundary.md`](docs/yunxi-core-boundary.md) |
 | Core 抽象收口（知觉/表达/作为/承诺/沉默）的迁移台账 | [`docs/core-abstractions-ledger.md`](docs/core-abstractions-ledger.md) |
-| Core 的需求、阶段与完成度 | [`docs/yunxi-core-architecture.md`](docs/yunxi-core-architecture.md) |
+| Core 的历史需求 v2 快照 | [`docs/yunxi-core-architecture.md`](docs/yunxi-core-architecture.md) |
+| 下一阶段 Cortex v3 落地方案 | [`docs/yunxi-cortex-v3-landing-plan.md`](docs/yunxi-cortex-v3-landing-plan.md) |
+| MindNet 研究结论与资产布局 | [`docs/yunxi-mindnet-v1-design.md`](docs/yunxi-mindnet-v1-design.md) |
+| 当前所有模型指令承载点 | [`docs/model-instruction-inventory.md`](docs/model-instruction-inventory.md) |
 | 环境如何向 Agent 发布上下文与动作空间 | [`docs/yunxi-affordance-cognitive-io-v8.md`](docs/yunxi-affordance-cognitive-io-v8.md) |
 | 全部配置项与逐条说明 | [`bot.conf.example.toml`](bot.conf.example.toml)（唯一权威，此处不再重复） |
 | 管理后台每一页能做什么 | [`docs/admin-dashboard.md`](docs/admin-dashboard.md) |

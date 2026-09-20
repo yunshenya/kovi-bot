@@ -163,7 +163,7 @@ const MAX_DELIVERABLE_BUBBLES_PER_TURN: usize =
 /// 拼进来。2026-09-14 之前这里写着"答案需要展开就在一到三个气泡之内说完整""可以
 /// 保留 Markdown、换行或代码"，于是事实类问题（黎曼猜想、角色属性、分类问题）
 /// 一律被写成百科条目：中位 119 字、最长 428 字、一半带破折号。那份许可已经删掉。
-const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完、写完就停。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；不要输出 JSON、动作协议、格式说明或思考过程。确实有两件彼此独立、合并不自然的事要说时（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情），可以写成两个气泡：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。每个气泡都必须带来新的内容，不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开，最多三个气泡。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
+const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完、写完就停。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；除本提示明确列出的内部协议标记外，不要输出 JSON、动作协议、格式说明或思考过程。确实有两件彼此独立、合并不自然的事要说时（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情），可以写成两个气泡：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。每个气泡都必须带来新的内容，不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开，最多三个气泡。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
 /// 状态候选（`mind_candidates`）：她自己的看法 / 偏好 / 兴趣 / 疑问**唯一**的写入入口。
 ///
 /// 这条通道在 2026-09-06「清理文本协议」时连提示词一起被摘掉了：之后线上
@@ -176,7 +176,7 @@ const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮�
 /// 模型猜不到字段名。两条硬约束都对应解析器：整块必须在正文最前面（`parse_core_response`
 /// 要求 `starts_with`）、键名一个字都不能错——`CoreInteractionCues` 是
 /// `deny_unknown_fields`，多一个键整块作废（连同一块里的情绪线索一起丢）。
-const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选写在 mind_candidates 里。其他字段：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity。belief 可加 nature:\"fact\"（可判真伪的判断，不写即立场）。键名不能改也不能加，多写整块作废；[[STICKER 标签]] 排在它后面；不展示给任何人，正文别提。";
+const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选必须写进 mind_candidates。其他字段：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity。belief 可加 nature:\"fact\"（不写即立场）。键名不能改也不能加，多写整块作废；本提示已列出的投递标记写在这段后；这是唯一允许的 JSON，正文不再输出内部标记。";
 /// 接续回合的可见回复契约：可以回，也可以不回；只有具体的新内容值得占一条消息。
 const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
 const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。";
@@ -1451,57 +1451,65 @@ impl CoreDirectRepairFailure {
     }
 }
 
-/// Parse the optional model-produced semantic sidecar and always remove
-/// protocol markers before either tool parsing or visible reply handling.
-/// Invalid, misplaced, or repeated sidecars are observation-neutral.
-fn parse_core_response(content: &str) -> ParsedCoreResponse {
+/// Parse the optional leading `[[INTERACTION_CUES]]` block. Invalid, misplaced,
+/// or repeated blocks are treated as absent by the caller.
+fn parse_leading_interaction_cues(content: &str) -> Option<(CoreInteractionCues, &str)> {
     let trimmed = content.trim_start();
     let unique_prefix = content.matches(CORE_INTERACTION_CUES_START).count() == 1
         && content.matches(CORE_INTERACTION_CUES_END).count() == 1
         && trimmed.starts_with(CORE_INTERACTION_CUES_START);
 
-    if unique_prefix {
-        let after_start = &trimmed[CORE_INTERACTION_CUES_START.len()..];
-        if let Some(end) = after_start.find(CORE_INTERACTION_CUES_END) {
-            let payload = &after_start[..end];
-            let remainder = &after_start[end + CORE_INTERACTION_CUES_END.len()..];
-            if payload.len() <= MAX_CORE_INTERACTION_CUES_PAYLOAD_BYTES
-                && let Ok(wire) = serde_json::from_str::<CoreInteractionCues>(payload)
+    if !unique_prefix {
+        return None;
+    }
+    let after_start = &trimmed[CORE_INTERACTION_CUES_START.len()..];
+    let end = after_start.find(CORE_INTERACTION_CUES_END)?;
+    let payload = &after_start[..end];
+    let remainder = &after_start[end + CORE_INTERACTION_CUES_END.len()..];
+    if payload.len() > MAX_CORE_INTERACTION_CUES_PAYLOAD_BYTES {
+        return None;
+    }
+    let wire = serde_json::from_str::<CoreInteractionCues>(payload).ok()?;
+    Some((wire, remainder))
+}
+
+/// Parse the optional model-produced semantic sidecar and always remove
+/// protocol markers before either tool parsing or visible reply handling.
+/// Invalid, misplaced, or repeated sidecars are observation-neutral.
+fn parse_core_response(content: &str) -> ParsedCoreResponse {
+    if let Some((wire, remainder)) = parse_leading_interaction_cues(content) {
+        let interaction_cues = match (
+            wire.sentiment_valence_milli,
+            wire.sentiment_arousal_milli,
+            wire.gratitude_milli,
+        ) {
+            (Some(valence), Some(arousal), Some(gratitude))
+                if (-1_000..=1_000).contains(&valence)
+                    && (-1_000..=1_000).contains(&arousal)
+                    && (0..=1_000).contains(&gratitude) =>
             {
-                let interaction_cues = match (
-                    wire.sentiment_valence_milli,
-                    wire.sentiment_arousal_milli,
-                    wire.gratitude_milli,
-                ) {
-                    (Some(valence), Some(arousal), Some(gratitude))
-                        if (-1_000..=1_000).contains(&valence)
-                            && (-1_000..=1_000).contains(&arousal)
-                            && (0..=1_000).contains(&gratitude) =>
-                    {
-                        InteractionCues {
-                            sentiment_valence: valence as f32 / 1_000.0,
-                            sentiment_arousal: arousal as f32 / 1_000.0,
-                            // Presence of all three bounded cue fields is the
-                            // model's confidence signal. Executive impact can
-                            // be emitted independently for emotionally neutral
-                            // turns without fabricating affect evidence.
-                            sentiment_confidence: 1.0,
-                            gratitude_strength: gratitude as f32 / 1_000.0,
-                        }
-                    }
-                    _ => InteractionCues::default(),
-                };
-                return ParsedCoreResponse {
-                    content: remainder.trim_start().to_owned(),
-                    interaction_cues,
-                    incoming_impact: wire.incoming_impact.map(Into::into),
-                    stop_requested: wire.stop_requested,
-                    mind_candidates: parse_mind_candidates(wire.mind_candidates),
-                    tool_notification_policy: wire.tool_notification_policy.unwrap_or_default(),
-                    conversation_directive: wire.conversation_directive,
-                };
+                InteractionCues {
+                    sentiment_valence: valence as f32 / 1_000.0,
+                    sentiment_arousal: arousal as f32 / 1_000.0,
+                    // Presence of all three bounded cue fields is the
+                    // model's confidence signal. Executive impact can
+                    // be emitted independently for emotionally neutral
+                    // turns without fabricating affect evidence.
+                    sentiment_confidence: 1.0,
+                    gratitude_strength: gratitude as f32 / 1_000.0,
+                }
             }
-        }
+            _ => InteractionCues::default(),
+        };
+        return ParsedCoreResponse {
+            content: remainder.trim_start().to_owned(),
+            interaction_cues,
+            incoming_impact: wire.incoming_impact.map(Into::into),
+            stop_requested: wire.stop_requested,
+            mind_candidates: parse_mind_candidates(wire.mind_candidates),
+            tool_notification_policy: wire.tool_notification_policy.unwrap_or_default(),
+            conversation_directive: wire.conversation_directive,
+        };
     }
 
     ParsedCoreResponse {
@@ -1530,6 +1538,27 @@ fn parse_plain_core_response(content: &str) -> ParsedCoreResponse {
         tool_notification_policy: ToolNotificationPolicy::Final,
         conversation_directive: None,
     }
+}
+
+/// Plain-text turns parse only the explicitly taught `mind_candidates`
+/// sidecar. All other fields in that block remain host-owned and are ignored,
+/// so an old or injected semantic prefix still cannot cancel a turn or mutate
+/// admission state.
+fn parse_plain_core_response_with_mind_candidates(content: &str) -> ParsedCoreResponse {
+    if let Some((wire, remainder)) = parse_leading_interaction_cues(content)
+        && wire.mind_candidates.is_some()
+    {
+        return ParsedCoreResponse {
+            content: remainder.trim_start().to_owned(),
+            interaction_cues: InteractionCues::default(),
+            incoming_impact: None,
+            stop_requested: false,
+            mind_candidates: parse_mind_candidates(wire.mind_candidates),
+            tool_notification_policy: ToolNotificationPolicy::Final,
+            conversation_directive: None,
+        };
+    }
+    parse_plain_core_response(content)
 }
 
 /// 本轮可见正文的契约；语音/唱歌选项只在对应通道打开时才下发。
@@ -6744,6 +6773,11 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 Vec::new()
             };
+            let mind_candidates_enabled = message.is_some()
+                && !requested_tool_turn
+                && !tool_follow_up
+                && !input.mind.is_empty()
+                && input.mind.influence_mode() == MindInfluenceMode::Active;
             if message.is_some() && !requested_tool_turn && !tool_follow_up {
                 // 普通回复也要看得见"她此刻在想什么"：这条路此前连工作记忆都不挂，
                 // 于是 Phase 7 的念头到了插件就被丢掉。
@@ -6766,10 +6800,7 @@ impl ModelBackend for KoviModelBackend {
                             crate::config::qq_voice_enabled(),
                             &sing_templates,
                             crate::sticker_library::prompt_instruction(),
-                            // 状态候选协议只在 Mind 真的开着（Active）时下发：关掉 Mind
-                            // 还教她写候选，等于让她往一个没人接的管道里灌数据。
-                            !input.mind.is_empty()
-                                && input.mind.influence_mode() == MindInfluenceMode::Active,
+                            mind_candidates_enabled,
                         ),
                     },
                 );
@@ -7412,7 +7443,7 @@ impl ModelBackend for KoviModelBackend {
             // (kept outside the conditional so the intent registration below
             // can see them even when the Strong branch returned a fallback).
             let mut native_tool_calls: Vec<NativeToolCall> = Vec::new();
-            let (mut response_content, fallback_response) = if plain_batch_plan.is_some() {
+            let (response_content, fallback_response) = if plain_batch_plan.is_some() {
                 intrinsic_response = true;
                 (String::new(), false)
             } else if plain_batch_failed {
@@ -7669,7 +7700,11 @@ impl ModelBackend for KoviModelBackend {
                             crate::model::finish(ticket).await;
                             return Ok(DecisionPlan::silent());
                         }
-                        let parsed = parse_plain_core_response(&response.content);
+                        let parsed = if mind_candidates_enabled {
+                            parse_plain_core_response_with_mind_candidates(&response.content)
+                        } else {
+                            parse_plain_core_response(&response.content)
+                        };
                         kovi::log::info!(
                             "Yunxi Core Strong result: event_id={} message_id={} conversation_id={} elapsed_ms={} {}",
                             input.event.id(),
@@ -7745,13 +7780,33 @@ impl ModelBackend for KoviModelBackend {
             let structured_tool_output = (response_content.contains(CORE_TOOL_CALL_START)
                 || response_content.contains(CORE_TOOL_CALL_END))
                 && tool_protocol_authorized;
+            let parsed_response = if fallback_response && message.is_some() {
+                ParsedCoreResponse {
+                    content: response_content,
+                    interaction_cues: InteractionCues::default(),
+                    // A fallback response is a replacement for any prepared
+                    // response from an earlier turn; it must never be
+                    // classified as `None` and accidentally kept.
+                    incoming_impact: Some(IncomingTurnImpact::Unrelated),
+                    stop_requested: false,
+                    mind_candidates: MindCandidates::default(),
+                    tool_notification_policy: ToolNotificationPolicy::Final,
+                    conversation_directive: None,
+                }
+            } else if structured_tool_output {
+                parse_core_response(&response_content)
+            } else if mind_candidates_enabled {
+                parse_plain_core_response_with_mind_candidates(&response_content)
+            } else {
+                parse_plain_core_response(&response_content)
+            };
             // 语音/唱歌/表情包标记只对纯文本回合生效：工具回合有自己的协议，标记在那里
             // 既不生效，也不该被悄悄删掉。解析在正文进入 plan 之前完成，标记不会
             // 漏进可见正文。
             let delivery_markers = if structured_tool_output {
                 CoreDeliveryMarkers::default()
             } else {
-                let (markers, body) = split_core_delivery_markers(&response_content);
+                let (markers, body) = split_core_delivery_markers(&parsed_response.content);
                 // 前导标记决定投递方式；正文里任何位置残留的标记都不展示给用户。
                 let stripped = strip_core_delivery_markers(body);
                 // 写对、但**不在最前面**的表情包标记：既不生效，又被上一步静默删掉，
@@ -7770,7 +7825,6 @@ impl ModelBackend for KoviModelBackend {
                         stripped.chars().count(),
                     );
                 }
-                response_content = stripped;
                 markers
             };
             let (voice_requested, sing_requested) =
@@ -7810,24 +7864,6 @@ impl ModelBackend for KoviModelBackend {
                     crate::sticker_library::is_available(),
                 );
             }
-            let parsed_response = if fallback_response && message.is_some() {
-                ParsedCoreResponse {
-                    content: response_content,
-                    interaction_cues: InteractionCues::default(),
-                    // A fallback response is a replacement for any prepared
-                    // response from an earlier turn; it must never be
-                    // classified as `None` and accidentally kept.
-                    incoming_impact: Some(IncomingTurnImpact::Unrelated),
-                    stop_requested: false,
-                    mind_candidates: MindCandidates::default(),
-                    tool_notification_policy: ToolNotificationPolicy::Final,
-                    conversation_directive: None,
-                }
-            } else if structured_tool_output {
-                parse_core_response(&response_content)
-            } else {
-                parse_plain_core_response(&response_content)
-            };
             let tool_notification_policy = input
                 .event
                 .tool_notification_policy()
@@ -8833,7 +8869,8 @@ mod tests {
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
-        parse_intrinsic_autonomous_directive, parse_plain_core_response, parse_qq_conversation,
+        parse_intrinsic_autonomous_directive, parse_plain_core_response,
+        parse_plain_core_response_with_mind_candidates, parse_qq_conversation,
         plain_text_batch_message_prompt, plain_text_batch_repair_context, pre_model_plan,
         prepared_outgoing_semantic_context, purge_group_routes_from_cache,
         recent_conversation_messages, recent_direct_conversation_messages,
@@ -9592,6 +9629,36 @@ mod tests {
         assert_eq!(parsed.incoming_impact, None);
         assert_eq!(parsed.conversation_directive, None);
         assert!(parsed.mind_candidates.interest.is_none());
+    }
+
+    #[test]
+    fn mind_candidate_sidecar_feeds_plain_turns_and_keeps_delivery_markers_leading() {
+        let parsed = parse_plain_core_response_with_mind_candidates(
+            r#"[[INTERACTION_CUES]]{"stop_requested":true,"incoming_impact":"unrelated","mind_candidates":{"belief":{"proposition":"状态机比隐式标记可靠","confidence_delta_milli":120}}}[[/INTERACTION_CUES]][[STICKER 开心]]正文"#,
+        );
+
+        assert_eq!(parsed.content, "[[STICKER 开心]]正文");
+        assert!(!parsed.stop_requested);
+        assert_eq!(parsed.incoming_impact, None);
+        assert_eq!(
+            parsed
+                .mind_candidates
+                .belief
+                .as_ref()
+                .map(|candidate| candidate.proposition.as_str()),
+            Some("状态机比隐式标记可靠")
+        );
+        let (markers, body) = split_core_delivery_markers(&parsed.content);
+        assert_eq!(markers.sticker.as_deref(), Some("开心"));
+        assert_eq!(body, "正文");
+
+        // A semantic prefix without the taught mind payload remains inert
+        // instead of being interpreted as a host-owned state mutation.
+        let without_mind = parse_plain_core_response_with_mind_candidates(
+            "[[INTERACTION_CUES]]{\"stop_requested\":true}[[/INTERACTION_CUES]]正文",
+        );
+        assert!(without_mind.content.contains("stop_requested"));
+        assert!(!without_mind.stop_requested);
     }
 
     /// 宿主声明的知觉种类：该不该产出一条可见回复，只由声明决定。
@@ -11276,7 +11343,7 @@ mod tests {
         assert!(with.contains("正文最前面"));
         assert!(with.contains("键名不能改也不能加"));
         // 与投递标记的先后也要说清：写在 Cues 前面它就成了正文的一部分。
-        assert!(with.contains("[[STICKER 标签]] 排在它后面"));
+        assert!(with.contains("投递标记写在这段后"));
 
         // 开销是个常数，且有上限：每轮多付的这份 token 要能被看见、被约束。
         // 386 字里近一半是那段必须逐字照抄的 JSON（含 mind_candidates 这层嵌套——

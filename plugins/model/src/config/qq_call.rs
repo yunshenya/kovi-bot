@@ -599,7 +599,7 @@ impl QqCallConfig {
 /// 电话模式内置提示。电话是低带宽通道：必须短、必须口语、不能有格式。
 pub const DEFAULT_PHONE_PROMPT: &str = "你正在和对方打 QQ 语音电话。你只能说话，不能发文字、图片、表情或链接。\
 回复必须是自然口语，通常一到两句话、不超过 40 字（对方让你多讲时除外，见说话长度约定），\
-不要使用任何标记符号、括号动作描写、emoji 或列表。\
+不要使用任何本提示未明确约定的标记符号、括号动作描写、emoji 或列表。\
 对方说的是语音识别结果，可能有错别字、缺字或断句错误；听不清或明显不通顺时，用一句自然的追问确认，\
 不要假装听懂。不要复述对方的话，不要解释自己是 AI。";
 
@@ -998,5 +998,10 @@ mod tests {
     fn empty_system_prompt_uses_builtin_phone_prompt() {
         let config = QqCallConfig::default();
         assert_eq!(config.system_prompt(), super::DEFAULT_PHONE_PROMPT);
+        assert!(
+            config
+                .system_prompt()
+                .contains("本提示未明确约定的标记符号")
+        );
     }
 }

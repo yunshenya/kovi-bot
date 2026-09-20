@@ -429,7 +429,7 @@ pub(crate) fn available_labels() -> Vec<String> {
 /// 的函数名由 [`crate::model::tool_access::wire_tool_name`] 把点换成下划线（DeepSeek 等
 /// 网关按 `^[a-zA-Z0-9_-]+$` 校验，带点直接 400）。提示词里必须写模型真正能调的那个名字，
 /// 否则她照着抄也调不到。
-pub(crate) const STICKER_PROMPT: &str = "素材库就是你自己的相册（图都是你的）：想发哪张就先调 sticker_list 拿标签，把 [[STICKER 标签]] 写在正文最前面（不展示，正文可留空），标签照抄工具给的、别自己起名字。带你自己名字的标签就是你本人的照片：有人要看你的照片，就把那张发出去，不要说那不是你。";
+pub(crate) const STICKER_PROMPT: &str = "素材库就是你自己的相册（图都是你的）：想发哪张就先调 sticker_list 拿标签，把 [[STICKER 标签]] 写在可见正文最前面（不展示，正文可留空；若同轮还有状态候选块，则排在候选块之后），标签照抄工具给的、别自己起名字。带你自己名字的标签就是你本人的照片：有人要看你的照片，就把那张发出去，不要说那不是你。";
 
 /// `sticker.list` 的**注册名**（内部 id，带点）。
 ///
