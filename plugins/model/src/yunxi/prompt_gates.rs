@@ -543,10 +543,18 @@ pub(super) struct ObservedRequest {
 pub(crate) enum CarrierState {
     /// 这一窗口出现过。
     Present,
-    /// 出现了机会、它没出现 ⇒ **可以judge成退役**。
+    /// 出现了机会、它没出现 ⇒ **可以判成退役**。
     Retired,
-    /// 这一窗口它没有机会出现（缺哪个条件写在里面）⇒ **判不了**。
+    /// 这一窗口它没有机会出现：**缺的条件**写在里面（路径标记的名字）⇒ 判不了。
     NoChance(&'static str),
+    /// 窗口里一条请求都没有。
+    NoRequests,
+    /// 有请求，但**一行路径读数都没有**（`turn_paths` 是后来才加的列，老行是空数组）。
+    ///
+    /// 与 [`Self::NoRequests`] 分开是为了给人读：真机第一次跑出来时两者被报成
+    /// 同一句话（"窗口里没有请求"），而那一窗口其实有 39 条请求——
+    /// 读的人会去查"这一周没人跟她说话？"，真相却是"这一格还没有读数"。
+    NoReading,
     /// 它不在账本里，怎么数都不算证据。
     OutsideLedger(&'static str),
 }
@@ -572,6 +580,7 @@ impl CarrierProgress {
             .collect()
     }
 
+    /// 缺**某条路**而判不了的（缺哪条写在第二个分量里）。
     pub(crate) fn no_chance(&self) -> Vec<(&'static str, &'static str)> {
         self.states
             .iter()
@@ -580,6 +589,24 @@ impl CarrierProgress {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 因为**没有读数**而判不了的：窗口里没有请求，或者请求全都没有路径读数。
+    ///
+    /// 与 [`Self::no_chance`] 分开数：前者要去看"那条路为什么没跑"，
+    /// 后者只要等新行进窗口——两件事的行动完全不同。
+    pub(crate) fn no_reading(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|(_, state)| {
+                matches!(state, CarrierState::NoReading | CarrierState::NoRequests)
+            })
+            .count()
+    }
+
+    /// 窗口里到底有没有请求（两者在日志里要说成不同的话）。
+    pub(crate) fn had_requests(&self) -> bool {
+        self.requests > 0
     }
 
     /// 一行人读摘要。**"判不了"与"退役"分开报**：把两者合成"没出现"正是
@@ -608,18 +635,31 @@ impl CarrierProgress {
             text.push_str(&format!("；可判退役：{}", retired.join("、")));
         }
         if !no_chance.is_empty() {
-            // **按缺的条件分组**：真机上第一次跑出来是 20 项平铺，其中 11 项缺的是
+            // **按缺的条件分组**：真机上第一次跑出来是 20 项平铺，其中 12 项缺的是
             // 同一个 `tool`——那样一行日志既读不完，也看不出"哪条路没跑"这个唯一
-            // 有用的信息。分组之后它变成"缺 tool：11 项"。
-            let mut by_missing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for (label, missing) in &no_chance {
-                by_missing.entry(missing).or_default().push(label);
+            // 有用的信息。分组之后它变成"缺 tool 12 项"。
+            let mut by_missing: BTreeMap<&str, usize> = BTreeMap::new();
+            for (_, missing) in &no_chance {
+                *by_missing.entry(missing).or_default() += 1;
             }
             let detail: Vec<String> = by_missing
                 .iter()
-                .map(|(missing, labels)| format!("缺 {missing}：{} 项", labels.len()))
+                .map(|(missing, count)| format!("缺 {missing} {count} 项"))
                 .collect();
             text.push_str(&format!("；判不了：{}", detail.join("、")));
+        }
+        // **"没有请求"与"请求都没有读数"必须说成两句不同的话**：前者要等人来跟她
+        // 说话，后者只要等新行进窗口。真机第一次把后者报成了前者。
+        let no_reading = self.no_reading();
+        if no_reading > 0 {
+            text.push_str(&format!(
+                "；另 {no_reading} 项{}",
+                if self.had_requests() {
+                    "因为窗口里的请求都没有路径读数"
+                } else {
+                    "因为窗口里没有请求"
+                }
+            ));
         }
         if !self.contradictions.is_empty() {
             let detail: Vec<String> = self
@@ -681,13 +721,9 @@ pub(super) fn classify_carriers(
                     if !requested.is_empty() {
                         CarrierState::Retired
                     } else if observed.is_empty() {
-                        CarrierState::NoChance("窗口里没有请求")
+                        CarrierState::NoRequests
                     } else {
-                        // **这两种"没有请求"不是一回事**：一条请求都没有，与
-                        // "有请求但一行路径读数都没有"（`turn_paths` 是刚加的列）。
-                        // 真机上第一次跑出来时，后者被报成了前者，读起来像"这一周
-                        // 没人跟她说话"，而实际是 39 条请求全都没有读数。
-                        CarrierState::NoChance("请求都没有路径读数")
+                        CarrierState::NoReading
                     }
                 }
                 CarrierGate::Needs(alternatives) => {
@@ -699,6 +735,12 @@ pub(super) fn classify_carriers(
                         })
                     }) {
                         Some(_) => CarrierState::Retired,
+                        // 一条读数都没有时，"缺某个路径"是一种误导性的说法：
+                        // 缺的不是那条路，是整个读数。
+                        None if requested.is_empty() && !observed.is_empty() => {
+                            CarrierState::NoReading
+                        }
+                        None if observed.is_empty() => CarrierState::NoRequests,
                         None => CarrierState::NoChance(
                             alternatives
                                 .first()
@@ -951,10 +993,8 @@ mod tests {
         // ④ 没有任何请求：连 AnyRequest 那几条也判不了。
         let progress = classify_carriers(declarations, &[]);
         assert!(progress.retired().is_empty());
-        assert_eq!(
-            state_of(&progress, "affect_tone"),
-            CarrierState::NoChance("窗口里没有请求")
-        );
+        assert_eq!(state_of(&progress, "affect_tone"), CarrierState::NoRequests);
+        assert!(!progress.had_requests());
     }
 
     /// **"一圈条件"要同时成立，不能把窗口里的路径并起来看。**
@@ -1046,9 +1086,17 @@ mod tests {
         );
         assert_eq!(
             state_of(&progress, "affect_tone"),
-            CarrierState::NoChance("请求都没有路径读数"),
-            "有请求但一行读数都没有——这**不是**「这一周没人跟她说话」，             报成后者会让人去查错方向"
+            CarrierState::NoReading,
+            "有请求但一行读数都没有——这**不是**「这一周没人跟她说话」，\
+             报成后者会让人去查错方向"
         );
+        assert!(progress.had_requests());
+        assert!(
+            progress.no_chance().is_empty(),
+            "一行读数都没有时不许说「缺某条路」——缺的是读数本身：{:?}",
+            progress.no_chance()
+        );
+        assert!(progress.no_reading() > 0);
     }
 
     /// 一条承载点**只在老行里出现过**时，不许因为"那行没有读数"就报成不符。
