@@ -381,7 +381,7 @@ mod tests {
             crate::model::chat_style::HUMAN_CHAT_STYLE
         );
         let (labels, uncovered, unclaimed) =
-            crate::yunxi::wire_audit::classify(&continuation, catalogue);
+            crate::yunxi::wire_audit::classify(&continuation, catalogue, &[]);
         assert!(
             labels.contains(&"core_continuation_turn"),
             "这条承载点没被认出来（认到的是 {labels:?}）"
@@ -407,7 +407,7 @@ mod tests {
         let catalogue = crate::yunxi::core_model::host_instruction_catalogue();
         let allowlist = allowlist();
         for text in crate::model::tool_access::NATIVE_TOOL_INSTRUCTIONS {
-            let (labels, uncovered, _) = crate::yunxi::wire_audit::classify(text, catalogue);
+            let (labels, uncovered, _) = crate::yunxi::wire_audit::classify(text, catalogue, &[]);
             assert!(
                 !labels.is_empty(),
                 "这段正文没有任何承载点认领：{}…",

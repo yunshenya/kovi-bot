@@ -170,12 +170,35 @@ fn bounded_sample(content: &str) -> String {
 /// 2026-09-20 第一版摘录取的是**整条消息的开头**，于是线上报出来的是一段
 /// **已经登记过**的指令的开头——"未登记的是哪一段"这个问题反而更难答了。
 /// 摘录要指向真正没人认领的那几个字节，不是这条消息长什么样。
+///
+/// `also_covered` 是**除了账本之外还要算作"有主"的文本**。目前只有一样：人格
+/// （它有自己的 `persona_present` / `persona_bytes` 两个字段，既不是承载点、
+/// 也不该算成"没人认领的正文"）。为什么不能像以前那样按**整条消息**跳过：
+/// 打开 `server.merge_system_messages` 之后人格和所有指令被合成一条，
+/// 那时"这条消息就是人格"不再成立，人格的 1117 字节会直接变成一笔假未知——
+/// **零提示词闸门会因此变红，而红的原因是记法变了，不是真的漏登记。**
 pub(super) fn classify<'a>(
     content: &'a str,
     catalogue: &[(&'static str, &'static str)],
+    also_covered: &[&str],
 ) -> (Vec<&'static str>, u32, Option<&'a str>) {
     let mut labels: Vec<&'static str> = Vec::new();
     let mut covered = vec![false; content.len()];
+    for text in also_covered {
+        if text.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        while cursor < content.len() {
+            let Some(offset) = content[cursor..].find(text) else {
+                break;
+            };
+            let start = cursor + offset;
+            let end = start + text.len();
+            covered[start..end].fill(true);
+            cursor = end;
+        }
+    }
     for (label, text) in catalogue {
         if text.is_empty() {
             continue;
@@ -290,31 +313,28 @@ pub(super) fn inspect(
         match &message.role {
             Roles::System => {
                 system = system.saturating_add(1);
-                // 人格那条 system **不算未知**：它自己有 `persona_present` /
-                // `persona_bytes` 两个专门字段（`insert_persona_context` 落进 wire 的
-                // 就是配置原文）。若也算进未知，每次请求都会背上一条假未知，
-                // 真正该盯的数（漏登记的指令）就被淹掉了。
-                if !persona.is_empty() && message.content == persona {
-                    // 它就是人格本身，跳过账本识别。
-                } else {
-                    let (labels, uncovered, unclaimed) = classify(&message.content, catalogue);
-                    for label in labels {
-                        if !known_instructions.iter().any(|known| known == label) {
-                            known_instructions.push(label.to_owned());
-                        }
+                // 人格**不算未知**：它自己有 `persona_present` / `persona_bytes`
+                // 两个专门字段（`insert_persona_context` 落进 wire 的就是配置原文）。
+                // 若也算进未知，每次请求都会背上一条假未知，真正该盯的数
+                // （漏登记的指令）就被淹掉了。
+                let (labels, uncovered, unclaimed) =
+                    classify(&message.content, catalogue, &[persona]);
+                for label in labels {
+                    if !known_instructions.iter().any(|known| known == label) {
+                        known_instructions.push(label.to_owned());
                     }
-                    // 只有**真的存在没人认领的字节**才算一条未知消息：
-                    // 一条已登记指令后面被续了一段没登记的正文，也要能看见。
-                    if uncovered > 0 {
-                        unknown_system_count = unknown_system_count.saturating_add(1);
-                        unknown_system_bytes = unknown_system_bytes.saturating_add(uncovered);
-                        // 只留**第一条**：一次请求里出现多段未识别正文时，
-                        // 第一条通常就是漏登记的那条；全列出来反而看不清。
-                        if unknown_system_sample.is_none()
-                            && let Some(unclaimed) = unclaimed
-                        {
-                            unknown_system_sample = Some(bounded_sample(unclaimed));
-                        }
+                }
+                // 只有**真的存在没人认领的字节**才算一条未知消息：
+                // 一条已登记指令后面被续了一段没登记的正文，也要能看见。
+                if uncovered > 0 {
+                    unknown_system_count = unknown_system_count.saturating_add(1);
+                    unknown_system_bytes = unknown_system_bytes.saturating_add(uncovered);
+                    // 只留**第一条**：一次请求里出现多段未识别正文时，
+                    // 第一条通常就是漏登记的那条；全列出来反而看不清。
+                    if unknown_system_sample.is_none()
+                        && let Some(unclaimed) = unclaimed
+                    {
+                        unknown_system_sample = Some(bounded_sample(unclaimed));
                     }
                 }
             }
@@ -632,7 +652,7 @@ mod tests {
             &[("alpha", "甲指令"), ("beta", "乙指令"), ("gamma", "丙指令")];
         // 真实形状：常量直接接常量，`with_chat_style` 会在中间插两个换行。
         let composed = "甲指令\n\n乙指令";
-        let (labels, uncovered, unclaimed) = super::classify(composed, catalogue);
+        let (labels, uncovered, unclaimed) = super::classify(composed, catalogue, &[]);
         assert_eq!(unclaimed, None, "全被认领时没有摘录可说");
         assert!(labels.contains(&"alpha"), "排第一的要在场");
         assert!(
@@ -652,7 +672,7 @@ mod tests {
         let catalogue: &[(&'static str, &'static str)] = &[("alpha", "甲指令")];
         let tail = "这段没人登记";
         let composed = format!("甲指令{tail}");
-        let (labels, uncovered, unclaimed) = super::classify(&composed, catalogue);
+        let (labels, uncovered, unclaimed) = super::classify(&composed, catalogue, &[]);
         assert_eq!(labels, vec!["alpha"]);
         assert_eq!(uncovered as usize, tail.len(), "只该算没人认领的那一段");
         assert_eq!(
@@ -674,7 +694,7 @@ mod tests {
             &[("alpha", "甲指令"), ("omega", "丁指令")];
         let orphan = "这段没人登记";
         let content = format!("甲指令{orphan}丁指令");
-        let (labels, uncovered, unclaimed) = super::classify(&content, catalogue);
+        let (labels, uncovered, unclaimed) = super::classify(&content, catalogue, &[]);
         assert_eq!(labels, vec!["alpha", "omega"]);
         assert_eq!(uncovered as usize, orphan.len());
         assert_eq!(

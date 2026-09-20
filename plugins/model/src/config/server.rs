@@ -78,6 +78,24 @@ pub struct ServerConfig {
     request_timeout_secs: u64,
     /// 可重试错误的额外重试次数
     max_retries: u8,
+    /// 发出去之前把**多段 system 合成一段**。
+    ///
+    /// # 为什么需要它
+    ///
+    /// Core 一轮下来是 11–12 段 system（人格 + 各条宿主指令 + 世界/关系/情绪口径），
+    /// 这是 `messages.insert(0, …)` 一层层插出来的。而**不少模型的 chat template
+    /// 拒绝多条 system**：实测 `Qwen3.5-4B` 直接 500（`System message must be at
+    /// the beginning`），`scripts/probe-model-endpoint.py` 就是量这个的。
+    ///
+    /// 合与不合，**信息完全一样**（同样的文本、同样的次序，只换个装法），
+    /// 所以这是一次纯粹的装法转换，不改任何一条正文。
+    ///
+    /// # 默认关
+    ///
+    /// 关着 = 当前生产收到的报文一个字都不变。要用本地/自建端点时再打开
+    /// （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。
+    #[serde(default)]
+    merge_system_messages: bool,
 }
 
 fn default_thinking_mode() -> String {
@@ -171,6 +189,10 @@ impl ServerConfig {
 
     pub fn thinking_mode(&self) -> &str {
         self.thinking_mode.as_str()
+    }
+
+    pub fn merge_system_messages(&self) -> bool {
+        self.merge_system_messages
     }
 
     pub fn endpoint(&self) -> String {
@@ -290,6 +312,8 @@ impl Default for ServerConfig {
             max_output_tokens: 1_200,
             request_timeout_secs: 60,
             max_retries: 2,
+            // 关着 = 当前生产收到的报文一个字都不变。要用自建端点时再打开。
+            merge_system_messages: false,
         }
     }
 }

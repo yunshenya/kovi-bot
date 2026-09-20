@@ -2293,6 +2293,56 @@ async fn repair_direct_reply(
     }
 }
 
+/// 把**所有** system 合成一段放在最前（装法转换，**不改任何一条正文**）。
+///
+/// # 为什么要合成
+///
+/// Core 一轮下来是 11–12 段 system（`messages.insert(0, …)` 一层层插出来的）。
+/// 而不少自建端点的 chat template **只允许一段 system**：实测 `Qwen3.5-4B`
+/// 两段就 500（`System message must be at the beginning`）、一段才通，
+/// 而 `Qwen2.5-1.5B` 0/1/2 段都收。收不收是**端点**的事，所以由
+/// `server.merge_system_messages` 决定，**默认关**——
+/// 关着的时候，生产收到的报文一个字都不变。
+///
+/// # 改了什么、没改什么
+///
+/// 只改装法：system 之间的相对次序保持、正文一字不动，中间用空行连
+/// （与 `with_chat_style` 同一种接法）；非 system 消息的相对次序也不动。
+///
+/// **一处语义差别要说清楚**：当前装配里 system 全在最前，合成之后仍在最前，
+/// 所以这一步不改语义；但若有 system 夹在非 system 之后，它会被一起提到最前
+/// ——那正是那些模板要求的形状，也正是这个开关的目的。只有一段 system 时
+/// **原样返回，连次序都不动**。
+fn merge_system_messages(messages: Vec<BotMemory>) -> Vec<BotMemory> {
+    if messages
+        .iter()
+        .filter(|message| message.role == Roles::System)
+        .count()
+        <= 1
+    {
+        return messages;
+    }
+    let mut merged = String::new();
+    let mut rest = Vec::new();
+    for message in messages {
+        if message.role == Roles::System {
+            if !merged.is_empty() {
+                merged.push_str("\n\n");
+            }
+            merged.push_str(&message.content);
+        } else {
+            rest.push(message);
+        }
+    }
+    let mut out = Vec::with_capacity(rest.len() + 1);
+    out.push(BotMemory {
+        role: Roles::System,
+        content: merged,
+    });
+    out.extend(rest);
+    out
+}
+
 fn plain_reply_repair_context(messages: &[BotMemory]) -> Vec<BotMemory> {
     let mut repair = plain_text_batch_repair_context(messages);
     repair.push(BotMemory {
@@ -7584,6 +7634,16 @@ impl ModelBackend for KoviModelBackend {
                     },
                 );
             }
+            // **装法转换：把多段 system 合成一段**（默认关，见配置项的说明）。
+            //
+            // 放在取证**之前**：审计要记的是**真正发出去的那份**，不是转换前的。
+            // 而 `classify` 已经把人格当成"有主"的文本，所以合成之后
+            // `unknown_system_bytes` 不会凭空涨出人格那一千多字节。
+            let mut messages = if crate::config::get().server_config().merge_system_messages() {
+                merge_system_messages(messages)
+            } else {
+                messages
+            };
             // **P0 第三件：给真正要发出去的这份请求取证。**
             //
             // 位置就在这里——`messages` 到此定稿（人格、工具口径、关系口径、
@@ -9112,7 +9172,7 @@ mod tests {
         let emitted = super::core_thoughts_instruction(&thoughts, now).expect("有念头就该有这一段");
         let catalogue = super::host_instruction_catalogue();
         let (labels, uncovered, unclaimed) =
-            crate::yunxi::wire_audit::classify(&emitted, catalogue);
+            crate::yunxi::wire_audit::classify(&emitted, catalogue, &[]);
         assert!(
             labels.contains(&"core_thoughts"),
             "这段正文没被账本认出来（认到的是 {labels:?}）"
@@ -9121,6 +9181,90 @@ mod tests {
             uncovered, 0,
             "发出去的这段正文还有 {uncovered} 字节没人认领（摘录：{unclaimed:?}）"
         );
+    }
+
+    /// **合成之后不能凭空多出"没人认领的正文"。**
+    ///
+    /// 这是打开 `server.merge_system_messages` 时最容易踩的一脚：人格原来靠
+    /// "整条消息就是人格"被跳过，合成之后这条判据不再成立——若不改识别方式，
+    /// 人格那一千多字节会直接变成一笔假未知，**零提示词闸门会因此变红，
+    /// 而红的原因是记法变了，不是真的漏登记**。
+    #[test]
+    fn merging_system_messages_creates_no_phantom_unregistered_text() {
+        use crate::model::{BotMemory, Roles};
+        let persona = "你叫芸汐，是一个温柔、害羞、慢热而认真的女孩子。";
+        let catalogue = super::host_instruction_catalogue();
+        let messages = vec![
+            BotMemory {
+                role: Roles::System,
+                content: persona.to_owned(),
+            },
+            BotMemory {
+                role: Roles::System,
+                content: super::CORE_MEMORY_IDENTITY_INSTRUCTION.to_owned(),
+            },
+            BotMemory {
+                role: Roles::User,
+                content: "在吗".to_owned(),
+            },
+        ];
+        let before = crate::yunxi::wire_audit::inspect(&messages, persona, catalogue);
+        assert_eq!(before.unknown_system_bytes, 0, "合成之前就该是 0");
+
+        let merged = super::merge_system_messages(messages);
+        assert_eq!(merged.len(), 2, "两段 system 合一段，user 不动");
+        assert_eq!(merged[0].role, Roles::System);
+        assert!(
+            merged[0].content.contains(persona)
+                && merged[0]
+                    .content
+                    .contains(super::CORE_MEMORY_IDENTITY_INSTRUCTION),
+            "两段都要在，且次序不变"
+        );
+
+        let after = crate::yunxi::wire_audit::inspect(&merged, persona, catalogue);
+        assert!(after.persona_present, "合成之后必须还认得出人格在场");
+        assert_eq!(
+            after.unknown_system_bytes, 0,
+            "合成之后多出了 {} 字节假未知（摘录：{:?}）",
+            after.unknown_system_bytes, after.unknown_system_sample
+        );
+        assert_eq!(after.unknown_system_count, 0);
+        assert_eq!(
+            after.known_instructions, before.known_instructions,
+            "已知标签不能因为合成而丢"
+        );
+    }
+
+    /// 合成只改装法：次序与正文一字不动；只有一段时**连次序都不动**。
+    #[test]
+    fn merging_system_messages_only_changes_the_packaging() {
+        use crate::model::{BotMemory, Roles};
+        let system = |text: &str| BotMemory {
+            role: Roles::System,
+            content: text.to_owned(),
+        };
+        let user = |text: &str| BotMemory {
+            role: Roles::User,
+            content: text.to_owned(),
+        };
+
+        let merged = super::merge_system_messages(vec![
+            system("甲"),
+            system("乙"),
+            user("你好"),
+            system("丙"),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].content, "甲\n\n乙\n\n丙", "次序不变，空行相接");
+        assert_eq!(merged[1].role, Roles::User);
+        assert_eq!(merged[1].content, "你好", "非 system 一个字不动");
+
+        // 只有一段：原样返回，连次序都不动。
+        let untouched = super::merge_system_messages(vec![user("先"), system("后")]);
+        assert_eq!(untouched.len(), 2);
+        assert_eq!(untouched[0].role, Roles::User, "一段 system 时不许重排");
+        assert_eq!(untouched[1].content, "后");
     }
 
     use super::tool_access;
