@@ -1724,7 +1724,83 @@ pub(crate) async fn record_dialogue_samples(
         .map_err(|error| error.to_string())
 }
 
-/// 按保留期清理对话语料（维护轮调用）。
+/// 近况快照：**只报能机械数出来的东西**。
+///
+/// 计划 §2 的指标里有一半要人工标注（该不该沉默、接得对不对），今天算不出来。
+/// 这个结构只装**不需要标注**的那一半——它就是那些指标的分母，
+/// 也是"她到底动没动"的唯一可见读数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ActivitySnapshot {
+    /// 窗口内的回合数。
+    pub(crate) turns: i64,
+    /// 其中产出可见正文的。
+    pub(crate) spoke: i64,
+    /// 其中选择沉默的。
+    pub(crate) silent: i64,
+    /// 窗口内的语料条数。
+    pub(crate) samples: i64,
+    /// 窗口内"问不出去"的门禁判定条数（安静期不算）。
+    pub(crate) gates_unavailable: i64,
+}
+
+impl ActivitySnapshot {
+    /// 一行人读摘要。
+    #[must_use]
+    pub(crate) fn describe(&self, window_days: i64) -> String {
+        format!(
+            "她的近况（近 {window_days} 天）：回合 {}（说了 {} / 沉默 {}）、语料 {} 条、门禁问不出去 {} 条",
+            self.turns, self.spoke, self.silent, self.samples, self.gates_unavailable
+        )
+    }
+
+    /// **一句话结论**：设备在转，但她一句都没说。
+    ///
+    /// 单独抽出来是因为它正是最容易被忽略的那种状态：所有计数都正常、
+    /// 门禁全绿，而唯一的产出（语料）是 0。写给"看一眼日志"的人。
+    #[must_use]
+    pub(crate) fn headline(&self) -> Option<&'static str> {
+        (self.turns > 0 && self.spoke == 0).then_some(
+            "窗口内有回合但她一次都没开口——语料只在她说出话的轮里产生，\
+             所以下游（语料 / 请求审计 / 零提示词闸门）全都是空的",
+        )
+    }
+}
+
+/// 读一次近况。**只读，不改任何状态**。
+pub(crate) async fn activity_snapshot(window_days: i64) -> Result<ActivitySnapshot, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    use sqlx_core::row::Row;
+    let row = sqlx_core::query::query(&format!(
+        "SELECT
+            (SELECT COUNT(*) FROM {replays} WHERE occurred_at >= $1) AS turns,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND chosen_action = 'speak') AS spoke,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND chosen_action = 'silent') AS silent,
+            (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples,
+            (SELECT COUNT(*) FROM {verdicts}
+              WHERE occurred_at >= $1 AND verdict = 'inconclusive'
+                AND cause = 'unavailable') AS gates_unavailable",
+        replays = replay_store::TABLE,
+        samples = dialogue_store::TABLE,
+        verdicts = verifier_store::TABLE,
+    ))
+    .bind(chrono::Utc::now() - chrono::Duration::days(window_days))
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(ActivitySnapshot {
+        turns: row.get("turns"),
+        spoke: row.get("spoke"),
+        silent: row.get("silent"),
+        samples: row.get("samples"),
+        gates_unavailable: row.get("gates_unavailable"),
+    })
+}
+
+/// 按保留期清理对话语料（维护轮调用）。/// 按保留期清理对话语料（维护轮调用）。
 pub(crate) async fn prune_dialogue_samples() -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
@@ -2043,6 +2119,58 @@ pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
     DB_TEST_SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::ActivitySnapshot;
+
+    /// **"回合在转、她一句没说"必须有自己的结论行。**
+    ///
+    /// 这是上线后真实出现过的状态：所有计数正常、门禁全绿，而唯一的产出
+    /// （语料）是 0。写在日志里的一句话，比让人去比对五个数字有用得多。
+    #[test]
+    fn a_talking_absence_gets_its_own_headline() {
+        let quiet = ActivitySnapshot {
+            turns: 31,
+            spoke: 0,
+            silent: 31,
+            samples: 0,
+            gates_unavailable: 0,
+        };
+        assert!(
+            quiet.headline().is_some(),
+            "有回合却一次没开口，必须给出一句话结论"
+        );
+
+        // 只要开过口，就不该再喊——那句话是给"产出一片空白"准备的。
+        let spoke_once = ActivitySnapshot {
+            spoke: 1,
+            samples: 1,
+            ..quiet
+        };
+        assert!(spoke_once.headline().is_none());
+
+        // 一个回合都没有（刚启动）也不该喊：那不是异常。
+        let fresh = ActivitySnapshot::default();
+        assert!(fresh.headline().is_none(), "刚起步不是异常状态");
+    }
+
+    /// 摘要行要把五个数都写出来，且带上窗口长度——没有窗口的长度数字没有意义。
+    #[test]
+    fn the_summary_names_every_counter_and_the_window() {
+        let snapshot = ActivitySnapshot {
+            turns: 12,
+            spoke: 3,
+            silent: 9,
+            samples: 3,
+            gates_unavailable: 1,
+        };
+        let text = snapshot.describe(7);
+        for needle in ["近 7 天", "12", "3", "9", "1"] {
+            assert!(text.contains(needle), "摘要里少了 {needle}：{text}");
+        }
+    }
 }
 
 #[cfg(test)]

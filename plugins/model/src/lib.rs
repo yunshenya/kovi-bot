@@ -1224,6 +1224,18 @@ async fn main() {
                     }
                     Err(error) => eprintln!("[WARN] 零提示词闸门判定失败: {error}"),
                 }
+                // 她的近况：**只报能机械数出来的**（需要标注的指标今天算不出来）。
+                // 这一行是那几件只写不读的账本唯一的出口——没有它，
+                // "她到底动没动"只能靠人去连库。
+                match yunxi::activity_snapshot(7).await {
+                    Ok(snapshot) => {
+                        println!("[INFO] {}", snapshot.describe(7));
+                        if let Some(headline) = snapshot.headline() {
+                            println!("[INFO] {headline}");
+                        }
+                    }
+                    Err(error) => eprintln!("[WARN] 近况快照失败: {error}"),
+                }
                 yunxi::observe_mind_maintenance_tick();
                 let interval = config::get().memory().maintenance_interval_secs();
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(interval)).await;
