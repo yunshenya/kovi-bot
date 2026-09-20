@@ -30,14 +30,26 @@ use sqlx_postgres::PgPool;
 pub(super) const TABLE: &str = "yunxi_wire_audits";
 
 /// **生成式承载点**：标签 → 固定开头。开头之后跟的是拼出来的数据
-/// （目前只有唱歌模板表），那部分没有常量可登记，所以识别时整段算作该承载点。
+/// （唱歌模板表、语气提示、关系数值投影、批量正文序号），那部分没有常量可登记，
+/// 所以识别时整段算作该承载点。
 ///
 /// 与 `host_instruction_catalogue` 分开，是因为两者语义不同：
 /// 账本里的条目是"这段字节就是这条指令"，这里是"从这里开始，后面是它的数据"。
-pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 1] = [(
-    "sing_templates",
-    crate::yunxi::core_model::SING_TEMPLATES_PREFIX,
-)];
+pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 4] = [
+    (
+        "sing_templates",
+        crate::yunxi::core_model::SING_TEMPLATES_PREFIX,
+    ),
+    ("affect_tone", crate::yunxi::core_model::AFFECT_TONE_PREFIX),
+    (
+        "relation_values",
+        crate::yunxi::core_model::RELATION_VALUES_PREFIX,
+    ),
+    (
+        "plain_batch_message",
+        crate::yunxi::core_model::PLAIN_BATCH_MESSAGE_PREFIX,
+    ),
+];
 
 /// 建表语句。`purpose` 说明这是哪条链路的请求（普通回合 / 工具回合 / 反思……）。
 pub(super) fn ddl() -> String {

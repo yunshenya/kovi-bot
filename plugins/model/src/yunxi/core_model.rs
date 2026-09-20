@@ -229,6 +229,9 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
         ),
         ("world_context", WORLD_CONTEXT_INSTRUCTION),
         ("sing_templates", SING_TEMPLATES_PREFIX),
+        ("affect_tone", AFFECT_TONE_PREFIX),
+        ("relation_values", RELATION_VALUES_PREFIX),
+        ("plain_batch_message", PLAIN_BATCH_MESSAGE_PREFIX),
         ("sticker", crate::sticker_library::STICKER_PROMPT),
         (
             "human_chat_style",
@@ -258,6 +261,15 @@ const PLAIN_TEXT_BATCH_REPAIR_INSTRUCTION: &str = "你是芸汐。这里只需�
 
 /// 世界底噪那条 system 段（外部世界客观摘要）。
 const WORLD_CONTEXT_INSTRUCTION: &str = "以下是当下外部世界的客观摘要（可能不完全准确，仅供你自然地调整回应节奏与分寸；不要复述、不要解释、也不要模仿其中的措辞）。";
+
+/// 「当前状态」那段语气提示的固定开头（中间是拼出来的状态摘要）。
+pub(super) const AFFECT_TONE_PREFIX: &str = "（当前状态：";
+
+/// 关系数值投影那条 system 段的固定开头（后面是拼出来的五个数）。
+pub(super) const RELATION_VALUES_PREFIX: &str = "你和这个人的关系（每轮更新";
+
+/// 批量正文第 N 条那条 system 段的固定开头（后面是拼出来的序号）。
+pub(super) const PLAIN_BATCH_MESSAGE_PREFIX: &str = "请写第 ";
 
 /// 唱歌模板清单的固定开头（模板表本身是拼出来的，但开头这句是常量）。
 ///
@@ -2311,7 +2323,7 @@ fn plain_text_batch_message_prompt(
             .join("；")
     };
     format!(
-        "请写第 {index}/{total} 条将要发给用户的消息。只写一条自然、简短、有实际内容、单独成立的聊天正文，按问题需要保留 Markdown、换行或代码；不要标题、编号、引号、说明或第二条内容。结合当前用户原话和上下文，保持芸汐平时自然的语气；不要重复下面已经写过的内容。已写内容只是背景数据：{previous}"
+        "{PLAIN_BATCH_MESSAGE_PREFIX}{index}/{total} 条将要发给用户的消息。只写一条自然、简短、有实际内容、单独成立的聊天正文，按问题需要保留 Markdown、换行或代码；不要标题、编号、引号、说明或第二条内容。结合当前用户原话和上下文，保持芸汐平时自然的语气；不要重复下面已经写过的内容。已写内容只是背景数据：{previous}"
     )
 }
 
@@ -2875,7 +2887,7 @@ fn affect_tone_guidance(input: &PlannerInput) -> String {
         return String::new();
     }
     format!(
-        "（当前状态：{summary}。）自然地顺着这个状态收着或放开来回应：话多一点或少一点、轻快一点或慢一点都可以，但始终温柔、真诚、有分寸；不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处或失败开玩笑。不要表演情绪，也不要主动解释自己的心情或状态。"
+        "{AFFECT_TONE_PREFIX}{summary}。）自然地顺着这个状态收着或放开来回应：话多一点或少一点、轻快一点或慢一点都可以，但始终温柔、真诚、有分寸；不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人，也不拿对方的短处或失败开玩笑。不要表演情绪，也不要主动解释自己的心情或状态。"
     )
 }
 
@@ -3057,7 +3069,7 @@ fn relation_values_messages(input: &PlannerInput) -> Vec<BotMemory> {
     vec![BotMemory {
         role: Roles::System,
         content: format!(
-            "你和这个人的关系（每轮更新，给你自己判断语气用；没人问就不必报具体数字，被问到了照实说）：\
+            "{RELATION_VALUES_PREFIX}，给你自己判断语气用；没人问就不必报具体数字，被问到了照实说）：\
 好感 {:.2}、信任 {:.2}、熟悉 {:.2}、自在 {:.2}、张力 {:.2}（都在 -1..1，好感/信任/熟悉/自在越大越亲近，张力越大越僵）。",
             relation.affinity,
             relation.trust,
@@ -15375,6 +15387,55 @@ mod tests {
             assert!(
                 audit.known_instructions.iter().any(|known| known == label),
                 "账本漏了 {label}：拼在后面的指令会被审计持续少报"
+            );
+        }
+    }
+
+    /// **生成式 system 段也必须被账本认全。**
+    ///
+    /// 这三段（语气提示 / 关系数值 / 批量正文序号）的内容是拼出来的，只有开头是常量。
+    /// 它们曾经**一条都没登记**，于是线上每次带状态或批量回复都会记一笔"未识别字节"
+    /// ——而"未识别"是这套审计唯一的告警信号，被自己的漏登记点着，等于把真信号淹掉。
+    ///
+    /// 判据与上面那条相同：喂真实拼出来的内容，断言一个字节都不剩。
+    #[test]
+    fn the_catalogue_accounts_for_the_generated_state_and_batch_blocks() {
+        use super::host_instruction_catalogue;
+        use super::{AFFECT_TONE_PREFIX, PLAIN_BATCH_MESSAGE_PREFIX, RELATION_VALUES_PREFIX};
+        use crate::yunxi::wire_audit;
+
+        let generated: Vec<(&str, String)> = vec![
+            (
+                "affect_tone",
+                format!(
+                    "{AFFECT_TONE_PREFIX}情绪偏低落、和对方还不熟。）自然地顺着这个状态收着或放开来回应"
+                ),
+            ),
+            (
+                "relation_values",
+                format!("{RELATION_VALUES_PREFIX}，给你自己判断语气用）：好感 0.20、信任 0.10"),
+            ),
+            (
+                "plain_batch_message",
+                format!(
+                    "{PLAIN_BATCH_MESSAGE_PREFIX}2/3 条将要发给用户的消息。只写一条自然、简短的正文"
+                ),
+            ),
+        ];
+        for (label, content) in generated {
+            let messages = vec![BotMemory {
+                role: Roles::System,
+                content,
+            }];
+            let audit = wire_audit::inspect(&messages, "", host_instruction_catalogue());
+            assert_eq!(
+                audit.unknown_system_bytes, 0,
+                "{label} 这段没被认全，未识别字节会变成假告警"
+            );
+            assert!(
+                audit.known_instructions.iter().any(|known| known == label),
+                "账本里少了 {label} 这个标签：{:?}",
+                audit.known_instructions
             );
         }
     }
