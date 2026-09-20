@@ -85,6 +85,24 @@ def teacher_system_prompt(path: pathlib.Path) -> str:
     return f"{persona}\n\n{scene}"
 
 
+# 风格约束：**把生产已经在发的那条规则写成可量的长度期望**。
+#
+# 为什么非要写死一句：§9.27 量到教师产出的回复平均 193 字节，而她真说过的
+# 平均 75 字节——**2.6 倍**。管长度的话本来就在 `system_prompt` 里
+# （"默认只发一条"、"能短说就不要写成长文"），但那些话是给人读的规则，
+# 模型照着做时仍会按自己的习惯铺开。把期望写成一个**数字区间**之后，
+# 它才变成一件可以量、可以判的事。
+#
+# 这段话**不是新规则**：每一条都是从 `prompt.system_prompt` 里摘出来的，
+# 只是补了一个可量的范围。范围取自她真说过的分布（均值 75 字节 ≈ 25 个汉字，
+# 最长 216 字节 ≈ 72 字）。
+STYLE_HINT = (
+    "\n\n【回复长度】像在群里随手接一句话那样回：通常 10~40 个汉字，"
+    "一句话说完就停。不要分点、不要小标题、不要为了显得完整而铺开，"
+    "不要总结对方的话，也不要反问式地追问一串。只有对方明确要求解释时才写长一点。"
+)
+
+
 def call(url: str, api_key: str, model: str, messages: list[dict], timeout: float,
          max_tokens: int) -> tuple[str, dict]:
     endpoint = url.rstrip("/")
@@ -123,6 +141,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--max-tokens", type=int, default=300)
     parser.add_argument("--sleep", type=float, default=0.5, help="每条之间歇一下")
+    parser.add_argument("--no-style-hint", action="store_true",
+                        help="不加风格约束（用于对照：量它到底有没有用）")
     args = parser.parse_args()
 
     api_key = os.environ.get(args.api_key_env)
@@ -131,6 +151,8 @@ def main() -> int:
         return 2
 
     persona = teacher_system_prompt(pathlib.Path(args.persona_file))
+    if not args.no_style_hint:
+        persona += STYLE_HINT
     candidates = [
         json.loads(line)
         for line in pathlib.Path(args.candidates).read_text().splitlines()
