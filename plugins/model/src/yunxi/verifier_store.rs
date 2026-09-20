@@ -1,0 +1,127 @@
+//! 验证器判定账本：每个门禁每一轮的判定（P0，计划 §7.2）。
+//!
+//! # 为什么这张表没有保留期
+//!
+//! 另外两张 P0 日志（请求审计、回合回放）都有 30 天保留期——它们是**训练与分析的
+//! 中间产物**。这张不是：它记的是"**门禁本身还成不成立**"。计划里那条警告是
+//! "误判通过率到 0.45 时退休机制会被静默关掉，且不出现在任何聚合指标里"，
+//! 要防的正是这种**无声失效**，而无声失效只能靠**长期留存的对照**看出来。
+//! 量也小：一轮维护每个验证器一行，一天几十行。
+//!
+//! # 三列约束就是"缺字段的记录被拒收"
+//!
+//! 建表语句里带两条 `CHECK`：
+//!
+//! - `verdict` 只能是 `pass` / `fail` / `inconclusive`；
+//! - **非 `pass` 必须带 `reason`**。
+//!
+//! 第二条是这一层最有用的约束：一条没有理由的失败在排查时等于不存在。
+//! 约束放在库上而不是只放在 Rust 里，是因为报表、手工 SQL、将来的别的写入方
+//! 都会绕过 Rust。
+//!
+//! # 只追加
+//!
+//! 只有 INSERT，没有 UPDATE / DELETE。判定是既成事实，改判定等于改历史。
+
+use chrono::DateTime;
+use sqlx_core::query::query;
+use sqlx_postgres::PgPool;
+use yunxi_core::verifier::{Verdict, VerifierKind, VerifierSpec};
+
+/// 表名。
+pub(super) const TABLE: &str = "yunxi_verifier_verdicts";
+
+/// 判定允许的拼写。与 [`Verdict::as_str`] 必须一致——注释里的 CHECK 与这里
+/// 是同一条规则的两种写法，改一处就要改另一处。
+const ALLOWED_VERDICTS: [&str; 3] = ["pass", "fail", "inconclusive"];
+
+/// 建表语句。两条 CHECK 见模块文档。
+pub(super) fn ddl() -> String {
+    format!(
+        r#"CREATE TABLE IF NOT EXISTS {TABLE} (
+            id          BIGSERIAL PRIMARY KEY,
+            occurred_at TIMESTAMPTZ NOT NULL,
+            run_id      UUID NOT NULL,
+            verifier    TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            verdict     TEXT NOT NULL,
+            reason      TEXT,
+            checks      TEXT NOT NULL,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT {TABLE}_verdict_known
+                CHECK (verdict IN ('pass', 'fail', 'inconclusive')),
+            CONSTRAINT {TABLE}_non_pass_needs_reason
+                CHECK (verdict = 'pass' OR reason IS NOT NULL)
+        )"#
+    )
+}
+
+/// 按验证器看历史（"哪条判据在红"）与按轮次取回（"这一轮跑了什么"）的索引。
+pub(super) const INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS yunxi_verifier_verdicts_gate_idx
+     ON yunxi_verifier_verdicts (verifier, occurred_at DESC)",
+    "CREATE INDEX IF NOT EXISTS yunxi_verifier_verdicts_run_idx
+     ON yunxi_verifier_verdicts (run_id)",
+];
+
+/// 建表（幂等）。
+pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
+    query(&ddl()).execute(pool).await?;
+    for statement in INDEXES {
+        query(statement).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// 落**一轮**的全部判定。调用方负责 best-effort。
+///
+/// 一轮的所有行共用一个 `run_id`，且**在一个事务里写完**：写一半的轮次会留下
+/// "有些门禁没跑"的假象，而"门禁没跑"正是这张表要盯的信号——不能自己制造它。
+///
+/// 本轮有非 `pass` 的判定时返回 `Ok((inserted, failing))`，`failing` 是没通过的
+/// 验证器名：调用方要把它写进日志，否则红门禁只躺在库里，没人会去看。
+pub(super) async fn append_run(
+    pool: &PgPool,
+    occurred_at: DateTime<chrono::Utc>,
+    run_id: uuid::Uuid,
+    verdicts: &[(VerifierSpec, Verdict)],
+) -> Result<(u64, Vec<String>), sqlx_core::error::Error> {
+    if verdicts.is_empty() {
+        // 注册表为空是**配置问题**，不是"这轮全绿"。落 0 行，让上层看得见。
+        return Ok((0, Vec::new()));
+    }
+    let mut transaction = pool.begin().await?;
+    let mut inserted = 0u64;
+    let mut failing: Vec<String> = Vec::new();
+    for (spec, verdict) in verdicts {
+        debug_assert!(
+            ALLOWED_VERDICTS.contains(&verdict.as_str()),
+            "判定拼写必须在 CHECK 允许的集合里"
+        );
+        if !verdict.passed() {
+            failing.push(spec.name().to_owned());
+        }
+        let outcome = query(&format!(
+            "INSERT INTO {TABLE} (
+                occurred_at, run_id, verifier, kind, verdict, reason, checks
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        ))
+        .bind(occurred_at)
+        .bind(run_id)
+        .bind(spec.name().to_owned())
+        .bind(kind_label(spec.kind).to_owned())
+        .bind(verdict.as_str().to_owned())
+        .bind(verdict.reason().map(str::to_owned))
+        .bind(spec.checks.to_owned())
+        .execute(&mut *transaction)
+        .await?;
+        inserted += outcome.rows_affected();
+    }
+    transaction.commit().await?;
+    Ok((inserted, failing))
+}
+
+/// 验证器种类的稳定拼写。与 [`VerifierKind::as_str`] 同源，这里只为集中一处调用。
+fn kind_label(kind: VerifierKind) -> &'static str {
+    kind.as_str()
+}

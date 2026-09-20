@@ -109,6 +109,7 @@ pub mod replay;
 pub mod runtime;
 pub mod state;
 pub mod thought;
+pub mod verifier;
 pub mod world_model;
 
 pub use world_model::*;

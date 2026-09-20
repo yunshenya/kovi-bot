@@ -15,6 +15,7 @@ mod goal_store;
 mod group_cooling_store;
 pub(crate) mod host_mediums;
 pub(crate) mod host_perception; // 宿主自己声明的知觉种类（台账 §1.3）
+mod hygiene_verifiers;
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
 mod legacy_payload;
@@ -39,6 +40,7 @@ mod replay_store;
 mod schema;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
+mod verifier_store;
 mod wire_audit;
 pub(crate) mod world_model; // World Model v4 host-side runtime (shadow)
 mod world_model_store; // World Model v4 persistence (infrastructure)
@@ -236,6 +238,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
     // 上线请求审计（P0 第三件）：同样只建表。
     if let Err(error) = wire_audit::initialize_schema(&pool).await {
         eprintln!("[WARN] 上线请求审计表初始化失败，请求指纹不会留档: {error}");
+    }
+    // 验证器判定账本（P0 第四件）：同样只建表，且**没有保留期**——
+    // 它记的是"门禁本身还成不成立"，删掉就看不出无声失效。
+    if let Err(error) = verifier_store::initialize_schema(&pool).await {
+        eprintln!("[WARN] 验证器判定账本初始化失败，门禁判定不会留档: {error}");
     }
     if MEMORY_TRACE_STORE.get().is_none() {
         let store = Arc::new(PostgresMemoryTraceStore::new(pool.clone()));
@@ -1694,6 +1701,27 @@ pub(crate) async fn prune_turn_replays() -> Result<u64, String> {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
     replay_store::prune(pool, chrono::Utc::now(), REPLAY_LOG_RETENTION_DAYS)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 跑一轮记忆卫生门禁，把判定落进账本（P0，计划 §7.2）。维护轮调用。
+///
+/// **best-effort**：失败只返回错误字符串。门禁判定是旁路，绝不能因为它没写成
+/// 而让维护轮失败——那会让"清理没做成"和"判定没写成"混成一件事。
+///
+/// 返回 `(落库行数, 未通过的门禁名)`。**红门禁必须进日志**：只落库的话没人会去看，
+/// 而"没人会去看"正是这套门禁要防的那种失效。
+pub(crate) async fn record_hygiene_verdicts() -> Result<(u64, Vec<String>), String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    let now = chrono::Utc::now();
+    let verdicts = hygiene_verifiers::verdicts(pool, now).await;
+    if verdicts.is_empty() {
+        return Err("验证器注册表是空的：这一轮没有任何门禁判定".to_owned());
+    }
+    verifier_store::append_run(pool, now, uuid::Uuid::new_v4(), &verdicts)
         .await
         .map_err(|error| error.to_string())
 }

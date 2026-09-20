@@ -1,0 +1,484 @@
+//! 验证器注册表（P0）：**动作与任务条目的准入判据**。
+//!
+//! # 为什么要有它
+//!
+//! 计划里"能力来自环境的成功信号，不来自智能体循环"这一条的落点就是这里：
+//! 长时任务失败的主因不是模型笨，而是**验证太弱**——把弱验证器清掉之后同一个模型
+//! 掉 8.5 个点。所以准入规则是反过来的：
+//!
+//! > **没有验证器的条目不许入库**（宁可先人工抽检）。
+//!
+//! 没有这条，技能库会攒下一批"看起来做过"的条目，而它们的成功与否无人判定；
+//! 那正是自生成技能实测 +0.0pp 的形状。
+//!
+//! # 三条纪律
+//!
+//! 1. **判定是三态，不是布尔。** [`Verdict::Inconclusive`] 与 [`Verdict::Fail`]
+//!    必须分开：验证器说不清时**绝不算通过**，但也不能算失败——它说的是
+//!    "这条判据此刻不成立"，而假失败会让退休机制误伤好条目。
+//! 2. **验证器不许是模型。** 四类判据（集合相等 / 不变量 / 植入式真值 / 人工抽检）
+//!    全部是确定性的、可复算的。让模型当裁判等于把"成功信号"换成"另一个模型的看法"。
+//! 3. **门禁要能变红，也要能看出它自己失效。** 见 [`pending_verdicts`]：注册表里
+//!    每个验证器**每轮都必须有判定**，没跑的记 [`Verdict::Inconclusive`]。这样
+//!    "某个门禁被静默摘掉"会在账本里表现为一串 Inconclusive，而不是消失得无声无息
+//!    （计划 §7.2 那条警告：误判通过率到 0.45 时退休机制会被静默关掉，
+//!    且不出现在任何聚合指标里）。
+//!
+//! # 边界
+//!
+//! 这里只有**判据本身**与**注册表**：动作、任务条目、执行轨迹都是别的模块的事。
+//! 注册表不落库——存储归宿主（见 `plugins/model/src/yunxi/verifier_store.rs`）。
+//!
+//! # 今天实现了哪几个判据（如实记录）
+//!
+//! [`VerifierKind`] 的四个变体是**词汇表**（计划 §7.2 定死的四类），但 checker 只有
+//! **两个有生产者**：
+//!
+//! | 判据 | checker | 谁在用 |
+//! |---|---|---|
+//! | 不变量 | [`invariant_count_is_zero`] | 记忆卫生域（D1）：保留期与级联完整性 |
+//! | 集合相等 | [`set_equality`] | 记忆卫生域（D1）：P0 各表是否真的建出来了 |
+//! | 植入式真值 | **未实现** | 等 D2 信息盯守域带上探针集 |
+//! | 人工抽检 | **未实现** | 等第 5 步的 `TaskEntry` 入库闸门 |
+//!
+//! 后两个不是漏了，是**先不写没有生产者的代码**：一个没人调用的 checker
+//! 既证明不了自己有用，也会让"这道门到底在不在跑"更难回答。
+//! 它们落地时连同各自域的数据源一起进来。
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// 验证器名的长度上限（字符）。名字要落库，给一个明确上限而不是靠库报错。
+pub const MAX_VERIFIER_NAME_CHARS: usize = 64;
+
+/// 一个判定。
+///
+/// 三态见模块文档第 1 条：**只有 [`Verdict::Pass`] 算通过**。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// 判据成立。
+    Pass,
+    /// 判据不成立，且原因确定。
+    Fail { reason: String },
+    /// 这条判据此刻**判不了**（缺输入、依赖不可用、门禁没跑）。
+    ///
+    /// 与 `Fail` 分开：它既不能算通过，也不该让条目退休。
+    Inconclusive { reason: String },
+}
+
+impl Verdict {
+    /// 只有 `Pass` 是 `true`。**不要用 `!matches!(v, Fail)` 之类的写法代替它。**
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    /// 稳定拼写，落库与聚合都按它对齐。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail { .. } => "fail",
+            Self::Inconclusive { .. } => "inconclusive",
+        }
+    }
+
+    /// 判定理由（`Pass` 没有理由）。
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Pass => None,
+            Self::Fail { reason } | Self::Inconclusive { reason } => Some(reason),
+        }
+    }
+
+    /// 门禁自己没跑：与"跑了但判不了"必须能区分开，否则摘掉一个门禁看不出来。
+    #[must_use]
+    pub fn not_run() -> Self {
+        Self::Inconclusive {
+            reason: NOT_RUN_REASON.to_owned(),
+        }
+    }
+}
+
+/// 门禁没跑时写的理由。**常量**：它是查询"哪个门禁被摘了"的锚点。
+pub const NOT_RUN_REASON: &str = "verifier did not run this round";
+
+/// 验证器种类（计划 §7.2 的四类）。全部非模型、确定性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerifierKind {
+    /// 集合相等：期望集合与实际集合逐一相等。
+    SetEquality,
+    /// 不变量：一条必须始终成立的断言（阈值、计数、边界）。
+    Invariant,
+    /// 植入式真值：先埋一个已知答案，再看它有没有被找回来。
+    PlantedTruth,
+    /// 人工抽检：只能由人判定。**没有人的结论时一律 Inconclusive。**
+    HumanSpotCheck,
+}
+
+impl VerifierKind {
+    /// 稳定拼写，落库按它对齐。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SetEquality => "set_equality",
+            Self::Invariant => "invariant",
+            Self::PlantedTruth => "planted_truth",
+            Self::HumanSpotCheck => "human_spot_check",
+        }
+    }
+}
+
+impl fmt::Display for VerifierKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// 验证器名：稳定标识，改名不改它。
+///
+/// **不出现在公开面上**：外面只需要拿到字符串（[`VerifierSpec::name`]），
+/// 不需要认识这个类型。少一个公开类型就少一份要维护的契约。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct VerifierName(String);
+
+impl VerifierName {
+    /// 校验并构造。空名、超长、含控制字符一律拒绝——
+    /// 这个名字要进账本，脏名字会让"哪条判据在红"查不出来。
+    pub fn new(raw: impl Into<String>) -> Result<Self, RegisterError> {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RegisterError::EmptyName);
+        }
+        if trimmed.chars().count() > MAX_VERIFIER_NAME_CHARS {
+            return Err(RegisterError::NameTooLong {
+                limit: MAX_VERIFIER_NAME_CHARS,
+            });
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(RegisterError::NameHasControlChars);
+        }
+        if trimmed != raw {
+            // 首尾空白会让"同一个验证器"在库里变成两行。
+            return Err(RegisterError::NameHasSurroundingWhitespace);
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VerifierName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// 一条验证器声明：注册表里的条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierSpec {
+    /// 稳定标识（落进账本的就是它）。
+    name: VerifierName,
+    pub kind: VerifierKind,
+    /// 它判定什么。**人读的一句话**：出红的时候第一个看的就是它。
+    pub checks: &'static str,
+}
+
+impl VerifierSpec {
+    /// 稳定标识。落库与查询都用它。
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+impl VerifierSpec {
+    /// 构造。`checks` 不许为空——一个说不出自己判什么的门禁等于没有门禁。
+    pub fn new(
+        name: impl Into<String>,
+        kind: VerifierKind,
+        checks: &'static str,
+    ) -> Result<Self, RegisterError> {
+        if checks.trim().is_empty() {
+            return Err(RegisterError::EmptyChecks);
+        }
+        Ok(Self {
+            name: VerifierName::new(name)?,
+            kind,
+            checks,
+        })
+    }
+}
+
+/// 注册失败的原因。**一律拒收，不静默降级**。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegisterError {
+    #[error("验证器名不能为空")]
+    EmptyName,
+    #[error("验证器名最多 {limit} 个字符")]
+    NameTooLong { limit: usize },
+    #[error("验证器名不能含控制字符")]
+    NameHasControlChars,
+    #[error("验证器名首尾不能有空白（会让同一个验证器在库里变成两行）")]
+    NameHasSurroundingWhitespace,
+    #[error("验证器必须说明它判定什么")]
+    EmptyChecks,
+    #[error("验证器 {name} 已经注册过")]
+    Duplicate { name: String },
+}
+
+/// 验证器注册表。
+///
+/// `BTreeMap` 而不是 `HashMap`：遍历顺序稳定，账本里的行序不会每次都不一样。
+#[derive(Debug, Clone, Default)]
+pub struct VerifierRegistry {
+    specs: BTreeMap<VerifierName, VerifierSpec>,
+}
+
+impl VerifierRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册。重名与脏名一律拒绝（见 [`RegisterError`]）。
+    pub fn register(&mut self, spec: VerifierSpec) -> Result<(), RegisterError> {
+        if self.specs.contains_key(&spec.name) {
+            return Err(RegisterError::Duplicate {
+                name: spec.name.as_str().to_owned(),
+            });
+        }
+        self.specs.insert(spec.name.clone(), spec);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&VerifierSpec> {
+        self.specs.get(&VerifierName::new(name).ok()?)
+    }
+
+    /// 已注册的验证器名，按字典序。
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.specs.keys().map(VerifierName::as_str).collect()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+}
+
+/// **一轮里每个已注册验证器都要有判定；没跑的记 [`Verdict::not_run`]。**
+///
+/// 这是"门禁自己失效"唯一的可见信号：某个验证器被摘掉之后，它在账本里不会消失，
+/// 而是变成一串 Inconclusive。少了这一步，一个门禁停止生效与它从未存在过
+/// 在数据上长得一模一样——计划 §7.2 点名的就是这个盲区。
+///
+/// `outcomes` 里出现了注册表之外的键会被**忽略**（那是调用方的 bug，
+/// 但不该污染这一轮的账本）。返回顺序与 [`VerifierRegistry::names`] 一致。
+#[must_use]
+pub fn pending_verdicts<'a>(
+    registry: &'a VerifierRegistry,
+    outcomes: &BTreeMap<String, Verdict>,
+) -> Vec<(&'a VerifierSpec, Verdict)> {
+    registry
+        .specs
+        .values()
+        .map(|spec| {
+            let verdict = outcomes
+                .get(spec.name.as_str())
+                .cloned()
+                .unwrap_or_else(Verdict::not_run);
+            (spec, verdict)
+        })
+        .collect()
+}
+
+/// **集合相等**：期望集合与实际集合逐一相等。
+///
+/// 差集写进理由里——只报"不相等"等于让人再去查一遍。
+#[must_use]
+pub fn set_equality(expected: &BTreeSet<String>, observed: &BTreeSet<String>) -> Verdict {
+    if expected == observed {
+        return Verdict::Pass;
+    }
+    let missing: Vec<&str> = expected.difference(observed).map(String::as_str).collect();
+    let unexpected: Vec<&str> = observed.difference(expected).map(String::as_str).collect();
+    Verdict::Fail {
+        reason: format!(
+            "集合不相等：少了 [{}]；多了 [{}]",
+            missing.join(", "),
+            unexpected.join(", ")
+        ),
+    }
+}
+
+/// **不变量**：某个"不该留下的东西"的计数必须为 0。
+///
+/// `subject` 是这件事的人读说法（例如"超出保留期的审计行"），
+/// 出红时理由要能直接读懂，不用回去翻代码。
+#[must_use]
+pub fn invariant_count_is_zero(subject: &str, observed: u64) -> Verdict {
+    if observed == 0 {
+        return Verdict::Pass;
+    }
+    Verdict::Fail {
+        reason: format!("{subject}应为 0，实际 {observed}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, kind: VerifierKind) -> VerifierSpec {
+        VerifierSpec::new(name, kind, "判定某件事").expect("夹具应该是合法 spec")
+    }
+
+    #[test]
+    fn only_pass_counts_as_passed() {
+        assert!(Verdict::Pass.passed());
+        assert!(
+            !Verdict::Fail {
+                reason: "x".to_owned()
+            }
+            .passed()
+        );
+        assert!(
+            !Verdict::Inconclusive {
+                reason: "x".to_owned()
+            }
+            .passed(),
+            "说不清绝不算通过"
+        );
+        assert!(!Verdict::not_run().passed(), "没跑更不算通过");
+    }
+
+    #[test]
+    fn dirty_names_are_rejected_rather_than_stored() {
+        assert_eq!(VerifierName::new(""), Err(RegisterError::EmptyName));
+        assert_eq!(VerifierName::new("   "), Err(RegisterError::EmptyName));
+        assert_eq!(
+            VerifierName::new(" hygiene"),
+            Err(RegisterError::NameHasSurroundingWhitespace)
+        );
+        assert_eq!(
+            VerifierName::new("a\u{7}b"),
+            Err(RegisterError::NameHasControlChars)
+        );
+        let long = "x".repeat(MAX_VERIFIER_NAME_CHARS + 1);
+        assert_eq!(
+            VerifierName::new(long),
+            Err(RegisterError::NameTooLong {
+                limit: MAX_VERIFIER_NAME_CHARS
+            })
+        );
+    }
+
+    #[test]
+    fn a_spec_must_say_what_it_checks() {
+        assert_eq!(
+            VerifierSpec::new("x", VerifierKind::Invariant, "   "),
+            Err(RegisterError::EmptyChecks)
+        );
+    }
+
+    #[test]
+    fn duplicate_registration_is_rejected() {
+        let mut registry = VerifierRegistry::new();
+        registry
+            .register(spec("hygiene.audit_retention", VerifierKind::Invariant))
+            .expect("first");
+        assert_eq!(
+            registry.register(spec("hygiene.audit_retention", VerifierKind::SetEquality)),
+            Err(RegisterError::Duplicate {
+                name: "hygiene.audit_retention".to_owned()
+            })
+        );
+        assert_eq!(registry.len(), 1, "被拒的那次不能改到注册表");
+    }
+
+    /// **没跑的验证器必须留下一串 Inconclusive，而不是从账本里消失。**
+    #[test]
+    fn a_verifier_that_did_not_run_is_recorded_as_inconclusive() {
+        let mut registry = VerifierRegistry::new();
+        registry
+            .register(spec("ran", VerifierKind::Invariant))
+            .expect("a");
+        registry
+            .register(spec("silently_removed", VerifierKind::Invariant))
+            .expect("b");
+        let outcomes = BTreeMap::from([("ran".to_owned(), Verdict::Pass)]);
+        let recorded = pending_verdicts(&registry, &outcomes);
+        assert_eq!(recorded.len(), 2, "注册表里每个都要有一行");
+        // 顺序稳定（BTreeMap），行序不会每次都不一样。
+        assert_eq!(recorded[0].0.name.as_str(), "ran");
+        assert_eq!(recorded[0].1, Verdict::Pass);
+        assert_eq!(recorded[1].0.name.as_str(), "silently_removed");
+        assert_eq!(recorded[1].1, Verdict::not_run());
+    }
+
+    /// **"集合相等"是两个方向都要查**，不是"期望是实际子集"。
+    ///
+    /// 只查"少的"会让**多出来的**静默通过。这两个方向各自都要有用例：
+    /// 只写其中一条时，把判据换成 `expected.is_subset(observed)` 这种错误实现
+    /// 照样能绿。
+    #[test]
+    fn set_equality_reports_both_directions() {
+        let expected: BTreeSet<String> = ["a".to_owned(), "b".to_owned()].into_iter().collect();
+        assert_eq!(set_equality(&expected, &expected), Verdict::Pass);
+
+        // 少了 a、多了 c：两个方向都不等。
+        let observed: BTreeSet<String> = ["b".to_owned(), "c".to_owned()].into_iter().collect();
+        match set_equality(&expected, &observed) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains('a'), "少了谁要说：{reason}");
+                assert!(reason.contains('c'), "多了谁也要说：{reason}");
+            }
+            other => panic!("该判不通过，实际 {other:?}"),
+        }
+
+        // **只少不多**：实际是期望的真子集，仍然不算相等。
+        let subset: BTreeSet<String> = ["a".to_owned()].into_iter().collect();
+        match set_equality(&expected, &subset) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains('b'), "少了谁要点名：{reason}");
+            }
+            other => panic!("少一个也必须判不通过，实际 {other:?}"),
+        }
+
+        // **只多不少**：期望是实际的真子集，仍然不算相等。
+        let superset: BTreeSet<String> = ["a".to_owned(), "b".to_owned(), "c".to_owned()]
+            .into_iter()
+            .collect();
+        match set_equality(&expected, &superset) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains('c'), "多出来的要点名：{reason}");
+            }
+            other => panic!("多出来也必须判不通过，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invariant_names_the_subject_and_the_count() {
+        assert_eq!(invariant_count_is_zero("残留", 0), Verdict::Pass);
+        match invariant_count_is_zero("超出保留期的审计行", 3) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("超出保留期的审计行") && reason.contains('3'));
+            }
+            other => panic!("该判不通过，实际 {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,477 @@
+//! 记忆卫生域（D1）的门禁：把"清理到底有没有生效"变成一个机械判定。
+//!
+//! # 为什么先做这个域
+//!
+//! 计划 §8.3 列了三个起步域，每个都要求**非模型验证器**；D1 是最先能落地的一个，
+//! 因为它的判据是**不变量**，不需要新数据源。
+//!
+//! 它盯的是一个真实的失效形状：本仓库所有清理逻辑都是 **best-effort**
+//! （写失败只 WARN，绝不影响回合）。这条纪律是对的——清理不该拖垮聊天——
+//! 但它有个副作用：**清理静默失效时没有任何东西会变红**。日志里没有 ERROR，
+//! 看板上没有异常，只有一张表在慢慢变大。等到发现时，保留期承诺已经违背了很久。
+//!
+//! 所以这里的判据不是"清理函数返回了什么"，而是**清理之后的库长什么样**：
+//! 函数自报成功不算数，超期的行还在就是不变量不成立。
+//!
+//! # 三个门禁
+//!
+//! | 门禁 | 判据 |
+//! |---|---|
+//! | [`WIRE_AUDIT_RETENTION`] | 请求审计表里没有超出保留期的行 |
+//! | [`TURN_REPLAY_RETENTION`] | 回合回放表里没有超出保留期的行 |
+//! | [`MEMORY_RECALL_INTEGRITY`] | 召回账本里没有指向已删记忆的孤儿行 |
+//!
+//! # 两种"红"要分开
+//!
+//! 查询本身失败（库连不上、表不存在）记 [`Verdict::Inconclusive`]，不记 `Fail`：
+//! 那不是"库不干净"，是"这一刻判不了"。混在一起会让一次数据库抖动看起来
+//! 像一轮真的卫生事故。
+
+use super::{
+    WIRE_AUDIT_RETENTION_DAYS, memory_recall_log, replay_store, verifier_store, wire_audit,
+};
+use crate::yunxi::REPLAY_LOG_RETENTION_DAYS;
+use chrono::{DateTime, Duration, Utc};
+use sqlx_core::query_scalar::query_scalar;
+use sqlx_postgres::PgPool;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+use yunxi_core::verifier::{
+    RegisterError, Verdict, VerifierKind, VerifierRegistry, VerifierSpec, invariant_count_is_zero,
+    pending_verdicts, set_equality,
+};
+
+/// 请求审计的保留期不变量。
+pub(super) const WIRE_AUDIT_RETENTION: &str = "hygiene.wire_audit_retention";
+/// 回合回放的保留期不变量。
+pub(super) const TURN_REPLAY_RETENTION: &str = "hygiene.turn_replay_retention";
+/// 召回账本的外键完整性。
+pub(super) const MEMORY_RECALL_INTEGRITY: &str = "hygiene.memory_recall_integrity";
+/// P0 四张表**真的建出来了**（集合相等）。
+pub(super) const P0_TABLES_PRESENT: &str = "hygiene.p0_tables_present";
+
+/// P0 落地的四张表。**这是它们的唯一清单**：加一张 P0 表就在这里加一行。
+///
+/// 忘了加不会静默通过——期望集合与库里实际集合不等时，门禁直接红。
+const P0_TABLES: [&str; 4] = [
+    wire_audit::TABLE,
+    replay_store::TABLE,
+    memory_recall_log::TABLE,
+    verifier_store::TABLE,
+];
+
+fn build() -> Result<VerifierRegistry, RegisterError> {
+    let mut registry = VerifierRegistry::new();
+    registry.register(VerifierSpec::new(
+        WIRE_AUDIT_RETENTION,
+        VerifierKind::Invariant,
+        "请求审计表里没有超出保留期的行（清理静默失效时它会红）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        TURN_REPLAY_RETENTION,
+        VerifierKind::Invariant,
+        "回合回放表里没有超出保留期的行",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        MEMORY_RECALL_INTEGRITY,
+        VerifierKind::Invariant,
+        "召回账本里没有指向已删记忆的孤儿行（外键被摘掉时它会红）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        P0_TABLES_PRESENT,
+        VerifierKind::SetEquality,
+        "P0 四张日志/账本表都真的建出来了（建表全是 WARN 级，静默失败时它会红）",
+    )?)?;
+    Ok(registry)
+}
+
+/// 注册表。**spec 全是常量**，构造失败只可能是改代码时写错了名字或 checks，
+/// 那由 [`tests::the_registry_is_valid`] 兜着（CI 里会红），所以这里的
+/// `expect` 不是运行时风险，而是把"不可能"写死。
+pub(super) fn registry() -> &'static VerifierRegistry {
+    static REGISTRY: OnceLock<VerifierRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| build().expect("卫生验证器的 spec 是常量，构造失败属编程错误"))
+}
+
+/// 超出保留期的请求审计行数。
+async fn stale_wire_audits(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    let cutoff = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS);
+    query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE occurred_at < $1",
+        wire_audit::TABLE
+    ))
+    .bind(cutoff)
+    .fetch_one(pool)
+    .await
+}
+
+/// 超出保留期的回合回放行数。
+async fn stale_turn_replays(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    let cutoff = now - Duration::days(REPLAY_LOG_RETENTION_DAYS);
+    query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE occurred_at < $1",
+        replay_store::TABLE
+    ))
+    .bind(cutoff)
+    .fetch_one(pool)
+    .await
+}
+
+/// 这四张表里**实际存在**的那些。
+///
+/// 为什么用集合相等：期望清单在 [`P0_TABLES`]、实际在库里，两边各自是权威，
+/// 不用再维护一份"应该有哪些表"的人工副本。
+async fn present_p0_tables(pool: &PgPool) -> Result<BTreeSet<String>, sqlx_core::error::Error> {
+    let names: Vec<String> = query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = ANY($1)",
+    )
+    .bind(P0_TABLES.map(str::to_owned).to_vec())
+    .fetch_all(pool)
+    .await?;
+    Ok(names.into_iter().collect())
+}
+
+/// 指向已删记忆的召回行数。外键在时为 0；外键被摘掉或级联被改坏时它会涨。
+async fn orphan_memory_recalls(pool: &PgPool) -> Result<i64, sqlx_core::error::Error> {
+    query_scalar(&format!(
+        "SELECT COUNT(*) FROM {recalls} r
+         LEFT JOIN yunxi_memories m ON m.id = r.memory_id
+         WHERE m.id IS NULL",
+        recalls = memory_recall_log::TABLE
+    ))
+    .fetch_one(pool)
+    .await
+}
+
+/// 把一次计数结果折成判定：**查询失败是"判不了"，不是"不干净"**。
+fn from_count(result: Result<i64, sqlx_core::error::Error>, subject: &str) -> Verdict {
+    match result {
+        // 负数不可能是 COUNT 的结果；真出现说明接口被改错了，也不能当通过。
+        Ok(count) if count < 0 => Verdict::Inconclusive {
+            reason: format!("{subject}的计数是负数（{count}），计数接口不可信"),
+        },
+        Ok(count) => invariant_count_is_zero(subject, u64::try_from(count).unwrap_or(u64::MAX)),
+        Err(error) => Verdict::Inconclusive {
+            reason: format!("{subject}这一轮判不了：{error}"),
+        },
+    }
+}
+
+/// 跑一轮：每个**已注册**的门禁都拿到一条判定。
+///
+/// 注册表里有、这里没跑的，由 [`pending_verdicts`] 记成 `Inconclusive`——
+/// 门禁被摘掉时账本里会留下一串"没跑"，而不是无声消失。
+pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(VerifierSpec, Verdict)> {
+    let mut outcomes: BTreeMap<String, Verdict> = BTreeMap::new();
+    outcomes.insert(
+        WIRE_AUDIT_RETENTION.to_owned(),
+        from_count(stale_wire_audits(pool, now).await, "超出保留期的请求审计行"),
+    );
+    outcomes.insert(
+        TURN_REPLAY_RETENTION.to_owned(),
+        from_count(
+            stale_turn_replays(pool, now).await,
+            "超出保留期的回合回放行",
+        ),
+    );
+    outcomes.insert(
+        MEMORY_RECALL_INTEGRITY.to_owned(),
+        from_count(orphan_memory_recalls(pool).await, "指向已删记忆的召回行"),
+    );
+    let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
+    outcomes.insert(
+        P0_TABLES_PRESENT.to_owned(),
+        match present_p0_tables(pool).await {
+            Ok(observed) => set_equality(&expected, &observed),
+            // 查不了 information_schema 是"判不了"，不是"表丢了"。
+            Err(error) => Verdict::Inconclusive {
+                reason: format!("这一轮判不了 P0 表在不在：{error}"),
+            },
+        },
+    );
+    pending_verdicts(registry(), &outcomes)
+        .into_iter()
+        .map(|(spec, verdict)| (spec.clone(), verdict))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx_core::query::query;
+    use yunxi_core::verifier::NOT_RUN_REASON;
+
+    /// 清掉超期审计行。抽成函数而不是闭包：闭包返回的 async 块会捕获引用，
+    /// 借用检查过不去，而这里本来也不需要捕获。
+    async fn clear_stale_audits(
+        pool: &PgPool,
+        cutoff: DateTime<Utc>,
+    ) -> Result<(), sqlx_core::error::Error> {
+        query(&format!(
+            "DELETE FROM {} WHERE occurred_at < $1",
+            wire_audit::TABLE
+        ))
+        .bind(cutoff)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    /// 注册表必须建得起来，且每个 spec 的名字与常量一致——
+    /// `registry()` 里的 `expect` 靠这条测试保证不是运行时风险。
+    #[test]
+    fn the_registry_is_valid() {
+        let registry = build().expect("卫生验证器的 spec 都是合法的");
+        assert_eq!(
+            registry.names(),
+            vec![
+                MEMORY_RECALL_INTEGRITY,
+                P0_TABLES_PRESENT,
+                TURN_REPLAY_RETENTION,
+                WIRE_AUDIT_RETENTION
+            ],
+            "名字按字典序，且与常量一致"
+        );
+        for name in registry.names() {
+            assert!(
+                !registry.get(name).expect("刚取过").checks.trim().is_empty(),
+                "每个门禁都要说明它判定什么"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_count_is_inconclusive_not_fail() {
+        let verdict = from_count(
+            Err(sqlx_core::error::Error::Protocol("boom".to_owned())),
+            "超出保留期的审计行",
+        );
+        assert_eq!(verdict.as_str(), "inconclusive", "库抖动不是卫生事故");
+        assert!(!verdict.passed());
+    }
+
+    #[test]
+    fn a_negative_count_is_inconclusive_rather_than_pass() {
+        let verdict = from_count(Ok(-1), "超出保留期的审计行");
+        assert_eq!(verdict.as_str(), "inconclusive");
+        assert!(!verdict.passed(), "接口坏了也不能当绿");
+    }
+
+    #[test]
+    fn zero_is_the_only_green_count() {
+        assert_eq!(from_count(Ok(0), "超出保留期的审计行"), Verdict::Pass);
+        let dirty = from_count(Ok(7), "超出保留期的审计行");
+        assert_eq!(dirty.as_str(), "fail");
+        assert!(dirty.reason().expect("失败必须带理由").contains('7'));
+    }
+
+    /// **注册表里的门禁没跑时，账本上必须留下"没跑"而不是什么都不留。**
+    #[test]
+    fn an_unrun_gate_is_present_as_not_run() {
+        let recorded = pending_verdicts(registry(), &BTreeMap::new());
+        assert_eq!(
+            recorded.len(),
+            registry().len(),
+            "每个已注册门禁都要有一行，哪怕一个都没跑"
+        );
+        for (_, verdict) in recorded {
+            assert_eq!(verdict, Verdict::not_run());
+            assert_eq!(verdict.reason(), Some(NOT_RUN_REASON));
+        }
+    }
+
+    /// **真库：门禁跟着数据走，红绿都能真的出现，判定也真的落库。**
+    ///
+    /// 这条用例盯的是整条生产者链路——"清理说了什么"不算数，"库里长什么样"才算数：
+    ///
+    /// 1. 清干净 → 门禁绿；
+    /// 2. 塞一行超出保留期的请求审计 → 对应门禁转红，理由里带得上主题；
+    /// 3. 判定落库，调用方拿得到红门禁的名字；
+    /// 4. 非 `pass` 没有理由、以及未知判定拼写，都被库拒收；
+    /// 5. 把超期行删掉 → 门禁自己转回绿（红不是粘住的）。
+    ///
+    /// 断言假设这个门禁只查超期行、且自己独占超期行——CI 是逐条 `--exact` 跑的，
+    /// 这正是那个环境的前提。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_hygiene_gates_follow_the_data_and_record_their_verdicts() {
+        use super::super::identity_store::PostgresIdentityStore;
+        use super::super::memory_store::PostgresMemoryStore;
+        use super::super::verifier_store;
+        use chrono::Utc;
+        use sqlx_postgres::PgPoolOptions;
+        use std::sync::Arc;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                // 门禁查的三张表都要真的在，否则只会拿到 Inconclusive，
+                // 那样这条用例就测不到"红/绿"了。
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("identity schema");
+                PostgresMemoryStore::new(Arc::clone(&identities), pool.clone())
+                    .initialize_schema()
+                    .await
+                    .expect("memory schema");
+                wire_audit::initialize_schema(&pool).await.expect("wire");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("replay");
+                verifier_store::initialize_schema(&pool)
+                    .await
+                    .expect("verdicts");
+
+                let now = Utc::now();
+                let cutoff = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS);
+                clear_stale_audits(&pool, cutoff)
+                    .await
+                    .expect("should clear stale audit rows");
+
+                fn gate(verdicts: &[(VerifierSpec, Verdict)], wanted: &str) -> Verdict {
+                    verdicts
+                        .iter()
+                        .find(|(spec, _)| spec.name() == wanted)
+                        .map(|(_, verdict)| verdict.clone())
+                        .unwrap_or_else(|| panic!("注册表里有 {wanted} 这个门禁"))
+                }
+                fn wire_gate(verdicts: &[(VerifierSpec, Verdict)]) -> Verdict {
+                    gate(verdicts, WIRE_AUDIT_RETENTION)
+                }
+
+                assert_eq!(
+                    wire_gate(&verdicts(&pool, now).await),
+                    Verdict::Pass,
+                    "清干净之后必须绿"
+                );
+
+                // 2. 塞一行超期数据——这正是"清理静默失效"之后库的样子。
+                let stale_at = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS + 1);
+                wire_audit::append(
+                    &pool,
+                    stale_at,
+                    "hygiene-gate-test",
+                    &wire_audit::inspect(&[], "", &[]),
+                )
+                .await
+                .expect("should insert a stale row");
+
+                let dirty = verdicts(&pool, now).await;
+                match wire_gate(&dirty) {
+                    Verdict::Fail { reason } => {
+                        assert!(reason.contains("超出保留期"), "理由要能直接读懂：{reason}");
+                    }
+                    other => panic!("超期行还在，门禁必须红，实际 {other:?}"),
+                }
+
+                // 3. 判定落库：红门禁的名字要能被调用方拿到并写进日志。
+                let run_id = uuid::Uuid::new_v4();
+                let (recorded, failing) = verifier_store::append_run(&pool, now, run_id, &dirty)
+                    .await
+                    .expect("should record the run");
+                assert_eq!(recorded as usize, dirty.len(), "注册表里每个门禁一行");
+                assert_eq!(failing, vec![WIRE_AUDIT_RETENTION.to_owned()]);
+
+                // 4. "缺字段的记录被拒收"：这两条都必须被 CHECK 挡住。
+                let no_reason = query(&format!(
+                    "INSERT INTO {} (occurred_at, run_id, verifier, kind, verdict, reason, checks)
+                     VALUES ($1,$2,'x','invariant','fail',NULL,'c')",
+                    verifier_store::TABLE
+                ))
+                .bind(now)
+                .bind(run_id)
+                .execute(&pool)
+                .await;
+                assert!(no_reason.is_err(), "fail 没有 reason 必须被 CHECK 拒收");
+
+                let unknown_verdict = query(&format!(
+                    "INSERT INTO {} (occurred_at, run_id, verifier, kind, verdict, reason, checks)
+                     VALUES ($1,$2,'x','invariant','maybe','r','c')",
+                    verifier_store::TABLE
+                ))
+                .bind(now)
+                .bind(run_id)
+                .execute(&pool)
+                .await;
+                assert!(unknown_verdict.is_err(), "未知判定拼写必须被 CHECK 拒收");
+
+                // 5. P0 表清单：集合相等这条要真的认得出"少了哪几张"。
+                let expected: BTreeSet<String> =
+                    P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
+                assert_eq!(
+                    present_p0_tables(&pool).await.expect("should read tables"),
+                    expected,
+                    "四张 P0 表都该在（建表由启动时的 initialize_schema 负责）"
+                );
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, P0_TABLES_PRESENT),
+                    Verdict::Pass
+                );
+                // 换一个空 schema，同一套判据必须红，并点出缺了哪几张。
+                // 用一个单连接池 + `SET search_path`：session 变量在 sqlx 的连接
+                // 归还时不会被重置，而 `max_connections(1)` 保证两次查询同连接。
+                // 这样不必真的 DROP 任何生产表就能验到"缺表会红"。
+                let probe = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&database_url)
+                    .await
+                    .expect("should open the probe connection");
+                query("CREATE SCHEMA IF NOT EXISTS hygiene_gate_probe")
+                    .execute(&probe)
+                    .await
+                    .expect("should create the probe schema");
+                query("SET search_path TO hygiene_gate_probe")
+                    .execute(&probe)
+                    .await
+                    .expect("should switch schema");
+                assert!(
+                    present_p0_tables(&probe)
+                        .await
+                        .expect("should read tables")
+                        .is_empty(),
+                    "空 schema 里不该有 P0 表"
+                );
+                // 走**整条判定链**，而不是直接调 `set_equality`：
+                // 直接调只能证明那个函数对，证明不了"门禁真的把观测集合接上了"。
+                match gate(&verdicts(&probe, now).await, P0_TABLES_PRESENT) {
+                    Verdict::Fail { reason } => {
+                        assert!(
+                            P0_TABLES.iter().all(|name| reason.contains(name)),
+                            "缺了哪几张都要点名：{reason}"
+                        );
+                    }
+                    other => panic!("少表必须红，实际 {other:?}"),
+                }
+                query("DROP SCHEMA hygiene_gate_probe")
+                    .execute(&probe)
+                    .await
+                    .expect("should drop the probe schema");
+
+                // 6. 把超期行拿掉 → 门禁转回绿，红不是粘住的。
+                clear_stale_audits(&pool, cutoff)
+                    .await
+                    .expect("should clear the stale row");
+                assert_eq!(
+                    wire_gate(&verdicts(&pool, now).await),
+                    Verdict::Pass,
+                    "数据干净之后门禁要能自己转绿"
+                );
+            });
+    }
+}

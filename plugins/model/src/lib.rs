@@ -1158,6 +1158,21 @@ async fn main() {
                     Ok(_) => {}
                     Err(error) => eprintln!("[WARN] 回合回放账本清理失败: {error}"),
                 }
+                // P0 门禁：判据不是"清理函数说了什么"，而是**清理之后库长什么样**。
+                // 清理全是 best-effort，静默失效时没有任何东西会变红——这一段就是
+                // 那个变红的地方（计划 §7.2 / §8.3 D1）。
+                match yunxi::record_hygiene_verdicts().await {
+                    Ok((_, failing)) if failing.is_empty() => {}
+                    Ok((recorded, failing)) => {
+                        // 红门禁进日志，不能只躺在库里：没人会去看库。
+                        eprintln!(
+                            "[WARN] 记忆卫生门禁未通过（本轮落库 {} 条）：{}",
+                            recorded,
+                            failing.join("、")
+                        );
+                    }
+                    Err(error) => eprintln!("[WARN] 记忆卫生门禁判定失败: {error}"),
+                }
                 yunxi::observe_mind_maintenance_tick();
                 let interval = config::get().memory().maintenance_interval_secs();
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(interval)).await;
