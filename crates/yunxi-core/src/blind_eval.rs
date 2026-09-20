@@ -242,10 +242,26 @@ impl Blinding {
     }
 }
 
-/// 按探针**逐条随机**决定哪一臂落在 A 位。
+/// 按探针决定哪一臂落在 A 位：**位置数按构造对半，具体落在哪几条用种子洗牌**。
 ///
 /// 逐条而不是整批：整批只有一个映射时，只要有一条被认出来，后面全都被认出来。
 /// 随机源是显式传入的 `seed`——评测要可复现，不能用系统随机。
+///
+/// # 为什么不是"每条各掷一次硬币"
+///
+/// 2026-09-21 在真材料上量出来的：11 条探针里 **10 条**把同一臂放在 A 位
+/// （`blind-4b-view.json`，seed `20260921`）。这不是实现错——模拟同一个
+/// xorshift 流，低 11 位确实是 `11011111111`，公平硬币下约 1/170 的概率会抽到。
+/// 问题在于**"约 1/170 会失去位置偏差保护"不是一个可以接受的保证**：
+/// 盲评是一次性的，抽到坏签的那一次没有第二次机会，而 A 位固定等于让评分者
+/// 把"左边那一臂"跨条目记住——逐条随机的全部意义就是防这件事。
+///
+/// 所以改成**配额 + 洗牌**：先把恰好 `n / 2` 条标成换位，再用同一个种子
+/// 做 Fisher–Yates。奇数时少一条换位（`n = 11` ⇒ 5 条换位、6 条不换）。
+/// 平衡是构造出来的，不再依赖运气；可复现性不变（同一个种子给同一份分配）。
+///
+/// 顺带修掉两处：注释写的是 xorshift64\*，实现里少了最后那次乘法；洗牌取
+/// **高 32 位**而不是低位，避开低位取模的偏置。
 pub fn blind(
     probes: &[Probe],
     first: &ArmReplies,
@@ -276,14 +292,22 @@ pub fn blind(
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        state
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
     };
 
+    // 先定配额（恰好一半），再洗牌决定是哪几条。
+    let mut swapped = vec![false; probes.len()];
+    for flag in swapped.iter_mut().take(probes.len() / 2) {
+        *flag = true;
+    }
+    for index in (1..swapped.len()).rev() {
+        let pick = (next() >> 32) % (index as u64 + 1);
+        swapped.swap(index, pick as usize);
+    }
+
     let mut pairs = Vec::with_capacity(probes.len());
-    let mut swapped = Vec::with_capacity(probes.len());
     for (index, probe) in probes.iter().enumerate() {
-        let flip = next() & 1 == 1;
-        swapped.push(flip);
+        let flip = swapped[index];
         let (a, b) = if flip {
             (second.replies[index].clone(), first.replies[index].clone())
         } else {
@@ -713,9 +737,9 @@ mod tests {
             .iter()
             .filter(|pair| pair.a.starts_with("weights"))
             .count();
-        assert!(
-            a_positions > 8 && a_positions < 56,
-            "A 位应当大致一半来自第一臂，实际 {a_positions}/64——映射不像随机的"
+        assert_eq!(
+            a_positions, 32,
+            "A 位应当是**恰好一半**来自第一臂，实际 {a_positions}/64"
         );
 
         // 评分者的意见：**被试在每一条上都更好**（用被试视角表达，见帮手）。
@@ -757,6 +781,61 @@ mod tests {
             !as_second.all_axes_pass(),
             "同一批『A 位更好』的评分，把被试换成另一臂之后必须判劣化——             否则解码根本没用上映射"
         );
+    }
+
+    /// **位置分配按构造对半**，不靠每条掷硬币。
+    ///
+    /// 为什么单独钉这一条：2026-09-21 的真材料上，11 条探针里 10 条把同一臂
+    /// 放在 A 位（seed `20260921`）——模拟同一个 xorshift 流确认了这是算法的
+    /// 真实输出，公平硬币下约 1/170。**"约 1/170 会失去位置偏差保护"不是可接受
+    /// 的保证**：盲评一次性，抽到坏签没有第二次机会，而 A 位固定等于让评分者
+    /// 把"左边那一臂"跨条目记住，逐条随机的意义就没了。
+    ///
+    /// 三件事一起断言：① 任何一个种子下都是恰好 `n / 2` 条换位（奇数向下取整）；
+    /// ② 同一种子两次调用给同一份分配（评测要能原样重放）；③ 换位集合随种子变
+    /// ——否则"平衡"可以靠一个固定图案满足，而那等于把位置又固定下来。
+    #[test]
+    fn the_position_assignment_is_balanced_by_construction() {
+        for count in [1_usize, 2, 11, 64, 65] {
+            let probes = probes(count);
+            let first = replies("weights", count);
+            let second = replies("prompt", count);
+            let expected = count / 2;
+            let mut seen_patterns = std::collections::BTreeSet::new();
+            for seed in [1_u64, 42, 7, 20260921, 20260920] {
+                let blinding = blind(&probes, &first, &second, seed).expect("blind");
+                let flipped = blinding
+                    .rater_pairs()
+                    .iter()
+                    .filter(|pair| pair.a.starts_with("prompt"))
+                    .count();
+                assert_eq!(
+                    flipped, expected,
+                    "n={count} seed={seed}：换位条数应当是 {expected}，实际 {flipped}"
+                );
+                // ② 可复现：同一种子再来一次必须逐位相同。
+                let again = blind(&probes, &first, &second, seed).expect("blind");
+                assert_eq!(
+                    blinding.rater_pairs(),
+                    again.rater_pairs(),
+                    "n={count} seed={seed}：同一种子必须给同一份分配"
+                );
+                // ③ 换位集合随种子变。
+                seen_patterns.insert(
+                    blinding
+                        .rater_pairs()
+                        .iter()
+                        .map(|pair| u8::from(pair.a.starts_with("prompt")))
+                        .collect::<Vec<u8>>(),
+                );
+            }
+            // n=1 时只有一种可能（不换位），n=2 时只有两种——那几格由"恰好
+            // 一半"就定死了，没有"图案固定"可言。从 4 条起才要求图案真的在变。
+            assert!(
+                count < 4 || seen_patterns.len() > 1,
+                "n={count}：五个种子给出了同一份位置分配——那等于位置固定了"
+            );
+        }
     }
 
     /// **门槛的比较现在带样本量**：点估计压在门槛上时，判不了。
