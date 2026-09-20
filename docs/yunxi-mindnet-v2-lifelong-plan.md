@@ -49,6 +49,9 @@
 | A5 | **零提示词**（按 §3.2 的定义） | 生产 wire payload 哈希 + 声明式允许清单 + 盲评不劣化 | 21 个常驻承载点 |
 | A6 | **自由但可审计**：她做的每件事都能事后说清 | 追加式决策账本（机械事实）+ 无越界事件 | 有账本雏形（executive/预期账本），无"自发起"分类 |
 
+**判据怎么测**：每条指标的定义、采样、窗口、阈值与"门禁本身怎么变异验证"写在
+[`yunxi-eval-protocol.md`](yunxi-eval-protocol.md)（P0 交付物）；本方案只引用它，不重复。
+
 **A6 的细节很重要**：文献里她在事后给出的"理由"**不可作为证据**（多轮追问下欺瞒保持率 >85%），
 所以账本记的是**机械事实**（谁发起、花了多少、调了什么、结果如何、验证器判定），
 她自述的理由只当线索。
@@ -217,6 +220,32 @@ GPT-4o / DeepSeek-685B / Gemini-2.5-Pro 的零样本**（0.8125 vs 0.7233 / 0.73
 | **D2 信息盯守** | 盯源、判变化、汇报 | **植入式 ground truth**：预先埋好已知变化，要求召回 ≥0.8 / 精确 ≥0.9 | 埋 10 条已知变化，看她报出几条 |
 | **D3 只读巡检** | 看仓库/CI/日志，报失败与异常 | **集合相等**：失败测试集合与真实集合逐项比对（最强验证器） | 人为造一次失败，看她是否报出且只报出它 |
 
+### 6.1 任务与技能的登记格式（入库的唯一入口）
+
+技能不是提示词，也不是"她自己攒的经验"——**技能 = 通过过验证器的任务条目 + 执行轨迹**。
+下面这张表就是 P4/P5 要落地的登记格式（也是"人审入库"的载体）：
+
+```text
+TaskEntry
+  id            稳定标识（改名不改 id）
+  intent        一句话目标（人写的；她可以**提议**新条目，但不能自己批准）
+  action_set    引用的 ActionRegistry 名字集合（决定她这次能用什么）
+  verifier      确定性判定：集合相等 / 不变量 / 植入式真值 / 人工抽检（四选一，必填）
+  budget        次数 · 时长 · 花费上限（由主管守门，不由提示词守）
+  reversibility 可逆 / 不可逆（不可逆一律走闸门 + 干跑）
+  status        草案 → 在跑 → 暂停 → 退休
+  provenance    谁登记、何时、依据哪次成功
+  history       每次执行：时间 / 动作 / 结果 / 验证器判定 / 花费
+```
+
+四条硬规则：
+
+1. **没有验证器的条目不许入库**（宁可先人工抽检，也不要"看起来能判"）；
+2. **入库要人点头**——自生成技能实测 +0.0pp，人工策展 +16.2pp；
+3. **退休要确定性**：连续 N 次验证器不通过即暂停；但必须同时监测
+   **门禁自身的失效**（误判通过率到 0.45 时退休机制会被静默关掉，且不出现在任何聚合指标里）；
+4. **她可以提议**：新条目的 `intent` 可以由她生成，但 `verifier` 与 `budget` 必须由人补齐并批准。
+
 **长期失败的形态要记住**：长时任务的失败大多是"活没干完 + 验证太弱"，**不是上下文爆了**
 （18 个前沿模型在长时终端基准上平均只有 0.505，46 个任务里 29 个从没有任何模型做出来；
 另一项实测显示退化跟**步数**走而不是跟上下文长度走）。
@@ -260,8 +289,10 @@ GPT-4o / DeepSeek-685B / Gemini-2.5-Pro 的零样本**（0.8125 vs 0.7233 / 0.73
   policy_version / outcome / prediction_error`（v3 §11.0 决议 5）。
 - 召回痕迹：`record_recall` 写 `memory_trace`（没有它就没有训练数据，也测不了"回忆即强化"）。
 - 生产请求 wire payload 的**逐请求哈希留档**（"零提示词"的唯一硬证据）。
-- 指标基线：A1–A6 各自的当前值。
-- 验收：采集跑一周无性能回退；六项基线可出数。回滚：只读旁路，开关关闭即可。
+- 指标基线：A1–A6 各自的当前值，定义按 [`yunxi-eval-protocol.md`](yunxi-eval-protocol.md) §2；
+  所有门禁**当场做变异验证**（该文 §7 是清单）。
+- 验收：采集跑一周无性能回退；六项基线可出数；缺 `propensity` 的记录被采集器**拒收**。
+  回滚：只读旁路，开关关闭即可。
 
 ### P1 模型移植与人格闸门（2–4 周）
 
@@ -343,7 +374,27 @@ GPT-4o / DeepSeek-685B / Gemini-2.5-Pro 的零样本**（0.8125 vs 0.7233 / 0.73
 
 ---
 
-## 11. 需要拍板的三件事
+## 11. 改动面（按阶段，路径 2026-09-20 核实存在）
+
+这一节回答"从哪儿下手"：每阶段只列**要被改的既有文件**与**要新增的产物**，
+不含具体实现（实现时按仓库既有纪律：小步提交、每步可回滚、CI 全绿）。
+
+| 阶段 | 改既有 | 新增 |
+|---|---|---|
+| **P0** | `plugins/model/src/yunxi/memory_store.rs`（`record_recall` 现在只写 metrics，要补 trace）· `plugins/model/src/yunxi/core_model.rs`（请求装配处加 wire payload 哈希）· `plugins/model/src/metrics.rs` | 回放采集器（照 `tools/turngate/collector.py` 的 journal→jsonl 模式）· 回放写入模块（宿主 `plugins/model/src/yunxi/`）· `yunxi-eval-protocol.md` 的基线数 |
+| **P1** | `crates/yunxi-core/src/model/intrinsic/loader.rs`（引擎选择）· `.../minimind.rs` 的 `generate_constrained`（全排序 → `select_nth_unstable` + 允许前缀 trie）· `crates/yunxi-core/src/model/manifest.rs`（`architecture` / `supports_decision_channel`）· `.cargo/config.toml` 与 `scripts/deploy-local.sh`（生产 `target-cpu`） | 新引擎（Qwen 系；或 llama.cpp 绑定）· 训练管线（照 `models/yunxi-intrinsic/experiments/persona-v1-20260919/run.py`）· `tools/` 下的 `train_persona.py` · 两轮巩固探针脚本 |
+| **P2** | `plugins/model/src/yunxi/core_model.rs`（路由与工具注入）· `crates/yunxi-core/src/executive/decision.rs`（手写判定瀑布退役为先验/基线）· `crates/yunxi-core/src/expression_drive.rs`（六因子公式同上） | 决策语料与标注队列（`tools/turngate/` 的 `collector/review/train` 三件套 + 后台标注页已有）· 校准与风险–覆盖率报告脚本 |
+| **P3** | `plugins/model/src/yunxi/memory_store.rs`（`STRPOS` → `tsvector`；字典序元组 → 归一化凸融合；候选深度）· `crates/yunxi-core/src/memory_trace.rs`（召回痕迹） | reranker bundle（照 `crates/yunxi-core/src/model/turn_gate.rs` 的 f32 bundle 协议）· `recall_head`（走 `grammar.rs` 受约束通道） |
+| **P4** | CI（`.github/workflows/ci.yml` 加回归门禁步骤）· 技能执行落到既有执行底座 | `tools/` 下的 `curate.py / eval.py / release.py` · `TaskEntry` 登记表与审核入口（脚本先行，UI 可选） |
+| **P5** | `plugins/model/src/proactive_chat/mod.rs`（随机抽签 → 候选池打分）· `crates/yunxi-core/src/proactive.rs`（WakeRequest → 接触提案）· `crates/yunxi-core/src/executive/{arbiter,policy}.rs`（闸门与配额） | 三个域的验证器（集合相等 / 植入式真值 / 不变式）· 决策账本的自发起分类 |
+| **P6** | `docs/privacy.md`（删除承诺按窄口径）· `plugins/model/src/admin/`（治理面板） | 隐藏考试集与污染检查脚本 · 漂移探针 · 回滚演练记录 |
+
+**两条不改的**：① `crates/yunxi-core/src/model/intrinsic/grammar.rs` 的**语义**不动（只换底层采样实现）；
+② `crates/yunxi-core/src/executive/` 与 `action/` 的硬边界语义不动（它们是 §7 的 C1/C2）。
+
+---
+
+## 12. 需要拍板的三件事
 
 1. **口径**：接受"混合"（本地 3–4B 管决策/工具/风格，云端管事实与推理）；
    还是要"全权重人格"——那就需要 ≥7B 与相应硬件（Mac Studio / 租卡），成本量级完全不同。
