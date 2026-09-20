@@ -55,6 +55,17 @@ pub(super) const P0_TABLES_PRESENT: &str = "hygiene.p0_tables_present";
 pub(super) const DIALOGUE_CORPUS_FRESH: &str = "hygiene.dialogue_corpus_fresh";
 /// 她发出去的正文里**不许出现内部标记**（判据必须为 0）。
 pub(super) const NO_INTERNAL_MARKER_LEAK: &str = "hygiene.no_internal_marker_leak";
+/// **门禁自己必须还在跑**：不许有门禁连着几轮都"判不了"。
+pub(super) const GATE_LEDGER_HEALTHY: &str = "hygiene.gate_ledger_healthy";
+
+/// 判定账本往回看多少天。
+const LEDGER_WINDOW_DAYS: i64 = 7;
+
+/// 连着这么多轮"判不了"才算"这个门禁其实已经不在跑了"。
+///
+/// 为什么不是 1：单轮判不了是正常的（库抖一下、表刚好在被建）。
+/// 连着几轮都判不了，才是"它每次都进不去那条查询"。
+const LEDGER_SILENT_RUNS: i64 = 3;
 
 /// 一次扫描最多读多少条语料。
 ///
@@ -106,6 +117,11 @@ fn build() -> Result<VerifierRegistry, RegisterError> {
         NO_INTERNAL_MARKER_LEAK,
         VerifierKind::Invariant,
         "她发出去的正文里没有内部标记或内部判断的口吻（判据必须为 0，有事故先例）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        GATE_LEDGER_HEALTHY,
+        VerifierKind::Invariant,
+        "没有哪个门禁连着多轮都判不了（门禁自己失效时它会红）",
     )?)?;
     Ok(registry)
 }
@@ -260,6 +276,63 @@ fn marker_leak_verdict(hits: &[(LeakKind, String, i64)]) -> Verdict {
     }
 }
 
+/// **连着 [`LEDGER_SILENT_RUNS`] 轮以上一次都没判出过结果的**门禁。
+///
+/// 这条是给"门禁自己失效"准备的，而它值得单独存在的原因是：
+/// **判定账本在此之前是只写的**——每个门禁每轮都往里写一行，却没有任何东西回头读它。
+/// 于是"某个门禁其实已经不在跑了"在数据上完全看不见：它每轮都老老实实记一行
+/// `inconclusive`，聚合指标里也看不出异常。
+///
+/// 这个坑我**自己踩过两次**：真库用例忘了建语料表，两条门禁报 `Inconclusive`，
+/// 而我把 `failing` 列表（它把 Fail 与 Inconclusive 混在一起）读成了"门禁当场红了"。
+/// 两次都是靠人事后看代码发现的——这正是这个门禁该自动发现的东西。
+///
+/// 自身被排除在外：它判不了的时候（查询失败）不该去指控自己。
+async fn silently_stalled_gates(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<(String, i64)>, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT verifier, COUNT(*) AS runs
+         FROM {table}
+         WHERE occurred_at >= $1 AND verifier <> $2
+         GROUP BY verifier
+         HAVING COUNT(*) >= $3
+            AND COUNT(*) FILTER (WHERE verdict IN ('pass', 'fail')) = 0
+         ORDER BY verifier",
+        table = verifier_store::TABLE,
+    ))
+    .bind(since)
+    .bind(GATE_LEDGER_HEALTHY)
+    .bind(LEDGER_SILENT_RUNS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get::<String, _>("verifier"), row.get::<i64, _>("runs")))
+        .collect())
+}
+
+/// 有门禁连着多轮判不了 → 红。
+fn gate_ledger_verdict(stalled: &[(String, i64)]) -> Verdict {
+    if stalled.is_empty() {
+        return Verdict::Pass;
+    }
+    let described: Vec<String> = stalled
+        .iter()
+        .map(|(name, runs)| format!("{name}（{runs} 轮）"))
+        .collect();
+    Verdict::Fail {
+        reason: format!(
+            "这些门禁连着 {} 轮以上一次都没判出结果：{}。它们看着还在跑，其实每轮都进不去——\
+             门禁失效与门禁从未存在过，在数据上必须能区分开",
+            LEDGER_SILENT_RUNS,
+            described.join("、")
+        ),
+    }
+}
+
 /// 这四张表里**实际存在**的那些。
 ///
 /// 为什么用集合相等：期望清单在 [`P0_TABLES`]、实际在库里，两边各自是权威，
@@ -340,6 +413,15 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
             },
         },
     );
+    outcomes.insert(
+        GATE_LEDGER_HEALTHY.to_owned(),
+        match silently_stalled_gates(pool, now - Duration::days(LEDGER_WINDOW_DAYS)).await {
+            Ok(stalled) => gate_ledger_verdict(&stalled),
+            Err(error) => Verdict::Inconclusive {
+                reason: format!("这一轮读不了判定账本：{error}"),
+            },
+        },
+    );
     let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
     outcomes.insert(
         P0_TABLES_PRESENT.to_owned(),
@@ -362,6 +444,29 @@ mod tests {
     use super::*;
     use sqlx_core::query::query;
     use yunxi_core::verifier::NOT_RUN_REASON;
+
+    /// 往判定账本塞一行。抽成函数而不是闭包：闭包配 `async move` 会把 `pool` 移进去，
+    /// 只能调一次（这一轮又踩了一次，和前面那条注释是同一个坑）。
+    async fn record_gate_verdict(
+        pool: &PgPool,
+        verifier: &str,
+        verdict: &str,
+    ) -> Result<(), sqlx_core::error::Error> {
+        query(&format!(
+            "INSERT INTO {table}
+                (occurred_at, run_id, verifier, kind, verdict, reason, checks)
+             VALUES (NOW(), $1, $2, 'invariant', $3, $4, 'c')",
+            table = verifier_store::TABLE,
+        ))
+        .bind(uuid::Uuid::new_v4())
+        .bind(verifier.to_owned())
+        .bind(verdict.to_owned())
+        // 非 pass 必须带理由（库上那条 CHECK 会拒收）。
+        .bind((verdict != "pass").then(|| "fixture".to_owned()))
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
 
     /// 往语料表塞一条正文。同样抽成函数而不是闭包（理由见下）。
     async fn insert_corpus_reply(
@@ -409,6 +514,7 @@ mod tests {
             registry.names(),
             vec![
                 DIALOGUE_CORPUS_FRESH,
+                GATE_LEDGER_HEALTHY,
                 MEMORY_RECALL_INTEGRITY,
                 NO_INTERNAL_MARKER_LEAK,
                 P0_TABLES_PRESENT,
@@ -462,6 +568,26 @@ mod tests {
         for (_, verdict) in recorded {
             assert_eq!(verdict, Verdict::not_run());
             assert_eq!(verdict.reason(), Some(NOT_RUN_REASON));
+        }
+    }
+
+    /// **连着几轮判不了的门禁必须被点名。**
+    ///
+    /// 这条判据盯的是"门禁自己失效"：它每轮都往账本里写一行 `inconclusive`，
+    /// 看起来还在跑，实际每轮都进不去那条查询。判定账本在此之前是**只写的**——
+    /// 没有任何东西回头读它，所以这种失效在数据上完全看不见。
+    #[test]
+    fn a_gate_that_never_concludes_is_named() {
+        assert_eq!(gate_ledger_verdict(&[]), Verdict::Pass);
+        match gate_ledger_verdict(&[("hygiene.wire_audit_retention".to_owned(), 12)]) {
+            Verdict::Fail { reason } => {
+                assert!(
+                    reason.contains("hygiene.wire_audit_retention"),
+                    "要点名是哪个门禁：{reason}"
+                );
+                assert!(reason.contains("12"), "要给出连着多少轮：{reason}");
+            }
+            other => panic!("连着判不了必须红，实际 {other:?}"),
         }
     }
 
@@ -753,7 +879,40 @@ mod tests {
                     other => panic!("一条泄露必须红，实际 {other:?}"),
                 }
 
-                // 收尾：语料不留残留（下一条用例看的是同一个窗口）。
+                // 8. 门禁自己失效：连着几轮只记"判不了"的门禁要被点名。
+                let stalled = "hygiene.this_gate_is_not_really_running";
+                record_gate_verdict(&pool, stalled, "inconclusive")
+                    .await
+                    .expect("should record one inconclusive run");
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY),
+                    Verdict::Pass,
+                    "单轮判不了不该被当成失效（库抖一下是正常的）"
+                );
+
+                for _ in 1..LEDGER_SILENT_RUNS {
+                    record_gate_verdict(&pool, stalled, "inconclusive")
+                        .await
+                        .expect("should record another inconclusive run");
+                }
+                match gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY) {
+                    Verdict::Fail { reason } => {
+                        assert!(reason.contains(stalled), "要点名是哪个门禁：{reason}")
+                    }
+                    other => panic!("连着判不了必须红，实际 {other:?}"),
+                }
+
+                // 只要有一轮真的判出结果，就不算"其实没在跑"。
+                record_gate_verdict(&pool, stalled, "pass")
+                    .await
+                    .expect("should record a conclusive run");
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY),
+                    Verdict::Pass,
+                    "判出过结果就不算失效"
+                );
+
+                // 收尾：语料与那一条假门禁都不留（下一条用例看的是同一个窗口）。
                 query(&format!(
                     "DELETE FROM {}",
                     super::super::dialogue_store::TABLE
@@ -761,6 +920,14 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("should clear the corpus fixtures");
+                query(&format!(
+                    "DELETE FROM {} WHERE verifier = $1",
+                    verifier_store::TABLE
+                ))
+                .bind(stalled)
+                .execute(&pool)
+                .await
+                .expect("should clear the stalled-gate fixtures");
             });
     }
 }
