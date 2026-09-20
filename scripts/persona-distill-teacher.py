@@ -143,6 +143,8 @@ def main() -> int:
     parser.add_argument("--sleep", type=float, default=0.5, help="每条之间歇一下")
     parser.add_argument("--no-style-hint", action="store_true",
                         help="不加风格约束（用于对照：量它到底有没有用）")
+    parser.add_argument("--samples-per-candidate", type=int, default=1,
+                        help="同一条候选生成几条回复（见下面的说明）")
     args = parser.parse_args()
 
     api_key = os.environ.get(args.api_key_env)
@@ -161,6 +163,16 @@ def main() -> int:
     if args.limit:
         candidates = candidates[: args.limit]
 
+    # 同一条候选采多条：**这是有实测依据的**，不是"多凑几条"。
+    # 三个不同长度的上下文各采 5 条，两两 2-gram 相似度均值只有 0.04~0.07
+    # （最高 0.16~0.22），长度也差一倍——教师对同一个上下文给出的确实是
+    # **不同的接法**，不是同一句话的复读。
+    #
+    # 但要如实说清代价：**上下文被重复了 k 次，输入分布被加权了**。
+    # 所以 k 不宜大（这条路上限按 8 走），而且新语料进来要优先配新上下文，
+    # 不要一味把老上下文乘大。
+    repeats = max(1, args.samples_per_candidate)
+
     out_path = pathlib.Path(args.out)
     done = 0
     if out_path.exists():
@@ -176,31 +188,36 @@ def main() -> int:
             if index < done:
                 continue
             messages = [{"role": "system", "content": persona}] + candidate["messages"]
-            try:
-                content, usage = call(args.url, api_key, args.model, messages,
-                                      args.timeout, args.max_tokens)
-            except urllib.error.HTTPError as error:
-                detail = error.read().decode("utf-8", "replace")[:200]
-                print(f"  [{index + 1}] HTTP {error.code}：{detail}", file=sys.stderr)
-                failures += 1
-                continue
-            except Exception as error:  # noqa: BLE001 - 网络层什么都能抛
-                print(f"  [{index + 1}] {type(error).__name__}：{error}", file=sys.stderr)
-                failures += 1
-                continue
-            if not content:
-                # 空回复多半是"全部输出跑进了思考段"。**不能当示范写进去**：
-                # 一条空的 assistant 轮会让模型学"该说话的时候不说话"。
-                print(f"  [{index + 1}] 教师返回空正文，跳过", file=sys.stderr)
-                failures += 1
-                continue
-            prompt_tokens += usage.get("prompt_tokens", 0)
-            completion_tokens += usage.get("completion_tokens", 0)
-            sample = {"messages": candidate["messages"] + [
-                {"role": "assistant", "content": content}
-            ]}
-            handle.write(json.dumps(sample, ensure_ascii=False) + "\n")
-            handle.flush()
+            made_this_round = 0
+            for _ in range(repeats):
+                try:
+                    content, usage = call(args.url, api_key, args.model, messages,
+                                          args.timeout, args.max_tokens)
+                except urllib.error.HTTPError as error:
+                    detail = error.read().decode("utf-8", "replace")[:200]
+                    print(f"  [{index + 1}] HTTP {error.code}：{detail}", file=sys.stderr)
+                    failures += 1
+                    continue
+                except Exception as error:  # noqa: BLE001 - 网络层什么都能抛
+                    print(f"  [{index + 1}] {type(error).__name__}：{error}", file=sys.stderr)
+                    failures += 1
+                    continue
+                if not content:
+                    # 空回复多半是"全部输出跑进了思考段"。**不能当示范写进去**：
+                    # 一条空的 assistant 轮会让模型学"该说话的时候不说话"。
+                    print(f"  [{index + 1}] 教师返回空正文，跳过", file=sys.stderr)
+                    failures += 1
+                    continue
+                prompt_tokens += usage.get("prompt_tokens", 0)
+                completion_tokens += usage.get("completion_tokens", 0)
+                sample = {"messages": candidate["messages"] + [
+                    {"role": "assistant", "content": content}
+                ]}
+                handle.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                handle.flush()
+                made_this_round += 1
+                if repeats > 1:
+                    time.sleep(args.sleep)
             if (index + 1) % 10 == 0:
                 print(f"  已生成 {index + 1 - done + done}/{len(candidates)}…")
             time.sleep(args.sleep)
