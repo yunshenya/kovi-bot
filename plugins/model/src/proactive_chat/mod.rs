@@ -1434,55 +1434,93 @@ enum ChatTarget {
     None,
 }
 
-/// 上一次报过的自主循环状态。只在**变化时**打日志。
-static LAST_AUTONOMOUS_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 上一次报过的自主循环状态，以及那是什么时候。
+/// `Option`：第一次还没有"上一次"，`Instant::now()` 不是 const，静态量里造不出来。
+static LAST_AUTONOMOUS_STATE: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
 
-/// 状态没变就不打——见 `run_autonomous_conversation_tick` 里那段说明。
+/// **状态变了就打；没变也每隔一会儿打一次。**
+///
+/// # 为什么不能只在变化时打（2026-09-21 踩到）
+///
+/// 第一版只在变化时打，于是"**登记表一直是 0**"与"**这个循环已经死了**"
+/// 产生**完全相同**的日志：两边都是"一条新行都没有"。
+/// 我当时正拿着它判断"她为什么不主动开口"，卡在这两种解释之间出不来。
+///
+/// 所以补一个心跳：状态没变也每 [`AUTONOMOUS_HEARTBEAT`] 打一次。
+/// 频次仍远低于"每次 tick 都打"（3 秒一次 ⇒ 每小时 1200 行），
+/// 10 分钟一次是每小时 6 行。
 fn report_autonomous_state_change(state: String) {
     let mut last = LAST_AUTONOMOUS_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if note_state_change(&mut last, &state) {
+    let (previous, since) = match last.as_ref() {
+        Some((text, at)) => (text.as_str(), at.elapsed()),
+        None => ("", std::time::Duration::ZERO),
+    };
+    if should_report(previous, &state, since, AUTONOMOUS_HEARTBEAT) {
         kovi::log::info!("{state}");
+        *last = Some((state, std::time::Instant::now()));
     }
 }
 
-/// 去重那一步**抽成纯函数**：它拿 `&mut String` 而不是读那个进程级静态量，
+/// 心跳间隔：状态没变也至少这么久报一次。
+const AUTONOMOUS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// "要不要打"那一步**抽成纯函数**：它不读那个进程级静态量，
 /// 于是用例不必碰全局状态——否则又是一处"两个用例抢同一份全局"的坑
-/// （世界模型那边已经踩过两次）。
-///
-/// 返回"要不要打"。
-fn note_state_change(last: &mut String, state: &str) -> bool {
-    if last == state {
-        return false;
-    }
-    last.clear();
-    last.push_str(state);
-    true
+/// （世界模型那边踩过两次）。
+fn should_report(
+    last_state: &str,
+    state: &str,
+    since_last: std::time::Duration,
+    heartbeat: std::time::Duration,
+) -> bool {
+    last_state != state || since_last >= heartbeat
 }
 
 #[cfg(test)]
 mod tests {
-    use super::note_state_change;
+    use super::should_report;
 
-    /// **状态没变就不打日志。**
+    /// **状态变了要打；没变也要有心跳。**
     ///
-    /// 这条循环每 3 秒跑一次，每次都打就是每小时 1200 行——那样等于没有日志，
-    /// 而这一整块东西存在的理由恰恰是"她从不主动开口"查不动。
-    /// 所以"只在变化时打"是它的核心行为，不是优化。
+    /// 循环每 3 秒跑一次，每次都打就是每小时 1200 行——那样等于没有日志。
+    /// 但**只在变化时打**又会让"登记表一直是 0"与"这个循环死了"产生
+    /// 完全相同的日志，而那正是我卡住过的地方（§9.51/§9.54）。
+    /// 所以：变化即打；不变则按心跳间隔打。
     #[test]
-    fn the_autonomous_state_is_only_reported_when_it_changes() {
-        let mut last = String::new();
-        // 第一次：空 → 有内容，要打
-        assert!(note_state_change(&mut last, "登记 2 个会话；到期 0"));
-        assert_eq!(last, "登记 2 个会话；到期 0");
-        // 同样的状态：不打
-        assert!(!note_state_change(&mut last, "登记 2 个会话；到期 0"));
-        // 状态变了（比如终于到期了一个）：打
-        assert!(note_state_change(&mut last, "登记 2 个会话；到期 1"));
-        assert_eq!(last, "登记 2 个会话；到期 1");
-        // 变回去也算变化——不然"来回摆"的两种状态只会报一次
-        assert!(note_state_change(&mut last, "登记 2 个会话；到期 0"));
+    fn the_autonomous_state_is_reported_on_change_and_on_heartbeat() {
+        use std::time::Duration;
+        let beat = Duration::from_secs(600);
+        // 第一次（上一次是空串）：空 → 有内容，要打
+        assert!(should_report(
+            "",
+            "登记 0 个会话",
+            Duration::from_secs(0),
+            beat
+        ));
+        // 状态没变、心跳没到：不打
+        assert!(!should_report(
+            "登记 0 个会话",
+            "登记 0 个会话",
+            Duration::from_secs(9),
+            beat
+        ));
+        // 状态没变、心跳到了：**打**——这一条是区分"一直空"与"循环死了"的关键
+        assert!(should_report(
+            "登记 0 个会话",
+            "登记 0 个会话",
+            Duration::from_secs(601),
+            beat
+        ));
+        // 状态变了、心跳没到：打
+        assert!(should_report(
+            "登记 0 个会话",
+            "登记 2 个会话；到期 1",
+            Duration::from_secs(3),
+            beat
+        ));
     }
     use super::{
         MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
