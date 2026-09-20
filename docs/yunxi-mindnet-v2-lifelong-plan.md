@@ -381,6 +381,70 @@ D3 只读巡检（**集合相等**）。
 
 ---
 
+### 9.18 用户拍板：推理放到有 GPU 的机器；顺手清掉旧格式语料（2026-09-20）
+
+§9.17 量出"4c4g 上跑内置模型"不通之后，两个决定都由用户拍板，都已落地：
+
+#### 一、推理放到有 GPU 的机器（选定 A）
+
+**好消息：换端点不需要改代码。** 生产路由本来就是配置项：
+
+```toml
+[server_config]
+url = "https://api.deepseek.com/chat/completions"   # ← 指到 GPU 机器即可
+model_name = "deepseek-v4-flash"                     # ← 换成自定义模型名
+wire_api = "chat_completions"
+api_key_env = "BOT_API_TOKEN"
+requires_auth = true
+max_output_tokens = 1200
+request_timeout_secs = 60                            # ← 本地推理要放大
+```
+
+`llama-server` 本身就提供 `/v1/chat/completions`，是同一份协议。
+
+**但"能不能顶"必须先量**，于是加了 [`scripts/probe-model-endpoint.py`](../scripts/probe-model-endpoint.py)：
+它拿脱敏夹具（**形状照真实报文**：11 段 system、约 24 KB）去打一个端点，回答四件事
+——形状收不收、读 prompt 多久、**可见正文是不是空的**、以及这三种形状哪种不通。
+**任何一个不通，退出码就是非零**：这是"能不能换"的判据，不是提示。
+
+拿本机的 `Qwen3.5-4B-Q4_K_M` 试的结论：
+
+| 形状 | 结果 |
+|---|---|
+| 单条 system（合过） | 通，但**可见正文是空的**——343 字全跑进思考段 |
+| 11 条 system（**当前装配的真实形状**） | **不通**，模板 500：`System message must be at the beginning` |
+| system 夹在中间 | **不通**，同上 |
+
+**四种检查里三种没过 ⇒ 这个模型顶不了现在这条链路。** 两个修法：
+把多段 system 合成一段（改装配），或换模板宽松的模型。
+
+第三条尤其值得记：**"HTTP 200 但可见正文是空的"** 是这条链路上最阴的失败——
+形状"通"、速度"正常"，而她一个字都不说。仓库里本来就有这道守卫
+（`model/utils.rs` 那条用例把"只有思考段"判成**错误**，不允许静默的空成功），
+探测脚本现在也认它。
+
+顺带量到一个对延迟有用的事实：**`llama-server` 会缓存 prompt 前缀**——
+第二次发同样的报文只重算 4 个 token（第一次 5051 个）。
+
+**没做**：还没有 GPU 机器，也没有把任何端点接进生产。这一轮只把"怎么判、判出什么"
+做出来。
+
+#### 二、删掉那 2 行旧格式语料（选定 A，红线①，已授权）
+
+删之前先确认要删的就是那两行（`left(context,1) = 'd'`，19:50 与 19:51 写的渲染文本），
+再备份到 `/var/backups/kovi-legacy-corpus-20260920-223319.json`（16820 字节），
+然后 `DELETE 2`。删之后：
+
+```
+GET /api/corpus/export:  considered = 12 / exported = 12 / unparsable_context = 0
+hygiene.dialogue_corpus_fresh = pass
+```
+
+**语料现在是 12/12 全部可训练、零丢弃。** 这是这条链路从"一条都导不出来"
+（§9.14）到"全部可用"的收尾。
+
+---
+
 ### 9.17 预测兑现了；以及第 2 步的**真机可行性是量出来的，不是想出来的**（2026-09-20）
 
 #### 一、零提示词闸门：新请求已经是 0
