@@ -78,28 +78,37 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
 /// 一轮的所有行共用一个 `run_id`，且**在一个事务里写完**：写一半的轮次会留下
 /// "有些门禁没跑"的假象，而"门禁没跑"正是这张表要盯的信号——不能自己制造它。
 ///
-/// 本轮有非 `pass` 的判定时返回 `Ok((inserted, failing))`，`failing` 是没通过的
-/// 验证器名：调用方要把它写进日志，否则红门禁只躺在库里，没人会去看。
+/// 本轮有非 `pass` 的判定时一并返回 `Ok((inserted, alerts))`。
+///
+/// `alerts` 里**带判定与理由**，而不是光给一串名字：调用方要把它写进日志，
+/// 否则红门禁只躺在库里没人会去看。而且 `Fail` 与 `Inconclusive` 必须分开——
+/// 把它们合成一个"未通过"列表，会让"判不了"在日志里长得像"出事了"，
+/// **而这两件事要采取的行动完全不同**（一个是去查数据，一个是去修门禁）。
+/// 这个混淆我在本会话里犯过两次，线上日志里也真的出现过一次。
 pub(super) async fn append_run(
     pool: &PgPool,
     occurred_at: DateTime<chrono::Utc>,
     run_id: uuid::Uuid,
     verdicts: &[(VerifierSpec, Verdict)],
-) -> Result<(u64, Vec<String>), sqlx_core::error::Error> {
+) -> Result<(u64, Vec<GateAlert>), sqlx_core::error::Error> {
     if verdicts.is_empty() {
         // 注册表为空是**配置问题**，不是"这轮全绿"。落 0 行，让上层看得见。
         return Ok((0, Vec::new()));
     }
     let mut transaction = pool.begin().await?;
     let mut inserted = 0u64;
-    let mut failing: Vec<String> = Vec::new();
+    let mut alerts: Vec<GateAlert> = Vec::new();
     for (spec, verdict) in verdicts {
         debug_assert!(
             ALLOWED_VERDICTS.contains(&verdict.as_str()),
             "判定拼写必须在 CHECK 允许的集合里"
         );
         if !verdict.passed() {
-            failing.push(spec.name().to_owned());
+            alerts.push(GateAlert {
+                name: spec.name().to_owned(),
+                verdict: verdict.as_str(),
+                reason: verdict.reason().map(str::to_owned),
+            });
         }
         let outcome = query(&format!(
             "INSERT INTO {TABLE} (
@@ -118,7 +127,27 @@ pub(super) async fn append_run(
         inserted += outcome.rows_affected();
     }
     transaction.commit().await?;
-    Ok((inserted, failing))
+    Ok((inserted, alerts))
+}
+
+/// 一条**没有通过**的判定：名字 + 判定 + 理由。
+///
+/// 三样都要：名字用来找门禁，判定用来决定"该去查数据还是该去修门禁"，
+/// 理由是人真正要看的那一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GateAlert {
+    pub(crate) name: String,
+    /// `"fail"` 或 `"inconclusive"`——**永远不是 `"pass"`**。
+    pub(crate) verdict: &'static str,
+    pub(crate) reason: Option<String>,
+}
+
+impl GateAlert {
+    /// 是不是"真的出事了"（而不是"这一轮判不了"）。
+    #[must_use]
+    pub(crate) fn is_failure(&self) -> bool {
+        self.verdict == "fail"
+    }
 }
 
 /// 验证器种类的稳定拼写。与 [`VerifierKind::as_str`] 同源，这里只为集中一处调用。

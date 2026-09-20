@@ -738,21 +738,38 @@ mod tests {
                     other => panic!("超期行还在，门禁必须红，实际 {other:?}"),
                 }
 
-                // 3. 判定落库：红门禁的名字要能被调用方拿到并写进日志。
+                // 3. 判定落库：没通过的判定要能被调用方拿到、**带判定与理由**。
                 let run_id = uuid::Uuid::new_v4();
-                let (recorded, failing) = verifier_store::append_run(&pool, now, run_id, &dirty)
+                let (recorded, alerts) = verifier_store::append_run(&pool, now, run_id, &dirty)
                     .await
                     .expect("should record the run");
                 assert_eq!(recorded as usize, dirty.len(), "注册表里每个门禁一行");
-                // 两条一起红：这轮塞了审计行（= 有回合在跑）却没写语料，
-                // 所以"语料是不是在写"那条也如实报了红。
+                // **判定要分开**：这一轮窗口里没有 Core 回合（那行是 31 天前的），
+                // 所以语料那条是"判不了"；审计那条是真的超期行没清，是"未通过"。
+                // 早先这里只比名字，两种状态混在一起——线上日志真的因此把
+                // `inconclusive` 写成了"未通过"，而这个用例当时照样是绿的。
+                let named: Vec<(&str, &str)> = alerts
+                    .iter()
+                    .map(|alert| (alert.name.as_str(), alert.verdict))
+                    .collect();
                 assert_eq!(
-                    failing,
+                    named,
                     vec![
-                        DIALOGUE_CORPUS_FRESH.to_owned(),
-                        WIRE_AUDIT_RETENTION.to_owned()
+                        (DIALOGUE_CORPUS_FRESH, "inconclusive"),
+                        (WIRE_AUDIT_RETENTION, "fail"),
                     ],
-                    "两条门禁都该红，且按名字有序"
+                    "按名字有序，且『判不了』与『未通过』必须分得开"
+                );
+                assert!(
+                    alerts.iter().all(|alert| alert.reason.is_some()),
+                    "没通过的判定必须带理由：没有理由的一行在排查时等于不存在"
+                );
+                assert!(
+                    alerts
+                        .iter()
+                        .find(|alert| alert.name == WIRE_AUDIT_RETENTION)
+                        .is_some_and(verifier_store::GateAlert::is_failure),
+                    "审计那条是真失败"
                 );
 
                 // 4. "缺字段的记录被拒收"：这两条都必须被 CHECK 挡住。

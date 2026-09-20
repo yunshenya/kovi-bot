@@ -464,6 +464,30 @@ async fn queue_group_continuation(
     }
 }
 
+/// 把一轮门禁结果写进日志。
+///
+/// **`Fail` 与 `Inconclusive` 分开报**：`Fail` 是"数据出事了"，`Inconclusive` 是
+/// "这一轮判不了"（库抖了、表还没建、窗口里没样本）。合成一句"未通过"，
+/// 会让"判不了"在日志里长得像"出事了"——而这两件事要采取的行动完全不同。
+/// 线上真的出现过一次：语料门禁报的是 `inconclusive`（窗口内没有 Core 回合），
+/// 日志却写着"未通过"。
+fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
+    for alert in alerts {
+        let reason = alert.reason.as_deref().unwrap_or("（没有给理由）");
+        if alert.is_failure() {
+            eprintln!(
+                "[WARN] 门禁未通过 {}（本轮落库 {} 条）：{}",
+                alert.name, recorded, reason
+            );
+        } else {
+            // 判不了不是事故，别用 WARN：它会掩盖真正的 WARN。
+            println!(
+                "[INFO] 门禁判不了 {}（本轮落库 {} 条）：{}",
+                alert.name, recorded, reason
+            );
+        }
+    }
+}
 /// 插件主入口函数
 ///
 /// 初始化所有必要的组件并注册消息处理函数：
@@ -1172,26 +1196,20 @@ async fn main() {
                 // 那个变红的地方（计划 §7.2 / §8.3 D1）。
                 match yunxi::record_hygiene_verdicts().await {
                     Ok((_, failing)) if failing.is_empty() => {}
-                    Ok((recorded, failing)) => {
-                        // 红门禁进日志，不能只躺在库里：没人会去看库。
-                        eprintln!(
-                            "[WARN] 记忆卫生门禁未通过（本轮落库 {} 条）：{}",
-                            recorded,
-                            failing.join("、")
-                        );
+                    Ok((recorded, alerts)) => {
+                        // 门禁结果进日志，不能只躺在库里：没人会去看库。
+                        // **`Fail` 与 `Inconclusive` 分开报**：前者是"数据出事了"，
+                        // 后者是"这一轮判不了"——要采取的行动完全不同。
+                        // 合成一句"未通过"会让判不了在日志里长得像出事了。
+                        log_gate_alerts(&alerts, recorded);
                     }
                     Err(error) => eprintln!("[WARN] 记忆卫生门禁判定失败: {error}"),
                 }
                 // 零提示词闸门（计划 §6 / 第 2 步）：读的是**线上账本**，
                 // 所以它回答的是"生产请求里到底还剩几条人写的指令"，不是源码里数常量。
                 match yunxi::record_prompt_verdicts().await {
-                    Ok((_, failing, retired)) => {
-                        if !failing.is_empty() {
-                            eprintln!(
-                                "[WARN] 零提示词闸门未通过：{}（允许清单外的承载点=有人加了常驻指令）",
-                                failing.join("、")
-                            );
-                        }
+                    Ok((recorded, alerts, retired)) => {
+                        log_gate_alerts(&alerts, recorded);
                         // 进度按 INFO 报：退役到零不做成门禁（长期红着的门等于没人看的门）。
                         // `None` = 这一窗口没有请求，进度无从谈起——**不能报成"全部退役"**。
                         match retired {

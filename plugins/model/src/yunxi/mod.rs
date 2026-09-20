@@ -44,6 +44,8 @@ mod schema;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
 mod verifier_store;
+
+pub(crate) use verifier_store::GateAlert;
 mod wire_audit;
 pub(crate) mod world_model; // World Model v4 host-side runtime (shadow)
 mod world_model_store; // World Model v4 persistence (infrastructure)
@@ -1767,15 +1769,16 @@ pub(crate) async fn prune_turn_replays() -> Result<u64, String> {
 /// **best-effort**：失败只返回错误字符串。门禁判定是旁路，绝不能因为它没写成
 /// 而让维护轮失败——那会让"清理没做成"和"判定没写成"混成一件事。
 ///
-/// 返回 `(落库行数, 未通过的门禁名)`。**红门禁必须进日志**：只落库的话没人会去看，
-/// 而"没人会去看"正是这套门禁要防的那种失效。
+/// 返回 `(落库行数, 没通过的判定)`——**带判定与理由**，不只是名字。
+/// 红门禁必须进日志：只落库的话没人会去看，而"没人会去看"正是这套门禁要防的失效。
+/// 判定带出来是因为 `Fail` 与 `Inconclusive` 要采取的行动完全不同。
 async fn record_gate_run(
     verdicts: Vec<(
         yunxi_core::verifier::VerifierSpec,
         yunxi_core::verifier::Verdict,
     )>,
     domain: &str,
-) -> Result<(u64, Vec<String>), String> {
+) -> Result<(u64, Vec<verifier_store::GateAlert>), String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
@@ -1790,7 +1793,8 @@ async fn record_gate_run(
 }
 
 /// 跑一轮记忆卫生门禁（D1）。维护轮调用。
-pub(crate) async fn record_hygiene_verdicts() -> Result<(u64, Vec<String>), String> {
+pub(crate) async fn record_hygiene_verdicts()
+-> Result<(u64, Vec<verifier_store::GateAlert>), String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
@@ -1800,10 +1804,10 @@ pub(crate) async fn record_hygiene_verdicts() -> Result<(u64, Vec<String>), Stri
 
 /// 跑一轮零提示词闸门（计划 §6 / 第 2 步）。维护轮调用。
 ///
-/// 返回 `(落库行数, 未通过的门禁名, 已退役的承载点)`——第三个是**进度**不是判据，
+/// 返回 `(落库行数, 没通过的判定, 已退役的承载点)`——第三个是**进度**不是判据，
 /// 由调用方按 INFO 报出来：退役每推进一步，这个数就该变大。
 pub(crate) async fn record_prompt_verdicts()
--> Result<(u64, Vec<String>, Option<Vec<String>>), String> {
+-> Result<(u64, Vec<verifier_store::GateAlert>, Option<Vec<String>>), String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
@@ -1815,8 +1819,8 @@ pub(crate) async fn record_prompt_verdicts()
         .await
         .ok()
         .flatten();
-    let (recorded, failing) = record_gate_run(verdicts, "零提示词").await?;
-    Ok((recorded, failing, retired))
+    let (recorded, alerts) = record_gate_run(verdicts, "零提示词").await?;
+    Ok((recorded, alerts, retired))
 }
 
 /// Remove the canonical Core person and all QQ direct conversations belonging
