@@ -6729,6 +6729,24 @@ impl ModelBackend for KoviModelBackend {
             if input.mind.influence_mode() != MindInfluenceMode::Shadow {
                 observe_mind_projection(input, &mind_projection);
             }
+            // **自主回合进没进计划器**——这一行是 2026-09-21 补的，因为真机上
+            // 有三个 tick 卡在"宿主说 admitted、模型没被叫起来、日志里一片空白"
+            // 之间（§9.56 第二节）。宿主那一端有 `tick admitted`，计划器这一端
+            // 原本什么都没有，于是"事件根本没送到"与"送到了却在计划器里静默
+            // 收尾"在日志里完全同形。两行对上之后，断点只会落在其中一侧。
+            //
+            // 顺带把 Mind 的结论带上：那一行日志本身也是一个读数——
+            // `input.mind` 为空时 `observe_mind_projection` 直接返回。
+            if is_autonomous_conversation_tick(input) {
+                kovi::log::info!(
+                    "Yunxi Core autonomous tick turn started: event_id={} conversation_id={} baseline={:?} projected={:?} mind_loaded={}",
+                    input.event.id(),
+                    conversation_id_for_log(input),
+                    mind_projection.baseline(),
+                    mind_projection.disposition(),
+                    !input.mind.is_empty(),
+                );
+            }
             let (mut incoming_guard, vision_attachments) = match input.event.kind() {
                 WorldEventKind::MessageReceived(message) => {
                     let Some(context) = self.take_host_message_context(message.message_id).await
