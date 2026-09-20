@@ -59,6 +59,34 @@ pub(crate) struct ExportStats {
     pub(crate) empty_reply: usize,
 }
 
+/// 宿主**贴在非 system 消息正文里**的散文。
+///
+/// # 为什么需要单独一份
+///
+/// 语料投影整类丢 `system`，而这段散文不在 system 里：
+/// [`crate::yunxi::core_model::group_target_note`] 把它接在群消息那条 `data`
+/// 正文的后面（本来是给模型读的说明）。**"丢 system"挡不住它**——
+/// 2026-09-20 就是在真机语料里读到了它。
+///
+/// # 这是一份清单，不是一条规则
+///
+/// 以后再有散文贴进非 system 正文，必须也加到这里。加漏了的话，运行时的门禁
+/// `hygiene.corpus_free_of_host_prose` 不会知道有它——它只认识这份清单。
+/// 把边界写在这里，比让下一个人以为"投影会把所有散文都清掉"要好：
+/// 前者是一个待办，后者是一个错误的前提。
+pub(crate) fn host_prose_in_message_bodies() -> &'static [&'static str] {
+    &[crate::yunxi::core_model::GROUP_TARGET_NOTE]
+}
+
+/// 把宿主散文从正文里剥掉。**只剥清单里的那些**（见上）。
+fn strip_host_prose(content: &str) -> String {
+    let mut stripped = content.to_owned();
+    for prose in host_prose_in_message_bodies() {
+        stripped = stripped.replace(prose, "");
+    }
+    stripped
+}
+
 /// 把一轮报文投影成**语料上下文**，返回**存储形态**（JSON 数组）。
 ///
 /// # 投影规则
@@ -68,6 +96,8 @@ pub(crate) struct ExportStats {
 ///   会从这里漏进语料，而它恰恰是这套审计唯一想抓的东西。
 /// - 其余角色（user / assistant / data）按原样留下。`data` 是宿主写的**类型化状态
 ///   投影**与用户可见的事实，属于计划 §6 允许清单的第 ③ 类，退役之后仍在。
+/// - 但**贴在正文里的宿主散文要剥掉**：它和 system 一样是"要被退役的宿主指令"，
+///   只是搭了 `data` 的车。清单见 [`host_prose_in_message_bodies`]。
 /// - 超长时先丢**最旧的整轮**（不切正文）：从右边截会把"这一轮该回什么"切掉，
 ///   剩下的历史对训练毫无用处。
 ///
@@ -84,7 +114,7 @@ pub(crate) fn context_turns(
         .filter(|message| message.role != Roles::System)
         .map(|message| ChatTurn {
             role: role_label(&message.role).to_owned(),
-            content: message.content.clone(),
+            content: strip_host_prose(&message.content),
         })
         .collect();
     // 先丢最旧的整轮，直到放得下。只剩一轮还放不下时，才退化成截这一轮的正文。
@@ -309,6 +339,37 @@ mod tests {
         }
         let turns = decode_turns(&encoded).expect("读得回来");
         assert_eq!(turns.len(), 3, "user / data / assistant 各一条");
+    }
+
+    /// **贴在正文里的宿主散文要剥掉，类型化状态投影要留下。**
+    ///
+    /// 真机读到的那条 `data` 正文长这样：群消息的 JSON 后面直接续了一段
+    /// "addressed_to_agent / replies_to_agent 为 true 表示…"的说明。
+    /// 只按角色丢 system 是挡不住它的——它不在 system 里。
+    #[test]
+    fn host_prose_glued_into_a_data_body_is_stripped_but_the_state_is_kept() {
+        let payload = "{\"addressed_to_agent\":true,\"content\":\"你好\"}";
+        let glued = format!("{payload}{}", crate::yunxi::core_model::GROUP_TARGET_NOTE);
+        let encoded = context_turns(
+            &[message(Roles::Data, &glued), message(Roles::User, "你好")],
+            65_536,
+        )
+        .expect("编码不会失败");
+        // 结构化那一半必须在：它是 §6 允许清单的第 ③ 类，退役之后仍在。
+        assert!(
+            encoded.contains("addressed_to_agent"),
+            "类型化状态投影要留下：{encoded}"
+        );
+        // 散文那一半必须不在。
+        assert!(
+            !encoded.contains("就是在对她说"),
+            "宿主散文漏进语料了：{encoded}"
+        );
+        let turns = decode_turns(&encoded).expect("读得回来");
+        assert_eq!(
+            turns[0].content, payload,
+            "剥完之后只剩结构化那一半，且一字不差"
+        );
     }
 
     /// **超长时保最新那一轮**：丢最旧的**整轮**，不切正文。

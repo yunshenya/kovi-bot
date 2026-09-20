@@ -6232,12 +6232,20 @@ fn group_reply_gap_secs_for_sender(
 /// @ 她发了句"好好好"，模型把上一条的行程算到当前发言者头上，回了"那我就当你
 /// 答应了——柏林记得给我带张明信片"，而且引用的是"好好好"那条，看上去就是对着
 /// @ 她的人在要明信片。指向性是宿主已经算好的事实，不该让模型去推断。
+/// 群聊指向性的说明（**宿主散文**）。
+///
+/// 提到常量是为了让语料那边**引用同一份**：它贴在群消息那条 `data` 正文后面，
+/// 而语料投影要把它剥掉——宿主指令写进训练集，等于把要退役的东西焊进权重。
+/// 各写一份字面量的话，改了一处另一处就会静默漏掉，
+/// 而漏掉的后果是"训练集里混着提示词"，在训练里看不出来。
+pub(crate) const GROUP_TARGET_NOTE: &str = "\n\naddressed_to_agent / replies_to_agent 为 true 表示这条群消息直接指向芸汐（被 @、被引用或正文点名），就是在对她说：回应时只针对这位发言者自己说的内容。";
+
 fn group_target_note(message: &yunxi_core::MessageReceivedEvent) -> &'static str {
     if message.conversation_kind != ConversationKind::Group {
         return "";
     }
     if message.addressed_to_agent || message.replies_to_agent {
-        "\n\naddressed_to_agent / replies_to_agent 为 true 表示这条群消息直接指向芸汐（被 @、被引用或正文点名），就是在对她说：回应时只针对这位发言者自己说的内容。"
+        GROUP_TARGET_NOTE
     } else {
         ""
     }

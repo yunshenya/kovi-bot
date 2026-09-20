@@ -51,8 +51,10 @@ pub(super) const TURN_REPLAY_RETENTION: &str = "hygiene.turn_replay_retention";
 pub(super) const MEMORY_RECALL_INTEGRITY: &str = "hygiene.memory_recall_integrity";
 /// P0 四张表**真的建出来了**（集合相等）。
 pub(super) const P0_TABLES_PRESENT: &str = "hygiene.p0_tables_present";
-/// 有 Core 回合在跑，语料就**不能一条都没有**。
+/// 有 Core 回合在跑，语料就**不能一条都没有**，而且**要真的能当训练样本**。
 pub(super) const DIALOGUE_CORPUS_FRESH: &str = "hygiene.dialogue_corpus_fresh";
+/// 语料里**不许有宿主散文**（贴在非 system 正文里的那些说明）。
+pub(super) const CORPUS_FREE_OF_HOST_PROSE: &str = "hygiene.corpus_free_of_host_prose";
 /// 她发出去的正文里**不许出现内部标记**（判据必须为 0）。
 pub(super) const NO_INTERNAL_MARKER_LEAK: &str = "hygiene.no_internal_marker_leak";
 /// **门禁自己必须还在跑**：不许有门禁连着几轮都"判不了"。
@@ -112,6 +114,11 @@ fn build() -> Result<VerifierRegistry, RegisterError> {
         DIALOGUE_CORPUS_FRESH,
         VerifierKind::Invariant,
         "有 Core 回合在跑时，对话语料不能一条都没有（写入静默停掉时它会红）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        CORPUS_FREE_OF_HOST_PROSE,
+        VerifierKind::Invariant,
+        "语料里没有宿主贴在正文里的那些说明（它们搭 data 的车，绕过了'整类丢 system'）",
     )?)?;
     registry.register(VerifierSpec::new(
         NO_INTERNAL_MARKER_LEAK,
@@ -178,26 +185,116 @@ async fn stale_turn_replays(
 /// 正确的分母是**"产出了要发出去的正文"的回合**，而这件事回放账本记得很准
 /// （`chosen_action = 'speak'`）。它与语料写入的条件是同一个：有可见正文才有样本。
 /// 沉默回合两边都不计——那正是应该的。
-async fn corpus_window(
+/// 最新那一条能不能当训练样本；`None` = 它不是最新那条，不参与判定。
+///
+/// 抽成纯函数是为了**在没有库的情况下也能验证它**：留在大函数里的话，
+/// 只有需要 `DATABASE_URL` 的那批用例碰得到它，而常规那一轮根本不跑那批——
+/// 变异测试在这里第一次是**绿的**，就是因为它没有本地的网。
+fn newest_is_trainable(index: usize, decodable: bool, reply: &str) -> Option<bool> {
+    (index == 0).then(|| decodable && !reply.trim().is_empty())
+}
+
+/// 窗口内**产出了可见正文的回合**数。它是语料那条门禁的分母：
+/// 分母为 0 时"没有语料"不能说明任何事。
+async fn corpus_speak_turns(
     pool: &PgPool,
     since: DateTime<Utc>,
-) -> Result<(i64, i64), sqlx_core::error::Error> {
-    use sqlx_core::row::Row;
-    let row = sqlx_core::query::query(&format!(
-        "SELECT
-            (SELECT COUNT(*) FROM {replays}
-              WHERE occurred_at >= $1 AND chosen_action = 'speak') AS speak_turns,
-            (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples",
+) -> Result<i64, sqlx_core::error::Error> {
+    query_scalar(&format!(
+        "SELECT COUNT(*) FROM {replays}
+          WHERE occurred_at >= $1 AND chosen_action = 'speak'",
         replays = replay_store::TABLE,
-        samples = super::dialogue_store::TABLE,
     ))
     .bind(since)
     .fetch_one(pool)
-    .await?;
-    Ok((
-        row.get::<i64, _>("speak_turns"),
-        row.get::<i64, _>("samples"),
+    .await
+}
+
+/// 语料窗口里读到的东西。**一趟读完，三条门禁共用**——
+/// 三处各查一遍库，除了多两次往返，还会让三条门禁看到三个不同的窗口。
+#[derive(Default)]
+struct CorpusWindow {
+    /// 读进来的语料条数。
+    scanned: i64,
+    /// 上下文读不回来的条数。**这不再是"格式漂了、按设计丢掉"**：
+    /// 存储形态是写进去的那个字符串，读不回来就是写读不一致，是缺陷。
+    undecodable_context: i64,
+    /// 回复为空（这条语料没有训练目标）的条数。
+    empty_reply: i64,
+    /// **最近写进来的那一条**能不能当训练样本（`None` = 窗口里没有语料）。
+    ///
+    /// 判据落在最新那一条上，而不是"有没有任何一条读不回来"：写入端还坏着的
+    /// 话，最新那条一定也是坏的；反过来，**历史遗留的旧格式行不该让这道门禁
+    /// 红到保留期结束**（30 天）——长期红着的门等于没人看的门。
+    newest_is_trainable: Option<bool>,
+    /// 命中的内部标记：`(类, 标记, 次数)`。
+    marker_hits: Vec<(LeakKind, String, i64)>,
+    /// 命中的宿主散文：`(清单下标, 次数)`。
+    prose_hits: Vec<(usize, i64)>,
+}
+
+async fn scan_corpus_window(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<CorpusWindow, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT context, reply FROM {samples}
+         WHERE occurred_at >= $1
+         ORDER BY occurred_at DESC
+         LIMIT $2",
+        samples = super::dialogue_store::TABLE,
     ))
+    .bind(since)
+    .bind(LEAK_SCAN_ROW_LIMIT)
+    .fetch_all(pool)
+    .await?;
+
+    let mut window = CorpusWindow {
+        scanned: rows.len() as i64,
+        ..CorpusWindow::default()
+    };
+    let mut marker_hits: BTreeMap<(LeakKind, String), i64> = BTreeMap::new();
+    let mut prose_hits: BTreeMap<usize, i64> = BTreeMap::new();
+    // 词表只有一份（`leak_scan`）与散文清单只有一份（`corpus_export`），
+    // 都不在 SQL 里再写一遍：抄成两份就等于把"扫不到"变成常态。
+    let prose = super::corpus_export::host_prose_in_message_bodies();
+    for (index, row) in rows.iter().enumerate() {
+        let reply: String = row.get("reply");
+        if reply.trim().is_empty() {
+            window.empty_reply += 1;
+        }
+        for leak in super::leak_scan::scan(&reply) {
+            *marker_hits.entry((leak.kind, leak.marker)).or_insert(0) += 1;
+        }
+        let context: String = row.get("context");
+        let decodable = match super::corpus_export::decode_turns(&context) {
+            Ok(turns) => {
+                for turn in &turns {
+                    for (prose_index, text) in prose.iter().enumerate() {
+                        if turn.content.contains(text) {
+                            *prose_hits.entry(prose_index).or_insert(0) += 1;
+                        }
+                    }
+                }
+                true
+            }
+            Err(_) => {
+                window.undecodable_context += 1;
+                false
+            }
+        };
+        // 查询按 `occurred_at DESC` 取，所以第一条就是最近写进来的那条。
+        if let Some(trainable) = newest_is_trainable(index, decodable, &reply) {
+            window.newest_is_trainable = Some(trainable);
+        }
+    }
+    window.marker_hits = marker_hits
+        .into_iter()
+        .map(|((kind, marker), count)| (kind, marker, count))
+        .collect();
+    window.prose_hits = prose_hits.into_iter().collect();
+    Ok(window)
 }
 
 /// **有回合在跑，语料却一条都没有** → 写入静默停掉了。
@@ -208,13 +305,22 @@ async fn corpus_window(
 ///
 /// 三态用在这里：窗口里**一个回合都没有**时是 `Inconclusive`（判不了），
 /// 不是 `Pass`。停了一周生产会让"没有语料"看起来像正常。
-fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
+///
+/// # 2026-09-20 加的第二段判据：**行数在 ≠ 训练样本在**
+///
+/// 第一版只数行数。真机上 2 条语料、行数正常、这条门禁是绿的，
+/// 而导出端一条都读不出来（`exported = 0 / unparsable_context = 2`）——
+/// 门禁在转、数字正常、产出为零。现在它连带断言"**最新那一条**能读回来、
+/// 有回复"：语料的意义是**能拿去训练**，不是"表里有几行"。
+///
+/// 判据落在**最新**那一条而不是"任何一条"，见 [`CorpusWindow::newest_is_trainable`]。
+fn corpus_freshness_verdict(turns: i64, window: &CorpusWindow) -> Verdict {
     if turns <= 0 {
         // **这里必须是 `NoData`**：安静期没有回合是正常的，不是故障。
         // 记成"问不出去"会让自监控门禁在安静期误报（线上真的报过一次）。
         return Verdict::no_data("窗口内没有产出可见正文的回合，语料是否在写无从判断");
     }
-    if samples <= 0 {
+    if window.scanned <= 0 {
         return Verdict::Fail {
             reason: format!(
                 "窗口内有 {turns} 个产出了可见正文的回合，但对话语料一条都没有：\
@@ -222,41 +328,60 @@ fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
             ),
         };
     }
+    if window.newest_is_trainable == Some(false) {
+        return Verdict::Fail {
+            reason: format!(
+                "最近写进来的那条语料不能当训练样本——窗口里 {} 条中有 {} 条上下文读不回来、\
+                 {} 条回复是空的，而**最新那一条也在其中**：写入端现在是坏的。\
+                 行数在 ≠ 训练样本在",
+                window.scanned, window.undecodable_context, window.empty_reply
+            ),
+        };
+    }
     Verdict::Pass
 }
 
-/// 扫窗内的语料正文，返回**命中的泄露**（`(标记, 出现次数)`）。
+/// **语料里不许有宿主散文。**
 ///
-/// 为什么扫在 Rust 里而不是写在 SQL 里：词表只有一份（[`super::leak_scan`]），
-/// 在 SQL 里再写一遍 `LIKE ANY(...)` 就等于把词表抄成两份——
-/// 而"扫不到真正的泄露"正是这个门禁唯一要避免的失败。
-async fn corpus_marker_leaks(
-    pool: &PgPool,
-    since: DateTime<Utc>,
-) -> Result<(Vec<(LeakKind, String, i64)>, i64), sqlx_core::error::Error> {
-    let replies: Vec<String> = query_scalar(&format!(
-        "SELECT reply FROM {samples}
-         WHERE occurred_at >= $1
-         ORDER BY occurred_at DESC
-         LIMIT $2",
-        samples = super::dialogue_store::TABLE,
-    ))
-    .bind(since)
-    .bind(LEAK_SCAN_ROW_LIMIT)
-    .fetch_all(pool)
-    .await?;
-    let mut hits: BTreeMap<(LeakKind, String), i64> = BTreeMap::new();
-    for reply in &replies {
-        for leak in super::leak_scan::scan(reply) {
-            *hits.entry((leak.kind, leak.marker)).or_insert(0) += 1;
-        }
+/// 语料投影整类丢 `system`，但有些宿主说明是**贴在非 system 正文里**的
+/// （`core_model::group_target_note` 就贴在群消息那条 `data` 后面）。
+/// 投影会按清单把它们剥掉，这条门禁是**那道剥离的网**：剥漏了，
+/// 这里红——而不是等训练出一个"照着旧提示词说话"的模型才发现。
+///
+/// # 边界（如实说明）
+///
+/// 它只认识 [`super::corpus_export::host_prose_in_message_bodies`] 里那份清单。
+/// 新加一段贴进非 system 正文的散文、又忘了加进清单，这条门禁**看不见**。
+/// 能挡住它的只有"谁贴散文谁登记"这条纪律，所以清单的文档里也写了同一句。
+fn corpus_prose_verdict(window: &CorpusWindow) -> Verdict {
+    if window.prose_hits.is_empty() {
+        // 与泄露那条一致：**没有语料可扫不算这条门禁的事**——
+        // "有没有语料"由 `DIALOGUE_CORPUS_FRESH` 负责，两条各管一段。
+        return Verdict::Pass;
     }
-    Ok((
-        hits.into_iter()
-            .map(|((kind, marker), count)| (kind, marker, count))
-            .collect(),
-        replies.len() as i64,
-    ))
+    let prose = super::corpus_export::host_prose_in_message_bodies();
+    let described: Vec<String> = window
+        .prose_hits
+        .iter()
+        .map(|(index, count)| {
+            let text = prose.get(*index).copied().unwrap_or("（清单变了）");
+            let head: String = text.trim().chars().take(24).collect();
+            format!("「{head}…」×{count}")
+        })
+        .collect();
+    Verdict::Fail {
+        reason: format!(
+            "窗口里有 {} 处宿主说明混进了语料（{}）。判据是必须为 0——\
+             它们和 system 一样是要被退役的宿主指令，只是搭了 data 的车；\
+             训练集里出现它，等于把旧提示词焊进权重",
+            window
+                .prose_hits
+                .iter()
+                .map(|(_, count)| count)
+                .sum::<i64>(),
+            described.join("；")
+        ),
+    }
 }
 
 /// **一条泄露就是红。** 判据是"必须为 0"，不是"不劣化"。
@@ -264,7 +389,8 @@ async fn corpus_marker_leaks(
 /// 与"有回合没语料"那条的区别：那条说的是"采集可能停了"（可能什么都没发生），
 /// 这条说的是"已经有一个带内部标记的字发出去了"——本仓库有过真实事故，
 /// 所以它没有容差。
-fn marker_leak_verdict(hits: &[(LeakKind, String, i64)]) -> Verdict {
+fn marker_leak_verdict(window: &CorpusWindow) -> Verdict {
+    let hits = &window.marker_hits;
     if hits.is_empty() {
         return Verdict::Pass;
     }
@@ -423,18 +549,31 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
         MEMORY_RECALL_INTEGRITY.to_owned(),
         from_count(orphan_memory_recalls(pool).await, "指向已删记忆的召回行"),
     );
+    // 一趟读完，三条门禁看同一个窗口（`scan_corpus_window`）。
+    let corpus_since = now - Duration::days(CORPUS_WINDOW_DAYS);
+    let corpus = scan_corpus_window(pool, corpus_since).await;
     outcomes.insert(
         DIALOGUE_CORPUS_FRESH.to_owned(),
-        match corpus_window(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
-            Ok((turns, samples)) => corpus_freshness_verdict(turns, samples),
+        match corpus.as_ref() {
             Err(error) => Verdict::unavailable(format!("这一轮判不了语料是否在写：{error}")),
+            Ok(window) => match corpus_speak_turns(pool, corpus_since).await {
+                Ok(turns) => corpus_freshness_verdict(turns, window),
+                Err(error) => Verdict::unavailable(format!("这一轮判不了语料是否在写：{error}")),
+            },
         },
     );
     outcomes.insert(
         NO_INTERNAL_MARKER_LEAK.to_owned(),
-        match corpus_marker_leaks(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
-            Ok((hits, _scanned)) => marker_leak_verdict(&hits),
+        match &corpus {
+            Ok(window) => marker_leak_verdict(window),
             Err(error) => Verdict::unavailable(format!("这一轮扫不了内部标记泄露：{error}")),
+        },
+    );
+    outcomes.insert(
+        CORPUS_FREE_OF_HOST_PROSE.to_owned(),
+        match &corpus {
+            Ok(window) => corpus_prose_verdict(window),
+            Err(error) => Verdict::unavailable(format!("这一轮扫不了语料里的宿主散文：{error}")),
         },
     );
     outcomes.insert(
@@ -547,6 +686,7 @@ mod tests {
         assert_eq!(
             registry.names(),
             vec![
+                CORPUS_FREE_OF_HOST_PROSE,
                 DIALOGUE_CORPUS_FRESH,
                 GATE_LEDGER_HEALTHY,
                 MEMORY_RECALL_INTEGRITY,
@@ -627,26 +767,81 @@ mod tests {
 
     /// **"有回合在跑、语料一条都没有"必须红；没有回合时是"判不了"。**
     ///
+    /// 造一个语料窗口夹具：三条门禁的判定都只依赖这几个计数。
+    fn window_of(scanned: i64, undecodable_context: i64, empty_reply: i64) -> CorpusWindow {
+        CorpusWindow {
+            scanned,
+            undecodable_context,
+            empty_reply,
+            newest_is_trainable: Some(scanned > 0),
+            ..CorpusWindow::default()
+        }
+    }
+
     /// 这条门禁盯的是**写入静默停掉**：语料是 best-effort 写的，失败只 WARN，
     /// 所以它可以一声不响地停，而停掉之后别的指标全都正常——
     /// 等到要训练时才发现库里是空的。
     #[test]
     fn a_silently_stopped_corpus_writer_goes_red_not_green() {
         // 有回合、没语料：红。
-        match corpus_freshness_verdict(120, 0) {
+        match corpus_freshness_verdict(120, &CorpusWindow::default()) {
             Verdict::Fail { reason } => {
                 assert!(reason.contains("120"), "理由要说清有多少回合：{reason}")
             }
             other => panic!("写入停掉必须红，实际 {other:?}"),
         }
-        // 正常：绿。
-        assert_eq!(corpus_freshness_verdict(120, 37), Verdict::Pass);
+        // 有语料、最新那条读得回来又有回复：绿。
+        assert_eq!(
+            corpus_freshness_verdict(120, &window_of(37, 0, 0)),
+            Verdict::Pass
+        );
+        // **行数在、样本不在**：真机上出现过的形状——2 条语料，一条都导不出来。
+        // 第一版只数行数，这里会绿；那正是这一格此前空着的地方。
+        let broken = CorpusWindow {
+            scanned: 2,
+            undecodable_context: 2,
+            newest_is_trainable: Some(false),
+            ..CorpusWindow::default()
+        };
+        match corpus_freshness_verdict(120, &broken) {
+            Verdict::Fail { reason } => assert!(
+                reason.contains("行数在") && reason.contains("读不回来"),
+                "理由要说清是读不回来而不是没写：{reason}"
+            ),
+            other => panic!("有行数但读不回来必须红，实际 {other:?}"),
+        }
+        let no_reply = CorpusWindow {
+            scanned: 3,
+            empty_reply: 1,
+            newest_is_trainable: Some(false),
+            ..CorpusWindow::default()
+        };
+        match corpus_freshness_verdict(120, &no_reply) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("回复是空的"), "要分开报：{reason}")
+            }
+            other => panic!("有语料但没有训练目标必须红，实际 {other:?}"),
+        }
+        // **历史遗留的旧格式行不该让它红到保留期结束**：最新那条是好的就绿。
+        // 那几条读不回来的数字不会因此消失——`GET /api/corpus/export` 的统计里
+        // 一直报着它们（`Pass` 判定没有理由字段，所以这里不重复报）。
+        let partly_legacy = CorpusWindow {
+            scanned: 3,
+            undecodable_context: 2,
+            newest_is_trainable: Some(true),
+            ..CorpusWindow::default()
+        };
+        assert_eq!(
+            corpus_freshness_verdict(120, &partly_legacy),
+            Verdict::Pass,
+            "写入端现在是好的，历史遗留不是这一轮的事"
+        );
         // **窗口里没有产出正文的回合**：判不了，不是通过。停了一周生产会让"没有语料"
         // 看起来完全正常——这正是三态存在的理由。
         // 注意这里是"产出正文的回合"而不是"调用过模型的回合"：上线后头 8 轮全是
         // 沉默观察（模型压根没被调），拿模型调用当分母会把这种情况误判成"写入停了"。
         assert_eq!(
-            corpus_freshness_verdict(0, 0),
+            corpus_freshness_verdict(0, &CorpusWindow::default()),
             Verdict::no_data("窗口内没有产出可见正文的回合，语料是否在写无从判断")
         );
     }
@@ -658,7 +853,7 @@ mod tests {
     #[test]
     fn quiet_periods_and_broken_gates_are_classified_at_the_source() {
         assert_eq!(
-            corpus_freshness_verdict(0, 0).cause(),
+            corpus_freshness_verdict(0, &CorpusWindow::default()).cause(),
             Some(InconclusiveCause::NoData),
             "没有产出正文的回合是安静期，不是故障"
         );
@@ -685,12 +880,16 @@ mod tests {
     /// 内部判断口吻 = 提示词或解码把思考写进了正文。
     #[test]
     fn a_single_marker_leak_is_red_and_names_its_kind() {
-        assert_eq!(marker_leak_verdict(&[]), Verdict::Pass);
-        let hits = vec![
-            (LeakKind::Marker, "[[BUBBLE]]".to_owned(), 2),
-            (LeakKind::ReasoningPhrase, "<内部判断口吻>".to_owned(), 1),
-        ];
-        match marker_leak_verdict(&hits) {
+        assert_eq!(marker_leak_verdict(&CorpusWindow::default()), Verdict::Pass);
+        let window = CorpusWindow {
+            scanned: 3,
+            marker_hits: vec![
+                (LeakKind::Marker, "[[BUBBLE]]".to_owned(), 2),
+                (LeakKind::ReasoningPhrase, "<内部判断口吻>".to_owned(), 1),
+            ],
+            ..CorpusWindow::default()
+        };
+        match marker_leak_verdict(&window) {
             Verdict::Fail { reason } => {
                 assert!(reason.contains("[[BUBBLE]]×2"), "要点名并计数：{reason}");
                 assert!(reason.contains("marker"), "要分类：{reason}");
@@ -698,6 +897,55 @@ mod tests {
                 assert!(reason.contains('3'), "要给出总数：{reason}");
             }
             other => panic!("一条泄露必须红，实际 {other:?}"),
+        }
+    }
+
+    /// **只有最新那条语料能判定"写入端还健不健康"。**
+    ///
+    /// 旧行读不回来是历史遗留（格式改过），不该让门禁红到保留期结束；
+    /// 反过来，写入端坏着的话最新那条一定也是坏的，所以它一个人说了算。
+    #[test]
+    fn only_the_newest_corpus_row_decides_whether_the_writer_is_healthy() {
+        assert_eq!(newest_is_trainable(0, true, "在的"), Some(true));
+        assert_eq!(newest_is_trainable(0, false, "在的"), Some(false));
+        assert_eq!(
+            newest_is_trainable(0, true, "   "),
+            Some(false),
+            "没有回复就没有训练目标，照样算不能用的样本"
+        );
+        assert_eq!(newest_is_trainable(1, true, "在的"), None, "旧行不参与判定");
+        assert_eq!(
+            newest_is_trainable(9, false, ""),
+            None,
+            "旧行坏掉也不该让这道门禁红"
+        );
+    }
+
+    /// **宿主散文混进语料就是红，而且要说是哪一段。**
+    ///
+    /// 它是"投影会剥散文"那道剥离的网。只认识清单里的那些——
+    /// 这一点写在门禁自己的文档里，不假装它更宽。
+    #[test]
+    fn host_prose_in_the_corpus_is_red_and_names_the_passage() {
+        assert_eq!(
+            corpus_prose_verdict(&CorpusWindow::default()),
+            Verdict::Pass,
+            "没有语料可扫不算这条门禁的事（有没有语料由 freshness 那条负责）"
+        );
+        let window = CorpusWindow {
+            scanned: 4,
+            prose_hits: vec![(0, 2)],
+            ..CorpusWindow::default()
+        };
+        match corpus_prose_verdict(&window) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("×2"), "要点名并计数：{reason}");
+                assert!(
+                    reason.contains("addressed_to_agent"),
+                    "要指出是哪一段，否则排查的人还得回去翻代码：{reason}"
+                );
+            }
+            other => panic!("宿主散文混进语料必须红，实际 {other:?}"),
         }
     }
 
