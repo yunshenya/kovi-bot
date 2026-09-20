@@ -3522,11 +3522,16 @@ mod world_model_mandatory_tests {
         // 必须持锁：这条断言的是全局绝对计数，而别的用例会 reset 或记观察。
         let _serial = super::world_model_test_serial();
         super::world_model::reset_for_tests();
+        let before = super::world_model::observation_count();
         record_one_probe_observation();
+        // **断言增量，不断言绝对值。** 这份内存态是进程级的、被生产路径直接写，
+        // 并行的用例多记一条就能把"正好 1 条"顶掉。能保证的是：
+        // **所有会把它清零的地方都持同一把锁**（见 `world_model_test_serial`），
+        // 所以"记完比记之前多"在任何交错下都成立。
+        let after = super::world_model::observation_count();
         assert!(
-            super::world_model::status_summary()
-                .is_some_and(|summary| summary.contains("observations=1")),
-            "World Model 必须始终记录观察"
+            after > before,
+            "World Model 必须始终记录观察（记之前 {before} 条，记之后 {after} 条）"
         );
         assert!(
             !super::world_model::world_status_text().contains("未启用"),

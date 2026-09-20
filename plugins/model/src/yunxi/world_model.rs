@@ -546,6 +546,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// 当前记下的观察条数。**给用例用**。
+///
+/// 为什么要有它：断言"记了观察"以前是拿 `status_summary()` 的字符串去匹配
+/// `observations=1`。那是**绝对计数**，而这份内存态是进程级的、被生产路径
+/// 直接写（记忆创建、工具预期）——并行的用例多记一条就把它顶成 2，
+/// 整批跑偶发红、单独跑永远绿（2026-09-20 与 09-21 各红过一次）。
+/// 有了这个读数，用例可以断言**增量**而不是绝对值。
+#[cfg(test)]
+pub(super) fn observation_count() -> usize {
+    WORLD_RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .world
+        .observations()
+        .len()
+}
+
 /// Bounded, log-friendly summary of the current world state (v4 §155 shape).
 /// Reserved for the admin observability surface (#world-status) and future
 /// integration; kept alive intentionally.
