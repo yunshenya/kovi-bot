@@ -35,7 +35,7 @@ pub(super) const TABLE: &str = "yunxi_wire_audits";
 ///
 /// 与 `host_instruction_catalogue` 分开，是因为两者语义不同：
 /// 账本里的条目是"这段字节就是这条指令"，这里是"从这里开始，后面是它的数据"。
-pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 4] = [
+pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 5] = [
     (
         "sing_templates",
         crate::yunxi::core_model::SING_TEMPLATES_PREFIX,
@@ -48,6 +48,10 @@ pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 4] = [
     (
         "plain_batch_message",
         crate::yunxi::core_model::PLAIN_BATCH_MESSAGE_PREFIX,
+    ),
+    (
+        "core_working_memory",
+        crate::yunxi::core_model::CORE_WORKING_MEMORY_PREFIX,
     ),
 ];
 

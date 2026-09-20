@@ -56,7 +56,7 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 33] = [
+const CARRIER_ALLOWLIST: [&str; 35] = [
     "intrinsic_semantic_content",
     "core_direct_history",
     "core_group_history",
@@ -77,6 +77,8 @@ const CARRIER_ALLOWLIST: [&str; 33] = [
     "core_autonomous_plain_turn",
     "core_tool_turn",
     "core_addressed_relation",
+    "core_tool_follow_up",
+    "core_working_memory",
     "core_reply_repair",
     "mind_context",
     "mind_decision",
