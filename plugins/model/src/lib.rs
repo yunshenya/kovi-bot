@@ -1158,6 +1158,15 @@ async fn main() {
                     Ok(_) => {}
                     Err(error) => eprintln!("[WARN] 回合回放账本清理失败: {error}"),
                 }
+                // 第 2 步的对话语料：同样按保留期老去。它是训练数据，
+                // 而"训练数据不是事实来源"这条已经写在另外三张日志上。
+                match yunxi::prune_dialogue_samples().await {
+                    Ok(removed) if removed > 0 => {
+                        println!("[INFO] 对话语料清理完成，移除 {} 条", removed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[WARN] 对话语料清理失败: {error}"),
+                }
                 // P0 门禁：判据不是"清理函数说了什么"，而是**清理之后库长什么样**。
                 // 清理全是 best-effort，静默失效时没有任何东西会变红——这一段就是
                 // 那个变红的地方（计划 §7.2 / §8.3 D1）。

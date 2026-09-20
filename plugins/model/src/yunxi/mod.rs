@@ -1680,6 +1680,56 @@ pub(crate) async fn record_wire_audit(
         .map_err(|error| error.to_string())
 }
 
+/// 对话语料的保留天数（第 2 步）。与另外三张日志同级：训练数据不是事实来源。
+const DIALOGUE_SAMPLE_RETENTION_DAYS: i64 = 30;
+
+/// 单条样本里上下文部分的字节上限。与表上的 `CHECK` 是同一个数——
+/// 两处漂开就会在写入时撞检查约束，而那是运行时才发现的那类错。
+const DIALOGUE_CONTEXT_MAX_BYTES: usize = dialogue_store::MAX_SAMPLE_TEXT_BYTES;
+
+/// 落一轮对话语料：**真正会发出去的那几条正文**，配这一轮定稿的对话上下文。
+///
+/// **best-effort**：失败只返回错误字符串。语料是旁路采集，绝不能因为它没写成
+/// 而影响这一轮——用户看到的那条回复与它无关。
+pub(crate) async fn record_dialogue_samples(
+    conversation_id: yunxi_core::ConversationId,
+    turn_id: String,
+    purpose: &'static str,
+    context: &str,
+    replies: &[String],
+) -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    let occurred_at = chrono::Utc::now();
+    let samples: Vec<dialogue_store::DialogueSample> = replies
+        .iter()
+        .filter(|reply| !reply.trim().is_empty())
+        .map(|reply| dialogue_store::DialogueSample {
+            occurred_at,
+            conversation_id,
+            turn_id: turn_id.clone(),
+            purpose,
+            policy_version: yunxi_core::REPLAY_POLICY_VERSION,
+            context: context.to_owned(),
+            reply: reply.clone(),
+        })
+        .collect();
+    dialogue_store::append(pool, &samples)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 按保留期清理对话语料（维护轮调用）。
+pub(crate) async fn prune_dialogue_samples() -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    dialogue_store::prune(pool, chrono::Utc::now(), DIALOGUE_SAMPLE_RETENTION_DAYS)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// 按保留期清理请求审计（维护轮调用）。
 pub(crate) async fn prune_wire_audits() -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {

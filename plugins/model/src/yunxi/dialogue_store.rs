@@ -35,8 +35,10 @@
 //! 这类表**没有外键级联，漏掉一句 DELETE 就是"回执说擦干净了、原文还在库里"**。
 //! 所以这里的做法与它完全一致：显式按作用域删 + **单独计数**（`dialogue_samples`）。
 
+use chrono::{DateTime, Duration, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
+use yunxi_core::{ConversationId, MemoryScope};
 
 /// 表名。手工排查与擦除都要用它，集中一处。
 pub(super) const TABLE: &str = "yunxi_dialogue_samples";
@@ -105,4 +107,213 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
         query(statement).execute(pool).await?;
     }
     Ok(())
+}
+
+/// 一条待落库的样本。
+///
+/// 由调用方组装，store **不猜**上下文从哪来——`context` 必须是**这一轮她实际
+/// 看到的那份对话**（经 `wire_audit::conversation_projection` 去掉宿主指令），
+/// 而不是"重新拼一份差不多的"。语料一旦落错，事后分不出来。
+#[derive(Debug, Clone)]
+pub(super) struct DialogueSample {
+    pub(super) occurred_at: DateTime<Utc>,
+    /// 作用域。**用会话作用域**：两条擦除路径（人 / 群）都覆盖它，
+    /// 而人作用域在群擦除里根本不会被删。语料宁可少覆盖，不能删不掉。
+    pub(super) conversation_id: ConversationId,
+    /// 这一轮的事件 id：语料的来源凭据。
+    pub(super) turn_id: String,
+    /// 哪条链路（与请求审计同一个词表，便于对账）。
+    pub(super) purpose: &'static str,
+    /// 哪套策略产出的。**与回放账本共用** `REPLAY_POLICY_VERSION`，
+    /// 否则训练集与决策账本切不开。
+    pub(super) policy_version: &'static str,
+    pub(super) context: String,
+    pub(super) reply: String,
+}
+
+/// 落一轮的样本（一条气泡一行）。调用方负责 best-effort。
+///
+/// 一个事务写完：半轮样本会让"这一轮她说了几条"变成一个说不清的数。
+pub(super) async fn append(
+    pool: &PgPool,
+    samples: &[DialogueSample],
+) -> Result<u64, sqlx_core::error::Error> {
+    if samples.is_empty() {
+        return Ok(0);
+    }
+    let mut transaction = pool.begin().await?;
+    let mut inserted = 0u64;
+    for sample in samples {
+        let (scope_kind, scope_id) =
+            super::schema::scope_parts(MemoryScope::Conversation(sample.conversation_id));
+        let outcome = query(&format!(
+            "INSERT INTO {TABLE} (
+                id, occurred_at, scope_kind, scope_id, turn_id, purpose,
+                policy_version, context, reply
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)"
+        ))
+        .bind(uuid::Uuid::new_v4())
+        .bind(sample.occurred_at)
+        .bind(scope_kind.to_owned())
+        .bind(scope_id)
+        .bind(sample.turn_id.clone())
+        .bind(sample.purpose.to_owned())
+        .bind(sample.policy_version.to_owned())
+        .bind(sample.context.clone())
+        .bind(sample.reply.clone())
+        .execute(&mut *transaction)
+        .await?;
+        inserted += outcome.rows_affected();
+    }
+    transaction.commit().await?;
+    Ok(inserted)
+}
+
+/// 按保留期清理。`retention_days <= 0` 表示"不清理"。
+pub(super) async fn prune(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    retention_days: i64,
+) -> Result<u64, sqlx_core::error::Error> {
+    if retention_days <= 0 {
+        return Ok(0);
+    }
+    let cutoff = now - Duration::days(retention_days);
+    let outcome = query(&format!("DELETE FROM {TABLE} WHERE occurred_at < $1"))
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(outcome.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **落库 → 读回 → 保留期清理，整条路走一遍。**
+    ///
+    /// 这张表是第 2 步训练人格 LoRA 的语料，所以三件事必须真的成立：
+    /// 上下文与回复**逐字**进得了库、一个气泡一行、超期的按天走掉。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn dialogue_samples_round_trip_and_respect_the_retention_window() {
+        use sqlx_core::query_scalar::query_scalar;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::ConversationId;
+
+        fn sample(
+            at: DateTime<Utc>,
+            conversation_id: ConversationId,
+            turn_id: &str,
+            reply: &str,
+        ) -> DialogueSample {
+            DialogueSample {
+                occurred_at: at,
+                conversation_id,
+                turn_id: turn_id.to_owned(),
+                purpose: "core_turn",
+                policy_version: yunxi_core::REPLAY_POLICY_VERSION,
+                context: "user: 在吗".to_owned(),
+                reply: reply.to_owned(),
+            }
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                initialize_schema(&pool).await.expect("should initialize");
+
+                let now = Utc::now();
+                let conversation_id = ConversationId::new();
+                let turn_id = format!("event-{}", uuid::Uuid::new_v4().simple());
+                // 一轮两条气泡 = 两行，共用同一份上下文与同一个 turn_id。
+                let written = append(
+                    &pool,
+                    &[
+                        sample(now, conversation_id, &turn_id, "先说第一句"),
+                        sample(now, conversation_id, &turn_id, "再补第二句"),
+                    ],
+                )
+                .await
+                .expect("append");
+                assert_eq!(written, 2, "一个气泡一行");
+
+                let replies: Vec<String> = query_scalar(&format!(
+                    "SELECT reply FROM {TABLE} WHERE turn_id = $1 ORDER BY created_at, reply"
+                ))
+                .bind(&turn_id)
+                .fetch_all(&pool)
+                .await
+                .expect("should read the samples back");
+                assert_eq!(replies.len(), 2);
+                assert!(replies.contains(&"先说第一句".to_owned()));
+                assert!(replies.contains(&"再补第二句".to_owned()));
+
+                let (kind, context, policy): (String, String, String) = {
+                    use sqlx_core::row::Row;
+                    let row = sqlx_core::query::query(&format!(
+                        "SELECT scope_kind, context, policy_version FROM {TABLE} WHERE turn_id = $1"
+                    ))
+                    .bind(&turn_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("should read one row");
+                    (
+                        row.get::<String, _>("scope_kind"),
+                        row.get::<String, _>("context"),
+                        row.get::<String, _>("policy_version"),
+                    )
+                };
+                assert_eq!(kind, "conversation", "语料挂在会话作用域上");
+                assert_eq!(context, "user: 在吗", "上下文要逐字读回");
+                assert_eq!(
+                    policy,
+                    yunxi_core::REPLAY_POLICY_VERSION,
+                    "策略版本必须与回放账本同一个取值，否则训练集与决策账本切不开"
+                );
+
+                // 超期的那一行**先放进去**，否则"保留期 0 = 不清理"这条断言是白拿的：
+                // 刚写的行本来就不比 now 老，怎么删都删不到它（第一版就是这么写的，
+                // 把 `retention_days <= 0` 那道早退改成 `if false` 都不会红）。
+                let stale = now - Duration::days(40);
+                append(
+                    &pool,
+                    &[sample(stale, conversation_id, &turn_id, "很久以前那句")],
+                )
+                .await
+                .expect("stale");
+
+                // 保留期 0 = 不清理：返回 0，**而且超期那行必须还在**。
+                assert_eq!(prune(&pool, now, 0).await.expect("noop"), 0);
+                let after_noop: i64 =
+                    query_scalar(&format!("SELECT COUNT(*) FROM {TABLE} WHERE turn_id = $1"))
+                        .bind(&turn_id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("count");
+                assert_eq!(after_noop, 3, "保留期 0 表示不清理：超期那行也必须留着");
+
+                // 换成 30 天，超期的走掉、期内的留下。
+                assert!(prune(&pool, now, 30).await.expect("prune") >= 1);
+                let remaining: i64 =
+                    query_scalar(&format!("SELECT COUNT(*) FROM {TABLE} WHERE turn_id = $1"))
+                        .bind(&turn_id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("count");
+                assert_eq!(remaining, 2, "保留期内那两行要留下");
+
+                query(&format!("DELETE FROM {TABLE} WHERE turn_id = $1"))
+                    .bind(&turn_id)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
+    }
 }

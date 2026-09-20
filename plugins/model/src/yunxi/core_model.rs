@@ -7498,6 +7498,13 @@ impl ModelBackend for KoviModelBackend {
             if let Err(error) = super::record_wire_audit(&messages, "core_turn").await {
                 kovi::log::warn!("上线请求审计写入失败（不影响本轮）: {error}");
             }
+            // **第 2 步的语料（上下文那一半）。** 在这里取，因为 `messages` 到此定稿；
+            // 投影会去掉人格与全部 system（那些正是要退役的宿主指令，写进语料
+            // 等于把旧提示词焊进训练集）。回复那一半在下面 `plan.bubbles` 定稿之后。
+            let dialogue_context = super::wire_audit::conversation_projection(
+                &messages,
+                super::DIALOGUE_CONTEXT_MAX_BYTES,
+            );
             // An explicit multi-message request is a transport concern, not
             // a language-model protocol. Generate each bubble as independent
             // plain text and let Core own the count, order, and delivery. This
@@ -8606,6 +8613,24 @@ impl ModelBackend for KoviModelBackend {
                     silent_with_interaction_cues(input, parsed_response.interaction_cues)
                 });
             };
+            // **第 2 步的语料（回复那一半）。** `plan.bubbles` 就是投递那几段
+            // （`message_actions` 直接按它建投递段），所以这里记的确实是
+            // "她真正会发出去的话"，而且**不必把正文带进投递那条链路**——
+            // 那条链路至今只存指纹，不该为了语料去动它的隐私面。
+            //
+            // best-effort：语料没写成不影响这一轮。
+            if let Some(conversation_id) = input.event.scope().conversation_id()
+                && let Err(error) = super::record_dialogue_samples(
+                    conversation_id,
+                    input.event.id().to_string(),
+                    "core_turn",
+                    &dialogue_context,
+                    &plan.bubbles,
+                )
+                .await
+            {
+                kovi::log::warn!("对话语料写入失败（不影响本轮）: {error}");
+            }
             let idempotency_keys = (0..intents.len())
                 .map(|index| yunxi_core::planned_action_idempotency_key(&input.event, index))
                 .collect::<Vec<_>>();
