@@ -311,6 +311,26 @@ jobs:
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
+      # P0 三件旁路日志（请求审计 / 回合回放 / 召回账本）与门禁账本。
+      #
+      # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
+      # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
+      # 级联与判定都只在真库上成立，单测看不见，所以必须逐条按名字跑。
+      - name: Run P0 ledger and verifier gate integration tests
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        shell: bash
+        run: |
+          for test in \
+            yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out \
+            yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window \
+            yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory \
+            yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts
+          do
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
+          done
+
       # 世界模型"装载 / 擦除"这条不可逆通道（评审 K1 残余 / K2 / K3，`1204cd1`）。
       # 四条判据都只在真库上成立、单测看不见：坏行必须**只跳过那一行**并计数、按人擦除
       # 对情境行必须取"涉及其中任意一人"的并集、擦除必须按**写入侧同一套影子作用域 id**
