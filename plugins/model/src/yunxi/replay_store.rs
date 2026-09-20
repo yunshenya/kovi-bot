@@ -132,6 +132,30 @@ pub(super) async fn prune(
     Ok(outcome.rows_affected())
 }
 
+/// **仅供测试**：塞一轮"产出了可见正文"的回放行。
+///
+/// 放在生产模块里而不是测试模块里，是因为真库用例在**另一个模块**
+/// （`hygiene_verifiers` 的语料门禁用例）也要用它——那份门禁的分母正是
+/// "有多少轮产出了可见正文"。
+#[cfg(test)]
+pub(super) async fn insert_speak_turn_for_test(
+    pool: &PgPool,
+    occurred_at: DateTime<Utc>,
+) -> Result<(), sqlx_core::error::Error> {
+    query(&format!(
+        "INSERT INTO {TABLE} (
+            occurred_at, policy_version, propensity, action_set, chosen_action,
+            event_type, scope_kind, priority, attention, attention_reason, salience,
+            state_delta_lines, delivered, action_results
+         ) VALUES ($1,'test-policy',1.0,ARRAY['speak'],'speak','message_received',
+                   'conversation','Normal','Attend','fixture',50,0,TRUE,1)"
+    ))
+    .bind(occurred_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::state_delta_lines;

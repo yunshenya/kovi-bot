@@ -164,10 +164,20 @@ async fn stale_turn_replays(
     .await
 }
 
-/// 窗口内的 `(Core 回合数, 语料条数)`。
+/// 窗口内的 `(产出可见正文的回合数, 语料条数)`。
 ///
-/// 判据的分母取自**请求审计**：每一次 Core 回合都会在那张表里留一行，
-/// 所以它是"这一段到底有没有在跑"的权威凭据——不需要额外的心跳。
+/// # 分母为什么不是请求审计
+///
+/// 第一版用的是 `yunxi_wire_audits`（"每一次 Core 回合都会在那张表里留一行"）。
+/// **那句话是错的**，而且是上线之后看真机数据才发现的：审计只在**真的调了模型**
+/// 时才写，而 `observe_only` 那些回合由瀑布直接判沉默、根本不调模型。
+/// 上线后头 8 轮全是沉默（4 轮群消息观察 + 2 轮心跳 + 2 轮维护），
+/// 于是审计 0 行、语料 0 行——**门禁这时既说不清"没人在说话"，
+/// 也说不清"写入坏了"**，只能报"判不了"。
+///
+/// 正确的分母是**"产出了要发出去的正文"的回合**，而这件事回放账本记得很准
+/// （`chosen_action = 'speak'`）。它与语料写入的条件是同一个：有可见正文才有样本。
+/// 沉默回合两边都不计——那正是应该的。
 async fn corpus_window(
     pool: &PgPool,
     since: DateTime<Utc>,
@@ -175,15 +185,19 @@ async fn corpus_window(
     use sqlx_core::row::Row;
     let row = sqlx_core::query::query(&format!(
         "SELECT
-            (SELECT COUNT(*) FROM {audits} WHERE occurred_at >= $1) AS turns,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND chosen_action = 'speak') AS speak_turns,
             (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples",
-        audits = wire_audit::TABLE,
+        replays = replay_store::TABLE,
         samples = super::dialogue_store::TABLE,
     ))
     .bind(since)
     .fetch_one(pool)
     .await?;
-    Ok((row.get::<i64, _>("turns"), row.get::<i64, _>("samples")))
+    Ok((
+        row.get::<i64, _>("speak_turns"),
+        row.get::<i64, _>("samples"),
+    ))
 }
 
 /// **有回合在跑，语料却一条都没有** → 写入静默停掉了。
@@ -197,13 +211,14 @@ async fn corpus_window(
 fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
     if turns <= 0 {
         return Verdict::Inconclusive {
-            reason: "窗口内没有 Core 回合，语料是否在写无从判断".to_owned(),
+            reason: "窗口内没有产出可见正文的回合，语料是否在写无从判断".to_owned(),
         };
     }
     if samples <= 0 {
         return Verdict::Fail {
             reason: format!(
-                "窗口内有 {turns} 个 Core 回合，但对话语料一条都没有：写入很可能已经停掉"
+                "窗口内有 {turns} 个产出了可见正文的回合，但对话语料一条都没有：\
+                 写入很可能已经停掉"
             ),
         };
     }
@@ -607,12 +622,14 @@ mod tests {
         }
         // 正常：绿。
         assert_eq!(corpus_freshness_verdict(120, 37), Verdict::Pass);
-        // **窗口里没有回合**：判不了，不是通过。停了一周生产会让"没有语料"
+        // **窗口里没有产出正文的回合**：判不了，不是通过。停了一周生产会让"没有语料"
         // 看起来完全正常——这正是三态存在的理由。
+        // 注意这里是"产出正文的回合"而不是"调用过模型的回合"：上线后头 8 轮全是
+        // 沉默观察（模型压根没被调），拿模型调用当分母会把这种情况误判成"写入停了"。
         assert_eq!(
             corpus_freshness_verdict(0, 0),
             Verdict::Inconclusive {
-                reason: "窗口内没有 Core 回合，语料是否在写无从判断".to_owned()
+                reason: "窗口内没有产出可见正文的回合，语料是否在写无从判断".to_owned()
             }
         );
     }
@@ -928,6 +945,43 @@ mod tests {
                     Verdict::Pass,
                     "判出过结果就不算失效"
                 );
+
+                // 9. 分母是"产出可见正文的回合"，不是"调用过模型的回合"。
+                //    先清空语料：前面几步为了验泄露门禁往里塞过行，
+                //    不清的话"没有语料"这个前提不成立（第一版就是这么写错的）。
+                query(&format!(
+                    "DELETE FROM {}",
+                    super::super::dialogue_store::TABLE
+                ))
+                .execute(&pool)
+                .await
+                .expect("should clear the corpus before the denominator check");
+                super::super::replay_store::insert_speak_turn_for_test(&pool, now)
+                    .await
+                    .expect("should record a speak turn");
+                match gate(&verdicts(&pool, now).await, DIALOGUE_CORPUS_FRESH) {
+                    Verdict::Fail { reason } => {
+                        assert!(reason.contains("产出"), "理由要说清分母是什么：{reason}")
+                    }
+                    other => panic!("有正文产出却没语料必须红，实际 {other:?}"),
+                }
+
+                // 补一条语料 → 转回绿。
+                insert_corpus_reply(&pool, "在的，怎么啦")
+                    .await
+                    .expect("should insert a corpus row");
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, DIALOGUE_CORPUS_FRESH),
+                    Verdict::Pass,
+                    "有回合也有语料就该绿"
+                );
+                query(&format!(
+                    "DELETE FROM {}",
+                    super::super::replay_store::TABLE
+                ))
+                .execute(&pool)
+                .await
+                .expect("should clear the replay fixtures");
 
                 // 收尾：语料与那一条假门禁都不留（下一条用例看的是同一个窗口）。
                 query(&format!(
