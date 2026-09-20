@@ -7517,10 +7517,20 @@ impl ModelBackend for KoviModelBackend {
             // **第 2 步的语料（上下文那一半）。** 在这里取，因为 `messages` 到此定稿；
             // 投影会去掉人格与全部 system（那些正是要退役的宿主指令，写进语料
             // 等于把旧提示词焊进训练集）。回复那一半在下面 `plan.bubbles` 定稿之后。
-            let dialogue_context = super::wire_audit::conversation_projection(
+            //
+            // 拿到的就是**存进库的那个字符串**（JSON 数组）：编码失败（理论上不会，
+            // `ChatTurn` 只有两个字符串字段）就整轮不写语料——宁可少一条，
+            // 也不要写一条读不回来的进去。
+            let dialogue_context = match super::corpus_export::context_turns(
                 &messages,
                 super::DIALOGUE_CONTEXT_MAX_BYTES,
-            );
+            ) {
+                Ok(encoded) => Some(encoded),
+                Err(error) => {
+                    kovi::log::warn!("语料上下文编码失败（这一轮不写语料）: {error}");
+                    None
+                }
+            };
             // An explicit multi-message request is a transport concern, not
             // a language-model protocol. Generate each bubble as independent
             // plain text and let Core own the count, order, and delivery. This
@@ -8636,11 +8646,12 @@ impl ModelBackend for KoviModelBackend {
             //
             // best-effort：语料没写成不影响这一轮。
             if let Some(conversation_id) = input.event.scope().conversation_id()
+                && let Some(dialogue_context) = dialogue_context.as_deref()
                 && let Err(error) = super::record_dialogue_samples(
                     conversation_id,
                     input.event.id().to_string(),
                     "core_turn",
-                    &dialogue_context,
+                    dialogue_context,
                     &plan.bubbles,
                 )
                 .await

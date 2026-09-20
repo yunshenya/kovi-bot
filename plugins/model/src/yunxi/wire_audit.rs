@@ -219,77 +219,6 @@ fn classify(content: &str, catalogue: &[(&'static str, &'static str)]) -> (Vec<&
     (labels, u32::try_from(uncovered).unwrap_or(u32::MAX))
 }
 
-/// 从定稿的消息序列里取出**对话部分**——供训练语料用。
-///
-/// # 为什么不是"把 messages 原样存下来"
-///
-/// 这份语料是给"人格进权重"用的，而 `messages` 里绝大部分是**宿主指令**——
-/// 正是要被退役的东西。把 system 那一段当上下文写进训练集，等于**把旧提示词
-/// 焊进语料**：以后拿它训出来的模型，学的还是"照着那份提示词说话"。
-/// 所以这里只留对话本身：`user` / `assistant` / `data` 三种角色。
-///
-/// `data` 留下是有意的：那是类型化状态投影（群成员、关系数值、世界底噪），
-/// 属于 §6 允许清单的 ③，退役之后仍然存在，所以它在语料里也是合法输入。
-///
-/// 角色拼写复用 [`role_label`]，与指纹、审计共用一份——三处各写一套迟早会漂开。
-///
-/// # 超长时从左边截
-///
-/// 与提示词装配同一条纪律：保最新的那一轮。从右边截会把当前这句话切掉，
-/// 剩下的历史对"这一轮该怎么回"毫无用处。
-#[must_use]
-pub(super) fn conversation_projection(messages: &[BotMemory], limit_bytes: usize) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for message in messages {
-        // system 整类排除：人格、工具口径、关系口径、状态提示都在里面，
-        // 它们要么是宿主指令，要么已经在别处有专门字段。
-        if message.role == Roles::System {
-            continue;
-        }
-        lines.push(format!(
-            "{}: {}",
-            role_label(&message.role),
-            message.content
-        ));
-    }
-    let joined = lines.join("\n\n");
-    truncate_from_the_left(&joined, limit_bytes)
-}
-
-/// 从左边截到 `limit_bytes` 以内，**按字符边界**，并标出截断过。
-///
-/// 标记本身**要算进预算**：`format!("{MARK}{tail}")` 里两部分加起来才是结果长度，
-/// 只给 tail 留预算会让结果超出上限（写这条时正好踩了一次：限 1 字节时返回了 12）。
-fn truncate_from_the_left(text: &str, limit_bytes: usize) -> String {
-    if text.len() <= limit_bytes {
-        return text.to_owned();
-    }
-    // 截断要在语料里留痕，否则以后分不清"这一轮真的这么短"和"被截了"。
-    const MARK: &str = "[…截断]\n";
-    let (mark, budget) = if limit_bytes > MARK.len() {
-        (MARK, limit_bytes - MARK.len())
-    } else {
-        // 放不下标记：退化成纯截断。宁可没有标记，也不要超上限。
-        ("", limit_bytes)
-    };
-    format!("{mark}{}", last_whole_characters(text, budget))
-}
-
-/// 取最后 `budget` 字节以内的**整字**（从右往左累加，不会在 UTF-8 中间切断）。
-fn last_whole_characters(text: &str, budget: usize) -> &str {
-    let mut start = text.len();
-    let mut used = 0usize;
-    for (offset, character) in text.char_indices().rev() {
-        let width = character.len_utf8();
-        if used + width > budget {
-            break;
-        }
-        used += width;
-        start = offset;
-    }
-    &text[start..]
-}
-
 /// 对最终消息序列取证。
 ///
 /// `persona` 传当前配置里的那一份：模块只回答"它在不在、多少字节"，
@@ -383,7 +312,7 @@ pub(super) fn inspect(
 ///
 /// 用穷举 `match` 而不是 Debug：Debug 的拼写不是契约，改名会**静默**改掉所有历史指纹，
 /// 而指纹的全部意义就是"同样的输入给同样的值"。
-fn role_label(role: &Roles) -> &'static str {
+pub(super) fn role_label(role: &Roles) -> &'static str {
     match role {
         Roles::System => "system",
         Roles::User => "user",
@@ -762,83 +691,6 @@ mod tests {
             super::bounded_sample("第一行\n\n第二行\t第三行"),
             "第一行 第二行 第三行"
         );
-    }
-
-    /// **语料里不许出现宿主指令。**
-    ///
-    /// 这是这条投影存在的全部理由：system 那一段正是要被退役的提示词，
-    /// 把它当上下文写进训练集，等于把旧提示词焊进语料——以后训出来的模型
-    /// 学的还是"照着那份提示词说话"。
-    #[test]
-    fn the_conversation_projection_drops_every_host_instruction() {
-        // 投影**不需要账本**：它整类丢掉 system，而不是逐条比对是不是已登记指令。
-        // 这样"漏登记的 system 正文"也不会漏进语料——那是这套审计唯一想抓的东西，
-        // 让它同时成为语料污染源就自相矛盾了。
-        let messages = vec![
-            message(Roles::System, "你叫芸汐。"),
-            message(Roles::System, "规则如下：一二三"),
-            message(Roles::System, "一段没人登记的系统指令"),
-            message(Roles::User, "在吗"),
-            message(Roles::Assistant, "在的"),
-            message(Roles::Data, "{world-context}今天下雨"),
-        ];
-        let projected = super::conversation_projection(&messages, 65_536);
-        assert!(
-            projected.contains("user: 在吗"),
-            "用户的话要留下：{projected}"
-        );
-        assert!(projected.contains("assistant: 在的"), "她自己的话要留下");
-        assert!(
-            projected.contains("data: {world-context}今天下雨"),
-            "类型化状态投影属于允许清单 ③，退役之后仍在，所以留"
-        );
-        for leaked in ["你叫芸汐", "规则如下", "没人登记"] {
-            assert!(
-                !projected.contains(leaked),
-                "宿主指令漏进语料了（{leaked}）：{projected}"
-            );
-        }
-    }
-
-    /// **超长时保最新那一轮。** 从右边截会把"这一轮该回什么"切掉，
-    /// 剩下的历史对训练毫无用处。
-    #[test]
-    fn the_conversation_projection_keeps_the_newest_turn_when_truncated() {
-        // 判据要落在"最旧的那一头没了"，不能落在"某个子串不见了"：
-        // 旧内容是一长串重复字，被保留下来的**它的尾巴**照样含那些字
-        // （第一版就是这么写错的，断言以错误的理由失败）。
-        let newest = "最新这一句";
-        let messages = vec![
-            message(Roles::User, &format!("最旧的开头{}", "很".repeat(200))),
-            message(Roles::User, newest),
-        ];
-        let projected = super::conversation_projection(&messages, 64);
-        assert!(projected.len() <= 64, "不许超上限：{}", projected.len());
-        assert!(
-            projected.ends_with(&format!("user: {newest}")),
-            "最新的那一轮必须留到结尾：{projected}"
-        );
-        assert!(
-            !projected.contains("最旧的开头"),
-            "被截掉的应该是最旧的那一头：{projected}"
-        );
-    }
-
-    /// 截断**不许在 UTF-8 中间切断**，也不许超上限——中文一个字三字节，
-    /// 按字节切是最容易出 panic 的地方。
-    #[test]
-    fn truncation_never_splits_a_character() {
-        for limit in 1..80usize {
-            let messages = vec![message(Roles::User, &"中文字符".repeat(20))];
-            let projected = super::conversation_projection(&messages, limit);
-            assert!(
-                projected.len() <= limit,
-                "limit={limit} 时超了：{} 字节",
-                projected.len()
-            );
-            // 能走到这里就说明没有在字符中间切开（否则上面构造 String 时就 panic 了）。
-            assert!(std::str::from_utf8(projected.as_bytes()).is_ok());
-        }
     }
 
     /// 四个角色各有拼写（穷举 `match`：加一个角色会编译不过，而不是静默换掉历史指纹）。

@@ -112,8 +112,8 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
 /// 一条待落库的样本。
 ///
 /// 由调用方组装，store **不猜**上下文从哪来——`context` 必须是**这一轮她实际
-/// 看到的那份对话**（经 `wire_audit::conversation_projection` 去掉宿主指令），
-/// 而不是"重新拼一份差不多的"。语料一旦落错，事后分不出来。
+/// 看到的那份对话**（经 `corpus_export::context_turns` 去掉宿主指令后编码成
+/// JSON 数组），而不是"重新拼一份差不多的"。语料一旦落错，事后分不出来。
 #[derive(Debug, Clone)]
 pub(crate) struct DialogueSample {
     pub(crate) occurred_at: DateTime<Utc>,
@@ -130,6 +130,11 @@ pub(crate) struct DialogueSample {
     /// `String` 而不是 `&'static str`：写入侧给的是常量，但**导出侧是从库里读回来的**，
     /// 读回来的值活不过那一行。为了让两侧共用一个类型，只能要 owned。
     pub(crate) policy_version: String,
+    /// 这一轮的上下文，存法是 [`super::corpus_export::ChatTurn`] 的 JSON 数组。
+    ///
+    /// **不是渲染出来的文本**：第一版把轮次渲染成 `user: …` 用空行拼起来，
+    /// 导出时再解析回来，真机上 2/2 全丢。写进去什么样、读出来就是什么样，
+    /// 这条列的存在方式就是"没有可猜的余地"。
     pub(crate) context: String,
     pub(crate) reply: String,
 }

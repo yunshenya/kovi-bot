@@ -491,18 +491,30 @@ mod tests {
     }
 
     /// 往语料表塞一条正文。同样抽成函数而不是闭包（理由见下）。
+    ///
+    /// `context` 用**编码器自己**产出的存储形态，不手拼字符串：手拼的夹具
+    /// 会造出"库里根本不会出现的样子"，而门禁是拿库里的样子判定的。
     async fn insert_corpus_reply(
         pool: &PgPool,
         reply: &str,
     ) -> Result<(), sqlx_core::error::Error> {
+        let context = super::super::corpus_export::context_turns(
+            &[crate::model::BotMemory {
+                role: crate::model::Roles::User,
+                content: "在吗".to_owned(),
+            }],
+            65_536,
+        )
+        .expect("编码不会失败");
         query(&format!(
             "INSERT INTO {table}
                 (id, occurred_at, scope_kind, scope_id, turn_id, purpose,
                  policy_version, context, reply)
              VALUES ($1, NOW(), 'conversation', $2, $3, 'core_turn',
-                     'test-policy', 'user: 在吗', $4)",
+                     'test-policy', $4, $5)",
             table = super::super::dialogue_store::TABLE,
         ))
+        .bind(context)
         .bind(uuid::Uuid::new_v4())
         .bind(uuid::Uuid::new_v4())
         .bind(format!("turn-{}", uuid::Uuid::new_v4().simple()))

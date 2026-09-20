@@ -1,26 +1,36 @@
 //! 对话语料 → 训练集（第 2 步：人格进权重的第一段流水线）。
 //!
-//! # 语料为什么不直接就是训练集
+//! # 语料存的是**结构**，不是渲染出来的文本
 //!
-//! `yunxi_dialogue_samples` 存的是**给人看的样子**：`context` 是
-//! `wire_audit::conversation_projection` 渲染出来的一段文本
-//! （`user: …` 与 `assistant: …` 用空行隔开），`reply` 是她真正发出去的那一条。
-//! 而 LoRA 要的是**结构化的对话轮次**（`messages: [{role, content}, …]`）。
+//! 第一版把一轮上下文渲染成 `user: …` / `assistant: …` 用空行拼起来的一段文本存进
+//! `context` 列，导出时再反向解析回轮次。**这条路在真机上一次都没走通**：
+//! 2026-09-20 第一次拿到真实语料（2 条）时，导出结果是 `exported = 0`、
+//! `unparsable_context = 2`。
 //!
-//! 两者之间不是"换个格式"，是**一次可能有损的反向解析**：渲染出来的文本里，
-//! 正文本身就可能含空行、甚至含形如 `user: ` 的行。所以这里**不猜**——
-//! 解析不出来就如实记一笔，让调用方看得见有多少条没法用。
+//! 原因不是解析器写得不好，是**这个往返本身不可逆**——正文里本来就有空行
+//! （宿主的状态投影是多行的），也有形如 `[16:07:31] 群成员 QQ=…: 太老了` 的行，
+//! 按空行切、再按 `role: ` 认角色，必然切错或认不出。当时的取舍写的是
+//! "宁可丢，不要切错"，而真实结果是**全丢**：一条都没剩下。
+//!
+//! 现在 `context` 列存的是 [`ChatTurn`] 的 JSON 数组：**写进去什么样，读出来就是
+//! 什么样**，没有可猜的余地。库里仍然是能直接读的一行 JSON。于是
+//! `unparsable_context` 的含义也跟着变了——它不再是"格式漂了、按设计丢掉"，
+//! 而是**写读不一致，是一个缺陷**（见 `hygiene.dialogue_corpus_fresh`）。
 //!
 //! # 三条纪律
 //!
-//! 1. **不猜**：解析失败的行**不进数据集**，只进统计。宁可少几条，
+//! 1. **不猜**：读不回来的行**不进数据集**，只进统计。宁可少几条，
 //!    也不要把一段切错的对话喂进训练集——那种错误在训练里是看不出来的。
-//! 2. **训练目标只有她的话**：`reply` 是唯一的目标轮。宿主指令（system）在写语料
-//!    时就已被投影丢掉（见 `conversation_projection`），所以导出这一层不需要再筛一次。
+//! 2. **训练目标只有她的话**：`reply` 是唯一的目标轮。宿主指令在写语料时就已被
+//!    投影丢掉（见 [`context_turns`]），所以导出这一层不需要再筛一次。
 //! 3. **格式只认 `messages`**：训练侧（llama.cpp / 各家 LoRA 工具）认的就是这个形状；
 //!    多塞自定义字段会在某些工具里直接报错。来源信息留在库里，不塞进样本。
 
 use super::dialogue_store::DialogueSample;
+// 角色的拼写**只有一份**（`wire_audit` 那份还给指纹用）：同一段文字在两个地方
+// 各拼一次，迟早会漂成两个值，而历史指纹靠的就是它不变。
+use super::wire_audit::role_label;
+use crate::model::{BotMemory, Roles};
 use serde::{Deserialize, Serialize};
 
 /// 一轮对话。
@@ -49,47 +59,94 @@ pub(crate) struct ExportStats {
     pub(crate) empty_reply: usize,
 }
 
-/// 解析渲染出来的上下文。
+/// 把一轮报文投影成**语料上下文**，返回**存储形态**（JSON 数组）。
 ///
-/// 渲染规则（`conversation_projection`）是 `<role>: <content>` 之间用**空行**分隔。
-/// 反向解析的两处不确定：
+/// # 投影规则
 ///
-/// - 正文里含空行 → 会被切成两段，第二段通常匹配不上 `<role>: `，于是**当场判定失败**
-///   （这是我们想要的：宁可丢，不要切错）；
-/// - 正文里含形如 `user: ` 的行 → 会**静默多切一轮**。这一种没法从渲染结果里分辨，
-///   所以只在这里记明风险，不去猜。
-pub(crate) fn parse_context(context: &str) -> Result<Vec<ChatTurn>, ContextParseError> {
-    let mut turns = Vec::new();
-    for block in context.split("\n\n") {
-        let block = block.trim_end();
-        if block.is_empty() {
-            continue;
+/// - 人格与**整类 `system`** 丢掉：那一段正是要被退役的宿主指令，写进语料等于把旧
+///   提示词焊进训练集。整类丢而不是逐条比对账本——否则"漏登记的 system 正文"
+///   会从这里漏进语料，而它恰恰是这套审计唯一想抓的东西。
+/// - 其余角色（user / assistant / data）按原样留下。`data` 是宿主写的**类型化状态
+///   投影**与用户可见的事实，属于计划 §6 允许清单的第 ③ 类，退役之后仍在。
+/// - 超长时先丢**最旧的整轮**（不切正文）：从右边截会把"这一轮该回什么"切掉，
+///   剩下的历史对训练毫无用处。
+///
+/// # 为什么返回编码后的字符串而不是轮次
+///
+/// 存进库的就是这个字符串。让它在这里一次成型，调用方就没有"再拼一次"的机会——
+/// 上一版正是靠"渲染一次、再解析一次"把语料全丢光的。
+pub(crate) fn context_turns(
+    messages: &[BotMemory],
+    limit_bytes: usize,
+) -> Result<String, serde_json::Error> {
+    let mut turns: Vec<ChatTurn> = messages
+        .iter()
+        .filter(|message| message.role != Roles::System)
+        .map(|message| ChatTurn {
+            role: role_label(&message.role).to_owned(),
+            content: message.content.clone(),
+        })
+        .collect();
+    // 先丢最旧的整轮，直到放得下。只剩一轮还放不下时，才退化成截这一轮的正文。
+    while turns.len() > 1 {
+        let encoded = serde_json::to_string(&turns)?;
+        if encoded.len() <= limit_bytes {
+            return Ok(encoded);
         }
-        let Some((role, content)) = block.split_once(": ") else {
-            return Err(ContextParseError::MissingRolePrefix);
-        };
-        if !matches!(role, "user" | "assistant" | "data") {
-            return Err(ContextParseError::UnknownRole(role.to_owned()));
-        }
-        turns.push(ChatTurn {
-            role: role.to_owned(),
-            content: content.to_owned(),
-        });
+        turns.remove(0);
     }
+    if turns.is_empty() {
+        return Ok("[]".to_owned());
+    }
+    let mut encoded = serde_json::to_string(&turns)?;
+    if encoded.len() <= limit_bytes {
+        return Ok(encoded);
+    }
+    // 只剩一轮还放不下：退化成截这一轮的正文。保留尾部（最新的话在后面）
+    // 并留截断标记；标记本身也算进预算，否则结果会比上限长。
+    const MARK: &str = "[…截断]";
+    let content = std::mem::take(&mut turns[0].content);
+    let total = content.chars().count();
+    let mut keep = total;
+    loop {
+        let tail: String = content.chars().skip(total - keep).collect();
+        turns[0].content = format!("{MARK}{tail}");
+        encoded = serde_json::to_string(&turns)?;
+        if encoded.len() <= limit_bytes || keep == 0 {
+            break;
+        }
+        // 按比例收缩而不是一次减一个字：上限是 64 KiB、正文也是几十 KiB 量级，
+        // 一个字一个字试会变成平方级。收敛到 0 时上面那条分支兜底。
+        keep = keep.saturating_sub((keep / 8).max(1));
+    }
+    if encoded.len() > limit_bytes {
+        // 连"截断标记 + 空正文"都放不下（上限小于约 41 字节）：退到**能表示的
+        // 最小形态**——一轮空正文。上限再小就连 JSON 骨架都装不下，那时没有
+        // 更好的选择。生产上限是 64 KiB，这条分支不会走到。
+        turns[0].content.clear();
+        encoded = serde_json::to_string(&turns)?;
+    }
+    Ok(encoded)
+}
+
+/// 读回存储形态。**这是唯一的读法**——上一版那条启发式解析已经删掉：
+/// 它按空行切、再按 `role: ` 认角色，而真实正文两样都含，于是 2/2 全丢。
+///
+/// 失败在这里是**缺陷信号**（写读不一致），不是"格式漂了、按设计丢掉"。
+pub(crate) fn decode_turns(context: &str) -> Result<Vec<ChatTurn>, ContextParseError> {
+    let turns: Vec<ChatTurn> = serde_json::from_str(context)
+        .map_err(|error| ContextParseError::NotJson(error.to_string()))?;
     if turns.is_empty() {
         return Err(ContextParseError::Empty);
     }
     Ok(turns)
 }
 
-/// 解析失败的原因。分开是因为**能修的方式不同**：
-/// 缺前缀/角色不认识多半是格式漂了；空上下文是采集侧就没内容。
+/// 读不回来的原因。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ContextParseError {
-    #[error("这一段没有 `role: ` 前缀（正文里含空行会被切成两段）")]
-    MissingRolePrefix,
-    #[error("角色不认识：{0}")]
-    UnknownRole(String),
+    #[error("context 不是 ChatTurn 数组的 JSON：{0}")]
+    NotJson(String),
     #[error("上下文是空的")]
     Empty,
 }
@@ -109,7 +166,7 @@ pub(crate) fn export_jsonl(samples: &[DialogueSample]) -> (String, ExportStats) 
             stats.empty_reply += 1;
             continue;
         }
-        let mut messages = match parse_context(&sample.context) {
+        let mut messages = match decode_turns(&sample.context) {
             Ok(turns) => turns,
             Err(_) => {
                 stats.unparsable_context += 1;
@@ -136,8 +193,39 @@ pub(crate) fn export_jsonl(samples: &[DialogueSample]) -> (String, ExportStats) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{BotMemory, Roles};
     use chrono::Utc;
     use yunxi_core::ConversationId;
+
+    fn message(role: Roles, content: &str) -> BotMemory {
+        BotMemory {
+            role,
+            content: content.to_owned(),
+        }
+    }
+
+    /// 用**编码器自己**造夹具：夹具与实现共用一条编码路径，
+    /// 于是"库里到底长什么样"不可能被夹具写成另一个样子。
+    fn context_of(turns: &[(&str, &str)]) -> String {
+        turns
+            .iter()
+            .map(|(role, content)| ChatTurn {
+                role: (*role).to_owned(),
+                content: (*content).to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .pipe_encode()
+    }
+
+    /// 小工具：把轮次编成存储形态。只在测试里用，避免测试还要拼 JSON。
+    trait PipeEncode {
+        fn pipe_encode(self) -> String;
+    }
+    impl PipeEncode for Vec<ChatTurn> {
+        fn pipe_encode(self) -> String {
+            serde_json::to_string(&self).expect("ChatTurn 只有两个字符串字段，编码不会失败")
+        }
+    }
 
     fn sample(context: &str, reply: &str) -> DialogueSample {
         DialogueSample {
@@ -151,10 +239,160 @@ mod tests {
         }
     }
 
+    /// **写进去什么样，读出来就是什么样。**
+    ///
+    /// 这条是这一版存在的全部理由。上一版把轮次渲染成文本再解析回来，
+    /// 真机上 2/2 全丢——正文里的空行与形如 `群成员 QQ=…: 太老了` 的行，
+    /// 在渲染结果里和"分隔符 / 角色前缀"长得一模一样。
+    #[test]
+    fn whatever_the_projection_writes_decodes_back_identically() {
+        // 真实事故的形状：data 正文里含空行、含冒号、含像角色前缀的行。
+        let messages = vec![
+            message(Roles::System, "你叫芸汐。"),
+            message(
+                Roles::Data,
+                "Core expression proposal:\nCore 候选：开口。\n\n约束级别：必须处理",
+            ),
+            message(
+                Roles::Data,
+                "{\"addressed_to_agent\":true,\"content\":\"你好\"}",
+            ),
+            message(
+                Roles::User,
+                "[16:07:31] 群成员 QQ=915789627 群昵称=\"灵\": 太老了",
+            ),
+            message(Roles::Assistant, "在的"),
+        ];
+        let encoded = context_turns(&messages, 65_536).expect("编码不会失败");
+        let turns = decode_turns(&encoded).expect("自己写进去的必须读得回来");
+        let contents: Vec<&str> = turns.iter().map(|turn| turn.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "Core expression proposal:\nCore 候选：开口。\n\n约束级别：必须处理",
+                "{\"addressed_to_agent\":true,\"content\":\"你好\"}",
+                "[16:07:31] 群成员 QQ=915789627 群昵称=\"灵\": 太老了",
+                "在的",
+            ],
+            "顺序与正文都必须一字不差：{encoded}"
+        );
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| turn.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["data", "data", "user", "assistant"]
+        );
+    }
+
+    /// **人格与整类 system 不进语料。**
+    ///
+    /// 这是投影存在的理由：system 那一段正是要被退役的宿主指令，
+    /// 把它写进训练集等于把旧提示词焊进语料。整类丢而不是逐条比对账本——
+    /// 否则"漏登记的 system 正文"会从这里漏进去。
+    #[test]
+    fn the_projection_drops_the_persona_and_every_system_message() {
+        let messages = vec![
+            message(Roles::System, "你叫芸汐。"),
+            message(Roles::System, "规则如下：一二三"),
+            message(Roles::System, "一段没人登记的系统指令"),
+            message(Roles::User, "在吗"),
+            message(Roles::Data, "类型化状态"),
+            message(Roles::Assistant, "在的"),
+        ];
+        let encoded = context_turns(&messages, 65_536).expect("编码不会失败");
+        for leaked in ["你叫芸汐", "规则如下", "没人登记", "system"] {
+            assert!(
+                !encoded.contains(leaked),
+                "宿主指令漏进语料了（{leaked}）：{encoded}"
+            );
+        }
+        let turns = decode_turns(&encoded).expect("读得回来");
+        assert_eq!(turns.len(), 3, "user / data / assistant 各一条");
+    }
+
+    /// **超长时保最新那一轮**：丢最旧的**整轮**，不切正文。
+    #[test]
+    fn truncation_drops_the_oldest_whole_turns() {
+        let newest = "最新这一句";
+        let messages = vec![
+            message(Roles::User, &"很".repeat(200)),
+            message(Roles::User, newest),
+        ];
+        let encoded = context_turns(&messages, 64).expect("编码不会失败");
+        assert!(encoded.len() <= 64, "不许超上限：{}", encoded.len());
+        let turns = decode_turns(&encoded).expect("截断之后仍然必须是合法 JSON");
+        assert_eq!(turns.len(), 1, "旧的那一整轮被丢掉，不是被切成半句");
+        assert_eq!(turns[0].content, newest);
+    }
+
+    /// 上限是**硬**的：一轮正文本身超长时，截完也必须放得下，
+    /// 且截断不许在 UTF-8 中间切断（中文一个字三字节，按字节切最容易出事）。
+    #[test]
+    fn an_oversized_single_turn_is_bounded_and_never_splits_a_character() {
+        for limit in 32..200usize {
+            let messages = vec![message(Roles::User, &"中文字符".repeat(40))];
+            let encoded = context_turns(&messages, limit).expect("编码不会失败");
+            assert!(
+                encoded.len() <= limit,
+                "limit={limit} 时超了：{} 字节",
+                encoded.len()
+            );
+            assert!(
+                std::str::from_utf8(encoded.as_bytes()).is_ok(),
+                "在字符中间切开了"
+            );
+            let turns = decode_turns(&encoded).expect("截断之后仍然是合法 JSON");
+            assert_eq!(turns.len(), 1);
+        }
+        // **光断言"没超上限"是不够的**：退化成"空正文"也满足它，而那样
+        // 截断就等于把这一轮的内容全丢了。上限变大时必须真的留下更多正文。
+        // （这一条是补出来的：第一版只断言了上限，把截断循环去掉照样绿。）
+        let mut kept = Vec::new();
+        for limit in [64usize, 128, 256, 512] {
+            let encoded = context_turns(&[message(Roles::User, &"中文字符".repeat(40))], limit)
+                .expect("编码不会失败");
+            let turns = decode_turns(&encoded).expect("合法 JSON");
+            kept.push(turns[0].content.chars().count());
+        }
+        assert!(
+            kept.windows(2).all(|pair| pair[0] < pair[1]),
+            "上限变大时留下的正文必须更多，实际是 {kept:?}"
+        );
+        assert!(
+            kept[0] > 10,
+            "上限 64 字节时也该留下十几二十个字，而不是退化成空正文：{kept:?}"
+        );
+    }
+
+    /// 上限小到装不下"截断标记 + 空正文"时，退到能表示的最小形态，
+    /// 而不是返回一条比上限还长的样本让写库去撞检查约束。
+    #[test]
+    fn below_the_minimum_encoding_it_returns_the_smallest_possible_form() {
+        let smallest = serde_json::to_string(&vec![ChatTurn {
+            role: "user".to_owned(),
+            content: String::new(),
+        }])
+        .expect("编码不会失败");
+        for limit in 1..32usize {
+            let encoded = context_turns(&[message(Roles::User, &"中".repeat(50))], limit)
+                .expect("编码不会失败");
+            assert_eq!(encoded, smallest, "limit={limit} 时应当退到最小形态");
+        }
+    }
+
+    /// 一条消息都没有时给出合法空数组，而不是 panic。
+    #[test]
+    fn an_all_system_window_encodes_to_an_empty_array() {
+        let encoded = context_turns(&[message(Roles::System, "只有指令")], 65_536).expect("编码");
+        assert_eq!(encoded, "[]");
+        assert_eq!(decode_turns(&encoded), Err(ContextParseError::Empty));
+    }
+
     /// 正常一轮：上下文里的轮次原样保留，**回复变成最后那个 assistant 轮**。
     #[test]
     fn a_normal_turn_exports_with_the_reply_as_the_target() {
-        let (jsonl, stats) = export_jsonl(&[sample("user: 在吗", "在的")]);
+        let (jsonl, stats) = export_jsonl(&[sample(&context_of(&[("user", "在吗")]), "在的")]);
         assert_eq!(stats.exported, 1);
         assert_eq!(stats.considered, 1);
         let value: serde_json::Value = serde_json::from_str(&jsonl).expect("valid json");
@@ -169,11 +407,15 @@ mod tests {
         );
     }
 
-    /// 多轮上下文按空行分开，次序不变。
+    /// 多轮上下文次序不变。
     #[test]
     fn multi_turn_context_keeps_its_order() {
-        let context = "user: 在吗\n\nassistant: 在的\n\nuser: 今天几号";
-        let (jsonl, stats) = export_jsonl(&[sample(context, "九月二十")]);
+        let context = context_of(&[
+            ("user", "在吗"),
+            ("assistant", "在的"),
+            ("user", "今天几号"),
+        ]);
+        let (jsonl, stats) = export_jsonl(&[sample(&context, "九月二十")]);
         assert_eq!(stats.exported, 1);
         let value: serde_json::Value = serde_json::from_str(&jsonl).expect("valid json");
         let messages = value["messages"].as_array().expect("messages");
@@ -184,36 +426,31 @@ mod tests {
         assert_eq!(contents, vec!["在吗", "在的", "今天几号", "九月二十"]);
     }
 
-    /// **正文里含空行 → 当场判定失败，不切错。**
-    ///
-    /// 这是这个模块存在的理由：渲染是**可能有损**的，而切错的对话喂进训练集
-    /// 在训练里看不出来。宁可丢这一条并计数。
+    /// 正文里的冒号、空行都只是正文，不该被当成结构。
     #[test]
-    fn a_context_with_a_blank_line_inside_a_message_is_dropped_not_mis_split() {
-        let context = "user: 第一段\n\n第二段（正文里的空行）";
-        assert_eq!(
-            parse_context(context),
-            Err(ContextParseError::MissingRolePrefix),
-            "切出来的第二段没有 role 前缀，必须当成解析失败"
-        );
-        let (jsonl, stats) = export_jsonl(&[sample(context, "嗯")]);
-        assert!(jsonl.is_empty(), "解析不出来就不许进数据集");
-        assert_eq!(stats.exported, 0);
-        assert_eq!(stats.unparsable_context, 1, "但要如实计数");
+    fn a_colon_or_blank_line_inside_the_content_is_left_alone() {
+        let context = context_of(&[("user", "他说：明天见\n\n后一句")]);
+        let turns = decode_turns(&context).expect("应当解析成功");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "他说：明天见\n\n后一句");
     }
 
-    /// 空上下文、认识不了的角色、空回复：各自进各自的计数。
+    /// 读不回来的、空回复、空上下文：各自进各自的计数。
     #[test]
     fn each_rejection_reason_is_counted_separately() {
         let (_, stats) = export_jsonl(&[
             sample("", "在的"),
             sample("系统: 你是谁", "在的"),
-            sample("user: 在吗", "   "),
-            sample("user: 在吗", "在的"),
+            sample("[]", "在的"),
+            sample(&context_of(&[("user", "在吗")]), "   "),
+            sample(&context_of(&[("user", "在吗")]), "在的"),
         ]);
-        assert_eq!(stats.considered, 4);
-        assert_eq!(stats.exported, 1, "只有第四条能用");
-        assert_eq!(stats.unparsable_context, 2, "空上下文 + 角色不认识");
+        assert_eq!(stats.considered, 5);
+        assert_eq!(stats.exported, 1, "只有最后一条能用");
+        assert_eq!(
+            stats.unparsable_context, 3,
+            "空 context、不是 JSON、空数组各算一条"
+        );
         assert_eq!(stats.empty_reply, 1);
     }
 
@@ -228,8 +465,9 @@ mod tests {
     /// 每条样本一行（JSONL 的定义），且每行都能解析回来。
     #[test]
     fn every_exported_sample_is_one_parsable_line() {
+        let context = context_of(&[("user", "你好")]);
         let samples: Vec<DialogueSample> = (0..5)
-            .map(|index| sample("user: 你好", &format!("第 {index} 条")))
+            .map(|index| sample(&context, &format!("第 {index} 条")))
             .collect();
         let (jsonl, stats) = export_jsonl(&samples);
         assert_eq!(stats.exported, 5);
@@ -245,13 +483,5 @@ mod tests {
                 "样本里只许有 messages 一个字段：{line}"
             );
         }
-    }
-
-    /// 正文里的冒号不该把内容截断（我们只在**第一个** `: ` 处切）。
-    #[test]
-    fn a_colon_inside_the_content_is_left_alone() {
-        let turns = parse_context("user: 他说：明天见").expect("应当解析成功");
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].content, "他说：明天见");
     }
 }
