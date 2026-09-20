@@ -8747,6 +8747,23 @@ impl ModelBackend for KoviModelBackend {
             }
             if !core_plan_has_visible_text(&plan) {
                 crate::model::finish(ticket).await;
+                // 自主回合在这里有两种截然不同的结局，而在此之前它们在日志里
+                // **完全同形**：模型什么都没写（她选择沉默）、与模型写了字却被判据
+                // 丢掉。真机反例见 §9.56。这一行把"丢弃"单独报出来，并带上判据名，
+                // 于是下一次不必再从"没有投递"倒推原因。
+                if let Some((reason, chars)) = silent_autonomous_generation_reason(
+                    is_autonomous_conversation_tick(input),
+                    &plan.content,
+                    &parsed_response.content,
+                ) {
+                    kovi::log::info!(
+                        "Yunxi Core autonomous turn generated text that never became a reply: event_id={} conversation_id={} discarded_chars={} reason={} action=silent",
+                        input.event.id(),
+                        conversation_id_for_log(input),
+                        chars,
+                        reason,
+                    );
+                }
                 if reply_recovery_required(input, tool_follow_up) {
                     return Ok(silent_wait_plan(input, parsed_response.interaction_cues));
                 }
@@ -9087,6 +9104,71 @@ fn autonomous_generation_failure_plan(input: &PlannerInput, cues: InteractionCue
     }
 }
 
+/// 为什么这段文字被判成"不能当正文"——**只给日志用**。
+///
+/// 它是 `reply_text_has_semantic_content` 的**读数面**，不是第二套判据：那个函数
+/// 答"发不发"，这个答"为什么不发"。两处一旦漂开，日志会指着一个早已不成立的原因，
+/// 所以有 `the_discard_reason_agrees_with_the_semantic_gate` 逐条对拍。
+///
+/// 次序与那个函数**逐行对应**（先空、再 NUL、再内部标记、再元叙述、最后提示词回显），
+/// 于是"原因"就是那个人会去查的那一条。
+fn discarded_reply_text_reason(content: &str) -> Option<&'static str> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Some("empty");
+    }
+    if content.contains('\0') {
+        return Some("nul_byte");
+    }
+    if intrinsic_output_is_unsafe(content) {
+        return Some("intrinsic_marker");
+    }
+    if reply_text_leaks_internal_reasoning(content) {
+        return Some("internal_reasoning");
+    }
+    if crate::model::strip_prompt_echo(content).is_none() {
+        return Some("prompt_echo");
+    }
+    None
+}
+
+/// 自主回合"模型写了字，可这一轮一个字都没留下"的读数；**没有生成就不报**。
+///
+/// 2026-09-21 真机上的反例（§9.56）：模型回了 17 个字符，日志里既没有投递、
+/// 也没有一行说它是被丢掉的——**沉默与丢弃长得一模一样**，而这一整段反复
+/// 吃过的亏都是这个形状。这里把两者的区别变成一个数：
+///
+/// - 返回 `None` ⇒ 模型本来就什么都没写（她选择不说话，正常）；
+/// - 返回 `Some((原因, 字数))` ⇒ 写了字但一个字都发不出去。
+///
+/// 判据先看**计划里**的正文（自主回合一进这里就被 `constrain_autonomous_tick_plan`
+/// 截成第一行，被截掉的那部分不算它想说的），计划为空时再看模型解析出来的正文——
+/// 两者长度不同本身就说明"是计划把它丢了"，而不是判据把它丢了。
+///
+/// `is_autonomous_tick` 也作为入参进来，是为了让**调用点整条判断**都在网里：
+/// 普通回合在这里被判掉字是另一回事（它有 `reply_recovery_required` 那条路），
+/// 报成"自主回合丢弃"会把两类不同的事混成一条日志。
+fn silent_autonomous_generation_reason(
+    is_autonomous_tick: bool,
+    plan_content: &str,
+    parsed_content: &str,
+) -> Option<(&'static str, usize)> {
+    if !is_autonomous_tick {
+        return None;
+    }
+    for candidate in [plan_content, parsed_content] {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return Some((
+            discarded_reply_text_reason(trimmed).unwrap_or("not_a_text_gate"),
+            trimmed.chars().count(),
+        ));
+    }
+    None
+}
+
 /// Resolve a model turn that produced no visible content. Empty plain text is
 /// a valid autonomous observation: the host parks the conversation until its
 /// next normal wake-up. Provider/transport failures use the separate retry
@@ -9301,13 +9383,14 @@ mod tests {
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
         addressed_turn, answers_a_source_message, default_autonomous_directive,
-        defer_unroutable_due, deterministic_route_fallback, drop_internal_decision_sentences,
-        due_reply_target, eligible_mind_candidates, explicit_message_batch_needs_repair,
-        explicit_message_count_for_event, explicit_message_count_for_input,
-        explicit_message_count_instruction, first_person_turn_avoidance, group_reply_gap_secs_for,
-        group_reply_gap_secs_for_sender, insert_persona_context, interaction_cue_updates,
-        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
-        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
+        defer_unroutable_due, deterministic_route_fallback, discarded_reply_text_reason,
+        drop_internal_decision_sentences, due_reply_target, eligible_mind_candidates,
+        explicit_message_batch_needs_repair, explicit_message_count_for_event,
+        explicit_message_count_for_input, explicit_message_count_instruction,
+        first_person_turn_avoidance, group_reply_gap_secs_for, group_reply_gap_secs_for_sender,
+        insert_persona_context, interaction_cue_updates, intrinsic_fallback_is_eligible,
+        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
+        is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
@@ -9320,16 +9403,17 @@ mod tests {
         relation_tool_offer, relation_values_messages, repair_context_messages,
         reply_asks_something, reply_context_messages, reply_expected_for_incoming,
         reply_looks_complete, reply_recovery_required, reply_text_has_semantic_content,
-        reply_text_is_too_thin, requested_message_count, route_from_lookup,
-        route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
+        reply_text_is_too_thin, reply_text_leaks_internal_reasoning, requested_message_count,
+        route_from_lookup, route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
         sanitize_core_plan_bubbles, sanitize_intrinsic_output, sanitize_plain_text_batch_message,
         select_host_model_route_from_capability, shadow_projection_for_completed_plan,
-        should_archive_raw_reply, silence_gate_plan, silence_verdict, silent_wait_plan,
-        split_core_delivery_markers, split_two_short_lines, sticker_delivery_allowed,
-        strip_core_delivery_markers, strip_stage_directions, strong_reply_repair_needed,
-        tool_calls_allowed_for_turn, tool_protocol_authorized_for_turn, visible_reply_intent,
-        visible_reply_intents, visible_reply_invites_continuation, visible_reply_state_updates,
-        visible_turn_continuation, with_chat_style,
+        should_archive_raw_reply, silence_gate_plan, silence_verdict,
+        silent_autonomous_generation_reason, silent_wait_plan, split_core_delivery_markers,
+        split_two_short_lines, sticker_delivery_allowed, strip_core_delivery_markers,
+        strip_stage_directions, strong_reply_repair_needed, tool_calls_allowed_for_turn,
+        tool_protocol_authorized_for_turn, visible_reply_intent, visible_reply_intents,
+        visible_reply_invites_continuation, visible_reply_state_updates, visible_turn_continuation,
+        with_chat_style,
     };
     use crate::model::{
         BotMemory, ConversationCoordinator, IncomingTurnImpact, OutgoingExecutiveDecision,
@@ -13027,6 +13111,109 @@ mod tests {
             "我插进去说两句会不会太吵？"
         ));
         assert!(first_person_turn_avoidance("我插进去说两句会不会太吵？"));
+    }
+
+    #[test]
+    fn the_discard_reason_agrees_with_the_semantic_gate() {
+        // 这条用例盯的**不是**"哪些文字该被丢"（那是上面两条用例的事），
+        // 而是"读数面与判据面说的是不是同一件事"。两处判据一旦漂开，
+        // 真机日志会指向一个早已不成立的原因——比没有日志更坏。
+        //
+        // 判据有 6 条：空 / NUL / 协议残留 / 元叙述 / 提示词回显 / 通过。
+        // 每条各给至少一个夹具，且**两个方向都断言**：
+        // 判据说不可发 ⇒ 读数必须给得出原因；判据说可发 ⇒ 读数必须说"没有原因"。
+        let fixtures: [(&str, &str); 9] = [
+            ("正常聊天", "那就先这样，你忙完再叫我。"),
+            ("短回复也算正文", "好"),
+            ("", ""),
+            ("只有空白", "   \n\t "),
+            ("NUL", "在的\u{0}"),
+            ("协议残留", "[[silent]]"),
+            ("元叙述", "（图片还没看懂，先不接话）"),
+            ("提示词回显", "好的<消息正文>在的"),
+            ("thinking 尾巴", "在的</think>"),
+        ];
+        for (label, fixture) in fixtures {
+            let gate_allows = reply_text_has_semantic_content(fixture);
+            let reason = discarded_reply_text_reason(fixture);
+            assert_eq!(
+                gate_allows,
+                reason.is_none(),
+                "读数面与判据面漂开了：{label} fixture={fixture:?} gate_allows={gate_allows} reason={reason:?}"
+            );
+        }
+        // 原因本身也要对得上具体是哪一条判据——只有"有原因"不够，
+        // 日志里的人得能凭这个名字直接找到那一行。
+        assert_eq!(discarded_reply_text_reason("在的\u{0}"), Some("nul_byte"));
+        assert_eq!(
+            discarded_reply_text_reason("[[silent]]"),
+            Some("intrinsic_marker")
+        );
+        assert_eq!(
+            discarded_reply_text_reason("（图片还没看懂，先不接话）"),
+            Some("internal_reasoning")
+        );
+        assert_eq!(
+            discarded_reply_text_reason("好的<消息正文>在的"),
+            Some("prompt_echo")
+        );
+        // `<analysis`/`</think` 这类标记**同时**落在两条判据里，此时报的是
+        // 先判的那条（协议残留）——这正是"次序与判据面逐行对应"的意义：
+        // 报出来的名字必须真的是拦下它的那一条。
+        assert_eq!(
+            discarded_reply_text_reason("好的<analysis"),
+            Some("intrinsic_marker")
+        );
+        // 这条夹具**同时**踩中"协议残留"与"元叙述"：外层的括号让它满足舞台提示，
+        // 里面的 `[[silent]]` 让它满足协议残留。它存在的唯一理由是让"次序"可被
+        // 证伪——调换那两条判据，这条断言必须变红（`好的<analysis` 做不到这件事：
+        // 它只踩中一条，换个次序结论一样）。
+        assert_eq!(
+            discarded_reply_text_reason("（[[silent]]）"),
+            Some("intrinsic_marker")
+        );
+        assert!(
+            reply_text_leaks_internal_reasoning("（[[silent]]）"),
+            "这条夹具必须同时踩中两条判据，否则它证明不了次序"
+        );
+        assert!(
+            intrinsic_output_is_unsafe("（[[silent]]）"),
+            "这条夹具必须同时踩中两条判据，否则它证明不了次序"
+        );
+        assert_eq!(discarded_reply_text_reason("   "), Some("empty"));
+    }
+
+    #[test]
+    fn an_empty_autonomous_generation_is_not_reported_as_a_discard() {
+        // 这一格是整条读数存在的理由：**她选择沉默**与**她写了字却被丢掉**
+        // 必须给出不同的答案。模型什么都没写时不许报"丢弃"——那会把
+        // "她不想说话"记成一次故障。
+        assert_eq!(silent_autonomous_generation_reason(true, "", ""), None);
+        assert_eq!(silent_autonomous_generation_reason(true, "   ", "\n"), None);
+
+        // 计划被 `constrain_autonomous_tick_plan` 截成第一行之后为空、
+        // 而模型其实写了字：这时要看模型的原文，否则这一格永远是"没写"。
+        assert_eq!(
+            silent_autonomous_generation_reason(true, "", "在的"),
+            Some(("not_a_text_gate", 2)),
+        );
+        // 两边都非空时看计划那一份——被截掉的那部分不算它想说的。
+        assert_eq!(
+            silent_autonomous_generation_reason(true, "（想了想）", "（想了想）\n后面的正文"),
+            Some(("internal_reasoning", 5)),
+        );
+        // 真的被判掉时要报出**判据名**与**被判掉的字数**，而不只是"沉默了"。
+        assert_eq!(
+            silent_autonomous_generation_reason(true, "[[silent]]", "[[silent]]"),
+            Some(("intrinsic_marker", 10)),
+        );
+        // 普通回合不走这条读数：它有 `reply_recovery_required` 那条路，
+        // 混进来会让人以为"自主回合又丢了一次字"。
+        assert_eq!(
+            silent_autonomous_generation_reason(false, "[[silent]]", "[[silent]]"),
+            None,
+            "非自主回合不得报成自主丢弃"
+        );
     }
 
     #[test]
