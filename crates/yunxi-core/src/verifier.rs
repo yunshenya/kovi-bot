@@ -39,7 +39,7 @@
 //! | 不变量 | [`invariant_count_is_zero`] | 记忆卫生域（D1）：保留期与级联完整性 |
 //! | 集合相等 | [`set_equality`] | 记忆卫生域（D1）：P0 各表是否真的建出来了 |
 //! | 集合相等（允许清单） | [`allowlist_covers`] | 零提示词闸门：线上只许出现清单内的指令承载点 |
-//! | 植入式真值 | **未实现** | 等 D2 信息盯守域带上探针集 |
+//! | 植入式真值 | [`planted_truth`] + [`ProbeTally`] | 记忆检索的植入式探针（D2）：答案是我们自己埋的，检索质量第一次可以算 |
 //! | 人工抽检 | **未实现** | 等第 5 步的 `TaskEntry` 入库闸门 |
 //!
 //! 后两个不是漏了，是**先不写没有生产者的代码**：一个没人调用的 checker
@@ -366,6 +366,69 @@ pub fn retired_from<'a>(
     allowlist.difference(observed).map(String::as_str).collect()
 }
 
+/// **植入式真值**：先埋一个已知答案，再看它有没有被找回来。
+///
+/// 为什么这一类判据不可替代：检索质量平时**没有标注**——没人知道"这一轮本该
+/// 想起哪几条"。植入式真值绕开了这件事：答案是我们自己埋的，于是召回率与精确率
+/// 第一次变成可以算的数。没有它，任何"换个排序会不会更好"的改动都**无法证伪**。
+///
+/// 阈值是硬判据：两个数里有一个低于对应下界即不成立。
+/// 任一为 `None`（这次没埋 / 没测）就是 [`Verdict::Inconclusive`]——
+/// **不许把"没测"当"通过"**，那正是这类判据最容易被糊弄过去的地方。
+#[must_use]
+pub fn planted_truth(
+    recall: Option<f64>,
+    precision: Option<f64>,
+    min_recall: f64,
+    min_precision: f64,
+) -> Verdict {
+    let (Some(recall), Some(precision)) = (recall, precision) else {
+        return Verdict::Inconclusive {
+            reason: "这一轮没有植入样本，召回率与精确率无从计算".to_owned(),
+        };
+    };
+    if recall < min_recall || precision < min_precision {
+        return Verdict::Fail {
+            reason: format!(
+                "召回 {recall:.3} / 精确 {precision:.3}，低于判据 {min_recall:.3} / {min_precision:.3}"
+            ),
+        };
+    }
+    Verdict::Pass
+}
+
+/// 一次植入式探针的账：埋了几条、找回了几条、总共取回几条、其中相关几条。
+///
+/// 把定义收在这里而不是让每个调用方各算一遍：召回率与精确率的分母不同
+/// （埋的条数 / 取回的条数），各写一份迟早会出现"这一处算的是召回、
+/// 那一处算的是命中率"。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeTally {
+    /// 埋下的、**应当被找回**的条数。
+    pub planted: usize,
+    /// 其中真的出现在结果里的条数。
+    pub recalled: usize,
+    /// 结果里取回的总条数（含不相关的）。
+    pub retrieved: usize,
+    /// 取回的条数里属于"该找回"的条数。
+    pub relevant: usize,
+}
+
+impl ProbeTally {
+    /// 召回率：找回来的 / 埋下的。**一条都没埋时是 `None`**（判不了，不是 0，也不是 1）。
+    #[must_use]
+    pub fn recall(&self) -> Option<f64> {
+        (self.planted > 0).then(|| self.recalled as f64 / self.planted as f64)
+    }
+
+    /// 精确率：取回的里有多少是相关的。**一条都没取回时是 `None`**
+    /// ——空结果不是"完美精确"，是没验到。
+    #[must_use]
+    pub fn precision(&self) -> Option<f64> {
+        (self.retrieved > 0).then(|| self.relevant as f64 / self.retrieved as f64)
+    }
+}
+
 /// **不变量**：某个"不该留下的东西"的计数必须为 0。
 ///
 /// `subject` 是这件事的人读说法（例如"超出保留期的审计行"），
@@ -506,6 +569,61 @@ mod tests {
         let observed: BTreeSet<String> = ["b".to_owned()].into_iter().collect();
         assert_eq!(retired_from(&allow, &observed), vec!["a", "c"]);
         assert!(retired_from(&allow, &allow).is_empty());
+    }
+
+    /// **植入式真值**：没测不许当通过，低于任一下界即不成立。
+    #[test]
+    fn planted_truth_fails_below_either_threshold_and_is_inconclusive_when_unmeasured() {
+        assert_eq!(
+            planted_truth(Some(0.9), Some(0.95), 0.8, 0.9),
+            Verdict::Pass
+        );
+        assert!(
+            !planted_truth(Some(0.79), Some(0.95), 0.8, 0.9).passed(),
+            "召回不够"
+        );
+        assert!(
+            !planted_truth(Some(0.9), Some(0.89), 0.8, 0.9).passed(),
+            "精确不够"
+        );
+        assert!(
+            !planted_truth(None, Some(0.95), 0.8, 0.9).passed(),
+            "没测不算通过"
+        );
+        assert!(
+            !planted_truth(Some(0.9), None, 0.8, 0.9).passed(),
+            "没测不算通过"
+        );
+        // 恰好等于下界算通过（与盲评那条阈值同一条口径）。
+        assert!(planted_truth(Some(0.8), Some(0.9), 0.8, 0.9).passed());
+    }
+
+    /// **空结果不是"完美精确"，没埋不是"召回为零"。** 两个分母各自守住。
+    #[test]
+    fn probe_tally_keeps_the_two_denominators_apart() {
+        let tally = ProbeTally {
+            planted: 5,
+            recalled: 4,
+            retrieved: 10,
+            relevant: 4,
+        };
+        assert_eq!(tally.recall(), Some(0.8));
+        assert_eq!(tally.precision(), Some(0.4));
+
+        // 一条都没取回：精确率**判不了**（不是 1.0）。
+        let empty = ProbeTally {
+            planted: 5,
+            recalled: 0,
+            retrieved: 0,
+            relevant: 0,
+        };
+        assert_eq!(empty.recall(), Some(0.0), "埋了却没找回，召回就是 0");
+        assert_eq!(empty.precision(), None, "空结果不算完美精确");
+
+        // 一条都没埋：两个都判不了。
+        let nothing = ProbeTally::default();
+        assert_eq!(nothing.recall(), None);
+        assert_eq!(nothing.precision(), None);
     }
 
     /// **"集合相等"是两个方向都要查**，不是"期望是实际子集"。

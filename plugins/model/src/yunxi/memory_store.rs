@@ -769,96 +769,20 @@ impl PostgresMemoryStore {
         let semantic_scores: std::collections::HashMap<Uuid, f32> = semantic.into_iter().collect();
 
         let semantic_ids: Vec<Uuid> = semantic_rank.keys().copied().collect();
-        let rows = query(
-            r#"
-            WITH candidates AS (
-                (
-                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
-                    FROM yunxi_memories
-                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-                      AND importance >= $3
-                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
-                      AND (NOT $10::boolean OR subject IS NOT NULL)
-                      AND (
-                            $4 = ''
-                            OR STRPOS(LOWER(content), LOWER($4)) > 0
-                            OR EXISTS (
-                                SELECT 1
-                                FROM UNNEST($5::TEXT[]) AS term
-                                WHERE STRPOS(LOWER(content), LOWER(term)) > 0
-                                   OR EXISTS (
-                                        SELECT 1
-                                        FROM jsonb_array_elements_text(
-                                            CASE WHEN jsonb_typeof(tags) = 'array'
-                                                 THEN tags ELSE '[]'::jsonb END
-                                        ) AS tag(value)
-                                        WHERE STRPOS(LOWER(tag.value), LOWER(term)) > 0
-                                   )
-                            )
-                      )
-                    ORDER BY occurred_at DESC, id DESC
-                    LIMIT $6
-                )
-                UNION
-                (
-                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
-                    FROM yunxi_memories
-                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-                      AND importance >= $3
-                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
-                      AND (NOT $10::boolean OR subject IS NOT NULL)
-                      AND (
-                            $4 = ''
-                            OR STRPOS(LOWER(content), LOWER($4)) > 0
-                            OR EXISTS (
-                                SELECT 1
-                                FROM UNNEST($5::TEXT[]) AS term
-                                WHERE STRPOS(LOWER(content), LOWER(term)) > 0
-                                   OR EXISTS (
-                                        SELECT 1
-                                        FROM jsonb_array_elements_text(
-                                            CASE WHEN jsonb_typeof(tags) = 'array'
-                                                 THEN tags ELSE '[]'::jsonb END
-                                        ) AS tag(value)
-                                        WHERE STRPOS(LOWER(tag.value), LOWER(term)) > 0
-                                   )
-                            )
-                      )
-                    ORDER BY importance DESC, occurred_at DESC, id DESC
-                    LIMIT $6
-                )
-                UNION
-                (
-                    -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
-                    -- 越过作用域的语义召回是隐私问题，不是排序问题。
-                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
-                    FROM yunxi_memories
-                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
-                      AND importance >= $3
-                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
-                      AND (NOT $10::boolean OR subject IS NOT NULL)
-                      AND id = ANY($7::UUID[])
-                )
-            )
-            SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
-            FROM candidates
-            ORDER BY importance DESC, occurred_at DESC, created_at DESC, id DESC
-            LIMIT $8
-            "#,
-        )
-        .bind(scope_kind)
-        .bind(scope_id)
-        .bind(minimum)
-        .bind(&search_text)
-        .bind(search_terms)
-        .bind(lexical_limit)
-        .bind(semantic_ids)
-        .bind(total_limit)
-        .bind(query_kinds)
-        .bind(require_subject)
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(MemoryStoreError::storage)?;
+        let rows = query(RECALL_CANDIDATES_SQL)
+            .bind(scope_kind)
+            .bind(scope_id)
+            .bind(minimum)
+            .bind(&search_text)
+            .bind(search_terms)
+            .bind(lexical_limit)
+            .bind(semantic_ids)
+            .bind(total_limit)
+            .bind(query_kinds)
+            .bind(require_subject)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(MemoryStoreError::storage)?;
 
         let memories = rows
             .into_iter()
@@ -1264,9 +1188,140 @@ fn memory_candidate_limit(limit: usize) -> usize {
 ///
 /// 所以三条分支各自有界、外层上限等于三者之和：截断永远不会发生，
 /// 外层那个 `ORDER BY` 也就永远只是一句"取数顺序"，不影响结果。
+/// 召回的主查询。
+///
+/// 抽成模块级常量而不是留在函数里，是为了让**分支条数**可以被测到：
+/// `LEXICAL_BRANCHES` 与这里真实的支数必须一致，否则外层 `LIMIT` 会少算并
+/// 静默退回"按重要度截断"（见 [`CandidateLimits`]）。
+/// 有一条用例数这个字符串里的取数分支来钉住它们的关系。
+const RECALL_CANDIDATES_SQL: &str = r#"
+            WITH candidates AS (
+                (
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
+                      AND (
+                            $4 = ''
+                            OR STRPOS(LOWER(content), LOWER($4)) > 0
+                            OR EXISTS (
+                                SELECT 1
+                                FROM UNNEST($5::TEXT[]) AS term
+                                WHERE STRPOS(LOWER(content), LOWER(term)) > 0
+                                   OR EXISTS (
+                                        SELECT 1
+                                        FROM jsonb_array_elements_text(
+                                            CASE WHEN jsonb_typeof(tags) = 'array'
+                                                 THEN tags ELSE '[]'::jsonb END
+                                        ) AS tag(value)
+                                        WHERE STRPOS(LOWER(tag.value), LOWER(term)) > 0
+                                   )
+                            )
+                      )
+                    ORDER BY occurred_at DESC, id DESC
+                    LIMIT $6
+                )
+                UNION
+                (
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
+                      AND (
+                            $4 = ''
+                            OR STRPOS(LOWER(content), LOWER($4)) > 0
+                            OR EXISTS (
+                                SELECT 1
+                                FROM UNNEST($5::TEXT[]) AS term
+                                WHERE STRPOS(LOWER(content), LOWER(term)) > 0
+                                   OR EXISTS (
+                                        SELECT 1
+                                        FROM jsonb_array_elements_text(
+                                            CASE WHEN jsonb_typeof(tags) = 'array'
+                                                 THEN tags ELSE '[]'::jsonb END
+                                        ) AS tag(value)
+                                        WHERE STRPOS(LOWER(tag.value), LOWER(term)) > 0
+                                   )
+                            )
+                      )
+                    ORDER BY importance DESC, occurred_at DESC, id DESC
+                    LIMIT $6
+                )
+                UNION
+                (
+                    -- **按词面覆盖度排序的那一支。**
+                    --
+                    -- 前两支按 `occurred_at` / `importance` 取窗口——**两个都不是相关性**。
+                    -- 匹配条数多于窗口时，一条"又旧又不重要但字面高度相关"的记忆
+                    -- 会被挤在窗口外，**排名阶段根本看不到它**（植入式探针实测：
+                    -- 召回 0/10，而它字面上同时包含查询的两个词）。
+                    --
+                    -- 这一支把相关性搬进 SQL：数命中几个查询词，按命中数取窗口。
+                    -- 词切分与 `lexical_terms` 共用同一份 `$5`，所以"什么算命中"
+                    -- 前后一致。
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
+                      AND (
+                            $4 = ''
+                            OR STRPOS(LOWER(content), LOWER($4)) > 0
+                            OR EXISTS (
+                                SELECT 1
+                                FROM UNNEST($5::TEXT[]) AS term
+                                WHERE STRPOS(LOWER(content), LOWER(term)) > 0
+                                   OR EXISTS (
+                                        SELECT 1
+                                        FROM jsonb_array_elements_text(
+                                            CASE WHEN jsonb_typeof(tags) = 'array'
+                                                 THEN tags ELSE '[]'::jsonb END
+                                        ) AS tag(value)
+                                        WHERE STRPOS(LOWER(tag.value), LOWER(term)) > 0
+                                   )
+                            )
+                      )
+                    ORDER BY (
+                        SELECT COUNT(*)
+                        FROM UNNEST($5::TEXT[]) AS term
+                        WHERE STRPOS(LOWER(content), LOWER(term)) > 0
+                    ) DESC, importance DESC, occurred_at DESC, id DESC
+                    LIMIT $6
+                )
+                UNION
+                (
+                    -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
+                    -- 越过作用域的语义召回是隐私问题，不是排序问题。
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
+                      AND id = ANY($7::UUID[])
+                )
+            )
+            SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+            FROM candidates
+            ORDER BY importance DESC, occurred_at DESC, created_at DESC, id DESC
+            LIMIT $8
+            "#;
+
+/// 主查询里**词面分支的条数**。
+///
+/// 常数而不是散在 SQL 与算式里的字面量：加一条分支却忘了改外层上限，
+/// 就会静默退回"按重要度截断"（那正是上一轮修掉的那个缺陷）。
+/// 不变式用例用同一个常数断言，所以漏改会红。
+const LEXICAL_BRANCHES: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CandidateLimits {
-    /// 两条词面分支各自的上限。
+    /// **每一条**词面分支的上限（现在有三条：按时间 / 按重要度 / 按词面覆盖度）。
     lexical: usize,
     /// 语义分支的上限。**必须真的用在语义那支上**，否则并集无界。
     semantic: usize,
@@ -1279,8 +1334,8 @@ fn candidate_limits(limit: usize) -> CandidateLimits {
     CandidateLimits {
         lexical: per_branch,
         semantic: per_branch,
-        // 两条词面分支 + 一条语义分支：并集最大就是三者相加。
-        total: per_branch.saturating_mul(3),
+        // 词面各支 + 语义一支：并集最大就是它们相加。
+        total: per_branch.saturating_mul(LEXICAL_BRANCHES + 1),
     }
 }
 
@@ -1422,7 +1477,11 @@ fn freshness_score(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> u16 {
 /// `2026-09` → `2026-09.1`：候选池的规模与语义分支的截断方式变了
 /// （见 [`CandidateLimits`]）。它**不是**排序函数的改动，但会改变"哪些条目进入
 /// 排名"，于是产出的名次序列跟着变——按上面那条判据，这也要换版本。
-const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09.1";
+///
+/// `2026-09.1` → `2026-09.2`：新增一条**按词面覆盖度排序**的候选分支。
+/// 理由同上，而且更强：它改变了"哪些条目有机会被排名"，这正是植入式探针
+/// 在 `.1` 上测出召回 0 的那一处。
+const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09.2";
 
 /// 把一次召回变成账本事件。
 ///
@@ -1475,8 +1534,9 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        PostgresMemoryStore, RECALL_POLICY_VERSION, candidate_limits, memory_candidate_limit,
-        memory_rank, rank_memories, recall_event, text_relevance, top_semantic_candidates,
+        LEXICAL_BRANCHES, PostgresMemoryStore, RECALL_CANDIDATES_SQL, RECALL_POLICY_VERSION,
+        candidate_limits, memory_candidate_limit, memory_rank, rank_memories, recall_event,
+        text_relevance, top_semantic_candidates,
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -2827,17 +2887,35 @@ mod tests {
     fn the_outer_limit_covers_the_worst_case_union() {
         for limit in [0_usize, 1, 2, 8, 32, 100, 1_000, usize::MAX] {
             let limits = candidate_limits(limit);
+            let worst_case = limits.lexical * LEXICAL_BRANCHES + limits.semantic;
             assert!(
-                limits.total >= limits.lexical * 2 + limits.semantic,
-                "limit={limit} 时外层上限 {} 小于最坏并集 {}——它会按重要度截断",
-                limits.total,
-                limits.lexical * 2 + limits.semantic
+                limits.total >= worst_case,
+                "limit={limit} 时外层上限 {} 小于最坏并集 {worst_case}——它会按重要度截断",
+                limits.total
             );
             assert_eq!(
                 limits.semantic, limits.lexical,
-                "三条分支的预算应当同量级：某一条特别大就会把另外两条挤出去"
+                "四条分支的预算应当同量级：某一条特别大就会把另外几条挤出去"
             );
         }
+    }
+
+    /// **SQL 里真实有几条取数分支，必须与 `LEXICAL_BRANCHES` 对上。**
+    ///
+    /// 这条是给"加了一条分支却忘了改常数"准备的：常数同时出现在
+    /// `total` 与不变式两侧，所以光靠那条不变式，把常数改小反而**两边一起变小**、
+    /// 照样自洽（写这条之前正好踩了一次）。只有数 SQL 才能把它们钉在一起。
+    #[test]
+    fn the_declared_branch_count_matches_the_query() {
+        // 每条取数分支都从 `yunxi_memories` 取数：词面三支 + 语义一支。
+        let branches = RECALL_CANDIDATES_SQL.matches("FROM yunxi_memories").count();
+        assert_eq!(
+            branches,
+            LEXICAL_BRANCHES + 1,
+            "SQL 里有 {branches} 条取数分支，而 LEXICAL_BRANCHES={LEXICAL_BRANCHES} \
+             声明的是 {} 条词面 + 1 条语义——加/删分支时两处要一起改",
+            LEXICAL_BRANCHES
+        );
     }
 
     /// **语义候选按相似度截断**，而不是把整窗都交出去。
@@ -2865,6 +2943,146 @@ mod tests {
         assert_eq!(top_semantic_candidates(scored.clone(), 99).len(), 10);
         // limit 为 0 时给空集。
         assert!(top_semantic_candidates(scored, 0).is_empty());
+    }
+
+    /// **植入式真值探针：先埋答案，再看检索找不找得回来。**
+    ///
+    /// 为什么需要它：检索质量平时**没有标注**——没人知道"这一轮本该想起哪几条"，
+    /// 于是任何"换个排序 / 换个融合会不会更好"的改动都**无法证伪**
+    /// （上一轮就因为这条理由否决了一次排序改动）。植入式真值绕开这件事：
+    /// 答案是我们自己埋的，召回率与精确率第一次成为可以算的数。
+    ///
+    /// 夹具刻意让**干扰项更新、更重要、并且共享一部分字面**（同一个话题词）：
+    /// 只有这样，"靠重要度和新鲜度就能赢"的排序才会露馅。埋下的那几条故意更旧、
+    /// 重要度更低——**排名必须真的看相关性**。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn planted_facts_survive_high_importance_distractors() {
+        use yunxi_core::verifier::{ProbeTally, planted_truth};
+
+        // 计划 §8.3 D2 的判据。
+        const MIN_RECALL: f64 = 0.8;
+        const MIN_PRECISION: f64 = 0.9;
+        const TOPICS: usize = 5;
+        /// 每个话题埋几条（这就是"该找回的集合"）。
+        const PER_TOPIC: usize = 2;
+        const TOP_K: usize = PER_TOPIC;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should create canonical person owner");
+                let scope = MemoryScope::Person(person_id);
+                let now = Utc::now();
+                // 每次跑都换一套标记：同一个库里的旧行不该影响这一轮的判定。
+                let run = Uuid::new_v4().simple().to_string();
+
+                // 每个话题：埋 PER_TOPIC 条**更旧、更不重要**的真值记忆。
+                // 话题词用「风铃草 / 星野 / 紫苏 / 松果 / 陶笛」这类不常见词，
+                // 免得和别的夹具串味。
+                let topics = ["风铃草", "星野", "紫苏", "松果", "陶笛"];
+                let mut planted: Vec<(String, Vec<Uuid>)> = Vec::new();
+                for (index, topic) in topics.iter().enumerate().take(TOPICS) {
+                    let mut ids = Vec::new();
+                    for slot in 0..PER_TOPIC {
+                        let memory = store
+                            .remember(
+                                &MemoryDraft::new(
+                                    scope,
+                                    MemoryKind::Fact,
+                                    format!("{topic}偏好记录 {run} 第 {slot} 条"),
+                                    now - Duration::days(200),
+                                )
+                                .expect("should build the planted memory")
+                                .with_importance(20)
+                                .expect("should set importance"),
+                            )
+                            .await
+                            .expect("should persist the planted memory");
+                        ids.push(memory.id().into_uuid());
+                    }
+                    let _ = index;
+                    planted.push(((*topic).to_owned(), ids));
+                }
+
+                // 干扰项：**更新、更重要**，而且共享话题词之外的常见字。
+                // 它们与查询词有词面重叠时才会被召回，正好用来压精确率。
+                for index in 0..12 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                scope,
+                                MemoryKind::Conversation,
+                                format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                                now - Duration::minutes(i64::from(index)),
+                            )
+                            .expect("should build the distractor")
+                            .with_importance(95)
+                            .expect("should set importance"),
+                        )
+                        .await
+                        .expect("should persist the distractor");
+                }
+
+                let mut tally = ProbeTally::default();
+                for (topic, ids) in &planted {
+                    let query_input = MemoryQuery::new(scope, format!("{topic} {run}"), TOP_K)
+                        .expect("valid query");
+                    let recalled = store
+                        .recall(&query_input)
+                        .await
+                        .expect("recall should succeed");
+                    let recalled_ids: Vec<Uuid> = recalled
+                        .iter()
+                        .map(|memory| memory.id().into_uuid())
+                        .collect();
+                    tally.planted += ids.len();
+                    tally.recalled += ids.iter().filter(|id| recalled_ids.contains(id)).count();
+                    tally.retrieved += recalled_ids.len();
+                    tally.relevant += recalled_ids.iter().filter(|id| ids.contains(id)).count();
+                    // 话题之间不许串味：埋别的也只是"相关"，但这里按话题分开算，
+                    // 所以把别的话题的命中算作不相关（对精确率更严）。
+                }
+
+                let verdict =
+                    planted_truth(tally.recall(), tally.precision(), MIN_RECALL, MIN_PRECISION);
+                assert!(
+                    verdict.passed(),
+                    "植入式真值判据没过：{verdict:?}（账：{tally:?}）"
+                );
+
+                // 收尾：这一轮埋的与干扰项都不留（同一个库会被别的用例看到）。
+                for (_, ids) in &planted {
+                    for id in ids {
+                        store
+                            .forget(scope, yunxi_core::MemoryId::from_uuid(*id))
+                            .await
+                            .expect("forget should succeed");
+                    }
+                }
+            });
     }
 
     /// 同分按 id 升序（与改动前的写法逐字一致），否则同一批候选会随哈希顺序换序。
