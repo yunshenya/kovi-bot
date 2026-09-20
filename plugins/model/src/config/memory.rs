@@ -47,6 +47,16 @@ pub struct MemoryConfig {
     /// 真正该紧的是**检索层**（每次带进上下文的条数），不是存储层。这个值只在
     /// 出现病态增长（例如某个 bug 每秒写几千条）时兜底，届时会打日志说明。
     max_entries: usize,
+    /// **召回账本开关（默认开）。**
+    ///
+    /// 记的是"这一轮召回了哪些记忆、名次与各分量如何"（表 `yunxi_memory_recalls`）。
+    /// 它是 P0 的采集项：学习型 reranker 的训练标签、以及"回忆即强化"这条假设的
+    /// 对照数据都出自这里，而**回放数据无法事后补采**，所以默认就开着。
+    /// 关掉即立刻停写（已写入的行按下面的保留期自然老去）。
+    recall_log_enabled: bool,
+    /// 召回账本的保留天数（默认 30）。它是训练数据不是事实来源，所以比记忆的
+    /// `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。
+    recall_log_retention_days: i64,
     retention_days: i64,
     /// Episode records have a longer, independent retention window than the
     /// short-lived V1 memory cache.
@@ -169,6 +179,14 @@ impl MemoryConfig {
         self.retention_days
     }
 
+    pub fn recall_log_enabled(&self) -> bool {
+        self.recall_log_enabled
+    }
+
+    pub fn recall_log_retention_days(&self) -> i64 {
+        self.recall_log_retention_days
+    }
+
     pub fn episode_retention_days(&self) -> i64 {
         self.episode_retention_days
     }
@@ -270,6 +288,12 @@ impl MemoryConfig {
         if self.retention_days <= 0 {
             return Err(anyhow::anyhow!("memory.retention_days 必须大于 0"));
         }
+        // 0 是"不清理"，负数是笔误——分开判，别让笔误静默变成"永不清理"。
+        if self.recall_log_retention_days < 0 {
+            return Err(anyhow::anyhow!(
+                "memory.recall_log_retention_days 不能为负（0 表示不清理）"
+            ));
+        }
         if !(1..=3_650).contains(&self.episode_retention_days) {
             return Err(anyhow::anyhow!(
                 "memory.episode_retention_days 必须在 1 到 3650 天之间"
@@ -366,6 +390,8 @@ impl Default for MemoryConfig {
             embedding_rerank_enabled: true,
             embedding_rerank_top_n: 12,
             max_entries: 50_000,
+            recall_log_enabled: true,
+            recall_log_retention_days: 30,
             retention_days: 30,
             episode_retention_days: 365,
             episode_max_per_scope: 128,

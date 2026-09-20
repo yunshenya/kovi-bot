@@ -20,6 +20,7 @@ pub(crate) mod intrinsic_runtime;
 mod legacy_payload;
 pub(crate) mod memory_lookup;
 pub(crate) mod memory_migration;
+mod memory_recall_log;
 mod memory_store;
 mod memory_trace_store;
 pub(crate) mod memory_writeback;

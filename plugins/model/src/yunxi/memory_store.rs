@@ -201,6 +201,14 @@ impl PostgresMemoryStore {
         ))
         .execute(&mut *transaction)
         .await?;
+        // 召回账本（P0）：**必须在记忆表之后建**——它按 `memory_id` 外键级联删除，
+        // 删除屏障由库保证。理由与字段含义见 `memory_recall_log` 的模块文档。
+        query(&super::memory_recall_log::ddl())
+            .execute(&mut *transaction)
+            .await?;
+        for statement in super::memory_recall_log::INDEXES {
+            query(statement).execute(&mut *transaction).await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -228,6 +236,14 @@ impl PostgresMemoryStore {
             return Err(MemoryStoreError::InvalidRequest {
                 reason: "memory cleanup limits must be positive".to_owned(),
             });
+        }
+        // 召回账本自己有一条更短的保留期：它是训练数据，不是事实来源。
+        // 清理失败只 WARN——维护轮不该因为记账表的清理而失败。
+        let log_retention_days = crate::config::get().memory().recall_log_retention_days();
+        if let Err(error) =
+            super::memory_recall_log::prune(&self.pool, now, log_retention_days).await
+        {
+            kovi::log::warn!("召回账本清理失败（不影响记忆清理）: error={error}");
         }
         let max_entries =
             i64::try_from(max_entries).map_err(|_| MemoryStoreError::InvalidRequest {
@@ -1161,9 +1177,22 @@ impl MemoryStore for PostgresMemoryStore {
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
+            let pool_size = u16::try_from(memories.len()).unwrap_or(u16::MAX);
             rank_memories(&mut memories, query.text(), &semantic_scores);
             memories.truncate(query.limit());
             record_recall(&memories);
+            // **best-effort**：记账失败只 WARN，绝不让召回整条链路失败。
+            // 记的是"排名用的那几个分量"本身（见 `recall_records`），不是事后重算的一份。
+            if crate::config::get().memory().recall_log_enabled() {
+                let event = recall_event(query, &memories, &semantic_scores, pool_size, Utc::now());
+                if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
+                    kovi::log::warn!(
+                        "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
+                        event.scope_kind,
+                        event.pool_size,
+                    );
+                }
+            }
             Ok(memories)
         })
     }
@@ -1337,6 +1366,52 @@ fn freshness_score(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> u16 {
     .unwrap_or(0)
 }
 
+/// 检索策略的版本号。
+///
+/// **改排序就要改它**：离线评估（IPS / 双稳健）靠它区分"这条记录出自哪套策略"，
+/// 混在一起的数据没法用来评估新策略。P3 换成归一化融合 + 学习型 reranker 之后，
+/// 这里应当改成真正的 bundle 版本指针。
+const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09";
+
+/// 把一次召回变成账本事件。
+///
+/// **分量取自 `memory_rank` 本身**——与排序用的是同一个函数，所以账本里记的名次与分量
+/// 不可能和当时真正生效的那一套漂开。抽成纯函数是为了能不起数据库就测到排名与编号。
+fn recall_event(
+    query: &MemoryQuery,
+    memories: &[Memory],
+    semantic_scores: &std::collections::HashMap<Uuid, f32>,
+    pool_size: u16,
+    now: DateTime<Utc>,
+) -> super::memory_recall_log::RecallEvent {
+    let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query.scope());
+    let records = memories
+        .iter()
+        .enumerate()
+        .map(|(rank, memory)| {
+            let (lexical, semantic_millis, importance, freshness) =
+                memory_rank(memory, query.text(), now, semantic_scores);
+            super::memory_recall_log::RecallRecord {
+                memory_id: memory.id().into_uuid(),
+                rank: u16::try_from(rank).unwrap_or(u16::MAX),
+                lexical,
+                semantic_millis,
+                importance,
+                freshness,
+            }
+        })
+        .collect();
+    super::memory_recall_log::RecallEvent {
+        occurred_at: now,
+        scope_kind: scope_kind.to_owned(),
+        scope_id,
+        query_text: query.text().to_owned(),
+        policy_version: RECALL_POLICY_VERSION.to_owned(),
+        pool_size,
+        records,
+    }
+}
+
 /// 记一次召回的用量（召回进上下文的内容量）。
 fn record_recall(memories: &[yunxi_core::Memory]) {
     let tokens: u64 = memories
@@ -1348,7 +1423,10 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PostgresMemoryStore, memory_candidate_limit, rank_memories, text_relevance};
+    use super::{
+        PostgresMemoryStore, RECALL_POLICY_VERSION, memory_candidate_limit, memory_rank,
+        rank_memories, recall_event, text_relevance,
+    };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
     use chrono::{Duration, Utc};
@@ -2696,6 +2774,164 @@ mod tests {
         assert!(text_relevance(content, &tags, "喜欢音乐") > 0);
         assert!(text_relevance(content, &tags, "夜间偏好") > 0);
         assert_eq!(text_relevance(content, &tags, "%"), 0);
+    }
+
+    /// **召回账本记的是"真正决定名次的那几个分量"。**
+    ///
+    /// 钉两件事：① 名次是 0 起的连续序号；② 分量与 `memory_rank` **同源**——
+    /// 改了排序公式却不改账本，训练数据就与当时的策略漂开了，而漂开的数据训不出能用的
+    /// reranker（这正是这个账本存在的理由）。
+    #[test]
+    fn recall_event_records_rank_and_the_components_that_decided_it() {
+        let scope = MemoryScope::Person(PersonId::new());
+        let now = Utc::now();
+        let matching = test_memory(scope, "用户喜欢爵士音乐", 40, now - Duration::days(1));
+        let unrelated = test_memory(scope, "今天天气不错", 90, now - Duration::days(400));
+        let mut memories = vec![matching, unrelated];
+        let semantic = std::collections::HashMap::from([(memories[1].id().into_uuid(), 0.93_f32)]);
+        rank_memories(&mut memories, "爵士音乐", &semantic);
+
+        let query = MemoryQuery::new_truncating(scope, "爵士音乐", 8);
+        let event = recall_event(&query, &memories, &semantic, 137, now);
+
+        assert_eq!(event.pool_size, 137, "候选池大小是诊断候选饥饿的依据");
+        assert_eq!(event.policy_version, RECALL_POLICY_VERSION);
+        assert_eq!(event.query_text, "爵士音乐");
+        assert_eq!(
+            event
+                .records
+                .iter()
+                .map(|record| record.rank)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "名次必须是 0 起的连续序号"
+        );
+        for (record, memory) in event.records.iter().zip(memories.iter()) {
+            assert_eq!(record.memory_id, memory.id().into_uuid());
+            assert_eq!(
+                (
+                    record.lexical,
+                    record.semantic_millis,
+                    record.importance,
+                    record.freshness
+                ),
+                memory_rank(memory, "爵士音乐", now, &semantic),
+                "账本里的分量必须与排序用的是同一份"
+            );
+        }
+        assert!(
+            event.records[0].lexical > 0,
+            "词面命中的那条应排第一（这条不成立说明排序规则变了）"
+        );
+        assert_eq!(event.records[0].memory_id, memories[0].id().into_uuid());
+    }
+
+    /// **账本要能往返，而且删除记忆必须级联删掉它。**
+    ///
+    /// 前半段钉字段落库正确（含 `used` 初始为 NULL——"有没有被用上"是后面回填的），
+    /// 后半段钉删除屏障：**用户删记忆时账本行跟着走**，否则训练集里会留下
+    /// 已删除用户的内容痕迹——这条是隐私边界，不能靠人记得清。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn recall_log_round_trips_and_cascades_with_the_memory() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize memory v2 schema");
+
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should insert person");
+                let scope = MemoryScope::Person(person_id);
+                let now = Utc::now();
+                let memory = store
+                    .remember(
+                        &MemoryDraft::new(
+                            scope,
+                            MemoryKind::Fact,
+                            format!("账本往返 {}", Uuid::new_v4().simple()),
+                            now,
+                        )
+                        .expect("valid draft")
+                        .with_importance(50)
+                        .expect("valid importance"),
+                    )
+                    .await
+                    .expect("should remember");
+
+                let event = crate::yunxi::memory_recall_log::RecallEvent {
+                    occurred_at: now,
+                    scope_kind: "person".to_owned(),
+                    scope_id: Some(person_id.into_uuid()),
+                    query_text: "账本往返".to_owned(),
+                    policy_version: "test@1".to_owned(),
+                    pool_size: 9,
+                    records: vec![crate::yunxi::memory_recall_log::RecallRecord {
+                        memory_id: memory.id().into_uuid(),
+                        rank: 0,
+                        lexical: 200,
+                        semantic_millis: 930,
+                        importance: 50,
+                        freshness: 100,
+                    }],
+                };
+                let written = crate::yunxi::memory_recall_log::append(&pool, &event)
+                    .await
+                    .expect("should append recall event");
+                assert_eq!(written, 1);
+
+                let row = query(
+                    "SELECT rank, lexical, semantic_millis, importance, freshness, pool_size, \
+                     policy_version, used IS NULL AS used_is_null \
+                     FROM yunxi_memory_recalls WHERE memory_id = $1",
+                )
+                .bind(memory.id().into_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("should read the recall row");
+                assert_eq!(row.get::<i32, _>("rank"), 0);
+                assert_eq!(row.get::<i32, _>("lexical"), 200);
+                assert_eq!(row.get::<i32, _>("semantic_millis"), 930);
+                assert_eq!(row.get::<i32, _>("importance"), 50);
+                assert_eq!(row.get::<i32, _>("freshness"), 100);
+                assert_eq!(row.get::<i32, _>("pool_size"), 9);
+                assert_eq!(row.get::<String, _>("policy_version"), "test@1");
+                assert!(
+                    row.get::<bool, _>("used_is_null"),
+                    "`used` 初始必须是 NULL：有没有被用上是后面回填的"
+                );
+
+                query("DELETE FROM yunxi_memories WHERE id = $1")
+                    .bind(memory.id().into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("should delete memory");
+                let remaining: i64 =
+                    query_scalar("SELECT COUNT(*) FROM yunxi_memory_recalls WHERE memory_id = $1")
+                        .bind(memory.id().into_uuid())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("should count remaining rows");
+                assert_eq!(remaining, 0, "删除记忆必须级联删掉账本行（删除屏障）");
+            });
     }
 
     fn test_memory(
