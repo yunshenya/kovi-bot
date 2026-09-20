@@ -243,6 +243,62 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
             "tool_registry_unavailable",
             TOOL_REGISTRY_UNAVAILABLE_INSTRUCTION,
         ),
+        // `instruction_for_native` 能发出的每一段正文。**逐条登记，不是登记一个标志位**：
+        // 它们原先写在函数体里，账本与 CI 脚本都看不见，于是 2026-09-20 上线后
+        // 零提示词闸门在每条真实请求上都是红的（约 1.7 KB 没人认领）。
+        // 这段清单与 `NATIVE_TOOL_INSTRUCTIONS` 绑在一起：加漏了，回归测试会红。
+        (
+            "tool_round_read_only",
+            crate::model::tool_access::TOOL_ROUND_READ_ONLY,
+        ),
+        (
+            "tool_round_user_scoped",
+            crate::model::tool_access::TOOL_ROUND_USER_SCOPED,
+        ),
+        (
+            "tool_round_scheduled",
+            crate::model::tool_access::TOOL_ROUND_SCHEDULED,
+        ),
+        (
+            "tool_round_full",
+            crate::model::tool_access::TOOL_ROUND_FULL,
+        ),
+        (
+            "tool_gate_reminder_create",
+            crate::model::tool_access::TOOL_GATE_REMINDER_CREATE,
+        ),
+        (
+            "tool_gate_agent_run_create",
+            crate::model::tool_access::TOOL_GATE_AGENT_RUN_CREATE,
+        ),
+        (
+            "tool_gate_sticker_teaching",
+            crate::model::tool_access::TOOL_GATE_STICKER_TEACHING,
+        ),
+        (
+            "tool_gate_group_paused",
+            crate::model::tool_access::TOOL_GATE_GROUP_PAUSED,
+        ),
+        (
+            "tool_gate_builtin_help",
+            crate::model::tool_access::TOOL_GATE_BUILTIN_HELP,
+        ),
+        (
+            "tool_gate_group_mention",
+            crate::model::tool_access::TOOL_GATE_GROUP_MENTION,
+        ),
+        (
+            "tool_gate_cross_conversation",
+            crate::model::tool_access::TOOL_GATE_CROSS_CONVERSATION,
+        ),
+        (
+            "tool_gate_private_message",
+            crate::model::tool_access::TOOL_GATE_PRIVATE_MESSAGE,
+        ),
+        (
+            "tool_gate_continuous_task",
+            crate::model::tool_access::TOOL_GATE_CONTINUOUS_TASK,
+        ),
     ]
 }
 

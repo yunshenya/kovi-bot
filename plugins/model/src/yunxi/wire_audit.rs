@@ -154,7 +154,10 @@ fn bounded_sample(content: &str) -> String {
 ///    剩下的才是真正没人认领的字节。
 ///
 /// 返回的标签未排序去重，调用方负责。
-fn classify(content: &str, catalogue: &[(&'static str, &'static str)]) -> (Vec<&'static str>, u32) {
+pub(super) fn classify(
+    content: &str,
+    catalogue: &[(&'static str, &'static str)],
+) -> (Vec<&'static str>, u32) {
     let mut labels: Vec<&'static str> = Vec::new();
     let mut covered = vec![false; content.len()];
     for (label, text) in catalogue {

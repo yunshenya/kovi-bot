@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use yunxi_core::verifier::{
     RegisterError, Verdict, VerifierKind, VerifierRegistry, VerifierSpec, allowlist_covers,
-    invariant_count_is_zero, pending_verdicts,
+    pending_verdicts,
 };
 
 /// 窗口内没有未登记的 system 正文。
@@ -56,7 +56,7 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 35] = [
+const CARRIER_ALLOWLIST: [&str; 48] = [
     "intrinsic_semantic_content",
     "core_direct_history",
     "core_group_history",
@@ -92,6 +92,25 @@ const CARRIER_ALLOWLIST: [&str; 35] = [
     "sticker",
     "human_chat_style",
     "tool_registry_unavailable",
+    // 2026-09-20：`instruction_for_native` 那 13 段正文。**这不是"新增了 13 条常驻指令"，
+    // 是"发现了 13 条一直没有被数进去的"**——它们本来就在每一条真实请求里，
+    // 而账本只登记了工具不可用时的退路那一条，所以零提示词闸门上线后
+    // 在真实请求上一直是红的（实测每条约 1.7 KB 没人认领）。
+    // 数字从 35 涨到 48 是**如实**，不是退步：看不见的债不是没欠。
+    // 退役的目标不变，仍是 0。
+    "tool_round_read_only",
+    "tool_round_user_scoped",
+    "tool_round_scheduled",
+    "tool_round_full",
+    "tool_gate_reminder_create",
+    "tool_gate_agent_run_create",
+    "tool_gate_sticker_teaching",
+    "tool_gate_group_paused",
+    "tool_gate_builtin_help",
+    "tool_gate_group_mention",
+    "tool_gate_cross_conversation",
+    "tool_gate_private_message",
+    "tool_gate_continuous_task",
 ];
 
 fn build() -> Result<VerifierRegistry, RegisterError> {
@@ -116,18 +135,85 @@ pub(super) fn registry() -> &'static VerifierRegistry {
     REGISTRY.get_or_init(|| build().expect("提示词门禁的 spec 是常量，构造失败属编程错误"))
 }
 
-/// 窗口内未登记的 system 正文字节总数。
+/// 窗口内未登记正文的**总量与时间范围**。
+///
+/// # 为什么要带上时间
+///
+/// 这个数是**写入那一刻**的分类结果，是一条历史事实：把账本补登记之后，
+/// 新请求就是 0，但**旧行会在窗口里留到过期**（7 天）。只报一个总数的话，
+/// 一次已经修好的旧漏，和"现在还在漏"长得一模一样——
+/// 实测就这么发生过：2026-09-20 补登记 13 段工具轮正文之后，
+/// 闸门还会红 7 天，而那 5155 字节全是补登记**之前**那三条请求留下的。
+struct UnregisteredBytes {
+    bytes: i64,
+    first: Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
+}
+
 async fn unregistered_system_bytes(
     pool: &PgPool,
     since: DateTime<Utc>,
-) -> Result<i64, sqlx_core::error::Error> {
-    query_scalar(&format!(
-        "SELECT COALESCE(SUM(unknown_system_bytes), 0)::BIGINT FROM {} WHERE occurred_at >= $1",
+) -> Result<UnregisteredBytes, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let row = sqlx_core::query::query(&format!(
+        "SELECT COALESCE(SUM(unknown_system_bytes), 0)::BIGINT AS bytes,
+                MIN(occurred_at) FILTER (WHERE unknown_system_bytes > 0) AS first_at,
+                MAX(occurred_at) FILTER (WHERE unknown_system_bytes > 0) AS last_at
+           FROM {} WHERE occurred_at >= $1",
         wire_audit::TABLE
     ))
     .bind(since)
     .fetch_one(pool)
-    .await
+    .await?;
+    Ok(UnregisteredBytes {
+        bytes: row.get("bytes"),
+        first: row.get("first_at"),
+        last: row.get("last_at"),
+    })
+}
+
+/// 判据是**必须为 0**。理由里带上时间范围：它是判断"还在漏"还是"已经修好"的唯一线索。
+///
+/// 取 `Result` 而不是 `&UnregisteredBytes`：**查询失败是"判不了"，不是"不干净"**，
+/// 而这条性质要能在没有库的情况下验证（写成 `&UnregisteredBytes` 就只能靠真库用例，
+/// 而常规那一轮根本不跑真库用例）。
+fn unregistered_bytes_verdict(
+    found: Result<UnregisteredBytes, sqlx_core::error::Error>,
+) -> Verdict {
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            return Verdict::unavailable(format!(
+                "窗口内未登记的 system 正文字节这一轮判不了：{error}"
+            ));
+        }
+    };
+    let found = &found;
+    if found.bytes <= 0 {
+        return Verdict::Pass;
+    }
+    // **时间写 UTC 并标出来**，不写本地时间：库里存的是 UTC，日志与 `psql` 显示的是
+    // 服务器本地时间，两边差 8 小时。写本地时间会让断言依赖跑测试那台机器的时区
+    // （CI 是 UTC，服务器是 CST），而"哪台机器上跑"不该改变一条判定的文案。
+    let when = match (found.first, found.last) {
+        (Some(first), Some(last)) if first == last => {
+            format!("，只有一条，{} UTC", first.format("%m-%d %H:%M"))
+        }
+        (Some(first), Some(last)) => format!(
+            "，最早 {} UTC、最近 {} UTC",
+            first.format("%m-%d %H:%M"),
+            last.format("%m-%d %H:%M")
+        ),
+        _ => "（读不到发生时间）".to_owned(),
+    };
+    Verdict::Fail {
+        reason: format!(
+            "窗口内未登记的 system 正文字节应为 0，实际 {}{when}。\
+             这是**写入当时**的分类结果：补登记之后新请求是 0，但旧行会在窗口里\
+             留到过期——先看时间范围，再判断是不是还在漏",
+            found.bytes
+        ),
+    }
 }
 
 /// 窗口内出现过的承载点标签。
@@ -145,27 +231,13 @@ async fn observed_carriers(
     Ok(labels.into_iter().collect())
 }
 
-/// 把一次计数结果折成判定：**查询失败是"判不了"，不是"不干净"**。
-fn from_count(result: Result<i64, sqlx_core::error::Error>, subject: &str) -> Verdict {
-    match result {
-        Ok(count) if count < 0 => {
-            Verdict::unavailable(format!("{subject}的计数是负数（{count}），计数接口不可信"))
-        }
-        Ok(count) => invariant_count_is_zero(subject, u64::try_from(count).unwrap_or(u64::MAX)),
-        Err(error) => Verdict::unavailable(format!("{subject}这一轮判不了：{error}")),
-    }
-}
-
 /// 跑一轮：窗口内的两个判定。
 pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(VerifierSpec, Verdict)> {
     let since = now - Duration::days(WINDOW_DAYS);
     let mut outcomes: BTreeMap<String, Verdict> = BTreeMap::new();
     outcomes.insert(
         NO_UNREGISTERED_SYSTEM_TEXT.to_owned(),
-        from_count(
-            unregistered_system_bytes(pool, since).await,
-            "窗口内未登记的 system 正文字节",
-        ),
+        unregistered_bytes_verdict(unregistered_system_bytes(pool, since).await),
     );
     outcomes.insert(
         NO_NEW_CARRIER.to_owned(),
@@ -228,6 +300,107 @@ pub(super) async fn retirement_progress(
 
 #[cfg(test)]
 mod tests {
+    /// **一次已经修好的旧漏，和"现在还在漏"必须分得开。**
+    ///
+    /// 判据落在时间范围上：补登记之后闸门还会红 7 天（旧行没出窗口），
+    /// 而只报一个总数时，那 7 天看起来就像还在漏。
+    #[test]
+    fn the_reason_says_when_the_unregistered_text_happened() {
+        assert_eq!(
+            unregistered_bytes_verdict(Ok(UnregisteredBytes {
+                bytes: 0,
+                first: None,
+                last: None
+            })),
+            Verdict::Pass
+        );
+        let span = unregistered_bytes_verdict(Ok(UnregisteredBytes {
+            bytes: 5155,
+            first: Some(
+                DateTime::parse_from_rfc3339("2026-09-20T11:50:54Z")
+                    .expect("固定时间")
+                    .to_utc(),
+            ),
+            last: Some(
+                DateTime::parse_from_rfc3339("2026-09-20T11:51:33Z")
+                    .expect("固定时间")
+                    .to_utc(),
+            ),
+        }));
+        match span {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("5155"), "总数要在：{reason}");
+                assert!(
+                    reason.contains("09-20 11:50 UTC") && reason.contains("09-20 11:51 UTC"),
+                    "两头的时间都要在（UTC 并标明），否则分不出是不是还在漏：{reason}"
+                );
+                assert!(
+                    reason.contains("旧行会在窗口里留到过期"),
+                    "要说清这个数是历史事实：{reason}"
+                );
+            }
+            other => panic!("有未登记正文必须红，实际 {other:?}"),
+        }
+        // 只有一条时用单数说法，不要写出"最早…最近…"这种看着像多点漏的话。
+        match unregistered_bytes_verdict(Ok(UnregisteredBytes {
+            bytes: 42,
+            first: Some(
+                DateTime::parse_from_rfc3339("2026-09-20T11:50:54Z")
+                    .expect("固定时间")
+                    .to_utc(),
+            ),
+            last: Some(
+                DateTime::parse_from_rfc3339("2026-09-20T11:50:54Z")
+                    .expect("固定时间")
+                    .to_utc(),
+            ),
+        })) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("只有一条"), "一条就别说成一段：{reason}")
+            }
+            other => panic!("必须红，实际 {other:?}"),
+        }
+    }
+
+    /// **账本与允许清单必须覆盖工具轮那 13 段正文。**
+    ///
+    /// 这是本轮补的那道网：那 13 段原先写在 `instruction_for_native` 的函数体里，
+    /// 账本没登记、CI 脚本也扫不到，于是零提示词闸门在**每一条真实请求**上都是红的
+    /// （实测 1690 / 1667 / 1798 字节没人认领，而排查的人只能靠字节数猜）。
+    ///
+    /// 三个断言各挡一件事：
+    /// 1. 表里每一段都被账本**完整覆盖**（不是"包含"，是按区间并集算下来 0 未识别字节）；
+    /// 2. 账本里每个承载点都在允许清单里（登记了却忘了加清单，`no_new_carrier` 会红）；
+    /// 3. 允许清单里每一条都在账本里（清单里留着已经删掉的标签，会让退役进度说谎）。
+    #[test]
+    fn every_native_tool_instruction_is_registered_and_allowed() {
+        let catalogue = crate::yunxi::core_model::host_instruction_catalogue();
+        let allowlist = allowlist();
+        for text in crate::model::tool_access::NATIVE_TOOL_INSTRUCTIONS {
+            let (labels, uncovered) = crate::yunxi::wire_audit::classify(text, catalogue);
+            assert!(
+                !labels.is_empty(),
+                "这段正文没有任何承载点认领：{}…",
+                text.chars().take(30).collect::<String>()
+            );
+            assert_eq!(
+                uncovered,
+                0,
+                "这段正文有 {uncovered} 字节没人认领（认到的标签：{labels:?}）：{}…",
+                text.chars().take(30).collect::<String>()
+            );
+            for label in labels {
+                assert!(
+                    allowlist.contains(label),
+                    "账本登记了 {label}，允许清单里没有它"
+                );
+            }
+        }
+        // 账本与允许清单的**一一对应**由既有的 `the_allowlist_matches_the_catalogue`
+        // 与 `the_allowlist_starts_full_and_only_shrinks` 守着（实测：删掉账本里
+        // 任意一条，那两条会红），这里不重复断言。
+    }
+
     use super::super::core_model;
     use super::*;
 
@@ -272,10 +445,8 @@ mod tests {
 
     #[test]
     fn a_failed_read_is_inconclusive_not_fail() {
-        let verdict = from_count(
-            Err(sqlx_core::error::Error::Protocol("boom".to_owned())),
-            "窗口内未登记的 system 正文字节",
-        );
+        let verdict =
+            unregistered_bytes_verdict(Err(sqlx_core::error::Error::Protocol("boom".to_owned())));
         assert_eq!(verdict.as_str(), "inconclusive");
         assert!(!verdict.passed());
     }
