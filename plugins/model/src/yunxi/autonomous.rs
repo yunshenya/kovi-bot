@@ -469,6 +469,47 @@ pub(crate) fn record_outbound_with_directive(
 /// routing context captured with that claim. The scheduler calls this
 /// frequently, but the registry itself remains the single concurrency
 /// boundary when multiple background tasks wake together.
+/// **为什么没有可聊的会话**——给自主循环的日志用。
+///
+/// # 为什么需要它
+///
+/// 2026-09-20 查出来：这条循环**每 3 秒跑一次、闲置 30~45 秒就算"该说了"、
+/// 开了好几个小时，一次都没触发**，而**日志里一条痕迹都没有**
+/// （`claim_due_with_context` 返回 `None` 时是静默 `return`）。
+/// 于是"它到底跑没跑、卡在哪一步"只能靠读代码猜。
+///
+/// 返回的是**状态**（登记了几个会话、各卡在哪个条件上），调用方只在
+/// **它变化时**才打日志——3 秒一次循环，每次都打就是每小时 1200 行，
+/// 那种日志等于没有。
+pub(crate) fn registry_state_summary(config: &ProactiveConfig, now: DateTime<Utc>) -> String {
+    if !config.autonomous_conversation_enabled() {
+        return "自主会话：**配置关闭**".to_owned();
+    }
+    let Ok(registry) = REGISTRY.lock() else {
+        return "自主会话：登记表拿不到锁".to_owned();
+    };
+    let policy = autonomy_policy(config);
+    let total = registry.entries.len();
+    let (mut in_flight, mut backing_off, mut suspended, mut not_due, mut due) = (0, 0, 0, 0, 0);
+    for entry in registry.entries.values() {
+        if entry.in_flight_since.is_some() {
+            in_flight += 1;
+        } else if entry.retry_after.is_some_and(|at| Instant::now() < at) {
+            backing_off += 1;
+        } else if entry.suspended {
+            suspended += 1;
+        } else if entry.lifecycle.autonomous_due(now, policy).is_ok_and(|d| d) {
+            due += 1;
+        } else {
+            not_due += 1;
+        }
+    }
+    format!(
+        "自主会话：登记 {total} 个会话；到期 {due}、未到期 {not_due}、在飞 {in_flight}、\
+         退避 {backing_off}、挂起 {suspended}"
+    )
+}
+
 pub(crate) fn claim_due_with_context(
     config: &ProactiveConfig,
     now: DateTime<Utc>,

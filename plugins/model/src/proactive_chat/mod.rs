@@ -451,6 +451,14 @@ impl ProactiveChatManager {
         let Some(claim) =
             yunxi::autonomous::claim_due_with_context(proactive_config, chrono::Utc::now())
         else {
+            // **没claim到也要说话。** 这条循环 2026-09-20 被查出"每 3 秒跑一次、
+            // 开了几小时一次没触发、日志里一条痕迹都没有"——静默 `return` 是根因。
+            // 现在把**状态**报出来，而且**只在状态变化时**报：3 秒一次循环，
+            // 每次都打就是每小时 1200 行，那种日志等于没有。
+            report_autonomous_state_change(yunxi::autonomous::registry_state_summary(
+                proactive_config,
+                chrono::Utc::now(),
+            ));
             return;
         };
         // 群聊自主续聊与随机主动消息共用同一条"在场"要求：群里确实有人在聊天
@@ -1426,8 +1434,56 @@ enum ChatTarget {
     None,
 }
 
+/// 上一次报过的自主循环状态。只在**变化时**打日志。
+static LAST_AUTONOMOUS_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 状态没变就不打——见 `run_autonomous_conversation_tick` 里那段说明。
+fn report_autonomous_state_change(state: String) {
+    let mut last = LAST_AUTONOMOUS_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if note_state_change(&mut last, &state) {
+        kovi::log::info!("{state}");
+    }
+}
+
+/// 去重那一步**抽成纯函数**：它拿 `&mut String` 而不是读那个进程级静态量，
+/// 于是用例不必碰全局状态——否则又是一处"两个用例抢同一份全局"的坑
+/// （世界模型那边已经踩过两次）。
+///
+/// 返回"要不要打"。
+fn note_state_change(last: &mut String, state: &str) -> bool {
+    if last == state {
+        return false;
+    }
+    last.clear();
+    last.push_str(state);
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use super::note_state_change;
+
+    /// **状态没变就不打日志。**
+    ///
+    /// 这条循环每 3 秒跑一次，每次都打就是每小时 1200 行——那样等于没有日志，
+    /// 而这一整块东西存在的理由恰恰是"她从不主动开口"查不动。
+    /// 所以"只在变化时打"是它的核心行为，不是优化。
+    #[test]
+    fn the_autonomous_state_is_only_reported_when_it_changes() {
+        let mut last = String::new();
+        // 第一次：空 → 有内容，要打
+        assert!(note_state_change(&mut last, "登记 2 个会话；到期 0"));
+        assert_eq!(last, "登记 2 个会话；到期 0");
+        // 同样的状态：不打
+        assert!(!note_state_change(&mut last, "登记 2 个会话；到期 0"));
+        // 状态变了（比如终于到期了一个）：打
+        assert!(note_state_change(&mut last, "登记 2 个会话；到期 1"));
+        assert_eq!(last, "登记 2 个会话；到期 1");
+        // 变回去也算变化——不然"来回摆"的两种状态只会报一次
+        assert!(note_state_change(&mut last, "登记 2 个会话；到期 0"));
+    }
     use super::{
         MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
         ReachOutLanding, reach_out_delivery, remember_pending_reach_out, take_pending_reach_out,
