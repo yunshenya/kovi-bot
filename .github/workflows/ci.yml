@@ -316,6 +316,12 @@ jobs:
       # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
       # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
       # 级联与判定都只在真库上成立，单测看不见，所以必须逐条按名字跑。
+      # 漏登记 system 正文犯过三次（三段生成式正文、工具轮两段）：后果不是崩溃，
+      # 而是请求审计把它算成"没人认领的 system 正文"——假告警，而假告警会让
+      # 人不再相信那道门。这条只承诺窄但真的一句：新提的指令常量不会漏登记。
+      - name: Check instruction catalogue covers every instruction constant
+        run: python3 scripts/ci-check-instruction-catalogue.py
+
       - name: Run P0 ledger and verifier gate integration tests
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
