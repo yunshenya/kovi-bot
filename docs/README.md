@@ -5,7 +5,7 @@
 **契约是代码**：`crates/yunxi-core/src`（109 文件 / 96,038 行）与 `plugins/model/src`（150 文件 /
 157,061 行）。这里的文档是某一时刻的快照、某一轮的设计意图，或某个专题的记录。
 
-> **2026-09-20 目标升级：** 用户给出新的总目标——**她不是一个 agent，而是一个"人"**：
+> **2026-09-20 目标升级（同日按用户口径改为"重新构思"）：** 用户给出新的总目标——**她不是一个 agent，而是一个"人"**：
 > 自己学、学到了真的用得上、能持续做事，**运行时没有提示词（行为全部训进权重）**，
 > 而且**越自由越好**。落地架构、选型与分阶段路线见
 > [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)；
@@ -98,9 +98,10 @@
 **评测与验收协议（P0 交付物）**：[`yunxi-eval-protocol.md`](yunxi-eval-protocol.md)
 ——指标定义、成对门禁、隐藏考试集、裁判纪律、回放字段（含 propensity）、漂移探针与变异测试清单。
 
-**目标升级后的主方案（2026-09-20）**： [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)
-——本地 3–4B 承担决策/工具/风格、云端保留事实与推理、运行时零提示词（五类允许条件 + 一条哈希锚点）、
-验证器优先的终身学习闭环、三个起步自主任务域、以及"自由最大化但不开放元控制与自我部署"的边界表。
+**目标升级后的主方案（2026-09-20，重新构思）**： [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)
+——**按用户口径重写为"从零重新构思她应该是什么"**，不是迁移计划：七个一等对象（Self / State / Memory /
+Skills / Actions / Heartbeat / Ledger）、六条设计公理、保留·重写·丢弃三张清单、依赖顺序的六步构建、
+本地 3–4B + 零提示词允许清单 + 验证器优先的学习闭环 + 自由边界表。
 
 Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核实：core 下 13 个目录、
 `lib.rs` 22 个模块，没有 cortex）——本方案是计划，不是现状。
