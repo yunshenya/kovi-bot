@@ -87,7 +87,10 @@ PY
 # ── 2. 服务与就绪探针 ───────────────────────────────────────────────────────
 port="${PROBE_PORT:-8791}"
 echo "== llama-server（端口 ${port}，ctx 4096，parallel 1，ngl ${ngl_label}）=="
-llama-server -m "$model" -c 4096 --parallel 1 -t "$threads" ${ngl_args[@]+"${ngl_args[@]}"} --port "$port" \
+# 思考**必须在服务端关**（`--reasoning off`）：思考模型的 reasoning 会吃掉 max_tokens，
+# 可见正文可能是空的——宿主那侧表现为"她没说话"，而且不报错。
+llama-server -m "$model" -c 4096 --parallel 1 -t "$threads" ${ngl_args[@]+"${ngl_args[@]}"} \
+    --reasoning off --port "$port" \
     >"$out_dir/server.log" 2>&1 &
 server_pid=$!
 # 无论怎么退出都要收尸，否则端口会一直被占。
@@ -124,13 +127,78 @@ text = (payload.get("content") or "").strip().replace("\n", " ")[:60]
 print(f"  真实生成成功，墙钟 {sys.argv[2]} s，首字 {timings.get('prompt_ms', 0):.0f} ms，"
       f"decode {timings.get('predicted_per_second', 0):.1f} tok/s")
 print(f"  输出: {text!r}")
+# **可见正文为空是故障，不是"模型不想说"**：思考被算进预算时就会这样。
+if not text:
+    print("  ! 可见正文为空：多半是思考没关（服务端加 --chat-template-kwargs "
+          "\'{\"enable_thinking\":false}\'），或 max_tokens 太小全被 reasoning 吃掉。")
+    sys.exit(3)
 PY
 echo "  生成一次后 RSS = $((rss_after / 1024)) MiB（这才是常驻量，不是日志里的预留量）"
 if [[ "$rss_before" -gt "$((model_bytes / 1024 * 8 / 10))" ]]; then
     echo "  注：本版 llama-server 在 /health 时权重已就位（不是懒加载）；换版本要重测这条，别假定。"
 fi
 
-# ── 3. 报告 ─────────────────────────────────────────────────────────────────
+# ── 3. OpenAI 兼容性：用**仓库真实发的调用形状**打一次 ─────────────────────
+#
+# 这条决定"换本地大脑"是改配置还是要写引擎：宿主走的是 OpenAI 兼容的
+# `chat/completions`，带 `tools`（原生 function-calling）与 `stream: true`。
+# 本地服务吃不下这个形状，前面测的吞吐就没有意义。
+echo "== OpenAI 兼容性（tools + stream）=="
+cat >"$out_dir/chat_request.json" <<'JSON'
+{
+  "model": "local",
+  "messages": [
+    {"role": "system", "content": "你可以调用工具。"},
+    {"role": "user", "content": "现在几点了？用工具查。"}
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_time",
+        "description": "查询当前时间",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "max_tokens": 64,
+  "stream": false
+}
+JSON
+curl -fsS "http://127.0.0.1:${port}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    --data-binary "@$out_dir/chat_request.json" >"$out_dir/chat_response.json"
+python3 - "$out_dir/chat_response.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+choice = (payload.get("choices") or [{}])[0]
+message = choice.get("message") or {}
+calls = message.get("tool_calls") or []
+text = (message.get("content") or "").strip().replace("\n", " ")
+if calls:
+    name = (calls[0].get("function") or {}).get("name", "?")
+    print(f"  ✓ 工具调用：{name}（OpenAI 兼容的 tool_calls）")
+else:
+    print(f"  · 未触发工具调用，返回正文：{text[:60]!r}")
+    print("    （模型可以不调工具；这条只证明**协议可用**，不证明它一定会调）")
+PY
+
+# 流式：宿主是 stream:true，SSE 解析在它那一侧，这里只确认服务会推分片。
+python3 - "$out_dir/chat_request.json" "$out_dir/stream_request.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["stream"] = True
+del body["tools"]
+del body["tool_choice"]
+json.dump(body, open(sys.argv[2], "w"))
+PY
+stream_chunks="$(curl -fsS -N "http://127.0.0.1:${port}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    --data-binary "@$out_dir/stream_request.json" | grep -c '^data: ' || true)"
+echo "  SSE 分片数：${stream_chunks}（>1 即流式可用）"
+
+# ── 4. 报告 ─────────────────────────────────────────────────────────────────
 {
     echo "# 本地模型探针报告"
     echo
@@ -164,11 +232,18 @@ PY
     echo "> \`-ngl 0\`（纯 CPU）时权重可能另有一份 repack 副本，RSS 会显著大于文件大小——"
     echo "> 云端按内存定容时**必须**用 CPU 档的数，不能用 GPU 档的。"
     echo
+    echo "## OpenAI 兼容性"
+    echo
+    echo "- 端点：\`/v1/chat/completions\`（仓库走的就是这条）"
+    echo "- 工具调用（\`tools\` + \`tool_choice:auto\`）：见 \`$out_dir/chat_response.json\`"
+    echo "- 流式（\`stream:true\`）：SSE 分片 ${stream_chunks} 个"
+    echo
     echo "## 原始产物"
     echo
     echo "- \`$bench_json\`"
     echo "- \`$out_dir/completion.json\`（含 timings）"
     echo "- \`$out_dir/server.log\`"
+    echo "- \`$out_dir/chat_request.json\` / \`$out_dir/chat_response.json\`（兼容性取证）"
 } >"$report"
 
 echo "== 探针完成 =="

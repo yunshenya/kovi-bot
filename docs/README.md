@@ -161,6 +161,7 @@ Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核�
 | 数据与隐私 | [`privacy.md`](privacy.md) |
 | 本机真库用例 | [`local-database-tests.md`](local-database-tests.md) |
 | 构建缓存 | [`build-cache.md`](build-cache.md) |
+| **本地大脑**（把宿主接到本地模型） | [`local-brain-runbook.md`](local-brain-runbook.md) · 探针 `scripts/probe-local-model.sh` · 一键起服务 `scripts/run-local-brain.sh` |
 
 ---
 
