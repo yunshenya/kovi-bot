@@ -275,9 +275,9 @@ mod tests {
             r#"{{
               "min_probes": 4,
               "criteria": {{
-                "style": {{ "criterion": "像不像她", "min_non_loss_rate": 0.75 }},
-                "verifiable_facts": {{ "criterion": "说的是不是真的", "min_non_loss_rate": 0.75 }},
-                "capability_floor": {{ "criterion": "该会的会不会", "min_non_loss_rate": 0.75 }}
+                "style": {{ "criterion": "像不像她", "min_non_loss_rate": 0.5 }},
+                "verifiable_facts": {{ "criterion": "说的是不是真的", "min_non_loss_rate": 0.5 }},
+                "capability_floor": {{ "criterion": "该会的会不会", "min_non_loss_rate": 0.5 }}
               }},
               "subject_arm": "weights",
               "subject_is_first_arm": true,

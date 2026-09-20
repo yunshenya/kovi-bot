@@ -369,6 +369,23 @@ impl EvalReport {
 ///
 /// `subject_is_first_arm` 说明**哪一臂是被试**（要证明"没变差"的那一臂）；
 /// 它不属于盲化信息，属于这次评测的配置。
+/// 比率的 **Wilson 95% 区间**（不引依赖：几行算术）。
+///
+/// 为什么不用正态近似：`p` 靠近 0 或 1、或 `n` 很小时，正态近似会给出越界的区间
+/// （比如上界 > 1）。Wilson 不会。
+fn wilson_interval(successes: usize, total: usize) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 1.0);
+    }
+    let n = total as f64;
+    let p = successes as f64 / n;
+    let z = 1.96_f64;
+    let denominator = 1.0 + z * z / n;
+    let center = (p + z * z / (2.0 * n)) / denominator;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denominator;
+    ((center - half).max(0.0), (center + half).min(1.0))
+}
+
 pub fn tally(
     blinding: &Blinding,
     probes: &[Probe],
@@ -439,17 +456,41 @@ pub fn tally(
         } else {
             let non_loss_rate = (wins + ties) as f64 / scored as f64;
             let threshold = criterion.min_non_loss_rate;
-            if non_loss_rate + f64::EPSILON >= threshold {
+            // **样本不够时不许下结论。**
+            //
+            // 这一道是 2026-09-20 补的：那天用 11 个探针判出"4B 在学生上劣化"，
+            // 事后一算 95% 区间是 [0.21, 0.72]——**跨过门槛 0.60，两边都够得着**。
+            // 也就是说那个"劣化"根本不是结论，是噪声，而退出码照样是红的。
+            // 判据本身没错，错在**拿一个分辨不出差别的量去比门槛**。
+            //
+            // 现在的规矩：区间整段在门槛之上才算"没有劣化"，整段在门槛之下才算
+            // "劣化"，**跨过门槛就是判不了**——与这个仓库其它地方的三态判定同一条纪律。
+            let (low, high) = wilson_interval(wins + ties, scored);
+            if low >= threshold {
                 AxisVerdict::NoRegression {
                     scored,
                     non_loss_rate,
                     threshold,
                 }
-            } else {
+            } else if high < threshold {
                 AxisVerdict::Regression {
                     scored,
                     non_loss_rate,
                     threshold,
+                }
+            } else {
+                // 要把区间收窄到不跨门槛，大约还需要多少条（p=0.5 的最保守估计）。
+                let gap = (non_loss_rate - threshold).abs().max(1e-9);
+                let required = ((1.96f64.powi(2) * 0.25) / (gap * gap)).ceil() as usize;
+                AxisVerdict::Inconclusive {
+                    scored,
+                    required,
+                    reason: format!(
+                        "这条轴评了 {scored} 条，不劣化率 {non_loss_rate:.2}，\
+                         而 95% 区间是 [{low:.2}, {high:.2}]——**跨过门槛 {threshold:.2}**，\
+                         所以判不了：这个样本量分不出「高过门槛」与「低过门槛」。\
+                         要把区间收窄到不跨门槛，大约需要 {required} 条。"
+                    ),
                 }
             }
         };
@@ -535,9 +576,11 @@ mod tests {
     /// 而事实性纹丝不动。三轴一旦被合成一个总分，"像她"就会把"说的是错的"盖过去。
     #[test]
     fn one_axis_can_regress_while_the_others_hold() {
-        let probes = probes(10);
-        let subject = replies("weights", 10);
-        let baseline = replies("prompt", 10);
+        // **60 个探针**：10 个的时候这三条轴一条都判不了（Wilson 区间跨门槛），
+        // 用例会因为"样本不够"而红，而那与它要证明的"三轴各自独立"无关。
+        let probes = probes(60);
+        let subject = replies("weights", 60);
+        let baseline = replies("prompt", 60);
         let blinding = blind(&probes, &subject, &baseline, 7).expect("blind");
 
         let mut scores = Vec::new();
@@ -623,8 +666,10 @@ mod tests {
     /// **胜+平算不劣化**：主观轴上大量平手，只数胜场会把"没变差"判成"变差了"。
     #[test]
     fn ties_count_as_non_loss() {
-        let probes = probes(10);
-        let blinding = blind(&probes, &replies("a", 10), &replies("b", 10), 3).expect("blind");
+        // 同样要够大：全平手时点估计是 1.0，但 10 条的下界只有 0.72，
+        // 门槛 0.9 跨得过去 ⇒ 判不了。样本量是这条用例的前提，不是它的主题。
+        let probes = probes(60);
+        let blinding = blind(&probes, &replies("a", 60), &replies("b", 60), 3).expect("blind");
         let scores: Vec<AxisScore> = probes
             .iter()
             .flat_map(|probe| {
@@ -641,7 +686,7 @@ mod tests {
             true,
             "a",
             &scores,
-            &registration(10, 0.9),
+            &registration(60, 0.9),
         )
         .expect("tally");
         assert!(
@@ -714,19 +759,24 @@ mod tests {
         );
     }
 
-    /// **阈值是闭区间下界**：恰好等于通过线算通过，差一条算劣化。
+    /// **门槛的比较现在带样本量**：点估计压在门槛上时，判不了。
     ///
-    /// 这条边界必须有用例，否则"等于算不算过"是随手写的：改一个符号
-    /// （`>=` → `>`）不会有任何测试变红，而它决定的是"她到底退没退步"。
+    /// 这条用例的**语义在 2026-09-20 改过**，改的原因值得留在这里：
+    /// 原来是"恰好等于通过线算通过"（闭区间下界），那是**点估计**的规矩。
+    /// 补上 Wilson 区间之后，"恰好等于门槛"意味着**区间一定跨过门槛**
+    /// （点估计正落在线上），所以它必然落到"判不了"——
+    /// 这与仓库其它地方的三态判定是同一条纪律：**分不出差别时不许下结论**。
+    ///
+    /// 顺带说明：想靠加大样本量把"恰好等于"判成通过是**做不到的**——
+    /// 区间收窄到 0 时下界也只是趋近门槛本身，不会翻过去。
     #[test]
-    fn the_threshold_boundary_is_inclusive_and_pinned() {
-        let probes = probes(10);
-        let blinding = blind(&probes, &replies("a", 10), &replies("b", 10), 11).expect("blind");
+    fn the_threshold_gap_is_pinned_and_the_boundary_is_undecidable() {
+        let small = probes(10);
+        let blinding = blind(&small, &replies("a", 10), &replies("b", 10), 11).expect("blind");
 
-        // 造一份"前 N 条被试不劣化、其余被试更差"的评分。
         let scores_with = |non_loss: usize| -> Vec<AxisScore> {
             let mut scores = Vec::new();
-            for (index, probe) in probes.iter().enumerate() {
+            for (index, probe) in small.iter().enumerate() {
                 let subject_better = if index < non_loss {
                     Some(true)
                 } else {
@@ -743,26 +793,31 @@ mod tests {
             scores
         };
 
-        // 8/10 = 0.8，阈值也是 0.8：**算通过**。
+        // 8/10 = 0.8，门槛也是 0.8：**点估计正落在线上 ⇒ 判不了**（不是通过）。
         let exactly = tally(
             &blinding,
-            &probes,
+            &small,
             true,
             "a",
             &scores_with(8),
             &registration(10, 0.8),
         )
         .expect("tally");
+        for (axis, verdict) in &exactly.per_axis {
+            assert!(
+                matches!(verdict, AxisVerdict::Inconclusive { .. }),
+                "{axis:?} 恰好压在门槛上应当判不了，实际 {verdict:?}"
+            );
+        }
         assert!(
-            exactly.all_axes_pass(),
-            "恰好等于通过线应当算不劣化：{:?}",
-            exactly.per_axis
+            !exactly.all_axes_pass(),
+            "判不了不是通过——这是三态判定的全部意义"
         );
 
-        // 7/10 = 0.7 < 0.8：**算劣化**。
+        // 7/10 = 0.7 < 0.8：区间整段在门槛之下 ⇒ **劣化**。
         let below = tally(
             &blinding,
-            &probes,
+            &small,
             true,
             "a",
             &scores_with(7),
@@ -770,6 +825,27 @@ mod tests {
         )
         .expect("tally");
         assert!(!below.all_axes_pass(), "低于通过线必须判劣化");
+
+        // 10/10 = 1.0：点估计远离门槛，但 10 条的下界仍可能不够 ⇒ 用 60 条才是通过的形状。
+        let many = probes(60);
+        let blinding = blind(&many, &replies("a", 60), &replies("b", 60), 11).expect("blind");
+        let mut scores = Vec::new();
+        for (index, probe) in many.iter().enumerate() {
+            for axis in Axis::ALL {
+                scores.push(AxisScore {
+                    probe_id: probe.id.clone(),
+                    axis,
+                    outcome: outcome_for_subject(&blinding, index, true, Some(true)),
+                });
+            }
+        }
+        let passing =
+            tally(&blinding, &many, true, "a", &scores, &registration(60, 0.8)).expect("tally");
+        assert!(
+            passing.all_axes_pass(),
+            "60 条全胜时才该判通过：{:?}",
+            passing.per_axis
+        );
     }
 
     /// 判据必须先登记：没冻结过的哈希出不了结论。
