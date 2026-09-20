@@ -1223,14 +1223,19 @@ async fn main() {
                         log_gate_alerts(&alerts, recorded);
                         // 进度按 INFO 报：退役到零不做成门禁（长期红着的门等于没人看的门）。
                         // `None` = 这一窗口没有请求，进度无从谈起——**不能报成"全部退役"**。
+                        // **措辞只许说"不在场"，不许说"已退役"。**
+                        // "不在场"有两种原因：退役，**或者那条路径压根没跑**（§9.50 踩过：
+                        // 报"已退役 25 项"而实际退役 0 项，名单里躺着自主回合专用的承载点，
+                        // 而自主回合那次从没跑过）。真退役要等一张"承载点 ↔ 所属路径"的表。
                         match retired {
-                            Some(retired) if !retired.is_empty() => println!(
-                                "[INFO] 指令承载点已退役 {} 项：{}",
-                                retired.len(),
-                                retired.join("、")
+                            Some(absent) if !absent.is_empty() => println!(
+                                "[INFO] 指令承载点：{} 项在窗口内没出现（**不等于已退役**——\
+                                 也可能只是那条路径没跑）：{}",
+                                absent.len(),
+                                absent.join("、")
                             ),
                             Some(_) => {}
-                            None => println!("[INFO] 零提示词闸门：窗口内没有请求，退役进度未知"),
+                            None => println!("[INFO] 零提示词闸门：窗口内没有请求，进度未知"),
                         }
                     }
                     Err(error) => eprintln!("[WARN] 零提示词闸门判定失败: {error}"),

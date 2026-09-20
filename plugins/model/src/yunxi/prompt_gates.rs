@@ -277,13 +277,23 @@ async fn requests_in_window(
     .await
 }
 
-/// **退役进度**：允许清单里已经不在场的有哪些。报数用，不是判据。
+/// **允许清单里这一窗口没出现的承载点**。报数用，不是判据。
 ///
-/// 返回 `None` 表示**这一窗口没有请求，进度无从谈起**——这一条是必须的：
-/// "不在场"有两种原因，**退役**和**没数据**。停一周生产会让全部承载点都"不在场"，
-/// 把它报成"33 项已退役"是彻头彻尾的假进度，而且方向正好相反
-/// （真出事的时候看起来最像成功）。
-pub(super) async fn retirement_progress(
+/// # 它算的**不是**"已退役"（2026-09-21 改名，原名 `retirement_progress`）
+///
+/// "不在场"有**两种**原因，而原实现只挡住了第一种：
+///
+/// 1. **没数据**——窗口里一个请求都没有。停一周生产会让全部承载点都"不在场"，
+///    报成"全部已退役"是假进度，而且方向正好相反（真出事时看起来最像成功）。
+///    这一条从一开始就挡住了：返回 `None`。
+/// 2. **那条路径压根没跑**——只在工具轮出现的承载点，在没有工具轮的窗口里
+///    当然"不在场"。**这一条没挡住**，真机上因此报过"已退役 25 项"而实际退役 0 项
+///    （§9.50：名单里躺着 `core_autonomous_plain_turn`，而自主回合那次从没跑过）。
+///
+/// 要真判"退役"，得能区分"路径跑过而它没出现"与"路径没跑"，
+/// 而那需要一张**承载点 ↔ 所属路径**的表——**现在不存在**。
+/// 所以这个函数只报"不在场"，措辞上也只许叫"不在场"。
+pub(super) async fn absent_carriers(
     pool: &PgPool,
     now: DateTime<Utc>,
 ) -> Result<Option<Vec<String>>, sqlx_core::error::Error> {
@@ -293,12 +303,12 @@ pub(super) async fn retirement_progress(
     }
     let observed = observed_carriers(pool, since).await?;
     let allowlist = allowlist();
-    let mut retired: Vec<String> = yunxi_core::verifier::retired_from(&allowlist, &observed)
+    let mut absent: Vec<String> = yunxi_core::verifier::retired_from(&allowlist, &observed)
         .into_iter()
         .map(str::to_owned)
         .collect();
-    retired.sort();
-    Ok(Some(retired))
+    absent.sort();
+    Ok(Some(absent))
 }
 
 #[cfg(test)]
@@ -545,7 +555,7 @@ mod tests {
                 assert_eq!(gate(&clean, NO_UNREGISTERED_SYSTEM_TEXT), Verdict::Pass);
                 assert_eq!(gate(&clean, NO_NEW_CARRIER), Verdict::Pass);
                 assert_eq!(
-                    retirement_progress(&pool, now).await.expect("progress"),
+                    absent_carriers(&pool, now).await.expect("progress"),
                     None,
                     "窗口内没有请求时进度必须是**未知**，不是'全部已退役'"
                 );
@@ -587,17 +597,18 @@ mod tests {
                     Verdict::Pass,
                     "人格那条不算未识别"
                 );
-                // 进度与在场集合必须**互补**：清单 = 在场 ∪ 已退役，且两边不交。
+                // 不在场的集合与在场集合必须**互补**：清单 = 在场 ∪ 不在场，且两边不交。
+                // （**别把"不在场"读成"已退役"**——见 `absent_carriers` 的文档。）
                 let observed_now: BTreeSet<String> =
                     in_list.known_instructions.iter().cloned().collect();
-                let progress = retirement_progress(&pool, now)
+                let progress = absent_carriers(&pool, now)
                     .await
                     .expect("progress")
                     .expect("窗口内有请求，进度必须是个集合");
                 let progress_set: BTreeSet<String> = progress.iter().cloned().collect();
                 assert!(
                     progress_set.is_disjoint(&observed_now),
-                    "在产的承载点不能同时算作已退役"
+                    "在产的承载点不能同时算作不在场"
                 );
                 assert_eq!(
                     progress_set.union(&observed_now).count(),

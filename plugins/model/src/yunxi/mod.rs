@@ -1896,7 +1896,7 @@ pub(crate) async fn record_hygiene_verdicts()
 
 /// 跑一轮零提示词闸门（计划 §6 / 第 2 步）。维护轮调用。
 ///
-/// 返回 `(落库行数, 没通过的判定, 已退役的承载点)`——第三个是**进度**不是判据，
+/// 返回 `(落库行数, 没通过的判定, **不在场的承载点**)`——第三个是**进度**不是判据，
 /// 由调用方按 INFO 报出来：退役每推进一步，这个数就该变大。
 pub(crate) async fn record_prompt_verdicts()
 -> Result<(u64, Vec<verifier_store::GateAlert>, Option<Vec<String>>), String> {
@@ -1907,12 +1907,12 @@ pub(crate) async fn record_prompt_verdicts()
     let verdicts = prompt_gates::verdicts(pool, now).await;
     // 进度读失败（或窗口内没有请求）不该让判定失败：判据已经拿到了，
     // 缺的只是一个数字。`None` = 这一窗口没有请求，进度无从谈起。
-    let retired = prompt_gates::retirement_progress(pool, now)
+    let absent = prompt_gates::absent_carriers(pool, now)
         .await
         .ok()
         .flatten();
     let (recorded, alerts) = record_gate_run(verdicts, "零提示词").await?;
-    Ok((recorded, alerts, retired))
+    Ok((recorded, alerts, absent))
 }
 
 /// Remove the canonical Core person and all QQ direct conversations belonging
