@@ -20,7 +20,11 @@ const MAX_SEMANTIC_OUTPUT_TOKENS: u32 = 420;
 const MAX_CONTEXT_CHARS: usize = 6_000;
 const MAX_LIST_ITEMS: usize = 6;
 const MAX_LIST_ITEM_CHARS: usize = 40;
-const REPLY_OR_TOOL_PROTOCOL_MARKERS: &[&str] = &[
+/// 协议标记：任何一条出现在可见正文里都是事故。
+///
+/// pub(crate)：漏出扫描（yunxi::leak_scan）要复用同一份拼写，
+/// 两处各写一份迟早漂开，而漂开的后果是扫不到真正的泄露。
+pub(crate) const REPLY_OR_TOOL_PROTOCOL_MARKERS: &[&str] = &[
     "[[REPLY_ACTION]]",
     "[[/REPLY_ACTION]]",
     "[[TOOL_CALL]]",

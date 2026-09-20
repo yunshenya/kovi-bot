@@ -44,11 +44,14 @@ pub(crate) use interrupt::{
 pub(crate) use interrupt::{
     OutgoingState, commit_outgoing, mark_outgoing_sent, prepare_outgoing, test_outgoing_state,
 };
-pub(crate) use message_actions::{MessageDestination, ReplyPlan, bubbles_are_near_duplicates};
+pub(crate) use message_actions::{
+    LEGACY_FOLLOW_UP_MARKER, MessageDestination, ReplyPlan, bubbles_are_near_duplicates,
+};
 pub(crate) use message_transport::{MessageTransport, MessageTransportError};
 pub(crate) use model_gateway::ModelGateway;
 pub(crate) use recall::record_standalone_bot_message;
-pub(crate) use semantic::{UnderstandingRequest, understand};
+pub(crate) use reply_disposition::LEGACY_SILENCE_MARKER;
+pub(crate) use semantic::{REPLY_OR_TOOL_PROTOCOL_MARKERS, UnderstandingRequest, understand};
 pub(crate) use thinking::{strip_prompt_echo, strip_thinking_notices};
 pub(crate) use tool_access::{ToolExecutionContext, tool_registry};
 pub(crate) use tracked_send::{

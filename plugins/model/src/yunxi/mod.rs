@@ -19,6 +19,7 @@ pub(crate) mod host_perception; // 宿主自己声明的知觉种类（台账 §
 mod hygiene_verifiers;
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
+mod leak_scan;
 mod legacy_payload;
 pub(crate) mod memory_lookup;
 pub(crate) mod memory_migration;

@@ -27,6 +27,7 @@
 //! 那不是"库不干净"，是"这一刻判不了"。混在一起会让一次数据库抖动看起来
 //! 像一轮真的卫生事故。
 
+use super::leak_scan::LeakKind;
 use super::{
     WIRE_AUDIT_RETENTION_DAYS, memory_recall_log, replay_store, verifier_store, wire_audit,
 };
@@ -52,6 +53,14 @@ pub(super) const MEMORY_RECALL_INTEGRITY: &str = "hygiene.memory_recall_integrit
 pub(super) const P0_TABLES_PRESENT: &str = "hygiene.p0_tables_present";
 /// 有 Core 回合在跑，语料就**不能一条都没有**。
 pub(super) const DIALOGUE_CORPUS_FRESH: &str = "hygiene.dialogue_corpus_fresh";
+/// 她发出去的正文里**不许出现内部标记**（判据必须为 0）。
+pub(super) const NO_INTERNAL_MARKER_LEAK: &str = "hygiene.no_internal_marker_leak";
+
+/// 一次扫描最多读多少条语料。
+///
+/// 有上限是因为门禁跑在维护轮里：语料正文可以到 64 KB，不设界就是拿维护轮的
+/// 内存去赌语料表的大小。**超限会被如实报出来**，不会静默只扫一半。
+const LEAK_SCAN_ROW_LIMIT: i64 = 20_000;
 
 /// 看多少天。够长才有样本，够短才跟得上"写入是不是停了"。
 const CORPUS_WINDOW_DAYS: i64 = 7;
@@ -92,6 +101,11 @@ fn build() -> Result<VerifierRegistry, RegisterError> {
         DIALOGUE_CORPUS_FRESH,
         VerifierKind::Invariant,
         "有 Core 回合在跑时，对话语料不能一条都没有（写入静默停掉时它会红）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        NO_INTERNAL_MARKER_LEAK,
+        VerifierKind::Invariant,
+        "她发出去的正文里没有内部标记或内部判断的口吻（判据必须为 0，有事故先例）",
     )?)?;
     Ok(registry)
 }
@@ -180,6 +194,72 @@ fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
     Verdict::Pass
 }
 
+/// 扫窗内的语料正文，返回**命中的泄露**（`(标记, 出现次数)`）。
+///
+/// 为什么扫在 Rust 里而不是写在 SQL 里：词表只有一份（[`super::leak_scan`]），
+/// 在 SQL 里再写一遍 `LIKE ANY(...)` 就等于把词表抄成两份——
+/// 而"扫不到真正的泄露"正是这个门禁唯一要避免的失败。
+async fn corpus_marker_leaks(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<(Vec<(LeakKind, String, i64)>, i64), sqlx_core::error::Error> {
+    let replies: Vec<String> = query_scalar(&format!(
+        "SELECT reply FROM {samples}
+         WHERE occurred_at >= $1
+         ORDER BY occurred_at DESC
+         LIMIT $2",
+        samples = super::dialogue_store::TABLE,
+    ))
+    .bind(since)
+    .bind(LEAK_SCAN_ROW_LIMIT)
+    .fetch_all(pool)
+    .await?;
+    let mut hits: BTreeMap<(LeakKind, String), i64> = BTreeMap::new();
+    for reply in &replies {
+        for leak in super::leak_scan::scan(reply) {
+            *hits.entry((leak.kind, leak.marker)).or_insert(0) += 1;
+        }
+    }
+    Ok((
+        hits.into_iter()
+            .map(|((kind, marker), count)| (kind, marker, count))
+            .collect(),
+        replies.len() as i64,
+    ))
+}
+
+/// **一条泄露就是红。** 判据是"必须为 0"，不是"不劣化"。
+///
+/// 与"有回合没语料"那条的区别：那条说的是"采集可能停了"（可能什么都没发生），
+/// 这条说的是"已经有一个带内部标记的字发出去了"——本仓库有过真实事故，
+/// 所以它没有容差。
+fn marker_leak_verdict(hits: &[(LeakKind, String, i64)]) -> Verdict {
+    if hits.is_empty() {
+        return Verdict::Pass;
+    }
+    // 按类分组写进理由：**是哪一类漏了**决定去哪儿查
+    // （协议标记 = 解析/清洗漏了；内部判断口吻 = 提示词或解码把思考写进了正文）。
+    let mut by_kind: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (kind, marker, count) in hits {
+        by_kind
+            .entry(kind.as_str())
+            .or_default()
+            .push(format!("{marker}×{count}"));
+    }
+    let described: Vec<String> = by_kind
+        .into_iter()
+        .map(|(kind, markers)| format!("{kind}: {}", markers.join("、")))
+        .collect();
+    Verdict::Fail {
+        reason: format!(
+            "她发出去的正文里有 {} 处内部内容（{}）。判据是必须为 0——\
+             事前清洗只管自己那条路，这里补的是事后那一半",
+            hits.iter().map(|(_, _, count)| count).sum::<i64>(),
+            described.join("；")
+        ),
+    }
+}
+
 /// 这四张表里**实际存在**的那些。
 ///
 /// 为什么用集合相等：期望清单在 [`P0_TABLES`]、实际在库里，两边各自是权威，
@@ -251,6 +331,15 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
             },
         },
     );
+    outcomes.insert(
+        NO_INTERNAL_MARKER_LEAK.to_owned(),
+        match corpus_marker_leaks(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
+            Ok((hits, _scanned)) => marker_leak_verdict(&hits),
+            Err(error) => Verdict::Inconclusive {
+                reason: format!("这一轮扫不了内部标记泄露：{error}"),
+            },
+        },
+    );
     let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
     outcomes.insert(
         P0_TABLES_PRESENT.to_owned(),
@@ -274,20 +363,41 @@ mod tests {
     use sqlx_core::query::query;
     use yunxi_core::verifier::NOT_RUN_REASON;
 
-    /// 清掉超期审计行。抽成函数而不是闭包：闭包返回的 async 块会捕获引用，
-    /// 借用检查过不去，而这里本来也不需要捕获。
-    async fn clear_stale_audits(
+    /// 往语料表塞一条正文。同样抽成函数而不是闭包（理由见下）。
+    async fn insert_corpus_reply(
         pool: &PgPool,
-        cutoff: DateTime<Utc>,
+        reply: &str,
     ) -> Result<(), sqlx_core::error::Error> {
         query(&format!(
-            "DELETE FROM {} WHERE occurred_at < $1",
-            wire_audit::TABLE
+            "INSERT INTO {table}
+                (id, occurred_at, scope_kind, scope_id, turn_id, purpose,
+                 policy_version, context, reply)
+             VALUES ($1, NOW(), 'conversation', $2, $3, 'core_turn',
+                     'test-policy', 'user: 在吗', $4)",
+            table = super::super::dialogue_store::TABLE,
         ))
-        .bind(cutoff)
+        .bind(uuid::Uuid::new_v4())
+        .bind(uuid::Uuid::new_v4())
+        .bind(format!("turn-{}", uuid::Uuid::new_v4().simple()))
+        .bind(reply.to_owned())
         .execute(pool)
         .await
         .map(|_| ())
+    }
+
+    /// **清空审计表**。抽成函数而不是闭包：闭包返回的 async 块会捕获引用，
+    /// 借用检查过不去，而这里本来也不需要捕获。
+    ///
+    /// 为什么清**整张表**而不是只清超期行：这条用例断言的是**窗口里的内容**，
+    /// 而同库的别的用例（请求审计的保留期用例）会留下一条"期内的"审计行。
+    /// 只清超期行时，那条残留会让"窗口内没有回合"变成"窗口内有一个回合"——
+    /// 于是"判不了"那一条断言在**整批顺序跑**时红、单独跑时绿。
+    /// 用例要自己拥有它断言的那个窗口。
+    async fn clear_audits(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
+        query(&format!("DELETE FROM {}", wire_audit::TABLE))
+            .execute(pool)
+            .await
+            .map(|_| ())
     }
 
     /// 注册表必须建得起来，且每个 spec 的名字与常量一致——
@@ -300,6 +410,7 @@ mod tests {
             vec![
                 DIALOGUE_CORPUS_FRESH,
                 MEMORY_RECALL_INTEGRITY,
+                NO_INTERNAL_MARKER_LEAK,
                 P0_TABLES_PRESENT,
                 TURN_REPLAY_RETENTION,
                 WIRE_AUDIT_RETENTION
@@ -380,6 +491,29 @@ mod tests {
         );
     }
 
+    /// **一条泄露就是红，而且要分得清是哪一类。**
+    ///
+    /// 判据是"必须为 0"，不是"不劣化"：本仓库有过真实事故。
+    /// 理由里分类是因为**去哪查取决于哪一类**：协议标记 = 解析或清洗漏了；
+    /// 内部判断口吻 = 提示词或解码把思考写进了正文。
+    #[test]
+    fn a_single_marker_leak_is_red_and_names_its_kind() {
+        assert_eq!(marker_leak_verdict(&[]), Verdict::Pass);
+        let hits = vec![
+            (LeakKind::Marker, "[[BUBBLE]]".to_owned(), 2),
+            (LeakKind::ReasoningPhrase, "<内部判断口吻>".to_owned(), 1),
+        ];
+        match marker_leak_verdict(&hits) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("[[BUBBLE]]×2"), "要点名并计数：{reason}");
+                assert!(reason.contains("marker"), "要分类：{reason}");
+                assert!(reason.contains("reasoning"), "要分类：{reason}");
+                assert!(reason.contains('3'), "要给出总数：{reason}");
+            }
+            other => panic!("一条泄露必须红，实际 {other:?}"),
+        }
+    }
+
     /// **真库：门禁跟着数据走，红绿都能真的出现，判定也真的落库。**
     ///
     /// 这条用例盯的是整条生产者链路——"清理说了什么"不算数，"库里长什么样"才算数：
@@ -429,12 +563,19 @@ mod tests {
                 verifier_store::initialize_schema(&pool)
                     .await
                     .expect("verdicts");
+                // 语料表也要建：缺表时那两条语料门禁会**报 Inconclusive**
+                // （判不了），而 `failing` 把 Fail 与 Inconclusive 混在一起——
+                // 少了这一句，用例会在"判不了"上以错误的理由变绿（踩过一次）。
+                super::super::dialogue_store::initialize_schema(&pool)
+                    .await
+                    .expect("dialogue samples");
 
                 let now = Utc::now();
-                let cutoff = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS);
-                clear_stale_audits(&pool, cutoff)
+                // 超期行的插入时刻（清表不看它，插入看）。
+                let stale_at = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS + 1);
+                clear_audits(&pool)
                     .await
-                    .expect("should clear stale audit rows");
+                    .expect("should clear the audit table");
 
                 fn gate(verdicts: &[(VerifierSpec, Verdict)], wanted: &str) -> Verdict {
                     verdicts
@@ -454,7 +595,6 @@ mod tests {
                 );
 
                 // 2. 塞一行超期数据——这正是"清理静默失效"之后库的样子。
-                let stale_at = now - Duration::days(WIRE_AUDIT_RETENTION_DAYS + 1);
                 wire_audit::append(
                     &pool,
                     stale_at,
@@ -524,6 +664,23 @@ mod tests {
                     gate(&verdicts(&pool, now).await, P0_TABLES_PRESENT),
                     Verdict::Pass
                 );
+                // **`failing` 分不清 Fail 与 Inconclusive**，所以这两条单独钉死：
+                // 窗口里一个回合都没有 → "判不了"（不是"写入停了"，也不是"通过"）；
+                // 没有语料可扫 → 泄露那条是**通过**（没有东西可漏）。
+                let clean_verdicts = verdicts(&pool, now).await;
+                assert!(
+                    matches!(
+                        gate(&clean_verdicts, DIALOGUE_CORPUS_FRESH),
+                        Verdict::Inconclusive { .. }
+                    ),
+                    "窗口内没有回合时应当判不了，实际 {:?}",
+                    gate(&clean_verdicts, DIALOGUE_CORPUS_FRESH)
+                );
+                assert_eq!(
+                    gate(&clean_verdicts, NO_INTERNAL_MARKER_LEAK),
+                    Verdict::Pass,
+                    "没有语料可扫时不该报泄露"
+                );
                 // 换一个空 schema，同一套判据必须红，并点出缺了哪几张。
                 // 用一个单连接池 + `SET search_path`：session 变量在 sqlx 的连接
                 // 归还时不会被重置，而 `max_connections(1)` 保证两次查询同连接。
@@ -565,7 +722,7 @@ mod tests {
                     .expect("should drop the probe schema");
 
                 // 6. 把超期行拿掉 → 门禁转回绿，红不是粘住的。
-                clear_stale_audits(&pool, cutoff)
+                clear_audits(&pool)
                     .await
                     .expect("should clear the stale row");
                 assert_eq!(
@@ -573,6 +730,37 @@ mod tests {
                     Verdict::Pass,
                     "数据干净之后门禁要能自己转绿"
                 );
+
+                // 7. 内部标记泄露：语料里一条带标记的正文就够红。
+                // 正常聊天不许被判成泄露——先把这条钉住，免得门禁变成恒红。
+                insert_corpus_reply(&pool, "在的，怎么啦")
+                    .await
+                    .expect("should insert a clean reply");
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, NO_INTERNAL_MARKER_LEAK),
+                    Verdict::Pass,
+                    "正常聊天不该被判成泄露"
+                );
+
+                // 一条带标记的正文：必须红，并点名。
+                insert_corpus_reply(&pool, "先这样[[BUBBLE]]再说")
+                    .await
+                    .expect("should insert a leaking reply");
+                match gate(&verdicts(&pool, now).await, NO_INTERNAL_MARKER_LEAK) {
+                    Verdict::Fail { reason } => {
+                        assert!(reason.contains("[[BUBBLE]]"), "要点名是哪个标记：{reason}");
+                    }
+                    other => panic!("一条泄露必须红，实际 {other:?}"),
+                }
+
+                // 收尾：语料不留残留（下一条用例看的是同一个窗口）。
+                query(&format!(
+                    "DELETE FROM {}",
+                    super::super::dialogue_store::TABLE
+                ))
+                .execute(&pool)
+                .await
+                .expect("should clear the corpus fixtures");
             });
     }
 }

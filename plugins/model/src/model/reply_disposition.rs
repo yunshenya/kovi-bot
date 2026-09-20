@@ -6,7 +6,8 @@
 ///
 /// 静默现在走结构化通道（`reply_action` 的 disposition，宿主侧是 `ReplyTurn::silent()`），
 /// 这个常量只留给读取侧：模型复述旧输出时仍按静默处理，不要让它变成可见正文。
-const LEGACY_SILENCE_MARKER: &str = "[sp]";
+/// 旧版沉默标记。pub(crate)：漏出扫描要复用同一份拼写。
+pub(crate) const LEGACY_SILENCE_MARKER: &str = "[sp]";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ReplyDisposition {
