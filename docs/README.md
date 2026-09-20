@@ -240,7 +240,7 @@ v2 设计图与对齐过程另有三份：[`yunxi-core-v2-design-redraw.md`](yun
 - **没有训练/数据治理的操作手册**。P0 的回放协议（含 propensity）、P6 的
   ExperiencePool→Curator→Dataset→Eval→Shadow→Canary→Release 目前只在方案里；
   下一步是把它写成可执行脚本 + 门禁（`tools/` 下）。
-- ~~没有"技能/任务条目"的登记格式~~ → 已补进 v2 方案 §6.1（`TaskEntry` 字段 + 四条硬规则）；
+- ~~没有"技能/任务条目"的登记格式~~ → 已补进 v2 方案 §7.3（`TaskEntry` 字段 + 四条硬规则）；
   仍缺**审核入口的 UI 与脚本**（P4/P5 落地时补）。
 - ~~没有评测口径文档~~ → 已补：[`yunxi-eval-protocol.md`](yunxi-eval-protocol.md)（2026-09-20）。
   阈值待 P0 基线出数后回填。

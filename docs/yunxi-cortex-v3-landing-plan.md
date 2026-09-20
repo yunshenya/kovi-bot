@@ -2,6 +2,11 @@
 
 **状态：** 已拍板方案 · 2026-09-20 · 用户确认三个关键决策（§4）；尚未实施，落地进度另建 docs/cortex-*-ledger.md
 
+> **2026-09-20 后续：** 本文的「分阶段迁移 + 每阶段独立回滚」框架，已被
+> [`yunxi-mindnet-v2-lifelong-plan.md`](yunxi-mindnet-v2-lifelong-plan.md)（重新构思）取代——
+> 那里改为**依赖顺序构建**，回滚只保留在资产层。本文的**器官层定义、硬边界清单（§7）、
+> 提示词退役映射（§6）与 §11.0 的 8 条决议继续有效**，读的时候按这个分工取用。
+
 **基线：** HEAD `e8f7024`（`docs: 修正 mind candidates 的判断`）
 **上游设计：** [`yunxi-mindnet-v1-design.md`](yunxi-mindnet-v1-design.md)（研究结论）、[`yunxi-core-architecture.md`](yunxi-core-architecture.md)、[`model-instruction-inventory.md`](model-instruction-inventory.md)、V1～V10 系列文档
 **调研依据：** 本轮三个只读调研（思维循环 / 记忆与心智状态 / 本体模型与决策通道），结论全部带 file:line，行号为 HEAD 实测。
