@@ -210,9 +210,9 @@ async fn corpus_window(
 /// 不是 `Pass`。停了一周生产会让"没有语料"看起来像正常。
 fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
     if turns <= 0 {
-        return Verdict::Inconclusive {
-            reason: "窗口内没有产出可见正文的回合，语料是否在写无从判断".to_owned(),
-        };
+        // **这里必须是 `NoData`**：安静期没有回合是正常的，不是故障。
+        // 记成"问不出去"会让自监控门禁在安静期误报（线上真的报过一次）。
+        return Verdict::no_data("窗口内没有产出可见正文的回合，语料是否在写无从判断");
     }
     if samples <= 0 {
         return Verdict::Fail {
@@ -291,7 +291,20 @@ fn marker_leak_verdict(hits: &[(LeakKind, String, i64)]) -> Verdict {
     }
 }
 
-/// **连着 [`LEDGER_SILENT_RUNS`] 轮以上一次都没判出过结果的**门禁。
+/// **连着 [`LEDGER_SILENT_RUNS`] 轮以上"问不出去"的**门禁。
+///
+/// # 只看 `unavailable`，不看 `no_data`
+///
+/// 第一版只看"连着几轮 inconclusive"，上线后**误报了一次**：
+/// `dialogue_corpus_fresh` 连续三轮判不了，原因不是它坏了，而是那几天
+/// **她根本没回过话**——它诚实地说"没有可判的东西"，工作得好好的。
+///
+/// 所以判据收紧成：**只有"根本问不出去"（查询失败、表不在）连击才算失效**。
+/// "没数据可判"是安静期的常态，不该报警。
+///
+/// 另外这一版数的是"窗口内有多少轮问不出去"，不是严格连续——
+/// 严格连续要多一次窗口函数，而对"门禁是不是坏了"这个问题，
+/// 窗口内的次数已经够回答。
 ///
 /// 这条是给"门禁自己失效"准备的，而它值得单独存在的原因是：
 /// **判定账本在此之前是只写的**——每个门禁每轮都往里写一行，却没有任何东西回头读它。
@@ -312,9 +325,10 @@ async fn silently_stalled_gates(
         "SELECT verifier, COUNT(*) AS runs
          FROM {table}
          WHERE occurred_at >= $1 AND verifier <> $2
+           AND verdict = 'inconclusive'
+           AND cause = 'unavailable'
          GROUP BY verifier
          HAVING COUNT(*) >= $3
-            AND COUNT(*) FILTER (WHERE verdict IN ('pass', 'fail')) = 0
          ORDER BY verifier",
         table = verifier_store::TABLE,
     ))
@@ -340,8 +354,9 @@ fn gate_ledger_verdict(stalled: &[(String, i64)]) -> Verdict {
         .collect();
     Verdict::Fail {
         reason: format!(
-            "这些门禁连着 {} 轮以上一次都没判出结果：{}。它们看着还在跑，其实每轮都进不去——\
-             门禁失效与门禁从未存在过，在数据上必须能区分开",
+            "这些门禁连着 {} 轮以上**问不出去**：{}。它们看着还在跑，其实每轮都进不去——\
+             门禁失效与门禁从未存在过，在数据上必须能区分开。（\"没有数据可判\"不算，\
+             那是安静期的常态。）",
             LEDGER_SILENT_RUNS,
             described.join("、")
         ),
@@ -379,13 +394,11 @@ async fn orphan_memory_recalls(pool: &PgPool) -> Result<i64, sqlx_core::error::E
 fn from_count(result: Result<i64, sqlx_core::error::Error>, subject: &str) -> Verdict {
     match result {
         // 负数不可能是 COUNT 的结果；真出现说明接口被改错了，也不能当通过。
-        Ok(count) if count < 0 => Verdict::Inconclusive {
-            reason: format!("{subject}的计数是负数（{count}），计数接口不可信"),
-        },
+        Ok(count) if count < 0 => {
+            Verdict::unavailable(format!("{subject}的计数是负数（{count}），计数接口不可信"))
+        }
         Ok(count) => invariant_count_is_zero(subject, u64::try_from(count).unwrap_or(u64::MAX)),
-        Err(error) => Verdict::Inconclusive {
-            reason: format!("{subject}这一轮判不了：{error}"),
-        },
+        Err(error) => Verdict::unavailable(format!("{subject}这一轮判不了：{error}")),
     }
 }
 
@@ -414,27 +427,21 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
         DIALOGUE_CORPUS_FRESH.to_owned(),
         match corpus_window(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
             Ok((turns, samples)) => corpus_freshness_verdict(turns, samples),
-            Err(error) => Verdict::Inconclusive {
-                reason: format!("这一轮判不了语料是否在写：{error}"),
-            },
+            Err(error) => Verdict::unavailable(format!("这一轮判不了语料是否在写：{error}")),
         },
     );
     outcomes.insert(
         NO_INTERNAL_MARKER_LEAK.to_owned(),
         match corpus_marker_leaks(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
             Ok((hits, _scanned)) => marker_leak_verdict(&hits),
-            Err(error) => Verdict::Inconclusive {
-                reason: format!("这一轮扫不了内部标记泄露：{error}"),
-            },
+            Err(error) => Verdict::unavailable(format!("这一轮扫不了内部标记泄露：{error}")),
         },
     );
     outcomes.insert(
         GATE_LEDGER_HEALTHY.to_owned(),
         match silently_stalled_gates(pool, now - Duration::days(LEDGER_WINDOW_DAYS)).await {
             Ok(stalled) => gate_ledger_verdict(&stalled),
-            Err(error) => Verdict::Inconclusive {
-                reason: format!("这一轮读不了判定账本：{error}"),
-            },
+            Err(error) => Verdict::unavailable(format!("这一轮读不了判定账本：{error}")),
         },
     );
     let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
@@ -443,9 +450,7 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
         match present_p0_tables(pool).await {
             Ok(observed) => set_equality(&expected, &observed),
             // 查不了 information_schema 是"判不了"，不是"表丢了"。
-            Err(error) => Verdict::Inconclusive {
-                reason: format!("这一轮判不了 P0 表在不在：{error}"),
-            },
+            Err(error) => Verdict::unavailable(format!("这一轮判不了 P0 表在不在：{error}")),
         },
     );
     pending_verdicts(registry(), &outcomes)
@@ -458,7 +463,7 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
 mod tests {
     use super::*;
     use sqlx_core::query::query;
-    use yunxi_core::verifier::NOT_RUN_REASON;
+    use yunxi_core::verifier::{InconclusiveCause, NOT_RUN_REASON};
 
     /// 往判定账本塞一行。抽成函数而不是闭包：闭包配 `async move` 会把 `pool` 移进去，
     /// 只能调一次（这一轮又踩了一次，和前面那条注释是同一个坑）。
@@ -466,16 +471,18 @@ mod tests {
         pool: &PgPool,
         verifier: &str,
         verdict: &str,
+        cause: Option<&str>,
     ) -> Result<(), sqlx_core::error::Error> {
         query(&format!(
             "INSERT INTO {table}
-                (occurred_at, run_id, verifier, kind, verdict, reason, checks)
-             VALUES (NOW(), $1, $2, 'invariant', $3, $4, 'c')",
+                (occurred_at, run_id, verifier, kind, verdict, cause, reason, checks)
+             VALUES (NOW(), $1, $2, 'invariant', $3, $4, $5, 'c')",
             table = verifier_store::TABLE,
         ))
         .bind(uuid::Uuid::new_v4())
         .bind(verifier.to_owned())
         .bind(verdict.to_owned())
+        .bind(cause.map(str::to_owned))
         // 非 pass 必须带理由（库上那条 CHECK 会拒收）。
         .bind((verdict != "pass").then(|| "fixture".to_owned()))
         .execute(pool)
@@ -628,9 +635,34 @@ mod tests {
         // 沉默观察（模型压根没被调），拿模型调用当分母会把这种情况误判成"写入停了"。
         assert_eq!(
             corpus_freshness_verdict(0, 0),
-            Verdict::Inconclusive {
-                reason: "窗口内没有产出可见正文的回合，语料是否在写无从判断".to_owned()
-            }
+            Verdict::no_data("窗口内没有产出可见正文的回合，语料是否在写无从判断")
+        );
+    }
+
+    /// **安静期与故障在源头上就分得开。**
+    ///
+    /// 这条断言落在产生判定的地方（不是落库之后），所以分类错了会**当场**红，
+    /// 不用等到自监控门禁在第 3 轮误报。
+    #[test]
+    fn quiet_periods_and_broken_gates_are_classified_at_the_source() {
+        assert_eq!(
+            corpus_freshness_verdict(0, 0).cause(),
+            Some(InconclusiveCause::NoData),
+            "没有产出正文的回合是安静期，不是故障"
+        );
+        assert_eq!(
+            from_count(
+                Err(sqlx_core::error::Error::Protocol("boom".to_owned())),
+                "超出保留期的审计行"
+            )
+            .cause(),
+            Some(InconclusiveCause::Unavailable),
+            "查询失败是故障，不是安静期"
+        );
+        assert_eq!(
+            from_count(Ok(-1), "超出保留期的审计行").cause(),
+            Some(InconclusiveCause::Unavailable),
+            "接口坏了也是故障"
         );
     }
 
@@ -788,6 +820,22 @@ mod tests {
                         .is_some_and(verifier_store::GateAlert::is_failure),
                     "审计那条是真失败"
                 );
+                // **落库的分类要对**：语料门禁这一轮是"没数据可判"（安静的），
+                // 不是"问不出去"。分错了，自监控门禁会在第 3 轮开始误报——
+                // 那正是上线后真实发生过的事。断言直接读库，不看内存里的值。
+                let recorded_cause: Option<String> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT cause FROM {} WHERE verifier = $1 ORDER BY occurred_at DESC LIMIT 1",
+                    verifier_store::TABLE
+                ))
+                .bind(DIALOGUE_CORPUS_FRESH)
+                .fetch_one(&pool)
+                .await
+                .expect("should read the recorded cause");
+                assert_eq!(
+                    recorded_cause.as_deref(),
+                    Some("no_data"),
+                    "语料门禁这一轮是安静期，落库必须是 no_data"
+                );
 
                 // 4. "缺字段的记录被拒收"：这两条都必须被 CHECK 挡住。
                 let no_reason = query(&format!(
@@ -913,37 +961,61 @@ mod tests {
                     other => panic!("一条泄露必须红，实际 {other:?}"),
                 }
 
-                // 8. 门禁自己失效：连着几轮只记"判不了"的门禁要被点名。
-                let stalled = "hygiene.this_gate_is_not_really_running";
-                record_gate_verdict(&pool, stalled, "inconclusive")
+                // 8. 门禁自己失效：**只有"问不出去"连击才算**。
+                let stalled = "hygiene.this_gate_cannot_run";
+                let quiet = "hygiene.this_gate_is_merely_quiet";
+
+                // 单轮问不出去不算（库抖一下是正常的）。
+                record_gate_verdict(&pool, stalled, "inconclusive", Some("unavailable"))
                     .await
-                    .expect("should record one inconclusive run");
+                    .expect("should record one unavailable run");
                 assert_eq!(
                     gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY),
                     Verdict::Pass,
-                    "单轮判不了不该被当成失效（库抖一下是正常的）"
+                    "单轮判不了不该被当成失效"
                 );
 
-                for _ in 1..LEDGER_SILENT_RUNS {
-                    record_gate_verdict(&pool, stalled, "inconclusive")
+                // **安静期不算失效**：连着好几轮"没有数据可判"要照旧绿。
+                // 这是上线后的真实误报——`dialogue_corpus_fresh` 连着三轮
+                // inconclusive，原因是那几天她根本没回过话。
+                for _ in 0..(LEDGER_SILENT_RUNS + 2) {
+                    record_gate_verdict(&pool, quiet, "inconclusive", Some("no_data"))
                         .await
-                        .expect("should record another inconclusive run");
+                        .expect("should record a no-data run");
+                }
+                assert_eq!(
+                    gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY),
+                    Verdict::Pass,
+                    "连着一堆『没数据可判』不是失效，安静期本来就长这样"
+                );
+
+                // 问不出去攒到阈值 → 红，且**只点名那一个**。
+                for _ in 1..LEDGER_SILENT_RUNS {
+                    record_gate_verdict(&pool, stalled, "inconclusive", Some("unavailable"))
+                        .await
+                        .expect("should record another unavailable run");
                 }
                 match gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY) {
                     Verdict::Fail { reason } => {
-                        assert!(reason.contains(stalled), "要点名是哪个门禁：{reason}")
+                        assert!(reason.contains(stalled), "要点名问不出去的那个：{reason}");
+                        assert!(!reason.contains(quiet), "安静期那个不该被连坐：{reason}");
                     }
-                    other => panic!("连着判不了必须红，实际 {other:?}"),
+                    other => panic!("连着问不出去必须红，实际 {other:?}"),
                 }
 
-                // 只要有一轮真的判出结果，就不算"其实没在跑"。
-                record_gate_verdict(&pool, stalled, "pass")
-                    .await
-                    .expect("should record a conclusive run");
+                // 把问不出去的清掉，只剩安静期那个 → 转回绿。
+                query(&format!(
+                    "DELETE FROM {} WHERE verifier = $1",
+                    verifier_store::TABLE
+                ))
+                .bind(stalled)
+                .execute(&pool)
+                .await
+                .expect("should clear the stalled gate");
                 assert_eq!(
                     gate(&verdicts(&pool, now).await, GATE_LEDGER_HEALTHY),
                     Verdict::Pass,
-                    "判出过结果就不算失效"
+                    "只剩安静期那个门禁时必须是绿的"
                 );
 
                 // 9. 分母是"产出可见正文的回合"，不是"调用过模型的回合"。
@@ -991,14 +1063,16 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("should clear the corpus fixtures");
-                query(&format!(
-                    "DELETE FROM {} WHERE verifier = $1",
-                    verifier_store::TABLE
-                ))
-                .bind(stalled)
-                .execute(&pool)
-                .await
-                .expect("should clear the stalled-gate fixtures");
+                for fake in [stalled, quiet] {
+                    query(&format!(
+                        "DELETE FROM {} WHERE verifier = $1",
+                        verifier_store::TABLE
+                    ))
+                    .bind(fake)
+                    .execute(&pool)
+                    .await
+                    .expect("should clear the fixture gates");
+                }
             });
     }
 }

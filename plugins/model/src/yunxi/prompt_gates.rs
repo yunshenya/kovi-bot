@@ -146,13 +146,11 @@ async fn observed_carriers(
 /// 把一次计数结果折成判定：**查询失败是"判不了"，不是"不干净"**。
 fn from_count(result: Result<i64, sqlx_core::error::Error>, subject: &str) -> Verdict {
     match result {
-        Ok(count) if count < 0 => Verdict::Inconclusive {
-            reason: format!("{subject}的计数是负数（{count}），计数接口不可信"),
-        },
+        Ok(count) if count < 0 => {
+            Verdict::unavailable(format!("{subject}的计数是负数（{count}），计数接口不可信"))
+        }
         Ok(count) => invariant_count_is_zero(subject, u64::try_from(count).unwrap_or(u64::MAX)),
-        Err(error) => Verdict::Inconclusive {
-            reason: format!("{subject}这一轮判不了：{error}"),
-        },
+        Err(error) => Verdict::unavailable(format!("{subject}这一轮判不了：{error}")),
     }
 }
 
@@ -171,9 +169,7 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
         NO_NEW_CARRIER.to_owned(),
         match observed_carriers(pool, since).await {
             Ok(observed) => allowlist_covers(&allowlist(), &observed),
-            Err(error) => Verdict::Inconclusive {
-                reason: format!("这一轮读不到承载点账本：{error}"),
-            },
+            Err(error) => Verdict::unavailable(format!("这一轮读不到承载点账本：{error}")),
         },
     );
     pending_verdicts(registry(), &outcomes)

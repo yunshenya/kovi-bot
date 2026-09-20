@@ -53,6 +53,40 @@ use std::fmt;
 /// 验证器名的长度上限（字符）。名字要落库，给一个明确上限而不是靠库报错。
 pub const MAX_VERIFIER_NAME_CHARS: usize = 64;
 
+/// **判不了**的两种原因。
+///
+/// 分开是因为它们要采取的行动完全不同——而合成一个 `Inconclusive` 会让
+/// 自监控门禁（`hygiene.gate_ledger_healthy`）在**安静期误报**：
+/// 它只看"连着几轮判不了"，于是把"没数据可判"当成了"这个门禁坏了"。
+/// 线上真的这么报过一次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InconclusiveCause {
+    /// **这一轮没有可判的东西**：窗口里没有回合、没有样本。
+    ///
+    /// 这是**正常**状态（安静期本来就这样），不是故障。它只说明"没人说话"，
+    /// 不说明门禁坏了——所以自监控不该对它报警。
+    ///
+    /// 注意与"不变量"类的区别：`invariant_count_is_zero(0)` 是**空真**（该成立的
+    /// 确实成立），可以直接 `Pass`；而"写入还活着吗"这类**活性**判据在没数据时
+    /// 无法确认，只能判不了。
+    NoData,
+    /// **根本问不出去**：查询失败、表不在、依赖不可用。
+    ///
+    /// 这一种才是"门禁自己失效"的样子。
+    Unavailable,
+}
+
+impl InconclusiveCause {
+    /// 稳定拼写，落库用。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoData => "no_data",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// 一个判定。
 ///
 /// 三态见模块文档第 1 条：**只有 [`Verdict::Pass`] 算通过**。
@@ -65,7 +99,11 @@ pub enum Verdict {
     /// 这条判据此刻**判不了**（缺输入、依赖不可用、门禁没跑）。
     ///
     /// 与 `Fail` 分开：它既不能算通过，也不该让条目退休。
-    Inconclusive { reason: String },
+    /// `cause` 再把"没数据"与"问不出去"分开——见 [`InconclusiveCause`]。
+    Inconclusive {
+        reason: String,
+        cause: InconclusiveCause,
+    },
 }
 
 impl Verdict {
@@ -90,15 +128,46 @@ impl Verdict {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Pass => None,
-            Self::Fail { reason } | Self::Inconclusive { reason } => Some(reason),
+            Self::Fail { reason } | Self::Inconclusive { reason, .. } => Some(reason),
         }
     }
 
     /// 门禁自己没跑：与"跑了但判不了"必须能区分开，否则摘掉一个门禁看不出来。
+    ///
+    /// 归到 [`InconclusiveCause::Unavailable`]：门禁没跑是**要查的故障**，
+    /// 不是"这一轮没数据"。
     #[must_use]
     pub fn not_run() -> Self {
         Self::Inconclusive {
             reason: NOT_RUN_REASON.to_owned(),
+            cause: InconclusiveCause::Unavailable,
+        }
+    }
+
+    /// **这一轮没有可判的东西**（安静期）。正常状态，不是故障。
+    #[must_use]
+    pub fn no_data(reason: impl Into<String>) -> Self {
+        Self::Inconclusive {
+            reason: reason.into(),
+            cause: InconclusiveCause::NoData,
+        }
+    }
+
+    /// **问不出去**（查询失败、表不在、依赖不可用）。这一种要去修。
+    #[must_use]
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::Inconclusive {
+            reason: reason.into(),
+            cause: InconclusiveCause::Unavailable,
+        }
+    }
+
+    /// 判不了的原因分类（`Pass` / `Fail` 没有）。
+    #[must_use]
+    pub const fn cause(&self) -> Option<InconclusiveCause> {
+        match self {
+            Self::Inconclusive { cause, .. } => Some(*cause),
+            _ => None,
         }
     }
 }
@@ -383,9 +452,7 @@ pub fn planted_truth(
     min_precision: f64,
 ) -> Verdict {
     let (Some(recall), Some(precision)) = (recall, precision) else {
-        return Verdict::Inconclusive {
-            reason: "这一轮没有植入样本，召回率与精确率无从计算".to_owned(),
-        };
+        return Verdict::no_data("这一轮没有植入样本，召回率与精确率无从计算");
     };
     if recall < min_recall || precision < min_precision {
         return Verdict::Fail {
@@ -460,13 +527,7 @@ mod tests {
             }
             .passed()
         );
-        assert!(
-            !Verdict::Inconclusive {
-                reason: "x".to_owned()
-            }
-            .passed(),
-            "说不清绝不算通过"
-        );
+        assert!(!Verdict::unavailable("x").passed(), "说不清绝不算通过");
         assert!(!Verdict::not_run().passed(), "没跑更不算通过");
     }
 
@@ -569,6 +630,39 @@ mod tests {
         let observed: BTreeSet<String> = ["b".to_owned()].into_iter().collect();
         assert_eq!(retired_from(&allow, &observed), vec!["a", "c"]);
         assert!(retired_from(&allow, &allow).is_empty());
+    }
+
+    /// **"没数据"与"问不出去"必须分得开。**
+    ///
+    /// 合成一个 `Inconclusive` 会让自监控门禁在安静期误报——线上真的报过一次：
+    /// `dialogue_corpus_fresh` 连着三轮判不了，原因是那几天她根本没回过话。
+    #[test]
+    fn the_two_kinds_of_inconclusive_are_distinguishable() {
+        let quiet = Verdict::no_data("窗口里没有回合");
+        let broken = Verdict::unavailable("连不上库");
+        assert_eq!(quiet.cause(), Some(InconclusiveCause::NoData));
+        assert_eq!(broken.cause(), Some(InconclusiveCause::Unavailable));
+        assert_eq!(quiet.as_str(), "inconclusive");
+        assert_eq!(broken.as_str(), "inconclusive");
+        // 两个都不算通过——分类不是"放行"。
+        assert!(!quiet.passed() && !broken.passed());
+        // 门禁没跑属于"要查的故障"，不是"没数据"。
+        assert_eq!(
+            Verdict::not_run().cause(),
+            Some(InconclusiveCause::Unavailable)
+        );
+        // Pass / Fail 没有分类。
+        assert_eq!(Verdict::Pass.cause(), None);
+        assert_eq!(
+            Verdict::Fail {
+                reason: "x".to_owned()
+            }
+            .cause(),
+            None
+        );
+        // 落库拼写稳定。
+        assert_eq!(InconclusiveCause::NoData.as_str(), "no_data");
+        assert_eq!(InconclusiveCause::Unavailable.as_str(), "unavailable");
     }
 
     /// **植入式真值**：没测不许当通过，低于任一下界即不成立。

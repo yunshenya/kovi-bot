@@ -45,16 +45,37 @@ pub(super) fn ddl() -> String {
             verifier    TEXT NOT NULL,
             kind        TEXT NOT NULL,
             verdict     TEXT NOT NULL,
+            -- 判不了的原因分类（`no_data` / `unavailable`），只有
+            -- `verdict = 'inconclusive'` 时非空。分开存是因为自监控门禁要按它
+            -- 决定该不该报警：安静期的"没数据"不是故障。
+            cause       TEXT,
             reason      TEXT,
             checks      TEXT NOT NULL,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             CONSTRAINT {TABLE}_verdict_known
                 CHECK (verdict IN ('pass', 'fail', 'inconclusive')),
             CONSTRAINT {TABLE}_non_pass_needs_reason
-                CHECK (verdict = 'pass' OR reason IS NOT NULL)
+                CHECK (verdict = 'pass' OR reason IS NOT NULL),
+            CONSTRAINT {TABLE}_cause_known
+                CHECK (cause IS NULL OR cause IN ('no_data', 'unavailable'))
         )"#
     )
 }
+
+/// 附加式迁移：老库补 `cause` 一列，并补上取值约束。
+///
+/// 约束用 `DO` 块是因为 PostgreSQL **没有 `ADD CONSTRAINT IF NOT EXISTS`**——
+/// 直接写会在第二次启动时报 `duplicate_object`，而这类迁移必须幂等
+/// （每次启动都会跑一遍）。
+pub(super) const COLUMN_MIGRATIONS: [&str; 2] = [
+    "ALTER TABLE yunxi_verifier_verdicts ADD COLUMN IF NOT EXISTS cause TEXT",
+    "DO $$ BEGIN
+        ALTER TABLE yunxi_verifier_verdicts
+            ADD CONSTRAINT yunxi_verifier_verdicts_cause_known
+            CHECK (cause IS NULL OR cause IN ('no_data', 'unavailable'));
+     EXCEPTION WHEN duplicate_object THEN NULL;
+     END $$",
+];
 
 /// 按验证器看历史（"哪条判据在红"）与按轮次取回（"这一轮跑了什么"）的索引。
 pub(super) const INDEXES: [&str; 2] = [
@@ -67,6 +88,10 @@ pub(super) const INDEXES: [&str; 2] = [
 /// 建表（幂等）。
 pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
     query(&ddl()).execute(pool).await?;
+    // 老库补列与约束：`CREATE TABLE IF NOT EXISTS` 不会改动已存在的表。
+    for statement in COLUMN_MIGRATIONS {
+        query(statement).execute(pool).await?;
+    }
     for statement in INDEXES {
         query(statement).execute(pool).await?;
     }
@@ -112,14 +137,15 @@ pub(super) async fn append_run(
         }
         let outcome = query(&format!(
             "INSERT INTO {TABLE} (
-                occurred_at, run_id, verifier, kind, verdict, reason, checks
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+                occurred_at, run_id, verifier, kind, verdict, cause, reason, checks
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
         ))
         .bind(occurred_at)
         .bind(run_id)
         .bind(spec.name().to_owned())
         .bind(kind_label(spec.kind).to_owned())
         .bind(verdict.as_str().to_owned())
+        .bind(verdict.cause().map(|cause| cause.as_str().to_owned()))
         .bind(verdict.reason().map(str::to_owned))
         .bind(spec.checks.to_owned())
         .execute(&mut *transaction)
