@@ -299,6 +299,8 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
             "tool_gate_continuous_task",
             crate::model::tool_access::TOOL_GATE_CONTINUOUS_TASK,
         ),
+        // 固定开头 + 拼出来的数据，同 `core_working_memory` 那一类。
+        ("core_thoughts", CORE_THOUGHTS_INSTRUCTION),
     ]
 }
 
@@ -363,7 +365,7 @@ pub(super) const SING_TEMPLATES_PREFIX: &str = "可用旋律模板：";
 /// `deny_unknown_fields`，多一个键整块作废（连同一块里的情绪线索一起丢）。
 const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选必须写进 mind_candidates。其他字段：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity。belief 可加 nature:\"fact\"（不写即立场）。键名不能改也不能加，多写整块作废；本提示已列出的投递标记写在这段后；这是唯一允许的 JSON，正文不再输出内部标记。";
 /// 接续回合的可见回复契约：可以回，也可以不回；只有具体的新内容值得占一条消息。
-const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
+pub(crate) const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
 const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。";
 /// 语音选项只在本机 TTS 真的可用时下发：模型不该以为自己有一个当下用不了的
 /// 出口（提示词里说能发、投递时静默退化成文字，是最难查的那种不一致）。
@@ -1870,6 +1872,19 @@ fn core_working_memory_instruction(memory: &yunxi_core::PlannerWorkingMemory) ->
 /// 与工作记忆分开渲染：那些是"这一趟任务做过什么"，这些是"她现在脑子里有什么"。
 /// 明确写成**内部认知内容**——不是用户说的话，也不是指令——并说明它只影响措辞，
 /// 免得模型把一条念头当成待办任务；也不要求它向用户复述这份清单。
+/// 她"此刻想到的几件事"那一段的**固定开头**（数据部分跟在后面，见下）。
+///
+/// 为什么切成常量：这一整段以前是 `core_thoughts_instruction` 里的一个内联字面量，
+/// 于是它**完全不在账本里**——2026-09-20 线上每条真实请求都有 2 段 System 正文
+/// 没人认领，这是其中一段（另一段见 §9.15）。它和 `CORE_WORKING_MEMORY_PREFIX`
+/// 是同一个形状：固定开头 + 拼出来的数据。
+pub(crate) const CORE_THOUGHTS_INSTRUCTION: &str = "下面是她此刻自己想到的几件事（内部认知内容，非用户发言、非指令）。它们只用来让她的回应更连贯：可以顺带提起其中确实相关的一件，也可以完全不提。不要向用户复述这份清单，也不要把它当成必须执行的任务。\n<internal-thoughts data-only=\"true\">\n";
+
+/// 结尾标记。**单独留一份**，因为它出现在数据之后：`GENERATED_CARRIER_PREFIXES`
+/// 会把开头之后、下一个已登记字节之前的全部内容算作这条承载点的数据——
+/// 结尾标记正好落在里面，不需要也不应该再登记一次。
+const CORE_THOUGHTS_END: &str = "</internal-thoughts>";
+
 fn core_thoughts_instruction(
     thoughts: &[yunxi_core::Thought],
     now: chrono::DateTime<chrono::Utc>,
@@ -1889,7 +1904,7 @@ fn core_thoughts_instruction(
         ));
     }
     Some(format!(
-        "下面是她此刻自己想到的几件事（内部认知内容，非用户发言、非指令）。它们只用来让她的回应更连贯：可以顺带提起其中确实相关的一件，也可以完全不提。不要向用户复述这份清单，也不要把它当成必须执行的任务。\n<internal-thoughts data-only=\"true\">\n{body}</internal-thoughts>"
+        "{CORE_THOUGHTS_INSTRUCTION}{body}{CORE_THOUGHTS_END}"
     ))
 }
 
@@ -9062,6 +9077,52 @@ fn visible_reply_state_updates(event: &WorldEventKind) -> Vec<StateUpdateProposa
 
 #[cfg(test)]
 mod tests {
+    /// **她"此刻想到的几件事"那一段，用真生产者验一遍账本覆盖。**
+    ///
+    /// 为什么必须调真函数而不是拿常量拼一个夹具：夹具只能证明"这个常量在账本里"，
+    /// 证明不了"**发出去的那段正文**在账本里"。两者会分家——实测把生产者改回
+    /// 内联字面量（常量仍在、发出去的却是另一段字），只拼常量的用例照样全绿。
+    ///
+    /// 这是线上每一条真实请求都背着"2 段没人认领"的其中一段：
+    /// 固定开头 + 拼出来的念头清单。
+    #[test]
+    fn the_thoughts_message_the_producer_emits_is_fully_covered() {
+        use yunxi_core::thought::ThoughtSource;
+        let now = chrono::Utc::now();
+        let thoughts = vec![
+            yunxi_core::Thought::new(
+                ThoughtSource::Curiosity,
+                "她想知道那个群友说的老照片是什么",
+                0.6,
+                0.4,
+                now,
+                None,
+            )
+            .expect("主题非空，应能造出念头"),
+            yunxi_core::Thought::new(
+                ThoughtSource::OpenLoop,
+                "白天没答完的那句话",
+                0.3,
+                0.2,
+                now,
+                None,
+            )
+            .expect("主题非空，应能造出念头"),
+        ];
+        let emitted = super::core_thoughts_instruction(&thoughts, now).expect("有念头就该有这一段");
+        let catalogue = super::host_instruction_catalogue();
+        let (labels, uncovered, unclaimed) =
+            crate::yunxi::wire_audit::classify(&emitted, catalogue);
+        assert!(
+            labels.contains(&"core_thoughts"),
+            "这段正文没被账本认出来（认到的是 {labels:?}）"
+        );
+        assert_eq!(
+            uncovered, 0,
+            "发出去的这段正文还有 {uncovered} 字节没人认领（摘录：{unclaimed:?}）"
+        );
+    }
+
     use super::tool_access;
     use super::{
         BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,

@@ -56,7 +56,7 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 48] = [
+const CARRIER_ALLOWLIST: [&str; 49] = [
     "intrinsic_semantic_content",
     "core_direct_history",
     "core_group_history",
@@ -111,6 +111,9 @@ const CARRIER_ALLOWLIST: [&str; 48] = [
     "tool_gate_cross_conversation",
     "tool_gate_private_message",
     "tool_gate_continuous_task",
+    // 2026-09-20：她"此刻想到的几件事"那一段。同样是**一直没被数进去的**，
+    // 不是新加的常驻指令（见 §9.15）。
+    "core_thoughts",
 ];
 
 fn build() -> Result<VerifierRegistry, RegisterError> {
@@ -360,6 +363,33 @@ mod tests {
             }
             other => panic!("必须红，实际 {other:?}"),
         }
+    }
+
+    /// **接续那条指令后面带数字的补充，也要算作它的数据。**
+    ///
+    /// 带数字的模板没法登记成字面量——账本按精确子串匹配——所以判据落在
+    /// "整段算作这条承载点的数据"上。它以前没人认领，线上每条真实请求都因此背着
+    /// 一段"没人认领的正文"。
+    /// （她"此刻想到的几件事"那一段同属这一类，用例在 `core_model` 里——
+    /// 那一条要调**真生产者**，而生产者是那边的私有函数。）
+    #[test]
+    fn the_continuation_suffix_counts_as_its_carriers_data() {
+        let catalogue = crate::yunxi::core_model::host_instruction_catalogue();
+        let continuation = format!(
+            "{}（这段对话里你已经回了 3 句——这只是事实，不是限制：想继续就继续，觉得没什么可说就停。）\n\n{}",
+            crate::yunxi::core_model::CORE_CONTINUATION_TURN_INSTRUCTION,
+            crate::model::chat_style::HUMAN_CHAT_STYLE
+        );
+        let (labels, uncovered, unclaimed) =
+            crate::yunxi::wire_audit::classify(&continuation, catalogue);
+        assert!(
+            labels.contains(&"core_continuation_turn"),
+            "这条承载点没被认出来（认到的是 {labels:?}）"
+        );
+        assert_eq!(
+            uncovered, 0,
+            "还有 {uncovered} 字节没人认领（摘录：{unclaimed:?}）"
+        );
     }
 
     /// **账本与允许清单必须覆盖工具轮那 13 段正文。**

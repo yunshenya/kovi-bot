@@ -35,7 +35,7 @@ pub(super) const TABLE: &str = "yunxi_wire_audits";
 ///
 /// 与 `host_instruction_catalogue` 分开，是因为两者语义不同：
 /// 账本里的条目是"这段字节就是这条指令"，这里是"从这里开始，后面是它的数据"。
-pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 5] = [
+pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 7] = [
     (
         "sing_templates",
         crate::yunxi::core_model::SING_TEMPLATES_PREFIX,
@@ -52,6 +52,17 @@ pub(super) const GENERATED_CARRIER_PREFIXES: [(&str, &str); 5] = [
     (
         "core_working_memory",
         crate::yunxi::core_model::CORE_WORKING_MEMORY_PREFIX,
+    ),
+    (
+        "core_thoughts",
+        crate::yunxi::core_model::CORE_THOUGHTS_INSTRUCTION,
+    ),
+    (
+        // 接续那条指令后面跟的是一句**带数字的**补充（"你已经回了 N 句"）。
+        // 带数字的模板没法登记成字面量——账本按**精确子串**匹配，
+        // 所以它天然属于"承载点 + 拼出来的数据"这一类。
+        "core_continuation_turn",
+        crate::yunxi::core_model::CORE_CONTINUATION_TURN_INSTRUCTION,
     ),
 ];
 
