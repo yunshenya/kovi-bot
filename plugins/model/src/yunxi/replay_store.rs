@@ -1,0 +1,242 @@
+//! 回合回放账本：把 Core 每轮决策的可评估字段落库（P0）。
+//!
+//! Core 在 [`TurnReport::replay`](yunxi_core::TurnReport) 上给出这一轮的决策记录，
+//! 宿主负责落库——**Core 不持久化**（运行时热路径不落库是既有纪律）。
+//!
+//! # 为什么这张表不含正文
+//!
+//! `TurnReplay::state_delta` 里会夹带用户内容（例如"话题被改成 X"）。把用户文本
+//! 写进一张**训练语料表**，就欠了一份按人删除的能力；而这张表按设计**不存 person /
+//! conversation 标识**（决策分布不需要它们，少一分标识少一分泄漏面）。
+//! 所以本表只落**条数**，正文暂不落——等删除屏障覆盖到这张表之后再补，
+//! 而不是先落下来再想怎么删。这是 AGENTS.md 第 4 条意义上的"别埋雷"。
+//!
+//! # 三条纪律
+//!
+//! - **best-effort**：写失败只 WARN，绝不影响回合。
+//! - **有保留期**：它是训练数据不是事实来源，默认 30 天。
+//! - **追加式**：只 INSERT 与按时间 DELETE，没有 UPDATE。
+
+use chrono::{DateTime, Duration, Utc};
+use sqlx_core::query::query;
+use sqlx_postgres::PgPool;
+use yunxi_core::TurnReplay;
+
+/// 表名。手工排查与删除屏障都要用它，集中一处。
+pub(super) const TABLE: &str = "yunxi_turn_replays";
+
+/// 建表语句。
+pub(super) fn ddl() -> String {
+    format!(
+        r#"CREATE TABLE IF NOT EXISTS {TABLE} (
+            id                BIGSERIAL PRIMARY KEY,
+            occurred_at       TIMESTAMPTZ NOT NULL,
+            policy_version    TEXT NOT NULL,
+            propensity        REAL NOT NULL,
+            action_set        TEXT[] NOT NULL,
+            chosen_action     TEXT NOT NULL,
+            event_type        TEXT NOT NULL,
+            scope_kind        TEXT NOT NULL,
+            priority          TEXT NOT NULL,
+            attention         TEXT NOT NULL,
+            attention_reason  TEXT NOT NULL,
+            salience          SMALLINT NOT NULL,
+            state_delta_lines SMALLINT NOT NULL,
+            delivered         BOOLEAN NOT NULL,
+            action_results    INTEGER NOT NULL,
+            created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )"#
+    )
+}
+
+/// 保留期清理用的时间索引，以及按决策标签取数的索引。
+pub(super) const INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_retention_idx
+     ON yunxi_turn_replays (occurred_at)",
+    "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_decision_idx
+     ON yunxi_turn_replays (chosen_action, occurred_at DESC)",
+];
+
+/// 状态差分的**条数**（不是正文——见模块文档）。
+///
+/// 空串 = 0 条；否则按 `；` 分隔计数。
+fn state_delta_lines(state_delta: &str) -> u16 {
+    if state_delta.is_empty() {
+        return 0;
+    }
+    // **只数非空段**：结尾多一个分隔符不该凭空多出一条迁移。
+    u16::try_from(
+        state_delta
+            .split('；')
+            .filter(|segment| !segment.trim().is_empty())
+            .count(),
+    )
+    .unwrap_or(u16::MAX)
+}
+
+/// 建表（幂等）。随其它认知存储一起在启动时初始化。
+pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
+    query(&ddl()).execute(pool).await?;
+    for statement in INDEXES {
+        query(statement).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// 落一条回放。调用方负责 best-effort。
+pub(super) async fn append(
+    pool: &PgPool,
+    occurred_at: DateTime<Utc>,
+    replay: &TurnReplay,
+) -> Result<u64, sqlx_core::error::Error> {
+    let outcome = query(&format!(
+        "INSERT INTO {TABLE} (
+            occurred_at, policy_version, propensity, action_set, chosen_action,
+            event_type, scope_kind, priority, attention, attention_reason, salience,
+            state_delta_lines, delivered, action_results
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"
+    ))
+    .bind(occurred_at)
+    .bind(replay.policy_version.clone())
+    .bind(replay.propensity)
+    .bind(replay.action_set.clone())
+    .bind(replay.chosen_action.clone())
+    .bind(replay.event_type.clone())
+    .bind(replay.scope_kind.clone())
+    .bind(replay.priority.clone())
+    .bind(replay.attention.clone())
+    .bind(replay.attention_reason.clone())
+    .bind(i16::from(replay.salience))
+    .bind(i16::try_from(state_delta_lines(&replay.state_delta)).unwrap_or(i16::MAX))
+    .bind(replay.delivered)
+    .bind(i32::from(replay.action_results))
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
+}
+
+/// 按保留期清理。`retention_days <= 0` 表示"不清理"。
+pub(super) async fn prune(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    retention_days: i64,
+) -> Result<u64, sqlx_core::error::Error> {
+    if retention_days <= 0 {
+        return Ok(0);
+    }
+    let cutoff = now - Duration::days(retention_days);
+    let outcome = query(&format!("DELETE FROM {TABLE} WHERE occurred_at < $1"))
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(outcome.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state_delta_lines;
+
+    /// **落库 → 读回 → 按保留期清理，整条路走一遍。**
+    ///
+    /// 钉三件事：① 字段真的进库（含 `state_delta_lines` 只存条数这一点）；
+    /// ② 保留期到点的行会被删；③ `retention_days = 0` 是"不清理"而不是"全删"。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn replay_rows_round_trip_and_respect_the_retention_window() {
+        use super::{append, initialize_schema, prune};
+        use chrono::{Duration, Utc};
+        use sqlx_core::query::query;
+        use sqlx_core::row::Row;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                initialize_schema(&pool).await.expect("should initialize");
+
+                let now = Utc::now();
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let replay = TurnReplay {
+                    policy_version: format!("{REPLAY_POLICY_VERSION}+{tag}"),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["speak".to_owned()],
+                    chosen_action: "speak".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "attend".to_owned(),
+                    attention_reason: "addressed_to_agent".to_owned(),
+                    salience: 70,
+                    state_delta: "affect.valence += 0.1；relation.trust += 1".to_owned(),
+                    delivered: true,
+                    action_results: 1,
+                };
+                assert_eq!(append(&pool, now, &replay).await.expect("append"), 1);
+
+                let row = query(
+                    "SELECT policy_version, chosen_action, action_set, salience, \
+                     state_delta_lines, delivered FROM yunxi_turn_replays \
+                     WHERE policy_version = $1",
+                )
+                .bind(replay.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("should read the replay row");
+                assert_eq!(row.get::<String, _>("chosen_action"), "speak");
+                assert_eq!(
+                    row.get::<Vec<String>, _>("action_set"),
+                    vec!["speak".to_owned()]
+                );
+                assert_eq!(row.get::<i16, _>("salience"), 70);
+                assert_eq!(
+                    row.get::<i16, _>("state_delta_lines"),
+                    2,
+                    "差分只存条数，不存正文（正文含用户话题）"
+                );
+                assert!(row.get::<bool, _>("delivered"));
+
+                // 保留期 0 = 不清理。
+                assert_eq!(prune(&pool, now, 0).await.expect("prune noop"), 0);
+
+                // 把时间推到保留期之外，再按 30 天清理——这一行必须走。
+                let stale = now - Duration::days(40);
+                assert_eq!(
+                    append(&pool, stale, &replay).await.expect("append stale"),
+                    1
+                );
+                let removed = prune(&pool, now, 30).await.expect("prune");
+                assert!(removed >= 1, "过期行必须被清掉，实际清掉 {removed} 条");
+                let remaining: i64 = sqlx_core::query_scalar::query_scalar(
+                    "SELECT COUNT(*) FROM yunxi_turn_replays WHERE policy_version = $1",
+                )
+                .bind(replay.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+                assert_eq!(remaining, 1, "保留期内的那一行要留下");
+            });
+    }
+
+    /// 空差分是 0 条，不是 1 条——空白与"一条迁移"是两件事，
+    /// 而这条计数是训练时区分"这一轮什么都没改"与"改了一条"的唯一依据。
+    #[test]
+    fn state_delta_lines_counts_only_real_transitions() {
+        assert_eq!(state_delta_lines(""), 0);
+        assert_eq!(state_delta_lines("affect.valence += 0.1"), 1);
+        assert_eq!(
+            state_delta_lines("affect.valence += 0.1；relation.trust += 1"),
+            2
+        );
+        // 结尾分隔符不该多算一条（第一版实现就是这么错的，这条断言是改回来之后补的）。
+        assert_eq!(state_delta_lines("a；"), 1);
+        // 连续分隔符同样不该虚增。
+        assert_eq!(state_delta_lines("a；；b"), 2);
+    }
+}

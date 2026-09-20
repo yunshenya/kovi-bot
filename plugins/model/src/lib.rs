@@ -1142,6 +1142,14 @@ async fn main() {
                         Err(error) => eprintln!("[ERROR] Yunxi 消息映射清理失败: {}", error),
                     }
                 }
+                // P0 回放账本：按保留期清理（训练数据不是事实来源，保留期比记忆短）。
+                match yunxi::prune_turn_replays().await {
+                    Ok(removed) if removed > 0 => {
+                        println!("[INFO] 回合回放账本清理完成，移除 {} 条", removed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[WARN] 回合回放账本清理失败: {error}"),
+                }
                 yunxi::observe_mind_maintenance_tick();
                 let interval = config::get().memory().maintenance_interval_secs();
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(interval)).await;

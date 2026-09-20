@@ -3772,6 +3772,18 @@ impl KoviCoreObserver<'_> {
                 report.state_transitions.join(" | "),
             );
         }
+        // **P0：把这一轮的决策落成回放数据。** 离线评估与表达头训练都吃这份语料，
+        // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
+        // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
+        if let Some(replay) = report.replay.as_ref()
+            && let Err(error) = super::record_turn_replay(replay).await
+        {
+            kovi::log::warn!(
+                "回合回放落库失败（不影响本轮）: event_id={} action={} error={error}",
+                event.id(),
+                replay.chosen_action,
+            );
+        }
         match &report.outcome {
             yunxi_core::TurnOutcome::Planned { plan, actions } => {
                 if let Some(observation) = report.observed.as_ref() {

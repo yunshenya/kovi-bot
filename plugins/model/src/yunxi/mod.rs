@@ -35,6 +35,7 @@ pub(crate) mod proactive_state_store;
 pub(crate) mod qq;
 mod relation_note_store;
 mod relation_store;
+mod replay_store;
 mod schema;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
@@ -225,6 +226,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresMemoryStore::new(identities, pool.clone()));
         store.initialize_schema().await?;
         let _ = MEMORY_STORE.set(store);
+    }
+    // 回合回放账本（P0）：只建表，没有 store 单例——它只追加与按时间清理。
+    if let Err(error) = replay_store::initialize_schema(&pool).await {
+        // 建表失败不该拦住启动：回放是旁路采集，聊天本身不依赖它。
+        eprintln!("[WARN] 回合回放账本初始化失败，本轮的决策数据不会落库: {error}");
     }
     if MEMORY_TRACE_STORE.get().is_none() {
         let store = Arc::new(PostgresMemoryTraceStore::new(pool.clone()));
@@ -1629,6 +1635,30 @@ where
     Err(anyhow::Error::new(last_error.expect(
         "Mind erasure loop always records a failed attempt",
     )))
+}
+
+/// 回放账本的保留天数（训练数据不是事实来源，所以比记忆短）。
+const REPLAY_LOG_RETENTION_DAYS: i64 = 30;
+
+/// 落一条回合回放（P0）。**best-effort**：失败只返回错误字符串，调用方记一行日志即可，
+/// 绝不影响回合本身——回放是旁路采集，聊天不依赖它。
+pub(crate) async fn record_turn_replay(replay: &yunxi_core::TurnReplay) -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    replay_store::append(pool, chrono::Utc::now(), replay)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 按保留期清理回放账本（维护轮调用）。失败返回错误字符串，由调用方决定怎么报。
+pub(crate) async fn prune_turn_replays() -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    replay_store::prune(pool, chrono::Utc::now(), REPLAY_LOG_RETENTION_DAYS)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Remove the canonical Core person and all QQ direct conversations belonging

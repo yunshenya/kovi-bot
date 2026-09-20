@@ -105,6 +105,7 @@ pub mod perception;
 pub mod platform;
 pub mod prediction;
 pub mod proactive;
+pub mod replay;
 pub mod runtime;
 pub mod state;
 pub mod thought;
@@ -195,6 +196,9 @@ pub use crate::platform::ports::{
     GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
     MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
     OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
+};
+pub use crate::replay::{
+    DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, ReplayAction, TurnReplay,
 };
 pub use crate::state::cognitive::{
     AttentionState, CognitiveLoad, CognitiveState, MAX_STATE_CHANGES,

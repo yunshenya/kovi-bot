@@ -79,6 +79,15 @@ pub struct TurnReport {
     /// 与 [`crate::CognitiveRuntime::recent_transitions`] 分开：那是跨回合的尾巴，
     /// 这个是"刚刚这一轮改了什么"。宿主拿它记日志、上面板——Core 自己不落库、不打印。
     pub state_transitions: Vec<String>,
+    /// **这一轮决策的回放记录**（P0）。
+    ///
+    /// 给宿主落库用：离线评估与策略训练都要"当时看到了什么、有哪些候选、选了哪个、
+    /// 概率多少、结果如何"，而这些只在当轮存在。**没有时间戳**——Core 的判定层不读
+    /// 系统时钟，时间由宿主落库时补。
+    ///
+    /// 被拒的回合（事件非法、作用域非法）没有决策，所以是 `None`；**沉默的回合有记录**，
+    /// 恰恰因为它也是决策（见 [`crate::replay::ReplayAction::Silent`]）。
+    pub replay: Option<crate::replay::TurnReplay>,
     /// **这一次主动接触真的投出去了**（`is_turn_output == false`，落点是人）。
     ///
     /// 与 [`Self::delivered_replies`] 分开：那个集合只装"本轮产出"（回复），而主动
@@ -155,6 +164,10 @@ impl TurnReport {
             autonomous: None,
             initiative,
             state_transitions,
+            // **取消的回合不进回放**：宿主把它丢掉了，所以这不是一次"生效的决策"。
+            // 把它当成一次发言去训练，等于教模型"这一轮该说话"——而那一轮根本
+            // 没有发生。取消率是宿主侧的另一件事，归 metrics，不归这份语料。
+            replay: None,
         }
     }
 
@@ -168,6 +181,7 @@ impl TurnReport {
             autonomous: None,
             initiative: None,
             state_transitions: Vec::new(),
+            replay: None,
         }
     }
 
@@ -595,19 +609,33 @@ async fn observe(
         // cancellation query is not consulted here. Rejected events are still
         // reported so the host can release the lease they carry.
         let report = match outcome {
-            ProcessingOutcome::Observed(observation) => TurnReport {
-                outcome: TurnOutcome::Planned {
-                    plan: DecisionPlan::silent(),
-                    actions: Vec::new(),
-                },
-                observed: Some(observation),
-                delivered_replies: Vec::new(),
-                expected_directive: None,
-                autonomous_tick: observation.event_type == EventType::AutonomousConversationTick,
-                autonomous: None,
-                initiative: None,
-                state_transitions: runtime.take_turn_transitions(),
-            },
+            ProcessingOutcome::Observed(observation) => {
+                let state_transitions = runtime.take_turn_transitions();
+                // 兼容宿主没有规划器：这一轮的动作总是"沉默"——而沉默也是决策的一种，
+                // 照样记一条（**缺席本身是训练数据**）。
+                let replay = crate::replay::TurnReplay::planned(
+                    &observation,
+                    crate::replay::ReplayAction::Silent,
+                    false,
+                    0,
+                    &state_transitions,
+                );
+                TurnReport {
+                    outcome: TurnOutcome::Planned {
+                        plan: DecisionPlan::silent(),
+                        actions: Vec::new(),
+                    },
+                    observed: Some(observation),
+                    delivered_replies: Vec::new(),
+                    expected_directive: None,
+                    autonomous_tick: observation.event_type
+                        == EventType::AutonomousConversationTick,
+                    autonomous: None,
+                    initiative: None,
+                    state_transitions,
+                    replay: Some(replay),
+                }
+            }
             ProcessingOutcome::RejectedEvent { .. } => {
                 TurnReport::invalid(TurnOutcome::InvalidEvent)
             }
@@ -702,6 +730,25 @@ fn planned_report(
             }
         }
     });
+    // 决策标签的判据（顺序即优先级）：主动接触 → 有可见正文 → 有动作结算 → 沉默。
+    // 主动接触排在前面，因为它是"落点是人、且不是本轮产出"的那一类；它与"有正文"
+    // 理论上互斥，但真同时出现时宁可记成前者——那才是这一轮真正在做的事。
+    let chosen = if initiative.is_some() {
+        crate::replay::ReplayAction::Initiative
+    } else if !delivered_replies.is_empty() {
+        crate::replay::ReplayAction::Speak
+    } else if !actions.is_empty() {
+        crate::replay::ReplayAction::Act
+    } else {
+        crate::replay::ReplayAction::Silent
+    };
+    let replay = crate::replay::TurnReplay::planned(
+        &observation,
+        chosen,
+        !delivered_replies.is_empty(),
+        actions.len(),
+        &state_transitions,
+    );
     TurnReport {
         outcome: TurnOutcome::Planned {
             plan: plan.clone(),
@@ -714,6 +761,7 @@ fn planned_report(
         autonomous,
         initiative,
         state_transitions,
+        replay: Some(replay),
     }
 }
 
@@ -992,6 +1040,8 @@ mod tests {
         ticks: Vec<crate::TickKind>,
         /// 每份回合报告里带来的**本轮状态迁移**。
         transitions: Vec<Vec<String>>,
+        /// 每份回合报告里带来的**回放记录**（P0）。
+        replays: Vec<Option<crate::replay::TurnReplay>>,
         /// `should_process` is a shared query, so recording uses interior
         /// mutability exactly as a real host would.
         authorized: Mutex<Vec<bool>>,
@@ -1019,6 +1069,7 @@ mod tests {
             self.turns.push(report.outcome.clone());
             self.delivered.push(report.delivered_replies.clone());
             self.transitions.push(report.state_transitions.clone());
+            self.replays.push(report.replay.clone());
             Box::pin(async {})
         }
 
@@ -1380,6 +1431,74 @@ mod tests {
         assert!(
             runtime.take_turn_transitions().is_empty(),
             "报告取走之后，本轮账不该还留着东西"
+        );
+    }
+
+    /// **回放记录要真的随回合报告出来，且四条标签按证据选。**
+    ///
+    /// 这是 P0 的数据入口：宿主拿它落库，离线评估与表达头训练都吃这份语料。
+    /// 判据必须落在**报告**上（而不是 `TurnReplay::planned` 的单元测试上）——
+    /// 单元测试证明"函数算得对"，这条证明"它真的被接进了回合"。
+    #[test]
+    fn the_turn_report_carries_a_replay_record() {
+        let conversation_id = ConversationId::new();
+
+        /// 一个正常回复的计划。
+        struct ReplyModel {
+            conversation_id: ConversationId,
+        }
+
+        impl ModelBackend for ReplyModel {
+            fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+                let conversation_id = self.conversation_id;
+                Box::pin(async move {
+                    Ok(DecisionPlan {
+                        disposition: DecisionDisposition::Reply,
+                        intents: vec![CognitiveIntent::reply(
+                            conversation_id,
+                            MessageContent::text("在的"),
+                        )],
+                        state_updates: Vec::new(),
+                        expectations: Vec::new(),
+                        goal: None,
+                    })
+                })
+            }
+        }
+
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+        runtime.install_services(CoreServices::new(Arc::new(ReplyModel { conversation_id })));
+        block_on(handle.submit(message_event(conversation_id))).expect("submit");
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
+
+        let replay = observer.replays[0]
+            .as_ref()
+            .expect("走到决策的回合必须带一条回放记录");
+        assert_eq!(replay.chosen_action, "speak", "这一轮真的说了话");
+        assert_eq!(replay.action_set, vec!["speak".to_owned()]);
+        assert!(replay.delivered, "有正文跨过投递边界");
+        assert_eq!(replay.event_type, "message_received");
+        assert_eq!(replay.scope_kind, "conversation");
+        assert_eq!(
+            replay.propensity,
+            crate::replay::DETERMINISTIC_PROPENSITY,
+            "今天的策略是确定性的：倾向值 1.0 是真实值，不是占位符"
+        );
+        assert_eq!(
+            replay.policy_version,
+            crate::replay::REPLAY_POLICY_VERSION,
+            "策略版本必须随记录一起落下来，否则离线评估分不清策略"
+        );
+        assert!(
+            replay.action_results > 0,
+            "有动作结算就该有计数：{}",
+            replay.action_results
         );
     }
 
