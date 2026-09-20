@@ -62,6 +62,8 @@ mod tests {
 
     #[test]
     fn status_without_runtime_is_graceful() {
+        // 它 reset 的是进程级全局态；不持锁就会把并行的世界模型用例清成 0。
+        let _serial = crate::yunxi::world_model_test_serial();
         crate::yunxi::world_model::reset_for_tests();
         let status = handle_world_command("#情境").expect("status");
         // No storage configured (tests never enable the feature) → fallback.

@@ -2121,6 +2121,33 @@ pub(crate) fn db_test_serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 世界模型**内存态**的用例互斥锁。
+///
+/// # 为什么需要它
+///
+/// `world_model::record_observation` 被**生产路径**直接调用（记忆创建、工具预期），
+/// 而 `world_model_mandatory_tests` 断言的是"reset 之后记一条，全局计数正好是 1"。
+/// 这两件事在同一个进程里并行跑就会撞：另一个用例的 `reset_for_tests()` 把它清零，
+/// 断言读到 0（或别的用例记的一条让它读到 2）。**单独跑永远绿，整批跑随机红**——
+/// 2026-09-20 跑整批时红过一次，单独 `--exact` 跑是绿的。
+///
+/// 与 [`db_test_serial`] 是同一类东西，分开两把锁是因为它们保护的不是同一份状态。
+///
+/// # 边界（如实说明）
+///
+/// 它挡的是**当前**会碰这份全局态的三处用例：本模块的必需性用例、
+/// `model::world_commands` 的命令用例、`#[ignore]` 的擦除用例。
+/// 新写的用例若走到会记观察的生产路径（`observe_world_fact` /
+/// `feed_tool_prediction_errors`），**也必须持有它**——这一点代码强制不了，
+/// 只能写在这里。
+#[cfg(test)]
+pub(crate) fn world_model_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static WORLD_MODEL_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WORLD_MODEL_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod activity_tests {
     use super::ActivitySnapshot;
@@ -2736,6 +2763,8 @@ mod erasure_tests {
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn erasure_then_persist_does_not_resurrect_the_deleted_person() {
         let _guard = crate::yunxi::db_test_serial();
+        // 它 reset 并写这份全局态，所以也归世界模型那把锁管。
+        let _world_serial = crate::yunxi::world_model_test_serial();
         use crate::yunxi::world_model_store::PostgresWorldModelStore;
         use sqlx_postgres::PgPoolOptions;
         use std::sync::Arc;
@@ -3475,6 +3504,8 @@ mod world_model_mandatory_tests {
 
     #[test]
     fn world_model_records_without_an_enable_switch() {
+        // 必须持锁：这条断言的是全局绝对计数，而别的用例会 reset 或记观察。
+        let _serial = super::world_model_test_serial();
         super::world_model::reset_for_tests();
         record_one_probe_observation();
         assert!(
