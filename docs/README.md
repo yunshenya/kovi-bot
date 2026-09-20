@@ -95,6 +95,10 @@
 | P5 | 自发接触内核化（替换宿主随机抽签） | 未开始 |
 | P6 | 持续闭环 + 治理（三速学习、评测门禁） | 未开始；依据见 [`research/learning-loop.md`](research/learning-loop.md) |
 
+**自研可增长模型 + 4c4g 云端部署**：[`yunxi-custom-model-growth-plan.md`](yunxi-custom-model-growth-plan.md)
+——4 GB 的真实内存账（实测 GGUF 尺寸）、prefill 才是真瓶颈（17–30 tok/s）、
+四种部署形态、自研的两种口径、增长阶梯（词表→记忆→技能→宽度/深度→适配器）与产物流水线。
+
 **评测与验收协议（P0 交付物）**：[`yunxi-eval-protocol.md`](yunxi-eval-protocol.md)
 ——指标定义、成对门禁、隐藏考试集、裁判纪律、回放字段（含 propensity）、漂移探针与变异测试清单。
 
