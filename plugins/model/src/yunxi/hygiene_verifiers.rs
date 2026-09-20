@@ -50,6 +50,11 @@ pub(super) const TURN_REPLAY_RETENTION: &str = "hygiene.turn_replay_retention";
 pub(super) const MEMORY_RECALL_INTEGRITY: &str = "hygiene.memory_recall_integrity";
 /// P0 四张表**真的建出来了**（集合相等）。
 pub(super) const P0_TABLES_PRESENT: &str = "hygiene.p0_tables_present";
+/// 有 Core 回合在跑，语料就**不能一条都没有**。
+pub(super) const DIALOGUE_CORPUS_FRESH: &str = "hygiene.dialogue_corpus_fresh";
+
+/// 看多少天。够长才有样本，够短才跟得上"写入是不是停了"。
+const CORPUS_WINDOW_DAYS: i64 = 7;
 
 /// P0 落地的四张表。**这是它们的唯一清单**：加一张 P0 表就在这里加一行。
 ///
@@ -82,6 +87,11 @@ fn build() -> Result<VerifierRegistry, RegisterError> {
         P0_TABLES_PRESENT,
         VerifierKind::SetEquality,
         "P0 四张日志/账本表都真的建出来了（建表全是 WARN 级，静默失败时它会红）",
+    )?)?;
+    registry.register(VerifierSpec::new(
+        DIALOGUE_CORPUS_FRESH,
+        VerifierKind::Invariant,
+        "有 Core 回合在跑时，对话语料不能一条都没有（写入静默停掉时它会红）",
     )?)?;
     Ok(registry)
 }
@@ -122,6 +132,52 @@ async fn stale_turn_replays(
     .bind(cutoff)
     .fetch_one(pool)
     .await
+}
+
+/// 窗口内的 `(Core 回合数, 语料条数)`。
+///
+/// 判据的分母取自**请求审计**：每一次 Core 回合都会在那张表里留一行，
+/// 所以它是"这一段到底有没有在跑"的权威凭据——不需要额外的心跳。
+async fn corpus_window(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<(i64, i64), sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let row = sqlx_core::query::query(&format!(
+        "SELECT
+            (SELECT COUNT(*) FROM {audits} WHERE occurred_at >= $1) AS turns,
+            (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples",
+        audits = wire_audit::TABLE,
+        samples = super::dialogue_store::TABLE,
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    Ok((row.get::<i64, _>("turns"), row.get::<i64, _>("samples")))
+}
+
+/// **有回合在跑，语料却一条都没有** → 写入静默停掉了。
+///
+/// 为什么这个门禁值得存在：语料是第 2 步训练人格 LoRA 的唯一输入，而它是
+/// best-effort 写的（失败只 WARN）。也就是说它**可以一声不响地停掉**，
+/// 而且停掉之后所有别的指标都正常——等到要训练时才发现库里是空的。
+///
+/// 三态用在这里：窗口里**一个回合都没有**时是 `Inconclusive`（判不了），
+/// 不是 `Pass`。停了一周生产会让"没有语料"看起来像正常。
+fn corpus_freshness_verdict(turns: i64, samples: i64) -> Verdict {
+    if turns <= 0 {
+        return Verdict::Inconclusive {
+            reason: "窗口内没有 Core 回合，语料是否在写无从判断".to_owned(),
+        };
+    }
+    if samples <= 0 {
+        return Verdict::Fail {
+            reason: format!(
+                "窗口内有 {turns} 个 Core 回合，但对话语料一条都没有：写入很可能已经停掉"
+            ),
+        };
+    }
+    Verdict::Pass
 }
 
 /// 这四张表里**实际存在**的那些。
@@ -186,6 +242,15 @@ pub(super) async fn verdicts(pool: &PgPool, now: DateTime<Utc>) -> Vec<(Verifier
         MEMORY_RECALL_INTEGRITY.to_owned(),
         from_count(orphan_memory_recalls(pool).await, "指向已删记忆的召回行"),
     );
+    outcomes.insert(
+        DIALOGUE_CORPUS_FRESH.to_owned(),
+        match corpus_window(pool, now - Duration::days(CORPUS_WINDOW_DAYS)).await {
+            Ok((turns, samples)) => corpus_freshness_verdict(turns, samples),
+            Err(error) => Verdict::Inconclusive {
+                reason: format!("这一轮判不了语料是否在写：{error}"),
+            },
+        },
+    );
     let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
     outcomes.insert(
         P0_TABLES_PRESENT.to_owned(),
@@ -233,6 +298,7 @@ mod tests {
         assert_eq!(
             registry.names(),
             vec![
+                DIALOGUE_CORPUS_FRESH,
                 MEMORY_RECALL_INTEGRITY,
                 P0_TABLES_PRESENT,
                 TURN_REPLAY_RETENTION,
@@ -286,6 +352,32 @@ mod tests {
             assert_eq!(verdict, Verdict::not_run());
             assert_eq!(verdict.reason(), Some(NOT_RUN_REASON));
         }
+    }
+
+    /// **"有回合在跑、语料一条都没有"必须红；没有回合时是"判不了"。**
+    ///
+    /// 这条门禁盯的是**写入静默停掉**：语料是 best-effort 写的，失败只 WARN，
+    /// 所以它可以一声不响地停，而停掉之后别的指标全都正常——
+    /// 等到要训练时才发现库里是空的。
+    #[test]
+    fn a_silently_stopped_corpus_writer_goes_red_not_green() {
+        // 有回合、没语料：红。
+        match corpus_freshness_verdict(120, 0) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains("120"), "理由要说清有多少回合：{reason}")
+            }
+            other => panic!("写入停掉必须红，实际 {other:?}"),
+        }
+        // 正常：绿。
+        assert_eq!(corpus_freshness_verdict(120, 37), Verdict::Pass);
+        // **窗口里没有回合**：判不了，不是通过。停了一周生产会让"没有语料"
+        // 看起来完全正常——这正是三态存在的理由。
+        assert_eq!(
+            corpus_freshness_verdict(0, 0),
+            Verdict::Inconclusive {
+                reason: "窗口内没有 Core 回合，语料是否在写无从判断".to_owned()
+            }
+        );
     }
 
     /// **真库：门禁跟着数据走，红绿都能真的出现，判定也真的落库。**
@@ -386,7 +478,16 @@ mod tests {
                     .await
                     .expect("should record the run");
                 assert_eq!(recorded as usize, dirty.len(), "注册表里每个门禁一行");
-                assert_eq!(failing, vec![WIRE_AUDIT_RETENTION.to_owned()]);
+                // 两条一起红：这轮塞了审计行（= 有回合在跑）却没写语料，
+                // 所以"语料是不是在写"那条也如实报了红。
+                assert_eq!(
+                    failing,
+                    vec![
+                        DIALOGUE_CORPUS_FRESH.to_owned(),
+                        WIRE_AUDIT_RETENTION.to_owned()
+                    ],
+                    "两条门禁都该红，且按名字有序"
+                );
 
                 // 4. "缺字段的记录被拒收"：这两条都必须被 CHECK 挡住。
                 let no_reason = query(&format!(
