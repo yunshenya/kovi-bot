@@ -33,6 +33,7 @@ mod owner_lock;
 pub(crate) mod peer_context;
 pub(crate) mod proactive;
 pub(crate) mod proactive_state_store;
+mod prompt_gates;
 pub(crate) mod qq;
 mod relation_note_store;
 mod relation_store;
@@ -1705,25 +1706,61 @@ pub(crate) async fn prune_turn_replays() -> Result<u64, String> {
         .map_err(|error| error.to_string())
 }
 
-/// 跑一轮记忆卫生门禁，把判定落进账本（P0，计划 §7.2）。维护轮调用。
+/// 落一轮门禁判定。两个域共用：**一轮一个 `run_id`**。
 ///
 /// **best-effort**：失败只返回错误字符串。门禁判定是旁路，绝不能因为它没写成
 /// 而让维护轮失败——那会让"清理没做成"和"判定没写成"混成一件事。
 ///
 /// 返回 `(落库行数, 未通过的门禁名)`。**红门禁必须进日志**：只落库的话没人会去看，
 /// 而"没人会去看"正是这套门禁要防的那种失效。
+async fn record_gate_run(
+    verdicts: Vec<(
+        yunxi_core::verifier::VerifierSpec,
+        yunxi_core::verifier::Verdict,
+    )>,
+    domain: &str,
+) -> Result<(u64, Vec<String>), String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    if verdicts.is_empty() {
+        return Err(format!(
+            "{domain} 的验证器注册表是空的：这一轮没有任何门禁判定"
+        ));
+    }
+    verifier_store::append_run(pool, chrono::Utc::now(), uuid::Uuid::new_v4(), &verdicts)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 跑一轮记忆卫生门禁（D1）。维护轮调用。
 pub(crate) async fn record_hygiene_verdicts() -> Result<(u64, Vec<String>), String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
+    let verdicts = hygiene_verifiers::verdicts(pool, chrono::Utc::now()).await;
+    record_gate_run(verdicts, "记忆卫生").await
+}
+
+/// 跑一轮零提示词闸门（计划 §6 / 第 2 步）。维护轮调用。
+///
+/// 返回 `(落库行数, 未通过的门禁名, 已退役的承载点)`——第三个是**进度**不是判据，
+/// 由调用方按 INFO 报出来：退役每推进一步，这个数就该变大。
+pub(crate) async fn record_prompt_verdicts()
+-> Result<(u64, Vec<String>, Option<Vec<String>>), String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
     let now = chrono::Utc::now();
-    let verdicts = hygiene_verifiers::verdicts(pool, now).await;
-    if verdicts.is_empty() {
-        return Err("验证器注册表是空的：这一轮没有任何门禁判定".to_owned());
-    }
-    verifier_store::append_run(pool, now, uuid::Uuid::new_v4(), &verdicts)
+    let verdicts = prompt_gates::verdicts(pool, now).await;
+    // 进度读失败（或窗口内没有请求）不该让判定失败：判据已经拿到了，
+    // 缺的只是一个数字。`None` = 这一窗口没有请求，进度无从谈起。
+    let retired = prompt_gates::retirement_progress(pool, now)
         .await
-        .map_err(|error| error.to_string())
+        .ok()
+        .flatten();
+    let (recorded, failing) = record_gate_run(verdicts, "零提示词").await?;
+    Ok((recorded, failing, retired))
 }
 
 /// Remove the canonical Core person and all QQ direct conversations belonging

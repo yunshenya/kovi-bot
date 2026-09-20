@@ -311,7 +311,7 @@ jobs:
               cargo test -p model --lib --locked "$test" -- --ignored --exact
           done
 
-      # P0 三件旁路日志（请求审计 / 回合回放 / 召回账本）与门禁账本。
+      # P0 三件旁路日志（请求审计 / 回合回放 / 召回账本）与两域门禁（记忆卫生 / 零提示词）。
       #
       # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
       # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
@@ -325,7 +325,8 @@ jobs:
             yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out \
             yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window \
             yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory \
-            yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts
+            yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts \
+            yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact

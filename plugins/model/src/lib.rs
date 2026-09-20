@@ -1173,6 +1173,30 @@ async fn main() {
                     }
                     Err(error) => eprintln!("[WARN] 记忆卫生门禁判定失败: {error}"),
                 }
+                // 零提示词闸门（计划 §6 / 第 2 步）：读的是**线上账本**，
+                // 所以它回答的是"生产请求里到底还剩几条人写的指令"，不是源码里数常量。
+                match yunxi::record_prompt_verdicts().await {
+                    Ok((_, failing, retired)) => {
+                        if !failing.is_empty() {
+                            eprintln!(
+                                "[WARN] 零提示词闸门未通过：{}（允许清单外的承载点=有人加了常驻指令）",
+                                failing.join("、")
+                            );
+                        }
+                        // 进度按 INFO 报：退役到零不做成门禁（长期红着的门等于没人看的门）。
+                        // `None` = 这一窗口没有请求，进度无从谈起——**不能报成"全部退役"**。
+                        match retired {
+                            Some(retired) if !retired.is_empty() => println!(
+                                "[INFO] 指令承载点已退役 {} 项：{}",
+                                retired.len(),
+                                retired.join("、")
+                            ),
+                            Some(_) => {}
+                            None => println!("[INFO] 零提示词闸门：窗口内没有请求，退役进度未知"),
+                        }
+                    }
+                    Err(error) => eprintln!("[WARN] 零提示词闸门判定失败: {error}"),
+                }
                 yunxi::observe_mind_maintenance_tick();
                 let interval = config::get().memory().maintenance_interval_secs();
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(interval)).await;

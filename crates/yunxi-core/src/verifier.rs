@@ -38,6 +38,7 @@
 //! |---|---|---|
 //! | 不变量 | [`invariant_count_is_zero`] | 记忆卫生域（D1）：保留期与级联完整性 |
 //! | 集合相等 | [`set_equality`] | 记忆卫生域（D1）：P0 各表是否真的建出来了 |
+//! | 集合相等（允许清单） | [`allowlist_covers`] | 零提示词闸门：线上只许出现清单内的指令承载点 |
 //! | 植入式真值 | **未实现** | 等 D2 信息盯守域带上探针集 |
 //! | 人工抽检 | **未实现** | 等第 5 步的 `TaskEntry` 入库闸门 |
 //!
@@ -325,6 +326,46 @@ pub fn set_equality(expected: &BTreeSet<String>, observed: &BTreeSet<String>) ->
     }
 }
 
+/// **允许清单**：观测到的东西必须**全在清单里**；清单外的东西逐个点名。
+///
+/// 与 [`set_equality`] 的分工是刻意的：
+///
+/// | 判据 | 要求 | 适用 |
+/// |---|---|---|
+/// | [`set_equality`] | 两边**完全一致** | "应该就是这些"（表清单、目标集合） |
+/// | [`allowlist_covers`] | **不许有清单外的**，少的不管 | "只许出现这些，退役可以慢慢来" |
+///
+/// 提示词退役要的正是后者：清单随着退役**只减不增**，每减一项就是一次收紧；
+/// 而"清单里某项暂时还没出现"是进度，不是失败。
+///
+/// [`retired_from`] 给出这次少掉的那些，用来记进度。
+#[must_use]
+pub fn allowlist_covers(allowlist: &BTreeSet<String>, observed: &BTreeSet<String>) -> Verdict {
+    let unexpected: Vec<&str> = observed.difference(allowlist).map(String::as_str).collect();
+    if unexpected.is_empty() {
+        return Verdict::Pass;
+    }
+    Verdict::Fail {
+        reason: format!(
+            "出现了允许清单外的 {} 项：[{}]。清单外的东西要么撤下来，要么先登记进清单",
+            unexpected.len(),
+            unexpected.join(", ")
+        ),
+    }
+}
+
+/// 这一次**已经不在场**的清单项——退役进度就是它。
+///
+/// 单独一个函数而不是塞进判定：它是**进度**不是判据。把进度也做成门禁，
+/// 就会得到一道长期红着的门，而那正是没人再看门禁的开始。
+#[must_use]
+pub fn retired_from<'a>(
+    allowlist: &'a BTreeSet<String>,
+    observed: &'a BTreeSet<String>,
+) -> Vec<&'a str> {
+    allowlist.difference(observed).map(String::as_str).collect()
+}
+
 /// **不变量**：某个"不该留下的东西"的计数必须为 0。
 ///
 /// `subject` 是这件事的人读说法（例如"超出保留期的审计行"），
@@ -428,6 +469,43 @@ mod tests {
         assert_eq!(recorded[0].1, Verdict::Pass);
         assert_eq!(recorded[1].0.name.as_str(), "silently_removed");
         assert_eq!(recorded[1].1, Verdict::not_run());
+    }
+
+    /// **允许清单只管"多没多"，不管"少没少"**——少是退役进度。
+    #[test]
+    fn allowlist_only_fails_on_items_outside_it() {
+        let allow: BTreeSet<String> = ["a".to_owned(), "b".to_owned(), "c".to_owned()]
+            .into_iter()
+            .collect();
+
+        // 全在清单里：通过，哪怕只出现了一个（退役进行中）。
+        assert_eq!(
+            allowlist_covers(&allow, &["a".to_owned()].into_iter().collect()),
+            Verdict::Pass
+        );
+        assert_eq!(allowlist_covers(&allow, &allow), Verdict::Pass);
+        // 空观测也通过：这一窗口没有请求，不是"清单外的东西出现了"。
+        assert_eq!(allowlist_covers(&allow, &BTreeSet::new()), Verdict::Pass);
+
+        // 清单外出现一项：红，并点名。
+        let observed: BTreeSet<String> = ["a".to_owned(), "z".to_owned()].into_iter().collect();
+        match allowlist_covers(&allow, &observed) {
+            Verdict::Fail { reason } => {
+                assert!(reason.contains('z'), "要点名清单外的那一项：{reason}");
+                assert!(!reason.contains("少了"), "少的不该算失败：{reason}");
+            }
+            other => panic!("清单外的东西必须红，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retired_from_reports_what_left_the_wire() {
+        let allow: BTreeSet<String> = ["a".to_owned(), "b".to_owned(), "c".to_owned()]
+            .into_iter()
+            .collect();
+        let observed: BTreeSet<String> = ["b".to_owned()].into_iter().collect();
+        assert_eq!(retired_from(&allow, &observed), vec!["a", "c"]);
+        assert!(retired_from(&allow, &allow).is_empty());
     }
 
     /// **"集合相等"是两个方向都要查**，不是"期望是实际子集"。
