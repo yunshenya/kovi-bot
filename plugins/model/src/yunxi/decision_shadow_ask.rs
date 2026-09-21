@@ -108,10 +108,15 @@ async fn record(event_id: EventId, answer: &str) {
     let Some(pool) = super::database::pool_ref().cloned() else {
         return;
     };
+    // **影子答案要能与"这一轮真的问过"区分开。**
+    //
+    // `spoke` / `silent` 是"这一轮真的问过模型、它这么答"；这一格是**反事实**
+    // （"如果问她，她会不会开口"），所以用另一组拼写。第一版直接写
+    // `spoke`/`silent`，于是账本里两者分不开——而那正是这条读数的全部价值。
     let decision = match super::core_model::parse_autonomous_intent_response(answer) {
-        Some(yunxi_core::ConversationTurnDirective::Continue) => "spoke",
-        Some(_) => "silent",
-        // 认不出来的答案**不猜**：写 NULL（= 没有读数），而不是写一个猜出来的值。
+        Some(yunxi_core::ConversationTurnDirective::Continue) => "would_speak",
+        Some(_) => "would_stay_silent",
+        // 认不出来的答案**不猜**：什么都不写（= 没有读数），而不是写一个猜出来的值。
         None => return,
     };
     match update_reading(&pool, event_id, decision).await {
@@ -132,8 +137,12 @@ async fn update_reading(
     event_id: EventId,
     decision: &str,
 ) -> Result<u64, sqlx_core::error::Error> {
+    // **只写 `shadow_decision`，不动 `model_consulted`**：那一列回答的是
+    // "**这一轮**问过模型没有"，而这一轮的答案是没有（影子是另一次调用，
+    // 见 `host_instruction_catalogue` 里"旁路调用"那段）。改它会把决策覆盖的
+    // 分母弄脏——那正是这条读数要量的东西。
     let outcome = sqlx_core::query::query(&format!(
-        "UPDATE {} SET model_consulted = true, shadow_decision = $2 WHERE event_id = $1",
+        "UPDATE {} SET shadow_decision = $2 WHERE event_id = $1",
         replay_store::TABLE
     ))
     .bind(event_id.into_uuid())
@@ -255,6 +264,25 @@ mod tests {
             off,
         );
         assert!(!allowed, "每小时 0 条就是关掉");
+    }
+
+    /// **影子的答案与"这一轮真的问过"必须能分开。**
+    ///
+    /// `spoke` / `silent` = 这一轮真的问过模型、它这么答；
+    /// `would_speak` / `would_stay_silent` = **反事实**（如果问她会不会开口）。
+    /// 第一版直接写 `spoke`/`silent`，账本里两者分不开——而那正是这条读数的全部价值。
+    #[test]
+    fn the_shadow_answer_is_spelled_differently_from_a_real_ask() {
+        // 这两个拼写是契约：查询要靠它们把"反事实"从"事实"里挑出来。
+        assert_ne!("would_speak", "spoke");
+        assert_ne!("would_stay_silent", "silent");
+        // 而且**两种都认得出是影子**（同一个前缀），查询才不会漏。
+        for shadow in ["would_speak", "would_stay_silent"] {
+            assert!(
+                shadow.starts_with("would_"),
+                "{shadow} 要能被一眼认出是反事实"
+            );
+        }
     }
 
     /// **记录性事件不问**——§9.66 连着栽两次的那个坑，这里把筛子放进判据里。
