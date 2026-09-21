@@ -35,8 +35,34 @@ use sqlx_postgres::PgPool;
 use std::time::{Duration, Instant};
 use yunxi_core::EventId;
 
-/// 进程内令牌桶：**这一条问不问**。
-static BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
+/// **这条提问是从哪道门来的。**
+///
+/// 两个总体差着量级（第一道门约 100 条/小时、第二道门约 3 条/小时），共用一个令牌桶
+/// 会让大的那个把小的饿死——而它们回答的是**两个不同的问题**：第一道门问"她本来会不会
+/// 主动开口"（那是"她一次都没自己开过口"那个读数所在的地方），第二道门问"进了规划器
+/// 为什么没开口"。所以各给一个桶，各自有界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShadowAskChannel {
+    /// 注意力判据把这一轮挡下——规划器压根没跑（Core 报事实，见
+    /// `ModelBackend::note_gate_blocked_turn`）。
+    AttentionGate,
+    /// 进了规划器，但采样 / 预算 / 冷却没让它调模型。
+    PlannerBoundary,
+}
+
+/// 第一道门（注意力判据）的令牌桶。
+static ATTENTION_GATE_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
+/// 第二道门（规划器内部）的令牌桶。
+static PLANNER_BOUNDARY_BUCKET: std::sync::Mutex<Option<Bucket>> = std::sync::Mutex::new(None);
+
+/// 这个频道的桶。抽成函数是为了让"两个频道**不共用**一个桶"能被断言——
+/// 共用只会表现为小的那个总体一条读数都攒不出来，而那要等很久才看得出来。
+fn bucket_for(channel: ShadowAskChannel) -> &'static std::sync::Mutex<Option<Bucket>> {
+    match channel {
+        ShadowAskChannel::AttentionGate => &ATTENTION_GATE_BUCKET,
+        ShadowAskChannel::PlannerBoundary => &PLANNER_BOUNDARY_BUCKET,
+    }
+}
 
 /// 桶的状态。`Instant` 不是 `Default`，所以显式给一个"满桶"。
 #[derive(Debug, Clone, Copy)]
@@ -67,10 +93,10 @@ fn decide(mut bucket: Bucket, now: Instant, policy: ShadowAskPolicy) -> (bool, B
     (true, bucket)
 }
 
-/// 这一条问不问（进程内限额）。
-fn take_allowance(policy: ShadowAskPolicy) -> bool {
+/// 这一条问不问（进程内限额，按频道各算各的）。
+fn take_allowance(channel: ShadowAskChannel, policy: ShadowAskPolicy) -> bool {
     let now = Instant::now();
-    let Ok(mut slot) = BUCKET.lock() else {
+    let Ok(mut slot) = bucket_for(channel).lock() else {
         return false;
     };
     let current = slot.unwrap_or(Bucket {
@@ -87,14 +113,18 @@ fn take_allowance(policy: ShadowAskPolicy) -> bool {
 /// `context` 是给模型看的东西（人设 + 协议 + 最近对话 + 这一条消息），
 /// 由调用方按 `shadow_context` 组好——它**刻意不是**生产请求那一份：
 /// 那份带着几十条承载点，而且按定义这一轮压根没组装过。
-pub(crate) fn spawn_ask(event_id: EventId, context: Vec<crate::model::BotMemory>) {
+pub(crate) fn spawn_ask(
+    channel: ShadowAskChannel,
+    event_id: EventId,
+    context: Vec<crate::model::BotMemory>,
+) {
     let policy = ShadowAskPolicy::default();
-    if !take_allowance(policy) {
+    if !take_allowance(channel, policy) {
         return;
     }
     // **先说话再发车**：这条日志是"限额放行了"的唯一证据。没有它，
     // "桶空了"与"桶放行但答案认不出来"在日志里同形。
-    kovi::log::info!("决策 shadow 提问已发出（只记录不发）：event_id={event_id}");
+    kovi::log::info!("决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?}");
     kovi::tokio::spawn(async move {
         let mut messages = context;
         match crate::model::ModelGateway::complete_detached(&mut messages, 8).await {
@@ -177,6 +207,22 @@ async fn update_reading(
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
+}
+
+/// **这一条 shadow 提问值不值得发**（事件是类型化的那一种写法）。
+///
+/// 两道门都走它：筛子只有一条，免得"记录性事件不该问"这件事在两处各写一遍、
+/// 然后其中一处忘了（§9.66 连着栽两次的就是这个坑）。
+#[must_use]
+pub(crate) fn should_ask_for_event(
+    kind: &yunxi_core::WorldEventKind,
+    model_consulted: bool,
+) -> bool {
+    let event_type = serde_json::to_value(kind.event_type())
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    should_ask(&event_type, model_consulted)
 }
 
 /// **这一条 shadow 提问值不值得发**（纯函数，给调用方判断）。
@@ -491,6 +537,28 @@ mod tests {
                     .await
                     .expect("cleanup");
             });
+    }
+
+    /// **两个频道不共用令牌桶。**
+    ///
+    /// 共用只会表现为"小的那个总体一条读数都攒不出来"——第一道门约 100 条/小时、
+    /// 第二道门约 3 条/小时，桶被前者用光之后后者永远排不上。这种坏法要等很久
+    /// 才看得出来，所以在这里钉住。
+    ///
+    /// 变异：两个分支都返回 `&ATTENTION_GATE_BUCKET` ⇒ 这条红。
+    #[test]
+    fn the_two_gates_do_not_share_one_allowance_bucket() {
+        let attention = super::bucket_for(super::ShadowAskChannel::AttentionGate);
+        let boundary = super::bucket_for(super::ShadowAskChannel::PlannerBoundary);
+        assert!(
+            !std::ptr::eq(attention, boundary),
+            "两道门必须各有一个桶，否则大的那个会把小的饿死"
+        );
+        // 同一个频道每次拿到的是同一个桶（否则限额等于没有）。
+        assert!(std::ptr::eq(
+            attention,
+            super::bucket_for(super::ShadowAskChannel::AttentionGate)
+        ));
     }
 
     /// **三个词翻成两档，方向不能反。**

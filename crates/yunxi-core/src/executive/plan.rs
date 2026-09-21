@@ -1153,6 +1153,15 @@ impl Planner {
         }
     }
 
+    /// **这一轮被注意力判据挡下了**（转发给后端，见
+    /// [`ModelBackend::note_gate_blocked_turn`]）。
+    ///
+    /// Core 只报事实：模型没被叫起来，而这条事件本来可能产生可见回复。
+    /// 要不要据此留一条反事实读数是后端的事。
+    pub(crate) fn note_gate_blocked_turn(&self, input: &PlannerInput) {
+        self.model.note_gate_blocked_turn(input);
+    }
+
     #[must_use]
     pub fn from_model<M>(model: M) -> Self
     where

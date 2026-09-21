@@ -309,6 +309,17 @@ impl ModelBackend for CognitiveModelStack {
     fn complete_attributed<'a>(&'a self, input: &'a PlannerInput) -> ModelResponseFuture<'a> {
         Box::pin(self.complete_with_selection(input))
     }
+
+    /// **转发给两个后端。** 复合后端不转发的话，trait 的默认空实现会把这条通知
+    /// 吃掉——第一道门的反事实读数就又变成"机制存在、但没有生产者"，
+    /// 而那正是 §9.68 量出来的那一格。谁想读谁读：默认实现都不做事，
+    /// 所以转发本身不改变任何既有行为。
+    fn note_gate_blocked_turn(&self, input: &PlannerInput) {
+        self.intrinsic.note_gate_blocked_turn(input);
+        if let Some(strong) = self.strong.as_ref() {
+            strong.note_gate_blocked_turn(input);
+        }
+    }
 }
 
 fn is_retryable(error: &ModelBackendError) -> bool {

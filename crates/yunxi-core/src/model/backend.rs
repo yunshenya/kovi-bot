@@ -155,6 +155,24 @@ pub trait ModelBackend: Send + Sync {
         self.plan(input)
     }
 
+    /// **这一轮被注意力判据挡下了**——规划器压根没跑，模型没被叫起来。
+    ///
+    /// 只报告**事实**：这一条事件本来有机会产生可见回复（
+    /// [`EventType::may_produce_a_visible_reply`](crate::EventType::may_produce_a_visible_reply)），
+    /// 而判定只让它被旁观。至于要不要据此问一句"她本来会不会开口"、要不要留一条
+    /// 反事实读数，是**后端的事**：有模型的后端会问（那是一次额外的、只记录不投递的
+    /// 调用，见 plugins/model 的 `decision_shadow_ask`），确定性后端什么都不做。
+    ///
+    /// # 为什么由 Core 报告，而不是后端自己去数
+    ///
+    /// 门有十几处，而"哪一轮被挡下"这个事实只有 Core 知道；反过来，调用模型这件事
+    /// **只有后端能做**（Core 是平台中立的，不调模型、不落库）。所以这里切一刀：
+    /// Core 报事实，后端决定读不读。§9.68 量的那一格（第一道门挡下 751 条事件、
+    /// 权重那一侧一条读数都没有）正是缺了这一刀。
+    ///
+    /// 默认实现是**空操作**：不实现它的后端行为完全不变。
+    fn note_gate_blocked_turn(&self, _input: &PlannerInput) {}
+
     /// 计划 + 执行来源。决策账本用这一条，不用 [`Self::complete`]。
     ///
     /// 默认实现把结果标成 [`ModelExecution::Unattributed`]：一个后端如果不知道

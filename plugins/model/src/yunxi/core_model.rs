@@ -6763,6 +6763,37 @@ fn feed_tool_prediction_errors(input: &PlannerInput) {
 }
 
 impl ModelBackend for KoviModelBackend {
+    /// **注意力判据把这一轮挡下了**（Core 报的事实，见
+    /// `ModelBackend::note_gate_blocked_turn`）。
+    ///
+    /// 这里补的是 §9.68 量出来的那一格：7 天里可开口事件 143 条，其中 **117 条被第一道门
+    /// 挡下**——`process_event_with_planner` 只对 `attend` / `must_handle` 调规划器，
+    /// 而那 117 条压根没进过规划器，所以挂在规划器出口上的那处提问**一条也问不到**。
+    /// 而"她一次都没有自己开过口"（`spontaneous_speech_rate = 0.00 次/天`）说的正是
+    /// 这一批：**判定说旁观，而她本来会不会想说话，此前没有任何读数。**
+    ///
+    /// 三道硬保证与第二道门那处同源（无 ticket、不成比例、判据带筛子），只是多了一条：
+    /// **不打断任何一轮**在这里更彻底——这一轮压根没有模型调用，也不会有 ticket。
+    fn note_gate_blocked_turn(&self, input: &PlannerInput) {
+        // 只对"本来可能开口"的事件问：记录性事件（别人动作的回执、心跳、晚到的解释）
+        // 按定义不在这个问题的范围内。筛子与第二道门共用一条（`should_ask_for_event`）。
+        //
+        // `model_consulted` 这一格写死 `false`：**这不是判断，是这道门的定义**——
+        // 走到这里就意味着注意力判据没让规划器跑，模型压根没被叫起来。
+        if !crate::yunxi::decision_shadow_ask::should_ask_for_event(input.event.kind(), false) {
+            return;
+        }
+        crate::yunxi::decision_shadow_ask::spawn_ask(
+            crate::yunxi::decision_shadow_ask::ShadowAskChannel::AttentionGate,
+            input.event.id(),
+            crate::yunxi::decision_shadow_ask::shadow_context(
+                crate::config::get().prompt().persona(),
+                &recent_turns_for_shadow(input),
+                current_message_text(input).as_deref(),
+            ),
+        );
+    }
+
     fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
         // **这一轮权重写出一条能当正文用的句子了吗。**
         //
@@ -9239,12 +9270,12 @@ impl ModelBackend for KoviModelBackend {
             // 放在这个边界上而不是各条门限里：门限有十几处，读数只该有一处。
             if let Ok(_plan) = &result {
                 let consulted = model_consulted.load(std::sync::atomic::Ordering::Relaxed);
-                let event_type = serde_json::to_value(input.event.kind().event_type())
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                if crate::yunxi::decision_shadow_ask::should_ask(&event_type, consulted) {
+                if crate::yunxi::decision_shadow_ask::should_ask_for_event(
+                    input.event.kind(),
+                    consulted,
+                ) {
                     crate::yunxi::decision_shadow_ask::spawn_ask(
+                        crate::yunxi::decision_shadow_ask::ShadowAskChannel::PlannerBoundary,
                         input.event.id(),
                         crate::yunxi::decision_shadow_ask::shadow_context(
                             crate::config::get().prompt().persona(),

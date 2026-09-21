@@ -3660,6 +3660,16 @@ impl CognitiveRuntime {
             .attention_with_unfinished_business(&planner_event, observation.attention, input.affect)
             .await;
         if !observation.attention.should_invoke_planner() {
+            // **第一道门挡下了。** 这里只把事实交给规划器那一侧（有模型的后端会据此
+            // 问一句"她本来会不会开口"并**只记录**，见 `ModelBackend::note_gate_blocked_turn`）；
+            // Core 自己不调模型、不落库、不改判定。
+            //
+            // 放在这个位置而不是各条门限里：门有十几处，事实只该报一次。
+            // 两条入口（只规划 / 规划并执行）是同一道门，两处都要报——宿主走的是
+            // 后者，只补前者的话真机上一行读数都不会有。
+            if let Some(planner) = self.planner.as_ref() {
+                planner.note_gate_blocked_turn(&input);
+            }
             return Ok(observed_without_planning(observation));
         }
         // **表达提案。** Core 先回答"她现在倾向于说、等还是沉默"，模型再基于
@@ -3829,6 +3839,16 @@ impl CognitiveRuntime {
             .attention_with_unfinished_business(&planner_event, observation.attention, input.affect)
             .await;
         if !observation.attention.should_invoke_planner() {
+            // **第一道门挡下了。** 这里只把事实交给规划器那一侧（有模型的后端会据此
+            // 问一句"她本来会不会开口"并**只记录**，见 `ModelBackend::note_gate_blocked_turn`）；
+            // Core 自己不调模型、不落库、不改判定。
+            //
+            // 放在这个位置而不是各条门限里：门有十几处，事实只该报一次。
+            // 两条入口（只规划 / 规划并执行）是同一道门，两处都要报——宿主走的是
+            // 后者，只补前者的话真机上一行读数都不会有。
+            if let Some(planner) = self.planner.as_ref() {
+                planner.note_gate_blocked_turn(&input);
+            }
             return Ok(observed_without_planning(observation));
         }
         // **表达提案。** 与 planning-only 那条路同一处判定、同一套有界反馈协议
@@ -17764,6 +17784,136 @@ mod tests {
             "她没理由理它时，模型不该被叫醒"
         );
         assert!(bare_seen.lock().expect("lock").is_empty());
+    }
+
+    /// 记下"第一道门挡下了这一轮"这条通知的次数，同时数模型调用次数。
+    struct GateBlockedRecorder {
+        blocked: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl GateBlockedRecorder {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let blocked = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    blocked: blocked.clone(),
+                    calls: calls.clone(),
+                },
+                blocked,
+                calls,
+            )
+        }
+    }
+
+    impl ModelBackend for GateBlockedRecorder {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(DecisionPlan::silent().with_intent(crate::CognitiveIntent::noop()))
+            })
+        }
+
+        fn note_gate_blocked_turn(&self, _input: &PlannerInput) {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// **第一道门挡下的可开口回合，要报给规划器那一侧。**
+    ///
+    /// 第 3 步的反事实读数（"她本来会不会开口"）挂在这条通知上：**门有十几处，
+    /// "哪一轮被挡下"这个事实只有 Core 知道；而调用模型只有后端能做**（Core 平台中立，
+    /// 不调模型、不落库）。不报，那一格就永远是空的——§9.68 量的正是这一格：
+    /// 7 天 143 条可开口事件里 117 条被第一道门挡下，读数一条都没有。
+    ///
+    /// 变异：删掉闸门那处的 `note_gate_blocked_turn` 调用 ⇒ 这条红。
+    /// 第二段盯反向：**放过闸门时不许报**——同一轮报两次的话，第二次那条读数
+    /// （按"没问过模型"记的）会把真读数盖掉。
+    #[tokio::test]
+    async fn the_attention_gate_reports_the_turns_it_blocks() {
+        let conversation_id = ConversationId::new();
+
+        // ① 普通群聊、没点她名 ⇒ 闸门挡下 ⇒ 报一次，且模型一次都没被叫。
+        let (model, blocked, calls) = GateBlockedRecorder::new();
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        runtime = runtime.with_planner(Planner::from_model(model));
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                quiet_group_message(conversation_id, PersonId::new(), "今天天气不错"),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        let PlannedProcessingOutcome::Planned { observation, .. } = &outcome else {
+            panic!("这一轮该被观察到，实际 {outcome:?}");
+        };
+        assert_eq!(
+            observation.attention.disposition,
+            crate::AttentionDisposition::ObserveOnly,
+            "没点她名的普通群聊就该只被旁观：{:?}",
+            observation.attention
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "闸门后面没有模型调用");
+        assert_eq!(
+            blocked.load(Ordering::SeqCst),
+            1,
+            "被挡下的可开口回合必须报**一次**给后端"
+        );
+
+        // ② 点了她名 ⇒ 放过闸门 ⇒ 模型真的被叫起来 ⇒ **不许**再报一次。
+        let (model, blocked, calls) = GateBlockedRecorder::new();
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        runtime = runtime.with_planner(Planner::from_model(model));
+        let addressed = WorldEvent::message_received(
+            EventPriority::Normal,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id,
+                sender: PersonId::new(),
+                content: MessageContent::text("芸汐在吗"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: true,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let outcome = runtime
+            .process_event_with_planner_and_actions(
+                addressed,
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        let PlannedProcessingOutcome::Planned { observation, .. } = &outcome else {
+            panic!("这一轮该被观察到，实际 {outcome:?}");
+        };
+        assert!(
+            observation.attention.should_invoke_planner(),
+            "点了她名就该进规划器：{:?}",
+            observation.attention
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "进了规划器就要真的问一次");
+        assert_eq!(
+            blocked.load(Ordering::SeqCst),
+            0,
+            "放过闸门的回合不许再报一次——那会多出一条按「没问过」记的假读数"
+        );
     }
 
     /// 优先级普通、没点她名的群聊——知觉层最容易直接丢掉的那种。
