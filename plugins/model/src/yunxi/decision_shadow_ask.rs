@@ -469,6 +469,77 @@ mod tests {
         assert!(fourth, "补了令牌就该恢复");
     }
 
+    /// **一小时真的只问 `per_hour` 次**——用户 2026-09-21 把限额从 2 提到 12，
+    /// 买的就是这个数（§9.92：读数从一两天缩到约 4.5 小时）。
+    ///
+    /// 为什么要单开一条：现有用例只覆盖"桶空了不问、过一小时又满"，
+    /// **长期速率没有任何东西钉住**——补桶公式里写错一处（把 `per_hour` 用成两倍、
+    /// 或者漏掉 `min(burst)` 让一小时该补的令牌一次性放行），真机上只表现为
+    /// "读数攒得比预期快/慢"或者账单变多，是最晚才发现的一类错。
+    ///
+    /// 变异（两条都要跑）：
+    /// ① 补桶公式里的 `per_hour` 乘 2 ⇒ 红（一小时放行 24 次）；
+    /// ② 去掉 `.min(policy.burst)` ⇒ 红（一小时末尾一口气放行 12 条）。
+    #[test]
+    fn the_long_run_ask_rate_matches_the_configured_hourly_limit() {
+        let start = Instant::now();
+        let allowed_in = |per_hour: u32, seconds: u64| {
+            let policy = ShadowAskPolicy { burst: 1, per_hour };
+            let mut bucket = Bucket {
+                tokens: 1,
+                last_refill: start,
+            };
+            let mut allowed = 0;
+            for step in 0..seconds {
+                let now = start + Duration::from_secs(step);
+                let (ok, next) = decide(bucket, now, policy);
+                bucket = next;
+                if ok {
+                    allowed += 1;
+                }
+            }
+            allowed
+        };
+        assert_eq!(
+            allowed_in(12, 3600),
+            12,
+            "线上配置 12/小时 ⇒ 一小时恰好 12 次（这是用户定的数）"
+        );
+        assert_eq!(allowed_in(2, 3600), 2, "老配置 2/小时 ⇒ 恰好 2 次");
+        // **不是整数的速率也要对得上**（3600/7 ≈ 514.3 秒一个）：截断写在补桶那一步，
+        // 每次都把余数丢掉的话，这里的次数会少一次。
+        assert_eq!(allowed_in(7, 3600), 7, "7/小时 ⇒ 恰好 7 次");
+        // 突发那一条：burst 1 ⇒ 开头一次，5 分钟后再一次（3600/12 = 300 秒）。
+        assert_eq!(
+            allowed_in(12, 301),
+            2,
+            "前 5 分钟只该放行两次（含开头那次）"
+        );
+
+        // **闲置再久也只攒到 `burst`**——这一条才是桶存在的意义。
+        //
+        // 计数类的断言抓不住它：把 `min(burst)` 去掉，一小时的总次数照样是 12，
+        // 变的只是"什么时候花"。漏掉上限的形态是**闲置一小时之后同一瞬间连问 12 条**
+        // ——账单上的意外，也正是 §9.82 定 `burst` 这个键的原因。
+        // 变异：去掉 `.min(policy.burst)` ⇒ 下面第二条断言红。
+        let policy = ShadowAskPolicy {
+            burst: 1,
+            per_hour: 12,
+        };
+        let idle = Bucket {
+            tokens: 0,
+            last_refill: start,
+        };
+        let an_hour_later = start + Duration::from_secs(3600);
+        let (first, bucket) = decide(idle, an_hour_later, policy);
+        assert!(first, "闲置一小时该补出一个令牌");
+        let (second, _) = decide(bucket, an_hour_later, policy);
+        assert!(
+            !second,
+            "**只补到 burst（1）为止**：闲置再久也不能在同一个瞬间连问 12 条"
+        );
+    }
+
     /// **每小时 0 条 = 关掉**，不是"无限问"。
     #[test]
     fn a_zero_rate_disables_the_ask() {
