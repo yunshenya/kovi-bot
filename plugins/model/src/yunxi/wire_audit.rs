@@ -134,7 +134,18 @@ pub(super) const INDEXES: [&str; 2] = [
 /// 前九条是"这一轮的形状"，后四条是"这条路今天开着吗"。放在同一张词表里，
 /// 是因为判据要问的是同一件事：**这条承载点这一窗口有没有机会出现**。
 /// 唱歌关掉的那一周，`core_sing` 不在场与"退役"无关。
-pub(super) const TURN_PATHS: [&str; 23] = [
+pub(super) const TURN_PATHS: [&str; 24] = [
+    // **词表版本标记**：每一行都带它。它的用途只有一个——**判断这一行的路径
+    // 是用哪一版词表写的**。
+    //
+    // 2026-09-21 加数据条件那七条标记时踩到的：老行里没有那七条，于是"老行里
+    // 出现了某条承载点、而声明要求一个新标记"被判成"声明写窄了"——
+    // **三条假警报**。判据本身没错（声明确实比老行的读法窄），错的是拿两个
+    // 词表下的行去比。加这一条之后，那个对拍只在新词表的行上做。
+    //
+    // 词表再变就加 `paths_v3`，并把 `prompt_gates::PATHS_VERSION` 一起改过去；
+    // **不要改这一条的拼写**（历史行里写的就是它）。
+    "paths_v2",
     "direct",
     "group",
     "plain_round",
@@ -309,6 +320,8 @@ pub(super) fn turn_paths(shape: &TurnShape) -> Vec<&'static str> {
     if shape.pending_outgoing_present {
         paths.push("pending_outgoing_present");
     }
+    // 版本标记**每一行都带**：它是"这一行的路径是拿哪一版词表写的"的唯一凭据。
+    paths.push("paths_v2");
     paths.sort_unstable();
     // 词表与发出点必须一致：打错一个字母（`plain_round` 写成 `plain_turn`）
     // 不会编译失败，只会让那条承载点永远"判不了"——而那在日志里与"一切正常"
@@ -703,6 +716,7 @@ mod tests {
             vec![
                 "direct",
                 "mind_active",
+                "paths_v2",
                 "plain_round",
                 "sing_ready",
                 "sticker_ready",
@@ -737,14 +751,17 @@ mod tests {
             ..TurnShape::default()
         };
         let paths = turn_paths(&autonomous);
-        assert_eq!(paths, vec!["autonomous", "direct", "mind_active"]);
+        assert_eq!(
+            paths,
+            vec!["autonomous", "direct", "mind_active", "paths_v2"]
+        );
 
         // 认不出会话：**不记**，不许默认成群聊。
         let unknown = TurnShape {
             has_message: true,
             ..TurnShape::default()
         };
-        assert_eq!(turn_paths(&unknown), vec!["plain_round"]);
+        assert_eq!(turn_paths(&unknown), vec!["paths_v2", "plain_round"]);
     }
 
     #[test]

@@ -116,6 +116,15 @@ const CARRIER_ALLOWLIST: [&str; 49] = [
     "core_thoughts",
 ];
 
+/// **这一版路径词表的标记**（写在每一行里）。
+///
+/// 换词表时**跟着改**（`paths_v3`），旧的那一串留在 `wire_audit::TURN_PATHS`
+/// 的注释里：对拍只认当前这一版的行，见 `classify_carriers` 的说明。
+///
+/// 不另做一份"历次版本"的表——它没有读者，而**没有读者的机制在这个仓库里
+/// 是要被门禁抓的**（`ci-check-wired.sh` 的由来）。
+pub(super) const PATHS_VERSION: &str = "paths_v2";
+
 /// 承载点的"所属路径"声明：一条承载点要出现，**哪一轮得先跑过**。
 ///
 /// # 这张表存在的唯一理由
@@ -794,8 +803,13 @@ pub(super) fn classify_carriers(
             .collect();
         // **没有路径读数的行说明不了声明对不对**：那是"这一格没有读数"，
         // 不是"条件不成立"。只有有读数的行才能证伪一条声明。
-        let readable: Vec<&&ObservedRequest> =
-            with_it.iter().filter(|row| !row.paths.is_empty()).collect();
+        // 用**当前词表**写的行才能证伪声明：旧词表的行里没有后来加的标记，
+        // 拿它去比会把"声明比老行的读法窄"误判成"声明写窄了"——
+        // 2026-09-21 加数据条件那七条时出了三条这样的假警报。
+        let readable: Vec<&&ObservedRequest> = with_it
+            .iter()
+            .filter(|row| row.paths.iter().any(|path| path == PATHS_VERSION))
+            .collect();
         if readable.is_empty() {
             continue;
         }
@@ -1077,6 +1091,35 @@ mod tests {
         );
     }
 
+    /// **旧词表写的行不许产出"声明写窄了"的假警报。**
+    ///
+    /// 这一条是 2026-09-21 真机上抓到的：加了数据条件那七条标记之后，
+    /// 39 条**老行**（词表里没有那七条）里出现的 `mind_context` / `affect_tone` /
+    /// `relation_values` 全被判成"声明与账本不符"——**三条假警报**。
+    /// 判据本身没错（声明确实比老行的读法窄），错的是拿两个词表下的行去比。
+    ///
+    /// 变异：对拍不看版本标记 ⇒ 这条红。
+    #[test]
+    fn rows_written_with_an_older_vocabulary_never_raise_a_contradiction() {
+        // 老行：有 `mind_context` 这个标签，但路径里**没有版本标记**。
+        let old_row = vec![row(&["group", "plain_round"], &["mind_context"])];
+        let progress = classify_carriers(&CARRIER_PATHS, &old_row);
+        assert!(
+            progress.contradictions.is_empty(),
+            "旧词表的行说明不了声明对不对：{:?}",
+            progress.contradictions
+        );
+
+        // 新行：同样的标签、同样缺 `mind_context_present` ⇒ 这才是真的写窄了。
+        let new_row = vec![row(
+            &["group", "plain_round", "paths_v2"],
+            &["mind_context"],
+        )];
+        let progress = classify_carriers(&CARRIER_PATHS, &new_row);
+        assert_eq!(progress.contradictions.len(), 1, "{progress:?}");
+        assert_eq!(progress.contradictions[0].0, "mind_context");
+    }
+
     /// **数据条件进了账本之后，那一条就判得了了。**
     ///
     /// 这是上一条的对照：`profile_present` 出现过而 `core_person_profile`
@@ -1131,7 +1174,10 @@ mod tests {
     fn a_narrow_declaration_shows_up_as_a_contradiction() {
         // `core_tool_turn` 声明的是 `["tool"]`，而这一行里它出现了却没有 `tool`
         // ⇒ 声明漏了一条路。
-        let rows = vec![row(&["group", "plain_round"], &["core_tool_turn"])];
+        let rows = vec![row(
+            &["group", "plain_round", "paths_v2"],
+            &["core_tool_turn"],
+        )];
         let progress = classify_carriers(&CARRIER_PATHS, &rows);
         assert_eq!(progress.contradictions.len(), 1, "{progress:?}");
         assert_eq!(progress.contradictions[0].0, "core_tool_turn");
@@ -1141,7 +1187,7 @@ mod tests {
         );
 
         // 对得上的一行不该报不符。
-        let ok = vec![row(&["group", "tool"], &["core_tool_turn"])];
+        let ok = vec![row(&["group", "tool", "paths_v2"], &["core_tool_turn"])];
         assert!(
             classify_carriers(&CARRIER_PATHS, &ok)
                 .contradictions
