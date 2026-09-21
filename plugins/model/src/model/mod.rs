@@ -75,6 +75,15 @@ pub(crate) use crate::model::group::{
     suppress_repeat_direct_trigger, sweep_group_window_queues,
 };
 
+/// **只给用例**：造"她刚在本群说过话"这个状态（晋升那条链子的接续判据要用）。
+///
+/// 单独一条而不是并进上面那一串：它在非测试构建里**没有任何调用者**
+/// （线上那条路由 `delivery` 那边直接调 `group::` 里的原函数），
+/// 并进去会让 `clippy -D warnings` 报 unused import——这一类"只给用例的出口"
+/// 本来就该长得和别的出口不一样，免得下一个人以为它有人用。
+#[cfg(test)]
+pub(crate) use crate::model::group::mark_group_reply_sent;
+
 pub(crate) use crate::model::group_context::{
     GROUP_CONTEXT_LIMIT, GROUP_CONTEXT_WINDOW_SECS, attach_group_context, note_group_message,
     qq_reply_notice,

@@ -6979,6 +6979,128 @@ mod tests {
         crate::config::install(previous).expect("应还原配置");
     }
 
+    /// **她刚在这个群里说过话时，不许补交**（"追着同一群人再说一句"）。
+    ///
+    /// 判据本身在 `should_promote` 里有纯函数用例，但**纯函数用例盯不到这一格
+    /// 从哪儿取值**——§9.97 那个竞态就是"判据对了、接线错了"。跑变异确认过：
+    /// 把 `continuation_active` 换成常量 `false`，**所有用例全绿**。
+    ///
+    /// 夹具用的是生产函数 `mark_group_reply_sent`（她真的发了条可见回复时会调的
+    /// 那一个），不是测试专用的写入点——规则留在生产代码里。
+    ///
+    /// 变异：`continuation_active: crate::model::conversation_continuation_active_now(...)`
+    /// 换成 `continuation_active: false` ⇒ 这条红。
+    #[test]
+    fn a_promotion_waits_while_she_is_still_talking_in_that_group() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("all");
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 555_555;
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let mut message = inbound(ConversationAddress::Group { group_id }, false);
+                message.visible_reply_allowed = false;
+                message.ambient_kind = Some("not_sampled");
+                message.external_message_id = Some(905);
+                let scope = message.address.reply_scope();
+                super::retain_shadow_promotion(&ingress, &message);
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                super::register_turn_sources(event_id, scope, 905).await;
+                // **她刚在这个群里发过一条可见回复**（生产那条路会调这个函数）。
+                crate::model::mark_group_reply_sent(group_id).await;
+                assert!(
+                    crate::model::conversation_continuation_active_now(group_id),
+                    "夹具前提：她刚说过话，接续窗口是开着的"
+                );
+
+                assert!(
+                    !super::note_shadow_reading(event_id, "would_speak").await,
+                    "**她刚说过话就不许补**——不然是追着同一群人再说一句"
+                );
+                assert!(receiver.try_recv().is_err(), "一个字节都不该发");
+                assert!(
+                    super::promotion_tally().fact_blocked >= 1,
+                    "这一条要记进「事实挡下」：{:?}",
+                    super::promotion_tally()
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **预算用完时不补交**（免得白烧一次 Core 回合）。
+    ///
+    /// 与上一条同理：纯判据用例盯不到取值处。跑变异确认过——把 `budget_available`
+    /// 换成常量 `true`，所有用例全绿。
+    ///
+    /// 后果比听起来小（可见回复的最终硬限制在投递层），但它是"预算用完时还会去问
+    /// 一次 Core"的唯一防线，而那次 Core 回合是**花钱的**（§9.90 算了钱）。
+    ///
+    /// 夹具用生产函数 `reserve_group_chat_reply_slot`（同群每发一条可见回复就占一格），
+    /// 间隔传 0 以免撞上 `reply_gap_secs`——这里要单独考的是额度那一条。
+    ///
+    /// 变异：`budget_available: crate::model::group_reply_budget_available_now(...)`
+    /// 换成 `budget_available: true` ⇒ 这条红。
+    #[test]
+    fn a_promotion_needs_reply_budget_left_in_that_group() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("all");
+        });
+        let limit = config.group_interjection().reply_rate_limit();
+        crate::config::install(config).expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let group_id = 666_666;
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let mut message = inbound(ConversationAddress::Group { group_id }, false);
+                message.visible_reply_allowed = false;
+                message.ambient_kind = Some("not_sampled");
+                message.external_message_id = Some(906);
+                let scope = message.address.reply_scope();
+                super::retain_shadow_promotion(&ingress, &message);
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                super::register_turn_sources(event_id, scope, 906).await;
+                // **把本群这一窗口的可见回复额度占满**（间隔传 0，只考额度）。
+                for _ in 0..limit {
+                    let _ = crate::model::reserve_group_chat_reply_slot(
+                        group_id,
+                        0,
+                        crate::model::ReplyBudgetClass::Ambient,
+                    )
+                    .await;
+                }
+                assert!(
+                    !crate::model::group_reply_budget_available_now(group_id),
+                    "夹具前提：额度确实占满了（limit={limit}）"
+                );
+
+                assert!(
+                    !super::note_shadow_reading(event_id, "would_speak").await,
+                    "**额度用完了就别补**——补了也只是白烧一次 Core 回合"
+                );
+                assert!(receiver.try_recv().is_err(), "一个字节都不该发");
+                assert!(
+                    super::promotion_tally().fact_blocked >= 1,
+                    "这一条同样记进「事实挡下」：{:?}",
+                    super::promotion_tally()
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     /// **已经答过的那条不许再补**——补交绕过了采样器，这一条判据得自己补回来。
     ///
     /// 线上的形状：某条群消息**先被正常路径答了**，而它在闸门处也留了一份候选；
