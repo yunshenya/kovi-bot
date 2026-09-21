@@ -447,6 +447,27 @@ D3 只读巡检（**集合相等**）。
 打开 `all` 之前必须满足两条：① `[shadow] ask_per_hour` 提到覆盖量级；
 ② **Core 支持"这条已经观察过"**。`dice` 档不受这两条约束。
 
+#### ② 已经做掉了（同一天）
+
+沿用这个仓库已有的"进程内信封标记"形状（与 `actor` / `requested_message_count` 同类）：
+
+| 件 | 在哪 |
+|---|---|
+| `WorldEvent.already_observed`（`#[serde(skip)]`，平台侧伪造不了） | `crates/yunxi-core/src/perception/event.rs` |
+| `prepare_turn_input(event, observe)`：`observe == false` ⇒ **只装配、不跑减量** | `crates/yunxi-core/src/runtime/mod.rs` |
+| 宿主：`InboundMessage.already_observed` → 事件构造时 `mark_already_observed()` | `plugins/model/src/yunxi/bridge.rs` |
+
+**判据用测试专用计数（`REPLAY_REDUCTIONS_SKIPPED`），不用"有没有多记一条迁移"**：
+减量的增量是**条件性**的（关系状态不存在时一条都不记——真机上今天两条 observe_only
+就只有 `working[event]`），拿迁移条数当判据会在"两条都没记"时**空过**。
+两条变异全红：Core 去掉 `if !observe` ⇒ 红；宿主补交不置位 ⇒ 红。
+
+**行为中性**：标记只由补交那条路置位，而它默认关着 ⇒ 部署不改变任何现有行为。
+
+#### 现在开 `all` 只剩一条前置条件
+
+`[shadow] ask_per_hour` 提到覆盖量级（改配置，不用发版）。
+
 ---
 
 ### 9.86 第 3 步现状与待决清单（2026-09-21，目标跑到一半时的检查点）
@@ -495,11 +516,12 @@ FAIL：本次进程启动以来有 N 条候选（两道门合计），而提问�
 
 **顺序建议**：先 ②（读数变快、几乎免费）→ 再 ① 的 `dice`（验证管子）→ 有分布之后谈 `all`。
 
-**开 `all` 之前另有两道前置条件**（§9.87，`dice` 档不受它们约束）：
+**开 `all` 之前还差一条前置条件**（§9.87，`dice` 档不受它约束）：
 
-1. `[shadow] ask_per_hour` 提到"覆盖被挡下那一批"的量级（否则补不了几条）；
-2. **Core 要能跳过"这条已经观察过"**——否则补交会让同一条消息的情绪/关系增量记两遍
-   （`dice` 档下 ≈0.2%、`all` 档下 ≈16% 的上界）。
+- `[shadow] ask_per_hour` 提到"覆盖被挡下那一批"的量级（否则补不了几条）；
+- ~~Core 要能跳过"这条已经观察过"~~ **已完成**（`WorldEvent.already_observed`，
+  见 §9.87 末节）——否则补交会让同一条消息的情绪/关系增量记两遍
+  （`dice` 档下 ≈0.2%、`all` 档下 ≈16% 上界）。
 
 ---
 
