@@ -6754,6 +6754,17 @@ fn feed_tool_prediction_errors(input: &PlannerInput) {
 
 impl ModelBackend for KoviModelBackend {
     fn plan<'a>(&'a self, input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+        // **这一轮权重写出一条能当正文用的句子了吗。**
+        //
+        // 放在 `plan()` 外面、用 `Arc<AtomicBool>` 共享，是因为它要在
+        // **每一条 return 路径**上都被读到——而 `plan()` 里有十几处提前返回
+        // （正文被判据丢掉、生成失败、闸门收尾……），§9.56 抓到的那个
+        // "写了却没发"恰恰全走那些路。原来把读数放在收尾那一处，
+        // **只覆盖了走到底的那条路**。
+        //
+        // 只写一次（`parsed_response` 算出来之后）、只读一次（下面那个边界）。
+        let model_spoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spoke_for_turn = std::sync::Arc::clone(&model_spoke);
         let future = async move {
             // 本回合的处理起点：用于"回复延迟"遥测（从收到消息到写出可见
             // 正文），它与模型调用本身的 elapsed_ms 是两件事——中间还有
@@ -8209,6 +8220,12 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 parse_plain_core_response(&response_content)
             };
+            // "权重写出来了没有"只看**能不能当正文用**，与后面代码怎么处理它无关：
+            // 这正是两边要对拍的原因——取同一个变量就永远对得上，那等于没有读数。
+            spoke_for_turn.store(
+                reply_text_has_semantic_content(&parsed_response.content),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // 语音/唱歌/表情包标记只对纯文本回合生效：工具回合有自己的协议，标记在那里
             // 既不生效，也不该被悄悄删掉。解析在正文进入 plan 之前完成，标记不会
             // 漏进可见正文。
@@ -9132,30 +9149,6 @@ impl ModelBackend for KoviModelBackend {
                     topic,
                 });
             }
-            // **第 3 步（决策皮层）的第一块砖**：把"她想不想说"与"代码发不发"
-            // 并排记下来。§9 第 3 步的验收是"shadow 分歧逐条可解释"，
-            // 而在这一行之前，账本里只有后者——权重那一侧的读数从来没有落过地。
-            //
-            // 只打**分歧**：对得上的是绝大多数，每次都打就把日志淹了，
-            // 而"逐条可解释"要的恰恰是每一条分歧都看得见、且看得懂。
-            {
-                let shadow = decision_shadow(!visible_content.trim().is_empty(), disposition);
-                if let Some(class) = shadow.class() {
-                    kovi::log::info!(
-                        "Yunxi decision shadow diverged: event_id={} conversation_id={} class={} model={:?} code={:?} baseline={:?} visible_chars={} kind={:?}",
-                        input.event.id(),
-                        conversation_id_for_log(input),
-                        class,
-                        shadow.model,
-                        shadow.code,
-                        // 领域基线：读者拿它与 `model` / `code` 三列并排，就能看出
-                        // 分歧是"她没跟上"还是"代码没跟上"。
-                        baseline_disposition(input),
-                        visible_content.chars().count(),
-                        conversation_kind_for_turn(input),
-                    );
-                }
-            }
             Ok(DecisionPlan {
                 disposition,
                 intents,
@@ -9166,6 +9159,37 @@ impl ModelBackend for KoviModelBackend {
         };
         Box::pin(async move {
             let result: Result<DecisionPlan, ModelBackendError> = future.await;
+            // **第 3 步（决策皮层）的第一块砖**：把"权重写出来了没有"与
+            // "代码发不发"并排记下来。§9 第 3 步的验收是"shadow 分歧逐条可解释"，
+            // 而在这一行之前，账本里只有后者——权重那一侧的读数从来没落过地。
+            //
+            // **放在这个边界上，是因为每一条 return 路径都从这里过**：
+            // `plan()` 里有十几处提前返回（正文被判据丢掉、生成失败、闸门收尾），
+            // 而 §9.56 抓到的"写了却没发"恰恰全走那些路。原来放在收尾那一处时，
+            // 真机上 5 次模型调用只看见 3 条 turn shape——**剩下 2 条根本没被读到**。
+            //
+            // 只打**分歧**：对得上的是绝大多数，每次都打就把日志淹了，
+            // 而"逐条可解释"要的恰恰是每一条分歧都看得见、且看得懂。
+            if let Ok(plan) = &result {
+                let shadow = decision_shadow(
+                    model_spoke.load(std::sync::atomic::Ordering::Relaxed),
+                    plan.disposition,
+                );
+                if let Some(class) = shadow.class() {
+                    kovi::log::info!(
+                        "Yunxi decision shadow diverged: event_id={} conversation_id={} class={} model={:?} code={:?} baseline={:?} kind={:?}",
+                        input.event.id(),
+                        conversation_id_for_log(input),
+                        class,
+                        shadow.model,
+                        shadow.code,
+                        // 领域基线：读者拿它与 `model` / `code` 三列并排，就能看出
+                        // 分歧是"她没跟上"还是"代码没跟上"。
+                        baseline_disposition(input),
+                        conversation_kind_for_turn(input),
+                    );
+                }
+            }
             if let Ok(plan) = &result
                 && let Some(projection) = shadow_projection_for_completed_plan(input, plan)
             {
