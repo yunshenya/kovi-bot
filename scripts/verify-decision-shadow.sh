@@ -14,6 +14,11 @@
 #
 # ①的静默靠②来兜：同一窗口里没有②，就是桶没放行（或者压根没有候选——见库侧分母）。
 #
+# ⑥ **晋升那一段**（§9.93/§9.95）：从"读数回来"到"真的补交出去"之间还有五个各自
+#    无声的出口（反查不到平台号 / 没留住 / 档位挡下 / 事实挡下 / 投递失败）。
+#    开关打开之后"什么都没发生"在五处任何一处断掉时都成立，所以这一段判的是
+#    **"有分歧读数、却连一条晋升日志都没有"**——那才是断在没说话的地方。
+#
 # 库侧分母也在这一份里：`yunxi_turn_replays` 里有 `event_id` 的、event_type 属于
 # "可开口"那一类的、且 `model_consulted=false` 的行，才是 shadow 提问**应该**问的对象。
 #
@@ -52,7 +57,10 @@ if [ ! -s "$log" ]; then
   exit 1
 fi
 
-count() { grep -c "$1" "$log" 2>/dev/null || true; }
+# **固定串匹配（-F）**：模式里有 `决策 shadow 延后晋升[干跑…` 这样的字面方括号，
+# 而 `[` 在基本正则里是字符类的开始——用 `-c` 直接匹配时它会静默匹配不到（grep 报错被
+# `|| true` 吞掉，于是计数为空，下游 `[ "$x" -eq 0 ]` 报 integer expression expected）。
+count() { grep -Fc "$1" "$log" 2>/dev/null || true; }
 
 emitted="$(count '决策 shadow 提问已发出')"
 no_answer="$(count '决策 shadow 提问没有拿到答案')"
@@ -63,6 +71,15 @@ would_silent="$(count '答案=would_stay_silent')"
 lost_row="$(count '决策 shadow 读数没写进去')"
 db_error="$(count '决策 shadow 读数落库失败')"
 diverged="$(count 'Yunxi decision shadow diverged')"
+# **晋升那一段**（§9.93/§9.95）：从"读数回来"到"真的补交出去"之间还有五个各自无声的
+# 出口，所以这一段单独数——它们在同一条日志里长得完全不一样，但"什么都没发生"这句话
+# 在五处任何一处断掉时都成立。
+promoted="$(count '决策 shadow 延后晋升：已把这条补交给 Core 当候选')"
+skipped="$(count '决策 shadow 延后晋升跳过')"
+dry_run="$(count '决策 shadow 延后晋升[干跑')"
+# 空串不是 0：`count` 在 grep 失败时可能什么都不输出，而 `[ "" -eq 0 ]` 会报
+# "integer expression expected" 并让这一段判定失效。四个数都补上默认值。
+promoted="${promoted:-0}"; skipped="${skipped:-0}"; dry_run="${dry_run:-0}"
 
 echo "窗口: $since   日志行数: $(wc -l < "$log")"
 # **进程启动时间是这一份读数的前置条件**：令牌桶是进程内的，日志②也是这一版才有的。
@@ -81,6 +98,12 @@ printf '⑤ 读数已写入                  : %s   （would_speak %s / would_st
 printf '⑤ 按 event_id 没找到那一行    : %s\n' "$lost_row"
 printf '⑤ 落库失败                    : %s\n' "$db_error"
 printf '分歧日志（Yunxi decision shadow diverged）: %s\n' "$diverged"
+printf '⑥ 晋升：真的补交给了 Core          : %s   ← **这一格出现，才叫"管子通了"**\n' "$promoted"
+printf '   档位/事实挡下（跳过）            : %s\n' "$skipped"
+printf '   干跑（开关是 off 时才有）        : %s\n' "$dry_run"
+# **本进程那本账的原话**（§9.93）：五格分开报，比上面三个计数更能回答"死在哪一段"。
+ledger="$(grep -o '晋升账本（本进程）：[^"]*' "$log" 2>/dev/null | tail -1)"
+[ -n "$ledger" ] && printf '   账本（最后一次）                : %s\n' "$ledger"
 # **提问→读数 的往返耗时**：它不是"性能读数"，而是"延后晋升"那个设计能不能成立的前提。
 # 采样器在入站路径上**同步**决定给不给 Core 决策权，而权重的答案是**异步**的；
 # 要把判断交出去，就得先知道这个答案晚多久回来（窗口该定多长、会不会已经太晚）。
@@ -336,6 +359,28 @@ elif [ "$db_ok" -eq 1 ] && [ "${candidates:-0}" -gt 0 ]; then
 else
   echo "SKIP：窗口里没有候选、也没有提问记录 —— 判不了（换个更长的窗口，或等有回合时再跑）"
 fi
+
+# **晋升那一段的判定**（只在开关不是 off 时才有意义）。
+#
+# 判据：有分歧读数却既没补、也没跳过、也没干跑 ⇒ 链子断在一个**没说话**的地方
+# ——那正是这一整段要防的症状。有跳过是有信息的（说明判据在跑），不算失败。
+scope_line="$(grep -o '延后晋升：开关=[^；]*' "$log" 2>/dev/null | tail -1)"
+if [ "$dry_run" -eq 0 ] && [ "$promoted" -eq 0 ] && [ "$skipped" -eq 0 ]; then
+  if [ "${would_speak:-0}" -gt 0 ]; then
+    echo "FAIL：有 $would_speak 条"她说会开口"的读数，而晋升那一段一条日志都没有 ——"
+    echo "      既没补、也没跳过、也没干跑。开关若是 on，就是链子断在没说话的地方（§9.95 那个洞）。"
+    status=1
+  else
+    # 开关**开着**却一条晋升日志都没有，是最容易被读成"坏了"的一种正常状态：
+    # 这条链子**只为分歧而走**（`would_stay_silent` 只做链路体检、不打日志），
+    # 而真机分歧率只有个位数百分比——所以先看开关，再看有没有 would_speak 读数。
+    echo "SKIP：晋升那一段还没有日志 —— 两种正常解释：① 开关是 off（那时每来一条都会打一行干跑）；"
+    echo "      ② 开关开着但还没有 would_speak 读数（这条链子只为分歧而走，两边都不是坏的证据）"
+  fi
+elif [ "$promoted" -eq 0 ]; then
+  echo "SKIP：晋升还没补出去过（跳过 $skipped / 干跑 $dry_run）—— 判据在跑，只是没轮到够格的"
+fi
+[ -n "$scope_line" ] && echo "开关那一行：$scope_line"
 
 if [ "$lost_row" -gt 0 ] || [ "$db_error" -gt 0 ]; then
   echo "注意：有 $lost_row 条按 event_id 没找到行、$db_error 条落库失败 —— 这几条读数丢了"
