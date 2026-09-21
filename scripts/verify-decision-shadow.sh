@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+#
+# 决策 shadow 通道验收：**"她本来会不会开口"这条读数到底落地了没有。**
+#
+# 为什么要它：这条链路有**五段静默**，而它们在日志里长得一模一样。2026-09-21 部署后
+# 一小时，真机上"可开口事件 140、问过模型 28，而 `would_*` 一行都没有"——查不出卡在哪，
+# 因为当时只有"拿到答案之后"才说话。补了三处日志之后，这几段才算分得开：
+#
+#   ① 令牌桶没放行（压根没问）      —— **刻意不打日志**（每条候选都会走到，打出来只是噪声）
+#   ② 桶放行、提问发出              —— `决策 shadow 提问已发出`
+#   ③ 模型没给出答案                —— `决策 shadow 提问没有拿到答案`
+#   ④ 答案认不出来（协议解析失败）  —— `决策 shadow 答案认不出来`
+#   ⑤ 写回那一行                    —— `决策 shadow 读数已写入` / `读数没写进去` / `落库失败`
+#
+# ①的静默靠②来兜：同一窗口里没有②，就是桶没放行（或者压根没有候选——见库侧分母）。
+#
+# 库侧分母也在这一份里：`yunxi_turn_replays` 里有 `event_id` 的、event_type 属于
+# "可开口"那一类的、且 `model_consulted=false` 的行，才是 shadow 提问**应该**问的对象。
+#
+# 用法: scripts/verify-decision-shadow.sh ["3 hours ago"]
+set -euo pipefail
+
+host="${KOVI_VERIFY_HOST:-}"
+port="${KOVI_VERIFY_PORT:-22}"
+config_file="$(dirname "${BASH_SOURCE[0]}")/../server-login"
+if [ -z "$host" ] && [ -f "$config_file" ]; then
+  # shellcheck disable=SC1090
+  set -a && . "$config_file" && set +a
+  host="${DEPLOY_HOST:-}"
+  port="${DEPLOY_PORT:-22}"
+fi
+[ -n "$host" ] || {
+  echo "缺少目标主机：设置 KOVI_VERIFY_HOST 或在仓库根写 server-login" >&2
+  exit 1
+}
+
+since="${*:-3 hours ago}"
+
+# 远端参数会被 ssh 的远端 shell 二次解析，带空格的窗口串在那里会被拆开，所以用环境变量传。
+ssh -o BatchMode=yes -o ConnectTimeout=8 -p "$port" \
+  "$host" "KOVI_SINCE=$(printf '%q' "$since") bash -s" <<'REMOTE'
+set -uo pipefail
+since="${KOVI_SINCE:-3 hours ago}"
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+journalctl -u kovi-bot.service --since "$since" --no-pager > "$log" 2>/dev/null
+
+# 取不到日志必须当场失败：下面全是 grep -c，空日志会让每一项都是 0，
+# 而"提问发出 0 / 读数写入 0"恰好是最像"通道还没被触发"的假通过。
+if [ ! -s "$log" ]; then
+  echo "journalctl 没有取到任何日志（检查 unit 名、窗口与 journal 读权限）" >&2
+  exit 1
+fi
+
+count() { grep -c "$1" "$log" 2>/dev/null || true; }
+
+emitted="$(count '决策 shadow 提问已发出')"
+no_answer="$(count '决策 shadow 提问没有拿到答案')"
+unparsed="$(count '决策 shadow 答案认不出来')"
+written="$(count '决策 shadow 读数已写入')"
+would_speak="$(count '答案=would_speak')"
+would_silent="$(count '答案=would_stay_silent')"
+lost_row="$(count '决策 shadow 读数没写进去')"
+db_error="$(count '决策 shadow 读数落库失败')"
+diverged="$(count 'Yunxi decision shadow diverged')"
+
+echo "窗口: $since   日志行数: $(wc -l < "$log")"
+# **进程启动时间是这一份读数的前置条件**：令牌桶是进程内的，日志②也是这一版才有的。
+# 早于它的候选落在另一条进程上（那一版没有②这条日志），拿它们判"没触发"是错的——
+# 2026-09-21 第一版就是这么误判的。
+echo "本轮进程启动: $(systemctl show -p ExecMainStartTimestamp --value kovi-bot.service 2>/dev/null || echo 取不到)"
+echo
+echo "--- 影子提问的五段路（同一份日志里逐段可数）---"
+printf '② 提问已发出（桶放行了）      : %s\n' "$emitted"
+printf '③ 模型没给出答案              : %s\n' "$no_answer"
+printf '④ 答案认不出来（留空）        : %s\n' "$unparsed"
+printf '⑤ 读数已写入                  : %s   （would_speak %s / would_stay_silent %s）\n' \
+  "$written" "$would_speak" "$would_silent"
+printf '⑤ 按 event_id 没找到那一行    : %s\n' "$lost_row"
+printf '⑤ 落库失败                    : %s\n' "$db_error"
+printf '分歧日志（Yunxi decision shadow diverged）: %s\n' "$diverged"
+
+# ---- 库侧：**应该**被问的候选有多少，以及账本里究竟落了什么 ----
+# DATABASE_URL 从服务端 .env 取；只读查询，不回显连接串。
+db_ok=1
+env_file=/home/ubuntu/kovi-bot/current/.env
+if [ -r "$env_file" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$env_file" 2>/dev/null || true
+  set +a
+fi
+if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
+  q() { psql "$DATABASE_URL" -At -F'|' -c "$1" 2>/dev/null || echo ""; }
+  reply_capable="('message_received','prospective_memory_due','autonomous_conversation_tick','tool_completed','tool_failed','host_declared')"
+  # **候选必须同时满足"进了规划器"**：`process_event_with_planner` 只对
+  # `attend` / `must_handle` 调规划器，而 shadow 提问挂在规划器的出口上。
+  # 第一版这里只筛了 event_type，于是把 110 条 `observe_only` 的 message_received
+  # 也算成了候选（115 条），得出的结论是"有 53 条候选却一次都没问"——**错的**，
+  # 真正够格的只有 5 条（见 §9.68 的更正）。口径写进 SQL，不靠记性。
+  reached_planner="(lower(attention) IN ('attend','musthandle','must_handle'))"
+  candidates="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND $reached_planner AND event_type IN $reply_capable")"
+  candidates_recent="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND $reached_planner AND event_type IN $reply_capable AND occurred_at > now() - interval '1 hour'")"
+  would_rows="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision IN ('would_speak','would_stay_silent')")"
+  keyed="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL")"
+  echo
+  echo "--- 库侧（回放账本）---"
+  printf '有 event_id 的行              : %s\n' "${keyed:-取不到}"
+  printf '应该被问的候选（近 7 天）     : %s\n' "${candidates:-取不到}"
+  printf '其中最近 1 小时               : %s\n' "${candidates_recent:-取不到}"
+  printf '已落地的反事实读数（全表）    : %s\n' "${would_rows:-取不到}"
+  gated_out="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable")"
+  printf '第一道门挡下、这条路走不到的  : %s  （shadow 提问挂不到它们身上，见 §9.68）\n' "${gated_out:-取不到}"
+else
+  db_ok=0
+  echo
+  echo "（跳过库侧：读不到 $env_file 里的 DATABASE_URL，或远端没有 psql）"
+fi
+
+status=0
+echo
+if [ "$written" -gt 0 ]; then
+  echo "PASS：反事实读数在写（$written 条：would_speak $would_speak / would_stay_silent $would_silent）"
+elif [ "$emitted" -gt 0 ]; then
+  echo "FAIL：提问发出 $emitted 次，而读数写入 0 —— 卡在②之后。逐段对："
+  printf '       模型没给答案 %s / 答案认不出来 %s / 没找到行 %s / 落库失败 %s\n' \
+    "$no_answer" "$unparsed" "$lost_row" "$db_error"
+  [ "$unparsed" -gt 0 ] && echo "       ↑ 认不出来占多数：先看协议正文与 max_output_tokens 是否给得出那一个词"
+  [ "$no_answer" -gt 0 ] && echo "       ↑ 没给答案占多数：先看模型路由与旁路调用的超时"
+  status=1
+elif [ "$db_ok" -eq 1 ] && [ "${candidates_recent:-0}" -gt 0 ]; then
+  echo "FAIL：窗口里有 ${candidates_recent} 条候选，而提问一次都没发出 —— 卡在①或判据上："
+  echo "       ① 令牌桶没放行（看进程重启时间与 per_hour/burst）"
+  echo "       ② 或者 should_ask 根本没被走到（算出来的 event_type 与候选表对不上）"
+  echo "       先核对：这些候选是不是都早于上面的进程启动时间？（早于它的一律判不了）"
+  status=1
+else
+  echo "SKIP：窗口里没有候选、也没有提问记录 —— 判不了（换个更长的窗口，或等有回合时再跑）"
+fi
+
+if [ "$lost_row" -gt 0 ] || [ "$db_error" -gt 0 ]; then
+  echo "注意：有 $lost_row 条按 event_id 没找到行、$db_error 条落库失败 —— 这几条读数丢了"
+  status=1
+fi
+exit "$status"
+REMOTE
