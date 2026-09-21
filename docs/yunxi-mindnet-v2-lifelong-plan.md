@@ -453,13 +453,57 @@ D3 只读巡检（**集合相等**）。
 2. **`must_handle × silent = 12`** 是协议里"过度沉默率（该接没接）"的直接候选，
    而协议给它设的是**上限**——12 条待人工复核，数量小到一次就能标完。
 
-#### 四、没做
+#### 四、那 12 条"该接没接"**一条都不是**
 
-- **代码路径本身还没在真机上跑过**：模块里那四句 SQL 逐句在生产库上验证过、
-  输出格式有用例钉住，但"维护轮真的打出那一行"要等部署。
+第三节那个 `must_handle × silent = 12` 当场把我带进沟里：我按它问用户"要不要导出
+这批给你标"，答案是"要"。**导出之前先把那 12 行逐行打开**，结果是：
+
+> 12 行**全部**是 `event_type = message_interpreted`，`attention_reason` 是
+> `explicit_request` 或 `stop_requested`。
+
+`message_interpreted` 是**宿主晚到的解释结果**，而 `baseline_disposition` 对它
+（以及 `message_sent` / `idle_tick` / `maintenance_tick` 那一整类）的判据本来就是
+**Silent**——它们是**记录性事件**，不是"她选择不说"。拿它当"该接没接"去请人标注，
+等于让人标 12 条假样本。**所以没有导出。**
+
+这与 §9.30/§9.51/§9.55 是同一类错：**一个数在特定条件下才有意义，而我先信了它。**
+区别是这次在动手之前先打开了行。
+
+修法分两层（`36e8c44`）：
+
+1. **判据补在 `yunxi-core`**：`EventType::may_produce_a_visible_reply()`——这一类
+   事件**有没有可能**产出一句可见回复（存在性）。与 `baseline_disposition` 是同一件
+   事的两种粒度，两处都是**无兜底的 `match`**（新增事件种类时编译器同时拦住两边），
+   剩下的一半由 `the_reply_capability_table_agrees_with_the_baseline` 钉住：
+   声明为"可能说话"的六种各构造一个载荷、断言真判成 Reply；记录性的几种断言任何
+   载荷都不判成。
+2. **抽样框按它筛**，并把**筛掉多少条**也报出来（那个数一变说明事件构成变了）；
+   理由一栏给人看——`stop_requested` 还沉默是**对的**。
+
+筛完之后真机那一行（`0a5ad46`）是：
+
+```
+attend×act×relevant_event=7          attend×speak×relevant_event=11
+attend×silent×relevant_event=2       ← 「该接没接」的真实候选只有 2 条
+must_handle×act×addressed_to_agent=1 must_handle×speak×addressed_to_agent=4
+must_handle×act×reply_to_agent=1     must_handle×speak×reply_to_agent=4
+observe_only×silent×background_observation=322
+已筛掉 311 条按定义不会说话的记录性事件
+```
+
+两条：**`must_handle × silent` 一条都没有了**；**`observe_only × speak` 也是 0**
+（"不该接却接了"的抽样框是空的）。
+
+（还有一处小毛病顺手修了：摘要原先省掉理由那一栏，于是 `must_handle×act=1`
+连着打了两遍——分组键里有理由，省掉就会打出两行一模一样的字。）
+
+#### 五、没做
+
 - **4 条要人标的还没标**：人格一致性那批材料已备好（§9.56 第五节）；
-  另外三条的抽样框这一轮才第一次拿到（上面那 12 + 68 条）。
+  另外三条的抽样框这一轮才第一次拿到，而且**筛完之后样本比原先以为的小得多**
+  （2 条而不是 12 条），要不要为 2 条开一轮标注，等下一次读数再说。
 - **6 条没有生产者**都指向第 4/5 步，不在这一轮的范围里。
+- 抽样框只按 7 天报：三条指标是逐条复核，给人一份 30 天的框只会让他不知道该标哪一批。
 
 ---
 
