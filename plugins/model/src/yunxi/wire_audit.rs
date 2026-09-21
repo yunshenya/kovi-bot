@@ -134,7 +134,7 @@ pub(super) const INDEXES: [&str; 2] = [
 /// 前九条是"这一轮的形状"，后四条是"这条路今天开着吗"。放在同一张词表里，
 /// 是因为判据要问的是同一件事：**这条承载点这一窗口有没有机会出现**。
 /// 唱歌关掉的那一周，`core_sing` 不在场与"退役"无关。
-pub(super) const TURN_PATHS: [&str; 16] = [
+pub(super) const TURN_PATHS: [&str; 23] = [
     "direct",
     "group",
     "plain_round",
@@ -151,6 +151,17 @@ pub(super) const TURN_PATHS: [&str; 16] = [
     "sticker_ready",
     "mind_active",
     "world_context_ready",
+    // **数据条件**：这几条承载点不是"回合形状"决定的，而是"这一轮有没有那份
+    // 数据"决定的。2026-09-21 真机第一次给出退役判定时，五条"可判退役"**全是
+    // 这一类**——不是退役，是那一轮没有那份数据。声明里把"只要窗口里有请求"
+    // 当成充分条件，而它从来不是。
+    "mind_context_present",
+    "affect_tone_present",
+    "relation_present",
+    "goals_present",
+    "profile_present",
+    "host_history_present",
+    "pending_outgoing_present",
 ];
 
 /// 算 [`TURN_PATHS`] 要看的输入。
@@ -199,6 +210,20 @@ pub(crate) struct TurnShape {
     pub mind_active: bool,
     /// 世界底噪这一段开着（`reply_context_active`）。
     pub world_context_ready: bool,
+    /// 这一轮真的带上了 Mind 快照（`core_expression_proposal` 之外的那两段）。
+    pub mind_context_present: bool,
+    /// 这一轮真的带上了语气档。
+    pub affect_tone_present: bool,
+    /// 这一轮真的带上了关系数值。
+    pub relation_present: bool,
+    /// 这一轮真的有非终态目标。
+    pub goals_present: bool,
+    /// 这一轮真的有这个人自己的长期要求。
+    pub profile_present: bool,
+    /// 这一轮真的有"最近发生过的事"。
+    pub host_history_present: bool,
+    /// 这一轮真的有一份冻住的旧候选。
+    pub pending_outgoing_present: bool,
 }
 
 /// 这一轮的路径标记，**去重后按字典序**（顺序稳定，方便逐窗口对账）。
@@ -262,6 +287,27 @@ pub(super) fn turn_paths(shape: &TurnShape) -> Vec<&'static str> {
     }
     if shape.world_context_ready {
         paths.push("world_context_ready");
+    }
+    if shape.mind_context_present {
+        paths.push("mind_context_present");
+    }
+    if shape.affect_tone_present {
+        paths.push("affect_tone_present");
+    }
+    if shape.relation_present {
+        paths.push("relation_present");
+    }
+    if shape.goals_present {
+        paths.push("goals_present");
+    }
+    if shape.profile_present {
+        paths.push("profile_present");
+    }
+    if shape.host_history_present {
+        paths.push("host_history_present");
+    }
+    if shape.pending_outgoing_present {
+        paths.push("pending_outgoing_present");
     }
     paths.sort_unstable();
     // 词表与发出点必须一致：打错一个字母（`plain_round` 写成 `plain_turn`）

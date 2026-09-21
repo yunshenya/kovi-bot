@@ -148,9 +148,17 @@ pub(super) enum CarrierGate {
     /// 外层的"或"是必要的：`human_chat_style` 跟着普通回合、旁听候选、自主回合、
     /// 接续四种形状里的任意一种走，写成一组就必然漏。
     Needs(&'static [&'static [&'static str]]),
-    /// 只要窗口里有请求就有可能——条件在数据里（有没有档案、有没有目标、有没有关系
-    /// 数值），不在回合形状里。
-    AnyRequest,
+    /// **这一条是数据条件，而这一格今天不判。**
+    ///
+    /// 原来这里叫 `AnyRequest`，语义是"只要窗口里有请求就有可能"——**而它从来不是**。
+    /// 2026-09-21 真机第一次给出退役判定时，五条"可判退役"**全是这一类**：
+    /// 这个人没有档案、这个作用域没有目标、那一轮没有冻住的候选……
+    /// 于是 `core_person_profile` 被判成"退役"，而它只是**那一轮没有那份数据**。
+    ///
+    /// 所以语义改成：**它是不是退役，这一格答不了**，缺的那份数据写在里面。
+    /// 想让它可判，就得先让账本记下"这一轮有没有那份数据"——那七条
+    /// （`profile_present` 等）就是这么来的，剩下这两条还没接。
+    DataConditional(&'static str),
     /// **它不在账本里**：要么在取证点之后才拼进去（Intrinsic 档的提示词是渲染时
     /// 生成的），要么它所在的那次调用根本不进账本（修复轮是本回合的第二次调用）。
     /// 这些条目的"不在场"不是证据。
@@ -169,10 +177,10 @@ const fn needs(
     }
 }
 
-const fn any(label: &'static str, why: &'static str) -> CarrierPath {
+const fn data_conditional(label: &'static str, why: &'static str) -> CarrierPath {
     CarrierPath {
         label,
-        gate: CarrierGate::AnyRequest,
+        gate: CarrierGate::DataConditional(why),
         why,
     }
 }
@@ -207,28 +215,32 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
         &[&["group"]],
         "`recent_group_conversation_messages` 里 `!input.participants.is_empty()` 那一段",
     ),
-    any(
+    data_conditional(
         "core_expression_proposal",
-        "`input.expression_proposal` 非空就插进 messages，与回合形状无关",
+        "`input.expression_proposal` 非空才插进 messages（那一格还没进账本）",
     ),
-    any(
+    needs(
         "core_person_profile",
-        "`!input.person_profile.is_empty()`，那是这个人的数据，不是回合形状",
+        &[&["profile_present"]],
+        "`!input.person_profile.is_empty()`：这个人有长期要求才下发",
     ),
-    any(
+    data_conditional(
         "core_memory_identity",
-        "`!input.memory_identity.is_empty()`，同上",
+        "`!input.memory_identity.is_empty()`（那一格还没进账本）",
     ),
-    any(
+    needs(
         "core_host_history",
-        "`host_history_lines(input)` 有内容就下发，与回合形状无关",
+        &[&["host_history_present"]],
+        "`host_history_lines(input)` 有内容才下发",
     ),
-    any(
+    needs(
         "core_goal_context",
+        &[&["goals_present"]],
         "`goal_context_messages`：这个作用域里有非终态目标才下发",
     ),
-    any(
+    needs(
         "core_pending_outgoing",
+        &[&["pending_outgoing_present"]],
         "`frozen_prepared_context` 非空（有一份冻住的候选）才下发",
     ),
     outside(
@@ -296,13 +308,14 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
     ),
     needs(
         "mind_context",
-        &[&["mind_active"]],
-        "`mind_context_messages`：Mind 非空且 Active",
+        &[&["mind_context_present"]],
+        "`mind_context_messages` 真的产出了那两段才叫出现过",
     ),
     needs(
         "mind_decision",
-        &[&["mind_active"]],
-        "`mind_context_messages` 里 `mind_decision_payload` 出一段才跟着下发",
+        &[&["mind_context_present"]],
+        "`mind_context_messages` 里 `mind_decision_payload` 出一段才跟着下发；\
+         它跟着 Mind 那一段一起出现，所以判据与 `mind_context` 同一条",
     ),
     outside(
         "plain_reply_repair",
@@ -322,13 +335,15 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
         &[&["sing_ready"]],
         "与 `core_sing` 同一段：模板表跟着它一起拼进去",
     ),
-    any(
+    needs(
         "affect_tone",
-        "`affect_tone_messages`：有可说的状态才下发，与回合形状无关",
+        &[&["affect_tone_present"]],
+        "`affect_tone_messages`：有可说的状态才下发",
     ),
-    any(
+    needs(
         "relation_values",
-        "`relation_values_messages`：`input.relation` 有值就下发",
+        &[&["relation_present"]],
+        "`relation_values_messages`：`input.relation` 有值才下发",
     ),
     needs(
         "plain_batch_message",
@@ -547,6 +562,9 @@ pub(crate) enum CarrierState {
     Retired,
     /// 这一窗口它没有机会出现：**缺的条件**写在里面（路径标记的名字）⇒ 判不了。
     NoChance(&'static str),
+    /// **它是不是退役，这一格答不了**：它的出现取决于那一轮有没有那份数据，
+    /// 而账本还没记下"有没有"（或者本来就不该由形状判）。
+    DataConditional(&'static str),
     /// 窗口里一条请求都没有。
     NoRequests,
     /// 有请求，但**一行路径读数都没有**（`turn_paths` 是后来才加的列，老行是空数组）。
@@ -591,6 +609,17 @@ impl CarrierProgress {
             .collect()
     }
 
+    /// 因为**它是数据条件**而判不了的（缺哪份数据写在里面）。
+    pub(crate) fn data_conditional(&self) -> Vec<(&'static str, &'static str)> {
+        self.states
+            .iter()
+            .filter_map(|(label, state)| match state {
+                CarrierState::DataConditional(why) => Some((*label, *why)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 因为**没有读数**而判不了的：窗口里没有请求，或者请求全都没有路径读数。
     ///
     /// 与 [`Self::no_chance`] 分开数：前者要去看"那条路为什么没跑"，
@@ -622,13 +651,15 @@ impl CarrierProgress {
                 _ => None,
             })
             .collect();
+        let data_conditional = self.data_conditional().len();
         let mut text = format!(
             "承载点退役判定（窗口 {} 条请求，其中 {} 条没有路径读数）：可判退役 {} 项、\
-             判不了 {} 项、不在账本 {} 项",
+             判不了 {} 项、**数据条件不判 {} 项**、不在账本 {} 项",
             self.requests,
             self.unreadable_requests,
             retired.len(),
             no_chance.len(),
+            data_conditional,
             outside.len(),
         );
         if !retired.is_empty() {
@@ -717,15 +748,12 @@ pub(super) fn classify_carriers(
         } else {
             match &declaration.gate {
                 CarrierGate::OutsideLedger(why) => CarrierState::OutsideLedger(why),
-                CarrierGate::AnyRequest => {
-                    if !requested.is_empty() {
-                        CarrierState::Retired
-                    } else if observed.is_empty() {
-                        CarrierState::NoRequests
-                    } else {
-                        CarrierState::NoReading
-                    }
-                }
+                // **数据条件：这一格答不了"它退役没有"。**
+                //
+                // 原来这里把它当成"只要窗口里有请求就可能出现"，于是
+                // "这一轮没有那份数据"被读成"这条指令退役了"——2026-09-21 真机
+                // 第一次给出退役判定，五条全是这样来的。宁可判不了，也不许判错。
+                CarrierGate::DataConditional(why) => CarrierState::DataConditional(why),
                 CarrierGate::Needs(alternatives) => {
                     match alternatives.iter().find(|alternative| {
                         requested.iter().any(|row| {
@@ -995,6 +1023,81 @@ mod tests {
         assert!(progress.retired().is_empty());
         assert_eq!(state_of(&progress, "affect_tone"), CarrierState::NoRequests);
         assert!(!progress.had_requests());
+    }
+
+    /// **数据条件的承载点绝不许被判成退役。**
+    ///
+    /// 这一条是 2026-09-21 真机第一次给出退役判定时抓到的：五条"可判退役"
+    /// （`core_person_profile` / `core_host_history` / `core_goal_context` /
+    /// `core_pending_outgoing` / `mind_decision`）**全是这一类**——
+    /// 这个人没有档案、那个作用域没有目标、那一轮没有冻住的候选。
+    /// 它们不是退役，是**那一轮没有那份数据**。
+    ///
+    /// 变异：把 `DataConditional` 那一支改回"窗口里有请求就算退役" ⇒ 这条红。
+    #[test]
+    fn a_data_conditional_carrier_is_never_reported_as_retired() {
+        // 窗口里有一堆正常请求，而那五条一条都没出现。
+        let busy = vec![
+            row(&["group", "plain_round"], &["core_plain_turn"]),
+            row(&["group", "addressed", "plain_round"], &["core_plain_turn"]),
+        ];
+        let progress = classify_carriers(&CARRIER_PATHS, &busy);
+        for label in [
+            "core_person_profile",
+            "core_host_history",
+            "core_goal_context",
+            "core_pending_outgoing",
+            "mind_decision",
+            "affect_tone",
+            "relation_values",
+        ] {
+            assert!(
+                !progress.retired().contains(&label),
+                "{label} 是数据条件，不许因为这一轮没那份数据就判它退役"
+            );
+            assert!(
+                matches!(state_of(&progress, label), CarrierState::NoChance(_)),
+                "{label} 该报「缺哪个标记」"
+            );
+        }
+        // 而真正属于"这一格答不了"的两条，进的是另一个桶。
+        for label in ["core_expression_proposal", "core_memory_identity"] {
+            assert!(
+                matches!(state_of(&progress, label), CarrierState::DataConditional(_)),
+                "{label} 还没进账本，只能说「这一格答不了」"
+            );
+            assert!(!progress.retired().contains(&label));
+        }
+        assert_eq!(progress.data_conditional().len(), 2);
+        // 摘要里要把这一桶**单独数出来**——它与"缺某条路"是两个不同的行动。
+        assert!(
+            progress.describe().contains("数据条件不判 2 项"),
+            "摘要要单列这一桶：{}",
+            progress.describe()
+        );
+    }
+
+    /// **数据条件进了账本之后，那一条就判得了了。**
+    ///
+    /// 这是上一条的对照：`profile_present` 出现过而 `core_person_profile`
+    /// 没出现 ⇒ 那才是真的退役（下发它的那段代码不见了）。
+    #[test]
+    fn a_data_conditional_carrier_is_judged_once_its_flag_is_wired() {
+        let with_profile = vec![row(
+            &["group", "plain_round", "profile_present"],
+            &["core_plain_turn"],
+        )];
+        let progress = classify_carriers(&CARRIER_PATHS, &with_profile);
+        assert_eq!(
+            state_of(&progress, "core_person_profile"),
+            CarrierState::Retired,
+            "数据在、指令不在 ⇒ 这才是退役"
+        );
+        // 同一行里没有 flags 的那几条仍然判不了。
+        assert!(matches!(
+            state_of(&progress, "core_goal_context"),
+            CarrierState::NoChance(_)
+        ));
     }
 
     /// **"一圈条件"要同时成立，不能把窗口里的路径并起来看。**

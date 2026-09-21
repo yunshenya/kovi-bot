@@ -3135,13 +3135,49 @@ fn affect_tone_messages(input: &PlannerInput) -> Vec<BotMemory> {
 fn reply_context_messages(
     input: &PlannerInput,
     mind_projection: &yunxi_core::MindDecisionProjection,
-) -> Vec<BotMemory> {
-    let mut context = mind_context_messages(input, mind_projection);
-    context.extend(affect_tone_messages(input));
-    context.extend(relation_values_messages(input));
-    context.extend(goal_context_messages(input));
-    context.extend(world_context_messages(input));
-    context
+) -> (Vec<BotMemory>, ReplyContextPresence) {
+    let mind = mind_context_messages(input, mind_projection);
+    let affect_tone = affect_tone_messages(input);
+    let relation = relation_values_messages(input);
+    let goals = goal_context_messages(input);
+    let world = world_context_messages(input);
+    let presence = ReplyContextPresence {
+        mind: !mind.is_empty(),
+        affect_tone: !affect_tone.is_empty(),
+        relation: !relation.is_empty(),
+        goals: !goals.is_empty(),
+        world: !world.is_empty(),
+    };
+    let mut context = mind;
+    context.extend(affect_tone);
+    context.extend(relation);
+    context.extend(goals);
+    context.extend(world);
+    (context, presence)
+}
+
+/// 这一轮"随正文塞进去的状态块"到底带上了哪几样。
+///
+/// # 为什么由这里报，而不是在取证点重算一遍
+///
+/// 提示词退役的判定问的是"**这一轮有没有机会出现这条承载点**"，而这些块
+/// 全是**数据条件**：这个人没有档案时 `core_person_profile` 就不该出现，
+/// 那与"这条指令退役了"是两件事。
+///
+/// 2026-09-21 真机第一次给出退役判定时，五条"可判退役"**全是这一类**——
+/// 它们不是退役，是**那一轮没有那份数据**。根因是声明里把"只要窗口里有请求
+/// 就有可能"（`AnyRequest`）当成了充分条件，而它从来不是。
+///
+/// 判据只能有一份：在取证点重抄一遍 `!input.person_profile.is_empty()`，
+/// 两边迟早漂开，而漂开的后果是退役判定照着一条已经不成立的条件下结论。
+/// 所以由**决定要不要下发的那段代码**自己报。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ReplyContextPresence {
+    pub mind: bool,
+    pub affect_tone: bool,
+    pub relation: bool,
+    pub goals: bool,
+    pub world: bool,
 }
 
 /// Durable goals are planner state, not user dialogue. Keep the model's view
@@ -6978,7 +7014,7 @@ impl ModelBackend for KoviModelBackend {
             );
             let ambient_group_turn = message.is_some_and(is_ambient_group_message);
             let mut messages = recent_conversation_messages(input);
-            let reply_context = reply_context_messages(input, &mind_projection);
+            let (reply_context, reply_presence) = reply_context_messages(input, &mind_projection);
             messages.splice(0..0, reply_context);
             messages.push(BotMemory {
                 role: Roles::User,
@@ -7142,7 +7178,9 @@ impl ModelBackend for KoviModelBackend {
                     },
                 );
             }
+            let mut host_history_present = false;
             if let Some(host_events) = host_history_lines(input) {
+                host_history_present = true;
                 messages.insert(
                     0,
                     BotMemory {
@@ -7158,7 +7196,8 @@ impl ModelBackend for KoviModelBackend {
                     },
                 );
             }
-            if !input.person_profile.is_empty() {
+            let profile_present = !input.person_profile.is_empty();
+            if profile_present {
                 // 形状（每条一行、有界、最多几条）由 Core 定：那是每轮都要付的上下文成本，
                 // 换一个宿主不该换一个价钱。这里只负责加自己的措辞。
                 let facts = yunxi_core::profile_lines(&input.person_profile).join("\n");
@@ -7244,6 +7283,7 @@ impl ModelBackend for KoviModelBackend {
                     messages.insert(0, message);
                 }
             }
+            let pending_outgoing_present = frozen_prepared_context.is_some();
             if let Some(prepared) = frozen_prepared_context.as_deref() {
                 messages.insert(
                     0,
@@ -7716,6 +7756,15 @@ impl ModelBackend for KoviModelBackend {
                 mind_active: !input.mind.is_empty()
                     && input.mind.influence_mode() == MindInfluenceMode::Active,
                 world_context_ready: crate::config::get().world_model().reply_context_active(),
+                // **数据条件由下发那一段自己报**（`ReplyContextPresence`），
+                // 不在这里重抄一遍判据——抄一遍就会漂开。
+                mind_context_present: reply_presence.mind,
+                affect_tone_present: reply_presence.affect_tone,
+                relation_present: reply_presence.relation,
+                goals_present: reply_presence.goals,
+                profile_present,
+                host_history_present,
+                pending_outgoing_present,
             };
             if let Err(error) = super::record_wire_audit(&messages, "core_turn", &audit_shape).await
             {
@@ -9888,7 +9937,7 @@ mod tests {
         // `relation_values_messages` 就没人答得出好感度了，而编译与日志都不会报。
         let projection =
             yunxi_core::MindDecisionProjection::for_input(&input, baseline_disposition(&input));
-        let context = reply_context_messages(&input, &projection);
+        let (context, _presence) = reply_context_messages(&input, &projection);
         assert!(
             context
                 .iter()
