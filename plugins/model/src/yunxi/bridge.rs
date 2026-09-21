@@ -1711,9 +1711,16 @@ impl CoreBridge {
         self.send_reliably(message).await
     }
 
-    pub(crate) fn enqueue_group_observation(&self, event: &GroupMsgEvent) -> EnqueueOutcome {
-        // 观察副本是宿主自己降级的（没进采样器），所以没有采样结论可带。
-        let Some(mut message) = InboundMessage::from_group(event, false, None) else {
+    /// **观察副本也要带上采样结论。** `Observe` 不是"没进采样器"，恰恰相反——
+    /// 它通常**就是采样器的结论**（"没抽中/还没攒够"⇒ 只观察）。第一版在这里写死
+    /// `None`，真机上一整批入站行都印着 `ambient=-`（2026-09-21 16:46 抓到）：
+    /// 想装的那一格恰好在自己最关心的那条路上空着。
+    pub(crate) fn enqueue_group_observation(
+        &self,
+        event: &GroupMsgEvent,
+        ambient_kind: Option<&'static str>,
+    ) -> EnqueueOutcome {
+        let Some(mut message) = InboundMessage::from_group(event, false, ambient_kind) else {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.visible_reply_allowed = false;
@@ -6327,6 +6334,15 @@ mod tests {
                 assert!(
                     !quiet.planner_attention_requested,
                     "结论不是 request 就不该给 Core 决策权（这一条同时盯着两个字段的对应关系）"
+                );
+
+                // **观察副本那条路也要带上结论**——`Observe` 通常正是采样器的结论
+                // （没抽中/还没攒够）。第一版在这里写死 `None`，真机上一整批入站行
+                // 都印着 `ambient=-`：想装的那一格恰好在自己最关心的那条路上空着。
+                assert_eq!(
+                    quiet.handling,
+                    GroupCoreHandling::Observe,
+                    "没抽中的未点名消息就该是只观察"
                 );
 
                 // 点名她的消息：**采样器压根不适用**，不能凭空记一条结论。

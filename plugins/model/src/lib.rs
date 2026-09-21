@@ -469,8 +469,9 @@ async fn queue_group_continuation(
             kovi::log::warn!(
                 "Yunxi Core continuation was not admitted: group_id={group_id} user_id={user_id} outcome={other:?} action=observe"
             );
-            // 这一轮不是点名批次：入站闸门自行判定点名。
-            let _ = bridge.enqueue_group_observation(event);
+            // 这一轮不是点名批次：入站闸门自行判定点名。（走到这里说明采样器
+            // 压根没参与——这条是接续合批失败后的兜底观察。）
+            let _ = bridge.enqueue_group_observation(event, None);
         }
     }
 }
@@ -737,7 +738,11 @@ async fn main() {
                 if !bridge.is_user_blocked(event.user_id) {
                     // Preserve the Host-era observation contract (used by agent
                     // tasks) and let the interjection sampler run.
-                    let _ = bridge.enqueue_group_observation(&ingress_event);
+                    //
+                    // **这一条正是采样器的结论**（没抽中/还没攒够 ⇒ 只观察），
+                    // 所以把结论一起带走：反事实读数要按 event_id 对到"哪条规则挡下的"。
+                    let _ = bridge
+                        .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
                     group_message_event_after_ingress(event, bot, admission).await;
                 }
                 ConversationCoordinator::abandon_incoming(admission).await;
@@ -773,7 +778,8 @@ async fn main() {
                 if !bridge.is_user_blocked(event.user_id) {
                     // Core observes unsupported events while the Host keeps the
                     // only visible reply permission for them.
-                    let _ = bridge.enqueue_group_observation(&ingress_event);
+                    let _ = bridge
+                        .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
                     if let Err(error) = bridge.flush_group_collisions(&ingress_event).await {
                         kovi::log::warn!(
                             "Yunxi group collision flush failed before Host handling: {error}"
