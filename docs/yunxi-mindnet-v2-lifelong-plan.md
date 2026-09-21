@@ -438,10 +438,29 @@ promote_shadow_candidates = "dice"   # off → dice
 多进规划器的条数与多出来的可见回复是否与 §9.80 的量级相符（`all` 档 ≈ +9 条/小时量级，
 若差一个数量级，先查采样限额有没有生效）。
 
+#### 翻开之前又核了一遍两处风险（都能答上来了）
+
+**① 补交的回合没有入站许可（`incoming_admission = None`）——会不会 panic？**
+不会。入站那一处的登记是 `if let (Some(model_backend), Some(incoming_admission))`，
+许可为空时走 `else` 分支、`registered_incoming = false`，后面所有"放弃许可"的动作
+都再套了一层 `if let Some` ✓。（这是读代码核的，不是猜的；补交默认关，所以真机上
+从没走到过这一支。）
+
+**② 会不会同一条消息答两遍？** 两层：
+
+- 补交前那道闸：`source_messages_already_answered`（§9.81 加的）；
+- **就算闸漏了，投递那头还有群的节奏**：`[group_interjection] reply_gap_secs = 90`、
+  `reply_rate_limit = 10 / 600 秒`——同群两次可见回复至少隔 90 秒，
+  所以"补交导致同一分钟内答两遍"在这套限频下**不可能**成立。
+
+第二层值得单独说一句：**它是我们没打算交出去的那一半**（§9.76 的"成本/政策类"），
+正好在这里替补交兜底。也就是说"判断交给权重、节奏仍归代码"这个分工，
+在出事时的兜底也是它。
+
 #### 一句话总结
 
-**先改 `[shadow]`、再改 `promote_shadow_candidates`；三次改动都是配置，两次回退都是改配置。**
-唯一需要发版的是"把这三行配置写进仓库文档"。
+**先改 `[shadow]`、再改 `promote_shadow_candidates`；三次改动都是配置、两次回退都是改配置。**
+唯一需要发版的是"把这几行配置写进仓库文档"。
 
 ---
 
