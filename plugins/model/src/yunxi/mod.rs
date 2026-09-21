@@ -1841,6 +1841,22 @@ pub(crate) fn ambient_gate_tally() -> String {
     format!("群聊旁听采样：{}", bridge::ambient_tally_summary())
 }
 
+/// 延后晋升的当前状态（一行给人读）。**它是"管子还活着吗"的唯一读数**：
+/// 留住那一步是无声的，开关关着时不发任何东西——真等开关打开那天才发现它早就断了，
+/// 是这类机制最典型的失败方式。
+#[must_use]
+pub(crate) fn shadow_promotion_status() -> String {
+    let (retained, held) = bridge::shadow_promotion_snapshot();
+    let scope = match crate::config::promote_shadow_candidates_scope() {
+        crate::config::ShadowPromotionScope::Off => "off（干跑：只记不发）",
+        crate::config::ShadowPromotionScope::Dice => "dice（只补骰子没抽中的）",
+        crate::config::ShadowPromotionScope::All => "all（判断类规则全交）",
+    };
+    format!(
+        "延后晋升：开关={scope}；本进程已留住 {retained} 条候选、当前持有 {held} 条（重启即清零）"
+    )
+}
+
 /// 读一次**影子对拍**（第 3 步）：权重说会不会开口，与这一轮发出去没有，逐条并排。
 ///
 /// 与 `decision_coverage` 分工：那个报"**有没有问到她**"（分母），这个报

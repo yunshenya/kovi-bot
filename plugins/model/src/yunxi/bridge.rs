@@ -355,6 +355,25 @@ struct ShadowPromotion {
 static SHADOW_PROMOTIONS: StdMutex<Option<std::collections::VecDeque<ShadowPromotion>>> =
     StdMutex::new(None);
 
+/// 本进程累计留住了多少条候选（干跑与真补都算）。
+///
+/// **为什么要有这个数**：留住那一步是"无声"的——开关关着时不发任何东西，
+/// 于是"管子还活着吗"在生产上**没有任何读数**。真等开关打开那天才发现它早就断了，
+/// 是这类机制最典型的失败方式（本仓库叫"没有生产者"）。
+static SHADOW_RETENTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 延后晋升的当前状态：`(本进程累计留住, 当前持有)`。
+#[must_use]
+pub(crate) fn shadow_promotion_snapshot() -> (u64, usize) {
+    let retained = SHADOW_RETENTIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let held = SHADOW_PROMOTIONS
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(std::collections::VecDeque::len))
+        .unwrap_or(0);
+    (retained, held)
+}
+
 /// **补交之前要问的六件事**（一次问完，判据是纯函数）。
 ///
 /// 分开成结构体而不是六个参数，是因为每一条都是一次"差点没想到"：
@@ -460,6 +479,7 @@ fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &Inb
         return;
     };
     let queue = slot.get_or_insert_with(std::collections::VecDeque::new);
+    SHADOW_RETENTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     queue.push_back(ShadowPromotion {
         external_message_id,
         retained_at: std::time::Instant::now(),
@@ -6605,6 +6625,40 @@ mod tests {
             });
 
         crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **留住那一步要有读数**：它是无声的（开关关着时不发任何东西），
+    /// 于是"管子还活着吗"在生产上曾经没有任何读数——真等开关打开那天才发现它早就断了，
+    /// 是这类机制最典型的失败方式。
+    ///
+    /// 变异：把 `SHADOW_RETENTIONS.fetch_add(...)` 去掉 ⇒ 这条红（计数停在 0）。
+    #[test]
+    fn the_retention_step_has_a_reading_of_its_own() {
+        let _serial = crate::config::config_test_lock();
+        let (ingress, _receiver) = mpsc::channel(8);
+        let before = super::shadow_promotion_snapshot().0;
+        let mut message = inbound(ConversationAddress::Group { group_id: 987_654 }, false);
+        message.visible_reply_allowed = false;
+        message.ambient_kind = Some("not_sampled");
+        message.external_message_id = Some(11);
+        super::retain_shadow_promotion(&ingress, &message);
+        let after = super::shadow_promotion_snapshot();
+        assert_eq!(after.0, before + 1, "留住一条，计数要加一");
+        assert!(after.1 >= 1, "而且当前持有至少一条");
+        // 不够格的那一类**不该**被留住（不然这个数会虚高，读数就没用了）。
+        // **这一条要挑"观察副本但没有采样结论"的形状**（例如接续那条路）：
+        // 拿一条"可回复"的消息来当反例是测不到 `ambient_kind` 那一格的
+        // ——它会被前面那道 `visible_reply_allowed` 挡掉，用例照样绿（跑变异时发现的）。
+        let mut without_verdict = inbound(ConversationAddress::Group { group_id: 987_654 }, false);
+        without_verdict.visible_reply_allowed = false;
+        without_verdict.ambient_kind = None;
+        without_verdict.external_message_id = Some(12);
+        super::retain_shadow_promotion(&ingress, &without_verdict);
+        assert_eq!(
+            super::shadow_promotion_snapshot().0,
+            before + 1,
+            "没有采样结论的那条不是「被挡下的候选」，不该进这个计数"
+        );
     }
 
     /// **开关关着时是干跑：只记"如果开着会怎样"，绝不发。**
