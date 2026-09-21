@@ -81,6 +81,25 @@ printf '⑤ 读数已写入                  : %s   （would_speak %s / would_st
 printf '⑤ 按 event_id 没找到那一行    : %s\n' "$lost_row"
 printf '⑤ 落库失败                    : %s\n' "$db_error"
 printf '分歧日志（Yunxi decision shadow diverged）: %s\n' "$diverged"
+# **提问→读数 的往返耗时**：它不是"性能读数"，而是"延后晋升"那个设计能不能成立的前提。
+# 采样器在入站路径上**同步**决定给不给 Core 决策权，而权重的答案是**异步**的；
+# 要把判断交出去，就得先知道这个答案晚多久回来（窗口该定多长、会不会已经太晚）。
+printf '提问→读数 往返（窗口内 %s 次）  : %s\n' \
+  "$(grep -c '决策 shadow 提问已发出' "$log" 2>/dev/null || true)" \
+  "$(grep -E '决策 shadow (提问已发出|读数已写入|答案认不出来)' "$log" 2>/dev/null |
+     sed -E 's/^[A-Za-z]+ +[0-9]+ ([0-9]{2}:[0-9]{2}:[0-9]{2}).*event_id=([0-9a-f-]+).*/\1 \2/' |
+     awk '{
+       if (!($2 in start)) { start[$2] = $1; next }
+       split(start[$2], a, ":"); split($1, b, ":");
+       d = (b[1]*3600 + b[2]*60 + b[3]) - (a[1]*3600 + a[2]*60 + a[3]);
+       if (d < 0) d += 86400;
+       n++; sum += d; if (d > mx) mx = d; v[n] = d;
+     }
+     END {
+       if (n == 0) { print "（窗口里没有配对的往返）"; exit }
+       for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[i] > v[j]) { t = v[i]; v[i] = v[j]; v[j] = t }
+       printf "中位 %d 秒、最大 %d 秒（样本 %d）", v[int((n + 1) / 2)], mx, n;
+     }')"
 
 # ---- 库侧：**应该**被问的候选有多少，以及账本里究竟落了什么 ----
 # DATABASE_URL 从服务端 .env 取；只读查询，不回显连接串。
