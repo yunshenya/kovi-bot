@@ -673,7 +673,7 @@ fn split_label_rows(rows: Vec<RawLabelRow>) -> (Vec<LabelFrame>, i64) {
 /// 判据本身在 `yunxi-core`（`EventType::may_produce_a_visible_reply`），与
 /// `baseline_disposition` 有一张对拍表钉着；这里只负责把字符串翻过去。
 #[must_use]
-fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
+pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
     serde_json::from_value::<yunxi_core::EventType>(serde_json::Value::String(
         event_type.to_owned(),
     ))

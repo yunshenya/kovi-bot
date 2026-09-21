@@ -39,6 +39,29 @@ impl ModelGateway {
         .await
     }
 
+    /// **与回合解耦的一次调用**：没有 `ReplyTicket`，所以它既不会打断任何一轮，
+    /// 也不会被任何一轮打断。
+    ///
+    /// 给"旁路读数"用——第 3 步的 shadow 提问要在**被门挡下的回合**上问一句
+    /// "你会不会开口"，而那些回合根本没有 ticket（模型从未被叫起来）。
+    ///
+    /// 代价说清楚：**它不参与中断语义**，所以调用方必须自己保证这条读数的结果
+    /// 只被记录、不被投递。当前唯一调用方是 shadow（见 `yunxi::decision_shadow_ask`）。
+    pub(crate) async fn complete_detached(
+        messages: &mut [BotMemory],
+        max_output_tokens: u32,
+    ) -> Option<BotMemory> {
+        let response = super::utils::params_model_without_reply_guidance(
+            messages,
+            Some(max_output_tokens),
+            &[],
+            None,
+            None,
+        )
+        .await;
+        (!super::utils::is_model_error_response(&response.content)).then_some(response)
+    }
+
     /// Complete a visible plain-text turn with host-owned persona/state
     /// context, without exposing the legacy reply/action envelope.
     pub(crate) async fn complete_without_tools_with_plain_style_context(

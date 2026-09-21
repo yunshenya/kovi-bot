@@ -57,6 +57,31 @@ pub(crate) fn take(event_id: EventId) -> Option<ShadowRecord> {
     pending.remove(index).map(|(_, record)| record)
 }
 
+/// **shadow 提问的限额**：被门挡下的回合很多（近 7 天可开口事件里 94% 没问过），
+/// 每次都问一遍就是每次一条模型调用。
+///
+/// 令牌桶而不是"每 N 条抽一条"：后者在**消息密集时**会成比例放大开销
+/// （群里刷屏时她问得最凶，而那正是最不该烧钱的时候）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShadowAskPolicy {
+    /// 桶容量（一次最多连着问几条）。
+    pub(crate) burst: u32,
+    /// 每小时补几个令牌。
+    pub(crate) per_hour: u32,
+}
+
+impl Default for ShadowAskPolicy {
+    fn default() -> Self {
+        // 每小时 2 条、突发 1。这个数是**保守的起点**：一条 shadow 提问要带
+        // 人设 + 最近对话（几千 token），而它换来的只是一个词的读数。
+        // 先按这个跑一周看分布，再决定要不要提高——提高只改这一个数。
+        Self {
+            burst: 1,
+            per_hour: 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MAX_PENDING, ShadowRecord, remember, take};

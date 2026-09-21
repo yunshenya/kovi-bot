@@ -6,6 +6,7 @@ mod calibration_store;
 mod core_model;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
+mod decision_shadow_ask;
 mod decision_shadow_log;
 pub(crate) mod delivery;
 mod delivery_ledger;
