@@ -1838,19 +1838,7 @@ pub(crate) async fn decision_coverage(window_days: i64) -> Result<String, String
 ///
 /// **口径如实写在行里**：进程内累计，重启即清零。
 pub(crate) fn ambient_gate_tally() -> String {
-    let tally = bridge::ambient_tally_snapshot();
-    if tally.is_empty() {
-        return "群聊旁听采样（本进程累计）：还没有采过样（重启即清零）".to_owned();
-    }
-    let total: u64 = tally.iter().map(|(_, count)| *count).sum();
-    let detail: Vec<String> = tally
-        .iter()
-        .map(|(kind, count)| format!("{kind} {count}"))
-        .collect();
-    format!(
-        "群聊旁听采样（本进程累计，重启即清零）：共 {total} 条——{}",
-        detail.join("、")
-    )
+    format!("群聊旁听采样：{}", bridge::ambient_tally_summary())
 }
 
 /// 读一次**影子对拍**（第 3 步）：权重说会不会开口，与这一轮发出去没有，逐条并排。

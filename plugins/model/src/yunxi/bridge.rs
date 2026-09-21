@@ -293,6 +293,24 @@ pub(super) fn reset_ambient_tally() {
     }
 }
 
+/// 本进程累计的采样结论分布，**一行给人读的摘要**。
+///
+/// 两个读者共用它：变化/心跳那一行采样日志，以及维护轮那一行。抽出来是因为
+/// 两处的口径必须逐字相同——否则"报 11 次"与"挡下 11 条"那类误读又会回来。
+#[must_use]
+pub(crate) fn ambient_tally_summary() -> String {
+    let tally = ambient_tally_snapshot();
+    if tally.is_empty() {
+        return "本进程累计：还没有采过样（重启即清零）".to_owned();
+    }
+    let total: u64 = tally.iter().map(|(_, count)| *count).sum();
+    let detail: Vec<String> = tally
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    format!("本进程累计 共 {total} 条——{}", detail.join("、"))
+}
+
 /// 本进程累计的采样结论分布（给维护轮读）。**只读**。
 #[must_use]
 pub(crate) fn ambient_tally_snapshot() -> Vec<(&'static str, u64)> {
@@ -327,10 +345,14 @@ fn report_ambient_decision(group_id: i64, decision: AmbientDecision) {
     ) {
         return;
     }
+    // **把累计分布挂在同一行上。** 只在维护轮打是不够的：维护轮 12 小时才转一圈，
+    // 而进程重启即清零——部署一频繁，那一行永远打在"还没采过样"的那一刻。
+    // 挂在变化/心跳这一行上，它至少每 30 分钟（有群聊流量时）出现一次。
     kovi::log::info!(
-        "Yunxi 群聊旁听采样：group_id={group_id} 结论={} {}",
+        "Yunxi 群聊旁听采样：group_id={group_id} 结论={} {}；{}",
         decision.kind(),
-        decision.describe()
+        decision.describe(),
+        ambient_tally_summary()
     );
     *last = Some((decision.kind(), std::time::Instant::now()));
 }
@@ -5249,8 +5271,8 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ambient_tally_snapshot, delivered_qq_message_ids, report_ambient_decision,
-        reset_ambient_tally,
+        ambient_tally_snapshot, ambient_tally_summary, delivered_qq_message_ids,
+        report_ambient_decision, reset_ambient_tally,
     };
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
@@ -5283,7 +5305,16 @@ mod tests {
         };
         assert_eq!(count("not_sampled"), 3, "没变化的那些也要数进去");
         assert_eq!(count("request"), 1);
+        // **同一份摘要有两个读者**（采样日志那一行、维护轮那一行），口径必须逐字一致；
+        // 这里把它的内容钉住——变异：`ambient_tally_summary` 里去掉总数那句 ⇒ 这条红。
+        let summary = ambient_tally_summary();
+        assert!(summary.contains("共 4 条"), "总数要报出来：{summary}");
+        assert!(summary.contains("not_sampled 3"), "按种类分：{summary}");
         reset_ambient_tally();
+        assert!(
+            ambient_tally_summary().contains("还没有采过样"),
+            "清零之后要说得出话，而不是空字符串"
+        );
     }
 
     fn ambient_policy() -> AmbientAttentionPolicy {
