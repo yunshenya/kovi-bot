@@ -116,18 +116,14 @@ async fn record(event_id: EventId, answer: &str) {
     // `spoke` / `silent` 是"这一轮真的问过模型、它这么答"；这一格是**反事实**
     // （"如果问她，她会不会开口"），所以用另一组拼写。第一版直接写
     // `spoke`/`silent`，于是账本里两者分不开——而那正是这条读数的全部价值。
-    let decision = match super::core_model::parse_autonomous_intent_response(answer) {
-        Some(yunxi_core::ConversationTurnDirective::Continue) => "would_speak",
-        Some(_) => "would_stay_silent",
-        // 认不出来的答案**不猜**：什么都不写（= 没有读数）。
-        // 但**要说出来**——静默 return 会让"问了她不答"与"压根没问"同形。
-        None => {
-            let sample: String = answer.trim().chars().take(40).collect();
-            kovi::log::info!(
-                "决策 shadow 答案认不出来，这一格留空：event_id={event_id} answer={sample:?}"
-            );
-            return;
-        }
+    // 认不出来的答案**不猜**：什么都不写（= 没有读数）。
+    // 但**要说出来**——静默 return 会让"问了她不答"与"压根没问"同形。
+    let Some(decision) = reading_for_answer(answer) else {
+        let sample: String = answer.trim().chars().take(40).collect();
+        kovi::log::info!(
+            "决策 shadow 答案认不出来，这一格留空：event_id={event_id} answer={sample:?}"
+        );
+        return;
     };
     match update_reading(&pool, event_id, decision).await {
         Ok(0) => kovi::log::warn!(
@@ -137,6 +133,27 @@ async fn record(event_id: EventId, answer: &str) {
         Err(error) => {
             kovi::log::warn!("决策 shadow 读数落库失败: event_id={event_id} error={error}")
         }
+    }
+}
+
+/// **答案 → 账本里那一格。**
+///
+/// 抽成纯函数只为一件事：**这一格判反了没有任何症状。** 它是整条 shadow 链路上
+/// 唯一一处语义映射——把协议那三个词翻成两档读数；翻反了（`wait` 记成
+/// `would_speak`）在库里看起来完全正常：分布照样有，只是每个数都反着。
+/// 而 `record` 要库才跑得到，规则不抽出来就**断言不了**。
+///
+/// 与 `decision_shadow_log::reading` 是同一类东西（那一处判的是"这一轮问过没有"），
+/// 也是同一个教训：**把规则放进生产函数，不要放进测试夹具**（§9.67 第三条）。
+#[must_use]
+fn reading_for_answer(answer: &str) -> Option<&'static str> {
+    match super::core_model::parse_autonomous_intent_response(answer) {
+        // `continue` = 她那边有一个值得开口的想法。
+        Some(yunxi_core::ConversationTurnDirective::Continue) => Some("would_speak"),
+        // `wait` / `end` 都落在"不开口"这一档：协议问的是**这一轮**要不要说话，
+        // 而 `end` 与 `wait` 在这一档上的差别（"结束"对"再等等"）不影响这条读数。
+        Some(_) => Some("would_stay_silent"),
+        None => None,
     }
 }
 
@@ -222,7 +239,9 @@ pub(crate) fn shadow_context(
 
 #[cfg(test)]
 mod tests {
-    use super::{Bucket, MAX_RECENT, decide, shadow_context, should_ask};
+    use super::{
+        Bucket, MAX_RECENT, decide, reading_for_answer, shadow_context, should_ask, update_reading,
+    };
     use crate::model::Roles;
     use crate::yunxi::decision_shadow_log::ShadowAskPolicy;
     use std::time::{Duration, Instant};
@@ -327,6 +346,167 @@ mod tests {
         assert_eq!(last.content, "现在这一句");
         // 最近那几条取的是**最新的**那些（旧的被丢掉）。
         assert!(messages[2].content.contains(&format!("第 {} 句", 5)));
+    }
+
+    /// **反事实读数真的写得进去，而且不动"这一轮问过没有"那一列。**
+    ///
+    /// 这是整条 shadow 链路上唯一一处**有副作用**的规则，而它写错的两个形态
+    /// 都**没有任何症状**：
+    ///
+    /// - 写 0 行（读数静默丢失）——在库里看起来像"她从来没有不同意见"；
+    /// - 顺手把 `model_consulted` 也改成真——决策覆盖的分母被弄脏，
+    ///   而那正是这条读数要量的东西（§9.67 第二条）。
+    ///
+    /// 夹具是**两行**：一行要被写，一行必须一动不动。只用一行的话，"没找到就别碰别人"
+    /// 这条判据只能靠全表 `COUNT`，而真库是共用的，别人留下的行会让它随机变红。
+    ///
+    /// 变异（两条都要跑）：
+    /// ① `SET shadow_decision = $2` 后加 `, model_consulted = TRUE` ⇒ 这条红；
+    /// ② 去掉 `WHERE event_id = $1` ⇒ 这条红（旁证那一行被一起改了、"没找到"也不再返回 0）。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_counterfactual_reading_lands_without_touching_the_consulted_column() {
+        use super::super::decision_shadow_log::ShadowRecord;
+        use super::replay_store::{self, TABLE};
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let now = chrono::Utc::now();
+                let turn = |suffix: &str| TurnReplay {
+                    policy_version: format!("{REPLAY_POLICY_VERSION}+shadow-{tag}-{suffix}"),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["silent".to_owned()],
+                    chosen_action: "silent".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "attend".to_owned(),
+                    attention_reason: "fixture".to_owned(),
+                    salience: 40,
+                    state_delta: String::new(),
+                    delivered: false,
+                    action_results: 0,
+                };
+                let target = turn("target");
+                let bystander = turn("bystander");
+                let target_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                let bystander_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                // 两行都写成"被门挡下的一轮"：**没问过模型**，所以权重那一侧没有读数。
+                let not_asked = ShadowRecord {
+                    consulted: false,
+                    decision: None,
+                };
+                for (replay, event_id) in [(&target, target_event), (&bystander, bystander_event)] {
+                    assert_eq!(
+                        replay_store::append(
+                            &pool,
+                            now,
+                            replay,
+                            Some(not_asked),
+                            Some(event_id.into_uuid()),
+                        )
+                        .await
+                        .expect("append"),
+                        1
+                    );
+                }
+
+                let reading = |policy_version: String| {
+                    let pool = pool.clone();
+                    async move {
+                        use sqlx_core::row::Row;
+                        let row = query(&format!(
+                            "SELECT shadow_decision, model_consulted FROM {TABLE} \
+                             WHERE policy_version = $1"
+                        ))
+                        .bind(policy_version)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("read back");
+                        (
+                            row.get::<Option<String>, _>("shadow_decision"),
+                            row.get::<bool, _>("model_consulted"),
+                        )
+                    }
+                };
+
+                for replay in [&target, &bystander] {
+                    assert_eq!(
+                        reading(replay.policy_version.clone()).await,
+                        (None, false),
+                        "起点：没问过模型 ⇒ 没有读数，而不是「她选择沉默」"
+                    );
+                }
+
+                // **影子答案写回目标那一行。**
+                assert_eq!(
+                    update_reading(&pool, target_event, "would_speak")
+                        .await
+                        .expect("update"),
+                    1
+                );
+                assert_eq!(
+                    reading(target.policy_version.clone()).await,
+                    (Some("would_speak".to_owned()), false),
+                    "写了反事实读数，而 model_consulted 必须**原样不动**"
+                );
+                assert_eq!(
+                    reading(bystander.policy_version.clone()).await,
+                    (None, false),
+                    "**不许波及别人**：那一行的 event_id 不是它"
+                );
+
+                // **写 0 行要能被调用方看出来**（不然静默丢失会伪装成"没有分歧"）。
+                assert_eq!(
+                    update_reading(&pool, uuid::Uuid::new_v4().into(), "would_speak")
+                        .await
+                        .expect("update missing"),
+                    0
+                );
+                assert_eq!(
+                    reading(bystander.policy_version.clone()).await,
+                    (None, false),
+                    "没找到就该什么都不发生"
+                );
+
+                // 清掉本用例的两行（真库共用，留垃圾会让别的用例的分母漂）。
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version LIKE $1"))
+                    .bind(format!("{REPLAY_POLICY_VERSION}+shadow-{tag}%"))
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
+    }
+
+    /// **三个词翻成两档，方向不能反。**
+    ///
+    /// 变异：把 `Continue` 那一支并进 `Some(_)`（两个分支等价） ⇒ 这条红。
+    /// 这一格此前没有网：映射写在 `record` 里，而 `record` 要库才跑得到。
+    #[test]
+    fn the_answer_maps_to_the_right_side_of_the_ledger() {
+        assert_eq!(reading_for_answer("continue"), Some("would_speak"));
+        assert_eq!(reading_for_answer("wait"), Some("would_stay_silent"));
+        assert_eq!(reading_for_answer("end"), Some("would_stay_silent"));
+        // 大小写与包裹的引号/句号都归一到同一个结论（协议要求小写，但不靠它自觉）。
+        assert_eq!(reading_for_answer(" Wait. "), Some("would_stay_silent"));
+        // **认不出来 = 没有读数**，不是猜一个。
+        assert_eq!(reading_for_answer("好的，我想想"), None);
+        assert_eq!(reading_for_answer(""), None);
     }
 
     /// 当前消息为空时**不硬塞一条空的**（空 user 消息会让模型去猜要回什么）。

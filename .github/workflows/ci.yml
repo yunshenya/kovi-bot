@@ -176,6 +176,19 @@ jobs:
             cargo test -p model --lib --locked \
             yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes -- --ignored --exact
 
+      # 第 3 步（决策皮层）的反事实读数：它写回 `yunxi_turn_replays` 那一行，
+      # 而写错的两个形态**都没有症状**——写 0 行（读数静默丢失，看起来像"她从来
+      # 没有不同意见"）、或者顺手把 `model_consulted` 也改成真（决策覆盖的分母被弄脏，
+      # 而那正是这条读数要量的东西）。所以它必须有一条真库用例，而且必须进 CI：
+      # 只在本机 `--ignored` 跑得到的用例等于没有网。
+      - name: Run decision-shadow reading integration test
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column
+          cargo test -p model --lib --locked
+          yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column -- --ignored --exact
+
       # 人物档案那条路：纯文本召回**带不上**滑出最近窗口的稳定事实，档案查询带得上，
       # 而且达到保护阈值的那条不会被保留期清掉（台账 §18）。
       - name: Run person-profile memory integration test

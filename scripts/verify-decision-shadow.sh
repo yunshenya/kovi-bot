@@ -68,7 +68,9 @@ echo "窗口: $since   日志行数: $(wc -l < "$log")"
 # **进程启动时间是这一份读数的前置条件**：令牌桶是进程内的，日志②也是这一版才有的。
 # 早于它的候选落在另一条进程上（那一版没有②这条日志），拿它们判"没触发"是错的——
 # 2026-09-21 第一版就是这么误判的。
-echo "本轮进程启动: $(systemctl show -p ExecMainStartTimestamp --value kovi-bot.service 2>/dev/null || echo 取不到)"
+boot_raw="$(systemctl show -p ExecMainStartTimestamp --value kovi-bot.service 2>/dev/null || true)"
+boot_epoch="$(date -d "$boot_raw" +%s 2>/dev/null || echo 0)"
+echo "本轮进程启动: ${boot_raw:-取不到}   （epoch ${boot_epoch}）"
 echo
 echo "--- 影子提问的五段路（同一份日志里逐段可数）---"
 printf '② 提问已发出（桶放行了）      : %s\n' "$emitted"
@@ -101,13 +103,21 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   reached_planner="(lower(attention) IN ('attend','musthandle','must_handle'))"
   candidates="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND $reached_planner AND event_type IN $reply_capable")"
   candidates_recent="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND $reached_planner AND event_type IN $reply_capable AND occurred_at > now() - interval '1 hour'")"
+  # **自本次进程启动以来**的候选：只有这一批才判得了"没触发"。
+  # 早于启动时间的候选落在另一条进程上（那一版连②这条日志都没有）。
+  candidates_since_boot="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND $reached_planner AND event_type IN $reply_capable AND occurred_at > to_timestamp($boot_epoch)")"
   would_rows="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision IN ('would_speak','would_stay_silent')")"
   keyed="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL")"
   echo
   echo "--- 库侧（回放账本）---"
-  printf '有 event_id 的行              : %s\n' "${keyed:-取不到}"
-  printf '应该被问的候选（近 7 天）     : %s\n' "${candidates:-取不到}"
+  # **有键行的窗口要一起打**：`event_id` 是 2026-09-21 12:06 才加的，所以"近 7 天"
+  # 这个标签会把 100 分钟说成 7 天。写文档时我正好踩了这一脚（见 §9.68 更正二）。
+  keyed_span="$(q "SELECT to_char(min(occurred_at),'MM-DD HH24:MI') || ' → ' || to_char(max(occurred_at),'MM-DD HH24:MI') FROM yunxi_turn_replays WHERE event_id IS NOT NULL")"
+  printf '有 event_id 的行              : %s   （只覆盖 %s —— event_id 是后来才加的）\n' \
+    "${keyed:-取不到}" "${keyed_span:-取不到}"
+  printf '应该被问的候选（全部有键行）  : %s\n' "${candidates:-取不到}"
   printf '其中最近 1 小时               : %s\n' "${candidates_recent:-取不到}"
+  printf '其中自本次进程启动以来        : %s  ← 只有这一批判得了"没触发"\n' "${candidates_since_boot:-取不到}"
   printf '已落地的反事实读数（全表）    : %s\n' "${would_rows:-取不到}"
   gated_out="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable")"
   printf '第一道门挡下、这条路走不到的  : %s  （shadow 提问挂不到它们身上，见 §9.68）\n' "${gated_out:-取不到}"
@@ -128,12 +138,15 @@ elif [ "$emitted" -gt 0 ]; then
   [ "$unparsed" -gt 0 ] && echo "       ↑ 认不出来占多数：先看协议正文与 max_output_tokens 是否给得出那一个词"
   [ "$no_answer" -gt 0 ] && echo "       ↑ 没给答案占多数：先看模型路由与旁路调用的超时"
   status=1
-elif [ "$db_ok" -eq 1 ] && [ "${candidates_recent:-0}" -gt 0 ]; then
-  echo "FAIL：窗口里有 ${candidates_recent} 条候选，而提问一次都没发出 —— 卡在①或判据上："
-  echo "       ① 令牌桶没放行（看进程重启时间与 per_hour/burst）"
+elif [ "$db_ok" -eq 1 ] && [ "${candidates_since_boot:-0}" -gt 0 ]; then
+  echo "FAIL：本次进程启动以来有 ${candidates_since_boot} 条候选，而提问一次都没发出 —— 卡在①或判据上："
+  echo "       ① 令牌桶没放行（看 per_hour/burst：默认 burst 1、每小时 2，30 分钟才补一个）"
   echo "       ② 或者 should_ask 根本没被走到（算出来的 event_type 与候选表对不上）"
-  echo "       先核对：这些候选是不是都早于上面的进程启动时间？（早于它的一律判不了）"
   status=1
+elif [ "$db_ok" -eq 1 ] && [ "${candidates:-0}" -gt 0 ]; then
+  echo "SKIP：有 ${candidates} 条候选，但**全部早于本次进程启动**（epoch ${boot_epoch}）——"
+  echo "      那一刻的进程还带着没有②这条日志的版本，判不了它"没触发"。等下一批候选再跑。"
+  status=0
 else
   echo "SKIP：窗口里没有候选、也没有提问记录 —— 判不了（换个更长的窗口，或等有回合时再跑）"
 fi
