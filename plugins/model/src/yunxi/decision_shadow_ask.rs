@@ -155,7 +155,7 @@ async fn record(event_id: EventId, answer: &str) {
         );
         return;
     };
-    match update_reading(&pool, event_id, decision).await {
+    match update_reading_with_retry(&pool, event_id, decision).await {
         Ok(0) => kovi::log::warn!(
             "决策 shadow 读数没写进去（按 event_id 没找到那一行）：event_id={event_id}"
         ),
@@ -185,6 +185,38 @@ fn reading_for_answer(answer: &str) -> Option<&'static str> {
         Some(_) => Some("would_stay_silent"),
         None => None,
     }
+}
+
+/// 写回那一行；**那一行还没插进去时按小步退避重试几次**。
+///
+/// # 为什么会有这个窗口
+///
+/// 提问从 Core 的闸门处发出（异步、旁路），而回放行由宿主在这一轮收尾时才插入
+/// （`record_turn_replay`）——两者之间隔着一次模型调用（真机实测约 2 秒）。
+/// 正常顺序下 UPDATE 一定找得到那一行；但库忙、这一轮还在排队、或那一次调用特别快时，
+/// 先到的那次 UPDATE 会写 0 行，**读数就静默丢了**（只留一行 warn）。
+/// 丢一条的代价不是"少一条数"，而是**这一格看起来没有分歧**——而分歧正是它要量的东西。
+///
+/// 只对"写 0 行"重试；真的报错立刻返回（那类错重试没有意义，调用方会 warn）。
+const UPDATE_ATTEMPTS: u32 = 4;
+const UPDATE_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+async fn update_reading_with_retry(
+    pool: &PgPool,
+    event_id: EventId,
+    decision: &str,
+) -> Result<u64, sqlx_core::error::Error> {
+    let mut affected = 0;
+    for attempt in 0..UPDATE_ATTEMPTS {
+        affected = update_reading(pool, event_id, decision).await?;
+        if affected > 0 {
+            return Ok(affected);
+        }
+        if attempt + 1 < UPDATE_ATTEMPTS {
+            kovi::tokio::time::sleep(UPDATE_RETRY_DELAY).await;
+        }
+    }
+    Ok(affected)
 }
 
 /// 按事件 id 更新那一行。抽出来只为一件事：**调用方要能区分"更了 0 行"**——
@@ -310,6 +342,7 @@ pub(crate) fn shadow_context(
 mod tests {
     use super::{
         Bucket, MAX_RECENT, decide, reading_for_answer, shadow_context, should_ask, update_reading,
+        update_reading_with_retry,
     };
     use crate::model::Roles;
     use crate::yunxi::decision_shadow_log::ShadowAskPolicy;
@@ -592,6 +625,97 @@ mod tests {
             attention,
             super::bucket_for(super::ShadowAskChannel::AttentionGate)
         ));
+    }
+
+    /// **回放行晚一点才插进去时，读数不能丢。**
+    ///
+    /// 真机顺序：提问从闸门处发出（异步）→ 模型答（约 2 秒）→ 宿主在这一轮收尾时
+    /// 才插入回放行。这个用例把顺序**反过来**：先写读数，300 毫秒后才插那一行。
+    /// 没有重试的话第一次 UPDATE 写 0 行、读数就没了——而那一条的丢失读起来是
+    /// "这一格没有分歧"。
+    ///
+    /// 变异：把 `UPDATE_ATTEMPTS` 改成 1（等于没有重试）⇒ 这条红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn a_late_replay_row_still_receives_the_reading() {
+        use super::super::decision_shadow_log::ShadowRecord;
+        use super::replay_store::{self, TABLE};
+        use sqlx_core::query_scalar::query_scalar;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                let replay = TurnReplay {
+                    policy_version: format!("{REPLAY_POLICY_VERSION}+late-{tag}"),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["silent".to_owned()],
+                    chosen_action: "silent".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "observe_only".to_owned(),
+                    attention_reason: "background_observation".to_owned(),
+                    salience: 20,
+                    state_delta: String::new(),
+                    delivered: false,
+                    action_results: 0,
+                };
+
+                // 回放行**晚 300 毫秒**才到（重试间隔是 250 毫秒，所以第一次必然落空）。
+                let late_pool = pool.clone();
+                let late_replay = replay.clone();
+                kovi::tokio::spawn(async move {
+                    kovi::tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    replay_store::append(
+                        &late_pool,
+                        chrono::Utc::now(),
+                        &late_replay,
+                        Some(ShadowRecord {
+                            consulted: false,
+                            decision: None,
+                        }),
+                        Some(event_id.into_uuid()),
+                    )
+                    .await
+                    .expect("append late");
+                });
+
+                assert_eq!(
+                    update_reading_with_retry(&pool, event_id, "would_speak")
+                        .await
+                        .expect("write with retry"),
+                    1,
+                    "行晚到也要把读数写进去"
+                );
+                let stored: Option<String> = query_scalar(&format!(
+                    "SELECT shadow_decision FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(replay.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("read back");
+                assert_eq!(stored.as_deref(), Some("would_speak"));
+
+                sqlx_core::query::query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(replay.policy_version.clone())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
     }
 
     /// **三个词翻成两档，方向不能反。**
