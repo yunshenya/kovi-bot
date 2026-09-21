@@ -92,6 +92,9 @@ pub(crate) fn spawn_ask(event_id: EventId, context: Vec<crate::model::BotMemory>
     if !take_allowance(policy) {
         return;
     }
+    // **先说话再发车**：这条日志是"限额放行了"的唯一证据。没有它，
+    // "桶空了"与"桶放行但答案认不出来"在日志里同形。
+    kovi::log::info!("决策 shadow 提问已发出（只记录不发）：event_id={event_id}");
     kovi::tokio::spawn(async move {
         let mut messages = context;
         match crate::model::ModelGateway::complete_detached(&mut messages, 8).await {
@@ -116,14 +119,21 @@ async fn record(event_id: EventId, answer: &str) {
     let decision = match super::core_model::parse_autonomous_intent_response(answer) {
         Some(yunxi_core::ConversationTurnDirective::Continue) => "would_speak",
         Some(_) => "would_stay_silent",
-        // 认不出来的答案**不猜**：什么都不写（= 没有读数），而不是写一个猜出来的值。
-        None => return,
+        // 认不出来的答案**不猜**：什么都不写（= 没有读数）。
+        // 但**要说出来**——静默 return 会让"问了她不答"与"压根没问"同形。
+        None => {
+            let sample: String = answer.trim().chars().take(40).collect();
+            kovi::log::info!(
+                "决策 shadow 答案认不出来，这一格留空：event_id={event_id} answer={sample:?}"
+            );
+            return;
+        }
     };
     match update_reading(&pool, event_id, decision).await {
         Ok(0) => kovi::log::warn!(
             "决策 shadow 读数没写进去（按 event_id 没找到那一行）：event_id={event_id}"
         ),
-        Ok(_) => {}
+        Ok(_) => kovi::log::info!("决策 shadow 读数已写入：event_id={event_id} 答案={decision}"),
         Err(error) => {
             kovi::log::warn!("决策 shadow 读数落库失败: event_id={event_id} error={error}")
         }
