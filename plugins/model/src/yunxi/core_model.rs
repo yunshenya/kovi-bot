@@ -6763,8 +6763,13 @@ impl ModelBackend for KoviModelBackend {
         // **只覆盖了走到底的那条路**。
         //
         // 只写一次（`parsed_response` 算出来之后）、只读一次（下面那个边界）。
+        //
+        // 走到 `parsed_response` 那一步就等于**问过模型**（失败也会走确定性兜底，
+        // 那也算问过——问过了、它没答）。所以两个读数在同一个地方一起产生。
         let model_spoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let model_consulted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spoke_for_turn = std::sync::Arc::clone(&model_spoke);
+        let consulted_for_turn = std::sync::Arc::clone(&model_consulted);
         let future = async move {
             // 本回合的处理起点：用于"回复延迟"遥测（从收到消息到写出可见
             // 正文），它与模型调用本身的 elapsed_ms 是两件事——中间还有
@@ -8222,6 +8227,7 @@ impl ModelBackend for KoviModelBackend {
             };
             // "权重写出来了没有"只看**能不能当正文用**，与后面代码怎么处理它无关：
             // 这正是两边要对拍的原因——取同一个变量就永远对得上，那等于没有读数。
+            consulted_for_turn.store(true, std::sync::atomic::Ordering::Relaxed);
             spoke_for_turn.store(
                 reply_text_has_semantic_content(&parsed_response.content),
                 std::sync::atomic::Ordering::Relaxed,
@@ -9171,9 +9177,21 @@ impl ModelBackend for KoviModelBackend {
             // 只打**分歧**：对得上的是绝大多数，每次都打就把日志淹了，
             // 而"逐条可解释"要的恰恰是每一条分歧都看得见、且看得懂。
             if let Ok(plan) = &result {
-                let shadow = decision_shadow(
-                    model_spoke.load(std::sync::atomic::Ordering::Relaxed),
-                    plan.disposition,
+                let consulted = model_consulted.load(std::sync::atomic::Ordering::Relaxed);
+                let spoke = model_spoke.load(std::sync::atomic::Ordering::Relaxed);
+                let shadow = decision_shadow(spoke, plan.disposition);
+                // **交接给回放账本**（见 `decision_shadow_log`）：产生在这里、
+                // 落库在宿主那一边，中间只隔一个事件 id。这一格在今天之前
+                // 是空的——"这一轮问过模型没有"这个分母算不出来。
+                crate::yunxi::decision_shadow_log::remember(
+                    input.event.id(),
+                    crate::yunxi::decision_shadow_log::ShadowRecord {
+                        consulted,
+                        decision: Some(match shadow.model {
+                            ShadowSpeakDecision::Spoke => "spoke",
+                            ShadowSpeakDecision::Silent => "silent",
+                        }),
+                    },
                 );
                 if let Some(class) = shadow.class() {
                     kovi::log::info!(

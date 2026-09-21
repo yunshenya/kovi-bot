@@ -3948,7 +3948,7 @@ impl KoviCoreObserver<'_> {
         // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
         // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
         if let Some(replay) = report.replay.as_ref()
-            && let Err(error) = super::record_turn_replay(replay).await
+            && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {
             kovi::log::warn!(
                 "回合回放落库失败（不影响本轮）: event_id={} action={} error={error}",

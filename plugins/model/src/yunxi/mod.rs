@@ -6,6 +6,7 @@ mod calibration_store;
 mod core_model;
 pub(crate) mod corpus_export;
 pub(crate) mod database;
+mod decision_shadow_log;
 pub(crate) mod delivery;
 mod delivery_ledger;
 pub(crate) mod dialogue_store;
@@ -1865,11 +1866,18 @@ pub(crate) async fn prune_wire_audits() -> Result<u64, String> {
 
 /// 落一条回合回放（P0）。**best-effort**：失败只返回错误字符串，调用方记一行日志即可，
 /// 绝不影响回合本身——回放是旁路采集，聊天不依赖它。
-pub(crate) async fn record_turn_replay(replay: &yunxi_core::TurnReplay) -> Result<u64, String> {
+pub(crate) async fn record_turn_replay(
+    event_id: yunxi_core::EventId,
+    replay: &yunxi_core::TurnReplay,
+) -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
-    replay_store::append(pool, chrono::Utc::now(), replay)
+    // 第 3 步的 shadow 读数与这一行一起落库：产生在模型后端那一边，
+    // 由事件 id 交接过来（见 `decision_shadow_log`）。取不到就是**没有读数**，
+    // 不是"没问过"——两列的空值语义在 `replay_store::COLUMN_MIGRATIONS` 里写着。
+    let shadow = decision_shadow_log::take(event_id);
+    replay_store::append(pool, chrono::Utc::now(), replay, shadow)
         .await
         .map_err(|error| error.to_string())
 }

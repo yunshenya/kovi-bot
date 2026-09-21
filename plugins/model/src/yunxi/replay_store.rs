@@ -17,6 +17,7 @@
 //! - **有保留期**：它是训练数据不是事实来源，默认 30 天。
 //! - **追加式**：只 INSERT 与按时间 DELETE，没有 UPDATE。
 
+use super::decision_shadow_log::ShadowRecord;
 use chrono::{DateTime, Duration, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
@@ -49,6 +50,23 @@ pub(super) fn ddl() -> String {
     )
 }
 
+/// 附加式迁移：**第 3 步（决策皮层）的 shadow 账本**。
+///
+/// 两列分开记，因为它们回答的是两个不同的问题：
+///
+/// - `model_consulted`：**这一轮问过模型没有**。今天 58 条请求里只有 7 条问过——
+///   其余是手写门限（掷骰子采样、`observe_only`）直接收掉的。没有这一列，
+///   "有多少回合压根没问过她"这个**分母**就只能靠 grep 日志猜。
+/// - `shadow_decision`：**权重那一侧写没写**（`spoke` / `silent`；`NULL` = 没有读数）。
+///   它与 `chosen_action`（代码裁决）并排，就是 §9 第 3 步要的"shadow 分歧"。
+///
+/// 老行为 `false` / `NULL`——**那是对的**：那些行写下的时候没人问过
+/// "这一轮问过模型没有"，事后也补不出来。空值读作"没有读数"，不许读作"没问过"。
+pub(super) const COLUMN_MIGRATIONS: [&str; 2] = [
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
+];
+
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。
 pub(super) const INDEXES: [&str; 2] = [
     "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_retention_idx
@@ -77,6 +95,9 @@ fn state_delta_lines(state_delta: &str) -> u16 {
 /// 建表（幂等）。随其它认知存储一起在启动时初始化。
 pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
     query(&ddl()).execute(pool).await?;
+    for statement in COLUMN_MIGRATIONS {
+        query(statement).execute(pool).await?;
+    }
     for statement in INDEXES {
         query(statement).execute(pool).await?;
     }
@@ -88,13 +109,15 @@ pub(super) async fn append(
     pool: &PgPool,
     occurred_at: DateTime<Utc>,
     replay: &TurnReplay,
+    shadow: Option<ShadowRecord>,
 ) -> Result<u64, sqlx_core::error::Error> {
     let outcome = query(&format!(
         "INSERT INTO {TABLE} (
             occurred_at, policy_version, propensity, action_set, chosen_action,
             event_type, scope_kind, priority, attention, attention_reason, salience,
-            state_delta_lines, delivered, action_results
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"
+            state_delta_lines, delivered, action_results,
+            model_consulted, shadow_decision
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
     ))
     .bind(occurred_at)
     .bind(replay.policy_version.clone())
@@ -110,6 +133,12 @@ pub(super) async fn append(
     .bind(i16::try_from(state_delta_lines(&replay.state_delta)).unwrap_or(i16::MAX))
     .bind(replay.delivered)
     .bind(i32::from(replay.action_results))
+    .bind(shadow.map(|reading| reading.consulted).unwrap_or(false))
+    .bind(
+        shadow
+            .and_then(|reading| reading.decision)
+            .map(str::to_owned),
+    )
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -158,7 +187,7 @@ pub(super) async fn insert_speak_turn_for_test(
 
 #[cfg(test)]
 mod tests {
-    use super::state_delta_lines;
+    use super::{ShadowRecord, TABLE, state_delta_lines};
 
     /// **落库 → 读回 → 按保留期清理，整条路走一遍。**
     ///
@@ -202,7 +231,38 @@ mod tests {
                     delivered: true,
                     action_results: 1,
                 };
-                assert_eq!(append(&pool, now, &replay).await.expect("append"), 1);
+                assert_eq!(
+                    append(
+                        &pool,
+                        now,
+                        &replay,
+                        Some(ShadowRecord {
+                            consulted: true,
+                            decision: Some("spoke"),
+                        }),
+                    )
+                    .await
+                    .expect("append"),
+                    1
+                );
+                // **新列真的进库了**：这一格在加列之前是空的（列不存在），
+                // 所以它同时也是"迁移跑过了"的证据。
+                let shadow: Option<String> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT shadow_decision FROM {TABLE} WHERE occurred_at = $1"
+                ))
+                .bind(now)
+                .fetch_one(&pool)
+                .await
+                .expect("read shadow");
+                assert_eq!(shadow.as_deref(), Some("spoke"));
+                let consulted: bool = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT model_consulted FROM {TABLE} WHERE occurred_at = $1"
+                ))
+                .bind(now)
+                .fetch_one(&pool)
+                .await
+                .expect("read consulted");
+                assert!(consulted, "这一轮问过模型");
 
                 let row = query(
                     "SELECT policy_version, chosen_action, action_set, salience, \
@@ -232,7 +292,9 @@ mod tests {
                 // 把时间推到保留期之外，再按 30 天清理——这一行必须走。
                 let stale = now - Duration::days(40);
                 assert_eq!(
-                    append(&pool, stale, &replay).await.expect("append stale"),
+                    append(&pool, stale, &replay, None)
+                        .await
+                        .expect("append stale"),
                     1
                 );
                 let removed = prune(&pool, now, 30).await.expect("prune");
