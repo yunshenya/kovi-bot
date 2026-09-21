@@ -391,6 +391,85 @@ D3 只读巡检（**集合相等**）。
 
 ---
 
+### 9.72 第一道门到底在判什么：**它是宿主的旁听采样器，Core 只把优先级读了一遍**（2026-09-21）
+
+要谈"把手写公式交给权重"，先得知道那条公式在哪、判的是什么。这一轮把它**读清楚**了
+（只读代码与配置，没改任何东西）。
+
+#### 一、链路（已逐段核对，不是推测）
+
+```
+群消息（未点名、非引用她）
+   │
+   ├─ 宿主 `AmbientAttentionGate::should_request`      ← **真正的第一道门**
+   │     11 种结论：Disabled / TooShort / BudgetExhausted / ContinuationRateLimited /
+   │     FamiliarRateLimited / WaitingForMoreMessages / CandidateCooldown /
+   │     DecisionRateLimited / NotSampled（掷骰子）/ Request
+   │
+   ├─ 结论 = Request          ⇒ InboundMessage.planner_attention_requested = true
+   │                            ⇒ **EventPriority::High**
+   │                            ⇒ Core 注意力第 9 支：Attend(RelevantEvent)
+   │
+   └─ 结论 = 其余             ⇒ planner_attention_requested = false
+                                ⇒ **EventPriority::Normal**
+                                ⇒ Core 注意力第 10 支（**默认支**）：
+                                  ObserveOnly(BackgroundObservation)
+
+（第 10 支的原文：`crates/yunxi-core/src/perception/attention.rs` 末尾那个 else，
+  它前面是 7 个"必须处理"的明确信号 + 承诺 + High 优先级）
+（`planner_attention_requested ⇒ High` 在 `bridge.rs` 的 `event_priority_for`，
+  三个读者行都核对过：4574 / 4788 / 5000）
+```
+
+**结论：Core 的 `observe_only × background_observation` 不是一次独立判断，
+它是宿主采样器结论的镜像。** 7 天里第一道门挡下的那 171 条可开口事件，
+全部落在这一支上——也就是说，**"她主不主动开口"这个决定几乎完全由宿主那条公式做，
+Core 只是把优先级读了一遍。**
+
+#### 二、那条公式由什么组成（生产配置，`bot.conf.toml`）
+
+| 组 | 参数 | 现值 |
+|---|---|---|
+| 够不够长 | `min_message_chars` | 4 字（接续窗口或熟人放行时放宽到 2） |
+| 攒够没有 | `min_eligible_messages` | 4 条（窗口外要先攒够） |
+| 掷骰子 | `response_probability_percent` | 45%（按与本群近况的相关度调制，0.5–1.0 倍） |
+| 冷却 | `cooldown_secs` / `decision_cooldown_secs` | 180 秒 / 60 秒 |
+| 频率 | `decision_rate_limit` / `decision_rate_window_secs` | 3 次 / 600 秒 |
+| 回复节奏 | `reply_gap_secs` / `reply_rate_limit` | 90 秒 / 10 条每 600 秒（点名另有一份：20 秒 / 20 条） |
+| 接续窗口 | `continuation_window_secs` | 60 秒（她刚在群里说过话时按"接续对话"评） |
+| 纯图片 | — | 未点名的纯图片**直接 Observe**，不参与采样也不计数 |
+
+#### 三、一个必须写下来的读数纪律
+
+那条采样器**只在结论变化时报一行**（外加 30 分钟心跳）。所以日志里
+`waiting_for_more_messages 11 次` 说的是"**报了 11 次**"，不是"有 11 条消息被它挡下"。
+近一小时的实测分布（`waiting_for_more_messages 11 / not_sampled 4 / request 3 /
+budget_exhausted 3 / too_short 2 / candidate_cooldown 1`）只能读成**结论的切换序列**。
+
+这与 §9.68 那次"分母没查来路"是同一族：**读数带着它自己的采样方式**。
+真要知道每种结论各挡下多少条，得给它加一条按条计数的读数（**这一轮没做**，
+见"没做的事"）。
+
+#### 四、对第 3 步意味着什么
+
+1. **要交出去的是"一个决定"，不是一个函数**：这个决定被拆在两层里
+   （宿主采样器 + Core 默认支）。只换 Core 那一支、不动宿主，等于换了个不生效的地方。
+2. **反事实读数问的正是这一格**：`would_speak` 落在
+   `observe_only × background_observation` 的行上，问的就是"这条被采样器放过的消息，
+   她自己会不会想开口"。
+3. **灰度要动的就是这里**：把"Request / 不 Request"这枚硬币换成权重的判断，
+   而那一步需要先有分歧数据——第一道门的读数现在才开始攒（≤2 条/小时）。
+
+#### 五、这一轮没做的事
+
+- **没给采样器加按条计数的读数**（第三节那条纪律说的就是它）。现在能看到的只有
+  "结论切换序列"，看不到"每种结论各挡下多少条"。
+- **没改任何判定**、没动配置、没动那 2 行无效数据。
+- **没核对**：`ContinuationRateLimited` / `FamiliarRateLimited` 两条在生产上
+  是否真的会出现（近一小时的日志里没见到），以及熟人放行的独立窗口口径。
+
+---
+
 ### 9.71 给反事实读数接上**读者**：对拍那一条读数（2026-09-21）
 
 §9.70 让 `would_*` 落了地。但**落地不等于有读者**——`shadow_decision` 那一列如果没人读，
