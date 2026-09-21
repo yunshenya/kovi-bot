@@ -123,6 +123,109 @@ impl AmbientAttentionGate {
 /// 未点名消息能否进入采样:长度门槛在"接续对话"窗口或"熟人放行"内
 /// 放宽到 2 字(芸汐刚在本群回复过、或说话人是熟人时,对方一句短话也
 /// 可能值得接);窗口外保持严格阈值,纯图片不受限。
+/// **旁听采样为什么没把这条消息交给模型**——一个可读的原因。
+///
+/// # 为什么要有它
+///
+/// 这条通路此前**一个日志都不打**：`should_request` 返回 `bool`，谁也不知道
+/// 是"消息太短"还是"还没攒够 4 条"还是"冷却里"还是"掷骰子没中"。
+/// 真机的后果是可观测的：2026-09-21 连续 8 小时 27 条群消息、
+/// **0 次 `purpose=core_reply`**——而"她没开口"到底是被门限挡住、还是这条通路
+/// 根本没接线，从日志里**分不出来**。这与 §9.50/§9.54/§9.56 是同一种病：
+/// **只在有结论时留痕，于是"没结论"与"没运行"长得一样。**
+///
+/// 所以把 `bool` 换成一个带原因的枚举：调用方拿它去报状态，人拿它去决定
+/// 要不要调门限——**在不知道哪道门在挡着之前，调门限就是猜**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AmbientDecision {
+    /// 交给语义评估（真的走到模型那一步）。
+    Request { percent: u32 },
+    /// 总开关关着。
+    Disabled,
+    /// 消息太短（纯图片那条路另有判据，在调用方）。
+    TooShort {
+        chars: usize,
+        required: usize,
+        lenient: bool,
+    },
+    /// 本群可见回复预算已用完（限频/间隔）。
+    BudgetExhausted,
+    /// 接续窗口内，但决策频率上限用满了。
+    ContinuationRateLimited,
+    /// 熟人放行的独立窗口用满了。
+    FamiliarRateLimited,
+    /// 窗口外：还没攒够 `min_eligible_messages` 条。
+    WaitingForMoreMessages { have: u32, need: u32 },
+    /// 距上一次候选太近。
+    CandidateCooldown { remaining_secs: u64 },
+    /// 决策频率上限用满（每个窗口最多给模型看几次）。
+    DecisionRateLimited,
+    /// 掷骰子没中——**这一条是概率，不是拦截**。
+    NotSampled { percent: u32 },
+}
+
+impl AmbientDecision {
+    /// 交不交给模型。
+    #[must_use]
+    pub(super) const fn requests(self) -> bool {
+        matches!(self, Self::Request { .. })
+    }
+
+    /// 报警用的**短名**：它是"状态变了吗"的比较键，所以**不带数字**
+    /// ——带数字的话每来一条消息都算"变了"，日志又会变成每消息一行。
+    #[must_use]
+    pub(super) const fn kind(self) -> &'static str {
+        match self {
+            Self::Request { .. } => "request",
+            Self::Disabled => "disabled",
+            Self::TooShort { .. } => "too_short",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::ContinuationRateLimited => "continuation_rate_limited",
+            Self::FamiliarRateLimited => "familiar_rate_limited",
+            Self::WaitingForMoreMessages { .. } => "waiting_for_more_messages",
+            Self::CandidateCooldown { .. } => "candidate_cooldown",
+            Self::DecisionRateLimited => "decision_rate_limited",
+            Self::NotSampled { .. } => "not_sampled",
+        }
+    }
+
+    /// 一行给人读的话（带数字的那一份）。
+    #[must_use]
+    pub(super) fn describe(self) -> String {
+        match self {
+            Self::Request { percent } => format!("交给语义评估（调制后概率 {percent}%）"),
+            Self::Disabled => "旁听接话总开关关着".to_owned(),
+            Self::TooShort {
+                chars,
+                required,
+                lenient,
+            } => format!(
+                "消息太短（{chars} 字，需要 {required}{}）",
+                if lenient {
+                    "，接续/熟人窗口内放宽到 2"
+                } else {
+                    ""
+                }
+            ),
+            Self::BudgetExhausted => "本群可见回复预算用完了（限频或回复间隔）".to_owned(),
+            Self::ContinuationRateLimited => "接续窗口内，但决策频率上限用满了".to_owned(),
+            Self::FamiliarRateLimited => "熟人放行的独立窗口用满了".to_owned(),
+            Self::WaitingForMoreMessages { have, need } => {
+                format!("等更多群消息（{have}/{need}）")
+            }
+            Self::CandidateCooldown { remaining_secs } => {
+                format!("距上次候选还差 {remaining_secs} 秒")
+            }
+            Self::DecisionRateLimited => {
+                "决策频率上限用满（这一窗口给模型看的次数到了）".to_owned()
+            }
+            Self::NotSampled { percent } => {
+                format!("掷骰子没中（调制后概率 {percent}%）——这是概率，不是拦截")
+            }
+        }
+    }
+}
+
 fn message_length_passable(
     text_chars: usize,
     has_image: bool,
@@ -146,6 +249,41 @@ struct AmbientAttentionPolicy {
     familiar_enabled: bool,
     familiar_rate_window_secs: u64,
     familiar_rate_limit: usize,
+}
+
+/// 旁听采样上一次报出来的**种类**（不带数字，见 [`AmbientDecision::kind`]）。
+static LAST_AMBIENT_DECISION: std::sync::Mutex<Option<(&'static str, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// 心跳间隔：状态没变也至少这么久报一次。
+const AMBIENT_DECISION_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// 把这一轮旁听采样的结论报成一行（变化即报，没变按心跳报）。
+///
+/// 静态量取锁失败时**直接返回**：这是旁路日志，绝不该因为它影响入站处理
+/// （同一份纪律写在 `wire_audit` 上：审计是旁路，写不成也不影响这一轮）。
+fn report_ambient_decision(group_id: i64, decision: AmbientDecision) {
+    let Ok(mut last) = LAST_AMBIENT_DECISION.lock() else {
+        return;
+    };
+    let (previous, since) = match last.as_ref() {
+        Some((kind, at)) => (*kind, at.elapsed()),
+        None => ("", std::time::Duration::ZERO),
+    };
+    if !crate::yunxi::state_heartbeat::should_report(
+        previous,
+        decision.kind(),
+        since,
+        AMBIENT_DECISION_HEARTBEAT,
+    ) {
+        return;
+    }
+    kovi::log::info!(
+        "Yunxi 群聊旁听采样：group_id={group_id} 结论={} {}",
+        decision.kind(),
+        decision.describe()
+    );
+    *last = Some((decision.kind(), std::time::Instant::now()));
 }
 
 #[derive(Debug)]
@@ -188,17 +326,26 @@ impl AmbientAttentionRegistry {
         continuation_active: bool,
         familiar_active: bool,
         policy: AmbientAttentionPolicy,
-    ) -> bool {
+    ) -> AmbientDecision {
         let lenient_active = continuation_active || familiar_active;
-        if !policy.enabled
-            || !message_length_passable(
-                text.chars().count(),
-                has_image,
-                policy.min_message_chars,
-                lenient_active,
-            )
-        {
-            return false;
+        if !policy.enabled {
+            return AmbientDecision::Disabled;
+        }
+        if !message_length_passable(
+            text.chars().count(),
+            has_image,
+            policy.min_message_chars,
+            lenient_active,
+        ) {
+            return AmbientDecision::TooShort {
+                chars: text.chars().count(),
+                required: if lenient_active {
+                    2
+                } else {
+                    policy.min_message_chars
+                },
+                lenient: lenient_active,
+            };
         }
         let now = Instant::now();
         let gate = self.gate_mut(group_id);
@@ -209,26 +356,24 @@ impl AmbientAttentionRegistry {
         // 接续窗口、"每句话都回"。这是查询(不消耗名额),与 Host/Core
         // 生成路径在 `reserve_group_chat_reply` 的原子预留保持一致。
         if !crate::model::group_reply_budget_available_now(group_id) {
-            return false;
+            return AmbientDecision::BudgetExhausted;
         }
         // 接续对话窗口内(芸汐刚在本群发过可见消息):确定性放行到语义
         // 评估——"她说完了我就接"这类天然衔接不该被随机采样漏掉。
-        // 该分支必须先于候选冷却:触发 bot 回复的那次采样几乎就发生在
-        // 这几秒之前,而真实接续消息恰恰紧随其后,若候选冷却(180s)在前,
-        // 窗口内的大多数接续会被静默挡下,看起来就像 bot 刚作答就"装聋"。
         //
-        // 但它**不豁免** `decision_rate_limit`:窗口本身已经不短(上限被
-        // `effective_continuation_window_secs` 收口到回复间隔),再叠加
+        // 但它**不豁免** `decision_rate_limit`:窗口本身已经不短,再叠加
         // "窗口内每次都给模型看一眼",一次可见回复之后的整个窗口里每条
         // 未点名消息都会进语义评估,限流形同虚设——线上"每句话都接"正是
         // 这条通道。频率上限是模型成本与话痨的共同护栏,窗口内同样要排队。
         if continuation_active {
             if !decision_allowance_available(gate, now, &policy) {
-                return false;
+                return AmbientDecision::ContinuationRateLimited;
             }
             gate.decision_attempts.push_back(now);
             gate.last_candidate = Some(now);
-            return true;
+            return AmbientDecision::Request {
+                percent: u32::from(policy.response_probability_percent),
+            };
         }
         // 熟人（熟悉度已到阈值、且开启熟人放行）的未点名消息同样确定性
         // 进入语义评估：人对熟人的话更容易接住。这里用独立的限流窗口
@@ -243,25 +388,35 @@ impl AmbientAttentionRegistry {
                 gate.familiar_attempts.pop_front();
             }
             if gate.familiar_attempts.len() >= policy.familiar_rate_limit {
-                return false;
+                return AmbientDecision::FamiliarRateLimited;
             }
             gate.familiar_attempts.push_back(now);
             gate.last_candidate = Some(now);
-            return true;
+            return AmbientDecision::Request {
+                percent: u32::from(policy.response_probability_percent),
+            };
         }
         // 窗口外:仍要求足够多的群聊消息后再采样,避免高频插话。
         gate.eligible_messages_since_sample = gate.eligible_messages_since_sample.saturating_add(1);
         if gate.eligible_messages_since_sample < policy.min_eligible_messages {
-            return false;
+            return AmbientDecision::WaitingForMoreMessages {
+                have: gate.eligible_messages_since_sample,
+                need: policy.min_eligible_messages,
+            };
         }
+        // 攒够了：**先把计数清零再判冷却**，与原来一致——冷却里被挡下的那些
+        // 消息不该让计数一直挂着（下一轮要重新攒）。
         gate.eligible_messages_since_sample = 0;
-        if gate.last_candidate.is_some_and(|last| {
-            now.duration_since(last) < Duration::from_secs(policy.candidate_cooldown_secs)
-        }) {
-            return false;
+        if let Some(last) = gate.last_candidate
+            && let Some(remaining) = Duration::from_secs(policy.candidate_cooldown_secs)
+                .checked_sub(now.duration_since(last))
+        {
+            return AmbientDecision::CandidateCooldown {
+                remaining_secs: remaining.as_secs(),
+            };
         }
         if !decision_allowance_available(gate, now, &policy) {
-            return false;
+            return AmbientDecision::DecisionRateLimited;
         }
 
         // 软注意力:与"本群近况"的相关性调制采样概率。同等条件下,还在
@@ -278,12 +433,16 @@ impl AmbientAttentionRegistry {
         message_id.hash(&mut hasher);
         let sample = hasher.finish() % 1000;
         if sample as f32 >= boosted_percent * 10.0 {
-            return false;
+            return AmbientDecision::NotSampled {
+                percent: boosted_percent.round() as u32,
+            };
         }
 
         gate.last_candidate = Some(now);
         gate.decision_attempts.push_back(now);
-        true
+        AmbientDecision::Request {
+            percent: boosted_percent.round() as u32,
+        }
     }
 
     fn clear(&mut self, group_id: i64) {
@@ -1805,20 +1964,33 @@ impl CoreBridge {
                     config.affinity_threshold(),
                 )
             });
-        self.ambient_attention
-            .lock()
-            .ok()
-            .is_some_and(|mut registry| {
-                registry.should_request(
-                    event.group_id,
-                    event.message_id,
-                    text,
-                    has_image,
-                    continuation_active,
-                    familiar_active,
-                    policy,
-                )
-            })
+        let decision =
+            self.ambient_attention
+                .lock()
+                .ok()
+                .map_or(AmbientDecision::Disabled, |mut registry| {
+                    registry.should_request(
+                        event.group_id,
+                        event.message_id,
+                        text,
+                        has_image,
+                        continuation_active,
+                        familiar_active,
+                        policy,
+                    )
+                });
+        // **把"为什么没交出去"报出来。**
+        //
+        // 这一句是 2026-09-21 补的：那之前这条通路一个日志都不打，而真机上
+        // 连续 8 小时 27 条群消息、0 次 `purpose=core_reply`——"她没开口"
+        // 到底是被门限挡住还是这条通路没接线，从日志里分不出来。
+        // 与 §9.50/§9.54/§9.56 是同一种病：只在有结论时留痕。
+        //
+        // **只在"种类"变化或心跳到时打**（`kind()` 不带数字）：群消息每条都打
+        // 就是每小时上千行，那种日志等于没有。心跳保证"一直等消息"与
+        // "这段代码死了"能分开。
+        report_ambient_decision(event.group_id, decision);
+        decision.requests()
     }
 
     fn try_enqueue(&self, message: InboundMessage) -> EnqueueOutcome {
@@ -5029,6 +5201,173 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 mod tests {
     use super::delivered_qq_message_ids;
 
+    use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
+
+    fn ambient_policy() -> AmbientAttentionPolicy {
+        AmbientAttentionPolicy {
+            enabled: true,
+            min_eligible_messages: 4,
+            candidate_cooldown_secs: 180,
+            response_probability_percent: 45,
+            min_message_chars: 4,
+            decision_rate_window_secs: 600,
+            decision_rate_limit: 3,
+            familiar_enabled: false,
+            familiar_rate_window_secs: 600,
+            familiar_rate_limit: 2,
+        }
+    }
+
+    /// **每一条"没交出去"的路都由一个可读的原因占着。**
+    ///
+    /// 这一格挡的是这一整段反复吃过的那种病：`bool` 返回值让"被门限挡住"
+    /// 与"这条通路根本没接线"产生完全相同的日志。真机上为此卡过一整轮
+    /// ——连续 8 小时 27 条群消息、0 次 `purpose=core_reply`，而原因查不出来。
+    ///
+    /// 逐条断言**具体是哪一个原因**，而不是"返回了假"——
+    /// 前者才是"要不要调门限"这个决定需要的信息。
+    #[test]
+    fn every_ambient_refusal_carries_its_own_reason() {
+        let group = 641996763_i64;
+        let mut registry = AmbientAttentionRegistry::new();
+
+        // 总开关关着。
+        let off = AmbientAttentionPolicy {
+            enabled: false,
+            ..ambient_policy()
+        };
+        assert_eq!(
+            registry.should_request(group, 1, "在说什么呢", false, false, false, off),
+            AmbientDecision::Disabled
+        );
+
+        // 太短：**带上是几位、要求几位**，否则调门限只能靠猜。
+        assert_eq!(
+            registry.should_request(group, 2, "666", false, false, false, ambient_policy()),
+            AmbientDecision::TooShort {
+                chars: 3,
+                required: 4,
+                lenient: false
+            }
+        );
+        // 宽松窗口内只要 2 个字——同一条消息在接续窗口里是够长的。
+        assert!(
+            registry
+                .should_request(group, 3, "66", false, true, false, ambient_policy())
+                .requests(),
+            "接续窗口内 2 个字就该进语义评估"
+        );
+
+        // 窗口外要先攒够条数，而**每一条都报出"攒到几了"**。
+        let mut registry = AmbientAttentionRegistry::new();
+        for index in 0..3_u32 {
+            assert_eq!(
+                registry.should_request(
+                    group,
+                    10 + index as i32,
+                    "这条消息够长了吧",
+                    false,
+                    false,
+                    false,
+                    ambient_policy()
+                ),
+                AmbientDecision::WaitingForMoreMessages {
+                    have: index + 1,
+                    need: 4
+                }
+            );
+        }
+        let decision = registry.should_request(
+            group,
+            20,
+            "这条消息够长了吧",
+            false,
+            false,
+            false,
+            ambient_policy(),
+        );
+        assert!(
+            matches!(
+                decision,
+                AmbientDecision::Request { .. } | AmbientDecision::NotSampled { .. }
+            ),
+            "攒够之后必须给出「交给模型」或「掷骰子没中」，实际 {decision:?}"
+        );
+    }
+
+    /// **比较键不带数字。**
+    ///
+    /// 带数字的话每来一条消息都算"变了"，日志又会变成每条一行——
+    /// 那正是"等于没有"的那种日志。
+    #[test]
+    fn the_ambient_reporting_key_ignores_the_numbers() {
+        assert_eq!(
+            AmbientDecision::WaitingForMoreMessages { have: 1, need: 4 }.kind(),
+            AmbientDecision::WaitingForMoreMessages { have: 3, need: 4 }.kind()
+        );
+        assert_eq!(
+            AmbientDecision::NotSampled { percent: 12 }.kind(),
+            AmbientDecision::NotSampled { percent: 45 }.kind()
+        );
+        assert_ne!(
+            AmbientDecision::TooShort {
+                chars: 3,
+                required: 4,
+                lenient: false
+            }
+            .kind(),
+            AmbientDecision::Disabled.kind()
+        );
+        // 描述里**要**带数字：它才是给人看的那一份。
+        assert!(
+            AmbientDecision::WaitingForMoreMessages { have: 2, need: 4 }
+                .describe()
+                .contains("2/4")
+        );
+        assert!(
+            AmbientDecision::NotSampled { percent: 31 }
+                .describe()
+                .contains("31%")
+        );
+    }
+
+    /// **"太短"要说出要求几位，而且宽松窗口内是 2 位。**
+    ///
+    /// 变异：把 `required` 一律写成 `policy.min_message_chars` ⇒ 这条红。
+    /// 它值得单独一条：调门限的人要看的正是这两个数——"要求几位"与
+    /// "当时算不算宽松窗口"。
+    #[test]
+    fn the_too_short_reason_names_both_numbers() {
+        let group = 7_i64;
+        let mut registry = AmbientAttentionRegistry::new();
+        assert_eq!(
+            registry.should_request(group, 1, "6", false, true, false, ambient_policy()),
+            AmbientDecision::TooShort {
+                chars: 1,
+                required: 2,
+                lenient: true
+            },
+            "接续窗口内要求 2 位（1 位仍不够）"
+        );
+        assert_eq!(
+            registry.should_request(group, 2, "666", false, false, false, ambient_policy()),
+            AmbientDecision::TooShort {
+                chars: 3,
+                required: 4,
+                lenient: false
+            },
+            "窗口外要求 4 位"
+        );
+        // 2 位在宽松窗口内是**够**的——上面那条是"要求 2 位却没到 2 位"，
+        // 这里补上真够的那一条，免得把"放宽到 2"读成"必须超过 2"。
+        assert!(
+            registry
+                .should_request(group, 3, "66", false, true, false, ambient_policy())
+                .requests(),
+            "2 位在宽松窗口内要放行"
+        );
+    }
+
     /// 撤回联动只认"平台确实收了"的投递结果：`Deferred`（含"源消息已撤回"那条
     /// 拦截）与 `DeliveryIndeterminate` 都不能算，否则撤回的对象会指错。
     #[test]
@@ -5886,9 +6225,22 @@ mod tests {
             registry.should_request(123, message_id, "讲个笑话吧", false, false, false, policy)
         };
 
-        assert!(!sample(&mut registry, 1));
-        assert!(sample(&mut registry, 2));
-        assert!(!sample(&mut registry, 3));
+        // 第 1 条：还没攒够（min_eligible_messages = 2）。
+        assert_eq!(
+            sample(&mut registry, 1),
+            super::AmbientDecision::WaitingForMoreMessages { have: 1, need: 2 }
+        );
+        // 第 2 条：攒够了 ⇒ 门开了（中不中看概率调制，两者都是"门开了"）。
+        assert!(matches!(
+            sample(&mut registry, 2),
+            super::AmbientDecision::Request { .. } | super::AmbientDecision::NotSampled { .. }
+        ));
+        // 第 3 条：门开过之后计数**已经清零**，于是重新开始攒——
+        // 这一条钉的是"攒够即清零、冷却里不让计数一直挂着"这个语义。
+        assert_eq!(
+            sample(&mut registry, 3),
+            super::AmbientDecision::WaitingForMoreMessages { have: 1, need: 2 }
+        );
     }
 
     #[test]
@@ -5929,11 +6281,27 @@ mod tests {
             familiar_rate_limit: 6,
         };
         // 触发 bot 回复的那次采样,把 last_candidate 更新到"刚刚"。
-        assert!(registry.should_request(123, 1, "我有点疑问", false, false, false, policy));
+        assert!(
+            registry
+                .should_request(123, 1, "我有点疑问", false, false, false, policy)
+                .requests()
+        );
         // 几秒后紧跟的接续:窗口内,2 字短句也必须放行。
-        assert!(registry.should_request(123, 2, "如果", false, true, false, policy));
-        assert!(registry.should_request(123, 3, "所有人都想错了", false, true, false, policy));
-        assert!(registry.should_request(123, 4, "ai并不是未来呢", false, true, false, policy));
+        assert!(
+            registry
+                .should_request(123, 2, "如果", false, true, false, policy)
+                .requests()
+        );
+        assert!(
+            registry
+                .should_request(123, 3, "所有人都想错了", false, true, false, policy)
+                .requests()
+        );
+        assert!(
+            registry
+                .should_request(123, 4, "ai并不是未来呢", false, true, false, policy)
+                .requests()
+        );
     }
 
     #[test]
@@ -5953,15 +6321,35 @@ mod tests {
             familiar_rate_limit: 6,
         };
         // 先用完采样频率预算(3 次/600s)。
-        assert!(registry.should_request(123, 1, "第一条消息", false, false, false, policy));
-        assert!(registry.should_request(123, 2, "第二条消息", false, false, false, policy));
-        assert!(registry.should_request(123, 3, "第三条消息", false, false, false, policy));
+        assert!(
+            registry
+                .should_request(123, 1, "第一条消息", false, false, false, policy)
+                .requests()
+        );
+        assert!(
+            registry
+                .should_request(123, 2, "第二条消息", false, false, false, policy)
+                .requests()
+        );
+        assert!(
+            registry
+                .should_request(123, 3, "第三条消息", false, false, false, policy)
+                .requests()
+        );
         // 接续窗口不豁免频率上限:预算耗尽时,窗口内的接续同样排不上队。
         // 旧契约在这里返回 true,一次可见回复之后的整个窗口里每条未点名
         // 消息都会进语义评估,限流形同虚设(线上"每句话都接"的主通道)。
-        assert!(!registry.should_request(123, 4, "如果", false, true, false, policy));
+        assert!(
+            !registry
+                .should_request(123, 4, "如果", false, true, false, policy)
+                .requests()
+        );
         // 窗口外行为不变:冷却/频率限制仍然生效。
-        assert!(!registry.should_request(123, 5, "第四条消息", false, false, false, policy));
+        assert!(
+            !registry
+                .should_request(123, 5, "第四条消息", false, false, false, policy)
+                .requests()
+        );
     }
 
     #[test]
@@ -6002,14 +6390,34 @@ mod tests {
             familiar_rate_limit: 2,
         };
         // 触发 bot 回复的那次采样(刚从冷却中放行,last_candidate=刚刚)。
-        assert!(registry.should_request(123, 1, "我有点疑问", false, false, false, policy));
+        assert!(
+            registry
+                .should_request(123, 1, "我有点疑问", false, false, false, policy)
+                .requests()
+        );
         // 熟人的未点名消息:虽然还在 180s 候选冷却内,也确定性放行。
-        assert!(registry.should_request(123, 2, "如果", false, false, true, policy));
-        assert!(registry.should_request(123, 3, "所有人都想错了", false, false, true, policy));
+        assert!(
+            registry
+                .should_request(123, 2, "如果", false, false, true, policy)
+                .requests()
+        );
+        assert!(
+            registry
+                .should_request(123, 3, "所有人都想错了", false, false, true, policy)
+                .requests()
+        );
         // 熟人放行有独立限流:第 3 条被挡。
-        assert!(!registry.should_request(123, 4, "ai并不是未来呢", false, false, true, policy));
+        assert!(
+            !registry
+                .should_request(123, 4, "ai并不是未来呢", false, false, true, policy)
+                .requests()
+        );
         // 陌生/不熟的人依然只走原采样路径(冷却内,不放行)。
-        assert!(!registry.should_request(123, 5, "陌生人说了一句话", false, false, false, policy));
+        assert!(
+            !registry
+                .should_request(123, 5, "陌生人说了一句话", false, false, false, policy)
+                .requests()
+        );
     }
 
     #[test]

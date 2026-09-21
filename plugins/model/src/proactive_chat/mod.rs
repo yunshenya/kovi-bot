@@ -1458,7 +1458,7 @@ fn report_autonomous_state_change(state: String) {
         Some((text, at)) => (text.as_str(), at.elapsed()),
         None => ("", std::time::Duration::ZERO),
     };
-    if should_report(previous, &state, since, AUTONOMOUS_HEARTBEAT) {
+    if crate::yunxi::state_heartbeat::should_report(previous, &state, since, AUTONOMOUS_HEARTBEAT) {
         kovi::log::info!("{state}");
         *last = Some((state, std::time::Instant::now()));
     }
@@ -1467,61 +1467,9 @@ fn report_autonomous_state_change(state: String) {
 /// 心跳间隔：状态没变也至少这么久报一次。
 const AUTONOMOUS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// "要不要打"那一步**抽成纯函数**：它不读那个进程级静态量，
-/// 于是用例不必碰全局状态——否则又是一处"两个用例抢同一份全局"的坑
-/// （世界模型那边踩过两次）。
-fn should_report(
-    last_state: &str,
-    state: &str,
-    since_last: std::time::Duration,
-    heartbeat: std::time::Duration,
-) -> bool {
-    last_state != state || since_last >= heartbeat
-}
-
 #[cfg(test)]
 mod tests {
-    use super::should_report;
 
-    /// **状态变了要打；没变也要有心跳。**
-    ///
-    /// 循环每 3 秒跑一次，每次都打就是每小时 1200 行——那样等于没有日志。
-    /// 但**只在变化时打**又会让"登记表一直是 0"与"这个循环死了"产生
-    /// 完全相同的日志，而那正是我卡住过的地方（§9.51/§9.54）。
-    /// 所以：变化即打；不变则按心跳间隔打。
-    #[test]
-    fn the_autonomous_state_is_reported_on_change_and_on_heartbeat() {
-        use std::time::Duration;
-        let beat = Duration::from_secs(600);
-        // 第一次（上一次是空串）：空 → 有内容，要打
-        assert!(should_report(
-            "",
-            "登记 0 个会话",
-            Duration::from_secs(0),
-            beat
-        ));
-        // 状态没变、心跳没到：不打
-        assert!(!should_report(
-            "登记 0 个会话",
-            "登记 0 个会话",
-            Duration::from_secs(9),
-            beat
-        ));
-        // 状态没变、心跳到了：**打**——这一条是区分"一直空"与"循环死了"的关键
-        assert!(should_report(
-            "登记 0 个会话",
-            "登记 0 个会话",
-            Duration::from_secs(601),
-            beat
-        ));
-        // 状态变了、心跳没到：打
-        assert!(should_report(
-            "登记 0 个会话",
-            "登记 2 个会话；到期 1",
-            Duration::from_secs(3),
-            beat
-        ));
-    }
     use super::{
         MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
         ReachOutLanding, reach_out_delivery, remember_pending_reach_out, take_pending_reach_out,
