@@ -51,7 +51,9 @@ impl ModelGateway {
         messages: &mut [BotMemory],
         max_output_tokens: u32,
     ) -> Option<BotMemory> {
-        let response = super::utils::params_model_without_reply_guidance(
+        // **温度 0**（`..._at_probe_temperature`）：这条读数量的是"她的判断"，
+        // 不是"模型这一次掷出什么"。真机实测 0.7 上问五遍，6 个上下文里 4 个会翻（§9.85）。
+        let response = super::utils::params_model_without_reply_guidance_at_probe_temperature(
             messages,
             Some(max_output_tokens),
             &[],

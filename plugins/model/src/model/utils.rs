@@ -2469,6 +2469,7 @@ pub(crate) async fn params_model_with_plain_style_context(
         progress,
         reply_ticket,
         ModelPromptMode::PlainStyleContext,
+        DEFAULT_TEMPERATURE,
     )
     .await
 }
@@ -2490,9 +2491,44 @@ pub(crate) async fn params_model_with_plain_style_context_allow_empty(
         progress,
         reply_ticket,
         ModelPromptMode::PlainStyleContextAllowEmpty,
+        DEFAULT_TEMPERATURE,
     )
     .await
 }
+
+/// 普通回合的采样温度（与 2026-09 之前写死的那个字面量相同）。
+const DEFAULT_TEMPERATURE: f32 = 0.7;
+
+/// **反事实探测专用**：同样"不带回复契约"的一次调用，但**温度 0**。
+///
+/// 为什么单开一条：真机实测（§9.85）同一份上下文在 0.7 上问五遍，
+/// **6 个上下文里有 4 个会翻**（`wait/continue` 来回变）。那种读数量的是"模型这一次
+/// 掷出什么"，不是"她的判断是什么"——把判断交给一个掷硬币的东西，等于把她的行为
+/// 换成噪声。0.0 上同样测了五遍：6 个里 5 个稳定。
+///
+/// 与 `params_model_without_reply_guidance` 的差别**只有温度**，别的一模一样
+/// （同样的消息、同样的 token 上限、同样不带回复契约）。
+pub(crate) async fn params_model_without_reply_guidance_at_probe_temperature(
+    messages: &mut [BotMemory],
+    max_tokens: Option<u32>,
+    vision_images: &[VisionImage],
+    progress: Option<Arc<ThinkingReporter>>,
+    reply_ticket: Option<ReplyTicket>,
+) -> BotMemory {
+    params_model_with_token_limit_and_progress_for_reply_mode(
+        messages,
+        max_tokens,
+        vision_images,
+        progress,
+        reply_ticket,
+        ModelPromptMode::None,
+        PROBE_TEMPERATURE,
+    )
+    .await
+}
+
+/// 反事实探测的采样温度：**0**（见 `params_model_without_reply_guidance_at_probe_temperature`）。
+const PROBE_TEMPERATURE: f32 = 0.0;
 
 pub(crate) async fn params_model_without_reply_guidance(
     messages: &mut [BotMemory],
@@ -2508,6 +2544,7 @@ pub(crate) async fn params_model_without_reply_guidance(
         progress,
         reply_ticket,
         ModelPromptMode::None,
+        DEFAULT_TEMPERATURE,
     )
     .await
 }
@@ -2769,6 +2806,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode(
     progress: Option<Arc<ThinkingReporter>>,
     reply_ticket: Option<ReplyTicket>,
     prompt_mode: ModelPromptMode,
+    temperature: f32,
 ) -> BotMemory {
     let response = params_model_with_token_limit_and_progress_for_reply_mode_inner(
         messages,
@@ -2777,6 +2815,9 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode(
         progress,
         reply_ticket,
         prompt_mode,
+        // **转发自己收到的温度**，不要在这里写常量——第一版就是这里写死了 0.7，
+        // 于是探测那条路的 0.0 被吞掉了，而用例当场抓到（`left: 0.6999…`）。
+        temperature,
     )
     .await;
     crate::yunxi::world_model::record_model_health(if is_model_error_response(&response.content) {
@@ -2794,6 +2835,9 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     progress: Option<Arc<ThinkingReporter>>,
     reply_ticket: Option<ReplyTicket>,
     prompt_mode: ModelPromptMode,
+    // 采样温度：**普通回合固定 0.7**；反事实探测那条路传 0.0——见 §9.85：
+    // 同一份上下文在 0.7 上问五遍，6 个里有 4 个会翻。
+    temperature: f32,
 ) -> BotMemory {
     let config = config::get();
     let server_config = config.server_config();
@@ -2874,7 +2918,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
             model: server_config.model_name(),
             messages: &request_messages,
             stream: true,
-            temperature: 0.7,
+            temperature,
             max_tokens: max_output_tokens,
             tools: None,
             tool_choice: None,
@@ -5366,6 +5410,44 @@ mod tests {
                 "goal prose or discussion must stay on the plain route: {prose}"
             );
         }
+    }
+
+    /// **反事实探测必须跑在温度 0 上。**
+    ///
+    /// 真机实测（§9.85）：同一份上下文在 0.7 上问五遍，**6 个里有 4 个会翻**
+    /// （`wait`/`continue` 来回变）；0.0 上 6 个里 5 个稳定。差别只有温度——
+    /// 而"把判断交给权重"这件事，交给一个掷硬币的东西等于把她的行为换成噪声。
+    ///
+    /// 变异：把 `PROBE_TEMPERATURE` 改回 0.7 ⇒ 这条红。
+    #[test]
+    fn the_counterfactual_probe_runs_at_zero_temperature() {
+        use std::sync::{Arc, Mutex};
+
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&captured);
+            let mut messages = vec![BotMemory {
+                role: Roles::User,
+                content: "青蛙好啊".to_string(),
+            }];
+            let _ = crate::model::llm_mock::with_mock_model(
+                "probe-temperature",
+                move |request| {
+                    *sink.lock().expect("capture lock") = Some(request.clone());
+                    "wait".to_string()
+                },
+                async { crate::model::ModelGateway::complete_detached(&mut messages, 8).await },
+            )
+            .await;
+            let body = captured.lock().expect("capture lock").clone();
+            let body = body.expect("替身必须收到一次请求");
+            assert_eq!(
+                body.get("temperature").and_then(serde_json::Value::as_f64),
+                Some(0.0),
+                "反事实探测的温度必须是 0：它量的是判断，不是这一次掷出什么"
+            );
+        });
     }
 
     #[test]
