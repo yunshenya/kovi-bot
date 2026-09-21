@@ -28,6 +28,7 @@ use kovi::tokio::sync::Mutex;
 use kovi::{Message, RuntimeBot};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use thiserror::Error;
 use yunxi_core::{
     ActAction, ActOutcome, ActionCapability, ActionDescriptor, ActionPort, ActionPortError,
@@ -92,6 +93,100 @@ enum QqDestination {
 enum DeliveryRevalidationTarget {
     Conversation(ConversationId),
     Person(yunxi_core::PersonId),
+}
+
+/// **她这一句是冲着谁说的**（第 3 步"找谁"那一格的第一条读数）。
+///
+/// §9.88 查明"找谁"**已经是模型决定的**（`CognitiveIntent::Speak { target, reply_to }`），
+/// 但那一格此前**没有任何读数**——于是"她选得对不对"这句话在数据上无从谈起，
+/// 而计划里写着"要谈交给权重，得先能量"。
+///
+/// 这里量的是**发出去的那一份**（解析后的回复段），不是意图里的原始字段：
+/// 意图说"回某条"而映射失败时，实际发出去的是没有回复段的一条——那种情况按
+/// `Room` 记才对（她被降级成"说给房间听"，那正是用户看到的样子）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyTarget {
+    /// 没有回复段：说给房间听。
+    Room,
+    /// 回复段指的是**这一轮在答的那条**（当下这条）——手写公式的默认行为就是它。
+    Current,
+    /// 回复段指的是**别的一条**：更早的，或她自己说的。
+    Earlier,
+}
+
+impl ReplyTarget {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Room => "没指名",
+            Self::Current => "当下这条",
+            Self::Earlier => "更早的一条",
+        }
+    }
+}
+
+/// **判据是纯函数**：它判反的症状是**分布错了而总数照样对**——
+/// 真机上看起来只是"她老在回更早的那条"，没人能从数上发现。
+/// 变异：两个分支对调 ⇒ `the_reply_target_reading_separates_the_three_cases` 红。
+#[must_use]
+pub(crate) fn classify_reply_target(
+    delivered_reply_to: Option<i64>,
+    sources: &[i32],
+) -> ReplyTarget {
+    match delivered_reply_to {
+        None => ReplyTarget::Room,
+        Some(id) => {
+            if sources.iter().any(|source| i64::from(*source) == id) {
+                ReplyTarget::Current
+            } else {
+                ReplyTarget::Earlier
+            }
+        }
+    }
+}
+
+/// 三个格子的累计（本进程）。**挂在发送那一行上打出来**（可见回复本身就被限速，
+/// 同群最多 4 条/10 分钟，所以这一行不会吵）——与 §9.93 的晋升账本同一个形状：
+/// 分布与状态摆在一条会定期出现的日志上，而不是等人去 grep。
+static REPLY_TARGET_TALLY: StdMutex<ReplyTargetTally> = StdMutex::new(ReplyTargetTally {
+    room: 0,
+    current: 0,
+    earlier: 0,
+});
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplyTargetTally {
+    pub(crate) room: u64,
+    pub(crate) current: u64,
+    pub(crate) earlier: u64,
+}
+
+impl ReplyTargetTally {
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "这条读数累计（本进程）：当下这条 {}／更早的一条 {}／没指名 {}",
+            self.current, self.earlier, self.room
+        )
+    }
+}
+
+fn bump_reply_target(target: ReplyTarget) {
+    if let Ok(mut tally) = REPLY_TARGET_TALLY.lock() {
+        match target {
+            ReplyTarget::Room => tally.room += 1,
+            ReplyTarget::Current => tally.current += 1,
+            ReplyTarget::Earlier => tally.earlier += 1,
+        }
+    }
+}
+
+/// 本进程的"找谁"分布快照。
+#[must_use]
+pub(crate) fn reply_target_tally() -> ReplyTargetTally {
+    REPLY_TARGET_TALLY
+        .lock()
+        .map(|tally| *tally)
+        .unwrap_or_default()
 }
 
 impl DeliveryRevalidationTarget {
@@ -864,6 +959,19 @@ impl QqActionAdapter {
         } else {
             None
         };
+        // **"找谁"的读数**（§9.88 第三条）。放在这里而不是发送成功之后：
+        // 读的就是**已经解析好的回复段**——与真发出去的是同一个值；
+        // 而路由与授权仍然是提交前最后两个 await，顺序不受影响。
+        let reply_target = classify_reply_target(
+            external_reply_to,
+            &crate::model::core_turn_source_ids_for_scope(expected_destination.reply_scope()).await,
+        );
+        bump_reply_target(reply_target);
+        kovi::log::info!(
+            "Yunxi 找谁：conversation_id={expected_conversation_id} 回复对象={}；{}",
+            reply_target.label(),
+            reply_target_tally().describe()
+        );
         // 路由与授权是最后两个 await，各自前面再续一次租。
         if !precommit.renew().await {
             return Ok(PortAnswer::Deferred {
@@ -1969,12 +2077,55 @@ fn format_api_return(value: &kovi::ApiReturn) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPortError, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE, SEND_STAGE_COMMIT,
-        SEND_STAGE_RESOLVE, bounded_tool_action, call_action_for, call_medium_wanted,
-        missing_sticker_fallback, retry_definitely_not_sent, send_failure_is_definitely_not_sent,
-        send_stage_timeout_error,
+        ActionPortError, ReplyTarget, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE,
+        SEND_STAGE_COMMIT, SEND_STAGE_RESOLVE, bounded_tool_action, call_action_for,
+        call_medium_wanted, classify_reply_target, missing_sticker_fallback,
+        retry_definitely_not_sent, send_failure_is_definitely_not_sent, send_stage_timeout_error,
     };
     use yunxi_core::{ActOutcome, SpeakAction};
+
+    /// **"找谁"那三个格子分得开**（第 3 步 §9.88 第三条的第一条读数）。
+    ///
+    /// 这一格此前完全没有读数：§9.88 查明"找谁"已经是模型决定的，但**没有生产者**
+    /// 去记它选了谁——于是"她选得对不对"在数据上无从谈起。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① `Current` 与 `Earlier` 两个分支对调 ⇒ 第 2/3 条断言红；
+    /// ② `None` 那一支改成 `Current`（把"没指名"算成"回的当下"）⇒ 第 1 条断言红；
+    /// ③ 用 `sources.is_empty()` 代替"包含判断" ⇒ 第 3 条断言红。
+    #[test]
+    fn the_reply_target_reading_separates_the_three_cases() {
+        // 没有回复段（或者意图里那条映射失败、被降级成不带回复段）⇒ 说给房间听。
+        assert_eq!(classify_reply_target(None, &[10, 11]), ReplyTarget::Room);
+        assert_eq!(classify_reply_target(None, &[]), ReplyTarget::Room);
+        // 指的就是这一轮在答的那条 ⇒ 当下这条（手写公式的默认行为）。
+        assert_eq!(
+            classify_reply_target(Some(11), &[10, 11]),
+            ReplyTarget::Current
+        );
+        assert_eq!(
+            classify_reply_target(Some(10), &[10, 11]),
+            ReplyTarget::Current
+        );
+        // 指的是别的一条（更早的，或她自己说的）⇒ 第三种。
+        assert_eq!(
+            classify_reply_target(Some(99), &[10, 11]),
+            ReplyTarget::Earlier
+        );
+        // **"这一轮没有源消息"不是"回得对"**：没有源可比时，任何回复段都算更早的一条。
+        // （主动消息就是这一支：她主动开口，没有"在答的那条"。）
+        assert_eq!(classify_reply_target(Some(11), &[]), ReplyTarget::Earlier);
+        // 累计分布要把三格都打出来（不然那一行读起来像只有一个数）。
+        let text = super::ReplyTargetTally {
+            room: 1,
+            current: 2,
+            earlier: 3,
+        }
+        .describe();
+        assert!(text.contains("当下这条 2"), "{text}");
+        assert!(text.contains("更早的一条 3"), "{text}");
+        assert!(text.contains("没指名 1"), "{text}");
+    }
 
     /// 该不该用电话：动机白名单 + 通道开着，**两条都要**。
     ///

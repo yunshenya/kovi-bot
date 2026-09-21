@@ -177,19 +177,28 @@ pub(crate) async fn core_turn_message_ids(event_id: yunxi_core::EventId) -> Vec<
 /// 没有登记（主动消息、进程刚重启）时一律返回 false——宁可发出去，也不要因为
 /// 读不到登记就把一条正常回复吞掉。
 pub(crate) async fn core_turn_blocked_by_recall(scope: ReplyScope) -> bool {
-    let message_ids = {
-        let mut sources = CORE_TURN_SOURCES.lock().await;
-        prune_core_turn_sources(&mut sources, Instant::now());
-        sources
-            .values()
-            .filter(|entry| entry.scope == scope)
-            .max_by_key(|entry| entry.recorded_at)
-            .map(|entry| entry.message_ids.clone())
-    };
-    let Some(message_ids) = message_ids else {
+    let message_ids = core_turn_source_ids_for_scope(scope).await;
+    if message_ids.is_empty() {
         return false;
-    };
+    }
     has_recalled_messages(scope, &message_ids).await
+}
+
+/// **这一轮在答哪些 QQ 消息**（按会话取最近登记的那一轮，**不移除**）。
+///
+/// 与 `core_turn_blocked_by_recall` **共用同一条选择规则**（"最近登记的那一轮"）：
+/// 两个读者若对"这一轮的源消息是哪几条"给出不同答案，"撤回判据"与"找谁读数"
+/// 就会各说各话——那是读数最坏的一种坏法（同一件事有两个真相）。
+/// 抽出来就是为了让这条规则只有一处。
+pub(crate) async fn core_turn_source_ids_for_scope(scope: ReplyScope) -> Vec<i32> {
+    let mut sources = CORE_TURN_SOURCES.lock().await;
+    prune_core_turn_sources(&mut sources, Instant::now());
+    sources
+        .values()
+        .filter(|entry| entry.scope == scope)
+        .max_by_key(|entry| entry.recorded_at)
+        .map(|entry| entry.message_ids.clone())
+        .unwrap_or_default()
 }
 
 /// 回合结束：取走这一轮的源消息（同时清掉登记）。
