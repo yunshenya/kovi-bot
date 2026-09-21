@@ -656,6 +656,16 @@ impl ShadowAgreement {
     }
 }
 
+/// **分歧的唯一定义**：她说会开口，而这一轮什么都没发出去。
+///
+/// 抽出来是因为它有**两个读者**：落库之后那条读数（`shadow_agreement_of`），
+/// 以及**刚落库的那一刻**那条日志（`decision_shadow_ask::record`）。
+/// 两处各写一遍的话，日志说"分歧"而读数不算——那正是本仓库最讨厌的那种不一致。
+#[must_use]
+pub(crate) const fn is_counterfactual_divergence(decision: &str, delivered: bool) -> bool {
+    matches!(decision.as_bytes(), b"would_speak") && !delivered
+}
+
 /// 一条已落地的反事实读数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShadowRow {
@@ -685,8 +695,8 @@ pub(crate) fn shadow_agreement_of(
         match row.decision.as_str() {
             "would_speak" => {
                 agreement.would_speak += 1;
-                // **分歧就是这一条**：她说会开口，而这一轮什么都没发出去。
-                if !row.delivered {
+                // **分歧就是这一条**（判据只有一处，见 `is_counterfactual_divergence`）。
+                if is_counterfactual_divergence(&row.decision, row.delivered) {
                     agreement.diverged += 1;
                 }
             }
@@ -830,7 +840,7 @@ pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 mod tests {
     use super::{
         Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
-        ShadowRow, availability, count_leaks, coverage_of, leak_rate,
+        ShadowRow, availability, count_leaks, coverage_of, is_counterfactual_divergence, leak_rate,
         may_produce_a_visible_reply as may_produce_a_visible_reply_for, shadow_agreement_of,
         spontaneous_rate,
     };
@@ -1023,6 +1033,25 @@ mod tests {
         assert_eq!(agreement.would_stay_silent, 2);
         assert_eq!(agreement.diverged, 3, "三条没发出去的说会开口的才是分歧");
         assert!(!agreement.describe().is_empty());
+    }
+
+    /// **分歧的判据只有一处，两个读者共用。**
+    ///
+    /// 落库后的对拍（`shadow_agreement_of`）与刚落库那一刻的日志
+    /// （`decision_shadow_ask::record`）必须给出同一个结论。两处各写一遍的话，
+    /// 会出现"日志说分歧、读数不算"这种没人能解释的不一致。
+    ///
+    /// 变异：把判据改成 `decision == "would_stay_silent"`（方向反了）⇒ 这条红。
+    #[test]
+    fn the_divergence_predicate_is_shared_by_the_ledger_and_the_log() {
+        assert!(is_counterfactual_divergence("would_speak", false));
+        // 她说会开口、而这一轮确实发出去了 ⇒ 不是分歧。
+        assert!(!is_counterfactual_divergence("would_speak", true));
+        // 她本来就不会开口 ⇒ 与沉默一致。
+        assert!(!is_counterfactual_divergence("would_stay_silent", false));
+        // 认不出的拼写不算分歧（宁可少算）。
+        assert!(!is_counterfactual_divergence("spoke", false));
+        assert!(!is_counterfactual_divergence("", false));
     }
 
     /// **无效行要单独报出来，不能混进分布。**

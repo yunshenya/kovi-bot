@@ -140,7 +140,19 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   printf '其中**分歧**（她说开口/没发出去）: %s\n' \
     "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND NOT delivered")"
   printf '她说不会开口（与沉默一致）    : %s\n' \
-    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_stay_silent'")" 
+    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_stay_silent'")"
+  # **分歧逐条列出来。** 光有计数解释不了任何一条：要把"她说会开口"对到"当时是哪条
+  # 规则挡下的"，得拿这个时间去看同一秒附近那行 `Yunxi 群聊旁听采样`。
+  # 这是**按时间戳相邻**读的近似，不是精确对应——精确对应要把采样结论写进回放行
+  # （加列，见 §9.74），在那之前只能这样读（§9.75 那条就是这么读出来的）。
+  divergences="$(q "SELECT to_char(occurred_at,'HH24:MI:SS') || '  ' || left(event_id::text, 8) || '  ' || event_type FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND NOT delivered ORDER BY occurred_at DESC LIMIT 8")"
+  if [ -n "$divergences" ]; then
+    echo
+    echo "--- 分歧逐条（她说会开口 / 代码沉默）---"
+    echo "$divergences" | while IFS= read -r line; do
+      printf '  %s   ← 拿这个时间去看上面那行「旁听采样」\n' "$line"
+    done
+  fi
 else
   db_ok=0
   echo

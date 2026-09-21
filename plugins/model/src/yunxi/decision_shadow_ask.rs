@@ -155,6 +155,19 @@ async fn record(event_id: EventId, answer: &str) {
         );
         return;
     };
+    // **分歧要当场说出来，不能只等维护轮那一行。**
+    //
+    // 走到这里就说明：这一轮**没问过模型**（两道门的定义），而权重被旁路问到时说
+    // "她要开口"——也就是"代码替她说了不说"。维护轮那一行要等到轮转，
+    // 而这里带得上时间戳，能跟旁边那行采样结论对上（§9.75 就是这么读出第一条的）。
+    //
+    // 判据与落库后的对拍**共用一处**（`is_counterfactual_divergence`）：
+    // 被挡下的回合按定义没有投递，所以 `delivered = false` 是事实，不是假设。
+    if super::eval_metrics::is_counterfactual_divergence(decision, false) {
+        kovi::log::info!(
+            "决策 shadow 分歧：她说会开口，而这一轮没问过她（只记录不发）：event_id={event_id}"
+        );
+    }
     match update_reading_with_retry(&pool, event_id, decision).await {
         Ok(0) => kovi::log::warn!(
             "决策 shadow 读数没写进去（按 event_id 没找到那一行）：event_id={event_id}"
