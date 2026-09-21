@@ -302,6 +302,16 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
         ),
         // 固定开头 + 拼出来的数据，同 `core_working_memory` 那一类。
         ("core_thoughts", CORE_THOUGHTS_INSTRUCTION),
+        // **第 3 步的 shadow 提问协议（`CORE_AUTONOMOUS_INTENT_PROTOCOL`）不在账本里，
+        // 所以也不在这里登记**——理由是它压根不进这张账。
+        //
+        // 零提示词闸门量的是**线上请求**（`yunxi_wire_audits` 里那些），而这个提问是
+        // 一条**旁路调用**：与记忆抽取、语义解析同一类，不经过取证点
+        // （取证一次回合只记一次，记的是首轮）。既然它的字节永远不会出现在账本里，
+        // 给它一条允许清单就是**放宽一道永远用不上的门**——那正是允许清单该避免的事。
+        //
+        // 若将来把取证扩到这条旁路上，它会以"未登记的 system 正文"变红——
+        // 那是对的，到时再登记。
     ]
 }
 
