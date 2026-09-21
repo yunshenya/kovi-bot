@@ -6979,6 +6979,62 @@ mod tests {
         crate::config::install(previous).expect("应还原配置");
     }
 
+    /// **已经答过的那条不许再补**——补交绕过了采样器，这一条判据得自己补回来。
+    ///
+    /// 线上的形状：某条群消息**先被正常路径答了**，而它在闸门处也留了一份候选；
+    /// 若 `already_answered` 那行接线坏掉（恒 `false`），补交就会**对同一条消息
+    /// 再答一遍**——用户看到的是她复读，而这条链路上没有任何别的读数会报警。
+    ///
+    /// 为什么单开一条：纯判据用例（`a_promotion_needs_the_switch_freshness_and_four_more_clearances`）
+    /// 盯的是 `should_promote` 这个函数，**盯不到"这一格从哪儿取值"**——
+    /// 与 §9.97 那个竞态同一类：判据对了，接线错了。
+    ///
+    /// 变异：`already_answered: crate::model::source_messages_already_answered(...)`
+    /// 换成 `already_answered: false` ⇒ 这条红，而其它晋升用例全绿。
+    #[test]
+    fn an_already_answered_message_is_not_promoted_again() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("all");
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let mut message = inbound(ConversationAddress::Group { group_id: 444_444 }, false);
+                message.visible_reply_allowed = false;
+                message.ambient_kind = Some("not_sampled");
+                message.external_message_id = Some(904);
+                let scope = message.address.reply_scope();
+                super::retain_shadow_promotion(&ingress, &message);
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                super::register_turn_sources(event_id, scope, 904).await;
+                // **这条源消息已经被答过了**（正常路径答的：她的回复 9001 挂在它身上）。
+                crate::model::record_core_reply_linkage(scope, vec![904], vec![9001]).await;
+                assert!(
+                    crate::model::source_messages_already_answered(scope, &[904]).await,
+                    "夹具前提：这条源消息在账上确实已经答过"
+                );
+
+                assert!(
+                    !super::note_shadow_reading(event_id, "would_speak").await,
+                    "**已经答过的不许再补**——补了用户就看到她复读"
+                );
+                assert!(receiver.try_recv().is_err(), "一个字节都不该发");
+                assert!(
+                    super::promotion_tally().fact_blocked >= 1,
+                    "这一条要记进「事实挡下」，不是「档位挡下」：{:?}",
+                    super::promotion_tally()
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     /// **回合结束之后读数才回来，补交照样要成功**（2026-09-22 真机抓到的那个洞）。
     ///
     /// 这条链子的时序在生产上是这样的：

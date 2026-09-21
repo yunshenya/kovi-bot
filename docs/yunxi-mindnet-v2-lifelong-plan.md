@@ -896,6 +896,47 @@ bash scripts/verify-decision-shadow.sh "1 hour ago"
 
 ---
 
+### 9.98 顺着 §9.97 那一类往下查：又补住一处接线，另外两处如实记成缺口（2026-09-22 凌晨）
+
+§9.97 的教训是"**判据对了，接线错了**"——所以这一轮把晋升那条路上**所有从外面取值
+再喂给纯判据**的接线逐个拿变异试了一遍。做法很简单：把那一格换成常量，
+看有没有用例变红。
+
+| 接线 | 换成常量后 | 结论 |
+|---|---|---|
+| `already_answered: source_messages_already_answered(...)` | **红 ✓** | 已补（就是这一轮新加的用例） |
+| `continuation_active: conversation_continuation_active_now(...)` | 全绿 | **没网**，见下 |
+| `budget_available: group_reply_budget_available_now(...)` | 全绿 | **没网**，见下 |
+| `blocked_by: entry.message.ambient_kind`（§9.95 补的） | 红 ✓ | 已有 |
+| `stamp_shadow_promotion_event(...)`（§9.97 补的） | 红 ✓ | 已有 |
+
+#### 补住的那一处：已经答过的不许再补
+
+新用例 `an_already_answered_message_is_not_promoted_again`：留住候选 → 登记号 →
+**把那条源消息标成"她答过"**（`record_core_reply_linkage`）→ 读数说"她会开口"
+⇒ **必须不补**。
+
+为什么值得单开一条：补交**绕过了采样器**，这道判据是它自己补回来的。这格接线坏掉
+（恒 `false`）的症状是**她对同一条消息再答一遍**——用户看到的是复读，而这条链路上
+没有任何别的读数会报警。纯判据用例盯的是 `should_promote` 这个函数，
+盯不到"这一格从哪儿取值"。
+
+#### 没网的那两处，如实写清楚
+
+- `continuation_active`：坏掉（恒 `false`）⇒ 她**刚在同一个群里说过话还会去补一句**
+  ——正是那段注释里写的"追着同一群人再说一句"。它需要一个"她刚说过话"的夹具
+  （写 `GROUP_INTERJECTION_STATE` 的 `last_bot_reply`），而那个状态没有测试入口。
+- `budget_available`：坏掉（恒 `true`）⇒ 预算用完时**白花一次 Core 回合**。
+  注意它的后果比听起来小：可见回复的**最终**硬限制在投递那一层（`reply_gap_secs`
+  与 `reply_rate_limit` 是发送前判的），所以这里漏判不会让她多发一条，只会多烧一次
+  Core 回合——成本量级见 §9.90。
+
+两处都**没有**为了凑覆盖率去写"看着像测了"的用例：真做的话，需要给那段群状态加测试入口
+（一个 `#[cfg(test)]` 的写入点），那是另一件事，而且加错了比不加更坏（夹具自证，
+§1.2 里那类假测试）。**记在这里，不装作已经覆盖。**
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
