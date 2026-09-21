@@ -2765,7 +2765,10 @@ impl InboundMessage {
             explicit_request: false,
             stop_requested: false,
             planner_attention_requested: false,
-            ambient_kind: None,
+            // **接续不是"采样器不适用"，它是一条独立的手写规则**：她正在跟这个人对话、
+            // 对方既没 @ 也没引用 ⇒ 直接按"对她说"处理（§9.72 那张表里没有它，
+            // 因为它压根不在采样器里）。给它一个名字，"哪条规则决定了这一轮"才数得出来。
+            ambient_kind: Some("continuation"),
             incoming_admission: None,
             sender_is_admin: false,
             text,

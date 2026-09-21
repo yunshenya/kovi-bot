@@ -149,10 +149,15 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   # **只算第一道门**：两道门问的不是同一个问题（第一道门："这条群消息值不值得她主动
   # 开口"，第二道门："进了规划器为什么没问她"），总体差一个量级。生产日志那边已经分门
   # 报（§9.79），这里跟着分——两边口径不同的话，早晚要在同一个问题上得出两个结论。
-  would_speak="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND lower(attention) IN ('observe_only','ignore')")"
-  readings_total="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND lower(attention) IN ('observe_only','ignore')")"
+  # **名字别和上面日志段那对撞**：上面那两个数的是**这一窗口的日志行**，
+  # 这两个数的是**库里全部历史**。第一版两边都叫 `would_speak`，
+  # 于是 PASS 那行把"库里的 1"和"日志里的 3"拼在一起，印出 `3 条：would_speak 1 /
+  # would_stay_silent 3`——一个自相矛盾的句子（1+3≠3）。
+  # 同一个名字两种口径，是这个文件里最不该有的东西；撞了名就当两件事分别命名。
+  db_would_speak="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND lower(attention) IN ('observe_only','ignore')")"
+  db_readings_total="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND lower(attention) IN ('observe_only','ignore')")"
   printf '分歧率与样本量（只看第一道门）: %s\n' \
-    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" 'BEGIN {
+    "$(awk -v k="${db_would_speak:-0}" -v n="${db_readings_total:-0}" 'BEGIN {
       if (n + 0 == 0) { print "还没有读数，算不了"; exit }
       p = k / n; z = 1.96;
       den = 1 + z*z/n;
@@ -166,7 +171,7 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
     }')"
   blocked_hour="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable AND occurred_at > now() - interval '1 hour'")"
   printf '按这个比例交出去会多出        : %s\n' \
-    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" -v b="${blocked_hour:-0}" 'BEGIN {
+    "$(awk -v k="${db_would_speak:-0}" -v n="${db_readings_total:-0}" -v b="${blocked_hour:-0}" 'BEGIN {
       if (n + 0 == 0) { print "（没有读数，估不了）"; exit }
       printf "约 %.0f 条/小时进规划器（近 1 小时被第一道门挡下 %d 条 × %.0f%%）",
              b * k / n, b, k / n * 100;
@@ -186,7 +191,7 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
       printf "问过模型 %d 条，其中投递出可见回复 %d 条 = %.0f%%", t, c, c / t * 100;
     }')"
   printf '据此估计多出的可见回复        : %s\n' \
-    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" -v b="${blocked_hour:-0}" \
+    "$(awk -v k="${db_would_speak:-0}" -v n="${db_readings_total:-0}" -v b="${blocked_hour:-0}" \
            -v c="${converted:-0}" -v t="${consulted:-0}" -v now="${now_rate:-0}" 'BEGIN {
       if (n + 0 == 0 || t + 0 == 0) { print "（读数或转化率不足，估不了）"; exit }
       extra = b * (k / n) * (c / t);
@@ -235,6 +240,20 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
         for (key in total)
           printf "  %-44s %5d %8d %6d\n", key, total[key], spoke[key] + 0, spoke[key] + 0
       }' <(printf '%s\n' "$inbound") -
+
+    # **窗口内的规则分布（按条）**：入站行现在每条都带 `ambient=`（§9.78），
+    # 所以这里数的是**真实条数**，不是"报了几次"（那个坑见 §9.72 第三节）。
+    # `-` = 这一条没经过采样器（点名/引用/纯图片/私聊等各自另有规则）。
+    echo
+    echo "--- 窗口内入站行的规则分布（按条精确计数）---"
+    printf '%s\n' "$inbound" | awk -F'|' '
+      { total++; kind[$2]++ }
+      END {
+        if (total == 0) { print "  （窗口里没有入站行）"; exit }
+        for (k in kind)
+          printf "  %-30s %5d  %5.1f%%\n", k, kind[k], kind[k] * 100 / total;
+        printf "  %-30s %5d\n", "（合计）", total;
+      }' | sort -k2 -rn
   fi
 else
   db_ok=0
@@ -245,7 +264,7 @@ fi
 status=0
 echo
 if [ "$written" -gt 0 ]; then
-  echo "PASS：反事实读数在写（$written 条：would_speak $would_speak / would_stay_silent $would_silent）"
+  echo "PASS：反事实读数在写（窗口内 $written 条：would_speak $would_speak / would_stay_silent $would_silent）"
 elif [ "$emitted" -gt 0 ]; then
   echo "FAIL：提问发出 $emitted 次，而读数写入 0 —— 卡在②之后。逐段对："
   printf '       模型没给答案 %s / 答案认不出来 %s / 没找到行 %s / 落库失败 %s\n' \
