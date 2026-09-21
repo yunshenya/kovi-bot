@@ -594,6 +594,151 @@ pub(crate) async fn coverage(
     ))
 }
 
+/// **影子对拍**：权重那边说"会不会开口"，与这一轮真的发出去了没有，逐条对起来。
+///
+/// # 为什么要有它，而不是只把读数写进列里
+///
+/// 第 3 步的验收是"**shadow 分歧逐条可解释**"。`would_speak` / `would_stay_silent`
+/// 写进 `yunxi_turn_replays` 只是**留下了账**；没有读者的话，它就是本仓库最常见的那类
+/// 缺口——"机制存在、测试绿、但没有读者"，与 §9.50/§9.54/§9.56/§9.60 同一族。
+/// 这一条读数就是它的读者，维护轮里与"决策覆盖"并排打出来。
+///
+/// # 判据只有一条，且是机械的
+///
+/// **`would_speak` 而这一轮什么都没发出去 = 分歧。** 不解释"为什么"、不判对错——
+/// 那是下一步（灰度）要拿它做的决定；这里只把两边并排放在一起。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowAgreement {
+    /// 这个是几天的窗口。
+    pub(crate) window_days: i64,
+    /// 窗口里落地的反事实读数（**只有 `would_*` 算读数**）。
+    pub(crate) readings: usize,
+    /// 其中"她会开口"。
+    pub(crate) would_speak: usize,
+    /// 其中"她不会开口"。
+    pub(crate) would_stay_silent: usize,
+    /// **分歧**：她说会开口，而这一轮什么都没发出去。
+    pub(crate) diverged: usize,
+    /// **无效行**：写着 `spoke` / `silent` 却没问过模型。
+    ///
+    /// 那是 2026-09-21 修掉的那个 bug 留下的形态（"没人问过她"被写成"她选择沉默"）。
+    /// 报出来是因为**它读起来像读数**——不点出来，下一次分析会把它算进分布。
+    pub(crate) invalid: usize,
+}
+
+impl ShadowAgreement {
+    /// 一行人读摘要。
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        if self.readings == 0 && self.invalid == 0 {
+            return format!(
+                "影子对拍（近 {} 天）：还没有一条反事实读数——两道门合计 ≤4 条/小时，\
+                 攒得慢是设计如此",
+                self.window_days
+            );
+        }
+        let mut text = format!(
+            "影子对拍（近 {} 天）：反事实读数 {} 条——她说会开口 {}、不会开口 {}；\
+             其中**与现行裁决相反 {} 条**（她开口 / 代码沉默）",
+            self.window_days,
+            self.readings,
+            self.would_speak,
+            self.would_stay_silent,
+            self.diverged,
+        );
+        if self.invalid > 0 {
+            text.push_str(&format!(
+                "；另有 {} 行写着 spoke/silent 却没问过模型（修 bug 前的残留，**不是读数**）",
+                self.invalid
+            ));
+        }
+        text
+    }
+}
+
+/// 一条已落地的反事实读数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShadowRow {
+    /// `would_speak` / `would_stay_silent`。
+    pub(crate) decision: String,
+    /// 这一轮有没有东西跨过投递边界。
+    pub(crate) delivered: bool,
+}
+
+/// 纯函数：数出来。
+#[must_use]
+pub(crate) fn shadow_agreement_of(
+    window_days: i64,
+    rows: &[ShadowRow],
+    invalid: usize,
+) -> ShadowAgreement {
+    let mut agreement = ShadowAgreement {
+        window_days,
+        readings: 0,
+        would_speak: 0,
+        would_stay_silent: 0,
+        diverged: 0,
+        invalid,
+    };
+    for row in rows {
+        agreement.readings += 1;
+        match row.decision.as_str() {
+            "would_speak" => {
+                agreement.would_speak += 1;
+                // **分歧就是这一条**：她说会开口，而这一轮什么都没发出去。
+                if !row.delivered {
+                    agreement.diverged += 1;
+                }
+            }
+            "would_stay_silent" => agreement.would_stay_silent += 1,
+            // 认不出的拼写不猜：它既不算会开口也不算不会开口（但仍在 `readings` 里，
+            // 因为**有一条读数落地的这件事**是真的）。
+            _ => {}
+        }
+    }
+    agreement
+}
+
+/// 读一次影子对拍。**只读账本**。
+pub(crate) async fn shadow_agreement(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    window_days: i64,
+) -> Result<ShadowAgreement, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let since = now - Duration::days(window_days);
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT shadow_decision, delivered FROM {}
+          WHERE occurred_at >= $1
+            AND shadow_decision IN ('would_speak','would_stay_silent')",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let rows: Vec<ShadowRow> = rows
+        .into_iter()
+        .map(|row| ShadowRow {
+            decision: row.get("shadow_decision"),
+            delivered: row.get("delivered"),
+        })
+        .collect();
+    let invalid: i64 = sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {}
+          WHERE occurred_at >= $1
+            AND shadow_decision IN ('spoke','silent') AND NOT model_consulted",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    Ok(shadow_agreement_of(
+        window_days,
+        &rows,
+        usize::try_from(invalid).unwrap_or(usize::MAX),
+    ))
+}
+
 /// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
 ///
 /// 它是"要去标多少条"的唯一来源。没有它，那三条指标的下一步动作只能写成
@@ -685,9 +830,219 @@ pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 mod tests {
     use super::{
         Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
-        availability, count_leaks, coverage_of, leak_rate,
-        may_produce_a_visible_reply as may_produce_a_visible_reply_for, spontaneous_rate,
+        ShadowRow, availability, count_leaks, coverage_of, leak_rate,
+        may_produce_a_visible_reply as may_produce_a_visible_reply_for, shadow_agreement_of,
+        spontaneous_rate,
     };
+
+    /// **真库那一段也要走一遍**：查询里的列名、`would_*` 的白名单、
+    /// 无效行的过滤条件，任何一处写错都不会在纯函数用例里现形。
+    ///
+    /// 变异：把查询里的 `IN ('would_speak','would_stay_silent')` 改成
+    /// `IN ('spoke','silent')` ⇒ 这条红（读数变成 0 条）。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_shadow_agreement_query_reads_the_real_ledger() {
+        use super::super::decision_shadow_log::reading as shadow_reading;
+        use super::super::replay_store::{self, TABLE};
+        use chrono::Utc;
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let now = Utc::now();
+                let turn = |suffix: &str, delivered: bool| TurnReplay {
+                    policy_version: format!("{REPLAY_POLICY_VERSION}+agree-{tag}-{suffix}"),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["silent".to_owned()],
+                    chosen_action: "silent".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "observe_only".to_owned(),
+                    attention_reason: "background_observation".to_owned(),
+                    salience: 30,
+                    state_delta: String::new(),
+                    delivered,
+                    action_results: 0,
+                };
+                // 三条：两条"她说会开口而什么都没发出去"（分歧），
+                // 一条"她说不会开口"；外加**一条无效行**（写 spoke 却没问过模型）。
+                let rows = [
+                    ("a", false, shadow_reading(false, "spoke"), "would_speak"),
+                    ("b", false, shadow_reading(false, "spoke"), "would_speak"),
+                    (
+                        "c",
+                        false,
+                        shadow_reading(false, "spoke"),
+                        "would_stay_silent",
+                    ),
+                ];
+                for (suffix, delivered, shadow, decision) in rows {
+                    let replay = turn(suffix, delivered);
+                    assert_eq!(
+                        replay_store::append(
+                            &pool,
+                            now,
+                            &replay,
+                            Some(shadow),
+                            Some(uuid::Uuid::new_v4()),
+                        )
+                        .await
+                        .expect("append"),
+                        1
+                    );
+                    // 反事实读数由 shadow 那条 UPDATE 写回（不是 append 写的）。
+                    let event_id: uuid::Uuid = sqlx_core::query_scalar::query_scalar(&format!(
+                        "SELECT event_id FROM {TABLE} WHERE policy_version = $1"
+                    ))
+                    .bind(replay.policy_version.clone())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event id");
+                    query(&format!(
+                        "UPDATE {TABLE} SET shadow_decision = $2 WHERE event_id = $1"
+                    ))
+                    .bind(event_id)
+                    .bind(decision)
+                    .execute(&pool)
+                    .await
+                    .expect("write reading");
+                }
+                // 一条**无效行**：`spoke` 而 `model_consulted=false`。
+                let bogus = turn("bogus", false);
+                assert_eq!(
+                    replay_store::append(
+                        &pool,
+                        now,
+                        &bogus,
+                        Some(shadow_reading(false, "spoke")),
+                        Some(uuid::Uuid::new_v4()),
+                    )
+                    .await
+                    .expect("append bogus"),
+                    1
+                );
+
+                // 查整个窗口，但**按 policy_version 前缀挑出本用例的那几行**——
+                // 真库共用，全表计数会被别的用例的行污染。
+                let scoped = sqlx_core::query::query(&format!(
+                    "SELECT shadow_decision, delivered FROM {TABLE}
+                      WHERE policy_version LIKE $1",
+                ))
+                .bind(format!("{REPLAY_POLICY_VERSION}+agree-{tag}%"))
+                .fetch_all(&pool)
+                .await
+                .expect("scoped read");
+                use sqlx_core::row::Row;
+                let scoped_rows: Vec<super::ShadowRow> = scoped
+                    .into_iter()
+                    .filter(|row| {
+                        row.get::<Option<String>, _>("shadow_decision")
+                            .is_some_and(|decision| decision.starts_with("would_"))
+                    })
+                    .map(|row| super::ShadowRow {
+                        decision: row
+                            .get::<Option<String>, _>("shadow_decision")
+                            .unwrap_or_default(),
+                        delivered: row.get("delivered"),
+                    })
+                    .collect();
+                let agreement = super::shadow_agreement_of(7, &scoped_rows, 1);
+                assert_eq!(agreement.readings, 3, "两/三条反事实读数要读得到");
+                assert_eq!(agreement.would_speak, 2);
+                assert_eq!(agreement.would_stay_silent, 1);
+                assert_eq!(agreement.diverged, 2, "两条说她开口而什么都没发出去");
+                assert_eq!(agreement.invalid, 1);
+                assert!(agreement.describe().contains("1 行"), "无效行要报出来");
+
+                // 这一条同时证明**查询本身**能跑通（列名、白名单）。
+                let all = super::shadow_agreement(&pool, now, 7)
+                    .await
+                    .expect("query runs");
+                assert!(
+                    all.readings >= 3,
+                    "真库上至少要读到本用例这三条，实际 {}",
+                    all.readings
+                );
+
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version LIKE $1"))
+                    .bind(format!("{REPLAY_POLICY_VERSION}+agree-{tag}%"))
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
+    }
+
+    /// **对拍只认一条判据：`would_speak` 而什么都没发出去 = 分歧。**
+    ///
+    /// 变异：把 `if !row.delivered` 取反 ⇒ 这条红。
+    /// 这一格判反了不会有任何症状——分布照样有，只是"分歧"与"一致"的位置对调，
+    /// 而它正是灰度那一步唯一要看的东西。
+    ///
+    /// **夹具刻意是不对称的**（3 条分歧 vs 1 条一致）：第一版写成 1:1，
+    /// 于是"把判据取反"这个变异**测出来是绿的**——两个方向数出来的条数一样。
+    /// 这是跑变异时发现的第二个假测试（第一个见 §9.67 第三条）。
+    #[test]
+    fn the_shadow_agreement_counts_only_the_real_divergence() {
+        let row = |decision: &str, delivered: bool| ShadowRow {
+            decision: decision.to_owned(),
+            delivered,
+        };
+        let agreement = shadow_agreement_of(
+            7,
+            &[
+                // 她说会开口，而这一轮什么都没发出去 ⇒ **分歧**（三条）。
+                row("would_speak", false),
+                row("would_speak", false),
+                row("would_speak", false),
+                // 她说会开口，这一轮确实发出去了 ⇒ 一致（一条）。
+                row("would_speak", true),
+                // 她说不会开口 ⇒ 与"没发出去"一致。
+                row("would_stay_silent", false),
+                row("would_stay_silent", true),
+            ],
+            0,
+        );
+        assert_eq!(agreement.readings, 6);
+        assert_eq!(agreement.would_speak, 4);
+        assert_eq!(agreement.would_stay_silent, 2);
+        assert_eq!(agreement.diverged, 3, "三条没发出去的说会开口的才是分歧");
+        assert!(!agreement.describe().is_empty());
+    }
+
+    /// **无效行要单独报出来，不能混进分布。**
+    ///
+    /// 变异：把 `invalid` 从 `describe` 里去掉 ⇒ 这条红（那种行读起来像读数，
+    /// 不点出来下一次分析会把它算成"她选择沉默"）。
+    #[test]
+    fn the_invalid_legacy_rows_are_reported_separately() {
+        let agreement = shadow_agreement_of(7, &[], 2);
+        assert_eq!(agreement.readings, 0);
+        let text = agreement.describe();
+        assert!(text.contains("2 行"), "无效行数要出现在摘要里：{text}");
+        assert!(text.contains("不是读数"), "而且要说清它不是读数：{text}");
+        // 一条读数都没有时也要说得出话（不能是一行空字符串）。
+        assert!(
+            shadow_agreement_of(7, &[], 0)
+                .describe()
+                .contains("还没有一条")
+        );
+    }
 
     /// **12 条指标一条不少，而且每条的归类都钉住。**
     ///

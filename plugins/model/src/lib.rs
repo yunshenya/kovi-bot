@@ -1258,6 +1258,17 @@ async fn main() {
                         }
                     }
                 }
+                // **影子对拍**（第 3 步）。紧跟在"有没有问到她"后面：那一行是分母，
+                // 这一行是分子——权重怎么答的。没有它，`would_*` 那一列就只是一本
+                // 没有读者的账（本仓库最主导的一类缺口）。
+                for window in [7_i64, 30] {
+                    match yunxi::shadow_agreement(window).await {
+                        Ok(line) => println!("[INFO] {line}"),
+                        Err(error) => {
+                            eprintln!("[WARN] 影子对拍（近 {window} 天）失败: {error}")
+                        }
+                    }
+                }
                 // **指标基线**（协议 §2 的 12 条）。它与近况快照的分工：那个报
                 // "机器转了多少"，这个报"她的行为是什么样、还有哪几条量不出来"。
                 //

@@ -1829,6 +1829,21 @@ pub(crate) async fn decision_coverage(window_days: i64) -> Result<String, String
         .map_err(|error| error.to_string())
 }
 
+/// 读一次**影子对拍**（第 3 步）：权重说会不会开口，与这一轮发出去没有，逐条并排。
+///
+/// 与 `decision_coverage` 分工：那个报"**有没有问到她**"（分母），这个报
+/// "**问到的那些她怎么答**"（分子）。两个都缺的话，`would_*` 那一列就只是
+/// 一本没有读者的账。
+pub(crate) async fn shadow_agreement(window_days: i64) -> Result<String, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    eval_metrics::shadow_agreement(pool, chrono::Utc::now(), window_days)
+        .await
+        .map(|agreement| agreement.describe())
+        .map_err(|error| error.to_string())
+}
+
 /// 读一次近况。**只读，不改任何状态**。
 pub(crate) async fn activity_snapshot(window_days: i64) -> Result<ActivitySnapshot, String> {
     let Some(pool) = database::pool_ref() else {

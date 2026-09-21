@@ -133,6 +133,14 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   if [ "${bogus:-0}" -gt 0 ] 2>/dev/null; then
     printf '⚠️ 已知无效行（silent/spoke 但没问过）: %s —— 那是修 bug 之前的残留，**不要当读数**\n' "$bogus"
   fi
+  # **对拍**：权重说会不会开口 × 这一轮发出去没有。第 3 步的验收是"分歧逐条可解释"，
+  # 而这条查询就是那句话的可执行版本（维护轮里也打，见 `eval_metrics::ShadowAgreement`）。
+  printf '对拍（would_* × 是否投递）    : %s\n' \
+    "$(q "SELECT coalesce(string_agg(pair, '、' ORDER BY pair), '（还没有读数）') FROM (SELECT shadow_decision || '×' || CASE WHEN delivered THEN '投递' ELSE '未投递' END AS pair FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%') t")"
+  printf '其中**分歧**（她说开口/没发出去）: %s\n' \
+    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND NOT delivered")"
+  printf '她说不会开口（与沉默一致）    : %s\n' \
+    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_stay_silent'")" 
 else
   db_ok=0
   echo
