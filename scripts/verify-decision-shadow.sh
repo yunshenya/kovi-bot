@@ -191,6 +191,26 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
       printf '  %s  %-18s %-18s 规则=%-26s ← %s\n' \
         "$at" "$decision" "$kind" "$verdict" "${text:-（这一行没抓到入站正文）}"
     done
+
+    # **按规则看分歧**——这一格答的是"该先交哪一条规则"（§9.76）。
+    # 逐条读数是给人看的，这张表是给决定用的：哪条规则挡下最多、其中多少条
+    # 其实是"她说会开口"。规则来自入站日志的 `ambient=`，按 event_id 精确对。
+    rules="$(q "SELECT event_id::text || '|' || shadow_decision FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND event_id IS NOT NULL")"
+    echo
+    echo "--- 按规则看分歧（规则来自入站日志的 ambient=，按 event_id 精确对）---"
+    printf '%s\n' "$rules" | awk -F'|' '
+      NR == FNR { rule[$1] = $2; next }
+      {
+        key = ($1 in rule) ? rule[$1] : "（对不上：加字段之前 / 日志已轮转）"
+        total[key]++
+        if ($2 == "would_speak") spoke[key]++
+      }
+      END {
+        if (length(total) == 0) { print "  （还没有读数）"; exit }
+        printf "  %-44s %5s %8s %6s\n", "规则", "读数", "会开口", "分歧"
+        for (key in total)
+          printf "  %-44s %5d %8d %6d\n", key, total[key], spoke[key] + 0, spoke[key] + 0
+      }' <(printf '%s\n' "$inbound") -
   fi
 else
   db_ok=0

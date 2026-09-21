@@ -619,6 +619,13 @@ pub(crate) struct ShadowAgreement {
     pub(crate) would_stay_silent: usize,
     /// **分歧**：她说会开口，而这一轮什么都没发出去。
     pub(crate) diverged: usize,
+    /// **按门分开的两份**。
+    ///
+    /// 两道门问的不是同一个问题（第一道门："这条群消息值不值得她主动开口"；
+    /// 规划器出口："这一轮进了规划器、为什么没问她"），总体也差一个量级。
+    /// 合成一个比例会让"该交哪一条规则"这个问题没法回答——所以分开报。
+    pub(crate) attention_gate: ChannelAgreement,
+    pub(crate) planner_boundary: ChannelAgreement,
     /// **无效行**：写着 `spoke` / `silent` 却没问过模型。
     ///
     /// 那是 2026-09-21 修掉的那个 bug 留下的形态（"没人问过她"被写成"她选择沉默"）。
@@ -646,6 +653,14 @@ impl ShadowAgreement {
             self.would_stay_silent,
             self.diverged,
         );
+        if self.readings > 0 {
+            text.push_str(&format!(
+                "；分门：{}／{}",
+                self.attention_gate.describe("注意力判据挡下的（第一道门）"),
+                self.planner_boundary
+                    .describe("进了规划器却没问她的（第二道门）"),
+            ));
+        }
         if self.invalid > 0 {
             text.push_str(&format!(
                 "；另有 {} 行写着 spoke/silent 却没问过模型（修 bug 前的残留，**不是读数**）",
@@ -666,6 +681,55 @@ pub(crate) const fn is_counterfactual_divergence(decision: &str, delivered: bool
     matches!(decision.as_bytes(), b"would_speak") && !delivered
 }
 
+/// 一道门上的三个数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ChannelAgreement {
+    pub(crate) readings: usize,
+    pub(crate) would_speak: usize,
+    pub(crate) diverged: usize,
+}
+
+impl ChannelAgreement {
+    fn record(&mut self, decision: &str, delivered: bool) {
+        self.readings += 1;
+        if matches!(decision.as_bytes(), b"would_speak") {
+            self.would_speak += 1;
+            if is_counterfactual_divergence(decision, delivered) {
+                self.diverged += 1;
+            }
+        }
+    }
+
+    /// 一行给人读的摘要（`第一道门 3 条：她说会开口 1、分歧 1`）。
+    #[must_use]
+    pub(crate) fn describe(&self, label: &str) -> String {
+        format!(
+            "{label} {} 条（她说会开口 {}、分歧 {}）",
+            self.readings, self.would_speak, self.diverged
+        )
+    }
+}
+
+/// **这条读数是从哪道门来的。**
+///
+/// 判据用注意力处置：`observe_only` / `ignore` ⇒ 注意力判据挡下（第一道门）；
+/// 其余（`attend` / `must_handle`）⇒ 它进了规划器那段路（第二道门）。
+/// 对有读数的行这两者严格对应——第一道门的提问挂在闸门处，第二道门挂在规划器出口。
+#[must_use]
+pub(crate) fn channel_of(attention: &str) -> ShadowChannel {
+    match attention {
+        "observe_only" | "ignore" => ShadowChannel::AttentionGate,
+        _ => ShadowChannel::PlannerBoundary,
+    }
+}
+
+/// 两道门。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShadowChannel {
+    AttentionGate,
+    PlannerBoundary,
+}
+
 /// 一条已落地的反事实读数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShadowRow {
@@ -673,6 +737,8 @@ pub(crate) struct ShadowRow {
     pub(crate) decision: String,
     /// 这一轮有没有东西跨过投递边界。
     pub(crate) delivered: bool,
+    /// 这一行当时的注意力处置（用来分门）。
+    pub(crate) attention: String,
 }
 
 /// 纯函数：数出来。
@@ -688,10 +754,20 @@ pub(crate) fn shadow_agreement_of(
         would_speak: 0,
         would_stay_silent: 0,
         diverged: 0,
+        attention_gate: ChannelAgreement::default(),
+        planner_boundary: ChannelAgreement::default(),
         invalid,
     };
     for row in rows {
         agreement.readings += 1;
+        match channel_of(&row.attention) {
+            ShadowChannel::AttentionGate => agreement
+                .attention_gate
+                .record(&row.decision, row.delivered),
+            ShadowChannel::PlannerBoundary => agreement
+                .planner_boundary
+                .record(&row.decision, row.delivered),
+        }
         match row.decision.as_str() {
             "would_speak" => {
                 agreement.would_speak += 1;
@@ -718,7 +794,7 @@ pub(crate) async fn shadow_agreement(
     use sqlx_core::row::Row;
     let since = now - Duration::days(window_days);
     let rows = sqlx_core::query::query(&format!(
-        "SELECT shadow_decision, delivered FROM {}
+        "SELECT shadow_decision, delivered, attention FROM {}
           WHERE occurred_at >= $1
             AND shadow_decision IN ('would_speak','would_stay_silent')",
         replay_store::TABLE
@@ -731,6 +807,7 @@ pub(crate) async fn shadow_agreement(
         .map(|row| ShadowRow {
             decision: row.get("shadow_decision"),
             delivered: row.get("delivered"),
+            attention: row.get("attention"),
         })
         .collect();
     let invalid: i64 = sqlx_core::query_scalar::query_scalar(&format!(
@@ -951,7 +1028,7 @@ mod tests {
                 // 查整个窗口，但**按 policy_version 前缀挑出本用例的那几行**——
                 // 真库共用，全表计数会被别的用例的行污染。
                 let scoped = sqlx_core::query::query(&format!(
-                    "SELECT shadow_decision, delivered FROM {TABLE}
+                    "SELECT shadow_decision, delivered, attention FROM {TABLE}
                       WHERE policy_version LIKE $1",
                 ))
                 .bind(format!("{REPLAY_POLICY_VERSION}+agree-{tag}%"))
@@ -970,6 +1047,7 @@ mod tests {
                             .get::<Option<String>, _>("shadow_decision")
                             .unwrap_or_default(),
                         delivered: row.get("delivered"),
+                        attention: row.get("attention"),
                     })
                     .collect();
                 let agreement = super::shadow_agreement_of(7, &scoped_rows, 1);
@@ -1012,6 +1090,7 @@ mod tests {
         let row = |decision: &str, delivered: bool| ShadowRow {
             decision: decision.to_owned(),
             delivered,
+            attention: "observe_only".to_owned(),
         };
         let agreement = shadow_agreement_of(
             7,
@@ -1052,6 +1131,50 @@ mod tests {
         // 认不出的拼写不算分歧（宁可少算）。
         assert!(!is_counterfactual_divergence("spoke", false));
         assert!(!is_counterfactual_divergence("", false));
+    }
+
+    /// **两道门分开报：它们问的不是同一个问题。**
+    ///
+    /// 第一道门问"这条群消息值不值得她主动开口"（真机每小时上百条），
+    /// 第二道门问"这一轮进了规划器、为什么没问她"（每小时个位数）。
+    /// 合成一个比例，就答不了"该先交哪一条规则"——所以分开。
+    ///
+    /// 变异：`channel_of` 的判据反过来（`observe_only` 归第二道门）⇒ 这条红。
+    #[test]
+    fn the_two_gates_are_reported_separately() {
+        let row = |decision: &str, attention: &str| ShadowRow {
+            decision: decision.to_owned(),
+            delivered: false,
+            attention: attention.to_owned(),
+        };
+        let agreement = shadow_agreement_of(
+            7,
+            &[
+                row("would_speak", "observe_only"),
+                row("would_stay_silent", "observe_only"),
+                row("would_stay_silent", "observe_only"),
+                row("would_stay_silent", "attend"),
+            ],
+            0,
+        );
+        assert_eq!(agreement.readings, 4);
+        assert_eq!(agreement.attention_gate.readings, 3, "前三行是第一道门的");
+        assert_eq!(agreement.attention_gate.would_speak, 1);
+        assert_eq!(agreement.attention_gate.diverged, 1);
+        assert_eq!(
+            agreement.planner_boundary.readings, 1,
+            "最后一行是第二道门的"
+        );
+        assert_eq!(agreement.planner_boundary.would_speak, 0);
+        assert_eq!(agreement.planner_boundary.diverged, 0);
+        // 分门的条数必须**加得回总数**，否则读者会以为漏了一批。
+        assert_eq!(
+            agreement.attention_gate.readings + agreement.planner_boundary.readings,
+            agreement.readings
+        );
+        let text = agreement.describe();
+        assert!(text.contains("第一道门"), "分门要出现在摘要里：{text}");
+        assert!(text.contains("第二道门"), "{text}");
     }
 
     /// **无效行要单独报出来，不能混进分布。**
