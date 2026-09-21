@@ -1550,7 +1550,7 @@ mod tests {
                     in_list.known_instructions
                 );
                 assert_eq!(in_list.unknown_system_bytes, 0, "人格那条不算未识别");
-                audit::append(&pool, now, &marker, &in_list)
+                audit::append(&pool, now, &marker, &in_list, None)
                     .await
                     .expect("should append an in-list audit row");
                 let in_list_verdicts = verdicts(&pool, now).await;
@@ -1597,7 +1597,7 @@ mod tests {
                 // 3. 清单外的承载点 → 红，并点名。
                 let mut outside = in_list.clone();
                 outside.known_instructions = vec!["brand_new_instruction".to_owned()];
-                audit::append(&pool, now, &marker, &outside)
+                audit::append(&pool, now, &marker, &outside, None)
                     .await
                     .expect("should append an out-of-list audit row");
                 match gate(&verdicts(&pool, now).await, NO_NEW_CARRIER) {
@@ -1639,7 +1639,7 @@ mod tests {
                     stranger.len(),
                     "夹具要先自证：这段确实没人登记"
                 );
-                audit::append(&pool, now, &marker, &unregistered)
+                audit::append(&pool, now, &marker, &unregistered, None)
                     .await
                     .expect("should append an unregistered row");
                 match gate(&verdicts(&pool, now).await, NO_UNREGISTERED_SYSTEM_TEXT) {

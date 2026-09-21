@@ -21,6 +21,7 @@ use super::decision_shadow_log::ShadowRecord;
 use chrono::{DateTime, Duration, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
+use uuid::Uuid;
 use yunxi_core::TurnReplay;
 
 /// 表名。手工排查与删除屏障都要用它，集中一处。
@@ -74,17 +75,27 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 2] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
+    // **这一格是把三本账串起来的那个键。**
+    //
+    // 回放账（这一轮裁决了什么）、请求审计（这一轮有没有真的调模型）、
+    // 以及往后的 shadow 读数，此前**各自都不知道对方说的是哪一轮**——
+    // 2026-09-21 想做"每个事件问过模型没有"时才发现：只能靠时间戳猜。
+    // 事件 id 是三者天然共有的东西，写下来就串上了。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS event_id UUID",
 ];
 
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。
-pub(super) const INDEXES: [&str; 2] = [
+pub(super) const INDEXES: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_retention_idx
      ON yunxi_turn_replays (occurred_at)",
     "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_decision_idx
      ON yunxi_turn_replays (chosen_action, occurred_at DESC)",
+    // 按事件 id 反查/更新（shadow 读数回来时要 UPDATE 到那一行）。
+    "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_event_idx
+     ON yunxi_turn_replays (event_id)",
 ];
 
 /// 状态差分的**条数**（不是正文——见模块文档）。
@@ -122,14 +133,15 @@ pub(super) async fn append(
     occurred_at: DateTime<Utc>,
     replay: &TurnReplay,
     shadow: Option<ShadowRecord>,
+    event_id: Option<Uuid>,
 ) -> Result<u64, sqlx_core::error::Error> {
     let outcome = query(&format!(
         "INSERT INTO {TABLE} (
             occurred_at, policy_version, propensity, action_set, chosen_action,
             event_type, scope_kind, priority, attention, attention_reason, salience,
             state_delta_lines, delivered, action_results,
-            model_consulted, shadow_decision
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
+            model_consulted, shadow_decision, event_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)"
     ))
     .bind(occurred_at)
     .bind(replay.policy_version.clone())
@@ -151,6 +163,7 @@ pub(super) async fn append(
             .and_then(|reading| reading.decision)
             .map(str::to_owned),
     )
+    .bind(event_id)
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -200,6 +213,7 @@ pub(super) async fn insert_speak_turn_for_test(
 #[cfg(test)]
 mod tests {
     use super::{ShadowRecord, TABLE, state_delta_lines};
+    use uuid::Uuid;
 
     /// **落库 → 读回 → 按保留期清理，整条路走一遍。**
     ///
@@ -228,6 +242,7 @@ mod tests {
 
                 let now = Utc::now();
                 let tag = uuid::Uuid::new_v4().simple().to_string();
+                let event_id = Uuid::new_v4();
                 let replay = TurnReplay {
                     policy_version: format!("{REPLAY_POLICY_VERSION}+{tag}"),
                     propensity: DETERMINISTIC_PROPENSITY,
@@ -252,11 +267,22 @@ mod tests {
                             consulted: true,
                             decision: Some("spoke"),
                         }),
+                        Some(event_id),
                     )
                     .await
                     .expect("append"),
                     1
                 );
+                // **那个键真的进库了**：它是把三本账串起来的唯一凭据，
+                // 写不进去就等于没写——所以拿它反查一次。
+                let stored: Option<Uuid> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT event_id FROM {TABLE} WHERE occurred_at = $1"
+                ))
+                .bind(now)
+                .fetch_one(&pool)
+                .await
+                .expect("read event_id");
+                assert_eq!(stored, Some(event_id));
                 // **新列真的进库了**：这一格在加列之前是空的（列不存在），
                 // 所以它同时也是"迁移跑过了"的证据。
                 let shadow: Option<String> = sqlx_core::query_scalar::query_scalar(&format!(
@@ -304,7 +330,7 @@ mod tests {
                 // 把时间推到保留期之外，再按 30 天清理——这一行必须走。
                 let stale = now - Duration::days(40);
                 assert_eq!(
-                    append(&pool, stale, &replay, None)
+                    append(&pool, stale, &replay, None, None)
                         .await
                         .expect("append stale"),
                     1

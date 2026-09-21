@@ -25,6 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
+use uuid::Uuid;
 
 /// 表名。
 pub(super) const TABLE: &str = "yunxi_wire_audits";
@@ -95,7 +96,7 @@ pub(super) fn ddl() -> String {
 /// 太长会把日志刷成一片正文，而那是另一种没人看。
 pub(super) const UNKNOWN_SAMPLE_CHARS: usize = 120;
 
-pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
     // 老行没有这一列的内容，而**这是对的**：那些行写下的那一刻没人问过
     // "这一轮走的是哪条路"，事后也补不出来。空数组的含义是"这一格没有读数"，
@@ -103,14 +104,21 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS turn_paths TEXT[] NOT NULL DEFAULT '{}'",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS unknown_system_bytes INTEGER NOT NULL DEFAULT 0",
+    // **与回放账共用的那个键**：有了它才能问"这一轮真的调了模型吗"——
+    // 2026-09-21 想量"每个事件问过模型没有"时，两本账各自都不知道对方说的是哪一轮，
+    // 只能靠时间戳猜。老行是 NULL（那时没记过），**不许当成"没调过"**。
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS event_id UUID",
 ];
 
 /// 保留期清理用的时间索引，以及"按用途看变化"的索引。
-pub(super) const INDEXES: [&str; 2] = [
+pub(super) const INDEXES: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS yunxi_wire_audits_retention_idx
      ON yunxi_wire_audits (occurred_at)",
     "CREATE INDEX IF NOT EXISTS yunxi_wire_audits_purpose_idx
      ON yunxi_wire_audits (purpose, occurred_at DESC)",
+    // 按事件 id 反查：`yunxi_turn_replays` 靠它 join 过来。
+    "CREATE INDEX IF NOT EXISTS yunxi_wire_audits_event_idx
+     ON yunxi_wire_audits (event_id)",
 ];
 
 /// **这一轮走过了哪几条路**——提示词退役唯一缺的那半张表。
@@ -631,14 +639,16 @@ pub(super) async fn append(
     occurred_at: DateTime<Utc>,
     purpose: &str,
     audit: &WireAudit,
+    event_id: Option<Uuid>,
 ) -> Result<u64, sqlx_core::error::Error> {
     let outcome = query(&format!(
         "INSERT INTO {TABLE} (
             occurred_at, purpose, fingerprint, message_count, total_bytes,
             system_count, user_count, data_count, assistant_count,
             persona_present, persona_bytes,
-            known_instructions, unknown_system_count, unknown_system_bytes, turn_paths
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)"
+            known_instructions, unknown_system_count, unknown_system_bytes, turn_paths,
+            event_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
     ))
     .bind(occurred_at)
     .bind(purpose.to_owned())
@@ -655,6 +665,7 @@ pub(super) async fn append(
     .bind(i32::from(audit.unknown_system_count))
     .bind(i32::try_from(audit.unknown_system_bytes).unwrap_or(i32::MAX))
     .bind(audit.turn_paths.clone())
+    .bind(event_id)
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -681,6 +692,7 @@ pub(super) async fn prune(
 mod tests {
     use super::{TurnShape, WireAudit, inspect, turn_paths};
     use crate::model::{BotMemory, Roles};
+    use uuid::Uuid;
 
     fn message(role: Roles, content: &str) -> BotMemory {
         BotMemory {
@@ -867,6 +879,7 @@ mod tests {
                 let unregistered = "一段没人登记的系统指令";
                 let catalogue: &[(&'static str, &'static str)] = &[("marker", registered)];
                 let purpose = format!("test-{}", uuid::Uuid::new_v4().simple());
+                let event_id = Uuid::new_v4();
                 let messages = vec![
                     message(Roles::System, persona),
                     message(Roles::System, registered),
@@ -883,20 +896,25 @@ mod tests {
                 );
                 let now = Utc::now();
                 assert_eq!(
-                    append(&pool, now, &purpose, &audit).await.expect("append"),
+                    append(&pool, now, &purpose, &audit, Some(event_id))
+                        .await
+                        .expect("append"),
                     1
                 );
 
                 let row = query(
                     "SELECT fingerprint, message_count, system_count, user_count, \
                      persona_present, persona_bytes, known_instructions, \
-                     unknown_system_count, unknown_system_bytes \
+                     unknown_system_count, unknown_system_bytes, event_id \
                      FROM yunxi_wire_audits WHERE purpose = $1",
                 )
                 .bind(purpose.clone())
                 .fetch_one(&pool)
                 .await
                 .expect("should read the audit row");
+                // **那个键真的进库了**：回放账与这张表靠它 join，
+                // "这一轮到底调没调模型"要按它去查。
+                assert_eq!(row.get::<Option<Uuid>, _>("event_id"), Some(event_id));
                 assert_eq!(row.get::<String, _>("fingerprint"), audit.fingerprint);
                 assert_eq!(row.get::<i32, _>("message_count"), 4);
                 assert_eq!(row.get::<i32, _>("system_count"), 3);
@@ -930,7 +948,9 @@ mod tests {
                 // 过期的行按保留期走掉，期内的留下。
                 let stale = now - Duration::days(40);
                 assert_eq!(
-                    append(&pool, stale, &purpose, &audit).await.expect("stale"),
+                    append(&pool, stale, &purpose, &audit, None)
+                        .await
+                        .expect("stale"),
                     1
                 );
                 assert!(prune(&pool, now, 30).await.expect("prune") >= 1);

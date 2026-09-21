@@ -1675,6 +1675,7 @@ pub(crate) async fn record_wire_audit(
     messages: &[crate::model::BotMemory],
     purpose: &str,
     shape: &wire_audit::TurnShape,
+    event_id: yunxi_core::EventId,
 ) -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
@@ -1703,9 +1704,15 @@ pub(crate) async fn record_wire_audit(
                 .unwrap_or("（这次没留摘录）")
         );
     }
-    wire_audit::append(pool, chrono::Utc::now(), purpose, &audit)
-        .await
-        .map_err(|error| error.to_string())
+    wire_audit::append(
+        pool,
+        chrono::Utc::now(),
+        purpose,
+        &audit,
+        Some(event_id.into_uuid()),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// 对话语料的保留天数（第 2 步）。与另外三张日志同级：训练数据不是事实来源。
@@ -1877,9 +1884,15 @@ pub(crate) async fn record_turn_replay(
     // 由事件 id 交接过来（见 `decision_shadow_log`）。取不到就是**没有读数**，
     // 不是"没问过"——两列的空值语义在 `replay_store::COLUMN_MIGRATIONS` 里写着。
     let shadow = decision_shadow_log::take(event_id);
-    replay_store::append(pool, chrono::Utc::now(), replay, shadow)
-        .await
-        .map_err(|error| error.to_string())
+    replay_store::append(
+        pool,
+        chrono::Utc::now(),
+        replay,
+        shadow,
+        Some(event_id.into_uuid()),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// 按保留期清理回放账本（维护轮调用）。失败返回错误字符串，由调用方决定怎么报。

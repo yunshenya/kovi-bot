@@ -7782,7 +7782,9 @@ impl ModelBackend for KoviModelBackend {
                 host_history_present,
                 pending_outgoing_present,
             };
-            if let Err(error) = super::record_wire_audit(&messages, "core_turn", &audit_shape).await
+            if let Err(error) =
+                super::record_wire_audit(&messages, "core_turn", &audit_shape, input.event.id())
+                    .await
             {
                 kovi::log::warn!("上线请求审计写入失败（不影响本轮）: {error}");
             }
