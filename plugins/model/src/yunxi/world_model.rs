@@ -1643,12 +1643,18 @@ mod tests {
 
     /// Tests share static runtime/counter state; serialize them so parallel
     /// execution cannot interleave resets with count assertions.
-    static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    ///
+    /// **用全进程那一把（`yunxi::world_model_test_serial`），不要自己再开一把。**
+    /// 2026-09-21 实测：这里原先是模块私有的 `TEST_SERIAL`，而 `yunxi::mod` 里
+    /// 碰同一份全局态的用例拿的是另一把锁——**两把锁保护同一份状态**，于是
+    /// "reset 与计数断言交错"照样能发生。症状是 `tool_failure_recording_…`
+    /// 以约 15–20% 的概率红（"the completed path should still update tool health"），
+    /// 而它单独跑、或整个模块单独跑都永远绿。
+    ///
+    /// 这个坑**本来就存在**，只是并行用例的调度一变（例如新增一条会取配置锁的用例）
+    /// 它就露头——所以它属于"顺手修掉"那一类：一处改动、可逆、没有取舍。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::yunxi::world_model_test_serial()
     }
 
     #[test]
