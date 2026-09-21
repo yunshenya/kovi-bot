@@ -141,6 +141,33 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
     "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND NOT delivered")"
   printf '她说不会开口（与沉默一致）    : %s\n' \
     "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_stay_silent'")"
+  # **分歧率 + 置信区间 + 还差多少条。**
+  #
+  # 只有一个比例、不给区间，读的人会把 1/6 当成"17%"——而它的 95% 区间宽到 3%–56%。
+  # 这一格直接回答"要多少条读数才敢拍板灰度"，也就直接把采样预算那个问题变成算术：
+  # **n ≈ z²p(1-p)/0.1²**（把比例定到 ±10% 所需的样本量）。
+  would_speak="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak'")"
+  readings_total="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%'")"
+  printf '分歧率与样本量                : %s\n' \
+    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" 'BEGIN {
+      if (n + 0 == 0) { print "还没有读数，算不了"; exit }
+      p = k / n; z = 1.96;
+      den = 1 + z*z/n;
+      center = (p + z*z/(2*n)) / den;
+      half = z * sqrt(p*(1-p)/n + z*z/(4*n*n)) / den;
+      lo = center - half; if (lo < 0) lo = 0;
+      hi = center + half; if (hi > 1) hi = 1;
+      # 定到 ±10% 需要多少条（用当前点估计；p 接近 0 或 1 时这个公式会给出很小的 n）
+      need = (p > 0 && p < 1) ? z*z*p*(1-p)/(0.1*0.1) : 0;
+      printf "%d/%d = %.0f%%（95%% 区间 %.0f%%–%.0f%%）；要把比例定到 ±10%% 约需 %.0f 条读数", k, n, p*100, lo*100, hi*100, need + 0.5;
+    }')"
+  blocked_hour="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable AND occurred_at > now() - interval '1 hour'")"
+  printf '按这个比例交出去会多出        : %s\n' \
+    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" -v b="${blocked_hour:-0}" 'BEGIN {
+      if (n + 0 == 0) { print "（没有读数，估不了）"; exit }
+      printf "约 %.0f 条/小时进规划器（近 1 小时被第一道门挡下 %d 条 × %.0f%%）",
+             b * k / n, b, k / n * 100;
+    }')"
   # **每条读数配上它当时那条消息。** 光有"她说会开口"解释不了任何一条：
   # 要判它合不合理，得看见她当时面对的是什么话（人一眼就能判，而计数判不了）。
   #
