@@ -171,6 +171,27 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
       printf "约 %.0f 条/小时进规划器（近 1 小时被第一道门挡下 %d 条 × %.0f%%）",
              b * k / n, b, k / n * 100;
     }')"
+  # **"她会更爱说话吗"——这一步要拿规划器里的转化率折算。**
+  # 问过模型的那些回合里，有多少真的投出去了一条可见回复？这是"候选 → 真的开口"
+  # 的经验转化率，用它把"多进规划器的条数"折成"多说的条数"，与当前水平并排。
+  # 两个前提写在输出里：① 反事实的分歧率在整个被挡下的总体上是同质的（现在只有
+  # 混合值，按规则分开要等 §9.79 那张表攒起来）；② 转化率与"是不是被挡下后补进来的"
+  # 无关。两条都只是近似，读的时候要记住。
+  consulted="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND occurred_at > now() - interval '2 hours' AND model_consulted AND $reached_planner AND event_type IN $reply_capable")"
+  converted="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND occurred_at > now() - interval '2 hours' AND model_consulted AND $reached_planner AND event_type IN $reply_capable AND delivered")"
+  now_rate="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND occurred_at > now() - interval '2 hours' AND delivered")"
+  printf '规划器里的转化率（近 2 小时） : %s\n' \
+    "$(awk -v c="${converted:-0}" -v t="${consulted:-0}" 'BEGIN {
+      if (t + 0 == 0) { print "（窗口里没有问过模型的回合，算不了）"; exit }
+      printf "问过模型 %d 条，其中投递出可见回复 %d 条 = %.0f%%", t, c, c / t * 100;
+    }')"
+  printf '据此估计多出的可见回复        : %s\n' \
+    "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" -v b="${blocked_hour:-0}" \
+           -v c="${converted:-0}" -v t="${consulted:-0}" -v now="${now_rate:-0}" 'BEGIN {
+      if (n + 0 == 0 || t + 0 == 0) { print "（读数或转化率不足，估不了）"; exit }
+      extra = b * (k / n) * (c / t);
+      printf "约 %.0f 条/小时（现在约 %.0f 条/小时；两个前提见脚本注释）", extra, now / 2;
+    }')"
   # **每条读数配上它当时那条消息。** 光有"她说会开口"解释不了任何一条：
   # 要判它合不合理，得看见她当时面对的是什么话（人一眼就能判，而计数判不了）。
   #
