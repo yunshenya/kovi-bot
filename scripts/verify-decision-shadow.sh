@@ -80,6 +80,8 @@ dry_run="$(count '决策 shadow 延后晋升[干跑')"
 # 空串不是 0：`count` 在 grep 失败时可能什么都不输出，而 `[ "" -eq 0 ]` 会报
 # "integer expression expected" 并让这一段判定失效。四个数都补上默认值。
 promoted="${promoted:-0}"; skipped="${skipped:-0}"; dry_run="${dry_run:-0}"
+settled="$(count '决策 shadow 延后晋升的回合走完了')"
+settled="${settled:-0}"
 
 echo "窗口: $since   日志行数: $(wc -l < "$log")"
 # **进程启动时间是这一份读数的前置条件**：令牌桶是进程内的，日志②也是这一版才有的。
@@ -101,6 +103,9 @@ printf '分歧日志（Yunxi decision shadow diverged）: %s\n' "$diverged"
 printf '⑥ 晋升：真的补交给了 Core          : %s   ← **这一格出现，才叫"管子通了"**\n' "$promoted"
 printf '   档位/事实挡下（跳过）            : %s\n' "$skipped"
 printf '   干跑（开关是 off 时才有）        : %s\n' "$dry_run"
+# **补交之后的下一格**：候选交出去之后，那个回合到底开没开口（§9.87）。
+# 少了这一格，"补交了"会被读成"她因此说了一句话"——而它只是"把决策权交出去了"。
+printf '   补交的回合走完（投递条数）        : %s\n' "$settled"
 # **本进程那本账的原话**（§9.93）：五格分开报，比上面三个计数更能回答"死在哪一段"。
 ledger="$(grep -o '晋升账本（本进程）：[^"]*' "$log" 2>/dev/null | tail -1)"
 [ -n "$ledger" ] && printf '   账本（最后一次）                : %s\n' "$ledger"
@@ -377,6 +382,9 @@ if [ "$dry_run" -eq 0 ] && [ "$promoted" -eq 0 ] && [ "$skipped" -eq 0 ]; then
     echo "SKIP：晋升那一段还没有日志 —— 两种正常解释：① 开关是 off（那时每来一条都会打一行干跑）；"
     echo "      ② 开关开着但还没有 would_speak 读数（这条链子只为分歧而走，两边都不是坏的证据）"
   fi
+elif [ "$promoted" -gt 0 ] && [ "$settled" -eq 0 ]; then
+  echo "PASS：已经补交出去 $promoted 条 —— **但补交的回合还没走完**："
+  echo "      '补交'只是把决策权交给 Core；她到底开不开口要看 '延后晋升的回合走完了' 那一行。"
 elif [ "$promoted" -eq 0 ]; then
   echo "SKIP：晋升还没补出去过（跳过 $skipped / 干跑 $dry_run）—— 判据在跑，只是没轮到够格的"
 fi
