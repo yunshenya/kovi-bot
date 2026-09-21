@@ -33,6 +33,8 @@ mod executive;
 mod expression;
 mod gag_ledger;
 mod group_interjection;
+/// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
+pub use group_interjection::ShadowPromotionScope;
 mod identity;
 mod memory;
 mod message_batch;
@@ -880,15 +882,15 @@ pub fn get() -> ModelConfig {
     ModelConfig::get_current().expect("Failed to get current config")
 }
 
-/// 只读一个布尔开关：**延后晋升**（§9.81）开没开。
+/// 只读一个档位：**延后晋升**（§9.81）开到哪一档。
 ///
-/// 与 `qq_voice_enabled` 同一个形状：配置未就绪时返回 `false`（= 不开），
+/// 与 `qq_voice_enabled` 同一个形状：配置未就绪时返回 `Off`（= 不开），
 /// 而不是 panic——它挂在入站路径上，那里绝不能因为配置还没装好就崩。
-pub fn promote_shadow_candidates_enabled() -> bool {
+pub fn promote_shadow_candidates_scope() -> ShadowPromotionScope {
     MODEL_CONFIG
         .read()
         .map(|config| config.group_interjection().promote_shadow_candidates())
-        .unwrap_or(false)
+        .unwrap_or(ShadowPromotionScope::Off)
 }
 
 /// 只读一个布尔开关：调用方（提示词组装、投递）只需要问「能不能发语音」，

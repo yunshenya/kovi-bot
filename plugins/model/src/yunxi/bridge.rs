@@ -370,7 +370,11 @@ static SHADOW_PROMOTIONS: StdMutex<Option<std::collections::VecDeque<ShadowPromo
 ///   不补回来的话，预算用完时还会白花一次 Core 回合。
 #[derive(Debug, Clone, Copy)]
 struct PromotionGate {
-    enabled: bool,
+    /// 开到哪一档（`Off` / `Dice` / `All`）。
+    scope: crate::config::ShadowPromotionScope,
+    /// **这一条当初是被哪条规则挡下的**（入站行里那一格 `ambient=`）。
+    /// `Dice` 那一档只补 `not_sampled`——§9.76 建议的第一步：那里本来就没有判据。
+    blocked_by: Option<&'static str>,
     age: std::time::Duration,
     window: std::time::Duration,
     continuation_active: bool,
@@ -384,7 +388,13 @@ struct PromotionGate {
 /// 去掉 `!already_answered` ⇒ 红；去掉 `budget_available` ⇒ 红；去掉 `enabled` ⇒ 红。
 #[must_use]
 fn should_promote(gate: PromotionGate) -> bool {
-    gate.enabled
+    use crate::config::ShadowPromotionScope;
+    let scope_allows = match gate.scope {
+        ShadowPromotionScope::Off => false,
+        ShadowPromotionScope::Dice => gate.blocked_by == Some("not_sampled"),
+        ShadowPromotionScope::All => true,
+    };
+    scope_allows
         && gate.age <= gate.window
         && !gate.continuation_active
         && !gate.already_answered
@@ -393,7 +403,8 @@ fn should_promote(gate: PromotionGate) -> bool {
 
 /// 留住一条**可能被补交**的消息。开关关着、或不是"被挡下的可开口群消息"时什么都不做。
 fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &InboundMessage) {
-    if !crate::config::promote_shadow_candidates_enabled() {
+    if crate::config::promote_shadow_candidates_scope() == crate::config::ShadowPromotionScope::Off
+    {
         return;
     }
     // 只留"本来可能开口、却被挡下"的那一批：观察副本 + 有采样结论。
@@ -435,8 +446,8 @@ fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &Inb
 /// 补交出去的是一条**新的**入站事件（`planner_attention_requested = true`），
 /// 与原来那条观察副本各自独立——原来的门该怎么判还怎么判。
 pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> bool {
-    let enabled = crate::config::promote_shadow_candidates_enabled();
-    if !enabled {
+    let scope = crate::config::promote_shadow_candidates_scope();
+    if scope == crate::config::ShadowPromotionScope::Off {
         return false;
     }
     // 登记表是 tokio 互斥锁保护的，所以这一条必须是 async——**不能**在运行时里
@@ -468,11 +479,13 @@ pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> b
         return false;
     };
     // 五个事实一次问完（都不是阻塞调用：两个本地查询 + 一份内存账）。
-    let scope = entry.message.address.reply_scope();
+    let reply_scope = entry.message.address.reply_scope();
     let already_answered =
-        crate::model::source_messages_already_answered(scope, &[entry.external_message_id]).await;
+        crate::model::source_messages_already_answered(reply_scope, &[entry.external_message_id])
+            .await;
     let gate = PromotionGate {
-        enabled,
+        scope,
+        blocked_by: entry.message.ambient_kind,
         age: entry.retained_at.elapsed(),
         window: SHADOW_PROMOTION_WINDOW,
         continuation_active: crate::model::conversation_continuation_active_now(entry.group_id),
@@ -6428,8 +6441,10 @@ mod tests {
         let window = std::time::Duration::from_secs(60);
         let fresh = std::time::Duration::from_secs(2);
         let stale = std::time::Duration::from_secs(120);
+        use crate::config::ShadowPromotionScope;
         let ok = |age: std::time::Duration| PromotionGate {
-            enabled: true,
+            scope: ShadowPromotionScope::All,
+            blocked_by: Some("not_sampled"),
             age,
             window,
             continuation_active: false,
@@ -6439,10 +6454,27 @@ mod tests {
         assert!(should_promote(ok(fresh)), "六条都过才补");
         assert!(
             !should_promote(PromotionGate {
-                enabled: false,
+                scope: ShadowPromotionScope::Off,
                 ..ok(fresh)
             }),
-            "开关关着不补"
+            "关着不补"
+        );
+        // **`dice` 那一档只补骰子没抽中的**（§9.76 建议的第一步）：别的规则挡下的不补。
+        assert!(
+            should_promote(PromotionGate {
+                scope: ShadowPromotionScope::Dice,
+                blocked_by: Some("not_sampled"),
+                ..ok(fresh)
+            }),
+            "dice 档补骰子"
+        );
+        assert!(
+            !should_promote(PromotionGate {
+                scope: ShadowPromotionScope::Dice,
+                blocked_by: Some("too_short"),
+                ..ok(fresh)
+            }),
+            "dice 档**不补**别的规则挡下的——那是 `all` 档"
         );
         assert!(!should_promote(ok(stale)), "过期不补");
         assert!(

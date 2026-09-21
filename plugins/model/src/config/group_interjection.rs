@@ -2,6 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// **延后晋升的档位**（见 `promote_shadow_candidates` 字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowPromotionScope {
+    /// 只记录，不补交。
+    Off,
+    /// 只补"骰子没抽中"的那些。
+    Dice,
+    /// 判断类规则全交。
+    All,
+}
+
 /// 控制机器人在未被点名的群聊中偶尔自然接话的频率。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
@@ -69,13 +80,18 @@ pub struct GroupInterjectionConfig {
     familiar_rate_window_secs: u64,
     /// 限流窗口内同一群最多放行多少条熟人消息进入语义评估。
     familiar_rate_limit: usize,
-    /// **延后晋升**：判断类规则（骰子／长度／攒够没有）挡下一条消息之后，
-    /// 反事实提问若回来说"她会开口"，就把那条消息**补交给 Core** 当候选。
+    /// **延后晋升**：判断类规则挡下一条消息之后，反事实提问若回来说"她会开口"，
+    /// 就把那条消息**补交给 Core** 当候选。
     ///
-    /// 默认 **false**：它会改变她说话的量级（§9.80 估：判断类全交 ≈ 可见回复翻倍），
-    /// 属于行为变更，要显式打开。打开也**不改变任何既有判定**——门该挡还是挡，
-    /// 挡下之后才有这次补交，所以关掉它就能回到现状（§9.81）。
-    promote_shadow_candidates: bool,
+    /// 三档，默认 `"off"`：
+    /// - `"off"`：只记录不补交（现状）；
+    /// - `"dice"`：**只补骰子没抽中的那些**（§9.76 建议的第一步——那里本来就没有判据，
+    ///   只有一枚按本群近况调制的硬币，换掉它不会削弱任何判据）；
+    /// - `"all"`：判断类规则全交（骰子＋长度＋攒够没有）。量级最大（§9.80 估 ≈ 可见回复翻倍）。
+    ///
+    /// 无论哪一档都**不改变任何既有判定**——门该挡还是挡，挡下之后才有这次补交，
+    /// 所以调回 `"off"` 就能回到现状，不必回滚判定。
+    promote_shadow_candidates: String,
     /// 接续对话窗口：芸汐最近一次在本群发出可见消息后，未点名消息在
     /// 这个时长内走"接续对话"语义评估（由相关性判定是否回复），窗口外
     /// 回到低频插话抽样。窗口越长，群内每条消息请求模型的概率越高。
@@ -242,8 +258,14 @@ impl GroupInterjectionConfig {
         self.familiar_rate_limit
     }
 
-    pub fn promote_shadow_candidates(&self) -> bool {
-        self.promote_shadow_candidates
+    /// 延后晋升的档位。**认不出的值按 `Off` 处理**：这是行为开关，
+    /// 读不懂就当没开——反过来（读不懂就当全开）会让一次配置笔误改变她的行为。
+    pub fn promote_shadow_candidates(&self) -> ShadowPromotionScope {
+        match self.promote_shadow_candidates.trim() {
+            "dice" => ShadowPromotionScope::Dice,
+            "all" => ShadowPromotionScope::All,
+            _ => ShadowPromotionScope::Off,
+        }
     }
 
     pub fn continuation_window_secs(&self) -> u64 {
@@ -423,7 +445,7 @@ impl Default for GroupInterjectionConfig {
             sticker_reaction_rate_limit: 3,
             familiar_admit_enabled: false,
             // **默认关**：它是行为变更（她说话的量级会变），不是读数。见字段注释。
-            promote_shadow_candidates: false,
+            promote_shadow_candidates: "off".to_owned(),
             familiarity_threshold: 0.5,
             affinity_threshold: 0.5,
             familiar_rate_window_secs: 600,
@@ -448,16 +470,21 @@ impl Default for GroupInterjectionConfig {
 mod tests {
     use super::GroupInterjectionConfig;
 
-    /// **延后晋升默认必须是关的。**
+    /// **延后晋升默认必须是关的，而且认不出的值也按关处理。**
     ///
     /// 它改的是"她说话的量级"（§9.80 估：判断类全交 ≈ 可见回复翻倍），
     /// 属于行为变更——**装上就开**会让任何一次发布都悄悄改变她的行为。
-    /// 配置里不写这个键时也必须落到 `false`（`#[serde(default)]` 走 `Default`）。
+    /// 配置里不写这个键时也必须落到 `off`（`#[serde(default)]` 走 `Default`）。
+    /// 反过来（读不懂就当全开）会让一次配置笔误改变她的行为，所以笔误也必须落到关。
     ///
-    /// 变异：把 `promote_shadow_candidates: false` 改成 `true` ⇒ 这条红。
+    /// 变异：把默认值改成 `"all"` ⇒ 这条红。
     #[test]
     fn the_shadow_promotion_switch_is_off_by_default() {
-        assert!(!GroupInterjectionConfig::default().promote_shadow_candidates());
+        use super::ShadowPromotionScope;
+        assert_eq!(
+            GroupInterjectionConfig::default().promote_shadow_candidates(),
+            ShadowPromotionScope::Off
+        );
         // 只写别的键（真实部署里继承下来的那份配置就是这样）⇒ 仍然是关的。
         // 走的是管理后台同一条校验路径（`validate_candidate`），不是自己拼 TOML。
         let parsed = crate::config::validate_candidate(
@@ -467,7 +494,28 @@ mod tests {
              decision_rate_limit = 3\n",
         )
         .expect("部分配置应能反序列化");
-        assert!(!parsed.group_interjection().promote_shadow_candidates());
+        assert_eq!(
+            parsed.group_interjection().promote_shadow_candidates(),
+            ShadowPromotionScope::Off
+        );
+        // 三档都认得出；写错的值按关处理（不改变行为）。
+        for (written, expected) in [
+            ("off", ShadowPromotionScope::Off),
+            ("dice", ShadowPromotionScope::Dice),
+            ("all", ShadowPromotionScope::All),
+            ("DICE", ShadowPromotionScope::Off),
+            ("", ShadowPromotionScope::Off),
+        ] {
+            let config = crate::config::validate_candidate(&format!(
+                "[group_interjection]\npromote_shadow_candidates = \"{written}\"\n"
+            ))
+            .expect("候选配置应合法");
+            assert_eq!(
+                config.group_interjection().promote_shadow_candidates(),
+                expected,
+                "写的是 {written:?}"
+            );
+        }
         // `validate_candidate` 内部已经跑过 `validate()`：新键不该让既有配置变成非法。
     }
 
