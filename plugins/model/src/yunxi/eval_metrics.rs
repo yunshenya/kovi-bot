@@ -323,6 +323,12 @@ pub(crate) struct DecisionCoverage {
     pub(crate) not_asked: BTreeMap<String, usize>,
     /// 被滤掉的记录性事件数（**要报出来**：它变了说明事件构成变了）。
     pub(crate) record_only: usize,
+    /// **没有 `event_id` 的行数**（键是 2026-09-21 才加的）。
+    ///
+    /// 不报这一格，上面那三个数就会被读成"这一窗口的全部"——而实际上它们只是
+    /// **有键的那部分**。加键当天这条读数只有 1 小时的分母，却挂着"近 7 天"
+    /// 的标签，那正是这一整段反复吃过的"标签与事实不符"。
+    pub(crate) keyless: usize,
 }
 
 impl DecisionCoverage {
@@ -342,6 +348,12 @@ impl DecisionCoverage {
              已滤掉 {} 条记录性事件",
             self.window_days, self.reply_capable, self.asked, self.record_only
         );
+        if self.keyless > 0 {
+            text.push_str(&format!(
+                "；**另有 {} 条没有键**（`event_id` 是后来才加的，未计入）",
+                self.keyless
+            ));
+        }
         if !self.not_asked.is_empty() {
             let detail: Vec<String> = self
                 .not_asked
@@ -363,14 +375,20 @@ pub(crate) struct CoverageRow {
 
 /// 纯函数：滤掉记录性事件之后数出来。
 #[must_use]
-pub(crate) fn coverage_of(window_days: i64, rows: &[CoverageRow]) -> DecisionCoverage {
+pub(crate) fn coverage_of(
+    window_days: i64,
+    rows: &[CoverageRow],
+    keyless: usize,
+) -> DecisionCoverage {
     let mut coverage = DecisionCoverage {
         window_days,
         reply_capable: 0,
         asked: 0,
         not_asked: BTreeMap::new(),
         record_only: 0,
+        keyless: 0,
     };
+    coverage.keyless = keyless;
     for row in rows {
         match may_produce_a_visible_reply(&row.event_type) {
             // 认不出的拼写**不当作可开口**：宁可少算，也不要拿一个不知道是什么的
@@ -562,7 +580,18 @@ pub(crate) async fn coverage(
             asked: row.get("asked"),
         })
         .collect();
-    Ok(coverage_of(window_days, &rows))
+    let keyless: i64 = sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE occurred_at >= $1 AND event_id IS NULL",
+        replay_store::TABLE
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    Ok(coverage_of(
+        window_days,
+        &rows,
+        usize::try_from(keyless).unwrap_or(usize::MAX),
+    ))
 }
 
 /// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
@@ -838,6 +867,7 @@ mod tests {
                 // 不知道是什么的事件撑分母。
                 row("brand_new_event", false),
             ],
+            0,
         );
         assert_eq!(coverage.reply_capable, 3);
         assert_eq!(coverage.asked, 1);
@@ -865,11 +895,17 @@ mod tests {
                 event_type: "idle_tick".to_owned(),
                 asked: false,
             }],
+            3,
         );
         assert_eq!(coverage.reply_capable, 0);
         assert!(
             coverage.describe().contains("窗口里没有可开口的事件"),
             "{}",
+            coverage.describe()
+        );
+        assert!(
+            coverage.describe().contains("另有 3 条没有键"),
+            "没有键的行要报出来，否则上面三个数会被读成「这一窗口的全部」：{}",
             coverage.describe()
         );
     }
