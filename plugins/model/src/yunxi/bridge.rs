@@ -355,18 +355,40 @@ struct ShadowPromotion {
 static SHADOW_PROMOTIONS: StdMutex<Option<std::collections::VecDeque<ShadowPromotion>>> =
     StdMutex::new(None);
 
-/// **这一条要不要补交**（纯判据，给调用方与用例共用）。
+/// **补交之前要问的六件事**（一次问完，判据是纯函数）。
 ///
-/// 变异：把 `age <= window` 取反 ⇒ 用例红（"过期的还补"）；把 `continuation_active`
-/// 那一支去掉 ⇒ 用例红（"她已经说过话还追一句"）。
-#[must_use]
-fn should_promote(
+/// 分开成结构体而不是六个参数，是因为每一条都是一次"差点没想到"：
+/// 前三条来自 §9.81（开关／新鲜／不追话），后两条是补交**绕过采样器**之后
+/// 必须自己补回来的——采样器里原本还替它挡着两道：
+///
+/// - `already_answered`：这条消息**已经被答过**（她回过它，或回过同一批源消息里的一条）。
+///   没有这一条，补交就会让她把同一句话答第二遍——而"她答过了"这件事在召回联动
+///   那份账里本来就有（`source_messages_already_answered`），第一版只靠"接续窗口"
+///   近似，抓不到"她答的是别人那条"的情形；
+/// - `budget_available`：这个群的**可见回复预算**还够不够。补交走的是"直接给 Core
+///   决策权"，绕过了采样器里那道 `group_reply_budget_available_now` 查询——
+///   不补回来的话，预算用完时还会白花一次 Core 回合。
+#[derive(Debug, Clone, Copy)]
+struct PromotionGate {
     enabled: bool,
     age: std::time::Duration,
     window: std::time::Duration,
     continuation_active: bool,
-) -> bool {
-    enabled && age <= window && !continuation_active
+    already_answered: bool,
+    budget_available: bool,
+}
+
+/// **这一条要不要补交**（纯判据，给调用方与用例共用）。
+///
+/// 变异：把 `age <= window` 取反 ⇒ 红；去掉 `!continuation_active` ⇒ 红；
+/// 去掉 `!already_answered` ⇒ 红；去掉 `budget_available` ⇒ 红；去掉 `enabled` ⇒ 红。
+#[must_use]
+fn should_promote(gate: PromotionGate) -> bool {
+    gate.enabled
+        && gate.age <= gate.window
+        && !gate.continuation_active
+        && !gate.already_answered
+        && gate.budget_available
 }
 
 /// 留住一条**可能被补交**的消息。开关关着、或不是"被挡下的可开口群消息"时什么都不做。
@@ -424,28 +446,47 @@ pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> b
     let Some(external_message_id) = message_ids.first().copied() else {
         return false;
     };
-    let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+    // **锁在这一段里就放掉**：下面要 await（两个 tokio 锁保护的账），
+    // 而 `std::sync::MutexGuard` 跨 await 会让整个 future 不再是 `Send`
+    // ——`spawn_ask` 里那个 spawn 会直接编译不过（第一版就是这么被挡下的）。
+    let entry = {
+        let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+            return false;
+        };
+        let Some(queue) = slot.as_mut() else {
+            return false;
+        };
+        let Some(index) = queue
+            .iter()
+            .position(|entry| entry.external_message_id == external_message_id)
+        else {
+            return false;
+        };
+        queue.remove(index)
+    };
+    let Some(entry) = entry else {
         return false;
     };
-    let Some(queue) = slot.as_mut() else {
-        return false;
-    };
-    let Some(index) = queue
-        .iter()
-        .position(|entry| entry.external_message_id == external_message_id)
-    else {
-        return false;
-    };
-    let Some(entry) = queue.remove(index) else {
-        return false;
-    };
-    let continuation_active = crate::model::conversation_continuation_active_now(entry.group_id);
-    if !should_promote(
+    // 五个事实一次问完（都不是阻塞调用：两个本地查询 + 一份内存账）。
+    let scope = entry.message.address.reply_scope();
+    let already_answered =
+        crate::model::source_messages_already_answered(scope, &[entry.external_message_id]).await;
+    let gate = PromotionGate {
         enabled,
-        entry.retained_at.elapsed(),
-        SHADOW_PROMOTION_WINDOW,
-        continuation_active,
-    ) {
+        age: entry.retained_at.elapsed(),
+        window: SHADOW_PROMOTION_WINDOW,
+        continuation_active: crate::model::conversation_continuation_active_now(entry.group_id),
+        already_answered,
+        budget_available: crate::model::group_reply_budget_available_now(entry.group_id),
+    };
+    if !should_promote(gate) {
+        kovi::log::info!(
+            "决策 shadow 延后晋升跳过：event_id={event_id} age={:?} 已答过={} 接续开着={} 预算够={}",
+            gate.age,
+            gate.already_answered,
+            gate.continuation_active,
+            gate.budget_available,
+        );
         return false;
     }
     let mut promoted = entry.message;
@@ -5468,7 +5509,7 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ambient_tally_snapshot, ambient_tally_summary, delivered_qq_message_ids,
+        PromotionGate, ambient_tally_snapshot, ambient_tally_summary, delivered_qq_message_ids,
         report_ambient_decision, reset_ambient_tally, should_promote,
     };
 
@@ -6381,30 +6422,55 @@ mod tests {
 
     /// **延后晋升的判据：只有"开着、还新鲜、她没在追话"才补。**
     ///
-    /// 变异：
-    /// ① `age <= window` 改成 `age > window` ⇒ 红（过期的还补）；
-    /// ② 去掉 `!continuation_active` ⇒ 红（她已经说过话还追一句）；
-    /// ③ 去掉 `enabled` ⇒ 红（开关关着也补）。
+    /// 变异：每一条去掉一个 ⇒ 红（见 `should_promote` 的注释）。
     #[test]
-    fn a_promotion_needs_the_switch_a_fresh_message_and_no_open_continuation() {
+    fn a_promotion_needs_the_switch_freshness_and_four_more_clearances() {
         let window = std::time::Duration::from_secs(60);
         let fresh = std::time::Duration::from_secs(2);
         let stale = std::time::Duration::from_secs(120);
-        assert!(should_promote(true, fresh, window, false));
-        assert!(!should_promote(false, fresh, window, false), "开关关着不补");
-        assert!(!should_promote(true, stale, window, false), "过期不补");
+        let ok = |age: std::time::Duration| PromotionGate {
+            enabled: true,
+            age,
+            window,
+            continuation_active: false,
+            already_answered: false,
+            budget_available: true,
+        };
+        assert!(should_promote(ok(fresh)), "六条都过才补");
         assert!(
-            !should_promote(true, fresh, window, true),
+            !should_promote(PromotionGate {
+                enabled: false,
+                ..ok(fresh)
+            }),
+            "开关关着不补"
+        );
+        assert!(!should_promote(ok(stale)), "过期不补");
+        assert!(
+            !should_promote(PromotionGate {
+                continuation_active: true,
+                ..ok(fresh)
+            }),
             "她刚在这个群里说过话就不补——不然是追着同一群人再说一句"
         );
+        assert!(
+            !should_promote(PromotionGate {
+                already_answered: true,
+                ..ok(fresh)
+            }),
+            "**已经答过的不补**——补交绕过了采样器，这一条得自己补回来"
+        );
+        assert!(
+            !should_promote(PromotionGate {
+                budget_available: false,
+                ..ok(fresh)
+            }),
+            "预算不补回来就白花一次 Core 回合"
+        );
         // 边界：正好等于窗口时还补（`<=`），窗口外一秒不补。
-        assert!(should_promote(true, window, window, false));
-        assert!(!should_promote(
-            true,
-            window + std::time::Duration::from_secs(1),
-            window,
-            false
-        ));
+        assert!(should_promote(ok(window)));
+        assert!(!should_promote(ok(
+            window + std::time::Duration::from_secs(1)
+        )));
     }
 
     /// **接续那条手写规则也要有名字。**
