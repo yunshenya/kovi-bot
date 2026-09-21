@@ -126,7 +126,14 @@ pub(crate) fn spawn_ask(
     }
     // **先说话再发车**：这条日志是"限额放行了"的唯一证据。没有它，
     // "桶空了"与"桶放行但答案认不出来"在日志里同形。
-    kovi::log::info!("决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?}");
+    // **顺带把"管子还活着吗"打出来。** 留住那一步是无声的，而维护轮 12 小时才转一圈
+    // （§9.74 踩过同一个坑：那条读数永远打在"还没采过样"的那一刻）。挂在提问这一行上
+    // （≈2 条/小时），一小时内就能看出留住那一步有没有在跑。
+    let (retained, held) = crate::yunxi::bridge::shadow_promotion_snapshot();
+    kovi::log::info!(
+        "决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?}；\
+         延后晋升已留住 {retained} 条候选（当前持有 {held} 条）"
+    );
     kovi::tokio::spawn(async move {
         let mut messages = context;
         match crate::model::ModelGateway::complete_detached(&mut messages, 8).await {
