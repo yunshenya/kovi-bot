@@ -4816,6 +4816,13 @@ async fn resolve_and_submit_inner(
     familiarity_refresh: Option<FamiliarityRefresh>,
 ) -> anyhow::Result<()> {
     let message_id = MessageId::new();
+    // **把"这条消息当初是哪条规则挡下的"递给模型后端**（§9.83）：
+    // 闸门那个钩子只有平台无关的 `PlannerInput`，看不出这一条走的是哪条路，
+    // 而反事实提问要不要花令牌，正该按这个判——采样器没参与的那些读数
+    // **永远补不了**，等于把令牌花在了不可行动的地方。
+    if let Some(backend) = model_backend.as_ref() {
+        backend.remember_ambient_kind(message_id, message.ambient_kind);
+    }
     let mut admission_guard = message
         .incoming_admission
         .map(|admission| IngressAdmissionGuard::new(admission, model_backend.clone(), message_id));

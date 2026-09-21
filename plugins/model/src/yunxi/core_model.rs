@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 use yunxi_core::{
@@ -4292,6 +4292,43 @@ fn route_lookup_with_fallback<T>(
     }
 }
 
+/// **这条消息当初是哪条规则挡下的。**
+///
+/// 宿主在提交事件时写、闸门那个钩子读。它是"这一条读数值不值得花令牌"的唯一依据：
+/// 采样器没参与的那些（`None`）**永远补不了**（§9.83），而被用掉的令牌桶只有 2 条/小时。
+///
+/// 抽成独立类型而不是直接塞个 `BoundedCache`：这样"没结论就不记"与
+/// "从事件里取哪条消息的结论"这两条规则能有自己的用例——它们正是过滤的依据。
+#[derive(Debug)]
+struct AmbientKindCache {
+    inner: BoundedCache<MessageId, &'static str>,
+}
+
+impl AmbientKindCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: BoundedCache::new(capacity),
+        }
+    }
+
+    /// 记一条。`None`（采样器不适用）**什么都不记**——记个占位符会让
+    /// "这条没经过采样器"变成"这条有结论"，那正是 §9.83 要修的那个洞。
+    fn remember(&mut self, message_id: MessageId, kind: Option<&'static str>) {
+        let Some(kind) = kind else {
+            return;
+        };
+        self.inner.insert(message_id, kind);
+    }
+
+    /// 这一轮那条消息当初的采样结论。非消息事件一律 `None`。
+    fn lookup(&self, kind: &yunxi_core::WorldEventKind) -> Option<&'static str> {
+        let yunxi_core::WorldEventKind::MessageReceived(message) = kind else {
+            return None;
+        };
+        self.inner.get(&message.message_id)
+    }
+}
+
 /// A small insertion-ordered cache for bounded host context that cannot live
 /// in platform-neutral Core events.
 #[derive(Debug)]
@@ -4852,6 +4889,17 @@ pub(crate) struct KoviModelBackend {
     /// 溯源用的源消息 id。少了这张表，工具回合之后的回复就不会建立对话焦点，
     /// 用户紧接着的话也就不算接续（线上 2026-09-14 16:04 实测）。
     inbound_speakers: Arc<Mutex<BoundedCache<MessageId, i64>>>,
+    /// **这条消息当初是哪条规则挡下的**（`MessageId → ambient_kind` 短名）。
+    ///
+    /// 由宿主在提交事件时写、由闸门那个钩子读。两个约束决定了它的形状：
+    /// - 钩子是**同步**的（`note_gate_blocked_turn`），所以这里用 `std::sync::Mutex`，
+    ///   不用其他字段那种 tokio 锁——读它不能 await；
+    /// - 有界（512 条）：提问发生在事件提交后几秒内，够用。
+    ///
+    /// 为什么要送过来：闸门处只有平台无关的 `PlannerInput`，看不出这条消息当初
+    /// 走的是哪条路。而 §9.83 量出"12 条读数里 5 条落在采样器压根不适用的那些上"——
+    /// 那些读数**永远补不了**，等于把一半令牌花在了不可行动的地方。
+    ambient_kinds: Arc<StdMutex<AmbientKindCache>>,
     tool_turns: Arc<HostToolTurnRegistry>,
     // This is an invalidation marker only. Generated text is never cached.
     intrinsic_cache: Arc<Mutex<BoundedCache<ReplyScope, ()>>>,
@@ -4885,6 +4933,9 @@ impl KoviModelBackend {
             people: Arc::new(Mutex::new(BoundedRouteCache::new(FALLBACK_ROUTE_CAPACITY))),
             inbound_speakers: Arc::new(Mutex::new(BoundedCache::new(
                 CORE_INBOUND_SPEAKER_CAPACITY,
+            ))),
+            ambient_kinds: Arc::new(StdMutex::new(AmbientKindCache::new(
+                HOST_MESSAGE_CONTEXT_CAPACITY,
             ))),
             host_message_contexts: Arc::new(Mutex::new(HostMessageContextCache::new(
                 HOST_MESSAGE_CONTEXT_CAPACITY,
@@ -5349,6 +5400,28 @@ impl KoviModelBackend {
         if let Some(displaced) = displaced {
             ConversationCoordinator::abandon_incoming(displaced.admission).await;
         }
+    }
+
+    /// **记下这条消息当初是哪条规则挡下的**（宿主在提交事件时调）。
+    ///
+    /// 同步方法：写它的地方在宿主的异步函数里，读它的地方在同步的闸门钩子里，
+    /// 两边都不该因为它 await。
+    pub(crate) fn remember_ambient_kind(&self, message_id: MessageId, kind: Option<&'static str>) {
+        if let Ok(mut cache) = self.ambient_kinds.lock() {
+            cache.remember(message_id, kind);
+        }
+    }
+
+    /// 这一轮那条消息当初的采样结论（`None` = 采样器压根不适用）。
+    #[must_use]
+    pub(super) fn ambient_kind_of_event(
+        &self,
+        kind: &yunxi_core::WorldEventKind,
+    ) -> Option<&'static str> {
+        self.ambient_kinds
+            .lock()
+            .ok()
+            .and_then(|cache| cache.lookup(kind))
     }
 
     /// 某条入站消息的说话人（QQ 号）。工具回合的可见回复靠它回溯"在回谁"。
@@ -6783,6 +6856,14 @@ impl ModelBackend for KoviModelBackend {
         if !crate::yunxi::decision_shadow_ask::should_ask_for_event(input.event.kind(), false) {
             return;
         }
+        // **只问"采样器判过的那些"。** §9.83 量出：12 条读数里 5 条落在
+        // `ambient=-`（采样器压根不适用：指向别人、引用、纯图片、接续）上——
+        // 那些读数**永远补不了**（补交要求消息被留住，而留住要求有采样结论），
+        // 于是令牌被花在了不可行动的地方。问到它们不是错，是**不划算**：
+        // 令牌桶只有 2 条/小时，而这是唯一会被用掉的资源。
+        let Some(ambient_kind) = self.ambient_kind_of_event(input.event.kind()) else {
+            return;
+        };
         crate::yunxi::decision_shadow_ask::spawn_ask(
             crate::yunxi::decision_shadow_ask::ShadowAskChannel::AttentionGate,
             input.event.id(),
@@ -6791,6 +6872,9 @@ impl ModelBackend for KoviModelBackend {
                 &recent_turns_for_shadow(input),
                 current_message_text(input).as_deref(),
             ),
+            // 规则名直接进提问那一行：省掉"按 event_id 去入站日志里反查"那一步
+            // （§9.78 那条路仍然有效，两条互为印证）。
+            Some(ambient_kind),
         );
     }
 
@@ -9282,6 +9366,9 @@ impl ModelBackend for KoviModelBackend {
                             &recent_turns_for_shadow(input),
                             current_message_text(input).as_deref(),
                         ),
+                        // 第二道门不按采样规则分：走到这里就说明它进了规划器，
+                        // 规则名留给第一道门那条路（`ambient_kind_of_event`）。
+                        None,
                     );
                 }
             }
@@ -9593,6 +9680,63 @@ fn visible_reply_state_updates(event: &WorldEventKind) -> Vec<StateUpdateProposa
 
 #[cfg(test)]
 mod tests {
+
+    /// **采样器没参与的那些不许被记进去**，否则反事实提问会为"永远补不了"的读数花令牌。
+    ///
+    /// §9.83 量到的形状：12 条读数里 5 条落在 `ambient=-`（指向别人、引用、纯图片、接续）
+    /// ——它们可以被问，但补交要求消息被留住，而留住要求有采样结论。令牌桶只有 2 条/小时。
+    ///
+    /// 变异：`remember` 里把 `None` 也记成一个占位（例如 `kind.unwrap_or("unknown")`）⇒ 红。
+    #[test]
+    fn the_ambient_kind_cache_only_remembers_messages_the_sampler_judged() {
+        use super::AmbientKindCache;
+        use yunxi_core::{
+            MessageContent, MessageId, MessageReceivedEvent, WorldEvent, WorldEventKind,
+        };
+
+        let mut cache = AmbientKindCache::new(8);
+        let judged = MessageId::new();
+        let untouched = MessageId::new();
+        cache.remember(judged, Some("not_sampled"));
+        cache.remember(untouched, None);
+
+        let event_of = |message_id: MessageId| {
+            WorldEvent::message_received(
+                yunxi_core::EventPriority::Normal,
+                MessageReceivedEvent {
+                    message_id,
+                    conversation_id: yunxi_core::ConversationId::new(),
+                    sender: yunxi_core::PersonId::new(),
+                    content: MessageContent::text("嗯"),
+                    reply_to: None,
+                    timestamp: chrono::Utc::now(),
+                    conversation_kind: yunxi_core::ConversationKind::Group,
+                    addressed_to_agent: false,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: false,
+                },
+            )
+        };
+        assert_eq!(
+            cache.lookup(event_of(judged).kind()),
+            Some("not_sampled"),
+            "采样器判过的那条要查得到"
+        );
+        assert_eq!(
+            cache.lookup(event_of(untouched).kind()),
+            None,
+            "**采样器不适用的那条必须查不到**——不然它会白花一个令牌"
+        );
+        // 非消息事件（心跳、工具回执）一律查不到。
+        assert_eq!(
+            cache.lookup(&WorldEventKind::IdleTick),
+            None,
+            "心跳不是消息，没有采样结论"
+        );
+    }
     /// **她"此刻想到的几件事"那一段，用真生产者验一遍账本覆盖。**
     ///
     /// 为什么必须调真函数而不是拿常量拼一个夹具：夹具只能证明"这个常量在账本里"，

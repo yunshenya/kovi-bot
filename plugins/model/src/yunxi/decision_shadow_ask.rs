@@ -117,6 +117,7 @@ pub(crate) fn spawn_ask(
     channel: ShadowAskChannel,
     event_id: EventId,
     context: Vec<crate::model::BotMemory>,
+    rule: Option<&'static str>,
 ) {
     // **限额来自配置**（默认与老常量逐字相同）：测量精度与晋升吞吐都挂在它上面，
     // 而"问多勤"是花钱的——所以它该是一个可重载的配置，而不是写死的数（§9.82）。
@@ -131,8 +132,9 @@ pub(crate) fn spawn_ask(
     // （≈2 条/小时），一小时内就能看出留住那一步有没有在跑。
     let (retained, held) = crate::yunxi::bridge::shadow_promotion_snapshot();
     kovi::log::info!(
-        "决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?}；\
-         延后晋升已留住 {retained} 条候选（当前持有 {held} 条）"
+        "决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?} 规则={}；\
+         延后晋升已留住 {retained} 条候选（当前持有 {held} 条）",
+        rule.unwrap_or("-")
     );
     kovi::tokio::spawn(async move {
         let mut messages = context;
