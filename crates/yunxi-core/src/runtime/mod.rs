@@ -755,6 +755,11 @@ enum EventWait {
 }
 
 /// 迁移日志留几次。16 条足够回答"刚才那几条事件改了什么"，又不至于变成第二本账。
+/// **仅供测试**：有多少条事件因为标了"已经观察过"而跳过了减量（§9.87）。
+#[cfg(test)]
+static REPLAY_REDUCTIONS_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 const MAX_TRANSITION_LOG: usize = 16;
 
 #[derive(Debug)]
@@ -3647,7 +3652,10 @@ impl CognitiveRuntime {
                 ProcessingOutcome::Observed(_) => unreachable!("observed outcome matched above"),
             });
         };
-        let input = self.prepare_turn_input(planner_event.clone()).await?;
+        let already_observed = planner_event.already_observed();
+        let input = self
+            .prepare_turn_input(planner_event.clone(), !already_observed)
+            .await?;
         if matches!(
             planner_event.kind(),
             WorldEventKind::InteractionCuesObserved(_) | WorldEventKind::MessageInterpreted(_)
@@ -3826,7 +3834,10 @@ impl CognitiveRuntime {
                 feedback: Vec::new(),
             });
         }
-        let input = self.prepare_turn_input(planner_event.clone()).await?;
+        let already_observed = planner_event.already_observed();
+        let input = self
+            .prepare_turn_input(planner_event.clone(), !already_observed)
+            .await?;
         if matches!(
             planner_event.kind(),
             WorldEventKind::InteractionCuesObserved(_) | WorldEventKind::MessageInterpreted(_)
@@ -4377,9 +4388,15 @@ impl CognitiveRuntime {
         self.hydrate_planner_context(input).await
     }
 
+    /// 装配这一轮的模型输入。
+    ///
+    /// `observe` 为假时**只做读取与装配，不跑减量**——那是"这条消息已经进过感知层"
+    /// 的重放（`WorldEvent::already_observed`，给决策补交用）。少了这一步，
+    /// 同一条消息的情绪/关系增量会被记两遍（§9.87）。
     async fn prepare_turn_input(
         &mut self,
         event: WorldEvent,
+        observe: bool,
     ) -> Result<PlannerInput, PlannerError> {
         self.flush_prediction_affect().await;
         let mut input = self.planner_input_with_person_state(event).await;
@@ -4393,6 +4410,18 @@ impl CognitiveRuntime {
             input.affect,
             input.relation,
         );
+        if !observe {
+            // **重放**：这一条消息的观察已经发生过了。只保留读取到的状态
+            // （上面 `hydrate_person_state` 已经把它们填进 `input`），不跑减量、
+            // 也不记状态迁移——否则她会因为同一条消息对这个人的熟悉度涨两次。
+            //
+            // 测试专用计数：**"跳过"这件事本身要可观测**。否则这条分支只能靠
+            // "有没有多记一条迁移"来验，而减量的增量本来是条件性的（关系状态不存在时
+            // 一条都不记），于是用例会在"两条都没记"的情况下空过。
+            #[cfg(test)]
+            REPLAY_REDUCTIONS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(input);
+        }
         let mut reducer = crate::StateReducer::new(
             self.services.clone(),
             &mut self.cognitive,
@@ -4845,6 +4874,12 @@ impl CognitiveRuntime {
     /// 这是"一次 state transition 可以被观察"的对外接口：宿主自己决定往哪写
     /// （日志、后台面板、诊断命令）——core 没有日志依赖，也不该为这一件事引入一个。
     #[must_use]
+    /// **仅供测试**：有多少条事件因为"已经观察过"而跳过了减量。
+    #[cfg(test)]
+    pub(crate) fn replay_reductions_skipped() -> u64 {
+        REPLAY_REDUCTIONS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn recent_transitions(&self) -> Vec<String> {
         self.transition_log.iter().rev().cloned().collect()
     }
@@ -14004,7 +14039,7 @@ mod tests {
         // 走生产上同一段装配：路由那一段 + 上下文水合那一段（离线念头是在后一段里
         // 按归属并进来的）。
         let input = runtime
-            .prepare_turn_input(direct_message(conversation_id, PersonId::new()))
+            .prepare_turn_input(direct_message(conversation_id, PersonId::new()), true)
             .await
             .expect("turn input");
         let input = runtime.hydrate_planner_context(input).await;
@@ -17820,6 +17855,62 @@ mod tests {
         }
     }
 
+    /// **重放的事件不许再跑一遍减量。**
+    ///
+    /// 决策补交（`promote_shadow_candidate`）是把一条**已经作为观察进过感知层**的
+    /// 消息重新提交上来；`prepare_turn_input` 里的 `reducer.observe_interaction`
+    /// 会把情绪与关系的增量再记一遍——那是"她对这个人的熟悉度涨两次"（§9.87）。
+    ///
+    /// 判据用**测试专用计数**而不是"有没有多记一条迁移"：减量的增量是**条件性**的
+    /// （关系状态不存在时一条都不记），拿迁移条数当判据会在"两条都没记"时空过——
+    /// 那是本仓库反复抓到的假测试形状。
+    ///
+    /// 变异：把 `prepare_turn_input` 里那道 `if !observe { … }` 删掉 ⇒ 红。
+    #[tokio::test]
+    async fn a_replayed_event_does_not_re_run_the_state_reducer() {
+        let conversation_id = ConversationId::new();
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let (model, _calls, _seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+
+        let before = CognitiveRuntime::replay_reductions_skipped();
+        // ① 正常一条：走减量，计数不动。
+        runtime
+            .process_event_with_planner_and_actions(
+                quiet_group_message(conversation_id, PersonId::new(), "第一条"),
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        assert_eq!(
+            CognitiveRuntime::replay_reductions_skipped(),
+            before,
+            "没标记的事件照常走减量"
+        );
+
+        // ② 标成"已经观察过"：跳过减量，而且这一轮照样跑完。
+        let replayed =
+            quiet_group_message(conversation_id, PersonId::new(), "第二条").mark_already_observed();
+        runtime
+            .process_event_with_planner_and_actions(
+                replayed,
+                &ActionArbiter::new(ActionArbiterConfig::default()),
+                &FakeActionPort,
+            )
+            .await
+            .expect("the turn itself must not fail");
+        assert_eq!(
+            CognitiveRuntime::replay_reductions_skipped(),
+            before + 1,
+            "标了 already_observed 的那条必须跳过减量"
+        );
+    }
+
     /// **第一道门挡下的可开口回合，要报给规划器那一侧。**
     ///
     /// 第 3 步的反事实读数（"她本来会不会开口"）挂在这条通知上：**门有十几处，
@@ -18061,7 +18152,7 @@ mod tests {
                     .expect("runtime");
             let event = direct_message(conversation, person);
             runtime
-                .prepare_turn_input(event.clone())
+                .prepare_turn_input(event.clone(), true)
                 .await
                 .expect("turn");
             let projected_affect = AffectState {
@@ -18135,7 +18226,7 @@ mod tests {
             )
             .expect("runtime");
             runtime
-                .prepare_turn_input(direct_message(ConversationId::new(), person))
+                .prepare_turn_input(direct_message(ConversationId::new(), person), true)
                 .await
                 .expect("turn");
             let before = (

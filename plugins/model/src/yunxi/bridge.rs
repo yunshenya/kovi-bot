@@ -620,6 +620,8 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
     // **补交的是一条"候选"，不是一条"必须回"**：给 Core 决策权，正文仍由它决定。
     promoted.visible_reply_allowed = true;
     promoted.planner_attention_requested = true;
+    // **已经观察过**：这条消息当初作为观察进过感知层，减量不能跑第二遍（§9.87）。
+    promoted.already_observed = true;
     // 入站许可（`incoming_admission`）已经被第一次提交消费掉了，补交不能再带一份。
     promoted.incoming_admission = None;
     entry
@@ -2909,6 +2911,9 @@ struct InboundMessage {
     /// Ambient group turns set this only when the local sampler has decided
     /// that Core may spend a model turn evaluating a possible interjection.
     planner_attention_requested: bool,
+    /// **这一条是"已经观察过"的补交**（§9.87）：Core 那边只重跑决策，
+    /// 不再跑一次减量——否则同一条消息的情绪/关系增量会记两遍。
+    already_observed: bool,
     /// 这一条进/没进采样的**原因短名**（`AmbientDecision::kind()`）。
     ///
     /// 只用来落一行诊断日志：第 3 步的反事实读数要"逐条可解释"，
@@ -2979,6 +2984,7 @@ impl InboundMessage {
             stop_requested: false,
             planner_attention_requested,
             ambient_kind,
+            already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
             text,
@@ -3019,6 +3025,7 @@ impl InboundMessage {
             stop_requested: false,
             planner_attention_requested: true,
             ambient_kind: None,
+            already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
             text,
@@ -3074,6 +3081,7 @@ impl InboundMessage {
             explicit_request: false,
             stop_requested: false,
             planner_attention_requested: false,
+            already_observed: false,
             // **接续不是"采样器不适用"，它是一条独立的手写规则**：她正在跟这个人对话、
             // 对方既没 @ 也没引用 ⇒ 直接按"对她说"处理（§9.72 那张表里没有它，
             // 因为它压根不在采样器里）。给它一个名字，"哪条规则决定了这一轮"才数得出来。
@@ -5050,6 +5058,13 @@ async fn resolve_and_submit_inner(
         effective_addressed,
         recent_agent_reply,
     ));
+    // **补交的重放要带上"已经观察过"**（§9.87）：这条消息作为观察已经进过一次
+    // 感知层，Core 那边不能再跑一次减量——否则同一条消息的情绪/关系增量记两遍。
+    let event = if message.already_observed {
+        event.mark_already_observed()
+    } else {
+        event
+    };
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
@@ -6322,6 +6337,7 @@ mod tests {
             explicit_request: false,
             stop_requested: false,
             ambient_kind: None,
+            already_observed: false,
             planner_attention_requested: addressed_to_agent,
             incoming_admission: None,
             sender_is_admin: false,
@@ -6678,6 +6694,11 @@ mod tests {
                     "开关开着、还新鲜、没答过、有预算 ⇒ 应该补交"
                 );
                 let promoted = take_message(&mut receiver);
+                assert!(
+                    promoted.already_observed,
+                    "补交那条必须标成**已经观察过**（§9.87）：不标就会把同一条消息的\
+                     情绪/关系增量记两遍"
+                );
                 assert!(
                     promoted.planner_attention_requested,
                     "补交出去的是**候选**：要给 Core 决策权，否则等于白补"

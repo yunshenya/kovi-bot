@@ -1334,6 +1334,16 @@ pub struct WorldEvent {
     /// alter the contract while derived tool-result events retain it.
     #[serde(skip)]
     requested_message_count: Option<u8>,
+    /// **这条事件是不是"已经进过感知层"的一次重放。**
+    ///
+    /// 给"决策补交"用（`plugins/model` 的 `promote_shadow_candidate`）：被门挡下的
+    /// 一条消息本来已经作为观察进过一次感知层（工作记忆、情绪与关系的减量都在
+    /// `prepare_turn_input` 里跑过），补交时**不能把这些增量再记一遍**。
+    ///
+    /// 与 `actor` / `requested_message_count` 同类：**进程内的信封标记**，
+    /// 线上输入不可能铸造它（`serde(skip)`），所以平台侧伪造不了。
+    #[serde(skip)]
+    already_observed: bool,
     /// Trusted request-level preference for how tool result follow-ups should
     /// be delivered. It follows the causal chain but cannot be set by wire
     /// input.
@@ -1369,10 +1379,25 @@ impl WorldEvent {
             kind,
             actor: None,
             source_message_id: None,
+            already_observed: false,
             requested_message_count: None,
             tool_notification_policy: None,
             interpretation: None,
         }
+    }
+
+    /// **这条事件是"已经观察过"的重放**（见 `already_observed` 字段）。
+    #[must_use]
+    pub const fn already_observed(&self) -> bool {
+        self.already_observed
+    }
+
+    /// 把这条事件标成"已经观察过"：感知层只更新注意力与工作记忆的**读取**，
+    /// 不再跑一次减量。
+    #[must_use]
+    pub fn mark_already_observed(mut self) -> Self {
+        self.already_observed = true;
+        self
     }
 
     #[must_use]
@@ -1408,6 +1433,9 @@ impl WorldEvent {
             kind,
             actor: None,
             source_message_id: parent.source_message_id(),
+            // **派生事件默认是"没观察过"**：工具结果、动作回执都是新的事实，
+            // 该走自己的减量。只有宿主显式标记的补交才是重放。
+            already_observed: false,
             requested_message_count: parent.requested_message_count,
             tool_notification_policy: parent.tool_notification_policy(),
             // 派生事件不是那条入站消息本身：它有自己的种类，把它爹的解释结果一起
