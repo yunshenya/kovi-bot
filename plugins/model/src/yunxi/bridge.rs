@@ -6433,6 +6433,142 @@ mod tests {
             });
     }
 
+    /// **延后晋升那条管子整条走一遍**：留候选 → 登记表反查 → 补交回队列。
+    ///
+    /// 纯判据用例只盯 `should_promote`；真正会出错的是**管子**——谁被留住、
+    /// 按什么键留、补交出去的那条长什么样。开关长期默认关，所以这条管子在生产上
+    /// **一次都没跑过**：没有这条用例，第一次打开就是它的第一次运行。
+    ///
+    /// 变异：
+    /// ① 把 `retain_shadow_promotion(&self.ingress, &message)` 从 `try_enqueue` 里删掉
+    ///    ⇒ 红（补不出去）；
+    /// ② 补交那份的 `planner_attention_requested` 改回 `false` ⇒ 红
+    ///    （补出去的是一条"只观察"，等于白补）。
+    #[test]
+    fn a_blocked_message_can_be_promoted_back_into_the_ingress_queue() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        crate::config::install(
+            crate::config::validate_candidate(
+                "[group_interjection]\npromote_shadow_candidates = \"all\"\n",
+            )
+            .expect("候选配置应合法"),
+        )
+        .expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (runtime_handle, _core_runtime) =
+                    yunxi_core::CognitiveRuntime::new(RuntimeConfig::default())
+                        .expect("valid runtime");
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let (api_tx, _api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+                let bridge = CoreBridge {
+                    ingress,
+                    runtime: runtime_handle,
+                    action_arbiter: Some(Arc::new(ActionArbiter::new(
+                        ActionArbiterConfig::default()
+                            .with_capabilities(EnvironmentCapabilities::all())
+                            .with_execution_timer(ExecutionTimer::Declared),
+                    ))),
+                    action_port: Some(Arc::new(BlockingActionPort {
+                        conversation_id: ConversationId::new(),
+                        calls: AtomicUsize::new(0),
+                        entered: Notify::new(),
+                        release: Notify::new(),
+                    }) as Arc<dyn ActionPort>),
+                    blocked_users: Arc::new(StdMutex::new(HashSet::new())),
+                    blocked_groups: Arc::new(StdMutex::new(HashSet::new())),
+                    private_handler_gates: Arc::new(super::PrivateHandlerGateRegistry::new(4)),
+                    group_handler_gates: Arc::new(super::PrivateHandlerGateRegistry::new(4)),
+                    ambient_attention: Arc::new(StdMutex::new(
+                        super::AmbientAttentionRegistry::new(),
+                    )),
+                    familiarity: Arc::new(StdMutex::new(super::FamiliarityCache::default())),
+                };
+
+                // 被"骰子没抽中"挡下的一条：观察副本 + 有采样结论。
+                let group_event = kovi::event::GroupMsgEvent {
+                    time: 0,
+                    self_id: 1_000,
+                    post_type: kovi::event::PostType::Message,
+                    message_type: "group".to_string(),
+                    sub_type: "normal".to_string(),
+                    message: Message::from("青蛙好啊"),
+                    message_id: 456_789,
+                    group_id: 987_654,
+                    user_id: 456,
+                    anonymous: None,
+                    raw_message: "青蛙好啊".to_string(),
+                    font: 0,
+                    sender: kovi::event::Sender {
+                        user_id: 456,
+                        nickname: Some("测试用户".to_string()),
+                        card: None,
+                        sex: None,
+                        age: None,
+                        area: None,
+                        level: None,
+                        role: None,
+                        title: None,
+                    },
+                    text: Some("青蛙好啊".to_string()),
+                    human_text: "青蛙好啊".to_string(),
+                    original_json: json!({}),
+                    api_tx: api_tx.clone(),
+                };
+                let mut message =
+                    InboundMessage::from_group(&group_event, false, Some("not_sampled"))
+                        .expect("这条消息应能构造");
+                message.visible_reply_allowed = false;
+                let reply_scope = message.address.reply_scope();
+                assert_eq!(
+                    bridge.try_enqueue(message),
+                    EnqueueOutcome::Accepted,
+                    "第一次仍然照常进队列"
+                );
+                // 队列里流的是 `IngressCommand`（消息只是其中一种），取的时候要拆开。
+                let take_message = |receiver: &mut mpsc::Receiver<super::IngressCommand>| {
+                    match receiver.try_recv() {
+                        Ok(super::IngressCommand::Message(message)) => message,
+                        // `IngressCommand` 不是 `Debug`（里面装着 oneshot），所以只说结论。
+                        Ok(_) => panic!("期望一条入站消息，拿到的是别的命令"),
+                        Err(error) => panic!("队列里没有东西：{error}"),
+                    }
+                };
+                let first = take_message(&mut receiver);
+                assert!(!first.planner_attention_requested, "拦下时不给决策权");
+
+                // 补交要靠"EventId → 平台消息号"那张登记表（入站时写的），这里补上。
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                crate::model::remember_core_turn_sources(event_id, reply_scope, vec![456_789])
+                    .await;
+
+                assert!(
+                    super::promote_shadow_candidate(event_id).await,
+                    "开关开着、还新鲜、没答过、有预算 ⇒ 应该补交"
+                );
+                let promoted = take_message(&mut receiver);
+                assert!(
+                    promoted.planner_attention_requested,
+                    "补交出去的是**候选**：要给 Core 决策权，否则等于白补"
+                );
+                assert!(promoted.visible_reply_allowed, "补交的那条允许可见回复");
+                assert!(
+                    promoted.incoming_admission.is_none(),
+                    "入站许可已被第一次提交消费掉，补交不能再带一份"
+                );
+                // **同一条只能补一次**：候选已经被取走，再问就什么都没有了。
+                assert!(
+                    !super::promote_shadow_candidate(event_id).await,
+                    "补过的不该再补一次"
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     /// **延后晋升的判据：只有"开着、还新鲜、她没在追话"才补。**
     ///
     /// 变异：每一条去掉一个 ⇒ 红（见 `should_promote` 的注释）。
