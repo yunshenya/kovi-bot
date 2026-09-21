@@ -6238,6 +6238,29 @@ mod tests {
             });
     }
 
+    /// **接续那条手写规则也要有名字。**
+    ///
+    /// 她正在跟这个人对话、对方又没 @ 也没引用 ⇒ 直接按"对她说"处理。这条规则
+    /// **不在采样器里**（§9.72 那张表因此没有它），第一版让它落成 `ambient=-`，
+    /// 而真机上 `-` 占了七成——"哪条规则决定了这一轮"就数不出来了。
+    ///
+    /// 变异：把 `ambient_kind: Some("continuation")` 改回 `None` ⇒ 这条红。
+    #[test]
+    fn a_continuation_carries_its_own_rule_name() {
+        let message = InboundMessage::from_continuation(
+            987_654,
+            456,
+            "接着说".to_owned(),
+            Some(123),
+            Vec::new(),
+            crate::yunxi::memory_writeback::SenderNames::from_raw(Some("小猫"), None),
+            chrono::Utc::now(),
+        )
+        .expect("接续消息应能构造");
+        assert_eq!(message.ambient_kind, Some("continuation"));
+        assert!(message.continuation_to_agent, "接续标记本身不变");
+    }
+
     /// **采样结论跟着消息一路走到入站日志。**
     ///
     /// 第 3 步的反事实读数按 `event_id` 落库，而"这一条当时是被哪条规则挡下的"
