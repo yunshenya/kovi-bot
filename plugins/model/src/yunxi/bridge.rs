@@ -344,8 +344,17 @@ const MAX_SHADOW_PROMOTIONS: usize = 32;
 const SHADOW_PROMOTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct ShadowPromotion {
-    /// 平台消息号：答案回来时按 `EventId → 平台消息号` 反查（`recall` 那张登记表）。
+    /// 平台消息号：留住时就有（它本来就在入站消息上）。
     external_message_id: i32,
+    /// **这条消息对应的 `EventId`**（见 `stamp_shadow_promotion_event`）。
+    ///
+    /// 留住发生在 `try_enqueue`（那时还没有事件），而答案回来时手上只有 `EventId`
+    /// ——所以事件一铸出来就回来盖上这一格。**不能改成"答案回来时按 `EventId`
+    /// 反查平台号"**：那张登记表（`recall::CORE_TURN_SOURCES`）在**回合结束时会被
+    /// 取走**，而旁路提问要 1~2 秒才回来，回合早就结束了——2026-09-22 真机两条
+    /// 读数都是这个下场（`反查不到平台消息号（补不了）`），也就是说
+    /// **`dice` 打开之后一条都补不出去，症状正是"开关开了却什么都没发生"**。
+    event_id: Option<yunxi_core::EventId>,
     retained_at: std::time::Instant,
     group_id: i64,
     ingress: mpsc::Sender<IngressCommand>,
@@ -391,8 +400,6 @@ pub(crate) fn shadow_promotion_snapshot() -> (u64, usize) {
 pub(crate) struct PromotionTally {
     /// 她本来就不会开口（`would_stay_silent` 那 12/13）⇒ 没什么可补的，只做链路体检。
     pub(crate) not_diverged: u64,
-    /// 有分歧，但按事件 id 反查不到平台消息号（链子第一段断了）。
-    pub(crate) no_message_id: u64,
     /// 有分歧，但保留队列里没有这条原消息（链子第二段断了：多半是没被留住）。
     pub(crate) queue_miss: u64,
     /// 档位不允许补这条规则挡下的（`dice` 档下 `not_sampled` 以外的都落这里；
@@ -412,9 +419,8 @@ impl PromotionTally {
     pub(crate) fn describe(&self) -> String {
         format!(
             "晋升账本（本进程）：读到分歧 {} 条——补交 {}／档位挡下 {}／事实挡下 {}／\
-             反查不到号 {}／没留住 {}／投递失败 {}；另有 {} 条读数\"她本就不开口\"",
-            self.no_message_id
-                + self.queue_miss
+             没留住 {}／投递失败 {}；另有 {} 条读数\"她本就不开口\"",
+            self.queue_miss
                 + self.scope_blocked
                 + self.fact_blocked
                 + self.send_failed
@@ -422,7 +428,6 @@ impl PromotionTally {
             self.promoted,
             self.scope_blocked,
             self.fact_blocked,
-            self.no_message_id,
             self.queue_miss,
             self.send_failed,
             self.not_diverged,
@@ -446,7 +451,6 @@ fn bump_promotion(pick: impl FnOnce(&mut PromotionTally) -> &mut u64) {
 
 static PROMOTION_TALLY: StdMutex<PromotionTally> = StdMutex::new(PromotionTally {
     not_diverged: 0,
-    no_message_id: 0,
     queue_miss: 0,
     scope_blocked: 0,
     fact_blocked: 0,
@@ -624,17 +628,73 @@ fn take_promoted_turn(event_id: yunxi_core::EventId) -> bool {
 /// 给"这一条读数本来就不会开口"那一支做链路体检用：查不到就说明留住那一步没覆盖到它
 /// （例如未点名的纯图片没有采样结论），而那种洞只有在打开开关之后才会变成
 /// "说好的补交没发生"。
+/// **事件一铸出来就回来盖上事件号**（留住发生在入队那一刻，那时还没有事件）。
+///
+/// 为什么必须有这一步：旁路提问的答案按 `EventId` 回来，而保留队列按平台消息号存。
+/// 两者之间**不能**去借 `recall::CORE_TURN_SOURCES` 那张登记表——它在回合结束时
+/// 会被 `take_core_turn_sources` 取走，而提问要 1~2 秒才回来。2026-09-22 真机
+/// 两条读数都是这个下场（`这条读数反查不到平台消息号（补不了）`），
+/// 也就是 **`dice` 打开之后一条都补不出去**——症状"开关开了却什么都没发生"。
+///
+/// 这一步在事件提交时跑，**一定早于**闸门上的那次提问（提问发生在规划阶段），
+/// 所以这场竞态从结构上没有了。
+///
+/// 没留住的消息（没采样结论、不是群观察副本）在这里是**空操作**：读数回来时会
+/// 记进"没留住"那一格，而不是被静默丢掉。
+fn stamp_shadow_promotion_event(external_message_id: i32, event_id: yunxi_core::EventId) {
+    let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+        return;
+    };
+    let Some(queue) = slot.as_mut() else {
+        return;
+    };
+    if let Some(entry) = queue
+        .iter_mut()
+        .find(|entry| entry.external_message_id == external_message_id)
+    {
+        entry.event_id = Some(event_id);
+    }
+}
+
+/// **这一轮的"号"一次登记齐**：给留住的那条盖上事件号 ＋ 登记源消息。
+///
+/// 为什么合成一处：两件事都要求"事件刚铸出来"这个时机，而它们各自无声——
+/// 少登记源消息的症状是"撤回联动失灵"，少盖号那一边的症状是
+/// **"开关打开了一条都补不出去"且不报任何错**（2026-09-22 真机坐实）。
+/// 分开写就有漏掉一边的可能，而**漏掉哪一边都不会让测试变红**：
+/// 用例若自己分别调用这两个函数，它测的就只是"两个函数各自能跑"，
+/// 而不是"生产那一步真的登记了"——我跑变异时正是这样：把生产调用删掉，
+/// 三条用例全绿。
+pub(crate) async fn register_turn_sources(
+    event_id: yunxi_core::EventId,
+    scope: crate::model::ReplyScope,
+    external_message_id: i32,
+) {
+    stamp_shadow_promotion_event(external_message_id, event_id);
+    crate::model::remember_core_turn_sources(event_id, scope, vec![external_message_id]).await;
+}
+
+/// 按事件号取出留住的那条（**取走**）——补交用它，不再反查平台号。
+fn take_shadow_promotion_for_event(event_id: yunxi_core::EventId) -> Option<ShadowPromotion> {
+    let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+        return None;
+    };
+    let queue = slot.as_mut()?;
+    let index = queue
+        .iter()
+        .position(|entry| entry.event_id == Some(event_id))?;
+    queue.remove(index)
+}
+
+/// 队列里有没有这条读数对应的候选（**只查不取**，链路体检用）。
 #[must_use]
-fn shadow_promotion_present(external_message_id: i32) -> bool {
+fn shadow_promotion_present_for_event(event_id: yunxi_core::EventId) -> bool {
     SHADOW_PROMOTIONS
         .lock()
         .ok()
         .and_then(|slot| {
-            slot.as_ref().map(|queue| {
-                queue
-                    .iter()
-                    .any(|entry| entry.external_message_id == external_message_id)
-            })
+            slot.as_ref()
+                .map(|queue| queue.iter().any(|entry| entry.event_id == Some(event_id)))
         })
         .unwrap_or(false)
 }
@@ -668,6 +728,9 @@ fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &Inb
     let queue = slot.get_or_insert_with(std::collections::VecDeque::new);
     SHADOW_RETENTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     queue.push_back(ShadowPromotion {
+        // 事件还没铸出来（留住发生在入队那一刻），盖上它的是
+        // `stamp_shadow_promotion_event`——那一步在事件提交时跑。
+        event_id: None,
         external_message_id,
         retained_at: std::time::Instant::now(),
         group_id,
@@ -699,26 +762,22 @@ pub(crate) async fn note_shadow_reading(event_id: yunxi_core::EventId, decision:
 /// 真正判"要不要补交"的那一段。`would_speak` 为假时只做链路体检，不补。
 async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bool) -> bool {
     let scope = crate::config::promote_shadow_candidates_scope();
-    // 登记表是 tokio 互斥锁保护的，所以这一条必须是 async——**不能**在运行时里
-    // `block_on` 它（那会 panic：Cannot start a runtime from within a runtime）。
-    let message_ids = crate::model::core_turn_message_ids(event_id).await;
-    // 登记表里存的是 Core 侧的 `i32` 平台消息号；保留那一侧也按 `i32` 存。
-    let Some(external_message_id) = message_ids.first().copied() else {
-        bump_promotion(|tally| &mut tally.no_message_id);
-        kovi::log::info!(
-            "决策 shadow 延后晋升：这条读数反查不到平台消息号（补不了）：event_id={event_id}"
-        );
-        return false;
-    };
+    // **按事件号找留住的那条**（`stamp_shadow_promotion_event` 在事件提交时盖的号）。
+    //
+    // 以前这里是"按 `EventId` 去 `recall` 那张登记表反查平台消息号"，而那张表
+    // **在回合结束就被取走**——提问要 1~2 秒才回来，回合早就结束了，
+    // 于是这条链子在真机上一次都走不通（2026-09-22 两条读数的日志
+    // `反查不到平台消息号（补不了）` 就是它）。现在两边的号都在同一处登记，
+    // 竞态从结构上没有了。**那一步是 async 的，这里不再需要任何 await 前的查询。**
     if !would_speak {
         // **她本来就不会开口 ⇒ 没什么可补的。** 但链路体检照样做一遍：
-        // 确认"反查得到平台号 + 队列里还有这条原消息"这两段还在（只查不取，
-        // 取了就会让后面真的分歧时找不到它）。绝大多数读数是这一支（真机 11:1），
+        // 确认"这条读数的候选还在队列里"（只查不取，取了就会让后面真的分歧时
+        // 找不到它）。绝大多数读数是这一支（真机 11:1），
         // 所以这里**刻意不打成功日志**，只在查不到时说一句。
-        if !shadow_promotion_present(external_message_id) {
+        if !shadow_promotion_present_for_event(event_id) {
             bump_promotion(|tally| &mut tally.queue_miss);
             kovi::log::info!(
-                "决策 shadow 延后晋升：保留队列里没有这条消息（多半是没被留住）：event_id={event_id}"
+                "决策 shadow 延后晋升：保留队列里没有这条读数对应的消息（多半是没被留住）：event_id={event_id}"
             );
         }
         bump_promotion(|tally| &mut tally.not_diverged);
@@ -727,21 +786,7 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
     // **锁在这一段里就放掉**：下面要 await（两个 tokio 锁保护的账），
     // 而 `std::sync::MutexGuard` 跨 await 会让整个 future 不再是 `Send`
     // ——`spawn_ask` 里那个 spawn 会直接编译不过（第一版就是这么被挡下的）。
-    let entry = {
-        let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
-            return false;
-        };
-        let Some(queue) = slot.as_mut() else {
-            return false;
-        };
-        let Some(index) = queue
-            .iter()
-            .position(|entry| entry.external_message_id == external_message_id)
-        else {
-            return false;
-        };
-        queue.remove(index)
-    };
+    let entry = take_shadow_promotion_for_event(event_id);
     let Some(entry) = entry else {
         // 走到这里说明这条消息**没被留住**（例如未点名的纯图片：采样器不适用，
         // 也就没有采样结论，因此不进保留队列）。它不影响读数，但会影响"打开开关之后
@@ -5334,8 +5379,13 @@ async fn resolve_and_submit_inner(
         .external_message_id
         .and_then(|value| i32::try_from(value).ok())
     {
-        crate::model::remember_core_turn_sources(event_id, reply_scope, vec![external_message_id])
-            .await;
+        // **两个号一次登记齐**（`register_turn_sources`，见它的说明）。
+        //
+        // 时机很关键：必须在这儿——事件刚铸出来、**规划还没开始**——因为闸门上的
+        // 那次旁路提问就发生在规划阶段，而它的答案要按 `EventId` 找回来补交。
+        // 以前那一步靠下面这张登记表反查，而它在回合结束就被取走，提问 1~2 秒才
+        // 回来 ⇒ 永远反查不到（真机日志坐实）。号在这里一次写死，后面谁也不用再查。
+        register_turn_sources(event_id, reply_scope, external_message_id).await;
     }
     let admission = match submit_runtime_with_timeout(runtime, event, CORE_RUNTIME_SUBMIT_TIMEOUT)
         .await
@@ -6871,10 +6921,11 @@ mod tests {
                 let first = take_message(&mut receiver);
                 assert!(!first.planner_attention_requested, "拦下时不给决策权");
 
-                // 补交要靠"EventId → 平台消息号"那张登记表（入站时写的），这里补上。
+                // 补交要找的是**留住的那条**：生产上事件一铸出来就盖上事件号
+                // （`submit_inbound`），这里照做。源消息登记也照旧——
+                // 它是给撤回联动用的，不再是补交的依据。
                 let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
-                crate::model::remember_core_turn_sources(event_id, reply_scope, vec![456_789])
-                    .await;
+                super::register_turn_sources(event_id, reply_scope, 456_789).await;
 
                 // **"她本来就不会开口"这一条不许补**（真机里它是绝大多数读数，
                 // 11:1）。少了这一道，`would_stay_silent` 也会去补一句——那不是
@@ -6928,6 +6979,73 @@ mod tests {
         crate::config::install(previous).expect("应还原配置");
     }
 
+    /// **回合结束之后读数才回来，补交照样要成功**（2026-09-22 真机抓到的那个洞）。
+    ///
+    /// 这条链子的时序在生产上是这样的：
+    ///
+    /// ```text
+    /// 入队（留住候选）→ 铸事件（盖事件号）→ 规划：闸门挡下 ⇒ 旁路提问（1~2 秒）
+    ///                                      → 回合结束：**取走源消息登记**
+    ///                                      → 答案回来：按 EventId 找回候选
+    /// ```
+    ///
+    /// 第一版在最后一步"按 `EventId` 去 `recall` 那张登记表反查平台消息号"——
+    /// 而那张表在**上一步就被取走了**。真机日志坐实了这件事：22:36:24 与 22:53:38
+    /// 两条读数都是 `这条读数反查不到平台消息号（补不了）`，也就是说
+    /// **打开 dice 之后一条都补不出去**，症状正是"开关开了却什么都没发生"。
+    ///
+    /// 这条用例把那个时序原样摆出来：登记源消息 → **取走它**（回合结束）→
+    /// 再让读数回来。判据是"必须补出去"。
+    ///
+    /// 变异：把 `stamp_shadow_promotion_event(...)` 从事件提交那一步删掉 ⇒ 这条红
+    ///（`take_shadow_promotion_for_event` 找不到人）。
+    #[test]
+    fn a_reading_survives_the_turn_that_owns_it() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("all");
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let mut message = inbound(ConversationAddress::Group { group_id: 333_333 }, false);
+                message.visible_reply_allowed = false;
+                message.ambient_kind = Some("not_sampled");
+                message.external_message_id = Some(903);
+                let scope = message.address.reply_scope();
+                // 入队那一刻留住候选（那时还没有事件，所以事件号是空的）。
+                super::retain_shadow_promotion(&ingress, &message);
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                // 铸事件那一步：盖上事件号，并按老规矩登记源消息……
+                super::register_turn_sources(event_id, scope, 903).await;
+                // ……然后**回合结束，登记被取走**（这正是生产上发生的事）。
+                assert!(
+                    crate::model::take_core_turn_sources(event_id)
+                        .await
+                        .is_some(),
+                    "夹具前提：回合结束时登记确实会被取走"
+                );
+
+                assert!(
+                    super::note_shadow_reading(event_id, "would_speak").await,
+                    "**回合结束了，补交仍然要成功**——它只依赖自己盖的那个号"
+                );
+                let promoted = match receiver.try_recv() {
+                    Ok(super::IngressCommand::Message(message)) => message,
+                    Ok(_) => panic!("期望一条入站消息"),
+                    Err(error) => panic!("该补却没补：{error}"),
+                };
+                assert_eq!(promoted.external_message_id, Some(903));
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     /// **线上此刻那一档（`dice`）在真链子上确实只补骰子没抽中的那些。**
     ///
     /// 为什么单开一条：上面那条端到端用例用的是 `all` 档，而 `all` 档下
@@ -6970,18 +7088,12 @@ mod tests {
                 super::retain_shadow_promotion(&ingress, &short);
                 let dropped_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
                 let short_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
-                crate::model::remember_core_turn_sources(
-                    dropped_event,
-                    dropped.address.reply_scope(),
-                    vec![901],
-                )
-                .await;
-                crate::model::remember_core_turn_sources(
-                    short_event,
-                    short.address.reply_scope(),
-                    vec![902],
-                )
-                .await;
+                // **生产时序**：事件铸出来时盖上号（`submit_inbound` 那一步），
+                // 源消息登记照旧（撤回联动还要用）。两条都要，缺了盖号那一步
+                // 就是 2026-09-22 真机上那个洞。
+                super::register_turn_sources(dropped_event, dropped.address.reply_scope(), 901)
+                    .await;
+                super::register_turn_sources(short_event, short.address.reply_scope(), 902).await;
 
                 assert!(
                     super::note_shadow_reading(dropped_event, "would_speak").await,
@@ -7164,12 +7276,7 @@ mod tests {
                 message.ambient_kind = Some("not_sampled");
                 message.external_message_id = Some(789);
                 super::retain_shadow_promotion(&ingress, &message);
-                crate::model::remember_core_turn_sources(
-                    event_id,
-                    address.reply_scope(),
-                    vec![789],
-                )
-                .await;
+                super::register_turn_sources(event_id, address.reply_scope(), 789).await;
                 assert!(
                     !super::note_shadow_reading(event_id, "would_speak").await,
                     "开关是 off，干跑不该补"
@@ -7204,7 +7311,6 @@ mod tests {
     fn the_promotion_ledger_names_every_stage_it_died_at() {
         let tally = super::PromotionTally {
             not_diverged: 11,
-            no_message_id: 1,
             queue_miss: 2,
             scope_blocked: 3,
             fact_blocked: 4,
@@ -7213,11 +7319,11 @@ mod tests {
         };
         let text = tally.describe();
         for stage in [
-            "读到分歧 21 条",
+            // 五格 + "她本就不开口"：求和要**含每一格**（漏一格这个数就偏小）。
+            "读到分歧 20 条",
             "补交 6",
             "档位挡下 3",
             "事实挡下 4",
-            "反查不到号 1",
             "没留住 2",
             "投递失败 5",
             "11 条读数",
