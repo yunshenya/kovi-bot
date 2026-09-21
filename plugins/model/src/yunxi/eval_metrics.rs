@@ -296,26 +296,46 @@ fn count_leaks(replies: &[String]) -> usize {
         .count()
 }
 
-/// 一条抽样框：注意处置 × 选中动作 → 条数。人按它去标那三条要人判的指标。
+/// 一条抽样框：事件类型 × 注意处置 × 选中动作 → 条数。人按它去标那三条要人判的指标。
+///
+/// # 为什么必须带上事件类型
+///
+/// 2026-09-21 第一次拿真数据看这一格：近 7 天 `must_handle × silent = 12`，
+/// 看着正是"该接没接"的候选。逐行打开之后——**12 条全部是 `message_interpreted`**
+/// （宿主晚到的解释结果），而基线对这类事件的判据本来就是**沉默**。
+/// 也就是说那 12 条一条都不是"她选择不说"，它们是**按定义不会说话的记录性事件**。
+///
+/// 拿它去请人标注，等于让人标 12 条假样本。所以抽样框要按
+/// [`yunxi_core::EventType::may_produce_a_visible_reply`] 先筛掉那一类，
+/// 而那句判据与 `baseline_disposition` 有一张对拍表钉着（`yunxi-core` 里那条用例）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LabelFrame {
+    pub event_type: String,
     pub attention: String,
     pub chosen_action: String,
     pub count: i64,
+    /// 这一行的 `attention_reason`（`stop_requested` / `explicit_request` 这类）。
+    /// 人判的时候先看它：被叫停了还沉默是**对的**，那不是"该接没接"。
+    pub reason: String,
 }
 
 impl LabelFrame {
-    /// 一行人读摘要：`must_handle×silent=12`。
+    /// 一行人读摘要：`must_handle×silent=12`（被叫停的单独标出来）。
     #[must_use]
     pub(crate) fn describe_all(frames: &[Self]) -> String {
         if frames.is_empty() {
-            return "（窗口里没有回合，抽样框是空的）".to_owned();
+            return "（窗口里没有可说话的回合，抽样框是空的）".to_owned();
         }
         frames
             .iter()
             .map(|frame| {
+                let stopped = if frame.reason == "stop_requested" {
+                    "（被叫停）"
+                } else {
+                    ""
+                };
                 format!(
-                    "{}×{}={}",
+                    "{}×{}={}{stopped}",
                     frame.attention, frame.chosen_action, frame.count
                 )
             })
@@ -415,41 +435,99 @@ async fn dialogue_reply_leaks(
     Ok((count_leaks(&replies), total))
 }
 
-/// 三条要人判的指标的**抽样框**：注意处置 × 选中动作。
+/// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
 ///
 /// 它是"要去标多少条"的唯一来源。没有它，那三条指标的下一步动作只能写成
 /// "需要人工标注"——而那句话没法执行。
-pub(super) async fn label_frame(
+///
+/// 返回 `(框, 被筛掉的条数)`：**筛掉多少要说出来**。筛掉的都是"按定义不会说话的
+/// 记录性事件"，但"筛了多少"本身是一个读数——它一变，说明事件构成变了。
+pub(crate) async fn label_frame(
     pool: &PgPool,
     now: DateTime<Utc>,
     window_days: i64,
-) -> Result<Vec<LabelFrame>, sqlx_core::error::Error> {
+) -> Result<(Vec<LabelFrame>, i64), sqlx_core::error::Error> {
     let since = now - Duration::days(window_days);
     let rows = sqlx_core::query::query(&format!(
-        "SELECT attention, chosen_action, COUNT(*) AS n
+        "SELECT event_type, attention, attention_reason, chosen_action, COUNT(*) AS n
            FROM {} WHERE occurred_at >= $1
-          GROUP BY attention, chosen_action
-          ORDER BY attention, chosen_action",
+          GROUP BY event_type, attention, attention_reason, chosen_action
+          ORDER BY event_type, attention, attention_reason, chosen_action",
         replay_store::TABLE
     ))
     .bind(since)
     .fetch_all(pool)
     .await?;
-    Ok(rows
+    let rows: Vec<RawLabelRow> = rows
         .into_iter()
-        .map(|row| LabelFrame {
+        .map(|row| RawLabelRow {
+            event_type: row.get("event_type"),
             attention: row.get("attention"),
+            reason: row.get("attention_reason"),
             chosen_action: row.get("chosen_action"),
             count: row.get("n"),
         })
-        .collect())
+        .collect();
+    Ok(split_label_rows(rows))
+}
+
+/// 账本分组出来的一行（还没判它该不该进抽样框）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawLabelRow {
+    event_type: String,
+    attention: String,
+    reason: String,
+    chosen_action: String,
+    count: i64,
+}
+
+/// 把账本的分组行分成**要给人标的框**与**按定义不会说话的条数**。
+///
+/// 抽成纯函数是为了这一格能被断言：它已经是 §9.58 那次假样本的唯一防线，
+/// 而"防线本身没被测过"正是这一整段反复吃过的亏。
+#[must_use]
+fn split_label_rows(rows: Vec<RawLabelRow>) -> (Vec<LabelFrame>, i64) {
+    let mut frames = Vec::new();
+    let mut skipped = 0_i64;
+    for row in rows {
+        if let Some(false) = may_produce_a_visible_reply(&row.event_type) {
+            skipped += row.count;
+        } else {
+            frames.push(LabelFrame {
+                event_type: row.event_type,
+                attention: row.attention,
+                chosen_action: row.chosen_action,
+                reason: row.reason,
+                count: row.count,
+            });
+        }
+    }
+    (frames, skipped)
+}
+
+/// 账本里的事件类型拼写 → "这一类有没有可能说话"。
+///
+/// `None` = **认不出这个拼写**。认不出时**不筛**（宁可多给人几条，也不要因为
+/// 认不出来而漏掉真的该标的），但也不算进框里——算进去会让"哪一类被筛掉了"
+/// 变成一个猜。
+///
+/// 判据本身在 `yunxi-core`（`EventType::may_produce_a_visible_reply`），与
+/// `baseline_disposition` 有一张对拍表钉着；这里只负责把字符串翻过去。
+#[must_use]
+fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
+    serde_json::from_value::<yunxi_core::EventType>(serde_json::Value::String(
+        event_type.to_owned(),
+    ))
+    .ok()
+    .map(yunxi_core::EventType::may_produce_a_visible_reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         Availability, Baseline, LabelFrame, MetricId, MetricReading, Reading, availability,
-        count_leaks, leak_rate, spontaneous_rate,
+        count_leaks, leak_rate, may_produce_a_visible_reply as may_produce_a_visible_reply_for,
+        spontaneous_rate,
     };
 
     /// **12 条指标一条不少，而且每条的归类都钉住。**
@@ -607,23 +685,90 @@ mod tests {
     fn an_empty_label_frame_says_so() {
         assert_eq!(
             LabelFrame::describe_all(&[]),
-            "（窗口里没有回合，抽样框是空的）"
+            "（窗口里没有可说话的回合，抽样框是空的）"
         );
-        let frames = vec![
-            LabelFrame {
-                attention: "must_handle".to_owned(),
-                chosen_action: "silent".to_owned(),
-                count: 12,
-            },
-            LabelFrame {
-                attention: "observe_only".to_owned(),
-                chosen_action: "speak".to_owned(),
-                count: 3,
-            },
-        ];
+        let frame = |attention: &str, action: &str, reason: &str, count: i64| LabelFrame {
+            event_type: "message_received".to_owned(),
+            attention: attention.to_owned(),
+            chosen_action: action.to_owned(),
+            reason: reason.to_owned(),
+            count,
+        };
         assert_eq!(
-            LabelFrame::describe_all(&frames),
-            "must_handle×silent=12、observe_only×speak=3"
+            LabelFrame::describe_all(&[
+                frame("must_handle", "silent", "explicit_request", 12),
+                frame("observe_only", "speak", "mentioned", 3),
+                frame("must_handle", "silent", "stop_requested", 4),
+            ]),
+            "must_handle×silent=12、observe_only×speak=3、must_handle×silent=4（被叫停）"
         );
+    }
+
+    /// **筛子本身要被断言**（§9.58 那 12 条假样本的唯一防线）。
+    ///
+    /// 这一格盯的是 `split_label_rows`，不是它调用的那个判据函数——
+    /// 判据对而筛子没接上，假样本照样会进框。
+    #[test]
+    fn the_frame_split_drops_record_only_events_and_counts_them() {
+        let row = |event_type: &str, action: &str, count: i64| super::RawLabelRow {
+            event_type: event_type.to_owned(),
+            attention: "must_handle".to_owned(),
+            reason: "explicit_request".to_owned(),
+            chosen_action: action.to_owned(),
+            count,
+        };
+        let (frames, skipped) = super::split_label_rows(vec![
+            // 真样本：她被点名要求做点什么，而她沉默了。
+            row("message_received", "silent", 3),
+            // **假样本**：宿主晚到的解释结果，基线对它本来就是沉默。
+            row("message_interpreted", "silent", 12),
+            // 认不出的拼写：既不筛也不算进框——筛了会漏掉真样本，
+            // 算进框会让"哪一类被筛掉了"变成一个猜。
+            row("brand_new_event", "silent", 5),
+        ]);
+        assert_eq!(skipped, 12, "只有记录性事件该被筛掉，且条数要数出来");
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["message_received", "brand_new_event"]
+        );
+        assert!(
+            frames.iter().all(|frame| frame.count > 0),
+            "框里不该有 0 条的分组"
+        );
+    }
+
+    /// **按定义不会说话的事件必须被筛掉。**
+    ///
+    /// 这一格是 §9.58 那次的直接教训：近 7 天 `must_handle × silent = 12`，
+    /// 逐行打开全是 `message_interpreted`（宿主晚到的解释结果），基线对它的
+    /// 判据本来就是沉默。不筛掉就会请人去标 12 条假样本。
+    #[test]
+    fn record_only_events_never_enter_the_label_frame() {
+        let record_only: Vec<&str> = vec![
+            "message_interpreted",
+            "idle_tick",
+            "maintenance_tick",
+            "message_sent",
+            "interaction_cues_observed",
+        ];
+        for event_type in record_only {
+            assert!(
+                may_produce_a_visible_reply_for(event_type) == Some(false),
+                "{event_type} 是记录性事件，不该进抽样框"
+            );
+        }
+        for event_type in [
+            "message_received",
+            "autonomous_conversation_tick",
+            "tool_completed",
+        ] {
+            assert!(
+                may_produce_a_visible_reply_for(event_type) == Some(true),
+                "{event_type} 可能产出可见回复，不该被筛掉"
+            );
+        }
     }
 }

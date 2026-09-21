@@ -1794,7 +1794,7 @@ impl ActivitySnapshot {
 /// 这一周是什么样、还有哪几条量不出来"。两者都只读账本。
 pub(crate) async fn metric_baseline(
     window_days: i64,
-) -> Result<(eval_metrics::Baseline, Vec<eval_metrics::LabelFrame>), String> {
+) -> Result<(eval_metrics::Baseline, Vec<eval_metrics::LabelFrame>, i64), String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
@@ -1802,10 +1802,10 @@ pub(crate) async fn metric_baseline(
     let baseline = eval_metrics::read(pool, now, window_days)
         .await
         .map_err(|error| error.to_string())?;
-    let frame = eval_metrics::label_frame(pool, now, window_days)
+    let (frame, skipped) = eval_metrics::label_frame(pool, now, window_days)
         .await
         .map_err(|error| error.to_string())?;
-    Ok((baseline, frame))
+    Ok((baseline, frame, skipped))
 }
 
 /// 读一次近况。**只读，不改任何状态**。

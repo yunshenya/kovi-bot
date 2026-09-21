@@ -1256,14 +1256,19 @@ async fn main() {
                 // 只会让他不知道该标哪一批。
                 for window in [7_i64, 30] {
                     match yunxi::metric_baseline(window).await {
-                        Ok((baseline, frame)) => {
+                        Ok((baseline, frame, skipped)) => {
                             println!("[INFO] {}", baseline.describe());
                             if let Some(headline) = baseline.headline() {
                                 println!("[INFO] {headline}");
                             }
                             if window == 7 {
+                                // **筛掉多少要说出来**：筛掉的都是"按定义不会说话的
+                                // 记录性事件"（如宿主晚到的解释结果）。这个数一变，
+                                // 说明事件构成变了——而 §9.58 那 12 条假样本正是
+                                // 没筛掉它们的结果。
                                 println!(
-                                    "[INFO] 要人判的三条指标抽样框（近 7 天，注意处置×选中动作）：{}",
+                                    "[INFO] 要人判的三条指标抽样框（近 7 天，注意处置×选中动作；\
+                                     已筛掉 {skipped} 条按定义不会说话的记录性事件）：{}",
                                     yunxi::eval_metrics::LabelFrame::describe_all(&frame)
                                 );
                             }

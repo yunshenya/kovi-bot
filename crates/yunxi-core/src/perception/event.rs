@@ -1232,6 +1232,52 @@ impl WorldEventKind {
     }
 }
 
+impl EventType {
+    /// **这一类事件有没有可能产出一句可见回复。**
+    ///
+    /// 与 [`WorldEventKind::baseline_disposition`] 是同一件事的两种粒度：那个逐条判
+    /// （同一种事件带不同载荷结论不同，例如"没点名又没被允许回复"的消息是沉默），
+    /// 这里判的是**存在性**——这一类事件里**有没有**载荷能让基线判成 `Reply`。
+    ///
+    /// 为什么需要它：指标基线要按类抽样给人标注（"该接没接"），而账本里只有事件
+    /// 类型。用 `attention` 单独筛会抽出一批**按定义就不可能说话**的记录性事件——
+    /// 2026-09-21 实测：12 条 `must_handle × silent` **全部**是 `message_interpreted`
+    /// （宿主晚到的解释结果），基线对它的判据本来就是沉默。拿它当"该接没接"去请人
+    /// 标注，等于让人去标 12 条假样本。
+    ///
+    /// **故意不留 `_` 兜底**：新增一种事件时编译器会拦住，逼人当场判一遍
+    /// （与 `baseline_disposition` 同一条纪律）。
+    #[must_use]
+    pub const fn may_produce_a_visible_reply(self) -> bool {
+        match self {
+            // 载荷允许回复时基线就是 Reply。
+            Self::MessageReceived
+            | Self::ProspectiveMemoryDue
+            | Self::AutonomousConversationTick
+            | Self::ToolCompleted
+            | Self::ToolFailed => true,
+            // 宿主声明的种类：档位由载荷里的 `attention` 定，MustHandle 时才回。
+            Self::HostDeclared => true,
+            // 以下都是**记录性**事件：她自己动作的回执、别人的动静、宿主生命周期、
+            // 心跳、以及宿主晚到的解释结果。基线一律沉默——不是"她选择不说"。
+            Self::MessageSent
+            | Self::MessageCollisionDetected
+            | Self::InteractionCuesObserved
+            | Self::MessageInterpreted
+            | Self::ReminderDue
+            | Self::GoalUpdated
+            | Self::GoalCompleted
+            | Self::ActionSucceeded
+            | Self::ActionFailed
+            | Self::ActionRejected
+            | Self::IdleTick
+            | Self::MaintenanceTick
+            | Self::HostStarted
+            | Self::HostStopping => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventType {

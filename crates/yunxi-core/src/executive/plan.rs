@@ -1360,6 +1360,120 @@ mod tests {
     ///
     /// 以前它整个写在 QQ 宿主里，于是第二条宿主必须重写一遍——漏掉旁听那一条她会对每条群消息
     /// 都回话；漏掉"点了名要回"，她想了一轮却一句话不说。
+    /// **"这一类事件有没有可能说话"必须与基线判据一致。**
+    ///
+    /// 两处是无兜底的 `match`，所以"新增一种事件"编译器会同时拦住两边；
+    /// 这条用例补的是另一半：**同一种事件在两边被归到不同类别**。
+    ///
+    /// 为什么值得单独一条：指标基线用它筛人工标注的样本。2026-09-21 实测——
+    /// 12 条 `must_handle × silent` **全部**是 `MessageInterpreted`（宿主晚到的
+    /// 解释结果），基线对它的判据本来就是沉默。不筛掉就会请人去标 12 条假样本。
+    #[test]
+    fn the_reply_capability_table_agrees_with_the_baseline() {
+        let scope = EventScope::Conversation {
+            conversation_id: ConversationId::new(),
+        };
+        let event = |kind: crate::WorldEventKind| {
+            WorldEvent::new(Utc::now(), scope, EventPriority::Normal, kind)
+        };
+        let expect = |kind: crate::WorldEventKind, reply: bool, why: &str| {
+            let built = event(kind.clone());
+            assert_eq!(
+                built.baseline_disposition() == DecisionDisposition::Reply,
+                reply,
+                "{why}"
+            );
+            assert_eq!(
+                kind.event_type().may_produce_a_visible_reply(),
+                reply,
+                "{why}：两类表漂开了"
+            );
+        };
+
+        // ① 声明为"可能说话"的每一种，都要能构造出一个真判成 Reply 的载荷。
+        expect(
+            crate::WorldEventKind::ProspectiveMemoryDue(
+                crate::perception::event::ProspectiveMemoryEvent {
+                    open_loop_id: OpenLoopId::new(),
+                },
+            ),
+            true,
+            "到期线索要回",
+        );
+        expect(
+            crate::WorldEventKind::AutonomousConversationTick(
+                crate::perception::event::AutonomousConversationTickEvent {
+                    conversation_kind: Some(ConversationKind::Direct),
+                    person_id: None,
+                    claim_token: None,
+                    context: None,
+                    candidate: None,
+                    tuning: None,
+                },
+            ),
+            true,
+            "自主回合要回",
+        );
+        expect(
+            crate::WorldEventKind::ToolCompleted(crate::perception::event::ToolCompletedEvent {
+                operation: "sticker.list".to_owned(),
+                output: "[]".to_owned(),
+                requires_follow_up: true,
+            }),
+            true,
+            "要跟进的工具结果要回",
+        );
+        expect(
+            crate::WorldEventKind::ToolFailed(crate::perception::event::ToolFailedEvent {
+                operation: "sticker.list".to_owned(),
+                error_category: "timeout".to_owned(),
+                detail: "超时".to_owned(),
+                requires_follow_up: true,
+            }),
+            true,
+            "要跟进的工具失败要回",
+        );
+        expect(
+            crate::WorldEventKind::HostDeclared(
+                crate::perception::event::HostDeclaredEvent::new(
+                    "build.failed",
+                    crate::AttentionDisposition::MustHandle,
+                    "CI 挂了",
+                )
+                .expect("合法的主机声明"),
+            ),
+            true,
+            "必办的主机声明要回",
+        );
+
+        // ② 记录性事件：**任何载荷都不该判成 Reply**（基线一律沉默）。
+        expect(crate::WorldEventKind::IdleTick, false, "空闲拍不说话");
+        expect(
+            crate::WorldEventKind::MaintenanceTick,
+            false,
+            "维护拍不说话",
+        );
+        expect(crate::WorldEventKind::HostStarted, false, "启动不说话");
+        expect(crate::WorldEventKind::HostStopping, false, "停机不说话");
+        expect(
+            crate::WorldEventKind::MessageInterpreted(
+                crate::perception::event::MessageInterpretedEvent {
+                    person_id: PersonId::new(),
+                    message_id: None,
+                    conversation_id: None,
+                    interpretation: crate::InterpretedMessage::new(
+                        crate::SpeechAct::Unknown,
+                        crate::InterpretationTarget::Unspecified,
+                        crate::InterpretationEvidence::HostRule,
+                        0.0,
+                    ),
+                },
+            ),
+            false,
+            "晚到的解释结果不是一轮对话（§9.58 那 12 条假样本就是它）",
+        );
+    }
+
     #[test]
     fn the_reply_baseline_is_a_core_rule() {
         let conversation = ConversationId::new();
