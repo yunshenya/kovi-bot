@@ -54,14 +54,26 @@ pub(super) fn ddl() -> String {
 ///
 /// 两列分开记，因为它们回答的是两个不同的问题：
 ///
-/// - `model_consulted`：**这一轮问过模型没有**。今天 58 条请求里只有 7 条问过——
-///   其余是手写门限（掷骰子采样、`observe_only`）直接收掉的。没有这一列，
-///   "有多少回合压根没问过她"这个**分母**就只能靠 grep 日志猜。
+/// - `model_consulted`：**这一轮问过模型没有**。
 /// - `shadow_decision`：**权重那一侧写没写**（`spoke` / `silent`；`NULL` = 没有读数）。
 ///   它与 `chosen_action`（代码裁决）并排，就是 §9 第 3 步要的"shadow 分歧"。
 ///
-/// 老行为 `false` / `NULL`——**那是对的**：那些行写下的时候没人问过
-/// "这一轮问过模型没有"，事后也补不出来。空值读作"没有读数"，不许读作"没问过"。
+/// # 值怎么读（2026-09-21 加列当天量出来的）
+///
+/// 读数在 `core_model::plan` 的边界产生、按事件 id 交接给这一行。**交接为空**
+/// （`false` / `NULL`）意味着这一轮**根本没走到那个边界**，而绝大多数回合正是如此：
+/// 7 天 946 行里只有 **195** 行注意力是 `attend` / `must_handle`——而 runtime 的
+/// `process_event_with_planner` **只对这两种调规划器**（`observe_only` 725、
+/// `ignore` 26 那 751 行压根没进过规划器）。
+///
+/// 所以这一列真正的用途是**指出门在哪一级**：
+/// 946 条事件 → 195 条进了规划器（注意力门）→ 其中约 58 条真的调了模型
+/// （规划器里的采样/预算/冷却）。**第 3 步要动的头一道门就是第一级**，
+/// 而它今天在 Core 的注意力判据里，一行日志都不打。
+///
+/// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
+/// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
+/// （没进规划器），但语义不同，别把推断当读数。
 pub(super) const COLUMN_MIGRATIONS: [&str; 2] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
