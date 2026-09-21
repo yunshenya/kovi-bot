@@ -142,33 +142,78 @@ pub(crate) fn spawn_ask(
             Some(response) => record(event_id, &response.content).await,
             None => {
                 kovi::log::info!("决策 shadow 提问没有拿到答案（模型不可用）：event_id={event_id}");
+                // **这一格也要留下痕迹**（见 `UNAVAILABLE_READING`）：否则"问了、模型没答"
+                // 与"压根没问"在库里同形，成品率只能靠翻 journalctl 才数得出来。
+                write_reading(event_id, UNAVAILABLE_READING).await;
             }
         }
     });
 }
 
-/// 把答案写回那一行（按 `event_id`）。
+/// **问了、但答案不是那三个词**时写进账本的那一格。
+///
+/// 这不是"猜一个读数"——它既不进"她会开口"也不进"她不会开口"，
+/// 它是**这一次提问没有产出读数**这件事本身的记录。
+pub(crate) const UNREADABLE_READING: &str = "unreadable";
+
+/// **问了、但模型根本没答**（传输失败/报错）时写进账本的那一格。
+///
+/// # 为什么两个"留空"要写进库，而不是只打一条日志
+///
+/// 真机 24 小时（2026-09-21）：**22 次提问只产出 12 条读数**——6 次"答案认不出来"、
+/// 4 次"模型没答"。这 10 次在库里全是 `NULL`，与"这一轮压根没问过"**完全同形**，
+/// 于是"通道的成品率"只能靠 `journalctl | grep -c` 数出来，而 `shadow_agreement`
+/// 报的分歧率（1/12）是个**分母不完整**的比例：它把"没读出来"的那一半悄悄丢掉了。
+///
+/// 这正是本仓库反复吃亏的那一族——"机制存在、测试绿、但没有读者"的孪生兄弟：
+/// **事情发生了，却没有任何地方能看见它发生**。两个标记写进同一列
+/// （`shadow_decision` 本来就是"权重那一侧说了什么"），于是
+/// "没问过 / 问了没答 / 答了认不出 / 有读数"四种收场在库里分得开。
+pub(crate) const UNAVAILABLE_READING: &str = "unavailable";
+
+/// 把模型给的那句话翻成一格账，然后写回那一行（按 `event_id`）。
 async fn record(event_id: EventId, answer: &str) {
+    let cell = ledger_cell(answer);
+    if cell == UNREADABLE_READING {
+        let sample: String = answer.trim().chars().take(40).collect();
+        kovi::log::info!(
+            "决策 shadow 答案认不出来，账本记 {UNREADABLE_READING}：\
+             event_id={event_id} answer={sample:?}"
+        );
+    }
+    write_reading(event_id, cell).await;
+}
+
+/// **模型的回答 → 账本里那一格**（含"认不出"那个标记）。
+///
+/// 与 `reading_for_answer` 分成两步只为一件事：那个函数回答"**这是不是一个读数**"
+/// （两档反事实 / 不是），这个函数回答"**这一格写什么**"（含两个非读数的标记）。
+/// 合成一处的话，"认不出时写哪个标记"这条分支就只能靠真库用例覆盖，而它判错的
+/// 症状恰好是最隐蔽的一种——**分布照样有，只是每一格都在说"没问过"**。
+///
+/// 拼写要分成两组：`spoke`/`silent` 是"**这一轮真的问过模型**、它这么答"；
+/// `would_*` 是**反事实**（"如果问她，她会不会开口"）。第一版两侧都写
+/// `spoke`/`silent`，于是账本里两者分不开——而那正是这条读数的全部价值。
+///
+/// 变异：`unwrap_or(UNREADABLE_READING)` 换成 `unwrap_or(UNAVAILABLE_READING)`
+/// （或换回"认不出就什么都不写"的老行为）⇒ 下面那条纯函数用例红。
+#[must_use]
+fn ledger_cell(answer: &str) -> &'static str {
+    reading_for_answer(answer).unwrap_or(UNREADABLE_READING)
+}
+
+/// **已经定下来的那一格**落到库里（含"没答"与"认不出"两个标记）。
+///
+/// 两个入口共用它：`record`（模型答了，不管认不认得出）与 `spawn_ask` 的
+/// `None` 分支（模型压根没答）。抽出来是为了这两条路上**该做的事一模一样**——
+/// 少做一件（例如只有一条路走晋升那条链子）就会让"链路体检"的覆盖面静默缩水。
+async fn write_reading(event_id: EventId, decision: &'static str) {
     let Some(pool) = super::database::pool_ref().cloned() else {
         // **静默返回是这里最不该有的东西**：连接池没起来时，这一格会看起来
         // "这一轮没有分歧"，而真相是"读数根本没地方写"。与 §9.68 那三处日志同一类
         // ——"没触发"与"触发了但丢了"必须分得开。
         kovi::log::warn!(
-            "决策 shadow 读数没地方写（数据库连接池未初始化）：event_id={event_id} 答案={answer}"
-        );
-        return;
-    };
-    // **影子答案要能与"这一轮真的问过"区分开。**
-    //
-    // `spoke` / `silent` 是"这一轮真的问过模型、它这么答"；这一格是**反事实**
-    // （"如果问她，她会不会开口"），所以用另一组拼写。第一版直接写
-    // `spoke`/`silent`，于是账本里两者分不开——而那正是这条读数的全部价值。
-    // 认不出来的答案**不猜**：什么都不写（= 没有读数）。
-    // 但**要说出来**——静默 return 会让"问了她不答"与"压根没问"同形。
-    let Some(decision) = reading_for_answer(answer) else {
-        let sample: String = answer.trim().chars().take(40).collect();
-        kovi::log::info!(
-            "决策 shadow 答案认不出来，这一格留空：event_id={event_id} answer={sample:?}"
+            "决策 shadow 读数没地方写（数据库连接池未初始化）：event_id={event_id} 答案={decision}"
         );
         return;
     };
@@ -382,8 +427,8 @@ pub(crate) fn shadow_context(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bucket, MAX_RECENT, decide, reading_for_answer, shadow_context, should_ask, update_reading,
-        update_reading_with_retry,
+        Bucket, MAX_RECENT, UNAVAILABLE_READING, UNREADABLE_READING, decide, ledger_cell,
+        reading_for_answer, shadow_context, should_ask, update_reading, update_reading_with_retry,
     };
     use crate::model::Roles;
     use crate::yunxi::decision_shadow_log::ShadowAskPolicy;
@@ -773,6 +818,31 @@ mod tests {
         // **认不出来 = 没有读数**，不是猜一个。
         assert_eq!(reading_for_answer("好的，我想想"), None);
         assert_eq!(reading_for_answer(""), None);
+    }
+
+    /// **认不出的答案要在账本上留一格，而不是留空。**
+    ///
+    /// 留空与"这一轮压根没问过"在库里同形，于是真机上那 6 次认不出、4 次没答
+    /// 只能靠翻日志才数得出来（24 小时 22 次提问只产出 12 条读数，
+    /// 而分歧率 1/12 的分母里根本没体现另外 10 次）。
+    ///
+    /// 变异（两条都要跑）：
+    /// ① `unwrap_or(UNREADABLE_READING)` 换成 `unwrap_or(UNAVAILABLE_READING)`
+    ///    ⇒ 第 2 条断言红；
+    /// ② 把 `UNREADABLE_READING` 与 `UNAVAILABLE_READING` 两个字面量改成同一个
+    ///    字符串 ⇒ 第 3 条断言红（"模型没答"与"答了认不出"必须是两种收场）。
+    #[test]
+    fn an_unreadable_answer_still_leaves_a_visible_cell() {
+        // 有读数的照旧（标记不许把读数顶掉）。
+        assert_eq!(ledger_cell("continue"), "would_speak");
+        assert_eq!(ledger_cell("wait"), "would_stay_silent");
+        // 真机上真实出现过的那一条（模型转成聊天模式，开始回那条消息）。
+        assert_eq!(ledger_cell("啊，你是说我的名字和《"), UNREADABLE_READING);
+        assert_eq!(ledger_cell(""), UNREADABLE_READING);
+        assert_ne!(
+            UNREADABLE_READING, UNAVAILABLE_READING,
+            "两种『没产出读数』的收场必须分得开，否则库里又要靠猜"
+        );
     }
 
     /// 当前消息为空时**不硬塞一条空的**（空 user 消息会让模型去猜要回什么）。

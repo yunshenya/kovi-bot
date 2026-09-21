@@ -160,6 +160,24 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
     "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND NOT delivered")"
   printf '她说不会开口（与沉默一致）    : %s\n' \
     "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_stay_silent'")"
+  # **问了、但没产出读数的那两次收场。**
+  #
+  # 2026-09-21 之前它们是**空列**，与"这一轮压根没问过"完全同形：真机 24 小时
+  # 22 次提问只有 12 条读数，另外 10 次全靠 `journalctl | grep -c` 才数得出来，
+  # 而分歧率 1/12 的分母里根本没体现它们（见 §9.91）。现在各占一格、这里各报一行。
+  printf '问了但认不出协议词（unreadable）: %s\n' \
+    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'unreadable'")"
+  printf '问了但模型没答（unavailable）: %s\n' \
+    "$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'unavailable'")"
+  # **成品率**：上面四个数一摆出来就该能自己算——它决定了"分歧率"这个比例
+  # 到底有多少分母，也决定了要攒多久才够判（§9.82 的 `ask_per_hour` 就是按它定的）。
+  printf '提问成品率（读数 ÷ 全部提问）: %s\n' \
+    "$(q "SELECT CASE WHEN count(*) = 0 THEN '（还没有提问）'
+                     ELSE round(100.0 * count(*) FILTER (WHERE shadow_decision LIKE 'would%') / count(*), 1) || '%  （' ||
+                          count(*) FILTER (WHERE shadow_decision LIKE 'would%') || '/' || count(*) || '）'
+                END
+           FROM yunxi_turn_replays
+          WHERE shadow_decision IN ('would_speak','would_stay_silent','unreadable','unavailable')")"
   # **分歧率 + 置信区间 + 还差多少条。**
   #
   # 只有一个比例、不给区间，读的人会把 1/6 当成"17%"——而它的 95% 区间宽到 3%–56%。

@@ -631,34 +631,74 @@ pub(crate) struct ShadowAgreement {
     /// 那是 2026-09-21 修掉的那个 bug 留下的形态（"没人问过她"被写成"她选择沉默"）。
     /// 报出来是因为**它读起来像读数**——不点出来，下一次分析会把它算进分布。
     pub(crate) invalid: usize,
+    /// **问了、模型没答**的次数（`unavailable`）。
+    pub(crate) unavailable: usize,
+    /// **问了、答了但认不出协议词**的次数（`unreadable`）。
+    ///
+    /// 与 `unavailable` 一起报，是因为 `readings` 只是**提问总数的一部分**：
+    /// 真机 24 小时是 12 条读数 / 6 次认不出 / 4 次没答。不把它们并排摆出来，
+    /// "分歧率 1/12" 读起来像"她的判断有 8% 与代码相反"，
+    /// 而真相是**分母只含能读出来的那些**——另外 10 次提问没有产出任何判断。
+    pub(crate) unreadable: usize,
+}
+
+/// **一次提问没产出读数**的三种收场（外加"根本没问过"，那一类不在这个结构里）。
+///
+/// 三个数一起从库里数出来（一条 SQL、三个 `FILTER`），一起交给
+/// `shadow_agreement_of`——它们是同一件事的三个面，拆成三个参数会在调用点排错序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ShadowMisses {
+    /// 写着 `spoke`/`silent` 却没问过模型（历史 bug 的残留，不是提问的收场）。
+    pub(crate) invalid: usize,
+    /// 问了、模型没答。
+    pub(crate) unavailable: usize,
+    /// 问了、答了但认不出。
+    pub(crate) unreadable: usize,
 }
 
 impl ShadowAgreement {
     /// 一行人读摘要。
     #[must_use]
     pub(crate) fn describe(&self) -> String {
-        if self.readings == 0 && self.invalid == 0 {
+        // **一次提问都没有**才是"攒得慢是设计如此"；有提问却没读数完全是另一回事，
+        // 那种情况必须由下面那半句（没产出读数的次数）说出来，不能混进这一句。
+        let misses = self.unreadable + self.unavailable;
+        if self.readings == 0 && self.invalid == 0 && misses == 0 {
             return format!(
                 "影子对拍（近 {} 天）：还没有一条反事实读数——两道门合计 ≤4 条/小时，\
                  攒得慢是设计如此",
                 self.window_days
             );
         }
-        let mut text = format!(
-            "影子对拍（近 {} 天）：反事实读数 {} 条——她说会开口 {}、不会开口 {}；\
-             其中**与现行裁决相反 {} 条**（她开口 / 代码沉默）",
-            self.window_days,
-            self.readings,
-            self.would_speak,
-            self.would_stay_silent,
-            self.diverged,
-        );
+        let mut text = if self.readings == 0 {
+            format!(
+                "影子对拍（近 {} 天）：还没有一条反事实读数（问过了，只是都没读出来）",
+                self.window_days
+            )
+        } else {
+            format!(
+                "影子对拍（近 {} 天）：反事实读数 {} 条——她说会开口 {}、不会开口 {}；\
+                 其中**与现行裁决相反 {} 条**（她开口 / 代码沉默）",
+                self.window_days,
+                self.readings,
+                self.would_speak,
+                self.would_stay_silent,
+                self.diverged,
+            )
+        };
         if self.readings > 0 {
             text.push_str(&format!(
                 "；分门：{}／{}",
                 self.attention_gate.describe("注意力判据挡下的（第一道门）"),
                 self.planner_boundary
                     .describe("进了规划器却没问她的（第二道门）"),
+            ));
+        }
+        if misses > 0 {
+            text.push_str(&format!(
+                "；另有 {} 次提问**没产出读数**（模型没答 {}、答了认不出协议词 {}）——\
+                 它们既不算会开口也不算不会开口，所以上面那个分歧率的**分母只含能读出来的那些**",
+                misses, self.unavailable, self.unreadable
             ));
         }
         if self.invalid > 0 {
@@ -746,7 +786,7 @@ pub(crate) struct ShadowRow {
 pub(crate) fn shadow_agreement_of(
     window_days: i64,
     rows: &[ShadowRow],
-    invalid: usize,
+    misses: ShadowMisses,
 ) -> ShadowAgreement {
     let mut agreement = ShadowAgreement {
         window_days,
@@ -756,7 +796,9 @@ pub(crate) fn shadow_agreement_of(
         diverged: 0,
         attention_gate: ChannelAgreement::default(),
         planner_boundary: ChannelAgreement::default(),
-        invalid,
+        invalid: misses.invalid,
+        unavailable: misses.unavailable,
+        unreadable: misses.unreadable,
     };
     for row in rows {
         agreement.readings += 1;
@@ -810,19 +852,35 @@ pub(crate) async fn shadow_agreement(
             attention: row.get("attention"),
         })
         .collect();
-    let invalid: i64 = sqlx_core::query_scalar::query_scalar(&format!(
-        "SELECT COUNT(*) FROM {}
-          WHERE occurred_at >= $1
-            AND shadow_decision IN ('spoke','silent') AND NOT model_consulted",
+    // **三次"没产出读数"一次数完**（一条 SQL、三个 `FILTER`）：
+    // 它们是同一件事的三个面，分三条 SQL 会让它们在两个时刻之间互相对不上
+    // ——而那正是"成品率"这个数唯一要保证的事。
+    let miss_row = sqlx_core::query::query(&format!(
+        "SELECT
+           COUNT(*) FILTER (WHERE shadow_decision IN ('spoke','silent') AND NOT model_consulted)
+             AS invalid,
+           COUNT(*) FILTER (WHERE shadow_decision = $2) AS missing_answer,
+           COUNT(*) FILTER (WHERE shadow_decision = $3) AS unreadable
+         FROM {} WHERE occurred_at >= $1",
         replay_store::TABLE
     ))
     .bind(since)
+    .bind(super::decision_shadow_ask::UNAVAILABLE_READING)
+    .bind(super::decision_shadow_ask::UNREADABLE_READING)
     .fetch_one(pool)
     .await?;
+    let count = |name: &str| -> usize {
+        use sqlx_core::row::Row;
+        usize::try_from(miss_row.get::<i64, _>(name)).unwrap_or(usize::MAX)
+    };
     Ok(shadow_agreement_of(
         window_days,
         &rows,
-        usize::try_from(invalid).unwrap_or(usize::MAX),
+        ShadowMisses {
+            invalid: count("invalid"),
+            unavailable: count("missing_answer"),
+            unreadable: count("unreadable"),
+        },
     ))
 }
 
@@ -917,7 +975,8 @@ pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 mod tests {
     use super::{
         Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
-        ShadowRow, availability, count_leaks, coverage_of, is_counterfactual_divergence, leak_rate,
+        ShadowMisses, ShadowRow, availability, count_leaks, coverage_of,
+        is_counterfactual_divergence, leak_rate,
         may_produce_a_visible_reply as may_produce_a_visible_reply_for, shadow_agreement_of,
         spontaneous_rate,
     };
@@ -1050,7 +1109,14 @@ mod tests {
                         attention: row.get("attention"),
                     })
                     .collect();
-                let agreement = super::shadow_agreement_of(7, &scoped_rows, 1);
+                let agreement = super::shadow_agreement_of(
+                    7,
+                    &scoped_rows,
+                    ShadowMisses {
+                        invalid: 1,
+                        ..ShadowMisses::default()
+                    },
+                );
                 assert_eq!(agreement.readings, 3, "两/三条反事实读数要读得到");
                 assert_eq!(agreement.would_speak, 2);
                 assert_eq!(agreement.would_stay_silent, 1);
@@ -1105,13 +1171,137 @@ mod tests {
                 row("would_stay_silent", false),
                 row("would_stay_silent", true),
             ],
-            0,
+            ShadowMisses::default(),
         );
         assert_eq!(agreement.readings, 6);
         assert_eq!(agreement.would_speak, 4);
         assert_eq!(agreement.would_stay_silent, 2);
         assert_eq!(agreement.diverged, 3, "三条没发出去的说会开口的才是分歧");
         assert!(!agreement.describe().is_empty());
+    }
+
+    /// **"没产出读数"的两种收场在库里各占一格，而且不许被算成读数。**
+    ///
+    /// 这条用例挡的是三处只会静默坏掉的地方：两个 `FILTER` 的值绑反、
+    /// 标记被算进 `readings`（于是成品率看起来是 100%、分歧率的分母凭空补齐）、
+    /// 以及那三个数读的是一个写错的列名。
+    ///
+    /// **夹具放在未来的一小时里。** `shadow_agreement` 的窗口是 `[now - window, ∞)`，
+    /// 把 `now` 参数往后推一天多，窗口左端就落在未来——于是这一次查询**只看得到
+    /// 本用例那四行**，真库里别的行（别的用例正在插的）一行都进不来。
+    /// 这是唯一能对三个计数做**等式**断言的办法：共享库上只能写 `>=`，
+    /// 而 `>=` 恰好挡不住"标记被算进读数"这种坏法。用完即删（失败路径上会留下
+    /// 最多四行未来行，其它用例的窗口都止于 `now`，看不到它们）。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① 两个 `FILTER` 的绑定值对调（`$2` ↔ `$3`）⇒ 前两条断言红；
+    /// ② 读数那个查询的白名单里加上 `'unreadable'` ⇒ `readings == 1` 红；
+    /// ③ `COUNT(*) FILTER (…)` 改成不带 `FILTER` 的 `COUNT(*)` ⇒ 三个数全红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_two_ways_of_producing_no_reading_are_counted_separately() {
+        use super::super::decision_shadow_ask::{UNAVAILABLE_READING, UNREADABLE_READING};
+        use super::super::decision_shadow_log::ShadowRecord;
+        use super::super::replay_store::{self, TABLE};
+        use chrono::Duration as ChronoDuration;
+        use chrono::Utc;
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let tag = uuid::Uuid::new_v4().simple().to_string();
+                let later = Utc::now() + ChronoDuration::hours(1);
+                // **先把上一次失败留下的夹具擦干净。** 清尾那一步在断言之后，
+                // 所以任何一次断言失败都会把最多四行"未来行"留在库里，而下一次运行
+                // 的窗口（`[later, ∞)`）照样看得见它们——于是第二次运行会红在一个
+                // 完全无关的断言上。这条自愈只删本用例自己的形状（`+miss-`）、
+                // 且只删未来行：上一次运行留下的垃圾不该让下一次替它背。
+                query(&format!(
+                    "DELETE FROM {TABLE}
+                      WHERE policy_version LIKE '%+miss-%' AND occurred_at > now()"
+                ))
+                .execute(&pool)
+                .await
+                .expect("pre-clean");
+                let turn = |suffix: &str| TurnReplay {
+                    policy_version: format!("{REPLAY_POLICY_VERSION}+miss-{tag}-{suffix}"),
+                    propensity: DETERMINISTIC_PROPENSITY,
+                    action_set: vec!["silent".to_owned()],
+                    chosen_action: "silent".to_owned(),
+                    event_type: "message_received".to_owned(),
+                    scope_kind: "conversation".to_owned(),
+                    priority: "normal".to_owned(),
+                    attention: "observe_only".to_owned(),
+                    attention_reason: "background_observation".to_owned(),
+                    salience: 30,
+                    state_delta: String::new(),
+                    delivered: false,
+                    action_results: 0,
+                };
+                // 被门挡下的那一轮**没问过模型**（`consulted: false`），
+                // 而权重那一侧照样写了一格——这正是 `update_reading` 的形状。
+                let cell = |decision: &'static str| ShadowRecord {
+                    consulted: false,
+                    decision: Some(decision),
+                };
+                for (suffix, decision) in [
+                    ("readable", "would_speak"),
+                    ("unreadable-a", UNREADABLE_READING),
+                    ("unreadable-b", UNREADABLE_READING),
+                    ("no-answer", UNAVAILABLE_READING),
+                ] {
+                    assert_eq!(
+                        replay_store::append(
+                            &pool,
+                            later,
+                            &turn(suffix),
+                            Some(cell(decision)),
+                            Some(uuid::Uuid::new_v4()),
+                        )
+                        .await
+                        .expect("append"),
+                        1
+                    );
+                }
+
+                // 窗口 `[later, ∞)`：`now` 推到 `later + 1 天`，左端正好落在夹具那一刻。
+                let agreement = super::shadow_agreement(&pool, later + ChronoDuration::days(1), 1)
+                    .await
+                    .expect("query runs");
+                assert_eq!(
+                    agreement.readings, 1,
+                    "只有 would_* 算读数：两个标记不许进 readings"
+                );
+                assert_eq!(agreement.would_speak, 1);
+                assert_eq!(agreement.diverged, 1);
+                assert_eq!(agreement.unreadable, 2, "两次『答了认不出』各占一格");
+                assert_eq!(agreement.unavailable, 1, "一次『模型没答』");
+                assert_eq!(agreement.invalid, 0);
+                let text = agreement.describe();
+                assert!(
+                    text.contains("3 次提问"),
+                    "三个没产出读数的提问要说出来：{text}"
+                );
+
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version LIKE $1"))
+                    .bind(format!("{REPLAY_POLICY_VERSION}+miss-{tag}%"))
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
     }
 
     /// **分歧的判据只有一处，两个读者共用。**
@@ -1155,7 +1345,7 @@ mod tests {
                 row("would_stay_silent", "observe_only"),
                 row("would_stay_silent", "attend"),
             ],
-            0,
+            ShadowMisses::default(),
         );
         assert_eq!(agreement.readings, 4);
         assert_eq!(agreement.attention_gate.readings, 3, "前三行是第一道门的");
@@ -1183,17 +1373,81 @@ mod tests {
     /// 不点出来下一次分析会把它算成"她选择沉默"）。
     #[test]
     fn the_invalid_legacy_rows_are_reported_separately() {
-        let agreement = shadow_agreement_of(7, &[], 2);
+        let agreement = shadow_agreement_of(
+            7,
+            &[],
+            ShadowMisses {
+                invalid: 2,
+                ..ShadowMisses::default()
+            },
+        );
         assert_eq!(agreement.readings, 0);
         let text = agreement.describe();
         assert!(text.contains("2 行"), "无效行数要出现在摘要里：{text}");
         assert!(text.contains("不是读数"), "而且要说清它不是读数：{text}");
         // 一条读数都没有时也要说得出话（不能是一行空字符串）。
         assert!(
-            shadow_agreement_of(7, &[], 0)
+            shadow_agreement_of(7, &[], ShadowMisses::default())
                 .describe()
                 .contains("还没有一条")
         );
+    }
+
+    /// **"没产出读数"的那几次提问必须报出来——分歧率的分母不是提问总数。**
+    ///
+    /// 真机 24 小时：22 次提问只产出 12 条读数（6 次认不出、4 次没答）。
+    /// 只报 `readings` 的话，"分歧 1/12 = 8%" 读起来像"她的判断与代码基本一致"，
+    /// 而另外 10 次提问**根本没有产出任何判断**——那是分母被悄悄削掉了一半。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① 去掉 `misses > 0` 那一段 ⇒ 第 1/2 条断言红；
+    /// ② 把 `misses` 算成只有 `unreadable`（漏掉 `unavailable`）⇒ 第 2 条断言红；
+    /// ③ 有 misses 时仍然走"攒得慢是设计如此"那一句早返回 ⇒ 第 3 条断言红
+    ///    （那句话的意思是"还没问过"，与"问了没读出来"是两件事）。
+    #[test]
+    fn the_asks_that_produced_no_reading_are_reported() {
+        let agreement = shadow_agreement_of(
+            7,
+            &[],
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 4,
+                unreadable: 6,
+            },
+        );
+        assert_eq!(agreement.readings, 0);
+        let text = agreement.describe();
+        assert!(text.contains("10 次提问"), "总数要报：{text}");
+        assert!(
+            text.contains("模型没答 4") && text.contains("认不出协议词 6"),
+            "两种收场要分开报：{text}"
+        );
+        assert!(
+            text.contains("分母只含能读出来的那些"),
+            "必须点明分歧率的分母不完整：{text}"
+        );
+        assert!(
+            !text.contains("攒得慢是设计如此"),
+            "有提问却没读数不是『攒得慢』：{text}"
+        );
+
+        // 有读数时，两个数并排摆着（读者要能自己算成品率）。
+        let mixed = shadow_agreement_of(
+            7,
+            &[ShadowRow {
+                decision: "would_speak".to_owned(),
+                delivered: false,
+                attention: "observe_only".to_owned(),
+            }],
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 4,
+                unreadable: 6,
+            },
+        );
+        let text = mixed.describe();
+        assert!(text.contains("反事实读数 1 条"), "{text}");
+        assert!(text.contains("10 次提问"), "{text}");
     }
 
     /// **12 条指标一条不少，而且每条的归类都钉住。**
