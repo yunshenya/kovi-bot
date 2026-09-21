@@ -280,6 +280,29 @@ pub(crate) fn shadow_context(
             content: current.to_owned(),
         });
     }
+    // **协议再发一次，这次放在最后一条 user 上。**
+    //
+    // 这不是"多加一段提示词"——**是同一份协议正文换个位置**（常量只有一份，
+    // 允许清单与提示词台账都不受影响）。真机上量出来的必要性：
+    //
+    // 第一版只把协议放在**开头**那一条 system 上，于是历史里一旦出现**她自己说过的话**
+    // （assistant 消息），模型就转成"继续这场对话"的模式，答出来的是聊天正文
+    // （2026-09-21 14:20 真机样本：`answer="怎么突然吓到了呀？是不是看到了"`），
+    // 解析不了 ⇒ 这一格留空。离线对拍（同样的报文形状打同一个端点，8 段历史 × 2 遍）：
+    //
+    // | 形状 | 可解析 |
+    // |---|---|
+    // | 只在开头（第一版） | 1/3（有她的发言时全废） |
+    // | **末尾再作一条 user（现在这个）** | **14/16** |
+    // | 末尾再作一条 system | 12/16 |
+    // | 人格与协议并成一条 system | 1/3 |
+    //
+    // 剩下那 2/16 是"当前消息直接问她"（如"好看吗"）——那些会走
+    // `决策 shadow 答案认不出来` 那条日志，**留空而不是猜一个**。
+    messages.push(BotMemory {
+        role: Roles::User,
+        content: super::core_model::CORE_AUTONOMOUS_INTENT_PROTOCOL.to_owned(),
+    });
     messages
 }
 
@@ -382,14 +405,24 @@ mod tests {
             .map(|index| (format!("第 {index} 句"), index % 2 == 1))
             .collect();
         let messages = shadow_context("你叫芸汐。", &recent, Some("现在这一句"));
-        // 两段系统（人设 + 协议）+ 有界的最近 + 当前
-        assert_eq!(messages.len(), 2 + MAX_RECENT + 1);
+        // 两段系统（人设 + 协议）+ 有界的最近 + 当前 + **末尾那条协议**
+        assert_eq!(messages.len(), 2 + MAX_RECENT + 1 + 1);
         assert_eq!(messages[0].role, Roles::System);
         assert!(messages[0].content.contains("芸汐"));
         assert!(messages[1].content.contains("continue"));
+        // **最后一条是协议，不是当前消息**——真机上"协议在开头"这一形状会被
+        // "历史里有她自己的发言"带成聊天正文（见 `shadow_context` 里那张表）。
+        // 变异：删掉末尾那次 push ⇒ 这条红。
         let last = messages.last().expect("有最后一条");
         assert_eq!(last.role, Roles::User);
-        assert_eq!(last.content, "现在这一句");
+        assert!(
+            last.content.contains("只输出一个小写英文单词"),
+            "末尾那条必须是**协议正文**，模型真正回答的是它：{:?}",
+            last.content
+        );
+        let conversation_tail = messages.get(messages.len() - 2).expect("倒数第二条");
+        assert_eq!(conversation_tail.role, Roles::User);
+        assert_eq!(conversation_tail.content, "现在这一句");
         // 最近那几条取的是**最新的**那些（旧的被丢掉）。
         assert!(messages[2].content.contains(&format!("第 {} 句", 5)));
     }
@@ -581,8 +614,8 @@ mod tests {
     #[test]
     fn an_empty_current_message_is_not_appended() {
         let messages = shadow_context("", &[], None);
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 3);
         let messages = shadow_context("", &[], Some("   "));
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 3);
     }
 }
