@@ -103,6 +103,24 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    /// **`ask_per_hour = 0` 是合法的，含义是"关掉"**——而它在生产上的现象是
+    /// "读数忽然不涨了"，因为**没有提问就没有提问日志**。所以那个值不能被 `validate`
+    /// 拒掉（拒掉会让配置改不回去），但必须有人看得见：生效值打在维护轮那一行里
+    /// （`shadow_promotion_status`），启动时就能看到 `0/小时（等于关掉）`。
+    ///
+    /// 变异：把 `validate` 改成拒绝 0 ⇒ 这条红（"关不掉"比"悄悄关掉"更糟）。
+    #[test]
+    fn a_zero_rate_is_a_legal_way_to_turn_the_probe_off() {
+        let config = ShadowConfig {
+            ask_per_hour: 0,
+            ask_burst: 1,
+        };
+        assert!(
+            config.validate().is_ok(),
+            "0 要能写进去（那是关掉，不是非法值）"
+        );
+    }
+
     /// 部分配置（真实部署里继承下来的那份就是这样）⇒ 缺的键落到默认。
     ///
     /// **不 `install`、只解析**：`install` 是进程级替换，并行跑的其他用例会读到

@@ -1852,8 +1852,18 @@ pub(crate) fn shadow_promotion_status() -> String {
         crate::config::ShadowPromotionScope::Dice => "dice（只补骰子没抽中的）",
         crate::config::ShadowPromotionScope::All => "all（判断类规则全交）",
     };
+    // **提问限额也打出来**：`ask_per_hour = 0` 等于把整条 shadow 通道关掉，
+    // 而那个状态下**一条提问日志都不会有**（没有提问就没有日志）——只在配置里
+    // 留一个 0，现象是"读数忽然不涨了"。把生效值写在这一行里，至少每次启动看得见。
+    let (burst, per_hour) = crate::config::shadow_ask_limits().unwrap_or((1, 2));
+    let limits = if per_hour == 0 {
+        "0/小时（**等于关掉**）".to_owned()
+    } else {
+        format!("{per_hour}/小时（突发 {burst}）")
+    };
     format!(
-        "延后晋升：开关={scope}；本进程已留住 {retained} 条候选、当前持有 {held} 条（重启即清零）"
+        "延后晋升：开关={scope}；提问限额={limits}；\
+         本进程已留住 {retained} 条候选、当前持有 {held} 条（重启即清零）"
     )
 }
 
