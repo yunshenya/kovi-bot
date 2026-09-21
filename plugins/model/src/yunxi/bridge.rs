@@ -374,6 +374,95 @@ pub(crate) fn shadow_promotion_snapshot() -> (u64, usize) {
     (retained, held)
 }
 
+/// **晋升这条路走到哪一步断的**——本进程累计，重启清零。
+///
+/// # 为什么留住数还不够
+///
+/// `SHADOW_RETENTIONS` 只回答"有没有留住候选"。可从"留住"到"真的补交出去"之间
+/// 还有**五个各自无声的出口**：反查不到平台消息号、保留队列里没有这条、档位不允许、
+/// 四个事实里有一条不满足、投递失败。开关打开之后"什么都没发生"这句话，在这五处
+/// 任何一处断掉时都成立——而那正是 §9.81 自己写下的最难查的一类症状。
+///
+/// 所以每一个出口都要有自己的计数，并且**挂在提问那一行上打出来**（≈12 条/小时，
+/// 于是它 5 分钟就有一次心跳；挂维护轮不行——那一轮 12 小时才转一圈，进程重启即清零）。
+///
+/// 变异：把任一个出口的 `bump` 删掉 ⇒ 对应那条断言红。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PromotionTally {
+    /// 她本来就不会开口（`would_stay_silent` 那 12/13）⇒ 没什么可补的，只做链路体检。
+    pub(crate) not_diverged: u64,
+    /// 有分歧，但按事件 id 反查不到平台消息号（链子第一段断了）。
+    pub(crate) no_message_id: u64,
+    /// 有分歧，但保留队列里没有这条原消息（链子第二段断了：多半是没被留住）。
+    pub(crate) queue_miss: u64,
+    /// 档位不允许补这条规则挡下的（`dice` 档下 `not_sampled` 以外的都落这里；
+    /// 开关是 `off` 时也落这里——**关着就是"这一档谁都不补"**）。
+    pub(crate) scope_blocked: u64,
+    /// 档位放行、但四个事实里有一条不满足（过期 / 她刚说过话 / 已经答过 / 预算不够）。
+    pub(crate) fact_blocked: u64,
+    /// 六件事都过，但投递进站队列失败。
+    pub(crate) send_failed: u64,
+    /// **真的把这条补交给 Core 了**（这一格在真机上出现，才叫"管子通了"）。
+    pub(crate) promoted: u64,
+}
+
+impl PromotionTally {
+    /// 一行人读摘要（挂在提问那一行后面）。
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "晋升账本（本进程）：读到分歧 {} 条——补交 {}／档位挡下 {}／事实挡下 {}／\
+             反查不到号 {}／没留住 {}／投递失败 {}；另有 {} 条读数\"她本就不开口\"",
+            self.no_message_id
+                + self.queue_miss
+                + self.scope_blocked
+                + self.fact_blocked
+                + self.send_failed
+                + self.promoted,
+            self.promoted,
+            self.scope_blocked,
+            self.fact_blocked,
+            self.no_message_id,
+            self.queue_miss,
+            self.send_failed,
+            self.not_diverged,
+        )
+    }
+}
+
+/// 记一格。调用点写 `bump_promotion(|tally| &mut tally.promoted)`。
+///
+/// **为什么是"传一个字段选择器"而不是七个函数**：字段名只在结构体里写一次，
+/// 调用点选错了格子编译就过不去；七个手写函数里，复制粘贴很容易让两个出口
+/// 记进同一个格子——那种错在读数上完全看不出来（总数照样对，只是分布错了）。
+///
+/// **锁只在这一次自增里持有**（`promote_shadow_candidate` 是 async 的，
+/// `StdMutexGuard` 跨 await 会让 future 不再是 `Send`）。
+fn bump_promotion(pick: impl FnOnce(&mut PromotionTally) -> &mut u64) {
+    if let Ok(mut tally) = PROMOTION_TALLY.lock() {
+        *pick(&mut tally) += 1;
+    }
+}
+
+static PROMOTION_TALLY: StdMutex<PromotionTally> = StdMutex::new(PromotionTally {
+    not_diverged: 0,
+    no_message_id: 0,
+    queue_miss: 0,
+    scope_blocked: 0,
+    fact_blocked: 0,
+    send_failed: 0,
+    promoted: 0,
+});
+
+/// 本进程的晋升账本快照。
+#[must_use]
+pub(crate) fn promotion_tally() -> PromotionTally {
+    PROMOTION_TALLY
+        .lock()
+        .map(|tally| *tally)
+        .unwrap_or_default()
+}
+
 /// **补交之前要问的六件事**（一次问完，判据是纯函数）。
 ///
 /// 分开成结构体而不是六个参数，是因为每一条都是一次"差点没想到"：
@@ -421,6 +510,31 @@ fn scope_allows(
         ShadowPromotionScope::Off => false,
         ShadowPromotionScope::Dice => blocked_by == Some("not_sampled"),
         ShadowPromotionScope::All => true,
+    }
+}
+
+/// **不补的时候，这一条该记进哪一格**（账本用）。
+///
+/// 抽成纯函数只为一件事：这个分支决定的是"读数里那两个数哪个涨"，
+/// 而它判反的症状是**分布错了、总数照样对**——真机上看起来只是"档位挡下的特别多"，
+/// 没人能从数上发现。调用点在 `promote_shadow_candidate` 里，那里要跑完整条链子
+/// （留住、登记表、两个查询）才到得了，所以规则不能留在那儿。
+///
+/// 变异：两个分支对调 ⇒ `the_blocked_bucket_separates_scope_from_facts` 红。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromotionBlock {
+    /// 档位不允许补这条规则挡下的（`dice` 档下 `not_sampled` 以外的）。
+    Scope,
+    /// 档位允许，是某个事实不满足。
+    Fact,
+}
+
+#[must_use]
+fn promotion_block(gate: PromotionGate) -> PromotionBlock {
+    if scope_allows(gate.scope, gate.blocked_by) {
+        PromotionBlock::Fact
+    } else {
+        PromotionBlock::Scope
     }
 }
 
@@ -590,6 +704,7 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
     let message_ids = crate::model::core_turn_message_ids(event_id).await;
     // 登记表里存的是 Core 侧的 `i32` 平台消息号；保留那一侧也按 `i32` 存。
     let Some(external_message_id) = message_ids.first().copied() else {
+        bump_promotion(|tally| &mut tally.no_message_id);
         kovi::log::info!(
             "决策 shadow 延后晋升：这条读数反查不到平台消息号（补不了）：event_id={event_id}"
         );
@@ -601,10 +716,12 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
         // 取了就会让后面真的分歧时找不到它）。绝大多数读数是这一支（真机 11:1），
         // 所以这里**刻意不打成功日志**，只在查不到时说一句。
         if !shadow_promotion_present(external_message_id) {
+            bump_promotion(|tally| &mut tally.queue_miss);
             kovi::log::info!(
                 "决策 shadow 延后晋升：保留队列里没有这条消息（多半是没被留住）：event_id={event_id}"
             );
         }
+        bump_promotion(|tally| &mut tally.not_diverged);
         return false;
     }
     // **锁在这一段里就放掉**：下面要 await（两个 tokio 锁保护的账），
@@ -629,6 +746,7 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
         // 走到这里说明这条消息**没被留住**（例如未点名的纯图片：采样器不适用，
         // 也就没有采样结论，因此不进保留队列）。它不影响读数，但会影响"打开开关之后
         // 这条能不能补"——所以要说出来，而不是静默返回。
+        bump_promotion(|tally| &mut tally.queue_miss);
         kovi::log::info!(
             "决策 shadow 延后晋升：保留队列里没有这条消息（多半是没被留住）：event_id={event_id}"
         );
@@ -651,6 +769,7 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
     if scope == crate::config::ShadowPromotionScope::Off {
         // **干跑**：不发，只把"如果开着会怎样"记下来。开关打开之前，这一行是唯一的
         // 真机证据——"会不会补、卡在哪一条、几小时一次"都能从它数出来。
+        bump_promotion(|tally| &mut tally.scope_blocked);
         kovi::log::info!(
             "决策 shadow 延后晋升[干跑·开关是 off]：{}（挡下它的规则={:?} 新鲜度={:?}）",
             describe_promotion_facts(gate),
@@ -660,6 +779,13 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
         return false;
     }
     if !should_promote(gate) {
+        // **两种"不补"分得开**：档位不允许（dice 档下 not_sampled 以外的）与
+        // 档位允许但某个事实不满足。合成一个数的话，`dice` 档下看到的"一条都没补"
+        // 就分不清是"没轮到这一档"还是"轮到了一条都过不了四个事实"。
+        match promotion_block(gate) {
+            PromotionBlock::Scope => bump_promotion(|tally| &mut tally.scope_blocked),
+            PromotionBlock::Fact => bump_promotion(|tally| &mut tally.fact_blocked),
+        }
         kovi::log::info!(
             "决策 shadow 延后晋升跳过：event_id={event_id} 原因={}（已答过={} 接续开着={} 预算够={}）",
             describe_promotion_facts(gate),
@@ -677,10 +803,18 @@ async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bo
     promoted.already_observed = true;
     // 入站许可（`incoming_admission`）已经被第一次提交消费掉了，补交不能再带一份。
     promoted.incoming_admission = None;
-    entry
-        .ingress
-        .try_send(IngressCommand::Message(promoted))
-        .is_ok()
+    match entry.ingress.try_send(IngressCommand::Message(promoted)) {
+        Ok(()) => {
+            bump_promotion(|tally| &mut tally.promoted);
+            true
+        }
+        Err(_) => {
+            // 队列满或接收端没了。**这一格必须与"没够格"分开**：前者是机器的事，
+            // 后者是判据的事，混在一起会让人去调判据。
+            bump_promotion(|tally| &mut tally.send_failed);
+            false
+        }
+    }
 }
 
 /// 把这一轮旁听采样的结论报成一行（变化即报，没变按心跳报）。
@@ -5719,8 +5853,9 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        PromotionGate, ambient_tally_snapshot, ambient_tally_summary, delivered_qq_message_ids,
-        report_ambient_decision, reset_ambient_tally, should_promote,
+        PromotionBlock, PromotionGate, ambient_tally_snapshot, ambient_tally_summary,
+        delivered_qq_message_ids, promotion_block, report_ambient_decision, reset_ambient_tally,
+        should_promote,
     };
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
@@ -6769,6 +6904,20 @@ mod tests {
                     promoted.incoming_admission.is_none(),
                     "入站许可已被第一次提交消费掉，补交不能再带一份"
                 );
+                // **读数要数得出来**：这是一次真的补交，账本上的 `promoted` 必须动，
+                // 而且"她本就不开口"那一格也要各记一次（上面那两次读数）。
+                // 变异：去掉成功那一路的 `bump_promotion(|t| &mut t.promoted)` ⇒ 红。
+                let tally = super::promotion_tally();
+                assert!(tally.promoted >= 1, "补交成功要记在 promoted 上：{tally:?}");
+                assert!(
+                    tally.not_diverged >= 1,
+                    "『她说不会开口』那一次也要记，否则分母只剩分歧：{tally:?}"
+                );
+                assert!(
+                    tally.describe().contains("补交 1") || tally.describe().contains("补交 2"),
+                    "摘要要把这一格打出来：{}",
+                    tally.describe()
+                );
                 // **同一条只能补一次**：候选已经被取走，再问就什么都没有了。
                 assert!(
                     !super::note_shadow_reading(event_id, "would_speak").await,
@@ -6941,9 +7090,95 @@ mod tests {
                     receiver.try_recv().is_err(),
                     "干跑**一个字节都不该发**——真发了就不叫干跑"
                 );
+                // **干跑那一条也要记**：开关是 off 时"一条都没补"的原因是"这一档
+                // 谁都不补"，而打开 dice 之后同一个数会因为"没轮到这一档"而继续涨
+                // ——两种"没补"读的是同一格，语义都是"档位不允许"。
+                // 变异：去掉干跑分支的 `bump_promotion(scope_blocked)` ⇒ 红。
+                assert!(
+                    super::promotion_tally().scope_blocked >= 1,
+                    "开关 off 时被挡下的那一条要记进 scope_blocked：{:?}",
+                    super::promotion_tally()
+                );
             });
 
         crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **晋升账本的摘要要认得出来每一段。**
+    ///
+    /// 它回答的是"打开开关之后什么都没发生，死在哪一段"——五个出口少报一个，
+    /// 那个出口就重新变成无声的（而它恰恰可能是唯一在动的那一个）。
+    ///
+    /// 变异（两条都要跑）：
+    /// ① `describe` 里去掉任意一段 ⇒ 第 1 条断言红；
+    /// ② 第一行的"读到分歧 N 条"漏掉某一格 ⇒ 第 2 条断言红。
+    #[test]
+    fn the_promotion_ledger_names_every_stage_it_died_at() {
+        let tally = super::PromotionTally {
+            not_diverged: 11,
+            no_message_id: 1,
+            queue_miss: 2,
+            scope_blocked: 3,
+            fact_blocked: 4,
+            send_failed: 5,
+            promoted: 6,
+        };
+        let text = tally.describe();
+        for stage in [
+            "读到分歧 21 条",
+            "补交 6",
+            "档位挡下 3",
+            "事实挡下 4",
+            "反查不到号 1",
+            "没留住 2",
+            "投递失败 5",
+            "11 条读数",
+        ] {
+            assert!(text.contains(stage), "摘要里少了「{stage}」：{text}");
+        }
+        // 空账本也要说得出话（不能是一行空字符串），且每一格都是 0。
+        let empty = super::PromotionTally::default().describe();
+        assert!(empty.contains("补交 0"), "{empty}");
+        assert!(empty.contains("读到分歧 0 条"), "{empty}");
+    }
+
+    /// **不补的时候记哪一格：档位不允许 ≠ 事实不允许。**
+    ///
+    /// 变异（两条都要跑）：
+    /// ① `promotion_block` 两个分支对调 ⇒ 前两条断言红；
+    /// ② 判据换成 `facts_clear(gate)`（把"事实"当成"档位"）⇒ 第 3 条断言红。
+    #[test]
+    fn the_blocked_bucket_separates_scope_from_facts() {
+        use crate::config::ShadowPromotionScope;
+        let gate = |scope, blocked_by: Option<&'static str>| PromotionGate {
+            scope,
+            blocked_by,
+            age: std::time::Duration::from_secs(1),
+            window: std::time::Duration::from_secs(60),
+            continuation_active: false,
+            already_answered: false,
+            budget_available: true,
+        };
+        assert_eq!(
+            promotion_block(gate(ShadowPromotionScope::Dice, Some("too_short"))),
+            PromotionBlock::Scope,
+            "dice 档下别的规则挡下的，是**档位**不允许"
+        );
+        assert_eq!(
+            promotion_block(gate(ShadowPromotionScope::Off, Some("not_sampled"))),
+            PromotionBlock::Scope,
+            "开关是 off 时谁都不补，也算档位"
+        );
+        assert_eq!(
+            promotion_block(gate(ShadowPromotionScope::Dice, Some("not_sampled"))),
+            PromotionBlock::Fact,
+            "dice 档放行了 not_sampled ⇒ 接下来不补只能是事实的问题"
+        );
+        assert_eq!(
+            promotion_block(gate(ShadowPromotionScope::All, Some("too_short"))),
+            PromotionBlock::Fact,
+            "all 档放行一切 ⇒ 同上"
+        );
     }
 
     /// **延后晋升的判据：只有"开着、还新鲜、她没在追话"才补。**

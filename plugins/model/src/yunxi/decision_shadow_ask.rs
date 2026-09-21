@@ -131,10 +131,15 @@ pub(crate) fn spawn_ask(
     // （§9.74 踩过同一个坑：那条读数永远打在"还没采过样"的那一刻）。挂在提问这一行上
     // （≈2 条/小时），一小时内就能看出留住那一步有没有在跑。
     let (retained, held) = crate::yunxi::bridge::shadow_promotion_snapshot();
+    // **晋升账本挂在这一行上**（≈12 条/小时 ⇒ 5 分钟一次心跳）。为什么不挂维护轮：
+    // 那一轮 12 小时才转一圈、进程重启即清零，部署一频繁它永远打在"还没有读数"的
+    // 那一刻（§9.74 踩过同一个坑）。开关打开之后"什么都没发生"有五个各自无声的
+    // 出口，只有把每个出口的计数摆在一条会定期出现的行上，才问得出"死在哪一段"。
     kovi::log::info!(
         "决策 shadow 提问已发出（只记录不发）：event_id={event_id} 门={channel:?} 规则={}；\
-         延后晋升已留住 {retained} 条候选（当前持有 {held} 条）",
-        rule.unwrap_or("-")
+         延后晋升已留住 {retained} 条候选（当前持有 {held} 条）；{}",
+        rule.unwrap_or("-"),
+        crate::yunxi::bridge::promotion_tally().describe()
     );
     kovi::tokio::spawn(async move {
         let mut messages = context;
