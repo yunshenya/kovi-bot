@@ -315,7 +315,7 @@ pub fn run_persona_distill_cli(
     let mut unreadable = 0usize;
     let mut first_error: Option<String> = None;
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut candidates: Vec<Vec<GroupTurn>> = Vec::new();
+    let mut candidates: Vec<(Option<chrono::DateTime<chrono::Utc>>, Vec<GroupTurn>)> = Vec::new();
     // **先按时间升序**，再挖候选。
     //
     // 导出的 SQL 是 `ORDER BY occurred_at DESC`（倒序），所以"文件顺序"是
@@ -352,7 +352,7 @@ pub fn run_persona_distill_cli(
     // 同一时间戳按行号，缺时间戳的按原文件次序。
     ordered.sort_by_key(|(stamp, index, _)| (*stamp, *index));
 
-    for (_, _, line) in ordered {
+    for (stamp, _, line) in ordered {
         samples += 1;
         // 单条读不回来不该让整批失败：那是"这一条语料有问题"，
         // 由语料门禁（`hygiene.dialogue_corpus_fresh`）负责报。
@@ -375,7 +375,7 @@ pub fn run_persona_distill_cli(
                 .collect::<Vec<_>>()
                 .join("\u{1f}");
             if seen.insert(key) {
-                candidates.push(candidate);
+                candidates.push((stamp, candidate));
             }
         }
     }
@@ -393,7 +393,7 @@ pub fn run_persona_distill_cli(
              先核对形状与前缀，再重跑。"
         );
     }
-    for candidate in &candidates {
+    for (stamp, candidate) in &candidates {
         let messages: Vec<serde_json::Value> = candidate
             .iter()
             .map(|turn| {
@@ -403,7 +403,14 @@ pub fn run_persona_distill_cli(
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::json!({ "messages": messages }))?;
+        // 时间跟着候选一起往下走：没有它，任何"按时间分批"的实验都只能靠
+        // **文件顺序**猜方向，而那正是刚踩过的那个坑（导出是倒序）。
+        // 教师那边把这一格原样带进示范，于是整条链路都能按时间排序。
+        let mut line = serde_json::json!({ "messages": messages });
+        if let Some(stamp) = stamp {
+            line["occurred_at"] = serde_json::Value::String(stamp.to_rfc3339());
+        }
+        writeln!(out, "{line}")?;
     }
     Ok(format!(
         "样本 {samples} 条（{} 行读不回来）→ 群消息 {messages} 条 → 候选 {} 条（去重后）",
@@ -821,6 +828,21 @@ mod tests {
             "候选必须按时间升序，实际顺序不对：{text}"
         );
         assert!(summary.contains('3'), "摘要要报出候选条数：{summary}");
+        // 时间要跟着候选一起出来，否则下游只能靠文件顺序猜方向。
+        let first: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("有候选")).expect("合法 JSON");
+        assert_eq!(
+            first.get("occurred_at").and_then(|value| value.as_str()),
+            Some("2026-09-20T06:00:00+00:00"),
+            "第一条（最早）要带它自己的时间：{text}"
+        );
+        let last: serde_json::Value =
+            serde_json::from_str(text.lines().last().expect("有候选")).expect("合法 JSON");
+        assert_eq!(
+            last.get("occurred_at").and_then(|value| value.as_str()),
+            Some("2026-09-20T12:00:00+00:00"),
+            "最后一条（最晚）也要带时间：{text}"
+        );
     }
 
     /// **群历史那段载荷里的真实消息取得到。**
