@@ -258,11 +258,60 @@ static LAST_AMBIENT_DECISION: std::sync::Mutex<Option<(&'static str, std::time::
 /// 心跳间隔：状态没变也至少这么久报一次。
 const AMBIENT_DECISION_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1800);
 
+/// **每一条**采样结论的累计计数（本进程内）。
+///
+/// # 为什么日志不够，非要另加一个计数器
+///
+/// 下面那行日志**只在结论变化时报**（外加 30 分钟心跳），所以
+/// "`waiting_for_more_messages` 11 次"说的是"报了 11 次"，**不是"挡下 11 条"**。
+/// 而第 3 步要判的恰恰是"这条公式到底挡下了多少条、各挡在哪个理由上"——
+/// 例如"掷骰子没中"与"额度用完了"是两件完全不同的事：前者是"她本来就可能接，
+/// 但这次没轮到"，后者是"她今天已经说得够多了"。
+///
+/// 真机上反事实读数出现分歧（她说会开口、而代码沉默）时，**没有这一格就解释不了**：
+/// 分不清是"骰子没中"还是"额度用完"。所以这一格不是"多记一个数"，
+/// 它是"分歧逐条可解释"的前置条件（§9.72 第三节把它列为没做的事）。
+static AMBIENT_TALLY: std::sync::Mutex<Option<std::collections::BTreeMap<&'static str, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// 记一条采样结论。**锁失败直接返回**：这是旁路读数，绝不该影响入站处理。
+fn tally_ambient_decision(decision: AmbientDecision) {
+    let Ok(mut slot) = AMBIENT_TALLY.lock() else {
+        return;
+    };
+    *slot
+        .get_or_insert_with(std::collections::BTreeMap::new)
+        .entry(decision.kind())
+        .or_default() += 1;
+}
+
+/// **仅供测试**：把计数器清零。它在一个测试进程里是共享的，用例之间会互相污染。
+#[cfg(test)]
+pub(super) fn reset_ambient_tally() {
+    if let Ok(mut slot) = AMBIENT_TALLY.lock() {
+        *slot = None;
+    }
+}
+
+/// 本进程累计的采样结论分布（给维护轮读）。**只读**。
+#[must_use]
+pub(crate) fn ambient_tally_snapshot() -> Vec<(&'static str, u64)> {
+    AMBIENT_TALLY
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|tally| tally.clone()))
+        .map(|tally| tally.into_iter().collect())
+        .unwrap_or_default()
+}
+
 /// 把这一轮旁听采样的结论报成一行（变化即报，没变按心跳报）。
 ///
 /// 静态量取锁失败时**直接返回**：这是旁路日志，绝不该因为它影响入站处理
 /// （同一份纪律写在 `wire_audit` 上：审计是旁路，写不成也不影响这一轮）。
 fn report_ambient_decision(group_id: i64, decision: AmbientDecision) {
+    // **先计数再判要不要报**：计数是"每一条"，报是"变化才报"。
+    // 顺序反过来的话，被 `should_report` 挡掉的那些就永远数不到。
+    tally_ambient_decision(decision);
     let Ok(mut last) = LAST_AMBIENT_DECISION.lock() else {
         return;
     };
@@ -5199,9 +5248,43 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::delivered_qq_message_ids;
+    use super::{
+        ambient_tally_snapshot, delivered_qq_message_ids, report_ambient_decision,
+        reset_ambient_tally,
+    };
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
+
+    /// **计数器数的是"每一条"，不是"报了的那几条"。**
+    ///
+    /// 这一格的价值全在这个区别上：日志那行只在结论变化时报，
+    /// 若计数器放在 `should_report` 之后，被它挡掉的那些就永远数不到，
+    /// 于是"各挡下多少条"这个问题的答案会**系统性地偏小**。
+    ///
+    /// 变异：把 `tally_ambient_decision(decision)` 挪到 `should_report` 之后 ⇒ 这条红。
+    #[test]
+    fn the_ambient_tally_counts_every_decision_not_only_the_reported_ones() {
+        let group = 424242_i64;
+        // 先把这一格清零（静态量在同一个测试进程里是共享的）。
+        reset_ambient_tally();
+        // 同一个结论连着来三条：日志只会报**第一条**（其余是"没变化"），
+        // 而计数器必须数到三。
+        for _ in 0..3 {
+            report_ambient_decision(group, AmbientDecision::NotSampled { percent: 45 });
+        }
+        report_ambient_decision(group, AmbientDecision::Request { percent: 45 });
+        let tally = ambient_tally_snapshot();
+        let count = |kind: &str| {
+            tally
+                .iter()
+                .find(|(name, _)| *name == kind)
+                .map(|(_, count)| *count)
+                .unwrap_or(0)
+        };
+        assert_eq!(count("not_sampled"), 3, "没变化的那些也要数进去");
+        assert_eq!(count("request"), 1);
+        reset_ambient_tally();
+    }
 
     fn ambient_policy() -> AmbientAttentionPolicy {
         AmbientAttentionPolicy {

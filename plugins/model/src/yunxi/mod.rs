@@ -1829,6 +1829,30 @@ pub(crate) async fn decision_coverage(window_days: i64) -> Result<String, String
         .map_err(|error| error.to_string())
 }
 
+/// 本进程累计的**群聊旁听采样结论分布**：那条手写公式各挡在哪个理由上。
+///
+/// 第 3 步要判"这条公式到底做了什么"，而日志里那行只在结论变化时报——
+/// "报了 11 次"不等于"挡下 11 条"。这一行给的是**按条计数**。
+/// 与反事实读数配合才有意义：出现"她说会开口而代码沉默"时，
+/// 要能分清那是**掷骰子没中**还是**额度用完**（见 `bridge::AMBIENT_TALLY`）。
+///
+/// **口径如实写在行里**：进程内累计，重启即清零。
+pub(crate) fn ambient_gate_tally() -> String {
+    let tally = bridge::ambient_tally_snapshot();
+    if tally.is_empty() {
+        return "群聊旁听采样（本进程累计）：还没有采过样（重启即清零）".to_owned();
+    }
+    let total: u64 = tally.iter().map(|(_, count)| *count).sum();
+    let detail: Vec<String> = tally
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    format!(
+        "群聊旁听采样（本进程累计，重启即清零）：共 {total} 条——{}",
+        detail.join("、")
+    )
+}
+
 /// 读一次**影子对拍**（第 3 步）：权重说会不会开口，与这一轮发出去没有，逐条并排。
 ///
 /// 与 `decision_coverage` 分工：那个报"**有没有问到她**"（分母），这个报
