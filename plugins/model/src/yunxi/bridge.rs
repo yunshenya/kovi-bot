@@ -452,6 +452,59 @@ fn describe_promotion_facts(gate: PromotionGate) -> &'static str {
     }
 }
 
+/// **把"补交"这件事标在事件上**（两件事：跳过 Core 的减量、登记这个回合的结局）。
+///
+/// 抽成函数是为了它**能被用例盯住**：写在提交那条长函数里的话，"登记"这一步漏了
+/// 也不会有任何测试红（跑变异时发现的——去掉登记那行，1422 条用例全绿）。
+#[must_use]
+fn apply_promotion_marker(event: WorldEvent, message: &InboundMessage) -> WorldEvent {
+    if !message.already_observed {
+        return event;
+    }
+    remember_promoted_turn(event.id());
+    event.mark_already_observed()
+}
+
+/// **补交出去的回合**（`EventId`）：开关打开之后，"补交到底有没有变成一次真的开口"
+/// 只有走完那一轮才知道。
+///
+/// 为什么值得单独记：补交那条路的日志到"已把这条补交给 Core 当候选"就断了——
+/// 而**候选不等于开口**（Core 还要判一次、模型还要写一条正文）。翻开开关之后
+/// 最该看的正是"补了几条、其中几条真的发出去了"，这一格不给出来，就只能靠
+/// 覆盖率读数间接推断。
+static SHADOW_PROMOTED_TURNS: StdMutex<Option<std::collections::VecDeque<yunxi_core::EventId>>> =
+    StdMutex::new(None);
+
+/// 补交的回合有界表：满了丢最旧的（丢的是"这一轮的结局"，不影响她说话）。
+const MAX_SHADOW_PROMOTED_TURNS: usize = 64;
+
+/// 记下"这一轮是补交来的"（在事件提交时调）。
+fn remember_promoted_turn(event_id: yunxi_core::EventId) {
+    let Ok(mut slot) = SHADOW_PROMOTED_TURNS.lock() else {
+        return;
+    };
+    let queue = slot.get_or_insert_with(std::collections::VecDeque::new);
+    queue.push_back(event_id);
+    while queue.len() > MAX_SHADOW_PROMOTED_TURNS {
+        queue.pop_front();
+    }
+}
+
+/// **这一轮是不是补交来的**：是就取走（同一轮只会结束一次，留着会让下一轮误报）。
+#[must_use]
+fn take_promoted_turn(event_id: yunxi_core::EventId) -> bool {
+    let Ok(mut slot) = SHADOW_PROMOTED_TURNS.lock() else {
+        return false;
+    };
+    let Some(queue) = slot.as_mut() else {
+        return false;
+    };
+    let Some(index) = queue.iter().position(|candidate| *candidate == event_id) else {
+        return false;
+    };
+    queue.remove(index).is_some()
+}
+
 /// 队列里还有没有这条消息（**只查不取**）。
 ///
 /// 给"这一条读数本来就不会开口"那一支做链路体检用：查不到就说明留住那一步没覆盖到它
@@ -4355,6 +4408,18 @@ impl CognitiveTurnObserver for KoviCoreObserver<'_> {
 impl KoviCoreObserver<'_> {
     /// Applies Core's verdict to the host's delivery, memory, and lease state.
     async fn on_turn_inner(&mut self, event: &WorldEvent, report: &TurnReport) {
+        // **补交的回合走完了：她到底开没开口。**
+        //
+        // 补交那条路的日志到"已交给 Core 当候选"就断了，而**候选不等于开口**：
+        // Core 还要判一次、模型还要写一条正文。翻开开关之后最该看的正是这一格
+        // （"补了几条、其中几条真的发出去了"），不然只能靠覆盖率读数间接推。
+        if take_promoted_turn(event.id()) {
+            kovi::log::info!(
+                "决策 shadow 延后晋升的回合走完了：event_id={} 投递 {} 条（0 条＝这一轮她还是没开口）",
+                event.id(),
+                report.delivered_replies.len()
+            );
+        }
         // **主动接触的结算。** Core 把"这一轮真的投出去了一条对人说的主动接触吗"
         // 交回来（`report.initiative`），宿主据此回填自己那本账（冷却、配额）与那条
         // `proactive` 记忆——投递由 Core 做，而账本归宿主。没有登记的那一轮
@@ -5060,11 +5125,7 @@ async fn resolve_and_submit_inner(
     ));
     // **补交的重放要带上"已经观察过"**（§9.87）：这条消息作为观察已经进过一次
     // 感知层，Core 那边不能再跑一次减量——否则同一条消息的情绪/关系增量记两遍。
-    let event = if message.already_observed {
-        event.mark_already_observed()
-    } else {
-        event
-    };
+    let event = apply_promotion_marker(event, message);
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
@@ -6716,6 +6777,91 @@ mod tests {
             });
 
         crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **"补交"这件事真的标在事件上了**（两件一起）：跳过 Core 的减量 + 登记结局。
+    ///
+    /// 这条用例是补出来的：第一版把这两件事写在提交那条长函数里，去掉"登记"那行之后
+    /// **1422 条用例全绿**——跑变异才发现那一格没有网。
+    ///
+    /// 变异：`apply_promotion_marker` 里去掉 `remember_promoted_turn(...)` ⇒ 红。
+    #[test]
+    fn a_promoted_event_is_marked_and_its_turn_registered() {
+        let mut message = inbound(ConversationAddress::Group { group_id: 987_654 }, false);
+        message.already_observed = true;
+        let event = WorldEvent::message_received(
+            EventPriority::High,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: yunxi_core::PersonId::new(),
+                content: MessageContent::text("青蛙好啊"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let id = event.id();
+        let marked = super::apply_promotion_marker(event, &message);
+        assert!(
+            marked.already_observed(),
+            "要标成'已经观察过'（Core 才不会重复减量）"
+        );
+        assert!(
+            super::take_promoted_turn(id),
+            "还要登记这个回合，等它走完时回报'到底开没开口'"
+        );
+
+        // 不是补交的那些**一件都不该做**。
+        let plain = inbound(ConversationAddress::Group { group_id: 987_654 }, false);
+        let event = WorldEvent::message_received(
+            EventPriority::High,
+            MessageReceivedEvent {
+                message_id: MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: yunxi_core::PersonId::new(),
+                content: MessageContent::text("普通一条"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: ConversationKind::Group,
+                addressed_to_agent: false,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: false,
+                visible_reply_allowed: true,
+            },
+        );
+        let id = event.id();
+        let untouched = super::apply_promotion_marker(event, &plain);
+        assert!(!untouched.already_observed(), "普通回合不该被标");
+        assert!(!super::take_promoted_turn(id), "普通回合不该被登记");
+    }
+
+    /// **补交的回合要有"结局"那一格**：候选不等于开口。
+    ///
+    /// 判据是"登记过、结束时取走一次、再问就没有"——留着会让下一轮误报成补交回合。
+    ///
+    /// 变异：`take_promoted_turn` 改成不 `remove`（只查）⇒ 第二次仍返回真 ⇒ 红。
+    #[test]
+    fn a_promoted_turn_is_reported_once_and_only_once() {
+        let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+        assert!(
+            !super::take_promoted_turn(event_id),
+            "没登记过的不该被当成补交"
+        );
+        super::remember_promoted_turn(event_id);
+        assert!(super::take_promoted_turn(event_id), "登记过的要认得出来");
+        assert!(
+            !super::take_promoted_turn(event_id),
+            "**同一轮只报一次**：取走了就不该再报（不然下一轮会被误报成补交）"
+        );
     }
 
     /// **留住那一步要有读数**：它是无声的（开关关着时不发任何东西），
