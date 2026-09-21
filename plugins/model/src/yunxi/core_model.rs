@@ -9197,13 +9197,20 @@ impl ModelBackend for KoviModelBackend {
                 // 是空的——"这一轮问过模型没有"这个分母算不出来。
                 crate::yunxi::decision_shadow_log::remember(
                     input.event.id(),
-                    crate::yunxi::decision_shadow_log::ShadowRecord {
+                    // **没问过就没有"权重那一侧"的读数**，这条规则在
+                    // `decision_shadow_log::reading` 里（用例盯的是生产函数，不是夹具）。
+                    //
+                    // 这里原来一律写 `spoke`/`silent`，于是"被门挡下、模型压根没被
+                    // 叫起来"的回合在账本上写着 `shadow_decision='silent'`——读起来像
+                    // "权重选择了沉默"，而真相是**没人问过它**。2026-09-21 部署当天
+                    // 就在库里看到 2 行这样的假读数。
+                    crate::yunxi::decision_shadow_log::reading(
                         consulted,
-                        decision: Some(match shadow.model {
+                        match shadow.model {
                             ShadowSpeakDecision::Spoke => "spoke",
                             ShadowSpeakDecision::Silent => "silent",
-                        }),
-                    },
+                        },
+                    ),
                 );
                 if let Some(class) = shadow.class() {
                     kovi::log::info!(

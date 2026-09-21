@@ -32,6 +32,19 @@ pub(crate) struct ShadowRecord {
     pub(crate) decision: Option<&'static str>,
 }
 
+/// **造一条读数**：`consulted` 为假时，权重那一侧**没有读数**。
+///
+/// 抽成生产函数而不是在调用点就地拼，是为了让用例**盯得住生产代码**——
+/// 第一版把这条规则写在测试的夹具里，于是"把生产代码改回一律写 `silent`"
+/// 这个变异**测出来是绿的**：夹具自证，代码没人管。这正是 §1.2 说的"假测试"。
+#[must_use]
+pub(crate) fn reading(consulted: bool, model_decision: &'static str) -> ShadowRecord {
+    ShadowRecord {
+        consulted,
+        decision: consulted.then_some(model_decision),
+    }
+}
+
 static PENDING: Mutex<VecDeque<(EventId, ShadowRecord)>> = Mutex::new(VecDeque::new());
 
 /// 记下这一轮的读数，等回放落库时取走。
@@ -84,13 +97,13 @@ impl Default for ShadowAskPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PENDING, ShadowRecord, remember, take};
+    use super::{MAX_PENDING, ShadowRecord, reading, remember, take};
     use yunxi_core::EventId;
 
     fn record(consulted: bool) -> ShadowRecord {
         ShadowRecord {
             consulted,
-            decision: Some("silent"),
+            decision: consulted.then_some("silent"),
         }
     }
 
@@ -102,6 +115,25 @@ mod tests {
         remember(id, record(true));
         assert_eq!(take(id), Some(record(true)));
         assert_eq!(take(id), None, "取过就不该再有");
+    }
+
+    /// **没问过就不能有"权重那一侧"的读数。**
+    ///
+    /// 这一条钉的是部署当天在库里看到的 2 行假读数：被门挡下、模型压根没被叫起来
+    /// 的回合，账本上写着 `shadow_decision='silent'`——读起来像"权重选择了沉默"，
+    /// 而真相是**没人问过它**。`consulted=false` 时这一格必须是 `None`（= 没有读数）。
+    ///
+    /// 变异：把 `consulted.then_some(...)` 改回一律 `Some(...)` ⇒ 这条红。
+    #[test]
+    fn an_unconsulted_turn_has_no_model_side_reading() {
+        assert_eq!(reading(true, "silent").decision, Some("silent"));
+        assert_eq!(reading(true, "spoke").decision, Some("spoke"));
+        assert_eq!(
+            reading(false, "silent").decision,
+            None,
+            "没问过模型时不许写一个'她说沉默'的读数"
+        );
+        assert!(!reading(false, "spoke").consulted);
     }
 
     /// 没记过的事件拿不到东西——**不许凭空造一个读数**。
