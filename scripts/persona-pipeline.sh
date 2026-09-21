@@ -8,6 +8,7 @@
 #   scripts/persona-pipeline.sh split       # 按上下文分组切 train/valid/test
 #   scripts/persona-pipeline.sh train  <底模> [适配器名]
 #   scripts/persona-pipeline.sh eval   <底模> [适配器名]
+#   scripts/persona-pipeline.sh consolidate <底模>   # §7.5 两轮巩固探针（本机、不花钱）
 #   scripts/persona-pipeline.sh all     <底模> [适配器名]   # 全跑（含花钱那步）
 #
 # # 为什么要有这个脚本
@@ -165,11 +166,53 @@ cmd_eval() {
         --temperature "$TEMPERATURE" --candidates "$DATA/test-contexts.jsonl"
 }
 
+# §7.5 那两轮巩固探针。**先把判据登记好，再训**——所以顺序是
+# build（写预登记 + 三个文件）→ 训 A → 在 A 之上训 B → 训对照 A800 → verdict。
+#
+# 为什么要训对照：主判据（A vs B）只回答"接着训会不会更好"，而 B 比 A 多训了
+# 一倍步数——"更多步"与"更多数据"分不开。对照 A800 用**同一批数据**训到同样步数，
+# 于是"多训就更好"这个解释可以被证伪。对照是**事后加的**，如实标着。
+cmd_consolidate() {
+    local model="${1:?用法: consolidate <底模>}"
+    need "$DATA/candidates-timed.jsonl" "先用带时间的语料重挖一次（export 之后 mine）"
+    need "$DATA/demos-all.jsonl" "先跑 demos"
+    local out="$DATA/consolidate"
+    log "建两批 + 探针，并写下预登记（判据先登记）"
+    "$VENV/bin/python" "$ROOT/scripts/consolidate-probe.py" build \
+        "$DATA/candidates-timed.jsonl" "$DATA/demos-all.jsonl" "$out"
+    local common=(--model "$model" --fine-tune-type lora --mask-prompt --batch-size 1
+        --max-seq-length "${PIPELINE_SEQ:-768}" --learning-rate "${PIPELINE_LR:-2e-5}"
+        --seed "$SEED" --val-batches 8)
+    log "第一轮：批 A"
+    "$VENV/bin/python" -m mlx_lm lora "${common[@]}" --train --test \
+        --data "$out/a" --iters "${PIPELINE_ITERS:-400}" --steps-per-report 100 \
+        --adapter-path "$HOME/models/consolidate-a" 2>&1 | tee /tmp/consolidate-a.log | grep -E "Test loss"
+    log "第二轮：在 A 之上继续训批 B"
+    "$VENV/bin/python" -m mlx_lm lora "${common[@]}" --train --test \
+        --data "$out/b" --iters "${PIPELINE_ITERS:-400}" --steps-per-report 100 \
+        --resume-adapter-file "$HOME/models/consolidate-a/adapters.safetensors" \
+        --adapter-path "$HOME/models/consolidate-b" 2>&1 | tee /tmp/consolidate-b.log | grep -E "Test loss"
+    log "对照：只用批 A，训到同样的总步数"
+    "$VENV/bin/python" -m mlx_lm lora "${common[@]}" --train --test \
+        --data "$out/a" --iters "$(( ${PIPELINE_ITERS:-400} * 2 ))" \
+        --steps-per-report 200 --adapter-path "$HOME/models/consolidate-a800" \
+        2>&1 | tee /tmp/consolidate-a800.log | grep -E "Test loss"
+    local a b c
+    a=$(grep -o 'Test loss [0-9.]*' /tmp/consolidate-a.log | tail -1 | cut -d' ' -f3)
+    b=$(grep -o 'Test loss [0-9.]*' /tmp/consolidate-b.log | tail -1 | cut -d' ' -f3)
+    c=$(grep -o 'Test loss [0-9.]*' /tmp/consolidate-a800.log | tail -1 | cut -d' ' -f3)
+    log "判据（预登记在 $out/pre-registration.json）"
+    "$VENV/bin/python" "$ROOT/scripts/consolidate-probe.py" verdict \
+        "$out/pre-registration.json" "$a" "$b"
+    echo "[对照，事后加的] A800=$c：用同一批数据训到同样步数"
+}
+
 case "${1:-}" in
     export) cmd_export ;;
     mine)   cmd_mine ;;
     demos)  cmd_demos ;;
     split)  cmd_split ;;
+    consolidate) cmd_consolidate "${2:?用法: consolidate <底模>}" ;;
     train)  cmd_train "${2:?用法: train <底模> [适配器名]}" "${3:-}" ;;
     eval)   cmd_eval  "${2:?用法: eval <底模> [适配器名]}" "${3:-}" ;;
     all)
