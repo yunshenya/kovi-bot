@@ -648,6 +648,15 @@ pub(crate) struct GroupHandlingDecision {
     /// even while another reply is active. This includes @self/reply candidates;
     /// the worker still resolves whether a reply target is actually Yunxi.
     pub(crate) explicit_batch_request: bool,
+    /// **这一条为什么进/没进采样**（`AmbientDecision::kind()` 的短名）。
+    /// `None` = 采样器压根不适用（点名/引用/纯图片那些早返回的分支）。
+    ///
+    /// 为什么要一路带到入站日志：第 3 步的验收是"shadow 分歧逐条可解释"，
+    /// 而分歧是"权重说会开口、代码沉默"——要解释它就得知道**当时是哪条规则挡下的**。
+    /// 账本那一行只有 `attention_reason = background_observation`，看不出是骰子没中
+    /// 还是"还没攒够 4 条"；以前只能拿时间戳去猜（§9.75 就是这么读出来的），
+    /// 有了这一格才能**按 event_id 精确对**——而且不用加列。
+    pub(crate) ambient_kind: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1673,7 +1682,7 @@ impl CoreBridge {
         incoming_admission: IncomingAdmission,
         replies_to_agent: bool,
     ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_group(event, true) else {
+        let Some(mut message) = InboundMessage::from_group(event, true, None) else {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.replies_to_agent_hint = replies_to_agent;
@@ -1689,9 +1698,11 @@ impl CoreBridge {
         event: &GroupMsgEvent,
         incoming_admission: IncomingAdmission,
         planner_attention_requested: bool,
+        ambient_kind: Option<&'static str>,
         sender_is_admin: bool,
     ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_group(event, planner_attention_requested)
+        let Some(mut message) =
+            InboundMessage::from_group(event, planner_attention_requested, ambient_kind)
         else {
             return EnqueueOutcome::SkippedInvalid;
         };
@@ -1701,7 +1712,8 @@ impl CoreBridge {
     }
 
     pub(crate) fn enqueue_group_observation(&self, event: &GroupMsgEvent) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_group(event, false) else {
+        // 观察副本是宿主自己降级的（没进采样器），所以没有采样结论可带。
+        let Some(mut message) = InboundMessage::from_group(event, false, None) else {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.visible_reply_allowed = false;
@@ -1835,7 +1847,7 @@ impl CoreBridge {
         &self,
         event: &GroupMsgEvent,
     ) -> anyhow::Result<usize> {
-        let Some(message) = InboundMessage::from_group(event, false) else {
+        let Some(message) = InboundMessage::from_group(event, false, None) else {
             return Ok(0);
         };
         self.flush_message_collisions(message.sender_user_id, message.address)
@@ -1901,7 +1913,7 @@ impl CoreBridge {
             && self.action_arbiter.is_some()
             && self.action_port.is_some()
             && core_group_payload_is_supported(&event.message, event.borrow_text())
-            && InboundMessage::from_group(event, false).is_some()
+            && InboundMessage::from_group(event, false, None).is_some()
     }
 
     pub(crate) fn classify_group(
@@ -1914,6 +1926,7 @@ impl CoreBridge {
                 handling: GroupCoreHandling::Unsupported,
                 planner_attention_requested: false,
                 explicit_batch_request: false,
+                ambient_kind: None,
             };
         }
         // 控制面命令(#禁言/#授权群/#删除本群数据 等)始终留给 Host 处理。
@@ -1924,6 +1937,7 @@ impl CoreBridge {
                 handling: GroupCoreHandling::Observe,
                 planner_attention_requested: false,
                 explicit_batch_request: false,
+                ambient_kind: None,
             };
         }
         // 群处于显式暂停(#禁言)或发送被拒退避时，即使被点名、被引用或处于
@@ -1935,6 +1949,7 @@ impl CoreBridge {
                 handling: GroupCoreHandling::Observe,
                 planner_attention_requested: false,
                 explicit_batch_request: false,
+                ambient_kind: None,
             };
         }
         let addressed = message_at_self(&event.message, event.self_id)
@@ -1968,12 +1983,17 @@ impl CoreBridge {
                 handling: GroupCoreHandling::Observe,
                 planner_attention_requested: false,
                 explicit_batch_request: false,
+                ambient_kind: None,
             };
         }
-        let planner_attention_requested = !addressed
-            && !reply_target_candidate
-            && !explicit_batch_request
-            && self.should_request_ambient_attention(event);
+        // 采样结论**带出来**：它既是"要不要给 Core 决策权"的依据，也是入站日志里
+        // "这一条为什么没进采样"的答案（见 `GroupHandlingDecision::ambient_kind`）。
+        let ambient = if addressed || reply_target_candidate || explicit_batch_request {
+            None
+        } else {
+            self.ambient_decision_for(event)
+        };
+        let planner_attention_requested = ambient.is_some_and(AmbientDecision::requests);
         let handling = if addressed
             || reply_target_candidate
             || explicit_batch_request
@@ -1987,15 +2007,18 @@ impl CoreBridge {
             handling,
             planner_attention_requested,
             explicit_batch_request,
+            ambient_kind: ambient.map(AmbientDecision::kind),
         }
     }
 
-    fn should_request_ambient_attention(&self, event: &GroupMsgEvent) -> bool {
+    /// 这条未点名群消息的采样结论。`None` = 采样器**不适用于它**
+    /// （指向别人、引用、纯图片），与"采样了但没放行"是两件事。
+    fn ambient_decision_for(&self, event: &GroupMsgEvent) -> Option<AmbientDecision> {
         // Messages explicitly routed to another member, or quote replies that
         // require Host-side context resolution, are observations rather than
         // opportunities for an unsolicited interjection.
         if !ambient_group_payload_can_be_sampled(&event.message) {
-            return false;
+            return None;
         }
         let text = event.borrow_text().unwrap_or_default().trim();
         let has_image = event.message.iter().any(|segment| segment.type_ == "image");
@@ -2004,7 +2027,7 @@ impl CoreBridge {
         // 图片每次都进入语义评估（接续窗口内更是确定性放行），表现为
         // "只要发图片她必回复"。图片要和文字一起出现才算一条可接的群聊消息。
         if has_image && text.is_empty() {
-            return false;
+            return None;
         }
         // 接续对话窗口:芸汐最近是否在本群发过可见消息(由 MessageTransport
         // 统一标记)。窗口内短消息也有机会进入语义评估,窗口外保持严格。
@@ -2061,7 +2084,7 @@ impl CoreBridge {
         // 就是每小时上千行，那种日志等于没有。心跳保证"一直等消息"与
         // "这段代码死了"能分开。
         report_ambient_decision(event.group_id, decision);
-        decision.requests()
+        Some(decision)
     }
 
     fn try_enqueue(&self, message: InboundMessage) -> EnqueueOutcome {
@@ -2570,6 +2593,12 @@ struct InboundMessage {
     /// Ambient group turns set this only when the local sampler has decided
     /// that Core may spend a model turn evaluating a possible interjection.
     planner_attention_requested: bool,
+    /// 这一条进/没进采样的**原因短名**（`AmbientDecision::kind()`）。
+    ///
+    /// 只用来落一行诊断日志：第 3 步的反事实读数要"逐条可解释"，
+    /// 而解释需要"当时是哪条规则挡下的"。它**不参与任何判定**——
+    /// 采样结论已经在 `planner_attention_requested` 里生效过了。
+    ambient_kind: Option<&'static str>,
     /// Host conversation admission captured before this event entered the
     /// asynchronous Core queues. It is consumed exactly once by the model
     /// backend and never crosses into the platform-neutral Core event schema.
@@ -2581,7 +2610,11 @@ struct InboundMessage {
 }
 
 impl InboundMessage {
-    fn from_group(event: &GroupMsgEvent, planner_attention_requested: bool) -> Option<Self> {
+    fn from_group(
+        event: &GroupMsgEvent,
+        planner_attention_requested: bool,
+        ambient_kind: Option<&'static str>,
+    ) -> Option<Self> {
         valid_qq_id(event.self_id)
             .then_some(())
             .and_then(|()| valid_qq_id(event.group_id).then_some(()))
@@ -2629,6 +2662,7 @@ impl InboundMessage {
             explicit_request,
             stop_requested: false,
             planner_attention_requested,
+            ambient_kind,
             incoming_admission: None,
             sender_is_admin: false,
             text,
@@ -2668,6 +2702,7 @@ impl InboundMessage {
             explicit_request: true,
             stop_requested: false,
             planner_attention_requested: true,
+            ambient_kind: None,
             incoming_admission: None,
             sender_is_admin: false,
             text,
@@ -2723,6 +2758,7 @@ impl InboundMessage {
             explicit_request: false,
             stop_requested: false,
             planner_attention_requested: false,
+            ambient_kind: None,
             incoming_admission: None,
             sender_is_admin: false,
             text,
@@ -4812,12 +4848,17 @@ async fn resolve_and_submit_inner(
         // `yunxi_message_mappings` 反查才能把两边对上，而"这一轮到底是哪条消息触发的"
         // 在日志里根本没有答案。外部号 + 发送者 QQ + 正文前 40 字是回答这个问题的最小集。
         kovi::log::info!(
-            "Yunxi inbound: event_id={} platform_msg_id={:?} conversation_id={} sender_qq={} chars={} text={}",
+            "Yunxi inbound: event_id={} platform_msg_id={:?} conversation_id={} sender_qq={} chars={} ambient={} text={}",
             event_id,
             message.external_message_id,
             conversation_id,
             message.sender_user_id,
             message.text.chars().count(),
+            // **采样结论按 event_id 精确落在这里**：反事实读数也是按 event_id 落的，
+            // 于是"她说会开口 / 代码沉默"能直接对到"当时是哪条规则挡下的"，
+            // 不必再加一列，也不必靠时间戳猜（§9.75 那条分歧是靠猜读出来的）。
+            // `-` = 采样器不适用（点名/引用/纯图片）。
+            ambient_kind_or_dash(message),
             message.text.chars().take(40).collect::<String>(),
         );
     }
@@ -4973,6 +5014,11 @@ async fn submit_message_collisions(
         }
     }
     Ok(collision_count)
+}
+
+/// 入站日志里那一格"这一条为什么进/没进采样"。`-` = 采样器不适用。
+fn ambient_kind_or_dash(message: &InboundMessage) -> &'static str {
+    message.ambient_kind.unwrap_or("-")
 }
 
 async fn recent_bot_message(
@@ -5949,6 +5995,7 @@ mod tests {
             visible_reply_allowed: true,
             explicit_request: false,
             stop_requested: false,
+            ambient_kind: None,
             planner_attention_requested: addressed_to_agent,
             incoming_admission: None,
             sender_is_admin: false,
@@ -6179,6 +6226,120 @@ mod tests {
                 assert!(!paused.planner_attention_requested);
                 assert!(!paused.explicit_batch_request);
             });
+    }
+
+    /// **采样结论跟着消息一路走到入站日志。**
+    ///
+    /// 第 3 步的反事实读数按 `event_id` 落库，而"这一条当时是被哪条规则挡下的"
+    /// 以前只能拿时间戳猜（§9.75 那条分歧就是这么读出来的）。这一格把它变成
+    /// **精确对应**：结论跟着 `GroupHandlingDecision` → `InboundMessage` → 入站日志
+    /// 走一遍，**不用加列**。
+    ///
+    /// 用 `response_probability_percent = 0` 把骰子钉死（`sample >= 0` 恒真），
+    /// 于是结论必然是 `not_sampled`——**确定性**，不靠哈希碰运气。
+    ///
+    /// 变异：① `ambient_kind: ambient.map(AmbientDecision::kind)` 改成 `None` ⇒ 红；
+    ///       ② `planner_attention_requested = ambient.is_some_and(requests)` 改成
+    ///          `ambient.is_some()` ⇒ 红（`not_sampled` 也是 `Some`）。
+    #[test]
+    fn the_sampling_verdict_travels_with_the_message() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        crate::config::install(
+            crate::config::validate_candidate(
+                // 校验器要求"攒够条数"与冷却都 > 0（都是 0 会被拒），所以取最小合法值；
+                // 概率 0 才是把骰子钉死的那一格：`sample >= 0` 恒真 ⇒ 只会是 not_sampled。
+                "[group_interjection]\nenabled = true\nmin_eligible_messages = 1\n\
+                 min_message_chars = 1\ncooldown_secs = 1\ndecision_cooldown_secs = 1\n\
+                 decision_rate_window_secs = 3600\ndecision_rate_limit = 100\n\
+                 response_probability_percent = 0\n",
+            )
+            .expect("候选配置应合法"),
+        )
+        .expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (runtime_handle, _core_runtime) =
+                    yunxi_core::CognitiveRuntime::new(RuntimeConfig::default())
+                        .expect("valid runtime");
+                let (ingress, _receiver) = mpsc::channel(8);
+                let bridge = CoreBridge {
+                    ingress,
+                    runtime: runtime_handle,
+                    action_arbiter: Some(Arc::new(ActionArbiter::new(
+                        ActionArbiterConfig::default()
+                            .with_capabilities(EnvironmentCapabilities::all())
+                            .with_execution_timer(ExecutionTimer::Declared),
+                    ))),
+                    action_port: Some(Arc::new(BlockingActionPort {
+                        conversation_id: ConversationId::new(),
+                        calls: AtomicUsize::new(0),
+                        entered: Notify::new(),
+                        release: Notify::new(),
+                    }) as Arc<dyn ActionPort>),
+                    blocked_users: Arc::new(StdMutex::new(HashSet::new())),
+                    blocked_groups: Arc::new(StdMutex::new(HashSet::new())),
+                    private_handler_gates: Arc::new(super::PrivateHandlerGateRegistry::new(4)),
+                    group_handler_gates: Arc::new(super::PrivateHandlerGateRegistry::new(4)),
+                    ambient_attention: Arc::new(StdMutex::new(
+                        super::AmbientAttentionRegistry::new(),
+                    )),
+                    familiarity: Arc::new(StdMutex::new(super::FamiliarityCache::default())),
+                };
+                let (api_tx, _api_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+                let group_event = |message_id: i32, text: &str| kovi::event::GroupMsgEvent {
+                    time: 0,
+                    self_id: 1_000,
+                    post_type: kovi::event::PostType::Message,
+                    message_type: "group".to_string(),
+                    sub_type: "normal".to_string(),
+                    message: Message::from(text),
+                    message_id,
+                    group_id: 987_654,
+                    user_id: 456,
+                    anonymous: None,
+                    raw_message: text.to_string(),
+                    font: 0,
+                    sender: kovi::event::Sender {
+                        user_id: 456,
+                        nickname: Some("测试用户".to_string()),
+                        card: None,
+                        sex: None,
+                        age: None,
+                        area: None,
+                        level: None,
+                        role: None,
+                        title: None,
+                    },
+                    text: Some(text.to_string()),
+                    human_text: text.to_string(),
+                    original_json: json!({}),
+                    // 闭包要被调用两次，所以每次克隆一个发送端（`FnOnce` 会把它移走）。
+                    api_tx: api_tx.clone(),
+                };
+
+                // 未被点名的群聊：采样器真的跑过 ⇒ **结论必须带出来**。
+                let quiet = bridge.classify_group(&group_event(11, "今天的天气真不错"), false);
+                let kind = quiet.ambient_kind.expect("未点名的群消息必须带上采样结论");
+                assert_ne!(kind, "request", "概率被钉成 0%，任何一条都不该放行");
+                assert!(
+                    !quiet.planner_attention_requested,
+                    "结论不是 request 就不该给 Core 决策权（这一条同时盯着两个字段的对应关系）"
+                );
+
+                // 点名她的消息：**采样器压根不适用**，不能凭空记一条结论。
+                let addressed = bridge.classify_group(&group_event(12, "芸汐，看看这个"), false);
+                assert_eq!(
+                    addressed.ambient_kind, None,
+                    "点名走的不是采样那条路，记一条结论就是把两件事混起来"
+                );
+                assert!(!addressed.planner_attention_requested);
+                assert_eq!(addressed.handling, GroupCoreHandling::Decide);
+            });
+
+        crate::config::install(previous).expect("应还原配置");
     }
 
     #[test]

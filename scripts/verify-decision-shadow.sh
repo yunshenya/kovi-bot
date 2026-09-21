@@ -173,15 +173,23 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   #
   # 这是**按时间戳相邻**读的近似，不是精确对应——回放行里没有消息正文（那张表
   # 按设计不存正文），精确对应要把采样结论与消息 id 写进回放行（加列，见 §9.74）。
-  readings="$(q "SELECT to_char(occurred_at,'HH24:MI:SS') || '|' || shadow_decision || '|' || event_type FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' ORDER BY occurred_at DESC LIMIT 10")"
+  # **按 `event_id` 精确对**：入站日志从 2026-09-21 起带 `ambient=<采样结论>`，
+  # 而反事实读数也是按 `event_id` 落库的——两个键一对，就知道这一条当时是被
+  # 哪条规则挡下的，**不用加列、也不用猜时间戳**（§9.75 那条分歧是靠猜读出来的）。
+  # 加字段之前落库的那些读数对不上（入站行里没有 `ambient=`），如实标出来。
+  readings="$(q "SELECT to_char(occurred_at,'HH24:MI:SS') || '|' || event_id::text || '|' || shadow_decision || '|' || event_type FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND event_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 10")"
   if [ -n "$readings" ]; then
     inbound="$(journalctl -u kovi-bot.service --since "$since" --no-pager 2>/dev/null |
-      sed -nE 's/.*\[[0-9]{2}-[0-9]{2} ([0-9]{2}:[0-9]{2}:[0-9]{2})\] Yunxi inbound:.*text=(.*)$/\1|\2/p')"
+      sed -nE 's/.*Yunxi inbound: event_id=([0-9a-f-]+) .*ambient=([^ ]*) text=(.*)$/\1|\2|\3/p')"
     echo
-    echo "--- 每条反事实读数 + 当时那条消息（时间戳相邻，近似）---"
-    printf '%s\n' "$readings" | while IFS='|' read -r at decision kind; do
-      text="$(printf '%s\n' "$inbound" | awk -F'|' -v at="$at" '$1 <= at { last = $2 } END { print last }')"
-      printf '  %s  %-18s %-18s ← %s\n' "$at" "$decision" "$kind" "${text:-（这一行没抓到入站正文）}"
+    echo "--- 每条反事实读数 + 它当时是被哪条规则挡下的（按 event_id 精确对）---"
+    printf '%s\n' "$readings" | while IFS='|' read -r at event_id decision kind; do
+      line="$(printf '%s\n' "$inbound" | awk -F'|' -v id="$event_id" '$1 == id { print; exit }')"
+      verdict="$(printf '%s' "$line" | cut -d'|' -f2)"
+      text="$(printf '%s' "$line" | cut -d'|' -f3-)"
+      [ -n "$verdict" ] || verdict="（加 ambient 字段之前落库的，对不上）"
+      printf '  %s  %-18s %-18s 规则=%-26s ← %s\n' \
+        "$at" "$decision" "$kind" "$verdict" "${text:-（这一行没抓到入站正文）}"
     done
   fi
 else

@@ -761,6 +761,7 @@ async fn main() {
                         &ingress_event,
                         *admission,
                         group_decision.planner_attention_requested,
+                        group_decision.ambient_kind,
                         // 静默门控要给管理员留通道，而 Core 侧只有 PersonId、
                         // 无法自己判管理员；在这里把结论带进去。
                         sender_is_admin,
