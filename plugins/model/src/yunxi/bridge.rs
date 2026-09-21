@@ -452,6 +452,26 @@ fn describe_promotion_facts(gate: PromotionGate) -> &'static str {
     }
 }
 
+/// 队列里还有没有这条消息（**只查不取**）。
+///
+/// 给"这一条读数本来就不会开口"那一支做链路体检用：查不到就说明留住那一步没覆盖到它
+/// （例如未点名的纯图片没有采样结论），而那种洞只有在打开开关之后才会变成
+/// "说好的补交没发生"。
+#[must_use]
+fn shadow_promotion_present(external_message_id: i32) -> bool {
+    SHADOW_PROMOTIONS
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref().map(|queue| {
+                queue
+                    .iter()
+                    .any(|entry| entry.external_message_id == external_message_id)
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// 留住一条**可能被补交**的消息。不是"被挡下的可开口群消息"时什么都不做。
 ///
 /// **不再看开关**：开关关着时它是**干跑**的依据——"如果开着，这一条会不会被补交"
@@ -497,15 +517,43 @@ fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &Inb
 /// 同步函数：它只做三件本地的判断 + 一次 `try_send`，不等待模型、不落库。
 /// 补交出去的是一条**新的**入站事件（`planner_attention_requested = true`），
 /// 与原来那条观察副本各自独立——原来的门该怎么判还怎么判。
-pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> bool {
+/// **每一条读数都从这里过一遍**（不只是分歧）：先看那条链子的前两段还在不在，
+/// 是分歧才继续判四个事实、才可能真的补交。
+///
+/// 为什么要在没有分歧时也走：链子有三段（`EventId → 平台消息号` → 保留队列里的
+/// 原消息 → 四个事实），而"取不回原消息"只有走一遍才知道（纯图片那条压根没被留住）。
+/// 只在分歧时走的话，这条链子一天只被验证几次；它一旦断了，症状是
+/// "打开了开关却什么都没发生"——那是最难查的一类。
+pub(crate) async fn note_shadow_reading(event_id: yunxi_core::EventId, decision: &str) -> bool {
+    let would_speak = crate::yunxi::eval_metrics::is_counterfactual_divergence(decision, false);
+    promote_shadow_candidate(event_id, would_speak).await
+}
+
+/// 真正判"要不要补交"的那一段。`would_speak` 为假时只做链路体检，不补。
+async fn promote_shadow_candidate(event_id: yunxi_core::EventId, would_speak: bool) -> bool {
     let scope = crate::config::promote_shadow_candidates_scope();
     // 登记表是 tokio 互斥锁保护的，所以这一条必须是 async——**不能**在运行时里
     // `block_on` 它（那会 panic：Cannot start a runtime from within a runtime）。
     let message_ids = crate::model::core_turn_message_ids(event_id).await;
     // 登记表里存的是 Core 侧的 `i32` 平台消息号；保留那一侧也按 `i32` 存。
     let Some(external_message_id) = message_ids.first().copied() else {
+        kovi::log::info!(
+            "决策 shadow 延后晋升：这条读数反查不到平台消息号（补不了）：event_id={event_id}"
+        );
         return false;
     };
+    if !would_speak {
+        // **她本来就不会开口 ⇒ 没什么可补的。** 但链路体检照样做一遍：
+        // 确认"反查得到平台号 + 队列里还有这条原消息"这两段还在（只查不取，
+        // 取了就会让后面真的分歧时找不到它）。绝大多数读数是这一支（真机 11:1），
+        // 所以这里**刻意不打成功日志**，只在查不到时说一句。
+        if !shadow_promotion_present(external_message_id) {
+            kovi::log::info!(
+                "决策 shadow 延后晋升：保留队列里没有这条消息（多半是没被留住）：event_id={event_id}"
+            );
+        }
+        return false;
+    }
     // **锁在这一段里就放掉**：下面要 await（两个 tokio 锁保护的账），
     // 而 `std::sync::MutexGuard` 跨 await 会让整个 future 不再是 `Send`
     // ——`spawn_ask` 里那个 spawn 会直接编译不过（第一版就是这么被挡下的）。
@@ -525,6 +573,12 @@ pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> b
         queue.remove(index)
     };
     let Some(entry) = entry else {
+        // 走到这里说明这条消息**没被留住**（例如未点名的纯图片：采样器不适用，
+        // 也就没有采样结论，因此不进保留队列）。它不影响读数，但会影响"打开开关之后
+        // 这条能不能补"——所以要说出来，而不是静默返回。
+        kovi::log::info!(
+            "决策 shadow 延后晋升：保留队列里没有这条消息（多半是没被留住）：event_id={event_id}"
+        );
         return false;
     };
     // 五个事实一次问完（都不是阻塞调用：两个本地查询 + 一份内存账）。
@@ -6603,8 +6657,17 @@ mod tests {
                 crate::model::remember_core_turn_sources(event_id, reply_scope, vec![456_789])
                     .await;
 
+                // **"她本来就不会开口"这一条不许补**（真机里它是绝大多数读数，
+                // 11:1）。少了这一道，`would_stay_silent` 也会去补一句——那不是
+                // "把判断交给权重"，那是"权重说不说都要发"。
                 assert!(
-                    super::promote_shadow_candidate(event_id).await,
+                    !super::note_shadow_reading(event_id, "would_stay_silent").await,
+                    "说不会开口的读数不许补"
+                );
+                assert!(receiver.try_recv().is_err(), "而且一个字节都不该发");
+
+                assert!(
+                    super::note_shadow_reading(event_id, "would_speak").await,
                     "开关开着、还新鲜、没答过、有预算 ⇒ 应该补交"
                 );
                 let promoted = take_message(&mut receiver);
@@ -6619,7 +6682,7 @@ mod tests {
                 );
                 // **同一条只能补一次**：候选已经被取走，再问就什么都没有了。
                 assert!(
-                    !super::promote_shadow_candidate(event_id).await,
+                    !super::note_shadow_reading(event_id, "would_speak").await,
                     "补过的不该再补一次"
                 );
             });
@@ -6697,7 +6760,7 @@ mod tests {
                 )
                 .await;
                 assert!(
-                    !super::promote_shadow_candidate(event_id).await,
+                    !super::note_shadow_reading(event_id, "would_speak").await,
                     "开关是 off，干跑不该补"
                 );
                 assert!(

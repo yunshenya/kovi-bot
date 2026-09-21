@@ -176,14 +176,17 @@ async fn record(event_id: EventId, answer: &str) {
         kovi::log::info!(
             "决策 shadow 分歧：她说会开口，而这一轮没问过她（只记录不发）：event_id={event_id}"
         );
-        // **延后晋升**（§9.81）：开关打开时，这才真的"交出去"——
-        // 把那条被挡下的消息补交给 Core 当候选。默认关着，所以这一句现在
-        // 只是"分歧被记下来"；打开之后它才是"判断交给了权重"。
-        if super::bridge::promote_shadow_candidate(event_id).await {
-            kovi::log::info!(
-                "决策 shadow 延后晋升：已把这条补交给 Core 当候选：event_id={event_id}"
-            );
-        }
+    }
+    // **延后晋升**（§9.81）：开关打开时，这才真的"交出去"——把那条被挡下的消息
+    // 补交给 Core 当候选。默认关着，所以这一句现在只是"分歧被记下来"；
+    // 打开之后它才是"判断交给了权重"。
+    //
+    // **每一条读数都走一遍**（不只在分歧时）：晋升那条链子有三段——按 `EventId`
+    // 反查平台消息号、从保留队列里取回原消息、过四个事实——而"取不回原消息"
+    // （例如纯图片那条压根没被留住）只有走一遍才知道。只在分歧时走的话，
+    // 这条链子一天只被验证几次，而它一旦断了，症状是"打开了开关却什么都没发生"。
+    if super::bridge::note_shadow_reading(event_id, decision).await {
+        kovi::log::info!("决策 shadow 延后晋升：已把这条补交给 Core 当候选：event_id={event_id}");
     }
     match update_reading_with_retry(&pool, event_id, decision).await {
         Ok(0) => kovi::log::warn!(
