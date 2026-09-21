@@ -921,6 +921,20 @@ bash scripts/verify-decision-shadow.sh "1 hour ago"
 没有任何别的读数会报警。纯判据用例盯的是 `should_promote` 这个函数，
 盯不到"这一格从哪儿取值"。
 
+#### 顺带把"键对得上"这件事证死了（不用等流量）
+
+§9.97 的修法靠一个前提：**盖章用的 `event_id` 必须就是闸门提问用的那个**。
+真机日志已经把它证死了——01:01:03 那一条：
+
+```
+Yunxi inbound:  event_id=66d78ae2-486e-4752-9acb-0b5f7be6a2b1 platform_msg_id=…   ← 同一行代码里打印的
+决策 shadow 提问已发出：event_id=66d78ae2-486e-4752-9acb-0b5f7be6a2b1 …          ← 闸门钩子拿到的
+```
+
+两处是同一个 UUID，而入站那一行打印的 `event_id` 与 `register_turn_sources(...)`
+传进去的是**同一个局部变量**（同一段代码、同一作用域）——所以"保留队列里那条"
+一定找得到。**这条推理不需要等群里有消息**，它是这次修法成立的全部依据。
+
 #### 没网的那两处，如实写清楚
 
 - `continuation_active`：坏掉（恒 `false`）⇒ 她**刚在同一个群里说过话还会去补一句**
