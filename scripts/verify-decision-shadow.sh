@@ -209,6 +209,21 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
       if (t + 0 == 0) { print "（窗口里没有问过模型的回合，算不了）"; exit }
       printf "问过模型 %d 条，其中投递出可见回复 %d 条 = %.0f%%", t, c, c / t * 100;
     }')"
+  # **`dice` 档单独算**：§9.76 建议的第一步只补"骰子没抽中"那些，所以要把
+  # 骰子在**采样过的消息**里的占比乘进去——不能拿"全交"的数当第一步的量级
+  # （真机实测骰子只占采样过的约 9%，而它随窗口摆动，所以按窗口算）。
+  sampled="$(journalctl -u kovi-bot.service --since "$since" --no-pager 2>/dev/null |
+    grep -o "ambient=[^ ]*" | grep -vc "ambient=-" || true)"
+  dice="$(journalctl -u kovi-bot.service --since "$since" --no-pager 2>/dev/null |
+    grep -o "ambient=not_sampled" | wc -l | tr -d ' ' || true)"
+  printf '只交骰子（dice 档）大约多出    : %s\n' \
+    "$(awk -v k="${db_would_speak:-0}" -v n="${db_readings_total:-0}" -v b="${blocked_hour:-0}" \
+           -v c="${converted:-0}" -v t="${consulted:-0}" -v d="${dice:-0}" -v s="${sampled:-0}" 'BEGIN {
+      if (n + 0 == 0 || t + 0 == 0 || s + 0 == 0) { print "（读数或转化率不足，估不了）"; exit }
+      share = d / s;
+      printf "约 %.1f 条可见回复/小时（骰子占采样过的 %.0f%%：%d/%d；再乘分歧率与转化率）",
+             b * share * (k / n) * (c / t), share * 100, d, s;
+    }')"
   printf '据此估计多出的可见回复        : %s\n' \
     "$(awk -v k="${db_would_speak:-0}" -v n="${db_readings_total:-0}" -v b="${blocked_hour:-0}" \
            -v c="${converted:-0}" -v t="${consulted:-0}" -v now="${now_rate:-0}" 'BEGIN {
