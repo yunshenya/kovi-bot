@@ -158,6 +158,20 @@ pub(crate) async fn remember_core_turn_sources(
     );
 }
 
+/// 只读一次登记：这一轮 Core 回合在答哪些 QQ 消息（**不移除**）。
+///
+/// 给"延后晋升"用（§9.81）：反事实提问的答案按 `EventId` 回来，而补交需要的是
+/// **平台消息号**——它在入站时就登记在这里了。`take_core_turn_sources` 会顺手删掉，
+/// 那条路是给投递端口用的，不能借。
+pub(crate) async fn core_turn_message_ids(event_id: yunxi_core::EventId) -> Vec<i32> {
+    let mut sources = CORE_TURN_SOURCES.lock().await;
+    prune_core_turn_sources(&mut sources, Instant::now());
+    sources
+        .get(&event_id)
+        .map(|entry| entry.message_ids.clone())
+        .unwrap_or_default()
+}
+
 /// 投递前判断：这个会话当前这一轮的源消息是不是已经被撤回了。
 ///
 /// 没有登记（主动消息、进程刚重启）时一律返回 false——宁可发出去，也不要因为

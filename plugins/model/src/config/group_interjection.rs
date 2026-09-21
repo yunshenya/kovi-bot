@@ -69,6 +69,13 @@ pub struct GroupInterjectionConfig {
     familiar_rate_window_secs: u64,
     /// 限流窗口内同一群最多放行多少条熟人消息进入语义评估。
     familiar_rate_limit: usize,
+    /// **延后晋升**：判断类规则（骰子／长度／攒够没有）挡下一条消息之后，
+    /// 反事实提问若回来说"她会开口"，就把那条消息**补交给 Core** 当候选。
+    ///
+    /// 默认 **false**：它会改变她说话的量级（§9.80 估：判断类全交 ≈ 可见回复翻倍），
+    /// 属于行为变更，要显式打开。打开也**不改变任何既有判定**——门该挡还是挡，
+    /// 挡下之后才有这次补交，所以关掉它就能回到现状（§9.81）。
+    promote_shadow_candidates: bool,
     /// 接续对话窗口：芸汐最近一次在本群发出可见消息后，未点名消息在
     /// 这个时长内走"接续对话"语义评估（由相关性判定是否回复），窗口外
     /// 回到低频插话抽样。窗口越长，群内每条消息请求模型的概率越高。
@@ -233,6 +240,10 @@ impl GroupInterjectionConfig {
 
     pub fn familiar_rate_limit(&self) -> usize {
         self.familiar_rate_limit
+    }
+
+    pub fn promote_shadow_candidates(&self) -> bool {
+        self.promote_shadow_candidates
     }
 
     pub fn continuation_window_secs(&self) -> u64 {
@@ -411,6 +422,8 @@ impl Default for GroupInterjectionConfig {
             sticker_reaction_rate_window_secs: 300,
             sticker_reaction_rate_limit: 3,
             familiar_admit_enabled: false,
+            // **默认关**：它是行为变更（她说话的量级会变），不是读数。见字段注释。
+            promote_shadow_candidates: false,
             familiarity_threshold: 0.5,
             affinity_threshold: 0.5,
             familiar_rate_window_secs: 600,
@@ -434,6 +447,29 @@ impl Default for GroupInterjectionConfig {
 #[cfg(test)]
 mod tests {
     use super::GroupInterjectionConfig;
+
+    /// **延后晋升默认必须是关的。**
+    ///
+    /// 它改的是"她说话的量级"（§9.80 估：判断类全交 ≈ 可见回复翻倍），
+    /// 属于行为变更——**装上就开**会让任何一次发布都悄悄改变她的行为。
+    /// 配置里不写这个键时也必须落到 `false`（`#[serde(default)]` 走 `Default`）。
+    ///
+    /// 变异：把 `promote_shadow_candidates: false` 改成 `true` ⇒ 这条红。
+    #[test]
+    fn the_shadow_promotion_switch_is_off_by_default() {
+        assert!(!GroupInterjectionConfig::default().promote_shadow_candidates());
+        // 只写别的键（真实部署里继承下来的那份配置就是这样）⇒ 仍然是关的。
+        // 走的是管理后台同一条校验路径（`validate_candidate`），不是自己拼 TOML。
+        let parsed = crate::config::validate_candidate(
+            "[group_interjection]\nenabled = true\nmin_eligible_messages = 4\ncooldown_secs = 180\n\
+             response_probability_percent = 45\nmin_message_chars = 4\n\
+             decision_cooldown_secs = 60\ndecision_rate_window_secs = 600\n\
+             decision_rate_limit = 3\n",
+        )
+        .expect("部分配置应能反序列化");
+        assert!(!parsed.group_interjection().promote_shadow_candidates());
+        // `validate_candidate` 内部已经跑过 `validate()`：新键不该让既有配置变成非法。
+    }
 
     /// 点名额度写小了要退回普通额度（宁可严不可松），写超上限直接拒绝启动。
     #[test]

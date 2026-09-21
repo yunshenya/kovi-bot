@@ -322,6 +322,144 @@ pub(crate) fn ambient_tally_snapshot() -> Vec<(&'static str, u64)> {
         .unwrap_or_default()
 }
 
+/// **延后晋升**：判断类规则挡下的一条消息，等反事实提问的答案回来再决定要不要补交。
+///
+/// # 为什么必须是"延后"
+///
+/// 采样器跑在**入站路径上、同步**（`classify_group` → `should_request` → 当场决定给不给
+/// Core 决策权），而权重的答案是**旁路、异步**的：真机 14 次往返实测中位 2 秒、最大 8 秒。
+/// 所以"把判断交给权重"没法就地替换——只能**先挡下、答案回来再补**（§9.81）。
+///
+/// # 三条边界，写在这里而不是靠记性
+///
+/// 1. **有界**：最多留 `MAX_SHADOW_PROMOTIONS` 条，满了丢最旧的。丢得起——
+///    它只是读数的一次机会，而入站队列丢不起；
+/// 2. **新鲜**：超过 `SHADOW_PROMOTION_WINDOW` 不再补交。晚两秒补一句与晚两分钟
+///    补一句是两件事；
+/// 3. **不追话**：她期间已经在同一个群里说过话（接续窗口开着）就不补——
+///    否则会变成"追着同一群人再说一句"。
+///
+/// 默认**关**（`[group_interjection] promote_shadow_candidates`）：打开了才留、才补。
+const MAX_SHADOW_PROMOTIONS: usize = 32;
+const SHADOW_PROMOTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct ShadowPromotion {
+    /// 平台消息号：答案回来时按 `EventId → 平台消息号` 反查（`recall` 那张登记表）。
+    external_message_id: i32,
+    retained_at: std::time::Instant,
+    group_id: i64,
+    ingress: mpsc::Sender<IngressCommand>,
+    message: InboundMessage,
+}
+
+static SHADOW_PROMOTIONS: StdMutex<Option<std::collections::VecDeque<ShadowPromotion>>> =
+    StdMutex::new(None);
+
+/// **这一条要不要补交**（纯判据，给调用方与用例共用）。
+///
+/// 变异：把 `age <= window` 取反 ⇒ 用例红（"过期的还补"）；把 `continuation_active`
+/// 那一支去掉 ⇒ 用例红（"她已经说过话还追一句"）。
+#[must_use]
+fn should_promote(
+    enabled: bool,
+    age: std::time::Duration,
+    window: std::time::Duration,
+    continuation_active: bool,
+) -> bool {
+    enabled && age <= window && !continuation_active
+}
+
+/// 留住一条**可能被补交**的消息。开关关着、或不是"被挡下的可开口群消息"时什么都不做。
+fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &InboundMessage) {
+    if !crate::config::promote_shadow_candidates_enabled() {
+        return;
+    }
+    // 只留"本来可能开口、却被挡下"的那一批：观察副本 + 有采样结论。
+    // 点名/引用走的不是这条路（`visible_reply_allowed` 为真），不需要补。
+    if message.visible_reply_allowed || message.ambient_kind.is_none() {
+        return;
+    }
+    let Some(external_message_id) = message
+        .external_message_id
+        .and_then(|value| i32::try_from(value).ok())
+    else {
+        return;
+    };
+    let Some(group_id) = (match message.address {
+        ConversationAddress::Group { group_id } => Some(group_id),
+        ConversationAddress::Direct { .. } => None,
+    }) else {
+        return;
+    };
+    let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+        return;
+    };
+    let queue = slot.get_or_insert_with(std::collections::VecDeque::new);
+    queue.push_back(ShadowPromotion {
+        external_message_id,
+        retained_at: std::time::Instant::now(),
+        group_id,
+        ingress: ingress.clone(),
+        message: message.clone(),
+    });
+    while queue.len() > MAX_SHADOW_PROMOTIONS {
+        queue.pop_front();
+    }
+}
+
+/// **答案回来了：这一条要补交吗。** 返回是否真的补交出去了（给日志用）。
+///
+/// 同步函数：它只做三件本地的判断 + 一次 `try_send`，不等待模型、不落库。
+/// 补交出去的是一条**新的**入站事件（`planner_attention_requested = true`），
+/// 与原来那条观察副本各自独立——原来的门该怎么判还怎么判。
+pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> bool {
+    let enabled = crate::config::promote_shadow_candidates_enabled();
+    if !enabled {
+        return false;
+    }
+    // 登记表是 tokio 互斥锁保护的，所以这一条必须是 async——**不能**在运行时里
+    // `block_on` 它（那会 panic：Cannot start a runtime from within a runtime）。
+    let message_ids = crate::model::core_turn_message_ids(event_id).await;
+    // 登记表里存的是 Core 侧的 `i32` 平台消息号；保留那一侧也按 `i32` 存。
+    let Some(external_message_id) = message_ids.first().copied() else {
+        return false;
+    };
+    let Ok(mut slot) = SHADOW_PROMOTIONS.lock() else {
+        return false;
+    };
+    let Some(queue) = slot.as_mut() else {
+        return false;
+    };
+    let Some(index) = queue
+        .iter()
+        .position(|entry| entry.external_message_id == external_message_id)
+    else {
+        return false;
+    };
+    let Some(entry) = queue.remove(index) else {
+        return false;
+    };
+    let continuation_active = crate::model::conversation_continuation_active_now(entry.group_id);
+    if !should_promote(
+        enabled,
+        entry.retained_at.elapsed(),
+        SHADOW_PROMOTION_WINDOW,
+        continuation_active,
+    ) {
+        return false;
+    }
+    let mut promoted = entry.message;
+    // **补交的是一条"候选"，不是一条"必须回"**：给 Core 决策权，正文仍由它决定。
+    promoted.visible_reply_allowed = true;
+    promoted.planner_attention_requested = true;
+    // 入站许可（`incoming_admission`）已经被第一次提交消费掉了，补交不能再带一份。
+    promoted.incoming_admission = None;
+    entry
+        .ingress
+        .try_send(IngressCommand::Message(promoted))
+        .is_ok()
+}
+
 /// 把这一轮旁听采样的结论报成一行（变化即报，没变按心跳报）。
 ///
 /// 静态量取锁失败时**直接返回**：这是旁路日志，绝不该因为它影响入站处理
@@ -2095,6 +2233,9 @@ impl CoreBridge {
     }
 
     fn try_enqueue(&self, message: InboundMessage) -> EnqueueOutcome {
+        // **留住可能被补交的那一条**（默认关，见 `retain_shadow_promotion`）。
+        // 放在"发出去之前"：补交要用的是这条消息本身，而它一旦进了队列就不再回到这里。
+        retain_shadow_promotion(&self.ingress, &message);
         if self.is_user_blocked(message.sender_user_id) || self.address_is_blocked(message.address)
         {
             kovi::log::debug!(
@@ -5328,7 +5469,7 @@ fn ambient_group_payload_can_be_sampled(message: &Message) -> bool {
 mod tests {
     use super::{
         ambient_tally_snapshot, ambient_tally_summary, delivered_qq_message_ids,
-        report_ambient_decision, reset_ambient_tally,
+        report_ambient_decision, reset_ambient_tally, should_promote,
     };
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
@@ -6236,6 +6377,34 @@ mod tests {
                 assert!(!paused.planner_attention_requested);
                 assert!(!paused.explicit_batch_request);
             });
+    }
+
+    /// **延后晋升的判据：只有"开着、还新鲜、她没在追话"才补。**
+    ///
+    /// 变异：
+    /// ① `age <= window` 改成 `age > window` ⇒ 红（过期的还补）；
+    /// ② 去掉 `!continuation_active` ⇒ 红（她已经说过话还追一句）；
+    /// ③ 去掉 `enabled` ⇒ 红（开关关着也补）。
+    #[test]
+    fn a_promotion_needs_the_switch_a_fresh_message_and_no_open_continuation() {
+        let window = std::time::Duration::from_secs(60);
+        let fresh = std::time::Duration::from_secs(2);
+        let stale = std::time::Duration::from_secs(120);
+        assert!(should_promote(true, fresh, window, false));
+        assert!(!should_promote(false, fresh, window, false), "开关关着不补");
+        assert!(!should_promote(true, stale, window, false), "过期不补");
+        assert!(
+            !should_promote(true, fresh, window, true),
+            "她刚在这个群里说过话就不补——不然是追着同一群人再说一句"
+        );
+        // 边界：正好等于窗口时还补（`<=`），窗口外一秒不补。
+        assert!(should_promote(true, window, window, false));
+        assert!(!should_promote(
+            true,
+            window + std::time::Duration::from_secs(1),
+            window,
+            false
+        ));
     }
 
     /// **接续那条手写规则也要有名字。**

@@ -880,6 +880,17 @@ pub fn get() -> ModelConfig {
     ModelConfig::get_current().expect("Failed to get current config")
 }
 
+/// 只读一个布尔开关：**延后晋升**（§9.81）开没开。
+///
+/// 与 `qq_voice_enabled` 同一个形状：配置未就绪时返回 `false`（= 不开），
+/// 而不是 panic——它挂在入站路径上，那里绝不能因为配置还没装好就崩。
+pub fn promote_shadow_candidates_enabled() -> bool {
+    MODEL_CONFIG
+        .read()
+        .map(|config| config.group_interjection().promote_shadow_candidates())
+        .unwrap_or(false)
+}
+
 /// 只读一个布尔开关：调用方（提示词组装、投递）只需要问「能不能发语音」，
 /// 不该为这一个 bit 克隆整份配置。配置未就绪时返回 false。
 pub fn qq_voice_enabled() -> bool {
