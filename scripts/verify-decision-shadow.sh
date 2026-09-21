@@ -146,9 +146,12 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   # 只有一个比例、不给区间，读的人会把 1/6 当成"17%"——而它的 95% 区间宽到 3%–56%。
   # 这一格直接回答"要多少条读数才敢拍板灰度"，也就直接把采样预算那个问题变成算术：
   # **n ≈ z²p(1-p)/0.1²**（把比例定到 ±10% 所需的样本量）。
-  would_speak="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak'")"
-  readings_total="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%'")"
-  printf '分歧率与样本量                : %s\n' \
+  # **只算第一道门**：两道门问的不是同一个问题（第一道门："这条群消息值不值得她主动
+  # 开口"，第二道门："进了规划器为什么没问她"），总体差一个量级。生产日志那边已经分门
+  # 报（§9.79），这里跟着分——两边口径不同的话，早晚要在同一个问题上得出两个结论。
+  would_speak="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision = 'would_speak' AND lower(attention) IN ('observe_only','ignore')")"
+  readings_total="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND lower(attention) IN ('observe_only','ignore')")"
+  printf '分歧率与样本量（只看第一道门）: %s\n' \
     "$(awk -v k="${would_speak:-0}" -v n="${readings_total:-0}" 'BEGIN {
       if (n + 0 == 0) { print "还没有读数，算不了"; exit }
       p = k / n; z = 1.96;
