@@ -32,6 +32,7 @@ use super::replay_store;
 use chrono::{DateTime, Duration, Utc};
 use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
+use std::collections::BTreeMap;
 
 /// 投递账本表名（`delivery_ledger` 里那份是私有的，这里只读不改）。
 const DELIVERY_TABLE: &str = "yunxi_action_delivery_ledger";
@@ -296,6 +297,101 @@ fn count_leaks(replies: &[String]) -> usize {
         .count()
 }
 
+/// **决策覆盖**：在"本来可能开口"的事件里，有多少真的问过模型。
+///
+/// # 为什么需要它，而不是直接查库
+///
+/// 2026-09-21 连着栽了两次同一个坑：
+///
+/// - §9.58：`must_handle × silent = 12` 看着像"该接没接"，逐行打开全是
+///   `message_interpreted`（宿主晚到的解释结果，基线本来就是沉默）；
+/// - §9.65：`attend` 里"3 条有 2 条没被问到"看着像第二道门在挡，逐行打开
+///   四条全是 `interaction_cues_observed`——**同一类记录性事件**。
+///
+/// 两次都是"**拿不会说话的事件去算说话的比例**"。判据早就有了
+/// （`EventType::may_produce_a_visible_reply`，§9.58），错在**读数没有用它**。
+/// 所以把这条读数写进代码：查询自己带筛子，人手抄 SQL 时不会再漏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecisionCoverage {
+    /// 这个是几天的窗口。
+    pub(crate) window_days: i64,
+    /// 窗口里"可能开口"的事件数（已滤掉记录性事件）。
+    pub(crate) reply_capable: usize,
+    /// 其中真的调过模型的。
+    pub(crate) asked: usize,
+    /// 没调的，按事件类型分组（**这一格是"第二道门挡了什么"的答案**）。
+    pub(crate) not_asked: BTreeMap<String, usize>,
+    /// 被滤掉的记录性事件数（**要报出来**：它变了说明事件构成变了）。
+    pub(crate) record_only: usize,
+}
+
+impl DecisionCoverage {
+    /// 一行人读摘要。
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        let share = if self.reply_capable == 0 {
+            "（窗口里没有可开口的事件）".to_owned()
+        } else {
+            format!(
+                "{:.0}%",
+                self.asked as f64 / self.reply_capable as f64 * 100.0
+            )
+        };
+        let mut text = format!(
+            "决策覆盖（近 {} 天）：可开口事件 {}，其中问过模型 {}（{share}）；\
+             已滤掉 {} 条记录性事件",
+            self.window_days, self.reply_capable, self.asked, self.record_only
+        );
+        if !self.not_asked.is_empty() {
+            let detail: Vec<String> = self
+                .not_asked
+                .iter()
+                .map(|(kind, count)| format!("{kind} {count}"))
+                .collect();
+            text.push_str(&format!("；没问过的按事件类型：{}", detail.join("、")));
+        }
+        text
+    }
+}
+
+/// 一条事件的"裁决 + 有没有被问过"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoverageRow {
+    pub(crate) event_type: String,
+    pub(crate) asked: bool,
+}
+
+/// 纯函数：滤掉记录性事件之后数出来。
+#[must_use]
+pub(crate) fn coverage_of(window_days: i64, rows: &[CoverageRow]) -> DecisionCoverage {
+    let mut coverage = DecisionCoverage {
+        window_days,
+        reply_capable: 0,
+        asked: 0,
+        not_asked: BTreeMap::new(),
+        record_only: 0,
+    };
+    for row in rows {
+        match may_produce_a_visible_reply(&row.event_type) {
+            // 认不出的拼写**不当作可开口**：宁可少算，也不要拿一个不知道是什么的
+            // 事件去撑分母——那正是上面两次栽跟头的形状。
+            Some(true) => {
+                coverage.reply_capable += 1;
+                if row.asked {
+                    coverage.asked += 1;
+                } else {
+                    *coverage
+                        .not_asked
+                        .entry(row.event_type.clone())
+                        .or_default() += 1;
+                }
+            }
+            _ => coverage.record_only += 1,
+        }
+    }
+    coverage
+}
+
 /// 一条抽样框：事件类型 × 注意处置 × 选中动作 → 条数。人按它去标那三条要人判的指标。
 ///
 /// # 为什么必须带上事件类型
@@ -437,6 +533,38 @@ async fn dialogue_reply_leaks(
     Ok((count_leaks(&replies), total))
 }
 
+/// 读一次决策覆盖。**只读账本**。
+///
+/// 靠 `event_id` 把回放账（裁决了什么）与请求审计（调没调模型）join 起来——
+/// 那个键是 2026-09-21 才加上的，在那之前这条读数根本算不出来（只能靠时间戳猜）。
+pub(crate) async fn coverage(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    window_days: i64,
+) -> Result<DecisionCoverage, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let since = now - Duration::days(window_days);
+    let rows = sqlx_core::query::query(&format!(
+        "SELECT r.event_type, (a.event_id IS NOT NULL) AS asked
+           FROM {} r
+           LEFT JOIN {} a ON a.event_id = r.event_id
+          WHERE r.occurred_at >= $1 AND r.event_id IS NOT NULL",
+        replay_store::TABLE,
+        super::wire_audit::TABLE,
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let rows: Vec<CoverageRow> = rows
+        .into_iter()
+        .map(|row| CoverageRow {
+            event_type: row.get("event_type"),
+            asked: row.get("asked"),
+        })
+        .collect();
+    Ok(coverage_of(window_days, &rows))
+}
+
 /// 三条要人判的指标的**抽样框**：事件类型 × 注意处置 × 选中动作。
 ///
 /// 它是"要去标多少条"的唯一来源。没有它，那三条指标的下一步动作只能写成
@@ -527,9 +655,9 @@ fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Availability, Baseline, LabelFrame, MetricId, MetricReading, Reading, availability,
-        count_leaks, leak_rate, may_produce_a_visible_reply as may_produce_a_visible_reply_for,
-        spontaneous_rate,
+        Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
+        availability, count_leaks, coverage_of, leak_rate,
+        may_produce_a_visible_reply as may_produce_a_visible_reply_for, spontaneous_rate,
     };
 
     /// **12 条指标一条不少，而且每条的归类都钉住。**
@@ -680,6 +808,70 @@ mod tests {
             Some(0.0)
         );
         assert_eq!(baseline.measured(MetricId::TaskCompletion), None);
+    }
+
+    /// **记录性事件不算进"可开口"的分母。**
+    ///
+    /// 这一格是 2026-09-21 连着栽两次的那个坑：`must_handle × silent = 12`
+    /// 与 `attend` 里"3 条有 2 条没被问到"，逐行打开**全是记录性事件**
+    /// （`message_interpreted` / `interaction_cues_observed`）。
+    /// 两次都是"拿不会说话的事件去算说话的比例"。
+    ///
+    /// 变异：去掉 `may_produce_a_visible_reply` 那一层过滤 ⇒ 这条红。
+    #[test]
+    fn record_only_events_never_count_toward_the_decision_denominator() {
+        let row = |event_type: &str, asked: bool| CoverageRow {
+            event_type: event_type.to_owned(),
+            asked,
+        };
+        let coverage = coverage_of(
+            7,
+            &[
+                row("message_received", true),
+                row("message_received", false),
+                row("autonomous_conversation_tick", false),
+                // 记录性：不算分母。
+                row("interaction_cues_observed", false),
+                row("message_interpreted", false),
+                row("idle_tick", false),
+                // 认不出的拼写：**也不当可开口**——宁可少算，也不拿一个
+                // 不知道是什么的事件撑分母。
+                row("brand_new_event", false),
+            ],
+        );
+        assert_eq!(coverage.reply_capable, 3);
+        assert_eq!(coverage.asked, 1);
+        assert_eq!(coverage.record_only, 4);
+        assert_eq!(coverage.not_asked.get("message_received").copied(), Some(1));
+        assert_eq!(
+            coverage
+                .not_asked
+                .get("autonomous_conversation_tick")
+                .copied(),
+            Some(1)
+        );
+        let text = coverage.describe();
+        assert!(text.contains("可开口事件 3"), "{text}");
+        assert!(text.contains("问过模型 1"), "{text}");
+        assert!(text.contains("已滤掉 4 条记录性事件"), "{text}");
+    }
+
+    /// 分母为 0 时**不许报百分比**——0/0 不是 0%。
+    #[test]
+    fn an_empty_denominator_says_so_instead_of_a_percentage() {
+        let coverage = coverage_of(
+            7,
+            &[CoverageRow {
+                event_type: "idle_tick".to_owned(),
+                asked: false,
+            }],
+        );
+        assert_eq!(coverage.reply_capable, 0);
+        assert!(
+            coverage.describe().contains("窗口里没有可开口的事件"),
+            "{}",
+            coverage.describe()
+        );
     }
 
     /// 抽样框为空时要说出来，不能给一个空串（空串看起来像"没什么要标的"）。

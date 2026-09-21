@@ -1248,6 +1248,16 @@ async fn main() {
                     }
                     Err(error) => eprintln!("[WARN] 近况快照失败: {error}"),
                 }
+                // **决策覆盖**（第 3 步的门挡住了多少）。放在基线前面：
+                // 它回答的是"她有没有被问到"，而那决定了后面那些指标的分母。
+                for window in [7_i64, 30] {
+                    match yunxi::decision_coverage(window).await {
+                        Ok(line) => println!("[INFO] {line}"),
+                        Err(error) => {
+                            eprintln!("[WARN] 决策覆盖（近 {window} 天）失败: {error}")
+                        }
+                    }
+                }
                 // **指标基线**（协议 §2 的 12 条）。它与近况快照的分工：那个报
                 // "机器转了多少"，这个报"她的行为是什么样、还有哪几条量不出来"。
                 //

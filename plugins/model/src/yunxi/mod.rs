@@ -1817,6 +1817,17 @@ pub(crate) async fn metric_baseline(
     Ok((baseline, frame, skipped))
 }
 
+/// 读一次**决策覆盖**（第 3 步的门到底挡住了多少）：可开口的事件里有多少问过模型。
+pub(crate) async fn decision_coverage(window_days: i64) -> Result<String, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Err("PostgreSQL 连接池尚未初始化".to_owned());
+    };
+    eval_metrics::coverage(pool, chrono::Utc::now(), window_days)
+        .await
+        .map(|coverage| coverage.describe())
+        .map_err(|error| error.to_string())
+}
+
 /// 读一次近况。**只读，不改任何状态**。
 pub(crate) async fn activity_snapshot(window_days: i64) -> Result<ActivitySnapshot, String> {
     let Some(pool) = database::pool_ref() else {
