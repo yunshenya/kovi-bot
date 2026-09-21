@@ -398,9 +398,21 @@ D3 只读巡检（**集合相等**）。
 **`promote_shadow_candidate` 是把那条消息当成一条新入站事件重新提交的**
 （`planner_attention_requested = true`），而 Core 的每条事件都先过
 `process_event` → **`prepare_turn_input` 里的 `reducer.observe_interaction`**
-（`crates/yunxi-core/src/runtime/mod.rs`：观察与减量发生在注意力闸门**之前**，
-所以连 `observe_only` 的回合也会改情绪与关系——真机日志里那行
-`affect[message] valence … ; relation[message] familiarity 0.619->0.621` 就是它）。
+（`crates/yunxi-core/src/runtime/mod.rs`：`prepare_turn_input` 在注意力闸门**之前**，
+所以连 `observe_only` 的回合也会走一遍减量。）
+
+**但不是每条都改数值**——这一条要说得比第一版准（第一版只举了一个例子就下了结论）：
+真机日志里两种都有：
+
+```
+20:30:58  attention ObserveOnly … affect[message] valence -0.01->-0.01;
+          relation[message] familiarity 0.619->0.621          ← 改了关系
+21:21:30  attention ObserveOnly … working[event] v8 events=8 conversations=0
+21:29:51  attention ObserveOnly … working[event] v2 events=2 conversations=0  ← 只动工作记忆
+```
+
+后两条 `conversations=0`：那条消息没落到具体的人/会话上，减量没有可写的关系对象。
+所以"重复记账"**取决于那条消息有没有落到一个可写的人/会话**——下面那张量级表因此是**上界**。
 
 于是补交会让**同一条消息的"观察"跑第二遍**：情绪、关系、熟悉度的那些增量会**记两次**。
 

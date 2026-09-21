@@ -150,6 +150,12 @@ pub(crate) fn spawn_ask(
 /// 把答案写回那一行（按 `event_id`）。
 async fn record(event_id: EventId, answer: &str) {
     let Some(pool) = super::database::pool_ref().cloned() else {
+        // **静默返回是这里最不该有的东西**：连接池没起来时，这一格会看起来
+        // "这一轮没有分歧"，而真相是"读数根本没地方写"。与 §9.68 那三处日志同一类
+        // ——"没触发"与"触发了但丢了"必须分得开。
+        kovi::log::warn!(
+            "决策 shadow 读数没地方写（数据库连接池未初始化）：event_id={event_id} 答案={answer}"
+        );
         return;
     };
     // **影子答案要能与"这一轮真的问过"区分开。**
