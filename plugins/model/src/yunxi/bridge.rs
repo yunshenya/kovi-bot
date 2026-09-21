@@ -6928,6 +6928,94 @@ mod tests {
         crate::config::install(previous).expect("应还原配置");
     }
 
+    /// **线上此刻那一档（`dice`）在真链子上确实只补骰子没抽中的那些。**
+    ///
+    /// 为什么单开一条：上面那条端到端用例用的是 `all` 档，而 `all` 档下
+    /// `scope_allows` 恒真——于是 **`blocked_by: entry.message.ambient_kind`
+    /// 这行接线坏掉它照样绿**（改成 `None`，1420+ 条用例全绿，我跑变异验过）。
+    /// 而线上此刻正是 `dice`：那一行一坏，症状就是"打开了开关却什么都没发生"
+    /// ——§9.81 自己写下的最难查的那一类，也正是 §9.93 那本账要分开的五格之一。
+    ///
+    /// 变异（两条都要跑）：
+    /// ① `blocked_by: entry.message.ambient_kind` 改成 `blocked_by: None`
+    ///    ⇒ 第 1 条断言红（`not_sampled` 那条补不出去）；
+    /// ② `scope_allows` 的 `Dice` 支改成恒真 ⇒ 第 3 条断言红
+    ///    （`too_short` 那条也会被补出去，等于偷偷变成了 `all`）。
+    #[test]
+    fn the_live_dice_scope_promotes_only_what_the_dice_dropped() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("dice");
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (ingress, mut receiver) = mpsc::channel(8);
+                // 两条消息用**不同的群**：同群会互相影响接续窗口与预算，
+                // 而那两者都是这条链子上的判据——夹具自己制造干扰就测不出接线了。
+                let staged = |group_id: i64, id: i32, kind: &'static str| {
+                    let mut message = inbound(ConversationAddress::Group { group_id }, false);
+                    message.visible_reply_allowed = false;
+                    message.ambient_kind = Some(kind);
+                    message.external_message_id = Some(i64::from(id));
+                    message
+                };
+                let dropped = staged(111_111, 901, "not_sampled");
+                let short = staged(222_222, 902, "too_short");
+                super::retain_shadow_promotion(&ingress, &dropped);
+                super::retain_shadow_promotion(&ingress, &short);
+                let dropped_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                let short_event: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                crate::model::remember_core_turn_sources(
+                    dropped_event,
+                    dropped.address.reply_scope(),
+                    vec![901],
+                )
+                .await;
+                crate::model::remember_core_turn_sources(
+                    short_event,
+                    short.address.reply_scope(),
+                    vec![902],
+                )
+                .await;
+
+                assert!(
+                    super::note_shadow_reading(dropped_event, "would_speak").await,
+                    "dice 档要补**骰子没抽中**的那条（这也是这条链子在线上唯一会走的分支）"
+                );
+                let promoted = match receiver.try_recv() {
+                    Ok(super::IngressCommand::Message(message)) => message,
+                    Ok(_) => panic!("期望一条入站消息"),
+                    Err(error) => panic!("dice 档该补却没补：{error}"),
+                };
+                assert!(promoted.planner_attention_requested, "补出去的是候选");
+                assert_eq!(
+                    promoted.external_message_id,
+                    Some(901),
+                    "补出去的必须是骰子没抽中的那条，不是别的规则挡下的"
+                );
+
+                assert!(
+                    !super::note_shadow_reading(short_event, "would_speak").await,
+                    "**dice 档不补别的规则挡下的**——补了就等于偷偷变成 all"
+                );
+                assert!(receiver.try_recv().is_err(), "一条都不该再发");
+                // 账本要分得开：一条真补、一条被档位挡下。
+                let tally = super::promotion_tally();
+                assert!(tally.promoted >= 1, "真补的那条要记进 promoted：{tally:?}");
+                assert!(
+                    tally.scope_blocked >= 1,
+                    "too_short 那条要记进「档位挡下」而不是「事实挡下」：{tally:?}"
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     /// **"补交"这件事真的标在事件上了**（两件一起）：跳过 Core 的减量 + 登记结局。
     ///
     /// 这条用例是补出来的：第一版把这两件事写在提交那条长函数里，去掉"登记"那行之后
