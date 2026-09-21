@@ -1267,7 +1267,7 @@ async fn main() {
                                 // 说明事件构成变了——而 §9.58 那 12 条假样本正是
                                 // 没筛掉它们的结果。
                                 println!(
-                                    "[INFO] 要人判的三条指标抽样框（近 7 天，注意处置×选中动作；\
+                                    "[INFO] 要人判的三条指标抽样框（近 7 天，注意处置×选中动作×理由；\
                                      已筛掉 {skipped} 条按定义不会说话的记录性事件）：{}",
                                     yunxi::eval_metrics::LabelFrame::describe_all(&frame)
                                 );

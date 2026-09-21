@@ -320,7 +320,10 @@ pub(crate) struct LabelFrame {
 }
 
 impl LabelFrame {
-    /// 一行人读摘要：`must_handle×silent=12`（被叫停的单独标出来）。
+    /// 一行人读摘要：`must_handle×silent×explicit_request=12`。
+    ///
+    /// **理由那一格不能省**：分组键里有它，省掉就会打出两行一模一样的字
+    /// （真机上出现过 `must_handle×act=1` 连着两次），读的人只会以为是故障。
     #[must_use]
     pub(crate) fn describe_all(frames: &[Self]) -> String {
         if frames.is_empty() {
@@ -328,15 +331,14 @@ impl LabelFrame {
         }
         frames
             .iter()
+            // **理由一定要带上**：分组是按（事件类型 × 注意处置 × 理由 × 动作）做的，
+            // 不带理由就会打出两行一模一样的字（真机上出现过 `must_handle×act=1`
+            // 连着两次），读的人只会以为是重复或故障。理由本身也是标注要看的：
+            // `stop_requested` 还沉默是**对的**。
             .map(|frame| {
-                let stopped = if frame.reason == "stop_requested" {
-                    "（被叫停）"
-                } else {
-                    ""
-                };
                 format!(
-                    "{}×{}={}{stopped}",
-                    frame.attention, frame.chosen_action, frame.count
+                    "{}×{}×{}={}",
+                    frame.attention, frame.chosen_action, frame.reason, frame.count
                 )
             })
             .collect::<Vec<_>>()
@@ -700,7 +702,8 @@ mod tests {
                 frame("observe_only", "speak", "mentioned", 3),
                 frame("must_handle", "silent", "stop_requested", 4),
             ]),
-            "must_handle×silent=12、observe_only×speak=3、must_handle×silent=4（被叫停）"
+            "must_handle×silent×explicit_request=12、observe_only×speak×mentioned=3、\
+             must_handle×silent×stop_requested=4"
         );
     }
 
