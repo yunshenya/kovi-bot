@@ -118,7 +118,9 @@ pub(crate) fn spawn_ask(
     event_id: EventId,
     context: Vec<crate::model::BotMemory>,
 ) {
-    let policy = ShadowAskPolicy::default();
+    // **限额来自配置**（默认与老常量逐字相同）：测量精度与晋升吞吐都挂在它上面，
+    // 而"问多勤"是花钱的——所以它该是一个可重载的配置，而不是写死的数（§9.82）。
+    let policy = ShadowAskPolicy::from_config();
     if !take_allowance(channel, policy) {
         return;
     }

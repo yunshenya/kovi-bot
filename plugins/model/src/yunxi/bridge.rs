@@ -6488,13 +6488,11 @@ mod tests {
     fn a_blocked_message_can_be_promoted_back_into_the_ingress_queue() {
         let _serial = crate::config::config_test_lock();
         let previous = crate::config::get();
-        crate::config::install(
-            crate::config::validate_candidate(
-                "[group_interjection]\npromote_shadow_candidates = \"all\"\n",
-            )
-            .expect("候选配置应合法"),
-        )
-        .expect("应安装测试配置");
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.set_promotion_scope_for_test("all");
+        });
+        crate::config::install(config).expect("应安装测试配置");
 
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
@@ -6620,11 +6618,8 @@ mod tests {
     fn a_dry_run_never_promotes_anything() {
         let _serial = crate::config::config_test_lock();
         let previous = crate::config::get();
-        // 默认档就是 off —— 干跑那一路。
-        crate::config::install(
-            crate::config::validate_candidate("[group_interjection]\n").expect("候选配置应合法"),
-        )
-        .expect("应安装测试配置");
+        // 默认档就是 off —— 干跑那一路。**不动配置**（就地改一节也没必要）：
+        // 这一条要验的正是"默认那个档"。
 
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
@@ -6772,18 +6767,13 @@ mod tests {
     fn the_sampling_verdict_travels_with_the_message() {
         let _serial = crate::config::config_test_lock();
         let previous = crate::config::get();
-        crate::config::install(
-            crate::config::validate_candidate(
-                // 校验器要求"攒够条数"与冷却都 > 0（都是 0 会被拒），所以取最小合法值；
-                // 概率 0 才是把骰子钉死的那一格：`sample >= 0` 恒真 ⇒ 只会是 not_sampled。
-                "[group_interjection]\nenabled = true\nmin_eligible_messages = 1\n\
-                 min_message_chars = 1\ncooldown_secs = 1\ndecision_cooldown_secs = 1\n\
-                 decision_rate_window_secs = 3600\ndecision_rate_limit = 100\n\
-                 response_probability_percent = 0\n",
-            )
-            .expect("候选配置应合法"),
-        )
-        .expect("应安装测试配置");
+        // **就地改一节再装回去**，不拼全新默认配置：`install` 是进程级替换，
+        // 拼出来的那份"别的节全是默认值"，并行跑的其他用例会读到它。
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|interjection| {
+            interjection.apply_immediate_sampling_for_test();
+        });
+        crate::config::install(config).expect("应安装测试配置");
 
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")

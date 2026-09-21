@@ -260,6 +260,31 @@ impl GroupInterjectionConfig {
 
     /// 延后晋升的档位。**认不出的值按 `Off` 处理**：这是行为开关，
     /// 读不懂就当没开——反过来（读不懂就当全开）会让一次配置笔误改变她的行为。
+    /// **仅供测试**：把采样调成"下一条就出结论"（骰子钉成 0%，且各道闸门都放开）。
+    ///
+    /// 走这里而不是在用例里拼一份 TOML：拼出来的是一份**全新默认配置**
+    /// （世界模型关、提示词空……），而 `install` 是进程级替换——并行跑的其他用例
+    /// 在那几十微秒里读到的就是那份默认值（实测：世界模型那条用例会以约 20% 的
+    /// 概率变红，基线 20 轮 0 次）。
+    #[cfg(test)]
+    pub(crate) fn apply_immediate_sampling_for_test(&mut self) {
+        self.enabled = true;
+        self.min_eligible_messages = 1;
+        self.min_message_chars = 1;
+        self.cooldown_secs = 1;
+        self.decision_cooldown_secs = 1;
+        self.decision_rate_window_secs = 3600;
+        self.decision_rate_limit = 100;
+        // 概率 0 是把骰子钉死的那一格：`sample >= 0` 恒真 ⇒ 结论必然是 `not_sampled`。
+        self.response_probability_percent = 0;
+    }
+
+    /// **仅供测试**：设延后晋升的档位。
+    #[cfg(test)]
+    pub(crate) fn set_promotion_scope_for_test(&mut self, scope: &str) {
+        self.promote_shadow_candidates = scope.to_owned();
+    }
+
     pub fn promote_shadow_candidates(&self) -> ShadowPromotionScope {
         match self.promote_shadow_candidates.trim() {
             "dice" => ShadowPromotionScope::Dice,

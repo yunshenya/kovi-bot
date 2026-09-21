@@ -48,6 +48,7 @@ mod qq_sticker;
 mod qq_voice;
 mod reminders;
 mod server;
+mod shadow;
 mod silence;
 mod tools;
 mod topic;
@@ -73,6 +74,7 @@ pub use qq_sticker::QqStickerConfig;
 pub use qq_voice::QqVoiceConfig;
 pub use reminders::ReminderConfig;
 pub use server::ApiKeySource;
+pub use shadow::ShadowConfig;
 pub use silence::SilenceConfig;
 pub use tools::{McpServerConfig, ToolsConfig};
 pub use understanding::UnderstandingConfig;
@@ -126,6 +128,8 @@ pub struct ModelConfig {
     tools: ToolsConfig,
     /// 持久化提醒任务配置。
     reminders: ReminderConfig,
+    /// 决策 shadow（反事实通道）的提问限额。
+    shadow: ShadowConfig,
     /// 跨群问答任务配置。
     agent_tasks: AgentTaskConfig,
     /// 通用持久化 Agent Run 配置。
@@ -191,6 +195,7 @@ impl ModelConfig {
 
         self.proactive.validate()?;
         self.group_interjection.validate()?;
+        self.shadow.validate()?;
         self.silence.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
@@ -300,6 +305,38 @@ impl ModelConfig {
 
     pub fn reminders(&self) -> &ReminderConfig {
         &self.reminders
+    }
+
+    pub fn shadow(&self) -> &ShadowConfig {
+        &self.shadow
+    }
+
+    /// **仅供测试**：就地改 `[group_interjection]` 那一节再装回去。
+    ///
+    /// 与 `set_shadow_limits_for_test` 同一个理由：拼一份全新默认配置再 `install`，
+    /// 会把**别的节**也换成默认值，而 `install` 是进程级替换——并行跑的用例
+    /// 在那几十微秒里读到的就是那份默认值。就地改则只动这一节。
+    #[cfg(test)]
+    pub(crate) fn set_group_interjection_for_test<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut crate::config::GroupInterjectionConfig),
+    {
+        edit(&mut self.group_interjection);
+    }
+
+    /// **仅供测试**：就地把 shadow 那一节的限额改掉。
+    ///
+    /// 为什么需要它，而不是让用例自己拼一份 TOML：拼出来的是一份**全新默认配置**
+    /// （世界模型关、提示词空……），而 `install` 是进程级替换——**并行跑的其他用例**
+    /// 在那几十微秒里读到的就是这份默认值。实测过：用 TOML 拼配置的那一版，
+    /// 世界模型那条用例会以约 20% 的概率变红（20 轮 4 次），而基线 20 轮 0 次。
+    /// 就地改一节则只动这一节。
+    #[cfg(test)]
+    pub(crate) fn set_shadow_limits_for_test(&mut self, ask_burst: u32, ask_per_hour: u32) {
+        self.shadow = self
+            .shadow
+            .clone()
+            .with_limits_for_test(ask_burst, ask_per_hour);
     }
 
     pub fn agent_tasks(&self) -> &AgentTaskConfig {
@@ -886,6 +923,16 @@ pub fn get() -> ModelConfig {
 ///
 /// 与 `qq_voice_enabled` 同一个形状：配置未就绪时返回 `Off`（= 不开），
 /// 而不是 panic——它挂在入站路径上，那里绝不能因为配置还没装好就崩。
+/// 反事实提问的令牌桶参数 `(burst, per_hour)`；配置没装好时返回 `None`。
+///
+/// 返回元组而不是 `ShadowAskPolicy`：那个类型在 `yunxi` 里是 crate 私有，
+/// 为了一个读配置的入口去放宽它的可见性不划算。
+pub fn shadow_ask_limits() -> Option<(u32, u32)> {
+    let config = MODEL_CONFIG.read().ok()?;
+    let shadow = config.shadow();
+    Some((shadow.ask_burst(), shadow.ask_per_hour()))
+}
+
 pub fn promote_shadow_candidates_scope() -> ShadowPromotionScope {
     MODEL_CONFIG
         .read()

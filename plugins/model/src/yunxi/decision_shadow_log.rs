@@ -87,16 +87,63 @@ impl Default for ShadowAskPolicy {
     fn default() -> Self {
         // 每小时 2 条、突发 1。这个数是**保守的起点**：一条 shadow 提问要带
         // 人设 + 最近对话（几千 token），而它换来的只是一个词的读数。
-        // 先按这个跑一周看分布，再决定要不要提高——提高只改这一个数。
+        //
+        // 2026-09-21 起它可以从配置读（`[shadow] ask_per_hour / ask_burst`）——
+        // 这一份默认值**与配置的默认值逐字相同**，两边任何一处改了都要一起改：
+        // 配不上就会表现为"重载配置之后提问频率没变"。
         Self {
-            burst: 1,
-            per_hour: 2,
+            burst: crate::config::ShadowConfig::default().ask_burst(),
+            per_hour: crate::config::ShadowConfig::default().ask_per_hour(),
+        }
+    }
+}
+
+impl ShadowAskPolicy {
+    /// 从配置读（配置没装好就退回默认——它挂在入站路径上，不能因为读不到就崩）。
+    ///
+    /// **两道门各一把桶**，所以 `ask_per_hour` 是"每道门每小时几条"，
+    /// 合计是这个数的两倍。写在这里免得读配置的人以为是总量。
+    #[must_use]
+    pub(crate) fn from_config() -> Self {
+        match crate::config::shadow_ask_limits() {
+            Some((burst, per_hour)) => Self { burst, per_hour },
+            // 配置没装好（启动早期、或测试里没装）⇒ 退回默认，绝不 panic：
+            // 这一条挂在入站路径上。
+            None => Self::default(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// **限额真的从配置来，而且默认与老常量逐字相同。**
+    ///
+    /// 这一格连着两件事：① 默认值不能"搬进配置时顺手改了"（那会在一次普通发布里
+    /// 悄悄改变提问频率，症状只是"读数变多/变少"）；② 改配置要真的生效——
+    /// 不生效的话，"提高采样预算"这件事会变成"改了没用"，而没人会怀疑是读配置那一步。
+    ///
+    /// 变异：`from_config` 改成直接 `Self::default()` ⇒ 这条红（第二段）。
+    #[test]
+    fn the_ask_policy_comes_from_config_and_defaults_to_what_was_running() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+
+        // ① 默认：与写死的常量逐字相同（当前这份配置里没写过 shadow 那一节）。
+        assert_eq!(super::ShadowAskPolicy::from_config().per_hour, 2);
+        assert_eq!(super::ShadowAskPolicy::from_config().burst, 1);
+
+        // ② 改了配置就真的变。**就地改一节再装回去**，而不是拼一份全新的默认配置：
+        //    `install` 是进程级替换，拼出来的那份"别的节全是默认值"，并行跑的其他
+        //    用例会读到它——实测过，那样会让世界模型那条用例以约 20% 的概率变红。
+        let mut config = previous.clone();
+        config.set_shadow_limits_for_test(3, 12);
+        crate::config::install(config).expect("应安装测试配置");
+        assert_eq!(super::ShadowAskPolicy::from_config().per_hour, 12);
+        assert_eq!(super::ShadowAskPolicy::from_config().burst, 3);
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
     use super::{MAX_PENDING, ShadowRecord, reading, remember, take};
     use yunxi_core::EventId;
 
