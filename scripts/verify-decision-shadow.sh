@@ -119,8 +119,20 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
   printf '其中最近 1 小时               : %s\n' "${candidates_recent:-取不到}"
   printf '其中自本次进程启动以来        : %s  ← 只有这一批判得了"没触发"\n' "${candidates_since_boot:-取不到}"
   printf '已落地的反事实读数（全表）    : %s\n' "${would_rows:-取不到}"
-  gated_out="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable")"
-  printf '第一道门挡下、这条路走不到的  : %s  （shadow 提问挂不到它们身上，见 §9.68）\n' "${gated_out:-取不到}"
+  # **第一道门挡下的那一批**：§9.68 量出它们一条读数都没有；§9.69 起它们也进提问
+  # （Core 在闸门处报事实、后端决定读不读），所以这一行不再是"挂不到"，
+  # 而是**另一个总体**——它比第二道门大一个量级，读的时候别把两者混成一个分母。
+  attention_candidates="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable")"
+  attention_since_boot="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE event_id IS NOT NULL AND NOT model_consulted AND NOT $reached_planner AND event_type IN $reply_capable AND occurred_at > to_timestamp($boot_epoch)")"
+  printf '第一道门挡下的可开口事件      : %s  （§9.69 起这一批也进提问；自本次启动 %s 条）\n' \
+    "${attention_candidates:-取不到}" "${attention_since_boot:-取不到}"
+  # **已知无效的形状，单独报出来。** `silent` + `model_consulted=false` 读起来像
+  # "她选择沉默"，真相是"没人问过她"——那是 2026-09-21 修掉的那个 bug 留下的行
+  # （§9.67 ①）。修好之后不再产生，但**旧行还在**：不点出来，下一次分析会把它当读数。
+  bogus="$(q "SELECT count(*) FROM yunxi_turn_replays WHERE shadow_decision IN ('spoke','silent') AND NOT model_consulted")"
+  if [ "${bogus:-0}" -gt 0 ] 2>/dev/null; then
+    printf '⚠️ 已知无效行（silent/spoke 但没问过）: %s —— 那是修 bug 之前的残留，**不要当读数**\n' "$bogus"
+  fi
 else
   db_ok=0
   echo
@@ -138,8 +150,8 @@ elif [ "$emitted" -gt 0 ]; then
   [ "$unparsed" -gt 0 ] && echo "       ↑ 认不出来占多数：先看协议正文与 max_output_tokens 是否给得出那一个词"
   [ "$no_answer" -gt 0 ] && echo "       ↑ 没给答案占多数：先看模型路由与旁路调用的超时"
   status=1
-elif [ "$db_ok" -eq 1 ] && [ "${candidates_since_boot:-0}" -gt 0 ]; then
-  echo "FAIL：本次进程启动以来有 ${candidates_since_boot} 条候选，而提问一次都没发出 —— 卡在①或判据上："
+elif [ "$db_ok" -eq 1 ] && [ "$(( ${candidates_since_boot:-0} + ${attention_since_boot:-0} ))" -gt 0 ]; then
+  echo "FAIL：本次进程启动以来有 $(( ${candidates_since_boot:-0} + ${attention_since_boot:-0} )) 条候选（两道门合计），而提问一次都没发出 —— 卡在①或判据上："
   echo "       ① 令牌桶没放行（看 per_hour/burst：默认 burst 1、每小时 2，30 分钟才补一个）"
   echo "       ② 或者 should_ask 根本没被走到（算出来的 event_type 与候选表对不上）"
   status=1
