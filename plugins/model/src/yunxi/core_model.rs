@@ -9132,6 +9132,30 @@ impl ModelBackend for KoviModelBackend {
                     topic,
                 });
             }
+            // **第 3 步（决策皮层）的第一块砖**：把"她想不想说"与"代码发不发"
+            // 并排记下来。§9 第 3 步的验收是"shadow 分歧逐条可解释"，
+            // 而在这一行之前，账本里只有后者——权重那一侧的读数从来没有落过地。
+            //
+            // 只打**分歧**：对得上的是绝大多数，每次都打就把日志淹了，
+            // 而"逐条可解释"要的恰恰是每一条分歧都看得见、且看得懂。
+            {
+                let shadow = decision_shadow(!visible_content.trim().is_empty(), disposition);
+                if let Some(class) = shadow.class() {
+                    kovi::log::info!(
+                        "Yunxi decision shadow diverged: event_id={} conversation_id={} class={} model={:?} code={:?} baseline={:?} visible_chars={} kind={:?}",
+                        input.event.id(),
+                        conversation_id_for_log(input),
+                        class,
+                        shadow.model,
+                        shadow.code,
+                        // 领域基线：读者拿它与 `model` / `code` 三列并排，就能看出
+                        // 分歧是"她没跟上"还是"代码没跟上"。
+                        baseline_disposition(input),
+                        visible_content.chars().count(),
+                        conversation_kind_for_turn(input),
+                    );
+                }
+            }
             Ok(DecisionPlan {
                 disposition,
                 intents,
@@ -9149,6 +9173,92 @@ impl ModelBackend for KoviModelBackend {
             }
             result
         })
+    }
+}
+
+/// **权重这一轮想不想开口。**
+///
+/// 只两档，因为它是**她那一边**的读数：她要么写了一条要发出去的正文，
+/// 要么没有。至于"为什么没有"（没话说 / 说不出口 / 模型挂了）不在这一层判——
+/// 那是代码那一边的读数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShadowSpeakDecision {
+    Spoke,
+    Silent,
+}
+
+/// **代码这一轮怎么裁决的。**
+///
+/// 把八种处置折成同一个两档：`Reply` 是"要发一条可见正文"，其余七种
+/// 都不产出可见正文（`AskQuestion` / `ChangeTopic` / `ResumeAgenda` 是 Mind
+/// 给的方向，正文仍由同一轮产出——所以它们**不是**不发声，见下面的判据）。
+#[must_use]
+pub(super) fn code_speak_decision(disposition: DecisionDisposition) -> ShadowSpeakDecision {
+    match disposition {
+        // Mind 的三个方向都要落到一条正文上，`SpecialAction` 同理。
+        DecisionDisposition::Reply
+        | DecisionDisposition::AskQuestion
+        | DecisionDisposition::ChangeTopic
+        | DecisionDisposition::ResumeAgenda
+        | DecisionDisposition::SpecialAction => ShadowSpeakDecision::Spoke,
+        // 沉默、延后、只做反应：这一轮不发可见正文。
+        DecisionDisposition::Silent
+        | DecisionDisposition::Defer
+        | DecisionDisposition::ReactOnly => ShadowSpeakDecision::Silent,
+    }
+}
+
+/// 权重与代码对不对得上，以及**对不上时是哪一类**。
+///
+/// # 这是第 3 步（决策皮层）的第一块砖
+///
+/// §9 第 3 步的验收是"**shadow 分歧逐条可解释，再灰度**"。要做到那一点，
+/// 先得能看见分歧——而在此之前，"她这一轮想不想说话"（权重）与"这一轮发不发"
+/// （代码裁决）从来没有并排放在过一起：账本里只有后者。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DecisionShadow {
+    pub model: ShadowSpeakDecision,
+    pub code: ShadowSpeakDecision,
+}
+
+impl DecisionShadow {
+    /// 分歧的**类别**（对得上时是 `None`）。
+    ///
+    /// 只有两类，而这两类的处置完全不同：
+    ///
+    /// - `model_spoke_code_silent`：**她写了，而代码没发**。要么是闸门拦下的
+    ///   （这就是"该发没发"），要么是正文被判据丢掉（§9.56 那种）。
+    /// - `model_silent_code_spoke`：**她没写，而代码要发**。这一条理论上该被
+    ///   上游挡住（要求回复的回合她会写、写不出时走失败路径），所以它一旦出现
+    ///   就是一个明确的缺陷信号。
+    #[must_use]
+    pub(super) const fn class(self) -> Option<&'static str> {
+        match (self.model, self.code) {
+            (ShadowSpeakDecision::Spoke, ShadowSpeakDecision::Silent) => {
+                Some("model_spoke_code_silent")
+            }
+            (ShadowSpeakDecision::Silent, ShadowSpeakDecision::Spoke) => {
+                Some("model_silent_code_spoke")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 这一轮的 shadow 读数：**权重那边**只看"有没有产出可见正文"，
+/// **代码那边**看最终处置。
+#[must_use]
+pub(super) fn decision_shadow(
+    model_produced_visible_text: bool,
+    disposition: DecisionDisposition,
+) -> DecisionShadow {
+    DecisionShadow {
+        model: if model_produced_visible_text {
+            ShadowSpeakDecision::Spoke
+        } else {
+            ShadowSpeakDecision::Silent
+        },
+        code: code_speak_decision(disposition),
     }
 }
 
@@ -9344,6 +9454,67 @@ mod tests {
     ///
     /// 这是线上每一条真实请求都背着"2 段没人认领"的其中一段：
     /// 固定开头 + 拼出来的念头清单。
+    /// **shadow 分歧只有两类，而两类的含义完全不同。**
+    ///
+    /// 这是 §9 第 3 步（决策皮层）的第一块砖：在它之前，"她想不想说"（权重）
+    /// 与"这一轮发不发"（代码裁决）从来没有并排放在过一起过——账本里只有后者。
+    ///
+    /// 变异：把 `code_speak_decision` 里 `Reply` 那一支改成 `Silent` ⇒ 红。
+    #[test]
+    fn the_decision_shadow_separates_the_two_kinds_of_divergence() {
+        use super::{ShadowSpeakDecision, decision_shadow};
+        use yunxi_core::DecisionDisposition;
+
+        let spoke_silent = decision_shadow(true, DecisionDisposition::Silent);
+        assert_eq!(spoke_silent.model, ShadowSpeakDecision::Spoke);
+        assert_eq!(spoke_silent.code, ShadowSpeakDecision::Silent);
+        assert_eq!(
+            spoke_silent.class(),
+            Some("model_spoke_code_silent"),
+            "她写了而代码没发：要么被闸门拦下，要么正文被判据丢掉（§9.56）"
+        );
+
+        let silent_spoke = decision_shadow(false, DecisionDisposition::Reply);
+        assert_eq!(silent_spoke.class(), Some("model_silent_code_spoke"));
+
+        // 对得上：没有分歧。
+        assert_eq!(
+            decision_shadow(true, DecisionDisposition::Reply).class(),
+            None
+        );
+        assert_eq!(
+            decision_shadow(false, DecisionDisposition::Silent).class(),
+            None
+        );
+        // Mind 给的三个方向都要落到正文上——把它们算成"不发声"会把
+        // "她按 Mind 的方向问了/换了话题"误报成分歧。
+        for speaking in [
+            DecisionDisposition::Reply,
+            DecisionDisposition::AskQuestion,
+            DecisionDisposition::ChangeTopic,
+            DecisionDisposition::ResumeAgenda,
+            DecisionDisposition::SpecialAction,
+        ] {
+            assert_eq!(
+                decision_shadow(true, speaking).class(),
+                None,
+                "{speaking:?} 是要发正文的那一档"
+            );
+        }
+        // 另外三档不产出可见正文。
+        for quiet in [
+            DecisionDisposition::Silent,
+            DecisionDisposition::Defer,
+            DecisionDisposition::ReactOnly,
+        ] {
+            assert_eq!(
+                decision_shadow(false, quiet).class(),
+                None,
+                "{quiet:?} 是不发声的那一档"
+            );
+        }
+    }
+
     #[test]
     fn the_thoughts_message_the_producer_emits_is_fully_covered() {
         use yunxi_core::thought::ThoughtSource;
