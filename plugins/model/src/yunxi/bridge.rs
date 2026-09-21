@@ -388,25 +388,57 @@ struct PromotionGate {
 /// 去掉 `!already_answered` ⇒ 红；去掉 `budget_available` ⇒ 红；去掉 `enabled` ⇒ 红。
 #[must_use]
 fn should_promote(gate: PromotionGate) -> bool {
+    scope_allows(gate.scope, gate.blocked_by) && facts_clear(gate)
+}
+
+/// 这一档要不要补**这条规则挡下的**消息。
+#[must_use]
+fn scope_allows(
+    scope: crate::config::ShadowPromotionScope,
+    blocked_by: Option<&'static str>,
+) -> bool {
     use crate::config::ShadowPromotionScope;
-    let scope_allows = match gate.scope {
+    match scope {
         ShadowPromotionScope::Off => false,
-        ShadowPromotionScope::Dice => gate.blocked_by == Some("not_sampled"),
+        ShadowPromotionScope::Dice => blocked_by == Some("not_sampled"),
         ShadowPromotionScope::All => true,
-    };
-    scope_allows
-        && gate.age <= gate.window
+    }
+}
+
+/// 与档位无关的四个事实：新鲜、没在追话、没答过、预算够。
+///
+/// 拆出来是为了**干跑**：开关关着时也要能回答"如果开着，这一条会不会被补交、
+/// 卡在哪一条"——那个答案就是"打开之前唯一的真机证据"。
+#[must_use]
+fn facts_clear(gate: PromotionGate) -> bool {
+    gate.age <= gate.window
         && !gate.continuation_active
         && !gate.already_answered
         && gate.budget_available
 }
 
-/// 留住一条**可能被补交**的消息。开关关着、或不是"被挡下的可开口群消息"时什么都不做。
-fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &InboundMessage) {
-    if crate::config::promote_shadow_candidates_scope() == crate::config::ShadowPromotionScope::Off
-    {
-        return;
+/// 干跑那一行怎么读：卡在哪一条（都过就是"会补交"）。
+#[must_use]
+fn describe_promotion_facts(gate: PromotionGate) -> &'static str {
+    if gate.age > gate.window {
+        "消息已经过期"
+    } else if gate.continuation_active {
+        "她刚在这个群里说过话"
+    } else if gate.already_answered {
+        "这条已经答过了"
+    } else if !gate.budget_available {
+        "这个群的可见回复预算用完了"
+    } else {
+        "会补交"
     }
+}
+
+/// 留住一条**可能被补交**的消息。不是"被挡下的可开口群消息"时什么都不做。
+///
+/// **不再看开关**：开关关着时它是**干跑**的依据——"如果开着，这一条会不会被补交"
+/// 要能回答，否则那个开关在打开之前没有任何真机证据。代价是一次 clone + 一个有界
+/// push（最多 32 条），入站路径上可以忽略。
+fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &InboundMessage) {
     // 只留"本来可能开口、却被挡下"的那一批：观察副本 + 有采样结论。
     // 点名/引用走的不是这条路（`visible_reply_allowed` 为真），不需要补。
     if message.visible_reply_allowed || message.ambient_kind.is_none() {
@@ -447,9 +479,6 @@ fn retain_shadow_promotion(ingress: &mpsc::Sender<IngressCommand>, message: &Inb
 /// 与原来那条观察副本各自独立——原来的门该怎么判还怎么判。
 pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> bool {
     let scope = crate::config::promote_shadow_candidates_scope();
-    if scope == crate::config::ShadowPromotionScope::Off {
-        return false;
-    }
     // 登记表是 tokio 互斥锁保护的，所以这一条必须是 async——**不能**在运行时里
     // `block_on` 它（那会 panic：Cannot start a runtime from within a runtime）。
     let message_ids = crate::model::core_turn_message_ids(event_id).await;
@@ -492,10 +521,21 @@ pub(crate) async fn promote_shadow_candidate(event_id: yunxi_core::EventId) -> b
         already_answered,
         budget_available: crate::model::group_reply_budget_available_now(entry.group_id),
     };
+    if scope == crate::config::ShadowPromotionScope::Off {
+        // **干跑**：不发，只把"如果开着会怎样"记下来。开关打开之前，这一行是唯一的
+        // 真机证据——"会不会补、卡在哪一条、几小时一次"都能从它数出来。
+        kovi::log::info!(
+            "决策 shadow 延后晋升[干跑·开关是 off]：{}（挡下它的规则={:?} 新鲜度={:?}）",
+            describe_promotion_facts(gate),
+            gate.blocked_by,
+            gate.age,
+        );
+        return false;
+    }
     if !should_promote(gate) {
         kovi::log::info!(
-            "决策 shadow 延后晋升跳过：event_id={event_id} age={:?} 已答过={} 接续开着={} 预算够={}",
-            gate.age,
+            "决策 shadow 延后晋升跳过：event_id={event_id} 原因={}（已答过={} 接续开着={} 预算够={}）",
+            describe_promotion_facts(gate),
             gate.already_answered,
             gate.continuation_active,
             gate.budget_available,
@@ -6563,6 +6603,57 @@ mod tests {
                 assert!(
                     !super::promote_shadow_candidate(event_id).await,
                     "补过的不该再补一次"
+                );
+            });
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// **开关关着时是干跑：只记"如果开着会怎样"，绝不发。**
+    ///
+    /// 这是"打开之前唯一的真机证据"——但前提是它**真的不发**。判据与补发是
+    /// 两件事，这里盯的是后者：干跑那一路必须原样返回 `false`，且队列里
+    /// 不能多出任何东西。
+    ///
+    /// 变异：把干跑那一段的 `return false` 删掉（让它继续走到发送）⇒ 红。
+    #[test]
+    fn a_dry_run_never_promotes_anything() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        // 默认档就是 off —— 干跑那一路。
+        crate::config::install(
+            crate::config::validate_candidate("[group_interjection]\n").expect("候选配置应合法"),
+        )
+        .expect("应安装测试配置");
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let (ingress, mut receiver) = mpsc::channel(8);
+                let event_id: yunxi_core::EventId = uuid::Uuid::new_v4().into();
+                let address = ConversationAddress::Group { group_id: 987_654 };
+                // **夹具必须真的够格被留住**：第一版直接拿通用夹具（它是"可回复"的、
+                // 没有采样结论），于是 `retain_shadow_promotion` 第一行就返回了——
+                // 测试**空过**（变异怎么改都绿）。逐条对齐留住的条件：
+                // 观察副本 + 有采样结论 + 有平台消息号。
+                let mut message = inbound(address, false);
+                message.visible_reply_allowed = false;
+                message.ambient_kind = Some("not_sampled");
+                message.external_message_id = Some(789);
+                super::retain_shadow_promotion(&ingress, &message);
+                crate::model::remember_core_turn_sources(
+                    event_id,
+                    address.reply_scope(),
+                    vec![789],
+                )
+                .await;
+                assert!(
+                    !super::promote_shadow_candidate(event_id).await,
+                    "开关是 off，干跑不该补"
+                );
+                assert!(
+                    receiver.try_recv().is_err(),
+                    "干跑**一个字节都不该发**——真发了就不叫干跑"
                 );
             });
 
