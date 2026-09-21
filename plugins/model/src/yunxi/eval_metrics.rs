@@ -657,6 +657,31 @@ pub(crate) struct ShadowMisses {
 }
 
 impl ShadowAgreement {
+    /// **分歧率的区间**：`(下限, 上限)`，两端的口径都写在下面，`None` = 还没有读数。
+    ///
+    /// 为什么不能只报一个点估计：真机 24 小时里 **22 次提问只有 12 条读数**，
+    /// 而 6 条"认不出"的形态**全是"模型直接开聊"**（§9.91）——那个形态偏向
+    /// "她会开口"那一侧，而分歧的定义正好是"她说会开口、代码却沉默"。
+    /// 所以 `1/12 = 8%` 只是**下限**：它把那 6 次当成了"不知道"，
+    /// 而它们更可能是一条被丢掉的**分歧**。
+    ///
+    /// - **下限** ＝ `分歧 ÷ 能读出来的读数`：只用有结论的那些。
+    /// - **上限** ＝ `(分歧 + 认不出) ÷ (读数 + 认不出)`：把认不出的**全算作"她会开口"**。
+    /// - **"没答"那批（`unavailable`）两端都不进**：它既不能证明会开口，
+    ///   也不能证明不会——把它算进任何一种都会造出一个更窄、但更假的区间。
+    ///
+    /// 一个"8% ~ 39%"比一个"8%"诚实：它说的正是**我们知道得很少**。
+    #[must_use]
+    pub(crate) fn divergence_bounds(&self) -> Option<(f64, f64)> {
+        if self.readings == 0 {
+            return None;
+        }
+        let lower = self.diverged as f64 / self.readings as f64;
+        let upper_den = self.readings + self.unreadable;
+        let upper = (self.diverged + self.unreadable) as f64 / upper_den as f64;
+        Some((lower, upper))
+    }
+
     /// 一行人读摘要。
     #[must_use]
     pub(crate) fn describe(&self) -> String {
@@ -697,8 +722,23 @@ impl ShadowAgreement {
         if misses > 0 {
             text.push_str(&format!(
                 "；另有 {} 次提问**没产出读数**（模型没答 {}、答了认不出协议词 {}）——\
-                 它们既不算会开口也不算不会开口，所以上面那个分歧率的**分母只含能读出来的那些**",
+                 它们既不算会开口也不算不会开口",
                 misses, self.unavailable, self.unreadable
+            ));
+        }
+        // **区间要摆在点估计旁边**，不能只在注释里。读了"分歧 1 条"的人不会自己去想
+        // "分母是不是缺了一半"——那就把缺了多少直接写出来（见 `divergence_bounds`）。
+        // 两端相等时不印：那时区间没有信息量，印出来只是占字数。
+        if let Some((lower, upper)) = self
+            .divergence_bounds()
+            .filter(|(lower, upper)| upper > lower)
+        {
+            text.push_str(&format!(
+                "；**分歧率的区间 {:.1}%~{:.1}%**（下限＝只算能读出来的；\
+                 上限＝把认不出的 {} 次全算作『她会开口』）",
+                lower * 100.0,
+                upper * 100.0,
+                self.unreadable
             ));
         }
         if self.invalid > 0 {
@@ -1304,6 +1344,84 @@ mod tests {
             });
     }
 
+    /// **分歧率是一个区间，不是一个数。**
+    ///
+    /// 真机 24 小时：22 次提问只有 12 条读数，6 次"认不出"的形态全是"模型直接开聊"
+    /// ——偏向"她会开口"，而分歧正是"她说会开口、代码却沉默"。所以 `1/12` 是下限：
+    /// 它把 6 次当"不知道"，而它们更可能是一条被丢掉的**分歧**。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① 上限的分母写成 `readings`（忘掉认不出的那些）⇒ 第 2 条断言红；
+    /// ② 上限的分子不加上 `unreadable` ⇒ 第 2 条断言红；
+    /// ③ 两端对调（`Some((upper, lower))`）⇒ 第 1 条断言红。
+    #[test]
+    fn the_divergence_rate_is_reported_as_an_interval() {
+        // 12 条读数里 1 条分歧——真机 2026-09-21 那一批的形状。
+        let rows = |diverged_speak: usize, silent: usize| -> Vec<ShadowRow> {
+            let mut rows: Vec<ShadowRow> = (0..silent)
+                .map(|_| ShadowRow {
+                    decision: "would_stay_silent".to_owned(),
+                    delivered: false,
+                    attention: "observe_only".to_owned(),
+                })
+                .collect();
+            for _ in 0..diverged_speak {
+                rows.push(ShadowRow {
+                    decision: "would_speak".to_owned(),
+                    delivered: false,
+                    attention: "observe_only".to_owned(),
+                });
+            }
+            rows
+        };
+        let agreement = shadow_agreement_of(
+            7,
+            &rows(1, 11),
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 4,
+                unreadable: 6,
+            },
+        );
+        assert_eq!(agreement.readings, 12);
+        let (lower, upper) = agreement.divergence_bounds().expect("有读数就有区间");
+        assert!(lower < upper, "下限必须严格小于上限（否则这个区间没意义）");
+        assert!(
+            (lower - 1.0 / 12.0).abs() < 1e-9,
+            "下限＝分歧÷读数：{lower}"
+        );
+        assert!(
+            (upper - 7.0 / 18.0).abs() < 1e-9,
+            "上限＝把认不出的全算作会开口：{upper}"
+        );
+        // **"没答"两边都不进**：+4 次 unavailable 不许改动区间。
+        let shifted = shadow_agreement_of(
+            7,
+            &rows(1, 11),
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 40,
+                unreadable: 6,
+            },
+        );
+        assert_eq!(
+            shifted.divergence_bounds(),
+            agreement.divergence_bounds(),
+            "模型没答既不能证明会开口也不能证明不会，两端都不该动"
+        );
+
+        // **两端相等时摘要里不印**（印出来只是"100%~100%"这种占字数的话），
+        // 但 `divergence_bounds` 本身照样给出两端——两者分工不同，都要钉住。
+        // 变异：去掉 `describe` 里的 `.filter(|(l, u)| u > l)` ⇒ 下面第二条断言红。
+        let degenerate = shadow_agreement_of(7, &rows(1, 0), ShadowMisses::default());
+        assert_eq!(degenerate.divergence_bounds(), Some((1.0, 1.0)));
+        assert!(
+            !degenerate.describe().contains("分歧率的区间"),
+            "零宽区间不该印进摘要：{}",
+            degenerate.describe()
+        );
+    }
+
     /// **分歧的判据只有一处，两个读者共用。**
     ///
     /// 落库后的对拍（`shadow_agreement_of`）与刚落库那一刻的日志
@@ -1423,31 +1541,46 @@ mod tests {
             "两种收场要分开报：{text}"
         );
         assert!(
-            text.contains("分母只含能读出来的那些"),
-            "必须点明分歧率的分母不完整：{text}"
-        );
-        assert!(
             !text.contains("攒得慢是设计如此"),
             "有提问却没读数不是『攒得慢』：{text}"
         );
+        assert!(
+            agreement.divergence_bounds().is_none(),
+            "一条读数都没有时不该编一个区间出来"
+        );
 
-        // 有读数时，两个数并排摆着（读者要能自己算成品率）。
-        let mixed = shadow_agreement_of(
-            7,
-            &[ShadowRow {
-                decision: "would_speak".to_owned(),
+        // 有读数时：读数和"没读出来"并排摆着，而且**区间也摆出来**——
+        // 读了"分歧 1 条"的人不会自己去想"分母是不是缺了一半"。
+        let mut rows = vec![ShadowRow {
+            decision: "would_speak".to_owned(),
+            delivered: false,
+            attention: "observe_only".to_owned(),
+        }];
+        for _ in 0..11 {
+            rows.push(ShadowRow {
+                decision: "would_stay_silent".to_owned(),
                 delivered: false,
                 attention: "observe_only".to_owned(),
-            }],
+            });
+        }
+        let mixed = shadow_agreement_of(
+            7,
+            &rows,
             ShadowMisses {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
             },
         );
+        assert_eq!(mixed.readings, 12);
+        assert_eq!(mixed.diverged, 1);
         let text = mixed.describe();
-        assert!(text.contains("反事实读数 1 条"), "{text}");
+        assert!(text.contains("反事实读数 12 条"), "{text}");
         assert!(text.contains("10 次提问"), "{text}");
+        assert!(
+            text.contains("分歧率的区间 8.3%~38.9%"),
+            "点估计旁边必须摆区间：{text}"
+        );
     }
 
     /// **12 条指标一条不少，而且每条的归类都钉住。**
