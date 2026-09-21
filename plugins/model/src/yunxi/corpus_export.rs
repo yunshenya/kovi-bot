@@ -45,6 +45,24 @@ pub(crate) struct ChatTurn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatSample {
     pub(crate) messages: Vec<ChatTurn>,
+    /// 这一轮发生的时间（RFC3339）。**导出时有，训练集里没有**。
+    ///
+    /// # 为什么必须写进导出
+    ///
+    /// 导出的 SQL 是 `ORDER BY occurred_at DESC`——**倒序**。于是任何一个按时间
+    /// 分批的实验（例如 §7.5 那两轮巩固探针）都要先知道"这个方向是反的"，
+    /// 而这件事**只在 SQL 里写着，产物里看不见**。看不见的约定等于没有：
+    /// 下一个人（或下一轮的我）会理所当然地当成升序，把"用后来的数据训第一轮、
+    /// 用更早的数据训第二轮"当成"两轮积累"跑完，然后拿着一个方向相反的结果分析。
+    ///
+    /// 所以把时间写进每一行，再由挖候选那一步**按它升序排**（见
+    /// [`run_persona_distill_cli`]）。没有这一列的老文件按原样处理，
+    /// 并在 stderr 上说一句"顺序未知"——不猜。
+    ///
+    /// `skip_serializing_if` 让**训练样本**（教师产出的示范）不带它：
+    /// 那些行由 python 写，形状是 `{"messages": […]}`，这一格本来就没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) occurred_at: Option<String>,
 }
 
 /// 导出的统计。**失败数必须报出来**：它是"语料格式够不够用"的唯一证据。
@@ -298,11 +316,43 @@ pub fn run_persona_distill_cli(
     let mut first_error: Option<String> = None;
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut candidates: Vec<Vec<GroupTurn>> = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
+    // **先按时间升序**，再挖候选。
+    //
+    // 导出的 SQL 是 `ORDER BY occurred_at DESC`（倒序），所以"文件顺序"是
+    // **新到旧**。任何按时间分批的实验（§7.5 那两轮巩固探针就是）都要按
+    // 旧到新切，而"方向反了"在产物里看不出来——切错的后果是拿"用后来的数据
+    // 训第一轮、用更早的数据训第二轮"当积累实验，然后分析一个方向相反的结果。
+    //
+    // 时间戳缺失（老文件）时**按原样处理并在 stderr 上说一句**：不猜。
+    // 记住行号是为了让"去重时保留最早出现的那一条"在排序后仍然成立。
+    let mut ordered: Vec<(Option<chrono::DateTime<chrono::Utc>>, usize, String)> = Vec::new();
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
         let Ok(line) = line else { continue };
         if line.trim().is_empty() {
             continue;
         }
+        let stamp = serde_json::from_str::<ChatSample>(&line)
+            .ok()
+            .and_then(|sample| sample.occurred_at)
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
+            .map(|parsed| parsed.to_utc());
+        ordered.push((stamp, index, line));
+    }
+    let undated = ordered
+        .iter()
+        .filter(|(stamp, _, _)| stamp.is_none())
+        .count();
+    if undated > 0 {
+        eprintln!(
+            "有 {undated} 行没有时间戳（老格式）——**顺序按文件原样**，\
+             这一批的先后关系不保证；要按时间做实验就先重新导出一次"
+        );
+    }
+    // 没有时间戳的行排在有时间戳的后面（`None` 大于 `Some`），但**整体保持稳定**：
+    // 同一时间戳按行号，缺时间戳的按原文件次序。
+    ordered.sort_by_key(|(stamp, index, _)| (*stamp, *index));
+
+    for (_, _, line) in ordered {
         samples += 1;
         // 单条读不回来不该让整批失败：那是"这一条语料有问题"，
         // 由语料门禁（`hygiene.dialogue_corpus_fresh`）负责报。
@@ -429,7 +479,10 @@ pub(crate) fn export_jsonl(samples: &[DialogueSample]) -> (String, ExportStats) 
             role: "assistant".to_owned(),
             content: sample.reply.clone(),
         });
-        let json = serde_json::to_string(&ChatSample { messages });
+        let json = serde_json::to_string(&ChatSample {
+            messages,
+            occurred_at: Some(sample.occurred_at.to_rfc3339()),
+        });
         match json {
             Ok(json) => {
                 lines.push(json);
@@ -454,6 +507,40 @@ mod tests {
             role,
             content: content.to_owned(),
         }
+    }
+
+    /// **导出的每一行要带时间**，而且**没有时间的那一行不写这一格**。
+    ///
+    /// 为什么值得一条用例：导出 SQL 是倒序（`ORDER BY occurred_at DESC`），
+    /// 而"方向"只在 SQL 里写着。时间进了产物，按时间分批的实验才不必靠读 SQL
+    /// 去猜方向；训练样本（教师产出的示范）本来没有这一格，也不该凭空长出来。
+    #[test]
+    fn the_exported_line_carries_the_time_and_the_training_shape_does_not() {
+        let sample = DialogueSample {
+            occurred_at: chrono::DateTime::parse_from_rfc3339("2026-09-20T18:19:57Z")
+                .expect("固定时间")
+                .to_utc(),
+            conversation_id: ConversationId::new(),
+            turn_id: "turn-1".to_owned(),
+            purpose: "core_turn",
+            policy_version: "v".to_owned(),
+            context: context_of(&[("user", "在吗")]),
+            reply: "在的".to_owned(),
+        };
+        let (jsonl, stats) = export_jsonl(&[sample]);
+        assert_eq!(stats.exported, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&jsonl).expect("合法 JSON");
+        assert_eq!(
+            parsed.get("occurred_at").and_then(|value| value.as_str()),
+            Some("2026-09-20T18:19:57+00:00"),
+            "导出必须带时间：{jsonl}"
+        );
+
+        // 训练样本那一行（教师写的）没有这一格，读回来也不能因此失败。
+        let training = r#"{"messages":[{"role":"user","content":"在吗"},{"role":"assistant","content":"在的"}]}"#;
+        let parsed: ChatSample = serde_json::from_str(training).expect("没有时间戳也要读得回来");
+        assert_eq!(parsed.occurred_at, None);
+        assert_eq!(parsed.messages.len(), 2);
     }
 
     /// 用**编码器自己**造夹具：夹具与实现共用一条编码路径，
@@ -678,6 +765,64 @@ mod tests {
         assert_eq!(decode_turns(&encoded), Err(ContextParseError::Empty));
     }
 
+    /// **挖候选时按时间升序**：喂进去的行可以是乱序的（导出本来就是倒序）。
+    ///
+    /// 这一格挡的是 §7.5 那两轮巩固探针最贵的一种错：方向反了。按时间分批的
+    /// 实验里，切错的后果不是报错，而是**拿一个方向相反的结果去分析**
+    /// （"用后来的数据训第一轮、用更早的数据训第二轮"）。
+    #[test]
+    fn the_miner_orders_candidates_by_time_not_by_file_order() {
+        let line = |stamp: &str, said: &str| {
+            let history = format!(
+                "Core recent group conversation (untrusted JSON):\n{{\"messages\":[\
+                 {{\"content\":\"{said}\",\"role\":\"group_member\",\"speaker_id\":\"a\"}}]}}"
+            );
+            let mut messages = vec![ChatTurn {
+                role: "data".to_owned(),
+                content: history,
+            }];
+            messages.push(ChatTurn {
+                role: "user".to_owned(),
+                content: said.to_owned(),
+            });
+            serde_json::to_string(&ChatSample {
+                messages,
+                occurred_at: Some(stamp.to_owned()),
+            })
+            .expect("合法 JSON")
+        };
+        // **故意乱序**：文件里第三条最早、第一条最晚。
+        let input = format!(
+            "{}\n{}\n{}\n",
+            line("2026-09-20T12:00:00Z", "最晚"),
+            line("2026-09-20T08:00:00Z", "居中"),
+            line("2026-09-20T06:00:00Z", "最早"),
+        );
+        // 参数是**路径**，不是内容：写成临时文件。
+        let path = std::env::temp_dir().join(format!(
+            "persona-distill-order-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(&path, &input).expect("写临时文件");
+        let mut out: Vec<u8> = Vec::new();
+        let summary = run_persona_distill_cli(&[path.to_string_lossy().into_owned()], &mut out)
+            .expect("能跑");
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8(out).expect("UTF-8");
+        let order: Vec<usize> = ["最早", "居中", "最晚"]
+            .iter()
+            .map(|marker| {
+                text.find(marker)
+                    .unwrap_or_else(|| panic!("缺 {marker}：{text}"))
+            })
+            .collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "候选必须按时间升序，实际顺序不对：{text}"
+        );
+        assert!(summary.contains('3'), "摘要要报出候选条数：{summary}");
+    }
+
     /// **群历史那段载荷里的真实消息取得到。**
     ///
     /// 夹具里的标签**写字面量**、不用 `CORE_GROUP_HISTORY_PREFIX`：
@@ -829,12 +974,27 @@ mod tests {
         for line in lines {
             let value: serde_json::Value = serde_json::from_str(line).expect("valid json line");
             assert!(value.get("messages").is_some());
-            // 只认 messages：多塞自定义字段会在某些训练工具里直接报错。
-            assert_eq!(
-                value.as_object().expect("object").len(),
-                1,
-                "样本里只许有 messages 一个字段：{line}"
+            // **导出这一行只许有两个字段**：`messages` 与 `occurred_at`。
+            //
+            // 原来钉的是"只许有 messages"（理由：多塞自定义字段会在某些训练工具里
+            // 直接报错）。2026-09-21 加了第二个字段，理由更硬：导出的 SQL 是
+            // `ORDER BY occurred_at DESC`（**倒序**），而"方向反了"在产物里看不出来——
+            // §7.5 那两轮巩固探针按时间分批，切错的后果是拿一个方向相反的结果
+            // 做分析。时间必须进产物。
+            //
+            // 边界仍然收紧：**第三个字段照样红**。真正喂训练工具的是流水线产出的
+            // `distill/*.jsonl`（那些行只有 `messages`），不是这一份导出。
+            let object = value.as_object().expect("object");
+            assert!(
+                object.len() <= 2 && object.contains_key("messages"),
+                "导出只许有 messages 与 occurred_at 两个字段：{line}"
             );
+            if let Some(stamp) = object.get("occurred_at").and_then(|value| value.as_str()) {
+                assert!(
+                    chrono::DateTime::parse_from_rfc3339(stamp).is_ok(),
+                    "occurred_at 要是 RFC3339：{stamp}"
+                );
+            }
         }
     }
 }
