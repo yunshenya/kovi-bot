@@ -53,6 +53,11 @@ if [ -z "$database_url" ]; then
 fi
 q() { psql "$database_url" -At -F'|' -c "$1" 2>&1; }
 
+# **本次进程的启动时刻**：好几节都要"只数发布之后的"——回填是后来才补的，
+# 把发布之前的记录算进来会让守门误报（§9.127 踩过一次：6 次 offer 全在修复之前）。
+since_epoch="$(systemctl show kovi-bot -p ActiveEnterTimestamp --value 2>/dev/null)"
+since_arg="$(date -d "$since_epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1 hour ago')"
+
 echo "窗口：$window   release：$(basename "$release_dir" | cut -c1-7)"
 echo
 echo "--- 主动回忆率（wire 形式 memory_search）---"
@@ -95,15 +100,30 @@ q "SELECT count(*) FILTER (WHERE tools_offered <> '{}' AND 'tool' = ANY(turn_pat
      FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
 
 echo
+echo "--- 她主动查记忆之后：成了还是没成（日志）---"
+# **主动回忆率只说"她查了"，不说"查到了"**——这两件事必须分开看：
+# 2026-09-22 23:33 她第一次主动查，`succeeded=false`（原因当时是作用域解析不出来，
+# 已在 §9.138 结构性修掉）。所以这一节把成败与失败原因一起摆出来，
+# 免得"主动回忆率 > 0"被读成"她能主动回忆起来了"。
+sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -E "tool=memory.search" | sed 's/.*kovi-bot\[[0-9]*\]: //' | tail -5
+hits="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -c "tool=memory.search succeeded=true" || true)"
+misses="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -c "tool=memory.search succeeded=false" || true)"
+echo "本进程内：成功 $hits 次 ｜ 失败 $misses 次"
+if [ "${misses:-0}" -gt 0 ]; then
+  echo "失败的原文（含 context 值，§9.138 加的）："
+  sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+    | grep -oE "记忆检索用不了：[^\"]*" | tail -3
+fi
+
+echo
 echo "--- 两本账对拍：决定说'下发了'，审计里就应当有行（§9.126 那类漏的常设守门）---"
 # 为什么这是**比单测更管用**的那道网：§9.126 那个漏（回填只挂在两个原生分支中的一个）
 # 无论由哪条代码路径引起，症状都一样——**决定做了、审计里没有**。
 # 所以这里把两侧数一数：日志里的 `reason=offered`（决定）vs 审计里"单独下发"的行数（结果）。
 # 不一致就大声报出来，而不是安静地印一个 0（那会读成"这条路没开"）。
-# **只数本次进程启动之后的 offer**：回填是后来才补的，把发布之前的 offer 算进来
-# 会让这道守门每次都误报（§9.127 就踩过一次：6 次 offer 全在修复之前）。
-since_epoch="$(systemctl show kovi-bot -p ActiveEnterTimestamp --value 2>/dev/null)"
-since_arg="$(date -d "$since_epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1 hour ago')"
 offered_log="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null | grep -c 'relation tool offer.*offered=true' || true)"
 singles="$(q "SELECT count(*) FROM yunxi_wire_audits
                WHERE occurred_at > now() - interval '$window'
