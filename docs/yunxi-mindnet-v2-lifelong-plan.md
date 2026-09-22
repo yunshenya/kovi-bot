@@ -2777,6 +2777,50 @@ scripts/verify-memory-citation.sh --self-test
 
 ---
 
+### 9.133 自检接进 GitHub CI（`4e22b10`），但**CI 的结论这一轮核不了**（2026-09-23 凌晨）
+
+#### 接了
+
+`.github/workflows/ci.yml` 加了一步 `Run memory citation self-test (fixture)`。
+上一轮不敢直接接，是因为"自检要建库，而 CI 的角色有没有这个权限我没验证"；
+这一轮读了 service 配置：
+
+```yaml
+postgres:
+  image: postgres:16-alpine
+  env: { POSTGRES_USER: kovi_test, POSTGRES_DB: kovi_test }
+```
+
+按 postgres 官方镜像的**既定行为**，`POSTGRES_USER` 建出来就是**超级用户**（能建库）⇒
+前提成立。而这条判断**用 CI 自己来验**：建不了库这一步就红。所以这次不是"赌"，
+是"用一个便宜的步骤去验一个可查的前提"。
+
+#### 核不了
+
+推上去了（`4e22b10`），但 `gh` 现在**登录失效**：
+
+```
+$ gh auth status
+  X Failed to log in to github.com account yunshenya (keyring)
+$ gh run list
+  failed to get runs: … EOF
+```
+
+`git push` 走的是另一条凭据，所以推送没问题；**看不到 run 的状态**。
+于是这一格的准确说法是：
+
+> 自检已接进 CI 并推送；**本地全套（含同一步）跑通**；CI 上那一步的结果**未确认**。
+
+不把它写成"CI 通过"——那是没有证据的话。等 `gh` 重新登录（或下一次推送时由 CI 自己红/绿）
+再补这一格。
+
+#### 顺带说明这一轮没有别的改动
+
+真机那两条窗口（引用对拍的第 2 轮、修复后的第一次 offer）这一轮**没有再看**——
+预算用在了接 CI 上，而它们只差数据，不差动作。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
