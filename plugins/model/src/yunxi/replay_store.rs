@@ -89,7 +89,7 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
     // **这一格是把三本账串起来的那个键。**
@@ -110,6 +110,14 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
     // 在**同一条 UPDATE 里**落盘，不会出现"有读数没原因"的中间态。
     // 老行补不出来（当时没记），读的时候记着：**空值 = 没记，不是"没规则"**。
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_rule TEXT",
+    // **这一轮如果召回，会不会有东西**（第 4 步的读数，§9.114）。
+    //
+    // `NULL` = **没测过**（老行，或探针那次没跑成）；`0` = **测了、库里确实没有**。
+    // 两者必须分得开——"查不了"与"查不到"混在一起正是 §9.108 修掉的那类洞。
+    // 为什么要有它：`memory_injected` 只说"进入模型的那些回合里宿主召回有没有找到东西"，
+    // 而被第一道门挡下的那 96% 回合**宿主连召回都没跑过**，于是"该不该建 recall_head"
+    // 缺的正是这一格。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS recall_hits INTEGER",
 ];
 
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。

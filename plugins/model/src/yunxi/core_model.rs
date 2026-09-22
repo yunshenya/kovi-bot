@@ -5273,6 +5273,50 @@ impl KoviModelBackend {
     /// "用户是否明确要求创建提醒/持续监测任务"，并用 `requires_*` 把它同时带给模型
     /// （见 `instruction_for_native`）和轮末守卫（见 `plan` 里对未兑现创建的拦截）。
     /// 这里只做保守的协议闸门判定：不解析时间、不解析 URL、更不创建任何东西。
+    /// **这一轮如果召回，会不会有东西**（第 4 步的读数，§9.114）。
+    ///
+    /// 为什么是 spawn 而不是就地 await：闸门钩子是**同步**的，而平台号要一次
+    /// **异步身份查表**（`conversation_id` → `external_id` → `QqConversation`）。
+    /// 所以这里只把 owned 的东西拷出来（`event_id` 是 `Copy`、正文是 `String`），
+    /// 查表与召回都在任务里做——与 `spawn_ask` 同一条纪律。
+    ///
+    /// **没有令牌桶**：提问那条有预算（它在花钱），这一条只花一次本地查询
+    /// （每条被挡下的消息一次，约 300 次/天），所以不做限额也不记跳过。
+    fn spawn_recall_probe(&self, input: &PlannerInput) {
+        let Some(text) = current_message_text(input) else {
+            return;
+        };
+        let yunxi_core::WorldEventKind::MessageReceived(message) = input.event.kind() else {
+            return;
+        };
+        let conversation_id = message.conversation_id;
+        let event_id = input.event.id();
+        let identities = Arc::clone(&self.identities);
+        kovi::tokio::spawn(async move {
+            let Ok(mappings) = identities
+                .qq_external_conversations_for_id(conversation_id)
+                .await
+            else {
+                return;
+            };
+            let Some((external_id, kind)) = mappings.first() else {
+                return;
+            };
+            // 群聊按群召回；私聊按人。别的（认不出的外部号）不测——
+            // 那一格会留 NULL（= 没测过），不是 0。
+            let target = match parse_qq_conversation(external_id, *kind) {
+                Some(QqConversation::Group { group_id }) => {
+                    crate::yunxi::peer_context::PeerTarget::Group(group_id)
+                }
+                Some(QqConversation::Private { user_id }) => {
+                    crate::yunxi::peer_context::PeerTarget::User(user_id)
+                }
+                None => return,
+            };
+            crate::yunxi::decision_shadow_ask::note_recall_probe(event_id, target, text).await;
+        });
+    }
+
     async fn tool_context_for(
         &self,
         conversation: QqConversation,
@@ -6864,6 +6908,10 @@ impl ModelBackend for KoviModelBackend {
         let Some(ambient_kind) = self.ambient_kind_of_event(input.event.kind()) else {
             return;
         };
+        // **第 4 步的读数**（§9.114）：这一轮被门挡下 —— 记一次"如果召回，会不会有东西"。
+        // 只记不发：不注入、不改判定。`target` 要一次异步身份查表，所以这里**只拷 owned 的
+        // 东西**（event_id 是 Copy、正文是 String），查表与召回都留到任务里。
+        self.spawn_recall_probe(input);
         crate::yunxi::decision_shadow_ask::spawn_ask(
             crate::yunxi::decision_shadow_ask::ShadowAskChannel::AttentionGate,
             input.event.id(),
