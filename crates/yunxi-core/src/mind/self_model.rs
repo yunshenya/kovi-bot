@@ -382,13 +382,23 @@ impl SelfBelief {
                 reason: "self-belief evidence predates stored state",
             });
         }
-        if self.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
-            return Err(MindValidationError::TooManyItems {
-                field: "self belief evidence",
-                length: self.evidence.len() + 1,
-                maximum: MAX_SELF_BELIEF_EVIDENCE,
-            });
-        }
+        // **证据攒满就滚动，不要拒绝**（2026-09-23 修）。
+        //
+        // 原来这里在 `>= 上限` 时直接返回 `TooManyItems`——而它报的是 `length: 17`，
+        // 也就是"已经 16 条、再来一条"。后果不是"这一条证据没记上"，而是：
+        //
+        //   `apply_self_belief_observation` 对**每条观察**各调一次 `revise`，
+        //   而 `with_consolidated_limitations_and_beliefs` 用 `?` 向上抛
+        //   ⇒ **一条攒满的自我看法会让整轮反思失败**，连带这一轮该写的事实全丢。
+        //
+        // 真机证据：`Yunxi Mind reflection failed: self belief evidence contains too many
+        // items: 17, maximum 16`，7 天 64 次，而成功晋升只有 8 次（≈1/天）——
+        // 配置要求每小时反思一次。于是事实层长不起来（库里 2214 条对话 vs 23 条事实），
+        // 注入里 2/3 是原始群聊行（§9.144–§9.146）。
+        //
+        // 修法照仓库先例（`MemoryQuery::new_truncating`）：**能被撑破的上限要截断，
+        // 不要拒绝**。语义上也更对：一条自我看法的证据窗口是"最近 16 条反馈"，
+        // 而不是"一生只许有 16 条"。
         let confidence_evidence = evidence.to_confidence_evidence()?;
         let prior_observations = self.evidence.len().try_into().unwrap_or(u32::MAX);
         // **把握本身也抗推动。** 同一句"我擅长解释复杂概念"，她只是隐约这么觉得
@@ -411,6 +421,10 @@ impl SelfBelief {
         updated.value = value;
         updated.confidence =
             (updated.confidence + (1.0 - updated.confidence) * push).clamp(0.0, 1.0);
+        // 滚动窗口：满了就先丢**最早**那条，再纳新的（保留"最近见过的"）。
+        if updated.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
+            updated.evidence.remove(0);
+        }
         updated.evidence.push(*evidence);
         updated.confidence_trail.record(revision);
         updated.updated_at = now;
@@ -1140,6 +1154,61 @@ impl SelfModel {
     #[must_use]
     pub const fn schema_version(&self) -> u16 {
         self.schema_version
+    }
+}
+
+#[cfg(test)]
+mod self_belief_evidence_window_tests {
+    use super::*;
+    use chrono::Utc;
+
+    /// **证据攒满之后要滚动，不要拒绝**（2026-09-23 真机修）。
+    ///
+    /// 原来 `revise` 在 `证据数 >= 上限` 时返回 `TooManyItems`（报 `length: 17`），
+    /// 而调用链 `with_consolidated_limitations_and_beliefs` 用 `?` 向上抛
+    /// ⇒ **一条攒满的自我看法让整轮反思失败**，连带这一轮该写的事实全丢。
+    /// 真机：`self belief evidence contains too many items: 17, maximum 16`
+    /// 7 天 64 次，而成功晋升只有 8 次（≈1/天），配置却要求每小时反思一次（§9.146）。
+    ///
+    /// 变异：把 `revise` 里那段改回"满了就 return Err" ⇒ 这条**红**。
+    #[test]
+    fn a_saturated_self_belief_rolls_its_evidence_window_instead_of_failing() {
+        let now = Utc::now();
+        let tuning = crate::confidence::ConfidenceTuning::default();
+        let evidence = |at: chrono::DateTime<Utc>| {
+            SelfBeliefEvidence::new(SelfBeliefSource::SocialFeedback, 0.8, 0.6, true, at)
+        };
+        let mut belief = SelfBelief::new(
+            SelfBeliefDimension::Capability,
+            "我在解释复杂概念上还行。".to_owned(),
+            0.5,
+            0.5,
+            now,
+        )
+        .expect("种一条自我看法");
+
+        for i in 0..MAX_SELF_BELIEF_EVIDENCE {
+            let at = now + chrono::Duration::seconds(i as i64 + 1);
+            let (next, _) = belief.revise(&evidence(at), tuning, at).expect("攒证据");
+            belief = next;
+        }
+        assert_eq!(belief.evidence.len(), MAX_SELF_BELIEF_EVIDENCE);
+
+        // **再来一条**：原来这里会 Err（真机那 64 次），现在应当是滚动。
+        let at = now + chrono::Duration::seconds(MAX_SELF_BELIEF_EVIDENCE as i64 + 1);
+        let (rolled, _) = belief
+            .revise(&evidence(at), tuning, at)
+            .expect("满了应当滚动，而不是让整轮反思失败");
+        assert_eq!(
+            rolled.evidence.len(),
+            MAX_SELF_BELIEF_EVIDENCE,
+            "窗口大小不变（丢最早一条、纳最新一条）"
+        );
+        assert_eq!(
+            rolled.evidence.last().map(|item| item.observed_at),
+            Some(at),
+            "**最新那条要在里面**（不然就是丢新的留旧的）"
+        );
     }
 }
 

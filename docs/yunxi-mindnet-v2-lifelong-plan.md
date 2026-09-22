@@ -3386,6 +3386,63 @@ Connection closed by 198.18.3.18 port 22
 
 ---
 
+### 9.147 修掉那条失败链：证据攒满**滚动**，不再让整轮反思失败（2026-09-23 凌晨）
+
+§9.146 找到的失败链，这一轮修了。
+
+#### 真凶（一行代码）
+
+`crates/yunxi-core/src/mind/self_model.rs` 的 `SelfBelief::revise`：
+
+```rust
+if self.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
+    return Err(MindValidationError::TooManyItems {
+        field: "self belief evidence",
+        length: self.evidence.len() + 1,     // ← 真机那行 "17, maximum 16"
+        maximum: MAX_SELF_BELIEF_EVIDENCE,
+    });
+}
+```
+
+而调用链是：`with_consolidated_limitations_and_beliefs` → 对**每条观察**各调一次
+`apply_self_belief_observation` → `?` 向上抛。所以后果不是"这条证据没记上"，而是
+**一条攒满的自我看法让整轮反思失败**——连带这一轮该写的事实全丢。
+
+这与真机完全对上：`self belief evidence contains too many items: 17, maximum 16`，
+7 天 64 次，成功晋升只有 8 次（≈1/天），而配置要求每小时反思一次。
+
+#### 修法：滚动窗口（照 `new_truncating` 的先例）
+
+```rust
+// 滚动窗口：满了就先丢**最早**那条，再纳新的（保留"最近见过的"）。
+if updated.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
+    updated.evidence.remove(0);
+}
+updated.evidence.push(*evidence);
+```
+
+语义上也更对：一条自我看法的证据窗口是"**最近 16 条反馈**"，而不是"一生只许有 16 条"。
+
+#### 证据
+
+- 用例 `a_saturated_self_belief_rolls_its_evidence_window_instead_of_failing`：
+  喂到上限 → 再来一条 → 断言窗口大小不变且**最新那条在里面**；
+- **变异**：把那段改回"满了就 `return Err`" ⇒ **红** ✓（已还原并 `diff` 对拍）。
+
+#### 接下来看什么（这是唯一的判据）
+
+```
+修好前：晋升 ≈1 次/天（7 天 8 次）
+修好后：应当接近 24 次/天（配置是每小时一次反思）
+```
+
+以及随之而来的：**事实层（`event`/`emotion`）会不会从 23 条开始长**——
+它长了，§9.144 那个"注入里 2/3 是原始群聊行"才可能变。
+
+**没做的**：真机效果还没看到（刚发布）；两条真机判据仍在等数据。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
