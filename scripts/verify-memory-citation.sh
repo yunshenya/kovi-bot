@@ -84,11 +84,23 @@ SELECT json_build_object(
 SQL
 )
 
-rows="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
-  "DB=\$(sudo grep -h -m1 '^DATABASE_URL=' \"\$(readlink -f /home/ubuntu/kovi-bot/current)/.env\" | cut -d= -f2- | tr -d '\"'); psql \"\$DB\" -At -c \"\$(cat <<'SQL'
-$sql
-SQL
-)\"" 2>/dev/null)"
+# **两条取数路径，整段写开、不做位置切片**（§9.130 的教训：那段嵌套引号里切一刀，
+# 切到了远端命令**里面**的一个 `2>/dev/null)"`，剩下半个字符串）。
+#
+# ① 直连：`KOVI_VERIFY_DATABASE_URL` 设了就用它 —— 这条是为了能用**夹具**把
+#    "出标签"那条路径跑通（只有 1 轮真机数据时它永远跑不到，而"写好了但没跑过"
+#    正是这条线反复猎的那一类）；
+# ② 否则走 ssh：远端只做一件事——取出 `DATABASE_URL` 再执行同一条 SQL。
+if [ -n "${KOVI_VERIFY_DATABASE_URL:-}" ]; then
+  # `|| true`：取数失败要走到下面的守门去**说清楚**，而不是被 `set -e` 静默掐掉
+  # （这一条也是上一轮空输出查了半天才发现的形状）。
+  rows="$(psql "$KOVI_VERIFY_DATABASE_URL" -At -c "$sql" 2>/dev/null || true)"
+else
+  # 远端那一条命令写成一个变量，避免在这里再嵌一层引号。
+  remote_cmd='DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d "\""); psql "$DB" -At -c "$1"'
+  rows="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
+    bash -s -- "$sql" <<< "$remote_cmd" 2>/dev/null || true)"
+fi
 
 if [ -z "$rows" ]; then
   echo "窗口 $window 里没有'有注入键 + 有语料回复'的轮次——先让它攒几轮。" >&2
@@ -122,7 +134,7 @@ for row in rows:
 def distinctive(text: str) -> set[str]:
     return {g for g in grams(text) if freq[g] <= 3}
 
-def hits(reply_grams: set[str], memories: list[str], limit: int | None) -> int:
+def hits(reply_grams: set[str], memories: list[str]) -> int:
     """这些记忆里，有多少条含有回复的特征字串。"""
     n = 0
     for content in memories:
@@ -136,8 +148,8 @@ for i, row in enumerate(rows):
     # 对照用的是**下一轮**注入的那批（不是自己那批）。
     control = rows[(i + 1) % len(rows)]["own"]
     mine = distinctive(row["reply"])
-    obs = hits(mine, row["own"], None)
-    ctrl = hits(mine, control, None)
+    obs = hits(mine, row["own"])
+    ctrl = hits(mine, control)
     obs_total += obs
     ctrl_total += ctrl
     verdict = "↑ 高于对照" if obs > ctrl else ("= 与对照相当" if obs == ctrl else "↓ 低于对照")
