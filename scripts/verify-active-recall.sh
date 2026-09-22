@@ -113,7 +113,7 @@ q "SELECT count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered))          
      FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
 
 echo
-echo "--- 她主动查记忆之后：成了还是没成（日志）---
+echo "--- 她主动查记忆之后：成了还是没成（日志）---"
 # **主动回忆率只说"她查了"，不说"查到了"**——这两件事必须分开看：
 # 2026-09-22 23:33 她第一次主动查，`succeeded=false`（原因当时是作用域解析不出来，
 # 已在 §9.138 结构性修掉）。所以这一节把成败与失败原因一起摆出来，
@@ -209,4 +209,22 @@ q "SELECT to_char(occurred_at,'MM-DD HH24:MI'), purpose,
      FROM yunxi_wire_audits
     WHERE tools_offered <> '{}'
     ORDER BY occurred_at DESC LIMIT 8;"
+echo
+echo "--- 事实层的健康度：反思有没有在跑、晋升有没有在出（§9.146/§9.147）---"
+# 为什么和"主动回忆"放一起：**记忆这一半的天花板压在反思那条链上**——
+# 反思整轮失败 ⇒ 事实层长不起来（2214 条对话 vs 23 条事实）⇒ 注入里 2/3 是原始群聊行。
+# 2026-09-23 修掉那条链（自我看法证据攒满就滚动），判据是**晋升次数**：
+#   修好前 ≈1 次/天；修好后应接近 24 次/天（配置 reflection_min_interval_minutes = 60）。
+failed="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -c "self belief evidence contains too many" || true)"
+promoted="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -c "became long-term memories" || true)"
+echo "本进程内：反思失败 $failed 次 ｜ 晋升 $promoted 次（进程自 $since_arg）"
+if [ "${failed:-0}" -gt 0 ]; then
+  echo "⚠️ 还在失败——§9.146 那条链没修干净，原文："
+  sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+    | grep -oE "self belief evidence contains too many[^\"]*" | tail -2
+fi
+q "SELECT kind, count(*) AS 条数 FROM yunxi_memories GROUP BY 1 ORDER BY 2 DESC LIMIT 6;"
+
 REMOTE
