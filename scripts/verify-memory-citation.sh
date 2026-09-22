@@ -95,6 +95,7 @@ FIXTURE
 fi
 
 labels_path=""
+fetch_err=""
 if [ "${3:-}" = "--emit-labels" ]; then
   labels_path="${4:?--emit-labels 需要一个文件路径}"
 fi
@@ -152,6 +153,7 @@ SQL
 if [ -n "${KOVI_VERIFY_DATABASE_URL:-}" ]; then
   # `|| true`：取数失败要走到下面的守门去**说清楚**，而不是被 `set -e` 静默掐掉
   # （这一条也是上一轮空输出查了半天才发现的形状）。
+  fetch_err="$(psql "$KOVI_VERIFY_DATABASE_URL" -At -c "$sql" 2>&1 >/dev/null || true)"
   rows="$(psql "$KOVI_VERIFY_DATABASE_URL" -At -c "$sql" 2>/dev/null || true)"
 else
   # **远端只做一件事：取出 DATABASE_URL，然后把同一条 SQL 从 stdin 喂给 psql。**
@@ -161,12 +163,23 @@ else
   # 于是脚本一直说"窗口里没有轮次"，而库里明明有（2026-09-23 复现：直接跑同一条 SQL
   # 出两行）。夹具走直连那条路，所以看不出这个坏。
   # 现在改成最朴素的一种：`psql -f -` 从 stdin 读 SQL。
+  fetch_err="$(printf '%s' "$sql" | ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
+    'DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d "\""); psql "$DB" -At -f -' 2>&1 >/dev/null || true)"
   rows="$(printf '%s' "$sql" | ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
     'DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d "\""); psql "$DB" -At -f -' 2>/dev/null || true)"
 fi
 
 if [ -z "$rows" ]; then
-  echo "窗口 $window 里没有'有注入键 + 有语料回复'的轮次——先让它攒几轮。" >&2
+  # **空就必须说话**：§9.140 那个静默失效（取数返回空、错误被 `2>/dev/null` 吞掉）
+  # 让脚本整整几轮都在说"没有数据"，而库里明明有。所以这里把取数的 stderr 也带出来，
+  # 并且**默认不去猜原因**——是"真没有"还是"取数坏了"，由下面这两行让人自己看一眼。
+  echo "窗口 $window 里没有'有注入键 + 有语料回复'的轮次。" >&2
+  if [ -n "$fetch_err" ]; then
+    echo "取数的 stderr（非空 ⇒ **先怀疑取数，而不是数据**）：" >&2
+    printf '%s\n' "$fetch_err" | tail -5 >&2
+  else
+    echo "（取数没有报错 ⇒ 更像"库里确实还没有这样的轮次"）" >&2
+  fi
   exit 1
 fi
 
