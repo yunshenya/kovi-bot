@@ -196,7 +196,13 @@ jobs:
         # `bash -x` + `2>&1`：**让 CI 自己说它死在哪一行**。
         # 前三次红的日志里只有 `exit code 2`、没有脚本的任何输出（0.5 秒就退出），
         # 而本地同样命令有提示语——猜不如让它把 trace 打出来。
-        run: bash -x ./scripts/verify-memory-citation.sh --self-test 2>&1 | tail -40
+        #
+        # **`set -o pipefail` 不能省**：第一版是 `bash -x … | tail -40`，而管道取的是
+        # **tail** 的退出码 ⇒ 脚本失败这一步照样"通过"（那次 CI 是绿的，而 trace 里
+        # 明明白白写着 `out='没有目标主机…'`）。**绿在错误的原因上比红更坏**。
+        run: |
+          set -o pipefail
+          bash -x ./scripts/verify-memory-citation.sh --self-test 2>&1 | tail -40
 
       - name: Run decision-shadow reading integration test
         env:

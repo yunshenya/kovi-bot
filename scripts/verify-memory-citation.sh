@@ -108,7 +108,11 @@ if [ -z "$host" ] && [ -f "$config_file" ]; then
   host="${DEPLOY_HOST:-}"
   port="${KOVI_VERIFY_PORT:-${DEPLOY_PORT:-22}}"
 fi
-if [ -z "$host" ]; then
+# **直连模式不需要主机**（`KOVI_VERIFY_DATABASE_URL` 设了就用它）——CI 上既没有
+# `server-login` 也没有 `KOVI_VERIFY_HOST`，而自检的内层调用正是直连模式：
+# 第一版在这里被主机检查拦住（CI trace 里 `out='没有目标主机…'`），
+# 而它偏偏还"通过"了（见下面 ci.yml 里 pipefail 那条注释）。
+if [ -z "$host" ] && [ -z "${KOVI_VERIFY_DATABASE_URL:-}" ]; then
   echo "没有目标主机：设置 KOVI_VERIFY_HOST，或在仓库根放 server-login" >&2
   exit 2
 fi
