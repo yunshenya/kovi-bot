@@ -100,11 +100,15 @@ echo "--- 两本账对拍：决定说'下发了'，审计里就应当有行（§
 # 无论由哪条代码路径引起，症状都一样——**决定做了、审计里没有**。
 # 所以这里把两侧数一数：日志里的 `reason=offered`（决定）vs 审计里"单独下发"的行数（结果）。
 # 不一致就大声报出来，而不是安静地印一个 0（那会读成"这条路没开"）。
-offered_log="$(sudo journalctl -u kovi-bot --since "$window ago" --no-pager 2>/dev/null | grep -c 'relation tool offer.*offered=true' || true)"
+# **只数本次进程启动之后的 offer**：回填是后来才补的，把发布之前的 offer 算进来
+# 会让这道守门每次都误报（§9.127 就踩过一次：6 次 offer 全在修复之前）。
+since_epoch="$(systemctl show kovi-bot -p ActiveEnterTimestamp --value 2>/dev/null)"
+since_arg="$(date -d "$since_epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1 hour ago')"
+offered_log="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null | grep -c 'relation tool offer.*offered=true' || true)"
 singles="$(q "SELECT count(*) FROM yunxi_wire_audits
                WHERE occurred_at > now() - interval '$window'
                  AND tools_offered <> '{}' AND NOT ('tool' = ANY(turn_paths))")"
-echo "日志里'决定下发' $offered_log 次 ｜ 审计里'单独下发' $singles 行"
+echo "本进程内'决定下发' $offered_log 次 ｜ 审计里'单独下发' $singles 行（进程自 $since_arg）"
 if [ "${offered_log:-0}" -gt 0 ] && [ "${singles:-0}" -eq 0 ]; then
   echo "⚠️ 决定说下发了，审计里一行都没有 —— 两种解释，**先分清是哪一种**："
   echo "   ① **口径**：窗口里的 offer 可能**早于最近一次发布**（回填是后来才补的）——"
