@@ -419,11 +419,18 @@ pub(crate) struct NativeToolCall {
 /// 没有 `tools` 字段就是这一轮压根没声明工具，如实返回 `false`（不是"判不了"）。
 #[must_use]
 pub(crate) fn offered_memory_search(body: &Value) -> bool {
+    // **比的是 wire 形式**（`memory_search`，下划线）：provider 不收带点的函数名，
+    // 声明前统一由 `wire_tool_name` 把点换成下划线。第一版这里写的是 native 形式
+    // （`memory.search`），于是分母**永远匹配不上**、读数恒定 0——而它长得就像
+    // "她从不主动回忆"。这个洞是上线几分钟后第一行真机数据当场打出来的
+    //（那一行声明的 22 个工具里明明有 `memory_search`）。所以这个串不再手写：
+    // 走生产那一个映射函数。
+    let wire = super::tool_access::wire_tool_name("memory.search");
     body.get("tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| {
             tools.iter().any(|tool| {
-                tool.pointer("/function/name").and_then(Value::as_str) == Some("memory.search")
+                tool.pointer("/function/name").and_then(Value::as_str) == Some(wire.as_str())
             })
         })
 }
@@ -4961,13 +4968,25 @@ mod tests {
                 .collect();
             json!({"tools": tools, "messages": []})
         };
+        // **用真机上的那串名字**（2026-09-22 17:31 那一行审计声明的 22 个工具里
+        // 就是 `memory_search` / `sticker_list` / `relation_lookup` 这种下划线形式）。
+        // 第一版用例写的是 native 形式（`memory.search`），于是它**自证**了一个
+        // 生产上永远匹配不上的比较——用例绿、读数恒 0。
         assert!(
-            offered_memory_search(&declared(&["memory.search", "sticker.list"])),
-            "声明里有记忆检索 ⇒ 分母 +1"
+            offered_memory_search(&declared(&[
+                "memory_search",
+                "sticker_list",
+                "relation_lookup"
+            ])),
+            "声明里有记忆检索（wire 形式）⇒ 分母 +1"
         );
         assert!(
-            !offered_memory_search(&declared(&["sticker.list", "relation.lookup"])),
+            !offered_memory_search(&declared(&["sticker_list", "relation_lookup"])),
             "有工具但**不是**记忆检索 ⇒ 这一轮她本来也查不了记忆"
+        );
+        assert!(
+            !offered_memory_search(&declared(&["memory.search"])),
+            "**native 形式不算命中**：provider 侧根本不认带点的名字，             认了就等于把一条永不成立的声明当成『她可以查』"
         );
         assert!(
             !offered_memory_search(&json!({"messages": []})),
@@ -4977,13 +4996,13 @@ mod tests {
         // 两份实现漂开的症状是"分母算的字段与日志里的不是同一个"，而它不会报错。
         assert_eq!(
             declared_tool_names(
-                &declared(&["memory.search", "sticker.list"])["tools"]
+                &declared(&["memory_search", "sticker_list"])["tools"]
                     .as_array()
                     .expect("夹具是数组")
                     .clone()
             ),
-            vec!["memory.search".to_owned(), "sticker.list".to_owned()],
-            "按声明顺序取名字"
+            vec!["memory_search".to_owned(), "sticker_list".to_owned()],
+            "按声明顺序取名字（wire 形式，原样保留）"
         );
         assert!(declared_tool_names(&[]).is_empty(), "没声明就是空");
 
