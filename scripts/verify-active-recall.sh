@@ -217,9 +217,13 @@ echo "--- 事实层的健康度：反思有没有在跑、晋升有没有在出�
 #   修好前 ≈1 次/天；修好后应接近 24 次/天（配置 reflection_min_interval_minutes = 60）。
 failed="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
   | grep -c "self belief evidence contains too many" || true)"
+finished="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
+  | grep -c "reflection finished" || true)"
 promoted="$(sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
   | grep -c "became long-term memories" || true)"
-echo "本进程内：反思失败 $failed 次 ｜ 晋升 $promoted 次（进程自 $since_arg）"
+# **三样一起数**：只有失败数会骗人——"失败 0 次"也可能只是"这窗口里没轮到反思"。
+# 完成数（`fa06ac8` 加的读数）才是"修好了"与"根本没跑"的分界。
+echo "本进程内：反思失败 $failed ｜ 完成 $finished ｜ 晋升 $promoted（进程自 $since_arg）"
 if [ "${failed:-0}" -gt 0 ]; then
   echo "⚠️ 还在失败——§9.146 那条链没修干净，原文："
   sudo journalctl -u kovi-bot --since "$since_arg" --no-pager 2>/dev/null \
