@@ -100,7 +100,20 @@ q "SELECT count(*) FILTER (WHERE tools_offered <> '{}' AND 'tool' = ANY(turn_pat
      FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
 
 echo
-echo "--- 她主动查记忆之后：成了还是没成（日志）---"
+echo "--- **主动回忆率**（协议 §2 的验收数）：机会数、调用数、比值 ---"
+# 这一行是给读者省事的：上面那张表有"有记忆工具"与"调用"两列，
+# 而验收要的是**两者的比**——把它直接算出来，免得每次都要心算。
+q "SELECT count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered))            AS 机会数,
+          count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))               AS 调用数,
+          CASE WHEN count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered)) = 0
+               THEN NULL
+               ELSE round(100.0 * count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))
+                    / count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered)), 1)
+          END                                                                    AS 百分比
+     FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
+
+echo
+echo "--- 她主动查记忆之后：成了还是没成（日志）---
 # **主动回忆率只说"她查了"，不说"查到了"**——这两件事必须分开看：
 # 2026-09-22 23:33 她第一次主动查，`succeeded=false`（原因当时是作用域解析不出来，
 # 已在 §9.138 结构性修掉）。所以这一节把成败与失败原因一起摆出来，
