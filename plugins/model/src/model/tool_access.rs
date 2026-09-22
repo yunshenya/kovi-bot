@@ -471,6 +471,13 @@ fn push_recall_tool_definitions(definitions: &mut Vec<ToolDefinition>) {
     });
 }
 
+/// 记忆检索的工具名（**唯一的家**）。
+///
+/// 为什么要有这个常量：这个名字在四处出现（声明、工具表查名、执行分支、日志），
+/// 打错一个字母不会编译失败——只会让那条工具**永远下不出去**，而症状与
+/// "她从不主动回忆"一模一样（§9.109/§9.111 量过：0/6 次）。
+pub(crate) const MEMORY_SEARCH_TOOL_NAME: &str = "memory.search";
+
 /// 主动外呼这个工具的注册名。
 ///
 /// 单独成常量是因为它有两个非注册表用途：路由/提示词里点名，以及"自主回合只带它一个"
@@ -961,7 +968,7 @@ pub(crate) async fn initialize() -> Result<()> {
 
     if config::get().memory().autonomous_query_enabled() {
         definitions.push(ToolDefinition {
-            name: "memory.search".to_string(),
+            name: MEMORY_SEARCH_TOOL_NAME.to_string(),
             description: "在当前私聊对象或当前群的长期记忆中检索相关资料。只在已有上下文不足以可靠回答时使用。只想找**某个群成员**相关的记忆时用 person 填他的名字（只支持群聊）：宿主会把它解析成成员，按成员身份（QQ 号）过滤，并把提到这个名字的记忆一并排前。名字匹配到多个成员时不会猜，会让对方澄清。"
                 .to_string(),
             input_schema: memory_search_schema(),
@@ -5026,6 +5033,31 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{MEMORY_SEARCH_TOOL_NAME, wire_tool_name};
+
+    /// **记忆检索的工具名必须真的查得到**（否则它会静默地永远下不出去）。
+    ///
+    /// 这一格的风险形状很特别：名字在四处出现（声明 / 查名 / 执行分支 / 日志），
+    /// 打错一个字母**不会编译失败**，只会让 `tool_spec_by_name` 返回 None ⇒
+    /// 那条工具永远不进清单，而症状与"她从不主动回忆"一模一样
+    /// （§9.109 量过：6 次机会 0 次调用，当时以为是行为问题）。
+    ///
+    /// 变异：把 `MEMORY_SEARCH_TOOL_NAME` 的值改成 `memory_search`（下划线）⇒ 红。
+    #[test]
+    fn the_memory_search_tool_name_resolves_in_the_registry() {
+        assert_eq!(
+            MEMORY_SEARCH_TOOL_NAME, "memory.search",
+            "native 形式（带点）才是工具表里的名字"
+        );
+        // 与 wire 形式的关系也钉住：§9.109 那个洞就是两侧名字形式不同
+        // （native 带点、wire 带下划线），而它当时读起来完全正常。
+        assert_eq!(
+            wire_tool_name(MEMORY_SEARCH_TOOL_NAME),
+            "memory_search",
+            "provider 只收下划线形式，声明前由 wire_tool_name 换掉"
+        );
+    }
+
     use super::{memory_lookup_blocker, memory_search_schema, sticker_list_reply};
     use yunxi_core::{MAX_MEMORY_IMPORTANCE, MemoryKind};
 

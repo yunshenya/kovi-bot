@@ -21,7 +21,7 @@ use crate::model::{
 // `sticker.list` 的注册名（带点；发到 provider 时由 `wire_tool_name` 换成下划线）。
 // 值只有一份、放在素材库那边：宿主链路也要在工具结果上认这个名字，各写一份字面量迟早
 // 会漂开。
-use crate::model::tool_access::{CALL_TOOL_NAME, RELATION_TOOL_NAME};
+use crate::model::tool_access::{CALL_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, RELATION_TOOL_NAME};
 use crate::sticker_library::TOOL_NAME as STICKER_TOOL_NAME;
 use crate::yunxi::host_perception;
 use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -7816,6 +7816,26 @@ impl ModelBackend for KoviModelBackend {
                         .tool_spec_by_name(RELATION_TOOL_NAME)
                         .map(|spec| (registry, spec))
                 });
+            // **记忆检索**：与 `relation_lookup` 同一个理由下发（工具原本只在工具轮，
+            // 而"想不起某件事"恰恰出现在普通回合）。判据**直接复用关系那条**——
+            // 两者的条件本来就该一样（Strong 档 / 非工具轮 / 有人跟她说话），
+            // 各写一份迟早漂开，而漂开的症状是"其中一条悄悄不再下发"。
+            let memory_only_specs = relation_offer
+                .offered()
+                .then(tool_registry)
+                .flatten()
+                .and_then(|registry| {
+                    registry
+                        .tool_spec_by_name(MEMORY_SEARCH_TOOL_NAME)
+                        .map(|spec| (registry, spec))
+                });
+            if let Some((registry, spec)) = memory_only_specs.as_ref() {
+                match native_tool_specs.as_mut() {
+                    Some(specs) => specs.push(spec.clone()),
+                    None => native_tool_specs = Some(vec![spec.clone()]),
+                }
+                core_tool_registry = Some(registry.clone());
+            }
             if let Some((registry, spec)) = relation_only_specs.as_ref() {
                 match native_tool_specs.as_mut() {
                     Some(specs) => specs.push(spec.clone()),
@@ -8594,7 +8614,9 @@ impl ModelBackend for KoviModelBackend {
                     source_message_id,
                     core_tool_allowance(
                         input,
-                        sticker_only_specs.is_some() || relation_only_specs.is_some(),
+                        sticker_only_specs.is_some()
+                            || relation_only_specs.is_some()
+                            || memory_only_specs.is_some(),
                     ),
                 )
                 .await
