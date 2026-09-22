@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# 第 4 步的验收数：**主动回忆率**（协议 §2 的"主动回忆率 > 0"）。
+#
+# 定义：**她本可以查记忆的回合里，真的查了几次。**
+#
+#   SELECT count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))     -- 分子
+#        / count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered))  -- 分母
+#     FROM yunxi_wire_audits WHERE occurred_at > now() - interval '<窗口>';
+#
+# # 两个口径上的坑，都写在这里免得再踩
+#
+# 1. **名字是下划线的 wire 形式**（`memory_search`），不是代码里那个带点的
+#    native 形式（`memory.search`）：provider 不收带点的函数名，声明前统一由
+#    `wire_tool_name` 换掉。2026-09-22 第一版读数就是按 native 形式写的，
+#    于是分母永远匹配不上、恒定读 0——**而它看起来就是"她从不主动回忆"**。
+#    所以这个脚本会**自检**：只要有行声明了工具、却一条都匹配不上，
+#    它就按"口径可能错了"报出来，而不是安静地印一个 0。
+#
+# 2. **要分清"能查而不查"与"面前本来就有记忆"**：`turn_paths` 里的
+#    `memory_injected`（§9.110，词表 `paths_v3` 起）记的是"这一轮真的把召回的
+#    记忆摆在她面前了"。所以这张表按它分组——**只有在没有注入记忆的回合里，
+#    "没查"才是行为问题**；有注入的回合里不查是合理的。
+#
+# 用法: scripts/verify-active-recall.sh ["7 days"]
+set -euo pipefail
+
+host="${KOVI_VERIFY_HOST:-}"
+port="${KOVI_VERIFY_PORT:-22}"
+config_file="$(dirname "${BASH_SOURCE[0]}")/../server-login"
+if [ -z "$host" ] && [ -f "$config_file" ]; then
+  # shellcheck disable=SC1090
+  set -a && . "$config_file" && set +a
+  host="${DEPLOY_HOST:-}"
+  port="${DEPLOY_PORT:-22}"
+fi
+if [ -z "$host" ]; then
+  echo "没有目标主机：设置 KOVI_VERIFY_HOST，或在仓库根放 server-login（DEPLOY_HOST/DEPLOY_PORT）" >&2
+  exit 2
+fi
+
+window="${1:-7 days}"
+
+ssh -o BatchMode=yes -o ConnectTimeout=8 -p "$port" \
+  "$host" "KOVI_WINDOW=$(printf '%q' "$window") bash -s" <<'REMOTE'
+set -uo pipefail
+window="${KOVI_WINDOW:-7 days}"
+release_dir="$(readlink -f /home/ubuntu/kovi-bot/current)"
+database_url="$(sudo grep -h -m1 '^DATABASE_URL=' "$release_dir/.env" | cut -d= -f2- | tr -d '"')"
+if [ -z "$database_url" ]; then
+  echo "取不到 DATABASE_URL（检查 $release_dir/.env）" >&2
+  exit 1
+fi
+q() { psql "$database_url" -At -F'|' -c "$1" 2>&1; }
+
+echo "窗口：$window   release：$(basename "$release_dir" | cut -c1-7)"
+echo
+echo "--- 主动回忆率（wire 形式 memory_search）---"
+q "SELECT
+     count(*) FILTER (WHERE occurred_at > now() - interval '$window')                       AS 请求总数,
+     count(*) FILTER (WHERE occurred_at > now() - interval '$window'
+                        AND tools_offered <> '{}')                                          AS 声明了工具,
+     count(*) FILTER (WHERE occurred_at > now() - interval '$window'
+                        AND 'memory_search' = ANY(tools_offered))                           AS 有记忆检索可用,
+     count(*) FILTER (WHERE occurred_at > now() - interval '$window'
+                        AND 'memory_search' = ANY(tool_calls))                              AS 真查了记忆
+   FROM yunxi_wire_audits;"
+
+# **口径自检**：声明了工具、却一条都匹配不上 ⇒ 多半是名字形式写错了（见文件头）。
+check="$(q "SELECT count(*) FROM yunxi_wire_audits
+             WHERE occurred_at > now() - interval '$window' AND tools_offered <> '{}'")"
+hit="$(q "SELECT count(*) FROM yunxi_wire_audits
+          WHERE occurred_at > now() - interval '$window'
+            AND 'memory_search' = ANY(tools_offered)")"
+if [ "${check:-0}" -gt 0 ] && [ "${hit:-0}" -eq 0 ]; then
+  echo
+  echo "⚠️ 有 $check 行声明了工具，却一行都没匹配上 memory_search —— **先怀疑口径**："
+  echo "   工具名在请求里是下划线形式（memory_search），带点的 memory.search 匹配不到。"
+  echo "   下面把最新一行声明的名字打出来对一眼："
+  q "SELECT array_to_string(tools_offered, ', ') FROM yunxi_wire_audits
+      WHERE tools_offered <> '{}' ORDER BY occurred_at DESC LIMIT 1;"
+fi
+
+echo
+echo "--- 按'这一轮记忆在不在她面前'分组（turn_paths 里的 memory_injected）---"
+q "SELECT
+     CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '有注入记忆'
+          WHEN 'paths_v3' = ANY(turn_paths) THEN '没有注入（v3 词表）'
+          ELSE '判不了（v2 及更早的行，没有这一格）' END AS 情形,
+     count(*)                                                                   AS 带工具的请求,
+     count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))                   AS 其中查了记忆
+   FROM yunxi_wire_audits
+  WHERE occurred_at > now() - interval '$window' AND tools_offered <> '{}'
+  GROUP BY 1 ORDER BY 2 DESC;"
+
+echo
+echo "--- 最近几行有工具声明的请求 ---"
+q "SELECT to_char(occurred_at,'MM-DD HH24:MI'), purpose,
+          array_length(tools_offered,1),
+          'memory_injected' = ANY(turn_paths),
+          coalesce(array_to_string(tool_calls, '+'), '(没调工具)')
+     FROM yunxi_wire_audits
+    WHERE tools_offered <> '{}'
+    ORDER BY occurred_at DESC LIMIT 8;"
+REMOTE
