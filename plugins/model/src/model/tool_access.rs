@@ -4830,12 +4830,17 @@ fn format_core_memory_results(memories: &[yunxi_core::Memory]) -> String {
 ///
 /// 返回 `None` = 可以查；`Some(原因)` = 查不了，调用方把它变成**错误**而不是空结果。
 #[must_use]
-fn memory_lookup_blocker(context: &str, peer_ready: bool) -> Option<&'static str> {
+fn memory_lookup_blocker(context: &str, peer_ready: bool) -> Option<String> {
     if !context.starts_with("group") && !context.starts_with("private") {
-        return Some("这一轮的会话作用域既不是群也不是私聊，解析不出检索目标");
+        // **把实际值打出来**：2026-09-22 23:33 真机上她第一次主动查记忆，失败原因就是
+        // 这一条，而日志里只有原因、没有值——于是"是哪个构造点给的 context"只能靠猜。
+        // 这条消息会回到模型面前，也会进日志（她当时如实对用户说了"记忆出了点小状况"）。
+        return Some(format!(
+            "这一轮的会话作用域既不是群也不是私聊（context={context:?}），解析不出检索目标"
+        ));
     }
     if !peer_ready {
-        return Some("检索上下文（PeerContext）未就绪");
+        return Some("检索上下文（PeerContext）未就绪".to_owned());
     }
     None
 }
