@@ -1576,11 +1576,41 @@ Model gateway attempt: … tool_calls=0 finish_reason=stop memory_tool=true call
 （顺带一条旁证：`core_reply` 一天才 4 次，而 `unlabeled` 84 次——**"她真的开口"这件事
 本身就稀缺**，这与第 3 步那边"分歧要攒很久"是同一件事的两面。）
 
+#### 落库（同日，`59f92ca`）：两格进了 `yunxi_wire_audits`
+
+日志会轮转，而验收数要留一个月——这正是 §9.103 修过的那个问题，所以当天就补上了：
+
+```sql
+ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tools_offered TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tool_calls    TEXT[] NOT NULL DEFAULT '{}';
+```
+
+- **回填而不是随请求写**：`append` 跑在请求发出之前（那时才取得到报文），
+  而"调了哪些"要等响应回来。所以由调用方在拿到响应后按 `event_id` 一次写回
+  （`record_tool_usage`）——与 shadow 读数回填 `shadow_decision` 同形；
+- 调用点在**原生 function-calling 那次完成之后**：那里三样东西同时在手上
+  （`tool_specs` / `tool_calls` / `input.event.id()`），别处凑不齐；
+- **空数组 = 这一格没有读数**（老行），与 `turn_paths` 同一口径；
+  写 0 行（没有审计行）不是错误，但**不许当成"这一轮没声明工具"**；
+- 取名字的遍历抽成 `declared_tool_names`，与日志那格 `offered_memory_search`
+  **共用同一条规则**（`tools[].function.name`）——两份实现漂开的症状是分母整体偏大
+  或偏小，却不报任何错。
+
+**证据**：真库用例（CI 门禁那条 `wire_audit`）断言"回填前是空数组 → 回填后两列按顺序
+原样读回 → 不存在的 `event_id` 返回 0"；变异——把两个绑定对调 ⇒ **红** ✓。
+于是"主动回忆率"现在是一句 SQL：
+
+```sql
+SELECT count(*) FILTER (WHERE 'memory.search' = ANY(tool_calls))
+       AS 主动回忆, count(*) FILTER (WHERE 'memory.search' = ANY(tools_offered))
+       AS 有工具可用
+  FROM yunxi_wire_audits WHERE occurred_at > now() - interval '7 days';
+```
+
 #### 没做的（如实记）
 
-- **没有落库**：这两格现在只进日志，于是它会随日志窗口消失——与 §9.103 修掉的那个
-  问题同类。下一次该做的是把 `tools_offered` / `tool_calls` 写进 `yunxi_wire_audits`
-  （那一列族的第四、五格），让这个验收数**持久**；
+- ~~没有落库~~ → **当天就补上了**（见下）：两格进了 `yunxi_wire_audits`，
+  这个验收数不再随日志窗口消失；
 - **没有动 `memory.search` 本身**：检索管线（真词面索引 → 融合 → 深度候选 → reranker）
   一行都还没写；
 - **反事实那一条**（"她本来会不会去查记忆"）没有做：生产上没有对应的协议，
