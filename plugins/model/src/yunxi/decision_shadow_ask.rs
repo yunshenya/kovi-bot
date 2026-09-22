@@ -297,15 +297,30 @@ async fn write_recall_hits(
     event_id: EventId,
     hits: usize,
 ) -> Result<u64, sqlx_core::error::Error> {
-    let outcome = sqlx_core::query::query(&format!(
-        "UPDATE {} SET recall_hits = $2 WHERE event_id = $1",
-        replay_store::TABLE
-    ))
-    .bind(event_id.into_uuid())
-    .bind(i32::try_from(hits).unwrap_or(i32::MAX))
-    .execute(pool)
-    .await?;
-    Ok(outcome.rows_affected())
+    // **要重试**：探针跑在闸门那一刻，而回放行是**之后**才落库的
+    //（`append` 在感知层收尾时写）。第一版没有重试，真机上 11 个被挡下的回合里
+    // **3 个读数是 NULL**——不是"没东西"，是那次 UPDATE 打空了、读数静默丢掉。
+    // shadow 那条路早就为同一件事加过重试（`update_reading_with_retry`），
+    // 这里照抄它的形状：只对"写了 0 行"重试，真报错立刻返回。
+    let mut affected = 0;
+    for attempt in 0..UPDATE_ATTEMPTS {
+        let outcome = sqlx_core::query::query(&format!(
+            "UPDATE {} SET recall_hits = $2 WHERE event_id = $1",
+            replay_store::TABLE
+        ))
+        .bind(event_id.into_uuid())
+        .bind(i32::try_from(hits).unwrap_or(i32::MAX))
+        .execute(pool)
+        .await?;
+        affected = outcome.rows_affected();
+        if affected > 0 {
+            return Ok(affected);
+        }
+        if attempt + 1 < UPDATE_ATTEMPTS {
+            kovi::tokio::time::sleep(UPDATE_RETRY_DELAY).await;
+        }
+    }
+    Ok(affected)
 }
 
 /// **答案 → 账本里那一格。**
