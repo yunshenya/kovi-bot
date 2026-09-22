@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+#
+# 第 4 步验收的另一半：**引用可训练** —— 她真的用上注入的记忆了吗？
+#
+# # 为什么必须带对照
+#
+# 一轮注入 **33 条**记忆（§9.124 真机读数）。随便一段闲聊回复都可能恰好与其中某一条
+# 共享字串，于是"重叠率"看起来会很漂亮，却什么也不说明——§9.113 已经栽过一次
+# （3-gram 代理 25/25 全命中）。
+#
+# 所以每一轮都**自带对照**：
+#
+#   观测 = 这一轮的回复 × **这一轮注入的 33 条**
+#   对照 = 同一轮回复     × **另一轮注入的 33 条**
+#
+# 判据只有一句：**观测显著高于对照，才叫"用上了"**；两者相当 ⇒ 那只是常用字串。
+# 这样就不依赖任何绝对阈值（"重叠率 > x%"那种阈值在这里没有意义）。
+#
+# # 特征词怎么选
+#
+# 只留**区分度**高的字串：回复里的中文 3-gram 中，在记忆库里出现次数 ≤ 3 的那些
+# （人名、数字、专名的形状）。高频字串（"一个人""今天"）一律排除——它们正是
+# §9.113 那个代理为什么会全命中的原因。
+#
+# 用法: scripts/verify-memory-citation.sh [轮数] [窗口]
+set -euo pipefail
+
+turns="${1:-8}"
+window="${2:-24 hours}"
+
+host="${KOVI_VERIFY_HOST:-}"
+port="${KOVI_VERIFY_PORT:-22}"
+config_file="$(dirname "${BASH_SOURCE[0]}")/../server-login"
+if [ -z "$host" ] && [ -f "$config_file" ]; then
+  # shellcheck disable=SC1090
+  set -a && . "$config_file" && set +a
+  host="${DEPLOY_HOST:-}"
+  port="${KOVI_VERIFY_PORT:-${DEPLOY_PORT:-22}}"
+fi
+if [ -z "$host" ]; then
+  echo "没有目标主机：设置 KOVI_VERIFY_HOST，或在仓库根放 server-login" >&2
+  exit 2
+fi
+
+# 取数：每一轮一行 JSON —— {turn, reply, own:[记忆正文…]}。
+# 只取**有键、有语料回复**的轮；`turn_id = event_id::text` 是 §9.124 验过的 join。
+sql=$(cat <<SQL
+SELECT json_build_object(
+         'turn', a.event_id::text,
+         'at', to_char(a.occurred_at, 'MM-DD HH24:MI'),
+         'reply', d.reply,
+         'own', (SELECT coalesce(json_agg(m.content), '[]'::json)
+                   FROM yunxi_memories m
+                  WHERE m.id = ANY(a.memory_ids))
+       )::text
+  FROM yunxi_wire_audits a
+  JOIN yunxi_dialogue_samples d ON d.turn_id = a.event_id::text
+ WHERE a.occurred_at > now() - interval '$window'
+   AND a.memory_ids <> '{}'
+   AND d.reply <> ''
+ ORDER BY a.occurred_at DESC
+ LIMIT $turns;
+SQL
+)
+
+rows="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
+  "DB=\$(sudo grep -h -m1 '^DATABASE_URL=' \"\$(readlink -f /home/ubuntu/kovi-bot/current)/.env\" | cut -d= -f2- | tr -d '\"'); psql \"\$DB\" -At -c \"\$(cat <<'SQL'
+$sql
+SQL
+)\"" 2>/dev/null)"
+
+if [ -z "$rows" ]; then
+  echo "窗口 $window 里没有'有注入键 + 有语料回复'的轮次——先让它攒几轮。" >&2
+  exit 1
+fi
+
+# 算观测与对照（Python 里做：需要词频，SQL 做不干净）。
+KOVI_ROWS="$rows" python3 - <<'PY'
+import json, os, re, sys
+from collections import Counter
+
+rows = [json.loads(line) for line in os.environ["KOVI_ROWS"].splitlines() if line.strip()]
+if len(rows) < 2:
+    print(f"只有 {len(rows)} 轮，凑不出对照——至少要有两轮。")
+    sys.exit(1)
+
+def grams(text: str) -> set[str]:
+    """中文 3-gram（跳过 ASCII：英文/数字另算）。"""
+    out = set()
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        for i in range(len(run) - 2):
+            out.add(run[i:i + 3])
+    return out
+
+# 词频：用**所有轮次注入的记忆**当样本，出现 ≤3 次的才算"有区分度"。
+freq = Counter()
+for row in rows:
+    for content in row["own"]:
+        freq.update(grams(content))
+
+def distinctive(text: str) -> set[str]:
+    return {g for g in grams(text) if freq[g] <= 3}
+
+def hits(reply_grams: set[str], memories: list[str], limit: int | None) -> int:
+    """这些记忆里，有多少条含有回复的特征字串。"""
+    n = 0
+    for content in memories:
+        if reply_grams & grams(content):
+            n += 1
+    return n
+
+print(f"{'轮次':<14}{'回复字数':>8}{'特征词':>7}{'观测命中':>9}{'对照命中':>9}   判定")
+obs_total = ctrl_total = 0
+for i, row in enumerate(rows):
+    # 对照用的是**下一轮**注入的那批（不是自己那批）。
+    control = rows[(i + 1) % len(rows)]["own"]
+    mine = distinctive(row["reply"])
+    obs = hits(mine, row["own"], None)
+    ctrl = hits(mine, control, None)
+    obs_total += obs
+    ctrl_total += ctrl
+    verdict = "↑ 高于对照" if obs > ctrl else ("= 与对照相当" if obs == ctrl else "↓ 低于对照")
+    print(f"{row['at']:<14}{len(row['reply']):>8}{len(mine):>7}{obs:>9}{ctrl:>9}   {verdict}")
+
+print()
+print(f"合计：观测 {obs_total} 条命中 / 对照 {ctrl_total} 条命中（{len(rows)} 轮）")
+if obs_total > ctrl_total:
+    print("判读：**观测高于对照** ⇒ 有证据说明她用上了注入的记忆（继续攒样本看稳定性）。")
+elif obs_total == ctrl_total:
+    print("判读：**两者相当** ⇒ 目前只能说'共享的是常用字串'，不构成'用上了'的证据。")
+else:
+    print("判读：观测**低于**对照 ⇒ 说不通，先怀疑取数（记忆是不是同一批、对照是不是自己那批）。")
+PY
