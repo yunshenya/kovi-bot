@@ -4031,6 +4031,66 @@ let dedupe_key = wait.expectation_id().map_or_else(
 
 ---
 
+### 9.162 读完了 `wait_of`：**三条条件里有两条结构上不可能成立**（2026-09-23 凌晨）
+
+按 §9.161 定死的范围，整段读了 `executive/decision.rs` 的 `wait_of`（354–420）。三条：
+
+```rust
+// (a) 别人在说、她手上有未结预期、且不紧急
+if !source_is_for_her(&input.source)
+    && input.pending_expectations > 0        // ← 需要"未结预期"
+    && impulse.urgency() <= 0.0
+{ … AwaitingOtherPerson … }
+
+// (b) 某件未结之事还没到点
+if let Some(activation) = input.activations.iter()
+    .filter(|a| !a.due() && a.until().is_some())   // ← **需要未结线索**
+    .max_by(…)
+{ … DeferredToDeadline … }
+
+// (c) 社交电量低且不紧急
+if input.affect.social_energy < params.low_energy_floor
+    && impulse.urgency() < params.low_energy_override_urgency
+{ … LowEnergyMoment … }
+```
+
+#### 逐条对照生产数据
+
+| 分支 | 需要什么 | 生产上的现状 |
+|---|---|---|
+| (a) | `pending_expectations > 0`（未结预期） | 预期挂在**任务**上（`executive.snapshot().pending_expectations`；用例里写着"任务结束后它留下的预期才算结清"）⇒ 而 `yunxi_goals = 0`、她也不开任务 |
+| (b) | 有 `!due()` 的 **open loop** | **`yunxi_open_loops = 0`** ⇒ **结构上不可能成立** |
+| (c) | `social_energy < floor` 且不紧急 | **未知**：`social_energy` 这一格我还没找到读数 |
+
+#### 于是得到一条**完整的因果链**
+
+```
+她不开任务 / 不立目标（goals = 0）
+  ⇒ 没有未结预期（pending_expectations = 0）      ⇒ wait_of(a) 不成立
+  ⇒ 也没有未结线索（open_loops = 0）              ⇒ wait_of(b) 不成立
+  ⇒ 只剩 (c)（社交电量那条，条件最窄）
+  ⇒ **7 天 0 次"表达等待"**
+  ⇒ 不写未结线索
+  ⇒ should_reflect() 的"有未结之事"永远为假
+  ⇒ 反思只在"高显著度事件"时发生
+  ⇒ 事实层长不起来（2214 条对话 vs 23 条事实）
+  ⇒ 她面前 2/3 是原始群聊行
+```
+
+**这条链条的起点是"她不开任务、不立目标"**——那是**第 5 步"技能与自主任务"**
+与第 6 步的领域，而它的后果一路落到了第 4 步的记忆质量上。
+
+#### 下一步（唯一还剩的未知 + 一个方向）
+
+1. **查 (c) 那条**：`social_energy` 在生产上有没有读数（若没有，它就是一个"判断读了、
+   但没人看得见"的量——那样的话加一行读数就能知道她是否常年低于门槛）；
+2. 方向：链条起点在"她不开任务"，所以**要动的是第 5 步**（让她能给自己派活），
+   而不是继续在记忆侧找问题——这一点现在有完整证据链支撑，不再是我的直觉。
+
+**没做的**：没加读数、没改代码。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
