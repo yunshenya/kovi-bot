@@ -45,6 +45,49 @@ if [ "${3:-}" = "--emit-labels" ]; then
   labels_path="${4:?--emit-labels 需要一个文件路径}"
 fi
 
+# **自检**：用夹具把这条路径**每次都跑一遍**。
+#
+# 为什么要有它：§9.130/§9.131 两轮的经历——这条路径在真机上"有注入键 + 有语料回复"的
+# 轮次攒够之前**永远跑不到**，于是两个 bug（Python 3.10 的注解、`set -e` 静默退出）
+# 藏了很久。夹具能让它跑到，而"每次 CI 都跑"才能让它**不再退化**。
+#
+# 判据是**夹具设计时就定好的数**（不是"跑完看看输出"）：两轮、观测 2、对照 0、
+# 标签 2 行（正 2 / 负 0）。改坏了这里就红。
+if [ "${1:-}" = "--self-test" ]; then
+  self_db="${KOVI_SELFTEST_DB:-kovi_citation_selftest_$$}"
+  createdb "$self_db" || { echo "自检需要本机 PostgreSQL（createdb 失败）" >&2; exit 2; }
+  trap 'dropdb --if-exists "$self_db" >/dev/null 2>&1' EXIT
+  psql -h 127.0.0.1 -d "$self_db" -q -v ON_ERROR_STOP=1 <<'FIXTURE'
+create table yunxi_wire_audits (occurred_at timestamptz, event_id uuid, memory_ids uuid[]);
+create table yunxi_dialogue_samples (turn_id text, reply text, occurred_at timestamptz);
+create table yunxi_memories (id uuid, content text);
+insert into yunxi_memories (id, content) values
+ ('11111111-1111-1111-1111-111111111111', '小明住在城南，家里养了两只猫'),
+ ('22222222-2222-2222-2222-222222222222', '他上周说想换工作'),
+ ('33333333-3333-3333-3333-333333333333', '今天天气不错，适合出门'),
+ ('44444444-4444-4444-4444-444444444444', '小明也在我家楼下等过她');
+insert into yunxi_wire_audits (occurred_at, event_id, memory_ids) values
+ (now() - interval '2 minutes', 'aaaaaaaa-0000-0000-0000-000000000001',
+  array['11111111-1111-1111-1111-111111111111'::uuid, '22222222-2222-2222-2222-222222222222'::uuid]),
+ (now() - interval '1 minute', 'aaaaaaaa-0000-0000-0000-000000000002',
+  array['33333333-3333-3333-3333-333333333333'::uuid, '44444444-4444-4444-4444-444444444444'::uuid]);
+insert into yunxi_dialogue_samples (turn_id, reply, occurred_at) values
+ ('aaaaaaaa-0000-0000-0000-000000000002', '今天天气不错，我一会儿出门走走', now() - interval '1 minute'),
+ ('aaaaaaaa-0000-0000-0000-000000000001', '小明上周不是说要换工作吗，怎么又搬家', now() - interval '2 minutes');
+FIXTURE
+  labels="$(mktemp)"
+  out="$(KOVI_VERIFY_DATABASE_URL="postgresql://$(whoami)@127.0.0.1:5432/$self_db" \
+        bash "$0" 8 "24 hours" --emit-labels "$labels" 2>&1)"
+  echo "$out"
+  ok=1
+  grep -q '合计：观测 2 条命中 / 对照 0 条命中' <<< "$out" || { echo "✗ 观测/对照的数不对（夹具设计值是 2/0）"; ok=0; }
+  grep -q '正 2 / 负 0' <<< "$out" || { echo "✗ 标签数不对（设计值是正 2 / 负 0）"; ok=0; }
+  [ "$(wc -l < "$labels")" -eq 2 ] || { echo "✗ 标签文件行数不是 2"; ok=0; }
+  rm -f "$labels"
+  [ "$ok" -eq 1 ] && echo "自检通过：这条路径跑得通，且数是对的。" || { echo "自检失败。" >&2; exit 1; }
+  exit 0
+fi
+
 host="${KOVI_VERIFY_HOST:-}"
 port="${KOVI_VERIFY_PORT:-22}"
 config_file="$(dirname "${BASH_SOURCE[0]}")/../server-login"

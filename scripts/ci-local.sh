@@ -43,6 +43,11 @@ for package in yunxi-core yunxi-cli; do
     awk '{ n=tolower($1); if (n ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/) print }')"
   if [[ -n "$forbidden" ]]; then echo "[FAIL] $package: $forbidden"; fail="$fail platform-deps"; else echo "[OK] $package"; fi
 done
+step "3.5 记忆引用对拍自检（夹具）"
+# 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
+# 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**
+# 里都跑，判据是夹具设计时就定好的数（观测 2 / 对照 0 / 标签 2 行）。
+run "记忆引用对拍自检" bash scripts/verify-memory-citation.sh --self-test
 step "4 未接线公开面";    run wired ./scripts/ci-check-wired.sh
 step "5 门禁用例名";      run gate-names ./scripts/ci-check-gate-names.sh
 step "6 workspace 测试";  run tests cargo test --workspace --all-targets --locked
