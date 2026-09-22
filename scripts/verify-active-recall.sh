@@ -95,12 +95,8 @@ q "SELECT CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '召回有东西'
     GROUP BY 1 ORDER BY 2 DESC;"
 
 echo
-echo "--- （已废弃）召回探针 recall_hits：测的不是生产召回，见 §9.117 ---"
-q "SELECT count(*) FILTER (WHERE recall_hits IS NOT NULL) AS 有读数,
-          count(*) FILTER (WHERE recall_hits = 8) AS 恒定为 limit 的那些
-     FROM yunxi_turn_replays WHERE occurred_at > now() - interval '$window';"
+echo "--- （已废弃）召回探针 recall_hits：测的不是生产召回，见 §9.117；代码已删，列留存当证据 ---"
 
-echo
 echo "--- 按'这一轮记忆在不在她面前'分组（turn_paths 里的 memory_injected）---"
 q "SELECT
      CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '有注入记忆'
