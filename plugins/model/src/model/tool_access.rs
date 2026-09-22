@@ -3097,8 +3097,8 @@ async fn search_memory(
     arguments: &Map<String, Value>,
     tool_context: &ToolExecutionContext,
 ) -> Result<String> {
-    let subject_id = tool_context.subject_id;
-    let context = tool_context.context;
+    // `subject_id` 与 `context` 都不再需要：检索目标现在由 `destination` 推出
+    // （见下面那段注释——用 context 字符串当作用域判据正是 2026-09-22 那次真机失败的原因）。
     // `person` 只用于解析成成员身份，不进查询参数结构。
     let person = arguments
         .get("person")
@@ -3163,7 +3163,21 @@ async fn search_memory(
     );
     // 记忆检索走 Core 的召回（词面 + 语义两条路）。`MemoryLookup` 里的关键词是
     // 模型给的查询词。
-    let target = peer_target_for_lookup(context, subject_id);
+    // **目标由 `destination` 推出，不解析 `context` 那个字符串。**
+    //
+    // 2026-09-22 23:33 真机：她第一次主动查记忆，失败在"作用域解析不出来"。
+    // 真因是 `context` 有三个取值而判据只认两个——回复路径给 `"private"`/`"group"`，
+    // 提醒投递给 `"scheduled_task"`，而**工具执行**那条路（`delivery.rs`）给的是
+    // `"yunxi_core_tool"`。三者都是"这一轮从哪来"，本就不该拿来当作用域判据：
+    // 群还是私聊，`destination` 说得最清楚。
+    let target = match tool_context.destination {
+        MessageDestination::Group(group_id) => {
+            crate::yunxi::peer_context::PeerTarget::Group(group_id)
+        }
+        MessageDestination::Private(user_id) => {
+            crate::yunxi::peer_context::PeerTarget::User(user_id)
+        }
+    };
     let limit = config.memory().autonomous_query_max_results();
     let max_age_days = config.memory().autonomous_query_max_days();
     // 模型要求的天数窗口与配置上限取**更紧**的那个：配置是"最多能看多久"，模型的要求
@@ -3175,11 +3189,12 @@ async fn search_memory(
     let peer = crate::yunxi::peer_context::PeerContext::from_runtime();
     // **查不了就报错，不许静默返回空**（§9.107）：空结果的含义是"库里没有"，
     // 模型据此会停止追问；而"没接上"必须让它看见。
-    if let Some(reason) = memory_lookup_blocker(context, peer.is_some()) {
+    if let Some(reason) = memory_lookup_blocker(peer.is_some()) {
         return Err(anyhow!("记忆检索用不了：{reason}——这不是『库里没有』"));
     }
-    let memories = match (target, peer) {
-        (Some(target), Some(peer)) => {
+    // 目标现在**一定是有的**（由 `destination` 推出），所以这里只判检索上下文在不在。
+    let memories = match peer {
+        Some(peer) => {
             let query_text = lookup.keywords.join(" ");
             // 类别与重要度下限**推给 Core 的查询**，不再召回之后再筛：候选窗口是先截断
             // 再筛的，后置筛选会让"库里明明有该类记忆"变成空结果（审计 A8）。
@@ -3199,7 +3214,7 @@ async fn search_memory(
             })
             .collect::<Vec<_>>()
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     let results = format_core_memory_results(&memories);
     if person_note.is_empty() {
@@ -4830,33 +4845,18 @@ fn format_core_memory_results(memories: &[yunxi_core::Memory]) -> String {
 ///
 /// 返回 `None` = 可以查；`Some(原因)` = 查不了，调用方把它变成**错误**而不是空结果。
 #[must_use]
-fn memory_lookup_blocker(context: &str, peer_ready: bool) -> Option<String> {
-    if !context.starts_with("group") && !context.starts_with("private") {
-        // **把实际值打出来**：2026-09-22 23:33 真机上她第一次主动查记忆，失败原因就是
-        // 这一条，而日志里只有原因、没有值——于是"是哪个构造点给的 context"只能靠猜。
-        // 这条消息会回到模型面前，也会进日志（她当时如实对用户说了"记忆出了点小状况"）。
-        return Some(format!(
-            "这一轮的会话作用域既不是群也不是私聊（context={context:?}），解析不出检索目标"
-        ));
-    }
+fn memory_lookup_blocker(peer_ready: bool) -> Option<&'static str> {
+    // 作用域那一条**去掉了**：现在目标由 `destination` 推出（枚举只有两个变体，
+    // 永远推得出来），所以"解析不出作用域"这种失败**结构上不存在**了。
+    // 剩下的这一条是真正的"查不了"：检索上下文没就绪。
+    //
+    // 2026-09-22 23:33 的教训写在这里：那条判据原来认 `context` 字符串的
+    // `group`/`private` 前缀，而工具执行那条路给的是 `"yunxi_core_tool"` ⇒
+    // 她第一次主动查记忆就撞上它。**别再用"这一轮从哪来"的字符串当作用域判据。**
     if !peer_ready {
-        return Some("检索上下文（PeerContext）未就绪".to_owned());
+        return Some("检索上下文（PeerContext）未就绪");
     }
     None
-}
-
-fn peer_target_for_lookup(
-    context: &str,
-    subject_id: i64,
-) -> Option<crate::yunxi::peer_context::PeerTarget> {
-    use crate::yunxi::peer_context::PeerTarget;
-    if context.starts_with("group") {
-        Some(PeerTarget::Group(subject_id))
-    } else if context.starts_with("private") {
-        Some(PeerTarget::User(subject_id))
-    } else {
-        None
-    }
 }
 
 fn clean_text(value: &str) -> String {
@@ -5075,25 +5075,28 @@ mod tests {
     /// ① 把 `!peer_ready` 那一支删掉 ⇒ 第 3 条断言红；
     /// ② 未知作用域那支返回 `None`（当成能查）⇒ 第 1 条断言红；
     /// ③ 把 `group`/`private` 的前缀判据对调 ⇒ 第 2 条断言红（群聊被当成查不了）。
+    /// **"查不了"只剩一种**：检索上下文没就绪。
+    ///
+    /// 作用域那一条**已经删掉**——目标现在由 `ToolExecutionContext.destination` 推出
+    /// （枚举只有两个变体，永远推得出来），所以"解析不出作用域"这种失败**结构上不存在**。
+    ///
+    /// 为什么删而不是再加一个白名单：`context` 那个字符串有三个取值
+    /// （回复路径 `"private"`/`"group"`、提醒投递 `"scheduled_task"`、工具执行
+    /// `"yunxi_core_tool"`），而判据原来只认前两个 —— **2026-09-22 23:33 她第一次主动查记忆
+    /// 就撞在这上面**（真机日志：`记忆检索用不了：…解析不出检索目标`）。再加白名单只是把
+    /// 同一个错误往后推：那个字符串是"这一轮从哪来"，本来就不该拿来当作用域判据。
+    ///
+    /// 变异：把 `peer_ready` 那一支删掉 ⇒ 红。
     #[test]
-    fn memory_lookup_distinguishes_cannot_look_up_from_found_nothing() {
+    fn memory_lookup_only_fails_when_the_recall_context_is_missing() {
         assert_eq!(
-            memory_lookup_blocker("group:123", true),
+            memory_lookup_blocker(true),
             None,
-            "群聊 + 上下文就绪 ⇒ 可以查"
+            "检索上下文就绪 ⇒ 可以查（作用域由 destination 保证，不再需要判）"
         );
-        assert_eq!(memory_lookup_blocker("private:456", true), None, "私聊同理");
         assert!(
-            memory_lookup_blocker("group:123", false).is_some(),
+            memory_lookup_blocker(false).is_some(),
             "上下文没就绪 ⇒ 查不了（不是『没找到』）"
-        );
-        assert!(
-            memory_lookup_blocker("unlabeled", true).is_some(),
-            "作用域解析不出来 ⇒ 查不了"
-        );
-        assert!(
-            memory_lookup_blocker("unlabeled", false).is_some(),
-            "两个都不满足也照样是查不了"
         );
     }
 

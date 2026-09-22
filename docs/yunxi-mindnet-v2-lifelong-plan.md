@@ -3016,6 +3016,52 @@ return Some(format!(
 
 ---
 
+### 9.138 找到了那次失败的真因，并且**把这类失败从结构上删掉**（2026-09-23 凌晨）
+
+§9.137 留下的是"某个构造点给的 `context` 既不是 group 也不是 private"。这一轮追出来了，
+而答案比"再加一个白名单"更值钱。
+
+#### 真因：`context` 有三个取值，而判据只认两个
+
+| 构造点 | 值 |
+|---|---|
+| `core_model::tool_context_for`（回复路径） | `"private"` / `"group"` |
+| `reminders.rs`（提醒投递） | `"scheduled_task"` |
+| **`delivery.rs`（工具执行）** | **`"yunxi_core_tool"`** ← 她那次调用走的就是这条 |
+
+`delivery.rs:665` 与 `:1548` 各有一处。所以"解析不出作用域"不是偶发，而是**必然**：
+只要她从工具轮里查记忆，拿到的就是 `"yunxi_core_tool"`。
+
+#### 修法：不用那个字符串当作用域判据
+
+`ToolExecutionContext` 里本来就有**权威字段** `destination`（枚举只有两个变体）：
+
+```rust
+let target = match tool_context.destination {
+    MessageDestination::Group(group_id) => PeerTarget::Group(group_id),
+    MessageDestination::Private(user_id) => PeerTarget::User(user_id),
+};
+```
+
+于是 `memory_lookup_blocker` 的作用域那一条**整条删掉**——"解析不出作用域"这种失败
+**结构上不存在了**；只剩"检索上下文没就绪"这一种真正的"查不了"。
+旧函数 `peer_target_for_lookup`（按字符串前缀猜）随之删除，`subject_id`/`context` 两个局部
+也不再需要（clippy 的 `unused variable` 顺便把它们点了出来）。
+
+**判据**：用例从"三态"改成"两态"，变异（把 `peer_ready` 那一支删掉）⇒ **红** ✓。
+
+#### 为什么这是"删掉一类失败"而不是"修一个 bug"
+
+那个字符串（`"yunxi_core_tool"` / `"scheduled_task"` / `"private"`）是**"这一轮从哪来"**，
+而作用域要回答的是**"这一轮对谁说"**。拿前者当后者，就会有"再来一个来源就再漏一次"的形状
+——本次已经出现过三次（§9.108 第一次、§9.137 第二次、加上 `scheduled_task` 这一处潜在的）。
+改用 `destination` 之后，**新增来源不再影响作用域**，这才是修根。
+
+**没做的**：还需要一次真机调用确认（她下次主动查记忆时应当**成功**，而不是又报"查不了"）；
+引用对拍仍差"第 2 轮带回复"。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
