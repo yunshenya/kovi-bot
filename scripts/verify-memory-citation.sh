@@ -154,10 +154,15 @@ if [ -n "${KOVI_VERIFY_DATABASE_URL:-}" ]; then
   # （这一条也是上一轮空输出查了半天才发现的形状）。
   rows="$(psql "$KOVI_VERIFY_DATABASE_URL" -At -c "$sql" 2>/dev/null || true)"
 else
-  # 远端那一条命令写成一个变量，避免在这里再嵌一层引号。
-  remote_cmd='DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d "\""); psql "$DB" -At -c "$1"'
-  rows="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
-    bash -s -- "$sql" <<< "$remote_cmd" 2>/dev/null || true)"
+  # **远端只做一件事：取出 DATABASE_URL，然后把同一条 SQL 从 stdin 喂给 psql。**
+  #
+  # 第一版写成 `ssh … bash -s -- "$sql" <<< "$remote_cmd"`（把远端脚本走 here-string、
+  # SQL 走位置参数）——**它在真机上静默失效**：返回空、被 `2>/dev/null` 吞掉，
+  # 于是脚本一直说"窗口里没有轮次"，而库里明明有（2026-09-23 复现：直接跑同一条 SQL
+  # 出两行）。夹具走直连那条路，所以看不出这个坏。
+  # 现在改成最朴素的一种：`psql -f -` 从 stdin 读 SQL。
+  rows="$(printf '%s' "$sql" | ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$port" "$host" \
+    'DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d "\""); psql "$DB" -At -f -' 2>/dev/null || true)"
 fi
 
 if [ -z "$rows" ]; then
@@ -240,10 +245,16 @@ if labels_path:
                 written += 1
     print(f"标签已追加：{written} 行（正 {positives} / 负 {negatives}）→ {labels_path}")
 
-if obs_total > ctrl_total:
-    print("判读：**观测高于对照** ⇒ 有证据说明她用上了注入的记忆（继续攒样本看稳定性）。")
-elif obs_total == ctrl_total:
-    print("判读：**两者相当** ⇒ 目前只能说'共享的是常用字串'，不构成'用上了'的证据。")
+# **判读要按样本量说话**：4 轮里 2 比 1 是噪声（第一次真机跑就是这个数），
+# 而原来的文案会直接说"有证据说明她用上了"——那是**过度声称**。
+n = len(rows)
+if n < 20:
+    print(f"判读：样本 {n} 轮——**太小，不下结论**（现读数：观测 {obs_total} / 对照 {ctrl_total}）。")
+    print("     要能说话，至少需要几十轮；在那之前这一格只是'管道通了'的证据。")
+elif obs_total > ctrl_total * 2:
+    print(f"判读：观测 {obs_total} 明显高于对照 {ctrl_total}（{n} 轮）⇒ 支持'她用上了注入的记忆'。")
+elif obs_total > ctrl_total:
+    print(f"判读：观测 {obs_total} 略高于对照 {ctrl_total}（{n} 轮）⇒ 方向对，但还不够强。")
 else:
-    print("判读：观测**低于**对照 ⇒ 说不通，先怀疑取数（记忆是不是同一批、对照是不是自己那批）。")
+    print(f"判读：观测 {obs_total} 不高于对照 {ctrl_total}（{n} 轮）⇒ 目前只能说'共享的是常用字串'。")
 PY
