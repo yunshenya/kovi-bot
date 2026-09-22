@@ -181,6 +181,15 @@ jobs:
       # 没有不同意见"）、或者顺手把 `model_consulted` 也改成真（决策覆盖的分母被弄脏，
       # 而那正是这条读数要量的东西）。所以它必须有一条真库用例，而且必须进 CI：
       # 只在本机 `--ignored` 跑得到的用例等于没有网。
+      # 记忆引用对拍的自检（夹具）。这条路径在真机上要等"有注入键 + 有语料回复"的轮次
+      # 攒够才跑得到，而"写好了但没跑过"已经害过两次（§9.130/§9.131 那两个 bug 就是这么藏的）。
+      #
+      # 它自己建一个一次性库（`kovi_citation_selftest_$$`）再删掉。CI 的 postgres service
+      # 用 `POSTGRES_USER: kovi_test`，按 postgres 官方镜像的既定行为那个角色是超级用户
+      # （能建库）——**这一条就用 CI 自己来验**：建不了库这一步会红，而红得越早越好。
+      - name: Run memory citation self-test (fixture)
+        run: ./scripts/verify-memory-citation.sh --self-test
+
       - name: Run decision-shadow reading integration test
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
