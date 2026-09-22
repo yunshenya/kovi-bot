@@ -408,6 +408,42 @@ pub(crate) struct NativeToolCall {
 }
 
 /// 一次模型请求的完整结构化结果。
+/// **这次请求声明了记忆检索工具吗**——第 4 步"主动回忆率"的**分母**。
+///
+/// 为什么分母必须记下来：`memory.search` 只在 `[memory] autonomous_query_enabled = true`
+/// 时进工具表，而**不是每一轮都带工具**（纯正文回合、旁路探测都不带）。
+/// 不记它，"她本来可以查记忆"就没有依据，而"主动回忆率"这个验收数（协议 §2）
+/// 就只能靠猜——2026-09-22 查这一步时，分子分母**都没有生产者**。
+///
+/// 只认 `tools[].function.name`：声明走的是原生 function-calling 那段 JSON；
+/// 没有 `tools` 字段就是这一轮压根没声明工具，如实返回 `false`（不是"判不了"）。
+#[must_use]
+pub(crate) fn offered_memory_search(body: &Value) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some("memory.search")
+            })
+        })
+}
+
+/// **这次响应真的调了哪些工具**——同一格的**分子**（按 API 顺序，`+` 连接）。
+///
+/// 记名字而不是只记条数：原来那行只有 `tool_calls=N`，于是"她到底查没查记忆"
+/// 数不出来（§9.88 只能靠人工翻日志）。
+#[must_use]
+pub(crate) fn called_tool_names(calls: &[NativeToolCall]) -> String {
+    if calls.is_empty() {
+        return "-".to_owned();
+    }
+    calls
+        .iter()
+        .map(|call| call.name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 pub(crate) struct ModelPayload {
     /// 助手正文（工具轮次通常为空串）。
     pub(crate) content: String,
@@ -3066,7 +3102,7 @@ async fn round_trip_model_request(
                             max_attempts as u32,
                         );
                         kovi::log::info!(
-                            "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=success response_chars={} tool_calls={} finish_reason={}",
+                            "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=success response_chars={} tool_calls={} finish_reason={} memory_tool={} called={}",
                             super::llm_trace::current_purpose(),
                             attempt + 1,
                             max_attempts,
@@ -3076,6 +3112,11 @@ async fn round_trip_model_request(
                             payload.content.chars().count(),
                             payload.tool_calls.len(),
                             payload.finish_reason.as_deref().unwrap_or("none"),
+                            // **"主动回忆率"的两格**（第 4 步的验收数）：分母 = 这次请求
+                            // 声明了哪些工具（含不含 `memory.search`）；分子 = 这次响应真的
+                            // 调了哪些。此前只有 `tool_calls=N`，两件事都数不出来。
+                            offered_memory_search(request_body),
+                            called_tool_names(&payload.tool_calls),
                         );
                         payload_response = Some(payload);
                         break;
@@ -4871,16 +4912,68 @@ mod tests {
         MODEL_CLIENT, MessageUnderstanding, NativeToolCall, NativeToolCallDelta, Roles,
         VisionImage, append_stream_delta, apply_thinking_mode, assistant_tool_calls_wire,
         build_model_messages, build_responses_input, build_responses_request_body,
-        compression_cutoff, extract_message_tool_calls, extract_stream_delta,
+        called_tool_names, compression_cutoff, extract_message_tool_calls, extract_stream_delta,
         finalize_native_tool_calls, format_plain_style_context, group_system_prompt,
         is_group_admin_command, is_help_command, is_private_only_command, is_restricted_command,
         likely_requires_tool_protocol, limit_memory_size, model_attempt_count,
-        neutralize_line_speaker_markers, neutralize_protocol_markers, parse_stream_line,
-        plain_reply_plan, plain_reply_plan_for_host, private_user_message, read_model_payload,
-        reply_action_tool_requested, requests_call_to_speaker, sanitize_scheduled_output,
-        should_repair_empty_reply, stream_idle_timeout, tool_result_wire, with_reference_context,
+        neutralize_line_speaker_markers, neutralize_protocol_markers, offered_memory_search,
+        parse_stream_line, plain_reply_plan, plain_reply_plan_for_host, private_user_message,
+        read_model_payload, reply_action_tool_requested, requests_call_to_speaker,
+        sanitize_scheduled_output, should_repair_empty_reply, stream_idle_timeout,
+        tool_result_wire, with_reference_context,
     };
     use super::{is_group_paused, set_group_paused};
+
+    /// **"主动回忆率"的两格生产者：认得出工具声明，也认得出真的调了哪些。**
+    ///
+    /// 第 4 步的验收数是"主动回忆率 > 0"（协议 §2），而它此前**分子分母都没有生产者**：
+    /// 日志里只有 `tool_calls=N`（条数），"这一轮她本可以查记忆吗"与"她真的查了吗"
+    /// 两件事都数不出来。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① `offered_memory_search` 只看 `tools` 非空、不查 `function/name` ⇒ 第 2 条断言红；
+    /// ② 把比较的字符串写成 `memory_search`（下划线）⇒ 第 1 条断言红；
+    /// ③ `called_tool_names` 对空数组返回空串而不是 `-` ⇒ 第 4 条断言红。
+    #[test]
+    fn the_active_recall_rate_has_both_of_its_producers() {
+        let declared = |names: &[&str]| {
+            let tools: Vec<serde_json::Value> = names
+                .iter()
+                .map(|name| json!({"type": "function", "function": {"name": name}}))
+                .collect();
+            json!({"tools": tools, "messages": []})
+        };
+        assert!(
+            offered_memory_search(&declared(&["memory.search", "sticker.list"])),
+            "声明里有记忆检索 ⇒ 分母 +1"
+        );
+        assert!(
+            !offered_memory_search(&declared(&["sticker.list", "relation.lookup"])),
+            "有工具但**不是**记忆检索 ⇒ 这一轮她本来也查不了记忆"
+        );
+        assert!(
+            !offered_memory_search(&json!({"messages": []})),
+            "没有 `tools` 字段 = 这一轮压根没声明工具（不是『判不了』）"
+        );
+
+        let call = |name: &str| NativeToolCall {
+            id: "call-1".to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::Map::new(),
+            raw_arguments: String::new(),
+        };
+        assert_eq!(
+            called_tool_names(&[]),
+            "-",
+            "没调工具时也要有个明确的记号，空串与『没记』分不开"
+        );
+        assert_eq!(called_tool_names(&[call("memory.search")]), "memory.search");
+        assert_eq!(
+            called_tool_names(&[call("sticker.list"), call("memory.search")]),
+            "sticker.list+memory.search",
+            "按 API 顺序，多个用 + 连接"
+        );
+    }
 
     /// 真机上那两次请求必须配工具——否则她连"打电话"这个入口都拿不到。
     ///
