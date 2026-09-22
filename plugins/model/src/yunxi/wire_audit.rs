@@ -96,7 +96,7 @@ pub(super) fn ddl() -> String {
 /// 太长会把日志刷成一片正文，而那是另一种没人看。
 pub(super) const UNKNOWN_SAMPLE_CHARS: usize = 120;
 
-pub(super) const COLUMN_MIGRATIONS: [&str; 7] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 8] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
     // 老行没有这一列的内容，而**这是对的**：那些行写下的那一刻没人问过
     // "这一轮走的是哪条路"，事后也补不出来。空数组的含义是"这一格没有读数"，
@@ -119,6 +119,15 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 7] = [
     // 就是这样，判据那边按"不知道"处理。这一点与 `turn_paths` 同一口径。
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tools_offered TEXT[] NOT NULL DEFAULT '{}'",
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tool_calls TEXT[] NOT NULL DEFAULT '{}'",
+    // **这一轮注入了哪几条记忆**（第 4 步验收的另一半："引用可训练"）。
+    //
+    // 存**键**不存正文：正文落库就欠一份按人删的能力（这张表的既有约束）。
+    // 有了键，"她的回复引用了记忆吗"才能在没有正文的账本上被离线量出来
+    //（把键 join 回记忆库取内容，再与语料里的回复对拍）。
+    //
+    // 空数组 = 这一轮没有注入（或老行）——两件事在这一列上同形，
+    // 所以判据要配合 `turn_paths` 里的 `memory_injected` 一起读。
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS memory_ids UUID[] NOT NULL DEFAULT '{}'",
 ];
 
 /// 保留期清理用的时间索引，以及"按用途看变化"的索引。
@@ -697,6 +706,29 @@ pub(super) async fn record_tool_usage(
     Ok(outcome.rows_affected())
 }
 
+/// **这一轮注入了哪几条记忆**（第 4 步的"引用可训练"那一半）。
+///
+/// 与 `record_tool_usage` 同形：请求那一刻才知道注入了什么，而写审计行也在那一刻，
+/// 所以由调用方紧接着回填——**不塞进 `TurnShape`**：那个结构体的注释写着
+/// "故意是一个只装布尔的纯结构体"，往里塞一个数组会破坏它存在的理由
+/// （"哪种回合带哪几个路径标记"要能在没有库、没有模型时断言）。
+///
+/// 写 0 行不是错误（审计 best-effort 失败过就没有那一行），如实返回 0。
+pub(super) async fn record_injected_memories(
+    pool: &PgPool,
+    event_id: Uuid,
+    memory_ids: &[Uuid],
+) -> Result<u64, sqlx_core::error::Error> {
+    let outcome = query(&format!(
+        "UPDATE {TABLE} SET memory_ids = $2 WHERE event_id = $1"
+    ))
+    .bind(event_id)
+    .bind(memory_ids.to_vec())
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
+}
+
 pub(super) async fn append(
     pool: &PgPool,
     occurred_at: DateTime<Utc>,
@@ -1026,6 +1058,38 @@ mod tests {
                     "未识别字节要如实落库"
                 );
 
+                // **第 4 步的另一半：引用可训练**。注入过哪几条记忆要留下**键**，
+                // 否则"她的回复引用了记忆吗"在只有布尔的账本上量不出来。
+                // 变异：把 `WHERE event_id = $1` 去掉 ⇒ 第 2 条断言红。
+                assert!(
+                    query("SELECT memory_ids FROM yunxi_wire_audits WHERE purpose = $1")
+                        .bind(purpose.clone())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("读回注入键（起点）")
+                        .get::<Vec<uuid::Uuid>, _>("memory_ids")
+                        .is_empty(),
+                    "起点：没回填过 ⇒ 空数组"
+                );
+                let injected = vec![Uuid::new_v4(), Uuid::new_v4()];
+                assert_eq!(
+                    super::record_injected_memories(&pool, event_id, &injected)
+                        .await
+                        .expect("回填注入过的记忆键"),
+                    1,
+                    "这一轮那一行要被更新"
+                );
+                assert_eq!(
+                    query("SELECT memory_ids FROM yunxi_wire_audits WHERE purpose = $1")
+                        .bind(purpose.clone())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("读回注入键")
+                        .get::<Vec<uuid::Uuid>, _>("memory_ids"),
+                    injected,
+                    "注入过的记忆键要按顺序原样落库"
+                );
+
                 // **第 4 步的验收数要落库**（`主动回忆率`）：请求声明了哪些工具、
                 // 响应真的调了哪些。写入发生在响应回来之后（`record_tool_usage` 回填），
                 // 所以这里先断言"还没回填时是空数组"（= 没有读数，不是"没声明工具"），
@@ -1051,7 +1115,7 @@ mod tests {
                     "这一轮那一行要被更新"
                 );
                 let usage = query(
-                    "SELECT tools_offered, tool_calls FROM yunxi_wire_audits WHERE purpose = $1",
+                    "SELECT tools_offered, tool_calls, memory_ids FROM yunxi_wire_audits WHERE purpose = $1",
                 )
                 .bind(purpose.clone())
                 .fetch_one(&pool)

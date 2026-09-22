@@ -7941,6 +7941,26 @@ impl ModelBackend for KoviModelBackend {
             {
                 kovi::log::warn!("上线请求审计写入失败（不影响本轮）: {error}");
             }
+            // **这一轮注入了哪几条记忆**（第 4 步"引用可训练"那一半的键）。
+            // 只存键不存正文；与审计同一时刻回填，所以不需要重试。
+            if !input.memories.is_empty()
+                && let Some(pool) = crate::yunxi::database::pool_ref()
+            {
+                let ids: Vec<uuid::Uuid> = input
+                    .memories
+                    .iter()
+                    .map(|memory| memory.id().into_uuid())
+                    .collect();
+                if let Err(error) = crate::yunxi::wire_audit::record_injected_memories(
+                    pool,
+                    input.event.id().into_uuid(),
+                    &ids,
+                )
+                .await
+                {
+                    kovi::log::warn!("注入记忆的键回填失败（不影响本轮）: {error}");
+                }
+            }
             // **第 2 步的语料（上下文那一半）。** 在这里取，因为 `messages` 到此定稿；
             // 投影会去掉人格与全部 system（那些正是要退役的宿主指令，写进语料
             // 等于把旧提示词焊进训练集）。回复那一半在下面 `plan.bubbles` 定稿之后。
