@@ -82,6 +82,19 @@ if [ "${check:-0}" -gt 0 ] && [ "${hit:-0}" -eq 0 ]; then
 fi
 
 echo
+echo "--- 工具的**来路**：工具轮 vs 单独下发（§9.126/§9.127）---"
+# 为什么单列这一节：`主动回忆率` 的分母曾经**看不见"单独下发一个只读工具"那条路**——
+# 回填只写在两个原生工具分支中的一个，而关系/记忆那一路走的是另一个（§9.126）。
+# 所以这一格是**分母健不健康**的自检：只要它不是恒为 0，那条路就真的被看见了。
+# 判据：`单独下发` 从 0 变 ≥1 ⇒ 修好了；一直是 0 ⇒ 要么那条路真没跑过，
+# 要么回填又漏了（那时把 reason=offered 的日志数与这里的行数对一下）。
+q "SELECT count(*) FILTER (WHERE tools_offered <> '{}' AND 'tool' = ANY(turn_paths))       AS 工具轮,
+          count(*) FILTER (WHERE tools_offered <> '{}' AND NOT ('tool' = ANY(turn_paths))) AS 单独下发,
+          count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered))                     AS 有记忆工具,
+          count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))                        AS 调用
+     FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
+
+echo
 echo "--- **主判据**：进入规划器的回合里，宿主召回是空还是有东西（memory_injected）---"
 # 这是 §9.117 收敛出来的那一句话：**在进入规划器的回合里，有多少回合宿主召回是空的**。
 # 它用的是生产召回本身（判据是真身），所以它是"该不该有一个更早的回忆决策点"的依据。
