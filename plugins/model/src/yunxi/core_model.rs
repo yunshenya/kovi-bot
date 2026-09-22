@@ -7906,6 +7906,10 @@ impl ModelBackend for KoviModelBackend {
                 profile_present,
                 host_history_present,
                 pending_outgoing_present,
+                // **她面前有没有记忆**：判据与下发那块"可用记忆"的地方**逐字相同**
+                // （`if !input.memories.is_empty()`），不在取证点重推一遍——
+                // 两处判据漂开时，账本记的会是其中一个、而解释用的是另一个。
+                memory_injected: !input.memories.is_empty(),
             };
             if let Err(error) =
                 super::record_wire_audit(&messages, "core_turn", &audit_shape, input.event.id())

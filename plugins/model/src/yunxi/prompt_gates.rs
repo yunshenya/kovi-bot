@@ -118,12 +118,12 @@ const CARRIER_ALLOWLIST: [&str; 49] = [
 
 /// **这一版路径词表的标记**（写在每一行里）。
 ///
-/// 换词表时**跟着改**（`paths_v3`），旧的那一串留在 `wire_audit::TURN_PATHS`
+/// 换词表时**跟着改**（`paths_v4`），旧的那一串留在 `wire_audit::TURN_PATHS`
 /// 的注释里：对拍只认当前这一版的行，见 `classify_carriers` 的说明。
 ///
 /// 不另做一份"历次版本"的表——它没有读者，而**没有读者的机制在这个仓库里
 /// 是要被门禁抓的**（`ci-check-wired.sh` 的由来）。
-pub(super) const PATHS_VERSION: &str = "paths_v2";
+pub(super) const PATHS_VERSION: &str = "paths_v3";
 
 /// 承载点的"所属路径"声明：一条承载点要出现，**哪一轮得先跑过**。
 ///
@@ -1112,7 +1112,7 @@ mod tests {
 
         // 新行：同样的标签、同样缺 `mind_context_present` ⇒ 这才是真的写窄了。
         let new_row = vec![row(
-            &["group", "plain_round", "paths_v2"],
+            &["group", "plain_round", PATHS_VERSION],
             &["mind_context"],
         )];
         let progress = classify_carriers(&CARRIER_PATHS, &new_row);
@@ -1175,7 +1175,7 @@ mod tests {
         // `core_tool_turn` 声明的是 `["tool"]`，而这一行里它出现了却没有 `tool`
         // ⇒ 声明漏了一条路。
         let rows = vec![row(
-            &["group", "plain_round", "paths_v2"],
+            &["group", "plain_round", PATHS_VERSION],
             &["core_tool_turn"],
         )];
         let progress = classify_carriers(&CARRIER_PATHS, &rows);
@@ -1187,7 +1187,7 @@ mod tests {
         );
 
         // 对得上的一行不该报不符。
-        let ok = vec![row(&["group", "tool", "paths_v2"], &["core_tool_turn"])];
+        let ok = vec![row(&["group", "tool", PATHS_VERSION], &["core_tool_turn"])];
         assert!(
             classify_carriers(&CARRIER_PATHS, &ok)
                 .contradictions

@@ -153,7 +153,7 @@ pub(super) const INDEXES: [&str; 3] = [
 /// 前九条是"这一轮的形状"，后四条是"这条路今天开着吗"。放在同一张词表里，
 /// 是因为判据要问的是同一件事：**这条承载点这一窗口有没有机会出现**。
 /// 唱歌关掉的那一周，`core_sing` 不在场与"退役"无关。
-pub(super) const TURN_PATHS: [&str; 24] = [
+pub(super) const TURN_PATHS: [&str; 25] = [
     // **词表版本标记**：每一行都带它。它的用途只有一个——**判断这一行的路径
     // 是用哪一版词表写的**。
     //
@@ -162,9 +162,13 @@ pub(super) const TURN_PATHS: [&str; 24] = [
     // **三条假警报**。判据本身没错（声明确实比老行的读法窄），错的是拿两个
     // 词表下的行去比。加这一条之后，那个对拍只在新词表的行上做。
     //
-    // 词表再变就加 `paths_v3`，并把 `prompt_gates::PATHS_VERSION` 一起改过去；
-    // **不要改这一条的拼写**（历史行里写的就是它）。
-    "paths_v2",
+    // 词表再变就再加一条（`paths_v4`），并把 `prompt_gates::PATHS_VERSION` 一起改过去；
+    // **不要改已发布那几条的拼写**（历史行里写的就是它们）。
+    //
+    // 2026-09-22：加了 `memory_injected` ⇒ 词表从 `paths_v2` 升到 `paths_v3`。
+    // 代价照写：**旧行（v2）从此不能用来证伪声明**，退役判定会安静一阵，
+    // 直到新词表的行攒够——这正是版本标记存在的意义（§9.50 那三条假警报）。
+    "paths_v3",
     "direct",
     "group",
     "plain_round",
@@ -192,6 +196,10 @@ pub(super) const TURN_PATHS: [&str; 24] = [
     "profile_present",
     "host_history_present",
     "pending_outgoing_present",
+    // **她面前有没有记忆**（第 4 步的验收数用得着，§9.110）：
+    // 与上面那七条"数据条件"同一族——它说的是"这一轮真的有那份数据"，
+    // 不是"这个开关开着"。
+    "memory_injected",
 ];
 
 /// 算 [`TURN_PATHS`] 要看的输入。
@@ -254,6 +262,16 @@ pub(crate) struct TurnShape {
     pub host_history_present: bool,
     /// 这一轮真的有一份冻住的旧候选。
     pub pending_outgoing_present: bool,
+    /// **这一轮把召回的记忆摆在她面前了**（`input.memories` 非空）。
+    ///
+    /// 为什么它必须是一格：第 4 步的验收数是"主动回忆率 > 0"，而"她不调
+    /// `memory.search`"有两种完全不同的解释——**她面前已经有记忆了**（宿主注入过，
+    /// 没必要再查），或者**她面前什么都没有却也没去查**（那才是行为问题）。
+    /// 在这之前这两者分不开，而那正是"读数没有分母"的另一种形态（§9.107）。
+    ///
+    /// 判据与注入点**逐字相同**（`core_model.rs` 里 `if !input.memories.is_empty()`
+    /// 那一段决定要不要下发"可用记忆"那块），不在取证点重推一遍。
+    pub memory_injected: bool,
 }
 
 /// 这一轮的路径标记，**去重后按字典序**（顺序稳定，方便逐窗口对账）。
@@ -339,8 +357,16 @@ pub(super) fn turn_paths(shape: &TurnShape) -> Vec<&'static str> {
     if shape.pending_outgoing_present {
         paths.push("pending_outgoing_present");
     }
-    // 版本标记**每一行都带**：它是"这一行的路径是拿哪一版词表写的"的唯一凭据。
-    paths.push("paths_v2");
+    // **她面前有没有记忆**：第 4 步"主动回忆率"的分母里那一半（§9.110）。
+    if shape.memory_injected {
+        paths.push("memory_injected");
+    }
+    // 版本标记**每一行都带**：它是"这一行的路径是拿哪一版词表写的"唯一凭据。
+    //
+    // **引用常量，不写字面量**：这里原来写死 `crate::yunxi::prompt_gates::PATHS_VERSION`，升到 v3 时漏改了一处，
+    // 而下面的 `debug_assert` 当场把它拦下了（守卫是有效的——但它能拦下是因为
+    // 词表里已经没有 v2 了）。引用常量之后，升版本只有一处要改。
+    paths.push(crate::yunxi::prompt_gates::PATHS_VERSION);
     paths.sort_unstable();
     // 词表与发出点必须一致：打错一个字母（`plain_round` 写成 `plain_turn`）
     // 不会编译失败，只会让那条承载点永远"判不了"——而那在日志里与"一切正常"
@@ -765,13 +791,25 @@ mod tests {
             vec![
                 "direct",
                 "mind_active",
-                "paths_v2",
+                crate::yunxi::prompt_gates::PATHS_VERSION,
                 "plain_round",
                 "sing_ready",
                 "sticker_ready",
                 "voice_ready",
                 "world_context_ready",
             ]
+        );
+
+        // **记忆在不在她面前**（第 4 步的分母，§9.110）：这一格与上面那七条
+        // 数据条件同一族——它说的是"这一轮真的有那份数据"。
+        let with_memory = TurnShape {
+            memory_injected: true,
+            ..TurnShape::default()
+        };
+        assert_eq!(
+            turn_paths(&with_memory),
+            vec!["memory_injected", crate::yunxi::prompt_gates::PATHS_VERSION],
+            "有记忆就要出现这一条（没有它，'她不查记忆'与'她面前本来就有记忆'分不开）"
         );
 
         // 工具轮：带消息、但要求工具 ⇒ **不是**普通回合。
@@ -802,7 +840,12 @@ mod tests {
         let paths = turn_paths(&autonomous);
         assert_eq!(
             paths,
-            vec!["autonomous", "direct", "mind_active", "paths_v2"]
+            vec![
+                "autonomous",
+                "direct",
+                "mind_active",
+                crate::yunxi::prompt_gates::PATHS_VERSION
+            ]
         );
 
         // 认不出会话：**不记**，不许默认成群聊。
@@ -810,7 +853,10 @@ mod tests {
             has_message: true,
             ..TurnShape::default()
         };
-        assert_eq!(turn_paths(&unknown), vec!["paths_v2", "plain_round"]);
+        assert_eq!(
+            turn_paths(&unknown),
+            vec![crate::yunxi::prompt_gates::PATHS_VERSION, "plain_round"]
+        );
     }
 
     #[test]
