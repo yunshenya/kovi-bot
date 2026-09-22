@@ -1379,8 +1379,25 @@ Run Yunxi Core store integration tests
 | 用例 | 症状 | 真因 |
 |---|---|---|
 | `hygiene_verifiers::the_hygiene_gates_follow_the_data_and_record_their_verdicts` | 先报"期望判不了、实际未通过"，修掉之后又报 `42804: column "id" is of type uuid but expression is of type text` | **夹具绑定错位**：列是 `(id, occurred_at, scope_kind, scope_id, turn_id, …, context, reply)`，而 `.bind()` 把 `context` 绑给了 `$1`（`id`）。**前一句断言一直红着，把后面这个 bug 挡住了**——修好前一句才露出来 |
-| `prompt_gates::the_prompt_gates_follow_the_wire_ledger` | `turn_paths` 多了一个 `paths_v2` | `96b5ec7` 让路径词表**按设计带版本**（用它筛掉旧词表的行），用例的期望没跟上 |
+| `prompt_gates::the_prompt_gates_follow_the_wire_ledger` | `turn_paths` 多了一个 `paths_v2` | `96b5ec7` 让路径词表**按设计带版本**，用例的期望没跟上（**代码是对的**，三条证据见下） |
 | `dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database` | `exported` 期望 1、实际 0 | 夹具手写 `"user: 在吗"`，而 `1ec01d5` 把反向解析改成"**不猜**"（认不出就算 `unparsable_context`）⇒ 两条夹具都成"切不开"。**判据没过期，是夹具过期了** |
+
+#### `paths_v2` 到底该不该出现在路径清单里：**代码是对的**（用户问过一次，这里留结论）
+
+这一条我当时标成"等你判定"，后来查清了，**它有客观答案，不需要拍板**：
+
+1. **它是承重的**：`classify_carriers` 用 `.filter(|row| row.paths.iter().any(|path| path == PATHS_VERSION))`
+   挑出"用当前词表写的行"——只有这些行能证伪一条声明。把它从清单里拿掉，这个筛选
+   就没有依据了（旧词表的行会把"声明比老行的读法窄"误判成"声明写窄了"，而那正是
+   `96b5ec7` 修掉的三条假警报）。
+2. **它是有意放进同一张词表的**：`wire_audit::TURN_PATHS` 第一条就是它，注释写着
+   "每一行都带它……词表再变就加 `paths_v3`，并把 `PATHS_VERSION` 一起改过去"。
+   同一份注释还劝退过另一条路（"不另做一份历次版本的表——它没有读者"）。
+3. **有生产者守卫**：`wire_audit.rs` 里有一条断言 `turn_paths(&unknown) ==
+   vec!["paths_v2", "plain_round"]`——谁把标记从生产路径里拿掉，它当场红。
+
+所以那次红的是**期望过期**，修法就是期望跟着代码走；用例里引用的是
+`PATHS_VERSION` 常量，将来改 `paths_v3` 会自动跟上。
 
 #### 它们为什么能藏这么久
 
