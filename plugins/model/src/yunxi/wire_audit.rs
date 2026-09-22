@@ -96,7 +96,7 @@ pub(super) fn ddl() -> String {
 /// 太长会把日志刷成一片正文，而那是另一种没人看。
 pub(super) const UNKNOWN_SAMPLE_CHARS: usize = 120;
 
-pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 7] = [
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS known_instructions TEXT[] NOT NULL DEFAULT '{}'",
     // 老行没有这一列的内容，而**这是对的**：那些行写下的那一刻没人问过
     // "这一轮走的是哪条路"，事后也补不出来。空数组的含义是"这一格没有读数"，
@@ -108,6 +108,17 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
     // 2026-09-21 想量"每个事件问过模型没有"时，两本账各自都不知道对方说的是哪一轮，
     // 只能靠时间戳猜。老行是 NULL（那时没记过），**不许当成"没调过"**。
     "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS event_id UUID",
+    // **第 4 步"主动回忆率"的两格**（协议 §2 的验收数）。
+    //
+    // 分母 = 这次请求声明了哪些工具（含不含 `memory.search`）；
+    // 分子 = 这次响应真的调了哪些。此前分子只有日志里的**条数**、
+    // 分母压根没有——于是"她本来可以查记忆的回合有多少、其中几次真的查了"
+    // 两件事都数不出来（§9.107 量到：一天 4 个带工具的回复回合、主动回忆 0 次）。
+    //
+    // **空数组 = 这一格没有读数，不是"一个工具都没声明"**：老行（加列之前写的）
+    // 就是这样，判据那边按"不知道"处理。这一点与 `turn_paths` 同一口径。
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tools_offered TEXT[] NOT NULL DEFAULT '{}'",
+    "ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tool_calls TEXT[] NOT NULL DEFAULT '{}'",
 ];
 
 /// 保留期清理用的时间索引，以及"按用途看变化"的索引。
@@ -634,6 +645,32 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
 }
 
 /// 落一条审计。调用方负责 best-effort。
+/// **把"这一轮声明了哪些工具、真的调了哪些"回填到那一行审计上**（第 4 步的验收数）。
+///
+/// 为什么是回填而不是写在 `append` 里：`append` 跑在**请求发出之前**
+/// （那时才取得到报文），而"调了哪些"要等响应回来。两格合起来才是那个比例的分子分母，
+/// 所以由调用方在拿到响应之后一次写回——与 shadow 读数回填 `shadow_decision`
+/// 是同一个形状。
+///
+/// 写 0 行不是错误：没有审计行（老版本、或审计 best-effort 失败过）时如实返回 0，
+/// 调用方只记一条 warn。**不许把它变成"这一轮没声明工具"**——空数组的含义是没有读数。
+pub(super) async fn record_tool_usage(
+    pool: &PgPool,
+    event_id: Uuid,
+    offered: &[String],
+    called: &[String],
+) -> Result<u64, sqlx_core::error::Error> {
+    let outcome = query(&format!(
+        "UPDATE {TABLE} SET tools_offered = $2, tool_calls = $3 WHERE event_id = $1"
+    ))
+    .bind(event_id)
+    .bind(offered.to_vec())
+    .bind(called.to_vec())
+    .execute(pool)
+    .await?;
+    Ok(outcome.rows_affected())
+}
+
 pub(super) async fn append(
     pool: &PgPool,
     occurred_at: DateTime<Utc>,
@@ -905,7 +942,8 @@ mod tests {
                 let row = query(
                     "SELECT fingerprint, message_count, system_count, user_count, \
                      persona_present, persona_bytes, known_instructions, \
-                     unknown_system_count, unknown_system_bytes, event_id \
+                     unknown_system_count, unknown_system_bytes, event_id, \
+                     tools_offered, tool_calls \
                      FROM yunxi_wire_audits WHERE purpose = $1",
                 )
                 .bind(purpose.clone())
@@ -940,6 +978,55 @@ mod tests {
                     row.get::<i32, _>("unknown_system_bytes") as usize,
                     unregistered.len(),
                     "未识别字节要如实落库"
+                );
+
+                // **第 4 步的验收数要落库**（`主动回忆率`）：请求声明了哪些工具、
+                // 响应真的调了哪些。写入发生在响应回来之后（`record_tool_usage` 回填），
+                // 所以这里先断言"还没回填时是空数组"（= 没有读数，不是"没声明工具"），
+                // 再回填、再读回来。
+                //
+                // 变异（两条都要跑）：
+                // ① `record_tool_usage` 里把 `$2`/`$3` 绑反 ⇒ 第 2/3 条断言红；
+                // ② `append` 里把这两列的默认值写成 `'{"none"}'` ⇒ 第 1 条断言红。
+                assert!(
+                    row.get::<Vec<String>, _>("tools_offered").is_empty(),
+                    "还没回填时是空数组 = 这一格没有读数，不许写成『一个工具都没声明』"
+                );
+                assert_eq!(
+                    super::record_tool_usage(
+                        &pool,
+                        event_id,
+                        &["memory.search".to_owned(), "sticker.list".to_owned()],
+                        &["sticker.list".to_owned()],
+                    )
+                    .await
+                    .expect("回填工具用量"),
+                    1,
+                    "这一轮那一行要被更新"
+                );
+                let usage = query(
+                    "SELECT tools_offered, tool_calls FROM yunxi_wire_audits WHERE purpose = $1",
+                )
+                .bind(purpose.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("读回工具用量");
+                assert_eq!(
+                    usage.get::<Vec<String>, _>("tools_offered"),
+                    vec!["memory.search".to_owned(), "sticker.list".to_owned()],
+                    "分母：声明了哪些工具，按顺序原样落库"
+                );
+                assert_eq!(
+                    usage.get::<Vec<String>, _>("tool_calls"),
+                    vec!["sticker.list".to_owned()],
+                    "分子：真的调了哪些（这一轮没调记忆检索）"
+                );
+                assert_eq!(
+                    super::record_tool_usage(&pool, Uuid::new_v4(), &[], &[])
+                        .await
+                        .expect("回填一个不存在的 event_id"),
+                    0,
+                    "没有那一行就老实返回 0，不许当成『这一轮没声明工具』"
                 );
 
                 // 保留期 0 = 不清理。

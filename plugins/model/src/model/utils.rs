@@ -444,6 +444,24 @@ pub(crate) fn called_tool_names(calls: &[NativeToolCall]) -> String {
         .join("+")
 }
 
+/// **这次请求声明了哪些工具**（名字，按声明顺序）——第 4 步"主动回忆率"的分母，
+/// 也是落库那一格的内容。
+///
+/// 与 `offered_memory_search` 共用同一条遍历规则（`tools[].function.name`）：
+/// 分两处写迟早会漂开，而"分母算的是哪个字段"漂开的症状是比例整体偏大或偏小、
+/// 却没有任何东西报错。
+#[must_use]
+pub(crate) fn declared_tool_names(specs: &[Value]) -> Vec<String> {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            spec.pointer("/function/name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 pub(crate) struct ModelPayload {
     /// 助手正文（工具轮次通常为空串）。
     pub(crate) content: String,
@@ -4912,15 +4930,15 @@ mod tests {
         MODEL_CLIENT, MessageUnderstanding, NativeToolCall, NativeToolCallDelta, Roles,
         VisionImage, append_stream_delta, apply_thinking_mode, assistant_tool_calls_wire,
         build_model_messages, build_responses_input, build_responses_request_body,
-        called_tool_names, compression_cutoff, extract_message_tool_calls, extract_stream_delta,
-        finalize_native_tool_calls, format_plain_style_context, group_system_prompt,
-        is_group_admin_command, is_help_command, is_private_only_command, is_restricted_command,
-        likely_requires_tool_protocol, limit_memory_size, model_attempt_count,
-        neutralize_line_speaker_markers, neutralize_protocol_markers, offered_memory_search,
-        parse_stream_line, plain_reply_plan, plain_reply_plan_for_host, private_user_message,
-        read_model_payload, reply_action_tool_requested, requests_call_to_speaker,
-        sanitize_scheduled_output, should_repair_empty_reply, stream_idle_timeout,
-        tool_result_wire, with_reference_context,
+        called_tool_names, compression_cutoff, declared_tool_names, extract_message_tool_calls,
+        extract_stream_delta, finalize_native_tool_calls, format_plain_style_context,
+        group_system_prompt, is_group_admin_command, is_help_command, is_private_only_command,
+        is_restricted_command, likely_requires_tool_protocol, limit_memory_size,
+        model_attempt_count, neutralize_line_speaker_markers, neutralize_protocol_markers,
+        offered_memory_search, parse_stream_line, plain_reply_plan, plain_reply_plan_for_host,
+        private_user_message, read_model_payload, reply_action_tool_requested,
+        requests_call_to_speaker, sanitize_scheduled_output, should_repair_empty_reply,
+        stream_idle_timeout, tool_result_wire, with_reference_context,
     };
     use super::{is_group_paused, set_group_paused};
 
@@ -4955,6 +4973,19 @@ mod tests {
             !offered_memory_search(&json!({"messages": []})),
             "没有 `tools` 字段 = 这一轮压根没声明工具（不是『判不了』）"
         );
+        // **落库那一格用的是同一个遍历规则**（不是另一份实现）：
+        // 两份实现漂开的症状是"分母算的字段与日志里的不是同一个"，而它不会报错。
+        assert_eq!(
+            declared_tool_names(
+                &declared(&["memory.search", "sticker.list"])["tools"]
+                    .as_array()
+                    .expect("夹具是数组")
+                    .clone()
+            ),
+            vec!["memory.search".to_owned(), "sticker.list".to_owned()],
+            "按声明顺序取名字"
+        );
+        assert!(declared_tool_names(&[]).is_empty(), "没声明就是空");
 
         let call = |name: &str| NativeToolCall {
             id: "call-1".to_owned(),

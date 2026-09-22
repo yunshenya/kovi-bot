@@ -8084,6 +8084,34 @@ impl ModelBackend for KoviModelBackend {
                                 tool_calls,
                                 ..
                             }) => {
+                                // **第 4 步的验收数落库**（`主动回忆率`）：这一轮声明了
+                                // 哪些工具、真的调了哪些，回填到本轮的审计行上。
+                                // 这里三样东西同时在手上：`tool_specs`（声明）、
+                                // `tool_calls`（调用）、`input.event.id()`（哪一轮）——
+                                // 别处都凑不齐。best-effort：审计是旁路，写不成只 warn。
+                                let offered = crate::model::utils::declared_tool_names(tool_specs);
+                                let called: Vec<String> =
+                                    tool_calls.iter().map(|call| call.name.clone()).collect();
+                                match crate::yunxi::database::pool_ref() {
+                                    Some(audit_pool) => {
+                                        if let Err(error) =
+                                            crate::yunxi::wire_audit::record_tool_usage(
+                                                audit_pool,
+                                                input.event.id().into_uuid(),
+                                                &offered,
+                                                &called,
+                                            )
+                                            .await
+                                        {
+                                            kovi::log::warn!(
+                                                "工具用量回填失败（不影响本轮）: {error}"
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        kovi::log::warn!("工具用量回填跳过：数据库连接池尚未初始化")
+                                    }
+                                }
                                 native_tool_calls = tool_calls;
                                 Some(BotMemory {
                                     role: Roles::Assistant,
