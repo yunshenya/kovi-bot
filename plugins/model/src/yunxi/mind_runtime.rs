@@ -2318,7 +2318,20 @@ impl MindRuntime {
         };
         input.validate()?;
         drop(barrier);
-        Ok(input.should_reflect().then_some(input))
+        // **跳过时把三条判据打出来**（只增日志，§9.162 那条链要这一格）：
+        // "反思没跑"有多种原因，而它们在日志里长得一样。
+        // **点名类型**：`ci-check-wired.sh` 按"有没有别的模块引用这个名字"记账，
+        // 只读字段不算引用——而往基线里塞一笔不如让它真的被引到（§9.170）。
+        let worth: yunxi_core::ReflectionWorthiness = input.reflection_worthiness();
+        if !worth.worth_it() {
+            kovi::log::info!(
+                "Yunxi Mind reflection not worth it: 高显著度={} 未结之事={} 该反思的trigger={} scope={scope:?}",
+                worth.high_salience,
+                worth.unresolved,
+                worth.urgent_trigger,
+            );
+        }
+        Ok(worth.worth_it().then_some(input))
     }
 
     async fn process_reflection(&self, input: ReflectionInput) -> anyhow::Result<()> {

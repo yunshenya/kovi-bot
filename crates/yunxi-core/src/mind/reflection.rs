@@ -146,22 +146,51 @@ impl ReflectionInput {
         Ok(())
     }
 
+    /// **这一轮为什么值得（或不值得）反思**——三条判据各自的取值。
+    ///
+    /// 抽出来的理由只有一个：`should_reflect` 与**日志**要读同一份判据。
+    /// 2026-09-23 加：真机上"反思没跑"有几种完全不同的原因（没有高显著度事件 /
+    /// 手上没有未结之事 / trigger 不是那四种），而它们在日志里长得一样——
+    /// 只有把三条分别打出来，才能判断"她手上有多少未结之事"（§9.162 那条链的关键一格）。
     #[must_use]
-    pub fn should_reflect(&self) -> bool {
-        let high_salience = self.recent_events.iter().any(|event| event.salience >= 0.7);
-        let unresolved = !self.mind.open_questions().is_empty()
-            || !self.mind.agenda().is_empty()
-            || !self.open_loop_summaries.is_empty()
-            || !self.goal_summaries.is_empty();
-        high_salience
-            || unresolved
-            || matches!(
+    pub fn reflection_worthiness(&self) -> ReflectionWorthiness {
+        ReflectionWorthiness {
+            high_salience: self.recent_events.iter().any(|event| event.salience >= 0.7),
+            unresolved: !self.mind.open_questions().is_empty()
+                || !self.mind.agenda().is_empty()
+                || !self.open_loop_summaries.is_empty()
+                || !self.goal_summaries.is_empty(),
+            urgent_trigger: matches!(
                 self.trigger,
                 ReflectionTrigger::HighSalienceEvent
                     | ReflectionTrigger::MemoryPressure
                     | ReflectionTrigger::AgendaPressure
                     | ReflectionTrigger::DayBoundary
-            )
+            ),
+        }
+    }
+
+    #[must_use]
+    pub fn should_reflect(&self) -> bool {
+        self.reflection_worthiness().worth_it()
+    }
+}
+
+/// 三条判据的取值（见 [`ReflectionInput::reflection_worthiness`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflectionWorthiness {
+    /// 窗口里有高显著度事件（≥0.7）。
+    pub high_salience: bool,
+    /// 手上有未结之事：开放问题 / 议程 / 未结线索 / 活跃目标。
+    pub unresolved: bool,
+    /// trigger 本身就该反思（高显著度事件 / 记忆压力 / 议程压力 / 日界）。
+    pub urgent_trigger: bool,
+}
+
+impl ReflectionWorthiness {
+    #[must_use]
+    pub const fn worth_it(self) -> bool {
+        self.high_salience || self.unresolved || self.urgent_trigger
     }
 }
 

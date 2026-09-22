@@ -162,7 +162,7 @@ pub use open_question::{OpenQuestion, OpenQuestionId, OpenQuestionStatus};
 pub use preference::{Preference, PreferenceId, PreferenceSource};
 pub use reflection::{
     ReflectionDepth, ReflectionEvent, ReflectionInput, ReflectionMemory, ReflectionProposal,
-    ReflectionQueue, ReflectionQueueConfig, ReflectionTrigger,
+    ReflectionQueue, ReflectionQueueConfig, ReflectionTrigger, ReflectionWorthiness,
 };
 pub use relevance::{MAX_LEXICAL_TERMS, explicitly_opposes, lexical_relevance, lexical_terms};
 pub use self_evidence::{
