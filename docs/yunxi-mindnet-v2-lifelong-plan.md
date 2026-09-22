@@ -1601,11 +1601,17 @@ ALTER TABLE yunxi_wire_audits ADD COLUMN IF NOT EXISTS tool_calls    TEXT[] NOT 
 于是"主动回忆率"现在是一句 SQL：
 
 ```sql
-SELECT count(*) FILTER (WHERE 'memory.search' = ANY(tool_calls))
-       AS 主动回忆, count(*) FILTER (WHERE 'memory.search' = ANY(tools_offered))
-       AS 有工具可用
+SELECT count(*) FILTER (WHERE 'memory_search' = ANY(tool_calls))          AS 主动回忆,
+       count(*) FILTER (WHERE 'memory_search' = ANY(tools_offered))       AS 有工具可用
   FROM yunxi_wire_audits WHERE occurred_at > now() - interval '7 days';
 ```
+
+**注意是下划线形式**（`memory_search`，不是 `memory.search`）：provider 不收带点的
+函数名，声明前统一由 `wire_tool_name` 把点换成下划线。我第一版按 native 形式写，
+于是分母永远匹配不上、读数恒 0——**而它长得就像"她从不主动回忆"**。
+这个洞是上线几分钟后第一行真机数据当场打出来的：那一行声明的 22 个工具里
+明明有 `memory_search`（`95bd63f` 修，比较串改成走生产那个映射函数，
+用例改用真机上的名字形状，并加了一条"native 形式不算命中"的反例）。
 
 #### 没做的（如实记）
 
@@ -1674,6 +1680,63 @@ let memories = match (target, PeerContext::from_runtime()) {
 **没做的**：检索管线（词面索引/融合/深度候选/reranker）仍然一行没写——
 §9.4 已经量过，融合与 reranker 需要标注集，今天没有，改了无法证伪。
 下一步按文档的依赖，是等那两格的第一批真机数据（需要一个带工具的回复回合）。
+
+---
+
+### 9.109 第一行真机数据就把我自己的读数打穿了（2026-09-22 17:31）
+
+`59f92ca` 发布后第一个带工具的回复回合落在 17:31，回填了第一行：
+
+```
+17:31  声明 22 个工具  调用：（无）
+```
+
+**而 22 个里面没有我以为的那个名字。** 真实声明的形状是：
+
+```
+time_now, time_resolve, web_search, web_fetch, news_search, weather_current, …,
+call_start, memory_search, memory_remember, reminder_create, …（共 22 个）
+```
+
+下划线，不是点号。
+
+#### 洞在哪：我把两个名字空间当成了一个
+
+`wire_tool_name`（`tool_access.rs`）的文档写得很明白：**provider 不收带点的函数名**，
+所以声明前把点换下划线（`memory.search` → `memory_search`），执行前再精确反查回来。
+也就是说：
+
+| 空间 | 形状 | 用在哪 |
+|---|---|---|
+| native / 规范 | `memory.search` | 代码里的工具表、日志里那份人读的清单 |
+| **wire** | `memory_search` | **请求 `tools[].function.name`、响应 `tool_calls[].name`** |
+
+我建的读数里，分母拿 `memory.search` 去比 `tools_offered`，而后者是 wire 形式
+⇒ **永远匹配不上**，读数恒定 **0 / N**。而它读起来就是"她有工具可用、一次都没查"
+——一个**看起来完全合理、方向也符合预期**的假结论（§9.88 早就写过"今天 0 次"，
+于是没有任何东西提示我它错了）。
+
+#### 为什么这么快就抓到了
+
+因为这一步刻意先建了**生产者**（§9.107）：没有那一行落库，这个洞会一直藏在
+"日志里数不出来"的状态里；有了它，第一行就现形了。
+**"先让它有读数"的价值在这一轮兑现了一次**——它抓的是读数自己。
+
+#### 修法（`95bd63f`，已发布）
+
+- 比较串不再手写：走生产那一个映射函数 `wire_tool_name("memory.search")`，
+  映射改了它跟着改；
+- 用例改用**真机上的名字形状**（`memory_search` / `sticker_list` / `relation_lookup`），
+  并加一条反例：**native 形式不算命中**——认了就等于把一条永不成立的声明当成
+  "她可以查"；
+- 文档里那句 SQL 也改成下划线形式。
+- 变异：退回点号形式 ⇒ **红** ✓。
+
+#### 教训（与这条线反复栽的那一族同形，但这次是我自己）
+
+**建读数时，"两侧比的是不是同一个名字空间"要当成判据的一部分来验**——
+就像"两次观测是不是同一份代码"一样。而它的症状是**读数看起来完全正常**：
+0 是个合法值，方向还符合既有认知。
 
 ---
 
