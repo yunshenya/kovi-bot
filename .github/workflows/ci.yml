@@ -194,6 +194,10 @@ jobs:
           ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading \
             cargo test -p model --lib --locked \
             yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading -- --ignored --exact
+          # 第 4 步的召回读数（§9.114）：`NULL`（没测）与 `0`（测了没有）必须分得开。
+          ./scripts/ci-assert-tests-ran.sh yunxi::decision_shadow_ask::tests::the_recall_probe_writes_zero_but_leaves_untested_alone \
+            cargo test -p model --lib --locked \
+            yunxi::decision_shadow_ask::tests::the_recall_probe_writes_zero_but_leaves_untested_alone -- --ignored --exact
 
       # 人物档案那条路：纯文本召回**带不上**滑出最近窗口的稳定事实，档案查询带得上，
       # 而且达到保护阈值的那条不会被保留期清掉（台账 §18）。

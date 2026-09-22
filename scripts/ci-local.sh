@@ -89,6 +89,7 @@ else
   sticker_library::tests::configured_library_renders_a_sendable_image_segment
   yunxi::affect_store::tests::postgres_affect_store_round_trips_state
   yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading
+  yunxi::decision_shadow_ask::tests::the_recall_probe_writes_zero_but_leaves_untested_alone
   yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column
   yunxi::delivery_ledger::tests::postgres_concurrent_changed_envelopes_have_one_acquirer_and_one_conflict
   yunxi::delivery_ledger::tests::postgres_concurrent_identical_key_has_one_acquirer_and_one_replay_barrier
