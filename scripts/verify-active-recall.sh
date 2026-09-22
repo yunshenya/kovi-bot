@@ -94,6 +94,23 @@ q "SELECT
   GROUP BY 1 ORDER BY 2 DESC;"
 
 echo
+echo "--- 从'一条消息来了'到'她本可以主动回忆'，一路剩多少 ---"
+# **这一步量化的是结构性天花板**（§9.111）：`memory.search` 只在"这一轮进了工具通道"
+# 时才下发，而工具通道的入口是 `tool_protocol_authorized_for_turn`（要求 tool_intent，
+# 而那是一句对用户文本的关键词启发式）。所以这三个数从大到小，最后一格才是
+# "她本来可以主动回忆"的回合数——它解释了为什么"主动回忆率"天然接近 0。
+q "SELECT
+     (SELECT count(*) FROM yunxi_turn_replays
+       WHERE occurred_at > now() - interval '$window' AND event_id IS NOT NULL)        AS 有键回合,
+     (SELECT count(*) FROM yunxi_turn_replays
+       WHERE occurred_at > now() - interval '$window' AND event_id IS NOT NULL
+         AND model_consulted)                                                          AS 其中问过模型,
+     (SELECT count(*) FROM yunxi_wire_audits
+       WHERE occurred_at > now() - interval '$window')                                 AS 审计行,
+     (SELECT count(*) FROM yunxi_wire_audits
+       WHERE occurred_at > now() - interval '$window' AND tools_offered <> '{}')      AS 其中带工具;"
+
+echo
 echo "--- 最近几行有工具声明的请求 ---"
 q "SELECT to_char(occurred_at,'MM-DD HH24:MI'), purpose,
           array_length(tools_offered,1),
