@@ -1962,7 +1962,18 @@ fn likely_requires_controlled_tool(input, allow_tool_call) -> bool {
 生产那条路（`search_memory`）是从 `ToolExecutionContext.subject_id` 拿的，
 而那个上下文由 `tool_context_for(...)` 组装，**是 async 的**（要查身份映射）。
 
-⇒ 所以生产者不能"就地拿 target"，必须**在任务里 await**——
+**这一条已经查到根上了**（2026-09-22 晚），完整调用链是：
+
+```
+event.conversation_id（Core 的 UUID）
+  → identities.qq_external_conversations_for_id(id).await      ← **异步身份查表**（约束所在）
+  → external_id（"group:30" / "direct:10:20"）
+  → parse_qq_conversation(external_id, kind)                    ← 同步（已存在）
+  → QqConversation::{Group{group_id}, Private{user_id}}
+  → PeerTarget::{Group(..), User(..)}
+```
+
+⇒ 生产者不能"就地拿 target"，必须**在任务里 await** 那条身份查表——
 这把它推到了下面的约束二。
 
 #### 约束二：闸门钩子是同步的，而 `input` 是借来的
@@ -1985,6 +1996,20 @@ target 留到任务里 await 出来。**不能**把 `input` 借进任务。
 4. 用例：真库那条断言 `0` 与 `>0` 两种落库 + 变异（把 `WHERE event_id` 去掉 ⇒ 红）；
 5. 排班：这一格与 `spawn_ask` 是**同一个钩子上的两条路**，令牌桶不共用——
    提问有预算、召回探测**没有**（每条被挡下的消息都测），所以它的成本要写在配置注释里。
+
+#### 完整的落地调用链（下一轮照抄即可）
+
+```rust
+// 闸门钩子里（同步）：只拷 owned 的东西
+let event_id = input.event.id();               // Copy
+let text = current_message_text(input);        // Option<String> ⇒ owned
+kovi::tokio::spawn(async move { note_recall_probe(event_id, text).await });
+
+// 任务里（异步）：
+//   conversation_id → external_id（身份查表）→ parse_qq_conversation → PeerTarget
+//   → PeerContext::recall_filtered(target, &text, 8, &[], None) → 命中数
+//   → UPDATE yunxi_turn_replays SET recall_hits = $2 WHERE event_id = $1
+```
 
 **没做的**：这一轮**没有写任何代码**（只有上面的接口勘察）。原因如实说：
 两个约束都指向"要先定接口再动手"，而在没想清 `target` 从哪来之前写下去，
