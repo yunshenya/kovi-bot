@@ -22,11 +22,28 @@
 # （人名、数字、专名的形状）。高频字串（"一个人""今天"）一律排除——它们正是
 # §9.113 那个代理为什么会全命中的原因。
 #
-# 用法: scripts/verify-memory-citation.sh [轮数] [窗口]
+# # 出标签（第 4 步路线图的入口，§9.128）
+#
+# `--emit-labels <文件>` 会把逐条判定追加成 TSV：
+#
+#   turn_id <TAB> memory_id <TAB> used <TAB> 来源
+#
+# 其中 `used=1` 只给"该轮自己那批"里命中特征词的记忆；`used=0` 只给**对照那批**里
+# 命中同一批特征词的记忆（同形状、但没有"这一轮"的关系 ⇒ 天然负样本）。
+# 两者都来自同一条判据，所以正负样本的口径是一致的。
+#
+# **只写不透明键**（turn_id / memory_id）与 0/1，**不写任何正文**：
+# 语料与记忆正文都留在库里，标签文件可以随便放。
+#
+# 用法: scripts/verify-memory-citation.sh [轮数] [窗口] [--emit-labels <文件>]
 set -euo pipefail
 
 turns="${1:-8}"
 window="${2:-24 hours}"
+labels_path=""
+if [ "${3:-}" = "--emit-labels" ]; then
+  labels_path="${4:?--emit-labels 需要一个文件路径}"
+fi
 
 host="${KOVI_VERIFY_HOST:-}"
 port="${KOVI_VERIFY_PORT:-22}"
@@ -51,7 +68,11 @@ SELECT json_build_object(
          'reply', d.reply,
          'own', (SELECT coalesce(json_agg(m.content), '[]'::json)
                    FROM yunxi_memories m
-                  WHERE m.id = ANY(a.memory_ids))
+                  WHERE m.id = ANY(a.memory_ids)),
+         -- 出标签要用**键**（不透明，可落盘）；正文只用于算特征词。
+         'own_ids', (SELECT coalesce(json_agg(json_build_array(m.id::text, m.content)), '[]'::json)
+                       FROM yunxi_memories m
+                      WHERE m.id = ANY(a.memory_ids))
        )::text
   FROM yunxi_wire_audits a
   JOIN yunxi_dialogue_samples d ON d.turn_id = a.event_id::text
@@ -75,7 +96,7 @@ if [ -z "$rows" ]; then
 fi
 
 # 算观测与对照（Python 里做：需要词频，SQL 做不干净）。
-KOVI_ROWS="$rows" python3 - <<'PY'
+KOVI_ROWS="$rows" KOVI_LABELS="$labels_path" python3 - <<'PY'
 import json, os, re, sys
 from collections import Counter
 
@@ -124,6 +145,31 @@ for i, row in enumerate(rows):
 
 print()
 print(f"合计：观测 {obs_total} 条命中 / 对照 {ctrl_total} 条命中（{len(rows)} 轮）")
+
+# **出标签**（§9.128 那条慢路的入口）：逐条记忆给 0/1。
+labels_path = os.environ.get("KOVI_LABELS", "")
+if labels_path:
+    written = positives = negatives = 0
+    with open(labels_path, "a", encoding="utf-8") as handle:
+        for i, row in enumerate(rows):
+            control = rows[(i + 1) % len(rows)]["own"]
+            mine = distinctive(row["reply"])
+            for mid, content, source in (
+                *[(mid, content, "own") for mid, content in row["own_ids"]],
+                *[(mid, content, "control") for mid, content in rows[(i + 1) % len(rows)]["own_ids"]],
+            ):
+                hit = 1 if (mine & grams(content)) else 0
+                # 只看"命中且属于该轮自己那批"当正样本；命中且属于对照那批当负样本。
+                if source == "own" and hit:
+                    used, positives = 1, positives + 1
+                elif source == "control" and hit:
+                    used, negatives = 0, negatives + 1
+                else:
+                    continue
+                handle.write(f"{row['turn']}\t{mid}\t{used}\t{source}\n")
+                written += 1
+    print(f"标签已追加：{written} 行（正 {positives} / 负 {negatives}）→ {labels_path}")
+
 if obs_total > ctrl_total:
     print("判读：**观测高于对照** ⇒ 有证据说明她用上了注入的记忆（继续攒样本看稳定性）。")
 elif obs_total == ctrl_total:
