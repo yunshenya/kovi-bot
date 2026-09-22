@@ -8132,34 +8132,6 @@ impl ModelBackend for KoviModelBackend {
                                 tool_calls,
                                 ..
                             }) => {
-                                // **第 4 步的验收数落库**（`主动回忆率`）：这一轮声明了
-                                // 哪些工具、真的调了哪些，回填到本轮的审计行上。
-                                // 这里三样东西同时在手上：`tool_specs`（声明）、
-                                // `tool_calls`（调用）、`input.event.id()`（哪一轮）——
-                                // 别处都凑不齐。best-effort：审计是旁路，写不成只 warn。
-                                let offered = crate::model::utils::declared_tool_names(tool_specs);
-                                let called: Vec<String> =
-                                    tool_calls.iter().map(|call| call.name.clone()).collect();
-                                match crate::yunxi::database::pool_ref() {
-                                    Some(audit_pool) => {
-                                        if let Err(error) =
-                                            crate::yunxi::wire_audit::record_tool_usage(
-                                                audit_pool,
-                                                input.event.id().into_uuid(),
-                                                &offered,
-                                                &called,
-                                            )
-                                            .await
-                                        {
-                                            kovi::log::warn!(
-                                                "工具用量回填失败（不影响本轮）: {error}"
-                                            );
-                                        }
-                                    }
-                                    None => {
-                                        kovi::log::warn!("工具用量回填跳过：数据库连接池尚未初始化")
-                                    }
-                                }
                                 native_tool_calls = tool_calls;
                                 Some(BotMemory {
                                     role: Roles::Assistant,
@@ -8226,6 +8198,38 @@ impl ModelBackend for KoviModelBackend {
                     )
                     .await
                 };
+                // **两个原生工具分支共用的回填**（§9.126 的修法）。
+                //
+                // 原来这段只写在 `complete_with_native_tools` 那一支里，而"单独下发一个
+                // 只读工具"（关系 / 记忆）走的是 `..._and_plain_style` 那一支——于是那一路
+                // 声明了什么、调了什么**永远不会进审计**，`主动回忆率` 的分母静默漏掉它。
+                // 症状是"这条路好像没开/人口很小"，与真相相反。
+                //
+                // 放在分支**之外**：链上那两个原生分支都以 `native_tool_specs.is_some()`
+                // 为前提，其余分支只可能在它为 `None` 时到达 ⇒ 用这一个判据当门，
+                // **以后再加分支也不存在"忘了调"**。
+                if let Some(specs) = native_tool_specs.as_ref() {
+                    let offered = crate::model::utils::declared_tool_names(specs);
+                    let called: Vec<String> = native_tool_calls
+                        .iter()
+                        .map(|call| call.name.clone())
+                        .collect();
+                    match crate::yunxi::database::pool_ref() {
+                        Some(audit_pool) => {
+                            if let Err(error) = crate::yunxi::wire_audit::record_tool_usage(
+                                audit_pool,
+                                input.event.id().into_uuid(),
+                                &offered,
+                                &called,
+                            )
+                            .await
+                            {
+                                kovi::log::warn!("工具用量回填失败（不影响本轮）: {error}");
+                            }
+                        }
+                        None => kovi::log::warn!("工具用量回填跳过：数据库连接池尚未初始化"),
+                    }
+                }
                 match completion {
                     Some(response)
                         if crate::model::utils::vision_failure_detail(&response.content)
