@@ -3165,10 +3165,13 @@ async fn search_memory(
     let window_days = lookup
         .since_days
         .map_or(max_age_days, |days| days.min(max_age_days));
-    let memories = match (
-        target,
-        crate::yunxi::peer_context::PeerContext::from_runtime(),
-    ) {
+    let peer = crate::yunxi::peer_context::PeerContext::from_runtime();
+    // **查不了就报错，不许静默返回空**（§9.107）：空结果的含义是"库里没有"，
+    // 模型据此会停止追问；而"没接上"必须让它看见。
+    if let Some(reason) = memory_lookup_blocker(context, peer.is_some()) {
+        return Err(anyhow!("记忆检索用不了：{reason}——这不是『库里没有』"));
+    }
+    let memories = match (target, peer) {
         (Some(target), Some(peer)) => {
             let query_text = lookup.keywords.join(" ");
             // 类别与重要度下限**推给 Core 的查询**，不再召回之后再筛：候选窗口是先截断
@@ -4810,6 +4813,26 @@ fn format_core_memory_results(memories: &[yunxi_core::Memory]) -> String {
 }
 
 /// 旧版 `context` 字符串 → Core 的作用域目标（与 `model::utils` 里那份同口径）。
+/// **这一轮到底能不能查记忆**——把"查不到"与"查不了"分开（§9.107）。
+///
+/// 为什么要有它：`search_memory` 原来在作用域解析不出来、或检索上下文未就绪时
+/// 直接返回**空字符串**。模型看到空结果会合理地得出"库里没有相关的记忆"，
+/// 而真相是**这条路根本没法走**——两种情形在输出上一模一样，而它们的处置完全不同
+/// （一个是修接线，一个是确实没有）。这正是本仓库反复栽的那一类：
+/// "没触发"与"触发了但丢了"分不开。
+///
+/// 返回 `None` = 可以查；`Some(原因)` = 查不了，调用方把它变成**错误**而不是空结果。
+#[must_use]
+fn memory_lookup_blocker(context: &str, peer_ready: bool) -> Option<&'static str> {
+    if !context.starts_with("group") && !context.starts_with("private") {
+        return Some("这一轮的会话作用域既不是群也不是私聊，解析不出检索目标");
+    }
+    if !peer_ready {
+        return Some("检索上下文（PeerContext）未就绪");
+    }
+    None
+}
+
 fn peer_target_for_lookup(
     context: &str,
     subject_id: i64,
@@ -5003,8 +5026,39 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{memory_search_schema, sticker_list_reply};
+    use super::{memory_lookup_blocker, memory_search_schema, sticker_list_reply};
     use yunxi_core::{MAX_MEMORY_IMPORTANCE, MemoryKind};
+
+    /// **"查不到"与"查不了"必须分得开**（第 4 步的记忆检索路径）。
+    ///
+    /// 原来作用域解析不出来、或检索上下文未就绪时，`memory.search` 返回**空字符串**——
+    /// 模型会据此得出"库里没有"，而真相是这条路压根没法走。这条用例钉住三态。
+    ///
+    /// 变异（三条都要跑）：
+    /// ① 把 `!peer_ready` 那一支删掉 ⇒ 第 3 条断言红；
+    /// ② 未知作用域那支返回 `None`（当成能查）⇒ 第 1 条断言红；
+    /// ③ 把 `group`/`private` 的前缀判据对调 ⇒ 第 2 条断言红（群聊被当成查不了）。
+    #[test]
+    fn memory_lookup_distinguishes_cannot_look_up_from_found_nothing() {
+        assert_eq!(
+            memory_lookup_blocker("group:123", true),
+            None,
+            "群聊 + 上下文就绪 ⇒ 可以查"
+        );
+        assert_eq!(memory_lookup_blocker("private:456", true), None, "私聊同理");
+        assert!(
+            memory_lookup_blocker("group:123", false).is_some(),
+            "上下文没就绪 ⇒ 查不了（不是『没找到』）"
+        );
+        assert!(
+            memory_lookup_blocker("unlabeled", true).is_some(),
+            "作用域解析不出来 ⇒ 查不了"
+        );
+        assert!(
+            memory_lookup_blocker("unlabeled", false).is_some(),
+            "两个都不满足也照样是查不了"
+        );
+    }
 
     /// `memory.search` 能问什么由 Core 决定：类别是 Core 的穷举表、重要度是 Core 的刻度
     /// （审计 A8）。
