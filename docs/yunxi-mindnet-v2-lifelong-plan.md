@@ -1324,6 +1324,53 @@ ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_rule TEXT
 
 ---
 
+### 9.104 第一次推送就被 CI 打回来：我的本地清单是子集（2026-09-22）
+
+用户要求推 GitHub，推完 CI 红了——**红在我本地从来没跑过的那一步**上。
+
+#### 红在哪、为什么本地是绿的
+
+```
+Run Yunxi Core store integration tests
+  identity_store::tests::postgres_person_erasure_spares_another_persons_direct_conversation
+  42P01: relation "yunxi_dialogue_samples" does not exist
+```
+
+三条线索拼起来看：
+
+1. **那一步跑 28 条真库用例**，而我的本地脚本只有 3 条（`12.5/12.6/12.7`）。
+   也就是说：**我"本地全绿"这句话，一直都在说一个子集**——与 AGENTS.md §1
+   记过的那次（那张"七步表"漏掉 workflow 里第 8/9/10/11 步）是同一个病的复发。
+2. **干净库 vs 开发库**：`898f4d6` 把"按作用域删对话语料"接进擦除路径时，
+   在 `mod.rs` 的 `initialize_erasure_schemas` 里补了 `dialogue_store` 与
+   `memory_trace_store`，但 `identity_store` 的两个测试辅助**自己另有一份清单**，
+   没跟上 ⇒ 干净库上 7 条擦除用例全部 42P01；而我的开发库早就建过那张表。
+3. 所以"本地绿、CI 红"不是偶然：**清单写两份，就必然漂开**。
+
+#### 修法
+
+- **不再维护第二份清单**：`initialize_erasure_schemas` 改成 `pub(crate)`，
+  `identity_store` 测试里的 `initialize_portable_schema` 直接委托给它；
+  另外两条自带内联清单的用例也补调它一次（幂等）。
+- **新增 `scripts/ci-local.sh`**：本地跑 CI 实际跑的那一套，**用例名单从
+  `.github/workflows/ci.yml` 抽**（不手写），并且**用一个一次性的干净库**
+  （`kovi_local_ci`）跑真库那一段——正是这次红掉的那个差别。
+  名单口径写在脚本头部：只收"要 `--ignored --exact` 且要 `DATABASE_URL`"的那批；
+  另外两种形态（不带 `--ignored` 的、要 Redis 的）写明为什么不收。
+
+#### 验证
+
+- 干净库上：**修复前 19/27 → 修复后 27/27**（`Run Yunxi Core store integration tests`
+  那一步的全部用例）；
+- `scripts/ci-local.sh` 全绿：12 组步骤 + **44/44 真库门禁**；
+- 之后推 GitHub，CI 通过（同一份代码）。
+
+**没做的**：没有为了让 CI 变绿去改测试的判据——修的是"建表清单漂开"这个真因；
+也没有把 Redis 那几条塞进本地脚本（本机没有 Redis 服务，塞进去只会把"缺服务"
+报成"测试红"）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。

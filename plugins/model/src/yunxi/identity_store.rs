@@ -3054,6 +3054,11 @@ mod tests {
                     init.expect("erasure 依赖的 schema 必须建齐");
                 }
 
+                // **清单只有一处**：擦除会按作用域删到痕迹与对话语料这两张带正文的表，
+                // 而它们不在上面那份手写清单里（2026-09-22：干净库上因此 42P01，
+                // 本地开发库早建过所以一直绿）。这里补调共享辅助一次，幂等。
+                crate::yunxi::erasure_tests::initialize_erasure_schemas(&pool).await;
+
                 let suffix = (Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
                 let bot_id = 7_000_000_000_000_i64 + suffix;
                 let target_user = 1_000_000_000_000_i64 + suffix;
@@ -3145,33 +3150,17 @@ mod tests {
         PersonId, PlatformId,
     };
 
+    /// 这一组用例要的 schema。
+    ///
+    /// **委托给 `erasure_tests::initialize_erasure_schemas`，这里不再自己列清单。**
+    /// 原来这里手写了一份（identity / memory / relation / affect / open-loop / goal），
+    /// 而擦除真正会按作用域删的表比这多两张（痕迹、对话语料）。2026-09-22
+    /// 加"删对话语料"时只更新了 mod.rs 那一份，于是干净库上这一组 7 条用例
+    /// 全部 `42P01`，而本地开发库早就有那张表 ⇒ 本地一直绿。
+    /// **清单写两份必然漂开**：让第二份不存在，而不是"记得同时改两处"。
     async fn initialize_portable_schema(pool: &PgPool) -> PostgresIdentityStore {
-        let identities = PostgresIdentityStore::new(pool.clone());
-        identities
-            .initialize_schema()
-            .await
-            .expect("应初始化 identity schema");
-        PostgresMemoryStore::new(Arc::new(identities.clone()), pool.clone())
-            .initialize_schema()
-            .await
-            .expect("应初始化 memory schema");
-        PostgresRelationStore::new(pool.clone())
-            .initialize_schema()
-            .await
-            .expect("应初始化 relation schema");
-        PostgresAffectStore::new(pool.clone())
-            .initialize_schema()
-            .await
-            .expect("应初始化 affect schema");
-        PostgresOpenLoopStore::new(pool.clone())
-            .initialize_schema()
-            .await
-            .expect("应初始化 open-loop schema");
-        PostgresGoalStore::new(pool.clone())
-            .initialize_schema()
-            .await
-            .expect("应初始化 goal schema");
-        identities
+        let schema = crate::yunxi::erasure_tests::initialize_erasure_schemas(pool).await;
+        (*schema).clone()
     }
 
     async fn initialize_delivery_ledger(pool: &PgPool) {
@@ -3520,6 +3509,9 @@ mod tests {
                     .initialize_schema()
                     .await
                     .expect("应初始化 goal schema");
+                // **同上**：擦除要删的表里有两张不在上面那份手写清单里
+                //（痕迹、对话语料）——清单只维护在 `initialize_erasure_schemas` 一处。
+                crate::yunxi::erasure_tests::initialize_erasure_schemas(&pool).await;
 
                 let suffix = (Uuid::new_v4().as_u128() % 1_000_000_000) as i64;
                 let user_id = 1_000_000_000_000_i64 + suffix;

@@ -2507,7 +2507,16 @@ mod erasure_tests {
     /// 擦除会一路删到 memories / open-loops / goals / affect / relations / 世界模型，
     /// 测试库必须先把这些 schema 建齐。缺任何一张表都会在真正要验的那一步之前先报
     /// 42P01，让用例以错误的理由变红（这个坑踩过一次）。
-    async fn initialize_erasure_schemas(pool: &PgPool) -> Arc<PostgresIdentityStore> {
+    /// **擦除要用到的全部 schema，只有这一份清单。**
+    ///
+    /// `pub(crate)` 是给 `identity_store` 的用例用的：那边原本自己列了一份
+    /// （delivery ledger / open-loop / goal / affect / relation），2026-09-22
+    /// 加了"按作用域删对话语料"之后**只更新了这一份**，于是干净库上那 7 条用例
+    /// 全部报 `42P01: relation "yunxi_dialogue_samples" does not exist`
+    /// ——本地开发库早就有那张表，所以本地始终是绿的（同一个坑 2026-09-16 在
+    /// delivery ledger 上踩过一次，那次也是"本地早建过"）。
+    /// 清单写两份必然漂开；要让第二份不存在，而不是"记得同时改两处"。
+    pub(crate) async fn initialize_erasure_schemas(pool: &PgPool) -> Arc<PostgresIdentityStore> {
         let store = Arc::new(PostgresIdentityStore::new(pool.clone()));
         store
             .initialize_schema()
