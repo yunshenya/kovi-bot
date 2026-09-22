@@ -1458,11 +1458,22 @@ impl MindRuntime {
         let Some(input) = self.reflection_queue.dequeue() else {
             return false;
         };
-        if let Err(error) = self.process_reflection(input).await {
-            self.metrics
-                .reflection_failures
-                .fetch_add(1, Ordering::Relaxed);
-            kovi::log::warn!("Yunxi Mind reflection failed: {error}");
+        match self.process_reflection(input).await {
+            Err(error) => {
+                self.metrics
+                    .reflection_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                kovi::log::warn!("Yunxi Mind reflection failed: {error}");
+            }
+            // **成功也要留一行**（2026-09-23 加，§9.146/§9.147）：
+            //
+            // 原来只有失败打日志，而"成功但没东西可晋升"**一行都不打** ⇒ 修完那条
+            // 证据上限的链之后，"修好了"与"根本没轮到反思"在日志里长得一模一样。
+            // 这一行让两者分得开：有它 = 反思真的跑完了；连着几小时没有 = 节奏没到。
+            //
+            // 与 §9.147 那个修复配套：那条链修好前的判据是"失败次数降为 0"，
+            // 而"失败 0 次"也可能是"一次都没跑"——所以需要这一行来把话说完整。
+            Ok(()) => kovi::log::info!("Yunxi Mind reflection finished: 一轮反思走完了"),
         }
         true
     }
