@@ -1950,6 +1950,48 @@ fn likely_requires_controlled_tool(input, allow_tool_call) -> bool {
 
 ---
 
+### 9.114 动手建那个生产者时撞到的两个约束（2026-09-22 晚，未落地）
+
+§9.112 定的设计（在被挡下的回合上跑**生产召回**、只记不发）动手时撞到两处，
+都不是"难"，而是**必须先想清楚接口**——记在这里，免得下一轮从零再撞一遍：
+
+#### 约束一：召回需要一个"对面是谁"，而它是一次异步查表
+
+`PeerContext::recall_filtered` 的第一个参数是 `PeerTarget::Group(i64)` / `User(i64)`
+——**平台号**（群号 / QQ 号），不是 Core 的 `ConversationId`（UUID）。
+生产那条路（`search_memory`）是从 `ToolExecutionContext.subject_id` 拿的，
+而那个上下文由 `tool_context_for(...)` 组装，**是 async 的**（要查身份映射）。
+
+⇒ 所以生产者不能"就地拿 target"，必须**在任务里 await**——
+这把它推到了下面的约束二。
+
+#### 约束二：闸门钩子是同步的，而 `input` 是借来的
+
+`note_gate_blocked_turn(&self, input: &PlannerInput)` 是同步钩子，
+而 `kovi::tokio::spawn` 要 `'static`。`spawn_ask`（说话那条通道）之所以能 spawn，
+是因为它**在 spawn 之前就把要用的东西拷出来**了：`event_id`（Copy）、
+`shadow_context(...)`（owned 的 `Vec<BotMemory>`）、`rule`（`&'static str`）。
+
+⇒ 这个生产者必须照同一条路：**spawn 前**取出 `event_id` 与正文（owned），
+target 留到任务里 await 出来。**不能**把 `input` 借进任务。
+
+#### 因此下一轮的落地顺序（写死，免得又摸一遍）
+
+1. 迁移：`yunxi_turn_replays` 加 `recall_hits INTEGER`（`NULL` = 没测过，
+   **`0` = 测了、库里没有**——两者必须分得开，这是 §9.108 那条教训的同一条）；
+2. 写者：`note_recall_probe(event_id, target, text)`，跑 `recall_filtered`、
+   按 `event_id` 回填（与 shadow 读数回填 `shadow_decision` 同形）；
+3. 调用点：`note_gate_blocked_turn` 里 spawn（spawn 前只拷 `event_id` 与正文）；
+4. 用例：真库那条断言 `0` 与 `>0` 两种落库 + 变异（把 `WHERE event_id` 去掉 ⇒ 红）；
+5. 排班：这一格与 `spawn_ask` 是**同一个钩子上的两条路**，令牌桶不共用——
+   提问有预算、召回探测**没有**（每条被挡下的消息都测），所以它的成本要写在配置注释里。
+
+**没做的**：这一轮**没有写任何代码**（只有上面的接口勘察）。原因如实说：
+两个约束都指向"要先定接口再动手"，而在没想清 `target` 从哪来之前写下去，
+大概率会写成又一个"查不了却报 0"的静默读数——那正是 §9.108 刚修掉的那类。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
