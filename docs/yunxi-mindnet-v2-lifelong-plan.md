@@ -2157,6 +2157,54 @@ let query = crate::MemoryQuery::new_truncating(
 
 ---
 
+### 9.118 §9.117 的处置已执行：那一格**代码删掉**，主判据换成 `memory_injected`（2026-09-23 凌晨）
+
+§9.117 说"留着比删掉好"，**动手时被 clippy 否决了，而且它是对的**：
+
+```
+error: constant `RECALL_PROBE_LIMIT` is never used   (dead-code, -D warnings)
+```
+
+把调用注释掉、代码留着 ⇒ 三个 item 立刻变成死代码。这个仓库的规矩写得很清楚
+（`PATHS_VERSION` 那段注释里就有同一句）：**没有读者的机制是要被门禁抓的**。
+所以真正的处置是**删代码、把结论留在文档里**——档案就是"下一个人别重建它"的地方，
+代码不需要为了那句话而存在。
+
+#### 删了什么、留了什么
+
+| | |
+|---|---|
+| **删** | `spawn_recall_probe`（含闸门钩子里的调用）、`note_recall_probe`、`write_recall_hits`、`RECALL_PROBE_LIMIT`、那条真库用例、workflow 与本地脚本里的名单各一条 |
+| **留** | `yunxi_turn_replays.recall_hits` 那一列（删列＝破坏性 SQL，而它无害；老值留着当证据），以及 §9.113／§9.116／§9.117 三节的完整推理 |
+
+删的时候踩到 §8 记的那个坑一次：第一版按"向上找空行"切片，**删错了范围**
+（`git diff --stat` 显示删了 131 行，而同名重影检查发现探针函数还在）。
+改法照 §8：**花括号配对定边界**，逐个删（函数 28 行、常量 2 行、写者 31 行），
+每删一个当场编译 + `grep` 数残留。
+
+#### 主判据换成 `memory_injected`（`scripts/verify-active-recall.sh`）
+
+```sql
+SELECT CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '召回有东西'
+            ELSE '召回是空的' END AS 情形,
+       count(*), round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS 占比
+  FROM yunxi_wire_audits
+ WHERE occurred_at > now() - interval '<窗口>' AND 'paths_v3' = ANY(turn_paths)
+ GROUP BY 1 ORDER BY 2 DESC;
+```
+
+只统计 **v3 词表**的行（更早的行没有这一格，混进来会把"判不了"算成"没有"）。
+旧的 `recall_hits` 那一段标成**已废弃**并写明原因，不再作为判据。
+
+**这一格回答的就是第 4 步那句话**：进入规划器的回合里，宿主召回是空的比例有多高。
+比例高 ⇒ 该有一个更早的回忆决策点（`recall_head`）；比例低 ⇒ 她面前一直有记忆，
+问题不在召回，而在"要不要用"。
+
+**没做的**：`recall_head` 仍未建；检索管线仍未动（§9.4：融合与 reranker 要标注集）。
+**仍欠**：`memory_injected` 的第一批真机分布（要等 v3 词表的行攒出来）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。

@@ -82,6 +82,25 @@ if [ "${check:-0}" -gt 0 ] && [ "${hit:-0}" -eq 0 ]; then
 fi
 
 echo
+echo "--- **主判据**：进入规划器的回合里，宿主召回是空还是有东西（memory_injected）---"
+# 这是 §9.117 收敛出来的那一句话：**在进入规划器的回合里，有多少回合宿主召回是空的**。
+# 它用的是生产召回本身（判据是真身），所以它是"该不该有一个更早的回忆决策点"的依据。
+# 只统计 v3 词表的行——更早的行没有这一格，混进来会把'判不了'算成'没有'。
+q "SELECT CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '召回有东西'
+               ELSE '召回是空的' END AS 情形,
+          count(*) AS 回合数,
+          round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS 占比
+     FROM yunxi_wire_audits
+    WHERE occurred_at > now() - interval '$window' AND 'paths_v3' = ANY(turn_paths)
+    GROUP BY 1 ORDER BY 2 DESC;"
+
+echo
+echo "--- （已废弃）召回探针 recall_hits：测的不是生产召回，见 §9.117 ---"
+q "SELECT count(*) FILTER (WHERE recall_hits IS NOT NULL) AS 有读数,
+          count(*) FILTER (WHERE recall_hits = 8) AS 恒定为 limit 的那些
+     FROM yunxi_turn_replays WHERE occurred_at > now() - interval '$window';"
+
+echo
 echo "--- 按'这一轮记忆在不在她面前'分组（turn_paths 里的 memory_injected）---"
 q "SELECT
      CASE WHEN 'memory_injected' = ANY(turn_paths) THEN '有注入记忆'
