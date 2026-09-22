@@ -1997,6 +1997,14 @@ target 留到任务里 await 出来。**不能**把 `input` 借进任务。
 5. 排班：这一格与 `spawn_ask` 是**同一个钩子上的两条路**，令牌桶不共用——
    提问有预算、召回探测**没有**（每条被挡下的消息都测），所以它的成本要写在配置注释里。
 
+#### 最后一块也闭合了：`identities` 就在后端上
+
+探针要的那次身份查表，**不需要任何新接线**：`KoviModelBackend` 上本来就有
+`identities: Arc<PostgresIdentityStore>`（`core_model.rs` 的字段），
+所以 spawn 里 `Arc::clone` 一份就能查；`conversation_id` 从
+`input.event.kind()` 的 `MessageReceived` 里取（`Copy`）。
+**接口到此全部闭合**——下一轮是"照着抄"，不是"接着摸"。
+
 #### 完整的落地调用链（下一轮照抄即可）
 
 ```rust
