@@ -370,6 +370,20 @@ mod tests {
                 .await
                 .expect("count");
                 assert_eq!(remaining, 1, "保留期内的那一行要留下");
+
+                // **用完就删。** 这一行是 `chosen_action='speak'`、`delivered=true`、
+                // 时间就在当下——它会一直留在共享库里，**落在后面几条用例的窗口内**。
+                // 2026-09-22 CI 实测：同一步里的 `hygiene_verifiers` 与 `prompt_gates`
+                // 两条用例因为这一行而红（门禁看到"窗口里有 speak 回合、语料一条都没有"
+                // ⇒ 判 fail，而用例期望的是"判不了"）。本机一直看不出——开发库里
+                // 本来就有真的回合，多这一行不显眼。
+                //
+                // 判据是"保留期内的那行要留下"，删它是**用例结束后**的事，不影响那条断言。
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(replay.policy_version.clone())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
             });
     }
 

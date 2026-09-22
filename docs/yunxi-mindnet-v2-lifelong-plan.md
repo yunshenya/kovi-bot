@@ -1371,6 +1371,44 @@ Run Yunxi Core store integration tests
 
 ---
 
+### 9.105 顺着那次 CI 红往下挖：P0 门禁那一步藏着三条（2026-09-22）
+
+上一条修完，CI 又红在**下一步**——`Run P0 ledger and verifier gate integration tests`。
+这一步 8 条用例，红 3 条。逐条挖下去，**三条三种病**，而且没有一条是这一步自己显形的：
+
+| 用例 | 症状 | 真因 |
+|---|---|---|
+| `hygiene_verifiers::the_hygiene_gates_follow_the_data_and_record_their_verdicts` | 先报"期望判不了、实际未通过"，修掉之后又报 `42804: column "id" is of type uuid but expression is of type text` | **夹具绑定错位**：列是 `(id, occurred_at, scope_kind, scope_id, turn_id, …, context, reply)`，而 `.bind()` 把 `context` 绑给了 `$1`（`id`）。**前一句断言一直红着，把后面这个 bug 挡住了**——修好前一句才露出来 |
+| `prompt_gates::the_prompt_gates_follow_the_wire_ledger` | `turn_paths` 多了一个 `paths_v2` | `96b5ec7` 让路径词表**按设计带版本**（用它筛掉旧词表的行），用例的期望没跟上 |
+| `dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database` | `exported` 期望 1、实际 0 | 夹具手写 `"user: 在吗"`，而 `1ec01d5` 把反向解析改成"**不猜**"（认不出就算 `unparsable_context`）⇒ 两条夹具都成"切不开"。**判据没过期，是夹具过期了** |
+
+#### 它们为什么能藏这么久
+
+**因为 CI 从来没有走到这一步。** 它排在 `Run Yunxi Core store integration tests` 后面，
+而后者一直红（§9.104）——CI 在第一个红点就停了。也就是说这三条**不是新坏的**，
+是**一直没被执行过**。这也是"清单是子集"的另一面：不只是"本地少跑了"，还有
+"CI 后面那几步从来没被跑到"。
+
+#### 修法与证据
+
+- 夹具绑定顺序按列改对（并写明"前面的失败会挡住后面的 bug"）；
+- 路径清单的期望补上版本标记（并注释那是有意为之，不是脏数据）；
+- 导出用例改用**真正的编码器**造"正常那条"，第二条仍然故意留成切不开的；
+- 顺手把 `replay_store::replay_rows_round_trip_and_respect_the_retention_window`
+  留下的一行删掉（它 `chosen_action='speak'`、时间就在当下，会落在语料/门禁
+  那几条用例的窗口里；`hygiene_verifiers` 那条第一次红就是它引起的）。
+
+**证据**：干净库上这一步 **修复前 5/8 → 修复后 8/8**；
+`scripts/ci-local.sh` 现在把这一步也收进去了，全绿：12 组步骤 + **52/52 真库门禁**。
+
+#### 一条给自己的规矩（写进 AGENTS.md §1.0）
+
+**本地脚本的名单要从 workflow 抽，而且要抽全**——这次连抽都没抽到 P0 那一步
+（第一版 `ci-local.sh` 只抽了带 `--ignored --exact` 的那批里的 44 条）。
+名单漏一步，就等于白跑一遍。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。

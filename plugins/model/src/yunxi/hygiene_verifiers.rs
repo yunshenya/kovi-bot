@@ -653,10 +653,16 @@ mod tests {
                      'test-policy', $4, $5)",
             table = super::super::dialogue_store::TABLE,
         ))
-        .bind(context)
+        // **绑定顺序必须与列顺序一致**：列是
+        // `(id, occurred_at, scope_kind, scope_id, turn_id, purpose, policy_version, context, reply)`，
+        // 所以占位符 `$1..$5` 依次是 id / scope_id / turn_id / context / reply。
+        // 第一版把 `context` 绑给了 `$1`（id 是 uuid，于是 42804），而这条用例
+        // 在那之前就死在别的断言上——**前面的失败把后面的 bug 挡住了**
+        //（2026-09-22 修好前一句之后才露出来）。
         .bind(uuid::Uuid::new_v4())
         .bind(uuid::Uuid::new_v4())
         .bind(format!("turn-{}", uuid::Uuid::new_v4().simple()))
+        .bind(context)
         .bind(reply.to_owned())
         .execute(pool)
         .await

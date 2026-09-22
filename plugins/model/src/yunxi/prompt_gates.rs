@@ -1536,9 +1536,17 @@ mod tests {
                     core_model::host_instruction_catalogue(),
                     &shape,
                 );
+                // **词表里的版本标记也要算进去**：`96b5ec7` 之后路径读数自带
+                // `PATHS_VERSION`（`paths_v2`），而"只对拍带这个标记的行"正是那一版
+                // 修掉三条假警报的判据——所以它出现在清单里是设计，不是脏数据。
+                // 这条断言原本没跟上那次改动（CI 一直没跑到这一步，先红在别处）。
                 assert_eq!(
                     in_list.turn_paths,
-                    vec!["direct".to_owned(), "plain_round".to_owned()],
+                    vec![
+                        "direct".to_owned(),
+                        super::PATHS_VERSION.to_owned(),
+                        "plain_round".to_owned()
+                    ],
                     "夹具要先自证：路径读数真的写进去了"
                 );
                 assert!(

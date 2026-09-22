@@ -389,8 +389,21 @@ mod export_reader_tests {
                 initialize_schema(&pool).await.expect("should initialize");
                 let scope = uuid::Uuid::new_v4();
                 let marker = format!("export-{}", uuid::Uuid::new_v4().simple());
+                // **"正常那条"必须用真正的编码器造**（`context_turns`）。
+                // 手写 `"user: 在吗"` 在 1ec01d5 之后是**读不回来的**：那一版把反向解析
+                // 改成"不猜"——认不出格式就如实算 `unparsable_context`，不再尽力而为。
+                // 于是两条夹具都变成"切不开"，`exported` 从 1 掉到 0，这条用例红。
+                // 判据没过期，是夹具过期了：要测"能导出"，就得喂**真格式**。
+                let encoded = super::super::corpus_export::context_turns(
+                    &[crate::model::BotMemory {
+                        role: crate::model::Roles::User,
+                        content: "在吗".to_owned(),
+                    }],
+                    65_536,
+                )
+                .expect("编码不会失败");
                 for (context, reply) in [
-                    ("user: 在吗".to_owned(), "在的".to_owned()),
+                    (encoded, "在的".to_owned()),
                     (
                         "user: 第一段\n\n第二段".to_owned(),
                         "切不开的那条".to_owned(),

@@ -127,9 +127,17 @@ else
   yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band
   yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock
   yunxi::relation_store::tests::postgres_relation_store_reads_optional_state
+  yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out
+  yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window
+  yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory
+  yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors
+  yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts
+  yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger
+  yunxi::dialogue_store::tests::dialogue_samples_round_trip_and_respect_the_retention_window
+  yunxi::dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database
 TESTS
 )
-    echo "[真库] 通过 $db_pass / 失败 $db_fail"
+    echo "[真库] 通过 $db_pass / 失败 $db_fail （名单来自 workflow，改过就重抽）"
     [ "$db_fail" -gt 0 ] && fail="$fail real-db-tests"
     if [ "$keep_db" -eq 0 ]; then dropdb --if-exists "$DB_NAME" >/dev/null 2>&1 || true; fi
   fi
