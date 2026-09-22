@@ -40,10 +40,6 @@ set -euo pipefail
 
 turns="${1:-8}"
 window="${2:-24 hours}"
-labels_path=""
-if [ "${3:-}" = "--emit-labels" ]; then
-  labels_path="${4:?--emit-labels 需要一个文件路径}"
-fi
 
 # **自检**：用夹具把这条路径**每次都跑一遍**。
 #
@@ -96,6 +92,11 @@ FIXTURE
   rm -f "$labels"
   [ "$ok" -eq 1 ] && echo "自检通过：这条路径跑得通，且数是对的。" || { echo "自检失败。" >&2; exit 1; }
   exit 0
+fi
+
+labels_path=""
+if [ "${3:-}" = "--emit-labels" ]; then
+  labels_path="${4:?--emit-labels 需要一个文件路径}"
 fi
 
 host="${KOVI_VERIFY_HOST:-}"
