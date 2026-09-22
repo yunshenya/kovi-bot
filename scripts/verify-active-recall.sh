@@ -95,6 +95,31 @@ q "SELECT count(*) FILTER (WHERE tools_offered <> '{}' AND 'tool' = ANY(turn_pat
      FROM yunxi_wire_audits WHERE occurred_at > now() - interval '$window';"
 
 echo
+echo "--- 两本账对拍：决定说'下发了'，审计里就应当有行（§9.126 那类漏的常设守门）---"
+# 为什么这是**比单测更管用**的那道网：§9.126 那个漏（回填只挂在两个原生分支中的一个）
+# 无论由哪条代码路径引起，症状都一样——**决定做了、审计里没有**。
+# 所以这里把两侧数一数：日志里的 `reason=offered`（决定）vs 审计里"单独下发"的行数（结果）。
+# 不一致就大声报出来，而不是安静地印一个 0（那会读成"这条路没开"）。
+offered_log="$(sudo journalctl -u kovi-bot --since "$window ago" --no-pager 2>/dev/null | grep -c 'relation tool offer.*offered=true' || true)"
+singles="$(q "SELECT count(*) FROM yunxi_wire_audits
+               WHERE occurred_at > now() - interval '$window'
+                 AND tools_offered <> '{}' AND NOT ('tool' = ANY(turn_paths))")"
+echo "日志里'决定下发' $offered_log 次 ｜ 审计里'单独下发' $singles 行"
+if [ "${offered_log:-0}" -gt 0 ] && [ "${singles:-0}" -eq 0 ]; then
+  echo "⚠️ 决定说下发了，审计里一行都没有 —— 两种解释，**先分清是哪一种**："
+  echo "   ① **口径**：窗口里的 offer 可能**早于最近一次发布**（回填是后来才补的）——"
+  echo "      先把 offer 的时间戳与 release 的启动时间对一眼（§9.127 就是这么排掉的："
+  echo "      6 次 offer 全在修复之前）；"
+  echo "   ② **回填又漏了**（§9.126 的形状：回填挂在两个原生工具分支中的一个，"
+  echo "      另一支声明的东西永远进不了审计）——那要看修复之后的 offer 有没有对应行、"
+  echo "      tools_offered 是不是空数组。"
+elif [ "${singles:-0}" -gt 0 ]; then
+  echo "✓ 两条账对得上（那条路真的被审计看见了）。"
+else
+  echo "（窗口里没有'决定下发'的记录：那条路没跑过，与回填无关。）"
+fi
+
+echo
 echo "--- **主判据**：进入规划器的回合里，宿主召回是空还是有东西（memory_injected）---"
 # 这是 §9.117 收敛出来的那一句话：**在进入规划器的回合里，有多少回合宿主召回是空的**。
 # 它用的是生产召回本身（判据是真身），所以它是"该不该有一个更早的回忆决策点"的依据。
