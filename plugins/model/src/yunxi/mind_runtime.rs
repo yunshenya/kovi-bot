@@ -1443,7 +1443,16 @@ impl MindRuntime {
                         kovi::log::warn!("Yunxi Mind reflection enqueue rejected: {error}");
                     }
                 },
-                Ok(None) => {}
+                // **静默跳过要说话**（2026-09-23 加，§9.153）。
+                //
+                // 这一支是"这一轮到期了，但没有可反思的输入"——原来它**什么都不打**，
+                // 于是"反思没跑"有三种完全不同的解释在日志里长得一样：
+                // ①触发没到（节奏）；②到期但没输入（这一支）；③跑了但失败（有 warn）。
+                // 真机现象：修好那条证据链之后，进程内 10 分钟里**一行 reflection 日志都没有**，
+                // 而 idle tick 每 5 分钟就一次 ⇒ 分不清是②还是①。加上这一行就分得开了。
+                Ok(None) => kovi::log::info!(
+                    "Yunxi Mind reflection skipped: 到期了但没有可反思的输入 scope={scope:?}"
+                ),
                 Err(error) => {
                     self.metrics
                         .reflection_failures

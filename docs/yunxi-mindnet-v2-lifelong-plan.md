@@ -3638,6 +3638,45 @@ idle tick：更频繁，但被 60 分钟节流 ⇒ 活跃时段最多 ≈1 次/�
 
 ---
 
+### 9.153 "反思没跑"有**三种**解释，而日志里长得一样（2026-09-23 凌晨）
+
+§9.152 说"若活跃时段仍是 0，下一个嫌疑是触发端"。这一轮顺着查，链条是这样的：
+
+```
+proactive_chat/mod.rs:398  observe_idle_tick()   ← 每 check_interval_secs = 300 秒一次
+  → trigger_reflection(Idle)
+      → 逐 scope：reflection_due?  → reflection_input(scope)
+          Ok(Some(input)) → enqueue → process_next_reflection()
+          Ok(None)        → **什么都不打**   ← 就是它
+          Err(…)          → warn
+```
+
+而真机现象是：进程内 10 分钟里**一行 reflection 日志都没有**，可 `idle tick 每 5 分钟一次`
+⇒ 那 10 分钟里至少该有 **2 次**触发。所以只有两种可能：
+
+| 解释 | 日志的样子 |
+|---|---|
+| ① 触发没到（节奏/循环没转） | 无 |
+| ② 到期了，但没有可反思的输入（`Ok(None)`） | **无**（原来这一支不打日志） |
+| ③ 跑了但失败 | 有 `warn` |
+
+**①②在日志里一模一样**——这又是一次"分不开"，而它挡住的正是"那条链修好了没有"这个判据。
+
+#### 加了一行（只增日志）
+
+```rust
+Ok(None) => kovi::log::info!(
+    "Yunxi Mind reflection skipped: 到期了但没有可反思的输入 scope={scope:?}"
+),
+```
+
+下次 idle tick（≤5 分钟）就会把 ① 与 ② 分开：**有 skipped 行 ⇒ 触发是好的，缺的是输入**；
+**连 skipped 都没有 ⇒ 触发端没转**（那才轮到查 `proactive` 循环）。
+
+**没做的**：没改任何触发节奏与门限；`d0dbcf2`（证据链修复）的真机判据仍在等一次真正的反思。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
