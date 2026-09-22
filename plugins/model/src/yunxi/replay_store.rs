@@ -89,7 +89,7 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
     // **这一格是把三本账串起来的那个键。**
@@ -99,6 +99,17 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 3] = [
     // 2026-09-21 想做"每个事件问过模型没有"时才发现：只能靠时间戳猜。
     // 事件 id 是三者天然共有的东西，写下来就串上了。
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS event_id UUID",
+    // **这条读数当时是被哪条规则挡下的**（§9.103）。
+    //
+    // 此前这个事实只存在于**日志**里（入站那行的 `ambient=`），要靠 `event_id`
+    // 去 join——而日志一轮转就永久没了：2026-09-22 早上，13 条老读数里 **12 条**
+    // 已经对不上（`（对不上：加字段之前 / 日志已轮转）`）。
+    // 于是"分歧逐条可解释"这条验收会**随时间自己退化**，而它恰恰是第 3 步的验收。
+    //
+    // 写成同一列族的第三格：读数（`shadow_decision`）与"为什么"（这一列）
+    // 在**同一条 UPDATE 里**落盘，不会出现"有读数没原因"的中间态。
+    // 老行补不出来（当时没记），读的时候记着：**空值 = 没记，不是"没规则"**。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_rule TEXT",
 ];
 
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。

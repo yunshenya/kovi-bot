@@ -144,12 +144,12 @@ pub(crate) fn spawn_ask(
     kovi::tokio::spawn(async move {
         let mut messages = context;
         match crate::model::ModelGateway::complete_detached(&mut messages, 8).await {
-            Some(response) => record(event_id, &response.content).await,
+            Some(response) => record(event_id, &response.content, rule).await,
             None => {
                 kovi::log::info!("决策 shadow 提问没有拿到答案（模型不可用）：event_id={event_id}");
                 // **这一格也要留下痕迹**（见 `UNAVAILABLE_READING`）：否则"问了、模型没答"
                 // 与"压根没问"在库里同形，成品率只能靠翻 journalctl 才数得出来。
-                write_reading(event_id, UNAVAILABLE_READING).await;
+                write_reading(event_id, UNAVAILABLE_READING, rule).await;
             }
         }
     });
@@ -177,7 +177,7 @@ pub(crate) const UNREADABLE_READING: &str = "unreadable";
 pub(crate) const UNAVAILABLE_READING: &str = "unavailable";
 
 /// 把模型给的那句话翻成一格账，然后写回那一行（按 `event_id`）。
-async fn record(event_id: EventId, answer: &str) {
+async fn record(event_id: EventId, answer: &str, rule: Option<&'static str>) {
     let cell = ledger_cell(answer);
     if cell == UNREADABLE_READING {
         let sample: String = answer.trim().chars().take(40).collect();
@@ -186,7 +186,7 @@ async fn record(event_id: EventId, answer: &str) {
              event_id={event_id} answer={sample:?}"
         );
     }
-    write_reading(event_id, cell).await;
+    write_reading(event_id, cell, rule).await;
 }
 
 /// **模型的回答 → 账本里那一格**（含"认不出"那个标记）。
@@ -212,7 +212,7 @@ fn ledger_cell(answer: &str) -> &'static str {
 /// 两个入口共用它：`record`（模型答了，不管认不认得出）与 `spawn_ask` 的
 /// `None` 分支（模型压根没答）。抽出来是为了这两条路上**该做的事一模一样**——
 /// 少做一件（例如只有一条路走晋升那条链子）就会让"链路体检"的覆盖面静默缩水。
-async fn write_reading(event_id: EventId, decision: &'static str) {
+async fn write_reading(event_id: EventId, decision: &'static str, rule: Option<&'static str>) {
     let Some(pool) = super::database::pool_ref().cloned() else {
         // **静默返回是这里最不该有的东西**：连接池没起来时，这一格会看起来
         // "这一轮没有分歧"，而真相是"读数根本没地方写"。与 §9.68 那三处日志同一类
@@ -246,7 +246,7 @@ async fn write_reading(event_id: EventId, decision: &'static str) {
     if super::bridge::note_shadow_reading(event_id, decision).await {
         kovi::log::info!("决策 shadow 延后晋升：已把这条补交给 Core 当候选：event_id={event_id}");
     }
-    match update_reading_with_retry(&pool, event_id, decision).await {
+    match update_reading_with_retry(&pool, event_id, decision, rule).await {
         Ok(0) => kovi::log::warn!(
             "决策 shadow 读数没写进去（按 event_id 没找到那一行）：event_id={event_id}"
         ),
@@ -296,10 +296,11 @@ async fn update_reading_with_retry(
     pool: &PgPool,
     event_id: EventId,
     decision: &str,
+    rule: Option<&'static str>,
 ) -> Result<u64, sqlx_core::error::Error> {
     let mut affected = 0;
     for attempt in 0..UPDATE_ATTEMPTS {
-        affected = update_reading(pool, event_id, decision).await?;
+        affected = update_reading(pool, event_id, decision, rule).await?;
         if affected > 0 {
             return Ok(affected);
         }
@@ -316,17 +317,21 @@ async fn update_reading(
     pool: &PgPool,
     event_id: EventId,
     decision: &str,
+    rule: Option<&'static str>,
 ) -> Result<u64, sqlx_core::error::Error> {
     // **只写 `shadow_decision`，不动 `model_consulted`**：那一列回答的是
     // "**这一轮**问过模型没有"，而这一轮的答案是没有（影子是另一次调用，
     // 见 `host_instruction_catalogue` 里"旁路调用"那段）。改它会把决策覆盖的
     // 分母弄脏——那正是这条读数要量的东西。
     let outcome = sqlx_core::query::query(&format!(
-        "UPDATE {} SET shadow_decision = $2 WHERE event_id = $1",
+        "UPDATE {} SET shadow_decision = $2, shadow_rule = $3 WHERE event_id = $1",
         replay_store::TABLE
     ))
     .bind(event_id.into_uuid())
     .bind(decision.to_owned())
+    // **原因与读数同一条 UPDATE**：分成两条写的话，中间那一刻库里会有
+    // "有读数、没原因"的行，而那一刻恰好可能是进程被重启/被打断的时刻。
+    .bind(rule.map(str::to_owned))
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -705,7 +710,7 @@ mod tests {
                     async move {
                         use sqlx_core::row::Row;
                         let row = query(&format!(
-                            "SELECT shadow_decision, model_consulted FROM {TABLE} \
+                            "SELECT shadow_decision, shadow_rule, model_consulted FROM {TABLE} \
                              WHERE policy_version = $1"
                         ))
                         .bind(policy_version)
@@ -714,6 +719,9 @@ mod tests {
                         .expect("read back");
                         (
                             row.get::<Option<String>, _>("shadow_decision"),
+                            // **原因与读数一起读回来**（§9.103）：分两次读的话，
+                            // "读数落地了、原因没落地"这种半截状态在断言里看不出来。
+                            row.get::<Option<String>, _>("shadow_rule"),
                             row.get::<bool, _>("model_consulted"),
                         )
                     }
@@ -722,39 +730,43 @@ mod tests {
                 for replay in [&target, &bystander] {
                     assert_eq!(
                         reading(replay.policy_version.clone()).await,
-                        (None, false),
+                        (None, None, false),
                         "起点：没问过模型 ⇒ 没有读数，而不是「她选择沉默」"
                     );
                 }
 
                 // **影子答案写回目标那一行。**
                 assert_eq!(
-                    update_reading(&pool, target_event, "would_speak")
+                    update_reading(&pool, target_event, "would_speak", Some("not_sampled"))
                         .await
                         .expect("update"),
                     1
                 );
                 assert_eq!(
                     reading(target.policy_version.clone()).await,
-                    (Some("would_speak".to_owned()), false),
-                    "写了反事实读数，而 model_consulted 必须**原样不动**"
+                    (
+                        Some("would_speak".to_owned()),
+                        Some("not_sampled".to_owned()),
+                        false
+                    ),
+                    "写了反事实读数**和它当时被哪条规则挡下**，而 model_consulted 必须原样不动"
                 );
                 assert_eq!(
                     reading(bystander.policy_version.clone()).await,
-                    (None, false),
+                    (None, None, false),
                     "**不许波及别人**：那一行的 event_id 不是它"
                 );
 
                 // **写 0 行要能被调用方看出来**（不然静默丢失会伪装成"没有分歧"）。
                 assert_eq!(
-                    update_reading(&pool, uuid::Uuid::new_v4().into(), "would_speak")
+                    update_reading(&pool, uuid::Uuid::new_v4().into(), "would_speak", None)
                         .await
                         .expect("update missing"),
                     0
                 );
                 assert_eq!(
                     reading(bystander.policy_version.clone()).await,
-                    (None, false),
+                    (None, None, false),
                     "没找到就该什么都不发生"
                 );
 
@@ -857,7 +869,7 @@ mod tests {
                 });
 
                 assert_eq!(
-                    update_reading_with_retry(&pool, event_id, "would_speak")
+                    update_reading_with_retry(&pool, event_id, "would_speak", None)
                         .await
                         .expect("write with retry"),
                     1,

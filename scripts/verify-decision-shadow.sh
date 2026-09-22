@@ -304,13 +304,16 @@ if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
     # **按规则看分歧**——这一格答的是"该先交哪一条规则"（§9.76）。
     # 逐条读数是给人看的，这张表是给决定用的：哪条规则挡下最多、其中多少条
     # 其实是"她说会开口"。规则来自入站日志的 `ambient=`，按 event_id 精确对。
-    rules="$(q "SELECT event_id::text || '|' || shadow_decision FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND event_id IS NOT NULL")"
+    # **首选库里的那一列**（`shadow_rule`，§9.103）：它按行落盘、不会随日志轮转消失。
+    # 只有老行（加列之前写的）才是空值，那时才回退到"按 event_id join 入站日志"。
+    rules="$(q "SELECT event_id::text || '|' || shadow_decision || '|' || coalesce(shadow_rule, '') FROM yunxi_turn_replays WHERE shadow_decision LIKE 'would%' AND event_id IS NOT NULL")"
     echo
-    echo "--- 按规则看分歧（规则来自入站日志的 ambient=，按 event_id 精确对）---"
+    echo "--- 按规则看分歧（优先用库里的 shadow_rule；老行才回退到 join 入站日志）---"
     printf '%s\n' "$rules" | awk -F'|' '
       NR == FNR { rule[$1] = $2; next }
       {
-        key = ($1 in rule) ? rule[$1] : "（对不上：加字段之前 / 日志已轮转）"
+        # $3 是库里记下的规则；空 = 加列之前的老行 ⇒ 回退到日志那张表。
+        key = ($3 != "") ? $3 : (($1 in rule) ? rule[$1] : "（对不上：加字段之前 / 日志已轮转）")
         total[key]++
         if ($2 == "would_speak") spoke[key]++
       }
