@@ -55,9 +55,19 @@ fi
 # 标签 2 行（正 2 / 负 0）。改坏了这里就红。
 if [ "${1:-}" = "--self-test" ]; then
   self_db="${KOVI_SELFTEST_DB:-kovi_citation_selftest_$$}"
-  createdb "$self_db" || { echo "自检需要本机 PostgreSQL（createdb 失败）" >&2; exit 2; }
-  trap 'dropdb --if-exists "$self_db" >/dev/null 2>&1' EXIT
-  psql -h 127.0.0.1 -d "$self_db" -q -v ON_ERROR_STOP=1 <<'FIXTURE'
+  # **一切都走 `DATABASE_URL`，并且用 SQL 建库而不是 `createdb`**。
+  #
+  # 为什么：第一版用 `createdb`（不带参数），CI 上它连的是 **Unix socket**
+  # `/var/run/postgresql/.s.PGSQL.5432`，而 service 容器在 **TCP** 上监听 ⇒
+  # `No such file or directory`（2026-09-23 那次 CI 红就是这个，红得很好：它验的正是
+  # "自检能不能在 CI 里建库"）。`DATABASE_URL` 两端都有（CI 给 `kovi_test`，
+  # 本机给了开发库），拿它当管理连接最稳。
+  admin_url="${DATABASE_URL:-postgresql://$(whoami)@127.0.0.1:5432/postgres}"
+  self_url="${admin_url%/*}/$self_db"
+  psql "$admin_url" -q -c "CREATE DATABASE $self_db" \
+    || { echo "自检需要能建库的连接（当前：${admin_url}）" >&2; exit 2; }
+  trap 'psql "${admin_url}" -q -c "DROP DATABASE IF EXISTS ${self_db}" >/dev/null 2>&1' EXIT
+  psql "$self_url" -q -v ON_ERROR_STOP=1 <<'FIXTURE'
 create table yunxi_wire_audits (occurred_at timestamptz, event_id uuid, memory_ids uuid[]);
 create table yunxi_dialogue_samples (turn_id text, reply text, occurred_at timestamptz);
 create table yunxi_memories (id uuid, content text);
@@ -76,7 +86,7 @@ insert into yunxi_dialogue_samples (turn_id, reply, occurred_at) values
  ('aaaaaaaa-0000-0000-0000-000000000001', '小明上周不是说要换工作吗，怎么又搬家', now() - interval '2 minutes');
 FIXTURE
   labels="$(mktemp)"
-  out="$(KOVI_VERIFY_DATABASE_URL="postgresql://$(whoami)@127.0.0.1:5432/$self_db" \
+  out="$(KOVI_VERIFY_DATABASE_URL="$self_url" \
         bash "$0" 8 "24 hours" --emit-labels "$labels" 2>&1)"
   echo "$out"
   ok=1

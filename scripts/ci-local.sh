@@ -47,7 +47,10 @@ step "3.5 记忆引用对拍自检（夹具）"
 # 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
 # 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**
 # 里都跑，判据是夹具设计时就定好的数（观测 2 / 对照 0 / 标签 2 行）。
-run "记忆引用对拍自检" bash scripts/verify-memory-citation.sh --self-test
+# `env -u DATABASE_URL`：本地这套脚本后面会把 DATABASE_URL 指向那个干净库的角色，
+# 而**那个角色没有建库权限**（CI 里给的是镜像的超级用户，本机不是）。
+# 自检要建一个一次性库，所以这里显式去掉它、用本机默认角色。
+run "记忆引用对拍自检" env -u DATABASE_URL bash scripts/verify-memory-citation.sh --self-test
 step "4 未接线公开面";    run wired ./scripts/ci-check-wired.sh
 step "5 门禁用例名";      run gate-names ./scripts/ci-check-gate-names.sh
 step "6 workspace 测试";  run tests cargo test --workspace --all-targets --locked
