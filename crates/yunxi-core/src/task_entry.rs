@@ -130,6 +130,27 @@ pub struct TaskProvenance {
     pub proposed_by_agent: Option<String>,
 }
 
+/// **这次执行是谁触发的**（2026-09-24 加）。
+///
+/// 为什么要单独一格：第 5 步的验收是"每周有**自发起**且通过验证器的任务"——
+/// 而"自发起"指着"没有人点按钮"。此前 `history` 只记了时间/动作/结果/判定/花费，
+/// **看不出是人点的还是维护轮跑的** ⇒ 那条验收其实**不可测**（脚本一度把两种混在一起数，
+/// 于是"14 次自发起"里混着几次手工触发 ✗）。
+///
+/// `Unknown` 是给**加这一格之前**入库的行留的：它们无法回溯分类，
+/// 读作"未知"比读作"自动"诚实 ✓。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    /// 维护轮自己跑起来的——**这才是"自发起"**。
+    Automatic,
+    /// 人点的（管理端 `/api/tasks/{id}/run` 或 `run-due`）。
+    Manual,
+    /// 加这一格之前的历史：无法回溯分类。
+    #[default]
+    Unknown,
+}
+
 /// 一次执行的历史（§7.3 的 `history`）：时间 / 动作 / 结果 / 验证器判定 / 花费。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRunRecord {
@@ -143,6 +164,9 @@ pub struct TaskRunRecord {
     /// 所以构造入口收枚举、内部存字符串——**外面看不出差别，库里不会漂**。
     pub(crate) verdict: String,
     pub cost_micros: u64,
+    /// 谁触发的。`#[serde(default)]` ⇒ 加这一格之前的历史读作 `Unknown` ✓。
+    #[serde(default)]
+    pub trigger: RunTrigger,
 }
 
 impl TaskRunRecord {
@@ -154,6 +178,7 @@ impl TaskRunRecord {
         outcome: String,
         verdict: &Verdict,
         cost_micros: u64,
+        trigger: RunTrigger,
     ) -> Self {
         Self {
             ran_at,
@@ -161,7 +186,13 @@ impl TaskRunRecord {
             outcome,
             verdict: verdict.as_str().to_owned(),
             cost_micros,
+            trigger,
         }
+    }
+
+    #[must_use]
+    pub const fn trigger(&self) -> RunTrigger {
+        self.trigger
     }
 
     /// 判定（规范拼写）。
@@ -665,6 +696,8 @@ mod tests {
                 format!("第 {index} 次"),
                 &Verdict::Pass,
                 1_000,
+                // 用例里的这几次当成"自动"跑的：它验的是预算计数，与触发来源无关
+                RunTrigger::Automatic,
             ));
         }
         assert_eq!(

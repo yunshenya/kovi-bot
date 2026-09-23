@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::hygiene_verifiers;
 use super::task_entry_store;
-use yunxi_core::task_entry::{TaskRunRecord, TaskRunRefusal};
+use yunxi_core::task_entry::{RunTrigger, TaskRunRecord, TaskRunRefusal};
 
 /// 跑一次的结果（给调用方看的三个数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +53,11 @@ pub(crate) enum RunRefused {
 }
 
 /// 按条目挂的验证器跑一次，并把这次执行记进 `history`。
-pub(crate) async fn run_once(pool: &PgPool, id: Uuid) -> Result<RunOutcome, RunRefused> {
+pub(crate) async fn run_once(
+    pool: &PgPool,
+    id: Uuid,
+    trigger: RunTrigger,
+) -> Result<RunOutcome, RunRefused> {
     let Some(mut entry) = task_entry_store::get(pool, id)
         .await
         .map_err(|error| RunRefused::Storage(error.to_string()))?
@@ -80,6 +84,7 @@ pub(crate) async fn run_once(pool: &PgPool, id: Uuid) -> Result<RunOutcome, RunR
         format!("按验证器 {verifier} 跑了一次"),
         &verdict,
         0,
+        trigger,
     ));
     task_entry_store::save(pool, &entry)
         .await
@@ -134,7 +139,8 @@ pub(crate) async fn run_running_entries(pool: &PgPool) -> RunBatch {
             ));
             continue;
         }
-        match run_once(pool, entry.id().as_uuid()).await {
+        // **维护轮触发的就是"自发起"**：没有人点按钮。
+        match run_once(pool, entry.id().as_uuid(), RunTrigger::Automatic).await {
             Ok(outcome) => batch.ran.push((entry.intent().to_owned(), outcome.verdict)),
             Err(refused) => batch
                 .refused

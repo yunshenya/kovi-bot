@@ -194,7 +194,7 @@ pub(crate) async fn run(
     let pool = database_pool()?;
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError::bad_request(format!("id 不是合法 uuid：{id}")))?;
-    match task_runner::run_once(pool, uuid).await {
+    match task_runner::run_once(pool, uuid, yunxi_core::task_entry::RunTrigger::Manual).await {
         Ok(outcome) => Ok(Json(json!({
             "ran": true,
             "run_index": outcome.run_index,
