@@ -443,6 +443,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/memory/tags", get(memory_api::tags))
         .route("/api/memory/stats", get(memory_api::stats))
         .route("/api/tasks/entries", get(task_api::entries))
+        .route("/api/tasks/proposals", get(task_api::proposals))
         .route("/api/tasks/register", post(task_api::register))
         .route("/api/tasks/{id}/start", post(task_api::start))
         .route("/api/tasks/{id}/run", post(task_api::run))

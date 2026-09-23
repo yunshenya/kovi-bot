@@ -17,6 +17,8 @@
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx_core::query::query;
+use sqlx_core::row::Row;
 
 use super::memory_api::{ApiError, database_pool};
 use crate::yunxi::hygiene_verifiers;
@@ -204,4 +206,43 @@ pub(crate) async fn run(
         // 拒绝原样带出：NotFound / 状态不对 / 预算用尽 / 验证器这一轮没跑
         Err(refused) => Err(ApiError::bad_request(format!("跑不了：{refused:?}"))),
     }
+}
+
+/// **她的提议**（人来看的那一栏）。
+///
+/// §7.3 的边界是"她可以提议，不能批准"。她提议的材料**不需要新通道**：
+/// 反思那条路（A1，§9.201 起）问出来的"未结之事"就是它——
+/// 真机上第一条是"要报考厦门大学这件事还没了下文"。
+///
+/// 所以这个端点做的事只有一件：把**还活着的**未结之事列出来，按分数从高到低，
+/// 让人决定要不要为它登记一条任务条目（登记走 `POST /api/tasks/register`，
+/// 并且**必须挂一个注册过的验证器**）。
+pub(crate) async fn proposals() -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let rows = query(
+        "SELECT dedupe_key, scope_kind, primary_score, to_char(updated_at, 'MM-DD HH24:MI') AS updated
+           FROM yunxi_agenda_items
+          WHERE status = 'active'
+          ORDER BY primary_score DESC, updated_at DESC
+          LIMIT 20",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| ApiError::internal_explained(format!("读未结之事失败：{error}")))?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "subject": row.try_get::<String, _>("dedupe_key").unwrap_or_default(),
+                "scope_kind": row.try_get::<String, _>("scope_kind").unwrap_or_default(),
+                "score": row.try_get::<f64, _>("primary_score").unwrap_or_default(),
+                "updated": row.try_get::<String, _>("updated").unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "total": items.len(),
+        "note": "她提议、人批准：这里列出的是她反思里认出来的未结之事；要不要变成任务由人决定",
+    })))
 }
