@@ -88,6 +88,7 @@
 //! 各自有名字与口径；不在别处散落 `score += 0.17`。
 
 pub mod action;
+pub mod asset;
 pub mod blind_eval;
 pub mod calibration;
 pub mod confidence;

@@ -1,4 +1,5 @@
 mod affect_store;
+pub(crate) mod asset_store;
 pub(crate) mod autonomous;
 pub(crate) mod bot_state;
 pub(crate) mod bridge;
@@ -257,6 +258,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
     // （顺序理由见 `dialogue_store` 的模块文档）。建表失败要挡住启动：
     // 它没有既有的降级路径，静默缺表只会让将来的写入以一个更难查的方式失败。
     dialogue_store::initialize_schema(&pool).await?;
+    // 带版本资产（第 6 步第一块 / §7.4）：**只建表**。两处关键：
+    // 「同一名字只有一个生效版本」由**部分唯一索引**保证（不是应用层判断），审计表只追加。
+    if let Err(error) = asset_store::initialize_schema(&pool).await {
+        eprintln!("[WARN] 资产版本表初始化失败，资产切换与回滚没有落点: {error}");
+    }
     // 任务条目（第 5 步的第一块）：**只建表**。登记路径（人批准 + 挂验证器）还没进来，
     // 所以这一块现在只提供"读"：有几条在跑、都长什么样（见 idle tick 的那行读数）。
     if let Err(error) = task_entry_store::initialize_schema(&pool).await {

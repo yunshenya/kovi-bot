@@ -260,3 +260,122 @@ pub(crate) async fn run_due() -> Result<Json<Value>, ApiError> {
         "skipped": batch.skipped,
     })))
 }
+
+/// 资产：列出某个名字下的版本与当前生效的那个。
+#[derive(Debug, Deserialize)]
+pub(crate) struct AssetQuery {
+    pub name: String,
+}
+
+pub(crate) async fn assets(
+    axum::extract::Query(query): axum::extract::Query<AssetQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let versions = crate::yunxi::asset_store::versions(pool, &query.name)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读资产失败：{error}")))?;
+    let active = crate::yunxi::asset_store::active(pool, &query.name)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读生效版本失败：{error}")))?;
+    Ok(Json(json!({
+        "name": query.name,
+        "active": active,
+        "versions": versions.iter().map(|v| json!({
+            "kind": format!("{:?}", v.kind).to_lowercase(),
+            "version": v.version,
+            "sha256": v.sha256,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// 资产审计：最近若干次切换（只读）。
+pub(crate) async fn asset_history() -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let switches = crate::yunxi::asset_store::recent_switches(pool, 20)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读切换审计失败：{error}")))?;
+    Ok(Json(json!({
+        "items": switches.iter().map(|s| json!({
+            "name": s.name,
+            "to": s.to_version,
+            "from": s.from_version,
+            "rollback": s.rollback,
+            "actor": s.actor,
+            "at": s.at.to_rfc3339(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// 登记一个资产版本。
+#[derive(Debug, Deserialize)]
+pub(crate) struct AssetRegisterRequest {
+    pub kind: String,
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+}
+
+pub(crate) async fn asset_register(
+    Json(request): Json<AssetRegisterRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let kind = match request.kind.as_str() {
+        "weights" => yunxi_core::asset::AssetKind::Weights,
+        "adapter" => yunxi_core::asset::AssetKind::Adapter,
+        "reranker" => yunxi_core::asset::AssetKind::Reranker,
+        "threshold_bundle" => yunxi_core::asset::AssetKind::ThresholdBundle,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "kind 只认四种，收到 {other}"
+            )));
+        }
+    };
+    let version =
+        yunxi_core::asset::AssetVersion::new(kind, request.name, request.version, request.sha256)
+            .map_err(|error| ApiError::bad_request(format!("版本不合法：{error}")))?;
+    crate::yunxi::asset_store::register(pool, &version)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("登记失败：{error}")))?;
+    Ok(Json(
+        json!({"registered": true, "name": version.name, "version": version.version}),
+    ))
+}
+
+/// 切换 / 回滚。`rollback` 为真时忽略 `version`（回滚到上一版）。
+#[derive(Debug, Deserialize)]
+pub(crate) struct AssetSwitchRequest {
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub rollback: bool,
+    #[serde(default = "owner_actor")]
+    pub actor: String,
+}
+
+fn owner_actor() -> String {
+    "owner".to_owned()
+}
+
+pub(crate) async fn asset_switch(
+    Json(request): Json<AssetSwitchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let outcome = if request.rollback {
+        crate::yunxi::asset_store::rollback(pool, &request.name, &request.actor).await
+    } else {
+        let version = request.version.as_deref().ok_or_else(|| {
+            ApiError::bad_request("前向切换必须给 version（回滚请把 rollback 置真）")
+        })?;
+        crate::yunxi::asset_store::switch(pool, &request.name, version, &request.actor, false).await
+    };
+    match outcome {
+        Ok(entry) => Ok(Json(json!({
+            "name": entry.name,
+            "to": entry.to_version,
+            "from": entry.from_version,
+            "rollback": entry.rollback,
+        }))),
+        Err(error) => Err(ApiError::bad_request(format!("切不动：{error}"))),
+    }
+}
