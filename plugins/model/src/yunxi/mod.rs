@@ -1,4 +1,5 @@
 mod affect_store;
+pub(crate) mod asset_files;
 pub(crate) mod asset_store;
 pub(crate) mod autonomous;
 pub(crate) mod bot_state;

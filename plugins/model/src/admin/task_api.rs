@@ -333,12 +333,26 @@ pub(crate) async fn asset_register(
     let version =
         yunxi_core::asset::AssetVersion::new(kind, request.name, request.version, request.sha256)
             .map_err(|error| ApiError::bad_request(format!("版本不合法：{error}")))?;
+    // **先验文件，再落库**（§9.220 "没做的"里那一格）：没验过的指纹只是调用方的声称——
+    // 库里写着 v2 → fb04dc…，而磁盘上的 v2 早被换掉，谁也发现不了。拒绝原样带出：
+    // "文件不在"与"内容不一样"是两条不同的信息。
+    let path = crate::yunxi::asset_files::verify(
+        version.kind,
+        &version.name,
+        &version.version,
+        &version.sha256,
+    )
+    .map_err(|error| ApiError::bad_request(format!("资产文件没通过校验：{error}")))?;
     crate::yunxi::asset_store::register(pool, &version)
         .await
         .map_err(|error| ApiError::internal_explained(format!("登记失败：{error}")))?;
-    Ok(Json(
-        json!({"registered": true, "name": version.name, "version": version.version}),
-    ))
+    Ok(Json(json!({
+        "registered": true,
+        "name": version.name,
+        "version": version.version,
+        // 验过的路径回给调用方：它同时是"文件确实在那儿"的凭据
+        "path": path.display().to_string(),
+    })))
 }
 
 /// 切换 / 回滚。`rollback` 为真时忽略 `version`（回滚到上一版）。
