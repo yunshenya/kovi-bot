@@ -6038,6 +6038,39 @@ event  7 → **8**     （全部记忆 2594 条，其中 conversation ≈ 2568�
 
 ---
 
+### 9.206 第 5 步落地：`TaskEntry` + 入库门禁 + 管理端登记入口（2026-09-23 下午）
+
+§9.205 那两块代码没有提交（门禁要求"有消费者"）。这一轮把消费者接上了，四道门一起过：
+
+| 位置 | 内容 |
+|---|---|
+| `crates/yunxi-core/src/task_entry.rs` | §7.3 的十个字段 + `admit(&VerifierRegistry)` 六种拒绝 + 状态机（草案不能直接退休、退休终态、预算跑满不许再跑）+ `can_run` |
+| `plugins/model/src/yunxi/task_entry_store.rs` | 表 `yunxi_task_entries`（整份条目 `JSONB`，只提 `status`/`verifier`/`registered_at` 三列）+ `insert`/`get`/`list`/`count_running`/`update_status`；CHECK 允许值由常量生成 |
+| `plugins/model/src/admin/task_api.rs` | **登记入口**：`GET /api/tasks/entries`（条目 + 在跑数 + 验收口径）、`POST /api/tasks/register`（登记，验证器必须是注册过的）、`POST /api/tasks/{id}/start`（草案 → 在跑，并回答"启动后能不能跑"） |
+
+#### 为什么消费者是**管理端**，而不是她的工具
+
+计划 §7.3 把边界写在字段说明里：`intent` 一句话目标（**人写的；她可以提议，不能批准**）。
+所以这两个接口是宿主/主人的手：她的提议走 `provenance.proposed_by_agent` 留痕，
+但**把条目放进执行集合是人的动作** ✓。这条边界写进类型（没有"她给自己批一条"的构造入口 ✓）
+与接口（只有管理端能登记/启动 ✓），比写进提示词可靠。
+
+#### 门禁这一轮教了三次同一件事
+
+1. `wired` 与 `dead_code` 一起拦下 12 个公开项 ⇒ **先有消费者，再有类型**；
+2. 修到 5 条时发现：**只读字段不算引用**，要让消费者**点名类型**（`let id: TaskEntryId = …`、
+   `let moved: Result<(), TaskTransitionError> = …`）——这正是 §9.170 那条教训的原样复现；
+3. `snapshot`（我为一段已撤掉的运行时读数写的）没人用 ⇒ **删掉**，而不是留着"以后可能用得上"。
+
+变异：核心模块 3 条（门禁跳过注册表 / 草案可退休 / 预算多跑一次）**全部被抓住** ✓；
+store 的 CHECK 拼写用例把"表的四个允许值"与 `TaskStatus` 的 serde 拼写对了一遍 ✓。
+
+**没做的**：三个起步域的验证器本身（D1 记忆卫生的**执行**、D2 信息盯守、D3 只读巡检）
+还没接进来——现在 `admit` 只认 `hygiene_verifiers::registry()` 里已注册的那几个；
+"她提议"那条路径（从她的提议生成草案）也还没接。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。

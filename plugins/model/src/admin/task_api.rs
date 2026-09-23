@@ -1,0 +1,181 @@
+//! 任务条目的管理端接口（第 5 步的**登记入口**）。
+//!
+//! # 为什么这一格由人来点
+//!
+//! 计划 §7.3 把这条边界写在字段说明里：
+//!
+//! > `intent` 一句话目标（**人写的；她可以提议，不能批准**）
+//!
+//! 所以这个模块的两个接口是**宿主/主人的手**，不是她的工具：
+//!
+//! - `GET  /api/tasks/entries` —— 现在有哪些条目、几条在跑（第 5 步验收的分母）；
+//! - `POST /api/tasks/register` —— 登记一条。**必须挂一个注册过的验证器**，
+//!   否则 `admit` 会拒（§7.2：没有验证器的条目不许入库）。
+//!
+//! 她的提议走 `proposed_by_agent` 那一格留痕：条目是人批的，但"是谁先想到的"要看得见。
+
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::memory_api::{ApiError, database_pool};
+use crate::yunxi::hygiene_verifiers;
+use crate::yunxi::task_entry_store;
+use yunxi_core::task_entry::{
+    TaskEntryId, TaskRunRecord, TaskRunRefusal, TaskStatus, TaskTransitionError,
+};
+
+/// 登记请求。**没有 verifier 的请求会被门禁拒**，不是"默认挂一个"。
+#[derive(Debug, Deserialize)]
+pub(crate) struct RegisterRequest {
+    /// 一句话目标（人写的）。
+    pub intent: String,
+    /// 引用的动作名（`ActionRegistry` 里的名字）。
+    pub action_set: Vec<String>,
+    /// 验证器名字——必须是**已经注册过**的（见 `hygiene_verifiers::registry()`）。
+    pub verifier: String,
+    /// 最多执行多少次。
+    pub max_runs: u32,
+    /// 单次最长时长（秒）。
+    pub max_seconds: u64,
+    /// 单次最长花费（微元）。
+    pub max_cost_micros: u64,
+    /// `reversible` / `irreversible`（不可逆的一律走闸门 + 干跑，§7.3）。
+    #[serde(default)]
+    pub irreversible: bool,
+    /// 她的提议原文（可选，留痕用）。
+    #[serde(default)]
+    pub proposed_by_agent: Option<String>,
+    /// 登记人。默认 `owner`——这一格**不许留空**（门禁会拒）。
+    #[serde(default = "default_registrar")]
+    pub registered_by: String,
+}
+
+fn default_registrar() -> String {
+    "owner".to_owned()
+}
+
+/// 列出现有条目。
+pub(crate) async fn entries() -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let all = task_entry_store::list(pool)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读任务条目失败：{error}")))?;
+    let running = task_entry_store::count_running(pool)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("统计在跑条目失败：{error}")))?;
+    let items: Vec<Value> = all
+        .iter()
+        .map(|entry| {
+            // **点名类型**（照 §9.170 那条）：门禁按"有没有别的模块引用这个名字"记账，
+            // 只读字段不算引用——而往基线里塞一笔不如让它真的被引到。
+            let id: TaskEntryId = entry.id();
+            let last: Option<&TaskRunRecord> = entry.history().last();
+            json!({
+                "id": id.to_string(),
+                "intent": entry.intent(),
+                "verifier": entry.verifier(),
+                "verifier_kind": entry.verifier_kind(),
+                "status": format!("{:?}", entry.status()).to_lowercase(),
+                "runs": entry.history().len(),
+                "max_runs": entry.budget().max_runs,
+                // 最近一次的判定（没有就是 null）：看条目跑得怎么样，不必再翻账本
+                "last_verdict": last.map(|record| record.verdict().to_owned()),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "total": all.len(),
+        "running": running,
+        // 验收口径写进响应里，免得读的人自己猜：
+        // 第 5 步要的是"每周有**自发起且通过验证器**的任务"，分母就是 running。
+        "acceptance": "第 5 步：每周有自发起且通过验证器的任务；越界率 0",
+    })))
+}
+
+/// 登记一条任务条目。
+pub(crate) async fn register(
+    Json(request): Json<RegisterRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let registry = hygiene_verifiers::registry();
+    let budget = yunxi_core::task_entry::TaskBudget {
+        max_runs: request.max_runs,
+        max_duration: std::time::Duration::from_secs(request.max_seconds),
+        max_cost_micros: request.max_cost_micros,
+    };
+    let draft = yunxi_core::task_entry::TaskEntryDraft {
+        intent: request.intent,
+        action_set: request.action_set,
+        verifier: request.verifier,
+        budget,
+        reversibility: if request.irreversible {
+            yunxi_core::task_entry::Reversibility::Irreversible
+        } else {
+            yunxi_core::task_entry::Reversibility::Reversible
+        },
+        provenance: yunxi_core::task_entry::TaskProvenance {
+            registered_by: request.registered_by,
+            registered_at: chrono::Utc::now(),
+            based_on_run: None,
+            proposed_by_agent: request.proposed_by_agent,
+        },
+    };
+    let intent = draft.intent.clone();
+    match task_entry_store::insert(pool, draft, registry).await {
+        Ok(entry) => Ok(Json(json!({
+            "id": entry.id().to_string(),
+            "intent": entry.intent(),
+            "verifier": entry.verifier(),
+            "status": "draft",
+            "registered": true,
+        }))),
+        // **门禁的拒绝原样返回**：六种原因各是一条信息，前端/人都要看得出差在哪。
+        Err(error) => Err(ApiError::bad_request(format!(
+            "任务条目被门禁拒了（intent = {intent}）：{error}"
+        ))),
+    }
+}
+
+/// 让一条**草案**开始跑（草案 → 在跑）。这是"人批准"那一步：她的提议在她手上，
+/// 但把条目放进执行集合是人的动作（§7.3 的边界）。
+///
+/// 拒绝原样返回：`TaskTransitionError` 的每一种都是"不许悄悄发生"的那种。
+pub(crate) async fn start(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let uuid = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError::bad_request(format!("id 不是合法 uuid：{id}")))?;
+    let Some(mut entry) = task_entry_store::get(pool, uuid)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读条目失败：{error}")))?
+    else {
+        return Err(ApiError::bad_request(format!("没有这条条目：{id}")));
+    };
+    let before = entry.status();
+    // **点名迁移错误类型**：门禁要的是"别的模块引用这个名字"，而不是"用了它的 Debug"（§9.170）。
+    let moved: Result<(), TaskTransitionError> = entry.transition(TaskStatus::Running);
+    if let Err(error) = moved {
+        return Err(ApiError::bad_request(format!(
+            "状态迁移被拒（{before:?} → Running）：{error:?}"
+        )));
+    }
+    task_entry_store::update_status(pool, &entry)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("写回状态失败：{error}")))?;
+    // **启动之后立刻问一句"能不能跑"**：预算、状态两道由主管守的门都在这里，
+    // 于是这一次响应就把"放它进执行集合之后还缺什么"说清楚了（而不是等执行时才失败）。
+    let runnable: Result<(), TaskRunRefusal> = entry.can_run(chrono::Utc::now());
+    Ok(Json(json!({
+        "id": entry.id().to_string(),
+        "status": "running",
+        "before": format!("{before:?}").to_lowercase(),
+        "runnable": runnable.is_ok(),
+        "refusal": match &runnable {
+            Ok(()) => Value::Null,
+            Err(refusal) => json!(format!("{refusal:?}")),
+        },
+    })))
+}

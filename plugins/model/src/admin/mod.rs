@@ -22,6 +22,7 @@ mod memory_api;
 mod model_api;
 mod model_profiles;
 mod status_api;
+mod task_api;
 
 /// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
 pub(crate) use status_api::record_state_transitions;
@@ -441,6 +442,9 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/memory/graph", get(memory_api::graph))
         .route("/api/memory/tags", get(memory_api::tags))
         .route("/api/memory/stats", get(memory_api::stats))
+        .route("/api/tasks/entries", get(task_api::entries))
+        .route("/api/tasks/register", post(task_api::register))
+        .route("/api/tasks/{id}/start", post(task_api::start))
         .route("/api/annotation/batches", get(annotation_api::batches))
         .route("/api/annotation/queue", get(annotation_api::queue))
         .route("/api/annotation/sample", get(annotation_api::sample))

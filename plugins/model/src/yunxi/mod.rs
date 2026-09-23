@@ -20,7 +20,7 @@ mod goal_store;
 mod group_cooling_store;
 pub(crate) mod host_mediums;
 pub(crate) mod host_perception; // 宿主自己声明的知觉种类（台账 §1.3）
-mod hygiene_verifiers;
+pub(crate) mod hygiene_verifiers;
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
 mod leak_scan;
@@ -47,6 +47,7 @@ mod relation_store;
 mod replay_store;
 mod schema;
 pub(crate) mod state_heartbeat;
+pub(crate) mod task_entry_store;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
 mod verifier_store;
@@ -254,6 +255,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
     // （顺序理由见 `dialogue_store` 的模块文档）。建表失败要挡住启动：
     // 它没有既有的降级路径，静默缺表只会让将来的写入以一个更难查的方式失败。
     dialogue_store::initialize_schema(&pool).await?;
+    // 任务条目（第 5 步的第一块）：**只建表**。登记路径（人批准 + 挂验证器）还没进来，
+    // 所以这一块现在只提供"读"：有几条在跑、都长什么样（见 idle tick 的那行读数）。
+    if let Err(error) = task_entry_store::initialize_schema(&pool).await {
+        eprintln!("[WARN] 任务条目表初始化失败，第 5 步的条目读数为空: {error}");
+    }
     // 验证器判定账本（P0 第四件）：同样只建表，且**没有保留期**——
     // 它记的是"门禁本身还成不成立"，删掉就看不出无声失效。
     if let Err(error) = verifier_store::initialize_schema(&pool).await {

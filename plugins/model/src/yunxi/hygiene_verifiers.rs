@@ -136,7 +136,7 @@ fn build() -> Result<VerifierRegistry, RegisterError> {
 /// 注册表。**spec 全是常量**，构造失败只可能是改代码时写错了名字或 checks，
 /// 那由 [`tests::the_registry_is_valid`] 兜着（CI 里会红），所以这里的
 /// `expect` 不是运行时风险，而是把"不可能"写死。
-pub(super) fn registry() -> &'static VerifierRegistry {
+pub(crate) fn registry() -> &'static VerifierRegistry {
     static REGISTRY: OnceLock<VerifierRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| build().expect("卫生验证器的 spec 是常量，构造失败属编程错误"))
 }

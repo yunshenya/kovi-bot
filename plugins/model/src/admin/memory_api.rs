@@ -13,7 +13,7 @@
 //! 所有记忆摊开给人看"既不够也不合适。后台是只读视图，直接 SELECT 不会破坏
 //! 任何领域不变量。
 
-use super::ApiError;
+pub(crate) use super::ApiError;
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query};
 use chrono::{DateTime, Utc};
@@ -209,7 +209,7 @@ fn kind_meta(key: &str) -> Result<&'static RecordKind, ApiError> {
         .ok_or_else(|| ApiError::not_found(format!("未知的记录类型: {key}")))
 }
 
-fn database_pool() -> Result<&'static PgPool, ApiError> {
+pub(crate) fn database_pool() -> Result<&'static PgPool, ApiError> {
     crate::yunxi::database::pool_ref()
         .ok_or_else(|| ApiError::unavailable("PostgreSQL 连接池尚未初始化，记忆功能不可用"))
 }

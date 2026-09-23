@@ -109,6 +109,7 @@ pub mod proactive;
 pub mod replay;
 pub mod runtime;
 pub mod state;
+pub mod task_entry;
 pub mod thought;
 pub mod verifier;
 pub mod world_model;
