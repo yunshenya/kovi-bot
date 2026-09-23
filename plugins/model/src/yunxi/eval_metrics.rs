@@ -144,11 +144,15 @@ pub(super) const fn availability(id: MetricId) -> Availability {
         MetricId::LearnToUseInterval => Availability::NoProducer(
             "缺使用回执：记忆「入库」有时间戳，「第一次被用上」没有（第 4 步）",
         ),
-        MetricId::SkillReuseRate => {
-            Availability::NoProducer("缺技能库：带验证器的任务条目要到第 5 步才建（§9 依赖顺序）")
-        }
+        // **2026-09-24 改判**：技能库已经建好了——§7.1 说"技能 = 通过过验证器的任务条目 +
+        // 执行轨迹"，而那两样现在都在 `yunxi_task_entries`（条目 + 每次执行的 history）。
+        // 于是"复用率"有了定义与原料：窗口内**跑过不止一次**的条目 ÷ 窗口内跑过的条目。
+        MetricId::SkillReuseRate => Availability::Mechanical,
+        // **2026-09-24 更正理由**：验证器已经有了（§9.222），**缺的只剩"子步骤"**——
+        // 现在的条目只有"整条通过/不通过"，没有可分子步骤的结构。
+        // 把理由改准，比留着一条过时的说明有用：过时的理由会让人去建已经存在的东西。
         MetricId::TaskCompletion => Availability::NoProducer(
-            "缺验证器与子步骤：完成度按「通过验证器的子步骤 / 总子步骤」算，两者都在第 5 步",
+            "缺子步骤：条目现在只有「整条通过 / 不通过」，没有可分子步骤的结构（验证器已就位）",
         ),
         // **2026-09-24 改判**：理由里那两个东西都建好了——
         // 「自发起」= `RunTrigger::Automatic`（维护轮触发，没有人点按钮，§9.233）、
@@ -299,6 +303,32 @@ async fn self_initiated_verified(
         sqlx_core::row::Row::try_get(&row, "passed")?,
         sqlx_core::row::Row::try_get(&row, "attempts")?,
     )))
+}
+
+/// 窗口内跑过的条目里，有多少条**跑过不止一次**（复用），以及总条数。
+///
+/// `None` = 窗口内一条都没跑过（分母是"跑过的技能"，没有就判不了——不是 0）。
+async fn skill_reuse(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Option<(i64, i64)>, sqlx_core::error::Error> {
+    let row = sqlx_core::query::query(
+        "SELECT count(*) FILTER (WHERE runs >= 2) AS reused, count(*) AS used
+           FROM (
+             SELECT count(*) AS runs
+               FROM yunxi_task_entries, jsonb_array_elements(entry->'history') AS run
+              WHERE (run->>'ran_at')::timestamptz > $1
+              GROUP BY entry->>'intent'
+           ) per_entry",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    let used: i64 = sqlx_core::row::Row::try_get(&row, "used")?;
+    if used == 0 {
+        return Ok(None);
+    }
+    Ok(Some((sqlx_core::row::Row::try_get(&row, "reused")?, used)))
 }
 
 fn spontaneous_rate(initiatives: i64, window_days: i64) -> f64 {
@@ -545,6 +575,16 @@ pub(super) async fn read(
                     },
                 }
             }
+            MetricId::SkillReuseRate => match skill_reuse(pool, since).await? {
+                None => Reading::Unavailable(Availability::NoProducer(
+                    "窗口内没有跑过的条目——复用率的分母是「跑过的技能」，没有就判不了",
+                )),
+                Some((reused, used)) => Reading::Measured {
+                    value: reused as f64 / used as f64,
+                    unit: "",
+                    note: format!("窗口内跑过的条目 {used} 条，其中跑过不止一次的 {reused} 条"),
+                },
+            },
             other => Reading::Unavailable(availability(other)),
         };
         readings.push(MetricReading { id, reading });
@@ -1696,11 +1736,12 @@ mod tests {
             .iter()
             .filter(|id| matches!(availability(**id), Availability::NoProducer(_)))
             .count();
-        // **2026-09-24**：`SelfInitiatedVerifiedTasks` 从"缺生产者"改成"机械可算"
-        // （「自发起」= `RunTrigger::Automatic`、「验证器」= 条目上挂的注册验证器，
-        // 两者都在这一步建好了 ⇒ 原料在 `yunxi_task_entries.history` 里）。
-        // 于是 (机械, 要人标, 缺生产者) 从 (2, 4, 6) 变成 (3, 4, 5)。
-        assert_eq!((mechanical, labels, missing), (3, 4, 5));
+        // **2026-09-24**：两条从"缺生产者"改成"机械可算"——
+        // `SelfInitiatedVerifiedTasks`（「自发起」= `RunTrigger::Automatic`、「验证器」=
+        // 条目上挂的注册验证器）与 `SkillReuseRate`（§7.1 的"技能 = 通过过验证器的任务条目 +
+        // 执行轨迹"，两样都在 `yunxi_task_entries` 里）。
+        // 于是 (机械, 要人标, 缺生产者) 从 (2, 4, 6) 一路走到 (4, 4, 4)。
+        assert_eq!((mechanical, labels, missing), (4, 4, 4));
     }
 
     /// **"没有生产者"必须写明缺的是什么。**
