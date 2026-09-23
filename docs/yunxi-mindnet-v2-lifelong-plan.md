@@ -4890,6 +4890,83 @@ yunxi_goals 0        ｜ yunxi_expectations 0
 
 ---
 
+### 9.181 **根因可证：agenda 的"创建"分支没有生产者**（2026-09-23 上午）
+
+§9.180 说"未结之事没有启动路径"。这一轮把它读到了**可证的**程度。
+
+#### 代码事实
+
+`prepare_agenda(existing: Option<AgendaItem>)` 有两条分支（`consolidation.rs:895` 起）：
+
+```rust
+match existing {
+    Some(existing) => { … Activate / Defer / Resolve / Drop … }   // 对已有项做变换
+    None => { let value = AgendaItem::new(…); Ok(Some(MindUpsert { … })) }   // **创建**
+}
+```
+
+而 `AgendaOperation` 的**全部变体**是：
+
+```rust
+pub enum AgendaOperation { Activate, Defer, Resolve, Drop }   // ← 没有"创建"
+```
+
+四个变体**全是对已有项的变换** ✓。再看四处生产者的用法：
+
+```
+Activate ×2 ｜ Resolve ×2 ｜ Drop ×2 ｜ Defer ×1      （全仓库，去重后）
+```
+
+其中唯一的"生成者"（`mind_runtime.rs:1373`）长这样：
+
+```rust
+if self.config.agenda_enabled()
+    && let Some(item) = self.services.agenda
+        .list_active(&[MindScope::Person { person_id }], now, 1).await?
+        .into_iter().next()                       // ← **必须先有一条活着的项**
+{
+    proposal.agenda_updates.push(AgendaUpdateProposal {
+        operation: AgendaOperation::Activate,
+        item_id: Some(item.id()),                  // ← 而且带着已有的 id
+        …
+    });
+}
+```
+
+#### 于是结论是硬的
+
+> **`None` 那条"创建"分支只有在提案带 `item_id: None` 时才会走到，而仓库里没有任何一处
+> 这样产生提案。** ⇒ agenda 的创建路径**存在但不可达** ⇒ 她**永远不会有**第一条 agenda 项。
+
+这与 §9.180 的实测完全吻合（今早反思跑过、晋升过记忆，agenda 仍是 0），
+而且**不再需要靠"没跑"或"没机会"来解释**——是**没有生产者**。
+
+#### 这正是这个仓库反复猎的那一类
+
+"机制存在、文档齐、测试绿，但**没有生产者**"（§1.2 记的那族）。
+这次的具体形态：**创建分支 + 创建能力都在，只是没有任何调用者走那条路**。
+`ci-check-wired.sh` 抓的是"公开项没人引用"；**这一处抓不到**——因为
+`AgendaItem::new` 被用到了（在那个分支里），而分支本身不可达。
+
+#### 对第 5 步的意义（方向明确了）
+
+要"她有事可做"，**最直接的一件事**就是：**给 agenda 一条真正的创建路径**。
+而它的入口在代码里已经有一个天然的候选——**她自己的经历**（episode/trace）：
+
+- 巩固已经能从 episode 造长期记忆（今早 `event` 6→7 ✓、`trace promotion` ✓）；
+- 那么"**从同一条经历里造一条 agenda 项**"（"这件事还没完，我想再跟进"）
+  就是**同一条路上多推一步**，而不是新造一套机制；
+- 而且它正好补上闭环缺口：第一次反思（由高显著度触发）产出第一条未结之事；
+  此后闸门就有了第二个入口（`未结之事=true`），反思不必再等高显著度。
+
+**下一轮**：把这条读透——`consolidation` 里造长期记忆那段（`promoted_memory` / trace promotion）
+与 agenda 创建所需字段是不是同源、差在哪，然后给出**最小改动方案**（带用例与变异），
+再交给你确认要不要动（它是行为变更，且有"她自己决定去做什么"的产品含义）。
+
+**没做的**：没有代码改动；这一轮把"她有事可做"这一侧的根因读到了**可证**。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
