@@ -53,6 +53,52 @@ PROBES = [
 ]
 
 
+# 「像生产」模式用的占位正文：形状贴近真实报文（多段 system + 一小段对话），
+# 内容全是占位——这个模式回答的是"**在生产的报文形状下**模型会不会填那些字段"，
+# 不是"答得像不像她"（后者要拿真语料测，不在这里）。
+FILLER = "（占位正文，用来把报文撑到生产的形状与体量。）"
+
+
+def catalogue_messages(instruction: str, probe: str, limit: int) -> list[dict]:
+    """用仓库里真实的指令常量拼 system（含那段候选协议），再加一小段对话。"""
+    blocks = [value for value in catalogue_from_source() if value != instruction][:limit]
+    head = [{"role": "system", "content": value} for value in blocks]
+    head.append({"role": "system", "content": instruction})
+    return head + [
+        {"role": "user", "content": "在吗"},
+        {"role": "assistant", "content": "在的，怎么啦？"},
+        {"role": "user", "content": probe},
+    ]
+
+
+def production_like_messages(instruction: str, probe: str, blocks: int, target_bytes: int) -> list[dict]:
+    """多段 system（**那段指令是其中一段**，生产就是这样）+ 一小段对话。"""
+    per_block = max(1, (target_bytes - 200) // max(1, blocks))
+    fill = FILLER * max(1, per_block // (len(FILLER.encode()) or 1))
+    head = [{"role": "system", "content": f"Core 指令 {i}：{fill}"} for i in range(max(1, blocks - 1))]
+    head.append({"role": "system", "content": instruction})
+    return head + [
+        {"role": "user", "content": "在吗"},
+        {"role": "assistant", "content": "在的，怎么啦？"},
+        {"role": "user", "content": probe},
+    ]
+
+
+def catalogue_from_source() -> list[str]:
+    """把仓库里那些**指令常量**的正文取出来——生产那份 system 主要就是它们。
+
+    为什么用它们当夹具：它们**全是公开文本、不含任何用户数据**，而形状与体量
+    与生产接近（生产 system 约 11 段 / 28KB）。用占位废话撑体量是另一回事：
+    模型面对一屏废话时的行为，不等于面对一屏真指令时的行为（2026-09-23 实测过差别很大）。
+    取不到就返回空表（脚本会退回占位模式）。
+    """
+    text = SOURCE.read_text(encoding="utf-8")
+    values: list[str] = []
+    for raw in re.findall(r'const (CORE_[A-Z0-9_]+): &str = "(.*?)";\n', text, re.S):
+        values.append(raw[1].replace('\\"', '"').replace("\\\\", "\\"))
+    return values
+
+
 def instruction_from_source() -> str:
     """从源码里读那段指令（**不抄一份**：抄了就会与真正在跑的那份漂开）。"""
     text = SOURCE.read_text(encoding="utf-8")
@@ -100,6 +146,12 @@ def main() -> int:
     parser.add_argument("--api-key-env", default="KOVI_MODEL_KEY")
     parser.add_argument("--runs", type=int, default=5, help="每条输入问几遍")
     parser.add_argument("--model", default=os.environ.get("KOVI_MODEL_NAME", "deepseek-chat"))
+    parser.add_argument("--from-catalogue", action="store_true",
+                        help="system 用仓库里真实的指令常量拼（含候选协议）")
+    parser.add_argument("--like-production", action="store_true",
+                        help="用生产的报文形状（多段 system + 一小段对话，约 24KB）")
+    parser.add_argument("--blocks", type=int, default=8, help="像生产时的 system 段数")
+    parser.add_argument("--target-bytes", type=int, default=24_000, help="像生产时的报文体量")
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args()
 
@@ -116,10 +168,16 @@ def main() -> int:
     for probe in PROBES:
         hits: list[set[str]] = []
         for _ in range(args.runs):
-            messages = [
-                {"role": "system", "content": "你是芸汐，一个在 QQ 群里聊天的女孩子。" + instruction},
-                {"role": "user", "content": probe},
-            ]
+            messages = (
+                catalogue_messages(instruction, probe, args.blocks)
+                if args.from_catalogue
+                else production_like_messages(instruction, probe, args.blocks, args.target_bytes)
+                if args.like_production
+                else [
+                    {"role": "system", "content": "你是芸汐，一个在 QQ 群里聊天的女孩子。" + instruction},
+                    {"role": "user", "content": probe},
+                ]
+            )
             try:
                 content = call(args.url, api_key, args.model, messages, args.timeout)
             except (urllib.error.URLError, KeyError, json.JSONDecodeError) as error:
