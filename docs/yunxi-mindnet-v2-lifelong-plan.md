@@ -5313,6 +5313,50 @@ A1 就是"照 `relation_evidence` 写一个同形的 judgement"——范围清�
 
 ---
 
+### 9.189 整条链**静态闭合**了，只差生产上那一次事件（2026-09-23 上午）
+
+等真机判据的这轮，把"模型真填了 `open_question` 之后会怎样"从候选一路读到落库——
+结果是**每一步都通**，而且比 §9.184 说的更好：那条路**自己就会建 agenda**。
+
+#### 完整链路（每一跳都已核对）
+
+```
+① 模型在正文最前输出 open_question 候选        ← 新指令让它会这么做（离线 A/B 0/42 → 3/42 ✓）
+② parse_mind_candidates 解析（带长度上限）      core_model.rs:2138 ✓
+③ create_open_question(scope, question, …)     mind_runtime.rs:2021 ✓
+     门：config.curiosity_enabled()            **生产显式 = true** ✓
+④ ⇒ yunxi_open_questions 落库                   ✓
+⑤ ensure_agenda(AgendaSubject::OpenQuestion(id))  mind_runtime.rs:2026 ✓
+     门：config.agenda_enabled()                **生产显式 = true** ✓
+⑥ ⇒ yunxi_agenda_items 落库                     ✓
+⑦ should_reflect: unresolved = true             ✓（open_questions 非空）
+⑧ 反思定期跑（不必再等高显著度）
+⑨ Episode.unresolved = true（§9.182 的定义此时成立 ✓）⇒ 事实层持续增长
+```
+
+**⇒ 只要模型输出一次 `open_question`，第 ④ 与第 ⑥ 两张表就会从 0 变非 0，链自己转起来。**
+
+#### 这条结论把整段调查收成了一句
+
+- §9.180–§9.184 找到的是"**未结之事没有启动路径**"；
+- 现在看清：**启动路径是完整的**（④⑤⑥⑦全通，两个开关都显式开着）；
+- 唯一缺的一环是**模型愿不愿意输出那个字段** —— 而旧指令 42 次里 0 次、新指令 3 次 ✓。
+
+也就是说：**这条链此前不通，不是设计缺了哪一环，而是"那句话没说到让模型去做"**。
+（这也解释了代码注释里那句"`preferences` 与 `open_questions` 一行都没有"——
+当年注意到了现象，但没定位到"指令里只有 belief 一个例子"。）
+
+#### 剩下的唯一一件事
+
+**真机判据**（§9.186）：她下一次回复之后，`Mind decision` 行里
+`open_questions=` / `preferences=` / `interests=` 从恒 0 变非 0；
+随后 `未结之事=true` 第一次出现。
+
+**没做的**：没有代码改动；这一轮是静态核对（把 8 跳逐跳读通），
+把"预测"从模糊变成**逐跳可查**。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
