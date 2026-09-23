@@ -1,0 +1,211 @@
+//! **那段经历里有没有没了结的事**——反思之后问一次模型，把结论变成一条未结之事。
+//!
+//! # 为什么要有它（2026-09-23）
+//!
+//! 这一格是"她有事可做"这条链**唯一缺的一环**。当时的调查结论（§9.180–§9.193）：
+//!
+//! - `ensure_agenda` 是正常工作的创建器，但**每一个调用点都以"已经存在的实体"为键**
+//!   （未结线索 / 目标 / 兴趣 / 重要记忆）——**没有任何一处以"一段经历"为键**；
+//! - 而反思闸门 `should_reflect` 又要求"未结之事非空" ⇒ 形成闭环：
+//!   没有未结之事 ⇒ 不反思（除高显著度）⇒ 也长不出未结之事；
+//! - 试过一条便宜路（在那段常驻候选协议里给每个字段补例子）：**在生产形状的报文里不够**
+//!   （三档夹具实测：极简 3/42、占位 24KB 0/42、真实指令常量 0/42）⇒ 那段指令
+//!   在三十几段 system 里说不上话。
+//!
+//! 所以这里**单独问一次**：反思跑完之后，拿这段经历的摘要问模型一句
+//! "这里面有什么还没了结的？"，有就建一条 **`UnresolvedConversation`** 的未结之事。
+//!
+//! # 形状照 `relation_evidence`（那个模块已经在跑同一种调用）
+//!
+//! 纯函数门 + 一句扁平提问 + 有界解析（认不出即 `None`，不抛错）+ 带超时的异步调用
+//! + `spawn` 出去（**不挡任何回复链路**）。三个上限都是常数，可核对。
+
+use crate::model::utils::params_model_without_reply_guidance;
+use crate::model::{BotMemory, Roles};
+use kovi::tokio::time::{Duration, timeout};
+
+/// 一次判定的时间上限。超时就当"没问到"（不记账、不重试）。
+const UNRESOLVED_TIMEOUT: Duration = Duration::from_secs(8);
+/// 输出上限：它只该回答一句"是什么事"或者 `NONE`。
+const MAX_OUTPUT_TOKENS: u32 = 96;
+/// 输入上限：摘要再长也只取这么多字（与 `relation_evidence` 同量级）。
+const MAX_INPUT_CHARS: usize = 600;
+/// 一句"没了结的事"最长留这么多字（落库前截断）。
+const MAX_ANSWER_CHARS: usize = 120;
+
+/// **这一轮该不该花一次模型调用。**
+///
+/// 两条：作用域得是**某个会话**（`UnresolvedConversation` 的键是会话 id——这是硬约束，
+/// 不是偏好），而且摘要得**有内容**（空摘要问不出东西，只会白花一次调用）。
+#[must_use]
+pub(crate) fn should_judge(conversation_scope: bool, summary: &str) -> bool {
+    conversation_scope && !summary.trim().is_empty()
+}
+
+/// 那句提问。**扁平、只有一个答案**：有就说一句，没有就答 `NONE`。
+fn prompt(summary: &str) -> String {
+    format!(
+        "下面是一段刚发生过的对话经历。只回答一个问题：**这里面有没有还没了结的事**？\n\
+         ——比如有人提了问题还没人答、说好了要做的事还没做、话说到一半断了、答应过的事没兑现。\n\
+         规则：\n\
+         - **有**：只输出那一件事本身，一句话，不超过 40 字，不要解释、不要称呼、不要引号；\n\
+         - **没有**（只是闲聊、已经聊完、或者你没有把握）：只输出 `NONE`。\n\
+         - 不要输出 JSON、不要输出任何标记、不要回复这段经历里的人。\n\n\
+         经历：\n{summary}"
+    )
+}
+
+/// 解析回答：认出"没了结的那件事"就给出来；其余一律 `None`。
+///
+/// 认不出**不算错**——它与"没有未了结的事"同一个去处（不建条目），但两者在日志里分得开
+/// （调用方按 `None` 处理，这一层只负责"能不能认出来"）。
+#[must_use]
+fn parse_answer(content: &str) -> Option<String> {
+    let text = content.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return None;
+    }
+    // 判据只看**第一行**：模型有时先写一句 `NONE` 再解释，那种也算"没有"。
+    // **不能**用 `starts_with("NONE")` 判全文——真正的回答若以 "none of…" 开头
+    // （英文作答时完全可能）会被它误判成"没有"，那是把有未了结的事说成没有。
+    let first_line = text.lines().next().unwrap_or_default().trim();
+    let first_line = first_line.trim_matches('"').trim();
+    if first_line.eq_ignore_ascii_case("NONE") || first_line == "没有" {
+        return None;
+    }
+    let bounded: String = text.chars().take(MAX_ANSWER_CHARS).collect();
+    Some(bounded)
+}
+
+fn truncate(value: &str) -> String {
+    value.trim().chars().take(MAX_INPUT_CHARS).collect()
+}
+
+/// 后台问一次模型，问出"这段经历里有没有没了结的事"。
+///
+/// **超时、模型报错、解析不出——三种都返回 `None`**，各自记一行日志。
+/// 调用方拿到 `Some` 才去建未结之事。
+pub(crate) async fn judge(summary: &str) -> Option<String> {
+    let mut messages = vec![
+        BotMemory {
+            role: Roles::System,
+            content: "你是芸汐的内部反思层，只做判断，不回复用户，也不生成任何发送内容。"
+                .to_string(),
+        },
+        BotMemory {
+            role: Roles::User,
+            content: prompt(&truncate(summary)),
+        },
+    ];
+    // 与 `relation_evidence` 同一条纪律：内部判定**不挂回复风格/动作引导**
+    // （两种输出契约混在一起是 JSON 泄漏的常见来源），并给这次调用一个 purpose 标签。
+    let response = crate::model::llm_trace::with_purpose(
+        "reflection_unresolved",
+        timeout(
+            UNRESOLVED_TIMEOUT,
+            params_model_without_reply_guidance(
+                &mut messages,
+                Some(MAX_OUTPUT_TOKENS),
+                &[],
+                None,
+                None,
+            ),
+        ),
+    )
+    .await;
+    let Ok(response) = response else {
+        kovi::log::info!("[UNRESOLVED] 未了结判定超时，本次不记");
+        return None;
+    };
+    if crate::model::utils::is_model_error_response(&response.content) {
+        kovi::log::info!("[UNRESOLVED] 未了结判定失败，本次不记");
+        return None;
+    }
+    parse_answer(&response.content)
+}
+
+/// 后台问一次：**问出"没了结的事"就建一条未结之事**，不挡任何回复链路。
+///
+/// 超时上限在 `judge` 自己身上，所以模型端卡住时这个任务只会自己消失。
+/// 拿不到运行时（进程正在收尾）就什么都不做——不记日志，因为那不是异常。
+pub(crate) fn spawn_unresolved_judgement(
+    scope: yunxi_core::MindScope,
+    conversation_id: yunxi_core::ConversationId,
+    summary: String,
+) {
+    kovi::tokio::spawn(async move {
+        let Some(answer) = judge(&summary).await else {
+            return;
+        };
+        let Some(mind) = super::mind_runtime() else {
+            return;
+        };
+        if let Err(error) = mind
+            .note_unresolved_experience(scope, conversation_id, &answer)
+            .await
+        {
+            kovi::log::warn!("[UNRESOLVED] 建未结之事失败：{error}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **门要能挡住两种白花调用的情况**：不是会话作用域（键取不到）、摘要是空的。
+    ///
+    /// 变异：把 `conversation_scope &&` 去掉 ⇒ 第 2 条断言红。
+    #[test]
+    fn the_gate_refuses_when_the_key_or_the_input_is_missing() {
+        assert!(should_judge(true, "有人在问一个问题，还没人回答"));
+        assert!(
+            !should_judge(false, "有人在问一个问题"),
+            "不是会话作用域 ⇒ `UnresolvedConversation` 的键取不到，问了也建不了"
+        );
+        assert!(
+            !should_judge(true, "   "),
+            "空摘要问不出东西，只会白花一次调用"
+        );
+    }
+
+    /// **解析要认得出"没有"的各种写法，也要认得出"有"**。
+    ///
+    /// 变异：把 `upper.starts_with("NONE")` 那一支删掉 ⇒ 第 3 条断言红。
+    #[test]
+    fn the_answer_parser_separates_none_from_a_real_loose_end() {
+        assert_eq!(
+            parse_answer("云深说想找回第一条聊天记录，还没找"),
+            Some("云深说想找回第一条聊天记录，还没找".to_owned())
+        );
+        for none in ["NONE", "none", "None", "  NONE  ", "\"NONE\"", "没有"] {
+            assert_eq!(parse_answer(none), None, "「{none}」应当算没有");
+        }
+        assert_eq!(
+            parse_answer("NONE\n这里只是闲聊"),
+            None,
+            "先写 NONE 再解释的，也算没有"
+        );
+        assert_eq!(
+            parse_answer("none of them answered，那条问题还挂着"),
+            Some("none of them answered，那条问题还挂着".to_owned()),
+            "**以 none 开头的真回答不能被误判成『没有』**——那是把有未了结的事说成没有"
+        );
+        assert_eq!(parse_answer("   "), None, "空回答算没有");
+    }
+
+    /// 提问里那三条硬约束一个都不能少（它们对应解析器与隐私边界）。
+    #[test]
+    fn the_prompt_states_the_contract_the_parser_relies_on() {
+        let text = prompt("一段经历");
+        assert!(
+            text.contains("NONE"),
+            "要说清『没有』怎么答，否则模型会自由发挥"
+        );
+        assert!(text.contains("不要输出 JSON"), "内部判定不该产出 JSON");
+        assert!(
+            text.contains("不超过 40 字"),
+            "要有长度约束，否则答案会带解释"
+        );
+    }
+}

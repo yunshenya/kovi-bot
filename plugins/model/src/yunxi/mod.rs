@@ -41,6 +41,7 @@ pub(crate) mod proactive;
 pub(crate) mod proactive_state_store;
 mod prompt_gates;
 pub(crate) mod qq;
+mod reflection_unresolved;
 mod relation_note_store;
 mod relation_store;
 mod replay_store;

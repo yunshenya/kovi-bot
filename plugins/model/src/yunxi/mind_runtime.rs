@@ -2431,6 +2431,24 @@ impl MindRuntime {
         if !proposal_is_empty(&proposal) {
             self.consolidate_retry(proposal.clone()).await?;
         }
+        // **反思之后问一句"这里面有什么还没了结的"**（§9.180–§9.193 追出来的那个缺环：
+        // `ensure_agenda` 的调用点全都以"已经存在的实体"为键，没有一处以"一段经历"为键）。
+        // 只对**会话作用域**问：`UnresolvedConversation` 的键是会话 id（硬约束）。
+        if let yunxi_core::MindScope::Conversation { conversation_id } = input.scope {
+            let experience = proposal
+                .episodes
+                .iter()
+                .map(yunxi_core::Episode::summary)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if super::reflection_unresolved::should_judge(true, &experience) {
+                super::reflection_unresolved::spawn_unresolved_judgement(
+                    input.scope,
+                    conversation_id,
+                    experience,
+                );
+            }
+        }
         if self.config.agenda_enabled() {
             let half_life = self.config.agenda_half_life_hours() as f64 * 60.0 * 60.0;
             for item in self
@@ -3315,6 +3333,37 @@ impl MindRuntime {
             .find_open_by_key(scope, draft.question_key())
             .await
             .map_err(Into::into)
+    }
+
+    /// **把"这件事还没了结"落成一条未结之事**（`reflection_unresolved` 问出来的结论）。
+    ///
+    /// 这是"未结之事"这条链上**唯一一个以"一段经历"为键**的入口：别的调用点都要
+    /// "已经存在的实体"（未结线索/目标/兴趣/重要记忆），而它只要一次反思问出的结论。
+    ///
+    /// `what` 只进日志：`UnresolvedConversation` 的身份是**会话**（键是会话 id），
+    /// 那件事的具体说法由这条日志留痕。
+    pub(crate) async fn note_unresolved_experience(
+        &self,
+        scope: yunxi_core::MindScope,
+        conversation_id: yunxi_core::ConversationId,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let created = self
+            .ensure_agenda(
+                scope,
+                yunxi_core::AgendaSubject::UnresolvedConversation(conversation_id),
+                yunxi_core::AgendaSource::Reflection,
+                // 她自己反思里认出来的事：摆上台面（0.6），但初期不稳（0.4，可以随时间沉下去）。
+                0.6,
+                0.4,
+                chrono::Utc::now(),
+                TraceContext::root(EventId::new()),
+            )
+            .await?;
+        if created {
+            kovi::log::info!("[UNRESOLVED] 建了一条未结之事：{what}");
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
