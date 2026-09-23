@@ -6302,6 +6302,55 @@ D1 与 D3 各自落地时都没有新增"执行"代码——新增的只有**一
 
 ---
 
+### 9.212 D2 的机制写好了、**真召回接口也定位了**，接线留下一轮（2026-09-23 下午）
+
+第三个起步域（D2 信息盯守／植入式真值）这一轮做了两件事，**代码仍未提交**（同一原因：还没有消费者）。
+
+#### 一、机制模块写好了：`plugins/model/src/yunxi/planted_truth.rs`
+
+| 部件 | 内容 |
+|---|---|
+| `PLANT_MARKER` | `【探针·可删】`——**所有植入行都带它**，`purge` 按它删，人按它一眼认出 |
+| `Recall { planted, found, retrieved }` | 三个原始计数；`recall()` / `precision()` / `verdict()` 由它算 |
+| 两个下限 | `RECALL_FLOOR = 0.8`、`PRECISION_FLOOR = 0.9`（计划 §8.3 写死的数） |
+| `plant_facts(seed, count)` | 纯函数造探针（"月光其实是旧的阳光（第 1 号）"这类**不可能是真实聊天内容**的短句） |
+| `plant(...)` / `purge(...)` | 真写库 / **回退路径**（这个域唯一的破坏性副作用就是植入，删干净就回到原样） |
+
+三条用例（纯函数、任何环境都能跑）：两个下限**各管一半**（召回够但精确不够 ⇒ 不过，反之亦然）、
+一条都没植入时是 `Inconclusive` **不是 ** `Fail`、探针必须带标记且彼此不同。
+
+#### 二、真召回接口定位了（接线要用的就是它）
+
+```rust
+// plugins/model/src/yunxi/peer_context.rs:332 —— **生产用的那条路**（memory.search 也走它）
+pub async fn recall_filtered(
+    &self,
+    target: PeerTarget,
+    query_text: &str,
+    limit: usize,
+    kinds: &[MemoryKind],
+    min_importance: Option<u8>,
+) -> Result<Vec<Memory>>
+// 取用：`PeerContext::from_runtime()`（读运行时单例；拿不到就是 None —— 那也是"判不了"）
+```
+
+**为什么不另写一条检索**（模块文档里也写了）：另写一条只能证明"另写的那条能找回来" ✓。
+所以 D2 的"问"必须走 `recall_filtered` ✓ —— 而它需要**活的运行时**，
+这也决定了消费者是**管理端的探针端点**（那里拿得到运行时 ✓），而不是无运行时的执行器。
+
+#### 下一轮的顺序（写死）
+
+1. 管理端加三个端点：`plant`（植入 N 条并返回它们的原文）、`check`（用 `recall_filtered` 问一遍、
+   算 `Recall`、返回判定）、`purge`（按标记删干净）；
+2. 把 `hygiene.*` 那条注册表**不**动，D2 的判定由 `planted_truth::Recall::verdict()` 给出
+   （它就是 `VerifierKind::PlantedTruth` 那一档的判定 ✓）；
+3. 真机跑一轮：植入 → 问 → 看召回/精确 → **purge 删干净** → 确认库里没有残留 ✓。
+
+**没做的**：接线本身（下一轮）；D2 的判定还没有变成一条**注册过的验证器**
+（所以它现在还不能挂到任务条目上——那是接线之后的事）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
