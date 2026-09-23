@@ -32,6 +32,8 @@ const MAX_OUTPUT_TOKENS: u32 = 96;
 const MAX_INPUT_CHARS: usize = 600;
 /// 一句"没了结的事"最长留这么多字（落库前截断）。
 const MAX_ANSWER_CHARS: usize = 120;
+/// 日志里回看输入时最多打这么多字（"它看到的是什么"这一格）。
+const MAX_INPUT_PEEK_CHARS: usize = 160;
 /// 问的时候带**最近多少条**事件摘要（会话作用域）。取最近的：太久以前的事早该由巩固
 /// 去处理，而"没了结"问的是**眼下**。
 pub(crate) const MAX_RECENT_EVENTS: usize = 24;
@@ -129,9 +131,15 @@ pub(crate) async fn judge(summary: &str) -> Option<String> {
     // 还是"回答没被认出来"——两者的下一步完全不同（前者正常，后者要改解析或提问）。
     let answer = parse_answer(&response.content);
     if answer.is_none() {
+        // **把"它看到的是什么"一起打出来**：只打"答了 NONE"分不出两种情况——
+        // 那段经历真的没了结的事，还是**喂进去的东西太贫瘠**（几句"哦哦""好的"）。
+        // 判据不同，下一步也不同：前者正常，后者要往上查事件摘要本身。
+        let peek: String = summary.trim().chars().take(MAX_INPUT_PEEK_CHARS).collect();
         kovi::log::info!(
-            "[UNRESOLVED] 判定结果是『没有未了结的事』chars={}",
-            response.content.chars().count()
+            "[UNRESOLVED] 判定结果是『没有未了结的事』chars={} 输入{}字：{}",
+            response.content.chars().count(),
+            summary.trim().chars().count(),
+            peek.replace('\n', " / ")
         );
     }
     answer
