@@ -95,3 +95,51 @@ pub(crate) async fn run_once(pool: &PgPool, id: Uuid) -> Result<RunOutcome, RunR
         can_run_again,
     })
 }
+
+/// 一轮**批量执行**的结果（给日志与端点看）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunBatch {
+    pub ran: Vec<(String, String)>,     // (意图, 判定)
+    pub refused: Vec<(String, String)>, // (意图, 拒绝原因)
+    /// 跳过的：验证器不在"可以自动跑"的那一档里（见下）。
+    pub skipped: Vec<String>,
+}
+
+/// 跑一遍**所有在跑的条目**——第 5 步验收那句"每周有**自发起**且通过验证器的任务"要的就是它。
+///
+/// # 为什么只跑验证器注册表里认得的那一档
+///
+/// §8.3 的纪律：**行动空间只能与验证器同步放宽**。D1/D3 那类"查一下、判一下"的验证器
+/// （不变量、集合相等）自动跑是安全的；而 D2 的探针会**植入再删除**（真写她的记忆），
+/// 那种副作用不该在没有人的时候发生 ⇒ 它留在人工触发的那个端点上。
+pub(crate) async fn run_running_entries(pool: &PgPool) -> RunBatch {
+    let mut batch = RunBatch::default();
+    let entries = match task_entry_store::list(pool).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            batch.skipped.push(format!("读条目不成功：{error}"));
+            return batch;
+        }
+    };
+    let allowed: Vec<&str> = super::hygiene_verifiers::registry().names();
+    for entry in entries {
+        if entry.status() != yunxi_core::task_entry::TaskStatus::Running {
+            continue;
+        }
+        if !allowed.contains(&entry.verifier()) {
+            batch.skipped.push(format!(
+                "{}（验证器 {} 不在可自动跑的那一档）",
+                entry.intent(),
+                entry.verifier()
+            ));
+            continue;
+        }
+        match run_once(pool, entry.id().as_uuid()).await {
+            Ok(outcome) => batch.ran.push((entry.intent().to_owned(), outcome.verdict)),
+            Err(refused) => batch
+                .refused
+                .push((entry.intent().to_owned(), format!("{refused:?}"))),
+        }
+    }
+    batch
+}

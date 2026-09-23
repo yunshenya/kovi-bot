@@ -246,3 +246,17 @@ pub(crate) async fn proposals() -> Result<Json<Value>, ApiError> {
         "note": "她提议、人批准：这里列出的是她反思里认出来的未结之事；要不要变成任务由人决定",
     })))
 }
+
+/// 立刻跑一遍**所有在跑的条目**（与维护轮走的是**同一条代码路径**）。
+///
+/// 存在的理由：维护轮一天一次，没法当场验证；而这个端点让人（和我）能立刻看到
+/// "自动跑那一遍会做什么"。
+pub(crate) async fn run_due() -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let batch = crate::yunxi::task_runner::run_running_entries(pool).await;
+    Ok(Json(json!({
+        "ran": batch.ran.iter().map(|(intent, verdict)| json!({"intent": intent, "verdict": verdict})).collect::<Vec<_>>(),
+        "refused": batch.refused.iter().map(|(intent, why)| json!({"intent": intent, "why": why})).collect::<Vec<_>>(),
+        "skipped": batch.skipped,
+    })))
+}

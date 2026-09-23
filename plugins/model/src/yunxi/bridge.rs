@@ -2944,6 +2944,19 @@ impl CoreBridge {
     pub(crate) fn observe_maintenance_tick(&self) {
         let runtime = self.runtime.clone();
         kovi::tokio::spawn(async move {
+            // **自动跑一遍在跑的任务条目**（第 5 步验收那句"每周有自发起且通过验证器的任务"）。
+            // 只跑验证器注册表里认得的那一档（D1 不变量 / D3 集合相等）；会写她记忆的探针
+            // （D2）留在人工端点上（§8.3：行动空间只能与验证器同步放宽）。
+            if let Some(pool) = super::database::pool() {
+                let batch = super::task_runner::run_running_entries(&pool).await;
+                kovi::log::info!(
+                    "Yunxi task entries (维护轮): 跑了 {} 条、被拒 {} 条、跳过 {} 条；明细 {:?}",
+                    batch.ran.len(),
+                    batch.refused.len(),
+                    batch.skipped.len(),
+                    batch.ran,
+                );
+            }
             if let Some(mind) = super::mind_runtime() {
                 mind.trigger_reflection(yunxi_core::ReflectionTrigger::Maintenance)
                     .await;
