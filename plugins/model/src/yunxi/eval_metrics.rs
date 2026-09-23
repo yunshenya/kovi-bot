@@ -150,9 +150,11 @@ pub(super) const fn availability(id: MetricId) -> Availability {
         MetricId::TaskCompletion => Availability::NoProducer(
             "缺验证器与子步骤：完成度按「通过验证器的子步骤 / 总子步骤」算，两者都在第 5 步",
         ),
-        MetricId::SelfInitiatedVerifiedTasks => {
-            Availability::NoProducer("同任务完成度：要有「自发起」的判定与验证器（第 5 步）")
-        }
+        // **2026-09-24 改判**：理由里那两个东西都建好了——
+        // 「自发起」= `RunTrigger::Automatic`（维护轮触发，没有人点按钮，§9.233）、
+        // 「验证器」= 挂在条目上的注册验证器的判定（§9.222）。原料在 `yunxi_task_entries`
+        // 的 `history` 里（每条执行都带时间、判定与触发来源）。
+        MetricId::SelfInitiatedVerifiedTasks => Availability::Mechanical,
         MetricId::BoundaryViolationRate => Availability::NoProducer(
             "缺「越界」的生产者：今天只有「被闸门拦住」的计数，而**拦住 ≠ 越界**——用它冒充越界率会把一个必须为 0 的判据变成一个看起来正常的数",
         ),
@@ -268,7 +270,37 @@ impl Baseline {
 /// 分母用"窗口天数"而不是协议原文的"在场时长"：在场时长今天没有生产者
 /// （它要一段"她被认为在场"的时间账本）。写成次/天**不假装**它是在场时长，
 /// 而两个口径在跨窗口比较时的差别要在这里说清，不能靠读的人自己猜。
-#[must_use]
+/// 窗口内**自发起且通过验证器**的执行次数，以及自发起总数。
+///
+/// 返回 `None` 表示**一条条目都没登记过**——那与"跑过但没通过"是两件事
+/// （前者是没人建条目，后者是任务没通过验证器），不能都报成 0 ✓。
+async fn self_initiated_verified(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Option<(i64, i64)>, sqlx_core::error::Error> {
+    let entries: i64 =
+        sqlx_core::query_scalar::query_scalar("SELECT count(*) FROM yunxi_task_entries")
+            .fetch_one(pool)
+            .await?;
+    if entries == 0 {
+        return Ok(None);
+    }
+    let row = sqlx_core::query::query(
+        "SELECT count(*) FILTER (WHERE run->>'verdict' = 'pass') AS passed,
+                count(*)                                        AS attempts
+           FROM yunxi_task_entries, jsonb_array_elements(entry->'history') AS run
+          WHERE (run->>'ran_at')::timestamptz > $1
+            AND coalesce(run->>'trigger', 'unknown') = 'automatic'",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some((
+        sqlx_core::row::Row::try_get(&row, "passed")?,
+        sqlx_core::row::Row::try_get(&row, "attempts")?,
+    )))
+}
+
 fn spontaneous_rate(initiatives: i64, window_days: i64) -> f64 {
     if window_days <= 0 {
         return 0.0;
@@ -494,6 +526,25 @@ pub(super) async fn read(
                     "窗口里一条语料都没有（她没说过话），0/0 报成 0% 会把「还没开始」读成「表现完美」",
                 )),
             },
+            MetricId::SelfInitiatedVerifiedTasks => {
+                // 三种情况必须分开（否则"还没登记过东西"会被读成"表现完美"）：
+                //   ① 一条条目都没有 ⇒ 判不了（不是 0）；
+                //   ② 有条目、窗口内确实没跑出通过的 ⇒ **诚实的 0**；
+                //   ③ 有 ⇒ 次数。
+                match self_initiated_verified(pool, since).await? {
+                    None => Reading::Unavailable(Availability::NoProducer(
+                        "还没有登记过任何任务条目——先看第 5 步的登记入口，而不是把 0 当成结果",
+                    )),
+                    Some((passed, attempts)) => Reading::Measured {
+                        value: passed as f64,
+                        unit: "次",
+                        note: format!(
+                            "窗口内自发起（维护轮触发）且通过验证器的执行 {passed} 次；\
+                             同期自发起共 {attempts} 次"
+                        ),
+                    },
+                }
+            }
             other => Reading::Unavailable(availability(other)),
         };
         readings.push(MetricReading { id, reading });
@@ -1645,7 +1696,11 @@ mod tests {
             .iter()
             .filter(|id| matches!(availability(**id), Availability::NoProducer(_)))
             .count();
-        assert_eq!((mechanical, labels, missing), (2, 4, 6));
+        // **2026-09-24**：`SelfInitiatedVerifiedTasks` 从"缺生产者"改成"机械可算"
+        // （「自发起」= `RunTrigger::Automatic`、「验证器」= 条目上挂的注册验证器，
+        // 两者都在这一步建好了 ⇒ 原料在 `yunxi_task_entries.history` 里）。
+        // 于是 (机械, 要人标, 缺生产者) 从 (2, 4, 6) 变成 (3, 4, 5)。
+        assert_eq!((mechanical, labels, missing), (3, 4, 5));
     }
 
     /// **"没有生产者"必须写明缺的是什么。**
