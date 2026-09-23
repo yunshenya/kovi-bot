@@ -374,7 +374,7 @@ pub(super) const SING_TEMPLATES_PREFIX: &str = "可用旋律模板：";
 /// 模型猜不到字段名。两条硬约束都对应解析器：整块必须在正文最前面（`parse_core_response`
 /// 要求 `starts_with`）、键名一个字都不能错——`CoreInteractionCues` 是
 /// `deny_unknown_fields`，多一个键整块作废（连同一块里的情绪线索一起丢）。
-const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120}}}[[/INTERACTION_CUES]]——候选必须写进 mind_candidates。其他字段：preference{subject, valence_delta_milli ±1~100}、interest{topic, novelty_milli 0~1000}、open_question、curiosity。belief 可加 nature:\"fact\"（不写即立场）。键名不能改也不能加，多写整块作废；本提示已列出的投递标记写在这段后；这是唯一允许的 JSON，正文不再输出内部标记。";
+const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120},\"preference\":{\"subject\":\"在意的\",\"valence_delta_milli\":60},\"interest\":{\"topic\":\"话题\",\"novelty_milli\":500},\"open_question\":\"没弄明白的疑问\",\"curiosity\":\"想多知道的\"}}[[/INTERACTION_CUES]]——键名不能改也不能加，多写整块作废；投递标记写在这段后。";
 /// 接续回合的可见回复契约：可以回，也可以不回；只有具体的新内容值得占一条消息。
 pub(crate) const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
 const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。";
