@@ -27,8 +27,58 @@
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
+use std::sync::OnceLock;
 use uuid::Uuid;
-use yunxi_core::verifier::Verdict;
+
+use yunxi_core::verifier::{RegisterError, Verdict, VerifierKind, VerifierRegistry, VerifierSpec};
+
+/// D2 这条验证器在注册表里的名字。
+pub(crate) const VERIFIER_NAME: &str = "probe.planted_truth_recall";
+
+/// D2 的注册表。**与卫生那套分开**：卫生的验证器是"查一下就能判"，
+/// 而它要植入再删除（真写她的记忆）⇒ 它**不进自动那一档**（`task_runner` 只认卫生注册表）。
+///
+/// spec 全是常量，构造失败只可能是改代码时写错了名字或 checks —— 那由用例兜着。
+pub(crate) fn registry() -> &'static VerifierRegistry {
+    static REGISTRY: OnceLock<VerifierRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = VerifierRegistry::new();
+        registry
+            .register(spec().expect("D2 的 spec 是常量，构造失败属编程错误"))
+            .expect("D2 的 spec 是常量，注册失败属编程错误");
+        registry
+    })
+}
+
+fn spec() -> Result<VerifierSpec, RegisterError> {
+    VerifierSpec::new(
+        VERIFIER_NAME,
+        VerifierKind::PlantedTruth,
+        "植入若干条唯一代号的探针事实，再用生产召回路径问一遍：召回率 ≥0.8",
+    )
+}
+
+/// 把这一轮的判定**记进第 1 步就有的验证器判定账本**（`yunxi_verifier_verdicts`）。
+///
+/// 为什么进账本而不是进任务条目的 `history`：探针需要"问谁"这个参数，
+/// 而 `TaskEntry` 没有那一格。而账本本来就是"每个判定一行"的地方——
+/// 进去之后 D2 与 D1/D3 可比、可追，也一起被"门禁自己有没有失效"那套监控看着 ✓。
+pub(crate) async fn record_verdict(
+    pool: &PgPool,
+    recall: Recall,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(u64, Vec<super::verifier_store::GateAlert>)> {
+    // **从注册表里取**，而不是现造一个：账本记的必须是"注册过的那条"，
+    // 现造的 spec 名字写错也照样能进账本，那就失去意义了。
+    let spec = registry()
+        .get(VERIFIER_NAME)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("D2 的验证器没在注册表里：{VERIFIER_NAME}"))?;
+    let verdict = recall.verdict();
+    let alerts =
+        super::verifier_store::append_run(pool, now, Uuid::new_v4(), &[(spec, verdict)]).await?;
+    Ok(alerts)
+}
 
 /// 植入事实的标记。**所有植入行都带它**——`purge` 按它删，人按它一眼认出。
 pub(crate) const PLANT_MARKER: &str = "【探针·可删】";

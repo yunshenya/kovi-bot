@@ -144,6 +144,12 @@ pub(crate) async fn check(Json(request): Json<ProbeRequest>) -> Result<Json<Valu
         retrieved,
     };
     let verdict = recall.verdict();
+    // **记进验证器判定账本**（第 1 步那一件）：D2 与 D1/D3 因此可比、可追，
+    // 也一起被"门禁自己有没有失效"那套监控看着（§9.217）。
+    let now = chrono::Utc::now();
+    let (recorded, alerts) = planted_truth::record_verdict(pool, recall, now)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("记账失败：{error}")))?;
     Ok(Json(json!({
         "planted_in_db": planted_now,
         "asked": facts.len(),
@@ -154,6 +160,8 @@ pub(crate) async fn check(Json(request): Json<ProbeRequest>) -> Result<Json<Valu
         "verdict": verdict.as_str(),
         "checks": verdict.reason(),
         "detail": detail,
+        "recorded_rows": recorded,
+        "alerts": alerts.len(),
     })))
 }
 
