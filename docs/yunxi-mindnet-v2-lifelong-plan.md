@@ -5392,6 +5392,33 @@ A1 就是"照 `relation_evidence` 写一个同形的 judgement"——范围清�
 
 ---
 
+### 9.191 等判据的这轮：把 A1 的落点读**具体**（2026-09-23 上午）
+
+真机判据仍在攒（11:52：`open_questions=0`、`agenda=0`、`未结之事=true=0`，回复数 ~20，
+按 §9.190 的规则**还没到能下结论的样本量**，所以这一轮不写"还没出"的重复记录，
+而是把**万一要走 A1** 的落点读具体——免得门槛一到才发现还要摸。
+
+#### `relation_evidence.rs`（516 行）就是 A1 要照抄的形状
+
+| 它有什么 | 作用 |
+|---|---|
+| `EVIDENCE_TIMEOUT = 8s`、`MAX_OUTPUT_TOKENS = 160`、`MAX_INPUT_CHARS = 400` | **三个上限**：超时、输出长度、输入长度（都是常数，可核对） |
+| `should_judge(...)` / `should_judge_private(text, enabled)` | **纯函数门**：该不该为这条消息花一次模型调用（可单测） |
+| `prompt(question, sender_label, text)` | 提示词拼装（含 `EvidenceQuestion` 枚举——**问哪一种**是显式的） |
+| `parse_judgement(content) -> Option<RelationJudgement>` | 解析模型输出（认不出就 `None`，**不抛错**） |
+| `judge(...)` | 真正的异步调用（带超时） |
+| `truncate(value)` | 输入截断 |
+
+⇒ A1 就是**同形的兄弟模块**（例如 `reflection_unresolved.rs`）：一个纯函数门（这次问的是
+"这一轮有没有值得问的经历"）、一句提问、一个有界解析、一个 `spawn`，然后在
+`Ok(Some(未了结))` 时调 `ensure_agenda(AgendaSubject::UnresolvedConversation(conversation_id))`
+——**用的全是现成件**（§9.189 那 8 跳里，缺的只是"谁来产出一个以经历为键的 subject"）。
+
+**没做的**：没有写 A1 的代码——按 §9.185 定下的顺序，先等便宜路的判据；
+这一轮只是让"要不要上 A1"这个决定**随时可以立刻执行**。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
