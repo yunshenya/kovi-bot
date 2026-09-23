@@ -124,7 +124,17 @@ pub(crate) async fn judge(summary: &str) -> Option<String> {
         kovi::log::info!("[UNRESOLVED] 未了结判定失败，本次不记");
         return None;
     }
-    parse_answer(&response.content)
+    // **"模型回答了 NONE"与"认不出来"必须分得开**（2026-09-23 补）：
+    // 这一格此前只回一个 `None`，于是真机上看不出是"她这段经历确实没了结的事"
+    // 还是"回答没被认出来"——两者的下一步完全不同（前者正常，后者要改解析或提问）。
+    let answer = parse_answer(&response.content);
+    if answer.is_none() {
+        kovi::log::info!(
+            "[UNRESOLVED] 判定结果是『没有未了结的事』chars={}",
+            response.content.chars().count()
+        );
+    }
+    answer
 }
 
 /// 后台问一次：**问出"没了结的事"就建一条未结之事**，不挡任何回复链路。
@@ -138,6 +148,7 @@ pub(crate) fn spawn_unresolved_judgement(
 ) {
     kovi::tokio::spawn(async move {
         let Some(answer) = judge(&summary).await else {
+            // `judge` 已经把三种原因（超时/模型报错/认不出）各记了一行；这里不再重复。
             return;
         };
         let Some(mind) = super::mind_runtime() else {
