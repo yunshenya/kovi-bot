@@ -112,6 +112,15 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     ("phone_reply", "电话回复"),
     ("stance_formation", "立场形成（反思里到期问一次）"),
     ("stance_dedup", "立场查重（读两边全文再拍板）"),
+    (
+        "relation_evidence",
+        "相处证据判定（指向她的消息是不友好/友好/中性）",
+    ),
+    (
+        "reflection_unresolved",
+        "未了结判定（反思里问这段经历有没有没了结的事）",
+    ),
+    ("memory_consolidation", "记忆巩固（把一组相关经历并成一句）"),
 ];
 
 /// 记录一次成功的模型调用。
