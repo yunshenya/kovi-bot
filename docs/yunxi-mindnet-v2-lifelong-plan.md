@@ -4697,6 +4697,57 @@ yunxi_affect_states（98 行）：min 0.500 ｜ avg 0.896 ｜ max 0.995
 
 ---
 
+### 9.177 **§9.147 那个修复在生产上被走到了，而且成功了**（2026-09-23 上午）
+
+早上群里活跃起来（08 点那小时 168 个回合），于是等了一整夜的东西出现了：
+
+```
+本进程内：反思失败 0 ｜ 完成 2 ｜ 晋升 1（进程自 2026-09-23 02:40:32）
+事实层：conversation 2337 ｜ emotion 18 ｜ event **7**     ← 原来是 6
+```
+
+原文（同一秒里连着几行，链条一眼可见）：
+
+```
+[09:30:34] reflection not worth it: … scope=Conversation { … }
+[09:30:34] reflection not worth it: … scope=Global
+[09:35:34] reflection not worth it: … scope=Conversation { … }
+[09:35:34] Yunxi trace promotion: 1 of 200 traces became long-term memories (0 of them consolidated from several experiences)
+[09:35:34] Yunxi Mind reflection finished: 一轮反思走完了        ← **成功**
+[09:35:34] reflection not worth it: … scope=Global
+```
+
+#### 这一屏同时证到了四件事
+
+| # | 证到了什么 | 依据 |
+|---|---|---|
+| ① | **§9.147 的证据上限修复是真的**：反思**跑完了**、`失败 0` | `reflection finished` + 本进程失败 0 |
+| ② | **晋升真的发生了** | `trace promotion: 1 of 200 traces became long-term memories` |
+| ③ | **事实层开始长** | `event` 从 **6 → 7**（这是这段追下来第一次看到它动） |
+| ④ | **反思是按 scope 分开判的**：`Global` 不值得、`Conversation` 值得 | 同一秒里两种结论并存 ⇒ §9.156 那条闸门确实是 per-scope 的 |
+
+#### 两条要记清的口径（免得读错）
+
+- **晋升有两条路**：§9.145 读到的 `promote_episodes_into`（"1 of 1 **episodes**"）
+  与这里的 `trace promotion`（"1 of 200 **traces**"，注明"0 of them consolidated from
+  several experiences"）。前者是 episode→长期记忆，后者是**痕迹→长期记忆**。
+  两条都在跑，今天动的是后者；
+- **`未结之事=false` 仍然是常态**（那行 `not worth it` 一直在打）：今天这两次反思是
+  **高显著度**（`trigger` 或显著度）撑起来的，不是"她手上有未结之事"——
+  所以 §9.162 那条链**没有被推翻**，只是说明"活跃时段仍会有值得反思的时刻"。
+
+#### 于是 §9.144 → §9.147 这条线**结清了**
+
+| 曾经的状态 | 现在 |
+|---|---|
+| 反思 7 天失败 64 次、成功只剩 8 次 | **失败 0、完成 2、晋升 1**（12 小时窗口） |
+| 事实层 2214 对话 vs 23 事实，且**从不增长** | `event` **6 → 7** —— 它开始长了 |
+| "修好了没有"无法判断 | 判据齐：`verify-active-recall.sh` 的"事实层健康度"一节一行给出这三个数 |
+
+**没做的**：没有新的代码改动——这一轮只是**读到了等了一夜的证据**。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
