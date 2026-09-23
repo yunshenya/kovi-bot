@@ -1,6 +1,6 @@
 # docs/ 文档地图
 
-> **状态：** 现状 · 2026-09-20 重构 · 本文件只做指路与状态声明，不复制内容；契约以代码为准
+> **状态：** 现状 · 2026-09-20 重构 · 本文件只做指路与状态声明，不复制内容；契约以代码为准（2026-09-23 复核并更正 §7 的 v5 一行）
 
 **契约是代码**：`crates/yunxi-core/src`（109 文件 / 96,038 行）与 `plugins/model/src`（150 文件 /
 157,061 行）。这里的文档是某一时刻的快照、某一轮的设计意图，或某个专题的记录。
@@ -95,6 +95,12 @@
 | P5 | 自发接触内核化（替换宿主随机抽签） | 未开始 |
 | P6 | 持续闭环 + 治理（三速学习、评测门禁） | 未开始；依据见 [`research/learning-loop.md`](research/learning-loop.md) |
 
+**P2 的另一条供给路径（评估稿，未拍板、未实施）**：[`jev-constrained-decision-channel.md`](jev-constrained-decision-channel.md)
+——TypeSafe Jev（托管受约束决策模型：`choice`/`score`/`noul` 三种原语，输出不是文本）
+的接入评估。它把仓库里"答案空间可枚举"的那几格（影子提问、立场查重、相处证据）从
+"提示词约定 + 事后猜解析"换成受约束通道，**且不需要训练权重**；文档同时如实记着两个未决项：
+**中文准确率一次都没实测过**、数据出境待定。
+
 **自研可增长模型 + 4c4g 云端部署**：[`yunxi-custom-model-growth-plan.md`](yunxi-custom-model-growth-plan.md)
 ——4 GB 的真实内存账（实测 GGUF 尺寸）、prefill 才是真瓶颈（17–30 tok/s）、
 四种部署形态、自研的两种口径、增长阶梯（词表→记忆→技能→宽度/深度→适配器）与产物流水线。
@@ -175,7 +181,7 @@ Cortex 目录 `crates/yunxi-core/src/cortex/` **尚不存在**（2026-09-20 核�
 | v2 需求 | [`yunxi-core-architecture.md`](yunxi-core-architecture.md) | 历史归档：同上 | [`yunxi-core-v2-alignment.md`](yunxi-core-v2-alignment.md) |
 | v3.1 | [`yunxi-executive-v3.1-…-clean.md`](yunxi-executive-v3.1-intrinsic-model-implementation-ready-clean.md) | **已实施**：`executive/`、`model/intrinsic/` 是它的落地 | 代码 |
 | v4 | [`yunxi-world-model-v4.md`](yunxi-world-model-v4.md) | **部分实施**：域层已落地；行为接入默认关闭；§0.1 是状态表 | §0.1 + [`-rollout.md`](yunxi-world-model-v4-rollout.md) |
-| v5 | [`yunxi-model-fabric-v5.md`](yunxi-model-fabric-v5.md) | **已实施**：`model/` 与按角色路由是它的落地 | 代码 |
+| v5 | [`yunxi-model-fabric-v5.md`](yunxi-model-fabric-v5.md) | **部分实施**：本地 intrinsic runtime 与 `Strong→Intrinsic→Reflex` 两档回退是它的落地；**按角色路由那一半零命中**（`ModelRole`/`ModelRouter`/`PrivacyClass`/`SchemaSpec`/`NoEligibleBackend` 全仓无匹配；`plugins/model/src/yunxi/core_model.rs:895` 是档位枚举 `HostModelRoute::{Strong,Intrinsic,Reflex}`） | 代码 + [`jev-constrained-decision-channel.md`](jev-constrained-decision-channel.md) §4.1 |
 | v6 | [`yunxi-runtime-foundation-v6.md`](yunxi-runtime-foundation-v6.md) | **部分实施**：任务监督落在宿主 `plugins/model/src/{agent_runs.rs,agent_tasks.rs}`；`TaskSupervisor`/`TaskRecord` 在 core 里零命中 | [`agent-runs.md`](agent-runs.md) |
 | v7 | [`yunxi-perception-action-loop-v7.md`](yunxi-perception-action-loop-v7.md) | **未按本文形态实施**：知觉/行动分落在 `world_model/` 与 09-18 的模块重构里 | [`yunxi-core-boundary.md`](yunxi-core-boundary.md) |
 | v8 | [`yunxi-affordance-cognitive-io-v8.md`](yunxi-affordance-cognitive-io-v8.md) | **未实施**（自评）：29 条 DoD 已体现 4 / 部分 9 / 缺失 16，类型与模块零命中 | 无 |
