@@ -90,7 +90,7 @@ impl ExpressionMotive {
 
     /// 中文口径，给提示词里的"她为什么想说"用。
     ///
-    /// 放在 Core 而不是宿主：这七种动机是 Core 的**封闭词汇**，换一个宿主不该换
+    /// 放在 Core 而不是宿主：这六种动机是 Core 的**封闭词汇**，换一个宿主不该换
     /// 一套说法。宿主只负责把它放进自己的措辞里（与 `profile_lines` 同一条分工）。
     #[must_use]
     pub const fn label(self) -> &'static str {
