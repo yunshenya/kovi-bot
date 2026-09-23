@@ -101,8 +101,11 @@ pub(crate) async fn get(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<
     }
 }
 
-/// 把状态写回去（状态迁移之后调用）。
-pub(crate) async fn update_status(pool: &PgPool, entry: &TaskEntry) -> anyhow::Result<()> {
+/// 落盘**整份条目**（状态迁移之后、以及每跑一次之后都调它）。
+///
+/// 名字是 `save` 而不是 `update_status`：它写的是整个 `entry`（含 `history`），
+/// 叫成"只改状态"会让调用方以为历史不会跟着走。
+pub(crate) async fn save(pool: &PgPool, entry: &TaskEntry) -> anyhow::Result<()> {
     query(&format!(
         "UPDATE {TABLE} SET status = $2, entry = $3 WHERE id = $1"
     ))

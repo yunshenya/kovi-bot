@@ -445,6 +445,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/tasks/entries", get(task_api::entries))
         .route("/api/tasks/register", post(task_api::register))
         .route("/api/tasks/{id}/start", post(task_api::start))
+        .route("/api/tasks/{id}/run", post(task_api::run))
         .route("/api/annotation/batches", get(annotation_api::batches))
         .route("/api/annotation/queue", get(annotation_api::queue))
         .route("/api/annotation/sample", get(annotation_api::sample))

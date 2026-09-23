@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::memory_api::{ApiError, database_pool};
 use crate::yunxi::hygiene_verifiers;
 use crate::yunxi::task_entry_store;
+use crate::yunxi::task_runner;
 use yunxi_core::task_entry::{
     TaskEntryId, TaskRunRecord, TaskRunRefusal, TaskStatus, TaskTransitionError,
 };
@@ -162,7 +163,7 @@ pub(crate) async fn start(
             "状态迁移被拒（{before:?} → Running）：{error:?}"
         )));
     }
-    task_entry_store::update_status(pool, &entry)
+    task_entry_store::save(pool, &entry)
         .await
         .map_err(|error| ApiError::internal_explained(format!("写回状态失败：{error}")))?;
     // **启动之后立刻问一句"能不能跑"**：预算、状态两道由主管守的门都在这里，
@@ -178,4 +179,29 @@ pub(crate) async fn start(
             Err(refusal) => json!(format!("{refusal:?}")),
         },
     })))
+}
+
+/// **跑一次**：按条目挂的验证器真跑一遍，并把这次执行记进 `history`。
+///
+/// 现在只有这一种触发方式（人手点一下）。**没有自动续跑**——第 5 步的纪律是
+/// "行动空间只能与验证器同步放宽"（§8.3），而在只有一个验证器族的时候，
+/// "她自己在后台反复跑"还不该存在。
+pub(crate) async fn run(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let uuid = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError::bad_request(format!("id 不是合法 uuid：{id}")))?;
+    match task_runner::run_once(pool, uuid).await {
+        Ok(outcome) => Ok(Json(json!({
+            "ran": true,
+            "run_index": outcome.run_index,
+            "max_runs": outcome.max_runs,
+            "verdict": outcome.verdict,
+            "checks": outcome.checks,
+            "can_run_again": outcome.can_run_again,
+        }))),
+        // 拒绝原样带出：NotFound / 状态不对 / 预算用尽 / 验证器这一轮没跑
+        Err(refused) => Err(ApiError::bad_request(format!("跑不了：{refused:?}"))),
+    }
 }

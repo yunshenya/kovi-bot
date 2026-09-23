@@ -48,6 +48,7 @@ mod replay_store;
 mod schema;
 pub(crate) mod state_heartbeat;
 pub(crate) mod task_entry_store;
+pub(crate) mod task_runner;
 pub(crate) mod turn_gate_runtime; // TurnGate completion host runtime (Phase 2)
 pub(crate) mod turn_gate_shadow; // TurnGate response head shadow ledger (Phase 3)
 mod verifier_store;
