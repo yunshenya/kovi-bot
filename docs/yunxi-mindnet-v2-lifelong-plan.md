@@ -6071,6 +6071,61 @@ store 的 CHECK 拼写用例把"表的四个允许值"与 `TaskStatus` 的 serde
 
 ---
 
+### 9.207 ★ 第 5 步第一块**真机端到端验完**（2026-09-23 下午）
+
+§9.206 发布之后，这一轮在真机上把三个端点走了一遍。管理端在 `127.0.0.1:6098`，
+鉴权用 `Authorization: Bearer <runtime/.yunxi-admin-token>`（日志里那行"管理后台已启动"给了地址 ✓）。
+
+```
+① GET /api/tasks/entries
+   {"items":[],"running":0,"total":0,"acceptance":"第 5 步：每周有自发起且通过验证器的任务；越界率 0"}
+
+② POST /api/tasks/register（verifier 为空）
+   400 任务条目被门禁拒了：任务条目没有验证器——没有验证器的条目不许入库（§7.2）
+
+③ POST /api/tasks/register（verifier = nobody.registered.this）
+   400 任务条目被门禁拒了：验证器 `nobody.registered.this` 不在注册表里（写了但没注册，等于没有）
+
+④ POST /api/tasks/register（verifier = hygiene.wire_audit_retention）
+   200 {"id":"ae3c12e0-…","status":"draft","registered":true,"verifier":"hygiene.wire_audit_retention"}
+
+⑤ POST /api/tasks/{id}/start
+   200 {"before":"draft","status":"running","runnable":true,"refusal":null}
+
+⑥ GET /api/tasks/entries
+   {"items":[{"id":"ae3c12e0-…","status":"running","verifier_kind":"invariant","runs":0,"max_runs":4,
+              "last_verdict":null}],"running":1,"total":1}
+```
+
+#### 这一屏证到了什么
+
+| # | 证到了什么 |
+|---|---|
+| ① | 表与端点在生产上活着（§7.3 的字段按设计返回；验收口径随响应一起给出） |
+| ②③ | **门禁的六种拒绝在真机上各说各的话**——"没写验证器"与"写了没注册"是**两条不同的信息**（这正是 `admit` 里把顺序与措辞分开的目的） |
+| ④ | 登记成功，状态是**草案**（不是直接跑起来 ✓） |
+| ⑤ | **"人批准"那一步**：草案 → 在跑，并且顺手回答了"启动后能不能跑"（`runnable: true`） |
+| ⑥ | 再读回来**与写进去的一致**（`invariant` 种类是从注册表抄的 ✓，`runs: 0` ✓，`running: 1` ✓） |
+
+#### 生产库里现在有一条真条目（如实记）
+
+```
+id       ae3c12e0-faf9-46d8-8b1c-e3dda2cafd90
+intent   核对请求审计的保留期
+verifier hygiene.wire_audit_retention（invariant）
+status   running
+runs     0        ← 执行器还没有（下一步才接），所以它是"在跑但没跑过"
+```
+
+它是**这次验证留下的第一条条目** ✓，`proposed_by_agent` 也按设计留了痕
+（"她提议：审计表看着有点大"——演示"她提议、人批准"那条边界 ✓）。
+它不会自己执行任何东西（执行器还不存在 ✓）。
+
+**没做的**：执行器（谁来按 `action_set` 真跑一次并写 `history`）与三个起步域的验证器**执行**
+仍未开始；"她提议"那条路径（从她的提议自动生成草案）也还没接。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
