@@ -5136,6 +5136,60 @@ A1：  让反思的模型判断产出一个 subject ——以**这一轮的 scop
 
 ---
 
+### 9.185 A1 出现一条**便宜得多**的路：通道是好的，模型只用了其中一个字段（2026-09-23 上午）
+
+准备实现 A1（给反思加一次模型调用）时，先去找"最省的模型+结构化输出模板"，
+结果撞见**已经存在的那条通道**——而生产数据把问题指得非常窄。
+
+#### 通道早就存在，而且解析、存储、指令都齐
+
+```rust
+// core_model.rs:377（正文最前面那段 JSON）
+const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段…
+[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",…}}}[[/INTERACTION_CUES]]
+——候选必须写进 mind_candidates。其他字段：preference{…}、interest{…}、**open_question**、curiosity。…";
+```
+
+`open_question` **本来就在模型可以填的候选里** ✓，解析（`parse_mind_candidates`）与落库也在 ✓。
+而代码注释里还留着当年的记录：**"`yunxi_beliefs` 长期 0 行、`preferences` 与 `open_questions` 一行都没有"**
+——说明这件事被注意到过，也修过（那条指令就是修的结果）。
+
+#### 生产数据把它指得很窄
+
+近 24 小时的 `Mind decision` 行（括号里是各表的条数）：
+
+```
+76 次  beliefs=0 preferences=0 interests=0 open_questions=0 agenda=0
+17 次  beliefs=8 preferences=0 interests=0 open_questions=0 agenda=0
+ 7 次  beliefs=1 …
+ 3 次  beliefs=2 …
+ 1 次  beliefs=4 …
+```
+
+⇒ **`beliefs` 会涨（0→8），而 `preferences` / `interests` / `open_questions` / `agenda` 恒为 0。**
+
+> **通道是好的、解析是好的、落库是好的——模型只用了 `belief` 这一个字段。**
+
+（一个很可能的直接原因：那段指令里**唯一的例子就是 `belief`** ✓，而另外三个字段只列了名字与参数名。）
+
+#### 于是 A1 的计划改了（同样的目标，代价小一个数量级）
+
+| 原计划 | 新计划（先做） |
+|---|---|
+| 给反思新增一次模型调用 + 新协议 + 解析 + 失败处理 | **先让模型真的用 `open_question`**：把那段指令改成**四个字段各有一个最小例子**（尤其 `open_question`），保持扁平 ✓ |
+| 代价：新提示词/协议/token/失败模式 | 代价：一次提示词改动；判据现成 |
+
+**判据（两条，都可数）**：
+1. `Mind decision` 行里的 `open_questions=` / `preferences=` / `interests=` 从**恒 0** 变成**偶尔非 0**；
+2. 随之 `should_reflect` 的 `未结之事=true` 第一次出现（§9.172 那个信号）——
+   **链就从这里开始转** ✓。
+
+若试过之后模型仍然不填，**再回到 A1**（新增模型调用）——那时就是有依据的选择，而不是先做重的。
+
+**没做的**：没有代码改动（这一轮是读+量）；提示词改动属行为变更，按计划下一轮做并当场量判据。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
