@@ -32,6 +32,13 @@ const MAX_OUTPUT_TOKENS: u32 = 96;
 const MAX_INPUT_CHARS: usize = 600;
 /// 一句"没了结的事"最长留这么多字（落库前截断）。
 const MAX_ANSWER_CHARS: usize = 120;
+/// **问之前先看材料够不够**：少于这么多字就别花那次调用。
+///
+/// 2026-09-23 真机定的：13:58 那次探针拿到的输入只有 27 字，而且是
+/// `non-text conversation event` 这种**占位摘要**（上一个事件是图片/语音类消息，
+/// 反思窗口只收 `MessageReceived`，而它照样会进来，摘要却只有占位文本）。
+/// 模型在那 27 字上答 `NONE` 是**对的**——错的是门：它只查了"非空"。
+const MIN_MATERIAL_CHARS: usize = 60;
 /// 日志里回看输入时最多打这么多字（"它看到的是什么"这一格）。
 const MAX_INPUT_PEEK_CHARS: usize = 160;
 /// 问的时候带**最近多少条**事件摘要（会话作用域）。取最近的：太久以前的事早该由巩固
@@ -44,7 +51,16 @@ pub(crate) const MAX_RECENT_EVENTS: usize = 24;
 /// 不是偏好），而且摘要得**有内容**（空摘要问不出东西，只会白花一次调用）。
 #[must_use]
 pub(crate) fn should_judge(conversation_scope: bool, summary: &str) -> bool {
-    conversation_scope && !summary.trim().is_empty()
+    conversation_scope && material_chars(summary) >= MIN_MATERIAL_CHARS
+}
+
+/// 输入里**非空行的字数**——空行（没有摘要的事件）不算材料。
+fn material_chars(summary: &str) -> usize {
+    summary
+        .lines()
+        .map(|line| line.trim().chars().count())
+        .filter(|count| *count > 0)
+        .sum()
 }
 
 /// 那句提问。**扁平、只有一个答案**：有就说一句，没有就答 `NONE`。
@@ -179,10 +195,30 @@ mod tests {
     ///
     /// 变异：把 `conversation_scope &&` 去掉 ⇒ 第 2 条断言红。
     #[test]
-    fn the_gate_refuses_when_the_key_or_the_input_is_missing() {
-        assert!(should_judge(true, "有人在问一个问题，还没人回答"));
+    fn the_gate_refuses_thin_material() {
+        // 真机 13:58 的原样输入：27 字占位摘要 ⇒ 不该花那次调用。
         assert!(
-            !should_judge(false, "有人在问一个问题"),
+            !should_judge(true, "non-text conversation event"),
+            "占位摘要（非文本消息）不算材料——模型在那上面只能答『没有』"
+        );
+        // 空行不算材料：反思窗口里常有"没有摘要"的事件。
+        assert!(!should_judge(true, "\n\n   \n"));
+        // 有真内容就该问。
+        let real = "云深：有没有人知道这个报错怎么修，说是什么 cannot borrow as mutable，我贴了半段代码上来\n\
+                    芸汐：你先把那段代码贴全我看看，只贴一半看不出来\n";
+        assert!(should_judge(true, real));
+    }
+
+    #[test]
+    fn the_gate_refuses_when_the_key_or_the_input_is_missing() {
+        #[allow(clippy::items_after_statements)] // 夹具就近定义，读起来更顺
+        let enough = "云深：有没有人知道这个报错怎么修，说是什么 cannot borrow as mutable，我贴了半段代码上来\n\
+                      芸汐：你先把那段代码贴全我看看，只贴一半看不出来\n";
+        assert!(should_judge(true, enough), "材料够就该问");
+        assert!(
+            // **必须用足够长的材料**：短材料会被"材料不够"那条挡住，
+            // 于是这条断言在"去掉作用域判断"的变异下照样绿（2026-09-23 变异验证时踩到）。
+            !should_judge(false, enough),
             "不是会话作用域 ⇒ `UnresolvedConversation` 的键取不到，问了也建不了"
         );
         assert!(
