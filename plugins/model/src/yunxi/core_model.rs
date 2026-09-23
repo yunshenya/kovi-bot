@@ -8442,8 +8442,15 @@ impl ModelBackend for KoviModelBackend {
             // 语音/唱歌/表情包标记只对纯文本回合生效：工具回合有自己的协议，标记在那里
             // 既不生效，也不该被悄悄删掉。解析在正文进入 plan 之前完成，标记不会
             // 漏进可见正文。
-            let delivery_markers = if structured_tool_output {
-                CoreDeliveryMarkers::default()
+            // **这里同时产出"给用户看的那份正文"**（2026-09-23 修）：此前这个分支只返回
+            // `markers`，`stripped` 只用来打那条日志——于是"标记不在最前面"时，
+            // 日志说着"已按残留标记删除"，而实际发出去的正文里标记还在（线上抓到两条，
+            // `hygiene.no_internal_marker_leak` 判红）。现在剥干净的那份**一路带下去**。
+            let (delivery_markers, visible_content) = if structured_tool_output {
+                (
+                    CoreDeliveryMarkers::default(),
+                    parsed_response.content.clone(),
+                )
             } else {
                 let (markers, body) = split_core_delivery_markers(&parsed_response.content);
                 // 前导标记决定投递方式；正文里任何位置残留的标记都不展示给用户。
@@ -8464,8 +8471,11 @@ impl ModelBackend for KoviModelBackend {
                         stripped.chars().count(),
                     );
                 }
-                markers
+                (markers, stripped.to_owned())
             };
+            // 从这一刻起，"正文"就是剥干净的那份——上面那条日志说的"已删除"到这里才真的成立。
+            let mut parsed_response = parsed_response;
+            parsed_response.content = visible_content;
             let (voice_requested, sing_requested) =
                 (delivery_markers.voice, delivery_markers.sing.clone());
             let sticker_requested = delivery_markers.sticker.clone();
