@@ -23,6 +23,7 @@ mod model_api;
 mod model_profiles;
 mod status_api;
 mod task_api;
+mod truth_api;
 
 /// 给聊天任务那一侧用：把 Core 本轮的状态迁移记进诊断环（面板上读得到）。
 pub(crate) use status_api::record_state_transitions;
@@ -444,6 +445,9 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/memory/stats", get(memory_api::stats))
         .route("/api/tasks/entries", get(task_api::entries))
         .route("/api/tasks/proposals", get(task_api::proposals))
+        .route("/api/tasks/truth/plant", post(truth_api::plant))
+        .route("/api/tasks/truth/check", post(truth_api::check))
+        .route("/api/tasks/truth/purge", post(truth_api::purge))
         .route("/api/tasks/register", post(task_api::register))
         .route("/api/tasks/{id}/start", post(task_api::start))
         .route("/api/tasks/{id}/run", post(task_api::run))

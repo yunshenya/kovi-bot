@@ -37,6 +37,7 @@ mod open_loop_scheduler;
 mod open_loop_store;
 mod owner_lock;
 pub(crate) mod peer_context;
+pub(crate) mod planted_truth;
 pub(crate) mod proactive;
 pub(crate) mod proactive_state_store;
 mod prompt_gates;
