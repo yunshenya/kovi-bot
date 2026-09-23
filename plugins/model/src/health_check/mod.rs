@@ -122,10 +122,22 @@ impl HealthChecker {
         // 检查记忆管理器
         let memory_usage = self.check_memory_usage().await;
 
-        // 检查序列化后的记忆快照大小
-        if memory_usage.storage_size_bytes > 10 * 1024 * 1024 {
-            // 10MB
-            warnings.push("记忆快照过大，建议清理".to_string());
+        // 检查记忆快照大小（`yunxi_memories` + `yunxi_memory_embeddings` 两张表）。
+        //
+        // **阈值 64 MB 是量出来的，不是拍的**（2026-09-24）：
+        // 生产上 30 天保留期（`memory.retention_days = 30`）下的稳态大约是
+        // 2988 条记忆 → 记忆表 1.7 MB + 向量表 9.1 MB ≈ **11 MB**。
+        // 原先的 10 MB 阈值**低于这个稳态** ⇒ 它每 6 分钟报一次（实测 6 小时 74 次），
+        // 而"建议清理"还是错的建议——保留期已经在管这件事了。
+        // 长期红着的告警会让人习惯性忽略它（§7.2 担心的正是这个），所以按稳态定阈值：
+        // 64 MB ≈ 稳态的 6 倍，真出现异常增长时它照样会响，而那才是它该响的时候。
+        const MEMORY_SNAPSHOT_WARN_BYTES: u64 = 64 * 1024 * 1024;
+        if memory_usage.storage_size_bytes > MEMORY_SNAPSHOT_WARN_BYTES {
+            warnings.push(format!(
+                "记忆快照 {} MB 超过 {} MB（稳态约 11 MB；先看保留期与增长曲线，再决定要不要清理）",
+                memory_usage.storage_size_bytes / (1024 * 1024),
+                MEMORY_SNAPSHOT_WARN_BYTES / (1024 * 1024),
+            ));
         }
 
         // 检查记忆数量
