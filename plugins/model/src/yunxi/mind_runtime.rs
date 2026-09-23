@@ -2322,6 +2322,29 @@ impl MindRuntime {
         // "反思没跑"有多种原因，而它们在日志里长得一样。
         // **点名类型**：`ci-check-wired.sh` 按"有没有别的模块引用这个名字"记账，
         // 只读字段不算引用——而往基线里塞一笔不如让它真的被引到（§9.170）。
+        // **"这里面有没有没了结的事"要在这里问——闸门之前，而不是反思跑完之后。**
+        // 为什么：这句话问出来的东西正是"未结之事"，而闸门关着（未结之事为空）的时候
+        // 恰恰最需要它。接在反思之后等于"要反思先有未结之事、要未结之事先有反思"，
+        // 闭环打不开（2026-09-23 真机实测：接在后面时一次都没被走到，12:48 那次 tick
+        // 仍打 `未结之事=false` ⇒ 反思被跳过 ⇒ 探针根本没机会跑）。
+        // 节流不用另加：本函数只在 `reflection_due` 之后被调用（每作用域每小时一次）。
+        if let yunxi_core::MindScope::Conversation { conversation_id } = input.scope {
+            let experience = input
+                .recent_events
+                .iter()
+                .rev()
+                .take(super::reflection_unresolved::MAX_RECENT_EVENTS)
+                .map(|event| event.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if super::reflection_unresolved::should_judge(true, &experience) {
+                super::reflection_unresolved::spawn_unresolved_judgement(
+                    input.scope,
+                    conversation_id,
+                    experience,
+                );
+            }
+        }
         let worth: yunxi_core::ReflectionWorthiness = input.reflection_worthiness();
         if !worth.worth_it() {
             kovi::log::info!(
@@ -2430,24 +2453,6 @@ impl MindRuntime {
         }
         if !proposal_is_empty(&proposal) {
             self.consolidate_retry(proposal.clone()).await?;
-        }
-        // **反思之后问一句"这里面有什么还没了结的"**（§9.180–§9.193 追出来的那个缺环：
-        // `ensure_agenda` 的调用点全都以"已经存在的实体"为键，没有一处以"一段经历"为键）。
-        // 只对**会话作用域**问：`UnresolvedConversation` 的键是会话 id（硬约束）。
-        if let yunxi_core::MindScope::Conversation { conversation_id } = input.scope {
-            let experience = proposal
-                .episodes
-                .iter()
-                .map(yunxi_core::Episode::summary)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if super::reflection_unresolved::should_judge(true, &experience) {
-                super::reflection_unresolved::spawn_unresolved_judgement(
-                    input.scope,
-                    conversation_id,
-                    experience,
-                );
-            }
         }
         if self.config.agenda_enabled() {
             let half_life = self.config.agenda_half_life_hours() as f64 * 60.0 * 60.0;

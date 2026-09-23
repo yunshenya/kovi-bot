@@ -32,6 +32,9 @@ const MAX_OUTPUT_TOKENS: u32 = 96;
 const MAX_INPUT_CHARS: usize = 600;
 /// 一句"没了结的事"最长留这么多字（落库前截断）。
 const MAX_ANSWER_CHARS: usize = 120;
+/// 问的时候带**最近多少条**事件摘要（会话作用域）。取最近的：太久以前的事早该由巩固
+/// 去处理，而"没了结"问的是**眼下**。
+pub(crate) const MAX_RECENT_EVENTS: usize = 24;
 
 /// **这一轮该不该花一次模型调用。**
 ///
