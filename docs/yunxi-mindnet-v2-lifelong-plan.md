@@ -6254,6 +6254,54 @@ GET /api/tasks/proposals
 
 ---
 
+### 9.211 第二个起步域落地：**D3 只读巡检（集合相等）**——不需要一行新代码（2026-09-23 下午）
+
+§8.3 的三个起步域各配一种非模型验证器：
+
+| 域 | 验证器 | 状态 |
+|---|---|---|
+| D1 记忆卫生 | 不变量（`invariant`） | ✅ §9.207–§9.209（`hygiene.wire_audit_retention`） |
+| **D3 只读巡检** | **集合相等（`set_equality`）** | ✅ **本节** |
+| D2 信息盯守 | 植入式真值（`planted_truth`） | ⬜ 还没有 |
+
+#### D3 为什么一行代码都不用写
+
+`hygiene_verifiers::verdicts` 里已经有一条**集合相等**的判定：
+
+```rust
+let expected: BTreeSet<String> = P0_TABLES.iter().map(|name| (*name).to_owned()).collect();
+outcomes.insert(
+    P0_TABLES_PRESENT.to_owned(),
+    match present_p0_tables(pool).await {
+        Ok(observed) => set_equality(&expected, &observed),
+        Err(error) => Verdict::unavailable(…),   // 查不了 = 判不了，不是"表丢了"
+    },
+);
+```
+
+它比的正是"**应该有的那组表** == **实际有的那组表**" ✓ —— 所以 D3 只需**给它建一条条目**：
+
+```
+登记 ⇒ {"status":"draft","verifier":"hygiene.p0_tables_present"}
+启动 ⇒ {"before":"draft","status":"running","runnable":true}
+跑一次 ⇒ {"run_index":1,"verdict":"pass",
+          "checks":"P0 四张日志/账本表都真的建出来了（建表全是 WARN 级，静默失败时它会红）"}
+列表 ⇒ 两条条目：D1（invariant，runs 4/4）+ D3（set_equality，runs 1/4）
+```
+
+#### 这一格的意义：**"验"这件事现在是可复用的**
+
+D1 与 D3 各自落地时都没有新增"执行"代码——新增的只有**一条条目**。
+这说明 §7.2 的设计意图在实现上成立：**验证器是独立的、可登记的判定**，
+而任务条目只是"把某个判定挂到某件事上"。三个域要各写一套执行器的做法，
+在这里没有发生 ✓。
+
+**没做的**：D2 信息盯守（植入式真值：召回 ≥0.8 / 精确 ≥0.9）还没有——它需要
+"**植入已知真值 → 再问检索找不找得到**"那套东西，是三个域里唯一要新写机制的；
+顺带一提，它与第 4 步"引用可训练"缺的那份标注集是同一类材料（§9.4 要的就是它）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
