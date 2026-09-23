@@ -452,6 +452,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/tasks/{id}/start", post(task_api::start))
         .route("/api/tasks/{id}/run", post(task_api::run))
         .route("/api/tasks/run-due", post(task_api::run_due))
+        .route("/api/tasks/{id}/renew-budget", post(task_api::renew_budget))
         .route("/api/assets", get(task_api::assets))
         .route("/api/assets/history", get(task_api::asset_history))
         .route("/api/assets/register", post(task_api::asset_register))

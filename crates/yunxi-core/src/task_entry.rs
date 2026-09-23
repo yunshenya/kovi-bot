@@ -171,6 +171,22 @@ impl TaskRunRecord {
     }
 }
 
+/// 一次**续预算**（§9.225 的缺口：条目预算用尽之后，没有人续，自动那一遍就空转）。
+///
+/// 它与"登记"同级：**都是人的决定**（她可以提议，但不能给自己加预算）。
+/// 记在条目里而不是只改一个数：改数不留痕，"这条为什么跑到第 40 次"就查不到了。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetRenewal {
+    pub from_max_runs: u32,
+    pub to_max_runs: u32,
+    pub to_max_duration: Duration,
+    pub to_max_cost_micros: u64,
+    /// 谁续的、为什么（为什么是必填：续预算等于"允许它再花钱"，理由要留痕）。
+    pub actor: String,
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
 /// 入库时可能被拒的原因。**每一种都对应计划里的一句话**。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskEntryError {
@@ -186,6 +202,10 @@ pub enum TaskEntryError {
     UnusableBudget,
     /// 登记人是空的（"谁登记的"这一格必须有值）。
     MissingRegistrar,
+    /// 退休的条目不许续预算（退休是终态）。
+    RetiredCannotRenew,
+    /// "续"只能放宽：新上限必须比现在大。
+    RenewalMustWiden { current: u32, proposed: u32 },
 }
 
 impl std::fmt::Display for TaskEntryError {
@@ -205,6 +225,11 @@ impl std::fmt::Display for TaskEntryError {
             Self::EmptyActionSet => write!(formatter, "任务条目没有动作（action_set 是空的）"),
             Self::UnusableBudget => write!(formatter, "预算不可用：次数/时长/花费上限必须都为正"),
             Self::MissingRegistrar => write!(formatter, "任务条目没有登记人（provenance 是空的）"),
+            Self::RetiredCannotRenew => write!(formatter, "已退休的条目不续预算（退休是终态）"),
+            Self::RenewalMustWiden { current, proposed } => write!(
+                formatter,
+                "续预算只能放宽：现在是 {current} 次，提的是 {proposed} 次"
+            ),
         }
     }
 }
@@ -226,6 +251,9 @@ pub struct TaskEntry {
     status: TaskStatus,
     provenance: TaskProvenance,
     history: Vec<TaskRunRecord>,
+    /// 续过几次预算。`#[serde(default)]`：加这个字段之前入库的行照样读得出来 ✓。
+    #[serde(default)]
+    renewals: Vec<BudgetRenewal>,
 }
 
 impl TaskEntry {
@@ -269,6 +297,55 @@ impl TaskEntry {
     #[must_use]
     pub fn history(&self) -> &[TaskRunRecord] {
         &self.history
+    }
+
+    #[must_use]
+    pub fn renewals(&self) -> &[BudgetRenewal] {
+        &self.renewals
+    }
+
+    /// **续预算**：把次数上限往上抬，并记一行（谁、为什么、何时）。
+    ///
+    /// 三条规则，每条都有理由：
+    ///
+    /// 1. **退休的条目不许续**——退休是终态（§7.3），续它等于让一个已经结束的东西复活；
+    /// 2. **新上限必须比现在大**——"续"是放宽；收紧或原地不动是另一件事（该走别的入口）；
+    /// 3. **理由必填**——续预算等于"允许它再花钱"，留痕是这个动作的一半。
+    pub fn renew_budget(
+        &mut self,
+        budget: TaskBudget,
+        actor: impl Into<String>,
+        reason: impl Into<String>,
+        at: DateTime<Utc>,
+    ) -> Result<&BudgetRenewal, TaskEntryError> {
+        let actor = actor.into();
+        let reason = reason.into();
+        if self.status.is_terminal() {
+            return Err(TaskEntryError::RetiredCannotRenew);
+        }
+        if !budget.is_usable() {
+            return Err(TaskEntryError::UnusableBudget);
+        }
+        if budget.max_runs <= self.budget.max_runs {
+            return Err(TaskEntryError::RenewalMustWiden {
+                current: self.budget.max_runs,
+                proposed: budget.max_runs,
+            });
+        }
+        if actor.trim().is_empty() || reason.trim().is_empty() {
+            return Err(TaskEntryError::MissingRegistrar);
+        }
+        self.renewals.push(BudgetRenewal {
+            from_max_runs: self.budget.max_runs,
+            to_max_runs: budget.max_runs,
+            to_max_duration: budget.max_duration,
+            to_max_cost_micros: budget.max_cost_micros,
+            actor,
+            reason,
+            at,
+        });
+        self.budget = budget;
+        Ok(self.renewals.last().expect("刚 push 过"))
     }
 
     /// **能不能执行**：状态得是在跑，而且这条目**从没被执行过时**不该超预算。
@@ -382,6 +459,7 @@ impl TaskEntryDraft {
             status: TaskStatus::Draft,
             provenance: self.provenance,
             history: Vec::new(),
+            renewals: Vec::new(),
         })
     }
 }
@@ -492,6 +570,66 @@ mod tests {
         assert_eq!(
             zero_budget.admit(&registry),
             Err(TaskEntryError::UnusableBudget)
+        );
+    }
+
+    /// **续预算的三条规则**：退休不许续、只能放宽、理由必填。
+    ///
+    /// 变异：把 `budget.max_runs <= self.budget.max_runs` 改成 `<`（允许原地不动）⇒ 第 2 条断言红。
+    #[test]
+    fn renewal_only_widens_and_never_touches_a_retired_entry() {
+        let registry = registry_with("readonly_patrol", VerifierKind::SetEquality);
+        let mut entry = draft("readonly_patrol").admit(&registry).expect("该入库");
+        entry.transition(TaskStatus::Running).expect("在跑");
+        let at = Utc::now();
+        let wider = |runs: u32| TaskBudget {
+            max_runs: runs,
+            max_duration: Duration::from_secs(300),
+            max_cost_micros: 90_000,
+        };
+
+        // ① 只能放宽
+        assert_eq!(
+            entry.renew_budget(wider(4), "owner", "再跑一周", at),
+            Err(TaskEntryError::RenewalMustWiden {
+                current: 4,
+                proposed: 4
+            }),
+            "原地不动不算续"
+        );
+        assert_eq!(
+            entry.renew_budget(wider(2), "owner", "少跑点", at),
+            Err(TaskEntryError::RenewalMustWiden {
+                current: 4,
+                proposed: 2
+            }),
+            "收紧是另一件事，不走这个入口"
+        );
+
+        // ② 理由必填（等于允许它再花钱，留痕是动作的一半）
+        assert_eq!(
+            entry.renew_budget(wider(12), "owner", "   ", at),
+            Err(TaskEntryError::MissingRegistrar)
+        );
+
+        // ③ 正常续：记一行，并真的放宽
+        let record = entry
+            .renew_budget(wider(12), "owner", "再跑一周", at)
+            .expect("该能续")
+            .clone();
+        assert_eq!(record.from_max_runs, 4);
+        assert_eq!(record.to_max_runs, 12);
+        assert_eq!(entry.budget().max_runs, 12);
+        assert_eq!(entry.renewals().len(), 1);
+        assert!(entry.can_run(at).is_ok(), "续完就能再跑了");
+
+        // ④ 退休之后不许续
+        entry.transition(TaskStatus::Paused).expect("暂停");
+        entry.transition(TaskStatus::Retired).expect("退休");
+        assert_eq!(
+            entry.renew_budget(wider(99), "owner", "复活一下", at),
+            Err(TaskEntryError::RetiredCannotRenew),
+            "退休是终态：续它等于让结束的东西复活"
         );
     }
 

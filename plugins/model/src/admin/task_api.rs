@@ -442,3 +442,62 @@ pub(crate) async fn release_gate() -> Result<Json<Value>, ApiError> {
         })).collect::<Vec<_>>(),
     })))
 }
+
+/// **续预算**：把一条条目的次数上限往上抬（§9.225 的缺口：预算用尽之后没人续，
+/// 自动那一遍就空转）。与登记同级——**这是人的决定**，她可以提议，但不能给自己加预算。
+#[derive(Debug, Deserialize)]
+pub(crate) struct RenewRequest {
+    pub max_runs: u32,
+    pub max_seconds: u64,
+    pub max_cost_micros: u64,
+    /// 谁续的。
+    #[serde(default = "owner_actor")]
+    pub actor: String,
+    /// 为什么续（必填：续预算等于允许它再花钱）。
+    pub reason: String,
+}
+
+pub(crate) async fn renew_budget(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<RenewRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let uuid = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError::bad_request(format!("id 不是合法 uuid：{id}")))?;
+    let Some(mut entry) = task_entry_store::get(pool, uuid)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读条目失败：{error}")))?
+    else {
+        return Err(ApiError::bad_request(format!("没有这条条目：{id}")));
+    };
+    let budget = yunxi_core::task_entry::TaskBudget {
+        max_runs: request.max_runs,
+        max_duration: std::time::Duration::from_secs(request.max_seconds),
+        max_cost_micros: request.max_cost_micros,
+    };
+    let before = entry.budget().max_runs;
+    entry
+        .renew_budget(
+            budget,
+            request.actor.clone(),
+            request.reason.clone(),
+            chrono::Utc::now(),
+        )
+        .map_err(|error| ApiError::bad_request(format!("续不了：{error}")))?;
+    task_entry_store::save(pool, &entry)
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("落盘失败：{error}")))?;
+    // **点名类型**（§9.170）：门禁按"有没有别的模块引用这个名字"记账；而这里点名也更清楚——
+    // 返回的就是那一行续预算记录本身。
+    let renewals: &[yunxi_core::task_entry::BudgetRenewal] = entry.renewals();
+    let last = renewals.last();
+    Ok(Json(json!({
+        "id": entry.id().to_string(),
+        "from_max_runs": before,
+        "to_max_runs": entry.budget().max_runs,
+        "renewals": renewals.len(),
+        "actor": last.map(|one| one.actor.clone()),
+        "at": last.map(|one| one.at.to_rfc3339()),
+        "reason": request.reason,
+    })))
+}
