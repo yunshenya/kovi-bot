@@ -5077,6 +5077,65 @@ pub enum AgendaSubject { …, UnresolvedConversation(ConversationId) }
 
 ---
 
+### 9.184 **更正 §9.181 的机制描述，并给出精确的落点**（2026-09-23 上午）
+
+§9.181 我说"agenda 的创建分支没有生产者"。动手实现 A1 时逐行读了代码——**结论对，机制说错了**，
+而且真机制比那个说法更有用。
+
+#### 更正：创建者存在、接线完好，但**每个调用点都以"已存在的实体"为键**
+
+`ensure_agenda(scope, subject, source, salience, stability, now, trace)` 是一个**正常工作的创建器**：
+先按 `dedupe_key` 查重、再查上限，然后发一条 `operation: Activate, item_id: None` 的提案 ⇒
+`prepare_agenda` 的 `None` 分支（它要求 `Activate` ✓）就会 `AgendaItem::new(...)` **创建** ✓。
+它被 **8 处以上**调用 ✓。
+
+而这 8 处的 subject 分别是：
+
+```
+AgendaSubject::OpenLoop(open_loop.id())      ← 要有**已存在的未结线索**
+AgendaSubject::Goal(goal.id())               ← 要有**已存在的目标**
+AgendaSubject::SalientMemory(memory.id())    ← 要有**一条足够重要的记忆**
+AgendaSubject::Interest(interest.id())       ← 要有**已存在的兴趣**（且 salience ≥ 0.5）
+```
+
+**所以精确的说法是**：
+
+> **没有任何一个调用点以"一段经历"为键。** 它们全部以"已经存在的实体"为键
+> ⇒ 未结线索/目标/兴趣都是空的（§9.157/§9.179）⇒ `ensure_agenda` 一次都不会被走到
+> ⇒ agenda 恒空。**闭环仍然成立，但它的位置在"调用点的键"上，而不是"分支不可达"。**
+
+（§9.181 里"`AgendaItem::new` 只在不可达分支里被用到"那句也错了：那个分支可达，
+只要有一条 `Activate` + 全新 subject 的提案 ✓ —— 而 `ensure_agenda` 发的正是这种 ✓。）
+
+#### 这对 A1 的意义：落点非常清楚
+
+用户选的 A1（反思时让模型判断"这段经历里有没有没了结的事"）要做的，正是**补上那个缺失的键**：
+
+```
+现在：ensure_agenda 只被"已有实体"触发
+A1：  让反思的模型判断产出一个 subject ——以**这一轮的 scope / 这段经历**为键
+      AgendaSubject::UnresolvedConversation(conversation_id)  ← 设计里早就有这个变体 ✓
+      ⇒ ensure_agenda(...) ⇒ 第一次创建成功 ⇒ 未结之事 > 0 ⇒ 反思闸门的第二个入口打开
+```
+
+**这就是"从零启动"的那一处** ✓，而且用的全是现成件：`AgendaSubject::UnresolvedConversation`
+（`agenda.rs` ✓）、`ensure_agenda`（✓）、`consolidate_retry`（✓）。真正要新写的只有
+**那次模型调用与它的解析**（A1 的代价，用户已确认接受）。
+
+#### 下一轮的具体计划（写死）
+
+1. 读反思那条路上"模型调用 + 结构化输出"最省的做法（感知层 `InteractionCues` 是
+   "让模型在正文里带一段结构 + 宿主解析 + 失败兜底" ✓，优先照它的形状）；
+2. 设计那句提问与解析（扁平、字段少：只说"有没有没了结的事" + 一句话摘要）；
+3. 接到 `ensure_agenda(AgendaSubject::UnresolvedConversation(...))`；
+4. 用例 + 变异（把"解析失败"与"没有未结"两条路都钉住）+ 本机 CI + 发布；
+5. **判据**：`yunxi_agenda_items` 从 0 变非 0（§9.172 那个信号），随后 `未结之事=true` 出现在日志里。
+
+**没做的**：没有代码改动；这一轮把落点从"分支不可达"更正为"调用点缺一个键"，
+并确认了 A1 要用到的三件现成件都在。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
