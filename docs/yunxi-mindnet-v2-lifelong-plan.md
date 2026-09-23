@@ -5498,6 +5498,61 @@ yunxi_beliefs 按小时（updated_at）：
 
 ---
 
+### 9.194 **A1 落地并上线**：反思之后问一次模型"这段经历里有没有没了结的事"（2026-09-23 中午）
+
+用户选的 A1 已经写完、验完、发布（`83d3e57`，生产 release 已切换）。
+
+#### 它是什么
+
+新模块 `plugins/model/src/yunxi/reflection_unresolved.rs`（形状照 `relation_evidence`）：
+
+| 部件 | 内容 |
+|---|---|
+| 门（纯函数） | `should_judge(conversation_scope, summary)`——键必须是**会话 id**（`UnresolvedConversation` 的硬约束）+ 摘要非空 |
+| 提问 | 一句扁平的话：有就说一句（≤40 字），没有只答 `NONE`，禁止 JSON/标记 |
+| 解析 | `parse_answer`——**只看第一行**判 `NONE` |
+| 调用 | 超时 8s ／ 输出上限 96 tok ／ 输入上限 600 字，`purpose=reflection_unresolved` |
+| 落点 | `spawn` 出去（不挡回复）⇒ `note_unresolved_experience` ⇒ `ensure_agenda(AgendaSubject::UnresolvedConversation(conv_id), AgendaSource::Reflection, 0.6, 0.4)` |
+
+**没有动 core**：`AgendaSubject::UnresolvedConversation` 与 `AgendaSource::Reflection` 都是现成件 ✓
+——缺的从头到尾只是"**谁来产出一个以经历为键的 subject**"（§9.184）。
+
+#### 变异验证（三条，全部被抓住）
+
+```
+门去掉作用域判断           ⇒ 红 ✓
+解析去掉第一行 NONE 判断   ⇒ 红 ✓
+提问去掉 NONE 的说明       ⇒ 红 ✓
+```
+
+**其中第二条第一次跑时"没抓住"**——而那次失败暴露了一处真问题：原来的解析用了
+`upper.starts_with("NONE")` 判全文，它既与前一分支重叠，又**太宽**：
+真正的回答若以 "none of…" 开头会被误判成"没有"——**那是把有未了结的事说成没有**。
+改成"只看第一行"后，三个变异全部被抓住 ✓，并补了一条边界用例钉住它 ✓。
+
+#### 顺带修的一个坑（AGENTS.md §1.3 记的正是它）
+
+把新方法插在 `ensure_agenda` 的 `#[allow(clippy::too_many_arguments)]` 与它之间
+⇒ **豁免被顶到了我的新方法头上**，`ensure_agenda` 反而丢了它 ⇒ 8 参数的 clippy 报错。
+症状与那份文档写的一模一样：**编译过、测试全绿、fmt 干净，只有 `clippy -D warnings` 会红** ✓。
+已把豁免还回签名上。
+
+#### 判据（这一轮之后要看的）
+
+```
+① 日志出现 [UNRESOLVED] 建了一条未结之事：…
+② yunxi_agenda_items 从 0 变非 0
+③ 随后 reflection not worth it … 未结之事=true 第一次出现 ⇒ 反思不再只等高显著度
+```
+
+**回退**：`git revert 83d3e57` + `./scripts/deploy-local.sh`（约 2 分钟）；
+该功能只在**反思跑完时**触发（`reflection_min_interval_minutes=60` ⇒ 最坏每小时一次）。
+
+**没做的**：还没有真机读数（刚发布）；若三次反思之后 ①②③ 都没动，
+下一步要查的是"反思本身跑没跑"（判据现成：`reflection finished` 那行）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
