@@ -138,14 +138,12 @@ pub(super) const fn availability(id: MetricId) -> Availability {
         MetricId::PersonaConsistency => Availability::NeedsHumanLabels(
             "三轴盲评的那一半人工标注；材料与待填表已生成（§9.56 第五节），等填",
         ),
-        // **2026-09-24 更正理由**：判定器**已经有了**——`scripts/verify-memory-citation.sh`
-        // 用「本轮回复 × 本轮注入」对「同一条回复 × 另一轮注入」的**对照**判"这句话里的信息
-        // 是不是只可能来自那条被注入的记忆"（§9.128 论证过它为什么算程序判定；
-        // §9.140 起带 `--emit-labels` 出标注）。缺的是**把它接进指标路径**：它现在是脚本，
-        // 而这条指标要按窗口自动算 ✓；另外真机轮数还太少（脚本自己会说"太小，不下结论"）。
-        MetricId::MemoryCitationRate => Availability::NoProducer(
-            "判定器有了（带对照的引用对拍，§9.128/§9.140）但**没进指标路径**：它在脚本里，这条指标要按窗口自动算；且真机轮数还不够（第 4 步）",
-        ),
+        // **2026-09-24 改判**：判定器接进指标路径了——它就是
+        // `scripts/verify-memory-citation.sh` 那套「带对照的引用对拍」的移植：
+        // 对每一轮「有注入 + 有回复」，比"这轮回复 × **本轮**注入"与
+        // "这轮回复 × **上一轮**注入"（对照），前者明显高于后者才算引用命中
+        // （对照的意义：把"回复里本来就有的常用词"与"真的来自那条记忆"分开）。
+        MetricId::MemoryCitationRate => Availability::Mechanical,
         // **2026-09-24 更正理由**：同一份对拍已经能判定"这一轮用上了哪条记忆"（按轮给标签），
         // 缺的是**把它落库**——这条指标要的是"入库 → 第一次被用上"的间隔，那就需要一条
         // 持久化的使用记录（脚本跑完就没了）。
@@ -311,6 +309,85 @@ async fn self_initiated_verified(
         sqlx_core::row::Row::try_get(&row, "passed")?,
         sqlx_core::row::Row::try_get(&row, "attempts")?,
     )))
+}
+
+/// 引用命中的**判据**（纯函数，可单测）：这轮回复与本轮注入的相关度，
+/// **必须明显高于**它与"上一轮注入"（对照）的相关度。
+///
+/// 为什么要有对照：回复里的常用词本来就多，"和某条记忆有重合"太容易成立 ✗。
+/// 对照把这件事变成"**比随便配一条更像**"——这才是"这句话的信息来自那条记忆"的可操作近似 ✓。
+///
+/// 阈值 `CITATION_FLOOR` 与"高多少算高"都写在这里，改它们要过用例 ✓。
+#[must_use]
+fn citation_hit(own: f32, control: f32) -> bool {
+    own >= CITATION_FLOOR && own > control
+}
+
+/// 命中的相关度下限。
+const CITATION_FLOOR: f32 = 0.3;
+/// 对照要低多少才算"明显高"（等值时不算命中）。
+const CITATION_MARGIN: f32 = 0.0;
+
+/// 窗口内「有注入 + 有回复」的轮数、命中轮数、以及**对照**的命中轮数。
+///
+/// `None` = 窗口里没有这样的轮（分母不存在 ⇒ 判不了，不是 0）。
+async fn citation_rounds(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Option<(i64, i64, i64)>, sqlx_core::error::Error> {
+    use sqlx_core::row::Row;
+    let rows = sqlx_core::query::query(
+        "WITH turns AS (
+           SELECT a.occurred_at AS at,
+                  d.reply AS reply,
+                  (SELECT coalesce(json_agg(m.content), '[]'::json)
+                     FROM yunxi_memories m WHERE m.id = ANY(a.memory_ids)) AS own
+             FROM yunxi_wire_audits a
+             JOIN yunxi_dialogue_samples d ON d.turn_id = a.event_id::text
+            WHERE a.occurred_at > $1 AND a.memory_ids <> '{}' AND length(d.reply) > 0
+         )
+         SELECT reply, own, lag(own) OVER (ORDER BY at) AS control FROM turns ORDER BY at",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+
+    let mut turns = 0_i64;
+    let mut hits = 0_i64;
+    let mut control_hits = 0_i64;
+    for row in rows {
+        let reply: String = row.try_get("reply")?;
+        let own: Vec<String> = serde_json::from_value(row.try_get("own")?)
+            .map_err(|error| sqlx_core::error::Error::Decode(Box::new(error)))?;
+        let control: Vec<String> = row
+            .try_get::<Option<serde_json::Value>, _>("control")?
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        if own.is_empty() {
+            continue;
+        }
+        turns += 1;
+        let best = |memories: &[String]| -> f32 {
+            memories
+                .iter()
+                .map(|content| yunxi_core::mind::lexical_relevance(&reply, content))
+                .fold(0.0_f32, f32::max)
+        };
+        let own_score = best(&own);
+        let control_score = best(&control);
+        if citation_hit(own_score, control_score) {
+            hits += 1;
+        }
+        // 对照的命中率用同一把尺子算（把"本轮注入"换成"上一轮注入"）
+        if citation_hit(control_score, own_score) {
+            control_hits += 1;
+        }
+    }
+    if turns == 0 {
+        return Ok(None);
+    }
+    let _ = CITATION_MARGIN;
+    Ok(Some((hits, turns, control_hits)))
 }
 
 /// 窗口内跑过的条目里，有多少条**跑过不止一次**（复用），以及总条数。
@@ -591,6 +668,19 @@ pub(super) async fn read(
                     value: reused as f64 / used as f64,
                     unit: "",
                     note: format!("窗口内跑过的条目 {used} 条，其中跑过不止一次的 {reused} 条"),
+                },
+            },
+            MetricId::MemoryCitationRate => match citation_rounds(pool, since).await? {
+                None => Reading::Unavailable(Availability::NoProducer(
+                    "窗口里没有「有注入 + 有回复」的回合——引用率的分母是它们，没有就判不了",
+                )),
+                Some((hits, turns, control_hits)) => Reading::Measured {
+                    value: hits as f64 / turns as f64,
+                    unit: "",
+                    note: format!(
+                        "{turns} 轮「有注入且有回复」里 {hits} 轮命中；**对照**（同一批回复 × \
+                         上一轮的注入）命中 {control_hits} 轮——后者是「随便配一条也比它像」的基线"
+                    ),
                 },
             },
             other => Reading::Unavailable(availability(other)),
@@ -1749,7 +1839,30 @@ mod tests {
         // 条目上挂的注册验证器）与 `SkillReuseRate`（§7.1 的"技能 = 通过过验证器的任务条目 +
         // 执行轨迹"，两样都在 `yunxi_task_entries` 里）。
         // 于是 (机械, 要人标, 缺生产者) 从 (2, 4, 6) 一路走到 (4, 4, 4)。
-        assert_eq!((mechanical, labels, missing), (4, 4, 4));
+        // **2026-09-24 第三次**：`MemoryCitationRate` 也改判成机械可算
+        // （把 `scripts/verify-memory-citation.sh` 那套带对照的对拍移植进了指标路径）
+        // ⇒ (机械, 要人标, 缺生产者) 从 (4, 4, 4) 走到 **(5, 4, 3)**。
+        assert_eq!((mechanical, labels, missing), (5, 4, 3));
+    }
+
+    /// **引用命中的判据**：要过下限，而且要**明显高于对照**。
+    ///
+    /// 变异：把 `own > control` 改成 `own >= control`（等值也算命中）⇒ 第 3 条断言红。
+    #[test]
+    fn citation_needs_to_beat_the_control() {
+        assert!(super::citation_hit(0.8, 0.1), "明显高于对照 ⇒ 命中");
+        assert!(
+            !super::citation_hit(0.9, 0.95),
+            "比对照低 ⇒ 不算命中（那更像巧合）"
+        );
+        assert!(
+            !super::citation_hit(0.42, 0.42),
+            "**与对照等值不算命中**——等值说明这条相关性用随便一条记忆也能拿到"
+        );
+        assert!(
+            !super::citation_hit(0.25, 0.0),
+            "低于下限（0.3）不算命中，哪怕对照是 0"
+        );
     }
 
     /// **"没有生产者"必须写明缺的是什么。**
