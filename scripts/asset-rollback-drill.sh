@@ -17,6 +17,9 @@
 #
 # # 用法
 #
+# 演练的三次切换都带 `force` + `reason`：发布闸门（§9.223）红着的时候，演练是**正当理由**，
+# 而且它会留在资产审计里（actor 带"强行过闸：回滚演练"），事后查得到是谁、为什么。
+#
 #     scripts/asset-rollback-drill.sh              # 生产机上跑（默认）
 #     KOVI_VERIFY_HOST=ubuntu@1.2.3.4 scripts/asset-rollback-drill.sh
 set -euo pipefail
@@ -81,7 +84,7 @@ curl -s -m 10 -X POST -H "$auth" -H "$json" \
   -d "{\"kind\":\"$kind\",\"name\":\"$name\",\"version\":\"$base_version\",\"sha256\":\"$base_digest\"}" \
   "$base/api/assets/register" >/dev/null
 curl -s -m 10 -X POST -H "$auth" -H "$json" \
-  -d "{\"name\":\"$name\",\"version\":\"$base_version\",\"actor\":\"drill\"}" \
+  -d "{\"name\":\"$name\",\"version\":\"$base_version\",\"actor\":\"drill\",\"force\":true,\"reason\":\"回滚演练\"}" \
   "$base/api/assets/switch" >/dev/null
 before="$(curl -s -m 10 -H "$auth" -H 'Accept: application/json' "$base/api/assets?name=$name" \
   | grep -oE '"active":"[^"]*"' | head -1 | cut -d'"' -f4)"
@@ -90,7 +93,7 @@ echo "   基线已生效：$before"
 
 step "③ 切到演练版本"
 switched="$(curl -s -m 10 -X POST -H "$auth" -H "$json" \
-  -d "{\"name\":\"$name\",\"version\":\"$version\",\"actor\":\"drill\"}" "$base/api/assets/switch")"
+  -d "{\"name\":\"$name\",\"version\":\"$version\",\"actor\":\"drill\",\"force\":true,\"reason\":\"回滚演练\"}" "$base/api/assets/switch")"
 echo "   $switched"
 case "$switched" in
   *"\"to\":\"$version\""*) ;;
@@ -102,7 +105,7 @@ now="$(curl -s -m 10 -H "$auth" -H 'Accept: application/json' "$base/api/assets?
 
 step "④ 回滚"
 rolled="$(curl -s -m 10 -X POST -H "$auth" -H "$json" \
-  -d "{\"name\":\"$name\",\"rollback\":true,\"actor\":\"drill\"}" "$base/api/assets/switch")"
+  -d "{\"name\":\"$name\",\"rollback\":true,\"actor\":\"drill\",\"force\":true,\"reason\":\"回滚演练\"}" "$base/api/assets/switch")"
 echo "   $rolled"
 # **回滚必须成功**：上一次演练里这一步是失败的（没有基线），而脚本照样报"通过"——
 # 那是绿在错误的原因上。现在失败就是失败。
