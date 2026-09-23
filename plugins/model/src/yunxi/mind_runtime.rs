@@ -2353,6 +2353,17 @@ impl MindRuntime {
                 worth.unresolved,
                 worth.urgent_trigger,
             );
+        } else {
+            // **闸门开的时候也要打一行**（2026-09-23 补）：此前只在"不值得"时打，
+            // 于是"未结之事=true 第一次出现"这条判据**看不见**——只能靠
+            // "没有那行"+后面有 `reflection finished` 去反推（§9.201 那次就是这么推的）。
+            // 判定要能被直接读到，不能靠推断。
+            kovi::log::info!(
+                "Yunxi Mind reflection worth it: 高显著度={} 未结之事={} 该反思的trigger={} scope={scope:?}",
+                worth.high_salience,
+                worth.unresolved,
+                worth.urgent_trigger,
+            );
         }
         Ok(worth.worth_it().then_some(input))
     }

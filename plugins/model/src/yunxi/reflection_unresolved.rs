@@ -25,7 +25,11 @@ use crate::model::{BotMemory, Roles};
 use kovi::tokio::time::{Duration, timeout};
 
 /// 一次判定的时间上限。超时就当"没问到"（不记账、不重试）。
-const UNRESOLVED_TIMEOUT: Duration = Duration::from_secs(8);
+///
+/// 2026-09-23 从 8 秒放宽到 15 秒：真机头两小时里 7 次有 **2 次超时**（29%），
+/// 而成功的那几次只用了约 1 秒——说明超时不是"这条问句太重"，而是**模型端偶发变慢**。
+/// 这个调用跑在 spawn 出去的背景任务里，放宽上限不会挡任何回复链路。
+const UNRESOLVED_TIMEOUT: Duration = Duration::from_secs(15);
 /// 输出上限：它只该回答一句"是什么事"或者 `NONE`。
 const MAX_OUTPUT_TOKENS: u32 = 96;
 /// 输入上限：摘要再长也只取这么多字（与 `relation_evidence` 同量级）。
