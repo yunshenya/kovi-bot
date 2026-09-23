@@ -96,22 +96,37 @@ impl Recall {
 /// 而不是碰巧命中了某条真记忆 ✓。
 #[must_use]
 pub(crate) fn plant_facts(seed: u64, count: usize) -> Vec<String> {
-    const SUBJECTS: [&str; 8] = [
-        "月光其实是旧的阳光",
-        "铜在潮湿空气里会发绿",
-        "鲸鱼的心跳一分钟只有几次",
-        "铅笔芯和钻石是同一种元素",
-        "云的重量可以到几百吨",
-        "蜂蜜放久了会结晶",
-        "长颈鹿的颈椎和人一样是七块",
-        "闪电比太阳表面还热",
-    ];
     (0..count)
         .map(|index| {
-            let subject = SUBJECTS[(seed as usize + index) % SUBJECTS.len()];
-            format!("{PLANT_MARKER}{subject}（第 {} 号）", index + 1)
+            let code = probe_code(seed, index);
+            format!("{PLANT_MARKER}代号 {code}：这一条只是探针，与别的事无关")
         })
         .collect()
+}
+
+/// 探针的**唯一代号**：由 `(seed, index)` 决定，可重算、不重复。
+///
+/// # 为什么必须唯一（2026-09-23 真机第一次跑出来的教训）
+///
+/// 第一版探针用的是真实世界的冷知识（"月光其实是旧的阳光"这类）。真机跑出来的数是
+/// **召回 1.00、精确 0.20**：五条探针全找回来了 ✓，但每次查询还带回来四条**语义相关**的
+/// 别的记忆 ✓ —— 那是召回路径的**正常行为**，不是缺陷。
+///
+/// 换句话说：**精确这个数只有在"这条查询本该只命中探针"时才有意义**。
+/// 所以探针改成唯一代号：库里不可能有第二条带这个代号的内容，捞回来的每一条
+/// 要么是探针、要么就是真的噪声 ✓。
+fn probe_code(seed: u64, index: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut value = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(index as u64 + 1)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut code = String::with_capacity(8);
+    for _ in 0..8 {
+        value = value.rotate_left(7).wrapping_mul(0x94D0_49BB_1331_11EB);
+        code.push(ALPHABET[(value >> 33) as usize % ALPHABET.len()] as char);
+    }
+    code
 }
 
 /// 植入：写进 `yunxi_memories`，`kind = 'fact'`、重要度拉高（保证它能进召回池）。
@@ -238,8 +253,15 @@ mod tests {
         assert_eq!(facts.len(), 4);
         for fact in &facts {
             assert!(fact.starts_with(PLANT_MARKER), "每条探针都要带标记：{fact}");
-            assert!(fact.contains("第"), "编号要能看出是第几条");
+            assert!(
+                fact.contains("代号"),
+                "要带唯一代号（精确这个数靠它才有意义）"
+            );
         }
+        // 代号必须唯一：两条探针撞码，就会把"找回了几条"数错。
+        let codes: std::collections::BTreeSet<String> =
+            (0..8).map(|index| probe_code(0, index)).collect();
+        assert_eq!(codes.len(), 8, "同一批探针的代号不能重复");
         let unique: std::collections::BTreeSet<_> = facts.iter().collect();
         assert_eq!(unique.len(), facts.len(), "探针彼此不同，才数得清找回几条");
     }
