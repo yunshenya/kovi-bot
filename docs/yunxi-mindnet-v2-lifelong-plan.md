@@ -5241,6 +5241,32 @@ const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴�
 
 ---
 
+### 9.187 等判据的这轮：把 A1 的**实现模板**先找到（2026-09-23 上午）
+
+§9.186 的改动已发布（`2a363a2`），而判据卡在"她得先回一条"。发布后 27 分钟内：
+**入站 1 ／ 回复 0 ／ `Mind decision` 0** ⇒ 群里这会儿是安静的，判据只能等。
+
+等的同时把**备选路（A1：给反思加一次模型调用）的实现模板**找好了——这个仓库里已经有
+一个同形的调用：
+
+```
+plugins/model/src/model/private.rs:896
+  → config.silence().relation_evidence_model_enabled()     // ① 配置开关
+  → relation_evidence::should_judge_private(&text, enabled) // ② 该不该判（纯函数过滤）
+  → crate::relation_evidence::spawn_private_judgement(      // ③ **spawn 出去的独立模型调用**
+        user_id, EvidenceInput { sender_label, text, question }, …)
+```
+
+它正是 A1 需要的形状：**配置门 + 纯函数过滤 + spawn 的独立模型调用 + 结构化输入**，
+而且**不挡回合**（spawn ⇒ 不拖慢她的回复 ✓）。所以若 §9.186 那条便宜路不走通，
+A1 就是"照 `relation_evidence` 写一个同形的 judgement"——范围清楚、有现成样式，
+不需要新发明。
+
+**没做的**：没有代码改动（等判据）；也没有抢着去写 A1（先看便宜路成不成，
+这正是 §9.185 定下的顺序）。
+
+---
+
 ### 9.90 这三步各要花多少钱：把"贵不贵"算成 token（2026-09-21）
 
 前面一直在算"多几条回复"，从没算过**花多少 token**——而它正是"要不要上 `all`"的另一半。
