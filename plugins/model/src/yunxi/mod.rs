@@ -47,6 +47,7 @@ pub(crate) mod qq;
 mod reflection_unresolved;
 mod relation_note_store;
 mod relation_store;
+pub(crate) mod release_gate;
 mod replay_store;
 mod schema;
 pub(crate) mod state_heartbeat;

@@ -456,6 +456,7 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/assets/history", get(task_api::asset_history))
         .route("/api/assets/register", post(task_api::asset_register))
         .route("/api/assets/switch", post(task_api::asset_switch))
+        .route("/api/assets/release-gate", get(task_api::release_gate))
         .route("/api/annotation/batches", get(annotation_api::batches))
         .route("/api/annotation/queue", get(annotation_api::queue))
         .route("/api/annotation/sample", get(annotation_api::sample))

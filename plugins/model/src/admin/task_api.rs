@@ -365,6 +365,12 @@ pub(crate) struct AssetSwitchRequest {
     pub rollback: bool,
     #[serde(default = "owner_actor")]
     pub actor: String,
+    /// 强行过发布闸门（§9.223）。**不是绕过检查**：它把理由写进资产审计的 actor 里。
+    #[serde(default)]
+    pub force: bool,
+    /// 强行过的理由（`force` 为真时应当给）。
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 fn owner_actor() -> String {
@@ -375,13 +381,34 @@ pub(crate) async fn asset_switch(
     Json(request): Json<AssetSwitchRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let pool = database_pool()?;
+    // **停止条件**：最近窗口里有失败判定 ⇒ 不许切（回滚也一样——回滚是处置，但它同样是一次
+    // 状态变更，值得在闸门红着的时候由人来按）。`force` 是知情的人强行过：它不是"绕过检查"，
+    // 而是**把理由写进审计**（见下面的 actor）。
+    if !request.force {
+        let gate = crate::yunxi::release_gate::evaluate(
+            pool,
+            crate::yunxi::release_gate::DEFAULT_WINDOW_HOURS,
+        )
+        .await
+        .map_err(|error| ApiError::internal_explained(format!("读账本失败：{error}")))?;
+        if gate.blocked() {
+            return Err(ApiError::bad_request(format!(
+                "{}（要强行切，请在请求里带 force=true 与 reason）",
+                gate.summary()
+            )));
+        }
+    }
+    let actor = match (&request.force, &request.reason) {
+        (true, Some(reason)) => format!("{}（强行过闸：{reason}）", request.actor),
+        _ => request.actor.clone(),
+    };
     let outcome = if request.rollback {
-        crate::yunxi::asset_store::rollback(pool, &request.name, &request.actor).await
+        crate::yunxi::asset_store::rollback(pool, &request.name, &actor).await
     } else {
         let version = request.version.as_deref().ok_or_else(|| {
             ApiError::bad_request("前向切换必须给 version（回滚请把 rollback 置真）")
         })?;
-        crate::yunxi::asset_store::switch(pool, &request.name, version, &request.actor, false).await
+        crate::yunxi::asset_store::switch(pool, &request.name, version, &actor, false).await
     };
     match outcome {
         Ok(entry) => Ok(Json(json!({
@@ -392,4 +419,26 @@ pub(crate) async fn asset_switch(
         }))),
         Err(error) => Err(ApiError::bad_request(format!("切不动：{error}"))),
     }
+}
+
+/// 发布闸门：最近窗口里有没有失败的判定（有就**停止发布**）。
+pub(crate) async fn release_gate() -> Result<Json<Value>, ApiError> {
+    let pool = database_pool()?;
+    let gate = crate::yunxi::release_gate::evaluate(
+        pool,
+        crate::yunxi::release_gate::DEFAULT_WINDOW_HOURS,
+    )
+    .await
+    .map_err(|error| ApiError::internal_explained(format!("读账本失败：{error}")))?;
+    Ok(Json(json!({
+        "window_hours": gate.window_hours,
+        "blocked": gate.blocked(),
+        "summary": gate.summary(),
+        "failures": gate.failures.iter().map(|failure| json!({
+            "verifier": failure.verifier,
+            "verdict": failure.verdict,
+            "reason": failure.reason,
+            "at": failure.at.to_rfc3339(),
+        })).collect::<Vec<_>>(),
+    })))
 }
