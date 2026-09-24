@@ -138,6 +138,8 @@ else
   yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out
   yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window
   yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory
+  yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures
+  yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named
   yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors
   yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts
   yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger

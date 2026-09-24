@@ -109,8 +109,13 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
+      # SSRF 边界（`image_security`）在这一层没有第二条网：放行私网 / 本机 / 十进制 IP /
+      # 带凭据的 URL 都只由这一条用例盯。所以它必须按名字跑，且必须由
+      # `ci-assert-tests-ran.sh` 断言"真的跑了"——`cargo test <名字>` 在名字失效时
+      # 跑 0 个测试、以退出码 0 结束，那种绿等于覆盖没了（AGENTS.md §1.0.1）。
       - name: Run SSRF boundary tests
         run: >-
+          ./scripts/ci-assert-tests-ran.sh image_security::tests::rejects_non_public_or_ambiguous_image_urls
           cargo test -p model --lib --locked
           image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
 
@@ -175,6 +180,19 @@ jobs:
           ./scripts/ci-assert-tests-ran.sh yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes \
             cargo test -p model --lib --locked \
             yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes -- --ignored --exact
+          # 「自发起」这条验收的**生产者**：`RunTrigger` 存在的唯一理由就是把
+          # "维护轮自己跑的"与"人点的"分开，而此前批量入口把它写死成 Automatic
+          # ——人点一次 `run-due` 就凭空多出"自发起"。这条钉住落库那一格真的是
+          # 调用方点名的来源。
+          ./scripts/ci-assert-tests-ran.sh yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named \
+            cargo test -p model --lib --locked \
+            yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named -- --ignored --exact
+          # 发布闸门的三值语义：`inconclusive`（安静期，门禁诚实地说"窗口里没有
+          # 可判的东西"）不是失败。混成"非 pass"时，她只是最近没说话，闸门就长期
+          # 红着、还告诉她"有 1 条失败判定"——而那正是把人训练成顺手 force=true 的东西。
+          ./scripts/ci-assert-tests-ran.sh yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures \
+            cargo test -p model --lib --locked \
+            yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
 
       # 第 3 步（决策皮层）的反事实读数：它写回 `yunxi_turn_replays` 那一行，
       # 而写错的两个形态**都没有症状**——写 0 行（读数静默丢失，看起来像"她从来
