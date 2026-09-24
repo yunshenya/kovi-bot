@@ -26,6 +26,11 @@ pub enum PreferenceOperation {
 ///
 /// 现在提案带的是**证据**（来源 + 可靠度 + 条数 + 方向）与**方向**，真的走多远由
 /// [`Consolidation::prepare`] 按证据质量算（见 `preference_push_of`）。
+///
+/// **方向就是 `valence_delta` 的符号，不是操作名**：负读数就是"她不喜欢"，落在一条
+/// 已经存在的正向偏好上时那一步是**往下走**；`Weaken` 是唯一例外，它明说减弱、强制为负
+/// （见 `preference_direction`）。宿主按同一个符号把证据标成 `Supports` / `Contradicts`
+/// （`plugins/model/src/yunxi/mind_runtime.rs`），两边说的因此是同一件事。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreferenceUpdateProposal {
     pub operation: PreferenceOperation,
@@ -646,15 +651,13 @@ impl Consolidation {
         now: DateTime<Utc>,
     ) -> Result<MindUpsert<Preference>, ConsolidationError> {
         proposal.validate()?;
-        let push = preference_push_of(proposal, existing.as_ref(), now);
+        // **方向由读数定，走多远由证据定。** 三个增量乘同一个 `push`：
+        // 一条只值 0.03 的证据不会因为她"读到了"就把偏好推动满量程；而往哪边走
+        // 由 `proposal.valence_delta` 的符号说了算（`Weaken` 除外，它明说是减弱），
+        // 证据只负责距离——见 [`preference_direction`]。
+        let direction = preference_direction(proposal);
+        let push = preference_push_of(proposal, existing.as_ref(), now, direction);
         let scale = self.config.max_preference_delta;
-        // **方向由提案给，幅度由证据给。** 三个增量乘同一个 `push`：
-        // 一条只值 0.03 的证据不会因为她"读到了"就把偏好推动满量程。
-        let direction = if proposal.operation == PreferenceOperation::Weaken {
-            -1.0
-        } else {
-            1.0
-        };
         let valence_delta = direction * proposal.valence_delta.abs().min(scale) * push;
         let intensity_delta = direction * scale * push;
         let confidence_delta = scale * push;
@@ -699,6 +702,10 @@ impl Consolidation {
                     proposal.preference_id.unwrap_or_default(),
                     proposal.subject.clone(),
                     valence_delta.clamp(-scale, scale),
+                    // 强度是**无符号**的读数："强烈地不喜欢"与"强烈地喜欢"都是强度高。
+                    // 负读数算出来的 `intensity_delta` 是负的，这里的 `abs()` 是有意的
+                    //（照原样传会撞上 `validate_unit` 的下界，整批反思一起回滚）；
+                    // 方向已经在 `valence` 那一格上表达过了。
                     intensity_delta.abs().min(scale),
                     (PREFERENCE_PRIOR_CONFIDENCE + confidence_delta).clamp(0.0, 1.0),
                     PREFERENCE_PRIOR_STABILITY,
@@ -984,36 +991,67 @@ const PREFERENCE_PRIOR_STABILITY: f32 = 0.25;
 /// 已经形成的偏好抗单条证据，但**永远不是搬不动**——她不是水泥。
 const PREFERENCE_CONFIDENCE_INERTIA: f32 = 0.5;
 
+/// **这一次读数把这条偏好推向哪一边**（`-1.0` 或 `1.0`）。
+///
+/// 方向来自**读数本身**，不来自操作名。原来的实现只看 `Weaken`，其余一律 `+1.0`，
+/// 而全仓没有任何一处构造 `Weaken`（宿主只建 `Upsert`，见
+/// `plugins/model/src/yunxi/mind_runtime.rs`）——于是方向恒为正，再乘上取过绝对值的
+/// `valence_delta`，模型读到的"他不喜欢加班"（`valence_delta < 0`）会被写成一条
+/// **正向**偏好，强度和置信度还一起往上走。那是符号被反转，不是排序误差。
+///
+/// 两条规矩：
+/// 1. `Weaken` 是明说的"减弱"，**强制为负**——它给的 `valence_delta` 是幅度，不是方向；
+/// 2. 其余按读数的符号，负读数就是"她不喜欢"——包括落在一条已经存在的正向偏好上，
+///    那一步应当是**往下走**。
+///
+/// `valence_delta == 0.0` 算正向：那是一次没有方向的读数，`valence` 这一格本来就走
+/// 不动（`0.0 * push`），方向只影响同批的强度与置信度，与改动前一致。
+fn preference_direction(proposal: &PreferenceUpdateProposal) -> f32 {
+    if proposal.operation == PreferenceOperation::Weaken || proposal.valence_delta < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
 /// 这一次偏好提案能推动多远（`0..=1`）。
 ///
-/// 三条规矩，与 belief 那边同源但不同形：
+/// 四条规矩，与 belief 那边同源但不同形：
 ///
 /// 1. **没有证据就是 0**：模型可以提议，但"她喜不喜欢"不因为一次没有出处的提议
 ///    而改变。
 /// 2. **她自己改主意不需要批准**（[`PreferenceSource::DeliberateChange`]，与
 ///    `BeliefOperation::Retract` 同一条规矩）——那是她的决定，不是关于世界的证据。
-/// 3. **已经形成的偏好抗单条证据**：起点置信度越高，这一步走得越短
+/// 3. **证据要站在读数这一边**：这里算的是"读数这一边的证据净胜多少"，反对占优时
+///    落回 0。原来这里对净值取绝对值，于是**反对它的证据反而成了推动力**——与方向
+///    那处是同一个"把符号丢掉"的错误，只是深了一层（见 `net_evidence_push`：它的
+///    正方向是"偏好成立"，所以要乘 `direction` 换算到读数这一边）。
+/// 4. **已经形成的偏好抗单条证据**：起点置信度越高，这一步走得越短
 ///    （[`PREFERENCE_CONFIDENCE_INERTIA`]）。
 fn preference_push_of(
     proposal: &PreferenceUpdateProposal,
     existing: Option<&Preference>,
     now: DateTime<Utc>,
+    direction: f32,
 ) -> f32 {
     if proposal.source == PreferenceSource::DeliberateChange {
         return 1.0;
     }
-    let supports = proposal.operation != PreferenceOperation::Weaken;
+    // `supports` 与 [`preference_direction`] 同源：问的是"这次读数站在哪一边"，而不是
+    // "操作名听起来像不像支持"。它决定哪一侧的证据被数进来，也决定 `Reflection` 这类
+    // 来源算"反复看见"还是"预测落空"。
+    let supports = direction > 0.0;
     let prior = existing.map_or(0.0, |preference| {
         preference.confidence() * PREFERENCE_CONFIDENCE_INERTIA
     });
-    net_evidence_push(
+    let net = net_evidence_push(
         &proposal.evidence_refs,
         preference_evidence_source(proposal.source, supports),
         prior,
         crate::ConfidenceTuning::default(),
         now,
-    )
-    .abs()
+    );
+    (net * direction).max(0.0)
 }
 
 /// 偏好这一行的来源 → 这次修订算哪一类证据。
@@ -1259,3 +1297,186 @@ fn check_expected(
 
 #[allow(dead_code)]
 fn _sources_are_intentionally_distinct(_: BeliefSource, _: PreferenceSource) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mind::{EvidenceKind, EvidencePolarity, InMemoryMindStore, MindServices};
+    use chrono::TimeZone as _;
+    use std::sync::Arc;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 17, 12, 0, 0)
+            .single()
+            .expect("fixed test timestamp")
+    }
+
+    fn services() -> MindServices {
+        MindServices::from_store(Arc::new(InMemoryMindStore::new()))
+    }
+
+    fn evidence(polarity: EvidencePolarity, reliability: f32) -> EvidenceRef {
+        EvidenceRef::new(
+            EvidenceKind::Event(crate::EventId::new()),
+            polarity,
+            reliability,
+            now(),
+        )
+        .expect("valid evidence")
+    }
+
+    /// 一个只带这一条偏好更新、作用域为全局的反思提案。
+    async fn proposal_with(
+        services: &MindServices,
+        update: PreferenceUpdateProposal,
+    ) -> ReflectionProposal {
+        ReflectionProposal {
+            base_snapshot_version: services
+                .consolidation
+                .current_version()
+                .await
+                .expect("mind version"),
+            scope: MindScope::Global,
+            episodes: Vec::new(),
+            belief_updates: Vec::new(),
+            preference_updates: vec![update],
+            interest_updates: Vec::new(),
+            open_question_updates: Vec::new(),
+            agenda_updates: Vec::new(),
+            reason_tags: Vec::new(),
+            proposed_at: now(),
+            trace: TraceContext::root(crate::EventId::new()),
+        }
+    }
+
+    async fn prepare(
+        services: &MindServices,
+        update: PreferenceUpdateProposal,
+    ) -> ConsolidationPlan {
+        let proposal = proposal_with(services, update).await;
+        Consolidation::new(ConsolidationConfig::default())
+            .expect("consolidation")
+            .prepare(services, &proposal)
+            .await
+            .expect("bounded plan")
+    }
+
+    /// **负读数必须落成一条负偏好。**
+    ///
+    /// 这是宿主真实走过的路：`valence_delta_milli` 允许 `-100..=100` 的非零负数，
+    /// `mind_runtime` 按它的符号把证据标成 `Contradicts`——"他不喜欢加班"就是它。
+    /// 在此之前这条读数会被写成 `valence > 0`：方向只看 `Weaken`，而全仓没有任何一处
+    /// 构造它，于是方向恒为 `+1.0`，再乘上取过绝对值的读数——**符号被反转**。
+    #[tokio::test]
+    async fn a_negative_reading_creates_a_negative_preference() {
+        let services = services();
+        let plan = prepare(
+            &services,
+            PreferenceUpdateProposal {
+                operation: PreferenceOperation::Upsert,
+                preference_id: None,
+                expected_version: None,
+                subject: "加班".to_owned(),
+                valence_delta: -0.1,
+                source: PreferenceSource::Experience,
+                evidence_refs: vec![evidence(EvidencePolarity::Contradicts, 0.9)],
+            },
+        )
+        .await;
+        let preference = &plan.preferences[0].value;
+        assert!(
+            preference.valence() < 0.0,
+            "负读数该落成负偏好，实际是 {}",
+            preference.valence()
+        );
+        // 强度是无符号的："强烈地不喜欢"也是强度高——负号只落在 `valence` 上。
+        assert!(
+            preference.intensity() > 0.0,
+            "有证据的负读数仍然要有强度：{}",
+            preference.intensity()
+        );
+    }
+
+    /// **负读数落在一条已经存在的正向偏好上，必须把它往下推。**
+    ///
+    /// 与创建那一条是两回事：这里的错法不是"符号反了"，而是"该降的降不下去"——
+    /// 方向恒为正时，同一条"他不喜欢加班"的证据会把一条已经存在的偏好继续往上抬。
+    #[tokio::test]
+    async fn a_negative_reading_moves_an_existing_positive_preference_down() {
+        let services = services();
+        let existing = Preference::new(
+            PreferenceId::new(),
+            "加班",
+            0.6,
+            0.5,
+            PREFERENCE_PRIOR_CONFIDENCE,
+            PREFERENCE_PRIOR_STABILITY,
+            PreferenceSource::Experience,
+            now(),
+        )
+        .expect("valid preference");
+        services
+            .preferences
+            .put(&existing, None)
+            .await
+            .expect("preference put");
+        let plan = prepare(
+            &services,
+            PreferenceUpdateProposal {
+                operation: PreferenceOperation::Upsert,
+                preference_id: Some(existing.id()),
+                expected_version: Some(existing.version()),
+                subject: "加班".to_owned(),
+                valence_delta: -0.1,
+                source: PreferenceSource::Experience,
+                evidence_refs: vec![evidence(EvidencePolarity::Contradicts, 0.9)],
+            },
+        )
+        .await;
+        let updated = &plan.preferences[0].value;
+        assert!(
+            updated.valence() < existing.valence(),
+            "负读数该把它往下推：{} -> {}",
+            existing.valence(),
+            updated.valence()
+        );
+        // 强度也一起降：方向错的时候它跟 `valence` 一起往上走，那正是这条用例盯的形状。
+        //（一次读数只走得动这一步——`-0.1` 的读数乘证据质量推不过零点，这是对的。）
+        assert!(
+            updated.intensity() < existing.intensity(),
+            "负读数该把它往下推：强度 {} -> {}",
+            existing.intensity(),
+            updated.intensity()
+        );
+    }
+
+    /// **反对这次读数的证据推不动它，更不能反过来当成推动力。**
+    ///
+    /// `net_evidence_push` 的正方向是"偏好成立"，所以这里要乘上方向换算到读数这一边
+    /// 再取正那半。原来对净值取绝对值，等于让反对这次读数的证据按同一份力量把它推向
+    /// 它反对的方向——与方向那处是同一个"把符号丢掉"的错误，只是深了一层。
+    #[tokio::test]
+    async fn evidence_against_the_reading_does_not_move_the_preference() {
+        let services = services();
+        let plan = prepare(
+            &services,
+            PreferenceUpdateProposal {
+                operation: PreferenceOperation::Upsert,
+                preference_id: None,
+                expected_version: None,
+                subject: "加班".to_owned(),
+                valence_delta: 0.1,
+                source: PreferenceSource::Experience,
+                evidence_refs: vec![evidence(EvidencePolarity::Contradicts, 0.9)],
+            },
+        )
+        .await;
+        let preference = &plan.preferences[0].value;
+        assert_eq!(
+            preference.valence(),
+            0.0,
+            "正读数配反证据时，净推力落在读数这一边是负的，距离就该是 0"
+        );
+        assert_eq!(preference.intensity(), 0.0, "走不动就没有强度");
+    }
+}
