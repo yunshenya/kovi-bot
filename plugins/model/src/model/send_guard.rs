@@ -55,7 +55,11 @@ impl GroupSendGuard {
         let now = Instant::now();
         let state = self.entry(group_id);
         state.failures = state.failures.saturating_add(1);
-        state.blocked_until = Some(now + backoff_for(state.failures));
+        // **先减一，否则首档是 60 秒而不是模块头写的 30 秒。**
+        // `backoff_for(0) == 30s` 是本文件用例已经钉住的档位表，而
+        // `failures` 是"包含这一次"的计数：不减一就整体错开一档，
+        // 第一次被拒就退避两倍时长。
+        state.blocked_until = Some(now + backoff_for(state.failures.saturating_sub(1)));
     }
 
     pub(crate) fn record_success(&mut self, group_id: i64) {
@@ -150,10 +154,24 @@ mod tests {
     #[test]
     fn success_clears_blocked_window() {
         let mut guard = GroupSendGuard::default();
+        // **档位表要逐格对**，不要只看"有没有被挡住"。
+        //
+        // 这条用例原来断言的是"两次拒绝之后剩 119~120 秒"——那恰好把错位一档
+        // 焊死在里面：`record_rejection` 当时传的是**含这一次**的计数，
+        // 第一次被拒就已经退避 60 秒（模块头写的是 30s 起）。
+        // 判据现在与 `backoff_doubles_and_caps` 的档位表逐格对齐。
         guard.record_rejection(42);
+        let first = guard.rejection_remaining(42).expect("blocked");
+        assert!(
+            (Duration::from_secs(29)..=Duration::from_secs(30)).contains(&first),
+            "第一次被拒是 30 秒，实际 {first:?}"
+        );
         guard.record_rejection(42);
-        let remaining = guard.rejection_remaining(42).expect("blocked");
-        assert!((Duration::from_secs(119)..=Duration::from_secs(120)).contains(&remaining));
+        let second = guard.rejection_remaining(42).expect("blocked");
+        assert!(
+            (Duration::from_secs(59)..=Duration::from_secs(60)).contains(&second),
+            "第二次被拒是 60 秒，实际 {second:?}"
+        );
         guard.record_success(42);
         assert_eq!(guard.rejection_remaining(42), None);
         assert!(guard.rejection_remaining(43).is_none());
