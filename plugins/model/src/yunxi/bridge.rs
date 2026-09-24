@@ -2947,8 +2947,16 @@ impl CoreBridge {
             // **自动跑一遍在跑的任务条目**（第 5 步验收那句"每周有自发起且通过验证器的任务"）。
             // 只跑验证器注册表里认得的那一档（D1 不变量 / D3 集合相等）；会写她记忆的探针
             // （D2）留在人工端点上（§8.3：行动空间只能与验证器同步放宽）。
+            //
+            // `RunTrigger::Automatic` 是**这一条路径的全部意义**：维护轮自己转到的、
+            // 没有人点按钮——"自发起"指着它。管理端的 `run-due` 走同一个执行器但记
+            // `Manual`（那边是人点的按钮），所以触发来源在两处各自点名。
             if let Some(pool) = super::database::pool() {
-                let batch = super::task_runner::run_running_entries(&pool).await;
+                let batch = super::task_runner::run_running_entries(
+                    &pool,
+                    yunxi_core::task_entry::RunTrigger::Automatic,
+                )
+                .await;
                 kovi::log::info!(
                     "Yunxi task entries (维护轮): 跑了 {} 条、被拒 {} 条、跳过 {} 条；明细 {:?}",
                     batch.ran.len(),

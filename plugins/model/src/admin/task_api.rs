@@ -247,13 +247,22 @@ pub(crate) async fn proposals() -> Result<Json<Value>, ApiError> {
     })))
 }
 
-/// 立刻跑一遍**所有在跑的条目**（与维护轮走的是**同一条代码路径**）。
+/// 立刻跑一遍**所有在跑的条目**（与维护轮走的是**同一条代码路径**，但**触发来源不同**）。
 ///
 /// 存在的理由：维护轮一天一次，没法当场验证；而这个端点让人（和我）能立刻看到
 /// "自动跑那一遍会做什么"。
+///
+/// **这一条是人点的**：`RunTrigger::Manual`。维护轮那一遍记 `Automatic`，而"自发起"
+/// 只指着后者（`scripts/verify-task-entries.sh` 与 `eval_metrics` 的读数都只认它）。
+/// 所以触发来源在这里点名——此前执行器把它写死成 `Automatic`，人点一下这个按钮
+/// 就会凭空多出"自发起"的读数。
 pub(crate) async fn run_due() -> Result<Json<Value>, ApiError> {
     let pool = database_pool()?;
-    let batch = crate::yunxi::task_runner::run_running_entries(pool).await;
+    let batch = crate::yunxi::task_runner::run_running_entries(
+        pool,
+        yunxi_core::task_entry::RunTrigger::Manual,
+    )
+    .await;
     Ok(Json(json!({
         "ran": batch.ran.iter().map(|(intent, verdict)| json!({"intent": intent, "verdict": verdict})).collect::<Vec<_>>(),
         "refused": batch.refused.iter().map(|(intent, why)| json!({"intent": intent, "why": why})).collect::<Vec<_>>(),
