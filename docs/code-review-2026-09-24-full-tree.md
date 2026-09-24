@@ -118,6 +118,23 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 | 17 | 中 | `yunxi/decision_shadow_ask.rs` · `model/semantic.rs` | **54% 的模型调用在 `#llm-trace` 里是 `unlabeled`**（2,195 次里 1,187 次），翻日志对出来两个来源正好分完：shadow 提问 613 次、消息理解 574 次 | 两处都包上 `with_purpose`，并登记进 `EXPECTED_PURPOSES` |
 | 17a | — | 同上 | shadow 提问的调用在 `kovi::tokio::spawn` **里面**，而 `with_purpose` 走 tokio 的 task-local，**task-local 不跨 spawn 传递**——在外层包等于没包 | 标签包在 spawn 内部（这条值得单独记：它让"打了标签"与"标签生效"变成两件事） |
 
+### 3.1.2 第三轮：投递记账（"同一条消息答两遍"那两条里落在记账上的那一半）
+
+| # | 严重度 | 位置 | 问题 | 修法 |
+|---|---|---|---|---|
+| 18 | 高 | `model/message_transport.rs` | **记账写在 `?` 之后**：平台拒绝时 `request_api_response` 回的是 `Err(Rejected)`（kovi 只在 `status.to_lowercase() == "ok"` 时给 `Ok`），`?` 直接返回 ⇒ 那句 `record_rejection` **永远走不到** ⇒ Host 链路的退避账从不武装，被禁言时仍反复尝试发送 | 记账搬到 `?` 之前，抽成收 `api_tx` 的自由函数 |
+| 19 | 高 | 同上 | 唯一"看起来能记账"的那一支比的是 `response.status != "ok"`（**大小写敏感**）：平台回 `OK`/`Ok` 时它成立 ⇒ 一次**成功**的发送给整群压上 60 秒退避，随后非管理员的消息被静默跳过 | `Ok` 那一支直接记成功，不再比字符串（那条判据 kovi 已经判过一次） |
+| 20 | 中 | 同上 | `Indeterminate*`/`Unavailable` 与"平台明确拒绝"没有分开：一次本地超时就能把整群静音 | 只有 `Rejected` 武装退避 |
+| 21 | 低 | `model/send_guard.rs` | `record_rejection` 传的是**含这一次**的计数 ⇒ 首档是 60 秒，而模块头的档位表写着 30s 起 | `saturating_sub(1)`，与档位表逐格对齐 |
+
+> #18–#20 都由同一个新用例覆盖：真 `mpsc` 通道 + 假上游，三条分支各一段。
+> **四处变异全部让用例变红**：删掉 `Rejected` 那一支 / 让"不确定"也武装 /
+> `Ok` 那一支改回大小写敏感 / 首档不减一。
+>
+> 另外要说明一处：既有的 `success_clears_blocked_window` 断言"两次拒绝 = 119~120 秒"，
+> 它把 #21 那个错位**焊死在里面**了。本轮把它改成逐格对档位表——
+> 这不是"旧测试也红了所以那格早有网"，是**旧测试把错误行为当成了正确行为**。
+
 ### 3.2 已定位、本轮**未修**（需要拍板或另开一轮）
 
 | # | 严重度 | 位置 | 问题 | 为什么没动 |
