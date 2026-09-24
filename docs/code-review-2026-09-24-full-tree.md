@@ -1,0 +1,173 @@
+# kovi-bot 全量代码评审（2026-09-24）
+
+> **状态：** 评审记录 · 2026-09-24 · 基线 f6626d1；8 路并行评审 + 真机日志取证；含已修项与未修项
+
+**评审对象**：`crates/yunxi-core`（114 文件 / 100,077 行）与 `plugins/model`（175 文件 / 175,893 行），
+合计 **276k 行**。`apps/yunxi-cli` 只在为宿主行为提供证据时引用。
+
+**触发这次评审的不是例行巡检，是一次真机故障。** 先看日志（本文 §1），再由日志指向的
+子系统决定评审分片（§2）。所以本文的顺序与别的评审记录相反：**故障在前，代码在后**。
+
+**方法**：
+
+1. **真机取证先行**：`journalctl -u kovi-bot`（近 7 天 27,912 行）、DeepSeek 账户余额接口、
+   `systemctl is-active`、生产 release 的 `REVISION`。结论见 §1。
+2. **机器层基线（我亲跑）**：`scripts/ci-local.sh` 全绿——12 组步骤 + **52 条真库门禁**，
+   所以本文不报格式、lint、编译、缺门禁用例名这类问题。
+3. **8 个并行评审员按模块分片深读**，每人独立取证、逐条给 `file:line` + 触发路径 +
+   可观测后果，并单独列出"看着可疑但其实是好的"。
+4. **判据**：只收能指到具体代码路径的缺陷。风格、命名、格式、"可以更清晰"一律不收。
+   每条修复都按 AGENTS.md §1.2 做变异验证（把实现改错，确认用例真的红）。
+
+---
+
+## 1. 真机日志：一次已经持续两天的全站不可用
+
+### 1.1 事实
+
+```text
+$ journalctl -u kovi-bot --since "3 days ago" | grep -oE "\[(ERROR|WARN|PANIC)\]" | sort | uniq -c
+   1219 [ERROR]
+    157 [WARN]
+
+$ journalctl -u kovi-bot --since "3 days ago" | grep -E "\[ERROR\]" | 按行归并
+    704 + 348 + 51 + 23 + 16 + 12 + 11 + 11 + 10 + 9 + 8 + 8 + 6 + 1
+    = 1,218 行全是同一句：模型请求返回 HTTP 402 Payment Required: 余额不足
+      （剩下 1 行是"截图分析失败：本地 Intrinsic 不支持视觉"）
+
+$ 按日
+    362  Sep 23
+    844  Sep 24（采样的那一刻仍在增长，21:37:44 还在打）
+```
+
+余额接口（用生产密钥在本机直接问上游，不经过机器人）：
+
+```text
+$ curl -s https://api.deepseek.com/user/balance -H "Authorization: Bearer $BOT_API_TOKEN"
+{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"-0.02", ...}]}
+
+$ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completions ...
+402
+{"error":{"message":"Insufficient Balance ..."}}
+```
+
+**结论：账户余额 −0.02 元，上游对每一次调用都拒绝。她的模型能力为零已经两天。**
+
+### 1.2 为什么两天没人发现——这才是本文真正要解决的问题
+
+故障本身是运维问题（余额），但**"故障被自己的重复淹掉"是工程问题**，而且有三条独立的成因：
+
+| # | 成因 | 证据 |
+|---|---|---|
+| ① | **健康检查只问"密钥字符串在不在"** | `health_check/mod.rs` 的 `server_config.resolved_api_key().is_none()` —— 余额为负时它有值，于是每 5 分钟照旧打印 `[HEALTH] 系统运行正常`，两天打了近 600 次 |
+| ② | **没有任何跨调用的"供应商挂了"状态** | `round_trip_model_request` 把"终态拒绝"只写进一行 `warn!` 的实参里，函数返回即丢；下一次调用与第一次完全等价 |
+| ③ | **同一条错误被每个调用点各说一遍** | 网关一行 WARN + `model_error()` 一行 `[ERROR]` + 调用方一行 `[UNRESOLVED]`；`reflection_unresolved` 每 5 分钟 × 5 个作用域各来一次 |
+
+三条叠加的结果：**1,219 行里没有一行在说"她哑了"**。
+
+---
+
+## 2. 分片与产出
+
+| 分片 | 覆盖 |
+|---|---|
+| A | `runtime/`（19,196 行）——只查两次评审之后新增的 24 个提交与"声称已修"复核 |
+| B | `mind/` + `motivation/` + `thought.rs` + `impulse.rs` |
+| C | `memory/` + `memory_trace.rs` + `identity.rs` + `calibration.rs` + `confidence.rs` |
+| D | `executive/` + `action/` + `verifier.rs` + `task_entry.rs` + `asset.rs` + `expression*.rs` + `proactive.rs` |
+| E | 模型调用路径（网关、错误分类、重试、密钥） |
+| F | 消息管线（群/私聊/中断/等待室/合并） |
+| G | Core↔宿主适配与可观测（`yunxi/`、`metrics`、`health_check`、`admin`） |
+| H | 安全与信任边界（SSRF、白名单、后台、密钥） |
+
+---
+
+## 3. 发现总表
+
+严重度：**高** = 会导致错误行为、数据损坏或验收失真；**中** = 特定条件下失效或长期误导；
+**低** = 潜伏、影响面小。
+
+### 3.1 已修（本轮）
+
+| # | 严重度 | 位置 | 问题 | 修法 |
+|---|---|---|---|---|
+| 1 | 高 | `health_check/mod.rs` | 健康检查对模型不可用完全无感，两天报"正常" | 新增 `model/provider_health.rs`：终态拒绝 → 连续段 → `outage()`，健康检查读它 |
+| 2 | 高 | `model/utils.rs` | 终态错误没有跨调用状态，定时路径永远空转 | 网关唯一出网口记录终态失败；熔断 + 半开探活；挡下的调用按窗口汇总 |
+| 3 | 高 | `model/utils.rs` | 每次失败两行日志且无去重，故障被自己的重复淹掉 | `ModelCallFailure{ message, already_reported }`：供应商层报过的，调用方不再报 |
+| 4 | 中 | `model/utils.rs` | 熔断的终态集合过宽（任何非可重试 4xx） | 收窄到 `401..=403`，400/404/413/422 不算"供应商不可用" |
+| 5 | 中 | `model/provider_health.rs` | "半开"实为全开；`suppressed` 跨故障段不归零 | 显式 `probing_until` 只放一条探活；成功时归零 |
+| 6 | 中 | `model/llm_trace.rs` | 被挡下的调用不进轨迹 → `#llm-trace` 读成"她没调用过模型" | 新增 `record_suppressed`：进轨迹、不进用量与 token |
+| 7 | 中 | `health_check/mod.rs` | 记忆读数失败时静默归零，探针只 `SELECT 1` → 第二条"报正常"的路径 | 探针改为求证 `yunxi_memories` / `yunxi_memory_embeddings` 存在；三个读数失败进 `errors` |
+| 8 | 中 | `admin/status_api.rs` | 概览页只报 `has_key`，看不到可用性 | 增 `available` / `unavailable_reason`（与 `[HEALTH]` 同源） |
+| 9 | 高 | `yunxi/task_runner.rs` · `admin/task_api.rs` | 人点的 `/api/tasks/run-due` 被记成 `RunTrigger::Automatic`，"自发起"验收可被一次点击伪造 | 触发来源显式传参：维护轮 `Automatic`、人点入口 `Manual` |
+| 10 | 中 | `yunxi/release_gate.rs` | `inconclusive`（安静期）被当成"失败判定"，闸门长期假红 | 只把 `fail` 计入阻塞；`inconclusive` 单列、不阻塞 |
+| 11 | 中 | `.github/workflows/ci.yml` | SSRF 门禁没接 `ci-assert-tests-ran.sh`，改个名字就能静默变成 0 条测试 | 按同级步骤包上断言脚本，并加进命名空间核对 |
+| 12 | 高 | `memory/consolidation.rs` | 偏好的**符号**被 `.abs()` 抹掉："他不喜欢 X"写成正偏好 | 方向取读数的符号，幅度仍由证据给 |
+| 13 | 中 | `image_security.rs` | GIF 转码没有像素上限，几百字节的 GIF 换 ~484 MB 峰值内存 | 解码前按头部尺寸判 `MAX_DECODABLE_PIXELS` |
+| 14 | 低 | `config/server.rs` | 环境变量来的密钥不 `trim`，配置错误被报成"网络"错误且不重试 | 两条来源都 `trim` |
+| 15 | 中 | `yunxi/mind_runtime.rs` | 立场查重"问不出来"与"模型说 different"同形，且零日志 | 三态 `StanceDuplicateVerdict`，`Unavailable` 单独告警 |
+
+> 15 条全部走完 fmt / clippy / workspace 测试 / 门禁脚本，并各自独立提交；
+> 其中 14 条带 `AGENTS.md §1.2` 的变异验证（把实现改回错误版本、确认用例变红、再恢复）。
+
+### 3.2 已定位、本轮**未修**（需要拍板或另开一轮）
+
+| # | 严重度 | 位置 | 问题 | 为什么没动 |
+|---|---|---|---|---|
+| A | 高 | `yunxi/mind_runtime.rs` `reflection_input` | "反思不值得"时不写 `last_reflections` ⇒ `reflection_due` 恒真 ⇒ 每个会话作用域每 5 分钟重问一次未了结判定，永不停止（生产 540/880 次调用来自这里）。代码里那句"节流不用另加：每作用域每小时一次"与实现不符 | 修法有两种口径：把"评估过"也写进 `last_reflections`（反思节奏整体变成每作用域每小时一次），或只给这一条探针单开冷却。**这是产品口径，按 AGENTS §3 先问** |
+| B | 高 | `runtime/mod.rs` 数据擦除 | 擦除不清 `expectation_subjects`：被删者名下的预期一结算就产生一条注定 FK 失败的情绪写入，每回合 + 每 fast tick 一次，直到进程重启 | 改动落在擦除事务的语义边界上，影响面大，先记不动 |
+| C | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（"可能已经送达"）被压成 `bool` 后重发 ⇒ 同一条可见消息投递 2–4 份，并补一句假失败回执 | 需把返回类型从 `bool` 改成带 indeterminate 的枚举，调用点 4 处；旧债（09-16 评审 H10 已报，未修） |
+| D | 高 | `group.rs` 排空路径 | 群节奏闸（90 秒 / 10 条每 600 秒）在排空与豁免路径上**不生效**，而台账 §9.89 正是拿它论证"不可能答两遍" | 与 C 同族；改它要碰投递时序，先记 |
+| E | 中 | `memory/consolidation.rs` 之外的 `memory_trace_store.rs` | `yunxi_memory_traces` 的 `PRIMARY KEY` 与自己的 `CHECK` 互斥 ⇒ `MemoryScope::Global` 写不进也读不到（本机 PG18 实测复现） | 需要一次 schema 迁移（PG15+ 的 `UNIQUE NULLS NOT DISTINCT`），属不可逆红线，先问 |
+| F | 中 | `config_api.rs` | `[[tools.mcp_servers]].env` 里的密钥不打码，配置页明文回显（打码清单与实际行为不一致） | 需要同时支持数组表路径的读与写两条，改动成对，另开一轮 |
+| G | 中 | `lib.rs` 维护轮 | 卫生门禁与全部指标基线挂在 **24 小时**一轮的维护轮上；`DIALOGUE_CORPUS_FRESH`（唯一会因为"她不说话"变红的判据）三天最多响 2–3 次，而 `[HEALTH]` 一天响 1440 次 | 改的是调度节奏，先问 |
+| H | 中 | `executive/arbiter.rs` `admits_prefix` | 整数前缀判据把"前缀"当"已写完的值"：`Integer{min:10}` 的参数一个合法值也写不出来，且整轮判定作废 | 对外 API 潜伏缺陷，当前无 `Integer` 参数在用；修法明确但需重验语法生成 |
+| I | 中 | `task_entry.rs` `TaskBudget` | 时长与花费两项没有任何执行者（`cost_micros` 零读者）；续预算"只能放宽"只比 `max_runs` | 要么真做执行者，要么诚实删字段——是产品取舍 |
+| J | 低 | 多处 | `SelfEfficacyEvidence::is_notable` / `ImpulseDisposition` / TurnGate 的 `split` 等"机制齐、无读者"，而 `ci-check-wired.sh` 按名字计数正好漏掉这两类（`pub const fn` 不在它的正则里） | 接线或删除都需要先定口径 |
+
+---
+
+## 4. 这一轮反复出现的三种形状
+
+1. **"我查得到这个值"被当成了"这个子系统是好的"**（#1 / #7）。
+   健康检查问的是"环境变量里有没有字符串"、"`SELECT 1` 通不通"，
+   而不是"密钥还能不能用"、"那几张表还在不在"。**判据要落在观测到的结果上。**
+2. **一次失败被每个调用点各说一遍，于是没有一句话能被听见**（#3 / #6）。
+   1,219 行 `[ERROR]` 里没有一行在说"她哑了"；去重的正确做法不是少打日志，
+   而是让**一个地方**说一句有结论的话（状态码、起始时间、次数、被挡下多少次）。
+3. **失败与判断在数据里同形**（#10 / #12 / #15 / A）。
+   `inconclusive` 与 `fail` 同形、`问不出来` 与 `different` 同形、
+   `valence_delta` 的符号被 `.abs()` 抹平——**每一处都让事后无法归因**。
+   这些地方不需要改变策略，只需要让两种含义在日志或字段里分开。
+
+---
+
+## 5. 验证
+
+- **基线（改动前）**：`scripts/ci-local.sh` **全绿**——12 组步骤 + 52 条真库门禁。
+- **收尾（改动后）**：`scripts/ci-local.sh` **全绿**——12 组步骤 + **54** 条真库门禁
+  （新加的两条：`yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named`
+  与 `yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures`）。
+- 本轮每一条修复都按 AGENTS.md §1.2 做变异验证：把实现改回错误版本，确认对应用例
+  真的变红，再恢复；变异脚本与被观测到的红/绿结果写在各提交信息里。
+
+## 5.1 这一轮踩到的两个验证陷阱（值得单独记）
+
+1. **变异脚本中途退出时没有还原**。某一次变异因为编译错被"三态判据"判成"无法判读"
+   直接 `sys.exit(2)`，脚本没走到收尾的 `restore()`，那处变异**一直留在工作区里**，
+   后续编辑都叠在变异态上，直到全量 CI 报红才发现。修法：还原放进 `finally`。
+   ——这正是 AGENTS.md §1.2 记过的形状（"一次断言失败会让这一批看起来什么都没发生"），
+   换了个面又踩一次。
+2. **共享 `target/` 里混进了别的源码树的产物**。一个子代理为了在主干编不过时做变异，
+   把 `git archive HEAD` 解到 `/tmp/kovi-verify` 并让 `CARGO_TARGET_DIR` 指回本仓库的
+   `target/`；cargo 的产物名不含工作区路径（两侧都叫 `model-2229b2f126a142dd`），
+   于是 `target/debug/deps/model-*.d` 里出现了指向 `/tmp/kovi-verify` 的依赖文件，
+   本地"跑了 0 个测试"这类读数就不可信了。**本轮的最终验证全部在一个私有
+   `CARGO_TARGET_DIR` 里重跑**，包括七处变异与整份 `ci-local.sh`。
+   判据：`grep -l "<别的路径>" target/debug/deps/*.d`。那个快照目录已删除。
+
+## 6. 留给运维的一件事
+
+**账户余额 −0.02 元，机器人在余额补上之前一个字都说不出来。**
+这不是代码问题，本文的代码改动只保证"下一次发生这种事，五分钟后就有人在日志和
+后台里看到它说不可用"，而不是两天后从 1,219 行错误里被翻出来。
