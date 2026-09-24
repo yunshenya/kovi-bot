@@ -110,11 +110,18 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 > 15 条全部走完 fmt / clippy / workspace 测试 / 门禁脚本，并各自独立提交；
 > 其中 14 条带 `AGENTS.md §1.2` 的变异验证（把实现改回错误版本、确认用例变红、再恢复）。
 
+### 3.1.1 第二轮（用户点名的两条）
+
+| # | 严重度 | 位置 | 问题 | 修法 |
+|---|---|---|---|---|
+| 16 | 高 | `yunxi/mind_runtime.rs` | "反思不值得"时不写 `last_reflections` ⇒ `reflection_due` 恒真 ⇒ 每个会话作用域每 5 分钟重问一次未了结判定，**永不停止**。真机三天：反思真的跑完 **43** 次、"不值得"被跳过 **1,576** 次（37:1），其中 `reflection_unresolved` 的网关调用 **686** 次（占全部调用 31%）。代码里那句"节流不用另加：每作用域每小时一次"与实现不符 | `record_reflection_success` → `record_reflection_attempt`（"看过"就记，不是"跑完"才记），`Ok(None)` 那一支补记账 |
+| 17 | 中 | `yunxi/decision_shadow_ask.rs` · `model/semantic.rs` | **54% 的模型调用在 `#llm-trace` 里是 `unlabeled`**（2,195 次里 1,187 次），翻日志对出来两个来源正好分完：shadow 提问 613 次、消息理解 574 次 | 两处都包上 `with_purpose`，并登记进 `EXPECTED_PURPOSES` |
+| 17a | — | 同上 | shadow 提问的调用在 `kovi::tokio::spawn` **里面**，而 `with_purpose` 走 tokio 的 task-local，**task-local 不跨 spawn 传递**——在外层包等于没包 | 标签包在 spawn 内部（这条值得单独记：它让"打了标签"与"标签生效"变成两件事） |
+
 ### 3.2 已定位、本轮**未修**（需要拍板或另开一轮）
 
 | # | 严重度 | 位置 | 问题 | 为什么没动 |
 |---|---|---|---|---|
-| A | 高 | `yunxi/mind_runtime.rs` `reflection_input` | "反思不值得"时不写 `last_reflections` ⇒ `reflection_due` 恒真 ⇒ 每个会话作用域每 5 分钟重问一次未了结判定，永不停止（生产 540/880 次调用来自这里）。代码里那句"节流不用另加：每作用域每小时一次"与实现不符 | 修法有两种口径：把"评估过"也写进 `last_reflections`（反思节奏整体变成每作用域每小时一次），或只给这一条探针单开冷却。**这是产品口径，按 AGENTS §3 先问** |
 | B | 高 | `runtime/mod.rs` 数据擦除 | 擦除不清 `expectation_subjects`：被删者名下的预期一结算就产生一条注定 FK 失败的情绪写入，每回合 + 每 fast tick 一次，直到进程重启 | 改动落在擦除事务的语义边界上，影响面大，先记不动 |
 | C | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（"可能已经送达"）被压成 `bool` 后重发 ⇒ 同一条可见消息投递 2–4 份，并补一句假失败回执 | 需把返回类型从 `bool` 改成带 indeterminate 的枚举，调用点 4 处；旧债（09-16 评审 H10 已报，未修） |
 | D | 高 | `group.rs` 排空路径 | 群节奏闸（90 秒 / 10 条每 600 秒）在排空与豁免路径上**不生效**，而台账 §9.89 正是拿它论证"不可能答两遍" | 与 C 同族；改它要碰投递时序，先记 |
@@ -191,12 +198,34 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
   `[HEALTH]` 改口，并在日志里留下那行
   `[ERROR] 模型供应商连续 3 次拒绝（HTTP 402 …）——判定为不可用`。
 
+### 第二轮发布（2026-09-25 03:45）
+
+```text
+./scripts/deploy-local.sh
+  revision ce3c51e80e43bf300ae50e71f74cf514ce7e424a
+  active (running) since Fri 2026-09-25 03:45:57 CST
+```
+
+**这一轮的验证与前一轮不同**：两条修复都有可数的读数，但它们都要求"有对话发生"
+（反思探针只在 `Conversation` 作用域上发；用途标签由网关在真正出网那一刻读）。
+发布后 10 分钟里新进程的网关调用是 **0**（凌晨、群里没人说话），
+所以两条都还**没有**真机读数——这不是验证失败，是还没有样本。
+等有对话之后的判据写在第 8 节。
+
 ## 8. 自己核对这两件事（各一行命令）
 
 ```bash
-# 供应商可用性（等有对话发生过之后再看，空闲期它本来就该是"正常"）
+# ① 供应商可用性（等有对话发生过之后再看，空闲期它本来就该是"正常"）
 ssh <host> "journalctl -u kovi-bot --since '1 hour ago' | grep -E '模型供应商|\[HEALTH\]' | tail"
 
-# "自发起"这条验收现在是不是真的（人点 run-due 不再污染它）
+# ② 反思节流：每个作用域每小时最多一条 skipped（修之前是每 5 分钟一条）
+ssh <host> "journalctl -u kovi-bot --since '2 hours ago' \
+  | grep 'reflection skipped' | grep -oE 'scope=[A-Za-z]+' | sort | uniq -c"
+
+# ③ 用途标签：新出现的网关调用里不该再有 purpose=unlabeled
+ssh <host> "journalctl -u kovi-bot --since '2 hours ago' \
+  | grep 'Model gateway attempt' | grep -c 'purpose=unlabeled'"
+
+# ④ "自发起"这条验收现在是不是真的（人点 run-due 不再污染它）
 scripts/verify-task-entries.sh 7
 ```
