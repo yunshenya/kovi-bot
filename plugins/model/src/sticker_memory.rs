@@ -1172,7 +1172,10 @@ async fn notify_candidate(
     let message = format!(
         "发现一个待确认的表情含义候选。\n候选编号：{candidate_id}\n来源：{scope}\n建议含义：{suggested_label}\n置信度：{confidence}%\n依据：{evidence}\n\n确认：#确认表情 {candidate_id} 你认可的含义\n驳回：#驳回表情 {candidate_id}\n也可以在原聊天中引用表情发送 #教芸汐 这个表情是……。"
     );
-    if !crate::model::send_tracked_private_message(bot, main_admin, message).await {
+    if crate::model::send_tracked_private_message(bot, main_admin, message)
+        .await
+        .is_err()
+    {
         eprintln!("[WARN] 表情包候选通知管理员失败 (候选: {})", candidate_id);
     }
 }

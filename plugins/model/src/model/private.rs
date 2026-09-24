@@ -162,7 +162,7 @@ pub(crate) async fn private_message_event_after_ingress(
             "这次没能读取跨群问答任务，请稍后再试。".to_string()
         });
         if stopped_for_cancel {
-            send_tracked_private_message(&bot, user_id, reply).await;
+            let _ = send_tracked_private_message(&bot, user_id, reply).await;
             // 取消旧回复后，控制回复会创建一个新的代数；把该代数交给
             // drainer，避免取消窗口内后来入队的 turn 无人消费。
             drain_pending_private_messages_from_current(user_id, &bot).await;
@@ -214,7 +214,7 @@ pub(crate) async fn private_message_event_after_ingress(
             // message's own pending admission counts as an "active reply" to
             // the tracked sender, so cancel it first, then send (v4 §155).
             let stopped = stop_private_reply(user_id, initial_admission.ticket).await;
-            send_tracked_private_message(&bot, user_id, reply).await;
+            let _ = send_tracked_private_message(&bot, user_id, reply).await;
             if stopped {
                 drain_pending_private_messages_from_current(user_id, &bot).await;
             }
@@ -1031,7 +1031,9 @@ async fn delete_private_user_data(user_id: i64, self_id: i64, bot: &RuntimeBot) 
                 "[ERROR] 启动 Yunxi 数据删除屏障失败 (用户: {}): {error}",
                 user_id
             );
-            send_tracked_private_message(
+            // 结果显式丢弃：这是一句告知，发不出去也没有第二步可做
+            // （失败已经在包装那一层打过一行）。
+            let _ = send_tracked_private_message(
                 bot,
                 user_id,
                 "数据删除安全屏障启动失败，未开始删除；请稍后重试。",
@@ -1375,18 +1377,13 @@ async fn send_private_direct_response(
         // 而不是等待。管理员发 #授权群 / #通话帮助 这类命令却收不到回执，就是
         // 撞上了这个窗口。这里按递增间隔重试有限次，让控制面赢下这一轮。
         // 先立即尝试一次，失败后按递增间隔各重试一次；最后一次不再空等。
-        for (attempt, delay_ms) in std::iter::once(0_u64)
-            .chain(DIRECT_RESPONSE_RETRY_DELAYS_MS.iter().copied())
-            .enumerate()
-        {
-            if attempt > 0 {
-                kovi::tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
-            sent = send_tracked_private_message(bot, user_id, content.clone()).await;
-            if sent {
-                break;
-            }
-        }
+        // 与群聊那份同一条规矩（同一个 `retry_tracked_send`）。
+        sent = crate::model::tracked_send::retry_tracked_send(
+            &DIRECT_RESPONSE_RETRY_DELAYS_MS,
+            || send_tracked_private_message(bot, user_id, content.clone()),
+        )
+        .await
+        .is_some();
     }
     // Direct control responses may replace an active model turn. Always kick
     // the same-scope FIFO after the send attempt so queued turns cannot stall.

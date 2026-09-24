@@ -1371,18 +1371,14 @@ async fn send_group_direct_response(
     if resolved {
         // 同私聊：群里有普通回合在收尾时直发会直接返回 ConversationBusy。
         // #禁言 / #结束禁言 是控制命令，必须拿到回执，所以短暂重试。
-        for (attempt, delay_ms) in std::iter::once(0_u64)
-            .chain(GROUP_DIRECT_RESPONSE_RETRY_DELAYS_MS.iter().copied())
-            .enumerate()
-        {
-            if attempt > 0 {
-                kovi::tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-            sent = send_tracked_group_message(bot, group_id, content.clone()).await;
-            if sent {
-                break;
-            }
-        }
+        // 重试规则在 `retry_tracked_send` 里只有一份：**确定没发出去才重试，
+        // 投递结果不确定就停**（重发一条可能已送达的回执 = 群里出现两条一样的）。
+        sent = crate::model::tracked_send::retry_tracked_send(
+            &GROUP_DIRECT_RESPONSE_RETRY_DELAYS_MS,
+            || send_tracked_group_message(bot, group_id, content.clone()),
+        )
+        .await
+        .is_some();
     }
     // A direct response may have advanced the generation after replacing an
     // active model turn. Always kick the scope drainer, including failed
@@ -1439,27 +1435,23 @@ async fn handle_sticker_library_command(
     };
     let mut sent = false;
     if ConversationCoordinator::resolve_active_reply_for_direct_response(admission).await {
-        for (attempt, delay_ms) in std::iter::once(0_u64)
-            .chain(GROUP_DIRECT_RESPONSE_RETRY_DELAYS_MS.iter().copied())
-            .enumerate()
-        {
-            if attempt > 0 {
-                kovi::tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-            sent = crate::model::tracked_send::send_tracked_message_with_revalidation(
-                bot,
-                crate::model::MessageDestination::Group(group_id),
-                message.clone(),
-                crate::model::interrupt::OutgoingSource::Reply,
-                None,
-                || async { true },
-            )
-            .await
-            .is_ok();
-            if sent {
-                break;
-            }
-        }
+        // 图片与文字回执同一条规矩（同一个 `retry_tracked_send`）：
+        // 宁可这一张没发出去，也不要群里出现两张一样的表情。
+        sent = crate::model::tracked_send::retry_tracked_send(
+            &GROUP_DIRECT_RESPONSE_RETRY_DELAYS_MS,
+            || {
+                crate::model::tracked_send::send_tracked_message_with_revalidation(
+                    bot,
+                    crate::model::MessageDestination::Group(group_id),
+                    message.clone(),
+                    crate::model::interrupt::OutgoingSource::Reply,
+                    None,
+                    || async { true },
+                )
+            },
+        )
+        .await
+        .is_some();
     }
     drain_pending_window_messages_from_current(group_id, bot).await;
     if !sent {
@@ -1565,7 +1557,8 @@ async fn send_health_status(bot: &Arc<RuntimeBot>, group_id: i64) {
         )
     };
 
-    send_tracked_group_message(bot, group_id, status_msg).await;
+    // 结果被显式丢弃：失败已经在包装那一层打过一行，这里没有"要不要重发"的决定要做。
+    let _ = send_tracked_group_message(bot, group_id, status_msg).await;
 }
 
 async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {

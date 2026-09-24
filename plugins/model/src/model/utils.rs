@@ -2076,7 +2076,10 @@ async fn report_empty_reply_incident(bot: &RuntimeBot, context: &str, message: &
     let notification = format!(
         "回复链路异常\n场景：{context}\n自动修复失败，本次未发送消息。\n最近10分钟同类异常：{count}次\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
     );
-    if !send_tracked_private_message(bot, main_admin, notification).await {
+    if send_tracked_private_message(bot, main_admin, notification)
+        .await
+        .is_err()
+    {
         eprintln!("[WARN] 回复链路异常通知管理员失败 (场景: {})", context);
     }
 }
@@ -2108,7 +2111,10 @@ pub(crate) async fn report_vision_failure(
     let notification = format!(
         "图片理解失败\n场景：{context}\n本次已静默，未向群内发送消息。\n最近10分钟同类失败：{count}次\n原因：{reason}\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
     );
-    if !send_tracked_private_message(bot, main_admin, notification).await {
+    if send_tracked_private_message(bot, main_admin, notification)
+        .await
+        .is_err()
+    {
         eprintln!("[WARN] 图片理解失败通知管理员失败 (场景: {})", context);
     }
 }
@@ -4409,7 +4415,7 @@ pub async fn send_sys_info(bot: Arc<RuntimeBot>, group_id: i64) {
     println!("[INFO] 群聊系统信息命令开始处理 (群组: {})", group_id);
     let content = system_info_content(&bot).await;
     let sent = send_tracked_group_message(&bot, group_id, content).await;
-    if sent {
+    if sent.is_ok() {
         println!("[INFO] 群聊系统信息命令发送成功 (群组: {})", group_id);
     } else {
         eprintln!("[ERROR] 群聊系统信息命令发送失败 (群组: {})", group_id);
@@ -4420,7 +4426,7 @@ pub async fn send_sys_info_private(bot: Arc<RuntimeBot>, user_id: i64) {
     println!("[INFO] 私聊系统信息命令开始处理 (用户: {})", user_id);
     let content = system_info_content(&bot).await;
     let sent = send_tracked_private_message(&bot, user_id, content).await;
-    if sent {
+    if sent.is_ok() {
         println!("[INFO] 私聊系统信息命令发送成功 (用户: {})", user_id);
     } else {
         eprintln!("[ERROR] 私聊系统信息命令发送失败 (用户: {})", user_id);

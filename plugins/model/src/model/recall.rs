@@ -362,46 +362,47 @@ async fn discard_erased_bot_record(scope: ReplyScope, message_id: i32) {
     remove_redis_bot_messages(scope, &[message_id]).await;
 }
 
+/// 发一条群消息。
+///
+/// **返回 `Result` 而不是 `bool`**：`bool` 把"确定没发出去"与"不知道发出去没有"
+/// 压成同一档，于是每一个重试环都会对一条**可能已经送达**的消息再发一遍——
+/// 同一条可见消息变成 2~4 份。判据见 [`super::tracked_send::TrackedSendError::is_indeterminate`]。
 pub(crate) async fn send_tracked_group_message(
     bot: &RuntimeBot,
     group_id: i64,
     content: impl Into<String>,
-) -> bool {
+) -> Result<i32, super::tracked_send::TrackedSendError> {
     let content = content.into();
-    match super::tracked_send::send_tracked_plain_text(
+    super::tracked_send::send_tracked_plain_text(
         bot,
         super::message_actions::MessageDestination::Group(group_id),
         content,
     )
     .await
-    {
-        Ok(_) => true,
-        Err(error) => {
-            eprintln!("[ERROR] 群聊消息发送失败 (群组: {}): {}", group_id, error);
-            false
-        }
-    }
+    .map_err(|error| {
+        // 每个失败都在这里留一行（调用点只补"要不要重发"的决定，不再重复打日志）。
+        eprintln!("[ERROR] 群聊消息发送失败 (群组: {}): {}", group_id, error);
+        error
+    })
 }
 
+/// 发一条私聊消息。理由与群聊那份同（见 [`send_tracked_group_message`]）。
 pub(crate) async fn send_tracked_private_message(
     bot: &RuntimeBot,
     user_id: i64,
     content: impl Into<String>,
-) -> bool {
+) -> Result<i32, super::tracked_send::TrackedSendError> {
     let content = content.into();
-    match super::tracked_send::send_tracked_plain_text(
+    super::tracked_send::send_tracked_plain_text(
         bot,
         super::message_actions::MessageDestination::Private(user_id),
         content,
     )
     .await
-    {
-        Ok(_) => true,
-        Err(error) => {
-            eprintln!("[ERROR] 私聊消息发送失败 (用户: {}): {}", user_id, error);
-            false
-        }
-    }
+    .map_err(|error| {
+        eprintln!("[ERROR] 私聊消息发送失败 (用户: {}): {}", user_id, error);
+        error
+    })
 }
 
 pub(crate) async fn recent_bot_messages(scope: ReplyScope) -> Vec<RecentBotMessage> {
