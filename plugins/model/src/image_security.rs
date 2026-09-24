@@ -376,6 +376,23 @@ pub(crate) fn decode_validated_image_data_url(
 /// 把 GIF 解码为 PNG（只取第一帧）。QQ 表情/动态图常是 GIF，若不转码，
 /// 视觉 Provider 可能因格式不支持而拒绝，导致图片消息被静默丢弃。
 fn transcode_gif_to_png(bytes: &[u8], max_bytes: usize) -> Result<(String, Vec<u8>)> {
+    // 解码前先只读文件头拿逻辑屏幕尺寸。GIF 解码器按逻辑屏幕尺寸一次性分配
+    // RGBA 画布，而几十字节的头部就能声明 11000x11000（约 484MB）——这个量级
+    // 恰好落在 image 默认的 512MiB max_alloc 之下，于是先分配画布、后报错，
+    // 并发 4 路时峰值就是 4 倍画布。姊妹路径
+    // `downscale_image_data_url_to_pixel_limit` 同样是先读尺寸、超限就不解码，
+    // 这道门不能只有它那一侧有。
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Gif)
+            .into_dimensions()
+            .map_err(|error| anyhow!("GIF 图片尺寸读取失败: {error}"))?;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_DECODABLE_PIXELS {
+        return Err(anyhow!(
+            "GIF 图片过大（{pixels} 像素，超过可解码上限 {MAX_DECODABLE_PIXELS}）"
+        ));
+    }
+
     let decoded = image::load_from_memory_with_format(bytes, ImageFormat::Gif)
         .map_err(|error| anyhow!("GIF 图片解码失败: {error}"))?;
     let mut png = Vec::new();
@@ -537,10 +554,11 @@ fn encode_image_data_url(mime_type: &str, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_validated_image_data_url, downscale_image_data_url_to_pixel_limit,
-        image_content_type_from_signature, is_public_image_ip, is_safe_onebot_image_file,
-        parse_image_content_type, resolve_image_content_type, transcode_gif_to_png,
-        validate_image_signature, validate_remote_image_url,
+        MAX_DECODABLE_PIXELS, decode_validated_image_data_url,
+        downscale_image_data_url_to_pixel_limit, image_content_type_from_signature,
+        is_public_image_ip, is_safe_onebot_image_file, parse_image_content_type,
+        resolve_image_content_type, transcode_gif_to_png, validate_image_signature,
+        validate_remote_image_url,
     };
     use base64::Engine;
     use std::net::IpAddr;
@@ -555,6 +573,27 @@ mod tests {
             0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, // global color table
             0x21, 0xf9, 0x04, 0x01, 0, 0, 0, 0, // graphic control extension
             0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0,    // image data
+            0x3b, // trailer
+        ]);
+        bytes
+    }
+
+    /// 逻辑屏幕声明为 `width x height` 的 GIF：文件本身只有几十字节（一帧 1x1），
+    /// 但解码器会按逻辑屏幕尺寸分配 RGBA 画布，帧数据要到画布分配之后才解析。
+    fn gif_bytes_declaring_screen(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&[
+            0x80, // 有全局色彩表，2 色
+            0,    // 背景色索引
+            0,    // 像素宽高比
+        ]);
+        bytes.extend_from_slice(&[0, 0, 0, 0xff, 0xff, 0xff]); // 全局色彩表
+        bytes.extend_from_slice(&[
+            0x21, 0xf9, 0x04, 0x01, 0, 0, 0, 0, // graphic control extension
+            0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0,    // 一帧 1x1
             0x3b, // trailer
         ]);
         bytes
@@ -780,5 +819,40 @@ mod tests {
             .expect("GIF data URL 应解码并转码为 PNG");
         assert_eq!(mime_type, "image/png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    /// 头部声明超大画布的 GIF 必须在**解码前**被拒。
+    ///
+    /// 样本不足 64 字节（只含一帧 1x1），画布尺寸完全由头部声明：
+    /// 12000x12000 = 1.44 亿像素 > `MAX_DECODABLE_PIXELS`。真去解码的话，
+    /// `decoder_to_image` 会先按逻辑屏幕尺寸要一块 `width*height*4` 的输出缓冲
+    /// （约 576MB），而 `MAX_CONCURRENT_IMAGE_DOWNLOADS` 是 4。
+    #[test]
+    fn oversized_gif_is_rejected_before_the_canvas_is_allocated() {
+        let gif = gif_bytes_declaring_screen(12_000, 12_000);
+        assert!(
+            gif.len() < 64,
+            "恶意样本只有一帧 1x1，不该是张大文件: {} 字节",
+            gif.len()
+        );
+        let declared_pixels = 12_000_u64 * 12_000;
+        assert!(declared_pixels > MAX_DECODABLE_PIXELS);
+
+        let error = transcode_gif_to_png(&gif, 1024 * 1024).expect_err("超限 GIF 必须被拒绝");
+        let message = error.to_string();
+        assert!(
+            message.contains(&declared_pixels.to_string()),
+            "错误里应带上声明的像素数，才说明是读头部拦下的: {message}"
+        );
+        assert!(
+            message.contains(&MAX_DECODABLE_PIXELS.to_string()),
+            "错误里应带上像素上限: {message}"
+        );
+
+        // 这道门不能顺手把正常 GIF 也挡了。
+        let (mime_type, png) =
+            transcode_gif_to_png(&gif_bytes_1x1(), 1024 * 1024).expect("正常 GIF 仍应能转码");
+        assert_eq!(mime_type, "image/png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

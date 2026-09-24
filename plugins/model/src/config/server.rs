@@ -163,7 +163,14 @@ impl ServerConfig {
         if env_name.is_empty() {
             return (None, ApiKeySource::Missing);
         }
-        match lookup(env_name).filter(|value| !value.trim().is_empty()) {
+        // 环境变量那一路也要 trim：`export KEY=…` 与 .env 文件常带尾随空格/换行，
+        // 那样的一把 key 会在 reqwest 构造 header 时失败，被网关归类成"网络"
+        // 错误（且 retryable=false），把一个纯配置问题指成连通性问题。
+        // 两路必须一模一样：先 trim，再判空。
+        let from_environment = lookup(env_name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        match from_environment {
             Some(value) => (Some(value), ApiKeySource::Environment(env_name.to_string())),
             None => (None, ApiKeySource::Missing),
         }
@@ -395,6 +402,49 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(blank.resolve_api_key(&lookup).1, ApiKeySource::Missing);
+    }
+
+    /// 环境变量里的密钥必须跟配置里那把一样先 trim。
+    ///
+    /// `export KEY=…` 与 .env 文件常带尾随空格/换行；那样的一把 key 交给
+    /// `bearer_auth` 会让 reqwest 在构造 header 时失败，网关把 builder error
+    /// 归类成 `category="网络"`、`retryable=false` —— 一个纯配置问题被报成
+    /// 网络问题，运维会去查连通性而不是查密钥。
+    #[test]
+    fn environment_api_key_is_trimmed_like_the_configured_one() {
+        let env_name = "KOVI_TEST_KEY_PADDED";
+        let config = ServerConfig {
+            api_key: String::new(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+
+        let padded = |name: &str| (name == env_name).then(|| "  sk-from-env\n".to_string());
+        assert_eq!(
+            config.resolve_api_key(&padded),
+            (
+                Some("sk-from-env".to_string()),
+                ApiKeySource::Environment(env_name.to_string())
+            )
+        );
+
+        // 配置里那把一直是 trim 过的，两路行为要对齐。
+        let from_config = ServerConfig {
+            api_key: "  sk-from-config\n".to_string(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            from_config.resolve_api_key(&padded),
+            (Some("sk-from-config".to_string()), ApiKeySource::Config)
+        );
+
+        // 只有空白仍然是"没配"，不能被 trim 成空串冒充一把 key。
+        let blank = |name: &str| (name == env_name).then(|| " \n\t ".to_string());
+        assert_eq!(
+            config.resolve_api_key(&blank),
+            (None, ApiKeySource::Missing)
+        );
     }
 
     /// 展示用的措辞只有一处：禁用、无需密钥、已配置、未配置四种说法。
