@@ -215,6 +215,37 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
   `[HEALTH]` 改口，并在日志里留下那行
   `[ERROR] 模型供应商连续 3 次拒绝（HTTP 402 …）——判定为不可用`。
 
+### 第三轮发布（2026-09-25 06:22）
+
+```text
+./scripts/deploy-local.sh
+  revision c15326b2bf9409bbba2c4800726e62afb3fe0015
+  active (running) since Fri 2026-09-25 06:22:06 CST
+```
+
+### 第二轮的真机读数（2026-09-25 03:45–06:22，进程 2784305，2 小时 37 分）
+
+上一次发布的那一版跑了 157 分钟，够收口了。**两条都验到了**：
+
+```text
+入站 5 条，网关调用 4 次：
+      2  purpose=decision_shadow        ← 修之前是 unlabeled
+      1  purpose=reflection_unresolved
+      1  purpose=semantic_understanding ← 修之前是 unlabeled
+      0  purpose=unlabeled              ← 这条线以前占全部调用的 54%
+
+反思 skipped：3 条，**全部 scope=Global**
+反思 finished：1 条
+```
+
+**① 用途标签**：4 次调用全部有标签、`unlabeled` 归零，而且两条新标签各自都真的
+产生了（不是"登记了但没跑"）。
+
+**② 反思节流**：Global 在 157 分钟里被评估 **3** 次 = `157 / 60`，与
+`reflection_min_interval_minutes = 60` 逐格吻合。修之前是每 5 分钟一次 ⇒
+同样窗口应约 **31** 次。**这是 10 倍量级的差**，且样本少（只有 Global 一个作用域
+被走到，因为凌晨没有会话）——会话作用域那一格要等有人聊天时再对一次。
+
 ### 第二轮发布（2026-09-25 03:45）
 
 ```text
