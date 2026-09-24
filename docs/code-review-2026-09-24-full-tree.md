@@ -139,6 +139,7 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 
 | # | 严重度 | 位置 | 问题 | 为什么没动 |
 |---|---|---|---|---|
+| K | 高 | `mind/self_model.rs` + `mind_runtime.rs:2533` | **自我看法表被填满 ⇒ 整轮反思永久失败。** `MAX_SELF_BELIEFS = 16`，而批量路径 `apply_self_belief_observation`（`:233`）**不看上限**就往 `beliefs` 里 push；最后由 `assembled_with` 的 `validate()`（`:951`）用 `TooManyItems` 把**整轮**掀掉。失败点在 `process_reflection` 的 `consolidate_self_model(&input).await?`（`:2533`），而 `record_reflection_attempt`（`:2564`）与 `remove_through`（`:2568`）都在它**之后** ⇒ ① `last_reflections` 不写 ⇒ 每一拍重跑同一条失败路径（第二轮的节流修复只覆盖 `Ok(None)` 那一支，管不到这里）；② `recent_events` 不清 ⇒ 同一批事件每轮以新 `EpisodeId` 再写一条情节。生产的作用域数 = 每个工具名 + 14 个领域名，很容易越过 16；`self_evidence.rs:122` 的文档还承诺了一个 `limit`，而那个参数在签名里根本不存在（§9.146 记的「已修」只修了证据窗口那一半） | 按本仓先例（`MemoryQuery::new_truncating`：**能被撑破的上限要截断，不要拒绝**）两处一起改：实现那个承诺的 `limit`（按越界距离降序截断）+ 新建分支满了就淘汰 confidence 最低的那条并记一行 WARN。**「淘汰哪一条」是产品口径，先问** |
 | B | 高 | `runtime/mod.rs` 数据擦除 | 擦除不清 `expectation_subjects`：被删者名下的预期一结算就产生一条注定 FK 失败的情绪写入，每回合 + 每 fast tick 一次，直到进程重启 | 改动落在擦除事务的语义边界上，影响面大，先记不动 |
 | C | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（"可能已经送达"）被压成 `bool` 后重发 ⇒ 同一条可见消息投递 2–4 份，并补一句假失败回执 | 需把返回类型从 `bool` 改成带 indeterminate 的枚举，调用点 4 处；旧债（09-16 评审 H10 已报，未修） |
 | D | 高 | `group.rs` 排空路径 | 群节奏闸（90 秒 / 10 条每 600 秒）在排空与豁免路径上**不生效**，而台账 §9.89 正是拿它论证"不可能答两遍" | 与 C 同族；改它要碰投递时序，先记 |
