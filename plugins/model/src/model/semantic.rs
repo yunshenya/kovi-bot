@@ -354,12 +354,15 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
     // the legacy reply/action guidance here: mixing two output contracts is a
     // common source of JSON/protocol leakage and makes an otherwise valid
     // semantic result unnecessarily fragile.
-    let response = params_model_without_reply_guidance(
-        &mut messages,
-        Some(MAX_SEMANTIC_OUTPUT_TOKENS),
-        &[],
-        None,
-        None,
+    let response = super::llm_trace::with_purpose(
+        "semantic_understanding",
+        params_model_without_reply_guidance(
+            &mut messages,
+            Some(MAX_SEMANTIC_OUTPUT_TOKENS),
+            &[],
+            None,
+            None,
+        ),
     )
     .await;
     parse_understanding(&response.content, &request)

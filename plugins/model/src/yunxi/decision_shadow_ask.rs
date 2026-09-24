@@ -143,7 +143,15 @@ pub(crate) fn spawn_ask(
     );
     kovi::tokio::spawn(async move {
         let mut messages = context;
-        match crate::model::ModelGateway::complete_detached(&mut messages, 8).await {
+        // **标签必须包在 spawn 里面**：`with_purpose` 走的是 tokio 的 task-local，
+        // 而 task-local **不跨 spawn 传递**——在外层包等于没包，于是这条调用在
+        // `#llm-trace` 里一直是 `unlabeled`（真机三天 613 次）。
+        let response = crate::model::llm_trace::with_purpose(
+            "decision_shadow",
+            crate::model::ModelGateway::complete_detached(&mut messages, 8),
+        )
+        .await;
+        match response {
             Some(response) => record(event_id, &response.content, rule).await,
             None => {
                 kovi::log::info!("决策 shadow 提问没有拿到答案（模型不可用）：event_id={event_id}");

@@ -1484,9 +1484,15 @@ impl MindRuntime {
                 // ①触发没到（节奏）；②到期但没输入（这一支）；③跑了但失败（有 warn）。
                 // 真机现象：修好那条证据链之后，进程内 10 分钟里**一行 reflection 日志都没有**，
                 // 而 idle tick 每 5 分钟就一次 ⇒ 分不清是②还是①。加上这一行就分得开了。
-                Ok(None) => kovi::log::info!(
-                    "Yunxi Mind reflection skipped: 到期了但没有可反思的输入 scope={scope:?}"
-                ),
+                Ok(None) => {
+                    // **"不值得"也要记账。** 这一行就是那个 43 : 1,576 的修复：
+                    // 不写它，`reflection_due` 下一拍（5 分钟后）还是真，而这个作用域
+                    // 会连同那一记"未了结判定"的模型调用被重新评估一遍，永不停止。
+                    self.record_reflection_attempt(scope, now);
+                    kovi::log::info!(
+                        "Yunxi Mind reflection skipped: 到期了但没有可反思的输入 scope={scope:?}"
+                    )
+                }
                 Err(error) => {
                     self.metrics
                         .reflection_failures
@@ -2361,7 +2367,13 @@ impl MindRuntime {
         // 恰恰最需要它。接在反思之后等于"要反思先有未结之事、要未结之事先有反思"，
         // 闭环打不开（2026-09-23 真机实测：接在后面时一次都没被走到，12:48 那次 tick
         // 仍打 `未结之事=false` ⇒ 反思被跳过 ⇒ 探针根本没机会跑）。
-        // 节流不用另加：本函数只在 `reflection_due` 之后被调用（每作用域每小时一次）。
+        // **节流不必另加，但它依赖下面那一行 `record_reflection_attempt`。**
+        //
+        // 本函数只在 `reflection_due` 之后被调用，而 `reflection_due` 读的是
+        // `last_reflections`——它现在**评估过就写**（`Ok(None)` 那一支）。
+        // 这两处是一对：只改一处就等于没改。
+        // 曾经这里写的是"每作用域每小时一次"，而当时 `last_reflections` 只在反思
+        // **跑完**时才写 ⇒ 稳态下这里每 5 分钟就发一次模型调用（真机三天 686 次）。
         if let yunxi_core::MindScope::Conversation { conversation_id } = input.scope {
             let experience = input
                 .recent_events
@@ -2549,7 +2561,7 @@ impl MindRuntime {
         self.metrics
             .last_reflection_unix_ms
             .store(input.requested_at.timestamp_millis(), Ordering::Relaxed);
-        self.record_reflection_success(input.scope, input.requested_at);
+        self.record_reflection_attempt(input.scope, input.requested_at);
         self.recent_events
             .lock()
             .unwrap_or_else(|lock| lock.into_inner())
@@ -2875,7 +2887,28 @@ impl MindRuntime {
             })
     }
 
-    fn record_reflection_success(&self, scope: MindScope, at: DateTime<Utc>) {
+    /// 记一次**反思评估**——不论结论是"值得"还是"不值得"。
+    ///
+    /// `reflection_due` 读的就是这张表，所以**写它的时机就是节流的全部内容**。
+    ///
+    /// **为什么不是"只在跑完时写"**：原实现只在反思真的跑完时写，于是"不值得"这条
+    /// 稳态路径永远不写 ⇒ `reflection_due` 恒为真 ⇒ 每个 idle 拍（`[proactive]
+    /// check_interval_secs = 300`）都把同一个作用域重新评估一遍。而评估的过程里
+    /// **会先发出一记"未了结判定"的模型调用**（`reflection_input` 里那句 spawn
+    /// 在闸门**之前**），所以这不是空转，是真花钱。
+    ///
+    /// 真机三天（2026-09-22~24）的读数：
+    ///
+    /// | | 次数 |
+    /// |---|---|
+    /// | 反思真的跑完 | **43** |
+    /// | 判定"不值得"被跳过 | **1,576** |
+    /// | 网关调用里 `purpose=reflection_unresolved` | **686**（占全部调用 31%）|
+    ///
+    /// 43 : 1,576 就是那个洞的大小。改成"评估过就写"之后，
+    /// `reflection_min_interval_minutes`（默认 60）才真的等于"每个作用域每小时最多
+    /// 评估一次"——也就是它一直被写成、而从来没有真正成立过的那个意思。
+    fn record_reflection_attempt(&self, scope: MindScope, at: DateTime<Utc>) {
         let mut reflections = self
             .last_reflections
             .lock()
@@ -3027,6 +3060,11 @@ impl MindRuntime {
         let now = Utc::now();
         let tuning = yunxi_core::TraceTuning::default();
         // 最近动过的那些；结算本身不关心它是哪个作用域的。
+        //
+        // 写入面在 2026-09-24 变宽了一次：`last_reflections` 从"反思跑完"改成
+        // "评估过就写"（见 `record_reflection_attempt`）。所以现在这里也包含
+        // "评估了但判定不值得"的会话——按上一句的口径那更准确（她确实看过这个会话），
+        // 但它是一个**顺带的**行为变化，不是这次改动的目的。
         let scopes = self
             .last_reflections
             .lock()
@@ -8093,5 +8131,43 @@ mod tests {
             StanceDuplicateVerdict::Different,
             "答非所问仍是「拿到了回答」，与超时/不可用不是一回事"
         );
+    }
+
+    /// **变异对照**：去掉 `trigger_reflection` 里 `Ok(None)` 那一支的
+    /// `record_reflection_attempt` ⇒ 这条红（第一段断言）。
+    ///
+    /// 这一格此前是空的，而且空得很贵。真机三天（2026-09-22~24）的读数：
+    /// 反思真的跑完 **43** 次，判定"不值得"被跳过 **1,576** 次（37 : 1），
+    /// 而每一次"跳过"之前都先发出了一记未了结判定的模型调用——同期
+    /// `purpose=reflection_unresolved` 的网关调用 **686** 次，占全部调用的 31%。
+    #[test]
+    fn a_skipped_reflection_still_rests_for_the_interval() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let (runtime, _store) = test_runtime();
+            let scope = MindScope::Global;
+            let now = Utc::now();
+            assert!(
+                runtime.reflection_due(scope, now),
+                "第一次当然到期：表里还没有这个作用域"
+            );
+
+            // 空运行时里全局作用域没有可反思的输入 ⇒ 走 `Ok(None)` 那一支。
+            runtime.trigger_reflection(ReflectionTrigger::Idle).await;
+
+            assert!(
+                !runtime.reflection_due(scope, now),
+                "评估过一轮（结论是「不值得」）之后必须进入间隔——\
+                 否则下一拍又评估一次，而每次评估都会先发一记模型调用"
+            );
+
+            // 多给一分钟再判：`trigger_reflection` 记的是它自己那一刻的 `Utc::now()`，
+            // 比这里的 `now` 晚一点点，卡在整点上判会得到"还差几百微秒"。
+            let interval = runtime.config.reflection_min_interval_minutes();
+            assert!(
+                runtime.reflection_due(scope, now + Duration::minutes(interval as i64 + 1)),
+                "间隔到了要重新到期——节流不能变成永久关闭"
+            );
+        });
     }
 }

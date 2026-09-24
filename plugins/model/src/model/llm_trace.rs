@@ -121,6 +121,14 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
         "未了结判定（反思里问这段经历有没有没了结的事）",
     ),
     ("memory_consolidation", "记忆巩固（把一组相关经历并成一句）"),
+    (
+        "semantic_understanding",
+        "消息理解（每条入站消息一次的分类调用）",
+    ),
+    (
+        "decision_shadow",
+        "决策 shadow 提问（在被门挡下的回合上问「你会不会开口」）",
+    ),
 ];
 
 /// 记录一次**被本地熔断挡下**的调用（`provider_health::breaker_error`）。
