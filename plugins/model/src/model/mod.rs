@@ -15,6 +15,7 @@ mod message_actions;
 mod message_transport;
 mod model_gateway;
 mod private;
+pub(crate) mod provider_health;
 mod recall;
 pub(crate) mod relevance;
 pub(crate) mod reply;

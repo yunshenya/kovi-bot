@@ -498,6 +498,67 @@ impl ModelPayload {
     }
 }
 
+/// 网关一次调用失败的两种形态。
+///
+/// **为什么非分不可**：`[ERROR]` 那行是构造错误载荷时顺手打出来的
+/// （[`model_error`]），而"上游明确拒绝"这件事**已经由供应商层统一报过**
+/// ——[`super::provider_health`] 进入不可用时报一次、之后按窗口汇总。若每个调用点
+/// 再各打一行，那条结论就被重新淹掉：2026-09-23 起那三天 1,219 行 `[ERROR]`，
+/// 大头正是"同一句话被每个调用点各说一遍"。
+///
+/// 所以终态、可重试、传输错误与"被熔断挡下"在这里被区分开，打不打日志由
+/// [`Self::into_model_error`] 一处决定，调用方不再各自判断。
+pub(crate) struct ModelCallFailure {
+    message: String,
+    /// `true` = 供应商层已经报过，调用方只该构造载荷，不该再打日志。
+    already_reported: bool,
+}
+
+impl ModelCallFailure {
+    /// 供应商层还没报过的失败（传输错误、可重试耗尽、解析失败）：照常打 `[ERROR]`。
+    fn reported(message: String) -> Self {
+        Self {
+            message,
+            already_reported: false,
+        }
+    }
+
+    /// 供应商层已经报过的失败（终态拒绝 / 熔断挡下）：只构造载荷。
+    fn already_reported(message: String) -> Self {
+        Self {
+            message,
+            already_reported: true,
+        }
+    }
+
+    /// 失败原文。调用方若需要判断内容，用这一处而不是自己去拼。
+    ///
+    /// 只给用例：生产侧不解析这段文本（那正是「结构化失败」要避免的事），
+    /// 而用例需要断言文案里带没带状态码、有没有写清「未发出」。
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 变成回复链路认得的错误信封（`[[MODEL_FAILURE]]…`），并决定打不打那行 `[ERROR]`。
+    pub(crate) fn into_model_error(self) -> BotMemory {
+        if self.already_reported {
+            model_error_content(&self.message)
+        } else {
+            model_error(&self.message)
+        }
+    }
+
+    /// 变成原生工具那条路认得的载荷。
+    pub(crate) fn into_payload(self) -> ModelPayload {
+        ModelPayload {
+            content: self.into_model_error().content,
+            tool_calls: Vec::new(),
+            finish_reason: None,
+        }
+    }
+}
+
 /// 把一次 assistant 原生工具调用结果序列化为 wire 消息
 /// （`role: "assistant"` + `tool_calls` 数组）。
 pub(crate) fn assistant_tool_calls_wire(content: &str, calls: &[NativeToolCall]) -> Value {
@@ -2843,7 +2904,7 @@ async fn params_model_with_native_tools_mode(
     .await
     {
         Ok(payload) => payload,
-        Err(error) => ModelPayload::failure(&error),
+        Err(failure) => failure.into_payload(),
     }
 }
 
@@ -3037,7 +3098,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     .await;
     let payload = match payload {
         Ok(payload) => payload,
-        Err(error) => return model_error(&error),
+        Err(failure) => return failure.into_model_error(),
     };
     let bot_content = payload.content.replace("芸汐：", "");
     if bot_content.trim().is_empty() {
@@ -3069,7 +3130,7 @@ async fn round_trip_model_request(
     max_response_bytes: usize,
     progress: Option<&ThinkingReporter>,
     queue_wait_ms: u128,
-) -> Result<ModelPayload, String> {
+) -> Result<ModelPayload, ModelCallFailure> {
     // 测试替身：装了就用它，不走网络。放在最前面，连重试逻辑一起跳过——
     // seam 测试要的是"管道跑通没有"，不是重试策略。
     #[cfg(test)]
@@ -3089,8 +3150,26 @@ async fn round_trip_model_request(
         });
     }
 
+    // **供应商级熔断闸**：上游已经明确拒收（鉴权/计费类终态错误）时不再出网。
+    //
+    // 放在这个位置而不是调用方：这里是**唯一**的出网入口（两个调用方都走到这里），
+    // 放一处就等于全覆盖。代价是仍会先占一次队列配额再立刻归还——那点开销换的是
+    // 「不会有人漏加一处闸」。
+    if let Some(error) = super::provider_health::breaker_error() {
+        // **照样进轨迹**：它没出网，所以不计入用量与 token，但"调用被本地闸挡下了"
+        // 必须看得见——否则事故期间 `#llm-trace` 会读成"这段时间她没调用过模型"，
+        // 而真相是"调用被挡下了 N 次"，两者的下一步动作完全不同。
+        super::llm_trace::record_suppressed(request_body, &error);
+        // 已经报过：进入不可用那一刻喊过一次，之后每 `SUPPRESSED_LOG_WINDOW` 汇总一次。
+        return Err(ModelCallFailure::already_reported(error));
+    }
+
     let mut last_error = String::new();
     let mut payload_response = None;
+    // 本次调用里"重试也不会变"的那个状态码（HTTP 401/402/403…）。
+    // 它是 [`super::provider_health`] 的唯一输入：只有终态拒绝才说明供应商不可用，
+    // 5xx/429/超时会自己变好，接进去就是误报。
+    let mut terminal_status: Option<u16> = None;
     let attempt_started_total = Instant::now();
     let max_attempts = model_attempt_count(configured_retries);
     for attempt in 0..max_attempts {
@@ -3126,6 +3205,7 @@ async fn round_trip_model_request(
                             (attempt + 1) as u32,
                             max_attempts as u32,
                         );
+                        super::provider_health::record_call_success();
                         kovi::log::info!(
                             "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=success response_chars={} tool_calls={} finish_reason={} memory_tool={} called={}",
                             super::llm_trace::current_purpose(),
@@ -3173,6 +3253,11 @@ async fn round_trip_model_request(
                     Some(detail) => format!("模型请求返回 HTTP {status}: {detail}"),
                     None => format!("模型请求返回 HTTP {status}"),
                 };
+                // 判据只写一处：日志里那个 `retryable=` 与下面这个分支必须同源，
+                // 否则会出现"日志说可重试、代码却 break 了"这种自相矛盾的读数。
+                let retryable = status.is_server_error()
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT;
                 kovi::log::warn!(
                     "Model gateway attempt: purpose={} attempt={}/{} queue_wait_ms={} elapsed_ms={} status={} terminal=http_error retryable={}",
                     super::llm_trace::current_purpose(),
@@ -3181,14 +3266,16 @@ async fn round_trip_model_request(
                     queue_wait_ms,
                     attempt_started.elapsed().as_millis(),
                     status.as_u16(),
-                    status.is_server_error()
-                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status == reqwest::StatusCode::REQUEST_TIMEOUT,
+                    retryable,
                 );
-                if !status.is_server_error()
-                    && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-                    && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                {
+                if !retryable {
+                    // **只有鉴权/计费类才代表「供应商不可用」**：400 / 404 / 413 / 422
+                    // 说的是「这一次的请求有问题」（超上下文、endpoint 配错、图片撑爆
+                    // 请求体），供应商本身好得很。把它们也计进去，连续三次请求体错误
+                    // 就会把整条链路熔断掉，健康检查也跟着报假警。
+                    if super::provider_health::is_provider_rejection(status.as_u16()) {
+                        terminal_status = Some(status.as_u16());
+                    }
                     break;
                 }
             }
@@ -3243,7 +3330,25 @@ async fn round_trip_model_request(
                 max_attempts as u32,
                 &last_error,
             );
-            Err(last_error)
+            // 终态拒绝（上游明确不收，重试也不会变）进供应商可用性那一层。
+            // 这是它**唯一**的写入点，所以写在最后、且只在真的发生过终态拒绝时：
+            // 可重试失败（5xx/429/超时）不进——它们会自己变好，接进去就是误报。
+            //
+            // 返回值 = "这个失败已经由供应商层报过"。进入不可用那一刻报一次、
+            // 之后按窗口汇总；调用方据此不再为每一次注定失败的调用各打一行
+            // `[ERROR]`（那正是把这条结论自己淹掉的方式）。
+            let already_reported = match terminal_status {
+                Some(status) => super::provider_health::record_terminal_failure(
+                    status,
+                    &truncate_chars(&last_error, 160),
+                ),
+                None => false,
+            };
+            if already_reported {
+                Err(ModelCallFailure::already_reported(last_error))
+            } else {
+                Err(ModelCallFailure::reported(last_error))
+            }
         }
     }
 }
@@ -3855,6 +3960,14 @@ fn build_responses_request_body(
 
 pub(crate) fn model_error(error: &str) -> BotMemory {
     eprintln!("[ERROR] {}", error);
+    model_error_content(error)
+}
+
+/// 错误信封本身，**不打日志**。
+///
+/// 与 [`model_error`] 分开是因为"载荷"与"上报"是两件事：同一个失败可能已经被上游
+/// 那一层报过（见 [`ModelCallFailure`]），再报一遍就是把它自己淹掉。
+fn model_error_content(error: &str) -> BotMemory {
     BotMemory {
         role: Roles::Assistant,
         // This value is an internal transport status. It is deliberately not
@@ -7020,5 +7133,191 @@ mod tests {
             last_mood_change: Local::now(),
             personality_traits: Vec::new(),
         }
+    }
+
+    /// 只回固定状态的假上游；`status` 由调用方随时改（测"恢复"那一段要用）。
+    async fn spawn_stub_upstream() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicU16>,
+    ) {
+        use kovi::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        let listener = kovi::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub upstream");
+        let port = listener.local_addr().expect("stub upstream address").port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let status = std::sync::Arc::new(AtomicU16::new(402));
+        let counter = std::sync::Arc::clone(&hits);
+        let shared_status = std::sync::Arc::clone(&status);
+        kovi::tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::AcqRel);
+                let mut buffer = [0_u8; 8192];
+                let _ = socket.read(&mut buffer).await;
+                let code = shared_status.load(Ordering::Acquire);
+                // 402 用真机那段原文（`余额不足` 是上游给的中文 detail）。
+                // 200 用最小可解析的 Chat Completions 形状——`read_model_payload`
+                // 走的就是"非流式 JSON"那一支。
+                let body: &[u8] = if code == 200 {
+                    br#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+                } else {
+                    br#"{"error":{"message":"Insufficient Balance","type":"unknown_error","code":"invalid_request_error"}}"#
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{port}/chat/completions"),
+            hits,
+            status,
+        )
+    }
+
+    /// **供应商可用性那一层的生产者**：网关必须真的把终态拒绝记下来，熔断之后
+    /// **不再出网**，而一次成功必须把闸重新打开。
+    ///
+    /// 为什么必须有这条：`provider_health` 自己那五条用例只证明"给定失败，它会如实
+    /// 记账"。而这个仓库最主导的一类缺陷正是**机制齐、用例绿、没有生产者**——
+    /// 把网关里那一行 `record_terminal_failure` 删掉，那五条照样全绿。这条用例用一个
+    /// 只回 402 的假上游把整条路走通（生产上这条路的另一端是 api.deepseek.com）。
+    ///
+    /// 变异对照（改一处跑一次，三条都该红）：
+    /// ① 去掉网关里 `terminal_status = Some(status.as_u16());` ⇒ 第二段断言红；
+    /// ② 去掉 `provider_health::breaker_error()` 那道闸 ⇒ 第三段"连接数没长"红；
+    /// ③ 去掉成功分支里的 `record_call_success()` ⇒ 第四段"恢复"红。
+    #[test]
+    fn the_gateway_is_the_producer_of_provider_availability() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::model::provider_health::reset_for_test();
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let (endpoint, hits, status) = spawn_stub_upstream().await;
+            let body = json!({
+                "model": "probe-model",
+                "messages": [{"role": "user", "content": "在吗"}],
+            });
+            let call = || {
+                super::round_trip_model_request(
+                    &body,
+                    &endpoint,
+                    Some("test-token"),
+                    "",
+                    5,
+                    // 0 次重试：终态状态码本来就不重试，这里把重试那一段排除掉，
+                    // 免得这条用例同时在验两件事。
+                    0,
+                    1 << 20,
+                    None,
+                    0,
+                )
+            };
+
+            // 零段：**不是鉴权/计费类**的失败不算"供应商不可用"。
+            //
+            // 这一段是 M6 那处变异逼出来的：原先这条用例只跑 402，于是把网关里
+            // `is_provider_rejection(...)` 换成 `if true` 它照样绿——"终态集合必须
+            // 收窄"这件事在**网关这一层**根本没有网。400 说的是"这一次的请求有问题"
+            // （超上下文、endpoint 配错），连续三次也不该把整条链路熔断掉。
+            status.store(400, Ordering::Release);
+            for _ in 0..3 {
+                let Err(failure) = call().await else {
+                    panic!("上游回 400，这次调用必须失败");
+                };
+                assert!(
+                    !failure.already_reported,
+                    "400 不是供应商层的判定对象，调用方照常报错"
+                );
+            }
+            assert!(
+                crate::model::provider_health::outage().is_none(),
+                "连续三次 400 说的是「这一次的请求有问题」，不是「供应商不可用」——\
+                 把它们计进来会让健康检查报假警、并把后面本来会成功的调用挡在网外"
+            );
+            assert!(
+                crate::model::provider_health::breaker_error().is_none(),
+                "同上：没判成不可用就不该有闸"
+            );
+            status.store(402, Ordering::Release);
+            let before_outage = hits.load(Ordering::Acquire);
+
+            // 一段：连续三次终态拒绝 ⇒ 判为不可用。
+            //
+            // 顺带钉住"谁来打这行 `[ERROR]`"：前两次供应商层还没报过，调用方要报；
+            // 第三次是**进入不可用**那一下，由供应商层统一报，调用方不再报——
+            // 否则每次注定失败的调用各打一行，就把那条结论自己淹掉了。
+            for round in 1..=3 {
+                // 不用 `expect_err`：`ModelPayload` 没有 `Debug`，而"必须有 Err"
+                // 这个断言不需要它。
+                let Err(failure) = call().await else {
+                    panic!("第 {round} 次：上游回 402，这次调用必须失败");
+                };
+                assert!(
+                    failure.message().contains("402"),
+                    "第 {round} 次失败文案里要带上状态码：{}",
+                    failure.message()
+                );
+                assert_eq!(
+                    failure.already_reported,
+                    round == 3,
+                    "第 {round} 次：只有「进入不可用」那一次和后继的才由供应商层报过"
+                );
+            }
+            let outage = crate::model::provider_health::outage()
+                .expect("连续三次终态拒绝必须被判为「供应商不可用」");
+            assert_eq!(outage.status, 402, "状态码要如实落到快照里");
+            assert_eq!(outage.consecutive, 3);
+            assert_eq!(
+                hits.load(Ordering::Acquire) - before_outage,
+                3,
+                "三次调用就是三次连接"
+            );
+
+            // 二段：熔断生效——不再出网，连接数一点都不该长。
+            let Err(suppressed) = call().await else {
+                panic!("熔断中必须直接失败，而不是真的去连上游");
+            };
+            assert!(
+                suppressed.message().contains("未发出"),
+                "被挡下的调用要说清它压根没出网（否则事后会把挡下的当成上游的失败）：{}",
+                suppressed.message()
+            );
+            assert!(
+                suppressed.already_reported,
+                "挡下的调用不该再由调用方打一行 [ERROR]：那正是这次要消灭的重复"
+            );
+            assert_eq!(
+                hits.load(Ordering::Acquire) - before_outage,
+                3,
+                "熔断期间不该再连上游——这一条正是「不再空转」的全部内容"
+            );
+
+            // 三段：探活放行 + 上游恢复 ⇒ 不可用状态收回、闸重新打开。
+            status.store(200, Ordering::Release);
+            crate::model::provider_health::force_cooldown_elapsed_for_test();
+            let Ok(payload) = call().await else {
+                panic!("上游改回 200 之后这次探活必须成功");
+            };
+
+            assert_eq!(payload.content, "ok");
+            assert!(
+                crate::model::provider_health::outage().is_none(),
+                "一次成功就必须把「不可用」收回去——否则充了值她也一直说自己坏了"
+            );
+            assert!(
+                crate::model::provider_health::breaker_error().is_none(),
+                "恢复之后闸要开着，后续调用照常出网"
+            );
+        });
     }
 }

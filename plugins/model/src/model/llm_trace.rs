@@ -123,6 +123,29 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     ("memory_consolidation", "记忆巩固（把一组相关经历并成一句）"),
 ];
 
+/// 记录一次**被本地熔断挡下**的调用（`provider_health::breaker_error`）。
+///
+/// 它没有出网，所以**不计入用量与 token**——那不是一次真实的模型调用，计进去会让
+/// "这周烧了多少"虚高。但它必须进轨迹：否则事故期间 `#llm-trace` 的每一行都会读成
+/// 「这段时间她没调用过模型」，而真相是「调用被本地闸挡下了 N 次」；这两件事在排查时
+/// 的下一步动作完全不同（一个去看为什么没人找她说话，一个去看上游）。
+pub(crate) fn record_suppressed(request_body: &serde_json::Value, error: &str) {
+    record_entry(
+        request_body,
+        Duration::ZERO,
+        0,
+        0,
+        SUPPRESSED_OUTCOME,
+        error.to_string(),
+        None,
+        Vec::new(),
+        false,
+    );
+}
+
+/// 轨迹里"这一条根本没出网"的结局标记。报告里据它把"未发出"和"失败"分开。
+const SUPPRESSED_OUTCOME: &str = "suppressed";
+
 /// 记录一次成功的模型调用。
 pub(crate) fn record_success(
     request_body: &serde_json::Value,
@@ -136,7 +159,7 @@ pub(crate) fn record_success(
         .iter()
         .map(|call| call.name.clone())
         .collect();
-    record(
+    record_entry(
         request_body,
         elapsed,
         attempt,
@@ -145,6 +168,7 @@ pub(crate) fn record_success(
         payload.content.clone(),
         payload.finish_reason.clone(),
         tool_calls,
+        true,
     );
 }
 
@@ -156,7 +180,7 @@ pub(crate) fn record_failure(
     max_attempts: u32,
     error: &str,
 ) {
-    record(
+    record_entry(
         request_body,
         elapsed,
         attempt,
@@ -165,11 +189,12 @@ pub(crate) fn record_failure(
         error.to_string(),
         None,
         Vec::new(),
+        true,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record(
+fn record_entry(
     request_body: &serde_json::Value,
     elapsed: Duration,
     attempt: u32,
@@ -178,9 +203,13 @@ fn record(
     response: String,
     finish_reason: Option<String>,
     tool_calls: Vec<String>,
+    // 这次是否真的发出了请求。挡下的调用为 false：不进用量卡，也不计 token。
+    count_usage: bool,
 ) {
     // 按日用量：模型调用次数（成功与失败都算——失败也在烧重试预算）。
-    crate::metrics::record(crate::metrics::Metric::LlmCalls, 1);
+    if count_usage {
+        crate::metrics::record(crate::metrics::Metric::LlmCalls, 1);
+    }
 
     let purpose = current_purpose();
     let model = request_body
@@ -388,7 +417,11 @@ pub(crate) fn report(limit: usize, detail: Option<usize>) -> String {
             entry.purpose,
             entry.elapsed_ms,
             entry.prompt.chars().count(),
-            if entry.outcome == "ok" { "" } else { " 失败" },
+            match entry.outcome {
+                "ok" => "",
+                SUPPRESSED_OUTCOME => " 未发出（本地熔断挡下）",
+                _ => " 失败",
+            },
             tools,
             preview(&entry.response),
         ));
@@ -426,7 +459,7 @@ mod tests {
     fn trace_records_purpose_and_survives_the_capacity_bound() {
         // 记录一条并确认用途计数与内容都落到位。
         let request = body("test-model", &[("user", "立场测试")]);
-        record(
+        record_entry(
             &request,
             Duration::from_millis(12),
             1,
@@ -435,6 +468,7 @@ mod tests {
             "[]".into(),
             Some("stop".into()),
             vec![],
+            true,
         );
         let purposes = PURPOSES
             .lock()
@@ -445,7 +479,7 @@ mod tests {
 
         // 环形缓冲不会无限增长。
         for _ in 0..(TRACE_CAPACITY + 5) {
-            record(
+            record_entry(
                 &request,
                 Duration::from_millis(1),
                 1,
@@ -454,6 +488,7 @@ mod tests {
                 "x".into(),
                 None,
                 vec![],
+                true,
             );
         }
         let trace = TRACE

@@ -1,0 +1,474 @@
+//! 模型供应商的可用性：进程级状态，**唯一写入点是网关**（[`super::utils`] 里那一次
+//! `round_trip_model_request`）。
+//!
+//! ## 为什么需要它
+//!
+//! 2026-09-23 起生产上的对话模型账户余额转负，上游对**每一次**调用都回
+//! `HTTP 402 Payment Required: 余额不足`，一直到 09-24 深夜都是如此。这件事在日志里
+//! 并非不可见——三天 1,219 条 `[ERROR]`——但**没有任何一个信号说「模型不可用」**：
+//! `health_check` 只探 PostgreSQL 与「密钥字符串在不在」，于是每 5 分钟照旧打印
+//! `[HEALTH] 系统运行正常`，连打了近两天。也就是说：**故障被自己的重复淹掉了**，
+//! 翻日志的人看到的是一片同样的三行，而不是「她哑了」。
+//!
+//! 这一层补两件事，各有一个明确读者：
+//!
+//! 1. **一个可读的结论**（[`outage`]）：连续失败多少次、哪个状态码、从什么时候开始、
+//!    期间挡下多少次——`health_check` 直接读它（于是 `[HEALTH]` 与 `#health` 都说得
+//!    出这句话），而不是自己去探一次网络；
+//! 2. **一个有界的出网闸**（[`breaker_error`]）：供应商已经明确拒收（鉴权/计费类的
+//!    终态错误）时不再每次调用都出网，冷却窗口内直接失败。
+//!
+//! ## 判据只用观测到的结果，不猜
+//!
+//! 只有在「连续若干次调用**全部**是终态失败，且此后没有一次成功」时才说不可用。
+//! 空闲期没有调用 ⇒ 不报警；也不会因为「太久没有读数」而误报。反过来，一旦真的
+//! 出现过终态失败，就一直说到下一次成功为止——这正是运维需要的那句话。
+
+use chrono::{DateTime, Local};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// 连续多少次终态失败才认定「供应商不可用」。
+///
+/// 3 而不是 1：单次 401/403 可能只是密钥轮换的中间态，而「连着三次同一种终态拒绝」
+/// 已经不是抖动。这个数与 `model.fallback.max_model_attempts` 无关——那个管的是
+/// **一次调用内部**的重试，这里管的是**跨调用**的观测。
+const OUTAGE_STREAK: u32 = 3;
+
+/// 熔断的冷却窗口：第一次 60 秒，之后每次翻倍，封顶 5 分钟。
+///
+/// 封顶取 5 分钟，因为它同时是**恢复延迟的上界**：账户充值之后她最多哑 5 分钟就自己
+/// 接上。取更短则什么也拦不住（生产在这条线上一天 880 次调用，平均每 100 秒一次），
+/// 取更长则充值后要干等。
+const BREAKER_BASE_COOLDOWN: Duration = Duration::from_secs(60);
+const BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// 熔断期间「仍不可用」这条汇总日志的最小间隔。挡下的调用本身不逐条打日志——
+/// 那正是这一层要消灭的东西。
+const SUPPRESSED_LOG_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// 探活窗口：冷却到点后只放**一条**调用出去试，其余在窗口内继续挡下。
+///
+/// 少了它，冷却到点等于把闸整个打开——并发的那几条会一起冲向一个刚刚还在拒绝的
+/// 供应商，「有界出网」就不成立了。
+///
+/// **代价写清楚**：探活期间进来的调用（包括一条本来会成功的用户可见回复）也会被
+/// 挡下，所以这个窗口就是这条闸的误伤半径，必须短。30 秒是按「一次探活的往返通常
+/// 不到 1 秒、而整请求超时是 60 秒」取的：正常情况足够让探活得结论；同时它也是
+/// 下限保护——探活那条要是卡住了，过了窗口再放一条，闸不会永久关死。
+const PROBE_WINDOW: Duration = Duration::from_secs(30);
+
+/// **供应商明确拒绝**的状态码：鉴权与计费类，重试也好、换个时间也好，都不会变。
+///
+/// 显式列举而**不是**「所有不可重试的 4xx」：400 / 404 / 413 / 422 说的是
+/// 「这一次的请求有问题」（超上下文、endpoint 配错、图片撑爆请求体），供应商本身
+/// 好得很。把它们也算进来，连续三次请求体错误就会把整条链路熔断掉——把一次局部
+/// 错误升级成「这一段时间不许调模型」，而且健康检查会跟着报假警。
+pub(crate) fn is_provider_rejection(status: u16) -> bool {
+    matches!(status, 401..=403)
+}
+
+/// 供应商不可用的快照。字段都是给人读的：状态码、上游原文、时间、次数。
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderOutage {
+    /// 最近一次的 HTTP 状态码。
+    pub(crate) status: u16,
+    /// 上游返回的原文（已由网关截断）。
+    pub(crate) detail: String,
+    /// 连续终态失败的次数。
+    pub(crate) consecutive: u32,
+    /// 这一段连续失败的起点。
+    pub(crate) since: DateTime<Local>,
+    /// 最近一次失败的时刻。
+    pub(crate) last_at: DateTime<Local>,
+    /// 这一段里被熔断挡下、**根本没有出网**的调用次数。
+    pub(crate) suppressed: u64,
+}
+
+impl ProviderOutage {
+    /// 给 `[HEALTH]` / `#health` / 管理员私聊用的一句话。
+    #[must_use]
+    pub(crate) fn summary(&self) -> String {
+        let mut text = format!(
+            "外部对话模型不可用：连续 {} 次调用失败（HTTP {} {}），自 {} 起没有一次成功",
+            self.consecutive,
+            self.status,
+            self.detail,
+            self.since.format("%m-%d %H:%M:%S"),
+        );
+        if self.suppressed > 0 {
+            text.push_str(&format!(
+                "；期间已挡下 {} 次重复调用（最近一次 {}）",
+                self.suppressed,
+                self.last_at.format("%H:%M:%S"),
+            ));
+        }
+        text
+    }
+}
+
+struct State {
+    /// 连续终态失败次数；一次成功就归零。
+    streak: u32,
+    status: u16,
+    detail: String,
+    /// 当前这一段连续失败的起点（`streak == 0` 时无意义）。
+    since: Option<DateTime<Local>>,
+    last_at: Option<DateTime<Local>>,
+    /// 当前冷却长度；每次熔断翻倍，成功后退回基值。
+    cooldown: Duration,
+    /// 熔断窗口的结束时刻；`None` 表示闸是开的（允许出网）。
+    open_until: Option<Instant>,
+    /// 探活窗口的结束时刻：冷却到点后只放**一条**调用出去试，其余在窗口内继续挡下。
+    probing_until: Option<Instant>,
+    suppressed: u64,
+    last_suppressed_log: Option<Instant>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            streak: 0,
+            status: 0,
+            detail: String::new(),
+            since: None,
+            last_at: None,
+            cooldown: BREAKER_BASE_COOLDOWN,
+            open_until: None,
+            probing_until: None,
+            suppressed: 0,
+            last_suppressed_log: None,
+        }
+    }
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+fn lock() -> MutexGuard<'static, State> {
+    STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 记一次**成功**的调用：清掉连续段，闸回退到基值。
+///
+/// 只在网关真的拿到并解析出一份可用响应时调用；HTTP 200 但解析失败不算——
+/// 那种情况供应商是通的，问题在别处（网关那行 `terminal=parse_error` 管它）。
+pub(crate) fn record_call_success() {
+    let mut state = lock();
+    let recovered = state.streak >= OUTAGE_STREAK;
+    let failures = state.streak;
+    state.streak = 0;
+    state.status = 0;
+    state.detail.clear();
+    state.since = None;
+    state.last_at = None;
+    state.cooldown = BREAKER_BASE_COOLDOWN;
+    state.open_until = None;
+    state.probing_until = None;
+    // 挡下的计数属于**刚刚结束的那一段**。不归零的话，下一段故障的汇总会带着
+    // 上一段的次数，而 `since` 是新段的——两个字段指向不同的段，读数就没法归因了。
+    state.suppressed = 0;
+    drop(state);
+    if recovered {
+        println!("[INFO] 模型供应商已恢复：此前连续失败 {failures} 次，现在一次成功调用已接上");
+    }
+}
+
+/// 记一次**终态**失败（HTTP 401/402/403 这类重试也不会变的上游拒绝）。
+///
+/// 调用方只该在确定「不会再重试同一个状态码」时调它——网关那处 `retryable=false`
+/// 的分支。可重试的失败（5xx / 429 / 超时）不进这一层：它们会自己变好，
+/// 拿来判定「不可用」就是误报。
+///
+/// 返回值 = **这个失败是否已经由本层报过**。进入不可用那一刻喊一次、此后按窗口
+/// 汇总，所以"已经在不可用段里"的那些调用不该再各自打一行日志——那正是把结论
+/// 重新淹掉的方式。调用方拿这个布尔值决定要不要报（见 `ModelCallFailure`）。
+pub(crate) fn record_terminal_failure(status: u16, detail: &str) -> bool {
+    let now = Instant::now();
+    let mut state = lock();
+    // 落到这一次失败之前就已经在"不可用"段里了 ⇒ 已经报过。
+    let already_reported = state.streak >= OUTAGE_STREAK;
+    state.streak = state.streak.saturating_add(1);
+    state.status = status;
+    state.detail = detail.to_owned();
+    state.last_at = Some(Local::now());
+    if state.since.is_none() {
+        state.since = state.last_at;
+    }
+    if state.streak < OUTAGE_STREAK {
+        return already_reported;
+    }
+    // 认定不可用：开闸（挡下后续调用），并把冷却翻倍备用。
+    let cooldown_secs = state.cooldown.as_secs();
+    state.open_until = Some(now + state.cooldown);
+    state.cooldown = (state.cooldown * 2).min(BREAKER_MAX_COOLDOWN);
+    state.last_suppressed_log = Some(now);
+    // 只在**进入**这一段时喊一次；之后由 [`breaker_error`] 按窗口汇总。
+    if state.streak != OUTAGE_STREAK {
+        return already_reported;
+    }
+    let since = state
+        .since
+        .map(|at| at.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let detail = state.detail.clone();
+    drop(state);
+    eprintln!(
+        "[ERROR] 模型供应商连续 {OUTAGE_STREAK} 次拒绝（HTTP {status} {detail}）\
+         ——判定为不可用，接下来 {cooldown_secs} 秒不再出网；连续段自 {since} 起"
+    );
+    // 这一次是"进入不可用"那一下，由本层报掉了。
+    true
+}
+
+/// 熔断闸：`Some(错误文案)` 表示**这次调用不出网**，直接按失败返回。
+///
+/// 返回的文案与真实失败同类（调用方靠 `is_model_error_response` 的前缀识别），
+/// 但如实写明「未发出」，免得事后把挡下的调用当成上游的失败。
+pub(crate) fn breaker_error() -> Option<String> {
+    let now = Instant::now();
+    let mut state = lock();
+    if let Some(open_until) = state.open_until {
+        if now < open_until {
+            return Some(suppress(&mut state, now, open_until));
+        }
+        // 冷却到点：不是"把闸整个打开"，而是**放一条探活**出去。
+        state.open_until = None;
+        state.probing_until = Some(now + PROBE_WINDOW);
+        return None;
+    }
+    // 探活那条还在飞：其余调用继续挡下。窗口过后还没结论就再放一条，
+    // 免得探活自己卡住时闸被永久关死。
+    if let Some(probing_until) = state.probing_until {
+        if now < probing_until {
+            return Some(suppress(&mut state, now, probing_until));
+        }
+        state.probing_until = None;
+    }
+    None
+}
+
+/// 记一次挡下：计数、按窗口汇总打日志，并给出调用方看到的错误文案。
+fn suppress(state: &mut State, now: Instant, until: Instant) -> String {
+    state.suppressed = state.suppressed.saturating_add(1);
+    let should_log = state
+        .last_suppressed_log
+        .is_none_or(|last| now.duration_since(last) >= SUPPRESSED_LOG_WINDOW);
+    if should_log {
+        state.last_suppressed_log = Some(now);
+    }
+    let (streak, status, detail, suppressed, remaining) = (
+        state.streak,
+        state.status,
+        state.detail.clone(),
+        state.suppressed,
+        until.saturating_duration_since(now).as_secs(),
+    );
+    if should_log {
+        eprintln!(
+            "[WARN] 模型供应商仍不可用（HTTP {status} {detail}）：\
+             本次调用未发出，本段累计挡下 {suppressed} 次；{remaining} 秒后放行一次探活"
+        );
+    }
+    format!(
+        "模型请求未发出：供应商连续 {streak} 次拒绝（HTTP {status} {detail}），\
+         熔断中，{remaining} 秒后放行一次探活"
+    )
+}
+
+/// 当前的不可用快照；可用（或尚无定论）时返回 `None`。
+pub(crate) fn outage() -> Option<ProviderOutage> {
+    let state = lock();
+    if state.streak < OUTAGE_STREAK {
+        return None;
+    }
+    Some(ProviderOutage {
+        status: state.status,
+        detail: state.detail.clone(),
+        consecutive: state.streak,
+        since: state.since.unwrap_or_else(Local::now),
+        last_at: state.last_at.unwrap_or_else(Local::now),
+        suppressed: state.suppressed,
+    })
+}
+
+/// 这些用例共用一份全局状态，必须串行。
+///
+/// 锁与它保护的东西住在一起：凡是会改这份状态的测试（本模块的，
+/// 以及 `model::utils` 里那条端到端验网关的）都先调 [`reset_for_test`]。
+#[cfg(test)]
+pub(crate) static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 清空供应商状态并返回串行锁。测试专用。
+#[cfg(test)]
+pub(crate) fn reset_for_test() -> MutexGuard<'static, ()> {
+    let guard = STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *lock() = State::default();
+    guard
+}
+
+/// 把冷却窗口推到过去，模拟"到点了"。测试专用——否则验半开探活要真等 60 秒。
+#[cfg(test)]
+pub(crate) fn force_cooldown_elapsed_for_test() {
+    let mut state = lock();
+    if state.open_until.is_some() {
+        state.open_until = Some(Instant::now() - Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 这些用例共用一份全局状态，必须串行跑；各自再先把状态清干净。
+    fn reset() -> MutexGuard<'static, ()> {
+        reset_for_test()
+    }
+
+    #[test]
+    fn a_single_terminal_failure_is_not_an_outage() {
+        let _guard = reset();
+        record_terminal_failure(402, "余额不足");
+        assert!(
+            outage().is_none(),
+            "一次拒绝还不构成不可用——单次 401/403 可能只是密钥轮换的中间态"
+        );
+        assert!(
+            breaker_error().is_none(),
+            "没到门槛就不该挡调用；挡了等于把一个可恢复的失败变成静默"
+        );
+    }
+
+    #[test]
+    fn three_consecutive_terminal_failures_open_the_breaker_and_report_an_outage() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        let outage = outage().expect("连续终态失败应判为不可用");
+        assert_eq!(outage.status, 402);
+        assert_eq!(outage.detail, "余额不足");
+        assert_eq!(outage.consecutive, OUTAGE_STREAK);
+        assert!(
+            breaker_error().is_some(),
+            "判定不可用之后必须真的挡下一次调用（否则这一层只是记账）"
+        );
+    }
+
+    /// **变异对照**：把 `record_call_success` 里的 `streak = 0` 去掉 ⇒ 这条红。
+    #[test]
+    fn one_success_clears_the_outage_and_lets_calls_through_again() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert!(outage().is_some());
+        record_call_success();
+        assert!(
+            outage().is_none(),
+            "成功一次就必须把不可用收回去——否则充了值她也一直说自己坏了"
+        );
+        assert!(breaker_error().is_none(), "恢复之后闸要开");
+    }
+
+    /// **变异对照**：把 `record_call_success` 里新加的 `suppressed = 0` 去掉 ⇒ 这条红。
+    #[test]
+    fn the_suppressed_count_belongs_to_one_segment_only() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        for _ in 0..4 {
+            let _ = breaker_error();
+        }
+        assert_eq!(outage().expect("在不可用中").suppressed, 4);
+        record_call_success();
+        // 第二段故障：计数必须从零开始，否则汇总里的次数与 `since` 指向不同的段。
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert_eq!(
+            outage().expect("第二段").suppressed,
+            0,
+            "挡下的次数属于「刚刚结束的那一段」；不归零就没法归因"
+        );
+    }
+
+    /// 半开：冷却到点必须放行**一条**探活，其余在窗口内继续挡下。
+    ///
+    /// **变异对照**：把 `breaker_error` 里冷却到点那一支改成直接 `return None`
+    /// （"整个打开"）⇒ 第三次调用那句断言红。
+    #[test]
+    fn the_breaker_lets_exactly_one_probe_through_after_the_cooldown() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        assert!(breaker_error().is_some(), "冷却期内应当挡下");
+        // 把冷却窗口推到过去，模拟「到点了」。
+        lock().open_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(
+            breaker_error().is_none(),
+            "冷却到点必须放行一次——否则充了值她也哑着，这是这一层唯一的严重失效形态"
+        );
+        assert!(
+            breaker_error().is_some(),
+            "放行的只是**一条**探活：并发的那几条不能一起冲向一个刚刚还在拒绝的供应商"
+        );
+        // 探活窗口过期还没结论时再放一条，闸不会永久关死。
+        lock().probing_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(
+            breaker_error().is_none(),
+            "探活自己卡住时要在窗口过后再放一条，否则闸永久关死"
+        );
+    }
+
+    /// **终态集合必须收窄到鉴权/计费类**（变异：把 `is_provider_rejection` 改成
+    /// `!status.is_success()` ⇒ 第二组断言红）。
+    ///
+    /// 400 / 404 / 413 / 422 说的是「这一次的请求有问题」（超上下文、endpoint 配错、
+    /// 图片撑爆请求体），供应商本身好得很；把它们也算成不可用，连续三次请求体错误
+    /// 就会把整条链路熔断掉，健康检查也跟着报假警。
+    #[test]
+    fn only_auth_and_billing_statuses_count_as_a_provider_rejection() {
+        let _guard = reset();
+        for status in [401, 402, 403] {
+            assert!(
+                is_provider_rejection(status),
+                "HTTP {status} 是鉴权/计费类拒绝，重试与等待都不会变"
+            );
+        }
+        for status in [400, 404, 408, 413, 422, 429, 500, 502, 503] {
+            assert!(
+                !is_provider_rejection(status),
+                "HTTP {status} 不是「供应商不可用」：它要么是这一次的请求有问题，\
+                 要么本来就会自己变好"
+            );
+        }
+    }
+
+    #[test]
+    fn suppressed_calls_are_counted_and_surface_in_the_summary() {
+        let _guard = reset();
+        for _ in 0..OUTAGE_STREAK {
+            record_terminal_failure(402, "余额不足");
+        }
+        for _ in 0..5 {
+            let _ = breaker_error();
+        }
+        let outage = outage().expect("仍在不可用中");
+        assert_eq!(
+            outage.suppressed, 5,
+            "挡下的次数要能读到——否则「日志变少了」和「调用变少了」分不开"
+        );
+        let summary = outage.summary();
+        assert!(summary.contains("402"), "汇总里要带状态码：{summary}");
+        assert!(
+            summary.contains("挡下 5 次"),
+            "汇总里要带挡下的次数：{summary}"
+        );
+    }
+}

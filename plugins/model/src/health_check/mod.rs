@@ -11,43 +11,65 @@ use kovi::tokio::time::sleep;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Core 存储是否可用（连接池能应答即可）。
+/// Core 存储是否可用（连接池能应答**且那几张表真的在**）。
+///
+/// 为什么不是 `SELECT 1`：`SELECT 1` 只证明"连接池能应答"，证明不了表还在。
+/// 表被改名、迁移写坏、或指向了一个没建过表的库时，它照样通过，而**下面每一个
+/// 读数都会静默归零**（`memory_count().unwrap_or(0)`、`profile_counts` 的
+/// `unwrap_or_default`），于是三条阈值判据（快照大小、记忆上限、档案数量）
+/// 一条都不可能触发 —— `[HEALTH]` 会说"系统运行正常"，`#health` 会说
+/// "PostgreSQL：正常 / 记忆 0 条"。一次 schema 失配就这样被展示成
+/// "一个零记忆的健康系统"。
+///
+/// 所以这里问的是**那几张表本身**：把"表在不在"并进同一个探针，
+/// 而不是留给三个读数的 `unwrap_or(0)` 去静默。
 pub(crate) async fn probe_core_storage() -> Result<(), String> {
     let Some(pool) = crate::yunxi::database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_string());
     };
-    sqlx_core::query::query("SELECT 1")
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|error| format!("PostgreSQL 存储不可用: {error}"))
+    let missing: Option<String> = sqlx_core::query_scalar::query_scalar(
+        "SELECT name FROM (VALUES ('yunxi_memories'), ('yunxi_memory_embeddings')) AS required(name)
+          WHERE to_regclass(name) IS NULL
+          LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("PostgreSQL 存储不可用: {error}"))?;
+    match missing {
+        Some(name) => Err(format!(
+            "Core 记忆表缺失: {name}（读数会全部为 0，别当成空库）"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// 档案类记忆的条数：`person` 作用域算"用户档案"，`conversation` 作用域算"群档案"。
-async fn profile_counts() -> (usize, usize) {
+///
+/// 返回 `Err` 而不是静默的 `(0, 0)`：读不到与"一条都没有"是两件事，
+/// 而后者会让 `user_profiles > 1000` 这条判据永远不成立。
+async fn profile_counts() -> Result<(usize, usize), String> {
     let Some(pool) = crate::yunxi::database::pool_ref() else {
-        return (0, 0);
+        return Err("PostgreSQL 连接池尚未初始化，档案条数读不到".to_string());
     };
-    let rows: Result<Vec<(String, i64)>, _> = sqlx_core::query::query(
+    let rows: Vec<(String, i64)> = sqlx_core::query::query(
         "SELECT scope_kind, COUNT(*) AS count FROM yunxi_memories
          WHERE kind = 'profile' GROUP BY scope_kind",
     )
     .fetch_all(pool)
     .await
-    .map(|rows| {
+    .map_err(|error| format!("档案条数读取失败: {error}"))?
+    .iter()
+    .map(|row| {
         use sqlx_core::row::Row;
-        rows.iter()
-            .filter_map(|row| {
-                Some((
-                    row.try_get::<String, _>("scope_kind").ok()?,
-                    row.try_get::<i64, _>("count").ok()?,
-                ))
-            })
-            .collect()
-    });
+        (
+            row.try_get::<String, _>("scope_kind").unwrap_or_default(),
+            row.try_get::<i64, _>("count").unwrap_or_default(),
+        )
+    })
+    .collect();
     let mut user = 0_usize;
     let mut group = 0_usize;
-    for (kind, count) in rows.unwrap_or_default() {
+    for (kind, count) in rows {
         let count = usize::try_from(count.max(0)).unwrap_or(0);
         match kind.as_str() {
             "person" => user += count,
@@ -55,7 +77,7 @@ async fn profile_counts() -> (usize, usize) {
             _ => {}
         }
     }
-    (user, group)
+    Ok((user, group))
 }
 
 /// 健康状态结构体
@@ -117,10 +139,21 @@ impl HealthChecker {
             warnings.push("外部对话模型已禁用，当前依赖本地 Intrinsic/确定性能力".to_string());
         } else if server_config.requires_auth() && server_config.resolved_api_key().is_none() {
             errors.push(server_config.missing_api_key_message());
+        } else if let Some(outage) = crate::model::provider_health::outage() {
+            // **「密钥字符串在不在」和「密钥还能不能用」是两件事。**
+            //
+            // 2026-09-23 起生产上模型账户余额转负，上游对每一次调用回 HTTP 402；
+            // 而上面那一支只检查环境变量里有没有字符串——它有，于是这里每 5 分钟
+            // 照旧报「系统运行正常」，连报了近两天。判据因此换成**观测到的结果**：
+            // 只要网关那边连续三次终态失败且此后没有一次成功，这里就报不可用。
+            //
+            // 用观测而不是主动探一次网络：一是零额外开销，二是探测成功≠对话可用
+            //（限额、模型下线、请求体被拒都探不出来），三是不把健康循环绑在网络状态上。
+            errors.push(outage.summary());
         }
 
         // 检查记忆管理器
-        let memory_usage = self.check_memory_usage().await;
+        let memory_usage = self.check_memory_usage(&mut errors).await;
 
         // 检查记忆快照大小（`yunxi_memories` + `yunxi_memory_embeddings` 两张表）。
         //
@@ -168,14 +201,33 @@ impl HealthChecker {
         status
     }
 
-    async fn check_memory_usage(&self) -> MemoryUsage {
+    /// 记忆读数。**读不到就报错，不要报 0**。
+    ///
+    /// 三个读数原先全都在失败时静默归零（`unwrap_or(0)` / `unwrap_or_default()`），
+    /// 于是"读不到"与"一条都没有"在健康检查里长得一模一样：三条阈值判据一条都不可能
+    /// 触发，`[HEALTH]` 照旧说"系统运行正常"。这与"密钥字符串在不在"那一支是同一个病
+    /// ——把"我查得到一个值"当成了"这个子系统是好的"。
+    async fn check_memory_usage(&self, errors: &mut Vec<String>) -> MemoryUsage {
         let Some(store) = crate::yunxi::memory_store() else {
+            errors.push("Core 记忆存储未初始化，记忆读数为空".to_string());
             return MemoryUsage::default();
         };
-        let total_memories = store.memory_count().await.unwrap_or(0) as usize;
+        let total_memories = match store.memory_count().await {
+            Ok(count) => usize::try_from(count).unwrap_or(usize::MAX),
+            Err(error) => {
+                errors.push(format!("记忆条数读取失败: {error}"));
+                0
+            }
+        };
         // 档案与群档案现在是 Core 记忆的两类（`kind = 'profile'`），不再各占一张表：
         // 以前那两个数字数的是 legacy 表，Core 接管后它们会恒为 0。
-        let (user_profiles, group_profiles) = profile_counts().await;
+        let (user_profiles, group_profiles) = match profile_counts().await {
+            Ok(counts) => counts,
+            Err(error) => {
+                errors.push(error);
+                (0, 0)
+            }
+        };
         MemoryUsage {
             total_memories,
             user_profiles,

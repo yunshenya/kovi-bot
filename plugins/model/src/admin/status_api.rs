@@ -73,6 +73,14 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             // 密钥可能来自配置（后台模型页托管）或环境变量：概览页那行"Token 环境变量"
             // 会误导人以为只能走环境变量，所以把来源一并给出去，措辞由 config 层统一。
             "has_key": config.server_config().resolved_api_key().is_some(),
+            // **「密钥字符串在不在」与「密钥还能不能用」是两件事。**
+            //
+            // 2026-09-23 起生产上模型账户余额转负，上游对每一次调用回 HTTP 402；
+            // 而上面那个 `has_key` 一直是 true，概览页因此整两天看不出异常。
+            // 这一格给的是**观测到的**可用性（网关那边连续终态失败、且此后没有一次
+            // 成功），与 `[HEALTH]` / `#health` 读的是同一份状态，不另探一次网络。
+            "available": crate::model::provider_health::outage().is_none(),
+            "unavailable_reason": crate::model::provider_health::outage().map(|o| o.summary()),
             "api_key_source": match config.server_config().api_key_source() {
                 crate::config::ApiKeySource::Config => "config",
                 crate::config::ApiKeySource::Environment(_) => "environment",
