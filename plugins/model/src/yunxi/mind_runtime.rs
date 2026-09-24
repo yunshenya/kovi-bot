@@ -651,6 +651,40 @@ pub(crate) struct MindRuntime {
     metrics: MindMetrics,
 }
 
+/// 查重判定的三种结果。
+///
+/// 为什么不是 `bool`：`false` 把「模型说不是同一个看法」与「这一趟根本没问成」
+/// 压成同一档。两者的**动作**相同（都新增一条），但含义完全不同——前者是判断，
+/// 后者是故障。库里两者同形，日志里若也同形，就再也分不开
+/// 「她真的又形成了一条」与「查重那次没问成」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StanceDuplicateVerdict {
+    /// 模型明确回答同一个看法。
+    Same,
+    /// 模型明确回答 different（或答了个既不是 same 也不是 different 的东西）。
+    Different,
+    /// 超时或模型不可用——**问不出来**。
+    Unavailable,
+}
+
+/// 把模型那一次的回答归成三态。`None` = 压根没拿到可用的回答。
+///
+/// 抽成纯函数是为了它能被用例钉住：真正的调用要一个活的模型，
+/// 而归档这件事本身不需要。
+fn classify_duplicate_answer(answer: Option<&str>) -> StanceDuplicateVerdict {
+    match answer {
+        None => StanceDuplicateVerdict::Unavailable,
+        Some(content) => {
+            let normalized = content.trim().to_ascii_lowercase();
+            if normalized.starts_with("same") {
+                StanceDuplicateVerdict::Same
+            } else {
+                StanceDuplicateVerdict::Different
+            }
+        }
+    }
+}
+
 impl MindRuntime {
     pub(crate) fn new(services: MindServices, config: MindConfig) -> anyhow::Result<Self> {
         let snapshot_provider = MindSnapshotStoreProvider::new(services.clone());
@@ -2584,17 +2618,27 @@ impl MindRuntime {
             ),
         )
         .await;
-        let Ok(response) = response else {
-            return Ok(false);
+        let answer = match response {
+            Ok(response) if !crate::model::utils::is_model_error_response(&response.content) => {
+                Some(response.content)
+            }
+            _ => None,
         };
-        if crate::model::utils::is_model_error_response(&response.content) {
-            return Ok(false);
+        let verdict = classify_duplicate_answer(answer.as_deref());
+        if verdict == StanceDuplicateVerdict::Unavailable {
+            // **问不出来 ≠ 模型说 different。**
+            //
+            // 两者都落到"新增一条立场"，但它们的含义完全不同：前者说明查重那一趟
+            // 没跑成（超时或模型不可用），后者是模型的判断。库里两者同形，日志里若
+            // 也同形，事后就答不出"她真的又形成了一条"还是"那次没问成"。
+            // 策略不变（宁可多留一条，也不要把她的两条立场抹平成一条），
+            // 只是把它如实说出来。
+            kovi::log::warn!(
+                "Yunxi Mind stance duplicate check produced no verdict（超时或模型不可用）\
+                 ——按「不是同一看法」处理，这一条会新增"
+            );
         }
-        Ok(response
-            .content
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("same"))
+        Ok(verdict == StanceDuplicateVerdict::Same)
     }
 
     /// 让她在"认真回想"时自己形成、强化或动摇看法。
@@ -8017,6 +8061,37 @@ mod tests {
             quiet.beliefs().is_empty(),
             "没有读数就不该凭空形成自我看法：{:?}",
             quiet.beliefs()
+        );
+    }
+
+    /// **变异对照**：把 `classify_duplicate_answer` 的 `None => Unavailable`
+    /// 改成 `None => Different` ⇒ 第一条断言红。
+    ///
+    /// 这条用例盯的是「问不出来」与「模型说 different」必须分得开。两者都会新增一条
+    /// 立场（那是刻意的策略：宁可多留一条，也不要把她的两条立场抹平成一条），
+    /// 但前者是故障、后者是判断——压成一档之后，事后读日志再也答不出
+    /// 「她真的又形成了一条」还是「查重那次没问成」。
+    #[test]
+    fn an_unanswered_duplicate_check_is_not_the_same_as_a_different_verdict() {
+        assert_eq!(
+            classify_duplicate_answer(None),
+            StanceDuplicateVerdict::Unavailable,
+            "没拿到回答 = 问不出来，不能伪装成模型的判断"
+        );
+        assert_eq!(
+            classify_duplicate_answer(Some("different")),
+            StanceDuplicateVerdict::Different
+        );
+        // 大小写与前后空白不算差异（模型偶尔会带一点包装）。
+        assert_eq!(
+            classify_duplicate_answer(Some("  Same\n")),
+            StanceDuplicateVerdict::Same
+        );
+        // 答了个别的东西：按「不是同一个看法」处理，但它属于**拿到了回答**那一档。
+        assert_eq!(
+            classify_duplicate_answer(Some("不知道")),
+            StanceDuplicateVerdict::Different,
+            "答非所问仍是「拿到了回答」，与超时/不可用不是一回事"
         );
     }
 }
