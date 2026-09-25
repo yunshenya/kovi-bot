@@ -438,3 +438,44 @@ scripts/verify-task-entries.sh 7
 
 > 其中**代码提交 11 个**（其余是评审记录与更正）。每一次修复的变异验证结果都写在各条提交信息里；
 > 两次「我自己写错、又被变异或全量跑抓回来」的记录（假测试、偶发红、跨天归因）也都留在提交信息与本文里，没有抹掉。
+
+### 3.4 J 的最后一格：`ImpulseDisposition` 接真读者（口径已定，实施未做）
+
+用户 2026-09-25 定：**写进回合回放那一行（多一列）**。下面是动手前查到的三处锚点
+与一个**改变形状的发现**。
+
+#### 一个改变形状的发现：它不能在宿主侧算
+
+回放的写入点是 `bridge.rs:4650` 的 `record_turn_replay(event.id(), replay)`，
+那里**只有 `report.replay`**——`Assessment` 与 `CognitiveParameters` 都不在作用域里，
+而 `disposition(&self, params: CognitiveParameters)` 两个都要。
+
+⇒ 正确的落点是 **core 侧构造 `TurnReplay` 的那一处**（先把字段加进
+`crates/yunxi-core/src/replay.rs` 的 `TurnReplay`，在那儿算好），宿主只负责多写一列。
+**这不是一次宿主侧补丁，是一次跨 crate 的字段贯通。**
+
+#### 三处锚点（都已核过）
+
+| 落点 | 位置 | 现状 |
+|---|---|---|
+| 列迁移 | `plugins/model/src/yunxi/replay_store.rs:92` `COLUMN_MIGRATIONS: [&str; 5]` | 现成的幂等机制（`ALTER TABLE … ADD COLUMN IF NOT EXISTS`），加第 6 条即可，数组长度 5 → 6 |
+| 值 | `crates/yunxi-core/src/replay.rs:71` 的 `TurnReplay` + 它的构造处 | 要加字段并在构造时用 `Assessment::disposition(params)` 填 |
+| 写入 | `plugins/model/src/yunxi/mod.rs:1958` `record_turn_replay` → `replay_store::append` | 多传一列 |
+
+#### 还没定的一件事：**谁来读**
+
+口径定的是"多一列"，但只写不读会**新造一个 J 类项**。所以这一列必须同时有读者，
+候选（按自然程度排序）：
+
+1. 与 `chosen_action` 同处的那份报告（`#turn-gate-status` 或 `#情境` 那一类）；
+2. `eval_metrics` 的一条基线（例如"有冲动但被压住的比例"）；
+3. 只在真库用例里读——**不算读者**，那只是自证。
+
+**下一轮开工时先定这一个，再动列。** 否则就是把"接线"做成了"多一根没人看的线"。
+
+#### 为什么这一轮停在这里
+
+一次跨 crate 的字段贯通 + 列迁移 + 写入点 + 读者 + 真库用例 + CI 接线，
+是本轮余量之外的一件完整工作。按前几轮那条已经写进报告的原则——
+**在持久化格式上做半个改动，比不做更糟**——所以只留下这份带锚点的计划，
+不动代码。
