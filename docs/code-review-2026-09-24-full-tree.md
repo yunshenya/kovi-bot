@@ -190,7 +190,7 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 
 | # | 项 | 前置条件 | 真机实测 | 判定 |
 |---|---|---|---|---|
-| D | 群节奏闸在排空路径上不生效 | 排空路径被走到 | `群聊开始处理排队窗口消息` **2 次** | **活的**（低频）|
+| D | 群节奏闸在排空路径上不生效 | 排空路径被走到 | `群聊开始处理排队窗口消息` **2 次** | **活的** → **第九轮已修**（`73ebc63`）|
 | G | 24h 维护轮节奏 | 维护轮在跑 | `维护轮` **25 次** | **活的**（结构性）|
 | J | 机制齐、无读者 | —— | 门禁漏掉的那两类仍在 | **活的**（不改变行为）|
 | B | 擦除不清预期归属 | 发生过一次数据擦除 | 擦除 **0 次**、症状 `retry pending` **0 次** | **潜伏** |
@@ -236,7 +236,7 @@ let reply_budget_ok = if !paced_reply_pending || pacing_exempt {
    把这一条**降级成观察**（队列里的消息就此不再回），还是照回但记一行？
    前者才真正让节奏闸生效，但它会让一条**本来会回**的排队消息变成不回。
 
-#### 用户口径已定（第八轮末）：被拒时**降级成观察、不回**
+#### 已修（第九轮）：被拒时**降级成观察、不回** —— 用户口径
 
 但要如实记一条**否定性结论**，它把"看起来的一行改动"否掉了：
 
@@ -249,6 +249,25 @@ let reply_budget_ok = if !paced_reply_pending || pacing_exempt {
 同时仍然把回合的起止记账（`begin_conversation_turn` / `finish_conversation_turn(replied=false)`）
 与 `waiting_room` 的打点走完。这正是一处**投递时序**的改动，
 不是一行替换——也正是前两轮拒绝"做半个"的那个理由，现在有据可查了。
+
+#### 第九轮的实施与验证
+
+按上面第 1–3 条直接开工，一处落点：`group.rs` 的排空循环里，
+`begin_conversation_turn` 之后、`process_group_reply_claimed` 之前。
+
+- 判据抽成纯函数 `drain_pacing(reply_expected, sender_is_admin, pacing_exempt)`，
+  与正常路径**同源**（同一个 `paced_group_reply_gap_secs` 与 `reply_budget_class`）
+  ——两处各写一套正是这条闸当初只在一条路上生效的原因；
+- 被拒 ⇒ 不进回复生成，但仍走完回合记账与 waiting_room 打点，并打一行
+  「被群节奏闸挡下，本轮只作观察」；
+- 预留 token 在本轮结束时经 `release_unconfirmed_reply_slot` 归还。
+
+**变异验证三处，全部让新用例变红**：删掉豁免那一支 / 档位写死成普通档 /
+间隔里管理员写死成非管理员。
+
+**没验到的**：排空路径本身仍无端到端用例（要真 `RuntimeBot`，而 kovi 把
+`RuntimeBot.api_tx` 设成 `pub(crate)`）。这一格的网是「档位判据」+「预留/归还用的是
+正常路径长期使用的同两个函数」。
 
 #### 为什么第八轮仍然没有动它
 
