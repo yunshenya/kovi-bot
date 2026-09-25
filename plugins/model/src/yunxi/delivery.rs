@@ -1774,6 +1774,25 @@ impl ActionPort for QqActionAdapter {
                             reason: "outgoing_not_prepared".to_string(),
                         });
                     };
+                    // **回复的"读 + 打字"停顿**（见 `model::reply_pacing`）：这是
+                    // Core 那条链路唯一该等的地方——出站票已经拿到、马上就要跨过
+                    // 不可逆边界，等待也放在发送预算（`SEND_STAGE_TRANSPORT_BUDGET`）
+                    // **之外**，免得把配速算成发送超时。
+                    //
+                    // 三条不收：主动开口（`motive` 有值，它有自己的 `prepared_grace_ms`）、
+                    // 语音与歌声（那是"说出来"，不是打字；合成本来就要时间）、
+                    // 只发一张表情的回合（没有字可打）。
+                    if pace_this_reply(speak) {
+                        let pacing = crate::config::get().reply_pacing().clone();
+                        crate::model::reply_pacing::pace_first_bubble(
+                            &pacing,
+                            destination.reply_scope(),
+                            speak.content.as_text().chars().count(),
+                            None,
+                            "core",
+                        )
+                        .await;
+                    }
                     self.send_to_destination_with_retry(QqSendContext {
                         revalidation_target: DeliveryRevalidationTarget::Conversation(
                             conversation_id,
@@ -1904,6 +1923,28 @@ async fn speech_message_for(
         return crate::voice_reply::build_voice_message(voice_config, content.as_text()).await;
     }
     voice_message_for(content, voice_config).await
+}
+
+/// 这一条说话动作要不要吃"读 + 打字"的停顿。
+///
+/// 三类不收，各有各的理由：
+///
+/// - **主动开口**（`motive` 有值）：那不是回复别人，而且它自己在
+///   `prepared_outgoing` 里已经有 `prepared_grace_ms` 那段等待；
+/// - **语音 / 歌声**：那是"说出来"不是"打字"，合成本来就要时间；
+/// - **只发一张表情**：没有字可打。
+///
+/// 判据只有这一处：加新的内容形态时在这里决定，而不是让每个调用点各判一次。
+fn pace_this_reply(speak: &yunxi_core::SpeakAction) -> bool {
+    if speak.motive.is_some() {
+        return false;
+    }
+    let content = &speak.content;
+    if crate::yunxi::host_mediums::is_voice(content) || crate::yunxi::host_mediums::is_sing(content)
+    {
+        return false;
+    }
+    crate::yunxi::host_mediums::sticker_label(content).is_none()
 }
 
 /// 组装要发给 QQ 的那条消息：语音优先，合成成功时整条消息只有 `record` 段
@@ -2079,7 +2120,7 @@ mod tests {
     use super::{
         ActionPortError, ReplyTarget, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE,
         SEND_STAGE_COMMIT, SEND_STAGE_RESOLVE, bounded_tool_action, call_action_for,
-        call_medium_wanted, classify_reply_target, missing_sticker_fallback,
+        call_medium_wanted, classify_reply_target, missing_sticker_fallback, pace_this_reply,
         retry_definitely_not_sent, send_failure_is_definitely_not_sent, send_stage_timeout_error,
     };
     use yunxi_core::{ActOutcome, SpeakAction};
@@ -2889,5 +2930,53 @@ mod tests {
             })) if reference == "qq-message:42" && actual == conversation_id
         ));
         assert!(recorded_delivery_outcome(DeliveryStatus::Failed, None, conversation_id).is_err());
+    }
+
+    /// **哪几类说话动作吃"读 + 打字"的停顿**（回复配速的边界，2026-09-26）。
+    ///
+    /// 这一格是配速的**准入判据**：判错了不会报错，只会让不该等的等（主动开口再叠
+    /// 一层自己的 grace）、或让该等的漏掉（回复又变回秒回）。四类各自的理由写在
+    /// `pace_this_reply` 上，这里逐条钉住。
+    #[test]
+    fn only_a_plain_reply_pays_the_typing_pause() {
+        use yunxi_core::{MessageContent, ProactiveMotive, SpeakMedium};
+
+        let conversation_id = ConversationId::new();
+        let reply = |content: MessageContent| {
+            SpeakAction::reply(conversation_id, content).expect("回复动作应可构造")
+        };
+
+        assert!(
+            pace_this_reply(&reply(MessageContent::text("在的"))),
+            "普通回复要配速：这正是「她一下就回复了」要修的那一类"
+        );
+        assert!(
+            !pace_this_reply(
+                &SpeakAction::proactive(
+                    yunxi_core::PersonId::new(),
+                    MessageContent::text("在吗"),
+                    ProactiveMotive::CheckIn,
+                    SpeakMedium::Message,
+                )
+                .expect("主动动作应可构造")
+            ),
+            "主动开口有自己的 prepared_grace_ms，不该再叠一层"
+        );
+        assert!(
+            !pace_this_reply(&reply(
+                MessageContent::text("嗯嗯")
+                    .with_form(crate::yunxi::host_mediums::voice_form())
+                    .expect("语音形态应可构造")
+            )),
+            "语音是「说出来」，不是打字"
+        );
+        assert!(
+            !pace_this_reply(&reply(
+                MessageContent::text("")
+                    .with_form(crate::yunxi::host_mediums::sticker_form("笑"))
+                    .expect("表情形态应可构造")
+            )),
+            "只发一张表情的回合没有字可打"
+        );
     }
 }

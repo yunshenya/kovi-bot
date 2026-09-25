@@ -5408,6 +5408,12 @@ async fn resolve_and_submit_inner(
         // 回来 ⇒ 永远反查不到（真机日志坐实）。号在这里一次写死，后面谁也不用再查。
         register_turn_sources(event_id, reply_scope, external_message_id).await;
     }
+    // **入站长度登记**：回复配速要用它算"读"的时间（见 `model::reply_pacing`）。
+    //
+    // 为什么在这儿：这是 Core 那条链路收到一条用户消息的唯一收口（后面投递时手里
+    // 只有"要说什么"，拿不到"对方说了多长"）。按作用域记，投递时按同一个作用域取回。
+    // 记的是**合并后**的正文长度——她实际要读的就是这一份。
+    crate::model::reply_pacing::note_inbound(reply_scope, message.text.chars().count()).await;
     let admission = match submit_runtime_with_timeout(runtime, event, CORE_RUNTIME_SUBMIT_TIMEOUT)
         .await
     {

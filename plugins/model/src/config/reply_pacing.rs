@@ -1,0 +1,193 @@
+//! 回复配速：让她"像在打字"，而不是模型一返回就把话甩出去。
+//!
+//! # 为什么要有它（2026-09-26 用户口径）
+//!
+//! 「发消息明明很长，但是她一下就回复了，都没有打字的过程」。真机读数（近 7 天
+//! 335 个可见回合）坐实了这个观感：
+//!
+//! | 量 | 值 |
+//! |---|---|
+//! | 她的思考时间（模型返回耗时） | 中位 **2.36 秒**、p90 6.8 秒 —— 与对方那条消息多长**无关** |
+//! | 回复气泡数 | **328 个回合 1 条**、只有 7 个回合 2 条 |
+//! | 回复长度 | 中位 22 字 |
+//! | 她读到的上下文 | 中位 8158 字 |
+//!
+//! 读进 8000 字、2 秒后回 22 字：**"读"与"打字"这两段时间在投递链路上根本不存在**。
+//! 这是这一节要补的东西。
+//!
+//! # 这段等待是什么、不是什么
+//!
+//! 它是**投递节奏**，不是判定：不改变她说什么、不改变她说几条，只在第一条气泡
+//! 出去之前补上"读一眼 + 打字"该花的时间。QQ 的机器人协议里没有"正在输入"这种
+//! 状态（`kovi` 也没绑这类接口，群聊里 QQ 本身也不显示），所以观感只能靠停顿与
+//! 分条来给——分条那半边是提示词与拆句器的事，这里只管停顿。
+//!
+//! 只对**回复**生效：主动开口那条有自己的 `prepared_grace_ms`；语音 / 歌声 /
+//! 只发一张表情的回合也不吃它——那些不是"打字"。
+//!
+//! # 为什么入站长度要参与
+//!
+//! 只按"她写了多少字"配速，解不掉"我的消息明明很长"这一半：一句 200 字的消息配上
+//! 22 字的回复，按打字算只需要一秒多。所以读的时间按**对方那条消息**的长度算
+//! （认不出长度时退化成只算底时 + 打字）。
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct ReplyPacingConfig {
+    enabled: bool,
+    /// 读一眼的**底时**（毫秒）：再短的消息也要有这一下。
+    read_ms: u64,
+    /// 每 100 个**入站**字再加多少毫秒（读的时间）。
+    read_ms_per_100_chars: u64,
+    /// 她每写一个字的毫秒数（打字的时间）。
+    type_ms_per_char: u64,
+    /// 停顿下限（毫秒）。设成 0 也只到 [`Self::min_ms`]——"不等"要用 `enabled = false`。
+    min_ms: u64,
+    /// 停顿上限（毫秒）。**必须有**：配速是给观感的，不能让她一等等上半分钟。
+    max_ms: u64,
+}
+
+impl ReplyPacingConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn read_ms(&self) -> u64 {
+        self.read_ms
+    }
+
+    pub fn read_ms_per_100_chars(&self) -> u64 {
+        self.read_ms_per_100_chars
+    }
+
+    pub fn type_ms_per_char(&self) -> u64 {
+        self.type_ms_per_char
+    }
+
+    pub fn min_ms(&self) -> u64 {
+        self.min_ms
+    }
+
+    pub fn max_ms(&self) -> u64 {
+        self.max_ms
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.min_ms == 0 {
+            return Err(anyhow::anyhow!("reply_pacing.min_ms 必须大于 0"));
+        }
+        if self.min_ms > self.max_ms {
+            return Err(anyhow::anyhow!(
+                "reply_pacing 必须满足 min_ms <= max_ms（当前 {} > {}）",
+                self.min_ms,
+                self.max_ms
+            ));
+        }
+        // 上限刻意收到 30 秒：配速是观感，不是罚站。真要更慢，那是"她不想回"
+        // 该由判定表达的事，不该藏在投递节奏里。
+        if self.max_ms > 30_000 {
+            return Err(anyhow::anyhow!(
+                "reply_pacing.max_ms 不得超过 30000（当前 {}）",
+                self.max_ms
+            ));
+        }
+        if self.read_ms > self.max_ms || self.type_ms_per_char > 1_000 {
+            return Err(anyhow::anyhow!(
+                "reply_pacing 的读底时不得超过 max_ms、单字耗时不得超过 1000ms"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ReplyPacingConfig {
+    /// 标定依据（真人参照 + 真机现状）：她现在中位 2.36 秒回一句话。
+    ///
+    /// | 场景 | 这次等待 | 加上模型耗时后的总延迟 |
+    /// |---|---|---|
+    /// | 10 字消息 → 22 字回复 | 0.5 + 0.04 + 0.99 ≈ **1.5 秒** | ≈ 3.9 秒 |
+    /// | 200 字消息 → 22 字回复 | 0.5 + 0.8 + 0.99 ≈ **2.3 秒** | ≈ 4.7 秒 |
+    /// | 500 字消息 → 40 字回复 | 0.5 + 2.0 + 1.8 ≈ **4.3 秒** | ≈ 6.7 秒 |
+    ///
+    /// 比真人快得多（真人读 500 字再打 40 字要十几秒），但比"零延迟"像人；
+    /// 觉得还不够慢就调 `type_ms_per_char` 与 `read_ms_per_100_chars`。
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            read_ms: 500,
+            read_ms_per_100_chars: 400,
+            type_ms_per_char: 45,
+            min_ms: 900,
+            max_ms: 6_000,
+        }
+    }
+}
+
+impl ReplyPacingConfig {
+    /// **仅供测试**：短到不拖慢用例、但仍然走完整判据的一份配速。
+    ///
+    /// 存在的理由：字段是私有的，而"等待是真的等"这条判据（`model::reply_pacing`
+    /// 里的 `the_pause_is_actually_awaited`）必须能在几十毫秒内跑完——用默认值
+    /// 就意味着每条用例睡两秒。
+    #[cfg(test)]
+    pub(crate) fn testing_short_pause() -> Self {
+        Self {
+            enabled: true,
+            read_ms: 20,
+            read_ms_per_100_chars: 0,
+            type_ms_per_char: 1,
+            min_ms: 30,
+            max_ms: 60,
+        }
+    }
+
+    /// **仅供测试**：关掉这一节的配置（"关掉 = 真的不等"要在判据那一侧被钉住）。
+    #[cfg(test)]
+    pub(crate) fn testing_disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplyPacingConfig;
+
+    #[test]
+    fn defaults_are_a_pause_not_a_penalty() {
+        let config = ReplyPacingConfig::default();
+        assert!(config.enabled());
+        assert!(config.validate().is_ok());
+        assert!(
+            (900..=6_000).contains(&config.min_ms()),
+            "默认下限要够短，别把快对话也拖住"
+        );
+        assert_eq!(config.max_ms(), 6_000, "上限就是上限，改了要一起改标定表");
+    }
+
+    #[test]
+    fn a_slow_pacing_out_of_range_is_rejected() {
+        let inverted = ReplyPacingConfig {
+            min_ms: 5_000,
+            max_ms: 1_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(inverted.validate().is_err(), "min > max 必须拒收");
+
+        let absurd = ReplyPacingConfig {
+            max_ms: 60_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(absurd.validate().is_err(), "超过 30 秒的上限必须拒收");
+
+        let zero = ReplyPacingConfig {
+            min_ms: 0,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(zero.validate().is_err(), "下限 0 会让这一节失去意义");
+    }
+}

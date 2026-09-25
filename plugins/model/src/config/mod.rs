@@ -47,6 +47,7 @@ mod qq_sing;
 mod qq_sticker;
 mod qq_voice;
 mod reminders;
+mod reply_pacing;
 mod server;
 mod shadow;
 mod silence;
@@ -73,6 +74,7 @@ pub use qq_sing::QqSingConfig;
 pub use qq_sticker::QqStickerConfig;
 pub use qq_voice::QqVoiceConfig;
 pub use reminders::ReminderConfig;
+pub use reply_pacing::ReplyPacingConfig;
 pub use server::ApiKeySource;
 pub use shadow::ShadowConfig;
 pub use silence::SilenceConfig;
@@ -128,6 +130,8 @@ pub struct ModelConfig {
     tools: ToolsConfig,
     /// 持久化提醒任务配置。
     reminders: ReminderConfig,
+    /// 回复配速（第一条气泡之前的"读 + 打字"停顿）。
+    reply_pacing: ReplyPacingConfig,
     /// 决策 shadow（反事实通道）的提问限额。
     shadow: ShadowConfig,
     /// 跨群问答任务配置。
@@ -206,6 +210,7 @@ impl ModelConfig {
         self.traffic.validate()?;
         self.tools.validate()?;
         self.reminders.validate()?;
+        self.reply_pacing.validate()?;
         self.agent_tasks.validate()?;
         self.agent_runs.validate()?;
         self.world_sensors.validate()?;
@@ -301,6 +306,10 @@ impl ModelConfig {
 
     pub fn tools(&self) -> &ToolsConfig {
         &self.tools
+    }
+
+    pub fn reply_pacing(&self) -> &ReplyPacingConfig {
+        &self.reply_pacing
     }
 
     pub fn reminders(&self) -> &ReminderConfig {

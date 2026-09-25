@@ -334,12 +334,17 @@ pub(crate) struct ReplyExecution {
 }
 
 /// 执行一份已经过候选白名单清洗的回复计划。
+///
+/// `inbound_chars` 是**对方那条消息**的字数：配速要按它算"读"的时间
+/// （见 [`crate::model::reply_pacing`]）。这条链路手里就有那句话，直接传；
+/// Core 那条链路只能靠入站登记，所以那边传 `None` 让配速自己去取。
 pub(crate) async fn execute_reply_plan(
     bot: &RuntimeBot,
     destination: MessageDestination,
     plan: &ReplyPlan,
     personality: &BotPersonality,
     reply_ticket: ReplyTicket,
+    inbound_chars: Option<usize>,
 ) -> ReplyExecution {
     // 撤回不再从这里走：它已经是 `message.recall` 工具，在模型循环里就地执行。
     // 这里只负责把可见回复提交出站并交给 QQ。
@@ -352,6 +357,23 @@ pub(crate) async fn execute_reply_plan(
     if !plan.has_visible_reply() {
         return execution;
     }
+
+    // **第一条气泡之前的"读 + 打字"停顿。**
+    //
+    // 为什么放在这里：这一段是这条链路上"已经确定要发"的第一个点（空回复与被打断
+    // 的轮次都在上面返回了），而它后面紧接着就是发送。气泡**之间**的间隔由下面那段
+    // `follow_up_delay` 管，这里只管"她不该秒回"这一件事。
+    //
+    // 打断了怎么办：睡醒之后循环第一件事就是查 `is_current`，被新消息顶掉的轮次
+    // 照旧一声不吭（与气泡间的等待同一形状）。
+    crate::model::reply_pacing::pace_first_bubble(
+        crate::config::get().reply_pacing(),
+        scope,
+        plan.content.chars().count(),
+        inbound_chars,
+        "host",
+    )
+    .await;
 
     // 从这里开始是"交给 QQ 发送"：这一步与前面的生成/提交分开打点，卡住时后台
     // 能直接指出是卡在发送上（发送阶段有自己的预算，见 `message_transport`）。

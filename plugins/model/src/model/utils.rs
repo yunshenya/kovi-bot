@@ -948,6 +948,8 @@ pub async fn control_model(
         &plan,
         &personality,
         reply_ticket,
+        // 配速的"读"按对方那条消息算——这条链路手里就有它。
+        Some(message.chars().count()),
     )
     .await;
     // Host 链路的可见回复同样建立"对话焦点"。
@@ -4835,6 +4837,8 @@ async fn private_chat_inner(
         &plan,
         &personality,
         reply_ticket,
+        // 与群聊同理：对方那句话就在手里。
+        Some(message.chars().count()),
     )
     .await;
     let _ = set_pending_image_request_for_reply(
