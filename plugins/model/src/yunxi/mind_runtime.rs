@@ -1507,6 +1507,19 @@ impl MindRuntime {
         let Some(input) = self.reflection_queue.dequeue() else {
             return false;
         };
+        // **记账放在「出队」这一刻，不是「跑完」那一刻。**
+        //
+        // `last_reflections` 是 `reflection_due` 唯一的判据，它记的是"什么时候看过
+        // 这个作用域"。放在这里，成功、失败、以及 `process_reflection` 里的两个
+        // **刻意**提前返回（抹除屏障 / 版本过期）就都算"看过"了。放在成功那一支的
+        // 末尾时，失败那条路一拍都不记 ⇒ 每 5 分钟重跑同一条**确定性**失败——
+        // 真机三天：反思跑完 43 次、失败 53 次，**失败的比成功的还多**，
+        // 而每一次失败都在下一拍原样重来（产生它们的根因见评审记录 §3.2 的 K：
+        // 自我看法表溢出，那条链不会自己变好）。
+        //
+        // 时间戳仍用 `input.requested_at`，与原来成功那一支一致：
+        // 「到期点 + 间隔」，不是「跑完的时刻」。
+        self.record_reflection_attempt(input.scope, input.requested_at);
         match self.process_reflection(input).await {
             Err(error) => {
                 self.metrics
@@ -2561,7 +2574,6 @@ impl MindRuntime {
         self.metrics
             .last_reflection_unix_ms
             .store(input.requested_at.timestamp_millis(), Ordering::Relaxed);
-        self.record_reflection_attempt(input.scope, input.requested_at);
         self.recent_events
             .lock()
             .unwrap_or_else(|lock| lock.into_inner())
@@ -2887,9 +2899,15 @@ impl MindRuntime {
             })
     }
 
-    /// 记一次**反思评估**——不论结论是"值得"还是"不值得"。
+    /// 记一次**反思评估**——不论结论是"值得"、"不值得"，还是中途失败。
     ///
     /// `reflection_due` 读的就是这张表，所以**写它的时机就是节流的全部内容**。
+    ///
+    /// 两个调用点各管一半：
+    /// - `trigger_reflection` 的 `Ok(None)` 那一支（"到期了但没有可反思的输入"——
+    ///   这条根本没进队列）；
+    /// - `process_next_reflection` 的**出队那一刻**（进了队列的都算"看过"，
+    ///   于是成功、失败、刻意的提前返回不再各写各的）。
     ///
     /// **为什么不是"只在跑完时写"**：原实现只在反思真的跑完时写，于是"不值得"这条
     /// 稳态路径永远不写 ⇒ `reflection_due` 恒为真 ⇒ 每个 idle 拍（`[proactive]
@@ -8167,6 +8185,70 @@ mod tests {
             assert!(
                 runtime.reflection_due(scope, now + Duration::minutes(interval as i64 + 1)),
                 "间隔到了要重新到期——节流不能变成永久关闭"
+            );
+        });
+    }
+
+    /// **没有成功反思的那一次也要记账**：进了队列就算"看过"。
+    ///
+    /// 这一格此前空着，而且空得贵：真机三天里反思跑完 43 次、**失败 53 次**，
+    /// 每一次失败都不写 `last_reflections` ⇒ `reflection_due` 下一拍（5 分钟后）
+    /// 还是真 ⇒ 同一个作用域原样重跑。产生那些失败的链（自我看法表溢出，
+    /// 评审记录 §3.2 的 K）不会自己变好，所以那不是"重试"，
+    /// 是每 5 分钟一次的确定性失败。
+    ///
+    /// 这条用例**刻意走"没反思成"那条路**：先取一份输入，再擦除把 mind 版本推进
+    /// 一格，于是出队后 `process_reflection` 命中「版本过期，丢弃」的提前返回——
+    /// 它返回 `Ok(())`，可什么都没反思。（第一版用例没做这一步，走的是成功路径：
+    /// 把记账搬回成功分支末尾它照样绿，**证明不了失败也记账**——AGENTS §1.2 那个
+    /// 假测试陷阱，当场被变异抓住。）
+    ///
+    /// 变异对照：把 `record_reflection_attempt` 从出队处搬回成功分支末尾 ⇒ 这条红。
+    #[test]
+    fn a_reflection_that_never_reflected_still_rests_the_scope() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let (runtime, store) = test_runtime();
+            let person_id = yunxi_core::PersonId::new();
+            let conversation_id = ConversationId::new();
+            let scope = MindScope::Person { person_id };
+            let event = direct_message(person_id, conversation_id, "请认真记住这次很重要的变化");
+            runtime.observe_event(&event).await.expect("observe event");
+            let input = runtime
+                .reflection_input(scope, ReflectionTrigger::HighSalienceEvent, Utc::now())
+                .await
+                .expect("reflection input")
+                .expect("high-salience reflection");
+
+            // 让这份输入过期：擦除把 mind 版本推进一格 ⇒ 出队后走提前返回。
+            let guard = runtime
+                .begin_erasure(Some(person_id), &[conversation_id])
+                .await;
+            MindDataErasure::erase_person(store.as_ref(), person_id)
+                .await
+                .expect("person erasure");
+            MindDataErasure::erase_conversation(store.as_ref(), conversation_id)
+                .await
+                .expect("conversation erasure");
+            guard.finish().await;
+
+            assert!(
+                runtime.reflection_due(scope, Utc::now()),
+                "擦除会 retain 掉这个作用域，所以它又到期了"
+            );
+            runtime
+                .reflection_queue
+                .enqueue(input)
+                .expect("入队应当成功");
+            assert!(
+                runtime.process_next_reflection().await,
+                "队列里有东西就该处理"
+            );
+
+            assert!(
+                !runtime.reflection_due(scope, Utc::now()),
+                "出过队的作用域必须进入间隔——哪怕这一轮什么都没反思成。\
+                 不记的话每一拍都重跑同一条确定性失败"
             );
         });
     }
