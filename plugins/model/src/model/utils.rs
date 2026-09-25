@@ -7208,6 +7208,12 @@ mod tests {
         let _guard = crate::model::provider_health::reset_for_test();
         let runtime = kovi::tokio::runtime::Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
+            // **必须占住替身那把串行锁。** 替身是进程级的，而网关在真正出网之前
+            // 先问替身：不占锁的话，这条用例可能被并行跑着的某个"装了替身"的用例
+            // 把请求接走，假上游一次连接都收不到 —— 连接计数断言于是偶发失败，
+            // 而且只在全量 `--workspace` 里出现（单跑永远绿）。
+            let _no_mock =
+                crate::model::llm_mock::lock_serialization_for_real_gateway_tests().await;
             let (endpoint, hits, status) = spawn_stub_upstream().await;
             let body = json!({
                 "model": "probe-model",
