@@ -110,27 +110,35 @@ fn silent_while_speaking(speak_turns: i64, corpus_rows: i64) -> Option<String> {
     ))
 }
 
+/// 两个计数共用的窗口表达式。
+///
+/// **抽成常量是为了让回归用例跑与生产逐字相同的那段 SQL**，而不是在用例里抄一遍
+/// ——抄一遍的话，将来有人把生产改回 `$1`，用例照样绿。
+///
+/// `$1::int` 这个 cast 不能省：sqlx 把 `i64` 绑成 `bigint`，而
+/// `make_interval(mins => …)` **没有 bigint 重载**。2026-09-25 这一格真的漏出去过，
+/// 真机上每 5 分钟一条 `function make_interval(mins => bigint) does not exist`；
+/// 而本机当时用**字面量** `30`（int）验过，所以没复现——
+/// **字面量能过，不代表绑参能过。**
+const HEALTH_WINDOW_CUTOFF: &str = "now() - make_interval(mins => $1::int)";
+
 /// 两个便宜的计数。任一失败都返回 `Err`（判不了 ≠ 通过）。
 async fn speaking_but_silent_counts() -> Result<(i64, i64), String> {
     let Some(pool) = crate::yunxi::database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化，说话与语料的计数读不到".to_string());
     };
-    let speak_turns: i64 = sqlx_core::query_scalar::query_scalar(
-        // **`$1::int` 不能省。** sqlx 把 `i64` 绑成 `bigint`，而
-        // `make_interval(mins => bigint)` **没有这个重载** —— 真机上直接报
-        // `function make_interval(mins => bigint) does not exist`。
-        // 本机用字面量 `30`（int）验过，所以没复现：**字面量能过不代表绑参能过**。
+    let speak_turns: i64 = sqlx_core::query_scalar::query_scalar(&format!(
         "SELECT COUNT(*) FROM yunxi_turn_replays
-          WHERE chosen_action = 'speak' AND occurred_at > now() - make_interval(mins => $1::int)",
-    )
+          WHERE chosen_action = 'speak' AND occurred_at > {HEALTH_WINDOW_CUTOFF}"
+    ))
     .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
     .fetch_one(pool)
     .await
     .map_err(|error| format!("「她选择开口」的轮次计数失败: {error}"))?;
-    let corpus_rows: i64 = sqlx_core::query_scalar::query_scalar(
+    let corpus_rows: i64 = sqlx_core::query_scalar::query_scalar(&format!(
         "SELECT COUNT(*) FROM yunxi_dialogue_samples
-          WHERE occurred_at > now() - make_interval(mins => $1::int)",
-    )
+          WHERE occurred_at > {HEALTH_WINDOW_CUTOFF}"
+    ))
     .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
     .fetch_one(pool)
     .await
@@ -383,5 +391,53 @@ mod tests {
             silent_while_speaking(2, 0).is_some(),
             "两轮都落空就该报；否则这条代理永远不会响"
         );
+    }
+
+    /// **真库回归：那段窗口表达式必须能在「绑参」通道上解析。**
+    ///
+    /// 2026-09-25 这一格真的漏出去过：`make_interval(mins => $1)` 里的 `$1` 被 sqlx
+    /// 绑成 **bigint**，而 `make_interval` 没有那个重载 ⇒ 真机每 5 分钟一条
+    /// `function make_interval(mins => bigint) does not exist`。
+    /// 本机当时用**字面量** `30`（int）验过，所以没复现——**字面量能过不代表绑参能过**。
+    ///
+    /// 跑的是**生产那个常量本身**（不是在这里抄一遍 SQL）：谁把它改回 `$1`，
+    /// 这条就红。刻意不碰任何表——`now() - …` 不需要 schema，
+    /// 所以在 CI 的干净库上也能跑（§1.0：本地开发库建满了表，CI 是干净库）。
+    ///
+    /// 变异对照：把 `HEALTH_WINDOW_CUTOFF` 里的 `$1::int` 改回 `$1` ⇒ 这条红。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_health_window_expression_resolves_with_a_bound_parameter() {
+        use sqlx_core::query_scalar::query_scalar;
+        use sqlx_postgres::PgPoolOptions;
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("应能连上 PostgreSQL");
+                // 用**与生产同形的比较式**（生产是 `occurred_at > 这段表达式`），
+                // 而且刻意选 bool 作返回类型：第一版写的是 `SELECT now() - …`
+                // 配 `DateTime<Utc>`，Postgres 报的是 INTERVAL 不匹配——
+                // 那是**我写错了断言的类型**，不是表达式的问题。
+                let sql = format!("SELECT now() > {HEALTH_WINDOW_CUTOFF}");
+                let within_window: bool = query_scalar::<_, bool>(&sql)
+                    .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
+                    .fetch_one(&pool)
+                    .await
+                    .expect(
+                        "绑参通道必须能解析这段窗口表达式；\
+                         报 `function make_interval(mins => bigint) does not exist` \
+                         就说明那个 `::int` 被改回没了",
+                    );
+                assert!(
+                    within_window,
+                    "`now()` 当然落在「{} 分钟窗口」之内",
+                    SILENT_WHILE_SPEAKING_WINDOW_MINUTES
+                );
+            });
     }
 }

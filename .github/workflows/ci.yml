@@ -190,6 +190,14 @@ jobs:
           # 发布闸门的三值语义：`inconclusive`（安静期，门禁诚实地说"窗口里没有
           # 可判的东西"）不是失败。混成"非 pass"时，她只是最近没说话，闸门就长期
           # 红着、还告诉她"有 1 条失败判定"——而那正是把人训练成顺手 force=true 的东西。
+          # 「绑参与字面量不等价」这一格 2026-09-25 真的漏到过生产：健康检查里那条
+          # 便宜读数写成 `make_interval(mins => $1)`，sqlx 把 i64 绑成 bigint、
+          # 而 make_interval 没有那个重载 ⇒ 真机每 5 分钟一条假错。
+          # 本机当时用字面量 `30` 验过，所以没复现——这条用例跑的是**生产那个常量
+          # 本身**、走与生产相同的绑参通道，把它改回 `$1` 就红。
+          ./scripts/ci-assert-tests-ran.sh health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter \
+            cargo test -p model --lib --locked \
+            health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter -- --ignored --exact
           ./scripts/ci-assert-tests-ran.sh yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures \
             cargo test -p model --lib --locked \
             yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures -- --ignored --exact
