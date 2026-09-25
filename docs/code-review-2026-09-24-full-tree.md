@@ -236,6 +236,20 @@ let reply_budget_ok = if !paced_reply_pending || pacing_exempt {
    把这一条**降级成观察**（队列里的消息就此不再回），还是照回但记一行？
    前者才真正让节奏闸生效，但它会让一条**本来会回**的排队消息变成不回。
 
+#### 用户口径已定（第八轮末）：被拒时**降级成观察、不回**
+
+但要如实记一条**否定性结论**，它把"看起来的一行改动"否掉了：
+
+**`reply_expected = false` 不等于"不要回"。** 它在下游只影响两件事——
+`should_repair_empty_reply(&plan, reply_expected, ..)`（`utils.rs:918`）与
+"这一轮算不算对话"的联动记账（`utils.rs:960`）；**它不门控可见回复的生成**。
+
+所以"被拒就不回"**不能**靠把 `pending.reply_expected` 改成 `false` 实现，
+必须让排空路径在预留被拒时**根本不进 `process_group_reply_claimed`**，
+同时仍然把回合的起止记账（`begin_conversation_turn` / `finish_conversation_turn(replied=false)`）
+与 `waiting_room` 的打点走完。这正是一处**投递时序**的改动，
+不是一行替换——也正是前两轮拒绝"做半个"的那个理由，现在有据可查了。
+
 #### 为什么第八轮仍然没有动它
 
 不是因为难，是因为**这一轮的可验证余量已经用在了上面那四条查证上**。
