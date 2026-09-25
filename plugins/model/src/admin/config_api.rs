@@ -737,12 +737,28 @@ fn descend_item<'a>(item: &'a mut Item, path: &[&str]) -> Option<&'a mut Item> {
 }
 
 /// 按点分路径读出一份 TOML 里的值（不存在就返回 None）。
+///
+/// **必须与 [`item_at_toml_path`] 认识同一批路径**，否则打码与还原会不对称：
+/// `restore_masked_secrets` 拿它读磁盘上的旧值，读不到就 `continue`，
+/// 于是 `MASK` 留在候选文本里被写进磁盘——**一个 API key 就变成了 `********`**。
+/// 这一条是修 `item_at_toml_path` 时顺出来的：只修写侧会让"读旧值"读不到，
+/// 把一次"少打一个码"换成一次"写坏配置"。
 fn value_at_toml_path(document: &DocumentMut, path: &[&str]) -> Option<TomlValue> {
-    let mut current: &Item = document.as_item();
-    for segment in path {
-        current = current.as_table_like()?.get(segment)?;
+    descend_value(document.as_item(), path)
+}
+
+/// [`value_at_toml_path`] 的递归主体；与 [`descend_item`] 同构（只读版本）。
+fn descend_value(item: &Item, path: &[&str]) -> Option<TomlValue> {
+    let Some((segment, rest)) = path.split_first() else {
+        return item.as_value().cloned();
+    };
+    if let Some(tables) = item.as_array_of_tables() {
+        let position: usize = segment.parse().ok()?;
+        let table = tables.get(position)?;
+        let (key, key_rest) = rest.split_first()?;
+        return descend_value(table.get(key)?, key_rest);
     }
-    current.as_value().cloned()
+    descend_value(item.as_table_like()?.get(segment)?, rest)
 }
 
 /// 把 `raw` 文本里被点名的密钥值换成 `MASK`（显示用）。
@@ -1670,5 +1686,40 @@ env = { BRAVE_API_KEY = "sk-live-plaintext" }
             masked.contains("command = \"npx\""),
             "只动点名的键，别的行原样保留（这是用 toml_edit 而不是字符串替换的理由）：\n{masked}"
         );
+    }
+
+    /// **打码与还原必须对称——不对称就会把 `********` 当成 API key 写进磁盘。**
+    ///
+    /// `restore_masked_secrets` 靠 `value_at_toml_path` 读磁盘上的旧值；
+    /// 读不到就 `continue`，于是 `MASK` 留在候选文本里被保存。
+    /// 所以"读"和"写"两条导航必须认识同一批路径——**这一条是修写侧时顺出来的**：
+    /// 只修 `item_at_toml_path` 会把一次"少打一个码"换成一次"写坏配置"。
+    ///
+    /// 变异对照：把 `descend_value` 的数组表分支删掉 ⇒ 最后一段断言红
+    /// （还原读不到旧值，`********` 被写回去）。
+    #[test]
+    fn masking_and_restoring_an_mcp_secret_are_symmetric() {
+        let on_disk = r#"
+[[tools.mcp_servers]]
+name = "brave"
+command = "npx"
+env = { BRAVE_API_KEY = "sk-live-plaintext" }
+"#;
+        let path = vec!["tools.mcp_servers.0.env.BRAVE_API_KEY".to_string()];
+
+        // 显示侧：原文里那一格变成 MASK。
+        let shown = mask_raw_secrets(on_disk, &path);
+        assert!(
+            !shown.contains("sk-live-plaintext"),
+            "显示侧不许有明文：\n{shown}"
+        );
+
+        // 保存侧：浏览器把这份（带 MASK 的）文本交回来，磁盘上仍是明文 ⇒ 必须还原。
+        let saved = restore_masked_secrets(&shown, on_disk, &path);
+        assert!(
+            saved.contains("sk-live-plaintext"),
+            "还原读不到磁盘上的旧值，`{MASK}` 就会被当成 API key 写进磁盘：\n{saved}"
+        );
+        assert!(!saved.contains(MASK), "还原之后不该再有 MASK：\n{saved}");
     }
 }
