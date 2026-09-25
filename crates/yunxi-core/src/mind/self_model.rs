@@ -421,8 +421,22 @@ impl SelfBelief {
         updated.value = value;
         updated.confidence =
             (updated.confidence + (1.0 - updated.confidence) * push).clamp(0.0, 1.0);
-        // 滚动窗口：满了就先丢**最早**那条，再纳新的（保留"最近见过的"）。
-        if updated.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
+        // 滚动窗口：满了就先丢**最早**的那些，再纳新的（保留「最近见过的」）。
+        //
+        // **丢掉的是"多出来的全部"，不是只丢一条。** 只丢一条时，一条**已经**存了
+        // 17 条的自我看法永远停在 17：削到 16 → 纳新 → 又是 17 → `validate()` 报
+        // `self belief evidence contains too many items: 17, maximum 16` ⇒
+        // 那条看法**永远修订不了**，而 `assembled()` 的校验又让**整轮反思**失败。
+        //
+        // 2026-09-22 真机就是这个形状：一天之内 53 次
+        // `Yunxi Mind reflection failed: self belief evidence contains too many items`，
+        // 每 5 分钟一轮、同一个作用域反复重跑，而且它**不会自愈**——
+        // 09-23 起不再出现，是那条超限的看法被别处清掉了，不是因为这段代码能修好它。
+        //
+        // 所以改成"削到窗口以内再纳"：存量的超限一旦被读到就自己收敛回去，
+        // 与 `MemoryQuery::new_truncating` 同一条口径——**能被撑破的上限要截断，
+        // 不要拒绝**。
+        while updated.evidence.len() >= MAX_SELF_BELIEF_EVIDENCE {
             updated.evidence.remove(0);
         }
         updated.evidence.push(*evidence);
@@ -1206,6 +1220,76 @@ mod self_belief_evidence_window_tests {
         );
         assert_eq!(
             rolled.evidence.last().map(|item| item.observed_at),
+            Some(at),
+            "**最新那条要在里面**（不然就是丢新的留旧的）"
+        );
+    }
+
+    /// **存量的超限要一次削平——滚动窗口挡不住「已经超限」的那一条。**
+    ///
+    /// 上面那条验的是"正好在窗口边界上"（16 → 滚成 16）。它挡不住另一种存量：
+    /// 一条**已经**存了 17 条的自我看法，只丢一条的话永远停在 17——
+    /// 削到 16 → 纳新 → 又是 17 → `validate()` 报 `TooManyItems` ⇒
+    /// 那条看法**永远修订不了**，而 `assembled()` 的校验让**整轮反思**失败，
+    /// 每 5 分钟一轮、同作用域反复重跑，**不会自愈**。
+    ///
+    /// 2026-09-22 真机正是这个形状（一天 53 次
+    /// `Yunxi Mind reflection failed: self belief evidence contains too many items:
+    /// 17, maximum 16`）；09-23 起不再出现，是那条超限的看法被别处清掉了，
+    /// **不是**因为这段代码能修好它。
+    ///
+    /// 造法：正常攒满 16 条 → 序列化 → 往 JSON 里再塞一条 → 反序列化。
+    /// `Deserialize` 不做校验，所以只有这样才能拿到"已经超限"的存量
+    /// （走 `revise` 是造不出来的——那正是这段代码存在的意义）。
+    ///
+    /// 变异对照：把 `revise` 里那个 `while` 改回 `if` ⇒ 这条红。
+    #[test]
+    fn an_already_overfull_self_belief_heals_instead_of_staying_bricked() {
+        let now = Utc::now();
+        let tuning = crate::confidence::ConfidenceTuning::default();
+        let evidence = |at: chrono::DateTime<Utc>| {
+            SelfBeliefEvidence::new(SelfBeliefSource::SocialFeedback, 0.8, 0.6, true, at)
+        };
+        let mut belief = SelfBelief::new(
+            SelfBeliefDimension::Capability,
+            "我在解释复杂概念上还行。".to_owned(),
+            0.5,
+            0.5,
+            now,
+        )
+        .expect("种一条自我看法");
+        for i in 0..MAX_SELF_BELIEF_EVIDENCE {
+            let at = now + chrono::Duration::seconds(i as i64 + 1);
+            let (next, _) = belief.revise(&evidence(at), tuning, at).expect("攒证据");
+            belief = next;
+        }
+
+        // 造一份「已经超限」的存量：JSON 里多塞一条，再反序列化回来。
+        let mut payload = serde_json::to_value(&belief).expect("序列化");
+        let items = payload
+            .get_mut("evidence")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("evidence 应当是数组");
+        let extra = items.last().cloned().expect("至少有一条");
+        items.push(extra);
+        let overfull: SelfBelief = serde_json::from_value(payload).expect("反序列化");
+        assert_eq!(
+            overfull.evidence.len(),
+            MAX_SELF_BELIEF_EVIDENCE + 1,
+            "夹具本身要真的是超限状态，否则这条用例什么也没验"
+        );
+
+        let at = now + chrono::Duration::seconds(1_000);
+        let (healed, _) = overfull
+            .revise(&evidence(at), tuning, at)
+            .expect("超限的存量必须能修订：削平到窗口以内，而不是一直报 TooManyItems");
+        assert_eq!(
+            healed.evidence.len(),
+            MAX_SELF_BELIEF_EVIDENCE,
+            "削平之后回到窗口大小"
+        );
+        assert_eq!(
+            healed.evidence.last().map(|item| item.observed_at),
             Some(at),
             "**最新那条要在里面**（不然就是丢新的留旧的）"
         );
