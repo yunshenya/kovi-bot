@@ -47,6 +47,17 @@ pub struct ReplyPacingConfig {
     min_ms: u64,
     /// 停顿上限（毫秒）。**必须有**：配速是给观感的，不能让她一等等上半分钟。
     max_ms: u64,
+    /// **私聊里显示"对方正在输入…"**（QQ 客户端的输入状态）。
+    ///
+    /// 只在停顿窗口里刷：真机实测（2026-09-26）这个状态是**一次性信号**——
+    /// `event_type = 1` 点亮一下、几秒后客户端自己淡掉，所以要按下面的间隔反复刷；
+    /// 反过来，**不需要**发"停止"（它自己会灭，也就不可能把她卡在"正在输入"上）。
+    ///
+    /// 只对私聊有效：NapCat 的实现写死了 `KCHATTYPEC2C`（一对一），群聊没有这个状态。
+    input_status: bool,
+    /// 刷新的间隔（毫秒）。太小会被客户端丢掉（实测 2 秒一刷会一闪一闪），
+    /// 太大则接不上（指示灯先灭了）。3 秒是实测下来既不闪也接得住的档位。
+    input_status_refresh_ms: u64,
 }
 
 impl ReplyPacingConfig {
@@ -74,6 +85,14 @@ impl ReplyPacingConfig {
         self.max_ms
     }
 
+    pub fn input_status(&self) -> bool {
+        self.input_status
+    }
+
+    pub fn input_status_refresh_ms(&self) -> u64 {
+        self.input_status_refresh_ms
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.min_ms == 0 {
             return Err(anyhow::anyhow!("reply_pacing.min_ms 必须大于 0"));
@@ -91,6 +110,13 @@ impl ReplyPacingConfig {
             return Err(anyhow::anyhow!(
                 "reply_pacing.max_ms 不得超过 30000（当前 {}）",
                 self.max_ms
+            ));
+        }
+        // 刷新的间隔要在"接得住"与"别太密"之间：下面是实测边界（0.5~10 秒）。
+        if self.input_status && !(500..=10_000).contains(&self.input_status_refresh_ms) {
+            return Err(anyhow::anyhow!(
+                "reply_pacing.input_status_refresh_ms 必须在 500~10000 之间（当前 {}）",
+                self.input_status_refresh_ms
             ));
         }
         if self.read_ms > self.max_ms || self.type_ms_per_char > 1_000 {
@@ -121,6 +147,8 @@ impl Default for ReplyPacingConfig {
             type_ms_per_char: 45,
             min_ms: 900,
             max_ms: 6_000,
+            input_status: true,
+            input_status_refresh_ms: 3_000,
         }
     }
 }
@@ -140,6 +168,18 @@ impl ReplyPacingConfig {
             type_ms_per_char: 1,
             min_ms: 30,
             max_ms: 60,
+            input_status: false,
+            input_status_refresh_ms: 3_000,
+        }
+    }
+
+    /// **仅供测试**：开着输入状态、且刷新快到用例几毫秒就能数出次数。
+    #[cfg(test)]
+    pub(crate) fn testing_typing_refresh() -> Self {
+        Self {
+            input_status: true,
+            input_status_refresh_ms: 20,
+            ..Self::testing_short_pause()
         }
     }
 
@@ -189,5 +229,28 @@ mod tests {
             ..ReplyPacingConfig::default()
         };
         assert!(zero.validate().is_err(), "下限 0 会让这一节失去意义");
+    }
+
+    /// 输入状态的刷新间隔要在实测出来的窗口里：太密会被客户端丢掉（会一闪一闪），
+    /// 太疏接不上（指示灯先灭了）。
+    #[test]
+    fn an_out_of_range_input_status_refresh_is_rejected() {
+        let too_dense = ReplyPacingConfig {
+            input_status_refresh_ms: 100,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(too_dense.validate().is_err(), "100ms 一刷会被客户端丢掉");
+        let too_sparse = ReplyPacingConfig {
+            input_status_refresh_ms: 30_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(too_sparse.validate().is_err(), "30 秒一刷接不上");
+        // 关掉输入状态时那个数字就没有意义，不该因为一个用不到的键拒绝启动。
+        let off_with_absurd_refresh = ReplyPacingConfig {
+            input_status: false,
+            input_status_refresh_ms: 30_000,
+            ..ReplyPacingConfig::default()
+        };
+        assert!(off_with_absurd_refresh.validate().is_ok());
     }
 }

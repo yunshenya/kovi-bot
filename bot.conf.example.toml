@@ -518,6 +518,12 @@ type_ms_per_char = 45
 min_ms = 900
 max_ms = 6000
 
+# 私聊里显示 QQ 原生的「对方正在输入…」。真机实测：event_type=1 点亮，客户端几秒后
+# 自己淡掉，所以要按下面的间隔反复刷；**不需要**发"停止"（不发就自己灭，也就不会把
+# 她卡在"正在输入"上）。群聊没有这个状态（协议端实现写死了一对一）。
+input_status = true
+input_status_refresh_ms = 3000
+
 [mood]
 cache_ttl_secs = 300
 cache_retention_secs = 3600

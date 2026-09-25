@@ -358,6 +358,18 @@ pub(crate) async fn execute_reply_plan(
         return execution;
     }
 
+    // **私聊里让她"正在输入…"**（QQ 原生的输入状态）。只在停顿窗口里刷，
+    // 发完第一条就停——窗口有界，忘了停也只会多亮几秒（见 `reply_pacing`）。
+    // 群聊没有这个状态（NapCat 的实现写死了 C2C），所以只有私聊拿得到。
+    let typing = match destination {
+        MessageDestination::Private(user_id) => crate::model::reply_pacing::TypingIndicator::start(
+            bot,
+            user_id,
+            crate::config::get().reply_pacing(),
+        ),
+        MessageDestination::Group(_) => None,
+    };
+
     // **第一条气泡之前的"读 + 打字"停顿。**
     //
     // 为什么放在这里：这一段是这条链路上"已经确定要发"的第一个点（空回复与被打断
@@ -517,6 +529,10 @@ pub(crate) async fn execute_reply_plan(
                 }
             }
         }
+    }
+    // 气泡发完了，输入状态就该收（它本来也会自己淡掉，这一步是为了不再刷新）。
+    if let Some(typing) = typing {
+        typing.stop();
     }
     execution
 }

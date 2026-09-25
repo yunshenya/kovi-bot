@@ -180,6 +180,114 @@ pub(crate) async fn pace_first_bubble(
     wait_ms
 }
 
+/// 私聊里"她正在输入…"：**一个会自己停的刷新器**。
+///
+/// # 真机实测（2026-09-26，用探针直连 NapCat 验的）
+///
+/// - `event_type = 1` 能把 QQ 客户端的"对方正在输入…"点亮；
+/// - 它是**一次性**信号，客户端几秒后自己淡掉——所以要按间隔反复刷；
+/// - **不需要**发"停止"：不发就自己灭。这正好绕开那个已知的坑（停止与"还在输入"
+///   在上报侧共用 `event_type = 2`、靠 `status_text` 是否为空区分，漏一次就卡在
+///   "输入中"）。我们这一侧没有"停止"这一步，也就没有"卡住"这个状态。
+/// - 刷新太密会被丢掉（2 秒一刷实测会一闪一闪），太疏接不上；默认 3 秒。
+/// - 只对私聊有效：NapCat 的实现写死了 `KCHATTYPEC2C`。
+///
+/// # 生命周期
+///
+/// 只活在**停顿窗口**里：调用方在第一条气泡之前起它、发完就 [`TypingIndicator::stop`]。
+/// 窗口有界（最长 [`ReplyPacingConfig::max_ms`]），所以即使忘了停，它也只会多亮几秒，
+/// 不会变成一个常驻状态。
+pub(crate) struct TypingIndicator {
+    task: Option<kovi::tokio::task::JoinHandle<()>>,
+}
+
+/// 发一次的注入点。生产是"走 QQ 的原始 API"，用例注入一个计数器替身——
+/// 这样"它真的会反复发、停掉之后不再发"这两件事才**有网**，而不是只能靠真机看。
+type InputStatusSender = std::sync::Arc<
+    dyn Fn(i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+impl TypingIndicator {
+    /// 起一个刷新器。配置关掉时返回 `None`（调用方照旧走）。
+    pub(crate) fn start(
+        bot: &kovi::RuntimeBot,
+        user_id: i64,
+        config: &ReplyPacingConfig,
+    ) -> Option<Self> {
+        let bot = bot.clone();
+        Self::start_with(
+            std::sync::Arc::new(move |user_id| {
+                let bot = bot.clone();
+                Box::pin(async move { send_input_status(&bot, user_id).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            }),
+            user_id,
+            config,
+        )
+    }
+
+    fn start_with(
+        sender: InputStatusSender,
+        user_id: i64,
+        config: &ReplyPacingConfig,
+    ) -> Option<Self> {
+        // 两道门都要过：整节关掉（`enabled = false`）时不该有"正在输入"——
+        // 那时候连停顿都没有，亮个输入状态只会是一句假话。
+        if !config.enabled() || !config.input_status() {
+            return None;
+        }
+        let interval = Duration::from_millis(config.input_status_refresh_ms());
+        let task = kovi::tokio::spawn(async move {
+            loop {
+                sender(user_id).await;
+                kovi::tokio::time::sleep(interval).await;
+            }
+        });
+        Some(Self { task: Some(task) })
+    }
+
+    /// 停掉刷新（客户端那边会自己淡掉）。
+    pub(crate) fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for TypingIndicator {
+    /// 兜底：调用方提前 return 时也不会留下一个一直刷的刷新器。
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// 发一次输入状态。失败只记一行 DEBUG——**投递不能因为一个装饰性的状态受影响**。
+async fn send_input_status(bot: &kovi::RuntimeBot, user_id: i64) {
+    use kovi::bot::runtimebot::CanSendApi;
+    if let Err(error) = bot
+        .send_api_return("set_input_status", input_status_params(user_id))
+        .await
+    {
+        kovi::log::debug!("私聊输入状态发送失败（不影响本轮回复）: user_id={user_id} {error:?}");
+    }
+}
+
+/// 请求参数。抽成纯函数是为了把**实测出来的协议契约**钉住：
+/// `user_id` 按 NapCat 的 schema 是**字符串**（它内部再 `toString()`），
+/// 值是点亮用的 [`INPUT_STATUS_TYPING`]。
+#[must_use]
+pub(crate) fn input_status_params(user_id: i64) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": user_id.to_string(),
+        "event_type": INPUT_STATUS_TYPING,
+    })
+}
+
+/// 点亮"对方正在输入…"的那个值。实测 1 = 开始输入；客户端会自己淡掉，不需要停止值。
+const INPUT_STATUS_TYPING: i64 = 1;
+
 #[cfg(test)]
 mod tests {
     use super::{INBOUND, last_inbound_chars, note_inbound, reply_pacing_target_ms};
@@ -289,6 +397,85 @@ mod tests {
         assert_eq!(
             reply_pacing_target_ms(&off, &personality("neutral"), Some(500), 60, 0),
             0
+        );
+    }
+
+    /// **协议契约**：点亮的那个值、以及 `user_id` 是字符串。
+    ///
+    /// 这两个字段是 2026-09-26 用探针直连 NapCat 实测出来的（`event_type = 1` 亮、
+    /// 客户端自己淡）。写成断言是为了让"哪天顺手改成数字/改成别的值"必须面对它。
+    #[test]
+    fn the_input_status_request_keeps_the_measured_wire_shape() {
+        let params = super::input_status_params(30_5240_5886);
+        assert_eq!(params["user_id"], "3052405886", "NapCat 的 schema 要字符串");
+        assert_eq!(params["event_type"], 1, "1 = 点亮；实测没有「停止」这一步");
+        assert!(params["user_id"].is_string(), "别改成数字");
+    }
+
+    /// **刷新器真的在刷，而且停得掉。**
+    ///
+    /// 判据用注入的替身数次数（不连 QQ）：起一个 20ms 间隔的刷新器 → 睡 90ms
+    /// ⇒ 至少响了 3 次；`stop()` 之后再睡 90ms ⇒ 次数不再增长。
+    ///
+    /// 变异：把 `stop` 里的 `abort` 去掉、或把任务写成只发一次，这条就红。
+    #[test]
+    fn the_typing_refresher_repeats_and_stops() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_for_sender = Arc::clone(&counter);
+        let sender: super::InputStatusSender = Arc::new(move |_user_id| {
+            let counter = Arc::clone(&counter_for_sender);
+            Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let config = ReplyPacingConfig::testing_typing_refresh();
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let indicator =
+                    super::TypingIndicator::start_with(Arc::clone(&sender), 3052405886, &config)
+                        .expect("配置开着就该起刷新器");
+                kovi::tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                let while_running = counter.load(Ordering::SeqCst);
+                assert!(
+                    while_running >= 3,
+                    "90ms / 20ms 至少该刷 3 次，实际 {while_running} 次"
+                );
+                indicator.stop();
+                kovi::tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                assert_eq!(
+                    counter.load(Ordering::SeqCst),
+                    while_running,
+                    "stop() 之后不该再刷"
+                );
+            });
+    }
+
+    /// **两道"关"都要真的关掉它**：整节关掉（`enabled = false`）、以及只关输入状态。
+    #[test]
+    fn the_typing_refresher_is_not_started_when_disabled() {
+        use std::sync::Arc;
+        let sender: super::InputStatusSender = Arc::new(|_user_id| Box::pin(async {}));
+        assert!(
+            super::TypingIndicator::start_with(
+                Arc::clone(&sender),
+                3052405886,
+                &ReplyPacingConfig::testing_disabled(),
+            )
+            .is_none(),
+            "整节关掉时不该有「正在输入」——那时连停顿都没有，亮着就是假话"
+        );
+        assert!(
+            super::TypingIndicator::start_with(
+                sender,
+                3052405886,
+                &ReplyPacingConfig::testing_short_pause(),
+            )
+            .is_none(),
+            "只关 input_status 也不该起"
         );
     }
 

@@ -1782,8 +1782,19 @@ impl ActionPort for QqActionAdapter {
                     // 三条不收：主动开口（`motive` 有值，它有自己的 `prepared_grace_ms`）、
                     // 语音与歌声（那是"说出来"，不是打字；合成本来就要时间）、
                     // 只发一张表情的回合（没有字可打）。
-                    if pace_this_reply(speak) {
+                    //
+                    // 等的时候顺手把私聊原生的"对方正在输入…"点亮（群聊没有这个状态）。
+                    // 它只活在等待窗口里，发完就停；发送本身只有一处调用。
+                    let typing = if pace_this_reply(speak) {
                         let pacing = crate::config::get().reply_pacing().clone();
+                        let typing = match destination {
+                            QqDestination::Private(user_id) => {
+                                crate::model::reply_pacing::TypingIndicator::start(
+                                    &self.bot, user_id, &pacing,
+                                )
+                            }
+                            QqDestination::Group(_) => None,
+                        };
                         crate::model::reply_pacing::pace_first_bubble(
                             &pacing,
                             destination.reply_scope(),
@@ -1792,19 +1803,27 @@ impl ActionPort for QqActionAdapter {
                             "core",
                         )
                         .await;
+                        typing
+                    } else {
+                        None
+                    };
+                    let sent = self
+                        .send_to_destination_with_retry(QqSendContext {
+                            revalidation_target: DeliveryRevalidationTarget::Conversation(
+                                conversation_id,
+                            ),
+                            expected_destination: destination,
+                            content: &speak.content,
+                            reply_to,
+                            expected_conversation_id: conversation_id,
+                            idempotency_key: speak.idempotency_key(),
+                            outgoing,
+                        })
+                        .await;
+                    if let Some(typing) = typing {
+                        typing.stop();
                     }
-                    self.send_to_destination_with_retry(QqSendContext {
-                        revalidation_target: DeliveryRevalidationTarget::Conversation(
-                            conversation_id,
-                        ),
-                        expected_destination: destination,
-                        content: &speak.content,
-                        reply_to,
-                        expected_conversation_id: conversation_id,
-                        idempotency_key: speak.idempotency_key(),
-                        outgoing,
-                    })
-                    .await
+                    sent
                 }
                 // 主动接触一个人：先把人解析成一个当前可投递的会话。
                 SpeakTarget::Person(person_id) => {
