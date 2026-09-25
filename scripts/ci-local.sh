@@ -7,9 +7,11 @@
 # 而我的本地清单里只有 3 条。**清单是人写的，就一定会变成子集**（AGENTS.md §1
 # 记过一次同样的账：那张"七步表"漏掉了 workflow 里的第 8/9/10/11 步）。
 #
-# 这个脚本的用例名单**从 .github/workflows/ci.yml 里抽**，不手写：
-#   awk '/ci-assert-tests-ran/{found=1} found{print}' .github/workflows/ci.yml
-# 加上几段 `for test in ...` 大循环里的名字。名单变了，重跑抽取即可。
+# 这个脚本的用例名单**从 .github/workflows/ci.yml 里抽**（`scripts/ci-db-gate-names.py`），
+# 不手写。2026-09-26 之前那份是手抄的，而手抄的漏了 CI 真在跑的 18 条——"清单是人写的，
+# 就一定会变成子集"这句在同一个脚本上又应验了一次。现在 workflow 加一条，这里就多跑一条；
+# 三种命令形状（`run: |` 续行、`run: >-` 折叠标量、`for test in` 大循环）的解析口径
+# 写在那支脚本的文档里。
 #
 # **这张名单只收"要 `--ignored --exact` 逐条跑、且要 DATABASE_URL"的那一批。**
 # CI 里还有两种形态，别混进来：
@@ -76,82 +78,44 @@ else
     psql -h 127.0.0.1 -d "$DB_NAME" -At -c \
       "grant all on database $DB_NAME to kovi_test; grant all on schema public to kovi_test;" >/dev/null 2>&1 || true
     export DATABASE_URL="$DB_URL"
-    # 先编一次，免得 28 条用例各等一次编译。
+    # 先编一次，免得几十条用例各等一次编译（条数见下面那份名单，不在这里写死）。
     cargo test -p model --lib --locked --no-run >/tmp/ci-local-build.out 2>&1 || {
       echo "[FAIL] 真库门禁用例编不过"; tail -20 /tmp/ci-local-build.out; fail="$fail db-build"; }
-    db_pass=0; db_fail=0
-    while read -r t; do
-      [ -z "$t" ] && continue
-      if ./scripts/ci-assert-tests-ran.sh "$t" \
-           cargo test -p model --lib --locked "$t" -- --ignored --exact >/tmp/ci-local-one.out 2>&1; then
-        db_pass=$((db_pass + 1))
-      else
-        db_fail=$((db_fail + 1))
-        echo "[FAIL] $t"
-        grep -m1 -E 'panicked|42P01|error:' /tmp/ci-local-one.out | cut -c1-160
-      fi
-    done < <(cat <<'TESTS'
-  admin::sticker_api::tests::sticker_api_round_trips_over_http
-  agent_runs::tests::postgres_run_creation_and_claim_are_atomic
-  agent_runtime::tests::postgres_goal_reservation_is_atomic_and_idempotent
-  sticker_library::tests::configured_library_renders_a_sendable_image_segment
-  yunxi::affect_store::tests::postgres_affect_store_round_trips_state
-  yunxi::decision_shadow_ask::tests::a_late_replay_row_still_receives_the_reading
-  yunxi::decision_shadow_ask::tests::the_counterfactual_reading_lands_without_touching_the_consulted_column
-  yunxi::delivery_ledger::tests::postgres_concurrent_changed_envelopes_have_one_acquirer_and_one_conflict
-  yunxi::delivery_ledger::tests::postgres_concurrent_identical_key_has_one_acquirer_and_one_replay_barrier
-  yunxi::delivery_ledger::tests::postgres_conversation_deletion_blocks_then_rejects_a_send_commit
-  yunxi::delivery_ledger::tests::postgres_definite_failure_retries_only_the_same_envelope
-  yunxi::delivery_ledger::tests::postgres_owner_deletion_blocks_then_rejects_a_delivery_commit
-  yunxi::delivery_ledger::tests::postgres_restart_blocks_a_committed_delivery
-  yunxi::delivery_ledger::tests::postgres_restart_blocks_an_unknown_delivery
-  yunxi::delivery_ledger::tests::postgres_reused_key_with_different_envelope_fails_closed
-  yunxi::eval_metrics::tests::the_shadow_agreement_query_reads_the_real_ledger
-  yunxi::goal_store::tests::postgres_goal_store_round_trips_crud
-  yunxi::identity_store::tests::postgres_group_domain_deletion_removes_canonical_and_delivery_rows
-  yunxi::identity_store::tests::postgres_identity_mapping_is_stable_and_race_safe
-  yunxi::identity_store::tests::postgres_missing_person_deletion_rejects_another_person_direct_member
-  yunxi::identity_store::tests::postgres_person_deletion_blocks_then_rejects_missing_direct_route_creation
-  yunxi::identity_store::tests::postgres_person_domain_deletion_purges_only_attributable_delivery_rows
-  yunxi::identity_store::tests::postgres_person_domain_deletion_removes_core_data_transactionally
-  yunxi::identity_store::tests::postgres_person_domain_deletion_serializes_concurrent_owner_writes
-  yunxi::identity_store::tests::postgres_person_erasure_spares_another_persons_direct_conversation
-  yunxi::identity_store::tests::postgres_person_export_fails_closed_above_collection_limits
-  yunxi::identity_store::tests::postgres_person_export_import_and_unlink_round_trip
-  yunxi::identity_store::tests::postgres_person_import_rejects_identity_and_memory_conflicts_transactionally
-  yunxi::identity_store::tests::postgres_person_import_waits_for_owner_lock
-  yunxi::memory_migration::tests::postgres_backfill_is_idempotent_and_rollback_keeps_legacy_rows
-  yunxi::memory_store::tests::core_memory_source_round_trips_and_unknown_stays_unknown
-  yunxi::memory_store::tests::every_core_memory_kind_and_boundary_value_is_accepted_by_the_schema
-  yunxi::memory_store::tests::kind_scoped_recall_ranks_within_the_wanted_kind_only
-  yunxi::memory_store::tests::normalized_postgres_storage_round_trips
-  yunxi::memory_store::tests::postgres_memory_v2_round_trips_person_and_conversation_scopes
-  yunxi::memory_store::tests::profile_facts_survive_the_recent_window_and_retention
-  yunxi::memory_store::tests::reinforcement_decays_by_the_strength_clock_before_raising
-  yunxi::memory_trace_store::tests::postgres_memory_traces_round_trip_and_isolate_scopes
-  yunxi::mind_store::tests::postgres_episode_put_compares_under_meta_lock_after_delete_replace
-  yunxi::mind_store::tests::postgres_mind_store_contracts_are_durable_bounded_and_atomic
-  yunxi::open_loop_store::tests::postgres_global_due_defer_removes_the_schedule
-  yunxi::relation_store::tests::postgres_relation_nudge_honours_the_core_drift_dead_band
-  yunxi::relation_store::tests::postgres_relation_nudge_sees_a_commit_that_landed_while_it_waited_for_the_lock
-  yunxi::relation_store::tests::postgres_relation_store_reads_optional_state
-  yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out
-  yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window
-  yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling
-  yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory
-  health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter
-  yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures
-  yunxi::task_runner::tests::the_batch_records_the_trigger_its_caller_named
-  yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors
-  yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts
-  yunxi::prompt_gates::tests::the_prompt_gates_follow_the_wire_ledger
-  yunxi::dialogue_store::tests::dialogue_samples_round_trip_and_respect_the_retention_window
-  yunxi::dialogue_store::export_reader_tests::the_export_reader_and_formatter_agree_with_the_database
-TESTS
-)
-    echo "[真库] 通过 $db_pass / 失败 $db_fail （名单来自 workflow，改过就重抽）"
-    [ "$db_fail" -gt 0 ] && fail="$fail real-db-tests"
-    if [ "$keep_db" -eq 0 ]; then dropdb --if-exists "$DB_NAME" >/dev/null 2>&1 || true; fi
+    # **名单从 workflow 抽**（`scripts/ci-db-gate-names.py`），不手写：手写的一份
+    # 一定会变成子集，而"本地全绿"说的就是那个子集（AGENTS §1.0）。2026-09-26 改成
+    # 真抽取时才发现，手抄的那份漏了 CI 真在跑的 **18** 条（`erasure_tests` 六条、
+    # `executive_store` 五条、`world_model_store` 两条、`agent_tasks` / `reminders` /
+    # `memory_migration` 五条）——它们从来没在本机这套里跑过。
+    db_names="$(mktemp)"
+    if ! python3 scripts/ci-db-gate-names.py >"$db_names"; then
+      echo "[FAIL] 抽不出真库门禁名单（解析坏了）——整段跳过等于没跑"
+      fail="$fail db-names"
+    fi
+    db_total="$(grep -c . "$db_names")"
+    # **下限是防"抽少了"的**：解析坏掉时它会安静地少跑几条，而那是**最坏的一种绿**
+    # （看起来全绿，实际有一批门禁从没跑过）。数字只增不减；真要删用例就改这里，
+    # 并在提交信息里写清为什么。
+    if [ "$db_total" -lt 74 ]; then
+      echo "[FAIL] 只抽出 $db_total 条真库门禁（下限 74）：解析坏了，这一段不跑——跑了也是假绿"
+      fail="$fail db-names-floor"
+    else
+      db_pass=0; db_fail=0
+      while read -r t; do
+        [ -z "$t" ] && continue
+        if ./scripts/ci-assert-tests-ran.sh "$t" \
+             cargo test -p model --lib --locked "$t" -- --ignored --exact >/tmp/ci-local-one.out 2>&1; then
+          db_pass=$((db_pass + 1))
+        else
+          db_fail=$((db_fail + 1))
+          echo "[FAIL] $t"
+          grep -m1 -E 'panicked|42P01|error:' /tmp/ci-local-one.out | cut -c1-160
+        fi
+      done <"$db_names"
+      echo "[真库] 通过 $db_pass / 失败 $db_fail / 名单 $db_total 条（从 workflow 抽）"
+      [ "$db_fail" -gt 0 ] && fail="$fail real-db-tests"
+      if [ "$keep_db" -eq 0 ]; then dropdb --if-exists "$DB_NAME" >/dev/null 2>&1 || true; fi
+    fi
+    rm -f "$db_names"
   fi
 fi
 
