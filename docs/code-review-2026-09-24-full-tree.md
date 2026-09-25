@@ -558,11 +558,12 @@ Core 是唯一生产者，宿主只落库与渲染）：
 真机上前者是绝大多数（`observe_only` / `ignore` 压根没进规划器），所以那一行
 把分母（"走到表达闸门的 N 轮"）一起打出来了——只报分子会让人以为数据丢了。
 
-**验证**（`scripts/ci-local.sh` 全绿：12 组步骤 + **56** 条真库门禁，原 55 + 1）：
+**验证**（`scripts/ci-local.sh` 全绿：12 组步骤 + **74** 条真库门禁，全部通过——
+条数为什么从 56 涨到 74，见本节末尾那次顺手修）：
 
 - 新增真库门禁 `yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling`
-  按 §1 接进 `.github/workflows/ci.yml` 与 `scripts/ci-local.sh` 两处名单；
-  走生产同形的绑参通道（`replay_store::append` → `activity_snapshot_of`），
+  按 §1 接进 `.github/workflows/ci.yml`；本机那套的名单从它抽，不再另抄一份。
+  用例走生产同形的绑参通道（`replay_store::append` → `activity_snapshot_of`），
   干净库上跑。
 - **八个变异体全部抓到**：丢掉入参 / 把 `None` 补成 `NoImpulse` / 闸门处写死取值 /
   没走到闸门也写读数 / 那一列不绑参 / 读者数错一档 / 渲染分母写死 /
@@ -578,3 +579,36 @@ Core 是唯一生产者，宿主只落库与渲染）：
 
 **对外可观察行为**：库多一列（老行 `NULL`）、日志那一行多一段读数；
 判定、门限与投递语义一个比特都没动。
+
+#### 顺手修：`ci-local.sh` 的真库名单改成**从 workflow 抽**（2026-09-26）
+
+起因就是上面这一条加门禁用例时看到的形状：`scripts/ci-local.sh` 头部写着"名单从
+`.github/workflows/ci.yml` 里抽"，而第 13 步其实是一份**手抄的 heredoc**——
+正是 AGENTS §1.0 那条"清单是人写的，就一定会变成子集"。
+
+改成真抽取（新脚本 `scripts/ci-db-gate-names.py`：文本级认三种命令形状——
+`run: |` 的续行、`run: >-` 折叠标量（**没有反斜杠**，第一版抽取器就漏在它上面）、
+`for test in` 大循环；带 `REDIS_URL` 的步骤整段排除）之后，名单从 56 条涨到 **74** 条：
+
+| 手抄名单漏掉的 | 条数 |
+|---|---|
+| `yunxi::erasure_tests::*`（按人 / 按群擦除） | 6 |
+| `yunxi::executive_store::*` | 5 |
+| `yunxi::world_model_store::*` | 2 |
+| `agent_tasks::*` / `reminders::*` / `memory_migration::bot_state_migration_*` | 5 |
+
+**这 18 条从来没在本机这套里跑过**，而它们在干净库上全部通过（本轮实测 18/18）
+——所以这是一个纯粹的子集洞，不是潜伏的坏用例。但它正是"本地绿、CI 红"的那条
+通道，而 `erasure_tests` 那六条恰恰是 §1.0 记过的那次事故（7 条擦除用例在干净库上
+`42P01`）的当事人。
+
+两处防呆，都做了验证：
+
+1. **下限守卫**：抽出的条数 < 74 就红，而且**那一段不跑**（跑了也是假绿）——
+   解析坏掉时它会安静地少跑几条，而"看起来全绿、实际有一批门禁没跑"是这里
+   最坏的一种绿。端到端验过：从 workflow 里删掉一条之后跑**真的** `ci-local.sh`，
+   退出码 1、红在下限那一条上、那一批确实没跑；从 `HEAD` 取回 workflow 再跑，
+   12 组步骤 + 74/74 全绿。
+2. **抽取器自己的变异验证（4/4 抓到）**：`run: |` 循环里删一条 → 名单少一条；
+   `run: >-` 去掉 `--ignored` → 少一条；要 Redis 的步骤里加一条 → **不许**出现；
+   新增一条单条形式 → 自动多一条。
