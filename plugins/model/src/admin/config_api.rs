@@ -704,12 +704,36 @@ fn mask_typed(mut values: Value) -> (Value, Vec<String>) {
 }
 
 /// 按点分路径定位 TOML 里的一个条目（不存在就返回 None）。
+///
+/// **数组表要能穿过去。** 原来这里是一行
+/// `current = current.as_table_like_mut()?.get_mut(segment)?`，而
+/// `ArrayOfTables` 的 `as_table_like_mut()` 返回 `None`（toml_edit 的既定行为）——
+/// 于是 `[[tools.mcp_servers]]` 之后**整条路径断在那里**：
+/// `mask_raw_secrets` 拿到密钥路径却打不上码，`changed` 只由别的路径撑着，
+/// 最终把**含明文密钥的 `raw` 原样返回**给浏览器。
+///
+/// 元素是 `Table` 而不是 `Item`，所以不能靠"把 `&mut Table` 重新借成 `&mut Item`"
+/// 来绕——改成递归：遇到数组表就把下标消费掉，再进元素里取下一段。
 fn item_at_toml_path<'a>(document: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut Item> {
-    let mut current: &mut Item = document.as_item_mut();
-    for segment in path {
-        current = current.as_table_like_mut()?.get_mut(segment)?;
+    descend_item(document.as_item_mut(), path)
+}
+
+/// [`item_at_toml_path`] 的递归主体：`path` 是**还没消费**的段。
+fn descend_item<'a>(item: &'a mut Item, path: &[&str]) -> Option<&'a mut Item> {
+    let Some((segment, rest)) = path.split_first() else {
+        return Some(item);
+    };
+    // 先判类型再借：`if let Some(tables) = ..` 会把可变借用活到整个块，
+    // 后面那条 `as_table_like_mut()` 就借不动了（E0499）。
+    if matches!(item, Item::ArrayOfTables(_)) {
+        // 数组表上的一段是**下标**；真正的键在元素（`Table`）里。
+        let position: usize = segment.parse().ok()?;
+        let table = item.as_array_of_tables_mut()?.get_mut(position)?;
+        let (key, key_rest) = rest.split_first()?;
+        return descend_item(table.get_mut(key)?, key_rest);
     }
-    Some(current)
+    let next = item.as_table_like_mut()?.get_mut(segment)?;
+    descend_item(next, rest)
 }
 
 /// 按点分路径读出一份 TOML 里的值（不存在就返回 None）。
@@ -820,18 +844,34 @@ fn collect_secret_paths(
     found: &mut Vec<Vec<String>>,
     secret_context: bool,
 ) {
-    let Value::Object(map) = value else {
-        return;
-    };
-    for (key, child) in map {
-        path.push(key.clone());
-        let secret = secret_context || is_secret_key(key);
-        if secret && child.is_string() {
-            found.push(path.clone());
-        } else {
-            collect_secret_paths(child, path, found, secret);
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                path.push(key.clone());
+                let secret = secret_context || is_secret_key(key);
+                if secret && child.is_string() {
+                    found.push(path.clone());
+                } else {
+                    collect_secret_paths(child, path, found, secret);
+                }
+                path.pop();
+            }
         }
-        path.pop();
+        // **数组也要下钻。** 原来这里写的是 `let Value::Object(map) = value else { return }`
+        // ——遇到数组整支放弃，于是 `[[tools.mcp_servers]].env` 里的密钥
+        // （那正是 MCP 服务塞 API key 的地方）**一个都没被发现**，
+        // 配置页于是把明文原样回显，而打码清单还声称打过。
+        //
+        // 段用下标表示：`tools.mcp_servers.0.env.BRAVE_API_KEY`。
+        // `secret_context` 照旧往下传：数组本身不改变"这是不是一个密钥上下文"。
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                path.push(index.to_string());
+                collect_secret_paths(child, path, found, secret_context);
+                path.pop();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1583,5 +1623,52 @@ mod tests {
         assert!(docs["sections"]["admin"].is_string());
         assert!(docs["fields"]["admin.port"]["doc"].is_string());
         assert_eq!(docs["fields"]["admin.token"]["secret"], json!(true));
+    }
+
+    /// **配置页不许把 `[[tools.mcp_servers]].env` 里的密钥回显成明文。**
+    ///
+    /// `env` 存在的意义就是给 MCP 子进程塞 API key，而这条路径此前两头都断：
+    /// `discover_secret_paths` 遇到数组整支放弃（发现不了），
+    /// `item_at_toml_path` 遇到 `ArrayOfTables` 返回 `None`（打不上码）——
+    /// 于是响应里 `values` 与 `raw` **同时**是明文，而打码清单还声称打过。
+    ///
+    /// 变异对照（两处，各对应一段）：
+    /// ① `collect_secret_paths` 的数组分支删掉 ⇒ 第一段红；
+    /// ② `descend_item` 的数组表分支删掉 ⇒ 第二段红。
+    #[test]
+    fn mcp_server_env_secrets_are_discovered_and_masked_in_the_raw_view() {
+        // 用**真实形状**：`env` 是 `BTreeMap<String, String>` 的内联表，
+        // 而 `mcp_servers` 是数组表。（第一版把 `env` 写成了数组表、
+        // 又多写了一行 `mcp_servers = []`，TOML 直接报重复键——夹具本身先红。）
+        let raw = r#"
+[[tools.mcp_servers]]
+name = "brave"
+command = "npx"
+env = { BRAVE_API_KEY = "sk-live-plaintext" }
+"#;
+        // 一段：**发现**得了。段用下标表示，`secret_context` 沿数组继续往下传。
+        let parsed = parse_toml_value(raw).expect("示例 TOML 应当可解析");
+        let found = discover_secret_paths(&parsed);
+        assert!(
+            found
+                .iter()
+                .any(|path| path.join(".").ends_with("BRAVE_API_KEY")),
+            "[[tools.mcp_servers]].env 里的密钥必须被发现，否则打码清单里根本没有它：{found:?}"
+        );
+
+        // 二段：**打得掉**。`raw` 视图走的是 toml_edit，必须能穿过数组表。
+        let masked = mask_raw_secrets(raw, &["tools.mcp_servers.0.env.BRAVE_API_KEY".to_string()]);
+        assert!(
+            !masked.contains("sk-live-plaintext"),
+            "raw 视图里不许出现明文密钥：\n{masked}"
+        );
+        assert!(
+            masked.contains(MASK),
+            "命中的那个键要换成打码值：\n{masked}"
+        );
+        assert!(
+            masked.contains("command = \"npx\""),
+            "只动点名的键，别的行原样保留（这是用 toml_edit 而不是字符串替换的理由）：\n{masked}"
+        );
     }
 }
