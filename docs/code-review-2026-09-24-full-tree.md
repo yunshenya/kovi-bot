@@ -118,13 +118,34 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 | 17 | 中 | `yunxi/decision_shadow_ask.rs` · `model/semantic.rs` | **54% 的模型调用在 `#llm-trace` 里是 `unlabeled`**（2,195 次里 1,187 次），翻日志对出来两个来源正好分完：shadow 提问 613 次、消息理解 574 次 | 两处都包上 `with_purpose`，并登记进 `EXPECTED_PURPOSES` |
 | 17a | — | 同上 | shadow 提问的调用在 `kovi::tokio::spawn` **里面**，而 `with_purpose` 走 tokio 的 task-local，**task-local 不跨 spawn 传递**——在外层包等于没包 | 标签包在 spawn 内部（这条值得单独记：它让"打了标签"与"标签生效"变成两件事） |
 
+### 3.1.4 更正与第六轮
+
+**更正（2026-09-25）**：第五轮那条提交信息写着「真机三天：反思跑完 43 次、失败 53 次——失败的比成功的还多」，
+并把原因归到「自我看法表溢出」。**两句都不对**，是这一轮逐条量出来才发现的：
+
+- 43 与 53 **来自不同的天**：53 次失败**全部在 09-22**，反思跑完的 43 次全在 09-23/24
+  ——也就是说，「有反思真正跑起来的那两天，失败是 0」；
+- 失败的真正原因是**单条看法的证据条数**超限（`self belief evidence contains too many items: 17, maximum 16`），
+  而那件事**早就被发现并修过**（§9.146/§9.147；`self_model.rs` 里那条用例的注释写着「7 天 64 次」）。
+  我把一个**已修问题**的旧日志当成了现网故障。
+
+错法值得记下来：**我把三天的总数直接当成了一天的现象，没查时间分布就下了因果结论**——
+与 AGENTS §3 那条「先确认两次观测来自同一份代码」同族，这次是同一个量的两个不同时段。
+第五轮的**代码改动仍然是对的**（失败路径不记账确实是口子），但它是**潜伏**修补，不是止血。
+
+| # | 严重度 | 位置 | 问题 | 修法 |
+|---|---|---|---|---|
+| 26 | 中 | `mind/self_model.rs` `revise` | 滚动窗口只丢**一条**，挡不住**已经超限**的存量：一条存了 17 条的自我看法，削到 16 → 纳新 → 又是 17 → `validate()` 报错 ⇒ **那条看法永远修订不了**，而 `assembled()` 的校验让整轮反思失败，**不会自愈**。既有用例只覆盖了「正好在边界上」（16 → 16），这一格是空的 | 改成 `while` 削到窗口以内再纳：存量超限一旦被读到就自己收敛回去（与 `MemoryQuery::new_truncating` 同一条口径）|
+
+> 变异验证：`while` → `if` ⇒ **新用例红、既有那条绿**，证明这一格此前确实没有网。
+
 ### 3.1.3 第四、五轮
 
 | # | 严重度 | 位置 | 问题 | 修法 |
 |---|---|---|---|---|
 | 22 | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（**可能已经送达**）被两个包装压成一个 `bool`，而三个直发重试环只看这个 `bool` ⇒ 对一条可能已送达的消息**再发一遍**，同一条可见消息投递 2–4 份，并补一句假失败回执。`message_transport` 自己的注释写着 indeterminate 语义存在的目的就是 *prevent an automatic duplicate send*——它被这一层 `bool` 抵消了 | 分类一路带到决策点；三个环收敛到同一个 `retry_tracked_send`（成功即回 / **不确定即停** / 确定失败才重试）|
 | 23 | 中 | `model/send_guard.rs`（第三轮） | 首档退避实为 60 秒，而档位表写的是 30s 起 | 见 §3.1.2 |
-| 24 | 高 | `mind_runtime.rs` `process_next_reflection`（第五轮） | 反思**失败**时不写 `last_reflections` ⇒ 下一拍（5 分钟后）原样重跑。真机三天跑完 43 次、**失败 53 次**——失败的比成功的还多，而失败链（K）不会自己变好，所以那不是重试而是每 5 分钟一次的确定性失败 | 记账从「跑完」挪到「出队」：成功、失败、两条刻意提前返回统一算「看过」|
+| 24 | 中 | `mind_runtime.rs` `process_next_reflection`（第五轮） | 反思**失败**时不写 `last_reflections` ⇒ 下一拍（5 分钟后）原样重跑同一个作用域——**这是潜伏的口子，不是当时的现网故障**（见 §3.1.4 的更正）| 记账从「跑完」挪到「出队」：成功、失败、两条刻意提前返回统一算「看过」|
 | 25 | — | `model/utils.rs` 的测试（第五轮） | 第一轮那条端到端验熔断的用例**没占替身那把串行锁** ⇒ 全量 `--workspace` 跑时偶发被并行用例的替身接走请求、连接计数对不上；单跑必绿 | 加 `lock_serialization_for_real_gateway_tests()`，连跑 5 次全绿 |
 
 > 第 25 条是**我自己上一轮引入的**；同一轮还抓到一条我自己写的假测试（第一版用例走的是成功路径，把记账搬回原处它照样绿）。两条都记在这里，不藏。
@@ -149,7 +170,7 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 
 | # | 严重度 | 位置 | 问题 | 为什么没动 |
 |---|---|---|---|---|
-| K | 高 | `mind/self_model.rs` + `mind_runtime.rs:2533` | **自我看法表被填满 ⇒ 整轮反思永久失败。** `MAX_SELF_BELIEFS = 16`，而批量路径 `apply_self_belief_observation`（`:233`）**不看上限**就往 `beliefs` 里 push；最后由 `assembled_with` 的 `validate()`（`:951`）用 `TooManyItems` 把**整轮**掀掉。失败点在 `process_reflection` 的 `consolidate_self_model(&input).await?`（`:2533`），而 `record_reflection_attempt`（`:2564`）与 `remove_through`（`:2568`）都在它**之后** ⇒ ① `last_reflections` 不写 ⇒ 每一拍重跑同一条失败路径（第二轮的节流修复只覆盖 `Ok(None)` 那一支，管不到这里）；② `recent_events` 不清 ⇒ 同一批事件每轮以新 `EpisodeId` 再写一条情节。生产的作用域数 = 每个工具名 + 14 个领域名，很容易越过 16；`self_evidence.rs:122` 的文档还承诺了一个 `limit`，而那个参数在签名里根本不存在（§9.146 记的「已修」只修了证据窗口那一半） | 按本仓先例（`MemoryQuery::new_truncating`：**能被撑破的上限要截断，不要拒绝**）两处一起改：实现那个承诺的 `limit`（按越界距离降序截断）+ 新建分支满了就淘汰 confidence 最低的那条并记一行 WARN。**「淘汰哪一条」是产品口径，先问** |
+| K | 中（潜伏） | `mind/self_model.rs` + `mind_runtime.rs:2533` | **一条自我看法的证据数超限 ⇒ 整轮反思永久失败。**（更正：原先写的是「自我看法**表**被填满」，那是错的——真机 09-22 那 53 次全部是证据上限；而「看法条数」那一格生产上只有 2/16，从来没到过。） `MAX_SELF_BELIEFS = 16`，而批量路径 `apply_self_belief_observation`（`:233`）**不看上限**就往 `beliefs` 里 push；最后由 `assembled_with` 的 `validate()`（`:951`）用 `TooManyItems` 把**整轮**掀掉。失败点在 `process_reflection` 的 `consolidate_self_model(&input).await?`（`:2533`），而 `record_reflection_attempt`（`:2564`）与 `remove_through`（`:2568`）都在它**之后** ⇒ ① `last_reflections` 不写 ⇒ 每一拍重跑同一条失败路径（第二轮的节流修复只覆盖 `Ok(None)` 那一支，管不到这里）；② `recent_events` 不清 ⇒ 同一批事件每轮以新 `EpisodeId` 再写一条情节。生产的作用域数 = 每个工具名 + 14 个领域名，很容易越过 16；`self_evidence.rs:122` 的文档还承诺了一个 `limit`，而那个参数在签名里根本不存在（§9.146 记的「已修」只修了证据窗口那一半） | 按本仓先例（`MemoryQuery::new_truncating`：**能被撑破的上限要截断，不要拒绝**）两处一起改：实现那个承诺的 `limit`（按越界距离降序截断）+ 新建分支满了就淘汰 confidence 最低的那条并记一行 WARN。**「淘汰哪一条」是产品口径，先问** |
 | B | 高 | `runtime/mod.rs` 数据擦除 | 擦除不清 `expectation_subjects`：被删者名下的预期一结算就产生一条注定 FK 失败的情绪写入，每回合 + 每 fast tick 一次，直到进程重启 | 改动落在擦除事务的语义边界上，影响面大，先记不动 |
 | C | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（"可能已经送达"）被压成 `bool` 后重发 ⇒ 同一条可见消息投递 2–4 份，并补一句假失败回执 | 需把返回类型从 `bool` 改成带 indeterminate 的枚举，调用点 4 处；旧债（09-16 评审 H10 已报，未修） |
 | D | 高 | `group.rs` 排空路径 | 群节奏闸（90 秒 / 10 条每 600 秒）在排空与豁免路径上**不生效**，而台账 §9.89 正是拿它论证"不可能答两遍" | 与 C 同族；改它要碰投递时序，先记 |
