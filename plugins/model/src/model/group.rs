@@ -2127,6 +2127,28 @@ pub(crate) const fn reply_budget_class(addressed: bool, sender_is_admin: bool) -
     }
 }
 
+/// 排空路径的节奏判据：这一条要不要预留、用哪一档额度、间隔多少。
+///
+/// 抽成纯函数是因为**排空路径整体要一个 `RuntimeBot` 才跑得起来**（测试里造不出），
+/// 而这中间唯一有判断的就是这里——取哪一档、豁免与否。判据与正常路径同源：
+/// 同一个 [`paced_group_reply_gap_secs`] 与 [`reply_budget_class`]，
+/// 不允许两处各写一套（那正是这条闸当初只在一条路上生效的原因）。
+///
+/// 返回 `None` = **豁免**（不受闸门约束，也不占名额）。
+fn drain_pacing(
+    reply_expected: bool,
+    sender_is_admin: bool,
+    pacing_exempt: bool,
+) -> Option<(ReplyBudgetClass, u64)> {
+    if pacing_exempt {
+        return None;
+    }
+    Some((
+        reply_budget_class(reply_expected, sender_is_admin),
+        paced_group_reply_gap_secs(reply_expected, sender_is_admin),
+    ))
+}
+
 /// 一次预留的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplySlotReservation {
@@ -2518,22 +2540,66 @@ async fn drain_pending_window_messages_with(
                 let turn_marker =
                     begin_conversation_turn(group_id, pending.user_id, &pending.understanding)
                         .await;
-                let replied = crate::model::utils::process_group_reply_claimed(
-                    group_id,
-                    pending.user_id,
-                    &pending.message,
-                    bot.clone(),
-                    pending.sender,
-                    &pending.folded,
-                    ticket,
-                    None,
-                    pending.vision_images,
-                    pending.message_ids,
-                    pending.sticker_teaching_message,
-                    pending.understanding,
-                    pending.reply_expected,
-                )
-                .await;
+                // **排队等过的这一条也要过群节奏闸。**
+                //
+                // 排空路径原来直奔 `process_group_reply_claimed`，而
+                // `utils.rs` 里 `reserve_group_chat_reply_slot` 一次都不出现
+                // （整条回复链都不预留，预留只发生在正常路径 `:1112-1131`）。
+                // 于是积压释放时可以连着刷屏，而台账 §9.89 正是拿这道闸论证
+                // 「补交不可能导致同一分钟答两遍」——它在这条路上根本不生效。
+                //
+                // 判据与正常路径同源（同一个 `paced_group_reply_gap_secs` /
+                // `reply_budget_class`），只是输入来自队列项。
+                let sender_is_admin = crate::model::utils::is_main_admin(&bot, pending.user_id);
+                let advert_vision = !pending.vision_images.is_empty();
+                let sticker_teaching = sender_is_admin
+                    && pending.sticker_teaching_message.is_some()
+                    && !pending.message.trim().is_empty();
+                let pacing_exempt = advert_vision
+                    || sticker_teaching
+                    || matches!(pending.message.trim(), "#禁言" | "#结束禁言");
+                let (budget_ok, reply_slot) =
+                    match drain_pacing(pending.reply_expected, sender_is_admin, pacing_exempt) {
+                        // 豁免：不受闸门约束，也不占名额。
+                        None => (true, None),
+                        Some((class, gap_secs)) => {
+                            match reserve_group_chat_reply_slot(group_id, gap_secs, class).await {
+                                Some(at) => (true, Some(at)),
+                                // **被拒就降级成观察**（用户 2026-09-25 定）：这一条不再生成
+                                // 可见回复，但仍然走完回合记账与 waiting_room 打点——
+                                // 不是静默丢弃，下面那行日志说得清是哪一条、被什么挡下。
+                                None => (false, None),
+                            }
+                        }
+                    };
+                let replied = if !budget_ok {
+                    println!(
+                        "[INFO] 群聊排队消息被群节奏闸挡下，本轮只作观察 (群组: {}, 发送者: {})",
+                        group_id, pending.sender
+                    );
+                    false
+                } else {
+                    crate::model::utils::process_group_reply_claimed(
+                        group_id,
+                        pending.user_id,
+                        &pending.message,
+                        bot.clone(),
+                        pending.sender,
+                        &pending.folded,
+                        ticket,
+                        None,
+                        pending.vision_images,
+                        pending.message_ids,
+                        pending.sticker_teaching_message,
+                        pending.understanding,
+                        pending.reply_expected,
+                    )
+                    .await
+                };
+                // 乐观预留的 token 要留到回合结束：这一轮最终没发出可见消息就还回去，
+                // 否则名额会继续按间隔挡住别人（`group.rs:120-126` 记着 2026-09-14 那次
+                // 预占名额把管理员点名挡了 110 毫秒的事故）。
+                release_unconfirmed_reply_slot(group_id, reply_slot, replied).await;
                 waiting_room::TurnWatch::step(waiting_room::TurnStep::Finish);
                 finish_conversation_turn(group_id, pending.user_id, turn_marker, replied).await;
                 replied
@@ -3102,7 +3168,7 @@ mod tests {
         addressing_evidence, admit_understood_group_turn, ambient_sampling_eligible,
         clear_group_erasure_reply_state_locked, complete_interjection_attempt,
         confirm_visible_reply_slot, continuation_window_secs, conversation_active_for_observation,
-        cooling_gate_verdict, decision_budget_available, directed_at_others,
+        cooling_gate_verdict, decision_budget_available, directed_at_others, drain_pacing,
         group_conversation_focus_state_now, group_conversation_focus_user_now, group_cooling_gate,
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
@@ -4656,5 +4722,50 @@ mod tests {
             rate_window,
             4,
         ));
+    }
+
+    /// **排空路径的节奏档位**：豁免、被点名、普通接话三档各取什么。
+    ///
+    /// 这条闸此前只在正常路径上生效（排空路径直奔回复生成、`reserve_*` 一次都不调），
+    /// 而台账 §9.89 正是拿它论证「补交不可能导致同一分钟答两遍」。
+    /// 现在两条路共用 `drain_pacing`，所以档位只许从这里取。
+    ///
+    /// 变异对照（三处，各对应一段）：
+    /// ① `pacing_exempt` 那一支删掉（豁免也进闸）⇒ 第一段红；
+    /// ② 把 `reply_budget_class` 的 `reply_expected` 写死成 `false`（点名也按普通档）
+    ///    ⇒ 第二段红；
+    /// ③ 把 `paced_group_reply_gap_secs` 的 `sender_is_admin` 写死成 `false`
+    ///    ⇒ 第三段红。
+    #[test]
+    fn drain_pacing_picks_the_same_class_and_gap_as_the_normal_path() {
+        // 一段：豁免（显式识图 / 表情教学 / 禁言命令）⇒ 不受闸门约束。
+        assert_eq!(
+            drain_pacing(true, true, true),
+            None,
+            "豁免的回合不进闸门：它既不预留、也不占名额"
+        );
+
+        // 二段：被点名 vs 普通接话 ⇒ 两档额度、两个间隔。
+        let addressed = drain_pacing(true, false, false).expect("被点名的要过闸");
+        let ambient = drain_pacing(false, false, false).expect("普通接话也要过闸");
+        assert_eq!(addressed.0, ReplyBudgetClass::Addressed);
+        assert_eq!(ambient.0, ReplyBudgetClass::Ambient);
+        assert!(
+            addressed.1 < ambient.1,
+            "被点名的间隔必须更短（直接提问不该因为\"刚回过别人\"被静默丢掉）：\
+             addressed={} ambient={}",
+            addressed.1,
+            ambient.1
+        );
+
+        // 三段：管理员只豁免**等待间隔**，额度档位照旧走点名档
+        // （`reply_rate_limit` 频率上限对所有人一致——避免"管理员句句都回"）。
+        let admin = drain_pacing(true, true, false).expect("管理员也要过闸");
+        assert_eq!(admin.1, 0, "管理员的等待间隔为 0");
+        assert_eq!(
+            admin.0,
+            ReplyBudgetClass::AddressedUncapped,
+            "管理员的额度档位是被点名档的无上限变体"
+        );
     }
 }
