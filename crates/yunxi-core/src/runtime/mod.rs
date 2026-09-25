@@ -28,7 +28,7 @@ use crate::executive::{
 };
 use crate::expression::{
     CognitiveParameters, ExpressionAssessment, ExpressionDecision, ExpressionInput,
-    ExpressionSilenceReason, ExpressionSystem, ExpressionWait,
+    ExpressionSilenceReason, ExpressionSystem, ExpressionWait, ImpulseDisposition,
 };
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
@@ -678,6 +678,18 @@ pub struct RuntimeObservation {
     pub attention: AttentionResult,
     pub state: StateUpdate,
     pub stages: RuntimeStageTrace,
+    /// **这一轮的冲动处置**：无冲动 / 有冲动被压住 / 有冲动但推后 / 说出口了。
+    ///
+    /// `None` = **这一轮没走到表达闸门**（注意力门先挡下、事件类型不是表达机会、
+    /// 或判定之前就被拦下）。它与 `Some(ImpulseDisposition::NoImpulse)` 是两件事：
+    /// 后者是"问过她、她压根没想接"，前者是"没问过"。混成一个值之后，
+    /// "她今天为什么这么安静"就又会变成一个猜——所以这一格必须保持三态
+    /// （没有读数 / 没有冲动 / 有冲动的三种收场）。
+    ///
+    /// **判据不在这里算**：它是 [`ExpressionAssessment::disposition`] 的投影，
+    /// 由表达闸门当场从同一份判定里取出（`finish_expression_pass`），
+    /// 再随这一轮的观察结果走到回合报告。存的是**读数**，不是第二套判据。
+    pub expression_disposition: Option<ImpulseDisposition>,
 }
 
 impl RuntimeObservation {
@@ -2365,6 +2377,11 @@ impl CognitiveRuntime {
     }
 
     /// 判定之后那两件事：这一轮的记忆编码，以及"模型会看到的"那一份。
+    ///
+    /// **顺带把冲动处置取出来**（[`ExpressionAssessment::disposition`]）：它需要的
+    /// 两样东西（判定结果与参数表）在这里同时现成，**换任何别的地方取都得重算判据**，
+    /// 而重算出来的第二份判据迟早会与这一份分叉。参数表走
+    /// `self.expression.parameters()`——与判定自己读的是同一份（`&self`，无副作用）。
     fn finish_expression_pass(
         &self,
         event: &WorldEvent,
@@ -2384,12 +2401,14 @@ impl CognitiveRuntime {
             &assessment,
             prediction_error,
         );
+        let disposition = assessment.disposition(self.expression.parameters());
         let encoding = crate::EncodingStrength::compute(
             evidence,
             self.expression.parameters().memory_encoding,
         );
         ExpressionPass {
             assessment,
+            disposition,
             encoding,
             encoding_evidence: evidence,
         }
@@ -3602,6 +3621,10 @@ impl CognitiveRuntime {
             attention,
             state,
             stages,
+            // 表达闸门在**这一处之后**才跑（`process_event_with_planner*` 在拿到这份
+            // 观察结果之后再判定），所以这里先记"还没有读数"。值由那两处拿到判定后
+            // 就地填上（`ExpressionPass::disposition`）——放在这里算的话，判定还没发生。
+            expression_disposition: None,
         })
     }
 
@@ -3691,6 +3714,11 @@ impl CognitiveRuntime {
             return Ok(observed_without_planning(observation));
         }
         if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
+            // **读数就在判定那一份里**，取出来挂到这一轮的观察结果上：它从这里
+            // 一路走到回合报告与回放账本（`RuntimeObservation::expression_disposition`）。
+            // 放在 `expression_review_authority` 之前——权威那一关挡下的是"这一轮
+            // 要不要花模型"，不是"她本来想不想说"；后者已经判完了，照样是读数。
+            observation.expression_disposition = Some(pass.disposition);
             let Some(authority) =
                 self.expression_review_authority(&planner_event, observation.attention, pass)
             else {
@@ -3865,6 +3893,11 @@ impl CognitiveRuntime {
             return Ok(observed_without_planning(observation));
         }
         if let Some(ExpressionGate::Assessed(pass)) = gate.as_ref() {
+            // **读数就在判定那一份里**，取出来挂到这一轮的观察结果上：它从这里
+            // 一路走到回合报告与回放账本（`RuntimeObservation::expression_disposition`）。
+            // 放在 `expression_review_authority` 之前——权威那一关挡下的是"这一轮
+            // 要不要花模型"，不是"她本来想不想说"；后者已经判完了，照样是读数。
+            observation.expression_disposition = Some(pass.disposition);
             let Some(authority) =
                 self.expression_review_authority(&planner_event, observation.attention, pass)
             else {
@@ -4932,6 +4965,10 @@ impl CognitiveRuntime {
 /// 一次表达闸门的产物：判定本身 + 同一批状态上算出来的记忆编码判据。
 struct ExpressionPass {
     assessment: ExpressionAssessment,
+    /// **这一轮的冲动处置**，当场从 `assessment` 取出（判据只有一处：
+    /// [`ExpressionAssessment::disposition`]）。它随观察结果走到回合报告，
+    /// 再落成回放账本的那一列——运维侧"她今天为什么这么安静"靠的就是它。
+    disposition: ImpulseDisposition,
     encoding: crate::EncodingStrength,
     /// 折出 `encoding` 的那份证据。痕迹那一层直接复用它——重算一次会让两层
     /// 对"这一轮是什么"有两份可能分叉的看法。

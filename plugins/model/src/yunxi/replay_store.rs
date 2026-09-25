@@ -89,7 +89,7 @@ pub(super) fn ddl() -> String {
 /// 老行同样是 `false` / `NULL`——那些行写下时还没有这一列，事后补不出来。
 /// 读的时候记着：**空值 = 没有读数，不是"没问过"**；两者在今天恰好指向同一件事
 /// （没进规划器），但语义不同，别把推断当读数。
-pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
+pub(super) const COLUMN_MIGRATIONS: [&str; 6] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS model_consulted BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS shadow_decision TEXT",
     // **这一格是把三本账串起来的那个键。**
@@ -118,6 +118,23 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 5] = [
     // 而被第一道门挡下的那 96% 回合**宿主连召回都没跑过**，于是"该不该建 recall_head"
     // 缺的正是这一格。
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS recall_hits INTEGER",
+    // **这一轮的冲动处置**（无冲动 / 有冲动被压住 / 有冲动但推后 / 说出口了）。
+    //
+    // 四种取值（`ImpulseDisposition::as_str`，Core 是唯一的生产者）：
+    // `no_impulse` / `impulse_silenced` / `impulse_waited` / `impulse_spoken`。
+    //
+    // 前三种在日志里长得一模一样——都是"她没说话"，成因却完全不同：没想接、
+    // 被风险压住、还是想说得等。`chosen_action` 答不出这个（它只知道
+    // 说/作为/主动/沉默），所以这一列不是它的重复，而是**"她今天为什么这么安静"**
+    // 唯一答得上来的读数。
+    //
+    // `NULL` = **这一轮没走到表达闸门**（注意力门先挡下、事件类型不是表达机会、
+    // 或判定之前就被拦下）。它与 `no_impulse` 是两件事：后者问过了、她压根没想接；
+    // 前者**没问过**。老行同样是 `NULL`——那些行写下时还没有这一列，补不出来。
+    // 读的时候记着：**空值 = 没有读数，不是"没有冲动"**；跑在注意力门之前的那
+    // 几类事件（`observe_only` / `ignore`）本来就占绝大多数，所以这一列的
+    // 分母是"走到闸门的那些轮"，不是全部回合。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS expression_disposition TEXT",
 ];
 
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。
@@ -173,8 +190,8 @@ pub(super) async fn append(
             occurred_at, policy_version, propensity, action_set, chosen_action,
             event_type, scope_kind, priority, attention, attention_reason, salience,
             state_delta_lines, delivered, action_results,
-            model_consulted, shadow_decision, event_id
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)"
+            model_consulted, shadow_decision, event_id, expression_disposition
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)"
     ))
     .bind(occurred_at)
     .bind(replay.policy_version.clone())
@@ -197,6 +214,13 @@ pub(super) async fn append(
             .map(str::to_owned),
     )
     .bind(event_id)
+    // 拼写取自 Core 那一份（`ImpulseDisposition::as_str`），不在宿主里再抄一遍；
+    // `None` 就是 SQL `NULL`——**"没有读数"必须与 `no_impulse` 分得开**。
+    .bind(
+        replay
+            .expression_disposition
+            .map(|disposition| disposition.as_str().to_owned()),
+    )
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -250,7 +274,8 @@ mod tests {
 
     /// **落库 → 读回 → 按保留期清理，整条路走一遍。**
     ///
-    /// 钉三件事：① 字段真的进库（含 `state_delta_lines` 只存条数这一点）；
+    /// 钉四件事：① 字段真的进库（含 `state_delta_lines` 只存条数这一点，
+    /// 以及 `expression_disposition` 那一列的拼写与 `NULL` 语义）；
     /// ② 保留期到点的行会被删；③ `retention_days = 0` 是"不清理"而不是"全删"。
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
@@ -260,7 +285,9 @@ mod tests {
         use sqlx_core::query::query;
         use sqlx_core::row::Row;
         use sqlx_postgres::PgPoolOptions;
-        use yunxi_core::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+        use yunxi_core::{
+            DETERMINISTIC_PROPENSITY, ImpulseDisposition, REPLAY_POLICY_VERSION, TurnReplay,
+        };
 
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
@@ -290,6 +317,7 @@ mod tests {
                     state_delta: "affect.valence += 0.1；relation.trust += 1".to_owned(),
                     delivered: true,
                     action_results: 1,
+                    expression_disposition: Some(ImpulseDisposition::Spoken),
                 };
                 assert_eq!(
                     append(
@@ -356,6 +384,57 @@ mod tests {
                     "差分只存条数，不存正文（正文含用户话题）"
                 );
                 assert!(row.get::<bool, _>("delivered"));
+
+                // **冲动处置那一列真的进库了**（走的是生产那条 `append` 绑参通道）。
+                // 这一格在加列之前是空的：Core 算得出四分类、生产上却零读者，
+                // 于是"她今天为什么这么安静"始终只能靠猜。
+                //
+                // 判据写成**字面拼写**（不是 `ImpulseDisposition::Spoken.as_str()`）：
+                // 这一列的词汇表是对外的持久化契约——读者按 `'impulse_spoken'`
+                // 这些字面量取数（见 `activity_snapshot_of`），训练数据也按它对齐。
+                // 拿被测的那个常量去比自己，改坏拼写时两边一起变、测试照样绿。
+                let disposition: Option<String> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT expression_disposition FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(replay.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("read expression_disposition");
+                assert_eq!(
+                    disposition.as_deref(),
+                    Some("impulse_spoken"),
+                    "落库的拼写是契约；变了要连读者一起改"
+                );
+
+                // **"没有读数"必须以 NULL 落库，不能悄悄变成 `no_impulse`。**
+                // 两者混在一起，读的时候就会把"这一轮压根没走到表达闸门"
+                // （被注意力门挡下的那绝大多数回合）读成"问过了、她没想接"。
+                let mut unread = replay.clone();
+                unread.policy_version = format!("{}+unread", replay.policy_version);
+                unread.expression_disposition = None;
+                assert_eq!(
+                    append(&pool, now, &unread, None, None)
+                        .await
+                        .expect("append unread"),
+                    1
+                );
+                let unread_stored: Option<String> =
+                    sqlx_core::query_scalar::query_scalar(&format!(
+                        "SELECT expression_disposition FROM {TABLE} WHERE policy_version = $1"
+                    ))
+                    .bind(unread.policy_version.clone())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read unread expression_disposition");
+                assert_eq!(
+                    unread_stored, None,
+                    "没走到闸门的一轮落 NULL——它与 'no_impulse' 不是一件事"
+                );
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(unread.policy_version.clone())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup unread");
 
                 // 保留期 0 = 不清理。
                 assert_eq!(prune(&pool, now, 0).await.expect("prune noop"), 0);

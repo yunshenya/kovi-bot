@@ -385,6 +385,13 @@ jobs:
       # 为什么单独一条：这四条以前**只在本机手工跑过，CI 里一条都没有**——那等于没有网，
       # 改坏 schema、改错保留期、把判定写坏，CI 全绿。它们的建表、落库、保留期、
       # 级联与判定都只在真库上成立，单测看不见，所以必须逐条按名字跑。
+      #
+      # `activity_tests::the_disposition_reading_counts_the_ledger_by_spelling` 是
+      # 冲动处置那一列的**读者**门禁（2026-09-25）：读的是 `expression_disposition`
+      # 四种拼写 + `NULL` 那一格。判错的方式全是静默的——数错一档、或把"没有读数"
+      # 并进"没有冲动"，那一行照样打出来，只是再也答不上"她今天为什么这么安静"。
+      # 它自己建 replay / dialogue / verdict 三张表：干净库上逐条 `--exact` 跑，
+      # 指望"前面某条用例建过表"就是「本地绿、CI 红」的形状。
       # 漏登记 system 正文犯过三次（三段生成式正文、工具轮两段）：后果不是崩溃，
       # 而是请求审计把它算成"没人认领的 system 正文"——假告警，而假告警会让
       # 人不再相信那道门。这条只承诺窄但真的一句：新提的指令常量不会漏登记。
@@ -399,6 +406,7 @@ jobs:
           for test in \
             yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out \
             yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window \
+            yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling \
             yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory \
             yunxi::memory_store::tests::planted_facts_survive_high_importance_distractors \
             yunxi::hygiene_verifiers::tests::the_hygiene_gates_follow_the_data_and_record_their_verdicts \

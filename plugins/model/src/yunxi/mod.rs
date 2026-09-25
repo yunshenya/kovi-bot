@@ -1790,15 +1790,43 @@ pub(crate) struct ActivitySnapshot {
     pub(crate) samples: i64,
     /// 窗口内"问不出去"的门禁判定条数（安静期不算）。
     pub(crate) gates_unavailable: i64,
+    /// **冲动处置的四分类**（走到表达闸门的那些轮各占多少）。
+    ///
+    /// `turns` 与这四个数**不是同一个分母**：只有走到表达闸门的轮才有这一列，
+    /// 其余（注意力门先挡下的 `observe_only` / `ignore`，以及判定之前就被拦下的）
+    /// 落 `NULL`，也就是 `disposition_absent`。放在同一行里报，是为了让人
+    /// **一眼看见分母差多少**——`turns=946` 而四类加起来 195 是正常的，
+    /// 不是丢数据。
+    pub(crate) no_impulse: i64,
+    /// 有冲动，被风险压住。
+    pub(crate) silenced: i64,
+    /// 有冲动、也该说，但不是现在（会落成一件未结之事）。
+    pub(crate) waited: i64,
+    /// 有冲动，而且说了。
+    pub(crate) spoken: i64,
+    /// **没有读数**的那一轮数（`NULL`：压根没走到表达闸门，或老行）。
+    pub(crate) disposition_absent: i64,
 }
 
 impl ActivitySnapshot {
     /// 一行人读摘要。
     #[must_use]
     pub(crate) fn describe(&self, window_days: i64) -> String {
+        let disposition = self.no_impulse + self.silenced + self.waited + self.spoken;
         format!(
-            "她的近况（近 {window_days} 天）：回合 {}（说了 {} / 沉默 {}）、语料 {} 条、门禁问不出去 {} 条",
-            self.turns, self.spoke, self.silent, self.samples, self.gates_unavailable
+            "她的近况（近 {window_days} 天）：回合 {}（说了 {} / 沉默 {}）、语料 {} 条、门禁问不出去 {} 条；\
+             冲动处置（走到表达闸门的 {disposition} 轮）：没冲动 {} / 压住 {} / 推后 {} / 说出口 {}，\
+             另有 {} 轮没走到闸门（没有读数）",
+            self.turns,
+            self.spoke,
+            self.silent,
+            self.samples,
+            self.gates_unavailable,
+            self.no_impulse,
+            self.silenced,
+            self.waited,
+            self.spoken,
+            self.disposition_absent,
         )
     }
 
@@ -1904,6 +1932,20 @@ pub(crate) async fn activity_snapshot(window_days: i64) -> Result<ActivitySnapsh
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
+    activity_snapshot_of(pool, chrono::Utc::now(), window_days)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 近况读数本体：**池从外面传**（与 `eval_metrics::read` 同一形状）。
+///
+/// 抽出来是为了让这一格能被真库用例钉住——`pool_ref()` 是进程级全局，
+/// 焊死在函数里的话，用例只能靠"生产进程恰好连着库"才跑得到，那种网等于没有。
+async fn activity_snapshot_of(
+    pool: &sqlx_postgres::PgPool,
+    now: chrono::DateTime<chrono::Utc>,
+    window_days: i64,
+) -> Result<ActivitySnapshot, sqlx_core::error::Error> {
     use sqlx_core::row::Row;
     let row = sqlx_core::query::query(&format!(
         "SELECT
@@ -1915,21 +1957,41 @@ pub(crate) async fn activity_snapshot(window_days: i64) -> Result<ActivitySnapsh
             (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples,
             (SELECT COUNT(*) FROM {verdicts}
               WHERE occurred_at >= $1 AND verdict = 'inconclusive'
-                AND cause = 'unavailable') AS gates_unavailable",
+                AND cause = 'unavailable') AS gates_unavailable,
+            -- **冲动处置的四分类**（那一列的唯一读者）。
+            --
+            -- 只数走到表达闸门的那些轮：`expression_disposition IS NULL` 单独报，
+            -- 因为「没有读数」与「没有冲动」是两件事（见 `replay_store` 那一列的说明）。
+            -- 不把四类并成「有冲动 / 没冲动」两格：`silenced` 与 `waited` 在外人看来
+            -- 都是「她没说话」，而成因不同——那正是这一列存在的理由。
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND expression_disposition = 'no_impulse') AS no_impulse,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND expression_disposition = 'impulse_silenced') AS silenced,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND expression_disposition = 'impulse_waited') AS waited,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND expression_disposition = 'impulse_spoken') AS spoken,
+            (SELECT COUNT(*) FROM {replays}
+              WHERE occurred_at >= $1 AND expression_disposition IS NULL) AS disposition_absent",
         replays = replay_store::TABLE,
         samples = dialogue_store::TABLE,
         verdicts = verifier_store::TABLE,
     ))
-    .bind(chrono::Utc::now() - chrono::Duration::days(window_days))
+    .bind(now - chrono::Duration::days(window_days))
     .fetch_one(pool)
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     Ok(ActivitySnapshot {
         turns: row.get("turns"),
         spoke: row.get("spoke"),
         silent: row.get("silent"),
         samples: row.get("samples"),
         gates_unavailable: row.get("gates_unavailable"),
+        no_impulse: row.get("no_impulse"),
+        silenced: row.get("silenced"),
+        waited: row.get("waited"),
+        spoken: row.get("spoken"),
+        disposition_absent: row.get("disposition_absent"),
     })
 }
 
@@ -2317,6 +2379,7 @@ mod activity_tests {
             silent: 31,
             samples: 0,
             gates_unavailable: 0,
+            ..ActivitySnapshot::default()
         };
         assert!(
             quiet.headline().is_some(),
@@ -2345,11 +2408,178 @@ mod activity_tests {
             silent: 9,
             samples: 3,
             gates_unavailable: 1,
+            ..ActivitySnapshot::default()
         };
         let text = snapshot.describe(7);
         for needle in ["近 7 天", "12", "3", "9", "1"] {
             assert!(text.contains(needle), "摘要里少了 {needle}：{text}");
         }
+    }
+
+    /// **冲动处置那一列在这一行里必须真的被读出来，四类分开、分母写清。**
+    ///
+    /// 这一列此前是"算得出来但零读者"：Core 一直算得出无冲动 / 压住 / 推后 /
+    /// 说出口，却没写进任何账本、也没有任何报告看过它。补上读者之后，这一行是
+    /// 它唯一的出口——**只写不读等于没写**，所以渲染本身也要有网：
+    /// 四类不许合并（`silenced` 与 `waited` 在外人看来都是"没说话"，
+    /// 成因不同正是这一列存在的理由），"没有读数"那格不许省（它是分母的边界）。
+    #[test]
+    fn the_summary_reads_every_impulse_disposition_separately() {
+        let snapshot = ActivitySnapshot {
+            turns: 946,
+            spoke: 12,
+            silent: 300,
+            no_impulse: 120,
+            silenced: 40,
+            waited: 23,
+            spoken: 12,
+            disposition_absent: 751,
+            ..ActivitySnapshot::default()
+        };
+        let text = snapshot.describe(7);
+        assert!(
+            text.contains("冲动处置") && text.contains("没冲动 120"),
+            "四分类要出现在这一行里：{text}"
+        );
+        for needle in ["压住 40", "推后 23", "说出口 12", "另有 751 轮没走到闸门"] {
+            assert!(text.contains(needle), "摘要里少了 {needle}：{text}");
+        }
+        // **分母要写出来**：四类加起来是走到闸门的轮数，不是全部回合。
+        // 少了这一句，946 与 195 两个数字并排会出现"数据丢了"的错觉。
+        assert!(
+            text.contains("走到表达闸门的 195 轮"),
+            "四分类的分母要写清：{text}"
+        );
+    }
+
+    /// **读数真的来自账本**（真库）：四种拼写各数各的，`NULL` 单独数。
+    ///
+    /// 上一条钉的是渲染，这一条钉的是 SQL——把这四个 `expression_disposition = '…'`
+    /// 换成任何别的列（或把 `IS NULL` 那一格去掉），数字就会错，而**错的方式是
+    /// 静默的**：那一行照样打出来，只是答不上"她为什么没说话"。
+    ///
+    /// 走的是生产那一条路：`replay_store::append` 落库（绑参，不是拼字面量），
+    /// 再由 `activity_snapshot_of` 读回来。判据全部写成**增量**——这个库是共享的，
+    /// 别的用例的行也在同一个窗口里，绝对值不可比。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn the_disposition_reading_counts_the_ledger_by_spelling() {
+        use super::{
+            activity_snapshot_of, db_test_serial, dialogue_store, replay_store, verifier_store,
+        };
+        use chrono::Utc;
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::{
+            DETERMINISTIC_PROPENSITY, ImpulseDisposition, REPLAY_POLICY_VERSION, TurnReplay,
+        };
+
+        // 与其它真库用例共用同一把进程级锁：这一条读的是**全表窗口**，
+        // 而别的用例正在往同一张表里写。
+        let _serial = db_test_serial();
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                // **三张表都要自己建**：这一条读的是整份近况（回合 / 语料 / 门禁），
+                // 而 CI 与本机那套都用干净库、逐条 `--exact` 跑——指望"前面某条用例
+                // 已经建过表"就是 AGENTS §1.0 记的那个「本地绿、CI 红」的形状
+                // （2026-09-25 实测：干净库上先红在
+                // `relation "yunxi_dialogue_samples" does not exist`）。
+                replay_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize replays");
+                dialogue_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize dialogue samples");
+                verifier_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize verifier verdicts");
+
+                let now = Utc::now();
+                let before = activity_snapshot_of(&pool, now, 7)
+                    .await
+                    .expect("read before");
+
+                // 五种落法：四类读数 + **一条没有读数**（`None` ⇒ NULL）。
+                //
+                // **每类的条数刻意各不相同**（2/3/5/7/1）：各写一条的话，
+                // 把某一档的过滤条件改到另一档上，两边的增量都还是 1，这条用例
+                // 照样绿——变异验证实测抓到过这个形状（2026-09-25，m6）。
+                // 条数不同，串档才会露出数字不对。
+                let tag = format!(
+                    "{REPLAY_POLICY_VERSION}+activity-{}",
+                    uuid::Uuid::new_v4().simple()
+                );
+                let cases = [
+                    ("none", None, 2),
+                    ("no-impulse", Some(ImpulseDisposition::NoImpulse), 3),
+                    ("silenced", Some(ImpulseDisposition::Silenced), 5),
+                    ("waited", Some(ImpulseDisposition::Waited), 7),
+                    ("spoken", Some(ImpulseDisposition::Spoken), 11),
+                ];
+                let mut seeded = 0;
+                for (suffix, disposition, count) in cases {
+                    for index in 0..count {
+                        let replay = TurnReplay {
+                            policy_version: format!("{tag}-{suffix}-{index}"),
+                            propensity: DETERMINISTIC_PROPENSITY,
+                            action_set: vec!["silent".to_owned()],
+                            // **不用 'speak'**：这张表在共享库里，而语料门禁会数
+                            // "窗口里有 speak 回合却没有语料"。这一条与语料无关。
+                            chosen_action: "silent".to_owned(),
+                            event_type: "message_received".to_owned(),
+                            scope_kind: "conversation".to_owned(),
+                            priority: "normal".to_owned(),
+                            attention: "attend".to_owned(),
+                            attention_reason: "addressed_to_agent".to_owned(),
+                            salience: 70,
+                            state_delta: String::new(),
+                            delivered: false,
+                            action_results: 0,
+                            expression_disposition: disposition,
+                        };
+                        assert_eq!(
+                            replay_store::append(&pool, now, &replay, None, None)
+                                .await
+                                .expect("append"),
+                            1
+                        );
+                        seeded += 1;
+                    }
+                }
+
+                let after = activity_snapshot_of(&pool, now, 7)
+                    .await
+                    .expect("read after");
+                assert_eq!(after.turns - before.turns, seeded, "每一行都落在窗口里");
+                assert_eq!(after.no_impulse - before.no_impulse, 3, "没冲动那一格");
+                assert_eq!(after.silenced - before.silenced, 5, "压住那一格");
+                assert_eq!(after.waited - before.waited, 7, "推后那一格");
+                assert_eq!(after.spoken - before.spoken, 11, "说出口那一格");
+                assert_eq!(
+                    after.disposition_absent - before.disposition_absent,
+                    2,
+                    "没走到闸门的那一轮必须落进「没有读数」，不能算进任何一类"
+                );
+
+                // 读数要真的走到人读的那一行上（数字对不对与打不打得出来是两件事）。
+                let text = after.describe(7);
+                assert!(text.contains("冲动处置"), "{text}");
+
+                // **用完就删**（与 `replay_store` 那条同一条纪律）：这一行会一直
+                // 留在共享库里，落在别的用例的窗口里。
+                query("DELETE FROM yunxi_turn_replays WHERE policy_version LIKE $1")
+                    .bind(format!("{tag}-%"))
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            });
     }
 }
 

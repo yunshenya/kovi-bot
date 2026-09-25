@@ -619,6 +619,7 @@ async fn observe(
                     false,
                     0,
                     &state_transitions,
+                    observation.expression_disposition,
                 );
                 TurnReport {
                     outcome: TurnOutcome::Planned {
@@ -748,6 +749,7 @@ fn planned_report(
         !delivered_replies.is_empty(),
         actions.len(),
         &state_transitions,
+        observation.expression_disposition,
     );
     TurnReport {
         outcome: TurnOutcome::Planned {
@@ -1500,6 +1502,17 @@ mod tests {
             "有动作结算就该有计数：{}",
             replay.action_results
         );
+        // **冲动处置必须随报告出来，而且要是判定的那一份。**
+        //
+        // 这一轮的判据是"她说了话、而且冲动过了阈值"，所以读数只能是 `Spoken`。
+        // 钉具体值而不是 `is_some()`：后者放得过"永远写同一个错值"——
+        // 而这一列的全部价值就在于四分类各自说得清（`silenced` 与 `waited`
+        // 在外人看来都是"她没说话"）。
+        assert_eq!(
+            replay.expression_disposition,
+            Some(crate::ImpulseDisposition::Spoken),
+            "走到表达闸门、又真的说出口的一轮，读数必须是 impulse_spoken"
+        );
     }
 
     #[test]
@@ -1857,6 +1870,17 @@ mod tests {
             [TurnOutcome::Planned { .. }]
         ));
         assert_eq!(observer.turn_ends, 1);
+        // **没有规划器就没有表达闸门，也就没有冲动读数。** 这一格必须是 `None`
+        // 而不是某个默认取值：落库时它是 SQL `NULL`，读的人据此知道
+        // 「这一轮没问过她」——把它写成 `no_impulse` 就是把"没问过"读成
+        // "问过了、她没想接"，而那正是这一列最容易骗人的地方。
+        let replay = observer.replays[0]
+            .as_ref()
+            .expect("只观察的宿主也照样记一条回放（缺席本身是训练数据）");
+        assert_eq!(
+            replay.expression_disposition, None,
+            "没走到表达闸门的一轮不带读数"
+        );
     }
 
     /// **主动接触的投递结局分两种，而且分得对。**

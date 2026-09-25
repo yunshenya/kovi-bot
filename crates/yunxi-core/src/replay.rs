@@ -21,6 +21,7 @@
 //! [`TurnReport`]: crate::platform::driver::TurnReport
 
 use crate::EventScope;
+use crate::expression::ImpulseDisposition;
 use crate::runtime::RuntimeObservation;
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,13 @@ pub struct TurnReplay {
     pub delivered: bool,
     /// 动作结算条数（工具调用、投递等）。
     pub action_results: u16,
+    /// **这一轮的冲动处置**（[`ImpulseDisposition`] 的稳定拼写）。
+    ///
+    /// `None` = **这一轮没走到表达闸门**（注意力门先挡下、事件类型不是表达机会，
+    /// 或判定之前就被拦下）。它与"没有冲动"（`no_impulse`）是两件事：后者问过了、
+    /// 她压根没想接；前者**没问过**。宿主落库时把 `None` 写成 SQL `NULL`，
+    /// 读的时候记着两者不可互换。
+    pub expression_disposition: Option<ImpulseDisposition>,
 }
 
 impl TurnReplay {
@@ -102,6 +110,12 @@ impl TurnReplay {
     ///
     /// 入参刻意保持"都是当轮现成的值"：不额外做推断，也不回读状态——
     /// 记录一旦开始解释自己，就会与当时的真实输入漂开。
+    ///
+    /// `expression_disposition` 同理**必须显式传**：它是在表达闸门那一处当场从
+    /// [`crate::ExpressionAssessment::disposition`] 取出的读数，已经挂在
+    /// [`RuntimeObservation::expression_disposition`] 上。在这里自己重算判据
+    /// 会需要判定本身与参数表（两者都不在作用域里），换来的只会是第二份会分叉的
+    /// 判据——那正是上面那句禁止的形状。
     #[must_use]
     pub fn planned(
         observation: &RuntimeObservation,
@@ -109,6 +123,7 @@ impl TurnReplay {
         delivered: bool,
         action_results: usize,
         state_transitions: &[String],
+        expression_disposition: Option<ImpulseDisposition>,
     ) -> Self {
         Self {
             policy_version: REPLAY_POLICY_VERSION.to_owned(),
@@ -125,6 +140,7 @@ impl TurnReplay {
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),
+            expression_disposition,
         }
     }
 }
@@ -157,7 +173,7 @@ mod tests {
     use crate::runtime::RuntimeObservation;
     use crate::{
         AttentionDisposition, AttentionReason, AttentionResult, ConversationId, EventId,
-        EventPriority, EventScope, EventType, RuntimeStageTrace, StateUpdate,
+        EventPriority, EventScope, EventType, ImpulseDisposition, RuntimeStageTrace, StateUpdate,
     };
 
     fn observation() -> RuntimeObservation {
@@ -182,6 +198,9 @@ mod tests {
                 evicted_conversation: None,
             },
             stages: RuntimeStageTrace::default(),
+            // 夹具按"这一轮还没走到表达闸门"建：**没有读数**是绝大多数回合的真相
+            // （注意力门先挡下），把它默认成"没有冲动"会把两件事混成一件。
+            expression_disposition: None,
         }
     }
 
@@ -193,7 +212,14 @@ mod tests {
     fn replay_records_the_decision_with_stable_labels() {
         let observation = observation();
         let transitions = vec!["affect.valence += 0.1".to_owned()];
-        let replay = TurnReplay::planned(&observation, ReplayAction::Speak, true, 2, &transitions);
+        let replay = TurnReplay::planned(
+            &observation,
+            ReplayAction::Speak,
+            true,
+            2,
+            &transitions,
+            Some(ImpulseDisposition::Spoken),
+        );
 
         assert_eq!(replay.chosen_action, "speak");
         assert_eq!(replay.action_set, vec!["speak".to_owned()]);
@@ -207,6 +233,12 @@ mod tests {
         assert_eq!(replay.action_results, 2);
         assert_eq!(replay.propensity, super::DETERMINISTIC_PROPENSITY);
         assert_eq!(replay.policy_version, super::REPLAY_POLICY_VERSION);
+        // **显式入参真的落进字段**：它是运维侧"她为什么没说话"的那一列。
+        assert_eq!(
+            replay.expression_disposition,
+            Some(ImpulseDisposition::Spoken)
+        );
+        assert_eq!(ImpulseDisposition::Spoken.as_str(), "impulse_spoken");
 
         // 四种决策标签的拼写是契约的一部分。
         assert_eq!(ReplayAction::Speak.as_str(), "speak");
@@ -219,11 +251,14 @@ mod tests {
     /// （表达头要学的正是"这一轮该不该说"）。
     #[test]
     fn a_silent_turn_is_recorded_not_dropped() {
-        let replay = TurnReplay::planned(&observation(), ReplayAction::Silent, false, 0, &[]);
+        let replay = TurnReplay::planned(&observation(), ReplayAction::Silent, false, 0, &[], None);
         assert_eq!(replay.chosen_action, "silent");
         assert!(!replay.delivered);
         assert_eq!(replay.action_results, 0);
         assert!(replay.state_delta.is_empty());
+        // **"没走到闸门"与"没有冲动"必须是两个值。** 传 `None` 就该落 `None`；
+        // 把它悄悄补成 `NoImpulse`，读的人会把"没问过"读成"问过了、她没想接"。
+        assert_eq!(replay.expression_disposition, None);
     }
 
     /// 四个作用域种类各有拼写（穷举 `match`，加一个作用域会编译不过）。

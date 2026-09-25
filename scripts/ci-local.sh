@@ -137,6 +137,7 @@ else
   yunxi::relation_store::tests::postgres_relation_store_reads_optional_state
   yunxi::wire_audit::tests::wire_audit_rows_round_trip_and_age_out
   yunxi::replay_store::tests::replay_rows_round_trip_and_respect_the_retention_window
+  yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling
   yunxi::memory_store::tests::recall_log_round_trips_and_cascades_with_the_memory
   health_check::tests::the_health_window_expression_resolves_with_a_bound_parameter
   yunxi::release_gate::tests::the_release_gate_only_blocks_on_real_failures
