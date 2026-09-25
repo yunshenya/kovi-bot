@@ -407,7 +407,9 @@ scripts/verify-task-entries.sh 7
 
 ## 9. 提交清单（本次评审会话，基线 `f6626d1`）
 
-共 **24** 个提交，全部在 CI 全绿后独立提交（`scripts/ci-local.sh` = 12 组步骤 + 54 条真库门禁）。
+共 **37** 个提交（**代码 21 个**、评审记录与更正 16 个），
+每一个都在 `scripts/ci-local.sh` 全绿后独立提交（12 组步骤 + **55** 条真库门禁
+——本次会话从 52 条涨到 55 条，新增的三条都是给「已经漏到过生产」的格子补的网）。
 
 | # | commit | 内容 |
 |---|---|---|
@@ -435,98 +437,33 @@ scripts/verify-task-entries.sh 7
 | 22 | `f5c632e` | docs: 剩余项按「能不能真的发生」重排——真正活着的只有两条 |
 | 23 | `bb093be` | docs: 把 D（排空路径绕过群节奏闸）查实——claim 成立，配对是现成的，只剩一处产品口径 |
 | 24 | `0293ea0` | docs: D 的口径已定，并记一条否定性结论——reply_expected=false 不是「不要回」 |
+| 25 | `eca82c6` | docs: 评审记录补提交清单（24 个提交，含基线），闭掉最后一项交付要求 |
+| 26 | `73ebc63` | 修：排空路径绕过群节奏闸——排队释放时可能连着刷屏 |
+| 27 | `a4755ad` | docs: D 标记为已修（第九轮 73ebc63），并补实施落点、三处变异与「没验到的」 |
+| 28 | `35ff232` | 修：把「她不说话了」从一天一次提前到五分钟一次（便宜代理） |
+| 29 | `98ae97b` | 修：配置页把 [[tools.mcp_servers]].env 的密钥回显成明文（两头都断） |
+| 30 | `328bda7` | 修：打码与还原不对称会把 `********` 当成 API key 写进磁盘（上一条的连带） |
+| 31 | `87712a6` | 修：上一轮那条健康读数在真机上每 5 分钟报一次假错（make_interval + bigint 绑参） |
+| 32 | `42ea40c` | 补网：「绑参与字面量不等价」这一格——它昨天真的漏到过生产 |
+| 33 | `8060e70` | 删：一份没人读的"第二份门限"（`SelfEfficacyEvidence::is_notable`） |
+| 34 | `27a8e42` | 接：TurnGate 那三个只写不读的计数器（`#turn-gate-status` 现在打出来了） |
+| 35 | `86222ea` | docs: ImpulseDisposition 那一列的动工计划（含一个改变形状的发现） |
+| 36 | `66b3965` | docs: 补上 ImpulseDisposition 真正的构造入口与它带的约束（planned() 的第 6 个入参 + 两个调用点） |
+| 37 | `3b7eca8` | docs: 查实 driver.rs 两个构造点都拿不到 Assessment/参数表——这件比原计划大，要先过模块边界 |
 
-> 其中**代码提交 11 个**（其余是评审记录与更正）。每一次修复的变异验证结果都写在各条提交信息里；
-> 两次「我自己写错、又被变异或全量跑抓回来」的记录（假测试、偶发红、跨天归因）也都留在提交信息与本文里，没有抹掉。
+### 推送与远端 CI
 
-### 3.4 J 的最后一格：`ImpulseDisposition` 接真读者（口径已定，实施未做）
+```text
+git push origin main
+   f6626d1..3b7eca8  main -> main        # 一次干净的快进
 
-用户 2026-09-25 定：**写进回合回放那一行（多一列）**。下面是动手前查到的三处锚点
-与一个**改变形状的发现**。
-
-#### 一个改变形状的发现：它不能在宿主侧算
-
-回放的写入点是 `bridge.rs:4650` 的 `record_turn_replay(event.id(), replay)`，
-那里**只有 `report.replay`**——`Assessment` 与 `CognitiveParameters` 都不在作用域里，
-而 `disposition(&self, params: CognitiveParameters)` 两个都要。
-
-⇒ 正确的落点是 **core 侧构造 `TurnReplay` 的那一处**（先把字段加进
-`crates/yunxi-core/src/replay.rs` 的 `TurnReplay`，在那儿算好），宿主只负责多写一列。
-**这不是一次宿主侧补丁，是一次跨 crate 的字段贯通。**
-
-#### 三处锚点（都已核过）
-
-| 落点 | 位置 | 现状 |
-|---|---|---|
-| 列迁移 | `plugins/model/src/yunxi/replay_store.rs:92` `COLUMN_MIGRATIONS: [&str; 5]` | 现成的幂等机制（`ALTER TABLE … ADD COLUMN IF NOT EXISTS`），加第 6 条即可，数组长度 5 → 6 |
-| 值 | `crates/yunxi-core/src/replay.rs:71` 的 `TurnReplay` + 它的构造处 | 要加字段并在构造时用 `Assessment::disposition(params)` 填 |
-| 写入 | `plugins/model/src/yunxi/mod.rs:1958` `record_turn_replay` → `replay_store::append` | 多传一列 |
-
-#### 还没定的一件事：**谁来读**
-
-口径定的是"多一列"，但只写不读会**新造一个 J 类项**。所以这一列必须同时有读者，
-候选（按自然程度排序）：
-
-1. 与 `chosen_action` 同处的那份报告（`#turn-gate-status` 或 `#情境` 那一类）；
-2. `eval_metrics` 的一条基线（例如"有冲动但被压住的比例"）；
-3. 只在真库用例里读——**不算读者**，那只是自证。
-
-**下一轮开工时先定这一个，再动列。** 否则就是把"接线"做成了"多一根没人看的线"。
-
-#### 为什么这一轮停在这里
-
-一次跨 crate 的字段贯通 + 列迁移 + 写入点 + 读者 + 真库用例 + CI 接线，
-是本轮余量之外的一件完整工作。按前几轮那条已经写进报告的原则——
-**在持久化格式上做半个改动，比不做更糟**——所以只留下这份带锚点的计划，
-不动代码。
-
-#### 真正的入口与它带着的一条约束（2026-09-25 补）
-
-值不是随手 new 出来的，只有一个构造入口：
-
-```rust
-// crates/yunxi-core/src/replay.rs:108
-pub fn planned(
-    observation: &RuntimeObservation,
-    chosen: ReplayAction,
-    delivered: bool,
-    action_results: usize,
-    state_transitions: &[String],
-) -> Self
+GitHub Actions run 36138159792（push · 3b7eca8）
+  ✓ Dependencies and secrets      41s
+  ✓ Format, lint, and test        17m29s
 ```
 
-**它的文档就是那条约束**：
+推送前按 AGENTS §6 核对过三件事：`origin/main..HEAD` 里的提交**全部**是本次会话的、
+远端没有本地缺的提交（纯快进）、改动里没有敏感文件。
 
-> 入参刻意保持「都是当轮现成的值」：不额外做推断，也不回读状态——
-> 记录一旦开始解释自己，就会与当时的真实输入漂开。
-
-也就是说，把 `disposition` 塞进来**必须是一个显式入参**（第 6 个），
-不能在里面自己重算判据——那正是那句文档禁止的形状，
-也正是本项目反复记过的"两份实现迟早漂开"。
-
-调用点只有两个，都在同一个文件里：`crates/yunxi-core/src/platform/driver.rs:616`
-与 `:745`。**动手前要先确认那两处 `Assessment` 与 `CognitiveParameters` 在不在作用域**；
-不在的话，得先把它们传到那儿——那才是这件事真正的工作量所在。
-
-⇒ 完整清单是 **6 处**：`TurnReplay` 字段 / `planned` 加参 / 2 个调用点 /
-`COLUMN_MIGRATIONS` 5→6 + 写入 + 读出 / 读者 / 真库用例 + CI 接线。
-**这是一个独立工作单元，不适合塞进任何一轮的尾巴。**
-
-#### 决定性的一条：两个构造点都拿不到判据（2026-09-25 查实）
-
-`crates/yunxi-core/src/platform/driver.rs` **整个文件里没有 `assessment`、
-也没有 `CognitiveParameters`**（grep 零命中）。两个构造点
-（`:616` 的"宿主没有规划器"分支、`:745` 的正常分支）都只拿得到
-`RuntimeObservation` + `state_transitions` + 投递结果。
-
-⇒ **`disposition` 不是"在 driver 里多传一个参数"，而是要先把
-`Assessment`（或它算出的 disposition）从 Runtime 贯到 platform driver**。
-那是一道**模块边界**，不是一次加参。
-
-这改变了工作量估计：原计划写"动手前先确认两处在不在作用域"，
-答案是**不在**；真正的第一步是**在 `RuntimeObservation`（或等价的报告结构）里
-先有一个能带过去的字段**，而那要动 Runtime→driver 那条交接路径。
-
-⇒ **所以正确的顺序是**：读者 → 交接字段（Runtime → driver）→ `TurnReplay` 字段 →
-`planned()` 第 6 个入参 → 列迁移 + 写入 + 读出 → 真库用例 + CI。
-**六步里前两步都在模块边界上，这一件不适合塞进任何一轮的尾巴。**
+**生产跑的是最后一次代码提交 `27a8e42`**；它之后的提交只改本文件，
+所以没有为它们重启服务（线上与远端相差 3 个纯文档提交）。
