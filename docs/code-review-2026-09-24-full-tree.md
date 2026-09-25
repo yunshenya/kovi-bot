@@ -467,3 +467,43 @@ GitHub Actions run 36138159792（push · 3b7eca8）
 
 **生产跑的是最后一次代码提交 `27a8e42`**；它之后的提交只改本文件，
 所以没有为它们重启服务（线上与远端相差 3 个纯文档提交）。
+
+#### 边界打通了：捕获点在生产上只有两个，而且就在 runtime 里（2026-09-25 查实）
+
+顺着 `Assessment` 反查，链路是清楚的：
+
+```
+ExpressionAssessor::assess(input, verdict) -> ExpressionAssessment   // expression.rs:439
+  ├─ impulse  = impulse_of(...)
+  ├─ decision = executive::decision::decide(input, &impulse, verdict, params, ...)
+  └─ 返回的 ExpressionAssessment **自带** disposition(&self, params)  // expression.rs:350
+```
+
+也就是说**判据不用重算**——`ExpressionAssessment::disposition(params)` 就是那四分类，
+而它需要的两样东西在 `assess` 里刚刚同时存在过。
+
+生产上的调用点只有两个，**都在 runtime 里**：
+
+| 调用点 | 位置 |
+|---|---|
+| `crates/yunxi-core/src/runtime/mod.rs:2209` | `let assessment = self.expression.assess(...)` |
+| `crates/yunxi-core/src/runtime/mod.rs:2332` | 同上（另一条分支） |
+
+（另外两处 `16676` / `18787` 是测试；`proactive.rs:1004/1060` 是主动开口那条独立路径。）
+
+⇒ **`RuntimeObservation` 的构造点 `runtime/mod.rs:3595` 与这两个捕获点同在一个模块**，
+所以"跨模块边界"这道坎比我上一轮估计的小：不需要新增交接字段穿过 crate，
+只要在这两处拿到 `assessment` 后算一次 `disposition`，再让它随这一轮的报告走到
+`:3595` 那个 observation（`report` 已经贯通了这条路径——`replay` 就是从那儿取的）。
+
+**修正后的落点清单（7 处 → 实际 5 处）**：
+
+1. `runtime/mod.rs:2209` / `:2332` —— 捕获 `assessment.disposition(params)`；
+2. 把它带进这一轮的 `TurnReport`（与 `replay` 同一趟）；
+3. `crates/yunxi-core/src/replay.rs:71` 的 `TurnReplay` 加字段（`planned()` 第 6 个入参，
+   文档要求显式传参、不许在里面重算）；
+4. `plugins/model/src/yunxi/replay_store.rs:92` 的 `COLUMN_MIGRATIONS` 5→6 + 写入；
+5. 读者（建议与 `chosen_action` 同处的那份报告）+ 真库用例 + CI 接线。
+
+—— 前四步全在 core 侧，且都有现成的路径可搭；**这一件现在是"照单子做"，
+不再有未知的架构障碍。**
