@@ -479,3 +479,35 @@ scripts/verify-task-entries.sh 7
 是本轮余量之外的一件完整工作。按前几轮那条已经写进报告的原则——
 **在持久化格式上做半个改动，比不做更糟**——所以只留下这份带锚点的计划，
 不动代码。
+
+#### 真正的入口与它带着的一条约束（2026-09-25 补）
+
+值不是随手 new 出来的，只有一个构造入口：
+
+```rust
+// crates/yunxi-core/src/replay.rs:108
+pub fn planned(
+    observation: &RuntimeObservation,
+    chosen: ReplayAction,
+    delivered: bool,
+    action_results: usize,
+    state_transitions: &[String],
+) -> Self
+```
+
+**它的文档就是那条约束**：
+
+> 入参刻意保持「都是当轮现成的值」：不额外做推断，也不回读状态——
+> 记录一旦开始解释自己，就会与当时的真实输入漂开。
+
+也就是说，把 `disposition` 塞进来**必须是一个显式入参**（第 6 个），
+不能在里面自己重算判据——那正是那句文档禁止的形状，
+也正是本项目反复记过的"两份实现迟早漂开"。
+
+调用点只有两个，都在同一个文件里：`crates/yunxi-core/src/platform/driver.rs:616`
+与 `:745`。**动手前要先确认那两处 `Assessment` 与 `CognitiveParameters` 在不在作用域**；
+不在的话，得先把它们传到那儿——那才是这件事真正的工作量所在。
+
+⇒ 完整清单是 **6 处**：`TurnReplay` 字段 / `planned` 加参 / 2 个调用点 /
+`COLUMN_MIGRATIONS` 5→6 + 写入 + 读出 / 读者 / 真库用例 + CI 接线。
+**这是一个独立工作单元，不适合塞进任何一轮的尾巴。**
