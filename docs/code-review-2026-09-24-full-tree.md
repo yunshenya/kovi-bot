@@ -507,3 +507,27 @@ ExpressionAssessor::assess(input, verdict) -> ExpressionAssessment   // expressi
 
 —— 前四步全在 core 侧，且都有现成的路径可搭；**这一件现在是"照单子做"，
 不再有未知的架构障碍。**
+
+#### 最后一跳：`assessment` 在哪儿被消费（2026-09-25 再查实）
+
+两个捕获点上，`assessment` 算完立刻交给同一个消费者：
+
+```rust
+// runtime/mod.rs:2209（入站那条路）
+let assessment = self.expression.assess(&ExpressionInput { .. }, verdict);
+Some(ExpressionGate::Assessed(
+    self.finish_expression_pass(event, attention, input, assessment, now),   // :2239-2241
+))
+```
+
+`finish_expression_pass` 返回的就是这一轮的"表达闸门结论"，而
+`RuntimeObservation`（`:3595`）是在**处理这个事件的另一个函数**里造的。
+
+⇒ 所以携带动线是：**捕获点（2209/2332）→ `finish_expression_pass` 的返回
+→ 这一轮的处理结果 → `:3595` 的 `RuntimeObservation`**。
+`params` 在捕获点现成（`self.expression.parameters()`）。
+
+**没有未知的障碍了**，只剩"沿着这条既有的返回链把一个 `u8`/枚举带过去"。
+下一轮开工的唯一注意点是：这条链上任何一处 `..Default::default()` 或重建
+`RuntimeObservation` 的地方（例如 `replay.rs:163` 的测试夹具）都要跟着补字段，
+编译器会逐个指出来。
