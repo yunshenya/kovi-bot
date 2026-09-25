@@ -511,3 +511,22 @@ pub fn planned(
 ⇒ 完整清单是 **6 处**：`TurnReplay` 字段 / `planned` 加参 / 2 个调用点 /
 `COLUMN_MIGRATIONS` 5→6 + 写入 + 读出 / 读者 / 真库用例 + CI 接线。
 **这是一个独立工作单元，不适合塞进任何一轮的尾巴。**
+
+#### 决定性的一条：两个构造点都拿不到判据（2026-09-25 查实）
+
+`crates/yunxi-core/src/platform/driver.rs` **整个文件里没有 `assessment`、
+也没有 `CognitiveParameters`**（grep 零命中）。两个构造点
+（`:616` 的"宿主没有规划器"分支、`:745` 的正常分支）都只拿得到
+`RuntimeObservation` + `state_transitions` + 投递结果。
+
+⇒ **`disposition` 不是"在 driver 里多传一个参数"，而是要先把
+`Assessment`（或它算出的 disposition）从 Runtime 贯到 platform driver**。
+那是一道**模块边界**，不是一次加参。
+
+这改变了工作量估计：原计划写"动手前先确认两处在不在作用域"，
+答案是**不在**；真正的第一步是**在 `RuntimeObservation`（或等价的报告结构）里
+先有一个能带过去的字段**，而那要动 Runtime→driver 那条交接路径。
+
+⇒ **所以正确的顺序是**：读者 → 交接字段（Runtime → driver）→ `TurnReplay` 字段 →
+`planned()` 第 6 个入参 → 列迁移 + 写入 + 读出 → 真库用例 + CI。
+**六步里前两步都在模块边界上，这一件不适合塞进任何一轮的尾巴。**
