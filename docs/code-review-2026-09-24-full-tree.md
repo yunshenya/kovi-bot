@@ -220,10 +220,28 @@ let reply_budget_ok = if !paced_reply_pending || pacing_exempt {
 };
 ```
 
-排空那条路要补的就是这一段（`pending.understanding` 里已经有判「被点名」所需的信息），
-被拒时把这一条降级成观察并按既有格式打一行日志。**没有当场做**，原因是：
-那一段要通读排空路径约一百行（`waiting_room::TurnWatch`、回合标记、admission、
-slot 的归还与确认），而我这一轮的可验证余量不够——**在投递时序上做半个改动，比不做更糟**。
+#### 第八轮把这件事查实了（四个结论，都带出处）
+
+1. **评审那条claim 成立，不是推测**：`plugins/model/src/model/utils.rs` 里
+   `reserve_group_chat_reply_slot` / `release_group_reply_slot` / `reply_budget`
+   **一次都没出现**（grep 零命中），所以 `process_group_reply_claimed` →
+   `process_group_reply_inner` 整条链都不预留。预留只发生在 `group.rs:1112-1131`。
+2. **配对是现成的**：`release_unconfirmed_reply_slot(group_id, slot, replied)`
+   已经写好（`group.rs:2016-2023`，只在 `!replied` 时归还），正常路径在 5 个出口各调一次。
+3. **漏还的代价是有界的**：`VisibleReplySlot` 有 **30 秒 stale 兜底**
+   （`group.rs:120-126` 写着；那段注释还记着 2026-09-14 一次真实事故——
+   一个"只观察没回复"的回合预占名额，把管理员紧接着的点名指令挡了 110 毫秒）。
+   所以即使排空路径漏了归还，也不会把群永久静音。
+4. **唯一还没定的是一处产品口径**：预留被拒时（`slot == None`）该怎么办——
+   把这一条**降级成观察**（队列里的消息就此不再回），还是照回但记一行？
+   前者才真正让节奏闸生效，但它会让一条**本来会回**的排队消息变成不回。
+
+#### 为什么第八轮仍然没有动它
+
+不是因为难，是因为**这一轮的可验证余量已经用在了上面那四条查证上**。
+第 4 条是行为取舍（按 AGENTS §3 要先问）；而剩下三步（取 gap、判管理员、
+预留+归还）虽然机械，却要落在**投递时序**上——在这个位置做半个改动、
+又没法把排空路径端到端跑一遍验证，比不做更糟。下一轮从上面第 1–3 条直接开工。
 
 ## 4. 这一轮反复出现的三种形状
 
