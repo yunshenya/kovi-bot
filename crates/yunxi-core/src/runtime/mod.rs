@@ -187,14 +187,6 @@ pub struct SelfEfficacyEvidence {
     pub stuck_tasks: u32,
 }
 
-impl SelfEfficacyEvidence {
-    /// Whether enough has happened to be worth telling her about herself.
-    #[must_use]
-    pub const fn is_notable(self) -> bool {
-        self.unfinished_tasks >= MIN_UNFINISHED_TASKS_FOR_LIMITATION
-    }
-}
-
 /// How many tasks may end unfinished before it counts as a limit rather than a
 /// bad day.
 pub const MIN_UNFINISHED_TASKS_FOR_LIMITATION: u32 = 3;
@@ -6554,7 +6546,12 @@ mod tests {
             1,
             "a task that spent its whole budget without saying anything counts"
         );
-        assert!(!runtime.self_efficacy_evidence().is_notable());
+        // **这里原来还有一句 `assert!(!…is_notable())`——已随那个方法一起删掉。**
+        // 它是上面那句的同义反复（`1 < 3`），测不出任何东西；而那个方法本身
+        // 生产上一次都没被读到，还把门限写死在 `MIN_UNFINISHED_TASKS_FOR_LIMITATION`
+        // 上——真正的判据在 `mind/self_evidence.rs`，读的是**可配置**的
+        // `tuning.unfinished_tasks_floor`（默认恰好同值）。两份门限迟早会漂开，
+        // 所以留一份可配置的、删掉这份写死的。
     }
 
     /// A task that says something is finished, even if it also called tools.
