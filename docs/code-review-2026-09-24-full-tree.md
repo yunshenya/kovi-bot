@@ -531,3 +531,50 @@ Some(ExpressionGate::Assessed(
 下一轮开工的唯一注意点是：这条链上任何一处 `..Default::default()` 或重建
 `RuntimeObservation` 的地方（例如 `replay.rs:163` 的测试夹具）都要跟着补字段，
 编译器会逐个指出来。
+
+#### 已实施（2026-09-25，代码提交 `8754f6f`）——上面这一节现在是记录，不是计划
+
+五处落点全部落地，**判据只取一处**（`ExpressionAssessment::disposition`，
+Core 是唯一生产者，宿主只落库与渲染）：
+
+| # | 落点 | 实际位置（提交后行号） |
+|---|---|---|
+| 1 | 当场取判据（不重算） | `runtime/mod.rs:2404` `finish_expression_pass` 里 `assessment.disposition(self.expression.parameters())`，装进 `ExpressionPass::disposition` —— 两处捕获点共用这一个出口 |
+| 2 | 挂到这一轮的观察结果 | `runtime/mod.rs:3721` / `:3900`（两条 planner 路径），字段 `RuntimeObservation::expression_disposition`（`:692`） |
+| 3 | 回放记录 | `replay.rs:105` 字段 + `planned()` 第 6 个显式入参；driver 两个调用点 `:622` / `:752` |
+| 4 | 落库 | `replay_store.rs:137` 第 6 条 `ADD COLUMN IF NOT EXISTS expression_disposition TEXT`，接进 `append` 的绑参与读出 |
+| 5 | 读者 | `yunxi/mod.rs:1944` `activity_snapshot_of` 数出四分类 + `NULL` 那一格，渲染在"她的近况"那一行（`:1793` 起） |
+
+**与计划不同的两处（都是实现时才知道的）**：
+
+1. **判据的取出点放在 `finish_expression_pass` 里，不在两个捕获点上各写一遍。**
+   `assessment` 与 `self.expression.parameters()` 在那一个函数里同时现成，
+   而它本来就是两处 `assess(...)` 的共同下游——写两遍就是两份会分叉的判据。
+2. **赋值放在 `expression_review_authority` 之前。** 那一关管的是"这一轮要不要
+   花模型"，不是"她本来想不想说"：后者已经判完了，被它挡下的轮照样有读数。
+
+**三态语义（这一列的全部要点）**：`NULL` = 没走到表达闸门（注意力门先挡下、
+事件类型不是表达机会、判定之前就被拦下）；`no_impulse` = 问过了、她没想接。
+真机上前者是绝大多数（`observe_only` / `ignore` 压根没进规划器），所以那一行
+把分母（"走到表达闸门的 N 轮"）一起打出来了——只报分子会让人以为数据丢了。
+
+**验证**（`scripts/ci-local.sh` 全绿：12 组步骤 + **56** 条真库门禁，原 55 + 1）：
+
+- 新增真库门禁 `yunxi::activity_tests::the_disposition_reading_counts_the_ledger_by_spelling`
+  按 §1 接进 `.github/workflows/ci.yml` 与 `scripts/ci-local.sh` 两处名单；
+  走生产同形的绑参通道（`replay_store::append` → `activity_snapshot_of`），
+  干净库上跑。
+- **八个变异体全部抓到**：丢掉入参 / 把 `None` 补成 `NoImpulse` / 闸门处写死取值 /
+  没走到闸门也写读数 / 那一列不绑参 / 读者数错一档 / 渲染分母写死 /
+  `Spoken` 的拼写漂了——每一个都把对应用例跑成红的。
+- **m6（读者数错一档）第一版没抓到**：每档只塞一行时，"把某一档的过滤条件改到
+  另一档上"两边增量都还是 1，变异跑出来是绿的。改成每档条数各不相同
+  （2/3/5/7/11）才真的抓到——这个形状（测试绿、而它盯的那一行可以是错的）
+  就是本仓库反复吃过的假测试。
+- 真库用例第一版红在 `relation "yunxi_dialogue_samples" does not exist`：
+  它读整份近况（回合 / 语料 / 门禁三张表），而干净库上逐条 `--exact` 跑时
+  **不能指望"前面某条用例建过表"**（AGENTS §1.0 记的就是这个形状），
+  三处 `initialize_schema` 都写全了。
+
+**对外可观察行为**：库多一列（老行 `NULL`）、日志那一行多一段读数；
+判定、门限与投递语义一个比特都没动。
