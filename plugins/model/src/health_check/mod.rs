@@ -116,8 +116,12 @@ async fn speaking_but_silent_counts() -> Result<(i64, i64), String> {
         return Err("PostgreSQL 连接池尚未初始化，说话与语料的计数读不到".to_string());
     };
     let speak_turns: i64 = sqlx_core::query_scalar::query_scalar(
+        // **`$1::int` 不能省。** sqlx 把 `i64` 绑成 `bigint`，而
+        // `make_interval(mins => bigint)` **没有这个重载** —— 真机上直接报
+        // `function make_interval(mins => bigint) does not exist`。
+        // 本机用字面量 `30`（int）验过，所以没复现：**字面量能过不代表绑参能过**。
         "SELECT COUNT(*) FROM yunxi_turn_replays
-          WHERE chosen_action = 'speak' AND occurred_at > now() - make_interval(mins => $1)",
+          WHERE chosen_action = 'speak' AND occurred_at > now() - make_interval(mins => $1::int)",
     )
     .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
     .fetch_one(pool)
@@ -125,7 +129,7 @@ async fn speaking_but_silent_counts() -> Result<(i64, i64), String> {
     .map_err(|error| format!("「她选择开口」的轮次计数失败: {error}"))?;
     let corpus_rows: i64 = sqlx_core::query_scalar::query_scalar(
         "SELECT COUNT(*) FROM yunxi_dialogue_samples
-          WHERE occurred_at > now() - make_interval(mins => $1)",
+          WHERE occurred_at > now() - make_interval(mins => $1::int)",
     )
     .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
     .fetch_one(pool)
