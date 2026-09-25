@@ -183,6 +183,48 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 
 ---
 
+## 3.3 剩余项的「能不能真的发生」——按证据重排（2026-09-25）
+
+第六轮那次归因错误教了一件事：**别按严重度标签排优先级，要按「它在生产上能不能真的发生」排**。
+所以这一节把剩余项的前置条件逐条到真机上量了一遍（窗口 = `journalctl` 近 3 天，28,494 行）。
+
+| # | 项 | 前置条件 | 真机实测 | 判定 |
+|---|---|---|---|---|
+| D | 群节奏闸在排空路径上不生效 | 排空路径被走到 | `群聊开始处理排队窗口消息` **2 次** | **活的**（低频）|
+| G | 24h 维护轮节奏 | 维护轮在跑 | `维护轮` **25 次** | **活的**（结构性）|
+| J | 机制齐、无读者 | —— | 门禁漏掉的那两类仍在 | **活的**（不改变行为）|
+| B | 擦除不清预期归属 | 发生过一次数据擦除 | 擦除 **0 次**、症状 `retry pending` **0 次** | **潜伏** |
+| E | `yunxi_memory_traces` 的 PK/CHECK 互斥 | 有 Global 作用域的痕迹生产者 | 今天没有 Global 生产者 | **潜伏** |
+| F | `mcp_servers[].env` 密钥不打码 | 配了带 `env` 的 MCP 服务 | 跟踪的配置里 `mcp_servers = []` | **潜伏**（配一行就活）|
+| H | `admits_prefix` 整数前缀 | 宿主声明 `Integer{min>=10}` 参数 | 全仓 **0 个** `Integer{` 参数 | **潜伏** |
+| I | `TaskBudget` 时长/花费无执行者 | 只要有人真去设这两个值 | 字段被读但从不核 | **潜伏** |
+
+**结论**：剩余项里真正**活着**的只有 D 与 G。B/E/F/H/I 五条都是「条件具备、尚未发生」
+——记它们是对的（第 4 节那三种形状里它们各占一条），但**不该排在 D 前面**。
+3.2 那张表按严重度排、把 B 放在第一位；按证据它应当是第四位。
+
+### D 具体差在哪一步（留给下一轮，附现成的镜子）
+
+排空路径 `group.rs:2507` 起直奔 `process_group_reply_claimed`，**从不调**
+`reserve_group_chat_reply_slot`；而正常路径在 `group.rs:1112-1131` 是这么写的：
+
+```rust
+let reply_budget_ok = if !paced_reply_pending || pacing_exempt {
+    true
+} else {
+    let budget_class = reply_budget_class(primary_reply_expected, sender_is_admin);
+    match reserve_group_chat_reply_slot(group_id, addressed_gap_secs, budget_class).await {
+        Some(at) => { group_reply_slot = Some(at); true }
+        None => false,
+    }
+};
+```
+
+排空那条路要补的就是这一段（`pending.understanding` 里已经有判「被点名」所需的信息），
+被拒时把这一条降级成观察并按既有格式打一行日志。**没有当场做**，原因是：
+那一段要通读排空路径约一百行（`waiting_room::TurnWatch`、回合标记、admission、
+slot 的归还与确认），而我这一轮的可验证余量不够——**在投递时序上做半个改动，比不做更糟**。
+
 ## 4. 这一轮反复出现的三种形状
 
 1. **"我查得到这个值"被当成了"这个子系统是好的"**（#1 / #7）。
