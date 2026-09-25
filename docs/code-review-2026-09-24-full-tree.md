@@ -118,6 +118,16 @@ $ curl -s -o /dev/null -w "%{http_code}" https://api.deepseek.com/chat/completio
 | 17 | 中 | `yunxi/decision_shadow_ask.rs` · `model/semantic.rs` | **54% 的模型调用在 `#llm-trace` 里是 `unlabeled`**（2,195 次里 1,187 次），翻日志对出来两个来源正好分完：shadow 提问 613 次、消息理解 574 次 | 两处都包上 `with_purpose`，并登记进 `EXPECTED_PURPOSES` |
 | 17a | — | 同上 | shadow 提问的调用在 `kovi::tokio::spawn` **里面**，而 `with_purpose` 走 tokio 的 task-local，**task-local 不跨 spawn 传递**——在外层包等于没包 | 标签包在 spawn 内部（这条值得单独记：它让"打了标签"与"标签生效"变成两件事） |
 
+### 3.1.3 第四、五轮
+
+| # | 严重度 | 位置 | 问题 | 修法 |
+|---|---|---|---|---|
+| 22 | 高 | `model/recall.rs` + `tracked_send.rs` | `TransportIndeterminate`（**可能已经送达**）被两个包装压成一个 `bool`，而三个直发重试环只看这个 `bool` ⇒ 对一条可能已送达的消息**再发一遍**，同一条可见消息投递 2–4 份，并补一句假失败回执。`message_transport` 自己的注释写着 indeterminate 语义存在的目的就是 *prevent an automatic duplicate send*——它被这一层 `bool` 抵消了 | 分类一路带到决策点；三个环收敛到同一个 `retry_tracked_send`（成功即回 / **不确定即停** / 确定失败才重试）|
+| 23 | 中 | `model/send_guard.rs`（第三轮） | 首档退避实为 60 秒，而档位表写的是 30s 起 | 见 §3.1.2 |
+| 24 | 高 | `mind_runtime.rs` `process_next_reflection`（第五轮） | 反思**失败**时不写 `last_reflections` ⇒ 下一拍（5 分钟后）原样重跑。真机三天跑完 43 次、**失败 53 次**——失败的比成功的还多，而失败链（K）不会自己变好，所以那不是重试而是每 5 分钟一次的确定性失败 | 记账从「跑完」挪到「出队」：成功、失败、两条刻意提前返回统一算「看过」|
+| 25 | — | `model/utils.rs` 的测试（第五轮） | 第一轮那条端到端验熔断的用例**没占替身那把串行锁** ⇒ 全量 `--workspace` 跑时偶发被并行用例的替身接走请求、连接计数对不上；单跑必绿 | 加 `lock_serialization_for_real_gateway_tests()`，连跑 5 次全绿 |
+
+> 第 25 条是**我自己上一轮引入的**；同一轮还抓到一条我自己写的假测试（第一版用例走的是成功路径，把记账搬回原处它照样绿）。两条都记在这里，不藏。
 ### 3.1.2 第三轮：投递记账（"同一条消息答两遍"那两条里落在记账上的那一半）
 
 | # | 严重度 | 位置 | 问题 | 修法 |
