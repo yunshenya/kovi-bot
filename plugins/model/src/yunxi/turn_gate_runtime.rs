@@ -207,6 +207,30 @@ pub(crate) fn install() -> Arc<TurnGateHostRuntime> {
 }
 
 /// `#turn-gate-status` 报告:引擎/模式/指标 + response head 影子分歧。
+/// `completion_metrics:` 那一行的内容。
+///
+/// **抽成纯函数是为了它能被用例钉住**：`turn_gate_status_report` 要先装进程级运行时，
+/// 而测试里装不了（它读配置、加载 bundle），报告会直接返回「运行时未安装」。
+///
+/// 这三个计数器（`split` / `legacy_*`）此前**只写不读**，而模块自己的文档写着它们
+/// 正是「Phase 3 上 response head 之前需要的指标」——`split` 尤其是：它是唯一能回答
+/// 「这道门到底有没有在改变行为」的读数（`legacy_*` 是旧路径的分布，两者一比才知道
+/// 分歧有多大）。只写不读的计数器等于没有这个读数。
+fn completion_metrics_line(
+    requests: u64,
+    flush: u64,
+    hold: u64,
+    abstain: u64,
+    split: u64,
+    legacy_complete: u64,
+    legacy_incomplete: u64,
+) -> String {
+    format!(
+        "completion_metrics: requests={requests} flush={flush} hold={hold} abstain={abstain} \
+         split={split} legacy_complete={legacy_complete} legacy_incomplete={legacy_incomplete}"
+    )
+}
+
 pub(crate) fn turn_gate_status_report() -> String {
     let Some(runtime) = get() else {
         return "[TURNGATE] 运行时未安装".to_owned();
@@ -245,12 +269,14 @@ pub(crate) fn turn_gate_status_report() -> String {
         ));
     }
     let metrics = runtime.metrics.snapshot();
-    lines.push(format!(
-        "completion_metrics: requests={} flush={} hold={} abstain={}",
+    lines.push(completion_metrics_line(
         metrics.requests,
         metrics.completion_flush,
         metrics.completion_hold,
         metrics.completion_abstain,
+        runtime.split.load(Ordering::Relaxed),
+        runtime.legacy_complete.load(Ordering::Relaxed),
+        runtime.legacy_incomplete.load(Ordering::Relaxed),
     ));
     for (label, scope) in [("private", TurnScope::Private), ("group", TurnScope::Group)] {
         let s = super::turn_gate_shadow::summary(scope);
@@ -309,5 +335,38 @@ mod tests {
         };
         assert!(!runtime.load_engine());
         assert!(!runtime.deployment_healthy());
+    }
+
+    /// **三个只写不读的计数器要真的被读出来。**
+    ///
+    /// `split` 是唯一能回答「这道门到底有没有在改变行为」的读数——`legacy_*` 是旧路径
+    /// 的分布，两者一比才知道分歧有多大。模块自己的文档写着它们是「Phase 3 上
+    /// response head 之前需要的指标」，而状态报告里此前一个都没打。
+    ///
+    /// 变异对照：把 `split=` / `legacy_complete=` / `legacy_incomplete=` 从
+    /// `completion_metrics:` 那一行删掉 ⇒ 这条红。
+    #[test]
+    fn the_status_report_surfaces_the_split_counters() {
+        // 用**非零且互不相同**的数：全 0 的话，"打出来了"与"打的是别的东西"
+        // 看起来一样，断言就抓不住串位。
+        let line = completion_metrics_line(11, 22, 33, 44, 55, 66, 77);
+        assert!(
+            line.starts_with("completion_metrics:"),
+            "这一行的形状要与原来一致：{line}"
+        );
+        for field in [
+            "requests=11",
+            "flush=22",
+            "hold=33",
+            "abstain=44",
+            "split=55",
+            "legacy_complete=66",
+            "legacy_incomplete=77",
+        ] {
+            assert!(
+                line.contains(field),
+                "这一行必须打出 {field}，否则这个计数器还是只写不读：{line}"
+            );
+        }
     }
 }
