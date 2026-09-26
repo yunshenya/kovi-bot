@@ -44,7 +44,7 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCateg
 use yunxi_core::{
     ActionCapability, ActionScope, AttachmentKind, AttentionDisposition, BeliefNature,
     CognitiveIntent, ConversationId, ConversationKind, ConversationTurnDirective,
-    DecisionDisposition, DecisionPlan, EventType, IdentityStoreError, InteractionCues,
+    DecisionDisposition, DecisionPlan, EventId, EventType, IdentityStoreError, InteractionCues,
     IntrinsicGenerationControl, MessageContent, MessageId, MindDecisionProjection,
     MindDecisionReference, MindInfluenceMode, ModelBackend, ModelBackendError, ModelBackendFuture,
     PersonId, PlannerInput, ProactiveMotive, StateUpdateProposal, TextInferenceRequest,
@@ -149,6 +149,13 @@ const MAX_CORE_BUBBLES: usize = 3;
 /// "入站消息 → 说话人"表的容量。它只服务"工具回合之后仍要知道是谁说的"，
 /// 覆盖最近若干条消息即可，不需要持久。
 const CORE_INBOUND_SPEAKER_CAPACITY: usize = 256;
+/// 记着"上一轮历史段头"的会话数上限（只给读数用，见 `history_heads`）。
+///
+/// 比 `CORE_INBOUND_SPEAKER_CAPACITY` 小一个量级：读数是**按会话连续两轮**比出来的，
+/// 而真正需要它的会话是"最近还在说话的那几个"；256 条消息量级里的会话数远小于消息数，
+/// 64 够覆盖同时活跃的会话，被挤掉的会话下一次会当成"第一次见到"而不记账——
+/// 那只会让读数偏保守，不会记错。
+const CORE_HISTORY_HEAD_CAPACITY: usize = 64;
 /// 一轮里宿主的门控最多能放行多少条 pending outgoing（`interrupt.rs`
 /// 的 `MAX_PENDING_OUTGOING_PER_SCOPE`）。它同时是"用户明确要求 N 条"时
 /// 芸汐真的发得出去的上限：超过这个数的 batch 会被整批拒绝，一条也发不
@@ -2794,7 +2801,7 @@ fn is_core_conversation_history(content: &str) -> bool {
         || content.starts_with(CORE_GROUP_HISTORY_PREFIX)
 }
 
-fn recent_direct_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
+fn recent_direct_conversation_messages(input: &PlannerInput) -> RecentConversation {
     let conversation_kind = match input.event.kind() {
         WorldEventKind::MessageReceived(current) => Some(current.conversation_kind),
         WorldEventKind::ToolCompleted(_)
@@ -2807,10 +2814,10 @@ fn recent_direct_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
         _ => None,
     };
     if conversation_kind != Some(ConversationKind::Direct) {
-        return Vec::new();
+        return RecentConversation::default();
     }
     let Some(conversation) = input.state.conversation.as_ref() else {
-        return Vec::new();
+        return RecentConversation::default();
     };
     let mut history = conversation
         .recent_events
@@ -2827,36 +2834,42 @@ fn recent_direct_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
                 .text
                 .as_deref()
                 .filter(|text| !text.trim().is_empty())
-                .map(|text| (event.event_type, text))
+                .map(|text| (event.event_type, event.id, text))
         })
         .take(MAX_CORE_RECENT_DIRECT_MESSAGES)
         .collect::<Vec<_>>();
     if history.is_empty() {
-        return Vec::new();
+        return RecentConversation::default();
     }
     history.reverse();
+    // **窗口头**：按条数滑（`MAX_CORE_RECENT_DIRECT_MESSAGES`）时，每来一条新消息
+    // 它就往前挪一条——前缀断在历史开头，见 `RecentConversation` 的说明。
+    let history_head = history.first().map(|(_, id, _)| *id);
     let payload = serde_json::json!({
         "messages": history
             .into_iter()
-            .map(|(event_type, content)| serde_json::json!({
+            .map(|(event_type, _id, content)| serde_json::json!({
                 "role": if event_type == EventType::MessageSent { "assistant" } else { "user" },
                 "content": content,
             }))
             .collect::<Vec<_>>(),
     });
-    vec![
-        BotMemory {
-            role: Roles::System,
-            content: CORE_DIRECT_HISTORY_INSTRUCTION.to_string(),
-        },
-        BotMemory {
-            role: Roles::Data,
-            content: format!("{CORE_DIRECT_HISTORY_PREFIX}{payload}"),
-        },
-    ]
+    RecentConversation {
+        messages: vec![
+            BotMemory {
+                role: Roles::System,
+                content: CORE_DIRECT_HISTORY_INSTRUCTION.to_string(),
+            },
+            BotMemory {
+                role: Roles::Data,
+                content: format!("{CORE_DIRECT_HISTORY_PREFIX}{payload}"),
+            },
+        ],
+        history_head,
+    }
 }
 
-fn recent_group_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
+fn recent_group_conversation_messages(input: &PlannerInput) -> RecentConversation {
     let conversation_kind = match input.event.kind() {
         WorldEventKind::MessageReceived(current) => Some(current.conversation_kind),
         WorldEventKind::ToolCompleted(_)
@@ -2869,7 +2882,7 @@ fn recent_group_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
         _ => None,
     };
     if conversation_kind != Some(ConversationKind::Group) {
-        return Vec::new();
+        return RecentConversation::default();
     }
     let mut messages = Vec::new();
     if !input.participants.is_empty() {
@@ -2893,7 +2906,10 @@ fn recent_group_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
         });
     }
     let Some(conversation) = input.state.conversation.as_ref() else {
-        return messages;
+        return RecentConversation {
+            messages,
+            history_head: None,
+        };
     };
     let mut history = conversation
         .recent_events
@@ -2917,18 +2933,23 @@ fn recent_group_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
                 .text
                 .as_deref()
                 .filter(|text| !text.trim().is_empty())
-                .map(|text| (event.event_type, event.person_id, text))
+                .map(|text| (event.event_type, event.person_id, event.id, text))
         })
         .take(GROUP_CONTEXT_LIMIT)
         .collect::<Vec<_>>();
     if history.is_empty() {
-        return messages;
+        return RecentConversation {
+            messages,
+            history_head: None,
+        };
     }
     history.reverse();
+    // **窗口头**：保留下来的一批里最早那条。它逐轮变，就是前缀断掉的位置。
+    let history_head = history.first().map(|(_, _, id, _)| *id);
     let payload = serde_json::json!({
         "messages": history
             .into_iter()
-            .map(|(event_type, person_id, content)| {
+            .map(|(event_type, person_id, _id, content)| {
                 if event_type == EventType::MessageSent {
                     serde_json::json!({"role": "assistant", "content": content})
                 } else {
@@ -2951,10 +2972,59 @@ fn recent_group_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
             content: format!("{CORE_GROUP_HISTORY_PREFIX}{payload}"),
         },
     ]);
-    messages
+    RecentConversation {
+        messages,
+        history_head,
+    }
 }
 
-fn recent_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
+/// 这一轮的"最近对话段"，外加一个**只给读数用**的字段。
+///
+/// `history_head` 是历史段里**保留下来的第一条事件 id**。两个历史窗口都从队首滑
+/// （私聊 `MAX_CORE_RECENT_DIRECT_MESSAGES` 条、群聊 `GROUP_CONTEXT_WINDOW_SECS`
+/// 秒 / `GROUP_CONTEXT_LIMIT` 条），而历史是**一条 JSON** 渲染的：队首一变，
+/// 那条 JSON 从第一个元素起就与上一轮不同，上游的前缀缓存也就断在历史开头——
+/// 稳定头（人格）命中、整段历史不命中。这个读数就是量这件事有多频繁。
+///
+/// 为什么由这两个函数报，而不是在装配处另算一遍：窗口怎么滑只有它们知道，
+/// 在别处重抄一份判据迟早漂开，而漂开的后果是读数照着一条已经不成立的条件下结论。
+#[derive(Debug, Default, Clone)]
+struct RecentConversation {
+    messages: Vec<BotMemory>,
+    history_head: Option<EventId>,
+}
+
+/// 一轮历史窗口相对上一轮的处置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPrefixReading {
+    /// 没有可比的对象：这一轮没有历史段，或者这个会话是第一次见到。
+    ///
+    /// 首次见面**不记"沿用"**：把新会话算成命中会把读数抬高，而那正是这条读数
+    /// 要避免的假信号。
+    FirstSight,
+    /// 队首没变 ⇒ 上一轮那段历史是这一轮的前缀，前缀缓存没有断在这里。
+    Reused,
+    /// 队首变了 ⇒ 这段历史从第一个元素起就是新的，前缀从历史开头断。
+    Shifted,
+}
+
+/// 判据抽成纯函数：**只回答"这一轮的历史窗口头与上一轮是否相同"**，不碰副作用。
+///
+/// 判据只有这一条，且必须是"相等即沿用"——反过来写（不等即沿用）会把每一次
+/// 正常延续都记成滑动，读数就完全反了。
+fn history_prefix_reading(
+    previous: Option<EventId>,
+    head: Option<EventId>,
+) -> HistoryPrefixReading {
+    match (previous, head) {
+        (Some(previous), Some(head)) if previous == head => HistoryPrefixReading::Reused,
+        (Some(_), Some(_)) => HistoryPrefixReading::Shifted,
+        // 这一轮没有历史段（空历史 / 首次见到的会话）：没有可比的对象。
+        (_, None) | (None, _) => HistoryPrefixReading::FirstSight,
+    }
+}
+
+fn recent_conversation_messages(input: &PlannerInput) -> RecentConversation {
     match input.event.kind() {
         WorldEventKind::MessageReceived(message)
             if message.conversation_kind == ConversationKind::Group =>
@@ -2971,11 +3041,11 @@ fn recent_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
         WorldEventKind::AutonomousConversationTick(_) => {
             recent_autonomous_conversation_messages(input)
         }
-        _ => Vec::new(),
+        _ => RecentConversation::default(),
     }
 }
 
-fn recent_autonomous_conversation_messages(input: &PlannerInput) -> Vec<BotMemory> {
+fn recent_autonomous_conversation_messages(input: &PlannerInput) -> RecentConversation {
     let conversation_kind = match input.event.kind() {
         WorldEventKind::AutonomousConversationTick(tick) => tick.conversation_kind.or_else(|| {
             input
@@ -2990,10 +3060,10 @@ fn recent_autonomous_conversation_messages(input: &PlannerInput) -> Vec<BotMemor
             .as_ref()
             .and_then(|conversation| conversation.conversation_kind),
     };
-    let mut messages = match conversation_kind {
+    let mut recent = match conversation_kind {
         Some(ConversationKind::Direct) => recent_direct_conversation_messages(input),
         Some(ConversationKind::Group) => recent_group_conversation_messages(input),
-        Some(ConversationKind::System) | None => Vec::new(),
+        Some(ConversationKind::System) | None => RecentConversation::default(),
     };
     if let Some(topic) = input
         .state
@@ -3001,7 +3071,7 @@ fn recent_autonomous_conversation_messages(input: &PlannerInput) -> Vec<BotMemor
         .as_ref()
         .and_then(|conversation| conversation.current_topic.as_deref())
     {
-        messages.insert(
+        recent.messages.insert(
             0,
             BotMemory {
                 role: Roles::Data,
@@ -3009,10 +3079,10 @@ fn recent_autonomous_conversation_messages(input: &PlannerInput) -> Vec<BotMemor
             },
         );
     }
-    messages
+    recent
 }
 
-fn recent_tool_follow_up_messages(input: &PlannerInput) -> Vec<BotMemory> {
+fn recent_tool_follow_up_messages(input: &PlannerInput) -> RecentConversation {
     match input
         .state
         .conversation
@@ -3021,8 +3091,7 @@ fn recent_tool_follow_up_messages(input: &PlannerInput) -> Vec<BotMemory> {
     {
         Some(ConversationKind::Group) => recent_group_conversation_messages(input),
         Some(ConversationKind::Direct) => recent_direct_conversation_messages(input),
-        Some(ConversationKind::System) => Vec::new(),
-        None => Vec::new(),
+        Some(ConversationKind::System) | None => RecentConversation::default(),
     }
 }
 
@@ -4963,6 +5032,18 @@ pub(crate) struct KoviModelBackend {
     /// 溯源用的源消息 id。少了这张表，工具回合之后的回复就不会建立对话焦点，
     /// 用户紧接着的话也就不算接续（线上 2026-09-14 16:04 实测）。
     inbound_speakers: Arc<Mutex<BoundedCache<MessageId, i64>>>,
+    /// `会话 → 上一轮历史段的第一条事件 id`，**只给读数用**。
+    ///
+    /// 存在的唯一理由：上游按**前缀**打折，而历史段是一条 JSON 渲染出来的
+    /// （`{"messages":[…]}`）——两个历史窗口（私聊按 8 条、群聊按 180 秒 / 24 条）
+    /// 都从**队首**滑，队首一变，那条 JSON 从第一个元素起就与上一轮不同，
+    /// 于是**只有人格那一段命中**（2026-09-26 发布后头 7 个回合实测：人均命中
+    /// 约 870 token，正好是人格的量级）。这一格回答"稳态下有多少回合因此丢掉
+    /// 整段前缀"，值不值得改窗口由它说话——见 `record_history_prefix`。
+    ///
+    /// 不落库、不参与任何判定：它只在内存里存一轮，重启就没了（第一次见到的会话
+    /// 两格都不记，见 `history_prefix_reading`）。
+    history_heads: Arc<Mutex<BoundedCache<ConversationId, EventId>>>,
     /// **这条消息当初是哪条规则挡下的**（`MessageId → ambient_kind` 短名）。
     ///
     /// 由宿主在提交事件时写、由闸门那个钩子读。两个约束决定了它的形状：
@@ -5008,6 +5089,7 @@ impl KoviModelBackend {
             inbound_speakers: Arc::new(Mutex::new(BoundedCache::new(
                 CORE_INBOUND_SPEAKER_CAPACITY,
             ))),
+            history_heads: Arc::new(Mutex::new(BoundedCache::new(CORE_HISTORY_HEAD_CAPACITY))),
             ambient_kinds: Arc::new(StdMutex::new(AmbientKindCache::new(
                 HOST_MESSAGE_CONTEXT_CAPACITY,
             ))),
@@ -5501,6 +5583,46 @@ impl KoviModelBackend {
     /// 某条入站消息的说话人（QQ 号）。工具回合的可见回复靠它回溯"在回谁"。
     pub(crate) async fn inbound_speaker_user_id(&self, message_id: MessageId) -> Option<i64> {
         self.inbound_speakers.lock().await.get(&message_id)
+    }
+
+    /// 记一格**只增读数**：这一轮的历史窗口相对上一轮是沿用还是从队首滑走了。
+    ///
+    /// # 为什么记它
+    ///
+    /// 上游按前缀打折，而"稳定头（人格）命中、整段历史不命中"这件事只有一个原因：
+    /// 历史是两个从队首滑的窗口渲染出来的一条 JSON，队首一变，第一个元素起就与上一轮
+    /// 不同。2026-09-26 发布后头 7 个回合实测人均命中约 870 token（正好是人格的量级），
+    /// 但**那是不是稳态**要看滑动有多频繁——这一格就是回答它的。
+    ///
+    /// 读法（`yunxi_metrics_daily`，与用量同一张表、同一套落库）：
+    /// `core_history_prefix_shifted / (core_history_prefix_shifted + core_history_prefix_reused)`。
+    ///
+    /// 它**不参与任何判定**：不改窗口、不改装配、不改回复。
+    async fn record_history_prefix(&self, input: &PlannerInput, head: Option<EventId>) {
+        let Some(conversation_id) = input
+            .state
+            .conversation_id()
+            .or_else(|| input.event.scope().conversation_id())
+        else {
+            return;
+        };
+        // 先读后写：`BoundedCache::insert` 在容量满且键是新的时会返回**被挤掉的那个
+        // 别人家的值**，拿它当"上一轮"会把首次见到的会话记成滑动。
+        let previous = {
+            let mut heads = self.history_heads.lock().await;
+            let previous = heads.get(&conversation_id);
+            heads.insert(conversation_id, head.unwrap_or_default());
+            previous
+        };
+        match history_prefix_reading(previous, head) {
+            HistoryPrefixReading::FirstSight => {}
+            HistoryPrefixReading::Reused => {
+                crate::metrics::record_named("core_history_prefix_reused", 1);
+            }
+            HistoryPrefixReading::Shifted => {
+                crate::metrics::record_named("core_history_prefix_shifted", 1);
+            }
+        }
     }
 
     pub(crate) async fn discard_incoming(&self, message_id: MessageId) {
@@ -7233,8 +7355,12 @@ impl ModelBackend for KoviModelBackend {
             );
             let ambient_group_turn = message.is_some_and(is_ambient_group_message);
             // **对话段**：最近的历史 + 这一轮的用户原文。它逐轮往后长，
-            // 但前缀不变——上游的前缀缓存要的正是这一点。
-            let mut dialogue = recent_conversation_messages(input);
+            // 而"往后长"这件事**只在前缀没断时**对上游有用：历史是两个从队首滑的
+            // 窗口（私聊按条数、群聊按时间），队首一变，整段历史对缓存来说就是新的。
+            // 所以每轮记一格读数（只记数，不判定任何行为）。
+            let recent = recent_conversation_messages(input);
+            self.record_history_prefix(input, recent.history_head).await;
+            let mut dialogue = recent.messages;
             let (reply_context, reply_presence) = reply_context_messages(input, &mind_projection);
             dialogue.push(BotMemory {
                 role: Roles::User,
@@ -10133,10 +10259,11 @@ mod tests {
         CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
         CORE_PLAIN_TURN_INSTRUCTION, CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION,
         CORE_SING_MARKER, CORE_STICKER_MARKER, CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER,
-        CoreDeliveryMarkers, CoreDirectRepair, HOST_TOOL_TURN_LEASE, HostMessageContext,
-        HostMessageContextCache, HostModelRoute, HostModelRoutingContext, HostToolTurnRegistration,
-        HostToolTurnRegistrationPolicy, HostToolTurnRegistry, INTRINSIC_GENERATION_SUFFIX,
-        INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_DELIVERABLE_BUBBLES_PER_TURN,
+        CoreDeliveryMarkers, CoreDirectRepair, HOST_TOOL_TURN_LEASE, HistoryPrefixReading,
+        HostMessageContext, HostMessageContextCache, HostModelRoute, HostModelRoutingContext,
+        HostToolTurnRegistration, HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
+        INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
+        MAX_CORE_RECENT_DIRECT_MESSAGES, MAX_DELIVERABLE_BUBBLES_PER_TURN,
         MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
         PersistentRouteLookup, QqConversation, ReplyTicket, RequiredCreation, RouteContext,
         SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME,
@@ -10160,9 +10287,9 @@ mod tests {
         explicit_message_batch_needs_repair, explicit_message_count_for_event,
         explicit_message_count_for_input, explicit_message_count_instruction,
         first_person_turn_avoidance, group_reply_gap_secs_for, group_reply_gap_secs_for_sender,
-        insert_persona_context, interaction_cue_updates, intrinsic_fallback_is_eligible,
-        intrinsic_output_is_unsafe, intrinsic_prompt, is_ambient_group_message,
-        is_plain_text_batch_data_context, just_completed_sticker_list,
+        history_prefix_reading, insert_persona_context, interaction_cue_updates,
+        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
+        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
@@ -15002,6 +15129,101 @@ mod tests {
         assert_eq!(repaired[2].content, CORE_REPLY_REPAIR_PROMPT);
     }
 
+    /// 读数判据本身：**相等即沿用、不等即滑动、没有可比的对象就不记**。
+    ///
+    /// 这条判据只有一个方向是对的——反过来写（不等即沿用）会把每一次正常延续都记成
+    /// 滑动，读数就完全反了，而那正是这道门禁要防的假信号。
+    #[test]
+    fn history_prefix_reading_only_reuses_when_the_window_head_is_unchanged() {
+        let head = EventId::new();
+        let other = EventId::new();
+        assert_eq!(
+            history_prefix_reading(Some(head), Some(head)),
+            HistoryPrefixReading::Reused
+        );
+        assert_eq!(
+            history_prefix_reading(Some(head), Some(other)),
+            HistoryPrefixReading::Shifted
+        );
+        // 首次见到的会话：没有上一轮可比，不能记成"沿用"（那会把新会话算成命中）。
+        assert_eq!(
+            history_prefix_reading(None, Some(head)),
+            HistoryPrefixReading::FirstSight
+        );
+        // 这一轮压根没有历史段（空历史 / 非对话回合）。
+        assert_eq!(
+            history_prefix_reading(Some(head), None),
+            HistoryPrefixReading::FirstSight
+        );
+    }
+
+    /// **滑动窗口真的会滑**：私聊的窗口按条数取（`MAX_CORE_RECENT_DIRECT_MESSAGES`），
+    /// 满窗之后每来一条新消息，保留下来的第一条就换人——而它正是上游前缀缓存断开的位置。
+    ///
+    /// 这条用例是"窗口滑动率"那格读数的依据：它证明读到的 `history_head` 确实随窗口
+    /// 前进，而不是一个恒定值（恒定值会让读数永远记"沿用"，看起来一片大好）。
+    #[test]
+    fn direct_history_window_head_advances_once_the_window_is_full() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let mut event_ids = Vec::new();
+        let observe = |state: &mut WorkingState, text: &str| {
+            let event = WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender: person_id,
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Direct,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: true,
+                    visible_reply_allowed: true,
+                },
+            );
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe direct message");
+            event
+        };
+
+        // 少于窗口上限：保留下来的第一条就是最早那条，头不变。
+        let first = observe(&mut state, "第一句");
+        event_ids.push(first.id());
+        let second = observe(&mut state, "第二句");
+        let input = |event: WorldEvent, state: &WorkingState| {
+            PlannerInput::new(
+                event,
+                PlannerStateSnapshot::new(
+                    state.global_version(),
+                    state.conversation(conversation_id),
+                ),
+            )
+        };
+        let head_before = recent_direct_conversation_messages(&input(second, &state)).history_head;
+        assert_eq!(head_before, Some(first.id()), "窗口没满时头是最早那条");
+
+        // 灌满窗口再多来一条：最早那条掉出去，头前进。
+        let mut last = None;
+        for index in 0..(MAX_CORE_RECENT_DIRECT_MESSAGES + 2) {
+            last = Some(observe(&mut state, &format!("第{}句", index + 3)));
+        }
+        let last = last.expect("at least one more message");
+        let head_after = recent_direct_conversation_messages(&input(last, &state)).history_head;
+        assert_ne!(head_after, head_before, "窗口满了之后头必须前进");
+        assert_eq!(
+            history_prefix_reading(head_before, head_after),
+            HistoryPrefixReading::Shifted
+        );
+    }
+
     #[test]
     fn direct_context_keeps_prior_group_target_for_a_follow_up_message() {
         let conversation_id = ConversationId::new();
@@ -15044,7 +15266,7 @@ mod tests {
             PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
         );
 
-        let context = recent_direct_conversation_messages(&input);
+        let context = recent_direct_conversation_messages(&input).messages;
         assert_eq!(context.len(), 2);
         assert_eq!(context[0].role, Roles::System);
         assert_eq!(context[1].role, Roles::Data);
@@ -15127,7 +15349,7 @@ mod tests {
             PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
         );
 
-        let context = recent_conversation_messages(&input);
+        let context = recent_conversation_messages(&input).messages;
         assert_eq!(context.len(), 2);
         let payload = context[1]
             .content
@@ -15196,7 +15418,7 @@ mod tests {
             PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
         );
 
-        let context = recent_conversation_messages(&input);
+        let context = recent_conversation_messages(&input).messages;
         assert_eq!(context.len(), 2);
         assert!(context[1].content.contains("刚才那个话题还没聊完"));
         assert!(context[1].content.contains("那我们接着说"));
@@ -15304,7 +15526,7 @@ mod tests {
             PlannerStateSnapshot::new(state.global_version(), state.conversation(conversation_id)),
         );
 
-        let context = recent_group_conversation_messages(&input);
+        let context = recent_group_conversation_messages(&input).messages;
         assert_eq!(context.len(), 2);
         let payload = context[1]
             .content
