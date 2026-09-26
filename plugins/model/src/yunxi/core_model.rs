@@ -15439,6 +15439,111 @@ mod tests {
         );
     }
 
+    /// **相邻两轮的历史必须是"列表前缀"关系**——这才是上游缓存要的那条性质。
+    ///
+    /// 上一条用例钉的是"头不变"，而头不变只是它的必要条件：真正决定命中前缀的是
+    /// **上一轮那段历史整段逐条重现在这一轮的开头**（同序、同文），多出来的只有新消息。
+    /// 所以这里直接断言列表层面的前缀关系：`turn_n ⊆ turn_{n+1}[..len]`。
+    ///
+    /// 反证同时写在用例里：同一时刻**不给锚点**时这个前缀关系必须不成立——否则这条
+    /// 断言在"锚点根本没生效"的实现下也会绿（本轮变异验证踩过这个形状）。
+    #[test]
+    fn consecutive_anchored_turns_keep_the_history_a_list_prefix() {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let observe = |state: &mut WorkingState, text: &str| {
+            let event = WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender: person_id,
+                    content: MessageContent::text(text),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Direct,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: true,
+                    visible_reply_allowed: true,
+                },
+            );
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe direct message");
+            event
+        };
+        let input = |event: WorldEvent, state: &WorkingState| {
+            PlannerInput::new(
+                event,
+                PlannerStateSnapshot::new(
+                    state.global_version(),
+                    state.conversation(conversation_id),
+                ),
+            )
+        };
+        let history_list = |recent: &RecentConversation| -> Vec<serde_json::Value> {
+            recent
+                .messages
+                .iter()
+                .find(|message| message.content.starts_with(CORE_DIRECT_HISTORY_PREFIX))
+                .and_then(|message| {
+                    serde_json::from_str::<serde_json::Value>(
+                        message
+                            .content
+                            .strip_prefix(CORE_DIRECT_HISTORY_PREFIX)
+                            .expect("history prefix"),
+                    )
+                    .ok()
+                })
+                .and_then(|payload| payload["messages"].as_array().cloned())
+                .expect("history payload")
+        };
+
+        // 灌到**超过**软口径（多 4 条）：这一轮**没有锚点**，是重锚出来的窗口。
+        // 必须真的超（历史比 8 条多），否则"不给锚点就该丢掉最旧一条"那条反证不成立
+        // ——窗口还没饱和时给不给锚点结果一样（本轮就踩了这个）。
+        let mut latest = None;
+        for index in 0..(MAX_CORE_RECENT_DIRECT_MESSAGES + 4) {
+            latest = Some(observe(&mut state, &format!("第{}句", index + 1)));
+        }
+        let turn_n =
+            recent_direct_conversation_messages(&input(latest.expect("messages"), &state), None);
+        let turn_n_list = history_list(&turn_n);
+        let anchor = turn_n.history_head.expect("窗口非空");
+
+        // 下一轮：锚点就是上一轮的头 ⇒ 上一轮整段历史必须原样出现在这一轮开头。
+        let turn_n1_event = observe(&mut state, "又一句");
+        let turn_n1 = recent_direct_conversation_messages(
+            &input(turn_n1_event.clone(), &state),
+            Some(anchor),
+        );
+        let turn_n1_list = history_list(&turn_n1);
+        assert!(
+            turn_n1_list.len() > turn_n_list.len(),
+            "带锚点的一轮该比上一轮多（新消息进来了）"
+        );
+        assert_eq!(
+            &turn_n1_list[..turn_n_list.len()],
+            turn_n_list.as_slice(),
+            "上一轮那段历史必须逐条、同序地出现在这一轮开头——上游的前缀就断在这里"
+        );
+
+        // 反证：不给锚点时（= 老行为）这个前缀关系不成立。
+        let unanchored = recent_direct_conversation_messages(&input(turn_n1_event, &state), None);
+        assert_ne!(
+            &history_list(&unanchored)[..turn_n_list.len()],
+            turn_n_list.as_slice(),
+            "没有锚点时就该丢掉最旧一条（这条是上面那条断言的分辨力）"
+        );
+    }
+
+    /// （`age_secs`）——两处各写一遍时间比较时，锚点会在错误的时刻失效。
+    #[test]
     /// 群聊那一侧同理：锚点在硬上限（2×时间窗 / 2×条数）之内时头不动。
     ///
     /// 群聊的窗口是**时间**驱动的，所以这条同时钉住"锚点判据用的是同一把尺子"
