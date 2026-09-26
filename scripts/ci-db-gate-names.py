@@ -53,7 +53,11 @@ run: |
 `--ignored` 与用例名。
 
 用法:
-    python3 scripts/ci-db-gate-names.py        # 名单打到 stdout（按名字排序）
+    python3 scripts/ci-db-gate-names.py             # 名单打到 stdout（按名字排序）
+    python3 scripts/ci-db-gate-names.py --coverage  # **只要在 ci.yml 里被点名**就算，
+                                                    # 含 Redis 步骤与不带 --ignored 的
+                                                    # ——给"每条 #[ignore] 有没有登记"
+                                                    # 那道门禁用（见 ci-check-ignored-tests.py）
 """
 
 import re
@@ -91,34 +95,40 @@ def steps(text):
     return found
 
 
-def names_of(block):
-    """一个步骤里的用例名。`block` 是它的行。"""
+def names_of(block, coverage=False):
+    """一个步骤里的用例名。`block` 是它的行。
+
+    `coverage=True` 时不看旗标：**只要在 ci.yml 里被点名就算登记过**，含 Redis 步骤
+    与不带 `--ignored` 的那批。`scripts/ci-check-ignored-tests.py` 用它回答
+    "这条 `#[ignore]` 在 workflow 里出现了没有"，与"本机跑得动哪几条"是两个问题。
+    """
     body = CONTINUATION_RE.sub(" ", "\n".join(block))
     calls = list(CALL_RE.finditer(body))
     found = []
     for index, call in enumerate(calls):
         end = calls[index + 1].start() if index + 1 < len(calls) else len(body)
-        if "--ignored" not in body[call.start() : end]:
+        if not coverage and "--ignored" not in body[call.start() : end]:
             continue
         name = call.group(1).strip("\"'")
         if name == LOOP_VAR:
             continue  # 循环里的名字由下面那段认
         found.append(name)
     for loop in LOOP_RE.finditer(body):
-        if "--ignored" not in loop.group(2):
+        if not coverage and "--ignored" not in loop.group(2):
             continue
         found.extend(loop.group(1).split())
     return found
 
 
 def main():
+    coverage = "--coverage" in sys.argv[1:]
     names = []
     skipped = []
     for title, block in steps(open(WORKFLOW, encoding="utf-8").read()):
-        if "REDIS_URL" in "\n".join(block):
+        if "REDIS_URL" in "\n".join(block) and not coverage:
             skipped.append(title)
             continue
-        names.extend(names_of(block))
+        names.extend(names_of(block, coverage=coverage))
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         # 同名跑两遍不是"更保险"：它说明 workflow 里有一份多余的清单（§1.0 那条）。
@@ -126,12 +136,20 @@ def main():
         return 2
     for name in sorted(set(names)):
         print(name)
-    print(
-        "# 共 {} 条（从 {} 抽）；跳过（要 Redis，本机没有）: {}".format(
-            len(set(names)), WORKFLOW, "、".join(skipped) or "无"
-        ),
-        file=sys.stderr,
-    )
+    if coverage:
+        print(
+            "# 共 {} 条：{} 里点过名的全部用例（含 Redis 步骤与不带 --ignored 的）".format(
+                len(set(names)), WORKFLOW
+            ),
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "# 共 {} 条（从 {} 抽）；跳过（要 Redis，本机没有）: {}".format(
+                len(set(names)), WORKFLOW, "、".join(skipped) or "无"
+            ),
+            file=sys.stderr,
+        )
     return 0
 
 

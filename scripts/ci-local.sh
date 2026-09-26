@@ -59,6 +59,7 @@ step "6 workspace 测试";  run tests cargo test --workspace --all-targets --loc
 step "7 SSRF";            run ssrf ./scripts/ci-assert-tests-ran.sh image_security::tests::rejects_non_public_or_ambiguous_image_urls cargo test -p model --lib --locked image_security::tests::rejects_non_public_or_ambiguous_image_urls -- --exact
 step "8 并发/黑盒";       run boundary cargo test -p model --features integration-tests --test boundary_integration --locked
 step "9 指令台账";        run catalogue python3 scripts/ci-check-instruction-catalogue.py
+step "9.5 忽略用例接线";  run ignored-wired python3 scripts/ci-check-ignored-tests.py
 step "10 文档纪律";       run docs python3 scripts/check-docs.py
 step "10.5 配置读者";     run config-readers python3 scripts/ci-check-config-readers.py
 step "11 release 构建";   run release cargo build --release --locked
@@ -96,8 +97,10 @@ else
     # **下限是防"抽少了"的**：解析坏掉时它会安静地少跑几条，而那是**最坏的一种绿**
     # （看起来全绿，实际有一批门禁从没跑过）。数字只增不减；真要删用例就改这里，
     # 并在提交信息里写清为什么。
-    if [ "$db_total" -lt 74 ]; then
-      echo "[FAIL] 只抽出 $db_total 条真库门禁（下限 74）：解析坏了，这一段不跑——跑了也是假绿"
+    # 74 → 98（2026-09-26）：补上此前从来没在 CI 里跑过的 24 条（擦除/gag 账本、
+    # 幂等初始化、执行层与心智存储契约等），名单由 `Execute` 那一步登记进 workflow。
+    if [ "$db_total" -lt 98 ]; then
+      echo "[FAIL] 只抽出 $db_total 条真库门禁（下限 98）：解析坏了，这一段不跑——跑了也是假绿"
       fail="$fail db-names-floor"
     else
       db_pass=0; db_fail=0

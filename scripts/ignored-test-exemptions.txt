@@ -1,0 +1,15 @@
+# 每条 `#[ignore]` 用例都必须**被 CI 点名**，或者在这份清单里写明**为什么不跑**。
+#
+# 判据与理由由 `scripts/ci-check-ignored-tests.py` 机械检查（CI 与 scripts/ci-local.sh
+# 都跑）：没点名又不在清单里 = 红；清单里的条目已经不是 #[ignore] 用例了（改名 / 删了 /
+# 已经接进 CI）= 同样红——**清单自己也会腐坏**，"以为它是有意豁免的"比漏登记更难发现。
+#
+# 格式：`用例全名<TAB>理由`。# 开头与空行跳过（本文件本身只有这几行注释与下面四条）。
+#
+# 只收 `-p model --lib` 这个 target 里的用例：那是真库门禁逐条按名字跑的那个 target。
+# 仓里另有 3 条 #[ignore] 在别的 target（yunxi-core 的两条大权重用例、boundary_integration
+# 的那条 Redis 用例，后者**已经在 CI 里**），范围说明见脚本的文档。
+model::tool_access::tests::live_model_reaches_for_the_recall_tools	要 BOT_API_TOKEN 与真实模型端点，跑一次会真的花钱——CI 里给不了凭据，也不该让每次 PR 都花这笔钱。本机按 --ignored 手工跑。
+model::utils::tests::live_model_calls_reply_action_tool	同上：要真实模型端点并产生费用；它验的是"她到底会不会调 reply_action 工具"，属于模型行为抽查，不是回归网。
+yunxi::core_model::tests::bundled_minimind_reply_prompts_produce_semantic_text	要随包的 0.1B MiniMind 权重（models/yunxi-intrinsic/，810MB，已在 .gitignore 里）——CI 的干净 checkout 没有这份资产，为它下载会让每次构建多几分钟且依赖外网。
+yunxi::memory_store::tests::production_recall_diagnostic_is_read_only	**手工的生产只读诊断**：要生产真库 + 生产 embed 服务，还要用 KOVI_DIAG_QUERIES 手工给查询词，输出是给人看的对照。不是回归网，也不该在 CI 里连生产库。

@@ -404,6 +404,68 @@ jobs:
       - name: Check instruction catalogue covers every instruction constant
         run: python3 scripts/ci-check-instruction-catalogue.py
 
+      # **每条 `#[ignore]` 必须有门禁，或者有写下来的理由**（2026-09-26）。
+      #
+      # 数了一遍才发现：`-p model --lib` 有 103 条 `#[ignore]`，CI 只点名了 75 条，
+      # **28 条从来没跑过**——里面有整组擦除用例、gag 账本、幂等初始化、执行层与心智
+      # 存储的契约。`cargo test --workspace` 不会跑 `#[ignore]`，所以"写了测试"与
+      # "有了门禁"是两件事，而后者只能靠 CI 按名字点（AGENTS §1.0 记的两次事故是
+      # 同一个形状：没有门禁的测试等于没有测试）。
+      #
+      # 判据两边都从现成的东西抽，不手写：名单从 `cargo test -- --ignored --list` 抽，
+      # "登记过"从本 workflow 抽（`ci-db-gate-names.py --coverage`）。剩下的必须出现在
+      # `scripts/ignored-test-exemptions.txt` 里且理由非空；清单里**已经不再是被忽略
+      # 用例**的条目同样报错——清单自己也会腐坏。
+      - name: Verify every ignored test is wired or exempt
+        run: python3 scripts/ci-check-ignored-tests.py
+
+      # **本轮补上的 24 条真库门禁**（2026-09-26）：它们此前一条都没在 CI 里跑过，
+      # 而每一条盯的都是**坏掉也不会崩**的那类事——
+      #   - 擦除与 gag 账本：按昵称擦除不得误伤别人的关系备注、擦完再落库不得把人
+      #     复活、gag 的 UUID 段前缀查询不得被通配符撑破、按别名逐个清干净；
+      #   - 幂等初始化：`initialize_database` 在并发/重叠调用下第二遍必须直接跳过
+      #     （撞上"约束不存在"时 `lib.rs` 是 `panic!`，整个插件起不来）；
+      #   - 存储契约：批量衰减要走 Core 的公式、维护轮要能跨不止一批、窄查询也要补满
+      #     候选下限、语义候选要真的并进词面结果（假嵌入服务在进程内起，不连外网）；
+      #   - 执行层/心智/世界模型/群冷却/关系备注：全量重写语义、擦除与运行时要共用
+      #     同一把锁、旧快照主键迁移是一次性的。
+      # 它们都只用 PostgreSQL（CI 的 service 容器），逐条 `--ignored --exact` 跑：
+      # 干净库上互不借表，指望"前面某条建过表"正是「本地绿、CI 红」的形状。
+      - name: Run the store integration tests that had no gate
+        env:
+          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
+        shell: bash
+        run: |
+          for test in \
+            agent_runs::tests::postgres_notification_gate_failure_reschedules_instead_of_failing_the_run \
+            agent_tasks::tests::postgres_initialize_database_is_idempotent_under_concurrency \
+            mood_system::tests::mood_update_persists_into_the_core_bot_state \
+            sticker_memory::tests::sticker_schema_migration_is_idempotent \
+            yunxi::bridge::tests::postgres_group_erasure_barrier_purges_runtime_references_and_mapping \
+            yunxi::erasure_tests::erasure_never_deletes_another_persons_relation_notes_by_nickname \
+            yunxi::erasure_tests::erasure_then_persist_does_not_resurrect_the_deleted_person \
+            yunxi::erasure_tests::gag_capacity_holds_under_concurrent_writes \
+            yunxi::erasure_tests::gag_prefix_lookup_uses_a_uuid_range_and_rejects_wildcards \
+            yunxi::erasure_tests::person_erasure_purges_the_gag_ledger_for_every_alias \
+            yunxi::erasure_tests::world_store_failure_must_not_take_the_person_erasure_down_with_it \
+            yunxi::eval_metrics::tests::the_two_ways_of_producing_no_reading_are_counted_separately \
+            yunxi::group_cooling_store::tests::postgres_group_cooling_store_accumulates_decays_and_deletes \
+            yunxi::memory_store::tests::bulk_decay_settles_through_the_core_formula \
+            yunxi::memory_store::tests::core_recall_folds_semantic_candidates_into_the_lexical_result \
+            yunxi::memory_store::tests::maintenance_settles_more_than_one_batch \
+            yunxi::memory_store::tests::narrow_query_still_fills_the_candidate_baseline \
+            yunxi::memory_store::tests::semantic_similarity_outranks_importance_for_unrelated_memories \
+            yunxi::mind_store::tests::postgres_cleanup_keeps_retired_beliefs_briefly_and_prunes_dangling_refs \
+            yunxi::mind_store::tests::postgres_self_model_identity_migration_is_one_shot \
+            yunxi::mind_store::tests::postgres_update_of_a_missing_record_reports_not_found \
+            yunxi::relation_note_store::tests::postgres_relation_notes_overwrite_and_stay_bounded \
+            yunxi::world_model_store::tests::postgres_save_world_is_a_full_rewrite_so_erasure_must_resync_the_runtime \
+            yunxi::world_model_store::tests::postgres_world_snapshot_and_erasure_share_one_lock_without_blocking_migrations
+          do
+            ./scripts/ci-assert-tests-ran.sh "$test" \
+              cargo test -p model --lib --locked "$test" -- --ignored --exact
+          done
+
       - name: Run P0 ledger and verifier gate integration tests
         env:
           DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
