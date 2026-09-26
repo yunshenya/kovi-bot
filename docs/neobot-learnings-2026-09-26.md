@@ -1,6 +1,16 @@
 # NeoBot 经验落地：已完成项与待办交接
 
-> **状态：** 在办方案 · 2026-09-26 · 从 NeoBot（`SuperQuail/NeoBot`）全面分析里筛出可移植项，第一批已落地并发版；第二批两项待做
+> **状态：** 在办方案 · 2026-09-26 · 从 NeoBot（`SuperQuail/NeoBot`）全面分析里筛出可移植项：
+> 第一批九项已落地并发版（`b0c9c391`），**第二批两项已落地**（见下），剩下"上线量前缀命中率"
+> 与"私聊关系语气要不要一起搬"两件待定（文末）
+
+**这一轮（第二批）落地了什么**
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| `6ed6157` | Core 提示词装成「稳定头 / 对话 / 逐轮块」：人格独占头部（逐字不变），历史按追加生长，一切逐轮才有的块（念头抓人度、关系/情绪数值、记忆、档案、世界投影、回合契约、工具口径）排在用户原文之后 | `scripts/ci-local.sh` 12 组 + 74 条真库门禁全绿；两条新用例在"把尾段挪回对话之前"的变异下**红** |
+| `767d444` | 修：群擦除用例缺 `yunxi_action_delivery_ledger`，干净库上一直会红（接进 CI 才现形） | 干净库上修前 42P01 / 修后 1 passed；变异回错误写法复现同一条 42P01 |
+| `1a2fd09` | 24 条从没跑过的 `#[ignore]` 真库用例接进 CI（逐条 `--ignored --exact`）+ 一道"每条 `#[ignore]` 必须有门禁或写明理由"的门禁 | 干净库上 98/98 条真库门禁逐条跑通；门禁三种反例（没接线 / 僵尸豁免 / 理由为空）都红 |
 
 ## 这一轮为什么做、做了什么
 
@@ -35,8 +45,17 @@
 2. 变异脚本的"从基准整份拷回"必须在**跑过 fmt 之后**拍基准：这一轮踩过一次——
    基准拍在 fmt 之前，还原时把格式一起退回去，于是 `cargo fmt --check` 在下一个提交才红
    （`07de05c` 修的）。AGENTS.md §1.2 记的是这条的另一面。
+3. **第二批的数在交接时数错了两次**（同一类错：拿位置/名字当判据）：
+   - "全仓 106 条 `#[ignore]`、CI 跑 74 条、剩 27 条"——106 是**全仓**（另 3 条在
+     `crates/yunxi-core` 与 `plugins/model/tests/boundary_integration.rs`），
+     `-p model --lib` 是 **103** 条；"CI 跑 74 条"是 `ci-db-gate-names.py` 的口径
+     （**按设计跳过要 Redis 的步骤**，本机没 Redis），而 `redis_store::tests::` 那条
+     **本来就在 CI 里**。所以真没接线的不是 27 而是 **28**（多的一条是本轮新加的）。
+   - 教训与 §1.0 同源：**"CI 跑了几条"这个问题只有一个权威答案**——拿 ci.yml 当正本
+     数（含 Redis 步骤、含 `for test in` 循环里那份名字），不要拿"本机跑得动几条"的
+     名单去当覆盖数。这道新门禁（`ci-check-ignored-tests.py`）现在把它钉住了。
 
-## 待办一：Core 路提示词前缀稳定化
+## 第二批一（已落地 `6ed6157`）：Core 路提示词前缀稳定化
 
 **问题**：`plugins/model/src/yunxi/core_model.rs` 用十几处 `messages.insert(0, …)` 把
 "当轮才有、顺序随条件变"的块插到最前（`:7161-7449` 一带），persona 最后才插（`:7449`）
@@ -55,20 +74,72 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
   在请求体侧零命中），所以"命中率有没有变好"要用上游侧的读数验证，或先只按"system 是否
   逐轮变化"这条可本地判定的判据来钉。
 
-## 待办二：27 条 `#[ignore]` 真库用例接线
+**落地结果**（做法与验收见 `6ed6157` 的提交信息）：
 
-**问题**：全仓 106 条 `#[ignore]`，CI 里只跑了 74 条；剩下 27 条（含擦除、gag 账本、
-幂等初始化）今天没有门禁——`grep ci.yml` 对这些用例名零命中。
+- 实测是 **25 处**（不只是"十几处"）`insert(0, …)`，压出来的顺序里 persona 排在第 5 位，
+  逐轮变的块（念头 `pressure_at(now)`、关系/情绪数值、记忆、档案、世界投影）**全部夹在
+  persona 与历史之间** ⇒ 前缀从 persona 之后几段就断，整段历史每轮全价重算；
+- 改成三段：`assemble_core_messages(persona, dialogue, turn_blocks)`。装配段里
+  `messages` **到装配点才绑定**，所以在那里再写 `messages.insert(0, …)` 是编译不过的——
+  尾段只能进 `turn_blocks`。25 处 `insert(0, …)` 的相对顺序一个字没动，只换容器；
+- 顺带修了被这次装法改出来的一个坑（AGENTS §4）：**Intrinsic 那条路原来对整个列表倒着
+  取、超预算就 `break`**，尾块挪到末尾之后它会在够到对话之前先把预算吃光（本机这条路
+  2048 token ≈ 8 KB，而尾块本来就比它宽），**用户刚说的那句会被整段丢掉**。改成两趟取
+  （先取最近的对话轮，剩余预算再给资料/口径块），判据不再依赖位置；
+- `merge_system_messages` 的字段说明同步了它的真实代价：**它会把尾段 system 一起拉回
+  最前**（那是它存在的理由：Qwen 这类 template 要求 system 在最前）⇒ 打开它 = 拿前缀
+  命中换端点兼容。默认关，只有路由指向自建端点时才该开。
 
-**要做**：
-1. 按 AGENTS.md §1.0 的做法把它们加进 `.github/workflows/ci.yml`（逐条 `--exact`），
-   `scripts/ci-local.sh` 的名单是从 workflow 抽的，因此会自动跟上；
-2. 加一条断言："每条 `#[ignore]` 必须在 ci.yml 里出现，或在豁免清单里有理由"
-   （`scripts/ci-db-gate-names.py` 已经在做类似的事，可以扩展它）；
-3. 按 §1.1 逐条对真库跑一遍（本机 PostgreSQL 18 + `kovi_test` 角色），别整批跑。
+**验收里没做到的那一半（如实记账）**：交接里点的两个"现成手段"这轮都没跑——
+`scripts/verify-chat-shape.sh` 量的是**线上正在跑的那一版**（这轮改动还没上线），
+`scripts/chat_shape_ab.py` 比的是**契约正文**（这次一个字都没改，它按构造就测不出差异）。
+真正钉住这件事的是三条新用例（装配形状、连续两轮前缀逐字节相同、Intrinsic 不丢最新一轮），
+每一条都做了"改回错误实现就红"的变异验证；**命中率本身要上线后用 `llm_cached_tokens`
+（`972fca8` 加的那三个精确计数之一）量**，本机量不到。
+
+## 第二批二（已落地 `767d444` + `1a2fd09`）：28 条 `#[ignore]` 真库用例接线
+
+**问题**：`-p model --lib` 有 103 条 `#[ignore]`，CI 点名 75 条，**28 条从来没跑过**
+（含擦除、gag 账本、幂等初始化、执行层与心智存储契约）。`cargo test --workspace` 不跑
+`#[ignore]`，所以"写了测试"与"有了门禁"是两件事。
+
+**落地结果**：
+
+1. **24 条接进 `.github/workflows/ci.yml`**（新增一步 `Run the store integration tests
+   that had no gate`，逐条 `--ignored --exact`）；`scripts/ci-local.sh` 的下限跟着从
+   74 抬到 **98**（它只收"要 `--ignored` 且要 `DATABASE_URL`、跳过 Redis 步骤"的那批，
+   口径见脚本头部）。
+2. **4 条进豁免清单** [`../scripts/ignored-test-exemptions.txt`](../scripts/ignored-test-exemptions.txt)，
+   每条写明理由：2 条要真实模型端点且真花钱、1 条要 810MB 的 minimind 资产（`models/` 已
+   gitignore）、1 条是手工的生产只读诊断。
+3. **新门禁** [`../scripts/ci-check-ignored-tests.py`](../scripts/ci-check-ignored-tests.py)：
+   名单从 `cargo test -- --ignored --list` 抽，"登记过"从 workflow 抽
+   （`ci-db-gate-names.py --coverage`，含 Redis 步骤与不带 `--ignored` 的那批），
+   两边都不手写。**豁免清单里的僵尸条目同样报错**——清单自己也会腐坏。
+   已接进 CI，也接进 `scripts/ci-local.sh`（第 9.5 步）。
+4. **接线当场抓到一个真 bug**：`postgres_group_erasure_barrier_purges_runtime_references_and_mapping`
+   在干净库上 `42P01: relation "yunxi_action_delivery_ledger" does not exist`——
+   它自己列了一份 schema 清单，少了群擦除真正会走到的那几张表，而本地开发库早就有，
+   于是**一直绿在一个"这张表刚好在"的前提上**。修法是改用那份唯一的清单
+   （`erasure_tests::initialize_erasure_schemas`，见 `767d444`）。这正是这条待办
+   存在的意义：**没有门禁的测试连"它是红的"都不会告诉你**。
+
+## 还没做的两件
+
+1. **上线量前缀命中率**：`6ed6157` 的效果（`llm_cached_tokens` 占输入 token 的比例）
+   只有发版后才量得到，而这次改动属于**行为变更**，不在 AGENTS.md §2.1 那条"只增读数"
+   的窄授权里，要发得先问。
+2. **私聊 system 里的关系语气**（交接里说"一并评估"）：现在 `relationship_level` 由
+   `generate_private_system_prompt`（`utils.rs`）拼进**头部那条 system**，同一个事实
+   又由 `attach_private_profile_context` 作为尾段 Data 块下发一次。评估结论：它**逐轮不变**
+   （按人稳定，只在等级真的变时才动），所以**不是**这次要修的那类逐轮抖动；能再拿到的
+   只有"换人也不变 ⇒ 跨会话共用同一段前缀"这一点收益，代价是把一条**指令**降级成尾部块。
+   建议先不动，等上线后的命中率读数说话。
 
 ## 相关材料
 
 - NeoBot 侧分析快照与完整报告在 `/tmp/neobot-analysis/`（临时目录，不随仓库走）；
-- 本轮每个提交的信息里都写了**验证清单**与**变异验证结论**，包括"哪一格没有自动化覆盖"
-  的如实声明（usage 的接线、工具历史预算的接线），需要时按那里补接缝用例。
+- 第一批每个提交的信息里都写了**验证清单**与**变异验证结论**，包括"哪一格没有自动化覆盖"
+  的如实声明（usage 的接线、工具历史预算的接线），需要时按那里补接缝用例；
+- 第二批的变异脚本按 AGENTS.md §1.2 的形状写（基准存 `/tmp/good/`、每次从基准出发改一处、
+  还原用 `write_bytes` + `os.utime` 并 `diff -q` 复核）。
