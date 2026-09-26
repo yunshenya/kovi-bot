@@ -244,7 +244,7 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
 
    这条边界现在有用例钉着（`anchored_group_window_stops_helping_once_the_pace_slows_past_the_soft_window`）。
    谁要动 180 秒那条口径（例如"闲时也保留最近 N 条"），那条用例会红——那是一次**行为
-   变更**，得有读数说话：线上 `core_history_prefix_*` 与 `core_prompt_prefix_*` 两条
+   变更**，得有读数说话：线上 `core_history_prefix_*` 与 `wire_prompt_*` 两条
    读数就能回答"她面对的群聊节奏到底落在哪一档"。
 
 4. **一格不预设断点在哪的读数：请求与上一轮的共同前缀**（`c5eeda8f`，2026-09-26
@@ -253,16 +253,20 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    为什么还要它：第 3 条那格只说"历史窗口头有没有动"，而前缀可能断在**别的地方**——
    排在历史**之前**的任何一块（群聊的成员名单、自治轮的话题、逐轮投影）一变，后面
    整段历史就都白搭，而那格读数看不出来。这格把整份请求按 64 字节切块做指纹，与
-   同一会话上一轮**逐块比**，记 `core_prompt_prefix_blocks_reused` 与
-   `core_prompt_blocks_total`；比值就是"上游最多能命中多少"。
+   同一会话上一轮**逐块比**。`c5eeda8f` 最初只装在 Core 的装配点上，`73429b48` 起
+   **搬到传输层**（`model::prompt_prefix`）：宿主那条路（日常大多数）与 Core 那条路
+   共用同一套切块与比对，只差一个键（群号 / QQ 号 vs 会话 UUID）。记两对计数——
+   全体 `wire_prompt_blocks_total` / `wire_prompt_prefix_blocks_reused`，以及**只算
+   对话轮**的 `wire_prompt_conversation_*`（影子提问、工具清单查找、面板探针那些
+   每轮都是新拼的提示词，混进来会把"对话前缀复用"读低）。比值就是"上游最多能命中多少"。
 
    ```bash
    DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
    psql "$DB" -c "SELECT day,
-       max(amount) FILTER (WHERE metric='core_prompt_prefix_blocks_reused') AS 共用块,
-       max(amount) FILTER (WHERE metric='core_prompt_blocks_total')         AS 总块,
-       round(100.0 * max(amount) FILTER (WHERE metric='core_prompt_prefix_blocks_reused')
-             / nullif(max(amount) FILTER (WHERE metric='core_prompt_blocks_total'), 0), 1) AS 可命中前缀占比
+       max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused') AS 共用块,
+       max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total')         AS 总块,
+       round(100.0 * max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused')
+             / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total'), 0), 1) AS 可命中前缀占比
      FROM yunxi_metrics_daily WHERE day >= current_date - 7 GROUP BY day ORDER BY day;"
    ```
 
