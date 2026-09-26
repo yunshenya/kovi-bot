@@ -168,6 +168,9 @@
     "group_interjection.min_message_chars": {
       "doc": "只有达到该长度的消息才会作为候选，减少过短消息触发语义判断。"
     },
+    "group_interjection.promote_shadow_candidates": {
+      "doc": "**延后晋升**：判断类规则挡下一条消息之后，反事实提问若回来说\"她会开口\"， 就把那条消息**补交给 Core** 当候选。 三档，默认 `\"off\"`： - `\"off\"`：只记录不补交（现状）； - `\"dice\"`：**只补骰子没抽中的那些**（§9.76 建议的第一步——那里本来就没有判据， 只有一枚按本群近况调制的硬币，换掉它不会削弱任何判据）； - `\"all\"`：判断类规则全交（骰子＋长度＋攒够没有）。量级最大（§9.80 估 ≈ 可见回复翻倍）。 无论哪一档都**不改变任何既有判定**——门该挡还是挡，挡下之后才有这次补交， 所以调回 `\"off\"` 就能回到现状，不必回滚判定。"
+    },
     "group_interjection.reply_gap_secs": {
       "doc": "同群两次群聊可见回复（点名或未点名）之间的最短间隔（秒）。 对\"每句话都回\"的刷屏波次做硬性控制。 点名与未点名**共用**这一份额度（`reserve_visible_reply_slot` 不看身份）。 管理员豁免的是**等待间隔**（调用方传 `gap=0`）：管理员的话是明确 指令，不该被\"刚刚回过别人\"挡在门外；`reply_rate_limit` 频率上限对 所有人一致，所以豁免的只是等待，不是额度。 （注释原先写着\"管理员豁免\"却与实现对不上，2026-09-14 更正；当天 又按实测把间隔豁免补了回来——管理员指令被 20 秒间隔静默丢掉。）",
       "hint": "群聊可见回复节奏的确定性硬限制（显式识图/教学/命令不受限，管理员与普通 成员同等受限）：同群两次可见聊天回复至少间隔 reply_gap_secs，每 reply_rate_window_secs 内最多 reply_rate_limit 条。2026-09-14 实测：一场 正常来回 50 秒就把 4 条打满，之后 600 秒内连被点名的消息都会被静默； 抬到 10 后防刷屏仍由 reply_gap 与逐回合限流承担。 这是\"几乎每句话她都回复\"的最终兜底——无论模型想接多少，同群可见回复 频率都被压住。管理员**点名**那一档豁免等待间隔与额度（0 秒 + 允许超额度）： 明确指令不该被\"她刚刚聊得很热闹\"丢掉；未点名的自动接话仍按普通额度， \"句句都回\"的防线不受影响。名额是乐观预留的，回合最终没发出可见消息会立刻归还。"
@@ -263,6 +266,12 @@
       "doc": "是否让模型自己决定记什么（`memory.remember` 工具，默认开）。 [`Self::core_writeback_enabled`] 记的是\"聊过什么\"（每个投递成功的回合照抄一遍）， 这个开关记的是\"她判断值得留下的东西\"——用户说出的偏好、身份细节、约定。 关掉只是不再提供这个工具，机械留档不受影响。",
       "hint": "让模型自己决定记什么（memory.remember 工具，默认开）。上面那个开关记的是\"聊过 什么\"（每个回合照抄一遍），这个记的是\"她判断值得留下的事\"：对方的偏好、身份细节、 约定。关掉只是不再提供这个工具，机械留档不受影响。"
     },
+    "memory.recall_log_enabled": {
+      "doc": "**召回账本开关（默认开）。** 记的是\"这一轮召回了哪些记忆、名次与各分量如何\"（表 `yunxi_memory_recalls`）。 它是 P0 的采集项：学习型 reranker 的训练标签、以及\"回忆即强化\"这条假设的 对照数据都出自这里，而**回放数据无法事后补采**，所以默认就开着。 关掉即立刻停写（已写入的行按下面的保留期自然老去）。"
+    },
+    "memory.recall_log_retention_days": {
+      "doc": "召回账本的保留天数（默认 30）。它是训练数据不是事实来源，所以比记忆的 `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。"
+    },
     "memory.silent_turn_hourly_limit": {
       "doc": "同一会话每小时最多落档多少条沉默回合（默认 20）。 护栏针对的是\"接续窗口内确定性放行\"——热闹的群可以在一小时内让大量未点名 消息进入语义评估。超限只留日志，不落档：宁可丢冷场噪声，也不让观察流把 召回池冲淡。",
       "hint": "同一会话每小时最多落档多少条沉默回合（默认 20）。护栏针对\"接续窗口内确定性放行\"： 热闹的群能在一小时里让大量未点名消息进入语义评估。超限只留日志、不落档。"
@@ -274,6 +283,9 @@
     "memory.silent_turn_writeback_enabled": {
       "doc": "是否把\"读过但没回\"的回合也写进长期记忆（默认开）。 Core 路的长期记忆是\"投递成功才写\"：被抽样进语义评估、最后判沉默的回合 什么都不留——她**读过了**（模型判定、短期上下文里也有），一小时后却像从没 发生过；反倒是没被抽样的噪声会被 Host 那条观察流留档。打开这个开关，沉默 回合也留一条入站行（不含回复行），语义上就是\"她看到过\"。 与 [`Self::core_writeback_enabled`] 的关系：那个开关决定\"写不写\"，这个决定 \"沉默回合算不算数\"，关掉即回到旧行为（只写投递成功的回合）。",
       "hint": "把\"读过但没回\"的回合也写进长期记忆（默认开）。Core 路的写入是\"投递成功才写\"， 被抽样进语义评估、最后判沉默的回合什么都不留——她读过了（模型判定过、短期上下文 里也有），一小时后却像从没发生过；而没被抽样的噪声反而被 Host 观察流留了档。 打开后沉默回合也写一条入站行（不写回复行），语义就是\"她看到过\"。"
+    },
+    "memory.sticker_ttl_days": {
+      "doc": "表情包素材的保留天数（有消费点，见 `sticker_ttl_days()`）。 这里曾经还有 `profile_ttl_days` / `summary_ttl_days`：两个键**全仓没有任何消费点**， 却被模板写成\"画像/摘要保留天数\"，让人以为它们会被清理（审计 A12）。删掉之后， 旧配置里残留的键会被往返判据报成未知键（启动只 WARN、后台保存会拒收），所以 删键的同一批里也把 `bot.conf.toml` / `bot.conf.example.toml` 里的键清掉了。"
     },
     "mind.event_update_timeout_ms": {
       "hint": "新消息进入 Core 前的 Mind 确定性更新预算；超时会 fail-soft，不阻塞回复。"
@@ -736,6 +748,9 @@
     "server_config.max_retries": {
       "doc": "可重试错误的额外重试次数"
     },
+    "server_config.merge_system_messages": {
+      "doc": "发出去之前把**多段 system 合成一段**。 # 为什么需要它 Core 一轮下来是 11–12 段 system（人格 + 各条宿主指令 + 世界/关系/情绪口径）， 这是 `messages.insert(0, …)` 一层层插出来的。而**不少模型的 chat template 拒绝多条 system**：实测 `Qwen3.5-4B` 直接 500（`System message must be at the beginning`），`scripts/probe-model-endpoint.py` 就是量这个的。 合与不合，**信息完全一样**（同样的文本、同样的次序，只换个装法）， 所以这是一次纯粹的装法转换，不改任何一条正文。 # 默认关 关着 = 当前生产收到的报文一个字都不变。要用本地/自建端点时再打开 （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。"
+    },
     "server_config.model_name": {
       "doc": "使用的模型名称"
     },
@@ -744,6 +759,10 @@
     },
     "server_config.requires_auth": {
       "doc": "是否要求主模型携带 Bearer Token"
+    },
+    "server_config.stream_include_usage": {
+      "doc": "流式请求里带上 `stream_options.include_usage`，让上游在最后一个 chunk 报用量。 # 为什么默认关 这是**唯一**一处会改动出网请求体的读数开关：`stream_options` 是 OpenAI 兼容 协议里的可选字段，个别端点对未知字段是硬拒（400）而不是忽略。关着 = 报文与 之前一个字都不差，此时精确用量只统计非流式调用（那批本来就会返回 `usage`）。 打开前先用 `scripts/probe-model-endpoint.py` 确认端点接受它。打开后流式调用的 输入/输出/缓存命中 token 才会进那三张\"精确\"卡。",
+      "hint": "流式请求带上 stream_options.include_usage，让上游在最后一个 chunk 报用量。 默认关：这是唯一一处会改动出网请求体的读数开关，个别端点对未知字段是硬拒（400）。 打开前先用 scripts/probe-model-endpoint.py 确认端点接受；打开后\"模型输入/输出/ 缓存命中\"三张精确用量卡才会统计流式调用。"
     },
     "server_config.supports_vision": {
       "doc": "当前主模型是否可以直接接收图片"
@@ -892,7 +911,7 @@
       "doc": "TTL (seconds) applied to observations derived from chat world facts."
     },
     "world_model.persist": {
-      "doc": "Persist the always-on in-memory World Model to Postgres (restart recovery, v4 §130). Requires a configured database."
+      "doc": "Persist the in-memory World Model to Postgres (restart recovery, v4 §130). Requires a configured database."
     },
     "world_model.persist_interval_secs": {
       "doc": "Persistence write interval (seconds)."
@@ -957,8 +976,9 @@
     "qq_sticker": "芸汐发表情包用的自有素材库配置。 素材只来自这里配的目录——她不会把聊天里别人的表情存下来再发出去。目录里的 每个图片文件就是一张可用表情包，文件名（去掉扩展名）就是它的标签，例如 `无语又想笑.gif` 的标签是 `无语又想笑`；`开心-1.png`、`开心-2.png` 这类 带编号的名字会归到同一个标签 `开心` 下。 默认关闭。打开后她才能在回复里带表情包；关掉时提示词里根本不会出现这个 出口，模型不知道自己有一个当下用不了的能力。",
     "qq_voice": "芸汐主动发语音消息的配置。 复用通话功能那套本机 TTS 服务（sherpa-onnx，只监听回环），把模型决定用语音 说出来的回复合成成音频，再交给 NapCat 以 QQ 语音消息发出。默认关闭。",
     "reminders": "持久化提醒任务配置。",
+    "reply_pacing": "回复配速：第一条气泡之前的「读 + 打字」停顿。 为什么要有它：她原先的思考时间中位 2.36 秒，且与对方那条消息多长无关—— 模型一返回话就出去了，\"读\"与\"打字\"这两段时间在投递链路上根本不存在。 这一段补的就是它（观感，不是判定：不改变她说什么、也不改变她说几条）。 标定：读的底时 + 每 100 个入站字的时间 + 她每个字的时间，夹在 [min_ms, max_ms]。 10 字消息 → 22 字回复 ≈ 1.5 秒；200 字 → 22 字 ≈ 2.3 秒；500 字 → 40 字 ≈ 4.3 秒。 只对回复生效：主动开口有自己的 prepared_grace_ms，语音/歌声/只发表情的回合不吃。 关掉配速用 enabled = false（那时是真的不等，不是\"等一个很小的值\"）。",
     "server_config": "服务器配置结构体 包含连接AI模型服务器所需的配置信息",
-    "world_model": "World Model v4 是认知运行时的必选模块，始终维护观察、情境、场景与预测状态，不提供总开关。这里仅配置持久化策略与行为投影：persist 控制是否落盘，reply_context 控制是否把有界世界摘要注入回复，influence_mode 控制是否让世界状态影响执行门控。shadow_mode 只影响状态文案，不门控运行时。",
+    "world_model": "World Model v4 runtime config (plugins/model side). The World Model is a mandatory part of the runtime: it is always initialized, observes inbound state, and participates in persistence/recovery when a store is available. This configuration controls storage and behavioral projection, not whether the model exists. 注意 [`Self::shadow_mode`] **不门控任何行为**：全仓只有两个消费点（启动日志与 `#world-status`），都只是往状态行里拼一个 `shadow=true` 字样。别把\"影子模式 = 安全\" 的保证寄托在它身上——真正拦住行为的是 `reply_context` 与 `influence_mode`。",
     "world_sensors": "World-sensor framework config. Additive and disabled by default so it never disturbs the normal chat deployment. When enabled, a bounded background scheduler polls each configured sensor and, on a meaningful state change, feeds a durable world fact (and, when watched, a surfaceable open loop) into the core via `observe_world_fact`."
   }
 }
