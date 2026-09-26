@@ -151,6 +151,14 @@ pub(crate) async fn params_model_with_tool_access(
     vision_images: &[VisionImage],
     progress: Option<Arc<ThinkingReporter>>,
 ) -> ReplyTurn {
+    // 这一轮**有多少是上一轮的原样前缀**（只增读数，见 `prompt_prefix` 模块）。
+    // 宿主这条路的键就是会话本身（群号 / QQ 号）；Core 那条路在它自己的装配点记，
+    // 两边共用同一套切块与比对，只差一个键。
+    crate::model::prompt_prefix::record_prompt_prefix(
+        crate::model::prompt_prefix::key_for_destination(tool_context.destination),
+        messages,
+        crate::model::prompt_prefix::is_conversation_turn(tool_context.context),
+    );
     // "工具轮"：这一轮本来就该带工具（群被暂停 / 语义层判定要查 / 关键词命中）。
     let tool_turn = tool_context.group_paused
         || tool_context.requires_structured_tool_turn()
