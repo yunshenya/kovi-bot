@@ -126,9 +126,36 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
 
 ## 还没做的两件
 
-1. **上线量前缀命中率**：`6ed6157` 的效果（`llm_cached_tokens` 占输入 token 的比例）
-   只有发版后才量得到，而这次改动属于**行为变更**，不在 AGENTS.md §2.1 那条"只增读数"
-   的窄授权里，要发得先问。
+1. **上线量前缀命中率**（代码已发版 `f9e8b4ad`，读数留给真实流量）：
+   - **发布**：`scripts/deploy-local.sh --require-clean` 于 2026-09-26 12:55 CST 上线，
+     revision `f9e8b4ad`，readiness 通过。启动日志里那两条 WARN 都是**旧行**
+     （`no_unregistered_system_text` 自己写明"最早 09-20、最近 09-25"），不是这次改动。
+   - **前提一：端点得认这个读数开关。** 主回复路径是**全流式**，而流式默认不上报
+     `usage`。在生产端点上实测：带 `stream_options.include_usage` HTTP 200 且回
+     `usage`（含 `prompt_cache_hit_tokens` / `prompt_tokens_details.cached_tokens`），
+     **不带则一个字都不回**——所以此前 `llm_prompt_tokens` 那几格只有非流式的识图与
+     面板探针在写（当天 9525 输入 / 5376 命中，约占估算总量的 3%），
+     **主回复路径此前没有任何基线**。
+   - **前提二：打开 `server_config.stream_include_usage`**（2026-09-26 13:24 CST，经
+     同意后改的生产配置）：先备份到 `/var/backups/kovi-bot-toml-20260926-132451`，
+     写进 `current/bot.conf.toml` 的 `[server_config]`（发布时会继承），再
+     `POST /api/config/reload` 回读生效值——`stream_include_usage=True`、
+     `merge_system_messages=False`（后者必须是 false，尾段装法才在线上成立）。
+   - **读法**（服务器上跑；`llm_cached_tokens / llm_prompt_tokens` 就是命中率）：
+
+     ```bash
+     DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+     psql "$DB" -c "SELECT day,
+         max(amount) FILTER (WHERE metric='llm_prompt_tokens') AS 输入,
+         max(amount) FILTER (WHERE metric='llm_cached_tokens') AS 命中,
+         round(100.0 * max(amount) FILTER (WHERE metric='llm_cached_tokens')
+               / nullif(max(amount) FILTER (WHERE metric='llm_prompt_tokens'), 0), 1) AS 命中率
+       FROM yunxi_metrics_daily WHERE day >= current_date - 7 GROUP BY day ORDER BY day;"
+     ```
+   - **对照口径要小心**：改造**之前**主路径没有读数，所以不存在"改造前后同日对比"。
+     能回答"值不值"的两条路：① 看打开之后的**绝对值**稳定在什么水位；
+     ② 要严格 A/B 就把旧 revision（服务器 `releases/` 里留着最近 5 个，含 `b0c9c391`）
+     重发一个窗口再比——那是一次有意的回退发布，要另说。
 2. **私聊 system 里的关系语气**（交接里说"一并评估"）：现在 `relationship_level` 由
    `generate_private_system_prompt`（`utils.rs`）拼进**头部那条 system**，同一个事实
    又由 `attach_private_profile_context` 作为尾段 Data 块下发一次。评估结论：它**逐轮不变**
