@@ -51,9 +51,11 @@ STRUCT_RE = re.compile(
 )
 # 结构体字段声明：四空格缩进 + `名字:`。
 FIELD_RE = re.compile(r"^    (?P<name>[a-z][a-z0-9_]*):", re.M)
-# 访问器声明：`pub fn name(&self)` / `pub const fn name(&self)`。
+# 访问器声明：`pub fn name(&self)` / `pub const fn name(&self)`
+# 也接受 `&self` 之后还有参数的形式（`pub fn may_call_for(&self, motive: …) -> bool`）
+# ——漏掉这类签名会把**活键**判成死键，那是会误删的假阳性。
 ACCESSOR_RE = re.compile(
-    r"pub (?:const )?fn (?P<name>[a-z][a-z0-9_]*)\s*\(\s*&self\s*\)[^{]*\{"
+    r"pub (?:const )?fn (?P<name>[a-z][a-z0-9_]*)\s*\(\s*&self\s*(?:,[^)]*)?\)[^{]*\{"
 )
 
 
@@ -80,9 +82,7 @@ def accessor_body_reads() -> dict[str, set[str]]:
     这个脚本只回答"有没有人读它"。
     """
     reads: dict[str, set[str]] = {}
-    header = re.compile(
-        r"pub (?:const )?fn (?P<name>[a-z][a-z0-9_]*)\s*\(\s*&self\s*\)[^{]*\{"
-    )
+    header = ACCESSOR_RE
     for path in config_files():
         text = path.read_text(encoding="utf-8")
         for match in header.finditer(text):

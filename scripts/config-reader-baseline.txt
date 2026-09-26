@@ -2,30 +2,41 @@
 #
 # 两类都收在这里，因为两者都"配了不生效"：
 #   - dead：全仓没有任何代码读它（连 config/ 内部都没有）；
-#   - internal：只在 config/ 内部被读——`validate()` 的范围检查、投影到 Core、
+#   - internal：只在 config/ 内部被读——validate() 的范围校验、投影到 Core、
 #     测试断言都算这一类。范围校验读它不等于它生效：改了值不会有任何行为变化。
 #
 # 只减不增：新增一条 = 新加了一个配了不生效的键，门禁会红。
 # 清掉一个键（连同两份 toml 里的键）之后，把它从本文件删掉，
 # 门禁会提示"基线里这些已经有读者了/已被删除"，跑 --update 收紧即可。
 #
-# 2026-09-26 基线建立时的分类：(dead 2 / internal 18)，ok 377。
+# 2026-09-26 基线建立：共 19 条（dead 2 + internal 17），有消费者 378 条。
+#
+# ⚠️ 2026-09-16 那次评审给的"10 个死键"清单**不准确**：按访问器判定后，其中 8 个
+# （topic.recent_topic_cooldown_secs、silence 的 decay_days/negative_threshold/
+# warm_recovery_count、group_interjection 的三个 sticker_reaction_*、proactive.call_motives）
+# 都有真实消费者——当初是按"字段名 == 访问器名"grep 的，漏掉了带额外参数的访问器
+# （`pub fn may_call_for(&self, motive)` 这类）。门禁按访问器函数体判定，就是为了不再犯这个错。
+#
 ambient_impulse_ceiling (plugins/model/src/config/expression.rs)
+# **故意保留**：字段文档写明是旧版配置的反序列化兼容位（未知键会被拒收，删了会让旧配置启动失败）
 autonomous_conversation_group_max_turns (plugins/model/src/config/proactive.rs)
+# 功能未接线：EmbeddingClient::rerank 挂着 #[allow(dead_code)]，只有它自己的测试调用（roadmap 的 P3 学习型 reranker 还没做）
 embedding_rerank_enabled (plugins/model/src/config/memory.rs)
+# 同上：随 rerank 一起未接线
 embedding_rerank_top_n (plugins/model/src/config/memory.rs)
 evidence (plugins/model/src/config/cognition.rs)
 expectation_pressure_ceiling (plugins/model/src/config/expression.rs)
 expectation_pressure_gain (plugins/model/src/config/expression.rs)
 explicit_user_info (plugins/model/src/config/cognition.rs)
 expression_threshold (plugins/model/src/config/expression.rs)
-hangup_keywords (plugins/model/src/config/qq_call.rs)
 low_energy_floor (plugins/model/src/config/expression.rs)
+# 只有 validate() 的范围校验读它，没有任何消费者
 max_pending_per_scope (plugins/model/src/config/executive.rs)
 observation (plugins/model/src/config/cognition.rs)
 prediction_error (plugins/model/src/config/cognition.rs)
 prediction_success (plugins/model/src/config/cognition.rs)
 promote_shadow_candidates (plugins/model/src/config/group_interjection.rs)
+# 只有 validate() 的范围校验读它，没有任何消费者
 recent_limit (plugins/model/src/config/executive.rs)
 repeated_evidence (plugins/model/src/config/cognition.rs)
 sample_inertia (plugins/model/src/config/cognition.rs)
