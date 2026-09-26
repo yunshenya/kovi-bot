@@ -1404,14 +1404,107 @@ mod tests {
         classify_turn_tool_calls, completed_group_followup_response,
         completed_group_message_response, context_prompt_mode, interrupted_turn,
         likely_requires_tool_protocol, merge_group_send_result, offers_sticker_tool_alone,
-        refuse_tool_call, reminder_failure_response, required_group_followup_failure,
-        required_group_message_failure, tool_result_has_task_status, tool_round_limit,
+        params_model_with_tool_access, refuse_tool_call, reminder_failure_response,
+        required_group_followup_failure, required_group_message_failure,
+        tool_result_has_task_status, tool_round_limit,
     };
     use crate::model::MessageDestination;
     use crate::model::reply::REPLY_ACTION_TOOL_NAME;
     use crate::model::reply::ReplyActionOutcome;
     use crate::model::tool_access::{ToolExecutionContext, ToolExecutionResult};
     use crate::model::{BotMemory, ReplyScope, Roles};
+
+    /// **端到端接缝：前缀读数真的有生产者。**
+    ///
+    /// 单元测试证明判据与缓存对，但证明不了"那条路真的会调它"——而这个仓库里反复出现
+    /// 的一类 bug 正是"机制在、文档齐、测试绿，但没有生产者"。这条用例走**真实传输路径**
+    /// （`params_model_with_tool_access` + 模型替身，不出网）：
+    ///
+    /// - 第一次调用（这个会话在本进程里第一次）⇒ 总块数与**冷启动**都增加；
+    /// - 第二次（同一会话、多一句）⇒ **可复用块数**增加，且第二次记的那份前缀不是零。
+    ///
+    /// 断言只写方向（`>`）不写相等：计数器是进程级共享的，别的用例并行跑时也会往同一个
+    /// 键上记，只有"我的这次调用至少让它涨了"是稳的。
+    #[test]
+    fn the_prefix_readout_has_a_producer_on_the_host_path() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let scope = ReplyScope::Group(9_555_777);
+            let ticket = crate::model::interrupt::interrupt(scope).await;
+            let context = ToolExecutionContext {
+                subject_id: 9_555_777,
+                actor_user_id: 0,
+                speaker_person_id: None,
+                encoding: None,
+                is_admin: false,
+                is_main_admin: false,
+                context: "group_chat",
+                destination: MessageDestination::Group(9_555_777),
+                source_message_id: None,
+                scheduled: false,
+                group_paused: false,
+                runtime_bot: None,
+                sticker_teaching: None,
+                requires_reminder_create: false,
+                requires_agent_run_create: false,
+                requires_group_message_send: false,
+                requires_group_followup: false,
+                requires_external_tool: false,
+                allow_reply_actions: false,
+            };
+            let total_before = crate::metrics::recorded_today_named("wire_prompt_blocks_total");
+            let cold_before = crate::metrics::recorded_today_named("wire_prompt_cold_blocks_total");
+            let reused_before =
+                crate::metrics::recorded_today_named("wire_prompt_prefix_blocks_reused");
+
+            // **内容要长于一块（64 字节）**：比对是按块对齐的，短于一块的提示词再怎么
+            // 相同也算不出"共同前缀"（本机实测：一句"在吗"两轮下来复用恒为 0，而线上
+            // 请求是 24–44 KB，所以这不是问题，但夹具必须够长才测得到东西）。
+            let mut messages = vec![BotMemory {
+                role: Roles::User,
+                content: "在吗，今天群里聊得挺热闹的，你刚才说的那件事我还想再问问".repeat(3),
+            }];
+            let _ = crate::model::llm_mock::with_mock_model(
+                "prefix-readout-producer",
+                |_request| "在的呀".to_string(),
+                params_model_with_tool_access(
+                    &mut messages,
+                    context.clone(),
+                    ticket,
+                    None,
+                    &[],
+                    None,
+                ),
+            )
+            .await;
+            assert!(
+                crate::metrics::recorded_today_named("wire_prompt_blocks_total") > total_before,
+                "这一轮必须记下总块数（读数在这条路上没有生产者）"
+            );
+            assert!(
+                crate::metrics::recorded_today_named("wire_prompt_cold_blocks_total") > cold_before,
+                "本进程里这个会话的第一轮必须记成冷启动"
+            );
+
+            // 第二轮：同一会话、内容更长 ⇒ 有可复用前缀。
+            messages.push(BotMemory {
+                role: Roles::User,
+                content: "那你接着说".to_string(),
+            });
+            let ticket = crate::model::interrupt::interrupt(scope).await;
+            let _ = crate::model::llm_mock::with_mock_model(
+                "prefix-readout-producer-2",
+                |_request| "今天挺好".to_string(),
+                params_model_with_tool_access(&mut messages, context, ticket, None, &[], None),
+            )
+            .await;
+            assert!(
+                crate::metrics::recorded_today_named("wire_prompt_prefix_blocks_reused")
+                    > reused_before,
+                "同一会话的第二轮必须记下可复用的前缀——否则前缀是真断了，或者读数没接上"
+            );
+        });
+    }
 
     #[test]
     fn message_action_words_do_not_expose_the_tool_registry() {
