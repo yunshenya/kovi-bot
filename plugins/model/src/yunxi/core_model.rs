@@ -6280,7 +6280,7 @@ fn reply_looks_complete(text: &str) -> bool {
 /// 收尾标记**，"我在这儿" 这种没有尾标点的口语收尾也会被判成没说完，而"没说完"
 /// 与"被输出预算掐断"在文本上分不开。宁可少给一次续聊，也不要让半句话之后
 /// 再追半句（真正的截断信号 `finish_reason` 在这一层已经拿不到了）。
-fn visible_reply_invites_continuation(bubbles: &[String]) -> bool {
+fn visible_reply_invites_continuation(kind: ConversationKind, bubbles: &[String]) -> bool {
     if bubbles.is_empty() {
         return false;
     }
@@ -6291,7 +6291,27 @@ fn visible_reply_invites_continuation(bubbles: &[String]) -> bool {
     let joined = bubbles.join("\n");
     // A cut-off reply must not invite a follow-up: its dangling ending is an
     // artifact of the output budget, not something left hanging on purpose.
-    reply_looks_complete(&joined) && reply_asks_something(&joined)
+    if !reply_looks_complete(&joined) {
+        return false;
+    }
+    match kind {
+        // **私聊：说完整一句就够，不再要求句尾带问句**（2026-09-27 改）。
+        //
+        // 旧判据要求"留了话头"（`reply_asks_something`）才给续聊机会，而提示词又明确
+        // "不要为了继续聊而追加空泛的追问"——两条一叠加就把私聊锁成**一问一答**：
+        // 她答完一句陈述，永远赢不到第二拍。线上实测（近 24 小时出站账本）：私聊
+        // 11 轮 11 行，**每轮 1.00 句、零条第 2 句**。
+        //
+        // 放开之后仍然不是"随便续"：篇幅上限与"说完整"两条照旧，而且续聊要等到
+        // `autonomous_conversation_idle_secs`（生产 30 秒）**没人说话**才兑现；
+        // 兑现时那轮的指令本来就写着"确实没有真实下一句，或现在更适合等对方回应时
+        // 保持空白"——所以"要不要说"仍由她判断，这里只负责"给她一次机会"。
+        ConversationKind::Direct => true,
+        // 群聊保持原判据：群里的第二拍要跟节奏预算抢时间，只有"她确实留了话头"
+        // （问句或"吧/吗/呢"这类收尾）才值得占那一拍。
+        ConversationKind::Group => reply_asks_something(&joined),
+        ConversationKind::System => false,
+    }
 }
 
 /// 这一轮的可见回复是否为自己赢得了一次自主续聊。
@@ -6309,13 +6329,10 @@ fn visible_turn_continuation(
     input: &PlannerInput,
     bubbles: &[String],
 ) -> Option<ConversationTurnDirective> {
-    matches!(
-        conversation_kind_for_turn(input),
-        Some(ConversationKind::Direct | ConversationKind::Group)
-    )
-    .then(|| visible_reply_invites_continuation(bubbles))
-    .filter(|invites| *invites)
-    .map(|_| ConversationTurnDirective::Continue)
+    conversation_kind_for_turn(input)
+        .filter(|kind| *kind != ConversationKind::System)
+        .filter(|kind| visible_reply_invites_continuation(*kind, bubbles))
+        .map(|_| ConversationTurnDirective::Continue)
 }
 
 /// ConversationKind of the event a visible plan belongs to.
@@ -13948,35 +13965,49 @@ mod tests {
     #[test]
     fn visible_reply_continuation_only_follows_finished_threads() {
         let bubbles = |text: &str| vec![text.to_owned()];
-        // A finished question or trailing particle earns exactly one more beat.
-        assert!(visible_reply_invites_continuation(&bubbles(
-            "你今晚还加班吗？"
-        )));
-        assert!(visible_reply_invites_continuation(&bubbles("那你早点睡吧")));
-        assert!(visible_reply_invites_continuation(&bubbles(
-            "我先说一件事，等下再讲好吗？"
-        )));
-        // A complete statement does not: the conversation waits for the human.
-        assert!(!visible_reply_invites_continuation(&bubbles(
-            "今天降温了，记得多穿点。"
-        )));
-        assert!(!visible_reply_invites_continuation(&bubbles("好呀")));
-        assert!(!visible_reply_invites_continuation(&[]));
-        assert!(!visible_reply_invites_continuation(&bubbles("   ")));
-        // Ending on a comma without punctuation is a cut-off shape, not the
-        // "open ending" that used to be enough: it lands in the same bucket as
-        // a truncated reply, and the safer failure is to wait for the human.
-        assert!(!visible_reply_invites_continuation(&bubbles(
-            "我先说一件事，等下再讲"
-        )));
-        // A reply cut off by the output budget must not schedule a follow-up:
-        // its dangling ending is a provider artifact, not a hanging thought.
-        assert!(!visible_reply_invites_continuation(&bubbles(
-            "听你这么说，我很心疼。今天一定撑"
-        )));
-        // A long reply closes its own thought even when it ends in a question.
-        let long = format!("{}你周末有什么打算？", "嗯".repeat(200));
-        assert!(!visible_reply_invites_continuation(&bubbles(&long)));
+        let direct = ConversationKind::Direct;
+        let group = ConversationKind::Group;
+        // 私聊：一句**说完整**的回复就够——问句当然算，陈述也算（2026-09-27 改口径）。
+        assert!(visible_reply_invites_continuation(
+            direct,
+            &bubbles("你今晚还加班吗？")
+        ));
+        assert!(visible_reply_invites_continuation(
+            direct,
+            &bubbles("那你早点睡吧")
+        ));
+        assert!(visible_reply_invites_continuation(
+            direct,
+            &bubbles("今天降温了，记得多穿点。")
+        ));
+        // 群聊保持旧判据：没有留话头的陈述不给第二拍。
+        assert!(visible_reply_invites_continuation(
+            group,
+            &bubbles("你今晚还加班吗？")
+        ));
+        assert!(!visible_reply_invites_continuation(
+            group,
+            &bubbles("今天降温了，记得多穿点。")
+        ));
+        // 两种会话都不接受：空、纯空白、没写完、被输出预算掐断、太长。
+        for kind in [direct, group] {
+            assert!(!visible_reply_invites_continuation(kind, &[]));
+            assert!(!visible_reply_invites_continuation(kind, &bubbles("   ")));
+            assert!(!visible_reply_invites_continuation(
+                kind,
+                &bubbles("我先说一件事，等下再讲")
+            ));
+            assert!(!visible_reply_invites_continuation(
+                kind,
+                &bubbles("听你这么说，我很心疼。今天一定撑")
+            ));
+            let long = format!("{}你周末有什么打算？", "嗯".repeat(200));
+            assert!(!visible_reply_invites_continuation(kind, &bubbles(&long)));
+            assert!(!visible_reply_invites_continuation(
+                ConversationKind::System,
+                &bubbles("你今晚还加班吗？")
+            ));
+        }
     }
 
     /// 群聊原先被排除在"答完再补一句"之外。放开之后这里钉住三件事：
