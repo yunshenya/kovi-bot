@@ -400,7 +400,7 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    大约一半在滑）。真正该看的"每轮复用多少块"要等下一批**会话轮**可比回合（那两格
    现在还是改动前的 2 轮）。
 
-   **顺带量到一个旁路读数**：影子提问那类调用（`complete_deferred`… 见
+   **顺带量到一个旁路读数**：影子提问那类调用（`complete_detached`，见
    `AUXILIARY_PROMPT_KEY`）自己的复用率约 **70%**（新增 239 块里 144 块可复用，
    扣掉 35 块冷启动）——它们比会话轮多得多，而且本来就吃得住前缀。
 
@@ -439,6 +439,49 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    现在有门禁钉住它——`the_wire_body_keeps_messages_before_the_tool_list` 断言
    `messages` 之前**只有 `max_tokens`**（逐轮不变），并验过"加一个 `aaa_debug` 字段"
    的变异会让它红。
+
+## 收尾：这一轮（无人值守）做完的与留下的
+
+**做完的**（每一项都有读数或本机证据撑着）：
+
+| # | 事项 | 落地 | 证据 |
+|---|---|---|---|
+| 1 | Core 历史窗口**带锚点**（逐轮滑动 → 偶尔重锚） | `8bfa35f8` | 本机模拟 84% → 8%；线上 `core_history_prefix_*` 出现"沿用 > 滑动" |
+| 2 | 群聊窗口口径改成**条数为主**（软 24 / 硬 48 / 6 小时兜底） | `4f570220` | 第四份读数指出"断在历史开头"，本机四变异用例 |
+| 3 | 读数的**生产者**端到端验过（宿主路 + Core 路 + 旁路） | `73429b48` `707e00da` | 三个模块的用例 + 变异；线上三套计数都在动 |
+| 4 | 读数本身修了三处**会骗人**的地方 | `03bb02c7` `a5e8a2c5` 等 | 冷启动不再静默、轮数可算、断点可定位 |
+| 5 | 三处**我自己写错的结论**更正 | `8dce3461` `69910514` `35be3dbc` | 报文键序是字母序不是字段序、`role/content` 顺序、覆盖面不是"所有模型调用" |
+| 6 | 私聊关系语气**结案**（不动） | 本文件 | Core 私聊回合 0–4/天，且那条语气按人稳定 |
+
+**还差一次确认读数**（需要真实会话轮，21:20 之后还没有）：
+
+```bash
+DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+psql "$DB" -c "SELECT
+    max(amount) FILTER (WHERE metric='wire_prompt_conversation_comparable_turns')             AS 可比轮,
+    max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused')
+      / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_comparable_turns'),0) AS 每轮复用块,
+    max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total')
+      / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_comparable_turns')
+             + max(amount) FILTER (WHERE metric='wire_prompt_conversation_cold_turns'),0)   AS 每轮总块,
+    max(amount) FILTER (WHERE metric='wire_prompt_reuse_full')  AS 整段保住,
+    max(amount) FILTER (WHERE metric='wire_prompt_reuse_none')  AS 全断
+  FROM yunxi_metrics_daily WHERE day = current_date;"
+```
+
+判读：**改动前**每轮复用 ≈ 90 块 / 490 块（≈18%），断点集中在 `_in_middle`（历史段开头）；
+改动后要看到**每轮复用块数明显上升**、`reuse_full` 出现、`break_at_zero` 保持为 0。
+注意 `wire_prompt_conversation_*` 只数会话轮，旁路那部分（影子提问等，复用率约 70%）
+在聚合那两对里，**相减**才是旁路那一份。
+
+**下一次可接着做的**（都还没做，按优先级）：
+
+1. 若确认读数显示每轮复用仍偏低，下一个要看的是**群成员块**（`core_group_members`）与
+   **自治轮的话题块**——它们排在历史**之前**，一变就把整段历史踢出缓存；
+2. Core 的 `recent_events` 状态上限（`max_conversation_events = 32`）比窗口硬上限（48 条）
+   更早生效，所以群聊那条"48 条"在默认配置下够不到——要真正用满窗口得同时调状态上限；
+3. 旁路调用（影子提问）占调用数大头、复用率约 70%，还有约三成没吃到——它自己的形状
+   值得单独看一轮。
 
 ## 相关材料
 
