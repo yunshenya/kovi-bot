@@ -148,6 +148,7 @@ pub(crate) fn record_suppressed(request_body: &serde_json::Value, error: &str) {
         None,
         Vec::new(),
         false,
+        None,
     );
 }
 
@@ -177,6 +178,7 @@ pub(crate) fn record_success(
         payload.finish_reason.clone(),
         tool_calls,
         true,
+        payload.usage,
     );
 }
 
@@ -198,6 +200,7 @@ pub(crate) fn record_failure(
         None,
         Vec::new(),
         true,
+        None,
     );
 }
 
@@ -213,6 +216,9 @@ fn record_entry(
     tool_calls: Vec<String>,
     // 这次是否真的发出了请求。挡下的调用为 false：不进用量卡，也不计 token。
     count_usage: bool,
+    // provider 自报的用量；只有成功响应才可能有。缺席时不记精确键——
+    // "没报"与"报了 0"必须区分得开。
+    usage: Option<super::utils::ModelUsage>,
 ) {
     // 按日用量：模型调用次数（成功与失败都算——失败也在烧重试预算）。
     if count_usage {
@@ -235,6 +241,21 @@ fn record_entry(
             crate::metrics::Metric::LlmTokens,
             crate::metrics::approx_tokens(&prompt) + crate::metrics::approx_tokens(&response),
         );
+        // 与上一行并存的精确读数：估算键留着不动（历史连续、且无 usage 的路由只有它），
+        // 这三个键只在 provider 真的报了 usage 时才写。两者的差就是估算的偏差。
+        if let Some(usage) = usage {
+            crate::metrics::record(
+                crate::metrics::Metric::LlmPromptTokens,
+                usage.prompt_tokens,
+            );
+            crate::metrics::record(
+                crate::metrics::Metric::LlmCompletionTokens,
+                usage.completion_tokens,
+            );
+            if let Some(cached) = usage.cached_tokens {
+                crate::metrics::record(crate::metrics::Metric::LlmCachedTokens, cached);
+            }
+        }
     }
 
     {
@@ -477,6 +498,7 @@ mod tests {
             Some("stop".into()),
             vec![],
             true,
+            None,
         );
         let purposes = PURPOSES
             .lock()
@@ -497,12 +519,65 @@ mod tests {
                 None,
                 vec![],
                 true,
+                None,
             );
         }
         let trace = TRACE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(trace.len(), TRACE_CAPACITY);
+    }
+
+    #[test]
+    fn precise_usage_lands_in_its_own_counters_only_when_reported() {
+        use crate::metrics::{Metric, recorded_today};
+
+        let request = body("test-model", &[("user", "精确用量")]);
+        let payload = |usage| super::super::utils::ModelPayload {
+            content: "好".to_string(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_string()),
+            usage,
+        };
+        let usage = super::super::utils::ModelUsage {
+            prompt_tokens: 900,
+            completion_tokens: 120,
+            cached_tokens: Some(640),
+        };
+
+        let before = (
+            recorded_today(Metric::LlmPromptTokens),
+            recorded_today(Metric::LlmCompletionTokens),
+            recorded_today(Metric::LlmCachedTokens),
+        );
+        record_success(&request, &payload(Some(usage)), Duration::from_millis(5), 1, 1);
+        assert_eq!(
+            (
+                recorded_today(Metric::LlmPromptTokens) - before.0,
+                recorded_today(Metric::LlmCompletionTokens) - before.1,
+                recorded_today(Metric::LlmCachedTokens) - before.2,
+            ),
+            (900, 120, 640),
+            "provider 报了 usage 就必须落进精确计数"
+        );
+
+        // provider 不报 usage 时不写精确键——不能把"没报"记成 0，
+        // 否则"缓存到底有没有生效"会被一堆假的 0 淹没。
+        let before_zero = (
+            recorded_today(Metric::LlmPromptTokens),
+            recorded_today(Metric::LlmCompletionTokens),
+            recorded_today(Metric::LlmCachedTokens),
+        );
+        record_success(&request, &payload(None), Duration::from_millis(5), 1, 1);
+        assert_eq!(
+            (
+                recorded_today(Metric::LlmPromptTokens),
+                recorded_today(Metric::LlmCompletionTokens),
+                recorded_today(Metric::LlmCachedTokens),
+            ),
+            before_zero,
+            "没有 usage 时不该动精确计数"
+        );
     }
 
     #[test]

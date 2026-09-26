@@ -100,8 +100,13 @@ ssh -L 6098:127.0.0.1:6098 -p 22 ubuntu@<服务器>   # 服务器上跑时先做
 
   用量数字来自按日累计表 `yunxi_metrics_daily`（见[数据与隐私说明](privacy.md)）：事件发生时
   只加内存计数器，每 30 秒或读数前落库一次，所以一次聊天里写十条记忆只产生一次入库；
-  读的时候按"最近 7 天 / 前 7 天"聚合，周环比因此是真的。token 数是按中文一字≈一 token、
-  ASCII 四字符≈一 token 估算的（界面上标了"估算"），不是 provider 返回的精确用量。
+  读的时候按"最近 7 天 / 前 7 天"聚合，周环比因此是真的。token 数分两套口径并存：
+  **模型 token** 仍是按中文一字≈一 token、ASCII 四字符≈一 token 的估算（provider 不报
+  `usage` 的路由只有它可用）；**模型输入 / 模型输出 / 缓存命中**三张"精确"卡取自 provider
+  返回的 `usage`（含 DeepSeek 的 `prompt_cache_hit_tokens` 与 OpenAI 的
+  `prompt_tokens_details.cached_tokens`），只在真的报了值时才记——"没报"与"报了 0"分开，
+  所以两张表放在一起就能看出估算偏了多少。流式调用要拿到精确值需要上游回 `include_usage`
+  的末块，否则那一格留空、由估算兜底。
 
 生产环境的 `current/` 是只读发布目录，网页上的改动写不进去也不该写进去。后台为此多了一层
 **运行时覆盖配置** `bot.conf.override.toml`（放在 `KOVI_READY_FILE` 所在的运行时目录，

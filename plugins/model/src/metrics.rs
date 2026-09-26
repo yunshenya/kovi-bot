@@ -45,7 +45,21 @@ pub(crate) enum Metric {
     /// 模型调用次数（成功与失败都算）。
     LlmCalls,
     /// 模型收发的估算 token（提示词 + 回复，只统计成功的调用）。
+    ///
+    /// **保留估算口径不动**：provider 不给 `usage` 的路由（本地模型、测试替身、
+    /// 未开 `stream_options.include_usage` 的流式调用）只有它可用，而历史数据
+    /// 的连续性也靠它。精确值走下面三个键，两者并存才能看出估算偏了多少。
     LlmTokens,
+    /// provider 返回的精确输入 token（`usage.prompt_tokens`）。
+    LlmPromptTokens,
+    /// provider 返回的精确输出 token（`usage.completion_tokens`）。
+    LlmCompletionTokens,
+    /// 命中前缀缓存的输入 token：DeepSeek 的 `usage.prompt_cache_hit_tokens`，
+    /// OpenAI 的 `usage.prompt_tokens_details.cached_tokens`。
+    ///
+    /// 单独记账的理由：这部分按缓存价计费（与未命中价差一个量级），
+    /// 只记总量看不出"缓存有没有在起作用"。
+    LlmCachedTokens,
 }
 
 impl Metric {
@@ -58,6 +72,9 @@ impl Metric {
             Self::MindInjectedTokens => "mind_injected_tokens",
             Self::LlmCalls => "llm_calls",
             Self::LlmTokens => "llm_tokens",
+            Self::LlmPromptTokens => "llm_prompt_tokens",
+            Self::LlmCompletionTokens => "llm_completion_tokens",
+            Self::LlmCachedTokens => "llm_cached_tokens",
         }
     }
 
@@ -77,6 +94,9 @@ impl Metric {
             Self::MindInjectedTokens => "心智模型",
             Self::LlmCalls => "模型调用",
             Self::LlmTokens => "模型 token",
+            Self::LlmPromptTokens => "模型输入",
+            Self::LlmCompletionTokens => "模型输出",
+            Self::LlmCachedTokens => "缓存命中",
         }
     }
 
@@ -88,15 +108,21 @@ impl Metric {
             Self::MindInjectedTokens => "Mind 快照注入提示词",
             Self::LlmCalls => "模型调用次数",
             Self::LlmTokens => "模型收发的估算 token",
+            Self::LlmPromptTokens => "provider 返回的输入 token（精确）",
+            Self::LlmCompletionTokens => "provider 返回的输出 token（精确）",
+            Self::LlmCachedTokens => "命中前缀缓存的输入 token（精确）",
         }
     }
 
-    const ALL: [Metric; 6] = [
+    const ALL: [Metric; 9] = [
         Metric::MemorySavedTokens,
         Metric::MemoryRecalledTokens,
         Metric::ReflectionCalls,
         Metric::MindInjectedTokens,
         Metric::LlmTokens,
+        Metric::LlmPromptTokens,
+        Metric::LlmCompletionTokens,
+        Metric::LlmCachedTokens,
         Metric::LlmCalls,
     ];
 }
@@ -121,6 +147,19 @@ pub(crate) fn record(metric: Metric, amount: u64) {
 /// 要用 SQL 或 `scripts/proactive-observation.sh` 读。
 pub(crate) fn record_named(key: &'static str, amount: u64) {
     record_key(key, amount);
+}
+
+/// 测试用只读访问器：读某指标今天已累计的量，不改动缓冲。
+///
+/// 生产不需要它（读数是 [`weekly_cards`] 从库里聚合出来的），但"记账这一步有没有
+/// 真的发生"只有贴着缓冲断言才测得准——否则只能等到落库之后。
+#[cfg(test)]
+pub(crate) fn recorded_today(metric: Metric) -> i64 {
+    let today = Local::now().date_naive();
+    BUFFER
+        .lock()
+        .map(|buffer| buffer.get(&(today, metric.key())).copied().unwrap_or(0))
+        .unwrap_or(0)
 }
 
 fn record_key(key: &'static str, amount: u64) {
@@ -388,6 +427,10 @@ mod tests {
         assert!(keys.contains(&"memory_saved_tokens"));
         assert!(keys.contains(&"llm_calls"));
         assert!(keys.contains(&"llm_tokens"));
+        // 精确用量三键：它们与估算键并存，键名同样不许改。
+        assert!(keys.contains(&"llm_prompt_tokens"));
+        assert!(keys.contains(&"llm_completion_tokens"));
+        assert!(keys.contains(&"llm_cached_tokens"));
     }
 
     #[test]

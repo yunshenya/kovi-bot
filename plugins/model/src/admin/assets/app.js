@@ -1886,7 +1886,7 @@
     }
     wrap.append(h('div', { class: 'card-head' },
       h('h3', { text: '本周' }),
-      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · 单位 tokens/calls 为估算` })),
+      h('span', { class: 'hint', text: `${usage.period_start} → ${usage.period_end} · 「精确」卡取自 provider 返回的 usage，其余为估算` })),
       cards);
     return wrap;
   }

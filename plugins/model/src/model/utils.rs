@@ -476,6 +476,49 @@ pub(crate) struct ModelPayload {
     pub(crate) tool_calls: Vec<NativeToolCall>,
     /// 流式结束原因（finish_reason）。
     pub(crate) finish_reason: Option<String>,
+    /// provider 自报的用量。缺席是常态而非异常：本地模型、测试替身、以及没开
+    /// `stream_options.include_usage` 的流式调用都不会给——所以它只用来**加读数**，
+    /// 任何判定都不许依赖它（估算口径 `metrics::approx_tokens` 仍是兜底）。
+    pub(crate) usage: Option<ModelUsage>,
+}
+
+/// 一次调用的 provider 自报用量（OpenAI 兼容的 `usage` 对象）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModelUsage {
+    /// 输入 token（`usage.prompt_tokens`）。
+    pub(crate) prompt_tokens: u64,
+    /// 输出 token（`usage.completion_tokens`）。
+    pub(crate) completion_tokens: u64,
+    /// 命中前缀缓存的输入 token；provider 不报就是 `None`（而不是 0——
+    /// "没报"和"报了 0"在排查缓存为什么没生效时是两件事）。
+    pub(crate) cached_tokens: Option<u64>,
+}
+
+/// 解析 OpenAI 兼容响应里的 `usage`。
+///
+/// 缓存字段有两种叫法，都要认：DeepSeek 的 `prompt_cache_hit_tokens`，
+/// 以及 OpenAI 的 `prompt_tokens_details.cached_tokens`。
+/// 两个 token 计数都缺席时返回 `None`——宁可回落估算，也不要记一笔假装精确的 0。
+pub(crate) fn extract_usage(value: &Value) -> Option<ModelUsage> {
+    let usage = value.get("usage")?;
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+    if prompt.is_none() && completion.is_none() {
+        return None;
+    }
+    let cached = usage
+        .get("prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+        });
+    Some(ModelUsage {
+        prompt_tokens: prompt.unwrap_or(0),
+        completion_tokens: completion.unwrap_or(0),
+        cached_tokens: cached,
+    })
 }
 
 impl ModelPayload {
@@ -486,6 +529,7 @@ impl ModelPayload {
             content: model_error(error).content,
             tool_calls: Vec::new(),
             finish_reason: None,
+            usage: None,
         }
     }
 
@@ -555,6 +599,7 @@ impl ModelCallFailure {
             content: self.into_model_error().content,
             tool_calls: Vec::new(),
             finish_reason: None,
+            usage: None,
         }
     }
 }
@@ -3147,6 +3192,7 @@ async fn round_trip_model_request(
             content: mock.content,
             tool_calls: mock.tool_calls,
             finish_reason: Some("stop".to_string()),
+            usage: None,
         });
     }
     #[cfg(test)]
@@ -3155,6 +3201,7 @@ async fn round_trip_model_request(
             content,
             tool_calls: Vec::new(),
             finish_reason: Some("stop".to_string()),
+            usage: None,
         });
     }
 
@@ -3513,6 +3560,9 @@ async fn read_model_payload(
     let mut tool_deltas: Vec<NativeToolCallDelta> = Vec::new();
     let mut finish_reason: Option<String> = None;
     let mut stream_completed = false;
+    // 流式用量通常只在最后一个 chunk 里（`stream_options.include_usage`），
+    // 所以整条流只保留最后一次报的值。
+    let mut stream_usage: Option<ModelUsage> = None;
 
     'stream: loop {
         // 上游中途静默：SSE 流按空闲判据尽快失败（上层会立刻重试），非流式响应不套它
@@ -3548,6 +3598,7 @@ async fn read_model_payload(
                 &mut streamed_content,
                 &mut tool_deltas,
                 &mut finish_reason,
+                &mut stream_usage,
             )? {
                 stream_completed = true;
                 break 'stream;
@@ -3560,6 +3611,7 @@ async fn read_model_payload(
             &mut streamed_content,
             &mut tool_deltas,
             &mut finish_reason,
+            &mut stream_usage,
         )?;
     }
 
@@ -3575,6 +3627,7 @@ async fn read_model_payload(
                 content: streamed_content,
                 tool_calls: finalize_native_tool_calls(&tool_deltas),
                 finish_reason,
+                usage: stream_usage,
             },
             reporter,
         )
@@ -3598,11 +3651,13 @@ async fn read_model_payload(
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let usage = extract_usage(&value);
     finalize_model_payload(
         ModelPayload {
             content,
             tool_calls,
             finish_reason,
+            usage,
         },
         reporter,
     )
@@ -3682,6 +3737,7 @@ fn parse_stream_line(
     streamed_content: &mut String,
     tool_deltas: &mut Vec<NativeToolCallDelta>,
     finish_reason: &mut Option<String>,
+    usage: &mut Option<ModelUsage>,
 ) -> Result<bool, String> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim().trim_end_matches('\r');
@@ -3697,6 +3753,17 @@ fn parse_stream_line(
     let Ok(value) = serde_json::from_str::<Value>(data) else {
         return Ok(false);
     };
+
+    // 用量上报与正文无关：Chat Completions 把 `usage` 放在最后一个 chunk，
+    // Responses 把它嵌在 `response.completed` 的响应体里。两处都收，
+    // 且只在真的报了值时才覆盖（有些实现会先发一个空 usage 的占位块）。
+    if let Some(reported) = extract_usage(&value).or_else(|| {
+        value
+            .get("response")
+            .and_then(extract_usage)
+    }) {
+        *usage = Some(reported);
+    }
 
     // Native tool-call deltas are emitted independently of content. Capture
     // them for both Chat Completions (`delta.tool_calls`) and Responses
@@ -5057,11 +5124,11 @@ mod tests {
     use super::ReplyTurn;
     use super::{
         BotMemory, EMPTY_REPLY_REPAIR_PROMPT, FoldedFragment, MAX_NATIVE_TOOL_ARGUMENTS_BYTES,
-        MODEL_CLIENT, MessageUnderstanding, NativeToolCall, NativeToolCallDelta, Roles,
+        MODEL_CLIENT, MessageUnderstanding, ModelUsage, NativeToolCall, NativeToolCallDelta, Roles,
         VisionImage, append_stream_delta, apply_thinking_mode, assistant_tool_calls_wire,
         build_model_messages, build_responses_input, build_responses_request_body,
         called_tool_names, compression_cutoff, declared_tool_names, extract_message_tool_calls,
-        extract_stream_delta, finalize_native_tool_calls, format_plain_style_context,
+        extract_stream_delta, extract_usage, finalize_native_tool_calls, format_plain_style_context,
         group_system_prompt, is_group_admin_command, is_help_command, is_private_only_command,
         is_restricted_command, likely_requires_tool_protocol, limit_memory_size,
         model_attempt_count, neutralize_line_speaker_markers, neutralize_protocol_markers,
@@ -6074,6 +6141,7 @@ mod tests {
                 format!("data: {reasoning}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("reasoning chunk should parse")
@@ -6086,14 +6154,21 @@ mod tests {
                 format!("data: {visible}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("content chunk should parse")
         );
         assert_eq!(content, "可见答案");
         assert!(
-            parse_stream_line(b"data: [DONE]", &mut content, &mut Vec::new(), &mut None)
-                .expect("done marker")
+            parse_stream_line(
+                b"data: [DONE]",
+                &mut content,
+                &mut Vec::new(),
+                &mut None,
+                &mut None
+            )
+            .expect("done marker")
         );
     }
 
@@ -6132,6 +6207,7 @@ mod tests {
                     &mut content,
                     &mut deltas,
                     &mut finish,
+                    &mut None,
                 )
                 .expect("tool chunk should parse")
             );
@@ -6194,6 +6270,7 @@ mod tests {
                 &mut content,
                 &mut deltas,
                 &mut finish,
+                &mut None,
             )
             .expect("半截事件本身是合法 SSE")
         );
@@ -6748,6 +6825,98 @@ mod tests {
     }
 
     #[test]
+    fn usage_parsing_reads_both_cache_field_names() {
+        // DeepSeek 把缓存命中放在顶层 `prompt_cache_hit_tokens`。
+        let deepseek = json!({
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 300,
+                "prompt_cache_hit_tokens": 900,
+                "prompt_cache_miss_tokens": 300
+            }
+        });
+        assert_eq!(
+            extract_usage(&deepseek),
+            Some(ModelUsage {
+                prompt_tokens: 1200,
+                completion_tokens: 300,
+                cached_tokens: Some(900),
+            })
+        );
+
+        // OpenAI 把它嵌在 `prompt_tokens_details.cached_tokens`。
+        let openai = json!({
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 64}
+            }
+        });
+        assert_eq!(
+            extract_usage(&openai),
+            Some(ModelUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                cached_tokens: Some(64),
+            })
+        );
+
+        // "没报缓存"与"报了 0"是两件事：前者是 None，后者是 Some(0)。
+        let uncached = json!({"usage": {"prompt_tokens": 5, "completion_tokens": 6}});
+        assert_eq!(
+            extract_usage(&uncached),
+            Some(ModelUsage {
+                prompt_tokens: 5,
+                completion_tokens: 6,
+                cached_tokens: None,
+            })
+        );
+
+        // 没有 usage、或 usage 里两个计数都缺席：返回 None，交给估算兜底。
+        assert_eq!(extract_usage(&json!({"choices": []})), None);
+        assert_eq!(extract_usage(&json!({"usage": {}})), None);
+    }
+
+    #[test]
+    fn streamed_usage_arrives_on_the_final_chunk() {
+        let mut content = String::new();
+        let mut usage = None;
+        // 正文块不该带出用量。
+        let delta = json!({"choices": [{"delta": {"content": "好"}}]});
+        parse_stream_line(
+            format!("data: {delta}").as_bytes(),
+            &mut content,
+            &mut Vec::new(),
+            &mut None,
+            &mut usage,
+        )
+        .expect("正文块应可解析");
+        assert_eq!(usage, None, "正文块不该报用量");
+
+        // 末块（include_usage）带 usage：必须留下，否则精确读数整条流都拿不到。
+        let final_chunk = json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 800, "completion_tokens": 42, "prompt_cache_hit_tokens": 512}
+        });
+        parse_stream_line(
+            format!("data: {final_chunk}").as_bytes(),
+            &mut content,
+            &mut Vec::new(),
+            &mut None,
+            &mut usage,
+        )
+        .expect("末块应可解析");
+        assert_eq!(
+            usage,
+            Some(ModelUsage {
+                prompt_tokens: 800,
+                completion_tokens: 42,
+                cached_tokens: Some(512),
+            })
+        );
+    }
+
+    #[test]
     fn responses_completed_event_ends_stream_and_keeps_final_text() {
         let mut content = String::new();
         let delta = serde_json::json!({
@@ -6759,6 +6928,7 @@ mod tests {
                 format!("data: {delta}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("delta should parse")
@@ -6776,6 +6946,7 @@ mod tests {
                 format!("data: {completed}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("completed event should parse")
@@ -6809,6 +6980,7 @@ mod tests {
                     format!("data: {event}").as_bytes(),
                     &mut content,
                     &mut Vec::new(),
+                    &mut None,
                     &mut None
                 )
                 .expect("multipart event should parse")
@@ -6830,6 +7002,7 @@ mod tests {
                 format!("data: {completed}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("completed event should parse")
@@ -6849,14 +7022,21 @@ mod tests {
                 format!("data: {done}").as_bytes(),
                 &mut content,
                 &mut Vec::new(),
+                &mut None,
                 &mut None
             )
             .expect("done event should parse")
         );
         assert_eq!(content, "完整回复");
         assert!(
-            parse_stream_line(b"data: [DONE]", &mut content, &mut Vec::new(), &mut None)
-                .expect("done marker")
+            parse_stream_line(
+                b"data: [DONE]",
+                &mut content,
+                &mut Vec::new(),
+                &mut None,
+                &mut None
+            )
+            .expect("done marker")
         );
     }
 
@@ -6871,6 +7051,7 @@ mod tests {
             format!("data: {failed}").as_bytes(),
             &mut content,
             &mut Vec::new(),
+            &mut None,
             &mut None,
         )
         .expect_err("failed event should stop the stream");
@@ -6914,6 +7095,7 @@ mod tests {
                     format!("data: {event}").as_bytes(),
                     &mut content,
                     &mut Vec::new(),
+                    &mut None,
                     &mut None,
                 )
                 .expect("content delta");
