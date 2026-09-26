@@ -96,6 +96,18 @@ pub struct ServerConfig {
     /// （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。
     #[serde(default)]
     merge_system_messages: bool,
+    /// 流式请求里带上 `stream_options.include_usage`，让上游在最后一个 chunk 报用量。
+    ///
+    /// # 为什么默认关
+    ///
+    /// 这是**唯一**一处会改动出网请求体的读数开关：`stream_options` 是 OpenAI 兼容
+    /// 协议里的可选字段，个别端点对未知字段是硬拒（400）而不是忽略。关着 = 报文与
+    /// 之前一个字都不差，此时精确用量只统计非流式调用（那批本来就会返回 `usage`）。
+    ///
+    /// 打开前先用 `scripts/probe-model-endpoint.py` 确认端点接受它。打开后流式调用的
+    /// 输入/输出/缓存命中 token 才会进那三张"精确"卡。
+    #[serde(default)]
+    stream_include_usage: bool,
 }
 
 fn default_thinking_mode() -> String {
@@ -200,6 +212,11 @@ impl ServerConfig {
 
     pub fn merge_system_messages(&self) -> bool {
         self.merge_system_messages
+    }
+
+    /// 是否在流式请求里要求上游上报用量（默认关，见字段文档）。
+    pub fn stream_include_usage(&self) -> bool {
+        self.stream_include_usage
     }
 
     pub fn endpoint(&self) -> String {
@@ -321,6 +338,8 @@ impl Default for ServerConfig {
             max_retries: 2,
             // 关着 = 当前生产收到的报文一个字都不变。要用自建端点时再打开。
             merge_system_messages: false,
+            // 同样默认关：改的是出网请求体，个别端点对未知字段是硬拒。
+            stream_include_usage: false,
         }
     }
 }

@@ -2910,6 +2910,11 @@ async fn params_model_with_native_tools_mode(
         server_config.wire_api(),
         server_config.thinking_mode(),
     );
+    apply_stream_usage_option(
+        &mut request_body,
+        server_config.wire_api(),
+        server_config.stream_include_usage(),
+    );
     let token = if server_config.requires_auth() {
         server_config.resolved_api_key()
     } else {
@@ -3105,6 +3110,11 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
         &mut request_body,
         server_config.wire_api(),
         server_config.thinking_mode(),
+    );
+    apply_stream_usage_option(
+        &mut request_body,
+        server_config.wire_api(),
+        server_config.stream_include_usage(),
     );
     let token = if server_config.requires_auth() {
         server_config.resolved_api_key()
@@ -3432,6 +3442,27 @@ fn apply_thinking_mode(request: &mut Value, wire_api: &str, thinking_mode: &str)
     } else {
         object.insert("thinking".to_string(), json!({"type": "disabled"}));
     }
+}
+
+/// 按配置要让上游在流式响应里报用量（`stream_options.include_usage`）。
+///
+/// 只对 Chat Completions 生效：Responses API 本来就在 `response.completed` 里带用量，
+/// 多塞一个字段反而是给不认识的端点添麻烦。
+///
+/// 这是**唯一**一处会改动出网请求体的读数开关——`stream_options` 是 OpenAI 兼容协议
+/// 里的可选字段，个别端点对未知字段是硬拒（400）而不是忽略，所以默认关，由运维确认
+/// 端点接受后再打开（配置项 `server_config.stream_include_usage`）。
+fn apply_stream_usage_option(request: &mut Value, wire_api: &str, enabled: bool) {
+    if !enabled || wire_api == "responses" {
+        return;
+    }
+    let Value::Object(object) = request else {
+        return;
+    };
+    object.insert(
+        "stream_options".to_string(),
+        json!({ "include_usage": true }),
+    );
 }
 
 async fn model_error_response_detail(mut response: reqwest::Response) -> Option<String> {
@@ -5123,17 +5154,18 @@ mod tests {
     use super::{
         BotMemory, EMPTY_REPLY_REPAIR_PROMPT, FoldedFragment, MAX_NATIVE_TOOL_ARGUMENTS_BYTES,
         MODEL_CLIENT, MessageUnderstanding, ModelUsage, NativeToolCall, NativeToolCallDelta, Roles,
-        VisionImage, append_stream_delta, apply_thinking_mode, assistant_tool_calls_wire,
-        build_model_messages, build_responses_input, build_responses_request_body,
-        called_tool_names, compression_cutoff, declared_tool_names, extract_message_tool_calls,
-        extract_stream_delta, extract_usage, finalize_native_tool_calls,
-        format_plain_style_context, group_system_prompt, is_group_admin_command, is_help_command,
-        is_private_only_command, is_restricted_command, likely_requires_tool_protocol,
-        limit_memory_size, model_attempt_count, neutralize_line_speaker_markers,
-        neutralize_protocol_markers, offered_memory_search, parse_stream_line, plain_reply_plan,
-        plain_reply_plan_for_host, private_user_message, read_model_payload,
-        reply_action_tool_requested, requests_call_to_speaker, sanitize_scheduled_output,
-        should_repair_empty_reply, stream_idle_timeout, tool_result_wire, with_reference_context,
+        VisionImage, append_stream_delta, apply_stream_usage_option, apply_thinking_mode,
+        assistant_tool_calls_wire, build_model_messages, build_responses_input,
+        build_responses_request_body, called_tool_names, compression_cutoff, declared_tool_names,
+        extract_message_tool_calls, extract_stream_delta, extract_usage,
+        finalize_native_tool_calls, format_plain_style_context, group_system_prompt,
+        is_group_admin_command, is_help_command, is_private_only_command, is_restricted_command,
+        likely_requires_tool_protocol, limit_memory_size, model_attempt_count,
+        neutralize_line_speaker_markers, neutralize_protocol_markers, offered_memory_search,
+        parse_stream_line, plain_reply_plan, plain_reply_plan_for_host, private_user_message,
+        read_model_payload, reply_action_tool_requested, requests_call_to_speaker,
+        sanitize_scheduled_output, should_repair_empty_reply, stream_idle_timeout,
+        tool_result_wire, with_reference_context,
     };
     use super::{is_group_paused, set_group_paused};
 
@@ -6912,6 +6944,32 @@ mod tests {
                 cached_tokens: Some(512),
             })
         );
+    }
+
+    /// 默认关 = 出网报文与以前一字不差；只有显式打开、且走 Chat Completions 时才加字段。
+    ///
+    /// 这条盯的是"读数开关不能顺手改掉上线报文"：打开它的人必须知道自己在改请求体。
+    #[test]
+    fn stream_usage_option_only_when_explicitly_enabled() {
+        let base = json!({"model": "m", "messages": [], "stream": true});
+
+        // 关着：一个字节都不该变。
+        let mut off = base.clone();
+        apply_stream_usage_option(&mut off, "chat_completions", false);
+        assert_eq!(off, base, "关着时不许改动出网报文");
+
+        // 打开：加且只加 stream_options。
+        let mut on = base.clone();
+        apply_stream_usage_option(&mut on, "chat_completions", true);
+        assert_eq!(on["stream_options"]["include_usage"], json!(true));
+        assert_eq!(on["model"], base["model"]);
+        assert_eq!(on["messages"], base["messages"]);
+        assert_eq!(on["stream"], base["stream"]);
+
+        // Responses API 不吃这个字段（用量本来就在 response.completed 里）。
+        let mut responses = base.clone();
+        apply_stream_usage_option(&mut responses, "responses", true);
+        assert_eq!(responses, base, "Responses 不该被塞 stream_options");
     }
 
     #[test]

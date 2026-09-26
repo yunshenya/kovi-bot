@@ -34,6 +34,11 @@ thinking_mode = "auto"
 max_output_tokens = 1200
 request_timeout_secs = 60
 max_retries = 2
+# 流式请求带上 stream_options.include_usage，让上游在最后一个 chunk 报用量。
+# 默认关：这是唯一一处会改动出网请求体的读数开关，个别端点对未知字段是硬拒（400）。
+# 打开前先用 scripts/probe-model-endpoint.py 确认端点接受；打开后"模型输入/输出/
+# 缓存命中"三张精确用量卡才会统计流式调用。
+stream_include_usage = false
 
 [proactive]
 enabled = true
