@@ -10509,12 +10509,12 @@ mod tests {
         INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
         MAX_CORE_RECENT_DIRECT_MESSAGES, MAX_CORE_RECENT_DIRECT_WINDOW,
         MAX_DELIVERABLE_BUBBLES_PER_TURN, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
-        MindCandidates, PROMPT_FINGERPRINT_BLOCK_BYTES, PersistentRouteLookup, QqConversation,
-        RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
-        STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
-        active_mind_no_output_plan, addressed_gap_wait_ms, affect_tone_guidance,
-        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
-        autonomous_conversation_prompt, autonomous_conversation_protocol,
+        MindCandidates, PROMPT_FINGERPRINT_BLOCK_BYTES, PersistentRouteLookup, PromptBlockCache,
+        QqConversation, RecentConversation, ReplyTicket, RequiredCreation, RouteContext,
+        SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME,
+        VisibleReplyTarget, active_mind_no_output_plan, addressed_gap_wait_ms,
+        affect_tone_guidance, ambient_group_interjection_veto, assemble_core_messages,
+        autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity, common_prefix_blocks,
         constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,
@@ -10568,6 +10568,7 @@ mod tests {
     use crate::vision::ImageAttachment;
     use chrono::Utc;
     use serde_json::json;
+    use std::sync::Arc;
     use std::time::Duration;
     use yunxi_core::{
         ActionCapability, ActionDescriptor, ActionScope, AffectState, AgendaItemId, AgendaItemKind,
@@ -15599,9 +15600,37 @@ mod tests {
         );
     }
 
-    /// **相邻两轮的历史必须是"列表前缀"关系**——这才是上游缓存要的那条性质。
+    /// **这张表的语义**：`remember` 返回的是**同一个会话**上一轮的指纹，不是被挤掉的那个。
     ///
-    /// 上一条用例钉的是"头不变"，而头不变只是它的必要条件：真正决定命中前缀的是
+    /// 为什么值得单独钉：`BoundedCache` 的 `insert` 在容量满且键是新的时会返回**被挤掉的
+    /// 别人家的值**（那个类型服务的是小值，语义写在那里）。照抄那个语义到这里，读数就会
+    /// 拿**另一个会话**的指纹去比——比出来的"共同前缀"是一堆巧合，而且**看起来完全正常**。
+    /// 这条用例把三种情形都写下来：首次、同一会话第二轮、容量满时插入新会话。
+    #[test]
+    fn prompt_block_cache_only_returns_the_same_conversations_previous_blocks() {
+        let blocks = |value: u64| Arc::from(vec![value].into_boxed_slice());
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        let third = ConversationId::new();
+
+        let mut cache = PromptBlockCache::new(2);
+        // 首次见到：没有上一轮可比。
+        assert!(cache.remember(first, blocks(1)).is_none());
+        // 同一会话第二轮：拿到的是**它自己**上一轮那份。
+        assert_eq!(cache.remember(first, blocks(2)), Some(blocks(1)));
+        // 另一个会话不串味。
+        assert!(cache.remember(second, blocks(9)).is_none());
+        assert_eq!(cache.remember(first, blocks(3)), Some(blocks(2)));
+
+        // **容量满时插入新会话**：返回的必须是 `None`，不是被挤掉的 `first`。
+        assert!(
+            cache.remember(third, blocks(7)).is_none(),
+            "挤掉别人家的值不能当成\"这个会话的上一轮\"——那会让读数拿去跟另一段请求比"
+        );
+        // 被挤掉的会话回来时同样是"首次见到"（保守：不记账，不会记错）。
+        assert!(cache.remember(first, blocks(4)).is_none());
+    }
+
     /// **只增读数**：这一轮请求里从开头起有多少块是上一轮的原样前缀。
     ///
     /// 判据只有一句话：**从开头起逐块比到第一个不同的块为止**。所以这里把两件容易写错的
@@ -15652,6 +15681,9 @@ mod tests {
         assert_eq!(one, two);
     }
 
+    /// **相邻两轮的历史必须是"列表前缀"关系**——这才是上游缓存要的那条性质。
+    ///
+    /// 前一条用例钉的是"头不变"，而头不变只是它的必要条件：真正决定命中前缀的是
     /// **上一轮那段历史整段逐条重现在这一轮的开头**（同序、同文），多出来的只有新消息。
     /// 所以这里直接断言列表层面的前缀关系：`turn_n ⊆ turn_{n+1}[..len]`。
     ///
