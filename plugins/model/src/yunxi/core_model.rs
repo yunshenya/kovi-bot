@@ -10498,31 +10498,32 @@ mod tests {
         CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
         CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_HISTORY_PREFIX,
         CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_GROUP_HISTORY_INSTRUCTION,
-        CORE_GROUP_HISTORY_PREFIX, CORE_MEMORY_CONTEXT_PREFIX, CORE_MEMORY_IDENTITY_INSTRUCTION,
-        CORE_MIND_CANDIDATES_INSTRUCTION, CORE_PENDING_OUTGOING_INSTRUCTION,
-        CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION, CORE_PLAIN_TURN_INSTRUCTION,
-        CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION, CORE_SING_MARKER, CORE_STICKER_MARKER,
-        CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER, CoreDeliveryMarkers, CoreDirectRepair,
-        HOST_TOOL_TURN_LEASE, HistoryPrefixReading, HostMessageContext, HostMessageContextCache,
-        HostModelRoute, HostModelRoutingContext, HostToolTurnRegistration,
-        HostToolTurnRegistrationPolicy, HostToolTurnRegistry, INTRINSIC_GENERATION_SUFFIX,
-        INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_CORE_RECENT_DIRECT_MESSAGES,
-        MAX_CORE_RECENT_DIRECT_WINDOW, MAX_DELIVERABLE_BUBBLES_PER_TURN,
-        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
-        PROMPT_FINGERPRINT_BLOCK_BYTES, PersistentRouteLookup, QqConversation, RecentConversation,
-        ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME,
-        SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
-        addressed_gap_wait_ms, affect_tone_guidance, ambient_group_interjection_veto,
-        assemble_core_messages, autonomous_call_only, autonomous_conversation_prompt,
-        autonomous_conversation_protocol, autonomous_empty_generation_plan,
-        autonomous_generation_failure_plan, baseline_disposition, batch_fence_action_key,
-        classify_persistent_person_identity, common_prefix_blocks, constrain_autonomous_tick_plan,
-        conversation_focus_target, conversation_id_for_log, core_message_prompt,
-        core_plain_turn_instruction, core_plan_has_visible_text, core_reply_bubbles_with_max,
-        core_tool_allowance, core_tool_follow_up_instruction, core_tool_protocol_diagnostic,
-        core_working_memory_instruction, goal_cancel_tool_spec, goal_start_tool_spec,
-        likely_requires_controlled_tool, native_calls_to_core_intents, prompt_fingerprints,
-        take_goal_state_updates, take_task_declaration, task_declare_tool_spec,
+        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT, CORE_MEMORY_CONTEXT_PREFIX,
+        CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
+        CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
+        CORE_PLAIN_TURN_INSTRUCTION, CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION,
+        CORE_SING_MARKER, CORE_STICKER_MARKER, CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER,
+        CoreDeliveryMarkers, CoreDirectRepair, HOST_TOOL_TURN_LEASE, HistoryPrefixReading,
+        HostMessageContext, HostMessageContextCache, HostModelRoute, HostModelRoutingContext,
+        HostToolTurnRegistration, HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
+        INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
+        MAX_CORE_RECENT_DIRECT_MESSAGES, MAX_CORE_RECENT_DIRECT_WINDOW,
+        MAX_DELIVERABLE_BUBBLES_PER_TURN, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
+        MindCandidates, PROMPT_FINGERPRINT_BLOCK_BYTES, PersistentRouteLookup, QqConversation,
+        RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
+        STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
+        active_mind_no_output_plan, addressed_gap_wait_ms, affect_tone_guidance,
+        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
+        autonomous_conversation_prompt, autonomous_conversation_protocol,
+        autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
+        batch_fence_action_key, classify_persistent_person_identity, common_prefix_blocks,
+        constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,
+        core_message_prompt, core_plain_turn_instruction, core_plan_has_visible_text,
+        core_reply_bubbles_with_max, core_tool_allowance, core_tool_follow_up_instruction,
+        core_tool_protocol_diagnostic, core_working_memory_instruction, goal_cancel_tool_spec,
+        goal_start_tool_spec, likely_requires_controlled_tool, native_calls_to_core_intents,
+        prompt_fingerprints, take_goal_state_updates, take_task_declaration,
+        task_declare_tool_spec,
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
@@ -15748,6 +15749,157 @@ mod tests {
             &history_list(&unanchored)[..turn_n_list.len()],
             turn_n_list.as_slice(),
             "没有锚点时就该丢掉最旧一条（这条是上面那条断言的分辨力）"
+        );
+    }
+
+    /// **锚点的效果：本机就能量，不必等线上流量。**
+    ///
+    /// 模拟一段真实节奏的会话（群聊每 20 秒一条、私聊每 60 秒一条，每条都点她），
+    /// 逐轮拿**上一轮的头**当锚点走真实代码路径，数"头有没有动"——头一动，上游那段
+    /// 历史就整段失效。两个数对着看才有意义：
+    ///
+    /// - 带锚点：只在一整段撑到硬上限之后才动（实现上就是"软口径 → 硬上限 → 重锚"的
+    ///   一个循环）；
+    /// - 不带锚点（老行为）：**每一轮**都动。
+    ///
+    /// 这就是这次改动换来的东西。判据写成"比率的量级"，不是拟合出来的数——节奏一变
+    /// （更密 / 更疏）数就变，但"每轮都断"与"每 N 轮断一次"的差别不会变。
+    fn anchored_window_slide_rate(turns: usize, group: bool, cadence_secs: i64) -> (usize, usize) {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let base = Utc::now();
+        let mut with_anchor = 0;
+        let mut without_anchor = 0;
+        let mut anchor: Option<EventId> = None;
+        let mut previous_head: Option<EventId> = None;
+        for index in 0..turns {
+            let at = base + chrono::Duration::seconds(cadence_secs * index as i64);
+            let event = WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender: person_id,
+                    content: MessageContent::text(format!("第{index}句")),
+                    reply_to: None,
+                    timestamp: at,
+                    conversation_kind: if group {
+                        ConversationKind::Group
+                    } else {
+                        ConversationKind::Direct
+                    },
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: true,
+                    visible_reply_allowed: true,
+                },
+            );
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe message");
+            let input = PlannerInput::new(
+                event,
+                PlannerStateSnapshot::new(
+                    state.global_version(),
+                    state.conversation(conversation_id),
+                ),
+            );
+            // **两条链各跑一遍**：`anchor` 是上一轮留给这一轮的锚点（新行为），`None`
+            // 是"就当没有上一轮"（老行为）。同一份状态只被观察、不被 builder 改动，
+            // 所以两条链互不干扰——第一版只跑了带锚点那条，把它的头拿去做"不带锚点"的
+            // 对照，于是两个数一样大（那种对照什么都没证明）。
+            let (anchored, unanchored) = if group {
+                (
+                    recent_group_conversation_messages(&input, anchor),
+                    recent_group_conversation_messages(&input, None),
+                )
+            } else {
+                (
+                    recent_direct_conversation_messages(&input, anchor),
+                    recent_direct_conversation_messages(&input, None),
+                )
+            };
+            let recent = anchored;
+            let (prefix, hard_limit) = if group {
+                (CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT)
+            } else {
+                (CORE_DIRECT_HISTORY_PREFIX, MAX_CORE_RECENT_DIRECT_WINDOW)
+            };
+            let retained = recent_history_len(&recent, prefix);
+            assert!(
+                retained <= hard_limit,
+                "保留下来的条数必须被硬上限挡住：{retained} > {hard_limit}"
+            );
+            if let (Some(previous), Some(current)) = (anchor, recent.history_head)
+                && previous != current
+            {
+                with_anchor += 1;
+            }
+            if let (Some(previous), Some(current)) = (previous_head, unanchored.history_head)
+                && previous != current
+            {
+                without_anchor += 1;
+            }
+            anchor = recent.history_head;
+            previous_head = unanchored.history_head;
+        }
+        (with_anchor, without_anchor)
+    }
+
+    /// 历史段里的 JSON 有几条消息（测试用的读法）。
+    fn recent_history_len(recent: &RecentConversation, prefix: &str) -> usize {
+        recent
+            .messages
+            .iter()
+            .find(|message| message.content.starts_with(prefix))
+            .and_then(|message| {
+                serde_json::from_str::<serde_json::Value>(
+                    message.content.strip_prefix(prefix).expect("prefix"),
+                )
+                .ok()
+            })
+            .and_then(|payload| payload["messages"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn anchored_group_window_slides_once_per_growth_cycle_not_every_turn() {
+        let turns = 60;
+        let (with_anchor, without_anchor) = anchored_window_slide_rate(turns, true, 20);
+        eprintln!(
+            "群聊（20 秒一条，{turns} 轮）：带锚点滑动 {with_anchor} 次，不带 {without_anchor} 次"
+        );
+        // 下限取 80% 而不是 100%：**开头那十几轮窗口还没满**，头当然不动——那段是
+        // 预热，不是锚点的功劳（本机实测 50/60 与 51/60，差的正是预热那几轮）。
+        assert!(
+            without_anchor * 5 >= turns * 4,
+            "前置：没有锚点时几乎每轮都在滑（{without_anchor}/{turns}）"
+        );
+        assert!(
+            with_anchor * 4 <= turns,
+            "带锚点之后滑动必须降到四分之一以下（{with_anchor}/{turns}）"
+        );
+    }
+
+    #[test]
+    fn anchored_direct_window_slides_once_per_growth_cycle_not_every_turn() {
+        let turns = 60;
+        let (with_anchor, without_anchor) = anchored_window_slide_rate(turns, false, 60);
+        eprintln!(
+            "私聊（60 秒一条，{turns} 轮）：带锚点滑动 {with_anchor} 次，不带 {without_anchor} 次"
+        );
+        // 下限取 80%：开头那几轮窗口还没满，头不动是预热，不是锚点的功劳。
+        assert!(
+            without_anchor * 5 >= turns * 4,
+            "前置：没有锚点时几乎每轮都在滑（{without_anchor}/{turns}）"
+        );
+        assert!(
+            with_anchor * 4 <= turns,
+            "带锚点之后滑动必须降到四分之一以下（{with_anchor}/{turns}）"
         );
     }
 
