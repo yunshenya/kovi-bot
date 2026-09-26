@@ -474,6 +474,14 @@ psql "$DB" -c "SELECT
 注意 `wire_prompt_conversation_*` 只数会话轮，旁路那部分（影子提问等，复用率约 70%）
 在聚合那两对里，**相减**才是旁路那一份。
 
+**一次未复现的真库门禁失败**（如实记下）：收尾那轮 `scripts/ci-local.sh` 里
+`yunxi::mind_store::tests::postgres_mind_store_contracts_are_durable_bounded_and_atomic`
+红了一次，失败点在 **schema DDL**（`mind_store.rs:245` 那条建索引），不在断言上；
+随后在干净库上单独重跑 **3/3 通过**，代码自上一次全绿以来没有任何改动（只有文档提交）。
+既没复现、也拿不到当时的完整输出（`ci-local` 只留一行的摘要），所以这里不写结论、
+只记事实：**若它再出现，先去查 schema 初始化那条路径**（建索引 / 元锁），
+别从测试断言入手。
+
 **下一次可接着做的**（都还没做，按优先级）：
 
 1. 若确认读数显示每轮复用仍偏低，下一个要看的是**群成员块**（`core_group_members`）与
