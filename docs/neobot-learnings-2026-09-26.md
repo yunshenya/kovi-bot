@@ -174,10 +174,31 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
 
    历史是**一条 JSON** 渲染出来的（`{"messages":[…]}`），队首一变，那条 JSON 从第一个
    元素起就不一样了 ⇒ 前缀从**历史开头**就断，只剩人格命中。这不是这次改动的错（原来
-   连人格都命中不了），而是**下一个真正的杠杆**：让窗口从队首滑变成**偶尔整段重锚**
-   （比如超预算才一次丢掉一大段），或者把历史拆成逐条消息，都各有代价（前者让上下文
-   偶尔骤减，后者改的是装配与截断口径）。要做的话是一次独立的行为变更，先记在这里。
-   读数会随窗口变化，所以**这个 22.9% 是"七轮爆发期"的数**，不是稳态值。
+   连人格都命中不了），而是**下一个真正的杠杆**。读数会随窗口变化，所以
+   **这个 22.9% 是"七轮爆发期"的数**，不是稳态值。
+   把历史拆成逐条消息**不解决问题**（丢掉最旧一条时前缀照样从那个位置断），
+   真正的做法是让窗口从"逐轮丢最旧一条"变成"**偶尔整段重锚**"。
+
+   **已上线的那一格读数**（`d1f78025`，只增计数、不加表不加列，按 AGENTS §2.1 的常设
+   窄授权随发布上去）：每轮比一次"同一会话上一轮的历史段头是不是同一条事件"，记
+   `core_history_prefix_reused` / `core_history_prefix_shifted`。首次见到的会话与没有
+   历史段的回合**两格都不记**（把新会话算成命中会把读数抬高）。读法：
+
+   ```bash
+   DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+   psql "$DB" -c "SELECT day,
+       max(amount) FILTER (WHERE metric='core_history_prefix_shifted') AS 滑动,
+       max(amount) FILTER (WHERE metric='core_history_prefix_reused')  AS 沿用,
+       round(100.0 * max(amount) FILTER (WHERE metric='core_history_prefix_shifted')
+             / nullif(max(amount) FILTER (WHERE metric='core_history_prefix_shifted')
+                    + max(amount) FILTER (WHERE metric='core_history_prefix_reused'), 0), 1) AS 滑动率
+     FROM yunxi_metrics_daily WHERE day >= current_date - 7 GROUP BY day ORDER BY day;"
+   ```
+
+   判据与实现都在 `RecentConversation` / `history_prefix_reading`（`core_model.rs`）：
+   历史段头由**窗口自己**报（不在装配处重抄一份判据），上一轮的头只在内存里存一轮
+   （`BoundedCache<ConversationId, EventId>`，64 个会话），不落库、不参与判定。
+   它回答的是"**稳态下有多少回合因此丢掉整段前缀**"——值不值得动窗口由它说话。
 
 ## 相关材料
 
