@@ -179,10 +179,27 @@ impl PromptBlockCache {
 static CACHE: LazyLock<Mutex<PromptBlockCache>> =
     LazyLock::new(|| Mutex::new(PromptBlockCache::new(CAPACITY)));
 
-/// 记两笔读数：**全体**与**其中属于对话轮的**。
+/// 记读数：**全体**、**其中属于对话轮的**，以及**冷启动那部分**。
 ///
-/// 第一次见到的会话不记（没有上一轮可比；把新会话算成"复用"会把读数抬高，
-/// 而这条读数存在的意义就是别自欺）。超上限的请求也不记（见 `MAX_BLOCKS`）。
+/// # 三组数怎么读
+///
+/// 每一轮都记 `total`，也记 `reused`；**没有上一轮可比的那一轮**（新会话 / 刚重启 /
+/// 会话被挤出缓存）`reused = 0`，并把这轮的块数额外记进 `cold`。于是两种口径都能算：
+///
+/// | 想知道 | 算法 |
+/// |---|---|
+/// | **真实复用率**（含冷启动，也就是账单上真实发生的） | `reused / total` |
+/// | **装配质量**（只算有上一轮可比的回合） | `reused / (total - cold)` |
+///
+/// # 为什么冷启动要记出来，而不是干脆不记
+///
+/// 第一版是"没有上一轮就返回、什么都不记"。那样读数**只在同一个会话连着说第二次
+/// 时才出现**——线上流量稀疏时（今天下午三小时没人说话）它就一直是一排 0，而 0 既
+/// 可能是"没数据"也可能是"真的一点没复用"，两种意思混在一起。把冷启动**显式记出来**
+/// 之后：第一次调用就有数（`total` 有值、`cold == total`），一眼能分清"没数据"与
+/// "没复用"。
+///
+/// 超上限的请求仍然不记（见 `MAX_BLOCKS`）：截断会把前缀系统性低估，宁可不报。
 pub(crate) fn record_prompt_prefix(
     key: PromptKey,
     messages: &[BotMemory],
@@ -198,15 +215,20 @@ pub(crate) fn record_prompt_prefix(
         };
         cache.remember(key, Arc::clone(&current))
     };
-    let Some(previous) = previous else {
-        return;
-    };
-    let reused = common_prefix_blocks(&previous, &current) as u64;
+    let reused = previous.as_ref().map_or(0, |previous| {
+        common_prefix_blocks(previous, &current) as u64
+    });
     metrics::record_named("wire_prompt_blocks_total", total);
     metrics::record_named("wire_prompt_prefix_blocks_reused", reused);
+    if previous.is_none() {
+        metrics::record_named("wire_prompt_cold_blocks_total", total);
+    }
     if conversation_turn {
         metrics::record_named("wire_prompt_conversation_blocks_total", total);
         metrics::record_named("wire_prompt_conversation_prefix_blocks_reused", reused);
+        if previous.is_none() {
+            metrics::record_named("wire_prompt_conversation_cold_blocks_total", total);
+        }
     }
 }
 
@@ -304,6 +326,56 @@ mod tests {
             key_for_destination(MessageDestination::Group(777)),
             key_for_destination(MessageDestination::Group(777)),
             "同一个群稳定映射到同一个键"
+        );
+    }
+
+    /// **冷启动要显式记出来**，不能"没有上一轮就什么都不记"。
+    ///
+    /// 第一版就是那样，于是在稀疏流量下（没人连着说第二次）读数一直是一排 0，
+    /// 而 0 既可能是"没数据"也可能是"真的一点没复用"——两种意思混在一起。现在
+    /// 第一次调用就有数：`total` 有值、`reused = 0`、`cold = total`。
+    ///
+    /// 用**随机键**跑，和其他用例（以及真实流量）互不干扰：缓存是进程级的。
+    #[test]
+    fn a_cold_turn_is_recorded_as_cold_instead_of_being_silent() {
+        let key = (9u8, uuid::Uuid::new_v4().as_u128());
+        let total_before = metrics::recorded_today_named("wire_prompt_blocks_total");
+        let cold_before = metrics::recorded_today_named("wire_prompt_cold_blocks_total");
+        let reused_before = metrics::recorded_today_named("wire_prompt_prefix_blocks_reused");
+
+        // 第一次：没有上一轮 ⇒ 全算冷启动。
+        let first = vec![message(&"x".repeat(200))];
+        record_prompt_prefix(key, &first, true);
+        let cold_after = metrics::recorded_today_named("wire_prompt_cold_blocks_total");
+        let total_after = metrics::recorded_today_named("wire_prompt_blocks_total");
+        assert!(
+            total_after > total_before,
+            "总块数必须记下来（否则分不清\"没数据\"）"
+        );
+        assert_eq!(
+            cold_after - cold_before,
+            total_after - total_before,
+            "第一次调用整份都算冷启动"
+        );
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_prefix_blocks_reused") - reused_before,
+            0,
+            "冷启动没有可复用的前缀"
+        );
+
+        // 第二次（同一会话、内容更长）：有上一轮可比 ⇒ 不再是冷启动，且前缀有复用。
+        let mut second = first.clone();
+        second.push(message("又一句"));
+        let cold_before = metrics::recorded_today_named("wire_prompt_cold_blocks_total");
+        record_prompt_prefix(key, &second, true);
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_cold_blocks_total"),
+            cold_before,
+            "有上一轮时不能再记冷启动"
+        );
+        assert!(
+            metrics::recorded_today_named("wire_prompt_prefix_blocks_reused") > reused_before,
+            "同一会话的第二轮必须有可复用的前缀"
         );
     }
 

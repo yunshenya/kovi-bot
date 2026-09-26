@@ -155,10 +155,19 @@ pub(crate) fn record_named(key: &'static str, amount: u64) {
 /// 真的发生"只有贴着缓冲断言才测得准——否则只能等到落库之后。
 #[cfg(test)]
 pub(crate) fn recorded_today(metric: Metric) -> i64 {
+    recorded_today_named(metric.key())
+}
+
+/// 同上，但按**字面量键名**读——`record_named` 那一类（前缀读数等）只有名字。
+///
+/// 与 [`recorded_today`] 同样是**测试用**只读访问器：生产读数是 `weekly_cards`
+/// 从库里聚合出来的。
+#[cfg(test)]
+pub(crate) fn recorded_today_named(key: &str) -> i64 {
     let today = Local::now().date_naive();
     BUFFER
         .lock()
-        .map(|buffer| buffer.get(&(today, metric.key())).copied().unwrap_or(0))
+        .map(|buffer| buffer.get(&(today, key)).copied().unwrap_or(0))
         .unwrap_or(0)
 }
 
