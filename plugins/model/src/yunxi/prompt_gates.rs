@@ -56,9 +56,10 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 49] = [
+const CARRIER_ALLOWLIST: [&str; 50] = [
     "intrinsic_semantic_content",
     "core_direct_history",
+    "core_direct_tone",
     "core_group_history",
     "core_group_members",
     "core_expression_proposal",
@@ -202,9 +203,9 @@ const fn outside(label: &'static str, why: &'static str) -> CarrierPath {
     }
 }
 
-/// 49 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
+/// 50 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
 /// 由 `every_carrier_has_exactly_one_declaration` 钉住（多一条、少一条、重一条都红）。
-pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
+pub(super) const CARRIER_PATHS: [CarrierPath; 50] = [
     outside(
         "intrinsic_semantic_content",
         "`intrinsic_prompt` 在**取证点之后**才把它拼进提示词，账本里永远看不到它",
@@ -213,6 +214,11 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 49] = [
         "core_direct_history",
         &[&["direct"]],
         "`recent_direct_conversation_messages`（私聊消息回合 / 私聊自主回合 / 私聊工具回执）",
+    ),
+    needs(
+        "core_direct_tone",
+        &[&["direct"]],
+        "私聊可见回合的语气条款（`CORE_DIRECT_TONE_INSTRUCTION`；2026-09-26 从内联字面量提出来并登记）",
     ),
     needs(
         "core_group_history",
