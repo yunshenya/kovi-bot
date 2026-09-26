@@ -8164,6 +8164,27 @@ impl ModelBackend for KoviModelBackend {
             // 紧跟逐轮块之后，这里一并归入尾段——**相对顺序一个字都不动**，
             // 只是整段挪到用户原文之后。
             turn_blocks.extend(reply_context);
+            // **三段各占多少块**（只增读数，见 `prompt_prefix::block_count`）。
+            //
+            // 为什么单记这一格：`wire_prompt_*` 只说"复用了 99/664 块"，但回答不了
+            // "15% 是不是这个 prompt 形状的上限"——得知道这份提示词按装配三段
+            // （稳定头 / 用户原文 / 逐轮尾段）各占多少，才能分清没吃到的那部分
+            // 是"本该吃到却断了"还是"本来就每轮都新"。尾段（回合契约、工具口径、记忆、
+            // 档案、心智/情绪/关系/世界投影）结构上永远命不中，它有多大直接决定上限。
+            if let Some(head) = crate::model::prompt_prefix::block_count(
+                &dialogue[..dialogue.len().saturating_sub(1)],
+            ) {
+                crate::metrics::record_named("core_turn_head_blocks", head);
+            }
+            if let Some(prompt) = dialogue.last().and_then(|message| {
+                crate::model::prompt_prefix::block_count(std::slice::from_ref(message))
+            }) {
+                crate::metrics::record_named("core_turn_prompt_blocks", prompt);
+            }
+            if let Some(tail) = crate::model::prompt_prefix::block_count(&turn_blocks) {
+                crate::metrics::record_named("core_turn_tail_blocks", tail);
+            }
+            crate::metrics::record_named("core_turn_turns", 1);
             let assembled = assemble_core_messages(
                 crate::config::get().prompt().persona(),
                 dialogue,

@@ -149,6 +149,16 @@ fn prompt_fingerprints(messages: &[BotMemory]) -> Option<Arc<[u64]>> {
     (blocks.len() <= MAX_BLOCKS).then(|| blocks.into())
 }
 
+/// 一段消息切出来有多少块——**与 [`record_prompt_prefix`] 同一把尺子**（同样的拼接、
+/// 同样的 64 字节切块），所以"头/原文/尾段各占多少块"可以直接与"复用了多少块"相减对照。
+///
+/// 为什么要有它：只量"复用了 99 块 / 总共 664 块"回答不了"15% 是不是这个 prompt 形状的
+/// 上限"——得先把这份提示词按**装配的三段**拆开（稳定头 / 用户原文 / 逐轮尾段），
+/// 才知道没吃到的那部分是"本该能吃到但断了"还是"本来就每轮都新"。
+pub(crate) fn block_count(messages: &[BotMemory]) -> Option<u64> {
+    prompt_fingerprints(messages).map(|blocks| blocks.len() as u64)
+}
+
 /// 两份指纹从开头起有多少块逐块相同——就是"上一轮那段前缀还在"的长度。
 fn common_prefix_blocks(previous: &[u64], current: &[u64]) -> usize {
     previous
@@ -565,6 +575,21 @@ mod tests {
             metrics::recorded_today_named("wire_prompt_cold_turns"),
             cold_before + 1,
             "第二轮不许再记冷启动"
+        );
+    }
+
+    /// `block_count` 必须与记账那把尺子一致：同样拼接、同样 64 字节切块。
+    #[test]
+    fn block_count_uses_the_same_ruler_as_the_readout() {
+        assert_eq!(block_count(&[]), Some(0));
+        // "system" + 分隔字节 = 7；正文 56 字节 ⇒ 64 ⇒ 1 块。
+        assert_eq!(block_count(&[message(&"x".repeat(56))]), Some(1));
+        assert_eq!(block_count(&[message(&"x".repeat(57))]), Some(2));
+        // 与指纹长度同源：`prompt_fingerprints` 的块数就是它。
+        let messages = vec![message(&"x".repeat(200)), message("y")];
+        assert_eq!(
+            block_count(&messages),
+            prompt_fingerprints(&messages).map(|blocks| blocks.len() as u64)
         );
     }
 
