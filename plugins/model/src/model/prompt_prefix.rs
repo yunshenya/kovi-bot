@@ -242,12 +242,31 @@ pub(crate) fn record_prompt_prefix(
     });
     metrics::record_named("wire_prompt_blocks_total", total);
     metrics::record_named("wire_prompt_prefix_blocks_reused", reused);
+    // **轮数也要记**：只记块数的和，`reused / total` 只是"按块加权"的比值，而"平均每轮
+    // 复用多少块、提示词多大"要拿轮数去除。少了它就只能靠估——本机排查时就因为把
+    // `reused` 除以猜的轮数，得出过"断点在 1.4 KB"这种站不住的结论。
+    metrics::record_named(
+        if previous.is_none() {
+            "wire_prompt_cold_turns"
+        } else {
+            "wire_prompt_comparable_turns"
+        },
+        1,
+    );
     if previous.is_none() {
         metrics::record_named("wire_prompt_cold_blocks_total", total);
     }
     if conversation_turn {
         metrics::record_named("wire_prompt_conversation_blocks_total", total);
         metrics::record_named("wire_prompt_conversation_prefix_blocks_reused", reused);
+        metrics::record_named(
+            if previous.is_none() {
+                "wire_prompt_conversation_cold_turns"
+            } else {
+                "wire_prompt_conversation_comparable_turns"
+            },
+            1,
+        );
         if previous.is_none() {
             metrics::record_named("wire_prompt_conversation_cold_blocks_total", total);
         } else {
@@ -297,9 +316,21 @@ fn reuse_bucket(reused: u64, total: u64) -> &'static str {
     }
 }
 
+/// **测试用的串行锁**：指标缓冲是进程级共享的，而这些用例断言的是"我这次调用让计数
+/// 恰好涨了多少"。并行跑时别的用例（含别的模块里那条端到端生产者用例）会往同一个键上
+/// 记，导致"恰好"不成立——本轮就因此红过一次。凡是碰这些计数的用例都先拿这把锁。
+#[cfg(test)]
+pub(crate) static COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counter_guard() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn message(content: &str) -> BotMemory {
         BotMemory {
@@ -403,6 +434,7 @@ mod tests {
     /// 用**随机键**跑，和其他用例（以及真实流量）互不干扰：缓存是进程级的。
     #[test]
     fn a_cold_turn_is_recorded_as_cold_instead_of_being_silent() {
+        let _guard = counter_guard();
         let key = (9u8, uuid::Uuid::new_v4().as_u128());
         let total_before = metrics::recorded_today_named("wire_prompt_blocks_total");
         let cold_before = metrics::recorded_today_named("wire_prompt_cold_blocks_total");
@@ -479,6 +511,7 @@ mod tests {
     /// 因此都能算出来（相减即旁路那一份），不会互相稀释。
     #[test]
     fn auxiliary_calls_have_their_own_key_and_do_not_pollute_the_conversation_reading() {
+        let _guard = counter_guard();
         assert_eq!(AUXILIARY_PROMPT_KEY, (3, 0));
         // 与两条会话路的键都不同（id 空间不同，不会串味）。
         assert_ne!(
@@ -503,6 +536,35 @@ mod tests {
             metrics::recorded_today_named("wire_prompt_conversation_blocks_total"),
             conversation_before,
             "旁路调用不许记进会话轮那一对"
+        );
+    }
+
+    /// **轮数要记**：`reused / total` 是按块加权的比值，而"平均每轮复用多少"要拿轮数
+    /// 去除。少了轮数就只能靠估——本机排查时就因为拿 `reused` 除以猜的轮数，得出过
+    /// "断点在 1.4 KB"这种站不住的结论。
+    #[test]
+    fn turn_counts_are_recorded_for_both_cold_and_comparable() {
+        let _guard = counter_guard();
+        let key = (9u8, uuid::Uuid::new_v4().as_u128());
+        let comparable_before = metrics::recorded_today_named("wire_prompt_comparable_turns");
+        let cold_before = metrics::recorded_today_named("wire_prompt_cold_turns");
+        let message = vec![message(&"x".repeat(200))];
+        record_prompt_prefix(key, &message, false);
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_cold_turns"),
+            cold_before + 1,
+            "第一轮记冷启动轮数"
+        );
+        record_prompt_prefix(key, &message, false);
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_comparable_turns"),
+            comparable_before + 1,
+            "第二轮记可比轮数"
+        );
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_cold_turns"),
+            cold_before + 1,
+            "第二轮不许再记冷启动"
         );
     }
 

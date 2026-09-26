@@ -1523,6 +1523,10 @@ mod tests {
     /// 键上记，只有"我的这次调用至少让它涨了"是稳的。
     #[test]
     fn the_prefix_readout_has_a_producer_on_the_host_path() {
+        // 与 `prompt_prefix` 那几条计数用例串行（指标缓冲是进程级的）。
+        let _guard = crate::model::prompt_prefix::COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
         executor.block_on(async {
             let scope = ReplyScope::Group(9_555_777);
