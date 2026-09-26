@@ -15784,6 +15784,22 @@ mod tests {
         );
     }
 
+    /// 历史段里的 JSON 有几条消息（测试用的读法）。
+    fn recent_history_len(recent: &RecentConversation, prefix: &str) -> usize {
+        recent
+            .messages
+            .iter()
+            .find(|message| message.content.starts_with(prefix))
+            .and_then(|message| {
+                serde_json::from_str::<serde_json::Value>(
+                    message.content.strip_prefix(prefix).expect("prefix"),
+                )
+                .ok()
+            })
+            .and_then(|payload| payload["messages"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    }
+
     /// **锚点的效果：本机就能量，不必等线上流量。**
     ///
     /// 模拟一段真实节奏的会话（群聊每 20 秒一条、私聊每 60 秒一条，每条都点她），
@@ -15882,20 +15898,83 @@ mod tests {
         (with_anchor, without_anchor)
     }
 
-    /// 历史段里的 JSON 有几条消息（测试用的读法）。
-    fn recent_history_len(recent: &RecentConversation, prefix: &str) -> usize {
-        recent
-            .messages
-            .iter()
-            .find(|message| message.content.starts_with(prefix))
-            .and_then(|message| {
-                serde_json::from_str::<serde_json::Value>(
-                    message.content.strip_prefix(prefix).expect("prefix"),
-                )
-                .ok()
-            })
-            .and_then(|payload| payload["messages"].as_array().map(Vec::len))
-            .unwrap_or(0)
+    /// **锚点的收益随节奏衰减，而且在慢节奏上直接归零**——这是它的边界，不是它的功劳。
+    ///
+    /// 本机把节奏从 10 秒拉到 600 秒跑同一段模拟（120 轮），滑动次数是：
+    ///
+    /// | 群聊节奏 | 10s | 20s | 60s | 120s | ≥300s |
+    /// |---|---|---|---|---|---|
+    /// | 带锚点滑动 | 7 | 11 | 29 | 39 | **0** |
+    ///
+    /// 最后那一格**不是好消息**：群聊的软窗口是 180 秒，节奏慢于它时每一轮的候选都被
+    /// 软窗口清空 ⇒ 历史段为空 ⇒ 头为空 ⇒ **锚点根本没机会立起来**（前缀没断是因为
+    /// 压根没有历史可断）。也就是说慢群聊里她看不到群里的历史——那是 180 秒这条口径的
+    /// 既有行为（不是这次改动引入的），但它决定了"锚点能省多少"的上限。
+    ///
+    /// 这条用例把边界钉住：节奏快于软窗口时历史立得起来、锚点有效；慢于它时历史为空。
+    /// 谁要把 180 秒那条口径改掉（比如改成"闲时也保留最近 N 条"），这条会红——那是
+    /// 有意的，因为那是一次行为变更，得有读数说话。
+    #[test]
+    fn anchored_group_window_stops_helping_once_the_pace_slows_past_the_soft_window() {
+        let (fast_slides, _) = anchored_window_slide_rate(120, true, 20);
+        assert!(
+            fast_slides * 4 <= 120,
+            "节奏快于软窗口时锚点必须有效（{fast_slides}/120）"
+        );
+        // 慢于 180 秒：每一轮的候选都被软窗口清空，历史段为空。
+        for cadence in [300, 600] {
+            let retained = group_history_sizes(cadence, 6);
+            assert!(
+                retained.iter().all(|size| *size == 0),
+                "节奏 {cadence}s 时历史段应当为空（当前行为）：{retained:?}"
+            );
+        }
+    }
+
+    /// 一段群聊模拟里每一轮保留下来的历史条数（给上一条用例看边界用）。
+    fn group_history_sizes(cadence_secs: i64, turns: usize) -> Vec<usize> {
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
+        let attention = AttentionSystem;
+        let base = Utc::now();
+        let mut sizes = Vec::new();
+        let mut anchor: Option<EventId> = None;
+        for index in 0..turns {
+            let at = base + chrono::Duration::seconds(cadence_secs * index as i64);
+            let event = WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id,
+                    sender: person_id,
+                    content: MessageContent::text(format!("第{index}句")),
+                    reply_to: None,
+                    timestamp: at,
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: true,
+                    visible_reply_allowed: true,
+                },
+            );
+            state
+                .observe(&event, attention.evaluate(&event))
+                .expect("observe message");
+            let input = PlannerInput::new(
+                event,
+                PlannerStateSnapshot::new(
+                    state.global_version(),
+                    state.conversation(conversation_id),
+                ),
+            );
+            let recent = recent_group_conversation_messages(&input, anchor);
+            sizes.push(recent_history_len(&recent, CORE_GROUP_HISTORY_PREFIX));
+            anchor = recent.history_head;
+        }
+        sizes
     }
 
     #[test]
