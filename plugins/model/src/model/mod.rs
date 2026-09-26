@@ -88,8 +88,7 @@ pub(crate) use crate::model::group::{
 pub(crate) use crate::model::group::mark_group_reply_sent;
 
 pub(crate) use crate::model::group_context::{
-    GROUP_CONTEXT_LIMIT, GROUP_CONTEXT_WINDOW_SECS, attach_group_context, note_group_message,
-    qq_reply_notice,
+    attach_group_context, note_group_message, qq_reply_notice,
 };
 
 pub(crate) use crate::model::private::{

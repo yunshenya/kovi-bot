@@ -9,10 +9,9 @@ use crate::model::tool_access::{self, ToolRegistry};
 use crate::model::utils::likely_requires_tool_protocol;
 use crate::model::utils::{ModelPayload, NativeToolCall};
 use crate::model::{
-    BotMemory, ConversationCoordinator, GROUP_CONTEXT_LIMIT, GROUP_CONTEXT_WINDOW_SECS,
-    IncomingAdmission, IncomingTurnImpact, MessageDestination, ModelGateway,
-    OutgoingExecutiveContext, ReplyPlan, ReplyScope, ReplyTicket, Roles, ToolExecutionContext,
-    tool_registry,
+    BotMemory, ConversationCoordinator, IncomingAdmission, IncomingTurnImpact, MessageDestination,
+    ModelGateway, OutgoingExecutiveContext, ReplyPlan, ReplyScope, ReplyTicket, Roles,
+    ToolExecutionContext, tool_registry,
 };
 use crate::model::{
     OutgoingSource, action_outgoing_fingerprint, interrupt, is_current, mark_active,
@@ -106,14 +105,31 @@ const MAX_CORE_RECENT_DIRECT_MESSAGES: usize = 8;
 /// 代价是窗口在 8–16 条之间浮动，而多出来的那几条本来就在**缓存价**那一档
 /// （比未命中便宜一个量级）；注意力上多的是几轮内的短消息，不是新话题。
 const MAX_CORE_RECENT_DIRECT_WINDOW: usize = 16;
-/// 群聊历史窗口的硬上限：时间与条数各一条，撑到其中任何一个才重锚回
-/// `GROUP_CONTEXT_WINDOW_SECS` / `GROUP_CONTEXT_LIMIT`。理由同私聊那条。
+/// 群聊历史窗口：**条数为主、时间为辅**（2026-09-26 由线上读数改的口径）。
 ///
-/// 3 分钟那条口径的理由（"8 条闲时覆盖 11 分钟、忙时只有 30 秒"）说的是**别拿条数
-/// 当时间用**，而不是"多一分钟都不行"：锚住之后窗口最多回看 6 分钟 / 48 条，
-/// 仍然是"最近这段对话"，只是不再逐轮抖动。
-const CORE_GROUP_WINDOW_HARD_SECS: i64 = 2 * GROUP_CONTEXT_WINDOW_SECS as i64;
-const CORE_GROUP_WINDOW_HARD_LIMIT: usize = 2 * GROUP_CONTEXT_LIMIT;
+/// # 为什么不再用"180 秒 / 360 秒"当主口径
+///
+/// 线上相邻 Core 回合的间隔中位数是 **126 秒**、超过 10 分钟的占 **28%**（跨会话汇总，
+/// 单会话只会更慢）。锚点只在"上一轮保留的第一条仍在窗口内"时才生效，而 3 分钟那条
+/// 时间窗按这个节奏**常常在两次说话之间就过期**——于是每轮重锚、整段历史每轮重新计费。
+/// 第四份读数直接量到了这个形状：可比回合平均只复用 **90/490 块（≈18%）**，而断点正好
+/// 落在**历史段的开头**（≈5.8 KB）；本机模拟同向：60 秒节奏滑动 24%、120 秒 33%。
+///
+/// 而**私聊那条路本来就没有时间窗**（`MAX_CORE_RECENT_DIRECT_MESSAGES = 8` 条，不看年龄）
+/// ——群聊这条的 180 秒才是异类。改成同一种形状之后，锚点能撑到"条数涨过上限"为止。
+///
+/// # 时间那一条留着当兜底
+///
+/// 不是为了"来不及就不给"，而是防**串味**：一次隔了很久的回合（比如第二天）不该把
+/// 昨天话题里的几十条消息端到当前这段对话里。6 小时足够覆盖"同一段对话"，
+/// 又不至于把跨天的内容混进来。
+///
+/// 行为会变（慢群聊里她会看到更旧的消息，最多 48 条），这与私聊一致，
+/// 也是"最近 N 条"该有的意思。
+const CORE_GROUP_WINDOW_KEEP_MESSAGES: usize = 24;
+const CORE_GROUP_WINDOW_HARD_MESSAGES: usize = 48;
+/// 兜底的时间口径（软口径与硬上限共用）：超过它的事件一律不进窗口。
+const CORE_GROUP_WINDOW_GUARD_SECS: i64 = 6 * 60 * 60;
 
 /// 这条事件离"现在"（本轮事件发生的时刻）多少秒。
 ///
@@ -2956,8 +2972,8 @@ fn recent_group_conversation_messages(
             history_head: None,
         };
     };
-    // 倒序取到**硬上限**（6 分钟 / 48 条）为止，再看锚点在不在这一批里：
-    // 在 ⇒ 截在锚点（窗口只往后长，前缀不断）；不在 ⇒ 按 3 分钟 / 24 条重锚。
+    // 倒序取到**硬上限**（48 条，外加 6 小时兜底）为止，再看锚点在不在这一批里：
+    // 在 ⇒ 截在锚点（窗口只往后长，前缀不断）；不在 ⇒ 按 24 条重锚。
     let mut history = conversation
         .recent_events
         .iter()
@@ -2967,7 +2983,7 @@ fn recent_group_conversation_messages(
                 event.event_type,
                 EventType::MessageReceived | EventType::MessageSent
             ) && event.id != input.event.id()
-                && age_secs(input, event.occurred_at) <= CORE_GROUP_WINDOW_HARD_SECS
+                && age_secs(input, event.occurred_at) <= CORE_GROUP_WINDOW_GUARD_SECS
         })
         .filter_map(|event| {
             event
@@ -2984,16 +3000,11 @@ fn recent_group_conversation_messages(
                     )
                 })
         })
-        .take(CORE_GROUP_WINDOW_HARD_LIMIT)
+        .take(CORE_GROUP_WINDOW_HARD_MESSAGES)
         .collect::<Vec<_>>();
     match anchor.and_then(|anchor| history.iter().position(|(_, _, id, _, _)| *id == anchor)) {
         Some(index) => history.truncate(index + 1),
-        None => {
-            history.retain(|(_, _, _, _, at)| {
-                age_secs(input, *at) <= GROUP_CONTEXT_WINDOW_SECS as i64
-            });
-            history.truncate(GROUP_CONTEXT_LIMIT);
-        }
+        None => history.truncate(CORE_GROUP_WINDOW_KEEP_MESSAGES),
     }
     if history.is_empty() {
         return RecentConversation {
@@ -3039,8 +3050,7 @@ fn recent_group_conversation_messages(
 /// 这一轮的"最近对话段"，外加一个**只给读数用**的字段。
 ///
 /// `history_head` 是历史段里**保留下来的第一条事件 id**。两个历史窗口都从队首滑
-/// （私聊 `MAX_CORE_RECENT_DIRECT_MESSAGES` 条、群聊 `GROUP_CONTEXT_WINDOW_SECS`
-/// 秒 / `GROUP_CONTEXT_LIMIT` 条），而历史是**一条 JSON** 渲染的：队首一变，
+/// （私聊 `MAX_CORE_RECENT_DIRECT_MESSAGES` 条、群聊 `CORE_GROUP_WINDOW_*` 条），而历史是**一条 JSON** 渲染的：队首一变，
 /// 那条 JSON 从第一个元素起就与上一轮不同，上游的前缀缓存也就断在历史开头——
 /// 稳定头（人格）命中、整段历史不命中。这个读数就是量这件事有多频繁。
 ///
@@ -10350,21 +10360,21 @@ mod tests {
         CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
         CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
         CORE_DIRECT_HISTORY_PREFIX, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
-        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT,
-        CORE_MEMORY_CONTEXT_PREFIX, CORE_MEMORY_IDENTITY_INSTRUCTION,
-        CORE_MIND_CANDIDATES_INSTRUCTION, CORE_PENDING_OUTGOING_INSTRUCTION,
-        CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION, CORE_PLAIN_TURN_INSTRUCTION,
-        CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION, CORE_SING_MARKER, CORE_STICKER_MARKER,
-        CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER, CoreDeliveryMarkers, CoreDirectRepair,
-        HOST_TOOL_TURN_LEASE, HistoryPrefixReading, HostMessageContext, HostMessageContextCache,
-        HostModelRoute, HostModelRoutingContext, HostToolTurnRegistration,
-        HostToolTurnRegistrationPolicy, HostToolTurnRegistry, INTRINSIC_GENERATION_SUFFIX,
-        INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_CORE_RECENT_DIRECT_MESSAGES,
-        MAX_CORE_RECENT_DIRECT_WINDOW, MAX_DELIVERABLE_BUBBLES_PER_TURN,
-        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
-        PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket, RequiredCreation,
-        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
-        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
+        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
+        CORE_GROUP_WINDOW_KEEP_MESSAGES, CORE_MEMORY_CONTEXT_PREFIX,
+        CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
+        CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
+        CORE_PLAIN_TURN_INSTRUCTION, CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION,
+        CORE_SING_MARKER, CORE_STICKER_MARKER, CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER,
+        CoreDeliveryMarkers, CoreDirectRepair, HOST_TOOL_TURN_LEASE, HistoryPrefixReading,
+        HostMessageContext, HostMessageContextCache, HostModelRoute, HostModelRoutingContext,
+        HostToolTurnRegistration, HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
+        INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
+        MAX_CORE_RECENT_DIRECT_MESSAGES, MAX_CORE_RECENT_DIRECT_WINDOW,
+        MAX_DELIVERABLE_BUBBLES_PER_TURN, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
+        MindCandidates, PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket,
+        RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME,
+        SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
         addressed_gap_wait_ms, affect_tone_guidance, ambient_group_interjection_veto,
         assemble_core_messages, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
@@ -15697,7 +15707,7 @@ mod tests {
             };
             let recent = anchored;
             let (prefix, hard_limit) = if group {
-                (CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT)
+                (CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES)
             } else {
                 (CORE_DIRECT_HISTORY_PREFIX, MAX_CORE_RECENT_DIRECT_WINDOW)
             };
@@ -15722,41 +15732,66 @@ mod tests {
         (with_anchor, without_anchor)
     }
 
-    /// **锚点的收益随节奏衰减，而且在慢节奏上直接归零**——这是它的边界，不是它的功劳。
+    /// **慢节奏那条路是这次改口径要买的东西**（2026-09-26 由线上读数改的）。
     ///
-    /// 本机把节奏从 10 秒拉到 600 秒跑同一段模拟（120 轮），滑动次数是：
+    /// 旧口径（软窗 180 秒 / 硬上限 360 秒）在慢群聊里会让**历史段恒为空**——因为候选
+    /// 一进来就被时间窗筛掉，锚点根本没机会立起来。线上相邻 Core 回合的间隔中位数是
+    /// 126 秒、>10 分钟占 28%，所以那个形状在生产里是常态，不是边角。
     ///
-    /// | 群聊节奏 | 10s | 20s | 60s | 120s | ≥300s |
-    /// |---|---|---|---|---|---|
-    /// | 带锚点滑动 | 7 | 11 | 29 | 39 | **0** |
-    ///
-    /// 最后那一格**不是好消息**：群聊的软窗口是 180 秒，节奏慢于它时每一轮的候选都被
-    /// 软窗口清空 ⇒ 历史段为空 ⇒ 头为空 ⇒ **锚点根本没机会立起来**（前缀没断是因为
-    /// 压根没有历史可断）。也就是说慢群聊里她看不到群里的历史——那是 180 秒这条口径的
-    /// 既有行为（不是这次改动引入的），但它决定了"锚点能省多少"的上限。
-    ///
-    /// 这条用例把边界钉住：节奏快于软窗口时历史立得起来、锚点有效；慢于它时历史为空。
-    /// 谁要把 180 秒那条口径改掉（比如改成"闲时也保留最近 N 条"），这条会红——那是
-    /// 有意的，因为那是一次行为变更，得有读数说话。
+    /// 新口径（条数为主：软 24 / 硬 48，外加 6 小时兜底）下，慢节奏也该留住最近的消息、
+    /// 锚点也该撑住。这条用例把"改口径买到了什么"钉住：真把条数口径改回时间窗，它会红。
     #[test]
-    fn anchored_group_window_stops_helping_once_the_pace_slows_past_the_soft_window() {
-        let (fast_slides, _) = anchored_window_slide_rate(120, true, 20);
+    fn a_slow_group_keeps_its_recent_messages_and_its_anchor() {
+        // 300 秒一条：旧口径下历史段恒为空。
+        let sizes = group_history_sizes(300, 30, true);
         assert!(
-            fast_slides * 4 <= 120,
-            "节奏快于软窗口时锚点必须有效（{fast_slides}/120）"
+            sizes.iter().skip(1).all(|size| *size > 0),
+            "慢节奏下历史段不该为空（每轮保留条数：{sizes:?}）"
         );
-        // 慢于 180 秒：每一轮的候选都被软窗口清空，历史段为空。
-        for cadence in [300, 600] {
-            let retained = group_history_sizes(cadence, 6);
-            assert!(
-                retained.iter().all(|size| *size == 0),
-                "节奏 {cadence}s 时历史段应当为空（当前行为）：{retained:?}"
-            );
-        }
+        assert!(
+            sizes.last().copied().unwrap_or(0) >= 20,
+            "慢节奏下也该留住最近的一批（最后一轮 {} 条）",
+            sizes.last().copied().unwrap_or(0)
+        );
+
+        // **软口径本身也要钉**：没有锚点时（新会话 / 刚重锚）窗口按软口径截断——
+        // 这条才管得住 `CORE_GROUP_WINDOW_KEEP_MESSAGES`；只看"带锚点那几轮"是看不见
+        // 它的（锚点在时窗口会长到硬上限，软口径只在截断那一刻起作用）。
+        let unanchored_sizes = group_history_sizes(60, 30, false);
+        // 断言写**策略值本身**（24），不写常量名——写常量名的话，把常量改小这条断言
+        // 会跟着一起变小、永远绿（本轮变异验证就踩了这个自指）。
+        assert_eq!(
+            unanchored_sizes.last().copied(),
+            Some(24),
+            "没有锚点时窗口按软口径截断成 24 条（每轮保留条数：{unanchored_sizes:?}）"
+        );
+        assert_eq!(
+            (
+                CORE_GROUP_WINDOW_KEEP_MESSAGES,
+                CORE_GROUP_WINDOW_HARD_MESSAGES
+            ),
+            (24, 48),
+            "软 24 / 硬 48 是这条口径的策略值；改它要同时想清楚上下文成本与重锚频率"
+        );
+
+        // 同一个节奏下锚点也该基本保住（旧口径下这里会每轮重锚）。
+        let turns = 30;
+        let (with_anchor, without_anchor) = anchored_window_slide_rate(turns, true, 300);
+        assert!(
+            with_anchor * 4 <= turns,
+            "慢节奏下锚点也该基本保住（{with_anchor}/{turns}）"
+        );
+        assert!(
+            without_anchor >= with_anchor * 2,
+            "对照链必须明显更差（带锚点 {with_anchor}，不带 {without_anchor}）"
+        );
     }
 
-    /// 一段群聊模拟里每一轮保留下来的历史条数（给上一条用例看边界用）。
-    fn group_history_sizes(cadence_secs: i64, turns: usize) -> Vec<usize> {
+    /// 一段群聊模拟里每一轮保留下来的历史条数。
+    ///
+    /// `follow_anchor = true` 模拟真实那条链（上一轮的头当锚点，窗口只往后长）；
+    /// `false` 则每轮都当"没有上一轮"，也就是**重锚那一刻**的形状——软口径只管这一种。
+    fn group_history_sizes(cadence_secs: i64, turns: usize, follow_anchor: bool) -> Vec<usize> {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
@@ -15796,7 +15831,9 @@ mod tests {
             );
             let recent = recent_group_conversation_messages(&input, anchor);
             sizes.push(recent_history_len(&recent, CORE_GROUP_HISTORY_PREFIX));
-            anchor = recent.history_head;
+            if follow_anchor {
+                anchor = recent.history_head;
+            }
         }
         sizes
     }
@@ -15808,11 +15845,12 @@ mod tests {
         eprintln!(
             "群聊（20 秒一条，{turns} 轮）：带锚点滑动 {with_anchor} 次，不带 {without_anchor} 次"
         );
-        // 下限取 80% 而不是 100%：**开头那十几轮窗口还没满**，头当然不动——那段是
-        // 预热，不是锚点的功劳（本机实测 50/60 与 51/60，差的正是预热那几轮）。
+        // 对照不写成"几乎每轮都滑"：新口径下**没锚点那条链也会有一段预热期**
+        // （窗口没满之前头本来就不动），本机实测 60 轮里滑 35 次。所以要的是**差距**：
+        // 锚点那条必须明显更少，而且绝对值压在四分之一以下。
         assert!(
-            without_anchor * 5 >= turns * 4,
-            "前置：没有锚点时几乎每轮都在滑（{without_anchor}/{turns}）"
+            without_anchor >= with_anchor * 2,
+            "对照链必须明显更差（带锚点 {with_anchor}，不带 {without_anchor}）"
         );
         assert!(
             with_anchor * 4 <= turns,
@@ -15838,12 +15876,13 @@ mod tests {
         );
     }
 
-    /// 群聊那一侧同理：锚点在硬上限（2×时间窗 / 2×条数）之内时头不动。
+    /// 群聊那一侧：**锚点撑到"条数上限把它挤出去"为止**（口径已改成条数为主）。
     ///
-    /// 群聊的窗口是**时间**驱动的，所以这条同时钉住"锚点判据用的是同一把尺子"
-    /// （`age_secs`）——两处各写一遍时间比较时，锚点会在错误的时刻失效。
+    /// 现在的硬上限是 48 条，而 `WorkingState` 的 `max_conversation_events` 默认只有 32
+    /// ——**真正把它挤出去的是状态那 32 条**。这条用例把这个交互钉住：锚点在状态里就一直
+    /// 沿用，被状态挤掉之后才重锚。谁把状态上限调大，这条会跟着变（那时 48 条才起作用）。
     #[test]
-    fn an_anchored_group_window_keeps_its_head_within_the_hard_time_window() {
+    fn the_group_anchor_survives_until_the_message_cap_pushes_it_out() {
         let conversation_id = ConversationId::new();
         let person_id = PersonId::new();
         let mut state = WorkingState::new(WorkingStateConfig::default()).expect("working state");
@@ -15883,71 +15922,48 @@ mod tests {
                 ),
             )
         };
-        let payload_len = |recent: &RecentConversation| {
-            recent
-                .messages
-                .iter()
-                .find(|message| message.content.starts_with(CORE_GROUP_HISTORY_PREFIX))
-                .and_then(|message| {
-                    serde_json::from_str::<serde_json::Value>(
-                        message
-                            .content
-                            .strip_prefix(CORE_GROUP_HISTORY_PREFIX)
-                            .expect("history prefix"),
-                    )
-                    .ok()
-                })
-                .and_then(|payload| payload["messages"].as_array().map(Vec::len))
-                .unwrap_or(0)
-        };
 
-        // 时间线（每个时刻都是"这一轮的当前事件"）：
-        //   a=60  软窗口（180 秒）之内
-        //   b=200 算锚点那一轮，a 已经被软窗口挤出去 ⇒ **锚点 = b**
-        //   c=250
-        //   e=400 **判据都落在这里**：b 在软窗口外（200 秒）但在硬上限内（≤360 秒），
-        //         而 a 又回到了硬上限内（340 秒）——两个条件同时成立才分辨得开两种错法
-        //   f=700 b 越过硬上限 ⇒ 重锚
-        let a = observe(&mut state, "群里的第一句", 60);
-        let b = observe(&mut state, "群里的第二句", 200);
-        let c = observe(&mut state, "群里的第三句", 250);
-        let anchor = recent_group_conversation_messages(&snapshot(c, &state), None).history_head;
-        assert_eq!(anchor, Some(b.id()), "前置条件：算锚点这一刻软窗口只剩 b");
-        assert_ne!(anchor, Some(a.id()), "前置条件：a 不在锚点位置上");
+        // 每 60 秒一条：48 条 ≈ 48 分钟，远在 6 小时兜底之内 ⇒ 走的是条数那条路。
+        let first = observe(&mut state, "第一句", 0);
+        let second = observe(&mut state, "第二句", 60);
+        let anchor =
+            recent_group_conversation_messages(&snapshot(second, &state), None).history_head;
+        assert_eq!(anchor, Some(first.id()), "前置：此刻窗口的头是第一条");
 
-        let e = observe(&mut state, "群里的第四句", 400);
-        let input = snapshot(e, &state);
-        let anchored = recent_group_conversation_messages(&input, anchor);
+        // 头 20 轮：锚点还在状态里 ⇒ 头不许动。
+        let mut last = None;
+        for index in 2..20 {
+            last = Some(observe(
+                &mut state,
+                &format!("第{index}句"),
+                60 * index as i64,
+            ));
+        }
+        let anchored =
+            recent_group_conversation_messages(&snapshot(last.expect("messages"), &state), anchor);
         assert_eq!(
             anchored.history_head,
-            Some(b.id()),
-            "锚点在硬上限内时头必须是它（忽略锚点的实现会重锚成 c）"
-        );
-        assert_eq!(
-            payload_len(&anchored),
-            2,
-            "比锚点更旧的 a 即便还在硬上限里也不能重新进窗口（不截断的实现会把它带上）"
-        );
-        // 两条反证：同一时刻**没有锚点**时软窗口只剩 c——没有这两条，上面那两条断言
-        // 在"锚点根本没生效"的实现下也会绿（本轮变异验证真的漏过一次）。
-        let unanchored = recent_group_conversation_messages(&input, None);
-        assert_ne!(
-            unanchored.history_head,
-            Some(b.id()),
-            "没有锚点时软窗口本该丢掉 b"
-        );
-        assert_eq!(
-            payload_len(&unanchored),
-            1,
-            "没有锚点时窗口里只有 c（这条是上面条数断言的分辨力）"
+            Some(first.id()),
+            "锚点还在候选里时头不许动（整段历史继续是上一轮的前缀）"
         );
 
-        // 越过硬上限（b 已经 500 秒）：重锚回 3 分钟，头前进。
-        let f = observe(&mut state, "群里的第五句", 700);
+        // 灌到超过状态上限（32 条）之后：锚点被挤出去 ⇒ 重锚，头前进。
+        let mut beyond = None;
+        for index in 20..40 {
+            beyond = Some(observe(
+                &mut state,
+                &format!("第{index}句"),
+                60 * index as i64,
+            ));
+        }
+        let reanchored = recent_group_conversation_messages(
+            &snapshot(beyond.expect("messages"), &state),
+            anchor,
+        );
         assert_ne!(
-            recent_group_conversation_messages(&snapshot(f, &state), anchor).history_head,
-            Some(b.id()),
-            "越过硬上限必须重锚"
+            reanchored.history_head,
+            Some(first.id()),
+            "锚点被挤出状态之后必须重锚"
         );
     }
 
