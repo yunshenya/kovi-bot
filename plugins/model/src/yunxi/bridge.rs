@@ -8767,13 +8767,16 @@ mod tests {
                 .initialize_schema()
                 .await
                 .expect("initialize Executive schema");
-            let store = Arc::new(crate::yunxi::identity_store::PostgresIdentityStore::new(
-                pool,
-            ));
-            store
-                .initialize_schema()
-                .await
-                .expect("initialize identity schema");
+            // **群擦除要用的 schema 只有一份清单**（`erasure_tests::initialize_erasure_schemas`）。
+            //
+            // 这里原来自己建了 identity 一份，少了 delivery ledger / 目标 / 开口账单 /
+            // 记忆 / 关系那几张：干净库上走到 `delete_qq_group_domain_data` 就
+            // `42P01: relation "yunxi_action_delivery_ledger" does not exist`，
+            // 而**本地开发库早就有那张表**——于是它一直绿到 2026-09-26 被接进 CI 的
+            // 真库门禁为止。这跟 `initialize_erasure_schemas` 注释里记的 2026-09-22
+            // 那次（dialogue_samples）是同一个坑：清单写两份必然漂开，要让第二份不存在
+            // （AGENTS §1.0）。
+            let store = crate::yunxi::erasure_tests::initialize_erasure_schemas(&pool).await;
             let group_id = i64::try_from(
                 (uuid::Uuid::new_v4().as_u128() % 8_000_000_000_u128) + 1_000_000_000_u128,
             )
