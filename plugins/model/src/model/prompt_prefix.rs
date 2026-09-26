@@ -12,9 +12,13 @@
 //! 与 **Core 的装配点**。合起来就是**会话轮**——群聊/私聊的可见回复、精确条数批次、
 //! 定时任务投递，以及 Core 的回合（含工具轮：Core 走同一个装配点）。
 //!
-//! **不在**里面的是那些每轮都重新拼提示词的调用：影子提问（`complete_detached`）、
-//! 面板探针、视觉描述那条非流式路径、以及别的内部调用。它们本来就不吃前缀缓存，
-//! 混进来只会把"会话轮的前缀复用"读低——所以既不覆盖、也不假装覆盖。
+//! **旁路调用**（影子提问、探针那类每轮重新拼提示词的）用另一个键也记一份：它们的
+//! 绝对量比会话轮大得多（线上实测：13 分钟里 9 次旁路、会话轮个位数），能不能吃到
+//! 前缀直接决定账单。`wire_prompt_conversation_*` 只数会话轮，`wire_prompt_*` 两者
+//! 都数——**相减就是旁路那一份**，所以两边的复用率都能算出来，而不会互相稀释。
+//!
+//! **仍然不在**里面的是视觉描述那条非流式路径（它自己拼一份多模态报文），
+//! 以及别的内部调用；不假装覆盖。
 //!
 //! # 为什么按键传进来，而不是在这里认路
 //!
@@ -69,6 +73,12 @@ pub(crate) fn key_for_destination(destination: MessageDestination) -> PromptKey 
         MessageDestination::Private(user_id) => (1, user_id as u128),
     }
 }
+
+/// **不是会话轮**的那些调用的键：影子提问、旁路探针这类"每轮重新拼提示词"的调用。
+///
+/// 用一个常量键（类别 3、id 0）：它们的"上一轮"就是上一次同类调用——这正是要量的东西
+/// （这类调用占总调用数的大头，而它们的提示词每轮重拼，能不能吃到前缀直接决定账单）。
+pub(crate) const AUXILIARY_PROMPT_KEY: PromptKey = (3, 0);
 
 /// Core 那条路：键是 Core 的会话 UUID（与宿主的群号是两套 id 空间，所以类别不同）。
 ///
@@ -460,6 +470,40 @@ mod tests {
         assert_eq!(break_bucket(16), "wire_prompt_break_in_middle");
         assert_eq!(break_bucket(127), "wire_prompt_break_in_middle");
         assert_eq!(break_bucket(128), "wire_prompt_break_deep");
+    }
+
+    /// **旁路调用的键与"会不会被算进会话轮"是两件事**。
+    ///
+    /// 键是常量（类别 3）：它的"上一轮"就是上一次同类调用。而 `conversation_turn`
+    /// 传 `false` ⇒ 它只进聚合那两对计数，不污染 `..._conversation_*`——两边的复用率
+    /// 因此都能算出来（相减即旁路那一份），不会互相稀释。
+    #[test]
+    fn auxiliary_calls_have_their_own_key_and_do_not_pollute_the_conversation_reading() {
+        assert_eq!(AUXILIARY_PROMPT_KEY, (3, 0));
+        // 与两条会话路的键都不同（id 空间不同，不会串味）。
+        assert_ne!(
+            AUXILIARY_PROMPT_KEY,
+            key_for_core_conversation(uuid::Uuid::nil())
+        );
+        assert_ne!(
+            AUXILIARY_PROMPT_KEY,
+            key_for_destination(MessageDestination::Group(0))
+        );
+        assert!(
+            !is_conversation_turn("decision_shadow"),
+            "影子提问不是会话轮——它会进聚合计数，但不进会话轮那一对"
+        );
+
+        let key = (3u8, uuid::Uuid::new_v4().as_u128());
+        let conversation_before =
+            metrics::recorded_today_named("wire_prompt_conversation_blocks_total");
+        let message = vec![message(&"x".repeat(200))];
+        record_prompt_prefix(key, &message, false);
+        assert_eq!(
+            metrics::recorded_today_named("wire_prompt_conversation_blocks_total"),
+            conversation_before,
+            "旁路调用不许记进会话轮那一对"
+        );
     }
 
     /// 会话轮的判据：宿主与 Core 那几个名字算，影子提问 / 探针不算。
