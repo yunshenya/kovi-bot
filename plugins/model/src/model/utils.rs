@@ -4370,6 +4370,27 @@ async fn group_history(group_id: i64) -> ConversationHistory {
         .clone()
 }
 
+/// 测试用：拿到某个群的内存历史（宿主群聊那条路真正在用的那个列表）。
+#[cfg(test)]
+pub(crate) async fn group_history_for_test(group_id: i64) -> ConversationHistory {
+    group_history(group_id).await
+}
+
+/// 测试用：宿主群聊每轮拼给 slot 0 的那段系统提示。
+#[cfg(test)]
+pub(crate) fn group_system_prompt_for_test() -> String {
+    group_system_prompt()
+}
+
+/// 测试用：宿主群聊渲染入站消息的那一步（行导向文本）。
+#[cfg(test)]
+pub(crate) fn group_user_message_for_test(nickname: &str, message: &str) -> BotMemory {
+    BotMemory {
+        role: Roles::User,
+        content: format!("{nickname}: {message}"),
+    }
+}
+
 pub(crate) async fn record_external_group_message(group_id: i64, content: &str) {
     let history = group_history(group_id).await;
     let mut messages = history.lock().await;

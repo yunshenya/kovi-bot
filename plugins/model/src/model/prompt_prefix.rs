@@ -247,7 +247,28 @@ pub(crate) fn record_prompt_prefix(
             // 也可能是"几乎每个回合都从开头就断"——两者的修法完全不同（前者只要处理
             // 重锚/压缩那几个时刻，后者说明有块排在历史**之前**且每轮都在变）。
             metrics::record_named(reuse_bucket(reused, total), 1);
+            // **断点在哪**：复用"到第几块为止"就断。这一格才是能定位问题的读数——
+            // 复用比例低有两种可能，而它们的断点完全不同：断在开头（系统提示那一段就
+            // 不一样了 ⇒ 有块排在它前面或在它内部逐轮变）与断在中段（前面的块一样，
+            // 到历史某处才开始变 ⇒ 裁剪/压缩那类"队首动了"的事件）。
+            metrics::record_named(break_bucket(reused), 1);
         }
+    }
+}
+
+/// 断点落在哪一档（按"复用了几块"分）。
+///
+/// 分档口径来自本机实测的形状，不是拍的：宿主群聊的系统提示约占十几到一百多块
+/// （`group_system_prompt()` = 配置 + 两个常量），所以
+/// `_zero`（第 0 块就不同）说明**开头**就不一样了；
+/// `_head`（前 16 块内断）多半还是提示词开头那一段；
+/// `_mid` 与 `_deep` 则是"前面一样、后面某个事件（裁剪/压缩）把队首挪了"。
+fn break_bucket(reused: u64) -> &'static str {
+    match reused {
+        0 => "wire_prompt_break_at_zero",
+        1..=15 => "wire_prompt_break_in_head",
+        16..=127 => "wire_prompt_break_in_middle",
+        _ => "wire_prompt_break_deep",
     }
 }
 
@@ -428,6 +449,17 @@ mod tests {
         // 边界按比例算，不按绝对值：小块请求也要落在对的档上。
         assert_eq!(reuse_bucket(9, 10), "wire_prompt_reuse_full");
         assert_eq!(reuse_bucket(8, 10), "wire_prompt_reuse_partial");
+    }
+
+    /// 断点分档的边界（见 `break_bucket`）：第 0 块就断 / 开头 / 中段 / 深处。
+    #[test]
+    fn break_buckets_localize_where_the_prefix_stops_matching() {
+        assert_eq!(break_bucket(0), "wire_prompt_break_at_zero");
+        assert_eq!(break_bucket(1), "wire_prompt_break_in_head");
+        assert_eq!(break_bucket(15), "wire_prompt_break_in_head");
+        assert_eq!(break_bucket(16), "wire_prompt_break_in_middle");
+        assert_eq!(break_bucket(127), "wire_prompt_break_in_middle");
+        assert_eq!(break_bucket(128), "wire_prompt_break_deep");
     }
 
     /// 会话轮的判据：宿主与 Core 那几个名字算，影子提问 / 探针不算。

@@ -1414,6 +1414,102 @@ mod tests {
     use crate::model::tool_access::{ToolExecutionContext, ToolExecutionResult};
     use crate::model::{BotMemory, ReplyScope, Roles};
 
+    /// **宿主群聊那条路的复用得靠本机钉住**（线上只给聚合值，看不出逐轮形状）。
+    ///
+    /// 这条把真实那条路（`record_external_group_message` → 内存历史 → 拼 slot 0 的
+    /// 系统提示 → 补一条入站消息 → 真的走传输）连跑 26 轮，逐轮量"这一轮有多少块是
+    /// 上一轮的原样前缀"：
+    ///
+    /// - **触发裁剪之前**（历史没到 `max_conversation_messages`）：每轮复用 ≈ 总块数 −
+    ///   新增那一条 ⇒ 系统提示与整段历史都在前缀里；
+    /// - **裁剪那一下**（`limit_memory_size` 丢掉最旧一条）之后：复用回落到**只剩系统
+    ///   提示**那一截——而它在宿主群聊里占了大头（实测约 165/189 块），所以比值看起来
+    ///   仍然不低，但"整段历史每轮重新计费"这件事是真的。
+    ///
+    /// 判据只写"复用占多数"，不写具体块数：系统提示与测试配置的长度会随配置变，
+    /// 而这条用例要守的是形状。
+    #[test]
+    fn the_host_group_path_reuses_the_history_until_a_trim() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let group_id = 9_555_888i64;
+            let scope = ReplyScope::Group(group_id);
+            let context = ToolExecutionContext {
+                subject_id: group_id,
+                actor_user_id: 0,
+                speaker_person_id: None,
+                encoding: None,
+                is_admin: false,
+                is_main_admin: false,
+                context: "group_chat",
+                destination: MessageDestination::Group(group_id),
+                source_message_id: None,
+                scheduled: false,
+                group_paused: false,
+                runtime_bot: None,
+                sticker_teaching: None,
+                requires_reminder_create: false,
+                requires_agent_run_create: false,
+                requires_group_message_send: false,
+                requires_group_followup: false,
+                requires_external_tool: false,
+                allow_reply_actions: false,
+            };
+            let counter = |name: &str| crate::metrics::recorded_today_named(name);
+            let mut strongest = 0.0_f64;
+            for turn in 1..=26 {
+                crate::model::utils::record_external_group_message(
+                    group_id,
+                    &format!("群里第{turn}句：今天这个版本挺有意思的"),
+                )
+                .await;
+                let history = crate::model::utils::group_history_for_test(group_id).await;
+                let mut messages = history.lock().await.clone();
+                if let Some(first) = messages.first_mut() {
+                    first.content = crate::model::utils::group_system_prompt_for_test();
+                }
+                messages.push(crate::model::utils::group_user_message_for_test(
+                    "小明",
+                    &format!("第{turn}句问她的话"),
+                ));
+                let total_before = counter("wire_prompt_conversation_blocks_total");
+                let reused_before = counter("wire_prompt_conversation_prefix_blocks_reused");
+                let ticket = crate::model::interrupt::interrupt(scope).await;
+                let _ = crate::model::llm_mock::with_mock_model(
+                    "host-group-reuse",
+                    |_request| "在的".to_string(),
+                    params_model_with_tool_access(
+                        &mut messages,
+                        context.clone(),
+                        ticket,
+                        None,
+                        &[],
+                        None,
+                    ),
+                )
+                .await;
+                let total = counter("wire_prompt_conversation_blocks_total") - total_before;
+                let reused =
+                    counter("wire_prompt_conversation_prefix_blocks_reused") - reused_before;
+                if turn == 1 {
+                    assert_eq!(reused, 0, "第一轮没有上一轮可比");
+                    continue;
+                }
+                let ratio = reused as f64 / total as f64;
+                strongest = strongest.max(ratio);
+                assert!(
+                    ratio >= 0.5,
+                    "第 {turn} 轮复用比例只有 {ratio:.2}（{reused}/{total}）——\
+                     系统提示那一段本该每轮都在前缀里"
+                );
+            }
+            assert!(
+                strongest >= 0.9,
+                "至少有若干轮该是「几乎整段复用」（最高只到 {strongest:.2}）"
+            );
+        });
+    }
+
     /// **端到端接缝：前缀读数真的有生产者。**
     ///
     /// 单元测试证明判据与缓存对，但证明不了"那条路真的会调它"——而这个仓库里反复出现
