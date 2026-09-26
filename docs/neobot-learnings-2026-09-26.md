@@ -482,6 +482,36 @@ psql "$DB" -c "SELECT
 只记事实：**若它再出现，先去查 schema 初始化那条路径**（建索引 / 元锁），
 别从测试断言入手。
 
+**结论更正（23:20 读数到手后）**：改动**没有**达到预期。会话轮可比回合的逐字节复用是
+**14.9%**（1481/9965；改前 19%），而且**每一例都断在中段**（约 99 块 ≈ 6.3 KB/轮），
+分布里**没有一例 `reuse_full`**。头部稳定性确实好了（`core_history_prefix_*` 15:13 →
+19 沿用 : 14 滑动），但**窗口口径不是那个断点**——我上一节写的"下一步看群成员块/话题块"
+因此**未必对**，先别照着做。
+
+**为回答"15% 是不是上限"已经装好的一格**（`83ba3381`，23:31 上线，只增读数）：
+在 Core 的装配点把一份提示词按装配三段分别量块数（同一把 64 字节的尺子）：
+
+| 键 | 含义 |
+|---|---|
+| `core_turn_head_blocks` | 稳定头：人格 + 群成员 + 历史指令 + 历史 JSON |
+| `core_turn_prompt_blocks` | 这一轮的用户原文 |
+| `core_turn_tail_blocks` | 逐轮块 + 逐轮资料（回合契约、工具口径、记忆、档案、心智/情绪/关系/世界投影）——**结构上永远命不中，它的量直接决定上限** |
+| `core_turn_turns` | 轮数（别拿和除以猜的轮数） |
+
+```bash
+DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+psql "$DB" -c "SELECT metric, amount FROM yunxi_metrics_daily
+  WHERE day = current_date AND metric LIKE 'core_turn_%' ORDER BY metric;"
+```
+
+判读：把三段除以 `core_turn_turns` 得每段平均块数，再与 `wire_prompt_conversation_prefix_blocks_reused`
+（≈99 块/轮）对照——**若 `head` 就 ≈99 块，说明可复用部分已经吃满，剩下的是尾段太大**
+（那是成本 vs 质量那条线）；**若 `head` 明显大于 99 块，说明头里还有东西在变**，那就继续
+往"头里哪一块变了"查（下一步可以按块位置逐段比，而不是只看断点落在哪个区间）。
+
+**待办**：这一格需要**至少一个 Core 回合**才有数（约 23:31 上线，到 23:44 还没有回合；
+当晚最后一次 Core 回合在 21:20 前后）。有了数再来定"收尾"还是"继续缩尾段"。
+
 **下一次可接着做的**（都还没做，按优先级）：
 
 1. 若确认读数显示每轮复用仍偏低，下一个要看的是**群成员块**（`core_group_members`）与
