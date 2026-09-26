@@ -240,7 +240,29 @@ pub(crate) fn record_prompt_prefix(
         metrics::record_named("wire_prompt_conversation_prefix_blocks_reused", reused);
         if previous.is_none() {
             metrics::record_named("wire_prompt_conversation_cold_blocks_total", total);
+        } else {
+            // **分布**：只算有上一轮可比的回合。
+            //
+            // 为什么不能只看聚合比值：19% 既可能是"大多数回合保住了前缀、少数整段重来"，
+            // 也可能是"几乎每个回合都从开头就断"——两者的修法完全不同（前者只要处理
+            // 重锚/压缩那几个时刻，后者说明有块排在历史**之前**且每轮都在变）。
+            metrics::record_named(reuse_bucket(reused, total), 1);
         }
+    }
+}
+
+/// 这一轮的可复用比例落在哪一档：**一格没有 / 部分 / 基本整段**。
+///
+/// 分档的门限取"九成"：整段保住时 `reused` 与 `total` 只差"这一轮新增的那点"，
+/// 而真实请求里新增部分（新用户消息 + 尾段）通常在一成上下；低于九成说明**中间**
+/// 也断了，那是另一类问题（不是"每轮新增"能解释的）。
+fn reuse_bucket(reused: u64, total: u64) -> &'static str {
+    if reused == 0 {
+        "wire_prompt_reuse_none"
+    } else if reused * 10 >= total * 9 {
+        "wire_prompt_reuse_full"
+    } else {
+        "wire_prompt_reuse_partial"
     }
 }
 
@@ -389,6 +411,23 @@ mod tests {
             metrics::recorded_today_named("wire_prompt_prefix_blocks_reused") > reused_before,
             "同一会话的第二轮必须有可复用的前缀"
         );
+    }
+
+    /// 分布三档的边界：**全断 / 部分 / 基本整段**。
+    ///
+    /// 门限是九成：整段保住时复用的就是"上一次整份"，少掉的只是这一轮新增的那点
+    /// （新用户消息 + 尾段），真实请求里那点通常在一成上下。低于九成说明**中间**
+    /// 也断了——那是另一类问题（不是"每轮新增"能解释的）。
+    #[test]
+    fn reuse_buckets_split_all_partial_and_mostly_whole() {
+        assert_eq!(reuse_bucket(0, 100), "wire_prompt_reuse_none");
+        assert_eq!(reuse_bucket(1, 100), "wire_prompt_reuse_partial");
+        assert_eq!(reuse_bucket(89, 100), "wire_prompt_reuse_partial");
+        assert_eq!(reuse_bucket(90, 100), "wire_prompt_reuse_full");
+        assert_eq!(reuse_bucket(100, 100), "wire_prompt_reuse_full");
+        // 边界按比例算，不按绝对值：小块请求也要落在对的档上。
+        assert_eq!(reuse_bucket(9, 10), "wire_prompt_reuse_full");
+        assert_eq!(reuse_bucket(8, 10), "wire_prompt_reuse_partial");
     }
 
     /// 会话轮的判据：宿主与 Core 那几个名字算，影子提问 / 探针不算。
