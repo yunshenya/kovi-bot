@@ -749,7 +749,7 @@
       "doc": "可重试错误的额外重试次数"
     },
     "server_config.merge_system_messages": {
-      "doc": "发出去之前把**多段 system 合成一段**。 # 为什么需要它 Core 一轮下来是 11–12 段 system（人格 + 各条宿主指令 + 世界/关系/情绪口径）， 这是 `messages.insert(0, …)` 一层层插出来的。而**不少模型的 chat template 拒绝多条 system**：实测 `Qwen3.5-4B` 直接 500（`System message must be at the beginning`），`scripts/probe-model-endpoint.py` 就是量这个的。 合与不合，**信息完全一样**（同样的文本、同样的次序，只换个装法）， 所以这是一次纯粹的装法转换，不改任何一条正文。 # 默认关 关着 = 当前生产收到的报文一个字都不变。要用本地/自建端点时再打开 （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。"
+      "doc": "发出去之前把**多段 system 合成一段**。 # 为什么需要它 Core 一轮下来是十几段 system（人格 + 各条宿主指令 + 世界/关系/情绪口径）。 而**不少模型的 chat template 拒绝多条 system，或者拒绝不在开头的 system**： 实测 `Qwen3.5-4B` 直接 500（`System message must be at the beginning`）， `scripts/probe-model-endpoint.py` 就是量这个的。 合与不合，**信息完全一样**（同样的文本、同样的次序，只换个装法）， 所以这是一次纯粹的装法转换，不改任何一条正文。 # 打开它会失去上游的前缀缓存 合成会把**整段 system 拉回最前**，包括排在用户原文之后的那一段逐轮块 （装法见 `assemble_core_messages`）。那些块本来就逐轮在变，拉回最前之后 人格后面紧跟的就是它们，于是\"到上一轮为止的历史\"不再落在命中前缀里—— DeepSeek 的上下文缓存与 llama.cpp 的 KV 前缀复用都会从那里断开。 换句话说：**这个开关拿前缀命中换端点兼容**。只有路由指向自建/本地端点 （那条 template 硬要求 system 在最前）时才值得开。 # 默认关 关着 = 当前生产收到的报文一个字都不变。要用本地/自建端点时再打开 （见计划 §9.18：路由指向 GPU 机器时，把它一起打开）。"
     },
     "server_config.model_name": {
       "doc": "使用的模型名称"
