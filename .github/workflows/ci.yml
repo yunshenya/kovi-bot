@@ -64,6 +64,9 @@ jobs:
       - name: Verify docs discipline
         run: python3 scripts/check-docs.py
 
+      - name: Verify config keys have consumers
+        run: python3 scripts/ci-check-config-readers.py
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 

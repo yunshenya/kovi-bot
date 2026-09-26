@@ -60,6 +60,7 @@ step "7 SSRF";            run ssrf ./scripts/ci-assert-tests-ran.sh image_securi
 step "8 并发/黑盒";       run boundary cargo test -p model --features integration-tests --test boundary_integration --locked
 step "9 指令台账";        run catalogue python3 scripts/ci-check-instruction-catalogue.py
 step "10 文档纪律";       run docs python3 scripts/check-docs.py
+step "10.5 配置读者";     run config-readers python3 scripts/ci-check-config-readers.py
 step "11 release 构建";   run release cargo build --release --locked
 step "12 供应链"
 run ripsecrets ripsecrets --strict-ignore .
