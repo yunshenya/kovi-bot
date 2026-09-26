@@ -10387,8 +10387,9 @@ mod tests {
         CORE_ADDRESSED_GAP_MAX_WAIT_MS, CORE_AMBIENT_TURN_INSTRUCTION,
         CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
         CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
-        CORE_DIRECT_HISTORY_PREFIX, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
-        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
+        CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION,
+        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_GROUP_HISTORY_INSTRUCTION,
+        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
         CORE_GROUP_WINDOW_KEEP_MESSAGES, CORE_MEMORY_CONTEXT_PREFIX,
         CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
         CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
@@ -12679,6 +12680,30 @@ mod tests {
             "[[STICKER]]正文"
         );
         assert_eq!(strip_core_delivery_markers("没有标记。"), "没有标记。");
+    }
+
+    /// **私聊语气那一段必须在指令台账里**。
+    ///
+    /// 它原来是**内联字符串字面量**，而台账只登记具名常量 ⇒ 分类器认不出它，于是
+    /// **每个私聊回合**都被门禁算成"没人认领的 system 正文"（376 字节 × 每次；
+    /// 2026-09-26 线上一天十几条）。那种假告警的代价是让人不再相信那道门——
+    /// 本仓库已经为"漏登记 system 正文"付过三次账。
+    ///
+    /// 判据两条：标签认得出 `core_direct_tone`，且**整段字节都有主**（未认领为 0）。
+    /// 把台账里那一行删掉，这条会红。
+    #[test]
+    fn the_private_tone_block_is_covered_by_the_instruction_catalogue() {
+        let sent = with_chat_style(CORE_DIRECT_TONE_INSTRUCTION);
+        let (labels, uncovered, sample) =
+            crate::yunxi::wire_audit::classify(&sent, super::host_instruction_catalogue(), &[]);
+        assert!(
+            labels.contains(&"core_direct_tone"),
+            "台账里必须有这一段：labels={labels:?}"
+        );
+        assert_eq!(
+            uncovered, 0,
+            "私聊语气那段必须全部有主（未认领 {uncovered} 字节，摘录：{sample:?}）"
+        );
     }
 
     /// 人格必须排在 Core 每一轮的最前面；人格为空时一条都不插（配置校验会拦住空人格，
