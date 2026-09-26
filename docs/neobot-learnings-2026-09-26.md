@@ -265,8 +265,12 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    psql "$DB" -c "SELECT day,
        max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused') AS 共用块,
        max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total')         AS 总块,
+       max(amount) FILTER (WHERE metric='wire_prompt_conversation_cold_blocks_total')    AS 冷启动块,
        round(100.0 * max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused')
-             / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total'), 0), 1) AS 可命中前缀占比
+             / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total'), 0), 1) AS 真实复用率,
+       round(100.0 * max(amount) FILTER (WHERE metric='wire_prompt_conversation_prefix_blocks_reused')
+             / nullif(max(amount) FILTER (WHERE metric='wire_prompt_conversation_blocks_total')
+                    - max(amount) FILTER (WHERE metric='wire_prompt_conversation_cold_blocks_total'), 0), 1) AS 装配质量
      FROM yunxi_metrics_daily WHERE day >= current_date - 7 GROUP BY day ORDER BY day;"
    ```
 
@@ -295,6 +299,10 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    `llm_cached_tokens / llm_prompt_tokens` 是**真正的账**；两者差得多，说明除了装配
    还有别的东西在断前缀（上游的缓存过期、报文里 `messages` 之外的变化）。
    只留指纹不留正文（含用户原话的那份请求一个字都不进内存缓存），有界 16 个会话。
+   `03bb02c7` 起**冷启动也记**（`..._cold_blocks_total`）：第一版"没有上一轮就什么都不记"
+   在稀疏流量下会一直是一排 0，而 0 既可能是"没数据"也可能是"真没复用"——现在第一轮
+   调用就有数（`total` 有值、`reused = 0`、`cold = total`），两种口径都算得出：真实复用率
+   （含冷启动，账单上真实发生的那份）与装配质量（只算有可比上一轮的回合）。
 
    **读这格之前先知道它的天花板在哪**（2026-09-26 分析）：装法现在是
    `[人格][对话段：历史指令 + 历史 + 用户原文][逐轮块：回合契约、工具口径、记忆、档案、
