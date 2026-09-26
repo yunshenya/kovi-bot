@@ -777,14 +777,22 @@ pub(crate) fn complete_truncated_json_object(raw: &str, max_chars: usize) -> Opt
 ///
 /// 用于向AI模型发送请求时的配置参数
 ///
-/// # 字段顺序是有意义的，别按字母重排
+/// # 报文里键的顺序是有意义的——但它**不**由这里的字段顺序决定
 ///
-/// 上游按**前缀**打折，而报文是这个结构体按字段顺序序列化出来的：`tools` 排在
-/// `messages` **之后**，所以每轮都可能变的工具清单**不会**把消息那段前缀弄断。
-/// 一旦有人把字段按字母序"整理"一遍（`max_tokens` / `messages` / `model` / `stream`
-/// / `temperature` / `tool_choice` / `tools`），`tool_choice` 与 `tools` 就会跑到
-/// `messages` 前面——每一轮的工具清单变动都会让整段历史对缓存失效，而**没有任何
-/// 东西会报错**，只会看到账单变贵。
+/// 上游按**前缀**打折：与上一次请求逐字节相同的那段开头才算命中，所以报文里
+/// **在 `messages` 之前**的每个键都必须逐轮不变，否则整段消息（也就是整段历史）
+/// 每一轮都对缓存失效。
+///
+/// 而这条性质**不是**"把 `messages` 写在前面"能保证的：`serde_json::Map` 默认是
+/// BTreeMap（本仓库没开 `preserve_order`），`to_value` 出来的键是**按字母序**排的
+/// ——`max_tokens < messages < model < stream < stream_options < temperature <
+/// thinking < tool_choice < tools`。也就是说"`tools` 在 `messages` 之后"靠的是
+/// **字母序的巧合**（`m` 打头、`t` 在后），改字段顺序动不了它。
+///
+/// 真正会踩的坑是**加一个排在 `messages` 前面的逐轮字段**（比如 `aaa_debug`、
+/// `current_time`、`frequency_penalty`）：它会插到消息前面，而**没有任何东西会报错**，
+/// 只会看到账单变贵。目前排在 `messages` 前面的只有 `max_tokens`（逐轮不变，
+/// 见 `the_wire_body_keeps_messages_before_the_tool_list` 这条门禁）。
 #[derive(Debug, Serialize)]
 struct ModelConf<'a> {
     /// 模型名称
@@ -5229,7 +5237,7 @@ mod tests {
     use super::ReplyTurn;
     use super::{
         BotMemory, EMPTY_REPLY_REPAIR_PROMPT, FOLDED_TOOL_RESULT_PREFIX, FoldedFragment,
-        MAX_NATIVE_TOOL_ARGUMENTS_BYTES, MODEL_CLIENT, MessageUnderstanding, ModelUsage,
+        MAX_NATIVE_TOOL_ARGUMENTS_BYTES, MODEL_CLIENT, MessageUnderstanding, ModelConf, ModelUsage,
         NativeToolCall, NativeToolCallDelta, Roles, VisionImage, append_stream_delta,
         apply_stream_usage_option, apply_thinking_mode, assistant_tool_calls_wire,
         build_model_messages, build_responses_input, build_responses_request_body,
@@ -6200,6 +6208,74 @@ mod tests {
         let mut untouched = json!({"model": "example"});
         apply_thinking_mode(&mut untouched, "chat_completions", "auto");
         assert_eq!(untouched, json!({"model": "example"}));
+    }
+
+    /// **报文里排在 `messages` 前面的键，必须逐轮不变**——这是前缀缓存的前提。
+    ///
+    /// 上游只认"与上一次请求逐字节相同的那段开头"：只要 `messages` 之前有一个键的
+    /// **值**逐轮在变，整段消息（也就是整段历史）每一轮都对缓存失效，而且**什么都
+    /// 不会报错**，只会看到账单变贵。
+    ///
+    /// 这条门禁盯的就是"加字段"这个动作：`serde_json::Map` 默认按**字母序**落盘，
+    /// 所以新键排在哪由名字决定，不由你写在结构体的哪一行决定——加一个
+    /// `aaa_debug` / `current_time` / `frequency_penalty` 会**悄悄插到消息前面**。
+    /// 目前排在 `messages` 前面的只有 `max_tokens`（逐轮不变：Core 的普通回合传
+    /// `None` → 用配置默认值，只有修复轮才传常量），这条用例把它钉住。
+    #[test]
+    fn the_wire_body_keeps_messages_before_the_tool_list() {
+        let messages = vec![json!({"role": "user", "content": "你好"})];
+        let tools = vec![json!({"type": "function", "function": {"name": "sticker.list"}})];
+        let body = serde_json::to_value(ModelConf {
+            model: "deepseek-v4-flash",
+            messages: &messages,
+            stream: true,
+            temperature: 0.7,
+            max_tokens: 1200,
+            tools: Some(&tools),
+            tool_choice: Some("auto"),
+        })
+        .expect("模型请求配置应可序列化");
+        let keys: Vec<&str> = body
+            .as_object()
+            .expect("报文是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        let messages_at = keys
+            .iter()
+            .position(|key| *key == "messages")
+            .expect("有 messages");
+        assert_eq!(
+            &keys[..messages_at],
+            &["max_tokens"],
+            "排在 messages 前面的只能是**逐轮不变**的键；新加的键排在哪由字母序决定，\
+             加一个会变的字段就会让整段历史每轮都失效（报文键序：{keys:?}）"
+        );
+        for key in ["tool_choice", "tools"] {
+            let at = keys
+                .iter()
+                .position(|candidate| *candidate == key)
+                .expect("有该键");
+            assert!(
+                at > messages_at,
+                "{key} 必须排在 messages 之后（报文键序：{keys:?}）"
+            );
+        }
+
+        // Responses 那条路的等价性质：`input` 就是消息，它必须排在最前。
+        let responses = build_responses_request_body("deepseek-v4-flash", &[], &[], 1200);
+        let keys: Vec<&str> = responses
+            .as_object()
+            .expect("报文是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys.first().copied(),
+            Some("input"),
+            "Responses 报文里 input 必须排在最前（键序：{keys:?}）"
+        );
     }
 
     #[test]

@@ -304,16 +304,26 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    "剩下那一段是不是全在用户原文之后"比，而不是跟 100% 比。
 
    几条**已经排除**的路（省得下一轮重查）：
-   - `ModelConf` 字段顺序：`tools` 已在 `messages` 之后 ✓（动它反而会把前缀弄断）；
+   - `ModelConf` 字段顺序：**这条我先前记错了**——报文键是按字母序排的（见下），
+     与字段顺序无关，所以「按字母重排字段」不是风险；
    - 群聊 `members` 块：来自 `conversation_members.list()` 的库查询，成员行只在会话解析时
      被 touch（不是每条消息），所以它是低频变动，不值得为它动装配；
    - 把历史拆成逐条消息：**不解决问题**（丢掉最旧一条时前缀照样从那个位置断）；
    - 把回合契约/工具口径挪到历史之前：它们逐轮类型不同（普通轮 / 工具轮 / 跟进轮），
      挪上去就会在类型切换时把**整段历史**一起踢出缓存——不划算。
 
-   一个已经确认的**邻居**：`ModelConf`（`model/utils.rs`）的字段顺序是有意义的——
-   `tools` 排在 `messages` 之后，所以每轮可能变的工具清单不会弄断消息那段前缀；
-   按字母重排字段会让它跑到前面，而那种错不会报错，只会让账单变贵（注释已写在结构体上）。
+   一个已经确认的**邻居**（2026-09-26 **更正过一次**）：报文里**排在 `messages` 之前的
+   每个键都必须逐轮不变**，否则整段历史每轮都对缓存失效。但这条性质**不**由
+   `ModelConf` 的字段顺序决定——`serde_json::Map` 默认是 BTreeMap（本仓库没开
+   `preserve_order`），`to_value` 出来的键**按字母序**排：
+   `max_tokens < messages < model < stream < stream_options < temperature < thinking <
+   tool_choice < tools`。所以"`tools` 在 `messages` 之后"靠的是**字母序的巧合**，
+   改字段顺序动不了它（我先前写成"字段顺序有意义"，那是错的，已在代码注释与本文件更正）。
+   真正会踩的坑是**加一个排在 `messages` 前面的逐轮字段**（`aaa_debug` / `current_time`
+   / `frequency_penalty` 这类）：它会悄悄插到消息前面，什么都不报错，只让账单变贵。
+   现在有门禁钉住它——`the_wire_body_keeps_messages_before_the_tool_list` 断言
+   `messages` 之前**只有 `max_tokens`**（逐轮不变），并验过"加一个 `aaa_debug` 字段"
+   的变异会让它红。
 
 ## 相关材料
 
