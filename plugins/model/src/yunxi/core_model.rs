@@ -191,6 +191,12 @@ const CORE_INBOUND_SPEAKER_CAPACITY: usize = 256;
 /// 64 够覆盖同时活跃的会话，被挤掉的会话下一次会当成"第一次见到"而不记账——
 /// 那只会让读数偏保守，不会记错。
 const CORE_HISTORY_HEAD_CAPACITY: usize = 64;
+/// 记着"上一轮请求指纹"的会话数上限（只给读数用，见 `prompt_blocks`）。
+///
+/// 比消息级缓存小：一条指纹是整份请求切出来的块（几 KB），而读数只需要覆盖
+/// **同时还在说话的那几个会话**；被挤掉的会话下一轮当成"没有上一轮"而不记账，
+/// 只会让读数偏保守，不会记错。
+const CORE_PROMPT_BLOCK_CAPACITY: usize = 16;
 /// 一轮里宿主的门控最多能放行多少条 pending outgoing（`interrupt.rs`
 /// 的 `MAX_PENDING_OUTGOING_PER_SCOPE`）。它同时是"用户明确要求 N 条"时
 /// 芸汐真的发得出去的上限：超过这个数的 batch 会被整批拒绝，一条也发不
@@ -4539,6 +4545,102 @@ impl AmbientKindCache {
     }
 }
 
+/// 上一轮请求的**分块指纹**，按会话存最近一轮；只给读数用（见 `prompt_blocks`）。
+///
+/// 值不是 `Copy`（是一段块哈希），所以不复用 `BoundedCache`——那个类型要求
+/// `V: Copy`（它服务的都是 i64 / EventId 这种小值），为它放宽约束会波及一串调用点。
+#[derive(Debug, Default)]
+struct PromptBlockCache {
+    entries: HashMap<ConversationId, Arc<[u64]>>,
+    order: VecDeque<ConversationId>,
+    capacity: usize,
+}
+
+impl PromptBlockCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    /// 记下这一轮的指纹，返回**同一会话上一轮**的那份（没有就是 `None`）。
+    fn remember(
+        &mut self,
+        conversation_id: ConversationId,
+        blocks: Arc<[u64]>,
+    ) -> Option<Arc<[u64]>> {
+        let previous = self.entries.insert(conversation_id, blocks);
+        if previous.is_none() {
+            self.order.push_back(conversation_id);
+            while self.entries.len() > self.capacity {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        previous
+    }
+}
+
+/// 一块的字节数。**自选的比较粒度**：上游按 64 token 一块，字节与 token 的换算随
+/// 语言变（中文约 3 字节/token，英文约 4），所以这里量到的是"可命中前缀"的近似，
+/// 真正的账在 `llm_cached_tokens` 那一格。
+const PROMPT_FINGERPRINT_BLOCK_BYTES: usize = 64;
+/// 一份请求最多切多少块（4096 × 64 B = 256 KB）。真实请求 24–44 KB，留了两倍余量。
+///
+/// 超了就**不记**（返回 `None`）：截断会把"可命中前缀"系统性低估，而一个偏低的
+/// 读数会让人去修一个不存在的问题——宁可不报这一轮。
+const PROMPT_FINGERPRINT_MAX_BLOCKS: usize = 4096;
+
+/// FNV-1a：定长、无依赖、跨进程稳定（不引随机种子——随机哈希会让"跨重启对比"
+/// 变成不可能，而重启后第一条读数本来就该是"没有上一轮"，不靠哈希随机来保证）。
+fn block_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 把一轮请求切成块指纹：按消息顺序把 `role` + 正文拼起来再切块。
+///
+/// 拼法与线上那份报文的形状**同序同料**（role 在前、正文在后，块内不跨消息语义），
+/// 所以"指纹相同的前缀"≈"上游能命中的前缀"。这不是精确的报文复刻（真实报文还有
+/// JSON 包装），但它是**单调**的：这里相同 ⇒ 那里也相同。
+fn prompt_fingerprints(messages: &[BotMemory]) -> Option<Arc<[u64]>> {
+    let mut buffer: Vec<u8> = Vec::new();
+    for message in messages {
+        let role = match message.role {
+            Roles::System => "system",
+            Roles::User => "user",
+            Roles::Data => "data",
+            Roles::Assistant => "assistant",
+        };
+        buffer.extend_from_slice(role.as_bytes());
+        buffer.push(0);
+        buffer.extend_from_slice(message.content.as_bytes());
+        buffer.push(0);
+    }
+    let blocks: Vec<u64> = buffer
+        .chunks(PROMPT_FINGERPRINT_BLOCK_BYTES)
+        .map(block_fingerprint)
+        .collect();
+    (blocks.len() <= PROMPT_FINGERPRINT_MAX_BLOCKS).then(|| blocks.into())
+}
+
+/// 两份指纹从开头起有多少块逐块相同——就是"上一轮那段前缀还在"的长度。
+fn common_prefix_blocks(previous: &[u64], current: &[u64]) -> usize {
+    previous
+        .iter()
+        .zip(current.iter())
+        .take_while(|(previous, current)| previous == current)
+        .count()
+}
+
 /// A small insertion-ordered cache for bounded host context that cannot live
 /// in platform-neutral Core events.
 #[derive(Debug)]
@@ -5111,6 +5213,29 @@ pub(crate) struct KoviModelBackend {
     /// 不落库、不参与任何判定：它只在内存里存一轮，重启就没了（第一次见到的会话
     /// 两格都不记，见 `history_prefix_reading`）。
     history_heads: Arc<Mutex<BoundedCache<ConversationId, EventId>>>,
+    /// `会话 → 上一轮那份请求的分块指纹`，**只给读数用**。
+    ///
+    /// # 它回答什么
+    ///
+    /// 上游按**前缀**打折，所以真正决定花多少钱的是"这一轮的请求里，从开头起有多少
+    /// 字节与上一轮逐字节相同"。这一格就量它：整份请求按 64 字节切块哈希，与上一轮
+    /// 逐块比，得到**可复用前缀**与**总长**两个数，比值就是"上游最多能命中多少"。
+    ///
+    /// 为什么值得单独记：`core_history_prefix_shifted` 只说"历史窗口头有没有动"，
+    /// 而前缀可能断在**别的地方**——排在历史**之前**的任何一块（群成员名单、话题、
+    /// 逐轮投影）一变，后面整段历史就都白搭。这条读数不预设断点在哪，所以下一轮
+    /// 该修哪里由它说话，而不是靠推。
+    ///
+    /// # 为什么只留指纹
+    ///
+    /// 这张表要在内存里活到下一轮，而它装的东西是整份请求（含用户原话、记忆、档案）。
+    /// 读数只需要"两块是不是同一段字节"，**哈希就够了**：正文一个字都不留，也就没有
+    /// 多一份要按人删的东西（与 `yunxi_wire_audits` 只存指纹与形状同一条纪律）。
+    ///
+    /// 不落库、不参与任何判定；量到的是**字节**粒度（上游按 64 **token** 一块，字节到
+    /// token 的换算随语言变），所以它是"可命中前缀"的近似上界，真正的账在
+    /// `llm_cached_tokens` 那一格——两者一起看，差得多就说明还有别的东西在断前缀。
+    prompt_blocks: Arc<Mutex<PromptBlockCache>>,
     /// **这条消息当初是哪条规则挡下的**（`MessageId → ambient_kind` 短名）。
     ///
     /// 由宿主在提交事件时写、由闸门那个钩子读。两个约束决定了它的形状：
@@ -5157,6 +5282,9 @@ impl KoviModelBackend {
                 CORE_INBOUND_SPEAKER_CAPACITY,
             ))),
             history_heads: Arc::new(Mutex::new(BoundedCache::new(CORE_HISTORY_HEAD_CAPACITY))),
+            prompt_blocks: Arc::new(Mutex::new(PromptBlockCache::new(
+                CORE_PROMPT_BLOCK_CAPACITY,
+            ))),
             ambient_kinds: Arc::new(StdMutex::new(AmbientKindCache::new(
                 HOST_MESSAGE_CONTEXT_CAPACITY,
             ))),
@@ -5650,6 +5778,34 @@ impl KoviModelBackend {
     /// 某条入站消息的说话人（QQ 号）。工具回合的可见回复靠它回溯"在回谁"。
     pub(crate) async fn inbound_speaker_user_id(&self, message_id: MessageId) -> Option<i64> {
         self.inbound_speakers.lock().await.get(&message_id)
+    }
+
+    /// 记一格**只增读数**：这一轮请求里，从开头起有多少是上一轮的原样前缀。
+    ///
+    /// 上游按前缀打折，所以 `core_prompt_prefix_blocks_reused / core_prompt_blocks_total`
+    /// 就是"这一轮最多能有多少走缓存价"。它不预设断点在哪——排在历史之前的任何一块
+    /// （群成员名单、话题、逐轮投影）变了都会体现在这里，因此下一轮该修哪里由它说话。
+    ///
+    /// 第一次见到的会话**两格都不记**（没有上一轮可比；把新会话算成命中会把读数抬高）。
+    async fn record_prompt_prefix(&self, input: &PlannerInput, messages: &[BotMemory]) {
+        let Some(conversation_id) = conversation_id_of(input) else {
+            return;
+        };
+        let Some(current) = prompt_fingerprints(messages) else {
+            return;
+        };
+        let total = current.len() as u64;
+        let previous = self
+            .prompt_blocks
+            .lock()
+            .await
+            .remember(conversation_id, Arc::clone(&current));
+        let Some(previous) = previous else {
+            return;
+        };
+        let reused = common_prefix_blocks(&previous, &current) as u64;
+        crate::metrics::record_named("core_prompt_blocks_total", total);
+        crate::metrics::record_named("core_prompt_prefix_blocks_reused", reused);
     }
 
     /// 上一轮给这个会话留下的历史窗口锚点（没有就是 `None`：新会话 / 刚重启）。
@@ -8174,6 +8330,9 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 assembled
             };
+            // 这一轮**有多少是上一轮的原样前缀**（只增读数，见 `record_prompt_prefix`）。
+            // 放在取证之前：与审计同一份 `messages`，不会一个量转换前的、一个量转换后的。
+            self.record_prompt_prefix(input, &messages).await;
             // **P0 第三件：给真正要发出去的这份请求取证。**
             //
             // 位置就在这里——`messages` 到此定稿（人格、工具口径、关系口径、
@@ -10350,20 +10509,20 @@ mod tests {
         INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_CORE_RECENT_DIRECT_MESSAGES,
         MAX_CORE_RECENT_DIRECT_WINDOW, MAX_DELIVERABLE_BUBBLES_PER_TURN,
         MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
-        PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket, RequiredCreation,
-        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
-        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
+        PROMPT_FINGERPRINT_BLOCK_BYTES, PersistentRouteLookup, QqConversation, RecentConversation,
+        ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME,
+        SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
         addressed_gap_wait_ms, affect_tone_guidance, ambient_group_interjection_veto,
         assemble_core_messages, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
         autonomous_generation_failure_plan, baseline_disposition, batch_fence_action_key,
-        classify_persistent_person_identity, constrain_autonomous_tick_plan,
+        classify_persistent_person_identity, common_prefix_blocks, constrain_autonomous_tick_plan,
         conversation_focus_target, conversation_id_for_log, core_message_prompt,
         core_plain_turn_instruction, core_plan_has_visible_text, core_reply_bubbles_with_max,
         core_tool_allowance, core_tool_follow_up_instruction, core_tool_protocol_diagnostic,
         core_working_memory_instruction, goal_cancel_tool_spec, goal_start_tool_spec,
-        likely_requires_controlled_tool, native_calls_to_core_intents, take_goal_state_updates,
-        take_task_declaration, task_declare_tool_spec,
+        likely_requires_controlled_tool, native_calls_to_core_intents, prompt_fingerprints,
+        take_goal_state_updates, take_task_declaration, task_declare_tool_spec,
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
@@ -15442,6 +15601,56 @@ mod tests {
     /// **相邻两轮的历史必须是"列表前缀"关系**——这才是上游缓存要的那条性质。
     ///
     /// 上一条用例钉的是"头不变"，而头不变只是它的必要条件：真正决定命中前缀的是
+    /// **只增读数**：这一轮请求里从开头起有多少块是上一轮的原样前缀。
+    ///
+    /// 判据只有一句话：**从开头起逐块比到第一个不同的块为止**。所以这里把两件容易写错的
+    /// 事分别钉住：① 顺序算数（同样的块换个位置就不算前缀）；② 不许越界（上一轮更短时，
+    /// 前缀最多等于它那么长）。"包含在别处就算命中"那种写法会在这两条上红——而它量到的
+    /// 其实是"有多少块出现过"，不是前缀，正是这条读数最怕的错。
+    #[test]
+    fn common_prefix_blocks_counts_only_the_identical_leading_blocks() {
+        assert_eq!(common_prefix_blocks(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(common_prefix_blocks(&[1, 2, 3], &[1, 2, 9]), 2);
+        // 顺序算数：同样的块换了位置，前缀就是 0。
+        assert_eq!(common_prefix_blocks(&[1, 2], &[2, 1]), 0);
+        // 不越界：上一轮只有两块时，前缀最多两块（"出现过就算"那种写法会给 4）。
+        assert_eq!(common_prefix_blocks(&[1, 2], &[1, 2, 1, 2]), 2);
+        assert_eq!(common_prefix_blocks(&[7], &[1, 2, 3]), 0);
+        assert_eq!(common_prefix_blocks(&[], &[1, 2]), 0);
+    }
+
+    /// 切块粒度是**定长 64 字节**（`PROMPT_FINGERPRINT_BLOCK_BYTES`），而每条消息前面
+    /// 还会拼上 `role` 与一个分隔字节——所以块边界与"消息边界"不对齐是正常的。
+    ///
+    /// 这条用例把粒度本身钉住：换个块大小（32、128）时下面这些数就对不上了。
+    /// 粒度不是随便定的——它决定读数能看清多细的断点，也决定与上游 64-token 块的换算
+    /// （见常量的说明）。
+    #[test]
+    fn prompt_fingerprints_split_the_request_into_fixed_size_blocks() {
+        let message = |content: &str| BotMemory {
+            role: Roles::System,
+            content: content.to_owned(),
+        };
+        // "system" + 分隔字节 = 7 字节；正文 + 结尾分隔字节 = 正文 + 1。
+        // 正文 56 字节 ⇒ 缓冲 64 字节 ⇒ 恰好 1 块；正文 57 字节 ⇒ 65 ⇒ 2 块。
+        let blocks = |content_len: usize| {
+            prompt_fingerprints(&[message(&"x".repeat(content_len))])
+                .expect("blocks")
+                .len()
+        };
+        assert_eq!(blocks(56), 1, "刚好一块");
+        assert_eq!(blocks(57), 2, "多一个字节就要开新块");
+        assert_eq!(blocks(120), 2, "缓冲刚好 128 字节 = 两块");
+        assert_eq!(blocks(121), 3, "多一个字节就要开第三块");
+        assert_eq!(PROMPT_FINGERPRINT_BLOCK_BYTES, 64, "粒度就是 64 字节");
+
+        // 逐块哈希必须**只看内容**：同一个块出现在两份请求里就是同一个值（否则前缀
+        // 永远比不上，读数会恒为 0）。
+        let one = prompt_fingerprints(&[message(&"y".repeat(64))]).expect("blocks");
+        let two = prompt_fingerprints(&[message(&"y".repeat(64))]).expect("blocks");
+        assert_eq!(one, two);
+    }
+
     /// **上一轮那段历史整段逐条重现在这一轮的开头**（同序、同文），多出来的只有新消息。
     /// 所以这里直接断言列表层面的前缀关系：`turn_n ⊆ turn_{n+1}[..len]`。
     ///

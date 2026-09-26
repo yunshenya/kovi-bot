@@ -776,6 +776,15 @@ pub(crate) fn complete_truncated_json_object(raw: &str, max_chars: usize) -> Opt
 /// 模型配置结构体
 ///
 /// 用于向AI模型发送请求时的配置参数
+///
+/// # 字段顺序是有意义的，别按字母重排
+///
+/// 上游按**前缀**打折，而报文是这个结构体按字段顺序序列化出来的：`tools` 排在
+/// `messages` **之后**，所以每轮都可能变的工具清单**不会**把消息那段前缀弄断。
+/// 一旦有人把字段按字母序"整理"一遍（`max_tokens` / `messages` / `model` / `stream`
+/// / `temperature` / `tool_choice` / `tools`），`tool_choice` 与 `tools` 就会跑到
+/// `messages` 前面——每一轮的工具清单变动都会让整段历史对缓存失效，而**没有任何
+/// 东西会报错**，只会看到账单变贵。
 #[derive(Debug, Serialize)]
 struct ModelConf<'a> {
     /// 模型名称
