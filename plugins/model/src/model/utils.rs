@@ -3757,11 +3757,9 @@ fn parse_stream_line(
     // 用量上报与正文无关：Chat Completions 把 `usage` 放在最后一个 chunk，
     // Responses 把它嵌在 `response.completed` 的响应体里。两处都收，
     // 且只在真的报了值时才覆盖（有些实现会先发一个空 usage 的占位块）。
-    if let Some(reported) = extract_usage(&value).or_else(|| {
-        value
-            .get("response")
-            .and_then(extract_usage)
-    }) {
+    if let Some(reported) =
+        extract_usage(&value).or_else(|| value.get("response").and_then(extract_usage))
+    {
         *usage = Some(reported);
     }
 
@@ -5128,14 +5126,14 @@ mod tests {
         VisionImage, append_stream_delta, apply_thinking_mode, assistant_tool_calls_wire,
         build_model_messages, build_responses_input, build_responses_request_body,
         called_tool_names, compression_cutoff, declared_tool_names, extract_message_tool_calls,
-        extract_stream_delta, extract_usage, finalize_native_tool_calls, format_plain_style_context,
-        group_system_prompt, is_group_admin_command, is_help_command, is_private_only_command,
-        is_restricted_command, likely_requires_tool_protocol, limit_memory_size,
-        model_attempt_count, neutralize_line_speaker_markers, neutralize_protocol_markers,
-        offered_memory_search, parse_stream_line, plain_reply_plan, plain_reply_plan_for_host,
-        private_user_message, read_model_payload, reply_action_tool_requested,
-        requests_call_to_speaker, sanitize_scheduled_output, should_repair_empty_reply,
-        stream_idle_timeout, tool_result_wire, with_reference_context,
+        extract_stream_delta, extract_usage, finalize_native_tool_calls,
+        format_plain_style_context, group_system_prompt, is_group_admin_command, is_help_command,
+        is_private_only_command, is_restricted_command, likely_requires_tool_protocol,
+        limit_memory_size, model_attempt_count, neutralize_line_speaker_markers,
+        neutralize_protocol_markers, offered_memory_search, parse_stream_line, plain_reply_plan,
+        plain_reply_plan_for_host, private_user_message, read_model_payload,
+        reply_action_tool_requested, requests_call_to_speaker, sanitize_scheduled_output,
+        should_repair_empty_reply, stream_idle_timeout, tool_result_wire, with_reference_context,
     };
     use super::{is_group_paused, set_group_paused};
 

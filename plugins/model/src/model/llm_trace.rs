@@ -244,10 +244,7 @@ fn record_entry(
         // 与上一行并存的精确读数：估算键留着不动（历史连续、且无 usage 的路由只有它），
         // 这三个键只在 provider 真的报了 usage 时才写。两者的差就是估算的偏差。
         if let Some(usage) = usage {
-            crate::metrics::record(
-                crate::metrics::Metric::LlmPromptTokens,
-                usage.prompt_tokens,
-            );
+            crate::metrics::record(crate::metrics::Metric::LlmPromptTokens, usage.prompt_tokens);
             crate::metrics::record(
                 crate::metrics::Metric::LlmCompletionTokens,
                 usage.completion_tokens,
@@ -550,7 +547,13 @@ mod tests {
             recorded_today(Metric::LlmCompletionTokens),
             recorded_today(Metric::LlmCachedTokens),
         );
-        record_success(&request, &payload(Some(usage)), Duration::from_millis(5), 1, 1);
+        record_success(
+            &request,
+            &payload(Some(usage)),
+            Duration::from_millis(5),
+            1,
+            1,
+        );
         assert_eq!(
             (
                 recorded_today(Metric::LlmPromptTokens) - before.0,
