@@ -210,6 +210,34 @@ host 路（`utils.rs:779/1023/1032`）已经是这个形状，可以照它改。
    `core_history_prefix_shifted` 该显著变小，而 `llm_cached_tokens / llm_prompt_tokens`
    该显著变大。**发布前的基线**（2026-09-26 15:41）：命中率 34.0%、滑动 12 : 沿用 13。
 
+4. **一格不预设断点在哪的读数：请求与上一轮的共同前缀**（`c5eeda8f`，2026-09-26
+   **17:03:28 CST** 上线；只增计数，随 §2.1 的窄授权上线）。
+
+   为什么还要它：第 3 条那格只说"历史窗口头有没有动"，而前缀可能断在**别的地方**——
+   排在历史**之前**的任何一块（群聊的成员名单、自治轮的话题、逐轮投影）一变，后面
+   整段历史就都白搭，而那格读数看不出来。这格把整份请求按 64 字节切块做指纹，与
+   同一会话上一轮**逐块比**，记 `core_prompt_prefix_blocks_reused` 与
+   `core_prompt_blocks_total`；比值就是"上游最多能命中多少"。
+
+   ```bash
+   DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+   psql "$DB" -c "SELECT day,
+       max(amount) FILTER (WHERE metric='core_prompt_prefix_blocks_reused') AS 共用块,
+       max(amount) FILTER (WHERE metric='core_prompt_blocks_total')         AS 总块,
+       round(100.0 * max(amount) FILTER (WHERE metric='core_prompt_prefix_blocks_reused')
+             / nullif(max(amount) FILTER (WHERE metric='core_prompt_blocks_total'), 0), 1) AS 可命中前缀占比
+     FROM yunxi_metrics_daily WHERE day >= current_date - 7 GROUP BY day ORDER BY day;"
+   ```
+
+   两条读数的分工：**这格是"还剩多少没吃到"**（近似上界，64 字节粒度），
+   `llm_cached_tokens / llm_prompt_tokens` 是**真正的账**；两者差得多，说明除了装配
+   还有别的东西在断前缀（上游的缓存过期、报文里 `messages` 之外的变化）。
+   只留指纹不留正文（含用户原话的那份请求一个字都不进内存缓存），有界 16 个会话。
+
+   一个已经确认的**邻居**：`ModelConf`（`model/utils.rs`）的字段顺序是有意义的——
+   `tools` 排在 `messages` 之后，所以每轮可能变的工具清单不会弄断消息那段前缀；
+   按字母重排字段会让它跑到前面，而那种错不会报错，只会让账单变贵（注释已写在结构体上）。
+
 ## 相关材料
 
 - NeoBot 侧分析快照与完整报告在 `/tmp/neobot-analysis/`（临时目录，不随仓库走）；
