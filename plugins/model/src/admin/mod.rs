@@ -128,6 +128,21 @@ impl AdminState {
             .unwrap_or_default()
     }
 
+    /// 为一次**危险配置写入**签发确认回执。
+    ///
+    /// 为什么要有这道门：`world_sensors.sensors[].command` 与 `tools.mcp_servers[].command`
+    /// 都会在宿主上起进程，一次误点、一个被诱导的会话、一次粘贴错行，后果都不是"配置错了"
+    /// 而是"宿主上执行了别人的命令"。确认回执把"人要为此点一次头"变成服务端的硬要求，
+    /// 而不是前端的一个可选弹窗。
+    pub(crate) fn issue_config_confirmation(&self, fingerprint: &str) -> String {
+        self.challenges.issue_for_config_change(fingerprint)
+    }
+
+    /// 消费确认回执：指纹对不上、过期、重复使用、或拿的是登录 nonce 都返回 false。
+    pub(crate) fn consume_config_confirmation(&self, nonce: &str, fingerprint: &str) -> bool {
+        self.challenges.consume_config_change(nonce, fingerprint)
+    }
+
     pub(crate) fn token_matches(&self, candidate: &str) -> bool {
         // 配置失误导致 Token 为空时，绝不能退化成"空 Token 就能登录"。
         if self.token.is_empty() || candidate.is_empty() {
@@ -161,47 +176,71 @@ pub(crate) fn constant_time_eq(expected: &str, actual: &str) -> bool {
 }
 
 /// 接口错误：统一成 `{"error": "..."}`，不再把内部细节包装成 500 空响应。
+///
+/// `details` 是给前端**机器可读**的附加字段（例如危险写入要的确认回执）。
+/// 它只承载"前端必须据它决定下一步"的信息，不承载实现细节——那类内容与 `message`
+/// 同一条纪律：能进 `message` 的才能进这里。
 #[derive(Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
     message: String,
+    details: serde_json::Map<String, Value>,
 }
 
 impl ApiError {
-    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+    /// 无附加字段的错误。
+    fn plain(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             message: message.into(),
+            details: serde_json::Map::new(),
         }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::plain(StatusCode::BAD_REQUEST, message)
     }
 
     pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::UNAUTHORIZED, message)
     }
 
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::NOT_FOUND, message)
     }
 
     pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::TOO_MANY_REQUESTS, message)
     }
 
     /// 乐观并发冲突：调用方拿着过期的文件版本提交改动。
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::CONFLICT, message)
+    }
+
+    /// 需要显式确认才能落盘的写入（当前只有"会在宿主上执行命令的配置键"）。
+    ///
+    /// 用 409 而不是 200 + 标志位：**这次请求什么都没写**，把它回成成功会让脚本、
+    /// 日志与页面提示三处都以为改完了。回执 nonce 与被改内容的指纹绑定、单次使用、
+    /// 两分钟过期，所以"确认"针对的是这一份改动，不是"以后都允许"。
+    pub(crate) fn confirmation_required(
+        message: impl Into<String>,
+        dangerous_keys: &[String],
+        nonce: String,
+        expires_in_seconds: u64,
+    ) -> Self {
+        let mut error = Self::plain(StatusCode::CONFLICT, message);
+        error
+            .details
+            .insert("needs_confirmation".to_string(), json!(true));
+        error
+            .details
+            .insert("dangerous_keys".to_string(), json!(dangerous_keys));
+        error.details.insert("nonce".to_string(), json!(nonce));
+        error
+            .details
+            .insert("expires_in_seconds".to_string(), json!(expires_in_seconds));
+        error
     }
 
     /// 服务暂时不可用，且**原因本身就是给运维看的**（例如数据库连接池还没起来）。
@@ -209,10 +248,7 @@ impl ApiError {
     /// 与 [`ApiError::internal`] 的区别：这类消息里没有实现细节，说清楚比说"内部错误"
     /// 有用得多——运维看到"连接池尚未初始化"就知道该去查数据库配置，而不是去翻日志。
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 
     /// 内部错误，但**结论本身必须如实告诉运维**（例如"设置已经切过去了，只是没能记下
@@ -221,10 +257,7 @@ impl ApiError {
     /// 调用方必须保证 message 里没有绝对路径、SQL、连接串等实现细节：它会被原样回显，
     /// 这一点与 [`ApiError::internal`] 不同。
     pub(crate) fn internal_explained(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
+        Self::plain(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 
     /// 内部错误：完整原因**只进服务端日志**，回给客户端的是一句通用说明 + 关联编号。
@@ -237,10 +270,10 @@ impl ApiError {
         let reason = message.to_string();
         let id = next_error_id();
         eprintln!("[ERROR] 管理后台内部错误 #{id}: {reason}");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("内部错误（编号 {id}），详情见服务端日志"),
-        }
+        Self::plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("内部错误（编号 {id}），详情见服务端日志"),
+        )
     }
 }
 
@@ -252,7 +285,9 @@ fn next_error_id() -> u64 {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = self.details;
+        body.insert("error".to_string(), Value::String(self.message));
+        (self.status, Json(Value::Object(body))).into_response()
     }
 }
 
