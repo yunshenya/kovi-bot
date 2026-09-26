@@ -10348,22 +10348,23 @@ mod tests {
         BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,
         CORE_ADDRESSED_GAP_MAX_WAIT_MS, CORE_AMBIENT_TURN_INSTRUCTION,
         CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
-        CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_HISTORY_PREFIX,
-        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_GROUP_HISTORY_INSTRUCTION,
-        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT, CORE_MEMORY_CONTEXT_PREFIX,
-        CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
-        CORE_PENDING_OUTGOING_INSTRUCTION, CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION,
-        CORE_PLAIN_TURN_INSTRUCTION, CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION,
-        CORE_SING_MARKER, CORE_STICKER_MARKER, CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER,
-        CoreDeliveryMarkers, CoreDirectRepair, HOST_TOOL_TURN_LEASE, HistoryPrefixReading,
-        HostMessageContext, HostMessageContextCache, HostModelRoute, HostModelRoutingContext,
-        HostToolTurnRegistration, HostToolTurnRegistrationPolicy, HostToolTurnRegistry,
-        INTRINSIC_GENERATION_SUFFIX, INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES,
-        MAX_CORE_RECENT_DIRECT_MESSAGES, MAX_CORE_RECENT_DIRECT_WINDOW,
-        MAX_DELIVERABLE_BUBBLES_PER_TURN, MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION,
-        MindCandidates, PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket,
-        RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME,
-        SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
+        CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
+        CORE_DIRECT_HISTORY_PREFIX, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
+        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_LIMIT,
+        CORE_MEMORY_CONTEXT_PREFIX, CORE_MEMORY_IDENTITY_INSTRUCTION,
+        CORE_MIND_CANDIDATES_INSTRUCTION, CORE_PENDING_OUTGOING_INSTRUCTION,
+        CORE_PENDING_OUTGOING_PLAIN_INSTRUCTION, CORE_PLAIN_TURN_INSTRUCTION,
+        CORE_REPLY_REPAIR_PROMPT, CORE_SING_INSTRUCTION, CORE_SING_MARKER, CORE_STICKER_MARKER,
+        CORE_VOICE_INSTRUCTION, CORE_VOICE_MARKER, CoreDeliveryMarkers, CoreDirectRepair,
+        HOST_TOOL_TURN_LEASE, HistoryPrefixReading, HostMessageContext, HostMessageContextCache,
+        HostModelRoute, HostModelRoutingContext, HostToolTurnRegistration,
+        HostToolTurnRegistrationPolicy, HostToolTurnRegistry, INTRINSIC_GENERATION_SUFFIX,
+        INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_CORE_RECENT_DIRECT_MESSAGES,
+        MAX_CORE_RECENT_DIRECT_WINDOW, MAX_DELIVERABLE_BUBBLES_PER_TURN,
+        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
+        PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket, RequiredCreation,
+        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
+        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
         addressed_gap_wait_ms, affect_tone_guidance, ambient_group_interjection_veto,
         assemble_core_messages, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
@@ -14761,6 +14762,60 @@ mod tests {
     /// 本地这条路的上下文只有 2048 token，挤掉的正是最要紧的那一条。
     ///
     /// 判据是"最近的用户原文必须还在"——把它换回单趟倒序取，这条立刻红。
+    /// **本地那条路也要看得见她是谁**：尾段很大时人格不能被挤掉。
+    ///
+    /// 这条盯的是选择顺序里最容易被挤掉的那一格：`intrinsic_selected_messages` 先取
+    /// 对话轮、再取资料与口径块，而且**从末尾往前**取——人格在消息列表的**最前面**，
+    /// 所以它是最后一个被考虑的系统块。旧写法（一趟倒序、超预算就 `break`）在这里会
+    /// 直接空手而归：第一个尾块就超预算，人格与最新一轮一起没了。
+    ///
+    /// 判据两条都要：最新一轮在场（用户刚说的话）**且**人格在场（她是谁）。
+    /// 本机实测这条形状下提示词约 6.6 KB，两条都在。
+    #[test]
+    fn intrinsic_prompt_keeps_the_persona_when_the_turn_blocks_are_large() {
+        let mut messages = vec![
+            BotMemory {
+                role: Roles::System,
+                content: "你叫芸汐，是一个温柔、害羞的女孩子。说话口语、短句。".to_owned(),
+            },
+            BotMemory {
+                role: Roles::System,
+                content: CORE_DIRECT_HISTORY_INSTRUCTION.to_owned(),
+            },
+            BotMemory {
+                role: Roles::Data,
+                content: format!(
+                    "{CORE_DIRECT_HISTORY_PREFIX}{{\"messages\":[{{\"role\":\"user\",\"content\":\"在吗\"}}]}}"
+                ),
+            },
+            BotMemory {
+                role: Roles::User,
+                content: "在吗".to_owned(),
+            },
+            // 尾段按线上实测的量级（`total_bytes` 24–44 KB 里的大头）：单条就远超预算。
+            BotMemory {
+                role: Roles::System,
+                content: CORE_PLAIN_TURN_INSTRUCTION.repeat(20),
+            },
+            BotMemory {
+                role: Roles::Data,
+                content: format!("记忆：{}", "他喜欢安静。".repeat(300)),
+            },
+        ];
+        let prompt = intrinsic_prompt(&messages, 2048);
+        assert!(prompt.contains("在吗"), "最新一轮必须在");
+        assert!(
+            prompt.contains("你叫芸汐"),
+            "人格必须在——它排在消息列表最前，是选择顺序里最后一个被考虑的系统块"
+        );
+
+        // 反证：把人格拿掉之后提示词里当然没有它（避免上面那条断言恒真）。
+        messages.remove(0);
+        let without = intrinsic_prompt(&messages, 2048);
+        assert!(!without.contains("你叫芸汐"));
+        assert!(without.contains("在吗"), "反证里最新一轮仍在");
+    }
+
     #[test]
     fn intrinsic_prompt_keeps_the_latest_turn_when_trailing_blocks_are_large() {
         let messages = vec![
