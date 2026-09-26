@@ -643,6 +643,73 @@ pub(crate) fn tool_result_wire(tool_call_id: &str, content: &str) -> Value {
     })
 }
 
+/// 折叠后的工具结果占位前缀。重复折叠时用它判断"这条已经折叠过了"。
+pub(crate) const FOLDED_TOOL_RESULT_PREFIX: &str = "（较早的工具结果已折叠：";
+
+/// 把单轮工具循环里**最早**的工具结果折叠成占位符，直到累计量回到预算内。
+///
+/// 只改 `role: "tool"` 那条消息的 `content`，**不动顺序、不动 assistant 的
+/// `tool_calls`**：上游要求 assistant 的 `tool_calls` 与随后的 `role: "tool"` 结果
+/// 相邻配对，删消息或换位置都会让整轮请求被判非法（"tool_calls 没有全部跟结果"）。
+/// 折叠成一行占位符既保住配对，又让模型知道"这里曾经有一次结果、内容已折叠"，
+/// 而不是以为自己没查过。
+///
+/// 保留**最近**的若干条全文：与"压缩而不是摘要"同一取向——最近的工具结果正是这一轮
+/// 决策的依据，最早那批通常已经用掉了。
+///
+/// 返回折叠条数；`budget_chars == 0` 表示不限制。
+pub(crate) fn fold_old_tool_results(extra_wire: &mut [Value], budget_chars: usize) -> usize {
+    if budget_chars == 0 {
+        return 0;
+    }
+    fn content_chars(value: &Value) -> usize {
+        value
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|content| content.chars().count())
+            .unwrap_or(0)
+    }
+    let mut total: usize = extra_wire
+        .iter()
+        .filter(|value| value.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(content_chars)
+        .sum();
+    if total <= budget_chars {
+        return 0;
+    }
+    let mut folded = 0;
+    for value in extra_wire.iter_mut() {
+        if total <= budget_chars {
+            break;
+        }
+        if value.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let chars = content_chars(value);
+        // 已折叠过的不再重复折叠：占位符本身很短，重复折叠只会在历史里堆噪声。
+        let already = value
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| content.starts_with(FOLDED_TOOL_RESULT_PREFIX));
+        if already || chars == 0 {
+            continue;
+        }
+        let Some(object) = value.as_object_mut() else {
+            continue;
+        };
+        object.insert(
+            "content".to_string(),
+            Value::String(format!("{FOLDED_TOOL_RESULT_PREFIX}{chars} 字符）")),
+        );
+        total = total.saturating_sub(chars);
+        folded += 1;
+    }
+    if folded > 0 {
+        println!("[INFO] 工具历史超出单轮预算，已折叠 {folded} 条最早的工具结果");
+    }
+    folded
+}
+
 /// 普通 assistant 文本消息的 wire 形式（工具轮次历史里与 tool_calls 消息
 /// 顺序一致地出现）。
 pub(crate) fn plain_assistant_wire(content: &str) -> Value {
@@ -5152,20 +5219,20 @@ pub fn get_file_modified_time_formatted() -> anyhow::Result<String> {
 mod tests {
     use super::ReplyTurn;
     use super::{
-        BotMemory, EMPTY_REPLY_REPAIR_PROMPT, FoldedFragment, MAX_NATIVE_TOOL_ARGUMENTS_BYTES,
-        MODEL_CLIENT, MessageUnderstanding, ModelUsage, NativeToolCall, NativeToolCallDelta, Roles,
-        VisionImage, append_stream_delta, apply_stream_usage_option, apply_thinking_mode,
-        assistant_tool_calls_wire, build_model_messages, build_responses_input,
-        build_responses_request_body, called_tool_names, compression_cutoff, declared_tool_names,
-        extract_message_tool_calls, extract_stream_delta, extract_usage,
-        finalize_native_tool_calls, format_plain_style_context, group_system_prompt,
-        is_group_admin_command, is_help_command, is_private_only_command, is_restricted_command,
-        likely_requires_tool_protocol, limit_memory_size, model_attempt_count,
-        neutralize_line_speaker_markers, neutralize_protocol_markers, offered_memory_search,
-        parse_stream_line, plain_reply_plan, plain_reply_plan_for_host, private_user_message,
-        read_model_payload, reply_action_tool_requested, requests_call_to_speaker,
-        sanitize_scheduled_output, should_repair_empty_reply, stream_idle_timeout,
-        tool_result_wire, with_reference_context,
+        BotMemory, EMPTY_REPLY_REPAIR_PROMPT, FOLDED_TOOL_RESULT_PREFIX, FoldedFragment,
+        MAX_NATIVE_TOOL_ARGUMENTS_BYTES, MODEL_CLIENT, MessageUnderstanding, ModelUsage,
+        NativeToolCall, NativeToolCallDelta, Roles, VisionImage, append_stream_delta,
+        apply_stream_usage_option, apply_thinking_mode, assistant_tool_calls_wire,
+        build_model_messages, build_responses_input, build_responses_request_body,
+        called_tool_names, compression_cutoff, declared_tool_names, extract_message_tool_calls,
+        extract_stream_delta, extract_usage, finalize_native_tool_calls, fold_old_tool_results,
+        format_plain_style_context, group_system_prompt, is_group_admin_command, is_help_command,
+        is_private_only_command, is_restricted_command, likely_requires_tool_protocol,
+        limit_memory_size, model_attempt_count, neutralize_line_speaker_markers,
+        neutralize_protocol_markers, offered_memory_search, parse_stream_line, plain_reply_plan,
+        plain_reply_plan_for_host, private_user_message, read_model_payload,
+        reply_action_tool_requested, requests_call_to_speaker, sanitize_scheduled_output,
+        should_repair_empty_reply, stream_idle_timeout, tool_result_wire, with_reference_context,
     };
     use super::{is_group_paused, set_group_paused};
 
@@ -6970,6 +7037,64 @@ mod tests {
         let mut responses = base.clone();
         apply_stream_usage_option(&mut responses, "responses", true);
         assert_eq!(responses, base, "Responses 不该被塞 stream_options");
+    }
+
+    /// 单轮工具历史的折叠：只动最早的 `role:"tool"`、保住配对、保留最近全文。
+    ///
+    /// 上游对 `tool_calls` 与 `role:"tool"` 的相邻配对是硬要求，所以这条用例除了
+    /// "超限要折叠"之外，还逐条钉住**不许改结构**：条数不变、顺序不变、
+    /// assistant 的 `tool_calls` 一个不动。
+    #[test]
+    fn tool_history_folding_keeps_pairing_and_keeps_the_newest() {
+        let big = |tag: &str| format!("{tag}{}", "x".repeat(1_000));
+        let wire = |tag: &str| {
+            vec![
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("call_{tag}")}]}),
+                tool_result_wire(&format!("call_{tag}"), &big(tag)),
+            ]
+        };
+        let mut history: Vec<serde_json::Value> = Vec::new();
+        for tag in ["a", "b", "c"] {
+            history.extend(wire(tag));
+        }
+        let before = history.clone();
+
+        // 预算充足：一条都不折。
+        assert_eq!(fold_old_tool_results(&mut history, 100_000), 0);
+        assert_eq!(history, before, "没超预算就不许改历史");
+
+        // 预算只够两条：最早那条被折叠，结构与顺序不变。
+        // 取 2500：三条全文 3003 超预算，折掉最早一条后 = 1001+1001+占位符(≈20) ≈ 2022，
+        // 落回预算内即停——所以正好折 1 条。判据不依赖占位符的具体长度。
+        let folded = fold_old_tool_results(&mut history, 2_500);
+        assert_eq!(folded, 1, "只该折到回到预算内，不多折");
+        assert_eq!(history.len(), before.len(), "折叠不许删消息");
+        assert_eq!(
+            history[0], before[0],
+            "assistant 的 tool_calls 一个字节都不许动"
+        );
+        assert_eq!(
+            history[1]["tool_call_id"], before[1]["tool_call_id"],
+            "tool_call_id 必须留着，配对靠它"
+        );
+        assert!(
+            history[1]["content"]
+                .as_str()
+                .expect("content 应是字符串")
+                .starts_with(FOLDED_TOOL_RESULT_PREFIX),
+            "最早那条应被折叠：{}",
+            history[1]
+        );
+        assert_eq!(history[3], before[3], "最近一条结果必须保持全文");
+        assert_eq!(history[5], before[5], "最近一条结果必须保持全文");
+
+        // 再折一次：已经回到预算内，且已折叠的不会被重复折叠（否则历史里会堆占位符噪声）。
+        assert_eq!(fold_old_tool_results(&mut history, 2_500), 0);
+
+        // 0 = 不限制。
+        let mut untouched = before.clone();
+        assert_eq!(fold_old_tool_results(&mut untouched, 0), 0);
+        assert_eq!(untouched, before);
     }
 
     #[test]

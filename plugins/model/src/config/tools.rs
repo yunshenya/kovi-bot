@@ -12,6 +12,19 @@ pub struct ToolsConfig {
     timeout_secs: u64,
     /// 工具结果最多注入模型上下文的字符数。
     max_result_chars: usize,
+    /// 单轮里工具结果**累计**注入上下文的上限（字符）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `max_result_chars` 管的是**一条**结果，`max_rounds` 管的是轮数，两者相乘就是
+    /// 一轮回复里工具历史的上限——而乘积可以很大（20 轮 × 100k = 2M 字符）。此前
+    /// 对话历史的压缩只在**回合开始**跑一次，工具循环内部不再看预算，于是调大
+    /// `max_rounds` 的人会在某次多轮工具调用上直接撞模型窗口。
+    ///
+    /// 超限时把**最早**的工具结果折叠成一行占位符、最近的保持全文：与"压缩而不是
+    /// 摘要"同一取向——不改 assistant 的 `tool_calls`、不动消息顺序，上游要求的
+    /// 相邻配对因此不会断。0 表示不限制（不推荐，等于关掉这道护栏）。
+    max_history_chars: usize,
     /// 是否允许模型查询公开网页。
     web_search_enabled: bool,
     /// 是否允许模型读取公开网页正文。
@@ -72,6 +85,11 @@ impl ToolsConfig {
         self.max_result_chars
     }
 
+    /// 单轮工具历史累计上限（字符）；0 表示不限制。
+    pub fn max_history_chars(&self) -> usize {
+        self.max_history_chars
+    }
+
     pub fn web_search_enabled(&self) -> bool {
         self.web_search_enabled
     }
@@ -118,6 +136,16 @@ impl ToolsConfig {
         if self.max_result_chars < 500 || self.max_result_chars > 100_000 {
             return Err(anyhow::anyhow!(
                 "tools.max_result_chars 必须在 500 到 100000 之间"
+            ));
+        }
+        // 累计上限必须**不小于**单条上限，否则每来一条结果就要折叠一条，
+        // 等于把 max_result_chars 静默改小——那种配置是写错了，不该默默生效。
+        if self.max_history_chars != 0
+            && (self.max_history_chars < self.max_result_chars
+                || self.max_history_chars > 1_000_000)
+        {
+            return Err(anyhow::anyhow!(
+                "tools.max_history_chars 必须为 0（不限制）或不小于 max_result_chars、且不超过 1000000"
             ));
         }
         if self.web_search_max_results == 0 || self.web_search_max_results > 10 {
@@ -243,6 +271,9 @@ impl Default for ToolsConfig {
             max_rounds: 10,
             timeout_secs: 15,
             max_result_chars: 12_000,
+            // 4 轮满额结果：够覆盖常见的一轮"搜索 → 抓正文 → 再搜索"，又明显低于
+            // 任何一个主模型的窗口——它是护栏，不是预算，撞上说明 max_rounds 调过头了。
+            max_history_chars: 48_000,
             web_search_enabled: true,
             web_fetch_enabled: true,
             web_search_max_results: 5,

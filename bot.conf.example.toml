@@ -558,6 +558,11 @@ enabled = true
 max_rounds = 10
 timeout_secs = 15
 max_result_chars = 12000
+# 单轮里工具结果**累计**注入上下文的上限（字符）。max_result_chars 管一条、max_rounds
+# 管轮数，两者相乘才是上限；此前工具循环内部不看预算，调大 max_rounds 会在多轮工具调用
+# 上撞模型窗口。超限时把**最早**的结果折叠成一行占位符，最近的保持全文（不动顺序、
+# 不破坏 assistant tool_calls 与 tool 结果的配对）。0 = 不限制（不推荐）。
+max_history_chars = 48000
 web_search_enabled = true
 web_fetch_enabled = true
 web_search_max_results = 5

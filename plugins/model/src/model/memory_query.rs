@@ -10,8 +10,8 @@ use super::tool_access::ToolAllowance;
 use super::tool_access::{ToolExecutionContext, ToolExecutionResult, tool_registry};
 use super::utils::{
     BotMemory, ModelPayload, NativeToolStyle, Roles, assistant_tool_calls_wire,
-    is_model_error_response, likely_requires_tool_protocol, params_model_with_native_tools,
-    params_model_with_native_tools_and_plain_style,
+    fold_old_tool_results, is_model_error_response, likely_requires_tool_protocol,
+    params_model_with_native_tools, params_model_with_native_tools_and_plain_style,
     params_model_with_native_tools_and_reply_guidance, params_model_with_plain_style_context,
     params_model_with_plain_style_context_allow_empty, params_model_without_reply_guidance,
     plain_assistant_wire, system_wire, tool_result_wire, vision_failure_detail,
@@ -288,6 +288,8 @@ pub(crate) async fn params_model_with_tool_access(
     }
     let model_config = config::get();
     let max_tool_rounds = tool_round_limit(model_config.tools().max_rounds(), &tool_context);
+    // 单轮工具历史的累计上限（0 = 不限制）。折叠逻辑在每轮开头跑，见 `fold_old_tool_results`。
+    let max_tool_history_chars = model_config.tools().max_history_chars();
     let max_memory_rounds = model_config.memory().autonomous_query_max_rounds();
     let mut memory_rounds = 0;
     let mut external_tool_succeeded = !tool_context.requires_external_tool;
@@ -356,6 +358,11 @@ pub(crate) async fn params_model_with_tool_access(
         // 工具也不该把它丢掉。宿主这条循环原来一律用不带语气上下文的版本，于是"她只是
         // 可能想发图"才进循环的普通回合会静默少掉一段提示词。生成它只是读一次 personality
         // 再拼字符串，每轮重算是便宜的。
+        // 每轮开跑前先看一次工具历史预算：这里**不压缩对话历史**（那套只在回合开始跑，
+        // 中途摘要是另一件事），只折叠本轮自己攒下的工具结果。位置必须在构造请求之前
+        // ——折叠要发生在这一次模型调用看到的历史里才有意义。
+        fold_old_tool_results(&mut extra_wire, max_tool_history_chars);
+
         let payload = interruptible_native_tool_call(
             &mut request,
             &extra_wire,
