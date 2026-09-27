@@ -1,8 +1,9 @@
 # NeoBot 经验落地：已完成项与待办交接
 
-> **状态：** 在办方案 · 2026-09-26 · 从 NeoBot（`SuperQuail/NeoBot`）全面分析里筛出可移植项：
-> 第一批九项已落地并发版（`b0c9c391`），**第二批两项已落地**（见下），剩下"上线量前缀命中率"
-> 与"私聊关系语气要不要一起搬"两件待定（文末）
+> **状态：** 在办方案 · 2026-09-26（**2026-09-28 追加一节**）· 从 NeoBot（`SuperQuail/NeoBot`）
+> 全面分析里筛出可移植项：第一批九项已落地并发版（`b0c9c391`），第二批两项已落地（见下）。
+> 前缀命中率那件仍未达预期（读数见"结论更正"）；私聊关系语气已结案。
+> **最新一轮是 2026-09-27/28 的"聊天记录不自然"四类修复**（见文末那一节：三个提交 + 三套读数口径）。
 
 **这一轮（第二批）落地了什么**
 
@@ -520,6 +521,102 @@ psql "$DB" -c "SELECT metric, amount FROM yunxi_metrics_daily
    更早生效，所以群聊那条"48 条"在默认配置下够不到——要真正用满窗口得同时调状态上限；
 3. 旁路调用（影子提问）占调用数大头、复用率约 70%，还有约三成没吃到——它自己的形状
    值得单独看一轮。
+
+## 再一轮（2026-09-27/28）：把"聊天记录极其不自然"拆成四类，逐类修掉并发版
+
+用户口径原话：「你看那聊天记录还是极其不自然，看一下怎么优化」。做法是先**只读排查**
+——线上语料 `yunxi_dialogue_samples` 近 7 天 471 条 + 服务器出站日志 09-22~09-27 共
+348 条 `[send]`（后者才是"她真正发出去的字"，语料只记核心回合产出的那份）——把观感拆成
+**四类各有根因**的问题，再按 纯 bug → 量级 → 句式 分三批落地、每批一个提交。
+
+### 三个提交
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| `379d978d` | ① 视觉看不懂图不再让**整轮**消失（09-24~09-27 六条「回复链路异常」里五条的真因：本地视觉 Provider `supports_vision=false` → 载荷被 `return`）；② `留空。`/`保持安静，不接话。`/`我保持沉默。` 这类**弃权声明**在 Core 路判成静默（不是"空回复→修复→告警"）；③ 系统通知统一 `【系统】` 前缀；④ 正文里孤零零的 `]` | `ci-local` 12 组 + 98 条真库门禁全绿；七个变异逐个验过并逐份字节比对（RESTORED-CLEAN） |
+| `e8ce70c1` | 群里主动开口**明显收量**：接续最小间隔 `0 → 120`、未点名下限 `90 → 150`、焦点 TTL `120 → 60`、延后晋升 `all → off`；点名那两份额度一个字没动（20 秒 / 20 条） | 新增 `shipped_group_pacing_keeps_unsolicited_replies_rationed`：把四个不变量钉在**仓库里那两份配置**上；两个变异（改回 0 / 改回 all）都被抓住 |
+| `c277fdf9` | 跨轮复读硬判据 + 口气契约第 11~13 条（不要复读自己、别把对方的话换个说法还回去、连着两条别都是安慰/判断） | 三条新用例（含"判据要有生产者"：用 serde 从 JSON 造会话快照）；四个变异全红；不新增指令承载点（并进既有的 `human_chat_style`） |
+
+发版：`c277fdf9` 已按 `scripts/deploy-local.sh` 上线（readiness 核对通过），服务端
+`runtime/bot.conf.override.toml` 追加了那四个键，改动前备份在
+`/var/backups/kovi-bot-toml-20260928002930`（md5 `ae232723de5bc39e6682b336cdec9b6d`）。
+
+### 线上证据（排查时的四类，存下来当下一次的第一手材料）
+
+| 症状 | 实测 | 根因 |
+|---|---|---|
+| 发出去的根本不是聊天 | 私聊出站 21 条里 **8 条是系统文案**（6 条「回复链路异常」+ 2 条漏接来电）；群里 `留空。`×2、`保持安静，不接话。`×2、68 字内心复盘 | 失败信封/通知走的是普通私聊通道；弃权声明两条旧判据都够不着（`first_person_turn_avoidance` 要求"我 + 回合动作 + 回避"） |
+| 群里每条都接 | 09-27 14:45~15:01：**入站 23 条、她发 18 条**；她 76%（287/379）的群发言是"没人点名"时主动接的 | **对话焦点**那条通道：她一回复就刷新窗口（TTL 120 s），窗口内绕开低频抽样，于是几乎常开；同窗口 `group reply paced` 只出现 1 次——额度不是瓶颈 |
+| 复读与模板 | 私聊同一个"你好"四次换来同一句开场白；群里 01:40 问过的问题 01:42 又问一遍；26 秒内把同一句换个说法再说一遍 | 同轮气泡之间的近重复早有网（`merge_near_duplicate_bubbles`），**跨轮没有**；上下文里其实带着她自己 01:42 的原句，所以不是历史掉了 |
+| 协议残渣 | 09-22 一天四条只剩 `]` 的正文 | 字节数把形状钉死：`raw=120 / visible=93`，标记 27 + 正文 91 —— **模型写的是 `[[STICKER 芸汐的照片]]]`**，解析只吃掉第一个 `]]`，剩下的 `]` 进了正文，而整条仍能过"有没有意义字符"那条按整条判的检查 |
+
+### 三套读数口径与判读（下一轮直接用）
+
+**① 配置真的生效了吗**（改配置后必做，比读文件可靠）：
+
+```bash
+# token 在服务器上，curl 也必须在服务器上跑（admin 只监听 127.0.0.1:6098）
+ssh <host> 'TOKEN=$(cat /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token | tr -d "\n"); \
+  curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6098/api/config/reload' \
+| python3 -c 'import json,sys; d=json.load(sys.stdin)["group_interjection"]; \
+  print({k: d[k] for k in ("continuation_reply_gap_secs","continuation_focus_ttl_secs","reply_gap_secs","promote_shadow_candidates")})'
+```
+
+09-28 00:35 实测生效值：`continuation_reply_gap_secs=120`、`continuation_focus_ttl_secs=60`、
+`reply_gap_secs=150`、`promote_shadow_candidates="off"`、`continuation_window_secs=90`（≤150 ✓）、
+点名档未动（`addressed_reply_gap_secs=20` / `addressed_reply_rate_limit=20`）。
+注意**主配置那份 `current/bot.conf.toml` 里还是旧值**（`promote_shadow_candidates="all"`、
+`reply_rate_limit=4`），生效的一直是 override 叠加后的结果——查配置要查合并后的那份。
+
+**② 量级收了多少**（这条是"明显收"的验收）：
+
+```bash
+DB=$(sudo grep -h -m1 "^DATABASE_URL=" "$(readlink -f /home/ubuntu/kovi-bot/current)/.env" | cut -d= -f2- | tr -d '"')
+psql "$DB" -c "SELECT date_trunc('hour', created_at) AS 小时, destination_kind AS 目的地, count(*)
+  FROM yunxi_action_delivery_ledger
+  WHERE created_at >= now() - interval '24 hours' GROUP BY 1,2 ORDER BY 1 DESC;"
+```
+
+判读：生效前基线（群 641996763 全天出站）09-23 **89** 条、09-25 34、09-26 66、09-27 68。
+要看到的是**活跃时段里她的主动发言降到大约每 2~3 分钟一条**，而不是"每条群消息都接一句"。
+被点名的回复**不该减少**——它走 20 秒那一档，与这次调的四项无关；若点名的也少了，
+先查 `group reply paced` 那条日志里的 `addressed=true` 与额度计数，别去怪接续间隔。
+
+**③ 新路径有没有在工作**（四条日志，出现即说明新代码在跑）：
+
+```bash
+journalctl -u kovi-bot.service --since today --no-pager | grep -cE \
+ "vision analysis unavailable|abstention notice treated as silence|repeated reply dropped|repeats her own recent line"
+```
+
+判读：`abstention notice treated as silence` 与 `repeated reply dropped` 是**修好了**的信号
+（她把弃权声明写进正文 / 群里复读时被拦下）；`repeats her own recent line` 是**没拦住**的信号
+（点名或私聊，判据命中但按取舍照发）——后者的数量就是"契约那三条够不够"的读数。
+`hygiene.no_internal_marker_leak` 启动时仍报 9 处内部内容：逐条查过语料，**最新一条是
+09-23 14:16**，正是这批被修掉的历史行，会随 7 天窗口自己滚出去（09-30 之后再红才是新问题）。
+
+### 没验到的（如实）
+
+- **出站前那段处置**（弃权→沉默、复读→丢气泡）在一万行的 turn 里造不出夹具：它调用的两个
+  纯函数（`reply_text_is_turn_abstention`、`bubbles_without_repeat`）有用例有变异，
+  真实效果只能靠上面第 ③ 条日志给读数。
+- `vision analysis unavailable` 要等下一次有人发图才会出现；在那之前"降级真的救回了那一轮"
+  只有单元级证据（`unavailable_vision_degrades_the_turn_instead_of_killing_it`）。
+- 契约第 11~13 条**没有** A/B 读数（`scripts/chat_shape_ab.py` 跑一次约 3 次调用 ×N 场景，
+  这一轮没跑）；它的效果口径就是第 ③ 条里 `repeats her own recent line` 的计数。
+
+### 下一次可接着做的
+
+1. 收 24 小时后的第 ②、③ 条读数：量级是否落到"每 2~3 分钟一条"，以及复读有没有真的变少。
+   **若量级没降**：先看 `conversation focus set` 的频次（焦点是否仍在自保持），再看
+   `group reply paced` 里 `addressed` 的比例——那说明量级是被"点名档"撑起来的，该动的是
+   `addressed_reply_rate_limit`（生产 override 现在是 20），而不是刚调的这四项。
+2. 契约那三条若压不住复读（`repeats her own recent line` 持续出现），下一步是给**点名/私聊**
+   那条路补一次"重生成"，且必须走已有的 `core_reply_repair` 承载点——零提示词台账的
+   承载点清单**只减不增**，别为它新开一条常驻指令。
+3. 私聊开场白（"你好呀，今天想聊点什么呀？"）属于同一族但走的是私聊路：它现在被契约覆盖，
+   没有硬判据的沉默保护（私聊照发）。要更硬就得在私聊路也接 `repeated_visible_reply`，
+   代价是"对方又一次打招呼时她可能什么都不说"——这个取舍得先问用户。
 
 ## 相关材料
 
