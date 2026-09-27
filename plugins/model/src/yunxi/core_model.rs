@@ -2494,6 +2494,79 @@ fn bounded_mind_candidate_text(
     .then(|| value.to_owned())
 }
 
+/// 她在这个会话里**最近说过的**可见正文（最近的在最前）。
+///
+/// 来源是会话快照自己的 `recent_events`（`EventType::MessageSent` 只记成功发出去的
+/// 那些），不另建一份进程内的环形缓冲：跨轮复读要判的正是"她真的说过什么"，
+/// 而这份快照已经是那个事实的投影——再存一份迟早与它漂开。
+fn her_recent_visible_replies(input: &PlannerInput, limit: usize) -> Vec<String> {
+    recent_visible_replies_from(input.state.conversation.as_ref(), limit)
+}
+
+/// 取数本体：会话快照里她自己发出去的最近几条正文（倒序、有界）。
+fn recent_visible_replies_from(
+    conversation: Option<&yunxi_core::ConversationSnapshot>,
+    limit: usize,
+) -> Vec<String> {
+    let Some(conversation) = conversation else {
+        return Vec::new();
+    };
+    conversation
+        .recent_events
+        .iter()
+        .rev()
+        .filter(|event| event.event_type == EventType::MessageSent)
+        .filter_map(|event| event.text.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .take(limit)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 跨轮复读的判据上限：她最近说过的这几条里，只要有一条与本轮这句近似就算复读。
+const MAX_RECENT_SELF_REPLIES: usize = 6;
+
+/// 这一轮的正文是不是在**复读她自己**最近说过的话。
+///
+/// # 为什么要有它（2026-09-27 用户口径「那聊天记录还是极其不自然」）
+///
+/// 同轮气泡之间的近重复早就有网（`merge_near_duplicate_bubbles`），跨轮没有：
+///
+/// | 线上原文 | 间隔 |
+/// |---|---|
+/// | 私聊四次"你好" → `你好呀，今天想聊点什么呀？` ×3 + 变体 | 09-26 01:42/01:59/02:47、09-27 09:46 |
+/// | `草稿画好啦，是什么内容的稿子呀` → `画好啦？是什么内容的稿子呀` | 同一群 01:40 → 01:42 |
+/// | `哦，那你就当我是搬走了嘛，反正你也找不着门。` → `搬走了嘛，反正你也找不着门，就当我在别处住着呗。` | 同一群 14:53（相隔 26 秒） |
+///
+/// 判据复用气泡那条 bigram 判定（[`crate::model::bubbles_are_near_duplicates`]）：
+/// 它判的是"更短那句的二元组有多少落在长句里"，正好对上"换了个说法还是同一句"。
+fn repeated_visible_reply(input: &PlannerInput, candidate: &str) -> Option<String> {
+    let recent = her_recent_visible_replies(input, MAX_RECENT_SELF_REPLIES);
+    repeats_recent_reply(&recent, candidate).map(str::to_owned)
+}
+
+/// 判据本体（纯函数）：`recent` 里有没有一句与本轮这句近似。
+///
+/// 与取数（[`her_recent_visible_replies`]）分开，是为了让"哪些线上原文必须被判成
+/// 复读、哪些正常回复不能被误杀"能直接写成用例，不必先造一份会话快照。
+fn repeats_recent_reply<'a>(recent: &'a [String], candidate: &str) -> Option<&'a str> {
+    let candidate = candidate.trim();
+    // 短句不做这个判定：bigram 判据看的是"更短那句的二元组有多少落在长句里"，
+    // 而"你好"只有一个二元组、又恰好是"你好呀，今天想聊点什么呀？"的开头，
+    // 于是短回复会被判成复读（写这条时用例当场抓到）。短回复本来也没有
+    // "换个说法说同一件事"的空间，误杀的代价却是一次该说没说。
+    const MIN_REPEAT_CHARS: usize = 8;
+    if candidate.chars().count() < MIN_REPEAT_CHARS {
+        return None;
+    }
+    recent
+        .iter()
+        .map(String::as_str)
+        .filter(|previous| previous.chars().count() >= MIN_REPEAT_CHARS)
+        .find(|previous| crate::model::bubbles_are_near_duplicates(previous, candidate))
+}
+
 /// 宿主声明过的事渲染成一段（挑哪些、多长由 Core 的 `host_declared_history` 定）。
 fn host_history_lines(input: &PlannerInput) -> Option<String> {
     let lines = input.state.conversation.as_ref()?.host_declared_history();
@@ -7115,6 +7188,38 @@ fn sanitize_core_plan_bubbles(plan: &mut ReplyPlan) -> usize {
     cleaned_bubbles
 }
 
+/// 去掉与 `previous` 近似的气泡；剩下的原样保留（这一轮的其余内容是新的）。
+///
+/// 单独一个纯函数是为了让"哪些该留、哪些该丢"能直接被用例盯住——真正调用它的那段
+/// 在一万行的 turn 里，造不出夹具。
+fn bubbles_without_repeat(bubbles: &[String], previous: &str) -> Vec<String> {
+    bubbles
+        .iter()
+        .filter(|bubble| !crate::model::bubbles_are_near_duplicates(bubble, previous))
+        .cloned()
+        .collect()
+}
+
+/// 复读判据留档的字节上限：够看清是哪一句，又不把 journal 撑爆。
+const CORE_REPEAT_ARCHIVE_BYTES: usize = 200;
+
+/// 这一轮是不是私聊（私聊里对方永远在等答话，复读也不该改成沉默）。
+fn conversation_kind_is_direct(input: &PlannerInput) -> bool {
+    match input.event.kind() {
+        WorldEventKind::MessageReceived(message) => {
+            message.conversation_kind == ConversationKind::Direct
+        }
+        _ => {
+            input
+                .state
+                .conversation
+                .as_ref()
+                .and_then(|conversation| conversation.conversation_kind)
+                == Some(ConversationKind::Direct)
+        }
+    }
+}
+
 /// 可见回合里"模型原始输出"的留档上限（字节）。够看清一段代码或几句话，又不会把
 /// journal 撑爆（systemd 单条消息的上限在 8 KB 量级）。按字节夹、并保证不切断 UTF-8。
 const CORE_RAW_REPLY_ARCHIVE_BYTES: usize = 4_000;
@@ -9445,6 +9550,54 @@ impl ModelBackend for KoviModelBackend {
                         );
                         plan = ReplyPlan::from_model_output(conversation.scope(), "").await;
                     }
+                }
+            }
+            // 跨轮复读：这一轮要发的正文跟她**自己最近说过的**几乎一样。
+            //
+            // 分两种处置，取舍写在这里，别在代码里偷偷反过来：
+            // - 没人点名她（群里主动接话 / 接续）：重复的那条可以不说——去掉它，
+            //   剩下的还有就发，没有就保持沉默（复读比少说一句更像机器）；
+            // - 点名她或私聊（对方正等着答话）：**照发**，只留一条 WARN 当读数。
+            //   突然不吭声比重复一遍更糟，这个方向不能反过来。
+            if core_plan_has_visible_text(&plan)
+                && let Some(previous) = repeated_visible_reply(input, plan.content.as_str())
+            {
+                let addressed = conversation_kind_is_direct(input)
+                    || message.is_some_and(explicitly_addressed_group_message);
+                if addressed {
+                    kovi::log::warn!(
+                        "Yunxi Core reply repeats her own recent line: event_id={} message_id={} conversation_id={} previous={}",
+                        input.event.id(),
+                        message_id_for_log(input),
+                        conversation_id_for_log(input),
+                        truncate_utf8_prefix_to_bytes(&previous, CORE_REPEAT_ARCHIVE_BYTES),
+                    );
+                } else {
+                    let kept = bubbles_without_repeat(&plan.bubbles, previous.as_str());
+                    if kept.is_empty() {
+                        kovi::log::info!(
+                            "Yunxi Core repeated reply dropped: event_id={} message_id={} conversation_id={} previous={}",
+                            input.event.id(),
+                            message_id_for_log(input),
+                            conversation_id_for_log(input),
+                            truncate_utf8_prefix_to_bytes(&previous, CORE_REPEAT_ARCHIVE_BYTES),
+                        );
+                        crate::model::finish(ticket).await;
+                        return Ok(silent_with_interaction_cues(
+                            input,
+                            parsed_response.interaction_cues,
+                        ));
+                    }
+                    kovi::log::info!(
+                        "Yunxi Core repeated bubble dropped: event_id={} message_id={} conversation_id={} dropped={} kept={}",
+                        input.event.id(),
+                        message_id_for_log(input),
+                        conversation_id_for_log(input),
+                        plan.bubbles.len() - kept.len(),
+                        kept.len(),
+                    );
+                    plan.content = kept.join("\n");
+                    plan.bubbles = kept;
                 }
             }
             // A lexical tool request plus an explicit message count must not
@@ -13439,6 +13592,142 @@ mod tests {
         let (markers, body) = split_core_delivery_markers(sticker_only);
         assert_eq!(markers.sticker.as_deref(), Some("芸汐的照片"));
         assert_eq!(strip_core_delivery_markers(body), "");
+    }
+
+    /// **跨轮复读要认得出来，正常回复不能误杀。**
+    ///
+    /// 正例全是线上真实成对的原文（`yunxi_dialogue_samples` + `[send]` 日志）：
+    /// 私聊四次"你好"换来同一句开场白、群里隔两分钟把同一个问题又问一遍、
+    /// 26 秒内把"搬走了嘛，反正你也找不着门"换个说法再说一遍。
+    ///
+    /// 变异：把 `repeats_recent_reply` 的 `find` 换成 `|_| false` ⇒ 这条红。
+    #[test]
+    fn a_cross_turn_repeat_is_recognized_and_normal_replies_are_not() {
+        let recent = vec![
+            "你好呀，今天想聊点什么呀？".to_string(),
+            "草稿画好啦，是什么内容的稿子呀".to_string(),
+            "哦，那你就当我是搬走了嘛，反正你也找不着门。".to_string(),
+        ];
+        for repeated in [
+            // 私聊 09-26 01:59 / 02:47 / 09-27 09:46 的原文。
+            "你好呀，今天想聊点什么呀？",
+            "你好呀，今天想聊点什么，还是先随便唠唠？",
+            // 群里 01:42 把 01:40 的问题又问了一遍。
+            "画好啦？是什么内容的稿子呀",
+            // 14:53 那条：26 秒前刚说过几乎一样的话。
+            "搬走了嘛，反正你也找不着门，就当我在别处住着呗。",
+        ] {
+            assert!(
+                super::repeats_recent_reply(&recent, repeated).is_some(),
+                "跨轮复读没认出来：{repeated:?}"
+            );
+        }
+
+        // 换了内容就不算复读：短句、别的话题、以及只是同一个开头。
+        for fresh in [
+            "刚才那事我想了想，你别往心里去。",
+            "今晚的月亮确实亮",
+            "你好",
+            "草稿上色了没",
+            "那你把门牌号给我，我记一下。",
+        ] {
+            assert!(
+                super::repeats_recent_reply(&recent, fresh).is_none(),
+                "正常回复被当成复读：{fresh:?}"
+            );
+        }
+        assert!(super::repeats_recent_reply(&[], "随便一句").is_none());
+        assert!(super::repeats_recent_reply(&recent, "   ").is_none());
+    }
+
+    /// 群里主动接话时，重复的那条去掉、**其余照发**；整条都在重复才沉默。
+    ///
+    /// 变异：把 `bubbles_without_repeat` 的过滤器改成恒真 ⇒ 这条红。
+    #[test]
+    fn only_the_repeated_bubble_is_dropped_from_an_unsolicited_reply() {
+        let previous = "哦，那你就当我是搬走了嘛，反正你也找不着门。";
+        let bubbles = vec![
+            "先不说这个啦。".to_string(),
+            "搬走了嘛，反正你也找不着门，就当我在别处住着呗。".to_string(),
+        ];
+        assert_eq!(
+            super::bubbles_without_repeat(&bubbles, previous),
+            vec!["先不说这个啦。".to_string()],
+            "只该去掉重复的那一条"
+        );
+        let all_repeat = vec!["搬走了嘛，反正你也找不着门，就当我在别处住着呗。".to_string()];
+        assert!(
+            super::bubbles_without_repeat(&all_repeat, previous).is_empty(),
+            "整条都在复读时应当一条不剩（调用方据此保持沉默）"
+        );
+    }
+
+    /// **判据要有生产者**：会话快照里"她自己说过的话"必须真的被取出来。
+    ///
+    /// 这一条盯的是接线而不是判据本身——本仓库反复出现过的失败形态是"机制在、
+    /// 文档齐、用例绿，但没有生产者"。快照用 serde 从 JSON 造（`ConversationSnapshot`
+    /// 的字段是私有的，没有别的构造入口），里面同时放她发过的和收到的：
+    /// 只有 `MessageSent` 那些才算"她自己说过的话"。
+    ///
+    /// 变异：把 `filter(|event| event.event_type == EventType::MessageSent)` 删掉
+    /// ⇒ 这条红（对方那句会被当成她说过的）。
+    #[test]
+    fn her_own_recent_lines_come_from_the_conversation_snapshot() {
+        let snapshot: yunxi_core::ConversationSnapshot =
+            serde_json::from_value(serde_json::json!({
+                "conversation_id": "11111111-1111-4111-8111-111111111111",
+                "conversation_kind": "direct",
+                "current_topic": null,
+                "active_people": [],
+                "recent_events": [
+                    {
+                        "id": "22222222-2222-4222-8222-222222222222",
+                        "occurred_at": "2026-09-26T01:42:00Z",
+                        "event_type": "message_sent",
+                        "priority": "high",
+                        "disposition": "attend",
+                        "text": "你好呀，今天想聊点什么呀？"
+                    },
+                    {
+                        "id": "33333333-3333-4333-8333-333333333333",
+                        "occurred_at": "2026-09-26T01:43:00Z",
+                        "event_type": "message_received",
+                        "priority": "high",
+                        "disposition": "attend",
+                        "text": "你今天怎么这么客气"
+                    },
+                    {
+                        "id": "44444444-4444-4444-8444-444444444444",
+                        "occurred_at": "2026-09-26T01:44:00Z",
+                        "event_type": "message_sent",
+                        "priority": "high",
+                        "disposition": "attend",
+                        "text": "我本来就客气呀"
+                    }
+                ],
+                "last_message_at": null,
+                "last_bot_action_at": null,
+                "last_message_id": null,
+                "open_loops": [],
+                "version": 1
+            }))
+            .expect("快照应可从 JSON 构造");
+
+        let replies = super::recent_visible_replies_from(Some(&snapshot), 6);
+        assert_eq!(
+            replies,
+            vec![
+                "我本来就客气呀".to_string(),
+                "你好呀，今天想聊点什么呀？".to_string(),
+            ],
+            "只取她自己发出去的，且最近的在最前：{replies:?}"
+        );
+        // 有界：`limit` 之外的不取。
+        assert_eq!(
+            super::recent_visible_replies_from(Some(&snapshot), 1),
+            vec!["我本来就客气呀".to_string()]
+        );
+        assert!(super::recent_visible_replies_from(None, 6).is_empty());
     }
 
     /// 工具结果那一轮：表情包说明必须在（`sticker.list` 查完就要能贴图），
