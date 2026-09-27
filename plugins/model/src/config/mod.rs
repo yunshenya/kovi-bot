@@ -976,8 +976,9 @@ pub fn qq_sticker_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelConfig, Prompt};
+    use super::{ModelConfig, Prompt, ShadowPromotionScope};
     use config::{Config, FileFormat};
+    use std::path::Path;
 
     /// 主配置写入必须叠加磁盘上的运行时覆盖——那才是写完重新加载会得到的配置。
     ///
@@ -1157,6 +1158,59 @@ mod tests {
                 .private_prompt()
                 .contains("at_current_sender")
         );
+    }
+
+    /// **发布出去的群聊节奏必须仍然是"收着"的。**
+    ///
+    /// 2026-09-27 用户口径：群里她"每条都接"，主动开口要明显收（活跃时段大约每
+    /// 2~3 分钟最多 1 条）。这条判据把当时定下的四个不变量钉在**仓库里那两份配置**
+    /// 上：接续要有最小间隔、焦点窗口不许超过"她下次能开口"的等待、未点名主动开口
+    /// 的下限不许低于两分钟、延后晋升不许回到 `all`（那一档等于把已经决定不接的
+    /// 消息从后面补回 Core，线上 5.4 天补了 84 次）。
+    ///
+    /// 为什么值得一条测试：这四项都是**数值**，任何一个被改回宽松值都不会让编译或
+    /// 别的用例变红，而线上表现要到下一次读数才看得出来（"每条都接"就是这么来的）。
+    ///
+    /// 变异：把 `bot.conf.toml` 的 `continuation_reply_gap_secs` 改回 0 ⇒ 这条红。
+    #[test]
+    fn shipped_group_pacing_keeps_unsolicited_replies_rationed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["bot.conf.toml", "bot.conf.example.toml"] {
+            let path = root.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("读配置");
+            let config = Config::builder()
+                .add_source(config::File::from_str(&source, FileFormat::Toml))
+                .build()
+                .and_then(|config| config.try_deserialize::<ModelConfig>())
+                .unwrap_or_else(|error| panic!("{name} 应可反序列化：{error}"));
+            let group = config.group_interjection();
+            group
+                .validate()
+                .unwrap_or_else(|error| panic!("{name} 的群聊节奏配置自身不合法：{error}"));
+            assert!(
+                group.effective_continuation_reply_gap_secs() >= 120,
+                "{name}: 接续回复的最小间隔被放回 {0} 秒——它是「每句都接」的主通道",
+                group.effective_continuation_reply_gap_secs(),
+            );
+            assert!(
+                group.reply_gap_secs() >= 120,
+                "{name}: 未点名主动开口的下限只有 {} 秒",
+                group.reply_gap_secs(),
+            );
+            assert!(
+                group.continuation_window_secs() <= group.reply_gap_secs(),
+                "{name}: 接续窗口({}) 超过回复间隔({})——窗口会变成常开，低频抽样作废",
+                group.continuation_window_secs(),
+                group.reply_gap_secs(),
+            );
+            assert!(
+                group.promote_shadow_candidates() != ShadowPromotionScope::All,
+                "{name}: 延后晋升又开成 all 了——它会把「已经决定不接」的消息补回 Core",
+            );
+        }
     }
 
     #[test]
