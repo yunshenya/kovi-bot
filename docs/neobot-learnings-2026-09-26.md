@@ -537,7 +537,7 @@ psql "$DB" -c "SELECT metric, amount FROM yunxi_metrics_daily
 | `e8ce70c1` | 群里主动开口**明显收量**：接续最小间隔 `0 → 120`、未点名下限 `90 → 150`、焦点 TTL `120 → 60`、延后晋升 `all → off`；点名那两份额度一个字没动（20 秒 / 20 条） | 新增 `shipped_group_pacing_keeps_unsolicited_replies_rationed`：把四个不变量钉在**仓库里那两份配置**上；两个变异（改回 0 / 改回 all）都被抓住 |
 | `c277fdf9` | 跨轮复读硬判据 + 口气契约第 11~13 条（不要复读自己、别把对方的话换个说法还回去、连着两条别都是安慰/判断） | 三条新用例（含"判据要有生产者"：用 serde 从 JSON 造会话快照）；四个变异全红；不新增指令承载点（并进既有的 `human_chat_style`） |
 
-发版：`c277fdf9` 已按 `scripts/deploy-local.sh` 上线（readiness 核对通过），服务端
+发版：`c277fdf9` 已按 `scripts/deploy-local.sh` 上线（readiness 核对通过），00:42 又以 `--require-clean` 重发一次对齐到 HEAD `4640f1fe`（换 release 不影响 override），服务端
 `runtime/bot.conf.override.toml` 追加了那四个键，改动前备份在
 `/var/backups/kovi-bot-toml-20260928002930`（md5 `ae232723de5bc39e6682b336cdec9b6d`）。
 
@@ -558,15 +558,19 @@ psql "$DB" -c "SELECT metric, amount FROM yunxi_metrics_daily
 # token 在服务器上，curl 也必须在服务器上跑（admin 只监听 127.0.0.1:6098）
 ssh <host> 'TOKEN=$(cat /home/ubuntu/kovi-bot/runtime/.yunxi-admin-token | tr -d "\n"); \
   curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6098/api/config/reload' \
-| python3 -c 'import json,sys; d=json.load(sys.stdin)["group_interjection"]; \
+| python3 -c 'import json,sys; d=json.load(sys.stdin)["values"]["group_interjection"]; \
   print({k: d[k] for k in ("continuation_reply_gap_secs","continuation_focus_ttl_secs","reply_gap_secs","promote_shadow_candidates")})'
 ```
 
-09-28 00:35 实测生效值：`continuation_reply_gap_secs=120`、`continuation_focus_ttl_secs=60`、
+（响应的形状是 `{"masked":…,"ok":…,"values":{…}}`，配置在 `values` 下面按段分组——
+第一版写成顶层 `["group_interjection"]` 会 KeyError，09-28 00:45 重发时抓到的。）
+
+09-28 00:42 重发后实测生效值：`continuation_reply_gap_secs=120`、`continuation_focus_ttl_secs=60`、
 `reply_gap_secs=150`、`promote_shadow_candidates="off"`、`continuation_window_secs=90`（≤150 ✓）、
 点名档未动（`addressed_reply_gap_secs=20` / `addressed_reply_rate_limit=20`）。
 注意**主配置那份 `current/bot.conf.toml` 里还是旧值**（`promote_shadow_candidates="all"`、
-`reply_rate_limit=4`），生效的一直是 override 叠加后的结果——查配置要查合并后的那份。
+`reply_rate_limit=4`），生效的一直是 override 叠加后的结果——查配置要查合并后的那份；
+override 放在 `runtime/` 里、不随发布重写，所以换 release 不会把它弄丢（这次重发验过）。
 
 **② 量级收了多少**（这条是"明显收"的验收）：
 
