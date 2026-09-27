@@ -1282,6 +1282,9 @@ pub(super) fn reply_text_leaks_internal_reasoning(content: &str) -> bool {
     if first_person_turn_avoidance(text) {
         return true;
     }
+    if reply_text_is_turn_abstention(text) {
+        return true;
+    }
     // 只列"作为聊天正文不可能出现、作为内部判断却一定会出现"的说法。
     // 宁可少列，也不要把正常聊天里的词（如单独一个"不接话"）当成泄露。
     const INTERNAL_DECISION_PHRASES: &[&str] = &[
@@ -1304,6 +1307,87 @@ pub(super) fn reply_text_leaks_internal_reasoning(content: &str) -> bool {
     INTERNAL_DECISION_PHRASES
         .iter()
         .any(|phrase| text.contains(phrase))
+}
+
+/// 正文其实是在**宣布"这一轮不说话"**——弃权声明，不是聊天内容。
+///
+/// # 为什么单独成一条判据（2026-09-27 用户口径「那聊天记录还是极其不自然」）
+///
+/// 语料里可复算：2026-09-21~09-23 有四条这种正文**真的发进了群**
+/// （`yunxi_dialogue_samples` + `[send]` 日志两边都在）：
+///
+/// | 发出去的正文 | 时间 |
+/// |---|---|
+/// | `留空。` | 09-23 10:19、10:38 |
+/// | `保持安静，不接话。` | 09-21 20:38、20:39 |
+/// | `等待是合理的，我保持沉默。` | 09-20 22:52 |
+/// | `大家在聊跑图、搜摩拉……没什么需要我接的，也没有情绪要接住。保持安静就好。` | 09-23 14:16 |
+///
+/// 群友看到的是她把自己的内心判断念了出来。已有的两条判据都够不着它们：
+/// [`first_person_turn_avoidance`] 要求"我 + 回合动作 + 回避"（`留空。` 连"我"都没有），
+/// 而 `INTERNAL_DECISION_PHRASES` 收的是"先不接话"这类带宾语的写法。
+///
+/// # 误杀边界：先要求"整条与对方无关"
+///
+/// 出现第二人称（"你/您"）或问号的一律不算——"那我保持安静听你说"是正常聊天，
+/// 不是弃权声明。短的弃权口令还要求**整条几乎只剩这句话本身**（把弃权词与标点
+/// 去掉后剩下的字不超过两个），所以"群里保持安静也挺好的"这类带内容的正常短句
+/// 不会被误杀。宁可漏判（漏了还有上面那张字面清单与事后扫描兜着），也不误杀
+/// 一句正常的短消息。
+fn reply_text_is_turn_abstention(content: &str) -> bool {
+    let text = content.trim();
+    if text.is_empty() || text.contains(['你', '您', '？', '?']) {
+        return false;
+    }
+    // 内部复盘的说法：只有在"想清楚这一轮要不要开口"时才会写出来。
+    // `我保持沉默` 这类第一人称宣告是同一族——她要么真沉默（正文为空），
+    // 要么就是把这句话念出来了（线上 09-20「等待是合理的，我保持沉默。」）。
+    const TURN_REVIEW_PHRASES: &[&str] = &[
+        "没什么需要我接",
+        "没有需要我接",
+        "不需要我接",
+        "没什么好接",
+        "没有情绪要接",
+        "没点名我",
+        "没有点名我",
+        "我保持沉默",
+        "我保持安静",
+    ];
+    if TURN_REVIEW_PHRASES
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        return true;
+    }
+    // 弃权口令：整条**几乎只剩**这几个词本身（见上面的误杀边界）。
+    const ABSTENTION_UTTERANCES: &[&str] = &[
+        "留空",
+        "保持安静",
+        "保持沉默",
+        "安静就好",
+        "沉默就好",
+        "不接话",
+    ];
+    const MAX_UTTERANCE_CHARS: usize = 24;
+    const MAX_TRAILING_CHARS: usize = 2;
+    if text.chars().count() > MAX_UTTERANCE_CHARS
+        || !ABSTENTION_UTTERANCES
+            .iter()
+            .any(|phrase| text.contains(phrase))
+    {
+        return false;
+    }
+    let mut remainder = text.to_owned();
+    for phrase in ABSTENTION_UTTERANCES {
+        remainder = remainder.replace(phrase, "");
+    }
+    remainder
+        .chars()
+        .filter(|character| {
+            !character.is_whitespace() && !"，。、！~～…；：,.;:!".contains(*character)
+        })
+        .count()
+        <= MAX_TRAILING_CHARS
 }
 
 /// 正文有没有在"评论这个回合本身"——第一人称宣告接不接、搭不搭这句话。
@@ -2176,7 +2260,7 @@ fn split_core_delivery_markers(content: &str) -> (CoreDeliveryMarkers, &str) {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
             {
                 markers.sing = Some(template.to_owned());
-                rest = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+                rest = trim_delivery_marker_residue(tail);
                 continue;
             }
         }
@@ -2185,7 +2269,7 @@ fn split_core_delivery_markers(content: &str) -> (CoreDeliveryMarkers, &str) {
             && let Some(label) = normalize_core_sticker_label(head)
         {
             markers.sticker = Some(label);
-            rest = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+            rest = trim_delivery_marker_residue(tail);
             continue;
         }
         break;
@@ -2209,6 +2293,34 @@ fn normalize_core_sticker_label(raw: &str) -> Option<String> {
     Some(label.to_owned())
 }
 
+/// 标记被消费之后，正文开头可能还挂着一个**多余的右括号**。
+///
+/// # 为什么需要它（线上 2026-09-22，一天四条）
+///
+/// 模型把标记写成 `[[STICKER 芸汐的照片]]]`（多打一个右括号）时，解析只吃掉第一个
+/// `]]`，剩下的 `]` 就留在正文最前面。日志自己把它钉死了：那一轮的
+/// `raw_bytes=120 visible_bytes=93`，而标记 27 字节、正文 91 字节——多出来的正是
+/// `]` 与换行，`[send]` 行也确实是两行，第一行只有一个 `]`。群友看到的就是单独一条
+/// `]`（同类共四条：09-22 18:09、18:58、21:09、21:13）。
+///
+/// `reply_text_has_semantic_content` 拦不住它：那个判据是**按整条**看有没有意义字符，
+/// 而这一条里还有真正的正文。所以残渣必须在这里收拾——标记的边界是我们自己切的，
+/// 切歪的那一格就该由切的人负责。
+fn trim_delivery_marker_residue(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['[', ']'])
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+/// 标记在句子中间被删掉后，紧跟着的多余 `]` 一并删（同 `]]]` 那个形状）。
+///
+/// `start` 是标记原来所在的下标——删完之后，残渣正好落在同一个位置。
+fn strip_extra_closing_bracket(text: &mut String, start: usize) {
+    if text[start..].starts_with(']') {
+        text.replace_range(start..start + 1, "");
+    }
+}
+
 /// 把正文里**任何位置**残留的语音/唱歌/表情包标记删掉。
 ///
 /// 模型偶尔会把标记写在句子中间；这类标记不改变投递方式，但绝不能展示给用户
@@ -2229,6 +2341,7 @@ fn strip_core_delivery_markers(content: &str) -> String {
             break;
         }
         text.replace_range(start..after + end + 2, "");
+        strip_extra_closing_bracket(&mut text, start);
     }
     while let Some(start) = text.find(CORE_STICKER_MARKER) {
         let after = start + CORE_STICKER_MARKER.len();
@@ -2240,6 +2353,7 @@ fn strip_core_delivery_markers(content: &str) -> String {
             break;
         }
         text.replace_range(start..after + end + 2, "");
+        strip_extra_closing_bracket(&mut text, start);
     }
     // 删掉标记后把留下的空格收拾干净：标记常常夹在词与空格之间，留着就是双空格。
     let cleaned = text
@@ -8919,6 +9033,25 @@ impl ModelBackend for KoviModelBackend {
                     parsed_response.interaction_cues,
                 ));
             }
+            // 她这一轮写的其实是在**宣布不说话**（"留空。""保持安静，不接话。"）。
+            // 那是内部判断，不是要发出去的正文。判成**静默**而不是"空回复"：
+            // 空回复会触发修复通道与管理员告警，而"这一轮不开口"本来就是她
+            // 可以做的选择（线上 09-20~09-23 有四条这种正文真的发进了群）。
+            if !structured_tool_output
+                && reply_text_is_turn_abstention(parsed_response.content.as_str())
+            {
+                crate::model::finish(ticket).await;
+                kovi::log::info!(
+                    "Yunxi Core abstention notice treated as silence: event_id={} conversation_id={} chars={}",
+                    input.event.id(),
+                    conversation_id_for_log(input),
+                    parsed_response.content.chars().count(),
+                );
+                return Ok(silent_with_interaction_cues(
+                    input,
+                    parsed_response.interaction_cues,
+                ));
+            }
             let refined_admission = if let Some(initial) = incoming_admission {
                 let incoming_impact = if explicit_message_count.is_some() {
                     // An explicit-count command is a concrete new request. It
@@ -10480,9 +10613,10 @@ mod tests {
         relation_tool_offer, relation_values_messages, repair_context_messages,
         reply_asks_something, reply_context_messages, reply_expected_for_incoming,
         reply_looks_complete, reply_recovery_required, reply_text_has_semantic_content,
-        reply_text_is_too_thin, reply_text_leaks_internal_reasoning, requested_message_count,
-        route_from_lookup, route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
-        sanitize_core_plan_bubbles, sanitize_intrinsic_output, sanitize_plain_text_batch_message,
+        reply_text_is_too_thin, reply_text_is_turn_abstention, reply_text_leaks_internal_reasoning,
+        requested_message_count, route_from_lookup, route_lookup_with_fallback,
+        sanitize_autonomous_intrinsic_output, sanitize_core_plan_bubbles,
+        sanitize_intrinsic_output, sanitize_plain_text_batch_message,
         select_host_model_route_from_capability, shadow_projection_for_completed_plan,
         should_archive_raw_reply, silence_gate_plan, silence_verdict,
         silent_autonomous_generation_reason, silent_wait_plan, split_core_delivery_markers,
@@ -13263,6 +13397,48 @@ mod tests {
                 > stripped.matches(CORE_STICKER_MARKER).count(),
             "这条判据是上面那条 WARN 的触发条件，必须成立"
         );
+    }
+
+    /// **模型多打一个右括号**时，正文里不能留下孤零零的 `]`。
+    ///
+    /// 线上 2026-09-22 一天发了四条只剩 `]` 的正文到群 641996763（`[send]` 日志四条：
+    /// 18:09、18:58、21:09、21:13）。当天 18:09 那次的字节数把形状钉死了：
+    /// `raw_bytes=120 visible_bytes=93`，而标记 27 字节、正文 91 字节——多出来的两字节
+    /// 正是 `]` 和换行，也就是说**模型写的是 `[[STICKER 芸汐的照片]]]`，解析只吃掉了
+    /// 第一个 `]]`**。
+    ///
+    /// 整条仍然能过 `reply_text_has_semantic_content`（它按整条看有没有意义字符，
+    /// 而这一条里还有真正的正文），所以残渣只能在切标记的地方收拾。
+    ///
+    /// 变异：删掉 `split_core_delivery_markers` 里的 `trim_delivery_marker_residue`
+    /// 调用 ⇒ 前两段红；删掉 `strip_extra_closing_bracket` 调用 ⇒ 第三段红。
+    #[test]
+    fn an_extra_closing_bracket_never_reaches_the_group() {
+        let content =
+            "[[STICKER 芸汐的照片]]]\n哈哈，你这流程还带加码的呀，跪下来求她别拉黑可太有画面感了😄";
+        let (markers, body) = split_core_delivery_markers(content);
+        assert_eq!(markers.sticker.as_deref(), Some("芸汐的照片"));
+        let visible = strip_core_delivery_markers(body);
+        assert_eq!(
+            visible, "哈哈，你这流程还带加码的呀，跪下来求她别拉黑可太有画面感了😄",
+            "正文被改动了"
+        );
+        assert!(!visible.contains(']'), "剥完还留着括号残渣：{visible:?}");
+        assert!(reply_text_has_semantic_content(&visible));
+
+        // 同一个形状出现在**句子中间**（标记不在最前面）：走 strip 那条路。
+        let mid = "先给你看看呀[[STICKER 芸汐的照片]]]，好看吧。";
+        let (markers, body) = split_core_delivery_markers(mid);
+        assert_eq!(markers.sticker, None, "不在最前面的标记不生效");
+        let visible = strip_core_delivery_markers(body);
+        assert_eq!(visible, "先给你看看呀，好看吧。");
+        assert!(!visible.contains(']'), "{visible:?}");
+
+        // 只有标记与残渣、没有正文时：剩空串（她要发的是一张图，不是一行 `]`）。
+        let sticker_only = "[[STICKER 芸汐的照片]]]";
+        let (markers, body) = split_core_delivery_markers(sticker_only);
+        assert_eq!(markers.sticker.as_deref(), Some("芸汐的照片"));
+        assert_eq!(strip_core_delivery_markers(body), "");
     }
 
     /// 工具结果那一轮：表情包说明必须在（`sticker.list` 查完就要能贴图），
@@ -17213,6 +17389,63 @@ mod tests {
     /// 时会留下它——以前只有容量淘汰兜底，而容量淘汰按年龄扔，可能扔掉活票；批注册更是
     /// 因为"容量不足"直接拒绝整批（那才是真正的伤害：一批被遗忘的票会把后面每一批注册
     /// 都顶掉）。租期把这件事变成自愈：过期的票在注册/认领入口上就被清掉。
+    /// **弃权声明不是聊天正文。**
+    ///
+    /// 语料里四条真的发进群的原文（`yunxi_dialogue_samples` + `[send]` 日志两边可复算，
+    /// 2026-09-20~09-23）：她把自己的内心判断念了出来，群里看到的是"留空。"
+    /// 这种句子。判据要么让它在事前就出不去，要么至少在事后被点名。
+    ///
+    /// 这里盯的是**判据本身**：同一批正例必须被 `reply_text_is_turn_abstention` 与
+    /// `reply_text_has_semantic_content` 同时拒绝；反例必须原样放行——判据是词法的，
+    /// 误杀一句正常短消息比漏一条更贵。
+    ///
+    /// 变异：把 `ABSTENTION_UTTERANCES` 清空 ⇒ 前三条红；把 `MAX_TRAILING_CHARS`
+    /// 放宽到 8 ⇒ 反例里的"群里保持安静也挺好的"红。
+    #[test]
+    fn a_turn_abstention_notice_is_never_sent_as_a_message() {
+        for leak in [
+            // 线上原文（2026-09-23 10:19、10:38 真实送达群 641996763）。
+            "留空。",
+            // 线上原文（2026-09-21 20:38、20:39）。
+            "保持安静，不接话。",
+            // 线上原文（2026-09-20 22:52）。
+            "等待是合理的，我保持沉默。",
+            // 线上原文（2026-09-23 14:16，68 字那条）。
+            "大家在聊跑图、搜摩拉，都是原神里的日常，这会儿又突然说打开B站。\
+             感觉是随口接的一句话，没什么需要我接的，也没有情绪要接住。保持安静就好。",
+        ] {
+            assert!(
+                reply_text_is_turn_abstention(leak),
+                "弃权声明必须被认出来：{leak:?}"
+            );
+            assert!(
+                !reply_text_has_semantic_content(leak),
+                "弃权声明不能作为可见正文：{leak:?}"
+            );
+            assert!(sanitize_plain_text_batch_message(leak).is_none());
+        }
+
+        // 正常短消息不能被误杀：要么在跟对方说话（第二人称/问句），
+        // 要么那句话只是内容的一部分而不是整条。
+        for kept in [
+            "那我保持安静听你说。",
+            "你怎么不说话呀？",
+            "群里保持安静也挺好的",
+            "大家都保持安静，别吵了",
+            "他一直在群里不接话，估计是忙。",
+            "我先安静一会儿，你们聊。",
+        ] {
+            assert!(
+                !reply_text_is_turn_abstention(kept),
+                "正常聊天不能被当成弃权声明：{kept:?}"
+            );
+            assert!(
+                reply_text_has_semantic_content(kept),
+                "正常聊天不能被过滤：{kept:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_forgotten_tool_ticket_expires_instead_of_leaking() {
         fn registration<'a>(

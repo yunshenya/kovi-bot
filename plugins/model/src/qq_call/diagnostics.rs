@@ -11,6 +11,7 @@
 
 use super::bridge::{BridgeClient, CallPhase, CallState};
 use crate::config::QqCallConfig;
+use crate::model::utils::SYSTEM_NOTICE_PREFIX;
 use crate::speech::SpeechClient;
 use chrono::{DateTime, Local};
 use std::sync::{LazyLock, Mutex};
@@ -243,9 +244,14 @@ pub(crate) async fn status_report(bot: &kovi::RuntimeBot, config: &QqCallConfig)
 ///
 /// 这种失败以前完全静默（只能从"她没接"察觉），所以文案要说清"是什么事"，
 /// 而不是只丢一个状态码；不确定的来电者信息不编造。
+///
+/// 带 [`SYSTEM_NOTICE_PREFIX`]：这条走的是普通私聊发送，主人那边看到的就是一条消息
+/// （线上 09-25、09-27 各一次）。她本人没说过这句话，混在对话里就是"人格之外的噪声"
+/// （2026-09-27 用户口径）；QQ 没有独立的系统通道、正文是唯一载体，所以至少让它一眼
+/// 看得出来不是她说的。
 pub(super) fn missed_call_notice(caller: Option<i64>, caller_name: Option<&str>) -> String {
     format!(
-        "刚才有一通 QQ 语音来电（{}），但我没能接起来——来电可能被路由到了另一台设备。",
+        "{SYSTEM_NOTICE_PREFIX}刚才有一通 QQ 语音来电（{}），但我没能接起来——来电可能被路由到了另一台设备。",
         caller_label(caller, caller_name)
     )
 }
@@ -314,6 +320,16 @@ mod tests {
         let unknown = super::missed_call_notice(None, None);
         assert!(unknown.contains("未能解析"), "{unknown}");
         assert!(!unknown.contains("3052405886"), "{unknown}");
+        // 这条是**系统通知**，不是她在说话：主人那边必须一眼看得出来。
+        // 变异：去掉前缀 ⇒ 这条红。
+        assert!(
+            named.starts_with(crate::model::utils::SYSTEM_NOTICE_PREFIX),
+            "漏接来电通知丢了系统前缀，看起来就像她本人发的：{named}"
+        );
+        assert!(
+            unknown.starts_with(crate::model::utils::SYSTEM_NOTICE_PREFIX),
+            "{unknown}"
+        );
     }
 
     use super::{CallTrace, call_label, caller_label, phase_description, render_last_call};

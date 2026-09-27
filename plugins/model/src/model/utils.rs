@@ -92,6 +92,17 @@ const MODEL_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const EMPTY_REPLY_ALERT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const VISION_FAILURE_RESPONSE_PREFIX: &str = "[[VISION_FAILURE]]";
 const MODEL_FAILURE_RESPONSE_PREFIX: &str = "[[MODEL_FAILURE]]";
+/// 发给主人的**系统通知**统一前缀。
+///
+/// 为什么要有它（2026-09-27 用户口径「那聊天记录还是极其不自然」）：这些通知走的是
+/// 普通私聊发送，主人那边看到的是一条**像她说话**的消息——线上 09-22~09-27 的私聊
+/// 出站 21 条里有 8 条属于这一类（6 条「回复链路异常」、2 条漏接来电）。她本人
+/// 从来没说过这些话，混在对话里就成了"人格之外的噪声"。
+///
+/// 前缀只解决**可辨认**这一半（QQ 没有独立的系统通道，正文是唯一载体）：一眼能看出
+/// 这条不是她说的。另一半在各自的上游——降级能救的回合不再产生通知，见
+/// [`append_vision_analysis_or_degrade`]。
+pub(crate) const SYSTEM_NOTICE_PREFIX: &str = "【系统】";
 const DEFAULT_RESPONSES_INSTRUCTIONS: &str = "请根据输入消息完成当前请求。";
 /// 空回复修复提示词（带 `reply_action` 工具的那条路）。
 ///
@@ -2204,15 +2215,22 @@ async fn report_empty_reply_incident(bot: &RuntimeBot, context: &str, message: &
     } else {
         truncate_chars(&message.replace(['\r', '\n'], " "), 80)
     };
-    let notification = format!(
-        "回复链路异常\n场景：{context}\n自动修复失败，本次未发送消息。\n最近10分钟同类异常：{count}次\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
-    );
+    let notification = empty_reply_notice(context, count, &preview);
     if send_tracked_private_message(bot, main_admin, notification)
         .await
         .is_err()
     {
         eprintln!("[WARN] 回复链路异常通知管理员失败 (场景: {})", context);
     }
+}
+
+/// 「回复链路异常」通知的正文。抽成纯函数：它是**发到主人私聊**的一段文字，
+/// 必须能一眼看出不是她在说话（见 [`SYSTEM_NOTICE_PREFIX`]），而这件事只有
+/// 拿字符串断言才验得了。
+fn empty_reply_notice(context: &str, count: u32, preview: &str) -> String {
+    format!(
+        "{SYSTEM_NOTICE_PREFIX}回复链路异常\n场景：{context}\n自动修复失败，本次未发送消息。\n最近10分钟同类异常：{count}次\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
+    )
 }
 
 pub(crate) async fn report_vision_failure(
@@ -2239,15 +2257,24 @@ pub(crate) async fn report_vision_failure(
         return;
     };
     let preview = compact_incident_text(message, 80, "（无文本，附带图片）");
-    let notification = format!(
-        "图片理解失败\n场景：{context}\n本次已静默，未向群内发送消息。\n最近10分钟同类失败：{count}次\n原因：{reason}\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
-    );
+    let notification = vision_failure_notice(context, count, &reason, &preview);
     if send_tracked_private_message(bot, main_admin, notification)
         .await
         .is_err()
     {
         eprintln!("[WARN] 图片理解失败通知管理员失败 (场景: {})", context);
     }
+}
+
+/// 「图片理解失败」通知的正文。与 [`empty_reply_notice`] 同一个理由抽成纯函数。
+///
+/// 注意这条只覆盖**显式看图**那条路（`resolve_image_urls` 失败）：普通回合里
+/// "视觉 Provider 不可用"已经降级成纯文本回合，不再产生通知（见
+/// [`append_vision_analysis_or_degrade`]）。
+fn vision_failure_notice(context: &str, count: u32, reason: &str, preview: &str) -> String {
+    format!(
+        "{SYSTEM_NOTICE_PREFIX}图片理解失败\n场景：{context}\n本次已静默，未向群内发送消息。\n最近10分钟同类失败：{count}次\n原因：{reason}\n消息：{preview}\n相同场景的后续异常将在10分钟内合并通知。"
+    )
 }
 
 async fn register_incident(
@@ -2956,22 +2983,26 @@ async fn params_model_with_native_tools_mode(
         &[]
     };
     // 视觉 Provider 显式禁用时跳过图片分析：正文留空，主模型看不到图片，
-    // 也不会进入"截图分析失败"错误路径。
+    // 而"看不到图"本来就有出路（自然地承认还没看清），不需要任何错误路径。
     if !vision_disabled
         && (!server_config.supports_vision() || force_external_vision)
         && !vision_images.is_empty()
     {
+        // 先克隆成 owned：降级路径要可变借用 `request_messages` 往最后一条用户消息
+        // 上追加说明，借用与追问的问题不能同时活着。
         let question = request_messages
             .iter()
             .rev()
             .find(|message| message.role == Roles::User)
-            .map(|message| message.content.as_str())
+            .map(|message| message.content.clone())
             .unwrap_or_default();
-        let analysis = match analyze_images(vision_images, question, reply_ticket).await {
-            Ok(analysis) => analysis,
-            Err(error) => return ModelPayload::failure(&format!("截图分析失败: {error}")),
-        };
-        append_vision_analysis(&mut request_messages, &analysis);
+        append_vision_analysis_or_degrade(
+            &mut request_messages,
+            vision_images,
+            &question,
+            reply_ticket,
+        )
+        .await;
     }
 
     let max_output_tokens = max_tokens
@@ -3153,17 +3184,21 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
         && (!server_config.supports_vision() || force_external_vision)
         && !vision_images.is_empty()
     {
+        // 先克隆成 owned：降级路径要可变借用 `request_messages` 往最后一条用户消息
+        // 上追加说明，借用与追问的问题不能同时活着。
         let question = request_messages
             .iter()
             .rev()
             .find(|message| message.role == Roles::User)
-            .map(|message| message.content.as_str())
+            .map(|message| message.content.clone())
             .unwrap_or_default();
-        let analysis = match analyze_images(vision_images, question, reply_ticket).await {
-            Ok(analysis) => analysis,
-            Err(error) => return vision_model_error(&error.to_string()),
-        };
-        append_vision_analysis(&mut request_messages, &analysis);
+        append_vision_analysis_or_degrade(
+            &mut request_messages,
+            vision_images,
+            &question,
+            reply_ticket,
+        )
+        .await;
     }
 
     let max_output_tokens = max_tokens
@@ -4165,6 +4200,13 @@ fn model_error_content(error: &str) -> BotMemory {
     }
 }
 
+/// 视觉分析失败的**旧信封**：现在只剩测试在造它。
+///
+/// 生产路径已改成降级（见 [`append_vision_analysis_or_degrade`]）：带图消息不再
+/// 因为"看不懂图"整轮消失。这个信封与它的读者（`vision_failure_detail` 那一族判据）
+/// 留着是**纵深防御**——只要将来任何一条路又造出它，各处"别把失败当成回复"的
+/// 判据仍然成立；造它的生产函数因此收进 `cfg(test)`，避免死代码。
+#[cfg(test)]
 fn vision_model_error(error: &str) -> BotMemory {
     eprintln!("[ERROR] 截图分析失败: {}", error);
     BotMemory {
@@ -4173,6 +4215,71 @@ fn vision_model_error(error: &str) -> BotMemory {
             "{VISION_FAILURE_RESPONSE_PREFIX}{}",
             compact_incident_text(error, 240, "未知原因")
         ),
+    }
+}
+
+/// 有图可看时把分析结果贴给模型；**看不懂图不再让整轮失败**，而是降级成纯文本回合。
+///
+/// # 为什么改成降级（2026-09-27 用户口径「那聊天记录还是极其不自然」）
+///
+/// 线上 09-24~09-27 有 6 条发进主人私聊的「回复链路异常」，其中 5 条的真因完全一样：
+/// 群里有人发了一张图或表情包 → 本地视觉 Provider 不可用（`supports_vision=false`）
+/// → 这里 `return` 掉整个载荷 → **她一个字都不回**，主人那边收到一条系统通知。
+///
+/// 而"看不懂图"本来就有一条既定出路：提示词里早就写着可以自然地承认还没看懂
+/// （见 `sticker_memory` 里那句表情包说明），只是被这个 `return` 提前掐断了。
+/// 看不见图片是**信息缺失**，不是这一轮不能说话——所以现在只降级：把"这轮没能看到图"
+/// 作为 data-only 追加给模型，正文照常生成，同时打一条 WARN 留证据。
+async fn append_vision_analysis_or_degrade(
+    messages: &mut [BotMemory],
+    images: &[VisionImage],
+    question: &str,
+    reply_ticket: Option<ReplyTicket>,
+) {
+    let outcome = analyze_images(images, question, reply_ticket)
+        .await
+        .map_err(|error| error.to_string());
+    if let Err(error) = &outcome {
+        kovi::log::warn!(
+            "Yunxi vision analysis unavailable, degraded to text-only turn: images={} reason={}",
+            images.len(),
+            compact_incident_text(error, 160, "未知原因"),
+        );
+    }
+    append_vision_outcome(messages, outcome.ok().as_deref());
+}
+
+/// 把视觉结果（或"没看成"）落到请求里——**两条路都不返回失败**。
+///
+/// 单独拆出来是为了让"看不懂图 ≠ 整轮不能说话"这条性质可被单元测试直接钉住：
+/// 喂一个 `Err` 进去，正文那条 user 消息必须拿到 data-only 说明，而不是让调用方
+/// 提前 `return` 掉整个载荷（那正是 09-24~09-27 五条「回复链路异常」的形状）。
+fn append_vision_outcome(messages: &mut [BotMemory], analysis: Option<&str>) {
+    match analysis {
+        Some(analysis) => append_vision_analysis(messages, analysis),
+        None => append_unavailable_vision_note(messages),
+    }
+}
+
+/// 降级说明：**只说了"这轮看不到图"，不替图片编内容**。
+///
+/// 与 [`append_vision_analysis`] 同一个位置（最后一条 user 消息），同一种 data-only
+/// 包装：它是背景，不是新指令。措辞刻意与表情包那条一致（"自然地承认还没看懂"），
+/// 这样她在两条路上说出来的话不会互相矛盾。
+fn append_unavailable_vision_note(messages: &mut [BotMemory]) {
+    if let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == Roles::User)
+    {
+        message
+            .content
+            .push_str("\n\n<图片分析 data-only=\"true\">\n");
+        message.content.push_str(
+            "这一轮没能看到图片内容（视觉分析暂时不可用）。不要猜图里是什么，\
+             也不要假装看到过；可以自然地承认这张图你还没看清楚。",
+        );
+        message.content.push_str("\n</图片分析>");
     }
 }
 
@@ -6171,6 +6278,79 @@ mod tests {
             Some("视觉 Provider 调用超时")
         );
         assert!(!response.content.contains("我现在还不能直接读这张截图"));
+    }
+
+    /// **看不懂图 ≠ 这一轮不能说话。**
+    ///
+    /// 这是 09-24~09-27 五条「回复链路异常」的形状：视觉 Provider 不可用 →
+    /// 整个载荷被 `return` 掉 → 群里那张图之后她一个字都不回，主人私聊收到系统通知。
+    /// 现在同样喂一个失败进去，正文那条 user 消息必须拿到 data-only 说明**并继续**，
+    /// 而且说明里不许替图片编内容。
+    ///
+    /// 变异：把 `append_vision_outcome` 的 `None` 分支改成什么都不追加 ⇒ 这条红。
+    #[test]
+    fn unavailable_vision_degrades_the_turn_instead_of_killing_it() {
+        let mut messages = vec![
+            BotMemory {
+                role: Roles::System,
+                content: "人格".to_string(),
+            },
+            BotMemory {
+                role: Roles::User,
+                content: "你看这张图".to_string(),
+            },
+        ];
+        super::append_vision_outcome(&mut messages, None);
+
+        let last_user = messages.last().expect("user message kept");
+        assert!(last_user.content.starts_with("你看这张图"), "原话不能被改");
+        assert!(last_user.content.contains("<图片分析 data-only=\"true\">"));
+        assert!(
+            last_user.content.contains("不要猜图里是什么"),
+            "降级说明必须禁止编内容：{}",
+            last_user.content
+        );
+        assert!(
+            last_user
+                .content
+                .contains("可以自然地承认这张图你还没看清楚"),
+            "要给出路，不能只说'看不到'：{}",
+            last_user.content
+        );
+        // 系统那条不该被写到（说明只跟本轮用户消息绑在一起）。
+        assert_eq!(messages[0].content, "人格");
+    }
+
+    /// 看得见图时照旧贴分析结果——降级不能把正常那条路也变成"没看清"。
+    #[test]
+    fn available_vision_still_attaches_the_analysis() {
+        let mut messages = vec![BotMemory {
+            role: Roles::User,
+            content: "你看这张图".to_string(),
+        }];
+        super::append_vision_outcome(&mut messages, Some("图里是一只猫"));
+        assert!(
+            messages[0]
+                .content
+                .contains("<截图分析 data-only=\"true\">")
+        );
+        assert!(messages[0].content.contains("图里是一只猫"));
+        assert!(!messages[0].content.contains("<图片分析"));
+    }
+
+    /// 两条发到主人私聊的通知都必须带系统前缀——它们看起来像她在说话正是
+    /// 「聊天记录极其不自然」的一半（私聊 21 条出站里 8 条是这类）。
+    ///
+    /// 变异：去掉任一处的 `SYSTEM_NOTICE_PREFIX` ⇒ 这条红。
+    #[test]
+    fn admin_incident_notices_are_marked_as_system_notices() {
+        let empty = super::empty_reply_notice("群聊 641996763", 2, "在吗");
+        assert!(empty.starts_with(super::SYSTEM_NOTICE_PREFIX), "{empty}");
+        assert!(empty.contains("回复链路异常"), "{empty}");
+
+        let vision = super::vision_failure_notice("私聊 42", 1, "模型不支持视觉", "看图");
+        assert!(vision.starts_with(super::SYSTEM_NOTICE_PREFIX), "{vision}");
+        assert!(vision.contains("图片理解失败"), "{vision}");
     }
 
     #[test]
