@@ -2983,7 +2983,8 @@ async fn params_model_with_native_tools_mode(
         &[]
     };
     // 视觉 Provider 显式禁用时跳过图片分析：正文留空，主模型看不到图片，
-    // 而"看不到图"本来就有出路（自然地承认还没看清），不需要任何错误路径。
+    // 而"看不到图"本来就有一条不吭声的出路（照对方文字接，不提图），
+    // 不需要任何错误路径。
     if !vision_disabled
         && (!server_config.supports_vision() || force_external_vision)
         && !vision_images.is_empty()
@@ -4226,10 +4227,10 @@ fn vision_model_error(error: &str) -> BotMemory {
 /// 群里有人发了一张图或表情包 → 本地视觉 Provider 不可用（`supports_vision=false`）
 /// → 这里 `return` 掉整个载荷 → **她一个字都不回**，主人那边收到一条系统通知。
 ///
-/// 而"看不懂图"本来就有一条既定出路：提示词里早就写着可以自然地承认还没看懂
-/// （见 `sticker_memory` 里那句表情包说明），只是被这个 `return` 提前掐断了。
-/// 看不见图片是**信息缺失**，不是这一轮不能说话——所以现在只降级：把"这轮没能看到图"
-/// 作为 data-only 追加给模型，正文照常生成，同时打一条 WARN 留证据。
+/// 而"看不懂图"本来就不该让整轮消失：看不见图片是**信息缺失**，不是这一轮
+/// 不能说话。所以现在只降级：把"这轮没能看到图"作为 data-only 追加给模型，
+/// 正文照常生成，同时打一条 WARN 留证据。**说什么**由
+/// [`append_unavailable_vision_note`] 定：照对方文字接，不提图。
 async fn append_vision_analysis_or_degrade(
     messages: &mut [BotMemory],
     images: &[VisionImage],
@@ -4261,11 +4262,21 @@ fn append_vision_outcome(messages: &mut [BotMemory], analysis: Option<&str>) {
     }
 }
 
-/// 降级说明：**只说了"这轮看不到图"，不替图片编内容**。
+/// 降级说明：**只说"这轮看不到图"，不替图片编内容，也不许把它说出口**。
 ///
 /// 与 [`append_vision_analysis`] 同一个位置（最后一条 user 消息），同一种 data-only
-/// 包装：它是背景，不是新指令。措辞刻意与表情包那条一致（"自然地承认还没看懂"），
-/// 这样她在两条路上说出来的话不会互相矛盾。
+/// 包装：它是背景，不是新指令。
+///
+/// # 为什么不再教她"承认还没看清"（2026-09-28 用户口径）
+///
+/// 09-27 把视觉失败改成降级时，这里的措辞是"可以自然地承认这张图你还没看清楚"。
+/// 线上第二天（09-28 20:20）就长成了一句句"我也没看明白"——**看不见图是宿主这边的
+/// 信息缺失，不该变成她嘴里的台词**：对方发的是图配文，她答的却是"我瞎"，
+/// 聊天记录里看着就是没话找话。用户口径："图片不知道意思就不回答"要解决的是
+/// **不回答**，不是换一句话承认自己不懂。
+///
+/// 所以现在的判据是：**有文字就照文字接，一个字都不提图**；只有对方明确问起
+/// 图里是什么（"这图什么意思"），才如实说这次没能看到。看不到 ≠ 没得说。
 fn append_unavailable_vision_note(messages: &mut [BotMemory]) {
     if let Some(message) = messages
         .iter_mut()
@@ -4277,7 +4288,9 @@ fn append_unavailable_vision_note(messages: &mut [BotMemory]) {
             .push_str("\n\n<图片分析 data-only=\"true\">\n");
         message.content.push_str(
             "这一轮没能看到图片内容（视觉分析暂时不可用）。不要猜图里是什么，\
-             也不要假装看到过；可以自然地承认这张图你还没看清楚。",
+             也不要假装看到过；**更不要在正文里说明自己看不清或没看到图**，\
+             就按对方文字正常回应，像这条消息只有文字一样。\
+             只有对方明确问起图片里是什么时，才如实说这次没能看到。",
         );
         message.content.push_str("\n</图片分析>");
     }
@@ -6280,14 +6293,19 @@ mod tests {
         assert!(!response.content.contains("我现在还不能直接读这张截图"));
     }
 
-    /// **看不懂图 ≠ 这一轮不能说话。**
+    /// **看不懂图 ≠ 这一轮不能说话；也 ≠ 把"我看不懂"说出口。**
     ///
     /// 这是 09-24~09-27 五条「回复链路异常」的形状：视觉 Provider 不可用 →
     /// 整个载荷被 `return` 掉 → 群里那张图之后她一个字都不回，主人私聊收到系统通知。
     /// 现在同样喂一个失败进去，正文那条 user 消息必须拿到 data-only 说明**并继续**，
     /// 而且说明里不许替图片编内容。
     ///
-    /// 变异：把 `append_vision_outcome` 的 `None` 分支改成什么都不追加 ⇒ 这条红。
+    /// 09-28 又补了后半条：说明**必须禁止她把"看不清"写进正文**。上一版这里写的是
+    /// "可以自然地承认这张图你还没看清楚"，线上当天就长出一串"我也没看明白"
+    /// （20:20 群 641996763）。判据是"有文字就照文字接、一个字不提图"。
+    ///
+    /// 变异：① 把 `append_vision_outcome` 的 `None` 分支改成什么都不追加 ⇒ 红；
+    /// ② 把"更不要在正文里说明自己看不清"那句删掉 ⇒ 红（下半条断言）。
     #[test]
     fn unavailable_vision_degrades_the_turn_instead_of_killing_it() {
         let mut messages = vec![
@@ -6311,10 +6329,20 @@ mod tests {
             last_user.content
         );
         assert!(
-            last_user
+            last_user.content.contains("更不要在正文里说明自己看不清"),
+            "不许把'看不清'当台词说出来：{}",
+            last_user.content
+        );
+        assert!(
+            last_user.content.contains("就按对方文字正常回应"),
+            "出路是照文字接，不是承认自己没看到：{}",
+            last_user.content
+        );
+        assert!(
+            !last_user
                 .content
                 .contains("可以自然地承认这张图你还没看清楚"),
-            "要给出路，不能只说'看不到'：{}",
+            "09-28 已推翻这条口径（它正是'我也没看明白'的来源）：{}",
             last_user.content
         );
         // 系统那条不该被写到（说明只跟本轮用户消息绑在一起）。

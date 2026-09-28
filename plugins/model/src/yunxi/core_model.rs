@@ -6911,20 +6911,30 @@ fn is_ambient_group_message(message: &yunxi_core::MessageReceivedEvent) -> bool 
         && !message.explicit_request
 }
 
-/// 群聊回合里"带着图片却看不到这张图"：视觉 Provider 被禁用，或图片地址
-/// 没能解析成可用输入。
+/// 群聊回合里"带着图片却看不到这张图"**而且没有文字可依据**：视觉 Provider
+/// 被禁用，或图片地址没能解析成可用输入。
 ///
 /// 这种回合里模型只收到"这位群成员分享了图片"这句话，看不到任何画面，却
 /// 被要求像看见了一样回应；线上表现为清一色的"这张图我还没看懂想表达什么"。
 /// 群聊里宁可不说话，也不评价一张自己没看到的图（私聊不在此列：那边沉默
 /// 更容易被当成"没收到消息"，行为保持不变）。
+///
+/// # 为什么加 `has_text`（2026-09-28 用户口径）
+///
+/// 原来的判据只看"群里 + 带图 + 看不到"，**连图配文一起静默**：对方明明写了字，
+/// 她一个字都不回。用户口径是"图片不知道意思就不回答"要解决的是**不回答**，
+/// 而看不见图只是宿主这边的信息缺失——有文字就该照文字接（正文里不提图，
+/// 见 `model/utils.rs` 的 `append_unavailable_vision_note`）。剩下的那一格
+/// 才是真的没得说：只有一张图、又看不到它 ⇒ 沉默。
 fn group_image_turn_without_vision(
     conversation_kind: Option<ConversationKind>,
     carries_images: bool,
+    has_text: bool,
     vision_disabled: bool,
     resolution_failed: bool,
 ) -> bool {
     carries_images
+        && !has_text
         && (vision_disabled || resolution_failed)
         && conversation_kind == Some(ConversationKind::Group)
 }
@@ -8033,6 +8043,10 @@ impl ModelBackend for KoviModelBackend {
                     .iter()
                     .any(|attachment| attachment.kind() == AttachmentKind::Image)
             });
+            // 看不看得见图是一回事，有没有文字可依据是另一回事：后者决定
+            // "看不到图"时还有没有话说（见 `group_image_turn_without_vision`）。
+            let carries_text =
+                message.is_some_and(|message| !message.content.as_text().trim().is_empty());
             let expects_vision = !vision_disabled && carries_images;
             let (vision_images, vision_resolution_error) = if expects_vision {
                 match crate::vision::resolve_image_urls(&vision_attachments, &self.bot).await {
@@ -8057,17 +8071,18 @@ impl ModelBackend for KoviModelBackend {
             }
             // 这一轮的图片既没被视觉 Provider 处理、也没解析成可用地址时，模型
             // 只被告知"有一条图片"却看不到内容，于是只能写出"这张图我还没看懂"
-            // 这类空话（线上 3 天 12 条，占含图回复的三分之二）。群聊里宁可不
-            // 说话，也不去评价一张自己没看到的图。
+            // 这类空话（线上 3 天 12 条，占含图回复的三分之二）。**只有连文字都
+            // 没有**的群聊回合才沉默：图配文那条照文字答（正文不提图）。
             let blinded_by_missing_vision = group_image_turn_without_vision(
                 message.map(|message| message.conversation_kind),
                 carries_images,
+                carries_text,
                 vision_disabled,
                 vision_resolution_error.is_some(),
             );
             if blinded_by_missing_vision {
                 kovi::log::info!(
-                    "Yunxi Core image turn observed without vision: event_id={} message_id={} conversation_id={} vision_disabled={} resolution_failed={} action=silent",
+                    "Yunxi Core image-only turn observed without vision: event_id={} message_id={} conversation_id={} vision_disabled={} resolution_failed={} action=silent",
                     input.event.id(),
                     message_id_for_log(input),
                     conversation_id_for_log(input),
@@ -15516,18 +15531,42 @@ mod tests {
         assert!(!reply_expected_for_incoming(&hidden));
     }
 
+    /// **看不到图只让"没文字可接"的群聊回合沉默；图配文必须照文字答。**
+    ///
+    /// 09-28 用户口径"图片不知道意思就不回答"：原来这条只看"群里 + 带图 + 看不到"，
+    /// 连对方写了字的图配文一起静默——那正是"她不理我"的形状。
+    ///
+    /// 变异：把 `has_text` 那个 `!` 去掉（`!has_text` → `has_text`）⇒ 第一条断言红；
+    /// 删掉 `&& !has_text` ⇒ 第二条断言红。
     #[test]
-    fn group_image_turn_is_silent_whenever_the_image_is_invisible() {
+    fn group_image_turn_is_silent_only_when_there_is_no_text_to_fall_back_on() {
         use yunxi_core::ConversationKind::{Direct, Group};
-        // 看不到图 → 群聊保持观察。
+        // 只有一张图、又看不到它 → 群聊保持观察（真的没得说）。
         assert!(super::group_image_turn_without_vision(
             Some(Group),
             true,
+            false,
             true,
             false
         ));
         assert!(super::group_image_turn_without_vision(
             Some(Group),
+            true,
+            false,
+            false,
+            true
+        ));
+        // 图配文：看不见图也要照文字答，不许静默。
+        assert!(!super::group_image_turn_without_vision(
+            Some(Group),
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!super::group_image_turn_without_vision(
+            Some(Group),
+            true,
             true,
             false,
             true
@@ -15537,11 +15576,13 @@ mod tests {
             Some(Group),
             true,
             false,
+            false,
             false
         ));
         // 没有图片的消息不受影响。
         assert!(!super::group_image_turn_without_vision(
             Some(Group),
+            false,
             false,
             true,
             true
@@ -15550,12 +15591,13 @@ mod tests {
         assert!(!super::group_image_turn_without_vision(
             Some(Direct),
             true,
+            false,
             true,
             true
         ));
         // 非消息事件（没有会话类型）不适用。
         assert!(!super::group_image_turn_without_vision(
-            None, true, true, true
+            None, true, false, true, true
         ));
     }
 
