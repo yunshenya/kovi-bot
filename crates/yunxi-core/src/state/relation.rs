@@ -254,19 +254,43 @@ const HOSTILE_TENSION_RATE: f32 = 0.2;
 const WARM_TENSION_TARGET: f32 = 0.0;
 const WARM_TENSION_RATE: f32 = 0.12;
 
-/// How fast sustained evidence moves the two durable warmth dimensions.
+/// 证据强度折到长期维度（好感/信任）时的**封顶**——两侧不一样，因为两条通道的
+/// 强度分布不同。
 ///
-/// A warm message at full strength moves affinity by 6% of the remaining
-/// distance and trust by 3%; sustained hostility moves affinity by 4% and trust
-/// by 3% toward the cold end. At one warm message every other day that puts
-/// "clearly likes her" (0.5) about 23 messages away, while a single bad night
-/// costs a well-liked person roughly 0.04 of affinity — real, durable, and
-/// nothing like a verdict. Affinity's 365-day and trust's 730-day half-lives
-/// unwind both directions without a second mechanism.
-const WARM_AFFINITY_RATE: f32 = 0.06;
-const WARM_TRUST_RATE: f32 = 0.03;
-const HOSTILE_AFFINITY_RATE: f32 = 0.04;
-const HOSTILE_TRUST_RATE: f32 = 0.03;
+/// 善意那条从"顺带的好语气"（典型 0.012）横跨到"明确的道谢/道歉/关心"
+/// （0.49，**40 倍**）。线性乘上去只有两种结局：要么日常善意看不见（这正是
+/// 2026-09-28 之前的线上形状——一次 +0.0007，好感的最高值 0.029、123/135 行
+/// 恒为 0），要么一句谢谢吃掉小半个刻度。压到 0.05 之后，一次日常善意 ≈ +0.01、
+/// 一次明确道谢 ≈ +0.04：量级可用，且谁都不能靠一句话刷分。
+///
+/// 恶意那条本来就落在 0.045~0.15 的窄带里（宿主步长 0.15 再乘 call_strength 与
+/// confidence），直接线性乘既保住了"多难听扣多少"的梯度，又不会失控；封顶只用来
+/// 挡住测试与将来的折线里那种 1.0 的极端值。
+const WARM_DURABLE_CEILING: f32 = 0.05;
+const HOSTILE_DURABLE_CEILING: f32 = 0.15;
+
+/// 长期维度每次能走多远（相对"到端点还剩多少距离"的混合率）。
+///
+/// 刻度目标（在好感/信任 ≈ 0 处的一次推动，2026-09-28 重定）：
+///
+/// | 一次事件 | 强度 | 好感 | 信任 |
+/// | --- | --- | --- | --- |
+/// | 日常善意判定 | 0.012 | +0.010 | +0.005 |
+/// | 明确道谢/道歉/关心 | 0.49→0.05 | +0.040 | +0.020 |
+/// | 轻度恶意 | 0.045 | −0.011 | −0.006 |
+/// | 典型恶意 | 0.13 | −0.033 | −0.016 |
+///
+/// 于是三档读点都够得着：**约 30 次日常善意或 8 次道谢**到 0.25（"对这个人是有
+/// 好感的"），**约 9 次典型恶意**到 −0.25（"提不起劲"），信任 0.111（legacy
+/// level 2 那道门）约 25 次日常善意。改刻度之前这三格一次都没触发过：库里
+/// 135 行的好感最高 0.029、张力最高 0.142（门槛 0.35）、自在最高 0.099（门槛 0.5）。
+///
+/// **为什么不改衰减**：好感 365 天、信任 730 天的半衰期说的是"这份关系多久
+/// 忘掉一次"，与"一次证据推多远"是两件事；把它调短会让所有长期刻度一起缩水。
+const WARM_AFFINITY_RATE: f32 = 0.8;
+const WARM_TRUST_RATE: f32 = 0.4;
+const HOSTILE_AFFINITY_RATE: f32 = 0.25;
+const HOSTILE_TRUST_RATE: f32 = 0.125;
 
 /// Map one signed piece of relationship evidence into the relation dimensions
 /// it moves.
@@ -287,13 +311,14 @@ pub fn relation_evidence_nudge(signed_hostility: f32) -> RelationNudge {
     let strength = signed_hostility.clamp(-1.0, 1.0);
     if strength > 0.0 {
         // 不友好：张力上升，好感与信任被压低。
+        let durable = strength.min(HOSTILE_DURABLE_CEILING);
         RelationNudge {
             tension: Some(RelationPull::new(
                 HOSTILE_TENSION_TARGET,
                 HOSTILE_TENSION_RATE * strength,
             )),
-            affinity: Some(RelationPull::new(-1.0, HOSTILE_AFFINITY_RATE * strength)),
-            trust: Some(RelationPull::new(-1.0, HOSTILE_TRUST_RATE * strength)),
+            affinity: Some(RelationPull::new(-1.0, HOSTILE_AFFINITY_RATE * durable)),
+            trust: Some(RelationPull::new(-1.0, HOSTILE_TRUST_RATE * durable)),
         }
     } else {
         // 友好：张力回落，好感与信任被抬高。
@@ -303,8 +328,14 @@ pub fn relation_evidence_nudge(signed_hostility: f32) -> RelationNudge {
                 WARM_TENSION_TARGET,
                 WARM_TENSION_RATE * magnitude,
             )),
-            affinity: Some(RelationPull::new(1.0, WARM_AFFINITY_RATE * magnitude)),
-            trust: Some(RelationPull::new(1.0, WARM_TRUST_RATE * magnitude)),
+            affinity: Some(RelationPull::new(
+                1.0,
+                WARM_AFFINITY_RATE * magnitude.min(WARM_DURABLE_CEILING),
+            )),
+            trust: Some(RelationPull::new(
+                1.0,
+                WARM_TRUST_RATE * magnitude.min(WARM_DURABLE_CEILING),
+            )),
         }
     }
 }
@@ -394,4 +425,127 @@ pub(crate) fn blend_bounded(
     maximum: f32,
 ) -> f32 {
     (current + (target - current) * rate).clamp(minimum, maximum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person() -> PersonId {
+        PersonId::new()
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.002,
+            "实际 {actual}，期望 {expected}"
+        );
+    }
+
+    /// 一次证据推动多远——**刻度表就是契约**，改常量必须同步改这张表。
+    ///
+    /// 线上形状（2026-09-28 之前）：一次日常善意只推 +0.0007，135 行关系里 123 行
+    /// 好感恒为 0，好感的两个读点（0.25 / 0.6）一次都没触发过。重定之后一次日常
+    /// 善意 ≈ +0.01、一次明确道谢 ≈ +0.04、一次典型恶意 ≈ −0.033。
+    ///
+    /// 变异：① 去掉 `WARM_DURABLE_CEILING`（道谢按 0.49 线性算）⇒ 第二条红；
+    /// ② 把 `WARM_AFFINITY_RATE` 改回 0.06 ⇒ 第一条红。
+    #[test]
+    fn durable_steps_match_the_documented_calibration() {
+        let step = |strength: f32| {
+            apply_relation_nudge(
+                RelationState::new(person()),
+                relation_evidence_nudge(strength),
+            )
+        };
+
+        // 日常善意判定（宿主典型强度 0.012）。
+        let warm = step(-0.012);
+        assert_close(warm.affinity, 0.010);
+        assert_close(warm.trust, 0.005);
+
+        // 一次明确道谢（0.49）被长期维度的封顶压到 +0.04，而不是 +0.39。
+        assert_close(step(-0.49).affinity, 0.040);
+
+        // 恶意保持线性：越难听扣得越多。
+        let mild = step(0.045);
+        let typical = step(0.13);
+        assert_close(mild.affinity, -0.011);
+        assert_close(typical.affinity, -0.033);
+        assert!(
+            typical.affinity < mild.affinity,
+            "恶意那条必须保留梯度：轻度 {} vs 典型 {}",
+            mild.affinity,
+            typical.affinity
+        );
+    }
+
+    /// **读点必须够得着**——这才是这次改刻度的目的，也是唯一会被人看见的性质。
+    ///
+    /// 判据用"多少个事件过线"而不是"值等于多少"：值可以调，够不着就是死线。
+    /// 参考量级来自线上真实频率（8 天里 8 次善意判定 / 31 次恶意判定 / 2 次道谢）。
+    ///
+    /// 变异：把 `WARM_AFFINITY_RATE` 改回 0.06 ⇒ 第一条红（30 次日常善意只到 0.11）；
+    /// 把 `HOSTILE_AFFINITY_RATE` 改回 0.04 ⇒ 第三条红（9 次恶意只到 −0.05）。
+    #[test]
+    fn both_directions_reach_the_reader_thresholds_in_a_realistic_number_of_events() {
+        let repeat = |strength: f32, times: usize| {
+            let mut state = RelationState::new(person());
+            for _ in 0..times {
+                state = apply_relation_nudge(state, relation_evidence_nudge(strength));
+            }
+            state
+        };
+
+        // "对这个人是有好感的"（`affinity >= 0.25`）：30 次日常善意以内。
+        let warmed = repeat(-0.012, 30);
+        assert!(
+            warmed.affinity >= 0.25,
+            "30 次日常善意还到不了 0.25（{}）⇒ 读点又是死线",
+            warmed.affinity
+        );
+        assert!(repeat(-0.012, 30 - 1).affinity < 0.25, "边界要贴住，别虚报");
+
+        // 明确道谢更快：8 次以内。
+        assert!(
+            repeat(-0.49, 8).affinity >= 0.25,
+            "8 次道谢还到不了 0.25：{}",
+            repeat(-0.49, 8).affinity
+        );
+
+        // "提不起劲"（`affinity <= -0.25`）：9 次典型恶意以内（线上一个人 8 天 12 次）。
+        let chilled = repeat(0.13, 9);
+        assert!(
+            chilled.affinity <= -0.25,
+            "9 次典型恶意还到不了 -0.25（{}）⇒ 骂她的人永远不掉好感",
+            chilled.affinity
+        );
+
+        // 信任那道 legacy level 2 的门（≈0.111）：25 次日常善意以内。
+        let trusted = repeat(-0.012, 25);
+        assert!(
+            trusted.trust >= 0.111,
+            "25 次日常善意还到不了信任门槛：{}",
+            trusted.trust
+        );
+    }
+
+    /// **一句话不能刷分，也不能翻脸**：单次推动必须远小于最近的读点。
+    ///
+    /// 变异：把两个 `*_DURABLE_CEILING` 删掉（极端强度直接线性算）⇒ 红。
+    #[test]
+    fn a_single_piece_of_evidence_can_never_reach_a_reader_threshold() {
+        for strength in [-1.0_f32, -0.49, -0.15, 0.15, 0.5, 1.0] {
+            let once = apply_relation_nudge(
+                RelationState::new(person()),
+                relation_evidence_nudge(strength),
+            );
+            assert!(
+                once.affinity.abs() <= 0.05,
+                "单条证据推动了 {}（强度 {strength}）——一句话就能刷分或翻脸",
+                once.affinity
+            );
+            assert!(once.affinity.abs() < 0.25, "单条证据不该够到读点");
+        }
+    }
 }
