@@ -1928,11 +1928,13 @@ impl CoreBridge {
         executive
             .set_capability(current_capability.clone())
             .expect("validated Intrinsic capability snapshot must be accepted");
-        if let Some(mut persisted) = super::executive_bootstrap_snapshot() {
+        if let Some(persisted) = super::executive_bootstrap_snapshot() {
             // Health, external availability, and the loaded manifest are
             // startup facts. Never trust a previous process's capability bit.
-            persisted.cognitive_capability = current_capability;
-            if let Err(error) = executive.restore_snapshot(persisted) {
+            // 替换启动事实 = 一次状态变更，版本随之推进——否则这份投影与库里那份
+            // "同版本、不同内容"，落盘会被判成冲突并每秒重试一次
+            // （2026-09-28 线上：换上修好的 intrinsic 包重启后就是这样刷屏的）。
+            if let Err(error) = executive.restore_startup_snapshot(persisted, current_capability) {
                 kovi::log::warn!(
                     "Yunxi Executive bootstrap restore was rejected; starting with clean state: {error}"
                 );

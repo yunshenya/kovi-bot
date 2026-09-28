@@ -716,7 +716,13 @@ impl ExecutiveController {
     /// across any asynchronous boundary.  The persisted representation is
     /// validated before the live state is replaced, so a corrupt row leaves
     /// the current controller untouched and the host can safely discard it.
-    pub fn restore_snapshot(&self, snapshot: ExecutiveSnapshot) -> Result<(), &'static str> {
+    ///
+    /// **不是给宿主用的入口**：宿主一律走 [`Self::restore_startup_snapshot`]
+    /// ——库里那份能力位是上一进程的事实，必须按当前启动事实校正、并相应推进
+    /// 版本。这里保留为 crate 内部的装载原语（`restore_startup_snapshot` 与
+    /// 往返测试共用）；对外不再是公开面，因为公开项必须有生产消费者
+    /// （`scripts/ci-check-wired.sh` 那条门禁）。
+    fn restore_snapshot(&self, snapshot: ExecutiveSnapshot) -> Result<(), &'static str> {
         snapshot.validate()?;
         let now = Utc::now();
         let mut decisions = DecisionRecordStore::new(DecisionRecordRetention {
@@ -753,6 +759,36 @@ impl ExecutiveController {
         state.capability = snapshot.cognitive_capability;
         state.version = snapshot.version.max(1);
         Ok(())
+    }
+
+    /// Restore a persisted snapshot while replacing its capability bits with
+    /// **this process's** startup facts, advancing the version when that
+    /// replacement actually changes the state.
+    ///
+    /// 能力位（健康度、外部可用性、已加载的清单版本）是**启动事实**，上一进程写下
+    /// 的那一份不能信：换模型包、模型掉线或恢复都会让它变。替换之后这份投影与库里
+    /// 那一份就不再是同一个状态，而持久化层对"同版本、不同内容"是**如实报冲突**的
+    /// （防丢更新，见 `PostgresExecutiveStore::save_runtime_snapshot_for_scope`），
+    /// 所以替换必须同时把版本推进一格。
+    ///
+    /// **不推进会怎样**（2026-09-28 线上实测）：把修好的 intrinsic 包装上、重启之后
+    /// capability 由 `unavailable` 变成可用，于是每一次落盘都被判成冲突、**每秒重试
+    /// 一次**（`Yunxi Executive persistence failed: executive state version conflicts
+    /// with the stored version`），一直刷到下一次真实回合把版本推上去为止。
+    /// 那次重启之前 7 天里同样的告警是 0 条——它不是"历史遗留的刷屏"，是开关一拨
+    /// 就现形的边。
+    ///
+    /// 能力位没变的那些重启**不**推进版本：那次重启没有产生新状态，落盘是幂等重存。
+    pub fn restore_startup_snapshot(
+        &self,
+        mut snapshot: ExecutiveSnapshot,
+        capability: crate::model::CognitiveCapabilitySnapshot,
+    ) -> Result<(), &'static str> {
+        if snapshot.cognitive_capability != capability {
+            snapshot.cognitive_capability = capability;
+            bump(&mut snapshot.version);
+        }
+        self.restore_snapshot(snapshot)
     }
 
     /// Clear all in-memory Executive state at a completed data-erasure
@@ -918,6 +954,52 @@ mod tests {
             controller.snapshot().pending_expectations,
             vec![expectation]
         );
+    }
+
+    /// **启动事实换了 ⇔ 版本必须推进一格**，否则落盘永远冲突。
+    ///
+    /// 2026-09-28 线上：把修好的 intrinsic 包装上、重启之后 capability 由
+    /// `unavailable` 变成 `text_available/vision_available`，而库里那一行还是旧事实，
+    /// 于是每一次保存都是"同版本、不同内容"，`Yunxi Executive persistence failed:
+    /// executive state version conflicts with the stored version` **每秒一条**，
+    /// 一直刷到下一次真实回合把版本推上去。判据：替换能力位必须同时 `bump`。
+    ///
+    /// 变异：把 `restore_startup_snapshot` 里那行 `bump(&mut snapshot.version)` 删掉
+    /// ⇒ 第一条断言红（版本没动）；把 `!=` 改成 `==` ⇒ 第二条断言红（没变也推进）。
+    #[test]
+    fn startup_facts_advance_the_version_only_when_they_actually_change() {
+        // 线上那一次的形状：库里是"intrinsic 不可用"，启动事实是"能看能读"。
+        let unavailable = crate::model::CognitiveCapabilitySnapshot::default();
+        let available = crate::model::CognitiveCapabilitySnapshot::intrinsic(
+            crate::model::ModelHealth::Degraded,
+            None,
+            true,
+        );
+        let persisted = ExecutiveSnapshot {
+            cognitive_capability: unavailable.clone(),
+            version: 40,
+            ..Default::default()
+        };
+
+        // 启动事实变了：能力位被替换，版本推进到 41——这样落盘才是"版本更高"。
+        let controller = ExecutiveController::default();
+        controller
+            .restore_startup_snapshot(persisted.clone(), available.clone())
+            .expect("startup snapshot restores");
+        let restored = controller.snapshot();
+        assert_eq!(restored.cognitive_capability, available);
+        assert_eq!(
+            restored.version, 41,
+            "启动事实变了却没推进版本 ⇒ 库里那句 WHERE version < EXCLUDED.version 不成立，保存必冲突"
+        );
+
+        // 启动事实没变：这是幂等重存，版本不许动。
+        let controller = ExecutiveController::default();
+        controller
+            .restore_startup_snapshot(persisted, unavailable.clone())
+            .expect("startup snapshot restores");
+        assert_eq!(controller.snapshot().version, 40);
+        assert_eq!(controller.snapshot().cognitive_capability, unavailable);
     }
 
     #[test]
