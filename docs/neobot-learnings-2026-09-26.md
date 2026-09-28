@@ -622,6 +622,90 @@ journalctl -u kovi-bot.service --since today --no-pager | grep -cE \
    没有硬判据的沉默保护（私聊照发）。要更硬就得在私聊路也接 `repeated_visible_reply`，
    代价是"对方又一次打招呼时她可能什么都不说"——这个取舍得先问用户。
 
+## 再一轮（2026-09-28 晚）：图片"不知道意思就不回答"——根因是线上 intrinsic 包被拒载
+
+### 用户口径与现象
+
+"现在解决图片不知道意思就不回答的这个问题"。线上取证（`journalctl -u kovi-bot`，
+群 641996763 / 687898502，09-28 20:01~20:33）：群友连发十几张图，她一条都没接；同期
+唯一带文字的那张图配文回了句"zhan，那这么拆完之后，两边各管什么呀"；白天另有两条把
+"看不到图"说出口的（11:05「这张图我还没看懂诶，是有什么梗吗」、12:58「云深，这个生化
+危机，我还没看清图里是什么，先别吓我呀」）。
+
+### 根因（三条，按"她为什么看不懂"排序）
+
+| # | 形状 | 证据 |
+| --- | --- | --- |
+| ① | **线上 intrinsic 包被拒载**（真因）：服务器那份 `models/yunxi-intrinsic/minimind-3o/manifest.toml` 是 09-12 装的旧格式、**没有 `role` 声明**，而 `82f7c79a`（09-20）之后"清单的角色声明是加载的唯一来源" ⇒ 整包判不可用。**不只视觉**：`[model.intrinsic] enabled=true` 那部分路由也一直失败退回 DeepSeek | `[Warn] Yunxi Intrinsic asset bundle unavailable: manifest declares no asset for required role \`weights\``；之后每次带图回合 `vision analysis unavailable, degraded to text-only turn: images=1 reason=本地 Intrinsic 视觉分析失败: 模型不支持视觉（supports_vision=false，health=Unavailable）`（09-28 共 4 次） |
+| ② | **看不到图时她把这件事说出口**：降级说明写着"可以自然地承认这张图你还没看清楚"（`379d978d` 那版措辞） | 20:20「我也没看明白」 |
+| ③ | **图配文被一起硬静默**：Core 的 `group_image_turn_without_vision` 只看"群里 + 带图 + 看不到"，没看有没有文字 | `core_model.rs` 原判据；另有"群里未点名的纯图片一律静默" 334 次/3 天——**那条是设计**，用户 09-28 明确选"保持现状" |
+
+判据上的一个反直觉点：`resolve_image_urls` 失败（图片地址取不回来）**7 天 0 次**，
+`图片理解失败` 那条通知同样 0 次。也就是说"看不到图"从来不是下载失败，而是**视觉
+Provider 不可用**——所以任何只盯着"下载失败/超时"的排查都会扑空。
+
+### 线上怎么修的（已生效）
+
+资产没坏：服务器上 11 个文件的 sha256 与仓库 `model-assets/yunxi-intrinsic/minimind-3o-full/manifest.toml`
+**逐条相符**，差的只是那 5 行 `role`。所以修法是"补清单 + 重启"，没换版本、没重下 415MB：
+
+```bash
+d=/home/ubuntu/kovi-bot/models/yunxi-intrinsic/minimind-3o
+cp -p $d/manifest.toml /home/ubuntu/kovi-bot/runtime/manifest.toml.bak-$(date +%Y%m%d-%H%M%S)
+install -m 0644 model-assets/yunxi-intrinsic/minimind-3o-full/manifest.toml $d/manifest.toml
+rm -f /home/ubuntu/kovi-bot/runtime/ready && sudo -n systemctl restart kovi-bot.service
+```
+
+**判据**（下次先看这一行）：启动日志里出现 `Yunxi Intrinsic manifest verified: 11 assets`
+= 好了；出现 `Yunxi Intrinsic asset bundle unavailable: ...` = 还是坏的。重启后 8 秒
+readiness 通过、常驻内存 +约 230MB（服务器可用 1.7GB，安全）；启动自检没报
+`Yunxi Intrinsic startup self-test failed`。
+
+### 代码改了什么（`54709f3d` + `bc325045`，**还没发版**）
+
+- `54709f3d`：`append_unavailable_vision_note` 的降级说明改成"不要猜、不要假装看到过，
+  **更不要在正文里说明自己看不清**，就按对方文字正常回应；只有对方明确问起图里是什么时
+  才如实说这次没能看到"；`group_image_turn_without_vision` 加 `has_text`——只有"只有一张
+  图、又看不到它"的群聊回合才沉默，图配文走正常生成。**未点名的纯图片静默口径没动。**
+- `bc325045`：**顺带修的一个真坑**（这次重启当场触发，必须记）：`bridge.rs` 按设计用本次
+  启动的能力位替换库里那份（"never trust a previous process's capability bit"），但版本
+  没推进；持久化层对"同版本、不同内容"是如实报冲突的 ⇒ **每秒一条**
+  `Executive persistence failed: executive state version conflicts with the stored version`
+  （重启前 7 天 0 条），一直刷到下一次真实回合推版本为止。现在替换启动事实同时
+  `bump` 版本（没变不推），`restore_snapshot` 收回成 crate 内部原语。
+
+### 怎么验的
+
+- **本机实测同一份权重能跑视觉**：`cargo test -p yunxi-core --lib -- --ignored
+  bundled_minimind_vision_smoke_test` 通过（20.7s，峰值 RSS 695MB）——这条排除了"引擎
+  不行"，才敢把结论钉在"清单格式"上。
+- 变异验证（脚本按 AGENTS.md §1.2 的形状）：措辞那条与 `has_text` 各一个变异、executive
+  那条两个变异，**四个全部 RED**，恢复后与基准逐字节一致（`/tmp/mut_vision.py`、
+  `/tmp/mut_exec.py`）。
+- `scripts/ci-local.sh` 13 组全绿（含 fmt/clippy/wired/98 条真库门禁）。
+- `ci-check-wired.sh` 抓到"`fn restore_snapshot` 变成没人引用的公开项"——正是这次入口
+  更换留下的边，撤成私有后基线 93 条不再增长。
+
+### 没验到的（如实）
+
+- **端到端的"她真的看清了这张图"还没有线上读数**：模型清单修好之后还没有人发过图，
+  下一次有人发图时看两行日志即可判读——`vision analysis unavailable` **不再出现**＝视觉
+  在跑；回复正文里出现画面细节＝真的看到了。
+- 代码那两个提交的功能效果（不提图、图配文不静默）要发版之后才有线上读数。
+- 服务器上 intrinsic 文本路由恢复之后**慢不慢**（4 vCPU、`max_new_tokens=256`）还没有
+  读数：看 `Model gateway attempt: purpose=... elapsed_ms=` 里走本地那些回合的耗时。
+
+### 下一次可接着做的
+
+1. 发版后收三样读数：`vision analysis unavailable` 的每日计数（应归零）、含图回合的
+   回复里有没有画面细节、`Executive persistence failed` 是否彻底消失（版本冲突那格）。
+2. 若 intrinsic 文本路由恢复后明显变慢，先量 `elapsed_ms` 再说要不要收紧
+   `[executive] shadow_mode` / `shadow_routing`，别先改提示词。
+3. 仓库里 `bot.conf.toml` 的 `[vision] provider` 仍是 `disabled`（与线上 255 行差异，
+   线上那份是服务器上手工维护的）：这次只改了那句**说错的注释**（"本地 Intrinsic 模型不
+   支持视觉"是假的）。要不要把仓库那份也改成 `intrinsic`，得先定"仓库这份是模板还是
+   生产快照"——留着问用户。
+
 ## 相关材料
 
 - NeoBot 侧分析快照与完整报告在 `/tmp/neobot-analysis/`（临时目录，不随仓库走）；

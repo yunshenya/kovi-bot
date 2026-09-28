@@ -420,8 +420,11 @@ max_report_chars = 3000
 lease_secs = 180
 
 [vision]
-# 本地 Intrinsic 模型不支持视觉，禁用图片分析（不报"截图分析失败"）。
-# 恢复视觉时改回 intrinsic/auto/builtin/mcp。
+# 这份默认给"还没装视觉资产"的机器：禁用图片分析（不解析、不调 Provider、
+# 不报"截图分析失败"）。**Intrinsic 本身是支持视觉的**——只是要先装 full 变体
+# （`./scripts/download-model.sh --variant full`，含 SigLIP2 编码器），
+# 装好后改回 intrinsic/auto/builtin/mcp 即可（生产 2026-09-12 起用 intrinsic；
+# 2026-09-28 本机同权重跑通视觉推理）。
 provider = "disabled"
 mcp_server = ""
 mcp_tool = "analyze_image"
