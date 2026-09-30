@@ -6939,6 +6939,23 @@ fn group_image_turn_without_vision(
         && conversation_kind == Some(ConversationKind::Group)
 }
 
+/// Only a direct/private turn, an explicit host request, or an addressed image-only
+/// group turn may turn a vision miss into visible failure feedback. Addressed text
+/// plus an image deliberately stays on the ordinary text-degradation path.
+fn explicit_image_request(
+    message: Option<&yunxi_core::MessageReceivedEvent>,
+    carries_images: bool,
+    carries_text: bool,
+) -> bool {
+    message.is_some_and(|message| {
+        (message.conversation_kind == ConversationKind::Direct && !carries_text)
+            || (message.conversation_kind == ConversationKind::Group && message.explicit_request)
+            || (carries_images
+                && !carries_text
+                && (message.addressed_to_agent || message.replies_to_agent))
+    })
+}
+
 /// 是否被"明确点名"：结构化 `@` 她本人，或引用回复她。
 ///
 /// 这条判定决定群聊回复节奏走普通间隔还是被点名间隔（见
@@ -8047,7 +8064,8 @@ impl ModelBackend for KoviModelBackend {
             // "看不到图"时还有没有话说（见 `group_image_turn_without_vision`）。
             let carries_text =
                 message.is_some_and(|message| !message.content.as_text().trim().is_empty());
-            let expects_vision = !vision_disabled && carries_images;
+            let explicit_request = explicit_image_request(message, carries_images, carries_text);
+            let mut expects_vision = !vision_disabled && carries_images;
             let (vision_images, vision_resolution_error) = if expects_vision {
                 match crate::vision::resolve_image_urls(&vision_attachments, &self.bot).await {
                     Ok(images) if !images.is_empty() => (images, None),
@@ -8057,6 +8075,13 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 (Vec::new(), None)
             };
+            // A failed vision lookup must not suppress an ordinary text+image turn.
+            // The explicit image path still receives the bounded failure sentence below.
+            let degrade_vision_to_text =
+                vision_resolution_error.is_some() && carries_text && !explicit_request;
+            if degrade_vision_to_text {
+                expects_vision = false;
+            }
             if !is_current(ticket).await {
                 // 这一条就是"被新消息顶替"的出口：等待回复间隔期间来了下一条，
                 // 租约被顶掉，旧回合以沉默收尾——以前它在日志里完全看不见。
@@ -8080,7 +8105,10 @@ impl ModelBackend for KoviModelBackend {
                 vision_disabled,
                 vision_resolution_error.is_some(),
             );
-            if blinded_by_missing_vision {
+            let explicit_image_failure = carries_images
+                && explicit_request
+                && (vision_disabled || vision_resolution_error.is_some());
+            if blinded_by_missing_vision && !explicit_request {
                 kovi::log::info!(
                     "Yunxi Core image-only turn observed without vision: event_id={} message_id={} conversation_id={} vision_disabled={} resolution_failed={} action=silent",
                     input.event.id(),
@@ -8091,6 +8119,16 @@ impl ModelBackend for KoviModelBackend {
                 );
                 crate::model::finish(ticket).await;
                 return Ok(DecisionPlan::silent());
+            }
+            if explicit_image_failure {
+                kovi::log::info!(
+                    "Yunxi Core explicit image request unavailable: event_id={} message_id={} conversation_id={} vision_disabled={} resolution_failed={} action=reply_failure",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                    vision_disabled,
+                    vision_resolution_error.is_some(),
+                );
             }
             // 这一轮在群聊里占用的"可见回复"名额。预留是乐观的（生成之前
             // 先占位），所以拿到 token 之后，回合结束时若确实没有可见正文
@@ -8656,7 +8694,12 @@ impl ModelBackend for KoviModelBackend {
             // (kept outside the conditional so the intent registration below
             // can see them even when the Strong branch returned a fallback).
             let mut native_tool_calls: Vec<NativeToolCall> = Vec::new();
-            let (response_content, fallback_response) = if plain_batch_plan.is_some() {
+            let (response_content, fallback_response) = if explicit_image_failure {
+                (
+                    crate::model::utils::VISION_FAILURE_USER_MESSAGE.to_string(),
+                    true,
+                )
+            } else if plain_batch_plan.is_some() {
                 intrinsic_response = true;
                 (String::new(), false)
             } else if plain_batch_failed {
@@ -8682,6 +8725,11 @@ impl ModelBackend for KoviModelBackend {
                 {
                     intrinsic_response = true;
                     (content, false)
+                } else if expects_vision && explicit_request {
+                    (
+                        crate::model::utils::VISION_FAILURE_USER_MESSAGE.to_string(),
+                        true,
+                    )
                 } else if let Some(content) =
                     deterministic_route_fallback(input, expects_vision, tool_intent)
                 {
@@ -8704,7 +8752,9 @@ impl ModelBackend for KoviModelBackend {
                     ));
                 };
                 (content, true)
-            } else if let Some(error) = vision_resolution_error {
+            } else if let Some(error) = vision_resolution_error
+                && !degrade_vision_to_text
+            {
                 kovi::log::warn!(
                     "Yunxi Core vision input unavailable: event_id={} message_id={} conversation_id={} reason={error} action=silent_wait",
                     input.event.id(),
@@ -15598,6 +15648,49 @@ mod tests {
         // 非消息事件（没有会话类型）不适用。
         assert!(!super::group_image_turn_without_vision(
             None, true, false, true, true
+        ));
+    }
+
+    #[test]
+    fn explicit_image_requests_are_visible_but_ambient_group_images_are_not() {
+        let direct = message_input(PersonId::new(), true);
+        let WorldEventKind::MessageReceived(direct_message) = direct.event.kind() else {
+            panic!("测试输入必须是消息事件");
+        };
+        assert!(super::explicit_image_request(
+            Some(direct_message),
+            true,
+            false
+        ));
+        assert!(!super::explicit_image_request(
+            Some(direct_message),
+            true,
+            true
+        ));
+
+        let addressed = group_message_input_with_flags(true, false, false, true, false);
+        let WorldEventKind::MessageReceived(addressed_message) = addressed.event.kind() else {
+            panic!("测试输入必须是消息事件");
+        };
+        assert!(super::explicit_image_request(
+            Some(addressed_message),
+            true,
+            false
+        ));
+        assert!(!super::explicit_image_request(
+            Some(addressed_message),
+            true,
+            true
+        ));
+
+        let ambient = group_message_input(false);
+        let WorldEventKind::MessageReceived(ambient_message) = ambient.event.kind() else {
+            panic!("测试输入必须是消息事件");
+        };
+        assert!(!super::explicit_image_request(
+            Some(ambient_message),
+            true,
+            false
         ));
     }
 

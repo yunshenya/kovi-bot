@@ -2233,6 +2233,9 @@ fn empty_reply_notice(context: &str, count: u32, preview: &str) -> String {
     )
 }
 
+pub(crate) const VISION_FAILURE_USER_MESSAGE: &str =
+    "这张图我这边暂时没读出来，别让我瞎猜。你可以再发一次，或者告诉我想看哪一部分。";
+
 pub(crate) async fn report_vision_failure(
     bot: &RuntimeBot,
     context: &str,

@@ -12,7 +12,7 @@ use crate::model::conversation_coordinator::{
 };
 use crate::model::conversation_state::{ConversationDecision, GroupConversationState};
 use crate::model::interrupt::{
-    ReplyScope, ReplyTicket, clear_reply_state_locked, is_active, scope_mutex,
+    ReplyScope, ReplyTicket, clear_reply_state_locked, is_active, is_current, scope_mutex,
 };
 use crate::model::recall::{
     clear_reply_scope_locked, has_recalled_messages, is_recent_bot_message,
@@ -1041,6 +1041,10 @@ pub(crate) async fn group_message_event_after_ingress(
     } else {
         model_message
     };
+    let explicit_vision_request = batch_vision_requested
+        || pending_image_request
+        || (addressed_to_bot && message.trim().is_empty());
+    let group_paused = is_group_paused(group_id).await;
     let vision_images = if vision_requested {
         match resolve_image_urls(&images, &bot).await {
             Ok(images) if !images.is_empty() => images,
@@ -1052,6 +1056,19 @@ pub(crate) async fn group_message_event_after_ingress(
                     "未解析到可用图片地址",
                 )
                 .await;
+                if explicit_vision_request
+                    && is_current(ingress).await
+                    && !has_recalled_messages(reply_scope, &source_message_ids).await
+                    && (!group_paused || sender_is_admin)
+                {
+                    let _ = send_group_direct_response(
+                        &bot,
+                        group_id,
+                        initial_admission,
+                        crate::model::utils::VISION_FAILURE_USER_MESSAGE,
+                    )
+                    .await;
+                }
                 return;
             }
             Err(error) => {
@@ -1062,6 +1079,19 @@ pub(crate) async fn group_message_event_after_ingress(
                     &error.to_string(),
                 )
                 .await;
+                if explicit_vision_request
+                    && is_current(ingress).await
+                    && !has_recalled_messages(reply_scope, &source_message_ids).await
+                    && (!group_paused || sender_is_admin)
+                {
+                    let _ = send_group_direct_response(
+                        &bot,
+                        group_id,
+                        initial_admission,
+                        crate::model::utils::VISION_FAILURE_USER_MESSAGE,
+                    )
+                    .await;
+                }
                 return;
             }
         }
@@ -1074,7 +1104,6 @@ pub(crate) async fn group_message_event_after_ingress(
             .await;
     }
     // 被点名时始终处理；未点名消息仅由本地节流器偶尔抽样，不逐条调用模型。
-    let group_paused = is_group_paused(group_id).await;
     let explicit_sticker_teaching =
         sender_is_admin && sticker_teaching_message.is_some() && !message.trim().is_empty();
     // 暂停期间管理员仍然保留一次模型回合：工具链在 group_paused 下只会静默

@@ -142,6 +142,7 @@ const MAX_ROUTED_VISION_IMAGES: usize = 4;
 const MAX_VISION_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TOTAL_VISION_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 static TEMP_IMAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+mod analysis_cache;
 
 #[derive(Debug, Clone)]
 pub(crate) struct VisionRouter {
@@ -151,6 +152,35 @@ pub(crate) struct VisionRouter {
 impl VisionRouter {
     pub(crate) fn from_config(config: VisionConfig) -> Self {
         Self { config }
+    }
+
+    fn cache_provider_identity(&self) -> Option<String> {
+        if self.config.provider() == "mcp"
+            || (self.config.provider() == "auto" && !self.config.mcp_server().is_empty())
+        {
+            // MCP must authenticate and revalidate the current ReplyTicket on every call.
+            return None;
+        }
+        let builtin_url = std::env::var("VISION_API_URL").unwrap_or_default();
+        let builtin_model = std::env::var("VISION_MODEL_NAME").unwrap_or_default();
+        let intrinsic = crate::yunxi::intrinsic_runtime::get().map_or_else(
+            || "intrinsic:none".to_string(),
+            |runtime| {
+                format!(
+                    "intrinsic:version={:?}:health={:?}:config={:?}",
+                    runtime.version(),
+                    runtime.health(),
+                    runtime.runtime().config(),
+                )
+            },
+        );
+        Some(format!(
+            "provider={}:timeout={}:mcp_server={}:mcp_tool={}:builtin_url={builtin_url}:builtin_model={builtin_model}:{intrinsic}",
+            self.config.provider(),
+            self.config.timeout_secs(),
+            self.config.mcp_server(),
+            self.config.mcp_tool(),
+        ))
     }
 
     pub(crate) async fn analyze(
@@ -177,12 +207,28 @@ impl VisionRouter {
             question.chars().take(MAX_VISION_QUESTION_CHARS).collect()
         };
 
-        kovi::tokio::time::timeout(
-            Duration::from_secs(self.config.timeout_secs()),
-            self.analyze_provider(images, &question, reply_ticket),
-        )
-        .await
-        .map_err(|_| anyhow!("视觉 Provider 调用超时"))?
+        let analysis = || self.analyze_provider(images, &question, reply_ticket);
+        let provider = async {
+            let Some(reply_ticket) = reply_ticket else {
+                return analysis().await;
+            };
+            let Some(provider_identity) = self.cache_provider_identity() else {
+                return analysis().await;
+            };
+            let Some(key) = analysis_cache::key(
+                reply_ticket.scope(),
+                reply_ticket.scope_epoch(),
+                images,
+                &question,
+                provider_identity.as_bytes(),
+            ) else {
+                return analysis().await;
+            };
+            analysis_cache::CACHE.get_or_analyze(key, analysis).await
+        };
+        kovi::tokio::time::timeout(Duration::from_secs(self.config.timeout_secs()), provider)
+            .await
+            .map_err(|_| anyhow!("视觉 Provider 调用超时"))?
     }
 
     async fn analyze_provider(

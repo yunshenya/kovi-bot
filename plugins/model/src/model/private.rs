@@ -8,7 +8,7 @@ use crate::model::conversation_coordinator::{
 };
 use crate::model::group::WindowDrainWait;
 use crate::model::interrupt::{
-    ReplyScope, ReplyTicket, clear_reply_state_locked, is_active, scope_mutex,
+    ReplyScope, ReplyTicket, clear_reply_state_locked, is_active, is_current, scope_mutex,
 };
 use crate::model::recall::{
     clear_reply_scope_locked, has_recalled_messages, is_recent_bot_message,
@@ -789,6 +789,8 @@ pub(crate) async fn private_message_event_after_ingress(
     } else {
         model_message
     };
+    let explicit_vision_request =
+        vision_command || pending_image_request || message.trim().is_empty();
     let vision_images = if vision_requested {
         match resolve_image_urls(&images, &bot).await {
             Ok(images) if !images.is_empty() => images,
@@ -800,6 +802,18 @@ pub(crate) async fn private_message_event_after_ingress(
                     "未解析到可用图片地址",
                 )
                 .await;
+                if explicit_vision_request
+                    && is_current(ingress).await
+                    && !has_recalled_messages(reply_scope, &source_message_ids).await
+                {
+                    let _ = send_private_direct_response(
+                        &bot,
+                        user_id,
+                        initial_admission,
+                        crate::model::utils::VISION_FAILURE_USER_MESSAGE,
+                    )
+                    .await;
+                }
                 return;
             }
             Err(error) => {
@@ -810,6 +824,18 @@ pub(crate) async fn private_message_event_after_ingress(
                     &error.to_string(),
                 )
                 .await;
+                if explicit_vision_request
+                    && is_current(ingress).await
+                    && !has_recalled_messages(reply_scope, &source_message_ids).await
+                {
+                    let _ = send_private_direct_response(
+                        &bot,
+                        user_id,
+                        initial_admission,
+                        crate::model::utils::VISION_FAILURE_USER_MESSAGE,
+                    )
+                    .await;
+                }
                 return;
             }
         }
