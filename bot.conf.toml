@@ -132,21 +132,20 @@ promote_shadow_candidates = "off"
 # 影响。名额是乐观预留的，回合最终没发出可见消息会立刻归还。
 # 2026-09-14 实测：一场正常来回 50 秒就把 4 条打满，之后 600 秒内连被点名的
 # 消息都会被静默；抬到 10，防刷屏仍由 reply_gap 与逐回合限流承担。
-# 2026-09-27 从 90 抬到 150：这是**未点名**主动开口的下限（点名走 20 秒那一档，
+# 2026-09-27 从 90 抬到 150：这是**未点名**主动开口的下限（点名走 5 秒那一档，
 # 不受影响），配合 continuation_reply_gap_secs=120，活跃时段她的主动发言大约
 # 每 2~3 分钟一条，而不是每条群消息都接一句。
 reply_gap_secs = 150
 # 被明确点名/被引用的消息用更短的等待：直接提问不该因为“刚回过别人”
-# 被静默丢掉。频率上限与普通通道一致，取值必须 ≤ reply_gap_secs。
-addressed_reply_gap_secs = 20
+# 被静默丢掉。仍保留独立频率上限，避免把明确点名变成无限刷屏通道。
+addressed_reply_gap_secs = 5
 reply_rate_window_secs = 600
 reply_rate_limit = 10
 # 点名与未点名**分开记账**：未点名接话每 reply_rate_window_secs 内最多
 # reply_rate_limit 条，点名她（结构化 @ / 正文点名 / 引用）另有一份更宽的额度
-# addressed_reply_rate_limit 条，两者都受后者封顶。为什么分开：2026-09-14 晚上
-# 一场热闹的来回里她五分钟就把 10 条用光，之后整段窗口对谁都不说话——而丢掉的
-# 恰恰是直接点名她的消息。点名刷屏另有 should_suppress_direct_trigger 防着。
-addressed_reply_rate_limit = 20
+# addressed_reply_rate_limit 条，两者都受后者封顶。点名刷屏另有
+# should_suppress_direct_trigger 防着；30 条/10 分钟仍是明确的硬上限。
+addressed_reply_rate_limit = 30
 
 [memory]
 # 数据库连接池：全进程共用。
@@ -420,12 +419,9 @@ max_report_chars = 3000
 lease_secs = 180
 
 [vision]
-# 这份默认给"还没装视觉资产"的机器：禁用图片分析（不解析、不调 Provider、
-# 不报"截图分析失败"）。**Intrinsic 本身是支持视觉的**——只是要先装 full 变体
-# （`./scripts/download-model.sh --variant full`，含 SigLIP2 编码器），
-# 装好后改回 intrinsic/auto/builtin/mcp 即可（生产 2026-09-12 起用 intrinsic；
-# 2026-09-28 本机同权重跑通视觉推理）。
-provider = "disabled"
+# 本仓库已包含 Intrinsic full 变体的视觉编码器（vision/model.safetensors），
+# 默认直接启用本地视觉链；无可用资产时启动自检会把它降为不可用并保留失败日志。
+provider = "intrinsic"
 mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
