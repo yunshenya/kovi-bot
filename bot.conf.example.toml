@@ -83,8 +83,9 @@ autonomous_conversation_cooldown_secs = 8
 # 群里没人说话时直接停在 Wait，不再自己把话接下去。
 autonomous_conversation_group_idle_secs = 45
 autonomous_conversation_group_cooldown_secs = 15
-# Legacy compatibility field; retained for config compatibility, not read by the loop.
-autonomous_conversation_group_max_turns = 1
+# （已废弃）旧版 autonomous_conversation_group_max_turns **不再被读取**：群聊与私聊
+# 共用下面的 autonomous_conversation_max_turns。旧配置里留着它只为兼容解析，新配置
+# 不必写——写了也不会生效，别按它推断"群聊另有上限"。
 # 单条入站消息之后最多连续多少次自主续聊（新入站会归零计数，私聊与群聊通用）。
 # 这是防止"一直想说话"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。
 autonomous_conversation_max_turns = 2

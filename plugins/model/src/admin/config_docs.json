@@ -339,8 +339,7 @@
       "hint": "群聊自主续聊更克制：等待更久，由宿主状态机根据公共语境决定是否继续； 群里没人说话时直接停在 Wait，不再自己把话接下去。"
     },
     "proactive.autonomous_conversation_group_max_turns": {
-      "doc": "旧版群聊自主续聊上限。保留用于配置反序列化兼容，当前自主会话 不再读取这个字段，是否继续完全由模型语义与 `autonomous_conversation_max_turns` 共同决定。",
-      "hint": "Legacy compatibility field; retained for config compatibility, not read by the loop."
+      "doc": "旧版群聊自主续聊上限。保留用于配置反序列化兼容，当前自主会话 不再读取这个字段，是否继续完全由模型语义与 `autonomous_conversation_max_turns` 共同决定。"
     },
     "proactive.autonomous_conversation_idle_secs": {
       "doc": "用户回复后，进入自主续聊前至少等待的时间（秒）。",
@@ -348,7 +347,7 @@
     },
     "proactive.autonomous_conversation_max_turns": {
       "doc": "单条入站消息之后，最多允许连续多少次自主续聊会话。新的入站会把计数 归零，因此它约束的是\"一次想接话的高潮\"，不会在用户再次说话后禁用主动。 默认 6；设为 0 会被校验拒绝。旧版 `autonomous_conversation_group_max_turns` 已不再被读取，本字段取代它并同时作用于私聊与群聊。",
-      "hint": "单条入站消息之后最多连续多少次自主续聊（新入站会归零计数，私聊与群聊通用）。 这是防止\"一直想说话\"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。"
+      "hint": "（已废弃）旧版 autonomous_conversation_group_max_turns **不再被读取**：群聊与私聊 共用下面的 autonomous_conversation_max_turns。旧配置里留着它只为兼容解析，新配置 不必写——写了也不会生效，别按它推断\"群聊另有上限\"。 单条入站消息之后最多连续多少次自主续聊（新入站会归零计数，私聊与群聊通用）。 这是防止\"一直想说话\"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。"
     },
     "proactive.call_motives": {
       "doc": "哪些主动理由可以用**电话**打出去（取值见 `ProactiveMotive`：`check_in`、 `follow_up`、`share`、`react`、`curiosity`）。留空 = 从不主动打电话。 默认只放 `check_in`：那个动机是\"担心他最近怎么样\"，打电话是贴切的；其余 （分享、好奇、回应、跟进）一条消息就够。 为什么按动机白名单、而不是让模型在生成话题时自己挑媒介：这条路是**定时器** 触发的，而人已经不在对话里了。让一个纯文本生成步决定\"要不要响他手机\"，判错 收不回来；动机则是 Core 已经算好、可审计的结构化输入。真要放开/收紧，改配置 即可，不必碰提示词。",

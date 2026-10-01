@@ -265,13 +265,15 @@ pub(crate) fn take_due_wake_requests(now: DateTime<Utc>, limit: usize) -> Vec<Wa
     due
 }
 
-/// Reinsert a failed wake with the same bounded retry schedule used by normal
-/// autonomous claims. Returning false means the request has exhausted its
-/// retry budget or expired and must not be retried again.
+/// Reinsert a failed wake with the same bounded backoff used by normal
+/// autonomous claims. A thought wake is an internal intention, so a transient
+/// routing/readings failure must not erase it after an arbitrary attempt count:
+/// retry until its explicit one-hour `expires_at`, then drop it. The backoff is
+/// capped, so this is bounded in time and cannot become a hot loop.
 pub(crate) fn retry_wake_request(mut request: WakeRequest) -> bool {
     let now = Utc::now();
     request.attempts = request.attempts.saturating_add(1);
-    if request.attempts >= MAX_TRANSIENT_FAILURE_RETRIES || request.is_expired_at(now) {
+    if request.is_expired_at(now) {
         return false;
     }
     let exponent = u32::from(request.attempts.saturating_sub(1)).min(6);
@@ -1212,6 +1214,71 @@ mod tests {
         clear();
     }
 
+    /// **读数缺失是退避重试，不是把这一轮结案成 Wait。**
+    ///
+    /// `skip_unjudgeable_tick` 走 `retry_claim_token` 后，生命周期仍保留原来的
+    /// ambient-opening / Continue 意义：退避结束就能重新认领。把它改回
+    /// `finish_claim_token(... Wait)` 会让这一波被 `ambient_opening_spent` 吃掉，
+    /// 或把私聊的 Continue 改成 Wait；这条同时覆盖两种入口。
+    #[test]
+    fn retrying_an_unjudgeable_tick_preserves_the_original_intent() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        let config = ProactiveConfig::default();
+        let now = Utc::now();
+
+        // 群聊：旁听动静的自主开口认领后读数失败，退避结束仍能重试。
+        clear();
+        let group_id = ConversationId::new();
+        observe_group_activity(group_id, now - Duration::minutes(5));
+        let group_claim = claim_due_with_context(&config, now).expect("group claim");
+        retry_claim_token(group_claim.conversation_id, group_claim.token);
+        {
+            let mut registry = REGISTRY.lock().expect("registry lock");
+            registry
+                .entries
+                .get_mut(&group_id)
+                .expect("group entry")
+                .retry_after = Some(Instant::now() - StdDuration::from_secs(1));
+        }
+        assert_eq!(
+            claim_due_with_context(&config, now).map(|claim| claim.conversation_id),
+            Some(group_id),
+            "retry must not spend the ambient burst"
+        );
+
+        // 私聊：模型已经选择 Continue，读数失败后不能被改写成永久 Wait。
+        clear();
+        let direct_id = ConversationId::new();
+        observe_inbound(
+            direct_id,
+            ConversationKind::Direct,
+            now - Duration::minutes(5),
+            true,
+        );
+        record_outbound_with_directive(
+            direct_id,
+            now - Duration::minutes(4),
+            Some(ConversationTurnDirective::Continue),
+            Some(&config),
+        );
+        let direct_claim = claim_due_with_context(&config, now).expect("direct claim");
+        retry_claim_token(direct_claim.conversation_id, direct_claim.token);
+        {
+            let mut registry = REGISTRY.lock().expect("registry lock");
+            registry
+                .entries
+                .get_mut(&direct_id)
+                .expect("direct entry")
+                .retry_after = Some(Instant::now() - StdDuration::from_secs(1));
+        }
+        assert_eq!(
+            claim_due_with_context(&config, now).map(|claim| claim.conversation_id),
+            Some(direct_id),
+            "retry must preserve an explicit Continue"
+        );
+        clear();
+    }
+
     #[test]
     fn model_continue_schedules_after_normal_reply_cooldown() {
         let _guard = TEST_LOCK.lock().expect("test lock");
@@ -1510,8 +1577,16 @@ mod tests {
         clear();
     }
 
+    /// **一条念头唤醒的寿命由它自己的 `expires_at` 决定，不由尝试次数决定。**
+    ///
+    /// 上一版用 `attempts >= 6` 把它丢掉：读数/路由持续故障约 155 秒之后，
+    /// Core 自己想出来的那件事就被静默确认并遗忘了，而它可能还完全成立。
+    /// 现在改成退避**重试到过期为止**（`expires_at` 是 Core 给的 1 小时），
+    /// 退避上限 300 秒，所以"活得久"与"不打爆调度"同时成立。
+    ///
+    /// 两半都要：前半证明它**不会**因为次数被丢，后半证明它**仍然会**过期。
     #[test]
-    fn unrouteable_wake_retries_only_within_the_bounded_budget() {
+    fn a_thought_wake_survives_transient_failures_until_it_expires() {
         let _guard = TEST_LOCK.lock().expect("test lock");
         clear();
         let now = Utc::now();
@@ -1521,19 +1596,24 @@ mod tests {
             .pop()
             .expect("wake should leave the host queue");
 
-        for attempt in 1..=MAX_TRANSIENT_FAILURE_RETRIES {
-            let retried = retry_wake_request(request.clone());
-            if attempt == MAX_TRANSIENT_FAILURE_RETRIES {
-                assert!(!retried);
-                break;
-            }
-            assert!(retried);
+        // 远比旧的 6 次上限多：每一次都该被重新排队。
+        let beyond_old_cap = usize::from(MAX_TRANSIENT_FAILURE_RETRIES) + 4;
+        for attempt in 1..=beyond_old_cap {
+            assert!(
+                retry_wake_request(request.clone()),
+                "第 {attempt} 次重试仍然有效——念头不该因为次数被丢掉"
+            );
             {
                 let mut registry = REGISTRY.lock().expect("registry lock");
                 let pending = registry
                     .pending_wakes
                     .get_mut(&request.dedupe_key)
                     .expect("retry should be queued");
+                // 退避必须封顶：再多次重试也不能退化成热循环。
+                assert!(
+                    pending.retry_after <= Instant::now() + StdDuration::from_secs(301),
+                    "退避必须被 300 秒上限封住"
+                );
                 pending.retry_after = Instant::now()
                     .checked_sub(StdDuration::from_secs(1))
                     .expect("one second should fit in Instant");
@@ -1541,14 +1621,15 @@ mod tests {
             request = take_due_wake_requests(now, 1)
                 .pop()
                 .expect("backoff should be consumable after the test clock advances");
-            assert_eq!(request.attempts, attempt);
+            assert_eq!(request.attempts as usize, attempt);
         }
+
+        // 过期之后必须放手：它不该被无限重试下去。
+        let mut expired = request.clone();
+        expired.expires_at = Utc::now() - Duration::seconds(1);
         assert!(
-            REGISTRY
-                .lock()
-                .expect("registry lock")
-                .pending_wakes
-                .is_empty()
+            !retry_wake_request(expired),
+            "过期的念头唤醒必须被丢弃，否则它会永远占着队列"
         );
         clear();
     }

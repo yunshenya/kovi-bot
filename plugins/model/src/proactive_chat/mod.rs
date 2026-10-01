@@ -130,6 +130,28 @@ static PENDING_REACH_OUTS: LazyLock<Mutex<HashMap<EventId, PendingReachOut>>> =
 /// 登记的条数上限。远大于"同时可能在飞"的主动接触数量。
 const MAX_PENDING_REACH_OUTS: usize = 64;
 
+/// **读数取不到就跳过这一轮，并按瞬时故障退避重试。**
+///
+/// 为什么不发一件空读数的 tick：见 `ProactiveChatManager::run_autonomous_conversation_tick`
+/// 里那段说明——Core 拿到空读数会绕过表达闸门。
+///
+/// 这里**不能**用 `finish_claim_token(... Wait)`：那会把本轮写成"已经决定等待"，
+/// 群聊因此吃掉本波的唯一开口机会（`ambient_opening_spent` 要等 90 秒后的新一波
+/// 才清），私聊还会把模型已经选好的 `Continue` 永久改成 `Wait`。读数缺失是身份映射 /
+/// 记忆查询 / 投影的**瞬时**故障，所以走与提交失败相同的 `retry_claim_token`：
+/// 释放租约、退避、下一次调度再取读数；连续失败则挂起，直到新的入站重新激活会话。
+///
+/// 放在模块层而不是 `impl` 上，是因为它**不用 `self`**；这样它对测试直接可见，
+/// "跳过之后这一波还能不能再认领"才有一条真能失败的用例（见 `mod tests`）。
+fn skip_unjudgeable_tick(claim: &yunxi::autonomous::AutonomousConversationClaim, reason: &str) {
+    kovi::log::info!(
+        "Yunxi autonomous conversation tick skipped without readings: conversation_id={} kind={:?} reason={reason}",
+        claim.conversation_id,
+        claim.conversation_kind,
+    );
+    yunxi::autonomous::retry_claim_token(claim.conversation_id, claim.token);
+}
+
 fn remember_pending_reach_out(event_id: EventId, pending: PendingReachOut) {
     let Ok(mut pending_map) = PENDING_REACH_OUTS.lock() else {
         return;
@@ -504,26 +526,18 @@ impl ProactiveChatManager {
         let readings = match claim.conversation_kind {
             ConversationKind::Group => {
                 let Some(group_id) = proactive_group_id(claim.conversation_id).await else {
-                    self.skip_unjudgeable_tick(&claim, "group_id_unresolved", proactive_config);
+                    skip_unjudgeable_tick(&claim, "group_id_unresolved");
                     return;
                 };
                 let Some((_, readings)) = self.group_readings_for(group_id).await else {
-                    self.skip_unjudgeable_tick(
-                        &claim,
-                        "group_readings_unavailable",
-                        proactive_config,
-                    );
+                    skip_unjudgeable_tick(&claim, "group_readings_unavailable");
                     return;
                 };
                 readings
             }
             ConversationKind::Direct | ConversationKind::System => {
                 let Some(readings) = self.tick_readings(claim.person_id).await else {
-                    self.skip_unjudgeable_tick(
-                        &claim,
-                        "direct_readings_unavailable",
-                        proactive_config,
-                    );
+                    skip_unjudgeable_tick(&claim, "direct_readings_unavailable");
                     return;
                 };
                 readings
@@ -566,41 +580,6 @@ impl ProactiveChatManager {
                 );
             }
         }
-    }
-
-    /// **读数取不到就跳过这一轮**，并把租约按 `Wait` 结算。
-    ///
-    /// 为什么不发一件空读数的 tick：见 `run_autonomous_conversation_tick` 里那段
-    /// 说明——Core 拿到空读数会绕过表达闸门。
-    ///
-    /// 结算这一步是**必须的**（认领过就必须结算，否则这段会话要等租约被
-    /// `recover_stale_claims` 回收才重新可调度），但要如实说明它的**验法边界**：
-    /// 这个接缝上验不了"租约真的还回来了"——`claim_due_with_context` 每次都先跑
-    /// `recover_stale_claims`，而它按**墙钟**判过期（180 秒），用例里几毫秒就过去了，
-    /// 于是故意不结算也照样放行（实测过）。它的正确性靠这里的调用，以及
-    /// `finish_claim_token` 自己的用例。
-    ///
-    /// 结算成 `Wait` 而不是 `End`：这一轮开不了口是**读数这一侧**的临时故障
-    /// （身份映射还没建好、投影失败），下一个检查周期该照常再试。
-    fn skip_unjudgeable_tick(
-        &self,
-        claim: &yunxi::autonomous::AutonomousConversationClaim,
-        reason: &str,
-        proactive_config: &crate::config::ProactiveConfig,
-    ) {
-        kovi::log::info!(
-            "Yunxi autonomous conversation tick skipped without readings: conversation_id={} kind={:?} reason={reason}",
-            claim.conversation_id,
-            claim.conversation_kind,
-        );
-        yunxi::autonomous::finish_claim_token(
-            claim.conversation_id,
-            claim.token,
-            chrono::Utc::now(),
-            false,
-            ConversationTurnDirective::Wait,
-            proactive_config,
-        );
     }
 
     async fn run_wake_requests(
@@ -1548,9 +1527,52 @@ mod tests {
 
     use super::{
         MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
-        ReachOutLanding, reach_out_delivery, remember_pending_reach_out, take_pending_reach_out,
+        ReachOutLanding, reach_out_delivery, remember_pending_reach_out, skip_unjudgeable_tick,
+        take_pending_reach_out,
     };
     use yunxi_core::{EventId, PersonId};
+
+    /// **读数取不到时，这一轮必须是"退避重试"，不是"结案成等待"。**
+    ///
+    /// 这条直接调生产那个函数（它不用 `self`，所以测得进去），钉住的是**调用本身**：
+    /// 把它换回 `finish_claim_token(... Wait)`，群聊那一波会被 `ambient_opening_spent`
+    /// 吃掉、90 秒内不再有机会，私聊则会把 `Continue` 永久改写成 `Wait`——
+    /// 两种都会让"读数这一侧抖了一下"变成"她自己决定不说话了"。
+    ///
+    /// 为什么值得一条专门的用例：这个接缝上"租约还回来了"本身观察不到
+    /// （`claim_due_with_context` 每次都先跑按墙钟判过期的 `recover_stale_claims`，
+    /// 用例里几毫秒就过去了），所以只能钉**结算方式**这一层。
+    #[test]
+    fn a_skipped_tick_retries_instead_of_settling_as_wait() {
+        use crate::yunxi::autonomous;
+        use yunxi_core::ConversationId;
+
+        let _guard = autonomous::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        autonomous::clear_registry();
+
+        let now = chrono::Utc::now();
+        let config = crate::config::ProactiveConfig::default();
+        let conversation_id = ConversationId::new();
+
+        // 一波群聊动静换来一次开口，宿主把它认领下来。
+        autonomous::observe_group_activity(conversation_id, now - chrono::Duration::minutes(5));
+        let claim = autonomous::claim_due_with_context(&config, now).expect("群聊开口该被认领");
+
+        // 读数取不到 ⇒ 走的就是这一条。
+        skip_unjudgeable_tick(&claim, "test_readings_unavailable");
+
+        // 退避结束、且**同一波**仍然能再认领一次：这正是 `retry` 与 `Wait` 的区别。
+        autonomous::make_retry_due_for_test(conversation_id);
+        assert_eq!(
+            autonomous::claim_due_with_context(&config, now).map(|claim| claim.conversation_id),
+            Some(conversation_id),
+            "跳过必须是退避重试；结案成 Wait 会把这一波唯一的开口机会吃掉"
+        );
+
+        autonomous::clear_registry();
+    }
 
     /// **两种落点的"算不算试过了"，判据不同，而且各自都对。**
     ///
