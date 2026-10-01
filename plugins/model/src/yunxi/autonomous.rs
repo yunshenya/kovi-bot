@@ -1118,6 +1118,50 @@ mod tests {
         clear();
     }
 
+    /// **生产的入站配对，按它真实的顺序走一遍。**
+    ///
+    /// `bridge.rs` 在一条群消息被 Core 接纳之后**连着**调两个函数：
+    /// `observe_group_activity`（给这一波动静留痕）紧跟
+    /// `observe_inbound_from_person(..., eligible: false)`（未点名的群消息不激活自主）。
+    /// 上面那条用例只调了前者，所以"这一对合起来"从没被跑过。
+    ///
+    /// **这条能证什么、不能证什么（实测校准过，别照直觉写注释）：**
+    ///
+    /// - **能证**：生产那一对调用之后，这一波动静确实换来一次可认领的开口。
+    ///   这是此前没有任何网盖住的一格。
+    /// - **不能证**"顺序不能反"、也不能证"ineligible 分支的早退不能删"。两种变异
+    ///   我都试过，这条用例**都照样绿**：`eligible: false` 时那个函数在
+    ///   `cancel_pending_wakes` 之后就早退，根本不碰 lifecycle；而把早退删掉，
+    ///   `observe_inbound_activity` 也只会把 `last_inbound_at` 取 max、并把
+    ///   `ambient_opening_spent` 清成 false——对这条开口通道是中性到有利的。
+    ///   所以下面不写"顺序反了会红"这种话：那是给自己留一条假网。
+    #[test]
+    fn the_real_group_ingest_pairing_still_seeds_an_opening() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let id = ConversationId::new();
+        let sender = PersonId::new();
+        let now = Utc::now();
+        let config = ProactiveConfig::default();
+
+        // bridge.rs:5509 起的真实顺序。`eligible: false` 是生产对未点名群消息的取值。
+        observe_group_activity(id, now - Duration::minutes(5));
+        observe_inbound_from_person(
+            id,
+            ConversationKind::Group,
+            now - Duration::minutes(5),
+            false,
+            sender,
+        );
+
+        assert_eq!(
+            claim_due(&config, now),
+            Some(id),
+            "生产的那一对调用之后，这一波动静仍然该给她一次开口机会"
+        );
+        clear();
+    }
+
     #[test]
     fn ambient_group_activity_cancels_a_pending_continuation() {
         let _guard = TEST_LOCK.lock().expect("test lock");
