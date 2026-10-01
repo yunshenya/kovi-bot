@@ -649,6 +649,113 @@ async fn a_thought_wake_walks_the_whole_loop_and_closes_on_its_own_delivery() {
     clear_registry();
 }
 
+/// **群聊动静自己换来的一次开口，真的会走到 Core 的回合里——而且她没有先回过谁。**
+///
+/// # 这条补的是哪条缝
+///
+/// `e82b560e` 让"一波群聊动静"能给一次自主开口的机会，`c9c1f483` 修掉它的节流粒度。
+/// 两条都只在**会话生命周期**那一层有网（`crates/yunxi-core` 的 conversation 用例）。
+/// 而从"生命周期说 due"到"Core 真的收到一件 tick 并处理它"这一段**没有网**：
+/// 把 `observe_group_activity` 接错、把 tick 的会话种类写成 Direct、或者让
+/// `claim_due_with_context` 对没有 outbound 的会话认领不到，那两条用例都照样全绿。
+///
+/// # 与上一条用例的关键差别
+///
+/// 上一条走的是"离线念头 → 唤醒请求"；这一条里**没有任何唤醒请求**，Core 那边
+/// 也没有她想做的事——她收到的只有"这个群刚有人说过话"这个事实。所以这里要证的
+/// 是：**宿主的群聊活动登记足够把一件 tick 送到 Core 面前**，而不是靠别的东西。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_seeded_group_activity_burst_reaches_core_without_any_prior_reply() {
+    let _guard = autonomous::REGISTRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    clear_registry();
+
+    let now = Utc::now();
+    let conversation_id = ConversationId::new();
+    let config = ProactiveConfig::default();
+
+    let (mut runtime, handle, _model) =
+        core_runtime(RuntimeConfig::default(), conversation_id, now);
+
+    // ① 群聊活动登记。**刻意不调用 `observe_inbound_from_person`**：
+    //    "她先跟谁说过话"正是这条链路以前的前置条件，这一条要证的就是它不再必要。
+    autonomous::observe_group_activity(conversation_id, now - Duration::minutes(5));
+
+    // ② 宿主调度器认出这段会话到期，且**认领得到**（没有 outbound 也要能认领，
+    //    否则群聊自主开口在真实调度器上永远拿不到租约）。
+    let claim = autonomous::claim_due_with_context(&config, now)
+        .expect("群聊活动登记之后，调度器必须认领得到这段会话");
+    assert_eq!(claim.conversation_id, conversation_id);
+    assert_eq!(
+        claim.conversation_kind,
+        ConversationKind::Group,
+        "登记成群的会话不能被当成私聊提交——那会绕开群聊那一侧的判定"
+    );
+
+    // ③ tick 进 Core：生产构造点，不是测试里手搭的事件。
+    let turn = run_tick(
+        &handle,
+        &mut runtime,
+        bridge::autonomous_tick_event(
+            claim.conversation_id,
+            claim.conversation_kind,
+            claim.person_id,
+            claim.token,
+            AutonomousTickReadings::default(),
+        ),
+        &DeliveryRecordingPort::default(),
+    )
+    .await;
+    assert_eq!(
+        turn.admission,
+        Some(Admission::Accepted),
+        "没有读数不等于事件被拒：这一拍照常该被 Core 接纳"
+    );
+
+    // ④ 这一轮**确实真的走到 Core 并正常规划完**——这就是这条用例要接上的缝：
+    //    在此之前只有"生命周期说 due"这一层有网，从 due 到 Core 真的处理掉这件
+    //    tick 之间没有。
+    //
+    // **这里刻意不断言 `disposition == Silent`，也不断言 `state_updates` 里有指令。**
+    // 两个都是实测出来的、与直觉相反的事实：
+    //
+    // 1. tick 不带读数时（`AutonomousTickReadings::default()`），
+    //    `initiative_expression_gate` 按设计直接返回 `None`（"没有可判的依据，
+    //    表达闸门不参与"，见该函数文档），于是这一轮**绕过表达闸门**、只由注意
+    //    闸门放行——模型想说什么就说什么。判据不在 Core 这一侧；
+    // 2. 会话指令只在**沉默**那一支写（`autonomous_or_silent_plan`），而这里的
+    //    记录用模型对任何 tick 都回 `Reply`，所以 `state_updates` 本来就是空的。
+    //
+    // 把任何一条写成断言，都是在假装存在一道并不存在的闸——那比没有网更坏。
+    // 真正决定"这一波要不要再开一次口"的回写发生在宿主那一侧的
+    // `finish_claim_token`（见第 ⑤ 步），所以下面验的是它。
+    assert!(
+        matches!(turn.outcome, PlannedProcessingOutcome::Planned { .. }),
+        "这是一件正常回合：{:?}",
+        turn.outcome
+    );
+
+    // ⑤ 回写之后，宿主按同一份生命周期收尾：**这一波机会用掉，同一波不再重开。**
+    //    这是"她自己在判断"与"每条群消息都想一次"的分界，所以在端到端这条路上
+    //    也要真的走一遍收尾，而不是只信生命周期那层单测。
+    autonomous::finish_claim_token(
+        claim.conversation_id,
+        claim.token,
+        Utc::now(),
+        false,
+        ConversationTurnDirective::Wait,
+        &config,
+    );
+    assert!(
+        autonomous::claim_due_with_context(&config, Utc::now() + Duration::seconds(30)).is_none(),
+        "同一波动静评估过之后不该再认领一次——否则线上就是每条群消息都想一次"
+    );
+
+    clear_registry();
+}
+
 /// **唤醒请求在 tick 被宿主接纳时确认；此后的失败只重试宿主自己的 claim。**
 ///
 /// 这条钉的是一个语义边界，而不是实现细节：确认之后 Core 那一侧就再没有
