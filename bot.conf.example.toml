@@ -227,6 +227,12 @@ familiar_rate_limit = 2
 # 回复。旧行为是"silent 只作为提示，模型自己决定接不接"——线上实测
 # 2026-09-10~13：Mind 判 silent 却仍发出可见回复的有 271 条，占全部群
 # 回复的 75%，是"没问她也要答"的主通道。想回到旧行为就置 false。
+#
+# 它管的是"被动"那一条（别人发了条没点名的消息，要不要借它回一句）。
+# 另有一条"主动"通路不受它控制：一波群聊动静可以换来一次自主开口，判据是
+# 宿主读数与 Core 的表达闸门（由头、社交电量、冷却、当日上限）。置 false
+# 只放开前者，不会变成"每句都接"；要收主动那条，调 [proactive] 的
+# autonomous_conversation_* 与 reply_gap_secs。
 ambient_requires_mind_intent = true
 # 对话焦点：她在群里可见回复某人之后，这个人的未点名后续算"接续"——
 # 可以回，用 continuation_reply_gap_secs 那一档间隔，并且连发的几条会按

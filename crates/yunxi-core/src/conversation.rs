@@ -127,6 +127,10 @@ pub struct ConversationLifecycle {
     /// 2. `finish_autonomous_claim` 在评估完一轮时置位（无论她说没说话）；
     /// 3. `record_outbound` / `observe_inbound` 也清它，但那两处各自都会把状态推到
     ///    `autonomous_due` 的另一条分支上，所以对读这个旗标的那条路是冗余的。
+    ///
+    /// 序列化兼容：这个结构体带 `deny_unknown_fields`，新增字段若不给 `default`，
+    /// 没有这个键的旧快照反序列化时会直接失败；而"键缺席"的正确语义正是"还没用过"。
+    #[serde(default)]
     ambient_opening_spent: bool,
     /// **最近一条入站是不是"旁听"来的**（群聊里别人互相说话，不是在叫她）。
     ///
@@ -139,6 +143,10 @@ pub struct ConversationLifecycle {
     /// `group_activity_cancels_pending_claim_and_preserves_members` 当场抓住：
     /// 一条被点名的入站之后，`autonomous_due` 在短短 2 秒后（测试把 idle 调成 1 秒）
     /// 就变成了 `true`。
+    ///
+    /// 序列化兼容同 `ambient_opening_spent`：缺席即"最近这条不是旁听来的"（保守，
+    /// 不会因此凭空多给一次开口）。
+    #[serde(default)]
     last_inbound_was_ambient: bool,
     version: u64,
 }
@@ -364,17 +372,19 @@ impl ConversationLifecycle {
                 .map_or(occurred_at, |current| current.max(occurred_at)),
         );
         self.in_flight = false;
-        // 她**可见地回了话** ⇒ 这一波的对话已经有了结果，允许后面再给一次自主评估。
+        // **这里不再清 `ambient_opening_spent`。**
         //
-        // 这一行不是冗余的：`autonomous_due` 的群聊开口支路在她说没说过话两种情况下
-        // 都走得到（2026-10-01 修掉了"说过话就永久失效"的缺陷），所以这里确实在
-        // 重新放行一次。它与 `observe_inbound` 那处清旗标的关系是：被点名时那处已经
-        // 清过，这里是"她真的把话发出去"之后再确认一次；两条都不改变"一波最多一次"
-        // 的上限——真正的节流是 burst 窗口本身。
+        // 2026-10-01 实测：把那一行整行删掉，**836 条用例一条都不红**——可构造的
+        // 流程里它早被 `observe_inbound` 清过了（她可见地回话之前，那条入站必然先
+        // 经过 `observe_inbound`）。留一行任何用例都区分不出来的代码，只会让下一个
+        // 人以为它在起作用。
+        //
+        // 于是旗标的不变式收敛成一句：**由自主评估置位（`finish_autonomous_claim`），
+        // 只由"新的一波"（`observe_ambient_group` 的 burst 窗口）或"有人重新点名她"
+        // （`observe_inbound`）清除。** 她自己的产出不是这两者之一。
         //
         // 注意自主回合**不走这里**（`bridge.rs` 用 `if !autonomous_tick` 分流），
-        // 它的置位在 `finish_autonomous_claim` 里，两者不会互相抵消。
-        self.ambient_opening_spent = false;
+        // 它的置位在 `finish_autonomous_claim` 里。
         // A missing directive is a decision, not an undecided state: the model
         // answered without asking to continue, so the session waits for the
         // human instead of re-firing after the idle window. Only an explicit
@@ -460,6 +470,12 @@ impl ConversationLifecycle {
         // `last_outbound >= last_inbound`），群里并没有新动静，不能因为"安静够久了"
         // 就自己再起一轮——那正是
         // `missing_outbound_directive_pauses_group_until_human_speaks` 守的契约。
+        //
+        // `autonomous_turns` 那一项在这条路上**目前恒为真**：`last_inbound_was_ambient`
+        // 要求刚跑过 `observe_ambient_group`，而它会把计数器清零。留着它是**有意**的
+        // 兜底——哪天那处清零被改掉，这一项就会立刻变成真正的上限，而不是让"一次
+        // 想接话的高潮"失去约束。真正在这条路上起作用的节流是 `ambient_opening_spent`
+        // （一波一次）与宿主那本 `reply_rate_limit`。
         let ambient_group_opening = self.kind == ConversationKind::Group
             && self.last_inbound_was_ambient
             && !self.ambient_opening_spent
@@ -954,6 +970,41 @@ mod tests {
         assert!(encoded.get("qq").is_none());
         let decoded: ConversationLifecycle = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.kind(), ConversationKind::Direct);
+    }
+
+    /// **少了新加的键，旧快照也要能读回来。**
+    ///
+    /// 这个结构体带 `deny_unknown_fields`：新增字段若没有 `#[serde(default)]`，
+    /// 一份**没有该键**的旧快照会直接反序列化失败——而"键缺席"的正确语义只是
+    /// "那一波还没用过 / 最近这条不是旁听来的"，两者都是保守默认（不会凭空多给
+    /// 一次开口）。这条用例把那个保证钉住：删掉任一 `#[serde(default)]` 它就红。
+    #[test]
+    fn lifecycle_deserializes_a_snapshot_without_the_new_throttle_keys() {
+        let lifecycle =
+            ConversationLifecycle::new(ConversationId::new(), ConversationKind::Group).unwrap();
+        let mut encoded = serde_json::to_value(&lifecycle).unwrap();
+        let object = encoded
+            .as_object_mut()
+            .expect("lifecycle serializes to an object");
+        assert!(
+            object.remove("ambient_opening_spent").is_some(),
+            "前提：序列化结果里本来有这个键，下面测的才是'它缺席'"
+        );
+        assert!(
+            object.remove("last_inbound_was_ambient").is_some(),
+            "前提：序列化结果里本来有这个键"
+        );
+
+        let decoded: ConversationLifecycle = serde_json::from_value(encoded)
+            .expect("没有新键的旧快照必须仍然读得回来（deny_unknown_fields + serde(default)）");
+        assert_eq!(decoded.kind(), ConversationKind::Group);
+        // 缺失即保守：不额外放行开口。
+        assert!(
+            !decoded
+                .autonomous_due(Utc::now() + Duration::hours(1), AutonomyPolicy::default())
+                .unwrap(),
+            "缺键时不该凭空获得一次开口机会"
+        );
     }
 
     /// `System` has no cooldown/idle window by design, so both the read path

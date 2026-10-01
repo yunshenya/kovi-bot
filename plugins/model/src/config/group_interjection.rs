@@ -109,6 +109,14 @@ pub struct GroupInterjectionConfig {
     /// 关闭后回到旧行为（silent 只作为提示）。线上实测（2026-09-10~13）：
     /// 未点名回合里 Mind 判定 silent 却仍发出可见回复的有 271 条，占全部
     /// 群回复的 75%，是"没问她也要答"的主通道。
+    ///
+    /// **它管的是"被动"那一条：群里有人发了条没点名的消息，要不要借这一条回一句。**
+    /// 另有一条**主动**通路不受它控制——一波群聊动静可以为她换来一次自主开口
+    /// （`crates/yunxi-core` 的 `ambient_opening_spent` + burst 窗口），那一轮的判据
+    /// 是宿主读数与 Core 的表达闸门（`initiative_expression_gate`：有没有由头、
+    /// 社交电量、冷却、当日上限），不是 Mind 的这一支。所以置 `false` 只放开前者，
+    /// 不会变成"每句都接"；要收主动那一条，调 `[proactive]` 的
+    /// `autonomous_conversation_*` 与 `[group_interjection] reply_gap_secs`。
     ambient_requires_mind_intent: bool,
     /// 对话焦点：她在群里可见回复某人之后，记下"正在跟这个人对话"。
     ///
