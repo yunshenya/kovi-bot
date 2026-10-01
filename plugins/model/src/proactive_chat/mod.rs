@@ -462,7 +462,8 @@ impl ProactiveChatManager {
             return;
         };
         // 群聊自主续聊与随机主动消息共用同一条"在场"要求：群里确实有人在聊天
-        // 才接话。她回复后没人接话时停在 Wait 等新的入站，而不是自己把话接下去。
+        // 才有机会开口，但不要求她必须先回复过谁。活跃群可以在一段安静窗口后
+        // 由 Core 自己判断有没有公共价值的话；没有就 Wait，不会逐条跟着群消息回。
         // 群被 #禁言、或解析不出群号（fail-open，不改变既有行为）时的处理见下。
         if claim.conversation_kind == ConversationKind::Group
             && let Some(group_id) = proactive_group_id(claim.conversation_id).await

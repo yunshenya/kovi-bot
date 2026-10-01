@@ -114,6 +114,16 @@ pub struct ConversationLifecycle {
     next_wake_at: Option<DateTime<Utc>>,
     in_flight: bool,
     autonomous_turns: u64,
+    /// 这一波群聊动静是否已经给过她一次自主开口的机会。
+    ///
+    /// 单独一个字段而不是复用 `autonomous_turns`：那个计数器记的是"她说过几句"，
+    /// 而这里要记的是"**这一波还没回复过的群聊动静**有没有被用过"。混用会让
+    /// "沉默的那一次自主回合"既不计数也不落账，于是每来一条群消息就又能开一次口
+    /// ——那正是"每句都接"。
+    ///
+    /// 它只在**她真的说过话**（`record_outbound`）或**有人重新点名她**
+    /// （`observe_inbound`）时清掉：一波群聊动静最多换来一次自主评估。
+    ambient_opening_spent: bool,
     version: u64,
 }
 
@@ -136,6 +146,7 @@ impl ConversationLifecycle {
             next_wake_at: None,
             in_flight: false,
             autonomous_turns: 0,
+            ambient_opening_spent: false,
             version: 0,
         }
         .with_validated_policy(AutonomyPolicy::default())
@@ -267,11 +278,17 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
+        // 有人重新点名她 = 新的一波对话开始，允许再给一次自主开口的机会。
+        self.ambient_opening_spent = false;
         self.bump_version()
     }
 
     /// Ambient group traffic updates activity while leaving the session
     /// dormant. It cancels a stale continuation without creating one.
+    ///
+    /// 它**不重置** [`Self::ambient_opening_spent`]：一波未回复的群聊动静只该换来
+    /// 一次自主评估。重置它的人只有两个——她真的说了话（`record_outbound`），
+    /// 或者有人重新点名她（`observe_inbound`）。否则每条群消息都会重新开一次口。
     pub fn observe_ambient_group(
         &mut self,
         occurred_at: DateTime<Utc>,
@@ -306,6 +323,9 @@ impl ConversationLifecycle {
                 .map_or(occurred_at, |current| current.max(occurred_at)),
         );
         self.in_flight = false;
+        // 她真的说了话 = 这一波群聊动静已经有结果了，下一波可以再给一次
+        // 自主开口的机会（见 `ambient_opening_spent`）。
+        self.ambient_opening_spent = false;
         // A missing directive is a decision, not an undecided state: the model
         // answered without asking to continue, so the session waits for the
         // human instead of re-firing after the idle window. Only an explicit
@@ -372,7 +392,20 @@ impl ConversationLifecycle {
             return Ok(false);
         };
         let Some(last_outbound) = self.last_outbound_at else {
-            return Ok(false);
+            // A lively group can deserve one autonomous opening even when she has
+            // not spoken yet. This is deliberately group-only: direct messages
+            // retain the stronger request/reply contract, while group activity
+            // may seed a thought that later becomes a public contribution.
+            //
+            // `ambient_opening_spent` 是这条路的**唯一节流**：一波群聊动静最多
+            // 换来一次自主评估，评估完（无论说没说话）就不再重开，直到她真的
+            // 说了话或有人重新点名她。没有它，每条群消息都会重新变 due。
+            return Ok(self.kind == ConversationKind::Group
+                && !self.ambient_opening_spent
+                && self.autonomous_turns < policy.max_autonomous_turns
+                && policy
+                    .idle_for(self.kind)
+                    .is_some_and(|idle| now.signed_duration_since(last_inbound) >= idle));
         };
         if last_outbound < last_inbound {
             return Ok(false);
@@ -414,6 +447,12 @@ impl ConversationLifecycle {
         }
         self.in_flight = false;
         self.autonomous_turns = self.autonomous_turns.saturating_add(1);
+        // **这一波机会用掉了。** 无论她最后说没说话：自主回合已经评估过一次，
+        // 再让同一波群聊动静重开就是"每条消息都想一次"。她说出话（`delivered`）
+        // 之后由下一波动静重新给机会——那条路走的是 `last_outbound_at` 分支。
+        if self.last_outbound_at.is_none() {
+            self.ambient_opening_spent = true;
+        }
         self.last_autonomous_at = Some(
             self.last_autonomous_at
                 .map_or(occurred_at, |current| current.max(occurred_at)),
@@ -530,6 +569,31 @@ mod tests {
                 .claim_autonomous(start + Duration::seconds(33), policy)
                 .unwrap(),
             "a fresh inbound resets the chain cap"
+        );
+    }
+
+    #[test]
+    fn group_activity_can_seed_one_autonomous_opening_without_prior_reply() {
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(5),
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(6))
+            .unwrap();
+
+        assert!(lifecycle.autonomous_due(now, policy).unwrap());
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, false, ConversationTurnDirective::Wait, policy)
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(30), policy)
+                .unwrap()
         );
     }
 

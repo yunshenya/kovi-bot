@@ -1,8 +1,8 @@
 //! Autonomous conversation loop state.
 //!
 //! The Core runtime owns the actual planner turn. This module only tracks
-//! which conversations recently had a meaningful inbound turn and arbitrates
-//! when one may receive an autonomous continuation. Every fresh Core turn
+//! which conversations recently had inbound activity and arbitrates when one
+//! may receive an autonomous continuation or opening. Every fresh Core turn
 //! decides whether there is another meaningful thing to say.
 
 use crate::config::{ProactiveConfig, ServerConfig, TrafficConfig};
@@ -411,17 +411,35 @@ fn observe_inbound_with_person(
     entry.suspended = false;
 }
 
-/// Record ambient group activity without activating autonomous conversation.
+/// Record ambient group activity and seed a dormant autonomous conversation.
 /// A new group message means the old continuation may no longer be relevant,
-/// so any pending claim is cancelled before the next scheduler pass.
+/// so any pending claim is cancelled before the next scheduler pass. The
+/// lifecycle is only made eligible after its idle window; it never replies to
+/// every observed message.
 pub(crate) fn observe_group_activity(conversation_id: ConversationId, occurred_at: DateTime<Utc>) {
     let Ok(mut registry) = REGISTRY.lock() else {
         return;
     };
     cancel_pending_wakes(&mut registry, &[Owner::Conversation(conversation_id)]);
-    let Some(entry) = registry.entries.get_mut(&conversation_id) else {
-        return;
-    };
+    touch(&mut registry.order, conversation_id);
+    if !registry.entries.contains_key(&conversation_id)
+        && registry.entries.len() >= MAX_TRACKED_CONVERSATIONS
+        && let Some(evicted) = registry.order.pop_front()
+    {
+        registry.entries.remove(&evicted);
+    }
+    let entry = registry
+        .entries
+        .entry(conversation_id)
+        .or_insert_with(|| ConversationActivity {
+            lifecycle: ConversationLifecycle::new(conversation_id, ConversationKind::Group)
+                .expect("default autonomy lifecycle policy must be valid"),
+            in_flight_since: None,
+            in_flight_token: None,
+            retry_after: None,
+            retry_attempts: 0,
+            suspended: false,
+        });
     if entry.lifecycle.kind() != ConversationKind::Group {
         return;
     }
@@ -1082,6 +1100,21 @@ mod tests {
         assert_eq!(claim_due(&config, next), Some(id));
         finish_claim(id, next, true, ConversationTurnDirective::Continue, &config);
         assert_eq!(claim_due(&config, next + Duration::minutes(5)), Some(id));
+        clear();
+    }
+
+    #[test]
+    fn ambient_group_activity_seeds_an_autonomous_opening() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let config = ProactiveConfig::default();
+        observe_group_activity(id, now - Duration::minutes(5));
+
+        assert_eq!(claim_due(&config, now), Some(id));
+        finish_claim(id, now, false, ConversationTurnDirective::Wait, &config);
+        assert!(claim_due(&config, now + Duration::minutes(5)).is_none());
         clear();
     }
 
