@@ -121,8 +121,12 @@ pub struct ConversationLifecycle {
     /// "沉默的那一次自主回合"既不计数也不落账，于是每来一条群消息就又能开一次口
     /// ——那正是"每句都接"。
     ///
-    /// 它只在**她真的说过话**（`record_outbound`）或**有人重新点名她**
-    /// （`observe_inbound`）时清掉：一波群聊动静最多换来一次自主评估。
+    /// 它由三处影响，且**只有第一处是真正决定行为的**：
+    /// 1. `observe_ambient_group` 在**隔够 [`Self::AMBIENT_BURST_GAP`]** 的新一波上
+    ///    清掉它——这是节流的粒度所在："一波"而不是"一条"，也不是"永久"；
+    /// 2. `finish_autonomous_claim` 在评估完一轮（且她还没说过话）时置位；
+    /// 3. `record_outbound` / `observe_inbound` 也清它，但那两处各自都会把状态推到
+    ///    `autonomous_due` 的另一条分支上，所以对读这个旗标的那条路是冗余的。
     ambient_opening_spent: bool,
     version: u64,
 }
@@ -283,12 +287,23 @@ impl ConversationLifecycle {
         self.bump_version()
     }
 
+    /// 安静多久之后来的群消息算**新的一波**动静。
+    ///
+    /// 口径：它必须 ≥ `group_idle`（否则新一波还没到安静窗口就又续上了，等于没换波），
+    /// 取两倍 idle 留出余量——一波聊完、冷下来、再起一波，是群聊里最常见的形状。
+    /// 这个值不进配置：它只决定"节流的粒度"，不影响"她该不该说话"，改动它不需要
+    /// 重新校准判据表。
+    const AMBIENT_BURST_GAP: Duration = Duration::seconds(90);
+
     /// Ambient group traffic updates activity while leaving the session
     /// dormant. It cancels a stale continuation without creating one.
     ///
-    /// 它**不重置** [`Self::ambient_opening_spent`]：一波未回复的群聊动静只该换来
-    /// 一次自主评估。重置它的人只有两个——她真的说了话（`record_outbound`），
-    /// 或者有人重新点名她（`observe_inbound`）。否则每条群消息都会重新开一次口。
+    /// **节流的粒度是一波动静，不是一条消息，也不是永久。** 离上一条群消息超过
+    /// [`Self::AMBIENT_BURST_GAP`] 才算新的一波，那时重新给一次自主评估的机会；
+    /// 同一波里的后续消息不会重开（否则每条群消息都变 due，线上就是"每句都接"）。
+    ///
+    /// 这里**不**在每条消息上重置 [`Self::ambient_opening_spent`]，正是为了让
+    /// "一波最多一次"成立；而真正的新一波由下面的时间判据负责。
     pub fn observe_ambient_group(
         &mut self,
         occurred_at: DateTime<Utc>,
@@ -299,6 +314,10 @@ impl ConversationLifecycle {
         if self.last_inbound_at.is_some_and(|last| occurred_at <= last) {
             return Ok(());
         }
+        // 隔得够久 = 上一波已经结束，这一条是新的开始：重新给一次机会。
+        let starts_new_burst = self
+            .last_inbound_at
+            .is_none_or(|last| occurred_at.signed_duration_since(last) >= Self::AMBIENT_BURST_GAP);
         self.last_inbound_at = Some(occurred_at);
         self.phase = ConversationPhase::Active;
         self.directive = ConversationTurnDirective::Wait;
@@ -306,6 +325,9 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
+        if starts_new_burst {
+            self.ambient_opening_spent = false;
+        }
         self.bump_version()
     }
 
@@ -323,8 +345,12 @@ impl ConversationLifecycle {
                 .map_or(occurred_at, |current| current.max(occurred_at)),
         );
         self.in_flight = false;
-        // 她真的说了话 = 这一波群聊动静已经有结果了，下一波可以再给一次
-        // 自主开口的机会（见 `ambient_opening_spent`）。
+        // 她真的说了话 ⇒ 这一波群聊动静有结果了，下一波可以直接再来一次。
+        //
+        // 对 `ambient_opening_spent` 而言这行其实是**冗余**的：一旦写进
+        // `last_outbound_at`，`autonomous_due` 就永远走另一条分支、不再读这个旗标。
+        // 留着是为了让"她说过话"这件事在两条分支上语义一致——不是靠它生效，
+        // 所以没有为它单写一条用例（那会是一条测不到东西的假网）。
         self.ambient_opening_spent = false;
         // A missing directive is a decision, not an undecided state: the model
         // answered without asking to continue, so the session waits for the
@@ -569,6 +595,110 @@ mod tests {
                 .claim_autonomous(start + Duration::seconds(33), policy)
                 .unwrap(),
             "a fresh inbound resets the chain cap"
+        );
+    }
+
+    /// **节流盯的是一波动静，不是一条消息。**
+    ///
+    /// 上一条用例证明"一波群聊动静能换来一次自主开口"。这一条把节流的边界钉死：
+    /// 她评估过一轮（没说）之后，**同一波动静里的后续消息不会重新把它变成 due**；
+    /// 而下一条**新的**群消息会。
+    ///
+    /// 为什么值得单独钉：这两件事在代码里只差一个 `ambient_opening_spent`，但行为上
+    /// 差得远——前者是"她自己在判断要不要说"，后者是"每来一条消息就想一次"
+    /// （线上表现就是每条群消息都接一句）。
+    ///
+    /// **这条用例只覆盖沉默那一半。** `record_outbound` 里那句清旗标在它自己的分支上
+    /// 是不可达的（一旦 `last_outbound_at` 有值，`autonomous_due` 就永远走另一条分支），
+    /// 所以这里**不**断言"说话会重新解锁"——那条路是另一条分支，见下面
+    /// `a_delivered_group_turn_moves_the_conversation_onto_the_outbound_branch`。
+    /// 把做不到的事写进名字里，等于给自己留一条假网。
+    #[test]
+    fn a_spent_group_burst_is_not_reopened_by_later_messages_in_the_same_burst() {
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(5),
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(6))
+            .unwrap();
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, false, ConversationTurnDirective::Wait, policy)
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(60), policy)
+                .unwrap(),
+            "同一波动静评估过之后不该重开"
+        );
+
+        // **同一波里的后续消息也不该重开。** 这一格才是节流真正要挡的东西：
+        // 群里每隔几秒有人说话，每条都落在一波的间隔以内，于是都不该重开。
+        // 没有这一格，把 `starts_new_burst` 写成恒 `true` 也照样绿——
+        // 那正是"每条消息都想一次"。
+        lifecycle
+            .observe_ambient_group(now + Duration::seconds(20))
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(60), policy)
+                .unwrap(),
+            "同一波内的后续消息必须保持 settled"
+        );
+
+        // 新的一波（隔足间隔）重新给机会——节流是"一波"，不是"永久"。
+        lifecycle
+            .observe_ambient_group(now + Duration::seconds(120))
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(121), policy)
+                .unwrap(),
+            "刚来的消息还没过安静窗口，不该立刻 due"
+        );
+        assert!(
+            lifecycle
+                .autonomous_due(now + Duration::seconds(130), policy)
+                .unwrap(),
+            "新的一波动静过了安静窗口后应当重新可判"
+        );
+    }
+
+    /// 她真的说出话之后，这条会话走的是**另一条分支**（`last_outbound_at` 那条）。
+    ///
+    /// 值得单独钉住：两条分支的节流语义不同——"没说过话"受 `ambient_opening_spent`
+    /// 约束，而"说过话"之后由 `directive` + `next_wake_at` 决定。把 `delivered` 写错成
+    /// `false` 会让一次成功的开口不写 outbound，于是她永远停在第一条分支上。
+    #[test]
+    fn a_delivered_group_turn_moves_the_conversation_onto_the_outbound_branch() {
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(5),
+            group_cooldown: Duration::seconds(5),
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(6))
+            .unwrap();
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, true, ConversationTurnDirective::Continue, policy)
+            .unwrap();
+        assert!(
+            lifecycle.last_outbound_at().is_some(),
+            "投递成功的一轮必须写 outbound——否则她永远停在'没说过话'那条分支上"
+        );
+        assert!(
+            lifecycle
+                .autonomous_due(now + Duration::seconds(6), policy)
+                .unwrap(),
+            "Continue + 冷却到点之后应当回到可判状态"
         );
     }
 
