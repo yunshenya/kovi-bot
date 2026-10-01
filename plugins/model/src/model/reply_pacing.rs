@@ -199,6 +199,33 @@ pub(crate) async fn pace_first_bubble(
 /// 不会变成一个常驻状态。
 pub(crate) struct TypingIndicator {
     task: Option<kovi::tokio::task::JoinHandle<()>>,
+    gate: std::sync::Arc<RefreshGate>,
+}
+
+/// 刷新器与停止方之间的那道闸。
+///
+/// 为什么不能只靠 `JoinHandle::abort()`：中止是**异步**的，循环里"发一次、
+/// 再睡一会儿"的顺序意味着一次**已经在途**的发送不会被撤销——`stop()` 返回
+/// 之后它照样会落到 `sender` 上。`stop() 之后不该再刷`因此不是 abort 能保证的
+/// 语义（线上代价很小：多亮一次输入状态；但它让那条回归网变成掷骰子——
+/// 2026-10-01 本机一次全量 CI 就在这里偶发红过）。
+///
+/// 改成显式的停止旗标：`stop()` 先置位再 abort，循环在**每次发送之前**读一次
+/// 旗标，于是"停止之后不再调用 sender"成为一条确定的保证，而不是时序上的运气。
+#[derive(Default)]
+struct RefreshGate {
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl RefreshGate {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 发一次的注入点。生产是"走 QQ 的原始 API"，用例注入一个计数器替身——
@@ -237,18 +264,33 @@ impl TypingIndicator {
             return None;
         }
         let interval = Duration::from_millis(config.input_status_refresh_ms());
+        let gate = std::sync::Arc::new(RefreshGate::default());
+        let worker_gate = std::sync::Arc::clone(&gate);
         let task = kovi::tokio::spawn(async move {
             loop {
+                // 先读闸再发：置位之后**一次都不会再发**（见 `RefreshGate` 的说明）。
+                if worker_gate.is_stopped() {
+                    return;
+                }
                 sender(user_id).await;
                 kovi::tokio::time::sleep(interval).await;
             }
         });
-        Some(Self { task: Some(task) })
+        Some(Self {
+            task: Some(task),
+            gate,
+        })
     }
 
     /// 停掉刷新（客户端那边会自己淡掉）。
-    pub(crate) fn stop(mut self) {
-        if let Some(task) = self.task.take() {
+    pub(crate) fn stop(self) {
+        self.shutdown();
+    }
+
+    /// 置停 + 中止。`stop()` 与 `Drop` 共用同一条收尾路径，免得两处语义漂开。
+    fn shutdown(&self) {
+        self.gate.stop();
+        if let Some(task) = self.task.as_ref() {
             task.abort();
         }
     }
@@ -257,9 +299,7 @@ impl TypingIndicator {
 impl Drop for TypingIndicator {
     /// 兜底：调用方提前 return 时也不会留下一个一直刷的刷新器。
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        self.shutdown();
     }
 }
 
