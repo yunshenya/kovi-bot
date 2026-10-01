@@ -124,10 +124,22 @@ pub struct ConversationLifecycle {
     /// 它由三处影响，且**只有第一处是真正决定行为的**：
     /// 1. `observe_ambient_group` 在**隔够 [`Self::AMBIENT_BURST_GAP`]** 的新一波上
     ///    清掉它——这是节流的粒度所在："一波"而不是"一条"，也不是"永久"；
-    /// 2. `finish_autonomous_claim` 在评估完一轮（且她还没说过话）时置位；
+    /// 2. `finish_autonomous_claim` 在评估完一轮时置位（无论她说没说话）；
     /// 3. `record_outbound` / `observe_inbound` 也清它，但那两处各自都会把状态推到
     ///    `autonomous_due` 的另一条分支上，所以对读这个旗标的那条路是冗余的。
     ambient_opening_spent: bool,
+    /// **最近一条入站是不是"旁听"来的**（群聊里别人互相说话，不是在叫她）。
+    ///
+    /// 为什么要单独记：自主开口的由头是"**群里有动静**"，不是"有人跟她说话"。
+    /// 被点名那条走的是正常的请求/回复路径，由表达闸门与投递各自处理；如果它也把
+    /// 自主开口那一支点亮，同一个回合就会同时有两条路可走——被点名的问题刚答完，
+    /// 过一会儿她又能以"群里很热闹"为理由自己起一轮。
+    ///
+    /// 2026-10-01 修 BUG 时第一版就是漏了这个区分，被
+    /// `group_activity_cancels_pending_claim_and_preserves_members` 当场抓住：
+    /// 一条被点名的入站之后，`autonomous_due` 在短短 2 秒后（测试把 idle 调成 1 秒）
+    /// 就变成了 `true`。
+    last_inbound_was_ambient: bool,
     version: u64,
 }
 
@@ -151,6 +163,7 @@ impl ConversationLifecycle {
             in_flight: false,
             autonomous_turns: 0,
             ambient_opening_spent: false,
+            last_inbound_was_ambient: false,
             version: 0,
         }
         .with_validated_policy(AutonomyPolicy::default())
@@ -258,6 +271,8 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
+        // 这条是**冲她来的**（点名/引用/私聊），不是群里的旁听动静。
+        self.last_inbound_was_ambient = false;
         self.bump_version()
     }
 
@@ -282,6 +297,8 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
+        // 有人重新点名她 = 这是**冲她来的**，不是旁听动静。
+        self.last_inbound_was_ambient = false;
         // 有人重新点名她 = 新的一波对话开始，允许再给一次自主开口的机会。
         self.ambient_opening_spent = false;
         self.bump_version()
@@ -325,6 +342,8 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
+        // 这是**旁听动静**：自主开口的由头正是它（而不是"有人跟她说话"）。
+        self.last_inbound_was_ambient = true;
         if starts_new_burst {
             self.ambient_opening_spent = false;
         }
@@ -345,12 +364,16 @@ impl ConversationLifecycle {
                 .map_or(occurred_at, |current| current.max(occurred_at)),
         );
         self.in_flight = false;
-        // 她真的说了话 ⇒ 这一波群聊动静有结果了，下一波可以直接再来一次。
+        // 她**可见地回了话** ⇒ 这一波的对话已经有了结果，允许后面再给一次自主评估。
         //
-        // 对 `ambient_opening_spent` 而言这行其实是**冗余**的：一旦写进
-        // `last_outbound_at`，`autonomous_due` 就永远走另一条分支、不再读这个旗标。
-        // 留着是为了让"她说过话"这件事在两条分支上语义一致——不是靠它生效，
-        // 所以没有为它单写一条用例（那会是一条测不到东西的假网）。
+        // 这一行不是冗余的：`autonomous_due` 的群聊开口支路在她说没说过话两种情况下
+        // 都走得到（2026-10-01 修掉了"说过话就永久失效"的缺陷），所以这里确实在
+        // 重新放行一次。它与 `observe_inbound` 那处清旗标的关系是：被点名时那处已经
+        // 清过，这里是"她真的把话发出去"之后再确认一次；两条都不改变"一波最多一次"
+        // 的上限——真正的节流是 burst 窗口本身。
+        //
+        // 注意自主回合**不走这里**（`bridge.rs` 用 `if !autonomous_tick` 分流），
+        // 它的置位在 `finish_autonomous_claim` 里，两者不会互相抵消。
         self.ambient_opening_spent = false;
         // A missing directive is a decision, not an undecided state: the model
         // answered without asking to continue, so the session waits for the
@@ -417,24 +440,38 @@ impl ConversationLifecycle {
         let Some(last_inbound) = self.last_inbound_at else {
             return Ok(false);
         };
+        // **一波群聊动静最多换来一次自主评估。**
+        //
+        // 判据是"**这一波**有没有被用过"，不是"她以前说没说过话"。两处要一起看：
+        //
+        // 1. `ambient_opening_spent` 由 `finish_autonomous_claim` 置位（评估过一次），
+        //    由 `observe_ambient_group` 在**新的一波**上、或 `observe_inbound`
+        //    在**有人重新点名她**时清掉；
+        // 2. 这一支只在"**她上次开口之后群里又有新动静**"（`last_outbound < last_inbound`）
+        //    或"她还没开口过"（`last_outbound` 为空）时才可能为真。
+        //
+        // 2026-10-01 review 修掉的缺陷：上一版把这一支挂在
+        // `last_outbound_at.is_none()` 上，于是她一旦开过口，`last_outbound_at`
+        // 永久有值、这一支再也走不到，`ambient_opening_spent` 与 burst 窗口**一起
+        // 失效**——那个群从此只能靠点名说话，正好退回"一问一答"。
+        //
+        // 反过来也要挡住（第一版修法就在这里踩了）：她**刚被点名并回完话**时
+        // （`last_inbound` 是被点名那条、`last_outbound` 是她的回复，即
+        // `last_outbound >= last_inbound`），群里并没有新动静，不能因为"安静够久了"
+        // 就自己再起一轮——那正是
+        // `missing_outbound_directive_pauses_group_until_human_speaks` 守的契约。
+        let ambient_group_opening = self.kind == ConversationKind::Group
+            && self.last_inbound_was_ambient
+            && !self.ambient_opening_spent
+            && self.autonomous_turns < policy.max_autonomous_turns
+            && policy
+                .idle_for(self.kind)
+                .is_some_and(|idle| now.signed_duration_since(last_inbound) >= idle);
         let Some(last_outbound) = self.last_outbound_at else {
-            // A lively group can deserve one autonomous opening even when she has
-            // not spoken yet. This is deliberately group-only: direct messages
-            // retain the stronger request/reply contract, while group activity
-            // may seed a thought that later becomes a public contribution.
-            //
-            // `ambient_opening_spent` 是这条路的**唯一节流**：一波群聊动静最多
-            // 换来一次自主评估，评估完（无论说没说话）就不再重开，直到她真的
-            // 说了话或有人重新点名她。没有它，每条群消息都会重新变 due。
-            return Ok(self.kind == ConversationKind::Group
-                && !self.ambient_opening_spent
-                && self.autonomous_turns < policy.max_autonomous_turns
-                && policy
-                    .idle_for(self.kind)
-                    .is_some_and(|idle| now.signed_duration_since(last_inbound) >= idle));
+            return Ok(ambient_group_opening);
         };
         if last_outbound < last_inbound {
-            return Ok(false);
+            return Ok(ambient_group_opening);
         }
         if self.autonomous_turns >= policy.max_autonomous_turns {
             // The burst ceiling is reached; rest until a fresh inbound resets
@@ -473,12 +510,14 @@ impl ConversationLifecycle {
         }
         self.in_flight = false;
         self.autonomous_turns = self.autonomous_turns.saturating_add(1);
-        // **这一波机会用掉了。** 无论她最后说没说话：自主回合已经评估过一次，
-        // 再让同一波群聊动静重开就是"每条消息都想一次"。她说出话（`delivered`）
-        // 之后由下一波动静重新给机会——那条路走的是 `last_outbound_at` 分支。
-        if self.last_outbound_at.is_none() {
-            self.ambient_opening_spent = true;
-        }
+        // **这一波机会用掉了。** 无论她最后说没说、也无论她以前说没说过：自主回合
+        // 已经评估过一次，同一波动静再重开就是"每条消息都想一次"。
+        //
+        // 上一版把这一句写成"只有从没说过话才置位"，理由是"说过话之后由
+        // `last_outbound_at` 那条分支管"——而那条分支永远走不到（见 `autonomous_due`
+        // 的说明），于是两个节流**一起失效**。重新给机会的是**新的一波**或
+        // **有人重新点名她**，不是"她说过话"这件事本身。
+        self.ambient_opening_spent = true;
         self.last_autonomous_at = Some(
             self.last_autonomous_at
                 .map_or(occurred_at, |current| current.max(occurred_at)),
@@ -608,11 +647,8 @@ mod tests {
     /// 差得远——前者是"她自己在判断要不要说"，后者是"每来一条消息就想一次"
     /// （线上表现就是每条群消息都接一句）。
     ///
-    /// **这条用例只覆盖沉默那一半。** `record_outbound` 里那句清旗标在它自己的分支上
-    /// 是不可达的（一旦 `last_outbound_at` 有值，`autonomous_due` 就永远走另一条分支），
-    /// 所以这里**不**断言"说话会重新解锁"——那条路是另一条分支，见下面
-    /// `a_delivered_group_turn_moves_the_conversation_onto_the_outbound_branch`。
-    /// 把做不到的事写进名字里，等于给自己留一条假网。
+    /// 这条只覆盖**沉默**那一半（`delivered = false`）。"说过话之后新一波还能不能重开"
+    /// 是另一条路，曾有一个真缺陷，见 `a_new_group_burst_reopens_after_she_has_spoken`。
     #[test]
     fn a_spent_group_burst_is_not_reopened_by_later_messages_in_the_same_burst() {
         let id = ConversationId::new();
@@ -665,6 +701,102 @@ mod tests {
                 .autonomous_due(now + Duration::seconds(130), policy)
                 .unwrap(),
             "新的一波动静过了安静窗口后应当重新可判"
+        );
+    }
+
+    /// **她说过话之后，新的一波群聊动静仍然能再换来一次开口。**
+    ///
+    /// 这条钉的是一个真实缺陷（2026-10-01 review 发现、由端到端探针定位）：
+    /// 上一版把开口支路挂在 `last_outbound_at.is_none()` 上，而她一旦开口，
+    /// `last_outbound_at` 就**永久有值**，那一支再也走不到；随后
+    /// `last_outbound < last_inbound` 又让新动静直接返回 `false`。两个节流一起失效，
+    /// 结果是：**她说第一句话的那个群，从此只能靠点名才说话**——正好退回"一问一答"。
+    ///
+    /// 判据必须是"**这一波**用没用过"，不是"她这一辈子说没说过话"。
+    /// 同一波仍然不许重开，那是节流；新一波必须能重开，那是这个功能本身。
+    #[test]
+    fn a_new_group_burst_reopens_after_she_has_spoken() {
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(45),
+            group_cooldown: Duration::seconds(15),
+            max_autonomous_turns: 2,
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+
+        // 第一波：她说了一句话（投递成功），模型给的是最常见的 `Wait`。
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(60))
+            .unwrap();
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, true, ConversationTurnDirective::Wait, policy)
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(1), policy)
+                .unwrap(),
+            "同一波不许重开"
+        );
+
+        // 第二波：10 分钟后再来一波**纯旁听**动静（没人点名她）。
+        let later = now + Duration::minutes(10);
+        lifecycle.observe_ambient_group(later).unwrap();
+        assert!(
+            lifecycle
+                .autonomous_due(later + Duration::seconds(60), policy)
+                .unwrap(),
+            "她说过话，不该让这个群**永久**失去自主开口的能力——那正是被修掉的缺陷"
+        );
+    }
+
+    /// **被点名的那条入站，不能给自主开口当由头。**
+    ///
+    /// 自主开口的由头是"群里有动静"，不是"有人跟她说话"。被点名有它自己的
+    /// 请求/回复路径；如果它同时点亮开口支路，就会出现"刚答完一个问题，过一会儿
+    /// 又以'群里很热闹'为理由自己起一轮"。
+    ///
+    /// 这条是两个字段的分工：`last_inbound_was_ambient`（这批动静是不是旁听来的）
+    /// 与 `ambient_opening_spent`（这一波用没用过）。缺了前者，下面第一步就会红
+    /// ——2026-10-01 修 BUG 的第一版正是漏了它，被
+    /// `group_activity_cancels_pending_claim_and_preserves_members` 当场抓住。
+    #[test]
+    fn an_addressed_inbound_does_not_arm_the_group_opening() {
+        let id = ConversationId::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(1),
+            group_cooldown: Duration::seconds(1),
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+
+        // 有人点名她（不是旁听动静），她没回。
+        lifecycle
+            .observe_inbound(ConversationKind::Group, person, now)
+            .unwrap();
+
+        // 安静窗口早就过了（测试把它调成 1 秒），但这一条**不是**旁听动静，
+        // 所以不该因此获得一次自主开口。
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(30), policy)
+                .unwrap(),
+            "被点名的入站不该被当成'群里很热闹'来给她开口由头"
+        );
+
+        // 对照：同样过了安静窗口，但换成一条**旁听**动静，就该能开口。
+        lifecycle
+            .observe_ambient_group(now + Duration::seconds(31))
+            .unwrap();
+        assert!(
+            lifecycle
+                .autonomous_due(now + Duration::seconds(60), policy)
+                .unwrap(),
+            "旁听动静才是自主开口的由头"
         );
     }
 

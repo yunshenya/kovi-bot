@@ -1162,6 +1162,17 @@ mod tests {
         clear();
     }
 
+    /// **旁听动静作废掉"待续那一轮"；安静够久之后是新的一波，可以再换来一次开口。**
+    ///
+    /// 这条用例 2026-08-29 就有了，当时末尾断言的是"作废之后再也不会响"。2026-10-01
+    /// 这轮给群聊加了"一波动静换来一次自主开口"（`e82b560e`），两者在这里相遇：
+    /// 被作废的是**待续的续聊**，而安静够久之后重新可判的是**新一波的开口机会**——
+    /// 是两件事。所以末尾那一格改成断言"新一波可以开口"，并把两件事分开写清楚，
+    /// 而不是留一句"什么都不该响"。
+    ///
+    /// 作废本身用**同一时刻**的前后对比来钉：`claim_due(now)` 在旁听动静之前是
+    /// `Some`（续聊的 `next_wake_at` 早到了），之后必须是 `None`。若把作废写坏，
+    /// 那一刻它会重新变 `Some`——与安静窗口无关，所以这一格抓的正是作废本身。
     #[test]
     fn ambient_group_activity_cancels_a_pending_continuation() {
         let _guard = TEST_LOCK.lock().expect("test lock");
@@ -1181,10 +1192,23 @@ mod tests {
             Some(ConversationTurnDirective::Continue),
             Some(&config),
         );
-        assert_eq!(claim_due(&config, now), Some(id));
+        assert_eq!(claim_due(&config, now), Some(id), "续聊先到期");
+
+        // 旁听动静到达：**待续的那一轮就此作废**（同一时刻的前后对比）。
         observe_group_activity(id, now);
+        assert!(
+            claim_due(&config, now).is_none(),
+            "旁听动静必须作废掉待续的那一轮，否则她会照着一个已经翻篇的话题继续"
+        );
+
         finish_claim(id, now, true, ConversationTurnDirective::Continue, &config);
-        assert!(claim_due(&config, now + Duration::minutes(5)).is_none());
+
+        // 安静够久之后是新的一波：可以换来**一次**自主开口。
+        assert_eq!(
+            claim_due(&config, now + Duration::minutes(5)),
+            Some(id),
+            "新的一波可以换来一次开口——这是与'作废续聊'并存的另一半语义"
+        );
         clear();
     }
 
