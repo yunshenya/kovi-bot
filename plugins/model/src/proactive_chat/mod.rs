@@ -493,19 +493,40 @@ impl ProactiveChatManager {
         // 续聊也带读数：私聊那条是那个人的读数，群聊那条是这个场合的读数。
         // 于是"没理由就不开口"对三种入口一视同仁——没有有据可依的理由时，那一轮
         // 连模型都不会被叫起来。
+        //
+        // **读数取不到时不开这一轮，而不是发一件空读数的 tick。** 这条是 2026-10-01
+        // 实测出来的：`AutonomousTickReadings::default()` 进 Core 之后，
+        // `initiative_expression_gate` 按设计直接返回 `None`（"没有可判的依据，
+        // 表达闸门不参与"，见该函数文档），于是那一轮**绕过表达闸门**、只由注意闸门
+        // 放行——判据全在 Core 那一侧，而 Core 此时手里什么都没有。旧宿主与群聊续聊
+        // 保留 `None` 分支是为了向后兼容，但主动开口这条**新**通道没有任何理由走它：
+        // 拿不到"为什么这一轮存在"，正确的动作是这一轮不存在。
         let readings = match claim.conversation_kind {
             ConversationKind::Group => {
-                let group_id = proactive_group_id(claim.conversation_id).await;
-                match group_id {
-                    Some(group_id) => self
-                        .group_readings_for(group_id)
-                        .await
-                        .map_or_else(AutonomousTickReadings::default, |(_, readings)| readings),
-                    None => AutonomousTickReadings::default(),
-                }
+                let Some(group_id) = proactive_group_id(claim.conversation_id).await else {
+                    self.skip_unjudgeable_tick(&claim, "group_id_unresolved", proactive_config);
+                    return;
+                };
+                let Some((_, readings)) = self.group_readings_for(group_id).await else {
+                    self.skip_unjudgeable_tick(
+                        &claim,
+                        "group_readings_unavailable",
+                        proactive_config,
+                    );
+                    return;
+                };
+                readings
             }
             ConversationKind::Direct | ConversationKind::System => {
-                self.tick_readings(claim.person_id).await
+                let Some(readings) = self.tick_readings(claim.person_id).await else {
+                    self.skip_unjudgeable_tick(
+                        &claim,
+                        "direct_readings_unavailable",
+                        proactive_config,
+                    );
+                    return;
+                };
+                readings
             }
         };
         match bridge
@@ -545,6 +566,41 @@ impl ProactiveChatManager {
                 );
             }
         }
+    }
+
+    /// **读数取不到就跳过这一轮**，并把租约按 `Wait` 结算。
+    ///
+    /// 为什么不发一件空读数的 tick：见 `run_autonomous_conversation_tick` 里那段
+    /// 说明——Core 拿到空读数会绕过表达闸门。
+    ///
+    /// 结算这一步是**必须的**（认领过就必须结算，否则这段会话要等租约被
+    /// `recover_stale_claims` 回收才重新可调度），但要如实说明它的**验法边界**：
+    /// 这个接缝上验不了"租约真的还回来了"——`claim_due_with_context` 每次都先跑
+    /// `recover_stale_claims`，而它按**墙钟**判过期（180 秒），用例里几毫秒就过去了，
+    /// 于是故意不结算也照样放行（实测过）。它的正确性靠这里的调用，以及
+    /// `finish_claim_token` 自己的用例。
+    ///
+    /// 结算成 `Wait` 而不是 `End`：这一轮开不了口是**读数这一侧**的临时故障
+    /// （身份映射还没建好、投影失败），下一个检查周期该照常再试。
+    fn skip_unjudgeable_tick(
+        &self,
+        claim: &yunxi::autonomous::AutonomousConversationClaim,
+        reason: &str,
+        proactive_config: &crate::config::ProactiveConfig,
+    ) {
+        kovi::log::info!(
+            "Yunxi autonomous conversation tick skipped without readings: conversation_id={} kind={:?} reason={reason}",
+            claim.conversation_id,
+            claim.conversation_kind,
+        );
+        yunxi::autonomous::finish_claim_token(
+            claim.conversation_id,
+            claim.token,
+            chrono::Utc::now(),
+            false,
+            ConversationTurnDirective::Wait,
+            proactive_config,
+        );
     }
 
     async fn run_wake_requests(
@@ -598,19 +654,39 @@ impl ProactiveChatManager {
                     continue;
                 }
             }
+            // 与自主续聊那条同一个判据：**读数取不到就不开这一轮**，不发空读数的
+            // tick（空读数进 Core 会绕过表达闸门，见 `run_autonomous_conversation_tick`）。
+            //
+            // 这条路上"跳过"的含义与那条不同：唤醒请求是 Core 自己想出来的事，
+            // 所以这里把它**放回宿主队列**（与上面 `live_conversation` 那支同一形状），
+            // 而不是把念头丢掉——读数取不到是宿主这一侧的临时故障。
             let readings = match claim.conversation_kind {
                 ConversationKind::Group => {
-                    let group_id = proactive_group_id(claim.conversation_id).await;
-                    match group_id {
-                        Some(group_id) => self
-                            .group_readings_for(group_id)
-                            .await
-                            .map_or_else(AutonomousTickReadings::default, |(_, readings)| readings),
-                        None => AutonomousTickReadings::default(),
-                    }
+                    let Some(group_id) = proactive_group_id(claim.conversation_id).await else {
+                        yunxi::autonomous::release_claim_token(claim.conversation_id, claim.token);
+                        if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                            bridge.acknowledge_wake_request(&request.dedupe_key);
+                        }
+                        continue;
+                    };
+                    let Some((_, readings)) = self.group_readings_for(group_id).await else {
+                        yunxi::autonomous::release_claim_token(claim.conversation_id, claim.token);
+                        if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                            bridge.acknowledge_wake_request(&request.dedupe_key);
+                        }
+                        continue;
+                    };
+                    readings
                 }
                 ConversationKind::Direct | ConversationKind::System => {
-                    self.tick_readings(claim.person_id).await
+                    let Some(readings) = self.tick_readings(claim.person_id).await else {
+                        yunxi::autonomous::release_claim_token(claim.conversation_id, claim.token);
+                        if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                            bridge.acknowledge_wake_request(&request.dedupe_key);
+                        }
+                        continue;
+                    };
+                    readings
                 }
             };
             if !yunxi::autonomous::claim_is_current(claim.conversation_id, claim.token) {
@@ -905,19 +981,18 @@ impl ProactiveChatManager {
     /// 取不到读数时返回空的读数而不是失败：群聊 tick 本来就没有"单个人"这个落点，
     /// 私聊里也可能出现没有关系行、身份映射零/多个的人。**空的读数不等于"不许开口"**，
     /// 它只是"这一轮没有可判的依据"——判定那边的行为由 Core 定，这里不替它决定。
+    /// 私聊那一轮的读数。**取不到就返回 `None`**，由调用方跳过这一轮。
+    ///
+    /// 返回 `None` 而不是空读数，理由与群聊那条同源：空读数进 Core 会绕过表达
+    /// 闸门（见 `run_autonomous_conversation_tick` 的说明）。三种"取不到"都要
+    /// 当成"这一轮不该开"——没有落点人、拿不到 QQ 号、读数投影失败。
     async fn tick_readings(
         &self,
         person_id: Option<PersonId>,
-    ) -> yunxi::autonomous::AutonomousTickReadings {
-        let Some(person_id) = person_id else {
-            return yunxi::autonomous::AutonomousTickReadings::default();
-        };
-        let Some(user_id) = qq_user_id_for_person(person_id).await else {
-            return yunxi::autonomous::AutonomousTickReadings::default();
-        };
-        let Ok(Some((readings, _mind_signals))) = self.proactive_readings_for(user_id).await else {
-            return yunxi::autonomous::AutonomousTickReadings::default();
-        };
+    ) -> Option<yunxi::autonomous::AutonomousTickReadings> {
+        let person_id = person_id?;
+        let user_id = qq_user_id_for_person(person_id).await?;
+        let (readings, _mind_signals) = self.proactive_readings_for(user_id).await.ok()??;
         // 两条路各自解析过一次身份：**同一个人才把读数挂上去**。不一致说明映射在这两次
         // 读取之间变了（或映射本身有歧义），那种时候宁可这一轮没有读数，也不能把
         // 另一个人的关系与记忆当成他的。
@@ -925,13 +1000,13 @@ impl ProactiveChatManager {
             kovi::log::warn!(
                 "Yunxi autonomous tick readings skipped: person identity changed between lookups"
             );
-            return yunxi::autonomous::AutonomousTickReadings::default();
+            return None;
         }
-        yunxi::autonomous::AutonomousTickReadings {
+        Some(yunxi::autonomous::AutonomousTickReadings {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
-        }
+        })
     }
 
     /// **把一次主动接触交给 Core**：读数取齐 → 带读数的人作用域 tick。
