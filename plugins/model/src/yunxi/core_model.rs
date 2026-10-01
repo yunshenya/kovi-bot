@@ -15694,6 +15694,53 @@ mod tests {
         ));
     }
 
+    /// **未点名软否决只作用于入站消息，不作用于她自己起的那一轮。**
+    ///
+    /// 为什么值得单独钉：`ambient_group_interjection_veto` 是"群里没点名就别硬接"
+    /// 那道闸，而"群聊动静换来的一次自主开口"（`AutonomousConversationTick`）走的
+    /// 是**同一条规划路径**。两者在代码里只差事件种类，很容易被后来的人一并收进
+    /// 否决里——那会让闭环里 `initiate` 那一档彻底失效，而且失效得很安静：她只是
+    /// 永远不再主动开口，日志上什么都看不出来。
+    ///
+    /// 判据是结构性的，不是特例：否决只认 `MessageReceived`（见该函数第一段
+    /// `let WorldEventKind::MessageReceived(message) = ... else { return None }`），
+    /// 而自主 tick 是另一种事件。
+    #[test]
+    fn the_ambient_veto_never_swallows_an_autonomous_opening() {
+        let conversation_id = ConversationId::new();
+        let input = PlannerInput::new(
+            WorldEvent::new(
+                Utc::now(),
+                EventScope::Conversation { conversation_id },
+                EventPriority::Low,
+                WorldEventKind::AutonomousConversationTick(
+                    yunxi_core::AutonomousConversationTickEvent {
+                        conversation_kind: Some(ConversationKind::Group),
+                        person_id: None,
+                        claim_token: Some(7),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            PlannerStateSnapshot::empty(),
+        );
+        let projection = MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        assert!(
+            ambient_group_interjection_veto(&input, &projection).is_none(),
+            "她自己起的群聊回合不该被未点名软否决吞掉——那会让 initiate 那一档永不生效"
+        );
+
+        // 反向对照：同样"Mind 没有由头"，换成一条**入站**的未点名群消息，
+        // 否决就必须照常生效。没有这一半，上面那条断言在"否决整个失效"时也会绿。
+        let inbound = group_message_input(false);
+        let inbound_projection =
+            MindDecisionProjection::for_input(&inbound, baseline_disposition(&inbound));
+        assert!(
+            ambient_group_interjection_veto(&inbound, &inbound_projection).is_some(),
+            "未点名的入站群消息仍要受这道否决约束"
+        );
+    }
+
     #[test]
     fn ambient_group_turn_without_mind_intent_stays_observing() {
         let input = group_message_input(false);
