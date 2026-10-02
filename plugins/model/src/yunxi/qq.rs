@@ -42,6 +42,22 @@ pub fn direct(self_id: i64, peer_user_id: i64) -> Result<ExternalConversation, Q
     )?)
 }
 
+/// **`group()` 的逆运算**：从外部会话键取回 QQ 群号。
+///
+/// 放在构造器隔壁，是因为这个格式（`group:123`）由本模块定义，解析也必须认同一份
+/// 约定。2026-10-02 线上事故正是调用方按"裸整数"解析：`"group:641996763"` 在
+/// `str::parse::<i64>()` 上必然失败，于是每一次群聊自主开口都被判成
+/// `group_id_unresolved` 而跳过——12 小时里 29 次尝试，0 次开口。
+///
+/// 与 `group()` 一起看：那边 `format!` 出什么，这边就必须能读回来（有用例对拍）。
+/// 注意**私聊的人 id 确实是裸整数**（见 `person()`），两者格式不同，不要混用。
+pub(crate) fn group_id_from_external(external_id: &str) -> Option<i64> {
+    external_id
+        .strip_prefix("group:")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+}
+
 fn platform() -> Result<PlatformId, ExternalReferenceError> {
     PlatformId::new(QQ_PLATFORM)
 }
@@ -55,7 +71,7 @@ fn positive(value: i64, field: &'static str) -> Result<(), QqReferenceError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QqReferenceError, direct, group, person};
+    use super::{QqReferenceError, direct, group, group_id_from_external, person};
     use yunxi_core::ConversationKind;
 
     #[test]
@@ -70,6 +86,29 @@ mod tests {
         assert_eq!(group.kind(), ConversationKind::Group);
         assert_eq!(direct.external_id(), "direct:789:123");
         assert_eq!(direct.kind(), ConversationKind::Direct);
+    }
+
+    /// **构造器写出来的键，解析器必须能原样读回来。**
+    ///
+    /// 这条把两侧钉在一起：`group()` 改成别的格式、或解析蹭回"裸整数"，
+    /// 它都会红。线上真实取值取自 2026-10-02 生产库
+    /// （`yunxi_external_conversations.external_id = 'group:641996763'`）。
+    #[test]
+    fn group_ids_round_trip_through_the_external_key() {
+        let built = group(456).expect("positive group id");
+        assert_eq!(group_id_from_external(built.external_id()), Some(456));
+
+        // 线上原样：带前缀、两位数以上，曾经被 `parse::<i64>()` 判失败。
+        assert_eq!(group_id_from_external("group:641996763"), Some(641_996_763));
+        assert_eq!(group_id_from_external("group:751966140"), Some(751_966_140));
+
+        // 缺前缀（即旧写法按裸整数解析的那一种）不是合法群键。
+        assert_eq!(group_id_from_external("641996763"), None);
+        assert_eq!(group_id_from_external("direct:789:123"), None);
+        assert_eq!(group_id_from_external("group:"), None);
+        assert_eq!(group_id_from_external("group:0"), None);
+        assert_eq!(group_id_from_external("group:-5"), None);
+        assert_eq!(group_id_from_external("group:abc"), None);
     }
 
     #[test]

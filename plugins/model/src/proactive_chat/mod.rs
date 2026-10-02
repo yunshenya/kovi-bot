@@ -42,18 +42,36 @@ const MAX_WAKE_REQUESTS_PER_TICK: usize = 4;
 
 /// 解析群会话对应的 QQ 群号；身份映射缺失/数据库失败时返回 None（调用方
 /// 必须按"未知"处理，而不是当作未禁言）。
+/// 从身份库返回的行里挑出 QQ 群号。
+///
+/// **2026-10-02 线上事故**：这里原本是 `external_id.parse::<i64>()`，而身份库存的
+/// 群键带前缀（`group:641996763`，见 `yunxi::qq::group`），`parse` 必然失败。
+/// 后果是每一次群聊自主开口都在取读数这一步被判成 `group_id_unresolved` 跳过——
+/// 12 小时 29 次尝试、**0 次开口**，整条主动通道在生产上从未生效过。
+///
+/// 错误的来源是照抄了私聊那条：人的外部键确实是裸整数（`qq::person`），群的不是。
+/// 两者格式不同，所以这里必须走群自己的解析器。
+///
+/// 拆成纯函数是**为了能被测到**：解析与"只认 Group"这个筛选条件合起来才是缺陷
+/// 所在，而它们跟数据库无关；留在 `async` 里就只能靠真库用例去盖，那正是它当初
+/// 漏网的原因。
+fn group_id_from_external_rows(
+    rows: impl IntoIterator<Item = (String, ConversationKind)>,
+) -> Option<i64> {
+    rows.into_iter().find_map(|(external_id, kind)| {
+        (kind == ConversationKind::Group)
+            .then(|| crate::yunxi::qq::group_id_from_external(&external_id))
+            .flatten()
+    })
+}
+
 async fn proactive_group_id(conversation_id: ConversationId) -> Option<i64> {
     let store = crate::yunxi::identity_store()?;
-    store
+    let rows = store
         .qq_external_conversations_for_id(conversation_id)
         .await
-        .ok()?
-        .into_iter()
-        .find_map(|(external_id, kind)| {
-            (kind == ConversationKind::Group)
-                .then(|| external_id.parse::<i64>().ok())
-                .flatten()
-        })
+        .ok()?;
+    group_id_from_external_rows(rows)
 }
 
 /// 由 Core 的人拿 QQ 号。
@@ -1527,10 +1545,54 @@ mod tests {
 
     use super::{
         MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
-        ReachOutLanding, reach_out_delivery, remember_pending_reach_out, skip_unjudgeable_tick,
-        take_pending_reach_out,
+        ReachOutLanding, group_id_from_external_rows, reach_out_delivery,
+        remember_pending_reach_out, skip_unjudgeable_tick, take_pending_reach_out,
     };
     use yunxi_core::{EventId, PersonId};
+
+    /// **身份库里那行长什么样，就得能解出群号。**
+    ///
+    /// 用的是 2026-10-02 生产库里那两行的**原样取值**（带 `group:` 前缀）。这条
+    /// 对准的正是让整条群聊主动通道失效的那一处：把它改回
+    /// `external_id.parse::<i64>()` 立刻红。
+    ///
+    /// 为什么当初没人发现：解析藏在 `async fn proactive_group_id` 里，只有真库
+    /// 用例盖得到，而那条路上它一直"安静地返回 None"——失败长得像"这个群没动静"。
+    #[test]
+    fn the_production_identity_rows_resolve_to_group_ids() {
+        use yunxi_core::ConversationKind;
+
+        // 生产库实测：conversation 93f80489… 映射到 group:641996763（kind=group）
+        assert_eq!(
+            group_id_from_external_rows(vec![(
+                "group:641996763".to_owned(),
+                ConversationKind::Group
+            )]),
+            Some(641_996_763)
+        );
+        assert_eq!(
+            group_id_from_external_rows(vec![(
+                "group:751966140".to_owned(),
+                ConversationKind::Group
+            )]),
+            Some(751_966_140)
+        );
+
+        // 只认 Group：私聊键（裸整数、或 `direct:` 前缀）不能被当成群号。
+        assert_eq!(
+            group_id_from_external_rows(vec![("641996763".to_owned(), ConversationKind::Direct)]),
+            None
+        );
+        assert_eq!(
+            group_id_from_external_rows(vec![(
+                "direct:3115024431:641996763".to_owned(),
+                ConversationKind::Direct
+            )]),
+            None
+        );
+        // 一行都不是群时不能瞎猜。
+        assert_eq!(group_id_from_external_rows(Vec::new()), None);
+    }
 
     /// **读数取不到时，这一轮必须是"退避重试"，不是"结案成等待"。**
     ///
