@@ -516,6 +516,17 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/api/oauth/login", post(oauth_api::login))
         .route("/api/oauth/complete", post(oauth_api::complete))
         .route("/api/oauth/logout", post(oauth_api::logout))
+        // 多账号（2026-10-02）：`login` / `complete` 每次**新增**一个账号并设为当前使用，
+        // 下面两条负责切换与删除。切换不必重载配置——`resolved_api_key()` 每次调用都重新
+        // 读凭据文件，文件一改就生效，前端只要跟着重拉 `/api/model` 就够了。
+        .route(
+            "/api/oauth/accounts/activate",
+            post(oauth_api::activate_account),
+        )
+        .route(
+            "/api/oauth/accounts/remove",
+            post(oauth_api::remove_account),
+        )
         .route("/api/model", get(model_api::state))
         .route("/api/model/apply", post(model_api::apply))
         .route("/api/model/test", post(model_api::test))

@@ -2145,6 +2145,9 @@ mark {
  * 位置在「当前生效」卡片里、紧接 API Key 那一行：那一行写的是"密钥从哪来"，
  * 这里的面板回答"怎么换一把"（app.js 的 renderModelOAuth）。
  *
+ * 一家供应商一格（.oauth-row），格子里竖着排三样：表头、**账号清单**、添加那一行。
+ * 账号清单是多账号之后的主角：同一家登了两个号时，"哪个在生效"只有这里说得清。
+ *
  * 不复用 .provider-card——那一档是"点一下切过去"的档案卡（整行可点、带悬停位移
  * 与 42px 首字块），而这里的行整行不可点，只有右边的按钮能动。
  */
@@ -2155,19 +2158,51 @@ mark {
 .oauth-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .oauth-row {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
   padding: 10px 13px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--bg-elev-2);
 }
-.oauth-row-main { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.oauth-row-main { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .oauth-row-name { font-size: 13.5px; font-weight: 600; }
 /* 「登录了却没生效」的后果整行铺开讲：句子长，挤在半栏里读不了。 */
 .oauth-row-note { width: 100%; color: var(--text-dim); font-size: 12.5px; line-height: 1.55; }
-.oauth-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
+/* 账号清单：一行一个账号，当前使用的那个左边多一道竖条（.active）。 */
+.oauth-accounts {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+}
+.oauth-account {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-left: 3px solid transparent;
+}
+.oauth-account + .oauth-account { border-top: 1px solid var(--border); }
+.oauth-account.active {
+  border-left-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 7%, transparent);
+}
+.oauth-account-label { font-size: 13px; font-weight: 600; }
+/* 时间吃满中间那一截，按钮永远贴着右边。 */
+.oauth-account-time { flex: 1 1 auto; min-width: 0; }
+.oauth-account-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.oauth-account-empty { padding: 9px 11px; color: var(--text-dim); font-size: 12.5px; }
+
+/* 添加那一行：备注名（可选）+ 主按钮。 */
+.oauth-add { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.oauth-add .oauth-label-input { flex: 1 1 200px; max-width: 300px; min-width: 0; }
+.oauth-add .btn { flex: none; }
 
 /* 还没兑现的那一次登录：授权页已经开在另一个标签页里，这里只要说清在等谁、怎么退出。 */
 .oauth-pending {
@@ -2199,8 +2234,12 @@ mark {
 .oauth-manual > .model-actions { margin-top: 12px; padding-top: 0; border-top: 0; }
 
 @media (max-width: 760px) {
-  .oauth-row-actions { flex: 1 1 100%; }
-  .oauth-row-actions .btn { flex: 1; }
+  .oauth-account { align-items: flex-start; }
+  .oauth-account-time { flex: 1 1 100%; }
+  .oauth-account-actions { flex: 1 1 100%; }
+  .oauth-account-actions .btn { flex: 1; }
+  .oauth-add .oauth-label-input { flex: 1 1 100%; max-width: none; }
+  .oauth-add .btn { flex: 1 1 100%; }
 }
 
 /* ── 模型档案：一张卡一套端点 ──

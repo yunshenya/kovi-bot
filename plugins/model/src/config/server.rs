@@ -504,6 +504,67 @@ mod tests {
         );
     }
 
+    /// **切账号之后解析出来的 key 必须跟着换。**
+    ///
+    /// 这是多账号全部意义的落点：后台点一下「切换」，`resolved_api_key()` 下一次调用
+    /// 就得给出另一个账号的 key（它每次都重新读凭据文件，所以不必重载配置）。
+    ///
+    /// 这里接进去的是**真的** `oauth::load_at`，不是假闭包——只有凭据文件的位置是注入
+    /// 的（用例绝不碰进程级环境变量，见 `yunxi::oauth::credential_path_in` 那段说明）。
+    /// 于是这一条同时钉住了两件事：`load` 给的永远是"当前使用的那个账号"，以及切换
+    /// 之后解析器不用做任何事就跟着变了。
+    #[test]
+    fn switching_the_active_account_changes_the_resolved_key() {
+        let dir = std::env::temp_dir().join(format!("kovi-oauth-resolve-{}", std::process::id()));
+        // 先清空再建：上一轮（比如变异验证里故意弄红的那一轮）跑挂时会把凭据文件留在
+        // 这里，而"一开始没有 key"这条断言会因此随机变红。
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = crate::yunxi::oauth::credential_path_in(&dir);
+        let lookup = |_: &str| -> Option<String> { None };
+        let config = ServerConfig {
+            oauth_provider: "openrouter".to_string(),
+            api_key_env: "KOVI_TEST_KEY_NOWHERE".to_string(),
+            ..ServerConfig::default()
+        };
+        let resolve = || {
+            config.resolve_api_key_with(&lookup, &|provider| {
+                crate::yunxi::oauth::load_at(&path, provider).map(|credential| credential.api_key)
+            })
+        };
+
+        // 一个账号都没有：没有 key（而不是一把空 key）。
+        assert_eq!(resolve().0, None, "没登录时不该解析出 key");
+
+        let first =
+            crate::yunxi::oauth::store_account_at(&path, "openrouter", "key-one", Some("大号"))
+                .expect("账号一");
+        assert_eq!(
+            resolve(),
+            (
+                Some("key-one".to_string()),
+                ApiKeySource::OAuth("openrouter".to_string())
+            )
+        );
+
+        // 再登一个：新账号接手。解析器一行都不用改——它拿到的只是"当前使用的那个"。
+        crate::yunxi::oauth::store_account_at(&path, "openrouter", "key-two", Some("小号"))
+            .expect("账号二");
+        assert_eq!(resolve().0, Some("key-two".to_string()));
+
+        // 切回第一个：**不重载配置**，下一次解析就该换回来。
+        crate::yunxi::oauth::activate_at(&path, "openrouter", &first.id)
+            .expect("切换")
+            .expect("这个账号还在，应能切");
+        assert_eq!(
+            resolve().0,
+            Some("key-one".to_string()),
+            "切完账号之后，解析出来的必须是另一个账号的 key"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn configured_api_key_wins_over_the_environment() {
         let env_name = "KOVI_TEST_KEY_FALLBACK";

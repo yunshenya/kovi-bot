@@ -3440,13 +3440,17 @@
 
   // ── OAuth 登录 ──
   //
+  // **一家供应商可以有多个账号**（2026-10-02）：同一家再登一次是**新增**一个账号，
+  // 而不是把上一个顶掉。多账号之间随时切，当前使用的那个才是真正生效的——每行左边
+  // 有标记，右边的「切换」换过去、「删除」删掉一个。
+  //
   // 登录换回来的凭据只落在服务端（`oauth.json`，权限 0600）。这一整块**不碰密钥、
-  // 也不显示密钥**：四个接口的响应里本来就没有 key，页面上也就没有任何可泄漏的东西。
+  // 也不显示密钥**：接口的响应里本来就没有 key，页面上也就没有任何可泄漏的东西。
   //
   // 主路径是**点一下就走完**：授权页开在新标签页里，回调地址就是浏览器此刻用的 origin
   // （后台只监听回环地址，人是走 SSH 隧道进来的，所以那个 origin 浏览器够得着），
   // 授权完浏览器自己跳回来，服务端在回调里把凭据落盘。前端不必参与兑换，只要每 2 秒
-  // 问一次 `/api/oauth/providers`，等 `connected` 翻成 true——**后端一行都不用改**。
+  // 问一次 `/api/oauth/providers`，等**多出一个没见过的账号 id**——那就是登录成功。
 
   /** 轮询的节奏与上限：2 秒一次、最多 5 分钟——够走完一次浏览器授权，又不会挂到天荒地老。 */
   const OAUTH_POLL_INTERVAL_MS = 2000;
@@ -3456,10 +3460,10 @@
 
   /** 正在等的那一次浏览器授权；`null` 表示没在等。
    *
-   *  渲染要的字段（provider / name / authorizeUrl / callbackBase）与轮询要的字段
-   *  （timer / deadline / failures）放在同一个对象上：面板画的、定时器问的、取消关掉的
-   *  都是"这一次等待"，拆成两份迟早会不一致。定时器只有 `stopOAuthWait` 一个出口，
-   *  取消、完成、超时、切页四条路都走它。 */
+   *  渲染要的字段（provider / name / label / authorizeUrl / callbackBase / baseline）与
+   *  轮询要的字段（timer / deadline / failures）放在同一个对象上：面板画的、定时器问的、
+   *  取消关掉的都是"这一次等待"，拆成两份迟早会不一致。定时器只有 `stopOAuthWait`
+   *  一个出口，取消、完成、超时、切页四条路都走它。 */
   let oauthWait = null;
 
   /** 停掉在等的那一次授权，并清掉"等待中"的状态。
@@ -3479,11 +3483,18 @@
     await renderModelPage();
   }
 
+  /** 账号名：备注名是**可选**的，没写时给一句人看得懂的说法，别显示一行空白
+   *  （空白会被当成"这里坏了"）。 */
+  function oauthAccountLabel(account) {
+    const label = account && account.label ? String(account.label).trim() : '';
+    return label || '未命名账号';
+  }
+
   /**
    * 「当前生效」卡片里的 OAuth 面板，紧接 API Key 那一行。
    *
-   * 那一行会写「已配置（OAuth 登录：openrouter）」，而"在哪登录、登完还要不要动配置"
-   * 正是看完这句话紧接着要问的事，所以入口放在这里，不再另开一张卡。
+   * 那一行会写「已配置（OAuth 登录：openrouter）」，而"在哪登录、登的是哪个账号、
+   * 登完还要不要动配置"正是看完这句话紧接着要问的事，所以入口放在这里，不再另开一张卡。
    *
    * `connected` 与 `configured` 是**两件事**：凭据躺在磁盘上、而 `[server_config]
    * oauth_provider` 没指向它时，登录等于没发生。这一格必须把话说透——否则留给人的
@@ -3493,7 +3504,7 @@
     const block = h('div', { class: 'oauth-block' },
       h('div', { class: 'card-head' },
         h('h4', { text: 'OAuth 登录' }),
-        h('span', { class: 'hint', text: '点一次「网页登录」，在浏览器里授权完就自动好了——不用去对方后台建 key，也不用改 .env' })));
+        h('span', { class: 'hint', text: '同一家可以登多个账号，当前使用的那个才是生效的。点「添加账户」在浏览器里授权一次就多一个' })));
 
     // 读不到状态时明说：面板空着会被当成"这个后台没有登录入口"。
     if (model.oauthError) {
@@ -3515,7 +3526,7 @@
     }
 
     block.append(h('div', { class: 'oauth-rows' },
-      ...providers.map((provider) => oauthProviderRow(provider, payload, current))));
+      ...providers.map((provider) => oauthProviderBlock(provider, payload, current))));
     if (oauthWait) block.append(oauthWaitingBlock(oauthWait));
     block.append(oauthManualBlock());
     block.append(h('div', {
@@ -3526,10 +3537,16 @@
     return block;
   }
 
-  /** 一家服务商一行：名字 + 状态，右边是这一家此刻唯一有意义的动作。 */
-  function oauthProviderRow(provider, payload, current) {
-    const connected = Boolean(provider.connected);
+  /**
+   * 一家供应商一格：名字 + 状态 + **它下面的全部账号** + 「添加账户」。
+   *
+   * 账号逐个成行（`oauthAccountRow`），当前使用的那个带标记：多账号之下"这家登录了"
+   * 已经不足以说明问题——同一家登了两个号，生效的只可能是其中一个。
+   */
+  function oauthProviderBlock(provider, payload, current) {
     const name = provider.name || provider.id;
+    const accounts = provider.accounts || [];
+    const connected = accounts.length > 0;
     // 正在等这一家的授权时，状态栏不能还写「未登录」——那是"什么都还没发生"的说法，
     // 而现在明明已经有人在浏览器里点着了。取消按钮不放在这一行：等待那一格（面板下方）
     // 才是"这一次等待"的家，切页、顶掉之后它也还在，行内按钮会跟着列表一起被重画。
@@ -3546,7 +3563,7 @@
     const notes = [];
     if (connected && !provider.configured) {
       notes.push(h('div', { class: 'oauth-row-note', text:
-        `这把凭据不会被用到：${payload.configured_provider
+        `这些凭据不会被用到：${payload.configured_provider
           ? `配置现在指向 ${payload.configured_provider}`
           : '配置里还没有指名的 oauth_provider'}。`
         + `要用它，去配置页把 [server_config] 的 oauth_provider 改成 ${provider.id} 再保存`
@@ -3554,51 +3571,83 @@
     }
     if (!connected && provider.configured && !waiting) {
       notes.push(h('div', { class: 'oauth-row-note', text:
-        '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点右边的「网页登录」补齐。' }));
+        '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点下面的「添加账户」补一个。' }));
     }
     if (connected && provider.configured && current.key_source === 'config') {
       notes.push(h('div', { class: 'oauth-row-note', text:
         '不过当前生效的密钥来自配置里写的 api_key（见上面「API Key」那一行），它排在 OAuth 之前；'
-        + '想让这把凭据真正接手，先把 server_config.api_key 清空。' }));
+        + '想让这里的账号真正接手，先把 server_config.api_key 清空。' }));
     }
+
+    // 备注名跟这一次登录一起送上去：网页登录的兑换发生在浏览器回调里，那一刻前端早就
+    // 把请求发出去了，服务端只能靠"发起登录"这一趟拿到的备注名给新账号命名。
+    const labelInput = h('input', {
+      class: 'input oauth-label-input', type: 'text', autocomplete: 'off',
+      maxlength: '32', placeholder: '备注名（可选，例如「小号」）',
+      onkeydown: (event) => {
+        if (event.key === 'Enter') addOAuthAccount(provider, labelInput, addButton);
+      },
+    });
+    const addButton = h('button', {
+      class: 'btn small', text: '添加账户',
+      title: `开一个新标签页去 ${name} 授权；回来时这家下面会多出一个账号，并成为当前使用的那个`,
+      onclick: () => addOAuthAccount(provider, labelInput, addButton),
+    });
 
     return h('div', { class: 'oauth-row' },
       h('div', { class: 'oauth-row-main' },
         h('span', { class: 'oauth-row-name', text: name }),
         h('span', { class: `pill ${state.kind}`, title: state.title },
           h('span', { class: 'pill-text', text: state.text })),
-        provider.obtained_at
-          ? h('span', { class: 'hint', text: `登录于 ${fmtTime(provider.obtained_at)}` })
-          : null),
-      h('div', { class: 'oauth-row-actions' },
-        waiting
-          ? null
-          : (connected
-            ? h('button', {
-              class: 'btn ghost small', text: '退出登录',
-              title: `忘掉 ${name} 的凭据；配置里的 oauth_provider 不动，之后可以再登一次`,
-              onclick: (event) => logoutOAuthProvider(provider, event.currentTarget),
-            })
-            : h('button', {
-              class: 'btn small', text: '网页登录',
-              title: `开一个新标签页去 ${name} 授权，凭据由服务端存下；这里会自动变成已登录`,
-              onclick: (event) => beginOAuthLogin(provider, event.currentTarget),
-            }))),
+        h('span', { class: 'hint', text: accounts.length ? `${accounts.length} 个账号` : '还没有账号' })),
+      h('div', { class: 'oauth-accounts' },
+        connected
+          ? accounts.map((account) => oauthAccountRow(provider, account, accounts))
+          : h('div', { class: 'oauth-account-empty', text: '这家还没有登录过。点下面的「添加账户」走一次浏览器授权。' })),
+      h('div', { class: 'oauth-add' }, labelInput, addButton),
       ...notes);
   }
 
+  /** 一个账号一行：名字 + 「正在使用」标记 + 登录时间 + 切换 / 删除。
+   *
+   *  当前使用的那个**不给「切换」**（切到自己身上没有意义），而且标记要写在行首：
+   *  一眼扫过去先看到"哪个在生效"，再看要不要换。 */
+  function oauthAccountRow(provider, account, siblings) {
+    const name = provider.name || provider.id;
+    const label = oauthAccountLabel(account);
+    return h('div', { class: `oauth-account${account.active ? ' active' : ''}` },
+      h('span', { class: 'oauth-account-label', text: label }),
+      account.active
+        ? h('span', { class: 'pill ok', title: '现在生效的是这个账号的凭据' },
+          h('span', { class: 'pill-text', text: '正在使用' }))
+        : null,
+      h('span', { class: 'hint oauth-account-time', text: `登录于 ${fmtTime(account.obtained_at)}` }),
+      h('div', { class: 'oauth-account-actions' },
+        account.active ? null : h('button', {
+          class: 'btn ghost small', text: '切换',
+          title: `改用「${label}」的凭据；下一次请求就生效，配置不用动`,
+          onclick: (event) => switchOAuthAccount(provider, account, event.currentTarget),
+        }),
+        h('button', {
+          class: 'btn ghost small danger', text: '删除',
+          title: `从 ${name} 下面删掉「${label}」这一个账号`,
+          onclick: (event) => removeOAuthAccount(provider, account, siblings, event.currentTarget),
+        })));
+  }
+
   /**
-   * 「等待授权中…」那一格：从点下「网页登录」到服务端把凭据落盘之间的全部界面。
+   * 「等待授权中…」那一格：从点下「添加账户」到服务端把凭据落盘之间的全部界面。
    *
    * 这一段里人待在**另一个标签页**（授权页）上，所以这里不要求他做任何事，只留两条出口：
    * 「取消」停止等待；授权页被浏览器拦下来（`window.open` 被弹窗拦截）时手动再打开一次。
    * 那个链接同时也是"打不开"时的兜底——它是一次真实的点击，绝不会被拦。
    */
   function oauthWaitingBlock(wait) {
+    const what = wait.label ? `${wait.name}（${wait.label}）` : wait.name;
     return h('div', { class: 'oauth-pending oauth-wait' },
       h('div', { class: 'oauth-wait-head' },
         icon('refresh', 'spin'),
-        h('span', { class: 'oauth-row-name', text: `等待授权中：${wait.name}` }),
+        h('span', { class: 'oauth-row-name', text: `等待授权中：${what}` }),
         h('button', {
           class: 'btn ghost small', text: '取消',
           title: '停止等待。授权页可以留着——那边完成后凭据照样落盘，回到这一页刷新就能看到',
@@ -3606,7 +3655,7 @@
         })),
       h('div', { class: 'hint', text:
         '在新标签页里完成授权即可：浏览器会跳回本后台，服务端自己把凭据存下来，'
-        + '这里随后自动变成「已登录」——不需要复制任何东西。' }),
+        + '这里随后自动多出一个账号——不需要复制任何东西。' }),
       h('div', { class: 'hint' },
         '授权页没打开？',
         h('a', {
@@ -3615,14 +3664,15 @@
         }),
         '。'),
       h('div', { class: 'hint', text:
-        `授权地址按你现在访问后台的地址拼：${wait.callbackBase}；换了访问地址请重新点一次「网页登录」。` }));
+        `授权地址按你现在访问后台的地址拼：${wait.callbackBase}；换了访问地址请重新点一次「添加账户」。` }));
   }
 
   /**
    * 兜底那条路：浏览器够不到回调地址时，把回调 URL 粘回来交给服务端兑现。
    *
    * 主路径已经不需要人做任何事，所以这一格**收进折叠**里当次要入口：平时不占版面，
-   * 真遇到"浏览器在另一台机器上、跳不回这个后台"再展开。
+   * 真遇到"浏览器在另一台机器上、跳不回这个后台"再展开。备注名不用在这里再填一次——
+   * 它跟着发起登录时的那个 `state` 存在服务端（见 addOAuthAccount）。
    */
   function oauthManualBlock() {
     const input = h('input', {
@@ -3644,7 +3694,7 @@
   }
 
   /**
-   * 发起一次登录：开授权页，然后开始等它完成。
+   * 发起一次登录：开授权页，然后开始等它完成。**新账号与备注名都在这一趟定下来。**
    *
    * `callback_base` 必须由前端给：服务端知道自己 bind 在哪，但不知道运维是从哪台机器、
    * 走哪条隧道访问后台的。回调地址跟浏览器实际用的 origin 一致，授权完才跳得回来。
@@ -3652,33 +3702,38 @@
    * 授权页用 `window.open` 开**新标签页**，绝不用 `window.location`：那会把后台自己
    * 导航走，这一页（连同轮询）就没了，回来还得重新点一遍。
    */
-  async function beginOAuthLogin(provider, button) {
+  async function addOAuthAccount(provider, labelInput, button) {
+    const name = provider.name || provider.id;
+    const label = labelInput && labelInput.value ? labelInput.value.trim() : '';
     button.disabled = true;
+
     button.textContent = '取授权地址…';
     let login;
     try {
       login = await api('/api/oauth/login', {
         method: 'POST',
-        body: { provider: provider.id, callback_base: window.location.origin },
+        body: { provider: provider.id, callback_base: window.location.origin, label },
       });
     } catch (problem) {
       toast(`发起登录失败：${problem.message}`, 'bad', 9000);
       button.disabled = false;
-      button.textContent = '网页登录';
+      button.textContent = '添加账户';
       return;
     }
     if (!login || !login.authorize_url) {
       toast('服务端没有给出授权地址，这次登录没有开始', 'bad', 9000);
       button.disabled = false;
-      button.textContent = '网页登录';
+      button.textContent = '添加账户';
       return;
     }
     // 名字一并记住：等待中那句话要写给人看，而接口回的是 id。
     // （`noopener` 的 `window.open` 按规范一律返回 null，所以不看返回值判断有没有被拦；
     //   等待那一格里常备一个「点这里手动打开」的链接，被拦下来时点它就行。）
     window.open(login.authorize_url, '_blank', 'noopener');
-    startOAuthWait({ ...login, name: provider.name || provider.id });
-    toast(`去 ${provider.name || provider.id} 的授权页完成授权，这里会自动变成「已登录」`, 'ok', 9000);
+    startOAuthWait({ ...login, name, label });
+    toast(label
+      ? `去 ${name} 的授权页完成授权，回来会多出一个「${label}」账号`
+      : `去 ${name} 的授权页完成授权，回来会多出一个账号`, 'ok', 9000);
     await renderModelPage();
   }
 
@@ -3689,9 +3744,16 @@
    *  地方无限跑"的是下面那个 5 分钟上限：到点就停，并说一句可以重试。 */
   function startOAuthWait(login) {
     stopOAuthWait();
+    // **记住此刻已有的账号 id**：登录成功的判据是"多出一个没见过的 id"。
+    // 只看 `connected` 会当场误判——这家本来就有账号时它一直是 true，第一次轮询就会
+    // 宣布成功，而人这时还在另一个标签页上没点完授权。
+    const row = ((model.oauth && model.oauth.providers) || [])
+      .find((provider) => provider.id === login.provider);
     const wait = {
       provider: login.provider,
       name: login.name,
+      label: login.label || '',
+      baseline: ((row && row.accounts) || []).map((account) => account.id),
       authorizeUrl: login.authorize_url,
       callbackBase: login.callback_base || '',
       deadline: Date.now() + OAUTH_POLL_TIMEOUT_MS,
@@ -3703,14 +3765,14 @@
     wait.timer = setInterval(() => { pollOAuthWait(wait); }, OAUTH_POLL_INTERVAL_MS);
   }
 
-  /** 问一次：服务端把凭据写下去之后 `connected` 会翻成 true，那就是登录成功。 */
+  /** 问一次：服务端把新账号写下去之后，这家会多出一个没见过的账号 id——那就是登录成功。 */
   async function pollOAuthWait(wait) {
     // 已经被取消 / 被切页停掉：这一次已经不属于任何人。
     if (oauthWait !== wait) return;
     // 到点就停，而且**先于"上一次还没回来"这一条判**：上一次正挂在半路（隧道断在中间）
     // 时，只靠"请求回来再看时间"会让轮询无限期留着。
     if (Date.now() >= wait.deadline) {
-      await settleOAuthWait(wait, `没等到 ${wait.name} 的授权，可以再点一次「网页登录」`, 'warn');
+      await settleOAuthWait(wait, `没等到 ${wait.name} 的授权，可以再点一次「添加账户」`, 'warn');
       return;
     }
     // 上一次还没回来（隧道慢）：不叠第二个请求，等下一拍。
@@ -3736,14 +3798,20 @@
     wait.inFlight = false;
     wait.failures = 0;
     const row = (payload.providers || []).find((provider) => provider.id === wait.provider);
+    if (!row) return;
     // 先看结果、再让下一拍去看时间：正好卡在 5 分钟那一刻完成的一次授权不该被丢掉。
-    if (row && row.connected) await settleOAuthWait(wait, `已登录 ${wait.name}`, 'ok');
+    const fresh = (row.accounts || []).filter((account) => !wait.baseline.includes(account.id));
+    if (fresh.length) {
+      const account = fresh[fresh.length - 1];
+      await settleOAuthWait(wait, `已为 ${wait.name} 添加账号「${oauthAccountLabel(account)}」`, 'ok');
+    }
   }
 
   /** 收尾：停下来、把「等待中」从面板上摘掉、重拉模型与登录状态。
    *
-   *  成功与超时走同一条路，区别只在提示语。两边都必须重拉 `/api/model`：上面「API Key」
-   *  那一行的来源说明（`key_source_text`）跟着变，只重画登录状态会对不上。 */
+   *  成功与超时走同一条路，区别只在提示语。两边都必须重拉 `/api/model` 与
+   *  `/api/oauth/providers`（`renderModelPage` 一次拉这两份）：上面「API Key」那一行的
+   *  来源说明（`key_source_text`）与这里的账号列表都要跟着变，只重画一半会对不上。 */
   async function settleOAuthWait(wait, message, kind) {
     if (oauthWait !== wait) return;
     stopOAuthWait();
@@ -3757,7 +3825,7 @@
    * 把粘回来的回调 URL / 授权码交给服务端兑现。
    *
    * 这条是兜底路，但**它可能和主路径撞车**：粘回来兑现成功时，正在跑的轮询下一拍也会
-   * 看到 `connected`，于是同一个成功报两遍。所以兑现成功后先把等待停掉（`oauthWait`
+   * 看到新账号，于是同一个成功报两遍。所以兑现成功后先把等待停掉（`oauthWait`
    * 一清，在途那次请求的结果就被丢弃）。
    */
   async function finishOAuthLogin(input, button) {
@@ -3780,29 +3848,70 @@
     }
     // 这一次登录已经兑现，页面上那一步不该再留着。
     stopOAuthWait();
-    toast(`已登录 ${outcome.provider}`, 'ok');
+    toast(`已为 ${outcome.provider} 添加账号「${outcome.label || '未命名账号'}」`, 'ok');
     await renderModelPage();
     await refreshHealth();
   }
 
   /**
-   * 退出登录 = 让服务端忘掉这家的凭据。这一步不可逆（要重新走一遍浏览器授权），
-   * 而且**不会**动配置里的 `oauth_provider`：它若还指着这家，模型会因为取不到密钥而报错。
+   * 切换当前使用的账号。
+   *
+   * **切换之后必须重拉 `/api/model`**：密钥来源就在那张卡的「API Key」那一行上
+   * （`key_source_text`），只重画账号列表的话，上面那行还会写着上一个账号的说法。
+   * 服务端那边不用做任何事——`resolved_api_key()` 每次都重新读凭据文件，文件一改就生效。
    */
-  async function logoutOAuthProvider(provider, button) {
+  async function switchOAuthAccount(provider, account, button) {
     const name = provider.name || provider.id;
-    if (!window.confirm(`忘掉 ${name} 的登录凭据？\n\n`
-      + '配置里的 oauth_provider 不会跟着改——它若还指着这家，'
-      + '模型会因为取不到密钥而报错，要重新登录一次才能恢复。')) return;
+    const label = oauthAccountLabel(account);
     button.disabled = true;
-    button.textContent = '退出中…';
+    button.textContent = '切换中…';
     try {
-      const outcome = await api('/api/oauth/logout', { method: 'POST', body: { provider: provider.id } });
-      toast(outcome.removed ? `已退出 ${name}` : `${name} 本来就没有登录`, 'ok');
+      const outcome = await api('/api/oauth/accounts/activate', {
+        method: 'POST',
+        body: { provider: provider.id, account_id: account.id },
+      });
+      toast(`已切到「${outcome.label || label}」——${name} 下一次取密钥就是它`, 'ok', 9000);
     } catch (problem) {
-      toast(`退出登录失败：${problem.message}`, 'bad', 9000);
+      // 多半是这一个已经在别处被删掉了：提示之外照样重画，让列表回到真相上。
+      toast(`切换失败：${problem.message}`, 'bad', 9000);
+    }
+    await renderModelPage();
+    await refreshHealth();
+  }
+
+  /**
+   * 删除一个账号。**确认框必须把后果说完**：删掉的若是当前正在使用的那个，等于当场
+   * 换一把钥匙——不说清楚，人只会看到模型忽然报"没有可用的密钥"。
+   *
+   * 接手的那个按服务端的口径算（剩下的第一个），前端只是**把同一件事提前说出来**；
+   * 真正的判定只有服务端那一份，删完回来的 `note` 才是权威说法。
+   */
+  async function removeOAuthAccount(provider, account, siblings, button) {
+    const name = provider.name || provider.id;
+    const label = oauthAccountLabel(account);
+    const others = (siblings || []).filter((other) => other.id !== account.id);
+    const successor = others.find((other) => other.active) || others[0];
+    const consequence = account.active
+      ? (successor
+        ? `它是当前正在使用的那个，删掉之后会立刻改用「${oauthAccountLabel(successor)}」的凭据（不用重载配置）。`
+        : `它是当前正在使用的那个，也是最后一个：删掉之后 ${name} 就没有任何凭据了，`
+          + '模型会因为取不到密钥而失败，要重新登录一次才能恢复。')
+      : '它不是当前正在使用的那个，现在生效的凭据不受影响。';
+    if (!window.confirm(`删除 ${name} 的账号「${label}」？\n\n${consequence}`)) return;
+    button.disabled = true;
+    button.textContent = '删除中…';
+    try {
+      const outcome = await api('/api/oauth/accounts/remove', {
+        method: 'POST',
+        body: { provider: provider.id, account_id: account.id },
+      });
+      // 服务端那句 note 才是权威的（它知道删完之后到底在用哪个），照原样显示。
+      toast(outcome.note || (outcome.removed ? `已删除「${label}」` : `「${label}」本来就不在`),
+        outcome.removed ? 'ok' : 'warn', 12000);
+    } catch (problem) {
+      toast(`删除失败：${problem.message}`, 'bad', 9000);
       button.disabled = false;
-      button.textContent = '退出登录';
+      button.textContent = '删除';
       return;
     }
     await renderModelPage();

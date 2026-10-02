@@ -10,22 +10,28 @@
 //! 两条路最后都落在 `yunxi::oauth::complete`，所以**安全性质只有一份**：`state` 一次性、
 //! 绑定 PKCE verifier、30 分钟过期。
 //!
-//! 这里**不回显任何密钥**：列出凭据只给 id 与时间，`oauth.json` 的内容永远不出这台机器。
+//! **一家供应商可以有多个账号**（2026-10-02 加）：`login` / `complete` 每次**新增**一个
+//! 账号并设为当前使用，`accounts/activate` 切换、`accounts/remove` 删一个、`logout`
+//! 删掉全部。既有字段一个都没少，只多出 `accounts` / `active_account_id` 这些。
+//!
+//! 这里**不回显任何密钥**：账号清单走的是 `yunxi::oauth::AccountSummary`，那个类型里
+//! 根本没有 `api_key` 字段，所以"哪天忘了脱敏"这件事不可能发生。
+
+use std::path::Path;
 
 use axum::Json;
-use axum::extract::{Path, Query};
+use axum::extract::{Path as UrlPath, Query};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiError;
 use crate::yunxi::oauth;
 
-/// 列出可用的供应商，以及各自登没登录。
+/// 列出可用的供应商，各自有哪些账号、当前用的是哪一个。
 ///
-/// **只报状态，不报密钥**——后台页面需要知道"能不能点登录"，不需要知道 key 是什么。
+/// **只报状态，不报密钥**——后台页面需要知道"能不能点登录、现在用的是哪个"，
+/// 不需要知道 key 是什么。
 pub(crate) async fn providers() -> Result<Json<Value>, ApiError> {
-    let connected: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> =
-        oauth::connected().into_iter().collect();
     // `[server_config] oauth_provider` 指的是哪家。**这一项必须报出来**：登录成功与
     // "这把 key 正在被使用"是两件事——配置没指向它时，凭据躺在磁盘上却一点作用都没有，
     // 而现象正是最难查的那种"我登录了却没生效"。
@@ -33,28 +39,67 @@ pub(crate) async fn providers() -> Result<Json<Value>, ApiError> {
         .server_config()
         .oauth_provider()
         .to_owned();
+    Ok(Json(payload_at(&oauth::credential_path(), &configured)))
+}
+
+/// 组装这份响应。**单独抽出来是为了可测**：它要的只是一个凭据文件路径，用例给一个
+/// 临时目录就行——不必碰真实的 `runtime/oauth.json`，也不必改进程级环境变量
+/// （那条路的代价见 `yunxi::oauth::credential_path_in` 的说明）。
+fn payload_at(credential_path: &Path, configured_provider: &str) -> Value {
     let rows: Vec<Value> = oauth::provider_ids()
         .into_iter()
         .filter_map(|id| {
             oauth::provider(id).map(|provider| {
-                let obtained_at = connected.get(id);
+                let accounts = oauth::accounts_at(credential_path, id);
+                let active = accounts.iter().find(|account| account.active);
                 json!({
                     "id": provider.id,
                     "name": provider.display_name,
-                    "connected": obtained_at.is_some(),
-                    "obtained_at": obtained_at.map(|at| at.to_rfc3339()),
-                    "configured": configured == provider.id,
+                    // 既有字段原样保留（前端与别处都在读）。多账号之后 `connected` 的含义
+                    // 是"这家至少有一个能用的账号"，`obtained_at` 说的是当前在用的那个。
+                    "connected": !accounts.is_empty(),
+                    "obtained_at": active.map(|account| account.obtained_at.to_rfc3339()),
+                    "configured": configured_provider == provider.id,
+                    // 新增：每个账号一行，**里面没有 api_key**。
+                    "active_account_id": active.map(|account| account.id.clone()),
+                    "accounts": accounts.iter().map(account_json).collect::<Vec<Value>>(),
                 })
             })
         })
         .collect();
-    Ok(Json(json!({
+    json!({
         "providers": rows,
-        "configured_provider": configured,
+        "configured_provider": configured_provider,
         "pending": oauth::pending_count(),
-        "credential_file": oauth::credential_path().display().to_string(),
+        // 报的是**这一份响应用的那个文件**（生产里就是 runtime/oauth.json；用例注入了
+        // 临时目录时报临时目录），而不是另外去读一次进程级的默认路径。
+        "credential_file": credential_path.display().to_string(),
         "note": "已登录但 configured=false 时凭据不会被使用——把 [server_config] 的 oauth_provider 指向它。",
-    })))
+    })
+}
+
+/// 一个账号在接口上的样子：id / 备注名 / 登录时间 / 是不是当前在用的。
+///
+/// **没有 `api_key`，也不该有。** 用例里有一条把整段响应序列化出来，断言里面
+/// 找不到那把 key 的任何影子。
+fn account_json(account: &oauth::AccountSummary) -> Value {
+    json!({
+        "id": account.id,
+        "label": display_label(account),
+        "obtained_at": account.obtained_at.to_rfc3339(),
+        "active": account.active,
+    })
+}
+
+/// 备注名是**可选**的：手写的文件里可能是空的，那就给一句人看得懂的说法，
+/// 而不是让页面显示一行空白（空白行会被当成"这里坏了"）。
+fn display_label(account: &oauth::AccountSummary) -> String {
+    let label = account.label.trim();
+    if label.is_empty() {
+        "未命名账号".to_owned()
+    } else {
+        label.to_owned()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +111,12 @@ pub(crate) struct LoginRequest {
     /// 走哪条隧道**访问它的。让前端把它实际用的 origin 传上来，回调地址才与浏览器一致。
     #[serde(default)]
     pub callback_base: Option<String>,
+    /// 这次要新增的账号叫什么叫（备注名，可空）。
+    ///
+    /// 必须在这里给：网页登录那条路的兑换发生在**浏览器回调里**，那一刻前端早就把请求
+    /// 发出去了，只有"发起登录"这一趟能拿到人填的备注名，所以它跟着 `state` 一起存着。
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// 开始一次登录，返回浏览器该打开的地址。
@@ -77,13 +128,15 @@ pub(crate) async fn login(Json(request): Json<LoginRequest>) -> Result<Json<Valu
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(default_callback_base);
-    let (state, authorize_url) = oauth::begin(&request.provider, &callback_base)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let (state, authorize_url) =
+        oauth::begin(&request.provider, &callback_base, request.label.as_deref())
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(json!({
         "provider": request.provider,
         "state": state,
         "authorize_url": authorize_url,
         "callback_base": callback_base,
+        "label": request.label,
         "instructions": "在浏览器里打开 authorize_url 完成授权。如果回调页面打不开（浏览器够不到管理后台），把地址栏里那串完整 URL 复制出来，交给 POST /api/oauth/complete。",
     })))
 }
@@ -92,20 +145,107 @@ pub(crate) async fn login(Json(request): Json<LoginRequest>) -> Result<Json<Valu
 pub(crate) struct CompleteRequest {
     /// 完整回调 URL、`code=...` 片段，或裸授权码。
     pub input: String,
+    /// 这次新增的账号的备注名（可空）。发起登录时已经给过的话，这里不必再给。
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
-/// 用粘回来的回调地址走完登录。
+/// 用粘回来的回调地址走完登录：**新增**一个账号并设为当前使用。
 pub(crate) async fn complete(
     Json(request): Json<CompleteRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let provider = oauth::complete_from_redirect(&request.input)
+    let login = oauth::complete_from_redirect(&request.input, request.label.as_deref())
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(json!({
-        "provider": provider,
+        "provider": login.provider_id,
         "connected": true,
-        "note": "凭据已落盘。若 [server_config] 的 oauth_provider 指向它，配置重载后即生效。",
+        "account_id": login.account.id,
+        "label": display_label(&login.account),
+        "note": "凭据已作为新账号落盘，并已设为当前使用。配置里的 oauth_provider 指向它时，下一次取密钥就是这一把。",
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ActivateRequest {
+    pub provider: String,
+    pub account_id: String,
+}
+
+/// 切换这家当前使用的账号。
+///
+/// 文件一改就生效（`ServerConfig::resolved_api_key` 每次都重新读），所以这一步**不需要
+/// 重载配置**；前端要跟着重拉 `/api/model`，让"当前生效"那张卡上的密钥来源一起更新。
+pub(crate) async fn activate_account(
+    Json(request): Json<ActivateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let switched = oauth::activate(&request.provider, &request.account_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let Some(account) = switched else {
+        // 拿旧列表点了一下、或者另一个标签页刚把它删了：说明白，别报 500。
+        return Err(ApiError::bad_request(format!(
+            "{} 下面没有这个账号（可能已经在别处删掉了），当前使用的账号没有变。",
+            request.provider
+        )));
+    };
+    Ok(Json(json!({
+        "provider": request.provider,
+        "activated": true,
+        "account_id": account.id,
+        "label": display_label(&account),
+        "note": "已经切到这一个；下一次取密钥就生效，配置不用动。",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RemoveRequest {
+    pub provider: String,
+    pub account_id: String,
+}
+
+/// 删掉一个账号，并**在返回里说清接下来用哪个**。
+///
+/// 删一个不存在的账号不是错误：那是两个标签页都点过删除的正常结果，报 500 只会让人
+/// 以为凭据文件坏了。
+pub(crate) async fn remove_account(
+    Json(request): Json<RemoveRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let removal = oauth::remove_account(&request.provider, &request.account_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "provider": request.provider,
+        "removed": removal.removed,
+        "was_active": removal.was_active,
+        "remaining": removal.remaining,
+        "active_account_id": removal.active.as_ref().map(|account| account.id.clone()),
+        "active_label": removal.active.as_ref().map(display_label),
+        "note": removal_note(&request.provider, &removal),
+    })))
+}
+
+/// 删除之后那句"接下来用哪个"。**这句话是这个接口的主要产出**：删掉正在使用的那个
+/// 等于当场换了一把钥匙，而密钥来源不在这一页上（在"当前生效"那张卡里）。
+fn removal_note(provider_id: &str, removal: &oauth::Removal) -> String {
+    match (&removal.active, removal.removed, removal.was_active) {
+        (_, false, _) => match &removal.active {
+            Some(account) => format!(
+                "这个账号本来就不在 {provider_id} 下面，没有改动；当前使用的仍然是「{}」。",
+                display_label(account)
+            ),
+            None => format!("这个账号本来就不在 {provider_id} 下面，没有改动。"),
+        },
+        (Some(account), true, true) => format!(
+            "删掉的正是当前使用的那个，已经换用「{}」。配置不用动，下一次取密钥就是它。",
+            display_label(account)
+        ),
+        (Some(account), true, false) => {
+            format!("已经删掉；当前使用的仍然是「{}」。", display_label(account))
+        }
+        (None, true, _) => format!(
+            "已经删掉，{provider_id} 下面一个账号都不剩了。配置里的 oauth_provider 若还指着它，\
+             取密钥会失败——再登一个，或者把那一项清掉。"
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,14 +253,26 @@ pub(crate) struct LogoutRequest {
     pub provider: String,
 }
 
-/// 忘掉某家的凭据（退出登录）。
+/// 忘掉某家的**全部**账号（退出登录）。
+///
+/// 语义与从前一致（整家清空），只是现在要如实报出**删掉了几个**：多账号之后
+/// "成功"这两个字太含糊，人需要知道刚才那一下是不是把备用账号也一起带走了。
 pub(crate) async fn logout(Json(request): Json<LogoutRequest>) -> Result<Json<Value>, ApiError> {
     let removed =
         oauth::forget(&request.provider).map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Json(json!({
         "provider": request.provider,
-        "removed": removed,
-        "note": "已经忘掉了；若 [server_config] 的 oauth_provider 仍指向它，重启/重载后会报未配置密钥。",
+        "removed": removed > 0,
+        "removed_accounts": removed,
+        "note": if removed > 0 {
+            format!(
+                "已经删掉 {} 的全部 {removed} 个账号；若 [server_config] 的 oauth_provider 仍指向它，\
+                 取密钥会失败，重新登录一次才能恢复。",
+                request.provider
+            )
+        } else {
+            format!("{} 本来就没有登录过，没有改动。", request.provider)
+        },
     })))
 }
 
@@ -139,7 +291,7 @@ pub(crate) struct CallbackQuery {
 /// 随机、一次性、30 分钟过期，且与这次登录的 PKCE verifier 绑定；没有待处理登录的 `state`
 /// 一律拒绝。响应是给人看的 HTML，不是 JSON。
 pub(crate) async fn callback(
-    Path(state): Path<String>,
+    UrlPath(state): UrlPath<String>,
     Query(query): Query<CallbackQuery>,
 ) -> axum::response::Html<String> {
     if let Some(error) = query.error.as_deref() {
@@ -156,13 +308,15 @@ pub(crate) async fn callback(
             false,
         ));
     };
-    match oauth::complete(&state, code).await {
-        Ok(provider) => axum::response::Html(page(
+    match oauth::complete(&state, code, None).await {
+        Ok(login) => axum::response::Html(page(
             "登录成功",
-            &format!(
-                "已为 {provider} 保存凭据。可以关掉这个页面回到后台。\
-                 若配置里的 oauth_provider 指向它，重载配置后生效。"
-            ),
+            &escape_html(&format!(
+                "已为 {} 新增账号「{}」，并设为当前使用。可以关掉这个页面回到后台。\
+                 若配置里的 oauth_provider 指向它，下一次取密钥就是这一把。",
+                login.provider_id,
+                display_label(&login.account),
+            )),
             true,
         )),
         Err(error) => {
@@ -215,6 +369,21 @@ fn escape_html(value: &str) -> String {
 mod tests {
     use super::*;
 
+    /// 每条用例自己的临时目录——**绝不碰进程级环境变量**（那条路的代价见
+    /// `yunxi::oauth::credential_path_in` 的说明）。
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kovi-oauth-api-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        // 先清空再建：上一次跑挂在这一步留下的残file不该影响这一次（理由见
+        // `yunxi::oauth` 用例里同一个 helper）。
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
     /// **结果页必须转义。** 回调页会把供应商返回的错误原样显示，不转义等于把一段
     /// 可控文本变成我们域名下的脚本。
     #[test]
@@ -231,5 +400,127 @@ mod tests {
         let rendered = page("登录成功", "已保存凭据。", true);
         assert!(!rendered.contains("code="));
         assert!(rendered.contains("已保存凭据"));
+    }
+
+    /// **接口这一层绝不能带出 api_key。**
+    ///
+    /// 这条不是"小心一点"的问题：`GET /api/oauth/providers` 的结果会进浏览器缓存、
+    /// 截图与前端日志，一旦带上密钥就等于把它搬出了这台机器。判据写死成"整段响应里
+    /// 找不到那把 key"——以后往账号里加字段时，它会当场红。
+    #[test]
+    fn the_providers_payload_never_carries_an_api_key() {
+        let dir = temp_dir("payload");
+        let path = oauth::credential_path_in(&dir);
+        oauth::store_account_at(&path, "openrouter", "sk-or-v1-secret-one", Some("大号"))
+            .expect("账号一");
+        let second =
+            oauth::store_account_at(&path, "openrouter", "sk-or-v1-secret-two", Some("小号"))
+                .expect("账号二");
+
+        let payload = payload_at(&path, "openrouter");
+        let rendered = payload.to_string();
+        assert!(
+            !rendered.contains("secret-one") && !rendered.contains("secret-two"),
+            "响应里出现了 key：{rendered}"
+        );
+        assert!(
+            !rendered.contains("sk-or-v1-"),
+            "响应里出现了 key 前缀：{rendered}"
+        );
+
+        let row = &payload["providers"][0];
+        assert_eq!(row["id"], json!("openrouter"));
+        assert_eq!(row["connected"], json!(true));
+        assert_eq!(row["configured"], json!(true));
+        assert_eq!(row["active_account_id"], json!(second.id));
+        let accounts = row["accounts"].as_array().expect("accounts 应是数组");
+        assert_eq!(accounts.len(), 2, "两个账号都要列出来");
+        assert_eq!(accounts[0]["label"], json!("大号"));
+        assert_eq!(accounts[0]["active"], json!(false));
+        assert_eq!(accounts[1]["label"], json!("小号"));
+        assert_eq!(accounts[1]["active"], json!(true));
+        assert!(
+            accounts[0]["obtained_at"].is_string(),
+            "每个账号要报登录时间"
+        );
+        for account in accounts {
+            assert!(
+                account.get("api_key").is_none(),
+                "账号对象里不该有 api_key：{account}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **线上那份旧格式**（2026-10-02 之前写的 `oauth.json`）在接口上必须显示成
+    /// "只有一个账号，且它就是当前使用的"——这正是加多账号之前那台机器的状态。
+    #[test]
+    fn a_legacy_file_shows_up_as_one_active_account() {
+        let dir = temp_dir("legacy-payload");
+        let path = oauth::credential_path_in(&dir);
+        std::fs::write(
+            &path,
+            r#"{"providers":{"openrouter":{"api_key":"sk-or-v1-legacy-key","obtained_at":"2026-10-02T08:10:07Z","provider_name":"OpenRouter"}}}"#,
+        )
+        .expect("写入旧格式凭据");
+
+        let payload = payload_at(&path, "openrouter");
+        let rendered = payload.to_string();
+        assert!(
+            !rendered.contains("legacy-key"),
+            "旧凭据也不能回显：{rendered}"
+        );
+        let row = &payload["providers"][0];
+        assert_eq!(row["connected"], json!(true), "旧格式读出来就是已登录");
+        assert_eq!(row["configured"], json!(true));
+        let accounts = row["accounts"].as_array().expect("accounts 应是数组");
+        assert_eq!(accounts.len(), 1, "旧格式只有一个账号");
+        assert_eq!(accounts[0]["active"], json!(true), "它就是当前使用的");
+        assert_eq!(
+            accounts[0]["label"],
+            json!("未命名账号"),
+            "旧格式里没有备注名，接口要给一句人看得懂的说法，而不是空字符串"
+        );
+        assert_eq!(
+            accounts[0]["obtained_at"],
+            json!("2026-10-02T08:10:07+00:00")
+        );
+        assert_eq!(row["active_account_id"], accounts[0]["id"]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 删除之后那句"接下来用哪个"必须真的说清楚——**它是这个接口的主要产出**。
+    #[test]
+    fn removal_notes_name_what_is_used_next() {
+        let dir = temp_dir("notes");
+        let path = oauth::credential_path_in(&dir);
+        let first =
+            oauth::store_account_at(&path, "openrouter", "key-one", Some("大号")).expect("账号一");
+        let second =
+            oauth::store_account_at(&path, "openrouter", "key-two", Some("小号")).expect("账号二");
+
+        let removal = oauth::remove_account_at(&path, "openrouter", &second.id).expect("删除");
+        let note = removal_note("openrouter", &removal);
+        assert!(note.contains("大号"), "要指名接下来用哪个：{note}");
+
+        let removal = oauth::remove_account_at(&path, "openrouter", "ghost").expect("删除");
+        let note = removal_note("openrouter", &removal);
+        assert!(note.contains("没有改动"), "没删到东西要如实说：{note}");
+        assert!(note.contains("大号"), "并说明当前用的还是它：{note}");
+
+        let removal = oauth::remove_account_at(&path, "openrouter", &first.id).expect("删除");
+        let note = removal_note("openrouter", &removal);
+        assert!(
+            note.contains("一个账号都不剩"),
+            "没有可用的了要说清：{note}"
+        );
+        assert!(
+            note.contains("oauth_provider"),
+            "并说清配置还指着它意味着什么：{note}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

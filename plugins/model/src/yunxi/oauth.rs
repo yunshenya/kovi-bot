@@ -30,6 +30,7 @@ use chrono::{DateTime, Duration, Utc};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 /// 授权码流程的形态。目前只有 PKCE 一种，留成枚举是为了让"供应商是数据"这件事
 /// 在类型上成立——加设备码（RFC 8628）时这里加一个分支，调用方不用改。
@@ -123,6 +124,11 @@ pub(crate) struct PendingLogin {
     pub provider_id: &'static str,
     pub verifier: String,
     pub created_at: DateTime<Utc>,
+    /// 这次登录要新增的账号叫什么（可选备注名）。
+    ///
+    /// 存在**这里**而不是兑换那一刻的入参上：网页登录那条路是浏览器自己去回调的，
+    /// 兑换发生时前端早就把请求发出去了，只有"发起登录时"那一次能拿到人填的备注名。
+    pub label: Option<String>,
 }
 
 /// 待处理登录的超时。授权页停留太久之后，`state` 不该还能被兑现。
@@ -138,8 +144,13 @@ fn prune_expired(pending: &mut HashMap<String, PendingLogin>, now: DateTime<Utc>
 /// 开始一次登录：生成 PKCE 与 `state`，返回**浏览器该打开的地址**。
 ///
 /// `callback_base` 是管理后台对外可达的根（例如 `http://127.0.0.1:6098`）；回调路径是
-/// `/oauth/callback/<state>`，`state` 随机且一次性。
-pub(crate) fn begin(provider_id: &str, callback_base: &str) -> Result<(String, String)> {
+/// `/oauth/callback/<state>`，`state` 随机且一次性。`label` 是这次要新增的账号的备注名
+/// （可空），它跟着 `state` 一起存着，等兑换成功时落到那个新账号上。
+pub(crate) fn begin(
+    provider_id: &str,
+    callback_base: &str,
+    label: Option<&str>,
+) -> Result<(String, String)> {
     let provider = provider(provider_id)
         .ok_or_else(|| anyhow::anyhow!("未知的 OAuth 供应商: {provider_id}"))?;
     if provider.flow != FlowShape::AuthorizationCodePkce {
@@ -175,6 +186,10 @@ pub(crate) fn begin(provider_id: &str, callback_base: &str) -> Result<(String, S
             provider_id: provider.id,
             verifier,
             created_at: now,
+            label: label
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
         },
     );
     Ok((state, authorize.to_string()))
@@ -255,9 +270,32 @@ pub(crate) fn parse_redirect(input: &str) -> Option<(String, Option<String>)> {
 // 凭据存储
 // ---------------------------------------------------------------------------
 
-/// 落盘的一条凭据。
+/// 落盘的一条凭据，同时也是**一个账号**。
+///
+/// 多账号是后加的（2026-10-02）：同一家供应商能登好几个账号（大号 + 小号 + 备用），
+/// 后台能来回切；而在这之前一家只能有一条凭据，换账号只能"退出登录再登一次"。
+/// 现在的形状是：
+///
+/// ```json
+/// {"providers":{"openrouter":{
+///   "active":"<account_id>",
+///   "accounts":[{"id":"<id>","label":"默认","api_key":"…","obtained_at":"…"}]
+/// }}}
+/// ```
+///
+/// `id` 与 `label` 都带 `#[serde(default)]`：**旧格式里没有这两项**（见 [`ProviderEntry`]），
+/// 缺了要能读出来，而不是把整份文件判成坏的。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoredCredential {
+    /// 账号的稳定标识，只由我们自己生成（随机），接口里用它指代一个账号。
+    ///
+    /// 旧格式没有这一项，读出来时**按 key 派生**一个（见 [`synthesized_id`]）：随机一个
+    /// 的话每次读都变，"切到这个账号"就永远指不到它。
+    #[serde(default)]
+    pub id: String,
+    /// 人写的备注名（"小号"、"同事的"）。空串＝没写。
+    #[serde(default)]
+    pub label: String,
     /// 换回来的 API key。**这是密钥，任何日志与接口都不得回显。**
     pub api_key: String,
     pub obtained_at: DateTime<Utc>,
@@ -266,10 +304,156 @@ pub(crate) struct StoredCredential {
     pub provider_name: String,
 }
 
+/// 一家供应商的全部账号，以及当前正在使用的是哪一个。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ProviderAccounts {
+    /// 当前使用的账号 id。
+    #[serde(default)]
+    active: Option<String>,
+    /// **这一项刻意不给 `#[serde(default)]`。** 正是"必须真的有 accounts 数组"把新格式与
+    /// 旧格式区分开；给了默认值之后任何 JSON 对象都能落进这一支，于是旧格式会被静默读成
+    /// "这家有零个账号"——那是最坏的一种读坏：文件明明在，人却登不进去，还没有任何报错。
+    accounts: Vec<StoredCredential>,
+}
+
+/// 文件里一家供应商的那一格。**两种形状都必须能读。**
+///
+/// 线上那份 `runtime/oauth.json`（2026-10-02 之前写下的）是旧形状：一家一条凭据，
+/// 没有 `accounts`。那是用户当时唯一能用的凭据，读坏了就等于让人登不进去——所以这里
+/// 不是"顺手兼容一下"，是硬性要求，并且有用例拿**旧格式原文**直接喂进来守着。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ProviderEntry {
+    /// 新格式：一家多个账号。
+    Multi(ProviderAccounts),
+    /// **旧格式**：一家一条凭据 = 只有一个账号，且它就是这个供应商当前使用的账号。
+    Legacy(StoredCredential),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CredentialFile {
     #[serde(default)]
-    providers: HashMap<String, StoredCredential>,
+    providers: HashMap<String, ProviderEntry>,
+}
+
+/// 新账号的 id：随机，不与 key 相关（否则换个账号就能从 id 反推点什么）。
+fn new_account_id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+/// 旧格式（或手写的新格式）里那条没有 id 的凭据：**按 key 派生一个稳定的 id**。
+///
+/// 必须是确定的：同一个文件读两次要得到同一个 id，否则列表里那个"切换"按钮指向的
+/// 是一个每次都变的影子。v5 是"命名空间 + 名字"的 SHA-1，输入是 key 本身，
+/// 输出不泄漏 key（它是单向的，且 122 bit 的取值空间里撞不出可利用的规律）。
+fn synthesized_id(api_key: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, api_key.as_bytes())
+        .simple()
+        .to_string()
+}
+
+/// 缺 id 的账号补一个稳定 id。**读路径上唯一的改写**，而且只改内存里的这一份。
+fn normalize_account(mut account: StoredCredential) -> StoredCredential {
+    if account.id.trim().is_empty() {
+        account.id = synthesized_id(&account.api_key);
+    }
+    account
+}
+
+/// 决定这一家当前用的是哪个账号。
+///
+/// `declared` 来自文件里的 `active`。它可能没写、可能是空串、也可能指向一个**已经不在
+/// 列表里的账号**（手改过文件，或者那个账号刚被删掉）。这三种情况一律回退到第一个，
+/// 一个都没有时返回 `None`——**这里绝不能 panic，也绝不能因此判定"没有凭据"**：
+/// 文件是我们自己写的，但它是磁盘上的数据，不是编译期能保证的东西。
+fn resolve_active(declared: Option<&str>, accounts: &[StoredCredential]) -> Option<String> {
+    let declared = declared.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(id) = declared
+        && let Some(account) = accounts.iter().find(|account| account.id == id)
+    {
+        return Some(account.id.clone());
+    }
+    accounts.first().map(|account| account.id.clone())
+}
+
+/// 把文件里的一格读成统一形态：一串账号 + 当前用的是哪一个。
+///
+/// **读取是只读的**：`GET /api/oauth/providers` 不该顺手改用户的文件（只读挂载、
+/// 权限收紧、"读一次就变样"的意外都从这里来）。真正的落盘迁移发生在下一次写入
+/// （`store_account` / `activate` / `remove_account` 都会把这一格写成新格式）。
+fn accounts_of(entry: &ProviderEntry) -> ProviderAccounts {
+    let (declared, raw): (Option<String>, Vec<StoredCredential>) = match entry {
+        ProviderEntry::Multi(multi) => (multi.active.clone(), multi.accounts.clone()),
+        // 旧格式：那唯一的一条就是当前使用的（`declared` 留空，由 resolve_active 落到它）。
+        ProviderEntry::Legacy(credential) => (None, vec![credential.clone()]),
+    };
+    let accounts: Vec<StoredCredential> = raw
+        .into_iter()
+        .map(normalize_account)
+        // 空 key 不算一个账号：它只可能是一次写坏的一半，列在页面上只会让人以为
+        // 多了一个能用的，点过去还会把模型弄哑。
+        .filter(|account| !account.api_key.trim().is_empty())
+        .collect();
+    ProviderAccounts {
+        active: resolve_active(declared.as_deref(), &accounts),
+        accounts,
+    }
+}
+
+/// 给接口与页面看的一个账号：**这里没有 `api_key`，也不该有**。
+///
+/// 单独一个类型不是洁癖：`GET /api/oauth/providers` 会把这一串直接序列化出去，而
+/// [`StoredCredential`] 里带着一把可直接使用的密钥。类型里没有那个字段，"哪天忘了
+/// 脱敏"这件事就不可能发生（另有一条用例把整段响应序列化出来，断言里面找不到 key）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountSummary {
+    pub id: String,
+    pub label: String,
+    pub obtained_at: DateTime<Utc>,
+    /// 是不是这一家当前正在使用的那一个。
+    pub active: bool,
+}
+
+/// 把一条凭据包成"当前使用的那个账号"的摘要。
+///
+/// 三个调用方（刚落盘的、刚切过去的、文件里此刻生效的）要的都是这一种；[`summarize`]
+/// 拿它当底，再按 `active` 逐个改。
+fn summary_of(account: &StoredCredential) -> AccountSummary {
+    AccountSummary {
+        id: account.id.clone(),
+        label: account.label.clone(),
+        obtained_at: account.obtained_at,
+        active: true,
+    }
+}
+
+fn summarize(accounts: &ProviderAccounts) -> Vec<AccountSummary> {
+    accounts
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut summary = summary_of(account);
+            summary.active = accounts.active.as_deref() == Some(account.id.as_str());
+            summary
+        })
+        .collect()
+}
+
+/// 删掉一个账号之后发生了什么。
+///
+/// **接口必须把"接下来用哪个"说清楚**：凭据文件一改就生效（`ServerConfig::resolved_api_key`
+/// 每次都重新读），删掉正在用的那个等于当场换了一把钥匙。不说清楚，留下的现象就是最难查的
+/// 那种"我什么都没动，它忽然就不回话了"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Removal {
+    /// 真的删掉了（`false` = 这个 id 本来就不在这家下面，什么都没改）。
+    pub removed: bool,
+    /// 删掉的是不是"当时正在使用"的那一个。
+    pub was_active: bool,
+    /// 删完之后正在使用的是哪个（一个都不剩时是 `None`）。
+    pub active: Option<AccountSummary>,
+    /// 这家还剩几个账号。
+    pub remaining: usize,
 }
 
 /// 凭据文件位置：与运行时覆盖配置同一个目录，同样不随发布重写。
@@ -342,23 +526,70 @@ fn write_file_at(path: &std::path::Path, file: &CredentialFile) -> Result<()> {
     Ok(())
 }
 
-/// 读取某家供应商的凭据。
+/// 读取某家供应商**当前使用**的那个账号的凭据。
+///
+/// 返回值就是"这一轮该用哪把 key"，所以 [`crate::config::ServerConfig::resolved_api_key`]
+/// 完全不必知道多账号这回事——它拿到的永远是当前在用的那一个。一个账号都没有时是 `None`。
 pub(crate) fn load(provider_id: &str) -> Option<StoredCredential> {
     load_at(&credential_path(), provider_id)
 }
 
 /// 指定路径下的读取（用例用）。
 pub(crate) fn load_at(path: &std::path::Path, provider_id: &str) -> Option<StoredCredential> {
-    read_file_at(path).ok()?.providers.get(provider_id).cloned()
+    let file = read_file_at(path).ok()?;
+    let accounts = accounts_of(file.providers.get(provider_id)?);
+    let active = accounts.active?;
+    accounts
+        .accounts
+        .into_iter()
+        .find(|account| account.id == active)
 }
 
-/// 落盘一条凭据，覆盖同名供应商。
-pub(crate) fn store(provider_id: &str, api_key: &str) -> Result<()> {
-    store_at(&credential_path(), provider_id, api_key)
+/// 某家供应商的全部账号（**没有 key**），当前使用的那一个带 `active = true`。
+///
+/// 只有带路径的这一份：唯一的生产调用方是 `GET /api/oauth/providers`，它把路径一路
+/// 传下来（`oauth_api::payload_at`），好让用例拿一个临时目录就能整份断言响应里有没有
+/// 密钥。没有"用默认路径"的那层包装，也就不存在"某条路绕过了注入"的可能。
+///
+/// 读不到文件、或者这一家一个账号都没有时返回空表——"没有账号"不是一种错误。
+pub(crate) fn accounts_at(path: &std::path::Path, provider_id: &str) -> Vec<AccountSummary> {
+    let Ok(file) = read_file_at(path) else {
+        return Vec::new();
+    };
+    match file.providers.get(provider_id) {
+        Some(entry) => summarize(&accounts_of(entry)),
+        None => Vec::new(),
+    }
+}
+
+/// 没给备注名时给一个认得出的默认名：第一个叫「默认」，之后按序号。
+fn default_label(existing: &[StoredCredential]) -> String {
+    if existing.is_empty() {
+        "默认".to_owned()
+    } else {
+        format!("账号 {}", existing.len() + 1)
+    }
+}
+
+/// 落盘一个**新账号**，并把它设为当前使用的那个（登录一次表达的正是"就用这一把"）。
+///
+/// 注意这里是**新增**而不是覆盖：同一家登录第二次会多出一个账号，而不是把上一个顶掉。
+/// 这正是多账号的用途——大号、小号、备用都留着，随时切。
+pub(crate) fn store_account(
+    provider_id: &str,
+    api_key: &str,
+    label: Option<&str>,
+) -> Result<AccountSummary> {
+    store_account_at(&credential_path(), provider_id, api_key, label)
 }
 
 /// 指定路径下的落盘（用例用）。
-pub(crate) fn store_at(path: &std::path::Path, provider_id: &str, api_key: &str) -> Result<()> {
+pub(crate) fn store_account_at(
+    path: &std::path::Path,
+    provider_id: &str,
+    api_key: &str,
+    label: Option<&str>,
+) -> Result<AccountSummary> {
     let provider = provider(provider_id)
         .ok_or_else(|| anyhow::anyhow!("未知的 OAuth 供应商: {provider_id}"))?;
     let api_key = api_key.trim();
@@ -366,45 +597,156 @@ pub(crate) fn store_at(path: &std::path::Path, provider_id: &str, api_key: &str)
         bail!("换回来的凭据为空，拒绝落盘");
     }
     let mut file = read_file_at(path)?;
-    file.providers.insert(
-        provider_id.to_owned(),
-        StoredCredential {
-            api_key: api_key.to_owned(),
-            obtained_at: Utc::now(),
-            provider_name: provider.display_name.to_owned(),
-        },
-    );
-    write_file_at(path, &file)
+    let mut current = file
+        .providers
+        .get(provider_id)
+        .map(accounts_of)
+        .unwrap_or_default();
+    let account = StoredCredential {
+        id: new_account_id(),
+        label: label
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_label(&current.accounts)),
+        api_key: api_key.to_owned(),
+        obtained_at: Utc::now(),
+        provider_name: provider.display_name.to_owned(),
+    };
+    let summary = summary_of(&account);
+    current.accounts.push(account);
+    current.active = Some(summary.id.clone());
+    // 写回时一律落到新格式：旧格式的迁移就发生在这一次写入上（读取本身不动磁盘）。
+    file.providers
+        .insert(provider_id.to_owned(), ProviderEntry::Multi(current));
+    write_file_at(path, &file)?;
+    Ok(summary)
 }
 
-/// 删掉某家的凭据（退出登录）。返回是否真的删掉了东西。
-pub(crate) fn forget(provider_id: &str) -> Result<bool> {
+/// 切换某一家当前使用的账号。
+///
+/// 返回切过去的那个账号；**这个 id 不在这家下面时返回 `None`，且一个字节都不写**
+/// （另一个标签页刚把它删掉、或者界面拿的是旧列表，都该得到"没有改动"而不是一次误写）。
+pub(crate) fn activate(provider_id: &str, account_id: &str) -> Result<Option<AccountSummary>> {
+    activate_at(&credential_path(), provider_id, account_id)
+}
+
+/// 指定路径下的切换（用例用）。
+pub(crate) fn activate_at(
+    path: &std::path::Path,
+    provider_id: &str,
+    account_id: &str,
+) -> Result<Option<AccountSummary>> {
+    let account_id = account_id.trim();
+    let mut file = read_file_at(path)?;
+    let Some(entry) = file.providers.get(provider_id) else {
+        return Ok(None);
+    };
+    let mut current = accounts_of(entry);
+    let Some(account) = current
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id)
+    else {
+        return Ok(None);
+    };
+    let summary = summary_of(account);
+    if current.active.as_deref() == Some(account_id) {
+        // 已经是在用的那一个：不写盘。写一次会改 mtime，而"文件动过了"对别的东西是有信号的。
+        return Ok(Some(summary));
+    }
+    current.active = Some(account_id.to_owned());
+    file.providers
+        .insert(provider_id.to_owned(), ProviderEntry::Multi(current));
+    write_file_at(path, &file)?;
+    Ok(Some(summary))
+}
+
+/// 删掉某家的一个账号，并说清楚**接下来用哪个**。
+///
+/// 删的正好是当前使用的那个时，回退顺序与 [`resolve_active`] 完全一致（剩下的第一个）——
+/// 判定只有一份，别处不该另写一个"删完之后该用谁"。
+pub(crate) fn remove_account(provider_id: &str, account_id: &str) -> Result<Removal> {
+    remove_account_at(&credential_path(), provider_id, account_id)
+}
+
+/// 指定路径下的删除（用例用）。
+pub(crate) fn remove_account_at(
+    path: &std::path::Path,
+    provider_id: &str,
+    account_id: &str,
+) -> Result<Removal> {
+    let account_id = account_id.trim();
+    let mut file = read_file_at(path)?;
+    let mut current = file
+        .providers
+        .get(provider_id)
+        .map(accounts_of)
+        .unwrap_or_default();
+    let active_before = current.active.clone();
+    let before = current.accounts.len();
+    current.accounts.retain(|account| account.id != account_id);
+    if current.accounts.len() == before {
+        // 删一个本来就不在的账号**不是错误**：两个标签页里都点过一次删除、或者照着
+        // 一份旧列表点了一下，都该得到"没有改动"，而不是 500。
+        return Ok(Removal {
+            removed: false,
+            was_active: false,
+            active: active_of(&current),
+            remaining: before,
+        });
+    }
+    // 删掉当前使用的那个等于当场换钥匙，所以 active 必须跟着重算（而不是留一个悬空的 id）。
+    current.active = resolve_active(active_before.as_deref(), &current.accounts);
+    let remaining = current.accounts.len();
+    if remaining == 0 {
+        // 一个都不剩：整格摘掉，别在文件里留一个空壳（`"openrouter": {}` 那种）。
+        file.providers.remove(provider_id);
+    } else {
+        file.providers.insert(
+            provider_id.to_owned(),
+            ProviderEntry::Multi(current.clone()),
+        );
+    }
+    write_file_at(path, &file)?;
+    Ok(Removal {
+        removed: true,
+        was_active: active_before.as_deref() == Some(account_id),
+        active: active_of(&current),
+        remaining,
+    })
+}
+
+/// 这一家此刻正在用的那个账号（没有就是 `None`）。
+fn active_of(accounts: &ProviderAccounts) -> Option<AccountSummary> {
+    let active = accounts.active.as_deref()?;
+    accounts
+        .accounts
+        .iter()
+        .find(|account| account.id == active)
+        .map(summary_of)
+}
+
+/// 删掉某家的**全部**账号（退出登录）。返回**真的删掉了几个**。
+///
+/// 返回条数而不是 bool：接口要靠它说清"这一次到底删掉了什么"（一个都没有时删了 0 个，
+/// 而不是含糊的"成功"）。想只删一个用 [`remove_account`]。
+pub(crate) fn forget(provider_id: &str) -> Result<usize> {
     forget_at(&credential_path(), provider_id)
 }
 
 /// 指定路径下的删除（用例用）。
-pub(crate) fn forget_at(path: &std::path::Path, provider_id: &str) -> Result<bool> {
+pub(crate) fn forget_at(path: &std::path::Path, provider_id: &str) -> Result<usize> {
     let mut file = read_file_at(path)?;
-    let removed = file.providers.remove(provider_id).is_some();
-    if removed {
+    let removed = match file.providers.get(provider_id) {
+        Some(entry) => accounts_of(entry).accounts.len(),
+        None => 0,
+    };
+    if removed > 0 {
+        file.providers.remove(provider_id);
         write_file_at(path, &file)?;
     }
     Ok(removed)
-}
-
-/// 已登录的供应商清单（**只有 id 与时间，没有 key**）。
-pub(crate) fn connected() -> Vec<(String, DateTime<Utc>)> {
-    let Ok(file) = read_file_at(&credential_path()) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(String, DateTime<Utc>)> = file
-        .providers
-        .iter()
-        .filter(|(_, credential)| !credential.api_key.trim().is_empty())
-        .map(|(id, credential)| (id.clone(), credential.obtained_at))
-        .collect();
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -471,15 +813,35 @@ fn truncate_for_error(body: &str, limit: usize) -> String {
     format!("{head}…")
 }
 
-/// 走完一次登录：校验 `state` → 兑换 → 落盘。返回是否成功。
-pub(crate) async fn complete(state: &str, code: &str) -> Result<String> {
+/// 一次走完的登录：哪一家、新增了哪个账号（**里面没有 key**）。
+///
+/// 返回结构而不是一个 provider id：两个调用方（浏览器回调页与粘贴那条路）都要说出
+/// "新增的账号叫什么"，而账号的 id 与备注名只有这里知道。
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedLogin {
+    pub provider_id: String,
+    pub account: AccountSummary,
+}
+
+/// 走完一次登录：校验 `state` → 兑换 → **新增一个账号**并设为当前使用。
+///
+/// `label` 是这一次额外给的备注名（粘贴那条路可以带上）；它优先于发起登录时记下的那个。
+pub(crate) async fn complete(
+    state: &str,
+    code: &str,
+    label: Option<&str>,
+) -> Result<CompletedLogin> {
     let Some(login) = take_pending(state) else {
         bail!("这次登录已经过期或不存在，请重新发起");
     };
     match exchange_code(login.provider_id, code, &login.verifier).await {
         Ok(key) => {
-            store(login.provider_id, &key)?;
-            Ok(login.provider_id.to_owned())
+            let label = label.or(login.label.as_deref());
+            let account = store_account(login.provider_id, &key, label)?;
+            Ok(CompletedLogin {
+                provider_id: login.provider_id.to_owned(),
+                account,
+            })
         }
         Err(error) => {
             // 兑换失败把这条放回去：用户可能只是粘错了一次，不该被迫重点一遍授权。
@@ -490,13 +852,16 @@ pub(crate) async fn complete(state: &str, code: &str) -> Result<String> {
 }
 
 /// 直接吃"用户粘回来的那串"：解析 → [`complete`]。
-pub(crate) async fn complete_from_redirect(input: &str) -> Result<String> {
+pub(crate) async fn complete_from_redirect(
+    input: &str,
+    label: Option<&str>,
+) -> Result<CompletedLogin> {
     let (code, state) =
         parse_redirect(input).ok_or_else(|| anyhow::anyhow!("没能从这串内容里认出授权码"))?;
     let Some(state) = state else {
         bail!("这段内容里没有 state，无法确认是哪一次登录；请粘贴完整的回调 URL");
     };
-    complete(&state, &code).await
+    complete(&state, &code, label).await
 }
 
 #[cfg(test)]
@@ -540,7 +905,7 @@ mod tests {
     #[test]
     fn authorize_url_carries_pkce_and_the_callback() {
         let (state, authorize) =
-            begin("openrouter", "http://127.0.0.1:6098").expect("应能开始登录");
+            begin("openrouter", "http://127.0.0.1:6098", None).expect("应能开始登录");
         let parsed = url::Url::parse(&authorize).expect("授权地址应是合法 URL");
         assert_eq!(
             parsed.origin().ascii_serialization(),
@@ -569,16 +934,41 @@ mod tests {
 
     #[test]
     fn pending_state_is_single_use() {
-        let (state, _) = begin("openrouter", "http://127.0.0.1:6098").expect("开始登录");
+        let (state, _) = begin("openrouter", "http://127.0.0.1:6098", None).expect("开始登录");
         assert!(take_pending(&state).is_some(), "第一次应取到");
         assert!(take_pending(&state).is_none(), "取走即作废，不能重放");
+    }
+
+    /// 发起登录时填的备注名要跟着 `state` 一起存下来：网页登录那条路的兑换发生在
+    /// **浏览器回调里**，那一刻拿不到前端手里的输入，只有"发起登录"那一次能拿到它。
+    #[test]
+    fn the_label_rides_along_with_the_pending_login() {
+        let (state, _) =
+            begin("openrouter", "http://127.0.0.1:6098", Some("  小号  ")).expect("开始登录");
+        assert_eq!(
+            take_pending(&state)
+                .expect("state 应能兑现")
+                .label
+                .as_deref(),
+            Some("小号"),
+            "备注名要去掉首尾空白后带回"
+        );
+        let (blank, _) =
+            begin("openrouter", "http://127.0.0.1:6098", Some("   ")).expect("开始登录");
+        assert!(
+            take_pending(&blank)
+                .expect("state 应能兑现")
+                .label
+                .is_none(),
+            "只填空格等于没填"
+        );
     }
 
     #[test]
     fn unknown_provider_is_rejected() {
         assert!(provider("nope").is_none());
-        assert!(begin("nope", "http://127.0.0.1:6098").is_err());
-        assert!(store("nope", "key").is_err());
+        assert!(begin("nope", "http://127.0.0.1:6098", None).is_err());
+        assert!(store_account("nope", "key", None).is_err());
     }
 
     /// 粘贴回来的三种形态都要认出来：完整 URL、被截断的 `code=` 片段、裸码。
@@ -618,6 +1008,10 @@ mod tests {
     /// 本仓库 `ServerConfig::resolve_api_key` 的注释早就记过这条坑。
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("kovi-oauth-{tag}-{}", std::process::id()));
+        // **先清空再建。** 上一次跑到中途炸掉（变异验证里就有这种轮）会把这个目录连同
+        // 里面的 `oauth.json` 留在原地，而下次跑到同一个 pid 时，用例会从一份"上辈子"
+        // 的凭据文件开始——症状是随机某一条红，且单跑永远绿。
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
     }
@@ -631,32 +1025,23 @@ mod tests {
         let path = credential_path_in(&dir);
 
         assert!(load_at(&path, "openrouter").is_none(), "一开始不该有凭据");
-        store_at(&path, "openrouter", "  sk-test-key  ").expect("应能落盘");
+        let stored =
+            store_account_at(&path, "openrouter", "  sk-test-key  ", None).expect("应能落盘");
         let loaded = load_at(&path, "openrouter").expect("应能读回");
         assert_eq!(loaded.api_key, "sk-test-key", "落盘时该去掉首尾空白");
         assert_eq!(loaded.provider_name, "OpenRouter");
+        assert_eq!(loaded.id, stored.id, "读回来的必须是刚写下的那个账号");
+        assert_eq!(loaded.label, "默认", "没给备注名时给一个认得出的默认名");
         assert!(load_at(&path, "openrouter").is_some());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("凭据文件应存在")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                mode, 0o600,
-                "凭据文件含可直接使用的 key，必须是 0600（实际 {mode:o}）"
-            );
-        }
+        assert_permissions_are_0600(&path);
 
-        assert!(forget_at(&path, "openrouter").expect("应能删除"));
+        assert_eq!(forget_at(&path, "openrouter").expect("应能删除"), 1);
         assert!(
             load_at(&path, "openrouter").is_none(),
             "删掉之后不该还认得出"
         );
-        assert!(!forget_at(&path, "openrouter").expect("再删一次也不报错"));
+        assert_eq!(forget_at(&path, "openrouter").expect("再删一次也不报错"), 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -666,8 +1051,310 @@ mod tests {
     fn empty_credentials_are_refused() {
         let dir = temp_dir("empty");
         let path = credential_path_in(&dir);
-        assert!(store_at(&path, "openrouter", "   ").is_err());
+        assert!(store_account_at(&path, "openrouter", "   ", None).is_err());
         assert!(load_at(&path, "openrouter").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 凭据文件含可直接使用的 key，权限必须是 0600。
+    ///
+    /// 新加的多账号写入路径与原来共用 [`write_file_at`]，这条断言跟着它走：多账号
+    /// 读起来再顺手，也不该把文件权限放宽一格。
+    fn assert_permissions_are_0600(path: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .expect("凭据文件应存在")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "凭据文件含可直接使用的 key，必须是 0600（实际 {mode:o}）"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    /// **旧格式原文**：服务器上那份 `runtime/oauth.json` 的真实形状（2026-10-02，
+    /// 加多账号之前）。一家一条凭据——没有 `accounts`、没有 `id`、没有 `active`。
+    const LEGACY_FILE: &str = r#"{"providers":{"openrouter":{"api_key":"sk-or-v1-legacy-key","obtained_at":"2026-10-02T08:10:07Z","provider_name":"OpenRouter"}}}"#;
+
+    /// **线上那份旧格式必须继续能读，而且读出来就是"唯一且当前使用的"那个账号。**
+    ///
+    /// 这是本次改动里唯一不可接受的结果：读坏了就等于把用户唯一能用的凭据弄没，
+    /// 人还登不进去。所以这里不构造结构体、不写新格式——**原文喂进去**。
+    #[test]
+    fn legacy_file_reads_as_the_only_and_active_account() {
+        let dir = temp_dir("legacy");
+        let path = credential_path_in(&dir);
+        std::fs::write(&path, LEGACY_FILE).expect("写入旧格式凭据");
+
+        // 1) 读得出那把 key，字段一个不差。
+        let loaded = load_at(&path, "openrouter").expect("旧格式必须能读出来");
+        assert_eq!(loaded.api_key, "sk-or-v1-legacy-key");
+        assert_eq!(loaded.provider_name, "OpenRouter");
+        assert_eq!(loaded.obtained_at.to_rfc3339(), "2026-10-02T08:10:07+00:00");
+
+        // 2) 它就是"唯一且当前使用的"那一个。
+        let accounts = accounts_at(&path, "openrouter");
+        assert_eq!(accounts.len(), 1, "旧格式读出来只有一个账号");
+        assert!(accounts[0].active, "旧格式里那一个就是当前使用的");
+        assert!(!accounts[0].id.is_empty(), "要有 id 才切得动");
+        // id 必须每次读都一样：否则"切换"按钮指向的是一个每次都变的影子。
+        assert_eq!(
+            accounts_at(&path, "openrouter")[0].id,
+            accounts[0].id,
+            "没有 id 的凭据要派生一个稳定的 id"
+        );
+        let legacy_id = accounts[0].id.clone();
+
+        // 3) **读不改盘**：看一眼不该顺手重写用户的凭据文件。
+        let before = std::fs::read_to_string(&path).expect("读文件");
+        assert!(load_at(&path, "openrouter").is_some());
+        assert_eq!(accounts_at(&path, "openrouter").len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("再读一次"),
+            before,
+            "读取路径不能动磁盘"
+        );
+
+        // 4) 加第二个账号：**新增**而不是覆盖，新账号接手成为当前使用的。
+        let added = store_account_at(&path, "openrouter", "sk-or-v1-second", Some("小号"))
+            .expect("新增账号");
+        assert_eq!(added.label, "小号");
+        assert_eq!(
+            load_at(&path, "openrouter").expect("读当前使用的").api_key,
+            "sk-or-v1-second",
+            "刚登的那个应当接手"
+        );
+
+        // 5) **旧账号还在**，而且切回去仍然拿得到原来那把 key。
+        let accounts = accounts_at(&path, "openrouter");
+        assert_eq!(accounts.len(), 2, "加账号是新增，旧账号不该被顶掉");
+        let still_there = accounts
+            .iter()
+            .find(|account| account.id == legacy_id)
+            .expect("旧账号必须还在列表里");
+        assert!(!still_there.active, "加完之后当前使用的是新账号");
+        assert_eq!(
+            still_there.obtained_at.to_rfc3339(),
+            "2026-10-02T08:10:07+00:00"
+        );
+        let switched = activate_at(&path, "openrouter", &legacy_id)
+            .expect("切回旧账号")
+            .expect("旧账号还在，应能切回去");
+        assert_eq!(switched.label, "", "旧格式里没有备注名，读出来就是空的");
+        assert_eq!(
+            load_at(&path, "openrouter").expect("读当前使用的").api_key,
+            "sk-or-v1-legacy-key",
+            "旧账号切回来必须还是原来那把 key"
+        );
+
+        // 6) 落盘迁移：文件已经是新格式，而旧凭据一个字节都没丢。
+        let raw = std::fs::read_to_string(&path).expect("读文件");
+        assert!(
+            raw.contains("\"accounts\""),
+            "写一次之后就应当是新格式：{raw}"
+        );
+        assert!(
+            raw.contains("sk-or-v1-legacy-key"),
+            "迁移必须带着旧凭据一起走：{raw}"
+        );
+        assert!(raw.contains("sk-or-v1-second"));
+        assert_permissions_are_0600(&path);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 切换 = 真的换了当前使用的那个；切一个不存在的 id 不写盘、不改状态。
+    #[test]
+    fn activate_repoints_which_account_is_in_use() {
+        let dir = temp_dir("activate");
+        let path = credential_path_in(&dir);
+        let first = store_account_at(&path, "openrouter", "key-one", Some("大号")).expect("账号一");
+        let second =
+            store_account_at(&path, "openrouter", "key-two", Some("小号")).expect("账号二");
+        assert_eq!(
+            load_at(&path, "openrouter").expect("当前使用").api_key,
+            "key-two",
+            "最后加的那个才是当前使用的"
+        );
+
+        let switched = activate_at(&path, "openrouter", &first.id)
+            .expect("切换")
+            .expect("这个账号在，应能切");
+        assert_eq!(switched.label, "大号");
+        assert_eq!(
+            load_at(&path, "openrouter").expect("当前使用").api_key,
+            "key-one",
+            "切完之后 load 必须给出被切到的那个账号"
+        );
+        let accounts = accounts_at(&path, "openrouter");
+        assert_eq!(accounts.iter().filter(|account| account.active).count(), 1);
+        assert!(
+            accounts
+                .iter()
+                .find(|a| a.id == first.id)
+                .expect("大号还在")
+                .active
+        );
+        assert!(
+            !accounts
+                .iter()
+                .find(|a| a.id == second.id)
+                .expect("小号还在")
+                .active
+        );
+
+        // 不存在的 id：既不该写盘，也不该把 active 弄丢。
+        let before = std::fs::read_to_string(&path).expect("读文件");
+        assert!(
+            activate_at(&path, "openrouter", "no-such-account")
+                .expect("不该报错")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("再读"),
+            before,
+            "切一个不存在的账号不该动文件"
+        );
+        assert_eq!(
+            load_at(&path, "openrouter").expect("当前使用").api_key,
+            "key-one",
+            "失败的切换不该改变当前使用的账号"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 删掉当前使用的那个：必须**当场说清接下来用哪个**（文件一改就生效）。
+    #[test]
+    fn removing_the_active_account_names_the_successor() {
+        let dir = temp_dir("remove-active");
+        let path = credential_path_in(&dir);
+        let first = store_account_at(&path, "openrouter", "key-one", Some("大号")).expect("账号一");
+        let second =
+            store_account_at(&path, "openrouter", "key-two", Some("小号")).expect("账号二");
+
+        let removal = remove_account_at(&path, "openrouter", &second.id).expect("删除");
+        assert!(removal.removed);
+        assert!(removal.was_active, "删掉的是当前正在用的那个");
+        assert_eq!(removal.remaining, 1);
+        let successor = removal.active.expect("还剩一个，应当有接手的");
+        assert_eq!(successor.id, first.id, "接手的是剩下的第一个");
+        assert_eq!(
+            load_at(&path, "openrouter").expect("当前使用").api_key,
+            "key-one",
+            "删掉当前使用的那个之后，模型取的必须是接手的那把 key"
+        );
+
+        // 删掉最后一个：没有接手的了，说清楚。
+        let removal = remove_account_at(&path, "openrouter", &first.id).expect("删除");
+        assert!(removal.removed && removal.was_active);
+        assert_eq!(removal.remaining, 0);
+        assert!(removal.active.is_none(), "一个都不剩时不该编一个接手的出来");
+        assert!(load_at(&path, "openrouter").is_none());
+        assert!(accounts_at(&path, "openrouter").is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 删一个不存在的账号：**不是错误**，也不该动文件。
+    #[test]
+    fn removing_an_unknown_account_changes_nothing() {
+        let dir = temp_dir("remove-unknown");
+        let path = credential_path_in(&dir);
+        store_account_at(&path, "openrouter", "key-one", None).expect("账号一");
+        let before = std::fs::read_to_string(&path).expect("读文件");
+
+        let removal = remove_account_at(&path, "openrouter", "no-such-account").expect("不该报错");
+        assert!(!removal.removed, "没删到东西就得如实说");
+        assert!(!removal.was_active);
+        assert_eq!(removal.remaining, 1);
+        assert!(removal.active.is_some(), "当前使用的那个不受影响");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("再读"),
+            before,
+            "不该动文件"
+        );
+
+        // 一家根本没有凭据时也一样：0 个，不报错。
+        let removal = remove_account_at(&path, "openrouter", "").expect("空 id 也不该报错");
+        assert!(!removal.removed);
+        assert_eq!(removal.remaining, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `active` 指向一个不存在的账号（手改过文件、或者那个账号刚被删）**不能 panic**，
+    /// 也不能因此读不出凭据：回退到第一个。
+    #[test]
+    fn a_dangling_active_heals_to_the_first_account() {
+        let dir = temp_dir("dangling");
+        let path = credential_path_in(&dir);
+        std::fs::write(
+            &path,
+            r#"{"providers":{"openrouter":{"active":"ghost","accounts":[
+                {"id":"a1","label":"一号","api_key":"key-one","obtained_at":"2026-10-02T08:10:07Z"},
+                {"id":"a2","label":"二号","api_key":"key-two","obtained_at":"2026-10-02T09:10:07Z"}]}}}"#,
+        )
+        .expect("写入");
+
+        assert_eq!(
+            load_at(&path, "openrouter")
+                .expect("悬空的 active 不该把凭据弄丢")
+                .api_key,
+            "key-one",
+            "回退到第一个账号"
+        );
+        let accounts = accounts_at(&path, "openrouter");
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts[0].active, "回退之后第一个就是当前使用的");
+
+        // 一个账号都没有：没有凭据，而不是一条错误的凭据。
+        std::fs::write(
+            &path,
+            r#"{"providers":{"openrouter":{"active":"ghost","accounts":[]}}}"#,
+        )
+        .expect("写入空账号表");
+        assert!(load_at(&path, "openrouter").is_none());
+        assert!(accounts_at(&path, "openrouter").is_empty());
+        // 空 key 的账号不算一个能用的账号。
+        std::fs::write(
+            &path,
+            r#"{"providers":{"openrouter":{"active":"a1","accounts":[
+                {"id":"a1","api_key":"   ","obtained_at":"2026-10-02T08:10:07Z"}]}}}"#,
+        )
+        .expect("写入空 key");
+        assert!(
+            load_at(&path, "openrouter").is_none(),
+            "空 key 不是能用的凭据"
+        );
+        assert!(
+            accounts_at(&path, "openrouter").is_empty(),
+            "空 key 不该占一行"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 退出登录 = 删掉这家的**全部**账号，并如实报出删了几个。
+    #[test]
+    fn forget_removes_every_account_of_the_provider() {
+        let dir = temp_dir("forget-all");
+        let path = credential_path_in(&dir);
+        store_account_at(&path, "openrouter", "key-one", None).expect("账号一");
+        store_account_at(&path, "openrouter", "key-two", None).expect("账号二");
+        assert_eq!(accounts_at(&path, "openrouter").len(), 2);
+
+        assert_eq!(forget_at(&path, "openrouter").expect("应能删除"), 2);
+        assert!(accounts_at(&path, "openrouter").is_empty());
+        assert!(load_at(&path, "openrouter").is_none());
+        assert_eq!(forget_at(&path, "openrouter").expect("再删一次"), 0);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 
