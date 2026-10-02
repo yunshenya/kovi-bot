@@ -2169,7 +2169,7 @@ mark {
 .oauth-row-note { width: 100%; color: var(--text-dim); font-size: 12.5px; line-height: 1.55; }
 .oauth-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 
-/* 还没兑现的那一次登录：授权地址要一眼看得到，而且要能点。 */
+/* 还没兑现的那一次登录：授权页已经开在另一个标签页里，这里只要说清在等谁、怎么退出。 */
 .oauth-pending {
   display: flex;
   flex-direction: column;
@@ -2181,6 +2181,22 @@ mark {
   background: var(--accent-softer);
 }
 .oauth-link { font-size: 12px; word-break: break-all; }
+
+/* 「等待授权中…」那一格的表头：转圈 + 在等谁 + 取消。
+   `.btn .icon.spin` 只管按钮里的图标，这里的图标不在按钮里，自己接一次同一个动画。 */
+.oauth-wait-head { display: flex; align-items: center; gap: 9px; }
+.oauth-wait .icon.spin { animation: spin .9s linear infinite; color: var(--accent); }
+.oauth-wait-head .btn { margin-left: auto; flex: none; }
+
+/* 兜底的"手动粘贴"：主路径已经不需要人做任何事，这一格收进折叠里，平时不占版面。 */
+.oauth-manual { margin-top: 12px; }
+.oauth-manual > summary {
+  color: var(--text-dim);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.oauth-manual > .hint { margin-top: 8px; }
+.oauth-manual > .model-actions { margin-top: 12px; padding-top: 0; border-top: 0; }
 
 @media (max-width: 760px) {
   .oauth-row-actions { flex: 1 1 100%; }

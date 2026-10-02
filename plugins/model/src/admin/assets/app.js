@@ -146,6 +146,8 @@
   // ───────────────────────────── 登录态 ─────────────────────────────
 
   function showLogin() {
+    // 会话没了就别再轮询了：401 也会走到这里，让它顺手把「等授权」收掉。
+    stopOAuthWait();
     $('#app-view').hidden = true;
     $('#login-view').hidden = false;
     $('#login-token').focus();
@@ -312,6 +314,9 @@
     if (page !== 'system') stopSystemRefresh();
     // 概览页的自动刷新同理：离开就停，不在看不见的页面上白刷 /api/status。
     if (page !== 'overview') stopOverviewRefresh();
+    // 「等授权」是"停在这一页等"的事：切走就停下轮询（面板上那颗「取消」走的是同一个
+    // 出口）。回来时状态照旧从 `/api/oauth/providers` 读，不需要把定时器留着。
+    if (page !== 'model') stopOAuthWait();
     // 离开配置页就把滚动监听的引用放掉，别让它抱着已经摘下来的按钮。
     if (page !== 'config' && config.spyCleanup) {
       config.spyCleanup();
@@ -3358,11 +3363,12 @@
   ];
 
   /** 模型页状态。切页会整页重建，靠它挂住预设选择、测试结果与结果节点。
-   *  `oauth` / `oauthError` / `login` 是 OAuth 面板的三样东西：最近一次
-   *  `/api/oauth/providers` 的结果、它拉取失败的原因、以及一次拿到授权地址还没兑现的登录。 */
+   *  `oauth` / `oauthError` 是 OAuth 面板的两样东西：最近一次 `/api/oauth/providers`
+   *  的结果，以及它拉取失败的原因。（"正在等的那一次登录"不在这个对象里：
+   *  它带着定时器，落在下面的 `oauthWait` 上，与轮询的生死绑在一起。） */
   const model = {
     data: null, provider: 'deepseek', test: null, testNode: null,
-    oauth: null, oauthError: '', login: null,
+    oauth: null, oauthError: '',
   };
 
   async function renderModelPage() {
@@ -3436,6 +3442,42 @@
   //
   // 登录换回来的凭据只落在服务端（`oauth.json`，权限 0600）。这一整块**不碰密钥、
   // 也不显示密钥**：四个接口的响应里本来就没有 key，页面上也就没有任何可泄漏的东西。
+  //
+  // 主路径是**点一下就走完**：授权页开在新标签页里，回调地址就是浏览器此刻用的 origin
+  // （后台只监听回环地址，人是走 SSH 隧道进来的，所以那个 origin 浏览器够得着），
+  // 授权完浏览器自己跳回来，服务端在回调里把凭据落盘。前端不必参与兑换，只要每 2 秒
+  // 问一次 `/api/oauth/providers`，等 `connected` 翻成 true——**后端一行都不用改**。
+
+  /** 轮询的节奏与上限：2 秒一次、最多 5 分钟——够走完一次浏览器授权，又不会挂到天荒地老。 */
+  const OAUTH_POLL_INTERVAL_MS = 2000;
+  const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
+  /** 连续失败到这个次数才吭声：隧道抖一下不值得弹一条报错。 */
+  const OAUTH_POLL_MAX_FAILURES = 3;
+
+  /** 正在等的那一次浏览器授权；`null` 表示没在等。
+   *
+   *  渲染要的字段（provider / name / authorizeUrl / callbackBase）与轮询要的字段
+   *  （timer / deadline / failures）放在同一个对象上：面板画的、定时器问的、取消关掉的
+   *  都是"这一次等待"，拆成两份迟早会不一致。定时器只有 `stopOAuthWait` 一个出口，
+   *  取消、完成、超时、切页四条路都走它。 */
+  let oauthWait = null;
+
+  /** 停掉在等的那一次授权，并清掉"等待中"的状态。
+   *
+   *  只回收定时器与状态，不碰界面：调用方要么紧跟着重画（取消、失败、成功），
+   *  要么本来就在离开这一页（切页、掉登录）。 */
+  function stopOAuthWait() {
+    if (oauthWait && oauthWait.timer !== null) clearInterval(oauthWait.timer);
+    oauthWait = null;
+  }
+
+  /** 取消：停下来，把面板还原成"没在等"的样子。授权页可以留着——那边真完成了，
+   *  凭据照样会落盘，只是这一页不再盯着它，回来刷新一下就能看到。 */
+  async function cancelOAuthWait() {
+    if (!oauthWait) return;
+    stopOAuthWait();
+    await renderModelPage();
+  }
 
   /**
    * 「当前生效」卡片里的 OAuth 面板，紧接 API Key 那一行。
@@ -3451,13 +3493,16 @@
     const block = h('div', { class: 'oauth-block' },
       h('div', { class: 'card-head' },
         h('h4', { text: 'OAuth 登录' }),
-        h('span', { class: 'hint', text: '点一次登录换一把长期凭据，不用去对方后台建 key，也不用改 .env' })));
+        h('span', { class: 'hint', text: '点一次「网页登录」，在浏览器里授权完就自动好了——不用去对方后台建 key，也不用改 .env' })));
 
     // 读不到状态时明说：面板空着会被当成"这个后台没有登录入口"。
     if (model.oauthError) {
       block.append(h('div', { class: 'model-test bad' },
         h('span', { class: 'model-test-badge', text: '没读到' }),
         h('span', { text: `登录状态拉取失败：${model.oauthError}` })));
+      // 等待那一格不跟着状态走：轮询可能还在跑，这里必须留着「取消」，
+      // 否则人没有地方停掉它。
+      if (oauthWait) block.append(oauthWaitingBlock(oauthWait));
       return block;
     }
 
@@ -3465,17 +3510,14 @@
     const providers = payload.providers || [];
     if (!providers.length) {
       block.append(h('div', { class: 'hint', text: '这个版本里没有可用的 OAuth 供应商。' }));
+      if (oauthWait) block.append(oauthWaitingBlock(oauthWait));
       return block;
     }
 
     block.append(h('div', { class: 'oauth-rows' },
       ...providers.map((provider) => oauthProviderRow(provider, payload, current))));
-    if (model.login) block.append(oauthPendingBlock(model.login));
-    block.append(h('div', {
-      class: 'hint',
-      text: '授权页回调不到这台机器时走第二条路：把浏览器地址栏里那串完整 URL 复制下来，贴到下面。',
-    }));
-    block.append(oauthCompleteRow());
+    if (oauthWait) block.append(oauthWaitingBlock(oauthWait));
+    block.append(oauthManualBlock());
     block.append(h('div', {
       class: 'hint',
       text: `凭据只存在服务端（${payload.credential_file || '—'}），后台不回显、也不经过浏览器。`
@@ -3488,11 +3530,17 @@
   function oauthProviderRow(provider, payload, current) {
     const connected = Boolean(provider.connected);
     const name = provider.name || provider.id;
-    const state = connected
-      ? (provider.configured
-        ? { kind: 'ok', text: '正在使用', title: `[server_config] 的 oauth_provider 指向 ${provider.id}` }
-        : { kind: 'warn', text: '已登录但配置未指向它', title: '凭据在磁盘上，但配置没有点名它，所以不会被用到' })
-      : { kind: 'bad', text: '未登录', title: '这台机器上没有这家的凭据' };
+    // 正在等这一家的授权时，状态栏不能还写「未登录」——那是"什么都还没发生"的说法，
+    // 而现在明明已经有人在浏览器里点着了。取消按钮不放在这一行：等待那一格（面板下方）
+    // 才是"这一次等待"的家，切页、顶掉之后它也还在，行内按钮会跟着列表一起被重画。
+    const waiting = Boolean(oauthWait && oauthWait.provider === provider.id);
+    const state = waiting
+      ? { kind: 'warn', text: '等待授权中…', title: '授权页已经打开，等那边点完授权' }
+      : connected
+        ? (provider.configured
+          ? { kind: 'ok', text: '正在使用', title: `[server_config] 的 oauth_provider 指向 ${provider.id}` }
+          : { kind: 'warn', text: '已登录但配置未指向它', title: '凭据在磁盘上，但配置没有点名它，所以不会被用到' })
+        : { kind: 'bad', text: '未登录', title: '这台机器上没有这家的凭据' };
 
     // 「登录了但没生效」的三种形态各说一句后果，别让人登完对着"没钥匙"发愣。
     const notes = [];
@@ -3504,9 +3552,9 @@
         + `要用它，去配置页把 [server_config] 的 oauth_provider 改成 ${provider.id} 再保存`
         + '——这一项存下去就生效，不需要重启。' }));
     }
-    if (!connected && provider.configured) {
+    if (!connected && provider.configured && !waiting) {
       notes.push(h('div', { class: 'oauth-row-note', text:
-        '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点右边的「登录」补齐。' }));
+        '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点右边的「网页登录」补齐。' }));
     }
     if (connected && provider.configured && current.key_source === 'config') {
       notes.push(h('div', { class: 'oauth-row-note', text:
@@ -3523,39 +3571,60 @@
           ? h('span', { class: 'hint', text: `登录于 ${fmtTime(provider.obtained_at)}` })
           : null),
       h('div', { class: 'oauth-row-actions' },
-        connected
-          ? h('button', {
-            class: 'btn ghost small', text: '退出登录',
-            title: `忘掉 ${name} 的凭据；配置里的 oauth_provider 不动，之后可以再登一次`,
-            onclick: (event) => logoutOAuthProvider(provider, event.currentTarget),
-          })
-          : h('button', {
-            class: 'btn small', text: '登录',
-            title: `去 ${name} 授权一次，把换回来的凭据存在这台机器上`,
-            onclick: (event) => beginOAuthLogin(provider, event.currentTarget),
-          })),
+        waiting
+          ? null
+          : (connected
+            ? h('button', {
+              class: 'btn ghost small', text: '退出登录',
+              title: `忘掉 ${name} 的凭据；配置里的 oauth_provider 不动，之后可以再登一次`,
+              onclick: (event) => logoutOAuthProvider(provider, event.currentTarget),
+            })
+            : h('button', {
+              class: 'btn small', text: '网页登录',
+              title: `开一个新标签页去 ${name} 授权，凭据由服务端存下；这里会自动变成已登录`,
+              onclick: (event) => beginOAuthLogin(provider, event.currentTarget),
+            }))),
       ...notes);
   }
 
-  /** 已经拿到授权地址、还没兑现的那一步：链接要能点，两条出口都要写清楚。 */
-  function oauthPendingBlock(login) {
-    return h('div', { class: 'oauth-pending' },
-      h('div', { class: 'oauth-row-name', text:
-        `还差一步：在浏览器里打开下面这个地址，用 ${login.name || login.provider} 的账号授权` }),
-      h('a', {
-        class: 'oauth-link mono', href: login.authorize_url,
-        target: '_blank', rel: 'noopener', title: '在新标签页里打开授权页',
-        text: login.authorize_url,
-      }),
+  /**
+   * 「等待授权中…」那一格：从点下「网页登录」到服务端把凭据落盘之间的全部界面。
+   *
+   * 这一段里人待在**另一个标签页**（授权页）上，所以这里不要求他做任何事，只留两条出口：
+   * 「取消」停止等待；授权页被浏览器拦下来（`window.open` 被弹窗拦截）时手动再打开一次。
+   * 那个链接同时也是"打不开"时的兜底——它是一次真实的点击，绝不会被拦。
+   */
+  function oauthWaitingBlock(wait) {
+    return h('div', { class: 'oauth-pending oauth-wait' },
+      h('div', { class: 'oauth-wait-head' },
+        icon('refresh', 'spin'),
+        h('span', { class: 'oauth-row-name', text: `等待授权中：${wait.name}` }),
+        h('button', {
+          class: 'btn ghost small', text: '取消',
+          title: '停止等待。授权页可以留着——那边完成后凭据照样落盘，回到这一页刷新就能看到',
+          onclick: () => cancelOAuthWait(),
+        })),
       h('div', { class: 'hint', text:
-        '授权完成后浏览器会跳回本后台，看到「登录成功」就可以回来了。'
-        + '那个页面打不开也不要紧——把地址栏里那串完整 URL 复制下来，贴到下面那格里点「完成登录」。' }),
+        '在新标签页里完成授权即可：浏览器会跳回本后台，服务端自己把凭据存下来，'
+        + '这里随后自动变成「已登录」——不需要复制任何东西。' }),
+      h('div', { class: 'hint' },
+        '授权页没打开？',
+        h('a', {
+          class: 'oauth-link', href: wait.authorizeUrl, target: '_blank', rel: 'noopener',
+          text: '点这里手动打开',
+        }),
+        '。'),
       h('div', { class: 'hint', text:
-        `回调地址按你现在访问后台的地址拼：${login.callback_base}；换地址访问时请重新点一次「登录」。` }));
+        `授权地址按你现在访问后台的地址拼：${wait.callbackBase}；换了访问地址请重新点一次「网页登录」。` }));
   }
 
-  /** 「粘回来」这一格：完整回调 URL、`code=…` 片段或裸授权码都收，回车等同点按钮。 */
-  function oauthCompleteRow() {
+  /**
+   * 兜底那条路：浏览器够不到回调地址时，把回调 URL 粘回来交给服务端兑现。
+   *
+   * 主路径已经不需要人做任何事，所以这一格**收进折叠**里当次要入口：平时不占版面，
+   * 真遇到"浏览器在另一台机器上、跳不回这个后台"再展开。
+   */
+  function oauthManualBlock() {
     const input = h('input', {
       class: 'input mono', id: 'oauth-callback-input',
       autocomplete: 'off', spellcheck: 'false',
@@ -3567,14 +3636,21 @@
       title: '用这段输入走完一次没结束的登录（完整回调 URL、code=… 片段或裸授权码都可以）',
       onclick: () => finishOAuthLogin(input, finishButton),
     });
-    return h('div', { class: 'model-actions' }, input, finishButton);
+    return h('details', { class: 'oauth-manual' },
+      h('summary', { text: '授权页打不开？手动粘贴回调地址' }),
+      h('div', { class: 'hint', text:
+        '浏览器够不到这个后台时走这条：授权后把地址栏里那串完整 URL（或 code=… 那段）复制下来贴到这里。' }),
+      h('div', { class: 'model-actions' }, input, finishButton));
   }
 
   /**
-   * 发起一次登录。
+   * 发起一次登录：开授权页，然后开始等它完成。
    *
    * `callback_base` 必须由前端给：服务端知道自己 bind 在哪，但不知道运维是从哪台机器、
    * 走哪条隧道访问后台的。回调地址跟浏览器实际用的 origin 一致，授权完才跳得回来。
+   *
+   * 授权页用 `window.open` 开**新标签页**，绝不用 `window.location`：那会把后台自己
+   * 导航走，这一页（连同轮询）就没了，回来还得重新点一遍。
    */
   async function beginOAuthLogin(provider, button) {
     button.disabled = true;
@@ -3588,22 +3664,102 @@
     } catch (problem) {
       toast(`发起登录失败：${problem.message}`, 'bad', 9000);
       button.disabled = false;
-      button.textContent = '登录';
+      button.textContent = '网页登录';
       return;
     }
     if (!login || !login.authorize_url) {
       toast('服务端没有给出授权地址，这次登录没有开始', 'bad', 9000);
       button.disabled = false;
-      button.textContent = '登录';
+      button.textContent = '网页登录';
       return;
     }
-    // 名字一并记住：下一步那句「用 <谁> 的账号授权」要写给人看，而接口回的是 id。
-    model.login = { ...login, name: provider.name || provider.id };
-    toast(`已生成 ${provider.name || provider.id} 的授权地址，在新标签页里打开它完成授权`, 'ok', 9000);
+    // 名字一并记住：等待中那句话要写给人看，而接口回的是 id。
+    // （`noopener` 的 `window.open` 按规范一律返回 null，所以不看返回值判断有没有被拦；
+    //   等待那一格里常备一个「点这里手动打开」的链接，被拦下来时点它就行。）
+    window.open(login.authorize_url, '_blank', 'noopener');
+    startOAuthWait({ ...login, name: provider.name || provider.id });
+    toast(`去 ${provider.name || provider.id} 的授权页完成授权，这里会自动变成「已登录」`, 'ok', 9000);
     await renderModelPage();
   }
 
-  /** 把粘回来的回调 URL / 授权码交给服务端兑现；成功后整页重拉（状态与「API Key」都会变）。 */
+  /** 开始等：面板切到「等待授权中…」，每 2 秒问一次服务端这次登录兑现了没有。
+   *
+   *  这里**刻意不看 `document.hidden`**：授权页是 `window.open` 开的新标签页，人在那边
+   *  点的时候本页必然是后台标签——按可见性暂停等于永远等不到。真正兜住"别在看不见的
+   *  地方无限跑"的是下面那个 5 分钟上限：到点就停，并说一句可以重试。 */
+  function startOAuthWait(login) {
+    stopOAuthWait();
+    const wait = {
+      provider: login.provider,
+      name: login.name,
+      authorizeUrl: login.authorize_url,
+      callbackBase: login.callback_base || '',
+      deadline: Date.now() + OAUTH_POLL_TIMEOUT_MS,
+      failures: 0,
+      inFlight: false,
+      timer: null,
+    };
+    oauthWait = wait;
+    wait.timer = setInterval(() => { pollOAuthWait(wait); }, OAUTH_POLL_INTERVAL_MS);
+  }
+
+  /** 问一次：服务端把凭据写下去之后 `connected` 会翻成 true，那就是登录成功。 */
+  async function pollOAuthWait(wait) {
+    // 已经被取消 / 被切页停掉：这一次已经不属于任何人。
+    if (oauthWait !== wait) return;
+    // 到点就停，而且**先于"上一次还没回来"这一条判**：上一次正挂在半路（隧道断在中间）
+    // 时，只靠"请求回来再看时间"会让轮询无限期留着。
+    if (Date.now() >= wait.deadline) {
+      await settleOAuthWait(wait, `没等到 ${wait.name} 的授权，可以再点一次「网页登录」`, 'warn');
+      return;
+    }
+    // 上一次还没回来（隧道慢）：不叠第二个请求，等下一拍。
+    if (wait.inFlight) return;
+    wait.inFlight = true;
+    let payload;
+    try {
+      payload = await api('/api/oauth/providers');
+    } catch (problem) {
+      // 取消、切页、掉登录都会把 `oauthWait` 清掉（掉登录是 showLogin 干的），
+      // 那种情况下这次失败已经不属于任何人，静默丢掉。
+      if (oauthWait !== wait) return;
+      wait.inFlight = false;
+      wait.failures += 1;
+      // 网络抖动不打扰人；连续几次都问不到才说一句——期间面板一点没变才更让人发慌。
+      if (wait.failures === OAUTH_POLL_MAX_FAILURES) {
+        toast(`等授权时问不到登录状态（${problem.message}），还在继续等`, 'warn', 9000);
+      }
+      return;
+    }
+    // 请求在途期间被取消 / 顶掉 / 切了页：这个结果已经没有归属。
+    if (oauthWait !== wait) return;
+    wait.inFlight = false;
+    wait.failures = 0;
+    const row = (payload.providers || []).find((provider) => provider.id === wait.provider);
+    // 先看结果、再让下一拍去看时间：正好卡在 5 分钟那一刻完成的一次授权不该被丢掉。
+    if (row && row.connected) await settleOAuthWait(wait, `已登录 ${wait.name}`, 'ok');
+  }
+
+  /** 收尾：停下来、把「等待中」从面板上摘掉、重拉模型与登录状态。
+   *
+   *  成功与超时走同一条路，区别只在提示语。两边都必须重拉 `/api/model`：上面「API Key」
+   *  那一行的来源说明（`key_source_text`）跟着变，只重画登录状态会对不上。 */
+  async function settleOAuthWait(wait, message, kind) {
+    if (oauthWait !== wait) return;
+    stopOAuthWait();
+    toast(message, kind, 9000);
+    await renderModelPage();
+    // 顶栏与概览页看的是同一份 /api/status，顺手让它别再拿旧的密钥来源。
+    await refreshHealth();
+  }
+
+  /**
+   * 把粘回来的回调 URL / 授权码交给服务端兑现。
+   *
+   * 这条是兜底路，但**它可能和主路径撞车**：粘回来兑现成功时，正在跑的轮询下一拍也会
+   * 看到 `connected`，于是同一个成功报两遍。所以兑现成功后先把等待停掉（`oauthWait`
+   * 一清，在途那次请求的结果就被丢弃）。
+   */
   async function finishOAuthLogin(input, button) {
     const value = input.value.trim();
     if (!value) {
@@ -3623,10 +3779,9 @@
       return;
     }
     // 这一次登录已经兑现，页面上那一步不该再留着。
-    model.login = null;
+    stopOAuthWait();
     toast(`已登录 ${outcome.provider}`, 'ok');
     await renderModelPage();
-    // 顶栏与概览页看的是同一份 /api/status，顺手让它别再拿旧的密钥来源。
     await refreshHealth();
   }
 
