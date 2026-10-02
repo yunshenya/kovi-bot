@@ -2140,6 +2140,53 @@ mark {
   font-weight: 600;
 }
 
+/* ── OAuth 登录 ──
+ *
+ * 位置在「当前生效」卡片里、紧接 API Key 那一行：那一行写的是"密钥从哪来"，
+ * 这里的面板回答"怎么换一把"（app.js 的 renderModelOAuth）。
+ *
+ * 不复用 .provider-card——那一档是"点一下切过去"的档案卡（整行可点、带悬停位移
+ * 与 42px 首字块），而这里的行整行不可点，只有右边的按钮能动。
+ */
+.oauth-block { margin-top: 15px; padding-top: 14px; border-top: 1px solid var(--border); }
+/* 面板里两句说明都是 .oauth-block 的直接子节点：`.card > .hint + .hint` 那条
+   间距规则够不到嵌套这一层，自己补一次（行内的 .hint 不受影响）。 */
+.oauth-block > .hint { margin-top: 10px; }
+.oauth-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.oauth-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-elev-2);
+}
+.oauth-row-main { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.oauth-row-name { font-size: 13.5px; font-weight: 600; }
+/* 「登录了却没生效」的后果整行铺开讲：句子长，挤在半栏里读不了。 */
+.oauth-row-note { width: 100%; color: var(--text-dim); font-size: 12.5px; line-height: 1.55; }
+.oauth-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
+/* 还没兑现的那一次登录：授权地址要一眼看得到，而且要能点。 */
+.oauth-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--accent-softer);
+}
+.oauth-link { font-size: 12px; word-break: break-all; }
+
+@media (max-width: 760px) {
+  .oauth-row-actions { flex: 1 1 100%; }
+  .oauth-row-actions .btn { flex: 1; }
+}
+
 /* ── 模型档案：一张卡一套端点 ──
  *
  * 卡片本身就是主控件（点一下切过去），所以它比普通列表项厚：左边一个首字方块

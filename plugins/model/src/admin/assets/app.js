@@ -3357,14 +3357,23 @@
     },
   ];
 
-  /** 模型页状态。切页会整页重建，靠它挂住预设选择、测试结果与结果节点。 */
-  /** 模型页状态：`data` 是最近一次 /api/model，`provider` 记住服务商下拉的选择。 */
-  const model = { data: null, provider: 'deepseek', test: null, testNode: null };
+  /** 模型页状态。切页会整页重建，靠它挂住预设选择、测试结果与结果节点。
+   *  `oauth` / `oauthError` / `login` 是 OAuth 面板的三样东西：最近一次
+   *  `/api/oauth/providers` 的结果、它拉取失败的原因、以及一次拿到授权地址还没兑现的登录。 */
+  const model = {
+    data: null, provider: 'deepseek', test: null, testNode: null,
+    oauth: null, oauthError: '', login: null,
+  };
 
   async function renderModelPage() {
     const page = $('#page-model');
     clear(page);
     page.append(h('div', { class: 'loading', text: '读取模型配置…' }));
+    // 登录状态与模型配置**并行**拉，但两者的失败互不牵连：配置读不到整页就没得画；
+    // 只是登录状态读不到时页面照常显示，面板里就地写明原因——静默留白会被当成
+    // "这个后台没有登录入口"。
+    const oauthTask = api('/api/oauth/providers')
+      .then((payload) => ({ payload }), (problem) => ({ problem }));
     let data;
     try {
       data = await api('/api/model');
@@ -3373,8 +3382,11 @@
       page.append(h('div', { class: 'empty', text: problem.message }));
       return;
     }
+    const oauth = await oauthTask;
     if (currentPage !== 'model') return;
     model.data = data;
+    model.oauth = oauth.payload || null;
+    model.oauthError = oauth.problem ? oauth.problem.message : '';
     clear(page);
     page.append(renderModelStatus(data));
     // 只有两块：上面是"她现在跑的是什么"，下面是可切换的档案卡。
@@ -3408,6 +3420,8 @@
             class: `pill ${current.has_key ? 'ok' : 'bad'}`,
             text: current.key_source_text || '未知',
           }))),
+      // 就贴在 API Key 那一行下面：那一行说的是"密钥从哪来"，这里回答"怎么换一把"。
+      renderModelOAuth(current),
       h('div', { class: 'hint', text: `配置改动写在 ${data.config_file || '—'}（权限 0600）；档案写在 ${profilesPath}。` }));
   }
 
@@ -3416,6 +3430,228 @@
     return h('div', { class: 'model-fact', title: `${label}：${value}` },
       h('span', { class: 'model-fact-label', text: label }),
       h('span', { class: 'model-fact-value mono', text: value }));
+  }
+
+  // ── OAuth 登录 ──
+  //
+  // 登录换回来的凭据只落在服务端（`oauth.json`，权限 0600）。这一整块**不碰密钥、
+  // 也不显示密钥**：四个接口的响应里本来就没有 key，页面上也就没有任何可泄漏的东西。
+
+  /**
+   * 「当前生效」卡片里的 OAuth 面板，紧接 API Key 那一行。
+   *
+   * 那一行会写「已配置（OAuth 登录：openrouter）」，而"在哪登录、登完还要不要动配置"
+   * 正是看完这句话紧接着要问的事，所以入口放在这里，不再另开一张卡。
+   *
+   * `connected` 与 `configured` 是**两件事**：凭据躺在磁盘上、而 `[server_config]
+   * oauth_provider` 没指向它时，登录等于没发生。这一格必须把话说透——否则留给人的
+   * 现象就是最难查的那种"我明明登录了，怎么还是没钥匙"。
+   */
+  function renderModelOAuth(current = {}) {
+    const block = h('div', { class: 'oauth-block' },
+      h('div', { class: 'card-head' },
+        h('h4', { text: 'OAuth 登录' }),
+        h('span', { class: 'hint', text: '点一次登录换一把长期凭据，不用去对方后台建 key，也不用改 .env' })));
+
+    // 读不到状态时明说：面板空着会被当成"这个后台没有登录入口"。
+    if (model.oauthError) {
+      block.append(h('div', { class: 'model-test bad' },
+        h('span', { class: 'model-test-badge', text: '没读到' }),
+        h('span', { text: `登录状态拉取失败：${model.oauthError}` })));
+      return block;
+    }
+
+    const payload = model.oauth || {};
+    const providers = payload.providers || [];
+    if (!providers.length) {
+      block.append(h('div', { class: 'hint', text: '这个版本里没有可用的 OAuth 供应商。' }));
+      return block;
+    }
+
+    block.append(h('div', { class: 'oauth-rows' },
+      ...providers.map((provider) => oauthProviderRow(provider, payload, current))));
+    if (model.login) block.append(oauthPendingBlock(model.login));
+    block.append(h('div', {
+      class: 'hint',
+      text: '授权页回调不到这台机器时走第二条路：把浏览器地址栏里那串完整 URL 复制下来，贴到下面。',
+    }));
+    block.append(oauthCompleteRow());
+    block.append(h('div', {
+      class: 'hint',
+      text: `凭据只存在服务端（${payload.credential_file || '—'}），后台不回显、也不经过浏览器。`
+        + (payload.pending ? `现在还有 ${payload.pending} 次没走完的登录，30 分钟不用会自动作废。` : ''),
+    }));
+    return block;
+  }
+
+  /** 一家服务商一行：名字 + 状态，右边是这一家此刻唯一有意义的动作。 */
+  function oauthProviderRow(provider, payload, current) {
+    const connected = Boolean(provider.connected);
+    const name = provider.name || provider.id;
+    const state = connected
+      ? (provider.configured
+        ? { kind: 'ok', text: '正在使用', title: `[server_config] 的 oauth_provider 指向 ${provider.id}` }
+        : { kind: 'warn', text: '已登录但配置未指向它', title: '凭据在磁盘上，但配置没有点名它，所以不会被用到' })
+      : { kind: 'bad', text: '未登录', title: '这台机器上没有这家的凭据' };
+
+    // 「登录了但没生效」的三种形态各说一句后果，别让人登完对着"没钥匙"发愣。
+    const notes = [];
+    if (connected && !provider.configured) {
+      notes.push(h('div', { class: 'oauth-row-note', text:
+        `这把凭据不会被用到：${payload.configured_provider
+          ? `配置现在指向 ${payload.configured_provider}`
+          : '配置里还没有指名的 oauth_provider'}。`
+        + `要用它，去配置页把 [server_config] 的 oauth_provider 改成 ${provider.id} 再保存`
+        + '——这一项存下去就生效，不需要重启。' }));
+    }
+    if (!connected && provider.configured) {
+      notes.push(h('div', { class: 'oauth-row-note', text:
+        '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点右边的「登录」补齐。' }));
+    }
+    if (connected && provider.configured && current.key_source === 'config') {
+      notes.push(h('div', { class: 'oauth-row-note', text:
+        '不过当前生效的密钥来自配置里写的 api_key（见上面「API Key」那一行），它排在 OAuth 之前；'
+        + '想让这把凭据真正接手，先把 server_config.api_key 清空。' }));
+    }
+
+    return h('div', { class: 'oauth-row' },
+      h('div', { class: 'oauth-row-main' },
+        h('span', { class: 'oauth-row-name', text: name }),
+        h('span', { class: `pill ${state.kind}`, title: state.title },
+          h('span', { class: 'pill-text', text: state.text })),
+        provider.obtained_at
+          ? h('span', { class: 'hint', text: `登录于 ${fmtTime(provider.obtained_at)}` })
+          : null),
+      h('div', { class: 'oauth-row-actions' },
+        connected
+          ? h('button', {
+            class: 'btn ghost small', text: '退出登录',
+            title: `忘掉 ${name} 的凭据；配置里的 oauth_provider 不动，之后可以再登一次`,
+            onclick: (event) => logoutOAuthProvider(provider, event.currentTarget),
+          })
+          : h('button', {
+            class: 'btn small', text: '登录',
+            title: `去 ${name} 授权一次，把换回来的凭据存在这台机器上`,
+            onclick: (event) => beginOAuthLogin(provider, event.currentTarget),
+          })),
+      ...notes);
+  }
+
+  /** 已经拿到授权地址、还没兑现的那一步：链接要能点，两条出口都要写清楚。 */
+  function oauthPendingBlock(login) {
+    return h('div', { class: 'oauth-pending' },
+      h('div', { class: 'oauth-row-name', text:
+        `还差一步：在浏览器里打开下面这个地址，用 ${login.name || login.provider} 的账号授权` }),
+      h('a', {
+        class: 'oauth-link mono', href: login.authorize_url,
+        target: '_blank', rel: 'noopener', title: '在新标签页里打开授权页',
+        text: login.authorize_url,
+      }),
+      h('div', { class: 'hint', text:
+        '授权完成后浏览器会跳回本后台，看到「登录成功」就可以回来了。'
+        + '那个页面打不开也不要紧——把地址栏里那串完整 URL 复制下来，贴到下面那格里点「完成登录」。' }),
+      h('div', { class: 'hint', text:
+        `回调地址按你现在访问后台的地址拼：${login.callback_base}；换地址访问时请重新点一次「登录」。` }));
+  }
+
+  /** 「粘回来」这一格：完整回调 URL、`code=…` 片段或裸授权码都收，回车等同点按钮。 */
+  function oauthCompleteRow() {
+    const input = h('input', {
+      class: 'input mono', id: 'oauth-callback-input',
+      autocomplete: 'off', spellcheck: 'false',
+      placeholder: '把回调地址（或 code=… 那段）粘到这里',
+      onkeydown: (event) => { if (event.key === 'Enter') finishOAuthLogin(input, finishButton); },
+    });
+    const finishButton = h('button', {
+      class: 'btn', text: '完成登录',
+      title: '用这段输入走完一次没结束的登录（完整回调 URL、code=… 片段或裸授权码都可以）',
+      onclick: () => finishOAuthLogin(input, finishButton),
+    });
+    return h('div', { class: 'model-actions' }, input, finishButton);
+  }
+
+  /**
+   * 发起一次登录。
+   *
+   * `callback_base` 必须由前端给：服务端知道自己 bind 在哪，但不知道运维是从哪台机器、
+   * 走哪条隧道访问后台的。回调地址跟浏览器实际用的 origin 一致，授权完才跳得回来。
+   */
+  async function beginOAuthLogin(provider, button) {
+    button.disabled = true;
+    button.textContent = '取授权地址…';
+    let login;
+    try {
+      login = await api('/api/oauth/login', {
+        method: 'POST',
+        body: { provider: provider.id, callback_base: window.location.origin },
+      });
+    } catch (problem) {
+      toast(`发起登录失败：${problem.message}`, 'bad', 9000);
+      button.disabled = false;
+      button.textContent = '登录';
+      return;
+    }
+    if (!login || !login.authorize_url) {
+      toast('服务端没有给出授权地址，这次登录没有开始', 'bad', 9000);
+      button.disabled = false;
+      button.textContent = '登录';
+      return;
+    }
+    // 名字一并记住：下一步那句「用 <谁> 的账号授权」要写给人看，而接口回的是 id。
+    model.login = { ...login, name: provider.name || provider.id };
+    toast(`已生成 ${provider.name || provider.id} 的授权地址，在新标签页里打开它完成授权`, 'ok', 9000);
+    await renderModelPage();
+  }
+
+  /** 把粘回来的回调 URL / 授权码交给服务端兑现；成功后整页重拉（状态与「API Key」都会变）。 */
+  async function finishOAuthLogin(input, button) {
+    const value = input.value.trim();
+    if (!value) {
+      toast('先把回调地址或授权码粘进来', 'bad');
+      input.focus();
+      return;
+    }
+    button.disabled = true;
+    button.textContent = '完成中…';
+    let outcome;
+    try {
+      outcome = await api('/api/oauth/complete', { method: 'POST', body: { input: value } });
+    } catch (problem) {
+      toast(`完成登录失败：${problem.message}`, 'bad', 9000);
+      button.disabled = false;
+      button.textContent = '完成登录';
+      return;
+    }
+    // 这一次登录已经兑现，页面上那一步不该再留着。
+    model.login = null;
+    toast(`已登录 ${outcome.provider}`, 'ok');
+    await renderModelPage();
+    // 顶栏与概览页看的是同一份 /api/status，顺手让它别再拿旧的密钥来源。
+    await refreshHealth();
+  }
+
+  /**
+   * 退出登录 = 让服务端忘掉这家的凭据。这一步不可逆（要重新走一遍浏览器授权），
+   * 而且**不会**动配置里的 `oauth_provider`：它若还指着这家，模型会因为取不到密钥而报错。
+   */
+  async function logoutOAuthProvider(provider, button) {
+    const name = provider.name || provider.id;
+    if (!window.confirm(`忘掉 ${name} 的登录凭据？\n\n`
+      + '配置里的 oauth_provider 不会跟着改——它若还指着这家，'
+      + '模型会因为取不到密钥而报错，要重新登录一次才能恢复。')) return;
+    button.disabled = true;
+    button.textContent = '退出中…';
+    try {
+      const outcome = await api('/api/oauth/logout', { method: 'POST', body: { provider: provider.id } });
+      toast(outcome.removed ? `已退出 ${name}` : `${name} 本来就没有登录`, 'ok');
+    } catch (problem) {
+      toast(`退出登录失败：${problem.message}`, 'bad', 9000);
+      button.disabled = false;
+      button.textContent = '退出登录';
+      return;
+    }
+    await renderModelPage();
+    await refreshHealth();
   }
 
   /**
