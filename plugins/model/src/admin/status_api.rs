@@ -84,6 +84,7 @@ pub(crate) async fn status(State(state): State<Arc<AdminState>>) -> Result<Json<
             "api_key_source": match config.server_config().api_key_source() {
                 crate::config::ApiKeySource::Config => "config",
                 crate::config::ApiKeySource::Environment(_) => "environment",
+                crate::config::ApiKeySource::OAuth(_) => "oauth",
                 crate::config::ApiKeySource::Missing => "missing",
             },
             "key_source_text": config.server_config().api_key_source().describe(

@@ -754,6 +754,10 @@
     "server_config.model_name": {
       "doc": "使用的模型名称"
     },
+    "server_config.oauth_provider": {
+      "doc": "用哪家 OAuth 供应商的登录凭据（空串＝不用 OAuth）。 取值的解析顺序见 [`ServerConfig::resolve_api_key`]：**显式 key → OAuth 凭据 → 环境变量**。放在环境变量**之前**是有意的——用户去后台点一次\"登录\"表达的是 \"就用这一把\"，此时若被一个从前的环境变量顶掉，看到的就是\"我登录了却没生效\"， 而那正是最难查的一类配置问题。登录之后后台会显示密钥来源，可自查。",
+      "hint": "用哪家 OAuth 供应商的**登录凭据**（空串＝不用 OAuth）。目前可填 \"openrouter\"。 走这条路就不必去对方后台建 key、再复制到这台机器上：在管理后台点一次\"登录\"， 浏览器授权后凭据自动落到 runtime/oauth.json（0600，跨发布保留）。解析顺序是 **api_key → OAuth 凭据 → api_key_env**：登录表达的是\"就用这一把\"，所以它压过 从前的环境变量；登录之后后台会报出密钥来源，可自查是哪一路在生效。"
+    },
     "server_config.request_timeout_secs": {
       "doc": "单次 HTTP 请求超时秒数"
     },

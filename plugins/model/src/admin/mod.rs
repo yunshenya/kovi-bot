@@ -21,6 +21,7 @@ mod corpus_api;
 mod memory_api;
 mod model_api;
 mod model_profiles;
+mod oauth_api;
 mod status_api;
 mod task_api;
 mod truth_api;
@@ -511,6 +512,10 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
             "/api/stickers/file/{name}",
             get(sticker_api::download).delete(sticker_api::remove),
         )
+        .route("/api/oauth/providers", get(oauth_api::providers))
+        .route("/api/oauth/login", post(oauth_api::login))
+        .route("/api/oauth/complete", post(oauth_api::complete))
+        .route("/api/oauth/logout", post(oauth_api::logout))
         .route("/api/model", get(model_api::state))
         .route("/api/model/apply", post(model_api::apply))
         .route("/api/model/test", post(model_api::test))
@@ -530,6 +535,9 @@ pub(crate) fn router(state: Arc<AdminState>) -> Router {
         .route("/assets/app.js", get(assets::js))
         .route("/api/login", post(auth::login))
         .route("/api/login/challenge", post(auth::challenge))
+        // OAuth 回调必须匿名可达：浏览器是直接跳过来的，带不上会话 cookie。
+        // 它的安全性由 state（随机、一次性、30 分钟过期、绑定 PKCE）提供。
+        .route("/oauth/callback/{state}", get(oauth_api::callback))
         .merge(protected)
         .with_state(state)
 }

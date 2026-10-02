@@ -79,6 +79,7 @@ fn current_model_json(server: &ServerConfig) -> Value {
         "key_source": match &source {
             ApiKeySource::Config => "config",
             ApiKeySource::Environment(_) => "environment",
+            ApiKeySource::OAuth(_) => "oauth",
             ApiKeySource::Missing => "missing",
         },
         "key_source_text": source.describe(server.enabled(), server.requires_auth()),

@@ -16,6 +16,8 @@ pub enum ApiKeySource {
     Config,
     /// 来自这个环境变量。
     Environment(String),
+    /// 来自 OAuth 登录换回来的凭据（参数是供应商 id）。
+    OAuth(String),
     /// 两边都没有。
     Missing,
 }
@@ -33,6 +35,7 @@ impl ApiKeySource {
         match self {
             Self::Config => "已配置（写在配置里）".to_string(),
             Self::Environment(name) => format!("已配置（环境变量 {name}）"),
+            Self::OAuth(provider) => format!("已配置（OAuth 登录：{provider}）"),
             Self::Missing => "未配置".to_string(),
         }
     }
@@ -62,6 +65,13 @@ pub struct ServerConfig {
     /// systemd 环境变量再重启。它被标注为密钥（后台只回显掩码、写回时留空表示
     /// 不改），并且只该写在运行时覆盖文件（0600）里，不要提交进仓库。
     api_key: String,
+    /// 用哪家 OAuth 供应商的登录凭据（空串＝不用 OAuth）。
+    ///
+    /// 取值的解析顺序见 [`ServerConfig::resolve_api_key`]：**显式 key → OAuth 凭据 →
+    /// 环境变量**。放在环境变量**之前**是有意的——用户去后台点一次"登录"表达的是
+    /// "就用这一把"，此时若被一个从前的环境变量顶掉，看到的就是"我登录了却没生效"，
+    /// 而那正是最难查的一类配置问题。登录之后后台会显示密钥来源，可自查。
+    oauth_provider: String,
     /// 是否要求主模型携带 Bearer Token
     requires_auth: bool,
     /// 可选的自定义请求头 x-openai-actor-authorization
@@ -151,6 +161,11 @@ impl ServerConfig {
         self.api_key_env.as_str()
     }
 
+    /// 配了哪家 OAuth 供应商的登录凭据（空串＝没配）。
+    pub fn oauth_provider(&self) -> &str {
+        self.oauth_provider.as_str()
+    }
+
     /// 直接配置的 API Key（空串表示没配，回退环境变量）。
     pub fn api_key(&self) -> &str {
         self.api_key.as_str()
@@ -169,17 +184,41 @@ impl ServerConfig {
         self.resolve_api_key(&|name| std::env::var(name).ok()).1
     }
 
-    /// 密钥解析的唯一实现：先看配置，再看环境变量。
+    /// 密钥解析的唯一实现：先看配置，再看 OAuth 登录凭据，最后看环境变量。
     ///
     /// 环境那一路是注入的，测试可以直接喂一张假表——不去改进程级环境变量
     /// （edition 2024 里那是 `unsafe`，并行用例还会互相看见）。
+    /// OAuth 那一路同理，走注入的 `oauth_lookup`。
     fn resolve_api_key(
         &self,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> (Option<String>, ApiKeySource) {
+        self.resolve_api_key_with(lookup, &|provider| {
+            crate::yunxi::oauth::load(provider)
+                .map(|credential| credential.api_key)
+                .filter(|key| !key.trim().is_empty())
+        })
+    }
+
+    /// 可注入版：`oauth_lookup` 让用例不必真的去写一份 `runtime/oauth.json`。
+    fn resolve_api_key_with(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        oauth_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> (Option<String>, ApiKeySource) {
         let configured = self.api_key.trim();
         if !configured.is_empty() {
             return (Some(configured.to_string()), ApiKeySource::Config);
+        }
+        // OAuth 登录换回来的凭据。只有配置点名了供应商才会去查——否则一台机器上
+        // 恰好存在的 `oauth.json` 会悄悄改变密钥来源。
+        let oauth_provider = self.oauth_provider.trim();
+        if !oauth_provider.is_empty()
+            && let Some(key) = oauth_lookup(oauth_provider)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        {
+            return (Some(key), ApiKeySource::OAuth(oauth_provider.to_string()));
         }
         let env_name = self.api_key_env.trim();
         if env_name.is_empty() {
@@ -336,6 +375,7 @@ impl Default for ServerConfig {
             supports_vision: false,
             api_key_env: "BOT_API_TOKEN".to_string(),
             api_key: String::new(),
+            oauth_provider: String::new(),
             requires_auth: true,
             actor_authorization: String::new(),
             // The built-in model is DeepSeek v4, whose hidden reasoning can
@@ -380,8 +420,90 @@ mod tests {
         assert_eq!(config.endpoint(), "https://example.com/v1/responses");
     }
 
-    /// 后台填的那把 key 必须能立刻生效；环境变量保留为兜底。这个先后顺序是
-    /// "配了却不生效"这类最难查的问题的唯一防线，所以钉住它。
+    /// **OAuth 登录换回来的凭据排在环境变量之前。**
+    ///
+    /// 顺序不是随意的：用户去后台点一次"登录"，表达的是"就用这一把"。若被一个从前
+    /// 留下的环境变量顶掉，看到的现象是"我登录了却没生效"——难查。所以三路是
+    /// **显式 key → OAuth → 环境变量**，而且登录之后后台会报出密钥来源，可自查。
+    ///
+    /// 反过来也要挡住：**没点名供应商时绝不去翻 `oauth.json`**，否则一台机器上恰好
+    /// 存在的那份文件会悄悄改掉密钥来源。
+    #[test]
+    fn oauth_credentials_outrank_the_environment_but_only_when_named() {
+        let env_name = "KOVI_TEST_KEY_OAUTH_ORDER";
+        let lookup = |name: &str| (name == env_name).then(|| "from-env".to_string());
+        let oauth = |provider: &str| (provider == "openrouter").then(|| "from-oauth".to_string());
+
+        // 显式 key 仍然最高。
+        let explicit = ServerConfig {
+            api_key: "from-config".to_string(),
+            oauth_provider: "openrouter".to_string(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            explicit.resolve_api_key_with(&lookup, &oauth).1,
+            ApiKeySource::Config
+        );
+
+        // OAuth 压过环境变量。
+        let logged_in = ServerConfig {
+            api_key: String::new(),
+            oauth_provider: "openrouter".to_string(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            logged_in.resolve_api_key_with(&lookup, &oauth),
+            (
+                Some("from-oauth".to_string()),
+                ApiKeySource::OAuth("openrouter".to_string())
+            )
+        );
+        assert!(
+            ApiKeySource::OAuth("openrouter".to_string())
+                .describe(true, true)
+                .contains("openrouter"),
+            "后台要能看出这把 key 是登录来的，而不是显示成未配置"
+        );
+
+        // 没点名供应商：不许去翻凭据文件，老老实实用环境变量。
+        let unnamed = ServerConfig {
+            api_key: String::new(),
+            oauth_provider: String::new(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            unnamed.resolve_api_key_with(&lookup, &oauth).1,
+            ApiKeySource::Environment(env_name.to_string())
+        );
+
+        // 点名了但这家没登录过：退回环境变量，而不是变成"缺密钥"。
+        let not_logged_in = ServerConfig {
+            api_key: String::new(),
+            oauth_provider: "some-other".to_string(),
+            api_key_env: env_name.to_string(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            not_logged_in.resolve_api_key_with(&lookup, &oauth).1,
+            ApiKeySource::Environment(env_name.to_string())
+        );
+
+        // 三路都空 ⇒ 缺失，不能拿空串冒充一把 key。
+        let nothing = ServerConfig {
+            api_key: "   ".to_string(),
+            oauth_provider: "openrouter".to_string(),
+            api_key_env: String::new(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            nothing.resolve_api_key_with(&lookup, &|_| None).1,
+            ApiKeySource::Missing
+        );
+    }
+
     #[test]
     fn configured_api_key_wins_over_the_environment() {
         let env_name = "KOVI_TEST_KEY_FALLBACK";
