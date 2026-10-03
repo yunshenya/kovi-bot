@@ -2202,28 +2202,57 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("create legacy fixture");
-                query("CREATE TABLE IF NOT EXISTS yunxi_persons (
-                    id UUID PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )")
-                .execute(&pool)
+                // **三张目标表必须委托给各自的 store 建，不能在这里手写第二份。**
+                //
+                // 2026-10-03 全量评审 §8.2：这里原有一份手写 DDL，与正本
+                // （`identity_store.rs` / `memory_store.rs`）**连的是同一个 DATABASE_URL**
+                // 且两边都是 `CREATE TABLE IF NOT EXISTS` ⇒ 谁先跑谁定形状。而它已经漂移：
+                // `yunxi_external_identities` 缺 `created_at`、两列 `COLLATE "C"`、
+                // 两条 CHECK 与外键；`yunxi_memories` 缺 `subject`/`source`、
+                // `tags` 缺 DEFAULT、缺五条 CHECK。CI 里 identity/memory 用例排在前面，
+                // 正本先建、夹具变成空操作，所以漂移被顺序掩盖；单跑本用例会把库
+                // 塑造成错的形状，且再无修复路径（CREATE 是空操作，`created_at`
+                // 从来没有过 ALTER）。
+                //
+                // 与 AGENTS.md §1.0 同一条规矩：**让第二份不存在，而不是记得同时改两处。**
+                // 正本里的 `initialize_schema` 是幂等的，且会做列迁移与校验。
+                let identity_store = std::sync::Arc::new(
+                    crate::yunxi::identity_store::PostgresIdentityStore::new(pool.clone()),
+                );
+                identity_store
+                    .initialize_schema()
+                    .await
+                    .expect("identity schema");
+                crate::yunxi::memory_store::PostgresMemoryStore::new(
+                    std::sync::Arc::clone(&identity_store),
+                    pool.clone(),
+                )
+                .initialize_schema()
                 .await
-                .expect("create person fixture");
-                query("CREATE TABLE IF NOT EXISTS yunxi_external_identities (
-                    platform TEXT NOT NULL, external_id TEXT NOT NULL, person_id UUID NOT NULL,
-                    PRIMARY KEY(platform, external_id)
-                )")
-                .execute(&pool)
-                .await
-                .expect("create identity fixture");
-                query("CREATE TABLE IF NOT EXISTS yunxi_memories (
-                    id UUID PRIMARY KEY, scope_kind TEXT NOT NULL, scope_id UUID,
-                    kind TEXT NOT NULL, content TEXT NOT NULL, importance SMALLINT NOT NULL,
-                    tags JSONB NOT NULL, occurred_at TIMESTAMPTZ NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )")
-                .execute(&pool)
-                .await
-                .expect("create target fixture");
+                .expect("memory schema");
+                // 判据固化：这三列只存在于正本，旧夹具那份 DDL 里没有它们。
+                // 谁把夹具改回手写 DDL，这条就会红（干净的 CI 库上必现）。
+                for column in ["created_at", "subject", "source"] {
+                    let table = if column == "created_at" {
+                        "yunxi_external_identities"
+                    } else {
+                        "yunxi_memories"
+                    };
+                    let present = query_scalar::<Postgres, i64>(
+                        "SELECT COUNT(*) FROM information_schema.columns
+                         WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
+                    )
+                    .bind(table)
+                    .bind(column)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read column fixture");
+                    assert_eq!(
+                        present, 1,
+                        "{table}.{column} 缺失：目标表必须由 store 的 initialize_schema 建，\
+                         不能在用例里手写第二份 DDL（评审 §8.2）"
+                    );
+                }
                 query("INSERT INTO yunxi_persons (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(person_id)
                     .execute(&pool)
