@@ -281,6 +281,10 @@ impl ConversationLifecycle {
         self.autonomous_turns = 0;
         // 这条是**冲她来的**（点名/引用/私聊），不是群里的旁听动静。
         self.last_inbound_was_ambient = false;
+        // 有人重新点名她 = 新的一波对话开始，允许再给一次自主开口的机会。
+        // 这一行必须在生产使用的 participant-aware 入口上：宿主总能解析发送者，
+        // 不会走 conversation-only 的兼容变体。
+        self.ambient_opening_spent = false;
         self.bump_version()
     }
 
@@ -305,10 +309,9 @@ impl ConversationLifecycle {
         self.next_wake_at = None;
         self.in_flight = false;
         self.autonomous_turns = 0;
-        // 有人重新点名她 = 这是**冲她来的**，不是旁听动静。
+        // 这里只知道会话有动静，不知道发送者是不是点名她；
+        // 需要 participant-aware 的 `observe_inbound` 才能重置自主开口旗标。
         self.last_inbound_was_ambient = false;
-        // 有人重新点名她 = 新的一波对话开始，允许再给一次自主开口的机会。
-        self.ambient_opening_spent = false;
         self.bump_version()
     }
 
@@ -665,6 +668,41 @@ mod tests {
     ///
     /// 这条只覆盖**沉默**那一半（`delivered = false`）。"说过话之后新一波还能不能重开"
     /// 是另一条路，曾有一个真缺陷，见 `a_new_group_burst_reopens_after_she_has_spoken`。
+    #[test]
+    fn an_addressed_turn_rearms_an_unanswered_group_burst() {
+        let id = ConversationId::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(5),
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(6))
+            .unwrap();
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, false, ConversationTurnDirective::Wait, policy)
+            .unwrap();
+
+        // A participant-aware addressed message must reopen the same burst;
+        // the next ambient message then remains eligible without waiting for a
+        // 90-second burst boundary.
+        lifecycle
+            .observe_inbound(ConversationKind::Group, person, now + Duration::seconds(1))
+            .unwrap();
+        lifecycle
+            .observe_ambient_group(now + Duration::seconds(2))
+            .unwrap();
+        assert!(
+            lifecycle
+                .autonomous_due(now + Duration::seconds(8), policy)
+                .unwrap(),
+            "点名应重新武装同一波群聊动静的自主开口"
+        );
+    }
+
     #[test]
     fn a_spent_group_burst_is_not_reopened_by_later_messages_in_the_same_burst() {
         let id = ConversationId::new();
