@@ -2528,6 +2528,28 @@ async fn drain_pending_window_messages(
     .await;
 }
 
+async fn process_paced_window_reply<F, Fut>(
+    scope: ReplyScope,
+    ticket: crate::model::ReplyTicket,
+    budget_ok: bool,
+    process: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !budget_ok {
+        // The queue drainer claims the reply ticket before checking the group
+        // pacing gate. A paced-out item is an observation-only turn, but it
+        // still owns the reply lifecycle until this explicit finish. Without
+        // this release, active_generation remains set and every later inbound
+        // message is queued behind a turn that can never be claimed again.
+        crate::model::recall::finish_reply(scope, ticket).await;
+        return false;
+    }
+    process().await
+}
+
 async fn drain_pending_window_messages_with(
     group_id: i64,
     bot: Arc<RuntimeBot>,
@@ -2601,13 +2623,13 @@ async fn drain_pending_window_messages_with(
                             }
                         }
                     };
-                let replied = if !budget_ok {
+                if !budget_ok {
                     println!(
                         "[INFO] 群聊排队消息被群节奏闸挡下，本轮只作观察 (群组: {}, 发送者: {})",
                         group_id, pending.sender
                     );
-                    false
-                } else {
+                }
+                let replied = process_paced_window_reply(scope, ticket, budget_ok, || async {
                     crate::model::utils::process_group_reply_claimed(
                         group_id,
                         pending.user_id,
@@ -2624,7 +2646,8 @@ async fn drain_pending_window_messages_with(
                         pending.reply_expected,
                     )
                     .await
-                };
+                })
+                .await;
                 // 乐观预留的 token 要留到回合结束：这一轮最终没发出可见消息就还回去，
                 // 否则名额会继续按间隔挡住别人（`group.rs:120-126` 记着 2026-09-14 那次
                 // 预占名额把管理员点名挡了 110 毫秒的事故）。
@@ -3202,9 +3225,10 @@ mod tests {
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
         note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
-        prune_decision_attempts, queue_pending_window_message, release_unconfirmed_slot,
-        reply_budget_class, reserve_visible_reply_slot, suppress_direct_trigger,
-        take_pending_window_turn, text_mentions_bot, with_structured_bot_mention_context,
+        process_paced_window_reply, prune_decision_attempts, queue_pending_window_message,
+        release_unconfirmed_slot, reply_budget_class, reserve_visible_reply_slot,
+        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
+        with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
@@ -3217,7 +3241,7 @@ mod tests {
     use crate::model::conversation_state::ConversationTurnOptions;
     use crate::model::interrupt::{
         OutgoingSource, OutgoingState, ReplyScope, commit_outgoing, interrupt, interrupt_locked,
-        is_current, is_scope_epoch_current, mark_active, mark_outgoing_failed,
+        is_active, is_current, is_scope_epoch_current, mark_active, mark_outgoing_failed,
         outgoing_fingerprint, prepare_outgoing, scope_mutex, test_outgoing_state,
     };
     use crate::model::semantic::MessageUnderstanding;
@@ -3632,6 +3656,35 @@ mod tests {
                     "data:image/jpeg;base64,/9j/2Q=="
                 );
                 pending.remove(&group_id);
+            });
+    }
+
+    #[test]
+    fn paced_out_drained_reply_releases_its_active_generation() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_200_001);
+                let ticket = interrupt(scope).await;
+                assert!(
+                    crate::model::recall::begin_reply(scope, ticket, vec![1]).await,
+                    "排空回合应先登记 reply lifecycle"
+                );
+                assert!(is_active(scope).await);
+
+                let mut processed = false;
+                let replied = process_paced_window_reply(scope, ticket, false, || async {
+                    processed = true;
+                    true
+                })
+                .await;
+
+                assert!(!replied, "被节奏闸挡下的回合不应生成可见回复");
+                assert!(!processed, "被节奏闸挡下时不应进入模型处理链");
+                assert!(
+                    !is_active(scope).await,
+                    "观察性降级也必须释放 active_generation"
+                );
             });
     }
 
