@@ -618,6 +618,26 @@ mod tests {
                 .missing_api_key_message()
                 .contains("未配置主模型密钥")
         );
+        assert!(
+            missing.missing_api_key_message().contains("OAuth") == false,
+            "没有配置 OAuth provider 时不应凭空添加 OAuth 诊断"
+        );
+
+        let oauth_missing = ServerConfig {
+            api_key: "   ".to_string(),
+            api_key_env: "KOVI_TEST_KEY_UNSET".to_string(),
+            oauth_provider: "openrouter".to_string(),
+            ..ServerConfig::default()
+        };
+        let message = oauth_missing.missing_api_key_message();
+        assert!(
+            message.contains("OAuth 凭据（openrouter）没有或读不出来"),
+            "OAuth 缺失时诊断必须指向 OAuth 面板：{message}"
+        );
+        assert!(
+            message.contains("环境变量 KOVI_TEST_KEY_UNSET 也没有值"),
+            "环境变量这一条也必须保留：{message}"
+        );
 
         // 环境变量名没写、配置也没写：一样是缺失，不能 panic。
         let blank = ServerConfig {
