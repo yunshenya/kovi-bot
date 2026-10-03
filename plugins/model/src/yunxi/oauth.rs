@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -491,6 +492,21 @@ fn read_file_at(path: &std::path::Path) -> Result<CredentialFile> {
 }
 
 /// 写入凭据文件。**权限固定 0600**：它里面有可直接使用的 API key。
+///
+/// **必须是原子替换**（临时文件 + `rename`），与仓库里另两处私有文件同一条纪律
+/// （`admin::config_api::write_atomically_private`、`group_access` 的名单文件）。
+///
+/// 为什么这一处不能直接 `O_TRUNC` 写目标文件（2026-10-03 评审 §9.1）：
+///
+/// 1. `open(..., O_TRUNC)` 在**打开那一刻**就把已有内容清零，与后面写成功与否无关。
+///    一次失败的"添加账户"（磁盘满 / EIO / 只读目录）会把同一份文件里的**其它账号
+///    一起清掉**，而这份凭据没有任何备份。
+/// 2. `load()` 在**每一次模型调用**上都会重新读这个文件（`ServerConfig::resolved_api_key`
+///    每次都读）。写入过程中存在"文件为 0 字节"的窗口，此刻正在取密钥的那次调用会
+///    把空文件当成"没有凭据"（见 [`read_file_at`] 的空文件分支）⇒ 偶发的
+///    "未配置主模型密钥"，且极难复现。
+///
+/// `rename` 在同一目录内是原子的，所以读者要么看到旧内容、要么看到新内容。
 fn write_file_at(path: &std::path::Path, file: &CredentialFile) -> Result<()> {
     use std::io::Write;
 
@@ -501,29 +517,40 @@ fn write_file_at(path: &std::path::Path, file: &CredentialFile) -> Result<()> {
             .with_context(|| format!("创建 {} 失败", parent.display()))?;
     }
     let body = serde_json::to_vec_pretty(file).context("序列化 OAuth 凭据失败")?;
+    // 临时文件名带进程号：同机多进程时共用 `.tmp` 会互相踩（`group_access` 的注释）。
+    let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let write = || -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 文件从出现的第一刻就是 0600，中间没有"先建后 chmod"的窗口。
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&temp)
+            .with_context(|| format!("写入 {} 失败", temp.display()))?;
+        handle
+            .write_all(&body)
+            .with_context(|| format!("写入 {} 失败", temp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("收紧 {} 权限失败", temp.display()))?;
+        }
+        std::fs::rename(&temp, path).with_context(|| format!("替换 {} 失败", path.display()))?;
+        Ok(())
+    };
+
+    let result = write();
+    if result.is_err() {
+        // 失败时不留垃圾；目标文件仍是替换前那一份（内容完整）。
+        let _ = std::fs::remove_file(&temp);
     }
-    let mut handle = options
-        .open(path)
-        .with_context(|| format!("写入 {} 失败", path.display()))?;
-    handle
-        .write_all(&body)
-        .with_context(|| format!("写入 {} 失败", path.display()))?;
-    // `mode(0o600)` 只作用于**新建**；文件已存在且权限被放宽过时，这里把它收回来。
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, permissions)
-            .with_context(|| format!("收紧 {} 权限失败", path.display()))?;
-    }
-    Ok(())
+    result
 }
 
 /// 读取某家供应商**当前使用**的那个账号的凭据。
@@ -534,9 +561,39 @@ pub(crate) fn load(provider_id: &str) -> Option<StoredCredential> {
     load_at(&credential_path(), provider_id)
 }
 
-/// 指定路径下的读取（用例用）。
-pub(crate) fn load_at(path: &std::path::Path, provider_id: &str) -> Option<StoredCredential> {
-    let file = read_file_at(path).ok()?;
+/// 凭据文件**读不出来**时的最近一次上报时刻。
+///
+/// 为什么必须节流：`load` 在每一次模型调用上都会走（`resolved_api_key` 每次都读文件），
+/// 逐次打一行 `[ERROR]` 会把这条结论自己淹掉——2026-09-23 那次两天没有人发现模型全站
+/// 不可用，成因之一就是"同一条错误被每个调用点各说一遍"（全量评审 §1.2）。
+static LAST_READ_ERROR_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+
+/// 同一条读失败最多每 10 分钟说一次。
+const READ_ERROR_REPORT_WINDOW: StdDuration = StdDuration::from_secs(600);
+
+/// 把"凭据文件读不出来"报出来（节流）。
+///
+/// 这是**唯一**会把这类失败说出口的地方：读路径返回 `None` 之后，上层只会看到
+/// "这台机器上没有凭据"，而面板与健康检查都会照着那句话去说——文件坏掉时那句
+/// 是错的（凭据很可能还在，只是 JSON 截断了），所以必须在源头留一行。
+fn report_read_error(path: &std::path::Path, error: &anyhow::Error) {
+    let now = Instant::now();
+    let Ok(mut last) = LAST_READ_ERROR_AT.lock() else {
+        return;
+    };
+    if last.is_some_and(|at| now.duration_since(at) < READ_ERROR_REPORT_WINDOW) {
+        return;
+    }
+    *last = Some(now);
+    eprintln!(
+        "[ERROR] OAuth 凭据文件读不出来，本次按「没有凭据」处理（{}）——\
+         若是文件损坏或属主漂移，去这里看一眼；密钥来源会因此回落到环境变量: {error}",
+        path.display()
+    );
+}
+
+/// 从已解析的凭据文件里挑出这一家当前在用的账号（读路径与诊断路径共用同一份选法）。
+fn select_active(file: CredentialFile, provider_id: &str) -> Option<StoredCredential> {
     let accounts = accounts_of(file.providers.get(provider_id)?);
     let active = accounts.active?;
     accounts
@@ -545,21 +602,62 @@ pub(crate) fn load_at(path: &std::path::Path, provider_id: &str) -> Option<Store
         .find(|account| account.id == active)
 }
 
+/// 指定路径下的读取（用例用）。
+///
+/// **"没有凭据"与"读不出来"在这里合流成 `None`**——这是给取密钥那条热路径用的
+/// 签名，它只需要"有没有可用凭据"。读失败会由 [`report_read_error`] 说一次；
+/// 需要区分两者的调用方用 [`load_at_checked`]（诊断 / 面板）。
+pub(crate) fn load_at(path: &std::path::Path, provider_id: &str) -> Option<StoredCredential> {
+    match load_at_checked(path, provider_id) {
+        Ok(found) => found,
+        Err(error) => {
+            report_read_error(path, &error);
+            None
+        }
+    }
+}
+
+/// 与 [`load_at`] 同一份读取，但把"读不出来"如实返回。
+///
+/// 为什么要有它：调用方要能把"这台机器上没有凭据"（`Ok(None)`，面板该提示去登录）
+/// 与"凭据文件坏了"（`Err`，面板该提示去看文件）分开说。以前两者同形，于是唯一的
+/// 报错点落在被坏文件挡住的**写路径**上——要一次完整 OAuth 往返之后才现形。
+pub(crate) fn load_at_checked(
+    path: &std::path::Path,
+    provider_id: &str,
+) -> Result<Option<StoredCredential>> {
+    Ok(select_active(read_file_at(path)?, provider_id))
+}
+
 /// 某家供应商的全部账号（**没有 key**），当前使用的那一个带 `active = true`。
 ///
 /// 只有带路径的这一份：唯一的生产调用方是 `GET /api/oauth/providers`，它把路径一路
 /// 传下来（`oauth_api::payload_at`），好让用例拿一个临时目录就能整份断言响应里有没有
 /// 密钥。没有"用默认路径"的那层包装，也就不存在"某条路绕过了注入"的可能。
 ///
-/// 读不到文件、或者这一家一个账号都没有时返回空表——"没有账号"不是一种错误。
+/// 读不到文件、或者这一家一个账号都没有时返回空表——"没有账号"不是一种错误；
+/// 文件**坏了**也会说一次（节流），见 [`report_read_error`]。
 pub(crate) fn accounts_at(path: &std::path::Path, provider_id: &str) -> Vec<AccountSummary> {
-    let Ok(file) = read_file_at(path) else {
-        return Vec::new();
-    };
-    match file.providers.get(provider_id) {
-        Some(entry) => summarize(&accounts_of(entry)),
-        None => Vec::new(),
+    match accounts_at_checked(path, provider_id) {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            report_read_error(path, &error);
+            Vec::new()
+        }
     }
+}
+
+/// 与 [`accounts_at`] 同一份读取，但把"读不出来"如实返回（面板要分开说）。
+pub(crate) fn accounts_at_checked(
+    path: &std::path::Path,
+    provider_id: &str,
+) -> Result<Vec<AccountSummary>> {
+    let file = read_file_at(path)?;
+    Ok(file
+        .providers
+        .get(provider_id)
+        .map(|entry| summarize(&accounts_of(entry)))
+        .unwrap_or_default())
 }
 
 /// 没给备注名时给一个认得出的默认名：第一个叫「默认」，之后按序号。
@@ -1044,6 +1142,64 @@ mod tests {
         assert_eq!(forget_at(&path, "openrouter").expect("再删一次也不报错"), 0);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **写失败不能动到已有凭据。**
+    ///
+    /// 2026-10-03 评审 §9.1：这一处原来是 `open(target, O_TRUNC)` 直接写目标文件——
+    /// `O_TRUNC` 在**打开那一刻**就清空，与后面写成功与否无关。于是磁盘满 / EIO /
+    /// 只读目录这类失败会把同一份文件里的**其它账号一起清掉**（这份凭据没有备份），
+    /// 而且 `load()` 在每次模型调用上都会读它，写入窗口里那次调用会读到 0 字节文件、
+    /// 当成"没有凭据"。
+    ///
+    /// 构造一个**必然失败**的写：目录设为不可写 ⇒ 临时文件建不出来。
+    /// 旧实现会在同一个目录里直接 `O_TRUNC` 目标文件（那只要求文件可写，目录只读
+    /// 挡不住它），于是这一写会"成功"并把旧凭据换掉 ⇒ 下面的断言红。
+    #[test]
+    fn a_failed_write_keeps_the_previous_credentials() {
+        // 权限位是 unix 语义；本仓库只在 Linux / macOS 上跑（CI 是 ubuntu）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = temp_dir("atomic-write");
+            let path = credential_path_in(&dir);
+            store_account_at(&path, "openrouter", "sk-or-v1-keep-me", Some("保留"))
+                .expect("先写一份");
+            let before = std::fs::read(&path).expect("读回旧凭据");
+
+            let mut read_only = std::fs::metadata(&dir).expect("目录元数据").permissions();
+            read_only.set_mode(0o500);
+            std::fs::set_permissions(&dir, read_only).expect("收紧目录权限");
+            // root 不受权限位约束，那种环境下这一格验不了（CI 与本机都不是 root）。
+            if std::fs::write(dir.join("probe"), b"x").is_ok() {
+                let _ = std::fs::remove_file(dir.join("probe"));
+                let mut restore = std::fs::metadata(&dir).expect("目录元数据").permissions();
+                restore.set_mode(0o700);
+                std::fs::set_permissions(&dir, restore).expect("还原目录权限");
+                std::fs::remove_dir_all(&dir).ok();
+                println!("[SKIP] 以 root 运行，权限位挡不住写入，这一格无法验证");
+                return;
+            }
+
+            let result = store_account_at(&path, "openrouter", "sk-or-v1-new", Some("新的"));
+            let mut restore = std::fs::metadata(&dir).expect("目录元数据").permissions();
+            restore.set_mode(0o700);
+            std::fs::set_permissions(&dir, restore).expect("还原目录权限");
+
+            assert!(result.is_err(), "目录不可写时这一写必须失败");
+            let after = std::fs::read(&path).expect("旧凭据必须还在原处");
+            assert_eq!(after, before, "写失败不能改到已有凭据（O_TRUNC 会先清空）");
+            let residue: Vec<String> = std::fs::read_dir(&dir)
+                .expect("列目录")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp."))
+                .collect();
+            assert!(residue.is_empty(), "失败后不该留下临时文件：{residue:?}");
+
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// 空 key 必须被拒绝——否则一次失败的兑换会写进一条"看着像登录成功"的空凭据。

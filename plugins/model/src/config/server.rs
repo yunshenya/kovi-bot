@@ -237,14 +237,26 @@ impl ServerConfig {
         }
     }
 
-    /// 密钥缺失时给人看的一句话：说清楚两个位置都可以配，别让人只盯着环境变量。
+    /// 密钥缺失时给人看的一句话：说清楚三个位置都可以配，别让人只盯着环境变量。
+    ///
+    /// **必须把 OAuth 那一句带上**（2026-10-03 评审 §9.3）：解析顺序是
+    /// `api_key` → OAuth 凭据 → `api_key_env`，而这句话原来只说了第一与第三路。
+    /// 于是 `oauth_provider` 已经配置、只是凭据没了（主动 logout / 删掉最后一个账号 /
+    /// 凭据文件坏掉）时，`[HEALTH]` 每 5 分钟打一次、模型调用每次都把它当失败原因返回，
+    /// 内容却是"环境变量 X 也没有值"——运维会去查环境变量，而真正该看的是 OAuth 面板。
     pub fn missing_api_key_message(&self) -> String {
         let env_name = self.api_key_env.trim();
-        if env_name.is_empty() {
-            "未配置主模型密钥（server.api_key 为空，server.api_key_env 也没写）".to_string()
-        } else {
-            format!("未配置主模型密钥（server.api_key 为空，环境变量 {env_name} 也没有值）")
+        let provider = self.oauth_provider.trim();
+        let mut sources: Vec<String> = vec!["server.api_key 为空".to_string()];
+        if !provider.is_empty() {
+            sources.push(format!("OAuth 凭据（{provider}）没有或读不出来"));
         }
+        if env_name.is_empty() {
+            sources.push("server.api_key_env 也没写".to_string());
+        } else {
+            sources.push(format!("环境变量 {env_name} 也没有值"));
+        }
+        format!("未配置主模型密钥（{}）", sources.join("，"))
     }
 
     pub fn requires_auth(&self) -> bool {

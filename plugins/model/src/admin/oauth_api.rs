@@ -46,11 +46,26 @@ pub(crate) async fn providers() -> Result<Json<Value>, ApiError> {
 /// 临时目录就行——不必碰真实的 `runtime/oauth.json`，也不必改进程级环境变量
 /// （那条路的代价见 `yunxi::oauth::credential_path_in` 的说明）。
 fn payload_at(credential_path: &Path, configured_provider: &str) -> Value {
+    // **"没有凭据"与"读不出来"必须分开说**（2026-10-03 评审 §9.2）。
+    //
+    // 以前两者同形：文件损坏/属主漂移时，这一页会显示"这台机器上没有凭据——
+    // 现在等于没有密钥。点下面的「添加账户」补一个"，而**凭据很可能还在文件里**
+    // （只是 JSON 截断了）。运维照着那句话去重新授权，走完一遍浏览器流程，
+    // 最后才在写路径上撞见真正的错误。
+    //
+    // 所以：整份文件的读取失败在这里如实报出来，让面板把话说对。
+    let mut credential_error: Option<String> = None;
     let rows: Vec<Value> = oauth::provider_ids()
         .into_iter()
         .filter_map(|id| {
             oauth::provider(id).map(|provider| {
-                let accounts = oauth::accounts_at(credential_path, id);
+                let accounts = match oauth::accounts_at_checked(credential_path, id) {
+                    Ok(accounts) => accounts,
+                    Err(error) => {
+                        credential_error.get_or_insert_with(|| error.to_string());
+                        Vec::new()
+                    }
+                };
                 let active = accounts.iter().find(|account| account.active);
                 json!({
                     "id": provider.id,
@@ -71,6 +86,8 @@ fn payload_at(credential_path: &Path, configured_provider: &str) -> Value {
         "providers": rows,
         "configured_provider": configured_provider,
         "pending": oauth::pending_count(),
+        // 读得出凭据文件时为 null；读不出来时是那句错误（面板据此改口径）。
+        "credential_error": credential_error,
         // 报的是**这一份响应用的那个文件**（生产里就是 runtime/oauth.json；用例注入了
         // 临时目录时报临时目录），而不是另外去读一次进程级的默认路径。
         "credential_file": credential_path.display().to_string(),
@@ -449,6 +466,53 @@ mod tests {
                 "账号对象里不该有 api_key：{account}"
             );
         }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **坏文件不能被说成"没有凭据"。**
+    ///
+    /// 2026-10-03 评审 §9.2：以前读路径用 `.ok()?` 把"读不出来"吞成"从没登录过"，
+    /// 面板于是显示"这台机器上没有凭据——点下面的「添加账户」补一个"，而凭据很可能
+    /// 还在文件里（只是 JSON 截断了）。运维照那句话去重新授权，走完一遍浏览器流程，
+    /// 最后才在写路径上撞见真正的错误。
+    ///
+    /// 判据：半截 JSON ⇒ `credential_error` 有值、`connected` 为 false。
+    #[test]
+    fn a_corrupt_credential_file_is_reported_as_unreadable_not_as_absent() {
+        let dir = temp_dir("corrupt-payload");
+        let path = oauth::credential_path_in(&dir);
+        std::fs::write(&path, r#"{"providers":{"openrouter":{"accounts":"#).expect("写入半截凭据");
+
+        let payload = payload_at(&path, "openrouter");
+        let row = &payload["providers"][0];
+        assert_eq!(row["connected"], json!(false));
+        assert!(
+            payload["credential_error"].is_string(),
+            "读不出来必须如实报出来，而不是显示成\"没有凭据\"：{payload}"
+        );
+        let error = payload["credential_error"]
+            .as_str()
+            .expect("错误应是字符串");
+        assert!(
+            error.contains("oauth.json"),
+            "错误里要指得出是哪个文件：{error}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 读完一份**正常**的凭据之后，`credential_error` 必须是 null——否则面板会
+    /// 对着一份好文件报"读不出来"，那是另一种误导。
+    #[test]
+    fn a_readable_credential_file_reports_no_error() {
+        let dir = temp_dir("readable-payload");
+        let path = oauth::credential_path_in(&dir);
+        oauth::store_account_at(&path, "openrouter", "sk-or-v1-ok", Some("默认")).expect("账号");
+
+        let payload = payload_at(&path, "openrouter");
+        assert_eq!(payload["credential_error"], json!(null));
+        assert_eq!(payload["providers"][0]["connected"], json!(true));
 
         std::fs::remove_dir_all(&dir).ok();
     }

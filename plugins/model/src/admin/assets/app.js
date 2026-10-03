@@ -3528,6 +3528,17 @@
     block.append(h('div', { class: 'oauth-rows' },
       ...providers.map((provider) => oauthProviderBlock(provider, payload, current))));
     if (oauthWait) block.append(oauthWaitingBlock(oauthWait));
+    // **整份文件读不出来时，先把这句话说在面板最上面。**
+    //
+    // 少了它，下面每一格都会显示"未登录/没有凭据"，而那句在文件损坏或属主漂移时
+    // 是错的（凭据很可能还在，只是解析不了）；运维会照着一句错话去重新授权，
+    // 走完一遍浏览器流程才在写路径上撞见真正的错误。
+    if (payload.credential_error) {
+      block.append(h('div', { class: 'oauth-row-note', text:
+        `凭据文件读不出来（${payload.credential_file || '—'}）：${payload.credential_error}`
+        + '　下面各格显示的"未登录"只是读失败的结果，不代表凭据不在——'
+        + '先看这个文件（损坏 / 属主漂移 / 权限），不要急着重新授权。' }));
+    }
     block.append(oauthManualBlock());
     block.append(h('div', {
       class: 'hint',
@@ -3551,13 +3562,18 @@
     // 而现在明明已经有人在浏览器里点着了。取消按钮不放在这一行：等待那一格（面板下方）
     // 才是"这一次等待"的家，切页、顶掉之后它也还在，行内按钮会跟着列表一起被重画。
     const waiting = Boolean(oauthWait && oauthWait.provider === provider.id);
+    // 文件读不出来时，状态不能报"未登录"——那是"这台机器上没有凭据"的说法，
+    // 而实际是"读不到"。两者的下一步动作完全不同（看文件 vs 去登录）。
+    const unreadable = Boolean(payload.credential_error);
     const state = waiting
       ? { kind: 'warn', text: '等待授权中…', title: '授权页已经打开，等那边点完授权' }
-      : connected
-        ? (provider.configured
-          ? { kind: 'ok', text: '正在使用', title: `[server_config] 的 oauth_provider 指向 ${provider.id}` }
-          : { kind: 'warn', text: '已登录但配置未指向它', title: '凭据在磁盘上，但配置没有点名它，所以不会被用到' })
-        : { kind: 'bad', text: '未登录', title: '这台机器上没有这家的凭据' };
+      : (unreadable && !connected)
+        ? { kind: 'bad', text: '凭据文件读不出来', title: payload.credential_error }
+        : connected
+          ? (provider.configured
+            ? { kind: 'ok', text: '正在使用', title: `[server_config] 的 oauth_provider 指向 ${provider.id}` }
+            : { kind: 'warn', text: '已登录但配置未指向它', title: '凭据在磁盘上，但配置没有点名它，所以不会被用到' })
+          : { kind: 'bad', text: '未登录', title: '这台机器上没有这家的凭据' };
 
     // 「登录了但没生效」的三种形态各说一句后果，别让人登完对着"没钥匙"发愣。
     const notes = [];
@@ -3569,7 +3585,7 @@
         + `要用它，去配置页把 [server_config] 的 oauth_provider 改成 ${provider.id} 再保存`
         + '——这一项存下去就生效，不需要重启。' }));
     }
-    if (!connected && provider.configured && !waiting) {
+    if (!connected && provider.configured && !waiting && !unreadable) {
       notes.push(h('div', { class: 'oauth-row-note', text:
         '配置正指着它，但这台机器上没有凭据——现在等于没有密钥。点下面的「添加账户」补一个。' }));
     }
