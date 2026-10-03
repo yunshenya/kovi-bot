@@ -186,56 +186,61 @@ enum DeliveryFailure {
     Stale,
 }
 
+/// `kovi_bot_reminders` 的当前表形状。老库的新增列必须同时出现在
+/// [`COLUMN_MIGRATIONS`]，不能只写进这段 `CREATE TABLE`：`IF NOT EXISTS`
+/// 对已经存在的老表是空操作。
+const CREATE_TABLE_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS kovi_bot_reminders (
+        id BIGSERIAL PRIMARY KEY,
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('private', 'group')),
+        scope_id BIGINT NOT NULL,
+        creator_user_id BIGINT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'message'
+            CHECK (kind IN ('message', 'task')),
+        message TEXT NOT NULL,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        due_at TIMESTAMPTZ NOT NULL,
+        timezone TEXT NOT NULL,
+        repeat_kind TEXT NOT NULL DEFAULT 'none'
+            CHECK (repeat_kind IN ('none', 'daily', 'weekly')),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'delivering', 'sending', 'sent', 'cancelled', 'failed')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        lease_token TEXT,
+        lease_until TIMESTAMPTZ,
+        delivery_key TEXT,
+        delivery_started_at TIMESTAMPTZ,
+        delivery_message_id INTEGER,
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        delivered_at TIMESTAMPTZ
+    )
+    "#;
+
+/// 老库列迁移的单一清单。新增列先进入这里，再进入 `CREATE_TABLE_SQL`；
+/// `reminder_schema_columns_stay_migratable` 会防止两处清单再次漂移。
+const COLUMN_MIGRATIONS: [&str; 5] = [
+    "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'message'",
+    "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_key TEXT",
+    "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_started_at TIMESTAMPTZ",
+    "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_message_id INTEGER",
+];
+
 /// 初始化提醒表。记忆模块已经完成数据库连接和基础 schema 初始化。
 pub(crate) async fn initialize_database() -> Result<()> {
     let pool = database_pool()?;
-    query(
-        r#"
-        CREATE TABLE IF NOT EXISTS kovi_bot_reminders (
-            id BIGSERIAL PRIMARY KEY,
-            scope_type TEXT NOT NULL CHECK (scope_type IN ('private', 'group')),
-            scope_id BIGINT NOT NULL,
-            creator_user_id BIGINT NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'message'
-                CHECK (kind IN ('message', 'task')),
-            message TEXT NOT NULL,
-            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-            due_at TIMESTAMPTZ NOT NULL,
-            timezone TEXT NOT NULL,
-            repeat_kind TEXT NOT NULL DEFAULT 'none'
-                CHECK (repeat_kind IN ('none', 'daily', 'weekly')),
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'delivering', 'sending', 'sent', 'cancelled', 'failed')),
-            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
-            lease_token TEXT,
-            lease_until TIMESTAMPTZ,
-            delivery_key TEXT,
-            delivery_started_at TIMESTAMPTZ,
-            delivery_message_id INTEGER,
-            last_error TEXT,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            delivered_at TIMESTAMPTZ
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(|error| anyhow!("创建提醒任务表失败: {error}"))?;
-    query("ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_key TEXT")
+    query(CREATE_TABLE_SQL)
         .execute(pool)
         .await
-        .map_err(|error| anyhow!("迁移提醒投递幂等键失败: {error}"))?;
-    query(
-        "ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_started_at TIMESTAMPTZ",
-    )
-    .execute(pool)
-    .await
-    .map_err(|error| anyhow!("迁移提醒发送闸门时间失败: {error}"))?;
-    query("ALTER TABLE kovi_bot_reminders ADD COLUMN IF NOT EXISTS delivery_message_id INTEGER")
-        .execute(pool)
-        .await
-        .map_err(|error| anyhow!("迁移提醒平台消息 ID 失败: {error}"))?;
+        .map_err(|error| anyhow!("创建提醒任务表失败: {error}"))?;
+    for statement in COLUMN_MIGRATIONS {
+        query(statement)
+            .execute(pool)
+            .await
+            .map_err(|error| anyhow!("迁移提醒任务列失败: {error}"))?;
+    }
     query(
         r#"
         DO $$
@@ -1945,6 +1950,68 @@ mod tests {
         let notice = failure_notice_for_execution(ReminderKind::Message, "发送失败");
         assert!(notice.contains("没能送到"), "要如实说明没送到: {notice}");
         assert!(notice.contains("重新设一次"), "要给出下一步: {notice}");
+    }
+
+    #[test]
+    fn reminder_column_migrations_cover_columns_added_after_the_first_schema() {
+        // The first deployed table (7737755e) already had these columns. Any
+        // later column must have an ALTER migration as well as a CREATE entry;
+        // otherwise CREATE TABLE IF NOT EXISTS silently leaves old databases
+        // behind. In particular, removing either kind/payload must make this
+        // test fail (the regression that prompted this guard).
+        const FIRST_SCHEMA_COLUMNS: &[&str] = &[
+            "id",
+            "scope_type",
+            "scope_id",
+            "creator_user_id",
+            "message",
+            "due_at",
+            "timezone",
+            "repeat_kind",
+            "status",
+            "attempt_count",
+            "lease_token",
+            "lease_until",
+            "last_error",
+            "created_at",
+            "updated_at",
+            "delivered_at",
+        ];
+        let current_columns = [
+            "id",
+            "scope_type",
+            "scope_id",
+            "creator_user_id",
+            "kind",
+            "message",
+            "payload",
+            "due_at",
+            "timezone",
+            "repeat_kind",
+            "status",
+            "attempt_count",
+            "lease_token",
+            "lease_until",
+            "delivery_key",
+            "delivery_started_at",
+            "delivery_message_id",
+            "last_error",
+            "created_at",
+            "updated_at",
+            "delivered_at",
+        ];
+        for column in current_columns {
+            if FIRST_SCHEMA_COLUMNS.contains(&column) {
+                continue;
+            }
+            assert!(
+                super::COLUMN_MIGRATIONS
+                    .iter()
+                    .any(|statement| statement
+                        .contains(&format!(" ADD COLUMN IF NOT EXISTS {column}"))),
+                "新增提醒列 {column} 必须同时有老库 ALTER 迁移"
+            );
+        }
     }
 
     #[test]
