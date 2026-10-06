@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx_core::{row::Row, query::query};
+use sqlx_core::{query::query, row::Row};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -176,9 +176,7 @@ async fn export_to_jsonl(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     // 设置只读事务
     let mut tx = pool.begin().await?;
-    query("SET TRANSACTION READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
 
     let mut sql = String::from(
         "SELECT 

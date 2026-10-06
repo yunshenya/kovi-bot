@@ -5437,11 +5437,15 @@ impl KoviModelBackend {
         replay: &yunxi_core::TurnReplay,
     ) -> Option<yunxi_neuro::TurnDecisionOutput> {
         let runtime = self.neuro_runtime.as_ref()?;
-        
+
         // Extract features from replay (align with export format)
         // Note: state_delta is now a String (joined with "；"), count segments
-        let state_delta_lines = replay.state_delta.split('；').filter(|s| !s.is_empty()).count();
-        
+        let state_delta_lines = replay
+            .state_delta
+            .split('；')
+            .filter(|s| !s.is_empty())
+            .count();
+
         let features_row = yunxi_neuro::TurnReplayRow {
             propensity: replay.propensity,
             salience: replay.salience.into(),
@@ -5454,7 +5458,7 @@ impl KoviModelBackend {
             chosen_action: replay.chosen_action.clone(),
             delivered: replay.delivered,
         };
-        
+
         let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
         runtime.predict_turn_decision(&turn_features.features)
     }
