@@ -320,6 +320,44 @@ pub struct NeuroMetricsSnapshot {
     pub circuit_breaker_tripped: bool,
 }
 
+/// Adapter: NeuroRuntime implements TurnDecisionAdvisor by wrapping its
+/// turn_decision head. The runtime handles all model loading, circuit breaking,
+/// and fallback logic internally.
+impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
+    fn advise(&self, replay: &yunxi_core::TurnReplay) -> Option<yunxi_core::TurnAdvice> {
+        // Extract features from replay (same logic as in the model plugin)
+        let state_delta_lines = replay
+            .state_delta
+            .split('；')
+            .filter(|s| !s.is_empty())
+            .count();
+
+        let features_row = crate::TurnReplayRow {
+            propensity: replay.propensity,
+            salience: replay.salience.into(),
+            attention: replay.attention.clone(),
+            priority: replay.priority.clone(),
+            scope_kind: replay.scope_kind.clone(),
+            event_type: replay.event_type.clone(),
+            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
+            action_results: replay.action_results.into(),
+            chosen_action: replay.chosen_action.clone(),
+            delivered: replay.delivered,
+        };
+
+        let turn_features = crate::extract_features_from_replay(&features_row);
+        let output = self.predict_turn_decision(&turn_features.features)?;
+
+        // Convert TurnDecisionOutput to TurnAdvice
+        // The NeuroRuntime returns speak_prob directly; threshold is 0.5
+        let should_speak = output.speak_prob >= 0.5;
+        Some(yunxi_core::TurnAdvice {
+            speak_probability: output.speak_prob,
+            should_speak,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -103,6 +103,14 @@ pub struct TurnReplay {
     /// 她压根没想接；前者**没问过**。宿主落库时把 `None` 写成 SQL `NULL`，
     /// 读的时候记着两者不可互换。
     pub expression_disposition: Option<ImpulseDisposition>,
+    /// Which decision system determined chosen_action: "rules" (default heuristic),
+    /// "neuro" (neural advisor override), or None (not recorded, pre-integration).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_source: Option<String>,
+    /// Human-readable reason for the decision source (e.g. "advisor_unavailable",
+    /// "breaker_tripped", "advisor_overrode_speak", "advisor_confirmed_silent").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
 }
 
 impl TurnReplay {
@@ -137,6 +145,8 @@ impl TurnReplay {
             attention: snake(&observation.attention.disposition),
             attention_reason: snake(&observation.attention.reason),
             salience: observation.attention.salience,
+            decision_source: None,
+            decision_reason: None,
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),
