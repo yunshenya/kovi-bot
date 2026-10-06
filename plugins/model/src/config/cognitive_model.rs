@@ -356,7 +356,7 @@ impl ModelFallbackConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelFallbackConfig, TurnGateConfig};
+    use super::{ModelFallbackConfig, TurnGateConfig, NeuroConfig, NeuroHeadConfig};
 
     #[test]
     fn text_fallback_is_off_by_default_while_vision_keeps_its_path() {
