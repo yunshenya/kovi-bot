@@ -260,19 +260,19 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[WARN] 模型未超过基线，但使用 --force 强制写入");
     }
 
-    // 写入权重（TODO: 实现完整的序列化格式，包含 encoder + head + metadata）
+    // 写入权重（完整模型：encoder + head + metadata）
     eprintln!("[INFO] 写入权重: {:?}", args.output);
     if let Some(parent) = args.output.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    // 简化版：只写 head 权重（完整实现需要包含 encoder）
-    let weights = head.serialize_weights();
-    std::fs::write(&args.output, &weights)?;
+    yunxi_neuro::save_complete_model(&encoder, &head, &schema.schema_hash, &args.output)?;
+    
+    let file_size = std::fs::metadata(&args.output)?.len();
 
     eprintln!("[SUCCESS] 训练完成");
     eprintln!("  模型文件: {:?}", args.output);
-    eprintln!("  权重大小: {} bytes", weights.len());
+    eprintln!("  权重大小: {} bytes", file_size);
     eprintln!(
         "  Speak F1: {:.3} (基线: {:.3})",
         metrics.f1, baseline_metrics.f1
@@ -304,12 +304,12 @@ fn load_jsonl(
 fn export_row_to_replay_row(row: &ExportRow) -> yunxi_neuro::TurnReplayRow {
     yunxi_neuro::TurnReplayRow {
         propensity: row.propensity,
-        salience: row.salience,
+        salience: row.salience as i16,
         attention: row.attention.clone(),
         priority: row.priority.clone(),
         scope_kind: row.scope_kind.clone(),
         event_type: row.event_type.clone(),
-        state_delta_lines: row.state_delta_lines,
+        state_delta_lines: row.state_delta_lines as i16,
         action_results: row.action_results,
         chosen_action: if row.label_speak {
             "speak".to_string()

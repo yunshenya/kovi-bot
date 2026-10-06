@@ -83,6 +83,26 @@ impl SharedEncoder {
     pub fn mlp_mut(&mut self) -> &mut Mlp {
         &mut self.mlp
     }
+
+    /// 序列化为二进制权重。
+    pub fn serialize_weights(&self) -> Vec<u8> {
+        self.mlp.serialize_weights()
+    }
+
+    /// 从二进制权重反序列化。
+    pub fn from_weights(
+        input_dim: usize,
+        config: EncoderConfig,
+        weights: &[u8],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mlp = Mlp::deserialize_weights(weights, input_dim, config.hidden_size)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        Ok(Self {
+            config,
+            mlp,
+            schema_version: crate::ENCODER_SCHEMA_VERSION.to_string(),
+        })
+    }
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ mod features;
 mod heads;
 mod mlp;
 mod runtime;
+mod serialization;
 
 pub use encoder::{EncoderConfig, SharedEncoder};
 pub use features::{
@@ -57,6 +58,7 @@ pub use heads::{
 };
 pub use mlp::{FocalLossConfig, Mlp, Rng, TrainingConfig};
 pub use runtime::{HeadConfig, NeuroConfig, NeuroRuntime};
+pub use serialization::{save_complete_model, load_complete_model};
 
 /// 模型文件的扩展名。
 pub const MODEL_FILE_EXT: &str = ".neuro.bin";
