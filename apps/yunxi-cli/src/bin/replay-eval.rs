@@ -334,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let time_range = if !samples.is_empty() {
         let min = samples.iter().map(|s| s.occurred_at).min();
         let max = samples.iter().map(|s| s.occurred_at).max();
-        min.and_then(|min| max.map(|max| (min, max)))
+        min.zip(max)
     } else {
         None
     };
