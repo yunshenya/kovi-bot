@@ -6,16 +6,21 @@ publish = false
 
 [dependencies]
 chrono.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls", "chrono", "uuid"] }
 thiserror.workspace = true
 # Core enforces its action-execution budget with Tokio's timer and the Mind
 # snapshot budget already assumes a reactor, so this host drives Core on a real
 # (single-threaded) Tokio runtime instead of a hand-rolled spin loop.
-tokio.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 yunxi-core.workspace = true
 
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]` lets the action-budget test observe
 # Core's 30s dispatch timeout without waiting 30s of wall clock.
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
