@@ -66,6 +66,30 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 
 ## Phase 1: 回合决策头 (✅ 已实现)
 
+### 集成点（完整接线）
+
+神经决策顾问已完整接入 Core 决策流：
+
+1. **Trait 定义**: `crates/yunxi-core/src/neuro_advisor.rs`
+   - `TurnDecisionAdvisor` trait: `advise(&self, replay: &TurnReplay) -> Option<TurnAdvice>`
+   - `TurnAdvice` 结构：`speak_probability` + `should_speak` 决策
+
+2. **实现**: `crates/yunxi-neuro/src/runtime.rs:325-364`
+   - `NeuroRuntime` 实现 `TurnDecisionAdvisor`
+   - 特征提取、推理、断路器全在此处理，返回 None 则回退规则
+
+3. **注入**: `plugins/model/src/yunxi/bridge.rs:1849-1852`
+   - 在构造 `CoreServices` 时，如果 `neuro_runtime` 可用，通过 `.with_neuro_advisor()` 注入
+
+4. **决策点**: `crates/yunxi-core/src/platform/driver.rs:755-821` (`planned_report` 函数)
+   - 规则决策完成后，如果 advisor 存在且返回 Some，对 Speak/Silent 决策应用神经覆写
+   - 记录决策来源（`decision_source: "neuro"` 或 `"rules"`）和原因到 `TurnReplay`
+   - Initiative 和 Act 不受影响（神经顾问只处理 Speak vs Silent）
+
+**决策逻辑**：advisor 存在 AND 启用 AND 返回 Some AND 断路器未熔断 → 使用神经决策；其余任何情况 → 使用规则决策（字节级兼容）。
+
+**保护网**：断路器（speak rate 偏离训练分布 >3x）、输出校验（NaN/Inf 拒绝）、模型加载失败自动降级。
+
 ### 功能
 
 替代 LLM shadow 决策调用，输出 4 个维度：
