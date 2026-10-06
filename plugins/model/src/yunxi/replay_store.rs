@@ -318,6 +318,8 @@ mod tests {
                     delivered: true,
                     action_results: 1,
                     expression_disposition: Some(ImpulseDisposition::Spoken),
+                    decision_source: None,
+                    decision_reason: None,
                 };
                 assert_eq!(
                     append(
