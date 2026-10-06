@@ -82,9 +82,7 @@ fn parse_args() -> Result<Args, String> {
             .ok_or("缺少 --val-end")?
             .parse()
             .map_err(|e| format!("解析 val-end 失败: {e}"))?,
-        output_dir: output_dir
-            .ok_or("缺少 --output-dir")?
-            .into(),
+        output_dir: output_dir.ok_or("缺少 --output-dir")?.into(),
         policy_prefix,
         limit,
     })
@@ -109,7 +107,7 @@ async fn main() {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     use sqlx_postgres::PgPoolOptions;
-    use yunxi_neuro::export::{export_to_jsonl, ExportConfig, DataSplit};
+    use yunxi_neuro::export::{DataSplit, ExportConfig, export_to_jsonl};
 
     eprintln!("[INFO] 连接数据库...");
     let pool = PgPoolOptions::new()

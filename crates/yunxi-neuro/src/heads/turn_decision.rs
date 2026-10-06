@@ -2,8 +2,8 @@
 //!
 //! Phase 1 全功能实现，替代 LLM shadow 决策调用。
 
-use crate::mlp::{Mlp, TrainingConfig};
 use crate::heads::NeuroHead;
+use crate::mlp::{Mlp, TrainingConfig};
 use serde::{Deserialize, Serialize};
 
 /// 回合决策头配置。
@@ -83,7 +83,7 @@ impl TurnDecisionHead {
         let mlp_proactive = Mlp::new(input_dim, config.hidden_size, seed.wrapping_add(1));
         let mlp_tone = Mlp::new(input_dim, config.hidden_size, seed.wrapping_add(2));
         let mlp_length = Mlp::new(input_dim, config.hidden_size, seed.wrapping_add(3));
-        
+
         Self {
             config,
             input_dim,
@@ -102,11 +102,11 @@ impl TurnDecisionHead {
     /// 推理：编码向量 → 4 个输出。
     pub fn predict_structured(&self, encoded: &[f32]) -> TurnDecisionOutput {
         assert_eq!(encoded.len(), self.input_dim, "Input dimension mismatch");
-        
+
         let speak_prob = self.mlp_speak.predict(encoded);
         let proactive_prob = self.mlp_proactive.predict(encoded);
         let tone_intensity = self.mlp_tone.predict(encoded);
-        
+
         // Length: 3-way classification, 取 argmax (简化实现，训练时用 softmax)
         // 这里只用一个 MLP 输出，按阈值划分 3 档
         let length_raw = self.mlp_length.predict(encoded);
@@ -117,7 +117,7 @@ impl TurnDecisionHead {
         } else {
             2
         };
-        
+
         let decision = if speak_prob >= self.config.speak_threshold {
             if proactive_prob >= self.config.proactive_threshold {
                 TurnDecision::ProactiveSpeak
@@ -127,7 +127,7 @@ impl TurnDecisionHead {
         } else {
             TurnDecision::Silent
         };
-        
+
         TurnDecisionOutput {
             speak_prob,
             proactive_prob,
@@ -183,26 +183,26 @@ impl NeuroHead for TurnDecisionHead {
 
     fn serialize_weights(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        
+
         // 依次序列化 4 个 MLP
         let w_speak = self.mlp_speak.serialize_weights();
         let w_proactive = self.mlp_proactive.serialize_weights();
         let w_tone = self.mlp_tone.serialize_weights();
         let w_length = self.mlp_length.serialize_weights();
-        
+
         // 写入长度前缀，便于反序列化
         bytes.extend_from_slice(&(w_speak.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&w_speak);
-        
+
         bytes.extend_from_slice(&(w_proactive.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&w_proactive);
-        
+
         bytes.extend_from_slice(&(w_tone.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&w_tone);
-        
+
         bytes.extend_from_slice(&(w_length.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&w_length);
-        
+
         bytes
     }
 
@@ -212,7 +212,7 @@ impl NeuroHead for TurnDecisionHead {
     {
         let config = TurnDecisionConfig::default();
         let hidden = config.hidden_size;
-        
+
         let mut offset = 0;
         let mut read_mlp = || -> Result<Mlp, String> {
             if offset + 4 > bytes.len() {
@@ -225,22 +225,21 @@ impl NeuroHead for TurnDecisionHead {
                 bytes[offset + 3],
             ]) as usize;
             offset += 4;
-            
+
             if offset + len > bytes.len() {
                 return Err("Truncated MLP weights".to_string());
             }
             let mlp_bytes = &bytes[offset..offset + len];
             offset += len;
-            
-            Mlp::deserialize_weights(mlp_bytes, input_dim, hidden)
-                .map_err(|e| e.to_string())
+
+            Mlp::deserialize_weights(mlp_bytes, input_dim, hidden).map_err(|e| e.to_string())
         };
-        
+
         let mlp_speak = read_mlp()?;
         let mlp_proactive = read_mlp()?;
         let mlp_tone = read_mlp()?;
         let mlp_length = read_mlp()?;
-        
+
         Ok(Self {
             config,
             input_dim,
@@ -261,9 +260,9 @@ mod tests {
     fn turn_decision_head_produces_valid_outputs() {
         let head = TurnDecisionHead::new(16, TurnDecisionConfig::default(), 42);
         let encoded = vec![0.1; 16];
-        
+
         let output = head.predict_structured(&encoded);
-        
+
         assert!(output.speak_prob >= 0.0 && output.speak_prob <= 1.0);
         assert!(output.proactive_prob >= 0.0 && output.proactive_prob <= 1.0);
         assert!(output.tone_intensity >= 0.0 && output.tone_intensity <= 1.0);
@@ -274,14 +273,13 @@ mod tests {
     fn turn_decision_head_weights_serialize_round_trip() {
         let head = TurnDecisionHead::new(10, TurnDecisionConfig::default(), 123);
         let bytes = head.serialize_weights();
-        
-        let loaded = TurnDecisionHead::deserialize_weights(&bytes, 10)
-            .expect("Should deserialize");
-        
+
+        let loaded = TurnDecisionHead::deserialize_weights(&bytes, 10).expect("Should deserialize");
+
         let encoded = vec![0.5; 10];
         let output1 = head.predict_structured(&encoded);
         let output2 = loaded.predict_structured(&encoded);
-        
+
         assert!((output1.speak_prob - output2.speak_prob).abs() < 1e-6);
         assert!((output1.proactive_prob - output2.proactive_prob).abs() < 1e-6);
         assert!((output1.tone_intensity - output2.tone_intensity).abs() < 1e-6);
@@ -291,7 +289,7 @@ mod tests {
     #[test]
     fn turn_decision_applies_thresholds_correctly() {
         let mut head = TurnDecisionHead::new(4, TurnDecisionConfig::default(), 999);
-        
+
         // 手动设置权重使输出可预测 (测试阈值逻辑)
         // 这里简化：只验证决策逻辑，不训练真实权重
         let config = TurnDecisionConfig {
@@ -300,7 +298,7 @@ mod tests {
             ..Default::default()
         };
         head.config = config;
-        
+
         // 实际测试需要训练或手动设置权重，这里只验证结构
         assert_eq!(head.input_dim(), 4);
         assert_eq!(head.name(), "turn_decision");

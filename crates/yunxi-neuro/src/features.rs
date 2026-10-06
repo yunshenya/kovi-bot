@@ -35,20 +35,20 @@ impl FeatureSchema {
             "has_state_delta".to_string(),
             "action_results".to_string(),
         ];
-        
+
         let hash = compute_schema_hash(&names);
-        
+
         Self {
             version: FEATURE_SCHEMA_VERSION.to_string(),
             feature_names: names,
             schema_hash: hash,
         }
     }
-    
+
     pub fn feature_count(&self) -> usize {
         self.feature_names.len()
     }
-    
+
     pub fn matches(&self, other: &FeatureSchema) -> bool {
         self.version == other.version && self.schema_hash == other.schema_hash
     }
@@ -74,43 +74,71 @@ pub struct TurnFeatures {
 pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
     let schema = FeatureSchema::current();
     let mut features = Vec::with_capacity(schema.feature_count());
-    
+
     // propensity: 已归一化 [0,1]
     features.push(replay.propensity);
-    
+
     // salience: 归一化到 [0,1], 假设范围 [0, 100]
     features.push((replay.salience as f32).clamp(0.0, 100.0) / 100.0);
-    
+
     // attention: one-hot 4 类
-    features.push(if replay.attention == "attend" { 1.0 } else { 0.0 });
-    features.push(if replay.attention == "must_handle" { 1.0 } else { 0.0 });
-    features.push(if replay.attention == "observe_only" { 1.0 } else { 0.0 });
-    features.push(if replay.attention == "ignore" { 1.0 } else { 0.0 });
-    
+    features.push(if replay.attention == "attend" {
+        1.0
+    } else {
+        0.0
+    });
+    features.push(if replay.attention == "must_handle" {
+        1.0
+    } else {
+        0.0
+    });
+    features.push(if replay.attention == "observe_only" {
+        1.0
+    } else {
+        0.0
+    });
+    features.push(if replay.attention == "ignore" {
+        1.0
+    } else {
+        0.0
+    });
+
     // priority: one-hot 4 类 (大小写不敏感)
     let priority_lower = replay.priority.to_lowercase();
     features.push(if priority_lower == "urgent" { 1.0 } else { 0.0 });
     features.push(if priority_lower == "high" { 1.0 } else { 0.0 });
     features.push(if priority_lower == "normal" { 1.0 } else { 0.0 });
     features.push(if priority_lower == "low" { 1.0 } else { 0.0 });
-    
+
     // scope_kind: one-hot 2 类
-    features.push(if replay.scope_kind == "conversation" { 1.0 } else { 0.0 });
-    features.push(if replay.scope_kind == "group" { 1.0 } else { 0.0 });
-    
+    features.push(if replay.scope_kind == "conversation" {
+        1.0
+    } else {
+        0.0
+    });
+    features.push(if replay.scope_kind == "group" {
+        1.0
+    } else {
+        0.0
+    });
+
     // has_state_delta: 状态变化条数 >0
-    features.push(if replay.state_delta_lines > 0 { 1.0 } else { 0.0 });
-    
+    features.push(if replay.state_delta_lines > 0 {
+        1.0
+    } else {
+        0.0
+    });
+
     // action_results: 归一化，假设范围 [0, 10]
     features.push((replay.action_results as f32).clamp(0.0, 10.0) / 10.0);
-    
+
     // 标签: delivered=true 且 chosen_action 包含 "speak"
     let label = if replay.delivered && replay.chosen_action.contains("speak") {
         1.0
     } else {
         0.0
     };
-    
+
     TurnFeatures { features, label }
 }
 
@@ -119,24 +147,20 @@ pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
 pub struct TurnReplayRow {
     pub propensity: f32,
     pub salience: i16,
-    pub attention: String,      // attend / must_handle / observe_only / ignore
-    pub priority: String,        // urgent / high / normal / low
-    pub scope_kind: String,      // conversation / group
-    pub event_type: String,      // message_received / ...
+    pub attention: String,  // attend / must_handle / observe_only / ignore
+    pub priority: String,   // urgent / high / normal / low
+    pub scope_kind: String, // conversation / group
+    pub event_type: String, // message_received / ...
     pub state_delta_lines: i16,
     pub action_results: i32,
-    pub chosen_action: String,   // speak / silent / ...
+    pub chosen_action: String, // speak / silent / ...
     pub delivered: bool,
 }
 
 // Hex encoding helper (避免依赖 hex crate)
 mod hex {
     pub fn encode(bytes: impl AsRef<[u8]>) -> String {
-        bytes
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -166,9 +190,12 @@ mod tests {
             chosen_action: "speak".to_string(),
             delivered: true,
         };
-        
+
         let features = extract_features_from_replay(&row);
-        assert_eq!(features.features.len(), FeatureSchema::current().feature_count());
+        assert_eq!(
+            features.features.len(),
+            FeatureSchema::current().feature_count()
+        );
         assert_eq!(features.label, 1.0); // speak + delivered
     }
 
@@ -186,7 +213,7 @@ mod tests {
             chosen_action: "silent".to_string(),
             delivered: false,
         };
-        
+
         let features = extract_features_from_replay(&row);
         assert_eq!(features.label, 0.0);
     }
@@ -197,7 +224,7 @@ mod tests {
         let mut schema2 = schema1.clone();
         schema2.feature_names.push("extra_field".to_string());
         schema2.schema_hash = compute_schema_hash(&schema2.feature_names);
-        
+
         assert!(!schema1.matches(&schema2));
     }
 }

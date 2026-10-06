@@ -10,11 +10,11 @@
 //! 训练时保证：CLI 拒绝写入验证集不超过规则基线的模型 (除非 --force)。
 
 use crate::encoder::SharedEncoder;
-use crate::heads::{HeadMode, TurnDecisionHead, TurnDecisionOutput, TurnDecision};
+use crate::heads::{HeadMode, TurnDecision, TurnDecisionHead, TurnDecisionOutput};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 全局 neuro 配置 (涵盖编码器 + 所有头)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +43,7 @@ impl Default for NeuroConfig {
                 }),
             },
         );
-        
+
         Self {
             enabled: true, // 默认开启，无模型时自动降级
             model_dir: "models/yunxi-neuro".to_string(),
@@ -171,11 +171,11 @@ impl NeuroRuntime {
             // 断路器: 窗口 200 次决策，训练集 speak rate ~4%
             circuit_breaker: Mutex::new(CircuitBreaker::new(200, 0.04)),
         };
-        
+
         if runtime.config.enabled {
             runtime.load_models();
         }
-        
+
         runtime
     }
 
@@ -193,12 +193,12 @@ impl NeuroRuntime {
         if !self.config.enabled {
             return false;
         }
-        
+
         // 断路器熔断时视为不可用
         if self.circuit_breaker.lock().unwrap().is_tripped() {
             return false;
         }
-        
+
         self.turn_decision_head.is_some() && self.encoder.is_some()
     }
 
@@ -207,7 +207,7 @@ impl NeuroRuntime {
         if !self.config.enabled {
             return HeadMode::Off;
         }
-        
+
         self.config
             .heads
             .get("turn_decision")
@@ -220,36 +220,48 @@ impl NeuroRuntime {
     /// **保护网 #2**: NaN/Inf/超范围输出 → 返回 None，调用方走规则兜底。
     /// **保护网 #3**: 断路器熔断 → 返回 None。
     pub fn predict_turn_decision(&self, raw_features: &[f32]) -> Option<TurnDecisionOutput> {
-        self.metrics.turn_decision_requests.fetch_add(1, Ordering::Relaxed);
-        
+        self.metrics
+            .turn_decision_requests
+            .fetch_add(1, Ordering::Relaxed);
+
         if !self.turn_decision_available() {
-            self.metrics.turn_decision_fallbacks.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .turn_decision_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        
+
         let encoder = self.encoder.as_ref()?;
         let head = self.turn_decision_head.as_ref()?;
-        
-        self.metrics.encoder_requests.fetch_add(1, Ordering::Relaxed);
-        
+
+        self.metrics
+            .encoder_requests
+            .fetch_add(1, Ordering::Relaxed);
+
         let encoded = encoder.encode(raw_features);
         let output = head.predict_structured(&encoded);
-        
+
         // 验证输出：NaN/Inf/超范围 → 降级
         if !self.validate_output(&output) {
-            eprintln!("[NEURO] Invalid turn_decision output (NaN or out of range), falling back to rules");
-            self.metrics.turn_decision_fallbacks.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "[NEURO] Invalid turn_decision output (NaN or out of range), falling back to rules"
+            );
+            self.metrics
+                .turn_decision_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        
-        self.metrics.turn_decision_predictions.fetch_add(1, Ordering::Relaxed);
-        
+
+        self.metrics
+            .turn_decision_predictions
+            .fetch_add(1, Ordering::Relaxed);
+
         // 记录到断路器
         let spoke = output.decision != TurnDecision::Silent;
         if let Ok(mut cb) = self.circuit_breaker.lock() {
             cb.record_decision(spoke);
         }
-        
+
         Some(output)
     }
 
@@ -260,17 +272,17 @@ impl NeuroRuntime {
             output.proactive_prob,
             output.tone_intensity,
         ];
-        
+
         for &p in &probs {
             if !p.is_finite() || p < 0.0 || p > 1.0 {
                 return false;
             }
         }
-        
+
         if output.length_bucket > 2 {
             return false;
         }
-        
+
         true
     }
 
@@ -286,7 +298,10 @@ impl NeuroRuntime {
         NeuroMetricsSnapshot {
             encoder_requests: self.metrics.encoder_requests.load(Ordering::Relaxed),
             turn_decision_requests: self.metrics.turn_decision_requests.load(Ordering::Relaxed),
-            turn_decision_predictions: self.metrics.turn_decision_predictions.load(Ordering::Relaxed),
+            turn_decision_predictions: self
+                .metrics
+                .turn_decision_predictions
+                .load(Ordering::Relaxed),
             turn_decision_fallbacks: self.metrics.turn_decision_fallbacks.load(Ordering::Relaxed),
             turn_decision_shadow_divergences: self
                 .metrics
@@ -327,7 +342,7 @@ mod tests {
     fn runtime_respects_global_enabled_flag() {
         let mut config = NeuroConfig::default();
         config.enabled = false;
-        
+
         let runtime = NeuroRuntime::new(config);
         assert!(!runtime.turn_decision_available());
     }
@@ -335,49 +350,70 @@ mod tests {
     #[test]
     fn circuit_breaker_trips_on_excessive_speak_rate() {
         let mut cb = CircuitBreaker::new(100, 0.04); // 期望 4% speak rate
-        
+
         // 模拟 20% speak rate (5x 期望)
         for i in 0..100 {
             cb.record_decision(i % 5 == 0);
         }
-        
-        assert!(cb.is_tripped(), "Circuit breaker should trip on 5x deviation");
+
+        assert!(
+            cb.is_tripped(),
+            "Circuit breaker should trip on 5x deviation"
+        );
     }
 
     #[test]
     fn circuit_breaker_trips_on_all_silent() {
         let mut cb = CircuitBreaker::new(100, 0.04);
-        
+
         // 全部静默
         for _ in 0..100 {
             cb.record_decision(false);
         }
-        
-        assert!(cb.is_tripped(), "Circuit breaker should trip when all silent");
+
+        assert!(
+            cb.is_tripped(),
+            "Circuit breaker should trip when all silent"
+        );
     }
 
     #[test]
     fn circuit_breaker_stays_closed_on_normal_rate() {
         let mut cb = CircuitBreaker::new(100, 0.04);
-        
+
         // 模拟 4% speak rate (符合预期)
         for i in 0..100 {
             cb.record_decision(i % 25 == 0);
         }
-        
-        assert!(!cb.is_tripped(), "Circuit breaker should stay closed on expected rate");
+
+        assert!(
+            !cb.is_tripped(),
+            "Circuit breaker should stay closed on expected rate"
+        );
     }
 
     #[test]
     fn metrics_accumulate_correctly() {
         let runtime = NeuroRuntime::new(NeuroConfig::default());
-        
-        runtime.metrics.encoder_requests.fetch_add(5, Ordering::Relaxed);
-        runtime.metrics.turn_decision_requests.fetch_add(3, Ordering::Relaxed);
-        runtime.metrics.turn_decision_predictions.fetch_add(2, Ordering::Relaxed);
-        runtime.metrics.turn_decision_fallbacks.fetch_add(1, Ordering::Relaxed);
+
+        runtime
+            .metrics
+            .encoder_requests
+            .fetch_add(5, Ordering::Relaxed);
+        runtime
+            .metrics
+            .turn_decision_requests
+            .fetch_add(3, Ordering::Relaxed);
+        runtime
+            .metrics
+            .turn_decision_predictions
+            .fetch_add(2, Ordering::Relaxed);
+        runtime
+            .metrics
+            .turn_decision_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
         runtime.record_turn_decision_divergence();
-        
+
         let snapshot = runtime.metrics_snapshot();
         assert_eq!(snapshot.encoder_requests, 5);
         assert_eq!(snapshot.turn_decision_requests, 3);
@@ -389,7 +425,7 @@ mod tests {
     #[test]
     fn validate_output_rejects_nan_and_out_of_range() {
         let runtime = NeuroRuntime::new(NeuroConfig::default());
-        
+
         // Valid output
         let valid = TurnDecisionOutput {
             speak_prob: 0.5,
@@ -399,7 +435,7 @@ mod tests {
             decision: TurnDecision::Speak,
         };
         assert!(runtime.validate_output(&valid));
-        
+
         // NaN
         let nan_output = TurnDecisionOutput {
             speak_prob: f32::NAN,
@@ -409,7 +445,7 @@ mod tests {
             decision: TurnDecision::Speak,
         };
         assert!(!runtime.validate_output(&nan_output));
-        
+
         // Out of range
         let oor_output = TurnDecisionOutput {
             speak_prob: 1.5,
@@ -419,7 +455,7 @@ mod tests {
             decision: TurnDecision::Speak,
         };
         assert!(!runtime.validate_output(&oor_output));
-        
+
         // Invalid length bucket
         let bad_bucket = TurnDecisionOutput {
             speak_prob: 0.5,

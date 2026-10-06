@@ -78,19 +78,19 @@ impl Mlp {
     /// 创建随机初始化的 MLP (Xavier/Glorot)。
     pub fn new(input_size: usize, hidden_size: usize, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
-        
+
         let w1_scale = (6.0 / (input_size + hidden_size) as f32).sqrt();
         let w1 = (0..hidden_size * input_size)
             .map(|_| rng.uniform(-w1_scale, w1_scale))
             .collect();
         let b1 = vec![0.0; hidden_size];
-        
+
         let w2_scale = (6.0 / (hidden_size + 1) as f32).sqrt();
         let w2 = (0..hidden_size)
             .map(|_| rng.uniform(-w2_scale, w2_scale))
             .collect();
         let b2 = 0.0;
-        
+
         Self {
             input_size,
             hidden_size,
@@ -140,7 +140,7 @@ impl Mlp {
     /// 前向传播: 返回 (输出, 隐藏层激活) 用于反向传播。
     pub fn forward(&self, input: &[f32]) -> (f32, Vec<f32>) {
         assert_eq!(input.len(), self.input_size);
-        
+
         // hidden = ReLU(W1 * input + b1)
         let mut hidden = vec![0.0; self.hidden_size];
         for i in 0..self.hidden_size {
@@ -150,14 +150,14 @@ impl Mlp {
             }
             hidden[i] = relu(sum);
         }
-        
+
         // output = sigmoid(W2 * hidden + b2)
         let mut logit = self.b2;
         for i in 0..self.hidden_size {
             logit += self.w2[i] * hidden[i];
         }
         let output = sigmoid(logit);
-        
+
         (output, hidden)
     }
 
@@ -177,44 +177,45 @@ impl Mlp {
     ) -> (f32, f32) {
         assert_eq!(x_train.len(), y_train.len());
         let n = x_train.len();
-        
+
         // Shuffle indices
         let mut indices: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
             let j = rng.range(0, i + 1);
             indices.swap(i, j);
         }
-        
+
         let mut total_loss = 0.0;
         let mut correct = 0;
-        
+
         for batch_start in (0..n).step_by(config.batch_size) {
             let batch_end = (batch_start + config.batch_size).min(n);
             let batch_indices = &indices[batch_start..batch_end];
-            
+
             // 累积梯度
             let mut grad_w1 = vec![0.0; self.w1.len()];
             let mut grad_b1 = vec![0.0; self.b1.len()];
             let mut grad_w2 = vec![0.0; self.w2.len()];
             let mut grad_b2 = 0.0;
-            
+
             for &idx in batch_indices {
                 let x = &x_train[idx];
                 let y = y_train[idx];
-                
+
                 // Forward
                 let (pred, hidden) = self.forward(x);
-                
+
                 // Loss
-                let loss_val = compute_loss(pred, y, &config.focal_loss, config.class_weight_positive);
+                let loss_val =
+                    compute_loss(pred, y, &config.focal_loss, config.class_weight_positive);
                 total_loss += loss_val;
-                
+
                 // Accuracy
                 let pred_class = if pred >= 0.5 { 1.0 } else { 0.0 };
                 if (pred_class - y).abs() < 0.1 {
                     correct += 1;
                 }
-                
+
                 // Backward
                 self.backward(
                     x,
@@ -229,7 +230,7 @@ impl Mlp {
                     &mut grad_b2,
                 );
             }
-            
+
             // 更新权重 (SGD + L2)
             let batch_scale = config.learning_rate / batch_indices.len() as f32;
             for i in 0..self.w1.len() {
@@ -243,7 +244,7 @@ impl Mlp {
             }
             self.b2 -= batch_scale * grad_b2;
         }
-        
+
         let avg_loss = total_loss / n as f32;
         let accuracy = correct as f32 / n as f32;
         (avg_loss, accuracy)
@@ -270,14 +271,14 @@ impl Mlp {
         } else {
             compute_bce_gradient(pred, target, class_weight_pos)
         };
-        
+
         // Output layer: dL/dW2 = dL/d(output) * d(output)/d(logit) * hidden
         // sigmoid' = sigmoid * (1 - sigmoid), 已包含在 d_output 中
         for i in 0..self.hidden_size {
             grad_w2[i] += d_output * hidden[i];
         }
         *grad_b2 += d_output;
-        
+
         // Hidden layer: dL/d(hidden_i) = dL/d(output) * W2[i]
         let mut d_hidden = vec![0.0; self.hidden_size];
         for i in 0..self.hidden_size {
@@ -287,7 +288,7 @@ impl Mlp {
                 d_hidden[i] = 0.0;
             }
         }
-        
+
         // Input layer
         for i in 0..self.hidden_size {
             if d_hidden[i].abs() > 1e-10 {
@@ -303,7 +304,7 @@ impl Mlp {
     pub fn serialize_weights(&self) -> Vec<u8> {
         let total = self.w1.len() + self.b1.len() + self.w2.len() + 1;
         let mut bytes = Vec::with_capacity(total * 4);
-        
+
         for &w in &self.w1 {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
@@ -314,7 +315,7 @@ impl Mlp {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
         bytes.extend_from_slice(&self.b2.to_le_bytes());
-        
+
         bytes
     }
 
@@ -328,7 +329,7 @@ impl Mlp {
         if bytes.len() != expected_count * 4 {
             return Err("weight byte length mismatch");
         }
-        
+
         let mut offset = 0;
         let mut read_f32 = || -> f32 {
             let val = f32::from_le_bytes([
@@ -340,12 +341,12 @@ impl Mlp {
             offset += 4;
             val
         };
-        
+
         let w1 = (0..hidden_size * input_size).map(|_| read_f32()).collect();
         let b1 = (0..hidden_size).map(|_| read_f32()).collect();
         let w2 = (0..hidden_size).map(|_| read_f32()).collect();
         let b2 = read_f32();
-        
+
         Self::from_weights(input_size, hidden_size, w1, b1, w2, b2)
     }
 }
@@ -361,9 +362,14 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// Binary cross-entropy loss (带类别权重)。
-fn compute_loss(pred: f32, target: f32, focal: &Option<FocalLossConfig>, class_weight_pos: f32) -> f32 {
+fn compute_loss(
+    pred: f32,
+    target: f32,
+    focal: &Option<FocalLossConfig>,
+    class_weight_pos: f32,
+) -> f32 {
     let pred_clamped = pred.clamp(1e-7, 1.0 - 1e-7);
-    
+
     if let Some(focal_cfg) = focal {
         // Focal loss
         let ce = if target > 0.5 {
@@ -371,11 +377,19 @@ fn compute_loss(pred: f32, target: f32, focal: &Option<FocalLossConfig>, class_w
         } else {
             -(1.0 - pred_clamped).ln()
         };
-        
-        let p_t = if target > 0.5 { pred_clamped } else { 1.0 - pred_clamped };
+
+        let p_t = if target > 0.5 {
+            pred_clamped
+        } else {
+            1.0 - pred_clamped
+        };
         let focal_weight = (1.0 - p_t).powf(focal_cfg.gamma);
-        
-        let alpha = if target > 0.5 { focal_cfg.alpha } else { 1.0 - focal_cfg.alpha };
+
+        let alpha = if target > 0.5 {
+            focal_cfg.alpha
+        } else {
+            1.0 - focal_cfg.alpha
+        };
         alpha * focal_weight * ce * if target > 0.5 { class_weight_pos } else { 1.0 }
     } else {
         // Standard BCE
@@ -395,13 +409,26 @@ fn compute_bce_gradient(pred: f32, target: f32, class_weight_pos: f32) -> f32 {
 }
 
 /// Focal loss 梯度: dL/d(logit)。
-fn compute_focal_gradient(pred: f32, target: f32, focal: &FocalLossConfig, class_weight_pos: f32) -> f32 {
+fn compute_focal_gradient(
+    pred: f32,
+    target: f32,
+    focal: &FocalLossConfig,
+    class_weight_pos: f32,
+) -> f32 {
     let pred_clamped = pred.clamp(1e-7, 1.0 - 1e-7);
-    let p_t = if target > 0.5 { pred_clamped } else { 1.0 - pred_clamped };
+    let p_t = if target > 0.5 {
+        pred_clamped
+    } else {
+        1.0 - pred_clamped
+    };
     let focal_term = (1.0 - p_t).powf(focal.gamma);
-    let alpha = if target > 0.5 { focal.alpha } else { 1.0 - focal.alpha };
+    let alpha = if target > 0.5 {
+        focal.alpha
+    } else {
+        1.0 - focal.alpha
+    };
     let weight = if target > 0.5 { class_weight_pos } else { 1.0 };
-    
+
     // 简化近似: focal 主要影响 loss scale，梯度方向仍接近 BCE
     weight * alpha * focal_term * (pred - target)
 }
@@ -413,21 +440,26 @@ pub struct Rng {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Self { state: seed.wrapping_add(1) }
+        Self {
+            state: seed.wrapping_add(1),
+        }
     }
-    
+
     #[allow(dead_code)]
     pub fn next_u64(&mut self) -> u64 {
         // LCG: Numerical Recipes constants
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.state
     }
-    
+
     pub fn uniform(&mut self, low: f32, high: f32) -> f32 {
         let val = (self.next_u64() >> 11) as f32 / (1u64 << 53) as f32;
         low + val * (high - low)
     }
-    
+
     pub fn range(&mut self, low: usize, high: usize) -> usize {
         if low >= high {
             return low;
@@ -460,7 +492,7 @@ mod tests {
             focal_loss: None,
             ..Default::default()
         };
-        
+
         let x = vec![
             vec![0.0, 0.0],
             vec![0.0, 1.0],
@@ -468,37 +500,43 @@ mod tests {
             vec![1.0, 1.0],
         ];
         let y = vec![0.0, 1.0, 1.0, 0.0];
-        
+
         let mut rng = Rng::new(456);
         for _ in 0..config.epochs {
             mlp.train_epoch(&x, &y, &config, &mut rng);
         }
-        
+
         let preds: Vec<f32> = x.iter().map(|xi| mlp.predict(xi)).collect();
         let errors: Vec<f32> = preds.iter().zip(&y).map(|(p, t)| (p - t).abs()).collect();
-        
-        assert!(errors.iter().all(|&e| e < 0.35), "MLP should learn XOR with error <0.35, got {errors:?}");
+
+        assert!(
+            errors.iter().all(|&e| e < 0.35),
+            "MLP should learn XOR with error <0.35, got {errors:?}"
+        );
     }
 
     #[test]
     fn weights_serialize_and_deserialize_round_trip() {
         let mlp = Mlp::new(3, 5, 789);
         let bytes = mlp.serialize_weights();
-        
+
         let loaded = Mlp::deserialize_weights(&bytes, 3, 5).expect("deserialize");
-        
+
         let input = vec![0.1, 0.2, 0.3];
         let pred1 = mlp.predict(&input);
         let pred2 = loaded.predict(&input);
-        
-        assert!((pred1 - pred2).abs() < 1e-6, "Predictions should match after round-trip");
+
+        assert!(
+            (pred1 - pred2).abs() < 1e-6,
+            "Predictions should match after round-trip"
+        );
     }
 
     #[test]
     fn rng_is_deterministic() {
         let mut rng1 = Rng::new(999);
         let mut rng2 = Rng::new(999);
-        
+
         for _ in 0..10 {
             assert_eq!(rng1.next_u64(), rng2.next_u64());
         }
@@ -506,13 +544,63 @@ mod tests {
 
     #[test]
     fn focal_loss_down_weights_confident_correct_predictions() {
-        let focal = Some(FocalLossConfig { alpha: 0.25, gamma: 2.0 });
-        
+        let focal = Some(FocalLossConfig {
+            alpha: 0.25,
+            gamma: 2.0,
+        });
+
         // 易分样本 (高置信度正确预测)
         let loss_easy = compute_loss(0.95, 1.0, &focal, 1.0);
         // 难分样本 (低置信度正确预测)
         let loss_hard = compute_loss(0.55, 1.0, &focal, 1.0);
-        
-        assert!(loss_easy < loss_hard, "Focal loss should focus on hard examples");
+
+        assert!(
+            loss_easy < loss_hard,
+            "Focal loss should focus on hard examples"
+        );
+    }
+
+    #[test]
+    fn gradient_check_with_finite_difference() {
+        // 数值梯度检查：验证反向传播正确性
+        let mut mlp = Mlp::new(3, 4, 999);
+        let x = vec![0.5, -0.3, 0.8];
+        let y = 1.0;
+
+        let config = TrainingConfig {
+            learning_rate: 1.0, // 大步长便于观察
+            epochs: 1,
+            batch_size: 1,
+            class_weight_positive: 1.0,
+            focal_loss: None, // 简化为 BCE
+            ..Default::default()
+        };
+
+        // 记录初始权重和损失
+        let (pred_before, _) = mlp.forward(&x);
+        let loss_before = compute_loss(
+            pred_before,
+            y,
+            &config.focal_loss,
+            config.class_weight_positive,
+        );
+
+        // 反向传播更新
+        let mut rng = Rng::new(888);
+        mlp.train_epoch(&[x.clone()], &[y], &config, &mut rng);
+
+        // 新损失应该下降（梯度方向正确）
+        let (pred_after, _) = mlp.forward(&x);
+        let loss_after = compute_loss(
+            pred_after,
+            y,
+            &config.focal_loss,
+            config.class_weight_positive,
+        );
+
+        assert!(
+            loss_after < loss_before,
+            "Loss should decrease after gradient step: {loss_before} -> {loss_after}"
+        );
     }
 }

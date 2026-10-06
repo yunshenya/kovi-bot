@@ -2,7 +2,7 @@
 
 pub mod turn_decision;
 
-pub use turn_decision::{TurnDecisionHead, TurnDecisionOutput, TurnDecisionConfig, TurnDecision};
+pub use turn_decision::{TurnDecision, TurnDecisionConfig, TurnDecisionHead, TurnDecisionOutput};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +72,7 @@ pub trait NeuroHead: Send + Sync {
 pub struct HeadMetrics {
     pub requests: u64,
     pub predictions: u64,
-    pub fallbacks: u64,      // active 模式下置信度不足走规则兜底
+    pub fallbacks: u64,          // active 模式下置信度不足走规则兜底
     pub shadow_divergences: u64, // shadow 模式下与规则不一致
 }
 

@@ -39,24 +39,27 @@
 //! - `features`: 从回放账本/认知状态提取原始数值特征
 //! - `runtime`: 多头推理运行时，per-head shadow/active 路由
 
-mod mlp;
-mod features;
 mod encoder;
+mod features;
 mod heads;
+mod mlp;
 mod runtime;
 
 #[cfg(feature = "export")]
 pub mod export;
 
-pub use encoder::{SharedEncoder, EncoderConfig};
-pub use features::{FeatureSchema, TurnFeatures, extract_features_from_replay, FEATURE_SCHEMA_VERSION, TurnReplayRow};
-pub use heads::{
-    NeuroHead, HeadMode, HeadMetrics,
-    TurnDecisionHead, TurnDecisionOutput, TurnDecisionConfig, TurnDecision,
+pub use encoder::{EncoderConfig, SharedEncoder};
+pub use features::{
+    FEATURE_SCHEMA_VERSION, FeatureSchema, TurnFeatures, TurnReplayRow,
+    extract_features_from_replay,
 };
 pub use heads::turn_decision::TurnSubtask;
-pub use mlp::{Mlp, TrainingConfig, FocalLossConfig, Rng};
-pub use runtime::{NeuroRuntime, NeuroConfig, HeadConfig};
+pub use heads::{
+    HeadMetrics, HeadMode, NeuroHead, TurnDecision, TurnDecisionConfig, TurnDecisionHead,
+    TurnDecisionOutput,
+};
+pub use mlp::{FocalLossConfig, Mlp, Rng, TrainingConfig};
+pub use runtime::{HeadConfig, NeuroConfig, NeuroRuntime};
 
 /// 模型文件的扩展名。
 pub const MODEL_FILE_EXT: &str = ".neuro.bin";

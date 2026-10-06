@@ -38,7 +38,9 @@ fn parse_args() -> Result<Args, String> {
             "--output" => output = args.next().map(PathBuf::from),
             "--seed" => seed = args.next().and_then(|s| s.parse().ok()).unwrap_or(42),
             "--epochs" => epochs = args.next().and_then(|s| s.parse().ok()).unwrap_or(100),
-            "--learning-rate" => learning_rate = args.next().and_then(|s| s.parse().ok()).unwrap_or(0.01),
+            "--learning-rate" => {
+                learning_rate = args.next().and_then(|s| s.parse().ok()).unwrap_or(0.01)
+            }
             "--hidden-size" => hidden_size = args.next().and_then(|s| s.parse().ok()).unwrap_or(16),
             "--encoder-dim" => encoder_dim = args.next().and_then(|s| s.parse().ok()).unwrap_or(16),
             "--force" => force = true,
@@ -95,12 +97,12 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    use yunxi_neuro::export::ExportRow;
     use yunxi_neuro::{
-        FeatureSchema, SharedEncoder, EncoderConfig, TurnDecisionHead, TurnDecisionConfig,
-        TrainingConfig, FocalLossConfig, extract_features_from_replay, TurnFeatures,
+        EncoderConfig, FeatureSchema, FocalLossConfig, SharedEncoder, TrainingConfig,
+        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, extract_features_from_replay,
         features::TurnReplayRow,
     };
-    use yunxi_neuro::export::ExportRow;
 
     eprintln!("[INFO] 加载训练数据: {:?}", args.train_jsonl);
     let train_data = load_jsonl(&args.train_jsonl)?;
@@ -169,14 +171,16 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("  epochs: {}", training_config.epochs);
     eprintln!("  learning_rate: {}", training_config.learning_rate);
     eprintln!("  class_weight: {:.1}", class_weight);
-    eprintln!("  focal_loss: gamma={}, alpha={}", 
+    eprintln!(
+        "  focal_loss: gamma={}, alpha={}",
         training_config.focal_loss.as_ref().unwrap().gamma,
-        training_config.focal_loss.as_ref().unwrap().alpha);
+        training_config.focal_loss.as_ref().unwrap().alpha
+    );
 
     // 简化训练：只训练 speak 任务（其他任务需要额外标注）
     eprintln!("[INFO] 训练中...");
     let mut rng = yunxi_neuro::mlp::Rng::new(args.seed);
-    
+
     // 先编码所有训练数据
     let x_train: Vec<Vec<f32>> = train_features
         .iter()
@@ -192,9 +196,15 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             &training_config,
             &mut rng,
         );
-        
+
         if epoch % 10 == 0 || epoch == training_config.epochs - 1 {
-            eprintln!("  epoch {}/{}: loss={:.4}, acc={:.3}", epoch + 1, training_config.epochs, loss, acc);
+            eprintln!(
+                "  epoch {}/{}: loss={:.4}, acc={:.3}",
+                epoch + 1,
+                training_config.epochs,
+                loss,
+                acc
+            );
         }
     }
 
@@ -224,7 +234,10 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // 判断是否超过基线
     let beats_baseline = metrics.f1 > baseline_metrics.f1;
     if !beats_baseline && !args.force {
-        eprintln!("[ERROR] 模型 F1 ({:.3}) 未超过基线 ({:.3})", metrics.f1, baseline_metrics.f1);
+        eprintln!(
+            "[ERROR] 模型 F1 ({:.3}) 未超过基线 ({:.3})",
+            metrics.f1, baseline_metrics.f1
+        );
         eprintln!("[ERROR] 拒绝写入模型。使用 --force 强制覆盖。");
         return Err("模型未达到基线要求".into());
     }
@@ -246,12 +259,17 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[SUCCESS] 训练完成");
     eprintln!("  模型文件: {:?}", args.output);
     eprintln!("  权重大小: {} bytes", weights.len());
-    eprintln!("  Speak F1: {:.3} (基线: {:.3})", metrics.f1, baseline_metrics.f1);
+    eprintln!(
+        "  Speak F1: {:.3} (基线: {:.3})",
+        metrics.f1, baseline_metrics.f1
+    );
 
     Ok(())
 }
 
-fn load_jsonl(path: &std::path::Path) -> Result<Vec<yunxi_neuro::export::ExportRow>, Box<dyn std::error::Error>> {
+fn load_jsonl(
+    path: &std::path::Path,
+) -> Result<Vec<yunxi_neuro::export::ExportRow>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut rows = Vec::new();
@@ -261,15 +279,17 @@ fn load_jsonl(path: &std::path::Path) -> Result<Vec<yunxi_neuro::export::ExportR
         if line.trim().is_empty() {
             continue;
         }
-        let row: yunxi_neuro::export::ExportRow = serde_json::from_str(&line)
-            .map_err(|e| format!("解析第 {} 行失败: {}", i + 1, e))?;
+        let row: yunxi_neuro::export::ExportRow =
+            serde_json::from_str(&line).map_err(|e| format!("解析第 {} 行失败: {}", i + 1, e))?;
         rows.push(row);
     }
 
     Ok(rows)
 }
 
-fn export_row_to_replay_row(row: &yunxi_neuro::export::ExportRow) -> yunxi_neuro::features::TurnReplayRow {
+fn export_row_to_replay_row(
+    row: &yunxi_neuro::export::ExportRow,
+) -> yunxi_neuro::features::TurnReplayRow {
     yunxi_neuro::features::TurnReplayRow {
         propensity: row.propensity,
         salience: row.salience,
@@ -279,7 +299,11 @@ fn export_row_to_replay_row(row: &yunxi_neuro::export::ExportRow) -> yunxi_neuro
         event_type: row.event_type.clone(),
         state_delta_lines: row.state_delta_lines,
         action_results: row.action_results,
-        chosen_action: if row.label_speak { "speak".to_string() } else { "silent".to_string() },
+        chosen_action: if row.label_speak {
+            "speak".to_string()
+        } else {
+            "silent".to_string()
+        },
         delivered: row.label_delivered,
     }
 }
@@ -291,7 +315,11 @@ struct Metrics {
     accuracy: f32,
 }
 
-fn evaluate_speak(head: &yunxi_neuro::TurnDecisionHead, x_val: &[Vec<f32>], y_val: &[f32]) -> Metrics {
+fn evaluate_speak(
+    head: &yunxi_neuro::TurnDecisionHead,
+    x_val: &[Vec<f32>],
+    y_val: &[f32],
+) -> Metrics {
     let mut tp = 0;
     let mut fp = 0;
     let mut tn = 0;
@@ -310,12 +338,29 @@ fn evaluate_speak(head: &yunxi_neuro::TurnDecisionHead, x_val: &[Vec<f32>], y_va
         }
     }
 
-    let precision = if tp + fp > 0 { tp as f32 / (tp + fp) as f32 } else { 0.0 };
-    let recall = if tp + fn_count > 0 { tp as f32 / (tp + fn_count) as f32 } else { 0.0 };
-    let f1 = if precision + recall > 0.0 { 2.0 * precision * recall / (precision + recall) } else { 0.0 };
+    let precision = if tp + fp > 0 {
+        tp as f32 / (tp + fp) as f32
+    } else {
+        0.0
+    };
+    let recall = if tp + fn_count > 0 {
+        tp as f32 / (tp + fn_count) as f32
+    } else {
+        0.0
+    };
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    };
     let accuracy = (tp + tn) as f32 / (tp + fp + tn + fn_count) as f32;
 
-    Metrics { precision, recall, f1, accuracy }
+    Metrics {
+        precision,
+        recall,
+        f1,
+        accuracy,
+    }
 }
 
 fn evaluate_baseline(data: &[yunxi_neuro::export::ExportRow]) -> Metrics {
@@ -336,10 +381,27 @@ fn evaluate_baseline(data: &[yunxi_neuro::export::ExportRow]) -> Metrics {
         }
     }
 
-    let precision = if tp + fp > 0 { tp as f32 / (tp + fp) as f32 } else { 0.0 };
-    let recall = if tp + fn_count > 0 { tp as f32 / (tp + fn_count) as f32 } else { 0.0 };
-    let f1 = if precision + recall > 0.0 { 2.0 * precision * recall / (precision + recall) } else { 0.0 };
+    let precision = if tp + fp > 0 {
+        tp as f32 / (tp + fp) as f32
+    } else {
+        0.0
+    };
+    let recall = if tp + fn_count > 0 {
+        tp as f32 / (tp + fn_count) as f32
+    } else {
+        0.0
+    };
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    };
     let accuracy = (tp + tn) as f32 / (tp + fp + tn + fn_count) as f32;
 
-    Metrics { precision, recall, f1, accuracy }
+    Metrics {
+        precision,
+        recall,
+        f1,
+        accuracy,
+    }
 }

@@ -8,9 +8,9 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "export")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "export")]
-use sqlx_core::row::Row;
-#[cfg(feature = "export")]
 use sqlx_core::executor::Executor;
+#[cfg(feature = "export")]
+use sqlx_core::row::Row;
 #[cfg(feature = "export")]
 use sqlx_postgres::PgPool;
 #[cfg(feature = "export")]
@@ -54,25 +54,25 @@ pub struct ExportRow {
     pub id: i64,
     /// 发生时间 (用于时间分割，不参与训练)
     pub occurred_at: DateTime<Utc>,
-    
+
     // ===== 数值特征 (输入) =====
     pub propensity: f32,
     pub salience: i16,
     pub action_results: i32,
     pub state_delta_lines: i16,
-    
+
     // ===== 类别特征 (one-hot) =====
     pub attention: String,
     pub priority: String,
     pub scope_kind: String,
     pub event_type: String,
-    
+
     // ===== 标签 (输出) =====
     /// chosen_action 包含 "speak"
     pub label_speak: bool,
     /// delivered = true
     pub label_delivered: bool,
-    
+
     // ===== 元数据 (不参与训练，用于分析) =====
     pub policy_version: String,
     pub model_consulted: bool,
@@ -95,20 +95,20 @@ pub async fn export_to_jsonl<W: Write>(
     // 设置只读事务
     let mut tx = pool.begin().await?;
     tx.execute("SET TRANSACTION READ ONLY").await?;
-    
+
     // 构造查询 (时间范围 + policy 前缀 + 限制)
     let mut query = String::from(
         "SELECT id, occurred_at, policy_version, propensity, salience, \
          action_results, state_delta_lines, attention, priority, scope_kind, \
          event_type, chosen_action, delivered, model_consulted, shadow_decision \
-         FROM yunxi_turn_replays WHERE 1=1"
+         FROM yunxi_turn_replays WHERE 1=1",
     );
-    
+
     let (start, end) = match split {
         DataSplit::Train => (config.train_start, config.train_end),
         DataSplit::Validation => (config.val_start, config.val_end),
     };
-    
+
     if let Some(start) = start {
         query.push_str(&format!(" AND occurred_at >= '{}'", start.to_rfc3339()));
     }
@@ -118,16 +118,16 @@ pub async fn export_to_jsonl<W: Write>(
     if let Some(prefix) = &config.policy_prefix {
         query.push_str(&format!(" AND policy_version LIKE '{}%'", prefix));
     }
-    
+
     query.push_str(" ORDER BY occurred_at ASC");
-    
+
     if let Some(limit) = config.limit {
         query.push_str(&format!(" LIMIT {}", limit));
     }
-    
+
     let rows = tx.fetch_all(query.as_str()).await?;
     tx.commit().await?;
-    
+
     let mut count = 0;
     for row in rows {
         let id: i64 = row.try_get("id")?;
@@ -145,7 +145,7 @@ pub async fn export_to_jsonl<W: Write>(
         let delivered: bool = row.try_get("delivered")?;
         let model_consulted: bool = row.try_get("model_consulted")?;
         let shadow_decision: Option<String> = row.try_get("shadow_decision")?;
-        
+
         let export_row = ExportRow {
             id,
             occurred_at,
@@ -163,12 +163,12 @@ pub async fn export_to_jsonl<W: Write>(
             model_consulted,
             shadow_decision,
         };
-        
+
         serde_json::to_writer(&mut writer, &export_row)?;
         writer.write_all(b"\n")?;
         count += 1;
     }
-    
+
     Ok(count)
 }
 
@@ -203,7 +203,7 @@ mod tests {
             model_consulted: false,
             shadow_decision: None,
         };
-        
+
         let json = serde_json::to_string(&row).expect("should serialize");
         assert!(json.contains("\"propensity\":0.75"));
         assert!(json.contains("\"label_speak\":true"));

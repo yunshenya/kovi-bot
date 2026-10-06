@@ -22,7 +22,7 @@ impl Default for EncoderConfig {
 }
 
 /// 共享编码器: 两层 MLP，输入原始特征 → 输出紧凑向量。
-/// 
+///
 /// 所有任务头复用这个向量，降低总推理成本。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedEncoder {
@@ -52,12 +52,16 @@ impl SharedEncoder {
     }
 
     /// 编码：原始特征 → 紧凑向量 (维度 = output_dim)。
-    /// 
+    ///
     /// 返回完整的隐藏层激活，调用方可截取前 output_dim 维。
     pub fn encode(&self, features: &[f32]) -> Vec<f32> {
         let (_output, hidden) = self.mlp.forward(features);
         // 取隐藏层的前 output_dim 维作为共享向量
-        hidden.iter().take(self.config.output_dim).copied().collect()
+        hidden
+            .iter()
+            .take(self.config.output_dim)
+            .copied()
+            .collect()
     }
 
     pub fn input_dim(&self) -> usize {
@@ -92,22 +96,26 @@ mod tests {
             output_dim: 16,
         };
         let encoder = SharedEncoder::new(14, config, 42);
-        
+
         let features = vec![0.5; 14];
         let encoded = encoder.encode(&features);
-        
-        assert_eq!(encoded.len(), 16, "Encoded vector should have output_dim size");
+
+        assert_eq!(
+            encoded.len(),
+            16,
+            "Encoded vector should have output_dim size"
+        );
     }
 
     #[test]
     fn encoder_output_is_deterministic() {
         let config = EncoderConfig::default();
         let encoder = SharedEncoder::new(10, config, 123);
-        
+
         let features = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
         let encoded1 = encoder.encode(&features);
         let encoded2 = encoder.encode(&features);
-        
+
         assert_eq!(encoded1, encoded2, "Encoding should be deterministic");
     }
 }
