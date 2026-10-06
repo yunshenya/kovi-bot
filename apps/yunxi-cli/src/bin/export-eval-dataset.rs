@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
+/// 命令行参数
+struct Args {
+    ephemeral_key: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct DialogueSample {
     id: String,
@@ -63,11 +68,7 @@ struct Redactor {
 }
 
 impl Redactor {
-    fn new(secret: Option<&str>) -> Self {
-        let secret = secret
-            .unwrap_or("default-redaction-key")
-            .as_bytes()
-            .to_vec();
+    fn new(secret: Vec<u8>) -> Self {
         Self {
             secret,
             qq_cache: HashMap::new(),
@@ -232,25 +233,83 @@ async fn fetch_turn_replays(
     Ok(replays)
 }
 
+fn parse_args() -> Args {
+    let mut ephemeral_key = false;
+    for arg in env::args().skip(1) {
+        if arg == "--ephemeral-key" {
+            ephemeral_key = true;
+        }
+    }
+    Args { ephemeral_key }
+}
+
+fn get_redaction_key(ephemeral: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if let Ok(key) = env::var("REDACTION_KEY") {
+        if key.is_empty() {
+            return Err("REDACTION_KEY is set but empty".into());
+        }
+        return Ok(key.into_bytes());
+    }
+
+    if !ephemeral {
+        eprintln!("ERROR: REDACTION_KEY environment variable is required.");
+        eprintln!();
+        eprintln!("Export requires a secret key for stable pseudonymization.");
+        eprintln!("Without it, pseudonyms would be reversible by anyone with the code.");
+        eprintln!();
+        eprintln!("Options:");
+        eprintln!("  1. Set REDACTION_KEY=<your-secret> (recommended for production)");
+        eprintln!("  2. Pass --ephemeral-key to use a random per-run key (testing only)");
+        eprintln!();
+        eprintln!("Example:");
+        eprintln!(
+            "  REDACTION_KEY=\"$(openssl rand -hex 32)\" cargo run --bin export-eval-dataset"
+        );
+        return Err("REDACTION_KEY required".into());
+    }
+
+    eprintln!("⚠️  WARNING: Using ephemeral (random) redaction key.");
+    eprintln!("⚠️  Pseudonyms will NOT be stable across runs.");
+    eprintln!("⚠️  This mode is for testing only, not production exports.");
+    eprintln!();
+
+    let random_bytes: [u8; 32] = rand::random();
+    let mut hasher = Sha256::new();
+    hasher.update(b"ephemeral-key:");
+    hasher.update(&random_bytes);
+    Ok(hasher.finalize().to_vec())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args();
+
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
     let output_path = env::var("OUTPUT_PATH").unwrap_or_else(|_| "eval-dataset.jsonl".to_owned());
 
     let limit = env::var("LIMIT").ok().and_then(|s| s.parse::<i64>().ok());
 
-    let redaction_key = env::var("REDACTION_KEY").ok();
+    let redaction_key = get_redaction_key(args.ephemeral_key)?;
 
     eprintln!("Connecting to database (read-only)...");
     let options = database_url
         .parse::<PgConnectOptions>()?
-        .options([("default_transaction_read_only", "true")]);
+        .options([("default_transaction_read_only", "on")]);
 
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect_with(options)
         .await?;
+
+    // Verify read-only mode is active
+    let read_only: bool = sqlx::query_scalar("SHOW default_transaction_read_only")
+        .fetch_one(&pool)
+        .await?;
+    if !read_only {
+        return Err("Failed to enable read-only mode".into());
+    }
+    eprintln!("✓ Read-only mode confirmed");
 
     eprintln!("Fetching dialogue samples...");
     let dialogue_samples = fetch_dialogue_samples(&pool, limit).await?;
@@ -261,7 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Fetched {} turn replays", turn_replays.len());
 
     eprintln!("Redacting sensitive data...");
-    let mut redactor = Redactor::new(redaction_key.as_deref());
+    let mut redactor = Redactor::new(redaction_key);
 
     let mut redacted_samples = Vec::new();
     for sample in dialogue_samples {

@@ -15,20 +15,29 @@
 在生产服务器上运行（只读访问数据库）：
 
 ```bash
-# 设置数据库连接（只读）
+# 设置数据库连接
 export DATABASE_URL="postgresql://user:pass@host:5432/database"
 
-# 可选：设置脱敏密钥（默认使用固定密钥）
-export REDACTION_KEY="your-secret-key"
+# 必需：设置脱敏密钥（用于稳定的伪标识）
+export REDACTION_KEY="$(openssl rand -hex 32)"
+# 或使用固定密钥（多次导出保持一致）
+export REDACTION_KEY="your-secret-key-keep-it-safe"
 
 # 可选：限制导出行数（默认各取 10000 行）
 export LIMIT=1000
 
-# 导出到 JSONL 文件
+# 导出到 JSONL 文件（强制只读模式）
 cargo run --bin export-eval-dataset --release
 
 # 或指定输出路径
 OUTPUT_PATH=/tmp/eval-dataset.jsonl cargo run --bin export-eval-dataset --release
+```
+
+**测试模式**（仅用于验证工具，不用于生产）：
+
+```bash
+# 使用随机临时密钥（每次运行生成不同伪标识）
+cargo run --bin export-eval-dataset --release -- --ephemeral-key
 ```
 
 导出的 JSONL 文件包含：
@@ -36,9 +45,14 @@ OUTPUT_PATH=/tmp/eval-dataset.jsonl cargo run --bin export-eval-dataset --releas
 - 回合回放（`yunxi_turn_replays`）：决策记录和倾向性分数
 
 **脱敏规则**：
-- QQ 号 → `user_xxxxxxxxxxxx`（SHA-256 哈希前 12 位）
+- QQ 号 → `user_xxxxxxxxxxxx`（HMAC-SHA-256 哈希前 12 位）
 - 群号 → `group_xxxxxxxxxxxx`
 - 群名片/QQ昵称 → `nick_xxxxxxxx`（哈希前 8 位）
+
+**安全保障**：
+- 数据库连接强制只读模式（`default_transaction_read_only=on`）
+- 脱敏密钥必需（拒绝硬编码回退）
+- 随机密钥需显式 `--ephemeral-key` 标志
 
 ### 2. 下载数据集到本地
 
@@ -120,10 +134,11 @@ cargo run --bin replay-eval --release apps/yunxi-cli/fixtures/synthetic-eval-dat
 1. **数据安全**：
    - 导出工具默认脱敏，但仍建议在受控环境运行
    - 不要将真实对话数据提交到 Git 仓库
-   - 使用独立的 `REDACTION_KEY` 增强隐私保护
+   - `REDACTION_KEY` 必须保密：泄漏后伪标识可被反查
 
 2. **数据库访问**：
-   - 导出工具强制使用只读事务（`default_transaction_read_only=true`）
+   - 导出工具在连接和会话级别强制只读（`default_transaction_read_only=on`）
+   - 启动时验证只读模式，失败则拒绝运行
    - 不会修改生产数据
    - 建议在低峰时段导出以减少数据库负载
 
@@ -172,6 +187,22 @@ Error: relation "yunxi_dialogue_samples" does not exist
 
 **原因**：数据库未初始化评估表。  
 **解决**：确保运行的是包含评估表的 commit（>= 2b82ee9）。
+
+```
+ERROR: REDACTION_KEY environment variable is required.
+```
+
+**原因**：未设置脱敏密钥。  
+**解决**：
+- 生产导出：`export REDACTION_KEY="$(openssl rand -hex 32)"`
+- 测试验证：添加 `--ephemeral-key` 标志
+
+```
+Error: Failed to enable read-only mode
+```
+
+**原因**：数据库不支持 `default_transaction_read_only` 参数。  
+**解决**：检查 PostgreSQL 版本（需要 9.5+），或检查用户权限。
 
 ### 回放失败
 

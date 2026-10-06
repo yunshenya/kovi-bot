@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -23,7 +22,7 @@ fn test_replay_eval_with_synthetic_data() {
     let output_json = temp_dir.path().join("test-report.json");
     let output_md = temp_dir.path().join("test-report.md");
 
-    let status = Command::new("cargo")
+    let status = std::process::Command::new("cargo")
         .args([
             "run",
             "--bin",
