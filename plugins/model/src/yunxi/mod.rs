@@ -2544,6 +2544,8 @@ mod activity_tests {
                             state_delta: String::new(),
                             delivered: false,
                             action_results: 0,
+                            decision_source: None,
+                            decision_reason: None,
                             expression_disposition: disposition,
                         };
                         assert_eq!(

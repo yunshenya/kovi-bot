@@ -5352,6 +5352,12 @@ pub(crate) struct KoviModelBackend {
     tool_turns: Arc<HostToolTurnRegistry>,
     // This is an invalidation marker only. Generated text is never cached.
     intrinsic_cache: Arc<Mutex<BoundedCache<ReplyScope, ()>>>,
+    /// **Neuro 回合决策运行时**（lightweight CPU-local MLP，<1ms推理）。
+    ///
+    /// 启动时按 [model.neuro] 配置初始化；缺模型文件时为 None，此时回退到规则判据。
+    /// 包含编码器、turn_decision 头、熔断器。
+    /// Wired as TurnDecisionAdvisor into CoreServices in bridge.rs.
+    pub(crate) neuro_runtime: Option<Arc<yunxi_neuro::NeuroRuntime>>,
 }
 
 impl std::fmt::Debug for KoviModelBackend {
@@ -5374,6 +5380,20 @@ impl KoviModelBackend {
         identities: Arc<PostgresIdentityStore>,
         intrinsic: Arc<IntrinsicHostRuntime>,
     ) -> Arc<Self> {
+        // 初始化 neuro runtime（模型文件缺失时自动降级到规则判据）
+        let neuro_config = config::get().model().neuro().to_runtime_config();
+        let neuro_runtime = if neuro_config.enabled {
+            let runtime = yunxi_neuro::NeuroRuntime::new(neuro_config);
+            if runtime.turn_decision_available() {
+                kovi::log::info!("neuro turn_decision head loaded");
+            } else {
+                kovi::log::warn!("neuro runtime created but no model loaded, using rule fallback");
+            }
+            Some(Arc::new(runtime))
+        } else {
+            None
+        };
+
         Arc::new(Self {
             bot,
             identities,
@@ -5395,11 +5415,51 @@ impl KoviModelBackend {
                 HOST_TOOL_TURN_LEASE,
             )),
             intrinsic_cache: Arc::new(Mutex::new(BoundedCache::new(HOST_MESSAGE_CONTEXT_CAPACITY))),
+            neuro_runtime,
         })
     }
 
     pub(crate) fn intrinsic_runtime(&self) -> Arc<IntrinsicHostRuntime> {
         Arc::clone(&self.intrinsic)
+    }
+
+    /// Predict turn decision using neuro (if available), with rule fallback.
+    ///
+    /// Returns None if neuro unavailable (model missing, circuit breaker tripped, etc.),
+    /// caller should use rule-based decision.
+    ///
+    /// Now wired into Core via TurnDecisionAdvisor implementation in yunxi-neuro.
+    /// See crates/yunxi-core/src/platform/driver.rs planned_report() for integration.
+    #[allow(dead_code)]
+    pub(crate) fn predict_turn_neuro(
+        &self,
+        replay: &yunxi_core::TurnReplay,
+    ) -> Option<yunxi_neuro::TurnDecisionOutput> {
+        let runtime = self.neuro_runtime.as_ref()?;
+
+        // Extract features from replay (align with export format)
+        // Note: state_delta is now a String (joined with "；"), count segments
+        let state_delta_lines = replay
+            .state_delta
+            .split('；')
+            .filter(|s| !s.is_empty())
+            .count();
+
+        let features_row = yunxi_neuro::TurnReplayRow {
+            propensity: replay.propensity,
+            salience: replay.salience.into(),
+            attention: replay.attention.clone(),
+            priority: replay.priority.clone(),
+            scope_kind: replay.scope_kind.clone(),
+            event_type: replay.event_type.clone(),
+            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
+            action_results: replay.action_results.into(),
+            chosen_action: replay.chosen_action.clone(),
+            delivered: replay.delivered,
+        };
+
+        let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
+        runtime.predict_turn_decision(&turn_features.features)
     }
 
     async fn complete_with_intrinsic(

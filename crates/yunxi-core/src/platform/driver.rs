@@ -22,6 +22,7 @@
 //! host only through [`CognitiveTurnObserver`].
 
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::executive::arbiter::{
@@ -684,7 +685,10 @@ async fn record(
             ..
         }) => {
             let state_transitions = runtime.take_turn_transitions();
-            let report = planned_report(observation, &plan, actions, state_transitions);
+            let advisor = runtime
+                .services()
+                .and_then(|s| s.neuro_advisor.as_ref().map(Arc::clone));
+            let report = planned_report(observation, &plan, actions, state_transitions, advisor);
             observer.on_turn(event, &report).await;
         }
         Ok(PlannedProcessingOutcome::RejectedEvent { .. }) => {
@@ -706,6 +710,7 @@ fn planned_report(
     plan: &DecisionPlan,
     actions: Vec<ActionResult>,
     state_transitions: Vec<String>,
+    advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
 ) -> TurnReport {
     let autonomous_tick = observation.event_type == EventType::AutonomousConversationTick;
     let conversation_id = observation.scope.conversation_id();
@@ -734,7 +739,7 @@ fn planned_report(
     // 决策标签的判据（顺序即优先级）：主动接触 → 有可见正文 → 有动作结算 → 沉默。
     // 主动接触排在前面，因为它是"落点是人、且不是本轮产出"的那一类；它与"有正文"
     // 理论上互斥，但真同时出现时宁可记成前者——那才是这一轮真正在做的事。
-    let chosen = if initiative.is_some() {
+    let rule_chosen = if initiative.is_some() {
         crate::replay::ReplayAction::Initiative
     } else if !delivered_replies.is_empty() {
         crate::replay::ReplayAction::Speak
@@ -743,7 +748,91 @@ fn planned_report(
     } else {
         crate::replay::ReplayAction::Silent
     };
-    let replay = crate::replay::TurnReplay::planned(
+
+    // Neuro advisor integration: consult the ML model for speak/silent decisions.
+    // Only applies when: advisor exists, no Initiative (that's a different axis),
+    // and the decision is Speak vs Silent (not Act, which has side effects).
+    let (chosen, decision_source, decision_reason) = if let Some(ref advisor) = advisor {
+        // Only intercept Speak/Silent decisions, not Initiative/Act
+        if matches!(
+            rule_chosen,
+            crate::replay::ReplayAction::Speak | crate::replay::ReplayAction::Silent
+        ) {
+            // Build a preliminary replay for feature extraction
+            let preliminary = crate::replay::TurnReplay::planned(
+                &observation,
+                rule_chosen,
+                !delivered_replies.is_empty(),
+                actions.len(),
+                &state_transitions,
+                observation.expression_disposition,
+            );
+
+            match advisor.advise(&preliminary) {
+                Some(advice) => {
+                    // Advisor returned a decision. Check if it differs from rules.
+                    let neuro_chosen = if advice.should_speak {
+                        crate::replay::ReplayAction::Speak
+                    } else {
+                        crate::replay::ReplayAction::Silent
+                    };
+
+                    if neuro_chosen != rule_chosen {
+                        tracing::debug!(
+                            rule_decision = ?rule_chosen,
+                            neuro_decision = ?neuro_chosen,
+                            speak_probability = advice.speak_probability,
+                            "Neuro advisor overrode rule-based decision"
+                        );
+                        (
+                            neuro_chosen,
+                            Some("neuro".to_owned()),
+                            Some(format!("advisor_overrode_{}", rule_chosen.as_str())),
+                        )
+                    } else {
+                        tracing::debug!(
+                            decision = ?rule_chosen,
+                            speak_probability = advice.speak_probability,
+                            "Neuro advisor confirmed rule-based decision"
+                        );
+                        (
+                            rule_chosen,
+                            Some("neuro".to_owned()),
+                            Some(format!("advisor_confirmed_{}", rule_chosen.as_str())),
+                        )
+                    }
+                }
+                None => {
+                    // Advisor unavailable (model not loaded, breaker tripped, etc.)
+                    tracing::debug!(
+                        decision = ?rule_chosen,
+                        "Neuro advisor unavailable, using rule-based decision"
+                    );
+                    (
+                        rule_chosen,
+                        Some("rules".to_owned()),
+                        Some("advisor_unavailable".to_owned()),
+                    )
+                }
+            }
+        } else {
+            // Initiative or Act: advisor doesn't apply
+            (
+                rule_chosen,
+                Some("rules".to_owned()),
+                Some("non_speak_silent_action".to_owned()),
+            )
+        }
+    } else {
+        // No advisor installed
+        (
+            rule_chosen,
+            Some("rules".to_owned()),
+            Some("no_advisor".to_owned()),
+        )
+    };
+
+    let mut replay = crate::replay::TurnReplay::planned(
         &observation,
         chosen,
         !delivered_replies.is_empty(),
@@ -751,6 +840,9 @@ fn planned_report(
         &state_transitions,
         observation.expression_disposition,
     );
+    replay.decision_source = decision_source;
+    replay.decision_reason = decision_reason;
+
     TurnReport {
         outcome: TurnOutcome::Planned {
             plan: plan.clone(),
@@ -1988,6 +2080,220 @@ mod tests {
         assert!(
             TurnReport::collect_delivered(&reach_out_plan, &[delivered()]).is_empty(),
             "主动接触不是这一轮的产出，不能进 delivered_replies"
+        );
+    }
+
+    // Neuro advisor decision point tests
+
+    struct StubAdvisor {
+        should_speak: bool,
+        probability: f32,
+    }
+    impl crate::TurnDecisionAdvisor for StubAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            Some(crate::TurnAdvice {
+                speak_probability: self.probability,
+                should_speak: self.should_speak,
+            })
+        }
+    }
+
+    struct UnavailableAdvisor;
+    impl crate::TurnDecisionAdvisor for UnavailableAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    /// Stands in for `[model.neuro] enabled = false`: the host does not inject an advisor.
+    struct DisabledConfigAdvisor;
+    impl crate::TurnDecisionAdvisor for DisabledConfigAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    /// Stands in for a NeuroRuntime whose circuit breaker has tripped.
+    struct TrippedBreakerAdvisor;
+    impl crate::TurnDecisionAdvisor for TrippedBreakerAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    fn make_test_obs() -> crate::runtime::RuntimeObservation {
+        use crate::perception::attention::{
+            AttentionDisposition, AttentionReason, AttentionResult,
+        };
+        use crate::state::working::StateUpdate;
+        crate::runtime::RuntimeObservation {
+            event_id: crate::EventId::new(),
+            trace_id: crate::EventId::new(),
+            root_event_id: crate::EventId::new(),
+            event_type: crate::perception::event::EventType::MessageReceived,
+            scope: crate::EventScope::Global,
+            priority: crate::perception::event::EventPriority::Normal,
+            attention: AttentionResult {
+                disposition: AttentionDisposition::Attend,
+                reason: AttentionReason::AddressedToAgent,
+                salience: 70,
+            },
+            state: StateUpdate {
+                global_version: 0,
+                conversation_id: None,
+                conversation_version: None,
+                evicted_conversation: None,
+            },
+            stages: Default::default(),
+            expression_disposition: None,
+        }
+    }
+
+    #[test]
+    fn neuro_no_advisor_uses_rules() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let report = planned_report(obs, &plan, vec![], vec![], None);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(replay.decision_reason.as_deref(), Some("no_advisor"));
+    }
+
+    #[test]
+    fn neuro_unavailable_advisor_uses_rules() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(UnavailableAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_disabled_config_uses_rules() {
+        // NeuroRuntime with enabled=false returns None from advise(); Core keeps rules.
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(DisabledConfigAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_tripped_breaker_uses_rules() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(TrippedBreakerAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_overrides_silent_to_speak() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(StubAdvisor {
+            should_speak: true,
+            probability: 0.9,
+        }) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "speak");
+        assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_overrode_silent")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_overrides_speak_to_silent() {
+        let conversation_id = ConversationId::new();
+        let obs = make_test_obs();
+        let mut plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        plan = plan.with_intent(CognitiveIntent::reply(
+            conversation_id,
+            MessageContent::text("test"),
+        ));
+        let actions = vec![ActionResult::Executed {
+            receipt: crate::executive::arbiter::ActionReceipt {
+                action_id: None,
+                idempotency_key: None,
+                admitted_at: Utc::now(),
+            },
+            outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            }),
+        }];
+        let advisor = Some(Arc::new(StubAdvisor {
+            should_speak: false,
+            probability: 0.1,
+        }) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, actions, vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_overrode_speak")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_does_not_override_initiative() {
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let obs = make_test_obs();
+        let mut plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        plan = plan.with_intent(CognitiveIntent::proactive(
+            person_id,
+            MessageContent::text("在吗"),
+            crate::ProactiveMotive::CheckIn,
+            crate::SpeakMedium::Message,
+        ));
+        let actions = vec![ActionResult::Executed {
+            receipt: crate::executive::arbiter::ActionReceipt {
+                action_id: None,
+                idempotency_key: None,
+                admitted_at: Utc::now(),
+            },
+            outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            }),
+        }];
+        let advisor = Some(Arc::new(StubAdvisor {
+            should_speak: false,
+            probability: 0.1,
+        }) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, actions, vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "initiative");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("non_speak_silent_action")
         );
     }
 }

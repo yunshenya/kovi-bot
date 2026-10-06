@@ -1845,6 +1845,13 @@ impl CoreBridge {
         if let Some(provider) = super::mind_runtime() {
             services = services.with_mind_snapshot_provider(provider);
         }
+        // Install neuro advisor: if the model has a NeuroRuntime, wrap it as an advisor.
+        // When None or disabled, Core uses pure rule-based decisions.
+        if let Some(ref neuro_runtime) = model.neuro_runtime {
+            services = services.with_neuro_advisor(
+                Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>
+            );
+        }
         Self::start_inner(
             store.clone(),
             Some(open_loop_store),
@@ -4648,6 +4655,9 @@ impl KoviCoreObserver<'_> {
         // **P0：把这一轮的决策落成回放数据。** 离线评估与表达头训练都吃这份语料，
         // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
         // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
+        //
+        // Neuro advisor is now wired into Core's decision flow via TurnDecisionAdvisor.
+        // See crates/yunxi-core/src/platform/driver.rs planned_report() for the integration.
         if let Some(replay) = report.replay.as_ref()
             && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {

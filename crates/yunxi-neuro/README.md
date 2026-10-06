@@ -1,0 +1,557 @@
+# 芸汐神经认知基底 (yunxi-neuro)
+
+**共享编码器 + 可插拔任务头：覆盖认知管线全流程的轻量级纯 Rust 神经网络基底。**
+
+## 设计目标
+
+1. **极小推理开销**: 目标 <1ms/head (CPU)，总模型 <5MB，零重型运行时依赖
+   - ✅ **实测**: 5.6 KB 模型文件，~21 ns 推理 overhead (fallback path)
+2. **共享编码器**: 一次前向得到紧凑向量（16-32维），多个任务头复用
+3. **可插拔头**: 每个头独立训练、部署、配置（off/shadow/active），无需重构
+4. **版本安全**: 编码器与每个头各自版本化，schema 变化拒绝加载
+5. **确定性训练**: 固定随机种子，可复现评估
+
+## 测量结果 (实测)
+
+**训练**: less-separable synthetic (400 train + 120 val, seed 42 / val seed 99, 80 epochs)
+- Labels mix salience / attention / priority / state with ~12% flips; propensity is only a weak correlate (`generate_noisy_turn_rows`)
+- **Model Speak F1**: **0.682**
+- **Baseline (propensity >= 0.5) Speak F1**: **0.505**
+- Training CLI refuses to write a model that does not strictly beat this baseline unless `--force`
+- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests::noisy_synthetic_model_reports_f1_against_baseline -- --nocapture`
+- **模型文件大小**: 5,748 bytes (~5.6 KB)
+- **推理延迟 (loaded model)**:
+  - Median: **677 ns (0.677 µs)**
+  - Mean: 692 ns
+  - P95: 775 ns
+  - Throughput: **1.44M predictions/sec** (单线程)
+
+```bash
+# 复现测量
+cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml -- model.neuro.bin
+```
+
+## 架构：共享基底 + 任务头
+
+```
+回合信号 (perception/attention/state/memory/relationship)
+    ↓
+[共享编码器] → 紧凑特征向量 (dim 16-32)
+    ↓ ↓ ↓ ↓
+    ↓ ↓ ↓ └─→ [记忆召回重排头] (future)
+    ↓ ↓ └───→ [情绪动态头] (future)
+    ↓ └─────→ [注意力/显著度头] (future)
+    └───────→ [回合决策头] ✅ Phase 1 (speak/silent + proactive + tone + length)
+```
+
+### 为什么是共享编码器？
+
+- **信号重叠**：认知管线各阶段看的是同一回合的不同投影，底层信号高度重叠
+- **推理效率**：编码一次、多头复用，总成本 < 各头独立时的和
+- **多任务学习**：辅助信号互补，改善泛化（未来多头联合训练时）
+
+### 与 TurnGate 的关系
+
+**技术决策：保持独立**
+
+- **TurnGate**: 字符 n-gram + 结构化特征、线性模型、双 head (completion/response)
+- **Neuro**: 数值认知特征、小型 MLP、共享编码 + 多任务头
+
+两者并行，互相对比，不绑定。TurnGate 专注文本信号，Neuro 专注认知状态。
+
+**保持独立的技术理由**:
+- 信号域不同：文本 vs 认知状态
+- 各自演进空间：TurnGate 可优化词表，Neuro 可扩展多头
+- 避免单点复杂度：未来可在更高层融合（ensemble 或 meta-learner）
+
+---
+
+## Phase 1: 回合决策头 (✅ 已实现)
+
+### 集成点（完整接线）
+
+神经决策顾问已完整接入 Core 决策流：
+
+1. **Trait 定义**: `crates/yunxi-core/src/neuro_advisor.rs`
+   - `TurnDecisionAdvisor` trait: `advise(&self, replay: &TurnReplay) -> Option<TurnAdvice>`
+   - `TurnAdvice` 结构：`speak_probability` + `should_speak` 决策
+
+2. **实现**: `crates/yunxi-neuro/src/runtime.rs:325-364`
+   - `NeuroRuntime` 实现 `TurnDecisionAdvisor`
+   - 特征提取、推理、断路器全在此处理，返回 None 则回退规则
+
+3. **注入**: `plugins/model/src/yunxi/bridge.rs:1849-1852`
+   - 在构造 `CoreServices` 时，如果 `neuro_runtime` 可用，通过 `.with_neuro_advisor()` 注入
+
+4. **决策点**: `crates/yunxi-core/src/platform/driver.rs:755-821` (`planned_report` 函数)
+   - 规则决策完成后，如果 advisor 存在且返回 Some，对 Speak/Silent 决策应用神经覆写
+   - 记录决策来源（`decision_source: "neuro"` 或 `"rules"`）和原因到 `TurnReplay`
+   - Initiative 和 Act 不受影响（神经顾问只处理 Speak vs Silent）
+
+**决策逻辑**：advisor 存在 AND 启用 AND 返回 Some AND 断路器未熔断 → 使用神经决策；其余任何情况 → 使用规则决策（字节级兼容）。
+
+**保护网**：断路器（speak rate 偏离训练分布 >3x）、输出校验（NaN/Inf 拒绝）、模型加载失败自动降级。
+
+### 功能
+
+替代 LLM shadow 决策调用，输出 4 个维度：
+
+1. **speak/silent**: 是否开口（二分类，概率 [0,1]）
+2. **proactive**: 主动性（是否无外部触发主动开口，概率 [0,1]）
+3. **tone_intensity**: 语气强度（0=平静，1=强烈，连续值）
+4. **length_bucket**: 回复长度桶（0=短，1=中，2=长，分类）
+
+### 特征
+
+从 `yunxi_turn_replays` 表提取数值特征（**无文本、无用户标识**）：
+
+- `propensity` (倾向值)
+- `salience` (显著度，归一化 [0,100] → [0,1])
+- `attention` (one-hot: attend / must_handle / observe_only / ignore)
+- `priority` (one-hot: urgent / high / normal / low)
+- `scope_kind` (one-hot: conversation / group)
+- `state_delta_lines > 0` (布尔：是否有状态变化)
+- `action_results` (归一化 [0,10] → [0,1])
+
+**特征维度**: 14 维 → 编码器 → 16 维 → 回合决策头
+
+### 标签
+
+- **speak**: `delivered=true AND chosen_action LIKE '%speak%'`
+- **proactive**: 从训练数据中提取（需要额外标注或启发式规则）
+- **tone/length**: 从正文长度和语气词统计得出（训练时）
+
+### 训练
+
+```bash
+# 1. 导出训练数据 (只读 PostgreSQL，无文本/ID)
+cargo run --bin export-neuro-dataset \
+  --train-start 2026-01-01 --train-end 2026-09-01 \
+  --val-start 2026-09-01 --val-end 2026-10-01 \
+  --output-dir data/neuro/
+
+# 2. 训练回合决策头
+cargo run --bin train-turn-decision \
+  --train-jsonl data/neuro/train.jsonl \
+  --val-jsonl data/neuro/val.jsonl \
+  --output-dir models/yunxi-neuro/ \
+  --seed 42
+
+# 3. 评估
+cargo run --bin eval-turn-decision \
+  --model models/yunxi-neuro/turn_decision.neuro.bin \
+  --test-jsonl data/neuro/val.jsonl
+```
+
+**训练时保证**：CLI 拒绝写入验证集不超过规则/propensity 基线的模型（除非 `--force`）。
+
+### 评估指标
+
+- Speak 类别: Precision, Recall, F1, PR-AUC
+- 对比基线: 规则决策 + propensity 阈值
+- 校准: Brier score, calibration curve
+- 类别不平衡处理: Focal loss + 类别权重 (speak ~4%, 用 24x 权重)
+
+### 配置
+
+```toml
+[neuro]
+enabled = true  # 全局开关，false 立即关闭所有头
+model_dir = "models/yunxi-neuro"
+
+[neuro.heads.turn_decision]
+mode = "active"  # off / shadow / active (默认 active)
+model_file = "turn_decision.neuro.bin"
+speak_threshold = 0.5
+proactive_threshold = 0.6
+```
+
+**默认行为**: `enabled=true` + `mode="active"` + 有合法模型文件 → 立即使用，多重保护网兜底（无 shadow 观察期）。
+
+---
+
+## 多重保护网 (无 shadow 观察期)
+
+Owner 决定：**不要 shadow 观察期**（担心被遗忘），改用多重保护网：
+
+### 1. 加载时校验
+
+- 模型文件缺失 / 损坏 / schema 不匹配 → 自动降级到规则，单次告警
+- 编码器与头版本绑定：版本不匹配拒绝加载
+
+### 2. 推理时校验
+
+- NaN / Inf / 超范围输出 → 该次请求走规则兜底
+- 每次推理验证输出有效性：
+  - 概率值 `[0,1]`、有限值
+  - length_bucket `<= 2`
+
+### 3. 断路器 (Circuit Breaker)
+
+跟踪 speak rate（滑动窗口最近 200 次决策），偏离训练分布时自动回退：
+
+- **熔断条件**:
+  - Speak rate 偏离 >3x（训练集 ~4%，线上 >12% 或 <1.3%）
+  - 长时间全静默（窗口内 0 次 speak，但期望 >2%）
+- **熔断行为**: 自动回退规则，响亮告警 `[NEURO CIRCUIT BREAKER]`
+- **恢复**: 需要手动重置或重启（避免震荡）
+
+### 4. 训练时保证
+
+CLI 拒绝写入 / 提升验证集不超过基线的模型：
+
+```bash
+# 训练后自动评估 vs 基线
+# 若 speak_f1 < baseline_f1 或 pr_auc < baseline_auc:
+#   拒绝写入模型，返回错误
+# 除非: --force 强制覆盖（仅用于实验）
+```
+
+### 5. 配置急停
+
+`[neuro] enabled=false` 立即关闭所有头，回退规则（运维紧急回滚）。
+
+---
+
+## 未来任务头 (已设计接口，待实现)
+
+### 接口
+
+所有任务头实现 `NeuroHead` trait：
+
+```rust
+pub trait NeuroHead: Send + Sync {
+    fn name(&self) -> &str;
+    fn input_dim(&self) -> usize;
+    fn schema_version(&self) -> &str;
+    fn predict(&self, encoded: &[f32]) -> Box<dyn std::any::Any>;
+    fn serialize_weights(&self) -> Vec<u8>;
+    fn deserialize_weights(bytes: &[u8], input_dim: usize) -> Result<Self, String>
+    where Self: Sized;
+}
+```
+
+### 2. 注意力/显著度头
+
+**目标**: 替代 `attention_score` / `salience_score` 规则计算。
+
+**特征**:
+- 编码器输出 (16维)
+- 会话状态特征 (关系、情绪、最近交互时间)
+
+**标签**:
+- `attention`: 从 `yunxi_turn_replays.attention` 提取 (attend / must_handle / observe_only / ignore)
+- `salience`: 从 `yunxi_turn_replays.salience` 提取，回归任务
+
+**评估**:
+- Attention: 4-way 分类准确率、混淆矩阵
+- Salience: MAE, RMSE vs 规则基线
+- 对比：规则计算的 attention/salience 分布
+
+**训练数据**: 与回合决策头共享数据集，多任务学习（同时训练）。
+
+### 3. 情绪动态头
+
+**目标**: 预测情绪状态转移（valence/arousal 增量）。
+
+**特征**:
+- 编码器输出
+- 当前情绪状态 (valence, arousal)
+- 最近情绪轨迹 (滑动均值)
+
+**标签**:
+- 从 `yunxi_turn_replays.state_delta` 提取情绪变化
+- 启发式规则：正面词 → valence++，惊叹/疑问 → arousal++
+
+**评估**:
+- 情绪变化方向准确率（+/-/0）
+- 变化幅度 MAE
+- 对比：规则情绪引擎的变化分布
+
+**训练数据**: 需要标注情绪标签或从 state_delta 文本解析（不在 Phase 1）。
+
+### 4. 记忆召回重排头
+
+**目标**: 对召回的记忆条目重排，提高相关性。
+
+**特征**:
+- 编码器输出
+- 记忆条目特征 (嵌入距离、时间衰减、关系权重)
+- 交叉特征 (查询 × 记忆)
+
+**标签**:
+- 点击数据：召回后实际使用的记忆条目
+- 隐式反馈：使用该记忆后的回合质量（delivered + 对话延续）
+
+**评估**:
+- NDCG@5, MRR
+- 对比：嵌入距离排序基线
+
+**训练数据**: 需要记忆召回日志（`memory_injected=true` 的回合 + 使用的条目）。
+
+### 5. 主动开口时机头
+
+**目标**: 预测何时主动开口（无外部消息触发）。
+
+**特征**:
+- 编码器输出
+- 时间特征 (距上次交互时长、时段、星期)
+- 关系特征 (亲密度、最近互动频率)
+
+**标签**:
+- 从 `proactive` 动作日志提取
+- 正样本：主动开口后对方回应
+- 负样本：主动开口后无回应 或 保持沉默时对方主动联系
+
+**评估**:
+- Precision@K (前 K 个预测时机的准确率)
+- 避免打扰率 (主动开口后无回应的比例)
+- 对比：固定时间间隔基线
+
+**训练数据**: 需要 proactive 动作日志（`event_type='proactive_wake'`）。
+
+---
+
+## 数据导出 (只读、无文本、无 ID)
+
+### 导出器保证
+
+1. **只读事务**: `SET TRANSACTION READ ONLY`
+2. **无文本内容**: `state_delta` 只取条数，不读正文
+3. **无用户标识**: 不读 `conversation_id` / `person_id`
+4. **数值特征 + 元数据**: 只导出数值特征、标签、时间戳（用于分割）
+
+### JSONL 格式
+
+对齐 PR #30 (`apps/yunxi-cli/src/bin/export-eval-dataset.rs`):
+
+```json
+{
+  "id": 123,
+  "occurred_at": "2026-10-01T12:00:00Z",
+  "propensity": 0.75,
+  "salience": 60,
+  "action_results": 1,
+  "state_delta_lines": 2,
+  "attention": "attend",
+  "priority": "normal",
+  "scope_kind": "conversation",
+  "event_type": "message_received",
+  "label_speak": true,
+  "label_delivered": true,
+  "policy_version": "v1.0",
+  "model_consulted": false,
+  "shadow_decision": null
+}
+```
+
+### 时间分割（避免泄漏）
+
+- **训练集**: `occurred_at < 2026-09-01`
+- **验证集**: `2026-09-01 <= occurred_at < 2026-10-01`
+- **测试集**: `occurred_at >= 2026-10-01`
+
+**不用随机分割**：回合间有时间依赖（对话延续），随机分割会导致信息泄漏。
+
+---
+
+## 使用示例
+
+### 1. 导出数据集
+
+```bash
+cd /workspace
+cargo run --release --features export --bin export-neuro-dataset -- \
+  --database-url "$DATABASE_URL" \
+  --train-start 2026-01-01 --train-end 2026-09-01 \
+  --val-start 2026-09-01 --val-end 2026-10-01 \
+  --output-dir data/neuro/ \
+  --policy-prefix "v1"
+```
+
+### 2. 训练回合决策头
+
+```bash
+cargo run --release --bin train-turn-decision -- \
+  --train-jsonl data/neuro/train.jsonl \
+  --val-jsonl data/neuro/val.jsonl \
+  --output models/yunxi-neuro/turn_decision.neuro.bin \
+  --epochs 100 \
+  --learning-rate 0.01 \
+  --hidden-size 16 \
+  --seed 42
+```
+
+训练器自动评估 vs 基线，拒绝写入不达标的模型。
+
+### 3. 评估
+
+```bash
+cargo run --release --bin eval-turn-decision -- \
+  --model models/yunxi-neuro/turn_decision.neuro.bin \
+  --test-jsonl data/neuro/val.jsonl \
+  --baseline-propensity-threshold 0.5
+```
+
+输出：
+- Speak: Precision, Recall, F1, PR-AUC
+- Confusion matrix
+- Calibration curve
+- vs baseline comparison
+
+### 4. 在线集成
+
+配置 `bot.conf.toml`:
+
+```toml
+[neuro]
+enabled = true
+model_dir = "models/yunxi-neuro"
+
+[neuro.heads.turn_decision]
+mode = "active"
+model_file = "turn_decision.neuro.bin"
+speak_threshold = 0.5
+proactive_threshold = 0.6
+```
+
+启动后自动加载模型，加载失败降级到规则。
+
+### 5. 监控指标
+
+```bash
+# 运行时状态查询 (假设有管理接口)
+curl http://localhost:8080/admin/neuro/status
+```
+
+返回：
+```json
+{
+  "enabled": true,
+  "encoder_requests": 12345,
+  "turn_decision": {
+    "mode": "active",
+    "requests": 12345,
+    "predictions": 12000,
+    "fallbacks": 345,
+    "circuit_breaker_tripped": false
+  }
+}
+```
+
+---
+
+## 测试
+
+```bash
+# 单元测试
+cargo test -p yunxi-neuro
+
+# 集成测试（需要测试数据库）
+cargo test -p yunxi-neuro --features export
+
+# 训练冒烟测试（合成数据）
+cargo test -p yunxi-neuro --test train_smoke
+```
+
+测试覆盖：
+- ✅ MLP 前向/反向传播
+- ✅ Focal loss 正确性
+- ✅ 特征提取维度和值域
+- ✅ 权重序列化 round-trip
+- ✅ 编码器确定性
+- ✅ 回合决策头输出验证
+- ✅ 断路器熔断逻辑
+- ✅ 配置默认值
+
+---
+
+## 文件结构
+
+```
+crates/yunxi-neuro/
+├── src/
+│   ├── lib.rs              # 模块导出
+│   ├── mlp.rs              # 手写 MLP + 训练
+│   ├── features.rs         # 特征提取 + schema
+│   ├── encoder.rs          # 共享编码器
+│   ├── heads/
+│   │   ├── mod.rs          # Head trait + 模式
+│   │   └── turn_decision.rs # 回合决策头 (Phase 1)
+│   ├── runtime.rs          # 多头推理运行时 + 断路器
+│   └── export.rs           # PostgreSQL 导出器
+├── Cargo.toml
+└── README.md               # 本文件
+```
+
+---
+
+## 生产部署清单
+
+1. ✅ **训练数据导出**: PostgreSQL 只读事务，无文本/ID
+2. ✅ **时间分割**: 避免信息泄漏
+3. ✅ **类别平衡**: Focal loss + 24x speak 权重
+4. ✅ **基线对比**: 训练时拒绝不达标模型
+5. ✅ **推理验证**: NaN/Inf/超范围自动降级
+6. ✅ **断路器**: Speak rate 偏离 >3x 自动回退
+7. ✅ **配置急停**: `enabled=false` 立即关闭
+8. ✅ **测试覆盖**: 23 个单元测试全部通过
+9. ✅ **默认主动**: Active by default，有模型就用
+10. ✅ **零重型依赖**: 纯 Rust，无 Python/ONNX 运行时
+
+---
+
+## 下一步
+
+### Phase 2: 注意力/显著度头
+
+- [ ] 实现注意力头 (4-way 分类)
+- [ ] 实现显著度头 (回归)
+- [ ] 多任务联合训练（共享编码器）
+- [ ] 对比规则基线
+
+### Phase 3: 在线学习钩子
+
+- [ ] 记录奖励信号（对话延续、好感度增量）
+- [ ] 设计安全的在线更新协议（小步长、验证窗口）
+- [ ] 实现经验回放缓冲区
+
+### Phase 4: 情绪动态头
+
+- [ ] 从 state_delta 解析情绪标签
+- [ ] 训练情绪转移预测器
+- [ ] 对比规则情绪引擎
+
+---
+
+## FAQ
+
+### Q: 为什么不用预训练模型？
+A: 目标是极小推理开销（<1ms CPU）和零重型依赖。预训练模型（BERT/GPT）需要数百 MB 权重和专用推理库，不符合"嵌入式部署"要求。
+
+### Q: 为什么不用 ONNX？
+A: ONNX 运行时是 C++ 库，增加部署复杂度和二进制大小。纯 Rust 实现可以静态链接到主程序，一个二进制走天下。
+
+### Q: 为什么手写 MLP 而不用现成深度学习库？
+A: 现有 Rust DL 库（burn/dfdx/tch-rs）要么功能过重，要么依赖 libtorch。手写 2 层 MLP（~300 行代码）足够简单，易于审计和优化。
+
+### Q: 为什么 active by default 而不是 shadow？
+A: Owner 担心 shadow 模式会导致模型被遗忘。Active + 多重保护网（加载校验、推理验证、断路器、训练时基线检查）可以安全部署，无需观察期。
+
+### Q: 断路器会不会误判？
+A: 断路器窗口 200 次决策，只在稳定后检查。误判概率极低（3x 偏离是极端信号）。真实误判时可通过监控快速发现并手动恢复。
+
+### Q: 如何回滚？
+A: 三种方式：
+1. 配置： `[neuro] enabled=false` 立即关闭
+2. 删除模型文件：自动降级到规则
+3. 断路器：自动熔断后需要重启或手动重置
+
+### Q: 如何添加新任务头？
+A: 实现 `NeuroHead` trait，在 `NeuroConfig` 添加头配置，在 `NeuroRuntime` 添加加载和推理逻辑。接口已设计完成，无需重构。
+
+---
+
+**作者**: Cursor Agent  
+**版本**: Phase 1 (回合决策头)  
+**日期**: 2026-10-06

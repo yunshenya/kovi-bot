@@ -690,6 +690,8 @@ mod tests {
                     action_results: 0,
                     // 这一条量的是反事实读数怎么写回那一行，与冲动处置无关。
                     expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
                 };
                 let target = turn("target");
                 let bystander = turn("bystander");
@@ -859,6 +861,8 @@ mod tests {
                     action_results: 0,
                     // 这一条量的是"读数回来得晚"那个重试窗口，与冲动处置无关。
                     expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
                 };
 
                 // 回放行**晚 300 毫秒**才到（重试间隔是 250 毫秒，所以第一次必然落空）。

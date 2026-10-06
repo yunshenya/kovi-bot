@@ -2097,6 +2097,7 @@ dependencies = [
  "url",
  "uuid",
  "yunxi-core",
+ "yunxi-neuro",
 ]
 
 [[package]]
@@ -4695,6 +4696,7 @@ dependencies = [
  "tokio",
  "uuid",
  "yunxi-core",
+ "yunxi-neuro",
 ]
 
 [[package]]
@@ -4711,7 +4713,20 @@ dependencies = [
  "tokenizers 0.23.2",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
+ "tracing",
  "uuid",
+]
+
+[[package]]
+name = "yunxi-neuro"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "yunxi-core",
 ]
 
 [[package]]

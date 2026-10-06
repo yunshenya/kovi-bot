@@ -247,6 +247,9 @@ pub struct CoreServices {
     /// Optional durable Mind retrieval shared by every host.
     pub mind_snapshot_provider: Option<Arc<dyn MindSnapshotProvider>>,
     pub model: Arc<dyn ModelBackend>,
+    /// Optional neural turn decision advisor (ML-based speak/silent override).
+    /// When None, Core uses pure rule-based decisions.
+    pub neuro_advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
 }
 
 impl std::fmt::Debug for CoreServices {
@@ -284,6 +287,7 @@ impl CoreServices {
             calibration: Arc::new(UnavailableCalibrationStore),
             mind_snapshot_provider: None,
             model,
+            neuro_advisor: None,
         }
     }
 
@@ -356,6 +360,16 @@ impl CoreServices {
     #[must_use]
     pub fn with_mind_snapshot_provider(mut self, provider: Arc<dyn MindSnapshotProvider>) -> Self {
         self.mind_snapshot_provider = Some(provider);
+        self
+    }
+
+    /// Install a neural turn decision advisor.
+    /// When present, the advisor is consulted in planned_report's speak/silent
+    /// decision point. The advisor may return None (model not loaded, circuit
+    /// breaker tripped, etc.), in which case Core uses the rule-based decision.
+    #[must_use]
+    pub fn with_neuro_advisor(mut self, advisor: Arc<dyn crate::TurnDecisionAdvisor>) -> Self {
+        self.neuro_advisor = Some(advisor);
         self
     }
 }
