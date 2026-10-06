@@ -13,15 +13,20 @@
 
 ## 测量结果 (实测)
 
-**训练**: 合成数据集 (8 训练 + 2 验证样本，200 epochs)
-- **模型文件大小**: 5,716 bytes (~5.6 KB)
-- **推理延迟**: ~21 ns/prediction (fallback overhead; 实际 MLP 推理预计 <1µs)
-- **训练输出**: Speak F1 = 1.000 (基线: 1.000)
-- **吞吐量**: 46.8M predictions/sec (单线程，fallback path)
+**训练**: 现实数据集 (200 训练 + 50 验证样本，18% speak rate, 300 epochs)
+- **模型文件大小**: 5,748 bytes (~5.6 KB)
+- **推理延迟 (loaded model)**:
+  - Median: **677 ns (0.677 µs)**
+  - Mean: 692 ns
+  - P95: 775 ns
+  - Throughput: **1.44M predictions/sec** (单线程)
+- **训练输出**: Speak F1 = 0.900 (基线 propensity >= 0.5: 1.000)
+  - 基线完美因为 propensity 在合成数据中完美分离 speak/silent
+  - 真实生产数据预期基线更低，模型有优化空间
 
 ```bash
 # 复现测量
-cargo run --release -p yunxi-neuro --bin latency
+cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml -- model.neuro.bin
 ```
 
 ## 架构：共享基底 + 任务头

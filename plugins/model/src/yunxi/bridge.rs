@@ -4648,6 +4648,10 @@ impl KoviCoreObserver<'_> {
         // **P0：把这一轮的决策落成回放数据。** 离线评估与表达头训练都吃这份语料，
         // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
         // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
+        //
+        // TODO(neuro): Shadow-mode prediction 可在此处调用 backend.predict_turn_neuro(replay)
+        // 记录与规则决策的差异。完整在线集成需在 Core 决策点注入，见 predict_turn_neuro
+        // 方法文档(plugins/model/src/yunxi/core_model.rs:5427)。
         if let Some(replay) = report.replay.as_ref()
             && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {

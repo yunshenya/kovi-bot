@@ -5,8 +5,8 @@ use std::path::Path;
 /// 完整模型文件格式（版本化，包含 encoder + heads + metadata）。
 ///
 /// 格式：
-/// - Magic: "NEURO001" (7 bytes)
-/// - Schema hash (32 bytes, SHA256 hex)
+/// - Magic: "NEURO001" (8 bytes)
+/// - Schema hash (64 bytes, SHA256 hex)
 /// - Encoder weights length (u32 LE, 4 bytes)
 /// - Encoder weights (variable length)
 /// - TurnDecisionHead weights length (u32 LE, 4 bytes)
@@ -27,9 +27,9 @@ pub fn save_complete_model(
     // Magic
     buffer.write_all(MAGIC)?;
 
-    // Schema hash (32 bytes hex, pad with spaces if shorter)
-    let hash_bytes = format!("{:32}", schema_hash);
-    buffer.write_all(&hash_bytes.as_bytes()[..32])?;
+    // Schema hash (64 bytes hex, pad with spaces if shorter)
+    let hash_bytes = format!("{:64}", schema_hash);
+    buffer.write_all(&hash_bytes.as_bytes()[..64])?;
 
     // Encoder weights
     let encoder_weights = encoder.serialize_weights();
@@ -57,14 +57,14 @@ pub fn load_complete_model(
     let mut cursor = std::io::Cursor::new(&data);
 
     // 验证 Magic
-    let mut magic = [0u8; 7];
+    let mut magic = [0u8; 8];
     cursor.read_exact(&mut magic)?;
-    if magic != MAGIC {
+    if magic != *MAGIC {
         return Err("Invalid model file magic".into());
     }
 
     // 验证 Schema hash
-    let mut hash_bytes = [0u8; 32];
+    let mut hash_bytes = [0u8; 64];
     cursor.read_exact(&mut hash_bytes)?;
     let file_hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
     if file_hash != expected_schema_hash {

@@ -12,3 +12,11 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+
+[[bench]]
+name = "latency"
+harness = false
+
+[[bench]]
+name = "loaded_latency"
+harness = false
