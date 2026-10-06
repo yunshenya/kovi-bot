@@ -49,12 +49,13 @@ mod runtime;
 pub mod export;
 
 pub use encoder::{SharedEncoder, EncoderConfig};
-pub use features::{FeatureSchema, TurnFeatures, extract_features_from_replay, FEATURE_SCHEMA_VERSION};
+pub use features::{FeatureSchema, TurnFeatures, extract_features_from_replay, FEATURE_SCHEMA_VERSION, TurnReplayRow};
 pub use heads::{
     NeuroHead, HeadMode, HeadMetrics,
     TurnDecisionHead, TurnDecisionOutput, TurnDecisionConfig, TurnDecision,
 };
-pub use mlp::{Mlp, TrainingConfig, FocalLossConfig};
+pub use heads::turn_decision::TurnSubtask;
+pub use mlp::{Mlp, TrainingConfig, FocalLossConfig, Rng};
 pub use runtime::{NeuroRuntime, NeuroConfig, HeadConfig};
 
 /// 模型文件的扩展名。

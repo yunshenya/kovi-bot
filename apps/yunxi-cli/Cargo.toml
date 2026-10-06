@@ -14,6 +14,9 @@ thiserror.workspace = true
 # (single-threaded) Tokio runtime instead of a hand-rolled spin loop.
 tokio.workspace = true
 yunxi-core.workspace = true
+yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro", features = ["export"] }
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]` lets the action-budget test observe

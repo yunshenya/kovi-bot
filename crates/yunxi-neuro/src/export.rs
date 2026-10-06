@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "export")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "export")]
-use sqlx_core::Row;
+use sqlx_core::row::Row;
+#[cfg(feature = "export")]
+use sqlx_core::executor::Executor;
 #[cfg(feature = "export")]
 use sqlx_postgres::PgPool;
 #[cfg(feature = "export")]
@@ -92,9 +94,7 @@ pub async fn export_to_jsonl<W: Write>(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     // 设置只读事务
     let mut tx = pool.begin().await?;
-    sqlx_core::query("SET TRANSACTION READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    tx.execute("SET TRANSACTION READ ONLY").await?;
     
     // 构造查询 (时间范围 + policy 前缀 + 限制)
     let mut query = String::from(
@@ -125,7 +125,7 @@ pub async fn export_to_jsonl<W: Write>(
         query.push_str(&format!(" LIMIT {}", limit));
     }
     
-    let rows = sqlx_core::query(&query).fetch_all(&mut *tx).await?;
+    let rows = tx.fetch_all(query.as_str()).await?;
     tx.commit().await?;
     
     let mut count = 0;
