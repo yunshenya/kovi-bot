@@ -13,6 +13,7 @@ use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
 use std::sync::Arc;
+use tracing::{info, warn};
 use uuid::Uuid;
 use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
@@ -556,7 +557,7 @@ impl PostgresMemoryStore {
     /// 静默早返回只能靠猜。
     pub(crate) async fn backfill_embeddings(&self) -> anyhow::Result<usize> {
         let Some(client) = EmbeddingClient::from_config() else {
-            eprintln!("[WARN] 记忆向量回填跳过：嵌入未启用或未配置端点");
+            warn!("记忆向量回填跳过：嵌入未启用或未配置端点");
             return Ok(0);
         };
         let batch = crate::config::get().memory().embedding_backfill_batch() as i64;
@@ -610,7 +611,7 @@ impl PostgresMemoryStore {
         let saved = self
             .save_memory_embeddings(&model, &items, &vectors)
             .await?;
-        println!("[INFO] 记忆向量回填 {saved} 条（模型 {model}）");
+        info!("记忆向量回填 {saved} 条（模型 {model}）");
         Ok(saved)
     }
 

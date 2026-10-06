@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tracing::info;
 use yunxi_core::{
     AgendaItemId, AgendaOperation, AgendaSource, AgendaSubject, AgendaUpdateProposal, Belief,
     BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
@@ -2798,7 +2799,7 @@ impl MindRuntime {
         proposal.belief_updates = updates;
         let applied = proposal.belief_updates.len();
         self.consolidate_retry(proposal).await?;
-        println!("[INFO] Yunxi Mind 形成立场候选 {applied} 条（深度反思，作用域 Global）");
+        info!("Yunxi Mind 形成立场候选 {applied} 条（深度反思，作用域 Global）");
         Ok(true)
     }
 

@@ -10,6 +10,7 @@
 //! "芸汐的照片"是自己的，就是这么来的。现在 Core 也注入 `persona`，两条链路共用一份。
 
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 /// 提示词配置结构体
 ///
@@ -78,7 +79,7 @@ impl Prompt {
             return Err(anyhow::anyhow!("私聊提示词太短，至少需要10个字符"));
         }
 
-        println!("[INFO] 提示配置验证通过");
+        info!("提示配置验证通过");
         Ok(())
     }
 }

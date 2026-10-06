@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use tracing::{error, info};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SensorState {
@@ -28,7 +29,7 @@ static SENSOR_STATES: LazyLock<Mutex<HashMap<String, SensorState>>> =
 pub(crate) async fn start_scheduler(_bot: Arc<kovi::RuntimeBot>) {
     let config = config::get().world_sensors().clone();
     if !config.enabled() {
-        println!("[INFO] World 传感器已关闭");
+        info!("World 传感器已关闭");
         return;
     }
     println!(
@@ -38,7 +39,7 @@ pub(crate) async fn start_scheduler(_bot: Arc<kovi::RuntimeBot>) {
     );
     loop {
         if let Err(error) = poll_all().await {
-            eprintln!("[ERROR] World 传感器轮询失败: {error}");
+            error!("World 传感器轮询失败: {error}");
         }
         kovi::tokio::time::sleep(Duration::from_secs(config.check_interval_secs())).await;
     }

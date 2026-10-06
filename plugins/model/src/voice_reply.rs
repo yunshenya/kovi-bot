@@ -17,6 +17,7 @@ use kovi::Message;
 use kovi::bot::message::Segment;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use tracing::warn;
 
 /// 单条语音的时长上限（秒）。超出部分会被截断，避免模型给出超长文本时发出几十秒的语音。
 const MAX_VOICE_SECONDS: usize = 60;
@@ -41,7 +42,7 @@ pub(crate) async fn build_voice_message(config: &QqVoiceConfig, text: &str) -> O
     ) {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("[WARN] 语音消息客户端创建失败，回退成文字: {error}");
+            warn!("语音消息客户端创建失败，回退成文字: {error}");
             return None;
         }
     };
@@ -49,7 +50,7 @@ pub(crate) async fn build_voice_message(config: &QqVoiceConfig, text: &str) -> O
     let mut stream = match client.synthesize(&spoken).await {
         Ok(stream) => stream,
         Err(error) => {
-            eprintln!("[WARN] 语音消息合成失败，回退成文字: {error}");
+            warn!("语音消息合成失败，回退成文字: {error}");
             return None;
         }
     };
@@ -67,13 +68,13 @@ pub(crate) async fn build_voice_message(config: &QqVoiceConfig, text: &str) -> O
             }
             Ok(None) => break,
             Err(error) => {
-                eprintln!("[WARN] 读取语音合成结果失败，回退成文字: {error}");
+                warn!("读取语音合成结果失败，回退成文字: {error}");
                 return None;
             }
         }
     }
     if pcm.is_empty() {
-        eprintln!("[WARN] 语音合成为空，回退成文字");
+        warn!("语音合成为空，回退成文字");
         return None;
     }
 
@@ -89,12 +90,12 @@ pub(crate) async fn build_voice_message(config: &QqVoiceConfig, text: &str) -> O
 fn write_staged_wav(config: &QqVoiceConfig, pcm: &[u8], sample_rate: u32) -> Option<PathBuf> {
     let dir = PathBuf::from(config.staging_dir());
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("[WARN] 无法创建语音暂存目录 {}: {error}", dir.display());
+        warn!("无法创建语音暂存目录 {}: {error}", dir.display());
         return None;
     }
     let path = dir.join(format!("voice-{}.wav", uuid::Uuid::new_v4()));
     if let Err(error) = std::fs::write(&path, pcm_to_wav(pcm, sample_rate)) {
-        eprintln!("[WARN] 写入语音文件失败 {}: {error}", path.display());
+        warn!("写入语音文件失败 {}: {error}", path.display());
         return None;
     }
     prune_staged_files(&dir, config.keep_files());
@@ -112,12 +113,12 @@ pub(crate) fn stage_audio_bytes(
 ) -> Option<PathBuf> {
     let dir = PathBuf::from(config.staging_dir());
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("[WARN] 无法创建音频暂存目录 {}: {error}", dir.display());
+        warn!("无法创建音频暂存目录 {}: {error}", dir.display());
         return None;
     }
     let path = dir.join(format!("{prefix}-{}.wav", uuid::Uuid::new_v4()));
     if let Err(error) = std::fs::write(&path, bytes) {
-        eprintln!("[WARN] 写入音频文件失败 {}: {error}", path.display());
+        warn!("写入音频文件失败 {}: {error}", path.display());
         return None;
     }
     prune_staged_files(&dir, config.keep_files());

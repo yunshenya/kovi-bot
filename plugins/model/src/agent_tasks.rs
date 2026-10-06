@@ -22,6 +22,7 @@ use sqlx_postgres::{PgPool, Postgres};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{error, info, warn};
 use yunxi_core::GoalState;
 
 const CLAIM_BATCH_SIZE: i64 = 16;
@@ -633,7 +634,7 @@ pub(crate) async fn record_group_message(
 pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
     let task_config = config::get().agent_tasks().clone();
     if !task_config.enabled() {
-        println!("[INFO] 跨群问答任务功能已关闭");
+        info!("跨群问答任务功能已关闭");
         return;
     }
     {
@@ -649,7 +650,7 @@ pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
     );
     loop {
         if let Err(error) = dispatch_due(&bot).await {
-            eprintln!("[ERROR] 跨群问答任务调度失败: {error}");
+            error!("跨群问答任务调度失败: {error}");
         }
         sleep(Duration::from_secs(task_config.poll_interval_secs())).await;
     }
@@ -940,7 +941,7 @@ async fn maintain_lease(task: ClaimedTask, lease_secs: u64) {
         .execute(match database_pool() {
             Ok(pool) => pool,
             Err(error) => {
-                eprintln!("[WARN] 跨群问答租约续期无连接池 (任务: {}): {}", task.id, error);
+                warn!("跨群问答租约续期无连接池 (任务: {}): {}", task.id, error);
                 continue;
             }
         })
@@ -948,7 +949,7 @@ async fn maintain_lease(task: ClaimedTask, lease_secs: u64) {
         match result {
             Ok(result) if result.rows_affected() == 1 => {}
             Ok(_) => break,
-            Err(error) => eprintln!("[WARN] 跨群问答租约续期失败 (任务: {}): {}", task.id, error),
+            Err(error) => warn!("跨群问答租约续期失败 (任务: {}): {}", task.id, error),
         }
     }
 }
@@ -1015,7 +1016,7 @@ async fn fail_task(task: &ClaimedTask, error: &str) {
         }
         Ok(_) => {}
         Err(database_error) => {
-            eprintln!("[ERROR] 标记跨群问答失败时出错 (任务: {}): {}", task.id, database_error);
+            error!("标记跨群问答失败时出错 (任务: {}): {}", task.id, database_error);
         }
     }
 }

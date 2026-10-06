@@ -26,6 +26,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::{error, info, warn};
 use url::{Host, Url};
 use yunxi_core::{
     EventPriority, MAX_MEMORY_IMPORTANCE, MEMORY_PROTECTED_IMPORTANCE, MemoryKind, PersonId,
@@ -527,7 +528,7 @@ fn push_call_tool_definitions(definitions: &mut Vec<ToolDefinition>) {
 pub(crate) async fn initialize() -> Result<()> {
     let tools_config = config::get().tools().clone();
     if !tools_config.enabled() {
-        println!("[INFO] 模型工具调用已关闭");
+        info!("模型工具调用已关闭");
         return Ok(());
     }
     let max_collect_minutes = config::get().agent_tasks().max_collect_minutes();
@@ -1169,7 +1170,7 @@ pub(crate) async fn initialize() -> Result<()> {
                 continue;
             }
             Err(_) => {
-                eprintln!("[ERROR] MCP 工具列表读取超时 (服务: {})", server.name());
+                error!("MCP 工具列表读取超时 (服务: {})", server.name());
                 continue;
             }
         };
@@ -1219,7 +1220,7 @@ pub(crate) async fn initialize() -> Result<()> {
     if TOOL_REGISTRY.set(registry).is_err() {
         println!("[WARN] 模型工具注册表已经初始化，忽略重复初始化");
     } else {
-        println!("[INFO] 模型工具注册表已就绪");
+        info!("模型工具注册表已就绪");
     }
     Ok(())
 }
@@ -2192,7 +2193,7 @@ async fn connect_mcp_server(server: &McpServerConfig) -> Option<McpClient> {
             None
         }
         Err(_) => {
-            eprintln!("[ERROR] MCP 服务初始化超时 (服务: {})", server.name());
+            error!("MCP 服务初始化超时 (服务: {})", server.name());
             None
         }
     }
@@ -3276,7 +3277,7 @@ async fn search_web(arguments: &Map<String, Value>, max_result_chars: usize) -> 
                 );
                 return Ok(result);
             }
-            Err(error) => eprintln!("[WARN] Brave Search 不可用，尝试网页搜索兜底: {error}"),
+            Err(error) => warn!("Brave Search 不可用，尝试网页搜索兜底: {error}"),
         }
     }
 
@@ -3289,7 +3290,7 @@ async fn search_web(arguments: &Map<String, Value>, max_result_chars: usize) -> 
             Ok(result)
         }
         Err(bing_error) => {
-            eprintln!("[WARN] Bing 搜索不可用，尝试 DuckDuckGo: {bing_error}");
+            warn!("Bing 搜索不可用，尝试 DuckDuckGo: {bing_error}");
             match search_duckduckgo(&query, limit, max_result_chars).await {
                 Ok(result) => {
                     println!(

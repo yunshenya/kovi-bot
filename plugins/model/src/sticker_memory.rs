@@ -14,6 +14,7 @@ use sqlx_core::query::query;
 use sqlx_core::row::Row;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tracing::{error, info, warn};
 
 const TEACH_COMMANDS: [&str; 2] = ["#教芸汐", "#教云汐"];
 const MAX_LABEL_CHARS: usize = 160;
@@ -277,7 +278,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
         .commit()
         .await
         .map_err(|error| anyhow!("提交表情包记忆迁移失败: {error}"))?;
-    println!("[INFO] PostgreSQL 表情包记忆库已就绪");
+    info!("PostgreSQL 表情包记忆库已就绪");
     compact_expired().await?;
     Ok(())
 }
@@ -848,7 +849,7 @@ pub(crate) async fn record_usage(
         let bot = Arc::clone(&bot);
         kovi::tokio::spawn(async move {
             if let Err(error) = maybe_generate_candidate(&sticker_key, scope, bot).await {
-                eprintln!("[ERROR] 生成表情包待确认候选失败: {}", error);
+                error!("生成表情包待确认候选失败: {}", error);
             }
         });
     }
@@ -1176,7 +1177,7 @@ async fn notify_candidate(
         .await
         .is_err()
     {
-        eprintln!("[WARN] 表情包候选通知管理员失败 (候选: {})", candidate_id);
+        warn!("表情包候选通知管理员失败 (候选: {})", candidate_id);
     }
 }
 

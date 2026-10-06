@@ -31,6 +31,7 @@ use session::caller_is_allowed;
 pub(crate) use session::deliver_typed_line;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::{error, info, warn};
 
 /// 同一类桥错误的最短重复日志间隔，避免桥长时间离线时刷日志。
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(300);
@@ -699,13 +700,13 @@ pub(crate) async fn request_outgoing_call(bot: &kovi::RuntimeBot, requester: i64
 pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
     let config = config::get().qq_call().clone();
     if !config.enabled() {
-        println!("[INFO] QQ 语音通话已关闭");
+        info!("QQ 语音通话已关闭");
         return;
     }
     let client = match BridgeClient::new(&config) {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("[ERROR] QQ 语音通话无法启动: {error}");
+            error!("QQ 语音通话无法启动: {error}");
             return;
         }
     };
@@ -805,7 +806,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                                 // 确认过：本次拨号之后桥没进过房，而这通已经结束 → 真的没人接。
                                 // 这正是"她主动打了但没接通，要不要改发消息"要报给 Core 的那条。
                                 Some(OutgoingDisposition::NotYetAnswered) => {
-                                    println!("[INFO] QQ 语音通话外呼无人接听: peer={dialed}");
+                                    info!("QQ 语音通话外呼无人接听: peer={dialed}");
                                     diagnostics::note_call_ended("外呼无人接听");
                                     record_core_call_ended(
                                         &state,
@@ -850,7 +851,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                     }
                     if let Some(room) = outgoing_room.take() {
                         // 接通了：从这一刻起由会话接管，她终于能在电话里说话。
-                        println!("[INFO] QQ 语音通话外呼已接通（进房 {room}）: peer={dialed}");
+                        info!("QQ 语音通话外呼已接通（进房 {room}）: peer={dialed}");
                         // 外呼同样要开一份通话摘要：会话收尾时把**真实时长**写进去，
                         // 否则报到 Core 的永远是"0 秒"（`finish_call` 只改已有记录）。
                         // 授权在拨号前已经查过，所以这里记 `true`。
@@ -876,7 +877,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                         )
                         .await
                         {
-                            eprintln!("[ERROR] QQ 语音通话异常结束: {error}");
+                            error!("QQ 语音通话异常结束: {error}");
                         }
                         // 会话结束就是这通结束：报一次（diagnostics 里有会话写的真实时长）。
                         record_core_call_ended(
@@ -924,7 +925,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                         // 否则会按未知来电处理并婉拒——等于自己拒接自己。
                         let mut effective = state.clone();
                         if let Some(dialed) = state.dialed_uin {
-                            println!("[INFO] QQ 语音通话是主动外呼（被叫 {dialed}）");
+                            info!("QQ 语音通话是主动外呼（被叫 {dialed}）");
                             effective.caller_uin = Some(dialed.to_string());
                             effective.caller_name = None;
                         }
@@ -941,7 +942,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                         )
                         .await
                         {
-                            eprintln!("[ERROR] QQ 语音通话异常结束: {error}");
+                            error!("QQ 语音通话异常结束: {error}");
                         }
                         continue;
                     }
@@ -955,7 +956,7 @@ pub(crate) async fn start_scheduler(bot: Arc<kovi::RuntimeBot>) {
                         .map(|at| now.duration_since(at) >= ERROR_LOG_INTERVAL)
                         .unwrap_or(true);
                 if should_log {
-                    eprintln!("[ERROR] QQ 语音通话无法读取桥状态: {message}");
+                    error!("QQ 语音通话无法读取桥状态: {message}");
                     last_error_at = Some(now);
                 }
                 last_error = Some(message);
@@ -1065,9 +1066,9 @@ async fn notify_missed_call(
     )
     .await;
     match result {
-        Ok(Ok(_)) => println!("[INFO] 漏接来电已私聊通知主管理员"),
-        Ok(Err(error)) => eprintln!("[WARN] 漏接来电通知发送失败: {error}"),
-        Err(_) => eprintln!("[WARN] 漏接来电通知发送超时"),
+        Ok(Ok(_)) => info!("漏接来电已私聊通知主管理员"),
+        Ok(Err(error)) => warn!("漏接来电通知发送失败: {error}"),
+        Err(_) => warn!("漏接来电通知发送超时"),
     }
 }
 
@@ -1122,10 +1123,10 @@ async fn report_phase_change(
         ),
         CallPhase::Connected => {
             diagnostics::mark_connected();
-            println!("[INFO] QQ 语音通话已进房: {label}（桥已接好音频设备）");
+            info!("QQ 语音通话已进房: {label}（桥已接好音频设备）");
         }
         CallPhase::Ending => {
-            println!("[INFO] QQ 语音通话正在挂断: {label}（桥已受理挂断请求，等待房间销毁）")
+            info!("QQ 语音通话正在挂断: {label}（桥已受理挂断请求，等待房间销毁）")
         }
         CallPhase::Ended => {
             match state.dialed_uin {
@@ -1133,11 +1134,11 @@ async fn report_phase_change(
                     // 兜底分支：外呼现在在调度器里就被接管了（它的相位不可用，见
                     // `OUTGOING_END_GRACE`），走不到这里。留着是为了让"带着 `dialedUin`
                     // 走到 `Ended`"仍然有个明确说法，而不是落进"来电没接住"。
-                    println!("[INFO] QQ 语音通话外呼已收尾: {label}");
+                    info!("QQ 语音通话外呼已收尾: {label}");
                     diagnostics::note_call_ended("外呼收尾");
                 }
                 None => {
-                    println!("[INFO] QQ 语音通话桥报告已挂断: {label}");
+                    info!("QQ 语音通话桥报告已挂断: {label}");
                     diagnostics::note_call_ended("桥报告已挂断");
                 }
             }
@@ -1148,7 +1149,7 @@ async fn report_phase_change(
         }
         CallPhase::Idle if previous.is_live() => {
             if diagnostics::last_call_connected() {
-                println!("[INFO] QQ 语音通话已结束: {label}");
+                info!("QQ 语音通话已结束: {label}");
                 diagnostics::note_call_ended("桥回到空闲");
             } else {
                 println!(
@@ -1160,7 +1161,7 @@ async fn report_phase_change(
             }
             record_core_call_ended(state, allowed, connected, traced).await;
         }
-        CallPhase::Error => eprintln!("[ERROR] QQ 语音通话桥报告错误阶段: {label}"),
+        CallPhase::Error => error!("QQ 语音通话桥报告错误阶段: {label}"),
         CallPhase::Unknown => eprintln!(
             "[WARN] QQ 语音通话桥上报了未知阶段 {}: {label}",
             phase_description(phase)
