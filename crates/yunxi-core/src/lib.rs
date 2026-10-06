@@ -103,6 +103,7 @@ pub mod memory_trace;
 pub mod mind;
 pub mod model;
 pub mod motivation;
+pub mod neuro_advisor;
 pub mod perception;
 pub mod platform;
 pub mod prediction;
@@ -284,6 +285,7 @@ pub use memory_trace::{
 };
 pub use mind::*;
 pub use model::*;
+pub use neuro_advisor::{TurnAdvice, TurnDecisionAdvisor};
 pub use prediction::{
     ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
     ObservedReality, PredictionCorrelation, PredictionDomain, PredictionError,
