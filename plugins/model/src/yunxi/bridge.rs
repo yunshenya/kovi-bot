@@ -1848,7 +1848,9 @@ impl CoreBridge {
         // Install neuro advisor: if the model has a NeuroRuntime, wrap it as an advisor.
         // When None or disabled, Core uses pure rule-based decisions.
         if let Some(ref neuro_runtime) = model.neuro_runtime {
-            services = services.with_neuro_advisor(Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>);
+            services = services.with_neuro_advisor(
+                Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>
+            );
         }
         Self::start_inner(
             store.clone(),

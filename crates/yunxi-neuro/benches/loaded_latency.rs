@@ -10,14 +10,14 @@ fn main() {
     let model_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "/tmp/neuro-realistic/model.neuro.bin".to_string());
-    
+
     // Skip if model file doesn't exist (e.g. in CI)
     if !std::path::Path::new(&model_path).exists() {
         eprintln!("[SKIP] Model file not found: {}", model_path);
         eprintln!("[SKIP] This benchmark requires a trained model file.");
         return;
     }
-    
+
     eprintln!("[INFO] Loading model from: {}", model_path);
 
     // Load the trained model

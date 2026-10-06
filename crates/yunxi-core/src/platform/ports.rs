@@ -368,10 +368,7 @@ impl CoreServices {
     /// decision point. The advisor may return None (model not loaded, circuit
     /// breaker tripped, etc.), in which case Core uses the rule-based decision.
     #[must_use]
-    pub fn with_neuro_advisor(
-        mut self,
-        advisor: Arc<dyn crate::TurnDecisionAdvisor>,
-    ) -> Self {
+    pub fn with_neuro_advisor(mut self, advisor: Arc<dyn crate::TurnDecisionAdvisor>) -> Self {
         self.neuro_advisor = Some(advisor);
         self
     }

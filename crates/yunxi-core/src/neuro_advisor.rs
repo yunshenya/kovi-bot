@@ -1,7 +1,7 @@
 //! Neural turn decision advisor trait.
 //!
 //! Provides ML-based speak/silent advice to complement or override rule-based
-//! turn classification. Injected as `Option<Arc<dyn TurnDecisionAdvisor>>` 
+//! turn classification. Injected as `Option<Arc<dyn TurnDecisionAdvisor>>`
 //! into Core runtime, allowing pure-rule operation when None.
 
 use crate::replay::TurnReplay;

@@ -39,7 +39,7 @@ impl TurnDecisionAdvisor for AlwaysSilentAdvisor {
 fn disabled_advisor_returns_none() {
     let advisor = DisabledAdvisor;
     let replay = create_test_replay("silent");
-    
+
     assert!(advisor.advise(&replay).is_none());
 }
 
@@ -47,8 +47,10 @@ fn disabled_advisor_returns_none() {
 fn always_speak_advisor_recommends_speak() {
     let advisor = AlwaysSpeakAdvisor;
     let replay = create_test_replay("silent");
-    
-    let advice = advisor.advise(&replay).expect("Advisor should return advice");
+
+    let advice = advisor
+        .advise(&replay)
+        .expect("Advisor should return advice");
     assert!(advice.should_speak);
     assert!(advice.speak_probability > 0.5);
 }
@@ -57,8 +59,10 @@ fn always_speak_advisor_recommends_speak() {
 fn always_silent_advisor_recommends_silent() {
     let advisor = AlwaysSilentAdvisor;
     let replay = create_test_replay("speak");
-    
-    let advice = advisor.advise(&replay).expect("Advisor should return advice");
+
+    let advice = advisor
+        .advise(&replay)
+        .expect("Advisor should return advice");
     assert!(!advice.should_speak);
     assert!(advice.speak_probability < 0.5);
 }
@@ -73,9 +77,11 @@ fn neuro_runtime_without_model_returns_none() {
     };
     let runtime = NeuroRuntime::new(config);
     let replay = create_test_replay("silent");
-    
-    assert!(runtime.advise(&replay).is_none(),
-        "Disabled runtime should return None");
+
+    assert!(
+        runtime.advise(&replay).is_none(),
+        "Disabled runtime should return None"
+    );
 }
 
 #[test]
@@ -89,15 +95,15 @@ fn neuro_runtime_implements_turn_decision_advisor() {
     };
     let runtime: Box<dyn TurnDecisionAdvisor> = Box::new(NeuroRuntime::new(config));
     let replay = create_test_replay("silent");
-    
+
     // Should return None when disabled, not panic
     assert!(runtime.advise(&replay).is_none());
 }
 
 /// Helper to create a minimal TurnReplay for testing.
 fn create_test_replay(chosen_action: &str) -> yunxi_core::TurnReplay {
-    use yunxi_core::replay::{TurnReplay, DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION};
-    
+    use yunxi_core::replay::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+
     TurnReplay {
         policy_version: REPLAY_POLICY_VERSION.to_owned(),
         propensity: DETERMINISTIC_PROPENSITY,
