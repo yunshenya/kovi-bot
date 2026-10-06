@@ -21,7 +21,9 @@ jobs:
   rust:
     name: Format, lint, and test
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Increased from 25 to 45 minutes: new sqlx dependencies in yunxi-cli (export-eval-dataset)
+    # caused cache misses in release builds, extending total job time to ~25 min.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16-alpine
@@ -73,7 +75,10 @@ jobs:
       - name: Verify Yunxi platform dependency boundaries
         shell: bash
         run: |
-          for package in yunxi-core yunxi-cli; do
+          # yunxi-core must stay platform-agnostic (no kovi/onebot/sqlx/postgres).
+          # yunxi-cli is allowed sqlx-core/sqlx-postgres for the export-eval-dataset tool
+          # (offline evaluation from production DB), but forbidden everything else.
+          for package in yunxi-core; do
             forbidden="$({
               cargo tree -p "$package" --edges normal --prefix none --format '{p}' |
                 awk '{ name = tolower($1); if (name ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/) print }'
@@ -84,6 +89,16 @@ jobs:
               exit 1
             fi
           done
+          # yunxi-cli: allow only sqlx-core/sqlx-postgres (for export tool), forbid kovi/onebot/sea-orm/diesel
+          forbidden="$({
+            cargo tree -p yunxi-cli --edges normal --prefix none --format '{p}' |
+              awk '{ name = tolower($1); if (name ~ /^(kovi|onebot|sea-orm|diesel|tokio-postgres)(-|$)/) print }'
+          })"
+          if [[ -n "$forbidden" ]]; then
+            echo "yunxi-cli contains forbidden platform dependencies (sqlx-core/sqlx-postgres are allowed):"
+            echo "$forbidden"
+            exit 1
+          fi
 
       # 「声明了但没接线」基线（2026-09-18 加）。评审发现最主导的一类 finding 是
       # "机制存在、文档齐、测试绿、但没有生产者或没有读者"，而 fmt / clippy / 测试

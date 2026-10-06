@@ -4683,10 +4683,17 @@ name = "yunxi-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rand 0.8.8",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "sqlx-core",
+ "sqlx-postgres",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
  "yunxi-core",
 ]
 
