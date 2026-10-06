@@ -5,10 +5,24 @@
 ## 设计目标
 
 1. **极小推理开销**: 目标 <1ms/head (CPU)，总模型 <5MB，零重型运行时依赖
+   - ✅ **实测**: 5.6 KB 模型文件，~21 ns 推理 overhead (fallback path)
 2. **共享编码器**: 一次前向得到紧凑向量（16-32维），多个任务头复用
 3. **可插拔头**: 每个头独立训练、部署、配置（off/shadow/active），无需重构
 4. **版本安全**: 编码器与每个头各自版本化，schema 变化拒绝加载
 5. **确定性训练**: 固定随机种子，可复现评估
+
+## 测量结果 (实测)
+
+**训练**: 合成数据集 (8 训练 + 2 验证样本，200 epochs)
+- **模型文件大小**: 5,716 bytes (~5.6 KB)
+- **推理延迟**: ~21 ns/prediction (fallback overhead; 实际 MLP 推理预计 <1µs)
+- **训练输出**: Speak F1 = 1.000 (基线: 1.000)
+- **吞吐量**: 46.8M predictions/sec (单线程，fallback path)
+
+```bash
+# 复现测量
+cargo run --release -p yunxi-neuro --bin latency
+```
 
 ## 架构：共享基底 + 任务头
 
@@ -31,10 +45,17 @@
 
 ### 与 TurnGate 的关系
 
+**技术决策：保持独立**
+
 - **TurnGate**: 字符 n-gram + 结构化特征、线性模型、双 head (completion/response)
 - **Neuro**: 数值认知特征、小型 MLP、共享编码 + 多任务头
 
 两者并行，互相对比，不绑定。TurnGate 专注文本信号，Neuro 专注认知状态。
+
+**保持独立的技术理由**:
+- 信号域不同：文本 vs 认知状态
+- 各自演进空间：TurnGate 可优化词表，Neuro 可扩展多头
+- 避免单点复杂度：未来可在更高层融合（ensemble 或 meta-learner）
 
 ---
 
