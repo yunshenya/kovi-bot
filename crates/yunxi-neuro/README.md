@@ -13,16 +13,18 @@
 
 ## 测量结果 (实测)
 
-**训练**: 现实数据集 (200 训练 + 50 验证样本，18% speak rate, 300 epochs)
+**训练**: less-separable synthetic (400 train + 120 val, seed 42 / val seed 99, 80 epochs)
+- Labels mix salience / attention / priority / state with ~12% flips; propensity is only a weak correlate (`generate_noisy_turn_rows`)
+- **Model Speak F1**: **0.682**
+- **Baseline (propensity >= 0.5) Speak F1**: **0.505**
+- Training CLI refuses to write a model that does not strictly beat this baseline unless `--force`
+- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests::noisy_synthetic_model_reports_f1_against_baseline -- --nocapture`
 - **模型文件大小**: 5,748 bytes (~5.6 KB)
 - **推理延迟 (loaded model)**:
   - Median: **677 ns (0.677 µs)**
   - Mean: 692 ns
   - P95: 775 ns
   - Throughput: **1.44M predictions/sec** (单线程)
-- **训练输出**: Speak F1 = 0.900 (基线 propensity >= 0.5: 1.000)
-  - 基线完美因为 propensity 在合成数据中完美分离 speak/silent
-  - 真实生产数据预期基线更低，模型有优化空间
 
 ```bash
 # 复现测量

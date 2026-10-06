@@ -503,4 +503,74 @@ mod tests {
         };
         assert!(!runtime.validate_output(&bad_bucket));
     }
+
+    fn runtime_with_loaded_models() -> NeuroRuntime {
+        use crate::{EncoderConfig, FeatureSchema, SharedEncoder, TurnDecisionConfig};
+
+        let schema = FeatureSchema::current();
+        NeuroRuntime {
+            config: NeuroConfig::default(),
+            encoder: Some(SharedEncoder::new(
+                schema.feature_count(),
+                EncoderConfig {
+                    hidden_size: 16,
+                    output_dim: 16,
+                },
+                7,
+            )),
+            turn_decision_head: Some(TurnDecisionHead::new(16, TurnDecisionConfig::default(), 8)),
+            metrics: NeuroMetrics::default(),
+            circuit_breaker: Mutex::new(CircuitBreaker::new(200, 0.04)),
+        }
+    }
+
+    fn test_replay() -> yunxi_core::TurnReplay {
+        use yunxi_core::replay::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
+        TurnReplay {
+            policy_version: REPLAY_POLICY_VERSION.to_owned(),
+            propensity: DETERMINISTIC_PROPENSITY,
+            action_set: vec!["silent".to_owned()],
+            chosen_action: "silent".to_owned(),
+            event_type: "message_received".to_owned(),
+            scope_kind: "conversation".to_owned(),
+            priority: "normal".to_owned(),
+            attention: "attend".to_owned(),
+            attention_reason: "direct_conversation".to_owned(),
+            salience: 50,
+            state_delta: "test_delta".to_owned(),
+            delivered: false,
+            action_results: 0,
+            expression_disposition: None,
+            decision_source: None,
+            decision_reason: None,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn disabled_config_advise_returns_none() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let mut config = NeuroConfig::default();
+        config.enabled = false;
+        let runtime = NeuroRuntime::new(config);
+        assert!(
+            runtime.advise(&test_replay()).is_none(),
+            "[model.neuro] enabled=false must fall back to rules"
+        );
+    }
+
+    #[test]
+    fn tripped_breaker_advise_returns_none() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let runtime = runtime_with_loaded_models();
+        assert!(
+            runtime.advise(&test_replay()).is_some(),
+            "loaded runtime should advise before the breaker trips"
+        );
+        runtime.circuit_breaker.lock().unwrap().tripped = true;
+        assert!(
+            runtime.advise(&test_replay()).is_none(),
+            "tripped circuit breaker must fall back to rules"
+        );
+    }
 }

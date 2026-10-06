@@ -245,8 +245,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("  Speak F1: {:.3}", baseline_metrics.f1);
 
     // 判断是否超过基线
-    let beats_baseline = metrics.f1 > baseline_metrics.f1;
-    if !beats_baseline && !args.force {
+    if !commit_allowed(metrics.f1, baseline_metrics.f1, args.force) {
         eprintln!(
             "[ERROR] 模型 F1 ({:.3}) 未超过基线 ({:.3})",
             metrics.f1, baseline_metrics.f1
@@ -255,7 +254,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Err("模型未达到基线要求".into());
     }
 
-    if !beats_baseline {
+    if metrics.f1 <= baseline_metrics.f1 {
         eprintln!("[WARN] 模型未超过基线，但使用 --force 强制写入");
     }
 
@@ -412,5 +411,185 @@ fn evaluate_baseline(data: &[ExportRow]) -> Metrics {
         recall,
         f1,
         accuracy,
+    }
+}
+
+/// Write only when the model strictly beats the propensity baseline, unless `--force`.
+fn commit_allowed(model_f1: f32, baseline_f1: f32, force: bool) -> bool {
+    model_f1 > baseline_f1 || force
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use yunxi_neuro::generate_noisy_turn_rows;
+
+    #[test]
+    fn commit_gate_refuses_model_that_does_not_beat_baseline() {
+        assert!(!commit_allowed(0.40, 0.50, false));
+        assert!(!commit_allowed(0.50, 0.50, false));
+        assert!(commit_allowed(0.51, 0.50, false));
+        assert!(commit_allowed(0.10, 0.90, true));
+    }
+
+    fn unique_path(label: &str, ext: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "yunxi-train-{label}-{}-{nanos}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn write_jsonl(path: &std::path::Path, rows: &[serde_json::Value]) {
+        let mut file = File::create(path).expect("create jsonl");
+        for row in rows {
+            writeln!(file, "{row}").expect("write jsonl");
+        }
+    }
+
+    fn perfect_propensity_rows(count: usize) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|i| {
+                let speak = i % 2 == 0;
+                serde_json::json!({
+                    "propensity": if speak { 0.9 } else { 0.1 },
+                    "salience": 50.0,
+                    "attention": "attend",
+                    "priority": "normal",
+                    "scope_kind": "conversation",
+                    "event_type": "message_received",
+                    "state_delta_lines": 0,
+                    "action_results": 0,
+                    "label_speak": speak,
+                    "label_delivered": speak,
+                })
+            })
+            .collect()
+    }
+
+    fn uncorrelated_train_rows(count: usize) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "propensity": (i % 10) as f32 / 10.0,
+                    "salience": (i % 80) as f32,
+                    "attention": if i % 2 == 0 { "attend" } else { "ignore" },
+                    "priority": "normal",
+                    "scope_kind": "conversation",
+                    "event_type": "message_received",
+                    "state_delta_lines": i % 3,
+                    "action_results": i % 2,
+                    "label_speak": i % 3 == 0,
+                    "label_delivered": i % 3 == 0,
+                })
+            })
+            .collect()
+    }
+
+    fn noisy_jsonl_rows(count: usize, seed: u64) -> Vec<serde_json::Value> {
+        generate_noisy_turn_rows(count, seed)
+            .into_iter()
+            .map(|row| {
+                let speak = row.delivered && row.chosen_action.contains("speak");
+                serde_json::json!({
+                    "propensity": row.propensity,
+                    "salience": row.salience as f32,
+                    "attention": row.attention,
+                    "priority": row.priority,
+                    "scope_kind": row.scope_kind,
+                    "event_type": row.event_type,
+                    "state_delta_lines": row.state_delta_lines,
+                    "action_results": row.action_results,
+                    "label_speak": speak,
+                    "label_delivered": row.delivered,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn train_refuses_to_write_when_model_does_not_beat_baseline() {
+        let train_path = unique_path("gate-train", "jsonl");
+        let val_path = unique_path("gate-val", "jsonl");
+        let output_path = unique_path("gate-model", "bin");
+        write_jsonl(&train_path, &uncorrelated_train_rows(80));
+        // Val labels are a perfect function of propensity, so baseline F1 = 1.0
+        // and a trained model cannot strictly beat it.
+        write_jsonl(&val_path, &perfect_propensity_rows(40));
+
+        let err = run(Args {
+            train_jsonl: train_path.clone(),
+            val_jsonl: val_path.clone(),
+            output: output_path.clone(),
+            seed: 42,
+            epochs: 3,
+            learning_rate: 0.01,
+            hidden_size: 8,
+            encoder_dim: 8,
+            force: false,
+        });
+        let _ = std::fs::remove_file(&train_path);
+        let _ = std::fs::remove_file(&val_path);
+        let existed = output_path.exists();
+        let _ = std::fs::remove_file(&output_path);
+
+        assert!(
+            err.is_err(),
+            "gate must refuse a non-beating model: {err:?}"
+        );
+        assert!(
+            !existed,
+            "model file must not be written without --force when below baseline"
+        );
+    }
+
+    #[test]
+    fn train_writes_below_baseline_with_force() {
+        let train_path = unique_path("force-train", "jsonl");
+        let val_path = unique_path("force-val", "jsonl");
+        let output_path = unique_path("force-model", "bin");
+        write_jsonl(&train_path, &uncorrelated_train_rows(80));
+        write_jsonl(&val_path, &perfect_propensity_rows(40));
+
+        let result = run(Args {
+            train_jsonl: train_path.clone(),
+            val_jsonl: val_path.clone(),
+            output: output_path.clone(),
+            seed: 42,
+            epochs: 3,
+            learning_rate: 0.01,
+            hidden_size: 8,
+            encoder_dim: 8,
+            force: true,
+        });
+        let existed = output_path.exists();
+        let _ = std::fs::remove_file(&train_path);
+        let _ = std::fs::remove_file(&val_path);
+        let _ = std::fs::remove_file(&output_path);
+
+        assert!(
+            result.is_ok(),
+            "--force must write even below baseline: {result:?}"
+        );
+        assert!(existed, "model file should exist after --force");
+    }
+
+    #[test]
+    fn noisy_synthetic_baseline_is_not_perfect() {
+        let rows = noisy_jsonl_rows(200, 42);
+        let parsed: Vec<ExportRow> = rows
+            .iter()
+            .map(|row| serde_json::from_value(row.clone()).expect("export row"))
+            .collect();
+        let baseline = evaluate_baseline(&parsed);
+        assert!(
+            baseline.f1 < 0.95,
+            "noisy synthetic data must not be trivially separable by propensity, F1={:.3}",
+            baseline.f1
+        );
     }
 }

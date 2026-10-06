@@ -2105,8 +2105,26 @@ mod tests {
         }
     }
 
+    /// Stands in for `[model.neuro] enabled = false`: the host does not inject an advisor.
+    struct DisabledConfigAdvisor;
+    impl crate::TurnDecisionAdvisor for DisabledConfigAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    /// Stands in for a NeuroRuntime whose circuit breaker has tripped.
+    struct TrippedBreakerAdvisor;
+    impl crate::TurnDecisionAdvisor for TrippedBreakerAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
     fn make_test_obs() -> crate::runtime::RuntimeObservation {
-        use crate::perception::attention::{AttentionDisposition, AttentionReason, AttentionResult};
+        use crate::perception::attention::{
+            AttentionDisposition, AttentionReason, AttentionResult,
+        };
         use crate::state::working::StateUpdate;
         crate::runtime::RuntimeObservation {
             event_id: crate::EventId::new(),
@@ -2151,7 +2169,41 @@ mod tests {
         let replay = report.replay.as_ref().unwrap();
         assert_eq!(replay.chosen_action, "silent");
         assert_eq!(replay.decision_source.as_deref(), Some("rules"));
-        assert_eq!(replay.decision_reason.as_deref(), Some("advisor_unavailable"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_disabled_config_uses_rules() {
+        // NeuroRuntime with enabled=false returns None from advise(); Core keeps rules.
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(DisabledConfigAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_tripped_breaker_uses_rules() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let advisor = Some(Arc::new(TrippedBreakerAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>);
+        let report = planned_report(obs, &plan, vec![], vec![], advisor);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
     }
 
     #[test]
@@ -2166,7 +2218,10 @@ mod tests {
         let replay = report.replay.as_ref().unwrap();
         assert_eq!(replay.chosen_action, "speak");
         assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
-        assert_eq!(replay.decision_reason.as_deref(), Some("advisor_overrode_silent"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_overrode_silent")
+        );
     }
 
     #[test]
@@ -2174,7 +2229,10 @@ mod tests {
         let conversation_id = ConversationId::new();
         let obs = make_test_obs();
         let mut plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
-        plan = plan.with_intent(CognitiveIntent::reply(conversation_id, MessageContent::text("test")));
+        plan = plan.with_intent(CognitiveIntent::reply(
+            conversation_id,
+            MessageContent::text("test"),
+        ));
         let actions = vec![ActionResult::Executed {
             receipt: crate::executive::arbiter::ActionReceipt {
                 action_id: None,
@@ -2195,7 +2253,10 @@ mod tests {
         let replay = report.replay.as_ref().unwrap();
         assert_eq!(replay.chosen_action, "silent");
         assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
-        assert_eq!(replay.decision_reason.as_deref(), Some("advisor_overrode_speak"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_overrode_speak")
+        );
     }
 
     #[test]
@@ -2230,6 +2291,9 @@ mod tests {
         let replay = report.replay.as_ref().unwrap();
         assert_eq!(replay.chosen_action, "initiative");
         assert_eq!(replay.decision_source.as_deref(), Some("rules"));
-        assert_eq!(replay.decision_reason.as_deref(), Some("non_speak_silent_action"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("non_speak_silent_action")
+        );
     }
 }
