@@ -5357,6 +5357,7 @@ pub(crate) struct KoviModelBackend {
     /// 启动时按 [model.neuro] 配置初始化；缺模型文件时为 None，此时回退到规则判据。
     /// 包含编码器、turn_decision 头、熔断器。
     /// 通过 predict_turn_neuro() 调用，完整集成待接线。
+    #[allow(dead_code)]
     neuro_runtime: Option<Arc<yunxi_neuro::NeuroRuntime>>,
 }
 
@@ -5430,26 +5431,30 @@ impl KoviModelBackend {
     ///
     /// TODO: Wire this into the actual decision flow at TurnReplay creation time.
     /// Currently initialized and callable but not yet integrated into live decisions.
+    #[allow(dead_code)]
     pub(crate) fn predict_turn_neuro(
         &self,
         replay: &yunxi_core::TurnReplay,
     ) -> Option<yunxi_neuro::TurnDecisionOutput> {
         let runtime = self.neuro_runtime.as_ref()?;
-
+        
         // Extract features from replay (align with export format)
+        // Note: state_delta is now a String (joined with "；"), count segments
+        let state_delta_lines = replay.state_delta.split('；').filter(|s| !s.is_empty()).count();
+        
         let features_row = yunxi_neuro::TurnReplayRow {
             propensity: replay.propensity,
-            salience: replay.salience,
-            attention: replay.attention.as_str().to_owned(),
-            priority: replay.priority.as_str().to_owned(),
-            scope_kind: replay.scope_kind.as_str().to_owned(),
+            salience: replay.salience.into(),
+            attention: replay.attention.clone(),
+            priority: replay.priority.clone(),
+            scope_kind: replay.scope_kind.clone(),
             event_type: replay.event_type.clone(),
-            state_delta_lines: replay.state_delta_lines.try_into().unwrap_or(i16::MAX),
-            action_results: replay.action_results.try_into().unwrap_or(i32::MAX),
+            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
+            action_results: replay.action_results.into(),
             chosen_action: replay.chosen_action.clone(),
             delivered: replay.delivered,
         };
-
+        
         let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
         runtime.predict_turn_decision(&turn_features.features)
     }

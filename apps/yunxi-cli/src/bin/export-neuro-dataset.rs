@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx_core::{row::Row, query::query};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -125,7 +125,7 @@ async fn main() {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[INFO] 连接数据库...");
-    let pool = sqlx::PgPool::connect(&args.database_url).await?;
+    let pool = sqlx_postgres::PgPool::connect(&args.database_url).await?;
 
     std::fs::create_dir_all(&args.output_dir)?;
 
@@ -167,7 +167,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn export_to_jsonl(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     policy_prefix: Option<&str>,
@@ -176,11 +176,11 @@ async fn export_to_jsonl(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     // 设置只读事务
     let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION READ ONLY")
+    query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
 
-    let mut query = String::from(
+    let mut sql = String::from(
         "SELECT 
             propensity, salience, attention, priority, scope_kind, event_type,
             state_delta_lines, action_results, chosen_action, delivered
@@ -189,23 +189,23 @@ async fn export_to_jsonl(
     );
 
     if policy_prefix.is_some() {
-        query.push_str(" AND policy_version LIKE $3");
+        sql.push_str(" AND policy_version LIKE $3");
     }
-    query.push_str(" ORDER BY replayed_at");
+    sql.push_str(" ORDER BY replayed_at");
     if let Some(n) = limit {
-        query.push_str(&format!(" LIMIT {n}"));
+        sql.push_str(&format!(" LIMIT {n}"));
     }
 
     let rows = if let Some(prefix) = policy_prefix {
         let pattern = format!("{prefix}%");
-        sqlx::query(&query)
+        query(&sql)
             .bind(start)
             .bind(end)
             .bind(pattern)
             .fetch_all(&mut *tx)
             .await?
     } else {
-        sqlx::query(&query)
+        query(&sql)
             .bind(start)
             .bind(end)
             .fetch_all(&mut *tx)

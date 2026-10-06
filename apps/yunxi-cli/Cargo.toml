@@ -12,11 +12,13 @@ thiserror.workspace = true
 tokio.workspace = true
 yunxi-core.workspace = true
 yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro" }
-# sqlx for export-neuro-dataset binary (boundary exception, default-features=false to avoid rsa)
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono"], optional = true }
+# DB access for export-neuro-dataset binary (boundary exception)
+# Use workspace sqlx-core + sqlx-postgres to avoid rsa vulnerability (RUSTSEC-2023-0071)
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
 
 [features]
-export-neuro = ["sqlx"]
+export-neuro = ["sqlx-core", "sqlx-postgres"]
 
 [[bin]]
 name = "export-neuro-dataset"
