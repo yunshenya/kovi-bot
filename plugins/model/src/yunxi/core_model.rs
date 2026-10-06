@@ -5356,6 +5356,7 @@ pub(crate) struct KoviModelBackend {
     ///
     /// 启动时按 [model.neuro] 配置初始化；缺模型文件时为 None，此时回退到规则判据。
     /// 包含编码器、turn_decision 头、熔断器。
+    #[allow(dead_code)] // TODO: Wire into actual decision flow
     neuro_runtime: Option<Arc<yunxi_neuro::NeuroRuntime>>,
 }
 

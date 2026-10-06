@@ -424,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn neuro_config_validates_mode() {
         let mut config = NeuroHeadConfig::default();
         config.mode = "invalid".to_owned();
@@ -431,6 +432,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn neuro_config_validates_thresholds() {
         let mut config = NeuroHeadConfig::default();
         config.speak_threshold = 1.5;

@@ -1,6 +1,6 @@
+use crate::heads::NeuroHead;
 use std::io::{Read, Write};
 use std::path::Path;
-use crate::heads::NeuroHead;
 
 /// 完整模型文件格式（版本化，包含 encoder + heads + metadata）。
 ///
@@ -13,7 +13,6 @@ use crate::heads::NeuroHead;
 /// - TurnDecisionHead weights (variable length)
 ///
 /// 未来扩展：添加更多头时，在末尾追加类似的 [length, weights] 块。
-
 const MAGIC: &[u8] = b"NEURO001";
 
 /// 序列化完整模型（encoder + turn_decision head）到文件。
@@ -30,7 +29,7 @@ pub fn save_complete_model(
 
     // Schema hash (32 bytes hex, pad with spaces if shorter)
     let hash_bytes = format!("{:32}", schema_hash);
-    buffer.write_all(hash_bytes[..32].as_bytes())?;
+    buffer.write_all(&hash_bytes.as_bytes()[..32])?;
 
     // Encoder weights
     let encoder_weights = encoder.serialize_weights();
@@ -52,7 +51,7 @@ pub fn load_complete_model(
     expected_schema_hash: &str,
     input_dim: usize,
     encoder_config: crate::EncoderConfig,
-    turn_decision_config: crate::TurnDecisionConfig,
+    _turn_decision_config: crate::TurnDecisionConfig,
 ) -> Result<(crate::SharedEncoder, crate::TurnDecisionHead), Box<dyn std::error::Error>> {
     let data = std::fs::read(path)?;
     let mut cursor = std::io::Cursor::new(&data);
@@ -60,7 +59,7 @@ pub fn load_complete_model(
     // 验证 Magic
     let mut magic = [0u8; 7];
     cursor.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    if magic != MAGIC {
         return Err("Invalid model file magic".into());
     }
 
@@ -89,11 +88,13 @@ pub fn load_complete_model(
     cursor.read_exact(&mut head_weights)?;
 
     // 反序列化
-    let encoder = crate::SharedEncoder::from_weights(input_dim, encoder_config.clone(), &encoder_weights)?;
+    let encoder =
+        crate::SharedEncoder::from_weights(input_dim, encoder_config.clone(), &encoder_weights)?;
     let turn_decision_head = crate::heads::TurnDecisionHead::deserialize_weights(
         &head_weights,
         encoder_config.output_dim,
-    ).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     Ok((encoder, turn_decision_head))
 }

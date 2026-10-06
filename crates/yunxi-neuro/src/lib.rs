@@ -29,7 +29,8 @@
 //! **与 TurnGate 的关系**:  
 //! - TurnGate: 字符 n-gram + 结构化特征、线性模型、双 head (completion/response)
 //! - Neuro: 数值认知特征、小型 MLP、共享编码 + 多任务头
-//! 两者并行，互相对比，不绑定。TurnGate 专注文本信号，Neuro 专注认知状态。
+//!
+//!   两者并行，互相对比，不绑定。TurnGate 专注文本信号，Neuro 专注认知状态。
 //!
 //! # 模块结构
 //!
@@ -38,6 +39,9 @@
 //! - `mlp`: 手写 MLP，前向 + 反向传播，focal loss 支持
 //! - `features`: 从回放账本/认知状态提取原始数值特征
 //! - `runtime`: 多头推理运行时，per-head shadow/active 路由
+
+#![allow(clippy::needless_range_loop)]
+#![allow(clippy::should_implement_trait)]
 
 mod encoder;
 mod features;
@@ -58,7 +62,7 @@ pub use heads::{
 };
 pub use mlp::{FocalLossConfig, Mlp, Rng, TrainingConfig};
 pub use runtime::{HeadConfig, NeuroConfig, NeuroRuntime};
-pub use serialization::{save_complete_model, load_complete_model};
+pub use serialization::{load_complete_model, save_complete_model};
 
 /// 模型文件的扩展名。
 pub const MODEL_FILE_EXT: &str = ".neuro.bin";

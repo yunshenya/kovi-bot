@@ -587,7 +587,7 @@ mod tests {
 
         // 反向传播更新
         let mut rng = Rng::new(888);
-        mlp.train_epoch(&[x.clone()], &[y], &config, &mut rng);
+        mlp.train_epoch(std::slice::from_ref(&x), &[y], &config, &mut rng);
 
         // 新损失应该下降（梯度方向正确）
         let (pred_after, _) = mlp.forward(&x);

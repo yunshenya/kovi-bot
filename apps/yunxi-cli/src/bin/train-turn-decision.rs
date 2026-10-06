@@ -114,8 +114,7 @@ fn main() {
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     use yunxi_neuro::{
         EncoderConfig, FeatureSchema, FocalLossConfig, SharedEncoder, TrainingConfig,
-        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, TurnReplayRow,
-        extract_features_from_replay,
+        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, extract_features_from_replay,
     };
 
     eprintln!("[INFO] 加载训练数据: {:?}", args.train_jsonl);
@@ -161,7 +160,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         hidden_size: args.hidden_size,
         output_dim: args.encoder_dim,
     };
-    let mut encoder = SharedEncoder::new(schema.feature_count(), encoder_config, args.seed);
+    let encoder = SharedEncoder::new(schema.feature_count(), encoder_config, args.seed);
 
     let turn_config = TurnDecisionConfig {
         hidden_size: args.hidden_size,
@@ -267,7 +266,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     yunxi_neuro::save_complete_model(&encoder, &head, &schema.schema_hash, &args.output)?;
-    
+
     let file_size = std::fs::metadata(&args.output)?.len();
 
     eprintln!("[SUCCESS] 训练完成");
@@ -281,9 +280,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn load_jsonl(
-    path: &std::path::Path,
-) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
+fn load_jsonl(path: &std::path::Path) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut rows = Vec::new();

@@ -9,20 +9,15 @@ use serde::{Deserialize, Serialize};
 /// 任务头运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum HeadMode {
     /// 完全关闭，不推理
     Off,
     /// 影子模式：推理但不改变行为，只记录分歧 (可用但非默认)
     Shadow,
     /// 主动模式：推理结果参与决策，规则兜底 (默认)
+    #[default]
     Active,
-}
-
-impl Default for HeadMode {
-    fn default() -> Self {
-        // Active by default: 有合法模型就用，靠多重保护网兜底而非 shadow 观察期
-        Self::Active
-    }
 }
 
 impl HeadMode {

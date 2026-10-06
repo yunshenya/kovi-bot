@@ -134,17 +134,15 @@ impl CircuitBreaker {
         let deviation = (actual_rate / self.expected_speak_rate.max(0.01)).abs();
         let all_silent = actual_speak_count == 0;
 
-        if deviation > 3.0 || (all_silent && self.expected_speak_rate > 0.02) {
-            if !self.tripped {
-                eprintln!(
-                    "[NEURO CIRCUIT BREAKER] Speak rate {:.1}% vs expected {:.1}% (window {}), \
+        if (deviation > 3.0 || (all_silent && self.expected_speak_rate > 0.02)) && !self.tripped {
+            eprintln!(
+                "[NEURO CIRCUIT BREAKER] Speak rate {:.1}% vs expected {:.1}% (window {}), \
                      auto-reverting to rules",
-                    actual_rate * 100.0,
-                    self.expected_speak_rate * 100.0,
-                    self.window_size
-                );
-                self.tripped = true;
-            }
+                actual_rate * 100.0,
+                self.expected_speak_rate * 100.0,
+                self.window_size
+            );
+            self.tripped = true;
         }
     }
 
@@ -274,7 +272,7 @@ impl NeuroRuntime {
         ];
 
         for &p in &probs {
-            if !p.is_finite() || p < 0.0 || p > 1.0 {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return false;
             }
         }
@@ -339,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn runtime_respects_global_enabled_flag() {
         let mut config = NeuroConfig::default();
         config.enabled = false;

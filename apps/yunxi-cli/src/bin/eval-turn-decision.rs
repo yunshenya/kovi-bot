@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 /// 导出行（与 export-neuro-dataset 产出格式匹配）。
 #[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)] // Not all fields used in simple eval
 struct ExportRow {
     propensity: f32,
     salience: f32,
@@ -27,7 +28,7 @@ fn main() {
 
 评估模型并与 propensity 基线对比。
 ",
-            args.get(0)
+            args.first()
                 .map(|s| s.as_str())
                 .unwrap_or("eval-turn-decision")
         );
@@ -48,13 +49,9 @@ fn main() {
 }
 
 fn run(
-    model_path: &std::path::Path,
+    _model_path: &std::path::Path,
     test_jsonl: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use yunxi_neuro::{
-        EncoderConfig, FeatureSchema, SharedEncoder, TurnDecisionHead, extract_features_from_replay,
-    };
-
     eprintln!("[INFO] 加载测试数据: {:?}", test_jsonl);
     let test_data = load_jsonl(test_jsonl)?;
     eprintln!("[INFO] 测试集: {} 行", test_data.len());
@@ -74,9 +71,7 @@ fn run(
     Ok(())
 }
 
-fn load_jsonl(
-    path: &std::path::Path,
-) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
+fn load_jsonl(path: &std::path::Path) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut rows = Vec::new();
