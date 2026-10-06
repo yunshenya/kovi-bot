@@ -135,6 +135,15 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 6] = [
     // 几类事件（`observe_only` / `ignore`）本来就占绝大多数，所以这一列的
     // 分母是"走到闸门的那些轮"，不是全部回合。
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS expression_disposition TEXT",
+    // **这一轮的决策来源**（规则 vs 神经顾问，PR #31 neuro advisor integration）。
+    //
+    // `NULL` = 没记录（老行，或该决策点未启用 advisor）；`"rules"` = 规则决策；
+    // `"neuro"` = 神经顾问覆写。用于评估神经顾问的实际影响覆盖率与分歧分析。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS decision_source TEXT",
+    // **决策来源的原因**（如 `"no_advisor"` / `"advisor_overrode_speak"` 等）。
+    //
+    // 与 `decision_source` 配对记录，提供可解释的决策路径。`NULL` = 没记录。
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS decision_reason TEXT",
 ];
 
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。
