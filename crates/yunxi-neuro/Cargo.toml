@@ -1,0 +1,23 @@
+[package]
+name = "yunxi-neuro"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+
+# PostgreSQL 用于导出器 (可选特性，二进制才需要)
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+export = ["sqlx-core", "sqlx-postgres", "tokio"]
+
+[dev-dependencies]
