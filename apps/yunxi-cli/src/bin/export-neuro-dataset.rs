@@ -4,8 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx_core::row::Row;
-use sqlx_postgres::PgPool;
+use sqlx::Row;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -107,7 +106,7 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = match parse_args() {
         Ok(args) => args,
@@ -125,14 +124,8 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    use sqlx_core::executor::Executor;
-    use sqlx_postgres::PgPoolOptions;
-
     eprintln!("[INFO] 连接数据库...");
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&args.database_url)
-        .await?;
+    let pool = sqlx::PgPool::connect(&args.database_url).await?;
 
     std::fs::create_dir_all(&args.output_dir)?;
 
@@ -174,7 +167,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn export_to_jsonl(
-    pool: &PgPool,
+    pool: &sqlx::PgPool,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     policy_prefix: Option<&str>,
@@ -183,7 +176,9 @@ async fn export_to_jsonl(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     // 设置只读事务
     let mut tx = pool.begin().await?;
-    tx.execute("SET TRANSACTION READ ONLY").await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
 
     let mut query = String::from(
         "SELECT 
@@ -203,15 +198,17 @@ async fn export_to_jsonl(
 
     let rows = if let Some(prefix) = policy_prefix {
         let pattern = format!("{prefix}%");
-        tx.fetch_all(
-            sqlx_core::query::query(&query)
-                .bind(start)
-                .bind(end)
-                .bind(pattern),
-        )
-        .await?
+        sqlx::query(&query)
+            .bind(start)
+            .bind(end)
+            .bind(pattern)
+            .fetch_all(&mut *tx)
+            .await?
     } else {
-        tx.fetch_all(sqlx_core::query::query(&query).bind(start).bind(end))
+        sqlx::query(&query)
+            .bind(start)
+            .bind(end)
+            .fetch_all(&mut *tx)
             .await?
     };
 
