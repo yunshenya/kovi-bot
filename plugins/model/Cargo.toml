@@ -34,3 +34,6 @@ yunxi-core.workspace = true
 axum = "0.8"
 toml_edit = "0.22"
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-log.workspace = true

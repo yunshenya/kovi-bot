@@ -22,6 +22,7 @@ use sqlx_postgres::{PgPool, PgRow, Postgres};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{error, info, warn};
 use yunxi_core::{EventPriority, ReminderDueEvent, WorldEventKind};
 
 const MAX_LIST_ITEMS: i64 = 20;
@@ -290,7 +291,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
 pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
     let reminder_config = config::get().reminders().clone();
     if !reminder_config.enabled() {
-        println!("[INFO] 持久化提醒功能已关闭");
+        info!("持久化提醒功能已关闭");
         return;
     }
 
@@ -300,7 +301,7 @@ pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
     );
     loop {
         if let Err(error) = dispatch_due(&bot).await {
-            eprintln!("[ERROR] 提醒调度失败: {error}");
+            error!("提醒调度失败: {error}");
         }
         maybe_cleanup_terminal_rows().await;
         sleep(Duration::from_secs(reminder_config.poll_interval_secs())).await;
@@ -392,7 +393,7 @@ async fn dispatch_due(bot: &RuntimeBot) -> Result<()> {
                 )
                 .await?;
                 if outcome == DeliveryFailure::Failed {
-                    eprintln!("[WARN] 提醒发送超时并停止重放 (任务: {})", reminder.id);
+                    warn!("提醒发送超时并停止重放 (任务: {})", reminder.id);
                     let notice = failure_notice_for_execution(
                         reminder.kind,
                         "消息发送超时，投递结果不确定且不会自动重放",
@@ -482,7 +483,7 @@ async fn send_failure_notice(bot: &RuntimeBot, reminder: &ClaimedReminder, conte
     .await;
     match result {
         Ok(Ok(_message_id)) => {
-            println!("[INFO] 定时任务失败说明已发送 (任务: {})", reminder.id);
+            info!("定时任务失败说明已发送 (任务: {})", reminder.id);
         }
         Ok(Err(error)) => {
             eprintln!(
@@ -490,7 +491,7 @@ async fn send_failure_notice(bot: &RuntimeBot, reminder: &ClaimedReminder, conte
                 reminder.id, error
             );
         }
-        Err(_) => eprintln!("[WARN] 定时任务失败说明发送超时 (任务: {})", reminder.id),
+        Err(_) => warn!("定时任务失败说明发送超时 (任务: {})", reminder.id),
     }
 }
 
@@ -622,7 +623,7 @@ async fn maybe_cleanup_terminal_rows() {
     if should_run
         && let Err(error) = cleanup_terminal_rows(config::get().memory().retention_days()).await
     {
-        eprintln!("[WARN] 过期提醒清理失败: {error}");
+        warn!("过期提醒清理失败: {error}");
     }
 }
 

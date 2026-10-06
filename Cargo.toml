@@ -16,6 +16,9 @@ kovi = { version = "0.12.7", default-features = false, features = ["logger", "pl
 reqwest = { version = "0.12.15", features = ["json", "rustls-tls"], default-features = false }
 chrono = { version = "0.4.41", features = ["serde"] }
 chrono-tz = "0.10.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-log = "0.2"
 candle-core = { version = "0.11.0", default-features = false }
 image = { version = "0.25.8", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }

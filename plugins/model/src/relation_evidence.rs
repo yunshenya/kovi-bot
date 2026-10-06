@@ -22,6 +22,7 @@ use crate::model::semantic::{crosses_reply_or_tool_protocol, internal_judgement_
 use crate::model::utils::params_model_without_reply_guidance;
 use crate::model::{BotMemory, Roles};
 use kovi::tokio::time::{Duration, timeout};
+use tracing::warn;
 
 /// 单次判定的超时。宁可这次没有证据，也不让后台任务堆积。
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -306,13 +307,13 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         return;
     };
     let Some(identity_store) = crate::yunxi::identity_store() else {
-        eprintln!("[WARN] 相处证据跳过：身份存储不可用 (用户: {user_id})");
+        warn!("相处证据跳过：身份存储不可用 (用户: {user_id})");
         return;
     };
     let targets = match identity_store.qq_person_domain_targets(user_id).await {
         Ok(targets) => targets,
         Err(error) => {
-            eprintln!("[WARN] 相处证据读取身份映射失败 (用户: {user_id}): {error}");
+            warn!("相处证据读取身份映射失败 (用户: {user_id}): {error}");
             return;
         }
     };
@@ -323,7 +324,7 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         return;
     };
     let Some(relations) = crate::yunxi::relation_store() else {
-        eprintln!("[WARN] 相处证据跳过：关系存储不可用 (用户: {user_id})");
+        warn!("相处证据跳过：关系存储不可用 (用户: {user_id})");
         return;
     };
     match relations
@@ -342,7 +343,7 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         Ok(None) => println!(
             "[RELATION] 相处证据跳过：该 person 还没有关系行 user={user_id} person={person_id} strength={strength:+.2}"
         ),
-        Err(error) => eprintln!("[WARN] 相处证据写入关系失败 (用户: {}): {}", user_id, error),
+        Err(error) => warn!("相处证据写入关系失败 (用户: {}): {}", user_id, error),
     }
 }
 
@@ -359,7 +360,7 @@ async fn record_group_evidence(group_id: i64, user_id: i64, judgement: RelationJ
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 群级降温证据写入失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("群级降温证据写入失败 (群组: {group_id}): {error}"),
     }
 }
 
@@ -376,7 +377,7 @@ async fn record_group_ambient_push_out(group_id: i64, user_id: i64) {
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 群级降温证据写入失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("群级降温证据写入失败 (群组: {group_id}): {error}"),
     }
 }
 

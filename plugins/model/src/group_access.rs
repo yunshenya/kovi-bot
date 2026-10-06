@@ -14,6 +14,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
+use tracing::{error, warn};
 
 const MAX_AUTHORIZED_GROUPS: usize = 4096;
 const MAX_AUTHORIZED_ADMINS: usize = 256;
@@ -198,7 +199,7 @@ pub(crate) async fn publish_caller_allowlist() {
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
         Err(error) => {
-            eprintln!("[WARN] 通话授权名单序列化失败: {error}");
+            warn!("通话授权名单序列化失败: {error}");
             return;
         }
     };
@@ -214,7 +215,7 @@ pub(crate) async fn publish_caller_allowlist() {
             callers.len(),
             path
         ),
-        Err(error) => eprintln!("[WARN] 通话授权名单写入桥失败 ({path}): {error}"),
+        Err(error) => warn!("通话授权名单写入桥失败 ({path}): {error}"),
     }
 }
 
@@ -334,7 +335,7 @@ pub(crate) async fn handle_command(
         AuthorizationCommand::FriendHelp => Ok(friend_command_help().to_string()),
     };
     Some(response.unwrap_or_else(|error| {
-        eprintln!("[ERROR] 授权命令执行失败: {}", error);
+        error!("授权命令执行失败: {}", error);
         format!("授权操作失败：{}", error)
     }))
 }
@@ -836,7 +837,7 @@ async fn is_main_admin(user_id: i64) -> Result<bool> {
 
 fn configured_groups(bot: &RuntimeBot, plugin_name: &str) -> BTreeSet<i64> {
     let Ok(plugins) = bot.get_plugin_info() else {
-        eprintln!("[ERROR] 读取 Kovi 插件信息失败，群聊白名单按空集合启动");
+        error!("读取 Kovi 插件信息失败，群聊白名单按空集合启动");
         return BTreeSet::new();
     };
     plugins
@@ -848,7 +849,7 @@ fn configured_groups(bot: &RuntimeBot, plugin_name: &str) -> BTreeSet<i64> {
 
 fn configured_friends(bot: &RuntimeBot, plugin_name: &str) -> BTreeSet<i64> {
     let Ok(plugins) = bot.get_plugin_info() else {
-        eprintln!("[ERROR] 读取 Kovi 插件信息失败，好友白名单按空集合启动");
+        error!("读取 Kovi 插件信息失败，好友白名单按空集合启动");
         return BTreeSet::new();
     };
     plugins

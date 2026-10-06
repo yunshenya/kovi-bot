@@ -21,6 +21,7 @@ use crate::vision::VisionImage;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 
 /// 一轮里最多执行多少个原生工具调用。
 ///
@@ -1348,7 +1349,7 @@ fn finish_reply_action_turn(content: String, outcome: ReplyActionOutcome) -> Rep
         ReplyActionOutcome::Absent => None,
         ReplyActionOutcome::Submitted(action) => Some(action),
         ReplyActionOutcome::Invalid(reason) => {
-            eprintln!("[WARN] reply_action 参数不可用，本轮按没有结构化动作处理 (原因: {reason})");
+            warn!("reply_action 参数不可用，本轮按没有结构化动作处理 (原因: {reason})");
             None
         }
     };

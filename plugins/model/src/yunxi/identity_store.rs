@@ -12,6 +12,7 @@ use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
 use std::collections::HashSet;
 use std::str::FromStr;
+use tracing::warn;
 use uuid::Uuid;
 use yunxi_core::{
     AffectState, ConversationId, ConversationKind, ConversationMember, ConversationMemberStore,
@@ -1204,7 +1205,7 @@ impl PostgresIdentityStore {
                 // 与 `save_world` 取同一把锁：否则"擦除已提交、快照还在路上"会让
                 // 刚删掉的人被整表重写写回来。
                 if let Err(error) = super::schema::lock_world_snapshot(&mut transaction).await {
-                    eprintln!("[WARN] 世界模型擦除无法取得快照锁，身份数据已删除: {error}");
+                    warn!("世界模型擦除无法取得快照锁，身份数据已删除: {error}");
                     return 0;
                 }
                 match super::world_model_store::PostgresWorldModelStore::delete_person_domain_rows(
@@ -1232,7 +1233,7 @@ impl PostgresIdentityStore {
                 }
             }
             Err(error) => {
-                eprintln!("[WARN] 世界模型擦除无法开启事务，身份数据已删除: {error}");
+                warn!("世界模型擦除无法开启事务，身份数据已删除: {error}");
                 return 0;
             }
         };

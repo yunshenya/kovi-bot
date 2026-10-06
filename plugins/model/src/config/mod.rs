@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
+use tracing::info;
 
 mod admin;
 mod agent_runs;
@@ -248,7 +249,7 @@ impl ModelConfig {
             ));
         }
 
-        println!("[INFO] 配置验证通过");
+        info!("配置验证通过");
         Ok(())
     }
 

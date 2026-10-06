@@ -20,6 +20,7 @@ use crate::group_access;
 use crate::yunxi::bot_state::BotPersonality;
 use kovi::{Message, RuntimeBot};
 use rand::RngExt;
+use tracing::error;
 
 /// 仅用于兼容旧模型输出；新回复必须通过回复协议的 `messages` 字段分段。
 pub(crate) const LEGACY_FOLLOW_UP_MARKER: &str = "[[NEXT_MESSAGE]]";
@@ -521,10 +522,10 @@ pub(crate) async fn execute_reply_plan(
                 }
                 match destination {
                     MessageDestination::Group(group_id) => {
-                        eprintln!("[ERROR] 群聊回复发送失败 (群组: {}): {:?}", group_id, error)
+                        error!("群聊回复发送失败 (群组: {}): {:?}", group_id, error)
                     }
                     MessageDestination::Private(user_id) => {
-                        eprintln!("[ERROR] 私聊回复发送失败 (用户: {}): {:?}", user_id, error)
+                        error!("私聊回复发送失败 (用户: {}): {:?}", user_id, error)
                     }
                 }
             }
@@ -607,10 +608,10 @@ pub(crate) async fn send_tracked_reply_text(
             }
             match destination {
                 MessageDestination::Group(group_id) => {
-                    eprintln!("[ERROR] 群聊回复发送失败 (群组: {}): {:?}", group_id, error)
+                    error!("群聊回复发送失败 (群组: {}): {:?}", group_id, error)
                 }
                 MessageDestination::Private(user_id) => {
-                    eprintln!("[ERROR] 私聊回复发送失败 (用户: {}): {:?}", user_id, error)
+                    error!("私聊回复发送失败 (用户: {}): {:?}", user_id, error)
                 }
             }
             false
