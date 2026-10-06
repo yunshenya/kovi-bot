@@ -9,14 +9,19 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-# Core enforces its action-execution budget with Tokio's timer and the Mind
-# snapshot budget already assumes a reactor, so this host drives Core on a real
-# (single-threaded) Tokio runtime instead of a hand-rolled spin loop.
 tokio.workspace = true
 yunxi-core.workspace = true
-yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro", features = ["export"] }
-sqlx-core.workspace = true
-sqlx-postgres.workspace = true
+yunxi-neuro = { version = "0.1.0", path = "../../crates/yunxi-neuro" }
+# sqlx deps only for export-neuro-dataset binary (boundary exception)
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
+
+[features]
+export-neuro = ["sqlx-core", "sqlx-postgres"]
+
+[[bin]]
+name = "export-neuro-dataset"
+required-features = ["export-neuro"]
 
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]` lets the action-budget test observe

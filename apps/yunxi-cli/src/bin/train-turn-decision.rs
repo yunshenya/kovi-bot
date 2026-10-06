@@ -6,6 +6,21 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+/// 导出行（与 export-neuro-dataset 产出格式匹配）。
+#[derive(Debug, serde::Deserialize)]
+struct ExportRow {
+    propensity: f32,
+    salience: f32,
+    attention: String,
+    priority: String,
+    scope_kind: String,
+    event_type: String,
+    state_delta_lines: i32,
+    action_results: i32,
+    label_speak: bool,
+    label_delivered: bool,
+}
+
 #[derive(Debug)]
 struct Args {
     train_jsonl: PathBuf,
@@ -97,11 +112,10 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    use yunxi_neuro::export::ExportRow;
     use yunxi_neuro::{
         EncoderConfig, FeatureSchema, FocalLossConfig, SharedEncoder, TrainingConfig,
-        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, extract_features_from_replay,
-        features::TurnReplayRow,
+        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, TurnReplayRow,
+        extract_features_from_replay,
     };
 
     eprintln!("[INFO] 加载训练数据: {:?}", args.train_jsonl);
@@ -179,7 +193,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     // 简化训练：只训练 speak 任务（其他任务需要额外标注）
     eprintln!("[INFO] 训练中...");
-    let mut rng = yunxi_neuro::mlp::Rng::new(args.seed);
+    let mut rng = yunxi_neuro::Rng::new(args.seed);
 
     // 先编码所有训练数据
     let x_train: Vec<Vec<f32>> = train_features
@@ -190,7 +204,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     for epoch in 0..training_config.epochs {
         let (loss, acc) = head.train_subtask(
-            yunxi_neuro::heads::turn_decision::TurnSubtask::Speak,
+            yunxi_neuro::TurnSubtask::Speak,
             &x_train,
             &y_train,
             &training_config,
@@ -269,7 +283,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
 fn load_jsonl(
     path: &std::path::Path,
-) -> Result<Vec<yunxi_neuro::export::ExportRow>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut rows = Vec::new();
@@ -279,7 +293,7 @@ fn load_jsonl(
         if line.trim().is_empty() {
             continue;
         }
-        let row: yunxi_neuro::export::ExportRow =
+        let row: ExportRow =
             serde_json::from_str(&line).map_err(|e| format!("解析第 {} 行失败: {}", i + 1, e))?;
         rows.push(row);
     }
@@ -287,10 +301,8 @@ fn load_jsonl(
     Ok(rows)
 }
 
-fn export_row_to_replay_row(
-    row: &yunxi_neuro::export::ExportRow,
-) -> yunxi_neuro::features::TurnReplayRow {
-    yunxi_neuro::features::TurnReplayRow {
+fn export_row_to_replay_row(row: &ExportRow) -> yunxi_neuro::TurnReplayRow {
+    yunxi_neuro::TurnReplayRow {
         propensity: row.propensity,
         salience: row.salience,
         attention: row.attention.clone(),
@@ -363,7 +375,7 @@ fn evaluate_speak(
     }
 }
 
-fn evaluate_baseline(data: &[yunxi_neuro::export::ExportRow]) -> Metrics {
+fn evaluate_baseline(data: &[ExportRow]) -> Metrics {
     let mut tp = 0;
     let mut fp = 0;
     let mut tn = 0;

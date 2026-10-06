@@ -97,6 +97,32 @@ impl NeuroConfig {
         self.turn_decision.validate()?;
         Ok(())
     }
+
+    /// 转换为 yunxi-neuro 运行时配置。
+    pub fn to_runtime_config(&self) -> yunxi_neuro::NeuroConfig {
+        let mut heads = std::collections::HashMap::new();
+        heads.insert(
+            "turn_decision".to_string(),
+            yunxi_neuro::HeadConfig {
+                mode: match self.turn_decision.mode.as_str() {
+                    "active" => yunxi_neuro::HeadMode::Active,
+                    "shadow" => yunxi_neuro::HeadMode::Shadow,
+                    _ => yunxi_neuro::HeadMode::Off,
+                },
+                model_file: self.turn_decision.model_file.clone(),
+                config: serde_json::json!({
+                    "speak_threshold": self.turn_decision.speak_threshold,
+                    "proactive_threshold": self.turn_decision.proactive_threshold,
+                }),
+            },
+        );
+
+        yunxi_neuro::NeuroConfig {
+            enabled: self.enabled,
+            model_dir: self.model_dir.clone(),
+            heads,
+        }
+    }
 }
 
 impl NeuroHeadConfig {

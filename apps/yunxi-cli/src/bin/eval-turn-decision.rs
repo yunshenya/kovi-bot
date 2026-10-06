@@ -4,6 +4,21 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+/// 导出行（与 export-neuro-dataset 产出格式匹配）。
+#[derive(Debug, serde::Deserialize)]
+struct ExportRow {
+    propensity: f32,
+    salience: f32,
+    attention: String,
+    priority: String,
+    scope_kind: String,
+    event_type: String,
+    state_delta_lines: i32,
+    action_results: i32,
+    label_speak: bool,
+    label_delivered: bool,
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 || args.contains(&"--help".to_string()) {
@@ -61,7 +76,7 @@ fn run(
 
 fn load_jsonl(
     path: &std::path::Path,
-) -> Result<Vec<yunxi_neuro::export::ExportRow>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut rows = Vec::new();
@@ -71,7 +86,7 @@ fn load_jsonl(
         if line.trim().is_empty() {
             continue;
         }
-        let row: yunxi_neuro::export::ExportRow =
+        let row: ExportRow =
             serde_json::from_str(&line).map_err(|e| format!("解析第 {} 行失败: {}", i + 1, e))?;
         rows.push(row);
     }
@@ -79,7 +94,7 @@ fn load_jsonl(
     Ok(rows)
 }
 
-fn evaluate_baseline(data: &[yunxi_neuro::export::ExportRow]) -> (f32, f32, f32) {
+fn evaluate_baseline(data: &[ExportRow]) -> (f32, f32, f32) {
     let mut tp = 0;
     let mut fp = 0;
     let mut fn_count = 0;

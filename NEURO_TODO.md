@@ -16,86 +16,86 @@
    - [x] eval-turn-decision.rs (basic evaluation vs baseline)
 
 3. **Tests**
-   - [x] 23 unit tests passing
+   - [x] 23 unit tests passing locally
    - [x] Gradient check test added
    - [x] MLP forward/backward correctness
    - [x] Circuit breaker logic
    - [x] Feature extraction
    - [x] Schema validation
 
-4. **Code Quality**
-   - [x] cargo fmt applied
-   - [ ] cargo clippy (needs fixing)
-   - [ ] cargo audit (needs checking)
+## 🚧 IN PROGRESS
+
+### Online Integration (50% done)
+- [x] Added neuro_runtime field to KoviModelBackend struct
+- [x] Initialization logic in constructor
+- [ ] **BLOCKING**: Config type mismatch - plugin defines its own NeuroConfig but should use yunxi-neuro::NeuroConfig
+  - Need to either: remove duplicate NeuroConfig from plugin OR add conversion method
+- [ ] Fix tracing import (not under kovi:: namespace)
+- [ ] Actually wire predict_turn_decision() calls into decision flow
+- [ ] Test that config consumers are satisfied (verify-* scripts)
 
 ## ❌ TODO (CRITICAL)
 
-### 1. Online Integration (MOST CRITICAL)
-**Status**: Not started
-**Location needed**: Where LLM decision_shadow / turn gating happens
+### 1. Fix Config Type Conflict (BLOCKING)
+**Problem**: plugins/model/src/config/cognitive_model.rs defines its own `NeuroConfig`, but yunxi-neuro also exports one.
+These are different types causing compilation errors.
 
-Files to investigate:
-- `plugins/model/src/yunxi/decision_shadow_ask.rs` - shadow decision calls
-- `plugins/model/src/model/coalesce.rs` - batch coalescing
-- `plugins/model/src/yunxi/mod.rs` - main yunxi module
+**Solution options**:
+1. Remove duplicate from plugin, use yunxi-neuro::NeuroConfig directly
+2. Add From/Into conversion between the two types
+3. Rename one to avoid conflict
 
-**What to do**:
-1. Initialize `NeuroRuntime` on plugin startup
-2. Wire `predict_turn_decision()` into decision flow
-3. Fallback to rules when model absent/fails
-4. Record metrics via circuit breaker
-5. Make config consumers exist (CI will fail without this)
+### 2. Complete Online Integration
+- Wire actual neuro predictions into decision flow
+- Test with/without model file present
+- Verify fallback behavior works
 
-### 2. Measured Numbers
-**Status**: Targets only, no measurements
+### 3. Model Serialization (incomplete)
+**Current**: Only head weights serialized in train CLI
+**Need**: encoder + head + metadata (schema hash, version) in a single file
 
-**Need**:
-- [ ] Real weight file size (train on synthetic, measure .neuro.bin)
-- [ ] Per-decision inference latency (bench test with criterion or simple timing)
-- [ ] Training metrics on synthetic data (even if simple XOR-like)
+### 4. Measured Numbers (not done)
+- [ ] Real weight file size (train on synthetic, measure bytes)
+- [ ] Per-decision inference latency (bench test or timing)
+- [ ] Training metrics on synthetic data
 
-### 3. Model Serialization
-**Status**: Incomplete
-
-**Current**: Only head weights serialized
-**Need**: encoder + head + metadata (schema hash, version)
-
-### 4. CI Fixes
-**Status**: Not checked
-
-**Todo**:
-- [ ] Run actual GitHub Actions (not just local)
-- [ ] Fix clippy warnings (`-D warnings`)
+### 5. CI Fixes (not checked)
+- [ ] Run actual GitHub Actions
+- [ ] Fix clippy warnings
 - [ ] Fix cargo audit issues
-- [ ] Fix cargo deny issues
 - [ ] Pass all verify-* scripts
-- [ ] Ensure config keys have consumers
 
-### 5. PR Description Update
-**Status**: Needs correction
+### 6. PR Description Update
+- [ ] Remove incorrect claim about owner request
+- [ ] Add technical reasoning for architecture
+- [ ] Add measured numbers
 
-**Fix**: Remove claim that "owner requested keeping neuro separate from TurnGate"
-**Add**: My own technical reasoning for keeping them separate
+## Current Blockers
 
-## Timeline Estimate
+1. **Type mismatch**: Two different NeuroConfig structs (plugin vs crate)
+2. **Tracing**: Wrong import path in initialization code
+3. **No actual inference calls**: Runtime initialized but never called
 
-- Online integration: 2-3 hours (finding the right place, wiring, testing)
-- Measurements: 1 hour (synthetic train + bench)
-- Model serialization: 1 hour (encoder+head+metadata format)
-- CI fixes: 1-2 hours (clippy, audit, verify scripts)
-- PR update: 15 minutes
+## Next Immediate Steps
 
-**Total remaining**: ~5-7 hours of focused work
+1. Fix NeuroConfig type conflict (either remove duplicate or add conversion)
+2. Fix tracing import
+3. Add actual neuro prediction call in decision flow
+4. Test that it compiles end-to-end
+5. Run local clippy/fmt/tests
+6. Run CI to see what fails
+7. Fix CI issues iteratively
+8. Add benchmarks for measurements
+9. Update PR description
 
-## Next Steps (Priority Order)
-
-1. **Online integration** - Makes config consumers exist, unblocks CI
-2. **Run CI** - See what actually fails
-3. **Fix CI issues** - clippy, audit, verify scripts
-4. **Measurements** - Train synthetic, measure size/latency
-5. **Update PR** - Correct description, add measured numbers
-
-## Current Branch
+## Branch
 `cursor/neuro-module-3ada`
 
-Last commit: e90bd88d "feat(neuro): 添加评估 CLI 和梯度检查测试"
+Last commit: 85c3d810 "wip(neuro): 开始在线集成到 KoviModelBackend"
+
+## Estimated Remaining Work
+- Config fix + integration complete: 1-2 hours
+- CI fixes: 1-2 hours  
+- Measurements: 1 hour
+- PR update: 15 min
+**Total: ~3-5 hours of focused work**

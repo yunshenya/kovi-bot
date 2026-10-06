@@ -5380,13 +5380,13 @@ impl KoviModelBackend {
         intrinsic: Arc<IntrinsicHostRuntime>,
     ) -> Arc<Self> {
         // 初始化 neuro runtime（模型文件缺失时自动降级到规则判据）
-        let config_neuro = config::get().model().neuro();
-        let neuro_runtime = if config_neuro.enabled() {
-            let runtime = yunxi_neuro::NeuroRuntime::new(config_neuro.clone());
+        let neuro_config = config::get().model().neuro().to_runtime_config();
+        let neuro_runtime = if neuro_config.enabled {
+            let runtime = yunxi_neuro::NeuroRuntime::new(neuro_config);
             if runtime.turn_decision_available() {
-                kovi::tracing::info!("neuro turn_decision head loaded");
+                kovi::log::info!("neuro turn_decision head loaded");
             } else {
-                kovi::tracing::warn!("neuro runtime created but no model loaded, using rule fallback");
+                kovi::log::warn!("neuro runtime created but no model loaded, using rule fallback");
             }
             Some(Arc::new(runtime))
         } else {

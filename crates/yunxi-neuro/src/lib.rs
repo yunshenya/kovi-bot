@@ -45,9 +45,6 @@ mod heads;
 mod mlp;
 mod runtime;
 
-#[cfg(feature = "export")]
-pub mod export;
-
 pub use encoder::{EncoderConfig, SharedEncoder};
 pub use features::{
     FEATURE_SCHEMA_VERSION, FeatureSchema, TurnFeatures, TurnReplayRow,
