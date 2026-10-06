@@ -5428,8 +5428,8 @@ impl KoviModelBackend {
     /// Returns None if neuro unavailable (model missing, circuit breaker tripped, etc.),
     /// caller should use rule-based decision.
     ///
-    /// TODO: Wire this into the actual decision flow at TurnReplay creation time.
-    /// Currently initialized and callable but not yet integrated into live decisions.
+    /// Now wired into Core via TurnDecisionAdvisor implementation in yunxi-neuro.
+    /// See crates/yunxi-core/src/platform/driver.rs planned_report() for integration.
     #[allow(dead_code)]
     pub(crate) fn predict_turn_neuro(
         &self,
