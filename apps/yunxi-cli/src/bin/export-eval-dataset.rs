@@ -9,8 +9,10 @@ use std::io::{BufWriter, Write as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx_core::query::query;
+use sqlx_core::query_scalar::query_scalar;
+use sqlx_core::row::Row;
+use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 /// 命令行参数
 struct Args {
@@ -165,14 +167,14 @@ impl Redactor {
 async fn fetch_dialogue_samples(
     pool: &PgPool,
     limit: Option<i64>,
-) -> Result<Vec<DialogueSample>, sqlx::Error> {
+) -> Result<Vec<DialogueSample>, sqlx_core::error::Error> {
     let limit_value = limit.unwrap_or(10000);
-    let query = "SELECT id, occurred_at, turn_id, purpose, policy_version, context, reply
-                 FROM yunxi_dialogue_samples
-                 ORDER BY occurred_at DESC
-                 LIMIT $1";
+    let sql = "SELECT id, occurred_at, turn_id, purpose, policy_version, context, reply
+               FROM yunxi_dialogue_samples
+               ORDER BY occurred_at DESC
+               LIMIT $1";
 
-    let rows = sqlx::query(query).bind(limit_value).fetch_all(pool).await?;
+    let rows = query(sql).bind(limit_value).fetch_all(pool).await?;
 
     let mut samples = Vec::new();
     for row in rows {
@@ -193,17 +195,17 @@ async fn fetch_dialogue_samples(
 async fn fetch_turn_replays(
     pool: &PgPool,
     limit: Option<i64>,
-) -> Result<Vec<TurnReplay>, sqlx::Error> {
+) -> Result<Vec<TurnReplay>, sqlx_core::error::Error> {
     let limit_value = limit.unwrap_or(10000);
-    let query = "SELECT id, occurred_at, policy_version, propensity, action_set, chosen_action,
-                        event_type, scope_kind, priority, attention, attention_reason, salience,
-                        delivered, model_consulted, shadow_decision, shadow_rule, recall_hits,
-                        expression_disposition, event_id
-                 FROM yunxi_turn_replays
-                 ORDER BY occurred_at DESC
-                 LIMIT $1";
+    let sql = "SELECT id, occurred_at, policy_version, propensity, action_set, chosen_action,
+                      event_type, scope_kind, priority, attention, attention_reason, salience,
+                      delivered, model_consulted, shadow_decision, shadow_rule, recall_hits,
+                      expression_disposition, event_id
+               FROM yunxi_turn_replays
+               ORDER BY occurred_at DESC
+               LIMIT $1";
 
-    let rows = sqlx::query(query).bind(limit_value).fetch_all(pool).await?;
+    let rows = query(sql).bind(limit_value).fetch_all(pool).await?;
 
     let mut replays = Vec::new();
     for row in rows {
@@ -276,7 +278,7 @@ fn get_redaction_key(ephemeral: bool) -> Result<Vec<u8>, Box<dyn std::error::Err
     let random_bytes: [u8; 32] = rand::random();
     let mut hasher = Sha256::new();
     hasher.update(b"ephemeral-key:");
-    hasher.update(&random_bytes);
+    hasher.update(random_bytes);
     Ok(hasher.finalize().to_vec())
 }
 
@@ -303,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     // Verify read-only mode is active
-    let read_only: bool = sqlx::query_scalar("SHOW default_transaction_read_only")
+    let read_only: bool = query_scalar("SHOW default_transaction_read_only")
         .fetch_one(&pool)
         .await?;
     if !read_only {

@@ -11,7 +11,8 @@ regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls", "chrono", "uuid"] }
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 thiserror.workspace = true
 # Core enforces its action-execution budget with Tokio's timer and the Mind
 # snapshot budget already assumes a reactor, so this host drives Core on a real
