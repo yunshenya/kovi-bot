@@ -21,7 +21,9 @@ jobs:
   rust:
     name: Format, lint, and test
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Increased from 25 to 45 minutes: new sqlx dependencies in yunxi-cli (export-eval-dataset)
+    # caused cache misses in release builds, extending total job time to ~25 min.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16-alpine
