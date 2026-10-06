@@ -17,6 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use tracing::warn;
 use url::Url;
 
 const MAX_VISION_IMAGES: usize = 4;
@@ -105,7 +106,7 @@ pub(crate) async fn set_pending_image_request_for_reply(
             store.delete(&suffix).await
         };
         if let Err(error) = result {
-            eprintln!("[WARN] Redis 图片请求状态同步失败: {}", error);
+            warn!("Redis 图片请求状态同步失败: {}", error);
         }
         if !is_current(reply_ticket).await {
             restore_pending_image_request(scope, previous).await;
@@ -119,7 +120,7 @@ pub(crate) async fn set_pending_image_request_for_reply(
                 Ok(())
             };
             if let Err(error) = compensation {
-                eprintln!("[WARN] Redis 过期图片请求状态补偿失败: {}", error);
+                warn!("Redis 过期图片请求状态补偿失败: {}", error);
             }
             return false;
         }
@@ -160,7 +161,7 @@ pub(crate) async fn consume_pending_image_request(
         if let Some(store) = redis_store::get().await
             && let Err(error) = store.delete(&pending_image_request_key(scope)).await
         {
-            eprintln!("[WARN] Redis 图片请求状态清理失败: {}", error);
+            warn!("Redis 图片请求状态清理失败: {}", error);
         }
         return is_current_request;
     }
@@ -171,7 +172,7 @@ pub(crate) async fn consume_pending_image_request(
     match store.take_text(&pending_image_request_key(scope)).await {
         Ok(value) => value.is_some(),
         Err(error) => {
-            eprintln!("[WARN] Redis 图片请求状态读取失败: {}", error);
+            warn!("Redis 图片请求状态读取失败: {}", error);
             false
         }
     }
@@ -197,7 +198,7 @@ pub(crate) async fn clear_group_pending_image_requests(group_id: i64) -> usize {
     if let Some(store) = redis_store::get().await {
         for scope in &scopes {
             if let Err(error) = store.delete(&pending_image_request_key(*scope)).await {
-                eprintln!("[WARN] Redis 群聊图片请求状态清理失败: {}", error);
+                warn!("Redis 群聊图片请求状态清理失败: {}", error);
             }
         }
     }
@@ -228,14 +229,14 @@ pub(crate) async fn clear_user_pending_image_requests(user_id: i64) -> usize {
             .delete(&pending_image_request_key(private_scope))
             .await
         {
-            eprintln!("[WARN] Redis 私聊图片请求状态清理失败: {}", error);
+            warn!("Redis 私聊图片请求状态清理失败: {}", error);
         }
         for scope in scopes
             .iter()
             .filter(|scope| matches!(scope, ImageRequestScope::Group { .. }))
         {
             if let Err(error) = store.delete(&pending_image_request_key(*scope)).await {
-                eprintln!("[WARN] Redis 群内用户图片请求状态清理失败: {}", error);
+                warn!("Redis 群内用户图片请求状态清理失败: {}", error);
             }
         }
     }

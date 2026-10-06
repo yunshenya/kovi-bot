@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::info;
 
 /// 模型设置写进这里（运行时覆盖配置），而不是发布目录里的主配置：
 /// 它跨发布保留，而且会被收紧到 0600。
@@ -232,7 +233,7 @@ pub(crate) async fn apply(
                 to_save.id = String::new();
             }
             let id = model_profiles::upsert(to_save)?;
-            println!("[INFO] 模型档案已保存: {label} (id={id})");
+            info!("模型档案已保存: {label} (id={id})");
             Some(id)
         }
         None => None,
@@ -275,7 +276,7 @@ pub(crate) async fn remove_profile(Path(id): Path<String>) -> Result<Json<Value>
     // 读一次当前配置：判定"正在用"的依据必须是这一刻生效的那份。
     let live = config::get();
     model_profiles::remove(&id, live.server_config())?;
-    println!("[INFO] 模型档案已删除: {id}");
+    info!("模型档案已删除: {id}");
     Ok(Json(json!({ "ok": true, "model": model_state()? })))
 }
 

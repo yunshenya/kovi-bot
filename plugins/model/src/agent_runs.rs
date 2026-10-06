@@ -21,6 +21,7 @@ use sqlx_postgres::{PgPool, Postgres};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{error, info, warn};
 
 const MAX_LIST_ITEMS: i64 = 20;
 const MAX_URL_CHARS: usize = 2_000;
@@ -233,18 +234,18 @@ pub(crate) async fn initialize_database() -> Result<()> {
 
 pub(crate) async fn start_scheduler(bot: Arc<RuntimeBot>) {
     if !config::get().agent_runs().enabled() {
-        println!("[INFO] Agent Run Runtime 已关闭");
+        info!("Agent Run Runtime 已关闭");
         return;
     }
-    println!("[INFO] Agent Run Runtime 已启动（事件唤醒 + 自适应恢复扫描）");
+    info!("Agent Run Runtime 已启动（事件唤醒 + 自适应恢复扫描）");
     loop {
         if let Err(error) = dispatch_due(Arc::clone(&bot)).await {
-            eprintln!("[ERROR] Agent Run 调度失败: {error}");
+            error!("Agent Run 调度失败: {error}");
         }
         let delay = match next_scheduler_delay().await {
             Ok(delay) => delay,
             Err(error) => {
-                eprintln!("[WARN] Agent Run 下一次唤醒时间读取失败: {error}");
+                warn!("Agent Run 下一次唤醒时间读取失败: {error}");
                 Duration::from_secs(config::get().agent_runs().recovery_scan_secs())
             }
         };
@@ -269,13 +270,13 @@ async fn dispatch_due(bot: Arc<RuntimeBot>) -> Result<()> {
         let bot = Arc::clone(&bot);
         workers.spawn(async move {
             if let Err(error) = process_claim(bot.as_ref(), run).await {
-                eprintln!("[ERROR] Agent Run 执行失败: {error}");
+                error!("Agent Run 执行失败: {error}");
             }
         });
     }
     while let Some(result) = workers.join_next().await {
         if let Err(error) = result {
-            eprintln!("[ERROR] Agent Run worker 异常退出: {error}");
+            error!("Agent Run worker 异常退出: {error}");
         }
     }
     Ok(())

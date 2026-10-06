@@ -51,6 +51,7 @@ use rand::RngExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 /// 当前配置的接续对话窗口（秒）。取有效值：窗口长于群聊回复间隔时按
 /// 回复间隔收口，否则一次可见回复之后窗口会一直敞开，未点名消息会
@@ -544,7 +545,7 @@ pub(crate) async fn group_message_event_after_ingress(
             return;
         }
         "#系统信息" => {
-            println!("[INFO] 群聊系统信息命令进入处理分支 (群组: {})", group_id);
+            info!("群聊系统信息命令进入处理分支 (群组: {})", group_id);
             if ConversationCoordinator::resolve_active_reply_for_direct_response(initial_admission)
                 .await
             {
@@ -572,7 +573,7 @@ pub(crate) async fn group_message_event_after_ingress(
             {
                 Ok(candidates) => format_candidate_list(&candidates),
                 Err(error) => {
-                    eprintln!("[ERROR] 读取群聊表情包候选失败: {}", error);
+                    error!("读取群聊表情包候选失败: {}", error);
                     "暂时读取不到待确认表情候选，请稍后再试。".to_string()
                 }
             },
@@ -585,7 +586,7 @@ pub(crate) async fn group_message_event_after_ingress(
                 Ok(true) => format!("已确认候选 {}，以后这个表情表示“{}”。", candidate_id, label),
                 Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                 Err(error) => {
-                    eprintln!("[ERROR] 确认群聊表情包候选失败: {}", error);
+                    error!("确认群聊表情包候选失败: {}", error);
                     "这次没能确认这个表情候选，请稍后再试。".to_string()
                 }
             },
@@ -596,7 +597,7 @@ pub(crate) async fn group_message_event_after_ingress(
                     Ok(true) => format!("已驳回候选 {}，近期不会重复提醒。", candidate_id),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 驳回群聊表情包候选失败: {}", error);
+                        error!("驳回群聊表情包候选失败: {}", error);
                         "这次没能驳回这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -614,7 +615,7 @@ pub(crate) async fn group_message_event_after_ingress(
                     Ok(true) => format!("已忽略候选 {}，{} 天内不会重复提醒。", candidate_id, days),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 忽略群聊表情包候选失败: {}", error);
+                        error!("忽略群聊表情包候选失败: {}", error);
                         "这次没能忽略这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -705,7 +706,7 @@ pub(crate) async fn group_message_event_after_ingress(
                         .await;
                     }
                     Err(error) => {
-                        eprintln!("[ERROR] 群聊保存表情包记忆失败: {}", error);
+                        error!("群聊保存表情包记忆失败: {}", error);
                         send_group_direct_response(
                             &bot,
                             group_id,
@@ -726,7 +727,7 @@ pub(crate) async fn group_message_event_after_ingress(
                 .await;
             }
             Err(error) => {
-                eprintln!("[ERROR] 群聊读取被引用表情失败: {}", error);
+                error!("群聊读取被引用表情失败: {}", error);
                 send_group_direct_response(
                     &bot,
                     group_id,
@@ -748,14 +749,14 @@ pub(crate) async fn group_message_event_after_ingress(
     let labels = match known_labels(&stickers, sticker_scope).await {
         Ok(labels) => labels,
         Err(error) => {
-            eprintln!("[ERROR] 群聊读取表情包记忆失败: {}", error);
+            error!("群聊读取表情包记忆失败: {}", error);
             Vec::new()
         }
     };
     let quoted = match quoted_message_context(&event.message, &bot, sticker_scope).await {
         Ok(quoted) => quoted,
         Err(error) => {
-            eprintln!("[ERROR] 群聊读取引用消息失败: {}", error);
+            error!("群聊读取引用消息失败: {}", error);
             None
         }
     };
@@ -836,7 +837,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && !pending_image_request
         && !addressed_to_bot
     {
-        println!("[INFO] 收到群聊纯图片状态，保持静默 (群组: {})", group_id);
+        info!("收到群聊纯图片状态，保持静默 (群组: {})", group_id);
         return;
     }
     let active_reply = is_active(reply_scope).await;
@@ -874,7 +875,7 @@ pub(crate) async fn group_message_event_after_ingress(
         match has_usage(&stickers, sticker_scope).await {
             Ok(used) => used,
             Err(error) => {
-                eprintln!("[ERROR] 群聊读取表情包使用记录失败: {}", error);
+                error!("群聊读取表情包使用记录失败: {}", error);
                 false
             }
         }
@@ -1032,7 +1033,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && model_message.trim().is_empty()
         && (!images.is_empty() || !stickers.is_empty())
     {
-        println!("[INFO] 收到群聊纯图片状态，保持静默 (群组: {})", group_id);
+        info!("收到群聊纯图片状态，保持静默 (群组: {})", group_id);
         return;
     }
     let model_message = if !images.is_empty() && !vision_requested && !intent_text.trim().is_empty()
@@ -1205,7 +1206,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1246,7 +1247,7 @@ pub(crate) async fn group_message_event_after_ingress(
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
     } else if continue_conversation && reply_budget_ok {
-        println!("[INFO] 群聊接续对话 (群组: {})", group_id);
+        info!("群聊接续对话 (群组: {})", group_id);
         if !stickers.is_empty()
             && let Err(error) = sticker_memory::record_usage(
                 &stickers,
@@ -1258,7 +1259,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1302,7 +1303,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && understanding.interjection_worthy
         && reply_budget_ok
     {
-        println!("[INFO] 群聊未点名接话 (群组: {})", group_id);
+        info!("群聊未点名接话 (群组: {})", group_id);
         if !stickers.is_empty()
             && let Err(error) = sticker_memory::record_usage(
                 &stickers,
@@ -1314,7 +1315,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1617,7 +1618,7 @@ async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {
     if let Some(store) = crate::yunxi::group_cooling_store()
         && let Err(error) = store.delete_group(group_id).await
     {
-        eprintln!("[WARN] 清除群级降温压力失败 (群组: {group_id}): {error}");
+        warn!("清除群级降温压力失败 (群组: {group_id}): {error}");
     }
 
     let core_erasure = match crate::yunxi::begin_qq_group_data_erasure(group_id).await {
@@ -1796,7 +1797,7 @@ async fn should_suppress_direct_trigger(group_id: i64, user_id: i64) -> bool {
         }
         Ok(_) => false,
         Err(error) => {
-            eprintln!("[WARN] Redis 直接点名限流失败，继续使用本地限流: {}", error);
+            warn!("Redis 直接点名限流失败，继续使用本地限流: {}", error);
             false
         }
     }
@@ -2555,7 +2556,7 @@ async fn drain_pending_window_messages_with(
         drained += 1;
         guard.note_progress();
 
-        println!("[INFO] 群聊开始处理排队窗口消息 (群组: {})", group_id);
+        info!("群聊开始处理排队窗口消息 (群组: {})", group_id);
         // 回合观测：从这一刻起，"做到哪一步"记进台账，卡住时日志与后台能指名道姓。
         // 用 task-local 传播而不是给链上十来个函数加参数（同 `llm_trace` 的用途标签）；
         // 这条链全程在同一个任务里，不跨 `spawn`。
@@ -2832,7 +2833,7 @@ async fn group_cooling_gate(group_id: i64) -> GroupCoolingVerdict {
         Ok(Some(state)) => Some(state.pressure),
         Ok(None) => Some(0.0),
         Err(error) => {
-            eprintln!("[WARN] 读取群级降温压力失败 (群组: {group_id}): {error}");
+            warn!("读取群级降温压力失败 (群组: {group_id}): {error}");
             None
         }
     };
@@ -2915,7 +2916,7 @@ async fn observe_group_cooling(
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 写入群级降温证据失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("写入群级降温证据失败 (群组: {group_id}): {error}"),
     }
 }
 
@@ -3184,7 +3185,7 @@ async fn update_group_profile(group_id: i64, user_id: i64, understanding: &Messa
         )
         .await
     {
-        eprintln!("[ERROR] 群印象记录失败 (群组: {group_id}): {error}");
+        error!("群印象记录失败 (群组: {group_id}): {error}");
     }
 }
 

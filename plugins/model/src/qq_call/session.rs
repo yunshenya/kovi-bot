@@ -30,6 +30,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 /// 待处理语音队列上限。回复链明显落后时丢弃最新片段而不是无限堆积。
 const JOB_QUEUE: usize = 8;
@@ -359,12 +360,12 @@ pub(super) async fn run(
     };
 
     match (caller, caller_name) {
-        (Some(caller), Some(name)) => println!("[INFO] QQ 语音通话已接通: {name}({caller})"),
-        (Some(caller), None) => println!("[INFO] QQ 语音通话已接通: {caller}"),
-        (None, _) => eprintln!("[WARN] QQ 来电未能解析出来电者 QQ 号，按不在白名单处理"),
+        (Some(caller), Some(name)) => info!("QQ 语音通话已接通: {name}({caller})"),
+        (Some(caller), None) => info!("QQ 语音通话已接通: {caller}"),
+        (None, _) => warn!("QQ 来电未能解析出来电者 QQ 号，按不在白名单处理"),
     }
     if !allowed {
-        println!("[INFO] 来电者不在通话授权名单，播报婉拒后结束本次通话会话");
+        info!("来电者不在通话授权名单，播报婉拒后结束本次通话会话");
     }
 
     let speech = Arc::new(SpeechClient::new(config)?);
@@ -429,7 +430,7 @@ pub(super) async fn run(
     if !opening.is_empty()
         && let Err(error) = job_tx.send(Job::Speak(opening)).await
     {
-        eprintln!("[ERROR] QQ 通话开场播报入队失败: {error}");
+        error!("QQ 通话开场播报入队失败: {error}");
     }
     if !allowed {
         // 婉拒已经排在回复链里，采集链立即收尾；回复链会把这句话播完再退出。
@@ -489,7 +490,7 @@ pub(super) async fn run(
                         SessionLiveness::IncomingPhase => {
                             if current.phase() != CallPhase::Connected {
                                 end_reason = EndTrigger::from_phase(current.phase());
-                                println!("[INFO] QQ 通话桥阶段变为 {}", current.phase().as_str());
+                                info!("QQ 通话桥阶段变为 {}", current.phase().as_str());
                                 break;
                             }
                         }
@@ -506,7 +507,7 @@ pub(super) async fn run(
                                 && super::outgoing_ended_after_grace(entered_at, ended)
                             {
                                 end_reason = EndTrigger::PeerHungUp;
-                                println!("[INFO] QQ 通话桥报告这通外呼已结束（endedAt={ended}）");
+                                info!("QQ 通话桥报告这通外呼已结束（endedAt={ended}）");
                                 break;
                             }
                         }
@@ -517,7 +518,7 @@ pub(super) async fn run(
                     // 单次抖动不足以结束通话；连续失败说明桥已经不在了。
                     if bridge_failures >= BRIDGE_FAILURE_LIMIT {
                         end_reason = EndTrigger::BridgeGone;
-                        eprintln!("[ERROR] QQ 通话桥连续不可用: {error}");
+                        error!("QQ 通话桥连续不可用: {error}");
                         break;
                     }
                 }
@@ -532,7 +533,7 @@ pub(super) async fn run(
                 }
                 Ok(Err(error)) => {
                     end_reason = EndTrigger::CaptureFailed;
-                    eprintln!("[ERROR] QQ 通话采集结束: {error}");
+                    error!("QQ 通话采集结束: {error}");
                     break;
                 }
                 Err(_) => {
@@ -559,7 +560,7 @@ pub(super) async fn run(
         // 第一次收到对端语音说明整条采集链路是通的；只报一次，避免刷日志。
         if !first_speech_seen && segmenter.recording() {
             first_speech_seen = true;
-            println!("[INFO] QQ 通话已收到对端语音，采集链路正常");
+            info!("QQ 通话已收到对端语音，采集链路正常");
         }
         if outcome.speech_started {
             // 对方插话：让回复链立刻停掉正在播放的 TTS。
@@ -571,7 +572,7 @@ pub(super) async fn run(
         {
             match error {
                 mpsc::error::TrySendError::Full(_) => {
-                    eprintln!("[WARN] QQ 通话语音队列已满，丢弃最新片段");
+                    warn!("QQ 通话语音队列已满，丢弃最新片段");
                 }
                 mpsc::error::TrySendError::Closed(_) => break,
             }
@@ -589,7 +590,7 @@ pub(super) async fn run(
         .await
         .is_err()
     {
-        eprintln!("[WARN] QQ 通话回复链未在限定时间内收尾");
+        warn!("QQ 通话回复链未在限定时间内收尾");
     }
     // 采集链结束后不再需要打断信号，回复链也已经停止。
     drop(interrupt_tx);
@@ -598,8 +599,8 @@ pub(super) async fn run(
     // 会话已经收尾（道别/婉拒也已经播完）：如果这通电话还在，就让桥真的挂断。
     if end_reason.needs_hangup() && config.hangup_enabled() {
         match client.hangup().await {
-            Ok(()) => println!("[INFO] 已请通话桥挂断这通电话（AVSDK Close）"),
-            Err(error) => eprintln!("[WARN] 请通话桥挂断失败: {error}"),
+            Ok(()) => info!("已请通话桥挂断这通电话（AVSDK Close）"),
+            Err(error) => warn!("请通话桥挂断失败: {error}"),
         }
     }
 
@@ -708,9 +709,9 @@ async fn respond(
                         },
                     ),
                     Ok(SpeakOutcome::Interrupted) => {
-                        println!("[INFO] QQ 通话开场白被插话打断");
+                        info!("QQ 通话开场白被插话打断");
                     }
-                    Err(error) => eprintln!("[ERROR] QQ 通话播报失败: {error}"),
+                    Err(error) => error!("QQ 通话播报失败: {error}"),
                 }
                 last_activity = Instant::now();
             }
@@ -723,11 +724,11 @@ async fn respond(
                     Ok(text) if counts_as_peer_activity(&text) => text.trim().to_owned(),
                     Ok(_) => continue,
                     Err(error) => {
-                        eprintln!("[ERROR] QQ 通话语音识别失败: {error}");
+                        error!("QQ 通话语音识别失败: {error}");
                         continue;
                     }
                 };
-                println!("[INFO] QQ 通话识别: {peer_text}");
+                info!("QQ 通话识别: {peer_text}");
                 idle_since_peer = 0;
                 // 对方这句话是不是在要求"一直说、不要停"？它决定下一次安静的含义。
                 monologue = wants_monologue(&peer_text);
@@ -759,7 +760,7 @@ async fn respond(
                 if text.is_empty() {
                     continue;
                 }
-                println!("[INFO] QQ 通话收到对端打字: {text}");
+                info!("QQ 通话收到对端打字: {text}");
                 idle_since_peer = 0;
                 // 打字也是"他说的话"：连讲要求（"你别停，继续说"）同样算数。
                 monologue = wants_monologue(&text);
@@ -786,7 +787,7 @@ async fn respond(
                     // 让位但**不消耗**主动出声次数，只把计时重新压后：他这句话说完
                     // 会走正常识别→回复，那才是她该出声的地方。
                     last_activity = Instant::now();
-                    println!("[INFO] QQ 通话主动出声：对方正在说话，这一轮不说了");
+                    info!("QQ 通话主动出声：对方正在说话，这一轮不说了");
                     continue;
                 }
                 let silent_secs = last_activity.elapsed().as_secs();
@@ -813,19 +814,19 @@ async fn respond(
                 )
                 .await;
                 let Some(reply) = turn.reply else {
-                    println!("[INFO] QQ 通话主动出声：这一轮没生成出可播报的内容");
+                    info!("QQ 通话主动出声：这一轮没生成出可播报的内容");
                     continue;
                 };
                 // 生成这一句要一两秒，对方完全可能在这期间开口——再确认一次。
                 if peer_is_speaking_now(&peer_voice_at, clock) || interrupts.try_recv().is_ok() {
-                    println!("[INFO] QQ 通话主动出声：生成期间对方开口了，这一句不说了");
+                    info!("QQ 通话主动出声：生成期间对方开口了，这一句不说了");
                     continue;
                 }
-                println!("[INFO] QQ 通话主动出声: {}", reply.text);
+                info!("QQ 通话主动出声: {}", reply.text);
                 if reply.wants_hangup {
                     // 主动出声这一路不给挂断权：对方只是没说话，不该因此被挂电话。
                     // 挂断只由对方明说、模型在她回应时判断、或通话到点触发。
-                    println!("[INFO] QQ 通话主动出声带了挂断标记，已忽略");
+                    info!("QQ 通话主动出声带了挂断标记，已忽略");
                 }
                 let facts = tool_facts(&turn.outcomes);
                 warn_on_unbacked_action_claim(&reply.text, &facts, &peer);
@@ -840,11 +841,11 @@ async fn respond(
                         },
                     ),
                     Ok(SpeakOutcome::Interrupted) => {
-                        println!("[INFO] QQ 通话主动出声被插话打断，不计入电话上下文");
+                        info!("QQ 通话主动出声被插话打断，不计入电话上下文");
                         keep_talking = false;
                     }
                     Err(error) => {
-                        eprintln!("[ERROR] QQ 通话主动出声播报失败: {error}");
+                        error!("QQ 通话主动出声播报失败: {error}");
                         keep_talking = false;
                     }
                 }
@@ -1046,7 +1047,7 @@ async fn handle_peer_turn(
 ) {
     if config.is_hangup_request(&peer_text) {
         // 对方说"挂了吧/先挂"：她回一句道别，然后结束会话并挂断电话。
-        println!("[INFO] QQ 通话对方要求挂断，播报道别后收尾");
+        info!("QQ 通话对方要求挂断，播报道别后收尾");
         push_turn(
             transcript,
             Turn {
@@ -1075,7 +1076,7 @@ async fn handle_peer_turn(
                     },
                 ),
                 Ok(Ok(SpeakOutcome::Interrupted)) => {}
-                Ok(Err(error)) => eprintln!("[ERROR] QQ 通话道别播报失败: {error}"),
+                Ok(Err(error)) => error!("QQ 通话道别播报失败: {error}"),
                 Err(_) => eprintln!(
                     "[WARN] QQ 通话道别播报超过 {} 秒，直接收尾挂断",
                     FAREWELL_SPEAK_TIMEOUT.as_secs()
@@ -1108,7 +1109,7 @@ async fn handle_peer_turn(
     let Some(reply) = turn.reply else {
         return;
     };
-    println!("[INFO] QQ 通话回复: {}", reply.text);
+    info!("QQ 通话回复: {}", reply.text);
     // 把这一轮真正执行过的工具钉进历史。跨轮丢失工具证据就是
     // "说了要发但一次没发"的根因，这里必须在她开口之后就写进去。
     let facts = tool_facts(&turn.outcomes);
@@ -1125,18 +1126,18 @@ async fn handle_peer_turn(
             },
         ),
         Ok(SpeakOutcome::Interrupted) => {
-            println!("[INFO] QQ 通话回复被插话打断，不计入电话上下文");
+            info!("QQ 通话回复被插话打断，不计入电话上下文");
             keep_talking = false;
         }
         Err(error) => {
-            eprintln!("[ERROR] QQ 通话播报失败: {error}");
+            error!("QQ 通话播报失败: {error}");
             keep_talking = false;
         }
     }
     if reply.wants_hangup {
         // 模型判断对方要结束通话了（识别文本可能"挂了吧"听成"过了吧"，
         // 关键词匹配不到，所以由她自己决定）：道别已经说完，收尾挂断。
-        println!("[INFO] QQ 通话模型判断该结束了，播报道别后收尾");
+        info!("QQ 通话模型判断该结束了，播报道别后收尾");
         request_end(end_signal, EndTrigger::ModelDecided);
     } else if keep_talking {
         // "一直说不要停"：不等对方开口，宿主立刻让她接着讲下一段。
@@ -1175,7 +1176,7 @@ async fn continue_monologue(
         }
         // 对方出声了就不再往下讲：连讲的前提是"他还在听"。
         if peer_is_speaking_now(peer_voice_at, clock) || interrupts.try_recv().is_ok() {
-            println!("[INFO] QQ 通话连讲：对方开口了，先停下听他说");
+            info!("QQ 通话连讲：对方开口了，先停下听他说");
             return true;
         }
         // 先换口气再开口：用的是和句间停顿同一个抽签函数，所以段界与句间听起来
@@ -1185,7 +1186,7 @@ async fn continue_monologue(
             kovi::tokio::time::sleep(pause).await;
             // 换气期间对方开口了就让他说，别把这一段的开头压在人家话上。
             if peer_is_speaking_now(peer_voice_at, clock) || interrupts.try_recv().is_ok() {
-                println!("[INFO] QQ 通话连讲：换气时对方开口了，先停下听他说");
+                info!("QQ 通话连讲：换气时对方开口了，先停下听他说");
                 return true;
             }
         }
@@ -1202,11 +1203,11 @@ async fn continue_monologue(
         )
         .await;
         let Some(reply) = turn.reply else {
-            println!("[INFO] QQ 通话连讲：这一轮没生成出内容，连讲结束");
+            info!("QQ 通话连讲：这一轮没生成出内容，连讲结束");
             return false;
         };
         let keep_talking = reply.wants_continue;
-        println!("[INFO] QQ 通话连讲第 {chunk} 段: {}", reply.text);
+        info!("QQ 通话连讲第 {chunk} 段: {}", reply.text);
         let facts = tool_facts(&turn.outcomes);
         warn_on_unbacked_action_claim(&reply.text, &facts, peer);
         match speak(speech, config, &reply.text, interrupts).await {
@@ -1219,11 +1220,11 @@ async fn continue_monologue(
                 },
             ),
             Ok(SpeakOutcome::Interrupted) => {
-                println!("[INFO] QQ 通话连讲被插话打断，不再接着讲");
+                info!("QQ 通话连讲被插话打断，不再接着讲");
                 return true;
             }
             Err(error) => {
-                eprintln!("[ERROR] QQ 通话连讲播报失败: {error}");
+                error!("QQ 通话连讲播报失败: {error}");
                 return false;
             }
         }
@@ -1718,7 +1719,7 @@ async fn generate_reply(
             return turn;
         }
         if is_model_error_response(&payload.content) {
-            eprintln!("[ERROR] QQ 通话模型返回错误载荷却带着工具调用，本轮不执行工具");
+            error!("QQ 通话模型返回错误载荷却带着工具调用，本轮不执行工具");
             turn.elapsed = started.elapsed();
             return turn;
         }
@@ -1956,7 +1957,7 @@ async fn run_tool_round(
                                 },
                             ),
                             Ok(SpeakOutcome::Interrupted) => {}
-                            Err(error) => eprintln!("[ERROR] QQ 通话填充语播报失败: {error}"),
+                            Err(error) => error!("QQ 通话填充语播报失败: {error}"),
                         }
                     }
                     // 试跑没有音频：只记下"本来会说这句"，报告里如实写出来。
@@ -2006,7 +2007,7 @@ async fn execute_tool_call(tools: &PhoneTools, call: &NativeToolCall) -> ToolOut
             .registry
             .available_for_allowance(&name, &tools.context, ToolAllowance::ReadOnly)
     {
-        println!("[INFO] QQ 通话自检：{name} 有副作用，只记录不执行");
+        info!("QQ 通话自检：{name} 有副作用，只记录不执行");
         return ToolOutcome {
             content: format!("（自检模式：已记录对 {name} 的调用，但没有真的执行）"),
             name,
@@ -2053,7 +2054,7 @@ fn summarize_tool_arguments(arguments: &serde_json::Map<String, Value>) -> Strin
 /// 把模型这一轮的正文收拾成可播报的一句回复。
 fn reply_from_response(content: &str, config: &QqCallConfig) -> Option<PhoneReply> {
     if is_model_error_response(content) {
-        eprintln!("[ERROR] QQ 通话模型调用失败，本轮不回复");
+        error!("QQ 通话模型调用失败，本轮不回复");
         return None;
     }
     let wants_hangup = wants_hangup(content);
@@ -2065,7 +2066,7 @@ fn reply_from_response(content: &str, config: &QqCallConfig) -> Option<PhoneRepl
             wants_continue,
         }),
         None => {
-            eprintln!("[WARN] QQ 通话模型返回了空回复或不可播报内容，本轮不回复");
+            warn!("QQ 通话模型返回了空回复或不可播报内容，本轮不回复");
             None
         }
     }
@@ -2557,7 +2558,7 @@ async fn archive_call(
     )
     .await
     {
-        eprintln!("[ERROR] QQ 通话记录写入 Core 记忆失败: {error}");
+        error!("QQ 通话记录写入 Core 记忆失败: {error}");
     }
     // legacy 那一份不再写：legacy 库正在退役，双写只会让那张表继续长。通话记录在
     // Core 的记忆里（上面那条），生产回复路径读的也是它。

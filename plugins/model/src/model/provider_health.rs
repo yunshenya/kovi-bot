@@ -27,6 +27,7 @@
 use chrono::{DateTime, Local};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tracing::info;
 
 /// 连续多少次终态失败才认定「供应商不可用」。
 ///
@@ -171,7 +172,7 @@ pub(crate) fn record_call_success() {
     state.suppressed = 0;
     drop(state);
     if recovered {
-        println!("[INFO] 模型供应商已恢复：此前连续失败 {failures} 次，现在一次成功调用已接上");
+        info!("模型供应商已恢复：此前连续失败 {failures} 次，现在一次成功调用已接上");
     }
 }
 

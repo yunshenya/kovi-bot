@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 use std::time::Duration;
+use tracing::warn;
 
 use crate::config;
 
@@ -24,7 +25,7 @@ static EMBED_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_else(|error| {
-            eprintln!("[WARN] 嵌入客户端构建失败，改用默认配置: {error}");
+            warn!("嵌入客户端构建失败，改用默认配置: {error}");
             reqwest::Client::new()
         })
 });

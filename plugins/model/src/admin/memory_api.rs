@@ -23,6 +23,7 @@ use sqlx_core::query::query;
 use sqlx_core::row::Row;
 use sqlx_postgres::{PgPool, PgRow};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use tracing::warn;
 use uuid::Uuid;
 
 /// 单次列表请求最多返回多少条。
@@ -1219,7 +1220,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
             Ok(row) => row,
             Err(error) => {
                 let reason = format!("统计 {} 失败: {error}", kind.table);
-                eprintln!("[WARN] 后台记忆统计降级: {reason}");
+                warn!("后台记忆统计降级: {reason}");
                 partial_errors.push(format!("{} 计数不可用", kind.label));
                 continue;
             }
@@ -1254,7 +1255,7 @@ pub(crate) async fn stats() -> Result<Json<Value>, ApiError> {
             }
             Err(error) => {
                 let reason = format!("统计 {} 的周窗口失败: {error}", kind.table);
-                eprintln!("[WARN] 后台记忆统计降级: {reason}");
+                warn!("后台记忆统计降级: {reason}");
                 partial_errors.push(format!("{} 本周用量不可用", kind.label));
             }
         }
@@ -1312,7 +1313,7 @@ async fn count_or_unavailable(
     match count_rows_detail(pool, table).await {
         Ok(count) => json!(count),
         Err(reason) => {
-            eprintln!("[WARN] 后台记忆统计降级: {reason}");
+            warn!("后台记忆统计降级: {reason}");
             partial_errors.push(format!("{label}计数不可用"));
             Value::Null
         }

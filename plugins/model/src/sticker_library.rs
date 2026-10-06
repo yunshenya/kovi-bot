@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use tracing::info;
 
 /// 认得的图片扩展名。NapCat 会把它们交给 QQ 上传，其余格式一律不收录。
 const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
@@ -279,7 +280,7 @@ pub(crate) fn delete_upload(name: &str) -> Result<(), StickerStoreError> {
         _ => StickerStoreError::Io(format!("删除素材失败 ({}): {error}", path.display())),
     })?;
     invalidate_index();
-    println!("[INFO] 表情包素材已删除: {}", path.display());
+    info!("表情包素材已删除: {}", path.display());
     Ok(())
 }
 

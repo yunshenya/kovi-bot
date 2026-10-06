@@ -4,6 +4,7 @@
 
 use crate::yunxi;
 use crate::yunxi::gag_store::{GagEntry, GagKind, GagScope};
+use tracing::warn;
 use uuid::Uuid;
 
 pub(crate) enum GagCommand {
@@ -38,7 +39,7 @@ pub(crate) fn parse_gag_command(text: &str) -> Option<GagCommand> {
 /// `None`——在她那边表现为"这条消息没被理"，既没有回执也没有日志。命令解析失败返回
 /// `None` 是对的（那不是命令），但"命令认得、只是没做成"必须说出来。
 fn ledger_unavailable(action: &str, error: &anyhow::Error) -> Option<String> {
-    eprintln!("[WARN] 账本{action}失败: {error}");
+    warn!("账本{action}失败: {error}");
     Some(
         "账本这会儿用不了（数据库那边出了点问题），这条我没处理成功，等会儿再跟我说一次吧～"
             .to_string(),

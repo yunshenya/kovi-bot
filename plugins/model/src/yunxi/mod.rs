@@ -92,6 +92,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tracing::{info, warn};
 use yunxi_core::{
     AffectState, ConversationId, IdentityStore, InterestId, InterestStore, MemoryStore,
     MindDataErasure, MindScope, MindSource, OpenLoopStore, PersonId, RelationState,
@@ -251,11 +252,11 @@ pub(crate) async fn initialize_database() -> Result<()> {
     // 回合回放账本（P0）：只建表，没有 store 单例——它只追加与按时间清理。
     if let Err(error) = replay_store::initialize_schema(&pool).await {
         // 建表失败不该拦住启动：回放是旁路采集，聊天本身不依赖它。
-        eprintln!("[WARN] 回合回放账本初始化失败，本轮的决策数据不会落库: {error}");
+        warn!("回合回放账本初始化失败，本轮的决策数据不会落库: {error}");
     }
     // 上线请求审计（P0 第三件）：同样只建表。
     if let Err(error) = wire_audit::initialize_schema(&pool).await {
-        eprintln!("[WARN] 上线请求审计表初始化失败，请求指纹不会留档: {error}");
+        warn!("上线请求审计表初始化失败，请求指纹不会留档: {error}");
     }
     // 对话语料（第 2 步）：目前**只有建表与擦除**，写入函数在擦除用例通过之后才进来
     // （顺序理由见 `dialogue_store` 的模块文档）。建表失败要挡住启动：
@@ -264,17 +265,17 @@ pub(crate) async fn initialize_database() -> Result<()> {
     // 带版本资产（第 6 步第一块 / §7.4）：**只建表**。两处关键：
     // 「同一名字只有一个生效版本」由**部分唯一索引**保证（不是应用层判断），审计表只追加。
     if let Err(error) = asset_store::initialize_schema(&pool).await {
-        eprintln!("[WARN] 资产版本表初始化失败，资产切换与回滚没有落点: {error}");
+        warn!("资产版本表初始化失败，资产切换与回滚没有落点: {error}");
     }
     // 任务条目（第 5 步的第一块）：**只建表**。登记路径（人批准 + 挂验证器）还没进来，
     // 所以这一块现在只提供"读"：有几条在跑、都长什么样（见 idle tick 的那行读数）。
     if let Err(error) = task_entry_store::initialize_schema(&pool).await {
-        eprintln!("[WARN] 任务条目表初始化失败，第 5 步的条目读数为空: {error}");
+        warn!("任务条目表初始化失败，第 5 步的条目读数为空: {error}");
     }
     // 验证器判定账本（P0 第四件）：同样只建表，且**没有保留期**——
     // 它记的是"门禁本身还成不成立"，删掉就看不出无声失效。
     if let Err(error) = verifier_store::initialize_schema(&pool).await {
-        eprintln!("[WARN] 验证器判定账本初始化失败，门禁判定不会留档: {error}");
+        warn!("验证器判定账本初始化失败，门禁判定不会留档: {error}");
     }
     if MEMORY_TRACE_STORE.get().is_none() {
         let store = Arc::new(PostgresMemoryTraceStore::new(pool.clone()));
@@ -2133,7 +2134,7 @@ pub(crate) async fn delete_qq_person_domain_data(self_id: i64, user_id: i64) -> 
         Ok(targets) if !targets.qq_user_ids.is_empty() => targets.qq_user_ids,
         Ok(_) => vec![user_id],
         Err(error) => {
-            eprintln!("[WARN] 读取 QQ 别名失败，账本只按当前号清理 (用户: {user_id}): {error}");
+            warn!("读取 QQ 别名失败，账本只按当前号清理 (用户: {user_id}): {error}");
             vec![user_id]
         }
     };
@@ -2180,11 +2181,11 @@ async fn delete_gag_entries_for_person(
             .await
         {
             Ok(rows) => deleted = deleted.saturating_add(rows),
-            Err(error) => eprintln!("[WARN] 删除账本条目失败 (scope: {key}): {error}"),
+            Err(error) => warn!("删除账本条目失败 (scope: {key}): {error}"),
         }
     }
     if deleted > 0 {
-        println!("[INFO] 已删除账本条目 {deleted} 条 (用户: {user_id})");
+        info!("已删除账本条目 {deleted} 条 (用户: {user_id})");
     }
     deleted
 }
@@ -2200,10 +2201,10 @@ async fn delete_relation_notes_for_person(user_id: i64, external_identity: &str)
     let keys = relation_note_erasure_keys(user_id, external_identity);
     match store.delete_targets(&keys).await {
         Ok(deleted) if deleted > 0 => {
-            println!("[INFO] 已删除相处结论 {deleted} 条 (用户: {user_id})");
+            info!("已删除相处结论 {deleted} 条 (用户: {user_id})");
         }
         Ok(_) => {}
-        Err(error) => eprintln!("[WARN] 删除相处结论失败 (用户: {user_id}): {error}"),
+        Err(error) => warn!("删除相处结论失败 (用户: {user_id}): {error}"),
     }
 }
 
@@ -2264,10 +2265,10 @@ pub(crate) async fn delete_qq_group_domain_data(
             .collect();
         match notes.delete_conversations(&conversation_ids).await {
             Ok(deleted) if deleted > 0 => {
-                println!("[INFO] 已删除本群相处结论 {deleted} 条 (群组: {group_id})");
+                info!("已删除本群相处结论 {deleted} 条 (群组: {group_id})");
             }
             Ok(_) => {}
-            Err(error) => eprintln!("[WARN] 删除本群相处结论失败 (群组: {group_id}): {error}"),
+            Err(error) => warn!("删除本群相处结论失败 (群组: {group_id}): {error}"),
         }
     }
     Ok(deleted)

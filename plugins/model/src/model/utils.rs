@@ -57,6 +57,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use tracing::{error, info, warn};
 
 /// 群聊对话记忆存储
 ///
@@ -716,7 +717,7 @@ pub(crate) fn fold_old_tool_results(extra_wire: &mut [Value], budget_chars: usiz
         folded += 1;
     }
     if folded > 0 {
-        println!("[INFO] 工具历史超出单轮预算，已折叠 {folded} 条最早的工具结果");
+        info!("工具历史超出单轮预算，已折叠 {folded} 条最早的工具结果");
     }
     folded
 }
@@ -871,7 +872,7 @@ pub async fn control_model(
         )
         .await
     {
-        eprintln!("[ERROR] 群聊情绪分析失败 (群组: {}): {}", group_id, e);
+        error!("群聊情绪分析失败 (群组: {}): {}", group_id, e);
     }
 
     // 送进提示词与长期记忆的文本由 `attributed_transcript` 统一拼：折进来的旧发言
@@ -891,7 +892,7 @@ pub async fn control_model(
             )
             .await
     {
-        eprintln!("[ERROR] 群聊记忆记录失败 (群组: {}): {}", group_id, e);
+        error!("群聊记忆记录失败 (群组: {}): {}", group_id, e);
     }
 
     // 获取相关记忆来增强上下文（Core 的召回：词面 + 语义两条路）
@@ -1007,7 +1008,7 @@ pub async fn control_model(
     )
     .await;
     if !is_current(reply_ticket).await {
-        println!("[INFO] 群聊旧回复已被新消息打断 (群组: {})", group_id);
+        info!("群聊旧回复已被新消息打断 (群组: {})", group_id);
         limit_memory_size(&mut messages);
         return false;
     }
@@ -1070,7 +1071,7 @@ pub async fn control_model(
         .await
         {
             Some(repaired_plan) => {
-                println!("[INFO] 群聊空回复已完成协议修复 (群组: {})", group_id);
+                info!("群聊空回复已完成协议修复 (群组: {})", group_id);
                 plan = repaired_plan;
             }
             None => {
@@ -1120,7 +1121,7 @@ pub async fn control_model(
         append_recall_history_notice(&mut messages, &recalled_notices);
     }
     if plan.is_silent() {
-        println!("[INFO] 群聊模型选择静默 (群组: {})", group_id);
+        info!("群聊模型选择静默 (群组: {})", group_id);
         limit_memory_size(&mut messages);
         return false;
     }
@@ -1130,7 +1131,7 @@ pub async fn control_model(
         return false;
     }
     if execution.sent_messages.is_empty() {
-        println!("[INFO] 群聊回复在发送前被打断 (群组: {})", group_id);
+        info!("群聊回复在发送前被打断 (群组: {})", group_id);
         limit_memory_size(&mut messages);
         return false;
     }
@@ -2220,7 +2221,7 @@ async fn report_empty_reply_incident(bot: &RuntimeBot, context: &str, message: &
         .await
         .is_err()
     {
-        eprintln!("[WARN] 回复链路异常通知管理员失败 (场景: {})", context);
+        warn!("回复链路异常通知管理员失败 (场景: {})", context);
     }
 }
 
@@ -2265,7 +2266,7 @@ pub(crate) async fn report_vision_failure(
         .await
         .is_err()
     {
-        eprintln!("[WARN] 图片理解失败通知管理员失败 (场景: {})", context);
+        warn!("图片理解失败通知管理员失败 (场景: {})", context);
     }
 }
 
@@ -2412,7 +2413,7 @@ fn limit_memory_size(messages: &mut Vec<BotMemory>) {
     messages.push(system_message);
     messages.extend(recent_messages);
 
-    println!("[INFO] 对话记忆已清理，当前保留 {} 条记录", messages.len());
+    info!("对话记忆已清理，当前保留 {} 条记录", messages.len());
 }
 
 /// 当短期记录超过阈值时，将较早的一批对话压缩成可持久化摘要，保留最近原文。
@@ -3774,7 +3775,7 @@ async fn read_model_payload(
             return Err(format!("模型正文超过 {} 字节上限", max_response_bytes));
         }
         if is_event_stream && !stream_completed {
-            eprintln!("[WARN] 模型流式响应在终态事件前结束，使用已接收的完整正文");
+            warn!("模型流式响应在终态事件前结束，使用已接收的完整正文");
         }
         return finalize_model_payload(
             ModelPayload {
@@ -4186,7 +4187,7 @@ fn build_responses_request_body(
 }
 
 pub(crate) fn model_error(error: &str) -> BotMemory {
-    eprintln!("[ERROR] {}", error);
+    error!("{}", error);
     model_error_content(error)
 }
 
@@ -4212,7 +4213,7 @@ fn model_error_content(error: &str) -> BotMemory {
 /// 判据仍然成立；造它的生产函数因此收进 `cfg(test)`，避免死代码。
 #[cfg(test)]
 fn vision_model_error(error: &str) -> BotMemory {
-    eprintln!("[ERROR] 截图分析失败: {}", error);
+    error!("截图分析失败: {}", error);
     BotMemory {
         role: Roles::Assistant,
         content: format!(
@@ -4475,9 +4476,9 @@ pub(crate) async fn restore_group_pause_state() {
                     banned.insert(group_id, true);
                 }
             }
-            println!("[INFO] 已恢复群禁言状态 (群组数: {})", banned.len());
+            info!("已恢复群禁言状态 (群组数: {})", banned.len());
         }
-        Err(error) => eprintln!("[WARN] 群禁言状态恢复失败: {error}"),
+        Err(error) => warn!("群禁言状态恢复失败: {error}"),
     }
 }
 
@@ -4738,24 +4739,24 @@ async fn process_group_reply_inner(
 }
 
 pub async fn send_sys_info(bot: Arc<RuntimeBot>, group_id: i64) {
-    println!("[INFO] 群聊系统信息命令开始处理 (群组: {})", group_id);
+    info!("群聊系统信息命令开始处理 (群组: {})", group_id);
     let content = system_info_content(&bot).await;
     let sent = send_tracked_group_message(&bot, group_id, content).await;
     if sent.is_ok() {
-        println!("[INFO] 群聊系统信息命令发送成功 (群组: {})", group_id);
+        info!("群聊系统信息命令发送成功 (群组: {})", group_id);
     } else {
-        eprintln!("[ERROR] 群聊系统信息命令发送失败 (群组: {})", group_id);
+        error!("群聊系统信息命令发送失败 (群组: {})", group_id);
     }
 }
 
 pub async fn send_sys_info_private(bot: Arc<RuntimeBot>, user_id: i64) {
-    println!("[INFO] 私聊系统信息命令开始处理 (用户: {})", user_id);
+    info!("私聊系统信息命令开始处理 (用户: {})", user_id);
     let content = system_info_content(&bot).await;
     let sent = send_tracked_private_message(&bot, user_id, content).await;
     if sent.is_ok() {
-        println!("[INFO] 私聊系统信息命令发送成功 (用户: {})", user_id);
+        info!("私聊系统信息命令发送成功 (用户: {})", user_id);
     } else {
-        eprintln!("[ERROR] 私聊系统信息命令发送失败 (用户: {})", user_id);
+        error!("私聊系统信息命令发送失败 (用户: {})", user_id);
     }
 }
 
@@ -4800,7 +4801,7 @@ pub(crate) async fn system_info_content(bot: &RuntimeBot) -> String {
     match result {
         Ok(content) => content,
         Err(_) => {
-            eprintln!("[ERROR] 系统信息查询总超时");
+            error!("系统信息查询总超时");
             "系统信息查询超时，请稍后重试。".to_string()
         }
     }
@@ -4941,7 +4942,7 @@ async fn private_chat_inner(
         )
         .await
     {
-        eprintln!("[ERROR] 私聊情绪分析失败 (用户: {}): {}", user_id, e);
+        error!("私聊情绪分析失败 (用户: {}): {}", user_id, e);
     }
 
     // 记录对话记忆（Core）
@@ -4957,7 +4958,7 @@ async fn private_chat_inner(
             )
             .await
     {
-        eprintln!("[ERROR] 私聊记忆记录失败 (用户: {}): {}", user_id, e);
+        error!("私聊记忆记录失败 (用户: {}): {}", user_id, e);
     }
 
     // 更新用户档案
@@ -5018,7 +5019,7 @@ async fn private_chat_inner(
         system_message.content = personalized_prompt;
     }
 
-    println!("[INFO] 私聊对话 (用户: {})", user_id);
+    info!("私聊对话 (用户: {})", user_id);
     let mut request_messages = history.clone();
     attach_reference_context(
         &mut request_messages,
@@ -5079,7 +5080,7 @@ async fn private_chat_inner(
     )
     .await;
     if !is_current(reply_ticket).await {
-        println!("[INFO] 私聊旧回复已被新消息打断 (用户: {})", user_id);
+        info!("私聊旧回复已被新消息打断 (用户: {})", user_id);
         limit_memory_size(&mut history);
         return;
     }
@@ -5143,7 +5144,7 @@ async fn private_chat_inner(
         .await
         {
             Some(repaired_plan) => {
-                println!("[INFO] 私聊空回复已完成协议修复 (用户: {})", user_id);
+                info!("私聊空回复已完成协议修复 (用户: {})", user_id);
                 plan = repaired_plan;
             }
             None => {
@@ -5183,7 +5184,7 @@ async fn private_chat_inner(
         append_recall_history_notice(&mut history, &recalled_notices);
     }
     if plan.is_silent() {
-        println!("[INFO] 私聊模型选择静默 (用户: {})", user_id);
+        info!("私聊模型选择静默 (用户: {})", user_id);
         limit_memory_size(&mut history);
         return;
     }
@@ -5193,7 +5194,7 @@ async fn private_chat_inner(
         return;
     }
     if execution.sent_messages.is_empty() {
-        println!("[INFO] 私聊回复在发送前被打断 (用户: {})", user_id);
+        info!("私聊回复在发送前被打断 (用户: {})", user_id);
         limit_memory_size(&mut history);
         return;
     }

@@ -19,6 +19,7 @@ use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use tracing::warn;
 
 /// 指标表名。
 const TABLE: &str = "yunxi_metrics_daily";
@@ -259,7 +260,7 @@ pub(crate) async fn flush() {
             Ok(_) => subtract(day, metric, amount),
             Err(error) => {
                 // 写失败就不用扣减：缓冲里那份留着，下一轮继续尝试。
-                eprintln!("[WARN] 用量指标写入失败 ({metric}): {error}");
+                warn!("用量指标写入失败 ({metric}): {error}");
             }
         }
     }
