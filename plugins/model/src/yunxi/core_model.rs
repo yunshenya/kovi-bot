@@ -5352,6 +5352,11 @@ pub(crate) struct KoviModelBackend {
     tool_turns: Arc<HostToolTurnRegistry>,
     // This is an invalidation marker only. Generated text is never cached.
     intrinsic_cache: Arc<Mutex<BoundedCache<ReplyScope, ()>>>,
+    /// **Neuro 回合决策运行时**（lightweight CPU-local MLP，<1ms推理）。
+    ///
+    /// 启动时按 [model.neuro] 配置初始化；缺模型文件时为 None，此时回退到规则判据。
+    /// 包含编码器、turn_decision 头、熔断器。
+    neuro_runtime: Option<Arc<yunxi_neuro::NeuroRuntime>>,
 }
 
 impl std::fmt::Debug for KoviModelBackend {
@@ -5374,6 +5379,20 @@ impl KoviModelBackend {
         identities: Arc<PostgresIdentityStore>,
         intrinsic: Arc<IntrinsicHostRuntime>,
     ) -> Arc<Self> {
+        // 初始化 neuro runtime（模型文件缺失时自动降级到规则判据）
+        let config_neuro = config::get().model().neuro();
+        let neuro_runtime = if config_neuro.enabled() {
+            let runtime = yunxi_neuro::NeuroRuntime::new(config_neuro.clone());
+            if runtime.turn_decision_available() {
+                kovi::tracing::info!("neuro turn_decision head loaded");
+            } else {
+                kovi::tracing::warn!("neuro runtime created but no model loaded, using rule fallback");
+            }
+            Some(Arc::new(runtime))
+        } else {
+            None
+        };
+
         Arc::new(Self {
             bot,
             identities,
@@ -5395,6 +5414,7 @@ impl KoviModelBackend {
                 HOST_TOOL_TURN_LEASE,
             )),
             intrinsic_cache: Arc::new(Mutex::new(BoundedCache::new(HOST_MESSAGE_CONTEXT_CAPACITY))),
+            neuro_runtime,
         })
     }
 
