@@ -578,6 +578,7 @@ async fn build_generic_task(reminder: &ClaimedReminder) -> Result<String> {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         },
         ticket,
@@ -1051,90 +1052,6 @@ fn format_created_message(id: i64, request: &CreateReminderRequest) -> String {
             )
         }
     }
-}
-
-/// 用户是否明确要求创建一个定时提醒/定时任务。
-///
-/// 只用于决定是否强制本轮走 `reminder.create`；这里不解析时间，也不创建任务。
-/// 这是一个协议闸门，不是提醒实现：真正的时间解析、权限校验和数据库写入仍然只
-/// 发生在 `reminder.create` 工具内部，避免模型用一段确认话术冒充已经创建成功。
-///
-/// 判定故意保守：既要出现时间线索，也要出现"让芸汐做事"的动作线索；明确取消
-/// 提醒的说法一律为 false（那是 `reminder.cancel` 的事）。漏判不会让能力消失
-/// ——模型仍然可以自己调用工具，只是少了这道强制。
-pub(crate) fn looks_like_reminder_request(text: &str) -> bool {
-    let text = text.trim();
-    if text.is_empty() {
-        return false;
-    }
-    let is_cancellation = [
-        "取消提醒",
-        "取消定时",
-        "不用提醒",
-        "不要提醒",
-        "别提醒",
-        "不用发",
-        "不要发",
-        "别发",
-        "不用了",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker));
-    if is_cancellation {
-        return false;
-    }
-    let has_time = [
-        "秒后",
-        "分后",
-        "分钟后",
-        "小时后",
-        "天后",
-        "周后",
-        "星期后",
-        "礼拜后",
-        "之后",
-        "以后",
-        "今天",
-        "明天",
-        "后天",
-        "每天",
-        "每周",
-        "下周",
-        "今早",
-        "明早",
-        "今晚",
-        "明晚",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker));
-    let has_action = [
-        "提醒",
-        "定时",
-        "发消息",
-        "发一条消息",
-        "发条消息",
-        "发个消息",
-        "发条",
-        "给我发",
-        "发给我",
-        "帮我",
-        "替我",
-        "为我",
-        "记得",
-        "通知",
-        "叫我",
-        "喊我",
-        "告诉我",
-        "搜索",
-        "查询",
-        "查一下",
-        "整理",
-        "总结",
-        "执行",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker));
-    has_time && has_action
 }
 
 fn format_local_time(due_at: DateTime<Utc>, timezone_name: &str) -> Result<String> {
@@ -1743,8 +1660,7 @@ mod tests {
     use super::{
         CreateReminderRequest, ReminderKind, ReminderToolFailureKind, RepeatRule,
         classify_tool_error, failure_notice_for_execution, lease_heartbeat_interval_secs,
-        looks_like_reminder_request, next_occurrence, next_occurrence_after, parse_create_request,
-        reminder_tool_error,
+        next_occurrence, next_occurrence_after, parse_create_request, reminder_tool_error,
     };
     use crate::config::ReminderConfig;
     use chrono::{Duration, TimeZone, Utc};
@@ -1865,19 +1781,6 @@ mod tests {
         );
         // 一个时间来源都没有。
         assert!(request(json!({"message": "没有时间"})).is_err());
-    }
-
-    #[test]
-    fn detects_reminder_intent_without_creating_a_task() {
-        assert!(looks_like_reminder_request("三分钟后随便给我发一条消息"));
-        assert!(looks_like_reminder_request("明天早上提醒我吃饭"));
-        assert!(looks_like_reminder_request("提醒我明天下午三点半开会"));
-        assert!(looks_like_reminder_request("十分钟后搜索早上的新闻发给我"));
-        assert!(looks_like_reminder_request("明天早上帮我检查日程"));
-        assert!(!looks_like_reminder_request("我三分钟后下班"));
-        assert!(!looks_like_reminder_request("提醒我吃饭"));
-        assert!(!looks_like_reminder_request("明天早上不用提醒我了"));
-        assert!(!looks_like_reminder_request(""));
     }
 
     #[test]
