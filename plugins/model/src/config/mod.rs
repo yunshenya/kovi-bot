@@ -1110,7 +1110,7 @@ mod tests {
     fn repository_configuration_loads_with_all_sections() {
         let config = ModelConfig::load().expect("仓库配置应可加载");
         assert_eq!(config.server_config().thinking_mode(), "disabled");
-        assert_eq!(config.memory().max_entries(), 1000);
+        assert_eq!(config.memory().max_entries(), 50_000);
         assert_eq!(config.mood().cache_ttl_secs(), 300);
         assert!(
             config.understanding().core_owned_enabled(),

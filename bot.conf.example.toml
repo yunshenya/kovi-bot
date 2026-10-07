@@ -1053,6 +1053,14 @@ warm_recovery_count = 2
 # group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
 group_cooling_enabled = true
 
+# 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。被 @ / 被引用不受影响。
+interjection_tension_start = 0.15
+interjection_tension_end = 0.6
+interjection_tension_min_scale = 0.25
+interjection_cooling_start = 0.2
+interjection_cooling_end = 0.6
+interjection_cooling_min_scale = 0.25
+
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #
 # 判据原来是一张硬编码字面表（UNFRIENDLY_MARKERS），已删除：它维护不到底——

@@ -68,6 +68,21 @@ fn core_memory_table_ddl() -> String {
 fn protected_importance() -> i16 {
     i16::from(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
 }
+
+/// Keep a row under the `max_entries` runaway cap?
+///
+/// Rank is 1-based in importance-then-recency order. Protected rows
+/// (`importance >= MEMORY_PROTECTED_IMPORTANCE`) stay even when they fall
+/// past the cap — recency alone must not drop a standing requirement.
+#[cfg(test)]
+pub(crate) const fn keeps_under_capacity_cap(
+    retention_rank: usize,
+    importance: u8,
+    max_entries: usize,
+    protected: u8,
+) -> bool {
+    retention_rank <= max_entries || importance >= protected
+}
 /// Core 记忆向量表。与记忆明细分表：换模型时可以整表重算而不动记忆本身。
 ///
 /// 主键是 `(memory_id, model)` 而不是 `memory_id`：legacy 那张表按主键只留一个模型，
@@ -227,7 +242,7 @@ impl PostgresMemoryStore {
             .await
     }
 
-    async fn cleanup_with_limits(
+    pub(crate) async fn cleanup_with_limits(
         &self,
         now: DateTime<Utc>,
         retention_days: i64,
@@ -277,18 +292,22 @@ impl PostgresMemoryStore {
         .await
         .map_err(MemoryStoreError::storage)?
         .rows_affected();
-        // 容量保护：正常永远不该触发，触发了就吵一次（按重要性淘汰）。
+        // 容量保护：正常永远不该触发，触发了就吵一次。
+        // 排序按重要性、再按新旧——不是按最近一条遗忘。保护档
+        // （importance ≥ MEMORY_PROTECTED_IMPORTANCE）即使排到上限之外也不删：
+        // 那是长期要求/档案，条数失控时先砍未保护的对话行。
         let capped = query(
             r#"
             WITH ranked AS (
-                SELECT id,
+                SELECT id, importance,
                        ROW_NUMBER() OVER (
                            ORDER BY importance DESC, occurred_at DESC,
                                     created_at DESC, id DESC
                        ) AS retention_rank
                 FROM yunxi_memories
             ), evictable AS (
-                SELECT id FROM ranked WHERE retention_rank > $1
+                SELECT id FROM ranked
+                WHERE retention_rank > $1 AND importance < $2
             )
             DELETE FROM yunxi_memories AS memory
             USING evictable
@@ -296,6 +315,7 @@ impl PostgresMemoryStore {
             "#,
         )
         .bind(max_entries)
+        .bind(protected_importance())
         .execute(&mut *transaction)
         .await
         .map_err(MemoryStoreError::storage)?
@@ -1083,7 +1103,13 @@ impl MemoryStore for PostgresMemoryStore {
                 .map_err(MemoryStoreError::storage)?;
             // 嵌入没启用时返回 None，召回退回纯词面——**这是降级而不是失败**：
             // 新的外部依赖不该能让每轮对话的记忆召回整条挂掉。
-            let embedding = self.recall_embedding_client();
+            // Agenda refresh asks for lexical_only so this shared lock is not
+            // held across the embedding HTTP round-trip (5-connection pool).
+            let embedding = if query.lexical_only() {
+                None
+            } else {
+                self.recall_embedding_client()
+            };
             // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
             // 那份兼容读已经拆掉，legacy 表随之退役。
             let RecalledCandidates {
@@ -1536,8 +1562,8 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 mod tests {
     use super::{
         LEXICAL_BRANCHES, PostgresMemoryStore, RECALL_CANDIDATES_SQL, RECALL_POLICY_VERSION,
-        candidate_limits, memory_candidate_limit, memory_rank, rank_memories, recall_event,
-        text_relevance, top_semantic_candidates,
+        candidate_limits, keeps_under_capacity_cap, memory_candidate_limit, memory_rank,
+        rank_memories, recall_event, text_relevance, top_semantic_candidates,
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -1553,6 +1579,30 @@ mod tests {
         MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
         MemoryKind, MemoryQuery, MemoryScope, MemoryStore, MindSource, PersonId,
     };
+
+    /// Recency-only eviction would drop a standing requirement as soon as 1000
+    /// newer chat rows exist. Capacity ranking is importance-first, and the
+    /// protected band is never cut by the cap.
+    #[test]
+    fn capacity_cap_does_not_drop_protected_rows_by_recency() {
+        let protected = MEMORY_PROTECTED_IMPORTANCE;
+        assert!(
+            keeps_under_capacity_cap(1, 40, 1000, protected),
+            "under the cap, ordinary rows stay"
+        );
+        assert!(
+            !keeps_under_capacity_cap(1001, 40, 1000, protected),
+            "ordinary overflow is what the runaway guard is for"
+        );
+        assert!(
+            keeps_under_capacity_cap(1001, protected, 1000, protected),
+            "a protected fact must survive even when it is older than the cap"
+        );
+        assert!(
+            keeps_under_capacity_cap(50_001, protected + 10, 50_000, protected),
+            "raising max_entries does not change the protected-band rule"
+        );
+    }
 
     /// **批量衰减也是 Core 的算式。**
     ///
@@ -2088,6 +2138,121 @@ mod tests {
                         .all(|memory| memory.kind() != MemoryKind::Fact),
                     "低于保护阈值的普通记忆会随保留期老去（这条钉住保护阈值确实在生效）"
                 );
+            });
+    }
+
+    /// `max_entries` is a runaway guard, not recency forgetting: an old
+    /// protected row must survive a cap that would have deleted it if the
+    /// SQL ordered by `occurred_at` alone.
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store.initialize_schema().await.expect("memory schema");
+
+                let person_id = PersonId::new();
+                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("person");
+                let now = Utc::now();
+                let old = now - Duration::days(20);
+                store
+                    .remember(
+                        &MemoryDraft::new(
+                            MemoryScope::Person(person_id),
+                            MemoryKind::Profile,
+                            format!("standing-requirement {}", Uuid::new_v4().simple()),
+                            old,
+                        )
+                        .expect("valid draft")
+                        .with_importance(MEMORY_PROTECTED_IMPORTANCE)
+                        .expect("valid importance")
+                        .with_subject("别回我")
+                        .expect("valid subject"),
+                    )
+                    .await
+                    .expect("protected row");
+                for index in 0..4 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                MemoryScope::Person(person_id),
+                                MemoryKind::Conversation,
+                                format!("chatter-{index} {}", Uuid::new_v4().simple()),
+                                now + Duration::seconds(i64::from(index)),
+                            )
+                            .expect("valid draft")
+                            .with_importance(40)
+                            .expect("valid importance"),
+                        )
+                        .await
+                        .expect("chatter");
+                }
+
+                // Retention window is wide so only the cap can delete. Cap of 3
+                // would drop the old protected row under recency-only ranking.
+                store
+                    .cleanup_with_limits(now, 365, 3)
+                    .await
+                    .expect("capacity cleanup");
+
+                let remaining = store
+                    .recall(&MemoryQuery::new_truncating(
+                        MemoryScope::Person(person_id),
+                        "",
+                        32,
+                    ))
+                    .await
+                    .expect("recall after cap");
+                assert!(
+                    remaining
+                        .iter()
+                        .any(|memory| memory.importance() >= MEMORY_PROTECTED_IMPORTANCE),
+                    "protected row must survive a cap that newer chatter overflows: {:?}",
+                    remaining
+                        .iter()
+                        .map(|memory| (memory.kind(), memory.importance()))
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    remaining.len() >= 3,
+                    "cap keeps the top unprotected rows plus the protected band"
+                );
+                assert!(
+                    remaining
+                        .iter()
+                        .filter(|memory| memory.importance() < MEMORY_PROTECTED_IMPORTANCE)
+                        .count()
+                        <= 3,
+                    "unprotected overflow is what the cap actually deletes"
+                );
+
+                query("DELETE FROM yunxi_memories WHERE scope_id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup fixtures");
+                query("DELETE FROM yunxi_persons WHERE id = $1")
+                    .bind(person_id.into_uuid())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup person");
             });
     }
 

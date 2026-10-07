@@ -483,6 +483,7 @@ jobs:
             yunxi::eval_metrics::tests::the_two_ways_of_producing_no_reading_are_counted_separately \
             yunxi::group_cooling_store::tests::postgres_group_cooling_store_accumulates_decays_and_deletes \
             yunxi::memory_store::tests::bulk_decay_settles_through_the_core_formula \
+            yunxi::memory_store::tests::capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter \
             yunxi::memory_store::tests::core_recall_folds_semantic_candidates_into_the_lexical_result \
             yunxi::memory_store::tests::maintenance_settles_more_than_one_batch \
             yunxi::memory_store::tests::narrow_query_still_fills_the_candidate_baseline \

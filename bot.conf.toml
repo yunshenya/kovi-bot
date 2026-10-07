@@ -159,7 +159,11 @@ addressed_reply_rate_limit = 30
 database_acquire_timeout_secs = 10
 # 池上限保持 5（代码默认）。要调大之前先确认整机内存余量，见上面那条报告。
 database_pool_max_connections = 5
-max_entries = 1000
+# 失控保护，不是管理手段。代码默认 50000。曾经写成 1000 时，容量淘汰会把
+# 还活着的对话记忆按条数砍掉——去留应由保留期 + 重要度保护线决定，这个数字
+# 只在病态增长时兜底。容量淘汰按 importance DESC，且不删除 importance ≥ 70
+# 的保护档。
+max_entries = 50000
 retention_days = 30
 episode_retention_days = 365
 episode_max_per_scope = 128
@@ -478,3 +482,15 @@ warm_recovery_count = 2
 # 写成 false 即"只看不动"：只记账、只打影子日志（`[GROUP_COOLING] shadow=true
 # group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
 group_cooling_enabled = true
+
+# 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。
+#
+# 张力 0.6 的硬静默大约要 31 条高置信不友好才到。这两条曲线让 0.15~0.6
+# 之间就开始少插话、少接续，被 @ / 被引用仍然照回。min_scale 不是 0：
+# 留一条回暖的抽样缝，不把"有点别扭"做成闭嘴。
+interjection_tension_start = 0.15
+interjection_tension_end = 0.6
+interjection_tension_min_scale = 0.25
+interjection_cooling_start = 0.2
+interjection_cooling_end = 0.6
+interjection_cooling_min_scale = 0.25

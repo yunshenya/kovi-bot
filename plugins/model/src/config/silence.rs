@@ -70,6 +70,25 @@ pub struct SilenceConfig {
     /// 判定只对**指向她**的消息发起（结构化 `@` 她 / 正文叫她的名字），
     /// 且是后台任务：它不改变这条消息该走 Core 还是 Host、该不该回。
     relation_evidence_model_enabled: bool,
+    /// Relation tension at which unsolicited / continuation chance starts
+    /// falling. Below this, scale is 1. Conservative: one unfriendly nudge
+    /// (0.15) is the first point on the curve, well below hard silence (0.6).
+    interjection_tension_start: f32,
+    /// Relation tension at which the scale reaches `interjection_tension_min_scale`.
+    /// Kept at the hard-silence line so the two curves meet; `@` is not scaled.
+    interjection_tension_end: f32,
+    /// Floor for the tension multiplier (never 0). Leaves a recovery path
+    /// into ambient sampling without waiting for the 0.6 hard gate.
+    interjection_tension_min_scale: f32,
+    /// Group cooling pressure at which unsolicited / continuation chance
+    /// starts falling. Same conservative idea as the tension start.
+    interjection_cooling_start: f32,
+    /// Group cooling pressure at which the scale reaches
+    /// `interjection_cooling_min_scale`. Matches `GROUP_COOLING_SKIP_THRESHOLD`.
+    interjection_cooling_end: f32,
+    /// Floor for the group-cooling multiplier (never 0). Replaces the old
+    /// binary skip at 0.6 for Host/Core sampling; `@` is still never gated here.
+    interjection_cooling_min_scale: f32,
 }
 
 impl Default for SilenceConfig {
@@ -81,6 +100,12 @@ impl Default for SilenceConfig {
             warm_recovery_count: 2,
             group_cooling_enabled: true,
             relation_evidence_model_enabled: true,
+            interjection_tension_start: 0.15,
+            interjection_tension_end: 0.6,
+            interjection_tension_min_scale: 0.25,
+            interjection_cooling_start: 0.2,
+            interjection_cooling_end: 0.6,
+            interjection_cooling_min_scale: 0.25,
         }
     }
 }
@@ -112,6 +137,40 @@ impl SilenceConfig {
         self.relation_evidence_model_enabled
     }
 
+    pub fn interjection_tension_start(&self) -> f32 {
+        self.interjection_tension_start
+    }
+
+    pub fn interjection_tension_end(&self) -> f32 {
+        self.interjection_tension_end
+    }
+
+    pub fn interjection_tension_min_scale(&self) -> f32 {
+        self.interjection_tension_min_scale
+    }
+
+    pub fn interjection_cooling_start(&self) -> f32 {
+        self.interjection_cooling_start
+    }
+
+    pub fn interjection_cooling_end(&self) -> f32 {
+        self.interjection_cooling_end
+    }
+
+    pub fn interjection_cooling_min_scale(&self) -> f32 {
+        self.interjection_cooling_min_scale
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_cooling_enabled_for_test(&mut self, enabled: bool) {
+        self.group_cooling_enabled = enabled;
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.negative_threshold == 0 {
             return Err(anyhow::anyhow!("静默门控的负面经验阈值必须大于0"));
@@ -121,6 +180,34 @@ impl SilenceConfig {
         }
         if self.warm_recovery_count == 0 {
             return Err(anyhow::anyhow!("提前解除静默所需的友好条数必须大于0"));
+        }
+        for (name, start, end, min_scale) in [
+            (
+                "interjection_tension",
+                self.interjection_tension_start,
+                self.interjection_tension_end,
+                self.interjection_tension_min_scale,
+            ),
+            (
+                "interjection_cooling",
+                self.interjection_cooling_start,
+                self.interjection_cooling_end,
+                self.interjection_cooling_min_scale,
+            ),
+        ] {
+            if !(0.0..=1.0).contains(&start)
+                || !(0.0..=1.0).contains(&end)
+                || !(0.0..=1.0).contains(&min_scale)
+            {
+                return Err(anyhow::anyhow!(
+                    "silence.{name}_start/end/min_scale 必须在 0 到 1 之间"
+                ));
+            }
+            if start >= end {
+                return Err(anyhow::anyhow!(
+                    "silence.{name}_start 必须小于 {name}_end（当前 {start} >= {end}）"
+                ));
+            }
         }
         Ok(())
     }
@@ -137,6 +224,12 @@ mod tests {
         assert!(config.enabled());
         // 群级降温是另一个维度、独立开关，同样默认开启。
         assert!(config.group_cooling_enabled());
+        assert!(
+            (config.interjection_tension_start() - 0.15).abs() < f32::EPSILON
+                && (config.interjection_tension_end() - 0.6).abs() < f32::EPSILON
+                && (config.interjection_tension_min_scale() - 0.25).abs() < f32::EPSILON,
+            "张力插话降权默认必须保守：从一条不友好开始滑，0.6 仍留 25% 机会"
+        );
         assert!(config.validate().is_ok());
         // 有界：必须有衰减窗口与回暖通道，否则静默会变成永久冷处理。
         assert!(config.decay_days() > 0);

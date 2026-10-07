@@ -989,11 +989,24 @@ pub(crate) async fn group_message_event_after_ingress(
         active_reply,
         conversation_active,
     );
-    let semantic_required = !ambient_sampling_eligible;
-    let mut sampled_for_interjection = if semantic_required {
+    // 接续窗口原先是确定性语义评估。张力/群降温要在 0.6 之前就少接，
+    // 但不能落到未点名骰子上（那会把"正在对话"收成插话抽样），也不能挡 @。
+    let continuation_only = !addressed_to_bot
+        && !batch_vision_requested
+        && images.is_empty()
+        && !active_reply
+        && conversation_active;
+    let continuation_throttled = continuation_only
+        && !crate::interjection_modulation::hash_allows(
+            group_id,
+            event.message_id,
+            100.0 * crate::interjection_modulation::cached_chance_scale(event.user_id, group_id),
+        );
+    let semantic_required = !ambient_sampling_eligible && !continuation_throttled;
+    let mut sampled_for_interjection = if semantic_required || continuation_throttled {
         None
     } else {
-        reserve_interjection_decision(group_id, &intent_text).await
+        reserve_interjection_decision(group_id, event.user_id, &intent_text).await
     };
     let understanding = if semantic_required || sampled_for_interjection.is_some() {
         understand(batch_request.clone()).await
@@ -2733,9 +2746,9 @@ async fn take_pending_window_turn(
 
 /// 只用消息长度、计数、额度和概率决定是否值得调用一次语义模型。
 ///
-/// 群级降温（[`group_cooling_verdict`]）也在这里生效：未点名抽样是这条通道
-/// 唯一的行为出口，命中时**放弃这一次机会**（下一次要再等一批候选消息），
-/// 所以它降低的是她主动插话的频率，而不是给她一个"不许说话"的状态。
+/// 群级降温与关系张力在这里平滑压低抽样概率（不到 0.6 硬静默）。
+/// 未点名抽样是这条通道唯一的行为出口，所以它降低的是她主动插话的频率，
+/// 而不是给她一个"不许说话"的状态；被 @ / 被引用根本不走这里。
 ///
 /// 实现上刻意分成两段：本地判据全在锁内一次做完，需要读数据库的降温判据
 /// 放在锁外——`GROUP_INTERJECTION_STATE` 是所有群路径共用的锁，不能压在
@@ -2743,6 +2756,7 @@ async fn take_pending_window_turn(
 /// 不会各抽一次。
 async fn reserve_interjection_decision(
     group_id: i64,
+    sender_user_id: i64,
     message: &str,
 ) -> Option<InterjectionAttempt> {
     let config = config::get().group_interjection().clone();
@@ -2797,11 +2811,12 @@ async fn reserve_interjection_decision(
         completed: false,
     };
 
-    if interjection_sampling_vetoed(group_cooling_gate(group_id).await) {
-        attempt.complete(false).await;
-        return None;
-    }
-    if !rand::rng().random_ratio(config.response_probability_percent().into(), 100) {
+    let _ = group_cooling_gate(group_id).await;
+    let scale = crate::interjection_modulation::cached_chance_scale(sender_user_id, group_id);
+    let percent = (f32::from(config.response_probability_percent()) * scale)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+    if percent == 0 || !rand::rng().random_ratio(percent, 100) {
         attempt.complete(false).await;
         return None;
     }
@@ -2816,6 +2831,7 @@ async fn reserve_interjection_decision(
 ///
 /// 单独成函数是为了让"判定 → 处理"这条链在测试里能一眼看到：`Skip` 只可能
 /// 来自 [`group_cooling_verdict`]，而它只在开关打开且压力过线时返回 `Skip`。
+#[cfg(test)]
 fn interjection_sampling_vetoed(cooling: GroupCoolingVerdict) -> bool {
     matches!(cooling, GroupCoolingVerdict::Skip { .. })
 }
@@ -2837,6 +2853,9 @@ async fn group_cooling_gate(group_id: i64) -> GroupCoolingVerdict {
             None
         }
     };
+    if let Some(value) = pressure {
+        crate::interjection_modulation::note_group_pressure(group_id, value);
+    }
     cooling_gate_verdict(group_id, pressure, enabled)
 }
 
@@ -3995,10 +4014,22 @@ mod tests {
     }
 
     #[test]
+    fn tension_and_cooling_scale_unsolicited_percent_below_the_hard_line() {
+        let config = crate::config::SilenceConfig::default();
+        let scale = crate::interjection_modulation::interjection_chance_scale(0.4, 0.4, &config);
+        let percent = (f32::from(60_u8) * scale).round() as u8;
+        assert!(
+            percent > 0 && percent < 60,
+            "smooth scale, not a 0.6 cliff: {percent}"
+        );
+        let addressed = ambient_sampling_eligible(true, false, false, false, false);
+        assert!(!addressed, "direct @ must not enter unsolicited sampling");
+    }
+
+    #[test]
     fn group_cooling_vetoes_the_ambient_sampling_chance() {
         let over_threshold = GROUP_COOLING_SKIP_THRESHOLD + 0.05;
-        // 开关打开 + 压力过线：这一次未点名抽样机会作废（降频，不是静默：
-        // 下一次机会只是要再等一批候选消息，压力衰减后照常）。
+        // 0.6 那条线仍是影子日志的"如果按硬跳过"标记；真正的抽样改走平滑降权。
         assert!(interjection_sampling_vetoed(group_cooling_verdict(
             over_threshold,
             true
