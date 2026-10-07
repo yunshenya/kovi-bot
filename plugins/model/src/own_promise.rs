@@ -1,10 +1,14 @@
 //! Extract, fulfill, and release **her own** promises off the hot path.
 //!
-//! After a reply is delivered (or a silent turn is recorded), a cheap model
-//! gateway call judges the turn: did she just commit to something, did she do
-//! it, did the other person release her. There is no phrase list and no
-//! lexical prefilter — empty text is the only skip. Fail-soft: timeout, parse
-//! failure, and protocol leakage all drop the judgement.
+//! After a reply is delivered, a cheap model gateway call judges the turn: did
+//! she just commit to something, did she do it, did the other person release
+//! her. A silent turn cannot create a new promise; the only useful question is
+//! whether an existing open own-promise was released. That judgement runs only
+//! when the in-process behavioral index already has one in person or
+//! conversation scope — no DB round-trip, no phrase list, no lexical
+//! prefilter. Empty text and silent turns with nothing open are skipped.
+//! Fail-soft: timeout, parse failure, and protocol leakage all drop the
+//! judgement.
 
 use crate::model::semantic::{crosses_reply_or_tool_protocol, internal_judgement_json};
 use crate::model::utils::params_model_without_reply_guidance;
@@ -111,12 +115,19 @@ pub(crate) fn observe_delivered_reply(event_id: yunxi_core::EventId, reply: &str
     });
 }
 
-/// After a silent turn: still ask whether the inbound released her.
+/// After a silent turn: ask whether the inbound released an existing
+/// own-promise. She did not speak, so a new promise is impossible; skip the
+/// gateway unless the in-process index already has one in scope.
 pub(crate) fn observe_silent_turn(event_id: yunxi_core::EventId) {
     let Some(turn) = take_pending(event_id) else {
         return;
     };
     if turn.inbound.trim().is_empty() {
+        return;
+    }
+    let open = open_own_promises_in_scope(&turn);
+    if skip_silent_without_open_promises(None, &open) {
+        log_silent_skip(&turn);
         return;
     }
     kovi::tokio::spawn(async move {
@@ -128,9 +139,28 @@ fn take_pending(event_id: yunxi_core::EventId) -> Option<PendingTurn> {
     pending().lock().ok()?.entries.remove(&event_id)
 }
 
+fn open_own_promises_in_scope(turn: &PendingTurn) -> Vec<OwnPromiseBrief> {
+    quiet_commitment::open_promises_for(Some(turn.person_id), Some(turn.conversation_id))
+}
+
+fn skip_silent_without_open_promises(reply: Option<&str>, open: &[OwnPromiseBrief]) -> bool {
+    reply.is_none() && open.is_empty()
+}
+
+fn log_silent_skip(turn: &PendingTurn) {
+    kovi::log::debug!(
+        "Yunxi own-promise judgement skipped: silent turn with no open own-promises person_id={} conversation_id={}",
+        turn.person_id,
+        turn.conversation_id
+    );
+}
+
 async fn judge_turn(turn: PendingTurn, reply: Option<String>) {
-    let open =
-        quiet_commitment::open_promises_for(Some(turn.person_id), Some(turn.conversation_id));
+    let open = open_own_promises_in_scope(&turn);
+    if skip_silent_without_open_promises(reply.as_deref(), &open) {
+        log_silent_skip(&turn);
+        return;
+    }
     let Some(judgement) = ask_model(&turn, reply.as_deref(), &open).await else {
         return;
     };
@@ -537,5 +567,136 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn sample_turn() -> PendingTurn {
+        PendingTurn {
+            person_id: PersonId::new(),
+            conversation_id: ConversationId::new(),
+            qq_group_id: None,
+            qq_user_id: 88_888_888,
+            inbound: "那你不用记了".to_owned(),
+            sequence: 1,
+        }
+    }
+
+    fn plant_open_promise(turn: &PendingTurn) -> BehavioralItemId {
+        let now = Utc::now();
+        let item = BehavioralItem::own_promise(
+            QuietScopeKind::Person,
+            Some(turn.person_id),
+            Some(turn.conversation_id),
+            "明天提醒对方".to_owned(),
+            "明天提醒你".to_owned(),
+            now,
+            None,
+            None,
+            0.9,
+        );
+        let id = item.id;
+        quiet_commitment::record_own_promise(item, turn.qq_group_id, Some(turn.qq_user_id));
+        id
+    }
+
+    async fn gateway_calls_for(
+        turn: PendingTurn,
+        reply: Option<String>,
+        label: &'static str,
+    ) -> usize {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let called = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&called);
+        crate::model::llm_mock::with_mock_model(
+            label,
+            move |_| {
+                flag.fetch_add(1, Ordering::SeqCst);
+                r#"{"promises":[],"fulfilled":[],"released":[]}"#.to_string()
+            },
+            async move {
+                judge_turn(turn, reply).await;
+            },
+        )
+        .await;
+        called.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn silent_turn_without_open_promises_does_not_call_the_gateway() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                let called = Arc::new(AtomicUsize::new(0));
+                let flag = Arc::clone(&called);
+                crate::model::llm_mock::with_mock_model(
+                    "own-promise silent skip observe",
+                    move |_| {
+                        flag.fetch_add(1, Ordering::SeqCst);
+                        r#"{"promises":[],"fulfilled":[],"released":[]}"#.to_string()
+                    },
+                    async {
+                        let event_id = yunxi_core::EventId::new();
+                        let turn = sample_turn();
+                        stash_turn(
+                            event_id,
+                            turn.person_id,
+                            turn.conversation_id,
+                            turn.qq_group_id,
+                            turn.qq_user_id,
+                            &turn.inbound,
+                        );
+                        observe_silent_turn(event_id);
+                    },
+                )
+                .await;
+                assert_eq!(
+                    called.load(Ordering::SeqCst),
+                    0,
+                    "silent turn with no open own-promises must not call the gateway"
+                );
+                assert_eq!(
+                    gateway_calls_for(sample_turn(), None, "own-promise silent skip judge").await,
+                    0,
+                    "judge_turn must also skip a silent turn with no open own-promises"
+                );
+            });
+    }
+
+    #[test]
+    fn silent_turn_with_an_open_promise_calls_the_gateway() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                let turn = sample_turn();
+                let id = plant_open_promise(&turn);
+                let calls = gateway_calls_for(turn, None, "own-promise silent with open").await;
+                quiet_commitment::fulfill_own_promise(id);
+                assert_eq!(
+                    calls, 1,
+                    "silent turn with an open own-promise must still judge release"
+                );
+            });
+    }
+
+    #[test]
+    fn visible_turn_calls_the_gateway_even_without_open_promises() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = gateway_calls_for(
+                    sample_turn(),
+                    Some("好，明天提醒你".to_owned()),
+                    "own-promise visible turn",
+                )
+                .await;
+                assert_eq!(
+                    calls, 1,
+                    "visible turns must still extract even when nothing is already open"
+                );
+            });
     }
 }
