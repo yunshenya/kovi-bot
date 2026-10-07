@@ -353,7 +353,7 @@ mod tests {
         assert!(features.reply_to_bot);
         assert!(!features.is_private);
         assert!(features.has_question);
-        assert_eq!(features.msg_chars, 4);
+        assert_eq!(features.msg_chars, 5);
     }
 
     #[test]

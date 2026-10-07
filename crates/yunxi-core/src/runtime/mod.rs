@@ -15542,7 +15542,8 @@ mod tests {
         let pending = OpenLoop::from_draft(
             open_loop_id,
             &draft,
-            Utc::now() - chrono::Duration::minutes(5),
+            // 过了 age_floor，年龄信号才能把它装进 activations；话题词袋已撤。
+            Utc::now() - chrono::Duration::hours(2),
         )
         .expect("valid open loop");
         let loops = Arc::new(TestOpenLoopStore::with_loops(vec![pending]));
@@ -15560,26 +15561,9 @@ mod tests {
         )
         .expect("runtime builds");
 
-        // 一条**旁听**的群聊消息，而它正好接上她手上那件还没到点的事：知觉被那件
-        // 未结之事抬到 Attend，判定落在 Wait 上（有话要说，只是不是现在）。
-        let event = WorldEvent::message_received(
-            EventPriority::Normal,
-            MessageReceivedEvent {
-                message_id: MessageId::new(),
-                conversation_id,
-                sender: person_id,
-                content: MessageContent::text("面试结果怎么样"),
-                reply_to: None,
-                timestamp: Utc::now(),
-                conversation_kind: ConversationKind::Group,
-                addressed_to_agent: false,
-                replies_to_agent: false,
-                continuation_to_agent: false,
-                stop_requested: false,
-                explicit_request: false,
-                visible_reply_allowed: true,
-            },
-        );
+        // 一条旁听群聊。词面话题已撤，不能靠正文把知觉抬到 Attend；High 优先级
+        // 让表达闸门真的跑起来。那件未结之事还没到点，判定落在 Wait。
+        let event = ambient_group_message(conversation_id, person_id, "面试结果怎么样");
         let outcome = runtime
             .process_event_with_planner_and_actions(
                 event,
@@ -17891,14 +17875,15 @@ mod tests {
         );
     }
 
-    /// **场景 8：一句没点她的闲聊，正好说到她手上那件没做完的事。**
+    /// **场景 8：一句没点她的闲聊，碰上她手上那件已经到点的未结之事。**
     ///
     /// 场景 1 定过口径：普通群聊（没点她名、优先级普通）连知觉都过不去，一次
-    /// 模型调用都不花。这条守的是**那个口径唯一有意开的例外**——同一句话如果
-    /// 说到她手上某件还没了结的事，它不该在知觉闸门处被丢掉。
+    /// 模型调用都不花。这条守的是**那个口径唯一有意开的例外**——她手上有件
+    /// **已经到点**的未结之事时，旁听消息不该在知觉闸门处被丢掉。话题词袋已撤，
+    /// 正文不再是抬知觉的第二条腿。
     ///
     /// 两侧一起断言，才排除"她本来就理这条消息"和"她连相关的都不理"两种巧合：
-    /// 同一句话、同一套运行时，只有"她名下有没有那件未结之事"不同。
+    /// 同一句话、同一套运行时，只有"她名下有没有那件到点的未结之事"不同。
     ///
     /// 上限也一并钉住：抬起来的是 `Attend`，不是 `MustHandle`——"她有件没做完
     /// 的事"永远不等于"这话是冲她说的"（见 `crate::motivation::open_loop::escalate_attention`）。
@@ -17906,12 +17891,17 @@ mod tests {
     async fn an_ambient_message_about_unfinished_business_is_not_dropped_at_the_gate() {
         let conversation_id = ConversationId::new();
         let text = "辞职的手续办完了吗";
-        let open_loop = OpenLoop::new(
+        let now = Utc::now();
+        let open_loop = OpenLoop::from_draft(
             OpenLoopId::new(),
-            Owner::Conversation(conversation_id),
-            OpenLoopKind::FollowUp,
-            "辞职那件事后来怎么样了",
-            Utc::now() - chrono::Duration::hours(20),
+            &OpenLoopDraft::new(
+                Owner::Conversation(conversation_id),
+                OpenLoopKind::FollowUp,
+                "辞职那件事后来怎么样了",
+            )
+            .expect("valid draft")
+            .with_due_at(Some(now - chrono::Duration::hours(1))),
+            now - chrono::Duration::hours(20),
         )
         .expect("valid open loop");
 

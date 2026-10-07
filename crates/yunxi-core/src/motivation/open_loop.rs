@@ -136,13 +136,10 @@ const ESCALATED_ATTENTION_SALIENCE: u8 = 70;
 /// （`activation >= ` [`ATTENTION_ESCALATION_ACTIVATION`]）：
 ///
 /// - **到点了**：她本来就该开口提这件事；
-/// - **这一轮的话正说到它**（`topical > 0.0`，判据与 `mind` 里"问的是不是同一件事"
-///   同源）：别人把话头递到了这件事上。
-///
-/// 只有"到点"那一条腿是不够的——**没有截止时间的未结之事永远不会 `due`**
-/// （`due_at` 为空时 `activation_of` 里 `due` 为假），而"辞职那件事后来怎么样了"
-/// 这类事恰恰大多没有截止时间。少掉第二条腿，它们就永远抬不起知觉，正好在最该
-/// 被想起来的时候被丢掉。
+/// - **这一轮的话正说到它**（`topical > 0.0`）：别人把话头递到了这件事上。
+///   Core 不能调模型，词袋话题已撤，`activate_open_loops` 把 topical 置 0
+///   （失败中性）。宿主以后若传入语义分数，这条腿才会再亮。没有截止时间的
+///   未结之事因此不再靠词面抬知觉。
 ///
 /// 三条不许越过的界线：
 ///
@@ -150,10 +147,8 @@ const ESCALATED_ATTENTION_SALIENCE: u8 = 70;
 /// - **最多抬到 `Attend`**：永远不会产出 `MustHandle`。"她有件没做完的事"不是
 ///   "这话是冲她说的"，把它升格成必须处理，等于让任何一条提到旧事的群聊都
 ///   逼她开口。
-/// - **光有词面重合也不算**：`topical` 只要求"沾到边"，真正的闸门是那个激活度
-///   下限。词面判据本身很粗（"他答应今晚回话"与"今晚吃什么"就有 0.33），单靠它
-///   会让每条带"今晚"的群聊都进规划；合成之后，要么这话几乎就是在说它、要么
-///   它已经在她脑子里挂了几小时、要么它到点了。
+/// - **词面话题不是 Core 自己猜的**：`topical` 留给宿主语义分数。Core 把它置 0，
+///   所以旁听消息只有在未结之事**到点**时才会被抬起来。
 #[must_use]
 pub fn escalate_attention(
     base: crate::perception::attention::AttentionResult,
@@ -1643,12 +1638,13 @@ mod tests {
         }
     }
 
-    /// **旧事被这一轮的话说到 → 抬；刚记下的事被说到 → 不抬。**
+    /// **到点的未结之事抬知觉；词面话题已撤，没到点的不抬。**
     ///
     /// 上面那条钉的是判据本身，这条钉的是它与 [`activate_open_loops`] 的**接法**：
-    /// 激活度与词面相关度是同一个函数算出来的，不是两处各算一份。
+    /// 激活度是同一个函数算出来的。话题词袋已撤（Core 不能调模型），第二条腿
+    /// 恒为 0；第一条腿（到点）仍能抬，且与这一轮说了什么无关。
     #[test]
-    fn an_aged_loop_the_message_touches_lifts_attention_but_a_fresh_one_does_not() {
+    fn a_due_loop_lifts_attention_regardless_of_message_text() {
         use crate::perception::attention::{AttentionDisposition, AttentionReason};
         let now = Utc::now();
         let background = crate::perception::attention::AttentionResult {
@@ -1657,11 +1653,12 @@ mod tests {
             salience: 20,
         };
         let owner = Owner::Conversation(crate::ConversationId::new());
-        let loop_at = |created_at| {
+        let loop_at = |created_at, due_at| {
             OpenLoop::from_draft(
                 OpenLoopId::new(),
                 &OpenLoopDraft::new(owner, OpenLoopKind::FollowUp, "辞职那件事后来怎么样了")
-                    .expect("valid draft"),
+                    .expect("valid draft")
+                    .with_due_at(due_at),
                 created_at,
             )
             .expect("valid loop")
@@ -1679,20 +1676,23 @@ mod tests {
             .disposition
         };
 
-        // 昨天那件事已经等了很久：抬。话题词袋已撤，正文不再参与激活。
-        let aged = loop_at(now - Duration::hours(20));
+        let due = loop_at(now - Duration::hours(20), Some(now - Duration::hours(1)));
         assert_eq!(
-            lifting(&aged, "辞职的手续办完了吗"),
+            lifting(&due, "辞职的手续办完了吗"),
             AttentionDisposition::Attend
         );
-        // 同一句话，但那件事五分钟前才记下：她还没开始等它，不抬。
-        let fresh = loop_at(now - Duration::minutes(5));
+        assert_eq!(lifting(&due, "今晚吃什么"), AttentionDisposition::Attend);
+
+        let aged_not_due = loop_at(now - Duration::hours(20), None);
+        assert_eq!(
+            lifting(&aged_not_due, "辞职的手续办完了吗"),
+            AttentionDisposition::ObserveOnly
+        );
+        let fresh = loop_at(now - Duration::minutes(5), None);
         assert_eq!(
             lifting(&fresh, "辞职的手续办完了吗"),
             AttentionDisposition::ObserveOnly
         );
-        // 旧事只靠等待时长抬，跟这一轮说了什么无关。
-        assert_eq!(lifting(&aged, "今晚吃什么"), AttentionDisposition::Attend);
     }
 
     /// **一条被兑现的预期不会了结一件未结之事。**
