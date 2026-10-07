@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 /// 既没有情绪、也没有兴趣与关系等级的更新，README 承诺的"私聊会持续更新用户的
 /// 兴趣、性格、关系等级和情绪历史"自切换起就不成立。
 ///
-/// 打开之后，Core 接管的回合也会跑一次同样的会话理解：结果只喂给情绪、关系与
-/// 画像（`project_interaction_cues` + `learn_user_profile_from_message`），不参与
-/// 这一轮该不该回、回什么——理解是后台任务，不占回复延迟，也不改变消息去向。
+/// 打开之后，Core 接管的回合也会跑一次同样的会话理解：情绪/画像仍走后台投影，
+/// 规划器最多短等同一份结果来开工具通道。分类失败落中性，不回退词表。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct UnderstandingConfig {

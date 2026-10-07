@@ -674,6 +674,7 @@ impl QqActionAdapter {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         if !binding
@@ -1557,6 +1558,7 @@ impl QqActionAdapter {
                     requires_group_message_send: false,
                     requires_group_followup: false,
                     requires_external_tool: false,
+                    tool_request: false,
                     allow_reply_actions: false,
                 };
                 // 执行边的最后一道硬拦：档位与可用性都按**此刻**的事实重算。清单收窄只是
