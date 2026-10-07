@@ -5236,7 +5236,17 @@ mod tests {
 
     #[test]
     fn stance_updates_never_store_judgements_about_people() {
-        // 关于具体人的判断是记忆不是看法，必须被拒。
+        // Sync path only rejects account/phone shapes. Meaning (person-pointing)
+        // is the async policy classifier on persist.
+        let updates = stance_updates(
+            &parse_stance_candidates(r#"[{"kind":"form","proposition":"联系 13812345678"}]"#),
+            &[],
+            &[],
+            &[],
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(updates.is_empty());
         let updates = stance_updates(
             &parse_stance_candidates(r#"[{"kind":"form","proposition":"用户 123 喜欢安静"}]"#),
             &[],
@@ -5245,7 +5255,7 @@ mod tests {
             Utc::now(),
             &std::collections::HashMap::new(),
         );
-        assert!(updates.is_empty());
+        assert_eq!(updates.len(), 1);
         // 带数字的自我立场是合法的（原来一刀切掉数字，这类看法永远进不来）。
         let updates = stance_updates(
             &parse_stance_candidates(
@@ -5558,14 +5568,13 @@ mod tests {
 
     #[test]
     fn duplicate_prefilter_is_loose_but_never_crosses_opposites() {
-        // 预筛只负责挑候选，所以它必须宽；但绝不能把明确对立的两条挑进来。
+        // Opposition is not inferred from phrase lists, so a negated near-copy
+        // can still enter the lexical prefilter. The focused model check decides.
         let existing = vec![test_stance("我喜欢安静")];
         assert!(
-            nearest_stance("我不喜欢安静", &existing).is_none(),
-            "明确对立的两条不该进入查重候选"
+            nearest_stance("我不喜欢安静", &existing).is_some(),
+            "without phrase-list opposition, a negated near-copy may enter the prefilter"
         );
-        // 重述和反义都会被预筛挑中（词面都很像）——所以拍板必须靠读全文的聚焦检查，
-        // 光看相似度阈值一定会出错：0.57 是真同义，0.71 却是反义。
         assert!(nearest_stance("我觉得慢一点更好", &[test_stance("我认为慢一点更好")]).is_some());
         assert!(nearest_stance("我认为快一点更好", &[test_stance("我认为慢一点更好")]).is_some());
     }

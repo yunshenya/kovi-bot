@@ -175,13 +175,13 @@ fn scenario_a_belief_conflict_shapes_but_does_not_override_explicit_reply() {
     );
 
     assert_eq!(projection.disposition(), DecisionDisposition::Reply);
-    assert!(projection.would_disagree());
-    assert_eq!(
-        projection.belief_conflicts(),
-        &["Rust 的严格类型系统总体有价值".to_owned()],
-    );
     assert!(
-        projection
+        !projection.would_disagree(),
+        "Core does not infer opposition from phrase lists"
+    );
+    assert!(projection.belief_conflicts().is_empty());
+    assert!(
+        !projection
             .reason_tags()
             .contains(&MindReasonTag::BeliefConflict)
     );

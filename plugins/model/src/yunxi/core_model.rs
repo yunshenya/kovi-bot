@@ -11286,7 +11286,7 @@ mod tests {
     }
 
     #[test]
-    fn belief_conflict_is_surfaced_to_the_reply_context_even_without_a_reference() {
+    fn belief_conflict_is_not_inferred_from_phrase_lists() {
         let belief = BeliefSnapshot {
             id: BeliefId::new(),
             scope: MindScope::Global,
@@ -11337,14 +11337,17 @@ mod tests {
         .with_mind(mind);
         let projection =
             yunxi_core::MindDecisionProjection::for_input(&input, baseline_disposition(&input));
-        assert!(projection.would_disagree());
-        // A belief conflict with no agenda/open-question/interest reference must
-        // still surface the decision payload so the reply can acknowledge it.
+        assert!(
+            !projection.would_disagree(),
+            "Core does not infer opposition from phrase lists"
+        );
         let context = mind_context_messages(&input, &projection);
-        assert_eq!(context.len(), 4);
-        let decision = context[3].content.as_str();
-        assert!(decision.contains("belief_conflict"));
-        assert!(decision.contains("Rust 的严格类型系统总体有价值"));
+        assert_eq!(context.len(), 2);
+        assert!(
+            context
+                .iter()
+                .all(|message| !message.content.contains("belief_conflict"))
+        );
     }
 
     #[test]
