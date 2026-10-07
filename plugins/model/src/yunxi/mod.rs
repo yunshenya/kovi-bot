@@ -2546,6 +2546,7 @@ mod activity_tests {
                             action_results: 0,
                             decision_source: None,
                             decision_reason: None,
+                            hour_of_day: None,
                             pre_decision: None,
                             expression_disposition: disposition,
                         };

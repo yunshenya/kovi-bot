@@ -1258,6 +1258,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                     pre_decision: None,
                 };
                 // 三条：两条"她说会开口而什么都没发出去"（分歧），
@@ -1488,6 +1489,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                     pre_decision: None,
                 };
                 // 被门挡下的那一轮**没问过模型**（`consulted: false`），

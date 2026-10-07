@@ -44,6 +44,7 @@ struct TurnReplay {
     attention: String,
     attention_reason: String,
     salience: i16,
+    state_delta_lines: i16,
     delivered: bool,
     model_consulted: Option<bool>,
     shadow_decision: Option<String>,
@@ -199,8 +200,8 @@ async fn fetch_turn_replays(
     let limit_value = limit.unwrap_or(10000);
     let sql = "SELECT id, occurred_at, policy_version, propensity, action_set, chosen_action,
                       event_type, scope_kind, priority, attention, attention_reason, salience,
-                      delivered, model_consulted, shadow_decision, shadow_rule, recall_hits,
-                      expression_disposition, event_id
+                      state_delta_lines, delivered, model_consulted, shadow_decision, shadow_rule,
+                      recall_hits, expression_disposition, event_id
                FROM yunxi_turn_replays
                ORDER BY occurred_at DESC
                LIMIT $1";
@@ -222,6 +223,7 @@ async fn fetch_turn_replays(
             attention: row.get("attention"),
             attention_reason: row.get("attention_reason"),
             salience: row.get("salience"),
+            state_delta_lines: row.get("state_delta_lines"),
             delivered: row.get("delivered"),
             model_consulted: row.get("model_consulted"),
             shadow_decision: row.get("shadow_decision"),

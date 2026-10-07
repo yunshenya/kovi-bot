@@ -692,6 +692,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                     pre_decision: None,
                 };
                 let target = turn("target");
@@ -864,6 +865,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                     pre_decision: None,
                 };
 

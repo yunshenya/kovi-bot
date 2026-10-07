@@ -389,6 +389,7 @@ mod tests {
                     expression_disposition: Some(ImpulseDisposition::Spoken),
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                     pre_decision: None,
                 };
                 assert_eq!(

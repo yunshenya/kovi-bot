@@ -34,6 +34,9 @@ struct TurnReplay {
     attention: String,
     attention_reason: String,
     salience: i16,
+    #[serde(default)]
+    #[allow(dead_code)]
+    state_delta_lines: i16,
     delivered: bool,
     model_consulted: Option<bool>,
     shadow_decision: Option<String>,

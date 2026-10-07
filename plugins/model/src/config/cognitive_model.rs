@@ -49,8 +49,8 @@ pub struct NeuroHeadConfig {
     mode: String,
     /// 权重文件名 (相对 model_dir)
     model_file: String,
-    /// speak/silent 决策阈值
-    speak_threshold: f32,
+    /// speak/silent 决策阈值。缺省则用模型文件里调好的阈值。
+    speak_threshold: Option<f32>,
     /// 主动性阈值
     proactive_threshold: f32,
 }
@@ -70,7 +70,7 @@ impl Default for NeuroHeadConfig {
         Self {
             mode: "active".to_owned(), // Active by default
             model_file: "turn_decision.neuro.bin".to_owned(),
-            speak_threshold: 0.5,
+            speak_threshold: None,
             proactive_threshold: 0.6,
         }
     }
@@ -110,10 +110,15 @@ impl NeuroConfig {
                     _ => yunxi_neuro::HeadMode::Off,
                 },
                 model_file: self.turn_decision.model_file.clone(),
-                config: serde_json::json!({
-                    "speak_threshold": self.turn_decision.speak_threshold,
-                    "proactive_threshold": self.turn_decision.proactive_threshold,
-                }),
+                config: {
+                    let mut value = serde_json::json!({
+                        "proactive_threshold": self.turn_decision.proactive_threshold,
+                    });
+                    if let Some(threshold) = self.turn_decision.speak_threshold {
+                        value["speak_threshold"] = serde_json::json!(threshold);
+                    }
+                    value
+                },
             },
         );
 
@@ -134,7 +139,7 @@ impl NeuroHeadConfig {
         &self.model_file
     }
 
-    pub fn speak_threshold(&self) -> f32 {
+    pub fn speak_threshold(&self) -> Option<f32> {
         self.speak_threshold
     }
 
@@ -151,10 +156,12 @@ impl NeuroHeadConfig {
             !self.model_file.trim().is_empty(),
             "model.neuro.turn_decision.model_file 不能为空"
         );
-        anyhow::ensure!(
-            (0.0..=1.0).contains(&self.speak_threshold),
-            "model.neuro.turn_decision.speak_threshold 必须在 [0, 1]"
-        );
+        if let Some(threshold) = self.speak_threshold {
+            anyhow::ensure!(
+                (0.0..=1.0).contains(&threshold),
+                "model.neuro.turn_decision.speak_threshold 必须在 [0, 1]"
+            );
+        }
         anyhow::ensure!(
             (0.0..=1.0).contains(&self.proactive_threshold),
             "model.neuro.turn_decision.proactive_threshold 必须在 [0, 1]"
@@ -435,10 +442,10 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     fn neuro_config_validates_thresholds() {
         let mut config = NeuroHeadConfig::default();
-        config.speak_threshold = 1.5;
+        config.speak_threshold = Some(1.5);
         assert!(config.validate().is_err());
 
-        config.speak_threshold = 0.5;
+        config.speak_threshold = Some(0.5);
         config.proactive_threshold = -0.1;
         assert!(config.validate().is_err());
     }

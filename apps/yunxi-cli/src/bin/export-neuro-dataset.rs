@@ -1,12 +1,18 @@
 //! 导出 neuro 训练数据集：PostgreSQL (只读) → JSONL。
 //!
-//! 只读事务，数值特征 + 标签，无文本/用户 ID。
+//! 只读事务，决策前数值特征 + 规则标签，无文本/用户 ID。
+//! 列名与类型对齐生产表 `yunxi_turn_replays`：`occurred_at`（不是
+//! `replayed_at`），`salience` / `state_delta_lines` 为 SMALLINT。
+//! `state_delta_lines` 仍写入 JSONL 便于审计，但 replay-v3 特征不再使用它
+//! （落库值是整轮合计，含开口之后的迁移）。
+//! PR #33 的 11 个可空 pre-decision 列作为可选字段导出，不进入 replay-v3 向量。
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx_core::{query::query, row::Row};
 use std::io::Write;
 use std::path::PathBuf;
+use tracing::{info, warn};
 
 #[derive(Debug)]
 struct Args {
@@ -20,19 +26,18 @@ struct Args {
     limit: Option<usize>,
 }
 
-/// 导出行：纯数值特征 + 标签，无 PII。
+/// 导出行：决策前特征 + 规则标签，无 PII，无动作结果。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExportRow {
-    pub propensity: f32,
-    pub salience: f32,
+    pub occurred_at: DateTime<Utc>,
+    pub salience: i16,
     pub attention: String,
     pub priority: String,
     pub scope_kind: String,
     pub event_type: String,
-    pub state_delta_lines: i32,
-    pub action_results: i32,
+    pub state_delta_lines: i16,
+    pub hour_of_day: u8,
     pub label_speak: bool,
-    pub label_delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentioned_bot: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,8 +133,19 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    init_tracing();
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -146,14 +162,13 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("[INFO] 连接数据库...");
+    info!("connecting to database (read-only)");
     let pool = sqlx_postgres::PgPool::connect(&args.database_url).await?;
 
     std::fs::create_dir_all(&args.output_dir)?;
 
-    // 导出训练集
     let train_path = args.output_dir.join("train.jsonl");
-    eprintln!("[INFO] 导出训练集 → {:?}", train_path);
+    info!(path = %train_path.display(), "exporting train split");
     let train_file = std::fs::File::create(&train_path)?;
     let train_count = export_to_jsonl(
         &pool,
@@ -164,11 +179,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         train_file,
     )
     .await?;
-    eprintln!("[INFO] 训练集: {} 行", train_count);
+    info!(rows = train_count, "train split written");
 
-    // 导出验证集
     let val_path = args.output_dir.join("val.jsonl");
-    eprintln!("[INFO] 导出验证集 → {:?}", val_path);
+    info!(path = %val_path.display(), "exporting val split");
     let val_file = std::fs::File::create(&val_path)?;
     let val_count = export_to_jsonl(
         &pool,
@@ -179,7 +193,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         val_file,
     )
     .await?;
-    eprintln!("[INFO] 验证集: {} 行", val_count);
+    info!(rows = val_count, "val split written");
+
+    if val_count == 0 {
+        warn!("validation split is empty");
+    }
 
     eprintln!("[SUCCESS] 导出完成");
     eprintln!("  训练集: {:?} ({} 行)", train_path, train_count);
@@ -196,14 +214,15 @@ async fn export_to_jsonl(
     limit: Option<usize>,
     mut writer: impl Write,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    // 设置只读事务
     let mut tx = pool.begin().await?;
     query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
 
+    // Production columns only. `replayed_at` does not exist; SMALLINT
+    // columns must be decoded as i16.
     let mut sql = String::from(
         "SELECT 
-            propensity, salience, attention, priority, scope_kind, event_type,
-            state_delta_lines, action_results, chosen_action, delivered,
+            occurred_at, salience, attention, priority, scope_kind, event_type,
+            state_delta_lines, chosen_action,
             mentioned_bot, reply_to_bot, is_private,
             secs_since_bot_spoke, secs_since_last_inbound,
             burst_len, group_activity_1m, msg_chars, has_question,
@@ -240,41 +259,36 @@ async fn export_to_jsonl(
 
     let mut count = 0;
     for row in rows {
-        let propensity: f32 = row.try_get("propensity")?;
-        let salience: f32 = row.try_get("salience")?;
+        let occurred_at: DateTime<Utc> = row.try_get("occurred_at")?;
+        let salience: i16 = row.try_get("salience")?;
         let attention: String = row.try_get("attention")?;
         let priority: String = row.try_get("priority")?;
         let scope_kind: String = row.try_get("scope_kind")?;
         let event_type: String = row.try_get("event_type")?;
-        let state_delta_lines: i32 = row.try_get("state_delta_lines")?;
-        let action_results: i32 = row.try_get("action_results")?;
+        let state_delta_lines: i16 = row.try_get("state_delta_lines")?;
         let chosen_action: String = row.try_get("chosen_action")?;
-        let delivered: bool = row.try_get("delivered")?;
-        let mentioned_bot: Option<bool> = row.try_get("mentioned_bot").unwrap_or(None);
-        let reply_to_bot: Option<bool> = row.try_get("reply_to_bot").unwrap_or(None);
-        let is_private: Option<bool> = row.try_get("is_private").unwrap_or(None);
-        let secs_since_bot_spoke: Option<i32> = row.try_get("secs_since_bot_spoke").unwrap_or(None);
-        let secs_since_last_inbound: Option<i32> =
-            row.try_get("secs_since_last_inbound").unwrap_or(None);
-        let burst_len: Option<i16> = row.try_get("burst_len").unwrap_or(None);
-        let group_activity_1m: Option<i16> = row.try_get("group_activity_1m").unwrap_or(None);
-        let msg_chars: Option<i16> = row.try_get("msg_chars").unwrap_or(None);
-        let has_question: Option<bool> = row.try_get("has_question").unwrap_or(None);
-        let pre_state_delta_lines: Option<i16> =
-            row.try_get("pre_state_delta_lines").unwrap_or(None);
-        let turngate_score: Option<f32> = row.try_get("turngate_score").unwrap_or(None);
+        let mentioned_bot: Option<bool> = row.try_get("mentioned_bot")?;
+        let reply_to_bot: Option<bool> = row.try_get("reply_to_bot")?;
+        let is_private: Option<bool> = row.try_get("is_private")?;
+        let secs_since_bot_spoke: Option<i32> = row.try_get("secs_since_bot_spoke")?;
+        let secs_since_last_inbound: Option<i32> = row.try_get("secs_since_last_inbound")?;
+        let burst_len: Option<i16> = row.try_get("burst_len")?;
+        let group_activity_1m: Option<i16> = row.try_get("group_activity_1m")?;
+        let msg_chars: Option<i16> = row.try_get("msg_chars")?;
+        let has_question: Option<bool> = row.try_get("has_question")?;
+        let pre_state_delta_lines: Option<i16> = row.try_get("pre_state_delta_lines")?;
+        let turngate_score: Option<f32> = row.try_get("turngate_score")?;
 
         let export_row = ExportRow {
-            propensity,
+            occurred_at,
             salience,
             attention,
             priority,
             scope_kind,
             event_type,
             state_delta_lines,
-            action_results,
+            hour_of_day: u8::try_from(occurred_at.hour()).unwrap_or(0),
             label_speak: chosen_action == "speak",
-            label_delivered: delivered,
             mentioned_bot,
             reply_to_bot,
             is_private,
@@ -303,16 +317,15 @@ mod tests {
     #[test]
     fn old_rows_without_pre_decision_fields_deserialize_as_null() {
         let json = r#"{
-            "propensity": 1.0,
-            "salience": 70.0,
+            "occurred_at": "2026-09-20T12:00:00Z",
+            "salience": 70,
             "attention": "attend",
             "priority": "normal",
             "scope_kind": "conversation",
             "event_type": "message_received",
             "state_delta_lines": 2,
-            "action_results": 1,
-            "label_speak": true,
-            "label_delivered": true
+            "hour_of_day": 12,
+            "label_speak": true
         }"#;
         let row: ExportRow = serde_json::from_str(json).expect("legacy export row");
         assert_eq!(row.mentioned_bot, None);
@@ -331,16 +344,15 @@ mod tests {
     #[test]
     fn explicit_nulls_stay_none() {
         let json = r#"{
-            "propensity": 1.0,
-            "salience": 10.0,
+            "occurred_at": "2026-09-20T03:00:00Z",
+            "salience": 10,
             "attention": "observe_only",
             "priority": "low",
             "scope_kind": "conversation",
             "event_type": "message_received",
             "state_delta_lines": 0,
-            "action_results": 0,
+            "hour_of_day": 3,
             "label_speak": false,
-            "label_delivered": false,
             "mentioned_bot": null,
             "secs_since_bot_spoke": null,
             "turngate_score": null

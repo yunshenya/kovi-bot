@@ -217,7 +217,7 @@ impl Mlp {
                 }
 
                 // Backward
-                self.backward(
+                let _ = self.backward(
                     x,
                     &hidden,
                     pred,
@@ -250,9 +250,9 @@ impl Mlp {
         (avg_loss, accuracy)
     }
 
-    /// 反向传播：累积梯度到传入的缓冲区。
+    /// 反向传播：累积梯度到传入的缓冲区，并返回 `dL/d(input)`。
     #[allow(clippy::too_many_arguments)]
-    fn backward(
+    pub(crate) fn backward(
         &self,
         input: &[f32],
         hidden: &[f32],
@@ -264,7 +264,7 @@ impl Mlp {
         grad_b1: &mut [f32],
         grad_w2: &mut [f32],
         grad_b2: &mut f32,
-    ) {
+    ) -> Vec<f32> {
         // dL/d(output) 取决于 loss 类型
         let d_output = if let Some(focal) = focal_config {
             compute_focal_gradient(pred, target, focal, class_weight_pos)
@@ -290,14 +290,76 @@ impl Mlp {
         }
 
         // Input layer
+        let mut d_input = vec![0.0; self.input_size];
         for i in 0..self.hidden_size {
             if d_hidden[i].abs() > 1e-10 {
                 for j in 0..self.input_size {
                     grad_w1[i * self.input_size + j] += d_hidden[i] * input[j];
+                    d_input[j] += d_hidden[i] * self.w1[i * self.input_size + j];
                 }
                 grad_b1[i] += d_hidden[i];
             }
         }
+        d_input
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_sgd(
+        &mut self,
+        grad_w1: &[f32],
+        grad_b1: &[f32],
+        grad_w2: &[f32],
+        grad_b2: f32,
+        learning_rate: f32,
+        l2_lambda: f32,
+        batch_len: usize,
+    ) {
+        let batch_scale = learning_rate / batch_len.max(1) as f32;
+        for i in 0..self.w1.len() {
+            self.w1[i] -= batch_scale * (grad_w1[i] + l2_lambda * self.w1[i]);
+        }
+        for i in 0..self.b1.len() {
+            self.b1[i] -= batch_scale * grad_b1[i];
+        }
+        for i in 0..self.w2.len() {
+            self.w2[i] -= batch_scale * (grad_w2[i] + l2_lambda * self.w2[i]);
+        }
+        self.b2 -= batch_scale * grad_b2;
+    }
+
+    pub(crate) fn apply_input_layer_sgd(
+        &mut self,
+        grad_w1: &[f32],
+        grad_b1: &[f32],
+        learning_rate: f32,
+        l2_lambda: f32,
+        batch_len: usize,
+    ) {
+        let batch_scale = learning_rate / batch_len.max(1) as f32;
+        for i in 0..self.w1.len() {
+            self.w1[i] -= batch_scale * (grad_w1[i] + l2_lambda * self.w1[i]);
+        }
+        for i in 0..self.b1.len() {
+            self.b1[i] -= batch_scale * grad_b1[i];
+        }
+    }
+
+    /// Infer hidden size from a serialized MLP given its input dim.
+    ///
+    /// Weight layout is `hidden*input + hidden + hidden + 1` little-endian f32s.
+    pub fn infer_hidden_size(bytes: &[u8], input_size: usize) -> Result<usize, &'static str> {
+        if !bytes.len().is_multiple_of(4) {
+            return Err("weight byte length is not a multiple of 4");
+        }
+        let floats = bytes.len() / 4;
+        if floats < 1 {
+            return Err("empty MLP weights");
+        }
+        let denom = input_size + 2;
+        if denom == 0 || !(floats - 1).is_multiple_of(denom) {
+            return Err("cannot infer hidden size from weight length");
+        }
+        Ok((floats - 1) / denom)
     }
 
     /// 序列化权重为字节 (LE f32)。

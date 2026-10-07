@@ -14,11 +14,12 @@
 ## 测量结果 (实测)
 
 **训练**: less-separable synthetic (400 train + 120 val, seed 42 / val seed 99, 80 epochs)
-- Labels mix salience / attention / priority / state with ~12% flips; propensity is only a weak correlate (`generate_noisy_turn_rows`)
-- **Model Speak F1**: **0.682**
-- **Baseline (propensity >= 0.5) Speak F1**: **0.505**
-- Training CLI refuses to write a model that does not strictly beat this baseline unless `--force`
-- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests::noisy_synthetic_model_reports_f1_against_baseline -- --nocapture`
+- Labels mix salience / attention / priority / event_type / state with ~12% flips (`generate_noisy_turn_rows`)
+- **Baselines**: Laplace lookup table on `(attention, event_type, priority, scope)` cells, plus an additive logistic regression on `attention` + `event_type`. Production `propensity` is constant 1.0 and is not a baseline.
+- The gate compares the model to the **strongest** of those baselines. Lookup/model decision thresholds are tuned on a held-out slice of **train** (default last 20%), never on val/test.
+- Training CLI refuses to write a model that does not strictly beat the strongest baseline F1, or that has lower PR-AUC than the strongest baseline, or when the val split has fewer than 50 speak positives, unless `--force`
+- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 22-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99, replay-v3): end-to-end MLP Speak F1 **0.564**, `--no-encoder` raw features **0.559**. They are effectively tied; the end-to-end MLP is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
+- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests -- --nocapture`
 - **模型文件大小**: 5,748 bytes (~5.6 KB)
 - **推理延迟 (loaded model)**:
   - Median: **677 ns (0.677 µs)**
@@ -83,8 +84,10 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 3. **注入**: `plugins/model/src/yunxi/bridge.rs:1849-1852`
    - 在构造 `CoreServices` 时，如果 `neuro_runtime` 可用，通过 `.with_neuro_advisor()` 注入
 
-4. **决策点**: `crates/yunxi-core/src/platform/driver.rs:755-821` (`planned_report` 函数)
-   - 规则决策完成后，如果 advisor 存在且返回 Some，对 Speak/Silent 决策应用神经覆写
+4. **决策点**: `CognitiveRuntime::apply_neuro_speak_gate`（规划之后、派发之前）
+   - 规则 speak/silent 从**计划**读出，顾问只看决策前特征
+   - neuro `silent` **撤掉** turn-output speak intent，回复不会发出去
+   - neuro `speak` **放行**已经规划好的回复；没有规划文本时不编模板
    - 记录决策来源（`decision_source: "neuro"` 或 `"rules"`）和原因到 `TurnReplay`
    - Initiative 和 Act 不受影响（神经顾问只处理 Speak vs Silent）
 
@@ -101,23 +104,28 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 3. **tone_intensity**: 语气强度（0=平静，1=强烈，连续值）
 4. **length_bucket**: 回复长度桶（0=短，1=中，2=长，分类）
 
-### 特征
+### 特征（`FEATURE_SCHEMA_VERSION = replay-v3`）
 
-从 `yunxi_turn_replays` 表提取数值特征（**无文本、无用户标识**）：
+从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）：
 
-- `propensity` (倾向值)
-- `salience` (显著度，归一化 [0,100] → [0,1])
-- `attention` (one-hot: attend / must_handle / observe_only / ignore)
-- `priority` (one-hot: urgent / high / normal / low)
-- `scope_kind` (one-hot: conversation / group)
-- `state_delta_lines > 0` (布尔：是否有状态变化)
-- `action_results` (归一化 [0,10] → [0,1])
+| 特征 | 决策前可用性 |
+|---|---|
+| `event_*` (message_received / idle_tick / message_interpreted / interaction_cues_observed / autonomous_conversation_tick / maintenance_tick / message_collision_detected / tool_completed / other) | 事件入站即知 |
+| `salience_norm` | 注意力闸门之前 |
+| `attention_*` (attend / must_handle / observe_only / ignore) | 注意力闸门之前 |
+| `priority_*` (high / normal / low；生产取值，无 urgent) | 事件信封 |
+| `scope_*` (conversation / global / person；生产取值，无 group) | 事件信封 |
+| `hour_sin` / `hour_cos` | 事件 `occurred_at` 的小时（不是墙上时钟） |
 
-**特征维度**: 14 维 → 编码器 → 16 维 → 回合决策头
+**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。
+
+PR #33 的 11 个可空 pre-decision 列（`mentioned_bot`、`reply_to_bot`、`is_private`、`secs_since_bot_spoke`、`secs_since_last_inbound`、`burst_len`、`group_activity_1m`、`msg_chars`、`has_question`、`pre_state_delta_lines`、`turngate_score`）仍写入账本、并作为可选字段导出。它们**不**进入 replay-v3 输入向量；纳入模型需要 replay-v4 与 train/serve 对等测试。
+
+**特征维度**: 22 维 → 编码器 → 16 维 → 回合决策头
 
 ### 标签
 
-- **speak**: `delivered=true AND chosen_action LIKE '%speak%'`
+- **speak**: 规则自己的决策 `chosen_action == "speak"`（不是 `delivered`）
 - **proactive**: 从训练数据中提取（需要额外标注或启发式规则）
 - **tone/length**: 从正文长度和语气词统计得出（训练时）
 
@@ -134,23 +142,31 @@ cargo run --bin export-neuro-dataset \
 cargo run --bin train-turn-decision \
   --train-jsonl data/neuro/train.jsonl \
   --val-jsonl data/neuro/val.jsonl \
-  --output-dir models/yunxi-neuro/ \
+  --output models/yunxi-neuro/turn_decision.neuro.bin \
   --seed 42
 
-# 3. 评估
+# 3. 评估（位置参数或 --model / --test-jsonl；基线必须走 --train-jsonl）
 cargo run --bin eval-turn-decision \
   --model models/yunxi-neuro/turn_decision.neuro.bin \
-  --test-jsonl data/neuro/val.jsonl
+  --test-jsonl data/neuro/val.jsonl \
+  --train-jsonl data/neuro/train.jsonl
 ```
 
-**训练时保证**：CLI 拒绝写入验证集不超过规则/propensity 基线的模型（除非 `--force`）。
+**训练时保证**：
+- 报告 (a) 与规则标签的一致率（accuracy、speak P/R/F1、PR-AUC）和 (b) 查找表 + 逻辑回归两条基线，闸门对最强者
+- 拒绝写入未超过最强基线 F1、或 PR-AUC 低于最强基线的模型（除非 `--force`）
+- 验证集 speak 正例 < 50 时拒绝闸门并打印各滚动窗口正例数与 Wilson 置信区间（除非 `--force`）
+- `--window-days auto`（默认）：验证跨度不足 14 天用 1 天窗，否则 7 天
+- `--class-weight-positive F|auto` 控制类别权重（默认 `auto` = 1/speak_rate）
+- 默认端到端训练编码器；`--no-encoder` 让头直接吃原始特征
 
 ### 评估指标
 
-- Speak 类别: Precision, Recall, F1, PR-AUC
-- 对比基线: 规则决策 + propensity 阈值
-- 校准: Brier score, calibration curve
-- 类别不平衡处理: Focal loss + 类别权重 (speak ~4%, 用 24x 权重)
+- Speak 类别: Precision, Recall, F1, accuracy，带 Wilson 95% CI；PR-AUC（average precision）
+- 对比基线: 查找表（Laplace，attention×event_type×priority×scope）与 attention+event_type 逻辑回归，取最强
+- 10 桶可靠性表：每桶 `n` / 平均预测概率 / 平均标签
+- 滚动窗口 / 分层：按 `occurred_at` 切窗口，打印每窗正例数
+- 类别不平衡处理: Focal loss + `--class-weight-positive`
 
 ### 配置
 
@@ -201,8 +217,8 @@ Owner 决定：**不要 shadow 观察期**（担心被遗忘），改用多重�
 CLI 拒绝写入 / 提升验证集不超过基线的模型：
 
 ```bash
-# 训练后自动评估 vs 基线
-# 若 speak_f1 < baseline_f1 或 pr_auc < baseline_auc:
+# 训练后自动评估 vs 最强基线（查找表 / 逻辑回归）
+# 若 speak_f1 <= strongest_baseline_f1 或 pr_auc < strongest_baseline_ap:
 #   拒绝写入模型，返回错误
 # 除非: --force 强制覆盖（仅用于实验）
 ```
@@ -327,21 +343,15 @@ pub trait NeuroHead: Send + Sync {
 
 ```json
 {
-  "id": 123,
   "occurred_at": "2026-10-01T12:00:00Z",
-  "propensity": 0.75,
   "salience": 60,
-  "action_results": 1,
   "state_delta_lines": 2,
   "attention": "attend",
   "priority": "normal",
   "scope_kind": "conversation",
   "event_type": "message_received",
-  "label_speak": true,
-  "label_delivered": true,
-  "policy_version": "v1.0",
-  "model_consulted": false,
-  "shadow_decision": null
+  "hour_of_day": 12,
+  "label_speak": true
 }
 ```
 
@@ -361,7 +371,7 @@ pub trait NeuroHead: Send + Sync {
 
 ```bash
 cd /workspace
-cargo run --release --features export --bin export-neuro-dataset -- \
+cargo run --release --bin export-neuro-dataset -- \
   --database-url "$DATABASE_URL" \
   --train-start 2026-01-01 --train-end 2026-09-01 \
   --val-start 2026-09-01 --val-end 2026-10-01 \
@@ -380,24 +390,27 @@ cargo run --release --bin train-turn-decision -- \
   --learning-rate 0.01 \
   --hidden-size 16 \
   --seed 42
+# 可选: --no-encoder  （头直接吃 22 维原始特征）
 ```
 
-训练器自动评估 vs 基线，拒绝写入不达标的模型。
+训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC 与 10 桶可靠性表。F1 未超过最强基线或 PR-AUC 更低则拒绝写入。
 
 ### 3. 评估
 
 ```bash
 cargo run --release --bin eval-turn-decision -- \
-  --model models/yunxi-neuro/turn_decision.neuro.bin \
-  --test-jsonl data/neuro/val.jsonl \
-  --baseline-propensity-threshold 0.5
+  models/yunxi-neuro/turn_decision.neuro.bin \
+  data/neuro/val.jsonl \
+  --train-jsonl data/neuro/train.jsonl
 ```
 
+同样接受 `--model` / `--test-jsonl` / `--train-jsonl`。`--train-jsonl` 必填：基线只在训练行上拟合。
+
 输出：
-- Speak: Precision, Recall, F1, PR-AUC
-- Confusion matrix
-- Calibration curve
-- vs baseline comparison
+- Speak: Precision, Recall, F1, PR-AUC，以及 TP/FP/TN/FN
+- 10 桶可靠性表（每桶计数、平均预测、平均标签）
+- vs 最强基线（查找表 / 逻辑回归）
+- 滚动窗口及每窗正例数
 
 ### 4. 在线集成
 
@@ -447,11 +460,8 @@ curl http://localhost:8080/admin/neuro/status
 # 单元测试
 cargo test -p yunxi-neuro
 
-# 集成测试（需要测试数据库）
-cargo test -p yunxi-neuro --features export
-
-# 训练冒烟测试（合成数据）
-cargo test -p yunxi-neuro --test train_smoke
+# 训练 / 评估 CLI 测试（合成 JSONL，不含真实回放）
+cargo test --bin train-turn-decision --bin eval-turn-decision
 ```
 
 测试覆盖：

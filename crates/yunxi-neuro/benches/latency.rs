@@ -6,7 +6,6 @@ use yunxi_neuro::{
 };
 
 fn main() {
-    // Create runtime with default config
     let mut heads = std::collections::HashMap::new();
     heads.insert(
         "turn_decision".to_string(),
@@ -28,29 +27,24 @@ fn main() {
 
     let runtime = NeuroRuntime::new(config);
 
-    // Sample input
     let row = TurnReplayRow {
-        propensity: 0.8,
         salience: 70,
         attention: "attend".to_string(),
         priority: "normal".to_string(),
         scope_kind: "conversation".to_string(),
         event_type: "message_received".to_string(),
         state_delta_lines: 3,
-        action_results: 1,
         chosen_action: "speak".to_string(),
-        delivered: true,
+        hour_of_day: Some(15),
         ..TurnReplayRow::default()
     };
 
     let features = extract_features_from_replay(&row);
 
-    // Warmup
     for _ in 0..100 {
         runtime.predict_turn_decision(&features.features);
     }
 
-    // Measure
     let iterations = 10_000;
     let start = Instant::now();
     for _ in 0..iterations {

@@ -5428,8 +5428,9 @@ impl KoviModelBackend {
     /// Returns None if neuro unavailable (model missing, circuit breaker tripped, etc.),
     /// caller should use rule-based decision.
     ///
-    /// Now wired into Core via TurnDecisionAdvisor implementation in yunxi-neuro.
-    /// See crates/yunxi-core/src/platform/driver.rs planned_report() for integration.
+    /// Now wired into Core via TurnDecisionAdvisor. Core consults the advisor
+    /// after the rule speak/silent decision is known from the plan and before
+    /// speak intents dispatch (`CognitiveRuntime::apply_neuro_speak_gate`).
     #[allow(dead_code)]
     pub(crate) fn predict_turn_neuro(
         &self,
@@ -5446,16 +5447,14 @@ impl KoviModelBackend {
             .count();
 
         let mut features_row = yunxi_neuro::TurnReplayRow {
-            propensity: replay.propensity,
             salience: replay.salience.into(),
             attention: replay.attention.clone(),
             priority: replay.priority.clone(),
             scope_kind: replay.scope_kind.clone(),
             event_type: replay.event_type.clone(),
             state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
-            action_results: replay.action_results.into(),
             chosen_action: replay.chosen_action.clone(),
-            delivered: replay.delivered,
+            hour_of_day: replay.hour_of_day,
             ..yunxi_neuro::TurnReplayRow::default()
         };
         features_row.apply_pre_decision(replay);
