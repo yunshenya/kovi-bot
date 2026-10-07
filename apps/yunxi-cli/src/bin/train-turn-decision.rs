@@ -1,24 +1,30 @@
 //! 训练 neuro 回合决策头。
 //!
-//! 从 JSONL 读取 → 训练 → 评估 vs 基线 → 写入权重（拒绝不达标模型）。
+//! 从 JSONL 读取 → 训练 → 与平凡特征基线对比 → 写入权重（拒绝不达标模型）。
+//!
+//! 标签是规则自己的 speak/silent 决策。闸门要求：
+//! 1. 验证集 speak 正例不少于阈值（默认 50），否则拒绝（除非 --force）
+//! 2. 模型 speak F1 严格超过 attention+event_type 逻辑回归基线（除非 --force）
 
+use chrono::{DateTime, Duration, Utc};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use tracing::{info, warn};
+use yunxi_neuro::{ClassMetrics, evaluate_binary, train_trivial_feature_baseline, wilson_interval};
 
 /// 导出行（与 export-neuro-dataset 产出格式匹配）。
 #[derive(Debug, serde::Deserialize)]
 struct ExportRow {
-    propensity: f32,
-    salience: f32,
+    occurred_at: DateTime<Utc>,
+    salience: i16,
     attention: String,
     priority: String,
     scope_kind: String,
     event_type: String,
-    state_delta_lines: i32,
-    action_results: i32,
+    state_delta_lines: i16,
+    hour_of_day: u8,
     label_speak: bool,
-    label_delivered: bool,
 }
 
 #[derive(Debug)]
@@ -31,6 +37,9 @@ struct Args {
     learning_rate: f32,
     hidden_size: usize,
     encoder_dim: usize,
+    class_weight_positive: Option<f32>,
+    min_val_positives: usize,
+    window_days: i64,
     force: bool,
 }
 
@@ -44,6 +53,9 @@ fn parse_args() -> Result<Args, String> {
     let mut learning_rate = 0.01;
     let mut hidden_size = 16;
     let mut encoder_dim = 16;
+    let mut class_weight_positive = None;
+    let mut min_val_positives = 50;
+    let mut window_days = 7;
     let mut force = false;
 
     while let Some(arg) = args.next() {
@@ -58,22 +70,40 @@ fn parse_args() -> Result<Args, String> {
             }
             "--hidden-size" => hidden_size = args.next().and_then(|s| s.parse().ok()).unwrap_or(16),
             "--encoder-dim" => encoder_dim = args.next().and_then(|s| s.parse().ok()).unwrap_or(16),
+            "--class-weight-positive" => {
+                let raw = args.next().ok_or("缺少 --class-weight-positive 值")?;
+                if raw == "auto" {
+                    class_weight_positive = None;
+                } else {
+                    class_weight_positive = Some(
+                        raw.parse()
+                            .map_err(|e| format!("解析 --class-weight-positive 失败: {e}"))?,
+                    );
+                }
+            }
+            "--min-val-positives" => {
+                min_val_positives = args.next().and_then(|s| s.parse().ok()).unwrap_or(50)
+            }
+            "--window-days" => window_days = args.next().and_then(|s| s.parse().ok()).unwrap_or(7),
             "--force" => force = true,
             "--help" => {
                 eprintln!(
                     "用法: train-turn-decision [选项]
 
 选项:
-  --train-jsonl FILE          训练集 JSONL 文件
-  --val-jsonl FILE            验证集 JSONL 文件
-  --output FILE               输出权重文件
-  --seed N                    随机种子（默认 42）
-  --epochs N                  训练轮数（默认 100）
-  --learning-rate F           学习率（默认 0.01）
-  --hidden-size N             隐藏层大小（默认 16）
-  --encoder-dim N             编码器输出维度（默认 16）
-  --force                     强制写入，即使未超过基线
-  --help                      显示此帮助
+  --train-jsonl FILE              训练集 JSONL 文件
+  --val-jsonl FILE                验证集 JSONL 文件
+  --output FILE                   输出权重文件
+  --seed N                        随机种子（默认 42）
+  --epochs N                      训练轮数（默认 100）
+  --learning-rate F               学习率（默认 0.01）
+  --hidden-size N                 隐藏层大小（默认 16）
+  --encoder-dim N                 编码器输出维度（默认 16）
+  --class-weight-positive F|auto  speak 类别权重（默认 auto = 1/speak_rate）
+  --min-val-positives N           验证集最少正例（默认 50）；不足则拒绝闸门
+  --window-days N                 滚动窗口天数（默认 7）
+  --force                         强制写入（跳过基线与正例门槛）
+  --help                          显示此帮助
 "
                 );
                 std::process::exit(0);
@@ -91,11 +121,25 @@ fn parse_args() -> Result<Args, String> {
         learning_rate,
         hidden_size,
         encoder_dim,
+        class_weight_positive,
+        min_val_positives,
+        window_days,
         force,
     })
 }
 
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
 fn main() {
+    init_tracing();
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -117,51 +161,56 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         TurnDecisionConfig, TurnDecisionHead, TurnFeatures, extract_features_from_replay,
     };
 
-    eprintln!("[INFO] 加载训练数据: {:?}", args.train_jsonl);
+    info!(path = %args.train_jsonl.display(), "loading train jsonl");
     let train_data = load_jsonl(&args.train_jsonl)?;
-    eprintln!("[INFO] 训练集: {} 行", train_data.len());
+    info!(rows = train_data.len(), "train rows");
 
-    eprintln!("[INFO] 加载验证数据: {:?}", args.val_jsonl);
+    info!(path = %args.val_jsonl.display(), "loading val jsonl");
     let val_data = load_jsonl(&args.val_jsonl)?;
-    eprintln!("[INFO] 验证集: {} 行", val_data.len());
+    info!(rows = val_data.len(), "val rows");
 
-    // 提取特征
-    eprintln!("[INFO] 提取特征...");
     let train_features: Vec<TurnFeatures> = train_data
         .iter()
         .map(export_row_to_replay_row)
         .map(|row| extract_features_from_replay(&row))
         .collect();
-
     let val_features: Vec<TurnFeatures> = val_data
         .iter()
         .map(export_row_to_replay_row)
         .map(|row| extract_features_from_replay(&row))
         .collect();
+    let train_rows: Vec<_> = train_data.iter().map(export_row_to_replay_row).collect();
+    let val_rows: Vec<_> = val_data.iter().map(export_row_to_replay_row).collect();
 
     let schema = FeatureSchema::current();
-    eprintln!("[INFO] 特征维度: {}", schema.feature_count());
-    eprintln!("[INFO] 特征版本: {}", schema.version);
-    eprintln!("[INFO] Schema hash: {}", schema.schema_hash);
-
-    // 统计类别分布
-    let train_speak_count = train_features.iter().filter(|f| f.label > 0.5).count();
-    let train_speak_rate = train_speak_count as f32 / train_features.len() as f32;
-    eprintln!(
-        "[INFO] 训练集 speak 比例: {:.2}% ({} / {})",
-        train_speak_rate * 100.0,
-        train_speak_count,
-        train_features.len()
+    info!(
+        dim = schema.feature_count(),
+        version = %schema.version,
+        hash = %schema.schema_hash,
+        "feature schema"
     );
 
-    // 创建编码器和头
-    eprintln!("[INFO] 初始化模型 (seed={})", args.seed);
+    let train_speak_count = train_features.iter().filter(|f| f.label > 0.5).count();
+    let train_speak_rate = train_speak_count as f32 / train_features.len().max(1) as f32;
+    info!(
+        speak = train_speak_count,
+        total = train_features.len(),
+        rate = train_speak_rate,
+        "train speak rate"
+    );
+
+    let val_speak_count = val_features.iter().filter(|f| f.label > 0.5).count();
+    eprintln!(
+        "[INFO] 验证集正例: {val_speak_count} / {} (门槛 {})",
+        val_features.len(),
+        args.min_val_positives
+    );
+
     let encoder_config = EncoderConfig {
         hidden_size: args.hidden_size,
         output_dim: args.encoder_dim,
     };
     let encoder = SharedEncoder::new(schema.feature_count(), encoder_config, args.seed);
-
     let turn_config = TurnDecisionConfig {
         hidden_size: args.hidden_size,
         speak_threshold: 0.5,
@@ -169,8 +218,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut head = TurnDecisionHead::new(args.encoder_dim, turn_config, args.seed + 1);
 
-    // 训练配置（类别权重 = 1/speak_rate）
-    let class_weight = 1.0 / train_speak_rate.max(0.01);
+    let class_weight = args
+        .class_weight_positive
+        .unwrap_or_else(|| 1.0 / train_speak_rate.max(0.01));
     let training_config = TrainingConfig {
         learning_rate: args.learning_rate,
         l2_lambda: 0.0001,
@@ -179,22 +229,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         class_weight_positive: class_weight,
         focal_loss: Some(FocalLossConfig::default()),
     };
-
-    eprintln!("[INFO] 训练配置:");
-    eprintln!("  epochs: {}", training_config.epochs);
-    eprintln!("  learning_rate: {}", training_config.learning_rate);
-    eprintln!("  class_weight: {:.1}", class_weight);
-    eprintln!(
-        "  focal_loss: gamma={}, alpha={}",
-        training_config.focal_loss.as_ref().unwrap().gamma,
-        training_config.focal_loss.as_ref().unwrap().alpha
+    info!(
+        epochs = training_config.epochs,
+        learning_rate = training_config.learning_rate,
+        class_weight,
+        "training config"
     );
 
-    // 简化训练：只训练 speak 任务（其他任务需要额外标注）
-    eprintln!("[INFO] 训练中...");
     let mut rng = yunxi_neuro::Rng::new(args.seed);
-
-    // 先编码所有训练数据
     let x_train: Vec<Vec<f32>> = train_features
         .iter()
         .map(|f| encoder.encode(&f.features))
@@ -209,7 +251,6 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             &training_config,
             &mut rng,
         );
-
         if epoch % 10 == 0 || epoch == training_config.epochs - 1 {
             eprintln!(
                 "  epoch {}/{}: loss={:.4}, acc={:.3}",
@@ -221,62 +262,171 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 评估
-    eprintln!("[INFO] 评估验证集...");
     let x_val: Vec<Vec<f32>> = val_features
         .iter()
         .map(|f| encoder.encode(&f.features))
         .collect();
     let y_val: Vec<f32> = val_features.iter().map(|f| f.label).collect();
-
     let metrics = evaluate_speak(&head, &x_val, &y_val);
-    eprintln!("[INFO] 验证集指标:");
-    eprintln!("  Speak Precision: {:.3}", metrics.precision);
-    eprintln!("  Speak Recall: {:.3}", metrics.recall);
-    eprintln!("  Speak F1: {:.3}", metrics.f1);
-    eprintln!("  Accuracy: {:.3}", metrics.accuracy);
+    report_metrics("模型 vs 规则标签（模仿）", &metrics);
 
-    // 基线对比（propensity 阈值）
-    eprintln!("[INFO] 计算基线（propensity >= 0.5）...");
-    let baseline_metrics = evaluate_baseline(&val_data);
-    eprintln!("[INFO] 基线指标:");
-    eprintln!("  Speak Precision: {:.3}", baseline_metrics.precision);
-    eprintln!("  Speak Recall: {:.3}", baseline_metrics.recall);
-    eprintln!("  Speak F1: {:.3}", baseline_metrics.f1);
+    let baseline = train_trivial_feature_baseline(&train_rows, 80);
+    let baseline_metrics = evaluate_binary(|row| baseline.predict_speak(row), &val_rows);
+    report_metrics("平凡特征基线（attention + event_type）", &baseline_metrics);
 
-    // 判断是否超过基线
-    if !commit_allowed(metrics.f1, baseline_metrics.f1, args.force) {
-        eprintln!(
-            "[ERROR] 模型 F1 ({:.3}) 未超过基线 ({:.3})",
-            metrics.f1, baseline_metrics.f1
-        );
-        eprintln!("[ERROR] 拒绝写入模型。使用 --force 强制覆盖。");
-        return Err("模型未达到基线要求".into());
+    report_windows(
+        &val_data,
+        &val_rows,
+        &head,
+        &encoder,
+        &baseline,
+        args.window_days,
+    );
+
+    let gate = gate_decision(
+        metrics.f1,
+        baseline_metrics.f1,
+        metrics.positives(),
+        args.min_val_positives,
+        args.force,
+    );
+    match gate {
+        GateDecision::Allow => {}
+        GateDecision::RefuseFewPositives { positives, minimum } => {
+            warn!(positives, minimum, "validation positives below threshold");
+            eprintln!(
+                "[ERROR] 验证集正例 {positives} < {minimum}，闸门拒绝。时间切分在 2026-10-02 之后 speak 率骤降时尤其危险。使用 --force 强制覆盖。"
+            );
+            return Err("验证集正例不足，拒绝写入".into());
+        }
+        GateDecision::RefuseBelowBaseline {
+            model_f1,
+            baseline_f1,
+        } => {
+            eprintln!("[ERROR] 模型 F1 ({model_f1:.3}) 未超过平凡特征基线 ({baseline_f1:.3})");
+            eprintln!("[ERROR] 拒绝写入模型。使用 --force 强制覆盖。");
+            return Err("模型未达到基线要求".into());
+        }
     }
 
-    if metrics.f1 <= baseline_metrics.f1 {
-        eprintln!("[WARN] 模型未超过基线，但使用 --force 强制写入");
+    if args.force && (metrics.f1 <= baseline_metrics.f1 || val_speak_count < args.min_val_positives)
+    {
+        warn!("--force writing a model that failed the training gate");
+        eprintln!("[WARN] 未通过闸门，但使用 --force 强制写入");
     }
 
-    // 写入权重（完整模型：encoder + head + metadata）
-    eprintln!("[INFO] 写入权重: {:?}", args.output);
     if let Some(parent) = args.output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
     yunxi_neuro::save_complete_model(&encoder, &head, &schema.schema_hash, &args.output)?;
-
     let file_size = std::fs::metadata(&args.output)?.len();
-
     eprintln!("[SUCCESS] 训练完成");
     eprintln!("  模型文件: {:?}", args.output);
-    eprintln!("  权重大小: {} bytes", file_size);
+    eprintln!("  权重大小: {file_size} bytes");
     eprintln!(
-        "  Speak F1: {:.3} (基线: {:.3})",
+        "  Speak F1: {:.3} (平凡特征基线: {:.3})",
         metrics.f1, baseline_metrics.f1
     );
 
     Ok(())
+}
+
+fn report_metrics(title: &str, metrics: &ClassMetrics) {
+    let (p_lo, p_hi) = wilson_interval(
+        metrics.true_positives,
+        metrics.true_positives + metrics.false_positives,
+    );
+    let (r_lo, r_hi) = wilson_interval(
+        metrics.true_positives,
+        metrics.true_positives + metrics.false_negatives,
+    );
+    eprintln!("[INFO] {title}");
+    eprintln!(
+        "  positives={}  TP={} FP={} TN={} FN={}",
+        metrics.positives(),
+        metrics.true_positives,
+        metrics.false_positives,
+        metrics.true_negatives,
+        metrics.false_negatives
+    );
+    eprintln!(
+        "  Accuracy: {:.3}  Speak P: {:.3} [{:.3}, {:.3}]  R: {:.3} [{:.3}, {:.3}]  F1: {:.3}",
+        metrics.accuracy, metrics.precision, p_lo, p_hi, metrics.recall, r_lo, r_hi, metrics.f1
+    );
+}
+
+fn report_windows(
+    val_data: &[ExportRow],
+    val_rows: &[yunxi_neuro::TurnReplayRow],
+    head: &yunxi_neuro::TurnDecisionHead,
+    encoder: &yunxi_neuro::SharedEncoder,
+    baseline: &yunxi_neuro::TrivialFeatureBaseline,
+    window_days: i64,
+) {
+    if val_data.is_empty() {
+        return;
+    }
+    let min = val_data.iter().map(|row| row.occurred_at).min().unwrap();
+    let max = val_data.iter().map(|row| row.occurred_at).max().unwrap();
+    let span = max - min;
+    if span < Duration::days(1) {
+        eprintln!("[INFO] 验证集时间跨度不足一天，跳过滚动窗口");
+        return;
+    }
+    let step = Duration::days(window_days.max(1));
+    let mut start = min;
+    let mut index = 1;
+    while start <= max {
+        let end = start + step;
+        let members: Vec<usize> = val_data
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.occurred_at >= start && row.occurred_at < end)
+            .map(|(i, _)| i)
+            .collect();
+        if !members.is_empty() {
+            let window_rows: Vec<_> = members.iter().map(|&i| val_rows[i].clone()).collect();
+            let positives = window_rows
+                .iter()
+                .filter(|row| row.chosen_action == "speak")
+                .count();
+            let mut tp = 0;
+            let mut fp = 0;
+            let mut tn = 0;
+            let mut fn_count = 0;
+            for &i in &members {
+                let encoded = encoder
+                    .encode(&yunxi_neuro::extract_features_from_replay(&val_rows[i]).features);
+                let pred = head.predict_structured(&encoded).speak_prob >= 0.5;
+                let truth = val_rows[i].chosen_action == "speak";
+                match (pred, truth) {
+                    (true, true) => tp += 1,
+                    (true, false) => fp += 1,
+                    (false, false) => tn += 1,
+                    (false, true) => fn_count += 1,
+                }
+            }
+            let model = ClassMetrics::from_counts(tp, fp, tn, fn_count);
+            let base = evaluate_binary(|row| baseline.predict_speak(row), &window_rows);
+            eprintln!(
+                "[INFO] 窗口 {index} {} .. {}  n={} positives={}  model F1={:.3}  baseline F1={:.3}",
+                start.format("%Y-%m-%d"),
+                end.format("%Y-%m-%d"),
+                members.len(),
+                positives,
+                model.f1,
+                base.f1
+            );
+            if positives < 50 {
+                warn!(
+                    window = index,
+                    positives, "rolling window has few speak positives"
+                );
+            }
+        }
+        start = end;
+        index += 1;
+    }
 }
 
 fn load_jsonl(path: &std::path::Path) -> Result<Vec<ExportRow>, Box<dyn std::error::Error>> {
@@ -299,35 +449,26 @@ fn load_jsonl(path: &std::path::Path) -> Result<Vec<ExportRow>, Box<dyn std::err
 
 fn export_row_to_replay_row(row: &ExportRow) -> yunxi_neuro::TurnReplayRow {
     yunxi_neuro::TurnReplayRow {
-        propensity: row.propensity,
-        salience: row.salience as i16,
+        salience: row.salience,
         attention: row.attention.clone(),
         priority: row.priority.clone(),
         scope_kind: row.scope_kind.clone(),
         event_type: row.event_type.clone(),
-        state_delta_lines: row.state_delta_lines as i16,
-        action_results: row.action_results,
+        state_delta_lines: row.state_delta_lines,
         chosen_action: if row.label_speak {
             "speak".to_string()
         } else {
             "silent".to_string()
         },
-        delivered: row.label_delivered,
+        hour_of_day: Some(row.hour_of_day),
     }
-}
-
-struct Metrics {
-    precision: f32,
-    recall: f32,
-    f1: f32,
-    accuracy: f32,
 }
 
 fn evaluate_speak(
     head: &yunxi_neuro::TurnDecisionHead,
     x_val: &[Vec<f32>],
     y_val: &[f32],
-) -> Metrics {
+) -> ClassMetrics {
     let mut tp = 0;
     let mut fp = 0;
     let mut tn = 0;
@@ -335,52 +476,8 @@ fn evaluate_speak(
 
     for (x, &y) in x_val.iter().zip(y_val) {
         let output = head.predict_structured(x);
-        let pred = if output.speak_prob >= 0.5 { 1.0 } else { 0.0 };
-        let truth = if y > 0.5 { 1.0 } else { 0.0 };
-
-        match (pred > 0.5, truth > 0.5) {
-            (true, true) => tp += 1,
-            (true, false) => fp += 1,
-            (false, false) => tn += 1,
-            (false, true) => fn_count += 1,
-        }
-    }
-
-    let precision = if tp + fp > 0 {
-        tp as f32 / (tp + fp) as f32
-    } else {
-        0.0
-    };
-    let recall = if tp + fn_count > 0 {
-        tp as f32 / (tp + fn_count) as f32
-    } else {
-        0.0
-    };
-    let f1 = if precision + recall > 0.0 {
-        2.0 * precision * recall / (precision + recall)
-    } else {
-        0.0
-    };
-    let accuracy = (tp + tn) as f32 / (tp + fp + tn + fn_count) as f32;
-
-    Metrics {
-        precision,
-        recall,
-        f1,
-        accuracy,
-    }
-}
-
-fn evaluate_baseline(data: &[ExportRow]) -> Metrics {
-    let mut tp = 0;
-    let mut fp = 0;
-    let mut tn = 0;
-    let mut fn_count = 0;
-
-    for row in data {
-        let pred = row.propensity >= 0.5;
-        let truth = row.label_speak;
-
+        let pred = output.speak_prob >= 0.5;
+        let truth = y > 0.5;
         match (pred, truth) {
             (true, true) => tp += 1,
             (true, false) => fp += 1,
@@ -388,49 +485,77 @@ fn evaluate_baseline(data: &[ExportRow]) -> Metrics {
             (false, true) => fn_count += 1,
         }
     }
-
-    let precision = if tp + fp > 0 {
-        tp as f32 / (tp + fp) as f32
-    } else {
-        0.0
-    };
-    let recall = if tp + fn_count > 0 {
-        tp as f32 / (tp + fn_count) as f32
-    } else {
-        0.0
-    };
-    let f1 = if precision + recall > 0.0 {
-        2.0 * precision * recall / (precision + recall)
-    } else {
-        0.0
-    };
-    let accuracy = (tp + tn) as f32 / (tp + fp + tn + fn_count) as f32;
-
-    Metrics {
-        precision,
-        recall,
-        f1,
-        accuracy,
-    }
+    ClassMetrics::from_counts(tp, fp, tn, fn_count)
 }
 
-/// Write only when the model strictly beats the propensity baseline, unless `--force`.
-fn commit_allowed(model_f1: f32, baseline_f1: f32, force: bool) -> bool {
-    model_f1 > baseline_f1 || force
+#[derive(Debug, PartialEq)]
+enum GateDecision {
+    Allow,
+    RefuseFewPositives { positives: usize, minimum: usize },
+    RefuseBelowBaseline { model_f1: f32, baseline_f1: f32 },
+}
+
+fn gate_decision(
+    model_f1: f32,
+    baseline_f1: f32,
+    val_positives: usize,
+    min_val_positives: usize,
+    force: bool,
+) -> GateDecision {
+    if force {
+        return GateDecision::Allow;
+    }
+    if val_positives < min_val_positives {
+        return GateDecision::RefuseFewPositives {
+            positives: val_positives,
+            minimum: min_val_positives,
+        };
+    }
+    if model_f1 > baseline_f1 {
+        GateDecision::Allow
+    } else {
+        GateDecision::RefuseBelowBaseline {
+            model_f1,
+            baseline_f1,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use std::io::Write;
     use yunxi_neuro::generate_noisy_turn_rows;
 
     #[test]
-    fn commit_gate_refuses_model_that_does_not_beat_baseline() {
-        assert!(!commit_allowed(0.40, 0.50, false));
-        assert!(!commit_allowed(0.50, 0.50, false));
-        assert!(commit_allowed(0.51, 0.50, false));
-        assert!(commit_allowed(0.10, 0.90, true));
+    fn gate_requires_trivial_baseline_and_enough_positives() {
+        assert_eq!(
+            gate_decision(0.40, 0.50, 80, 50, false),
+            GateDecision::RefuseBelowBaseline {
+                model_f1: 0.40,
+                baseline_f1: 0.50,
+            }
+        );
+        assert_eq!(
+            gate_decision(0.50, 0.50, 80, 50, false),
+            GateDecision::RefuseBelowBaseline {
+                model_f1: 0.50,
+                baseline_f1: 0.50,
+            }
+        );
+        assert_eq!(
+            gate_decision(0.51, 0.50, 80, 50, false),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            gate_decision(0.90, 0.10, 24, 50, false),
+            GateDecision::RefuseFewPositives {
+                positives: 24,
+                minimum: 50,
+            }
+        );
+        assert_eq!(gate_decision(0.10, 0.90, 10, 50, true), GateDecision::Allow);
     }
 
     fn unique_path(label: &str, ext: &str) -> PathBuf {
@@ -451,21 +576,24 @@ mod tests {
         }
     }
 
-    fn perfect_propensity_rows(count: usize) -> Vec<serde_json::Value> {
+    fn stamp(i: usize) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 20, 0, 0, 0).unwrap() + Duration::hours(i as i64)
+    }
+
+    fn attention_separable_rows(count: usize) -> Vec<serde_json::Value> {
         (0..count)
             .map(|i| {
                 let speak = i % 2 == 0;
                 serde_json::json!({
-                    "propensity": if speak { 0.9 } else { 0.1 },
-                    "salience": 50.0,
-                    "attention": "attend",
+                    "occurred_at": stamp(i),
+                    "salience": 50,
+                    "attention": if speak { "must_handle" } else { "ignore" },
                     "priority": "normal",
                     "scope_kind": "conversation",
-                    "event_type": "message_received",
+                    "event_type": if speak { "message_received" } else { "idle_tick" },
                     "state_delta_lines": 0,
-                    "action_results": 0,
+                    "hour_of_day": 12,
                     "label_speak": speak,
-                    "label_delivered": speak,
                 })
             })
             .collect()
@@ -475,16 +603,34 @@ mod tests {
         (0..count)
             .map(|i| {
                 serde_json::json!({
-                    "propensity": (i % 10) as f32 / 10.0,
-                    "salience": (i % 80) as f32,
+                    "occurred_at": stamp(i),
+                    "salience": (i % 80) as i16,
                     "attention": if i % 2 == 0 { "attend" } else { "ignore" },
                     "priority": "normal",
                     "scope_kind": "conversation",
                     "event_type": "message_received",
                     "state_delta_lines": i % 3,
-                    "action_results": i % 2,
+                    "hour_of_day": i % 24,
                     "label_speak": i % 3 == 0,
-                    "label_delivered": i % 3 == 0,
+                })
+            })
+            .collect()
+    }
+
+    fn few_positive_rows(count: usize, positives: usize) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|i| {
+                let speak = i < positives;
+                serde_json::json!({
+                    "occurred_at": stamp(i),
+                    "salience": if speak { 90 } else { 10 },
+                    "attention": if speak { "must_handle" } else { "ignore" },
+                    "priority": "high",
+                    "scope_kind": "conversation",
+                    "event_type": "message_received",
+                    "state_delta_lines": 1,
+                    "hour_of_day": 10,
+                    "label_speak": speak,
                 })
             })
             .collect()
@@ -493,22 +639,38 @@ mod tests {
     fn noisy_jsonl_rows(count: usize, seed: u64) -> Vec<serde_json::Value> {
         generate_noisy_turn_rows(count, seed)
             .into_iter()
-            .map(|row| {
-                let speak = row.delivered && row.chosen_action.contains("speak");
+            .enumerate()
+            .map(|(i, row)| {
                 serde_json::json!({
-                    "propensity": row.propensity,
-                    "salience": row.salience as f32,
+                    "occurred_at": stamp(i),
+                    "salience": row.salience,
                     "attention": row.attention,
                     "priority": row.priority,
                     "scope_kind": row.scope_kind,
                     "event_type": row.event_type,
                     "state_delta_lines": row.state_delta_lines,
-                    "action_results": row.action_results,
-                    "label_speak": speak,
-                    "label_delivered": row.delivered,
+                    "hour_of_day": row.hour_of_day.unwrap_or(0),
+                    "label_speak": row.chosen_action == "speak",
                 })
             })
             .collect()
+    }
+
+    fn default_args(train: PathBuf, val: PathBuf, output: PathBuf, force: bool) -> Args {
+        Args {
+            train_jsonl: train,
+            val_jsonl: val,
+            output,
+            seed: 42,
+            epochs: 3,
+            learning_rate: 0.01,
+            hidden_size: 8,
+            encoder_dim: 8,
+            class_weight_positive: Some(1.0),
+            min_val_positives: 50,
+            window_days: 7,
+            force,
+        }
     }
 
     #[test]
@@ -517,21 +679,14 @@ mod tests {
         let val_path = unique_path("gate-val", "jsonl");
         let output_path = unique_path("gate-model", "bin");
         write_jsonl(&train_path, &uncorrelated_train_rows(80));
-        // Val labels are a perfect function of propensity, so baseline F1 = 1.0
-        // and a trained model cannot strictly beat it.
-        write_jsonl(&val_path, &perfect_propensity_rows(40));
+        write_jsonl(&val_path, &attention_separable_rows(100));
 
-        let err = run(Args {
-            train_jsonl: train_path.clone(),
-            val_jsonl: val_path.clone(),
-            output: output_path.clone(),
-            seed: 42,
-            epochs: 3,
-            learning_rate: 0.01,
-            hidden_size: 8,
-            encoder_dim: 8,
-            force: false,
-        });
+        let err = run(default_args(
+            train_path.clone(),
+            val_path.clone(),
+            output_path.clone(),
+            false,
+        ));
         let _ = std::fs::remove_file(&train_path);
         let _ = std::fs::remove_file(&val_path);
         let existed = output_path.exists();
@@ -553,19 +708,14 @@ mod tests {
         let val_path = unique_path("force-val", "jsonl");
         let output_path = unique_path("force-model", "bin");
         write_jsonl(&train_path, &uncorrelated_train_rows(80));
-        write_jsonl(&val_path, &perfect_propensity_rows(40));
+        write_jsonl(&val_path, &attention_separable_rows(100));
 
-        let result = run(Args {
-            train_jsonl: train_path.clone(),
-            val_jsonl: val_path.clone(),
-            output: output_path.clone(),
-            seed: 42,
-            epochs: 3,
-            learning_rate: 0.01,
-            hidden_size: 8,
-            encoder_dim: 8,
-            force: true,
-        });
+        let result = run(default_args(
+            train_path.clone(),
+            val_path.clone(),
+            output_path.clone(),
+            true,
+        ));
         let existed = output_path.exists();
         let _ = std::fs::remove_file(&train_path);
         let _ = std::fs::remove_file(&val_path);
@@ -579,17 +729,42 @@ mod tests {
     }
 
     #[test]
-    fn noisy_synthetic_baseline_is_not_perfect() {
+    fn train_refuses_when_val_positives_below_threshold() {
+        let train_path = unique_path("pos-train", "jsonl");
+        let val_path = unique_path("pos-val", "jsonl");
+        let output_path = unique_path("pos-model", "bin");
+        write_jsonl(&train_path, &few_positive_rows(80, 40));
+        write_jsonl(&val_path, &few_positive_rows(40, 10));
+
+        let err = run(default_args(
+            train_path.clone(),
+            val_path.clone(),
+            output_path.clone(),
+            false,
+        ));
+        let existed = output_path.exists();
+        let _ = std::fs::remove_file(&train_path);
+        let _ = std::fs::remove_file(&val_path);
+        let _ = std::fs::remove_file(&output_path);
+
+        assert!(err.is_err(), "few val positives must refuse: {err:?}");
+        assert!(!existed, "model must not be written with too few positives");
+    }
+
+    #[test]
+    fn noisy_synthetic_trivial_baseline_is_not_perfect() {
         let rows = noisy_jsonl_rows(200, 42);
         let parsed: Vec<ExportRow> = rows
             .iter()
             .map(|row| serde_json::from_value(row.clone()).expect("export row"))
             .collect();
-        let baseline = evaluate_baseline(&parsed);
+        let replay_rows: Vec<_> = parsed.iter().map(export_row_to_replay_row).collect();
+        let baseline = train_trivial_feature_baseline(&replay_rows, 60);
+        let metrics = evaluate_binary(|row| baseline.predict_speak(row), &replay_rows);
         assert!(
-            baseline.f1 < 0.95,
-            "noisy synthetic data must not be trivially separable by propensity, F1={:.3}",
-            baseline.f1
+            metrics.f1 < 0.95,
+            "noisy synthetic data must not be trivially separable, F1={:.3}",
+            metrics.f1
         );
     }
 }

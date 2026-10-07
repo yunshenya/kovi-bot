@@ -121,5 +121,6 @@ fn create_test_replay(chosen_action: &str) -> yunxi_core::TurnReplay {
         expression_disposition: None,
         decision_source: None,
         decision_reason: None,
+        hour_of_day: Some(12),
     }
 }

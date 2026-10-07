@@ -1,12 +1,15 @@
 //! 导出 neuro 训练数据集：PostgreSQL (只读) → JSONL。
 //!
-//! 只读事务，数值特征 + 标签，无文本/用户 ID。
+//! 只读事务，决策前数值特征 + 规则标签，无文本/用户 ID。
+//! 列名与类型对齐生产表 `yunxi_turn_replays`：`occurred_at`（不是
+//! `replayed_at`），`salience` / `state_delta_lines` 为 SMALLINT。
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx_core::{query::query, row::Row};
 use std::io::Write;
 use std::path::PathBuf;
+use tracing::{info, warn};
 
 #[derive(Debug)]
 struct Args {
@@ -20,19 +23,18 @@ struct Args {
     limit: Option<usize>,
 }
 
-/// 导出行：纯数值特征 + 标签，无 PII。
+/// 导出行：决策前特征 + 规则标签，无 PII，无动作结果。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExportRow {
-    pub propensity: f32,
-    pub salience: f32,
+    pub occurred_at: DateTime<Utc>,
+    pub salience: i16,
     pub attention: String,
     pub priority: String,
     pub scope_kind: String,
     pub event_type: String,
-    pub state_delta_lines: i32,
-    pub action_results: i32,
+    pub state_delta_lines: i16,
+    pub hour_of_day: u8,
     pub label_speak: bool,
-    pub label_delivered: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -106,8 +108,19 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    init_tracing();
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -124,14 +137,13 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("[INFO] 连接数据库...");
+    info!("connecting to database (read-only)");
     let pool = sqlx_postgres::PgPool::connect(&args.database_url).await?;
 
     std::fs::create_dir_all(&args.output_dir)?;
 
-    // 导出训练集
     let train_path = args.output_dir.join("train.jsonl");
-    eprintln!("[INFO] 导出训练集 → {:?}", train_path);
+    info!(path = %train_path.display(), "exporting train split");
     let train_file = std::fs::File::create(&train_path)?;
     let train_count = export_to_jsonl(
         &pool,
@@ -142,11 +154,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         train_file,
     )
     .await?;
-    eprintln!("[INFO] 训练集: {} 行", train_count);
+    info!(rows = train_count, "train split written");
 
-    // 导出验证集
     let val_path = args.output_dir.join("val.jsonl");
-    eprintln!("[INFO] 导出验证集 → {:?}", val_path);
+    info!(path = %val_path.display(), "exporting val split");
     let val_file = std::fs::File::create(&val_path)?;
     let val_count = export_to_jsonl(
         &pool,
@@ -157,7 +168,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         val_file,
     )
     .await?;
-    eprintln!("[INFO] 验证集: {} 行", val_count);
+    info!(rows = val_count, "val split written");
+
+    if val_count == 0 {
+        warn!("validation split is empty");
+    }
 
     eprintln!("[SUCCESS] 导出完成");
     eprintln!("  训练集: {:?} ({} 行)", train_path, train_count);
@@ -174,22 +189,23 @@ async fn export_to_jsonl(
     limit: Option<usize>,
     mut writer: impl Write,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    // 设置只读事务
     let mut tx = pool.begin().await?;
     query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
 
+    // Production columns only. `replayed_at` does not exist; SMALLINT
+    // columns must be decoded as i16.
     let mut sql = String::from(
         "SELECT 
-            propensity, salience, attention, priority, scope_kind, event_type,
-            state_delta_lines, action_results, chosen_action, delivered
+            occurred_at, salience, attention, priority, scope_kind, event_type,
+            state_delta_lines, chosen_action
         FROM yunxi_turn_replays
-        WHERE replayed_at >= $1 AND replayed_at < $2",
+        WHERE occurred_at >= $1 AND occurred_at < $2",
     );
 
     if policy_prefix.is_some() {
         sql.push_str(" AND policy_version LIKE $3");
     }
-    sql.push_str(" ORDER BY replayed_at");
+    sql.push_str(" ORDER BY occurred_at");
     if let Some(n) = limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }
@@ -214,28 +230,25 @@ async fn export_to_jsonl(
 
     let mut count = 0;
     for row in rows {
-        let propensity: f32 = row.try_get("propensity")?;
-        let salience: f32 = row.try_get("salience")?;
+        let occurred_at: DateTime<Utc> = row.try_get("occurred_at")?;
+        let salience: i16 = row.try_get("salience")?;
         let attention: String = row.try_get("attention")?;
         let priority: String = row.try_get("priority")?;
         let scope_kind: String = row.try_get("scope_kind")?;
         let event_type: String = row.try_get("event_type")?;
-        let state_delta_lines: i32 = row.try_get("state_delta_lines")?;
-        let action_results: i32 = row.try_get("action_results")?;
+        let state_delta_lines: i16 = row.try_get("state_delta_lines")?;
         let chosen_action: String = row.try_get("chosen_action")?;
-        let delivered: bool = row.try_get("delivered")?;
 
         let export_row = ExportRow {
-            propensity,
+            occurred_at,
             salience,
             attention,
             priority,
             scope_kind,
             event_type,
             state_delta_lines,
-            action_results,
+            hour_of_day: u8::try_from(occurred_at.hour()).unwrap_or(0),
             label_speak: chosen_action == "speak",
-            label_delivered: delivered,
         };
 
         serde_json::to_writer(&mut writer, &export_row)?;

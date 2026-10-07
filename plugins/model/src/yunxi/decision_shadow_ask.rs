@@ -692,6 +692,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                 };
                 let target = turn("target");
                 let bystander = turn("bystander");
@@ -863,6 +864,7 @@ mod tests {
                     expression_disposition: None,
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                 };
 
                 // 回放行**晚 300 毫秒**才到（重试间隔是 250 毫秒，所以第一次必然落空）。

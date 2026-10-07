@@ -4656,8 +4656,8 @@ impl KoviCoreObserver<'_> {
         // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
         // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
         //
-        // Neuro advisor is now wired into Core's decision flow via TurnDecisionAdvisor.
-        // See crates/yunxi-core/src/platform/driver.rs planned_report() for the integration.
+        // Neuro advisor is consulted before speak intents dispatch
+        // (`CognitiveRuntime::apply_neuro_speak_gate`).
         if let Some(replay) = report.replay.as_ref()
             && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {

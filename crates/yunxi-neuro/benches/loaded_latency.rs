@@ -11,7 +11,6 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "/tmp/neuro-realistic/model.neuro.bin".to_string());
 
-    // Skip if model file doesn't exist (e.g. in CI)
     if !std::path::Path::new(&model_path).exists() {
         eprintln!("[SKIP] Model file not found: {}", model_path);
         eprintln!("[SKIP] This benchmark requires a trained model file.");
@@ -20,7 +19,6 @@ fn main() {
 
     eprintln!("[INFO] Loading model from: {}", model_path);
 
-    // Load the trained model
     let schema = FeatureSchema::current();
     let schema_hash = &schema.schema_hash;
     let encoder_config = EncoderConfig {
@@ -36,7 +34,7 @@ fn main() {
     let (encoder, head): (SharedEncoder, TurnDecisionHead) = load_complete_model(
         &model_path,
         schema_hash,
-        14, // input_dim
+        schema.feature_count(),
         encoder_config,
         turn_config,
     )
@@ -45,31 +43,26 @@ fn main() {
     eprintln!("[INFO] Model loaded successfully");
     eprintln!("[INFO] Schema hash: {}", schema_hash);
 
-    // Sample inputs
     let samples = vec![
         TurnReplayRow {
-            propensity: 0.8,
             salience: 70,
             attention: "attend".to_string(),
             priority: "normal".to_string(),
             scope_kind: "conversation".to_string(),
             event_type: "message_received".to_string(),
             state_delta_lines: 3,
-            action_results: 1,
             chosen_action: "speak".to_string(),
-            delivered: true,
+            hour_of_day: Some(15),
         },
         TurnReplayRow {
-            propensity: 0.1,
             salience: 15,
             attention: "observe_only".to_string(),
             priority: "low".to_string(),
-            scope_kind: "group".to_string(),
-            event_type: "heartbeat".to_string(),
+            scope_kind: "global".to_string(),
+            event_type: "idle_tick".to_string(),
             state_delta_lines: 0,
-            action_results: 0,
             chosen_action: "silent".to_string(),
-            delivered: false,
+            hour_of_day: Some(3),
         },
     ];
 
@@ -81,7 +74,6 @@ fn main() {
         })
         .collect();
 
-    // Warmup
     eprintln!("[INFO] Warming up...");
     for _ in 0..1000 {
         for encoded in &features_vec {
@@ -89,7 +81,6 @@ fn main() {
         }
     }
 
-    // Measure
     let iterations = 10_000;
     eprintln!("[INFO] Benchmarking {} iterations...", iterations);
 

@@ -43,6 +43,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::should_implement_trait)]
 
+mod baseline;
 mod encoder;
 mod features;
 mod heads;
@@ -51,10 +52,14 @@ mod runtime;
 mod serialization;
 mod synthetic;
 
+pub use baseline::{
+    ClassMetrics, TrivialFeatureBaseline, evaluate_binary, train_trivial_feature_baseline,
+    wilson_interval,
+};
 pub use encoder::{EncoderConfig, SharedEncoder};
 pub use features::{
     FEATURE_SCHEMA_VERSION, FeatureSchema, TurnFeatures, TurnReplayRow,
-    extract_features_from_replay,
+    extract_features_from_replay, trivial_baseline_features,
 };
 pub use heads::turn_decision::TurnSubtask;
 pub use heads::{
@@ -64,7 +69,7 @@ pub use heads::{
 pub use mlp::{FocalLossConfig, Mlp, Rng, TrainingConfig};
 pub use runtime::{HeadConfig, NeuroConfig, NeuroRuntime};
 pub use serialization::{load_complete_model, save_complete_model};
-pub use synthetic::{generate_noisy_turn_rows, propensity_baseline_f1};
+pub use synthetic::generate_noisy_turn_rows;
 
 /// 模型文件的扩展名。
 pub const MODEL_FILE_EXT: &str = ".neuro.bin";

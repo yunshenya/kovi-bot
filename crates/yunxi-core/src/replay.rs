@@ -111,6 +111,13 @@ pub struct TurnReplay {
     /// "breaker_tripped", "advisor_overrode_speak", "advisor_confirmed_silent").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_reason: Option<String>,
+    /// Hour of the **event** timestamp (`occurred_at`), if the caller forwarded it.
+    ///
+    /// Core's decision layer does not read the wall clock for this field.
+    /// Training and serving both use the event's own time so the cyclic
+    /// hour features do not skew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hour_of_day: Option<u8>,
 }
 
 impl TurnReplay {
@@ -147,6 +154,7 @@ impl TurnReplay {
             salience: observation.attention.salience,
             decision_source: None,
             decision_reason: None,
+            hour_of_day: None,
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),
@@ -211,6 +219,7 @@ mod tests {
             // 夹具按"这一轮还没走到表达闸门"建：**没有读数**是绝大多数回合的真相
             // （注意力门先挡下），把它默认成"没有冲动"会把两件事混成一件。
             expression_disposition: None,
+            neuro_decision: None,
         }
     }
 

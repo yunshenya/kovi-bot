@@ -333,6 +333,7 @@ mod tests {
                     expression_disposition: Some(ImpulseDisposition::Spoken),
                     decision_source: None,
                     decision_reason: None,
+                    hour_of_day: None,
                 };
                 assert_eq!(
                     append(

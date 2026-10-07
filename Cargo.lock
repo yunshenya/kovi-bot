@@ -4694,6 +4694,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "yunxi-core",
  "yunxi-neuro",
@@ -4726,6 +4728,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "thiserror 2.0.20",
+ "tracing",
  "yunxi-core",
 ]
 

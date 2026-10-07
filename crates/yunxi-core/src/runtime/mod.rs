@@ -690,6 +690,8 @@ pub struct RuntimeObservation {
     /// 由表达闸门当场从同一份判定里取出（`finish_expression_pass`），
     /// 再随这一轮的观察结果走到回合报告。存的是**读数**，不是第二套判据。
     pub expression_disposition: Option<ImpulseDisposition>,
+    /// Set when the neuro speak gate ran for this turn (rules or neuro).
+    pub(crate) neuro_decision: Option<crate::neuro_advisor::NeuroDecisionRecord>,
 }
 
 impl RuntimeObservation {
@@ -3625,6 +3627,7 @@ impl CognitiveRuntime {
             // 观察结果之后再判定），所以这里先记"还没有读数"。值由那两处拿到判定后
             // 就地填上（`ExpressionPass::disposition`）——放在这里算的话，判定还没发生。
             expression_disposition: None,
+            neuro_decision: None,
         })
     }
 
@@ -3742,6 +3745,7 @@ impl CognitiveRuntime {
         let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
+        let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
         self.settle_expression_proposal(&planner_event, &input, &plan)
             .await;
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
@@ -3948,6 +3952,7 @@ impl CognitiveRuntime {
         let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
+        let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
         // Registered before anything dispatches: a result that arrives before
         // its expectation would be missed, and a prediction registered after
         // the fact predicts nothing.
@@ -4959,6 +4964,50 @@ impl CognitiveRuntime {
     #[must_use]
     pub fn take_turn_transitions(&mut self) -> Vec<String> {
         std::mem::take(&mut self.turn_transitions)
+    }
+
+    fn peek_turn_transitions(&self) -> &[String] {
+        &self.turn_transitions
+    }
+
+    /// Consult the neuro advisor **before** speak intents dispatch.
+    ///
+    /// Features are built from the observation and the event's own timestamp —
+    /// the same pre-decision columns the trainer uses. A neuro `silent` strips
+    /// turn-output speak intents; a neuro `speak` allows an already-planned
+    /// reply and never invents one.
+    fn apply_neuro_speak_gate(
+        &self,
+        observation: &mut RuntimeObservation,
+        plan: crate::DecisionPlan,
+        event: &WorldEvent,
+    ) -> crate::DecisionPlan {
+        use crate::neuro_advisor::{
+            consult_speak_gate, rule_replay_action_from_plan, suppress_turn_output_speak,
+        };
+        use chrono::Timelike;
+
+        let rule_chosen = rule_replay_action_from_plan(&plan);
+        let mut preliminary = crate::replay::TurnReplay::planned(
+            observation,
+            rule_chosen,
+            false,
+            0,
+            self.peek_turn_transitions(),
+            observation.expression_disposition,
+        );
+        preliminary.hour_of_day = u8::try_from(event.occurred_at().hour()).ok();
+
+        let advisor = self
+            .services()
+            .and_then(|services| services.neuro_advisor.as_deref());
+        let (suppress, record) = consult_speak_gate(advisor, &preliminary, rule_chosen);
+        observation.neuro_decision = Some(record);
+        if suppress {
+            suppress_turn_output_speak(plan)
+        } else {
+            plan
+        }
     }
 }
 

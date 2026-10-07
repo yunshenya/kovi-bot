@@ -364,9 +364,10 @@ impl CoreServices {
     }
 
     /// Install a neural turn decision advisor.
-    /// When present, the advisor is consulted in planned_report's speak/silent
-    /// decision point. The advisor may return None (model not loaded, circuit
-    /// breaker tripped, etc.), in which case Core uses the rule-based decision.
+    /// When present, the advisor is consulted after the rule speak/silent
+    /// decision is known from the plan and before speak intents dispatch.
+    /// The advisor may return None (model not loaded, circuit breaker
+    /// tripped, etc.), in which case Core uses the rule-based decision.
     #[must_use]
     pub fn with_neuro_advisor(mut self, advisor: Arc<dyn crate::TurnDecisionAdvisor>) -> Self {
         self.neuro_advisor = Some(advisor);

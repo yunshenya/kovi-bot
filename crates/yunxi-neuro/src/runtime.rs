@@ -135,12 +135,11 @@ impl CircuitBreaker {
         let all_silent = actual_speak_count == 0;
 
         if (deviation > 3.0 || (all_silent && self.expected_speak_rate > 0.02)) && !self.tripped {
-            eprintln!(
-                "[NEURO CIRCUIT BREAKER] Speak rate {:.1}% vs expected {:.1}% (window {}), \
-                     auto-reverting to rules",
-                actual_rate * 100.0,
-                self.expected_speak_rate * 100.0,
-                self.window_size
+            tracing::warn!(
+                actual_rate,
+                expected = self.expected_speak_rate,
+                window = self.window_size,
+                "Neuro circuit breaker tripped; falling back to rules"
             );
             self.tripped = true;
         }
@@ -183,7 +182,7 @@ impl NeuroRuntime {
     fn load_models(&mut self) {
         // TODO: 实际加载编码器和头权重
         // 加载失败时 encoder/head 保持 None，推理时自动走规则兜底
-        eprintln!("[NEURO] Model loading not yet implemented (will fall back to rules)");
+        tracing::warn!("neuro model loading not yet implemented; falling back to rules");
     }
 
     /// 检查 turn_decision 头是否可用。
@@ -241,8 +240,8 @@ impl NeuroRuntime {
 
         // 验证输出：NaN/Inf/超范围 → 降级
         if !self.validate_output(&output) {
-            eprintln!(
-                "[NEURO] Invalid turn_decision output (NaN or out of range), falling back to rules"
+            tracing::warn!(
+                "invalid turn_decision output (NaN or out of range); falling back to rules"
             );
             self.metrics
                 .turn_decision_fallbacks
@@ -325,7 +324,8 @@ pub struct NeuroMetricsSnapshot {
 /// and fallback logic internally.
 impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
     fn advise(&self, replay: &yunxi_core::TurnReplay) -> Option<yunxi_core::TurnAdvice> {
-        // Extract features from replay (same logic as in the model plugin)
+        // Decision-time features only. action_results / delivered are outcomes
+        // and must not enter the vector (they leak the label).
         let state_delta_lines = replay
             .state_delta
             .split('；')
@@ -333,23 +333,19 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
             .count();
 
         let features_row = crate::TurnReplayRow {
-            propensity: replay.propensity,
             salience: replay.salience.into(),
             attention: replay.attention.clone(),
             priority: replay.priority.clone(),
             scope_kind: replay.scope_kind.clone(),
             event_type: replay.event_type.clone(),
             state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
-            action_results: replay.action_results.into(),
             chosen_action: replay.chosen_action.clone(),
-            delivered: replay.delivered,
+            hour_of_day: replay.hour_of_day,
         };
 
         let turn_features = crate::extract_features_from_replay(&features_row);
         let output = self.predict_turn_decision(&turn_features.features)?;
 
-        // Convert TurnDecisionOutput to TurnAdvice
-        // The NeuroRuntime returns speak_prob directly; threshold is 0.5
         let should_speak = output.speak_prob >= 0.5;
         Some(yunxi_core::TurnAdvice {
             speak_probability: output.speak_prob,
@@ -543,6 +539,7 @@ mod tests {
             expression_disposition: None,
             decision_source: None,
             decision_reason: None,
+            hour_of_day: Some(12),
         }
     }
 
