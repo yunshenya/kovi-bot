@@ -1567,7 +1567,7 @@ mod tests {
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
-    use chrono::{DateTime, Duration, Utc};
+    use chrono::{Duration, Utc};
     use sqlx_core::query::query;
     use sqlx_core::query_scalar::query_scalar;
     use sqlx_core::row::Row;
@@ -2144,6 +2144,14 @@ mod tests {
     /// `max_entries` is a runaway guard, not recency forgetting: an old
     /// protected row must survive a cap that would have deleted it if the
     /// SQL ordered by `occurred_at` alone.
+    ///
+    /// The cap is process-wide. CI shares one Postgres among many store
+    /// tests, so a literal `max_entries = 3` deletes other tests' rows and
+    /// this person's chatter (2026-10-07: "淘汰 5 条" then
+    /// `remaining.len() >= 3` failed). This test seeds leftover rows, then
+    /// calls production [`PostgresMemoryStore::cleanup_with_limits`] with a
+    /// cap just below the protected row's *recency* rank — recency-only
+    /// would drop it; the importance filter must not.
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter() {
@@ -2164,15 +2172,34 @@ mod tests {
                 let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
                 store.initialize_schema().await.expect("memory schema");
 
+                let leftover_person = PersonId::new();
                 let person_id = PersonId::new();
-                query("INSERT INTO yunxi_persons (id) VALUES ($1)")
-                    .bind(person_id.into_uuid())
-                    .execute(&pool)
-                    .await
-                    .expect("person");
+                for id in [leftover_person, person_id] {
+                    query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("person");
+                }
                 let now = Utc::now();
+                for index in 0..5 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                MemoryScope::Person(leftover_person),
+                                MemoryKind::Conversation,
+                                format!("leftover-{index} {}", Uuid::new_v4().simple()),
+                                now + Duration::seconds(10 + i64::from(index)),
+                            )
+                            .expect("valid draft")
+                            .with_importance(50)
+                            .expect("valid importance"),
+                        )
+                        .await
+                        .expect("leftover row");
+                }
                 let old = now - Duration::days(20);
-                store
+                let protected = store
                     .remember(
                         &MemoryDraft::new(
                             MemoryScope::Person(person_id),
@@ -2188,6 +2215,7 @@ mod tests {
                     )
                     .await
                     .expect("protected row");
+                let protected_id = protected.id();
                 for index in 0..4 {
                     store
                         .remember(
@@ -2205,74 +2233,44 @@ mod tests {
                         .expect("chatter");
                 }
 
-                // `max_entries` is a process-wide runaway guard. A cap of 3 on
-                // the shared CI database would evict other tests' rows and
-                // starve this person's chatter (rank is global). Apply the
-                // same window order as `cleanup_with_limits` to *this*
-                // person only — the empty-database case the cap is written for.
-                let ranked = query(
+                let recency_rank: i64 = query_scalar(
                     r#"
-                    SELECT id, importance, occurred_at,
-                           ROW_NUMBER() OVER (
-                               ORDER BY importance DESC, occurred_at DESC,
-                                        created_at DESC, id DESC
-                           )::bigint AS retention_rank
-                    FROM yunxi_memories
-                    WHERE scope_id = $1
-                    ORDER BY retention_rank
-                    "#,
-                )
-                .bind(person_id.into_uuid())
-                .fetch_all(&pool)
-                .await
-                .expect("rank this person's rows");
-                assert_eq!(ranked.len(), 5, "one protected row plus four chatter");
-                let protected_rank = ranked
-                    .iter()
-                    .find(|row| {
-                        row.get::<i16, _>("importance") >= i16::from(MEMORY_PROTECTED_IMPORTANCE)
-                    })
-                    .map(|row| row.get::<i64, _>("retention_rank"))
-                    .expect("protected row is in the table");
-                let oldest_occurred = ranked
-                    .iter()
-                    .map(|row| row.get::<DateTime<Utc>, _>("occurred_at"))
-                    .min()
-                    .expect("timestamps");
-                assert_eq!(
-                    protected_rank, 1,
-                    "importance-first ranking keeps the old protected row above newer chatter"
-                );
-                assert_eq!(
-                    ranked[0].get::<DateTime<Utc>, _>("occurred_at"),
-                    oldest_occurred,
-                    "the rank-1 row is the oldest — recency-only would have dropped it first"
-                );
-
-                query(
-                    r#"
-                    WITH ranked AS (
-                        SELECT id, importance,
-                               ROW_NUMBER() OVER (
-                                   ORDER BY importance DESC, occurred_at DESC,
-                                            created_at DESC, id DESC
-                               ) AS retention_rank
+                    SELECT retention_rank FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            ORDER BY occurred_at DESC, created_at DESC, id DESC
+                        ) AS retention_rank
                         FROM yunxi_memories
-                        WHERE scope_id = $1
-                    )
-                    DELETE FROM yunxi_memories AS memory
-                    USING ranked
-                    WHERE memory.id = ranked.id
-                      AND ranked.retention_rank > $2
-                      AND ranked.importance < $3
+                    ) ranked
+                    WHERE id = $1
                     "#,
                 )
-                .bind(person_id.into_uuid())
-                .bind(3_i64)
-                .bind(i16::from(MEMORY_PROTECTED_IMPORTANCE))
-                .execute(&pool)
+                .bind(protected_id.into_uuid())
+                .fetch_one(&pool)
                 .await
-                .expect("scoped capacity eviction");
+                .expect("recency rank of the protected row");
+                assert!(
+                    recency_rank > 1,
+                    "precondition: the protected row is not the newest"
+                );
+                let cap = usize::try_from(recency_rank - 1).unwrap_or(1);
+                store
+                    .cleanup_with_limits(now, 365, cap)
+                    .await
+                    .expect("capacity cleanup");
+
+                let protected_kept: i64 = query_scalar(
+                    "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1 AND importance >= $2",
+                )
+                .bind(protected_id.into_uuid())
+                .bind(i16::from(MEMORY_PROTECTED_IMPORTANCE))
+                .fetch_one(&pool)
+                .await
+                .expect("count protected id");
+                assert_eq!(
+                    protected_kept, 1,
+                    "protected row must never be capacity-evicted \
+                     (recency-only rank {recency_rank} would fall past cap {cap})"
+                );
 
                 let remaining = store
                     .recall(&MemoryQuery::new_truncating(
@@ -2283,39 +2281,32 @@ mod tests {
                     .await
                     .expect("recall after cap");
                 assert!(
+                    remaining.iter().any(|memory| memory.id() == protected_id),
+                    "recall must still see the protected row: {:?}",
+                    remaining
+                        .iter()
+                        .map(|memory| (memory.id(), memory.kind(), memory.importance()))
+                        .collect::<Vec<_>>()
+                );
+                assert!(
                     remaining
                         .iter()
                         .any(|memory| memory.importance() >= MEMORY_PROTECTED_IMPORTANCE),
-                    "protected row must survive a cap that newer chatter overflows: {:?}",
-                    remaining
-                        .iter()
-                        .map(|memory| (memory.kind(), memory.importance()))
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    remaining.len(),
-                    3,
-                    "cap keeps the top unprotected rows plus the protected band"
-                );
-                assert_eq!(
-                    remaining
-                        .iter()
-                        .filter(|memory| memory.importance() < MEMORY_PROTECTED_IMPORTANCE)
-                        .count(),
-                    2,
-                    "unprotected overflow is what the cap actually deletes"
+                    "protected band must survive a cap that newer chatter overflows"
                 );
 
-                query("DELETE FROM yunxi_memories WHERE scope_id = $1")
-                    .bind(person_id.into_uuid())
-                    .execute(&pool)
-                    .await
-                    .expect("cleanup fixtures");
-                query("DELETE FROM yunxi_persons WHERE id = $1")
-                    .bind(person_id.into_uuid())
-                    .execute(&pool)
-                    .await
-                    .expect("cleanup person");
+                for id in [person_id, leftover_person] {
+                    query("DELETE FROM yunxi_memories WHERE scope_id = $1")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("cleanup fixtures");
+                    query("DELETE FROM yunxi_persons WHERE id = $1")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("cleanup person");
+                }
             });
     }
 
