@@ -214,37 +214,11 @@ pub(crate) fn count_delta_lines<S: AsRef<str>>(transitions: &[S]) -> u16 {
     .unwrap_or(u16::MAX)
 }
 
-/// Question-mark or Chinese question-particle heuristic. Cheap scan only.
+/// Structural question mark only. Particle words are meaning, not punctuation;
+/// the host may set `has_question` from `semantic_understanding`.
 #[must_use]
 pub(crate) fn message_has_question(text: &str) -> bool {
-    if text.contains('?') || text.contains('？') {
-        return true;
-    }
-    const PARTICLES: &[&str] = &[
-        "吗",
-        "呢",
-        "么",
-        "嘛",
-        "啥",
-        "什么",
-        "怎么",
-        "怎样",
-        "怎么样",
-        "为什么",
-        "为何",
-        "是不是",
-        "对不对",
-        "好不好",
-        "行不行",
-    ];
-    PARTICLES.iter().any(|particle| text.contains(particle))
-}
-
-/// `@` / name call: host `addressed_to_agent`, plus a platform-agnostic
-/// fallback for the built-in names.
-#[must_use]
-pub(crate) fn text_calls_bot(text: &str) -> bool {
-    text.contains("芸汐") || text.contains("云汐")
+    text.contains('?') || text.contains('？')
 }
 
 /// Compute every pre-decision feature from data already on the event.
@@ -277,8 +251,7 @@ pub fn compute_pre_decision_features(
         return features;
     };
 
-    features.mentioned_bot =
-        message.addressed_to_agent || text_calls_bot(message.content.as_text());
+    features.mentioned_bot = message.addressed_to_agent;
     features.reply_to_bot = message.replies_to_agent;
     features.is_private = message.conversation_kind == ConversationKind::Direct;
     features.msg_chars =
@@ -318,7 +291,7 @@ pub fn commit_scope_activity(
 mod tests {
     use super::{
         ACTIVITY_WINDOW_SECS, BURST_GAP_SECS, ScopeActivityTracker, commit_scope_activity,
-        compute_pre_decision_features, count_delta_lines, message_has_question, text_calls_bot,
+        compute_pre_decision_features, count_delta_lines, message_has_question,
     };
     use crate::identity::{ConversationId, ConversationKind, MessageId, PersonId};
     use crate::perception::event::{
@@ -365,7 +338,7 @@ mod tests {
         let mut message = inbound(
             conversation_id,
             sender,
-            "芸汐在吗",
+            "芸汐在吗？",
             ConversationKind::Group,
             0,
         );
@@ -380,17 +353,16 @@ mod tests {
         assert!(features.reply_to_bot);
         assert!(!features.is_private);
         assert!(features.has_question);
-        assert_eq!(features.msg_chars, 4);
+        assert_eq!(features.msg_chars, 5);
     }
 
     #[test]
-    fn name_call_counts_as_mentioned_without_the_host_flag() {
-        assert!(text_calls_bot("云汐看看这个"));
+    fn name_call_without_the_host_flag_is_not_a_mention() {
         let conversation_id = ConversationId::new();
         let message = inbound(
             conversation_id,
             PersonId::new(),
-            "云汐",
+            "云汐看看这个",
             ConversationKind::Direct,
             0,
         );
@@ -399,18 +371,22 @@ mod tests {
             &ScopeActivityTracker::default(),
             2,
         );
-        assert!(features.mentioned_bot);
+        assert!(
+            !features.mentioned_bot,
+            "name-in-text is not a mention; only addressed_to_agent is"
+        );
         assert!(features.is_private);
         assert_eq!(features.pre_state_delta_lines, 2);
         assert!(features.turngate_score.is_none());
     }
 
     #[test]
-    fn question_heuristic_accepts_marks_and_particles() {
+    fn question_heuristic_accepts_marks_not_particles() {
         assert!(message_has_question("what?"));
-        assert!(message_has_question("在吗"));
-        assert!(message_has_question("怎么了"));
-        assert!(message_has_question("好不好"));
+        assert!(message_has_question("在吗？"));
+        assert!(!message_has_question("在吗"));
+        assert!(!message_has_question("怎么了"));
+        assert!(!message_has_question("好不好"));
         assert!(!message_has_question("晚上吃面"));
     }
 
@@ -522,13 +498,15 @@ mod tests {
         let conversation_id = ConversationId::new();
         let sender = PersonId::new();
         let mut tracker = ScopeActivityTracker::default();
-        let event = event_from(inbound(
+        let mut message = inbound(
             conversation_id,
             sender,
             "芸汐在吗？",
             ConversationKind::Direct,
             30,
-        ));
+        );
+        message.addressed_to_agent = true;
+        let event = event_from(message);
         let before = compute_pre_decision_features(&event, &tracker, 3);
         let snapshot = before.clone();
 

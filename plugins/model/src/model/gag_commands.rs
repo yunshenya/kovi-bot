@@ -141,13 +141,19 @@ fn gag_line(entry: &GagEntry) -> String {
 }
 
 fn infer_kind(raw: &str) -> GagKind {
-    if raw.contains('欠') || raw.contains("答应") || raw.contains("承诺") {
-        GagKind::Promise
-    } else if raw.contains("记仇") || raw.contains("讨厌") || raw.contains("等着瞧") {
-        GagKind::Grudge
-    } else {
-        GagKind::Gag
+    let trimmed = raw.trim();
+    for (prefix, kind) in [
+        ("承诺", GagKind::Promise),
+        ("记仇", GagKind::Grudge),
+        ("梗", GagKind::Gag),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return kind;
+        }
     }
+    GagKind::Gag
 }
 
 fn kind_label(kind: GagKind) -> &'static str {

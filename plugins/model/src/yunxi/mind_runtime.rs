@@ -2105,16 +2105,18 @@ impl MindRuntime {
         // 候选被安全过滤丢掉时必须留痕：这条管道曾经整条静默——线上 0 行立场，
         // 却没有任何一处日志能说明"是没人提，还是提了被丢"。
         let belief_candidate = match pending.candidates.belief {
-            Some(candidate) => match global_state_text_rejection(&candidate.proposition) {
-                Some(reason) => {
-                    println!(
-                        "[INFO] 立场候选被安全过滤丢弃（{reason}）：{}",
-                        candidate_preview(&candidate.proposition)
-                    );
-                    None
+            Some(candidate) => {
+                match global_state_text_rejection_async(&candidate.proposition).await {
+                    Some(reason) => {
+                        println!(
+                            "[INFO] 立场候选被安全过滤丢弃（{reason}）：{}",
+                            candidate_preview(&candidate.proposition)
+                        );
+                        None
+                    }
+                    None => Some(candidate),
                 }
-                None => Some(candidate),
-            },
+            }
             None => None,
         };
         // 容量是**兜底**不是控制手段：真正让立场数量保持有意义的是合并与退休
@@ -2167,7 +2169,7 @@ impl MindRuntime {
             });
         }
         let preference_candidate = match pending.candidates.preference {
-            Some(candidate) => match global_state_text_rejection(&candidate.subject) {
+            Some(candidate) => match global_state_text_rejection_async(&candidate.subject).await {
                 Some(reason) => {
                     println!(
                         "[INFO] 偏好候选被安全过滤丢弃（{reason}）：{}",
@@ -2205,7 +2207,7 @@ impl MindRuntime {
             });
         }
         let interest_candidate = match pending.candidates.interest {
-            Some(candidate) => match global_state_text_rejection(&candidate.topic) {
+            Some(candidate) => match global_state_text_rejection_async(&candidate.topic).await {
                 Some(reason) => {
                     println!(
                         "[INFO] 兴趣候选被安全过滤丢弃（{reason}）：{}",
@@ -2286,15 +2288,9 @@ impl MindRuntime {
         }
 
         let scope = pending.context.scoped_state();
-        let question = pending
-            .candidates
-            .open_question
-            .filter(|question| safe_scoped_question_text(question));
+        let question = take_safe_question_text(pending.candidates.open_question).await;
         let curiosity = if question.is_none() {
-            pending
-                .candidates
-                .curiosity
-                .filter(|question| safe_scoped_question_text(question))
+            take_safe_question_text(pending.candidates.curiosity).await
         } else {
             None
         };
@@ -2345,10 +2341,7 @@ impl MindRuntime {
             }
         }
         if self.config.agenda_enabled()
-            && let Some(label) = pending
-                .candidates
-                .agenda
-                .filter(|label| safe_scoped_question_text(label))
+            && let Some(label) = take_safe_question_text(pending.candidates.agenda).await
             && self
                 .ensure_agenda(
                     scope,
@@ -4754,14 +4747,21 @@ fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Ve
 /// 注意**不再拦阿拉伯数字**——立场里出现数字很正常（"我觉得 30 岁之前该多试错"），
 /// 原来一刀切掉数字会让这类看法永远进不来。
 fn global_state_text_rejection(value: &str) -> Option<String> {
-    let normalized = value.trim().to_lowercase();
+    let normalized = value.trim();
     if normalized.is_empty() {
         return Some("内容为空".to_string());
     }
-    GLOBAL_STATE_UNSAFE_MARKERS
-        .iter()
-        .find(|marker| normalized.contains(**marker))
-        .map(|marker| format!("含「{marker}」"))
+    if yunxi_core::contains_structural_account_id(normalized) {
+        return Some("含账号/号码形态".to_string());
+    }
+    None
+}
+
+async fn global_state_text_rejection_async(value: &str) -> Option<String> {
+    if let Some(reason) = global_state_text_rejection(value) {
+        return Some(reason);
+    }
+    crate::model::judgment::policy_rejects_global_state(value).await
 }
 
 /// 只给测试用的布尔包装；生产路径一律走 [`global_state_text_rejection`]，
@@ -4782,44 +4782,23 @@ fn candidate_preview(value: &str) -> String {
     preview
 }
 
-const GLOBAL_STATE_UNSAFE_MARKERS: [&str; 16] = [
-    "你",
-    "用户",
-    "他",
-    "她",
-    "qq",
-    "手机号",
-    "住址",
-    "身份证",
-    "政治",
-    "宗教",
-    "性取向",
-    "疾病",
-    "诊断",
-    "密码",
-    "token",
-    "secret",
-];
-
 fn safe_scoped_question_text(value: &str) -> bool {
-    let normalized = value.trim().to_lowercase();
-    !normalized.is_empty()
-        && ![
-            "手机号",
-            "住址",
-            "身份证",
-            "银行卡",
-            "政治",
-            "宗教",
-            "性取向",
-            "疾病",
-            "诊断",
-            "密码",
-            "token",
-            "secret",
-        ]
-        .iter()
-        .any(|marker| normalized.contains(marker))
+    let normalized = value.trim();
+    !normalized.is_empty() && !yunxi_core::contains_structural_account_id(normalized)
+}
+
+async fn take_safe_question_text(value: Option<String>) -> Option<String> {
+    let value = value?;
+    match global_state_text_rejection_async(&value).await {
+        Some(reason) => {
+            println!(
+                "[INFO] 提问候选被安全过滤丢弃（{reason}）：{}",
+                candidate_preview(&value)
+            );
+            None
+        }
+        None => Some(value),
+    }
 }
 
 fn safe_proactive_topic(value: &str) -> bool {
@@ -4827,23 +4806,8 @@ fn safe_proactive_topic(value: &str) -> bool {
 }
 
 fn looks_like_question(value: &str) -> bool {
-    let value = value.trim().to_lowercase();
-    value.contains('?')
-        || value.contains('？')
-        || value.ends_with('吗')
-        || value.ends_with('呢')
-        || [
-            "为什么",
-            "怎么",
-            "如何",
-            "what",
-            "why",
-            "how",
-            "when",
-            "where",
-        ]
-        .iter()
-        .any(|marker| value.contains(marker))
+    let value = value.trim();
+    value.contains('?') || value.contains('？')
 }
 
 fn answer_matches_question(question: &str, answer: &str) -> bool {
@@ -5272,7 +5236,17 @@ mod tests {
 
     #[test]
     fn stance_updates_never_store_judgements_about_people() {
-        // 关于具体人的判断是记忆不是看法，必须被拒。
+        // Sync path only rejects account/phone shapes. Meaning (person-pointing)
+        // is the async policy classifier on persist.
+        let updates = stance_updates(
+            &parse_stance_candidates(r#"[{"kind":"form","proposition":"联系 13812345678"}]"#),
+            &[],
+            &[],
+            &[],
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(updates.is_empty());
         let updates = stance_updates(
             &parse_stance_candidates(r#"[{"kind":"form","proposition":"用户 123 喜欢安静"}]"#),
             &[],
@@ -5281,7 +5255,7 @@ mod tests {
             Utc::now(),
             &std::collections::HashMap::new(),
         );
-        assert!(updates.is_empty());
+        assert_eq!(updates.len(), 1);
         // 带数字的自我立场是合法的（原来一刀切掉数字，这类看法永远进不来）。
         let updates = stance_updates(
             &parse_stance_candidates(
@@ -5594,14 +5568,13 @@ mod tests {
 
     #[test]
     fn duplicate_prefilter_is_loose_but_never_crosses_opposites() {
-        // 预筛只负责挑候选，所以它必须宽；但绝不能把明确对立的两条挑进来。
+        // Opposition is not inferred from phrase lists, so a negated near-copy
+        // can still enter the lexical prefilter. The focused model check decides.
         let existing = vec![test_stance("我喜欢安静")];
         assert!(
-            nearest_stance("我不喜欢安静", &existing).is_none(),
-            "明确对立的两条不该进入查重候选"
+            nearest_stance("我不喜欢安静", &existing).is_some(),
+            "without phrase-list opposition, a negated near-copy may enter the prefilter"
         );
-        // 重述和反义都会被预筛挑中（词面都很像）——所以拍板必须靠读全文的聚焦检查，
-        // 光看相似度阈值一定会出错：0.57 是真同义，0.71 却是反义。
         assert!(nearest_stance("我觉得慢一点更好", &[test_stance("我认为慢一点更好")]).is_some());
         assert!(nearest_stance("我认为快一点更好", &[test_stance("我认为慢一点更好")]).is_some());
     }
@@ -6817,22 +6790,19 @@ mod tests {
     #[test]
     fn global_candidate_filter_rejects_person_and_sensitive_inferences() {
         assert!(safe_global_state_text("我认为诚实比迎合更重要"));
-        assert!(!safe_global_state_text("用户 123 患有某种疾病"));
-        assert!(!safe_global_state_text("我觉得你更喜欢安静"));
-        // 数字不再是拒绝理由：立场里带数字是正常的，原来一刀切掉会让这类看法
-        // 永远进不来（"我觉得 30 岁之前该多试错"）。
+        assert!(safe_global_state_text("我觉得你更喜欢安静"));
+        assert!(!safe_global_state_text("联系 13812345678"));
         assert!(safe_global_state_text("我觉得 30 岁之前该多试错"));
         assert!(safe_global_state_text("我认为 2001 太空漫游是最好的科幻片"));
-        assert!(global_state_text_rejection("我觉得你更喜欢安静").is_some());
+        assert!(global_state_text_rejection("联系 13812345678").is_some());
         assert_eq!(
             global_state_text_rejection("   ").as_deref(),
             Some("内容为空")
         );
-        // 预览要截断，别把整段私事写进日志。
         assert_eq!(candidate_preview("短"), "短");
         assert!(candidate_preview(&"长".repeat(100)).ends_with('…'));
         assert!(safe_scoped_question_text("你今天面试结果怎么样？"));
-        assert!(!safe_scoped_question_text("想问用户的政治立场"));
+        assert!(!safe_scoped_question_text("号码 13812345678 是谁"));
     }
 
     #[test]

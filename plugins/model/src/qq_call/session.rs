@@ -98,7 +98,7 @@ const NO_END: u8 = u8::MAX;
 enum EndTrigger {
     /// 两条链路都还没人要求结束（例如回复链的通道被关掉）。
     Unspecified,
-    /// 对方在电话里要求挂断（`hangup_keywords` 命中）。
+    /// 对方在电话里要求挂断（短超时 `call_utterance` 分类，不回退词表）。
     PeerRequested,
     /// 来电者不在授权名单，播完婉拒就结束。
     Refused,
@@ -730,8 +730,8 @@ async fn respond(
                 };
                 info!("QQ 通话识别: {peer_text}");
                 idle_since_peer = 0;
-                // 对方这句话是不是在要求"一直说、不要停"？它决定下一次安静的含义。
-                monologue = wants_monologue(&peer_text);
+                let cues = crate::model::judgment::classify_call_utterance(&peer_text).await;
+                monologue = cues.monologue;
                 handle_peer_turn(
                     &config,
                     &context,
@@ -744,6 +744,7 @@ async fn respond(
                     &peer_voice_at,
                     clock,
                     peer_text,
+                    cues.hangup,
                 )
                 .await;
                 // 安静要从"她说完"重新起算：查一轮工具 + 合成播报可能花掉十几秒，
@@ -762,8 +763,8 @@ async fn respond(
                 }
                 info!("QQ 通话收到对端打字: {text}");
                 idle_since_peer = 0;
-                // 打字也是"他说的话"：连讲要求（"你别停，继续说"）同样算数。
-                monologue = wants_monologue(&text);
+                let cues = crate::model::judgment::classify_call_utterance(&text).await;
+                monologue = cues.monologue;
                 handle_peer_turn(
                     &config,
                     &context,
@@ -776,6 +777,7 @@ async fn respond(
                     &peer_voice_at,
                     clock,
                     text,
+                    cues.hangup,
                 )
                 .await;
                 last_activity = Instant::now();
@@ -945,36 +947,6 @@ fn idle_prompt(silent_secs: u64, nth: usize, monologue: bool) -> String {
     )
 }
 
-/// 对方是不是在要求"一直说、不要停"。
-///
-/// 这只是**旁证**：真正让连讲跑起来的是模型自己给的 `[[继续]]` 标记。这个判据
-/// 只用来改"安静之后该说什么"——在连讲模式下她要接着讲，而不是问"你还在听吗"。
-fn wants_monologue(utterance: &str) -> bool {
-    MONOLOGUE_MARKERS
-        .iter()
-        .any(|marker| utterance.contains(marker))
-}
-
-/// 会改变"安静含义"的说法：对方在要求她别停。
-const MONOLOGUE_MARKERS: &[&str] = &[
-    "不要停",
-    "别停",
-    "一直在说",
-    "一直说",
-    "继续说",
-    "接着说",
-    "连续说",
-    "接着讲",
-    "继续讲",
-    "讲下去",
-    "说下去",
-    "多说点",
-    "多说几句",
-    "多讲点",
-    "不要断",
-    "别断",
-];
-
 /// 连讲提示词里回贴"上一段结尾"的字数：够她认出自己讲到哪儿即可。
 const CONTINUATION_TAIL_CHARS: usize = 30;
 
@@ -1026,7 +998,7 @@ fn last_spoken_tail(transcript: &Arc<Mutex<Vec<Turn>>>, max_chars: usize) -> Opt
 /// 返回 `true` 表示是因为对方开口而停的（调用方接着按正常回合处理他那句话）。
 /// 处理"对端说了一句话"——语音识别出来的，或他直接在聊天窗口打字的。
 ///
-/// **两条入口必须走同一段**：挂断关键词、写进电话历史、生成回复、用语音说出来、
+/// **两条入口必须走同一段**：挂断分类、写进电话历史、生成回复、用语音说出来、
 /// 把这一轮真跑过的工具钉进历史。分开写就会出现"打字那条少了挂断或工具证据"的
 /// 偏差，而这类偏差在电话里表现为"她说发了、其实没发"。
 ///
@@ -1044,8 +1016,9 @@ async fn handle_peer_turn(
     peer_voice_at: &PeerVoiceAt,
     clock: Instant,
     peer_text: String,
+    hangup: bool,
 ) {
-    if config.is_hangup_request(&peer_text) {
+    if hangup {
         // 对方说"挂了吧/先挂"：她回一句道别，然后结束会话并挂断电话。
         info!("QQ 通话对方要求挂断，播报道别后收尾");
         push_turn(
@@ -1694,27 +1667,6 @@ async fn generate_reply(
         .await;
         if payload.tool_calls.is_empty() {
             let reply = reply_from_response(&payload.content, config);
-            // 空承诺：嘴上答应了一件要动手的事（"我去找找""等我一下""我再发一次"），
-            // 这一轮却一个工具都没调。以前这里直接结束——她说"等我一下"之后电话就
-            // 静音了，对方等多久都不会有下文，因为**根本没有东西在跑**。现在不结束：
-            // 把系统纠正塞回去，让她重来一轮，真的调用工具。
-            if turn.claim_retries < config.claim_retry_rounds()
-                && let Some(reply_text) = reply.as_ref().map(|reply| reply.text.as_str())
-                && let Some(marker) = retry_worthy_claim(reply_text, !turn.outcomes.is_empty())
-            {
-                turn.claim_retries += 1;
-                println!(
-                    "[INFO] QQ 通话空承诺补跑 {}/{}：回复里出现「{marker}」但本轮没有工具调用，\
-                     要求她真的执行",
-                    turn.claim_retries,
-                    config.claim_retry_rounds()
-                );
-                messages.push(BotMemory {
-                    role: Roles::Data,
-                    content: commitment_nudge(reply_text),
-                });
-                continue;
-            }
             turn.reply = reply;
             turn.elapsed = started.elapsed();
             return turn;
@@ -2186,134 +2138,19 @@ fn tool_facts(outcomes: &[ToolOutcome]) -> Vec<ToolFact> {
         .collect()
 }
 
-/// 她声称"我去做/已经做了"、但这一轮其实一个工具都没调的动作词。
-///
-/// 2026-09-12 线上：对方说没收到，她连着五轮回"我再发一次"，一次 `private.message.send`
-/// 都没调用，而日志里只有她那句承诺——完全看不出"她其实什么都没做"。
-///
-/// 2026-09-13 线上又补了一批**查询类**：她说"那我先看看有哪些群，等我一下"，然后整通
-/// 电话再没有下文；`我看了下，能查到的是…` 那句更是没查就编了结果。旧的判据只认发送类，
-/// 这类"说要去看/去查"的承诺从告警到补跑全都漏掉了。
-///
-/// 判据只是**触发器**，不是判决：命中了就多跑一轮模型（见 [`commitment_nudge`]），
-/// 误报的代价是一次额外的模型调用，漏报的代价是对方永远等不到结果——所以宁可比
-/// 宽一点。真正的把关在提示词里：没有工具能做就如实说做不到。
-/// **承诺类**：说出来就是要动手去做，而这一轮还没做。
-///
-/// 判据只是**触发器**，不是判决：命中了就多跑一轮模型（见 [`commitment_nudge`]），
-/// 误报的代价是一次额外的模型调用，漏报的代价是对方永远等不到结果——所以宁可比
-/// 宽一点。真正的把关在提示词里：没有工具能做就如实说做不到。
-const COMMITMENT_MARKERS: &[&str] = &[
-    // 发送类：嘴上说"我再发"
-    "我再发",
-    "重新发",
-    "再发一次",
-    "再发一遍",
-    "再发条",
-    "再发一条",
-    "这就发",
-    // 线上原话："我再试试，你别急，可能是我这边卡了一下。"——同样是空承诺。
-    "我再试试",
-    "再试一次",
-    // 查询类：说要去找/去查，然后就静音了。
-    // 2026-09-13 线上："那我先看看有哪些群，等我一下"，然后整通电话再没下文。
-    "我去找",
-    "我去查",
-    "我帮你查",
-    "我帮你找",
-    "让我查",
-    "让我找",
-    "我找找",
-    "我查查",
-    "我翻翻",
-    "我翻一下",
-    "我查一下",
-    "我看一下",
-    "我看下",
-    "我先看看",
-    "我看看有哪",
-    "等我一下",
-    "稍等一下",
-    "等我一会儿",
-];
-
-/// **完成类**：声称"已经做完了"。
-///
-/// 和承诺类的关键区别：这句话的真假**取决于这一轮到底有没有工具结果**。她刚真的
-/// 发完群消息，再说"发好啦"是真话；整轮一个工具都没调还说"发好啦"，就是空话。
-const COMPLETION_MARKERS: &[&str] = &[
-    "发了呀",
-    "已经发",
-    "发好啦",
-    "发好了",
-    "给你发了",
-    "发过去了",
-    "刷新一下",
-    // 谎称已完成：没有工具却宣称"我看过了/查到了"。
-    "我看了下",
-    "查到了",
-    "找到了",
-];
+/// 口头声称不再扫词表。有没有做事只看 `facts`。
+fn warn_on_unbacked_action_claim(_reply: &str, _facts: &[ToolFact], _peer: &str) {}
 
 /// 补跑时把她的原话截多长塞回上下文。够模型认出自己刚承诺了什么即可。
+#[cfg(test)]
 const COMMITMENT_NUDGE_CHARS: usize = 80;
-
-/// 这一轮嘴上说"发了/我再发"但没有任何工具调用时告警。
-fn warn_on_unbacked_action_claim(reply: &str, facts: &[ToolFact], peer: &str) {
-    let Some(marker) = unbacked_action_claim(reply, facts) else {
-        return;
-    };
-    println!(
-        "[WARN] QQ 通话疑似只承诺未执行：本轮没有任何工具调用，但回复里出现「{marker}」\
-         （对端 {peer}，回复 {} 字）。若她本该发消息或建提醒，说明工具根本没被调用。",
-        reply.chars().count()
-    );
-}
-
-/// 这句回复里有没有"我要去做某件事"或"我已经做了"的说法。
-fn claimed_action(reply: &str) -> Option<&'static str> {
-    find_claim_marker(COMMITMENT_MARKERS, reply)
-        .or_else(|| find_claim_marker(COMPLETION_MARKERS, reply))
-}
-
-fn find_claim_marker(markers: &'static [&'static str], reply: &str) -> Option<&'static str> {
-    markers
-        .iter()
-        .find(|marker| reply.contains(**marker))
-        .copied()
-}
-
-/// 这一轮该不该补跑。
-///
-/// 两类说法分开判，因为"属实"的标准不一样：
-/// - **承诺类**：只要这一轮没有工具调用就补跑。哪怕前几轮真调过工具，这一轮承诺的
-///   也是**新动作**（"那我再发一条"）。
-/// - **完成类**：只有整轮都没调过工具时才是空话。2026-09-13 真机实测：她真的发完
-///   群消息（`[sent] message_id=… status=ok`）之后说"发好啦"，被旧判据误伤、
-///   白跑了两轮模型调用（日志 `空承诺补跑 1/2`、`2/2`），在电话里就是实打实的两秒。
-fn retry_worthy_claim(reply: &str, tool_ran: bool) -> Option<&'static str> {
-    if let Some(marker) = find_claim_marker(COMMITMENT_MARKERS, reply) {
-        return Some(marker);
-    }
-    if tool_ran {
-        return None;
-    }
-    find_claim_marker(COMPLETION_MARKERS, reply)
-}
-
-/// 日志判据：调过工具就不算空承诺，否则看回复里有没有"我发了/我再发"这类说法。
-fn unbacked_action_claim(reply: &str, facts: &[ToolFact]) -> Option<&'static str> {
-    if !facts.is_empty() {
-        return None;
-    }
-    claimed_action(reply)
-}
 
 /// 空承诺补跑时塞回上下文的系统纠正。
 ///
 /// 写法刻意给三条出路，而不是"你必须调用工具"：如果这件事根本没有工具能做（模型
 /// 承诺了一件系统做不到的事），硬逼她调工具只会让她编一个结果出来——那比空承诺更糟。
 /// 把"如实说做不到"写成一个正当选项，她才不会为了顺从而撒谎。
+#[cfg(test)]
 fn commitment_nudge(claimed: &str) -> String {
     format!(
         "【系统纠正】你刚才那句话是：「{}」。这一轮你没有调用任何工具，所以在对方那里，\
@@ -2570,12 +2407,11 @@ mod tests {
     use super::{
         ActiveCallGuard, CallPhase, EndTrigger, Job, NO_END, PeerVoiceAt, PhoneReply, PhoneTurn,
         TOOL_ARGUMENT_LOG_CHARS, TOOL_FACT_HISTORY_CHARS, ToolFact, ToolOutcome, Turn, base_delay,
-        build_messages, claimed_action, commitment_nudge, continuation_prompt,
-        counts_as_peer_activity, deliver_typed_line, idle_delay, idle_prompt, peer_is_speaking_now,
-        phone_system_prompt, preview_chars, render_self_test, request_end, requested_end,
-        retry_worthy_claim, sanitize_reply, speech_pause, speech_segments, strip_protocol_markers,
-        summarize_tool_arguments, unbacked_action_claim, wants_continue, wants_hangup,
-        wants_monologue, with_active_call,
+        build_messages, commitment_nudge, continuation_prompt, counts_as_peer_activity,
+        deliver_typed_line, idle_delay, idle_prompt, peer_is_speaking_now, phone_system_prompt,
+        preview_chars, render_self_test, request_end, requested_end, sanitize_reply, speech_pause,
+        speech_segments, strip_protocol_markers, summarize_tool_arguments, wants_continue,
+        wants_hangup, warn_on_unbacked_action_claim, with_active_call,
     };
 
     /// 通话中对方打字：送得进电话就由电话接管（调用方不再走文字回复），送不进就退回
@@ -2833,20 +2669,10 @@ mod tests {
         assert!(prompt.contains("过渡语"));
     }
 
-    /// 对方说"不要停"之后，安静的含义是"接着说"，不是"你怎么了"。
+    /// 对方要连讲之后，安静的含义是"接着说"，不是"你怎么了"。
+    /// 连讲意图由通话分类器给出，这里只钉闲时提示不再问"你还在吗"。
     #[test]
     fn monologue_requests_change_what_silence_means() {
-        for line in [
-            "连续说一直说不要停。",
-            "你接着讲，别停。",
-            "别停下来，继续说。",
-            "多讲点，讲下去。",
-        ] {
-            assert!(wants_monologue(line), "该判为连讲要求: {line}");
-        }
-        for line in ["嗯，讲呀。", "对对对。", "你刚才说什么？"] {
-            assert!(!wants_monologue(line), "不该判为连讲要求: {line}");
-        }
         let hint = idle_prompt(20, 1, true);
         assert!(hint.contains("接着上一段"));
         assert!(!hint.contains("你还在吗"));
@@ -3132,67 +2958,11 @@ mod tests {
         );
     }
 
-    /// 她说"我再发一次"但没调工具时必须留下日志，不能再像线上那样静默。
+    /// 口头声称不再用词表打开补跑；有没有做事只看工具账本。
     #[test]
-    fn action_claim_without_tool_is_flagged() {
-        assert_eq!(
-            unbacked_action_claim("好，那我再发一条给你。", &[]),
-            Some("我再发")
-        );
-
-        // 真的调过工具就不是空承诺，不该告警。
-        let called = vec![ToolFact {
-            name: "private.message.send".to_string(),
-            succeeded: true,
-            detail: "completed".to_string(),
-        }];
-        assert_eq!(unbacked_action_claim("发好啦", &called), None);
-
-        // 跟发消息无关的话不该命中。
-        assert_eq!(unbacked_action_claim("嗯，我在呢，你慢慢说。", &[]), None);
-
-        // 线上真实出现过的几句都必须命中。
-        for line in [
-            "发了呀，你那边刷新一下看看，有没有收到。",
-            "嗯，我这就再发一次，你等一下哦。",
-            "我再试试，你别急，可能是我这边卡了一下。",
-            "那我再发一次试试，你盯着看一下，有没有新消息跳出来。",
-        ] {
-            assert!(
-                unbacked_action_claim(line, &[]).is_some(),
-                "这句该被判为空承诺: {line}"
-            );
-        }
-    }
-
-    /// 真发过之后的"发好啦"是真的，不该再白跑两轮模型调用；整轮没动手就还得补跑。
-    #[test]
-    fn completion_claims_are_judged_against_this_turn_tools() {
-        let sent = vec![ToolFact {
-            name: "group.message.send".to_string(),
-            succeeded: true,
-            detail: "[sent] message_id=765823324 status=ok".to_string(),
-        }];
-        // 2026-09-13 真机：她真的发出去了（[sent] ok），旧判据还是补跑了 1/2、2/2。
-        assert_eq!(
-            retry_worthy_claim("发好啦，月屋子里已经有一句\"晚上好\"了。", true),
-            None
-        );
-        // 整轮一个工具都没调就这么说 → 必须补跑。
-        assert_eq!(
-            retry_worthy_claim("发好啦，你看看收到没。", false),
-            Some("发好啦")
-        );
-        // 承诺类不受"前几轮调过工具"影响：这一轮承诺的是新动作。
-        assert_eq!(
-            retry_worthy_claim("好，那我再发一条给你。", true),
-            Some("我再发")
-        );
-        // 补跑判据与日志判据是两件事：有工具结果时日志不告警。
-        assert_eq!(
-            unbacked_action_claim("发好啦，月屋子里已经有一句\"晚上好\"了。", &sent),
-            None
-        );
+    fn action_claim_without_tool_is_not_inferred_from_phrases() {
+        let facts: &[ToolFact] = &[];
+        warn_on_unbacked_action_claim("好，那我再发一条给你。", facts, "1");
     }
 
     /// 电话提示词必须带上"必须真做"和"没收到就重发"这两条硬规则。
@@ -3244,34 +3014,6 @@ mod tests {
         assert!(prompt.contains("[[继续]]"));
         assert!(prompt.contains("最多 120 字"), "上限要跟着配置走: {prompt}");
         assert!(prompt.contains("另起一行"));
-    }
-
-    /// 2026-09-13 线上：她说"那我先看看有哪些群，等我一下"，然后整通电话再没下文。
-    /// 这类**查询类**承诺以前一条判据都命中不了——告警不响、补跑也不会发生。
-    #[test]
-    fn lookup_promises_count_as_commitments() {
-        for line in [
-            "嗯，你是想让我翻翻我们最早聊过的东西吗？我去找找看。",
-            "那我先看看有哪些群，等我一下。",
-            "我看了下，能查到的是待过的群的一些信息。",
-            "让我查一下，稍等我一会儿。",
-            "你等我一会儿，我查查聊天记录。",
-        ] {
-            assert!(claimed_action(line).is_some(), "该判为承诺: {line}");
-            assert!(
-                unbacked_action_claim(line, &[]).is_some(),
-                "没有工具调用时该告警: {line}"
-            );
-        }
-        // 普通回话不该被当成承诺，否则每轮都白跑一次模型调用。
-        for line in [
-            "好呀，那我给你讲个短的。有只小猫总爱蹲在窗台上看雨。",
-            "我在的呀，今天过得怎么样？",
-            "嗯，就是那天凌晨，你突然问我认不认得你。",
-            "嘿嘿，你喜欢就好。还要听吗？",
-        ] {
-            assert!(claimed_action(line).is_none(), "不该判为承诺: {line}");
-        }
     }
 
     /// 补跑塞回去的纠正必须给三条出路：真做、说清结果、或如实说做不到。

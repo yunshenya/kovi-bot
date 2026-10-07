@@ -238,6 +238,18 @@ pub(crate) fn observe_core_owned_message(
             &understanding,
         )
         .await;
+        if is_private
+            && understanding.future_event
+            && let Some(conversation_id) = conversation_id
+            && let Some(person_id) = super::person_id_for_qq(user_id).await
+        {
+            let label = understanding.future_event_label.as_str();
+            super::world_model::note_future_event(
+                conversation_id,
+                person_id,
+                (!label.is_empty()).then_some(label),
+            );
+        }
     });
 }
 
