@@ -185,24 +185,32 @@ fn run(args: &Args) -> Result<EvalReport, Box<dyn std::error::Error>> {
         hold_rows.len()
     );
 
-    let lr = train_trivial_feature_baseline(fit_rows, 80);
+    let mut lr = train_trivial_feature_baseline(fit_rows, 80);
     let mut lookup = train_lookup_table_baseline(fit_rows, 1.0);
     if !hold_rows.is_empty() {
-        let hold_scores: Vec<f32> = hold_rows
-            .iter()
-            .map(|row| lookup.predict_proba(row))
-            .collect();
         let hold_labels: Vec<bool> = hold_rows
             .iter()
             .map(|row| row.chosen_action == "speak")
             .collect();
+        let lookup_scores: Vec<f32> = hold_rows
+            .iter()
+            .map(|row| lookup.predict_proba(row))
+            .collect();
         let (t, f1) = tune_binary_threshold(
-            &hold_scores,
+            &lookup_scores,
             &hold_labels,
             &yunxi_neuro::default_threshold_grid(),
         );
         eprintln!("[INFO] 查找表 holdout 调阈值 → {t:.2} (F1={f1:.3})");
         lookup = lookup.with_threshold(t);
+        let lr_scores: Vec<f32> = hold_rows.iter().map(|row| lr.predict_proba(row)).collect();
+        let (t, f1) = tune_binary_threshold(
+            &lr_scores,
+            &hold_labels,
+            &yunxi_neuro::default_threshold_grid(),
+        );
+        eprintln!("[INFO] 逻辑回归 holdout 调阈值 → {t:.2} (F1={f1:.3})");
+        lr = lr.with_threshold(t);
     }
 
     let lr_scores: Vec<f32> = rows.iter().map(|row| lr.predict_proba(row)).collect();
@@ -564,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_fits_baselines_on_train_not_test() {
+    fn eval_helpers_do_not_fit_baselines_on_the_test_rows() {
         let train_path = unique_path("train", "jsonl");
         let test_path = unique_path("test", "jsonl");
         let model_path = unique_path("missing", "bin");

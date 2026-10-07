@@ -4,9 +4,9 @@ use chrono::Duration;
 
 /// Average precision (PR-AUC) for binary scores.
 ///
-/// Matches the sklearn `average_precision_score` definition:
-/// sort by descending score, then `Σ (R_k − R_{k-1}) · P_k` at each
-/// positive example. Ties keep input order (stable sort).
+/// Matches sklearn `average_precision_score`: sort by descending score,
+/// then `Σ (R − R_prev) · P` after each **tied-score group**.
+/// Within a tie the contribution does not depend on input order.
 #[must_use]
 pub fn average_precision(scores: &[f32], labels: &[bool]) -> f32 {
     debug_assert_eq!(scores.len(), labels.len());
@@ -27,20 +27,25 @@ pub fn average_precision(scores: &[f32], labels: &[bool]) -> f32 {
     let mut prev_recall = 0.0f32;
     let mut ap = 0.0f32;
     let n_pos_f = n_pos as f32;
-
-    for idx in order {
-        if labels[idx] {
-            tp += 1;
-        } else {
-            fp += 1;
+    let mut i = 0;
+    while i < order.len() {
+        let score = scores[order[i]];
+        let mut j = i + 1;
+        while j < order.len() && scores[order[j]] == score {
+            j += 1;
         }
-        if !labels[idx] {
-            continue;
+        for &idx in &order[i..j] {
+            if labels[idx] {
+                tp += 1;
+            } else {
+                fp += 1;
+            }
         }
         let precision = tp as f32 / (tp + fp) as f32;
         let recall = tp as f32 / n_pos_f;
         ap += (recall - prev_recall) * precision;
         prev_recall = recall;
+        i = j;
     }
     ap
 }
@@ -189,6 +194,32 @@ mod tests {
     #[test]
     fn average_precision_is_zero_without_positives() {
         assert_eq!(average_precision(&[0.9, 0.1], &[false, false]), 0.0);
+    }
+
+    #[test]
+    fn average_precision_groups_ties_like_sklearn() {
+        // sklearn.metrics.average_precision_score([0, 1, 1, 0], [0.1, 0.4, 0.4, 0.8]) == 2/3
+        let scores = [0.1, 0.4, 0.4, 0.8];
+        let labels = [false, true, true, false];
+        let ap = average_precision(&scores, &labels);
+        assert!((ap - 2.0 / 3.0).abs() < 1e-5, "expected 2/3, got {ap}");
+
+        let scores_a = [0.5, 0.5, 0.2, 0.2];
+        let labels_a = [true, false, true, false];
+        let labels_b = [false, true, false, true];
+        let ap_a = average_precision(&scores_a, &labels_a);
+        let ap_b = average_precision(&scores_a, &labels_b);
+        assert!(
+            (ap_a - ap_b).abs() < 1e-6,
+            "tied-score AP must not depend on row order: {ap_a} vs {ap_b}"
+        );
+        let reversed_scores: Vec<f32> = scores_a.iter().copied().rev().collect();
+        let reversed_labels: Vec<bool> = labels_a.iter().copied().rev().collect();
+        let ap_rev = average_precision(&reversed_scores, &reversed_labels);
+        assert!(
+            (ap_a - ap_rev).abs() < 1e-6,
+            "reversing rows must not change tied AP: {ap_a} vs {ap_rev}"
+        );
     }
 
     #[test]

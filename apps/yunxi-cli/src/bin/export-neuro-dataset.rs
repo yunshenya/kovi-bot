@@ -3,6 +3,8 @@
 //! 只读事务，决策前数值特征 + 规则标签，无文本/用户 ID。
 //! 列名与类型对齐生产表 `yunxi_turn_replays`：`occurred_at`（不是
 //! `replayed_at`），`salience` / `state_delta_lines` 为 SMALLINT。
+//! `state_delta_lines` 仍写入 JSONL 便于审计，但 replay-v3 特征不再使用它
+//! （落库值是整轮合计，含开口之后的迁移）。
 
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};

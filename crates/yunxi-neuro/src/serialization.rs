@@ -1,32 +1,40 @@
 use crate::encoder::EncoderMode;
+use crate::features::FEATURE_SCHEMA_VERSION;
 use crate::heads::NeuroHead;
 use std::io::{Read, Write};
 use std::path::Path;
 
 /// 完整模型文件格式（版本化，包含 encoder + heads + metadata）。
 ///
-/// NEURO002:
-/// - Magic: "NEURO002" (8 bytes)
+/// NEURO003:
+/// - Magic: "NEURO003" (8 bytes)
 /// - Schema hash (64 bytes, SHA256 hex)
 /// - hidden_size (u32 LE)
 /// - encoder_dim (u32 LE)
 /// - input_dim (u32 LE)
 /// - encoder_mode (u8) + 3 reserved bytes
+/// - feature schema version (32 bytes, padded)
+/// - speak_threshold (f32 LE)
 /// - Encoder weights length (u32 LE) + weights
 /// - TurnDecisionHead weights length (u32 LE) + weights
 ///
+/// NEURO002: same dim header, no version/threshold (threshold defaults to 0.5).
 /// NEURO001 (legacy): no dim header; dims are inferred from weight lengths.
+const MAGIC_V3: &[u8] = b"NEURO003";
 const MAGIC_V2: &[u8] = b"NEURO002";
 const MAGIC_V1: &[u8] = b"NEURO001";
+const SCHEMA_VERSION_LEN: usize = 32;
 
-/// Dims and encoder mode stored in the model file header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Dims, encoder mode, schema version, and tuned speak threshold.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelMetadata {
     pub schema_hash: String,
+    pub feature_schema_version: String,
     pub hidden_size: usize,
     pub encoder_dim: usize,
     pub input_dim: usize,
     pub encoder_mode: EncoderMode,
+    pub speak_threshold: f32,
 }
 
 /// 序列化完整模型（encoder + turn_decision head）到文件。
@@ -38,7 +46,7 @@ pub fn save_complete_model(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer = Vec::new();
 
-    buffer.write_all(MAGIC_V2)?;
+    buffer.write_all(MAGIC_V3)?;
 
     let hash_bytes = format!("{schema_hash:64}");
     buffer.write_all(&hash_bytes.as_bytes()[..64])?;
@@ -51,6 +59,13 @@ pub fn save_complete_model(
     buffer.write_all(&(encoder.output_dim() as u32).to_le_bytes())?;
     buffer.write_all(&(encoder.input_dim() as u32).to_le_bytes())?;
     buffer.write_all(&[encoder.mode().as_u8(), 0, 0, 0])?;
+
+    let mut version = [b' '; SCHEMA_VERSION_LEN];
+    let ver = FEATURE_SCHEMA_VERSION.as_bytes();
+    let n = ver.len().min(SCHEMA_VERSION_LEN);
+    version[..n].copy_from_slice(&ver[..n]);
+    buffer.write_all(&version)?;
+    buffer.write_all(&turn_decision_head.speak_threshold().to_le_bytes())?;
 
     let encoder_weights = encoder.serialize_weights();
     buffer.write_all(&(encoder_weights.len() as u32).to_le_bytes())?;
@@ -83,7 +98,14 @@ fn parse_model_bytes(data: &[u8]) -> Result<ParsedModel, Box<dyn std::error::Err
     cursor.read_exact(&mut hash_bytes)?;
     let schema_hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
 
-    let (hidden_size, encoder_dim, input_dim, encoder_mode) = if magic == *MAGIC_V2 {
+    let (
+        hidden_size,
+        encoder_dim,
+        input_dim,
+        encoder_mode,
+        feature_schema_version,
+        speak_threshold,
+    ) = if magic == *MAGIC_V3 || magic == *MAGIC_V2 {
         let mut u32_buf = [0u8; 4];
         cursor.read_exact(&mut u32_buf)?;
         let hidden_size = u32::from_le_bytes(u32_buf) as usize;
@@ -95,9 +117,26 @@ fn parse_model_bytes(data: &[u8]) -> Result<ParsedModel, Box<dyn std::error::Err
         cursor.read_exact(&mut mode_buf)?;
         let encoder_mode = EncoderMode::from_u8(mode_buf[0])
             .ok_or_else(|| format!("unknown encoder_mode {}", mode_buf[0]))?;
-        (hidden_size, encoder_dim, input_dim, encoder_mode)
+        let (version, threshold) = if magic == *MAGIC_V3 {
+            let mut ver = [0u8; SCHEMA_VERSION_LEN];
+            cursor.read_exact(&mut ver)?;
+            let version = String::from_utf8_lossy(&ver).trim().to_string();
+            let mut t = [0u8; 4];
+            cursor.read_exact(&mut t)?;
+            (version, f32::from_le_bytes(t))
+        } else {
+            (String::new(), 0.5)
+        };
+        (
+            hidden_size,
+            encoder_dim,
+            input_dim,
+            encoder_mode,
+            version,
+            threshold,
+        )
     } else if magic == *MAGIC_V1 {
-        (0, 0, 0, EncoderMode::Mlp)
+        (0, 0, 0, EncoderMode::Mlp, String::new(), 0.5)
     } else {
         return Err("Invalid model file magic".into());
     };
@@ -122,10 +161,12 @@ fn parse_model_bytes(data: &[u8]) -> Result<ParsedModel, Box<dyn std::error::Err
     Ok((
         ModelMetadata {
             schema_hash,
+            feature_schema_version,
             hidden_size,
             encoder_dim,
             input_dim,
             encoder_mode,
+            speak_threshold,
         },
         encoder_weights,
         head_weights,
@@ -151,9 +192,6 @@ fn infer_legacy_dims(
     if 4 + first_len > head_weights.len() {
         return Err("legacy head MLP truncated".into());
     }
-    // Head MLP: floats = hidden_head * encoder_dim + 2*hidden_head + 1.
-    // Trainer writes the same --hidden-size for encoder and head, so invert
-    // for encoder_dim using that hidden.
     let floats = first_len / 4;
     if hidden == 0 || floats < 2 * hidden + 1 || !(floats - 2 * hidden - 1).is_multiple_of(hidden) {
         return Err("cannot infer encoder_dim from legacy NEURO001 head".into());
@@ -165,13 +203,22 @@ fn infer_legacy_dims(
 /// Encoder, speak head, and the header that reconstructed them.
 pub type LoadedModel = (crate::SharedEncoder, crate::TurnDecisionHead, ModelMetadata);
 
-/// Load encoder + head, reading dims from the file header (or inferring them).
+/// Load encoder + head, reading dims and the persisted speak threshold from the header.
 pub fn load_trained_model(
     path: impl AsRef<Path>,
     expected_schema_hash: &str,
 ) -> Result<LoadedModel, Box<dyn std::error::Error>> {
     let data = std::fs::read(path)?;
     let (meta, encoder_weights, head_weights) = parse_model_bytes(&data)?;
+    if !meta.feature_schema_version.is_empty()
+        && meta.feature_schema_version != FEATURE_SCHEMA_VERSION
+    {
+        return Err(format!(
+            "feature schema version mismatch: expected {FEATURE_SCHEMA_VERSION}, got {}",
+            meta.feature_schema_version
+        )
+        .into());
+    }
     if meta.schema_hash != expected_schema_hash {
         return Err(format!(
             "Schema hash mismatch: expected {expected_schema_hash}, got {}",
@@ -190,25 +237,23 @@ pub fn load_trained_model(
         meta.encoder_mode,
         &encoder_weights,
     )?;
-    let turn_decision_head =
+    let mut turn_decision_head =
         crate::heads::TurnDecisionHead::deserialize_weights(&head_weights, meta.encoder_dim)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    turn_decision_head.set_speak_threshold(meta.speak_threshold);
 
     Ok((encoder, turn_decision_head, meta))
 }
 
-/// 反序列化完整模型从文件。
-///
-/// Dims in `encoder_config` / `turn_decision_config` are ignored when the file
-/// carries a NEURO002 header; they remain as a fallback hint for callers.
+/// 反序列化完整模型从文件，并套用调用方的 `TurnDecisionConfig`。
 pub fn load_complete_model(
     path: impl AsRef<Path>,
     expected_schema_hash: &str,
     input_dim: usize,
     _encoder_config: crate::EncoderConfig,
-    _turn_decision_config: crate::TurnDecisionConfig,
+    turn_decision_config: crate::TurnDecisionConfig,
 ) -> Result<(crate::SharedEncoder, crate::TurnDecisionHead), Box<dyn std::error::Error>> {
-    let (encoder, head, meta) = load_trained_model(path, expected_schema_hash)?;
+    let (encoder, mut head, meta) = load_trained_model(path, expected_schema_hash)?;
     if meta.input_dim != 0 && meta.input_dim != input_dim {
         return Err(format!(
             "input_dim mismatch: file {} vs caller {input_dim}",
@@ -216,6 +261,8 @@ pub fn load_complete_model(
         )
         .into());
     }
+    head.set_speak_threshold(turn_decision_config.speak_threshold);
+    head.set_proactive_threshold(turn_decision_config.proactive_threshold);
     Ok((encoder, head))
 }
 
@@ -239,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn header_stores_non_default_hidden_and_encoder_dims() {
+    fn header_stores_dims_threshold_and_schema_version() {
         let schema = FeatureSchema::current();
         let encoder = SharedEncoder::new(
             schema.feature_count(),
@@ -249,7 +296,7 @@ mod tests {
             },
             7,
         );
-        let head = TurnDecisionHead::new(
+        let mut head = TurnDecisionHead::new(
             8,
             TurnDecisionConfig {
                 hidden_size: 12,
@@ -258,6 +305,7 @@ mod tests {
             },
             8,
         );
+        head.set_speak_threshold(0.37);
         let path = unique_path("dims");
         save_complete_model(&encoder, &head, &schema.schema_hash, &path).expect("save");
         let meta = inspect_model_file(&path).expect("inspect");
@@ -265,21 +313,77 @@ mod tests {
         assert_eq!(meta.encoder_dim, 8);
         assert_eq!(meta.input_dim, schema.feature_count());
         assert_eq!(meta.encoder_mode, EncoderMode::Mlp);
+        assert_eq!(meta.feature_schema_version, FEATURE_SCHEMA_VERSION);
+        assert!((meta.speak_threshold - 0.37).abs() < 1e-6);
 
         let (loaded_enc, loaded_head, loaded_meta) =
             load_trained_model(&path, &schema.schema_hash).expect("load");
-        let _ = std::fs::remove_file(&path);
         assert_eq!(loaded_meta.hidden_size, 12);
         assert_eq!(loaded_meta.encoder_dim, 8);
         assert_eq!(loaded_enc.output_dim(), 8);
         assert_eq!(loaded_head.input_dim(), 8);
         assert_eq!(loaded_head.hidden_size(), 12);
+        assert!((loaded_head.speak_threshold() - 0.37).abs() < 1e-6);
+
+        let overridden = load_complete_model(
+            &path,
+            &schema.schema_hash,
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 12,
+                output_dim: 8,
+            },
+            TurnDecisionConfig {
+                hidden_size: 12,
+                speak_threshold: 0.81,
+                proactive_threshold: 0.7,
+            },
+        )
+        .expect("load_complete");
+        let _ = std::fs::remove_file(&path);
+        assert!((overridden.1.speak_threshold() - 0.81).abs() < 1e-6);
 
         let features = vec![0.1; schema.feature_count()];
         let encoded = loaded_enc.encode(&features);
         assert_eq!(encoded.len(), 8);
         let out = loaded_head.predict_structured(&encoded);
         assert!(out.speak_prob.is_finite());
+    }
+
+    #[test]
+    fn neuro002_loads_with_default_threshold() {
+        let schema = FeatureSchema::current();
+        let encoder = SharedEncoder::new(
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 8,
+                output_dim: 8,
+            },
+            1,
+        );
+        let head = TurnDecisionHead::new(8, TurnDecisionConfig::default(), 2);
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(MAGIC_V2);
+        let hash_bytes = format!("{:64}", schema.schema_hash);
+        buffer.extend_from_slice(&hash_bytes.as_bytes()[..64]);
+        buffer.extend_from_slice(&8u32.to_le_bytes());
+        buffer.extend_from_slice(&8u32.to_le_bytes());
+        buffer.extend_from_slice(&(schema.feature_count() as u32).to_le_bytes());
+        buffer.extend_from_slice(&[0, 0, 0, 0]);
+        let enc = encoder.serialize_weights();
+        buffer.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        buffer.extend_from_slice(&enc);
+        let hw = head.serialize_weights();
+        buffer.extend_from_slice(&(hw.len() as u32).to_le_bytes());
+        buffer.extend_from_slice(&hw);
+        let path = unique_path("v2");
+        std::fs::write(&path, buffer).expect("write v2");
+        let meta = inspect_model_file(&path).expect("inspect v2");
+        let (_, loaded, _) = load_trained_model(&path, &schema.schema_hash).expect("load v2");
+        let _ = std::fs::remove_file(&path);
+        assert!((meta.speak_threshold - 0.5).abs() < 1e-6);
+        assert!(meta.feature_schema_version.is_empty());
+        assert!((loaded.speak_threshold() - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -299,6 +403,7 @@ mod tests {
         let (loaded, _, meta) = load_trained_model(&path, &schema.schema_hash).expect("load");
         let _ = std::fs::remove_file(&path);
         assert_eq!(meta.encoder_mode, EncoderMode::Identity);
+        assert_eq!(meta.feature_schema_version, FEATURE_SCHEMA_VERSION);
         assert_eq!(loaded.output_dim(), schema.feature_count());
         let raw = vec![0.25; schema.feature_count()];
         assert_eq!(loaded.encode(&raw), raw);

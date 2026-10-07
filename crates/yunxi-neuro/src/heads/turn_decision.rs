@@ -108,6 +108,15 @@ impl TurnDecisionHead {
         self.config.speak_threshold = threshold;
     }
 
+    pub fn set_proactive_threshold(&mut self, threshold: f32) {
+        self.config.proactive_threshold = threshold;
+    }
+
+    #[must_use]
+    pub fn speak_threshold(&self) -> f32 {
+        self.config.speak_threshold
+    }
+
     pub(crate) fn speak_mlp(&self) -> &Mlp {
         &self.mlp_speak
     }

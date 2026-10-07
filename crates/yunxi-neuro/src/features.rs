@@ -2,12 +2,14 @@
 //!
 //! 只提取数值特征，不含文本/用户 ID。特征 schema 版本化，与权重文件绑定校验。
 //!
-//! # 决策前可用性（replay-v2）
+//! # 决策前可用性（replay-v3）
 //!
 //! 每一维都必须在规则作出 speak/silent **之前**已知。生产表里的
 //! `action_results` / `delivered` / `recall_hits` 是动作执行之后的结果，
 //! 与标签（`chosen_action == "speak"`）几乎一一对应，不能进特征。
 //! `propensity` 在生产里恒为 1.0，没有区分力，也不进特征。
+//! 落库列 `state_delta_lines` 是**整轮合计**（含开口之后的状态迁移），
+//! 生产里 `>= 6` 几乎等于 speak，所以 `state_delta_norm` 已从 schema 删除。
 //!
 //! | 特征 | 来源 | 决策前？ |
 //! |---|---|---|
@@ -16,18 +18,13 @@
 //! | `attention_*` | 注意力处置 | 是：闸门之前 |
 //! | `priority_*` | 事件优先级（生产取值 high/normal/low） | 是：信封字段 |
 //! | `scope_*` | 作用域种类（生产取值 conversation/global/person） | 是：信封字段 |
-//! | `state_delta_norm` | 本轮**决策前**已记下的状态迁移条数 | 是（服务端只看决策前账；训练用落库列，见下） |
 //! | `hour_sin` / `hour_cos` | 事件 `occurred_at` 的小时（不是墙上时钟） | 是：事件自带时间戳 |
-//!
-//! `state_delta_lines` 落库列是整轮合计。训练把它当作代理；服务端
-//! [`extract_features_from_replay`] 只用调用方传入的条数——Core 在咨询顾问时
-//! 只传入决策前已经记下的迁移。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 当前特征 schema 版本（变更时提升）。
-pub const FEATURE_SCHEMA_VERSION: &str = "replay-v2";
+pub const FEATURE_SCHEMA_VERSION: &str = "replay-v3";
 
 /// 生产里实际出现的事件类型 one-hot；其余全部落入 `event_other`。
 pub const EVENT_TYPE_FEATURES: [&str; 9] = [
@@ -99,7 +96,6 @@ fn current_feature_names() -> Vec<String> {
         "scope_conversation".to_string(),
         "scope_global".to_string(),
         "scope_person".to_string(),
-        "state_delta_norm".to_string(),
         "hour_sin".to_string(),
         "hour_cos".to_string(),
     ]);
@@ -157,9 +153,6 @@ pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
     features.push(f32::from(scope == "conversation"));
     features.push(f32::from(scope == "global"));
     features.push(f32::from(scope == "person"));
-
-    // state_delta_lines: 决策前已知的条数，归一化 [0, 10] → [0, 1]
-    features.push((f32::from(replay.state_delta_lines)).clamp(0.0, 10.0) / 10.0);
 
     // time-of-day: 事件 occurred_at 的小时（循环编码）。未知则 0,0。
     let (hour_sin, hour_cos) = hour_cycle(replay.hour_of_day);
@@ -247,8 +240,8 @@ mod tests {
         let schema1 = FeatureSchema::current();
         let schema2 = FeatureSchema::current();
         assert_eq!(schema1.schema_hash, schema2.schema_hash);
-        assert_eq!(schema1.version, "replay-v2");
-        assert_eq!(schema1.feature_count(), 23);
+        assert_eq!(schema1.version, "replay-v3");
+        assert_eq!(schema1.feature_count(), 22);
     }
 
     #[test]
@@ -288,6 +281,34 @@ mod tests {
         assert!(!names.iter().any(|n| n == "priority_urgent"));
         assert!(!names.iter().any(|n| n == "action_results"));
         assert!(!names.iter().any(|n| n == "propensity"));
+        assert!(!names.iter().any(|n| n == "state_delta_norm"));
+    }
+
+    #[test]
+    fn feature_schema_excludes_post_decision_outcomes() {
+        let names = FeatureSchema::current().feature_names;
+        for leaked in [
+            "state_delta_norm",
+            "state_delta_lines",
+            "action_results",
+            "delivered",
+            "recall_hits",
+            "propensity",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == leaked),
+                "{leaked} is a post-decision / leaking field and must not be a feature"
+            );
+        }
+        let mut low = speak_row();
+        let mut high = speak_row();
+        low.state_delta_lines = 1;
+        high.state_delta_lines = 99;
+        assert_eq!(
+            extract_features_from_replay(&low).features,
+            extract_features_from_replay(&high).features,
+            "stored whole-turn state_delta_lines must not change the vector"
+        );
     }
 
     #[test]

@@ -38,7 +38,6 @@ impl Default for NeuroConfig {
                 mode: HeadMode::Active,
                 model_file: "turn_decision.neuro.bin".to_string(),
                 config: serde_json::json!({
-                    "speak_threshold": 0.5,
                     "proactive_threshold": 0.6,
                 }),
             },
@@ -62,6 +61,24 @@ pub struct HeadConfig {
     /// 头特定配置 (JSON blob，各头自行解析)
     #[serde(default)]
     pub config: serde_json::Value,
+}
+
+impl HeadConfig {
+    #[must_use]
+    pub fn explicit_speak_threshold(&self) -> Option<f32> {
+        self.config
+            .get("speak_threshold")
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+    }
+
+    #[must_use]
+    pub fn explicit_proactive_threshold(&self) -> Option<f32> {
+        self.config
+            .get("proactive_threshold")
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+    }
 }
 
 /// 多头推理运行时。
@@ -180,9 +197,89 @@ impl NeuroRuntime {
     ///
     /// **保护网 #1**: 文件缺失/损坏/schema 不匹配 → fall-soft，记一次告警，运行时降级。
     fn load_models(&mut self) {
-        // TODO: 实际加载编码器和头权重
-        // 加载失败时 encoder/head 保持 None，推理时自动走规则兜底
-        tracing::warn!("neuro model loading not yet implemented; falling back to rules");
+        let Some(head_cfg) = self.config.heads.get("turn_decision").cloned() else {
+            tracing::warn!("no turn_decision head configured; falling back to rules");
+            return;
+        };
+        if head_cfg.mode == HeadMode::Off {
+            return;
+        }
+
+        let path = std::path::Path::new(&self.config.model_dir).join(&head_cfg.model_file);
+        if !path.exists() {
+            tracing::warn!(
+                path = %path.display(),
+                "neuro model file missing; falling back to rules"
+            );
+            return;
+        }
+
+        let schema = crate::FeatureSchema::current();
+        match crate::inspect_model_file(&path) {
+            Ok(meta) => {
+                if !meta.feature_schema_version.is_empty()
+                    && meta.feature_schema_version != crate::FEATURE_SCHEMA_VERSION
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        file_version = %meta.feature_schema_version,
+                        expected = crate::FEATURE_SCHEMA_VERSION,
+                        "neuro feature schema version mismatch; falling back to rules"
+                    );
+                    return;
+                }
+                if meta.schema_hash != schema.schema_hash {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "neuro feature schema hash mismatch; falling back to rules"
+                    );
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "neuro model header unreadable; falling back to rules"
+                );
+                return;
+            }
+        }
+
+        match crate::load_trained_model(&path, &schema.schema_hash) {
+            Ok((encoder, mut head, meta)) => {
+                if encoder.input_dim() != 0 && encoder.input_dim() != schema.feature_count() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        file_dim = encoder.input_dim(),
+                        expected = schema.feature_count(),
+                        "neuro encoder input_dim mismatch; falling back to rules"
+                    );
+                    return;
+                }
+                if let Some(threshold) = head_cfg.explicit_speak_threshold() {
+                    head.set_speak_threshold(threshold);
+                }
+                if let Some(threshold) = head_cfg.explicit_proactive_threshold() {
+                    head.set_proactive_threshold(threshold);
+                }
+                tracing::info!(
+                    path = %path.display(),
+                    speak_threshold = head.speak_threshold(),
+                    schema = %meta.feature_schema_version,
+                    "loaded neuro turn_decision model"
+                );
+                self.encoder = Some(encoder);
+                self.turn_decision_head = Some(head);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "neuro model load failed; falling back to rules"
+                );
+            }
+        }
     }
 
     /// 检查 turn_decision 头是否可用。
@@ -346,7 +443,7 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
         let turn_features = crate::extract_features_from_replay(&features_row);
         let output = self.predict_turn_decision(&turn_features.features)?;
 
-        let should_speak = output.speak_prob >= 0.5;
+        let should_speak = output.decision != TurnDecision::Silent;
         Some(yunxi_core::TurnAdvice {
             speak_probability: output.speak_prob,
             should_speak,
@@ -568,6 +665,146 @@ mod tests {
         assert!(
             runtime.advise(&test_replay()).is_none(),
             "tripped circuit breaker must fall back to rules"
+        );
+    }
+
+    fn unique_model_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yunxi-runtime-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp model dir");
+        dir
+    }
+
+    fn write_test_model(dir: &std::path::Path, threshold: f32, schema_hash: &str) {
+        use crate::{
+            EncoderConfig, FeatureSchema, SharedEncoder, TurnDecisionConfig, save_complete_model,
+        };
+        let schema = FeatureSchema::current();
+        let encoder = SharedEncoder::new(
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 8,
+                output_dim: 8,
+            },
+            3,
+        );
+        let mut head = TurnDecisionHead::new(
+            8,
+            TurnDecisionConfig {
+                hidden_size: 8,
+                speak_threshold: threshold,
+                proactive_threshold: 0.6,
+            },
+            4,
+        );
+        head.set_speak_threshold(threshold);
+        save_complete_model(
+            &encoder,
+            &head,
+            schema_hash,
+            dir.join("turn_decision.neuro.bin"),
+        )
+        .expect("save test model");
+    }
+
+    fn config_for_dir(dir: &std::path::Path, speak_threshold: Option<f32>) -> NeuroConfig {
+        let mut heads = HashMap::new();
+        let mut config = serde_json::json!({});
+        if let Some(threshold) = speak_threshold {
+            config["speak_threshold"] = serde_json::json!(threshold);
+        }
+        heads.insert(
+            "turn_decision".to_string(),
+            HeadConfig {
+                mode: HeadMode::Active,
+                model_file: "turn_decision.neuro.bin".to_string(),
+                config,
+            },
+        );
+        NeuroConfig {
+            enabled: true,
+            model_dir: dir.to_string_lossy().into_owned(),
+            heads,
+        }
+    }
+
+    #[test]
+    fn load_models_falls_back_when_file_missing() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let runtime =
+            NeuroRuntime::new(config_for_dir(std::path::Path::new("/no/such/neuro"), None));
+        assert!(!runtime.turn_decision_available());
+        assert!(runtime.advise(&test_replay()).is_none());
+    }
+
+    #[test]
+    fn load_models_falls_back_on_corrupt_file() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let dir = unique_model_dir("corrupt");
+        std::fs::write(dir.join("turn_decision.neuro.bin"), b"not-a-model").expect("corrupt");
+        let runtime = NeuroRuntime::new(config_for_dir(&dir, None));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!runtime.turn_decision_available());
+        assert!(runtime.advise(&test_replay()).is_none());
+    }
+
+    #[test]
+    fn load_models_falls_back_on_schema_mismatch() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let dir = unique_model_dir("mismatch");
+        write_test_model(&dir, 0.5, "0".repeat(64).as_str());
+        let runtime = NeuroRuntime::new(config_for_dir(&dir, None));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!runtime.turn_decision_available());
+        assert!(runtime.advise(&test_replay()).is_none());
+    }
+
+    #[test]
+    fn load_models_uses_persisted_threshold_unless_config_overrides() {
+        use crate::FeatureSchema;
+        use yunxi_core::TurnDecisionAdvisor;
+        let schema = FeatureSchema::current();
+        let dir = unique_model_dir("thresh");
+        write_test_model(&dir, 0.99, &schema.schema_hash);
+
+        let from_file = NeuroRuntime::new(config_for_dir(&dir, None));
+        assert!(from_file.turn_decision_available());
+        let advice = from_file
+            .advise(&test_replay())
+            .expect("loaded model should advise");
+        assert!(
+            !advice.should_speak,
+            "persisted 0.99 threshold should keep a typical random score silent"
+        );
+        assert_eq!(
+            from_file
+                .turn_decision_head
+                .as_ref()
+                .map(TurnDecisionHead::speak_threshold),
+            Some(0.99)
+        );
+
+        let overridden = NeuroRuntime::new(config_for_dir(&dir, Some(0.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            overridden
+                .turn_decision_head
+                .as_ref()
+                .map(TurnDecisionHead::speak_threshold),
+            Some(0.0)
+        );
+        let forced = overridden
+            .advise(&test_replay())
+            .expect("override should still advise");
+        assert!(
+            forced.should_speak,
+            "explicit speak_threshold=0.0 must override the file"
         );
     }
 }

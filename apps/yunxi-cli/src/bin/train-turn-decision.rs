@@ -50,7 +50,21 @@ struct Args {
     window_days: Option<i64>,
     threshold_holdout: f32,
     no_encoder: bool,
+    refit_full_train: bool,
     force: bool,
+}
+
+fn validate_encoder_dims(
+    hidden_size: usize,
+    encoder_dim: usize,
+    no_encoder: bool,
+) -> Result<(), String> {
+    if !no_encoder && encoder_dim > hidden_size {
+        return Err(format!(
+            "--encoder-dim ({encoder_dim}) 不能大于 --hidden-size ({hidden_size})"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -68,6 +82,7 @@ fn parse_args() -> Result<Args, String> {
     let mut window_days = None;
     let mut threshold_holdout = 0.2;
     let mut no_encoder = false;
+    let mut refit_full_train = true;
     let mut force = false;
 
     while let Some(arg) = args.next() {
@@ -115,6 +130,7 @@ fn parse_args() -> Result<Args, String> {
                     .clamp(0.0, 0.5);
             }
             "--no-encoder" => no_encoder = true,
+            "--no-refit" => refit_full_train = false,
             "--force" => force = true,
             "--help" => {
                 eprintln!(
@@ -134,6 +150,7 @@ fn parse_args() -> Result<Args, String> {
   --min-val-positives N           验证集最少正例（默认 50）；不足则拒绝闸门
   --window-days N|auto            滚动窗口天数（默认 auto：跨度 <14 天用 1 天）
   --threshold-holdout F           从训练集尾部切 holdout 调阈值（默认 0.2）
+  --no-refit                      只在 fit 切片上训练，不在全量 train 上重训
   --force                         强制写入（跳过基线与正例门槛）
   --help                          显示此帮助
 "
@@ -144,7 +161,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
 
-    Ok(Args {
+    let args = Args {
         train_jsonl: train_jsonl.ok_or("缺少 --train-jsonl")?,
         val_jsonl: val_jsonl.ok_or("缺少 --val-jsonl")?,
         output: output.ok_or("缺少 --output")?,
@@ -158,8 +175,11 @@ fn parse_args() -> Result<Args, String> {
         window_days,
         threshold_holdout,
         no_encoder,
+        refit_full_train,
         force,
-    })
+    };
+    validate_encoder_dims(args.hidden_size, args.encoder_dim, args.no_encoder)?;
+    Ok(args)
 }
 
 fn init_tracing() {
@@ -191,9 +211,7 @@ fn main() {
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     use yunxi_neuro::{
-        EncoderConfig, FeatureSchema, FocalLossConfig, SharedEncoder, TrainingConfig,
-        TurnDecisionConfig, TurnDecisionHead, TurnFeatures, extract_features_from_replay,
-        train_speak_epoch,
+        FeatureSchema, FocalLossConfig, TrainingConfig, TurnFeatures, extract_features_from_replay,
     };
 
     info!(path = %args.train_jsonl.display(), "loading train jsonl");
@@ -243,39 +261,24 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let (fit_rows, hold_rows) = split_holdout(&train_rows, args.threshold_holdout);
+    let (fit_features, _hold_features) = split_holdout(&train_features, args.threshold_holdout);
     eprintln!(
         "[INFO] 阈值 holdout: fit={} holdout={} (frac={})",
         fit_rows.len(),
         hold_rows.len(),
         args.threshold_holdout
     );
-
-    let mut encoder = if args.no_encoder {
+    if args.no_encoder {
         eprintln!(
             "[INFO] 编码器: identity（--no-encoder，原始 {} 维特征）",
             schema.feature_count()
         );
-        SharedEncoder::identity(schema.feature_count())
     } else {
         eprintln!(
             "[INFO] 编码器: MLP 端到端训练 hidden={} encoder_dim={}",
             args.hidden_size, args.encoder_dim
         );
-        SharedEncoder::new(
-            schema.feature_count(),
-            EncoderConfig {
-                hidden_size: args.hidden_size,
-                output_dim: args.encoder_dim,
-            },
-            args.seed,
-        )
-    };
-    let turn_config = TurnDecisionConfig {
-        hidden_size: args.hidden_size,
-        speak_threshold: 0.5,
-        proactive_threshold: 0.6,
-    };
-    let mut head = TurnDecisionHead::new(encoder.output_dim(), turn_config, args.seed + 1);
+    }
 
     let class_weight = args
         .class_weight_positive
@@ -296,36 +299,40 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "training config"
     );
 
-    let mut rng = yunxi_neuro::Rng::new(args.seed);
-    let x_train: Vec<Vec<f32>> = train_features.iter().map(|f| f.features.clone()).collect();
-    let y_train: Vec<f32> = train_features.iter().map(|f| f.label).collect();
+    let mut encoder = make_encoder(&args, schema.feature_count());
+    let mut head = make_head(&args, encoder.output_dim());
+    train_epochs(
+        &mut encoder,
+        &mut head,
+        fit_features,
+        &training_config,
+        args.seed,
+    );
 
-    for epoch in 0..training_config.epochs {
-        let (loss, acc) = train_speak_epoch(
-            &mut encoder,
-            &mut head,
-            &x_train,
-            &y_train,
-            &training_config,
-            &mut rng,
-        );
-        if epoch % 10 == 0 || epoch == training_config.epochs - 1 {
-            eprintln!(
-                "  epoch {}/{}: loss={:.4}, acc={:.3}",
-                epoch + 1,
-                training_config.epochs,
-                loss,
-                acc
-            );
-        }
-    }
-
-    let lr = train_trivial_feature_baseline(fit_rows, 80);
+    let mut lr = train_trivial_feature_baseline(fit_rows, 80);
     let mut lookup = train_lookup_table_baseline(fit_rows, 1.0);
     let model_threshold = tune_model_threshold(&encoder, &head, hold_rows);
     let lookup_threshold = tune_lookup_threshold(&lookup, hold_rows);
+    let lr_threshold = tune_lr_threshold(&lr, hold_rows);
     lookup = lookup.with_threshold(lookup_threshold);
+    lr = lr.with_threshold(lr_threshold);
     head.set_speak_threshold(model_threshold);
+
+    if args.refit_full_train && !hold_rows.is_empty() {
+        eprintln!("[INFO] 用调好的阈值在全量 train 上重训（基线同样重拟合）");
+        encoder = make_encoder(&args, schema.feature_count());
+        head = make_head(&args, encoder.output_dim());
+        train_epochs(
+            &mut encoder,
+            &mut head,
+            &train_features,
+            &training_config,
+            args.seed,
+        );
+        head.set_speak_threshold(model_threshold);
+        lr = train_trivial_feature_baseline(&train_rows, 80).with_threshold(lr_threshold);
+        lookup = train_lookup_table_baseline(&train_rows, 1.0).with_threshold(lookup_threshold);
+    }
 
     eprintln!("[INFO] holdout 阈值: model={model_threshold:.2}  lookup={lookup_threshold:.2}");
 
@@ -442,6 +449,58 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn make_encoder(args: &Args, feature_count: usize) -> yunxi_neuro::SharedEncoder {
+    if args.no_encoder {
+        yunxi_neuro::SharedEncoder::identity(feature_count)
+    } else {
+        yunxi_neuro::SharedEncoder::new(
+            feature_count,
+            yunxi_neuro::EncoderConfig {
+                hidden_size: args.hidden_size,
+                output_dim: args.encoder_dim,
+            },
+            args.seed,
+        )
+    }
+}
+
+fn make_head(args: &Args, input_dim: usize) -> yunxi_neuro::TurnDecisionHead {
+    yunxi_neuro::TurnDecisionHead::new(
+        input_dim,
+        yunxi_neuro::TurnDecisionConfig {
+            hidden_size: args.hidden_size,
+            speak_threshold: 0.5,
+            proactive_threshold: 0.6,
+        },
+        args.seed + 1,
+    )
+}
+
+fn train_epochs(
+    encoder: &mut yunxi_neuro::SharedEncoder,
+    head: &mut yunxi_neuro::TurnDecisionHead,
+    features: &[yunxi_neuro::TurnFeatures],
+    training_config: &yunxi_neuro::TrainingConfig,
+    seed: u64,
+) {
+    let x: Vec<Vec<f32>> = features.iter().map(|f| f.features.clone()).collect();
+    let y: Vec<f32> = features.iter().map(|f| f.label).collect();
+    let mut rng = yunxi_neuro::Rng::new(seed);
+    for epoch in 0..training_config.epochs {
+        let (loss, acc) =
+            yunxi_neuro::train_speak_epoch(encoder, head, &x, &y, training_config, &mut rng);
+        if epoch % 10 == 0 || epoch == training_config.epochs - 1 {
+            eprintln!(
+                "  epoch {}/{}: loss={:.4}, acc={:.3}",
+                epoch + 1,
+                training_config.epochs,
+                loss,
+                acc
+            );
+        }
+    }
+}
+
 fn score_model(
     encoder: &yunxi_neuro::SharedEncoder,
     head: &yunxi_neuro::TurnDecisionHead,
@@ -472,6 +531,21 @@ fn tune_model_threshold(
     let (threshold, f1) =
         tune_binary_threshold(&scores, &labels, &yunxi_neuro::default_threshold_grid());
     eprintln!("[INFO] 模型 holdout 调阈值 → {threshold:.2} (F1={f1:.3})");
+    threshold
+}
+
+fn tune_lr_threshold(lr: &TrivialFeatureBaseline, hold_rows: &[yunxi_neuro::TurnReplayRow]) -> f32 {
+    if hold_rows.is_empty() {
+        return lr.threshold();
+    }
+    let scores: Vec<f32> = hold_rows.iter().map(|row| lr.predict_proba(row)).collect();
+    let labels: Vec<bool> = hold_rows
+        .iter()
+        .map(|row| row.chosen_action == "speak")
+        .collect();
+    let (threshold, f1) =
+        tune_binary_threshold(&scores, &labels, &yunxi_neuro::default_threshold_grid());
+    eprintln!("[INFO] 逻辑回归 holdout 调阈值 → {threshold:.2} (F1={f1:.3})");
     threshold
 }
 
@@ -865,8 +939,17 @@ mod tests {
             window_days: Some(7),
             threshold_holdout: 0.2,
             no_encoder: false,
+            refit_full_train: true,
             force,
         }
+    }
+
+    #[test]
+    fn encoder_dim_greater_than_hidden_is_rejected() {
+        let err = validate_encoder_dims(8, 16, false).expect_err("must reject");
+        assert!(err.contains("encoder-dim"));
+        assert!(validate_encoder_dims(16, 16, false).is_ok());
+        assert!(validate_encoder_dims(8, 16, true).is_ok());
     }
 
     #[test]

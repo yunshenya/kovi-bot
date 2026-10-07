@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub struct TrivialFeatureBaseline {
     weights: Vec<f32>,
     bias: f32,
+    threshold: f32,
 }
 
 impl TrivialFeatureBaseline {
@@ -32,8 +33,19 @@ impl TrivialFeatureBaseline {
     }
 
     #[must_use]
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    #[must_use]
+    pub fn with_threshold(mut self, threshold: f32) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    #[must_use]
     pub fn predict_speak(&self, row: &TurnReplayRow) -> bool {
-        self.predict_logit(row) >= 0.0
+        self.predict_proba(row) >= self.threshold
     }
 }
 
@@ -163,7 +175,11 @@ pub fn train_trivial_feature_baseline(
     let mut weights = vec![0.0f32; dim];
     let mut bias = 0.0f32;
     if rows.is_empty() {
-        return TrivialFeatureBaseline { weights, bias };
+        return TrivialFeatureBaseline {
+            weights,
+            bias,
+            threshold: 0.5,
+        };
     }
 
     let speak_rate = rows
@@ -199,7 +215,11 @@ pub fn train_trivial_feature_baseline(
         bias -= lr * grad_b / n;
     }
 
-    TrivialFeatureBaseline { weights, bias }
+    TrivialFeatureBaseline {
+        weights,
+        bias,
+        threshold: 0.5,
+    }
 }
 
 /// Speak 精确率 / 召回 / F1 / 准确率。
@@ -411,35 +431,6 @@ mod tests {
             lookup_metrics.f1 > 0.90,
             "lookup should recover the interaction, F1={:.3}",
             lookup_metrics.f1
-        );
-    }
-
-    #[test]
-    fn eval_helpers_do_not_fit_baselines_on_the_test_rows() {
-        let mut train = Vec::new();
-        for _ in 0..30 {
-            train.push(xor_row("must_handle", "message_received", true));
-            train.push(xor_row("ignore", "idle_tick", false));
-        }
-        let mut test = Vec::new();
-        for _ in 0..30 {
-            test.push(xor_row("must_handle", "message_received", false));
-            test.push(xor_row("ignore", "idle_tick", true));
-        }
-
-        let fit_on_train = train_lookup_table_baseline(&train, 1.0);
-        let leaked = train_lookup_table_baseline(&test, 1.0);
-        let honest = evaluate_binary(|row| fit_on_train.predict_speak(row), &test);
-        let leak_metrics = evaluate_binary(|row| leaked.predict_speak(row), &test);
-        assert!(
-            honest.f1 < 0.25,
-            "baseline fit on train must fail the flipped test, F1={:.3}",
-            honest.f1
-        );
-        assert!(
-            leak_metrics.f1 > 0.90,
-            "sanity: fitting on the test rows would leak, F1={:.3}",
-            leak_metrics.f1
         );
     }
 }

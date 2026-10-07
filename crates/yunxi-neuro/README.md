@@ -18,7 +18,7 @@
 - **Baselines**: Laplace lookup table on `(attention, event_type, priority, scope)` cells, plus an additive logistic regression on `attention` + `event_type`. Production `propensity` is constant 1.0 and is not a baseline.
 - The gate compares the model to the **strongest** of those baselines. Lookup/model decision thresholds are tuned on a held-out slice of **train** (default last 20%), never on val/test.
 - Training CLI refuses to write a model that does not strictly beat the strongest baseline F1, or that has lower PR-AUC than the strongest baseline, or when the val split has fewer than 50 speak positives, unless `--force`
-- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 23-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99): end-to-end MLP Speak F1 **0.587**, `--no-encoder` raw features **0.590**. They are effectively tied; `--no-encoder` is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
+- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 22-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99, replay-v3): end-to-end MLP Speak F1 **0.564**, `--no-encoder` raw features **0.559**. They are effectively tied; the end-to-end MLP is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
 - Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests -- --nocapture`
 - **模型文件大小**: 5,748 bytes (~5.6 KB)
 - **推理延迟 (loaded model)**:
@@ -104,7 +104,7 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 3. **tone_intensity**: 语气强度（0=平静，1=强烈，连续值）
 4. **length_bucket**: 回复长度桶（0=短，1=中，2=长，分类）
 
-### 特征（`FEATURE_SCHEMA_VERSION = replay-v2`）
+### 特征（`FEATURE_SCHEMA_VERSION = replay-v3`）
 
 从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）：
 
@@ -115,12 +115,11 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 | `attention_*` (attend / must_handle / observe_only / ignore) | 注意力闸门之前 |
 | `priority_*` (high / normal / low；生产取值，无 urgent) | 事件信封 |
 | `scope_*` (conversation / global / person；生产取值，无 group) | 事件信封 |
-| `state_delta_norm` | 服务端只用决策前已记下的迁移；训练用落库列作代理 |
 | `hour_sin` / `hour_cos` | 事件 `occurred_at` 的小时（不是墙上时钟） |
 
-**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`。`propensity` 生产恒为 1.0，也不进特征。
+**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。
 
-**特征维度**: 23 维 → 编码器 → 16 维 → 回合决策头
+**特征维度**: 22 维 → 编码器 → 16 维 → 回合决策头
 
 ### 标签
 
@@ -389,7 +388,7 @@ cargo run --release --bin train-turn-decision -- \
   --learning-rate 0.01 \
   --hidden-size 16 \
   --seed 42
-# 可选: --no-encoder  （头直接吃 23 维原始特征）
+# 可选: --no-encoder  （头直接吃 22 维原始特征）
 ```
 
 训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC 与 10 桶可靠性表。F1 未超过最强基线或 PR-AUC 更低则拒绝写入。
