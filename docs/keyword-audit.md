@@ -1,6 +1,6 @@
 # 关键词 / 词面检测审计
 
-> **状态：** 现状 · 2026-10-07 · 全库词面检测站点台账；命令解析保留，其余改由模型或已有学习头判断。行号以写入时的 `main`（`716cd00e` 附近）为准。PR1（工具闸门）与 PR2（通话 / 出站元叙述 / Core 词面 / FutureEvent）已落地。Quiet-commitment 仍 handled-separately。
+> **状态：** 现状 · 2026-10-07 · 全库词面检测站点台账；命令解析保留，其余改由模型或已有学习头判断。PR1（#39 工具闸门）已合入 `main`。PR2（通话 / 出站元叙述 / Core 词面 / FutureEvent）在本分支。Quiet-commitment 已由 #38 换成模型判断。
 
 **契约是代码。** 这份台账列出 `crates/` 与 `plugins/` 里每一处从硬编码词表、`.contains("…")`、中文短语正则或词面打分表**推断含义**的站点。它不是待办散文：每一行都有保留/替换判定，替换落点写在「拟替换」列。
 
@@ -31,10 +31,10 @@
 | command（keep） | 14 |
 | structural / protocol（keep） | 24 |
 | memory-index（keep, flagged） | 11 |
-| handled-separately | 1 |
+| handled-separately | 0（quiet-commitment 已由 #38 落地） |
 | **合计** | **93** |
 
-「本批」列：PR1 = 工具闸门簇（12 行 / 9 个生产站点）；PR2 = 其余 replace（25 行）。handled-separately 的 quiet-commitment 不在此列。
+「本批」列：PR1 = 工具闸门簇（#39，已合入）；PR2 = 其余 replace（25 行）。Quiet-commitment 由 #38 替换，不在 PR2 里改。
 
 ## 2. 全表
 
@@ -63,11 +63,11 @@
 | `plugins/model/src/relation_evidence.rs` | 指向她的语气 / 静默请求 | 已是模型 | `UNFRIENDLY_MARKERS` 已删；本批不改 |
 | `crates/yunxi-core/src/model/turn_gate.rs:286` | 字 n-gram → 开口/合批 logits | **learned（keep）** | 训练头，不是手写词表。保留。 |
 
-### 2.3 handled-separately
+### 2.3 quiet-commitment（#38，已合入 main）
 
 | 文件:行（函数） | 它在判什么 | 判定 | 拟替换 |
 |---|---|---|---|
-| `plugins/model/src/quiet_commitment.rs:758` `lexical_quiet_hint` | 个人/群「别回我」词表 | **handled-separately** | PR #36 路径由另一 agent 替换。`COMPLAINT` / `GROUP` / `PERSON` 表不动。 |
+| `plugins/model/src/quiet_commitment.rs` `lexical_quiet_hint` | 个人/群「别回我」词表 | replace（#38） | `quiet_judge` 短超时 JSON；失败中性 = `none`，不回退词表 |
 
 承诺抽取：不碰新的 promise 抽取代码。`speech_act = promise` 已是语义层字段，本批只消费、不改抽取。
 
@@ -202,7 +202,6 @@
 
 ## 5. 不在范围内 / 仍未替换
 
-- Quiet-commitment 词表（handled-separately，PR #36）。
 - 记忆索引 STRPOS / trigram / 词袋（keep, flagged）。
 - 测试里对日志/提示词的 `assert!(s.contains("…"))`。
 - 配置键名、文件扩展名、协议信封。`qq_call.hangup_keywords` 已从配置里删掉。

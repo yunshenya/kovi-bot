@@ -66,7 +66,7 @@
 | [`yunxi-core-v2-alignment.md`](yunxi-core-v2-alignment.md) | v2 设计图 × 实现的逐格判定；**模块布局以它为准** | 2026-09-19，写于 09-18 重构之后 |
 | [`yunxi-conversation-concurrency-v1-optimization-spec.md`](yunxi-conversation-concurrency-v1-optimization-spec.md) | 并发入站、可见投递与工具副作用的因果约束（契约原文） | 机制（`ReplyTicket` / `scope_epoch` / `OutgoingState`）已在 `plugins/model/src/model/` 落地；正文无日期 |
 | [`yunxi-core-architecture-current.svg`](yunxi-core-architecture-current.svg) · [`.png`](yunxi-core-architecture-current.png) · [`-by-code.html`](yunxi-core-architecture-by-code.html) | 现状架构图（生成器 `scripts/gen-core-architecture-svg.py`，图上数字为渲染时实测） | 2026-09-19 |
-| [`keyword-audit.md`](keyword-audit.md) | 词面/关键词检测全库站点：命令保留、其余改模型判断 | 2026-10-07；PR1+PR2 已落地，quiet-commitment 仍 handled-separately |
+| [`keyword-audit.md`](keyword-audit.md) | 词面/关键词检测全库站点：命令保留、其余改模型判断 | 2026-10-07；PR1=#39 已合入，quiet-commitment=#38 已合入，PR2 为本分支 |
 
 > **不要看** [`yunxi-core-v2-design-vs-current.md`](yunxi-core-v2-design-vs-current.md) 的实现列——
 > 它引用的是 09-18 重构前的扁平文件（`planner.rs` / `arbiter.rs` / …），行号已全部失效；
