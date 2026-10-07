@@ -60,7 +60,6 @@ fn process_next_with_planner_and_actions_with_event_and_guard @ crates/yunxi-cor
 fn proposed_scope @ crates/yunxi-core/src/world_model/causal.rs
 fn push_timeline_entry @ crates/yunxi-core/src/world_model/mod.rs
 fn recent_transitions @ crates/yunxi-core/src/runtime/mod.rs
-fn record_decision @ crates/yunxi-core/src/executive/mod.rs
 fn record_response @ crates/yunxi-core/src/model/turn_gate.rs
 fn register_conversation_expectation @ crates/yunxi-core/src/runtime/mod.rs
 fn revise_self_belief @ crates/yunxi-core/src/mind/self_model.rs

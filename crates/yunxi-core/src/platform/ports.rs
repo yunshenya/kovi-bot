@@ -253,6 +253,8 @@ pub struct CoreServices {
     /// Optional host quiet-commitment gate. When present, Core drops planned
     /// speak intents before dispatch and records `decision_reason=quiet_commitment`.
     pub quiet_speak_gate: Option<Arc<dyn crate::QuietSpeakGate>>,
+    /// Optional synchronous behavioral index (quiet + own promises).
+    pub behavioral_view: Option<Arc<dyn crate::BehavioralView>>,
 }
 
 impl std::fmt::Debug for CoreServices {
@@ -292,6 +294,7 @@ impl CoreServices {
             model,
             neuro_advisor: None,
             quiet_speak_gate: None,
+            behavioral_view: None,
         }
     }
 
@@ -383,6 +386,13 @@ impl CoreServices {
     #[must_use]
     pub fn with_quiet_speak_gate(mut self, gate: Arc<dyn crate::QuietSpeakGate>) -> Self {
         self.quiet_speak_gate = Some(gate);
+        self
+    }
+
+    /// Install the host behavioral index consulted while hydrating planner input.
+    #[must_use]
+    pub fn with_behavioral_view(mut self, view: Arc<dyn crate::BehavioralView>) -> Self {
+        self.behavioral_view = Some(view);
         self
     }
 }

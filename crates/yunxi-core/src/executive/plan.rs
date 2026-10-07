@@ -335,6 +335,12 @@ pub struct PlannerInput {
     /// 这里说"差了多少、往哪个方向"。模型需要后者才能理解她为什么情绪不对。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prediction_errors: Vec<crate::PredictionError>,
+    /// Own-reply promises still open for this person/conversation.
+    ///
+    /// They are living commitments she made (`kind=promise`, `source=own_reply`),
+    /// not retrieval hits. Empty on old payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_promises: Vec<crate::OwnPromiseBrief>,
 }
 
 impl PlannerInput {
@@ -366,7 +372,15 @@ impl PlannerInput {
             world_confidence: Vec::new(),
             prediction_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
+            own_promises: Vec::new(),
         }
+    }
+
+    /// Attaches open own-reply promises for this turn (see [`Self::own_promises`]).
+    #[must_use]
+    pub fn with_own_promises(mut self, own_promises: Vec<crate::OwnPromiseBrief>) -> Self {
+        self.own_promises = own_promises;
+        self
     }
 
     /// Attaches Core's expression proposal for one bounded model review.
@@ -575,6 +589,12 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyParticipants {
                 length: self.participants.len(),
                 maximum: MAX_PLANNER_PARTICIPANTS,
+            });
+        }
+        if self.own_promises.len() > crate::MAX_PLANNER_OWN_PROMISES {
+            return Err(PlannerInputValidationError::TooManyOwnPromises {
+                length: self.own_promises.len(),
+                maximum: crate::MAX_PLANNER_OWN_PROMISES,
             });
         }
         if let Some(conversation_id) = self.state.conversation_id()
@@ -1243,6 +1263,8 @@ pub enum PlannerInputValidationError {
     TooManyGoals { length: usize, maximum: usize },
     #[error("planner received too many conversation participants: {length}, maximum {maximum}")]
     TooManyParticipants { length: usize, maximum: usize },
+    #[error("planner received too many own promises: {length}, maximum {maximum}")]
+    TooManyOwnPromises { length: usize, maximum: usize },
     #[error("planner received a participant outside the current conversation")]
     ParticipantOutsideConversation,
     #[error("affect contains a non-finite value")]
@@ -1642,6 +1664,46 @@ mod tests {
             ),
             PlannerStateSnapshot::empty(),
         )
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_own_promises() {
+        let briefs = vec![
+            crate::OwnPromiseBrief {
+                id: crate::BehavioralItemId::new(),
+                summary: "提醒".to_owned(),
+                source_line: "明天提醒你".to_owned(),
+                due_at: None,
+                expires_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_OWN_PROMISES + 1
+        ];
+        let error = input()
+            .with_own_promises(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyOwnPromises { .. }
+        ));
+        assert!(
+            input()
+                .with_own_promises(vec![crate::OwnPromiseBrief {
+                    id: crate::BehavioralItemId::new(),
+                    summary: "下次不叫小笨蛋".to_owned(),
+                    source_line: "好，我下次不叫你小笨蛋了".to_owned(),
+                    due_at: None,
+                    expires_at: None,
+                    scope: crate::QuietScopeKind::Person,
+                    person_id: Some(PersonId::new()),
+                    conversation_id: None,
+                }])
+                .validate(8)
+                .is_ok()
+        );
     }
 
     fn interaction_message(
