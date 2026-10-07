@@ -66,6 +66,13 @@ jobs:
       - name: Verify docs discipline
         run: python3 scripts/check-docs.py
 
+      # After PR #34, Kovi's logger emits [Warn]/[Error] plus a timestamp.
+      # Deploy/verify scripts share scripts/log-problem-pattern.sh; this
+      # fixture test is what keeps the old `^\[(WARN|ERROR)\]` matcher from
+      # coming back and silently undercounting production journal lines.
+      - name: Verify log-problem matchers
+        run: ./scripts/test-log-problem-pattern.sh
+
       - name: Verify config keys have consumers
         run: python3 scripts/ci-check-config-readers.py
 

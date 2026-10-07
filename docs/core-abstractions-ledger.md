@@ -1296,7 +1296,11 @@ oneshot 握手才确定。**"证明别人有竞态的测试"同样要经得起�
    而防丢更新那一侧由兄弟测试钉着。
 6. **一条验证教训**：部署后我第一遍查日志用的是 `grep -E "^\[(WARN|ERROR)\]"`，漏掉了
    kovi 实际写的 `[Warn]` 大小写形式，差点把"0 条"当成干净。查日志的过滤器要按真实格式写，
-   不能用想当然的模式。
+   不能用想当然的模式。PR #34 之后 tracing 走 Kovi 的 `log` logger，生产行是
+   `[Warn] [MM-DD HH:MM:SS]: …` / `[Error] […]: …`，info 则是不带级别标签的
+   `[MM-DD HH:MM:SS] …`；本仓库残留的 `println!` 仍是 `[WARN]` / `[ERROR]`。
+   journal 默认还带 `kovi-bot[PID]:` 前缀，所以不要用 `^` 锚定（除非先 `-o cat`）。
+   现行匹配器在 `scripts/log-problem-pattern.sh`，部署与验收脚本共用它。
 
 ### 13.4 §10 开放问题的落点
 

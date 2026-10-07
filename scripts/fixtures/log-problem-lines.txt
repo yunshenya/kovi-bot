@@ -1,0 +1,19 @@
+[INFO] leftover println info
+[WARN] leftover println warn
+[ERROR] leftover println error
+[10-07 13:47:38] kovi info without a level tag
+[Warn] [10-07 13:47:45]: kovi warn
+[Error] [10-07 13:47:46]: kovi error
+[Debug] [10-07 13:47:47]: kovi debug
+[Trace] [10-07 13:47:48]: kovi trace
+Oct 07 13:47:45 host kovi-bot[1234]: [WARN] old warn with journal prefix
+Oct 07 13:47:46 host kovi-bot[1235]: [Warn] [10-07 13:47:46]: new warn with journal prefix
+Oct 07 13:47:47 host kovi-bot[1236]: [ERROR] old error with journal prefix
+Oct 07 13:47:48 host kovi-bot[1237]: [Error] [10-07 13:47:48]: new error with journal prefix
+Oct 07 13:47:49 host kovi-bot[1238]: [10-07 13:47:49] info with journal prefix
+Oct 07 13:47:50 host kovi-bot[1239]: thread 'main' panicked at src/lib.rs:10:1:
+[warn] leftover lowercase
+[error] leftover lowercase
+this line mentions a warning in prose
+[INFO] failed but not tagged as a problem
+[HEALTH] system ok
