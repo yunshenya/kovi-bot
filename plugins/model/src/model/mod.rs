@@ -70,6 +70,7 @@ pub(crate) use crate::model::conversation_coordinator::{
 };
 pub(crate) use crate::model::group::{
     GroupReplyBudgetSnapshot, ReplyBudgetClass, addressing_evidence,
+    clear_group_conversation_focus, clear_group_conversation_focus_user,
     conversation_continuation_active_now, group_conversation_focus_state_now,
     group_conversation_focus_user_now, group_message_event_after_ingress,
     group_reply_budget_available_now, group_reply_budget_snapshot, note_group_conversation_focus,
