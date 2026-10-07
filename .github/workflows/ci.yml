@@ -130,6 +130,16 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
 
+      # Plugin mount used to panic here: Kovi's logger is already installed, and
+      # `tracing_subscriber::...init()` also takes the `log` logger slot.
+      # `cargo test --workspace` runs this binary, but a named gate is what
+      # keeps the coverage from disappearing if the test is renamed.
+      - name: Run plugin tracing init regression test
+        run: >-
+          ./scripts/ci-assert-tests-ran.sh plugin_tracing_init_survives_an_existing_log_logger
+          cargo test -p model --test tracing_init --locked
+          plugin_tracing_init_survives_an_existing_log_logger -- --exact
+
       # SSRF 边界（`image_security`）在这一层没有第二条网：放行私网 / 本机 / 十进制 IP /
       # 带凭据的 URL 都只由这一条用例盯。所以它必须按名字跑，且必须由
       # `ci-assert-tests-ran.sh` 断言"真的跑了"——`cargo test <名字>` 在名字失效时

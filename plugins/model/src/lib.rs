@@ -484,26 +484,6 @@ async fn queue_group_continuation(
 /// 会让"判不了"在日志里长得像"出事了"——而这两件事要采取的行动完全不同。
 /// 线上真的出现过一次：语料门禁报的是 `inconclusive`（窗口内没有 Core 回合），
 /// 日志却写着"未通过"。
-/// 初始化 tracing 日志系统，集成 Kovi 的 log 输出
-fn initialize_tracing() {
-    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
-
-    // 只初始化一次
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        // 设置 log -> tracing 桥接，捕获 Kovi 的 log 输出
-        tracing_log::LogTracer::init().ok();
-
-        // 配置 tracing-subscriber
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt::layer())
-            .init();
-    });
-}
-
 fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
     for alert in alerts {
         let reason = alert.reason.as_deref().unwrap_or("（没有给理由）");
@@ -521,6 +501,40 @@ fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
         }
     }
 }
+
+/// Bridge `tracing` into the host `log` logger without taking the global logger slot.
+///
+/// Kovi's `logger` feature already calls `log::set_logger`. `SubscriberInitExt::init`
+/// and `LogTracer::init` both try to install a `log` logger and panic with
+/// `SetLoggerError` when that slot is taken — that was the production crash after
+/// `a04cf944`.
+///
+/// The workspace `tracing` crate enables the `log` feature, so `tracing::info!` /
+/// `warn!` / `error!` from this crate, yunxi-core, and yunxi-neuro become ordinary
+/// `log` records and follow Kovi's `RUST_LOG` / env_logger filter. A subscriber is
+/// not installed: that would either panic (via `.init()`) or, with
+/// `set_global_default`, swallow events away from the host logger.
+///
+/// Safe to call more than once; never panics on logger or subscriber registration.
+#[doc(hidden)]
+pub fn initialize_tracing() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Forwarding is compiled in via `tracing`/`log`. Do not install
+        // LogTracer or a subscriber: that is what crashed production.
+        tracing::debug!("tracing events are forwarded to the host log logger");
+    });
+}
+
+/// First logging step of `#[kovi::plugin] async fn main`.
+///
+/// Kept as the named plugin-init entry so tests can boot the same path the
+/// runtime mounts, without constructing a full Kovi bot.
+#[doc(hidden)]
+pub fn boot_plugin_logging() {
+    initialize_tracing();
+}
+
 /// 插件主入口函数
 ///
 /// 初始化所有必要的组件并注册消息处理函数：
@@ -532,8 +546,8 @@ fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
 /// 主动聊天功能在插件初始化时启动。
 #[kovi::plugin]
 async fn main() {
-    // 初始化 tracing，集成 Kovi 的 log 输出
-    initialize_tracing();
+    // Same logging prelude the tracing_init regression test boots.
+    boot_plugin_logging();
     clear_ready_marker();
     // 数据库必须先加载完成，避免第一条消息在存储就绪前被处理。
     //
@@ -1722,6 +1736,13 @@ mod tests {
             );
             assert!(!crate::model::commit_outgoing(outgoing).await);
         });
+    }
+
+    #[test]
+    fn tracing_init_is_idempotent_without_a_logger() {
+        crate::boot_plugin_logging();
+        crate::initialize_tracing();
+        crate::boot_plugin_logging();
     }
 
     #[test]
