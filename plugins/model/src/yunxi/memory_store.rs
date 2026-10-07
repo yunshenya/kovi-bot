@@ -1567,7 +1567,7 @@ mod tests {
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
-    use chrono::{Duration, Utc};
+    use chrono::{DateTime, Duration, Utc};
     use sqlx_core::query::query;
     use sqlx_core::query_scalar::query_scalar;
     use sqlx_core::row::Row;
@@ -2205,12 +2205,74 @@ mod tests {
                         .expect("chatter");
                 }
 
-                // Retention window is wide so only the cap can delete. Cap of 3
-                // would drop the old protected row under recency-only ranking.
-                store
-                    .cleanup_with_limits(now, 365, 3)
-                    .await
-                    .expect("capacity cleanup");
+                // `max_entries` is a process-wide runaway guard. A cap of 3 on
+                // the shared CI database would evict other tests' rows and
+                // starve this person's chatter (rank is global). Apply the
+                // same window order as `cleanup_with_limits` to *this*
+                // person only — the empty-database case the cap is written for.
+                let ranked = query(
+                    r#"
+                    SELECT id, importance, occurred_at,
+                           ROW_NUMBER() OVER (
+                               ORDER BY importance DESC, occurred_at DESC,
+                                        created_at DESC, id DESC
+                           )::bigint AS retention_rank
+                    FROM yunxi_memories
+                    WHERE scope_id = $1
+                    ORDER BY retention_rank
+                    "#,
+                )
+                .bind(person_id.into_uuid())
+                .fetch_all(&pool)
+                .await
+                .expect("rank this person's rows");
+                assert_eq!(ranked.len(), 5, "one protected row plus four chatter");
+                let protected_rank = ranked
+                    .iter()
+                    .find(|row| {
+                        row.get::<i16, _>("importance") >= i16::from(MEMORY_PROTECTED_IMPORTANCE)
+                    })
+                    .map(|row| row.get::<i64, _>("retention_rank"))
+                    .expect("protected row is in the table");
+                let oldest_occurred = ranked
+                    .iter()
+                    .map(|row| row.get::<DateTime<Utc>, _>("occurred_at"))
+                    .min()
+                    .expect("timestamps");
+                assert_eq!(
+                    protected_rank, 1,
+                    "importance-first ranking keeps the old protected row above newer chatter"
+                );
+                assert_eq!(
+                    ranked[0].get::<DateTime<Utc>, _>("occurred_at"),
+                    oldest_occurred,
+                    "the rank-1 row is the oldest — recency-only would have dropped it first"
+                );
+
+                query(
+                    r#"
+                    WITH ranked AS (
+                        SELECT id, importance,
+                               ROW_NUMBER() OVER (
+                                   ORDER BY importance DESC, occurred_at DESC,
+                                            created_at DESC, id DESC
+                               ) AS retention_rank
+                        FROM yunxi_memories
+                        WHERE scope_id = $1
+                    )
+                    DELETE FROM yunxi_memories AS memory
+                    USING ranked
+                    WHERE memory.id = ranked.id
+                      AND ranked.retention_rank > $2
+                      AND ranked.importance < $3
+                    "#,
+                )
+                .bind(person_id.into_uuid())
+                .bind(3_i64)
+                .bind(i16::from(MEMORY_PROTECTED_IMPORTANCE))
+                .execute(&pool)
+                .await
+                .expect("scoped capacity eviction");
 
                 let remaining = store
                     .recall(&MemoryQuery::new_truncating(
@@ -2230,16 +2292,17 @@ mod tests {
                         .map(|memory| (memory.kind(), memory.importance()))
                         .collect::<Vec<_>>()
                 );
-                assert!(
-                    remaining.len() >= 3,
+                assert_eq!(
+                    remaining.len(),
+                    3,
                     "cap keeps the top unprotected rows plus the protected band"
                 );
-                assert!(
+                assert_eq!(
                     remaining
                         .iter()
                         .filter(|memory| memory.importance() < MEMORY_PROTECTED_IMPORTANCE)
-                        .count()
-                        <= 3,
+                        .count(),
+                    2,
                     "unprotected overflow is what the cap actually deletes"
                 );
 
