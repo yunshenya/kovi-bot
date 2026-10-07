@@ -2,8 +2,9 @@
 //!
 //! Core owns [`yunxi_core::BehavioralItem`]. This module:
 //! - writes a `boundary` into the process-local index on the **same inbound
-//!   turn** (lexical extra + directed-to-her), so the next message and any
-//!   continuation see it without waiting for the 8s relation-evidence call;
+//!   turn** (model judge in [`crate::quiet_judge`], before the speak gate), so
+//!   the next message and any continuation see it without waiting for the 8s
+//!   relation-evidence call;
 //! - lets the evidence model confirm, retarget, or lift that item;
 //! - maps QQ (group, user) onto Core person/conversation ids once those exist;
 //! - implements [`QuietSpeakGate`] so Core drops speak before dispatch.
@@ -23,7 +24,6 @@ const MAX_QUIET_SECS: i64 = 24 * 60 * 60;
 const MIN_QUIET_SECS: i64 = 30;
 const MAX_TRACKED_TURNS: usize = 512;
 const MIN_QUIET_CONFIDENCE: f32 = 0.6;
-const LEXICAL_CONFIDENCE: f32 = 0.75;
 const MODEL_CONFIDENCE: f32 = 0.9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +73,7 @@ struct QqQuiet {
     ack_event_id: Option<EventId>,
     conversation_id: Option<ConversationId>,
     person_id: Option<PersonId>,
+    confidence: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,10 @@ pub(crate) struct QuietPolicy {
 }
 
 impl QuietPolicy {
+    pub(crate) fn enabled(self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn from_config() -> Self {
         let config = config::get();
         let silence = config.silence();
@@ -209,7 +214,7 @@ impl QuietLedger {
                 BehavioralSource::UserUtterance,
                 now,
                 entry.expires_at,
-                LEXICAL_CONFIDENCE,
+                entry.confidence,
             ));
             self.upsert_item(BehavioralItem::quiet_promise(
                 scope,
@@ -217,7 +222,7 @@ impl QuietLedger {
                 conversation_id,
                 now,
                 entry.expires_at,
-                LEXICAL_CONFIDENCE,
+                entry.confidence,
             ));
         }
     }
@@ -229,6 +234,7 @@ impl QuietLedger {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_overlay(
         &mut self,
         key: QqKey,
@@ -237,11 +243,12 @@ impl QuietLedger {
         policy: QuietPolicy,
         conversation_id: Option<ConversationId>,
         person_id: Option<PersonId>,
+        confidence: f32,
     ) {
         let existing = self.overlay.get(&key).copied();
         let already_live = existing.is_some_and(|item| item.expires_at > now);
-        // Confirming the same live overlay (model path after the lexical write)
-        // must not steal the one acknowledgement booked for this turn.
+        // Confirming the same live overlay (async evidence after the same-turn
+        // write) must not steal the one acknowledgement booked for this turn.
         let (pending_ack, ack_event_id) = if already_live {
             let entry = existing.expect("already_live implies an overlay row");
             (entry.pending_ack, entry.ack_event_id)
@@ -252,6 +259,13 @@ impl QuietLedger {
                 .flatten();
             (pending && ack.is_none(), ack)
         };
+        let confidence = if already_live {
+            existing
+                .map(|item| item.confidence.max(confidence))
+                .unwrap_or(confidence)
+        } else {
+            confidence
+        };
         self.overlay.insert(
             key,
             QqQuiet {
@@ -261,6 +275,7 @@ impl QuietLedger {
                 ack_event_id,
                 conversation_id: conversation_id.or(existing.and_then(|item| item.conversation_id)),
                 person_id: person_id.or(existing.and_then(|item| item.person_id)),
+                confidence,
             },
         );
         if let (Some(person_id), Some(conversation_id)) = (person_id, conversation_id) {
@@ -281,7 +296,7 @@ impl QuietLedger {
                 BehavioralSource::UserUtterance,
                 now,
                 now + duration,
-                LEXICAL_CONFIDENCE,
+                confidence,
             ));
             self.upsert_item(BehavioralItem::quiet_promise(
                 scope,
@@ -289,7 +304,7 @@ impl QuietLedger {
                 conversation,
                 now,
                 now + duration,
-                LEXICAL_CONFIDENCE,
+                confidence,
             ));
         }
     }
@@ -306,7 +321,15 @@ impl QuietLedger {
         source: BehavioralSource,
         confidence: f32,
     ) {
-        self.commit_overlay(key, now, duration, policy, conversation_id, person_id);
+        self.commit_overlay(
+            key,
+            now,
+            duration,
+            policy,
+            conversation_id,
+            person_id,
+            confidence,
+        );
         if let Some(person_id) = person_id {
             let scope = if key.user_id == 0 && key.group_id > 0 {
                 QuietScopeKind::Group
@@ -563,6 +586,7 @@ impl QuietLedger {
                     ack_event_id: None,
                     conversation_id: row.item.conversation_id,
                     person_id: row.item.person_id,
+                    confidence: row.item.confidence,
                 },
             );
         }
@@ -615,13 +639,27 @@ fn lock_ledger() -> Option<std::sync::MutexGuard<'static, QuietLedger>> {
     LEDGER.lock().ok()
 }
 
-/// Same-turn inbound decision: write a provisional boundary and/or set
-/// `stop_requested` so Core sees the constraint without waiting 8s.
+/// Overlay already quiet for this QQ conversation.
+pub(crate) fn conversation_overlay_quiet(group_id: Option<i64>, user_id: i64) -> bool {
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger.overlay_quiet(group_id, user_id, now)
+}
+
+/// Same-turn inbound read: an already-live overlay sets `stop_requested`.
+///
+/// Writing the overlay is the model judge's job ([`crate::quiet_judge`]). This
+/// function only consults the ledger so Core / Host see the constraint without
+/// waiting for the 8s relation-evidence call. The requesting turn may still
+/// send one acknowledgement (`pending_ack` with no event bound yet).
 pub(crate) fn observe_inbound_text(
     group_id: Option<i64>,
     user_id: i64,
-    text: &str,
-    directed_to_her: bool,
+    _text: &str,
+    _directed_to_her: bool,
 ) -> bool {
     let policy = QuietPolicy::from_config();
     if !policy.enabled {
@@ -632,22 +670,76 @@ pub(crate) fn observe_inbound_text(
         return false;
     };
     ledger.expire(now);
-    if ledger.overlay_quiet(group_id, user_id, now) {
-        return true;
-    }
-    if !directed_to_her {
+    if !ledger.overlay_quiet(group_id, user_id, now) {
         return false;
     }
-    let Some(scope) = lexical_quiet_hint(text) else {
-        return false;
-    };
-    let key = match (scope, group_id) {
+    if policy.acknowledge_once {
+        let mut keys = vec![QqKey::person(group_id, user_id)];
+        if let Some(group_id) = group_id {
+            keys.push(QqKey::group(group_id));
+        }
+        let requesting_turn = keys.iter().any(|key| {
+            ledger.overlay.get(key).is_some_and(|item| {
+                item.expires_at > now && item.pending_ack && item.ack_event_id.is_none()
+            })
+        });
+        if requesting_turn {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn apply_same_turn_request(
+    group_id: Option<i64>,
+    user_id: i64,
+    request: QuietRequest,
+    confidence: f32,
+) {
+    let policy = QuietPolicy::from_config();
+    if !policy.enabled {
+        return;
+    }
+    let now = Utc::now();
+    let key = match (request.scope, group_id) {
         (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
         (QuietScopeKind::Group, None) => QqKey::person(None, user_id),
         (QuietScopeKind::Person | QuietScopeKind::Global, group) => QqKey::person(group, user_id),
     };
-    ledger.commit_overlay(key, now, policy.default, policy, None, None);
-    !policy.acknowledge_once
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.commit_overlay(
+            key,
+            now,
+            policy.clamp_duration(Some(request.duration.num_seconds())),
+            policy,
+            None,
+            None,
+            confidence,
+        );
+    }
+}
+
+pub(crate) fn apply_same_turn_release(group_id: Option<i64>, user_id: i64) {
+    let policy = QuietPolicy::from_config();
+    if !policy.enabled {
+        return;
+    }
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.release_matching(group_id, user_id, Utc::now());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plant_quiet_overlay_for_test(group_id: Option<i64>, user_id: i64) {
+    let policy = QuietPolicy::for_tests(true, DEFAULT_QUIET_SECS);
+    let now = Utc::now();
+    let key = match group_id {
+        Some(group_id) => QqKey::person(Some(group_id), user_id),
+        None => QqKey::person(None, user_id),
+    };
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.commit_overlay(key, now, policy.default, policy, None, None, 0.9);
+    }
 }
 
 pub(crate) fn note_inbound_turn(
@@ -753,51 +845,10 @@ pub(crate) fn erase_qq_group(group_id: i64) {
     }
 }
 
-/// Lexical extra signal. Never sufficient on its own for the *model* path;
-/// inbound uses it as the same-turn fast path so the next message is quiet.
-pub(crate) fn lexical_quiet_hint(text: &str) -> Option<QuietScopeKind> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    const COMPLAINT: &[&str] = &["不是让你", "不是叫你", "不是说了", "不是让她", "不是说过"];
-    if COMPLAINT.iter().any(|marker| text.contains(marker)) {
-        return None;
-    }
-    const GROUP: &[&str] = &[
-        "都别让她说话",
-        "别让她说话",
-        "你们都别",
-        "先别说话",
-        "都别回",
-    ];
-    const PERSON: &[&str] = &[
-        "别回复我",
-        "不要回复我",
-        "别回我了",
-        "不要回我",
-        "别再回我",
-        "别理我了",
-        "别回我",
-        "别回了",
-        "别说话了",
-        "你闭嘴",
-    ];
-    if GROUP.iter().any(|marker| text.contains(marker)) {
-        return Some(QuietScopeKind::Group);
-    }
-    if PERSON.iter().any(|marker| text.contains(marker)) {
-        return Some(QuietScopeKind::Person);
-    }
-    None
-}
-
 pub(crate) fn resolve_quiet_signals(
     model_request: Option<QuietRequest>,
     model_release: bool,
-    unfriendly: bool,
     confidence: f32,
-    text: &str,
     policy: QuietPolicy,
 ) -> (Option<QuietRequest>, bool) {
     if !policy.enabled || !confidence.is_finite() || confidence < MIN_QUIET_CONFIDENCE {
@@ -806,15 +857,6 @@ pub(crate) fn resolve_quiet_signals(
     if let Some(mut request) = model_request {
         request.duration = policy.clamp_duration(Some(request.duration.num_seconds()));
         return (Some(request), false);
-    }
-    if unfriendly && let Some(scope) = lexical_quiet_hint(text) {
-        return (
-            Some(QuietRequest {
-                scope,
-                duration: policy.clamp_duration(None),
-            }),
-            false,
-        );
     }
     (None, model_release)
 }
@@ -842,19 +884,11 @@ pub(crate) async fn apply_judged_signals(
     user_id: i64,
     model_request: Option<QuietRequest>,
     model_release: bool,
-    unfriendly: bool,
     confidence: f32,
-    text: &str,
 ) {
     let policy = QuietPolicy::from_config();
-    let (request, release) = resolve_quiet_signals(
-        model_request,
-        model_release,
-        unfriendly,
-        confidence,
-        text,
-        policy,
-    );
+    let (request, release) =
+        resolve_quiet_signals(model_request, model_release, confidence, policy);
     apply_from_judgement(group_id, user_id, request, release).await;
 }
 
@@ -979,7 +1013,7 @@ fn replay_turn(
     person_id: PersonId,
     group_id: Option<i64>,
     user_id: i64,
-    unfriendly: bool,
+    _unfriendly: bool,
     model_request: Option<QuietRequest>,
     model_release: bool,
     text: &str,
@@ -1008,22 +1042,19 @@ fn replay_turn(
             visible_reply_allowed: true,
         }),
     );
-    let directed = true;
-    if !ledger.overlay_quiet(group_id, user_id, now)
-        && directed
-        && let Some(scope) = lexical_quiet_hint(text)
-    {
-        let key = match (scope, group_id) {
+    if let Some(request) = model_request {
+        let key = match (request.scope, group_id) {
             (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
             _ => QqKey::person(group_id, user_id),
         };
         ledger.commit_overlay(
             key,
             now,
-            policy.default,
+            request.duration,
             policy,
             Some(conversation_id),
             Some(person_id),
+            0.9,
         );
     }
     ledger.note_turn(TurnBinding {
@@ -1033,8 +1064,7 @@ fn replay_turn(
         group_id,
         user_id,
     });
-    let (request, release) =
-        resolve_quiet_signals(model_request, model_release, unfriendly, 1.0, text, policy);
+    let (request, release) = resolve_quiet_signals(model_request, model_release, 1.0, policy);
     if let Some(request) = request {
         let key = match (request.scope, group_id) {
             (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
@@ -1119,20 +1149,10 @@ mod tests {
 
     #[test]
     fn a_complaint_does_not_count_as_reengagement() {
-        let (request, release) = resolve_quiet_signals(
-            None,
-            false,
-            true,
-            1.0,
-            "不是让你别回复我了吗",
-            QuietPolicy::for_tests(true, 3600),
-        );
+        let (request, release) =
+            resolve_quiet_signals(None, false, 1.0, QuietPolicy::for_tests(true, 3600));
         assert!(request.is_none());
         assert!(!release);
-        assert!(
-            lexical_quiet_hint("不是让你别回复我了吗").is_none(),
-            "the complaint must not look like a fresh quiet request by itself"
-        );
     }
 
     #[test]
@@ -1149,6 +1169,7 @@ mod tests {
             policy,
             Some(conversation_id),
             Some(person_id),
+            0.9,
         );
         assert!(ledger.overlay_quiet(Some(1), 2, now + Duration::seconds(30)));
         ledger.expire(now + Duration::seconds(61));
@@ -1251,6 +1272,7 @@ mod tests {
             policy,
             None,
             Some(PersonId::new()),
+            0.9,
         );
         assert!(ledger.overlay_quiet(None, 42, now));
         assert!(!ledger.overlay_quiet(Some(1), 42, now) || ledger.overlay_quiet(None, 42, now));
@@ -1270,6 +1292,7 @@ mod tests {
             policy,
             Some(conversation_id),
             Some(person_id),
+            0.9,
         );
         let snapshot = ledger.snapshot(now);
         let mut restored = QuietLedger::default();
@@ -1287,29 +1310,17 @@ mod tests {
     }
 
     #[test]
-    fn lexical_hint_is_never_enough_without_model_evidence() {
-        let (request, _) = resolve_quiet_signals(
-            None,
-            false,
-            false,
-            1.0,
-            "你别回复我了",
-            QuietPolicy::for_tests(true, 3600),
-        );
+    fn async_evidence_does_not_invent_a_request_from_tone_alone() {
+        let (request, release) =
+            resolve_quiet_signals(None, false, 1.0, QuietPolicy::for_tests(true, 3600));
         assert!(
-            request.is_none(),
-            "lexical match without unfriendly/model quiet_request must not confirm via the model path"
-        );
-        assert_eq!(
-            lexical_quiet_hint("你别回复我了"),
-            Some(QuietScopeKind::Person)
+            request.is_none() && !release,
+            "without a model quiet_request the evidence path must not confirm quiet"
         );
         let (combined, _) = resolve_quiet_signals(
-            None,
+            Some(request_self(3600)),
             false,
-            true,
             1.0,
-            "你别回复我了",
             QuietPolicy::for_tests(true, 3600),
         );
         assert_eq!(
@@ -1319,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn same_turn_lexical_path_writes_the_overlay_before_the_model_returns() {
+    fn same_turn_judge_path_writes_the_overlay_before_the_model_returns() {
         let policy = QuietPolicy::for_tests(true, 3600);
         let mut ledger = QuietLedger::default();
         let now = Utc::now();
@@ -1330,6 +1341,7 @@ mod tests {
             policy,
             None,
             None,
+            0.9,
         );
         assert!(
             ledger.overlay_quiet(Some(1), 2, now),
@@ -1343,10 +1355,10 @@ mod tests {
         let user_id = 22_222_i64;
         erase_qq_user(user_id);
         erase_qq_group(group_id);
-        observe_inbound_text(Some(group_id), user_id, "别回我", true);
+        plant_quiet_overlay_for_test(Some(group_id), user_id);
         assert!(
             qq_inbound_is_quiet(group_id, user_id),
-            "same-turn lexical path must make Host/Core interjection consult quiet"
+            "same-turn overlay must make Host/Core interjection consult quiet"
         );
         let scale = crate::interjection_modulation::interjection_chance_scale(
             0.0,
