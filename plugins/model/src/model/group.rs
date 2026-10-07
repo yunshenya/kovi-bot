@@ -3252,8 +3252,9 @@ mod tests {
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
         note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
         prune_decision_attempts, queue_pending_window_message, release_unconfirmed_slot,
-        reply_budget_class, reserve_visible_reply_slot, suppress_direct_trigger,
-        take_pending_window_turn, text_mentions_bot, with_structured_bot_mention_context,
+        reply_budget_class, reserve_interjection_decision, reserve_visible_reply_slot,
+        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
+        with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
