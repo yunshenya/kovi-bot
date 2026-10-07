@@ -997,11 +997,13 @@ pub(crate) async fn group_message_event_after_ingress(
         && !active_reply
         && conversation_active;
     let continuation_throttled = continuation_only
-        && !crate::interjection_modulation::hash_allows(
-            group_id,
-            event.message_id,
-            100.0 * crate::interjection_modulation::cached_chance_scale(event.user_id, group_id),
-        );
+        && (crate::quiet_commitment::qq_inbound_is_quiet(group_id, event.user_id)
+            || !crate::interjection_modulation::hash_allows(
+                group_id,
+                event.message_id,
+                100.0
+                    * crate::interjection_modulation::cached_chance_scale(event.user_id, group_id),
+            ));
     let semantic_required = !ambient_sampling_eligible && !continuation_throttled;
     let mut sampled_for_interjection = if semantic_required || continuation_throttled {
         None
@@ -2783,6 +2785,9 @@ async fn reserve_interjection_decision(
     sender_user_id: i64,
     message: &str,
 ) -> Option<InterjectionAttempt> {
+    if crate::quiet_commitment::qq_inbound_is_quiet(group_id, sender_user_id) {
+        return None;
+    }
     let config = config::get().group_interjection().clone();
     if !config.enabled() || !has_interjection_candidate(message, config.min_message_chars()) {
         return None;
@@ -4048,6 +4053,40 @@ mod tests {
         );
         let addressed = ambient_sampling_eligible(true, false, false, false, false);
         assert!(!addressed, "direct @ must not enter unsolicited sampling");
+    }
+
+    #[test]
+    fn quiet_commitment_blocks_host_interjection_even_when_scale_is_one() {
+        let group_id = 7_373_737_i64;
+        let user_id = 8_383_838_i64;
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+        crate::quiet_commitment::observe_inbound_text(Some(group_id), user_id, "别回我", true);
+        assert!(
+            crate::quiet_commitment::qq_inbound_is_quiet(group_id, user_id),
+            "lexical stop-replying must plant a quiet overlay on the same turn"
+        );
+        let scale = crate::interjection_modulation::cached_chance_scale(user_id, group_id);
+        assert!(
+            scale > 0.0,
+            "tension/cooling scale is not what silences a quiet commitment: {scale}"
+        );
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                assert!(
+                    reserve_interjection_decision(
+                        group_id,
+                        user_id,
+                        "这条消息够长了可以抽样插话了吧"
+                    )
+                    .await
+                    .is_none(),
+                    "Host unsolicited sampling must not reopen a quiet window"
+                );
+            });
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
     }
 
     #[test]

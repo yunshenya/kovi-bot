@@ -2606,6 +2606,9 @@ impl CoreBridge {
         if has_image && text.is_empty() {
             return None;
         }
+        if crate::quiet_commitment::qq_inbound_is_quiet(event.group_id, event.user_id) {
+            return Some(AmbientDecision::NotSampled { percent: 0 });
+        }
         // 接续对话窗口:芸汐最近是否在本群发过可见消息(由 MessageTransport
         // 统一标记)。窗口内短消息也有机会进入语义评估,窗口外保持严格。
         let continuation_active =
