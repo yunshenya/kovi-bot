@@ -5937,8 +5937,12 @@ mod tests {
     }
 
     /// 记录 `recall` 被调了几次：用来钉住"入站路径每个 scope 只读一次 memory"。
+    ///
+    /// `hold` 挡住 worker 的 recall，好让入站热路径的测试在多线程 runtime 上
+    /// 断言"调用方返回时还没读过 memory"。不锁时（默认）行为与原来一样。
     struct CountingRecallStore {
         recalls: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Arc<std::sync::Mutex<()>>,
     }
 
     impl MemoryStore for CountingRecallStore {
@@ -5953,6 +5957,7 @@ mod tests {
         }
 
         fn recall<'a>(&'a self, _query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
+            let _blocked = self.hold.lock().unwrap_or_else(|lock| lock.into_inner());
             self.recalls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok(Vec::new()) })
@@ -5979,6 +5984,7 @@ mod tests {
             let context = MindContextServices::new(
                 Arc::new(CountingRecallStore {
                     recalls: Arc::clone(&recalls),
+                    hold: Arc::new(std::sync::Mutex::new(())),
                 }),
                 Arc::new(StatefulOpenLoopStore::default()),
                 Arc::new(EmptyGoalStore),
@@ -6011,9 +6017,11 @@ mod tests {
             let store = Arc::new(InMemoryMindStore::new());
             let services = MindServices::from_store(Arc::clone(&store));
             let recalls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hold = Arc::new(std::sync::Mutex::new(()));
             let context = MindContextServices::new(
                 Arc::new(CountingRecallStore {
                     recalls: Arc::clone(&recalls),
+                    hold: Arc::clone(&hold),
                 }),
                 Arc::new(StatefulOpenLoopStore::default()),
                 Arc::new(EmptyGoalStore),
@@ -6029,12 +6037,14 @@ mod tests {
                 ConversationId::new(),
                 "我面试过了，结果还不错",
             );
+            let blocked = hold.lock().unwrap_or_else(|lock| lock.into_inner());
             runtime.observe_inbound(&event);
             assert_eq!(
                 recalls.load(std::sync::atomic::Ordering::Relaxed),
                 0,
                 "hot path must not recall"
             );
+            drop(blocked);
             runtime.flush_event_settles().await;
             assert_eq!(
                 recalls.load(std::sync::atomic::Ordering::Relaxed),
