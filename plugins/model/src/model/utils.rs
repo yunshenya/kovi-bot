@@ -3209,9 +3209,10 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     let max_output_tokens = max_tokens
         .unwrap_or_else(|| server_config.max_output_tokens())
         .min(server_config.max_output_tokens());
+    let model_name = super::llm_trace::effective_model_name(server_config.model_name());
     let request_body = if server_config.wire_api() == "responses" {
         build_responses_request_body(
-            server_config.model_name(),
+            &model_name,
             &request_messages,
             model_vision_images,
             max_output_tokens,
@@ -3219,7 +3220,7 @@ async fn params_model_with_token_limit_and_progress_for_reply_mode_inner(
     } else {
         let request_messages = build_model_messages(&request_messages, model_vision_images);
         let bot_conf = ModelConf {
-            model: server_config.model_name(),
+            model: &model_name,
             messages: &request_messages,
             stream: true,
             temperature,
