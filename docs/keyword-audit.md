@@ -121,7 +121,7 @@
 
 | 文件:行（函数） | 它在判什么 | 判定 | 拟替换 | 本批 |
 |---|---|---|---|---|
-| `plugins/model/src/config/qq_call.rs` `is_hangup_request` | 通话中「挂断/不聊了」 | replace | 2s `call_utterance` JSON；`hangup_keywords` 仍在配置里给 config-reader，**不作回退** | PR2 |
+| `plugins/model/src/config/qq_call.rs` `is_hangup_request` | 通话中「挂断/不聊了」 | replace | 2s `call_utterance` JSON；配置键 `hangup_keywords` 已删（配了也不再生效） | PR2 |
 | `plugins/model/src/qq_call/session.rs` `wants_monologue` | 「不要停/一直说」 | replace | 同上 `monologue`；`[[继续]]` 仍是协议 | PR2 |
 | `plugins/model/src/qq_call/session.rs` `COMMITMENT_MARKERS` / `COMPLETION_MARKERS` | 口头声称已发送/已查询 | replace | 只信工具账本；`claimed_action` 等恒 `None` | PR2 |
 | `plugins/model/src/yunxi/world_model.rs` `derive_future_event_situation` | 「面试+明天」→ FutureEvent | replace | 并进 `semantic_understanding.future_event` + `future_event_label`；失败中性 = 不建情境 | PR2 |
@@ -183,7 +183,7 @@
 
 ## 4. PR2 做法
 
-1. **通话**：每条对端话语一次 2s `call_utterance`（`hangup` / `monologue`）。超时全 false，不回退 `hangup_keywords`。口头「已发/已查」不再扫词，只看工具账本。
+1. **通话**：每条对端话语一次 2s `call_utterance`（`hangup` / `monologue`）。超时全 false。口头「已发/已查」不再扫词，只看工具账本。
 2. **出站元叙述**：`plan()` 对整条正文一次 2s `outbound_meta`。超时当普通回复发。同步 sanitize 只拦整段括号舞台指示（结构）与协议标记。
 3. **全局状态 / 提问写入**：号码形态 `contains_structural_account_id`（硬过滤）。含义走 2s `global_state_policy`。超时放行，不回退「政治/你」词表。
 4. **FutureEvent / 问句 / 独白**：并进已有 `semantic_understanding`（`future_event`、`future_event_label`、`has_question`、`wants_continuous_speech`）。失败默认 false。通话独白仍用上面那次专用分类——电话路径不跑 `understand`。
@@ -205,7 +205,7 @@
 - Quiet-commitment 词表（handled-separately，PR #36）。
 - 记忆索引 STRPOS / trigram / 词袋（keep, flagged）。
 - 测试里对日志/提示词的 `assert!(s.contains("…"))`。
-- 配置键名、文件扩展名、协议信封。`qq_call.hangup_keywords` 仍是配置字段，检测已不读它。
+- 配置键名、文件扩展名、协议信封。`qq_call.hangup_keywords` 已从配置里删掉。
 - `INIT_LOCK`、数据库 schema 破坏性变更。
 - 固定模板回复（本仓库禁止新增）。
 - Core `pre_decision.has_question` 不回写宿主语义字段：理解在入站特征快照之后才完成；无标点问句失败中性 = 非问句。

@@ -838,8 +838,6 @@ caller_allowlist_file = "/home/ubuntu/napcat-qq-call/bridge/runtime/allowed-call
 # refuse_message 后静音（注意：接通后机器人无法挂断，这通电话会一直连着，直到
 # 对方挂断）。改成 true 则名单外直接不接，来电自然结束（对方听到"无人接听"）。
 caller_allowlist_enabled = false
-# 通话中对方说了这些词就当作"要求挂断"：她说一句 farewell 后真的挂断电话。
-hangup_keywords = ["挂断", "挂了吧", "先挂", "挂电话", "挂了", "不聊了"]
 farewell = "好，那我先挂啦，拜拜～"
 # 会话收尾时是否让桥真的挂断这通电话（默认 true）。
 #

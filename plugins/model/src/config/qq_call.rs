@@ -93,8 +93,6 @@ pub struct QqCallConfig {
     /// 副管理员与主管理员取并集后写入；桥在接听前读它，名单外不接听。留空关闭
     /// 这个能力（回到"接通后婉拒"）。
     caller_allowlist_file: String,
-    /// 通话中对方说了这些词就当作"要求挂断"：说一句道别后真的挂断电话。
-    hangup_keywords: Vec<String>,
     /// 对方要求挂断（或到达通话时长上限）时说的最后一句道别。
     farewell: String,
     /// 会话结束时是否让桥真的挂断电话（AVSDK cmd 8 = `Quit`）。
@@ -317,10 +315,6 @@ impl QqCallConfig {
 
     pub fn caller_allowlist_enabled(&self) -> bool {
         self.caller_allowlist_enabled
-    }
-
-    pub fn hangup_keywords(&self) -> &[String] {
-        &self.hangup_keywords
     }
 
     pub fn farewell(&self) -> &str {
@@ -549,13 +543,6 @@ impl QqCallConfig {
                 "qq_call.caller_allowlist_enabled = true 时必须给出 caller_allowlist_file（留空即关闭接听授权）"
             ));
         }
-        if self
-            .hangup_keywords
-            .iter()
-            .any(|keyword| keyword.trim().is_empty())
-        {
-            return Err(anyhow::anyhow!("qq_call.hangup_keywords 不能有空字符串"));
-        }
         if self.farewell.chars().count() > 200 {
             return Err(anyhow::anyhow!("qq_call.farewell 不能超过 200 字"));
         }
@@ -626,14 +613,6 @@ impl Default for QqCallConfig {
             caller_allowlist_file:
                 "/home/ubuntu/napcat-qq-call/bridge/runtime/allowed-callers.json".to_string(),
             caller_allowlist_enabled: false,
-            hangup_keywords: vec![
-                "挂断".to_string(),
-                "挂了吧".to_string(),
-                "先挂".to_string(),
-                "挂电话".to_string(),
-                "挂了".to_string(),
-                "不聊了".to_string(),
-            ],
             farewell: "好，那我先挂啦，拜拜～".to_string(),
             hangup_enabled: true,
             archive_to_memory: true,
@@ -687,7 +666,6 @@ mod tests {
                 .caller_allowlist_file()
                 .ends_with("allowed-callers.json")
         );
-        assert!(!config.hangup_keywords().is_empty());
     }
 
     #[test]
@@ -720,11 +698,6 @@ mod tests {
             blank_file_capability_on.validate().is_err(),
             "打开了接听授权却没有名单文件，说不通"
         );
-        let empty_keyword = QqCallConfig {
-            hangup_keywords: vec!["挂断".to_string(), "  ".to_string()],
-            ..enabled()
-        };
-        assert!(empty_keyword.validate().is_err());
         let long_farewell = QqCallConfig {
             farewell: "啊".repeat(201),
             ..enabled()
