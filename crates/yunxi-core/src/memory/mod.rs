@@ -515,6 +515,11 @@ pub struct MemoryQuery {
     /// 只取**带 `subject` 的**档案（见 [`MemoryQuery::profile`]）。
     require_subject: bool,
     limit: usize,
+    /// Skip the embedding/HTTP semantic path. Agenda refresh only needs
+    /// high-importance rows; holding the shared memory lock across an
+    /// embedding round-trip is what starved the 5-connection pool on inbound.
+    #[serde(skip)]
+    lexical_only: bool,
 }
 
 impl MemoryQuery {
@@ -531,6 +536,7 @@ impl MemoryQuery {
             kinds: Vec::new(),
             require_subject: false,
             limit: limit.clamp(1, 32),
+            lexical_only: false,
         })
     }
 
@@ -550,6 +556,7 @@ impl MemoryQuery {
             text: String::new(),
             min_importance: None,
             kinds: vec![MemoryKind::Profile],
+            lexical_only: false,
             // **"档案"这一类是"带 subject 的档案"**，不是"所有 Profile 行"。
             //
             // 为什么必须有这一条：`MemoryKind::Profile` 这个名字在库里被三样东西用过——他的
@@ -596,6 +603,7 @@ impl MemoryQuery {
             kinds: Vec::new(),
             require_subject: false,
             limit: limit.clamp(1, 32),
+            lexical_only: false,
         }
     }
 
@@ -631,6 +639,19 @@ impl MemoryQuery {
         }
         self.min_importance = Some(importance);
         Ok(self)
+    }
+
+    /// Skip embeddings for this recall. Used by Mind agenda refresh so the
+    /// shared `lock_memory_read` is not held across an HTTP round-trip.
+    #[must_use]
+    pub fn with_lexical_only(mut self) -> Self {
+        self.lexical_only = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn lexical_only(&self) -> bool {
+        self.lexical_only
     }
 
     /// 只取这些类别（空 = 不限）。
@@ -2013,6 +2034,13 @@ mod tests {
         assert!(query.text().chars().all(|character| character == '好'));
         // NUL 会剔除，而不是报错。
         assert_eq!(MemoryQuery::new_truncating(scope, "a\0b", 4).text(), "ab");
+    }
+
+    #[test]
+    fn lexical_only_recall_is_opt_in() {
+        let query = MemoryQuery::new_truncating(MemoryScope::Global, "议程", 8);
+        assert!(!query.lexical_only());
+        assert!(query.with_lexical_only().lexical_only());
     }
 
     /// 编码强度必须**分辨得出**"值得记"与"不值得记"，而不是把所有事情

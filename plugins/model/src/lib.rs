@@ -62,7 +62,9 @@ mod agent_tasks;
 mod group_access;
 // 群级降温信号（只降未点名插话频率，默认影子）
 mod group_cooling;
+// 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
 mod image_security;
+mod interjection_modulation;
 mod model;
 mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）

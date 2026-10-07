@@ -249,6 +249,9 @@ struct AmbientAttentionPolicy {
     familiar_enabled: bool,
     familiar_rate_window_secs: u64,
     familiar_rate_limit: usize,
+    /// 1.0 = no relationship cooling. Tension / group pressure scale this
+    /// for unsolicited and continuation only; `@` never consults it.
+    interjection_scale: f32,
 }
 
 /// 旁听采样上一次报出来的**种类**（不带数字，见 [`AmbientDecision::kind`]）。
@@ -980,10 +983,16 @@ impl AmbientAttentionRegistry {
             if !decision_allowance_available(gate, now, &policy) {
                 return AmbientDecision::ContinuationRateLimited;
             }
+            let percent = 100.0 * policy.interjection_scale.clamp(0.0, 1.0);
+            if !crate::interjection_modulation::hash_allows(group_id, message_id, percent) {
+                return AmbientDecision::NotSampled {
+                    percent: percent.round() as u32,
+                };
+            }
             gate.decision_attempts.push_back(now);
             gate.last_candidate = Some(now);
             return AmbientDecision::Request {
-                percent: u32::from(policy.response_probability_percent),
+                percent: percent.round() as u32,
             };
         }
         // 熟人（熟悉度已到阈值、且开启熟人放行）的未点名消息同样确定性
@@ -1001,10 +1010,16 @@ impl AmbientAttentionRegistry {
             if gate.familiar_attempts.len() >= policy.familiar_rate_limit {
                 return AmbientDecision::FamiliarRateLimited;
             }
+            let percent = 100.0 * policy.interjection_scale.clamp(0.0, 1.0);
+            if !crate::interjection_modulation::hash_allows(group_id, message_id, percent) {
+                return AmbientDecision::NotSampled {
+                    percent: percent.round() as u32,
+                };
+            }
             gate.familiar_attempts.push_back(now);
             gate.last_candidate = Some(now);
             return AmbientDecision::Request {
-                percent: u32::from(policy.response_probability_percent),
+                percent: percent.round() as u32,
             };
         }
         // 窗口外:仍要求足够多的群聊消息后再采样,避免高频插话。
@@ -1038,7 +1053,9 @@ impl AmbientAttentionRegistry {
             gate.recent_messages.iter().map(String::as_str),
         );
         let boost = (0.5 + 1.6 * relevance).clamp(0.5, 1.0);
-        let boosted_percent = f32::from(policy.response_probability_percent) * boost;
+        let boosted_percent = f32::from(policy.response_probability_percent)
+            * boost
+            * policy.interjection_scale.clamp(0.0, 1.0);
         let mut hasher = DefaultHasher::new();
         group_id.hash(&mut hasher);
         message_id.hash(&mut hasher);
@@ -1128,6 +1145,7 @@ impl FamiliarityCache {
             self.order.push_back(user_id);
         }
         self.entries.insert(user_id, (warmth, Instant::now()));
+        crate::interjection_modulation::note_tension(user_id, warmth.tension);
     }
 
     fn warmth(&self, user_id: i64) -> Option<RelationWarmth> {
@@ -2588,6 +2606,9 @@ impl CoreBridge {
         if has_image && text.is_empty() {
             return None;
         }
+        if crate::quiet_commitment::qq_inbound_is_quiet(event.group_id, event.user_id) {
+            return Some(AmbientDecision::NotSampled { percent: 0 });
+        }
         // 接续对话窗口:芸汐最近是否在本群发过可见消息(由 MessageTransport
         // 统一标记)。窗口内短消息也有机会进入语义评估,窗口外保持严格。
         let continuation_active =
@@ -2605,6 +2626,10 @@ impl CoreBridge {
             familiar_enabled: config.familiar_admit_enabled(),
             familiar_rate_window_secs: config.familiar_rate_window_secs(),
             familiar_rate_limit: config.familiar_rate_limit(),
+            interjection_scale: crate::interjection_modulation::cached_chance_scale(
+                event.user_id,
+                event.group_id,
+            ),
         };
         // 自己人放行：熟悉度过线**或**好感到线时，未点名消息确定性进入语义评估
         // （是否回复仍由评估模型与 Core 决定）。缓存由 ingress worker 异步刷新，
@@ -5225,6 +5250,23 @@ async fn resolve_and_submit_inner(
         }
     }
 
+    if let ConversationAddress::Group { group_id } = message.address
+        && crate::interjection_modulation::group_pressure_needs_refresh(group_id)
+        && let Some(store) = crate::yunxi::group_cooling_store()
+    {
+        let refreshed =
+            kovi::tokio::time::timeout(FAMILIARITY_REFRESH_TIMEOUT, store.load(group_id)).await;
+        match refreshed {
+            Ok(Ok(Some(state))) => {
+                crate::interjection_modulation::note_group_pressure(group_id, state.pressure);
+            }
+            Ok(Ok(None)) => {
+                crate::interjection_modulation::note_group_pressure(group_id, 0.0);
+            }
+            _ => {}
+        }
+    }
+
     if let Some(model_backend) = model_backend.as_deref() {
         let conversation = match message.address {
             ConversationAddress::Group { group_id } => {
@@ -5423,12 +5465,10 @@ async fn resolve_and_submit_inner(
         false
     };
     if let Some(mind) = super::mind_runtime() {
-        let timeout = std::time::Duration::from_millis(mind.config().event_update_timeout_ms());
-        match kovi::tokio::time::timeout(timeout, mind.observe_event(&event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => kovi::log::warn!("Yunxi Mind event update failed soft: {error}"),
-            Err(_) => kovi::log::warn!("Yunxi Mind event update timed out and failed soft"),
-        }
+        // `recent_events` is recorded here (microseconds). Agenda / open-loop
+        // settlement runs on a per-conversation background queue so inbound
+        // no longer awaits a 150ms recall under `lock_memory_read`.
+        mind.observe_inbound(&event);
     }
     let event_id = event.id();
     let event_scope = event.scope();
@@ -5632,16 +5672,7 @@ async fn submit_message_collisions(
         // cannot influence delivery here (v4 appendix §3, §7).
         super::world_model::record_collision(conversation_id);
         if let Some(mind) = super::mind_runtime() {
-            let timeout = std::time::Duration::from_millis(mind.config().event_update_timeout_ms());
-            match kovi::tokio::time::timeout(timeout, mind.observe_event(&collision_event)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    kovi::log::warn!("Yunxi Mind collision observation failed soft: {error}");
-                }
-                Err(_) => {
-                    kovi::log::warn!("Yunxi Mind collision observation timed out and failed soft");
-                }
-            }
+            mind.observe_inbound(&collision_event);
         }
         let admission =
             submit_runtime_with_timeout(runtime, collision_event, CORE_RUNTIME_SUBMIT_TIMEOUT)
@@ -6029,6 +6060,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 2,
+            interjection_scale: 1.0,
         }
     }
 
@@ -6070,6 +6102,33 @@ mod tests {
                 .should_request(group, 3, "66", false, true, false, ambient_policy())
                 .requests(),
             "接续窗口内 2 个字就该进语义评估"
+        );
+
+        // 张力/群降温把接续从确定性放行收成平滑抽样；scale=0 时接续也不进。
+        // 点名从不走 should_request（classify_group 在 addressed 时 ambient=None）。
+        let muted = AmbientAttentionPolicy {
+            interjection_scale: 0.0,
+            ..ambient_policy()
+        };
+        assert_eq!(
+            AmbientAttentionRegistry::new().should_request(
+                group,
+                4,
+                "接着刚才的话题",
+                false,
+                true,
+                false,
+                muted
+            ),
+            AmbientDecision::NotSampled { percent: 0 }
+        );
+        let mut unsolicited = AmbientAttentionRegistry::new();
+        unsolicited.should_request(group, 5, "这条消息够长了吧", false, false, false, muted);
+        unsolicited.should_request(group, 6, "这条消息够长了吧", false, false, false, muted);
+        unsolicited.should_request(group, 7, "这条消息够长了吧", false, false, false, muted);
+        assert_eq!(
+            unsolicited.should_request(group, 8, "这条消息够长了吧", false, false, false, muted),
+            AmbientDecision::NotSampled { percent: 0 }
         );
 
         // 窗口外要先攒够条数，而**每一条都报出"攒到几了"**。
@@ -7986,6 +8045,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         let sample = |registry: &mut super::AmbientAttentionRegistry, message_id| {
             registry.should_request(123, message_id, "讲个笑话吧", false, false, false, policy)
@@ -8045,6 +8105,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         // 触发 bot 回复的那次采样,把 last_candidate 更新到"刚刚"。
         assert!(
@@ -8085,6 +8146,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         // 先用完采样频率预算(3 次/600s)。
         assert!(
@@ -8154,6 +8216,7 @@ mod tests {
             familiar_enabled: true,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 2,
+            interjection_scale: 1.0,
         };
         // 触发 bot 回复的那次采样(刚从冷却中放行,last_candidate=刚刚)。
         assert!(

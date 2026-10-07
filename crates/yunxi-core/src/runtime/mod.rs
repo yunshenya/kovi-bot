@@ -4739,6 +4739,11 @@ impl CognitiveRuntime {
         // The host owns the self model, so this is how the evidence of her own
         // effectiveness reaches the place that can act on it.
         let request = request.with_self_efficacy(self.self_efficacy);
+        // Latest *completed* snapshot: inbound agenda/open-loop settlement
+        // now runs in the background, so this turn may still see the previous
+        // completed state. That matches the old 150ms timeout path (which
+        // already planned on a stale/empty snapshot) while letting settlement
+        // finish instead of being cancelled mid-recall.
         match timeout(mind.timeout, mind.provider.snapshot(&request)).await {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(_)) | Err(_) => crate::MindSnapshot::empty(),

@@ -697,6 +697,14 @@ pub(crate) fn qq_group_is_quiet(group_id: i64) -> bool {
         .is_some_and(|item| item.expires_at > now)
 }
 
+/// Person or whole-group quiet: a hard speak block.
+///
+/// Tension / cooling only scale unsolicited chance. This must be consulted
+/// *before* that scale, or a non-zero `min_scale` would reopen a quiet window.
+pub(crate) fn qq_inbound_is_quiet(group_id: i64, user_id: i64) -> bool {
+    qq_person_is_quiet(Some(group_id), user_id) || qq_group_is_quiet(group_id)
+}
+
 pub(crate) fn conversation_is_quiet(conversation_id: ConversationId) -> bool {
     let Some(mut ledger) = lock_ledger() else {
         return false;
@@ -1327,5 +1335,29 @@ mod tests {
             ledger.overlay_quiet(Some(1), 2, now),
             "continuations arriving before relation-evidence returns must already be quiet"
         );
+    }
+
+    #[test]
+    fn inbound_quiet_is_a_hard_block_independent_of_interjection_scale() {
+        let group_id = 11_111_i64;
+        let user_id = 22_222_i64;
+        erase_qq_user(user_id);
+        erase_qq_group(group_id);
+        observe_inbound_text(Some(group_id), user_id, "别回我", true);
+        assert!(
+            qq_inbound_is_quiet(group_id, user_id),
+            "same-turn lexical path must make Host/Core interjection consult quiet"
+        );
+        let scale = crate::interjection_modulation::interjection_chance_scale(
+            0.0,
+            0.0,
+            &crate::config::SilenceConfig::default(),
+        );
+        assert!(
+            (scale - 1.0).abs() < 1e-5,
+            "neutral tension still scales to 1; quiet must not rely on that curve"
+        );
+        erase_qq_user(user_id);
+        erase_qq_group(group_id);
     }
 }

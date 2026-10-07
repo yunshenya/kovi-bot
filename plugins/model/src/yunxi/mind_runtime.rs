@@ -1,28 +1,29 @@
 use super::relation_note_store::{RelationNoteDraft, RelationNoteSink};
 use crate::config::MindConfig;
 use chrono::{DateTime, Duration, Utc};
-use kovi::tokio::sync::{Mutex as AsyncMutex, RwLock, RwLockReadGuard};
+use kovi::tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, RwLockReadGuard};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::info;
 use yunxi_core::{
     AgendaItemId, AgendaOperation, AgendaSource, AgendaSubject, AgendaUpdateProposal, Belief,
     BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
-    ConsolidationConfig, ConsolidationError, CuriosityId, CuriosityItem, CuriosityStatus, Episode,
-    EpisodeId, EventId, EventPriority, EventScope, EvidenceKind, EvidencePolarity, EvidenceRef,
-    Goal, GoalState, GoalStore, Interest, InterestOperation, InterestUpdateProposal, Memory,
-    MemoryQuery, MemoryScope, MemoryStore, MindDecisionProjection, MindDecisionReference,
-    MindInfluenceMode, MindReasonTag, MindScope, MindServices, MindSnapshot, MindSnapshotFuture,
-    MindSnapshotProvider, MindSnapshotRequest, MindSnapshotStoreProvider, MindSource, OpenLoop,
-    OpenLoopKind, OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation,
-    OpenQuestionStatus, OpenQuestionUpdateProposal, Owner, PlannerInput, Preference,
-    PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
-    ReflectionEvent, ReflectionInput, ReflectionMemory, ReflectionProposal, ReflectionQueue,
-    ReflectionQueueConfig, ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence,
-    TraceContext, WorldEvent, WorldEventKind,
+    ConsolidationConfig, ConsolidationError, ConversationId, CuriosityId, CuriosityItem,
+    CuriosityStatus, Episode, EpisodeId, EventId, EventPriority, EventScope, EvidenceKind,
+    EvidencePolarity, EvidenceRef, Goal, GoalState, GoalStore, Interest, InterestOperation,
+    InterestUpdateProposal, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryQuery, MemoryScope,
+    MemoryStore, MindDecisionProjection, MindDecisionReference, MindInfluenceMode, MindReasonTag,
+    MindScope, MindServices, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
+    MindSnapshotRequest, MindSnapshotStoreProvider, MindSource, OpenLoop, OpenLoopKind,
+    OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation, OpenQuestionStatus,
+    OpenQuestionUpdateProposal, Owner, PlannerInput, Preference, PreferenceOperation,
+    PreferenceSource, PreferenceUpdateProposal, ReflectionDepth, ReflectionEvent, ReflectionInput,
+    ReflectionMemory, ReflectionProposal, ReflectionQueue, ReflectionQueueConfig,
+    ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence, TraceContext, WorldEvent,
+    WorldEventKind,
 };
 
 const MAX_TRACKED_SCOPES: usize = 512;
@@ -41,6 +42,11 @@ const MAX_PROMOTION_PARTICIPANTS: usize = 4;
 /// 比 `TraceTuning::trace_retention`（30 天）宽一截：落在窗口外的痕迹本来也快
 /// 到期了，而"没被结算到"与"没成熟"是两回事，前者会让她漏掉一件本该记住的事。
 const TRACE_SETTLEMENT_LOOKBACK_DAYS: i64 = 60;
+/// Bound on conversations waiting for agenda/open-loop settlement.
+/// One slot per conversation (latest event + coalesced count); extra
+/// conversations are dropped with a warn rather than unbounded spawn.
+const MAX_SETTLE_CONVERSATIONS: usize = 64;
+const SETTLE_RETRY_LIMIT: u8 = 2;
 
 /// 心智作用域 → 记忆作用域。两者描述的是同一件事，只是各自服务一套端口。
 fn mind_scope_to_memory_scope(scope: MindScope) -> yunxi_core::MemoryScope {
@@ -621,6 +627,89 @@ impl SelfEfficacyEvidenceCell {
     }
 }
 
+struct SettleJob {
+    event: WorldEvent,
+    coalesced: u32,
+}
+
+#[derive(Default)]
+struct SettleQueueState {
+    jobs: HashMap<ConversationId, SettleJob>,
+    order: VecDeque<ConversationId>,
+}
+
+impl SettleQueueState {
+    fn push(&mut self, conversation_id: ConversationId, event: WorldEvent) -> u32 {
+        if let Some(existing) = self.jobs.get_mut(&conversation_id) {
+            existing.event = event;
+            existing.coalesced = existing.coalesced.saturating_add(1);
+            return existing.coalesced;
+        }
+        if self.jobs.len() >= MAX_SETTLE_CONVERSATIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.jobs.remove(&oldest);
+            kovi::log::warn!(
+                "Yunxi Mind event settle dropped a backlogged conversation (bound={MAX_SETTLE_CONVERSATIONS})"
+            );
+        }
+        self.jobs.insert(
+            conversation_id,
+            SettleJob {
+                event,
+                coalesced: 0,
+            },
+        );
+        self.order.push_back(conversation_id);
+        0
+    }
+
+    fn take_next(&mut self) -> Option<(ConversationId, SettleJob)> {
+        let conversation_id = self.order.pop_front()?;
+        let job = self.jobs.remove(&conversation_id)?;
+        Some((conversation_id, job))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+struct EventSettleQueue {
+    pending: Mutex<SettleQueueState>,
+    notify: Notify,
+    worker_started: AtomicBool,
+    inflight: AtomicBool,
+}
+
+impl Default for EventSettleQueue {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(SettleQueueState::default()),
+            notify: Notify::new(),
+            worker_started: AtomicBool::new(false),
+            inflight: AtomicBool::new(false),
+        }
+    }
+}
+
+impl std::fmt::Debug for EventSettleQueue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSettleQueue")
+            .field(
+                "pending",
+                &self
+                    .pending
+                    .lock()
+                    .map(|state| state.jobs.len())
+                    .unwrap_or(0),
+            )
+            .field("inflight", &self.inflight.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MindRuntime {
     services: MindServices,
@@ -649,6 +738,7 @@ pub(crate) struct MindRuntime {
     relation_note_sink: Option<Arc<dyn RelationNoteSink>>,
     reasons: Mutex<MindReasonSnapshot>,
     reflection_worker: AsyncMutex<()>,
+    event_settle: EventSettleQueue,
     metrics: MindMetrics,
 }
 
@@ -710,6 +800,7 @@ impl MindRuntime {
             relation_note_sink: None,
             reasons: Mutex::new(MindReasonSnapshot::default()),
             reflection_worker: AsyncMutex::new(()),
+            event_settle: EventSettleQueue::default(),
             metrics: MindMetrics::default(),
         })
     }
@@ -1031,21 +1122,48 @@ impl MindRuntime {
         });
     }
 
-    pub(crate) async fn observe_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
-        if !self.config.enabled() {
-            return Ok(());
+    fn message_mind_scopes(message: &yunxi_core::MessageReceivedEvent) -> Vec<MindScope> {
+        if message.conversation_kind == yunxi_core::ConversationKind::Direct {
+            vec![
+                MindScope::Person {
+                    person_id: message.sender,
+                },
+                MindScope::Conversation {
+                    conversation_id: message.conversation_id,
+                },
+            ]
+        } else {
+            vec![MindScope::Conversation {
+                conversation_id: message.conversation_id,
+            }]
         }
-        // 这条经历算哪一档证据；`None` = 它不进反思窗口。
+    }
+
+    /// Push `recent_events` (microseconds, must stay on the inbound path) and
+    /// return whether agenda / open-loop settlement still needs to run.
+    ///
+    /// Collision observations only touch the in-memory window. Message
+    /// settlement used to await `recall` under `lock_memory_read` with a 150ms
+    /// budget and timed out on almost every inbound (`Yunxi Mind event update
+    /// timed out and failed soft`), dropping agenda refresh. That work now
+    /// belongs on [`Self::observe_inbound`].
+    fn record_recent_event(&self, event: &WorldEvent) -> bool {
+        if !self.config.enabled() {
+            return false;
+        }
         let Some(evidence_source) = experience_source_for(event.kind()) else {
-            return Ok(());
+            return false;
         };
         if let WorldEventKind::MessageCollisionDetected(collision) = event.kind() {
             let scope = MindScope::Conversation {
                 conversation_id: collision.conversation_id,
             };
-            let barrier = self.barrier.read().await;
-            if barrier.blocks_scope(scope) {
-                return Ok(());
+            let blocked = match self.barrier.try_read() {
+                Ok(barrier) => barrier.blocks_scope(scope),
+                Err(_) => true,
+            };
+            if blocked {
+                return false;
             }
             self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
             self.recent_events
@@ -1059,40 +1177,29 @@ impl MindRuntime {
                             summary: "message collision changed pending outgoing".to_string(),
                             salience: 0.45,
                             occurred_at: event.occurred_at(),
-                            // 内部状态变化没有可指的消息，证据就是这个世界事件本身。
                             evidence_kind: EvidenceKind::Event(event.id()),
-                            // 它不是别人说的，也不是她做过的事。它的根据只能是
-                            // "她对自己处境的观察"，也就是反思那一档。
                             evidence_source,
                         },
                         trace: event.trace(),
                     },
                     self.config.reflection_max_events(),
                 );
-            return Ok(());
+            return false;
         }
         let WorldEventKind::MessageReceived(message) = event.kind() else {
-            return Ok(());
+            return false;
         };
-        self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
-        let scopes = if message.conversation_kind == yunxi_core::ConversationKind::Direct {
-            vec![
-                MindScope::Person {
-                    person_id: message.sender,
-                },
-                MindScope::Conversation {
-                    conversation_id: message.conversation_id,
-                },
-            ]
-        } else {
-            vec![MindScope::Conversation {
-                conversation_id: message.conversation_id,
-            }]
+        let blocked = match self.barrier.try_read() {
+            Ok(barrier) => {
+                barrier.blocks_origin(Some(message.sender), Some(message.conversation_id))
+            }
+            Err(_) => true,
         };
-        let barrier = self.barrier.read().await;
-        if barrier.blocks_origin(Some(message.sender), Some(message.conversation_id)) {
-            return Ok(());
+        if blocked {
+            return false;
         }
+        self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
+        let scopes = Self::message_mind_scopes(message);
         let summary = bounded_summary(message.content.as_text());
         let salience = message_salience(message);
         {
@@ -1109,12 +1216,7 @@ impl MindRuntime {
                             summary: summary.clone(),
                             salience,
                             occurred_at: event.occurred_at(),
-                            // **证据是那条消息本身**，不是"有个消息事件发生过"：
-                            // 同一句话若引出多个世界事件，它们该算同一份证据。
                             evidence_kind: EvidenceKind::Message(message.message_id),
-                            // **用户当面说的那句话**：可靠度表里 0.9 的那一档。
-                            // 注意这不是"把别人的话当成她的看法"——看法仍由她自己下
-                            // （提示词明令如此），这里标的只是**证据本身**有多可信。
                             evidence_source,
                         },
                         trace: event.trace(),
@@ -1123,6 +1225,14 @@ impl MindRuntime {
                 );
             }
         }
+        true
+    }
+
+    async fn settle_observed_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
+        let WorldEventKind::MessageReceived(message) = event.kind() else {
+            return Ok(());
+        };
+        let scopes = Self::message_mind_scopes(message);
         self.resolve_answered_state(event, &scopes).await?;
         self.refresh_agenda_for_scopes(
             &scopes,
@@ -1132,6 +1242,141 @@ impl MindRuntime {
         )
         .await?;
         Ok(())
+    }
+
+    async fn settle_observed_event_with_retry(&self, event: &WorldEvent, coalesced: u32) {
+        let started = Instant::now();
+        let mut last_error = None;
+        for _attempt in 1..=SETTLE_RETRY_LIMIT {
+            match self.settle_observed_event(event).await {
+                Ok(()) => {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    if coalesced > 0 || elapsed_ms >= 200 {
+                        kovi::log::info!(
+                            "Yunxi Mind event settle finished elapsed_ms={elapsed_ms} coalesced={coalesced}"
+                        );
+                    } else {
+                        kovi::log::debug!(
+                            "Yunxi Mind event settle finished elapsed_ms={elapsed_ms} coalesced={coalesced}"
+                        );
+                    }
+                    return;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        if let Some(error) = last_error {
+            kovi::log::warn!(
+                "Yunxi Mind event settle failed after {SETTLE_RETRY_LIMIT} attempts elapsed_ms={elapsed_ms} coalesced={coalesced}: {error}"
+            );
+        }
+    }
+
+    /// Tests still run settlement inline. Ingress uses [`Self::observe_inbound`]
+    /// so the 150ms inbound budget is not spent here.
+    #[cfg(test)]
+    pub(crate) async fn observe_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
+        if self.record_recent_event(event) {
+            self.settle_observed_event(event).await?;
+        }
+        Ok(())
+    }
+
+    /// Inbound hot path: record `recent_events` now, settle agenda/open-loops
+    /// on a per-conversation background queue.
+    ///
+    /// Tradeoff: this turn's planner snapshot is the latest *completed*
+    /// settlement, not the one kicked off for this message. That is the same
+    /// snapshot planning already used on the 150ms timeout path; the gain is
+    /// that settlement actually finishes instead of being cancelled mid-recall.
+    pub(crate) fn observe_inbound(self: &Arc<Self>, event: &WorldEvent) {
+        if !self.record_recent_event(event) {
+            return;
+        }
+        let WorldEventKind::MessageReceived(message) = event.kind() else {
+            return;
+        };
+        let conversation_id = message.conversation_id;
+        let coalesced = {
+            let mut pending = self
+                .event_settle
+                .pending
+                .lock()
+                .unwrap_or_else(|lock| lock.into_inner());
+            pending.push(conversation_id, event.clone())
+        };
+        if coalesced > 0 {
+            kovi::log::debug!(
+                "Yunxi Mind event settle coalesced backlog={coalesced} for a conversation"
+            );
+        }
+        self.wake_event_settle_worker();
+    }
+
+    fn wake_event_settle_worker(self: &Arc<Self>) {
+        if !self
+            .event_settle
+            .worker_started
+            .swap(true, Ordering::AcqRel)
+        {
+            let runtime = Arc::clone(self);
+            kovi::tokio::spawn(async move {
+                runtime.run_event_settle_worker().await;
+            });
+        }
+        self.event_settle.notify.notify_one();
+    }
+
+    async fn run_event_settle_worker(self: Arc<Self>) {
+        loop {
+            self.event_settle.notify.notified().await;
+            loop {
+                let job = {
+                    let mut pending = self
+                        .event_settle
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner());
+                    pending.take_next()
+                };
+                let Some((_conversation_id, job)) = job else {
+                    self.event_settle.inflight.store(false, Ordering::Release);
+                    let empty = self
+                        .event_settle
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner())
+                        .is_empty();
+                    if empty {
+                        break;
+                    }
+                    self.event_settle.inflight.store(true, Ordering::Release);
+                    continue;
+                };
+                self.event_settle.inflight.store(true, Ordering::Release);
+                self.settle_observed_event_with_retry(&job.event, job.coalesced)
+                    .await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn flush_event_settles(&self) {
+        for _ in 0..200 {
+            let idle = !self.event_settle.inflight.load(Ordering::Acquire)
+                && self
+                    .event_settle
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|lock| lock.into_inner())
+                    .is_empty();
+            if idle {
+                return;
+            }
+            kovi::tokio::task::yield_now().await;
+            kovi::tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// 一个 scope 在三个 store 里各自对应的归属键。
@@ -1185,7 +1430,13 @@ impl MindRuntime {
         let mut degraded = false;
         // 查询文本直接来自消息正文（粘贴长文、长转发都可能超过查询上限），
         // 超长时按字符边界截断——超出部分对检索没有帮助，不该让这一轮回忆整批失败。
-        let memory_query = MemoryQuery::new_truncating(memory_scope, query, 16);
+        // Agenda only consumes importance ≥ 70, and must not hold
+        // `lock_memory_read` across an embedding HTTP call — that contention
+        // plus the 5-connection pool is why inbound observe_event timed out.
+        let memory_query = MemoryQuery::new_truncating(memory_scope, query, 16)
+            .with_min_importance(MEMORY_PROTECTED_IMPORTANCE)
+            .unwrap_or_else(|_| MemoryQuery::new_truncating(memory_scope, query, 16))
+            .with_lexical_only();
         let memories = services
             .memory
             .recall(&memory_query)
@@ -5686,8 +5937,12 @@ mod tests {
     }
 
     /// 记录 `recall` 被调了几次：用来钉住"入站路径每个 scope 只读一次 memory"。
+    ///
+    /// `hold` 挡住 worker 的 recall，好让入站热路径的测试在多线程 runtime 上
+    /// 断言"调用方返回时还没读过 memory"。不锁时（默认）行为与原来一样。
     struct CountingRecallStore {
         recalls: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Arc<std::sync::Mutex<()>>,
     }
 
     impl MemoryStore for CountingRecallStore {
@@ -5702,6 +5957,7 @@ mod tests {
         }
 
         fn recall<'a>(&'a self, _query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
+            let _blocked = self.hold.lock().unwrap_or_else(|lock| lock.into_inner());
             self.recalls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok(Vec::new()) })
@@ -5728,6 +5984,7 @@ mod tests {
             let context = MindContextServices::new(
                 Arc::new(CountingRecallStore {
                     recalls: Arc::clone(&recalls),
+                    hold: Arc::new(std::sync::Mutex::new(())),
                 }),
                 Arc::new(StatefulOpenLoopStore::default()),
                 Arc::new(EmptyGoalStore),
@@ -5749,6 +6006,71 @@ mod tests {
                 "resolve 阶段不该再读 memory（每个 scope 只该读一次）"
             );
         });
+    }
+
+    /// Inbound must not await recall. Settlement runs on the background
+    /// queue and still reads memory once per scope.
+    #[test]
+    fn inbound_observation_settles_in_the_background() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let store = Arc::new(InMemoryMindStore::new());
+            let services = MindServices::from_store(Arc::clone(&store));
+            let recalls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hold = Arc::new(std::sync::Mutex::new(()));
+            let context = MindContextServices::new(
+                Arc::new(CountingRecallStore {
+                    recalls: Arc::clone(&recalls),
+                    hold: Arc::clone(&hold),
+                }),
+                Arc::new(StatefulOpenLoopStore::default()),
+                Arc::new(EmptyGoalStore),
+            );
+            let runtime = Arc::new(
+                MindRuntime::new(services, active_config())
+                    .expect("valid active Mind runtime")
+                    .with_context_services(context),
+            );
+
+            let event = direct_message(
+                yunxi_core::PersonId::new(),
+                ConversationId::new(),
+                "我面试过了，结果还不错",
+            );
+            let blocked = hold.lock().unwrap_or_else(|lock| lock.into_inner());
+            runtime.observe_inbound(&event);
+            assert_eq!(
+                recalls.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "hot path must not recall"
+            );
+            drop(blocked);
+            runtime.flush_event_settles().await;
+            assert_eq!(
+                recalls.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "background settle still reads memory once per scope"
+            );
+        });
+    }
+
+    #[test]
+    fn event_settle_queue_keeps_the_latest_event_and_counts_coalesced() {
+        let conversation_id = ConversationId::new();
+        let person_id = yunxi_core::PersonId::new();
+        let first = direct_message(person_id, conversation_id, "第一句");
+        let second = direct_message(person_id, conversation_id, "第二句");
+        let first_id = first.id();
+        let second_id = second.id();
+        let mut pending = super::SettleQueueState::default();
+        assert_eq!(pending.push(conversation_id, first), 0);
+        assert_eq!(pending.push(conversation_id, second), 1);
+        let (id, job) = pending.take_next().expect("one coalesced job");
+        assert_eq!(id, conversation_id);
+        assert_eq!(job.coalesced, 1);
+        assert_eq!(job.event.id(), second_id);
+        assert_ne!(job.event.id(), first_id);
+        assert!(pending.take_next().is_none());
     }
 
     struct EmptyMemoryStore;
