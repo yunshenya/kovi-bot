@@ -150,7 +150,7 @@ pub use belief::{
 };
 pub use common::{
     MindInfluenceMode, MindReasonTag, MindScope, MindSource, MindValidationError, SCHEMA_VERSION,
-    normalized_key,
+    contains_structural_account_id, normalized_key,
 };
 pub use curiosity::{CuriosityId, CuriosityItem, CuriosityStatus};
 pub use decision::{MindDecisionProjection, MindDecisionReference};

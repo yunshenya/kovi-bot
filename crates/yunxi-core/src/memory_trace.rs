@@ -784,22 +784,6 @@ pub const fn consolidation_allows_narrative(kind: MemoryKind) -> bool {
     matches!(kind, MemoryKind::Emotion | MemoryKind::Conversation)
 }
 
-/// 叙述口吻的标记词。命中的是"她在讲自己的心路"，不是"她在陈述事实"。
-const NARRATIVE_MARKERS: [&str; 7] = [
-    "慢慢发现",
-    "渐渐",
-    "注意到",
-    "意识到",
-    "似乎",
-    "好像",
-    "感觉",
-];
-
-/// 相对时间的标记词。长期记忆里出现它们就意味着这句话会过期。
-const RELATIVE_TIME_MARKERS: [&str; 9] = [
-    "今天", "昨天", "明天", "今晚", "前天", "后天", "最近", "刚才", "上周",
-];
-
 /// 这条归纳结果能不能落库。
 ///
 /// 四道判据，全部确定性、全部可单测：
@@ -822,19 +806,10 @@ pub fn validate_consolidated_content(
     }
     // 引语里的"我"是别人说的话，不算她的叙述口吻——先把引号里的内容摘出去。
     let unquoted = strip_quoted(trimmed);
-    if !consolidation_allows_narrative(group.kind)
-        && (unquoted.contains('我')
-            || NARRATIVE_MARKERS
-                .iter()
-                .any(|marker| unquoted.contains(marker)))
-    {
+    // 第一人称代词是结构信号（谁在说话），不是词表意图。叙述口吻词与相对时间
+    // 词由巩固时的模型 rubric 判断；Core 这边失败中性 = 不因词面拒收。
+    if !consolidation_allows_narrative(group.kind) && unquoted.contains('我') {
         return Err(ConsolidationRejection::PersonaVoice);
-    }
-    if RELATIVE_TIME_MARKERS
-        .iter()
-        .any(|marker| unquoted.contains(marker))
-    {
-        return Err(ConsolidationRejection::RelativeTime);
     }
     let evidence = group
         .evidence
@@ -1996,9 +1971,10 @@ mod tests {
             validate_consolidated_content(&group, "我慢慢发现他压力大时会来找人"),
             Err(ConsolidationRejection::PersonaVoice)
         );
+        // 相对时间词不再由词表拦截；巩固模型应写绝对时间。失败中性 = 不因「最近」拒收。
         assert_eq!(
             validate_consolidated_content(&group, "他最近压力大时会来找人"),
-            Err(ConsolidationRejection::RelativeTime)
+            Ok(())
         );
         // 凭空补出来的具体事实：证据里没有这个名字。
         assert_eq!(

@@ -89,15 +89,10 @@ impl IntrinsicInferenceEngine for DeterministicIntrinsicEngine {
 
     fn infer_text<'a>(
         &'a self,
-        request: &'a TextInferenceRequest,
+        _request: &'a TextInferenceRequest,
     ) -> IntrinsicInferenceFuture<'a, IntrinsicInferenceOutput> {
-        let prompt = request.prompt.clone();
         Box::pin(async move {
-            let text = if prompt.contains("?") || prompt.contains('？') || prompt.contains('吗') {
-                "我先认真想想这个问题。"
-            } else {
-                "我收到啦。"
-            };
+            let text = "我收到啦。";
             Ok(IntrinsicInferenceOutput {
                 text: text.to_owned(),
                 generated_tokens: text.chars().count(),

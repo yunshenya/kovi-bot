@@ -327,19 +327,6 @@ impl QqCallConfig {
         self.farewell.trim()
     }
 
-    /// 通话中对方这句话是不是"要求挂断"。
-    pub fn is_hangup_request(&self, utterance: &str) -> bool {
-        let text = utterance.trim();
-        if text.is_empty() {
-            return false;
-        }
-        self.hangup_keywords
-            .iter()
-            .map(|keyword| keyword.trim())
-            .filter(|keyword| !keyword.is_empty())
-            .any(|keyword| text.contains(keyword))
-    }
-
     pub fn archive_to_memory(&self) -> bool {
         self.archive_to_memory
     }
@@ -700,19 +687,7 @@ mod tests {
                 .caller_allowlist_file()
                 .ends_with("allowed-callers.json")
         );
-        assert!(config.is_hangup_request("那我先挂了吧"));
-        assert!(!config.is_hangup_request("今天天气不错"));
-    }
-
-    #[test]
-    fn hangup_requests_are_matched_inside_normal_speech() {
-        let config = QqCallConfig::default();
-        assert!(config.is_hangup_request("好，挂了吧，拜拜"));
-        assert!(config.is_hangup_request("你先挂电话吧"));
-        assert!(config.is_hangup_request("不聊了，我去吃饭"));
-        assert!(!config.is_hangup_request(""));
-        assert!(!config.is_hangup_request("   "));
-        assert!(!config.is_hangup_request("我挂念你"));
+        assert!(!config.hangup_keywords().is_empty());
     }
 
     #[test]

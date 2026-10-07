@@ -712,6 +712,14 @@ pub(crate) async fn private_message_event_after_ingress(
         None,
         understanding.interpretation(),
     );
+    if understanding.future_event {
+        let label = understanding.future_event_label.as_str();
+        crate::yunxi::world_model::note_future_event(
+            crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
+            crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
+            (!label.is_empty()).then_some(label),
+        );
+    }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         stop_private_reply(user_id, ingress).await;

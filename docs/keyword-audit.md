@@ -1,6 +1,6 @@
 # 关键词 / 词面检测审计
 
-> **状态：** 现状 · 2026-10-07 · 全库词面检测站点台账；命令解析保留，其余改由模型或已有学习头判断。行号以写入时的 `main`（`716cd00e` 附近）为准。PR1（工具闸门簇）已在本仓库落地，其余 replace 见 §4。
+> **状态：** 现状 · 2026-10-07 · 全库词面检测站点台账；命令解析保留，其余改由模型或已有学习头判断。行号以写入时的 `main`（`716cd00e` 附近）为准。PR1（工具闸门）与 PR2（通话 / 出站元叙述 / Core 词面 / FutureEvent）已落地。Quiet-commitment 仍 handled-separately。
 
 **契约是代码。** 这份台账列出 `crates/` 与 `plugins/` 里每一处从硬编码词表、`.contains("…")`、中文短语正则或词面打分表**推断含义**的站点。它不是待办散文：每一行都有保留/替换判定，替换落点写在「拟替换」列。
 
@@ -34,7 +34,7 @@
 | handled-separately | 1 |
 | **合计** | **93** |
 
-本 PR（第一批）替换 **replace 中的工具闸门簇** 9 个生产站点（下表「本批」列 = PR1）。其余 replace 站点按 §4 分批。
+「本批」列：PR1 = 工具闸门簇（12 行 / 9 个生产站点）；PR2 = 其余 replace（25 行）。handled-separately 的 quiet-commitment 不在此列。
 
 ## 2. 全表
 
@@ -104,6 +104,7 @@
 | `plugins/model/src/yunxi/core_model.rs:6531` `reply_looks_complete` | 回复是否被截断 | structural | 保留 |
 | `plugins/model/src/yunxi/core_model.rs:1238` `intrinsic_output_is_unsafe` | 本体输出是否含协议泄漏 | protocol | 保留 |
 | `plugins/model/src/yunxi/core_model.rs:1503` `is_stage_direction_only` | 是否整段括号舞台指示 | structural | 保留 |
+| `crates/yunxi-core/src/mind/common.rs` `contains_structural_account_id` | 连续 11 位数字，或 17 位数字 + `X`（手机号 / 证件形态） | structural | **硬安全过滤，不是意图检测。** PR2 把「政治 / 你」等含义推断改成策略分类器，号码形态仍走这条正则。 |
 | `plugins/model/src/yunxi/core_model.rs:4134` `is_conflicting_core_protocol` | 用户是否在复述系统提示前缀 | protocol | 保留 |
 | `plugins/model/src/sticker_library.rs:28` | 文件扩展名 | structural | 保留 |
 | `plugins/model/src/admin/config_api.rs` `SECRET_KEY_HINTS` | 配置键名是否像密钥 | structural | 保留（键名，不是用户话） |
@@ -116,35 +117,35 @@
 | `plugins/model/src/yunxi/proactive.rs:301` `is_grounded_memory` | 记忆锚点长度/前缀 | structural | 保留 |
 | `plugins/model/src/sticker_memory.rs:1099` | 标签含「无法判断」则丢 | structural | 保留（输出校验） |
 
-### 2.6 其余 replace（后续 PR）
+### 2.6 其余 replace（PR2）
 
-| 文件:行（函数） | 它在判什么 | 判定 | 拟替换 |
-|---|---|---|---|
-| `plugins/model/src/config/qq_call.rs:331` `is_hangup_request` | 通话中「挂断/不聊了」 | replace | 短超时模型或并进语义 `wants_stop`；配置词表不作回退 |
-| `plugins/model/src/qq_call/session.rs:952` `wants_monologue` | 「不要停/一直说」 | replace | 语义字段或短超时；`[[继续]]` 仍是协议 |
-| `plugins/model/src/qq_call/session.rs:2205` `COMMITMENT_MARKERS` / `COMPLETION_MARKERS` | 口头声称已发送/已查询 | replace | 只信工具账本；可选短分类「声称 vs 证据」 |
-| `plugins/model/src/yunxi/world_model.rs:605` `derive_future_event_situation` | 「面试+明天」→ FutureEvent | replace | 语义 `topics` / 情境提案；失败中性 = 不建情境 |
-| `plugins/model/src/yunxi/mind_runtime.rs:4756` `global_state_text_rejection` | 立场文本是否涉 PII/政治等 | replace | 策略分类器，失败偏拒绝写入（安全中性） |
-| `plugins/model/src/yunxi/mind_runtime.rs:4804` `safe_scoped_question_text` | 主动提问是否安全 | replace | 同上 |
-| `plugins/model/src/yunxi/mind_runtime.rs:4829` `looks_like_question` | 文本是否问句 | replace | `speech_act` 或语义布尔；`?` 可留作结构 |
-| `plugins/model/src/yunxi/core_model.rs:4123` `looks_like_question` | 出站是否 AskQuestion | replace | 同上 |
-| `plugins/model/src/yunxi/core_model.rs:1274` `reply_text_leaks_internal_reasoning` | 出站是否在叙述内部决策 | replace | 已有 leak_scan；可选出站分类器 |
-| `plugins/model/src/yunxi/core_model.rs:1337` `reply_text_is_turn_abstention` | 「留空/不接话」元回复 | replace | Core 静默处置；去掉话术表 |
-| `plugins/model/src/yunxi/core_model.rs:1415` `first_person_turn_avoidance` | 「我就不接了」 | replace | 同上 |
-| `plugins/model/src/model/gag_commands.rs:143` `infer_kind` | `#记下` 正文是承诺/记仇/梗 | replace | 模型标 kind，或命令里显式种类；`#记下` 本身 keep |
-| `crates/yunxi-core/src/mind/relevance.rs:143` `explicit_stance` | 命题正/负立场词表 | replace | 宿主语义立场字段；Core 失败中性 = 无立场 |
-| `crates/yunxi-core/src/mind/relevance.rs:112` `explicitly_opposes` | 两句是否相反 | replace | 同上 |
-| `crates/yunxi-core/src/mind/common.rs:266` `looks_sensitive` | 敏感人属性 | replace | 策略分类器 |
-| `crates/yunxi-core/src/mind/decision.rs:62` | 入站是否与信念冲突 | replace | 语义对立，不是子串 |
-| `crates/yunxi-core/src/pre_decision.rs:223` 粒子表 | 「吗/什么/是不是」当问句 | replace | 宿主 `has_question` 或语义；标点 keep |
-| `crates/yunxi-core/src/pre_decision.rs:246` `text_calls_bot` | 名字回退 | replace | 只信 `addressed_to_agent`（结构点名仍 keep） |
-| `crates/yunxi-core/src/motivation/open_loop.rs:1031` | 入站是否在谈某条 open loop | replace | embedding / 语义话题；失败 0 |
-| `crates/yunxi-core/src/thought.rs:579` / `:635` | 念头联想 | replace | embedding；注释已写应由模型做 |
-| `crates/yunxi-core/src/memory_trace.rs:788` | 巩固记忆是否第一人称叙事 | replace | 巩固时的模型 rubric |
-| `crates/yunxi-core/src/memory_trace.rs:799` | 相对时间词 | replace | 绝对时间戳 |
-| `crates/yunxi-core/src/world_model/observation.rs:717` | 观察支持/反对命题 | replace | 语义蕴含 |
-| `crates/yunxi-core/src/model/intrinsic/completion.rs:18` `lexical_completion` | 合批完成度的问候/问句词表 | replace | 只留括号/标点结构；其余走已有完成度分类器。超时中性 = Incomplete 交模型 |
-| `crates/yunxi-core/src/model/intrinsic/generation.rs:96` | stub「吗/?」分支 | replace | 去掉词面分支 |
+| 文件:行（函数） | 它在判什么 | 判定 | 拟替换 | 本批 |
+|---|---|---|---|---|
+| `plugins/model/src/config/qq_call.rs` `is_hangup_request` | 通话中「挂断/不聊了」 | replace | 2s `call_utterance` JSON；`hangup_keywords` 仍在配置里给 config-reader，**不作回退** | PR2 |
+| `plugins/model/src/qq_call/session.rs` `wants_monologue` | 「不要停/一直说」 | replace | 同上 `monologue`；`[[继续]]` 仍是协议 | PR2 |
+| `plugins/model/src/qq_call/session.rs` `COMMITMENT_MARKERS` / `COMPLETION_MARKERS` | 口头声称已发送/已查询 | replace | 只信工具账本；`claimed_action` 等恒 `None` | PR2 |
+| `plugins/model/src/yunxi/world_model.rs` `derive_future_event_situation` | 「面试+明天」→ FutureEvent | replace | 并进 `semantic_understanding.future_event` + `future_event_label`；失败中性 = 不建情境 | PR2 |
+| `plugins/model/src/yunxi/mind_runtime.rs` `global_state_text_rejection` | 立场文本是否涉 PII/政治等 | replace | 号码形态走 `contains_structural_account_id`；含义走 `global_state_policy`（2s）。超时中性 = 放行 | PR2 |
+| `plugins/model/src/yunxi/mind_runtime.rs` `safe_scoped_question_text` | 主动提问是否安全 | replace | 写入路径走同一策略分类器；选择已有提问仍只拦号码形态 | PR2 |
+| `plugins/model/src/yunxi/mind_runtime.rs` `looks_like_question` | 文本是否问句 | replace | 只留 `?` / `？` | PR2 |
+| `plugins/model/src/yunxi/core_model.rs` `looks_like_question` | 出站是否 AskQuestion | replace | 只留 `?` / `？` | PR2 |
+| `plugins/model/src/yunxi/core_model.rs` `reply_text_leaks_internal_reasoning` | 出站是否在叙述内部决策 | replace | 同步只认整段括号舞台指示；`plan()` 走 `outbound_meta`（2s）。超时中性 = 当普通回复发 | PR2 |
+| `plugins/model/src/yunxi/core_model.rs` `reply_text_is_turn_abstention` | 「留空/不接话」元回复 | replace | 话术表删除；并进出站分类器 | PR2 |
+| `plugins/model/src/yunxi/core_model.rs` `first_person_turn_avoidance` | 「我就不接了」 | replace | 同上 | PR2 |
+| `plugins/model/src/model/gag_commands.rs` `infer_kind` | `#记下` 正文是承诺/记仇/梗 | replace | 只认命令里显式前缀 `承诺` / `记仇` / `梗`，否则 `Gag`；`#记下` 本身 keep | PR2 |
+| `crates/yunxi-core/src/mind/relevance.rs` `explicit_stance` | 命题正/负立场词表 | replace | 删除词表；Core 失败中性 = 无立场 | PR2 |
+| `crates/yunxi-core/src/mind/relevance.rs` `explicitly_opposes` | 两句是否相反 | replace | 恒 `false`（Core 不能调模型） | PR2 |
+| `crates/yunxi-core/src/mind/common.rs` `looks_sensitive` | 敏感人属性 | replace | 只转发结构号码检查；含义在宿主策略分类器 | PR2 |
+| `crates/yunxi-core/src/mind/decision.rs` | 入站是否与信念冲突 | replace | 走 `explicitly_opposes` → 失败中性无冲突 | PR2 |
+| `crates/yunxi-core/src/pre_decision.rs` 粒子表 | 「吗/什么/是不是」当问句 | replace | Core 只留标点；宿主 `understand.has_question` 无标点问句（不回写 pre_decision，失败中性 = 非问句） | PR2 |
+| `crates/yunxi-core/src/pre_decision.rs` `text_calls_bot` | 名字回退 | replace | 只信 `addressed_to_agent` | PR2 |
+| `crates/yunxi-core/src/motivation/open_loop.rs` | 入站是否在谈某条 open loop | replace | topical 恒 0；过期环仍可抬升 | PR2 |
+| `crates/yunxi-core/src/thought.rs` | 念头联想 | replace | 不从词面造 Association；`think_deeper` 空 | PR2 |
+| `crates/yunxi-core/src/memory_trace.rs` 叙事词 | 巩固记忆是否第一人称叙事 | replace | 只留代词「我」（结构）；叙述口吻词交给巩固模型 | PR2 |
+| `crates/yunxi-core/src/memory_trace.rs` 相对时间词 | 相对时间词 | replace | 词表删除；失败中性 = 不因词面拒收 | PR2 |
+| `crates/yunxi-core/src/world_model/observation.rs` | 观察支持/反对命题 | replace | 反对走 `explicitly_opposes` → 不再从「可靠/不可靠」猜 | PR2 |
+| `crates/yunxi-core/src/model/intrinsic/completion.rs` `lexical_completion` | 合批完成度的问候/问句词表 | replace | 只留括号/句末标点；其余走已有 MiniMind。超时 Incomplete | PR2 |
+| `crates/yunxi-core/src/model/intrinsic/generation.rs` | stub「吗/?」分支 | replace | 固定「我收到啦。」；无词面分支 | PR2 |
 
 ### 2.7 记忆索引（keep, flagged）
 
@@ -180,18 +181,31 @@
 
 关系证据判定仍是指向她时的独立 fire-and-forget（8s），本批不加。
 
-## 4. 后续批次（不在本 PR）
+## 4. PR2 做法
 
-1. **通话**：挂断词、独白词、口头「已查/已发」声称。
-2. **出站元叙述 / 安全词表**：内部决策话术、全局状态 PII 标记、gag kind。
-3. **Core 纯词面**：立场表、问句粒子、open-loop 话题、巩固记忆叙事词、`lexical_completion` 问候表。
-4. **世界模型 FutureEvent 关键词**。
+1. **通话**：每条对端话语一次 2s `call_utterance`（`hangup` / `monologue`）。超时全 false，不回退 `hangup_keywords`。口头「已发/已查」不再扫词，只看工具账本。
+2. **出站元叙述**：`plan()` 对整条正文一次 2s `outbound_meta`。超时当普通回复发。同步 sanitize 只拦整段括号舞台指示（结构）与协议标记。
+3. **全局状态 / 提问写入**：号码形态 `contains_structural_account_id`（硬过滤）。含义走 2s `global_state_policy`。超时放行，不回退「政治/你」词表。
+4. **FutureEvent / 问句 / 独白**：并进已有 `semantic_understanding`（`future_event`、`future_event_label`、`has_question`、`wants_continuous_speech`）。失败默认 false。通话独白仍用上面那次专用分类——电话路径不跑 `understand`。
+5. **Core**：不能调网关。立场/对立/open-loop topical/联想一律失败中性。`lexical_completion` 只留标点与未闭合结构。
+6. **gag kind**：`#记下 承诺 …` 这类显式前缀是指令；自然语言正文默认 `Gag`。
 
-Quiet-commitment 词表不在此列（handled-separately）。
+### 每条消息的模型调用与延迟（相对 PR1）
 
-## 5. 不在范围内
+| 路径 | 调用次数变化 | 延迟 |
+|---|---|---|
+| 可见回合 `understand`（FutureEvent / 问句） | **+0** | **+0**（字段并进同一次分类） |
+| 通话对端一句 | **+1** | 最多 **2s**（`call_utterance`） |
+| Core `plan()` 有可见正文 | **+1** | 最多 **2s**（`outbound_meta`） |
+| Mind 写入一条信念/偏好/兴趣/提问 | **+1** | 最多 **2s**（`global_state_policy`）；号码形态 0 次 |
+| 分类超时/解析失败 | 0 次有效闸门 | 中性：不挂断、当普通回复发、不建 FutureEvent、不拦写入（号码除外） |
 
+## 5. 不在范围内 / 仍未替换
+
+- Quiet-commitment 词表（handled-separately，PR #36）。
+- 记忆索引 STRPOS / trigram / 词袋（keep, flagged）。
 - 测试里对日志/提示词的 `assert!(s.contains("…"))`。
-- 配置键名、文件扩展名、协议信封。
+- 配置键名、文件扩展名、协议信封。`qq_call.hangup_keywords` 仍是配置字段，检测已不读它。
 - `INIT_LOCK`、数据库 schema 破坏性变更。
 - 固定模板回复（本仓库禁止新增）。
+- Core `pre_decision.has_question` 不回写宿主语义字段：理解在入站特征快照之后才完成；无标点问句失败中性 = 非问句。

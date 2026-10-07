@@ -1703,7 +1703,7 @@ fn inferred_sensitive_person_belief_is_rejected() {
         MindScope::Person {
             person_id: PersonId::new(),
         },
-        "这个人的政治倾向可能是某种立场",
+        "这个人的手机号是 13812345678",
         0.5,
         0.2,
         BeliefSource::Inference,

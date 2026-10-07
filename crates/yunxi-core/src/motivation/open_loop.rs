@@ -1029,11 +1029,9 @@ fn activation_of(
     tuning: OpenLoopTuning,
 ) -> Option<OpenLoopActivation> {
     let due = open_loop.due_at.is_some_and(|due_at| due_at <= now);
-    let topical = if current_text.trim().is_empty() {
-        0.0
-    } else {
-        crate::mind::lexical_relevance(open_loop.summary(), current_text).clamp(0.0, 1.0)
-    };
+    // 话题重合曾用词袋。那是意图检测。没有宿主 topicality 分数时为 0（中性）。
+    let topical = 0.0;
+    let _ = current_text;
     let age = now
         .signed_duration_since(open_loop.created_at())
         .to_std()
@@ -1681,7 +1679,7 @@ mod tests {
             .disposition
         };
 
-        // 昨天那件事，今天有人接上了话头：抬。哪怕只擦到一个词（"辞职"）。
+        // 昨天那件事已经等了很久：抬。话题词袋已撤，正文不再参与激活。
         let aged = loop_at(now - Duration::hours(20));
         assert_eq!(
             lifting(&aged, "辞职的手续办完了吗"),
@@ -1693,11 +1691,8 @@ mod tests {
             lifting(&fresh, "辞职的手续办完了吗"),
             AttentionDisposition::ObserveOnly
         );
-        // 还是那件旧事，但这一轮的话跟它毫无字面关系：不抬。
-        assert_eq!(
-            lifting(&aged, "今晚吃什么"),
-            AttentionDisposition::ObserveOnly
-        );
+        // 旧事只靠等待时长抬，跟这一轮说了什么无关。
+        assert_eq!(lifting(&aged, "今晚吃什么"), AttentionDisposition::Attend);
     }
 
     /// **一条被兑现的预期不会了结一件未结之事。**

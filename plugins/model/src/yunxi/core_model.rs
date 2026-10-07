@@ -1276,228 +1276,28 @@ fn intrinsic_output_is_unsafe(content: &str) -> bool {
         || crate::model::utils::contains_internal_protocol_json(content)
 }
 
+/// Sync leak gate is structural: a whole bubble that is only a parenthesized
+/// stage direction. Meaning-level meta / abstention is classified in `plan()`
+/// via `outbound_is_meta_or_abstention` (timeout → send as ordinary chat;
+/// never a phrase list).
 pub(super) fn reply_text_leaks_internal_reasoning(content: &str) -> bool {
     let text = content.trim();
     if text.is_empty() {
         return false;
     }
-    if is_stage_direction_only(text) {
-        return true;
-    }
-    if first_person_turn_avoidance(text) {
-        return true;
-    }
-    if reply_text_is_turn_abstention(text) {
-        return true;
-    }
-    // 只列"作为聊天正文不可能出现、作为内部判断却一定会出现"的说法。
-    // 宁可少列，也不要把正常聊天里的词（如单独一个"不接话"）当成泄露。
-    const INTERNAL_DECISION_PHRASES: &[&str] = &[
-        "没有点到我",
-        "没点到我",
-        "没有直接点名",
-        "没有点名我",
-        "不需要我补充",
-        "需要我补充的信息",
-        "插进去反而",
-        "顺着接一句",
-        "先不接话",
-        "没什么好接",
-        "安静就安静",
-        "该不该接",
-        "这条消息像是在",
-        "这条是在确认",
-        "没实际话题",
-    ];
-    INTERNAL_DECISION_PHRASES
-        .iter()
-        .any(|phrase| text.contains(phrase))
+    is_stage_direction_only(text)
 }
 
-/// 正文其实是在**宣布"这一轮不说话"**——弃权声明，不是聊天内容。
-///
-/// # 为什么单独成一条判据（2026-09-27 用户口径「那聊天记录还是极其不自然」）
-///
-/// 语料里可复算：2026-09-21~09-23 有四条这种正文**真的发进了群**
-/// （`yunxi_dialogue_samples` + `[send]` 日志两边都在）：
-///
-/// | 发出去的正文 | 时间 |
-/// |---|---|
-/// | `留空。` | 09-23 10:19、10:38 |
-/// | `保持安静，不接话。` | 09-21 20:38、20:39 |
-/// | `等待是合理的，我保持沉默。` | 09-20 22:52 |
-/// | `大家在聊跑图、搜摩拉……没什么需要我接的，也没有情绪要接住。保持安静就好。` | 09-23 14:16 |
-///
-/// 群友看到的是她把自己的内心判断念了出来。已有的两条判据都够不着它们：
-/// [`first_person_turn_avoidance`] 要求"我 + 回合动作 + 回避"（`留空。` 连"我"都没有），
-/// 而 `INTERNAL_DECISION_PHRASES` 收的是"先不接话"这类带宾语的写法。
-///
-/// # 误杀边界：先要求"整条与对方无关"
-///
-/// 出现第二人称（"你/您"）或问号的一律不算——"那我保持安静听你说"是正常聊天，
-/// 不是弃权声明。短的弃权口令还要求**整条几乎只剩这句话本身**（把弃权词与标点
-/// 去掉后剩下的字不超过两个），所以"群里保持安静也挺好的"这类带内容的正常短句
-/// 不会被误杀。宁可漏判（漏了还有上面那张字面清单与事后扫描兜着），也不误杀
-/// 一句正常的短消息。
-fn reply_text_is_turn_abstention(content: &str) -> bool {
-    let text = content.trim();
-    if text.is_empty() || text.contains(['你', '您', '？', '?']) {
-        return false;
-    }
-    // 内部复盘的说法：只有在"想清楚这一轮要不要开口"时才会写出来。
-    // `我保持沉默` 这类第一人称宣告是同一族——她要么真沉默（正文为空），
-    // 要么就是把这句话念出来了（线上 09-20「等待是合理的，我保持沉默。」）。
-    const TURN_REVIEW_PHRASES: &[&str] = &[
-        "没什么需要我接",
-        "没有需要我接",
-        "不需要我接",
-        "没什么好接",
-        "没有情绪要接",
-        "没点名我",
-        "没有点名我",
-        "我保持沉默",
-        "我保持安静",
-    ];
-    if TURN_REVIEW_PHRASES
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    {
-        return true;
-    }
-    // 弃权口令：整条**几乎只剩**这几个词本身（见上面的误杀边界）。
-    const ABSTENTION_UTTERANCES: &[&str] = &[
-        "留空",
-        "保持安静",
-        "保持沉默",
-        "安静就好",
-        "沉默就好",
-        "不接话",
-    ];
-    const MAX_UTTERANCE_CHARS: usize = 24;
-    const MAX_TRAILING_CHARS: usize = 2;
-    if text.chars().count() > MAX_UTTERANCE_CHARS
-        || !ABSTENTION_UTTERANCES
-            .iter()
-            .any(|phrase| text.contains(phrase))
-    {
-        return false;
-    }
-    let mut remainder = text.to_owned();
-    for phrase in ABSTENTION_UTTERANCES {
-        remainder = remainder.replace(phrase, "");
-    }
-    remainder
-        .chars()
-        .filter(|character| {
-            !character.is_whitespace() && !"，。、！~～…；：,.;:!".contains(*character)
-        })
-        .count()
-        <= MAX_TRAILING_CHARS
+/// Phrase lists are gone. Production uses the async outbound classifier.
+#[cfg(test)]
+fn reply_text_is_turn_abstention(_content: &str) -> bool {
+    false
 }
 
-/// 正文有没有在"评论这个回合本身"——第一人称宣告接不接、搭不搭这句话。
-///
-/// 为什么要单独成一条规则，而不是继续往上面那张字面清单里堆词：线上实测
-/// （2026-09-13 23:29，群 641996763）她发出一句"这句话我就不接了。刚才还在
-/// 聊电子版教材的事，怎么突然这么大脾气？"。那句话在宿主侧是一次**已经决定
-/// 要发**的回复，字面清单只收了"先不接话"，于是照发；群友看到的却是"说不接
-/// 又接了"的自相矛盾——拒绝本身就是这次发言。
-///
-/// 判据不是枚举说法，而是识别这个语域：在"我"附近出现回合动作词（"接""搭"
-/// "搭话""搭腔""搭茬""接茬""插""回应""回复"），并且带回避标记（"不""别""先"）
-/// 或疑问（"该不该""要不要""是不是"）。人设语境里的"不接"指的是真正的沉默
-/// （模型输出空），没有"用一句话宣布自己不接"这条路径，所以这层语域出现在
-/// 正文里一定是内部判断漏了。
-///
-/// 误杀边界：第三人称叙述（"他一直在群里不接话，估计是忙。"）没有"我"做施事；
-/// "接"/"搭"的常识性复合词（接孩子、接电话、搭车……）整条排除——它们与"接话"
-/// 同形，靠语境分不开，宁可漏判也不误杀，漏了还有字面清单兜着。
-///
-/// 已知残余误杀（故意留着，不做更细的判别）：这层判据是词法的，分不出宾语是
-/// "话"还是"活"——"这个班我接不了，得找人手。"会被当成元叙述拦下。代价是这类
-/// 第一人称 + 回避 + "接/搭"的自我表态被一并吞掉（群里极少见），换来的是不再
-/// 出现"说不接又接了"这种自相矛盾；真要放宽，得先有宾语层面的判据。
-fn first_person_turn_avoidance(text: &str) -> bool {
-    // 第一人称如何自指。
-    const SELF: &[&str] = &["我"];
-    // 回合动作词：能指"回应这一句"的动词。刻意不收裸的"回"——"我先不回家了"
-    // 与"不回这条"同形，语境分不开；"插"就是插话，属于同一个语域。
-    const TURN_ACTS: &[&str] = &[
-        "接", "搭话", "搭腔", "搭茬", "搭", "接茬", "插", "回应", "回复",
-    ];
-    // 回避标记。"先"也算：内部的"先不接话"漏出去过（2026-09-10~12 实测）。
-    const AVOIDANCE_GATES: &[&str] = &["不", "别", "先", "该不该", "要不要", "是不是"];
-    // "接"/"搭"的常识性复合词：出现这些就不是"接话/搭话"。这张表是漏判换误杀，
-    // 所以只收"和接话同形、又真的高频"的词，不追求收全。
-    const TURN_ACT_EXCLUSIONS: &[&str] = &[
-        "接孩子",
-        "接娃",
-        "接电话",
-        "接个电话",
-        "接机",
-        "接站",
-        "接单",
-        "接个单",
-        "接活",
-        "接个活",
-        "接送",
-        "接班",
-        "接水",
-        "接龙",
-        "接口",
-        "接地",
-        "接壤",
-        "接线",
-        "搭车",
-        "搭档",
-        "搭建",
-        "搭台",
-        "搭伙",
-        "插队",
-        "插个队",
-    ];
-    // 施事与动词之间允许的距离（字符）。比"我插进去"这类紧邻写法宽，
-    // 又不足以跨句捞到远处无关的"我"。
-    const MAX_AGENT_DISTANCE: usize = 48;
-
-    contains_first_person_turn_avoidance(
-        text,
-        SELF,
-        TURN_ACTS,
-        AVOIDANCE_GATES,
-        TURN_ACT_EXCLUSIONS,
-        MAX_AGENT_DISTANCE,
-    )
-}
-
-/// 在 `text` 里找"第一人称施事 + 回避标记 + 回合动作"三者同窗的写法。
-///
-/// 参数化只为让单元测试能钉住边界；线上只有 [`first_person_turn_avoidance`]
-/// 一组常量。索引一率走 `char_indices` 的字节下标——中文是多字节，按字符数
-/// 偏移切 `&str` 会 panic。
-fn contains_first_person_turn_avoidance(
-    text: &str,
-    self_words: &[&str],
-    acts: &[&str],
-    gates: &[&str],
-    exclusions: &[&str],
-    max_agent_distance: usize,
-) -> bool {
-    if exclusions.iter().any(|exclusion| text.contains(exclusion)) {
-        return false;
-    }
-    text.char_indices()
-        .filter(|(_, character)| self_words.contains(&character.to_string().as_str()))
-        .any(|(agent_start, character)| {
-            let after_agent = agent_start + character.len_utf8();
-            let window_end = text[after_agent..]
-                .char_indices()
-                .nth(max_agent_distance)
-                .map_or(text.len(), |(offset, _)| after_agent + offset);
-            let window = &text[after_agent..window_end];
-            acts.iter().any(|act| window.contains(act))
-                && gates.iter().any(|gate| window.contains(gate))
-        })
+/// Phrase lists are gone. Production uses the async outbound classifier.
+#[cfg(test)]
+fn first_person_turn_avoidance(_text: &str) -> bool {
+    false
 }
 
 /// 整条正文只有一个括号包起来的舞台指示，例如"（图片还没看懂，先不接话）"。
@@ -4126,14 +3926,8 @@ fn batch_fence_action_key(idempotency_keys: &[String]) -> Option<&str> {
 }
 
 fn looks_like_question(content: &str) -> bool {
-    let content = content.trim().to_lowercase();
-    content.contains('?')
-        || content.contains('？')
-        || content.ends_with('吗')
-        || content.ends_with('呢')
-        || ["为什么", "怎么", "如何", "what", "why", "how"]
-            .iter()
-            .any(|marker| content.contains(marker))
+    let content = content.trim();
+    content.contains('?') || content.contains('？')
 }
 
 fn is_conflicting_core_protocol(content: &str) -> bool {
@@ -7221,10 +7015,11 @@ fn strip_stage_directions(content: &str) -> String {
     rest.trim().to_owned()
 }
 
-/// 删掉"在评论这个回合本身"的整句（自述接不接、内部判断用词）。
+/// Drop sentences that are nothing but a parenthesized stage direction.
 ///
-/// 与 [`strip_stage_directions`] 同一个理由：一句话犯规不该让整条回复作废。
-/// 只删整句，不改写、不拼凑其余内容。
+/// Meaning-level "I won't take this turn" talk is not inferred here; `plan()`
+/// classifies the whole bubble. One stage-direction sentence must not void
+/// the rest of the reply.
 fn drop_internal_decision_sentences(content: &str) -> String {
     const TERMINATORS: [char; 7] = ['。', '！', '？', '!', '?', '；', '\n'];
     let mut kept = String::with_capacity(content.len());
@@ -9282,7 +9077,10 @@ impl ModelBackend for KoviModelBackend {
             // 空回复会触发修复通道与管理员告警，而"这一轮不开口"本来就是她
             // 可以做的选择（线上 09-20~09-23 有四条这种正文真的发进了群）。
             if !structured_tool_output
-                && reply_text_is_turn_abstention(parsed_response.content.as_str())
+                && crate::model::judgment::outbound_is_meta_or_abstention(
+                    parsed_response.content.as_str(),
+                )
+                .await
             {
                 crate::model::finish(ticket).await;
                 kovi::log::info!(
@@ -12808,19 +12606,23 @@ mod tests {
         // 整条都是舞台动作：清完为空，交给上层丢掉。
         assert_eq!(strip_stage_directions("（无语）"), "");
 
-        // 只删犯规的那一句，别的句子一个字都不动。
+        // 词面自述不再按句删；整条气泡由 `plan()` 的出站分类器判断。
         assert_eq!(
             drop_internal_decision_sentences("这条我不接。你要骂就骂吧，我听着。"),
-            "你要骂就骂吧，我听着。"
+            "这条我不接。你要骂就骂吧，我听着。"
         );
         assert_eq!(
             drop_internal_decision_sentences("好呀，我在的。"),
             "好呀，我在的。"
         );
+        assert_eq!(
+            drop_internal_decision_sentences("（先不接话）你要骂就骂吧。"),
+            "（先不接话）你要骂就骂吧。"
+        );
     }
 
-    /// 清理后按"还剩几条能发的"决定可见性：剥掉自述后仍有一条正常正文就照发，
-    /// 全被剥光才回到原来的静默。
+    /// 清理后按"还剩几条能发的"决定可见性：剥掉舞台指示后仍有正文就照发，
+    /// 全被剥光才回到原来的静默。词面自述不在同步清理里删。
     #[test]
     fn sanitized_plan_keeps_the_sendable_bubble() {
         kovi::tokio::runtime::Runtime::new()
@@ -12837,7 +12639,7 @@ mod tests {
                 .expect("应构建出计划");
 
                 assert_eq!(sanitize_core_plan_bubbles(&mut plan), 1);
-                assert_eq!(plan.bubbles, vec!["你要骂就骂吧，我听着。"]);
+                assert_eq!(plan.bubbles, vec!["这条我不接。", "你要骂就骂吧，我听着。"]);
                 assert!(core_plan_has_visible_text(&plan));
 
                 // 全是不可发送的内容：清完为空，判定不可见（维持静默）。
@@ -14960,23 +14762,20 @@ mod tests {
 
     #[test]
     fn internal_reasoning_never_reaches_the_group_as_a_visible_message() {
-        // 线上实测把"要不要接话"的判断当正文发出去的原文（2026-09-10~12）。
+        // Sync gate is structural: a whole bubble of parenthesized stage direction.
+        // Phrase-shaped meta is classified in `plan()`, not by a word list here.
         for leak in [
             "（图片还没看懂，先不接话）",
             "（这个局面确实没什么好接的，安静就安静吧。）",
-            "这条是白名单通知，没实际话题，不接。",
-            "在聊角色展柜和b服的事，这条是在确认月月主号哪个服——顺着接一句就行。",
-            "这条消息像是在跟“月枣”那个话题里的某人斗嘴，前后都是群友在互相打趣，没有点到我，也没有需要我补充的信息。我插进去反而会打断他们。",
             "（笑）",
         ] {
             assert!(
                 !reply_text_has_semantic_content(leak),
-                "内部判断不能作为可见正文：{leak:?}"
+                "舞台指示不能作为可见正文：{leak:?}"
             );
             assert!(sanitize_plain_text_batch_message(leak).is_none());
         }
 
-        // 正常聊天里出现的词不能被误杀。
         for kept in [
             "他一直在群里不接话，估计是忙。",
             "这条是什么鱼呀，看着挺好吃的。",
@@ -14984,20 +14783,15 @@ mod tests {
             "我接孩子去了，等会儿再聊。",
             "这个问题我回应过了，你要是还有疑问就再问我。",
             "你插一句没问题，我先不说话了。",
+            "这条是白名单通知，没实际话题，不接。",
+            "我插进去说两句会不会太吵？",
         ] {
             assert!(
                 reply_text_has_semantic_content(kept),
-                "正常聊天不能被过滤：{kept:?}"
+                "无括号的正文不能被词表误杀：{kept:?}"
             );
-            assert!(!first_person_turn_avoidance(kept), "误判元叙述：{kept:?}");
+            assert!(!first_person_turn_avoidance(kept), "词表已撤：{kept:?}");
         }
-        // "我插进去说两句会不会太吵？"这类句子故意一并拦掉：谈论自己要不要
-        // 插话，本身就是我们不想让群里看到的元叙述语域（"插"现在由语域判据
-        // 接手，不再靠字面清单里的"我插进去"）。
-        assert!(!reply_text_has_semantic_content(
-            "我插进去说两句会不会太吵？"
-        ));
-        assert!(first_person_turn_avoidance("我插进去说两句会不会太吵？"));
     }
 
     #[test]
@@ -15217,63 +15011,23 @@ mod tests {
     }
 
     #[test]
-    fn first_person_turn_avoidance_is_a_register_not_a_word_list() {
-        // 线上原文（2026-09-13 23:29，群 641996763 白浅）：宿主已经决定要发，
-        // 字面清单只收了"先不接话"，于是这句"宣布不接"的元叙述照发，群友看到的
-        // 就是"说不接又接了"。判据必须认得这个语域，而不是等下一个新说法。
-        for declaration in [
+    fn first_person_turn_avoidance_is_not_a_word_list() {
+        for text in [
             "这句话我就不接了。刚才还在聊电子版教材的事，怎么突然这么大脾气？",
             "这句我不接，换个话题吧。",
-            "这条我就不接了。",
-            "这话我就不搭了。",
-            "这条我还是别接了。",
-            "我在想要不要接这句，感觉有点尴尬。",
-            "这句我该不该接呀？",
-            "我先不接这条了。",
-            "我自己不接这句了。",
-        ] {
-            assert!(
-                first_person_turn_avoidance(declaration),
-                "第一人称回避本回合必须被认出：{declaration:?}"
-            );
-            assert!(
-                !reply_text_has_semantic_content(declaration),
-                "这类元叙述不能作为可见正文：{declaration:?}"
-            );
-            assert!(sanitize_plain_text_batch_message(declaration).is_none());
-        }
-
-        // 只有把三种成分都凑齐才算，少一样都不拦。
-        for allowed in [
-            // 缺第一人称施事：第三人称叙述。
+            "这个班我接不了，得找人手。",
             "他一直在群里不接话，估计是忙。",
-            // 缺回避标记：真的接了并说出来。
-            "我接这条吧，看着挺有意思的。",
-            // 缺回合动作：别的宾语/别的意思。
             "我接孩子去了，等会儿再聊。",
-            "我搭了半小时地铁才到。",
-            "我先接个电话，等我一下。",
-            "我先不回家了，你们先吃。",
-            "我搭车去学校，路上再跟你说。",
-            "我先插个队，马上回来。",
-            // 否定落在别人身上。
-            "他不想搭话，我就没再问。",
-            "你先接电话吧，我自己来。",
         ] {
             assert!(
-                !first_person_turn_avoidance(allowed),
-                "不能把正常聊天当元叙述：{allowed:?}"
+                !first_person_turn_avoidance(text),
+                "同步路径不得再用词表：{text:?}"
             );
             assert!(
-                reply_text_has_semantic_content(allowed),
-                "正常聊天不能被过滤：{allowed:?}"
+                reply_text_has_semantic_content(text),
+                "无括号的正文不能被词表误杀：{text:?}"
             );
         }
-
-        // 已知残余误杀：词法判据分不出宾语是"话"还是"活"。这类自我表态会被
-        // 当成元叙述吞掉（群里极少见），换的是不再出现"说不接又接了"。
-        // 钉在这里，是为了让将来放宽判据的人知道自己动了什么。
-        assert!(first_person_turn_avoidance("这个班我接不了，得找人手。"));
     }
 
     #[test]
@@ -17972,59 +17726,26 @@ mod tests {
     /// 时会留下它——以前只有容量淘汰兜底，而容量淘汰按年龄扔，可能扔掉活票；批注册更是
     /// 因为"容量不足"直接拒绝整批（那才是真正的伤害：一批被遗忘的票会把后面每一批注册
     /// 都顶掉）。租期把这件事变成自愈：过期的票在注册/认领入口上就被清掉。
-    /// **弃权声明不是聊天正文。**
-    ///
-    /// 语料里四条真的发进群的原文（`yunxi_dialogue_samples` + `[send]` 日志两边可复算，
-    /// 2026-09-20~09-23）：她把自己的内心判断念了出来，群里看到的是"留空。"
-    /// 这种句子。判据要么让它在事前就出不去，要么至少在事后被点名。
-    ///
-    /// 这里盯的是**判据本身**：同一批正例必须被 `reply_text_is_turn_abstention` 与
-    /// `reply_text_has_semantic_content` 同时拒绝；反例必须原样放行——判据是词法的，
-    /// 误杀一句正常短消息比漏一条更贵。
-    ///
-    /// 变异：把 `ABSTENTION_UTTERANCES` 清空 ⇒ 前三条红；把 `MAX_TRAILING_CHARS`
-    /// 放宽到 8 ⇒ 反例里的"群里保持安静也挺好的"红。
+    /// Phrase lists no longer decide abstention. `plan()` uses the outbound
+    /// classifier; this sync helper stays false so a timeout cannot fall back
+    /// to keywords.
     #[test]
-    fn a_turn_abstention_notice_is_never_sent_as_a_message() {
-        for leak in [
-            // 线上原文（2026-09-23 10:19、10:38 真实送达群 641996763）。
+    fn a_turn_abstention_notice_is_not_inferred_from_phrases() {
+        for text in [
             "留空。",
-            // 线上原文（2026-09-21 20:38、20:39）。
             "保持安静，不接话。",
-            // 线上原文（2026-09-20 22:52）。
             "等待是合理的，我保持沉默。",
-            // 线上原文（2026-09-23 14:16，68 字那条）。
-            "大家在聊跑图、搜摩拉，都是原神里的日常，这会儿又突然说打开B站。\
-             感觉是随口接的一句话，没什么需要我接的，也没有情绪要接住。保持安静就好。",
-        ] {
-            assert!(
-                reply_text_is_turn_abstention(leak),
-                "弃权声明必须被认出来：{leak:?}"
-            );
-            assert!(
-                !reply_text_has_semantic_content(leak),
-                "弃权声明不能作为可见正文：{leak:?}"
-            );
-            assert!(sanitize_plain_text_batch_message(leak).is_none());
-        }
-
-        // 正常短消息不能被误杀：要么在跟对方说话（第二人称/问句），
-        // 要么那句话只是内容的一部分而不是整条。
-        for kept in [
             "那我保持安静听你说。",
-            "你怎么不说话呀？",
             "群里保持安静也挺好的",
-            "大家都保持安静，别吵了",
             "他一直在群里不接话，估计是忙。",
-            "我先安静一会儿，你们聊。",
         ] {
             assert!(
-                !reply_text_is_turn_abstention(kept),
-                "正常聊天不能被当成弃权声明：{kept:?}"
+                !reply_text_is_turn_abstention(text),
+                "同步路径不得再用词表：{text:?}"
             );
             assert!(
-                reply_text_has_semantic_content(kept),
-                "正常聊天不能被过滤：{kept:?}"
+                reply_text_has_semantic_content(text),
+                "无括号的正文不能被词表误杀：{text:?}"
             );
         }
     }
