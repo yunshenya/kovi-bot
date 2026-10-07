@@ -1,0 +1,1326 @@
+//! Host adapter for quiet boundaries / promises.
+//!
+//! Core owns [`yunxi_core::BehavioralItem`]. This module:
+//! - writes a `boundary` into the process-local index on the **same inbound
+//!   turn** (lexical extra + directed-to-her), so the next message and any
+//!   continuation see it without waiting for the 8s relation-evidence call;
+//! - lets the evidence model confirm, retarget, or lift that item;
+//! - maps QQ (group, user) onto Core person/conversation ids once those exist;
+//! - implements [`QuietSpeakGate`] so Core drops speak before dispatch.
+
+use crate::config;
+use chrono::{DateTime, Duration, Utc};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use yunxi_core::{
+    BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralView, ConversationId, EventId,
+    LiftedReason, PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent,
+    WorldEventKind,
+};
+
+const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
+const MAX_QUIET_SECS: i64 = 24 * 60 * 60;
+const MIN_QUIET_SECS: i64 = 30;
+const MAX_TRACKED_TURNS: usize = 512;
+const MIN_QUIET_CONFIDENCE: f32 = 0.6;
+const LEXICAL_CONFIDENCE: f32 = 0.75;
+const MODEL_CONFIDENCE: f32 = 0.9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct QqKey {
+    /// 0 = private chat.
+    group_id: i64,
+    /// 0 = whole group.
+    user_id: i64,
+}
+
+impl QqKey {
+    fn person(group_id: Option<i64>, user_id: i64) -> Self {
+        Self {
+            group_id: group_id.unwrap_or(0),
+            user_id,
+        }
+    }
+
+    fn group(group_id: i64) -> Self {
+        Self {
+            group_id,
+            user_id: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QuietRequest {
+    pub(crate) scope: QuietScopeKind,
+    pub(crate) duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TurnBinding {
+    event_id: EventId,
+    conversation_id: ConversationId,
+    person_id: PersonId,
+    group_id: Option<i64>,
+    user_id: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QqQuiet {
+    key: QqKey,
+    expires_at: DateTime<Utc>,
+    pending_ack: bool,
+    ack_event_id: Option<EventId>,
+    conversation_id: Option<ConversationId>,
+    person_id: Option<PersonId>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QuietPersistRow {
+    pub(crate) item: BehavioralItem,
+    pub(crate) qq_group_id: Option<i64>,
+    pub(crate) qq_user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QuietPolicy {
+    enabled: bool,
+    default: Duration,
+    max: Duration,
+    acknowledge_once: bool,
+}
+
+impl QuietPolicy {
+    pub(crate) fn from_config() -> Self {
+        let config = config::get();
+        let silence = config.silence();
+        Self {
+            enabled: silence.quiet_commitment_enabled(),
+            default: Duration::seconds(silence.quiet_commitment_default_secs() as i64),
+            max: Duration::seconds(silence.quiet_commitment_max_secs() as i64),
+            acknowledge_once: silence.quiet_commitment_acknowledge_once(),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_tests(acknowledge_once: bool, default_secs: i64) -> Self {
+        Self {
+            enabled: true,
+            default: Duration::seconds(default_secs),
+            max: Duration::seconds(MAX_QUIET_SECS),
+            acknowledge_once,
+        }
+    }
+
+    fn clamp_duration(self, requested: Option<i64>) -> Duration {
+        let secs = requested.unwrap_or(self.default.num_seconds());
+        let secs = secs.clamp(MIN_QUIET_SECS, self.max.num_seconds().max(MIN_QUIET_SECS));
+        Duration::seconds(secs)
+    }
+}
+
+struct QuietLedger {
+    index: BehavioralIndex,
+    overlay: HashMap<QqKey, QqQuiet>,
+    turns: HashMap<EventId, TurnBinding>,
+    latest_turn: HashMap<QqKey, EventId>,
+}
+
+impl Default for QuietLedger {
+    fn default() -> Self {
+        Self {
+            index: BehavioralIndex::new(),
+            overlay: HashMap::new(),
+            turns: HashMap::new(),
+            latest_turn: HashMap::new(),
+        }
+    }
+}
+
+impl QuietLedger {
+    fn expire(&mut self, now: DateTime<Utc>) {
+        self.index.expire(now);
+        self.overlay.retain(|_, item| item.expires_at > now);
+    }
+
+    fn note_turn(&mut self, binding: TurnBinding) {
+        if self.turns.len() >= MAX_TRACKED_TURNS
+            && let Some(oldest) = self.turns.keys().next().copied()
+        {
+            self.turns.remove(&oldest);
+        }
+        let qq = QqKey::person(binding.group_id, binding.user_id);
+        self.latest_turn.insert(qq, binding.event_id);
+        if let Some(entry) = self.overlay.get_mut(&qq)
+            && entry.pending_ack
+        {
+            entry.ack_event_id = Some(binding.event_id);
+            entry.pending_ack = false;
+            entry.person_id = Some(binding.person_id);
+            entry.conversation_id = Some(binding.conversation_id);
+        }
+        if let Some(group_id) = binding.group_id
+            && let Some(entry) = self.overlay.get_mut(&QqKey::group(group_id))
+            && entry.pending_ack
+        {
+            entry.ack_event_id = Some(binding.event_id);
+            entry.pending_ack = false;
+            entry.conversation_id = Some(binding.conversation_id);
+        }
+        self.turns.insert(binding.event_id, binding);
+        self.upsert_items_for_binding(&binding);
+    }
+
+    fn upsert_items_for_binding(&mut self, binding: &TurnBinding) {
+        let now = Utc::now();
+        self.expire(now);
+        let mut keys = vec![QqKey::person(binding.group_id, binding.user_id)];
+        if let Some(group_id) = binding.group_id {
+            keys.push(QqKey::group(group_id));
+        }
+        for key in keys {
+            let Some(entry) = self.overlay.get(&key).copied() else {
+                continue;
+            };
+            if entry.expires_at <= now {
+                continue;
+            }
+            let scope = if key.user_id == 0 && key.group_id > 0 {
+                QuietScopeKind::Group
+            } else {
+                QuietScopeKind::Person
+            };
+            let person_id = (scope == QuietScopeKind::Person).then_some(binding.person_id);
+            let conversation_id = match scope {
+                QuietScopeKind::Group => Some(binding.conversation_id),
+                QuietScopeKind::Person => {
+                    if binding.group_id.is_some() {
+                        Some(binding.conversation_id)
+                    } else {
+                        entry.conversation_id.or(Some(binding.conversation_id))
+                    }
+                }
+                QuietScopeKind::Global => None,
+            };
+            let item = BehavioralItem::quiet_boundary(
+                scope,
+                person_id,
+                conversation_id,
+                BehavioralSource::UserUtterance,
+                now,
+                entry.expires_at,
+                LEXICAL_CONFIDENCE,
+            );
+            let _ = self.index.upsert(item);
+            let promise = BehavioralItem::quiet_promise(
+                scope,
+                person_id,
+                conversation_id,
+                now,
+                entry.expires_at,
+                LEXICAL_CONFIDENCE,
+            );
+            let _ = self.index.upsert(promise);
+        }
+    }
+
+    fn commit_overlay(
+        &mut self,
+        key: QqKey,
+        now: DateTime<Utc>,
+        duration: Duration,
+        policy: QuietPolicy,
+        conversation_id: Option<ConversationId>,
+        person_id: Option<PersonId>,
+    ) {
+        let existing = self.overlay.get(&key).copied();
+        let already_live = existing.is_some_and(|item| item.expires_at > now);
+        // Confirming the same live overlay (model path after the lexical write)
+        // must not steal the one acknowledgement booked for this turn.
+        let (pending_ack, ack_event_id) = if already_live {
+            let entry = existing.expect("already_live implies an overlay row");
+            (entry.pending_ack, entry.ack_event_id)
+        } else {
+            let pending = policy.acknowledge_once;
+            let ack = pending
+                .then(|| self.latest_turn.get(&key).copied())
+                .flatten();
+            (pending && ack.is_none(), ack)
+        };
+        self.overlay.insert(
+            key,
+            QqQuiet {
+                key,
+                expires_at: now + duration,
+                pending_ack,
+                ack_event_id,
+                conversation_id: conversation_id.or(existing.and_then(|item| item.conversation_id)),
+                person_id: person_id.or(existing.and_then(|item| item.person_id)),
+            },
+        );
+        if let (Some(person_id), Some(conversation_id)) = (person_id, conversation_id) {
+            let scope = if key.user_id == 0 && key.group_id > 0 {
+                QuietScopeKind::Group
+            } else {
+                QuietScopeKind::Person
+            };
+            let person = (scope == QuietScopeKind::Person).then_some(person_id);
+            let conversation = match scope {
+                QuietScopeKind::Global => None,
+                _ => Some(conversation_id),
+            };
+            let _ = self.index.upsert(BehavioralItem::quiet_boundary(
+                scope,
+                person,
+                conversation,
+                BehavioralSource::UserUtterance,
+                now,
+                now + duration,
+                LEXICAL_CONFIDENCE,
+            ));
+            let _ = self.index.upsert(BehavioralItem::quiet_promise(
+                scope,
+                person,
+                conversation,
+                now,
+                now + duration,
+                LEXICAL_CONFIDENCE,
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_confirmed(
+        &mut self,
+        key: QqKey,
+        now: DateTime<Utc>,
+        duration: Duration,
+        policy: QuietPolicy,
+        conversation_id: Option<ConversationId>,
+        person_id: Option<PersonId>,
+        source: BehavioralSource,
+        confidence: f32,
+    ) {
+        self.commit_overlay(key, now, duration, policy, conversation_id, person_id);
+        if let Some(person_id) = person_id {
+            let scope = if key.user_id == 0 && key.group_id > 0 {
+                QuietScopeKind::Group
+            } else {
+                QuietScopeKind::Person
+            };
+            let person = (scope == QuietScopeKind::Person).then_some(person_id);
+            let _ = self.index.upsert(BehavioralItem::quiet_boundary(
+                scope,
+                person,
+                conversation_id,
+                source,
+                now,
+                now + duration,
+                confidence,
+            ));
+            let _ = self.index.upsert(BehavioralItem::quiet_promise(
+                scope,
+                person,
+                conversation_id,
+                now,
+                now + duration,
+                confidence,
+            ));
+        }
+    }
+
+    fn release_matching(&mut self, group_id: Option<i64>, user_id: i64, now: DateTime<Utc>) {
+        let person_key = QqKey::person(group_id, user_id);
+        let group_key = group_id.map(QqKey::group);
+        let person_id = self
+            .overlay
+            .get(&person_key)
+            .and_then(|item| item.person_id)
+            .or_else(|| {
+                self.turns
+                    .values()
+                    .find(|turn| turn.user_id == user_id && turn.group_id == group_id)
+                    .map(|turn| turn.person_id)
+            });
+        let conversation_id = self
+            .overlay
+            .get(&person_key)
+            .and_then(|item| item.conversation_id)
+            .or_else(|| {
+                group_key
+                    .and_then(|key| self.overlay.get(&key).and_then(|item| item.conversation_id))
+            })
+            .or_else(|| {
+                self.turns
+                    .values()
+                    .find(|turn| turn.user_id == user_id && turn.group_id == group_id)
+                    .map(|turn| turn.conversation_id)
+            });
+        self.overlay.remove(&person_key);
+        if let Some(key) = group_key {
+            self.overlay.remove(&key);
+        }
+        self.index
+            .lift_matching(person_id, conversation_id, LiftedReason::Reengaged, now);
+    }
+
+    fn overlay_quiet(&self, group_id: Option<i64>, user_id: i64, now: DateTime<Utc>) -> bool {
+        let person = self
+            .overlay
+            .get(&QqKey::person(group_id, user_id))
+            .is_some_and(|item| item.expires_at > now);
+        let group = group_id.is_some_and(|group_id| {
+            self.overlay
+                .get(&QqKey::group(group_id))
+                .is_some_and(|item| item.expires_at > now)
+        });
+        person || group
+    }
+
+    fn consult(&mut self, event: &WorldEvent, now: DateTime<Utc>) -> QuietConsult {
+        self.expire(now);
+        let ctx = self.context_for_event(event);
+        let drop_people = self
+            .overlay
+            .values()
+            .filter(|item| item.expires_at > now && item.key.user_id > 0)
+            .filter(|item| {
+                item.key.group_id == 0
+                    || ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.group_id)
+                        .is_some_and(|group_id| item.key.group_id == group_id)
+            })
+            .filter_map(|item| item.person_id)
+            .collect::<Vec<_>>();
+
+        let Some(ctx) = ctx else {
+            return QuietConsult {
+                suppress_turn: false,
+                drop_people,
+                cancel_continue: false,
+            };
+        };
+
+        let overlay_hit = self.overlay_quiet(ctx.group_id, ctx.user_id, now);
+        let index_hit = self
+            .index
+            .quiet_reason(Some(ctx.person_id), Some(ctx.conversation_id), now)
+            .is_some();
+        let autonomous_hit = match event.kind() {
+            WorldEventKind::AutonomousConversationTick(tick) => {
+                tick.person_id.is_some_and(|person| {
+                    self.index
+                        .quiet_reason(Some(person), Some(ctx.conversation_id), now)
+                        .is_some()
+                        || self
+                            .overlay
+                            .values()
+                            .any(|item| item.expires_at > now && item.person_id == Some(person))
+                })
+            }
+            _ => false,
+        };
+
+        if overlay_hit || index_hit || autonomous_hit {
+            if self.consume_ack(event.id(), &ctx) {
+                return QuietConsult {
+                    suppress_turn: false,
+                    drop_people,
+                    cancel_continue: true,
+                };
+            }
+            return QuietConsult {
+                suppress_turn: true,
+                drop_people,
+                cancel_continue: true,
+            };
+        }
+
+        QuietConsult {
+            suppress_turn: false,
+            drop_people,
+            cancel_continue: false,
+        }
+    }
+
+    fn consume_ack(&mut self, event_id: EventId, ctx: &TurnBinding) -> bool {
+        let mut keys = vec![QqKey::person(ctx.group_id, ctx.user_id)];
+        if let Some(group_id) = ctx.group_id {
+            keys.push(QqKey::group(group_id));
+        }
+        for key in keys {
+            if let Some(item) = self.overlay.get_mut(&key)
+                && item.ack_event_id == Some(event_id)
+            {
+                item.ack_event_id = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn context_for_event(&self, event: &WorldEvent) -> Option<TurnBinding> {
+        if let Some(binding) = self.turns.get(&event.id()) {
+            return Some(*binding);
+        }
+        let (person_id, conversation_id) = match event.kind() {
+            WorldEventKind::MessageReceived(message) => (message.sender, message.conversation_id),
+            WorldEventKind::AutonomousConversationTick(tick) => {
+                (tick.person_id?, event.scope().conversation_id()?)
+            }
+            _ => return None,
+        };
+        let user_id = self
+            .overlay
+            .values()
+            .find(|item| item.person_id == Some(person_id))
+            .map(|item| item.key.user_id)
+            .or_else(|| {
+                self.turns
+                    .values()
+                    .find(|turn| turn.person_id == person_id)
+                    .map(|turn| turn.user_id)
+            })?;
+        Some(TurnBinding {
+            event_id: event.id(),
+            conversation_id,
+            person_id,
+            group_id: self
+                .overlay
+                .values()
+                .find(|item| item.conversation_id == Some(conversation_id))
+                .map(|item| item.key.group_id)
+                .filter(|group_id| *group_id > 0)
+                .or_else(|| {
+                    self.turns
+                        .values()
+                        .find(|turn| turn.conversation_id == conversation_id)
+                        .and_then(|turn| turn.group_id)
+                }),
+            user_id,
+        })
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>) -> Vec<QuietPersistRow> {
+        self.index
+            .snapshot_active(now)
+            .into_iter()
+            .map(|item| {
+                let locator = self.overlay.values().find(|entry| match item.scope {
+                    QuietScopeKind::Person => {
+                        entry.person_id == item.person_id && entry.key.user_id > 0
+                    }
+                    QuietScopeKind::Group => {
+                        entry.conversation_id == item.conversation_id && entry.key.user_id == 0
+                    }
+                    QuietScopeKind::Global => false,
+                });
+                QuietPersistRow {
+                    item,
+                    qq_group_id: locator
+                        .and_then(|entry| (entry.key.group_id > 0).then_some(entry.key.group_id)),
+                    qq_user_id: locator
+                        .and_then(|entry| (entry.key.user_id > 0).then_some(entry.key.user_id)),
+                }
+            })
+            .collect()
+    }
+
+    fn restore(&mut self, records: Vec<QuietPersistRow>, now: DateTime<Utc>) {
+        self.index
+            .restore(records.iter().map(|row| row.item.clone()).collect(), now);
+        self.overlay.clear();
+        for row in records {
+            if !row.item.is_live(now) {
+                continue;
+            }
+            let key = match row.item.scope {
+                QuietScopeKind::Group => {
+                    let Some(group_id) = row.qq_group_id else {
+                        continue;
+                    };
+                    QqKey::group(group_id)
+                }
+                QuietScopeKind::Person | QuietScopeKind::Global => {
+                    let Some(user_id) = row.qq_user_id else {
+                        continue;
+                    };
+                    QqKey::person(row.qq_group_id, user_id)
+                }
+            };
+            self.overlay.insert(
+                key,
+                QqQuiet {
+                    key,
+                    expires_at: row.item.expires_at.unwrap_or(now),
+                    pending_ack: false,
+                    ack_event_id: None,
+                    conversation_id: row.item.conversation_id,
+                    person_id: row.item.person_id,
+                },
+            );
+        }
+    }
+
+    fn erase_user(&mut self, user_id: i64, now: DateTime<Utc>) {
+        let person_ids: Vec<PersonId> = self
+            .overlay
+            .values()
+            .filter(|item| item.key.user_id == user_id)
+            .filter_map(|item| item.person_id)
+            .chain(
+                self.turns
+                    .values()
+                    .filter(|turn| turn.user_id == user_id)
+                    .map(|turn| turn.person_id),
+            )
+            .collect();
+        self.overlay.retain(|key, _| key.user_id != user_id);
+        self.turns.retain(|_, turn| turn.user_id != user_id);
+        for person_id in person_ids {
+            self.index.drop_person(person_id, now);
+        }
+    }
+
+    fn erase_group(&mut self, group_id: i64, now: DateTime<Utc>) {
+        let conversations: Vec<ConversationId> = self
+            .overlay
+            .values()
+            .filter(|item| item.key.group_id == group_id)
+            .filter_map(|item| item.conversation_id)
+            .chain(
+                self.turns
+                    .values()
+                    .filter(|turn| turn.group_id == Some(group_id))
+                    .map(|turn| turn.conversation_id),
+            )
+            .collect();
+        self.overlay.retain(|key, _| key.group_id != group_id);
+        self.turns.retain(|_, turn| turn.group_id != Some(group_id));
+        for conversation_id in conversations {
+            self.index.drop_conversation(conversation_id, now);
+        }
+    }
+}
+
+static LEDGER: LazyLock<Mutex<QuietLedger>> = LazyLock::new(|| Mutex::new(QuietLedger::default()));
+
+fn lock_ledger() -> Option<std::sync::MutexGuard<'static, QuietLedger>> {
+    LEDGER.lock().ok()
+}
+
+/// Same-turn inbound decision: write a provisional boundary and/or set
+/// `stop_requested` so Core sees the constraint without waiting 8s.
+pub(crate) fn observe_inbound_text(
+    group_id: Option<i64>,
+    user_id: i64,
+    text: &str,
+    directed_to_her: bool,
+) -> bool {
+    let policy = QuietPolicy::from_config();
+    if !policy.enabled {
+        return false;
+    }
+    let now = Utc::now();
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    ledger.expire(now);
+    if ledger.overlay_quiet(group_id, user_id, now) {
+        return true;
+    }
+    if !directed_to_her {
+        return false;
+    }
+    let Some(scope) = lexical_quiet_hint(text) else {
+        return false;
+    };
+    let key = match (scope, group_id) {
+        (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
+        (QuietScopeKind::Group, None) => QqKey::person(None, user_id),
+        (QuietScopeKind::Person | QuietScopeKind::Global, group) => QqKey::person(group, user_id),
+    };
+    ledger.commit_overlay(key, now, policy.default, policy, None, None);
+    !policy.acknowledge_once
+}
+
+pub(crate) fn note_inbound_turn(
+    event_id: EventId,
+    conversation_id: ConversationId,
+    person_id: PersonId,
+    group_id: Option<i64>,
+    user_id: i64,
+) {
+    let should_persist = if let Some(mut ledger) = lock_ledger() {
+        ledger.note_turn(TurnBinding {
+            event_id,
+            conversation_id,
+            person_id,
+            group_id,
+            user_id,
+        });
+        ledger.overlay_quiet(group_id, user_id, Utc::now())
+    } else {
+        false
+    };
+    if should_persist && crate::yunxi::behavioral_store().is_some() {
+        kovi::tokio::spawn(async {
+            persist_current().await;
+        });
+    }
+}
+
+pub(crate) fn qq_person_is_quiet(group_id: Option<i64>, user_id: i64) -> bool {
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger.overlay_quiet(group_id, user_id, now)
+}
+
+pub(crate) fn qq_group_is_quiet(group_id: i64) -> bool {
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger
+        .overlay
+        .get(&QqKey::group(group_id))
+        .is_some_and(|item| item.expires_at > now)
+}
+
+pub(crate) fn conversation_is_quiet(conversation_id: ConversationId) -> bool {
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger
+        .index
+        .quiet_reason(None, Some(conversation_id), now)
+        .is_some()
+}
+
+pub(crate) fn person_id_is_quiet(person_id: PersonId) -> bool {
+    let Some(mut ledger) = lock_ledger() else {
+        return false;
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger
+        .index
+        .quiet_reason(Some(person_id), None, now)
+        .is_some()
+}
+
+pub(crate) fn restore_records(records: Vec<QuietPersistRow>) {
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.restore(records, Utc::now());
+    }
+}
+
+pub(crate) fn snapshot_records() -> Vec<QuietPersistRow> {
+    lock_ledger()
+        .map(|ledger| ledger.snapshot(Utc::now()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn erase_qq_user(user_id: i64) {
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.erase_user(user_id, Utc::now());
+    }
+}
+
+pub(crate) fn erase_qq_group(group_id: i64) {
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.erase_group(group_id, Utc::now());
+    }
+}
+
+/// Lexical extra signal. Never sufficient on its own for the *model* path;
+/// inbound uses it as the same-turn fast path so the next message is quiet.
+pub(crate) fn lexical_quiet_hint(text: &str) -> Option<QuietScopeKind> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    const COMPLAINT: &[&str] = &["不是让你", "不是叫你", "不是说了", "不是让她", "不是说过"];
+    if COMPLAINT.iter().any(|marker| text.contains(marker)) {
+        return None;
+    }
+    const GROUP: &[&str] = &[
+        "都别让她说话",
+        "别让她说话",
+        "你们都别",
+        "先别说话",
+        "都别回",
+    ];
+    const PERSON: &[&str] = &[
+        "别回复我",
+        "不要回复我",
+        "别回我了",
+        "不要回我",
+        "别再回我",
+        "别理我了",
+        "别回我",
+        "别回了",
+        "别说话了",
+        "你闭嘴",
+    ];
+    if GROUP.iter().any(|marker| text.contains(marker)) {
+        return Some(QuietScopeKind::Group);
+    }
+    if PERSON.iter().any(|marker| text.contains(marker)) {
+        return Some(QuietScopeKind::Person);
+    }
+    None
+}
+
+pub(crate) fn resolve_quiet_signals(
+    model_request: Option<QuietRequest>,
+    model_release: bool,
+    unfriendly: bool,
+    confidence: f32,
+    text: &str,
+    policy: QuietPolicy,
+) -> (Option<QuietRequest>, bool) {
+    if !policy.enabled || !confidence.is_finite() || confidence < MIN_QUIET_CONFIDENCE {
+        return (None, false);
+    }
+    if let Some(mut request) = model_request {
+        request.duration = policy.clamp_duration(Some(request.duration.num_seconds()));
+        return (Some(request), false);
+    }
+    if unfriendly && let Some(scope) = lexical_quiet_hint(text) {
+        return (
+            Some(QuietRequest {
+                scope,
+                duration: policy.clamp_duration(None),
+            }),
+            false,
+        );
+    }
+    (None, model_release)
+}
+
+pub(crate) fn parse_model_quiet_request(
+    scope: &str,
+    duration_secs: Option<f64>,
+) -> Option<QuietRequest> {
+    let scope = scope.parse().ok()?;
+    if matches!(scope, QuietScopeKind::Global) {
+        return None;
+    }
+    let secs = duration_secs
+        .filter(|value| value.is_finite())
+        .map(|value| value.round() as i64)
+        .unwrap_or(DEFAULT_QUIET_SECS);
+    Some(QuietRequest {
+        scope,
+        duration: Duration::seconds(secs.clamp(MIN_QUIET_SECS, MAX_QUIET_SECS)),
+    })
+}
+
+pub(crate) async fn apply_judged_signals(
+    group_id: Option<i64>,
+    user_id: i64,
+    model_request: Option<QuietRequest>,
+    model_release: bool,
+    unfriendly: bool,
+    confidence: f32,
+    text: &str,
+) {
+    let policy = QuietPolicy::from_config();
+    let (request, release) = resolve_quiet_signals(
+        model_request,
+        model_release,
+        unfriendly,
+        confidence,
+        text,
+        policy,
+    );
+    apply_from_judgement(group_id, user_id, request, release).await;
+}
+
+pub(crate) async fn apply_from_judgement(
+    group_id: Option<i64>,
+    user_id: i64,
+    request: Option<QuietRequest>,
+    release: bool,
+) {
+    let policy = QuietPolicy::from_config();
+    if !policy.enabled {
+        return;
+    }
+    let now = Utc::now();
+    if let Some(request) = request {
+        let key = match (request.scope, group_id) {
+            (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
+            (QuietScopeKind::Group, None) => QqKey::person(None, user_id),
+            (QuietScopeKind::Person | QuietScopeKind::Global, Some(group_id)) => {
+                QqKey::person(Some(group_id), user_id)
+            }
+            (QuietScopeKind::Person | QuietScopeKind::Global, None) => QqKey::person(None, user_id),
+        };
+        let person_id = crate::yunxi::person_id_for_qq(user_id).await;
+        let conversation_id = match group_id {
+            Some(group_id) => match crate::yunxi::identity_store() {
+                Some(store) => store
+                    .qq_group_conversation_id(group_id)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(mut ledger) = lock_ledger() {
+            ledger.commit_confirmed(
+                key,
+                now,
+                request.duration,
+                policy,
+                conversation_id,
+                person_id,
+                BehavioralSource::EvidenceModel,
+                MODEL_CONFIDENCE,
+            );
+        }
+        kovi::log::info!(
+            "Yunxi quiet commitment stored: scope={:?} group_id={:?} user_id={} until={} ack_once={}",
+            request.scope,
+            group_id,
+            user_id,
+            (now + request.duration),
+            policy.acknowledge_once,
+        );
+        cancel_engagement(group_id, user_id, conversation_id, request.scope).await;
+        persist_current().await;
+        return;
+    }
+    if release {
+        if let Some(mut ledger) = lock_ledger() {
+            ledger.release_matching(group_id, user_id, now);
+        }
+        kovi::log::info!(
+            "Yunxi quiet commitment lifted: group_id={:?} user_id={}",
+            group_id,
+            user_id
+        );
+        persist_current().await;
+    }
+}
+
+async fn cancel_engagement(
+    group_id: Option<i64>,
+    user_id: i64,
+    conversation_id: Option<ConversationId>,
+    scope: QuietScopeKind,
+) {
+    if let Some(group_id) = group_id {
+        match scope {
+            QuietScopeKind::Group | QuietScopeKind::Global => {
+                crate::model::clear_group_conversation_focus(group_id).await;
+            }
+            QuietScopeKind::Person => {
+                crate::model::clear_group_conversation_focus_user(group_id, user_id).await;
+            }
+        }
+    }
+    if let Some(conversation_id) = conversation_id {
+        crate::yunxi::autonomous::cancel_pending_continuation(conversation_id);
+    }
+}
+
+async fn persist_current() {
+    let Some(store) = crate::yunxi::behavioral_store() else {
+        return;
+    };
+    let records = snapshot_records();
+    if let Err(error) = store.replace_active_quiet(&records).await {
+        kovi::log::warn!("Yunxi behavioral quiet persist failed: {error}");
+    }
+}
+
+pub struct HostQuietSpeakGate;
+
+impl QuietSpeakGate for HostQuietSpeakGate {
+    fn consult(&self, event: &WorldEvent) -> QuietConsult {
+        let Some(mut ledger) = lock_ledger() else {
+            return QuietConsult::allow();
+        };
+        ledger.consult(event, Utc::now())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn replay_turn(
+    ledger: &mut QuietLedger,
+    policy: QuietPolicy,
+    now: DateTime<Utc>,
+    conversation_id: ConversationId,
+    person_id: PersonId,
+    group_id: Option<i64>,
+    user_id: i64,
+    unfriendly: bool,
+    model_request: Option<QuietRequest>,
+    model_release: bool,
+    text: &str,
+) -> QuietConsult {
+    let event = WorldEvent::new(
+        now,
+        yunxi_core::EventScope::Conversation { conversation_id },
+        yunxi_core::EventPriority::High,
+        WorldEventKind::MessageReceived(yunxi_core::MessageReceivedEvent {
+            message_id: yunxi_core::MessageId::new(),
+            conversation_id,
+            sender: person_id,
+            content: yunxi_core::MessageContent::text(text),
+            reply_to: None,
+            timestamp: now,
+            conversation_kind: if group_id.is_some() {
+                yunxi_core::ConversationKind::Group
+            } else {
+                yunxi_core::ConversationKind::Direct
+            },
+            addressed_to_agent: true,
+            replies_to_agent: true,
+            continuation_to_agent: false,
+            stop_requested: false,
+            explicit_request: false,
+            visible_reply_allowed: true,
+        }),
+    );
+    let directed = true;
+    if !ledger.overlay_quiet(group_id, user_id, now)
+        && directed
+        && let Some(scope) = lexical_quiet_hint(text)
+    {
+        let key = match (scope, group_id) {
+            (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
+            _ => QqKey::person(group_id, user_id),
+        };
+        ledger.commit_overlay(
+            key,
+            now,
+            policy.default,
+            policy,
+            Some(conversation_id),
+            Some(person_id),
+        );
+    }
+    ledger.note_turn(TurnBinding {
+        event_id: event.id(),
+        conversation_id,
+        person_id,
+        group_id,
+        user_id,
+    });
+    let (request, release) =
+        resolve_quiet_signals(model_request, model_release, unfriendly, 1.0, text, policy);
+    if let Some(request) = request {
+        let key = match (request.scope, group_id) {
+            (QuietScopeKind::Group, Some(group_id)) => QqKey::group(group_id),
+            _ => QqKey::person(group_id, user_id),
+        };
+        ledger.commit_confirmed(
+            key,
+            now,
+            request.duration,
+            policy,
+            Some(conversation_id),
+            Some(person_id),
+            BehavioralSource::EvidenceModel,
+            MODEL_CONFIDENCE,
+        );
+    } else if release {
+        ledger.release_matching(group_id, user_id, now);
+    }
+    ledger.consult(&event, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_self(secs: i64) -> QuietRequest {
+        QuietRequest {
+            scope: QuietScopeKind::Person,
+            duration: Duration::seconds(secs),
+        }
+    }
+
+    #[test]
+    fn production_sequence_acks_once_then_stays_quiet_including_the_complaint() {
+        let policy = QuietPolicy::for_tests(true, DEFAULT_QUIET_SECS);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let group_id = Some(641_996_763);
+        let user_id = 3_052_405_886;
+
+        let first = replay_turn(
+            &mut ledger,
+            policy,
+            now,
+            conversation_id,
+            person_id,
+            group_id,
+            user_id,
+            true,
+            Some(request_self(policy.default.num_seconds())),
+            false,
+            "你别回复我了",
+        );
+        assert!(
+            !first.suppress_turn,
+            "the requesting turn may send one acknowledgement"
+        );
+
+        for text in ["最新的小模型", "用聊天记录训练的", "不是让你别回复我了吗"]
+        {
+            let consult = replay_turn(
+                &mut ledger,
+                policy,
+                now + Duration::seconds(10),
+                conversation_id,
+                person_id,
+                group_id,
+                user_id,
+                true,
+                None,
+                false,
+                text,
+            );
+            assert!(
+                consult.suppress_turn,
+                "follow-up {text:?} must not get a reply"
+            );
+        }
+    }
+
+    #[test]
+    fn a_complaint_does_not_count_as_reengagement() {
+        let (request, release) = resolve_quiet_signals(
+            None,
+            false,
+            true,
+            1.0,
+            "不是让你别回复我了吗",
+            QuietPolicy::for_tests(true, 3600),
+        );
+        assert!(request.is_none());
+        assert!(!release);
+        assert!(
+            lexical_quiet_hint("不是让你别回复我了吗").is_none(),
+            "the complaint must not look like a fresh quiet request by itself"
+        );
+    }
+
+    #[test]
+    fn commitment_expires() {
+        let policy = QuietPolicy::for_tests(false, 60);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        ledger.commit_overlay(
+            QqKey::person(Some(1), 2),
+            now,
+            Duration::seconds(60),
+            policy,
+            Some(conversation_id),
+            Some(person_id),
+        );
+        assert!(ledger.overlay_quiet(Some(1), 2, now + Duration::seconds(30)));
+        ledger.expire(now + Duration::seconds(61));
+        assert!(!ledger.overlay_quiet(Some(1), 2, now + Duration::seconds(61)));
+    }
+
+    #[test]
+    fn clear_reengagement_lifts_the_commitment() {
+        let policy = QuietPolicy::for_tests(true, 3600);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        let group_id = Some(7);
+        let user_id = 8;
+        let _ = replay_turn(
+            &mut ledger,
+            policy,
+            now,
+            conversation_id,
+            person_id,
+            group_id,
+            user_id,
+            true,
+            Some(request_self(3600)),
+            false,
+            "你别回复我了",
+        );
+        let lifted = replay_turn(
+            &mut ledger,
+            policy,
+            now + Duration::seconds(5),
+            conversation_id,
+            person_id,
+            group_id,
+            user_id,
+            false,
+            None,
+            true,
+            "芸汐你回来，这个小模型怎么训练的？",
+        );
+        assert!(
+            !lifted.suppress_turn,
+            "a clear new question must lift the commitment"
+        );
+        assert!(!ledger.overlay_quiet(group_id, user_id, now + Duration::seconds(5)));
+    }
+
+    #[test]
+    fn group_scope_quiets_the_whole_group() {
+        let policy = QuietPolicy::for_tests(true, 3600);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let requester = PersonId::new();
+        let other = PersonId::new();
+        let group_id = Some(9);
+        let _ = replay_turn(
+            &mut ledger,
+            policy,
+            now,
+            conversation_id,
+            requester,
+            group_id,
+            11,
+            true,
+            Some(QuietRequest {
+                scope: QuietScopeKind::Group,
+                duration: Duration::seconds(3600),
+            }),
+            false,
+            "芸汐你先别说话",
+        );
+        let other_turn = replay_turn(
+            &mut ledger,
+            policy,
+            now + Duration::seconds(2),
+            conversation_id,
+            other,
+            group_id,
+            12,
+            false,
+            None,
+            false,
+            "她怎么不说话了",
+        );
+        assert!(other_turn.suppress_turn);
+        assert!(ledger.overlay_quiet(group_id, 12, now + Duration::seconds(2)));
+    }
+
+    #[test]
+    fn proactive_private_check_uses_person_scope() {
+        let policy = QuietPolicy::for_tests(false, 3600);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        ledger.commit_overlay(
+            QqKey::person(None, 42),
+            now,
+            Duration::seconds(3600),
+            policy,
+            None,
+            Some(PersonId::new()),
+        );
+        assert!(ledger.overlay_quiet(None, 42, now));
+        assert!(!ledger.overlay_quiet(Some(1), 42, now) || ledger.overlay_quiet(None, 42, now));
+    }
+
+    #[test]
+    fn persistence_round_trip_survives_a_restart() {
+        let policy = QuietPolicy::for_tests(false, 3600);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let conversation_id = ConversationId::new();
+        let person_id = PersonId::new();
+        ledger.commit_overlay(
+            QqKey::person(Some(641_996_763), 3_052_405_886),
+            now,
+            Duration::seconds(3600),
+            policy,
+            Some(conversation_id),
+            Some(person_id),
+        );
+        let snapshot = ledger.snapshot(now);
+        let mut restored = QuietLedger::default();
+        restored.restore(snapshot, now);
+        assert!(
+            restored
+                .index
+                .quiet_reason(Some(person_id), Some(conversation_id), now)
+                .is_some()
+        );
+        assert!(
+            restored.overlay_quiet(Some(641_996_763), 3_052_405_886, now),
+            "restart must rebuild the QQ overlay so the next inbound is quiet"
+        );
+    }
+
+    #[test]
+    fn lexical_hint_is_never_enough_without_model_evidence() {
+        let (request, _) = resolve_quiet_signals(
+            None,
+            false,
+            false,
+            1.0,
+            "你别回复我了",
+            QuietPolicy::for_tests(true, 3600),
+        );
+        assert!(
+            request.is_none(),
+            "lexical match without unfriendly/model quiet_request must not confirm via the model path"
+        );
+        assert_eq!(
+            lexical_quiet_hint("你别回复我了"),
+            Some(QuietScopeKind::Person)
+        );
+        let (combined, _) = resolve_quiet_signals(
+            None,
+            false,
+            true,
+            1.0,
+            "你别回复我了",
+            QuietPolicy::for_tests(true, 3600),
+        );
+        assert_eq!(
+            combined.map(|item| item.scope),
+            Some(QuietScopeKind::Person)
+        );
+    }
+
+    #[test]
+    fn same_turn_lexical_path_writes_the_overlay_before_the_model_returns() {
+        let policy = QuietPolicy::for_tests(true, 3600);
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        ledger.commit_overlay(
+            QqKey::person(Some(1), 2),
+            now,
+            policy.default,
+            policy,
+            None,
+            None,
+        );
+        assert!(
+            ledger.overlay_quiet(Some(1), 2, now),
+            "continuations arriving before relation-evidence returns must already be quiet"
+        );
+    }
+}

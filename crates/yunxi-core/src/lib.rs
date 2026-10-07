@@ -89,6 +89,7 @@
 
 pub mod action;
 pub mod asset;
+pub mod behavioral;
 pub mod blind_eval;
 pub mod calibration;
 pub mod confidence;
@@ -109,6 +110,7 @@ pub mod platform;
 pub mod pre_decision;
 pub mod prediction;
 pub mod proactive;
+pub mod quiet_speak;
 pub mod replay;
 pub mod runtime;
 pub mod state;
@@ -234,6 +236,10 @@ pub use crate::state::working_memory::{
     WorkingObservation, WorkingObservationOutcome, attempt_from_intent, describe_expectation,
     observation_outcome,
 };
+pub use behavioral::{
+    BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource, BehavioralStatus,
+    BehavioralView, LiftedReason, MAX_BEHAVIORAL_INDEX, QuietReason, QuietScopeKind,
+};
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
     EvidenceSource, MAX_CONFIDENCE_HISTORY, step_push,
@@ -262,10 +268,11 @@ pub use expression::{
     expression_authority, is_addressed_to_her,
 };
 pub use identity::{
-    ConversationId, ConversationKind, ConversationMember, ConversationMemberValidationError,
-    EventId, ExternalConversation, ExternalIdentity, ExternalReferenceError, GoalId,
-    MAX_CONVERSATION_MEMBER_ROLE_BYTES, MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES,
-    MAX_PLATFORM_ID_BYTES, MemoryId, MessageId, OpenLoopId, Owner, PersonId, PlatformId,
+    BehavioralItemId, ConversationId, ConversationKind, ConversationMember,
+    ConversationMemberValidationError, EventId, ExternalConversation, ExternalIdentity,
+    ExternalReferenceError, GoalId, MAX_CONVERSATION_MEMBER_ROLE_BYTES,
+    MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES, MAX_PLATFORM_ID_BYTES, MemoryId,
+    MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
 pub use memory::{
     EncodingEvidence, EncodingStrength, EncodingTuning, EncodingTuningError,
@@ -299,6 +306,7 @@ pub use proactive::{
     CheckInTuning, MotiveCriterion, ProactiveCandidate, ProactiveContext, ProactiveMotive,
     ProactiveTuning, ProactiveValidationError, ProspectiveSignal, validate_speak_medium,
 };
+pub use quiet_speak::{QUIET_COMMITMENT_REASON, QuietConsult, QuietSpeakGate};
 pub use runtime::{
     Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,
     MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,

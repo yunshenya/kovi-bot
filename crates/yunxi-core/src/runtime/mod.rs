@@ -3758,6 +3758,7 @@ impl CognitiveRuntime {
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
         let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
+        let plan = self.apply_quiet_speak_gate(&mut observation, plan, &planner_event);
         self.settle_expression_proposal(&planner_event, &input, &plan)
             .await;
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
@@ -3965,6 +3966,7 @@ impl CognitiveRuntime {
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
         let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
+        let plan = self.apply_quiet_speak_gate(&mut observation, plan, &planner_event);
         // Registered before anything dispatches: a result that arrives before
         // its expectation would be missed, and a prediction registered after
         // the fact predicts nothing.
@@ -5053,6 +5055,34 @@ impl CognitiveRuntime {
         } else {
             plan
         }
+    }
+
+    /// Drop planned speak when a host quiet commitment applies.
+    ///
+    /// Runs after the neuro gate so a commitment is the recorded reason even
+    /// if the advisor would also have silenced. Continue directives are
+    /// demoted here, before state updates land.
+    fn apply_quiet_speak_gate(
+        &self,
+        observation: &mut RuntimeObservation,
+        plan: crate::DecisionPlan,
+        event: &WorldEvent,
+    ) -> crate::DecisionPlan {
+        let Some(gate) = self
+            .services()
+            .and_then(|services| services.quiet_speak_gate.as_deref())
+        else {
+            return plan;
+        };
+        let consult = gate.consult(event);
+        if !consult.applies() {
+            return plan;
+        }
+        observation.neuro_decision = Some(crate::neuro_advisor::NeuroDecisionRecord {
+            source: crate::neuro_advisor::NeuroDecisionSource::Rules,
+            reason: crate::neuro_advisor::NeuroDecisionReason::QuietCommitment,
+        });
+        crate::quiet_speak::apply_quiet_consult(plan, &consult)
     }
 }
 

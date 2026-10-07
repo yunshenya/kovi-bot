@@ -565,6 +565,14 @@ pub(crate) fn claim_due_with_context(
         if entry.suspended {
             return false;
         }
+        if crate::quiet_commitment::conversation_is_quiet(*conversation_id)
+            || entry
+                .lifecycle
+                .active_people()
+                .any(crate::quiet_commitment::person_id_is_quiet)
+        {
+            return false;
+        }
         entry
             .lifecycle
             .autonomous_due(now, policy)
@@ -703,6 +711,14 @@ pub(crate) fn release_claim_token(conversation_id: ConversationId, token: u64) {
 /// Returns whether a queued/active tick still owns the current host claim.
 /// This is used as a cancellation guard while Core is waiting on a model so a
 /// newer inbound turn can invalidate the old tick before it reaches delivery.
+pub(crate) fn cancel_pending_continuation(conversation_id: ConversationId) {
+    if let Ok(mut registry) = REGISTRY.lock()
+        && let Some(entry) = registry.entries.get_mut(&conversation_id)
+    {
+        let _ = entry.lifecycle.cancel_pending_continuation();
+    }
+}
+
 pub(crate) fn claim_is_current(conversation_id: ConversationId, token: u64) -> bool {
     REGISTRY
         .lock()

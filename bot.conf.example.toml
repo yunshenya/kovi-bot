@@ -1053,6 +1053,14 @@ warm_recovery_count = 2
 # group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
 group_cooling_enabled = true
 
+# 对方明确让她别回 / 先别说话：写成行为记忆里的 boundary（+ 她认下的 promise），
+# 开口闸同步查询。默认开。acknowledge_once = true 时，提出请求的那一轮最多回
+# 一句模型生成的确认，随后对该人（或全群）静默，直到过期或对方明确再把她叫回来。
+quiet_commitment_enabled = true
+quiet_commitment_default_secs = 14400
+quiet_commitment_max_secs = 86400
+quiet_commitment_acknowledge_once = true
+
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #
 # 判据原来是一张硬编码字面表（UNFRIENDLY_MARKERS），已删除：它维护不到底——

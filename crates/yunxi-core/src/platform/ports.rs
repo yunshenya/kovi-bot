@@ -250,6 +250,9 @@ pub struct CoreServices {
     /// Optional neural turn decision advisor (ML-based speak/silent override).
     /// When None, Core uses pure rule-based decisions.
     pub neuro_advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
+    /// Optional host quiet-commitment gate. When present, Core drops planned
+    /// speak intents before dispatch and records `decision_reason=quiet_commitment`.
+    pub quiet_speak_gate: Option<Arc<dyn crate::QuietSpeakGate>>,
 }
 
 impl std::fmt::Debug for CoreServices {
@@ -288,6 +291,7 @@ impl CoreServices {
             mind_snapshot_provider: None,
             model,
             neuro_advisor: None,
+            quiet_speak_gate: None,
         }
     }
 
@@ -371,6 +375,14 @@ impl CoreServices {
     #[must_use]
     pub fn with_neuro_advisor(mut self, advisor: Arc<dyn crate::TurnDecisionAdvisor>) -> Self {
         self.neuro_advisor = Some(advisor);
+        self
+    }
+
+    /// Install a host quiet-commitment gate consulted after planning and
+    /// before speak intents dispatch.
+    #[must_use]
+    pub fn with_quiet_speak_gate(mut self, gate: Arc<dyn crate::QuietSpeakGate>) -> Self {
+        self.quiet_speak_gate = Some(gate);
         self
     }
 }

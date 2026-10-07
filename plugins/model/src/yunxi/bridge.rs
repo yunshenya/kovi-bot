@@ -1852,6 +1852,9 @@ impl CoreBridge {
                 Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>
             );
         }
+        services = services
+            .with_quiet_speak_gate(Arc::new(crate::quiet_commitment::HostQuietSpeakGate)
+                as Arc<dyn yunxi_core::QuietSpeakGate>);
         Self::start_inner(
             store.clone(),
             Some(open_loop_store),
@@ -3243,7 +3246,12 @@ impl InboundMessage {
             continuation_to_agent: false,
             visible_reply_allowed: true,
             explicit_request,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                Some(event.group_id),
+                event.user_id,
+                &text,
+                addressed_to_agent,
+            ),
             planner_attention_requested,
             ambient_kind,
             already_observed: false,
@@ -3284,7 +3292,12 @@ impl InboundMessage {
             continuation_to_agent: false,
             visible_reply_allowed: true,
             explicit_request: true,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                None,
+                event.user_id,
+                &text,
+                true,
+            ),
             planner_attention_requested: true,
             ambient_kind: None,
             already_observed: false,
@@ -3341,7 +3354,12 @@ impl InboundMessage {
             continuation_to_agent: true,
             visible_reply_allowed: true,
             explicit_request: false,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                Some(group_id),
+                sender_user_id,
+                &text,
+                false,
+            ),
             planner_attention_requested: false,
             already_observed: false,
             // **接续不是"采样器不适用"，它是一条独立的手写规则**：她正在跟这个人对话、
@@ -5338,6 +5356,16 @@ async fn resolve_and_submit_inner(
     // **补交的重放要带上"已经观察过"**（§9.87）：这条消息作为观察已经进过一次
     // 感知层，Core 那边不能再跑一次减量——否则同一条消息的情绪/关系增量记两遍。
     let event = apply_promotion_marker(event, message);
+    crate::quiet_commitment::note_inbound_turn(
+        event.id(),
+        conversation_id,
+        person_id,
+        match message.address {
+            ConversationAddress::Group { group_id } => Some(group_id),
+            ConversationAddress::Direct { .. } => None,
+        },
+        message.sender_user_id,
+    );
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
