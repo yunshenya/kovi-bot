@@ -24,6 +24,9 @@
 # -dirty.<时间戳> 后缀，方便快速迭代；要严格对齐提交请加 --require-clean。
 set -euo pipefail
 
+# shellcheck source=log-problem-pattern.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/log-problem-pattern.sh"
+
 # 服务端布局与 systemd 单元、sudo 规则绑定，三者必须一致；不要在这里改动。
 REMOTE_APP_DIR="/home/ubuntu/kovi-bot"
 DEFAULT_TARGET="x86_64-unknown-linux-gnu"
@@ -628,7 +631,7 @@ ssh "${ssh_opts[@]}" -p "$port" "$host" \
   "systemctl --no-pager --full -n 0 status kovi-bot.service; \
    printf '\n[diag] 本次启动以来的 WARN/ERROR 条数: '; \
    journalctl -u kovi-bot.service --since \"\$(systemctl show -p ActiveEnterTimestamp --value kovi-bot.service)\" --no-pager -o cat 2>/dev/null \
-     | grep -cE '^\[(WARN|ERROR)\]' || true" || true
+     | grep -ciE '${LOG_PROBLEM_GREP}' || true" || true
 
 info "revision: $revision"
 info "总耗时 $(( $(date +%s) - script_start )) 秒（编译 $(( ${build_seconds:-0} )) 秒 + 上传 ${upload_seconds} 秒，其余是服务端切换与 readiness）"

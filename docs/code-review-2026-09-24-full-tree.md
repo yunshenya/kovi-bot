@@ -25,6 +25,10 @@
 
 ### 1.1 事实
 
+当时线上还是 `[ERROR]` / `[WARN]`。PR #34 之后 Kovi 的 logger 写 `[Error]` /
+`[Warn]`，info 不再带级别标签；重跑请用 `scripts/log-problem-pattern.sh`
+（`grep -iE '\[(WARN|ERROR)\]|panicked'`，不要 `^`，journal 行带 `kovi-bot[PID]:`）。
+
 ```text
 $ journalctl -u kovi-bot --since "3 days ago" | grep -oE "\[(ERROR|WARN|PANIC)\]" | sort | uniq -c
    1219 [ERROR]

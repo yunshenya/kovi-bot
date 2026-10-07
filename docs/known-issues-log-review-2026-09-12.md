@@ -225,8 +225,11 @@ systemctl status yunxi-embed.service
 free -m; ps aux --sort=-%mem | head -8
 
 # 日志聚类（把数字归一后按模板计数）
+# 级别标签不要锚定行首：journal 默认带 `kovi-bot[PID]:` 前缀；PR #34 之后
+# Kovi 的 logger 写 `[Warn]` / `[Error]`，本仓库残留的 println 仍是 `[WARN]` /
+# `[ERROR]`。用 scripts/log-problem-pattern.sh 里的同一条，大小写都算。
 journalctl -u kovi-bot.service --since '7 days ago' --no-pager -o short-iso > /tmp/kovi-7d.log
-grep -E '\[(WARN|ERROR)\]' /tmp/kovi-7d.log \
+grep -iE '\[(WARN|ERROR)\]|panicked' /tmp/kovi-7d.log \
   | sed -E 's/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -40
 
 # 重启分布

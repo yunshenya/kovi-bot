@@ -34,11 +34,14 @@ fi
 
 since="${*:-3 hours ago}"
 
+# shellcheck source=log-problem-pattern.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/log-problem-pattern.sh"
+
 # 远端参数会被 ssh 的远端 shell 二次解析，带空格的窗口串在那里会被拆开
 # （`bash -s -- "3 hours ago"` 到远端只剩 "3"）。所以把窗口值用环境变量
 # 传过去，远端脚本本身按原样（单引号 heredoc）执行。
 ssh -o BatchMode=yes -o ConnectTimeout=8 -p "$port" \
-  "$host" "KOVI_SINCE=$(printf '%q' "$since") bash -s" <<'REMOTE'
+  "$host" "KOVI_SINCE=$(printf '%q' "$since") KOVI_LOG_PROBLEM_GREP=$(printf '%q' "$LOG_PROBLEM_GREP") bash -s" <<'REMOTE'
 set -uo pipefail
 since="${KOVI_SINCE:-3 hours ago}"
 log="$(mktemp)"
@@ -87,7 +90,7 @@ echo "--- 健康与泄漏 ---"
 printf '气泡数超限被截断             : %s\n' "$(count 'bubble budget exceeded')"
 printf '[[BUBBLE]] 泄漏成可见文本    : %s\n' "$(count '\[\[BUBBLE\]\]')"
 printf '队列满改为折叠               : %s\n' "$(count '折进当前 turn')"
-printf 'WARN/ERROR 条数              : %s\n' "$(grep -cE '\[(WARN|ERROR)\]' "$log" 2>/dev/null || true)"
+printf 'WARN/ERROR 条数              : %s\n' "$(grep -ciE "${KOVI_LOG_PROBLEM_GREP:-\[(WARN|ERROR)\]|panicked}" "$log" 2>/dev/null || true)"
 echo
 echo "--- 出站账本（intent:1 = 一轮第二个气泡）---"
 sudo -u postgres psql -d postgres -tAc \

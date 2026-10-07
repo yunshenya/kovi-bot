@@ -61,6 +61,7 @@ step "8 并发/黑盒";       run boundary cargo test -p model --features integr
 step "9 指令台账";        run catalogue python3 scripts/ci-check-instruction-catalogue.py
 step "9.5 忽略用例接线";  run ignored-wired python3 scripts/ci-check-ignored-tests.py
 step "10 文档纪律";       run docs python3 scripts/check-docs.py
+step "10.4 日志级别匹配"; run log-problems ./scripts/test-log-problem-pattern.sh
 step "10.5 配置读者";     run config-readers python3 scripts/ci-check-config-readers.py
 step "11 release 构建";   run release cargo build --release --locked
 step "12 供应链"
