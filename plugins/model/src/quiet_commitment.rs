@@ -13,9 +13,9 @@ use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use yunxi_core::{
-    BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralView, ConversationId, EventId,
-    LiftedReason, PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent,
-    WorldEventKind,
+    BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralView,
+    ConversationId, EventId, LiftedReason, PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate,
+    WorldEvent, WorldEventKind,
 };
 
 const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
@@ -202,7 +202,7 @@ impl QuietLedger {
                 }
                 QuietScopeKind::Global => None,
             };
-            let item = BehavioralItem::quiet_boundary(
+            self.upsert_item(BehavioralItem::quiet_boundary(
                 scope,
                 person_id,
                 conversation_id,
@@ -210,17 +210,22 @@ impl QuietLedger {
                 now,
                 entry.expires_at,
                 LEXICAL_CONFIDENCE,
-            );
-            let _ = self.index.upsert(item);
-            let promise = BehavioralItem::quiet_promise(
+            ));
+            self.upsert_item(BehavioralItem::quiet_promise(
                 scope,
                 person_id,
                 conversation_id,
                 now,
                 entry.expires_at,
                 LEXICAL_CONFIDENCE,
-            );
-            let _ = self.index.upsert(promise);
+            ));
+        }
+    }
+
+    fn upsert_item(&mut self, item: BehavioralItem) {
+        let result: Result<(), BehavioralError> = self.index.upsert(item);
+        if let Err(error) = result {
+            kovi::log::warn!("Yunxi behavioral item rejected: {error}");
         }
     }
 
@@ -269,7 +274,7 @@ impl QuietLedger {
                 QuietScopeKind::Global => None,
                 _ => Some(conversation_id),
             };
-            let _ = self.index.upsert(BehavioralItem::quiet_boundary(
+            self.upsert_item(BehavioralItem::quiet_boundary(
                 scope,
                 person,
                 conversation,
@@ -278,7 +283,7 @@ impl QuietLedger {
                 now + duration,
                 LEXICAL_CONFIDENCE,
             ));
-            let _ = self.index.upsert(BehavioralItem::quiet_promise(
+            self.upsert_item(BehavioralItem::quiet_promise(
                 scope,
                 person,
                 conversation,
@@ -309,7 +314,7 @@ impl QuietLedger {
                 QuietScopeKind::Person
             };
             let person = (scope == QuietScopeKind::Person).then_some(person_id);
-            let _ = self.index.upsert(BehavioralItem::quiet_boundary(
+            self.upsert_item(BehavioralItem::quiet_boundary(
                 scope,
                 person,
                 conversation_id,
@@ -318,7 +323,7 @@ impl QuietLedger {
                 now + duration,
                 confidence,
             ));
-            let _ = self.index.upsert(BehavioralItem::quiet_promise(
+            self.upsert_item(BehavioralItem::quiet_promise(
                 scope,
                 person,
                 conversation_id,
