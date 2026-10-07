@@ -18,6 +18,28 @@ struct ExportRow {
     action_results: i32,
     label_speak: bool,
     label_delivered: bool,
+    #[serde(default)]
+    mentioned_bot: Option<bool>,
+    #[serde(default)]
+    reply_to_bot: Option<bool>,
+    #[serde(default)]
+    is_private: Option<bool>,
+    #[serde(default)]
+    secs_since_bot_spoke: Option<i32>,
+    #[serde(default)]
+    secs_since_last_inbound: Option<i32>,
+    #[serde(default)]
+    burst_len: Option<i16>,
+    #[serde(default)]
+    group_activity_1m: Option<i16>,
+    #[serde(default)]
+    msg_chars: Option<i16>,
+    #[serde(default)]
+    has_question: Option<bool>,
+    #[serde(default)]
+    pre_state_delta_lines: Option<i16>,
+    #[serde(default)]
+    turngate_score: Option<f32>,
 }
 
 fn main() {

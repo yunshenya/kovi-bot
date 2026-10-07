@@ -33,6 +33,28 @@ pub struct ExportRow {
     pub action_results: i32,
     pub label_speak: bool,
     pub label_delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned_bot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_bot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs_since_bot_spoke: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs_since_last_inbound: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_len: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_activity_1m: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_chars: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_question: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_state_delta_lines: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turngate_score: Option<f32>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -181,15 +203,19 @@ async fn export_to_jsonl(
     let mut sql = String::from(
         "SELECT 
             propensity, salience, attention, priority, scope_kind, event_type,
-            state_delta_lines, action_results, chosen_action, delivered
+            state_delta_lines, action_results, chosen_action, delivered,
+            mentioned_bot, reply_to_bot, is_private,
+            secs_since_bot_spoke, secs_since_last_inbound,
+            burst_len, group_activity_1m, msg_chars, has_question,
+            pre_state_delta_lines, turngate_score
         FROM yunxi_turn_replays
-        WHERE replayed_at >= $1 AND replayed_at < $2",
+        WHERE occurred_at >= $1 AND occurred_at < $2",
     );
 
     if policy_prefix.is_some() {
         sql.push_str(" AND policy_version LIKE $3");
     }
-    sql.push_str(" ORDER BY replayed_at");
+    sql.push_str(" ORDER BY occurred_at");
     if let Some(n) = limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }
@@ -224,6 +250,19 @@ async fn export_to_jsonl(
         let action_results: i32 = row.try_get("action_results")?;
         let chosen_action: String = row.try_get("chosen_action")?;
         let delivered: bool = row.try_get("delivered")?;
+        let mentioned_bot: Option<bool> = row.try_get("mentioned_bot").unwrap_or(None);
+        let reply_to_bot: Option<bool> = row.try_get("reply_to_bot").unwrap_or(None);
+        let is_private: Option<bool> = row.try_get("is_private").unwrap_or(None);
+        let secs_since_bot_spoke: Option<i32> = row.try_get("secs_since_bot_spoke").unwrap_or(None);
+        let secs_since_last_inbound: Option<i32> =
+            row.try_get("secs_since_last_inbound").unwrap_or(None);
+        let burst_len: Option<i16> = row.try_get("burst_len").unwrap_or(None);
+        let group_activity_1m: Option<i16> = row.try_get("group_activity_1m").unwrap_or(None);
+        let msg_chars: Option<i16> = row.try_get("msg_chars").unwrap_or(None);
+        let has_question: Option<bool> = row.try_get("has_question").unwrap_or(None);
+        let pre_state_delta_lines: Option<i16> =
+            row.try_get("pre_state_delta_lines").unwrap_or(None);
+        let turngate_score: Option<f32> = row.try_get("turngate_score").unwrap_or(None);
 
         let export_row = ExportRow {
             propensity,
@@ -236,6 +275,17 @@ async fn export_to_jsonl(
             action_results,
             label_speak: chosen_action == "speak",
             label_delivered: delivered,
+            mentioned_bot,
+            reply_to_bot,
+            is_private,
+            secs_since_bot_spoke,
+            secs_since_last_inbound,
+            burst_len,
+            group_activity_1m,
+            msg_chars,
+            has_question,
+            pre_state_delta_lines,
+            turngate_score,
         };
 
         serde_json::to_writer(&mut writer, &export_row)?;
@@ -244,4 +294,60 @@ async fn export_to_jsonl(
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExportRow;
+
+    #[test]
+    fn old_rows_without_pre_decision_fields_deserialize_as_null() {
+        let json = r#"{
+            "propensity": 1.0,
+            "salience": 70.0,
+            "attention": "attend",
+            "priority": "normal",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 2,
+            "action_results": 1,
+            "label_speak": true,
+            "label_delivered": true
+        }"#;
+        let row: ExportRow = serde_json::from_str(json).expect("legacy export row");
+        assert_eq!(row.mentioned_bot, None);
+        assert_eq!(row.reply_to_bot, None);
+        assert_eq!(row.is_private, None);
+        assert_eq!(row.secs_since_bot_spoke, None);
+        assert_eq!(row.secs_since_last_inbound, None);
+        assert_eq!(row.burst_len, None);
+        assert_eq!(row.group_activity_1m, None);
+        assert_eq!(row.msg_chars, None);
+        assert_eq!(row.has_question, None);
+        assert_eq!(row.pre_state_delta_lines, None);
+        assert_eq!(row.turngate_score, None);
+    }
+
+    #[test]
+    fn explicit_nulls_stay_none() {
+        let json = r#"{
+            "propensity": 1.0,
+            "salience": 10.0,
+            "attention": "observe_only",
+            "priority": "low",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 0,
+            "action_results": 0,
+            "label_speak": false,
+            "label_delivered": false,
+            "mentioned_bot": null,
+            "secs_since_bot_spoke": null,
+            "turngate_score": null
+        }"#;
+        let row: ExportRow = serde_json::from_str(json).expect("null export row");
+        assert_eq!(row.mentioned_bot, None);
+        assert_eq!(row.secs_since_bot_spoke, None);
+        assert_eq!(row.turngate_score, None);
+    }
 }

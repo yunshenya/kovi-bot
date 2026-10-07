@@ -40,6 +40,7 @@ fn main() {
         action_results: 1,
         chosen_action: "speak".to_string(),
         delivered: true,
+        ..TurnReplayRow::default()
     };
 
     let features = extract_features_from_replay(&row);

@@ -34,6 +34,28 @@ impl FeatureSchema {
             "scope_group".to_string(),
             "has_state_delta".to_string(),
             "action_results".to_string(),
+            "mentioned_bot".to_string(),
+            "mentioned_bot_present".to_string(),
+            "reply_to_bot".to_string(),
+            "reply_to_bot_present".to_string(),
+            "is_private".to_string(),
+            "is_private_present".to_string(),
+            "secs_since_bot_spoke".to_string(),
+            "secs_since_bot_spoke_present".to_string(),
+            "secs_since_last_inbound".to_string(),
+            "secs_since_last_inbound_present".to_string(),
+            "burst_len".to_string(),
+            "burst_len_present".to_string(),
+            "group_activity_1m".to_string(),
+            "group_activity_1m_present".to_string(),
+            "msg_chars".to_string(),
+            "msg_chars_present".to_string(),
+            "has_question".to_string(),
+            "has_question_present".to_string(),
+            "pre_state_delta_lines".to_string(),
+            "pre_state_delta_lines_present".to_string(),
+            "turngate_score".to_string(),
+            "turngate_score_present".to_string(),
         ];
 
         let hash = compute_schema_hash(&names);
@@ -132,6 +154,35 @@ pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
     // action_results: 归一化，假设范围 [0, 10]
     features.push((replay.action_results as f32).clamp(0.0, 10.0) / 10.0);
 
+    // Pre-decision columns: missing (old rows) → 0 + presence=0.
+    push_optional_bool(&mut features, replay.mentioned_bot);
+    push_optional_bool(&mut features, replay.reply_to_bot);
+    push_optional_bool(&mut features, replay.is_private);
+    push_optional_norm(
+        &mut features,
+        replay.secs_since_bot_spoke.map(|v| v as f32),
+        86_400.0,
+    );
+    push_optional_norm(
+        &mut features,
+        replay.secs_since_last_inbound.map(|v| v as f32),
+        86_400.0,
+    );
+    push_optional_norm(&mut features, replay.burst_len.map(|v| v as f32), 20.0);
+    push_optional_norm(
+        &mut features,
+        replay.group_activity_1m.map(|v| v as f32),
+        30.0,
+    );
+    push_optional_norm(&mut features, replay.msg_chars.map(|v| v as f32), 512.0);
+    push_optional_bool(&mut features, replay.has_question);
+    push_optional_norm(
+        &mut features,
+        replay.pre_state_delta_lines.map(|v| v as f32),
+        10.0,
+    );
+    push_optional_norm(&mut features, replay.turngate_score, 1.0);
+
     // 标签: delivered=true 且 chosen_action 包含 "speak"
     let label = if replay.delivered && replay.chosen_action.contains("speak") {
         1.0
@@ -142,8 +193,37 @@ pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
     TurnFeatures { features, label }
 }
 
+fn push_optional_bool(features: &mut Vec<f32>, value: Option<bool>) {
+    match value {
+        Some(flag) => {
+            features.push(if flag { 1.0 } else { 0.0 });
+            features.push(1.0);
+        }
+        None => {
+            features.push(0.0);
+            features.push(0.0);
+        }
+    }
+}
+
+fn push_optional_norm(features: &mut Vec<f32>, value: Option<f32>, scale: f32) {
+    match value {
+        Some(raw) => {
+            features.push((raw / scale).clamp(0.0, 1.0));
+            features.push(1.0);
+        }
+        None => {
+            features.push(0.0);
+            features.push(0.0);
+        }
+    }
+}
+
 /// 模拟 DB 行结构 (对齐 PostgreSQL yunxi_turn_replays 表)。
-#[derive(Debug, Clone)]
+///
+/// New pre-decision columns are `Option`: missing (legacy rows) is `None`
+/// and becomes 0 plus a presence flag in [`extract_features_from_replay`].
+#[derive(Debug, Clone, Default)]
 pub struct TurnReplayRow {
     pub propensity: f32,
     pub salience: i16,
@@ -155,6 +235,36 @@ pub struct TurnReplayRow {
     pub action_results: i32,
     pub chosen_action: String, // speak / silent / ...
     pub delivered: bool,
+    pub mentioned_bot: Option<bool>,
+    pub reply_to_bot: Option<bool>,
+    pub is_private: Option<bool>,
+    pub secs_since_bot_spoke: Option<i32>,
+    pub secs_since_last_inbound: Option<i32>,
+    pub burst_len: Option<i16>,
+    pub group_activity_1m: Option<i16>,
+    pub msg_chars: Option<i16>,
+    pub has_question: Option<bool>,
+    pub pre_state_delta_lines: Option<i16>,
+    pub turngate_score: Option<f32>,
+}
+
+impl TurnReplayRow {
+    /// Copy optional pre-decision fields off a Core replay when present.
+    pub fn apply_pre_decision(&mut self, replay: &yunxi_core::TurnReplay) {
+        if let Some(features) = &replay.pre_decision {
+            self.mentioned_bot = Some(features.mentioned_bot);
+            self.reply_to_bot = Some(features.reply_to_bot);
+            self.is_private = Some(features.is_private);
+            self.secs_since_bot_spoke = features.secs_since_bot_spoke;
+            self.secs_since_last_inbound = features.secs_since_last_inbound;
+            self.burst_len = Some(features.burst_len);
+            self.group_activity_1m = Some(features.group_activity_1m);
+            self.msg_chars = Some(features.msg_chars);
+            self.has_question = Some(features.has_question);
+            self.pre_state_delta_lines = Some(features.pre_state_delta_lines);
+            self.turngate_score = features.turngate_score;
+        }
+    }
 }
 
 // Hex encoding helper (避免依赖 hex crate)
@@ -173,7 +283,7 @@ mod tests {
         let schema1 = FeatureSchema::current();
         let schema2 = FeatureSchema::current();
         assert_eq!(schema1.schema_hash, schema2.schema_hash);
-        assert_eq!(schema1.feature_count(), 14);
+        assert_eq!(schema1.feature_count(), 36);
     }
 
     #[test]
@@ -189,6 +299,7 @@ mod tests {
             action_results: 1,
             chosen_action: "speak".to_string(),
             delivered: true,
+            ..TurnReplayRow::default()
         };
 
         let features = extract_features_from_replay(&row);
@@ -212,10 +323,58 @@ mod tests {
             action_results: 0,
             chosen_action: "silent".to_string(),
             delivered: false,
+            ..TurnReplayRow::default()
         };
 
         let features = extract_features_from_replay(&row);
         assert_eq!(features.label, 0.0);
+    }
+
+    #[test]
+    fn missing_pre_decision_fields_are_zero_with_absent_flag() {
+        let row = TurnReplayRow {
+            propensity: 0.5,
+            salience: 10,
+            attention: "attend".to_string(),
+            priority: "normal".to_string(),
+            scope_kind: "conversation".to_string(),
+            event_type: "message_received".to_string(),
+            chosen_action: "silent".to_string(),
+            ..TurnReplayRow::default()
+        };
+        let features = extract_features_from_replay(&row);
+        let extra = &features.features[14..];
+        assert_eq!(extra.len(), 22);
+        assert!(
+            extra.iter().all(|v| *v == 0.0),
+            "legacy nulls must be 0 + presence 0, got {extra:?}"
+        );
+
+        let present = TurnReplayRow {
+            mentioned_bot: Some(true),
+            reply_to_bot: Some(false),
+            is_private: Some(true),
+            secs_since_bot_spoke: Some(60),
+            secs_since_last_inbound: None,
+            burst_len: Some(2),
+            group_activity_1m: Some(3),
+            msg_chars: Some(8),
+            has_question: Some(true),
+            pre_state_delta_lines: Some(1),
+            turngate_score: None,
+            chosen_action: "speak".to_string(),
+            delivered: true,
+            ..TurnReplayRow::default()
+        };
+        let features = extract_features_from_replay(&present);
+        assert_eq!(features.features[14], 1.0); // mentioned_bot
+        assert_eq!(features.features[15], 1.0); // mentioned_bot_present
+        assert_eq!(features.features[16], 0.0); // reply_to_bot
+        assert_eq!(features.features[17], 1.0); // reply_to_bot_present
+        assert_eq!(features.features[22], 0.0); // secs_since_last_inbound value
+        assert_eq!(features.features[23], 0.0); // secs_since_last_inbound absent
+        assert_eq!(features.features[34], 0.0); // turngate_score value
+        assert_eq!(features.features[35], 0.0); // turngate_score absent
     }
 
     #[test]

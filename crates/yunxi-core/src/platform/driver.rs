@@ -611,10 +611,11 @@ async fn observe(
         // reported so the host can release the lease they carry.
         let report = match outcome {
             ProcessingOutcome::Observed(observation) => {
+                let features = capture_pre_decision_features(&event, runtime);
                 let state_transitions = runtime.take_turn_transitions();
                 // 兼容宿主没有规划器：这一轮的动作总是"沉默"——而沉默也是决策的一种，
                 // 照样记一条（**缺席本身是训练数据**）。
-                let replay = crate::replay::TurnReplay::planned(
+                let mut replay = crate::replay::TurnReplay::planned(
                     &observation,
                     crate::replay::ReplayAction::Silent,
                     false,
@@ -622,6 +623,7 @@ async fn observe(
                     &state_transitions,
                     observation.expression_disposition,
                 );
+                attach_pre_decision(&mut replay, features, &event, runtime);
                 TurnReport {
                     outcome: TurnOutcome::Planned {
                         plan: DecisionPlan::silent(),
@@ -684,11 +686,16 @@ async fn record(
             actions,
             ..
         }) => {
+            let features = capture_pre_decision_features(event, runtime);
             let state_transitions = runtime.take_turn_transitions();
             let advisor = runtime
                 .services()
                 .and_then(|s| s.neuro_advisor.as_ref().map(Arc::clone));
-            let report = planned_report(observation, &plan, actions, state_transitions, advisor);
+            let mut report =
+                planned_report(observation, &plan, actions, state_transitions, advisor);
+            if let Some(replay) = report.replay.as_mut() {
+                attach_pre_decision(replay, features, event, runtime);
+            }
             observer.on_turn(event, &report).await;
         }
         Ok(PlannedProcessingOutcome::RejectedEvent { .. }) => {
@@ -703,6 +710,31 @@ async fn record(
         }
         Err(error) => observer.on_planner_error(event, &error).await,
     }
+}
+
+/// Snapshot pre-decision features from the inbound event and the runtime
+/// tracker. Must run **before** `take_turn_transitions` (that reset clears
+/// the frozen delta count) and **before** the speak/silent classification.
+fn capture_pre_decision_features(
+    event: &WorldEvent,
+    runtime: &CognitiveRuntime,
+) -> crate::PreDecisionFeatures {
+    crate::compute_pre_decision_features(
+        event,
+        runtime.scope_activity(),
+        runtime.pre_decision_delta_lines(),
+    )
+}
+
+fn attach_pre_decision(
+    replay: &mut crate::replay::TurnReplay,
+    features: crate::PreDecisionFeatures,
+    event: &WorldEvent,
+    runtime: &mut CognitiveRuntime,
+) {
+    let spoke = replay.chosen_action == crate::replay::ReplayAction::Speak.as_str();
+    replay.pre_decision = Some(features);
+    crate::commit_scope_activity(event, runtime.scope_activity_mut(), spoke);
 }
 
 fn planned_report(
@@ -1604,6 +1636,71 @@ mod tests {
             replay.expression_disposition,
             Some(crate::ImpulseDisposition::Spoken),
             "走到表达闸门、又真的说出口的一轮，读数必须是 impulse_spoken"
+        );
+    }
+
+    #[test]
+    fn speaking_does_not_mutate_logged_pre_decision_features() {
+        let conversation_id = ConversationId::new();
+
+        struct ReplyModel {
+            conversation_id: ConversationId,
+        }
+
+        impl ModelBackend for ReplyModel {
+            fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+                let conversation_id = self.conversation_id;
+                Box::pin(async move {
+                    Ok(DecisionPlan {
+                        disposition: DecisionDisposition::Reply,
+                        intents: vec![CognitiveIntent::reply(
+                            conversation_id,
+                            MessageContent::text("在的"),
+                        )],
+                        state_updates: Vec::new(),
+                        expectations: Vec::new(),
+                        goal: None,
+                    })
+                })
+            }
+        }
+
+        let event = message_event(conversation_id);
+        let expected = crate::compute_pre_decision_features(
+            &event,
+            &crate::ScopeActivityTracker::default(),
+            0,
+        );
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+        runtime.install_services(CoreServices::new(Arc::new(ReplyModel { conversation_id })));
+        block_on(handle.submit(event)).expect("submit");
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
+
+        let replay = observer.replays[0]
+            .as_ref()
+            .expect("speak turn must carry a replay");
+        assert_eq!(replay.chosen_action, "speak");
+        let features = replay
+            .pre_decision
+            .as_ref()
+            .expect("pre-decision features must be attached");
+        assert_eq!(features.mentioned_bot, expected.mentioned_bot);
+        assert_eq!(features.reply_to_bot, expected.reply_to_bot);
+        assert_eq!(features.is_private, expected.is_private);
+        assert_eq!(features.secs_since_bot_spoke, None);
+        assert_eq!(features.secs_since_last_inbound, None);
+        assert_eq!(features.burst_len, 1);
+        assert_eq!(features.msg_chars, expected.msg_chars);
+        assert_eq!(features.has_question, expected.has_question);
+        assert!(
+            features.turngate_score.is_none(),
+            "TurnGate is not scored on this path"
         );
     }
 
