@@ -2203,11 +2203,23 @@ mod tests {
         model: Arc<dyn ModelBackend>,
         advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
     ) -> Recorder {
+        drive_with_model_advisor_and_quiet(conversation_id, model, advisor, None)
+    }
+
+    fn drive_with_model_advisor_and_quiet(
+        conversation_id: ConversationId,
+        model: Arc<dyn ModelBackend>,
+        advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
+        quiet: Option<Arc<dyn crate::QuietSpeakGate>>,
+    ) -> Recorder {
         let (handle, mut runtime) =
             CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
         let mut services = CoreServices::new(model);
         if let Some(advisor) = advisor {
             services = services.with_neuro_advisor(advisor);
+        }
+        if let Some(quiet) = quiet {
+            services = services.with_quiet_speak_gate(quiet);
         }
         runtime.install_services(services);
         block_on(handle.submit(message_event(conversation_id))).expect("submit");
@@ -2218,6 +2230,13 @@ mod tests {
         };
         block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
         observer
+    }
+
+    struct SuppressingQuietGate;
+    impl crate::QuietSpeakGate for SuppressingQuietGate {
+        fn consult(&self, _event: &WorldEvent) -> crate::QuietConsult {
+            crate::QuietConsult::suppress_turn()
+        }
     }
 
     #[test]
@@ -2385,6 +2404,28 @@ mod tests {
         assert_eq!(
             replay.decision_reason.as_deref(),
             Some("non_speak_silent_action")
+        );
+    }
+
+    #[test]
+    fn quiet_commitment_suppresses_planned_reply_before_dispatch() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_advisor_and_quiet(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            None,
+            Some(Arc::new(SuppressingQuietGate) as Arc<dyn crate::QuietSpeakGate>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "silent");
+        assert!(
+            observer.delivered[0].is_empty(),
+            "quiet commitment must drop the speak before dispatch"
+        );
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some(crate::QUIET_COMMITMENT_REASON)
         );
     }
 }

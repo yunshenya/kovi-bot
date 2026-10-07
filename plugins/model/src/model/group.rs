@@ -1633,6 +1633,12 @@ async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {
     {
         warn!("清除群级降温压力失败 (群组: {group_id}): {error}");
     }
+    crate::quiet_commitment::erase_qq_group(group_id);
+    if let Some(store) = crate::yunxi::behavioral_store()
+        && let Err(error) = store.delete_group_qq(group_id).await
+    {
+        warn!("清除群行为记忆失败 (群组: {group_id}): {error}");
+    }
 
     let core_erasure = match crate::yunxi::begin_qq_group_data_erasure(group_id).await {
         Ok(erasure) => erasure,
@@ -1910,6 +1916,24 @@ pub(crate) async fn mark_group_reply_sent(group_id: i64) {
 /// 产生，这里用的是计划时已知的发言者。乐观的代价有界——万一那条回复最终
 /// 没发出去，焦点也只会让同一个人的后续消息按接续处理一次，TTL 到期自然
 /// 结束，不会误伤别人（焦点一被别人的发言打断就没了）。
+pub(crate) async fn clear_group_conversation_focus(group_id: i64) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    if let Some(state) = states.get_mut(&group_id) {
+        state.conversation_focus = None;
+    }
+}
+
+pub(crate) async fn clear_group_conversation_focus_user(group_id: i64, user_id: i64) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    if let Some(state) = states.get_mut(&group_id)
+        && state
+            .conversation_focus
+            .is_some_and(|focus| focus.user_id == user_id)
+    {
+        state.conversation_focus = None;
+    }
+}
+
 pub(crate) async fn note_group_conversation_focus(group_id: i64, user_id: i64, continuation: bool) {
     if !config::get().group_interjection().continuation_enabled() {
         return;

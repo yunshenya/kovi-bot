@@ -69,6 +69,7 @@ mod model;
 mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 pub(crate) mod qq_call;
+mod quiet_commitment;
 mod redis_store;
 mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
@@ -753,6 +754,8 @@ async fn main() {
             if core_supported
                 && !group_paused
                 && !bridge.is_user_blocked(event.user_id)
+                && !crate::quiet_commitment::qq_person_is_quiet(Some(group_id), event.user_id)
+                && !crate::quiet_commitment::qq_group_is_quiet(group_id)
                 && crate::model::group_conversation_focus_user_now(group_id, event.user_id)
                 && crate::yunxi::bridge::group_message_is_plain_continuation(&event)
             {

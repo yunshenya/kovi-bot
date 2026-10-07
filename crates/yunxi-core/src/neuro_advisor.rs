@@ -57,6 +57,7 @@ pub(crate) enum NeuroDecisionReason {
     AdvisorConfirmedSpeak,
     AdvisorConfirmedSilent,
     AdvisorSpokeWithoutGeneration,
+    QuietCommitment,
 }
 
 impl NeuroDecisionReason {
@@ -70,6 +71,7 @@ impl NeuroDecisionReason {
             Self::AdvisorConfirmedSpeak => "advisor_confirmed_speak",
             Self::AdvisorConfirmedSilent => "advisor_confirmed_silent",
             Self::AdvisorSpokeWithoutGeneration => "advisor_spoke_without_generation",
+            Self::QuietCommitment => crate::quiet_speak::QUIET_COMMITMENT_REASON,
         }
     }
 }

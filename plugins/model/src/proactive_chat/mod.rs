@@ -1019,6 +1019,9 @@ impl ProactiveChatManager {
         user_id: i64,
         decision_key: Option<String>,
     ) -> Result<bool> {
+        if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
+            return Ok(false);
+        }
         let Some((readings, mind_signals)) = self.proactive_readings_for(user_id).await? else {
             return Ok(false);
         };

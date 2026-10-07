@@ -61,6 +61,17 @@ pub struct SilenceConfig {
     /// 的时候恰好没作用。要只看不动就显式写 `false`，那时只打 `[GROUP_COOLING]`
     /// 影子日志。
     group_cooling_enabled: bool,
+    /// Quiet commitment: a directed request to stop replying becomes a
+    /// `boundary` (+ honoring `promise`) in the behavioral index. Default on —
+    /// this is the speak-gate constraint, not a shadow log.
+    quiet_commitment_enabled: bool,
+    /// Default quiet window when the user did not state a duration (seconds).
+    quiet_commitment_default_secs: u64,
+    /// Upper bound on a stated or default quiet window (seconds).
+    quiet_commitment_max_secs: u64,
+    /// Allow one model-generated acknowledgement on the requesting turn, then
+    /// silence. `false` suppresses even that first reply.
+    quiet_commitment_acknowledge_once: bool,
     /// 相处证据是不是交给模型判（默认开）。
     ///
     /// 关掉之后**没有任何判据在跑**：字面词表已在 2026-09-14 删除（它维护不到底，
@@ -99,6 +110,10 @@ impl Default for SilenceConfig {
             decay_days: 30,
             warm_recovery_count: 2,
             group_cooling_enabled: true,
+            quiet_commitment_enabled: true,
+            quiet_commitment_default_secs: 4 * 60 * 60,
+            quiet_commitment_max_secs: 24 * 60 * 60,
+            quiet_commitment_acknowledge_once: true,
             relation_evidence_model_enabled: true,
             interjection_tension_start: 0.15,
             interjection_tension_end: 0.6,
@@ -161,6 +176,22 @@ impl SilenceConfig {
         self.interjection_cooling_min_scale
     }
 
+    pub fn quiet_commitment_enabled(&self) -> bool {
+        self.quiet_commitment_enabled
+    }
+
+    pub fn quiet_commitment_default_secs(&self) -> u64 {
+        self.quiet_commitment_default_secs
+    }
+
+    pub fn quiet_commitment_max_secs(&self) -> u64 {
+        self.quiet_commitment_max_secs
+    }
+
+    pub fn quiet_commitment_acknowledge_once(&self) -> bool {
+        self.quiet_commitment_acknowledge_once
+    }
+
     #[cfg(test)]
     pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -180,6 +211,14 @@ impl SilenceConfig {
         }
         if self.warm_recovery_count == 0 {
             return Err(anyhow::anyhow!("提前解除静默所需的友好条数必须大于0"));
+        }
+        if self.quiet_commitment_enabled {
+            if self.quiet_commitment_default_secs == 0 {
+                return Err(anyhow::anyhow!("quiet commitment 的默认时长必须大于 0 秒"));
+            }
+            if self.quiet_commitment_max_secs < self.quiet_commitment_default_secs {
+                return Err(anyhow::anyhow!("quiet commitment 的上限必须不短于默认时长"));
+            }
         }
         for (name, start, end, min_scale) in [
             (
@@ -224,6 +263,8 @@ mod tests {
         assert!(config.enabled());
         // 群级降温是另一个维度、独立开关，同样默认开启。
         assert!(config.group_cooling_enabled());
+        assert!(config.quiet_commitment_enabled());
+        assert!(config.quiet_commitment_acknowledge_once());
         assert!(
             (config.interjection_tension_start() - 0.15).abs() < f32::EPSILON
                 && (config.interjection_tension_end() - 0.6).abs() < f32::EPSILON
@@ -249,6 +290,10 @@ mod tests {
             },
             SilenceConfig {
                 warm_recovery_count: 0,
+                ..SilenceConfig::default()
+            },
+            SilenceConfig {
+                quiet_commitment_default_secs: 0,
                 ..SilenceConfig::default()
             },
         ] {

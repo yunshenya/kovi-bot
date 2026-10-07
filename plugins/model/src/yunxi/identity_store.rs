@@ -51,6 +51,7 @@ pub(crate) struct PersonDomainDeletion {
     pub(crate) relations: u64,
     pub(crate) goals: u64,
     pub(crate) world_model: u64,
+    pub(crate) behavioral_items: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,6 +145,7 @@ impl PersonDomainDeletion {
             + self.relations
             + self.goals
             + self.world_model
+            + self.behavioral_items
     }
 }
 
@@ -1072,6 +1074,13 @@ impl PostgresIdentityStore {
                 .await
                 .map_err(IdentityStoreError::storage)?
                 .rows_affected();
+            deleted.behavioral_items +=
+                query("DELETE FROM yunxi_behavioral_items WHERE person_id = $1")
+                    .bind(person_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(IdentityStoreError::storage)?
+                    .rows_affected();
             deleted.external_identities +=
                 query("DELETE FROM yunxi_external_identities WHERE person_id = $1")
                     .bind(person_id)
@@ -1150,6 +1159,13 @@ impl PostgresIdentityStore {
                 .await
                 .map_err(IdentityStoreError::storage)?
                 .rows_affected();
+            deleted.behavioral_items +=
+                query("DELETE FROM yunxi_behavioral_items WHERE conversation_id = $1")
+                    .bind(conversation_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(IdentityStoreError::storage)?
+                    .rows_affected();
         }
 
         transaction

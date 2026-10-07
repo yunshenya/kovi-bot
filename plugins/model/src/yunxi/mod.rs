@@ -2,6 +2,7 @@ mod affect_store;
 pub(crate) mod asset_files;
 pub(crate) mod asset_store;
 pub(crate) mod autonomous;
+mod behavioral_store;
 pub(crate) mod bot_state;
 pub(crate) mod bridge;
 mod calibration_store;
@@ -68,6 +69,7 @@ mod wake_e2e;
 
 use affect_store::PostgresAffectStore;
 use anyhow::{Context, Result};
+use behavioral_store::PostgresBehavioralStore;
 use calibration_store::PostgresCalibrationStore;
 use delivery_ledger::PostgresDeliveryLedger;
 use executive_store::PostgresExecutiveStore;
@@ -131,6 +133,7 @@ static GAG_STORE: OnceLock<Arc<PostgresGagStore>> = OnceLock::new();
 /// 群级降温压力（"这个群还欢迎她主动开口吗"）：只降未点名插话的频率，
 /// 默认只影子观察（`silence.group_cooling_enabled = false`）。
 static GROUP_COOLING_STORE: OnceLock<Arc<PostgresGroupCoolingStore>> = OnceLock::new();
+static BEHAVIORAL_STORE: OnceLock<Arc<PostgresBehavioralStore>> = OnceLock::new();
 /// World Model v4 persistence store. It is initialized with the rest of the
 /// mandatory cognitive stores when PostgreSQL is available.
 static WORLD_MODEL_STORE: OnceLock<Arc<world_model_store::PostgresWorldModelStore>> =
@@ -205,6 +208,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
         && RELATION_STORE.get().is_some()
         && RELATION_NOTE_STORE.get().is_some()
         && GROUP_COOLING_STORE.get().is_some()
+        && BEHAVIORAL_STORE.get().is_some()
         && GOAL_STORE.get().is_some()
         && DELIVERY_LEDGER.get().is_some()
         && MIND_STORE.get().is_some()
@@ -350,6 +354,15 @@ pub(crate) async fn initialize_database() -> Result<()> {
         let store = Arc::new(PostgresGroupCoolingStore::new(pool.clone()));
         store.initialize_schema().await?;
         let _ = GROUP_COOLING_STORE.set(store);
+    }
+    if BEHAVIORAL_STORE.get().is_none() {
+        let store = Arc::new(PostgresBehavioralStore::new(pool.clone()));
+        store.initialize_schema().await?;
+        match store.load_active().await {
+            Ok(records) => crate::quiet_commitment::restore_records(records),
+            Err(error) => warn!("Yunxi behavioral items failed to reload: {error}"),
+        }
+        let _ = BEHAVIORAL_STORE.set(store);
     }
     if GOAL_STORE.get().is_none() {
         let store = Arc::new(PostgresGoalStore::new(pool.clone()));
@@ -766,6 +779,10 @@ pub(crate) fn goal_store() -> Option<Arc<PostgresGoalStore>> {
 /// 冷不冷"处理——抽样照常放行：这是降频通道，失败方向必须是允许。
 pub(crate) fn group_cooling_store() -> Option<Arc<PostgresGroupCoolingStore>> {
     GROUP_COOLING_STORE.get().cloned()
+}
+
+pub(crate) fn behavioral_store() -> Option<Arc<PostgresBehavioralStore>> {
+    BEHAVIORAL_STORE.get().cloned()
 }
 
 pub(crate) fn delivery_ledger() -> Option<Arc<PostgresDeliveryLedger>> {
@@ -1604,11 +1621,13 @@ pub(crate) fn refresh_executive_capability() {
 }
 
 pub(crate) async fn begin_qq_user_data_erasure(user_id: i64) -> Result<bridge::UserDataErasure> {
+    crate::quiet_commitment::erase_qq_user(user_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_user_data_erasure(user_id).await
 }
 
 pub(crate) async fn begin_qq_group_data_erasure(group_id: i64) -> Result<bridge::GroupDataErasure> {
+    crate::quiet_commitment::erase_qq_group(group_id);
     let bridge = CORE_BRIDGE.get().context("Yunxi CoreBridge 尚未安装")?;
     bridge.begin_group_data_erasure(group_id).await
 }
@@ -2808,6 +2827,10 @@ mod erasure_tests {
         crate::yunxi::dialogue_store::initialize_schema(pool)
             .await
             .expect("应初始化 dialogue sample schema");
+        crate::yunxi::behavioral_store::PostgresBehavioralStore::new(pool.clone())
+            .initialize_schema()
+            .await
+            .expect("应初始化 behavioral schema");
         store
     }
 

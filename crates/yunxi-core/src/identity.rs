@@ -80,6 +80,7 @@ domain_id!(EventId);
 domain_id!(GoalId);
 domain_id!(OpenLoopId);
 domain_id!(MemoryId);
+domain_id!(BehavioralItemId);
 
 /// **一件长期认知对象归谁。**
 ///

@@ -9690,7 +9690,33 @@ impl ModelBackend for KoviModelBackend {
             {
                 let addressed = conversation_kind_is_direct(input)
                     || message.is_some_and(explicitly_addressed_group_message);
-                if addressed {
+                let consecutive_same_user = {
+                    let last = her_recent_visible_replies(input, 1);
+                    repeats_recent_reply(&last, plan.content.as_str()).is_some()
+                        && (conversation_kind_is_direct(input)
+                            || sender_user_id.is_some_and(|user_id| match conversation {
+                                QqConversation::Group { group_id } => {
+                                    crate::model::group_conversation_focus_user_now(
+                                        group_id, user_id,
+                                    )
+                                }
+                                QqConversation::Private { .. } => true,
+                            }))
+                };
+                if consecutive_same_user {
+                    kovi::log::info!(
+                        "Yunxi Core consecutive same-user repeat dropped: event_id={} message_id={} conversation_id={} previous={}",
+                        input.event.id(),
+                        message_id_for_log(input),
+                        conversation_id_for_log(input),
+                        truncate_utf8_prefix_to_bytes(&previous, CORE_REPEAT_ARCHIVE_BYTES),
+                    );
+                    crate::model::finish(ticket).await;
+                    return Ok(silent_with_interaction_cues(
+                        input,
+                        parsed_response.interaction_cues,
+                    ));
+                } else if addressed {
                     kovi::log::warn!(
                         "Yunxi Core reply repeats her own recent line: event_id={} message_id={} conversation_id={} previous={}",
                         input.event.id(),
@@ -13764,6 +13790,12 @@ mod tests {
         }
         assert!(super::repeats_recent_reply(&[], "随便一句").is_none());
         assert!(super::repeats_recent_reply(&recent, "   ").is_none());
+
+        let consecutive = vec!["好，那我不回你了。".to_string()];
+        assert!(
+            super::repeats_recent_reply(&consecutive, "好，那我不回了。").is_some(),
+            "the production consecutive acknowledgement must count as a near-duplicate"
+        );
     }
 
     /// 群里主动接话时，重复的那条去掉、**其余照发**；整条都在重复才沉默。

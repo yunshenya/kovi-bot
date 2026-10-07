@@ -1054,12 +1054,21 @@ warm_recovery_count = 2
 group_cooling_enabled = true
 
 # 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。被 @ / 被引用不受影响。
+# 对方明确让她别回（quiet commitment）仍是硬闸，不受这条曲线影响。
 interjection_tension_start = 0.15
 interjection_tension_end = 0.6
 interjection_tension_min_scale = 0.25
 interjection_cooling_start = 0.2
 interjection_cooling_end = 0.6
 interjection_cooling_min_scale = 0.25
+
+# 对方明确让她别回 / 先别说话：写成行为记忆里的 boundary（+ 她认下的 promise），
+# 开口闸同步查询。默认开。acknowledge_once = true 时，提出请求的那一轮最多回
+# 一句模型生成的确认，随后对该人（或全群）静默，直到过期或对方明确再把她叫回来。
+quiet_commitment_enabled = true
+quiet_commitment_default_secs = 14400
+quiet_commitment_max_secs = 86400
+quiet_commitment_acknowledge_once = true
 
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #
