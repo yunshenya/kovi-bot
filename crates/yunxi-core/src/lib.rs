@@ -238,8 +238,8 @@ pub use crate::state::working_memory::{
 };
 pub use behavioral::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource,
-    BehavioralStatus, BehavioralView, LiftedReason, MAX_BEHAVIORAL_INDEX, QuietReason,
-    QuietScopeKind,
+    BehavioralStatus, BehavioralView, LiftedReason, MAX_BEHAVIORAL_INDEX, MAX_FOLLOWUPS_DUE,
+    MAX_PLANNER_OWN_PROMISES, OwnPromiseBrief, QuietReason, QuietScopeKind,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,

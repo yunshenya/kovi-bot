@@ -4711,6 +4711,14 @@ impl CognitiveRuntime {
             .with_activated_open_loops(activations)
             .with_prediction_errors(prediction_errors);
 
+        if let Some(view) = self
+            .services
+            .as_ref()
+            .and_then(|services| services.behavioral_view.as_deref())
+        {
+            input = input.with_own_promises(view.open_promises(person_id, conversation_id, now));
+        }
+
         input
     }
 

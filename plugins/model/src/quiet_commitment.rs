@@ -13,9 +13,9 @@ use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use yunxi_core::{
-    BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralView,
-    ConversationId, EventId, LiftedReason, PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate,
-    WorldEvent, WorldEventKind,
+    BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralStatus,
+    BehavioralView, ConversationId, EventId, LiftedReason, MAX_FOLLOWUPS_DUE, OwnPromiseBrief,
+    PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
 };
 
 const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
@@ -82,6 +82,13 @@ pub(crate) struct QuietPersistRow {
     pub(crate) qq_user_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DuePromiseFollowup {
+    pub(crate) brief: OwnPromiseBrief,
+    pub(crate) qq_group_id: Option<i64>,
+    pub(crate) qq_user_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QuietPolicy {
     enabled: bool,
@@ -124,6 +131,7 @@ struct QuietLedger {
     overlay: HashMap<QqKey, QqQuiet>,
     turns: HashMap<EventId, TurnBinding>,
     latest_turn: HashMap<QqKey, EventId>,
+    own_locators: HashMap<yunxi_core::BehavioralItemId, QqKey>,
 }
 
 impl Default for QuietLedger {
@@ -133,6 +141,7 @@ impl Default for QuietLedger {
             overlay: HashMap::new(),
             turns: HashMap::new(),
             latest_turn: HashMap::new(),
+            own_locators: HashMap::new(),
         }
     }
 }
@@ -507,6 +516,55 @@ impl QuietLedger {
         })
     }
 
+    fn record_own_promise(
+        &mut self,
+        item: BehavioralItem,
+        qq_group_id: Option<i64>,
+        qq_user_id: Option<i64>,
+    ) -> Option<QuietPersistRow> {
+        let now = Utc::now();
+        self.expire(now);
+        if !item.is_own_promise(now) {
+            return None;
+        }
+        let id = item.id;
+        if let Some(user_id) = qq_user_id {
+            self.own_locators
+                .insert(id, QqKey::person(qq_group_id, user_id));
+        } else if let Some(group_id) = qq_group_id {
+            self.own_locators.insert(id, QqKey::group(group_id));
+        }
+        let row = QuietPersistRow {
+            item: item.clone(),
+            qq_group_id,
+            qq_user_id,
+        };
+        self.upsert_item(item);
+        Some(row)
+    }
+
+    fn lift_own_promise(&mut self, id: yunxi_core::BehavioralItemId, reason: LiftedReason) {
+        let now = Utc::now();
+        self.index.lift_id(id, reason, now);
+        self.own_locators.remove(&id);
+    }
+
+    fn due_followups(&mut self, now: DateTime<Utc>) -> Vec<DuePromiseFollowup> {
+        self.expire(now);
+        self.index
+            .followups_due(now, MAX_FOLLOWUPS_DUE)
+            .into_iter()
+            .map(|brief| {
+                let key = self.own_locators.get(&brief.id).copied();
+                DuePromiseFollowup {
+                    brief,
+                    qq_group_id: key.and_then(|key| (key.group_id > 0).then_some(key.group_id)),
+                    qq_user_id: key.and_then(|key| (key.user_id > 0).then_some(key.user_id)),
+                }
+            })
+            .collect()
+    }
+
     fn snapshot(&self, now: DateTime<Utc>) -> Vec<QuietPersistRow> {
         self.index
             .snapshot_active(now)
@@ -536,7 +594,18 @@ impl QuietLedger {
         self.index
             .restore(records.iter().map(|row| row.item.clone()).collect(), now);
         self.overlay.clear();
+        self.own_locators.clear();
         for row in records {
+            if row.item.is_own_promise(now) {
+                if let Some(user_id) = row.qq_user_id {
+                    self.own_locators
+                        .insert(row.item.id, QqKey::person(row.qq_group_id, user_id));
+                } else if let Some(group_id) = row.qq_group_id {
+                    self.own_locators
+                        .insert(row.item.id, QqKey::group(group_id));
+                }
+                continue;
+            }
             if !row.item.is_live(now) {
                 continue;
             }
@@ -582,6 +651,7 @@ impl QuietLedger {
             )
             .collect();
         self.overlay.retain(|key, _| key.user_id != user_id);
+        self.own_locators.retain(|_, key| key.user_id != user_id);
         self.turns.retain(|_, turn| turn.user_id != user_id);
         for person_id in person_ids {
             self.index.drop_person(person_id, now);
@@ -602,6 +672,7 @@ impl QuietLedger {
             )
             .collect();
         self.overlay.retain(|key, _| key.group_id != group_id);
+        self.own_locators.retain(|_, key| key.group_id != group_id);
         self.turns.retain(|_, turn| turn.group_id != Some(group_id));
         for conversation_id in conversations {
             self.index.drop_conversation(conversation_id, now);
@@ -966,6 +1037,117 @@ impl QuietSpeakGate for HostQuietSpeakGate {
             return QuietConsult::allow();
         };
         ledger.consult(event, Utc::now())
+    }
+}
+
+impl BehavioralView for HostQuietSpeakGate {
+    fn quiet_reason(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Option<yunxi_core::QuietReason> {
+        let mut ledger = lock_ledger()?;
+        ledger.expire(now);
+        ledger.index.quiet_reason(person_id, conversation_id, now)
+    }
+
+    fn open_promises(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OwnPromiseBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        ledger.index.open_promises(person_id, conversation_id, now)
+    }
+
+    fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        ledger.index.followups_due(now, budget)
+    }
+}
+
+pub(crate) fn open_promises_for(
+    person_id: Option<PersonId>,
+    conversation_id: Option<ConversationId>,
+) -> Vec<OwnPromiseBrief> {
+    HostQuietSpeakGate.open_promises(person_id, conversation_id, Utc::now())
+}
+
+pub(crate) fn due_promise_followups() -> Vec<DuePromiseFollowup> {
+    let Some(mut ledger) = lock_ledger() else {
+        return Vec::new();
+    };
+    ledger.due_followups(Utc::now())
+}
+
+pub(crate) fn record_own_promise(
+    item: BehavioralItem,
+    qq_group_id: Option<i64>,
+    qq_user_id: Option<i64>,
+) {
+    let row = {
+        let Some(mut ledger) = lock_ledger() else {
+            return;
+        };
+        ledger.record_own_promise(item, qq_group_id, qq_user_id)
+    };
+    let Some(row) = row else {
+        return;
+    };
+    if crate::yunxi::behavioral_store().is_none() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_row(row).await;
+    });
+}
+
+pub(crate) fn fulfill_own_promise(id: yunxi_core::BehavioralItemId) {
+    lift_own_promise(id, LiftedReason::Fulfilled);
+}
+
+pub(crate) fn release_own_promise(id: yunxi_core::BehavioralItemId) {
+    lift_own_promise(id, LiftedReason::Cancelled);
+}
+
+fn lift_own_promise(id: yunxi_core::BehavioralItemId, reason: LiftedReason) {
+    if let Some(mut ledger) = lock_ledger() {
+        ledger.lift_own_promise(id, reason);
+    }
+    if crate::yunxi::behavioral_store().is_none() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_status(id, reason).await;
+    });
+}
+
+async fn persist_own_row(row: QuietPersistRow) {
+    let Some(store) = crate::yunxi::behavioral_store() else {
+        return;
+    };
+    if let Err(error) = store.upsert_item(&row).await {
+        kovi::log::warn!("Yunxi own-promise persist failed: {error}");
+    }
+}
+
+async fn persist_own_status(id: yunxi_core::BehavioralItemId, reason: LiftedReason) {
+    let Some(store) = crate::yunxi::behavioral_store() else {
+        return;
+    };
+    if let Err(error) = store
+        .update_status(id, BehavioralStatus::Cancelled, reason)
+        .await
+    {
+        kovi::log::warn!("Yunxi own-promise status persist failed: {error}");
     }
 }
 
@@ -1359,5 +1541,36 @@ mod tests {
         );
         erase_qq_user(user_id);
         erase_qq_group(group_id);
+    }
+
+    #[test]
+    fn own_promises_do_not_quiet_and_come_due_with_qq_locators() {
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let item = BehavioralItem::own_promise(
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            "明天提醒对方".to_owned(),
+            "明天提醒你".to_owned(),
+            now,
+            Some(now - Duration::minutes(1)),
+            Some(now + Duration::days(1)),
+            0.9,
+        );
+        ledger.record_own_promise(item, None, Some(42));
+        assert!(
+            ledger
+                .index
+                .quiet_reason(Some(person_id), Some(conversation_id), now)
+                .is_none(),
+            "own promises must not quiet speak"
+        );
+        let due = ledger.due_followups(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].qq_user_id, Some(42));
+        assert_eq!(due[0].brief.summary, "明天提醒对方");
     }
 }

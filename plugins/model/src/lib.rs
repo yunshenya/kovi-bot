@@ -68,6 +68,7 @@ mod interjection_modulation;
 mod model;
 mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
+mod own_promise;
 pub(crate) mod qq_call;
 mod quiet_commitment;
 mod redis_store;
