@@ -429,7 +429,7 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
             .filter(|s| !s.is_empty())
             .count();
 
-        let features_row = crate::TurnReplayRow {
+        let mut features_row = crate::TurnReplayRow {
             salience: replay.salience.into(),
             attention: replay.attention.clone(),
             priority: replay.priority.clone(),
@@ -438,7 +438,9 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
             state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
             chosen_action: replay.chosen_action.clone(),
             hour_of_day: replay.hour_of_day,
+            ..crate::TurnReplayRow::default()
         };
+        features_row.apply_pre_decision(replay);
 
         let turn_features = crate::extract_features_from_replay(&features_row);
         let output = self.predict_turn_decision(&turn_features.features)?;
@@ -637,6 +639,7 @@ mod tests {
             decision_source: None,
             decision_reason: None,
             hour_of_day: Some(12),
+            pre_decision: None,
         }
     }
 

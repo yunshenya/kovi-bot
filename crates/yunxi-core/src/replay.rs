@@ -118,6 +118,12 @@ pub struct TurnReplay {
     /// hour features do not skew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hour_of_day: Option<u8>,
+    /// Features computed strictly before the speak/silent decision.
+    ///
+    /// `None` = this record predates the pre-decision columns (or the host
+    /// never attached them). Missing is not the same as "all zeros".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_decision: Option<crate::pre_decision::PreDecisionFeatures>,
 }
 
 impl TurnReplay {
@@ -155,6 +161,7 @@ impl TurnReplay {
             decision_source: None,
             decision_reason: None,
             hour_of_day: None,
+            pre_decision: None,
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),

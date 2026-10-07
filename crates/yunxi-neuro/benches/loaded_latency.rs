@@ -42,6 +42,7 @@ fn main() {
             state_delta_lines: 3,
             chosen_action: "speak".to_string(),
             hour_of_day: Some(15),
+            ..TurnReplayRow::default()
         },
         TurnReplayRow {
             salience: 15,
@@ -52,6 +53,7 @@ fn main() {
             state_delta_lines: 0,
             chosen_action: "silent".to_string(),
             hour_of_day: Some(3),
+            ..TurnReplayRow::default()
         },
     ];
 

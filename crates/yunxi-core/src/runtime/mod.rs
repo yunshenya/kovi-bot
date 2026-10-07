@@ -891,6 +891,15 @@ pub struct CognitiveRuntime {
     services: Option<Arc<CoreServices>>,
     mind: Option<InstalledMindProvider>,
     executive: ExecutiveController,
+    /// Rolling inbound/outbound times per conversation. Features are read
+    /// before the speak/silent decision; speak updates land only afterwards.
+    scope_activity: crate::ScopeActivityTracker,
+    /// State-delta line count frozen before action dispatch. While this is
+    /// false, every new transition refreshes the snapshot (observe-only and
+    /// silent turns never dispatch, so the running count *is* the pre-decision
+    /// count).
+    pre_decision_deltas_frozen: bool,
+    pre_decision_delta_lines: u16,
 }
 
 /// 装了 `Debug` 的来源句柄：`CognitiveRuntime` 是 `Debug` 的，而 trait object 不是。
@@ -1278,6 +1287,9 @@ impl CognitiveRuntime {
                 services: None,
                 mind: None,
                 executive: ExecutiveController::default(),
+                scope_activity: crate::ScopeActivityTracker::default(),
+                pre_decision_deltas_frozen: false,
+                pre_decision_delta_lines: 0,
             },
         ))
     }
@@ -3995,6 +4007,10 @@ impl CognitiveRuntime {
         let mut tool_follow_up_events = Vec::new();
         let mut selected_action = None;
         let action_dispatch_started = std::time::Instant::now();
+        // Freeze pre-decision deltas before any speak/act crosses the port.
+        // Observe-only / silent paths never reach here; their running count
+        // stays honest because nothing post-decision is recorded.
+        self.freeze_pre_decision_deltas();
         if !plan.intents.is_empty() {
             observation = observation.with_stage(RuntimeStage::Arbitration);
         }
@@ -4955,6 +4971,33 @@ impl CognitiveRuntime {
             self.turn_transitions.remove(0);
         }
         self.turn_transitions.push(described);
+        if !self.pre_decision_deltas_frozen {
+            self.pre_decision_delta_lines =
+                crate::pre_decision::count_delta_lines(&self.turn_transitions);
+        }
+    }
+
+    /// Freeze the pre-decision state-delta count. Call immediately before
+    /// action dispatch so speak-induced transitions cannot inflate the value.
+    fn freeze_pre_decision_deltas(&mut self) {
+        self.pre_decision_delta_lines =
+            crate::pre_decision::count_delta_lines(&self.turn_transitions);
+        self.pre_decision_deltas_frozen = true;
+    }
+
+    #[must_use]
+    pub fn pre_decision_delta_lines(&self) -> u16 {
+        self.pre_decision_delta_lines
+    }
+
+    #[must_use]
+    pub fn scope_activity(&self) -> &crate::ScopeActivityTracker {
+        &self.scope_activity
+    }
+
+    #[must_use]
+    pub fn scope_activity_mut(&mut self) -> &mut crate::ScopeActivityTracker {
+        &mut self.scope_activity
     }
 
     /// 取走**本轮**产出的状态迁移（由回合报告调用，取走即清）。
@@ -4963,6 +5006,8 @@ impl CognitiveRuntime {
     /// 给的是跨回合的尾巴，这个给的是"刚刚这一轮改了什么"——宿主拿它记日志、上面板。
     #[must_use]
     pub fn take_turn_transitions(&mut self) -> Vec<String> {
+        self.pre_decision_deltas_frozen = false;
+        self.pre_decision_delta_lines = 0;
         std::mem::take(&mut self.turn_transitions)
     }
 

@@ -1259,6 +1259,7 @@ mod tests {
                     decision_source: None,
                     decision_reason: None,
                     hour_of_day: None,
+                    pre_decision: None,
                 };
                 // 三条：两条"她说会开口而什么都没发出去"（分歧），
                 // 一条"她说不会开口"；外加**一条无效行**（写 spoke 却没问过模型）。
@@ -1489,6 +1490,7 @@ mod tests {
                     decision_source: None,
                     decision_reason: None,
                     hour_of_day: None,
+                    pre_decision: None,
                 };
                 // 被门挡下的那一轮**没问过模型**（`consulted: false`），
                 // 而权重那一侧照样写了一格——这正是 `update_reading` 的形状。

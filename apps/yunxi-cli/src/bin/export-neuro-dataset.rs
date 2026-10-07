@@ -5,6 +5,7 @@
 //! `replayed_at`），`salience` / `state_delta_lines` 为 SMALLINT。
 //! `state_delta_lines` 仍写入 JSONL 便于审计，但 replay-v3 特征不再使用它
 //! （落库值是整轮合计，含开口之后的迁移）。
+//! PR #33 的 11 个可空 pre-decision 列作为可选字段导出，不进入 replay-v3 向量。
 
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,28 @@ pub struct ExportRow {
     pub state_delta_lines: i16,
     pub hour_of_day: u8,
     pub label_speak: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned_bot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_bot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs_since_bot_spoke: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs_since_last_inbound: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_len: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_activity_1m: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_chars: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_question: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_state_delta_lines: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turngate_score: Option<f32>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -199,7 +222,11 @@ async fn export_to_jsonl(
     let mut sql = String::from(
         "SELECT 
             occurred_at, salience, attention, priority, scope_kind, event_type,
-            state_delta_lines, chosen_action
+            state_delta_lines, chosen_action,
+            mentioned_bot, reply_to_bot, is_private,
+            secs_since_bot_spoke, secs_since_last_inbound,
+            burst_len, group_activity_1m, msg_chars, has_question,
+            pre_state_delta_lines, turngate_score
         FROM yunxi_turn_replays
         WHERE occurred_at >= $1 AND occurred_at < $2",
     );
@@ -240,6 +267,17 @@ async fn export_to_jsonl(
         let event_type: String = row.try_get("event_type")?;
         let state_delta_lines: i16 = row.try_get("state_delta_lines")?;
         let chosen_action: String = row.try_get("chosen_action")?;
+        let mentioned_bot: Option<bool> = row.try_get("mentioned_bot")?;
+        let reply_to_bot: Option<bool> = row.try_get("reply_to_bot")?;
+        let is_private: Option<bool> = row.try_get("is_private")?;
+        let secs_since_bot_spoke: Option<i32> = row.try_get("secs_since_bot_spoke")?;
+        let secs_since_last_inbound: Option<i32> = row.try_get("secs_since_last_inbound")?;
+        let burst_len: Option<i16> = row.try_get("burst_len")?;
+        let group_activity_1m: Option<i16> = row.try_get("group_activity_1m")?;
+        let msg_chars: Option<i16> = row.try_get("msg_chars")?;
+        let has_question: Option<bool> = row.try_get("has_question")?;
+        let pre_state_delta_lines: Option<i16> = row.try_get("pre_state_delta_lines")?;
+        let turngate_score: Option<f32> = row.try_get("turngate_score")?;
 
         let export_row = ExportRow {
             occurred_at,
@@ -251,6 +289,17 @@ async fn export_to_jsonl(
             state_delta_lines,
             hour_of_day: u8::try_from(occurred_at.hour()).unwrap_or(0),
             label_speak: chosen_action == "speak",
+            mentioned_bot,
+            reply_to_bot,
+            is_private,
+            secs_since_bot_spoke,
+            secs_since_last_inbound,
+            burst_len,
+            group_activity_1m,
+            msg_chars,
+            has_question,
+            pre_state_delta_lines,
+            turngate_score,
         };
 
         serde_json::to_writer(&mut writer, &export_row)?;
@@ -259,4 +308,58 @@ async fn export_to_jsonl(
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExportRow;
+
+    #[test]
+    fn old_rows_without_pre_decision_fields_deserialize_as_null() {
+        let json = r#"{
+            "occurred_at": "2026-09-20T12:00:00Z",
+            "salience": 70,
+            "attention": "attend",
+            "priority": "normal",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 2,
+            "hour_of_day": 12,
+            "label_speak": true
+        }"#;
+        let row: ExportRow = serde_json::from_str(json).expect("legacy export row");
+        assert_eq!(row.mentioned_bot, None);
+        assert_eq!(row.reply_to_bot, None);
+        assert_eq!(row.is_private, None);
+        assert_eq!(row.secs_since_bot_spoke, None);
+        assert_eq!(row.secs_since_last_inbound, None);
+        assert_eq!(row.burst_len, None);
+        assert_eq!(row.group_activity_1m, None);
+        assert_eq!(row.msg_chars, None);
+        assert_eq!(row.has_question, None);
+        assert_eq!(row.pre_state_delta_lines, None);
+        assert_eq!(row.turngate_score, None);
+    }
+
+    #[test]
+    fn explicit_nulls_stay_none() {
+        let json = r#"{
+            "occurred_at": "2026-09-20T03:00:00Z",
+            "salience": 10,
+            "attention": "observe_only",
+            "priority": "low",
+            "scope_kind": "conversation",
+            "event_type": "message_received",
+            "state_delta_lines": 0,
+            "hour_of_day": 3,
+            "label_speak": false,
+            "mentioned_bot": null,
+            "secs_since_bot_spoke": null,
+            "turngate_score": null
+        }"#;
+        let row: ExportRow = serde_json::from_str(json).expect("null export row");
+        assert_eq!(row.mentioned_bot, None);
+        assert_eq!(row.secs_since_bot_spoke, None);
+        assert_eq!(row.turngate_score, None);
+    }
 }

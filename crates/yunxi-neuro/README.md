@@ -119,6 +119,8 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 
 **刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。
 
+PR #33 的 11 个可空 pre-decision 列（`mentioned_bot`、`reply_to_bot`、`is_private`、`secs_since_bot_spoke`、`secs_since_last_inbound`、`burst_len`、`group_activity_1m`、`msg_chars`、`has_question`、`pre_state_delta_lines`、`turngate_score`）仍写入账本、并作为可选字段导出。它们**不**进入 replay-v3 输入向量；纳入模型需要 replay-v4 与 train/serve 对等测试。
+
 **特征维度**: 22 维 → 编码器 → 16 维 → 回合决策头
 
 ### 标签

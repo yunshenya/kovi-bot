@@ -33,6 +33,28 @@ struct ExportRow {
     state_delta_lines: i16,
     hour_of_day: u8,
     label_speak: bool,
+    #[serde(default)]
+    mentioned_bot: Option<bool>,
+    #[serde(default)]
+    reply_to_bot: Option<bool>,
+    #[serde(default)]
+    is_private: Option<bool>,
+    #[serde(default)]
+    secs_since_bot_spoke: Option<i32>,
+    #[serde(default)]
+    secs_since_last_inbound: Option<i32>,
+    #[serde(default)]
+    burst_len: Option<i16>,
+    #[serde(default)]
+    group_activity_1m: Option<i16>,
+    #[serde(default)]
+    msg_chars: Option<i16>,
+    #[serde(default)]
+    has_question: Option<bool>,
+    #[serde(default)]
+    pre_state_delta_lines: Option<i16>,
+    #[serde(default)]
+    turngate_score: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -735,6 +757,17 @@ fn export_row_to_replay_row(row: &ExportRow) -> yunxi_neuro::TurnReplayRow {
             "silent".to_string()
         },
         hour_of_day: Some(row.hour_of_day),
+        mentioned_bot: row.mentioned_bot,
+        reply_to_bot: row.reply_to_bot,
+        is_private: row.is_private,
+        secs_since_bot_spoke: row.secs_since_bot_spoke,
+        secs_since_last_inbound: row.secs_since_last_inbound,
+        burst_len: row.burst_len,
+        group_activity_1m: row.group_activity_1m,
+        msg_chars: row.msg_chars,
+        has_question: row.has_question,
+        pre_state_delta_lines: row.pre_state_delta_lines,
+        turngate_score: row.turngate_score,
     }
 }
 

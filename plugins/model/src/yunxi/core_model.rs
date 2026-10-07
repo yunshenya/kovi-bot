@@ -5446,7 +5446,7 @@ impl KoviModelBackend {
             .filter(|s| !s.is_empty())
             .count();
 
-        let features_row = yunxi_neuro::TurnReplayRow {
+        let mut features_row = yunxi_neuro::TurnReplayRow {
             salience: replay.salience.into(),
             attention: replay.attention.clone(),
             priority: replay.priority.clone(),
@@ -5455,7 +5455,9 @@ impl KoviModelBackend {
             state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
             chosen_action: replay.chosen_action.clone(),
             hour_of_day: replay.hour_of_day,
+            ..yunxi_neuro::TurnReplayRow::default()
         };
+        features_row.apply_pre_decision(replay);
 
         let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
         runtime.predict_turn_decision(&turn_features.features)

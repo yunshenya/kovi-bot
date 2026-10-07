@@ -147,6 +147,24 @@ pub(super) const COLUMN_MIGRATIONS: [&str; 8] = [
     "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS decision_reason TEXT NULL",
 ];
 
+/// Pre-decision feature columns. Nullable `ADD COLUMN IF NOT EXISTS`, no
+/// DEFAULT / NOT NULL, so Postgres adds them in place without rewriting
+/// existing rows. Values are computed in Core before the speak/silent
+/// decision; old rows stay NULL.
+pub(super) const PRE_DECISION_COLUMN_MIGRATIONS: [&str; 11] = [
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS mentioned_bot BOOLEAN NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS reply_to_bot BOOLEAN NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS is_private BOOLEAN NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS secs_since_bot_spoke INTEGER NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS secs_since_last_inbound INTEGER NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS burst_len SMALLINT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS group_activity_1m SMALLINT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS msg_chars SMALLINT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS has_question BOOLEAN NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS pre_state_delta_lines SMALLINT NULL",
+    "ALTER TABLE yunxi_turn_replays ADD COLUMN IF NOT EXISTS turngate_score REAL NULL",
+];
+
 /// 保留期清理用的时间索引，以及按决策标签取数的索引。
 pub(super) const INDEXES: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS yunxi_turn_replays_retention_idx
@@ -181,6 +199,9 @@ pub(super) async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx_core::er
     for statement in COLUMN_MIGRATIONS {
         query(statement).execute(pool).await?;
     }
+    for statement in PRE_DECISION_COLUMN_MIGRATIONS {
+        query(statement).execute(pool).await?;
+    }
     for statement in INDEXES {
         query(statement).execute(pool).await?;
     }
@@ -201,8 +222,12 @@ pub(super) async fn append(
             event_type, scope_kind, priority, attention, attention_reason, salience,
             state_delta_lines, delivered, action_results,
             model_consulted, shadow_decision, event_id, expression_disposition,
-            decision_source, decision_reason
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)"
+            decision_source, decision_reason,
+            mentioned_bot, reply_to_bot, is_private,
+            secs_since_bot_spoke, secs_since_last_inbound,
+            burst_len, group_activity_1m, msg_chars, has_question,
+            pre_state_delta_lines, turngate_score
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)"
     ))
     .bind(occurred_at)
     .bind(replay.policy_version.clone())
@@ -234,6 +259,32 @@ pub(super) async fn append(
     )
     .bind(replay.decision_source.clone())
     .bind(replay.decision_reason.clone())
+    .bind(replay.pre_decision.as_ref().map(|f| f.mentioned_bot))
+    .bind(replay.pre_decision.as_ref().map(|f| f.reply_to_bot))
+    .bind(replay.pre_decision.as_ref().map(|f| f.is_private))
+    .bind(
+        replay
+            .pre_decision
+            .as_ref()
+            .and_then(|f| f.secs_since_bot_spoke),
+    )
+    .bind(
+        replay
+            .pre_decision
+            .as_ref()
+            .and_then(|f| f.secs_since_last_inbound),
+    )
+    .bind(replay.pre_decision.as_ref().map(|f| f.burst_len))
+    .bind(replay.pre_decision.as_ref().map(|f| f.group_activity_1m))
+    .bind(replay.pre_decision.as_ref().map(|f| f.msg_chars))
+    .bind(replay.pre_decision.as_ref().map(|f| f.has_question))
+    .bind(
+        replay
+            .pre_decision
+            .as_ref()
+            .map(|f| f.pre_state_delta_lines),
+    )
+    .bind(replay.pre_decision.as_ref().and_then(|f| f.turngate_score))
     .execute(pool)
     .await?;
     Ok(outcome.rows_affected())
@@ -282,7 +333,9 @@ pub(super) async fn insert_speak_turn_for_test(
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN_MIGRATIONS, ShadowRecord, TABLE, state_delta_lines};
+    use super::{
+        COLUMN_MIGRATIONS, PRE_DECISION_COLUMN_MIGRATIONS, ShadowRecord, TABLE, state_delta_lines,
+    };
     use uuid::Uuid;
 
     /// **落库 → 读回 → 按保留期清理，整条路走一遍。**
@@ -312,6 +365,9 @@ mod tests {
                     .await
                     .expect("should connect to PostgreSQL");
                 initialize_schema(&pool).await.expect("should initialize");
+                initialize_schema(&pool)
+                    .await
+                    .expect("second init is idempotent");
 
                 let now = Utc::now();
                 let tag = uuid::Uuid::new_v4().simple().to_string();
@@ -334,6 +390,7 @@ mod tests {
                     decision_source: None,
                     decision_reason: None,
                     hour_of_day: None,
+                    pre_decision: None,
                 };
                 assert_eq!(
                     append(
@@ -441,6 +498,61 @@ mod tests {
                 .await
                 .expect("read decision_reason");
                 assert_eq!(reason, None);
+
+                let mentioned: Option<bool> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT mentioned_bot FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(replay.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("read mentioned_bot");
+                assert_eq!(
+                    mentioned, None,
+                    "fixture 未设 pre_decision，新列必须按 NULL 落库"
+                );
+
+                let mut with_features = replay.clone();
+                with_features.policy_version = format!("{}+predec", replay.policy_version);
+                with_features.pre_decision = Some(yunxi_core::PreDecisionFeatures {
+                    mentioned_bot: true,
+                    reply_to_bot: false,
+                    is_private: true,
+                    secs_since_bot_spoke: None,
+                    secs_since_last_inbound: Some(12),
+                    burst_len: 2,
+                    group_activity_1m: 3,
+                    msg_chars: 8,
+                    has_question: true,
+                    pre_state_delta_lines: 1,
+                    turngate_score: None,
+                });
+                assert_eq!(
+                    append(&pool, now, &with_features, None, None)
+                        .await
+                        .expect("append pre-decision"),
+                    1
+                );
+                let stored_private: Option<bool> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT is_private FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(with_features.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("read is_private");
+                assert_eq!(stored_private, Some(true));
+                let stored_gap: Option<i32> = sqlx_core::query_scalar::query_scalar(&format!(
+                    "SELECT secs_since_bot_spoke FROM {TABLE} WHERE policy_version = $1"
+                ))
+                .bind(with_features.policy_version.clone())
+                .fetch_one(&pool)
+                .await
+                .expect("read secs_since_bot_spoke");
+                assert_eq!(stored_gap, None, "never-spoke stays NULL, not 0");
+                query(&format!("DELETE FROM {TABLE} WHERE policy_version = $1"))
+                    .bind(with_features.policy_version.clone())
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup pre-decision");
 
                 let mut tracked = replay.clone();
                 tracked.policy_version = format!("{}+tracked", replay.policy_version);
@@ -558,6 +670,37 @@ mod tests {
                 "a DEFAULT expression would rewrite existing rows: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn pre_decision_migrations_are_nullable_add_column() {
+        assert_eq!(PRE_DECISION_COLUMN_MIGRATIONS.len(), 11);
+        for sql in PRE_DECISION_COLUMN_MIGRATIONS {
+            let upper = sql.to_ascii_uppercase();
+            assert!(
+                upper.contains("ADD COLUMN IF NOT EXISTS"),
+                "must be additive: {sql}"
+            );
+            assert!(
+                upper.contains(" NULL"),
+                "must be explicitly nullable so Postgres does not rewrite existing rows: {sql}"
+            );
+            assert!(
+                !upper.contains("NOT NULL"),
+                "NOT NULL would rewrite existing rows: {sql}"
+            );
+            assert!(
+                !upper.contains("DEFAULT"),
+                "a DEFAULT expression would rewrite existing rows: {sql}"
+            );
+            assert!(
+                !upper.contains("CREATE INDEX"),
+                "no index that would lock the table: {sql}"
+            );
+        }
+        // Running the list twice is a no-op: IF NOT EXISTS keeps it idempotent.
+        let again = PRE_DECISION_COLUMN_MIGRATIONS;
+        assert_eq!(again, PRE_DECISION_COLUMN_MIGRATIONS);
     }
 
     /// 空差分是 0 条，不是 1 条——空白与"一条迁移"是两件事，

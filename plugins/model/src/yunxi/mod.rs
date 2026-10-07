@@ -2547,6 +2547,7 @@ mod activity_tests {
                             decision_source: None,
                             decision_reason: None,
                             hour_of_day: None,
+                            pre_decision: None,
                             expression_disposition: disposition,
                         };
                         assert_eq!(

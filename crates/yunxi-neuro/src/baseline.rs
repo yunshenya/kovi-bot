@@ -169,6 +169,7 @@ pub fn train_trivial_feature_baseline(
         state_delta_lines: 0,
         chosen_action: String::new(),
         hour_of_day: None,
+        ..TurnReplayRow::default()
     })
     .len();
 
@@ -353,6 +354,7 @@ mod tests {
                 "silent".to_owned()
             },
             hour_of_day: Some(12),
+            ..TurnReplayRow::default()
         }
     }
 
@@ -397,6 +399,7 @@ mod tests {
                 "silent".to_owned()
             },
             hour_of_day: Some(12),
+            ..TurnReplayRow::default()
         }
     }
 

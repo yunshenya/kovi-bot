@@ -36,6 +36,7 @@ fn main() {
         state_delta_lines: 3,
         chosen_action: "speak".to_string(),
         hour_of_day: Some(15),
+        ..TurnReplayRow::default()
     };
 
     let features = extract_features_from_replay(&row);

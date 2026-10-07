@@ -11,6 +11,9 @@
 //! 落库列 `state_delta_lines` 是**整轮合计**（含开口之后的状态迁移），
 //! 生产里 `>= 6` 几乎等于 speak，所以 `state_delta_norm` 已从 schema 删除。
 //!
+//! PR #33 的 11 个可空 pre-decision 列仍写入账本、并作为可选字段导出；
+//! 它们**不**进入 replay-v3 输入向量（那会是 replay-v4）。
+//!
 //! | 特征 | 来源 | 决策前？ |
 //! |---|---|---|
 //! | `event_*` | 事件信封 `event_type` | 是：入站即知 |
@@ -198,7 +201,10 @@ fn hour_cycle(hour: Option<u8>) -> (f32, f32) {
 }
 
 /// 对齐 PostgreSQL `yunxi_turn_replays` 的决策前投影。
-#[derive(Debug, Clone)]
+///
+/// PR #33 的 11 个可空列挂在行上供落库 / 导出；[`extract_features_from_replay`]
+/// 不读取它们（replay-v3）。
+#[derive(Debug, Clone, Default)]
 pub struct TurnReplayRow {
     pub salience: i16,
     pub attention: String,  // attend / must_handle / observe_only / ignore
@@ -209,6 +215,36 @@ pub struct TurnReplayRow {
     pub chosen_action: String, // speak / silent / act / initiative
     /// 事件 `occurred_at` 的小时；Core 不读墙上时钟，只转发事件自带的时间。
     pub hour_of_day: Option<u8>,
+    pub mentioned_bot: Option<bool>,
+    pub reply_to_bot: Option<bool>,
+    pub is_private: Option<bool>,
+    pub secs_since_bot_spoke: Option<i32>,
+    pub secs_since_last_inbound: Option<i32>,
+    pub burst_len: Option<i16>,
+    pub group_activity_1m: Option<i16>,
+    pub msg_chars: Option<i16>,
+    pub has_question: Option<bool>,
+    pub pre_state_delta_lines: Option<i16>,
+    pub turngate_score: Option<f32>,
+}
+
+impl TurnReplayRow {
+    /// Copy optional pre-decision fields off a Core replay when present.
+    pub fn apply_pre_decision(&mut self, replay: &yunxi_core::TurnReplay) {
+        if let Some(features) = &replay.pre_decision {
+            self.mentioned_bot = Some(features.mentioned_bot);
+            self.reply_to_bot = Some(features.reply_to_bot);
+            self.is_private = Some(features.is_private);
+            self.secs_since_bot_spoke = features.secs_since_bot_spoke;
+            self.secs_since_last_inbound = features.secs_since_last_inbound;
+            self.burst_len = Some(features.burst_len);
+            self.group_activity_1m = Some(features.group_activity_1m);
+            self.msg_chars = Some(features.msg_chars);
+            self.has_question = Some(features.has_question);
+            self.pre_state_delta_lines = Some(features.pre_state_delta_lines);
+            self.turngate_score = features.turngate_score;
+        }
+    }
 }
 
 // Hex encoding helper (避免依赖 hex crate)
@@ -232,6 +268,7 @@ mod tests {
             state_delta_lines: 2,
             chosen_action: "speak".to_string(),
             hour_of_day: Some(15),
+            ..TurnReplayRow::default()
         }
     }
 
@@ -308,6 +345,47 @@ mod tests {
             extract_features_from_replay(&low).features,
             extract_features_from_replay(&high).features,
             "stored whole-turn state_delta_lines must not change the vector"
+        );
+    }
+
+    #[test]
+    fn replay_v3_does_not_encode_optional_pre_decision_columns() {
+        let names = FeatureSchema::current().feature_names;
+        for reserved in [
+            "mentioned_bot",
+            "mentioned_bot_present",
+            "reply_to_bot",
+            "is_private",
+            "secs_since_bot_spoke",
+            "secs_since_last_inbound",
+            "burst_len",
+            "group_activity_1m",
+            "msg_chars",
+            "has_question",
+            "pre_state_delta_lines",
+            "turngate_score",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == reserved),
+                "{reserved} is a PR #33 export column, not a replay-v3 feature"
+            );
+        }
+        let mut filled = speak_row();
+        filled.mentioned_bot = Some(true);
+        filled.reply_to_bot = Some(true);
+        filled.is_private = Some(true);
+        filled.secs_since_bot_spoke = Some(3);
+        filled.secs_since_last_inbound = Some(1);
+        filled.burst_len = Some(8);
+        filled.group_activity_1m = Some(12);
+        filled.msg_chars = Some(240);
+        filled.has_question = Some(true);
+        filled.pre_state_delta_lines = Some(4);
+        filled.turngate_score = Some(0.9);
+        assert_eq!(
+            extract_features_from_replay(&speak_row()).features,
+            extract_features_from_replay(&filled).features,
+            "optional #33 columns must not change the replay-v3 vector"
         );
     }
 

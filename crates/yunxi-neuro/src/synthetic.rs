@@ -88,6 +88,7 @@ pub fn generate_noisy_turn_rows(count: usize, seed: u64) -> Vec<TurnReplayRow> {
                 "silent".to_owned()
             },
             hour_of_day,
+            ..TurnReplayRow::default()
         });
     }
 

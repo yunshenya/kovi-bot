@@ -282,6 +282,7 @@ mod tests {
             decision_source: None,
             decision_reason: None,
             hour_of_day: Some(12),
+            pre_decision: None,
         }
     }
 
