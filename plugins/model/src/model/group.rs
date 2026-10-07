@@ -4062,10 +4062,10 @@ mod tests {
         let user_id = 8_383_838_i64;
         crate::quiet_commitment::erase_qq_user(user_id);
         crate::quiet_commitment::erase_qq_group(group_id);
-        crate::quiet_commitment::observe_inbound_text(Some(group_id), user_id, "别回我", true);
+        crate::quiet_commitment::plant_quiet_overlay_for_test(Some(group_id), user_id);
         assert!(
             crate::quiet_commitment::qq_inbound_is_quiet(group_id, user_id),
-            "lexical stop-replying must plant a quiet overlay on the same turn"
+            "same-turn overlay must plant a quiet overlay on the requesting turn"
         );
         let scale = crate::interjection_modulation::cached_chance_scale(user_id, group_id);
         assert!(

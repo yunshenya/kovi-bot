@@ -1554,6 +1554,7 @@ impl PhoneTools {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         let available = registry

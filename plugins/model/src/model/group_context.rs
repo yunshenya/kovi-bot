@@ -136,6 +136,32 @@ pub(crate) fn note_group_message(
     }
 }
 
+/// Compact recent lines for the same-turn quiet classifier.
+pub(crate) fn recent_lines_for_quiet_judge(group_id: i64, limit: usize) -> String {
+    let Ok(buffers) = RECENT_GROUP_MESSAGES.lock() else {
+        return String::new();
+    };
+    let Some(buffer) = buffers.get(&group_id) else {
+        return String::new();
+    };
+    let now = Instant::now();
+    buffer
+        .messages
+        .iter()
+        .filter(|message| {
+            now.saturating_duration_since(message.at)
+                <= Duration::from_secs(GROUP_CONTEXT_WINDOW_SECS)
+        })
+        .rev()
+        .take(limit.max(1))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| format!("{}: {}", message.speaker, message.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 把"群里刚说过什么"接到 Host 链的请求消息上。
 ///
 /// 与 Core 链同源同形：一条说明 + 一条 data-only 的 JSON 摘要。当前这条消息从摘要里

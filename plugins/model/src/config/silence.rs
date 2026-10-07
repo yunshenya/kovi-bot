@@ -72,6 +72,16 @@ pub struct SilenceConfig {
     /// Allow one model-generated acknowledgement on the requesting turn, then
     /// silence. `false` suppresses even that first reply.
     quiet_commitment_acknowledge_once: bool,
+    /// Same-turn quiet classification through the model gateway. Independent of
+    /// the 8s relation-evidence path; timeout/error fail open to none.
+    quiet_commitment_judge_enabled: bool,
+    /// Gateway profile: `fast` / `cheap` use the live endpoint; any other
+    /// value is sent as the request `model` name.
+    quiet_commitment_judge_profile: String,
+    /// Hard cap for the same-turn classification (milliseconds).
+    quiet_commitment_judge_timeout_ms: u64,
+    /// Overlay is written only when the model is at least this sure (0..=1).
+    quiet_commitment_judge_min_confidence: f32,
     /// 相处证据是不是交给模型判（默认开）。
     ///
     /// 关掉之后**没有任何判据在跑**：字面词表已在 2026-09-14 删除（它维护不到底，
@@ -114,6 +124,10 @@ impl Default for SilenceConfig {
             quiet_commitment_default_secs: 4 * 60 * 60,
             quiet_commitment_max_secs: 24 * 60 * 60,
             quiet_commitment_acknowledge_once: true,
+            quiet_commitment_judge_enabled: true,
+            quiet_commitment_judge_profile: "fast".to_string(),
+            quiet_commitment_judge_timeout_ms: 1500,
+            quiet_commitment_judge_min_confidence: 0.7,
             relation_evidence_model_enabled: true,
             interjection_tension_start: 0.15,
             interjection_tension_end: 0.6,
@@ -192,6 +206,22 @@ impl SilenceConfig {
         self.quiet_commitment_acknowledge_once
     }
 
+    pub fn quiet_commitment_judge_enabled(&self) -> bool {
+        self.quiet_commitment_judge_enabled
+    }
+
+    pub fn quiet_commitment_judge_profile(&self) -> &str {
+        self.quiet_commitment_judge_profile.as_str()
+    }
+
+    pub fn quiet_commitment_judge_timeout_ms(&self) -> u64 {
+        self.quiet_commitment_judge_timeout_ms
+    }
+
+    pub fn quiet_commitment_judge_min_confidence(&self) -> f32 {
+        self.quiet_commitment_judge_min_confidence
+    }
+
     #[cfg(test)]
     pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -218,6 +248,23 @@ impl SilenceConfig {
             }
             if self.quiet_commitment_max_secs < self.quiet_commitment_default_secs {
                 return Err(anyhow::anyhow!("quiet commitment 的上限必须不短于默认时长"));
+            }
+            if self.quiet_commitment_judge_enabled {
+                if self.quiet_commitment_judge_timeout_ms == 0 {
+                    return Err(anyhow::anyhow!(
+                        "quiet commitment 的判定超时必须大于 0 毫秒"
+                    ));
+                }
+                if self.quiet_commitment_judge_profile.trim().is_empty() {
+                    return Err(anyhow::anyhow!("quiet commitment 的判定 profile 不能为空"));
+                }
+                if !self.quiet_commitment_judge_min_confidence.is_finite()
+                    || !(0.0..=1.0).contains(&self.quiet_commitment_judge_min_confidence)
+                {
+                    return Err(anyhow::anyhow!(
+                        "quiet commitment 的判定置信门槛必须在 0 到 1 之间"
+                    ));
+                }
             }
         }
         for (name, start, end, min_scale) in [
@@ -265,6 +312,10 @@ mod tests {
         assert!(config.group_cooling_enabled());
         assert!(config.quiet_commitment_enabled());
         assert!(config.quiet_commitment_acknowledge_once());
+        assert!(config.quiet_commitment_judge_enabled());
+        assert_eq!(config.quiet_commitment_judge_profile(), "fast");
+        assert_eq!(config.quiet_commitment_judge_timeout_ms(), 1500);
+        assert!((config.quiet_commitment_judge_min_confidence() - 0.7).abs() < f32::EPSILON);
         assert!(
             (config.interjection_tension_start() - 0.15).abs() < f32::EPSILON
                 && (config.interjection_tension_end() - 0.6).abs() < f32::EPSILON

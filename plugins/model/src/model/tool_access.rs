@@ -301,6 +301,8 @@ pub(crate) struct ToolExecutionContext {
     /// 定时任务指令依赖外部资料时，必须至少成功执行一个只读外部工具，
     /// 否则调度器会把本次执行视为失败并安排重试，而不是发送未经核实的兜底文本。
     pub(crate) requires_external_tool: bool,
+    /// 语义层确认本轮需要受控工具通道。失败默认 false（不开工具），禁止回退词表。
+    pub(crate) tool_request: bool,
     /// Allow the legacy reply-action envelope for this turn. Ordinary visible
     /// replies keep this false; only a host-confirmed quote/@/recall request
     /// may ask the model for action fields.
@@ -319,6 +321,7 @@ impl ToolExecutionContext {
             || self.requires_group_message_send
             || self.requires_group_followup
             || self.requires_external_tool
+            || self.tool_request
     }
 }
 
@@ -1524,6 +1527,7 @@ impl ToolRegistry {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         let sticker_available = crate::sticker_library::is_available();
@@ -5499,6 +5503,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         }
     }
@@ -6236,6 +6241,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         }
     }

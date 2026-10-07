@@ -35,6 +35,12 @@ kovi::tokio::task_local! {
     static LLM_PURPOSE: &'static str;
 }
 
+kovi::tokio::task_local! {
+    /// Optional per-call model name (quiet judge `fast`/`cheap` stay on the live
+    /// endpoint; any other profile is sent as the request `model`).
+    static LLM_MODEL_OVERRIDE: String;
+}
+
 /// 给一段异步流程打上用途标签；期间发生的模型调用都归到这个名字下。
 ///
 /// 用 task-local 而不是加参数：模型调用散在几十处，逐个透传既容易漏、又会把
@@ -44,6 +50,26 @@ where
     F: std::future::Future<Output = T>,
 {
     LLM_PURPOSE.scope(purpose, future).await
+}
+
+/// Run `future` with an optional request-body model override.
+pub(crate) async fn with_model_override<F, T>(model: Option<String>, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    match model.filter(|name| !name.trim().is_empty()) {
+        Some(name) => LLM_MODEL_OVERRIDE.scope(name, future).await,
+        None => future.await,
+    }
+}
+
+/// Model name to put on the wire: an override if the current task set one.
+pub(crate) fn effective_model_name(configured: &str) -> String {
+    LLM_MODEL_OVERRIDE
+        .try_with(|name| name.clone())
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| configured.to_string())
 }
 
 /// 当前用途标签；没设过就记成 `unlabeled`——它本身就是"这里漏了打标签"的信号。
@@ -132,6 +158,10 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     (
         "decision_shadow",
         "决策 shadow 提问（在被门挡下的回合上问「你会不会开口」）",
+    ),
+    (
+        "quiet_commitment_judge",
+        "安静承诺判定（入站同步分类：停口 / 解除 / 无）",
     ),
 ];
 

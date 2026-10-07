@@ -5,8 +5,8 @@
 //! turns the visible reply back into a declarative Core plan.
 
 use crate::config;
+use crate::model::semantic::MessageUnderstanding;
 use crate::model::tool_access::{self, ToolRegistry};
-use crate::model::utils::likely_requires_tool_protocol;
 use crate::model::utils::{ModelPayload, NativeToolCall};
 use crate::model::{
     BotMemory, ConversationCoordinator, IncomingAdmission, IncomingTurnImpact, MessageDestination,
@@ -775,11 +775,16 @@ impl RequiredCreation {
 /// reminder.create / agent.run.create 吗"，不解析时间、不解析 URL、更不创建任何东西。
 /// 持续监测请求本来就要建一个定时任务，因此两者同时成立时只强制 agent.run.create，
 /// 不让模型在同一轮里被要求建两份东西。
-fn required_creation_for_text(text: &str, is_main_admin: bool) -> Option<RequiredCreation> {
-    if is_main_admin && crate::agent_runs::looks_like_agent_run_request(text) {
+fn required_creation_from_understanding(
+    understanding: &MessageUnderstanding,
+    is_main_admin: bool,
+) -> Option<RequiredCreation> {
+    if is_main_admin && understanding.agent_run_request {
         return Some(RequiredCreation::AgentRun);
     }
-    crate::reminders::looks_like_reminder_request(text).then_some(RequiredCreation::Reminder)
+    understanding
+        .reminder_request
+        .then_some(RequiredCreation::Reminder)
 }
 
 fn tool_calls_allowed_for_turn(
@@ -890,7 +895,7 @@ fn relation_tool_offer(
 /// 有人在跟她说话的回合要不要单独带上 `relation_lookup` 一个工具。
 ///
 /// 为什么需要这条：工具原本只在"工具轮"下发（`tool_intent || tool_follow_up`），而
-/// `tool_intent` 是**正文关键词**判出来的（`likely_requires_tool_protocol`）。于是
+/// `tool_intent` 来自本轮会话理解的结构化字段。于是
 /// "她拿不准该不该接某个人"这个最常见的时刻——一句普通的 `@她 在吗`——手里根本没有
 /// 查关系的工具，而拆门要的正是"她回复前默认查一下这个人和她关系好不好"。没有这条，
 /// ③ 的工具形同虚设。
@@ -5782,14 +5787,12 @@ impl KoviModelBackend {
 
     /// 组装本轮的受控工具上下文。
     ///
-    /// `request_text` 是触发本轮的用户原话（非消息事件为 `None`）。宿主在这里判定
-    /// "用户是否明确要求创建提醒/持续监测任务"，并用 `requires_*` 把它同时带给模型
-    /// （见 `instruction_for_native`）和轮末守卫（见 `plan` 里对未兑现创建的拦截）。
-    /// 这里只做保守的协议闸门判定：不解析时间、不解析 URL、更不创建任何东西。
+    /// 强制创建闸门只读本轮会话理解。分类失败落中性，不解析时间、不解析 URL、
+    /// 更不创建任何东西，也不回退词表。
     async fn tool_context_for(
         &self,
         conversation: QqConversation,
-        request_text: Option<&str>,
+        understanding: &MessageUnderstanding,
         speaker_person_id: Option<PersonId>,
         encoding: Option<yunxi_core::EncodingStrength>,
     ) -> ToolExecutionContext {
@@ -5812,8 +5815,7 @@ impl KoviModelBackend {
                     crate::model::utils::is_group_paused(group_id).await,
                 ),
             };
-        let required_creation =
-            required_creation_for_text(request_text.unwrap_or_default(), is_main_admin);
+        let required_creation = required_creation_from_understanding(understanding, is_main_admin);
         ToolExecutionContext {
             subject_id,
             actor_user_id,
@@ -5844,6 +5846,7 @@ impl KoviModelBackend {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: understanding.needs_tool_protocol(),
             allow_reply_actions: false,
         }
     }
@@ -6747,7 +6750,7 @@ struct HostModelRoutingContext {
     shadow_routing: bool,
     requires_vision: bool,
     ambient_group_turn: bool,
-    allow_tool_call: bool,
+    tool_intent: bool,
 }
 
 /// Build the capability view used by the host adapter. Runtime facts (health,
@@ -6820,7 +6823,11 @@ fn core_tool_allowance(
 /// `UseTool` permission is not itself a reason to spend a Strong call, but a
 /// conservative intent signal must keep tool/high-consequence turns out of a
 /// text-only Intrinsic generation path.
-fn likely_requires_controlled_tool(input: &PlannerInput, allow_tool_call: bool) -> bool {
+fn likely_requires_controlled_tool(
+    input: &PlannerInput,
+    allow_tool_call: bool,
+    semantic_tool_request: bool,
+) -> bool {
     if !allow_tool_call || !input.supports(ActionCapability::Act) {
         return false;
     }
@@ -6837,8 +6844,8 @@ fn likely_requires_controlled_tool(input: &PlannerInput, allow_tool_call: bool) 
         // the text-only Intrinsic path.
         return true;
     }
-    let text = match input.event.kind() {
-        WorldEventKind::MessageReceived(message) => message.content.as_text(),
+    match input.event.kind() {
+        WorldEventKind::MessageReceived(_) => semantic_tool_request,
         // 自主回合本来没有任何工具（没有用户正文可供判据依据），于是她想"这次改用电话
         // 而不是消息"都做不到——那个入口根本不在清单里。
         //
@@ -6849,12 +6856,9 @@ fn likely_requires_controlled_tool(input: &PlannerInput, allow_tool_call: bool) 
         //
         // 问的是工具声明而不是某个能力变体：工具一律挂在 `UseTool` 下、靠名字区分，
         // Core 不为单个工具设能力。
-        WorldEventKind::AutonomousConversationTick(_) => {
-            return input.declares_tool(CALL_TOOL_NAME);
-        }
-        _ => return false,
-    };
-    likely_requires_tool_protocol(text)
+        WorldEventKind::AutonomousConversationTick(_) => input.declares_tool(CALL_TOOL_NAME),
+        _ => false,
+    }
 }
 
 fn intrinsic_turn_is_eligible(
@@ -6898,7 +6902,7 @@ fn select_host_model_route(
     intrinsic: &IntrinsicHostRuntime,
     requires_vision: bool,
     ambient_group_turn: bool,
-    allow_tool_call: bool,
+    tool_intent: bool,
 ) -> HostModelRouteDecision {
     let current_config = config::get();
     select_host_model_route_from_capability(
@@ -6911,7 +6915,7 @@ fn select_host_model_route(
                 || current_config.model().intrinsic().shadow_routing(),
             requires_vision,
             ambient_group_turn,
-            allow_tool_call,
+            tool_intent,
         },
     )
 }
@@ -6927,7 +6931,7 @@ fn select_host_model_route_from_capability(
         shadow_routing,
         requires_vision,
         ambient_group_turn,
-        allow_tool_call,
+        tool_intent,
     } = context;
     let image_count = match input.event.kind() {
         WorldEventKind::MessageReceived(message) => message
@@ -6950,7 +6954,6 @@ fn select_host_model_route_from_capability(
         requires_vision,
     );
     let strong_available = capability.strong_available;
-    let tool_intent = likely_requires_controlled_tool(input, allow_tool_call);
     let intrinsic_eligible = intrinsic_turn_is_eligible(input, ambient_group_turn, tool_intent);
     let route = if !intrinsic_eligible {
         // Ambient samples, controlled-tool turns, and other ineligible events
@@ -7823,11 +7826,21 @@ impl ModelBackend for KoviModelBackend {
                 _ => return Ok(DecisionPlan::silent()),
             };
             let explicit_message_count = explicit_message_count_for_input(input, message);
+            // 工具闸门读本轮已经发起的会话理解（失败中性），不再扫正文词表。
+            let understanding = if let Some(message) = message {
+                crate::yunxi::events::await_core_owned_understanding(message.message_id).await
+            } else {
+                MessageUnderstanding::default()
+            };
             // A plain explicit-count turn must not let an accidental TOOL_CALL
             // bypass exact-count validation. A request that also clearly asks
             // for a lookup/reminder keeps tool capability enabled; its count is
             // enforced on the final tool-result follow-up instead.
-            let requested_tool_turn = likely_requires_controlled_tool(input, allow_tool_call);
+            let requested_tool_turn = likely_requires_controlled_tool(
+                input,
+                allow_tool_call,
+                understanding.needs_tool_protocol(),
+            );
             let allow_tool_call = tool_calls_allowed_for_turn(
                 allow_tool_call,
                 explicit_message_count,
@@ -8378,7 +8391,7 @@ impl ModelBackend for KoviModelBackend {
             let tool_context = self
                 .tool_context_for(
                     conversation,
-                    message.map(|message| message.content.as_text()),
+                    &understanding,
                     message.map(|message| message.sender),
                     input.encoding,
                 )
@@ -8388,7 +8401,7 @@ impl ModelBackend for KoviModelBackend {
                 &self.intrinsic,
                 expects_vision,
                 ambient_group_turn,
-                allow_tool_call,
+                requested_tool_turn,
             );
             let tool_intent = requested_tool_turn;
             let tool_protocol_authorized = tool_protocol_authorized_for_turn(
@@ -10926,10 +10939,10 @@ mod tests {
         HostToolTurnRegistrationPolicy, HostToolTurnRegistry, INTRINSIC_GENERATION_SUFFIX,
         INTRINSIC_SEMANTIC_CONTENT_INSTRUCTION, MAX_CORE_BUBBLES, MAX_CORE_RECENT_DIRECT_MESSAGES,
         MAX_CORE_RECENT_DIRECT_WINDOW, MAX_DELIVERABLE_BUBBLES_PER_TURN,
-        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MindCandidates,
-        PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket, RequiredCreation,
-        RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME, SilenceVerdict,
-        TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
+        MAX_PLAIN_SPLIT_LINE_CHARS, MIND_DECISION_INSTRUCTION, MessageUnderstanding,
+        MindCandidates, PersistentRouteLookup, QqConversation, RecentConversation, ReplyTicket,
+        RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD, STICKER_TOOL_NAME,
+        SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget, active_mind_no_output_plan,
         addressed_gap_wait_ms, affect_tone_guidance, ambient_group_interjection_veto,
         assemble_core_messages, autonomous_call_only, autonomous_conversation_prompt,
         autonomous_conversation_protocol, autonomous_empty_generation_plan,
@@ -11164,7 +11177,7 @@ mod tests {
             shadow_routing: false,
             requires_vision: false,
             ambient_group_turn: false,
-            allow_tool_call: false,
+            tool_intent: false,
         }
     }
 
@@ -11217,7 +11230,7 @@ mod tests {
             &tool_input,
             intrinsic_only,
             HostModelRoutingContext {
-                allow_tool_call: true,
+                tool_intent: true,
                 ..route_context()
             },
         );
@@ -11234,7 +11247,7 @@ mod tests {
                 ModelHealth::Unavailable,
             ),
             HostModelRoutingContext {
-                allow_tool_call: true,
+                tool_intent: true,
                 ..route_context()
             },
         );
@@ -12130,31 +12143,34 @@ mod tests {
 
     #[test]
     fn required_creation_only_fires_for_explicit_requests() {
+        let reminder = MessageUnderstanding {
+            reminder_request: true,
+            ..MessageUnderstanding::default()
+        };
         assert_eq!(
-            super::required_creation_for_text("提醒我明天下午三点半开会", false),
+            super::required_creation_from_understanding(&reminder, false),
             Some(RequiredCreation::Reminder)
         );
-        // 含糊或讨论性的说法不强制工具，模型仍可自行调用。
+        let discussion = MessageUnderstanding::default();
         assert_eq!(
-            super::required_creation_for_text("提醒功能怎么用", false),
+            super::required_creation_from_understanding(&discussion, false),
             None
         );
-        assert_eq!(
-            super::required_creation_for_text("明天早上不用提醒我了", false),
-            None
-        );
-        assert_eq!(super::required_creation_for_text("", false), None);
 
         // 持续监测要求主管理员（agent.run.create 是主管理员工具）。非主管理员
         // 提出同样的请求时，闸门落在普通提醒上：宿主宁可让他听到"没建成"，也不
         // 让一句"已经在盯着了"冒充一个根本不会存在的后台任务。
-        let watch = "每隔30秒请求一下 https://example.com/health，直到返回 ready 之后告诉我";
+        let watch = MessageUnderstanding {
+            agent_run_request: true,
+            reminder_request: true,
+            ..MessageUnderstanding::default()
+        };
         assert_eq!(
-            super::required_creation_for_text(watch, true),
+            super::required_creation_from_understanding(&watch, true),
             Some(RequiredCreation::AgentRun)
         );
         assert_eq!(
-            super::required_creation_for_text(watch, false),
+            super::required_creation_from_understanding(&watch, false),
             Some(RequiredCreation::Reminder)
         );
 
@@ -13985,7 +14001,7 @@ mod tests {
             ActionDescriptor::new(ActionCapability::Speak),
             ActionDescriptor::tool(CALL_TOOL_NAME, EffectScope::outward(), false),
         ]);
-        assert!(likely_requires_controlled_tool(&with_call, true));
+        assert!(likely_requires_controlled_tool(&with_call, true, false));
         assert!(autonomous_call_only(&with_call));
 
         // 宿主没声明这个工具：回到原来的"一个工具都不带"。
@@ -13993,7 +14009,7 @@ mod tests {
             ActionDescriptor::new(ActionCapability::Act),
             ActionDescriptor::new(ActionCapability::Speak),
         ]);
-        assert!(!likely_requires_controlled_tool(&without_call, true));
+        assert!(!likely_requires_controlled_tool(&without_call, true, false));
         assert!(!autonomous_call_only(&without_call));
 
         // 普通消息回合不受这条影响：那一路由正文判据决定。
@@ -14043,7 +14059,7 @@ mod tests {
         };
 
         let standing = message_turn("以后叫我小明吧");
-        let tool_intent = likely_requires_controlled_tool(&standing, true);
+        let tool_intent = likely_requires_controlled_tool(&standing, true, true);
         assert!(tool_intent, "长期要求要能打开工具意图");
         assert!(
             tool_protocol_authorized_for_turn(
@@ -14056,7 +14072,7 @@ mod tests {
         );
 
         let durable_goal = message_turn("请建立一个目标：月底前把论文写完");
-        let goal_tool_intent = likely_requires_controlled_tool(&durable_goal, true);
+        let goal_tool_intent = likely_requires_controlled_tool(&durable_goal, true, true);
         assert!(
             goal_tool_intent,
             "durable goal request must enter the controlled tool turn"
@@ -14070,30 +14086,33 @@ mod tests {
 
         // 反面：陈述句不该把这一轮推进工具轮（那是一次白花的强模型调用）。
         let plain = message_turn("我叫小明");
-        assert!(!likely_requires_controlled_tool(&plain, true));
+        assert!(
+            !likely_requires_controlled_tool(&plain, true, false),
+            "中性理解不能把陈述句推进工具轮"
+        );
     }
 
-    /// 正文判据必须**仍然是**这一轮 `tool_intent` 的来源（台账 §25 的接线守卫）。
+    /// 工具意图必须仍由本轮会话理解接入 `likely_requires_controlled_tool`（台账 §25）。
     ///
-    /// 上一条单测钉的是两个判据函数各自正确，却抓不住"调用点不再用它们"——把回复回合里
-    /// 那行改成 `false && …`（或常数），上一条照样绿（2026-09-17 实测过）。所以这里直接读
-    /// 自己的源码把接线钉住，做法同 `tool_access.rs::prompts_name_tools_the_way_the_model_calls_them`。
-    /// 将来重构改了这行的写法，把这里的期望文本一起改掉即可（失败信息就是这句提示）。
+    /// 上一条单测钉的是两个判据函数各自正确，却抓不住"调用点不再用它们"。这里直接读
+    /// 生产代码把接线钉住。
     #[test]
-    fn the_reply_turn_still_takes_its_tool_intent_from_the_message_text() {
+    fn the_reply_turn_still_takes_its_tool_intent_from_understanding() {
         let source = include_str!("core_model.rs");
-        // 只看**生产代码那一段**：断言字符串自己就在测试模块里，全文件 `contains` 会匹配到
-        // 它自己（第一版就是这么写的，改坏生产代码它照样绿）。`tool_access.rs` 那条同类守卫
-        // 也是按 `mod tests` 边界切的。
         let production = &source[..source
             .find("\nmod tests {")
             .expect("core_model.rs 应当有测试模块")];
         assert!(
-            production.contains(
-                "let tool_intent = likely_requires_controlled_tool(input, allow_tool_call);"
-            ),
-            "`tool_intent` 不再由正文判据决定了：长期要求（\"以后叫我 X\"）会重新进不了工具轮，\
-             于是又写不下来（台账 §25）"
+            production.contains("await_core_owned_understanding(message.message_id)"),
+            "规划器必须等待本轮已发起的会话理解，不能再扫正文词表"
+        );
+        assert!(
+            production.contains("understanding.needs_tool_protocol()"),
+            "`tool_intent` 必须来自理解层；长期要求（\"以后叫我 X\"）否则会重新进不了工具轮"
+        );
+        assert!(
+            !production.contains("likely_requires_tool_protocol"),
+            "正文词表不得再作为 tool_intent 的来源"
         );
     }
 
