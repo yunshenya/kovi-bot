@@ -1067,6 +1067,14 @@ quiet_commitment_enabled = true
 quiet_commitment_default_secs = 14400
 quiet_commitment_max_secs = 86400
 quiet_commitment_acknowledge_once = true
+# Same-turn overlay: classify through the model gateway (fast/cheap profile)
+# before the speak gate. Timeout and error fail open to none; the async
+# relation-evidence path still confirms or lifts later. Skip when she has
+# no recent turn in that conversation and the message is not addressed to her.
+quiet_commitment_judge_enabled = true
+quiet_commitment_judge_profile = "fast"
+quiet_commitment_judge_timeout_ms = 1500
+quiet_commitment_judge_min_confidence = 0.7
 
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #

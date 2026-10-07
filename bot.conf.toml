@@ -503,3 +503,9 @@ quiet_commitment_enabled = true
 quiet_commitment_default_secs = 14400
 quiet_commitment_max_secs = 86400
 quiet_commitment_acknowledge_once = true
+# Same-turn overlay: a short model classification before the speak gate.
+# Timeout / error fail open (none). Async relation-evidence still confirms later.
+quiet_commitment_judge_enabled = true
+quiet_commitment_judge_profile = "fast"
+quiet_commitment_judge_timeout_ms = 1500
+quiet_commitment_judge_min_confidence = 0.7

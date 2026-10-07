@@ -70,6 +70,7 @@ mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 pub(crate) mod qq_call;
 mod quiet_commitment;
+mod quiet_judge;
 mod redis_store;
 mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
@@ -729,6 +730,14 @@ async fn main() {
             // 或正文叫了名字，就按点名对待，关系只作她判断的依据。
             let sender_is_admin = crate::model::utils::is_bot_admin(&bot, event.user_id);
             let directly_addressed = crate::yunxi::bridge::group_message_directly_addressed(&event);
+            crate::quiet_judge::judge_inbound_text(
+                Some(group_id),
+                event.user_id,
+                event.borrow_text().unwrap_or_default(),
+                directly_addressed,
+                crate::model::conversation_continuation_active_now(group_id),
+            )
+            .await;
             if core_supported
                 && should_suppress_core_group_message(&event, &bot, directly_addressed).await
             {
@@ -898,6 +907,14 @@ async fn main() {
             // 补一次判据——否则私聊（信号最强的那条路）对关系与情绪完全没有输入。
             // 判定是后台任务：不改变消息去向，也不占这一轮延迟。
             record_private_target_experience(&event);
+            crate::quiet_judge::judge_inbound_text(
+                None,
+                user_id,
+                event.borrow_text().unwrap_or_default(),
+                true,
+                false,
+            )
+            .await;
             // 正在**和这个人通话**时，他在聊天窗口打的字进电话：由通话会话用语音回。
             //
             // 不这么做就会出现"电话里沉默、聊天窗口里却在说话"的割裂——2026-09-16

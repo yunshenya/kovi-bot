@@ -90,7 +90,7 @@ pub(crate) use crate::model::group::{
 pub(crate) use crate::model::group::mark_group_reply_sent;
 
 pub(crate) use crate::model::group_context::{
-    attach_group_context, note_group_message, qq_reply_notice,
+    attach_group_context, note_group_message, qq_reply_notice, recent_lines_for_quiet_judge,
 };
 
 pub(crate) use crate::model::private::{

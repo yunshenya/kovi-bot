@@ -293,7 +293,7 @@ pub(crate) fn spawn_private_judgement(user_id: i64, input: EvidenceInput<'_>) {
             return;
         };
         record_personal_evidence(user_id, judgement).await;
-        apply_quiet_side_channel(None, user_id, judgement, &text).await;
+        apply_quiet_side_channel(None, user_id, judgement).await;
     });
 }
 
@@ -313,7 +313,7 @@ pub(crate) fn spawn_judgement(group_id: i64, user_id: i64, input: EvidenceInput<
             EvidenceQuestion::TowardHer => {
                 record_personal_evidence(user_id, judgement).await;
                 record_group_evidence(group_id, user_id, judgement).await;
-                apply_quiet_side_channel(Some(group_id), user_id, judgement, &text).await;
+                apply_quiet_side_channel(Some(group_id), user_id, judgement).await;
             }
             EvidenceQuestion::NegatingInterjection => {
                 if judgement.push_out && judgement.confidence >= MIN_CONFIDENCE {
@@ -328,16 +328,13 @@ async fn apply_quiet_side_channel(
     group_id: Option<i64>,
     user_id: i64,
     judgement: RelationJudgement,
-    text: &str,
 ) {
     crate::quiet_commitment::apply_judged_signals(
         group_id,
         user_id,
         judgement.quiet_request,
         judgement.quiet_release,
-        judgement.evidence == RelationEvidence::Unfriendly,
         judgement.confidence,
-        text,
     )
     .await;
 }
