@@ -66,6 +66,7 @@ mod group_cooling;
 mod image_security;
 mod interjection_modulation;
 mod model;
+mod open_thread;
 mod own_promise;
 mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）

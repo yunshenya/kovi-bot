@@ -4716,7 +4716,9 @@ impl CognitiveRuntime {
             .as_ref()
             .and_then(|services| services.behavioral_view.as_deref())
         {
-            input = input.with_own_promises(view.open_promises(person_id, conversation_id, now));
+            input = input
+                .with_own_promises(view.open_promises(person_id, conversation_id, now))
+                .with_open_threads(view.open_threads(person_id, conversation_id, now));
         }
 
         input

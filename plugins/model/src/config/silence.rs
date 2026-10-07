@@ -82,6 +82,20 @@ pub struct SilenceConfig {
     quiet_commitment_judge_timeout_ms: u64,
     /// Overlay is written only when the model is at least this sure (0..=1).
     quiet_commitment_judge_min_confidence: f32,
+    /// Open-thread follow-ups: remember unfinished topics and bring them back
+    /// later. Kill switch — false skips extraction, resolution, and proactive
+    /// follow-up. Hydration of already-stored rows still happens.
+    open_thread_enabled: bool,
+    /// Model confidence floor for a newly extracted open thread (0..=1).
+    open_thread_min_confidence: f32,
+    /// Cap of active open threads kept per person.
+    open_thread_max_per_person: u32,
+    /// Cap of active open threads kept in the process-local index.
+    open_thread_max_total: u32,
+    /// Default expiry when the model did not give one (days).
+    open_thread_default_ttl_days: u64,
+    /// Skip unsolicited follow-up when relationship_level is below this (0..=10).
+    open_thread_min_relationship_level: u8,
     /// 相处证据是不是交给模型判（默认开）。
     ///
     /// 关掉之后**没有任何判据在跑**：字面词表已在 2026-09-14 删除（它维护不到底，
@@ -128,6 +142,12 @@ impl Default for SilenceConfig {
             quiet_commitment_judge_profile: "fast".to_string(),
             quiet_commitment_judge_timeout_ms: 1500,
             quiet_commitment_judge_min_confidence: 0.7,
+            open_thread_enabled: true,
+            open_thread_min_confidence: 0.7,
+            open_thread_max_per_person: 3,
+            open_thread_max_total: 24,
+            open_thread_default_ttl_days: 14,
+            open_thread_min_relationship_level: 1,
             relation_evidence_model_enabled: true,
             interjection_tension_start: 0.15,
             interjection_tension_end: 0.6,
@@ -222,6 +242,30 @@ impl SilenceConfig {
         self.quiet_commitment_judge_min_confidence
     }
 
+    pub fn open_thread_enabled(&self) -> bool {
+        self.open_thread_enabled
+    }
+
+    pub fn open_thread_min_confidence(&self) -> f32 {
+        self.open_thread_min_confidence
+    }
+
+    pub fn open_thread_max_per_person(&self) -> u32 {
+        self.open_thread_max_per_person
+    }
+
+    pub fn open_thread_max_total(&self) -> u32 {
+        self.open_thread_max_total
+    }
+
+    pub fn open_thread_default_ttl_days(&self) -> u64 {
+        self.open_thread_default_ttl_days
+    }
+
+    pub fn open_thread_min_relationship_level(&self) -> u8 {
+        self.open_thread_min_relationship_level
+    }
+
     #[cfg(test)]
     pub(crate) fn set_enabled_for_test(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -265,6 +309,29 @@ impl SilenceConfig {
                         "quiet commitment 的判定置信门槛必须在 0 到 1 之间"
                     ));
                 }
+            }
+        }
+        if self.open_thread_enabled {
+            if !self.open_thread_min_confidence.is_finite()
+                || !(0.0..=1.0).contains(&self.open_thread_min_confidence)
+            {
+                return Err(anyhow::anyhow!(
+                    "open_thread 的判定置信门槛必须在 0 到 1 之间"
+                ));
+            }
+            if self.open_thread_max_per_person == 0 {
+                return Err(anyhow::anyhow!("open_thread 每人上限必须大于 0"));
+            }
+            if self.open_thread_max_total < self.open_thread_max_per_person {
+                return Err(anyhow::anyhow!("open_thread 总上限必须不小于每人上限"));
+            }
+            if self.open_thread_default_ttl_days == 0 {
+                return Err(anyhow::anyhow!("open_thread 默认保留天数必须大于 0"));
+            }
+            if self.open_thread_min_relationship_level > 10 {
+                return Err(anyhow::anyhow!(
+                    "open_thread 的最低关系等级必须在 0 到 10 之间"
+                ));
             }
         }
         for (name, start, end, min_scale) in [
@@ -316,6 +383,12 @@ mod tests {
         assert_eq!(config.quiet_commitment_judge_profile(), "fast");
         assert_eq!(config.quiet_commitment_judge_timeout_ms(), 1500);
         assert!((config.quiet_commitment_judge_min_confidence() - 0.7).abs() < f32::EPSILON);
+        assert!(config.open_thread_enabled());
+        assert!((config.open_thread_min_confidence() - 0.7).abs() < f32::EPSILON);
+        assert_eq!(config.open_thread_max_per_person(), 3);
+        assert_eq!(config.open_thread_max_total(), 24);
+        assert_eq!(config.open_thread_default_ttl_days(), 14);
+        assert_eq!(config.open_thread_min_relationship_level(), 1);
         assert!(
             (config.interjection_tension_start() - 0.15).abs() < f32::EPSILON
                 && (config.interjection_tension_end() - 0.6).abs() < f32::EPSILON

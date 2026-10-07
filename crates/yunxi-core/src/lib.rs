@@ -239,7 +239,8 @@ pub use crate::state::working_memory::{
 pub use behavioral::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource,
     BehavioralStatus, BehavioralView, LiftedReason, MAX_BEHAVIORAL_INDEX, MAX_FOLLOWUPS_DUE,
-    MAX_PLANNER_OWN_PROMISES, OwnPromiseBrief, QuietReason, QuietScopeKind,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_OPEN_THREADS, MAX_PLANNER_OWN_PROMISES,
+    OpenThreadBrief, OwnPromiseBrief, QuietReason, QuietScopeKind, valid_open_thread_key,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,

@@ -341,6 +341,12 @@ pub struct PlannerInput {
     /// not retrieval hits. Empty on old payloads and hosts that never extract them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_promises: Vec<crate::OwnPromiseBrief>,
+    /// Unfinished topics still open for this person/conversation.
+    ///
+    /// Living `kind=open_thread` items, not retrieval hits. Empty on old
+    /// payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_threads: Vec<crate::OpenThreadBrief>,
 }
 
 impl PlannerInput {
@@ -373,6 +379,7 @@ impl PlannerInput {
             prediction_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
             own_promises: Vec::new(),
+            open_threads: Vec::new(),
         }
     }
 
@@ -380,6 +387,13 @@ impl PlannerInput {
     #[must_use]
     pub fn with_own_promises(mut self, own_promises: Vec<crate::OwnPromiseBrief>) -> Self {
         self.own_promises = own_promises;
+        self
+    }
+
+    /// Attaches unfinished topics for this turn (see [`Self::open_threads`]).
+    #[must_use]
+    pub fn with_open_threads(mut self, open_threads: Vec<crate::OpenThreadBrief>) -> Self {
+        self.open_threads = open_threads;
         self
     }
 
@@ -595,6 +609,12 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyOwnPromises {
                 length: self.own_promises.len(),
                 maximum: crate::MAX_PLANNER_OWN_PROMISES,
+            });
+        }
+        if self.open_threads.len() > crate::MAX_PLANNER_OPEN_THREADS {
+            return Err(PlannerInputValidationError::TooManyOpenThreads {
+                length: self.open_threads.len(),
+                maximum: crate::MAX_PLANNER_OPEN_THREADS,
             });
         }
         if let Some(conversation_id) = self.state.conversation_id()
@@ -1265,6 +1285,8 @@ pub enum PlannerInputValidationError {
     TooManyParticipants { length: usize, maximum: usize },
     #[error("planner received too many own promises: {length}, maximum {maximum}")]
     TooManyOwnPromises { length: usize, maximum: usize },
+    #[error("planner received too many open threads: {length}, maximum {maximum}")]
+    TooManyOpenThreads { length: usize, maximum: usize },
     #[error("planner received a participant outside the current conversation")]
     ParticipantOutsideConversation,
     #[error("affect contains a non-finite value")]
@@ -1704,6 +1726,33 @@ mod tests {
                 .validate(8)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_open_threads() {
+        let briefs = vec![
+            crate::OpenThreadBrief {
+                id: crate::BehavioralItemId::new(),
+                key: "exam".to_owned(),
+                summary: "明天考试".to_owned(),
+                why_it_matters: "对方紧张".to_owned(),
+                source_line: "我明天考试".to_owned(),
+                due_at: None,
+                expires_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_OPEN_THREADS + 1
+        ];
+        let error = input()
+            .with_open_threads(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyOpenThreads { .. }
+        ));
     }
 
     fn interaction_message(

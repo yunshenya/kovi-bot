@@ -1076,6 +1076,15 @@ quiet_commitment_judge_profile = "fast"
 quiet_commitment_judge_timeout_ms = 1500
 quiet_commitment_judge_min_confidence = 0.7
 
+# 未完话题：考试、出行、生病、没答上的问题、被打断的故事。模型抽取，到期后
+# 用自己的话跟进。关掉 = 不再抽取、不再主动提起；库里已有的条目仍可进提示词。
+open_thread_enabled = true
+open_thread_min_confidence = 0.7
+open_thread_max_per_person = 3
+open_thread_max_total = 24
+open_thread_default_ttl_days = 14
+open_thread_min_relationship_level = 1
+
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #
 # 判据原来是一张硬编码字面表（UNFRIENDLY_MARKERS），已删除：它维护不到底——

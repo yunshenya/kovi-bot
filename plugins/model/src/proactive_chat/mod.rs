@@ -110,6 +110,8 @@ struct PendingReachOut {
     mind_reference: Option<yunxi::MindProactiveReference>,
     /// Due own-reply promise this reach-out is honoring, if any.
     promise_id: Option<BehavioralItemId>,
+    /// Due open thread this reach-out is honoring, if any.
+    thread_id: Option<BehavioralItemId>,
 }
 
 /// 一次主动开口的落点（宿主侧编号：QQ 号或群号）。
@@ -267,6 +269,9 @@ pub(crate) async fn settle_reach_out_turn(
     }
     if let Some(promise_id) = pending.promise_id {
         crate::own_promise::mark_followup_delivered(promise_id);
+    }
+    if let Some(thread_id) = pending.thread_id {
+        crate::open_thread::mark_followup_delivered(thread_id);
     }
     let Some(context) = PeerContext::from_runtime() else {
         return;
@@ -465,9 +470,22 @@ impl ProactiveChatManager {
                 }
             };
 
+            let due_thread_sent = if due_promise_sent {
+                false
+            } else {
+                match self.try_follow_due_open_threads().await {
+                    Ok(sent) => sent,
+                    Err(error) => {
+                        kovi::log::warn!("Yunxi due-open-thread follow-up failed: {error}");
+                        false
+                    }
+                }
+            };
+
             // 常规主动聊天仍遵循全局冷却与活跃度限制。
             if !main_admin_message_sent
                 && !due_promise_sent
+                && !due_thread_sent
                 && self.should_initiate_chat().await
                 && let Err(e) = self.try_initiate_chat().await
             {
@@ -1087,6 +1105,7 @@ impl ProactiveChatManager {
                         decision_key,
                         mind_reference: mind_signals.reference,
                         promise_id: None,
+                        thread_id: None,
                     },
                 );
                 Ok(true)
@@ -1355,6 +1374,7 @@ impl ProactiveChatManager {
                         decision_key: None,
                         mind_reference: None,
                         promise_id: None,
+                        thread_id: None,
                     },
                 );
                 Ok(true)
@@ -1674,6 +1694,7 @@ impl ProactiveChatManager {
                         decision_key: None,
                         mind_reference: None,
                         promise_id: Some(promise_id),
+                        thread_id: None,
                     },
                 );
                 Ok(true)
@@ -1681,6 +1702,110 @@ impl ProactiveChatManager {
             Err(error) => {
                 kovi::log::warn!(
                     "Yunxi due-promise reach-out submission failed: user={user_id} error={error}"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    async fn try_follow_due_open_threads(&self) -> Result<bool> {
+        if !self.can_send_due_promise().await {
+            return Ok(false);
+        }
+        let policy = crate::open_thread::OpenThreadPolicy::from_config();
+        if !policy.enabled {
+            return Ok(false);
+        }
+        let night = crate::own_promise::in_night_hours(Local::now());
+        let daily_limit_reached = self.global_proactive_readings().await.daily_limit_reached;
+        for followup in crate::open_thread::followups_ready(Utc::now()) {
+            let Some(user_id) = followup.qq_user_id else {
+                continue;
+            };
+            let quiet = crate::quiet_commitment::qq_person_is_quiet(followup.qq_group_id, user_id)
+                || followup
+                    .qq_group_id
+                    .is_some_and(crate::quiet_commitment::qq_group_is_quiet);
+            let cooldown_active = self
+                .can_send_to_target_gated("private", user_id, false)
+                .await
+                .block()
+                .is_some();
+            let relation = self.context.relation(user_id).await.ok().flatten();
+            let relationship_level = relation
+                .as_ref()
+                .map(|relation| relation.relationship_level)
+                .unwrap_or(0);
+            let affinity_ok = relation
+                .is_some_and(|relation| relation.affinity.is_finite() && relation.affinity >= 0.0);
+            let gates = crate::open_thread::OpenThreadFollowUpGates {
+                enabled: policy.enabled,
+                quiet,
+                night,
+                daily_limit_reached,
+                cooldown_active,
+                relationship_level,
+                min_relationship_level: policy.min_relationship_level,
+                affinity_ok,
+            };
+            if !gates.allow() {
+                continue;
+            }
+            if self
+                .submit_due_open_thread_reach_out(user_id, followup.brief.id)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn submit_due_open_thread_reach_out(
+        &self,
+        user_id: i64,
+        thread_id: BehavioralItemId,
+    ) -> Result<bool> {
+        if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
+            return Ok(false);
+        }
+        let Some(mut readings) = self.due_promise_readings_for(user_id).await? else {
+            return Ok(false);
+        };
+        readings.candidate = readings
+            .candidate
+            .with_due_promise(false)
+            .with_due_open_thread(true);
+        let Some(bridge) = &self.yunxi_bridge else {
+            return Ok(false);
+        };
+        let tick_readings = AutonomousTickReadings {
+            context: Some(readings.context),
+            candidate: Some(readings.candidate),
+            tuning: Some(readings.tuning),
+        };
+        crate::open_thread::mark_followup_attempted(thread_id);
+        match bridge
+            .submit_private_reach_out_tick(readings.person_id, tick_readings)
+            .await
+        {
+            Ok((event_id, _admission)) => {
+                remember_pending_reach_out(
+                    event_id,
+                    PendingReachOut {
+                        landing: ReachOutLanding::Private(user_id),
+                        person_id: Some(readings.person_id),
+                        decision_key: None,
+                        mind_reference: None,
+                        promise_id: None,
+                        thread_id: Some(thread_id),
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                kovi::log::warn!(
+                    "Yunxi due-open-thread reach-out submission failed: user={user_id} error={error}"
                 );
                 Ok(false)
             }
@@ -1839,6 +1964,7 @@ mod tests {
             decision_key: None,
             mind_reference: None,
             promise_id: None,
+            thread_id: None,
         };
         let group = PendingReachOut {
             landing: ReachOutLanding::Group(7),
@@ -1846,6 +1972,7 @@ mod tests {
             decision_key: None,
             mind_reference: None,
             promise_id: None,
+            thread_id: None,
         };
         let outcome =
             |person_id: PersonId, delivered: Option<&str>| yunxi_core::InitiativeTurnOutcome {
@@ -1907,6 +2034,7 @@ mod tests {
             decision_key: None,
             mind_reference: None,
             promise_id: None,
+            thread_id: None,
         };
         let event_id = EventId::new();
         remember_pending_reach_out(event_id, entry(42));
@@ -1941,6 +2069,7 @@ mod tests {
             decision_key: None,
             mind_reference: None,
             promise_id: None,
+            thread_id: None,
         };
         remember_pending_reach_out(first, entry(1));
         remember_pending_reach_out(second, entry(2));
