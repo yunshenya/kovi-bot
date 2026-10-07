@@ -147,10 +147,10 @@ fn infer_kind(raw: &str) -> GagKind {
         ("记仇", GagKind::Grudge),
         ("梗", GagKind::Gag),
     ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                return kind;
-            }
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return kind;
         }
     }
     GagKind::Gag

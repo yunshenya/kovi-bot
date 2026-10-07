@@ -1667,27 +1667,6 @@ async fn generate_reply(
         .await;
         if payload.tool_calls.is_empty() {
             let reply = reply_from_response(&payload.content, config);
-            // 空承诺：嘴上答应了一件要动手的事（"我去找找""等我一下""我再发一次"），
-            // 这一轮却一个工具都没调。以前这里直接结束——她说"等我一下"之后电话就
-            // 静音了，对方等多久都不会有下文，因为**根本没有东西在跑**。现在不结束：
-            // 把系统纠正塞回去，让她重来一轮，真的调用工具。
-            if turn.claim_retries < config.claim_retry_rounds()
-                && let Some(reply_text) = reply.as_ref().map(|reply| reply.text.as_str())
-                && let Some(marker) = retry_worthy_claim(reply_text, !turn.outcomes.is_empty())
-            {
-                turn.claim_retries += 1;
-                println!(
-                    "[INFO] QQ 通话空承诺补跑 {}/{}：回复里出现「{marker}」但本轮没有工具调用，\
-                     要求她真的执行",
-                    turn.claim_retries,
-                    config.claim_retry_rounds()
-                );
-                messages.push(BotMemory {
-                    role: Roles::Data,
-                    content: commitment_nudge(reply_text),
-                });
-                continue;
-            }
             turn.reply = reply;
             turn.elapsed = started.elapsed();
             return turn;
@@ -2159,31 +2138,19 @@ fn tool_facts(outcomes: &[ToolOutcome]) -> Vec<ToolFact> {
         .collect()
 }
 
-/// 口头声称不再用词表侦测。有没有做事只看工具账本。
-
-/// 补跑时把她的原话截多长塞回上下文。够模型认出自己刚承诺了什么即可。
-const COMMITMENT_NUDGE_CHARS: usize = 80;
-
 /// 口头声称不再扫词表。有没有做事只看 `facts`。
 fn warn_on_unbacked_action_claim(_reply: &str, _facts: &[ToolFact], _peer: &str) {}
 
-fn claimed_action(_reply: &str) -> Option<&'static str> {
-    None
-}
-
-fn retry_worthy_claim(_reply: &str, _tool_ran: bool) -> Option<&'static str> {
-    None
-}
-
-fn unbacked_action_claim(_reply: &str, _facts: &[ToolFact]) -> Option<&'static str> {
-    None
-}
+/// 补跑时把她的原话截多长塞回上下文。够模型认出自己刚承诺了什么即可。
+#[cfg(test)]
+const COMMITMENT_NUDGE_CHARS: usize = 80;
 
 /// 空承诺补跑时塞回上下文的系统纠正。
 ///
 /// 写法刻意给三条出路，而不是"你必须调用工具"：如果这件事根本没有工具能做（模型
 /// 承诺了一件系统做不到的事），硬逼她调工具只会让她编一个结果出来——那比空承诺更糟。
 /// 把"如实说做不到"写成一个正当选项，她才不会为了顺从而撒谎。
+#[cfg(test)]
 fn commitment_nudge(claimed: &str) -> String {
     format!(
         "【系统纠正】你刚才那句话是：「{}」。这一轮你没有调用任何工具，所以在对方那里，\
@@ -2440,12 +2407,11 @@ mod tests {
     use super::{
         ActiveCallGuard, CallPhase, EndTrigger, Job, NO_END, PeerVoiceAt, PhoneReply, PhoneTurn,
         TOOL_ARGUMENT_LOG_CHARS, TOOL_FACT_HISTORY_CHARS, ToolFact, ToolOutcome, Turn, base_delay,
-        build_messages, claimed_action, commitment_nudge, continuation_prompt,
-        counts_as_peer_activity, deliver_typed_line, idle_delay, idle_prompt, peer_is_speaking_now,
-        phone_system_prompt, preview_chars, render_self_test, request_end, requested_end,
-        retry_worthy_claim, sanitize_reply, speech_pause, speech_segments, strip_protocol_markers,
-        summarize_tool_arguments, unbacked_action_claim, wants_continue, wants_hangup,
-        with_active_call,
+        build_messages, commitment_nudge, continuation_prompt, counts_as_peer_activity,
+        deliver_typed_line, idle_delay, idle_prompt, peer_is_speaking_now, phone_system_prompt,
+        preview_chars, render_self_test, request_end, requested_end, sanitize_reply, speech_pause,
+        speech_segments, strip_protocol_markers, summarize_tool_arguments, wants_continue,
+        wants_hangup, warn_on_unbacked_action_claim, with_active_call,
     };
 
     /// 通话中对方打字：送得进电话就由电话接管（调用方不再走文字回复），送不进就退回
@@ -2995,9 +2961,8 @@ mod tests {
     /// 口头声称不再用词表打开补跑；有没有做事只看工具账本。
     #[test]
     fn action_claim_without_tool_is_not_inferred_from_phrases() {
-        assert_eq!(unbacked_action_claim("好，那我再发一条给你。", &[]), None);
-        assert_eq!(retry_worthy_claim("发好啦，你看看收到没。", false), None);
-        assert_eq!(claimed_action("那我先看看有哪些群，等我一下。"), None);
+        let facts: &[ToolFact] = &[];
+        warn_on_unbacked_action_claim("好，那我再发一条给你。", facts, "1");
     }
 
     /// 电话提示词必须带上"必须真做"和"没收到就重发"这两条硬规则。

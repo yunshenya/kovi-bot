@@ -596,7 +596,10 @@ pub fn think_deeper(
     budget: crate::state::tick::TickBudget,
     spend: &mut crate::state::tick::TickSpend,
 ) -> Vec<Thought> {
-    let _ = (thoughts, now, tuning, budget, spend);
+    let _ = (thoughts, now, tuning);
+    // No lexical pairing. Charge 0 so the same TickSpend still owns the
+    // thought budget if a host later injects derived thoughts this tick.
+    let _ = spend.charge_thoughts(budget, 0);
     Vec::new()
 }
 

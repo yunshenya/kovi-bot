@@ -186,7 +186,7 @@
 1. **通话**：每条对端话语一次 2s `call_utterance`（`hangup` / `monologue`）。超时全 false。口头「已发/已查」不再扫词，只看工具账本。
 2. **出站元叙述**：`plan()` 对整条正文一次 2s `outbound_meta`。超时当普通回复发。同步 sanitize 只拦整段括号舞台指示（结构）与协议标记。
 3. **全局状态 / 提问写入**：号码形态 `contains_structural_account_id`（硬过滤）。含义走 2s `global_state_policy`。超时放行，不回退「政治/你」词表。
-4. **FutureEvent / 问句 / 独白**：并进已有 `semantic_understanding`（`future_event`、`future_event_label`、`has_question`、`wants_continuous_speech`）。失败默认 false。通话独白仍用上面那次专用分类——电话路径不跑 `understand`。
+4. **FutureEvent / 问句**：并进已有 `semantic_understanding`（`future_event`、`future_event_label`、`has_question`）。失败默认 false。通话独白走上面那次专用 `call_utterance`——电话路径不跑 `understand`。
 5. **Core**：不能调网关。立场/对立/open-loop topical/联想一律失败中性。`lexical_completion` 只留标点与未闭合结构。
 6. **gag kind**：`#记下 承诺 …` 这类显式前缀是指令；自然语言正文默认 `Gag`。
 

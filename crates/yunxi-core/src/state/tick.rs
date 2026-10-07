@@ -313,11 +313,7 @@ impl TickSpend {
         Ok(())
     }
 
-    pub(crate) fn charge_thoughts(
-        &mut self,
-        budget: TickBudget,
-        count: u32,
-    ) -> Result<(), TickError> {
+    pub fn charge_thoughts(&mut self, budget: TickBudget, count: u32) -> Result<(), TickError> {
         if self.thoughts.saturating_add(count) > budget.thoughts {
             return Err(TickError::BudgetExhausted { field: "thoughts" });
         }

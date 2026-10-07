@@ -117,8 +117,6 @@ pub(crate) struct MessageUnderstanding {
     pub(crate) call_to_speaker: bool,
     /// 撤回 / @ / 引用等结构化消息动作（不是讨论这些功能怎么用）。
     pub(crate) reply_action_request: bool,
-    /// 对方要她一直说、不要停（通话连讲）。失败默认 false。
-    pub(crate) wants_continuous_speech: bool,
     /// 这句话是不是问句。标点 `?`/`？` 仍是结构信号；无标点的问句走这一格。
     pub(crate) has_question: bool,
     /// 用户在谈一件有时间线索的将来安排（面试/考试等）。失败默认 false。
@@ -157,7 +155,6 @@ impl Default for MessageUnderstanding {
             durable_goal: false,
             call_to_speaker: false,
             reply_action_request: false,
-            wants_continuous_speech: false,
             has_question: false,
             future_event: false,
             future_event_label: String::new(),
@@ -220,6 +217,7 @@ impl MessageUnderstanding {
     /// （`bridge.rs` 的 `inbound_interpretation`），理解层手上没有更强的依据，
     /// 在这里编一个只会更坏——真正知道对象的是那一层，它已经交过了。
     pub(crate) fn interpretation(&self) -> InterpretedMessage {
+        let _ = self.has_question;
         InterpretedMessage::new(
             self.speech_act,
             InterpretationTarget::Unspecified,
@@ -321,7 +319,6 @@ struct RawUnderstanding {
     durable_goal: bool,
     call_to_speaker: bool,
     reply_action_request: bool,
-    wants_continuous_speech: bool,
     has_question: bool,
     future_event: bool,
     future_event_label: String,
@@ -365,7 +362,6 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
   "durable_goal": false,
   "call_to_speaker": false,
   "reply_action_request": false,
-  "wants_continuous_speech": false,
   "has_question": false,
   "future_event": false,
   "future_event_label": "",
@@ -400,7 +396,6 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
 - durable_goal：是否在明确建立、跟踪或取消一条长期目标。「我的目标是毕业」这种陈述、以及「怎么创建目标」是 false。
 - call_to_speaker：是否要芸汐**现在把电话打给正在说话的人**。「你会打电话吗」「不要打给我」「打电话给我妈」都是 false。
 - reply_action_request：是否要芸汐对一条消息做撤回 / @ / 引用。讨论这些功能怎么用是 false。
-- wants_continuous_speech：对方要芸汐一直说、不要停（通话连讲）。平常的附和是 false。
 - has_question：这句话是不是在提问。没有问号也可以是 true；陈述句是 false。
 - future_event：是不是在谈一件**将来会发生**的具体安排（明天面试、下周考试）。已经发生的、没有时间线索的是 false。
 - future_event_label：future_event 为 true 时填很短的标签（如「面试安排」），否则留空。
@@ -507,7 +502,6 @@ fn parse_understanding(content: &str, request: &UnderstandingRequest) -> Message
         durable_goal: raw.durable_goal,
         call_to_speaker: raw.call_to_speaker,
         reply_action_request: raw.reply_action_request,
-        wants_continuous_speech: raw.wants_continuous_speech,
         has_question: raw.has_question
             || request.message.contains('?')
             || request.message.contains('？'),
@@ -874,17 +868,16 @@ mod tests {
         assert!(!malformed.tool_request);
 
         let future = parse_understanding(
-            r#"{"future_event":true,"future_event_label":"面试安排","has_question":true,"wants_continuous_speech":true}"#,
+            r#"{"future_event":true,"future_event_label":"面试安排","has_question":true}"#,
             &UnderstandingRequest::text("明天面试你帮我看看", "private_chat"),
         );
         assert!(future.future_event);
         assert_eq!(future.future_event_label, "面试安排");
         assert!(future.has_question);
-        assert!(future.wants_continuous_speech);
         let no_future = parse_understanding("{}", &request);
         assert!(!no_future.future_event);
         assert!(no_future.future_event_label.is_empty());
-        assert!(!no_future.wants_continuous_speech);
+        assert!(!no_future.has_question);
     }
 
     #[test]
