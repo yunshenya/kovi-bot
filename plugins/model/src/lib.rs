@@ -484,7 +484,6 @@ async fn queue_group_continuation(
 /// 会让"判不了"在日志里长得像"出事了"——而这两件事要采取的行动完全不同。
 /// 线上真的出现过一次：语料门禁报的是 `inconclusive`（窗口内没有 Core 回合），
 /// 日志却写着"未通过"。
-
 fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
     for alert in alerts {
         let reason = alert.reason.as_deref().unwrap_or("（没有给理由）");
