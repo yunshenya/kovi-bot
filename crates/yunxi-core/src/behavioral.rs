@@ -4,6 +4,8 @@
 //! speak gate. This module is the opposite: a bounded, synchronously readable
 //! index of **commitments and boundaries**. Quiet-commitment is the first
 //! kind pair (`Boundary` from the user, `Promise` from her honoring it).
+//! Own-reply **promises** (`key = own`) are the second: they do not quiet the
+//! speak gate; they surface to planning/generation and can come due as follow-ups.
 //! Later kinds (`Fact`, `Episode`, `Preference`, `OpenThread`, `Feeling`) share
 //! the same record shape so the gate does not grow a second ledger.
 //!
@@ -18,7 +20,15 @@ use thiserror::Error;
 
 /// Hard cap on active items kept in the process-local index.
 pub const MAX_BEHAVIORAL_INDEX: usize = 256;
+/// Hard cap on own-promise briefs one planner turn may see.
+pub const MAX_PLANNER_OWN_PROMISES: usize = 8;
+/// Hard cap on due own-promises returned by one follow-up scan.
+pub const MAX_FOLLOWUPS_DUE: usize = 4;
 const MAX_ITEM_KEY_CHARS: usize = 32;
+const MAX_OWN_PROMISE_SUMMARY_CHARS: usize = 120;
+const MAX_OWN_PROMISE_SOURCE_CHARS: usize = 200;
+const QUIET_KEY: &str = "quiet";
+const OWN_PROMISE_KEY: &str = "own";
 
 /// What kind of living constraint this row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,6 +219,8 @@ pub enum LiftedReason {
     Cancelled,
     Superseded,
     Erased,
+    /// She did the thing she promised, or the other person released her.
+    Fulfilled,
 }
 
 impl LiftedReason {
@@ -220,6 +232,7 @@ impl LiftedReason {
             Self::Cancelled => "cancelled",
             Self::Superseded => "superseded",
             Self::Erased => "erased",
+            Self::Fulfilled => "fulfilled",
         }
     }
 }
@@ -234,14 +247,13 @@ impl std::str::FromStr for LiftedReason {
             "cancelled" => Ok(Self::Cancelled),
             "superseded" => Ok(Self::Superseded),
             "erased" => Ok(Self::Erased),
+            "fulfilled" => Ok(Self::Fulfilled),
             _ => Err(BehavioralError::UnknownLiftedReason {
                 value: value.to_owned(),
             }),
         }
     }
 }
-
-const QUIET_KEY: &str = "quiet";
 
 /// One typed behavioral record. The index stores these; the speak gate only
 /// reads kind/scope/expiry, never the original utterance.
@@ -259,8 +271,17 @@ pub struct BehavioralItem {
     pub expires_at: Option<DateTime<Utc>>,
     pub lifted_reason: Option<LiftedReason>,
     pub status: BehavioralStatus,
-    /// Short machine key (`quiet`, …). Never the raw user text.
+    /// Short machine key (`quiet`, `own`, …). Never the raw user text.
     pub key: String,
+    /// Bounded summary of an own-reply promise. Empty on quiet items.
+    #[serde(default)]
+    pub summary: String,
+    /// Bounded source utterance she actually sent. Empty on quiet items.
+    #[serde(default)]
+    pub source_line: String,
+    /// When a follow-up is due. Distinct from [`Self::expires_at`].
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
 }
 
 impl BehavioralItem {
@@ -288,6 +309,9 @@ impl BehavioralItem {
             lifted_reason: None,
             status: BehavioralStatus::Active,
             key: QUIET_KEY.to_owned(),
+            summary: String::new(),
+            source_line: String::new(),
+            due_at: None,
         }
     }
 
@@ -314,24 +338,85 @@ impl BehavioralItem {
             lifted_reason: None,
             status: BehavioralStatus::Active,
             key: QUIET_KEY.to_owned(),
+            summary: String::new(),
+            source_line: String::new(),
+            due_at: None,
+        }
+    }
+
+    /// A promise extracted from her own reply. Never quiets the speak gate.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn own_promise(
+        scope: QuietScopeKind,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        summary: String,
+        source_line: String,
+        created_at: DateTime<Utc>,
+        due_at: Option<DateTime<Utc>>,
+        expires_at: Option<DateTime<Utc>>,
+        confidence: f32,
+    ) -> Self {
+        Self {
+            id: BehavioralItemId::new(),
+            kind: BehavioralKind::Promise,
+            scope,
+            person_id,
+            conversation_id,
+            source: BehavioralSource::OwnReply,
+            salience: 0.8,
+            confidence: confidence.clamp(0.0, 1.0),
+            created_at,
+            expires_at,
+            lifted_reason: None,
+            status: BehavioralStatus::Active,
+            key: OWN_PROMISE_KEY.to_owned(),
+            summary: truncate_chars(&summary, MAX_OWN_PROMISE_SUMMARY_CHARS),
+            source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
+            due_at,
         }
     }
 
     #[must_use]
+    pub fn is_active_now(&self, now: DateTime<Utc>) -> bool {
+        self.status.is_active() && self.expires_at.is_none_or(|expires| expires > now)
+    }
+
+    #[must_use]
     pub fn is_live(&self, now: DateTime<Utc>) -> bool {
-        self.status.is_active()
-            && self.key == QUIET_KEY
-            && self.kind.quiets_speak()
-            && self.expires_at.is_none_or(|expires| expires > now)
+        self.is_active_now(now) && self.key == QUIET_KEY && self.kind.quiets_speak()
+    }
+
+    #[must_use]
+    pub fn is_own_promise(&self, now: DateTime<Utc>) -> bool {
+        self.is_active_now(now)
+            && self.key == OWN_PROMISE_KEY
+            && self.kind == BehavioralKind::Promise
+    }
+
+    #[must_use]
+    pub fn as_brief(&self) -> OwnPromiseBrief {
+        OwnPromiseBrief {
+            id: self.id,
+            summary: self.summary.clone(),
+            source_line: self.source_line.clone(),
+            due_at: self.due_at,
+            expires_at: self.expires_at,
+            scope: self.scope,
+            person_id: self.person_id,
+            conversation_id: self.conversation_id,
+        }
     }
 
     pub fn lift(&mut self, reason: LiftedReason, now: DateTime<Utc>) {
         self.status = match reason {
             LiftedReason::Expired => BehavioralStatus::Expired,
             LiftedReason::Superseded => BehavioralStatus::Superseded,
-            LiftedReason::Reengaged | LiftedReason::Cancelled | LiftedReason::Erased => {
-                BehavioralStatus::Cancelled
-            }
+            LiftedReason::Reengaged
+            | LiftedReason::Cancelled
+            | LiftedReason::Erased
+            | LiftedReason::Fulfilled => BehavioralStatus::Cancelled,
         };
         self.lifted_reason = Some(reason);
         if matches!(reason, LiftedReason::Expired) {
@@ -354,6 +439,24 @@ impl BehavioralItem {
         if self.key.contains('\0') {
             return Err(BehavioralError::InvalidKey);
         }
+        if self.summary.chars().count() > MAX_OWN_PROMISE_SUMMARY_CHARS
+            || self.summary.contains('\0')
+        {
+            return Err(BehavioralError::InvalidSummary);
+        }
+        if self.source_line.chars().count() > MAX_OWN_PROMISE_SOURCE_CHARS
+            || self.source_line.contains('\0')
+        {
+            return Err(BehavioralError::InvalidSourceLine);
+        }
+        if self.key == OWN_PROMISE_KEY {
+            if self.kind != BehavioralKind::Promise {
+                return Err(BehavioralError::InvalidKey);
+            }
+            if self.summary.trim().is_empty() || self.source_line.trim().is_empty() {
+                return Err(BehavioralError::InvalidSummary);
+            }
+        }
         match self.scope {
             QuietScopeKind::Person if self.person_id.is_none() => {
                 Err(BehavioralError::MissingPerson)
@@ -374,7 +477,27 @@ pub struct QuietReason {
     pub conversation_id: Option<ConversationId>,
 }
 
-/// Synchronous, no-IO view used by the speak gate.
+/// Planner/generation view of an own-reply promise. Bounded; never quiets speak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnPromiseBrief {
+    pub id: BehavioralItemId,
+    pub summary: String,
+    pub source_line: String,
+    pub due_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub scope: QuietScopeKind,
+    pub person_id: Option<PersonId>,
+    pub conversation_id: Option<ConversationId>,
+}
+
+impl OwnPromiseBrief {
+    #[must_use]
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.due_at.is_some_and(|due| due <= now)
+    }
+}
+
+/// Synchronous, no-IO view used by the speak gate, planner, and follow-ups.
 pub trait BehavioralView: Send + Sync {
     fn quiet_reason(
         &self,
@@ -382,6 +505,15 @@ pub trait BehavioralView: Send + Sync {
         conversation_id: Option<ConversationId>,
         now: DateTime<Utc>,
     ) -> Option<QuietReason>;
+
+    fn open_promises(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OwnPromiseBrief>;
+
+    fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief>;
 }
 
 /// Bounded in-process index. Host loads active rows at boot and upserts on write.
@@ -469,10 +601,28 @@ impl BehavioralIndex {
             .collect()
     }
 
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn snapshot_own_promises(&self, now: DateTime<Utc>) -> Vec<BehavioralItem> {
+        self.items
+            .values()
+            .filter(|item| item.is_own_promise(now))
+            .cloned()
+            .collect()
+    }
+
+    pub fn lift_id(&mut self, id: BehavioralItemId, reason: LiftedReason, now: DateTime<Utc>) {
+        if let Some(item) = self.items.get_mut(&id)
+            && item.is_active_now(now)
+        {
+            item.lift(reason, now);
+        }
+    }
+
     pub fn restore(&mut self, items: Vec<BehavioralItem>, now: DateTime<Utc>) {
         self.items.clear();
         for item in items {
-            if item.is_live(now) && item.validate().is_ok() {
+            if item.is_active_now(now) && item.validate().is_ok() {
                 self.items.insert(item.id, item);
             }
         }
@@ -532,6 +682,55 @@ impl BehavioralView for BehavioralIndex {
             }
         })
     }
+
+    fn open_promises(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OwnPromiseBrief> {
+        let mut briefs: Vec<OwnPromiseBrief> = self
+            .items
+            .values()
+            .filter(|item| item.is_own_promise(now))
+            .filter(|item| match item.scope {
+                QuietScopeKind::Person => person_id.is_some() && item.person_id == person_id,
+                QuietScopeKind::Group => {
+                    conversation_id.is_some() && item.conversation_id == conversation_id
+                }
+                QuietScopeKind::Global => false,
+            })
+            .map(BehavioralItem::as_brief)
+            .collect();
+        briefs.sort_by(|left, right| {
+            left.due_at
+                .cmp(&right.due_at)
+                .then_with(|| left.summary.cmp(&right.summary))
+        });
+        briefs.truncate(MAX_PLANNER_OWN_PROMISES);
+        briefs
+    }
+
+    fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief> {
+        let budget = budget.min(MAX_FOLLOWUPS_DUE);
+        let mut briefs: Vec<OwnPromiseBrief> = self
+            .items
+            .values()
+            .filter(|item| item.is_own_promise(now) && item.due_at.is_some_and(|due| due <= now))
+            .map(BehavioralItem::as_brief)
+            .collect();
+        briefs.sort_by(|left, right| {
+            left.due_at
+                .cmp(&right.due_at)
+                .then_with(|| left.summary.cmp(&right.summary))
+        });
+        briefs.truncate(budget);
+        briefs
+    }
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -550,6 +749,10 @@ pub enum BehavioralError {
     OutOfRange { field: &'static str },
     #[error("behavioral item key is empty, too long, or contains NUL")]
     InvalidKey,
+    #[error("own-promise summary is empty, too long, or contains NUL")]
+    InvalidSummary,
+    #[error("own-promise source line is empty, too long, or contains NUL")]
+    InvalidSourceLine,
     #[error("person-scoped item requires a person_id")]
     MissingPerson,
     #[error("group-scoped item requires a conversation_id")]
@@ -668,5 +871,96 @@ mod tests {
             "open_thread".parse::<BehavioralKind>().unwrap(),
             BehavioralKind::OpenThread
         );
+    }
+
+    #[test]
+    fn an_own_promise_surfaces_and_comes_due_without_quieting_speak() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let conversation = ConversationId::new();
+        let now = Utc::now();
+        let item = BehavioralItem::own_promise(
+            QuietScopeKind::Person,
+            Some(person),
+            Some(conversation),
+            "明天提醒你带伞".to_owned(),
+            "明天提醒你".to_owned(),
+            now,
+            Some(now + Duration::hours(2)),
+            Some(now + Duration::days(2)),
+            0.9,
+        );
+        index.upsert(item).expect("valid own promise");
+        assert!(
+            index
+                .quiet_reason(Some(person), Some(conversation), now)
+                .is_none(),
+            "own promises must not quiet the speak gate"
+        );
+        let open = index.open_promises(Some(person), Some(conversation), now);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].summary, "明天提醒你带伞");
+        assert_eq!(index.snapshot_own_promises(now).len(), 1);
+        assert!(index.followups_due(now, 4).is_empty());
+        assert_eq!(index.followups_due(now + Duration::hours(3), 4).len(), 1);
+    }
+
+    #[test]
+    fn fulfilling_an_own_promise_drops_it_from_the_open_set() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let item = BehavioralItem::own_promise(
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            "下次不叫小笨蛋".to_owned(),
+            "好，我下次不叫你小笨蛋了".to_owned(),
+            now,
+            None,
+            Some(now + Duration::days(7)),
+            0.85,
+        );
+        let id = item.id;
+        index.upsert(item).expect("valid");
+        index.lift_id(id, LiftedReason::Fulfilled, now);
+        assert!(index.open_promises(Some(person), None, now).is_empty());
+        assert_eq!(LiftedReason::Fulfilled.as_str(), "fulfilled");
+        assert_eq!(
+            "fulfilled".parse::<LiftedReason>().unwrap(),
+            LiftedReason::Fulfilled
+        );
+    }
+
+    #[test]
+    fn restore_keeps_own_promises_and_still_quiets_only_from_quiet_keys() {
+        let person = PersonId::new();
+        let now = Utc::now();
+        let rows = vec![
+            BehavioralItem::quiet_boundary(
+                QuietScopeKind::Person,
+                Some(person),
+                None,
+                BehavioralSource::UserUtterance,
+                now,
+                now + Duration::hours(4),
+                0.9,
+            ),
+            BehavioralItem::own_promise(
+                QuietScopeKind::Person,
+                Some(person),
+                None,
+                "等我查一下再告诉你".to_owned(),
+                "等我查一下再告诉你".to_owned(),
+                now,
+                Some(now + Duration::minutes(30)),
+                Some(now + Duration::hours(12)),
+                0.8,
+            ),
+        ];
+        let mut restored = BehavioralIndex::new();
+        restored.restore(rows, now);
+        assert!(restored.quiet_reason(Some(person), None, now).is_some());
+        assert_eq!(restored.open_promises(Some(person), None, now).len(), 1);
     }
 }

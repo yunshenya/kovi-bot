@@ -1870,9 +1870,10 @@ impl CoreBridge {
                 Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>
             );
         }
+        let behavioral = Arc::new(crate::quiet_commitment::HostQuietSpeakGate);
         services = services
-            .with_quiet_speak_gate(Arc::new(crate::quiet_commitment::HostQuietSpeakGate)
-                as Arc<dyn yunxi_core::QuietSpeakGate>);
+            .with_quiet_speak_gate(Arc::clone(&behavioral) as Arc<dyn yunxi_core::QuietSpeakGate>)
+            .with_behavioral_view(behavioral as Arc<dyn yunxi_core::BehavioralView>);
         Self::start_inner(
             store.clone(),
             Some(open_loop_store),
@@ -4881,17 +4882,20 @@ impl KoviCoreObserver<'_> {
                 .await;
             }
         }
-        if let Some(writeback) = super::memory_writeback::writeback() {
-            if !report.delivered_replies.is_empty() {
-                writeback
-                    .record_delivered_turn(event_id, &report.delivered_replies.join("\n"))
-                    .await;
-            } else {
-                // 什么都没发出去：她读过、判了沉默的回合也留一条入站行，
-                // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。
-                // 开关与每会话护栏都在 writeback 里，这里是空操作兜底。
+        if !report.delivered_replies.is_empty() {
+            let reply = report.delivered_replies.join("\n");
+            if let Some(writeback) = super::memory_writeback::writeback() {
+                writeback.record_delivered_turn(event_id, &reply).await;
+            }
+            crate::own_promise::observe_delivered_reply(event_id, &reply);
+        } else {
+            // 什么都没发出去：她读过、判了沉默的回合也留一条入站行，
+            // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。
+            // 开关与每会话护栏都在 writeback 里，这里是空操作兜底。
+            if let Some(writeback) = super::memory_writeback::writeback() {
                 writeback.record_silent_turn(event_id).await;
             }
+            crate::own_promise::observe_silent_turn(event_id);
         }
         if autonomous_tick
             && let Some(conversation_id) = observation.and_then(|o| o.scope.conversation_id())
@@ -4979,6 +4983,18 @@ fn stash_pending_memory_line(
     conversation_id: yunxi_core::ConversationId,
     event_id: yunxi_core::EventId,
 ) {
+    let qq_group_id = match message.address {
+        ConversationAddress::Group { group_id } => Some(group_id),
+        ConversationAddress::Direct { .. } => None,
+    };
+    crate::own_promise::stash_turn(
+        event_id,
+        person_id,
+        conversation_id,
+        qq_group_id,
+        message.sender_user_id,
+        &message.text,
+    );
     if !crate::config::get().memory().core_writeback_enabled() {
         return;
     }

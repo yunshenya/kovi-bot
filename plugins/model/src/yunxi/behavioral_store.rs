@@ -52,6 +52,21 @@ impl PostgresBehavioralStore {
         )
         .execute(&mut *transaction)
         .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS summary TEXT")
+            .execute(&mut *transaction)
+            .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS source_line TEXT")
+            .execute(&mut *transaction)
+            .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ")
+            .execute(&mut *transaction)
+            .await?;
+        query(
+            r#"CREATE INDEX IF NOT EXISTS yunxi_behavioral_items_due
+               ON yunxi_behavioral_items (status, due_at)"#,
+        )
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -59,7 +74,8 @@ impl PostgresBehavioralStore {
     pub(crate) async fn load_active(&self) -> anyhow::Result<Vec<QuietPersistRow>> {
         let rows = query(
             "SELECT id, kind, scope, person_id, conversation_id, source, salience, confidence,
-                    created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id
+                    created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
+                    summary, source_line, due_at
              FROM yunxi_behavioral_items
              WHERE status = 'active'
                AND (expires_at IS NULL OR expires_at > NOW())",
@@ -125,6 +141,74 @@ impl PostgresBehavioralStore {
         Ok(())
     }
 
+    pub(crate) async fn upsert_item(&self, row: &QuietPersistRow) -> anyhow::Result<()> {
+        let item = &row.item;
+        query(
+            "INSERT INTO yunxi_behavioral_items (
+                id, kind, scope, person_id, conversation_id, source, salience, confidence,
+                created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
+                summary, source_line, due_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+             ON CONFLICT (id) DO UPDATE SET
+                kind = EXCLUDED.kind,
+                scope = EXCLUDED.scope,
+                person_id = EXCLUDED.person_id,
+                conversation_id = EXCLUDED.conversation_id,
+                source = EXCLUDED.source,
+                salience = EXCLUDED.salience,
+                confidence = EXCLUDED.confidence,
+                expires_at = EXCLUDED.expires_at,
+                lifted_reason = EXCLUDED.lifted_reason,
+                status = EXCLUDED.status,
+                item_key = EXCLUDED.item_key,
+                qq_group_id = EXCLUDED.qq_group_id,
+                qq_user_id = EXCLUDED.qq_user_id,
+                summary = EXCLUDED.summary,
+                source_line = EXCLUDED.source_line,
+                due_at = EXCLUDED.due_at",
+        )
+        .bind(*item.id.as_uuid())
+        .bind(item.kind.as_str())
+        .bind(item.scope.as_str())
+        .bind(item.person_id.map(|id| *id.as_uuid()))
+        .bind(item.conversation_id.map(|id| *id.as_uuid()))
+        .bind(item.source.as_str())
+        .bind(f64::from(item.salience))
+        .bind(f64::from(item.confidence))
+        .bind(item.created_at)
+        .bind(item.expires_at)
+        .bind(item.lifted_reason.map(LiftedReason::as_str))
+        .bind(item.status.as_str())
+        .bind(item.key.as_str())
+        .bind(row.qq_group_id)
+        .bind(row.qq_user_id)
+        .bind(item.summary.as_str())
+        .bind(item.source_line.as_str())
+        .bind(item.due_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn update_status(
+        &self,
+        id: yunxi_core::BehavioralItemId,
+        status: yunxi_core::BehavioralStatus,
+        lifted_reason: LiftedReason,
+    ) -> anyhow::Result<()> {
+        query(
+            "UPDATE yunxi_behavioral_items
+             SET status = $2, lifted_reason = $3
+             WHERE id = $1",
+        )
+        .bind(*id.as_uuid())
+        .bind(status.as_str())
+        .bind(lifted_reason.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn delete_person(&self, person_id: PersonId) -> anyhow::Result<u64> {
         let result = query("DELETE FROM yunxi_behavioral_items WHERE person_id = $1")
@@ -183,6 +267,13 @@ fn row_from_pg(row: &PgRow) -> anyhow::Result<QuietPersistRow> {
                 .map_err(|error| anyhow::anyhow!("{error}"))?,
             status: status.parse().map_err(|error| anyhow::anyhow!("{error}"))?,
             key: row.try_get("item_key")?,
+            summary: row
+                .try_get::<Option<String>, _>("summary")?
+                .unwrap_or_default(),
+            source_line: row
+                .try_get::<Option<String>, _>("source_line")?
+                .unwrap_or_default(),
+            due_at: row.try_get("due_at")?,
         },
         qq_group_id: row.try_get("qq_group_id")?,
         qq_user_id: row.try_get("qq_user_id")?,
@@ -242,6 +333,77 @@ mod tests {
                             && row.qq_user_id == Some(3_052_405_886)
                     }),
                     "persisted quiet boundary must reload with QQ locators"
+                );
+                store
+                    .delete_person(person)
+                    .await
+                    .expect("should delete person rows");
+            });
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_behavioral_store_round_trips_own_promises() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let store = PostgresBehavioralStore::new(pool);
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize behavioral schema");
+
+                let now = Utc::now();
+                let person = PersonId::new();
+                let conversation = ConversationId::new();
+                let item = BehavioralItem::own_promise(
+                    QuietScopeKind::Person,
+                    Some(person),
+                    Some(conversation),
+                    "明天提醒你".to_owned(),
+                    "明天提醒你带伞".to_owned(),
+                    now,
+                    Some(now + Duration::hours(20)),
+                    Some(now + Duration::days(2)),
+                    0.88,
+                );
+                let id = item.id;
+                store
+                    .upsert_item(&QuietPersistRow {
+                        item: item.clone(),
+                        qq_group_id: None,
+                        qq_user_id: Some(3_052_405_886),
+                    })
+                    .await
+                    .expect("should persist own promise");
+                let loaded = store.load_active().await.expect("should load");
+                let row = loaded
+                    .iter()
+                    .find(|row| row.item.id == id)
+                    .expect("own promise must reload");
+                assert_eq!(row.item.summary, "明天提醒你");
+                assert_eq!(row.item.source_line, "明天提醒你带伞");
+                assert_eq!(row.item.key, "own");
+                assert!(row.item.due_at.is_some());
+                assert_eq!(row.qq_user_id, Some(3_052_405_886));
+                store
+                    .update_status(
+                        id,
+                        yunxi_core::BehavioralStatus::Cancelled,
+                        yunxi_core::LiftedReason::Fulfilled,
+                    )
+                    .await
+                    .expect("should mark fulfilled");
+                let after = store.load_active().await.expect("should load");
+                assert!(
+                    after.iter().all(|row| row.item.id != id),
+                    "fulfilled own promise must leave the active set"
                 );
                 store
                     .delete_person(person)

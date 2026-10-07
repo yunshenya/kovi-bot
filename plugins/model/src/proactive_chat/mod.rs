@@ -27,7 +27,7 @@ use crate::yunxi::peer_context::{
     TRUST_THRESHOLD_EQUIVALENT_TO_LEGACY_LEVEL_2,
 };
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Local, Utc};
 use kovi::tokio::time::sleep;
 use rand::RngExt;
 use rand::prelude::IndexedRandom;
@@ -35,7 +35,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use yunxi_core::{
-    ConversationId, ConversationKind, ConversationTurnDirective, EventId, MemoryStore, PersonId,
+    BehavioralItemId, ConversationId, ConversationKind, ConversationTurnDirective, EventId,
+    MemoryStore, PersonId,
 };
 
 const MAX_WAKE_REQUESTS_PER_TICK: usize = 4;
@@ -107,6 +108,8 @@ struct PendingReachOut {
     decision_key: Option<String>,
     /// 她因为哪个念头开的口（投递成功后标记"用过了"）。
     mind_reference: Option<yunxi::MindProactiveReference>,
+    /// Due own-reply promise this reach-out is honoring, if any.
+    promise_id: Option<BehavioralItemId>,
 }
 
 /// 一次主动开口的落点（宿主侧编号：QQ 号或群号）。
@@ -261,6 +264,9 @@ pub(crate) async fn settle_reach_out_turn(
     }
     if let Some(reference) = pending.mind_reference {
         yunxi::mark_mind_proactive_used(reference);
+    }
+    if let Some(promise_id) = pending.promise_id {
+        crate::own_promise::mark_followup_delivered(promise_id);
     }
     let Some(context) = PeerContext::from_runtime() else {
         return;
@@ -447,8 +453,21 @@ impl ProactiveChatManager {
                 }
             };
 
+            // Due own-promises: pick the person even if they have not been
+            // recently active. Skip recent-interaction / global-quiet
+            // suppression; keep daily limit, per-target cooldown, quiet
+            // commitment, and night hours.
+            let due_promise_sent = match self.try_follow_due_promises().await {
+                Ok(sent) => sent,
+                Err(error) => {
+                    kovi::log::warn!("Yunxi due-promise follow-up failed: {error}");
+                    false
+                }
+            };
+
             // 常规主动聊天仍遵循全局冷却与活跃度限制。
             if !main_admin_message_sent
+                && !due_promise_sent
                 && self.should_initiate_chat().await
                 && let Err(e) = self.try_initiate_chat().await
             {
@@ -1067,6 +1086,7 @@ impl ProactiveChatManager {
                         person_id: Some(readings.person_id),
                         decision_key,
                         mind_reference: mind_signals.reference,
+                        promise_id: None,
                     },
                 );
                 Ok(true)
@@ -1334,6 +1354,7 @@ impl ProactiveChatManager {
                         person_id: None,
                         decision_key: None,
                         mind_reference: None,
+                        promise_id: None,
                     },
                 );
                 Ok(true)
@@ -1469,6 +1490,15 @@ impl ProactiveChatManager {
     }
 
     async fn can_send_to_target(&self, scope: &str, subject_id: i64) -> ProactiveGate {
+        self.can_send_to_target_gated(scope, subject_id, true).await
+    }
+
+    async fn can_send_to_target_gated(
+        &self,
+        scope: &str,
+        subject_id: i64,
+        suppress_recent_interaction: bool,
+    ) -> ProactiveGate {
         let proactive_config = crate::config::get().proactive().clone();
         let now = Local::now();
         let boundary =
@@ -1481,6 +1511,10 @@ impl ProactiveChatManager {
             .is_some_and(|last_sent| last_sent > boundary)
         {
             return ProactiveGate::Blocked(ProactiveBlock::Cooldown);
+        }
+
+        if !suppress_recent_interaction {
+            return ProactiveGate::Allowed;
         }
 
         let interaction_boundary = now
@@ -1500,6 +1534,157 @@ impl ProactiveChatManager {
         // 群里刚刚有人在聊天时才会插话，是否够"热"由
         // `group_has_live_conversation` 判断，这里只保留目标冷却。
         ProactiveGate::Allowed
+    }
+
+    /// Daily cap and energy only. Due promises skip global cooldown and the
+    /// "chat is busy" quiet-suppression used for ordinary reach-outs.
+    async fn can_send_due_promise(&self) -> bool {
+        let personality = crate::yunxi::bot_state::bot_state().await;
+        if personality.energy_level < 5 || personality.social_confidence < 4 {
+            return false;
+        }
+        !self.global_proactive_readings().await.daily_limit_reached
+    }
+
+    async fn try_follow_due_promises(&self) -> Result<bool> {
+        if !self.can_send_due_promise().await {
+            return Ok(false);
+        }
+        for followup in crate::own_promise::followups_ready(Utc::now()) {
+            let Some(user_id) = followup.qq_user_id else {
+                continue;
+            };
+            if crate::quiet_commitment::qq_person_is_quiet(followup.qq_group_id, user_id)
+                || followup
+                    .qq_group_id
+                    .is_some_and(crate::quiet_commitment::qq_group_is_quiet)
+            {
+                continue;
+            }
+            if self
+                .can_send_to_target_gated("private", user_id, false)
+                .await
+                .block()
+                .is_some()
+            {
+                continue;
+            }
+            if self
+                .submit_due_promise_reach_out(user_id, followup.brief.id)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn due_promise_readings_for(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<yunxi::proactive::PrivateReachOutReadings>> {
+        let Some(identity_store) = yunxi::identity_store() else {
+            return Ok(None);
+        };
+        let external = match yunxi::qq::person(user_id) {
+            Ok(external) => external,
+            Err(_) => return Ok(None),
+        };
+        let person_id = match identity_store.resolve_identity(&external).await {
+            Ok(person_id) => person_id,
+            Err(error) => {
+                kovi::log::warn!("Yunxi due-promise identity resolution failed: {error}");
+                return Ok(None);
+            }
+        };
+        let (last_private_interaction, _) = self
+            .context
+            .peer_activity(user_id)
+            .await
+            .unwrap_or((None, 0));
+        let peer = match self.context.relation(user_id).await? {
+            Some(relation) => {
+                yunxi::proactive::PeerSignals::new(relation, last_private_interaction)
+            }
+            None => yunxi::proactive::PeerSignals {
+                relationship_level: 0,
+                last_private_interaction,
+            },
+        };
+        let personality = crate::yunxi::bot_state::bot_state().await;
+        let memories = self
+            .context
+            .recent_anchors(PeerTarget::User(user_id), None, 16)
+            .await
+            .unwrap_or_default();
+        let mind_signals = yunxi::mind_proactive_signals(person_id).await;
+        let situational = yunxi::proactive::situational_curiosity(
+            person_id,
+            mind_signals.open_curiosity_salience,
+        )
+        .await;
+        let mut gates = self.global_proactive_readings().await;
+        gates.cooldown_active = false;
+        let mut readings = yunxi::proactive::project_private_reach_out(
+            person_id,
+            &peer,
+            &personality,
+            &memories,
+            mind_signals.salience,
+            situational,
+            Local::now(),
+            crate::model::utils::model_load_percent(),
+            gates,
+            yunxi::proactive::configured_tuning(),
+        )?;
+        readings.candidate = readings.candidate.with_due_promise(true);
+        Ok(Some(readings))
+    }
+
+    async fn submit_due_promise_reach_out(
+        &self,
+        user_id: i64,
+        promise_id: BehavioralItemId,
+    ) -> Result<bool> {
+        if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
+            return Ok(false);
+        }
+        let Some(readings) = self.due_promise_readings_for(user_id).await? else {
+            return Ok(false);
+        };
+        let Some(bridge) = &self.yunxi_bridge else {
+            return Ok(false);
+        };
+        let tick_readings = AutonomousTickReadings {
+            context: Some(readings.context),
+            candidate: Some(readings.candidate),
+            tuning: Some(readings.tuning),
+        };
+        crate::own_promise::mark_followup_attempted(promise_id);
+        match bridge
+            .submit_private_reach_out_tick(readings.person_id, tick_readings)
+            .await
+        {
+            Ok((event_id, _admission)) => {
+                remember_pending_reach_out(
+                    event_id,
+                    PendingReachOut {
+                        landing: ReachOutLanding::Private(user_id),
+                        person_id: Some(readings.person_id),
+                        decision_key: None,
+                        mind_reference: None,
+                        promise_id: Some(promise_id),
+                    },
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                kovi::log::warn!(
+                    "Yunxi due-promise reach-out submission failed: user={user_id} error={error}"
+                );
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -1653,12 +1838,14 @@ mod tests {
             person_id: Some(person),
             decision_key: None,
             mind_reference: None,
+            promise_id: None,
         };
         let group = PendingReachOut {
             landing: ReachOutLanding::Group(7),
             person_id: None,
             decision_key: None,
             mind_reference: None,
+            promise_id: None,
         };
         let outcome =
             |person_id: PersonId, delivered: Option<&str>| yunxi_core::InitiativeTurnOutcome {
@@ -1719,6 +1906,7 @@ mod tests {
             person_id: Some(PersonId::new()),
             decision_key: None,
             mind_reference: None,
+            promise_id: None,
         };
         let event_id = EventId::new();
         remember_pending_reach_out(event_id, entry(42));
@@ -1752,6 +1940,7 @@ mod tests {
             person_id: Some(PersonId::new()),
             decision_key: None,
             mind_reference: None,
+            promise_id: None,
         };
         remember_pending_reach_out(first, entry(1));
         remember_pending_reach_out(second, entry(2));
