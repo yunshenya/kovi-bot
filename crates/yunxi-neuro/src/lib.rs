@@ -47,16 +47,19 @@ mod baseline;
 mod encoder;
 mod features;
 mod heads;
+mod metrics;
 mod mlp;
 mod runtime;
 mod serialization;
 mod synthetic;
+mod train;
 
 pub use baseline::{
-    ClassMetrics, TrivialFeatureBaseline, evaluate_binary, train_trivial_feature_baseline,
-    wilson_interval,
+    ClassMetrics, LookupCellKey, LookupTableBaseline, TrivialFeatureBaseline, evaluate_binary,
+    evaluate_scores, strongest_baseline_f1, train_lookup_table_baseline,
+    train_trivial_feature_baseline, wilson_interval,
 };
-pub use encoder::{EncoderConfig, SharedEncoder};
+pub use encoder::{EncoderConfig, EncoderMode, SharedEncoder};
 pub use features::{
     FEATURE_SCHEMA_VERSION, FeatureSchema, TurnFeatures, TurnReplayRow,
     extract_features_from_replay, trivial_baseline_features,
@@ -66,10 +69,18 @@ pub use heads::{
     HeadMetrics, HeadMode, NeuroHead, TurnDecision, TurnDecisionConfig, TurnDecisionHead,
     TurnDecisionOutput,
 };
+pub use metrics::{
+    ReliabilityBin, average_precision, default_threshold_grid, reliability_table,
+    resolve_window_days, split_holdout, tune_binary_threshold,
+};
 pub use mlp::{FocalLossConfig, Mlp, Rng, TrainingConfig};
 pub use runtime::{HeadConfig, NeuroConfig, NeuroRuntime};
-pub use serialization::{load_complete_model, save_complete_model};
+pub use serialization::{
+    LoadedModel, ModelMetadata, inspect_model_file, load_complete_model, load_trained_model,
+    save_complete_model,
+};
 pub use synthetic::generate_noisy_turn_rows;
+pub use train::train_speak_epoch;
 
 /// 模型文件的扩展名。
 pub const MODEL_FILE_EXT: &str = ".neuro.bin";

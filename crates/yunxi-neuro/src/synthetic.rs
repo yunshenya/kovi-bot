@@ -207,4 +207,99 @@ mod tests {
             "model F1 should be a real number, got {model_f1}"
         );
     }
+
+    fn fit_speak(
+        encoder: &mut crate::SharedEncoder,
+        head: &mut TurnDecisionHead,
+        train_rows: &[TurnReplayRow],
+        epochs: usize,
+        seed: u64,
+    ) {
+        let train_features: Vec<_> = train_rows
+            .iter()
+            .map(extract_features_from_replay)
+            .collect();
+        let x_train: Vec<Vec<f32>> = train_features.iter().map(|f| f.features.clone()).collect();
+        let y_train: Vec<f32> = train_features.iter().map(|f| f.label).collect();
+        let speak_rate = y_train.iter().filter(|l| **l > 0.5).count() as f32 / y_train.len() as f32;
+        let config = TrainingConfig {
+            learning_rate: 0.02,
+            l2_lambda: 0.0001,
+            epochs: 1,
+            batch_size: 32,
+            class_weight_positive: 1.0 / speak_rate.max(0.01),
+            focal_loss: None,
+        };
+        let mut rng = crate::Rng::new(seed);
+        for _ in 0..epochs {
+            let _ = crate::train_speak_epoch(encoder, head, &x_train, &y_train, &config, &mut rng);
+        }
+    }
+
+    fn speak_f1(
+        encoder: &crate::SharedEncoder,
+        head: &TurnDecisionHead,
+        rows: &[TurnReplayRow],
+    ) -> f32 {
+        let mut tp = 0;
+        let mut fp = 0;
+        let mut fn_count = 0;
+        for row in rows {
+            let features = extract_features_from_replay(row);
+            let encoded = encoder.encode(&features.features);
+            let pred = head.predict_structured(&encoded).speak_prob >= 0.5;
+            let truth = features.label > 0.5;
+            match (pred, truth) {
+                (true, true) => tp += 1,
+                (true, false) => fp += 1,
+                (false, true) => fn_count += 1,
+                (false, false) => {}
+            }
+        }
+        let precision = if tp + fp > 0 {
+            tp as f32 / (tp + fp) as f32
+        } else {
+            0.0
+        };
+        let recall = if tp + fn_count > 0 {
+            tp as f32 / (tp + fn_count) as f32
+        } else {
+            0.0
+        };
+        if precision + recall > 0.0 {
+            2.0 * precision * recall / (precision + recall)
+        } else {
+            0.0
+        }
+    }
+
+    #[test]
+    fn encoder_vs_no_encoder_on_noisy_synthetic() {
+        let train_rows = generate_noisy_turn_rows(400, 42);
+        let val_rows = generate_noisy_turn_rows(120, 99);
+        let schema = FeatureSchema::current();
+
+        let mut mlp_encoder = SharedEncoder::new(
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 16,
+                output_dim: 16,
+            },
+            42,
+        );
+        let mut mlp_head = TurnDecisionHead::new(16, TurnDecisionConfig::default(), 43);
+        fit_speak(&mut mlp_encoder, &mut mlp_head, &train_rows, 80, 42);
+        let mlp_f1 = speak_f1(&mlp_encoder, &mlp_head, &val_rows);
+
+        let mut raw_encoder = SharedEncoder::identity(schema.feature_count());
+        let mut raw_head =
+            TurnDecisionHead::new(schema.feature_count(), TurnDecisionConfig::default(), 43);
+        fit_speak(&mut raw_encoder, &mut raw_head, &train_rows, 80, 42);
+        let raw_f1 = speak_f1(&raw_encoder, &raw_head, &val_rows);
+
+        eprintln!(
+            "[synthetic encoder] end-to-end MLP F1={mlp_f1:.3}  --no-encoder raw F1={raw_f1:.3}"
+        );
+        assert!(mlp_f1.is_finite() && raw_f1.is_finite());
+    }
 }

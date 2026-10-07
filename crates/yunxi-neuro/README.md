@@ -15,9 +15,11 @@
 
 **训练**: less-separable synthetic (400 train + 120 val, seed 42 / val seed 99, 80 epochs)
 - Labels mix salience / attention / priority / event_type / state with ~12% flips (`generate_noisy_turn_rows`)
-- **Baseline** is a logistic regression on `attention` + `event_type` (not `propensity >= 0.5`; production propensity is constant 1.0)
-- Training CLI refuses to write a model that does not strictly beat this baseline, and refuses when the val split has fewer than 50 speak positives, unless `--force`
-- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests::noisy_synthetic_model_reports_f1_against_trivial_baseline -- --nocapture`
+- **Baselines**: Laplace lookup table on `(attention, event_type, priority, scope)` cells, plus an additive logistic regression on `attention` + `event_type`. Production `propensity` is constant 1.0 and is not a baseline.
+- The gate compares the model to the **strongest** of those baselines. Lookup/model decision thresholds are tuned on a held-out slice of **train** (default last 20%), never on val/test.
+- Training CLI refuses to write a model that does not strictly beat the strongest baseline F1, or that has lower PR-AUC than the strongest baseline, or when the val split has fewer than 50 speak positives, unless `--force`
+- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 23-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99): end-to-end MLP Speak F1 **0.587**, `--no-encoder` raw features **0.590**. They are effectively tied; `--no-encoder` is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
+- Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests -- --nocapture`
 - **模型文件大小**: 5,748 bytes (~5.6 KB)
 - **推理延迟 (loaded model)**:
   - Median: **677 ns (0.677 µs)**
@@ -139,25 +141,29 @@ cargo run --bin export-neuro-dataset \
 cargo run --bin train-turn-decision \
   --train-jsonl data/neuro/train.jsonl \
   --val-jsonl data/neuro/val.jsonl \
-  --output-dir models/yunxi-neuro/ \
+  --output models/yunxi-neuro/turn_decision.neuro.bin \
   --seed 42
 
-# 3. 评估
+# 3. 评估（位置参数或 --model / --test-jsonl；基线必须走 --train-jsonl）
 cargo run --bin eval-turn-decision \
   --model models/yunxi-neuro/turn_decision.neuro.bin \
-  --test-jsonl data/neuro/val.jsonl
+  --test-jsonl data/neuro/val.jsonl \
+  --train-jsonl data/neuro/train.jsonl
 ```
 
 **训练时保证**：
-- 报告 (a) 与规则标签的一致率（accuracy、speak P/R/F1）和 (b) attention+event_type 逻辑回归基线
-- 拒绝写入未超过该平凡特征基线的模型（除非 `--force`）
+- 报告 (a) 与规则标签的一致率（accuracy、speak P/R/F1、PR-AUC）和 (b) 查找表 + 逻辑回归两条基线，闸门对最强者
+- 拒绝写入未超过最强基线 F1、或 PR-AUC 低于最强基线的模型（除非 `--force`）
 - 验证集 speak 正例 < 50 时拒绝闸门并打印各滚动窗口正例数与 Wilson 置信区间（除非 `--force`）
+- `--window-days auto`（默认）：验证跨度不足 14 天用 1 天窗，否则 7 天
 - `--class-weight-positive F|auto` 控制类别权重（默认 `auto` = 1/speak_rate）
+- 默认端到端训练编码器；`--no-encoder` 让头直接吃原始特征
 
 ### 评估指标
 
-- Speak 类别: Precision, Recall, F1, accuracy，带 Wilson 95% CI
-- 对比基线: 规则标签上的平凡特征逻辑回归（attention + event_type）
+- Speak 类别: Precision, Recall, F1, accuracy，带 Wilson 95% CI；PR-AUC（average precision）
+- 对比基线: 查找表（Laplace，attention×event_type×priority×scope）与 attention+event_type 逻辑回归，取最强
+- 10 桶可靠性表：每桶 `n` / 平均预测概率 / 平均标签
 - 滚动窗口 / 分层：按 `occurred_at` 切窗口，打印每窗正例数
 - 类别不平衡处理: Focal loss + `--class-weight-positive`
 
@@ -210,8 +216,8 @@ Owner 决定：**不要 shadow 观察期**（担心被遗忘），改用多重�
 CLI 拒绝写入 / 提升验证集不超过基线的模型：
 
 ```bash
-# 训练后自动评估 vs 基线
-# 若 speak_f1 < baseline_f1 或 pr_auc < baseline_auc:
+# 训练后自动评估 vs 最强基线（查找表 / 逻辑回归）
+# 若 speak_f1 <= strongest_baseline_f1 或 pr_auc < strongest_baseline_ap:
 #   拒绝写入模型，返回错误
 # 除非: --force 强制覆盖（仅用于实验）
 ```
@@ -364,7 +370,7 @@ pub trait NeuroHead: Send + Sync {
 
 ```bash
 cd /workspace
-cargo run --release --features export --bin export-neuro-dataset -- \
+cargo run --release --bin export-neuro-dataset -- \
   --database-url "$DATABASE_URL" \
   --train-start 2026-01-01 --train-end 2026-09-01 \
   --val-start 2026-09-01 --val-end 2026-10-01 \
@@ -383,23 +389,27 @@ cargo run --release --bin train-turn-decision -- \
   --learning-rate 0.01 \
   --hidden-size 16 \
   --seed 42
+# 可选: --no-encoder  （头直接吃 23 维原始特征）
 ```
 
-训练器自动评估 vs 基线，拒绝写入不达标的模型。
+训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC 与 10 桶可靠性表。F1 未超过最强基线或 PR-AUC 更低则拒绝写入。
 
 ### 3. 评估
 
 ```bash
 cargo run --release --bin eval-turn-decision -- \
   models/yunxi-neuro/turn_decision.neuro.bin \
-  data/neuro/val.jsonl
+  data/neuro/val.jsonl \
+  --train-jsonl data/neuro/train.jsonl
 ```
 
+同样接受 `--model` / `--test-jsonl` / `--train-jsonl`。`--train-jsonl` 必填：基线只在训练行上拟合。
+
 输出：
-- Speak: Precision, Recall, F1, PR-AUC
-- Confusion matrix
-- Calibration curve
-- vs baseline comparison
+- Speak: Precision, Recall, F1, PR-AUC，以及 TP/FP/TN/FN
+- 10 桶可靠性表（每桶计数、平均预测、平均标签）
+- vs 最强基线（查找表 / 逻辑回归）
+- 滚动窗口及每窗正例数
 
 ### 4. 在线集成
 
@@ -449,11 +459,8 @@ curl http://localhost:8080/admin/neuro/status
 # 单元测试
 cargo test -p yunxi-neuro
 
-# 集成测试（需要测试数据库）
-cargo test -p yunxi-neuro --features export
-
-# 训练冒烟测试（合成数据）
-cargo test -p yunxi-neuro --test train_smoke
+# 训练 / 评估 CLI 测试（合成 JSONL，不含真实回放）
+cargo test --bin train-turn-decision --bin eval-turn-decision
 ```
 
 测试覆盖：

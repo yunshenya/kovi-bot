@@ -99,6 +99,23 @@ impl TurnDecisionHead {
         &self.config
     }
 
+    #[must_use]
+    pub fn hidden_size(&self) -> usize {
+        self.config.hidden_size
+    }
+
+    pub fn set_speak_threshold(&mut self, threshold: f32) {
+        self.config.speak_threshold = threshold;
+    }
+
+    pub(crate) fn speak_mlp(&self) -> &Mlp {
+        &self.mlp_speak
+    }
+
+    pub(crate) fn speak_mlp_mut(&mut self) -> &mut Mlp {
+        &mut self.mlp_speak
+    }
+
     /// 推理：编码向量 → 4 个输出。
     pub fn predict_structured(&self, encoded: &[f32]) -> TurnDecisionOutput {
         assert_eq!(encoded.len(), self.input_dim, "Input dimension mismatch");
@@ -210,10 +227,18 @@ impl NeuroHead for TurnDecisionHead {
     where
         Self: Sized,
     {
-        let config = TurnDecisionConfig::default();
-        let hidden = config.hidden_size;
-
         let mut offset = 0;
+        let first_len = peek_prefixed_len(bytes, offset)?;
+        if offset + 4 + first_len > bytes.len() {
+            return Err("Truncated MLP weights".to_string());
+        }
+        let hidden = Mlp::infer_hidden_size(&bytes[offset + 4..offset + 4 + first_len], input_dim)
+            .map_err(|e| e.to_string())?;
+        let config = TurnDecisionConfig {
+            hidden_size: hidden,
+            ..TurnDecisionConfig::default()
+        };
+
         let mut read_mlp = || -> Result<Mlp, String> {
             if offset + 4 > bytes.len() {
                 return Err("Truncated weight data".to_string());
@@ -252,6 +277,18 @@ impl NeuroHead for TurnDecisionHead {
     }
 }
 
+fn peek_prefixed_len(bytes: &[u8], offset: usize) -> Result<usize, String> {
+    if offset + 4 > bytes.len() {
+        return Err("Truncated weight data".to_string());
+    }
+    Ok(u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +321,23 @@ mod tests {
         assert!((output1.proactive_prob - output2.proactive_prob).abs() < 1e-6);
         assert!((output1.tone_intensity - output2.tone_intensity).abs() < 1e-6);
         assert_eq!(output1.length_bucket, output2.length_bucket);
+    }
+
+    #[test]
+    fn turn_decision_deserializes_non_default_hidden_size() {
+        let config = TurnDecisionConfig {
+            hidden_size: 12,
+            ..TurnDecisionConfig::default()
+        };
+        let head = TurnDecisionHead::new(8, config, 11);
+        let bytes = head.serialize_weights();
+        let loaded = TurnDecisionHead::deserialize_weights(&bytes, 8).expect("deserialize");
+        assert_eq!(loaded.hidden_size(), 12);
+        assert_eq!(loaded.input_dim(), 8);
+        let encoded = vec![0.2; 8];
+        let a = head.predict_structured(&encoded);
+        let b = loaded.predict_structured(&encoded);
+        assert!((a.speak_prob - b.speak_prob).abs() < 1e-6);
     }
 
     #[test]

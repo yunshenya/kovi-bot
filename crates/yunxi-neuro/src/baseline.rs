@@ -1,9 +1,10 @@
-//! 平凡特征基线：只看决策前的 `attention` + `event_type`。
+//! 决策前基线：逻辑回归（无交互）+ 单元查找表（有交互）。
 //!
-//! 规则决策本身就是标签，所以模型评估是「模仿规则 + 是否比平凡特征更好」。
-//! 闸门必须超过这个基线，而不是恒为 1.0 的 `propensity >= 0.5`。
+//! 规则决策本身就是标签，所以模型评估是「模仿规则 + 是否比最强基线更好」。
+//! 闸门必须超过最强基线，而不是恒为 1.0 的 `propensity >= 0.5`。
 
 use crate::features::{TurnReplayRow, trivial_baseline_features};
+use std::collections::HashMap;
 
 /// 线性逻辑回归：`attention` 四类 + `event_type` 九类 one-hot。
 #[derive(Debug, Clone)]
@@ -25,9 +26,121 @@ impl TrivialFeatureBaseline {
     }
 
     #[must_use]
+    pub fn predict_proba(&self, row: &TurnReplayRow) -> f32 {
+        let z = self.predict_logit(row).clamp(-20.0, 20.0);
+        1.0 / (1.0 + (-z).exp())
+    }
+
+    #[must_use]
     pub fn predict_speak(&self, row: &TurnReplayRow) -> bool {
         self.predict_logit(row) >= 0.0
     }
+}
+
+/// Lookup-table cell: attention × event_type × priority × scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LookupCellKey {
+    pub attention: String,
+    pub event_type: String,
+    pub priority: String,
+    pub scope: String,
+}
+
+impl LookupCellKey {
+    #[must_use]
+    pub fn from_row(row: &TurnReplayRow) -> Self {
+        Self {
+            attention: row.attention.clone(),
+            event_type: row.event_type.clone(),
+            priority: canon_priority(&row.priority),
+            scope: row.scope_kind.clone(),
+        }
+    }
+}
+
+fn canon_priority(priority: &str) -> String {
+    let lowered = priority.to_lowercase();
+    if lowered == "critical" {
+        "high".to_string()
+    } else {
+        lowered
+    }
+}
+
+/// Laplace-smoothed speak rate per (attention, event_type, priority, scope) cell.
+#[derive(Debug, Clone)]
+pub struct LookupTableBaseline {
+    rates: HashMap<LookupCellKey, f32>,
+    global_rate: f32,
+    threshold: f32,
+}
+
+impl LookupTableBaseline {
+    #[must_use]
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    #[must_use]
+    pub fn with_threshold(mut self, threshold: f32) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    #[must_use]
+    pub fn predict_proba(&self, row: &TurnReplayRow) -> f32 {
+        self.rates
+            .get(&LookupCellKey::from_row(row))
+            .copied()
+            .unwrap_or(self.global_rate)
+    }
+
+    #[must_use]
+    pub fn predict_speak(&self, row: &TurnReplayRow) -> bool {
+        self.predict_proba(row) >= self.threshold
+    }
+}
+
+/// Fit a Laplace-smoothed lookup table (`α = 1`) on `rows`. Threshold starts at 0.5.
+#[must_use]
+pub fn train_lookup_table_baseline(rows: &[TurnReplayRow], alpha: f32) -> LookupTableBaseline {
+    let alpha = alpha.max(0.0);
+    let mut speak: HashMap<LookupCellKey, usize> = HashMap::new();
+    let mut total: HashMap<LookupCellKey, usize> = HashMap::new();
+    let mut global_speak = 0usize;
+    for row in rows {
+        let key = LookupCellKey::from_row(row);
+        *total.entry(key.clone()).or_insert(0) += 1;
+        if row.chosen_action == "speak" {
+            *speak.entry(key).or_insert(0) += 1;
+            global_speak += 1;
+        }
+    }
+    let n = rows.len() as f32;
+    let global_rate = if n == 0.0 {
+        0.5
+    } else {
+        (global_speak as f32 + alpha) / (n + 2.0 * alpha)
+    };
+    let rates = total
+        .into_iter()
+        .map(|(key, count)| {
+            let pos = speak.get(&key).copied().unwrap_or(0) as f32;
+            let rate = (pos + alpha) / (count as f32 + 2.0 * alpha);
+            (key, rate)
+        })
+        .collect();
+    LookupTableBaseline {
+        rates,
+        global_rate,
+        threshold: 0.5,
+    }
+}
+
+/// F1 of the stronger of the supplied baselines.
+#[must_use]
+pub fn strongest_baseline_f1(f1s: &[f32]) -> f32 {
+    f1s.iter().copied().fold(0.0, f32::max)
 }
 
 /// 在训练集上拟合平凡特征逻辑回归。
@@ -163,6 +276,24 @@ pub fn wilson_interval(successes: usize, n: usize) -> (f32, f32) {
     )
 }
 
+pub fn evaluate_scores(scores: &[f32], labels: &[bool], threshold: f32) -> ClassMetrics {
+    debug_assert_eq!(scores.len(), labels.len());
+    let mut tp = 0;
+    let mut fp = 0;
+    let mut tn = 0;
+    let mut fn_count = 0;
+    for (&score, &truth) in scores.iter().zip(labels.iter()) {
+        let pred = score >= threshold;
+        match (pred, truth) {
+            (true, true) => tp += 1,
+            (true, false) => fp += 1,
+            (false, false) => tn += 1,
+            (false, true) => fn_count += 1,
+        }
+    }
+    ClassMetrics::from_counts(tp, fp, tn, fn_count)
+}
+
 pub fn evaluate_binary(
     pred_speak: impl Fn(&TurnReplayRow) -> bool,
     rows: &[TurnReplayRow],
@@ -230,5 +361,85 @@ mod tests {
         assert!(lo < 0.24 && hi > 0.24);
         assert!((0.0..=1.0).contains(&lo));
         assert!((0.0..=1.0).contains(&hi));
+    }
+
+    fn xor_row(attention: &str, event_type: &str, speak: bool) -> TurnReplayRow {
+        TurnReplayRow {
+            salience: 50,
+            attention: attention.to_owned(),
+            priority: "normal".to_owned(),
+            scope_kind: "conversation".to_owned(),
+            event_type: event_type.to_owned(),
+            state_delta_lines: 0,
+            chosen_action: if speak {
+                "speak".to_owned()
+            } else {
+                "silent".to_owned()
+            },
+            hour_of_day: Some(12),
+        }
+    }
+
+    /// XOR-like interaction: speak only on (must_handle, idle) or (ignore, message).
+    /// Additive logistic regression on the margins cannot represent this; a cell
+    /// lookup can.
+    fn interaction_heavy_rows() -> Vec<TurnReplayRow> {
+        let mut rows = Vec::new();
+        for _ in 0..40 {
+            rows.push(xor_row("must_handle", "message_received", false));
+            rows.push(xor_row("must_handle", "idle_tick", true));
+            rows.push(xor_row("ignore", "message_received", true));
+            rows.push(xor_row("ignore", "idle_tick", false));
+        }
+        rows
+    }
+
+    #[test]
+    fn lookup_baseline_beats_logistic_regression_on_interaction_fixture() {
+        let rows = interaction_heavy_rows();
+        let lr = train_trivial_feature_baseline(&rows, 80);
+        let lookup = train_lookup_table_baseline(&rows, 1.0);
+        let lr_metrics = evaluate_binary(|row| lr.predict_speak(row), &rows);
+        let lookup_metrics = evaluate_binary(|row| lookup.predict_speak(row), &rows);
+        assert!(
+            lookup_metrics.f1 > lr_metrics.f1 + 0.15,
+            "lookup F1={:.3} should beat additive LR F1={:.3} on XOR-like cells",
+            lookup_metrics.f1,
+            lr_metrics.f1
+        );
+        assert!(
+            lookup_metrics.f1 > 0.90,
+            "lookup should recover the interaction, F1={:.3}",
+            lookup_metrics.f1
+        );
+    }
+
+    #[test]
+    fn eval_helpers_do_not_fit_baselines_on_the_test_rows() {
+        let mut train = Vec::new();
+        for _ in 0..30 {
+            train.push(xor_row("must_handle", "message_received", true));
+            train.push(xor_row("ignore", "idle_tick", false));
+        }
+        let mut test = Vec::new();
+        for _ in 0..30 {
+            test.push(xor_row("must_handle", "message_received", false));
+            test.push(xor_row("ignore", "idle_tick", true));
+        }
+
+        let fit_on_train = train_lookup_table_baseline(&train, 1.0);
+        let leaked = train_lookup_table_baseline(&test, 1.0);
+        let honest = evaluate_binary(|row| fit_on_train.predict_speak(row), &test);
+        let leak_metrics = evaluate_binary(|row| leaked.predict_speak(row), &test);
+        assert!(
+            honest.f1 < 0.25,
+            "baseline fit on train must fail the flipped test, F1={:.3}",
+            honest.f1
+        );
+        assert!(
+            leak_metrics.f1 > 0.90,
+            "sanity: fitting on the test rows would leak, F1={:.3}",
+            leak_metrics.f1
+        );
     }
 }

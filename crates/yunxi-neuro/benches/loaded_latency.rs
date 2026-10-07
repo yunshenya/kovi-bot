@@ -2,8 +2,8 @@
 
 use std::time::Instant;
 use yunxi_neuro::{
-    EncoderConfig, FeatureSchema, SharedEncoder, TurnDecisionConfig, TurnDecisionHead,
-    TurnReplayRow, extract_features_from_replay, load_complete_model,
+    FeatureSchema, SharedEncoder, TurnDecisionHead, TurnReplayRow, extract_features_from_replay,
+    load_trained_model,
 };
 
 fn main() {
@@ -21,27 +21,16 @@ fn main() {
 
     let schema = FeatureSchema::current();
     let schema_hash = &schema.schema_hash;
-    let encoder_config = EncoderConfig {
-        hidden_size: 16,
-        output_dim: 16,
-    };
-    let turn_config = TurnDecisionConfig {
-        hidden_size: 16,
-        speak_threshold: 0.5,
-        proactive_threshold: 0.6,
-    };
 
-    let (encoder, head): (SharedEncoder, TurnDecisionHead) = load_complete_model(
-        &model_path,
-        schema_hash,
-        schema.feature_count(),
-        encoder_config,
-        turn_config,
-    )
-    .expect("Failed to load model");
+    let (encoder, head, meta): (SharedEncoder, TurnDecisionHead, _) =
+        load_trained_model(&model_path, schema_hash).expect("Failed to load model");
 
     eprintln!("[INFO] Model loaded successfully");
     eprintln!("[INFO] Schema hash: {}", schema_hash);
+    eprintln!(
+        "[INFO] hidden_size={} encoder_dim={} mode={:?}",
+        meta.hidden_size, meta.encoder_dim, meta.encoder_mode
+    );
 
     let samples = vec![
         TurnReplayRow {
