@@ -111,6 +111,12 @@ pub struct TurnReplay {
     /// "breaker_tripped", "advisor_overrode_speak", "advisor_confirmed_silent").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_reason: Option<String>,
+    /// Features computed strictly before the speak/silent decision.
+    ///
+    /// `None` = this record predates the pre-decision columns (or the host
+    /// never attached them). Missing is not the same as "all zeros".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_decision: Option<crate::pre_decision::PreDecisionFeatures>,
 }
 
 impl TurnReplay {
@@ -147,6 +153,7 @@ impl TurnReplay {
             salience: observation.attention.salience,
             decision_source: None,
             decision_reason: None,
+            pre_decision: None,
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),

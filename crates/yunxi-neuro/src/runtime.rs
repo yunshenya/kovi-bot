@@ -332,7 +332,7 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
             .filter(|s| !s.is_empty())
             .count();
 
-        let features_row = crate::TurnReplayRow {
+        let mut features_row = crate::TurnReplayRow {
             propensity: replay.propensity,
             salience: replay.salience.into(),
             attention: replay.attention.clone(),
@@ -343,7 +343,9 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
             action_results: replay.action_results.into(),
             chosen_action: replay.chosen_action.clone(),
             delivered: replay.delivered,
+            ..crate::TurnReplayRow::default()
         };
+        features_row.apply_pre_decision(replay);
 
         let turn_features = crate::extract_features_from_replay(&features_row);
         let output = self.predict_turn_decision(&turn_features.features)?;
@@ -543,6 +545,7 @@ mod tests {
             expression_disposition: None,
             decision_source: None,
             decision_reason: None,
+            pre_decision: None,
         }
     }
 

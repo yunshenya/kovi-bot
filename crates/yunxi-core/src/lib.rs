@@ -106,6 +106,7 @@ pub mod motivation;
 pub mod neuro_advisor;
 pub mod perception;
 pub mod platform;
+pub mod pre_decision;
 pub mod prediction;
 pub mod proactive;
 pub mod replay;
@@ -201,6 +202,9 @@ pub use crate::platform::ports::{
     GoalStoreError, GoalStoreFuture, IdentityStore, IdentityStoreError, IdentityStoreFuture,
     MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
     OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
+};
+pub use crate::pre_decision::{
+    PreDecisionFeatures, ScopeActivityTracker, commit_scope_activity, compute_pre_decision_features,
 };
 pub use crate::replay::{
     DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, ReplayAction, TurnReplay,

@@ -58,6 +58,7 @@ fn main() {
             action_results: 1,
             chosen_action: "speak".to_string(),
             delivered: true,
+            ..TurnReplayRow::default()
         },
         TurnReplayRow {
             propensity: 0.1,
@@ -70,6 +71,7 @@ fn main() {
             action_results: 0,
             chosen_action: "silent".to_string(),
             delivered: false,
+            ..TurnReplayRow::default()
         },
     ];
 
