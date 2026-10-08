@@ -128,9 +128,11 @@ static PURPOSES: LazyLock<Mutex<HashMap<&'static str, PurposeStats>>> =
 /// 只登记**已经接上轨迹**的管线：列了却没接，报告会误报"从未调用"。
 /// 新管线接上 [`with_purpose`] 时同步登记在这里。
 ///
-/// 还没接的两条（如实记着，别假装覆盖了）：
-/// - 看图：`vision.rs` 有自己的 HTTP 客户端，不经 [`round_trip_model_request`]；
+/// 还没接的一条（如实记着，别假装覆盖了）：
 /// - 会话摘要：摘要文本是外部传进 `update_conversation_summary` 的，生成点未定位。
+///
+/// 配图 HTTP 不经 `round_trip_model_request`，但会在 `image_caption`
+/// 里打 `with_purpose` 并 `record_success` / `record_failure`。
 const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     ("core_reply", "Core 回复/规划（文本聊天的正式路径）"),
     ("private_reply", "私聊回复（旧链路）"),
@@ -162,6 +164,10 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     (
         "quiet_commitment_judge",
         "安静承诺判定（入站同步分类：停口 / 解除 / 无）",
+    ),
+    (
+        "image_caption",
+        "后台配图（DeepSeek / 内置视觉，不经主回复网关）",
     ),
 ];
 

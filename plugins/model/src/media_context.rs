@@ -351,6 +351,7 @@ pub(crate) fn unaddressed_silence_reason(
     assessment: &TurnAssessment,
     proposed_silence: bool,
     would_speak: bool,
+    conversation_id: Option<ConversationId>,
 ) -> Option<GateReason> {
     if !unaddressed || !would_speak {
         return None;
@@ -362,11 +363,15 @@ pub(crate) fn unaddressed_silence_reason(
     }
     let missing = context_missing || assessment.context_missing.unwrap_or(false);
     if understanding.uncaptioned_blocks_unaddressed() && missing {
+        let caption = conversation_id
+            .and_then(uncaptioned_image_look)
+            .map(CaptionLook::as_str)
+            .unwrap_or("none");
         return Some(GateReason {
             code: "context_missing",
             detail: format!(
-                "uncaptioned_or_unexpanded context_missing={} model_flag={:?}",
-                context_missing, assessment.context_missing
+                "uncaptioned_or_unexpanded context_missing={} model_flag={:?} caption={}",
+                context_missing, assessment.context_missing, caption
             ),
         });
     }
@@ -417,6 +422,23 @@ fn silence_override_reason(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptionLook {
+    Pending,
+    Failed,
+    Skipped,
+}
+
+impl CaptionLook {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateReason {
     pub(crate) code: &'static str,
@@ -452,6 +474,7 @@ pub(crate) fn take_gate_reason(event_id: EventId) -> Option<String> {
 struct RecentImage {
     attachment: ImageAttachment,
     caption: Option<String>,
+    look: CaptionLook,
     at: Instant,
 }
 
@@ -478,12 +501,14 @@ pub(crate) fn remember_images(conversation_id: ConversationId, images: &[ImageAt
         queue.push_back(RecentImage {
             attachment: image.clone(),
             caption: None,
+            look: CaptionLook::Pending,
             at: Instant::now(),
         });
         while queue.len() > MAX_RECENT_IMAGES {
             queue.pop_front();
         }
     }
+    drop(map);
     crate::image_caption::schedule_observed(conversation_id, images);
 }
 
@@ -508,6 +533,54 @@ pub(crate) fn store_caption(conversation_id: ConversationId, image_key: &str, ca
             .find(|item| item.attachment.key == image_key)
     {
         item.caption = Some(caption);
+    }
+}
+
+pub(crate) fn mark_caption_look(
+    conversation_id: ConversationId,
+    image_key: &str,
+    look: CaptionLook,
+) {
+    let Ok(mut map) = RECENT_IMAGES.lock() else {
+        return;
+    };
+    if let Some(queue) = map.get_mut(&conversation_id)
+        && let Some(item) = queue
+            .iter_mut()
+            .find(|item| item.attachment.key == image_key)
+        && item.caption.is_none()
+    {
+        item.look = look;
+    }
+}
+
+/// 尚未配上图的最近图片里，优先 pending，其次 failed，再 skipped。
+pub(crate) fn uncaptioned_image_look(conversation_id: ConversationId) -> Option<CaptionLook> {
+    let Ok(map) = RECENT_IMAGES.lock() else {
+        return None;
+    };
+    let queue = map.get(&conversation_id)?;
+    let mut pending = false;
+    let mut failed = false;
+    let mut skipped = false;
+    for item in queue {
+        if item.caption.is_some() {
+            continue;
+        }
+        match item.look {
+            CaptionLook::Pending => pending = true,
+            CaptionLook::Failed => failed = true,
+            CaptionLook::Skipped => skipped = true,
+        }
+    }
+    if pending {
+        Some(CaptionLook::Pending)
+    } else if failed {
+        Some(CaptionLook::Failed)
+    } else if skipped {
+        Some(CaptionLook::Skipped)
+    } else {
+        None
     }
 }
 
@@ -851,24 +924,24 @@ mod tests {
         with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
             let assessment = TurnAssessment::default();
             assert_eq!(
-                unaddressed_silence_reason(true, true, &assessment, false, true)
+                unaddressed_silence_reason(true, true, &assessment, false, true, None)
                     .map(|reason| reason.code),
                 Some("context_missing")
             );
             assert_eq!(
-                unaddressed_silence_reason(false, true, &assessment, false, true),
+                unaddressed_silence_reason(false, true, &assessment, false, true, None),
                 None,
                 "被点名时应允许自然追问，而不是强制沉默"
             );
 
             let low = TurnAssessment::from_parts(Some(0.2), None, None, None);
             assert_eq!(
-                unaddressed_silence_reason(true, false, &low, false, true)
+                unaddressed_silence_reason(true, false, &low, false, true, None)
                     .map(|reason| reason.code),
                 Some("understanding_low")
             );
             assert_eq!(
-                unaddressed_silence_reason(false, false, &low, false, true),
+                unaddressed_silence_reason(false, false, &low, false, true, None),
                 None
             );
         });
@@ -879,7 +952,7 @@ mod tests {
         with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
             let speaking = TurnAssessment::default();
             assert_eq!(
-                unaddressed_silence_reason(true, false, &speaking, true, true)
+                unaddressed_silence_reason(true, false, &speaking, true, true, None)
                     .map(|reason| reason.code),
                 Some("silence_override_rejected")
             );
@@ -890,7 +963,7 @@ mod tests {
                 Some("想接梗".to_owned()),
                 Some(0.4),
             );
-            let rejected = unaddressed_silence_reason(true, false, &weak, true, true)
+            let rejected = unaddressed_silence_reason(true, false, &weak, true, true, None)
                 .expect("below threshold");
             assert_eq!(rejected.code, "silence_override_rejected");
             assert!(rejected.detail.contains("0.400"), "{}", rejected.detail);
@@ -902,7 +975,7 @@ mod tests {
                 Some(0.85),
             );
             assert_eq!(
-                unaddressed_silence_reason(true, false, &strong, true, true),
+                unaddressed_silence_reason(true, false, &strong, true, true, None),
                 None
             );
         });
@@ -919,9 +992,71 @@ mod tests {
                 Some("在解析那半句".to_owned()),
                 Some(0.95),
             );
-            let reason = unaddressed_silence_reason(true, true, &model_wanted_to_talk, true, true)
-                .expect("uncaptioned image in the window must win over a fluent misfire");
+            let reason =
+                unaddressed_silence_reason(true, true, &model_wanted_to_talk, true, true, None)
+                    .expect("uncaptioned image in the window must win over a fluent misfire");
             assert_eq!(reason.code, "context_missing");
+        });
+    }
+
+    #[test]
+    fn context_missing_replay_reason_includes_caption_look() {
+        with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
+            let conversation = ConversationId::new();
+            let attachment = crate::vision::ImageAttachment {
+                key: "image:gate".to_owned(),
+                file: None,
+                url: Some("data:image/png;base64,aaa".to_owned()),
+            };
+            remember_images(conversation, std::slice::from_ref(&attachment));
+            mark_caption_look(conversation, "image:gate", CaptionLook::Pending);
+            let pending = unaddressed_silence_reason(
+                true,
+                true,
+                &TurnAssessment::default(),
+                false,
+                true,
+                Some(conversation),
+            )
+            .expect("missing context");
+            assert_eq!(pending.code, "context_missing");
+            assert!(
+                pending.detail.contains("caption=pending"),
+                "{}",
+                pending.detail
+            );
+
+            mark_caption_look(conversation, "image:gate", CaptionLook::Failed);
+            let failed = unaddressed_silence_reason(
+                true,
+                true,
+                &TurnAssessment::default(),
+                false,
+                true,
+                Some(conversation),
+            )
+            .expect("missing context");
+            assert!(
+                failed.detail.contains("caption=failed"),
+                "{}",
+                failed.detail
+            );
+
+            mark_caption_look(conversation, "image:gate", CaptionLook::Skipped);
+            let skipped = unaddressed_silence_reason(
+                true,
+                true,
+                &TurnAssessment::default(),
+                false,
+                true,
+                Some(conversation),
+            )
+            .expect("missing context");
+            assert!(
+                skipped.detail.contains("caption=skipped"),
+                "{}",
+                skipped.detail
+            );
         });
     }
 }
