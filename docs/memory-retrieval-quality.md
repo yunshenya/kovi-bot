@@ -22,11 +22,11 @@
 
 ## 2. 设计
 
-策略版本：`semantic-mmr@2026-10.3`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。
+策略版本：`semantic-mmr@2026-10.4`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。
 
 1. **查询**：`form_retrieval_query` 用最近 `retrieval_window_turns`（默认 6）轮对话、当前话题、本句。发言人身份用于 participant 分，不写进查询词（UUID 没有语义）。历史里的宿主媒体标记（#48：`[图片：…]`、`[图片，未查看]`、`[语音]`、`[转发消息]`、`[卡片：…]`）按结构解析——冒号后的说明/标题保留进查询，无载荷的占位丢弃，避免「图片」「未查看」这类协议词驱动召回。ASCII 方括号（`arr[0]`）不动。
 2. **候选**：语义路径把全句词面针留空，取新近/重要度窗口 + embedding id（失败则空）。覆盖度支改喂 `discovery_terms`（整段 CJK + 长 ASCII，**不是** CJK bigram），好让又旧又低重要度、但带话题词的真值进候选池。排名阶段**不再**用 STRPOS 当相关性。
-3. **打分**：有向量时 cosine；否则候选集上的字符 n-gram IDF（无停用词表）。再加新近、显著度、participant。短查询提高地板（默认 0.55），且无向量时直接空结果。
+3. **打分**：有向量时 cosine；否则候选集上的字符 n-gram IDF（无停用词表）。再加新近、显著度、participant，且这三项不得超过相关性本身——人物作用域里 participant=1.0 不得把只共享标记的闲聊抬过地板。短查询提高地板（默认 0.55），且无向量时直接空结果。
 4. **多样性**：MMR λ 负责散开；硬去重只收近乎同一句（字符 n-gram Jaccard ≥ 0.8，或两边都有向量时 cosine ≥ 0.95）。「他喜欢爵士」/「他最近在学爵士钢琴」/「他去看了爵士演出」必须三条都在。
 5. **预算**：每源 4、总计 8、约 1600 字。档案单独成段，不占这条预算。
 6. **失败**：嵌入超时/故障只 WARN，改走 IDF。账本写入失败不影响召回。

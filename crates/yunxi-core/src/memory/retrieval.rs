@@ -27,7 +27,7 @@ use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 /// Policy version written to the recall ledger when semantic ranking is on.
-pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.3";
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.4";
 /// Policy version of the lexicographic overlap ranker (kill-switch path).
 pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
 
@@ -683,12 +683,16 @@ fn score_memory(
     } else {
         (0.0, policy.semantic_weight + policy.idf_weight)
     };
-    let combined = (w_sem * semantic
-        + w_idf * idf_score
-        + policy.recency_weight * recency
+    let relevance = w_sem * semantic + w_idf * idf_score;
+    let secondary = policy.recency_weight * recency
         + policy.salience_weight * salience
-        + policy.participant_weight * participant)
-        .clamp(0.0, 1.0);
+        + policy.participant_weight * participant;
+    // Recency / salience / participant may rerank among matching rows, but
+    // they must not outweigh query overlap. Person-scope recall sets
+    // participant=1.0 for every row; without this cap, shared-marker chatter
+    // cleared a 0.35 combined floor and MMR then preferred it over a second
+    // same-topic paraphrase.
+    let combined = (relevance + secondary.min(relevance)).clamp(0.0, 1.0);
     ScoredMemory {
         memory: memory.clone(),
         source: RetrievalSource::from_scope(memory.scope()),
@@ -1562,6 +1566,143 @@ mod tests {
             "high-importance chatter must not fill the prompt: {}",
             decision.format_trace()
         );
+    }
+
+    #[test]
+    fn coverage_window_still_outranks_shared_marker_chatter() {
+        let policy = RetrievalPolicy::semantic_default().with_result_limit(2);
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let first = memory(&format!("星野偏好记录 {run} 第 0 条"), 20, 200);
+        let second = memory(&format!("星野偏好记录 {run} 第 1 条"), 20, 201);
+        let mut pool = vec![first.clone(), second.clone()];
+        for index in 0..8 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let decision = select_memories(
+            &pool,
+            &format!("星野 {run}"),
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        assert_eq!(decision.selected.len(), 2, "{}", decision.format_trace());
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.content().contains("星野")),
+            "coverage-sized window leaked chatter: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn person_speaker_must_not_rescue_shared_marker_chatter() {
+        let policy = RetrievalPolicy::semantic_default().with_result_limit(2);
+        let speaker = PersonId::from_uuid(Uuid::from_u128(7));
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let first = memory(&format!("星野偏好记录 {run} 第 0 条"), 20, 200);
+        let second = memory(&format!("星野偏好记录 {run} 第 1 条"), 20, 201);
+        let mut pool = vec![first.clone(), second.clone()];
+        for index in 0..12 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let decision = select_memories(
+            &pool,
+            &format!("星野 {run}"),
+            Utc::now(),
+            Some(speaker),
+            &HashMap::new(),
+            &policy,
+        );
+        assert_eq!(
+            decision
+                .selected
+                .iter()
+                .filter(|item| item.memory.content().contains("星野"))
+                .count(),
+            2,
+            "participant=1.0 must not let chatter take the second slot: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.content().contains("星野")),
+            "shared-marker chatter leaked: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn five_topic_planted_probe_outranks_shared_marker_chatter() {
+        let policy = RetrievalPolicy::semantic_default().with_result_limit(2);
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let topics = ["风铃草", "星野", "紫苏", "松果", "陶笛"];
+        let mut planted: Vec<(String, Vec<Memory>)> = Vec::new();
+        let mut pool = Vec::new();
+        for topic in topics {
+            let mut rows = Vec::new();
+            for slot in 0..2 {
+                let row = memory(&format!("{topic}偏好记录 {run} 第 {slot} 条"), 20, 200);
+                rows.push(row.clone());
+                pool.push(row);
+            }
+            planted.push(((*topic).to_owned(), rows));
+        }
+        for index in 0..12 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let mut recalled = 0usize;
+        let mut retrieved = 0usize;
+        let mut relevant = 0usize;
+        for (topic, rows) in &planted {
+            let decision = select_memories(
+                &pool,
+                &format!("{topic} {run}"),
+                Utc::now(),
+                None,
+                &HashMap::new(),
+                &policy,
+            );
+            let ids: HashSet<MemoryId> = rows.iter().map(Memory::id).collect();
+            retrieved += decision.selected.len();
+            recalled += decision
+                .selected
+                .iter()
+                .filter(|item| ids.contains(&item.memory.id()))
+                .count();
+            relevant += decision
+                .selected
+                .iter()
+                .filter(|item| ids.contains(&item.memory.id()))
+                .count();
+            assert!(
+                decision
+                    .selected
+                    .iter()
+                    .all(|item| item.memory.content().contains(topic.as_str())),
+                "{topic} leaked shared-marker noise: {}",
+                decision.format_trace()
+            );
+        }
+        assert_eq!(recalled, 10, "all planted facts must be recalled");
+        assert_eq!(retrieved, 10);
+        assert_eq!(relevant, 10);
     }
 
     #[test]
