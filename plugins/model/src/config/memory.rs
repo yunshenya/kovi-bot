@@ -128,6 +128,25 @@ pub struct MemoryConfig {
     /// 消息进入语义评估。超限只留日志，不落档：宁可丢冷场噪声，也不让观察流把
     /// 召回池冲淡。
     silent_turn_hourly_limit: usize,
+    /// **检索质量开关（默认开）。** 关掉即立刻回到词面子串 + 字典序融合那一套，
+    /// 包括 `STRPOS` 候选与不足时用最近记忆补满。这是 phase 4 的 kill switch。
+    semantic_retrieval_enabled: bool,
+    /// 普通查询的综合分地板（千分比，默认 350 ≈ 0.35）。低于此分的候选不进提示词。
+    retrieval_min_score_millis: u32,
+    /// 短 / 低信息量查询的地板（千分比，默认 550）。「差一点」这类三字句走这条。
+    retrieval_short_query_min_score_millis: u32,
+    /// 一轮提示词最多注入多少条检索记忆（档案除外）。
+    retrieval_total_budget: usize,
+    /// 注入正文的字符预算（约等于 token 预算；中文一字一记）。
+    retrieval_token_budget_chars: usize,
+    /// 单一来源（会话 / 人物 / …）最多留下几条。
+    retrieval_per_source_budget: usize,
+    /// MMR 的 λ（千分比，默认 700 ≈ 0.7）：越大越看重相关，越小越看重多样。
+    retrieval_mmr_lambda_millis: u32,
+    /// 检索查询从最近几轮对话拼出来（含当前这句）。
+    retrieval_window_turns: usize,
+    /// 非空白字符少到这个数、且信息量不够时，当作短查询。
+    retrieval_uninformative_char_ceiling: usize,
 }
 
 impl MemoryConfig {
@@ -225,6 +244,32 @@ impl MemoryConfig {
 
     pub fn silent_turn_hourly_limit(&self) -> usize {
         self.silent_turn_hourly_limit
+    }
+
+    pub fn semantic_retrieval_enabled(&self) -> bool {
+        self.semantic_retrieval_enabled
+    }
+
+    pub fn retrieval_window_turns(&self) -> usize {
+        self.retrieval_window_turns
+    }
+
+    /// Map host knobs onto Core's ranking policy. Kill switch → `legacy()`.
+    pub fn retrieval_policy(&self) -> yunxi_core::RetrievalPolicy {
+        if !self.semantic_retrieval_enabled {
+            return yunxi_core::RetrievalPolicy::legacy();
+        }
+        let mut policy = yunxi_core::RetrievalPolicy::semantic_default();
+        policy.min_score = self.retrieval_min_score_millis.min(1_000) as f32 / 1_000.0;
+        policy.short_query_min_score =
+            self.retrieval_short_query_min_score_millis.min(1_000) as f32 / 1_000.0;
+        policy.total_budget = self.retrieval_total_budget.clamp(1, 32);
+        policy.token_budget_chars = self.retrieval_token_budget_chars.clamp(64, 8_192);
+        policy.per_source_budget = self.retrieval_per_source_budget.clamp(1, 16);
+        policy.mmr_lambda = self.retrieval_mmr_lambda_millis.min(1_000) as f32 / 1_000.0;
+        policy.window_turns = self.retrieval_window_turns.clamp(1, 16);
+        policy.uninformative_char_ceiling = self.retrieval_uninformative_char_ceiling.clamp(1, 32);
+        policy
     }
 
     pub fn runtime_history_ttl_secs(&self) -> u64 {
@@ -372,6 +417,46 @@ impl MemoryConfig {
                 "memory.silent_turn_hourly_limit 必须在 1 到 1000 之间"
             ));
         }
+        if self.retrieval_min_score_millis > 1_000 {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_min_score_millis 必须在 0 到 1000 之间"
+            ));
+        }
+        if self.retrieval_short_query_min_score_millis > 1_000 {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_short_query_min_score_millis 必须在 0 到 1000 之间"
+            ));
+        }
+        if !(1..=32).contains(&self.retrieval_total_budget) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_total_budget 必须在 1 到 32 之间"
+            ));
+        }
+        if !(64..=8_192).contains(&self.retrieval_token_budget_chars) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_token_budget_chars 必须在 64 到 8192 之间"
+            ));
+        }
+        if !(1..=16).contains(&self.retrieval_per_source_budget) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_per_source_budget 必须在 1 到 16 之间"
+            ));
+        }
+        if self.retrieval_mmr_lambda_millis > 1_000 {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_mmr_lambda_millis 必须在 0 到 1000 之间"
+            ));
+        }
+        if !(1..=16).contains(&self.retrieval_window_turns) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_window_turns 必须在 1 到 16 之间"
+            ));
+        }
+        if !(1..=32).contains(&self.retrieval_uninformative_char_ceiling) {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_uninformative_char_ceiling 必须在 1 到 32 之间"
+            ));
+        }
         Ok(())
     }
 }
@@ -414,6 +499,15 @@ impl Default for MemoryConfig {
             silent_turn_writeback_enabled: true,
             silent_turn_importance: 15,
             silent_turn_hourly_limit: 20,
+            semantic_retrieval_enabled: true,
+            retrieval_min_score_millis: 350,
+            retrieval_short_query_min_score_millis: 550,
+            retrieval_total_budget: 8,
+            retrieval_token_budget_chars: 1_600,
+            retrieval_per_source_budget: 4,
+            retrieval_mmr_lambda_millis: 700,
+            retrieval_window_turns: 6,
+            retrieval_uninformative_char_ceiling: 6,
         }
     }
 }
@@ -461,6 +555,26 @@ mod tests {
         assert_eq!(config.episode_retention_days(), 365);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn retrieval_policy_maps_host_knobs_and_the_kill_switch() {
+        let config = MemoryConfig::default();
+        let policy = config.retrieval_policy();
+        assert!(policy.enabled);
+        assert!((policy.min_score - 0.35).abs() < f32::EPSILON);
+        assert_eq!(policy.total_budget, 8);
+        assert_eq!(policy.per_source_budget, 4);
+        assert_eq!(policy.window_turns, 6);
+
+        let killed = MemoryConfig {
+            semantic_retrieval_enabled: false,
+            ..MemoryConfig::default()
+        };
+        let legacy = killed.retrieval_policy();
+        assert!(!legacy.enabled);
+        assert_eq!(legacy.total_budget, 32);
+        assert_eq!(legacy.per_source_budget, 32);
     }
 
     /// 删掉的两个死键仍然**能加载**（审计 A12）。

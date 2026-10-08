@@ -151,13 +151,13 @@
 
 | 文件:行 | 它在做什么 | 判定 | 拟替换 |
 |---|---|---|---|
-| `plugins/model/src/yunxi/memory_store.rs` STRPOS/trigram | 记忆召回 | memory-index | 已有 embedding 召回；词面作索引保留 |
+| `plugins/model/src/yunxi/memory_store.rs` STRPOS/trigram | 记忆召回 | memory-index | **phase 4**：默认排名改为 embedding cosine + IDF n-gram + MMR（`semantic-mmr@2026-10.1`）。STRPOS 只在 kill switch 上保留。见 [`memory-retrieval-quality.md`](memory-retrieval-quality.md) |
 | `plugins/model/src/yunxi/mind_store.rs` strpos | agenda 去重键搜索 | memory-index | 保留 |
 | `plugins/model/src/model/relevance.rs:27` CJK bigram | 群抽样主题重叠 | memory-index | 不是 `interjection_worthy` 的替身 |
 | `plugins/model/src/sticker_library.rs:643` | 表情名子串查找 | memory-index | 资产索引，保留 |
 | `plugins/model/src/yunxi/mind_runtime.rs:4849` `answer_matches_question` | QA 词重叠 | memory-index | 优先 embedding；本轮保留 |
-| `crates/yunxi-core/src/mind/relevance.rs:5-106` stop words / `lexical_relevance` | 召回词袋 | memory-index | 保留 |
-| `crates/yunxi-core/src/mind/in_memory.rs:252` 等 | 相关信念预过滤 | memory-index | 保留 |
+| `crates/yunxi-core/src/mind/relevance.rs:5-106` stop words / `lexical_relevance` | 召回词袋 | memory-index | Mind 相关召回仍用；长/低信息量查询在 snapshot 层跳过，不用词表 |
+| `crates/yunxi-core/src/mind/in_memory.rs:252` 等 | 相关信念预过滤 | memory-index | 短查询不再走这条词面预过滤 |
 
 ## 3. PR1 做法（本批）
 

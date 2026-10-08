@@ -9,6 +9,7 @@ pub(crate) mod consolidation;
 pub(crate) mod decay;
 pub(crate) mod encoding;
 pub(crate) mod promotion;
+pub(crate) mod retrieval;
 
 pub use consolidation::{
     AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
@@ -21,6 +22,12 @@ pub use promotion::{
     EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
     SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
     promote_episodes_into, promoted_memory,
+};
+pub use retrieval::{
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, RetrievalDecision,
+    RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
+    ScoredMemory, apply_injection_budget, eval_selection, form_retrieval_query,
+    legacy_select_memories, query_information, query_is_uninformative, select_memories,
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};

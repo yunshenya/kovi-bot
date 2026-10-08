@@ -26,10 +26,10 @@ use uuid::Uuid;
 /// 表名。审计与手工排查都会用到，集中一处。
 pub(super) const TABLE: &str = "yunxi_memory_recalls";
 
-/// 每条记录都带的六个分量列（头部参数之外的按行参数）。
-const ROW_PARAMS: usize = 6;
-/// 头部参数个数：时间 / 作用域两项 / 查询 / 策略版本 / 候选池大小。
-const HEAD_PARAMS: usize = 6;
+/// 每条记录都带的分量列（头部参数之外的按行参数）。
+const ROW_PARAMS: usize = 8;
+/// 头部参数个数：时间 / 作用域两项 / 查询 / 策略版本 / 候选池 / 地板 / 查询信息量。
+const HEAD_PARAMS: usize = 8;
 
 /// 建表语句。**引用 `yunxi_memories` 并级联删除**，所以它必须在记忆表之后执行。
 pub(super) fn ddl() -> String {
@@ -62,6 +62,14 @@ pub(super) const INDEXES: [&str; 2] = [
      ON yunxi_memory_recalls (occurred_at)",
 ];
 
+/// Additive columns for semantic ranking (phase 4). Existing rows stay NULL.
+pub(super) const COLUMN_MIGRATIONS: [&str; 4] = [
+    "ALTER TABLE yunxi_memory_recalls ADD COLUMN IF NOT EXISTS combined_millis INTEGER",
+    "ALTER TABLE yunxi_memory_recalls ADD COLUMN IF NOT EXISTS cutoff_millis INTEGER",
+    "ALTER TABLE yunxi_memory_recalls ADD COLUMN IF NOT EXISTS query_info_millis INTEGER",
+    "ALTER TABLE yunxi_memory_recalls ADD COLUMN IF NOT EXISTS injected BOOLEAN",
+];
+
 /// 一条被召回的记忆在本次结果里的位置与分量。
 ///
 /// 分量列与 [`crate::yunxi::memory_store`] 里排序用的那一组**同源**：
@@ -75,6 +83,8 @@ pub(super) struct RecallRecord {
     pub semantic_millis: i32,
     pub importance: u8,
     pub freshness: u16,
+    pub combined_millis: i32,
+    pub injected: bool,
 }
 
 /// 一次召回的完整记录（头部 + 逐条）。
@@ -87,6 +97,8 @@ pub(super) struct RecallEvent {
     pub policy_version: String,
     /// 本次进入排序的候选池大小——用来诊断"候选饥饿"（线上实测三个真实查询只剩 9/15/2 条）。
     pub pool_size: u16,
+    pub cutoff_millis: i32,
+    pub query_info_millis: i32,
     pub records: Vec<RecallRecord>,
 }
 
@@ -97,14 +109,15 @@ pub(super) struct RecallEvent {
 fn insert_statement(rows: usize) -> String {
     let mut sql = format!(
         "INSERT INTO {TABLE} (occurred_at, scope_kind, scope_id, query_text, policy_version, \
-         pool_size, rank, lexical, semantic_millis, importance, freshness, memory_id) VALUES "
+         pool_size, cutoff_millis, query_info_millis, rank, lexical, semantic_millis, \
+         importance, freshness, combined_millis, injected, memory_id) VALUES "
     );
     for row in 0..rows {
         if row > 0 {
             sql.push(',');
         }
         let base = HEAD_PARAMS + row * ROW_PARAMS;
-        let _ = write!(sql, "($1,$2,$3,$4,$5,$6,");
+        let _ = write!(sql, "($1,$2,$3,$4,$5,$6,$7,$8,");
         for column in 0..ROW_PARAMS {
             if column > 0 {
                 sql.push(',');
@@ -132,7 +145,9 @@ pub(super) async fn append(
         .bind(event.scope_id)
         .bind(event.query_text.clone())
         .bind(event.policy_version.clone())
-        .bind(i32::from(event.pool_size));
+        .bind(i32::from(event.pool_size))
+        .bind(event.cutoff_millis)
+        .bind(event.query_info_millis);
     for record in &event.records {
         statement = statement
             .bind(i32::from(record.rank))
@@ -140,6 +155,8 @@ pub(super) async fn append(
             .bind(record.semantic_millis)
             .bind(i32::from(record.importance))
             .bind(i32::from(record.freshness))
+            .bind(record.combined_millis)
+            .bind(record.injected)
             .bind(record.memory_id);
     }
     let outcome = statement.execute(pool).await?;

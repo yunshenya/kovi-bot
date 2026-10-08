@@ -32,7 +32,10 @@ use crate::expression::{
 };
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
-use crate::memory::{MemoryQuery, MemoryScope};
+use crate::memory::{
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, MemoryQuery, MemoryScope, RetrievalQueryParts,
+    form_retrieval_query,
+};
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
 };
@@ -4512,22 +4515,12 @@ impl CognitiveRuntime {
 
     async fn hydrate_planner_context(&self, mut input: PlannerInput) -> PlannerInput {
         let event = input.event.clone();
-        // 长期记忆召回用的查询词是入站消息正文。
-        //
-        // 为什么要用它：召回原先传空串，而空串会让候选集退化成"该作用域按重要度取
-        // 前 N 条"——结果是她眼前永远是"最重要的 32 条"，与对方刚说的话无关，语义
-        // 检索（embedding）也永远不会触发（它要求非空查询词）。传入正文之后，
-        // 候选集里才会出现"语义相关"的记忆，排序也能按相关性来。
-        //
-        // 非消息事件（心跳、工具结果、提醒）没有正文，退回空串：行为与改动前一致。
-        let recall_query = event
-            .kind()
-            .message_text()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_default()
-            .to_owned();
+        // Retrieval query is the recent conversation window plus who is speaking,
+        // not only the last utterance. A 3-character group message like「差一点」
+        // used to be the whole query and then matched dozens of「一点」memories.
+        let recall_query = retrieval_query_from_input(&input);
 
-        let mind = self.retrieve_mind_snapshot(&input).await;
+        let mind = self.retrieve_mind_snapshot(&input, &recall_query).await;
         // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
         // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
         //
@@ -4736,7 +4729,11 @@ impl CognitiveRuntime {
         input
     }
 
-    async fn retrieve_mind_snapshot(&self, input: &PlannerInput) -> crate::MindSnapshot {
+    async fn retrieve_mind_snapshot(
+        &self,
+        input: &PlannerInput,
+        recall_query: &str,
+    ) -> crate::MindSnapshot {
         let Some(mind) = self.mind.as_ref() else {
             return crate::MindSnapshot::empty();
         };
@@ -4758,9 +4755,11 @@ impl CognitiveRuntime {
         ) else {
             return crate::MindSnapshot::empty();
         };
-        // The host owns the self model, so this is how the evidence of her own
-        // effectiveness reaches the place that can act on it.
-        let request = request.with_self_efficacy(self.self_efficacy);
+        // Overlay the windowed retrieval query so Mind ranking sees the same
+        // conversation context as long-term memory, not only the last line.
+        let request = request
+            .with_query(recall_query)
+            .with_self_efficacy(self.self_efficacy);
         // Latest *completed* snapshot: inbound agenda/open-loop settlement
         // now runs in the background, so this turn may still see the previous
         // completed state. That matches the old 150ms timeout path (which
@@ -5431,6 +5430,28 @@ fn event_is_private_to(event: &WorldEvent, person_id: PersonId) -> bool {
         ),
         EventScope::Global | EventScope::Goal { .. } => false,
     }
+}
+
+/// Build the retrieval query from recent turns, topic, and the current line.
+fn retrieval_query_from_input(input: &PlannerInput) -> String {
+    let current = input
+        .event
+        .kind()
+        .message_text()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    let conversation = input.state.conversation.as_ref();
+    let empty: &[crate::state::working::CompactEvent] = &[];
+    let window = conversation
+        .map(|snapshot| snapshot.recent_events.as_slice())
+        .unwrap_or(empty);
+    form_retrieval_query(RetrievalQueryParts {
+        speaker: planner_person_id(input),
+        topic: conversation.and_then(|snapshot| snapshot.current_topic.as_deref()),
+        window,
+        current,
+        max_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
+    })
 }
 
 fn planner_person_id(input: &PlannerInput) -> Option<PersonId> {

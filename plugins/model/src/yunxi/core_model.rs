@@ -8010,13 +8010,36 @@ impl ModelBackend for KoviModelBackend {
                 );
             }
             if !input.memories.is_empty() {
-                let context = input
-                    .memories
+                let query_text = input.event.kind().message_text().unwrap_or("");
+                let policy = crate::config::get().memory().retrieval_policy();
+                let selected = {
+                    let recalled: Vec<_> = input
+                        .memories
+                        .iter()
+                        .filter(|memory| memory.kind() != yunxi_core::MemoryKind::Profile)
+                        .cloned()
+                        .collect();
+                    if policy.enabled {
+                        yunxi_core::apply_injection_budget(recalled, query_text, &policy)
+                    } else {
+                        recalled.into_iter().take(32).collect()
+                    }
+                };
+                kovi::log::info!(
+                    "memory injection policy={} count={} chars={}",
+                    if policy.enabled {
+                        yunxi_core::SEMANTIC_RETRIEVAL_POLICY
+                    } else {
+                        yunxi_core::LEGACY_RETRIEVAL_POLICY
+                    },
+                    selected.len(),
+                    selected
+                        .iter()
+                        .map(|memory| memory.content().chars().count())
+                        .sum::<usize>()
+                );
+                let context = selected
                     .iter()
-                    // 档案已经在上面单独成段（而且是"必须遵守"的口径），这里不再重复一遍：
-                    // 同一条事实出现在两处只会稀释它。
-                    .filter(|memory| memory.kind() != yunxi_core::MemoryKind::Profile)
-                    .take(32)
                     .map(|memory| memory.content().to_owned())
                     .collect::<Vec<_>>()
                     .join("\n");

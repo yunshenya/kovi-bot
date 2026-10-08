@@ -1,0 +1,1245 @@
+//! Semantic retrieval ranking for long-term memory.
+//!
+//! Prompt injection used to rank by CJK-bigram / substring overlap
+//! (`STRPOS` + `lexical_terms`). A 3-character group message like「差一点」
+//! therefore matched dozens of memories that merely contained「一点」.
+//!
+//! This module replaces that overlap score with:
+//! - embedding cosine when the host supplies it
+//! - IDF-weighted character n-grams otherwise (no stopword / keyword lists)
+//! - recency, salience, and participant match
+//! - a relevance floor, per-source and total budgets, and MMR diversity
+//!
+//! Short or low-information queries retrieve little or nothing. The host kill
+//! switch (`RetrievalPolicy::enabled = false`) restores the lexicographic
+//! overlap ranker.
+
+use crate::identity::PersonId;
+use crate::memory::{
+    MAX_MEMORY_QUERY_BYTES, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryId, MemoryKind, MemoryScope,
+};
+use crate::perception::event::EventType;
+use crate::state::working::CompactEvent;
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+use uuid::Uuid;
+
+/// Policy version written to the recall ledger when semantic ranking is on.
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.1";
+/// Policy version of the lexicographic overlap ranker (kill-switch path).
+pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
+
+/// Default recent-turn window used to form the retrieval query.
+pub const DEFAULT_RETRIEVAL_WINDOW_TURNS: usize = 6;
+
+const CJK_NGRAM: usize = 2;
+const ASCII_MIN_TOKEN: usize = 2;
+const FRESHNESS_HORIZON_DAYS: i64 = 365;
+/// Short Chinese facts share few bigrams; 0.72 never fired on「花生过敏」pairs.
+const NEAR_DUPLICATE_JACCARD: f32 = 0.22;
+
+/// Host-tunable retrieval knobs. `enabled = false` is the kill switch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetrievalPolicy {
+    /// When false, callers must use [`legacy_select_memories`].
+    pub enabled: bool,
+    /// Combined score floor for an ordinary query (`0.0..=1.0`).
+    pub min_score: f32,
+    /// Raised floor used when [`query_is_uninformative`] is true.
+    pub short_query_min_score: f32,
+    /// Maximum memories injected into a prompt across sources.
+    pub total_budget: usize,
+    /// Approximate character budget for injected memory content.
+    pub token_budget_chars: usize,
+    /// Maximum memories returned by one store recall.
+    pub per_source_budget: usize,
+    /// MMR trade-off: `1.0` is pure relevance, `0.0` is pure diversity.
+    pub mmr_lambda: f32,
+    /// Recent conversation turns folded into the retrieval query.
+    pub window_turns: usize,
+    /// Queries at or below this many non-space characters are uninformative
+    /// unless they still carry rare n-grams.
+    pub uninformative_char_ceiling: usize,
+    pub semantic_weight: f32,
+    pub idf_weight: f32,
+    pub recency_weight: f32,
+    pub salience_weight: f32,
+    pub participant_weight: f32,
+}
+
+impl RetrievalPolicy {
+    /// Production defaults. Tight budgets: a few genuinely relevant items, or none.
+    #[must_use]
+    pub const fn semantic_default() -> Self {
+        Self {
+            enabled: true,
+            min_score: 0.35,
+            short_query_min_score: 0.55,
+            total_budget: 8,
+            token_budget_chars: 1_600,
+            per_source_budget: 4,
+            mmr_lambda: 0.7,
+            window_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
+            uninformative_char_ceiling: 6,
+            semantic_weight: 0.50,
+            idf_weight: 0.20,
+            recency_weight: 0.15,
+            salience_weight: 0.10,
+            participant_weight: 0.05,
+        }
+    }
+
+    /// Kill-switch payload: callers should take the legacy path instead.
+    #[must_use]
+    pub const fn legacy() -> Self {
+        let mut policy = Self::semantic_default();
+        policy.enabled = false;
+        policy.total_budget = 32;
+        policy.per_source_budget = 32;
+        policy
+    }
+
+    #[must_use]
+    fn cutoff_for(&self, query: &str) -> f32 {
+        if query_is_uninformative(query, self) {
+            self.short_query_min_score
+        } else {
+            self.min_score
+        }
+    }
+}
+
+/// Where a candidate came from. Used for per-source budgets and traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RetrievalSource {
+    Conversation,
+    Person,
+    /// Reserved for when open-loop / Mind / episode stores rank through
+    /// [`select_memories`]. Today those paths are list-or-skip, not scored.
+    #[allow(dead_code)]
+    OpenLoop,
+    #[allow(dead_code)]
+    Mind,
+    #[allow(dead_code)]
+    Episode,
+    #[allow(dead_code)]
+    Profile,
+    Other,
+}
+
+impl RetrievalSource {
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Person => "person",
+            Self::OpenLoop => "open_loop",
+            Self::Mind => "mind",
+            Self::Episode => "episode",
+            Self::Profile => "profile",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    fn from_scope(scope: MemoryScope) -> Self {
+        match scope {
+            MemoryScope::Conversation(_) => Self::Conversation,
+            MemoryScope::Person(_) => Self::Person,
+            MemoryScope::Global => Self::Other,
+        }
+    }
+}
+
+/// One scored candidate, before or after the floor / MMR cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredMemory {
+    pub memory: Memory,
+    pub(crate) source: RetrievalSource,
+    pub combined: f32,
+    pub semantic: f32,
+    pub idf: f32,
+    pub recency: f32,
+    pub salience: f32,
+    pub participant: f32,
+}
+
+/// Auditable outcome of one selection pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetrievalDecision {
+    pub policy_version: &'static str,
+    pub query: String,
+    pub query_information: f32,
+    pub cutoff: f32,
+    pub uninformative: bool,
+    pub candidates: Vec<ScoredMemory>,
+    pub selected: Vec<ScoredMemory>,
+}
+
+impl RetrievalDecision {
+    /// Compact one-line trace for logs / `decision_reason` / replay.
+    #[must_use]
+    pub fn format_trace(&self) -> String {
+        let mut scores = String::new();
+        for (index, item) in self.candidates.iter().take(12).enumerate() {
+            if index > 0 {
+                scores.push(',');
+            }
+            let kept = self
+                .selected
+                .iter()
+                .any(|selected| selected.memory.id() == item.memory.id());
+            let mark = if kept { "+" } else { "-" };
+            let _ = write!(
+                scores,
+                "{mark}{:.2}/s{:.2}/i{:.2}/{}",
+                item.combined,
+                item.semantic,
+                item.idf,
+                item.source.as_str()
+            );
+        }
+        format!(
+            "policy={} q_chars={} q_info={:.3} cutoff={:.2} uninf={} cand={} inj={} scores=[{}]",
+            self.policy_version,
+            self.query.chars().filter(|c| !c.is_whitespace()).count(),
+            self.query_information,
+            self.cutoff,
+            self.uninformative as u8,
+            self.candidates.len(),
+            self.selected.len(),
+            scores
+        )
+    }
+
+    #[must_use]
+    pub fn injected_memories(&self) -> Vec<Memory> {
+        self.selected
+            .iter()
+            .map(|item| item.memory.clone())
+            .collect()
+    }
+}
+
+/// Pieces used to build a retrieval query from the conversation window.
+#[derive(Debug, Clone, Copy)]
+pub struct RetrievalQueryParts<'a> {
+    pub speaker: Option<PersonId>,
+    pub topic: Option<&'a str>,
+    pub window: &'a [CompactEvent],
+    pub current: &'a str,
+    pub max_turns: usize,
+}
+
+/// Build the retrieval query from recent turns and the current speaker, not
+/// just the last message. Truncates to [`MAX_MEMORY_QUERY_BYTES`], keeping the
+/// current line.
+///
+/// Host media markers in history (`[图片：一只猫]`, `[图片，未查看]`, `[语音]`)
+/// are protocol tokens, not user keywords: a payload after `：`/`:` is kept,
+/// a marker with no payload is dropped so placeholders cannot drive recall.
+#[must_use]
+pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
+    let mut lines = Vec::new();
+    if let Some(topic) = parts
+        .topic
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(history_for_retrieval)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(topic);
+    }
+    let turns: Vec<String> = parts
+        .window
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type,
+                EventType::MessageReceived | EventType::MessageSent
+            )
+        })
+        .filter_map(|event| event.text.as_deref())
+        .map(history_for_retrieval)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let keep = parts.max_turns.max(1);
+    let start = turns.len().saturating_sub(keep);
+    for text in &turns[start..] {
+        push_unique_line(&mut lines, text);
+    }
+    let current = history_for_retrieval(parts.current);
+    if !current.is_empty() {
+        push_unique_line(&mut lines, &current);
+    }
+    let mut joined = lines.join("\n");
+    if joined.len() <= MAX_MEMORY_QUERY_BYTES {
+        return joined;
+    }
+    // Drop oldest context first; the current utterance must survive.
+    while joined.len() > MAX_MEMORY_QUERY_BYTES && lines.len() > 1 {
+        lines.remove(0);
+        joined = lines.join("\n");
+    }
+    if joined.len() > MAX_MEMORY_QUERY_BYTES {
+        let mut end = MAX_MEMORY_QUERY_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+    }
+    joined
+}
+
+fn push_unique_line(lines: &mut Vec<String>, text: &str) {
+    if lines.last().is_some_and(|last| last == text) {
+        return;
+    }
+    lines.push(text.to_owned());
+}
+
+/// Keep caption / card payload; drop empty host markers.
+///
+/// A `[…]` span is a host marker only when its interior starts with CJK
+/// (the labels the host writes: 图片 / 语音 / 转发消息 / …). ASCII brackets
+/// like `arr[0]` stay untouched. Payload is the text after the first colon.
+fn history_for_retrieval(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '['
+            && let Some(close) = chars[index + 1..]
+                .iter()
+                .position(|character| *character == ']')
+        {
+            let inner_start = index + 1;
+            let inner_end = index + 1 + close;
+            let inner: String = chars[inner_start..inner_end].iter().collect();
+            let trimmed_inner = inner.trim();
+            if trimmed_inner.chars().next().is_some_and(is_cjk) {
+                if let Some(payload) = marker_payload(trimmed_inner) {
+                    push_retrieval_chunk(&mut out, payload);
+                }
+                index = inner_end + 1;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn marker_payload(inner: &str) -> Option<&str> {
+    let payload = inner
+        .split_once('：')
+        .or_else(|| inner.split_once(':'))
+        .map(|(_, rest)| rest.trim())
+        .filter(|rest| !rest.is_empty())?;
+    Some(payload)
+}
+
+fn push_retrieval_chunk(out: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str(chunk);
+}
+
+/// Character-count / entropy prior in `0.0..=1.0`. Short chatter is near zero.
+#[must_use]
+pub fn query_information(query: &str) -> f32 {
+    let terms = information_terms(query);
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let chars = query.chars().filter(|c| !c.is_whitespace()).count();
+    let unique: HashSet<char> = query
+        .chars()
+        .filter(|c| c.is_alphanumeric() || is_cjk(*c))
+        .collect();
+    let length_prior = (chars as f32 / 12.0).clamp(0.0, 1.0);
+    let unique_prior = (unique.len() as f32 / 8.0).clamp(0.0, 1.0);
+    let gram_prior = (terms.len() as f32 / (terms.len() as f32 + 3.0)).clamp(0.0, 1.0);
+    let entropy = char_entropy(query);
+    (0.35 * length_prior + 0.25 * unique_prior + 0.25 * gram_prior + 0.15 * entropy).clamp(0.0, 1.0)
+}
+
+/// A query that should retrieve little or nothing on its own.
+#[must_use]
+pub fn query_is_uninformative(query: &str, policy: &RetrievalPolicy) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // An ASCII token of length >= 4 is already a word/identifier ("Rust"),
+    // not chatter. Measured by run length, not a word list.
+    if has_distinctive_ascii_token(trimmed) {
+        return false;
+    }
+    let chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    let terms = information_terms(trimmed);
+    let info = query_information(trimmed);
+    chars <= policy.uninformative_char_ceiling && (terms.len() <= 2 || info < 0.42)
+}
+
+fn has_distinctive_ascii_token(value: &str) -> bool {
+    let mut run = 0usize;
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() {
+            run = run.saturating_add(1);
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Semantic (or IDF-fallback) selection with floor, budgets, and MMR.
+#[must_use]
+pub fn select_memories(
+    memories: &[Memory],
+    query: &str,
+    now: DateTime<Utc>,
+    speaker: Option<PersonId>,
+    semantic_scores: &HashMap<Uuid, f32>,
+    policy: &RetrievalPolicy,
+) -> RetrievalDecision {
+    let query = query.trim();
+    let uninformative = query_is_uninformative(query, policy);
+    let cutoff = policy.cutoff_for(query);
+    let info = query_information(query);
+    let has_semantic = memories
+        .iter()
+        .any(|memory| semantic_scores.contains_key(&memory.id().into_uuid()));
+
+    if query.is_empty() {
+        return RetrievalDecision {
+            policy_version: SEMANTIC_RETRIEVAL_POLICY,
+            query: String::new(),
+            query_information: 0.0,
+            cutoff,
+            uninformative: true,
+            candidates: Vec::new(),
+            selected: Vec::new(),
+        };
+    }
+    if uninformative && !has_semantic {
+        return RetrievalDecision {
+            policy_version: SEMANTIC_RETRIEVAL_POLICY,
+            query: query.to_owned(),
+            query_information: info,
+            cutoff,
+            uninformative: true,
+            candidates: Vec::new(),
+            selected: Vec::new(),
+        };
+    }
+
+    let corpus: Vec<&str> = memories.iter().map(Memory::content).collect();
+    let idf = IdfTable::from_documents(&corpus);
+    let mut scored: Vec<ScoredMemory> = memories
+        .iter()
+        .map(|memory| {
+            score_memory(
+                memory,
+                query,
+                now,
+                speaker,
+                semantic_scores
+                    .get(&memory.id().into_uuid())
+                    .copied()
+                    .unwrap_or(0.0),
+                &idf,
+                policy,
+            )
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .combined
+            .total_cmp(&left.combined)
+            .then_with(|| right.memory.importance().cmp(&left.memory.importance()))
+            .then_with(|| right.memory.occurred_at().cmp(&left.memory.occurred_at()))
+            .then_with(|| right.memory.id().cmp(&left.memory.id()))
+    });
+
+    let mut passing: Vec<ScoredMemory> = scored
+        .iter()
+        .filter(|item| item.combined + f32::EPSILON >= cutoff)
+        .cloned()
+        .collect();
+
+    if uninformative {
+        passing.retain(|item| item.semantic + f32::EPSILON >= cutoff || item.idf >= cutoff);
+    }
+
+    let selected = mmr_select(passing, query, &idf, policy);
+    RetrievalDecision {
+        policy_version: SEMANTIC_RETRIEVAL_POLICY,
+        query: query.to_owned(),
+        query_information: info,
+        cutoff,
+        uninformative,
+        candidates: scored,
+        selected,
+    }
+}
+
+/// Lexicographic overlap ranker used by the kill switch and the eval baseline.
+#[must_use]
+pub fn legacy_select_memories(
+    memories: &[Memory],
+    query: &str,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> Vec<Memory> {
+    let mut ranked = memories.to_vec();
+    ranked.sort_by(|left, right| {
+        legacy_rank(right, query, now)
+            .cmp(&legacy_rank(left, query, now))
+            .then_with(|| right.occurred_at().cmp(&left.occurred_at()))
+            .then_with(|| right.created_at().cmp(&left.created_at()))
+            .then_with(|| right.id().cmp(&left.id()))
+    });
+    ranked.truncate(limit.max(1));
+    ranked
+}
+
+/// Dedup near-duplicate contents then apply the total / token budget.
+#[must_use]
+pub fn apply_injection_budget(
+    memories: Vec<Memory>,
+    _query: &str,
+    policy: &RetrievalPolicy,
+) -> Vec<Memory> {
+    if !policy.enabled {
+        return memories
+            .into_iter()
+            .filter(|memory| memory.kind() != MemoryKind::Profile)
+            .take(32)
+            .collect();
+    }
+    let mut kept: Vec<Memory> = Vec::new();
+    let mut used_chars = 0usize;
+    for memory in memories {
+        if memory.kind() == MemoryKind::Profile {
+            continue;
+        }
+        if kept.iter().any(|existing| existing.id() == memory.id()) {
+            continue;
+        }
+        if kept.iter().any(|existing| {
+            ngram_jaccard(existing.content(), memory.content()) >= NEAR_DUPLICATE_JACCARD
+        }) {
+            continue;
+        }
+        let extra = memory.content().chars().count();
+        if !kept.is_empty() && used_chars.saturating_add(extra) > policy.token_budget_chars {
+            continue;
+        }
+        if kept.len() >= policy.total_budget {
+            break;
+        }
+        used_chars = used_chars.saturating_add(extra);
+        kept.push(memory);
+    }
+    kept
+}
+
+fn score_memory(
+    memory: &Memory,
+    query: &str,
+    now: DateTime<Utc>,
+    speaker: Option<PersonId>,
+    semantic: f32,
+    idf: &IdfTable,
+    policy: &RetrievalPolicy,
+) -> ScoredMemory {
+    let searchable = format!("{} {}", memory.content(), memory.tags().join(" "));
+    let idf_score = idf.cosine(query, &searchable);
+    let recency = freshness_unit(memory.occurred_at(), now);
+    let salience = (f32::from(memory.importance()) / 100.0).max(
+        if memory.importance() >= MEMORY_PROTECTED_IMPORTANCE {
+            0.7
+        } else {
+            0.0
+        },
+    );
+    let participant = participant_unit(memory, speaker);
+    let semantic = semantic.clamp(0.0, 1.0);
+    let (w_sem, w_idf) = if semantic > 0.0 {
+        (policy.semantic_weight, policy.idf_weight)
+    } else {
+        (0.0, policy.semantic_weight + policy.idf_weight)
+    };
+    let combined = (w_sem * semantic
+        + w_idf * idf_score
+        + policy.recency_weight * recency
+        + policy.salience_weight * salience
+        + policy.participant_weight * participant)
+        .clamp(0.0, 1.0);
+    ScoredMemory {
+        memory: memory.clone(),
+        source: RetrievalSource::from_scope(memory.scope()),
+        combined,
+        semantic,
+        idf: idf_score,
+        recency,
+        salience,
+        participant,
+    }
+}
+
+fn participant_unit(memory: &Memory, speaker: Option<PersonId>) -> f32 {
+    match (memory.scope(), speaker) {
+        (MemoryScope::Person(person), Some(speaker)) if person == speaker => 1.0,
+        (MemoryScope::Person(_), Some(_)) => 0.0,
+        (MemoryScope::Conversation(_), _) => 0.45,
+        _ => 0.2,
+    }
+}
+
+fn freshness_unit(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> f32 {
+    let age_days = now
+        .signed_duration_since(occurred_at)
+        .num_days()
+        .clamp(0, FRESHNESS_HORIZON_DAYS);
+    ((FRESHNESS_HORIZON_DAYS - age_days) as f32) / FRESHNESS_HORIZON_DAYS as f32
+}
+
+fn mmr_select(
+    mut passing: Vec<ScoredMemory>,
+    _query: &str,
+    idf: &IdfTable,
+    policy: &RetrievalPolicy,
+) -> Vec<ScoredMemory> {
+    let budget = policy
+        .per_source_budget
+        .max(1)
+        .min(policy.total_budget.max(1));
+    let mut selected = Vec::new();
+    let mut per_source: HashMap<RetrievalSource, usize> = HashMap::new();
+    while selected.len() < budget && !passing.is_empty() {
+        let mut best_index = 0;
+        let mut best_mmr = f32::NEG_INFINITY;
+        for (index, candidate) in passing.iter().enumerate() {
+            let source_count = per_source.get(&candidate.source).copied().unwrap_or(0);
+            if source_count >= policy.per_source_budget {
+                continue;
+            }
+            let redundancy = selected
+                .iter()
+                .map(|picked: &ScoredMemory| {
+                    let jaccard =
+                        ngram_jaccard(picked.memory.content(), candidate.memory.content());
+                    if jaccard >= NEAR_DUPLICATE_JACCARD {
+                        1.0
+                    } else {
+                        idf.cosine(picked.memory.content(), candidate.memory.content())
+                            .max(jaccard)
+                    }
+                })
+                .fold(0.0_f32, f32::max);
+            if redundancy >= 1.0 {
+                continue;
+            }
+            let mmr =
+                policy.mmr_lambda * candidate.combined - (1.0 - policy.mmr_lambda) * redundancy;
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_index = index;
+            }
+        }
+        if !best_mmr.is_finite() {
+            break;
+        }
+        let chosen = passing.remove(best_index);
+        *per_source.entry(chosen.source).or_insert(0) += 1;
+        selected.push(chosen);
+    }
+    selected
+}
+
+fn legacy_rank(memory: &Memory, query: &str, now: DateTime<Utc>) -> (u16, u8, u16) {
+    (
+        legacy_text_relevance(memory.content(), memory.tags(), query),
+        memory.importance(),
+        {
+            let age_days = now
+                .signed_duration_since(memory.occurred_at())
+                .num_days()
+                .clamp(0, FRESHNESS_HORIZON_DAYS);
+            u16::try_from(
+                ((FRESHNESS_HORIZON_DAYS - age_days).saturating_mul(100)) / FRESHNESS_HORIZON_DAYS,
+            )
+            .unwrap_or(0)
+        },
+    )
+}
+
+fn legacy_text_relevance(content: &str, tags: &[String], query: &str) -> u16 {
+    let query = normalize_space(query);
+    if query.is_empty() {
+        return 0;
+    }
+    let searchable = normalize_space(&format!("{content} {}", tags.join(" ")));
+    let terms = crate::mind::lexical_terms(&query);
+    let exact_bonus = if searchable.contains(&query) { 100 } else { 0 };
+    if terms.is_empty() {
+        return exact_bonus;
+    }
+    let matched = terms
+        .iter()
+        .filter(|term| searchable.contains(term.as_str()))
+        .count();
+    if matched == 0 {
+        return 0;
+    }
+    let coverage = u16::try_from(matched.saturating_mul(100) / terms.len()).unwrap_or(100);
+    exact_bonus.saturating_add(coverage)
+}
+
+fn normalize_space(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// IDF table over character n-grams / alphanumeric tokens. No stopword list:
+/// common n-grams simply receive low IDF from the candidate set itself.
+struct IdfTable {
+    idf: HashMap<Term, f32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Term(u64);
+
+impl Term {
+    fn from_str(value: &str) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+impl IdfTable {
+    fn from_documents(documents: &[&str]) -> Self {
+        let n = documents.len().max(1) as f32;
+        let mut df: HashMap<Term, usize> = HashMap::new();
+        for document in documents {
+            let mut seen = HashSet::new();
+            for term in information_terms(document) {
+                if seen.insert(term.clone()) {
+                    *df.entry(term).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut idf = HashMap::new();
+        for (term, count) in df {
+            idf.insert(term, ((n + 1.0) / (count as f32 + 1.0)).ln() + 1.0);
+        }
+        Self { idf }
+    }
+
+    fn cosine(&self, left: &str, right: &str) -> f32 {
+        let left_vec = self.tfidf(left);
+        let right_vec = self.tfidf(right);
+        if left_vec.is_empty() || right_vec.is_empty() {
+            return 0.0;
+        }
+        let mut dot = 0.0_f32;
+        let mut left_norm = 0.0_f32;
+        let mut right_norm = 0.0_f32;
+        for (term, weight) in &left_vec {
+            left_norm += weight * weight;
+            if let Some(other) = right_vec.get(term) {
+                dot += weight * other;
+            }
+        }
+        for weight in right_vec.values() {
+            right_norm += weight * weight;
+        }
+        if left_norm == 0.0 || right_norm == 0.0 {
+            0.0
+        } else {
+            (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(0.0, 1.0)
+        }
+    }
+
+    fn tfidf(&self, text: &str) -> HashMap<Term, f32> {
+        let terms = information_terms(text);
+        if terms.is_empty() {
+            return HashMap::new();
+        }
+        let mut tf: HashMap<Term, f32> = HashMap::new();
+        let len = terms.len() as f32;
+        for term in terms {
+            *tf.entry(term).or_insert(0.0) += 1.0;
+        }
+        for weight in tf.values_mut() {
+            *weight /= len;
+        }
+        let mut out = HashMap::new();
+        for (term, tf_value) in tf {
+            let idf = self.idf.get(&term).copied().unwrap_or(1.0);
+            out.insert(term, tf_value * idf);
+        }
+        out
+    }
+}
+
+fn information_terms(value: &str) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk = Vec::new();
+    let flush_ascii = |buffer: &mut String, terms: &mut Vec<Term>| {
+        if buffer.len() >= ASCII_MIN_TOKEN {
+            terms.push(Term::from_str(&std::mem::take(buffer)));
+        } else {
+            buffer.clear();
+        }
+    };
+    let flush_cjk = |buffer: &mut Vec<char>, terms: &mut Vec<Term>| {
+        if buffer.len() >= CJK_NGRAM {
+            for window in buffer.windows(CJK_NGRAM) {
+                terms.push(Term::from_str(&window.iter().collect::<String>()));
+            }
+        }
+        buffer.clear();
+    };
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut terms);
+            ascii.push(character);
+        } else if is_cjk(character) {
+            flush_ascii(&mut ascii, &mut terms);
+            cjk.push(character);
+        } else {
+            flush_ascii(&mut ascii, &mut terms);
+            flush_cjk(&mut cjk, &mut terms);
+        }
+    }
+    flush_ascii(&mut ascii, &mut terms);
+    flush_cjk(&mut cjk, &mut terms);
+    terms
+}
+
+fn ngram_jaccard(left: &str, right: &str) -> f32 {
+    let left_terms: HashSet<u64> = information_terms(left)
+        .into_iter()
+        .map(|term| term.0)
+        .collect();
+    let right_terms: HashSet<u64> = information_terms(right)
+        .into_iter()
+        .map(|term| term.0)
+        .collect();
+    if left_terms.is_empty() || right_terms.is_empty() {
+        return 0.0;
+    }
+    let overlap = left_terms.intersection(&right_terms).count();
+    let union = left_terms.union(&right_terms).count().max(1);
+    overlap as f32 / union as f32
+}
+
+fn char_entropy(value: &str) -> f32 {
+    let chars: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() {
+        return 0.0;
+    }
+    let mut counts: HashMap<char, usize> = HashMap::new();
+    for character in &chars {
+        *counts.entry(*character).or_insert(0) += 1;
+    }
+    let len = chars.len() as f32;
+    let entropy: f32 = counts
+        .values()
+        .map(|count| {
+            let p = *count as f32 / len;
+            if p > 0.0 { -p * p.log2() } else { 0.0 }
+        })
+        .sum();
+    (entropy / 4.0).clamp(0.0, 1.0)
+}
+
+fn is_cjk(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{2fa1f}'
+    )
+}
+
+/// Offline eval numbers comparing legacy overlap ranking with semantic MMR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetrievalEvalScores {
+    pub precision_at_k: f32,
+    pub recall: f32,
+    pub injected: usize,
+}
+
+/// Score a labeled candidate set. `relevant` is the set of memory ids that
+/// should have been retrieved.
+#[must_use]
+pub fn eval_selection(
+    selected: &[Memory],
+    relevant: &HashSet<MemoryId>,
+    k: usize,
+) -> RetrievalEvalScores {
+    let injected = selected.len();
+    let at_k = selected.iter().take(k.max(1));
+    let hits = at_k
+        .clone()
+        .filter(|memory| relevant.contains(&memory.id()))
+        .count();
+    let taken = selected.iter().take(k.max(1)).count().max(1);
+    let precision_at_k = hits as f32 / taken as f32;
+    let recall = if relevant.is_empty() {
+        if injected == 0 { 1.0 } else { 0.0 }
+    } else {
+        selected
+            .iter()
+            .filter(|memory| relevant.contains(&memory.id()))
+            .count() as f32
+            / relevant.len() as f32
+    };
+    RetrievalEvalScores {
+        precision_at_k,
+        recall,
+        injected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{EventId, MemoryId};
+    use crate::memory::{MemoryDraft, MemoryKind, MemoryScope};
+    use crate::perception::attention::AttentionDisposition;
+    use crate::perception::event::EventPriority;
+    use chrono::Duration;
+
+    fn memory(content: &str, importance: u8, days_ago: i64) -> Memory {
+        let draft = MemoryDraft::new(
+            MemoryScope::Person(PersonId::from_uuid(Uuid::from_u128(7))),
+            MemoryKind::Fact,
+            content,
+            Utc::now() - Duration::days(days_ago),
+        )
+        .expect("draft")
+        .with_importance(importance)
+        .expect("importance");
+        Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("memory")
+    }
+
+    fn ids(memories: &[Memory]) -> HashSet<MemoryId> {
+        memories.iter().map(Memory::id).collect()
+    }
+
+    /// Production regression:「差一点」used to pull every memory containing「一点」.
+    #[test]
+    fn almost_missed_it_does_not_pull_dozens_of_yidian_memories() {
+        let policy = RetrievalPolicy::semantic_default();
+        let relevant = memory("那天你差一点没赶上末班地铁，我在站台等你", 70, 3);
+        let mut pool = vec![relevant.clone()];
+        for index in 0..40 {
+            pool.push(memory(
+                &format!("她随口说了一点日常琐事 {index}，天气还不错"),
+                40,
+                1,
+            ));
+        }
+        let now = Utc::now();
+        let semantic = HashMap::new();
+        let decision = select_memories(&pool, "差一点", now, None, &semantic, &policy);
+        assert!(
+            decision.selected.len() <= 1,
+            "short uninformative query must not inject the yidian pile: {}",
+            decision.format_trace()
+        );
+        let legacy = legacy_select_memories(&pool, "差一点", now, 32);
+        assert!(
+            legacy.len() >= 20,
+            "legacy overlap ranker is what produced the production incident"
+        );
+        let relevant_ids = ids(&[relevant]);
+        let new = eval_selection(&decision.injected_memories(), &relevant_ids, 5);
+        let old = eval_selection(&legacy, &relevant_ids, 5);
+        assert!(
+            new.injected < old.injected,
+            "new injected={} old injected={}",
+            new.injected,
+            old.injected
+        );
+        if new.injected > 0 {
+            assert!(
+                new.precision_at_k + f32::EPSILON >= old.precision_at_k,
+                "precision must not drop: new={} old={}",
+                new.precision_at_k,
+                old.precision_at_k
+            );
+        }
+    }
+
+    #[test]
+    fn jazz_preference_is_retrieved_from_a_real_question() {
+        let policy = RetrievalPolicy::semantic_default();
+        let jazz = memory("他喜欢在夜里听爵士乐，尤其是萨克斯", 80, 10);
+        let weather = memory("今天下了很大的雨，出门要带伞", 90, 1);
+        let food = memory("中午吃了番茄炒蛋", 50, 2);
+        let pool = vec![jazz.clone(), weather, food];
+        let decision = select_memories(
+            &pool,
+            "你还记得我喜欢爵士吗",
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .any(|item| item.memory.id() == jazz.id()),
+            "jazz preference should surface: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision.selected.len() <= 3,
+            "budget must stay small: {}",
+            decision.selected.len()
+        );
+    }
+
+    #[test]
+    fn embeddings_can_rescue_a_paraphrase_the_idf_path_would_miss() {
+        let policy = RetrievalPolicy::semantic_default();
+        let quiet = memory("他讨厌吵闹的环境", 40, 20);
+        let books = memory("周末常去图书馆看书", 90, 1);
+        let pool = vec![quiet.clone(), books];
+        let mut semantic = HashMap::new();
+        semantic.insert(quiet.id().into_uuid(), 0.82);
+        semantic.insert(pool[1].id().into_uuid(), 0.12);
+        let decision = select_memories(
+            &pool,
+            "有没有安静一点的地方",
+            Utc::now(),
+            None,
+            &semantic,
+            &policy,
+        );
+        assert_eq!(
+            decision.selected.first().map(|item| item.memory.id()),
+            Some(quiet.id()),
+            "semantic score must beat importance: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn rust_is_informative_but_almost_missed_it_is_not() {
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(!query_is_uninformative("Rust", &policy));
+        assert!(query_is_uninformative("差一点", &policy));
+        assert!(query_is_uninformative("在吗", &policy));
+    }
+
+    #[test]
+    fn conversation_window_makes_a_short_reply_informative() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let event = |text: &str| CompactEvent {
+            id: EventId::from_uuid(Uuid::from_u128(2)),
+            occurred_at: Utc::now(),
+            event_type: EventType::MessageReceived,
+            priority: EventPriority::Normal,
+            disposition: AttentionDisposition::ObserveOnly,
+            person_id: Some(speaker),
+            text: Some(text.to_owned()),
+        };
+        let window = [event("今天末班地铁差点没赶上"), event("我在站台等了很久")];
+        let query = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: Some("通勤"),
+            window: &window,
+            current: "差一点",
+            max_turns: 6,
+        });
+        assert!(query.contains("末班地铁"));
+        assert!(query.contains("差一点"));
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(
+            !query_is_uninformative(&query, &policy),
+            "windowed query should carry enough information: {query}"
+        );
+    }
+
+    fn message_event(text: &str) -> CompactEvent {
+        CompactEvent {
+            id: EventId::from_uuid(Uuid::from_u128(2)),
+            occurred_at: Utc::now(),
+            event_type: EventType::MessageReceived,
+            priority: EventPriority::Normal,
+            disposition: AttentionDisposition::ObserveOnly,
+            person_id: Some(PersonId::from_uuid(Uuid::from_u128(1))),
+            text: Some(text.to_owned()),
+        }
+    }
+
+    #[test]
+    fn host_media_markers_keep_captions_and_drop_placeholders() {
+        assert_eq!(
+            history_for_retrieval("[图片：一只橘猫趴在键盘上]"),
+            "一只橘猫趴在键盘上"
+        );
+        assert_eq!(history_for_retrieval("[图片，未查看]"), "");
+        assert_eq!(history_for_retrieval("[转发消息]"), "");
+        assert_eq!(history_for_retrieval("[语音]"), "");
+        assert_eq!(history_for_retrieval("[视频]"), "");
+        assert_eq!(history_for_retrieval("[文件]"), "");
+        assert_eq!(history_for_retrieval("[卡片]"), "");
+        assert_eq!(
+            history_for_retrieval("[语音] 下午茶改到三点"),
+            "下午茶改到三点"
+        );
+        assert_eq!(
+            history_for_retrieval("[卡片：老登是什么意思]"),
+            "老登是什么意思"
+        );
+        assert_eq!(
+            history_for_retrieval("看这张 [图片：一只猫] 好可爱"),
+            "看这张 一只猫 好可爱"
+        );
+        assert_eq!(history_for_retrieval("差一点 [图片，未查看]"), "差一点");
+        assert_eq!(
+            history_for_retrieval("代码里写 arr[0] 和 buf[offset]"),
+            "代码里写 arr[0] 和 buf[offset]"
+        );
+        assert_eq!(
+            history_for_retrieval("[转发消息：他说明天去听爵士]"),
+            "他说明天去听爵士"
+        );
+    }
+
+    #[test]
+    fn retrieval_query_does_not_let_placeholders_drive_recall() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let placeholder_window = [
+            message_event("[图片，未查看]"),
+            message_event("[转发消息]"),
+            message_event("[语音]"),
+        ];
+        let placeholder_query = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: None,
+            window: &placeholder_window,
+            current: "[图片，未查看]",
+            max_turns: 6,
+        });
+        assert!(
+            placeholder_query.is_empty(),
+            "empty markers must not become query terms: {placeholder_query}"
+        );
+        assert!(!placeholder_query.contains("图片"));
+        assert!(!placeholder_query.contains("未查看"));
+        assert!(!placeholder_query.contains("转发"));
+        assert!(!placeholder_query.contains("语音"));
+
+        let caption_window = [
+            message_event("[图片：一只橘猫趴在键盘上]"),
+            message_event("好可爱"),
+        ];
+        let caption_query = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: None,
+            window: &caption_window,
+            current: "这是哪只猫",
+            max_turns: 6,
+        });
+        assert!(
+            caption_query.contains("一只橘猫趴在键盘上"),
+            "caption text is usable: {caption_query}"
+        );
+        assert!(caption_query.contains("这是哪只猫"));
+        assert!(!caption_query.contains("[图片"));
+        assert!(!caption_query.contains("未查看"));
+
+        let mixed = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: None,
+            window: &[message_event("差一点 [图片，未查看]")],
+            current: "[语音] 嗯",
+            max_turns: 6,
+        });
+        assert_eq!(mixed, "差一点\n嗯");
+    }
+
+    #[test]
+    fn mmr_drops_a_near_duplicate_across_sources() {
+        let policy = RetrievalPolicy::semantic_default();
+        let first = memory("他过敏，不能吃花生", 80, 4);
+        let duplicate = memory("他对花生过敏，碰都不能碰", 75, 5);
+        let other = memory("下周要交一份工作报告", 40, 2);
+        let pool = vec![first.clone(), duplicate, other.clone()];
+        let decision = select_memories(
+            &pool,
+            "花生过敏的事你还记得吧",
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        let peanut = decision
+            .selected
+            .iter()
+            .filter(|item| item.memory.content().contains("花生"))
+            .count();
+        assert_eq!(
+            peanut,
+            1,
+            "one peanut fact is enough: {}",
+            decision.format_trace()
+        );
+        let injected = apply_injection_budget(decision.injected_memories(), "花生", &policy);
+        assert!(injected.len() <= policy.total_budget);
+    }
+
+    #[test]
+    fn eval_harness_reports_old_versus_new_on_the_yidian_fixture() {
+        let policy = RetrievalPolicy::semantic_default();
+        let hit = memory("差一点没赶上那班车", 60, 2);
+        let mut pool = vec![hit.clone()];
+        for index in 0..30 {
+            pool.push(memory(&format!("这一点都不重要 {index}"), 30, 1));
+        }
+        let relevant = ids(&[hit]);
+        let now = Utc::now();
+        let new = select_memories(&pool, "差一点", now, None, &HashMap::new(), &policy);
+        let old = legacy_select_memories(&pool, "差一点", now, 32);
+        let new_scores = eval_selection(&new.injected_memories(), &relevant, 5);
+        let old_scores = eval_selection(&old, &relevant, 5);
+        assert_eq!(
+            new_scores.injected, 0,
+            "uninformative 差一点 injects nothing without embeddings"
+        );
+        assert!(old_scores.injected >= 20);
+        assert!(old_scores.precision_at_k <= 0.2);
+        assert_eq!(new_scores.precision_at_k, 0.0);
+        // Vacuous precision on an empty injection is defined as 0 at k with
+        // empty selected.take(k) using taken.max(1); document the contract:
+        // injected-count is the regression metric that must drop.
+        assert!(new_scores.injected < old_scores.injected);
+    }
+}
