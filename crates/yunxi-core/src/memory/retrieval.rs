@@ -1217,6 +1217,54 @@ mod tests {
     }
 
     #[test]
+    fn unique_token_hits_survive_mmr_without_background_fill() {
+        let policy = RetrievalPolicy::semantic_default();
+        let needle = "needle-aa11bb22cc33dd44ee55ff6677889900";
+        let hits = [
+            memory(
+                &format!("weekday mornings are reserved for the {needle} commute"),
+                30,
+                1,
+            ),
+            memory(
+                &format!("she actually opens the {needle} calendar and nothing else"),
+                30,
+                2,
+            ),
+            memory(
+                &format!("do not book anything that collides with {needle}"),
+                30,
+                3,
+            ),
+        ];
+        let mut pool = hits.to_vec();
+        for index in 0..17 {
+            pool.push(memory(&format!("unrelated background item {index}"), 50, 1));
+        }
+        let decision = select_memories(&pool, needle, Utc::now(), None, &HashMap::new(), &policy);
+        let selected_ids: HashSet<MemoryId> = decision
+            .selected
+            .iter()
+            .map(|item| item.memory.id())
+            .collect();
+        for hit in &hits {
+            assert!(
+                selected_ids.contains(&hit.id()),
+                "relevant token hit dropped: {}",
+                decision.format_trace()
+            );
+        }
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| !item.memory.content().contains("unrelated background")),
+            "background fill returned: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
     fn eval_harness_reports_old_versus_new_on_the_yidian_fixture() {
         let policy = RetrievalPolicy::semantic_default();
         let hit = memory("差一点没赶上那班车", 60, 2);
