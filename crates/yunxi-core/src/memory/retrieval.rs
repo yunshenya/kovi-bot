@@ -1217,6 +1217,43 @@ mod tests {
     }
 
     #[test]
+    fn planted_topic_outranks_high_importance_chatter() {
+        let policy = RetrievalPolicy::semantic_default();
+        let run = "run-aa11bb22cc33dd44";
+        let planted = memory(&format!("风铃草偏好记录 {run} 第 0 条"), 20, 200);
+        let mut pool = vec![planted.clone()];
+        for index in 0..12 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let decision = select_memories(
+            &pool,
+            &format!("风铃草 {run}"),
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        assert_eq!(
+            decision.selected.first().map(|item| item.memory.id()),
+            Some(planted.id()),
+            "planted topic must beat high-importance chatter: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.content().contains("风铃草")),
+            "high-importance chatter must not fill the prompt: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
     fn unique_token_hits_survive_mmr_without_background_fill() {
         let policy = RetrievalPolicy::semantic_default();
         let needle = "needle-aa11bb22cc33dd44ee55ff6677889900";

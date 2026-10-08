@@ -3343,8 +3343,9 @@ mod tests {
         const MIN_RECALL: f64 = 0.8;
         const MIN_PRECISION: f64 = 0.9;
         const TOPICS: usize = 5;
-        /// 每个话题埋几条（这就是"该找回的集合"）。
-        const PER_TOPIC: usize = 2;
+        /// 每个话题埋一条可区分的真值。两条近重复会被 MMR 收成一条，
+        /// 那测的就不是"高重要度干扰压不住真值"，而是去重阈值。
+        const PER_TOPIC: usize = 1;
         const TOP_K: usize = PER_TOPIC;
 
         kovi::tokio::runtime::Runtime::new()
