@@ -65,6 +65,11 @@ impl PostgresBehavioralStore {
             .execute(&mut *transaction)
             .await?;
         query(
+            "ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS valence DOUBLE PRECISION",
+        )
+        .execute(&mut *transaction)
+        .await?;
+        query(
             r#"CREATE INDEX IF NOT EXISTS yunxi_behavioral_items_due
                ON yunxi_behavioral_items (status, due_at)"#,
         )
@@ -76,6 +81,12 @@ impl PostgresBehavioralStore {
         )
         .execute(&mut *transaction)
         .await?;
+        query(
+            r#"CREATE INDEX IF NOT EXISTS yunxi_behavioral_items_feeling
+               ON yunxi_behavioral_items (kind, status, person_id)"#,
+        )
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -84,7 +95,7 @@ impl PostgresBehavioralStore {
         let rows = query(
             "SELECT id, kind, scope, person_id, conversation_id, source, salience, confidence,
                     created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
-                    summary, source_line, due_at, why_it_matters
+                    summary, source_line, due_at, why_it_matters, valence
              FROM yunxi_behavioral_items
              WHERE status = 'active'
                AND (expires_at IS NULL OR expires_at > NOW())",
@@ -156,8 +167,8 @@ impl PostgresBehavioralStore {
             "INSERT INTO yunxi_behavioral_items (
                 id, kind, scope, person_id, conversation_id, source, salience, confidence,
                 created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
-                summary, source_line, due_at, why_it_matters
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                summary, source_line, due_at, why_it_matters, valence
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
              ON CONFLICT (id) DO UPDATE SET
                 kind = EXCLUDED.kind,
                 scope = EXCLUDED.scope,
@@ -175,7 +186,8 @@ impl PostgresBehavioralStore {
                 summary = EXCLUDED.summary,
                 source_line = EXCLUDED.source_line,
                 due_at = EXCLUDED.due_at,
-                why_it_matters = EXCLUDED.why_it_matters",
+                why_it_matters = EXCLUDED.why_it_matters,
+                valence = EXCLUDED.valence",
         )
         .bind(*item.id.as_uuid())
         .bind(item.kind.as_str())
@@ -196,6 +208,7 @@ impl PostgresBehavioralStore {
         .bind(item.source_line.as_str())
         .bind(item.due_at)
         .bind(item.why_it_matters.as_str())
+        .bind(f64::from(item.valence))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -288,6 +301,10 @@ fn row_from_pg(row: &PgRow) -> anyhow::Result<QuietPersistRow> {
             why_it_matters: row
                 .try_get::<Option<String>, _>("why_it_matters")?
                 .unwrap_or_default(),
+            valence: row
+                .try_get::<Option<f64>, _>("valence")?
+                .map(|value| value as f32)
+                .unwrap_or(0.0),
         },
         qq_group_id: row.try_get("qq_group_id")?,
         qq_user_id: row.try_get("qq_user_id")?,
@@ -492,6 +509,62 @@ mod tests {
                     after.iter().all(|row| row.item.id != id),
                     "resolved open thread must leave the active set"
                 );
+                store
+                    .delete_person(person)
+                    .await
+                    .expect("should delete person rows");
+            });
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_behavioral_store_round_trips_feelings() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let store = PostgresBehavioralStore::new(pool);
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize behavioral schema");
+
+                let now = Utc::now();
+                let person = PersonId::new();
+                let conversation = ConversationId::new();
+                let item = BehavioralItem::feeling(
+                    yunxi_core::FeelingKind::Awkwardness,
+                    QuietScopeKind::Person,
+                    Some(person),
+                    Some(conversation),
+                    -0.45,
+                    0.55,
+                    "被当众说别插嘴".to_owned(),
+                    now,
+                    0.82,
+                );
+                let id = item.id;
+                store
+                    .upsert_item(&QuietPersistRow {
+                        item: item.clone(),
+                        qq_group_id: Some(641_996_763),
+                        qq_user_id: Some(3_052_405_886),
+                    })
+                    .await
+                    .expect("should persist feeling");
+                let loaded = store.load_active().await.expect("should load");
+                let row = loaded
+                    .iter()
+                    .find(|row| row.item.id == id)
+                    .expect("feeling must reload");
+                assert_eq!(row.item.key, "awkwardness");
+                assert!((row.item.valence + 0.45).abs() < 1e-5);
+                assert_eq!(row.item.summary, "被当众说别插嘴");
                 store
                     .delete_person(person)
                     .await

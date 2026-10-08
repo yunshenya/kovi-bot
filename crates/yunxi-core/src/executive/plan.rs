@@ -347,6 +347,12 @@ pub struct PlannerInput {
     /// payloads and hosts that never extract them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_threads: Vec<crate::OpenThreadBrief>,
+    /// Salient feelings toward this person or this group's atmosphere.
+    ///
+    /// Data only. They never quiet speak; the host already applied the bounded
+    /// multiplier. Empty on old payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feelings: Vec<crate::FeelingBrief>,
 }
 
 impl PlannerInput {
@@ -380,6 +386,7 @@ impl PlannerInput {
             effect_ceiling: crate::EffectScope::default(),
             own_promises: Vec::new(),
             open_threads: Vec::new(),
+            feelings: Vec::new(),
         }
     }
 
@@ -394,6 +401,13 @@ impl PlannerInput {
     #[must_use]
     pub fn with_open_threads(mut self, open_threads: Vec<crate::OpenThreadBrief>) -> Self {
         self.open_threads = open_threads;
+        self
+    }
+
+    /// Attaches salient feelings for this turn (see [`Self::feelings`]).
+    #[must_use]
+    pub fn with_feelings(mut self, feelings: Vec<crate::FeelingBrief>) -> Self {
+        self.feelings = feelings;
         self
     }
 
@@ -615,6 +629,12 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyOpenThreads {
                 length: self.open_threads.len(),
                 maximum: crate::MAX_PLANNER_OPEN_THREADS,
+            });
+        }
+        if self.feelings.len() > crate::MAX_PLANNER_FEELINGS {
+            return Err(PlannerInputValidationError::TooManyFeelings {
+                length: self.feelings.len(),
+                maximum: crate::MAX_PLANNER_FEELINGS,
             });
         }
         if let Some(conversation_id) = self.state.conversation_id()
@@ -1287,6 +1307,8 @@ pub enum PlannerInputValidationError {
     TooManyOwnPromises { length: usize, maximum: usize },
     #[error("planner received too many open threads: {length}, maximum {maximum}")]
     TooManyOpenThreads { length: usize, maximum: usize },
+    #[error("planner received too many feelings: {length}, maximum {maximum}")]
+    TooManyFeelings { length: usize, maximum: usize },
     #[error("planner received a participant outside the current conversation")]
     ParticipantOutsideConversation,
     #[error("affect contains a non-finite value")]
@@ -1752,6 +1774,32 @@ mod tests {
         assert!(matches!(
             error,
             PlannerInputValidationError::TooManyOpenThreads { .. }
+        ));
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_feelings() {
+        let briefs = vec![
+            crate::FeelingBrief {
+                id: crate::BehavioralItemId::new(),
+                kind: crate::FeelingKind::Warmth,
+                valence: 0.5,
+                intensity: 0.4,
+                summary: "刚才聊得很顺".to_owned(),
+                confidence: 0.8,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_FEELINGS + 1
+        ];
+        let error = input()
+            .with_feelings(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyFeelings { .. }
         ));
     }
 

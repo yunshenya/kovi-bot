@@ -6,10 +6,14 @@
 //! kind pair (`Boundary` from the user, `Promise` from her honoring it).
 //! Own-reply **promises** (`key = own`) are the second: they do not quiet the
 //! speak gate; they surface to planning/generation and can come due as follow-ups.
-//! **Open threads** (`kind = open_thread`) are the third: unfinished topics a
-//! later follow-up can bring back. They never quiet the speak gate.
-//! Later kinds (`Fact`, `Episode`, `Preference`, `Feeling`) share the same
-//! record shape so the gate does not grow a second ledger.
+//! **Open threads** (`kind = open_thread`) are unfinished topics a later
+//! follow-up can bring back. They never quiet the speak gate.
+//! Feelings (`kind=feeling`) are lasting warmth, hurt, awkwardness, or missing
+//! someone. They never quiet the speak gate. They apply a **bounded multiplier**
+//! to unsolicited / continuation chance and to proactive eligibility. Quiet
+//! commitment, night hours, daily limits, and cooldowns stay hard gates.
+//! Later kinds (`Fact`, `Episode`, `Preference`) share the same record shape
+//! so the gate does not grow a second ledger.
 //!
 //! Persistence lives in the host (`CREATE TABLE IF NOT EXISTS`). Core owns the
 //! types, validation, and the in-process index.
@@ -30,10 +34,15 @@ pub const MAX_PLANNER_OPEN_THREADS: usize = 4;
 pub const MAX_FOLLOWUPS_DUE: usize = 4;
 /// Hard cap on due open-threads returned by one follow-up scan.
 pub const MAX_OPEN_THREAD_FOLLOWUPS_DUE: usize = 2;
+/// Hard cap on feeling briefs one planner turn may see.
+pub const MAX_PLANNER_FEELINGS: usize = 6;
+/// Hard cap on live feelings kept per person or group.
+pub const MAX_FEELINGS_PER_TARGET: usize = 4;
 const MAX_ITEM_KEY_CHARS: usize = 32;
 const MAX_OWN_PROMISE_SUMMARY_CHARS: usize = 120;
 const MAX_OWN_PROMISE_SOURCE_CHARS: usize = 200;
 const MAX_WHY_IT_MATTERS_CHARS: usize = 160;
+const MAX_FEELING_SUMMARY_CHARS: usize = 120;
 const QUIET_KEY: &str = "quiet";
 const OWN_PROMISE_KEY: &str = "own";
 
@@ -77,6 +86,66 @@ impl BehavioralKind {
     #[must_use]
     pub const fn quiets_speak(self) -> bool {
         matches!(self, Self::Boundary | Self::Promise)
+    }
+}
+
+/// Lasting feeling toward a person or a group's atmosphere.
+///
+/// Stored as `BehavioralItem.key`. Gates match this enum, never user text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeelingKind {
+    Warmth,
+    Hurt,
+    Annoyance,
+    Awkwardness,
+    Missing,
+}
+
+impl FeelingKind {
+    pub const ALL: [Self; 5] = [
+        Self::Warmth,
+        Self::Hurt,
+        Self::Annoyance,
+        Self::Awkwardness,
+        Self::Missing,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warmth => "warmth",
+            Self::Hurt => "hurt",
+            Self::Annoyance => "annoyance",
+            Self::Awkwardness => "awkwardness",
+            Self::Missing => "missing",
+        }
+    }
+
+    #[must_use]
+    pub const fn expected_valence_sign(self) -> i8 {
+        match self {
+            Self::Warmth => 1,
+            Self::Hurt | Self::Annoyance | Self::Awkwardness => -1,
+            Self::Missing => 0,
+        }
+    }
+}
+
+impl std::str::FromStr for FeelingKind {
+    type Err = BehavioralError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "warmth" => Ok(Self::Warmth),
+            "hurt" => Ok(Self::Hurt),
+            "annoyance" => Ok(Self::Annoyance),
+            "awkwardness" => Ok(Self::Awkwardness),
+            "missing" => Ok(Self::Missing),
+            _ => Err(BehavioralError::UnknownFeelingKind {
+                value: value.to_owned(),
+            }),
+        }
     }
 }
 
@@ -274,11 +343,14 @@ pub struct BehavioralItem {
     pub source: BehavioralSource,
     pub salience: f32,
     pub confidence: f32,
+    /// Signed affect for feelings (`-1..=1`). Zero on quiet / own-promise rows.
+    #[serde(default)]
+    pub valence: f32,
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub lifted_reason: Option<LiftedReason>,
     pub status: BehavioralStatus,
-    /// Short machine key (`quiet`, `own`, …). Never the raw user text.
+    /// Short machine key (`quiet`, `own`, `warmth`, …). Never the raw user text.
     pub key: String,
     /// Bounded summary of an own-reply promise. Empty on quiet items.
     #[serde(default)]
@@ -314,6 +386,7 @@ impl BehavioralItem {
             source,
             salience: 1.0,
             confidence: confidence.clamp(0.0, 1.0),
+            valence: 0.0,
             created_at,
             expires_at: Some(expires_at),
             lifted_reason: None,
@@ -344,6 +417,7 @@ impl BehavioralItem {
             source: BehavioralSource::OwnReply,
             salience: 1.0,
             confidence: confidence.clamp(0.0, 1.0),
+            valence: 0.0,
             created_at,
             expires_at: Some(expires_at),
             lifted_reason: None,
@@ -379,6 +453,7 @@ impl BehavioralItem {
             source: BehavioralSource::OwnReply,
             salience: 0.8,
             confidence: confidence.clamp(0.0, 1.0),
+            valence: 0.0,
             created_at,
             expires_at,
             lifted_reason: None,
@@ -416,6 +491,7 @@ impl BehavioralItem {
             source: BehavioralSource::EvidenceModel,
             salience: 0.55,
             confidence: confidence.clamp(0.0, 1.0),
+            valence: 0.0,
             created_at,
             expires_at,
             lifted_reason: None,
@@ -425,6 +501,46 @@ impl BehavioralItem {
             source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
             due_at,
             why_it_matters: truncate_chars(&why_it_matters, MAX_WHY_IT_MATTERS_CHARS),
+        }
+    }
+
+    /// A lasting feeling toward a person or a group's atmosphere.
+    ///
+    /// Never quiets the speak gate. Intensity lives in [`Self::salience`] and
+    /// decays from [`Self::created_at`] using the crate-wide exponential
+    /// retention formula.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn feeling(
+        kind: FeelingKind,
+        scope: QuietScopeKind,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        valence: f32,
+        intensity: f32,
+        summary: String,
+        created_at: DateTime<Utc>,
+        confidence: f32,
+    ) -> Self {
+        Self {
+            id: BehavioralItemId::new(),
+            kind: BehavioralKind::Feeling,
+            scope,
+            person_id,
+            conversation_id,
+            source: BehavioralSource::EvidenceModel,
+            salience: intensity.clamp(0.0, 1.0),
+            confidence: confidence.clamp(0.0, 1.0),
+            valence: valence.clamp(-1.0, 1.0),
+            created_at,
+            expires_at: None,
+            lifted_reason: None,
+            status: BehavioralStatus::Active,
+            key: kind.as_str().to_owned(),
+            summary: truncate_chars(&summary, MAX_FEELING_SUMMARY_CHARS),
+            source_line: String::new(),
+            due_at: None,
+            why_it_matters: String::new(),
         }
     }
 
@@ -450,6 +566,51 @@ impl BehavioralItem {
         self.is_active_now(now)
             && self.kind == BehavioralKind::OpenThread
             && valid_open_thread_key(&self.key)
+    }
+
+    pub fn feeling_kind(&self) -> Option<FeelingKind> {
+        if self.kind != BehavioralKind::Feeling {
+            return None;
+        }
+        self.key.parse().ok()
+    }
+
+    #[must_use]
+    pub fn is_feeling(&self, now: DateTime<Utc>) -> bool {
+        self.is_active_now(now) && self.feeling_kind().is_some()
+    }
+
+    #[must_use]
+    pub fn decayed_intensity(&self, now: DateTime<Utc>, half_life_secs: f64) -> f32 {
+        let elapsed = now
+            .signed_duration_since(self.created_at)
+            .to_std()
+            .unwrap_or(std::time::Duration::ZERO);
+        let retention = crate::executive::plan::exponential_retention(elapsed, half_life_secs);
+        (self.salience * retention as f32).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub fn as_feeling_brief(
+        &self,
+        now: DateTime<Utc>,
+        half_life_secs: f64,
+    ) -> Option<FeelingBrief> {
+        let kind = self.feeling_kind()?;
+        if !self.is_active_now(now) {
+            return None;
+        }
+        Some(FeelingBrief {
+            id: self.id,
+            kind,
+            valence: self.valence,
+            intensity: self.decayed_intensity(now, half_life_secs),
+            summary: self.summary.clone(),
+            confidence: self.confidence,
+            scope: self.scope,
+            person_id: self.person_id,
+            conversation_id: self.conversation_id,
+        })
     }
 
     #[must_use]
@@ -506,6 +667,12 @@ impl BehavioralItem {
                 field: "confidence",
             });
         }
+        if !self.valence.is_finite() || !(-1.0..=1.0).contains(&self.valence) {
+            return Err(BehavioralError::SignedOutOfRange { field: "valence" });
+        }
+        if self.kind != BehavioralKind::Feeling && self.valence != 0.0 {
+            return Err(BehavioralError::SignedOutOfRange { field: "valence" });
+        }
         if self.key.is_empty() || self.key.chars().count() > MAX_ITEM_KEY_CHARS {
             return Err(BehavioralError::InvalidKey);
         }
@@ -544,6 +711,19 @@ impl BehavioralItem {
             }
             if self.why_it_matters.trim().is_empty() {
                 return Err(BehavioralError::InvalidWhyItMatters);
+            }
+        }
+        if self.kind == BehavioralKind::Feeling {
+            let feeling = self.feeling_kind().ok_or(BehavioralError::InvalidKey)?;
+            if self.summary.trim().is_empty() {
+                return Err(BehavioralError::InvalidSummary);
+            }
+            let sign = feeling.expected_valence_sign();
+            if sign > 0 && self.valence <= 0.0 {
+                return Err(BehavioralError::SignedOutOfRange { field: "valence" });
+            }
+            if sign < 0 && self.valence >= 0.0 {
+                return Err(BehavioralError::SignedOutOfRange { field: "valence" });
             }
         }
         match self.scope {
@@ -601,10 +781,172 @@ pub struct OpenThreadBrief {
     pub conversation_id: Option<ConversationId>,
 }
 
+/// Planner / generation view of a decayed feeling. Never quiets speak.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeelingBrief {
+    pub id: BehavioralItemId,
+    pub kind: FeelingKind,
+    pub valence: f32,
+    pub intensity: f32,
+    pub summary: String,
+    pub confidence: f32,
+    pub scope: QuietScopeKind,
+    pub person_id: Option<PersonId>,
+    pub conversation_id: Option<ConversationId>,
+}
+
 impl OpenThreadBrief {
     #[must_use]
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
         self.due_at.is_some_and(|due| due <= now)
+    }
+}
+
+/// Conservative knobs for feeling decay and speak / proactive multipliers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeelingScaleParams {
+    pub enabled: bool,
+    pub half_life_secs: f64,
+    pub intensity_floor: f32,
+    pub speak_min_scale: f32,
+    pub speak_max_scale: f32,
+    pub proactive_min_scale: f32,
+    pub proactive_max_scale: f32,
+    pub warmth_speak_gain: f32,
+    pub hurt_speak_penalty: f32,
+    pub annoyance_speak_penalty: f32,
+    pub awkwardness_speak_penalty: f32,
+    pub warmth_proactive_gain: f32,
+    pub hurt_proactive_penalty: f32,
+    pub missing_proactive_gain: f32,
+}
+
+impl Default for FeelingScaleParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            half_life_secs: 3.0 * 24.0 * 3600.0,
+            intensity_floor: 0.05,
+            speak_min_scale: 0.75,
+            speak_max_scale: 1.12,
+            proactive_min_scale: 0.70,
+            proactive_max_scale: 1.15,
+            warmth_speak_gain: 0.10,
+            hurt_speak_penalty: 0.18,
+            annoyance_speak_penalty: 0.14,
+            awkwardness_speak_penalty: 0.16,
+            warmth_proactive_gain: 0.06,
+            hurt_proactive_penalty: 0.20,
+            missing_proactive_gain: 0.12,
+        }
+    }
+}
+
+impl FeelingScaleParams {
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Bounded speak / interjection multiplier. Kill switch and empty input are 1.0.
+#[must_use]
+pub fn feeling_speak_scale(feelings: &[FeelingBrief], params: &FeelingScaleParams) -> f32 {
+    if !params.enabled || feelings.is_empty() {
+        return 1.0;
+    }
+    let mut delta = 0.0_f32;
+    for feeling in feelings {
+        if feeling.intensity < params.intensity_floor {
+            continue;
+        }
+        let weight = feeling.intensity * feeling.confidence;
+        match feeling.kind {
+            FeelingKind::Warmth => delta += params.warmth_speak_gain * weight,
+            FeelingKind::Hurt => delta -= params.hurt_speak_penalty * weight,
+            FeelingKind::Annoyance => delta -= params.annoyance_speak_penalty * weight,
+            FeelingKind::Awkwardness => delta -= params.awkwardness_speak_penalty * weight,
+            FeelingKind::Missing => {}
+        }
+    }
+    (1.0 + delta).clamp(params.speak_min_scale, params.speak_max_scale)
+}
+
+/// Bounded proactive-eligibility multiplier. `missing` can raise it slightly.
+#[must_use]
+pub fn feeling_proactive_scale(feelings: &[FeelingBrief], params: &FeelingScaleParams) -> f32 {
+    if !params.enabled || feelings.is_empty() {
+        return 1.0;
+    }
+    let mut delta = 0.0_f32;
+    for feeling in feelings {
+        if feeling.intensity < params.intensity_floor {
+            continue;
+        }
+        let weight = feeling.intensity * feeling.confidence;
+        match feeling.kind {
+            FeelingKind::Warmth => delta += params.warmth_proactive_gain * weight,
+            FeelingKind::Missing => delta += params.missing_proactive_gain * weight,
+            FeelingKind::Hurt | FeelingKind::Annoyance | FeelingKind::Awkwardness => {
+                delta -= params.hurt_proactive_penalty * weight;
+            }
+        }
+    }
+    (1.0 + delta).clamp(params.proactive_min_scale, params.proactive_max_scale)
+}
+
+/// Combine tension/cooling (already 0..=1) with a feeling multiplier.
+///
+/// The product is clamped so warmth can recover a cooled chance and slightly
+/// raise a neutral one, but never run away.
+#[must_use]
+pub fn combine_interjection_scales(tension_cooling: f32, feeling: f32) -> f32 {
+    (tension_cooling.clamp(0.0, 1.0) * feeling).clamp(0.0, 1.15)
+}
+
+/// Hard gates that feelings must never reopen.
+#[must_use]
+pub const fn feeling_hard_gates_block(
+    quiet: bool,
+    night: bool,
+    cooldown: bool,
+    daily_limit: bool,
+) -> bool {
+    quiet || night || cooldown || daily_limit
+}
+
+/// Apply a feeling multiplier to a 0..=100 chance. Hard gates stay closed.
+#[must_use]
+pub fn modulate_gated_percent(
+    percent: f32,
+    feeling_scale: f32,
+    quiet: bool,
+    night: bool,
+    cooldown: bool,
+    daily_limit: bool,
+) -> f32 {
+    if feeling_hard_gates_block(quiet, night, cooldown, daily_limit) {
+        return 0.0;
+    }
+    (percent.clamp(0.0, 100.0) * feeling_scale).clamp(0.0, 100.0)
+}
+
+/// Audit fragment recorded in logs / `decision_reason`.
+#[must_use]
+pub fn feeling_scale_reason(feelings: &[FeelingBrief], scale: f32) -> String {
+    let mut parts: Vec<String> = feelings
+        .iter()
+        .filter(|feeling| feeling.intensity > 0.0)
+        .map(|feeling| format!("{}:{:.2}", feeling.kind.as_str(), feeling.intensity))
+        .collect();
+    parts.sort();
+    if parts.is_empty() {
+        format!("feeling_scale={scale:.2}")
+    } else {
+        format!("feeling_scale={scale:.2} feelings={}", parts.join(","))
     }
 }
 
@@ -634,6 +976,14 @@ pub trait BehavioralView: Send + Sync {
     fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief>;
 
     fn open_thread_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OpenThreadBrief>;
+
+    fn feelings(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Vec<FeelingBrief>;
 }
 
 /// Bounded in-process index. Host loads active rows at boot and upserts on write.
@@ -658,6 +1008,11 @@ impl BehavioralIndex {
         self.items.is_empty()
     }
 
+    #[must_use]
+    pub fn get(&self, id: BehavioralItemId) -> Option<&BehavioralItem> {
+        self.items.get(&id)
+    }
+
     pub fn upsert(&mut self, item: BehavioralItem) -> Result<(), BehavioralError> {
         item.validate()?;
         if !self.items.contains_key(&item.id) && self.items.len() >= MAX_BEHAVIORAL_INDEX {
@@ -665,6 +1020,75 @@ impl BehavioralIndex {
         }
         self.items.insert(item.id, item);
         Ok(())
+    }
+
+    /// Insert or merge a feeling. Same `(kind, scope, person/group)` collapses
+    /// into one row so the index cannot accumulate duplicates per person.
+    pub fn upsert_feeling(
+        &mut self,
+        incoming: BehavioralItem,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Result<BehavioralItem, BehavioralError> {
+        if incoming.feeling_kind().is_none() {
+            return Err(BehavioralError::InvalidKey);
+        }
+        incoming.validate()?;
+        let merged = if let Some(existing) = self
+            .items
+            .values()
+            .find(|item| feelings_are_same_target(item, &incoming) && item.is_feeling(now))
+            .cloned()
+        {
+            merge_feelings(existing, incoming, now, params.half_life_secs)
+        } else {
+            incoming
+        };
+        merged.validate()?;
+        self.drop_excess_feelings_for_target(&merged, now, params);
+        if !self.items.contains_key(&merged.id) && self.items.len() >= MAX_BEHAVIORAL_INDEX {
+            self.evict_one();
+        }
+        self.items.insert(merged.id, merged.clone());
+        Ok(merged)
+    }
+
+    fn drop_excess_feelings_for_target(
+        &mut self,
+        keep: &BehavioralItem,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) {
+        let mut peers: Vec<(BehavioralItemId, f32)> = self
+            .items
+            .values()
+            .filter(|item| {
+                item.id != keep.id
+                    && item.is_feeling(now)
+                    && same_feeling_owner(item, keep)
+                    && item.decayed_intensity(now, params.half_life_secs) >= params.intensity_floor
+            })
+            .map(|item| {
+                (
+                    item.id,
+                    item.decayed_intensity(now, params.half_life_secs) * item.confidence,
+                )
+            })
+            .collect();
+        if peers.len() < MAX_FEELINGS_PER_TARGET {
+            return;
+        }
+        peers.sort_by(|left, right| {
+            left.1
+                .partial_cmp(&right.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let drop = peers.len() + 1 - MAX_FEELINGS_PER_TARGET;
+        for (id, _) in peers.into_iter().take(drop) {
+            if let Some(item) = self.items.get_mut(&id) {
+                item.lift(LiftedReason::Superseded, now);
+            }
+        }
     }
 
     pub fn expire(&mut self, now: DateTime<Utc>) {
@@ -903,6 +1327,77 @@ impl BehavioralView for BehavioralIndex {
         briefs.truncate(budget);
         briefs
     }
+
+    fn feelings(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Vec<FeelingBrief> {
+        let mut briefs: Vec<FeelingBrief> = self
+            .items
+            .values()
+            .filter_map(|item| item.as_feeling_brief(now, params.half_life_secs))
+            .filter(|item| item.intensity >= params.intensity_floor)
+            .filter(|item| match item.scope {
+                QuietScopeKind::Person => person_id.is_some() && item.person_id == person_id,
+                QuietScopeKind::Group => {
+                    conversation_id.is_some() && item.conversation_id == conversation_id
+                }
+                QuietScopeKind::Global => false,
+            })
+            .collect();
+        briefs.sort_by(|left, right| {
+            right
+                .intensity
+                .partial_cmp(&left.intensity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.kind.as_str().cmp(right.kind.as_str()))
+        });
+        briefs.truncate(MAX_PLANNER_FEELINGS);
+        briefs
+    }
+}
+
+fn feelings_are_same_target(left: &BehavioralItem, right: &BehavioralItem) -> bool {
+    left.kind == BehavioralKind::Feeling
+        && right.kind == BehavioralKind::Feeling
+        && left.key == right.key
+        && left.scope == right.scope
+        && left.person_id == right.person_id
+        && left.conversation_id == right.conversation_id
+}
+
+fn same_feeling_owner(left: &BehavioralItem, right: &BehavioralItem) -> bool {
+    left.scope == right.scope
+        && left.person_id == right.person_id
+        && left.conversation_id == right.conversation_id
+}
+
+fn merge_feelings(
+    mut existing: BehavioralItem,
+    incoming: BehavioralItem,
+    now: DateTime<Utc>,
+    half_life_secs: f64,
+) -> BehavioralItem {
+    let old = existing.decayed_intensity(now, half_life_secs);
+    let old_weight = old * existing.confidence;
+    let new_weight = incoming.salience * incoming.confidence;
+    let denom = (old_weight + new_weight).max(f32::EPSILON);
+    let keep_incoming_summary = incoming.confidence + f32::EPSILON >= existing.confidence;
+    existing.salience =
+        ((old * old_weight + incoming.salience * new_weight) / denom).clamp(0.0, 1.0);
+    existing.valence =
+        ((existing.valence * old_weight + incoming.valence * new_weight) / denom).clamp(-1.0, 1.0);
+    existing.confidence = existing.confidence.max(incoming.confidence);
+    if keep_incoming_summary {
+        existing.summary = incoming.summary;
+    }
+    existing.created_at = now;
+    existing.status = BehavioralStatus::Active;
+    existing.lifted_reason = None;
+    existing
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -937,6 +1432,10 @@ pub enum BehavioralError {
     UnknownLiftedReason { value: String },
     #[error("{field} must be a finite value in 0..=1")]
     OutOfRange { field: &'static str },
+    #[error("{field} must be a finite value in -1..=1")]
+    SignedOutOfRange { field: &'static str },
+    #[error("unknown feeling kind {value}")]
+    UnknownFeelingKind { value: String },
     #[error("behavioral item key is empty, too long, or contains NUL")]
     InvalidKey,
     #[error("own-promise summary is empty, too long, or contains NUL")]
@@ -1172,6 +1671,20 @@ mod tests {
         )
     }
 
+    fn warmth(person: PersonId, intensity: f32, now: DateTime<Utc>) -> BehavioralItem {
+        BehavioralItem::feeling(
+            FeelingKind::Warmth,
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            0.6,
+            intensity,
+            "刚才聊得很顺".to_owned(),
+            now,
+            0.85,
+        )
+    }
+
     #[test]
     fn an_open_thread_surfaces_and_comes_due_without_quieting_speak() {
         let mut index = BehavioralIndex::new();
@@ -1194,6 +1707,39 @@ mod tests {
                 .open_thread_followups_due(now + Duration::hours(21), 2)
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn a_feeling_does_not_quiet_speak_and_decays_with_the_crate_formula() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let item = warmth(person, 0.8, now);
+        index.upsert(item).expect("valid feeling");
+        assert!(
+            index.quiet_reason(Some(person), None, now).is_none(),
+            "feelings must never quiet the speak gate"
+        );
+        let params = FeelingScaleParams::default();
+        let now_feelings = index.feelings(Some(person), None, now, &params);
+        assert_eq!(now_feelings.len(), 1);
+        assert!((now_feelings[0].intensity - 0.8).abs() < 1e-5);
+
+        let later = now + Duration::seconds(params.half_life_secs as i64);
+        let decayed = index.feelings(Some(person), None, later, &params);
+        assert_eq!(decayed.len(), 1);
+        assert!(
+            (decayed[0].intensity - 0.4).abs() < 0.02,
+            "one half-life should leave about half: {}",
+            decayed[0].intensity
+        );
+        let elapsed = std::time::Duration::from_secs(params.half_life_secs as u64);
+        assert!(
+            (crate::executive::plan::exponential_retention(elapsed, params.half_life_secs) - 0.5)
+                .abs()
+                < 1e-9,
+            "feeling decay must use the crate-wide retention formula"
         );
     }
 
@@ -1227,5 +1773,143 @@ mod tests {
         assert!(!valid_open_thread_key("Exam"));
         assert!(!valid_open_thread_key("明天考试"));
         assert!(!valid_open_thread_key("a"));
+    }
+
+    #[test]
+    fn same_person_and_kind_merge_instead_of_duplicating() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let params = FeelingScaleParams::default();
+        let first = warmth(person, 0.4, now);
+        let first_id = first.id;
+        index
+            .upsert_feeling(first, now, &params)
+            .expect("first warmth");
+        let mut second = warmth(person, 0.7, now);
+        second.summary = "他又认真听完了".to_owned();
+        second.confidence = 0.9;
+        let stored = index
+            .upsert_feeling(second, now, &params)
+            .expect("merged warmth");
+        assert_eq!(stored.id, first_id, "merge must keep the original row");
+        let open = index.feelings(Some(person), None, now, &params);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].summary, "他又认真听完了");
+        assert!(open[0].intensity > 0.4 && open[0].intensity <= 1.0);
+    }
+
+    #[test]
+    fn feeling_scales_are_clamped_and_the_kill_switch_is_identity() {
+        let params = FeelingScaleParams::default();
+        let warmth = FeelingBrief {
+            id: crate::BehavioralItemId::new(),
+            kind: FeelingKind::Warmth,
+            valence: 0.8,
+            intensity: 1.0,
+            summary: "nice".to_owned(),
+            confidence: 1.0,
+            scope: QuietScopeKind::Person,
+            person_id: None,
+            conversation_id: None,
+        };
+        let hurt = FeelingBrief {
+            kind: FeelingKind::Hurt,
+            valence: -0.8,
+            intensity: 1.0,
+            summary: "scolded".to_owned(),
+            ..warmth.clone()
+        };
+        let missing = FeelingBrief {
+            kind: FeelingKind::Missing,
+            valence: -0.2,
+            intensity: 1.0,
+            summary: "days away".to_owned(),
+            ..warmth.clone()
+        };
+        let warm = feeling_speak_scale(std::slice::from_ref(&warmth), &params);
+        let cold = feeling_speak_scale(std::slice::from_ref(&hurt), &params);
+        assert!(warm > 1.0 && warm <= params.speak_max_scale);
+        assert!(cold < 1.0 && cold >= params.speak_min_scale);
+        let stacked = feeling_speak_scale(
+            &[
+                FeelingBrief {
+                    intensity: 1.0,
+                    confidence: 1.0,
+                    kind: FeelingKind::Hurt,
+                    valence: -1.0,
+                    summary: "a".to_owned(),
+                    ..warmth.clone()
+                },
+                FeelingBrief {
+                    intensity: 1.0,
+                    confidence: 1.0,
+                    kind: FeelingKind::Awkwardness,
+                    valence: -1.0,
+                    summary: "b".to_owned(),
+                    ..warmth.clone()
+                },
+                FeelingBrief {
+                    intensity: 1.0,
+                    confidence: 1.0,
+                    kind: FeelingKind::Annoyance,
+                    valence: -1.0,
+                    summary: "c".to_owned(),
+                    ..warmth.clone()
+                },
+            ],
+            &params,
+        );
+        assert!(
+            (stacked - params.speak_min_scale).abs() < 1e-5,
+            "stacked negative feelings must clamp, not run away: {stacked}"
+        );
+        assert!(
+            (feeling_speak_scale(&[warmth.clone()], &FeelingScaleParams::disabled()) - 1.0).abs()
+                < 1e-5
+        );
+        let proactive = feeling_proactive_scale(std::slice::from_ref(&missing), &params);
+        assert!(proactive > 1.0 && proactive <= params.proactive_max_scale);
+        let combined = combine_interjection_scales(0.4, warm);
+        assert!(combined > 0.0 && combined <= 1.15);
+        assert!(
+            feeling_hard_gates_block(true, false, false, false)
+                && feeling_hard_gates_block(false, true, false, false)
+                && feeling_hard_gates_block(false, false, true, false)
+                && feeling_hard_gates_block(false, false, false, true)
+        );
+        assert_eq!(
+            modulate_gated_percent(40.0, 1.12, true, false, false, false),
+            0.0,
+            "quiet must not be reopened by warmth"
+        );
+        assert_eq!(
+            modulate_gated_percent(40.0, 1.12, false, true, false, false),
+            0.0
+        );
+        assert_eq!(
+            modulate_gated_percent(40.0, 1.12, false, false, true, false),
+            0.0
+        );
+        assert_eq!(
+            modulate_gated_percent(40.0, 1.12, false, false, false, true),
+            0.0
+        );
+        let raised = modulate_gated_percent(40.0, 1.12, false, false, false, false);
+        assert!((raised - 44.8).abs() < 0.05);
+        let reason = feeling_scale_reason(std::slice::from_ref(&hurt), cold);
+        assert!(reason.contains("feeling_scale="));
+        assert!(reason.contains("hurt:"));
+    }
+
+    #[test]
+    fn a_feeling_from_bare_text_is_impossible_without_structured_fields() {
+        assert!("我讨厌你".parse::<FeelingKind>().is_err());
+        assert!("别回我了".parse::<FeelingKind>().is_err());
+        assert_eq!(
+            "warmth".parse::<FeelingKind>().unwrap(),
+            FeelingKind::Warmth
+        );
+        assert!(!BehavioralKind::Feeling.quiets_speak());
     }
 }

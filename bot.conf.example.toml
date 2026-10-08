@@ -1096,3 +1096,26 @@ open_thread_min_relationship_level = 1
 # 写成 false 会让这条通道**完全没有判据**（字面表已经没了），只该在排查模型
 # 调用本身出问题时临时使用。
 relation_evidence_model_enabled = true
+
+[feeling]
+# Lasting feelings toward a person or a group's atmosphere. They nudge
+# unsolicited / continuation chance and proactive eligibility; they never
+# override quiet commitment, night hours, daily limits, or cooldowns.
+# Extracted on the same post-turn JSON call as own-promises and open threads
+# (480-token output cap when threads or feelings are on). No extra model call.
+# enabled = false is the kill switch (no apply, no gate effect).
+enabled = true
+half_life_secs = 259200
+min_confidence = 0.6
+intensity_floor = 0.05
+speak_min_scale = 0.75
+speak_max_scale = 1.12
+proactive_min_scale = 0.70
+proactive_max_scale = 1.15
+warmth_speak_gain = 0.10
+hurt_speak_penalty = 0.18
+annoyance_speak_penalty = 0.14
+awkwardness_speak_penalty = 0.16
+warmth_proactive_gain = 0.06
+hurt_proactive_penalty = 0.20
+missing_proactive_gain = 0.12

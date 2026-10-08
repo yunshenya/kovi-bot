@@ -213,6 +213,7 @@ struct TurnJudgement {
     released: Vec<BehavioralItemId>,
     open_threads: Vec<ExtractedOpenThread>,
     resolved_threads: Vec<BehavioralItemId>,
+    feelings: Vec<crate::feeling::ExtractedFeeling>,
 }
 
 #[derive(serde::Deserialize)]
@@ -263,6 +264,8 @@ struct RawTurnJudgement {
     open_threads: Vec<RawExtractedOpenThread>,
     #[serde(default)]
     resolved_threads: Vec<String>,
+    #[serde(default)]
+    feelings: Vec<crate::feeling::RawExtractedFeeling>,
 }
 
 #[cfg(test)]
@@ -302,6 +305,10 @@ fn parse_judgement_with(
         released: resolve_ids(&raw.released, open),
         open_threads,
         resolved_threads: resolve_thread_ids(&raw.resolved_threads, threads),
+        feelings: crate::feeling::parse_feelings(
+            raw.feelings,
+            crate::config::get().feeling().min_confidence(),
+        ),
     })
 }
 
@@ -492,7 +499,7 @@ fn prompt(
         ""
     };
     format!(
-        "You are judging 芸汐's own commitments and unfinished topics. Do not write a user-facing reply.\n\
+        "You are judging 芸汐's own commitments, unfinished topics, and lasting feelings. Do not write a user-facing reply.\n\
          Decide from the full turn (what the other person said, what she said, and any open items).\n\
          A promise is something SHE committed to do, tell, remind, check, or change — including agreeing to a request.\n\
          Do not treat a promise to stop talking / not reply as an own-promise; that is a different gate.\n\
@@ -500,17 +507,19 @@ fn prompt(
          fulfilled = she just did an open promise in this reply.\n\
          released = the other person clearly freed her from an open promise this turn.\n\
          Only output one JSON object, no Markdown:\n\
-         {{\"promises\":[{{\"summary\":\"\",\"source_line\":\"\",\"scope\":\"person|group\",\"due_offset_minutes\":null,\"confidence\":0.0}}],\"fulfilled\":[],\"released\":[]{thread_schema}}}\n\
+         {{\"promises\":[{{\"summary\":\"\",\"source_line\":\"\",\"scope\":\"person|group\",\"due_offset_minutes\":null,\"confidence\":0.0}}],\"fulfilled\":[],\"released\":[]{thread_schema},\"feelings\":[]}}\n\
          - summary: short, third-person, what she committed to do or keep doing.\n\
          - source_line: the exact sentence she sent that is the commitment. Empty if she did not speak.\n\
          - scope: person = this speaker; group = this group. Never global.\n\
          - due_offset_minutes: minutes from now until she should follow up, or null if it is only a consistency commitment.\n\
          - fulfilled/released: ids from the open list (UUID strings). Empty arrays if none.\n\
          - confidence 0..1. Below 0.6 the host ignores the item.{thread_rules}\n\
+         {}\n\
          Open promises:\n{open_block}\n\
          Open threads:\n{thread_block}\n\
          Other person: {}\n\
          芸汐: {her}",
+        crate::feeling::judge_schema_hint(),
         turn.inbound
     )
 }
@@ -522,7 +531,8 @@ async fn ask_model(
     threads: &[OpenThreadBrief],
 ) -> Option<TurnJudgement> {
     let include_threads = OpenThreadPolicy::from_config().enabled;
-    let max_tokens = if include_threads {
+    let include_feelings = crate::config::get().feeling().enabled();
+    let max_tokens = if include_threads || include_feelings {
         MAX_OUTPUT_TOKENS_WITH_THREADS
     } else {
         MAX_OUTPUT_TOKENS
@@ -531,7 +541,7 @@ async fn ask_model(
         BotMemory {
             role: Roles::System,
             content:
-                "你是芸汐的内部承诺与未完话题判据层，只做判断，不回复用户，也不生成任何发送内容。"
+                "你是芸汐的内部承诺、未完话题与感受判据层，只做判断，不回复用户，也不生成任何发送内容。"
                     .to_string(),
         },
         BotMemory {
@@ -602,51 +612,75 @@ fn apply_judgement(turn: &PendingTurn, judgement: TurnJudgement) {
         quiet_commitment::release_own_promise(id);
     }
     let policy = OpenThreadPolicy::from_config();
-    if !policy.enabled {
-        return;
+    if policy.enabled {
+        for extracted in judgement.open_threads {
+            let scope = match (extracted.scope, turn.qq_group_id) {
+                (QuietScopeKind::Group, None) => QuietScopeKind::Person,
+                (scope, _) => scope,
+            };
+            let person_id = (scope == QuietScopeKind::Person).then_some(turn.person_id);
+            let conversation_id = match scope {
+                QuietScopeKind::Group => Some(turn.conversation_id),
+                QuietScopeKind::Person => Some(turn.conversation_id),
+                QuietScopeKind::Global => None,
+            };
+            let due_at = extracted
+                .due_offset_minutes
+                .map(|minutes| now + Duration::minutes(minutes));
+            let expires_at = extracted
+                .expires_offset_minutes
+                .map(|minutes| now + Duration::minutes(minutes))
+                .or_else(|| {
+                    Some(
+                        due_at.map_or(now + Duration::days(policy.default_ttl_days), |due| {
+                            due + DUE_GRACE
+                        }),
+                    )
+                });
+            let _ = extracted.who;
+            let item = BehavioralItem::open_thread(
+                scope,
+                person_id,
+                conversation_id,
+                extracted.key,
+                extracted.summary,
+                extracted.why_it_matters,
+                extracted.source_line,
+                now,
+                due_at,
+                expires_at,
+                extracted.confidence,
+            );
+            quiet_commitment::record_open_thread(item, turn.qq_group_id, Some(turn.qq_user_id));
+        }
+        for id in judgement.resolved_threads {
+            quiet_commitment::fulfill_open_thread(id);
+        }
     }
-    for extracted in judgement.open_threads {
-        let scope = match (extracted.scope, turn.qq_group_id) {
-            (QuietScopeKind::Group, None) => QuietScopeKind::Person,
-            (scope, _) => scope,
-        };
-        let person_id = (scope == QuietScopeKind::Person).then_some(turn.person_id);
-        let conversation_id = match scope {
-            QuietScopeKind::Group => Some(turn.conversation_id),
-            QuietScopeKind::Person => Some(turn.conversation_id),
-            QuietScopeKind::Global => None,
-        };
-        let due_at = extracted
-            .due_offset_minutes
-            .map(|minutes| now + Duration::minutes(minutes));
-        let expires_at = extracted
-            .expires_offset_minutes
-            .map(|minutes| now + Duration::minutes(minutes))
-            .or_else(|| {
-                Some(
-                    due_at.map_or(now + Duration::days(policy.default_ttl_days), |due| {
-                        due + DUE_GRACE
-                    }),
-                )
-            });
-        let _ = extracted.who;
-        let item = BehavioralItem::open_thread(
-            scope,
-            person_id,
-            conversation_id,
-            extracted.key,
-            extracted.summary,
-            extracted.why_it_matters,
-            extracted.source_line,
-            now,
-            due_at,
-            expires_at,
-            extracted.confidence,
-        );
-        quiet_commitment::record_open_thread(item, turn.qq_group_id, Some(turn.qq_user_id));
-    }
-    for id in judgement.resolved_threads {
-        quiet_commitment::fulfill_open_thread(id);
+    if crate::config::get().feeling().enabled() {
+        for extracted in judgement.feelings {
+            let scope = match (extracted.scope, turn.qq_group_id) {
+                (QuietScopeKind::Group, None) => QuietScopeKind::Person,
+                (scope, _) => scope,
+            };
+            let person_id = (scope == QuietScopeKind::Person).then_some(turn.person_id);
+            let conversation_id = match scope {
+                QuietScopeKind::Group | QuietScopeKind::Person => Some(turn.conversation_id),
+                QuietScopeKind::Global => None,
+            };
+            let item = BehavioralItem::feeling(
+                extracted.kind,
+                scope,
+                person_id,
+                conversation_id,
+                extracted.valence,
+                extracted.intensity,
+                extracted.summary,
+                now,
+                extracted.confidence,
+            );
+            quiet_commitment::record_feeling(item, turn.qq_group_id, Some(turn.qq_user_id));
+        }
     }
 }
 
@@ -735,7 +769,7 @@ mod tests {
     #[test]
     fn model_json_records_a_due_promise_and_ignores_low_confidence() {
         let parsed = parse_judgement(
-            r#"{"promises":[{"summary":"明天提醒对方","source_line":"明天提醒你","scope":"person","due_offset_minutes":720,"confidence":0.9},{"summary":"x","source_line":"x","scope":"person","due_offset_minutes":null,"confidence":0.2}],"fulfilled":[],"released":[]}"#,
+            r#"{"promises":[{"summary":"明天提醒对方","source_line":"明天提醒你","scope":"person","due_offset_minutes":720,"confidence":0.9},{"summary":"x","source_line":"x","scope":"person","due_offset_minutes":null,"confidence":0.2}],"fulfilled":[],"released":[],"feelings":[{"kind":"warmth","scope":"person","valence":0.6,"intensity":0.5,"summary":"聊得很顺","confidence":0.86}]}"#,
             &[],
         )
         .expect("json");
@@ -743,6 +777,14 @@ mod tests {
         assert_eq!(parsed.promises[0].summary, "明天提醒对方");
         assert_eq!(parsed.promises[0].due_offset_minutes, Some(720));
         assert!(parsed.fulfilled.is_empty());
+        assert_eq!(parsed.feelings.len(), 1);
+        assert_eq!(parsed.feelings[0].kind, yunxi_core::FeelingKind::Warmth);
+    }
+
+    #[test]
+    fn feeling_updates_require_model_json_not_the_source_line() {
+        assert!(parse_judgement("被骂了好难过", &[]).is_none());
+        assert!(parse_judgement("好想他啊好几天没说话", &[]).is_none());
     }
 
     #[test]

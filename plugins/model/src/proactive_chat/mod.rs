@@ -1298,10 +1298,40 @@ impl ProactiveChatManager {
         }
         targets.extend(users.into_iter().map(ChatTarget::User));
 
+        if targets.is_empty() {
+            return ChatTarget::None;
+        }
+        let night = crate::own_promise::in_night_hours(Local::now());
+        let weights: Vec<f32> = targets
+            .iter()
+            .map(|target| match target {
+                ChatTarget::User(user_id) => {
+                    crate::feeling::proactive_multiplier(Some(*user_id), None, night)
+                }
+                ChatTarget::Group(group_id) => {
+                    crate::feeling::proactive_multiplier(None, Some(*group_id), night)
+                }
+                ChatTarget::None => 1.0,
+            })
+            .collect();
+        let mut rng = rand::rng();
+        if let Ok(index) = rand::distr::weighted::WeightedIndex::new(weights) {
+            use rand::distr::Distribution;
+            return targets[index.sample(&mut rng)].clone();
+        }
         targets
-            .choose(&mut rand::rng())
+            .choose(&mut rng)
             .cloned()
             .unwrap_or(ChatTarget::None)
+    }
+
+    fn feeling_allows_reach_out(user_id: Option<i64>, group_id: Option<i64>) -> bool {
+        let night = crate::own_promise::in_night_hours(Local::now());
+        let scale = crate::feeling::proactive_multiplier(user_id, group_id, night);
+        if scale >= 1.0 {
+            return true;
+        }
+        rand::rng().random_bool(f64::from(scale.clamp(0.0, 1.0)))
     }
 
     /// **群聊那条主动开口：问 Core** 要不要在这个群里起个话头、说什么。
@@ -1340,6 +1370,12 @@ impl ProactiveChatManager {
                 reason,
             }
             .record(&format!("group:{group_id}"));
+            return Ok(false);
+        }
+        if crate::quiet_commitment::qq_group_is_quiet(group_id) {
+            return Ok(false);
+        }
+        if !Self::feeling_allows_reach_out(None, Some(group_id)) {
             return Ok(false);
         }
         self.submit_group_reach_out(group_id).await
@@ -1462,6 +1498,12 @@ impl ProactiveChatManager {
         if let Some(reason) = gate.block() {
             let motive = self.projected_motive(user_id).await;
             ProactiveOutcome::Blocked { motive, reason }.record(&target);
+            return Ok(false);
+        }
+        if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
+            return Ok(false);
+        }
+        if !Self::feeling_allows_reach_out(Some(user_id), None) {
             return Ok(false);
         }
         self.submit_private_reach_out(user_id, None).await
