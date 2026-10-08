@@ -434,7 +434,7 @@ pub fn select_memories(
 /// Same as [`select_memories`], with per-row embedding vectors for pairwise
 /// cosine near-duplicate detection.
 #[must_use]
-pub fn select_memories_with_embeddings(
+fn select_memories_with_embeddings(
     memories: &[Memory],
     query: &str,
     now: DateTime<Utc>,
