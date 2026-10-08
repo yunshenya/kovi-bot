@@ -457,8 +457,8 @@ jobs:
       #     复活、gag 的 UUID 段前缀查询不得被通配符撑破、按别名逐个清干净；
       #   - 幂等初始化：`initialize_database` 在并发/重叠调用下第二遍必须直接跳过
       #     （撞上"约束不存在"时 `lib.rs` 是 `panic!`，整个插件起不来）；
-      #   - 存储契约：批量衰减要走 Core 的公式、维护轮要能跨不止一批、窄查询也要补满
-      #     候选下限、语义候选要真的并进词面结果（假嵌入服务在进程内起，不连外网）；
+      #   - 存储契约：批量衰减要走 Core 的公式、维护轮要能跨不止一批、窄查询不得
+      #     用背景行补满候选、语义候选要真的并进词面结果（假嵌入服务在进程内起，不连外网）；
       #   - 执行层/心智/世界模型/群冷却/关系备注：全量重写语义、擦除与运行时要共用
       #     同一把锁、旧快照主键迁移是一次性的。
       # 它们都只用 PostgreSQL（CI 的 service 容器），逐条 `--ignored --exact` 跑：
@@ -491,7 +491,7 @@ jobs:
             yunxi::memory_store::tests::capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter \
             yunxi::memory_store::tests::core_recall_folds_semantic_candidates_into_the_lexical_result \
             yunxi::memory_store::tests::maintenance_settles_more_than_one_batch \
-            yunxi::memory_store::tests::narrow_query_still_fills_the_candidate_baseline \
+            yunxi::memory_store::tests::narrow_query_returns_only_the_matching_rows \
             yunxi::memory_store::tests::semantic_similarity_outranks_importance_for_unrelated_memories \
             yunxi::mind_store::tests::postgres_cleanup_keeps_retired_beliefs_briefly_and_prunes_dangling_refs \
             yunxi::mind_store::tests::postgres_self_model_identity_migration_is_one_shot \
