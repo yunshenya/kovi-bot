@@ -2731,9 +2731,10 @@ mod tests {
         let open = index.episodes(Some(person), None, now, &params);
         assert_eq!(open.len(), 2);
         assert!(open.iter().any(|item| item.key == "late_night_talk"));
+        assert!(open.iter().any(|item| item.key == "group_roast"));
         assert!(
-            !open.iter().any(|item| item.key == "group_roast")
-                || open.iter().any(|item| item.key == "came_back")
+            !open.iter().any(|item| item.key == "came_back"),
+            "weakest unprotected peer must be superseded"
         );
     }
 
