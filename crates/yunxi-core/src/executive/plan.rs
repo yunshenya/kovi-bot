@@ -335,6 +335,30 @@ pub struct PlannerInput {
     /// 这里说"差了多少、往哪个方向"。模型需要后者才能理解她为什么情绪不对。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prediction_errors: Vec<crate::PredictionError>,
+    /// Own-reply promises still open for this person/conversation.
+    ///
+    /// They are living commitments she made (`kind=promise`, `source=own_reply`),
+    /// not retrieval hits. Empty on old payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_promises: Vec<crate::OwnPromiseBrief>,
+    /// Unfinished topics still open for this person/conversation.
+    ///
+    /// Living `kind=open_thread` items, not retrieval hits. Empty on old
+    /// payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_threads: Vec<crate::OpenThreadBrief>,
+    /// Salient feelings toward this person or this group's atmosphere.
+    ///
+    /// Data only. They never quiet speak; the host already applied the bounded
+    /// multiplier. Empty on old payloads and hosts that never extract them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feelings: Vec<crate::FeelingBrief>,
+    /// Dated shared experiences still worth recalling with this person / group.
+    ///
+    /// Living `kind=episode` items, not Mind episodes or LTM retrieval hits.
+    /// Empty on old payloads and hosts that never consolidate them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<crate::EpisodeBrief>,
 }
 
 impl PlannerInput {
@@ -366,7 +390,39 @@ impl PlannerInput {
             world_confidence: Vec::new(),
             prediction_errors: Vec::new(),
             effect_ceiling: crate::EffectScope::default(),
+            own_promises: Vec::new(),
+            open_threads: Vec::new(),
+            feelings: Vec::new(),
+            episodes: Vec::new(),
         }
+    }
+
+    /// Attaches open own-reply promises for this turn (see [`Self::own_promises`]).
+    #[must_use]
+    pub fn with_own_promises(mut self, own_promises: Vec<crate::OwnPromiseBrief>) -> Self {
+        self.own_promises = own_promises;
+        self
+    }
+
+    /// Attaches unfinished topics for this turn (see [`Self::open_threads`]).
+    #[must_use]
+    pub fn with_open_threads(mut self, open_threads: Vec<crate::OpenThreadBrief>) -> Self {
+        self.open_threads = open_threads;
+        self
+    }
+
+    /// Attaches salient feelings for this turn (see [`Self::feelings`]).
+    #[must_use]
+    pub fn with_feelings(mut self, feelings: Vec<crate::FeelingBrief>) -> Self {
+        self.feelings = feelings;
+        self
+    }
+
+    /// Attaches dated shared experiences for this turn (see [`Self::episodes`]).
+    #[must_use]
+    pub fn with_episodes(mut self, episodes: Vec<crate::EpisodeBrief>) -> Self {
+        self.episodes = episodes;
+        self
     }
 
     /// Attaches Core's expression proposal for one bounded model review.
@@ -575,6 +631,30 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyParticipants {
                 length: self.participants.len(),
                 maximum: MAX_PLANNER_PARTICIPANTS,
+            });
+        }
+        if self.own_promises.len() > crate::MAX_PLANNER_OWN_PROMISES {
+            return Err(PlannerInputValidationError::TooManyOwnPromises {
+                length: self.own_promises.len(),
+                maximum: crate::MAX_PLANNER_OWN_PROMISES,
+            });
+        }
+        if self.open_threads.len() > crate::MAX_PLANNER_OPEN_THREADS {
+            return Err(PlannerInputValidationError::TooManyOpenThreads {
+                length: self.open_threads.len(),
+                maximum: crate::MAX_PLANNER_OPEN_THREADS,
+            });
+        }
+        if self.feelings.len() > crate::MAX_PLANNER_FEELINGS {
+            return Err(PlannerInputValidationError::TooManyFeelings {
+                length: self.feelings.len(),
+                maximum: crate::MAX_PLANNER_FEELINGS,
+            });
+        }
+        if self.episodes.len() > crate::MAX_PLANNER_EPISODES {
+            return Err(PlannerInputValidationError::TooManyEpisodes {
+                length: self.episodes.len(),
+                maximum: crate::MAX_PLANNER_EPISODES,
             });
         }
         if let Some(conversation_id) = self.state.conversation_id()
@@ -1243,6 +1323,14 @@ pub enum PlannerInputValidationError {
     TooManyGoals { length: usize, maximum: usize },
     #[error("planner received too many conversation participants: {length}, maximum {maximum}")]
     TooManyParticipants { length: usize, maximum: usize },
+    #[error("planner received too many own promises: {length}, maximum {maximum}")]
+    TooManyOwnPromises { length: usize, maximum: usize },
+    #[error("planner received too many open threads: {length}, maximum {maximum}")]
+    TooManyOpenThreads { length: usize, maximum: usize },
+    #[error("planner received too many feelings: {length}, maximum {maximum}")]
+    TooManyFeelings { length: usize, maximum: usize },
+    #[error("planner received too many episodes: {length}, maximum {maximum}")]
+    TooManyEpisodes { length: usize, maximum: usize },
     #[error("planner received a participant outside the current conversation")]
     ParticipantOutsideConversation,
     #[error("affect contains a non-finite value")]
@@ -1642,6 +1730,131 @@ mod tests {
             ),
             PlannerStateSnapshot::empty(),
         )
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_own_promises() {
+        let briefs = vec![
+            crate::OwnPromiseBrief {
+                id: crate::BehavioralItemId::new(),
+                summary: "提醒".to_owned(),
+                source_line: "明天提醒你".to_owned(),
+                due_at: None,
+                expires_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_OWN_PROMISES + 1
+        ];
+        let error = input()
+            .with_own_promises(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyOwnPromises { .. }
+        ));
+        assert!(
+            input()
+                .with_own_promises(vec![crate::OwnPromiseBrief {
+                    id: crate::BehavioralItemId::new(),
+                    summary: "下次不叫小笨蛋".to_owned(),
+                    source_line: "好，我下次不叫你小笨蛋了".to_owned(),
+                    due_at: None,
+                    expires_at: None,
+                    scope: crate::QuietScopeKind::Person,
+                    person_id: Some(PersonId::new()),
+                    conversation_id: None,
+                }])
+                .validate(8)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_open_threads() {
+        let briefs = vec![
+            crate::OpenThreadBrief {
+                id: crate::BehavioralItemId::new(),
+                key: "exam".to_owned(),
+                summary: "明天考试".to_owned(),
+                why_it_matters: "对方紧张".to_owned(),
+                source_line: "我明天考试".to_owned(),
+                due_at: None,
+                expires_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_OPEN_THREADS + 1
+        ];
+        let error = input()
+            .with_open_threads(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyOpenThreads { .. }
+        ));
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_feelings() {
+        let briefs = vec![
+            crate::FeelingBrief {
+                id: crate::BehavioralItemId::new(),
+                kind: crate::FeelingKind::Warmth,
+                valence: 0.5,
+                intensity: 0.4,
+                summary: "刚才聊得很顺".to_owned(),
+                confidence: 0.8,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+            };
+            crate::MAX_PLANNER_FEELINGS + 1
+        ];
+        let error = input()
+            .with_feelings(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyFeelings { .. }
+        ));
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_episodes() {
+        let now = Utc::now();
+        let briefs = vec![
+            crate::EpisodeBrief {
+                id: crate::BehavioralItemId::new(),
+                key: "late_night_talk".to_owned(),
+                summary: "那晚你们熬夜聊到很晚".to_owned(),
+                valence: 0.3,
+                salience: 0.5,
+                started_at: now,
+                ended_at: now,
+                due_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+                related_ids: Vec::new(),
+                participant_ids: Vec::new(),
+                protected: false,
+            };
+            crate::MAX_PLANNER_EPISODES + 1
+        ];
+        let error = input()
+            .with_episodes(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyEpisodes { .. }
+        ));
     }
 
     fn interaction_message(

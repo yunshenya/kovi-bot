@@ -572,27 +572,8 @@ pub fn think(input: &ThinkInput<'_>, tuning: ThoughtTuning) -> ThoughtSet {
         }
     }
 
-    // 联想：**两件本来各说各的事，因为同一句话撞在一起。** 判据就是字面重合——
-    // 真正的语义联想该由模型按需来做，不该在这里假装。
-    for activation in input.open_loops {
-        for memory in input.memories {
-            if crate::mind::lexical_relevance(memory.content(), activation.summary()) > 0.0 {
-                let subject = format!("{} ↔ {}", activation.summary(), memory.content());
-                if let Ok(thought) = Thought::new(
-                    ThoughtSource::Association,
-                    subject,
-                    activation
-                        .activation()
-                        .max(f32::from(memory.importance()) / 100.0),
-                    1.0,
-                    now,
-                    Some(tuning.half_life),
-                ) {
-                    set.insert(thought, now, tuning);
-                }
-            }
-        }
-    }
+    // 联想必须由宿主/模型按需提供。Core 不再用词袋重合假装语义联想；
+    // 失败中性 = 这一拍不产生 Association 念头。
 
     set.retain_alive(now);
     set
@@ -605,7 +586,8 @@ pub fn think(input: &ThinkInput<'_>, tuning: ThoughtTuning) -> ThoughtSet {
 /// 这一拍还有条数额度、父念头还没过期。额度用尽即刻返回，**不"再想一会儿"**。
 ///
 /// 新念头比父念头轻（[`ThoughtTuning::derivation_gain`]）：顺着想下去该越来越淡，
-/// 而不是越想越激动。判据仍是字面重合——真正的语义联想该由模型按需来做。
+/// 而不是越想越激动。配对判据曾是字面重合；那是意图检测，已撤。没有宿主语义
+/// 配对时这一拍不派生（失败中性）。
 #[must_use]
 pub fn think_deeper(
     thoughts: &ThoughtSet,
@@ -614,44 +596,11 @@ pub fn think_deeper(
     budget: crate::state::tick::TickBudget,
     spend: &mut crate::state::tick::TickSpend,
 ) -> Vec<Thought> {
-    let list = thoughts.iter().collect::<Vec<_>>();
-    let mut derived = Vec::new();
-    for (index, parent) in list.iter().enumerate() {
-        for other in list.iter().skip(index + 1) {
-            if !crate::state::tick::may_derive_thought(
-                parent,
-                parent.depth(),
-                budget,
-                *spend,
-                now,
-                tuning,
-            ) {
-                // 深度到顶或额度用尽：链条就断在这里。
-                if spend.thoughts_left(budget) == 0 {
-                    return derived;
-                }
-                continue;
-            }
-            if crate::mind::lexical_relevance(parent.subject(), other.subject()) <= 0.0 {
-                continue;
-            }
-            let salience = parent.salience().min(other.salience()) * tuning.derivation_gain;
-            if salience < budget.min_thought_salience {
-                continue;
-            }
-            let subject = format!("{} ↔ {}", parent.subject(), other.subject());
-            let Ok(thought) =
-                Thought::derived_from(parent, subject, salience, parent.relevance(), now)
-            else {
-                continue;
-            };
-            if spend.charge_thoughts(budget, 1).is_err() {
-                return derived;
-            }
-            derived.push(thought);
-        }
-    }
-    derived
+    let _ = (thoughts, now, tuning);
+    // No lexical pairing. Charge 0 so the same TickSpend still owns the
+    // thought budget if a host later injects derived thoughts this tick.
+    let _ = spend.charge_thoughts(budget, 0);
+    Vec::new()
 }
 
 /// **念头把这一轮的知觉抬一档。**
@@ -853,7 +802,6 @@ mod tests {
             ThoughtSource::OpenLoop,
             ThoughtSource::Prediction,
             ThoughtSource::Goal,
-            ThoughtSource::Association,
         ] {
             assert!(
                 sources.contains(&expected),
@@ -861,12 +809,10 @@ mod tests {
                 expected
             );
         }
-        // 联想那条把两件事连在一起说。
-        let association = set
-            .iter()
-            .find(|thought| thought.source() == ThoughtSource::Association)
-            .expect("association");
-        assert!(association.subject().contains('↔'));
+        assert!(
+            !sources.contains(&ThoughtSource::Association),
+            "词袋联想已撤：{sources:?}"
+        );
     }
 
     /// **情绪与好奇不凭空造主题**：心里没有事的时候，她就不想事。
@@ -1089,40 +1035,7 @@ mod tests {
         let budget = TickBudget::for_kind(TickKind::Reflection);
         let mut spend = TickSpend::default();
         let first = think_deeper(&set, now, tuning, budget, &mut spend);
-        assert!(!first.is_empty(), "字面重合的两条念头该能连起来");
-        assert!(first.iter().all(|thought| thought.depth() == 1));
-        assert!(
-            first.iter().all(|thought| thought.salience() < 0.9),
-            "顺着想下去该越来越轻"
-        );
-
-        // 把派生出来的也放进心里，再想一层——深度到顶就必须停下。
-        for thought in &first {
-            set.insert(thought.clone(), now, tuning);
-        }
-        let mut deeper = Vec::new();
-        for _ in 0..8 {
-            let next = think_deeper(&set, now, tuning, budget, &mut spend);
-            if next.is_empty() {
-                break;
-            }
-            for thought in &next {
-                set.insert(thought.clone(), now, tuning);
-                deeper.push(thought.depth());
-            }
-        }
-        assert!(
-            deeper
-                .iter()
-                .all(|depth| *depth <= budget.max_thought_depth),
-            "深度不该越过上限：{deeper:?}"
-        );
-        assert!(
-            spend.thoughts <= budget.thoughts,
-            "这一拍想出来的念头数不该超预算：{} > {}",
-            spend.thoughts,
-            budget.thoughts
-        );
+        assert!(first.is_empty(), "没有宿主语义配对时不从词袋派生念头");
 
         // 预算归零的那一刻，再想一层什么都长不出来。
         let exhausted = TickBudget {

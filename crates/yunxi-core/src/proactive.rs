@@ -264,6 +264,12 @@ pub struct ProactiveCandidate {
     /// `None` = 没人给这个读数（私聊那条不涉及公开场合；旧宿主也没有这项）。
     /// 给不出读数时判定按 `0` 算——**保守的那一侧是"这个场合不好插话"**。
     venue_comfort: Option<u8>,
+    /// A due own-reply promise is the grounded reason for this reach-out.
+    due_promise: bool,
+    /// A due unfinished topic is the grounded reason for this reach-out.
+    due_open_thread: bool,
+    /// A due episode anniversary / callback is the grounded reason.
+    due_episode: bool,
 }
 
 impl ProactiveCandidate {
@@ -295,7 +301,46 @@ impl ProactiveCandidate {
             prospective: None,
             delivery_available: true,
             venue_comfort: None,
+            due_promise: false,
+            due_open_thread: false,
+            due_episode: false,
         })
+    }
+
+    /// Mark this candidate as a due own-reply promise follow-up.
+    #[must_use]
+    pub const fn with_due_promise(mut self, due: bool) -> Self {
+        self.due_promise = due;
+        self
+    }
+
+    #[must_use]
+    pub const fn due_promise(self) -> bool {
+        self.due_promise
+    }
+
+    /// Mark this candidate as a due open-thread follow-up.
+    #[must_use]
+    pub const fn with_due_open_thread(mut self, due: bool) -> Self {
+        self.due_open_thread = due;
+        self
+    }
+
+    #[must_use]
+    pub const fn due_open_thread(self) -> bool {
+        self.due_open_thread
+    }
+
+    /// Mark this candidate as a due episode anniversary / callback.
+    #[must_use]
+    pub const fn with_due_episode(mut self, due: bool) -> Self {
+        self.due_episode = due;
+        self
+    }
+
+    #[must_use]
+    pub const fn due_episode(self) -> bool {
+        self.due_episode
     }
 
     /// 她在**这个公开场合**有多自在（`0..=1`）。
@@ -400,6 +445,12 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             delivery_available: bool,
             #[serde(default)]
             venue_comfort: Option<u8>,
+            #[serde(default)]
+            due_promise: bool,
+            #[serde(default)]
+            due_open_thread: bool,
+            #[serde(default)]
+            due_episode: bool,
         }
         let wire = Wire::deserialize(deserializer)?;
         Self::new(
@@ -420,6 +471,9 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             candidate
                 .with_prospective_signal(wire.prospective)
                 .with_availability(wire.delivery_available)
+                .with_due_promise(wire.due_promise)
+                .with_due_open_thread(wire.due_open_thread)
+                .with_due_episode(wire.due_episode)
         })
         .map_err(serde::de::Error::custom)
     }
@@ -668,6 +722,27 @@ fn grounding_of(
 ) -> Option<(ProactiveMotive, f32)> {
     // 每条动机的"分量"都是它自己那个信号归一化到 0..=1——base 与 divisor 仍然
     // 来自宿主的配置（`bot.conf.toml`），语义没变：跟进分 = base + 显著度/divisor。
+    if candidate.due_promise {
+        let score = tuning.follow_up_base + 90 / tuning.follow_up.divisor.max(1);
+        return Some((
+            ProactiveMotive::FollowUp,
+            f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
+        ));
+    }
+    if candidate.due_open_thread {
+        let score = tuning.follow_up_base + 70 / tuning.follow_up.divisor.max(1);
+        return Some((
+            ProactiveMotive::FollowUp,
+            f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
+        ));
+    }
+    if candidate.due_episode {
+        let score = tuning.follow_up_base + 40 / tuning.follow_up.divisor.max(1);
+        return Some((
+            ProactiveMotive::FollowUp,
+            f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
+        ));
+    }
     if let Some(prospective) = candidate.prospective
         && (prospective.due || prospective.salience >= tuning.follow_up.salience)
     {
@@ -1134,6 +1209,33 @@ mod tests {
             ids.push(id);
         }
         assert_eq!(ProactiveMotive::Curiosity.ledger_id(), 5);
+    }
+
+    #[test]
+    fn a_due_own_promise_is_a_follow_up() {
+        let person = PersonId::new();
+        let due = candidate(person).with_due_promise(true);
+        assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
+        assert!(due.due_promise());
+    }
+
+    #[test]
+    fn a_due_open_thread_is_a_follow_up() {
+        let person = PersonId::new();
+        let due = candidate(person).with_due_open_thread(true);
+        assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
+        assert!(due.due_open_thread());
+        assert!(!due.due_promise());
+    }
+
+    #[test]
+    fn a_due_episode_is_a_low_priority_follow_up() {
+        let person = PersonId::new();
+        let due = candidate(person).with_due_episode(true);
+        assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
+        assert!(due.due_episode());
+        assert!(!due.due_promise());
+        assert!(!due.due_open_thread());
     }
 
     #[test]

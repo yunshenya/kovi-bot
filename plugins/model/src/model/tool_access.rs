@@ -26,6 +26,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::{error, info, warn};
 use url::{Host, Url};
 use yunxi_core::{
     EventPriority, MAX_MEMORY_IMPORTANCE, MEMORY_PROTECTED_IMPORTANCE, MemoryKind, PersonId,
@@ -300,6 +301,8 @@ pub(crate) struct ToolExecutionContext {
     /// 定时任务指令依赖外部资料时，必须至少成功执行一个只读外部工具，
     /// 否则调度器会把本次执行视为失败并安排重试，而不是发送未经核实的兜底文本。
     pub(crate) requires_external_tool: bool,
+    /// 语义层确认本轮需要受控工具通道。失败默认 false（不开工具），禁止回退词表。
+    pub(crate) tool_request: bool,
     /// Allow the legacy reply-action envelope for this turn. Ordinary visible
     /// replies keep this false; only a host-confirmed quote/@/recall request
     /// may ask the model for action fields.
@@ -318,6 +321,7 @@ impl ToolExecutionContext {
             || self.requires_group_message_send
             || self.requires_group_followup
             || self.requires_external_tool
+            || self.tool_request
     }
 }
 
@@ -527,7 +531,7 @@ fn push_call_tool_definitions(definitions: &mut Vec<ToolDefinition>) {
 pub(crate) async fn initialize() -> Result<()> {
     let tools_config = config::get().tools().clone();
     if !tools_config.enabled() {
-        println!("[INFO] 模型工具调用已关闭");
+        info!("模型工具调用已关闭");
         return Ok(());
     }
     let max_collect_minutes = config::get().agent_tasks().max_collect_minutes();
@@ -1169,7 +1173,7 @@ pub(crate) async fn initialize() -> Result<()> {
                 continue;
             }
             Err(_) => {
-                eprintln!("[ERROR] MCP 工具列表读取超时 (服务: {})", server.name());
+                error!("MCP 工具列表读取超时 (服务: {})", server.name());
                 continue;
             }
         };
@@ -1219,7 +1223,7 @@ pub(crate) async fn initialize() -> Result<()> {
     if TOOL_REGISTRY.set(registry).is_err() {
         println!("[WARN] 模型工具注册表已经初始化，忽略重复初始化");
     } else {
-        println!("[INFO] 模型工具注册表已就绪");
+        info!("模型工具注册表已就绪");
     }
     Ok(())
 }
@@ -1523,6 +1527,7 @@ impl ToolRegistry {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         let sticker_available = crate::sticker_library::is_available();
@@ -2192,7 +2197,7 @@ async fn connect_mcp_server(server: &McpServerConfig) -> Option<McpClient> {
             None
         }
         Err(_) => {
-            eprintln!("[ERROR] MCP 服务初始化超时 (服务: {})", server.name());
+            error!("MCP 服务初始化超时 (服务: {})", server.name());
             None
         }
     }
@@ -3276,7 +3281,7 @@ async fn search_web(arguments: &Map<String, Value>, max_result_chars: usize) -> 
                 );
                 return Ok(result);
             }
-            Err(error) => eprintln!("[WARN] Brave Search 不可用，尝试网页搜索兜底: {error}"),
+            Err(error) => warn!("Brave Search 不可用，尝试网页搜索兜底: {error}"),
         }
     }
 
@@ -3289,7 +3294,7 @@ async fn search_web(arguments: &Map<String, Value>, max_result_chars: usize) -> 
             Ok(result)
         }
         Err(bing_error) => {
-            eprintln!("[WARN] Bing 搜索不可用，尝试 DuckDuckGo: {bing_error}");
+            warn!("Bing 搜索不可用，尝试 DuckDuckGo: {bing_error}");
             match search_duckduckgo(&query, limit, max_result_chars).await {
                 Ok(result) => {
                     println!(
@@ -5498,6 +5503,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         }
     }
@@ -6235,6 +6241,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         }
     }

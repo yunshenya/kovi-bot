@@ -7,15 +7,21 @@ publish = false
 [dependencies]
 kovi.workspace = true
 model = { version = "0.1.0", path = "plugins/model" }
+toml.workspace = true
 
 [workspace]
-members = ["apps/yunxi-cli", "crates/yunxi-core", "plugins/model"]
+members = ["apps/yunxi-cli", "crates/yunxi-core", "crates/yunxi-neuro", "plugins/model"]
 
 [workspace.dependencies]
 kovi = { version = "0.12.7", default-features = false, features = ["logger", "plugin-access-control"] }
 reqwest = { version = "0.12.15", features = ["json", "rustls-tls"], default-features = false }
 chrono = { version = "0.4.41", features = ["serde"] }
 chrono-tz = "0.10.4"
+# `log` forwards tracing events into the process logger (Kovi's env_logger).
+# Do not also install a tracing-subscriber / LogTracer in the plugin: that
+# fights the already-set `log` logger and panics on startup.
+tracing = { version = "0.1", features = ["log"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 candle-core = { version = "0.11.0", default-features = false }
 image = { version = "0.25.8", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }

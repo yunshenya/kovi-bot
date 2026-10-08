@@ -32,7 +32,10 @@ use crate::expression::{
 };
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
-use crate::memory::{MemoryQuery, MemoryScope};
+use crate::memory::{
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, MemoryQuery, MemoryScope, RetrievalQueryParts,
+    form_retrieval_query,
+};
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
 };
@@ -690,6 +693,8 @@ pub struct RuntimeObservation {
     /// 由表达闸门当场从同一份判定里取出（`finish_expression_pass`），
     /// 再随这一轮的观察结果走到回合报告。存的是**读数**，不是第二套判据。
     pub expression_disposition: Option<ImpulseDisposition>,
+    /// Set when the neuro speak gate ran for this turn (rules or neuro).
+    pub(crate) neuro_decision: Option<crate::neuro_advisor::NeuroDecisionRecord>,
 }
 
 impl RuntimeObservation {
@@ -889,6 +894,15 @@ pub struct CognitiveRuntime {
     services: Option<Arc<CoreServices>>,
     mind: Option<InstalledMindProvider>,
     executive: ExecutiveController,
+    /// Rolling inbound/outbound times per conversation. Features are read
+    /// before the speak/silent decision; speak updates land only afterwards.
+    scope_activity: crate::ScopeActivityTracker,
+    /// State-delta line count frozen before action dispatch. While this is
+    /// false, every new transition refreshes the snapshot (observe-only and
+    /// silent turns never dispatch, so the running count *is* the pre-decision
+    /// count).
+    pre_decision_deltas_frozen: bool,
+    pre_decision_delta_lines: u16,
 }
 
 /// 装了 `Debug` 的来源句柄：`CognitiveRuntime` 是 `Debug` 的，而 trait object 不是。
@@ -1276,6 +1290,9 @@ impl CognitiveRuntime {
                 services: None,
                 mind: None,
                 executive: ExecutiveController::default(),
+                scope_activity: crate::ScopeActivityTracker::default(),
+                pre_decision_deltas_frozen: false,
+                pre_decision_delta_lines: 0,
             },
         ))
     }
@@ -3625,6 +3642,7 @@ impl CognitiveRuntime {
             // 观察结果之后再判定），所以这里先记"还没有读数"。值由那两处拿到判定后
             // 就地填上（`ExpressionPass::disposition`）——放在这里算的话，判定还没发生。
             expression_disposition: None,
+            neuro_decision: None,
         })
     }
 
@@ -3742,6 +3760,8 @@ impl CognitiveRuntime {
         let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
+        let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
+        let plan = self.apply_quiet_speak_gate(&mut observation, plan, &planner_event);
         self.settle_expression_proposal(&planner_event, &input, &plan)
             .await;
         let deferred_due_resolution = deferred_due_open_loop_resolution(&planner_event, &plan);
@@ -3948,6 +3968,8 @@ impl CognitiveRuntime {
         let crate::ModelResponse { plan, execution } = planner.plan_attributed(&input).await?;
         self.validate_tool_action_budget(&planner_event, &plan)?;
         validate_intent_targets(&planner_event, &plan)?;
+        let plan = self.apply_neuro_speak_gate(&mut observation, plan, &planner_event);
+        let plan = self.apply_quiet_speak_gate(&mut observation, plan, &planner_event);
         // Registered before anything dispatches: a result that arrives before
         // its expectation would be missed, and a prediction registered after
         // the fact predicts nothing.
@@ -3990,6 +4012,10 @@ impl CognitiveRuntime {
         let mut tool_follow_up_events = Vec::new();
         let mut selected_action = None;
         let action_dispatch_started = std::time::Instant::now();
+        // Freeze pre-decision deltas before any speak/act crosses the port.
+        // Observe-only / silent paths never reach here; their running count
+        // stays honest because nothing post-decision is recorded.
+        self.freeze_pre_decision_deltas();
         if !plan.intents.is_empty() {
             observation = observation.with_stage(RuntimeStage::Arbitration);
         }
@@ -4489,22 +4515,12 @@ impl CognitiveRuntime {
 
     async fn hydrate_planner_context(&self, mut input: PlannerInput) -> PlannerInput {
         let event = input.event.clone();
-        // 长期记忆召回用的查询词是入站消息正文。
-        //
-        // 为什么要用它：召回原先传空串，而空串会让候选集退化成"该作用域按重要度取
-        // 前 N 条"——结果是她眼前永远是"最重要的 32 条"，与对方刚说的话无关，语义
-        // 检索（embedding）也永远不会触发（它要求非空查询词）。传入正文之后，
-        // 候选集里才会出现"语义相关"的记忆，排序也能按相关性来。
-        //
-        // 非消息事件（心跳、工具结果、提醒）没有正文，退回空串：行为与改动前一致。
-        let recall_query = event
-            .kind()
-            .message_text()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_default()
-            .to_owned();
+        // Retrieval query is the recent conversation window plus who is speaking,
+        // not only the last utterance. A 3-character group message like「差一点」
+        // used to be the whole query and then matched dozens of「一点」memories.
+        let recall_query = retrieval_query_from_input(&input);
 
-        let mind = self.retrieve_mind_snapshot(&input).await;
+        let mind = self.retrieve_mind_snapshot(&input, &recall_query).await;
         // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
         // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
         //
@@ -4688,10 +4704,36 @@ impl CognitiveRuntime {
             .with_activated_open_loops(activations)
             .with_prediction_errors(prediction_errors);
 
+        if let Some(view) = self
+            .services
+            .as_ref()
+            .and_then(|services| services.behavioral_view.as_deref())
+        {
+            input = input
+                .with_own_promises(view.open_promises(person_id, conversation_id, now))
+                .with_open_threads(view.open_threads(person_id, conversation_id, now))
+                .with_feelings(view.feelings(
+                    person_id,
+                    conversation_id,
+                    now,
+                    &crate::FeelingScaleParams::default(),
+                ))
+                .with_episodes(view.episodes(
+                    person_id,
+                    conversation_id,
+                    now,
+                    &crate::EpisodeScaleParams::default(),
+                ));
+        }
+
         input
     }
 
-    async fn retrieve_mind_snapshot(&self, input: &PlannerInput) -> crate::MindSnapshot {
+    async fn retrieve_mind_snapshot(
+        &self,
+        input: &PlannerInput,
+        recall_query: &str,
+    ) -> crate::MindSnapshot {
         let Some(mind) = self.mind.as_ref() else {
             return crate::MindSnapshot::empty();
         };
@@ -4713,9 +4755,16 @@ impl CognitiveRuntime {
         ) else {
             return crate::MindSnapshot::empty();
         };
-        // The host owns the self model, so this is how the evidence of her own
-        // effectiveness reaches the place that can act on it.
-        let request = request.with_self_efficacy(self.self_efficacy);
+        // Overlay the windowed retrieval query so Mind ranking sees the same
+        // conversation context as long-term memory, not only the last line.
+        let request = request
+            .with_query(recall_query)
+            .with_self_efficacy(self.self_efficacy);
+        // Latest *completed* snapshot: inbound agenda/open-loop settlement
+        // now runs in the background, so this turn may still see the previous
+        // completed state. That matches the old 150ms timeout path (which
+        // already planned on a stale/empty snapshot) while letting settlement
+        // finish instead of being cancelled mid-recall.
         match timeout(mind.timeout, mind.provider.snapshot(&request)).await {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(_)) | Err(_) => crate::MindSnapshot::empty(),
@@ -4950,6 +4999,33 @@ impl CognitiveRuntime {
             self.turn_transitions.remove(0);
         }
         self.turn_transitions.push(described);
+        if !self.pre_decision_deltas_frozen {
+            self.pre_decision_delta_lines =
+                crate::pre_decision::count_delta_lines(&self.turn_transitions);
+        }
+    }
+
+    /// Freeze the pre-decision state-delta count. Call immediately before
+    /// action dispatch so speak-induced transitions cannot inflate the value.
+    fn freeze_pre_decision_deltas(&mut self) {
+        self.pre_decision_delta_lines =
+            crate::pre_decision::count_delta_lines(&self.turn_transitions);
+        self.pre_decision_deltas_frozen = true;
+    }
+
+    #[must_use]
+    pub fn pre_decision_delta_lines(&self) -> u16 {
+        self.pre_decision_delta_lines
+    }
+
+    #[must_use]
+    pub fn scope_activity(&self) -> &crate::ScopeActivityTracker {
+        &self.scope_activity
+    }
+
+    #[must_use]
+    pub fn scope_activity_mut(&mut self) -> &mut crate::ScopeActivityTracker {
+        &mut self.scope_activity
     }
 
     /// 取走**本轮**产出的状态迁移（由回合报告调用，取走即清）。
@@ -4958,7 +5034,81 @@ impl CognitiveRuntime {
     /// 给的是跨回合的尾巴，这个给的是"刚刚这一轮改了什么"——宿主拿它记日志、上面板。
     #[must_use]
     pub fn take_turn_transitions(&mut self) -> Vec<String> {
+        self.pre_decision_deltas_frozen = false;
+        self.pre_decision_delta_lines = 0;
         std::mem::take(&mut self.turn_transitions)
+    }
+
+    fn peek_turn_transitions(&self) -> &[String] {
+        &self.turn_transitions
+    }
+
+    /// Consult the neuro advisor **before** speak intents dispatch.
+    ///
+    /// Features are built from the observation and the event's own timestamp —
+    /// the same pre-decision columns the trainer uses. A neuro `silent` strips
+    /// turn-output speak intents; a neuro `speak` allows an already-planned
+    /// reply and never invents one.
+    fn apply_neuro_speak_gate(
+        &self,
+        observation: &mut RuntimeObservation,
+        plan: crate::DecisionPlan,
+        event: &WorldEvent,
+    ) -> crate::DecisionPlan {
+        use crate::neuro_advisor::{
+            consult_speak_gate, rule_replay_action_from_plan, suppress_turn_output_speak,
+        };
+        use chrono::Timelike;
+
+        let rule_chosen = rule_replay_action_from_plan(&plan);
+        let mut preliminary = crate::replay::TurnReplay::planned(
+            observation,
+            rule_chosen,
+            false,
+            0,
+            self.peek_turn_transitions(),
+            observation.expression_disposition,
+        );
+        preliminary.hour_of_day = u8::try_from(event.occurred_at().hour()).ok();
+
+        let advisor = self
+            .services()
+            .and_then(|services| services.neuro_advisor.as_deref());
+        let (suppress, record) = consult_speak_gate(advisor, &preliminary, rule_chosen);
+        observation.neuro_decision = Some(record);
+        if suppress {
+            suppress_turn_output_speak(plan)
+        } else {
+            plan
+        }
+    }
+
+    /// Drop planned speak when a host quiet commitment applies.
+    ///
+    /// Runs after the neuro gate so a commitment is the recorded reason even
+    /// if the advisor would also have silenced. Continue directives are
+    /// demoted here, before state updates land.
+    fn apply_quiet_speak_gate(
+        &self,
+        observation: &mut RuntimeObservation,
+        plan: crate::DecisionPlan,
+        event: &WorldEvent,
+    ) -> crate::DecisionPlan {
+        let Some(gate) = self
+            .services()
+            .and_then(|services| services.quiet_speak_gate.as_deref())
+        else {
+            return plan;
+        };
+        let consult = gate.consult(event);
+        if !consult.applies() {
+            return plan;
+        }
+        observation.neuro_decision = Some(crate::neuro_advisor::NeuroDecisionRecord {
+            source: crate::neuro_advisor::NeuroDecisionSource::Rules,
+            reason: crate::neuro_advisor::NeuroDecisionReason::QuietCommitment,
+        });
+        crate::quiet_speak::apply_quiet_consult(plan, &consult)
     }
 }
 
@@ -5280,6 +5430,28 @@ fn event_is_private_to(event: &WorldEvent, person_id: PersonId) -> bool {
         ),
         EventScope::Global | EventScope::Goal { .. } => false,
     }
+}
+
+/// Build the retrieval query from recent turns, topic, and the current line.
+fn retrieval_query_from_input(input: &PlannerInput) -> String {
+    let current = input
+        .event
+        .kind()
+        .message_text()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    let conversation = input.state.conversation.as_ref();
+    let empty: &[crate::state::working::CompactEvent] = &[];
+    let window = conversation
+        .map(|snapshot| snapshot.recent_events.as_slice())
+        .unwrap_or(empty);
+    form_retrieval_query(RetrievalQueryParts {
+        speaker: planner_person_id(input),
+        topic: conversation.and_then(|snapshot| snapshot.current_topic.as_deref()),
+        window,
+        current,
+        max_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
+    })
 }
 
 fn planner_person_id(input: &PlannerInput) -> Option<PersonId> {
@@ -15413,7 +15585,8 @@ mod tests {
         let pending = OpenLoop::from_draft(
             open_loop_id,
             &draft,
-            Utc::now() - chrono::Duration::minutes(5),
+            // 过了 age_floor，年龄信号才能把它装进 activations；话题词袋已撤。
+            Utc::now() - chrono::Duration::hours(2),
         )
         .expect("valid open loop");
         let loops = Arc::new(TestOpenLoopStore::with_loops(vec![pending]));
@@ -15431,26 +15604,9 @@ mod tests {
         )
         .expect("runtime builds");
 
-        // 一条**旁听**的群聊消息，而它正好接上她手上那件还没到点的事：知觉被那件
-        // 未结之事抬到 Attend，判定落在 Wait 上（有话要说，只是不是现在）。
-        let event = WorldEvent::message_received(
-            EventPriority::Normal,
-            MessageReceivedEvent {
-                message_id: MessageId::new(),
-                conversation_id,
-                sender: person_id,
-                content: MessageContent::text("面试结果怎么样"),
-                reply_to: None,
-                timestamp: Utc::now(),
-                conversation_kind: ConversationKind::Group,
-                addressed_to_agent: false,
-                replies_to_agent: false,
-                continuation_to_agent: false,
-                stop_requested: false,
-                explicit_request: false,
-                visible_reply_allowed: true,
-            },
-        );
+        // 一条旁听群聊。词面话题已撤，不能靠正文把知觉抬到 Attend；High 优先级
+        // 让表达闸门真的跑起来。那件未结之事还没到点，判定落在 Wait。
+        let event = ambient_group_message(conversation_id, person_id, "面试结果怎么样");
         let outcome = runtime
             .process_event_with_planner_and_actions(
                 event,
@@ -17762,14 +17918,15 @@ mod tests {
         );
     }
 
-    /// **场景 8：一句没点她的闲聊，正好说到她手上那件没做完的事。**
+    /// **场景 8：一句没点她的闲聊，碰上她手上那件已经到点的未结之事。**
     ///
     /// 场景 1 定过口径：普通群聊（没点她名、优先级普通）连知觉都过不去，一次
-    /// 模型调用都不花。这条守的是**那个口径唯一有意开的例外**——同一句话如果
-    /// 说到她手上某件还没了结的事，它不该在知觉闸门处被丢掉。
+    /// 模型调用都不花。这条守的是**那个口径唯一有意开的例外**——她手上有件
+    /// **已经到点**的未结之事时，旁听消息不该在知觉闸门处被丢掉。话题词袋已撤，
+    /// 正文不再是抬知觉的第二条腿。
     ///
     /// 两侧一起断言，才排除"她本来就理这条消息"和"她连相关的都不理"两种巧合：
-    /// 同一句话、同一套运行时，只有"她名下有没有那件未结之事"不同。
+    /// 同一句话、同一套运行时，只有"她名下有没有那件到点的未结之事"不同。
     ///
     /// 上限也一并钉住：抬起来的是 `Attend`，不是 `MustHandle`——"她有件没做完
     /// 的事"永远不等于"这话是冲她说的"（见 `crate::motivation::open_loop::escalate_attention`）。
@@ -17777,12 +17934,17 @@ mod tests {
     async fn an_ambient_message_about_unfinished_business_is_not_dropped_at_the_gate() {
         let conversation_id = ConversationId::new();
         let text = "辞职的手续办完了吗";
-        let open_loop = OpenLoop::new(
+        let now = Utc::now();
+        let open_loop = OpenLoop::from_draft(
             OpenLoopId::new(),
-            Owner::Conversation(conversation_id),
-            OpenLoopKind::FollowUp,
-            "辞职那件事后来怎么样了",
-            Utc::now() - chrono::Duration::hours(20),
+            &OpenLoopDraft::new(
+                Owner::Conversation(conversation_id),
+                OpenLoopKind::FollowUp,
+                "辞职那件事后来怎么样了",
+            )
+            .expect("valid draft")
+            .with_due_at(Some(now - chrono::Duration::hours(1))),
+            now - chrono::Duration::hours(20),
         )
         .expect("valid open loop");
 

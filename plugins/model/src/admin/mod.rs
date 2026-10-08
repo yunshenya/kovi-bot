@@ -20,7 +20,7 @@ mod config_api;
 mod corpus_api;
 mod memory_api;
 mod model_api;
-mod model_profiles;
+pub(crate) mod model_profiles;
 mod oauth_api;
 mod status_api;
 mod task_api;
@@ -45,6 +45,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tracing::{error, info, warn};
 
 /// 后台运行期共享状态。
 pub(crate) struct AdminState {
@@ -270,7 +271,7 @@ impl ApiError {
     pub(crate) fn internal(message: impl std::fmt::Display) -> Self {
         let reason = message.to_string();
         let id = next_error_id();
-        eprintln!("[ERROR] 管理后台内部错误 #{id}: {reason}");
+        error!("管理后台内部错误 #{id}: {reason}");
         Self::plain(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("内部错误（编号 {id}），详情见服务端日志"),
@@ -298,14 +299,14 @@ impl IntoResponse for ApiError {
 /// 不应该阻止机器人本体上线。
 pub(crate) fn spawn(config: &AdminConfig, bot: Option<Arc<RuntimeBot>>) {
     if !config.enabled() {
-        println!("[INFO] 管理后台已关闭 (admin.enabled = false)");
+        info!("管理后台已关闭 (admin.enabled = false)");
         return;
     }
 
     let token = match token::resolve(config) {
         Ok(token) => token,
         Err(error) => {
-            eprintln!("[ERROR] 管理后台无法确定登录 Token，已停用: {error}");
+            error!("管理后台无法确定登录 Token，已停用: {error}");
             return;
         }
     };
@@ -334,40 +335,40 @@ pub(crate) fn spawn(config: &AdminConfig, bot: Option<Arc<RuntimeBot>>) {
     // scp 进来（scp 到不存在的目录会直接失败），不该先让人手工 mkdir。建不出来
     // 只告警，标注页会把原因显示出来。
     match annotation_api::ensure_dir() {
-        Ok(path) => println!("[INFO] 数据标注目录: {}", path.display()),
-        Err(error) => eprintln!("[WARN] 数据标注目录不可用: {}", error.message),
+        Ok(path) => info!("数据标注目录: {}", path.display()),
+        Err(error) => warn!("数据标注目录不可用: {}", error.message),
     }
 
     // 运行时覆盖配置可能装着 `server.api_key` 这类密钥（后台的模型页会往里写），
     // 历史版本可能以更宽的权限留下过它，启动时统一收紧到 0600。
     let tightened = config_api::tighten_private_config_permissions();
     if tightened > 0 {
-        println!("[INFO] 运行时覆盖配置已收紧到 0600（{tightened} 个文件）");
+        info!("运行时覆盖配置已收紧到 0600（{tightened} 个文件）");
     }
 
     kovi::tokio::spawn(async move {
         let listener = match kovi::tokio::net::TcpListener::bind(address).await {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("[ERROR] 管理后台无法监听 {address}: {error}");
+                error!("管理后台无法监听 {address}: {error}");
                 return;
             }
         };
-        println!("[INFO] 芸汐管理后台已启动: http://{address}/");
+        info!("芸汐管理后台已启动: http://{address}/");
         if !token::came_from_environment() {
             println!(
                 "[INFO] 登录 Token 见 {}（首次自动生成，权限 600）",
                 token::token_path().display()
             );
         }
-        println!("[INFO] 登录会话有效期: {session_hours} 小时");
+        info!("登录会话有效期: {session_hours} 小时");
         if let Err(error) = axum::serve(
             listener,
             router(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
         {
-            eprintln!("[ERROR] 管理后台已退出: {error}");
+            error!("管理后台已退出: {error}");
         }
     });
 }

@@ -249,6 +249,9 @@ struct AmbientAttentionPolicy {
     familiar_enabled: bool,
     familiar_rate_window_secs: u64,
     familiar_rate_limit: usize,
+    /// 1.0 = no relationship cooling. Tension / group pressure scale this
+    /// for unsolicited and continuation only; `@` never consults it.
+    interjection_scale: f32,
 }
 
 /// 旁听采样上一次报出来的**种类**（不带数字，见 [`AmbientDecision::kind`]）。
@@ -980,10 +983,16 @@ impl AmbientAttentionRegistry {
             if !decision_allowance_available(gate, now, &policy) {
                 return AmbientDecision::ContinuationRateLimited;
             }
+            let percent = 100.0 * policy.interjection_scale.clamp(0.0, 1.0);
+            if !crate::interjection_modulation::hash_allows(group_id, message_id, percent) {
+                return AmbientDecision::NotSampled {
+                    percent: percent.round() as u32,
+                };
+            }
             gate.decision_attempts.push_back(now);
             gate.last_candidate = Some(now);
             return AmbientDecision::Request {
-                percent: u32::from(policy.response_probability_percent),
+                percent: percent.round() as u32,
             };
         }
         // 熟人（熟悉度已到阈值、且开启熟人放行）的未点名消息同样确定性
@@ -1001,10 +1010,16 @@ impl AmbientAttentionRegistry {
             if gate.familiar_attempts.len() >= policy.familiar_rate_limit {
                 return AmbientDecision::FamiliarRateLimited;
             }
+            let percent = 100.0 * policy.interjection_scale.clamp(0.0, 1.0);
+            if !crate::interjection_modulation::hash_allows(group_id, message_id, percent) {
+                return AmbientDecision::NotSampled {
+                    percent: percent.round() as u32,
+                };
+            }
             gate.familiar_attempts.push_back(now);
             gate.last_candidate = Some(now);
             return AmbientDecision::Request {
-                percent: u32::from(policy.response_probability_percent),
+                percent: percent.round() as u32,
             };
         }
         // 窗口外:仍要求足够多的群聊消息后再采样,避免高频插话。
@@ -1038,7 +1053,9 @@ impl AmbientAttentionRegistry {
             gate.recent_messages.iter().map(String::as_str),
         );
         let boost = (0.5 + 1.6 * relevance).clamp(0.5, 1.0);
-        let boosted_percent = f32::from(policy.response_probability_percent) * boost;
+        let boosted_percent = f32::from(policy.response_probability_percent)
+            * boost
+            * policy.interjection_scale.clamp(0.0, 1.0);
         let mut hasher = DefaultHasher::new();
         group_id.hash(&mut hasher);
         message_id.hash(&mut hasher);
@@ -1128,6 +1145,7 @@ impl FamiliarityCache {
             self.order.push_back(user_id);
         }
         self.entries.insert(user_id, (warmth, Instant::now()));
+        crate::interjection_modulation::note_tension(user_id, warmth.tension);
     }
 
     fn warmth(&self, user_id: i64) -> Option<RelationWarmth> {
@@ -1845,6 +1863,17 @@ impl CoreBridge {
         if let Some(provider) = super::mind_runtime() {
             services = services.with_mind_snapshot_provider(provider);
         }
+        // Install neuro advisor: if the model has a NeuroRuntime, wrap it as an advisor.
+        // When None or disabled, Core uses pure rule-based decisions.
+        if let Some(ref neuro_runtime) = model.neuro_runtime {
+            services = services.with_neuro_advisor(
+                Arc::clone(neuro_runtime) as Arc<dyn yunxi_core::TurnDecisionAdvisor>
+            );
+        }
+        let behavioral = Arc::new(crate::quiet_commitment::HostQuietSpeakGate);
+        services = services
+            .with_quiet_speak_gate(Arc::clone(&behavioral) as Arc<dyn yunxi_core::QuietSpeakGate>)
+            .with_behavioral_view(behavioral as Arc<dyn yunxi_core::BehavioralView>);
         Self::start_inner(
             store.clone(),
             Some(open_loop_store),
@@ -2248,6 +2277,7 @@ impl CoreBridge {
         else {
             return EnqueueOutcome::SkippedInvalid;
         };
+        message.text = expand_inbound_forwards(message.text, event).await;
         message.incoming_admission = Some(incoming_admission);
         message.sender_is_admin = sender_is_admin;
         self.send_reliably(message).await
@@ -2578,6 +2608,9 @@ impl CoreBridge {
         if has_image && text.is_empty() {
             return None;
         }
+        if crate::quiet_commitment::qq_inbound_is_quiet(event.group_id, event.user_id) {
+            return Some(AmbientDecision::NotSampled { percent: 0 });
+        }
         // 接续对话窗口:芸汐最近是否在本群发过可见消息(由 MessageTransport
         // 统一标记)。窗口内短消息也有机会进入语义评估,窗口外保持严格。
         let continuation_active =
@@ -2595,6 +2628,10 @@ impl CoreBridge {
             familiar_enabled: config.familiar_admit_enabled(),
             familiar_rate_window_secs: config.familiar_rate_window_secs(),
             familiar_rate_limit: config.familiar_rate_limit(),
+            interjection_scale: crate::interjection_modulation::cached_chance_scale(
+                event.user_id,
+                event.group_id,
+            ),
         };
         // 自己人放行：熟悉度过线**或**好感到线时，未点名消息确定性进入语义评估
         // （是否回复仍由评估模型与 Core 决定）。缓存由 ingress worker 异步刷新，
@@ -2932,6 +2969,7 @@ impl CoreBridge {
     /// ingress or runtime queue. Low-priority runtime admission is bounded and
     /// may be dropped when the host is busy.
     pub(crate) fn observe_idle_tick(&self) {
+        crate::episode::observe_idle(Utc::now());
         let runtime = self.runtime.clone();
         kovi::tokio::spawn(async move {
             if let Some(mind) = super::mind_runtime() {
@@ -3198,7 +3236,10 @@ impl InboundMessage {
         if event.user_id == event.self_id {
             return None;
         }
-        let text = bounded_text(event.borrow_text().unwrap_or_default());
+        let text = bounded_text(&crate::media_context::compose_inbound_text(
+            event.borrow_text().unwrap_or_default(),
+            &event.message,
+        ));
         // QQ 的系统通知不是谁说的话：NapCat 会把"某人回复了你的消息："这类 UI 文案
         // 当成普通群消息送进来，而它附会的"发送者"还对不上（同一条通知四分钟内以两个
         // 不同成员的身份出现，正文里写的又是第三个昵称）。一旦放进去，焦点判定就会
@@ -3236,7 +3277,12 @@ impl InboundMessage {
             continuation_to_agent: false,
             visible_reply_allowed: true,
             explicit_request,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                Some(event.group_id),
+                event.user_id,
+                &text,
+                addressed_to_agent,
+            ),
             planner_attention_requested,
             ambient_kind,
             already_observed: false,
@@ -3259,7 +3305,10 @@ impl InboundMessage {
         if event.user_id == event.self_id {
             return None;
         }
-        let text = bounded_text(event.borrow_text().unwrap_or_default());
+        let text = bounded_text(&crate::media_context::compose_inbound_text(
+            event.borrow_text().unwrap_or_default(),
+            &event.message,
+        ));
         let attachments = normalize_attachments(&event.message);
         let vision_attachments = crate::vision::extract_image_attachments(&event.message);
         Some(Self {
@@ -3277,7 +3326,12 @@ impl InboundMessage {
             continuation_to_agent: false,
             visible_reply_allowed: true,
             explicit_request: true,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                None,
+                event.user_id,
+                &text,
+                true,
+            ),
             planner_attention_requested: true,
             ambient_kind: None,
             already_observed: false,
@@ -3334,7 +3388,12 @@ impl InboundMessage {
             continuation_to_agent: true,
             visible_reply_allowed: true,
             explicit_request: false,
-            stop_requested: false,
+            stop_requested: crate::quiet_commitment::observe_inbound_text(
+                Some(group_id),
+                sender_user_id,
+                &text,
+                false,
+            ),
             planner_attention_requested: false,
             already_observed: false,
             // **接续不是"采样器不适用"，它是一条独立的手写规则**：她正在跟这个人对话、
@@ -4648,6 +4707,9 @@ impl KoviCoreObserver<'_> {
         // **P0：把这一轮的决策落成回放数据。** 离线评估与表达头训练都吃这份语料，
         // 而它只在当轮存在——不记，这一轮就永远拿不回来了。best-effort：
         // 失败只 WARN（回放是旁路采集，聊天不依赖它）。
+        //
+        // Neuro advisor is consulted before speak intents dispatch
+        // (`CognitiveRuntime::apply_neuro_speak_gate`).
         if let Some(replay) = report.replay.as_ref()
             && let Err(error) = super::record_turn_replay(event.id(), replay).await
         {
@@ -4828,17 +4890,20 @@ impl KoviCoreObserver<'_> {
                 .await;
             }
         }
-        if let Some(writeback) = super::memory_writeback::writeback() {
-            if !report.delivered_replies.is_empty() {
-                writeback
-                    .record_delivered_turn(event_id, &report.delivered_replies.join("\n"))
-                    .await;
-            } else {
-                // 什么都没发出去：她读过、判了沉默的回合也留一条入站行，
-                // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。
-                // 开关与每会话护栏都在 writeback 里，这里是空操作兜底。
+        if !report.delivered_replies.is_empty() {
+            let reply = report.delivered_replies.join("\n");
+            if let Some(writeback) = super::memory_writeback::writeback() {
+                writeback.record_delivered_turn(event_id, &reply).await;
+            }
+            crate::own_promise::observe_delivered_reply(event_id, &reply);
+        } else {
+            // 什么都没发出去：她读过、判了沉默的回合也留一条入站行，
+            // 否则"读过的"一小时后消失，"没被抽样的噪声"反倒留着。
+            // 开关与每会话护栏都在 writeback 里，这里是空操作兜底。
+            if let Some(writeback) = super::memory_writeback::writeback() {
                 writeback.record_silent_turn(event_id).await;
             }
+            crate::own_promise::observe_silent_turn(event_id);
         }
         if autonomous_tick
             && let Some(conversation_id) = observation.and_then(|o| o.scope.conversation_id())
@@ -4926,6 +4991,18 @@ fn stash_pending_memory_line(
     conversation_id: yunxi_core::ConversationId,
     event_id: yunxi_core::EventId,
 ) {
+    let qq_group_id = match message.address {
+        ConversationAddress::Group { group_id } => Some(group_id),
+        ConversationAddress::Direct { .. } => None,
+    };
+    crate::own_promise::stash_turn(
+        event_id,
+        person_id,
+        conversation_id,
+        qq_group_id,
+        message.sender_user_id,
+        &message.text,
+    );
     if !crate::config::get().memory().core_writeback_enabled() {
         return;
     }
@@ -5197,6 +5274,23 @@ async fn resolve_and_submit_inner(
         }
     }
 
+    if let ConversationAddress::Group { group_id } = message.address
+        && crate::interjection_modulation::group_pressure_needs_refresh(group_id)
+        && let Some(store) = crate::yunxi::group_cooling_store()
+    {
+        let refreshed =
+            kovi::tokio::time::timeout(FAMILIARITY_REFRESH_TIMEOUT, store.load(group_id)).await;
+        match refreshed {
+            Ok(Ok(Some(state))) => {
+                crate::interjection_modulation::note_group_pressure(group_id, state.pressure);
+            }
+            Ok(Ok(None)) => {
+                crate::interjection_modulation::note_group_pressure(group_id, 0.0);
+            }
+            _ => {}
+        }
+    }
+
     if let Some(model_backend) = model_backend.as_deref() {
         let conversation = match message.address {
             ConversationAddress::Group { group_id } => {
@@ -5249,6 +5343,18 @@ async fn resolve_and_submit_inner(
         });
     let recent_agent_reply =
         resolve_recent_agent_reply(message, conversation_id, reply_reference, message_store).await;
+    if recent_agent_reply
+        && !message.addressed_to_agent
+        && !message.continuation_to_agent
+        && let ConversationAddress::Group { group_id } = message.address
+    {
+        crate::model::record_group_quoted_experience(
+            group_id,
+            message.sender_user_id,
+            &message.sender_names.display(),
+            &message.text,
+        );
+    }
     // 点名结论直接来自 `addressed_to_agent`：**点名就是点名**。
     //
     // 这里曾经有一道"按关系概率决定这一轮回不回"的闸门（`apply_addressed_reply_gate`
@@ -5328,9 +5434,20 @@ async fn resolve_and_submit_inner(
     // **补交的重放要带上"已经观察过"**（§9.87）：这条消息作为观察已经进过一次
     // 感知层，Core 那边不能再跑一次减量——否则同一条消息的情绪/关系增量记两遍。
     let event = apply_promotion_marker(event, message);
+    crate::quiet_commitment::note_inbound_turn(
+        event.id(),
+        conversation_id,
+        person_id,
+        match message.address {
+            ConversationAddress::Group { group_id } => Some(group_id),
+            ConversationAddress::Direct { .. } => None,
+        },
+        message.sender_user_id,
+    );
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
+    crate::media_context::remember_images(conversation_id, &message.vision_attachments);
     if let Some(external_message_id) = message.external_message_id
         && let Some(message_store) = message_store
         && let Err(error) = message_store
@@ -5385,12 +5502,10 @@ async fn resolve_and_submit_inner(
         false
     };
     if let Some(mind) = super::mind_runtime() {
-        let timeout = std::time::Duration::from_millis(mind.config().event_update_timeout_ms());
-        match kovi::tokio::time::timeout(timeout, mind.observe_event(&event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => kovi::log::warn!("Yunxi Mind event update failed soft: {error}"),
-            Err(_) => kovi::log::warn!("Yunxi Mind event update timed out and failed soft"),
-        }
+        // `recent_events` is recorded here (microseconds). Agenda / open-loop
+        // settlement runs on a per-conversation background queue so inbound
+        // no longer awaits a 150ms recall under `lock_memory_read`.
+        mind.observe_inbound(&event);
     }
     let event_id = event.id();
     let event_scope = event.scope();
@@ -5594,16 +5709,7 @@ async fn submit_message_collisions(
         // cannot influence delivery here (v4 appendix §3, §7).
         super::world_model::record_collision(conversation_id);
         if let Some(mind) = super::mind_runtime() {
-            let timeout = std::time::Duration::from_millis(mind.config().event_update_timeout_ms());
-            match kovi::tokio::time::timeout(timeout, mind.observe_event(&collision_event)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    kovi::log::warn!("Yunxi Mind collision observation failed soft: {error}");
-                }
-                Err(_) => {
-                    kovi::log::warn!("Yunxi Mind collision observation timed out and failed soft");
-                }
-            }
+            mind.observe_inbound(&collision_event);
         }
         let admission =
             submit_runtime_with_timeout(runtime, collision_event, CORE_RUNTIME_SUBMIT_TIMEOUT)
@@ -5762,6 +5868,49 @@ fn bounded_text(value: &str) -> String {
     bounded
 }
 
+async fn expand_inbound_forwards(text: String, event: &GroupMsgEvent) -> String {
+    let config = crate::config::get();
+    let vision = config.vision();
+    if !vision.forward_expand_enabled() {
+        return text;
+    }
+    let ids = crate::media_context::forward_ids(&event.message);
+    if ids.is_empty() {
+        return text;
+    }
+    crate::media_context::expand_forwards_in_text(
+        &text,
+        &ids,
+        vision.forward_expand_timeout_ms(),
+        vision.forward_expand_max_nodes() as usize,
+        vision.forward_expand_max_chars() as usize,
+        |id| fetch_forward_msg(&event.api_tx, id),
+    )
+    .await
+}
+
+async fn fetch_forward_msg(
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+    id: String,
+) -> Result<kovi::serde_json::Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = kovi::bot::SendApi::new("get_forward_msg", kovi::serde_json::json!({ "id": id }));
+    api_tx
+        .send((request, Some(response_tx)))
+        .await
+        .map_err(|_| "get_forward_msg queue closed".to_owned())?;
+    let response = response_rx
+        .await
+        .map_err(|_| "get_forward_msg no response".to_owned())?
+        .map_err(|rejected| {
+            format!(
+                "get_forward_msg status={} retcode={}",
+                rejected.status, rejected.retcode
+            )
+        })?;
+    Ok(response.data)
+}
+
 /// Convert supported OneBot media segments into bounded opaque Core
 /// references. The adapter never stores the segment JSON itself in Core.
 fn normalize_attachments(message: &Message) -> Vec<Attachment> {
@@ -5796,20 +5945,36 @@ fn core_group_payload_is_supported(message: &Message, text: Option<&str>) -> boo
 
 fn core_chat_payload_is_supported(message: &Message, text: Option<&str>, group: bool) -> bool {
     let text = text.unwrap_or_default().trim();
-    let image_segments = message
+    let media_segments = message
         .iter()
-        .filter(|segment| segment.type_ == "image")
+        .filter(|segment| {
+            matches!(
+                segment.type_.as_str(),
+                "image" | "record" | "audio" | "video" | "file" | "forward" | "json" | "xml"
+            )
+        })
         .count();
     let reply_segments = message
         .iter()
         .filter(|segment| segment.type_ == "reply")
         .count();
     let segments_supported = message.iter().all(|segment| {
-        matches!(segment.type_.as_str(), "text" | "image" | "reply")
-            || (group && segment.type_ == "at")
+        matches!(
+            segment.type_.as_str(),
+            "text"
+                | "image"
+                | "reply"
+                | "record"
+                | "audio"
+                | "video"
+                | "file"
+                | "forward"
+                | "json"
+                | "xml"
+        ) || (group && segment.type_ == "at")
     });
     segments_supported
-        && (!text.is_empty() || image_segments > 0 || reply_segments > 0)
+        && (!text.is_empty() || media_segments > 0 || reply_segments > 0)
         && !text.starts_with('#')
         && crate::vision::image_segments_are_resolvable(message)
 }
@@ -5991,6 +6156,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 2,
+            interjection_scale: 1.0,
         }
     }
 
@@ -6032,6 +6198,33 @@ mod tests {
                 .should_request(group, 3, "66", false, true, false, ambient_policy())
                 .requests(),
             "接续窗口内 2 个字就该进语义评估"
+        );
+
+        // 张力/群降温把接续从确定性放行收成平滑抽样；scale=0 时接续也不进。
+        // 点名从不走 should_request（classify_group 在 addressed 时 ambient=None）。
+        let muted = AmbientAttentionPolicy {
+            interjection_scale: 0.0,
+            ..ambient_policy()
+        };
+        assert_eq!(
+            AmbientAttentionRegistry::new().should_request(
+                group,
+                4,
+                "接着刚才的话题",
+                false,
+                true,
+                false,
+                muted
+            ),
+            AmbientDecision::NotSampled { percent: 0 }
+        );
+        let mut unsolicited = AmbientAttentionRegistry::new();
+        unsolicited.should_request(group, 5, "这条消息够长了吧", false, false, false, muted);
+        unsolicited.should_request(group, 6, "这条消息够长了吧", false, false, false, muted);
+        unsolicited.should_request(group, 7, "这条消息够长了吧", false, false, false, muted);
+        assert_eq!(
+            unsolicited.should_request(group, 8, "这条消息够长了吧", false, false, false, muted),
+            AmbientDecision::NotSampled { percent: 0 }
         );
 
         // 窗口外要先攒够条数，而**每一条都报出"攒到几了"**。
@@ -7821,7 +8014,7 @@ mod tests {
         let unusable_image = Message::from(vec![Segment::new("image", json!({}))]);
         assert!(!core_private_payload_is_supported(&unusable_image, None));
         let audio = Message::from(vec![Segment::new("record", json!({"file": "voice.amr"}))]);
-        assert!(!core_private_payload_is_supported(&audio, None));
+        assert!(core_private_payload_is_supported(&audio, None));
         assert!(!core_private_payload_is_supported(
             &Message::from("#看图"),
             Some("#看图")
@@ -7869,6 +8062,14 @@ mod tests {
         let reply_only = Message::from(vec![Segment::new("reply", json!({"id": "12345"}))]);
         assert!(core_group_payload_is_supported(&reply_only, None));
         assert!(core_private_payload_is_supported(&reply_only, None));
+
+        let forward = Message::from(vec![Segment::new("forward", json!({"id": "fwd-1"}))]);
+        assert!(core_group_payload_is_supported(&forward, None));
+        let card = Message::from(vec![Segment::new(
+            "json",
+            json!({"data": "{\"prompt\":\"分享\"}"}),
+        )]);
+        assert!(core_group_payload_is_supported(&card, None));
     }
 
     #[test]
@@ -7948,6 +8149,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         let sample = |registry: &mut super::AmbientAttentionRegistry, message_id| {
             registry.should_request(123, message_id, "讲个笑话吧", false, false, false, policy)
@@ -8007,6 +8209,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         // 触发 bot 回复的那次采样,把 last_candidate 更新到"刚刚"。
         assert!(
@@ -8047,6 +8250,7 @@ mod tests {
             familiar_enabled: false,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 6,
+            interjection_scale: 1.0,
         };
         // 先用完采样频率预算(3 次/600s)。
         assert!(
@@ -8116,6 +8320,7 @@ mod tests {
             familiar_enabled: true,
             familiar_rate_window_secs: 600,
             familiar_rate_limit: 2,
+            interjection_scale: 1.0,
         };
         // 触发 bot 回复的那次采样(刚从冷却中放行,last_candidate=刚刚)。
         assert!(

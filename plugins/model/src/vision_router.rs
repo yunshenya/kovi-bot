@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tracing::warn;
 
 /// 给单张图的结论加标题：多图时必须能分辨哪段是哪张，单图保持原文。
 fn label_vision_analysis(index: usize, multi: bool, text: &str) -> String {
@@ -245,13 +246,13 @@ impl VisionRouter {
             "builtin" => match analyze_images_with_builtin(images, question).await {
                 Ok(result) => Ok(result),
                 Err(error) => {
-                    eprintln!("[WARN] 内置视觉 Provider 失败: {}", error);
+                    warn!("内置视觉 Provider 失败: {}", error);
                     // Fall back to the local Intrinsic model so image understanding
                     // keeps working when the hosted provider is unavailable.
                     match analyze_images_with_intrinsic(images, question).await {
                         Ok(out) => Ok(out),
                         Err(reason) => {
-                            eprintln!("[WARN] Intrinsic 视觉回退也失败: {reason}");
+                            warn!("Intrinsic 视觉回退也失败: {reason}");
                             Err(error)
                         }
                     }
@@ -281,7 +282,7 @@ impl VisionRouter {
             match analyze_images_with_builtin(images, question).await {
                 Ok(result) => return Ok(result),
                 Err(error) => {
-                    eprintln!("[WARN] 内置视觉 Provider 失败: {}", error);
+                    warn!("内置视觉 Provider 失败: {}", error);
                     builtin_error = Some(error);
                 }
             }
@@ -290,7 +291,7 @@ impl VisionRouter {
         // the hosted vision endpoint is unavailable or out of balance.
         match analyze_images_with_intrinsic(images, question).await {
             Ok(out) => return Ok(out),
-            Err(reason) => eprintln!("[WARN] Intrinsic 视觉回退失败: {reason}"),
+            Err(reason) => warn!("Intrinsic 视觉回退失败: {reason}"),
         }
         if mcp_configured {
             return self.analyze_with_mcp(images, question, reply_ticket).await;

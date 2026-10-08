@@ -1,8 +1,12 @@
 //! Best-effort projection of legacy Kovi activity into Yunxi Core events.
 
 use crate::model::MessageDestination;
+use crate::model::semantic::MessageUnderstanding;
 use chrono::Utc;
+use kovi::tokio::sync::watch;
 use kovi::tokio::time::timeout;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use yunxi_core::{
     Admission, ConversationId, EventPriority, EventScope, GoalCompletedEvent, GoalState,
@@ -16,6 +20,51 @@ const RELIABLE_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const NORMAL_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const AGENT_GOAL_TIMEOUT: Duration = Duration::from_secs(1);
 const AGENT_TASK_SOURCE_KIND: &str = "kovi_agent_task";
+/// 规划器为工具闸门等待已在飞的那次 `semantic_understanding` 的上限。
+///
+/// 分类本身仍走 `understanding.core_owned_timeout_secs`（默认 15s），那是后台预算。
+/// 回复路径不能等那么久：超时一律中性（不开工具），**不**回退词表。
+pub(crate) const TOOL_GATING_WAIT: Duration = Duration::from_secs(4);
+const MAX_PENDING_UNDERSTANDING: usize = 256;
+
+static PENDING_UNDERSTANDING: LazyLock<
+    Mutex<HashMap<MessageId, watch::Receiver<Option<MessageUnderstanding>>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pending_understanding_map()
+-> std::sync::MutexGuard<'static, HashMap<MessageId, watch::Receiver<Option<MessageUnderstanding>>>>
+{
+    PENDING_UNDERSTANDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn register_pending_understanding(
+    message_id: MessageId,
+    rx: watch::Receiver<Option<MessageUnderstanding>>,
+) {
+    let mut pending = pending_understanding_map();
+    if pending.len() >= MAX_PENDING_UNDERSTANDING {
+        pending.retain(|_, receiver| receiver.borrow().is_none());
+        if pending.len() >= MAX_PENDING_UNDERSTANDING {
+            return;
+        }
+    }
+    pending.insert(message_id, rx);
+}
+
+/// 等 Core 入站已经发起的那一次会话理解。没有登记、超时或尚未完成 → 中性默认。
+pub(crate) async fn await_core_owned_understanding(message_id: MessageId) -> MessageUnderstanding {
+    let rx = pending_understanding_map().remove(&message_id);
+    let Some(mut rx) = rx else {
+        return MessageUnderstanding::default();
+    };
+    match timeout(TOOL_GATING_WAIT, rx.wait_for(|value| value.is_some())).await {
+        Ok(Ok(guard)) => (*guard).clone().unwrap_or_default(),
+        Ok(Err(_)) => MessageUnderstanding::default(),
+        Err(_) => MessageUnderstanding::default(),
+    }
+}
 
 /// Project an event associated with an existing QQ destination. Identity and
 /// admission failures are observations only: legacy execution remains the
@@ -117,11 +166,11 @@ pub(crate) async fn record_call_ended(
 /// 与画像学习对 Core 流量就是死代码。
 ///
 /// 三条边界：
-/// - **只补理解，不参与回复**：结果只走 `project_interaction_cues`（关系/情绪）与
-///   `learn_user_profile_from_message`（画像）；这一轮回不回、回什么完全不受影响。
-///   解释结果本身仍然进**原消息所在会话**的上下文（靠 `message_id` /
-///   `conversation_id` 两个因果字段），只是不回头改这一轮的判定。
-/// - **后台 + 超时**：宿主不等待它，超时/失败只记日志；它也不改变消息去向。
+/// - **同一份结果，两个出口**：情绪/画像仍走 `project_interaction_cues` 与
+///   `learn_user_profile_from_message`；规划器可以等同一份 JSON 来开工具通道。
+///   回不回、回什么的正文仍不由这份快照决定。
+/// - **后台分类 + 规划器短等**：分类按配置预算跑；规划器最多等
+///   [`TOOL_GATING_WAIT`]，超时落中性（不开工具），不回退词表。
 /// - **只对 Core 接管的回合跑**：Host 那两条路已经跑过一次，重复调用会让
 ///   `interaction_count` 涨两次。
 #[allow(clippy::too_many_arguments)]
@@ -150,17 +199,28 @@ pub(crate) fn observe_core_owned_message(
             .core_owned_timeout_secs()
             .max(1),
     );
+    let (tx, rx) = watch::channel(None);
+    if let Some(id) = message_id {
+        register_pending_understanding(id, rx);
+    }
     kovi::tokio::spawn(async move {
         let request = crate::model::UnderstandingRequest::text(&text, context);
-        let understanding = match timeout(budget, crate::model::understand(request)).await {
-            Ok(understanding) => understanding,
+        let (timed_out, understanding) = match timeout(budget, crate::model::understand(request))
+            .await
+        {
+            Ok(understanding) => (false, understanding),
             Err(_) => {
                 kovi::log::warn!(
                     "Yunxi core-owned understanding timed out (user: {user_id}, context: {context})"
                 );
-                return;
+                (true, MessageUnderstanding::default())
             }
         };
+        // 规划器可能在等这一格：分类失败也要解开等待，让闸门落中性，而不是挂到超时。
+        let _ = tx.send(Some(understanding.clone()));
+        if timed_out {
+            return;
+        }
         project_interaction_cues(user_id, understanding.interaction_cues());
         // 同一次理解的第二个出口：**这句话在做什么**。它与 cues 走同一条晚到通道，
         // 但只在真的认出什么时才发（见 `project_interpretation`）。
@@ -178,6 +238,18 @@ pub(crate) fn observe_core_owned_message(
             &understanding,
         )
         .await;
+        if is_private
+            && understanding.future_event
+            && let Some(conversation_id) = conversation_id
+            && let Some(person_id) = super::person_id_for_qq(user_id).await
+        {
+            let label = understanding.future_event_label.as_str();
+            super::world_model::note_future_event(
+                conversation_id,
+                person_id,
+                (!label.is_empty()).then_some(label),
+            );
+        }
     });
 }
 
@@ -478,6 +550,20 @@ mod tests {
         // 空正文不值得为它花一次分类调用（图片、贴纸这类消息正文就是空的）。
         assert!(!should_observe_core_owned(true, "", true));
         assert!(!should_observe_core_owned(true, "   \n\t ", true));
+    }
+
+    #[test]
+    fn missing_understanding_fails_soft_to_neutral_tool_gating() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let understanding = await_core_owned_understanding(MessageId::new()).await;
+            assert!(
+                !understanding.needs_tool_protocol(),
+                "no in-flight classifier must not open tools from keywords"
+            );
+            assert!(!understanding.reminder_request);
+            assert!(!understanding.standing_requirement);
+        });
     }
 
     #[test]

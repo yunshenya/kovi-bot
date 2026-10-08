@@ -13,11 +13,13 @@ use sqlx_core::row::Row;
 use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
 use std::sync::Arc;
+use tracing::{info, warn};
 use uuid::Uuid;
 use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
     MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, MindSource, lexical_terms,
+    MemoryStoreFuture, MindSource, RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, discovery_terms,
+    lexical_terms, query_is_uninformative, select_memories,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -66,6 +68,21 @@ fn core_memory_table_ddl() -> String {
 /// （`MEMORY_PROTECTED_IMPORTANCE`），这里只把它转成列类型。
 fn protected_importance() -> i16 {
     i16::from(yunxi_core::MEMORY_PROTECTED_IMPORTANCE)
+}
+
+/// Keep a row under the `max_entries` runaway cap?
+///
+/// Rank is 1-based in importance-then-recency order. Protected rows
+/// (`importance >= MEMORY_PROTECTED_IMPORTANCE`) stay even when they fall
+/// past the cap — recency alone must not drop a standing requirement.
+#[cfg(test)]
+pub(crate) const fn keeps_under_capacity_cap(
+    retention_rank: usize,
+    importance: u8,
+    max_entries: usize,
+    protected: u8,
+) -> bool {
+    retention_rank <= max_entries || importance >= protected
 }
 /// Core 记忆向量表。与记忆明细分表：换模型时可以整表重算而不动记忆本身。
 ///
@@ -206,6 +223,9 @@ impl PostgresMemoryStore {
         query(&super::memory_recall_log::ddl())
             .execute(&mut *transaction)
             .await?;
+        for statement in super::memory_recall_log::COLUMN_MIGRATIONS {
+            query(statement).execute(&mut *transaction).await?;
+        }
         for statement in super::memory_recall_log::INDEXES {
             query(statement).execute(&mut *transaction).await?;
         }
@@ -226,7 +246,7 @@ impl PostgresMemoryStore {
             .await
     }
 
-    async fn cleanup_with_limits(
+    pub(crate) async fn cleanup_with_limits(
         &self,
         now: DateTime<Utc>,
         retention_days: i64,
@@ -276,18 +296,22 @@ impl PostgresMemoryStore {
         .await
         .map_err(MemoryStoreError::storage)?
         .rows_affected();
-        // 容量保护：正常永远不该触发，触发了就吵一次（按重要性淘汰）。
+        // 容量保护：正常永远不该触发，触发了就吵一次。
+        // 排序按重要性、再按新旧——不是按最近一条遗忘。保护档
+        // （importance ≥ MEMORY_PROTECTED_IMPORTANCE）即使排到上限之外也不删：
+        // 那是长期要求/档案，条数失控时先砍未保护的对话行。
         let capped = query(
             r#"
             WITH ranked AS (
-                SELECT id,
+                SELECT id, importance,
                        ROW_NUMBER() OVER (
                            ORDER BY importance DESC, occurred_at DESC,
                                     created_at DESC, id DESC
                        ) AS retention_rank
                 FROM yunxi_memories
             ), evictable AS (
-                SELECT id FROM ranked WHERE retention_rank > $1
+                SELECT id FROM ranked
+                WHERE retention_rank > $1 AND importance < $2
             )
             DELETE FROM yunxi_memories AS memory
             USING evictable
@@ -295,6 +319,7 @@ impl PostgresMemoryStore {
             "#,
         )
         .bind(max_entries)
+        .bind(protected_importance())
         .execute(&mut *transaction)
         .await
         .map_err(MemoryStoreError::storage)?
@@ -556,7 +581,7 @@ impl PostgresMemoryStore {
     /// 静默早返回只能靠猜。
     pub(crate) async fn backfill_embeddings(&self) -> anyhow::Result<usize> {
         let Some(client) = EmbeddingClient::from_config() else {
-            eprintln!("[WARN] 记忆向量回填跳过：嵌入未启用或未配置端点");
+            warn!("记忆向量回填跳过：嵌入未启用或未配置端点");
             return Ok(0);
         };
         let batch = crate::config::get().memory().embedding_backfill_batch() as i64;
@@ -610,7 +635,7 @@ impl PostgresMemoryStore {
         let saved = self
             .save_memory_embeddings(&model, &items, &vectors)
             .await?;
-        println!("[INFO] 记忆向量回填 {saved} 条（模型 {model}）");
+        info!("记忆向量回填 {saved} 条（模型 {model}）");
         Ok(saved)
     }
 
@@ -723,6 +748,7 @@ impl PostgresMemoryStore {
         query_input: &MemoryQuery,
         embedding: Option<&EmbeddingClient>,
         backfill_to: usize,
+        lexical_match: bool,
     ) -> Result<RecalledCandidates, MemoryStoreError> {
         let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query_input.scope());
         let minimum = i16::from(query_input.min_importance().unwrap_or(0));
@@ -738,7 +764,12 @@ impl PostgresMemoryStore {
         // requested number here lets recency in SQL hide an older, more
         // relevant memory from the merged candidate set.
         let search_text = normalize_search_text(query_input.text());
-        let search_terms = lexical_terms(&search_text);
+        // Semantic ranking leaves the full-query needle empty so recency /
+        // importance stay windows (not STRPOS). Coverage still needs
+        // distinctive tokens — emptying `$5` too is why planted facts never
+        // entered the candidate pool. Use discovery terms, not CJK bigrams:
+        // bigrams of「差一点」include「一点」.
+        let (lexical_text, search_terms) = recall_lexical_probe(&search_text, lexical_match);
         let limits = candidate_limits(query_input.limit());
         let lexical_limit = i64::try_from(limits.lexical).unwrap_or(128);
         let total_limit = i64::try_from(limits.total).unwrap_or(384);
@@ -746,17 +777,28 @@ impl PostgresMemoryStore {
         // 语义候选在主查询之前算好：它要先把查询文本编码一次，然后只把命中的 id 传进
         // SQL。这样余弦相似度仍然只算一次、内存里只留 id；同时语义命中的记忆**不受**
         // 作用域候选窗口的排序影响，稳定的 id 顺序保留下来当排序信号。
+        //
+        // Embedding failure is fail-soft: the IDF reranker still ranks the
+        // lexical/recency window. A sidecar outage must not fail the turn.
         let semantic = match embedding {
             Some(client) => {
-                self.semantic_candidates(
-                    transaction,
-                    client,
-                    query_input.scope(),
-                    &search_text,
-                    minimum,
-                    limits.semantic,
-                )
-                .await?
+                match self
+                    .semantic_candidates(
+                        transaction,
+                        client,
+                        query_input.scope(),
+                        &search_text,
+                        minimum,
+                        limits.semantic,
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        kovi::log::warn!("嵌入召回失败，改走信息量排序（不影响本轮）: {error}");
+                        Vec::new()
+                    }
+                }
             }
             None => Vec::new(),
         };
@@ -773,7 +815,7 @@ impl PostgresMemoryStore {
             .bind(scope_kind)
             .bind(scope_id)
             .bind(minimum)
-            .bind(&search_text)
+            .bind(&lexical_text)
             .bind(search_terms)
             .bind(lexical_limit)
             .bind(semantic_ids)
@@ -790,10 +832,12 @@ impl PostgresMemoryStore {
             .collect::<Result<Vec<_>, _>>()?;
         // 词面过滤保持原样：语义候选是**已经过相似度阈值**的，所以这里只对词面候选
         // 要求命中（含标签），不对整体再滤一次，否则语义命中的记忆会被这条滤掉。
+        // Semantic ranking skips this filter: STRPOS on「一点」is the production bug.
         let mut memories: Vec<Memory> = memories
             .into_iter()
             .filter(|memory| {
-                search_text.is_empty()
+                !lexical_match
+                    || search_text.is_empty()
                     || semantic_rank.contains_key(&memory.id().into_uuid())
                     || memory_matches_text(memory, &search_text)
             })
@@ -1082,20 +1126,85 @@ impl MemoryStore for PostgresMemoryStore {
                 .map_err(MemoryStoreError::storage)?;
             // 嵌入没启用时返回 None，召回退回纯词面——**这是降级而不是失败**：
             // 新的外部依赖不该能让每轮对话的记忆召回整条挂掉。
-            let embedding = self.recall_embedding_client();
+            // Agenda refresh asks for lexical_only so this shared lock is not
+            // held across the embedding HTTP round-trip (5-connection pool).
+            let embedding = if query.lexical_only() {
+                None
+            } else {
+                self.recall_embedding_client()
+            };
+            let policy = crate::config::get()
+                .memory()
+                .retrieval_policy()
+                .with_result_limit(query.limit());
+            let semantic_path = uses_semantic_retrieval(query, &policy);
+            if semantic_path && query_is_uninformative(query.text(), &policy) && embedding.is_none()
+            {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(MemoryStoreError::storage)?;
+                let trace = format!(
+                    "policy={SEMANTIC_RETRIEVAL_POLICY} q_chars={} uninf=1 cand=0 inj=0 reason=short_query_no_embed",
+                    query.text().chars().filter(|c| !c.is_whitespace()).count()
+                );
+                kovi::log::info!("memory retrieval {trace}");
+                super::retrieval_audit::record(trace);
+                return Ok(Vec::new());
+            }
             // **只读 Core 这一份。** 这里曾经还会把 legacy 表的行合并进来（读侧兼容）；
             // 那份兼容读已经拆掉，legacy 表随之退役。
+            let backfill_to = if semantic_path { 0 } else { query.limit() };
             let RecalledCandidates {
                 mut memories,
                 semantic_scores,
             } = self
-                .read_core_memories(&mut transaction, query, embedding.as_ref(), query.limit())
+                .read_core_memories(
+                    &mut transaction,
+                    query,
+                    embedding.as_ref(),
+                    backfill_to,
+                    !semantic_path,
+                )
                 .await?;
             transaction
                 .commit()
                 .await
                 .map_err(MemoryStoreError::storage)?;
             let pool_size = u16::try_from(memories.len()).unwrap_or(u16::MAX);
+            if semantic_path {
+                let decision = select_memories(
+                    &memories,
+                    query.text(),
+                    Utc::now(),
+                    query.scope().person_id(),
+                    &semantic_scores,
+                    &policy,
+                );
+                let selected = decision.injected_memories();
+                let trace = decision.format_trace();
+                kovi::log::info!("memory retrieval {trace}");
+                super::retrieval_audit::record(trace);
+                record_recall(&selected);
+                if crate::config::get().memory().recall_log_enabled() {
+                    let event = recall_event_from_decision(
+                        query,
+                        &decision,
+                        pool_size,
+                        Utc::now(),
+                        policy.recall_ledger_top_n,
+                        policy.recall_ledger_max_rows,
+                    );
+                    if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
+                        kovi::log::warn!(
+                            "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
+                            event.scope_kind,
+                            event.pool_size,
+                        );
+                    }
+                }
+                return Ok(selected);
+            }
             rank_memories(&mut memories, query.text(), &semantic_scores);
             memories.truncate(query.limit());
             record_recall(&memories);
@@ -1169,6 +1278,20 @@ const fn memory_owner(scope: MemoryScope) -> DurableOwner {
 /// the merged ranking to recover older, high-value memories.
 fn memory_candidate_limit(limit: usize) -> usize {
     limit.saturating_mul(4).clamp(1, 128)
+}
+
+/// Build the SQL lexical needle (`$4`) and term list (`$5`).
+///
+/// Kill-switch path: full query + CJK-bigram `lexical_terms` (old behaviour).
+/// Semantic path: empty needle so recency/importance stay windows, plus
+/// [`discovery_terms`] so the coverage branch can still surface an old,
+/// low-importance fact that shares a distinctive token with the query.
+fn recall_lexical_probe(search_text: &str, lexical_match: bool) -> (String, Vec<String>) {
+    if lexical_match {
+        (search_text.to_owned(), lexical_terms(search_text))
+    } else {
+        (String::new(), discovery_terms(search_text))
+    }
 }
 
 /// 候选预算：三条取数分支各自的上限，以及外层 `LIMIT`。
@@ -1261,8 +1384,12 @@ const RECALL_CANDIDATES_SQL: &str = r#"
                     -- 召回 0/10，而它字面上同时包含查询的两个词）。
                     --
                     -- 这一支把相关性搬进 SQL：数命中几个查询词，按命中数取窗口。
-                    -- 词切分与 `lexical_terms` 共用同一份 `$5`，所以"什么算命中"
-                    -- 前后一致。
+                    -- `$5` 在 kill switch 上是 `lexical_terms`（含 CJK bigram），
+                    -- 在语义路径上是 `discovery_terms`（整段 CJK + 长 ASCII，
+                    -- 不含「差一点」→「一点」那种 bigram）。
+                    -- 空 `$4` 不再当成"全表都过"：语义路径会把针留空、把发现词
+                    -- 放进 `$5`，覆盖度支必须只收命中行，否则又旧又不重要的真值
+                    -- 会被新近/高重要度窗口挤掉（植入探针实测召回 0/10）。
                     SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
@@ -1270,8 +1397,7 @@ const RECALL_CANDIDATES_SQL: &str = r#"
                       AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
                       AND (NOT $10::boolean OR subject IS NOT NULL)
                       AND (
-                            $4 = ''
-                            OR STRPOS(LOWER(content), LOWER($4)) > 0
+                            cardinality($5::text[]) = 0
                             OR EXISTS (
                                 SELECT 1
                                 FROM UNNEST($5::TEXT[]) AS term
@@ -1483,6 +1609,13 @@ fn freshness_score(occurred_at: DateTime<Utc>, now: DateTime<Utc>) -> u16 {
 /// 在 `.1` 上测出召回 0 的那一处。
 const RECALL_POLICY_VERSION: &str = "fusion-lexicographic@2026-09.2";
 
+fn uses_semantic_retrieval(query: &MemoryQuery, policy: &RetrievalPolicy) -> bool {
+    policy.enabled
+        && !query.lexical_only()
+        && !query.requires_subject()
+        && !query.text().trim().is_empty()
+}
+
 /// 把一次召回变成账本事件。
 ///
 /// **分量取自 `memory_rank` 本身**——与排序用的是同一个函数，所以账本里记的名次与分量
@@ -1508,6 +1641,8 @@ fn recall_event(
                 semantic_millis,
                 importance,
                 freshness,
+                combined_millis: 0,
+                injected: true,
             }
         })
         .collect();
@@ -1518,6 +1653,55 @@ fn recall_event(
         query_text: query.text().to_owned(),
         policy_version: RECALL_POLICY_VERSION.to_owned(),
         pool_size,
+        cutoff_millis: 0,
+        query_info_millis: 0,
+        records,
+    }
+}
+
+fn recall_event_from_decision(
+    query: &MemoryQuery,
+    decision: &yunxi_core::RetrievalDecision,
+    pool_size: u16,
+    now: DateTime<Utc>,
+    top_n: usize,
+    max_rows: usize,
+) -> super::memory_recall_log::RecallEvent {
+    let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query.scope());
+    let cutoff_millis = (decision.cutoff * 1_000.0).round().clamp(0.0, 1_000.0) as i32;
+    let query_info_millis = (decision.query_information * 1_000.0)
+        .round()
+        .clamp(0.0, 1_000.0) as i32;
+    let selected: std::collections::HashSet<Uuid> = decision
+        .selected
+        .iter()
+        .map(|item| item.memory.id().into_uuid())
+        .collect();
+    let ledger_candidates =
+        yunxi_core::ledger_records_for_eval(&decision.candidates, decision.cutoff, top_n, max_rows);
+    let records = ledger_candidates
+        .iter()
+        .enumerate()
+        .map(|(rank, item)| super::memory_recall_log::RecallRecord {
+            memory_id: item.memory.id().into_uuid(),
+            rank: u16::try_from(rank).unwrap_or(u16::MAX),
+            lexical: (item.idf * 100.0).round().clamp(0.0, 200.0) as u16,
+            semantic_millis: (item.semantic * 1_000.0).round().clamp(0.0, 1_000.0) as i32,
+            importance: item.memory.importance(),
+            freshness: (item.recency * 100.0).round().clamp(0.0, 100.0) as u16,
+            combined_millis: (item.combined * 1_000.0).round().clamp(0.0, 1_000.0) as i32,
+            injected: selected.contains(&item.memory.id().into_uuid()),
+        })
+        .collect();
+    super::memory_recall_log::RecallEvent {
+        occurred_at: now,
+        scope_kind: scope_kind.to_owned(),
+        scope_id,
+        query_text: query.text().to_owned(),
+        policy_version: SEMANTIC_RETRIEVAL_POLICY.to_owned(),
+        pool_size,
+        cutoff_millis,
+        query_info_millis,
         records,
     }
 }
@@ -1535,8 +1719,8 @@ fn record_recall(memories: &[yunxi_core::Memory]) {
 mod tests {
     use super::{
         LEXICAL_BRANCHES, PostgresMemoryStore, RECALL_CANDIDATES_SQL, RECALL_POLICY_VERSION,
-        candidate_limits, memory_candidate_limit, memory_rank, rank_memories, recall_event,
-        text_relevance, top_semantic_candidates,
+        candidate_limits, keeps_under_capacity_cap, memory_candidate_limit, memory_rank,
+        rank_memories, recall_event, recall_lexical_probe, text_relevance, top_semantic_candidates,
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -1552,6 +1736,30 @@ mod tests {
         MAX_PERSON_PROFILE_FACTS, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryId,
         MemoryKind, MemoryQuery, MemoryScope, MemoryStore, MindSource, PersonId,
     };
+
+    /// Recency-only eviction would drop a standing requirement as soon as 1000
+    /// newer chat rows exist. Capacity ranking is importance-first, and the
+    /// protected band is never cut by the cap.
+    #[test]
+    fn capacity_cap_does_not_drop_protected_rows_by_recency() {
+        let protected = MEMORY_PROTECTED_IMPORTANCE;
+        assert!(
+            keeps_under_capacity_cap(1, 40, 1000, protected),
+            "under the cap, ordinary rows stay"
+        );
+        assert!(
+            !keeps_under_capacity_cap(1001, 40, 1000, protected),
+            "ordinary overflow is what the runaway guard is for"
+        );
+        assert!(
+            keeps_under_capacity_cap(1001, protected, 1000, protected),
+            "a protected fact must survive even when it is older than the cap"
+        );
+        assert!(
+            keeps_under_capacity_cap(50_001, protected + 10, 50_000, protected),
+            "raising max_entries does not change the protected-band rule"
+        );
+    }
 
     /// **批量衰减也是 Core 的算式。**
     ///
@@ -1898,16 +2106,13 @@ mod tests {
             });
     }
 
-    /// 稳定事实会**滑出"最近窗口"**，而档案不会；档案也不随保留期老去。
+    /// 稳定事实会**滑出文本召回**，而档案不会；档案也不随保留期老去。
     ///
-    /// 这是线上"她让我以后叫他 X，过几天又忘了"的回归测试。真实的机制比"搜不到"更微妙：
-    /// 召回**不是**纯检索——候选不足 32 条时，`backfill_recall_pool` 会用**最近的记忆**
-    /// 补满（设计意图是"背景管够"）。所以刚写下的稳定事实确实在场，靠的是"它还很新"；
-    /// 对话继续、它滑出最近 32 条之后，就再也不进上下文了。低于保护阈值的还会在 30 天后
-    /// 被清掉。
-    ///
-    /// 档案要的是"一直在场"，所以它按类别直接取（[`MemoryQuery::profile`]），与文本无关、
-    /// 与新旧无关。
+    /// 这是线上"她让我以后叫他 X，过几天又忘了"的回归测试。phase 4 之前，候选不足
+    /// 时 `backfill_recall_pool` 会用最近记忆补满，刚写下的稳定事实靠"还很新"侥幸
+    /// 在场；对话继续、滑出最近 32 条之后就再也不进上下文。默认语义路径关掉补满，
+    /// 短查询（「在吗」）连刚写下的档案都不会走文本召回——档案只能靠
+    /// [`MemoryQuery::profile`] 一直在场。低于保护阈值的还会在 30 天后被清掉。
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn profile_facts_survive_the_recent_window_and_retention() {
@@ -2011,14 +2216,18 @@ mod tests {
                 .await
                 .expect("should persist the standing requirement");
 
-                // 新鲜的时候它在场（靠"最近 32 条"补满），先记下这一点。
+                // 短闲聊不得靠最近窗口把档案灌进提示词（差一点事故的同一条路）。
                 let fresh = store
                     .recall(&MemoryQuery::new_truncating(scope, "在吗", 32))
                     .await
                     .expect("should recall by text");
                 assert!(
-                    fresh.iter().any(|memory| memory.id() == profile.id()),
-                    "刚写下的档案会靠'最近'这一路进上下文"
+                    !fresh.iter().any(|memory| memory.id() == profile.id()),
+                    "短查询不得用最近窗口把档案灌进提示词：{:?}",
+                    fresh
+                        .iter()
+                        .map(|memory| memory.content())
+                        .collect::<Vec<_>>()
                 );
 
                 // 对话继续：写 40 条更新的普通记忆（重要度低于保护阈值），把档案挤出窗口。
@@ -2087,6 +2296,175 @@ mod tests {
                         .all(|memory| memory.kind() != MemoryKind::Fact),
                     "低于保护阈值的普通记忆会随保留期老去（这条钉住保护阈值确实在生效）"
                 );
+            });
+    }
+
+    /// `max_entries` is a runaway guard, not recency forgetting: an old
+    /// protected row must survive a cap that would have deleted it if the
+    /// SQL ordered by `occurred_at` alone.
+    ///
+    /// The cap is process-wide. CI shares one Postgres among many store
+    /// tests, so a literal `max_entries = 3` deletes other tests' rows and
+    /// this person's chatter (2026-10-07: "淘汰 5 条" then
+    /// `remaining.len() >= 3` failed). This test seeds leftover rows, then
+    /// calls production [`PostgresMemoryStore::cleanup_with_limits`] with a
+    /// cap just below the protected row's *recency* rank — recency-only
+    /// would drop it; the importance filter must not.
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let identities = Arc::new(PostgresIdentityStore::new(pool.clone()));
+                identities
+                    .initialize_schema()
+                    .await
+                    .expect("identity schema");
+                let store = PostgresMemoryStore::new(Arc::clone(&identities), pool.clone());
+                store.initialize_schema().await.expect("memory schema");
+
+                let leftover_person = PersonId::new();
+                let person_id = PersonId::new();
+                for id in [leftover_person, person_id] {
+                    query("INSERT INTO yunxi_persons (id) VALUES ($1)")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("person");
+                }
+                let now = Utc::now();
+                for index in 0..5 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                MemoryScope::Person(leftover_person),
+                                MemoryKind::Conversation,
+                                format!("leftover-{index} {}", Uuid::new_v4().simple()),
+                                now + Duration::seconds(10 + i64::from(index)),
+                            )
+                            .expect("valid draft")
+                            .with_importance(50)
+                            .expect("valid importance"),
+                        )
+                        .await
+                        .expect("leftover row");
+                }
+                let old = now - Duration::days(20);
+                let protected = store
+                    .remember(
+                        &MemoryDraft::new(
+                            MemoryScope::Person(person_id),
+                            MemoryKind::Profile,
+                            format!("standing-requirement {}", Uuid::new_v4().simple()),
+                            old,
+                        )
+                        .expect("valid draft")
+                        .with_importance(MEMORY_PROTECTED_IMPORTANCE)
+                        .expect("valid importance")
+                        .with_subject("别回我")
+                        .expect("valid subject"),
+                    )
+                    .await
+                    .expect("protected row");
+                let protected_id = protected.id();
+                for index in 0..4 {
+                    store
+                        .remember(
+                            &MemoryDraft::new(
+                                MemoryScope::Person(person_id),
+                                MemoryKind::Conversation,
+                                format!("chatter-{index} {}", Uuid::new_v4().simple()),
+                                now + Duration::seconds(i64::from(index)),
+                            )
+                            .expect("valid draft")
+                            .with_importance(40)
+                            .expect("valid importance"),
+                        )
+                        .await
+                        .expect("chatter");
+                }
+
+                let recency_rank: i64 = query_scalar(
+                    r#"
+                    SELECT retention_rank FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            ORDER BY occurred_at DESC, created_at DESC, id DESC
+                        ) AS retention_rank
+                        FROM yunxi_memories
+                    ) ranked
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(protected_id.into_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("recency rank of the protected row");
+                assert!(
+                    recency_rank > 1,
+                    "precondition: the protected row is not the newest"
+                );
+                let cap = usize::try_from(recency_rank - 1).unwrap_or(1);
+                store
+                    .cleanup_with_limits(now, 365, cap)
+                    .await
+                    .expect("capacity cleanup");
+
+                let protected_kept: i64 = query_scalar(
+                    "SELECT COUNT(*) FROM yunxi_memories WHERE id = $1 AND importance >= $2",
+                )
+                .bind(protected_id.into_uuid())
+                .bind(i16::from(MEMORY_PROTECTED_IMPORTANCE))
+                .fetch_one(&pool)
+                .await
+                .expect("count protected id");
+                assert_eq!(
+                    protected_kept, 1,
+                    "protected row must never be capacity-evicted \
+                     (recency-only rank {recency_rank} would fall past cap {cap})"
+                );
+
+                let remaining = store
+                    .recall(&MemoryQuery::new_truncating(
+                        MemoryScope::Person(person_id),
+                        "",
+                        32,
+                    ))
+                    .await
+                    .expect("recall after cap");
+                assert!(
+                    remaining.iter().any(|memory| memory.id() == protected_id),
+                    "recall must still see the protected row: {:?}",
+                    remaining
+                        .iter()
+                        .map(|memory| (memory.id(), memory.kind(), memory.importance()))
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    remaining
+                        .iter()
+                        .any(|memory| memory.importance() >= MEMORY_PROTECTED_IMPORTANCE),
+                    "protected band must survive a cap that newer chatter overflows"
+                );
+
+                for id in [person_id, leftover_person] {
+                    query("DELETE FROM yunxi_memories WHERE scope_id = $1")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("cleanup fixtures");
+                    query("DELETE FROM yunxi_persons WHERE id = $1")
+                        .bind(id.into_uuid())
+                        .execute(&pool)
+                        .await
+                        .expect("cleanup person");
+                }
             });
     }
 
@@ -2614,21 +2992,16 @@ mod tests {
             });
     }
 
-    /// 窄查询也必须拿满候选池——这是"背景管够"性质在数据库上的证明。
+    /// Narrow queries must not backfill the prompt with unrelated background.
     ///
-    /// 起因是一次真实测量：主路径改成传查询词之后，生产数据上三个真实查询的候选池
-    /// 分别只剩 9 / 15 / 2 条（基线 32）。查询词能带来**额外**的语义命中，但**不能**
-    /// 因此丢掉那批与查询词无关、却正是"她记得的关于这个人的事"的背景记忆。
-    ///
-    /// 造数据时刻意让"命中行"与"无关行"在词面上**完全不相交**：查询词是一个只出现在
-    /// 3 行里的 ASCII 标记（`needle-<hex>`），其余 17 行不含它。库里总共只有 20 行、
-    /// `limit = 32`，所以回退**必然**被触发：词面候选 3 条，剩下 17 条只能靠背景补满，
-    /// 断言"20 行全部退回"在没有回退时必然失败（只会退回 3 行）——这才是有判别力的写法。
-    /// （第一版用例让所有行都含同一个 token 子串、又播了 60 行，词面候选本来就是 60 条、
-    /// 够 32 条，回退根本没参与，禁用回退它照样绿，是个假保证。）
+    /// Phase 4 kills the old "fill to 32" behaviour that produced the
+    /// 「差一点」incident. A unique `needle-<hex>` token lives in 3 of 20 rows;
+    /// semantic ranking should return those 3 (or fewer), never the 17
+    /// disjoint background rows. The kill switch
+    /// (`semantic_retrieval_enabled = false`) still backfills.
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
-    fn narrow_query_still_fills_the_candidate_baseline() {
+    fn narrow_query_returns_only_the_matching_rows() {
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -2690,18 +3063,40 @@ mod tests {
                     .await
                     .expect("narrow query recall should succeed");
 
-                assert_eq!(
+                assert!(
+                    recalled.len() <= 3,
+                    "窄查询不得用背景行把提示词灌满（差一点事故）：got {} {:?}",
                     recalled.len(),
-                    20,
-                    "窄查询不能把候选池缩到低于基线（实测过的真实退化）：词面只命中 3 条，\
-                     其余 17 条必须由背景补满"
+                    recalled
+                        .iter()
+                        .map(yunxi_core::Memory::content)
+                        .collect::<Vec<_>>()
                 );
                 for id in &matched_ids {
                     assert!(
                         recalled.iter().any(|memory| memory.id() == *id),
-                        "真正与查询词相关的那几条必须在结果里"
+                        "真正与查询词相关的那几条必须在结果里：missing {id} in {:?}",
+                        recalled
+                            .iter()
+                            .map(|memory| (memory.id(), memory.content()))
+                            .collect::<Vec<_>>()
                     );
                 }
+                assert!(
+                    recalled
+                        .iter()
+                        .all(|memory| !memory.content().contains("unrelated background")),
+                    "不该夹带 background item：{:?}",
+                    recalled
+                        .iter()
+                        .map(yunxi_core::Memory::content)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    recalled.len(),
+                    matched_ids.len(),
+                    "只该留下命中行，不该夹带 background item"
+                );
 
                 // 收尾：删掉本用例的行，避免污染共享测试库。
                 for id in recalled.into_iter().map(|memory| memory.id()) {
@@ -3097,6 +3492,42 @@ mod tests {
     }
 
     #[test]
+    fn semantic_discovery_keeps_topic_runs_and_drops_yidian_bigrams() {
+        let (needle, terms) = recall_lexical_probe("差一点", false);
+        assert!(
+            needle.is_empty(),
+            "semantic path must not STRPOS the full query as a match-all skip"
+        );
+        assert!(
+            terms.iter().any(|term| term == "差一点"),
+            "whole chatter run must still be discoverable: {terms:?}"
+        );
+        assert!(
+            !terms.iter().any(|term| term == "一点" || term == "差一"),
+            "semantic discovery must not emit the production bigrams: {terms:?}"
+        );
+
+        let (legacy_needle, legacy_terms) = recall_lexical_probe("差一点", true);
+        assert_eq!(legacy_needle, "差一点");
+        assert!(
+            legacy_terms.iter().any(|term| term == "一点"),
+            "kill switch keeps the old bigram path: {legacy_terms:?}"
+        );
+
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let query = format!("风铃草 {run}");
+        let (_, planted) = recall_lexical_probe(&query, false);
+        assert!(
+            planted.iter().any(|term| term == "风铃草"),
+            "planted topic must enter the coverage branch: {planted:?}"
+        );
+        assert!(
+            planted.iter().any(|term| term == run),
+            "run marker must enter the coverage branch: {planted:?}"
+        );
+    }
+
+    #[test]
     fn lexical_matching_handles_cjk_without_whitespace_and_tags() {
         // 词面相关性是 Core 排序的一部分（legacy 侧的 `matches_text` 随兼容层一起退役）。
         let content = "用户喜欢爵士音乐";
@@ -3214,6 +3645,8 @@ mod tests {
                     query_text: "账本往返".to_owned(),
                     policy_version: "test@1".to_owned(),
                     pool_size: 9,
+                    cutoff_millis: 0,
+                    query_info_millis: 0,
                     records: vec![crate::yunxi::memory_recall_log::RecallRecord {
                         memory_id: memory.id().into_uuid(),
                         rank: 0,
@@ -3221,6 +3654,8 @@ mod tests {
                         semantic_millis: 930,
                         importance: 50,
                         freshness: 100,
+                        combined_millis: 0,
+                        injected: true,
                     }],
                 };
                 let written = crate::yunxi::memory_recall_log::append(&pool, &event)

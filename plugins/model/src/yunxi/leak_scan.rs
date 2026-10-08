@@ -229,15 +229,22 @@ mod tests {
         assert!(scan("   ").is_empty());
     }
 
-    /// 内部判断的口吻也走同一条路（复用的是事前那份实现）。
+    /// 同步扫描只认结构舞台指示；口吻类元叙述走 `plan()` 分类器。
     #[test]
-    fn internal_reasoning_phrases_are_reported_as_such() {
-        let leaks = scan("没有点到我，那我不接了");
+    fn stage_direction_only_is_reported_as_internal_reasoning() {
+        let leaks = scan("（先不接话）");
         assert!(
             leaks
                 .iter()
                 .any(|leak| leak.kind == LeakKind::ReasoningPhrase),
-            "内部判断口吻没被认出来：{leaks:?}"
+            "整段括号舞台指示应被扫到：{leaks:?}"
+        );
+        let phrases = scan("没有点到我，那我不接了");
+        assert!(
+            phrases
+                .iter()
+                .all(|leak| leak.kind != LeakKind::ReasoningPhrase),
+            "不得再用词表扫口吻：{phrases:?}"
         );
     }
 }

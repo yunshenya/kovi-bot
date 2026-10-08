@@ -50,6 +50,7 @@ use kovi::{Message, RuntimeBot};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use tracing::{error, info};
 
 static PRIVATE_MESSAGE_BATCHES: LazyLock<MessageCoalescer<i64>> = LazyLock::new(Default::default);
 
@@ -124,7 +125,7 @@ pub(crate) async fn private_message_event_after_ingress(
         // 所以 `#打给我` 的实现里虽然另有一道"通话授权名单"判据，那管的是"谁能打进来"，
         // 不是"谁能下命令"：两道判据语义不同、串起来用，长得像矛盾而已。
         // 真机 2026-09-12：名单里的非管理员发 `#打给我` 被静默，确认过这是期望行为。
-        println!("[INFO] 私聊未授权命令已静默 (用户: {})", user_id);
+        info!("私聊未授权命令已静默 (用户: {})", user_id);
         return;
     }
     if is_help_command(message) {
@@ -140,7 +141,7 @@ pub(crate) async fn private_message_event_after_ingress(
     }
     if let Some(command) = parse_agent_task_command(message) {
         if !is_main_admin(&bot, user_id) {
-            println!("[INFO] 私聊跨群任务命令未授权 (用户: {})", user_id);
+            info!("私聊跨群任务命令未授权 (用户: {})", user_id);
             return;
         }
         let stopped_for_cancel = if matches!(command, AgentTaskCommand::Cancel(_)) {
@@ -158,7 +159,7 @@ pub(crate) async fn private_message_event_after_ingress(
             AgentTaskCommand::Invalid => Ok(agent_tasks::task_command_help().to_string()),
         }
         .unwrap_or_else(|error| {
-            eprintln!("[ERROR] 处理私聊跨群任务命令失败: {}", error);
+            error!("处理私聊跨群任务命令失败: {}", error);
             "这次没能读取跨群问答任务，请稍后再试。".to_string()
         });
         if stopped_for_cancel {
@@ -173,7 +174,7 @@ pub(crate) async fn private_message_event_after_ingress(
     }
     if crate::model::gag_commands::parse_gag_command(message).is_some() {
         if !is_main_admin(&bot, user_id) {
-            println!("[INFO] 私聊账本命令未授权 (用户: {})", user_id);
+            info!("私聊账本命令未授权 (用户: {})", user_id);
             return;
         }
         if let Some(reply) =
@@ -196,7 +197,7 @@ pub(crate) async fn private_message_event_after_ingress(
         let report = crate::yunxi::mind_status_report()
             .await
             .unwrap_or_else(|error| {
-                eprintln!("[ERROR] 读取 Yunxi Mind 状态失败: {}", error);
+                error!("读取 Yunxi Mind 状态失败: {}", error);
                 "暂时读取不到 Yunxi Mind 状态，请稍后再试。".to_string()
             });
         send_private_direct_response(&bot, user_id, initial_admission, report).await;
@@ -206,7 +207,7 @@ pub(crate) async fn private_message_event_after_ingress(
         // Read-only World Model v4 observability: admin-only, counts/summary
         // only, never message content (v4 §155, §245).
         if !sender_is_admin {
-            println!("[INFO] 私聊世界模型命令未授权 (用户: {})", user_id);
+            info!("私聊世界模型命令未授权 (用户: {})", user_id);
             return;
         }
         if let Some(reply) = crate::model::world_commands::handle_world_command(message) {
@@ -256,7 +257,7 @@ pub(crate) async fn private_message_event_after_ingress(
         let report = crate::yunxi::stances_report()
             .await
             .unwrap_or_else(|error| {
-                eprintln!("[ERROR] 读取芸汐立场失败: {}", error);
+                error!("读取芸汐立场失败: {}", error);
                 "暂时读取不到她的立场，请稍后再试。".to_string()
             });
         send_private_direct_response(&bot, user_id, initial_admission, report).await;
@@ -302,7 +303,7 @@ pub(crate) async fn private_message_event_after_ingress(
             StickerCandidateCommand::List => match pending_candidates(None, 20).await {
                 Ok(candidates) => format_candidate_list(&candidates),
                 Err(error) => {
-                    eprintln!("[ERROR] 读取私聊表情包候选失败: {}", error);
+                    error!("读取私聊表情包候选失败: {}", error);
                     "暂时读取不到待确认表情候选，请稍后再试。".to_string()
                 }
             },
@@ -313,7 +314,7 @@ pub(crate) async fn private_message_event_after_ingress(
                 Ok(true) => format!("已确认候选 {}，以后这个表情表示“{}”。", candidate_id, label),
                 Ok(false) => "找不到这个待确认候选，可能已经处理过。".to_string(),
                 Err(error) => {
-                    eprintln!("[ERROR] 确认私聊表情包候选失败: {}", error);
+                    error!("确认私聊表情包候选失败: {}", error);
                     "这次没能确认这个表情候选，请稍后再试。".to_string()
                 }
             },
@@ -322,7 +323,7 @@ pub(crate) async fn private_message_event_after_ingress(
                     Ok(true) => format!("已驳回候选 {}，近期不会重复提醒。", candidate_id),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 驳回私聊表情包候选失败: {}", error);
+                        error!("驳回私聊表情包候选失败: {}", error);
                         "这次没能驳回这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -332,7 +333,7 @@ pub(crate) async fn private_message_event_after_ingress(
                     Ok(true) => format!("已忽略候选 {}，{} 天内不会重复提醒。", candidate_id, days),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 忽略私聊表情包候选失败: {}", error);
+                        error!("忽略私聊表情包候选失败: {}", error);
                         "这次没能忽略这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -373,7 +374,7 @@ pub(crate) async fn private_message_event_after_ingress(
         _ => {}
     }
     if should_suppress(InboundScope::Private(user_id), sender_is_admin).await {
-        println!("[INFO] 私聊入站流量已抑制 (用户: {})", user_id);
+        info!("私聊入站流量已抑制 (用户: {})", user_id);
         return;
     }
     if is_recent_bot_message(reply_scope, event.message_id).await {
@@ -416,7 +417,7 @@ pub(crate) async fn private_message_event_after_ingress(
                         .await;
                     }
                     Err(error) => {
-                        eprintln!("[ERROR] 私聊保存表情包记忆失败: {}", error);
+                        error!("私聊保存表情包记忆失败: {}", error);
                         send_private_direct_response(
                             &bot,
                             user_id,
@@ -437,7 +438,7 @@ pub(crate) async fn private_message_event_after_ingress(
                 .await;
             }
             Err(error) => {
-                eprintln!("[ERROR] 私聊读取被引用表情失败: {}", error);
+                error!("私聊读取被引用表情失败: {}", error);
                 send_private_direct_response(
                     &bot,
                     user_id,
@@ -457,14 +458,14 @@ pub(crate) async fn private_message_event_after_ingress(
     let labels = match known_labels(&stickers, sticker_scope).await {
         Ok(labels) => labels,
         Err(error) => {
-            eprintln!("[ERROR] 私聊读取表情包记忆失败: {}", error);
+            error!("私聊读取表情包记忆失败: {}", error);
             Vec::new()
         }
     };
     let quoted = match quoted_message_context(&event.message, &bot, sticker_scope).await {
         Ok(quoted) => quoted,
         Err(error) => {
-            eprintln!("[ERROR] 私聊读取引用消息失败: {}", error);
+            error!("私聊读取引用消息失败: {}", error);
             None
         }
     };
@@ -567,7 +568,7 @@ pub(crate) async fn private_message_event_after_ingress(
         match has_usage(&stickers, sticker_scope).await {
             Ok(used) => used,
             Err(error) => {
-                eprintln!("[ERROR] 私聊读取表情包使用记录失败: {}", error);
+                error!("私聊读取表情包使用记录失败: {}", error);
                 false
             }
         }
@@ -711,6 +712,14 @@ pub(crate) async fn private_message_event_after_ingress(
         None,
         understanding.interpretation(),
     );
+    if understanding.future_event {
+        let label = understanding.future_event_label.as_str();
+        crate::yunxi::world_model::note_future_event(
+            crate::yunxi::world_model::ShadowScope::Direct(user_id).conversation_id(),
+            crate::yunxi::world_model::ShadowScope::Person(user_id).person_id(),
+            (!label.is_empty()).then_some(label),
+        );
+    }
     let asks_for_silence = plain_text && (understanding.wants_no_reply || understanding.wants_stop);
     if asks_for_silence {
         stop_private_reply(user_id, ingress).await;
@@ -729,7 +738,7 @@ pub(crate) async fn private_message_event_after_ingress(
             Some(yunxi_core::TurnResponseDecision::Ignore | yunxi_core::TurnResponseDecision::Wait)
         )
     {
-        println!("[INFO] TurnGate 门控：私聊批次保持沉默 (用户: {})", user_id);
+        info!("TurnGate 门控：私聊批次保持沉默 (用户: {})", user_id);
         return;
     }
     let selected_recent_images = if images.is_empty() {
@@ -760,7 +769,7 @@ pub(crate) async fn private_message_event_after_ingress(
         && model_message.trim().is_empty()
         && (!images.is_empty() || !stickers.is_empty())
     {
-        println!("[INFO] 收到私聊纯图片状态，保持静默 (用户: {})", user_id);
+        info!("收到私聊纯图片状态，保持静默 (用户: {})", user_id);
         return;
     }
     let model_message = if !selected_recent_images.is_empty() {
@@ -856,7 +865,7 @@ pub(crate) async fn private_message_event_after_ingress(
         )
         .await
     {
-        eprintln!("[ERROR] 私聊保存表情包使用记录失败: {}", error);
+        error!("私聊保存表情包使用记录失败: {}", error);
     }
     let Some(admission) =
         admit_understood_private_turn(initial_admission, &understanding, message.trim().is_empty())
@@ -1643,7 +1652,7 @@ async fn drain_pending_private_messages(
         drained += 1;
         guard.note_progress();
 
-        println!("[INFO] 私聊开始处理排队消息 (用户: {})", user_id);
+        info!("私聊开始处理排队消息 (用户: {})", user_id);
         // 回合观测：与群聊同一套（步骤台账 + 影子判定），原因见 `waiting_room` 模块头。
         let watch = waiting_room::TurnWatch::observe(
             scope,

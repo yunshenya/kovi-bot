@@ -159,7 +159,11 @@ addressed_reply_rate_limit = 30
 database_acquire_timeout_secs = 10
 # 池上限保持 5（代码默认）。要调大之前先确认整机内存余量，见上面那条报告。
 database_pool_max_connections = 5
-max_entries = 1000
+# 失控保护，不是管理手段。代码默认 50000。曾经写成 1000 时，容量淘汰会把
+# 还活着的对话记忆按条数砍掉——去留应由保留期 + 重要度保护线决定，这个数字
+# 只在病态增长时兜底。容量淘汰按 importance DESC，且不删除 importance ≥ 70
+# 的保护档。
+max_entries = 50000
 retention_days = 30
 episode_retention_days = 365
 episode_max_per_scope = 128
@@ -177,6 +181,22 @@ autonomous_query_enabled = true
 autonomous_query_max_rounds = 2
 autonomous_query_max_results = 8
 autonomous_query_max_days = 3650
+semantic_retrieval_enabled = true
+retrieval_min_score_millis = 350
+retrieval_short_query_min_score_millis = 550
+retrieval_total_budget = 8
+retrieval_token_budget_chars = 1600
+retrieval_per_source_budget = 4
+retrieval_mmr_lambda_millis = 700
+retrieval_near_duplicate_jaccard_millis = 800
+retrieval_near_duplicate_cosine_millis = 950
+retrieval_window_turns = 6
+retrieval_uninformative_char_ceiling = 6
+# 丢掉她自己刚刚发出去的会话行，避免几秒后把刚说错的话再召回顶格。
+exclude_own_outgoing_secs = 300
+# 召回账本：过线候选 ∪ 综合分最高的 N 行，再截到硬上限。评估仍看得到近失。
+recall_ledger_top_n = 16
+recall_ledger_max_rows = 48
 
 [mind]
 # Mind v2 participates in normal Core decisions by default.
@@ -308,6 +328,11 @@ natural_drift_check_secs = 1800
 # 那条相处证据判定同量级）。写成 false 即回到原状：那些回合不再更新情绪/兴趣/
 # 关系等级，相处证据只剩群聊那一路。
 core_owned_enabled = true
+turn_confidence_gate_enabled = true
+min_understanding_confidence = 0.55
+uncaptioned_blocks_unaddressed = true
+silence_override_gate_enabled = true
+silence_override_min_confidence = 0.7
 # 这次后台理解的预算（秒）。超时就放弃这一条的读数（只记一行 warn，不影响回复）。
 #
 # **按自己那台模型的延迟调**：它是"预算 vs 模型延迟"的取舍，而延迟在不同部署上差
@@ -425,6 +450,21 @@ provider = "intrinsic"
 mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
+captioning = "auto"
+captioning_profile = "auto"
+captioning_lazy = false
+captioning_timeout_ms = 20000
+captioning_daily_cap = 200
+captioning_rate_per_minute = 8
+captioning_queue_size = 16
+captioning_max_images = 4
+captioning_window_images = 8
+captioning_max_chars = 80
+captioning_max_pixels = 1000000
+forward_expand_enabled = true
+forward_expand_timeout_ms = 1500
+forward_expand_max_nodes = 8
+forward_expand_max_chars = 800
 
 [admin]
 enabled = true
@@ -478,3 +518,80 @@ warm_recovery_count = 2
 # 写成 false 即"只看不动"：只记账、只打影子日志（`[GROUP_COOLING] shadow=true
 # group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
 group_cooling_enabled = true
+
+# 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。
+#
+# 张力 0.6 的硬静默大约要 31 条高置信不友好才到。这两条曲线让 0.15~0.6
+# 之间就开始少插话、少接续，被 @ / 被引用仍然照回。min_scale 不是 0：
+# 留一条回暖的抽样缝，不把"有点别扭"做成闭嘴。
+# 对方明确让她别回（quiet commitment）仍是硬闸，不受这条曲线影响。
+interjection_tension_start = 0.15
+interjection_tension_end = 0.6
+interjection_tension_min_scale = 0.25
+interjection_cooling_start = 0.2
+interjection_cooling_end = 0.6
+interjection_cooling_min_scale = 0.25
+
+# 对方明确让她别回 / 先别说话：写成行为记忆里的 boundary（+ 她认下的 promise），
+# 开口闸同步查询。默认开。acknowledge_once = true 时，提出请求的那一轮最多回
+# 一句模型生成的确认，随后对该人（或全群）静默，直到过期或对方明确再把她叫回来。
+quiet_commitment_enabled = true
+quiet_commitment_default_secs = 14400
+quiet_commitment_max_secs = 86400
+quiet_commitment_acknowledge_once = true
+# Same-turn overlay: a short model classification before the speak gate.
+# Timeout / error fail open (none). Async relation-evidence still confirms later.
+quiet_commitment_judge_enabled = true
+quiet_commitment_judge_profile = "fast"
+quiet_commitment_judge_timeout_ms = 1500
+quiet_commitment_judge_min_confidence = 0.7
+
+# 未完话题：考试、出行、生病、没答上的问题、被打断的故事。模型抽取，到期后
+# 用自己的话跟进。关掉 = 不再抽取、不再主动提起；库里已有的条目仍可进提示词。
+open_thread_enabled = true
+open_thread_min_confidence = 0.7
+open_thread_max_per_person = 3
+open_thread_max_total = 24
+open_thread_default_ttl_days = 14
+open_thread_min_relationship_level = 1
+
+[feeling]
+# 对人 / 对群气氛的持续感受：温暖、受伤、别扭、想念。只调开口门槛，不硬静默。
+# enabled = false 是总开关：不再写入、不再改插话/主动概率。
+# 抽取叠在现有 8s 投递后 JSON 调用上，不另开一轮；与未完话题共用同一份输出预算。
+enabled = true
+half_life_secs = 259200
+min_confidence = 0.6
+intensity_floor = 0.05
+speak_min_scale = 0.75
+speak_max_scale = 1.12
+proactive_min_scale = 0.70
+proactive_max_scale = 1.15
+warmth_speak_gain = 0.10
+hurt_speak_penalty = 0.18
+annoyance_speak_penalty = 0.14
+awkwardness_speak_penalty = 0.16
+warmth_proactive_gain = 0.06
+hurt_proactive_penalty = 0.20
+missing_proactive_gain = 0.12
+
+[episode]
+# 和某个人 / 某个群的共同经历时间线。不进开口闸。
+# 不在每轮投递后抽取：在一段对话自然结束（默认空闲 10 分钟）或一轮聊满时
+# 才另开一次 8s / 280 token 的模型调用。不要和长期记忆 / Mind 情节表混用。
+# enabled = false 是总开关：不再巩固、不再注入、不再做纪念日回调。
+# callback_enabled 默认关：纪念日主动开口必须显式打开，且仍过所有现有闸。
+enabled = true
+min_confidence = 0.7
+max_per_person = 8
+max_total = 48
+hydrate_limit = 3
+half_life_secs = 7776000
+salience_floor = 0.08
+protected_salience = 0.7
+idle_gap_secs = 600
+min_burst_turns = 2
+max_burst_turns = 24
+callback_enabled = false
+callback_min_salience = 0.8
+callback_min_relationship_level = 3

@@ -141,7 +141,7 @@ while IFS= read -r name; do
   # 范围守卫：门禁都在 model crate 里。出现别的包的名字时不要猜，直接报错——
   # 那是"脚本该扩展了"，不是"门禁写错了"。
   case "$name" in
-    admin::*|agent_runs::*|agent_runtime::*|agent_tasks::*|health_check::*|image_security::*|memories::*|memory::*|model::*|mood_system::*|proactive_chat::*|qq_call::*|redis_store::*|reminders::*|sticker_library::*|sticker_memory::*|topic_generator::*|yunxi::*|redis_runtime_store_round_trips_through_the_black_box_api) ;;
+    admin::*|agent_runs::*|agent_runtime::*|agent_tasks::*|health_check::*|image_security::*|memories::*|memory::*|model::*|mood_system::*|proactive_chat::*|qq_call::*|redis_store::*|reminders::*|sticker_library::*|sticker_memory::*|topic_generator::*|yunxi::*|redis_runtime_store_round_trips_through_the_black_box_api|plugin_tracing_init_survives_an_existing_log_logger) ;;
     *)
       echo "错误: 门禁 \"$name\" 不在本脚本已知的 model crate 命名空间里。" >&2
       echo "      若它确实属于 model：把前缀加进上面的 case；若属于别的 crate：脚本要扩展。" >&2
@@ -152,6 +152,8 @@ while IFS= read -r name; do
   # 黑盒测试住在独立 test target 里，不在 --lib。
   if [ "$name" = "redis_runtime_store_round_trips_through_the_black_box_api" ]; then
     target_opts=(--test boundary_integration --features integration-tests)
+  elif [ "$name" = "plugin_tracing_init_survives_an_existing_log_logger" ]; then
+    target_opts=(--test tracing_init)
   else
     target_opts=(--lib)
   fi

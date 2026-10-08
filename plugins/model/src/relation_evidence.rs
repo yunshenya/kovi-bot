@@ -22,11 +22,12 @@ use crate::model::semantic::{crosses_reply_or_tool_protocol, internal_judgement_
 use crate::model::utils::params_model_without_reply_guidance;
 use crate::model::{BotMemory, Roles};
 use kovi::tokio::time::{Duration, timeout};
+use tracing::warn;
 
 /// 单次判定的超时。宁可这次没有证据，也不让后台任务堆积。
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(8);
 /// 判定回包很短（一个 JSON 对象），给足余量但不给模型写长文的机会。
-const MAX_OUTPUT_TOKENS: u32 = 160;
+const MAX_OUTPUT_TOKENS: u32 = 220;
 /// 送入判定的正文上限：这是判据的输入，不是记忆，截断即可。
 const MAX_INPUT_CHARS: usize = 400;
 
@@ -87,6 +88,12 @@ pub(crate) struct RelationJudgement {
     pub(crate) confidence: f32,
     /// 只在她"刚插过话还没人接"的窗口里有意义：这条消息是不是在否定那次开口。
     pub(crate) push_out: bool,
+    /// Directed request that she stop replying. None = this judgement is not
+    /// about quieting; the speak gate does not treat Unfriendly alone as quiet.
+    pub(crate) quiet_request: Option<crate::quiet_commitment::QuietRequest>,
+    /// Clear re-engagement: a new direct question or an explicit invitation to
+    /// talk again. Complaints that she did not go quiet are not a release.
+    pub(crate) quiet_release: bool,
 }
 
 impl RelationJudgement {
@@ -130,6 +137,14 @@ pub(crate) fn should_judge_private(text: &str, enabled: bool) -> bool {
 }
 
 #[derive(serde::Deserialize)]
+struct RawQuietRequest {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    duration_secs: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
 struct RawJudgement {
     #[serde(default)]
     tone: String,
@@ -139,6 +154,10 @@ struct RawJudgement {
     confidence: f32,
     #[serde(default)]
     push_out: bool,
+    #[serde(default)]
+    quiet_request: Option<RawQuietRequest>,
+    #[serde(default)]
+    quiet_release: bool,
 }
 
 /// 解析判定回包。任何不合规的输入都返回 `None`（= 这次没有证据）。
@@ -156,11 +175,16 @@ fn parse_judgement(content: &str) -> Option<RelationJudgement> {
         "warm" => RelationEvidence::Warm,
         _ => RelationEvidence::Neutral,
     };
+    let quiet_request = raw.quiet_request.and_then(|request| {
+        crate::quiet_commitment::parse_model_quiet_request(&request.scope, request.duration_secs)
+    });
     Some(RelationJudgement {
         evidence,
         strength: raw.strength.clamp(0.0, 1.0),
         confidence: raw.confidence.clamp(0.0, 1.0),
         push_out: raw.push_out,
+        quiet_request,
+        quiet_release: raw.quiet_release,
     })
 }
 
@@ -183,11 +207,15 @@ fn prompt(question: EvidenceQuestion, sender_label: &str, text: &str) -> String 
          - neutral：其余都是这一档。被点名提问、玩笑式互怼但明显无恶意、转述别人的话、\
            引用她自己的话来讨论，都算中性。\n\
          只输出一个合法 JSON 对象，不要 Markdown、不要解释、不要任何回复或工具协议：\n\
-         {{\"tone\": \"unfriendly|warm|neutral\", \"strength\": 0.0, \"confidence\": 0.0, \"push_out\": false}}\n\
+         {{\"tone\": \"unfriendly|warm|neutral\", \"strength\": 0.0, \"confidence\": 0.0, \"push_out\": false, \"quiet_request\": null, \"quiet_release\": false}}\n\
          - strength：0~1，这句话有多强烈（\"滚\"很强；\"你是不是有点烦\"较弱）。\n\
          - confidence：0~1，你有多确定。不确定就调低——宿主会按阈值忽略低置信判定。\n\
          - push_out：只有在上面给了「她刚插过话没人接」这个前情时才有意义；\n\
-           是「在赶她走/否定她这次开口」（谁问你了、别插嘴、没人理你这类意思）填 true。\n\n\
+           是「在赶她走/否定她这次开口」（谁问你了、别插嘴、没人理你这类意思）填 true。\n\
+         - quiet_request：对方要她停止回复/安静/别再理某人时填写 {{\"scope\":\"self|group\",\"duration_secs\":null或秒数}}；否则 null。\n\
+           self = 别再回这个说话人；group = 这个群先别说话。不是辱骂就自动 quiet。\n\
+         - quiet_release：仅当对方明确请她再开口（新的直接提问、或说可以再说话）时 true。\n\
+           「不是让你别回复我了吗」这类抱怨不是 release。\n\n\
          说话人：{sender_label}\n消息：{text}"
     )
 }
@@ -265,6 +293,7 @@ pub(crate) fn spawn_private_judgement(user_id: i64, input: EvidenceInput<'_>) {
             return;
         };
         record_personal_evidence(user_id, judgement).await;
+        apply_quiet_side_channel(None, user_id, judgement).await;
     });
 }
 
@@ -284,6 +313,7 @@ pub(crate) fn spawn_judgement(group_id: i64, user_id: i64, input: EvidenceInput<
             EvidenceQuestion::TowardHer => {
                 record_personal_evidence(user_id, judgement).await;
                 record_group_evidence(group_id, user_id, judgement).await;
+                apply_quiet_side_channel(Some(group_id), user_id, judgement).await;
             }
             EvidenceQuestion::NegatingInterjection => {
                 if judgement.push_out && judgement.confidence >= MIN_CONFIDENCE {
@@ -292,6 +322,21 @@ pub(crate) fn spawn_judgement(group_id: i64, user_id: i64, input: EvidenceInput<
             }
         }
     });
+}
+
+async fn apply_quiet_side_channel(
+    group_id: Option<i64>,
+    user_id: i64,
+    judgement: RelationJudgement,
+) {
+    crate::quiet_commitment::apply_judged_signals(
+        group_id,
+        user_id,
+        judgement.quiet_request,
+        judgement.quiet_release,
+        judgement.confidence,
+    )
+    .await;
 }
 
 /// 个人级：折进 `relation.tension`。刻度与模型 mood 那条通道共用
@@ -306,13 +351,13 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         return;
     };
     let Some(identity_store) = crate::yunxi::identity_store() else {
-        eprintln!("[WARN] 相处证据跳过：身份存储不可用 (用户: {user_id})");
+        warn!("相处证据跳过：身份存储不可用 (用户: {user_id})");
         return;
     };
     let targets = match identity_store.qq_person_domain_targets(user_id).await {
         Ok(targets) => targets,
         Err(error) => {
-            eprintln!("[WARN] 相处证据读取身份映射失败 (用户: {user_id}): {error}");
+            warn!("相处证据读取身份映射失败 (用户: {user_id}): {error}");
             return;
         }
     };
@@ -323,7 +368,7 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         return;
     };
     let Some(relations) = crate::yunxi::relation_store() else {
-        eprintln!("[WARN] 相处证据跳过：关系存储不可用 (用户: {user_id})");
+        warn!("相处证据跳过：关系存储不可用 (用户: {user_id})");
         return;
     };
     match relations
@@ -342,7 +387,7 @@ async fn record_personal_evidence(user_id: i64, judgement: RelationJudgement) {
         Ok(None) => println!(
             "[RELATION] 相处证据跳过：该 person 还没有关系行 user={user_id} person={person_id} strength={strength:+.2}"
         ),
-        Err(error) => eprintln!("[WARN] 相处证据写入关系失败 (用户: {}): {}", user_id, error),
+        Err(error) => warn!("相处证据写入关系失败 (用户: {}): {}", user_id, error),
     }
 }
 
@@ -359,7 +404,7 @@ async fn record_group_evidence(group_id: i64, user_id: i64, judgement: RelationJ
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 群级降温证据写入失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("群级降温证据写入失败 (群组: {group_id}): {error}"),
     }
 }
 
@@ -376,7 +421,7 @@ async fn record_group_ambient_push_out(group_id: i64, user_id: i64) {
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 群级降温证据写入失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("群级降温证据写入失败 (群组: {group_id}): {error}"),
     }
 }
 
@@ -494,6 +539,8 @@ mod tests {
         assert_eq!(parsed.evidence, RelationEvidence::Unfriendly);
         assert_eq!(parsed.strength, 1.0, "越界的强度要收口");
         assert!(parsed.push_out);
+        assert!(parsed.quiet_request.is_none());
+        assert!(!parsed.quiet_release);
 
         // 不认识的 tone 落到中性，而不是猜一个更严重的档位。
         let unknown = parse_judgement(r#"{"tone":"hostile","strength":1,"confidence":1}"#)
@@ -504,6 +551,21 @@ mod tests {
         assert!(parse_judgement(r#"{"tone":"warm","strength":null,"confidence":0.9}"#).is_none());
         assert!(parse_judgement("模型说：不友好").is_none());
         assert!(parse_judgement(r#"[[REPLY_ACTION]]{"tone":"warm"}"#).is_none());
+
+        let quiet = parse_judgement(
+            r#"{"tone":"unfriendly","strength":0.8,"confidence":0.9,"quiet_request":{"scope":"self","duration_secs":3600},"quiet_release":false}"#,
+        )
+        .expect("quiet_request JSON should parse");
+        assert_eq!(
+            quiet.quiet_request.map(|item| item.scope),
+            Some(yunxi_core::QuietScopeKind::Person)
+        );
+        let complaint = parse_judgement(
+            r#"{"tone":"unfriendly","strength":0.7,"confidence":0.9,"quiet_request":null,"quiet_release":false}"#,
+        )
+        .expect("complaint JSON should parse");
+        assert!(complaint.quiet_request.is_none());
+        assert!(!complaint.quiet_release);
     }
 
     #[test]

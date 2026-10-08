@@ -104,6 +104,25 @@ pub(crate) struct MessageUnderstanding {
     pub(crate) reminder_request: bool,
     /// 用户是否明确要求持续轮询一个公开 URL 直到条件满足（`agent.run.create`）。
     pub(crate) agent_run_request: bool,
+    /// 本轮是否需要打开受控工具通道（查询、提醒、长期要求、目标、外呼、撤回/@/引用等）。
+    ///
+    /// 失败/未知必须是 false：把闲聊推进工具轮会多一次 Strong 调用，还会把有副作用
+    /// 的工具挂进模型上下文。
+    pub(crate) tool_request: bool,
+    /// 「以后叫我 X / 别在群里提真名」这类要写入长期记忆的要求。
+    pub(crate) standing_requirement: bool,
+    /// 明确建立、跟踪或取消一条 durable goal。
+    pub(crate) durable_goal: bool,
+    /// 现在把电话打给**说话人自己**。
+    pub(crate) call_to_speaker: bool,
+    /// 撤回 / @ / 引用等结构化消息动作（不是讨论这些功能怎么用）。
+    pub(crate) reply_action_request: bool,
+    /// 这句话是不是问句。标点 `?`/`？` 仍是结构信号；无标点的问句走这一格。
+    pub(crate) has_question: bool,
+    /// 用户在谈一件有时间线索的将来安排（面试/考试等）。失败默认 false。
+    pub(crate) future_event: bool,
+    /// 将来安排的短标签；`future_event` 为 false 时为空。
+    pub(crate) future_event_label: String,
     pub(crate) image_intent: SemanticImageIntent,
     pub(crate) image_reference: ImageReferenceIntent,
     pub(crate) conversation_relevant: bool,
@@ -131,6 +150,14 @@ impl Default for MessageUnderstanding {
             cross_group_followup_request: false,
             reminder_request: false,
             agent_run_request: false,
+            tool_request: false,
+            standing_requirement: false,
+            durable_goal: false,
+            call_to_speaker: false,
+            reply_action_request: false,
+            has_question: false,
+            future_event: false,
+            future_event_label: String::new(),
             image_intent: SemanticImageIntent::Social,
             image_reference: ImageReferenceIntent::None,
             conversation_relevant: false,
@@ -190,6 +217,7 @@ impl MessageUnderstanding {
     /// （`bridge.rs` 的 `inbound_interpretation`），理解层手上没有更强的依据，
     /// 在这里编一个只会更坏——真正知道对象的是那一层，它已经交过了。
     pub(crate) fn interpretation(&self) -> InterpretedMessage {
+        let _ = self.has_question;
         InterpretedMessage::new(
             self.speech_act,
             InterpretationTarget::Unspecified,
@@ -211,6 +239,22 @@ impl MessageUnderstanding {
             || ((!request.message.trim().is_empty())
                 && request.has_recent_images
                 && self.image_reference != ImageReferenceIntent::None)
+    }
+
+    /// 这一轮要不要把受控工具清单交给模型。
+    ///
+    /// 分项布尔任意一项为真都算；分类器也可以只填 `tool_request`。解析失败时
+    /// 全部默认 false，调用方必须把这当成「不开工具」，不能再去扫词表。
+    pub(crate) fn needs_tool_protocol(&self) -> bool {
+        self.tool_request
+            || self.standing_requirement
+            || self.durable_goal
+            || self.call_to_speaker
+            || self.reply_action_request
+            || self.reminder_request
+            || self.agent_run_request
+            || self.cross_group_message_request
+            || self.cross_group_followup_request
     }
 
     pub(crate) fn memory_importance(&self) -> u8 {
@@ -270,6 +314,14 @@ struct RawUnderstanding {
     cross_group_followup_request: bool,
     reminder_request: bool,
     agent_run_request: bool,
+    tool_request: bool,
+    standing_requirement: bool,
+    durable_goal: bool,
+    call_to_speaker: bool,
+    reply_action_request: bool,
+    has_question: bool,
+    future_event: bool,
+    future_event_label: String,
     image_intent: String,
     image_reference: String,
     conversation_relevant: bool,
@@ -305,6 +357,14 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
   "cross_group_followup_request": false,
   "reminder_request": false,
   "agent_run_request": false,
+  "tool_request": false,
+  "standing_requirement": false,
+  "durable_goal": false,
+  "call_to_speaker": false,
+  "reply_action_request": false,
+  "has_question": false,
+  "future_event": false,
+  "future_event_label": "",
   "image_intent": "social|conversational|understand",
   "image_reference": "none|recent|described",
   "conversation_relevant": false,
@@ -331,6 +391,14 @@ pub(crate) async fn understand(request: UnderstandingRequest) -> MessageUndersta
 - cross_group_followup_request：用户是否明确要求芸汐去另一个群提问、调查或征集意见。‘去群里问一下谁今晚有空’这类提问本身就默认需要等一小段时间收集并回报，不必额外出现‘告诉我结果’；只要求发一条通知、转述或立即发言时为 false。若为 true，cross_group_message_request 也必须为 true。
 - reminder_request：用户是否明确要求芸汐在将来某个时间点做一件事或提醒他（"提醒我明天下午三点半开会""十分钟后叫我""每天早上发我天气"）。只有明确的创建请求才为 true；询问提醒功能怎么用、讨论实现方式、假设句、引用或转述别人的话、取消已有的提醒、以及时间已经过去的表达都为 false。要求持续轮询公开链接属于 agent_run_request，此时本字段为 false。
 - agent_run_request：用户是否明确要求每隔一段时间请求或监控一个公开 URL（链接、接口、网页），满足条件后再通知他。只有明确的持续监测请求才为 true；询问功能、查看或取消已有任务、只要求查询一次、没有指出 URL 目标或没有说清停止条件时为 false。若为 true，reminder_request 必须为 false。
+- tool_request：用户是否在请芸汐**现在**做一件需要工具的事（查天气/搜索/现在几点、设提醒、记住长期称呼或隐私规则、建立或取消目标、打电话给说话人、撤回/引用/@ 某条消息、去另一个群发言）。讨论功能怎么用、举例、否定（「不要查天气」）、假设、转述、普通闲聊都是 false。拿不准就 false——误开工具通道比漏开更贵。
+- standing_requirement：是否在立一条**以后一直如此**的要求（「以后叫我小明」「别在群里叫我真名」）。「我叫小明」这种陈述是 false。
+- durable_goal：是否在明确建立、跟踪或取消一条长期目标。「我的目标是毕业」这种陈述、以及「怎么创建目标」是 false。
+- call_to_speaker：是否要芸汐**现在把电话打给正在说话的人**。「你会打电话吗」「不要打给我」「打电话给我妈」都是 false。
+- reply_action_request：是否要芸汐对一条消息做撤回 / @ / 引用。讨论这些功能怎么用是 false。
+- has_question：这句话是不是在提问。没有问号也可以是 true；陈述句是 false。
+- future_event：是不是在谈一件**将来会发生**的具体安排（明天面试、下周考试）。已经发生的、没有时间线索的是 false。
+- future_event_label：future_event 为 true 时填很短的标签（如「面试安排」），否则留空。
 - image_intent：图片只是社交表达、结合文字自然回应，还是需要真正查看图片内容。
 - image_reference：当前文字是否在回指之前发过的图片。recent 表示“那张图/刚才的截图”等泛指，described 表示“有猫的那张/带红色按钮的截图”等按内容寻找；没有回指时填 none。
   当前消息已直接附图或明确引用图片时，优先理解当前图片；只有没有当前图片时，才按历史图片指代寻找。
@@ -429,6 +497,20 @@ fn parse_understanding(content: &str, request: &UnderstandingRequest) -> Message
         // agent.run.create，免得模型被要求在同轮里建两份东西。
         reminder_request: raw.reminder_request && !raw.agent_run_request,
         agent_run_request: raw.agent_run_request,
+        tool_request: raw.tool_request,
+        standing_requirement: raw.standing_requirement,
+        durable_goal: raw.durable_goal,
+        call_to_speaker: raw.call_to_speaker,
+        reply_action_request: raw.reply_action_request,
+        has_question: raw.has_question
+            || request.message.contains('?')
+            || request.message.contains('？'),
+        future_event: raw.future_event,
+        future_event_label: if raw.future_event {
+            truncate(raw.future_event_label.trim(), MAX_LIST_ITEM_CHARS)
+        } else {
+            String::new()
+        },
         image_intent: normalize_image_intent(&raw.image_intent),
         image_reference: normalize_image_reference(&raw.image_reference),
         conversation_relevant: raw.conversation_relevant,
@@ -743,5 +825,115 @@ mod tests {
         }
         .interaction_cues();
         assert_eq!(uncertain.sentiment_confidence, 0.0);
+    }
+
+    #[test]
+    fn tool_gating_comes_from_model_output_instead_of_phrases() {
+        let request = UnderstandingRequest::text("以后叫我小明吧", "private_chat");
+        let standing = parse_understanding(
+            r#"{"standing_requirement":true,"tool_request":true}"#,
+            &request,
+        );
+        assert!(standing.standing_requirement);
+        assert!(standing.needs_tool_protocol());
+
+        let goal = parse_understanding(
+            r#"{"durable_goal":true}"#,
+            &UnderstandingRequest::text("请建立一个目标：月底前把论文写完", "private_chat"),
+        );
+        assert!(goal.durable_goal);
+        assert!(goal.needs_tool_protocol());
+
+        let call = parse_understanding(
+            r#"{"call_to_speaker":true}"#,
+            &UnderstandingRequest::text("给我打个电话", "private_chat"),
+        );
+        assert!(call.call_to_speaker);
+        assert!(call.needs_tool_protocol());
+
+        let action = parse_understanding(
+            r#"{"reply_action_request":true}"#,
+            &UnderstandingRequest::text("撤回你刚刚发的消息", "group_chat"),
+        );
+        assert!(action.reply_action_request);
+        assert!(action.needs_tool_protocol());
+
+        // 正文里有那些词也不算：分类器没点头就是中性，绝不回退词表。
+        let prose = parse_understanding("以后叫我小明吧", &request);
+        assert!(!prose.needs_tool_protocol());
+        assert!(!prose.standing_requirement);
+        let malformed = parse_understanding("不是 JSON", &request);
+        assert!(!malformed.needs_tool_protocol());
+        assert!(!malformed.reminder_request);
+        assert!(!malformed.tool_request);
+
+        let future = parse_understanding(
+            r#"{"future_event":true,"future_event_label":"面试安排","has_question":true}"#,
+            &UnderstandingRequest::text("明天面试你帮我看看", "private_chat"),
+        );
+        assert!(future.future_event);
+        assert_eq!(future.future_event_label, "面试安排");
+        assert!(future.has_question);
+        let no_future = parse_understanding("{}", &request);
+        assert!(!no_future.future_event);
+        assert!(no_future.future_event_label.is_empty());
+        assert!(!no_future.has_question);
+    }
+
+    #[test]
+    fn discussion_and_negation_do_not_open_tools_from_defaults() {
+        for raw in [
+            r#"{}"#,
+            r#"{"tool_request":false,"standing_requirement":false}"#,
+            "搜索功能怎么用？",
+        ] {
+            let understood = parse_understanding(
+                raw,
+                &UnderstandingRequest::text("搜索功能怎么用？", "private_chat"),
+            );
+            assert!(
+                !understood.needs_tool_protocol(),
+                "fail-soft must stay off the tool channel: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn understand_reads_tool_gating_from_the_gateway_not_message_text() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let understood = crate::model::llm_mock::with_mock_model(
+                "semantic-tool-request",
+                |_| {
+                    r#"{"tool_request":true,"standing_requirement":true,"mood":"neutral"}"#
+                        .to_string()
+                },
+                async {
+                    super::understand(UnderstandingRequest::text(
+                        "随便说点什么不含工具词",
+                        "private_chat",
+                    ))
+                    .await
+                },
+            )
+            .await;
+            assert!(understood.tool_request);
+            assert!(understood.standing_requirement);
+            assert!(understood.needs_tool_protocol());
+
+            let off = crate::model::llm_mock::with_mock_model(
+                "semantic-tool-request-off",
+                |_| r#"{"tool_request":false,"mood":"neutral"}"#.to_string(),
+                async {
+                    super::understand(UnderstandingRequest::text(
+                        "搜索 Rust 最新版本",
+                        "private_chat",
+                    ))
+                    .await
+                },
+            )
+            .await;
+            assert!(!off.needs_tool_protocol());
+        });
     }
 }

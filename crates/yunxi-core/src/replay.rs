@@ -103,6 +103,27 @@ pub struct TurnReplay {
     /// 她压根没想接；前者**没问过**。宿主落库时把 `None` 写成 SQL `NULL`，
     /// 读的时候记着两者不可互换。
     pub expression_disposition: Option<ImpulseDisposition>,
+    /// Which decision system determined chosen_action: "rules" (default heuristic),
+    /// "neuro" (neural advisor override), or None (not recorded, pre-integration).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_source: Option<String>,
+    /// Human-readable reason for the decision source (e.g. "advisor_unavailable",
+    /// "breaker_tripped", "advisor_overrode_speak", "advisor_confirmed_silent").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
+    /// Hour of the **event** timestamp (`occurred_at`), if the caller forwarded it.
+    ///
+    /// Core's decision layer does not read the wall clock for this field.
+    /// Training and serving both use the event's own time so the cyclic
+    /// hour features do not skew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hour_of_day: Option<u8>,
+    /// Features computed strictly before the speak/silent decision.
+    ///
+    /// `None` = this record predates the pre-decision columns (or the host
+    /// never attached them). Missing is not the same as "all zeros".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_decision: Option<crate::pre_decision::PreDecisionFeatures>,
 }
 
 impl TurnReplay {
@@ -137,6 +158,10 @@ impl TurnReplay {
             attention: snake(&observation.attention.disposition),
             attention_reason: snake(&observation.attention.reason),
             salience: observation.attention.salience,
+            decision_source: None,
+            decision_reason: None,
+            hour_of_day: None,
+            pre_decision: None,
             state_delta: state_transitions.join("；"),
             delivered,
             action_results: u16::try_from(action_results).unwrap_or(u16::MAX),
@@ -201,6 +226,7 @@ mod tests {
             // 夹具按"这一轮还没走到表达闸门"建：**没有读数**是绝大多数回合的真相
             // （注意力门先挡下），把它默认成"没有冲动"会把两件事混成一件。
             expression_disposition: None,
+            neuro_decision: None,
         }
     }
 

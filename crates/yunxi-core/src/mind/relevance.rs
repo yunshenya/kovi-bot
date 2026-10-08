@@ -105,17 +105,12 @@ pub fn lexical_relevance(value: &str, query: &str) -> f32 {
     overlap as f32 / value_terms.len().min(query_terms.len()) as f32
 }
 
-/// 两条命题是否**明确对立**（"我喜欢 X" vs "我不喜欢 X"）。
+/// 两条命题是否**明确对立**。
 ///
-/// 合并/去重前必须过这一关：对立的两条共用词最多、词汇重合度最高，光看相似度
-/// 会把它们合成一条，那就把她的立场抹平了。
-pub fn explicitly_opposes(left: &str, right: &str) -> bool {
-    lexical_relevance(left, right) > 0.0
-        && matches!(
-            (explicit_stance(left), explicit_stance(right)),
-            (Some(Stance::Positive), Some(Stance::Negative))
-                | (Some(Stance::Negative), Some(Stance::Positive))
-        )
+/// 立场词表已撤：Core 不再从自然语言猜正负。没有宿主结构化立场时失败中性
+/// （不当对立），避免把相关句子合成一条的反面——乱标对立。
+pub fn explicitly_opposes(_left: &str, _right: &str) -> bool {
+    false
 }
 
 fn push_unique_bounded(terms: &mut Vec<String>, term: String) {
@@ -132,135 +127,6 @@ fn is_cjk(character: char) -> bool {
             | '\u{f900}'..='\u{faff}'
             | '\u{20000}'..='\u{2fa1f}'
     )
-}
-
-#[derive(Clone, Copy)]
-enum Stance {
-    Positive,
-    Negative,
-}
-
-fn explicit_stance(value: &str) -> Option<Stance> {
-    let normalized = value.to_lowercase();
-    if contains_any(
-        &normalized,
-        &[
-            "不是没有价值",
-            "不是垃圾",
-            "并非垃圾",
-            "不糟糕",
-            "不算差",
-            "没那么差",
-            "isn't bad",
-            "is not bad",
-            "not bad",
-            "not garbage",
-            "not useless",
-        ],
-    ) {
-        return Some(Stance::Positive);
-    }
-    if contains_any(
-        &normalized,
-        &[
-            "没有价值",
-            "没价值",
-            "并无价值",
-            "不是很好",
-            "并不好",
-            "不可靠",
-            "不值得",
-            "不喜欢",
-            "不赞成",
-            "不支持",
-            "不正确",
-            "不合理",
-            "不安全",
-            "不稳定",
-            "没有用",
-            "没用",
-            "不重要",
-            "isn't valuable",
-            "is not valuable",
-            "not valuable",
-            "not good",
-            "not reliable",
-            "not worth",
-            "do not like",
-            "don't like",
-            "not useful",
-            "not correct",
-            "not safe",
-            "not stable",
-        ],
-    ) {
-        return Some(Stance::Negative);
-    }
-
-    let positive = contains_any(
-        &normalized,
-        &[
-            "有价值",
-            "很好",
-            "优秀",
-            "可靠",
-            "值得",
-            "喜欢",
-            "赞成",
-            "支持",
-            "正确",
-            "有用",
-            "重要",
-            "更好",
-            "满意",
-            "认可",
-            "合理",
-            "安全",
-            "稳定",
-            "推荐",
-        ],
-    ) || contains_ascii_word(
-        &normalized,
-        &[
-            "excellent",
-            "good",
-            "helpful",
-            "like",
-            "reliable",
-            "safe",
-            "stable",
-            "useful",
-            "valuable",
-        ],
-    );
-    let negative = contains_any(
-        &normalized,
-        &[
-            "垃圾", "糟糕", "差劲", "讨厌", "有害", "错误", "危险", "不行", "很烂", "太烂", "很坏",
-            "更差",
-        ],
-    ) || contains_ascii_word(
-        &normalized,
-        &[
-            "awful", "bad", "garbage", "harmful", "hate", "trash", "unsafe", "useless", "worse",
-            "wrong",
-        ],
-    );
-    match (positive, negative) {
-        (true, false) => Some(Stance::Positive),
-        (false, true) => Some(Stance::Negative),
-        (false, false) | (true, true) => None,
-    }
-}
-
-fn contains_any(value: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| value.contains(needle))
-}
-
-fn contains_ascii_word(value: &str, words: &[&str]) -> bool {
-    value
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .any(|token| words.contains(&token))
 }
 
 #[cfg(test)]
@@ -286,18 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn opposition_requires_related_and_explicitly_opposite_stances() {
-        assert!(explicitly_opposes(
+    fn opposition_is_not_inferred_from_phrase_lists() {
+        assert!(!explicitly_opposes(
             "Rust 的严格类型系统总体有价值",
             "Rust 就是一坨垃圾"
         ));
         assert!(!explicitly_opposes(
             "Rust 的严格类型系统总体有价值",
             "Rust 的严格类型系统确实很有价值"
-        ));
-        assert!(!explicitly_opposes(
-            "Rust 的严格类型系统总体有价值",
-            "PostgreSQL 的错误信息很糟糕"
         ));
     }
 }

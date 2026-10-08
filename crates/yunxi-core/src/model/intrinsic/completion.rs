@@ -13,7 +13,9 @@ pub enum InputCompletion {
     Incomplete,
 }
 
-/// Return a result only when punctuation or syntax makes the answer clear.
+/// Return a result only when punctuation or bracket structure makes the answer
+/// clear. Greetings, question particles, and other word lists are not a
+/// completion signal — those go to the MiniMind classifier (timeout → Incomplete).
 #[must_use]
 pub fn lexical_completion(text: &str) -> Option<InputCompletion> {
     let text = text.trim();
@@ -30,59 +32,9 @@ pub fn lexical_completion(text: &str) -> Option<InputCompletion> {
         return Some(InputCompletion::Complete);
     }
     if text.ends_with([
-        '，', ',', '、', '：', ':', '；', ';', '…', '—', '-', '/', '\\', '和', '与', '但',
-    ]) || ["因为", "所以", "如果", "然后", "以及"]
-        .iter()
-        .any(|ending| text.ends_with(ending))
-    {
+        '，', ',', '、', '：', ':', '；', ';', '…', '—', '-', '/', '\\',
+    ]) {
         return Some(InputCompletion::Incomplete);
-    }
-
-    if ["我想问", "我有个问题", "请问一下", "我想知道"]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-        && !text.ends_with(['吗', '呢', '?', '？'])
-    {
-        return Some(InputCompletion::Incomplete);
-    }
-
-    // These short utterances are complete despite having no terminal mark.
-    if [
-        "你好",
-        "嗨",
-        "哈喽",
-        "谢谢",
-        "感谢",
-        "多谢",
-        "好的",
-        "好呀",
-        "收到",
-        "知道了",
-        "明白了",
-        "晚安",
-        "早安",
-        "再见",
-        "嗯",
-        "哦",
-        "哈哈",
-        "哈哈哈",
-    ]
-    .contains(&text)
-    {
-        return Some(InputCompletion::Complete);
-    }
-
-    // A Chinese question frequently omits '?', but these endings are still
-    // strong enough to flush immediately.
-    if text.ends_with(['吗', '呢'])
-        || text.ends_with("怎么样")
-        || text.ends_with("怎么了")
-        || text.ends_with("好不好")
-        || text.ends_with("是什么")
-        || text.ends_with("可以吗")
-        || text.ends_with("行不行")
-    {
-        return Some(InputCompletion::Complete);
     }
 
     None
@@ -160,7 +112,7 @@ mod tests {
 
     #[test]
     fn lexical_pass_only_flushes_unambiguous_inputs() {
-        assert_eq!(lexical_completion("你好"), Some(InputCompletion::Complete));
+        assert_eq!(lexical_completion("你好"), None);
         assert_eq!(
             lexical_completion("你先听我说，"),
             Some(InputCompletion::Incomplete)

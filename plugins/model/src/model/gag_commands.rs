@@ -4,6 +4,7 @@
 
 use crate::yunxi;
 use crate::yunxi::gag_store::{GagEntry, GagKind, GagScope};
+use tracing::warn;
 use uuid::Uuid;
 
 pub(crate) enum GagCommand {
@@ -38,7 +39,7 @@ pub(crate) fn parse_gag_command(text: &str) -> Option<GagCommand> {
 /// `None`——在她那边表现为"这条消息没被理"，既没有回执也没有日志。命令解析失败返回
 /// `None` 是对的（那不是命令），但"命令认得、只是没做成"必须说出来。
 fn ledger_unavailable(action: &str, error: &anyhow::Error) -> Option<String> {
-    eprintln!("[WARN] 账本{action}失败: {error}");
+    warn!("账本{action}失败: {error}");
     Some(
         "账本这会儿用不了（数据库那边出了点问题），这条我没处理成功，等会儿再跟我说一次吧～"
             .to_string(),
@@ -140,13 +141,19 @@ fn gag_line(entry: &GagEntry) -> String {
 }
 
 fn infer_kind(raw: &str) -> GagKind {
-    if raw.contains('欠') || raw.contains("答应") || raw.contains("承诺") {
-        GagKind::Promise
-    } else if raw.contains("记仇") || raw.contains("讨厌") || raw.contains("等着瞧") {
-        GagKind::Grudge
-    } else {
-        GagKind::Gag
+    let trimmed = raw.trim();
+    for (prefix, kind) in [
+        ("承诺", GagKind::Promise),
+        ("记仇", GagKind::Grudge),
+        ("梗", GagKind::Gag),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return kind;
+        }
     }
+    GagKind::Gag
 }
 
 fn kind_label(kind: GagKind) -> &'static str {

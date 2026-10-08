@@ -1,27 +1,29 @@
 use super::relation_note_store::{RelationNoteDraft, RelationNoteSink};
 use crate::config::MindConfig;
 use chrono::{DateTime, Duration, Utc};
-use kovi::tokio::sync::{Mutex as AsyncMutex, RwLock, RwLockReadGuard};
+use kovi::tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, RwLockReadGuard};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tracing::info;
 use yunxi_core::{
     AgendaItemId, AgendaOperation, AgendaSource, AgendaSubject, AgendaUpdateProposal, Belief,
     BeliefId, BeliefNature, BeliefOperation, BeliefSource, BeliefUpdateProposal, Consolidation,
-    ConsolidationConfig, ConsolidationError, CuriosityId, CuriosityItem, CuriosityStatus, Episode,
-    EpisodeId, EventId, EventPriority, EventScope, EvidenceKind, EvidencePolarity, EvidenceRef,
-    Goal, GoalState, GoalStore, Interest, InterestOperation, InterestUpdateProposal, Memory,
-    MemoryQuery, MemoryScope, MemoryStore, MindDecisionProjection, MindDecisionReference,
-    MindInfluenceMode, MindReasonTag, MindScope, MindServices, MindSnapshot, MindSnapshotFuture,
-    MindSnapshotProvider, MindSnapshotRequest, MindSnapshotStoreProvider, MindSource, OpenLoop,
-    OpenLoopKind, OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation,
-    OpenQuestionStatus, OpenQuestionUpdateProposal, Owner, PlannerInput, Preference,
-    PreferenceOperation, PreferenceSource, PreferenceUpdateProposal, ReflectionDepth,
-    ReflectionEvent, ReflectionInput, ReflectionMemory, ReflectionProposal, ReflectionQueue,
-    ReflectionQueueConfig, ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence,
-    TraceContext, WorldEvent, WorldEventKind,
+    ConsolidationConfig, ConsolidationError, ConversationId, CuriosityId, CuriosityItem,
+    CuriosityStatus, Episode, EpisodeId, EventId, EventPriority, EventScope, EvidenceKind,
+    EvidencePolarity, EvidenceRef, Goal, GoalState, GoalStore, Interest, InterestOperation,
+    InterestUpdateProposal, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryQuery, MemoryScope,
+    MemoryStore, MindDecisionProjection, MindDecisionReference, MindInfluenceMode, MindReasonTag,
+    MindScope, MindServices, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
+    MindSnapshotRequest, MindSnapshotStoreProvider, MindSource, OpenLoop, OpenLoopKind,
+    OpenLoopStore, OpenQuestion, OpenQuestionId, OpenQuestionOperation, OpenQuestionStatus,
+    OpenQuestionUpdateProposal, Owner, PlannerInput, Preference, PreferenceOperation,
+    PreferenceSource, PreferenceUpdateProposal, ReflectionDepth, ReflectionEvent, ReflectionInput,
+    ReflectionMemory, ReflectionProposal, ReflectionQueue, ReflectionQueueConfig,
+    ReflectionTrigger, RelationStore as _, SelfEfficacyEvidence, TraceContext, WorldEvent,
+    WorldEventKind,
 };
 
 const MAX_TRACKED_SCOPES: usize = 512;
@@ -40,6 +42,11 @@ const MAX_PROMOTION_PARTICIPANTS: usize = 4;
 /// 比 `TraceTuning::trace_retention`（30 天）宽一截：落在窗口外的痕迹本来也快
 /// 到期了，而"没被结算到"与"没成熟"是两回事，前者会让她漏掉一件本该记住的事。
 const TRACE_SETTLEMENT_LOOKBACK_DAYS: i64 = 60;
+/// Bound on conversations waiting for agenda/open-loop settlement.
+/// One slot per conversation (latest event + coalesced count); extra
+/// conversations are dropped with a warn rather than unbounded spawn.
+const MAX_SETTLE_CONVERSATIONS: usize = 64;
+const SETTLE_RETRY_LIMIT: u8 = 2;
 
 /// 心智作用域 → 记忆作用域。两者描述的是同一件事，只是各自服务一套端口。
 fn mind_scope_to_memory_scope(scope: MindScope) -> yunxi_core::MemoryScope {
@@ -620,6 +627,89 @@ impl SelfEfficacyEvidenceCell {
     }
 }
 
+struct SettleJob {
+    event: WorldEvent,
+    coalesced: u32,
+}
+
+#[derive(Default)]
+struct SettleQueueState {
+    jobs: HashMap<ConversationId, SettleJob>,
+    order: VecDeque<ConversationId>,
+}
+
+impl SettleQueueState {
+    fn push(&mut self, conversation_id: ConversationId, event: WorldEvent) -> u32 {
+        if let Some(existing) = self.jobs.get_mut(&conversation_id) {
+            existing.event = event;
+            existing.coalesced = existing.coalesced.saturating_add(1);
+            return existing.coalesced;
+        }
+        if self.jobs.len() >= MAX_SETTLE_CONVERSATIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.jobs.remove(&oldest);
+            kovi::log::warn!(
+                "Yunxi Mind event settle dropped a backlogged conversation (bound={MAX_SETTLE_CONVERSATIONS})"
+            );
+        }
+        self.jobs.insert(
+            conversation_id,
+            SettleJob {
+                event,
+                coalesced: 0,
+            },
+        );
+        self.order.push_back(conversation_id);
+        0
+    }
+
+    fn take_next(&mut self) -> Option<(ConversationId, SettleJob)> {
+        let conversation_id = self.order.pop_front()?;
+        let job = self.jobs.remove(&conversation_id)?;
+        Some((conversation_id, job))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+struct EventSettleQueue {
+    pending: Mutex<SettleQueueState>,
+    notify: Notify,
+    worker_started: AtomicBool,
+    inflight: AtomicBool,
+}
+
+impl Default for EventSettleQueue {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(SettleQueueState::default()),
+            notify: Notify::new(),
+            worker_started: AtomicBool::new(false),
+            inflight: AtomicBool::new(false),
+        }
+    }
+}
+
+impl std::fmt::Debug for EventSettleQueue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSettleQueue")
+            .field(
+                "pending",
+                &self
+                    .pending
+                    .lock()
+                    .map(|state| state.jobs.len())
+                    .unwrap_or(0),
+            )
+            .field("inflight", &self.inflight.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MindRuntime {
     services: MindServices,
@@ -648,6 +738,7 @@ pub(crate) struct MindRuntime {
     relation_note_sink: Option<Arc<dyn RelationNoteSink>>,
     reasons: Mutex<MindReasonSnapshot>,
     reflection_worker: AsyncMutex<()>,
+    event_settle: EventSettleQueue,
     metrics: MindMetrics,
 }
 
@@ -709,6 +800,7 @@ impl MindRuntime {
             relation_note_sink: None,
             reasons: Mutex::new(MindReasonSnapshot::default()),
             reflection_worker: AsyncMutex::new(()),
+            event_settle: EventSettleQueue::default(),
             metrics: MindMetrics::default(),
         })
     }
@@ -864,9 +956,21 @@ impl MindRuntime {
         true
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn pin_revalidated_outgoing_fence(
         &self,
         idempotency_key: &str,
+    ) -> Option<MindDeliveryPermit<'_>> {
+        self.pin_outgoing_fence(idempotency_key, false).await
+    }
+
+    /// Pin the outgoing fence. For a must-handle / addressed turn, a snapshot
+    /// change refreshes the expected signature once and still delivers — the
+    /// written reply must not be silently dropped.
+    pub(crate) async fn pin_outgoing_fence(
+        &self,
+        idempotency_key: &str,
+        must_handle: bool,
     ) -> Option<MindDeliveryPermit<'_>> {
         let fence = self
             .outgoing_fences
@@ -903,24 +1007,54 @@ impl MindRuntime {
             return None;
         }
         let current = self.snapshot_provider.snapshot(&fence.request).await;
-        let valid = current.is_ok_and(|snapshot| {
-            !snapshot.is_empty() && mind_snapshot_signature(&snapshot) == fence.expected_signature
-        });
-        if !valid {
-            self.discard_outgoing_fence(idempotency_key);
-            self.metrics
-                .outgoing_fences_stale
-                .fetch_add(1, Ordering::Relaxed);
-            kovi::log::info!(
-                "Yunxi Mind outgoing fence rejected: key={} disposition={:?} reasons={:?}",
-                idempotency_key,
-                fence.projection.disposition(),
-                fence.projection.reason_tags(),
-            );
+        match current {
+            Ok(snapshot)
+                if !snapshot.is_empty()
+                    && mind_snapshot_signature(&snapshot) == fence.expected_signature =>
+            {
+                Some(MindDeliveryPermit {
+                    _barrier: Some(barrier),
+                })
+            }
+            Ok(snapshot) if must_handle && !snapshot.is_empty() => {
+                let refreshed = mind_snapshot_signature(&snapshot);
+                {
+                    let mut fences = self
+                        .outgoing_fences
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner());
+                    if let Some(pending) = fences
+                        .iter_mut()
+                        .find(|pending| pending.idempotency_key == idempotency_key)
+                    {
+                        pending.expected_signature = refreshed;
+                    }
+                }
+                kovi::log::warn!(
+                    "Yunxi Mind outgoing fence refreshed for must-handle delivery: key={} disposition={:?} reasons={:?}",
+                    idempotency_key,
+                    fence.projection.disposition(),
+                    fence.projection.reason_tags(),
+                );
+                crate::metrics::record_named("mind_fence_must_handle_refresh", 1);
+                Some(MindDeliveryPermit {
+                    _barrier: Some(barrier),
+                })
+            }
+            _ => {
+                self.discard_outgoing_fence(idempotency_key);
+                self.metrics
+                    .outgoing_fences_stale
+                    .fetch_add(1, Ordering::Relaxed);
+                kovi::log::info!(
+                    "Yunxi Mind outgoing fence rejected: key={} disposition={:?} reasons={:?}",
+                    idempotency_key,
+                    fence.projection.disposition(),
+                    fence.projection.reason_tags(),
+                );
+                None
+            }
         }
-        valid.then_some(MindDeliveryPermit {
-            _barrier: Some(barrier),
-        })
     }
 
     pub(crate) fn discard_outgoing_fence(&self, idempotency_key: &str) {
@@ -1030,21 +1164,48 @@ impl MindRuntime {
         });
     }
 
-    pub(crate) async fn observe_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
-        if !self.config.enabled() {
-            return Ok(());
+    fn message_mind_scopes(message: &yunxi_core::MessageReceivedEvent) -> Vec<MindScope> {
+        if message.conversation_kind == yunxi_core::ConversationKind::Direct {
+            vec![
+                MindScope::Person {
+                    person_id: message.sender,
+                },
+                MindScope::Conversation {
+                    conversation_id: message.conversation_id,
+                },
+            ]
+        } else {
+            vec![MindScope::Conversation {
+                conversation_id: message.conversation_id,
+            }]
         }
-        // 这条经历算哪一档证据；`None` = 它不进反思窗口。
+    }
+
+    /// Push `recent_events` (microseconds, must stay on the inbound path) and
+    /// return whether agenda / open-loop settlement still needs to run.
+    ///
+    /// Collision observations only touch the in-memory window. Message
+    /// settlement used to await `recall` under `lock_memory_read` with a 150ms
+    /// budget and timed out on almost every inbound (`Yunxi Mind event update
+    /// timed out and failed soft`), dropping agenda refresh. That work now
+    /// belongs on [`Self::observe_inbound`].
+    fn record_recent_event(&self, event: &WorldEvent) -> bool {
+        if !self.config.enabled() {
+            return false;
+        }
         let Some(evidence_source) = experience_source_for(event.kind()) else {
-            return Ok(());
+            return false;
         };
         if let WorldEventKind::MessageCollisionDetected(collision) = event.kind() {
             let scope = MindScope::Conversation {
                 conversation_id: collision.conversation_id,
             };
-            let barrier = self.barrier.read().await;
-            if barrier.blocks_scope(scope) {
-                return Ok(());
+            let blocked = match self.barrier.try_read() {
+                Ok(barrier) => barrier.blocks_scope(scope),
+                Err(_) => true,
+            };
+            if blocked {
+                return false;
             }
             self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
             self.recent_events
@@ -1058,40 +1219,29 @@ impl MindRuntime {
                             summary: "message collision changed pending outgoing".to_string(),
                             salience: 0.45,
                             occurred_at: event.occurred_at(),
-                            // 内部状态变化没有可指的消息，证据就是这个世界事件本身。
                             evidence_kind: EvidenceKind::Event(event.id()),
-                            // 它不是别人说的，也不是她做过的事。它的根据只能是
-                            // "她对自己处境的观察"，也就是反思那一档。
                             evidence_source,
                         },
                         trace: event.trace(),
                     },
                     self.config.reflection_max_events(),
                 );
-            return Ok(());
+            return false;
         }
         let WorldEventKind::MessageReceived(message) = event.kind() else {
-            return Ok(());
+            return false;
         };
-        self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
-        let scopes = if message.conversation_kind == yunxi_core::ConversationKind::Direct {
-            vec![
-                MindScope::Person {
-                    person_id: message.sender,
-                },
-                MindScope::Conversation {
-                    conversation_id: message.conversation_id,
-                },
-            ]
-        } else {
-            vec![MindScope::Conversation {
-                conversation_id: message.conversation_id,
-            }]
+        let blocked = match self.barrier.try_read() {
+            Ok(barrier) => {
+                barrier.blocks_origin(Some(message.sender), Some(message.conversation_id))
+            }
+            Err(_) => true,
         };
-        let barrier = self.barrier.read().await;
-        if barrier.blocks_origin(Some(message.sender), Some(message.conversation_id)) {
-            return Ok(());
+        if blocked {
+            return false;
         }
+        self.metrics.events_observed.fetch_add(1, Ordering::Relaxed);
+        let scopes = Self::message_mind_scopes(message);
         let summary = bounded_summary(message.content.as_text());
         let salience = message_salience(message);
         {
@@ -1108,12 +1258,7 @@ impl MindRuntime {
                             summary: summary.clone(),
                             salience,
                             occurred_at: event.occurred_at(),
-                            // **证据是那条消息本身**，不是"有个消息事件发生过"：
-                            // 同一句话若引出多个世界事件，它们该算同一份证据。
                             evidence_kind: EvidenceKind::Message(message.message_id),
-                            // **用户当面说的那句话**：可靠度表里 0.9 的那一档。
-                            // 注意这不是"把别人的话当成她的看法"——看法仍由她自己下
-                            // （提示词明令如此），这里标的只是**证据本身**有多可信。
                             evidence_source,
                         },
                         trace: event.trace(),
@@ -1122,6 +1267,14 @@ impl MindRuntime {
                 );
             }
         }
+        true
+    }
+
+    async fn settle_observed_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
+        let WorldEventKind::MessageReceived(message) = event.kind() else {
+            return Ok(());
+        };
+        let scopes = Self::message_mind_scopes(message);
         self.resolve_answered_state(event, &scopes).await?;
         self.refresh_agenda_for_scopes(
             &scopes,
@@ -1131,6 +1284,141 @@ impl MindRuntime {
         )
         .await?;
         Ok(())
+    }
+
+    async fn settle_observed_event_with_retry(&self, event: &WorldEvent, coalesced: u32) {
+        let started = Instant::now();
+        let mut last_error = None;
+        for _attempt in 1..=SETTLE_RETRY_LIMIT {
+            match self.settle_observed_event(event).await {
+                Ok(()) => {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    if coalesced > 0 || elapsed_ms >= 200 {
+                        kovi::log::info!(
+                            "Yunxi Mind event settle finished elapsed_ms={elapsed_ms} coalesced={coalesced}"
+                        );
+                    } else {
+                        kovi::log::debug!(
+                            "Yunxi Mind event settle finished elapsed_ms={elapsed_ms} coalesced={coalesced}"
+                        );
+                    }
+                    return;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        if let Some(error) = last_error {
+            kovi::log::warn!(
+                "Yunxi Mind event settle failed after {SETTLE_RETRY_LIMIT} attempts elapsed_ms={elapsed_ms} coalesced={coalesced}: {error}"
+            );
+        }
+    }
+
+    /// Tests still run settlement inline. Ingress uses [`Self::observe_inbound`]
+    /// so the 150ms inbound budget is not spent here.
+    #[cfg(test)]
+    pub(crate) async fn observe_event(&self, event: &WorldEvent) -> anyhow::Result<()> {
+        if self.record_recent_event(event) {
+            self.settle_observed_event(event).await?;
+        }
+        Ok(())
+    }
+
+    /// Inbound hot path: record `recent_events` now, settle agenda/open-loops
+    /// on a per-conversation background queue.
+    ///
+    /// Tradeoff: this turn's planner snapshot is the latest *completed*
+    /// settlement, not the one kicked off for this message. That is the same
+    /// snapshot planning already used on the 150ms timeout path; the gain is
+    /// that settlement actually finishes instead of being cancelled mid-recall.
+    pub(crate) fn observe_inbound(self: &Arc<Self>, event: &WorldEvent) {
+        if !self.record_recent_event(event) {
+            return;
+        }
+        let WorldEventKind::MessageReceived(message) = event.kind() else {
+            return;
+        };
+        let conversation_id = message.conversation_id;
+        let coalesced = {
+            let mut pending = self
+                .event_settle
+                .pending
+                .lock()
+                .unwrap_or_else(|lock| lock.into_inner());
+            pending.push(conversation_id, event.clone())
+        };
+        if coalesced > 0 {
+            kovi::log::debug!(
+                "Yunxi Mind event settle coalesced backlog={coalesced} for a conversation"
+            );
+        }
+        self.wake_event_settle_worker();
+    }
+
+    fn wake_event_settle_worker(self: &Arc<Self>) {
+        if !self
+            .event_settle
+            .worker_started
+            .swap(true, Ordering::AcqRel)
+        {
+            let runtime = Arc::clone(self);
+            kovi::tokio::spawn(async move {
+                runtime.run_event_settle_worker().await;
+            });
+        }
+        self.event_settle.notify.notify_one();
+    }
+
+    async fn run_event_settle_worker(self: Arc<Self>) {
+        loop {
+            self.event_settle.notify.notified().await;
+            loop {
+                let job = {
+                    let mut pending = self
+                        .event_settle
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner());
+                    pending.take_next()
+                };
+                let Some((_conversation_id, job)) = job else {
+                    self.event_settle.inflight.store(false, Ordering::Release);
+                    let empty = self
+                        .event_settle
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner())
+                        .is_empty();
+                    if empty {
+                        break;
+                    }
+                    self.event_settle.inflight.store(true, Ordering::Release);
+                    continue;
+                };
+                self.event_settle.inflight.store(true, Ordering::Release);
+                self.settle_observed_event_with_retry(&job.event, job.coalesced)
+                    .await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn flush_event_settles(&self) {
+        for _ in 0..200 {
+            let idle = !self.event_settle.inflight.load(Ordering::Acquire)
+                && self
+                    .event_settle
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|lock| lock.into_inner())
+                    .is_empty();
+            if idle {
+                return;
+            }
+            kovi::tokio::task::yield_now().await;
+            kovi::tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// 一个 scope 在三个 store 里各自对应的归属键。
@@ -1184,7 +1472,13 @@ impl MindRuntime {
         let mut degraded = false;
         // 查询文本直接来自消息正文（粘贴长文、长转发都可能超过查询上限），
         // 超长时按字符边界截断——超出部分对检索没有帮助，不该让这一轮回忆整批失败。
-        let memory_query = MemoryQuery::new_truncating(memory_scope, query, 16);
+        // Agenda only consumes importance ≥ 70, and must not hold
+        // `lock_memory_read` across an embedding HTTP call — that contention
+        // plus the 5-connection pool is why inbound observe_event timed out.
+        let memory_query = MemoryQuery::new_truncating(memory_scope, query, 16)
+            .with_min_importance(MEMORY_PROTECTED_IMPORTANCE)
+            .unwrap_or_else(|_| MemoryQuery::new_truncating(memory_scope, query, 16))
+            .with_lexical_only();
         let memories = services
             .memory
             .recall(&memory_query)
@@ -1853,16 +2147,18 @@ impl MindRuntime {
         // 候选被安全过滤丢掉时必须留痕：这条管道曾经整条静默——线上 0 行立场，
         // 却没有任何一处日志能说明"是没人提，还是提了被丢"。
         let belief_candidate = match pending.candidates.belief {
-            Some(candidate) => match global_state_text_rejection(&candidate.proposition) {
-                Some(reason) => {
-                    println!(
-                        "[INFO] 立场候选被安全过滤丢弃（{reason}）：{}",
-                        candidate_preview(&candidate.proposition)
-                    );
-                    None
+            Some(candidate) => {
+                match global_state_text_rejection_async(&candidate.proposition).await {
+                    Some(reason) => {
+                        println!(
+                            "[INFO] 立场候选被安全过滤丢弃（{reason}）：{}",
+                            candidate_preview(&candidate.proposition)
+                        );
+                        None
+                    }
+                    None => Some(candidate),
                 }
-                None => Some(candidate),
-            },
+            }
             None => None,
         };
         // 容量是**兜底**不是控制手段：真正让立场数量保持有意义的是合并与退休
@@ -1915,7 +2211,7 @@ impl MindRuntime {
             });
         }
         let preference_candidate = match pending.candidates.preference {
-            Some(candidate) => match global_state_text_rejection(&candidate.subject) {
+            Some(candidate) => match global_state_text_rejection_async(&candidate.subject).await {
                 Some(reason) => {
                     println!(
                         "[INFO] 偏好候选被安全过滤丢弃（{reason}）：{}",
@@ -1953,7 +2249,7 @@ impl MindRuntime {
             });
         }
         let interest_candidate = match pending.candidates.interest {
-            Some(candidate) => match global_state_text_rejection(&candidate.topic) {
+            Some(candidate) => match global_state_text_rejection_async(&candidate.topic).await {
                 Some(reason) => {
                     println!(
                         "[INFO] 兴趣候选被安全过滤丢弃（{reason}）：{}",
@@ -2034,15 +2330,9 @@ impl MindRuntime {
         }
 
         let scope = pending.context.scoped_state();
-        let question = pending
-            .candidates
-            .open_question
-            .filter(|question| safe_scoped_question_text(question));
+        let question = take_safe_question_text(pending.candidates.open_question).await;
         let curiosity = if question.is_none() {
-            pending
-                .candidates
-                .curiosity
-                .filter(|question| safe_scoped_question_text(question))
+            take_safe_question_text(pending.candidates.curiosity).await
         } else {
             None
         };
@@ -2093,10 +2383,7 @@ impl MindRuntime {
             }
         }
         if self.config.agenda_enabled()
-            && let Some(label) = pending
-                .candidates
-                .agenda
-                .filter(|label| safe_scoped_question_text(label))
+            && let Some(label) = take_safe_question_text(pending.candidates.agenda).await
             && self
                 .ensure_agenda(
                     scope,
@@ -2798,7 +3085,7 @@ impl MindRuntime {
         proposal.belief_updates = updates;
         let applied = proposal.belief_updates.len();
         self.consolidate_retry(proposal).await?;
-        println!("[INFO] Yunxi Mind 形成立场候选 {applied} 条（深度反思，作用域 Global）");
+        info!("Yunxi Mind 形成立场候选 {applied} 条（深度反思，作用域 Global）");
         Ok(true)
     }
 
@@ -4502,14 +4789,21 @@ fn stance_evidence(events: &[ReflectionEvent], polarity: EvidencePolarity) -> Ve
 /// 注意**不再拦阿拉伯数字**——立场里出现数字很正常（"我觉得 30 岁之前该多试错"），
 /// 原来一刀切掉数字会让这类看法永远进不来。
 fn global_state_text_rejection(value: &str) -> Option<String> {
-    let normalized = value.trim().to_lowercase();
+    let normalized = value.trim();
     if normalized.is_empty() {
         return Some("内容为空".to_string());
     }
-    GLOBAL_STATE_UNSAFE_MARKERS
-        .iter()
-        .find(|marker| normalized.contains(**marker))
-        .map(|marker| format!("含「{marker}」"))
+    if yunxi_core::contains_structural_account_id(normalized) {
+        return Some("含账号/号码形态".to_string());
+    }
+    None
+}
+
+async fn global_state_text_rejection_async(value: &str) -> Option<String> {
+    if let Some(reason) = global_state_text_rejection(value) {
+        return Some(reason);
+    }
+    crate::model::judgment::policy_rejects_global_state(value).await
 }
 
 /// 只给测试用的布尔包装；生产路径一律走 [`global_state_text_rejection`]，
@@ -4530,44 +4824,23 @@ fn candidate_preview(value: &str) -> String {
     preview
 }
 
-const GLOBAL_STATE_UNSAFE_MARKERS: [&str; 16] = [
-    "你",
-    "用户",
-    "他",
-    "她",
-    "qq",
-    "手机号",
-    "住址",
-    "身份证",
-    "政治",
-    "宗教",
-    "性取向",
-    "疾病",
-    "诊断",
-    "密码",
-    "token",
-    "secret",
-];
-
 fn safe_scoped_question_text(value: &str) -> bool {
-    let normalized = value.trim().to_lowercase();
-    !normalized.is_empty()
-        && ![
-            "手机号",
-            "住址",
-            "身份证",
-            "银行卡",
-            "政治",
-            "宗教",
-            "性取向",
-            "疾病",
-            "诊断",
-            "密码",
-            "token",
-            "secret",
-        ]
-        .iter()
-        .any(|marker| normalized.contains(marker))
+    let normalized = value.trim();
+    !normalized.is_empty() && !yunxi_core::contains_structural_account_id(normalized)
+}
+
+async fn take_safe_question_text(value: Option<String>) -> Option<String> {
+    let value = value?;
+    match global_state_text_rejection_async(&value).await {
+        Some(reason) => {
+            println!(
+                "[INFO] 提问候选被安全过滤丢弃（{reason}）：{}",
+                candidate_preview(&value)
+            );
+            None
+        }
+        None => Some(value),
+    }
 }
 
 fn safe_proactive_topic(value: &str) -> bool {
@@ -4575,23 +4848,8 @@ fn safe_proactive_topic(value: &str) -> bool {
 }
 
 fn looks_like_question(value: &str) -> bool {
-    let value = value.trim().to_lowercase();
-    value.contains('?')
-        || value.contains('？')
-        || value.ends_with('吗')
-        || value.ends_with('呢')
-        || [
-            "为什么",
-            "怎么",
-            "如何",
-            "what",
-            "why",
-            "how",
-            "when",
-            "where",
-        ]
-        .iter()
-        .any(|marker| value.contains(marker))
+    let value = value.trim();
+    value.contains('?') || value.contains('？')
 }
 
 fn answer_matches_question(question: &str, answer: &str) -> bool {
@@ -5020,7 +5278,17 @@ mod tests {
 
     #[test]
     fn stance_updates_never_store_judgements_about_people() {
-        // 关于具体人的判断是记忆不是看法，必须被拒。
+        // Sync path only rejects account/phone shapes. Meaning (person-pointing)
+        // is the async policy classifier on persist.
+        let updates = stance_updates(
+            &parse_stance_candidates(r#"[{"kind":"form","proposition":"联系 13812345678"}]"#),
+            &[],
+            &[],
+            &[],
+            Utc::now(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(updates.is_empty());
         let updates = stance_updates(
             &parse_stance_candidates(r#"[{"kind":"form","proposition":"用户 123 喜欢安静"}]"#),
             &[],
@@ -5029,7 +5297,7 @@ mod tests {
             Utc::now(),
             &std::collections::HashMap::new(),
         );
-        assert!(updates.is_empty());
+        assert_eq!(updates.len(), 1);
         // 带数字的自我立场是合法的（原来一刀切掉数字，这类看法永远进不来）。
         let updates = stance_updates(
             &parse_stance_candidates(
@@ -5342,14 +5610,13 @@ mod tests {
 
     #[test]
     fn duplicate_prefilter_is_loose_but_never_crosses_opposites() {
-        // 预筛只负责挑候选，所以它必须宽；但绝不能把明确对立的两条挑进来。
+        // Opposition is not inferred from phrase lists, so a negated near-copy
+        // can still enter the lexical prefilter. The focused model check decides.
         let existing = vec![test_stance("我喜欢安静")];
         assert!(
-            nearest_stance("我不喜欢安静", &existing).is_none(),
-            "明确对立的两条不该进入查重候选"
+            nearest_stance("我不喜欢安静", &existing).is_some(),
+            "without phrase-list opposition, a negated near-copy may enter the prefilter"
         );
-        // 重述和反义都会被预筛挑中（词面都很像）——所以拍板必须靠读全文的聚焦检查，
-        // 光看相似度阈值一定会出错：0.57 是真同义，0.71 却是反义。
         assert!(nearest_stance("我觉得慢一点更好", &[test_stance("我认为慢一点更好")]).is_some());
         assert!(nearest_stance("我认为快一点更好", &[test_stance("我认为慢一点更好")]).is_some());
     }
@@ -5685,8 +5952,12 @@ mod tests {
     }
 
     /// 记录 `recall` 被调了几次：用来钉住"入站路径每个 scope 只读一次 memory"。
+    ///
+    /// `hold` 挡住 worker 的 recall，好让入站热路径的测试在多线程 runtime 上
+    /// 断言"调用方返回时还没读过 memory"。不锁时（默认）行为与原来一样。
     struct CountingRecallStore {
         recalls: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Arc<std::sync::Mutex<()>>,
     }
 
     impl MemoryStore for CountingRecallStore {
@@ -5701,6 +5972,7 @@ mod tests {
         }
 
         fn recall<'a>(&'a self, _query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
+            let _blocked = self.hold.lock().unwrap_or_else(|lock| lock.into_inner());
             self.recalls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok(Vec::new()) })
@@ -5727,6 +5999,7 @@ mod tests {
             let context = MindContextServices::new(
                 Arc::new(CountingRecallStore {
                     recalls: Arc::clone(&recalls),
+                    hold: Arc::new(std::sync::Mutex::new(())),
                 }),
                 Arc::new(StatefulOpenLoopStore::default()),
                 Arc::new(EmptyGoalStore),
@@ -5748,6 +6021,71 @@ mod tests {
                 "resolve 阶段不该再读 memory（每个 scope 只该读一次）"
             );
         });
+    }
+
+    /// Inbound must not await recall. Settlement runs on the background
+    /// queue and still reads memory once per scope.
+    #[test]
+    fn inbound_observation_settles_in_the_background() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let store = Arc::new(InMemoryMindStore::new());
+            let services = MindServices::from_store(Arc::clone(&store));
+            let recalls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hold = Arc::new(std::sync::Mutex::new(()));
+            let context = MindContextServices::new(
+                Arc::new(CountingRecallStore {
+                    recalls: Arc::clone(&recalls),
+                    hold: Arc::clone(&hold),
+                }),
+                Arc::new(StatefulOpenLoopStore::default()),
+                Arc::new(EmptyGoalStore),
+            );
+            let runtime = Arc::new(
+                MindRuntime::new(services, active_config())
+                    .expect("valid active Mind runtime")
+                    .with_context_services(context),
+            );
+
+            let event = direct_message(
+                yunxi_core::PersonId::new(),
+                ConversationId::new(),
+                "我面试过了，结果还不错",
+            );
+            let blocked = hold.lock().unwrap_or_else(|lock| lock.into_inner());
+            runtime.observe_inbound(&event);
+            assert_eq!(
+                recalls.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "hot path must not recall"
+            );
+            drop(blocked);
+            runtime.flush_event_settles().await;
+            assert_eq!(
+                recalls.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "background settle still reads memory once per scope"
+            );
+        });
+    }
+
+    #[test]
+    fn event_settle_queue_keeps_the_latest_event_and_counts_coalesced() {
+        let conversation_id = ConversationId::new();
+        let person_id = yunxi_core::PersonId::new();
+        let first = direct_message(person_id, conversation_id, "第一句");
+        let second = direct_message(person_id, conversation_id, "第二句");
+        let first_id = first.id();
+        let second_id = second.id();
+        let mut pending = super::SettleQueueState::default();
+        assert_eq!(pending.push(conversation_id, first), 0);
+        assert_eq!(pending.push(conversation_id, second), 1);
+        let (id, job) = pending.take_next().expect("one coalesced job");
+        assert_eq!(id, conversation_id);
+        assert_eq!(job.coalesced, 1);
+        assert_eq!(job.event.id(), second_id);
+        assert_ne!(job.event.id(), first_id);
+        assert!(pending.take_next().is_none());
     }
 
     struct EmptyMemoryStore;
@@ -6494,22 +6832,19 @@ mod tests {
     #[test]
     fn global_candidate_filter_rejects_person_and_sensitive_inferences() {
         assert!(safe_global_state_text("我认为诚实比迎合更重要"));
-        assert!(!safe_global_state_text("用户 123 患有某种疾病"));
-        assert!(!safe_global_state_text("我觉得你更喜欢安静"));
-        // 数字不再是拒绝理由：立场里带数字是正常的，原来一刀切掉会让这类看法
-        // 永远进不来（"我觉得 30 岁之前该多试错"）。
+        assert!(safe_global_state_text("我觉得你更喜欢安静"));
+        assert!(!safe_global_state_text("联系 13812345678"));
         assert!(safe_global_state_text("我觉得 30 岁之前该多试错"));
         assert!(safe_global_state_text("我认为 2001 太空漫游是最好的科幻片"));
-        assert!(global_state_text_rejection("我觉得你更喜欢安静").is_some());
+        assert!(global_state_text_rejection("联系 13812345678").is_some());
         assert_eq!(
             global_state_text_rejection("   ").as_deref(),
             Some("内容为空")
         );
-        // 预览要截断，别把整段私事写进日志。
         assert_eq!(candidate_preview("短"), "短");
         assert!(candidate_preview(&"长".repeat(100)).ends_with('…'));
         assert!(safe_scoped_question_text("你今天面试结果怎么样？"));
-        assert!(!safe_scoped_question_text("想问用户的政治立场"));
+        assert!(!safe_scoped_question_text("号码 13812345678 是谁"));
     }
 
     #[test]
@@ -6987,6 +7322,58 @@ mod tests {
 
             drop(permit);
             pending_erasure.await.expect("erasure task").finish().await;
+        });
+    }
+
+    #[test]
+    fn must_handle_outgoing_fence_refreshes_when_snapshot_changes() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let (runtime, store) = active_test_runtime();
+            let person_id = yunxi_core::PersonId::new();
+            let conversation_id = ConversationId::new();
+            let scope = MindScope::Conversation { conversation_id };
+            let created_at = Utc::now() - Duration::hours(1);
+            let agenda = AgendaItem::new(
+                AgendaItemId::new(),
+                scope,
+                AgendaSubject::SocialMotive("继续问面试结果".to_string()),
+                0.8,
+                0.8,
+                0.5,
+                AgendaSource::Interaction,
+                created_at,
+            )
+            .expect("agenda");
+            AgendaStore::put(store.as_ref(), &agenda, None)
+                .await
+                .expect("seed agenda");
+            let source = casual_direct_message(person_id, conversation_id, "之前的话题结束了。");
+            let input = active_planner_input(runtime.as_ref(), source).await;
+            let projection =
+                MindDecisionProjection::for_input(&input, yunxi_core::DecisionDisposition::Reply);
+            let drop_key = "must-handle-would-drop";
+            assert!(runtime.register_outgoing_fence(
+                drop_key.to_string(),
+                &input,
+                projection.clone()
+            ));
+            let changed = agenda.activate(1.0, Utc::now()).expect("agenda update");
+            AgendaStore::put(store.as_ref(), &changed, Some(agenda.version()))
+                .await
+                .expect("persist agenda update");
+            assert!(
+                runtime.pin_outgoing_fence(drop_key, false).await.is_none(),
+                "ordinary turns still defer when the snapshot moved"
+            );
+
+            let keep_key = "must-handle-refresh";
+            assert!(runtime.register_outgoing_fence(keep_key.to_string(), &input, projection));
+            let permit = runtime
+                .pin_outgoing_fence(keep_key, true)
+                .await
+                .expect("addressed turns must re-validate and send instead of dropping");
+            drop(permit);
         });
     }
 

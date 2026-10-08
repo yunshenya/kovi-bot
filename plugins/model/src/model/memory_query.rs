@@ -10,8 +10,8 @@ use super::tool_access::ToolAllowance;
 use super::tool_access::{ToolExecutionContext, ToolExecutionResult, tool_registry};
 use super::utils::{
     BotMemory, ModelPayload, NativeToolStyle, Roles, assistant_tool_calls_wire,
-    fold_old_tool_results, is_model_error_response, likely_requires_tool_protocol,
-    params_model_with_native_tools, params_model_with_native_tools_and_plain_style,
+    fold_old_tool_results, is_model_error_response, params_model_with_native_tools,
+    params_model_with_native_tools_and_plain_style,
     params_model_with_native_tools_and_reply_guidance, params_model_with_plain_style_context,
     params_model_with_plain_style_context_allow_empty, params_model_without_reply_guidance,
     plain_assistant_wire, system_wire, tool_result_wire, vision_failure_detail,
@@ -21,6 +21,7 @@ use crate::vision::VisionImage;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 
 /// 一轮里最多执行多少个原生工具调用。
 ///
@@ -96,14 +97,6 @@ impl ReminderCreateFailure {
     }
 }
 
-fn latest_user_message(messages: &[BotMemory]) -> Option<&str> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| matches!(message.role, Roles::User))
-        .map(|message| message.content.as_str())
-}
-
 /// 这一轮要不要**只**为了表情包把工具带上。
 ///
 /// 独立成一个函数是为了能单测：判定的两端都会出错——写宽了每个普通回合都多背一轮工具
@@ -159,10 +152,9 @@ pub(crate) async fn params_model_with_tool_access(
         messages,
         crate::model::prompt_prefix::is_conversation_turn(tool_context.context),
     );
-    // "工具轮"：这一轮本来就该带工具（群被暂停 / 语义层判定要查 / 关键词命中）。
-    let tool_turn = tool_context.group_paused
-        || tool_context.requires_structured_tool_turn()
-        || latest_user_message(messages).is_some_and(likely_requires_tool_protocol);
+    // "工具轮"：这一轮本来就该带工具（群被暂停 / 语义层判定要查）。
+    // `tool_request` 已并进 `requires_structured_tool_turn`；分类失败落中性，不再扫词表。
+    let tool_turn = tool_context.group_paused || tool_context.requires_structured_tool_turn();
     // 素材库有货时，外面挂的动作候选提示里已经点名了 `sticker_list`（见 `reply.rs` 的
     // `REPLY_ACTION_STICKER_FIELD`，判据与这里同一个 `is_available`）。工具只在工具轮下发的话，
     // 提示词让她去调、她手里却没有这个工具——只能凭印象编一个标签，或者答应发一张相册里
@@ -1348,7 +1340,7 @@ fn finish_reply_action_turn(content: String, outcome: ReplyActionOutcome) -> Rep
         ReplyActionOutcome::Absent => None,
         ReplyActionOutcome::Submitted(action) => Some(action),
         ReplyActionOutcome::Invalid(reason) => {
-            eprintln!("[WARN] reply_action 参数不可用，本轮按没有结构化动作处理 (原因: {reason})");
+            warn!("reply_action 参数不可用，本轮按没有结构化动作处理 (原因: {reason})");
             None
         }
     };
@@ -1403,10 +1395,9 @@ mod tests {
         ContextPromptMode, MAX_TOOL_CALLS_PER_ROUND, ReminderCreateFailure, ToolCallRefusal,
         classify_turn_tool_calls, completed_group_followup_response,
         completed_group_message_response, context_prompt_mode, interrupted_turn,
-        likely_requires_tool_protocol, merge_group_send_result, offers_sticker_tool_alone,
-        params_model_with_tool_access, refuse_tool_call, reminder_failure_response,
-        required_group_followup_failure, required_group_message_failure,
-        tool_result_has_task_status, tool_round_limit,
+        merge_group_send_result, offers_sticker_tool_alone, params_model_with_tool_access,
+        refuse_tool_call, reminder_failure_response, required_group_followup_failure,
+        required_group_message_failure, tool_result_has_task_status, tool_round_limit,
     };
     use crate::model::MessageDestination;
     use crate::model::reply::REPLY_ACTION_TOOL_NAME;
@@ -1453,6 +1444,7 @@ mod tests {
                 requires_group_message_send: false,
                 requires_group_followup: false,
                 requires_external_tool: false,
+                tool_request: false,
                 allow_reply_actions: false,
             };
             let counter = |name: &str| crate::metrics::recorded_today_named(name);
@@ -1550,6 +1542,7 @@ mod tests {
                 requires_group_message_send: false,
                 requires_group_followup: false,
                 requires_external_tool: false,
+                tool_request: false,
                 allow_reply_actions: false,
             };
             let total_before = crate::metrics::recorded_today_named("wire_prompt_blocks_total");
@@ -1607,31 +1600,41 @@ mod tests {
     }
 
     #[test]
-    fn message_action_words_do_not_expose_the_tool_registry() {
-        // @/quote/recall are handled by the separate, explicitly authorized
-        // reply-action path. They must not make an ordinary turn receive the
-        // tool registry, especially when the user is discussing the syntax.
-        for content in [
-            "这个 @ 符号在群里是什么意思？",
-            "引用这条消息是什么意思？",
-            "请解释一下怎么撤回消息",
-            "艾特和提及有什么区别？",
-            "删除消息这个功能怎么用？",
-            "搜索功能怎么用？",
-            "为什么要查询天气？",
-        ] {
-            assert!(
-                !likely_requires_tool_protocol(content),
-                "message-action discussion must stay out of tool mode: {content}"
-            );
-        }
-        for content in ["搜索 Rust 最新版本", "提醒我明天开会", "查一下现在天气"]
-        {
-            assert!(
-                likely_requires_tool_protocol(content),
-                "external-tool intent should still expose tools: {content}"
-            );
-        }
+    fn semantic_tool_request_exposes_the_registry_and_neutral_does_not() {
+        let closed = ToolExecutionContext {
+            subject_id: 42,
+            actor_user_id: 42,
+            speaker_person_id: None,
+            encoding: None,
+            is_admin: false,
+            is_main_admin: false,
+            context: "private_chat",
+            destination: MessageDestination::Private(42),
+            source_message_id: None,
+            scheduled: false,
+            group_paused: false,
+            runtime_bot: None,
+            sticker_teaching: None,
+            requires_reminder_create: false,
+            requires_agent_run_create: false,
+            requires_group_message_send: false,
+            requires_group_followup: false,
+            requires_external_tool: false,
+            tool_request: false,
+            allow_reply_actions: false,
+        };
+        assert!(
+            !closed.requires_structured_tool_turn(),
+            "neutral understanding must keep the registry closed"
+        );
+        let open = ToolExecutionContext {
+            tool_request: true,
+            ..closed
+        };
+        assert!(
+            open.requires_structured_tool_turn(),
+            "semantic tool_request is what opens the registry"
+        );
     }
 
     /// 提示词里点名了 `sticker_list`，那一轮就必须真的把工具下发。
@@ -1651,19 +1654,6 @@ mod tests {
         // 工具轮：不重复补（返回 false 不会让她少一个工具——工具轮本来就带全套）。
         assert!(!offers_sticker_tool_alone(true, true));
         assert!(!offers_sticker_tool_alone(true, false));
-
-        // 上面那条"她调不到"的判断依据：这几种真实问法都命中不了工具轮判据。
-        for content in [
-            "芸汐看看你的照片",
-            "发张表情包",
-            "你的照片给我看看",
-            "来个猫猫的表情",
-        ] {
-            assert!(
-                !likely_requires_tool_protocol(content),
-                "这句话不该被判成工具轮（否则这条补丁的前提就变了）: {content}"
-            );
-        }
     }
 
     #[test]
@@ -1687,6 +1677,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         assert_eq!(
@@ -1727,6 +1718,7 @@ mod tests {
             requires_group_message_send: false,
             requires_group_followup: false,
             requires_external_tool: false,
+            tool_request: false,
             allow_reply_actions: false,
         };
         assert_eq!(tool_round_limit(1, &context), 2);
@@ -1847,6 +1839,7 @@ mod tests {
                 requires_group_message_send: false,
                 requires_group_followup: false,
                 requires_external_tool: false,
+                tool_request: false,
                 allow_reply_actions: true,
             };
             let turn = with_mock_payload_model(
@@ -1927,6 +1920,7 @@ mod tests {
                 requires_group_message_send: false,
                 requires_group_followup: false,
                 requires_external_tool: false,
+                tool_request: false,
                 allow_reply_actions: true,
             };
             let turn = with_mock_payload_model(

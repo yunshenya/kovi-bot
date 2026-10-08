@@ -12,6 +12,7 @@ use sqlx_core::transaction::Transaction;
 use sqlx_postgres::{PgPool, Postgres};
 use std::collections::HashSet;
 use std::str::FromStr;
+use tracing::warn;
 use uuid::Uuid;
 use yunxi_core::{
     AffectState, ConversationId, ConversationKind, ConversationMember, ConversationMemberStore,
@@ -50,6 +51,7 @@ pub(crate) struct PersonDomainDeletion {
     pub(crate) relations: u64,
     pub(crate) goals: u64,
     pub(crate) world_model: u64,
+    pub(crate) behavioral_items: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,6 +145,7 @@ impl PersonDomainDeletion {
             + self.relations
             + self.goals
             + self.world_model
+            + self.behavioral_items
     }
 }
 
@@ -1071,6 +1074,13 @@ impl PostgresIdentityStore {
                 .await
                 .map_err(IdentityStoreError::storage)?
                 .rows_affected();
+            deleted.behavioral_items +=
+                query("DELETE FROM yunxi_behavioral_items WHERE person_id = $1")
+                    .bind(person_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(IdentityStoreError::storage)?
+                    .rows_affected();
             deleted.external_identities +=
                 query("DELETE FROM yunxi_external_identities WHERE person_id = $1")
                     .bind(person_id)
@@ -1149,6 +1159,13 @@ impl PostgresIdentityStore {
                 .await
                 .map_err(IdentityStoreError::storage)?
                 .rows_affected();
+            deleted.behavioral_items +=
+                query("DELETE FROM yunxi_behavioral_items WHERE conversation_id = $1")
+                    .bind(conversation_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(IdentityStoreError::storage)?
+                    .rows_affected();
         }
 
         transaction
@@ -1204,7 +1221,7 @@ impl PostgresIdentityStore {
                 // 与 `save_world` 取同一把锁：否则"擦除已提交、快照还在路上"会让
                 // 刚删掉的人被整表重写写回来。
                 if let Err(error) = super::schema::lock_world_snapshot(&mut transaction).await {
-                    eprintln!("[WARN] 世界模型擦除无法取得快照锁，身份数据已删除: {error}");
+                    warn!("世界模型擦除无法取得快照锁，身份数据已删除: {error}");
                     return 0;
                 }
                 match super::world_model_store::PostgresWorldModelStore::delete_person_domain_rows(
@@ -1232,7 +1249,7 @@ impl PostgresIdentityStore {
                 }
             }
             Err(error) => {
-                eprintln!("[WARN] 世界模型擦除无法开启事务，身份数据已删除: {error}");
+                warn!("世界模型擦除无法开启事务，身份数据已删除: {error}");
                 return 0;
             }
         };

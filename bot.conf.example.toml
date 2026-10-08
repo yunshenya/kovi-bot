@@ -390,6 +390,27 @@ silent_turn_importance = 15
 # 同一会话每小时最多落档多少条沉默回合（默认 20）。护栏针对"接续窗口内确定性放行"：
 # 热闹的群能在一小时里让大量未点名消息进入语义评估。超限只留日志、不落档。
 silent_turn_hourly_limit = 20
+# 检索质量（phase 4）。关掉 semantic_retrieval_enabled 即立刻回到词面子串 +
+# 字典序融合 + 背景补满——那是 2026-10-08「差一点」召回 43 条的那一套。
+# 其它旋钮只在开关打开时生效。短 / 低信息量查询走更高的地板，常常召回 0 条。
+semantic_retrieval_enabled = true
+retrieval_min_score_millis = 350
+retrieval_short_query_min_score_millis = 550
+retrieval_total_budget = 8
+retrieval_token_budget_chars = 1600
+retrieval_per_source_budget = 4
+retrieval_mmr_lambda_millis = 700
+# 硬去重只收近乎同一句（Jaccard 0.8，或两边都有向量时 cosine 0.95）。
+# 「他喜欢爵士」和「他去看了爵士演出」要都留下；「他喜欢爵士。」才合并。
+retrieval_near_duplicate_jaccard_millis = 800
+retrieval_near_duplicate_cosine_millis = 950
+retrieval_window_turns = 6
+retrieval_uninformative_char_ceiling = 6
+# 丢掉她自己刚刚发出去的会话行，避免几秒后把刚说错的话再召回顶格。
+exclude_own_outgoing_secs = 300
+# 召回账本：过线候选 ∪ 综合分最高的 N 行，再截到硬上限。评估仍看得到近失。
+recall_ledger_top_n = 16
+recall_ledger_max_rows = 48
 
 [mind]
 enabled = true
@@ -581,6 +602,16 @@ natural_drift_check_secs = 1800
 # 那条相处证据判定同量级）。写成 false 即回到原状：那些回合不再更新情绪/兴趣/
 # 关系等级，相处证据只剩群聊那一路。
 core_owned_enabled = true
+# 未点名回合的理解把握闸门。关掉则只走占位符与改判门槛。
+turn_confidence_gate_enabled = true
+# 未点名且模型自评理解把握低于此值时保持沉默（0..=1）。
+min_understanding_confidence = 0.55
+# 窗口里还有未看的图 / 未展开的转发时，未点名回合直接沉默。
+uncaptioned_blocks_unaddressed = true
+# Core/Mind 提案沉默时，未点名改判必须带原因和置信。关掉则维持旧行为。
+silence_override_gate_enabled = true
+# 未点名改判开口的最低置信（0..=1）。
+silence_override_min_confidence = 0.7
 
 [topic]
 recent_topic_cooldown_secs = 604800
@@ -686,6 +717,30 @@ provider = "disabled"
 mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
+# 近期窗口配图。auto = 配得上端点时启用；always / never 强制。
+# 端点（captioning_profile）：
+#   auto = 优先复用 [server_config] 的 DeepSeek 地址与同一把 key（不把主回复
+#          改成原生视觉；supports_vision 可以继续是 false）；
+#          否则 VISION_API_URL，再否则 intrinsic。
+#   host = 强制走 [server_config]（生产 DeepSeek 就写这个或留 auto）
+#   builtin / intrinsic / 档案 id（runtime/model_profiles.toml）
+# 观察到图就在后台配，回复路径不等待；没配完仍是 [图片，未查看] 并走把握闸门。
+captioning = "auto"
+captioning_profile = "auto"
+captioning_lazy = false
+captioning_timeout_ms = 20000
+captioning_daily_cap = 200
+captioning_rate_per_minute = 8
+captioning_queue_size = 16
+captioning_max_images = 4
+captioning_window_images = 8
+captioning_max_chars = 80
+captioning_max_pixels = 1000000
+# 用 OneBot get_forward_msg 展开转发；超时 fail-soft 只留 [转发消息]。
+forward_expand_enabled = true
+forward_expand_timeout_ms = 1500
+forward_expand_max_nodes = 8
+forward_expand_max_chars = 800
 
 # 世界传感器：让核心了解你真实世界的持久事实。默认开启（代码默认值）；
 # 未配置 [[world_sensors.sensors]] 时，默认内置一个检查本服务健康度的
@@ -838,8 +893,6 @@ caller_allowlist_file = "/home/ubuntu/napcat-qq-call/bridge/runtime/allowed-call
 # refuse_message 后静音（注意：接通后机器人无法挂断，这通电话会一直连着，直到
 # 对方挂断）。改成 true 则名单外直接不接，来电自然结束（对方听到"无人接听"）。
 caller_allowlist_enabled = false
-# 通话中对方说了这些词就当作"要求挂断"：她说一句 farewell 后真的挂断电话。
-hangup_keywords = ["挂断", "挂了吧", "先挂", "挂电话", "挂了", "不聊了"]
 farewell = "好，那我先挂啦，拜拜～"
 # 会话收尾时是否让桥真的挂断这通电话（默认 true）。
 #
@@ -1053,6 +1106,40 @@ warm_recovery_count = 2
 # group=… pressure=… reason=…`），可见回复一条不少，适合拿真实日志核对判据。
 group_cooling_enabled = true
 
+# 未点名插话与接续窗口的平滑降权（不到 0.6 硬静默）。被 @ / 被引用不受影响。
+# 对方明确让她别回（quiet commitment）仍是硬闸，不受这条曲线影响。
+interjection_tension_start = 0.15
+interjection_tension_end = 0.6
+interjection_tension_min_scale = 0.25
+interjection_cooling_start = 0.2
+interjection_cooling_end = 0.6
+interjection_cooling_min_scale = 0.25
+
+# 对方明确让她别回 / 先别说话：写成行为记忆里的 boundary（+ 她认下的 promise），
+# 开口闸同步查询。默认开。acknowledge_once = true 时，提出请求的那一轮最多回
+# 一句模型生成的确认，随后对该人（或全群）静默，直到过期或对方明确再把她叫回来。
+quiet_commitment_enabled = true
+quiet_commitment_default_secs = 14400
+quiet_commitment_max_secs = 86400
+quiet_commitment_acknowledge_once = true
+# Same-turn overlay: classify through the model gateway (fast/cheap profile)
+# before the speak gate. Timeout and error fail open to none; the async
+# relation-evidence path still confirms or lifts later. Skip when she has
+# no recent turn in that conversation and the message is not addressed to her.
+quiet_commitment_judge_enabled = true
+quiet_commitment_judge_profile = "fast"
+quiet_commitment_judge_timeout_ms = 1500
+quiet_commitment_judge_min_confidence = 0.7
+
+# 未完话题：考试、出行、生病、没答上的问题、被打断的故事。模型抽取，到期后
+# 用自己的话跟进。关掉 = 不再抽取、不再主动提起；库里已有的条目仍可进提示词。
+open_thread_enabled = true
+open_thread_min_confidence = 0.7
+open_thread_max_per_person = 3
+open_thread_max_total = 24
+open_thread_default_ttl_days = 14
+open_thread_min_relationship_level = 1
+
 # 相处证据交给模型判（默认开，2026-09-14 起）。
 #
 # 判据原来是一张硬编码字面表（UNFRIENDLY_MARKERS），已删除：它维护不到底——
@@ -1064,3 +1151,53 @@ group_cooling_enabled = true
 # 写成 false 会让这条通道**完全没有判据**（字面表已经没了），只该在排查模型
 # 调用本身出问题时临时使用。
 relation_evidence_model_enabled = true
+
+[feeling]
+# Lasting feelings toward a person or a group's atmosphere. They nudge
+# unsolicited / continuation chance and proactive eligibility; they never
+# override quiet commitment, night hours, daily limits, or cooldowns.
+# Extracted on the same post-turn JSON call as own-promises and open threads
+# (480-token output cap when threads or feelings are on). No extra model call.
+# enabled = false is the kill switch (no apply, no gate effect).
+enabled = true
+half_life_secs = 259200
+min_confidence = 0.6
+intensity_floor = 0.05
+speak_min_scale = 0.75
+speak_max_scale = 1.12
+proactive_min_scale = 0.70
+proactive_max_scale = 1.15
+warmth_speak_gain = 0.10
+hurt_speak_penalty = 0.18
+annoyance_speak_penalty = 0.14
+awkwardness_speak_penalty = 0.16
+warmth_proactive_gain = 0.06
+hurt_proactive_penalty = 0.20
+missing_proactive_gain = 0.12
+
+[episode]
+# Dated shared experiences with a person or a group. They hydrate as Data
+# with a relative-time label ("3天前") so she can recall them naturally.
+# They never quiet speak. They are not Mind yunxi_episodes or LTM rows.
+#
+# Consolidation is a separate 8s / 280-token model call at a conversation
+# burst boundary (idle 10 minutes, or the burst overflows). Not on every
+# turn, and not stuffed into the post-turn 480-token promise/thread/feeling
+# call. Empty bursts skip the call.
+# enabled = false is the kill switch.
+# callback_enabled defaults off: an anniversary reach-out still has to pass
+# quiet / night / daily limit / cooldown / relationship / affinity.
+enabled = true
+min_confidence = 0.7
+max_per_person = 8
+max_total = 48
+hydrate_limit = 3
+half_life_secs = 7776000
+salience_floor = 0.08
+protected_salience = 0.7
+idle_gap_secs = 600
+min_burst_turns = 2
+max_burst_turns = 24
+callback_enabled = false
+callback_min_salience = 0.8
+callback_min_relationship_level = 3

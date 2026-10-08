@@ -610,10 +610,11 @@ async fn observe(
         // reported so the host can release the lease they carry.
         let report = match outcome {
             ProcessingOutcome::Observed(observation) => {
+                let features = capture_pre_decision_features(&event, runtime);
                 let state_transitions = runtime.take_turn_transitions();
                 // 兼容宿主没有规划器：这一轮的动作总是"沉默"——而沉默也是决策的一种，
                 // 照样记一条（**缺席本身是训练数据**）。
-                let replay = crate::replay::TurnReplay::planned(
+                let mut replay = crate::replay::TurnReplay::planned(
                     &observation,
                     crate::replay::ReplayAction::Silent,
                     false,
@@ -621,6 +622,7 @@ async fn observe(
                     &state_transitions,
                     observation.expression_disposition,
                 );
+                attach_pre_decision(&mut replay, features, &event, runtime);
                 TurnReport {
                     outcome: TurnOutcome::Planned {
                         plan: DecisionPlan::silent(),
@@ -683,8 +685,12 @@ async fn record(
             actions,
             ..
         }) => {
+            let features = capture_pre_decision_features(event, runtime);
             let state_transitions = runtime.take_turn_transitions();
-            let report = planned_report(observation, &plan, actions, state_transitions);
+            let mut report = planned_report(observation, &plan, actions, state_transitions);
+            if let Some(replay) = report.replay.as_mut() {
+                attach_pre_decision(replay, features, event, runtime);
+            }
             observer.on_turn(event, &report).await;
         }
         Ok(PlannedProcessingOutcome::RejectedEvent { .. }) => {
@@ -699,6 +705,31 @@ async fn record(
         }
         Err(error) => observer.on_planner_error(event, &error).await,
     }
+}
+
+/// Snapshot pre-decision features from the inbound event and the runtime
+/// tracker. Must run **before** `take_turn_transitions` (that reset clears
+/// the frozen delta count) and **before** the speak/silent classification.
+fn capture_pre_decision_features(
+    event: &WorldEvent,
+    runtime: &CognitiveRuntime,
+) -> crate::PreDecisionFeatures {
+    crate::compute_pre_decision_features(
+        event,
+        runtime.scope_activity(),
+        runtime.pre_decision_delta_lines(),
+    )
+}
+
+fn attach_pre_decision(
+    replay: &mut crate::replay::TurnReplay,
+    features: crate::PreDecisionFeatures,
+    event: &WorldEvent,
+    runtime: &mut CognitiveRuntime,
+) {
+    let spoke = replay.chosen_action == crate::replay::ReplayAction::Speak.as_str();
+    replay.pre_decision = Some(features);
+    crate::commit_scope_activity(event, runtime.scope_activity_mut(), spoke);
 }
 
 fn planned_report(
@@ -743,7 +774,11 @@ fn planned_report(
     } else {
         crate::replay::ReplayAction::Silent
     };
-    let replay = crate::replay::TurnReplay::planned(
+
+    // The advisor already ran before dispatch (`apply_neuro_speak_gate`).
+    // chosen_action here is the action that actually happened after a neuro
+    // silent suppressed the reply or a neuro speak allowed the planned one.
+    let mut replay = crate::replay::TurnReplay::planned(
         &observation,
         chosen,
         !delivered_replies.is_empty(),
@@ -751,6 +786,19 @@ fn planned_report(
         &state_transitions,
         observation.expression_disposition,
     );
+    replay.decision_source = Some(
+        observation
+            .neuro_decision
+            .map(|record| record.source.as_str().to_owned())
+            .unwrap_or_else(|| "rules".to_owned()),
+    );
+    replay.decision_reason = Some(
+        observation
+            .neuro_decision
+            .map(|record| record.reason.as_str().to_owned())
+            .unwrap_or_else(|| "no_advisor".to_owned()),
+    );
+
     TurnReport {
         outcome: TurnOutcome::Planned {
             plan: plan.clone(),
@@ -1516,6 +1564,71 @@ mod tests {
     }
 
     #[test]
+    fn speaking_does_not_mutate_logged_pre_decision_features() {
+        let conversation_id = ConversationId::new();
+
+        struct ReplyModel {
+            conversation_id: ConversationId,
+        }
+
+        impl ModelBackend for ReplyModel {
+            fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+                let conversation_id = self.conversation_id;
+                Box::pin(async move {
+                    Ok(DecisionPlan {
+                        disposition: DecisionDisposition::Reply,
+                        intents: vec![CognitiveIntent::reply(
+                            conversation_id,
+                            MessageContent::text("在的"),
+                        )],
+                        state_updates: Vec::new(),
+                        expectations: Vec::new(),
+                        goal: None,
+                    })
+                })
+            }
+        }
+
+        let event = message_event(conversation_id);
+        let expected = crate::compute_pre_decision_features(
+            &event,
+            &crate::ScopeActivityTracker::default(),
+            0,
+        );
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+        runtime.install_services(CoreServices::new(Arc::new(ReplyModel { conversation_id })));
+        block_on(handle.submit(event)).expect("submit");
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
+
+        let replay = observer.replays[0]
+            .as_ref()
+            .expect("speak turn must carry a replay");
+        assert_eq!(replay.chosen_action, "speak");
+        let features = replay
+            .pre_decision
+            .as_ref()
+            .expect("pre-decision features must be attached");
+        assert_eq!(features.mentioned_bot, expected.mentioned_bot);
+        assert_eq!(features.reply_to_bot, expected.reply_to_bot);
+        assert_eq!(features.is_private, expected.is_private);
+        assert_eq!(features.secs_since_bot_spoke, None);
+        assert_eq!(features.secs_since_last_inbound, None);
+        assert_eq!(features.burst_len, 1);
+        assert_eq!(features.msg_chars, expected.msg_chars);
+        assert_eq!(features.has_question, expected.has_question);
+        assert!(
+            features.turngate_score.is_none(),
+            "TurnGate is not scored on this path"
+        );
+    }
+
+    #[test]
     fn each_round_sees_what_the_task_already_tried() {
         let conversation_id = ConversationId::new();
         let (handle, mut runtime) =
@@ -1988,6 +2101,331 @@ mod tests {
         assert!(
             TurnReport::collect_delivered(&reach_out_plan, &[delivered()]).is_empty(),
             "主动接触不是这一轮的产出，不能进 delivered_replies"
+        );
+    }
+
+    // Neuro advisor decision point tests. The advisor now runs before dispatch,
+    // so behavioral tests go through the driver; planned_report only records
+    // the source already stored on the observation.
+
+    struct StubAdvisor {
+        should_speak: bool,
+        probability: f32,
+    }
+    impl crate::TurnDecisionAdvisor for StubAdvisor {
+        fn advise(&self, replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            assert!(
+                replay.action_results == 0 && !replay.delivered,
+                "advisor must see pre-decision features, not execution outcomes"
+            );
+            Some(crate::TurnAdvice {
+                speak_probability: self.probability,
+                should_speak: self.should_speak,
+            })
+        }
+    }
+
+    struct UnavailableAdvisor;
+    impl crate::TurnDecisionAdvisor for UnavailableAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    /// Stands in for `[model.neuro] enabled = false`.
+    struct DisabledConfigAdvisor;
+    impl crate::TurnDecisionAdvisor for DisabledConfigAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    /// Stands in for a NeuroRuntime whose circuit breaker has tripped.
+    struct TrippedBreakerAdvisor;
+    impl crate::TurnDecisionAdvisor for TrippedBreakerAdvisor {
+        fn advise(&self, _replay: &crate::TurnReplay) -> Option<crate::TurnAdvice> {
+            None
+        }
+    }
+
+    struct ReplyModel {
+        conversation_id: ConversationId,
+    }
+    impl ModelBackend for ReplyModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            let conversation_id = self.conversation_id;
+            Box::pin(async move {
+                Ok(DecisionPlan::new(DecisionDisposition::Reply).with_intent(
+                    CognitiveIntent::reply(conversation_id, MessageContent::text("在的")),
+                ))
+            })
+        }
+    }
+
+    struct SilentModel;
+    impl ModelBackend for SilentModel {
+        fn plan<'a>(&'a self, _input: &'a PlannerInput) -> ModelBackendFuture<'a> {
+            Box::pin(async move { Ok(DecisionPlan::silent()) })
+        }
+    }
+
+    fn make_test_obs() -> crate::runtime::RuntimeObservation {
+        use crate::perception::attention::{
+            AttentionDisposition, AttentionReason, AttentionResult,
+        };
+        use crate::state::working::StateUpdate;
+        crate::runtime::RuntimeObservation {
+            event_id: crate::EventId::new(),
+            trace_id: crate::EventId::new(),
+            root_event_id: crate::EventId::new(),
+            event_type: crate::perception::event::EventType::MessageReceived,
+            scope: crate::EventScope::Global,
+            priority: crate::perception::event::EventPriority::Normal,
+            attention: AttentionResult {
+                disposition: AttentionDisposition::Attend,
+                reason: AttentionReason::AddressedToAgent,
+                salience: 70,
+            },
+            state: StateUpdate {
+                global_version: 0,
+                conversation_id: None,
+                conversation_version: None,
+                evicted_conversation: None,
+            },
+            stages: Default::default(),
+            expression_disposition: None,
+            neuro_decision: None,
+        }
+    }
+
+    fn drive_with_model_and_advisor(
+        conversation_id: ConversationId,
+        model: Arc<dyn ModelBackend>,
+        advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
+    ) -> Recorder {
+        drive_with_model_advisor_and_quiet(conversation_id, model, advisor, None)
+    }
+
+    fn drive_with_model_advisor_and_quiet(
+        conversation_id: ConversationId,
+        model: Arc<dyn ModelBackend>,
+        advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
+        quiet: Option<Arc<dyn crate::QuietSpeakGate>>,
+    ) -> Recorder {
+        let (handle, mut runtime) =
+            CognitiveRuntime::new(RuntimeConfig::default()).expect("runtime");
+        let mut services = CoreServices::new(model);
+        if let Some(advisor) = advisor {
+            services = services.with_neuro_advisor(advisor);
+        }
+        if let Some(quiet) = quiet {
+            services = services.with_quiet_speak_gate(quiet);
+        }
+        runtime.install_services(services);
+        block_on(handle.submit(message_event(conversation_id))).expect("submit");
+        let arbiter = arbiter();
+        let mut observer = Recorder {
+            replying_allowed: true,
+            ..Recorder::default()
+        };
+        block_on(drain(&mut runtime, &arbiter, &ImmediatePort, &mut observer));
+        observer
+    }
+
+    struct SuppressingQuietGate;
+    impl crate::QuietSpeakGate for SuppressingQuietGate {
+        fn consult(&self, _event: &WorldEvent) -> crate::QuietConsult {
+            crate::QuietConsult::suppress_turn()
+        }
+    }
+
+    #[test]
+    fn neuro_no_advisor_uses_rules() {
+        let obs = make_test_obs();
+        let plan = DecisionPlan::new(crate::DecisionDisposition::Reply);
+        let report = planned_report(obs, &plan, vec![], vec![]);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "silent");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(replay.decision_reason.as_deref(), Some("no_advisor"));
+    }
+
+    #[test]
+    fn neuro_unavailable_advisor_uses_rules() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_and_advisor(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            Some(Arc::new(UnavailableAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "speak");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+        assert_eq!(observer.delivered[0], vec!["在的".to_owned()]);
+    }
+
+    #[test]
+    fn neuro_disabled_config_uses_rules() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_and_advisor(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            Some(Arc::new(DisabledConfigAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "speak");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_tripped_breaker_uses_rules() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_and_advisor(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            Some(Arc::new(TrippedBreakerAdvisor) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "speak");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_unavailable")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_does_not_invent_a_reply() {
+        let observer = drive_with_model_and_advisor(
+            ConversationId::new(),
+            Arc::new(SilentModel),
+            Some(Arc::new(StubAdvisor {
+                should_speak: true,
+                probability: 0.9,
+            }) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "silent");
+        assert!(
+            observer.delivered[0].is_empty(),
+            "neuro speak must not invent template text"
+        );
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_spoke_without_generation")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_allows_planned_reply() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_and_advisor(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            Some(Arc::new(StubAdvisor {
+                should_speak: true,
+                probability: 0.9,
+            }) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "speak");
+        assert_eq!(observer.delivered[0], vec!["在的".to_owned()]);
+        assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_confirmed_speak")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_suppresses_planned_reply() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_and_advisor(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            Some(Arc::new(StubAdvisor {
+                should_speak: false,
+                probability: 0.1,
+            }) as Arc<dyn crate::TurnDecisionAdvisor>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "silent");
+        assert!(
+            observer.delivered[0].is_empty(),
+            "neuro silent must suppress the reply before dispatch"
+        );
+        assert_eq!(replay.decision_source.as_deref(), Some("neuro"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("advisor_overrode_speak")
+        );
+    }
+
+    #[test]
+    fn neuro_advisor_does_not_override_initiative() {
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let mut obs = make_test_obs();
+        obs.neuro_decision = Some(crate::neuro_advisor::NeuroDecisionRecord {
+            source: crate::neuro_advisor::NeuroDecisionSource::Rules,
+            reason: crate::neuro_advisor::NeuroDecisionReason::NonSpeakSilentAction,
+        });
+        let plan =
+            DecisionPlan::new(DecisionDisposition::Reply).with_intent(CognitiveIntent::proactive(
+                person_id,
+                MessageContent::text("在吗"),
+                crate::ProactiveMotive::CheckIn,
+                crate::SpeakMedium::Message,
+            ));
+        let actions = vec![ActionResult::Executed {
+            receipt: crate::executive::arbiter::ActionReceipt {
+                action_id: None,
+                idempotency_key: None,
+                admitted_at: Utc::now(),
+            },
+            outcome: ActionOutcome::Expression(ExpressionOutcome::Delivered {
+                external_reference: None,
+                message_id: None,
+                conversation_id: Some(conversation_id),
+            }),
+        }];
+        let report = planned_report(obs, &plan, actions, vec![]);
+        let replay = report.replay.as_ref().unwrap();
+        assert_eq!(replay.chosen_action, "initiative");
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some("non_speak_silent_action")
+        );
+    }
+
+    #[test]
+    fn quiet_commitment_suppresses_planned_reply_before_dispatch() {
+        let conversation_id = ConversationId::new();
+        let observer = drive_with_model_advisor_and_quiet(
+            conversation_id,
+            Arc::new(ReplyModel { conversation_id }),
+            None,
+            Some(Arc::new(SuppressingQuietGate) as Arc<dyn crate::QuietSpeakGate>),
+        );
+        let replay = observer.replays[0].as_ref().expect("replay");
+        assert_eq!(replay.chosen_action, "silent");
+        assert!(
+            observer.delivered[0].is_empty(),
+            "quiet commitment must drop the speak before dispatch"
+        );
+        assert_eq!(replay.decision_source.as_deref(), Some("rules"));
+        assert_eq!(
+            replay.decision_reason.as_deref(),
+            Some(crate::QUIET_COMMITMENT_REASON)
         );
     }
 }

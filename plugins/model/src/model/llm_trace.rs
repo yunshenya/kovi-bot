@@ -35,6 +35,12 @@ kovi::tokio::task_local! {
     static LLM_PURPOSE: &'static str;
 }
 
+kovi::tokio::task_local! {
+    /// Optional per-call model name (quiet judge `fast`/`cheap` stay on the live
+    /// endpoint; any other profile is sent as the request `model`).
+    static LLM_MODEL_OVERRIDE: String;
+}
+
 /// 给一段异步流程打上用途标签；期间发生的模型调用都归到这个名字下。
 ///
 /// 用 task-local 而不是加参数：模型调用散在几十处，逐个透传既容易漏、又会把
@@ -44,6 +50,26 @@ where
     F: std::future::Future<Output = T>,
 {
     LLM_PURPOSE.scope(purpose, future).await
+}
+
+/// Run `future` with an optional request-body model override.
+pub(crate) async fn with_model_override<F, T>(model: Option<String>, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    match model.filter(|name| !name.trim().is_empty()) {
+        Some(name) => LLM_MODEL_OVERRIDE.scope(name, future).await,
+        None => future.await,
+    }
+}
+
+/// Model name to put on the wire: an override if the current task set one.
+pub(crate) fn effective_model_name(configured: &str) -> String {
+    LLM_MODEL_OVERRIDE
+        .try_with(|name| name.clone())
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| configured.to_string())
 }
 
 /// 当前用途标签；没设过就记成 `unlabeled`——它本身就是"这里漏了打标签"的信号。
@@ -102,9 +128,11 @@ static PURPOSES: LazyLock<Mutex<HashMap<&'static str, PurposeStats>>> =
 /// 只登记**已经接上轨迹**的管线：列了却没接，报告会误报"从未调用"。
 /// 新管线接上 [`with_purpose`] 时同步登记在这里。
 ///
-/// 还没接的两条（如实记着，别假装覆盖了）：
-/// - 看图：`vision.rs` 有自己的 HTTP 客户端，不经 [`round_trip_model_request`]；
+/// 还没接的一条（如实记着，别假装覆盖了）：
 /// - 会话摘要：摘要文本是外部传进 `update_conversation_summary` 的，生成点未定位。
+///
+/// 配图 HTTP 不经 `round_trip_model_request`，但会在 `image_caption`
+/// 里打 `with_purpose` 并 `record_success` / `record_failure`。
 const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     ("core_reply", "Core 回复/规划（文本聊天的正式路径）"),
     ("private_reply", "私聊回复（旧链路）"),
@@ -115,6 +143,10 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     (
         "relation_evidence",
         "相处证据判定（指向她的消息是不友好/友好/中性）",
+    ),
+    (
+        "own_promise",
+        "自己的承诺与未完话题判定（答应/兑现/放开，以及未完话题的抽出与了结）",
     ),
     (
         "reflection_unresolved",
@@ -128,6 +160,14 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     (
         "decision_shadow",
         "决策 shadow 提问（在被门挡下的回合上问「你会不会开口」）",
+    ),
+    (
+        "quiet_commitment_judge",
+        "安静承诺判定（入站同步分类：停口 / 解除 / 无）",
+    ),
+    (
+        "image_caption",
+        "后台配图（DeepSeek / 内置视觉，不经主回复网关）",
     ),
 ];
 

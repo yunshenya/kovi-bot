@@ -23,14 +23,17 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
+use tracing::info;
 
 mod admin;
 mod agent_runs;
 mod agent_tasks;
 mod cognition;
 mod cognitive_model;
+mod episode;
 mod executive;
 mod expression;
+mod feeling;
 mod gag_ledger;
 mod group_interjection;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
@@ -64,8 +67,10 @@ pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
+pub use episode::EpisodeConfig;
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use expression::ExpressionConfig;
+pub use feeling::FeelingConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
 pub use mind::MindConfig;
@@ -112,6 +117,10 @@ pub struct ModelConfig {
     group_interjection: GroupInterjectionConfig,
     /// 相处信号与静默门控配置（默认只影子观察，不改变可见行为）
     silence: SilenceConfig,
+    /// Lasting feelings toward people / group atmosphere (speak + proactive).
+    feeling: FeelingConfig,
+    /// Dated shared experiences (behavioral episodes). Kill switch included.
+    episode: EpisodeConfig,
     /// 长期记忆与短期上下文配置
     memory: MemoryConfig,
     /// Persistent Mind v2 state and gradual behavior activation.
@@ -201,6 +210,8 @@ impl ModelConfig {
         self.group_interjection.validate()?;
         self.shadow.validate()?;
         self.silence.validate()?;
+        self.feeling.validate()?;
+        self.episode.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
         self.message_batch.validate()?;
@@ -248,7 +259,7 @@ impl ModelConfig {
             ));
         }
 
-        println!("[INFO] 配置验证通过");
+        info!("配置验证通过");
         Ok(())
     }
 
@@ -274,6 +285,14 @@ impl ModelConfig {
 
     pub fn silence(&self) -> &SilenceConfig {
         &self.silence
+    }
+
+    pub fn feeling(&self) -> &FeelingConfig {
+        &self.feeling
+    }
+
+    pub fn episode(&self) -> &EpisodeConfig {
+        &self.episode
     }
 
     pub fn memory(&self) -> &MemoryConfig {
@@ -331,6 +350,25 @@ impl ModelConfig {
         F: FnOnce(&mut crate::config::GroupInterjectionConfig),
     {
         edit(&mut self.group_interjection);
+    }
+
+    /// **仅供测试**：就地改理解闸门那一节，避免 `install` 一份全新默认配置
+    /// 把并行用例的其它节一起换掉。
+    #[cfg(test)]
+    pub(crate) fn set_understanding_for_test<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut crate::config::UnderstandingConfig),
+    {
+        edit(&mut self.understanding);
+    }
+
+    /// **仅供测试**：就地改视觉 / 配图那一节。
+    #[cfg(test)]
+    pub(crate) fn set_vision_for_test<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut crate::config::VisionConfig),
+    {
+        edit(&mut self.vision);
     }
 
     /// **仅供测试**：就地把 shadow 那一节的限额改掉。
@@ -1109,7 +1147,7 @@ mod tests {
     fn repository_configuration_loads_with_all_sections() {
         let config = ModelConfig::load().expect("仓库配置应可加载");
         assert_eq!(config.server_config().thinking_mode(), "disabled");
-        assert_eq!(config.memory().max_entries(), 1000);
+        assert_eq!(config.memory().max_entries(), 50_000);
         assert_eq!(config.mood().cache_ttl_secs(), 300);
         assert!(
             config.understanding().core_owned_enabled(),

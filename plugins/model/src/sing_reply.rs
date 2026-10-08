@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 /// 服务返回的模板摘要。
 #[derive(Debug, Clone, Deserialize)]
@@ -62,7 +63,7 @@ pub(crate) async fn templates(config: &QqSingConfig) -> Vec<SingTemplate> {
             fetched
         }
         Err(error) => {
-            eprintln!("[WARN] 取歌声模板清单失败，沿用上次结果: {error}");
+            warn!("取歌声模板清单失败，沿用上次结果: {error}");
             let cache = TEMPLATE_CACHE.lock().await;
             cache
                 .as_ref()
@@ -122,7 +123,7 @@ pub(crate) async fn build_sing_message(
     {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("[WARN] 歌声合成客户端创建失败，回退: {error}");
+            warn!("歌声合成客户端创建失败，回退: {error}");
             return None;
         }
     };
@@ -134,7 +135,7 @@ pub(crate) async fn build_sing_message(
     {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("[WARN] 歌声合成请求失败，回退: {error}");
+            warn!("歌声合成请求失败，回退: {error}");
             return None;
         }
     };
@@ -151,12 +152,12 @@ pub(crate) async fn build_sing_message(
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("[WARN] 读取歌声合成结果失败，回退: {error}");
+            warn!("读取歌声合成结果失败，回退: {error}");
             return None;
         }
     };
     if bytes.is_empty() {
-        eprintln!("[WARN] 歌声合成返回了空音频，回退");
+        warn!("歌声合成返回了空音频，回退");
         return None;
     }
 

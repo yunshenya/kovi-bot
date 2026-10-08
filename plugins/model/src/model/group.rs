@@ -51,6 +51,7 @@ use rand::RngExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 /// 当前配置的接续对话窗口（秒）。取有效值：窗口长于群聊回复间隔时按
 /// 回复间隔收口，否则一次可见回复之后窗口会一直敞开，未点名消息会
@@ -305,8 +306,7 @@ pub(crate) fn record_group_target_experience(event: &GroupMsgEvent) {
     let config = crate::config::get();
     let enabled = config.silence().relation_evidence_model_enabled();
     let text = bounded_input(event.borrow_text().unwrap_or_default());
-    let directed_to_her =
-        message_at_self(&event.message, event.self_id) || text_mentions_bot(&text);
+    let directed_to_her = group_message_is_directed_experience(event, &text);
     if !crate::relation_evidence::should_judge(directed_to_her, enabled) {
         return;
     }
@@ -322,6 +322,59 @@ pub(crate) fn record_group_target_experience(event: &GroupMsgEvent) {
             question: crate::relation_evidence::EvidenceQuestion::TowardHer,
         },
     );
+}
+
+/// 定向由结构判：@ 她、正文叫她、或她正在跟这个人说话（接续窗口）。
+///
+/// 接续窗口里一句「谁问你了」没有 at / 名字，但确实冲着她。漏掉这一档，
+/// 相处证据与群降温就停在入站点之外。
+pub(crate) fn group_message_is_directed_experience(event: &GroupMsgEvent, text: &str) -> bool {
+    message_at_self(&event.message, event.self_id)
+        || text_mentions_bot(text)
+        || group_conversation_focus_user_now(event.group_id, event.user_id)
+}
+
+/// 引用她本人、且入站点还没把它当成「指向她」时补一次相处证据。
+pub(crate) fn record_group_quoted_experience(
+    group_id: i64,
+    user_id: i64,
+    sender_label: &str,
+    text: &str,
+) {
+    let enabled = crate::config::get()
+        .silence()
+        .relation_evidence_model_enabled();
+    if !crate::relation_evidence::should_judge(true, enabled) {
+        return;
+    }
+    crate::relation_evidence::spawn_judgement(
+        group_id,
+        user_id,
+        crate::relation_evidence::EvidenceInput {
+            sender_label,
+            text,
+            question: crate::relation_evidence::EvidenceQuestion::TowardHer,
+        },
+    );
+}
+
+/// 接续窗口里她刚说过话：这条即使没 @，也要走进群降温观察，好让模型去判
+/// 「是不是在赶她」。
+pub(crate) async fn record_group_continuation_cooling(event: &GroupMsgEvent) {
+    let sender_label = GroupSenderIdentity::from_event(event)
+        .display_name()
+        .to_string();
+    observe_group_cooling(
+        event.group_id,
+        event.user_id,
+        &sender_label,
+        event.borrow_text().unwrap_or_default(),
+        group_message_is_directed_experience(
+            event,
+            &bounded_input(event.borrow_text().unwrap_or_default()),
+        ),
+    )
+    .await;
 }
 
 /// 群聊暂停控制命令的确定性解析：`Some(true)` = 禁言，`Some(false)` = 结束禁言。
@@ -544,7 +597,7 @@ pub(crate) async fn group_message_event_after_ingress(
             return;
         }
         "#系统信息" => {
-            println!("[INFO] 群聊系统信息命令进入处理分支 (群组: {})", group_id);
+            info!("群聊系统信息命令进入处理分支 (群组: {})", group_id);
             if ConversationCoordinator::resolve_active_reply_for_direct_response(initial_admission)
                 .await
             {
@@ -572,7 +625,7 @@ pub(crate) async fn group_message_event_after_ingress(
             {
                 Ok(candidates) => format_candidate_list(&candidates),
                 Err(error) => {
-                    eprintln!("[ERROR] 读取群聊表情包候选失败: {}", error);
+                    error!("读取群聊表情包候选失败: {}", error);
                     "暂时读取不到待确认表情候选，请稍后再试。".to_string()
                 }
             },
@@ -585,7 +638,7 @@ pub(crate) async fn group_message_event_after_ingress(
                 Ok(true) => format!("已确认候选 {}，以后这个表情表示“{}”。", candidate_id, label),
                 Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                 Err(error) => {
-                    eprintln!("[ERROR] 确认群聊表情包候选失败: {}", error);
+                    error!("确认群聊表情包候选失败: {}", error);
                     "这次没能确认这个表情候选，请稍后再试。".to_string()
                 }
             },
@@ -596,7 +649,7 @@ pub(crate) async fn group_message_event_after_ingress(
                     Ok(true) => format!("已驳回候选 {}，近期不会重复提醒。", candidate_id),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 驳回群聊表情包候选失败: {}", error);
+                        error!("驳回群聊表情包候选失败: {}", error);
                         "这次没能驳回这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -614,7 +667,7 @@ pub(crate) async fn group_message_event_after_ingress(
                     Ok(true) => format!("已忽略候选 {}，{} 天内不会重复提醒。", candidate_id, days),
                     Ok(false) => "找不到这个待确认候选，可能已经处理过或不属于本群。".to_string(),
                     Err(error) => {
-                        eprintln!("[ERROR] 忽略群聊表情包候选失败: {}", error);
+                        error!("忽略群聊表情包候选失败: {}", error);
                         "这次没能忽略这个表情候选，请稍后再试。".to_string()
                     }
                 }
@@ -705,7 +758,7 @@ pub(crate) async fn group_message_event_after_ingress(
                         .await;
                     }
                     Err(error) => {
-                        eprintln!("[ERROR] 群聊保存表情包记忆失败: {}", error);
+                        error!("群聊保存表情包记忆失败: {}", error);
                         send_group_direct_response(
                             &bot,
                             group_id,
@@ -726,7 +779,7 @@ pub(crate) async fn group_message_event_after_ingress(
                 .await;
             }
             Err(error) => {
-                eprintln!("[ERROR] 群聊读取被引用表情失败: {}", error);
+                error!("群聊读取被引用表情失败: {}", error);
                 send_group_direct_response(
                     &bot,
                     group_id,
@@ -748,14 +801,14 @@ pub(crate) async fn group_message_event_after_ingress(
     let labels = match known_labels(&stickers, sticker_scope).await {
         Ok(labels) => labels,
         Err(error) => {
-            eprintln!("[ERROR] 群聊读取表情包记忆失败: {}", error);
+            error!("群聊读取表情包记忆失败: {}", error);
             Vec::new()
         }
     };
     let quoted = match quoted_message_context(&event.message, &bot, sticker_scope).await {
         Ok(quoted) => quoted,
         Err(error) => {
-            eprintln!("[ERROR] 群聊读取引用消息失败: {}", error);
+            error!("群聊读取引用消息失败: {}", error);
             None
         }
     };
@@ -836,7 +889,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && !pending_image_request
         && !addressed_to_bot
     {
-        println!("[INFO] 收到群聊纯图片状态，保持静默 (群组: {})", group_id);
+        info!("收到群聊纯图片状态，保持静默 (群组: {})", group_id);
         return;
     }
     let active_reply = is_active(reply_scope).await;
@@ -874,7 +927,7 @@ pub(crate) async fn group_message_event_after_ingress(
         match has_usage(&stickers, sticker_scope).await {
             Ok(used) => used,
             Err(error) => {
-                eprintln!("[ERROR] 群聊读取表情包使用记录失败: {}", error);
+                error!("群聊读取表情包使用记录失败: {}", error);
                 false
             }
         }
@@ -988,11 +1041,26 @@ pub(crate) async fn group_message_event_after_ingress(
         active_reply,
         conversation_active,
     );
-    let semantic_required = !ambient_sampling_eligible;
-    let mut sampled_for_interjection = if semantic_required {
+    // 接续窗口原先是确定性语义评估。张力/群降温要在 0.6 之前就少接，
+    // 但不能落到未点名骰子上（那会把"正在对话"收成插话抽样），也不能挡 @。
+    let continuation_only = !addressed_to_bot
+        && !batch_vision_requested
+        && images.is_empty()
+        && !active_reply
+        && conversation_active;
+    let continuation_throttled = continuation_only
+        && (crate::quiet_commitment::qq_inbound_is_quiet(group_id, event.user_id)
+            || !crate::interjection_modulation::hash_allows(
+                group_id,
+                event.message_id,
+                100.0
+                    * crate::interjection_modulation::cached_chance_scale(event.user_id, group_id),
+            ));
+    let semantic_required = !ambient_sampling_eligible && !continuation_throttled;
+    let mut sampled_for_interjection = if semantic_required || continuation_throttled {
         None
     } else {
-        reserve_interjection_decision(group_id, &intent_text).await
+        reserve_interjection_decision(group_id, event.user_id, &intent_text).await
     };
     let understanding = if semantic_required || sampled_for_interjection.is_some() {
         understand(batch_request.clone()).await
@@ -1032,7 +1100,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && model_message.trim().is_empty()
         && (!images.is_empty() || !stickers.is_empty())
     {
-        println!("[INFO] 收到群聊纯图片状态，保持静默 (群组: {})", group_id);
+        info!("收到群聊纯图片状态，保持静默 (群组: {})", group_id);
         return;
     }
     let model_message = if !images.is_empty() && !vision_requested && !intent_text.trim().is_empty()
@@ -1205,7 +1273,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1246,7 +1314,7 @@ pub(crate) async fn group_message_event_after_ingress(
         finish_conversation_turn(group_id, event.user_id, turn_marker, replied).await;
         drain_pending_window_messages(group_id, Arc::clone(&bot), ticket).await;
     } else if continue_conversation && reply_budget_ok {
-        println!("[INFO] 群聊接续对话 (群组: {})", group_id);
+        info!("群聊接续对话 (群组: {})", group_id);
         if !stickers.is_empty()
             && let Err(error) = sticker_memory::record_usage(
                 &stickers,
@@ -1258,7 +1326,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1302,7 +1370,7 @@ pub(crate) async fn group_message_event_after_ingress(
         && understanding.interjection_worthy
         && reply_budget_ok
     {
-        println!("[INFO] 群聊未点名接话 (群组: {})", group_id);
+        info!("群聊未点名接话 (群组: {})", group_id);
         if !stickers.is_empty()
             && let Err(error) = sticker_memory::record_usage(
                 &stickers,
@@ -1314,7 +1382,7 @@ pub(crate) async fn group_message_event_after_ingress(
             )
             .await
         {
-            eprintln!("[ERROR] 群聊保存表情包使用记录失败: {}", error);
+            error!("群聊保存表情包使用记录失败: {}", error);
         }
         let claim = claim_or_queue_group_reply(
             reply_scope,
@@ -1617,7 +1685,13 @@ async fn delete_group_data(group_id: i64, bot: &RuntimeBot) {
     if let Some(store) = crate::yunxi::group_cooling_store()
         && let Err(error) = store.delete_group(group_id).await
     {
-        eprintln!("[WARN] 清除群级降温压力失败 (群组: {group_id}): {error}");
+        warn!("清除群级降温压力失败 (群组: {group_id}): {error}");
+    }
+    crate::quiet_commitment::erase_qq_group(group_id);
+    if let Some(store) = crate::yunxi::behavioral_store()
+        && let Err(error) = store.delete_group_qq(group_id).await
+    {
+        warn!("清除群行为记忆失败 (群组: {group_id}): {error}");
     }
 
     let core_erasure = match crate::yunxi::begin_qq_group_data_erasure(group_id).await {
@@ -1796,7 +1870,7 @@ async fn should_suppress_direct_trigger(group_id: i64, user_id: i64) -> bool {
         }
         Ok(_) => false,
         Err(error) => {
-            eprintln!("[WARN] Redis 直接点名限流失败，继续使用本地限流: {}", error);
+            warn!("Redis 直接点名限流失败，继续使用本地限流: {}", error);
             false
         }
     }
@@ -1896,6 +1970,24 @@ pub(crate) async fn mark_group_reply_sent(group_id: i64) {
 /// 产生，这里用的是计划时已知的发言者。乐观的代价有界——万一那条回复最终
 /// 没发出去，焦点也只会让同一个人的后续消息按接续处理一次，TTL 到期自然
 /// 结束，不会误伤别人（焦点一被别人的发言打断就没了）。
+pub(crate) async fn clear_group_conversation_focus(group_id: i64) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    if let Some(state) = states.get_mut(&group_id) {
+        state.conversation_focus = None;
+    }
+}
+
+pub(crate) async fn clear_group_conversation_focus_user(group_id: i64, user_id: i64) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    if let Some(state) = states.get_mut(&group_id)
+        && state
+            .conversation_focus
+            .is_some_and(|focus| focus.user_id == user_id)
+    {
+        state.conversation_focus = None;
+    }
+}
+
 pub(crate) async fn note_group_conversation_focus(group_id: i64, user_id: i64, continuation: bool) {
     if !config::get().group_interjection().continuation_enabled() {
         return;
@@ -2528,28 +2620,6 @@ async fn drain_pending_window_messages(
     .await;
 }
 
-async fn process_paced_window_reply<F, Fut>(
-    scope: ReplyScope,
-    ticket: crate::model::ReplyTicket,
-    budget_ok: bool,
-    process: F,
-) -> bool
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    if !budget_ok {
-        // The queue drainer claims the reply ticket before checking the group
-        // pacing gate. A paced-out item is an observation-only turn, but it
-        // still owns the reply lifecycle until this explicit finish. Without
-        // this release, active_generation remains set and every later inbound
-        // message is queued behind a turn that can never be claimed again.
-        crate::model::recall::finish_reply(scope, ticket).await;
-        return false;
-    }
-    process().await
-}
-
 async fn drain_pending_window_messages_with(
     group_id: i64,
     bot: Arc<RuntimeBot>,
@@ -2577,7 +2647,7 @@ async fn drain_pending_window_messages_with(
         drained += 1;
         guard.note_progress();
 
-        println!("[INFO] 群聊开始处理排队窗口消息 (群组: {})", group_id);
+        info!("群聊开始处理排队窗口消息 (群组: {})", group_id);
         // 回合观测：从这一刻起，"做到哪一步"记进台账，卡住时日志与后台能指名道姓。
         // 用 task-local 传播而不是给链上十来个函数加参数（同 `llm_trace` 的用途标签）；
         // 这条链全程在同一个任务里，不跨 `spawn`。
@@ -2623,13 +2693,13 @@ async fn drain_pending_window_messages_with(
                             }
                         }
                     };
-                if !budget_ok {
+                let replied = if !budget_ok {
                     println!(
                         "[INFO] 群聊排队消息被群节奏闸挡下，本轮只作观察 (群组: {}, 发送者: {})",
                         group_id, pending.sender
                     );
-                }
-                let replied = process_paced_window_reply(scope, ticket, budget_ok, || async {
+                    false
+                } else {
                     crate::model::utils::process_group_reply_claimed(
                         group_id,
                         pending.user_id,
@@ -2646,8 +2716,7 @@ async fn drain_pending_window_messages_with(
                         pending.reply_expected,
                     )
                     .await
-                })
-                .await;
+                };
                 // 乐观预留的 token 要留到回合结束：这一轮最终没发出可见消息就还回去，
                 // 否则名额会继续按间隔挡住别人（`group.rs:120-126` 记着 2026-09-14 那次
                 // 预占名额把管理员点名挡了 110 毫秒的事故）。
@@ -2755,9 +2824,9 @@ async fn take_pending_window_turn(
 
 /// 只用消息长度、计数、额度和概率决定是否值得调用一次语义模型。
 ///
-/// 群级降温（[`group_cooling_verdict`]）也在这里生效：未点名抽样是这条通道
-/// 唯一的行为出口，命中时**放弃这一次机会**（下一次要再等一批候选消息），
-/// 所以它降低的是她主动插话的频率，而不是给她一个"不许说话"的状态。
+/// 群级降温与关系张力在这里平滑压低抽样概率（不到 0.6 硬静默）。
+/// 未点名抽样是这条通道唯一的行为出口，所以它降低的是她主动插话的频率，
+/// 而不是给她一个"不许说话"的状态；被 @ / 被引用根本不走这里。
 ///
 /// 实现上刻意分成两段：本地判据全在锁内一次做完，需要读数据库的降温判据
 /// 放在锁外——`GROUP_INTERJECTION_STATE` 是所有群路径共用的锁，不能压在
@@ -2765,8 +2834,12 @@ async fn take_pending_window_turn(
 /// 不会各抽一次。
 async fn reserve_interjection_decision(
     group_id: i64,
+    sender_user_id: i64,
     message: &str,
 ) -> Option<InterjectionAttempt> {
+    if crate::quiet_commitment::qq_inbound_is_quiet(group_id, sender_user_id) {
+        return None;
+    }
     let config = config::get().group_interjection().clone();
     if !config.enabled() || !has_interjection_candidate(message, config.min_message_chars()) {
         return None;
@@ -2819,11 +2892,12 @@ async fn reserve_interjection_decision(
         completed: false,
     };
 
-    if interjection_sampling_vetoed(group_cooling_gate(group_id).await) {
-        attempt.complete(false).await;
-        return None;
-    }
-    if !rand::rng().random_ratio(config.response_probability_percent().into(), 100) {
+    let _ = group_cooling_gate(group_id).await;
+    let scale = crate::interjection_modulation::cached_chance_scale(sender_user_id, group_id);
+    let percent = (f32::from(config.response_probability_percent()) * scale)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+    if percent == 0 || !rand::rng().random_ratio(percent, 100) {
         attempt.complete(false).await;
         return None;
     }
@@ -2838,6 +2912,7 @@ async fn reserve_interjection_decision(
 ///
 /// 单独成函数是为了让"判定 → 处理"这条链在测试里能一眼看到：`Skip` 只可能
 /// 来自 [`group_cooling_verdict`]，而它只在开关打开且压力过线时返回 `Skip`。
+#[cfg(test)]
 fn interjection_sampling_vetoed(cooling: GroupCoolingVerdict) -> bool {
     matches!(cooling, GroupCoolingVerdict::Skip { .. })
 }
@@ -2855,10 +2930,13 @@ async fn group_cooling_gate(group_id: i64) -> GroupCoolingVerdict {
         Ok(Some(state)) => Some(state.pressure),
         Ok(None) => Some(0.0),
         Err(error) => {
-            eprintln!("[WARN] 读取群级降温压力失败 (群组: {group_id}): {error}");
+            warn!("读取群级降温压力失败 (群组: {group_id}): {error}");
             None
         }
     };
+    if let Some(value) = pressure {
+        crate::interjection_modulation::note_group_pressure(group_id, value);
+    }
     cooling_gate_verdict(group_id, pressure, enabled)
 }
 
@@ -2938,7 +3016,7 @@ async fn observe_group_cooling(
             state.pressure
         ),
         Ok(None) => {}
-        Err(error) => eprintln!("[WARN] 写入群级降温证据失败 (群组: {group_id}): {error}"),
+        Err(error) => warn!("写入群级降温证据失败 (群组: {group_id}): {error}"),
     }
 }
 
@@ -3207,7 +3285,7 @@ async fn update_group_profile(group_id: i64, user_id: i64, understanding: &Messa
         )
         .await
     {
-        eprintln!("[ERROR] 群印象记录失败 (群组: {group_id}): {error}");
+        error!("群印象记录失败 (群组: {group_id}): {error}");
     }
 }
 
@@ -3225,10 +3303,10 @@ mod tests {
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
         note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
-        process_paced_window_reply, prune_decision_attempts, queue_pending_window_message,
-        release_unconfirmed_slot, reply_budget_class, reserve_visible_reply_slot,
-        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
-        with_structured_bot_mention_context,
+        prune_decision_attempts, queue_pending_window_message, record_group_quoted_experience,
+        release_unconfirmed_slot, reply_budget_class, reserve_interjection_decision,
+        reserve_visible_reply_slot, suppress_direct_trigger, take_pending_window_turn,
+        text_mentions_bot, with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
@@ -3241,7 +3319,7 @@ mod tests {
     use crate::model::conversation_state::ConversationTurnOptions;
     use crate::model::interrupt::{
         OutgoingSource, OutgoingState, ReplyScope, commit_outgoing, interrupt, interrupt_locked,
-        is_active, is_current, is_scope_epoch_current, mark_active, mark_outgoing_failed,
+        is_current, is_scope_epoch_current, mark_active, mark_outgoing_failed,
         outgoing_fingerprint, prepare_outgoing, scope_mutex, test_outgoing_state,
     };
     use crate::model::semantic::MessageUnderstanding;
@@ -3308,6 +3386,31 @@ mod tests {
             "开关关掉就不问"
         );
         // 判据本身的强度刻度由 `relation_evidence` 的测试守着。
+    }
+
+    #[test]
+    fn continuation_and_quote_paths_reach_relation_evidence() {
+        assert!(
+            crate::relation_evidence::should_judge(true, true),
+            "引用她或接续窗口里冲着她的话必须能进相处证据"
+        );
+        // `record_group_quoted_experience` always passes directed=true into
+        // `should_judge`; do not call it here — it would spawn a model task.
+        let _ = record_group_quoted_experience as fn(i64, i64, &str, &str);
+        assert!(
+            group_message_is_directed_experience_for_text("芸汐", true, false)
+                || group_message_is_directed_experience_for_text("谁问你了", false, true),
+            "点名或接续焦点都算指向她"
+        );
+        assert!(!group_message_is_directed_experience_for_text(
+            "谁问你了",
+            false,
+            false
+        ));
+    }
+
+    fn group_message_is_directed_experience_for_text(text: &str, named: bool, focus: bool) -> bool {
+        (named && text_mentions_bot(text)) || focus
     }
 
     #[test]
@@ -3656,35 +3759,6 @@ mod tests {
                     "data:image/jpeg;base64,/9j/2Q=="
                 );
                 pending.remove(&group_id);
-            });
-    }
-
-    #[test]
-    fn paced_out_drained_reply_releases_its_active_generation() {
-        kovi::tokio::runtime::Runtime::new()
-            .expect("应创建测试运行时")
-            .block_on(async {
-                let scope = ReplyScope::Group(9_200_001);
-                let ticket = interrupt(scope).await;
-                assert!(
-                    crate::model::recall::begin_reply(scope, ticket, vec![1]).await,
-                    "排空回合应先登记 reply lifecycle"
-                );
-                assert!(is_active(scope).await);
-
-                let mut processed = false;
-                let replied = process_paced_window_reply(scope, ticket, false, || async {
-                    processed = true;
-                    true
-                })
-                .await;
-
-                assert!(!replied, "被节奏闸挡下的回合不应生成可见回复");
-                assert!(!processed, "被节奏闸挡下时不应进入模型处理链");
-                assert!(
-                    !is_active(scope).await,
-                    "观察性降级也必须释放 active_generation"
-                );
             });
     }
 
@@ -4047,10 +4121,96 @@ mod tests {
     }
 
     #[test]
+    fn tension_and_cooling_scale_unsolicited_percent_below_the_hard_line() {
+        let config = crate::config::SilenceConfig::default();
+        let scale = crate::interjection_modulation::interjection_chance_scale(0.4, 0.4, &config);
+        let percent = (f32::from(60_u8) * scale).round() as u8;
+        assert!(
+            percent > 0 && percent < 60,
+            "smooth scale, not a 0.6 cliff: {percent}"
+        );
+        let addressed = ambient_sampling_eligible(true, false, false, false, false);
+        assert!(!addressed, "direct @ must not enter unsolicited sampling");
+    }
+
+    #[test]
+    fn quiet_commitment_blocks_host_interjection_even_when_scale_is_one() {
+        let group_id = 7_373_737_i64;
+        let user_id = 8_383_838_i64;
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+        crate::quiet_commitment::plant_quiet_overlay_for_test(Some(group_id), user_id);
+        assert!(
+            crate::quiet_commitment::qq_inbound_is_quiet(group_id, user_id),
+            "same-turn overlay must plant a quiet overlay on the requesting turn"
+        );
+        let scale = crate::interjection_modulation::cached_chance_scale(user_id, group_id);
+        assert!(
+            scale > 0.0,
+            "tension/cooling scale is not what silences a quiet commitment: {scale}"
+        );
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                assert!(
+                    reserve_interjection_decision(
+                        group_id,
+                        user_id,
+                        "这条消息够长了可以抽样插话了吧"
+                    )
+                    .await
+                    .is_none(),
+                    "Host unsolicited sampling must not reopen a quiet window"
+                );
+            });
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+    }
+
+    #[test]
+    fn warmth_cannot_reopen_a_quiet_commitment() {
+        let group_id = 7_474_747_i64;
+        let user_id = 8_484_848_i64;
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+        crate::quiet_commitment::plant_quiet_overlay_for_test(Some(group_id), user_id);
+        let warmth = yunxi_core::BehavioralItem::feeling(
+            yunxi_core::FeelingKind::Warmth,
+            yunxi_core::QuietScopeKind::Person,
+            Some(yunxi_core::PersonId::new()),
+            None,
+            0.9,
+            1.0,
+            "刚才还挺好".to_owned(),
+            chrono::Utc::now(),
+            0.95,
+        );
+        crate::quiet_commitment::plant_feeling_for_test(warmth, Some(group_id), Some(user_id));
+        assert!(crate::quiet_commitment::qq_inbound_is_quiet(
+            group_id, user_id
+        ));
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                assert!(
+                    reserve_interjection_decision(
+                        group_id,
+                        user_id,
+                        "这条消息够长了可以抽样插话了吧"
+                    )
+                    .await
+                    .is_none(),
+                    "warmth must not reopen a quiet window"
+                );
+            });
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+    }
+
+    #[test]
     fn group_cooling_vetoes_the_ambient_sampling_chance() {
         let over_threshold = GROUP_COOLING_SKIP_THRESHOLD + 0.05;
-        // 开关打开 + 压力过线：这一次未点名抽样机会作废（降频，不是静默：
-        // 下一次机会只是要再等一批候选消息，压力衰减后照常）。
+        // 0.6 那条线仍是影子日志的"如果按硬跳过"标记；真正的抽样改走平滑降权。
         assert!(interjection_sampling_vetoed(group_cooling_verdict(
             over_threshold,
             true

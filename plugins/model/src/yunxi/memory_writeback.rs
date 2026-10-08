@@ -215,7 +215,7 @@ impl MemoryWriteback {
                 MemoryKind::Conversation,
                 WRITEBACK_IMPORTANCE,
                 occurred_at,
-                &[],
+                writeback_line_tags(line, &reply),
                 MindSource::Conversation,
             )
             .await
@@ -405,6 +405,14 @@ pub(crate) fn private_inbound_line(user_id: i64, nickname: &str, text: &str) -> 
     .to_string()
 }
 
+fn writeback_line_tags(line: &str, reply: &str) -> &'static [&'static str] {
+    if !reply.is_empty() && line == reply {
+        &[yunxi_core::OWN_OUTGOING_TAG]
+    } else {
+        &[]
+    }
+}
+
 /// 她说出去的话。与 V1 一致：一条回复（多段气泡由调用方用换行连接）。
 /// 空回复返回空串，调用方据此决定不写这一条。
 pub(crate) fn reply_line(reply: &str) -> String {
@@ -481,6 +489,20 @@ impl SenderNames {
             .into_iter()
             .find(|value| !value.trim().is_empty())
             .map_or_else(|| "未设置昵称".to_string(), str::to_string)
+    }
+
+    /// Person-profile line: current group card first, QQ nickname secondary.
+    /// Empty when both names are blank so we do not invent a label.
+    #[must_use]
+    pub(crate) fn addressing_context_line(&self) -> Option<String> {
+        if self.card.is_empty() && self.nickname.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "此刻称呼：群名片={}；QQ昵称={}。默认用当前群名片称呼对方，名片为空时再用 QQ 昵称。对方明确要求换叫法时按对方说的来。",
+            serde_json::Value::String(self.card.clone()),
+            serde_json::Value::String(self.nickname.clone()),
+        ))
     }
 }
 
@@ -763,6 +785,39 @@ mod tests {
         assert!(
             super::standing_requirement_owner(None, group).is_err(),
             "群里没有发言人时不许退回会话作用域——那正是她忘记的那个形态"
+        );
+    }
+
+    #[test]
+    fn addressing_context_prefers_the_group_card() {
+        let names = SenderNames::from_raw(Some("群里的名片"), Some("QQ上的昵称"));
+        let line = names.addressing_context_line().expect("names present");
+        assert!(line.contains("群名片=\"群里的名片\""), "{line}");
+        assert!(line.contains("QQ昵称=\"QQ上的昵称\""), "{line}");
+        assert!(line.contains("默认用当前群名片"), "{line}");
+        assert!(
+            SenderNames::from_raw(None, None)
+                .addressing_context_line()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn own_reply_writeback_is_tagged_for_recall_exclusion() {
+        let reply = reply_line("刚才那句叫错了");
+        assert_eq!(
+            super::writeback_line_tags(&reply, &reply),
+            &[yunxi_core::OWN_OUTGOING_TAG]
+        );
+        let inbound = group_inbound_line(
+            1,
+            &SenderNames::from_raw(Some("名片"), Some("昵称")),
+            "更正一下",
+            at(16, 0),
+        );
+        assert!(
+            super::writeback_line_tags(&inbound, &reply).is_empty(),
+            "inbound lines must not carry own_reply"
         );
     }
 

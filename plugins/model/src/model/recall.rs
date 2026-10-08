@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use tracing::{error, warn};
 
 const RECALLED_MESSAGE_RETENTION: Duration = Duration::from_secs(60 * 15);
 pub(crate) const BOT_RECALL_WINDOW_SECS: u64 = 110;
@@ -381,7 +382,7 @@ pub(crate) async fn send_tracked_group_message(
     .await
     .map_err(|error| {
         // 每个失败都在这里留一行（调用点只补"要不要重发"的决定，不再重复打日志）。
-        eprintln!("[ERROR] 群聊消息发送失败 (群组: {}): {}", group_id, error);
+        error!("群聊消息发送失败 (群组: {}): {}", group_id, error);
         error
     })
 }
@@ -400,7 +401,7 @@ pub(crate) async fn send_tracked_private_message(
     )
     .await
     .map_err(|error| {
-        eprintln!("[ERROR] 私聊消息发送失败 (用户: {}): {}", user_id, error);
+        error!("私聊消息发送失败 (用户: {}): {}", user_id, error);
         error
     })
 }
@@ -735,7 +736,7 @@ async fn persist_redis_bot_message(scope: ReplyScope, message_id: i32, content: 
         )
         .await
     {
-        eprintln!("[WARN] Redis 记录芸汐撤回候选失败: {}", error);
+        warn!("Redis 记录芸汐撤回候选失败: {}", error);
     }
 }
 
@@ -755,7 +756,7 @@ async fn load_redis_bot_messages(scope: ReplyScope) -> Vec<RecentBotMessage> {
     {
         Ok(messages) => messages,
         Err(error) => {
-            eprintln!("[WARN] Redis 读取芸汐撤回候选失败: {}", error);
+            warn!("Redis 读取芸汐撤回候选失败: {}", error);
             return Vec::new();
         }
     };
@@ -814,7 +815,7 @@ async fn remove_redis_bot_messages(scope: ReplyScope, message_ids: &[i32]) {
         .remove_bot_messages(scope_type, subject_id, message_ids)
         .await
     {
-        eprintln!("[WARN] Redis 删除芸汐撤回候选失败: {}", error);
+        warn!("Redis 删除芸汐撤回候选失败: {}", error);
     }
 }
 

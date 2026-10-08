@@ -8,6 +8,7 @@ pub struct CognitiveModelConfig {
     intrinsic: IntrinsicConfig,
     fallback: ModelFallbackConfig,
     turn_gate: TurnGateConfig,
+    neuro: NeuroConfig,
 }
 
 /// TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9):
@@ -26,6 +27,147 @@ pub struct TurnGateConfig {
     /// response head (doc §8.2/§9 Phase 3-4):"shadow" 只记录不改变发送
     /// (现默认);"active" 才允许 answer/continue/ack 参与路由(先私聊灰度)。
     response_mode: String,
+}
+
+/// Neuro 神经认知基底配置：共享编码器 + 可插拔任务头。
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct NeuroConfig {
+    /// 全局开关，false 立即关闭所有头
+    enabled: bool,
+    /// 模型目录 (相对工作目录)
+    model_dir: String,
+    /// 回合决策头配置
+    turn_decision: NeuroHeadConfig,
+}
+
+/// 单个 neuro 任务头配置。
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct NeuroHeadConfig {
+    /// "off" | "shadow" | "active"
+    mode: String,
+    /// 权重文件名 (相对 model_dir)
+    model_file: String,
+    /// speak/silent 决策阈值。缺省则用模型文件里调好的阈值。
+    speak_threshold: Option<f32>,
+    /// 主动性阈值
+    proactive_threshold: f32,
+}
+
+impl Default for NeuroConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true, // 默认开启，无模型时自动降级
+            model_dir: "models/yunxi-neuro".to_owned(),
+            turn_decision: NeuroHeadConfig::default(),
+        }
+    }
+}
+
+impl Default for NeuroHeadConfig {
+    fn default() -> Self {
+        Self {
+            mode: "active".to_owned(), // Active by default
+            model_file: "turn_decision.neuro.bin".to_owned(),
+            speak_threshold: None,
+            proactive_threshold: 0.6,
+        }
+    }
+}
+
+impl NeuroConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn model_dir(&self) -> &str {
+        &self.model_dir
+    }
+
+    pub const fn turn_decision(&self) -> &NeuroHeadConfig {
+        &self.turn_decision
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.model_dir.trim().is_empty(),
+            "model.neuro.model_dir 不能为空"
+        );
+        self.turn_decision.validate()?;
+        Ok(())
+    }
+
+    /// 转换为 yunxi-neuro 运行时配置。
+    pub fn to_runtime_config(&self) -> yunxi_neuro::NeuroConfig {
+        let mut heads = std::collections::HashMap::new();
+        heads.insert(
+            "turn_decision".to_string(),
+            yunxi_neuro::HeadConfig {
+                mode: match self.turn_decision.mode.as_str() {
+                    "active" => yunxi_neuro::HeadMode::Active,
+                    "shadow" => yunxi_neuro::HeadMode::Shadow,
+                    _ => yunxi_neuro::HeadMode::Off,
+                },
+                model_file: self.turn_decision.model_file.clone(),
+                config: {
+                    let mut value = serde_json::json!({
+                        "proactive_threshold": self.turn_decision.proactive_threshold,
+                    });
+                    if let Some(threshold) = self.turn_decision.speak_threshold {
+                        value["speak_threshold"] = serde_json::json!(threshold);
+                    }
+                    value
+                },
+            },
+        );
+
+        yunxi_neuro::NeuroConfig {
+            enabled: self.enabled,
+            model_dir: self.model_dir.clone(),
+            heads,
+        }
+    }
+}
+
+impl NeuroHeadConfig {
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn model_file(&self) -> &str {
+        &self.model_file
+    }
+
+    pub fn speak_threshold(&self) -> Option<f32> {
+        self.speak_threshold
+    }
+
+    pub fn proactive_threshold(&self) -> f32 {
+        self.proactive_threshold
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(self.mode.as_str(), "off" | "shadow" | "active"),
+            "model.neuro.turn_decision.mode 必须是 off / shadow / active"
+        );
+        anyhow::ensure!(
+            !self.model_file.trim().is_empty(),
+            "model.neuro.turn_decision.model_file 不能为空"
+        );
+        if let Some(threshold) = self.speak_threshold {
+            anyhow::ensure!(
+                (0.0..=1.0).contains(&threshold),
+                "model.neuro.turn_decision.speak_threshold 必须在 [0, 1]"
+            );
+        }
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.proactive_threshold),
+            "model.neuro.turn_decision.proactive_threshold 必须在 [0, 1]"
+        );
+        Ok(())
+    }
 }
 
 impl Default for TurnGateConfig {
@@ -141,12 +283,18 @@ impl CognitiveModelConfig {
         self.intrinsic.validate()?;
         self.fallback.validate()?;
         self.turn_gate.validate()?;
+        self.neuro.validate()?;
         Ok(())
     }
 
     #[must_use]
     pub const fn turn_gate(&self) -> &TurnGateConfig {
         &self.turn_gate
+    }
+
+    #[must_use]
+    pub const fn neuro(&self) -> &NeuroConfig {
+        &self.neuro
     }
 
     #[must_use]
@@ -241,7 +389,7 @@ impl ModelFallbackConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelFallbackConfig, TurnGateConfig};
+    use super::{ModelFallbackConfig, NeuroConfig, NeuroHeadConfig, TurnGateConfig};
 
     #[test]
     fn text_fallback_is_off_by_default_while_vision_keeps_its_path() {
@@ -273,6 +421,32 @@ mod tests {
             mode: "chaotic".to_owned(),
             ..TurnGateConfig::default()
         };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn neuro_defaults_are_valid() {
+        assert!(NeuroConfig::default().validate().is_ok());
+        assert!(NeuroHeadConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn neuro_config_validates_mode() {
+        let mut config = NeuroHeadConfig::default();
+        config.mode = "invalid".to_owned();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn neuro_config_validates_thresholds() {
+        let mut config = NeuroHeadConfig::default();
+        config.speak_threshold = Some(1.5);
+        assert!(config.validate().is_err());
+
+        config.speak_threshold = Some(0.5);
+        config.proactive_threshold = -0.1;
         assert!(config.validate().is_err());
     }
 }

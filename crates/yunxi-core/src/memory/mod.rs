@@ -9,6 +9,7 @@ pub(crate) mod consolidation;
 pub(crate) mod decay;
 pub(crate) mod encoding;
 pub(crate) mod promotion;
+pub(crate) mod retrieval;
 
 pub use consolidation::{
     AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
@@ -21,6 +22,14 @@ pub use promotion::{
     EpisodePromotion, EpisodePromotionContext, EpisodePromotionError, MAX_EPISODE_PROMOTIONS,
     SETTLED_EPISODE_RELEVANCE, episode_evidence, episodes_since, memory_scope_of, promote_episodes,
     promote_episodes_into, promoted_memory,
+};
+pub use retrieval::{
+    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, OWN_OUTGOING_TAG, RetrievalDecision,
+    RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
+    ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
+    is_recent_own_outgoing, ledger_records_for_eval, legacy_select_memories, query_information,
+    query_is_uninformative, select_memories,
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
@@ -515,6 +524,11 @@ pub struct MemoryQuery {
     /// 只取**带 `subject` 的**档案（见 [`MemoryQuery::profile`]）。
     require_subject: bool,
     limit: usize,
+    /// Skip the embedding/HTTP semantic path. Agenda refresh only needs
+    /// high-importance rows; holding the shared memory lock across an
+    /// embedding round-trip is what starved the 5-connection pool on inbound.
+    #[serde(skip)]
+    lexical_only: bool,
 }
 
 impl MemoryQuery {
@@ -531,17 +545,18 @@ impl MemoryQuery {
             kinds: Vec::new(),
             require_subject: false,
             limit: limit.clamp(1, 32),
+            lexical_only: false,
         })
     }
 
     /// **这个人的常驻档案**：按类别直接取，**不按文本相似度找**。
     ///
-    /// 为什么需要另一条路：普通回忆是"拿当前这句话去找"（词面命中，或语义相似度过阈值），
-    /// 再加一路"候选不足时用**最近的**记忆补满"（`backfill_recall_pool`，为的是背景管够）。
-    /// 于是一条稳定事实——"他让我叫他小明"、"别在群里提他工作"——只在**它还新**的时候
-    /// 靠补满侥幸在场；对话一继续、它滑出最近窗口，就再也进不了上下文（低于保护阈值的
-    /// 还会被保留期清掉）。档案要的是"一直在场"，不是"搜得到"，所以它走独立的一取一注：
-    /// 类别是 [`MemoryKind::Profile`]，不看文本也不看新旧，每轮无条件进上下文。
+    /// 为什么需要另一条路：普通回忆是"拿当前这句话去找"。phase 4 之前还会在候选
+    /// 不足时用最近记忆补满，于是一条稳定事实只在**它还新**的时候侥幸在场；对话一
+    /// 继续就滑出窗口。默认语义路径连这步补满也关了，短查询更带不上它（低于保护
+    /// 阈值的还会被保留期清掉）。档案要的是"一直在场"，不是"搜得到"，所以走独立
+    /// 的一取一注：类别是 [`MemoryKind::Profile`]，不看文本也不看新旧，每轮无条件
+    /// 进上下文。
     ///
     /// 上限由 [`MAX_PERSON_PROFILE_FACTS`] 决定成本，而不是由检索的候选窗口决定。
     pub fn profile(scope: MemoryScope, limit: usize) -> Self {
@@ -550,6 +565,7 @@ impl MemoryQuery {
             text: String::new(),
             min_importance: None,
             kinds: vec![MemoryKind::Profile],
+            lexical_only: false,
             // **"档案"这一类是"带 subject 的档案"**，不是"所有 Profile 行"。
             //
             // 为什么必须有这一条：`MemoryKind::Profile` 这个名字在库里被三样东西用过——他的
@@ -596,6 +612,7 @@ impl MemoryQuery {
             kinds: Vec::new(),
             require_subject: false,
             limit: limit.clamp(1, 32),
+            lexical_only: false,
         }
     }
 
@@ -631,6 +648,19 @@ impl MemoryQuery {
         }
         self.min_importance = Some(importance);
         Ok(self)
+    }
+
+    /// Skip embeddings for this recall. Used by Mind agenda refresh so the
+    /// shared `lock_memory_read` is not held across an HTTP round-trip.
+    #[must_use]
+    pub fn with_lexical_only(mut self) -> Self {
+        self.lexical_only = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn lexical_only(&self) -> bool {
+        self.lexical_only
     }
 
     /// 只取这些类别（空 = 不限）。
@@ -2013,6 +2043,13 @@ mod tests {
         assert!(query.text().chars().all(|character| character == '好'));
         // NUL 会剔除，而不是报错。
         assert_eq!(MemoryQuery::new_truncating(scope, "a\0b", 4).text(), "ab");
+    }
+
+    #[test]
+    fn lexical_only_recall_is_opt_in() {
+        let query = MemoryQuery::new_truncating(MemoryScope::Global, "议程", 8);
+        assert!(!query.lexical_only());
+        assert!(query.with_lexical_only().lexical_only());
     }
 
     /// 编码强度必须**分辨得出**"值得记"与"不值得记"，而不是把所有事情

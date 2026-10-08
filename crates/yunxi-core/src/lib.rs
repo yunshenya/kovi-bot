@@ -89,6 +89,7 @@
 
 pub mod action;
 pub mod asset;
+pub mod behavioral;
 pub mod blind_eval;
 pub mod calibration;
 pub mod confidence;
@@ -103,10 +104,13 @@ pub mod memory_trace;
 pub mod mind;
 pub mod model;
 pub mod motivation;
+pub mod neuro_advisor;
 pub mod perception;
 pub mod platform;
+pub mod pre_decision;
 pub mod prediction;
 pub mod proactive;
+pub mod quiet_speak;
 pub mod replay;
 pub mod runtime;
 pub mod state;
@@ -201,6 +205,9 @@ pub use crate::platform::ports::{
     MemoryStore, MemoryStoreError, MemoryStoreFuture, OpenLoopStore, OpenLoopStoreError,
     OpenLoopStoreFuture, RelationStore, RelationStoreError, RelationStoreFuture, SystemClock,
 };
+pub use crate::pre_decision::{
+    PreDecisionFeatures, ScopeActivityTracker, commit_scope_activity, compute_pre_decision_features,
+};
 pub use crate::replay::{
     DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, ReplayAction, TurnReplay,
 };
@@ -228,6 +235,17 @@ pub use crate::state::working_memory::{
     PlannerWorkingMemory, WorkingAttempt, WorkingAttemptOutcome, WorkingEntry, WorkingEntryPayload,
     WorkingObservation, WorkingObservationOutcome, attempt_from_intent, describe_expectation,
     observation_outcome,
+};
+pub use behavioral::{
+    BehavioralError, BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource,
+    BehavioralStatus, BehavioralView, EPISODE_PROTECTED_SALIENCE, EpisodeBrief, EpisodeScaleParams,
+    FeelingBrief, FeelingKind, FeelingScaleParams, LiftedReason, MAX_BEHAVIORAL_INDEX,
+    MAX_EPISODE_FOLLOWUPS_DUE, MAX_EPISODES_PER_TARGET, MAX_FEELINGS_PER_TARGET, MAX_FOLLOWUPS_DUE,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_EPISODES, MAX_PLANNER_FEELINGS,
+    MAX_PLANNER_OPEN_THREADS, MAX_PLANNER_OWN_PROMISES, OpenThreadBrief, OwnPromiseBrief,
+    QuietReason, QuietScopeKind, combine_interjection_scales, episode_burst_ready,
+    feeling_hard_gates_block, feeling_proactive_scale, feeling_scale_reason, feeling_speak_scale,
+    modulate_gated_percent, relative_time_zh, valid_open_thread_key,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
@@ -257,19 +275,26 @@ pub use expression::{
     expression_authority, is_addressed_to_her,
 };
 pub use identity::{
-    ConversationId, ConversationKind, ConversationMember, ConversationMemberValidationError,
-    EventId, ExternalConversation, ExternalIdentity, ExternalReferenceError, GoalId,
-    MAX_CONVERSATION_MEMBER_ROLE_BYTES, MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES,
-    MAX_PLATFORM_ID_BYTES, MemoryId, MessageId, OpenLoopId, Owner, PersonId, PlatformId,
+    BehavioralItemId, ConversationId, ConversationKind, ConversationMember,
+    ConversationMemberValidationError, EventId, ExternalConversation, ExternalIdentity,
+    ExternalReferenceError, GoalId, MAX_CONVERSATION_MEMBER_ROLE_BYTES,
+    MAX_CONVERSATION_MEMBER_ROLE_CHARS, MAX_EXTERNAL_ID_BYTES, MAX_PLATFORM_ID_BYTES, MemoryId,
+    MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
 pub use memory::{
-    EncodingEvidence, EncodingStrength, EncodingTuning, EncodingTuningError,
-    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE,
-    MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES,
-    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
+    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, EncodingEvidence, EncodingStrength, EncodingTuning,
+    EncodingTuningError, LEGACY_RETRIEVAL_POLICY, MAX_MEMORY_CONTENT_BYTES,
+    MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_QUERY_BYTES,
+    MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES, MAX_MEMORY_TAG_BYTES,
+    MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
-    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, profile_lines,
-    remember_standing_requirement, world_fact_draft,
+    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, OWN_OUTGOING_TAG,
+    RetrievalDecision, RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts,
+    SEMANTIC_RETRIEVAL_POLICY, ScoredMemory, apply_injection_budget, discovery_terms,
+    eval_selection, form_retrieval_query, is_recent_own_outgoing, ledger_records_for_eval,
+    legacy_select_memories, profile_lines, query_information, query_is_uninformative,
+    remember_standing_requirement, select_memories, world_fact_draft,
 };
 pub use memory_trace::{
     ConsolidationEvidence, ConsolidationGroup, ConsolidationRejection, ConsolidationSource,
@@ -284,6 +309,7 @@ pub use memory_trace::{
 };
 pub use mind::*;
 pub use model::*;
+pub use neuro_advisor::{TurnAdvice, TurnDecisionAdvisor};
 pub use prediction::{
     ExpectationLedger, ExpectationOutcome, ExpectationTuning, ExpectationTuningError,
     ObservedReality, PredictionCorrelation, PredictionDomain, PredictionError,
@@ -293,6 +319,7 @@ pub use proactive::{
     CheckInTuning, MotiveCriterion, ProactiveCandidate, ProactiveContext, ProactiveMotive,
     ProactiveTuning, ProactiveValidationError, ProspectiveSignal, validate_speak_medium,
 };
+pub use quiet_speak::{QUIET_COMMITMENT_REASON, QuietConsult, QuietSpeakGate};
 pub use runtime::{
     Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,
     MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,

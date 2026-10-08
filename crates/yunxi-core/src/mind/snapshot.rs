@@ -623,6 +623,25 @@ pub struct MindSnapshotRequest {
     self_efficacy: crate::SelfEfficacyEvidence,
 }
 
+fn bound_snapshot_query(query: &str) -> Result<String, MindValidationError> {
+    if query.trim().is_empty() {
+        return Ok(String::new());
+    }
+    // Two caps: mind text is bounded by both characters and bytes. Chinese is
+    // three bytes a character — 1024 chars is 3072 bytes, so a char-only cut
+    // still fails validation.
+    let mut bounded = String::new();
+    for character in query.chars() {
+        if bounded.chars().count() >= super::common::MAX_MIND_TEXT_CHARS
+            || bounded.len() + character.len_utf8() > super::common::MAX_MIND_TEXT_BYTES
+        {
+            break;
+        }
+        bounded.push(character);
+    }
+    super::common::validate_mind_text(bounded, "mind snapshot query")
+}
+
 impl MindSnapshotRequest {
     pub fn for_event(
         event: &WorldEvent,
@@ -659,23 +678,7 @@ impl MindSnapshotRequest {
         // `for_event` 返回 Err，两个调用点都 fail-soft 成"空 mind"——用户发一段长消息，
         // 她这一轮就完全看不到自己的信念/偏好/兴趣，而且没有任何日志。检索只需要
         // 开头那段主题词，截断才是这里该做的（截断后仍走同一套校验）。
-        let query = if query.trim().is_empty() {
-            String::new()
-        } else {
-            // 两个上限都要守：mind 文本同时限**字符数**与**字节数**，而中文一字三
-            // 字节——1024 字的中文是 3072 字节，只按字符截断仍然过不了校验。这里按
-            // "先到者为准"逐字收。
-            let mut bounded = String::new();
-            for character in query.chars() {
-                if bounded.chars().count() >= super::common::MAX_MIND_TEXT_CHARS
-                    || bounded.len() + character.len_utf8() > super::common::MAX_MIND_TEXT_BYTES
-                {
-                    break;
-                }
-                bounded.push(character);
-            }
-            super::common::validate_mind_text(bounded, "mind snapshot query")?
-        };
+        let query = bound_snapshot_query(&query)?;
         let topic = topic
             .map(|value| super::common::validate_mind_text(value, "mind snapshot topic"))
             .transpose()?;
@@ -775,6 +778,16 @@ impl MindSnapshotRequest {
         self
     }
 
+    /// Overlay a retrieval query formed from the conversation window.
+    ///
+    /// Fail-soft: a query that cannot be bounded is dropped rather than
+    /// failing the whole snapshot.
+    #[must_use]
+    pub fn with_query(mut self, query: impl Into<String>) -> Self {
+        self.query = bound_snapshot_query(&query.into()).unwrap_or_default();
+        self
+    }
+
     #[must_use]
     pub const fn limits(&self) -> MindSnapshotLimits {
         self.limits
@@ -830,6 +843,14 @@ impl MindSnapshotProvider for MindSnapshotStoreProvider {
                 Some(topic) => topic.to_owned(),
                 None => request.query().to_owned(),
             };
+            // Short / low-information queries used to STRPOS-match beliefs and
+            // preferences on accidental n-grams. Skip lexical Mind recall for
+            // those queries; empty query (heartbeats) still loads standing state.
+            let skip_lexical = !query.trim().is_empty()
+                && crate::memory::query_is_uninformative(
+                    &query,
+                    &crate::memory::RetrievalPolicy::semantic_default(),
+                );
             let version = self.services.consolidation.current_version().await?;
             let self_model = self
                 .services
@@ -839,32 +860,41 @@ impl MindSnapshotProvider for MindSnapshotStoreProvider {
                 .as_ref()
                 .map(SelfModelSnapshot::from_model)
                 .transpose()?;
-            let beliefs = self
-                .services
-                .beliefs
-                .relevant(&scopes, &query, request.at, request.limits.beliefs)
-                .await?
-                .iter()
-                .map(BeliefSnapshot::try_from)
-                .collect::<Result<Vec<_>, _>>()?;
-            let preferences = self
-                .services
-                .preferences
-                .relevant(&query, request.limits.preferences)
-                .await?
-                .iter()
-                .map(PreferenceSnapshot::try_from)
-                .collect::<Result<Vec<_>, _>>()?;
+            let beliefs = if skip_lexical {
+                Vec::new()
+            } else {
+                self.services
+                    .beliefs
+                    .relevant(&scopes, &query, request.at, request.limits.beliefs)
+                    .await?
+                    .iter()
+                    .map(BeliefSnapshot::try_from)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let preferences = if skip_lexical {
+                Vec::new()
+            } else {
+                self.services
+                    .preferences
+                    .relevant(&query, request.limits.preferences)
+                    .await?
+                    .iter()
+                    .map(PreferenceSnapshot::try_from)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let agenda_items = self
                 .services
                 .agenda
                 .list_active(&scopes, request.at, request.limits.agenda_items)
                 .await?;
-            let mut interest_values = self
-                .services
-                .interests
-                .relevant(&query, request.limits.interests)
-                .await?;
+            let mut interest_values = if skip_lexical {
+                Vec::new()
+            } else {
+                self.services
+                    .interests
+                    .relevant(&query, request.limits.interests)
+                    .await?
+            };
             for item in &agenda_items {
                 if interest_values.len() == request.limits.interests {
                     break;
@@ -968,6 +998,38 @@ mod tests {
             "query 也不能超过字节上限（中文一字三字节，这才是实际卡住的那条）"
         );
         assert!(long.starts_with(query), "截断要保留开头那段主题词");
+    }
+
+    #[test]
+    fn with_query_overlays_a_windowed_retrieval_query() {
+        let event = WorldEvent::message_received(
+            EventPriority::Normal,
+            crate::MessageReceivedEvent {
+                message_id: crate::MessageId::new(),
+                conversation_id: ConversationId::new(),
+                sender: crate::PersonId::new(),
+                content: crate::MessageContent::text("差一点"),
+                reply_to: None,
+                timestamp: Utc::now(),
+                conversation_kind: crate::ConversationKind::Group,
+                addressed_to_agent: true,
+                replies_to_agent: false,
+                continuation_to_agent: false,
+                stop_requested: false,
+                explicit_request: true,
+                visible_reply_allowed: true,
+            },
+        );
+        let request = MindSnapshotRequest::for_event(
+            &event,
+            None,
+            MindSnapshotLimits::default(),
+            MindInfluenceMode::Active,
+        )
+        .expect("request")
+        .with_query("末班地铁差点没赶上\n差一点");
+        assert!(request.query().contains("末班地铁"));
+        assert!(request.query().contains("差一点"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use tracing::info;
 use url::Url;
 
 /// 主模型密钥的来源。
@@ -326,7 +327,7 @@ impl ServerConfig {
         }
 
         if !self.enabled {
-            println!("[INFO] 外部强模型已禁用，使用本地 Core/Intrinsic 能力");
+            info!("外部强模型已禁用，使用本地 Core/Intrinsic 能力");
             return Ok(());
         }
 

@@ -17,6 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use tracing::warn;
 use url::Url;
 
 const MAX_VISION_IMAGES: usize = 4;
@@ -105,7 +106,7 @@ pub(crate) async fn set_pending_image_request_for_reply(
             store.delete(&suffix).await
         };
         if let Err(error) = result {
-            eprintln!("[WARN] Redis 图片请求状态同步失败: {}", error);
+            warn!("Redis 图片请求状态同步失败: {}", error);
         }
         if !is_current(reply_ticket).await {
             restore_pending_image_request(scope, previous).await;
@@ -119,7 +120,7 @@ pub(crate) async fn set_pending_image_request_for_reply(
                 Ok(())
             };
             if let Err(error) = compensation {
-                eprintln!("[WARN] Redis 过期图片请求状态补偿失败: {}", error);
+                warn!("Redis 过期图片请求状态补偿失败: {}", error);
             }
             return false;
         }
@@ -160,7 +161,7 @@ pub(crate) async fn consume_pending_image_request(
         if let Some(store) = redis_store::get().await
             && let Err(error) = store.delete(&pending_image_request_key(scope)).await
         {
-            eprintln!("[WARN] Redis 图片请求状态清理失败: {}", error);
+            warn!("Redis 图片请求状态清理失败: {}", error);
         }
         return is_current_request;
     }
@@ -171,7 +172,7 @@ pub(crate) async fn consume_pending_image_request(
     match store.take_text(&pending_image_request_key(scope)).await {
         Ok(value) => value.is_some(),
         Err(error) => {
-            eprintln!("[WARN] Redis 图片请求状态读取失败: {}", error);
+            warn!("Redis 图片请求状态读取失败: {}", error);
             false
         }
     }
@@ -197,7 +198,7 @@ pub(crate) async fn clear_group_pending_image_requests(group_id: i64) -> usize {
     if let Some(store) = redis_store::get().await {
         for scope in &scopes {
             if let Err(error) = store.delete(&pending_image_request_key(*scope)).await {
-                eprintln!("[WARN] Redis 群聊图片请求状态清理失败: {}", error);
+                warn!("Redis 群聊图片请求状态清理失败: {}", error);
             }
         }
     }
@@ -228,14 +229,14 @@ pub(crate) async fn clear_user_pending_image_requests(user_id: i64) -> usize {
             .delete(&pending_image_request_key(private_scope))
             .await
         {
-            eprintln!("[WARN] Redis 私聊图片请求状态清理失败: {}", error);
+            warn!("Redis 私聊图片请求状态清理失败: {}", error);
         }
         for scope in scopes
             .iter()
             .filter(|scope| matches!(scope, ImageRequestScope::Group { .. }))
         {
             if let Err(error) = store.delete(&pending_image_request_key(*scope)).await {
-                eprintln!("[WARN] Redis 群内用户图片请求状态清理失败: {}", error);
+                warn!("Redis 群内用户图片请求状态清理失败: {}", error);
             }
         }
     }
@@ -397,6 +398,305 @@ pub(crate) fn strip_vision_command(message: &str) -> String {
 
 pub(crate) fn default_vision_prompt() -> &'static str {
     "请认真查看这张图片，先描述其中真正能确认的主要内容；如果图片里有清晰可读的文字、报错、按钮或关键数据，请提取出来，并结合当前问题给出帮助。只有具体区域、小字或被遮挡内容真的无法辨认时，才说明哪里看不清，不要泛泛说整张图看不清。"
+}
+
+/// 后台配图：一句中性描述 + OCR，中文，短。
+pub(crate) fn caption_prompt(max_chars: u32) -> String {
+    format!(
+        "用中文写一句不超过{max_chars}字的中性描述，并抄出图中清晰可读的文字。不要评价、不调侃、不猜测看不见的内容。"
+    )
+}
+
+/// OpenAI 兼容视觉端点（DeepSeek 主网关或 VISION_API_URL）。
+#[derive(Debug, Clone)]
+pub(crate) struct CaptionGateway {
+    pub(crate) url: String,
+    pub(crate) model: String,
+    pub(crate) wire_api: String,
+    pub(crate) token: Option<String>,
+    pub(crate) actor_authorization: Option<String>,
+}
+
+/// 配图请求体：短输出、关掉 thinking，图用 `image_url` data URL。
+pub(crate) fn build_caption_request(
+    gateway: &CaptionGateway,
+    image_url: &str,
+    prompt: &str,
+    max_output_tokens: u32,
+) -> serde_json::Value {
+    let wire_api = gateway.wire_api.trim().to_ascii_lowercase();
+    let mut request = if wire_api == "responses" {
+        json!({
+            "model": gateway.model,
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {"type": "input_image", "image_url": image_url, "detail": "low"},
+                ],
+            }],
+            "max_output_tokens": max_output_tokens,
+        })
+    } else {
+        json!({
+            "model": gateway.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "low"}},
+                ],
+            }],
+            "stream": false,
+            "temperature": 0.1,
+            "max_tokens": max_output_tokens,
+        })
+    };
+    disable_caption_thinking(&mut request, &wire_api);
+    request
+}
+
+fn disable_caption_thinking(request: &mut serde_json::Value, wire_api: &str) {
+    let serde_json::Value::Object(object) = request else {
+        return;
+    };
+    if wire_api == "responses" {
+        object.insert("reasoning".to_string(), json!({"effort": "none"}));
+    } else {
+        object.insert("thinking".to_string(), json!({"type": "disabled"}));
+    }
+}
+
+/// 配图 HTTP 的结局分类。调用方按这个打日志，不再从 anyhow 字符串猜。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptionHttpOutcome {
+    Ok,
+    HttpError(u16),
+    Timeout,
+    ParseError,
+}
+
+/// 一次配图 HTTP 的结构化结果。失败也返回这里，不靠 `Err` 丢细节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptionHttpResult {
+    pub(crate) outcome: CaptionHttpOutcome,
+    pub(crate) text: Option<String>,
+    pub(crate) prompt_tokens: Option<u64>,
+    pub(crate) completion_tokens: Option<u64>,
+    pub(crate) error_excerpt: Option<String>,
+    pub(crate) latency_ms: u128,
+}
+
+/// 把 reqwest 错误分成 timeout / 其它（按 parse_error 记，正文里带原因）。
+pub(crate) fn classify_caption_reqwest_error(error: &reqwest::Error) -> CaptionHttpOutcome {
+    if error.is_timeout() {
+        CaptionHttpOutcome::Timeout
+    } else {
+        CaptionHttpOutcome::ParseError
+    }
+}
+
+const CAPTION_ERROR_EXCERPT_CHARS: usize = 200;
+
+/// 错误正文进日志前：截到约 200 字，并抹掉像 key 的片段。
+pub(crate) fn redact_caption_error_excerpt(text: &str) -> String {
+    let redacted = redact_key_like(text);
+    truncate_chars(&redacted, CAPTION_ERROR_EXCERPT_CHARS)
+}
+
+fn redact_key_like(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if let Some((prefix_len, skip_ws)) = key_prefix_len(&chars, index) {
+            output.push_str("[redacted]");
+            index += prefix_len;
+            if skip_ws {
+                while index < chars.len() && chars[index].is_whitespace() {
+                    index += 1;
+                }
+                if index < chars.len() && matches!(chars[index], ':' | '=' | '"') {
+                    output.push(chars[index]);
+                    index += 1;
+                    while index < chars.len()
+                        && (chars[index].is_whitespace() || chars[index] == '"')
+                    {
+                        index += 1;
+                    }
+                }
+            }
+            while index < chars.len() && is_secret_char(chars[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
+fn key_prefix_len(chars: &[char], index: usize) -> Option<(usize, bool)> {
+    let rest: String = chars[index..]
+        .iter()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if rest.starts_with("sk-") {
+        Some((3, false))
+    } else if rest.starts_with("bearer") {
+        Some((6, true))
+    } else if rest.starts_with("api_key") {
+        Some((7, true))
+    } else if rest.starts_with("apikey") {
+        Some((6, true))
+    } else if rest.starts_with("authorization") {
+        Some((13, true))
+    } else {
+        None
+    }
+}
+
+fn is_secret_char(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || matches!(character, '-' | '_' | '.' | '+' | '/' | '=' | ':')
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut truncated: String = value.chars().take(max_chars).collect();
+    if value.chars().count() > max_chars {
+        truncated.push('…');
+    }
+    truncated
+}
+
+fn caption_usage_tokens(body: &Value) -> (Option<u64>, Option<u64>) {
+    let Some(usage) = body.get("usage") else {
+        return (None, None);
+    };
+    (
+        usage.get("prompt_tokens").and_then(Value::as_u64),
+        usage.get("completion_tokens").and_then(Value::as_u64),
+    )
+}
+
+/// 走现有 DeepSeek / OpenAI 兼容网关配一张图。失败由调用方 fail-soft。
+pub(crate) async fn caption_image_via_gateway(
+    gateway: &CaptionGateway,
+    image_url: &str,
+    prompt: &str,
+    timeout_ms: u64,
+    max_output_tokens: u32,
+) -> CaptionHttpResult {
+    let started = Instant::now();
+    let finish =
+        |outcome, text, prompt_tokens, completion_tokens, error_excerpt| CaptionHttpResult {
+            outcome,
+            text,
+            prompt_tokens,
+            completion_tokens,
+            error_excerpt,
+            latency_ms: started.elapsed().as_millis(),
+        };
+    let endpoint = vision_endpoint(&gateway.url, &gateway.wire_api);
+    if let Err(error) = validate_vision_endpoint(&endpoint) {
+        return finish(
+            CaptionHttpOutcome::ParseError,
+            None,
+            None,
+            None,
+            Some(redact_caption_error_excerpt(&error.to_string())),
+        );
+    }
+    let request_body = build_caption_request(gateway, image_url, prompt, max_output_tokens);
+    let mut request = VISION_CLIENT
+        .post(endpoint)
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
+        .json(&request_body);
+    if let Some(token) = gateway.token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    if let Some(actor) = gateway
+        .actor_authorization
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        request = request.header("x-openai-actor-authorization", actor);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let outcome = classify_caption_reqwest_error(&error);
+            return finish(
+                outcome,
+                None,
+                None,
+                None,
+                Some(redact_caption_error_excerpt(&error.to_string())),
+            );
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let excerpt = match read_bounded_vision_response(response).await {
+            Ok(bytes) => redact_caption_error_excerpt(&String::from_utf8_lossy(&bytes)),
+            Err(error) => redact_caption_error_excerpt(&error.to_string()),
+        };
+        return finish(
+            CaptionHttpOutcome::HttpError(status.as_u16()),
+            None,
+            None,
+            None,
+            Some(excerpt),
+        );
+    }
+    let body_bytes = match read_bounded_vision_response(response).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return finish(
+                CaptionHttpOutcome::ParseError,
+                None,
+                None,
+                None,
+                Some(redact_caption_error_excerpt(&error.to_string())),
+            );
+        }
+    };
+    let body: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(body) => body,
+        Err(error) => {
+            let excerpt = format!(
+                "{error}; body={}",
+                redact_caption_error_excerpt(&String::from_utf8_lossy(&body_bytes))
+            );
+            return finish(
+                CaptionHttpOutcome::ParseError,
+                None,
+                None,
+                None,
+                Some(redact_caption_error_excerpt(&excerpt)),
+            );
+        }
+    };
+    let (prompt_tokens, completion_tokens) = caption_usage_tokens(&body);
+    match extract_response_content(&body) {
+        Some(text) => finish(
+            CaptionHttpOutcome::Ok,
+            Some(text),
+            prompt_tokens,
+            completion_tokens,
+            None,
+        ),
+        None => finish(
+            CaptionHttpOutcome::ParseError,
+            None,
+            prompt_tokens,
+            completion_tokens,
+            Some("配图响应中缺少可读内容".to_owned()),
+        ),
+    }
 }
 
 /// 使用单独的 OpenAI 兼容视觉接口分析图片，主聊天模型只接收分析后的文字。
@@ -655,9 +955,11 @@ fn hashed_image_url_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_vision_prompt, extract_image_attachments, extract_response_content,
+        CaptionGateway, CaptionHttpOutcome, build_caption_request, caption_image_via_gateway,
+        caption_prompt, default_vision_prompt, extract_image_attachments, extract_response_content,
         image_segments_are_resolvable, is_vision_command, merge_image_attachments,
-        strip_vision_command, validate_vision_endpoint, vision_endpoint,
+        redact_caption_error_excerpt, strip_vision_command, validate_vision_endpoint,
+        vision_endpoint,
     };
     use kovi::Message;
     use kovi::bot::message::Segment;
@@ -745,6 +1047,27 @@ mod tests {
     }
 
     #[test]
+    fn caption_request_disables_thinking_and_uses_image_url() {
+        let request = build_caption_request(
+            &CaptionGateway {
+                url: "https://api.deepseek.com/v1".into(),
+                model: "deepseek-v4-flash".into(),
+                wire_api: "chat_completions".into(),
+                token: Some("sk-test".into()),
+                actor_authorization: None,
+            },
+            "data:image/png;base64,abc",
+            &caption_prompt(80),
+            96,
+        );
+        assert_eq!(request["thinking"]["type"], "disabled");
+        assert_eq!(
+            request["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,abc"
+        );
+    }
+
+    #[test]
     fn keeps_explicit_vision_endpoints_and_appends_missing_suffix() {
         assert_eq!(
             vision_endpoint("https://example.com/v1/responses", "responses"),
@@ -764,5 +1087,162 @@ mod tests {
         assert!(validate_vision_endpoint("http://example.com/v1/responses").is_err());
         assert!(validate_vision_endpoint("https://user:password@example.com/").is_err());
         assert!(validate_vision_endpoint("file:///tmp/vision.sock").is_err());
+    }
+
+    #[test]
+    fn caption_error_excerpt_redacts_key_like_tokens() {
+        let excerpt = redact_caption_error_excerpt(
+            r#"{"error":"invalid api_key sk-secret-abc123456 and Bearer tok_live_abcdef"}"#,
+        );
+        assert!(
+            !excerpt.contains("sk-secret"),
+            "API key must not appear in the log excerpt: {excerpt}"
+        );
+        assert!(
+            !excerpt.contains("tok_live_abcdef"),
+            "bearer token must not appear: {excerpt}"
+        );
+        assert!(excerpt.contains("[redacted]"), "{excerpt}");
+        let long = "x".repeat(400);
+        assert!(redact_caption_error_excerpt(&long).chars().count() <= 201);
+    }
+
+    fn http_outcome_label(outcome: CaptionHttpOutcome) -> String {
+        match outcome {
+            CaptionHttpOutcome::Ok => "ok".to_owned(),
+            CaptionHttpOutcome::HttpError(status) => format!("http_error({status})"),
+            CaptionHttpOutcome::Timeout => "timeout".to_owned(),
+            CaptionHttpOutcome::ParseError => "parse_error".to_owned(),
+        }
+    }
+
+    #[test]
+    fn caption_http_outcome_labels_match_the_log_contract() {
+        assert_eq!(http_outcome_label(CaptionHttpOutcome::Ok), "ok");
+        assert_eq!(
+            http_outcome_label(CaptionHttpOutcome::HttpError(400)),
+            "http_error(400)"
+        );
+        assert_eq!(http_outcome_label(CaptionHttpOutcome::Timeout), "timeout");
+        assert_eq!(
+            http_outcome_label(CaptionHttpOutcome::ParseError),
+            "parse_error"
+        );
+    }
+
+    fn spawn_caption_http_service(
+        status: u16,
+        body: String,
+        stall: Option<std::time::Duration>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind caption mock");
+        let address = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0_u8; 8192];
+            let _ = stream.read(&mut buffer);
+            if let Some(stall) = stall {
+                std::thread::sleep(stall);
+                return;
+            }
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
+    fn caption_http_runtime() -> kovi::tokio::runtime::Runtime {
+        kovi::tokio::runtime::Runtime::new().expect("caption http test runtime")
+    }
+
+    fn mock_caption_gateway(url: String) -> CaptionGateway {
+        CaptionGateway {
+            url,
+            model: "deepseek-v4-flash".into(),
+            wire_api: "chat_completions".into(),
+            token: Some("sk-must-not-leak".into()),
+            actor_authorization: None,
+        }
+    }
+
+    #[test]
+    fn caption_http_200_returns_text_and_usage() {
+        let (url, handle) = spawn_caption_http_service(
+            200,
+            r#"{"choices":[{"message":{"content":"截图里写老登"}}],"usage":{"prompt_tokens":12,"completion_tokens":8}}"#.into(),
+            None,
+        );
+        let result = caption_http_runtime().block_on(caption_image_via_gateway(
+            &mock_caption_gateway(url),
+            "data:image/png;base64,abc",
+            &caption_prompt(80),
+            2_000,
+            96,
+        ));
+        handle.join().ok();
+        assert_eq!(result.outcome, CaptionHttpOutcome::Ok);
+        assert_eq!(http_outcome_label(result.outcome), "ok");
+        assert_eq!(result.text.as_deref(), Some("截图里写老登"));
+        assert_eq!(result.prompt_tokens, Some(12));
+        assert_eq!(result.completion_tokens, Some(8));
+        assert!(result.error_excerpt.is_none());
+    }
+
+    #[test]
+    fn caption_http_400_is_http_error_and_redacts_the_body() {
+        let (url, handle) = spawn_caption_http_service(
+            400,
+            r#"{"error":{"message":"bad key sk-leaked-secret-999","type":"invalid_request"}}"#
+                .into(),
+            None,
+        );
+        let result = caption_http_runtime().block_on(caption_image_via_gateway(
+            &mock_caption_gateway(url),
+            "data:image/png;base64,abc",
+            &caption_prompt(80),
+            2_000,
+            96,
+        ));
+        handle.join().ok();
+        assert_eq!(result.outcome, CaptionHttpOutcome::HttpError(400));
+        assert_eq!(http_outcome_label(result.outcome), "http_error(400)");
+        let excerpt = result.error_excerpt.expect("400 body should be logged");
+        assert!(
+            !excerpt.contains("sk-leaked-secret-999"),
+            "key-like token leaked: {excerpt}"
+        );
+        assert!(excerpt.contains("[redacted]"), "{excerpt}");
+        assert!(result.text.is_none());
+    }
+
+    #[test]
+    fn caption_http_timeout_is_classified_as_timeout() {
+        let (url, handle) = spawn_caption_http_service(
+            200,
+            r#"{"choices":[{"message":{"content":"太慢"}}]}"#.into(),
+            Some(std::time::Duration::from_millis(400)),
+        );
+        let result = caption_http_runtime().block_on(caption_image_via_gateway(
+            &mock_caption_gateway(url),
+            "data:image/png;base64,abc",
+            &caption_prompt(80),
+            50,
+            96,
+        ));
+        handle.join().ok();
+        assert_eq!(result.outcome, CaptionHttpOutcome::Timeout);
+        assert_eq!(http_outcome_label(result.outcome), "timeout");
+        assert!(result.text.is_none());
+        assert!(result.error_excerpt.is_some());
     }
 }

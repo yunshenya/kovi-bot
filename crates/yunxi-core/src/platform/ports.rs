@@ -247,6 +247,14 @@ pub struct CoreServices {
     /// Optional durable Mind retrieval shared by every host.
     pub mind_snapshot_provider: Option<Arc<dyn MindSnapshotProvider>>,
     pub model: Arc<dyn ModelBackend>,
+    /// Optional neural turn decision advisor (ML-based speak/silent override).
+    /// When None, Core uses pure rule-based decisions.
+    pub neuro_advisor: Option<Arc<dyn crate::TurnDecisionAdvisor>>,
+    /// Optional host quiet-commitment gate. When present, Core drops planned
+    /// speak intents before dispatch and records `decision_reason=quiet_commitment`.
+    pub quiet_speak_gate: Option<Arc<dyn crate::QuietSpeakGate>>,
+    /// Optional synchronous behavioral index (quiet + own promises).
+    pub behavioral_view: Option<Arc<dyn crate::BehavioralView>>,
 }
 
 impl std::fmt::Debug for CoreServices {
@@ -284,6 +292,9 @@ impl CoreServices {
             calibration: Arc::new(UnavailableCalibrationStore),
             mind_snapshot_provider: None,
             model,
+            neuro_advisor: None,
+            quiet_speak_gate: None,
+            behavioral_view: None,
         }
     }
 
@@ -356,6 +367,32 @@ impl CoreServices {
     #[must_use]
     pub fn with_mind_snapshot_provider(mut self, provider: Arc<dyn MindSnapshotProvider>) -> Self {
         self.mind_snapshot_provider = Some(provider);
+        self
+    }
+
+    /// Install a neural turn decision advisor.
+    /// When present, the advisor is consulted after the rule speak/silent
+    /// decision is known from the plan and before speak intents dispatch.
+    /// The advisor may return None (model not loaded, circuit breaker
+    /// tripped, etc.), in which case Core uses the rule-based decision.
+    #[must_use]
+    pub fn with_neuro_advisor(mut self, advisor: Arc<dyn crate::TurnDecisionAdvisor>) -> Self {
+        self.neuro_advisor = Some(advisor);
+        self
+    }
+
+    /// Install a host quiet-commitment gate consulted after planning and
+    /// before speak intents dispatch.
+    #[must_use]
+    pub fn with_quiet_speak_gate(mut self, gate: Arc<dyn crate::QuietSpeakGate>) -> Self {
+        self.quiet_speak_gate = Some(gate);
+        self
+    }
+
+    /// Install the host behavioral index consulted while hydrating planner input.
+    #[must_use]
+    pub fn with_behavioral_view(mut self, view: Arc<dyn crate::BehavioralView>) -> Self {
+        self.behavioral_view = Some(view);
         self
     }
 }

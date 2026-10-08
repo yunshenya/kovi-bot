@@ -463,9 +463,8 @@ const SEED_BELIEF_STABILITY: f32 = 0.7;
 /// 1. **内容必须来自既有人设，不许凭空发明。** 每条的根据写在各自那一行，指向
 ///    `bot.conf.toml` 的 `persona` 或 `SelfModel::seed_yunxi` 的种子面。改文案时
 ///    把根据一起改，否则这里就成了第二个"她是谁"的权威。
-/// 2. **文案里不得出现「你 / 他 / 她 / 用户 / qq」。** `global_state_text_rejection`
-///    的 `GLOBAL_STATE_UNSAFE_MARKERS` 会挡这些词。种子若含它们，就会成为模型
-///    永远造不出来、因而 `challenge` 的 target 也对不上的看法。
+/// 2. **文案里不得出现「你 / 他 / 她 / 用户 / qq」。** 宿主写入闸是结构号码检查
+///    + 策略分类器，种子仍不要写这些人称，否则 `challenge` 的 target 对不上。
 /// 3. **是立场不是事实**（[`BeliefNature::Stance`]）。"诚实比迎合更重要"不能被证据
 ///    判真伪，所以被反对时它该保持惯性；标成 `Fact` 会让它一被反对就按证据掉。
 /// 4. **每条挂一条 [`EvidenceKind::Seed`] 证据**，可靠度取

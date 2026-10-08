@@ -323,6 +323,16 @@ impl ConversationLifecycle {
     /// 重新校准判据表。
     const AMBIENT_BURST_GAP: Duration = Duration::seconds(90);
 
+    /// Cancel a pending autonomous continuation without treating this as a
+    /// fresh inbound. Used when a quiet commitment has to stop a Continue
+    /// chain that is already scheduled.
+    pub fn cancel_pending_continuation(&mut self) -> Result<(), ConversationLifecycleError> {
+        self.directive = ConversationTurnDirective::Wait;
+        self.continuation_decided = false;
+        self.next_wake_at = None;
+        self.bump_version()
+    }
+
     /// Ambient group traffic updates activity while leaving the session
     /// dormant. It cancels a stale continuation without creating one.
     ///
@@ -599,6 +609,26 @@ fn push_person(people: &mut VecDeque<PersonId>, person_id: PersonId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_pending_continuation_clears_a_continue_wake_without_a_new_inbound() {
+        let id = ConversationId::new();
+        let person = PersonId::new();
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Direct).unwrap();
+        let policy = AutonomyPolicy::default();
+        let start = Utc::now();
+        lifecycle
+            .observe_inbound(ConversationKind::Direct, person, start)
+            .unwrap();
+        lifecycle
+            .record_outbound(start, Some(ConversationTurnDirective::Continue), policy)
+            .unwrap();
+        assert_eq!(lifecycle.directive(), ConversationTurnDirective::Continue);
+        assert!(lifecycle.next_wake_at().is_some());
+        lifecycle.cancel_pending_continuation().unwrap();
+        assert_eq!(lifecycle.directive(), ConversationTurnDirective::Wait);
+        assert!(lifecycle.next_wake_at().is_none());
+    }
 
     #[test]
     fn continuation_is_bounded_by_the_chain_cap_and_resets_on_inbound() {

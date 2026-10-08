@@ -597,61 +597,30 @@ pub(crate) fn status_summary() -> Option<String> {
     ))
 }
 
-/// Deterministic private-message situation derivation (R2 extension):
-/// explicit future-event keywords + a conversational time cue produce a
-/// bounded `FutureEvent / Planned` situation (v4 §22, §180). No psychology,
-/// no calendar claim (v4 §198): the world model only knows "a thing is
-/// scheduled-ish", never that it will happen.
+/// Record a FutureEvent situation when the semantic layer already decided
+/// the inbound message is a scheduled arrangement. Keyword scans are gone:
+/// missing/failed understanding → no situation (neutral).
 fn derive_future_event_situation(
     world: &mut WorldModel,
     conversation_id: yunxi_core::ConversationId,
     person_id: PersonId,
-    text: &str,
+    label: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), yunxi_core::world_model::WorldValidationError> {
     use yunxi_core::world_model::{SituationKind, SituationState, SituationStatus};
-    const EVENT_KEYWORDS: &[(&str, &str)] = &[
-        ("面试", "面试安排"),
-        ("考试", "考试安排"),
-        ("体检", "体检安排"),
-        ("开会", "会议安排"),
-        ("出差", "出差安排"),
-        ("复查", "复查安排"),
-    ];
-    let has_time_cue = [
-        "明天",
-        "后天",
-        "下周",
-        "下个月",
-        "今晚",
-        "上午",
-        "下午",
-        "晚上",
-        "周末",
-    ]
-    .iter()
-    .any(|cue| text.contains(cue));
-    let matched = EVENT_KEYWORDS
-        .iter()
-        .find(|(keyword, _)| text.contains(keyword));
     let already = world.situations().iter().any(|situation| {
         situation.kind() == SituationKind::FutureEvent
             && situation.conversation_id() == Some(conversation_id)
             && situation.status() == SituationStatus::Active
     });
-    // 名额由 Core 按**作用域**把关（`add_situation` 里的
-    // MAX_ACTIVE_SITUATIONS_PER_SCOPE）：这里不再自己数总数。宿主此前数的是
-    // `situations().len()`（含终态、且全世界一起数），而终态情境过去从不清理，
-    // 于是历史上攒够 8 条之后任何会话都再也记不进新情境。
-    if let Some((_keyword, label)) = matched
-        && has_time_cue
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty())
         && !already
     {
         let situation = yunxi_core::Situation::new(
             yunxi_core::SituationId::new(),
             SituationKind::FutureEvent,
             SituationState::Planned,
-            Some((*label).to_owned()),
+            Some(label.to_owned()),
             vec![],
             vec![person_id],
             Some(conversation_id),
@@ -662,11 +631,28 @@ fn derive_future_event_situation(
         )?;
         world.add_situation(situation)?;
     }
-    // Maintenance: planned future events older than 24h expire instead of
-    // lingering forever (v4 §92) — validated transition inside the core.
     let _ =
         world.expire_stale_situations(SituationKind::FutureEvent, chrono::Duration::hours(24), now);
     Ok(())
+}
+
+/// Apply a semantic future-event label (or just expire stale ones).
+pub(crate) fn note_future_event(
+    conversation_id: yunxi_core::ConversationId,
+    person_id: PersonId,
+    label: Option<&str>,
+) {
+    with_world(|world, _max_scenes| {
+        if let Err(error) = derive_future_event_situation(
+            world,
+            conversation_id,
+            person_id,
+            label,
+            chrono::Utc::now(),
+        ) {
+            kovi::log::debug!("{WORLD_LOG_PREFIX} future-event derivation skipped: {error}");
+        }
+    });
 }
 
 /// Record an inbound private message as a structured observation (v4 §10:
@@ -685,18 +671,8 @@ pub(crate) fn record_private_message(
         None,
     );
     derive_and_maintain_scene(conversation_id);
-    // R2 extension: explicit future-event keywords + time cue → situation.
-    with_world(|world, _max_scenes| {
-        if let Err(error) = derive_future_event_situation(
-            world,
-            conversation_id,
-            person_id,
-            content,
-            chrono::Utc::now(),
-        ) {
-            kovi::log::debug!("{WORLD_LOG_PREFIX} future-event derivation skipped: {error}");
-        }
-    });
+    // 过期维护仍跑；新建 FutureEvent 只信语义层（见 `note_future_event`）。
+    note_future_event(conversation_id, person_id, None);
 }
 
 /// Deterministic situation derivation + maintenance for one conversation
@@ -2031,28 +2007,31 @@ mod tests {
         let now = chrono::Utc::now();
         let mut world = WorldModel::new();
         // Keyword without time cue → nothing (v4 §198: 不做日历事实).
-        derive_future_event_situation(&mut world, conversation_id, person_id, "我面试过了", now)
+        derive_future_event_situation(&mut world, conversation_id, person_id, None, now)
             .expect("ok");
         assert!(world.situations().is_empty());
-        // Keyword + time cue → Planned FutureEvent (Scenario A/E shape).
         derive_future_event_situation(
             &mut world,
             conversation_id,
             person_id,
-            "我明天上午去面试",
+            Some("面试安排"),
             now,
         )
         .expect("ok");
         assert_eq!(world.situations().len(), 1);
         assert_eq!(world.situations()[0].kind(), SituationKind::FutureEvent);
         assert_eq!(world.situations()[0].state(), SituationState::Planned);
-        // Dedupe: another interview mention does not multiply.
-        derive_future_event_situation(&mut world, conversation_id, person_id, "后天还有复试", now)
-            .expect("ok");
+        derive_future_event_situation(
+            &mut world,
+            conversation_id,
+            person_id,
+            Some("复试安排"),
+            now,
+        )
+        .expect("ok");
         assert_eq!(world.situations().len(), 1);
-        // 24h+ stale planned event expires (v4 §92), not linger forever.
         let later = now + chrono::Duration::hours(25);
-        derive_future_event_situation(&mut world, conversation_id, person_id, "明天体检", later)
+        derive_future_event_situation(&mut world, conversation_id, person_id, None, later)
             .expect("ok");
         assert_eq!(world.situations()[0].state(), SituationState::Expired);
     }

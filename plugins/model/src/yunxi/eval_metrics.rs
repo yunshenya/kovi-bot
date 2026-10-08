@@ -1256,6 +1256,10 @@ mod tests {
                     action_results: 0,
                     // 这一条量的是 shadow 那一列，与冲动处置无关：照实写"没有读数"。
                     expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
+                    hour_of_day: None,
+                    pre_decision: None,
                 };
                 // 三条：两条"她说会开口而什么都没发出去"（分歧），
                 // 一条"她说不会开口"；外加**一条无效行**（写 spoke 却没问过模型）。
@@ -1483,6 +1487,10 @@ mod tests {
                     action_results: 0,
                     // 被注意力门挡下的一轮：**表达闸门压根没跑**，所以没有读数。
                     expression_disposition: None,
+                    decision_source: None,
+                    decision_reason: None,
+                    hour_of_day: None,
+                    pre_decision: None,
                 };
                 // 被门挡下的那一轮**没问过模型**（`consulted: false`），
                 // 而权重那一侧照样写了一格——这正是 `update_reading` 的形状。

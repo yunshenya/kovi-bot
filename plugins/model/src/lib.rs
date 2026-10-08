@@ -17,10 +17,10 @@
 use crate::model::coalesce::{MessageCoalescer, MessagePart};
 use crate::model::{
     ConversationCoordinator, group_message_event_after_ingress,
-    private_message_event_after_ingress, recall_notice_event, record_group_message_observation,
-    record_group_target_experience, record_private_target_experience,
-    should_suppress_core_group_message, suppress_repeat_direct_trigger, sweep_group_window_queues,
-    sweep_private_window_queues,
+    private_message_event_after_ingress, recall_notice_event, record_group_continuation_cooling,
+    record_group_message_observation, record_group_target_experience,
+    record_private_target_experience, should_suppress_core_group_message,
+    suppress_repeat_direct_trigger, sweep_group_window_queues, sweep_private_window_queues,
 };
 use kovi::PluginBuilder;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
+use tracing::{error, info, warn};
 
 // 配置管理模块
 pub mod config;
@@ -61,11 +62,21 @@ mod agent_tasks;
 mod group_access;
 // 群级降温信号（只降未点名插话频率，默认影子）
 mod group_cooling;
+// 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
+mod episode;
+mod feeling;
+mod image_caption;
 mod image_security;
+mod interjection_modulation;
+mod media_context;
 mod model;
+mod open_thread;
+mod own_promise;
 mod private_image_memory;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 pub(crate) mod qq_call;
+mod quiet_commitment;
+mod quiet_judge;
 mod redis_store;
 mod relation_evidence;
 // 本机语音服务客户端（通话与发语音消息共用）
@@ -379,7 +390,12 @@ async fn queue_group_continuation(
 ) {
     let group_id = event.group_id;
     let user_id = event.user_id;
-    let text = event.borrow_text().unwrap_or_default().trim().to_owned();
+    let text = crate::media_context::compose_inbound_text(
+        event.borrow_text().unwrap_or_default(),
+        &event.message,
+    )
+    .trim()
+    .to_owned();
     let sender_names = yunxi::memory_writeback::SenderNames::from_raw(
         event.sender.card.as_deref(),
         event.sender.nickname.as_deref(),
@@ -487,19 +503,53 @@ fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
     for alert in alerts {
         let reason = alert.reason.as_deref().unwrap_or("（没有给理由）");
         if alert.is_failure() {
-            eprintln!(
-                "[WARN] 门禁未通过 {}（本轮落库 {} 条）：{}",
+            warn!(
+                "门禁未通过 {}（本轮落库 {} 条）：{}",
                 alert.name, recorded, reason
             );
         } else {
             // 判不了不是事故，别用 WARN：它会掩盖真正的 WARN。
-            println!(
-                "[INFO] 门禁判不了 {}（本轮落库 {} 条）：{}",
+            info!(
+                "门禁判不了 {}（本轮落库 {} 条）：{}",
                 alert.name, recorded, reason
             );
         }
     }
 }
+
+/// Bridge `tracing` into the host `log` logger without taking the global logger slot.
+///
+/// Kovi's `logger` feature already calls `log::set_logger`. `SubscriberInitExt::init`
+/// and `LogTracer::init` both try to install a `log` logger and panic with
+/// `SetLoggerError` when that slot is taken — that was the production crash after
+/// `a04cf944`.
+///
+/// The workspace `tracing` crate enables the `log` feature, so `tracing::info!` /
+/// `warn!` / `error!` from this crate, yunxi-core, and yunxi-neuro become ordinary
+/// `log` records and follow Kovi's `RUST_LOG` / env_logger filter. A subscriber is
+/// not installed: that would either panic (via `.init()`) or, with
+/// `set_global_default`, swallow events away from the host logger.
+///
+/// Safe to call more than once; never panics on logger or subscriber registration.
+#[doc(hidden)]
+pub fn initialize_tracing() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Forwarding is compiled in via `tracing`/`log`. Do not install
+        // LogTracer or a subscriber: that is what crashed production.
+        tracing::debug!("tracing events are forwarded to the host log logger");
+    });
+}
+
+/// First logging step of `#[kovi::plugin] async fn main`.
+///
+/// Kept as the named plugin-init entry so tests can boot the same path the
+/// runtime mounts, without constructing a full Kovi bot.
+#[doc(hidden)]
+pub fn boot_plugin_logging() {
+    initialize_tracing();
+}
+
 /// 插件主入口函数
 ///
 /// 初始化所有必要的组件并注册消息处理函数：
@@ -511,6 +561,8 @@ fn log_gate_alerts(alerts: &[yunxi::GateAlert], recorded: u64) {
 /// 主动聊天功能在插件初始化时启动。
 #[kovi::plugin]
 async fn main() {
+    // Same logging prelude the tracing_init regression test boots.
+    boot_plugin_logging();
     clear_ready_marker();
     // 数据库必须先加载完成，避免第一条消息在存储就绪前被处理。
     //
@@ -528,8 +580,8 @@ async fn main() {
             }
             Err(error) => {
                 let delay_secs = (1_u64 << (attempt - 1).min(5)).min(30);
-                eprintln!(
-                    "[ERROR] PostgreSQL 存储初始化失败，第 {}/{} 次，{} 秒后重试: {}",
+                error!(
+                    "PostgreSQL 存储初始化失败，第 {}/{} 次，{} 秒后重试: {}",
                     attempt, DATABASE_INIT_MAX_ATTEMPTS, delay_secs, error
                 );
                 kovi::tokio::time::sleep(kovi::tokio::time::Duration::from_secs(delay_secs)).await;
@@ -566,8 +618,8 @@ async fn main() {
     // 出口，不该把整个机器人拦在 readiness 之外；但要在启动时把原因喊清楚。
     if crate::config::qq_sticker_enabled() {
         match sticker_library::ensure_directory() {
-            Ok(path) => println!("[INFO] 表情包素材库目录已就绪: {}", path.display()),
-            Err(error) => eprintln!("[ERROR] 表情包素材库目录不可用，她不会发表情包: {error}"),
+            Ok(path) => info!("表情包素材库目录已就绪: {}", path.display()),
+            Err(error) => error!("表情包素材库目录不可用，她不会发表情包: {error}"),
         }
     }
 
@@ -578,10 +630,7 @@ async fn main() {
     model::utils::restore_group_pause_state().await;
 
     if let Err(error) = model::tool_access::initialize().await {
-        eprintln!(
-            "[ERROR] 模型工具初始化失败，工具调用功能暂不可用: {}",
-            error
-        );
+        error!("模型工具初始化失败，工具调用功能暂不可用: {}", error);
     }
 
     if let Err(error) = redis_store::check_readiness().await {
@@ -631,27 +680,27 @@ async fn main() {
             }
             let (_handler_permit, _data_erasure_permit) = if confirmed_data_erasure {
                 let Some(token) = data_erasure_token else {
-                    println!("[INFO] 群数据删除已在等待或执行，丢弃重复确认 (群组: {group_id})");
+                    info!("群数据删除已在等待或执行，丢弃重复确认 (群组: {group_id})");
                     return;
                 };
                 let Some(permit) = token.enter().await else {
-                    println!("[INFO] 群数据删除确认 epoch 已推进，停止执行 (群组: {group_id})");
+                    info!("群数据删除确认 epoch 已推进，停止执行 (群组: {group_id})");
                     return;
                 };
                 (None, Some(permit))
             } else {
                 let Some(token) = handler_token else {
-                    println!("[INFO] 群数据删除屏障期间丢弃入站 (群组: {group_id})");
+                    info!("群数据删除屏障期间丢弃入站 (群组: {group_id})");
                     return;
                 };
                 let Some(permit) = token.enter().await else {
-                    println!("[INFO] 群数据删除 epoch 已推进，丢弃旧入站 (群组: {group_id})");
+                    info!("群数据删除 epoch 已推进，丢弃旧入站 (群组: {group_id})");
                     return;
                 };
                 (Some(permit), None)
             };
             if bridge.is_group_blocked(group_id) {
-                println!("[INFO] 群数据删除屏障期间丢弃入站 (群组: {group_id})");
+                info!("群数据删除屏障期间丢弃入站 (群组: {group_id})");
                 return;
             }
             let core_supported = bridge.supports_group(&event);
@@ -669,7 +718,7 @@ async fn main() {
                             event.sender.card.as_deref(),
                             event.sender.nickname.as_deref(),
                         ),
-                        raw,
+                        &crate::media_context::compose_inbound_text(raw, &event.message),
                     );
                 }
             }
@@ -692,6 +741,14 @@ async fn main() {
             // 或正文叫了名字，就按点名对待，关系只作她判断的依据。
             let sender_is_admin = crate::model::utils::is_bot_admin(&bot, event.user_id);
             let directly_addressed = crate::yunxi::bridge::group_message_directly_addressed(&event);
+            crate::quiet_judge::judge_inbound_text(
+                Some(group_id),
+                event.user_id,
+                event.borrow_text().unwrap_or_default(),
+                directly_addressed,
+                crate::model::conversation_continuation_active_now(group_id),
+            )
+            .await;
             if core_supported
                 && should_suppress_core_group_message(&event, &bot, directly_addressed).await
             {
@@ -717,9 +774,12 @@ async fn main() {
             if core_supported
                 && !group_paused
                 && !bridge.is_user_blocked(event.user_id)
+                && !crate::quiet_commitment::qq_person_is_quiet(Some(group_id), event.user_id)
+                && !crate::quiet_commitment::qq_group_is_quiet(group_id)
                 && crate::model::group_conversation_focus_user_now(group_id, event.user_id)
                 && crate::yunxi::bridge::group_message_is_plain_continuation(&event)
             {
+                record_group_continuation_cooling(&event).await;
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }
@@ -829,12 +889,12 @@ async fn main() {
                 )
                 .await;
                 let Some(token) = data_erasure_token else {
-                    println!("[INFO] 私聊数据删除已在等待或执行，丢弃重复确认 (用户: {user_id})");
+                    info!("私聊数据删除已在等待或执行，丢弃重复确认 (用户: {user_id})");
                     ConversationCoordinator::abandon_incoming(admission).await;
                     return;
                 };
                 let Some(_permit) = token.enter().await else {
-                    println!("[INFO] 私聊数据删除确认已过期，停止执行 (用户: {user_id})");
+                    info!("私聊数据删除确认已过期，停止执行 (用户: {user_id})");
                     ConversationCoordinator::abandon_incoming(admission).await;
                     return;
                 };
@@ -843,15 +903,15 @@ async fn main() {
                 return;
             }
             let Some(token) = handler_token else {
-                println!("[INFO] 私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
+                info!("私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
                 return;
             };
             let Some(_permit) = token.enter().await else {
-                println!("[INFO] 私聊数据删除 epoch 已推进，丢弃旧入站 (用户: {user_id})");
+                info!("私聊数据删除 epoch 已推进，丢弃旧入站 (用户: {user_id})");
                 return;
             };
             if bridge.is_user_blocked(user_id) {
-                println!("[INFO] 私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
+                info!("私聊数据删除屏障期间丢弃入站 (用户: {user_id})");
                 return;
             }
             // 入站级副作用：与这一轮最后归 Host 还是归 Core 无关。普通私聊文本归
@@ -859,6 +919,14 @@ async fn main() {
             // 补一次判据——否则私聊（信号最强的那条路）对关系与情绪完全没有输入。
             // 判定是后台任务：不改变消息去向，也不占这一轮延迟。
             record_private_target_experience(&event);
+            crate::quiet_judge::judge_inbound_text(
+                None,
+                user_id,
+                event.borrow_text().unwrap_or_default(),
+                true,
+                false,
+            )
+            .await;
             // 正在**和这个人通话**时，他在聊天窗口打的字进电话：由通话会话用语音回。
             //
             // 不这么做就会出现"电话里沉默、聊天窗口里却在说话"的割裂——2026-09-16
@@ -872,7 +940,7 @@ async fn main() {
                 && !text.trim_start().starts_with('#')
                 && crate::qq_call::deliver_typed_line(user_id, text)
             {
-                println!("[INFO] 私聊文本已交给通话，电话里回 (用户: {user_id})");
+                info!("私聊文本已交给通话，电话里回 (用户: {user_id})");
                 return;
             }
             let (owner, admission) = select_message_owner_with_async_admission_policy(
@@ -932,7 +1000,7 @@ async fn main() {
     .await
     .is_some()
     {
-        println!("[INFO] 主动消息管理器已启动");
+        info!("主动消息管理器已启动");
     }
 
     // 确保后台任务只启动一次
@@ -988,7 +1056,7 @@ async fn main() {
             // 定期执行自然情绪变化
             loop {
                 if let Err(e) = mood_system::MOOD_SYSTEM.natural_mood_drift().await {
-                    eprintln!("[ERROR] 自然情绪变化失败: {}", e);
+                    error!("自然情绪变化失败: {}", e);
                 }
 
                 let check_interval = config::get().mood().natural_drift_check_secs();
@@ -1128,47 +1196,47 @@ async fn main() {
                 if let Some(store) = yunxi::memory_store() {
                     match store.cleanup(chrono::Utc::now()).await {
                         Ok(removed) if removed > 0 => {
-                            println!("[INFO] Yunxi Core 记忆清理完成，移除 {} 条", removed);
+                            info!("Yunxi Core 记忆清理完成，移除 {} 条", removed);
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("[ERROR] Yunxi Core 记忆清理失败: {}", error),
+                        Err(error) => error!("Yunxi Core 记忆清理失败: {}", error),
                     }
                 }
                 match sticker_memory::compact_expired().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 过期表情标签清理完成，移除 {} 条", removed);
+                        info!("过期表情标签清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[ERROR] 定期表情标签清理失败: {}", error),
+                    Err(error) => error!("定期表情标签清理失败: {}", error),
                 }
                 match agent_runtime::compact_expired().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 过期角色目标清理完成，移除 {} 条", removed);
+                        info!("过期角色目标清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[ERROR] 定期角色目标清理失败: {}", error),
+                    Err(error) => error!("定期角色目标清理失败: {}", error),
                 }
                 match agent_tasks::compact_expired().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 过期跨群问答任务清理完成，移除 {} 条", removed);
+                        info!("过期跨群问答任务清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[ERROR] 定期跨群问答任务清理失败: {}", error),
+                    Err(error) => error!("定期跨群问答任务清理失败: {}", error),
                 }
                 match agent_runs::compact_expired().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 过期 Agent Run 清理完成，移除 {} 条", removed);
+                        info!("过期 Agent Run 清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[ERROR] 定期 Agent Run 清理失败: {}", error),
+                    Err(error) => error!("定期 Agent Run 清理失败: {}", error),
                 }
                 if let Some(store) = yunxi::mind_store() {
                     match store.cleanup(chrono::Utc::now()).await {
                         Ok(removed) if removed > 0 => {
-                            println!("[INFO] Yunxi Mind 过期状态清理完成，移除 {} 条", removed);
+                            info!("Yunxi Mind 过期状态清理完成，移除 {} 条", removed);
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("[ERROR] Yunxi Mind 定期清理失败: {}", error),
+                        Err(error) => error!("Yunxi Mind 定期清理失败: {}", error),
                     }
                 }
                 if let Some(store) = yunxi::identity_store() {
@@ -1178,36 +1246,36 @@ async fn main() {
                         .await
                     {
                         Ok(removed) if removed > 0 => {
-                            println!("[INFO] Yunxi 消息映射清理完成，移除 {} 条", removed);
+                            info!("Yunxi 消息映射清理完成，移除 {} 条", removed);
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("[ERROR] Yunxi 消息映射清理失败: {}", error),
+                        Err(error) => error!("Yunxi 消息映射清理失败: {}", error),
                     }
                 }
                 // P0 上线请求审计：与回放账本同批清理。
                 match yunxi::prune_wire_audits().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 上线请求审计清理完成，移除 {} 条", removed);
+                        info!("上线请求审计清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[WARN] 上线请求审计清理失败: {error}"),
+                    Err(error) => warn!("上线请求审计清理失败: {error}"),
                 }
                 // P0 回放账本：按保留期清理（训练数据不是事实来源，保留期比记忆短）。
                 match yunxi::prune_turn_replays().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 回合回放账本清理完成，移除 {} 条", removed);
+                        info!("回合回放账本清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[WARN] 回合回放账本清理失败: {error}"),
+                    Err(error) => warn!("回合回放账本清理失败: {error}"),
                 }
                 // 第 2 步的对话语料：同样按保留期老去。它是训练数据，
                 // 而"训练数据不是事实来源"这条已经写在另外三张日志上。
                 match yunxi::prune_dialogue_samples().await {
                     Ok(removed) if removed > 0 => {
-                        println!("[INFO] 对话语料清理完成，移除 {} 条", removed);
+                        info!("对话语料清理完成，移除 {} 条", removed);
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("[WARN] 对话语料清理失败: {error}"),
+                    Err(error) => warn!("对话语料清理失败: {error}"),
                 }
                 // P0 门禁：判据不是"清理函数说了什么"，而是**清理之后库长什么样**。
                 // 清理全是 best-effort，静默失效时没有任何东西会变红——这一段就是
@@ -1221,7 +1289,7 @@ async fn main() {
                         // 合成一句"未通过"会让判不了在日志里长得像出事了。
                         log_gate_alerts(&alerts, recorded);
                     }
-                    Err(error) => eprintln!("[WARN] 记忆卫生门禁判定失败: {error}"),
+                    Err(error) => warn!("记忆卫生门禁判定失败: {error}"),
                 }
                 // 零提示词闸门（计划 §6 / 第 2 步）：读的是**线上账本**，
                 // 所以它回答的是"生产请求里到底还剩几条人写的指令"，不是源码里数常量。
@@ -1237,49 +1305,49 @@ async fn main() {
                         // 与**那条路压根没跑**（判不了）。§9.50 报"已退役 25 项"而实际 0 项，
                         // 就是因为当时只有前者一个说法。
                         match progress {
-                            Some(progress) => println!("[INFO] {}", progress.describe()),
-                            None => println!("[INFO] 零提示词闸门：窗口内没有请求，进度未知"),
+                            Some(progress) => info!("{}", progress.describe()),
+                            None => info!("零提示词闸门：窗口内没有请求，进度未知"),
                         }
                     }
-                    Err(error) => eprintln!("[WARN] 零提示词闸门判定失败: {error}"),
+                    Err(error) => warn!("零提示词闸门判定失败: {error}"),
                 }
                 // 她的近况：**只报能机械数出来的**（需要标注的指标今天算不出来）。
                 // 这一行是那几件只写不读的账本唯一的出口——没有它，
                 // "她到底动没动"只能靠人去连库。
                 match yunxi::activity_snapshot(7).await {
                     Ok(snapshot) => {
-                        println!("[INFO] {}", snapshot.describe(7));
+                        info!("{}", snapshot.describe(7));
                         if let Some(headline) = snapshot.headline() {
-                            println!("[INFO] {headline}");
+                            info!("{headline}");
                         }
                     }
-                    Err(error) => eprintln!("[WARN] 近况快照失败: {error}"),
+                    Err(error) => warn!("近况快照失败: {error}"),
                 }
                 // **决策覆盖**（第 3 步的门挡住了多少）。放在基线前面：
                 // 它回答的是"她有没有被问到"，而那决定了后面那些指标的分母。
                 for window in [7_i64, 30] {
                     match yunxi::decision_coverage(window).await {
-                        Ok(line) => println!("[INFO] {line}"),
+                        Ok(line) => info!("{line}"),
                         Err(error) => {
-                            eprintln!("[WARN] 决策覆盖（近 {window} 天）失败: {error}")
+                            warn!("决策覆盖（近 {window} 天）失败: {error}")
                         }
                     }
                 }
                 // **旁听采样的结论分布**（第一道门各挡在哪个理由上）。放在覆盖与对拍
                 // 之间：那两行说的是"问没问到她、她怎么答"，这一行说的是
                 // "**门是按什么规则挡的**"——出现分歧时要靠它解释。
-                println!("[INFO] {}", yunxi::ambient_gate_tally());
+                info!("{}", yunxi::ambient_gate_tally());
                 // **延后晋升的状态**（干跑与真补共用那条管子）。放在对拍前面：
                 // 对拍说的是"她怎么答的"，这一行说的是"那条管子还活着吗"。
-                println!("[INFO] {}", yunxi::shadow_promotion_status());
+                info!("{}", yunxi::shadow_promotion_status());
                 // **影子对拍**（第 3 步）。紧跟在"有没有问到她"后面：那一行是分母，
                 // 这一行是分子——权重怎么答的。没有它，`would_*` 那一列就只是一本
                 // 没有读者的账（本仓库最主导的一类缺口）。
                 for window in [7_i64, 30] {
                     match yunxi::shadow_agreement(window).await {
-                        Ok(line) => println!("[INFO] {line}"),
+                        Ok(line) => info!("{line}"),
                         Err(error) => {
-                            eprintln!("[WARN] 影子对拍（近 {window} 天）失败: {error}")
+                            warn!("影子对拍（近 {window} 天）失败: {error}")
                         }
                     }
                 }
@@ -1292,9 +1360,9 @@ async fn main() {
                 for window in [7_i64, 30] {
                     match yunxi::metric_baseline(window).await {
                         Ok((baseline, frame, skipped)) => {
-                            println!("[INFO] {}", baseline.describe());
+                            info!("{}", baseline.describe());
                             if let Some(headline) = baseline.headline() {
-                                println!("[INFO] {headline}");
+                                info!("{headline}");
                             }
                             if window == 7 {
                                 // **筛掉多少要说出来**：筛掉的都是"按定义不会说话的
@@ -1308,7 +1376,7 @@ async fn main() {
                                 );
                             }
                         }
-                        Err(error) => eprintln!("[WARN] 指标基线（近 {window} 天）失败: {error}"),
+                        Err(error) => warn!("指标基线（近 {window} 天）失败: {error}"),
                     }
                 }
                 yunxi::observe_mind_maintenance_tick();
@@ -1317,7 +1385,7 @@ async fn main() {
             }
         });
 
-        println!("[INFO] 后台任务已启动");
+        info!("后台任务已启动");
     }
 
     // 用量记账：先建表，再起周期落库任务。失败只降级成"读不到历史"，
@@ -1326,8 +1394,11 @@ async fn main() {
         Ok(()) => {
             kovi::tokio::spawn(metrics::run_flush_loop());
         }
-        Err(error) => eprintln!("[WARN] 用量指标表初始化失败，用量卡将只显示本周: {error}"),
+        Err(error) => warn!("用量指标表初始化失败，用量卡将只显示本周: {error}"),
     }
+
+    image_caption::log_caption_provider();
+    kovi::tokio::spawn(image_caption::run_summary_loop());
 
     // 管理后台依赖数据库与 Redis 就绪（配置页要写文件、记忆页要读表）。
     // 它自己只监听回环地址并要求 Token，起不来也不该拦住机器人本体。
@@ -1339,7 +1410,7 @@ async fn main() {
     if let Err(error) = write_ready_marker() {
         panic!("插件初始化完成但无法写入 readiness 标记: {error}");
     }
-    println!("[INFO] Kovi Bot 插件已就绪");
+    info!("Kovi Bot 插件已就绪");
 }
 
 fn ready_file_path() -> Option<PathBuf> {
@@ -1702,6 +1773,13 @@ mod tests {
             );
             assert!(!crate::model::commit_outgoing(outgoing).await);
         });
+    }
+
+    #[test]
+    fn tracing_init_is_idempotent_without_a_logger() {
+        crate::boot_plugin_logging();
+        crate::initialize_tracing();
+        crate::boot_plugin_logging();
     }
 
     #[test]

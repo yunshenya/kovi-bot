@@ -1745,8 +1745,8 @@ mod tests {
     fn recent_observations_reach_the_snapshot_with_their_contested_reading() {
         let now = Utc::now();
         let mut world = WorldModel::new();
-        // 正反两种说法用的是**明确对立**的词（`explicitly_opposes` 的立场词表）：
-        // 更细的语义冲突没有词表可依，那种情况留给读这两条的人自己判断。
+        // 立场词表已撤：两条不同观察不再因「可靠/不可靠」被标成 contested。
+        // 相同正文仍算支持（结构相等）。
         world
             .observe(observation(WorldScope::Global, "这个工具很可靠", now))
             .expect("obs");
@@ -1761,14 +1761,8 @@ mod tests {
         assert!(
             observations
                 .iter()
-                .all(|observation| observation.is_contested()),
-            "正反两种说法都该看到对方：{observations:?}"
-        );
-        assert!(
-            observations
-                .iter()
-                .all(|observation| observation.against() > 0.0),
-            "反对分量必须真的算出来"
+                .all(|observation| !observation.is_contested()),
+            "没有结构化对立时失败中性：{observations:?}"
         );
     }
 

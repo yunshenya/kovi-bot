@@ -41,9 +41,12 @@ since="${*:-3 hours ago}"
 # 阈值：改动前是 46%，留一档余量——超过 10% 就说明"预算仍然不够"或"有别处在挤它"。
 threshold="${KOVI_MIND_LOSS_THRESHOLD:-10}"
 
+# shellcheck source=log-problem-pattern.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/log-problem-pattern.sh"
+
 # 远端参数会被 ssh 的远端 shell 二次解析，带空格的窗口串在那里会被拆开，所以用环境变量传。
 ssh -o BatchMode=yes -o ConnectTimeout=8 -p "$port" \
-  "$host" "KOVI_SINCE=$(printf '%q' "$since") KOVI_THRESHOLD=$(printf '%q' "$threshold") bash -s" <<'REMOTE'
+  "$host" "KOVI_SINCE=$(printf '%q' "$since") KOVI_THRESHOLD=$(printf '%q' "$threshold") KOVI_LOG_PROBLEM_GREP=$(printf '%q' "$LOG_PROBLEM_GREP") bash -s" <<'REMOTE'
 set -uo pipefail
 since="${KOVI_SINCE:-3 hours ago}"
 threshold="${KOVI_THRESHOLD:-10}"
@@ -65,7 +68,7 @@ timeouts="$(count 'event update timed out')"
 closed="$(count 'cognitive runtime is closed')"
 txn="$(count 'there is no transaction in progress')"
 slow="$(grep -cE 'slow statement|acquired connection, but time to acquire' "$log" 2>/dev/null || true)"
-warns="$(grep -cE '\[(WARN|ERROR)\]|\[Warn\]|\[Error\]' "$log" 2>/dev/null || true)"
+warns="$(grep -ciE "${KOVI_LOG_PROBLEM_GREP:-\[(WARN|ERROR)\]|panicked}" "$log" 2>/dev/null || true)"
 
 echo "窗口: $since   日志行数: $(wc -l < "$log")"
 echo

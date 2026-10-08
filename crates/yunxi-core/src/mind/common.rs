@@ -263,21 +263,25 @@ pub fn normalized_key(value: &str) -> String {
         .to_lowercase()
 }
 
+/// Hard safety filter: digit/account shapes that look like a phone number or ID.
+/// Meaning (politics, religion, medical labels) is not inferred here.
+pub fn contains_structural_account_id(value: &str) -> bool {
+    let mut digit_run = 0_usize;
+    for character in value.chars() {
+        if character.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 11 {
+                return true;
+            }
+        } else if matches!(character, 'X' | 'x') && digit_run >= 17 {
+            return true;
+        } else {
+            digit_run = 0;
+        }
+    }
+    false
+}
+
 pub(crate) fn looks_sensitive(value: &str) -> bool {
-    let normalized = value.to_lowercase();
-    [
-        "政治倾向",
-        "宗教信仰",
-        "性取向",
-        "犯罪记录",
-        "精神疾病",
-        "健康诊断",
-        "political affiliation",
-        "religious belief",
-        "sexual orientation",
-        "criminal history",
-        "medical diagnosis",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
+    contains_structural_account_id(value)
 }

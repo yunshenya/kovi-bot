@@ -10,6 +10,7 @@ use redis::{AsyncCommands, Script};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
 
 const DEFAULT_KEY_PREFIX: &str = "kovi";
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -75,14 +76,14 @@ pub(crate) async fn initialize() {
         .ok()
         .is_none_or(|url| url.trim().is_empty())
     {
-        println!("[INFO] 未设置 REDIS_URL，运行态继续使用本地内存");
+        info!("未设置 REDIS_URL，运行态继续使用本地内存");
         return;
     }
 
     if get().await.is_some() {
-        println!("[INFO] Redis 运行态存储已启用");
+        info!("Redis 运行态存储已启用");
     } else {
-        eprintln!("[WARN] Redis 不可用，运行态回退本地内存");
+        warn!("Redis 不可用，运行态回退本地内存");
     }
 }
 
@@ -150,7 +151,7 @@ async fn connect(url: &str, key_prefix: String, runtime_id: RuntimeId) -> Option
     let client = match redis::Client::open(url) {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("[WARN] Redis URL 无效: {}", error);
+            warn!("Redis URL 无效: {}", error);
             return None;
         }
     };
@@ -160,11 +161,11 @@ async fn connect(url: &str, key_prefix: String, runtime_id: RuntimeId) -> Option
         {
             Ok(Ok(connection)) => connection,
             Ok(Err(error)) => {
-                eprintln!("[WARN] Redis 连接失败: {}", error);
+                warn!("Redis 连接失败: {}", error);
                 return None;
             }
             Err(_) => {
-                eprintln!("[WARN] Redis 连接超时");
+                warn!("Redis 连接超时");
                 return None;
             }
         };

@@ -273,6 +273,40 @@
     "memory.recall_log_retention_days": {
       "doc": "召回账本的保留天数（默认 30）。它是训练数据不是事实来源，所以比记忆的 `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。"
     },
+    "memory.retrieval_min_score_millis": {
+      "doc": "普通查询的综合分地板（千分比，默认 350 ≈ 0.35）。低于此分的候选不进提示词。"
+    },
+    "memory.retrieval_mmr_lambda_millis": {
+      "doc": "MMR 的 λ（千分比，默认 700 ≈ 0.7）：越大越看重相关，越小越看重多样。"
+    },
+    "memory.retrieval_near_duplicate_cosine_millis": {
+      "doc": "两边都有 embedding 时，余弦 ≥ 这个千分比（默认 950 ≈ 0.95）也算硬重复。多样交给 MMR λ，不在这里用低阈值砍同主题的不同事实。"
+    },
+    "memory.retrieval_near_duplicate_jaccard_millis": {
+      "doc": "硬去重的字符 n-gram Jaccard 门槛（千分比，默认 800 ≈ 0.8）。只收近乎同一句；「他喜欢爵士」和「他去看了爵士演出」必须都留下。"
+    },
+    "memory.retrieval_per_source_budget": {
+      "doc": "单一来源（会话 / 人物 / …）最多留下几条。"
+    },
+    "memory.retrieval_short_query_min_score_millis": {
+      "doc": "短 / 低信息量查询的地板（千分比，默认 550）。「差一点」这类三字句走这条。"
+    },
+    "memory.retrieval_token_budget_chars": {
+      "doc": "注入正文的字符预算（约等于 token 预算；中文一字一记）。"
+    },
+    "memory.retrieval_total_budget": {
+      "doc": "一轮提示词最多注入多少条检索记忆（档案除外）。"
+    },
+    "memory.retrieval_uninformative_char_ceiling": {
+      "doc": "非空白字符少到这个数、且信息量不够时，当作短查询。"
+    },
+    "memory.retrieval_window_turns": {
+      "doc": "检索查询从最近几轮对话拼出来（含当前这句）。"
+    },
+    "memory.semantic_retrieval_enabled": {
+      "doc": "**检索质量开关（默认开）。** 关掉即立刻回到词面子串 + 字典序融合那一套， 包括 `STRPOS` 候选与不足时用最近记忆补满。这是 phase 4 的 kill switch。",
+      "hint": "检索质量（phase 4）。关掉 semantic_retrieval_enabled 即立刻回到词面子串 + 字典序融合 + 背景补满——那是 2026-10-08「差一点」召回 43 条的那一套。 其它旋钮只在开关打开时生效。短 / 低信息量查询走更高的地板，常常召回 0 条。"
+    },
     "memory.silent_turn_hourly_limit": {
       "doc": "同一会话每小时最多落档多少条沉默回合（默认 20）。 护栏针对的是\"接续窗口内确定性放行\"——热闹的群可以在一小时内让大量未点名 消息进入语义评估。超限只留日志，不落档：宁可丢冷场噪声，也不让观察流把 召回池冲淡。",
       "hint": "同一会话每小时最多落档多少条沉默回合（默认 20）。护栏针对\"接续窗口内确定性放行\"： 热闹的群能在一小时里让大量未点名消息进入语义评估。超限只留日志、不落档。"
@@ -519,10 +553,6 @@
     "qq_call.hangup_enabled": {
       "doc": "会话结束时是否让桥真的挂断电话（AVSDK cmd 8 = `Quit`）。 上游桥的控制接口白名单原本只有 `login(1)/accept(5)/kernel-forward(55)`， 所以机器人只能\"停止参与\"、等对方挂断。AVSDK 插件的方法表里一直有挂断 （cmd 10 = `Close`）；桥现在把它透出成 `POST /v1/calls/hangup`。打开后， 机器人结束会话时会主动挂断。具体参数是实测出来的固定值，见 `docs/qq-call.md` 的「挂断参数实验」，不开放成配置。",
       "hint": "会话收尾时是否让桥真的挂断这通电话（默认 true）。 QQ 的 1v1 通话没有对插件开放\"离开房间\"，但 AVSDK 插件的方法表里一直有挂断 （页面 postMessage 的 cmd 就是 `QRTCServiceInterfaceWrapper` 的方法表下标： 1=Login、5=Accept、10=Close、55=OnPenetrateEvent）。桥把它透出成 `POST /v1/calls/hangup`，机器人结束会话（对方要求挂断、名单外婉拒、通话到点、 采集中断）时会调用它。关掉即回到旧行为：只能停止参与，等对方挂断。 具体参数（Close + roomId=0 + 来电者 uid + reason=1）是逐通真机试出来的固定值， 不开放成配置：Quit(8) 和 ClearRoom(11) 挂不断，uid 留空或换成机器人自己则完全 无效。详见 docs/qq-call.md 的「挂断参数实验」。对方界面偶尔出现\"要请多人通话\" 的提示是 QQ 把 1v1 通话当两人群视频房间的固有文案，不影响挂断。"
-    },
-    "qq_call.hangup_keywords": {
-      "doc": "通话中对方说了这些词就当作\"要求挂断\"：说一句道别后真的挂断电话。",
-      "hint": "通话中对方说了这些词就当作\"要求挂断\"：她说一句 farewell 后真的挂断电话。"
     },
     "qq_call.history_turns": {
       "doc": "通话内保留的历史轮数。"

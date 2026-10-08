@@ -7,6 +7,7 @@ mod gag_commands;
 mod group;
 mod group_context;
 mod interrupt;
+pub(crate) mod judgment;
 #[cfg(test)]
 pub(crate) mod llm_mock;
 pub(crate) mod llm_trace;
@@ -70,10 +71,12 @@ pub(crate) use crate::model::conversation_coordinator::{
 };
 pub(crate) use crate::model::group::{
     GroupReplyBudgetSnapshot, ReplyBudgetClass, addressing_evidence,
+    clear_group_conversation_focus, clear_group_conversation_focus_user,
     conversation_continuation_active_now, group_conversation_focus_state_now,
     group_conversation_focus_user_now, group_message_event_after_ingress,
     group_reply_budget_available_now, group_reply_budget_snapshot, note_group_conversation_focus,
-    record_group_message_observation, record_group_target_experience, release_group_reply_slot,
+    record_group_continuation_cooling, record_group_message_observation,
+    record_group_quoted_experience, record_group_target_experience, release_group_reply_slot,
     reply_budget_class, reserve_group_chat_reply_slot, should_suppress_core_group_message,
     suppress_repeat_direct_trigger, sweep_group_window_queues,
 };
@@ -88,7 +91,7 @@ pub(crate) use crate::model::group::{
 pub(crate) use crate::model::group::mark_group_reply_sent;
 
 pub(crate) use crate::model::group_context::{
-    attach_group_context, note_group_message, qq_reply_notice,
+    attach_group_context, note_group_message, qq_reply_notice, recent_lines_for_quiet_judge,
 };
 
 pub(crate) use crate::model::private::{
