@@ -301,8 +301,8 @@ pub fn ledger_records_for_eval(
             keep[index] = true;
         }
     }
-    for index in 0..top_n.min(candidates.len()) {
-        keep[index] = true;
+    for selected in keep.iter_mut().take(top_n) {
+        *selected = true;
     }
     keep.iter()
         .enumerate()
