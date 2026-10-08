@@ -400,6 +400,112 @@ pub(crate) fn default_vision_prompt() -> &'static str {
     "请认真查看这张图片，先描述其中真正能确认的主要内容；如果图片里有清晰可读的文字、报错、按钮或关键数据，请提取出来，并结合当前问题给出帮助。只有具体区域、小字或被遮挡内容真的无法辨认时，才说明哪里看不清，不要泛泛说整张图看不清。"
 }
 
+/// 后台配图：一句中性描述 + OCR，中文，短。
+pub(crate) fn caption_prompt(max_chars: u32) -> String {
+    format!(
+        "用中文写一句不超过{max_chars}字的中性描述，并抄出图中清晰可读的文字。不要评价、不调侃、不猜测看不见的内容。"
+    )
+}
+
+/// OpenAI 兼容视觉端点（DeepSeek 主网关或 VISION_API_URL）。
+#[derive(Debug, Clone)]
+pub(crate) struct CaptionGateway {
+    pub(crate) url: String,
+    pub(crate) model: String,
+    pub(crate) wire_api: String,
+    pub(crate) token: Option<String>,
+    pub(crate) actor_authorization: Option<String>,
+}
+
+/// 配图请求体：短输出、关掉 thinking，图用 `image_url` data URL。
+pub(crate) fn build_caption_request(
+    gateway: &CaptionGateway,
+    image_url: &str,
+    prompt: &str,
+    max_output_tokens: u32,
+) -> serde_json::Value {
+    let wire_api = gateway.wire_api.trim().to_ascii_lowercase();
+    let mut request = if wire_api == "responses" {
+        json!({
+            "model": gateway.model,
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {"type": "input_image", "image_url": image_url, "detail": "low"},
+                ],
+            }],
+            "max_output_tokens": max_output_tokens,
+        })
+    } else {
+        json!({
+            "model": gateway.model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "low"}},
+                ],
+            }],
+            "stream": false,
+            "temperature": 0.1,
+            "max_tokens": max_output_tokens,
+        })
+    };
+    disable_caption_thinking(&mut request, &wire_api);
+    request
+}
+
+fn disable_caption_thinking(request: &mut serde_json::Value, wire_api: &str) {
+    let serde_json::Value::Object(object) = request else {
+        return;
+    };
+    if wire_api == "responses" {
+        object.insert("reasoning".to_string(), json!({"effort": "none"}));
+    } else {
+        object.insert("thinking".to_string(), json!({"type": "disabled"}));
+    }
+}
+
+/// 走现有 DeepSeek / OpenAI 兼容网关配一张图。失败由调用方 fail-soft。
+pub(crate) async fn caption_image_via_gateway(
+    gateway: &CaptionGateway,
+    image_url: &str,
+    prompt: &str,
+    timeout_ms: u64,
+    max_output_tokens: u32,
+) -> Result<String> {
+    let endpoint = vision_endpoint(&gateway.url, &gateway.wire_api);
+    validate_vision_endpoint(&endpoint)?;
+    let request_body = build_caption_request(gateway, image_url, prompt, max_output_tokens);
+    let mut request = VISION_CLIENT
+        .post(endpoint)
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
+        .json(&request_body);
+    if let Some(token) = gateway.token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    if let Some(actor) = gateway
+        .actor_authorization
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        request = request.header("x-openai-actor-authorization", actor);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| anyhow!("配图请求失败: {error}"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!("配图返回 HTTP {}", response.status()));
+    }
+    let body_bytes = read_bounded_vision_response(response).await?;
+    let body: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|error| anyhow!("配图响应解析失败: {error}"))?;
+    extract_response_content(&body).ok_or_else(|| anyhow!("配图响应中缺少可读内容"))
+}
+
 /// 使用单独的 OpenAI 兼容视觉接口分析图片，主聊天模型只接收分析后的文字。
 pub(crate) async fn analyze_images_with_builtin(
     images: &[VisionImage],
@@ -656,9 +762,10 @@ fn hashed_image_url_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_vision_prompt, extract_image_attachments, extract_response_content,
-        image_segments_are_resolvable, is_vision_command, merge_image_attachments,
-        strip_vision_command, validate_vision_endpoint, vision_endpoint,
+        CaptionGateway, build_caption_request, caption_prompt, default_vision_prompt,
+        extract_image_attachments, extract_response_content, image_segments_are_resolvable,
+        is_vision_command, merge_image_attachments, strip_vision_command, validate_vision_endpoint,
+        vision_endpoint,
     };
     use kovi::Message;
     use kovi::bot::message::Segment;
@@ -742,6 +849,27 @@ mod tests {
         assert_eq!(
             extract_response_content(&body).as_deref(),
             Some("第一段\n第二段")
+        );
+    }
+
+    #[test]
+    fn caption_request_disables_thinking_and_uses_image_url() {
+        let request = build_caption_request(
+            &CaptionGateway {
+                url: "https://api.deepseek.com/v1".into(),
+                model: "deepseek-v4-flash".into(),
+                wire_api: "chat_completions".into(),
+                token: Some("sk-test".into()),
+                actor_authorization: None,
+            },
+            "data:image/png;base64,abc",
+            &caption_prompt(80),
+            96,
+        );
+        assert_eq!(request["thinking"]["type"], "disabled");
+        assert_eq!(
+            request["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,abc"
         );
     }
 

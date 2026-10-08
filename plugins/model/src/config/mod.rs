@@ -362,6 +362,15 @@ impl ModelConfig {
         edit(&mut self.understanding);
     }
 
+    /// **仅供测试**：就地改视觉 / 配图那一节。
+    #[cfg(test)]
+    pub(crate) fn set_vision_for_test<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut crate::config::VisionConfig),
+    {
+        edit(&mut self.vision);
+    }
+
     /// **仅供测试**：就地把 shadow 那一节的限额改掉。
     ///
     /// 为什么需要它，而不是让用例自己拼一份 TOML：拼出来的是一份**全新默认配置**

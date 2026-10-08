@@ -1169,56 +1169,16 @@ fn intrinsic_prompt_with_batch_and_count(
 ///
 /// 形状（有哪几行、每行多长）由 Core 的 `ExpressionProposal::render_lines` 定，这里只
 /// 加自己的措辞——与档案、记忆那几段同一条分工。
-async fn overlay_lazy_captions(
-    conversation_id: ConversationId,
-    bot: &RuntimeBot,
-    ticket: crate::model::ReplyTicket,
-    dialogue: &mut [BotMemory],
-) {
-    if !crate::media_context::captioning_should_run() {
-        return;
-    }
-    let config = config::get();
-    let vision = config.vision();
-    let max = vision.captioning_max_images() as usize;
-    let window = vision.captioning_window_images() as usize;
-    let mut attachments = crate::media_context::recent_image_attachments(conversation_id);
-    if attachments.len() > window {
-        let drain = attachments.len() - window;
-        attachments.drain(..drain);
-    }
-    if attachments.len() > max {
-        let drain = attachments.len() - max;
-        attachments.drain(..drain);
-    }
-    if attachments.is_empty() {
-        return;
-    }
-    let Ok(images) = crate::vision::resolve_image_urls(&attachments, bot).await else {
-        return;
-    };
-    let timeout_ms = vision.captioning_timeout_ms();
-    for (attachment, image) in attachments.iter().zip(images) {
-        let caption = crate::media_context::caption_memo()
-            .get_or_caption(&attachment.key, timeout_ms, || {
-                let image = image.clone();
-                async move {
-                    crate::vision_router::analyze_images(
-                        std::slice::from_ref(&image),
-                        crate::vision::default_vision_prompt(),
-                        Some(ticket),
-                    )
-                    .await
-                }
-            })
-            .await;
-        if let Some(caption) = caption {
-            crate::media_context::store_caption(conversation_id, &attachment.key, caption);
-        }
-    }
-    let captions = crate::media_context::captions_in_order(conversation_id);
-    for message in dialogue.iter_mut() {
-        message.content = crate::media_context::overlay_captions(&message.content, &captions);
+fn overlay_cached_captions(conversation_id: ConversationId, dialogue: &mut [BotMemory]) {
+    let attachments = crate::media_context::recent_image_attachments(conversation_id);
+    crate::image_caption::schedule_if_lazy(conversation_id, &attachments);
+    let mut texts: Vec<String> = dialogue
+        .iter()
+        .map(|message| message.content.clone())
+        .collect();
+    crate::media_context::apply_ready_captions(conversation_id, &mut texts);
+    for (message, text) in dialogue.iter_mut().zip(texts) {
+        message.content = text;
     }
 }
 
@@ -5287,6 +5247,7 @@ impl KoviModelBackend {
             None
         };
 
+        crate::image_caption::install_bot(Arc::clone(&bot));
         Arc::new(Self {
             bot,
             identities,
@@ -8196,7 +8157,7 @@ impl ModelBackend for KoviModelBackend {
                 (Vec::new(), None)
             };
             if let Some(conversation_id) = input.event.scope().conversation_id() {
-                overlay_lazy_captions(conversation_id, &self.bot, ticket, &mut dialogue).await;
+                overlay_cached_captions(conversation_id, &mut dialogue);
             }
             // A failed vision lookup must not suppress an ordinary text+image turn.
             // The explicit image path still receives the bounded failure sentence below.

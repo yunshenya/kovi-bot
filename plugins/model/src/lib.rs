@@ -65,6 +65,7 @@ mod group_cooling;
 // 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
 mod episode;
 mod feeling;
+mod image_caption;
 mod image_security;
 mod interjection_modulation;
 mod media_context;

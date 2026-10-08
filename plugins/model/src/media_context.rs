@@ -25,7 +25,7 @@ pub(crate) const FORWARD_PLACEHOLDER: &str = "[转发消息]";
 pub(crate) const CARD_PLACEHOLDER: &str = "[卡片]";
 
 const MAX_PLACEHOLDER_CHARS: usize = 240;
-const MAX_CAPTION_CHARS: usize = 160;
+const MAX_CAPTION_CHARS: usize = 80;
 const MAX_RECENT_IMAGES: usize = 24;
 const MAX_GATE_REASONS: usize = 256;
 const MAX_CAPTION_CACHE: usize = 256;
@@ -484,6 +484,7 @@ pub(crate) fn remember_images(conversation_id: ConversationId, images: &[ImageAt
             queue.pop_front();
         }
     }
+    crate::image_caption::schedule_observed(conversation_id, images);
 }
 
 pub(crate) fn recent_image_attachments(conversation_id: ConversationId) -> Vec<ImageAttachment> {
@@ -556,6 +557,45 @@ impl Default for CaptionMemo {
 }
 
 impl CaptionMemo {
+    pub(crate) fn peek(&self, key: &str) -> Option<String> {
+        let Ok(entries) = self.entries.lock() else {
+            return None;
+        };
+        entries
+            .get(key)
+            .and_then(|(text, expires_at)| (*expires_at > Instant::now()).then(|| text.clone()))
+    }
+
+    pub(crate) fn insert(&self, key: &str, text: String) {
+        let text = truncate_caption(&text, MAX_CAPTION_CHARS);
+        if text.is_empty() {
+            return;
+        }
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if entries.len() >= MAX_CAPTION_CACHE
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (_, expires_at))| *expires_at)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(
+            key.to_owned(),
+            (text, Instant::now() + Duration::from_secs(60 * 60)),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.clear();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn get_or_caption<F, Fut>(
         &self,
         key: &str,
@@ -583,20 +623,7 @@ impl CaptionMemo {
             }
             Ok(Err(_)) | Err(_) => return None,
         };
-        if let Ok(mut entries) = self.entries.lock() {
-            if entries.len() >= MAX_CAPTION_CACHE
-                && let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, (_, expires_at))| *expires_at)
-                    .map(|(key, _)| key.clone())
-            {
-                entries.remove(&oldest);
-            }
-            entries.insert(
-                key.to_owned(),
-                (text.clone(), Instant::now() + Duration::from_secs(60 * 60)),
-            );
-        }
+        self.insert(key, text.clone());
         Some(text)
     }
 }
@@ -607,32 +634,37 @@ pub(crate) fn caption_memo() -> &'static CaptionMemo {
     &CAPTION_MEMO
 }
 
-/// Whether lazy captioning should run for this speak-candidate turn.
-///
-/// `auto` only looks at pictures when a vision-capable profile is actually
-/// configured; otherwise history keeps the structural placeholder.
-pub(crate) fn captioning_should_run() -> bool {
-    let config = config::get();
-    let vision = config.vision();
-    if !vision.captioning_enabled_effective() {
-        return false;
-    }
-    // Lazy is the default; the only call site is a speak-candidate turn.
-    let _ = vision.captioning_lazy();
-    match vision.captioning() {
-        "always" | "on" | "true" => true,
-        _ => vision_capability_available(),
-    }
+pub(crate) fn truncate_caption(value: &str, max_chars: usize) -> String {
+    truncate_chars(value, max_chars)
 }
 
-fn vision_capability_available() -> bool {
-    let url = std::env::var("VISION_API_URL").unwrap_or_default();
-    let model = std::env::var("VISION_MODEL_NAME").unwrap_or_default();
-    let builtin = !url.trim().is_empty() && !model.trim().is_empty();
-    let host = config::get().server_config().supports_vision();
-    let intrinsic =
-        crate::yunxi::intrinsic_runtime::get().is_some_and(|runtime| runtime.supports_vision());
-    builtin || host || intrinsic
+/// Overlay captions that already finished. Never starts a blocking look.
+pub(crate) fn apply_ready_captions(conversation_id: ConversationId, texts: &mut [String]) {
+    let config = config::get();
+    let vision = config.vision();
+    let window = vision.captioning_window_images() as usize;
+    let max = vision.captioning_max_images() as usize;
+    let mut attachments = recent_image_attachments(conversation_id);
+    if attachments.len() > window {
+        let drain = attachments.len() - window;
+        attachments.drain(..drain);
+    }
+    if attachments.len() > max {
+        let drain = attachments.len() - max;
+        attachments.drain(..drain);
+    }
+    for image in &attachments {
+        if let Some(caption) = caption_memo().peek(&image.key) {
+            store_caption(conversation_id, &image.key, caption);
+        }
+    }
+    let captions = captions_in_order(conversation_id);
+    if captions.is_empty() {
+        return;
+    }
+    for text in texts {
+        *text = overlay_captions(text, &captions);
+    }
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
