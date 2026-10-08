@@ -1329,14 +1329,6 @@ pub(crate) fn open_threads_for(
     HostQuietSpeakGate.open_threads(person_id, conversation_id, Utc::now())
 }
 
-pub(crate) fn feelings_for(
-    person_id: Option<PersonId>,
-    conversation_id: Option<ConversationId>,
-    params: &FeelingScaleParams,
-) -> Vec<FeelingBrief> {
-    HostQuietSpeakGate.feelings(person_id, conversation_id, Utc::now(), params)
-}
-
 pub(crate) fn feelings_for_qq(
     user_id: i64,
     group_id: i64,

@@ -7,8 +7,7 @@
 use crate::quiet_commitment;
 use yunxi_core::{
     FeelingBrief, FeelingKind, FeelingScaleParams, QuietScopeKind, combine_interjection_scales,
-    feeling_hard_gates_block, feeling_proactive_scale, feeling_scale_reason, feeling_speak_scale,
-    modulate_gated_percent,
+    feeling_proactive_scale, feeling_scale_reason, feeling_speak_scale,
 };
 
 const MAX_FEELINGS_PER_TURN: usize = 3;
@@ -109,13 +108,6 @@ pub(crate) fn scale_params() -> FeelingScaleParams {
     crate::config::get().feeling().scale_params()
 }
 
-pub(crate) fn feelings_for(
-    person_id: Option<yunxi_core::PersonId>,
-    conversation_id: Option<yunxi_core::ConversationId>,
-) -> Vec<FeelingBrief> {
-    quiet_commitment::feelings_for(person_id, conversation_id, &scale_params())
-}
-
 pub(crate) fn feelings_for_qq(user_id: i64, group_id: i64) -> Vec<FeelingBrief> {
     quiet_commitment::feelings_for_qq(user_id, group_id, &scale_params())
 }
@@ -180,6 +172,7 @@ fn truncate(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunxi_core::{feeling_hard_gates_block, modulate_gated_percent};
 
     #[test]
     fn bare_utterances_are_not_feelings() {
@@ -278,6 +271,6 @@ mod tests {
             0.0
         );
         assert!(modulate_gated_percent(80.0, 1.12, false, false, false, false) > 80.0);
-        assert!(feelings_for(None, None).is_empty());
+        assert!(feelings_for_qq(0, 0).is_empty());
     }
 }

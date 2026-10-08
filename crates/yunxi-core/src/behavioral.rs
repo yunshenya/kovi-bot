@@ -1865,7 +1865,9 @@ mod tests {
             "stacked negative feelings must clamp, not run away: {stacked}"
         );
         assert!(
-            (feeling_speak_scale(&[warmth.clone()], &FeelingScaleParams::disabled()) - 1.0).abs()
+            (feeling_speak_scale(std::slice::from_ref(&warmth), &FeelingScaleParams::disabled())
+                - 1.0)
+                .abs()
                 < 1e-5
         );
         let proactive = feeling_proactive_scale(std::slice::from_ref(&missing), &params);
