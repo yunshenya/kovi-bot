@@ -4091,6 +4091,46 @@ mod tests {
     }
 
     #[test]
+    fn warmth_cannot_reopen_a_quiet_commitment() {
+        let group_id = 7_474_747_i64;
+        let user_id = 8_484_848_i64;
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+        crate::quiet_commitment::plant_quiet_overlay_for_test(Some(group_id), user_id);
+        let warmth = yunxi_core::BehavioralItem::feeling(
+            yunxi_core::FeelingKind::Warmth,
+            yunxi_core::QuietScopeKind::Person,
+            Some(yunxi_core::PersonId::new()),
+            None,
+            0.9,
+            1.0,
+            "刚才还挺好".to_owned(),
+            chrono::Utc::now(),
+            0.95,
+        );
+        crate::quiet_commitment::plant_feeling_for_test(warmth, Some(group_id), Some(user_id));
+        assert!(crate::quiet_commitment::qq_inbound_is_quiet(
+            group_id, user_id
+        ));
+        kovi::tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .block_on(async {
+                assert!(
+                    reserve_interjection_decision(
+                        group_id,
+                        user_id,
+                        "这条消息够长了可以抽样插话了吧"
+                    )
+                    .await
+                    .is_none(),
+                    "warmth must not reopen a quiet window"
+                );
+            });
+        crate::quiet_commitment::erase_qq_user(user_id);
+        crate::quiet_commitment::erase_qq_group(group_id);
+    }
+
+    #[test]
     fn group_cooling_vetoes_the_ambient_sampling_chance() {
         let over_threshold = GROUP_COOLING_SKIP_THRESHOLD + 0.05;
         // 0.6 那条线仍是影子日志的"如果按硬跳过"标记；真正的抽样改走平滑降权。

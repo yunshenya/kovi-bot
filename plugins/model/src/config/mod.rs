@@ -32,6 +32,7 @@ mod cognition;
 mod cognitive_model;
 mod executive;
 mod expression;
+mod feeling;
 mod gag_ledger;
 mod group_interjection;
 /// 延后晋升的档位（§9.81）：配置里那个三值键读出来的东西。
@@ -67,6 +68,7 @@ pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use expression::ExpressionConfig;
+pub use feeling::FeelingConfig;
 pub use gag_ledger::GagLedgerConfig;
 pub use identity::IdentityConfig;
 pub use mind::MindConfig;
@@ -113,6 +115,8 @@ pub struct ModelConfig {
     group_interjection: GroupInterjectionConfig,
     /// 相处信号与静默门控配置（默认只影子观察，不改变可见行为）
     silence: SilenceConfig,
+    /// Lasting feelings toward people / group atmosphere (speak + proactive).
+    feeling: FeelingConfig,
     /// 长期记忆与短期上下文配置
     memory: MemoryConfig,
     /// Persistent Mind v2 state and gradual behavior activation.
@@ -202,6 +206,7 @@ impl ModelConfig {
         self.group_interjection.validate()?;
         self.shadow.validate()?;
         self.silence.validate()?;
+        self.feeling.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
         self.message_batch.validate()?;
@@ -275,6 +280,10 @@ impl ModelConfig {
 
     pub fn silence(&self) -> &SilenceConfig {
         &self.silence
+    }
+
+    pub fn feeling(&self) -> &FeelingConfig {
+        &self.feeling
     }
 
     pub fn memory(&self) -> &MemoryConfig {

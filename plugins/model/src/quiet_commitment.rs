@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use yunxi_core::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralStatus,
-    BehavioralView, ConversationId, EventId, LiftedReason, MAX_FOLLOWUPS_DUE,
-    MAX_OPEN_THREAD_FOLLOWUPS_DUE, OpenThreadBrief, OwnPromiseBrief, PersonId, QuietConsult,
-    QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
+    BehavioralView, ConversationId, EventId, FeelingBrief, FeelingScaleParams, LiftedReason,
+    MAX_FOLLOWUPS_DUE, MAX_OPEN_THREAD_FOLLOWUPS_DUE, OpenThreadBrief, OwnPromiseBrief, PersonId,
+    QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
 };
 
 const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
@@ -145,6 +145,7 @@ struct QuietLedger {
     turns: HashMap<EventId, TurnBinding>,
     latest_turn: HashMap<QqKey, EventId>,
     own_locators: HashMap<yunxi_core::BehavioralItemId, QqKey>,
+    feeling_locators: HashMap<yunxi_core::BehavioralItemId, QqKey>,
 }
 
 impl Default for QuietLedger {
@@ -155,6 +156,7 @@ impl Default for QuietLedger {
             turns: HashMap::new(),
             latest_turn: HashMap::new(),
             own_locators: HashMap::new(),
+            feeling_locators: HashMap::new(),
         }
     }
 }
@@ -569,6 +571,78 @@ impl QuietLedger {
         Some(row)
     }
 
+    fn record_feeling(
+        &mut self,
+        item: BehavioralItem,
+        qq_group_id: Option<i64>,
+        qq_user_id: Option<i64>,
+        params: &FeelingScaleParams,
+    ) -> Option<QuietPersistRow> {
+        let now = Utc::now();
+        self.expire(now);
+        if !item.is_feeling(now) {
+            return None;
+        }
+        let stored = self.index.upsert_feeling(item, now, params).ok()?;
+        if let Some(user_id) = qq_user_id {
+            self.feeling_locators
+                .insert(stored.id, QqKey::person(qq_group_id, user_id));
+        } else if let Some(group_id) = qq_group_id {
+            self.feeling_locators
+                .insert(stored.id, QqKey::group(group_id));
+        }
+        Some(QuietPersistRow {
+            item: stored,
+            qq_group_id,
+            qq_user_id,
+        })
+    }
+
+    fn feelings_for_qq(
+        &self,
+        user_id: i64,
+        group_id: i64,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Vec<FeelingBrief> {
+        let mut briefs = Vec::new();
+        for (id, key) in &self.feeling_locators {
+            let person_hit = user_id > 0 && key.user_id == user_id;
+            let group_hit = group_id > 0 && key.group_id == group_id && key.user_id == 0;
+            if !person_hit && !group_hit {
+                continue;
+            }
+            let Some(item) = self.items_feeling(*id, now, params) else {
+                continue;
+            };
+            briefs.push(item);
+        }
+        briefs.sort_by(|left, right| {
+            right
+                .intensity
+                .partial_cmp(&left.intensity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.kind.as_str().cmp(right.kind.as_str()))
+        });
+        briefs.truncate(yunxi_core::MAX_PLANNER_FEELINGS);
+        briefs
+    }
+
+    fn items_feeling(
+        &self,
+        id: yunxi_core::BehavioralItemId,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Option<FeelingBrief> {
+        let item = self.index_item(id)?;
+        let brief = item.as_feeling_brief(now, params.half_life_secs)?;
+        (brief.intensity >= params.intensity_floor).then_some(brief)
+    }
+
+    fn index_item(&self, id: yunxi_core::BehavioralItemId) -> Option<&BehavioralItem> {
+        self.index.get(id)
+    }
+
     fn lift_own_promise(&mut self, id: yunxi_core::BehavioralItemId, reason: LiftedReason) {
         let now = Utc::now();
         self.index.lift_id(id, reason, now);
@@ -694,7 +768,18 @@ impl QuietLedger {
             .restore(records.iter().map(|row| row.item.clone()).collect(), now);
         self.overlay.clear();
         self.own_locators.clear();
+        self.feeling_locators.clear();
         for row in records {
+            if row.item.is_feeling(now) {
+                if let Some(user_id) = row.qq_user_id {
+                    self.feeling_locators
+                        .insert(row.item.id, QqKey::person(row.qq_group_id, user_id));
+                } else if let Some(group_id) = row.qq_group_id {
+                    self.feeling_locators
+                        .insert(row.item.id, QqKey::group(group_id));
+                }
+                continue;
+            }
             if row.item.is_own_promise(now) || row.item.is_open_thread(now) {
                 self.remember_locator(row.item.id, row.qq_group_id, row.qq_user_id);
                 continue;
@@ -746,6 +831,8 @@ impl QuietLedger {
             .collect();
         self.overlay.retain(|key, _| key.user_id != user_id);
         self.own_locators.retain(|_, key| key.user_id != user_id);
+        self.feeling_locators
+            .retain(|_, key| key.user_id != user_id);
         self.turns.retain(|_, turn| turn.user_id != user_id);
         for person_id in person_ids {
             self.index.drop_person(person_id, now);
@@ -767,6 +854,8 @@ impl QuietLedger {
             .collect();
         self.overlay.retain(|key, _| key.group_id != group_id);
         self.own_locators.retain(|_, key| key.group_id != group_id);
+        self.feeling_locators
+            .retain(|_, key| key.group_id != group_id);
         self.turns.retain(|_, turn| turn.group_id != Some(group_id));
         for conversation_id in conversations {
             self.index.drop_conversation(conversation_id, now);
@@ -868,6 +957,15 @@ pub(crate) fn apply_same_turn_release(group_id: Option<i64>, user_id: i64) {
     if let Some(mut ledger) = lock_ledger() {
         ledger.release_matching(group_id, user_id, Utc::now());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn plant_feeling_for_test(
+    item: BehavioralItem,
+    qq_group_id: Option<i64>,
+    qq_user_id: Option<i64>,
+) {
+    record_feeling(item, qq_group_id, qq_user_id);
 }
 
 #[cfg(test)]
@@ -1197,6 +1295,24 @@ impl BehavioralView for HostQuietSpeakGate {
         ledger.expire(now);
         ledger.index.open_thread_followups_due(now, budget)
     }
+
+    fn feelings(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &FeelingScaleParams,
+    ) -> Vec<FeelingBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        let host = crate::config::get().feeling().scale_params();
+        let params = if host.enabled { &host } else { params };
+        ledger
+            .index
+            .feelings(person_id, conversation_id, now, params)
+    }
 }
 
 pub(crate) fn open_promises_for(
@@ -1213,6 +1329,19 @@ pub(crate) fn open_threads_for(
     HostQuietSpeakGate.open_threads(person_id, conversation_id, Utc::now())
 }
 
+pub(crate) fn feelings_for_qq(
+    user_id: i64,
+    group_id: i64,
+    params: &FeelingScaleParams,
+) -> Vec<FeelingBrief> {
+    let Some(mut ledger) = lock_ledger() else {
+        return Vec::new();
+    };
+    let now = Utc::now();
+    ledger.expire(now);
+    ledger.feelings_for_qq(user_id, group_id, now, params)
+}
+
 pub(crate) fn due_promise_followups() -> Vec<DuePromiseFollowup> {
     let Some(mut ledger) = lock_ledger() else {
         return Vec::new();
@@ -1225,6 +1354,32 @@ pub(crate) fn due_open_thread_followups() -> Vec<DueOpenThreadFollowup> {
         return Vec::new();
     };
     ledger.due_open_thread_followups(Utc::now())
+}
+
+pub(crate) fn record_feeling(
+    item: BehavioralItem,
+    qq_group_id: Option<i64>,
+    qq_user_id: Option<i64>,
+) {
+    let params = crate::config::get().feeling().scale_params();
+    if !params.enabled {
+        return;
+    }
+    let row = {
+        let Some(mut ledger) = lock_ledger() else {
+            return;
+        };
+        ledger.record_feeling(item, qq_group_id, qq_user_id, &params)
+    };
+    let Some(row) = row else {
+        return;
+    };
+    if crate::yunxi::behavioral_store().is_none() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_row(row).await;
+    });
 }
 
 pub(crate) fn record_own_promise(
@@ -1773,5 +1928,51 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].qq_user_id, Some(7));
         assert_eq!(due[0].brief.key, "exam");
+    }
+
+    #[test]
+    fn feelings_dedupe_per_person_and_never_quiet() {
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let params = FeelingScaleParams::default();
+        let first = BehavioralItem::feeling(
+            yunxi_core::FeelingKind::Hurt,
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            -0.6,
+            0.4,
+            "被说别插嘴".to_owned(),
+            now,
+            0.8,
+        );
+        ledger
+            .record_feeling(first, Some(9), Some(42), &params)
+            .expect("first");
+        let second = BehavioralItem::feeling(
+            yunxi_core::FeelingKind::Hurt,
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            -0.8,
+            0.7,
+            "又被当众训了一句".to_owned(),
+            now,
+            0.9,
+        );
+        ledger
+            .record_feeling(second, Some(9), Some(42), &params)
+            .expect("merge");
+        let briefs = ledger.feelings_for_qq(42, 9, now, &params);
+        assert_eq!(briefs.len(), 1, "same person+kind must merge");
+        assert_eq!(briefs[0].kind, yunxi_core::FeelingKind::Hurt);
+        assert!(
+            ledger
+                .index
+                .quiet_reason(Some(person_id), Some(conversation_id), now)
+                .is_none()
+        );
     }
 }

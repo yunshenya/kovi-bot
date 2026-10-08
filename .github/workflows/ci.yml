@@ -485,6 +485,7 @@ jobs:
             yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_quiet_items \
             yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_own_promises \
             yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_open_threads \
+            yunxi::behavioral_store::tests::postgres_behavioral_store_round_trips_feelings \
             yunxi::memory_store::tests::bulk_decay_settles_through_the_core_formula \
             yunxi::memory_store::tests::capacity_cleanup_keeps_protected_rows_ahead_of_newer_chatter \
             yunxi::memory_store::tests::core_recall_folds_semantic_candidates_into_the_lexical_result \

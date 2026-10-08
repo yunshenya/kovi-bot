@@ -158,11 +158,12 @@ pub(crate) fn group_pressure_needs_refresh(group_id: i64) -> bool {
 
 /// Fail-soft: missing cache entries do not cool her down.
 pub(crate) fn cached_chance_scale(user_id: i64, group_id: i64) -> f32 {
-    interjection_chance_scale(
+    let tension_cooling = interjection_chance_scale(
         cached_tension(user_id).unwrap_or(0.0),
         cached_group_pressure(group_id).unwrap_or(0.0),
         crate::config::get().silence(),
-    )
+    );
+    crate::feeling::combine_with_tension_cooling(tension_cooling, user_id, group_id)
 }
 
 #[cfg(test)]

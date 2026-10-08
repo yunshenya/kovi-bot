@@ -4718,7 +4718,13 @@ impl CognitiveRuntime {
         {
             input = input
                 .with_own_promises(view.open_promises(person_id, conversation_id, now))
-                .with_open_threads(view.open_threads(person_id, conversation_id, now));
+                .with_open_threads(view.open_threads(person_id, conversation_id, now))
+                .with_feelings(view.feelings(
+                    person_id,
+                    conversation_id,
+                    now,
+                    &crate::FeelingScaleParams::default(),
+                ));
         }
 
         input

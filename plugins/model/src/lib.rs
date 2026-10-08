@@ -63,6 +63,7 @@ mod group_access;
 // 群级降温信号（只降未点名插话频率，默认影子）
 mod group_cooling;
 // 张力 / 群降温对未点名与接续插话的平滑降权（不到 0.6 硬静默）
+mod feeling;
 mod image_security;
 mod interjection_modulation;
 mod model;
