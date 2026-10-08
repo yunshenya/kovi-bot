@@ -239,11 +239,11 @@ pub use crate::state::working_memory::{
 pub use behavioral::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource,
     BehavioralStatus, BehavioralView, FeelingBrief, FeelingKind, FeelingScaleParams, LiftedReason,
-    MAX_BEHAVIORAL_INDEX, MAX_FEELINGS_PER_TARGET, MAX_FOLLOWUPS_DUE, MAX_OPEN_THREAD_FOLLOWUPS_DUE,
-    MAX_PLANNER_FEELINGS, MAX_PLANNER_OPEN_THREADS, MAX_PLANNER_OWN_PROMISES, OpenThreadBrief,
-    OwnPromiseBrief, QuietReason, QuietScopeKind, combine_interjection_scales,
-    feeling_hard_gates_block, feeling_proactive_scale, feeling_scale_reason, feeling_speak_scale,
-    modulate_gated_percent, valid_open_thread_key,
+    MAX_BEHAVIORAL_INDEX, MAX_FEELINGS_PER_TARGET, MAX_FOLLOWUPS_DUE,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_FEELINGS, MAX_PLANNER_OPEN_THREADS,
+    MAX_PLANNER_OWN_PROMISES, OpenThreadBrief, OwnPromiseBrief, QuietReason, QuietScopeKind,
+    combine_interjection_scales, feeling_hard_gates_block, feeling_proactive_scale,
+    feeling_scale_reason, feeling_speak_scale, modulate_gated_percent, valid_open_thread_key,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,
