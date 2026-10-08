@@ -1894,14 +1894,12 @@ mod tests {
     #[test]
     fn own_recent_outgoing_is_excluded_from_conversation_recall() {
         let policy = RetrievalPolicy::semantic_default();
-        let own = conversation_memory("芸汐: 你是雨斤呀", 8, Some(OWN_OUTGOING_TAG));
-        let correction = conversation_memory(
-            "[12:00:01] 群成员 QQ=1 群名片=\"不忻\" QQ昵称=\"雨斤\": 我叫不忻",
-            5,
-            None,
-        );
+        let query = "刚才那句把我的名字叫错了";
+        let own = conversation_memory(query, 8, Some(OWN_OUTGOING_TAG));
+        let correction =
+            conversation_memory("请按现在的群名片叫我，刚才那句把我的名字叫错了", 5, None);
         let pool = vec![own.clone(), correction.clone()];
-        let decision = select_memories(&pool, "不忻", Utc::now(), None, &HashMap::new(), &policy);
+        let decision = select_memories(&pool, query, Utc::now(), None, &HashMap::new(), &policy);
         assert!(
             decision
                 .candidates
