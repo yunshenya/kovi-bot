@@ -244,9 +244,8 @@ pub use behavioral::{
     MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_EPISODES, MAX_PLANNER_FEELINGS,
     MAX_PLANNER_OPEN_THREADS, MAX_PLANNER_OWN_PROMISES, OpenThreadBrief, OwnPromiseBrief,
     QuietReason, QuietScopeKind, combine_interjection_scales, episode_burst_ready,
-    episodes_are_near_duplicates, feeling_hard_gates_block, feeling_proactive_scale,
-    feeling_scale_reason, feeling_speak_scale, modulate_gated_percent, rank_episodes,
-    relative_time_zh, valid_open_thread_key,
+    feeling_hard_gates_block, feeling_proactive_scale, feeling_scale_reason, feeling_speak_scale,
+    modulate_gated_percent, relative_time_zh, valid_open_thread_key,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,

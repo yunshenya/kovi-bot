@@ -699,7 +699,7 @@ impl BehavioralItem {
     }
 
     #[must_use]
-    pub fn is_protected_episode(&self) -> bool {
+    pub(crate) fn is_protected_episode(&self) -> bool {
         self.kind == BehavioralKind::Episode
             && self.salience + f32::EPSILON >= EPISODE_PROTECTED_SALIENCE
     }
@@ -710,7 +710,11 @@ impl BehavioralItem {
     }
 
     #[must_use]
-    pub fn decayed_episode_salience(&self, now: DateTime<Utc>, params: &EpisodeScaleParams) -> f32 {
+    pub(crate) fn decayed_episode_salience(
+        &self,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+    ) -> f32 {
         if self.is_protected_episode() {
             return self.salience.clamp(0.0, 1.0);
         }
@@ -724,7 +728,7 @@ impl BehavioralItem {
     }
 
     #[must_use]
-    pub fn as_episode_brief(
+    pub(crate) fn as_episode_brief(
         &self,
         now: DateTime<Utc>,
         params: &EpisodeScaleParams,
@@ -1119,7 +1123,7 @@ impl EpisodeScaleParams {
 ///
 /// Relevance does **not** scan inbound text. Linking is structural (ids).
 #[must_use]
-pub fn rank_episodes(
+pub(crate) fn rank_episodes(
     mut episodes: Vec<EpisodeBrief>,
     now: DateTime<Utc>,
     linked_ids: &[BehavioralItemId],
@@ -1224,7 +1228,7 @@ fn month_span(
 
 /// Whether two already-extracted episodes are the same shared experience.
 #[must_use]
-pub fn episodes_are_near_duplicates(left: &BehavioralItem, right: &BehavioralItem) -> bool {
+pub(crate) fn episodes_are_near_duplicates(left: &BehavioralItem, right: &BehavioralItem) -> bool {
     if left.kind != BehavioralKind::Episode || right.kind != BehavioralKind::Episode {
         return false;
     }
@@ -1741,15 +1745,6 @@ impl BehavioralIndex {
         self.items
             .values()
             .filter(|item| item.is_open_thread(now))
-            .cloned()
-            .collect()
-    }
-
-    #[must_use]
-    pub fn snapshot_episodes(&self, now: DateTime<Utc>) -> Vec<BehavioralItem> {
-        self.items
-            .values()
-            .filter(|item| item.is_episode(now))
             .cloned()
             .collect()
     }
