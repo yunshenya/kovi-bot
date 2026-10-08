@@ -568,7 +568,7 @@ impl BehavioralItem {
             && valid_open_thread_key(&self.key)
     }
 
-    pub fn feeling_kind(&self) -> Option<FeelingKind> {
+    fn feeling_kind(&self) -> Option<FeelingKind> {
         if self.kind != BehavioralKind::Feeling {
             return None;
         }
@@ -581,7 +581,7 @@ impl BehavioralItem {
     }
 
     #[must_use]
-    pub fn decayed_intensity(&self, now: DateTime<Utc>, half_life_secs: f64) -> f32 {
+    fn decayed_intensity(&self, now: DateTime<Utc>, half_life_secs: f64) -> f32 {
         let elapsed = now
             .signed_duration_since(self.created_at)
             .to_std()
