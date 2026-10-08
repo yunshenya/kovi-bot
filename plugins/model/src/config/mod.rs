@@ -30,6 +30,7 @@ mod agent_runs;
 mod agent_tasks;
 mod cognition;
 mod cognitive_model;
+mod episode;
 mod executive;
 mod expression;
 mod feeling;
@@ -66,6 +67,7 @@ pub use agent_runs::AgentRunConfig;
 pub use agent_tasks::AgentTaskConfig;
 pub use cognition::CognitionConfig;
 pub use cognitive_model::{CognitiveModelConfig, IntrinsicConfig, ModelFallbackConfig};
+pub use episode::EpisodeConfig;
 pub use executive::{ExecutiveConfig, ExecutiveDecisionRecordConfig, ExecutiveExpectationConfig};
 pub use expression::ExpressionConfig;
 pub use feeling::FeelingConfig;
@@ -117,6 +119,8 @@ pub struct ModelConfig {
     silence: SilenceConfig,
     /// Lasting feelings toward people / group atmosphere (speak + proactive).
     feeling: FeelingConfig,
+    /// Dated shared experiences (behavioral episodes). Kill switch included.
+    episode: EpisodeConfig,
     /// 长期记忆与短期上下文配置
     memory: MemoryConfig,
     /// Persistent Mind v2 state and gradual behavior activation.
@@ -207,6 +211,7 @@ impl ModelConfig {
         self.shadow.validate()?;
         self.silence.validate()?;
         self.feeling.validate()?;
+        self.episode.validate()?;
         self.memory.validate()?;
         self.mind.validate()?;
         self.message_batch.validate()?;
@@ -284,6 +289,10 @@ impl ModelConfig {
 
     pub fn feeling(&self) -> &FeelingConfig {
         &self.feeling
+    }
+
+    pub fn episode(&self) -> &EpisodeConfig {
+        &self.episode
     }
 
     pub fn memory(&self) -> &MemoryConfig {

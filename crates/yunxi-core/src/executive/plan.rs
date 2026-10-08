@@ -353,6 +353,12 @@ pub struct PlannerInput {
     /// multiplier. Empty on old payloads and hosts that never extract them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feelings: Vec<crate::FeelingBrief>,
+    /// Dated shared experiences still worth recalling with this person / group.
+    ///
+    /// Living `kind=episode` items, not Mind episodes or LTM retrieval hits.
+    /// Empty on old payloads and hosts that never consolidate them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<crate::EpisodeBrief>,
 }
 
 impl PlannerInput {
@@ -387,6 +393,7 @@ impl PlannerInput {
             own_promises: Vec::new(),
             open_threads: Vec::new(),
             feelings: Vec::new(),
+            episodes: Vec::new(),
         }
     }
 
@@ -408,6 +415,13 @@ impl PlannerInput {
     #[must_use]
     pub fn with_feelings(mut self, feelings: Vec<crate::FeelingBrief>) -> Self {
         self.feelings = feelings;
+        self
+    }
+
+    /// Attaches dated shared experiences for this turn (see [`Self::episodes`]).
+    #[must_use]
+    pub fn with_episodes(mut self, episodes: Vec<crate::EpisodeBrief>) -> Self {
+        self.episodes = episodes;
         self
     }
 
@@ -635,6 +649,12 @@ impl PlannerInput {
             return Err(PlannerInputValidationError::TooManyFeelings {
                 length: self.feelings.len(),
                 maximum: crate::MAX_PLANNER_FEELINGS,
+            });
+        }
+        if self.episodes.len() > crate::MAX_PLANNER_EPISODES {
+            return Err(PlannerInputValidationError::TooManyEpisodes {
+                length: self.episodes.len(),
+                maximum: crate::MAX_PLANNER_EPISODES,
             });
         }
         if let Some(conversation_id) = self.state.conversation_id()
@@ -1309,6 +1329,8 @@ pub enum PlannerInputValidationError {
     TooManyOpenThreads { length: usize, maximum: usize },
     #[error("planner received too many feelings: {length}, maximum {maximum}")]
     TooManyFeelings { length: usize, maximum: usize },
+    #[error("planner received too many episodes: {length}, maximum {maximum}")]
+    TooManyEpisodes { length: usize, maximum: usize },
     #[error("planner received a participant outside the current conversation")]
     ParticipantOutsideConversation,
     #[error("affect contains a non-finite value")]
@@ -1800,6 +1822,38 @@ mod tests {
         assert!(matches!(
             error,
             PlannerInputValidationError::TooManyFeelings { .. }
+        ));
+    }
+
+    #[test]
+    fn planner_input_rejects_too_many_episodes() {
+        let now = Utc::now();
+        let briefs = vec![
+            crate::EpisodeBrief {
+                id: crate::BehavioralItemId::new(),
+                key: "late_night_talk".to_owned(),
+                summary: "那晚你们熬夜聊到很晚".to_owned(),
+                valence: 0.3,
+                salience: 0.5,
+                started_at: now,
+                ended_at: now,
+                due_at: None,
+                scope: crate::QuietScopeKind::Person,
+                person_id: Some(PersonId::new()),
+                conversation_id: None,
+                related_ids: Vec::new(),
+                participant_ids: Vec::new(),
+                protected: false,
+            };
+            crate::MAX_PLANNER_EPISODES + 1
+        ];
+        let error = input()
+            .with_episodes(briefs)
+            .validate(8)
+            .expect_err("over the planner cap");
+        assert!(matches!(
+            error,
+            PlannerInputValidationError::TooManyEpisodes { .. }
         ));
     }
 

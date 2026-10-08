@@ -538,3 +538,24 @@ awkwardness_speak_penalty = 0.16
 warmth_proactive_gain = 0.06
 hurt_proactive_penalty = 0.20
 missing_proactive_gain = 0.12
+
+[episode]
+# 和某个人 / 某个群的共同经历时间线。不进开口闸。
+# 不在每轮投递后抽取：在一段对话自然结束（默认空闲 10 分钟）或一轮聊满时
+# 才另开一次 8s / 280 token 的模型调用。不要和长期记忆 / Mind 情节表混用。
+# enabled = false 是总开关：不再巩固、不再注入、不再做纪念日回调。
+# callback_enabled 默认关：纪念日主动开口必须显式打开，且仍过所有现有闸。
+enabled = true
+min_confidence = 0.7
+max_per_person = 8
+max_total = 48
+hydrate_limit = 3
+half_life_secs = 7776000
+salience_floor = 0.08
+protected_salience = 0.7
+idle_gap_secs = 600
+min_burst_turns = 2
+max_burst_turns = 24
+callback_enabled = false
+callback_min_salience = 0.8
+callback_min_relationship_level = 3

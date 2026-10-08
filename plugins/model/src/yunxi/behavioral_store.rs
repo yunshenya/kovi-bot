@@ -87,6 +87,24 @@ impl PostgresBehavioralStore {
         )
         .execute(&mut *transaction)
         .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
+            .execute(&mut *transaction)
+            .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ")
+            .execute(&mut *transaction)
+            .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS related_ids TEXT")
+            .execute(&mut *transaction)
+            .await?;
+        query("ALTER TABLE yunxi_behavioral_items ADD COLUMN IF NOT EXISTS participant_ids TEXT")
+            .execute(&mut *transaction)
+            .await?;
+        query(
+            r#"CREATE INDEX IF NOT EXISTS yunxi_behavioral_items_episode
+               ON yunxi_behavioral_items (kind, status, person_id, created_at DESC)"#,
+        )
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -95,7 +113,8 @@ impl PostgresBehavioralStore {
         let rows = query(
             "SELECT id, kind, scope, person_id, conversation_id, source, salience, confidence,
                     created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
-                    summary, source_line, due_at, why_it_matters, valence
+                    summary, source_line, due_at, why_it_matters, valence,
+                    started_at, ended_at, related_ids, participant_ids
              FROM yunxi_behavioral_items
              WHERE status = 'active'
                AND (expires_at IS NULL OR expires_at > NOW())",
@@ -167,8 +186,9 @@ impl PostgresBehavioralStore {
             "INSERT INTO yunxi_behavioral_items (
                 id, kind, scope, person_id, conversation_id, source, salience, confidence,
                 created_at, expires_at, lifted_reason, status, item_key, qq_group_id, qq_user_id,
-                summary, source_line, due_at, why_it_matters, valence
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+                summary, source_line, due_at, why_it_matters, valence,
+                started_at, ended_at, related_ids, participant_ids
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
              ON CONFLICT (id) DO UPDATE SET
                 kind = EXCLUDED.kind,
                 scope = EXCLUDED.scope,
@@ -187,7 +207,11 @@ impl PostgresBehavioralStore {
                 source_line = EXCLUDED.source_line,
                 due_at = EXCLUDED.due_at,
                 why_it_matters = EXCLUDED.why_it_matters,
-                valence = EXCLUDED.valence",
+                valence = EXCLUDED.valence,
+                started_at = EXCLUDED.started_at,
+                ended_at = EXCLUDED.ended_at,
+                related_ids = EXCLUDED.related_ids,
+                participant_ids = EXCLUDED.participant_ids",
         )
         .bind(*item.id.as_uuid())
         .bind(item.kind.as_str())
@@ -209,6 +233,10 @@ impl PostgresBehavioralStore {
         .bind(item.due_at)
         .bind(item.why_it_matters.as_str())
         .bind(f64::from(item.valence))
+        .bind(item.started_at)
+        .bind(item.ended_at)
+        .bind(encode_ids(item.related_ids.iter().map(|id| *id.as_uuid())))
+        .bind(encode_ids(item.participant_ids.iter().map(|id| *id.as_uuid())))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -263,6 +291,37 @@ impl PostgresBehavioralStore {
     }
 }
 
+fn encode_ids(ids: impl IntoIterator<Item = Uuid>) -> Option<String> {
+    let encoded = ids
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    (!encoded.is_empty()).then_some(encoded)
+}
+
+fn decode_uuids(value: Option<String>) -> Vec<Uuid> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect()
+}
+
+fn decode_item_ids(value: Option<String>) -> Vec<BehavioralItemId> {
+    decode_uuids(value)
+        .into_iter()
+        .map(BehavioralItemId::from_uuid)
+        .collect()
+}
+
+fn decode_person_ids(value: Option<String>) -> Vec<PersonId> {
+    decode_uuids(value)
+        .into_iter()
+        .map(PersonId::from_uuid)
+        .collect()
+}
+
 fn row_from_pg(row: &PgRow) -> anyhow::Result<QuietPersistRow> {
     let kind: String = row.try_get("kind")?;
     let scope: String = row.try_get("scope")?;
@@ -305,6 +364,10 @@ fn row_from_pg(row: &PgRow) -> anyhow::Result<QuietPersistRow> {
                 .try_get::<Option<f64>, _>("valence")?
                 .map(|value| value as f32)
                 .unwrap_or(0.0),
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            related_ids: decode_item_ids(row.try_get("related_ids")?),
+            participant_ids: decode_person_ids(row.try_get("participant_ids")?),
         },
         qq_group_id: row.try_get("qq_group_id")?,
         qq_user_id: row.try_get("qq_user_id")?,
@@ -565,6 +628,72 @@ mod tests {
                 assert_eq!(row.item.key, "awkwardness");
                 assert!((row.item.valence + 0.45).abs() < 1e-5);
                 assert_eq!(row.item.summary, "被当众说别插嘴");
+                store
+                    .delete_person(person)
+                    .await
+                    .expect("should delete person rows");
+            });
+    }
+
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn postgres_behavioral_store_round_trips_episodes() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("should create test runtime")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = sqlx_postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                let store = PostgresBehavioralStore::new(pool);
+                store
+                    .initialize_schema()
+                    .await
+                    .expect("should initialize behavioral schema");
+
+                let now = Utc::now();
+                let person = PersonId::new();
+                let conversation = ConversationId::new();
+                let related = yunxi_core::BehavioralItemId::new();
+                let item = BehavioralItem::episode(
+                    QuietScopeKind::Person,
+                    Some(person),
+                    Some(conversation),
+                    "late_night_talk".to_owned(),
+                    "那晚你们熬夜聊到很晚".to_owned(),
+                    0.4,
+                    0.72,
+                    now - Duration::hours(3),
+                    now,
+                    vec![related],
+                    vec![person],
+                    now,
+                    None,
+                    Some(now + Duration::days(365)),
+                    0.9,
+                );
+                let id = item.id;
+                store
+                    .upsert_item(&QuietPersistRow {
+                        item: item.clone(),
+                        qq_group_id: None,
+                        qq_user_id: Some(3_052_405_886),
+                    })
+                    .await
+                    .expect("should persist episode");
+                let loaded = store.load_active().await.expect("should load");
+                let row = loaded
+                    .iter()
+                    .find(|row| row.item.id == id)
+                    .expect("episode must reload");
+                assert_eq!(row.item.key, "late_night_talk");
+                assert_eq!(row.item.summary, "那晚你们熬夜聊到很晚");
+                assert!((row.item.valence - 0.4).abs() < 1e-5);
+                assert_eq!(row.item.related_ids, vec![related]);
+                assert_eq!(row.item.participant_ids, vec![person]);
+                assert!(row.item.started_at.is_some());
                 store
                     .delete_person(person)
                     .await

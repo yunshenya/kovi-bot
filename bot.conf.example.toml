@@ -1119,3 +1119,30 @@ awkwardness_speak_penalty = 0.16
 warmth_proactive_gain = 0.06
 hurt_proactive_penalty = 0.20
 missing_proactive_gain = 0.12
+
+[episode]
+# Dated shared experiences with a person or a group. They hydrate as Data
+# with a relative-time label ("3天前") so she can recall them naturally.
+# They never quiet speak. They are not Mind yunxi_episodes or LTM rows.
+#
+# Consolidation is a separate 8s / 280-token model call at a conversation
+# burst boundary (idle 10 minutes, or the burst overflows). Not on every
+# turn, and not stuffed into the post-turn 480-token promise/thread/feeling
+# call. Empty bursts skip the call.
+# enabled = false is the kill switch.
+# callback_enabled defaults off: an anniversary reach-out still has to pass
+# quiet / night / daily limit / cooldown / relationship / affinity.
+enabled = true
+min_confidence = 0.7
+max_per_person = 8
+max_total = 48
+hydrate_limit = 3
+half_life_secs = 7776000
+salience_floor = 0.08
+protected_salience = 0.7
+idle_gap_secs = 600
+min_burst_turns = 2
+max_burst_turns = 24
+callback_enabled = false
+callback_min_salience = 0.8
+callback_min_relationship_level = 3

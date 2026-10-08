@@ -238,12 +238,15 @@ pub use crate::state::working_memory::{
 };
 pub use behavioral::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralKind, BehavioralSource,
-    BehavioralStatus, BehavioralView, FeelingBrief, FeelingKind, FeelingScaleParams, LiftedReason,
-    MAX_BEHAVIORAL_INDEX, MAX_FEELINGS_PER_TARGET, MAX_FOLLOWUPS_DUE,
-    MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_FEELINGS, MAX_PLANNER_OPEN_THREADS,
-    MAX_PLANNER_OWN_PROMISES, OpenThreadBrief, OwnPromiseBrief, QuietReason, QuietScopeKind,
-    combine_interjection_scales, feeling_hard_gates_block, feeling_proactive_scale,
-    feeling_scale_reason, feeling_speak_scale, modulate_gated_percent, valid_open_thread_key,
+    BehavioralStatus, BehavioralView, EPISODE_PROTECTED_SALIENCE, EpisodeBrief, EpisodeScaleParams,
+    FeelingBrief, FeelingKind, FeelingScaleParams, LiftedReason, MAX_BEHAVIORAL_INDEX,
+    MAX_EPISODE_FOLLOWUPS_DUE, MAX_EPISODES_PER_TARGET, MAX_FEELINGS_PER_TARGET, MAX_FOLLOWUPS_DUE,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, MAX_PLANNER_EPISODES, MAX_PLANNER_FEELINGS,
+    MAX_PLANNER_OPEN_THREADS, MAX_PLANNER_OWN_PROMISES, OpenThreadBrief, OwnPromiseBrief,
+    QuietReason, QuietScopeKind, combine_interjection_scales, episode_burst_ready,
+    episodes_are_near_duplicates, feeling_hard_gates_block, feeling_proactive_scale,
+    feeling_scale_reason, feeling_speak_scale, modulate_gated_percent, rank_episodes,
+    relative_time_zh, valid_open_thread_key,
 };
 pub use confidence::{
     ConfidenceError, ConfidenceEvidence, ConfidenceRevision, ConfidenceTrail, ConfidenceTuning,

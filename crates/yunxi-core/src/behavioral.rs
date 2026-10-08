@@ -12,16 +12,21 @@
 //! someone. They never quiet the speak gate. They apply a **bounded multiplier**
 //! to unsolicited / continuation chance and to proactive eligibility. Quiet
 //! commitment, night hours, daily limits, and cooldowns stay hard gates.
-//! Later kinds (`Fact`, `Episode`, `Preference`) share the same record shape
+//! **Episodes** (`kind=episode`) are dated shared experiences with a person or
+//! a group. They never quiet the speak gate. They hydrate as Data with a
+//! relative-time label so she can recall them naturally. They are **not**
+//! Mind `yunxi_episodes` or long-term `yunxi_memories` rows: those stay the
+//! reflective / retrieval stores; this kind is the living timeline the planner
+//! can read. Later kinds (`Fact`, `Preference`) share the same record shape
 //! so the gate does not grow a second ledger.
 //!
 //! Persistence lives in the host (`CREATE TABLE IF NOT EXISTS`). Core owns the
 //! types, validation, and the in-process index.
 
 use crate::{BehavioralItemId, ConversationId, PersonId};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 /// Hard cap on active items kept in the process-local index.
@@ -38,6 +43,16 @@ pub const MAX_OPEN_THREAD_FOLLOWUPS_DUE: usize = 2;
 pub const MAX_PLANNER_FEELINGS: usize = 6;
 /// Hard cap on live feelings kept per person or group.
 pub const MAX_FEELINGS_PER_TARGET: usize = 4;
+/// Hard cap on episode briefs one planner turn may see.
+pub const MAX_PLANNER_EPISODES: usize = 3;
+/// Hard cap on live episodes kept per person or group.
+pub const MAX_EPISODES_PER_TARGET: usize = 8;
+/// Hard cap on due episode callbacks returned by one follow-up scan.
+pub const MAX_EPISODE_FOLLOWUPS_DUE: usize = 1;
+/// Default salience at or above which an episode does not decay and resists eviction.
+pub const EPISODE_PROTECTED_SALIENCE: f32 = 0.7;
+const MAX_EPISODE_RELATED: usize = 8;
+const MAX_EPISODE_PARTICIPANTS: usize = 8;
 const MAX_ITEM_KEY_CHARS: usize = 32;
 const MAX_OWN_PROMISE_SUMMARY_CHARS: usize = 120;
 const MAX_OWN_PROMISE_SOURCE_CHARS: usize = 200;
@@ -364,6 +379,18 @@ pub struct BehavioralItem {
     /// Why an open thread is worth a later follow-up. Empty on quiet / own-promise items.
     #[serde(default)]
     pub why_it_matters: String,
+    /// Episode window start. Empty on other kinds.
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Episode window end. Empty on other kinds.
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Linked feeling / thread / promise ids. Empty on other kinds.
+    #[serde(default)]
+    pub related_ids: Vec<BehavioralItemId>,
+    /// Pseudonymous participants. Empty on other kinds.
+    #[serde(default)]
+    pub participant_ids: Vec<PersonId>,
 }
 
 impl BehavioralItem {
@@ -396,6 +423,10 @@ impl BehavioralItem {
             source_line: String::new(),
             due_at: None,
             why_it_matters: String::new(),
+            started_at: None,
+            ended_at: None,
+            related_ids: Vec::new(),
+            participant_ids: Vec::new(),
         }
     }
 
@@ -427,6 +458,10 @@ impl BehavioralItem {
             source_line: String::new(),
             due_at: None,
             why_it_matters: String::new(),
+            started_at: None,
+            ended_at: None,
+            related_ids: Vec::new(),
+            participant_ids: Vec::new(),
         }
     }
 
@@ -463,6 +498,10 @@ impl BehavioralItem {
             source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
             due_at,
             why_it_matters: String::new(),
+            started_at: None,
+            ended_at: None,
+            related_ids: Vec::new(),
+            participant_ids: Vec::new(),
         }
     }
 
@@ -501,6 +540,10 @@ impl BehavioralItem {
             source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
             due_at,
             why_it_matters: truncate_chars(&why_it_matters, MAX_WHY_IT_MATTERS_CHARS),
+            started_at: None,
+            ended_at: None,
+            related_ids: Vec::new(),
+            participant_ids: Vec::new(),
         }
     }
 
@@ -541,6 +584,74 @@ impl BehavioralItem {
             source_line: String::new(),
             due_at: None,
             why_it_matters: String::new(),
+            started_at: None,
+            ended_at: None,
+            related_ids: Vec::new(),
+            participant_ids: Vec::new(),
+        }
+    }
+
+    /// A dated shared experience with a person or a group.
+    ///
+    /// Never quiets the speak gate. Salience decays from [`Self::ended_at`]
+    /// (falling back to [`Self::created_at`]) unless it is at or above the
+    /// protected threshold.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn episode(
+        scope: QuietScopeKind,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        key: String,
+        summary: String,
+        valence: f32,
+        salience: f32,
+        started_at: DateTime<Utc>,
+        ended_at: DateTime<Utc>,
+        related_ids: Vec<BehavioralItemId>,
+        participant_ids: Vec<PersonId>,
+        created_at: DateTime<Utc>,
+        due_at: Option<DateTime<Utc>>,
+        expires_at: Option<DateTime<Utc>>,
+        confidence: f32,
+    ) -> Self {
+        let (started_at, ended_at) = if ended_at < started_at {
+            (ended_at, started_at)
+        } else {
+            (started_at, ended_at)
+        };
+        let mut participants = participant_ids;
+        if participants.is_empty()
+            && let Some(person) = person_id
+        {
+            participants.push(person);
+        }
+        participants.truncate(MAX_EPISODE_PARTICIPANTS);
+        let mut related = related_ids;
+        related.truncate(MAX_EPISODE_RELATED);
+        Self {
+            id: BehavioralItemId::new(),
+            kind: BehavioralKind::Episode,
+            scope,
+            person_id,
+            conversation_id,
+            source: BehavioralSource::EvidenceModel,
+            salience: salience.clamp(0.0, 1.0),
+            confidence: confidence.clamp(0.0, 1.0),
+            valence: valence.clamp(-1.0, 1.0),
+            created_at,
+            expires_at,
+            lifted_reason: None,
+            status: BehavioralStatus::Active,
+            key: truncate_chars(&key, MAX_ITEM_KEY_CHARS),
+            summary: truncate_chars(&summary, MAX_OWN_PROMISE_SUMMARY_CHARS),
+            source_line: String::new(),
+            due_at,
+            why_it_matters: String::new(),
+            started_at: Some(started_at),
+            ended_at: Some(ended_at),
+            related_ids: related,
+            participant_ids: participants,
         }
     }
 
@@ -578,6 +689,73 @@ impl BehavioralItem {
     #[must_use]
     pub fn is_feeling(&self, now: DateTime<Utc>) -> bool {
         self.is_active_now(now) && self.feeling_kind().is_some()
+    }
+
+    #[must_use]
+    pub fn is_episode(&self, now: DateTime<Utc>) -> bool {
+        self.is_active_now(now)
+            && self.kind == BehavioralKind::Episode
+            && valid_open_thread_key(&self.key)
+    }
+
+    #[must_use]
+    pub fn is_protected_episode(&self) -> bool {
+        self.kind == BehavioralKind::Episode
+            && self.salience + f32::EPSILON >= EPISODE_PROTECTED_SALIENCE
+    }
+
+    #[must_use]
+    fn episode_anchor(&self) -> DateTime<Utc> {
+        self.ended_at.or(self.started_at).unwrap_or(self.created_at)
+    }
+
+    #[must_use]
+    pub fn decayed_episode_salience(&self, now: DateTime<Utc>, params: &EpisodeScaleParams) -> f32 {
+        if self.is_protected_episode() {
+            return self.salience.clamp(0.0, 1.0);
+        }
+        let elapsed = now
+            .signed_duration_since(self.episode_anchor())
+            .to_std()
+            .unwrap_or(std::time::Duration::ZERO);
+        let retention =
+            crate::executive::plan::exponential_retention(elapsed, params.half_life_secs);
+        (self.salience * retention as f32).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub fn as_episode_brief(
+        &self,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+    ) -> Option<EpisodeBrief> {
+        if !self.is_episode(now) {
+            return None;
+        }
+        let salience = self.decayed_episode_salience(now, params);
+        if salience < params.salience_floor && !self.is_protected_episode() {
+            return None;
+        }
+        Some(EpisodeBrief {
+            id: self.id,
+            key: self.key.clone(),
+            summary: self.summary.clone(),
+            valence: self.valence,
+            salience,
+            started_at: self.started_at.unwrap_or(self.created_at),
+            ended_at: self.ended_at.unwrap_or(self.created_at),
+            due_at: self.due_at,
+            scope: self.scope,
+            person_id: self.person_id,
+            conversation_id: self.conversation_id,
+            related_ids: self.related_ids.clone(),
+            participant_ids: self.participant_ids.clone(),
+            protected: self.is_protected_episode(),
+        })
+    }
+
+    pub fn clear_due(&mut self) {
+        self.due_at = None;
     }
 
     #[must_use]
@@ -670,7 +848,9 @@ impl BehavioralItem {
         if !self.valence.is_finite() || !(-1.0..=1.0).contains(&self.valence) {
             return Err(BehavioralError::SignedOutOfRange { field: "valence" });
         }
-        if self.kind != BehavioralKind::Feeling && self.valence != 0.0 {
+        if !matches!(self.kind, BehavioralKind::Feeling | BehavioralKind::Episode)
+            && self.valence != 0.0
+        {
             return Err(BehavioralError::SignedOutOfRange { field: "valence" });
         }
         if self.key.is_empty() || self.key.chars().count() > MAX_ITEM_KEY_CHARS {
@@ -724,6 +904,24 @@ impl BehavioralItem {
             }
             if sign < 0 && self.valence >= 0.0 {
                 return Err(BehavioralError::SignedOutOfRange { field: "valence" });
+            }
+        }
+        if self.kind == BehavioralKind::Episode {
+            if !valid_open_thread_key(&self.key) {
+                return Err(BehavioralError::InvalidKey);
+            }
+            if self.summary.trim().is_empty() {
+                return Err(BehavioralError::InvalidSummary);
+            }
+            if self.related_ids.len() > MAX_EPISODE_RELATED
+                || self.participant_ids.len() > MAX_EPISODE_PARTICIPANTS
+            {
+                return Err(BehavioralError::InvalidKey);
+            }
+            if let (Some(start), Some(end)) = (self.started_at, self.ended_at)
+                && end < start
+            {
+                return Err(BehavioralError::InvalidSummary);
             }
         }
         match self.scope {
@@ -795,6 +993,32 @@ pub struct FeelingBrief {
     pub conversation_id: Option<ConversationId>,
 }
 
+/// Planner / generation view of a dated shared experience. Never quiets speak.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodeBrief {
+    pub id: BehavioralItemId,
+    pub key: String,
+    pub summary: String,
+    pub valence: f32,
+    pub salience: f32,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub scope: QuietScopeKind,
+    pub person_id: Option<PersonId>,
+    pub conversation_id: Option<ConversationId>,
+    pub related_ids: Vec<BehavioralItemId>,
+    pub participant_ids: Vec<PersonId>,
+    pub protected: bool,
+}
+
+impl EpisodeBrief {
+    #[must_use]
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.due_at.is_some_and(|due| due <= now)
+    }
+}
+
 impl OpenThreadBrief {
     #[must_use]
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
@@ -850,6 +1074,231 @@ impl FeelingScaleParams {
             ..Self::default()
         }
     }
+}
+
+/// Conservative knobs for episode decay, ranking, and hydration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EpisodeScaleParams {
+    pub enabled: bool,
+    pub half_life_secs: f64,
+    pub salience_floor: f32,
+    pub protected_salience: f32,
+    pub salience_weight: f32,
+    pub recency_weight: f32,
+    pub link_weight: f32,
+    pub hydrate_limit: usize,
+}
+
+impl Default for EpisodeScaleParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            half_life_secs: 90.0 * 24.0 * 3600.0,
+            salience_floor: 0.08,
+            protected_salience: EPISODE_PROTECTED_SALIENCE,
+            salience_weight: 0.60,
+            recency_weight: 0.25,
+            link_weight: 0.15,
+            hydrate_limit: MAX_PLANNER_EPISODES,
+        }
+    }
+}
+
+impl EpisodeScaleParams {
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Rank already-stored episodes by decayed salience, a light recency term,
+/// and whether they already link a living feeling / thread / promise.
+///
+/// Relevance does **not** scan inbound text. Linking is structural (ids).
+#[must_use]
+pub fn rank_episodes(
+    mut episodes: Vec<EpisodeBrief>,
+    now: DateTime<Utc>,
+    linked_ids: &[BehavioralItemId],
+    params: &EpisodeScaleParams,
+) -> Vec<EpisodeBrief> {
+    if !params.enabled {
+        return Vec::new();
+    }
+    episodes.sort_by(|left, right| {
+        episode_score(right, now, linked_ids, params)
+            .partial_cmp(&episode_score(left, now, linked_ids, params))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.ended_at.cmp(&left.ended_at))
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    episodes.truncate(params.hydrate_limit.min(MAX_PLANNER_EPISODES));
+    episodes
+}
+
+fn episode_score(
+    episode: &EpisodeBrief,
+    now: DateTime<Utc>,
+    linked_ids: &[BehavioralItemId],
+    params: &EpisodeScaleParams,
+) -> f32 {
+    let days = now
+        .signed_duration_since(episode.ended_at)
+        .num_seconds()
+        .max(0) as f32
+        / 86_400.0;
+    let recency = 1.0 / (1.0 + days / 7.0);
+    let linked = episode.related_ids.iter().any(|id| linked_ids.contains(id));
+    params.salience_weight * episode.salience
+        + params.recency_weight * recency
+        + if linked { params.link_weight } else { 0.0 }
+}
+
+/// Deterministic Chinese relative-time label for Data hydration (UTC+8).
+///
+/// This is a clock fact, not a user-facing reply template.
+#[must_use]
+pub fn relative_time_zh(when: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let Some(offset) = chrono::FixedOffset::east_opt(8 * 3600) else {
+        return "之前".to_owned();
+    };
+    let when_local = when.with_timezone(&offset);
+    let now_local = now.with_timezone(&offset);
+    let elapsed = now.signed_duration_since(when);
+    if elapsed.num_seconds() < 3 * 60 {
+        return "刚才".to_owned();
+    }
+    let days = (now_local.date_naive() - when_local.date_naive()).num_days();
+    let part = day_part_zh(when_local.hour());
+    match days {
+        ..=-1 => "刚才".to_owned(),
+        0 => format!("今天{part}"),
+        1 => format!("昨天{part}"),
+        2 => format!("前天{part}"),
+        3..=6 => format!("{days}天前"),
+        7..=13 => format!("上周{}{part}", weekday_zh(when_local.weekday())),
+        14..=44 => format!("{days}天前"),
+        _ => {
+            let months = month_span(when_local, now_local);
+            if months < 12 {
+                format!("{months}个月前")
+            } else if months < 24 {
+                "去年".to_owned()
+            } else {
+                format!("{}年前", months / 12)
+            }
+        }
+    }
+}
+
+fn day_part_zh(hour: u32) -> &'static str {
+    match hour {
+        0..6 => "凌晨",
+        6..12 => "早上",
+        12..18 => "下午",
+        _ => "晚上",
+    }
+}
+
+fn weekday_zh(weekday: chrono::Weekday) -> &'static str {
+    match weekday {
+        chrono::Weekday::Mon => "一",
+        chrono::Weekday::Tue => "二",
+        chrono::Weekday::Wed => "三",
+        chrono::Weekday::Thu => "四",
+        chrono::Weekday::Fri => "五",
+        chrono::Weekday::Sat => "六",
+        chrono::Weekday::Sun => "日",
+    }
+}
+
+fn month_span(
+    when: chrono::DateTime<chrono::FixedOffset>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> i32 {
+    (now.year() - when.year()) * 12 + (now.month() as i32 - when.month() as i32)
+}
+
+/// Whether two already-extracted episodes are the same shared experience.
+#[must_use]
+pub fn episodes_are_near_duplicates(left: &BehavioralItem, right: &BehavioralItem) -> bool {
+    if left.kind != BehavioralKind::Episode || right.kind != BehavioralKind::Episode {
+        return false;
+    }
+    if !same_episode_owner(left, right) {
+        return false;
+    }
+    if left.key == right.key {
+        return true;
+    }
+    let left_summary = normalize_episode_summary(&left.summary);
+    let right_summary = normalize_episode_summary(&right.summary);
+    if left_summary == right_summary {
+        return true;
+    }
+    episode_summary_jaccard(&left_summary, &right_summary) >= 0.8
+}
+
+fn same_episode_owner(left: &BehavioralItem, right: &BehavioralItem) -> bool {
+    left.scope == right.scope
+        && left.person_id == right.person_id
+        && left.conversation_id == right.conversation_id
+}
+
+fn normalize_episode_summary(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '，' && *ch != '。' && *ch != ',' && *ch != '.')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn episode_summary_jaccard(left: &str, right: &str) -> f32 {
+    if left.chars().count() < 8 || right.chars().count() < 8 {
+        return 0.0;
+    }
+    let left_grams = char_bigrams(left);
+    let right_grams = char_bigrams(right);
+    if left_grams.is_empty() || right_grams.is_empty() {
+        return 0.0;
+    }
+    let intersection = left_grams
+        .iter()
+        .filter(|gram| right_grams.contains(*gram))
+        .count();
+    let union = left_grams.len() + right_grams.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f32 / union as f32
+    }
+}
+
+fn char_bigrams(value: &str) -> HashSet<(char, char)> {
+    let chars: Vec<char> = value.chars().collect();
+    chars.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// Whether an idle / overflow boundary is ready to consolidate a burst.
+#[must_use]
+pub fn episode_burst_ready(
+    turn_count: usize,
+    last_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    idle_gap: chrono::Duration,
+    min_turns: usize,
+    max_turns: usize,
+) -> bool {
+    if turn_count == 0 || min_turns == 0 {
+        return false;
+    }
+    if turn_count >= max_turns.max(min_turns) {
+        return true;
+    }
+    turn_count >= min_turns && now.signed_duration_since(last_at) >= idle_gap
 }
 
 /// Bounded speak / interjection multiplier. Kill switch and empty input are 1.0.
@@ -984,6 +1433,16 @@ pub trait BehavioralView: Send + Sync {
         now: DateTime<Utc>,
         params: &FeelingScaleParams,
     ) -> Vec<FeelingBrief>;
+
+    fn episodes(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+    ) -> Vec<EpisodeBrief>;
+
+    fn episode_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<EpisodeBrief>;
 }
 
 /// Bounded in-process index. Host loads active rows at boot and upserts on write.
@@ -1051,6 +1510,128 @@ impl BehavioralIndex {
         }
         self.items.insert(merged.id, merged.clone());
         Ok(merged)
+    }
+
+    /// Insert or merge an episode. Same owner + key / near-duplicate summary
+    /// collapses into one row. Caps drop the weakest unprotected episode first.
+    pub fn upsert_episode(
+        &mut self,
+        incoming: BehavioralItem,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+        max_per_target: usize,
+        max_total: usize,
+    ) -> Result<BehavioralItem, BehavioralError> {
+        if incoming.kind != BehavioralKind::Episode {
+            return Err(BehavioralError::InvalidKey);
+        }
+        incoming.validate()?;
+        let merged = if let Some(existing) = self
+            .items
+            .values()
+            .find(|item| item.is_episode(now) && episodes_are_near_duplicates(item, &incoming))
+            .cloned()
+        {
+            merge_episodes(existing, incoming)
+        } else {
+            incoming
+        };
+        merged.validate()?;
+        self.drop_excess_episodes_for_target(&merged, now, params, max_per_target);
+        self.drop_excess_episodes_total(&merged, now, params, max_total);
+        if !self.items.contains_key(&merged.id) && self.items.len() >= MAX_BEHAVIORAL_INDEX {
+            self.evict_one();
+        }
+        self.items.insert(merged.id, merged.clone());
+        Ok(merged)
+    }
+
+    fn drop_excess_episodes_for_target(
+        &mut self,
+        keep: &BehavioralItem,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+        max_per_target: usize,
+    ) {
+        if max_per_target == 0 {
+            return;
+        }
+        let mut peers: Vec<(BehavioralItemId, f32, bool)> = self
+            .items
+            .values()
+            .filter(|item| {
+                item.id != keep.id && item.is_episode(now) && same_episode_owner(item, keep)
+            })
+            .map(|item| {
+                (
+                    item.id,
+                    item.decayed_episode_salience(now, params),
+                    item.is_protected_episode(),
+                )
+            })
+            .collect();
+        if peers.len() < max_per_target {
+            return;
+        }
+        peers.sort_by(|left, right| {
+            left.2.cmp(&right.2).then_with(|| {
+                left.1
+                    .partial_cmp(&right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        let drop = peers.len() + 1 - max_per_target;
+        for (id, _, protected) in peers.into_iter().take(drop) {
+            if protected && keep.is_protected_episode() {
+                continue;
+            }
+            if let Some(item) = self.items.get_mut(&id) {
+                item.lift(LiftedReason::Superseded, now);
+            }
+        }
+    }
+
+    fn drop_excess_episodes_total(
+        &mut self,
+        keep: &BehavioralItem,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+        max_total: usize,
+    ) {
+        if max_total == 0 {
+            return;
+        }
+        let mut peers: Vec<(BehavioralItemId, f32, bool)> = self
+            .items
+            .values()
+            .filter(|item| item.id != keep.id && item.is_episode(now))
+            .map(|item| {
+                (
+                    item.id,
+                    item.decayed_episode_salience(now, params),
+                    item.is_protected_episode(),
+                )
+            })
+            .collect();
+        if peers.len() < max_total {
+            return;
+        }
+        peers.sort_by(|left, right| {
+            left.2.cmp(&right.2).then_with(|| {
+                left.1
+                    .partial_cmp(&right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        let drop = peers.len() + 1 - max_total;
+        for (id, _, protected) in peers.into_iter().take(drop) {
+            if protected {
+                continue;
+            }
+            if let Some(item) = self.items.get_mut(&id) {
+                item.lift(LiftedReason::Superseded, now);
+            }
+        }
     }
 
     fn drop_excess_feelings_for_target(
@@ -1164,6 +1745,15 @@ impl BehavioralIndex {
             .collect()
     }
 
+    #[must_use]
+    pub fn snapshot_episodes(&self, now: DateTime<Utc>) -> Vec<BehavioralItem> {
+        self.items
+            .values()
+            .filter(|item| item.is_episode(now))
+            .cloned()
+            .collect()
+    }
+
     pub fn lift_id(&mut self, id: BehavioralItemId, reason: LiftedReason, now: DateTime<Utc>) {
         if let Some(item) = self.items.get_mut(&id)
             && item.is_active_now(now)
@@ -1182,9 +1772,10 @@ impl BehavioralIndex {
     }
 
     fn evict_one(&mut self) {
-        let victim = self
+        let unprotected = self
             .items
             .iter()
+            .filter(|(_, item)| !item.is_protected_episode())
             .min_by(|(_, left), (_, right)| {
                 left.salience
                     .partial_cmp(&right.salience)
@@ -1192,6 +1783,17 @@ impl BehavioralIndex {
                     .then_with(|| left.created_at.cmp(&right.created_at))
             })
             .map(|(id, _)| *id);
+        let victim = unprotected.or_else(|| {
+            self.items
+                .iter()
+                .min_by(|(_, left), (_, right)| {
+                    left.salience
+                        .partial_cmp(&right.salience)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.created_at.cmp(&right.created_at))
+                })
+                .map(|(id, _)| *id)
+        });
         if let Some(id) = victim {
             self.items.remove(&id);
         }
@@ -1358,6 +1960,68 @@ impl BehavioralView for BehavioralIndex {
         briefs.truncate(MAX_PLANNER_FEELINGS);
         briefs
     }
+
+    fn episodes(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+    ) -> Vec<EpisodeBrief> {
+        if !params.enabled {
+            return Vec::new();
+        }
+        let linked: Vec<BehavioralItemId> = self
+            .items
+            .values()
+            .filter(|item| {
+                (item.is_feeling(now) || item.is_open_thread(now) || item.is_own_promise(now))
+                    && match item.scope {
+                        QuietScopeKind::Person => {
+                            person_id.is_some() && item.person_id == person_id
+                        }
+                        QuietScopeKind::Group => {
+                            conversation_id.is_some() && item.conversation_id == conversation_id
+                        }
+                        QuietScopeKind::Global => false,
+                    }
+            })
+            .map(|item| item.id)
+            .collect();
+        let briefs: Vec<EpisodeBrief> = self
+            .items
+            .values()
+            .filter_map(|item| item.as_episode_brief(now, params))
+            .filter(|item| match item.scope {
+                QuietScopeKind::Person => person_id.is_some() && item.person_id == person_id,
+                QuietScopeKind::Group => {
+                    conversation_id.is_some() && item.conversation_id == conversation_id
+                }
+                QuietScopeKind::Global => false,
+            })
+            .collect();
+        rank_episodes(briefs, now, &linked, params)
+    }
+
+    fn episode_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<EpisodeBrief> {
+        let budget = budget.min(MAX_EPISODE_FOLLOWUPS_DUE);
+        let params = EpisodeScaleParams::default();
+        let mut briefs: Vec<EpisodeBrief> = self
+            .items
+            .values()
+            .filter_map(|item| item.as_episode_brief(now, &params))
+            .filter(|item| item.is_due(now))
+            .collect();
+        briefs.sort_by(|left, right| {
+            right
+                .salience
+                .partial_cmp(&left.salience)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.due_at.cmp(&right.due_at))
+        });
+        briefs.truncate(budget);
+        briefs
+    }
 }
 
 fn feelings_are_same_target(left: &BehavioralItem, right: &BehavioralItem) -> bool {
@@ -1395,6 +2059,51 @@ fn merge_feelings(
         existing.summary = incoming.summary;
     }
     existing.created_at = now;
+    existing.status = BehavioralStatus::Active;
+    existing.lifted_reason = None;
+    existing
+}
+
+fn merge_episodes(mut existing: BehavioralItem, incoming: BehavioralItem) -> BehavioralItem {
+    let keep_incoming_summary = incoming.confidence + f32::EPSILON >= existing.confidence;
+    existing.salience = existing.salience.max(incoming.salience);
+    existing.valence = if incoming.confidence + f32::EPSILON >= existing.confidence {
+        incoming.valence
+    } else {
+        existing.valence
+    };
+    existing.confidence = existing.confidence.max(incoming.confidence);
+    if keep_incoming_summary {
+        existing.summary = incoming.summary;
+        existing.key = incoming.key;
+    }
+    existing.started_at = match (existing.started_at, incoming.started_at) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    };
+    existing.ended_at = match (existing.ended_at, incoming.ended_at) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    };
+    for id in incoming.related_ids {
+        if !existing.related_ids.contains(&id) && existing.related_ids.len() < MAX_EPISODE_RELATED {
+            existing.related_ids.push(id);
+        }
+    }
+    for id in incoming.participant_ids {
+        if !existing.participant_ids.contains(&id)
+            && existing.participant_ids.len() < MAX_EPISODE_PARTICIPANTS
+        {
+            existing.participant_ids.push(id);
+        }
+    }
+    if incoming.due_at.is_some() {
+        existing.due_at = incoming.due_at;
+    }
     existing.status = BehavioralStatus::Active;
     existing.lifted_reason = None;
     existing
@@ -1453,7 +2162,7 @@ pub enum BehavioralError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use chrono::{Duration, TimeZone};
 
     #[test]
     fn quiet_reason_is_live_for_a_person_boundary_until_it_expires_or_is_lifted() {
@@ -1558,9 +2267,14 @@ mod tests {
         assert!(BehavioralKind::Boundary.quiets_speak());
         assert!(BehavioralKind::Promise.quiets_speak());
         assert!(!BehavioralKind::Feeling.quiets_speak());
+        assert!(!BehavioralKind::Episode.quiets_speak());
         assert_eq!(
             "open_thread".parse::<BehavioralKind>().unwrap(),
             BehavioralKind::OpenThread
+        );
+        assert_eq!(
+            "episode".parse::<BehavioralKind>().unwrap(),
+            BehavioralKind::Episode
         );
     }
 
@@ -1915,5 +2629,287 @@ mod tests {
             FeelingKind::Warmth
         );
         assert!(!BehavioralKind::Feeling.quiets_speak());
+    }
+
+    fn late_night_talk(person: PersonId, now: DateTime<Utc>, salience: f32) -> BehavioralItem {
+        BehavioralItem::episode(
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            "late_night_talk".to_owned(),
+            "那晚你们熬夜聊到很晚".to_owned(),
+            0.4,
+            salience,
+            now - Duration::hours(3),
+            now,
+            Vec::new(),
+            vec![person],
+            now,
+            None,
+            Some(now + Duration::days(365)),
+            0.88,
+        )
+    }
+
+    #[test]
+    fn an_episode_surfaces_with_relative_time_and_does_not_quiet_speak() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let item = late_night_talk(person, now, 0.55);
+        index.upsert(item).expect("valid episode");
+        assert!(
+            index.quiet_reason(Some(person), None, now).is_none(),
+            "episodes must never quiet the speak gate"
+        );
+        let params = EpisodeScaleParams::default();
+        let open = index.episodes(Some(person), None, now, &params);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].summary, "那晚你们熬夜聊到很晚");
+        assert!(
+            relative_time_zh(open[0].ended_at, now).contains("刚才")
+                || relative_time_zh(open[0].ended_at, now).starts_with("今天")
+        );
+        assert!(!BehavioralKind::Episode.quiets_speak());
+    }
+
+    #[test]
+    fn episode_near_duplicates_merge_and_caps_drop_unprotected_first() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let params = EpisodeScaleParams::default();
+        let first = late_night_talk(person, now, 0.4);
+        let first_id = first.id;
+        index
+            .upsert_episode(first, now, &params, 2, 8)
+            .expect("first episode");
+        let mut near = late_night_talk(person, now, 0.7);
+        near.summary = "那晚你们熬夜聊到很晚啊".to_owned();
+        near.confidence = 0.95;
+        let stored = index
+            .upsert_episode(near, now, &params, 2, 8)
+            .expect("merged episode");
+        assert_eq!(stored.id, first_id);
+        assert_eq!(index.episodes(Some(person), None, now, &params).len(), 1);
+
+        let other = BehavioralItem::episode(
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            "came_back".to_owned(),
+            "他离开一周后又回来了".to_owned(),
+            0.2,
+            0.3,
+            now - Duration::days(2),
+            now - Duration::days(2),
+            Vec::new(),
+            vec![person],
+            now,
+            None,
+            Some(now + Duration::days(30)),
+            0.8,
+        );
+        index
+            .upsert_episode(other, now, &params, 2, 8)
+            .expect("second episode");
+        let roast = BehavioralItem::episode(
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            "group_roast".to_owned(),
+            "那次群里拿她的口头禅开涮".to_owned(),
+            -0.2,
+            0.25,
+            now - Duration::days(5),
+            now - Duration::days(5),
+            Vec::new(),
+            vec![person],
+            now,
+            None,
+            Some(now + Duration::days(30)),
+            0.8,
+        );
+        index
+            .upsert_episode(roast, now, &params, 2, 8)
+            .expect("third should evict weakest");
+        let open = index.episodes(Some(person), None, now, &params);
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().any(|item| item.key == "late_night_talk"));
+        assert!(
+            !open.iter().any(|item| item.key == "group_roast")
+                || open.iter().any(|item| item.key == "came_back")
+        );
+    }
+
+    #[test]
+    fn episode_salience_decays_unless_protected() {
+        let person = PersonId::new();
+        let now = Utc::now();
+        let params = EpisodeScaleParams::default();
+        let ordinary = late_night_talk(person, now, 0.5);
+        let later = now + Duration::seconds(params.half_life_secs as i64);
+        let decayed = ordinary.decayed_episode_salience(later, &params);
+        assert!(
+            (decayed - 0.25).abs() < 0.03,
+            "one half-life should leave about half: {decayed}"
+        );
+        let protected = late_night_talk(person, now, 0.8);
+        assert!(protected.is_protected_episode());
+        assert!((protected.decayed_episode_salience(later, &params) - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn relative_time_zh_covers_days_and_last_friday_evening() {
+        let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8");
+        let now = offset
+            .with_ymd_and_hms(2026, 10, 8, 15, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let three_days = offset
+            .with_ymd_and_hms(2026, 10, 5, 21, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(relative_time_zh(three_days, now), "3天前");
+        let last_friday_evening = offset
+            .with_ymd_and_hms(2026, 9, 25, 21, 30, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(relative_time_zh(last_friday_evening, now), "上周五晚上");
+        let yesterday_morning = offset
+            .with_ymd_and_hms(2026, 10, 7, 8, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(relative_time_zh(yesterday_morning, now), "昨天早上");
+        let just_now = now - Duration::seconds(30);
+        assert_eq!(relative_time_zh(just_now, now), "刚才");
+        let last_year = offset
+            .with_ymd_and_hms(2025, 6, 1, 12, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(relative_time_zh(last_year, now), "去年");
+    }
+
+    #[test]
+    fn episode_ranking_prefers_linked_then_salient_then_recent() {
+        let person = PersonId::new();
+        let now = Utc::now();
+        let linked_id = crate::BehavioralItemId::new();
+        let params = EpisodeScaleParams::default();
+        let old_salient = EpisodeBrief {
+            id: crate::BehavioralItemId::new(),
+            key: "old".to_owned(),
+            summary: "很久以前的大事".to_owned(),
+            valence: 0.2,
+            salience: 0.9,
+            started_at: now - Duration::days(40),
+            ended_at: now - Duration::days(40),
+            due_at: None,
+            scope: QuietScopeKind::Person,
+            person_id: Some(person),
+            conversation_id: None,
+            related_ids: Vec::new(),
+            participant_ids: vec![person],
+            protected: true,
+        };
+        let recent = EpisodeBrief {
+            id: crate::BehavioralItemId::new(),
+            key: "recent".to_owned(),
+            summary: "昨天的小事".to_owned(),
+            valence: 0.1,
+            salience: 0.3,
+            started_at: now - Duration::days(1),
+            ended_at: now - Duration::days(1),
+            related_ids: Vec::new(),
+            ..old_salient.clone()
+        };
+        let linked = EpisodeBrief {
+            id: crate::BehavioralItemId::new(),
+            key: "linked".to_owned(),
+            summary: "和未完话题连着的那次".to_owned(),
+            valence: 0.1,
+            salience: 0.35,
+            started_at: now - Duration::days(10),
+            ended_at: now - Duration::days(10),
+            related_ids: vec![linked_id],
+            ..old_salient.clone()
+        };
+        let ranked = rank_episodes(
+            vec![old_salient.clone(), recent.clone(), linked.clone()],
+            now,
+            &[linked_id],
+            &params,
+        );
+        assert_eq!(ranked[0].key, "old", "high salience still leads");
+        assert!(ranked.iter().any(|item| item.key == "linked"));
+        let link_first = EpisodeScaleParams {
+            salience_weight: 0.2,
+            recency_weight: 0.2,
+            link_weight: 0.6,
+            ..params
+        };
+        let reranked = rank_episodes(
+            vec![old_salient, recent, linked],
+            now,
+            &[linked_id],
+            &link_first,
+        );
+        assert_eq!(reranked[0].key, "linked");
+        assert!(rank_episodes(reranked, now, &[], &EpisodeScaleParams::disabled()).is_empty());
+    }
+
+    #[test]
+    fn episode_burst_ready_needs_idle_or_overflow() {
+        let now = Utc::now();
+        let last = now - Duration::minutes(12);
+        assert!(!episode_burst_ready(
+            1,
+            last,
+            now,
+            Duration::minutes(10),
+            2,
+            24
+        ));
+        assert!(episode_burst_ready(
+            3,
+            last,
+            now,
+            Duration::minutes(10),
+            2,
+            24
+        ));
+        assert!(!episode_burst_ready(
+            3,
+            now - Duration::minutes(2),
+            now,
+            Duration::minutes(10),
+            2,
+            24
+        ));
+        assert!(episode_burst_ready(
+            24,
+            now - Duration::minutes(1),
+            now,
+            Duration::minutes(10),
+            2,
+            24
+        ));
+    }
+
+    #[test]
+    fn episode_due_callback_is_separate_from_speak_quiet() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let mut item = late_night_talk(person, now, 0.85);
+        item.due_at = Some(now - Duration::minutes(5));
+        index.upsert(item).expect("due episode");
+        assert!(index.quiet_reason(Some(person), None, now).is_none());
+        assert_eq!(index.episode_followups_due(now, 2).len(), 1);
+        assert!(
+            index
+                .episode_followups_due(now - Duration::hours(1), 2)
+                .is_empty()
+        );
     }
 }

@@ -268,6 +268,8 @@ pub struct ProactiveCandidate {
     due_promise: bool,
     /// A due unfinished topic is the grounded reason for this reach-out.
     due_open_thread: bool,
+    /// A due episode anniversary / callback is the grounded reason.
+    due_episode: bool,
 }
 
 impl ProactiveCandidate {
@@ -301,6 +303,7 @@ impl ProactiveCandidate {
             venue_comfort: None,
             due_promise: false,
             due_open_thread: false,
+            due_episode: false,
         })
     }
 
@@ -326,6 +329,18 @@ impl ProactiveCandidate {
     #[must_use]
     pub const fn due_open_thread(self) -> bool {
         self.due_open_thread
+    }
+
+    /// Mark this candidate as a due episode anniversary / callback.
+    #[must_use]
+    pub const fn with_due_episode(mut self, due: bool) -> Self {
+        self.due_episode = due;
+        self
+    }
+
+    #[must_use]
+    pub const fn due_episode(self) -> bool {
+        self.due_episode
     }
 
     /// 她在**这个公开场合**有多自在（`0..=1`）。
@@ -434,6 +449,8 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
             due_promise: bool,
             #[serde(default)]
             due_open_thread: bool,
+            #[serde(default)]
+            due_episode: bool,
         }
         let wire = Wire::deserialize(deserializer)?;
         Self::new(
@@ -456,6 +473,7 @@ impl<'de> Deserialize<'de> for ProactiveCandidate {
                 .with_availability(wire.delivery_available)
                 .with_due_promise(wire.due_promise)
                 .with_due_open_thread(wire.due_open_thread)
+                .with_due_episode(wire.due_episode)
         })
         .map_err(serde::de::Error::custom)
     }
@@ -713,6 +731,13 @@ fn grounding_of(
     }
     if candidate.due_open_thread {
         let score = tuning.follow_up_base + 70 / tuning.follow_up.divisor.max(1);
+        return Some((
+            ProactiveMotive::FollowUp,
+            f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
+        ));
+    }
+    if candidate.due_episode {
+        let score = tuning.follow_up_base + 40 / tuning.follow_up.divisor.max(1);
         return Some((
             ProactiveMotive::FollowUp,
             f32::from((GROUNDING_BASE + score).min(100)) / 100.0,
@@ -1201,6 +1226,16 @@ mod tests {
         assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
         assert!(due.due_open_thread());
         assert!(!due.due_promise());
+    }
+
+    #[test]
+    fn a_due_episode_is_a_low_priority_follow_up() {
+        let person = PersonId::new();
+        let due = candidate(person).with_due_episode(true);
+        assert_eq!(motive_of(due), Some(ProactiveMotive::FollowUp));
+        assert!(due.due_episode());
+        assert!(!due.due_promise());
+        assert!(!due.due_open_thread());
     }
 
     #[test]
