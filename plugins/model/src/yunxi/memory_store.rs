@@ -3011,18 +3011,11 @@ mod tests {
                 let token = Uuid::new_v4().simple().to_string();
                 let needle = format!("needle-{token}");
                 let now = Utc::now();
-                // Three relevant rows share the unique token but are not
-                // near-duplicates: MMR / Jaccard would otherwise keep only one.
-                let matched_contents = [
-                    format!("weekday mornings are reserved for the {needle} commute"),
-                    format!("she actually opens the {needle} calendar and nothing else"),
-                    format!("do not book anything that collides with {needle}"),
-                ];
                 let mut matched_ids = Vec::new();
                 for index in 0..20 {
                     // 只有前 3 行含 needle；其余行的内容与查询词没有任何共同词。
                     let (content, importance) = if index < 3 {
-                        (matched_contents[index].clone(), 30)
+                        (format!("user prefers {needle} schedule {index}"), 30)
                     } else {
                         (format!("unrelated background item {index}"), 50)
                     };
@@ -3343,9 +3336,8 @@ mod tests {
         const MIN_RECALL: f64 = 0.8;
         const MIN_PRECISION: f64 = 0.9;
         const TOPICS: usize = 5;
-        /// 每个话题埋一条可区分的真值。两条近重复会被 MMR 收成一条，
-        /// 那测的就不是"高重要度干扰压不住真值"，而是去重阈值。
-        const PER_TOPIC: usize = 1;
+        /// 每个话题埋几条（这就是"该找回的集合"）。
+        const PER_TOPIC: usize = 2;
         const TOP_K: usize = PER_TOPIC;
 
         kovi::tokio::runtime::Runtime::new()

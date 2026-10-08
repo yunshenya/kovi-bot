@@ -143,6 +143,11 @@ pub struct MemoryConfig {
     retrieval_per_source_budget: usize,
     /// MMR 的 λ（千分比，默认 700 ≈ 0.7）：越大越看重相关，越小越看重多样。
     retrieval_mmr_lambda_millis: u32,
+    /// 硬去重的字符 n-gram Jaccard 门槛（千分比，默认 800 ≈ 0.8）。
+    /// 只收近乎同一句；同主题的不同事实交给 MMR λ，不在这里砍。
+    retrieval_near_duplicate_jaccard_millis: u32,
+    /// 两边都有 embedding 时，余弦 ≥ 这个千分比（默认 950 ≈ 0.95）也算硬重复。
+    retrieval_near_duplicate_cosine_millis: u32,
     /// 检索查询从最近几轮对话拼出来（含当前这句）。
     retrieval_window_turns: usize,
     /// 非空白字符少到这个数、且信息量不够时，当作短查询。
@@ -267,6 +272,10 @@ impl MemoryConfig {
         policy.token_budget_chars = self.retrieval_token_budget_chars.clamp(64, 8_192);
         policy.per_source_budget = self.retrieval_per_source_budget.clamp(1, 16);
         policy.mmr_lambda = self.retrieval_mmr_lambda_millis.min(1_000) as f32 / 1_000.0;
+        policy.near_duplicate_jaccard =
+            self.retrieval_near_duplicate_jaccard_millis.min(1_000) as f32 / 1_000.0;
+        policy.near_duplicate_cosine =
+            self.retrieval_near_duplicate_cosine_millis.min(1_000) as f32 / 1_000.0;
         policy.window_turns = self.retrieval_window_turns.clamp(1, 16);
         policy.uninformative_char_ceiling = self.retrieval_uninformative_char_ceiling.clamp(1, 32);
         policy
@@ -447,6 +456,16 @@ impl MemoryConfig {
                 "memory.retrieval_mmr_lambda_millis 必须在 0 到 1000 之间"
             ));
         }
+        if self.retrieval_near_duplicate_jaccard_millis > 1_000 {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_near_duplicate_jaccard_millis 必须在 0 到 1000 之间"
+            ));
+        }
+        if self.retrieval_near_duplicate_cosine_millis > 1_000 {
+            return Err(anyhow::anyhow!(
+                "memory.retrieval_near_duplicate_cosine_millis 必须在 0 到 1000 之间"
+            ));
+        }
         if !(1..=16).contains(&self.retrieval_window_turns) {
             return Err(anyhow::anyhow!(
                 "memory.retrieval_window_turns 必须在 1 到 16 之间"
@@ -506,6 +525,8 @@ impl Default for MemoryConfig {
             retrieval_token_budget_chars: 1_600,
             retrieval_per_source_budget: 4,
             retrieval_mmr_lambda_millis: 700,
+            retrieval_near_duplicate_jaccard_millis: 800,
+            retrieval_near_duplicate_cosine_millis: 950,
             retrieval_window_turns: 6,
             retrieval_uninformative_char_ceiling: 6,
         }
@@ -566,6 +587,8 @@ mod tests {
         assert_eq!(policy.total_budget, 8);
         assert_eq!(policy.per_source_budget, 4);
         assert_eq!(policy.window_turns, 6);
+        assert!((policy.near_duplicate_jaccard - 0.8).abs() < f32::EPSILON);
+        assert!((policy.near_duplicate_cosine - 0.95).abs() < f32::EPSILON);
 
         let killed = MemoryConfig {
             semantic_retrieval_enabled: false,

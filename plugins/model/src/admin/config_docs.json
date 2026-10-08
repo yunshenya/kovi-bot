@@ -279,6 +279,12 @@
     "memory.retrieval_mmr_lambda_millis": {
       "doc": "MMR 的 λ（千分比，默认 700 ≈ 0.7）：越大越看重相关，越小越看重多样。"
     },
+    "memory.retrieval_near_duplicate_cosine_millis": {
+      "doc": "两边都有 embedding 时，余弦 ≥ 这个千分比（默认 950 ≈ 0.95）也算硬重复。多样交给 MMR λ，不在这里用低阈值砍同主题的不同事实。"
+    },
+    "memory.retrieval_near_duplicate_jaccard_millis": {
+      "doc": "硬去重的字符 n-gram Jaccard 门槛（千分比，默认 800 ≈ 0.8）。只收近乎同一句；「他喜欢爵士」和「他去看了爵士演出」必须都留下。"
+    },
     "memory.retrieval_per_source_budget": {
       "doc": "单一来源（会话 / 人物 / …）最多留下几条。"
     },

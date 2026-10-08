@@ -22,12 +22,12 @@
 
 ## 2. 设计
 
-策略版本：`semantic-mmr@2026-10.1`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。
+策略版本：`semantic-mmr@2026-10.2`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。
 
 1. **查询**：`form_retrieval_query` 用最近 `retrieval_window_turns`（默认 6）轮对话、当前话题、本句。发言人身份用于 participant 分，不写进查询词（UUID 没有语义）。历史里的宿主媒体标记（#48：`[图片：…]`、`[图片，未查看]`、`[语音]`、`[转发消息]`、`[卡片：…]`）按结构解析——冒号后的说明/标题保留进查询，无载荷的占位丢弃，避免「图片」「未查看」这类协议词驱动召回。ASCII 方括号（`arr[0]`）不动。
 2. **候选**：语义路径把词面针留空，取新近/重要度窗口 + embedding id（失败则空）。**不再**用 STRPOS 做相关性。
 3. **打分**：有向量时 cosine；否则候选集上的字符 n-gram IDF（无停用词表）。再加新近、显著度、participant。短查询提高地板（默认 0.55），且无向量时直接空结果。
-4. **多样性**：MMR；近重复 Jaccard ≥ 0.72 去重。
+4. **多样性**：MMR λ 负责散开；硬去重只收近乎同一句（字符 n-gram Jaccard ≥ 0.8，或两边都有向量时 cosine ≥ 0.95）。「他喜欢爵士」/「他最近在学爵士钢琴」/「他去看了爵士演出」必须三条都在。
 5. **预算**：每源 4、总计 8、约 1600 字。档案单独成段，不占这条预算。
 6. **失败**：嵌入超时/故障只 WARN，改走 IDF。账本写入失败不影响召回。
 7. **可观测**：每源 `info` 一行 `policy=… q_info=… cutoff=… cand=… inj=… scores=[+/-…]`；写入 `yunxi_memory_recalls` 的 `combined_millis` / `cutoff_millis` / `query_info_millis` / `injected`（附加列）；回放 `decision_reason` 追加 `retrieval=…`。
@@ -52,7 +52,7 @@
 
 ## 5. 配置
 
-见 `bot.conf.example.toml` `[memory]`：`semantic_retrieval_enabled`（kill switch）及 `retrieval_*` 地板、预算、MMR λ、窗口、短查询字数天花板。
+见 `bot.conf.example.toml` `[memory]`：`semantic_retrieval_enabled`（kill switch）及 `retrieval_*` 地板、预算、MMR λ、近重复门槛、窗口、短查询字数天花板。
 
 ## 6. 风险
 

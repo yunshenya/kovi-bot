@@ -27,7 +27,7 @@ use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 /// Policy version written to the recall ledger when semantic ranking is on.
-pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.1";
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.2";
 /// Policy version of the lexicographic overlap ranker (kill-switch path).
 pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
 
@@ -37,8 +37,6 @@ pub const DEFAULT_RETRIEVAL_WINDOW_TURNS: usize = 6;
 const CJK_NGRAM: usize = 2;
 const ASCII_MIN_TOKEN: usize = 2;
 const FRESHNESS_HORIZON_DAYS: i64 = 365;
-/// Short Chinese facts share few bigrams; 0.72 never fired on「花生过敏」pairs.
-const NEAR_DUPLICATE_JACCARD: f32 = 0.22;
 
 /// Host-tunable retrieval knobs. `enabled = false` is the kill switch.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +55,12 @@ pub struct RetrievalPolicy {
     pub per_source_budget: usize,
     /// MMR trade-off: `1.0` is pure relevance, `0.0` is pure diversity.
     pub mmr_lambda: f32,
+    /// Hard-dedup only when char n-gram Jaccard reaches this (`0.0..=1.0`).
+    /// Distinct same-topic facts such as「他喜欢爵士」/「他去看了爵士演出」
+    /// sit well below 0.8; punctuation twins sit at 1.0.
+    pub near_duplicate_jaccard: f32,
+    /// Hard-dedup when both rows have embeddings and their cosine reaches this.
+    pub near_duplicate_cosine: f32,
     /// Recent conversation turns folded into the retrieval query.
     pub window_turns: usize,
     /// Queries at or below this many non-space characters are uninformative
@@ -81,6 +85,8 @@ impl RetrievalPolicy {
             token_budget_chars: 1_600,
             per_source_budget: 4,
             mmr_lambda: 0.7,
+            near_duplicate_jaccard: 0.8,
+            near_duplicate_cosine: 0.95,
             window_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
             uninformative_char_ceiling: 6,
             semantic_weight: 0.50,
@@ -414,6 +420,29 @@ pub fn select_memories(
     semantic_scores: &HashMap<Uuid, f32>,
     policy: &RetrievalPolicy,
 ) -> RetrievalDecision {
+    select_memories_with_embeddings(
+        memories,
+        query,
+        now,
+        speaker,
+        semantic_scores,
+        &HashMap::new(),
+        policy,
+    )
+}
+
+/// Same as [`select_memories`], with per-row embedding vectors for pairwise
+/// cosine near-duplicate detection.
+#[must_use]
+pub fn select_memories_with_embeddings(
+    memories: &[Memory],
+    query: &str,
+    now: DateTime<Utc>,
+    speaker: Option<PersonId>,
+    semantic_scores: &HashMap<Uuid, f32>,
+    embedding_vectors: &HashMap<Uuid, Vec<f32>>,
+    policy: &RetrievalPolicy,
+) -> RetrievalDecision {
     let query = query.trim();
     let uninformative = query_is_uninformative(query, policy);
     let cutoff = policy.cutoff_for(query);
@@ -483,7 +512,7 @@ pub fn select_memories(
         passing.retain(|item| item.semantic + f32::EPSILON >= cutoff || item.idf >= cutoff);
     }
 
-    let selected = mmr_select(passing, query, &idf, policy);
+    let selected = mmr_select(passing, query, &idf, embedding_vectors, policy);
     RetrievalDecision {
         policy_version: SEMANTIC_RETRIEVAL_POLICY,
         query: query.to_owned(),
@@ -539,7 +568,7 @@ pub fn apply_injection_budget(
             continue;
         }
         if kept.iter().any(|existing| {
-            ngram_jaccard(existing.content(), memory.content()) >= NEAR_DUPLICATE_JACCARD
+            contents_are_near_identical(existing.content(), memory.content(), None, None, policy)
         }) {
             continue;
         }
@@ -621,6 +650,7 @@ fn mmr_select(
     mut passing: Vec<ScoredMemory>,
     _query: &str,
     idf: &IdfTable,
+    embedding_vectors: &HashMap<Uuid, Vec<f32>>,
     policy: &RetrievalPolicy,
 ) -> Vec<ScoredMemory> {
     let budget = policy
@@ -637,22 +667,30 @@ fn mmr_select(
             if source_count >= policy.per_source_budget {
                 continue;
             }
+            let candidate_vec = embedding_vectors.get(&candidate.memory.id().into_uuid());
+            if selected.iter().any(|picked: &ScoredMemory| {
+                contents_are_near_identical(
+                    picked.memory.content(),
+                    candidate.memory.content(),
+                    embedding_vectors
+                        .get(&picked.memory.id().into_uuid())
+                        .map(Vec::as_slice),
+                    candidate_vec.map(Vec::as_slice),
+                    policy,
+                )
+            }) {
+                continue;
+            }
             let redundancy = selected
                 .iter()
                 .map(|picked: &ScoredMemory| {
-                    let jaccard =
-                        ngram_jaccard(picked.memory.content(), candidate.memory.content());
-                    if jaccard >= NEAR_DUPLICATE_JACCARD {
-                        1.0
-                    } else {
-                        idf.cosine(picked.memory.content(), candidate.memory.content())
-                            .max(jaccard)
-                    }
+                    idf.cosine(picked.memory.content(), candidate.memory.content())
+                        .max(ngram_jaccard(
+                            picked.memory.content(),
+                            candidate.memory.content(),
+                        ))
                 })
                 .fold(0.0_f32, f32::max);
-            if redundancy >= 1.0 {
-                continue;
-            }
             let mmr =
                 policy.mmr_lambda * candidate.combined - (1.0 - policy.mmr_lambda) * redundancy;
             if mmr > best_mmr {
@@ -801,11 +839,21 @@ impl IdfTable {
 }
 
 fn information_terms(value: &str) -> Vec<Term> {
+    lexical_terms(value, ASCII_MIN_TOKEN)
+}
+
+/// Near-duplicate Jaccard keeps single-character tokens so「schedule 0」
+/// and「schedule 1」are distinct, while punctuation is still ignored.
+fn duplicate_terms(value: &str) -> Vec<Term> {
+    lexical_terms(value, 1)
+}
+
+fn lexical_terms(value: &str, ascii_min: usize) -> Vec<Term> {
     let mut terms = Vec::new();
     let mut ascii = String::new();
     let mut cjk = Vec::new();
     let flush_ascii = |buffer: &mut String, terms: &mut Vec<Term>| {
-        if buffer.len() >= ASCII_MIN_TOKEN {
+        if buffer.len() >= ascii_min {
             terms.push(Term::from_str(&std::mem::take(buffer)));
         } else {
             buffer.clear();
@@ -836,12 +884,47 @@ fn information_terms(value: &str) -> Vec<Term> {
     terms
 }
 
+fn contents_are_near_identical(
+    left: &str,
+    right: &str,
+    left_vec: Option<&[f32]>,
+    right_vec: Option<&[f32]>,
+    policy: &RetrievalPolicy,
+) -> bool {
+    if ngram_jaccard(left, right) + f32::EPSILON >= policy.near_duplicate_jaccard {
+        return true;
+    }
+    match (left_vec, right_vec) {
+        (Some(left_vec), Some(right_vec))
+            if !left_vec.is_empty() && left_vec.len() == right_vec.len() =>
+        {
+            vector_cosine(left_vec, right_vec) + f32::EPSILON >= policy.near_duplicate_cosine
+        }
+        _ => false,
+    }
+}
+
+fn vector_cosine(left: &[f32], right: &[f32]) -> f32 {
+    let mut dot = 0.0_f32;
+    let mut left_norm = 0.0_f32;
+    let mut right_norm = 0.0_f32;
+    for (left_value, right_value) in left.iter().zip(right) {
+        dot += left_value * right_value;
+        left_norm += left_value * left_value;
+        right_norm += right_value * right_value;
+    }
+    if left_norm <= f32::EPSILON || right_norm <= f32::EPSILON {
+        return 0.0;
+    }
+    (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(-1.0, 1.0)
+}
+
 fn ngram_jaccard(left: &str, right: &str) -> f32 {
-    let left_terms: HashSet<u64> = information_terms(left)
+    let left_terms: HashSet<u64> = duplicate_terms(left)
         .into_iter()
         .map(|term| term.0)
         .collect();
-    let right_terms: HashSet<u64> = information_terms(right)
+    let right_terms: HashSet<u64> = duplicate_terms(right)
         .into_iter()
         .map(|term| term.0)
         .collect();
@@ -1187,33 +1270,104 @@ mod tests {
     }
 
     #[test]
-    fn mmr_drops_a_near_duplicate_across_sources() {
+    fn distinct_same_topic_jazz_facts_all_survive() {
         let policy = RetrievalPolicy::semantic_default();
-        let first = memory("他过敏，不能吃花生", 80, 4);
-        let duplicate = memory("他对花生过敏，碰都不能碰", 75, 5);
+        let likes = memory("他喜欢爵士", 80, 4);
+        let piano = memory("他最近在学爵士钢琴", 75, 5);
+        let show = memory("他去看了爵士演出", 70, 3);
         let other = memory("下周要交一份工作报告", 40, 2);
-        let pool = vec![first.clone(), duplicate, other.clone()];
+        let pool = vec![likes.clone(), piano.clone(), show.clone(), other.clone()];
+        let mut semantic = HashMap::new();
+        semantic.insert(likes.id().into_uuid(), 0.84);
+        semantic.insert(piano.id().into_uuid(), 0.81);
+        semantic.insert(show.id().into_uuid(), 0.79);
+        semantic.insert(other.id().into_uuid(), 0.08);
         let decision = select_memories(
             &pool,
-            "花生过敏的事你还记得吧",
+            "你还记得他和爵士的事吗",
+            Utc::now(),
+            None,
+            &semantic,
+            &policy,
+        );
+        let jazz = decision
+            .selected
+            .iter()
+            .filter(|item| item.memory.content().contains("爵士"))
+            .count();
+        assert_eq!(
+            jazz,
+            3,
+            "same-topic jazz facts must not collapse: {}",
+            decision.format_trace()
+        );
+        let injected = apply_injection_budget(decision.injected_memories(), "爵士", &policy);
+        assert_eq!(injected.len(), 3);
+    }
+
+    #[test]
+    fn punctuation_twins_collapse_as_true_duplicates() {
+        let policy = RetrievalPolicy::semantic_default();
+        let first = memory("他喜欢爵士", 80, 4);
+        let twin = memory("他喜欢爵士。", 75, 5);
+        let other = memory("下周要交一份工作报告", 40, 2);
+        let pool = vec![first.clone(), twin.clone(), other.clone()];
+        let decision = select_memories(
+            &pool,
+            "你还记得他喜欢爵士吗",
             Utc::now(),
             None,
             &HashMap::new(),
             &policy,
         );
-        let peanut = decision
+        let jazz = decision
             .selected
             .iter()
-            .filter(|item| item.memory.content().contains("花生"))
+            .filter(|item| item.memory.content().contains("爵士"))
             .count();
         assert_eq!(
-            peanut,
+            jazz,
             1,
-            "one peanut fact is enough: {}",
+            "punctuation twins must collapse: {}",
             decision.format_trace()
         );
-        let injected = apply_injection_budget(decision.injected_memories(), "花生", &policy);
-        assert!(injected.len() <= policy.total_budget);
+        let injected = apply_injection_budget(decision.injected_memories(), "爵士", &policy);
+        assert_eq!(
+            injected
+                .iter()
+                .filter(|memory| memory.content().contains("爵士"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn embedding_cosine_collapses_near_identical_vectors() {
+        let policy = RetrievalPolicy::semantic_default();
+        let first = memory("他讨厌吵闹的环境", 40, 20);
+        let twin = memory("周末常去图书馆看书", 90, 1);
+        let pool = vec![first.clone(), twin.clone()];
+        let mut semantic = HashMap::new();
+        semantic.insert(first.id().into_uuid(), 0.9);
+        semantic.insert(twin.id().into_uuid(), 0.9);
+        let mut vectors = HashMap::new();
+        vectors.insert(first.id().into_uuid(), vec![1.0_f32, 0.0]);
+        vectors.insert(twin.id().into_uuid(), vec![1.0_f32, 0.0]);
+        let decision = select_memories_with_embeddings(
+            &pool,
+            "有没有安静一点的地方",
+            Utc::now(),
+            None,
+            &semantic,
+            &vectors,
+            &policy,
+        );
+        assert_eq!(
+            decision.selected.len(),
+            1,
+            "identical embeddings must hard-dedup: {}",
+            decision.format_trace()
+        );
     }
 
     #[test]
@@ -1258,21 +1412,9 @@ mod tests {
         let policy = RetrievalPolicy::semantic_default();
         let needle = "needle-aa11bb22cc33dd44ee55ff6677889900";
         let hits = [
-            memory(
-                &format!("weekday mornings are reserved for the {needle} commute"),
-                30,
-                1,
-            ),
-            memory(
-                &format!("she actually opens the {needle} calendar and nothing else"),
-                30,
-                2,
-            ),
-            memory(
-                &format!("do not book anything that collides with {needle}"),
-                30,
-                3,
-            ),
+            memory(&format!("user prefers {needle} schedule 0"), 30, 1),
+            memory(&format!("user prefers {needle} schedule 1"), 30, 2),
+            memory(&format!("user prefers {needle} schedule 2"), 30, 3),
         ];
         let mut pool = hits.to_vec();
         for index in 0..17 {
