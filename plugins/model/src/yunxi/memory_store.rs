@@ -3011,11 +3011,18 @@ mod tests {
                 let token = Uuid::new_v4().simple().to_string();
                 let needle = format!("needle-{token}");
                 let now = Utc::now();
+                // Three relevant rows share the unique token but are not
+                // near-duplicates: MMR / Jaccard would otherwise keep only one.
+                let matched_contents = [
+                    format!("weekday mornings are reserved for the {needle} commute"),
+                    format!("she actually opens the {needle} calendar and nothing else"),
+                    format!("do not book anything that collides with {needle}"),
+                ];
                 let mut matched_ids = Vec::new();
                 for index in 0..20 {
                     // 只有前 3 行含 needle；其余行的内容与查询词没有任何共同词。
                     let (content, importance) = if index < 3 {
-                        (format!("user prefers {needle} schedule {index}"), 30)
+                        (matched_contents[index].clone(), 30)
                     } else {
                         (format!("unrelated background item {index}"), 50)
                     };
@@ -3042,15 +3049,33 @@ mod tests {
 
                 assert!(
                     recalled.len() <= 3,
-                    "窄查询不得用背景行把提示词灌满（差一点事故）：got {}",
-                    recalled.len()
+                    "窄查询不得用背景行把提示词灌满（差一点事故）：got {} {:?}",
+                    recalled.len(),
+                    recalled
+                        .iter()
+                        .map(yunxi_core::Memory::content)
+                        .collect::<Vec<_>>()
                 );
                 for id in &matched_ids {
                     assert!(
                         recalled.iter().any(|memory| memory.id() == *id),
-                        "真正与查询词相关的那几条必须在结果里"
+                        "真正与查询词相关的那几条必须在结果里：missing {id} in {:?}",
+                        recalled
+                            .iter()
+                            .map(|memory| (memory.id(), memory.content()))
+                            .collect::<Vec<_>>()
                     );
                 }
+                assert!(
+                    recalled
+                        .iter()
+                        .all(|memory| !memory.content().contains("unrelated background")),
+                    "不该夹带 background item：{:?}",
+                    recalled
+                        .iter()
+                        .map(yunxi_core::Memory::content)
+                        .collect::<Vec<_>>()
+                );
                 assert_eq!(
                     recalled.len(),
                     matched_ids.len(),
