@@ -2083,16 +2083,13 @@ mod tests {
             });
     }
 
-    /// 稳定事实会**滑出"最近窗口"**，而档案不会；档案也不随保留期老去。
+    /// 稳定事实会**滑出文本召回**，而档案不会；档案也不随保留期老去。
     ///
-    /// 这是线上"她让我以后叫他 X，过几天又忘了"的回归测试。真实的机制比"搜不到"更微妙：
-    /// 召回**不是**纯检索——候选不足 32 条时，`backfill_recall_pool` 会用**最近的记忆**
-    /// 补满（设计意图是"背景管够"）。所以刚写下的稳定事实确实在场，靠的是"它还很新"；
-    /// 对话继续、它滑出最近 32 条之后，就再也不进上下文了。低于保护阈值的还会在 30 天后
-    /// 被清掉。
-    ///
-    /// 档案要的是"一直在场"，所以它按类别直接取（[`MemoryQuery::profile`]），与文本无关、
-    /// 与新旧无关。
+    /// 这是线上"她让我以后叫他 X，过几天又忘了"的回归测试。phase 4 之前，候选不足
+    /// 时 `backfill_recall_pool` 会用最近记忆补满，刚写下的稳定事实靠"还很新"侥幸
+    /// 在场；对话继续、滑出最近 32 条之后就再也不进上下文。默认语义路径关掉补满，
+    /// 短查询（「在吗」）连刚写下的档案都不会走文本召回——档案只能靠
+    /// [`MemoryQuery::profile`] 一直在场。低于保护阈值的还会在 30 天后被清掉。
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn profile_facts_survive_the_recent_window_and_retention() {
@@ -2196,14 +2193,18 @@ mod tests {
                 .await
                 .expect("should persist the standing requirement");
 
-                // 新鲜的时候它在场（靠"最近 32 条"补满），先记下这一点。
+                // 短闲聊不得靠最近窗口把档案灌进提示词（差一点事故的同一条路）。
                 let fresh = store
                     .recall(&MemoryQuery::new_truncating(scope, "在吗", 32))
                     .await
                     .expect("should recall by text");
                 assert!(
-                    fresh.iter().any(|memory| memory.id() == profile.id()),
-                    "刚写下的档案会靠'最近'这一路进上下文"
+                    !fresh.iter().any(|memory| memory.id() == profile.id()),
+                    "短查询不得用最近窗口把档案灌进提示词：{:?}",
+                    fresh
+                        .iter()
+                        .map(|memory| memory.content())
+                        .collect::<Vec<_>>()
                 );
 
                 // 对话继续：写 40 条更新的普通记忆（重要度低于保护阈值），把档案挤出窗口。
