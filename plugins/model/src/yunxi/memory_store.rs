@@ -1133,7 +1133,10 @@ impl MemoryStore for PostgresMemoryStore {
             } else {
                 self.recall_embedding_client()
             };
-            let policy = crate::config::get().memory().retrieval_policy();
+            let policy = crate::config::get()
+                .memory()
+                .retrieval_policy()
+                .with_result_limit(query.limit());
             let semantic_path = uses_semantic_retrieval(query, &policy);
             if semantic_path && query_is_uninformative(query.text(), &policy) && embedding.is_none()
             {

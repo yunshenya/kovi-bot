@@ -119,6 +119,19 @@ impl RetrievalPolicy {
             self.min_score
         }
     }
+
+    /// Cap injection budgets at the caller's requested K.
+    ///
+    /// `MemoryQuery::limit` is the store contract; MMR must not return 4
+    /// weakly overlapping extras when the caller asked for 2.
+    #[must_use]
+    pub fn with_result_limit(&self, limit: usize) -> Self {
+        let mut policy = self.clone();
+        let cap = limit.max(1);
+        policy.per_source_budget = policy.per_source_budget.min(cap);
+        policy.total_budget = policy.total_budget.min(cap);
+        policy
+    }
 }
 
 /// Where a candidate came from. Used for per-source budgets and traces.
@@ -1192,6 +1205,17 @@ mod tests {
     }
 
     #[test]
+    fn result_limit_caps_budgets_without_raising_them() {
+        let policy = RetrievalPolicy::semantic_default();
+        let tight = policy.with_result_limit(2);
+        assert_eq!(tight.per_source_budget, 2);
+        assert_eq!(tight.total_budget, 2);
+        let wide = policy.with_result_limit(32);
+        assert_eq!(wide.per_source_budget, policy.per_source_budget);
+        assert_eq!(wide.total_budget, policy.total_budget);
+    }
+
+    #[test]
     fn rust_is_informative_but_almost_missed_it_is_not() {
         let policy = RetrievalPolicy::semantic_default();
         assert!(!query_is_uninformative("Rust", &policy));
@@ -1536,6 +1560,45 @@ mod tests {
                 .iter()
                 .all(|item| item.memory.content().contains("风铃草")),
             "high-importance chatter must not fill the prompt: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn requested_k_keeps_topic_paraphrases_and_drops_shared_marker_noise() {
+        let policy = RetrievalPolicy::semantic_default().with_result_limit(2);
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let first = memory(&format!("风铃草偏好记录 {run} 第 0 条"), 20, 200);
+        let second = memory(&format!("风铃草偏好记录 {run} 第 1 条"), 20, 201);
+        let other_topic = memory(&format!("星野偏好记录 {run} 第 0 条"), 20, 200);
+        let mut pool = vec![first.clone(), second.clone(), other_topic];
+        for index in 0..12 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let decision = select_memories(
+            &pool,
+            &format!("风铃草 {run}"),
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        assert_eq!(
+            decision.selected.len(),
+            2,
+            "requested K=2 must be honored: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.content().contains("风铃草")),
+            "shared-marker noise must not occupy K: {}",
             decision.format_trace()
         );
     }
