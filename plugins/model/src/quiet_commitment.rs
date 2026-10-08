@@ -15,8 +15,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use yunxi_core::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralStatus,
-    BehavioralView, ConversationId, EventId, LiftedReason, MAX_FOLLOWUPS_DUE, OwnPromiseBrief,
-    PersonId, QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
+    BehavioralView, ConversationId, EventId, LiftedReason, MAX_FOLLOWUPS_DUE,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, OpenThreadBrief, OwnPromiseBrief, PersonId, QuietConsult,
+    QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
 };
 
 const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
@@ -86,6 +87,13 @@ pub(crate) struct QuietPersistRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuePromiseFollowup {
     pub(crate) brief: OwnPromiseBrief,
+    pub(crate) qq_group_id: Option<i64>,
+    pub(crate) qq_user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DueOpenThreadFollowup {
+    pub(crate) brief: OpenThreadBrief,
     pub(crate) qq_group_id: Option<i64>,
     pub(crate) qq_user_id: Option<i64>,
 }
@@ -551,12 +559,7 @@ impl QuietLedger {
             return None;
         }
         let id = item.id;
-        if let Some(user_id) = qq_user_id {
-            self.own_locators
-                .insert(id, QqKey::person(qq_group_id, user_id));
-        } else if let Some(group_id) = qq_group_id {
-            self.own_locators.insert(id, QqKey::group(group_id));
-        }
+        self.remember_locator(id, qq_group_id, qq_user_id);
         let row = QuietPersistRow {
             item: item.clone(),
             qq_group_id,
@@ -572,6 +575,63 @@ impl QuietLedger {
         self.own_locators.remove(&id);
     }
 
+    fn remember_locator(
+        &mut self,
+        id: yunxi_core::BehavioralItemId,
+        qq_group_id: Option<i64>,
+        qq_user_id: Option<i64>,
+    ) {
+        if let Some(user_id) = qq_user_id {
+            self.own_locators
+                .insert(id, QqKey::person(qq_group_id, user_id));
+        } else if let Some(group_id) = qq_group_id {
+            self.own_locators.insert(id, QqKey::group(group_id));
+        }
+    }
+
+    fn record_open_thread(
+        &mut self,
+        item: BehavioralItem,
+        qq_group_id: Option<i64>,
+        qq_user_id: Option<i64>,
+        max_per_person: usize,
+        max_total: usize,
+    ) -> Option<QuietPersistRow> {
+        let now = Utc::now();
+        self.expire(now);
+        if !item.is_open_thread(now) {
+            return None;
+        }
+        let open = self.index.snapshot_open_threads(now);
+        if open
+            .iter()
+            .any(|existing| existing.person_id == item.person_id && existing.key == item.key)
+        {
+            return None;
+        }
+        if open.iter().any(|existing| {
+            existing.person_id == item.person_id && existing.summary == item.summary
+        }) {
+            return None;
+        }
+        let person_count = open
+            .iter()
+            .filter(|existing| existing.person_id == item.person_id)
+            .count();
+        if person_count >= max_per_person || open.len() >= max_total {
+            return None;
+        }
+        let id = item.id;
+        self.remember_locator(id, qq_group_id, qq_user_id);
+        let row = QuietPersistRow {
+            item: item.clone(),
+            qq_group_id,
+            qq_user_id,
+        };
+        self.upsert_item(item);
+        Some(row)
+    }
+
     fn due_followups(&mut self, now: DateTime<Utc>) -> Vec<DuePromiseFollowup> {
         self.expire(now);
         self.index
@@ -580,6 +640,22 @@ impl QuietLedger {
             .map(|brief| {
                 let key = self.own_locators.get(&brief.id).copied();
                 DuePromiseFollowup {
+                    brief,
+                    qq_group_id: key.and_then(|key| (key.group_id > 0).then_some(key.group_id)),
+                    qq_user_id: key.and_then(|key| (key.user_id > 0).then_some(key.user_id)),
+                }
+            })
+            .collect()
+    }
+
+    fn due_open_thread_followups(&mut self, now: DateTime<Utc>) -> Vec<DueOpenThreadFollowup> {
+        self.expire(now);
+        self.index
+            .open_thread_followups_due(now, MAX_OPEN_THREAD_FOLLOWUPS_DUE)
+            .into_iter()
+            .map(|brief| {
+                let key = self.own_locators.get(&brief.id).copied();
+                DueOpenThreadFollowup {
                     brief,
                     qq_group_id: key.and_then(|key| (key.group_id > 0).then_some(key.group_id)),
                     qq_user_id: key.and_then(|key| (key.user_id > 0).then_some(key.user_id)),
@@ -619,14 +695,8 @@ impl QuietLedger {
         self.overlay.clear();
         self.own_locators.clear();
         for row in records {
-            if row.item.is_own_promise(now) {
-                if let Some(user_id) = row.qq_user_id {
-                    self.own_locators
-                        .insert(row.item.id, QqKey::person(row.qq_group_id, user_id));
-                } else if let Some(group_id) = row.qq_group_id {
-                    self.own_locators
-                        .insert(row.item.id, QqKey::group(group_id));
-                }
+            if row.item.is_own_promise(now) || row.item.is_open_thread(now) {
+                self.remember_locator(row.item.id, row.qq_group_id, row.qq_user_id);
                 continue;
             }
             if !row.item.is_live(now) {
@@ -1106,6 +1176,27 @@ impl BehavioralView for HostQuietSpeakGate {
         ledger.expire(now);
         ledger.index.followups_due(now, budget)
     }
+
+    fn open_threads(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OpenThreadBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        ledger.index.open_threads(person_id, conversation_id, now)
+    }
+
+    fn open_thread_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OpenThreadBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        ledger.index.open_thread_followups_due(now, budget)
+    }
 }
 
 pub(crate) fn open_promises_for(
@@ -1115,11 +1206,25 @@ pub(crate) fn open_promises_for(
     HostQuietSpeakGate.open_promises(person_id, conversation_id, Utc::now())
 }
 
+pub(crate) fn open_threads_for(
+    person_id: Option<PersonId>,
+    conversation_id: Option<ConversationId>,
+) -> Vec<OpenThreadBrief> {
+    HostQuietSpeakGate.open_threads(person_id, conversation_id, Utc::now())
+}
+
 pub(crate) fn due_promise_followups() -> Vec<DuePromiseFollowup> {
     let Some(mut ledger) = lock_ledger() else {
         return Vec::new();
     };
     ledger.due_followups(Utc::now())
+}
+
+pub(crate) fn due_open_thread_followups() -> Vec<DueOpenThreadFollowup> {
+    let Some(mut ledger) = lock_ledger() else {
+        return Vec::new();
+    };
+    ledger.due_open_thread_followups(Utc::now())
 }
 
 pub(crate) fn record_own_promise(
@@ -1144,7 +1249,36 @@ pub(crate) fn record_own_promise(
     });
 }
 
+pub(crate) fn record_open_thread(
+    item: BehavioralItem,
+    qq_group_id: Option<i64>,
+    qq_user_id: Option<i64>,
+) -> bool {
+    let max_per_person = crate::config::get().silence().open_thread_max_per_person() as usize;
+    let max_total = crate::config::get().silence().open_thread_max_total() as usize;
+    let row = {
+        let Some(mut ledger) = lock_ledger() else {
+            return false;
+        };
+        ledger.record_open_thread(item, qq_group_id, qq_user_id, max_per_person, max_total)
+    };
+    let Some(row) = row else {
+        return false;
+    };
+    if crate::yunxi::behavioral_store().is_none() {
+        return true;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_row(row).await;
+    });
+    true
+}
+
 pub(crate) fn fulfill_own_promise(id: yunxi_core::BehavioralItemId) {
+    lift_own_promise(id, LiftedReason::Fulfilled);
+}
+
+pub(crate) fn fulfill_open_thread(id: yunxi_core::BehavioralItemId) {
     lift_own_promise(id, LiftedReason::Fulfilled);
 }
 
@@ -1584,5 +1718,60 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].qq_user_id, Some(42));
         assert_eq!(due[0].brief.summary, "明天提醒对方");
+    }
+
+    #[test]
+    fn open_threads_dedupe_by_key_and_respect_caps() {
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let first = BehavioralItem::open_thread(
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            "exam".to_owned(),
+            "明天考试".to_owned(),
+            "对方紧张".to_owned(),
+            "我明天考试".to_owned(),
+            now,
+            Some(now - Duration::minutes(1)),
+            Some(now + Duration::days(2)),
+            0.9,
+        );
+        assert!(
+            ledger
+                .record_open_thread(first.clone(), None, Some(7), 1, 1)
+                .is_some()
+        );
+        assert!(
+            ledger
+                .record_open_thread(first, None, Some(7), 1, 1)
+                .is_none(),
+            "same person+key must not create a second row"
+        );
+        let other = BehavioralItem::open_thread(
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            "trip".to_owned(),
+            "下周去上海".to_owned(),
+            "说好回来讲见闻".to_owned(),
+            "我下周去上海".to_owned(),
+            now,
+            Some(now - Duration::minutes(1)),
+            Some(now + Duration::days(2)),
+            0.9,
+        );
+        assert!(
+            ledger
+                .record_open_thread(other, None, Some(7), 1, 8)
+                .is_none(),
+            "per-person cap must skip extra threads"
+        );
+        let due = ledger.due_open_thread_followups(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].qq_user_id, Some(7));
+        assert_eq!(due[0].brief.key, "exam");
     }
 }

@@ -6,8 +6,10 @@
 //! kind pair (`Boundary` from the user, `Promise` from her honoring it).
 //! Own-reply **promises** (`key = own`) are the second: they do not quiet the
 //! speak gate; they surface to planning/generation and can come due as follow-ups.
-//! Later kinds (`Fact`, `Episode`, `Preference`, `OpenThread`, `Feeling`) share
-//! the same record shape so the gate does not grow a second ledger.
+//! **Open threads** (`kind = open_thread`) are the third: unfinished topics a
+//! later follow-up can bring back. They never quiet the speak gate.
+//! Later kinds (`Fact`, `Episode`, `Preference`, `Feeling`) share the same
+//! record shape so the gate does not grow a second ledger.
 //!
 //! Persistence lives in the host (`CREATE TABLE IF NOT EXISTS`). Core owns the
 //! types, validation, and the in-process index.
@@ -22,11 +24,16 @@ use thiserror::Error;
 pub const MAX_BEHAVIORAL_INDEX: usize = 256;
 /// Hard cap on own-promise briefs one planner turn may see.
 pub const MAX_PLANNER_OWN_PROMISES: usize = 8;
+/// Hard cap on open-thread briefs one planner turn may see.
+pub const MAX_PLANNER_OPEN_THREADS: usize = 4;
 /// Hard cap on due own-promises returned by one follow-up scan.
 pub const MAX_FOLLOWUPS_DUE: usize = 4;
+/// Hard cap on due open-threads returned by one follow-up scan.
+pub const MAX_OPEN_THREAD_FOLLOWUPS_DUE: usize = 2;
 const MAX_ITEM_KEY_CHARS: usize = 32;
 const MAX_OWN_PROMISE_SUMMARY_CHARS: usize = 120;
 const MAX_OWN_PROMISE_SOURCE_CHARS: usize = 200;
+const MAX_WHY_IT_MATTERS_CHARS: usize = 160;
 const QUIET_KEY: &str = "quiet";
 const OWN_PROMISE_KEY: &str = "own";
 
@@ -282,6 +289,9 @@ pub struct BehavioralItem {
     /// When a follow-up is due. Distinct from [`Self::expires_at`].
     #[serde(default)]
     pub due_at: Option<DateTime<Utc>>,
+    /// Why an open thread is worth a later follow-up. Empty on quiet / own-promise items.
+    #[serde(default)]
+    pub why_it_matters: String,
 }
 
 impl BehavioralItem {
@@ -312,6 +322,7 @@ impl BehavioralItem {
             summary: String::new(),
             source_line: String::new(),
             due_at: None,
+            why_it_matters: String::new(),
         }
     }
 
@@ -341,6 +352,7 @@ impl BehavioralItem {
             summary: String::new(),
             source_line: String::new(),
             due_at: None,
+            why_it_matters: String::new(),
         }
     }
 
@@ -375,6 +387,44 @@ impl BehavioralItem {
             summary: truncate_chars(&summary, MAX_OWN_PROMISE_SUMMARY_CHARS),
             source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
             due_at,
+            why_it_matters: String::new(),
+        }
+    }
+
+    /// An unfinished topic extracted from the turn. Never quiets the speak gate.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_thread(
+        scope: QuietScopeKind,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        key: String,
+        summary: String,
+        why_it_matters: String,
+        source_line: String,
+        created_at: DateTime<Utc>,
+        due_at: Option<DateTime<Utc>>,
+        expires_at: Option<DateTime<Utc>>,
+        confidence: f32,
+    ) -> Self {
+        Self {
+            id: BehavioralItemId::new(),
+            kind: BehavioralKind::OpenThread,
+            scope,
+            person_id,
+            conversation_id,
+            source: BehavioralSource::EvidenceModel,
+            salience: 0.55,
+            confidence: confidence.clamp(0.0, 1.0),
+            created_at,
+            expires_at,
+            lifted_reason: None,
+            status: BehavioralStatus::Active,
+            key: truncate_chars(&key, MAX_ITEM_KEY_CHARS),
+            summary: truncate_chars(&summary, MAX_OWN_PROMISE_SUMMARY_CHARS),
+            source_line: truncate_chars(&source_line, MAX_OWN_PROMISE_SOURCE_CHARS),
+            due_at,
+            why_it_matters: truncate_chars(&why_it_matters, MAX_WHY_IT_MATTERS_CHARS),
         }
     }
 
@@ -396,10 +446,33 @@ impl BehavioralItem {
     }
 
     #[must_use]
+    pub fn is_open_thread(&self, now: DateTime<Utc>) -> bool {
+        self.is_active_now(now)
+            && self.kind == BehavioralKind::OpenThread
+            && valid_open_thread_key(&self.key)
+    }
+
+    #[must_use]
     pub fn as_brief(&self) -> OwnPromiseBrief {
         OwnPromiseBrief {
             id: self.id,
             summary: self.summary.clone(),
+            source_line: self.source_line.clone(),
+            due_at: self.due_at,
+            expires_at: self.expires_at,
+            scope: self.scope,
+            person_id: self.person_id,
+            conversation_id: self.conversation_id,
+        }
+    }
+
+    #[must_use]
+    pub fn as_open_thread_brief(&self) -> OpenThreadBrief {
+        OpenThreadBrief {
+            id: self.id,
+            key: self.key.clone(),
+            summary: self.summary.clone(),
+            why_it_matters: self.why_it_matters.clone(),
             source_line: self.source_line.clone(),
             due_at: self.due_at,
             expires_at: self.expires_at,
@@ -449,12 +522,28 @@ impl BehavioralItem {
         {
             return Err(BehavioralError::InvalidSourceLine);
         }
+        if self.why_it_matters.chars().count() > MAX_WHY_IT_MATTERS_CHARS
+            || self.why_it_matters.contains('\0')
+        {
+            return Err(BehavioralError::InvalidWhyItMatters);
+        }
         if self.key == OWN_PROMISE_KEY {
             if self.kind != BehavioralKind::Promise {
                 return Err(BehavioralError::InvalidKey);
             }
             if self.summary.trim().is_empty() || self.source_line.trim().is_empty() {
                 return Err(BehavioralError::InvalidSummary);
+            }
+        }
+        if self.kind == BehavioralKind::OpenThread {
+            if !valid_open_thread_key(&self.key) {
+                return Err(BehavioralError::InvalidKey);
+            }
+            if self.summary.trim().is_empty() || self.source_line.trim().is_empty() {
+                return Err(BehavioralError::InvalidSummary);
+            }
+            if self.why_it_matters.trim().is_empty() {
+                return Err(BehavioralError::InvalidWhyItMatters);
             }
         }
         match self.scope {
@@ -497,6 +586,28 @@ impl OwnPromiseBrief {
     }
 }
 
+/// Planner/generation view of an unfinished topic. Bounded; never quiets speak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenThreadBrief {
+    pub id: BehavioralItemId,
+    pub key: String,
+    pub summary: String,
+    pub why_it_matters: String,
+    pub source_line: String,
+    pub due_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub scope: QuietScopeKind,
+    pub person_id: Option<PersonId>,
+    pub conversation_id: Option<ConversationId>,
+}
+
+impl OpenThreadBrief {
+    #[must_use]
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.due_at.is_some_and(|due| due <= now)
+    }
+}
+
 /// Synchronous, no-IO view used by the speak gate, planner, and follow-ups.
 pub trait BehavioralView: Send + Sync {
     fn quiet_reason(
@@ -513,7 +624,16 @@ pub trait BehavioralView: Send + Sync {
         now: DateTime<Utc>,
     ) -> Vec<OwnPromiseBrief>;
 
+    fn open_threads(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OpenThreadBrief>;
+
     fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief>;
+
+    fn open_thread_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OpenThreadBrief>;
 }
 
 /// Bounded in-process index. Host loads active rows at boot and upserts on write.
@@ -607,6 +727,15 @@ impl BehavioralIndex {
         self.items
             .values()
             .filter(|item| item.is_own_promise(now))
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn snapshot_open_threads(&self, now: DateTime<Utc>) -> Vec<BehavioralItem> {
+        self.items
+            .values()
+            .filter(|item| item.is_open_thread(now))
             .cloned()
             .collect()
     }
@@ -711,6 +840,35 @@ impl BehavioralView for BehavioralIndex {
         briefs
     }
 
+    fn open_threads(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+    ) -> Vec<OpenThreadBrief> {
+        let mut briefs: Vec<OpenThreadBrief> = self
+            .items
+            .values()
+            .filter(|item| item.is_open_thread(now))
+            .filter(|item| match item.scope {
+                QuietScopeKind::Person => person_id.is_some() && item.person_id == person_id,
+                QuietScopeKind::Group => {
+                    conversation_id.is_some() && item.conversation_id == conversation_id
+                }
+                QuietScopeKind::Global => false,
+            })
+            .map(BehavioralItem::as_open_thread_brief)
+            .collect();
+        briefs.sort_by(|left, right| {
+            left.due_at
+                .cmp(&right.due_at)
+                .then_with(|| left.key.cmp(&right.key))
+                .then_with(|| left.summary.cmp(&right.summary))
+        });
+        briefs.truncate(MAX_PLANNER_OPEN_THREADS);
+        briefs
+    }
+
     fn followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OwnPromiseBrief> {
         let budget = budget.min(MAX_FOLLOWUPS_DUE);
         let mut briefs: Vec<OwnPromiseBrief> = self
@@ -727,10 +885,42 @@ impl BehavioralView for BehavioralIndex {
         briefs.truncate(budget);
         briefs
     }
+
+    fn open_thread_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<OpenThreadBrief> {
+        let budget = budget.min(MAX_OPEN_THREAD_FOLLOWUPS_DUE);
+        let mut briefs: Vec<OpenThreadBrief> = self
+            .items
+            .values()
+            .filter(|item| item.is_open_thread(now) && item.due_at.is_some_and(|due| due <= now))
+            .map(BehavioralItem::as_open_thread_brief)
+            .collect();
+        briefs.sort_by(|left, right| {
+            left.due_at
+                .cmp(&right.due_at)
+                .then_with(|| left.key.cmp(&right.key))
+                .then_with(|| left.summary.cmp(&right.summary))
+        });
+        briefs.truncate(budget);
+        briefs
+    }
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
+}
+
+#[must_use]
+pub fn valid_open_thread_key(key: &str) -> bool {
+    let count = key.chars().count();
+    if !(2..=MAX_ITEM_KEY_CHARS).contains(&count) {
+        return false;
+    }
+    if key == QUIET_KEY || key == OWN_PROMISE_KEY {
+        return false;
+    }
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -753,6 +943,8 @@ pub enum BehavioralError {
     InvalidSummary,
     #[error("own-promise source line is empty, too long, or contains NUL")]
     InvalidSourceLine,
+    #[error("open-thread why-it-matters is empty, too long, or contains NUL")]
+    InvalidWhyItMatters,
     #[error("person-scoped item requires a person_id")]
     MissingPerson,
     #[error("group-scoped item requires a conversation_id")]
@@ -962,5 +1154,78 @@ mod tests {
         restored.restore(rows, now);
         assert!(restored.quiet_reason(Some(person), None, now).is_some());
         assert_eq!(restored.open_promises(Some(person), None, now).len(), 1);
+    }
+
+    fn sample_open_thread(person: PersonId, key: &str, now: DateTime<Utc>) -> BehavioralItem {
+        BehavioralItem::open_thread(
+            QuietScopeKind::Person,
+            Some(person),
+            None,
+            key.to_owned(),
+            "明天有考试".to_owned(),
+            "对方紧张，过后再问一声更自然".to_owned(),
+            "我明天考试".to_owned(),
+            now,
+            Some(now + Duration::hours(20)),
+            Some(now + Duration::days(3)),
+            0.9,
+        )
+    }
+
+    #[test]
+    fn an_open_thread_surfaces_and_comes_due_without_quieting_speak() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let item = sample_open_thread(person, "exam", now);
+        index.upsert(item).expect("valid open thread");
+        assert!(
+            index.quiet_reason(Some(person), None, now).is_none(),
+            "open threads must not quiet the speak gate"
+        );
+        let open = index.open_threads(Some(person), None, now);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].key, "exam");
+        assert_eq!(open[0].why_it_matters, "对方紧张，过后再问一声更自然");
+        assert_eq!(index.snapshot_open_threads(now).len(), 1);
+        assert!(index.open_thread_followups_due(now, 2).is_empty());
+        assert_eq!(
+            index
+                .open_thread_followups_due(now + Duration::hours(21), 2)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn resolving_an_open_thread_drops_it_and_expiry_does_too() {
+        let mut index = BehavioralIndex::new();
+        let person = PersonId::new();
+        let now = Utc::now();
+        let item = sample_open_thread(person, "trip", now);
+        let id = item.id;
+        index.upsert(item).expect("valid");
+        index.lift_id(id, LiftedReason::Fulfilled, now);
+        assert!(index.open_threads(Some(person), None, now).is_empty());
+
+        let live = sample_open_thread(person, "cold", now);
+        index.upsert(live).expect("valid");
+        index.expire(now + Duration::days(4));
+        assert!(
+            index
+                .open_threads(Some(person), None, now + Duration::days(4))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn open_thread_keys_reject_reserved_and_non_slug_values() {
+        assert!(valid_open_thread_key("exam"));
+        assert!(valid_open_thread_key("osaka_trip"));
+        assert!(!valid_open_thread_key("own"));
+        assert!(!valid_open_thread_key("quiet"));
+        assert!(!valid_open_thread_key("Exam"));
+        assert!(!valid_open_thread_key("明天考试"));
+        assert!(!valid_open_thread_key("a"));
     }
 }

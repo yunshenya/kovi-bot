@@ -144,7 +144,7 @@ const EXPECTED_PURPOSES: &[(&str, &str)] = &[
     ),
     (
         "own_promise",
-        "自己的承诺判定（她有没有答应、做没做、对方有没有放开她）",
+        "自己的承诺与未完话题判定（答应/兑现/放开，以及未完话题的抽出与了结）",
     ),
     (
         "reflection_unresolved",
