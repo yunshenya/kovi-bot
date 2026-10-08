@@ -366,6 +366,9 @@ struct QqSendContext<'a> {
     expected_conversation_id: ConversationId,
     idempotency_key: &'a str,
     outgoing: OutgoingToken,
+    /// Addressed / must-handle turn: a Mind snapshot change must not drop the
+    /// already-written reply.
+    must_handle: bool,
 }
 
 #[derive(Clone)]
@@ -831,6 +834,7 @@ impl QqActionAdapter {
             expected_conversation_id,
             idempotency_key,
             outgoing,
+            must_handle,
         } = context;
         // 源消息刚被撤回就别发：Host 链路在生成前后各拦一次
         // （`has_recalled_messages` + `begin_reply` 里的撤回判据），而 Core 这一轮
@@ -1070,12 +1074,16 @@ impl QqActionAdapter {
             }
         };
         let Some(mind_delivery_permit) =
-            crate::yunxi::pin_mind_outgoing_fence(idempotency_key).await
+            crate::yunxi::pin_mind_outgoing_fence_for_delivery(idempotency_key, must_handle).await
         else {
             drop(authorization);
             drop(route_guard);
             drop(precommit);
             crate::yunxi::discard_mind_outgoing_fence(idempotency_key);
+            kovi::log::warn!(
+                "Yunxi Core delivery deferred: conversation_id={expected_conversation_id} reason=mind_snapshot_changed_before_commit must_handle={must_handle}"
+            );
+            crate::metrics::record_named("mind_fence_snapshot_defer", 1);
             return Ok(PortAnswer::Deferred {
                 reason: "mind_snapshot_changed_before_commit".to_string(),
             });
@@ -1820,6 +1828,7 @@ impl ActionPort for QqActionAdapter {
                             expected_conversation_id: conversation_id,
                             idempotency_key: speak.idempotency_key(),
                             outgoing,
+                            must_handle: speak.is_turn_output,
                         })
                         .await;
                     if let Some(typing) = typing {
@@ -1885,6 +1894,7 @@ impl ActionPort for QqActionAdapter {
                         expected_conversation_id: route.conversation_id,
                         idempotency_key: speak.idempotency_key(),
                         outgoing,
+                        must_handle: speak.is_turn_output,
                     })
                     .await
                 }

@@ -956,9 +956,21 @@ impl MindRuntime {
         true
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn pin_revalidated_outgoing_fence(
         &self,
         idempotency_key: &str,
+    ) -> Option<MindDeliveryPermit<'_>> {
+        self.pin_outgoing_fence(idempotency_key, false).await
+    }
+
+    /// Pin the outgoing fence. For a must-handle / addressed turn, a snapshot
+    /// change refreshes the expected signature once and still delivers — the
+    /// written reply must not be silently dropped.
+    pub(crate) async fn pin_outgoing_fence(
+        &self,
+        idempotency_key: &str,
+        must_handle: bool,
     ) -> Option<MindDeliveryPermit<'_>> {
         let fence = self
             .outgoing_fences
@@ -995,24 +1007,54 @@ impl MindRuntime {
             return None;
         }
         let current = self.snapshot_provider.snapshot(&fence.request).await;
-        let valid = current.is_ok_and(|snapshot| {
-            !snapshot.is_empty() && mind_snapshot_signature(&snapshot) == fence.expected_signature
-        });
-        if !valid {
-            self.discard_outgoing_fence(idempotency_key);
-            self.metrics
-                .outgoing_fences_stale
-                .fetch_add(1, Ordering::Relaxed);
-            kovi::log::info!(
-                "Yunxi Mind outgoing fence rejected: key={} disposition={:?} reasons={:?}",
-                idempotency_key,
-                fence.projection.disposition(),
-                fence.projection.reason_tags(),
-            );
+        match current {
+            Ok(snapshot)
+                if !snapshot.is_empty()
+                    && mind_snapshot_signature(&snapshot) == fence.expected_signature =>
+            {
+                Some(MindDeliveryPermit {
+                    _barrier: Some(barrier),
+                })
+            }
+            Ok(snapshot) if must_handle && !snapshot.is_empty() => {
+                let refreshed = mind_snapshot_signature(&snapshot);
+                {
+                    let mut fences = self
+                        .outgoing_fences
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner());
+                    if let Some(pending) = fences
+                        .iter_mut()
+                        .find(|pending| pending.idempotency_key == idempotency_key)
+                    {
+                        pending.expected_signature = refreshed;
+                    }
+                }
+                kovi::log::warn!(
+                    "Yunxi Mind outgoing fence refreshed for must-handle delivery: key={} disposition={:?} reasons={:?}",
+                    idempotency_key,
+                    fence.projection.disposition(),
+                    fence.projection.reason_tags(),
+                );
+                crate::metrics::record_named("mind_fence_must_handle_refresh", 1);
+                Some(MindDeliveryPermit {
+                    _barrier: Some(barrier),
+                })
+            }
+            _ => {
+                self.discard_outgoing_fence(idempotency_key);
+                self.metrics
+                    .outgoing_fences_stale
+                    .fetch_add(1, Ordering::Relaxed);
+                kovi::log::info!(
+                    "Yunxi Mind outgoing fence rejected: key={} disposition={:?} reasons={:?}",
+                    idempotency_key,
+                    fence.projection.disposition(),
+                    fence.projection.reason_tags(),
+                );
+                None
+            }
         }
-        valid.then_some(MindDeliveryPermit {
-            _barrier: Some(barrier),
-        })
     }
 
     pub(crate) fn discard_outgoing_fence(&self, idempotency_key: &str) {
@@ -7280,6 +7322,58 @@ mod tests {
 
             drop(permit);
             pending_erasure.await.expect("erasure task").finish().await;
+        });
+    }
+
+    #[test]
+    fn must_handle_outgoing_fence_refreshes_when_snapshot_changes() {
+        let executor = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        executor.block_on(async {
+            let (runtime, store) = active_test_runtime();
+            let person_id = yunxi_core::PersonId::new();
+            let conversation_id = ConversationId::new();
+            let scope = MindScope::Conversation { conversation_id };
+            let created_at = Utc::now() - Duration::hours(1);
+            let agenda = AgendaItem::new(
+                AgendaItemId::new(),
+                scope,
+                AgendaSubject::SocialMotive("继续问面试结果".to_string()),
+                0.8,
+                0.8,
+                0.5,
+                AgendaSource::Interaction,
+                created_at,
+            )
+            .expect("agenda");
+            AgendaStore::put(store.as_ref(), &agenda, None)
+                .await
+                .expect("seed agenda");
+            let source = casual_direct_message(person_id, conversation_id, "之前的话题结束了。");
+            let input = active_planner_input(runtime.as_ref(), source).await;
+            let projection =
+                MindDecisionProjection::for_input(&input, yunxi_core::DecisionDisposition::Reply);
+            let drop_key = "must-handle-would-drop";
+            assert!(runtime.register_outgoing_fence(
+                drop_key.to_string(),
+                &input,
+                projection.clone()
+            ));
+            let changed = agenda.activate(1.0, Utc::now()).expect("agenda update");
+            AgendaStore::put(store.as_ref(), &changed, Some(agenda.version()))
+                .await
+                .expect("persist agenda update");
+            assert!(
+                runtime.pin_outgoing_fence(drop_key, false).await.is_none(),
+                "ordinary turns still defer when the snapshot moved"
+            );
+
+            let keep_key = "must-handle-refresh";
+            assert!(runtime.register_outgoing_fence(keep_key.to_string(), &input, projection));
+            let permit = runtime
+                .pin_outgoing_fence(keep_key, true)
+                .await
+                .expect("addressed turns must re-validate and send instead of dropping");
+            drop(permit);
         });
     }
 

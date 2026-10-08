@@ -305,15 +305,71 @@ fn flatten_forward_content(value: &Value) -> String {
 }
 
 /// True when our own uncaptioned / unexpanded markers are still in the window.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn context_looks_missing(texts: &[&str]) -> bool {
-    texts.iter().any(|text| {
-        text.contains(UNVIEWED_IMAGE)
-            || text.contains(FORWARD_PLACEHOLDER)
-            || *text == CARD_PLACEHOLDER
-            || text.contains(VOICE_PLACEHOLDER)
+    texts.iter().any(|text| text_has_media_placeholder(text))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn text_has_media_placeholder(text: &str) -> bool {
+    text.contains(UNVIEWED_IMAGE)
+        || text.contains(FORWARD_PLACEHOLDER)
+        || text == CARD_PLACEHOLDER
+        || text.contains(VOICE_PLACEHOLDER)
+        || text.contains(VIDEO_PLACEHOLDER)
+        || text.contains(FILE_PLACEHOLDER)
+}
+
+/// Texts the unaddressed gate may inspect: the current line plus anything
+/// **after her last already-sent reply**. Older placeholders stay in history
+/// but must not veto a fresh plain-text turn.
+///
+/// `history_oldest_first` is `(is_own_reply, text)`. When she has not spoken
+/// in the window, only `current` is returned — a stale forward from an hour
+/// ago is not "the message being answered".
+pub(crate) fn texts_since_last_own_reply<'a>(
+    current: &'a str,
+    history_oldest_first: &[(bool, &'a str)],
+) -> Vec<&'a str> {
+    let last_own = history_oldest_first
+        .iter()
+        .rposition(|(own_reply, _)| *own_reply);
+    let mut scoped: Vec<&str> = match last_own {
+        Some(index) => history_oldest_first[index + 1..]
+            .iter()
+            .map(|(_, text)| *text)
+            .collect(),
+        None => Vec::new(),
+    };
+    if !current.is_empty() {
+        scoped.push(current);
+    }
+    scoped
+}
+
+/// Structural "still missing" after scoping. Forwards that are still
+/// `[转发消息]` already failed or were skipped at ingress — they are never
+/// retried — so they do not count. Images whose caption look is Failed or
+/// Skipped are likewise terminal. Pending (or unknown after a restart) images
+/// and untranscribed voice/video/file in the scoped window still count.
+pub(crate) fn actionable_context_missing(
+    texts: &[&str],
+    conversation_id: Option<ConversationId>,
+) -> bool {
+    let has_unviewed_image = texts.iter().any(|text| text.contains(UNVIEWED_IMAGE));
+    let has_untranscribed = texts.iter().any(|text| {
+        text.contains(VOICE_PLACEHOLDER)
             || text.contains(VIDEO_PLACEHOLDER)
             || text.contains(FILE_PLACEHOLDER)
-    })
+            || *text == CARD_PLACEHOLDER
+    });
+    if has_unviewed_image {
+        match conversation_id.and_then(uncaptioned_image_look) {
+            Some(CaptionLook::Failed | CaptionLook::Skipped) => {}
+            Some(CaptionLook::Pending) | None => return true,
+        }
+    }
+    has_untranscribed
 }
 
 /// Self-assessment the reply step may emit (optional INTERACTION_CUES fields).
@@ -361,19 +417,28 @@ pub(crate) fn unaddressed_silence_reason(
     if !understanding.turn_confidence_gate_enabled() {
         return silence_override_reason(proposed_silence, assessment, understanding);
     }
-    let missing = context_missing || assessment.context_missing.unwrap_or(false);
-    if understanding.uncaptioned_blocks_unaddressed() && missing {
-        let caption = conversation_id
-            .and_then(uncaptioned_image_look)
-            .map(CaptionLook::as_str)
-            .unwrap_or("none");
-        return Some(GateReason {
-            code: "context_missing",
-            detail: format!(
-                "uncaptioned_or_unexpanded context_missing={} model_flag={:?} caption={}",
-                context_missing, assessment.context_missing, caption
-            ),
-        });
+    // #48's intent is "if she didn't understand, don't speak" — that is a
+    // model judgment. `model_flag=false` must not be overridden by leftover
+    // placeholders elsewhere in the window. Structural veto only applies when
+    // she did not say the context was fine, the config switch is on, and the
+    // remaining placeholders are still actionable (pending, not Failed/Skipped).
+    if assessment.context_missing != Some(false) {
+        let caption = conversation_id.and_then(uncaptioned_image_look);
+        let structural = understanding.uncaptioned_blocks_unaddressed()
+            && context_missing
+            && !matches!(caption, Some(CaptionLook::Failed | CaptionLook::Skipped));
+        let model_missing = assessment.context_missing == Some(true);
+        if structural || model_missing {
+            return Some(GateReason {
+                code: "context_missing",
+                detail: format!(
+                    "uncaptioned_or_unexpanded context_missing={} model_flag={:?} caption={}",
+                    context_missing,
+                    assessment.context_missing,
+                    caption.map(CaptionLook::as_str).unwrap_or("none")
+                ),
+            });
+        }
     }
     if let Some(confidence) = assessment.understanding_confidence
         && confidence < understanding.min_understanding_confidence()
@@ -470,6 +535,11 @@ pub(crate) fn take_gate_reason(event_id: EventId) -> Option<String> {
 }
 
 /// Recent inbound images, keyed by conversation, for lazy captioning.
+///
+/// Process-local: captions are not in the DB/ledger, so a restart empties this
+/// cache. Overlay then leaves `[图片，未查看]` until a new look finishes.
+/// The unaddressed gate is scoped to the current turn, so a cold cache no
+/// longer silences later plain-text messages.
 #[derive(Clone, Debug)]
 struct RecentImage {
     attachment: ImageAttachment,
@@ -596,24 +666,51 @@ pub(crate) fn captions_in_order(conversation_id: ConversationId) -> Vec<String> 
 }
 
 /// Replace uncaptioned image markers with captions, in arrival order.
+///
+/// Returns how many captions were consumed so a caller overlaying several
+/// history lines can keep a single cursor instead of restarting at caption 0
+/// for every message (that reuse bug patched the first caption onto every
+/// later placeholder).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn overlay_captions(text: &str, captions: &[String]) -> String {
-    if captions.is_empty() || !text.contains(UNVIEWED_IMAGE) {
-        return text.to_owned();
+    overlay_captions_from(text, captions, 0).0
+}
+
+fn overlay_captions_from(text: &str, captions: &[String], start: usize) -> (String, usize) {
+    if start >= captions.len() || !text.contains(UNVIEWED_IMAGE) {
+        return (text.to_owned(), start);
     }
-    let mut remaining = captions.iter();
+    let mut next = start;
     let mut output = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(index) = rest.find(UNVIEWED_IMAGE) {
         output.push_str(&rest[..index]);
-        if let Some(caption) = remaining.next() {
+        if let Some(caption) = captions.get(next) {
             output.push_str(&captioned_image(caption));
+            next += 1;
         } else {
             output.push_str(UNVIEWED_IMAGE);
         }
         rest = &rest[index + UNVIEWED_IMAGE.len()..];
     }
     output.push_str(rest);
-    output
+    (output, next)
+}
+
+/// Overlay captions across many history lines with one shared caption cursor.
+pub(crate) fn overlay_captions_across(texts: &mut [String], captions: &[String]) {
+    if captions.is_empty() {
+        return;
+    }
+    let mut next = 0usize;
+    for text in texts {
+        if next >= captions.len() {
+            break;
+        }
+        let (overlaid, consumed) = overlay_captions_from(text, captions, next);
+        *text = overlaid;
+        next = consumed;
+    }
 }
 
 /// Bounded per-image caption cache with timeout and fail-soft.
@@ -735,9 +832,7 @@ pub(crate) fn apply_ready_captions(conversation_id: ConversationId, texts: &mut 
     if captions.is_empty() {
         return;
     }
-    for text in texts {
-        *text = overlay_captions(text, &captions);
-    }
+    overlay_captions_across(texts, &captions);
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -887,6 +982,40 @@ mod tests {
         assert_eq!(overlaid, "[图片：一只猫] 然后 [图片：一张截图]");
     }
 
+    #[test]
+    fn overlay_across_messages_does_not_reuse_the_first_caption() {
+        let mut texts = vec![
+            format!("先看 {UNVIEWED_IMAGE}"),
+            format!("再看 {UNVIEWED_IMAGE}"),
+        ];
+        overlay_captions_across(&mut texts, &["一只猫".to_owned(), "一张截图".to_owned()]);
+        assert_eq!(texts[0], "先看 [图片：一只猫]");
+        assert_eq!(texts[1], "再看 [图片：一张截图]");
+    }
+
+    #[test]
+    fn stale_placeholder_far_back_is_not_the_message_being_answered() {
+        let current = "这句是纯文字，跟那条转发无关";
+        let history = [
+            (false, FORWARD_PLACEHOLDER),
+            (true, "我刚才回过了"),
+            (false, "好的"),
+        ];
+        let scoped = texts_since_last_own_reply(current, &history);
+        assert_eq!(scoped, vec!["好的", current]);
+        assert!(!context_looks_missing(&scoped));
+        assert!(!actionable_context_missing(&scoped, None));
+    }
+
+    #[test]
+    fn no_prior_reply_scopes_only_the_current_line() {
+        let current = "纯文字";
+        let history = [(false, FORWARD_PLACEHOLDER), (false, UNVIEWED_IMAGE)];
+        let scoped = texts_since_last_own_reply(current, &history);
+        assert_eq!(scoped, vec![current]);
+        assert!(!actionable_context_missing(&scoped, None));
+    }
+
     fn understanding_for_test(
         gate: bool,
         min_understanding: f32,
@@ -982,19 +1111,64 @@ mod tests {
     }
 
     #[test]
-    fn incident_uncaptioned_image_then_short_reaction_stays_silent() {
+    fn uncaptioned_blocks_switch_still_gates_structural_veto() {
+        with_understanding(understanding_for_test(true, 0.55, false, true, 0.7), || {
+            let assessment = TurnAssessment::default();
+            assert_eq!(
+                unaddressed_silence_reason(true, true, &assessment, false, true, None),
+                None,
+                "switch off: leftover placeholders are not a structural veto"
+            );
+            let model_missing = TurnAssessment::from_parts(Some(0.4), Some(true), None, None);
+            assert_eq!(
+                unaddressed_silence_reason(true, false, &model_missing, false, true, None)
+                    .map(|reason| reason.code),
+                Some("context_missing"),
+                "the model's own missing flag still silences when the switch is off"
+            );
+        });
+        with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
+            let assessment = TurnAssessment::default();
+            assert_eq!(
+                unaddressed_silence_reason(true, true, &assessment, false, true, None)
+                    .map(|reason| reason.code),
+                Some("context_missing"),
+                "switch on: structural missing still gates when she did not say the context is fine"
+            );
+        });
+    }
+
+    #[test]
+    fn model_flag_false_is_not_overridden_by_structural_placeholders() {
         with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
             let history = [UNVIEWED_IMAGE, "差一点"];
             assert!(context_looks_missing(&history));
-            let model_wanted_to_talk = TurnAssessment::from_parts(
+            let model_said_not_missing = TurnAssessment::from_parts(
                 Some(0.95),
                 Some(false),
                 Some("在解析那半句".to_owned()),
                 Some(0.95),
             );
-            let reason =
-                unaddressed_silence_reason(true, true, &model_wanted_to_talk, true, true, None)
-                    .expect("uncaptioned image in the window must win over a fluent misfire");
+            assert_eq!(
+                unaddressed_silence_reason(true, true, &model_said_not_missing, false, true, None),
+                None,
+                "model_flag=false is her judgment that she understood; #48 must not veto it"
+            );
+        });
+    }
+
+    #[test]
+    fn uncaptioned_current_image_still_silences_when_the_model_does_not_claim_understanding() {
+        with_understanding(understanding_for_test(true, 0.55, true, true, 0.7), || {
+            let reason = unaddressed_silence_reason(
+                true,
+                true,
+                &TurnAssessment::default(),
+                false,
+                true,
+                None,
+            )
+            .expect("pending uncaptioned image in the turn being answered still gates");
             assert_eq!(reason.code, "context_missing");
         });
     }
@@ -1027,35 +1201,31 @@ mod tests {
             );
 
             mark_caption_look(conversation, "image:gate", CaptionLook::Failed);
-            let failed = unaddressed_silence_reason(
-                true,
-                true,
-                &TurnAssessment::default(),
-                false,
-                true,
-                Some(conversation),
-            )
-            .expect("missing context");
-            assert!(
-                failed.detail.contains("caption=failed"),
-                "{}",
-                failed.detail
+            assert_eq!(
+                unaddressed_silence_reason(
+                    true,
+                    true,
+                    &TurnAssessment::default(),
+                    false,
+                    true,
+                    Some(conversation),
+                ),
+                None,
+                "a terminally failed caption must not keep silencing later turns"
             );
 
             mark_caption_look(conversation, "image:gate", CaptionLook::Skipped);
-            let skipped = unaddressed_silence_reason(
-                true,
-                true,
-                &TurnAssessment::default(),
-                false,
-                true,
-                Some(conversation),
-            )
-            .expect("missing context");
-            assert!(
-                skipped.detail.contains("caption=skipped"),
-                "{}",
-                skipped.detail
+            assert_eq!(
+                unaddressed_silence_reason(
+                    true,
+                    true,
+                    &TurnAssessment::default(),
+                    false,
+                    true,
+                    Some(conversation),
+                ),
+                None,
+                "a budget-skipped caption must not keep silencing later turns"
             );
         });
     }

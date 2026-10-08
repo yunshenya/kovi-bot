@@ -152,6 +152,15 @@ pub struct MemoryConfig {
     retrieval_window_turns: usize,
     /// 非空白字符少到这个数、且信息量不够时，当作短查询。
     retrieval_uninformative_char_ceiling: usize,
+    /// 召回时丢掉她自己刚刚发出去的会话行（秒，默认 300）。
+    ///
+    /// 线上 2026-10-08：她刚发出的叫错名字的回复几秒后被语义召回顶到第一，
+    /// 用户的更正反而排后面。填 0 关闭这条排除。
+    exclude_own_outgoing_secs: i64,
+    /// 召回账本除过线候选外，再保留综合分最高的这么多行（默认 16），供离线评估。
+    recall_ledger_top_n: usize,
+    /// 单次召回写入账本的硬上限（默认 48）。过线 ∪ top N 之后再截断。
+    recall_ledger_max_rows: usize,
 }
 
 impl MemoryConfig {
@@ -278,6 +287,9 @@ impl MemoryConfig {
             self.retrieval_near_duplicate_cosine_millis.min(1_000) as f32 / 1_000.0;
         policy.window_turns = self.retrieval_window_turns.clamp(1, 16);
         policy.uninformative_char_ceiling = self.retrieval_uninformative_char_ceiling.clamp(1, 32);
+        policy.exclude_own_outgoing_secs = self.exclude_own_outgoing_secs.clamp(0, 3_600);
+        policy.recall_ledger_top_n = self.recall_ledger_top_n.clamp(1, 128);
+        policy.recall_ledger_max_rows = self.recall_ledger_max_rows.clamp(1, 256);
         policy
     }
 
@@ -476,6 +488,21 @@ impl MemoryConfig {
                 "memory.retrieval_uninformative_char_ceiling 必须在 1 到 32 之间"
             ));
         }
+        if !(0..=3_600).contains(&self.exclude_own_outgoing_secs) {
+            return Err(anyhow::anyhow!(
+                "memory.exclude_own_outgoing_secs 必须在 0 到 3600 之间"
+            ));
+        }
+        if !(1..=128).contains(&self.recall_ledger_top_n) {
+            return Err(anyhow::anyhow!(
+                "memory.recall_ledger_top_n 必须在 1 到 128 之间"
+            ));
+        }
+        if !(1..=256).contains(&self.recall_ledger_max_rows) {
+            return Err(anyhow::anyhow!(
+                "memory.recall_ledger_max_rows 必须在 1 到 256 之间"
+            ));
+        }
         Ok(())
     }
 }
@@ -529,6 +556,9 @@ impl Default for MemoryConfig {
             retrieval_near_duplicate_cosine_millis: 950,
             retrieval_window_turns: 6,
             retrieval_uninformative_char_ceiling: 6,
+            exclude_own_outgoing_secs: 300,
+            recall_ledger_top_n: 16,
+            recall_ledger_max_rows: 48,
         }
     }
 }
@@ -576,6 +606,10 @@ mod tests {
         assert_eq!(config.episode_retention_days(), 365);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
+        let policy = config.retrieval_policy();
+        assert_eq!(policy.exclude_own_outgoing_secs, 300);
+        assert_eq!(policy.recall_ledger_top_n, 16);
+        assert_eq!(policy.recall_ledger_max_rows, 48);
     }
 
     #[test]
@@ -587,6 +621,9 @@ mod tests {
         assert_eq!(policy.total_budget, 8);
         assert_eq!(policy.per_source_budget, 4);
         assert_eq!(policy.window_turns, 6);
+        assert_eq!(policy.exclude_own_outgoing_secs, 300);
+        assert_eq!(policy.recall_ledger_top_n, 16);
+        assert_eq!(policy.recall_ledger_max_rows, 48);
         assert!((policy.near_duplicate_jaccard - 0.8).abs() < f32::EPSILON);
         assert!((policy.near_duplicate_cosine - 0.95).abs() < f32::EPSILON);
 

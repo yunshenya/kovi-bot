@@ -27,7 +27,18 @@ use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 /// Policy version written to the recall ledger when semantic ranking is on.
-pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.4";
+///
+/// `2026-10.4` → `2026-10.5`: drop her own just-sent conversation replies from
+/// recall, and cap ledger rows at (above cutoff ∪ top N).
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.5";
+/// Writeback tag on her own outgoing conversation line.
+pub const OWN_OUTGOING_TAG: &str = "own_reply";
+/// Drop own outgoing conversation memories newer than this many seconds.
+pub const DEFAULT_EXCLUDE_OWN_OUTGOING_SECS: i64 = 300;
+/// Ledger: always keep this many top-ranked candidates for eval, even below cutoff.
+pub const DEFAULT_RECALL_LEDGER_TOP_N: usize = 16;
+/// Hard cap on recall-ledger rows written per recall.
+pub const DEFAULT_RECALL_LEDGER_MAX_ROWS: usize = 48;
 /// Policy version of the lexicographic overlap ranker (kill-switch path).
 pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
 
@@ -75,6 +86,12 @@ pub struct RetrievalPolicy {
     pub recency_weight: f32,
     pub salience_weight: f32,
     pub participant_weight: f32,
+    /// Exclude her own Conversation-kind replies from the last N seconds.
+    pub exclude_own_outgoing_secs: i64,
+    /// Recall ledger: keep all above-cutoff candidates plus this many top rows.
+    pub recall_ledger_top_n: usize,
+    /// Recall ledger hard cap (above-cutoff ∪ top N, then truncated).
+    pub recall_ledger_max_rows: usize,
 }
 
 impl RetrievalPolicy {
@@ -98,6 +115,9 @@ impl RetrievalPolicy {
             recency_weight: 0.15,
             salience_weight: 0.10,
             participant_weight: 0.05,
+            exclude_own_outgoing_secs: DEFAULT_EXCLUDE_OWN_OUTGOING_SECS,
+            recall_ledger_top_n: DEFAULT_RECALL_LEDGER_TOP_N,
+            recall_ledger_max_rows: DEFAULT_RECALL_LEDGER_MAX_ROWS,
         }
     }
 
@@ -244,6 +264,52 @@ impl RetrievalDecision {
             .map(|item| item.memory.clone())
             .collect()
     }
+}
+
+/// Her own just-sent conversation line. Tagged writeback replies, still inside
+/// the recent-turn window, must not be recalled as "memory" of the user.
+#[must_use]
+pub fn is_recent_own_outgoing(memory: &Memory, now: DateTime<Utc>, within_secs: i64) -> bool {
+    if memory.kind() != MemoryKind::Conversation {
+        return false;
+    }
+    let age = now
+        .signed_duration_since(memory.occurred_at())
+        .num_seconds();
+    if within_secs <= 0 || age < 0 || age > within_secs {
+        return false;
+    }
+    memory.tags().iter().any(|tag| tag == OWN_OUTGOING_TAG)
+}
+
+/// Ledger rows: every candidate above cutoff, plus the top N overall, then a
+/// hard cap. Near-misses stay available for eval without writing hundreds of
+/// rows per recall.
+#[must_use]
+pub fn ledger_records_for_eval(
+    candidates: &[ScoredMemory],
+    cutoff: f32,
+    top_n: usize,
+    max_rows: usize,
+) -> Vec<&ScoredMemory> {
+    if max_rows == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut keep = vec![false; candidates.len()];
+    for (index, item) in candidates.iter().enumerate() {
+        if item.combined + f32::EPSILON >= cutoff {
+            keep[index] = true;
+        }
+    }
+    for index in 0..top_n.min(candidates.len()) {
+        keep[index] = true;
+    }
+    keep.iter()
+        .enumerate()
+        .filter(|(_, selected)| **selected)
+        .map(|(index, _)| &candidates[index])
+        .take(max_rows)
+        .collect()
 }
 
 /// Pieces used to build a retrieval query from the conversation window.
@@ -546,7 +612,11 @@ fn select_memories_with_embeddings(
         };
     }
 
-    let corpus: Vec<&str> = memories.iter().map(Memory::content).collect();
+    let memories: Vec<&Memory> = memories
+        .iter()
+        .filter(|memory| !is_recent_own_outgoing(memory, now, policy.exclude_own_outgoing_secs))
+        .collect();
+    let corpus: Vec<&str> = memories.iter().map(|memory| memory.content()).collect();
     let idf = IdfTable::from_documents(&corpus);
     let mut scored: Vec<ScoredMemory> = memories
         .iter()
@@ -1085,7 +1155,7 @@ pub fn eval_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{EventId, MemoryId};
+    use crate::identity::{ConversationId, EventId, MemoryId};
     use crate::memory::{MemoryDraft, MemoryKind, MemoryScope};
     use crate::perception::attention::AttentionDisposition;
     use crate::perception::event::EventPriority;
@@ -1805,5 +1875,73 @@ mod tests {
         // empty selected.take(k) using taken.max(1); document the contract:
         // injected-count is the regression metric that must drop.
         assert!(new_scores.injected < old_scores.injected);
+    }
+
+    fn conversation_memory(content: &str, seconds_ago: i64, tag: Option<&str>) -> Memory {
+        let mut draft = MemoryDraft::new(
+            MemoryScope::Conversation(ConversationId::from_uuid(Uuid::from_u128(9))),
+            MemoryKind::Conversation,
+            content,
+            Utc::now() - Duration::seconds(seconds_ago),
+        )
+        .expect("draft");
+        if let Some(tag) = tag {
+            draft = draft.with_tags([tag]).expect("tag");
+        }
+        Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("memory")
+    }
+
+    #[test]
+    fn own_recent_outgoing_is_excluded_from_conversation_recall() {
+        let policy = RetrievalPolicy::semantic_default();
+        let own = conversation_memory("芸汐: 你是雨斤呀", 8, Some(OWN_OUTGOING_TAG));
+        let correction = conversation_memory(
+            "[12:00:01] 群成员 QQ=1 群名片=\"不忻\" QQ昵称=\"雨斤\": 我叫不忻",
+            5,
+            None,
+        );
+        let pool = vec![own.clone(), correction.clone()];
+        let decision = select_memories(&pool, "不忻", Utc::now(), None, &HashMap::new(), &policy);
+        assert!(
+            decision
+                .candidates
+                .iter()
+                .all(|item| item.memory.id() != own.id()),
+            "her own just-sent reply must not re-enter recall: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .candidates
+                .iter()
+                .any(|item| item.memory.id() == correction.id()),
+            "the user's correction must remain recallable: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn ledger_rows_keep_above_cutoff_plus_top_n_and_honor_the_cap() {
+        let mut candidates = Vec::new();
+        for index in 0..40 {
+            let item = memory(&format!("candidate {index}"), 20, 1);
+            candidates.push(ScoredMemory {
+                memory: item,
+                source: RetrievalSource::Conversation,
+                combined: if index < 3 { 0.8 } else { 0.1 },
+                semantic: 0.0,
+                idf: 0.0,
+                recency: 0.0,
+                salience: 0.0,
+                participant: 0.0,
+            });
+        }
+        let kept = ledger_records_for_eval(&candidates, 0.35, 5, 8);
+        assert_eq!(kept.len(), 5, "top N=5 already covers the 3 above cutoff");
+        assert!(kept.iter().take(3).all(|item| item.combined >= 0.8));
+
+        let capped = ledger_records_for_eval(&candidates, 0.35, 40, 6);
+        assert_eq!(capped.len(), 6, "hard cap must bind");
+        assert_eq!(ledger_records_for_eval(&candidates, 0.35, 16, 48).len(), 16);
     }
 }
