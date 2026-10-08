@@ -620,7 +620,7 @@ mod tests {
                 .contains("未配置主模型密钥")
         );
         assert!(
-            missing.missing_api_key_message().contains("OAuth") == false,
+            !missing.missing_api_key_message().contains("OAuth"),
             "没有配置 OAuth provider 时不应凭空添加 OAuth 诊断"
         );
 
