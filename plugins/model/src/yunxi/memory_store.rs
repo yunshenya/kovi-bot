@@ -18,8 +18,8 @@ use uuid::Uuid;
 use yunxi_core::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_SUBJECT_BYTES, Memory, MemoryDraft,
     MemoryId, MemoryKind, MemoryQuery, MemoryScope, MemoryScopeKind, MemoryStore, MemoryStoreError,
-    MemoryStoreFuture, MindSource, RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, lexical_terms,
-    query_is_uninformative, select_memories,
+    MemoryStoreFuture, MindSource, RetrievalPolicy, SEMANTIC_RETRIEVAL_POLICY, discovery_terms,
+    lexical_terms, query_is_uninformative, select_memories,
 };
 
 /// 建表语句：**白名单与边界全部由 Core 拼出来**。
@@ -764,19 +764,12 @@ impl PostgresMemoryStore {
         // requested number here lets recency in SQL hide an older, more
         // relevant memory from the merged candidate set.
         let search_text = normalize_search_text(query_input.text());
-        // Semantic ranking does not use STRPOS: passing an empty lexical needle
-        // keeps the recency / importance windows, and embeddings still see the
-        // real query text below.
-        let lexical_text = if lexical_match {
-            search_text.clone()
-        } else {
-            String::new()
-        };
-        let search_terms = if lexical_match {
-            lexical_terms(&search_text)
-        } else {
-            Vec::new()
-        };
+        // Semantic ranking leaves the full-query needle empty so recency /
+        // importance stay windows (not STRPOS). Coverage still needs
+        // distinctive tokens — emptying `$5` too is why planted facts never
+        // entered the candidate pool. Use discovery terms, not CJK bigrams:
+        // bigrams of「差一点」include「一点」.
+        let (lexical_text, search_terms) = recall_lexical_probe(&search_text, lexical_match);
         let limits = candidate_limits(query_input.limit());
         let lexical_limit = i64::try_from(limits.lexical).unwrap_or(128);
         let total_limit = i64::try_from(limits.total).unwrap_or(384);
@@ -1277,6 +1270,20 @@ fn memory_candidate_limit(limit: usize) -> usize {
     limit.saturating_mul(4).clamp(1, 128)
 }
 
+/// Build the SQL lexical needle (`$4`) and term list (`$5`).
+///
+/// Kill-switch path: full query + CJK-bigram `lexical_terms` (old behaviour).
+/// Semantic path: empty needle so recency/importance stay windows, plus
+/// [`discovery_terms`] so the coverage branch can still surface an old,
+/// low-importance fact that shares a distinctive token with the query.
+fn recall_lexical_probe(search_text: &str, lexical_match: bool) -> (String, Vec<String>) {
+    if lexical_match {
+        (search_text.to_owned(), lexical_terms(search_text))
+    } else {
+        (String::new(), discovery_terms(search_text))
+    }
+}
+
 /// 候选预算：三条取数分支各自的上限，以及外层 `LIMIT`。
 ///
 /// # 为什么外层上限必须覆盖**最坏情况**的并集
@@ -1367,8 +1374,12 @@ const RECALL_CANDIDATES_SQL: &str = r#"
                     -- 召回 0/10，而它字面上同时包含查询的两个词）。
                     --
                     -- 这一支把相关性搬进 SQL：数命中几个查询词，按命中数取窗口。
-                    -- 词切分与 `lexical_terms` 共用同一份 `$5`，所以"什么算命中"
-                    -- 前后一致。
+                    -- `$5` 在 kill switch 上是 `lexical_terms`（含 CJK bigram），
+                    -- 在语义路径上是 `discovery_terms`（整段 CJK + 长 ASCII，
+                    -- 不含「差一点」→「一点」那种 bigram）。
+                    -- 空 `$4` 不再当成"全表都过"：语义路径会把针留空、把发现词
+                    -- 放进 `$5`，覆盖度支必须只收命中行，否则又旧又不重要的真值
+                    -- 会被新近/高重要度窗口挤掉（植入探针实测召回 0/10）。
                     SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
                     FROM yunxi_memories
                     WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
@@ -1376,8 +1387,7 @@ const RECALL_CANDIDATES_SQL: &str = r#"
                       AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
                       AND (NOT $10::boolean OR subject IS NOT NULL)
                       AND (
-                            $4 = ''
-                            OR STRPOS(LOWER(content), LOWER($4)) > 0
+                            cardinality($5::text[]) = 0
                             OR EXISTS (
                                 SELECT 1
                                 FROM UNNEST($5::TEXT[]) AS term
@@ -1697,7 +1707,7 @@ mod tests {
     use super::{
         LEXICAL_BRANCHES, PostgresMemoryStore, RECALL_CANDIDATES_SQL, RECALL_POLICY_VERSION,
         candidate_limits, keeps_under_capacity_cap, memory_candidate_limit, memory_rank,
-        rank_memories, recall_event, text_relevance, top_semantic_candidates,
+        rank_memories, recall_event, recall_lexical_probe, text_relevance, top_semantic_candidates,
     };
     use crate::yunxi::embedding::{EmbeddingClient, vector_to_bytes};
     use crate::yunxi::identity_store::PostgresIdentityStore;
@@ -3466,6 +3476,42 @@ mod tests {
         let top = top_semantic_candidates(scored, 2);
         assert_eq!(top[0].0, low, "同分时 id 小的在前");
         assert_eq!(top[1].0, high);
+    }
+
+    #[test]
+    fn semantic_discovery_keeps_topic_runs_and_drops_yidian_bigrams() {
+        let (needle, terms) = recall_lexical_probe("差一点", false);
+        assert!(
+            needle.is_empty(),
+            "semantic path must not STRPOS the full query as a match-all skip"
+        );
+        assert!(
+            terms.iter().any(|term| term == "差一点"),
+            "whole chatter run must still be discoverable: {terms:?}"
+        );
+        assert!(
+            !terms.iter().any(|term| term == "一点" || term == "差一"),
+            "semantic discovery must not emit the production bigrams: {terms:?}"
+        );
+
+        let (legacy_needle, legacy_terms) = recall_lexical_probe("差一点", true);
+        assert_eq!(legacy_needle, "差一点");
+        assert!(
+            legacy_terms.iter().any(|term| term == "一点"),
+            "kill switch keeps the old bigram path: {legacy_terms:?}"
+        );
+
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let query = format!("风铃草 {run}");
+        let (_, planted) = recall_lexical_probe(&query, false);
+        assert!(
+            planted.iter().any(|term| term == "风铃草"),
+            "planted topic must enter the coverage branch: {planted:?}"
+        );
+        assert!(
+            planted.iter().any(|term| term == run),
+            "run marker must enter the coverage branch: {planted:?}"
+        );
     }
 
     #[test]

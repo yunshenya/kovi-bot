@@ -27,7 +27,7 @@ use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 /// Policy version written to the recall ledger when semantic ranking is on.
-pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.2";
+pub const SEMANTIC_RETRIEVAL_POLICY: &str = "semantic-mmr@2026-10.3";
 /// Policy version of the lexicographic overlap ranker (kill-switch path).
 pub const LEGACY_RETRIEVAL_POLICY: &str = "fusion-lexicographic@2026-09.2";
 
@@ -36,6 +36,10 @@ pub const DEFAULT_RETRIEVAL_WINDOW_TURNS: usize = 6;
 
 const CJK_NGRAM: usize = 2;
 const ASCII_MIN_TOKEN: usize = 2;
+const DISCOVERY_ASCII_MIN: usize = 4;
+const DISCOVERY_CJK_MIN: usize = 2;
+const DISCOVERY_CJK_TRIGRAM: usize = 3;
+const DISCOVERY_MAX_TERMS: usize = 64;
 const FRESHNESS_HORIZON_DAYS: i64 = 365;
 
 /// Host-tunable retrieval knobs. `enabled = false` is the kill switch.
@@ -400,7 +404,7 @@ fn has_distinctive_ascii_token(value: &str) -> bool {
     for character in value.chars() {
         if character.is_ascii_alphanumeric() {
             run = run.saturating_add(1);
-            if run >= 4 {
+            if run >= DISCOVERY_ASCII_MIN {
                 return true;
             }
         } else {
@@ -408,6 +412,61 @@ fn has_distinctive_ascii_token(value: &str) -> bool {
         }
     }
     false
+}
+
+/// Distinctive tokens used to discover SQL candidates on the semantic path.
+///
+/// [`crate::mind::lexical_terms`] emits CJK bigrams. Bigrams of「差一点」
+/// include「一点」, which is the production incident. Discovery therefore
+/// keeps whole CJK runs (and trigrams of longer runs) plus ASCII tokens of
+/// length ≥ 4, never sliding bigrams of a short chatter query.
+#[must_use]
+pub fn discovery_terms(value: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk = Vec::new();
+    let flush_ascii = |buffer: &mut String, terms: &mut Vec<String>| {
+        if buffer.len() >= DISCOVERY_ASCII_MIN {
+            push_unique_discovery(terms, std::mem::take(buffer));
+        } else {
+            buffer.clear();
+        }
+    };
+    let flush_cjk = |buffer: &mut Vec<char>, terms: &mut Vec<String>| {
+        if buffer.len() >= DISCOVERY_CJK_MIN {
+            push_unique_discovery(terms, buffer.iter().collect());
+        }
+        if buffer.len() > DISCOVERY_CJK_TRIGRAM {
+            for window in buffer.windows(DISCOVERY_CJK_TRIGRAM) {
+                push_unique_discovery(terms, window.iter().collect());
+            }
+        }
+        buffer.clear();
+    };
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut terms);
+            ascii.push(character);
+        } else if is_cjk(character) {
+            flush_ascii(&mut ascii, &mut terms);
+            cjk.push(character);
+        } else {
+            flush_ascii(&mut ascii, &mut terms);
+            flush_cjk(&mut cjk, &mut terms);
+        }
+        if terms.len() >= DISCOVERY_MAX_TERMS {
+            return terms;
+        }
+    }
+    flush_ascii(&mut ascii, &mut terms);
+    flush_cjk(&mut cjk, &mut terms);
+    terms
+}
+
+fn push_unique_discovery(terms: &mut Vec<String>, term: String) {
+    if terms.len() < DISCOVERY_MAX_TERMS && !terms.contains(&term) {
+        terms.push(term);
+    }
 }
 
 /// Semantic (or IDF-fallback) selection with floor, budgets, and MMR.
@@ -1141,6 +1200,37 @@ mod tests {
     }
 
     #[test]
+    fn discovery_terms_keep_topic_runs_and_never_emit_yidian_from_chayidian() {
+        let yidian = discovery_terms("差一点");
+        assert!(
+            yidian.iter().any(|term| term == "差一点"),
+            "whole run must stay: {yidian:?}"
+        );
+        assert!(
+            !yidian.iter().any(|term| term == "一点" || term == "差一"),
+            "CJK bigrams of「差一点」are the production incident: {yidian:?}"
+        );
+
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let planted = discovery_terms(&format!("风铃草 {run}"));
+        assert!(
+            planted.iter().any(|term| term == "风铃草"),
+            "topic run must be a discovery term: {planted:?}"
+        );
+        assert!(
+            planted.iter().any(|term| term == run),
+            "long ASCII marker must be a discovery term: {planted:?}"
+        );
+
+        let jazz = discovery_terms("你还记得我喜欢爵士吗");
+        assert!(
+            jazz.iter()
+                .any(|term| "他喜欢爵士".contains(term.as_str()) && term.chars().count() >= 3),
+            "a long question must still discover a shorter jazz memory: {jazz:?}"
+        );
+    }
+
+    #[test]
     fn conversation_window_makes_a_short_reply_informative() {
         let speaker = PersonId::from_uuid(Uuid::from_u128(1));
         let event = |text: &str| CompactEvent {
@@ -1395,6 +1485,49 @@ mod tests {
             decision.selected.first().map(|item| item.memory.id()),
             Some(planted.id()),
             "planted topic must beat high-importance chatter: {}",
+            decision.format_trace()
+        );
+        assert!(
+            decision
+                .selected
+                .iter()
+                .all(|item| item.memory.content().contains("风铃草")),
+            "high-importance chatter must not fill the prompt: {}",
+            decision.format_trace()
+        );
+    }
+
+    #[test]
+    fn two_planted_paraphrases_of_one_topic_both_survive() {
+        let policy = RetrievalPolicy::semantic_default();
+        let run = "aa11bb22cc33dd44ee55ff6677889900";
+        let first = memory(&format!("风铃草偏好记录 {run} 第 0 条"), 20, 200);
+        let second = memory(&format!("风铃草偏好记录 {run} 第 1 条"), 20, 201);
+        let mut pool = vec![first.clone(), second.clone()];
+        for index in 0..12 {
+            pool.push(memory(
+                &format!("今天聊天记录 {run} 第 {index} 条 聊聊天气和吃饭"),
+                95,
+                1,
+            ));
+        }
+        let decision = select_memories(
+            &pool,
+            &format!("风铃草 {run}"),
+            Utc::now(),
+            None,
+            &HashMap::new(),
+            &policy,
+        );
+        let hits = decision
+            .selected
+            .iter()
+            .filter(|item| item.memory.content().contains("风铃草"))
+            .count();
+        assert_eq!(
+            hits,
+            2,
+            "two same-topic paraphrases must both survive hard-dedup: {}",
             decision.format_trace()
         );
         assert!(

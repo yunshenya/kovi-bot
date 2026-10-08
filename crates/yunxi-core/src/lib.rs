@@ -290,7 +290,7 @@ pub use memory::{
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
     MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, RetrievalDecision,
     RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
-    ScoredMemory, apply_injection_budget, eval_selection, form_retrieval_query,
+    ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
     legacy_select_memories, profile_lines, query_information, query_is_uninformative,
     remember_standing_requirement, select_memories, world_fact_draft,
 };

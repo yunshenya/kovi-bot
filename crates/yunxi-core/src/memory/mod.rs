@@ -26,7 +26,7 @@ pub use promotion::{
 pub use retrieval::{
     DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, RetrievalDecision,
     RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
-    ScoredMemory, apply_injection_budget, eval_selection, form_retrieval_query,
+    ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
     legacy_select_memories, query_information, query_is_uninformative, select_memories,
 };
 

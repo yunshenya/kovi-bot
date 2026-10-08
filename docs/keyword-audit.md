@@ -151,7 +151,7 @@
 
 | 文件:行 | 它在做什么 | 判定 | 拟替换 |
 |---|---|---|---|
-| `plugins/model/src/yunxi/memory_store.rs` STRPOS/trigram | 记忆召回 | memory-index | **phase 4**：默认排名改为 embedding cosine + IDF n-gram + MMR（`semantic-mmr@2026-10.2`）。STRPOS 只在 kill switch 上保留。见 [`memory-retrieval-quality.md`](memory-retrieval-quality.md) |
+| `plugins/model/src/yunxi/memory_store.rs` STRPOS/trigram | 记忆召回 | memory-index | **phase 4**：默认排名改为 embedding cosine + IDF n-gram + MMR（`semantic-mmr@2026-10.3`）。STRPOS 只在 kill switch 上保留；语义路径的覆盖度支用 `discovery_terms`（整段 CJK，不含「差一点」→「一点」）。见 [`memory-retrieval-quality.md`](memory-retrieval-quality.md) |
 | `plugins/model/src/yunxi/mind_store.rs` strpos | agenda 去重键搜索 | memory-index | 保留 |
 | `plugins/model/src/model/relevance.rs:27` CJK bigram | 群抽样主题重叠 | memory-index | 不是 `interjection_worthy` 的替身 |
 | `plugins/model/src/sticker_library.rs:643` | 表情名子串查找 | memory-index | 资产索引，保留 |
