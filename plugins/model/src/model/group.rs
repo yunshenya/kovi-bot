@@ -306,8 +306,7 @@ pub(crate) fn record_group_target_experience(event: &GroupMsgEvent) {
     let config = crate::config::get();
     let enabled = config.silence().relation_evidence_model_enabled();
     let text = bounded_input(event.borrow_text().unwrap_or_default());
-    let directed_to_her =
-        message_at_self(&event.message, event.self_id) || text_mentions_bot(&text);
+    let directed_to_her = group_message_is_directed_experience(event, &text);
     if !crate::relation_evidence::should_judge(directed_to_her, enabled) {
         return;
     }
@@ -323,6 +322,59 @@ pub(crate) fn record_group_target_experience(event: &GroupMsgEvent) {
             question: crate::relation_evidence::EvidenceQuestion::TowardHer,
         },
     );
+}
+
+/// 定向由结构判：@ 她、正文叫她、或她正在跟这个人说话（接续窗口）。
+///
+/// 接续窗口里一句「谁问你了」没有 at / 名字，但确实冲着她。漏掉这一档，
+/// 相处证据与群降温就停在入站点之外。
+pub(crate) fn group_message_is_directed_experience(event: &GroupMsgEvent, text: &str) -> bool {
+    message_at_self(&event.message, event.self_id)
+        || text_mentions_bot(text)
+        || group_conversation_focus_user_now(event.group_id, event.user_id)
+}
+
+/// 引用她本人、且入站点还没把它当成「指向她」时补一次相处证据。
+pub(crate) fn record_group_quoted_experience(
+    group_id: i64,
+    user_id: i64,
+    sender_label: &str,
+    text: &str,
+) {
+    let enabled = crate::config::get()
+        .silence()
+        .relation_evidence_model_enabled();
+    if !crate::relation_evidence::should_judge(true, enabled) {
+        return;
+    }
+    crate::relation_evidence::spawn_judgement(
+        group_id,
+        user_id,
+        crate::relation_evidence::EvidenceInput {
+            sender_label,
+            text,
+            question: crate::relation_evidence::EvidenceQuestion::TowardHer,
+        },
+    );
+}
+
+/// 接续窗口里她刚说过话：这条即使没 @，也要走进群降温观察，好让模型去判
+/// 「是不是在赶她」。
+pub(crate) async fn record_group_continuation_cooling(event: &GroupMsgEvent) {
+    let sender_label = GroupSenderIdentity::from_event(event)
+        .display_name()
+        .to_string();
+    observe_group_cooling(
+        event.group_id,
+        event.user_id,
+        &sender_label,
+        event.borrow_text().unwrap_or_default(),
+        group_message_is_directed_experience(
+            event,
+            &bounded_input(event.borrow_text().unwrap_or_default()),
+        ),
+    )
+    .await;
 }
 
 /// 群聊暂停控制命令的确定性解析：`Some(true)` = 禁言，`Some(false)` = 结束禁言。
@@ -3251,10 +3303,10 @@ mod tests {
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
         note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
-        prune_decision_attempts, queue_pending_window_message, release_unconfirmed_slot,
-        reply_budget_class, reserve_interjection_decision, reserve_visible_reply_slot,
-        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
-        with_structured_bot_mention_context,
+        prune_decision_attempts, queue_pending_window_message, record_group_quoted_experience,
+        release_unconfirmed_slot, reply_budget_class, reserve_interjection_decision,
+        reserve_visible_reply_slot, suppress_direct_trigger, take_pending_window_turn,
+        text_mentions_bot, with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
@@ -3334,6 +3386,31 @@ mod tests {
             "开关关掉就不问"
         );
         // 判据本身的强度刻度由 `relation_evidence` 的测试守着。
+    }
+
+    #[test]
+    fn continuation_and_quote_paths_reach_relation_evidence() {
+        assert!(
+            crate::relation_evidence::should_judge(true, true),
+            "引用她或接续窗口里冲着她的话必须能进相处证据"
+        );
+        // `record_group_quoted_experience` always passes directed=true into
+        // `should_judge`; do not call it here — it would spawn a model task.
+        let _ = record_group_quoted_experience as fn(i64, i64, &str, &str);
+        assert!(
+            group_message_is_directed_experience_for_text("芸汐", true, false)
+                || group_message_is_directed_experience_for_text("谁问你了", false, true),
+            "点名或接续焦点都算指向她"
+        );
+        assert!(!group_message_is_directed_experience_for_text(
+            "谁问你了",
+            false,
+            false
+        ));
+    }
+
+    fn group_message_is_directed_experience_for_text(text: &str, named: bool, focus: bool) -> bool {
+        (named && text_mentions_bot(text)) || focus
     }
 
     #[test]

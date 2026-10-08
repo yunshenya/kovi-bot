@@ -28,6 +28,18 @@ pub struct UnderstandingConfig {
     /// 调高的代价是单条任务多等一会儿：它是后台任务、不占回复延迟，任务数由消息到达
     /// 速率决定，所以这里只防"零"与"离谱值"，不设过窄的上界。
     core_owned_timeout_secs: u64,
+    /// 未点名回合的理解把握闸门。关掉则只走占位符与改判门槛，不再因
+    /// `understanding_confidence` 静默。
+    turn_confidence_gate_enabled: bool,
+    /// 未点名且模型自评理解把握低于此值时保持沉默（0..=1）。
+    min_understanding_confidence: f32,
+    /// 窗口里还有未看的图 / 未展开的转发时，未点名回合直接沉默。
+    /// 被点名的回合不受这条约束，可以自然追问。
+    uncaptioned_blocks_unaddressed: bool,
+    /// Core/Mind 提案沉默时，未点名改判必须带原因和置信。关掉则维持旧行为。
+    silence_override_gate_enabled: bool,
+    /// 未点名改判开口的最低置信（0..=1）。缺字段或低于此值就维持沉默。
+    silence_override_min_confidence: f32,
 }
 
 impl Default for UnderstandingConfig {
@@ -36,6 +48,11 @@ impl Default for UnderstandingConfig {
             // 默认开启：这是被 Core 接管"顺手关掉"的既有行为，不是新增开销。
             core_owned_enabled: true,
             core_owned_timeout_secs: DEFAULT_CORE_OWNED_TIMEOUT_SECS,
+            turn_confidence_gate_enabled: true,
+            min_understanding_confidence: DEFAULT_MIN_UNDERSTANDING_CONFIDENCE,
+            uncaptioned_blocks_unaddressed: true,
+            silence_override_gate_enabled: true,
+            silence_override_min_confidence: DEFAULT_SILENCE_OVERRIDE_MIN_CONFIDENCE,
         }
     }
 }
@@ -45,6 +62,10 @@ pub const DEFAULT_CORE_OWNED_TIMEOUT_SECS: u64 = 15;
 
 /// 上限：一小时。比这更长的等待已经不属于"后台补一次读数"，而是任务堆积。
 pub const MAX_CORE_OWNED_TIMEOUT_SECS: u64 = 3_600;
+/// 未点名自评把握的默认门槛：宁可少接一句，也不解析一张没看见的图。
+pub const DEFAULT_MIN_UNDERSTANDING_CONFIDENCE: f32 = 0.55;
+/// 未点名改判开口的默认门槛，高于理解门槛——推翻 Core 的沉默要更有把握。
+pub const DEFAULT_SILENCE_OVERRIDE_MIN_CONFIDENCE: f32 = 0.7;
 
 impl UnderstandingConfig {
     pub fn core_owned_enabled(&self) -> bool {
@@ -53,6 +74,42 @@ impl UnderstandingConfig {
 
     pub fn core_owned_timeout_secs(&self) -> u64 {
         self.core_owned_timeout_secs
+    }
+
+    pub fn turn_confidence_gate_enabled(&self) -> bool {
+        self.turn_confidence_gate_enabled
+    }
+
+    pub fn min_understanding_confidence(&self) -> f32 {
+        self.min_understanding_confidence
+    }
+
+    pub fn uncaptioned_blocks_unaddressed(&self) -> bool {
+        self.uncaptioned_blocks_unaddressed
+    }
+
+    pub fn silence_override_gate_enabled(&self) -> bool {
+        self.silence_override_gate_enabled
+    }
+
+    pub fn silence_override_min_confidence(&self) -> f32 {
+        self.silence_override_min_confidence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_turn_gates_for_test(
+        &mut self,
+        turn_confidence_gate_enabled: bool,
+        min_understanding_confidence: f32,
+        uncaptioned_blocks_unaddressed: bool,
+        silence_override_gate_enabled: bool,
+        silence_override_min_confidence: f32,
+    ) {
+        self.turn_confidence_gate_enabled = turn_confidence_gate_enabled;
+        self.min_understanding_confidence = min_understanding_confidence;
+        self.uncaptioned_blocks_unaddressed = uncaptioned_blocks_unaddressed;
+        self.silence_override_gate_enabled = silence_override_gate_enabled;
+        self.silence_override_min_confidence = silence_override_min_confidence;
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -64,6 +121,21 @@ impl UnderstandingConfig {
             self.core_owned_timeout_secs <= MAX_CORE_OWNED_TIMEOUT_SECS,
             "understanding.core_owned_timeout_secs 不应超过 {MAX_CORE_OWNED_TIMEOUT_SECS} 秒"
         );
+        for (name, value) in [
+            (
+                "min_understanding_confidence",
+                self.min_understanding_confidence,
+            ),
+            (
+                "silence_override_min_confidence",
+                self.silence_override_min_confidence,
+            ),
+        ] {
+            anyhow::ensure!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "understanding.{name} 必须在 0 到 1 之间"
+            );
+        }
         Ok(())
     }
 }
@@ -81,6 +153,30 @@ mod tests {
             UnderstandingConfig::default().core_owned_timeout_secs(),
             DEFAULT_CORE_OWNED_TIMEOUT_SECS
         );
+    }
+
+    /// 闸门默认开着，关掉就是杀开关。
+    #[test]
+    fn turn_gates_default_to_on_with_bounded_thresholds() {
+        let config = UnderstandingConfig::default();
+        assert!(config.turn_confidence_gate_enabled());
+        assert!(config.uncaptioned_blocks_unaddressed());
+        assert!(config.silence_override_gate_enabled());
+        assert!((config.min_understanding_confidence() - 0.55).abs() < f32::EPSILON);
+        assert!((config.silence_override_min_confidence() - 0.7).abs() < f32::EPSILON);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn turn_gate_thresholds_must_stay_in_unit_interval() {
+        let invalid = |min_understanding: f32, override_min: f32| {
+            let mut config = UnderstandingConfig::default();
+            config.set_turn_gates_for_test(true, min_understanding, true, true, override_min);
+            config.validate()
+        };
+        assert!(invalid(-0.1, 0.7).is_err());
+        assert!(invalid(0.55, 1.1).is_err());
+        assert!(invalid(0.0, 1.0).is_ok());
     }
 
     /// 0 秒必须被拒绝：那等于"每次理解都必然超时"，是个静默失效的配置。

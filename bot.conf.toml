@@ -312,6 +312,11 @@ natural_drift_check_secs = 1800
 # 那条相处证据判定同量级）。写成 false 即回到原状：那些回合不再更新情绪/兴趣/
 # 关系等级，相处证据只剩群聊那一路。
 core_owned_enabled = true
+turn_confidence_gate_enabled = true
+min_understanding_confidence = 0.55
+uncaptioned_blocks_unaddressed = true
+silence_override_gate_enabled = true
+silence_override_min_confidence = 0.7
 # 这次后台理解的预算（秒）。超时就放弃这一条的读数（只记一行 warn，不影响回复）。
 #
 # **按自己那台模型的延迟调**：它是"预算 vs 模型延迟"的取舍，而延迟在不同部署上差
@@ -429,6 +434,15 @@ provider = "intrinsic"
 mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
+captioning = "auto"
+captioning_lazy = true
+captioning_timeout_ms = 8000
+captioning_max_images = 4
+captioning_window_images = 8
+forward_expand_enabled = true
+forward_expand_timeout_ms = 1500
+forward_expand_max_nodes = 8
+forward_expand_max_chars = 800
 
 [admin]
 enabled = true

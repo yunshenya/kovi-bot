@@ -352,6 +352,16 @@ impl ModelConfig {
         edit(&mut self.group_interjection);
     }
 
+    /// **仅供测试**：就地改理解闸门那一节，避免 `install` 一份全新默认配置
+    /// 把并行用例的其它节一起换掉。
+    #[cfg(test)]
+    pub(crate) fn set_understanding_for_test<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut crate::config::UnderstandingConfig),
+    {
+        edit(&mut self.understanding);
+    }
+
     /// **仅供测试**：就地把 shadow 那一节的限额改掉。
     ///
     /// 为什么需要它，而不是让用例自己拼一份 TOML：拼出来的是一份**全新默认配置**

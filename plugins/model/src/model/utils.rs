@@ -3518,6 +3518,7 @@ fn append_unavailable_vision_note(messages: &mut [BotMemory]) {
             "这一轮没能看到图片内容（视觉分析暂时不可用）。不要猜图里是什么，\
              也不要假装看到过；**更不要在正文里说明自己看不清或没看到图**，\
              就按对方文字正常回应，像这条消息只有文字一样。\
+             未点名且看不懂对方在接什么（例如历史里有未查看的图）时，不要开口。\
              只有对方明确问起图片里是什么时，才如实说这次没能看到。",
         );
         message.content.push_str("\n</图片分析>");
@@ -5372,6 +5373,11 @@ mod tests {
         assert!(
             last_user.content.contains("就按对方文字正常回应"),
             "出路是照文字接，不是承认自己没看到：{}",
+            last_user.content
+        );
+        assert!(
+            last_user.content.contains("未点名且看不懂对方在接什么"),
+            "未点名缺上下文必须偏向不开口：{}",
             last_user.content
         );
         assert!(

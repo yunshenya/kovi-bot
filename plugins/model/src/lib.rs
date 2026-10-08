@@ -17,10 +17,10 @@
 use crate::model::coalesce::{MessageCoalescer, MessagePart};
 use crate::model::{
     ConversationCoordinator, group_message_event_after_ingress,
-    private_message_event_after_ingress, recall_notice_event, record_group_message_observation,
-    record_group_target_experience, record_private_target_experience,
-    should_suppress_core_group_message, suppress_repeat_direct_trigger, sweep_group_window_queues,
-    sweep_private_window_queues,
+    private_message_event_after_ingress, recall_notice_event, record_group_continuation_cooling,
+    record_group_message_observation, record_group_target_experience,
+    record_private_target_experience, should_suppress_core_group_message,
+    suppress_repeat_direct_trigger, sweep_group_window_queues, sweep_private_window_queues,
 };
 use kovi::PluginBuilder;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,7 @@ mod episode;
 mod feeling;
 mod image_security;
 mod interjection_modulation;
+mod media_context;
 mod model;
 mod open_thread;
 mod own_promise;
@@ -388,7 +389,12 @@ async fn queue_group_continuation(
 ) {
     let group_id = event.group_id;
     let user_id = event.user_id;
-    let text = event.borrow_text().unwrap_or_default().trim().to_owned();
+    let text = crate::media_context::compose_inbound_text(
+        event.borrow_text().unwrap_or_default(),
+        &event.message,
+    )
+    .trim()
+    .to_owned();
     let sender_names = yunxi::memory_writeback::SenderNames::from_raw(
         event.sender.card.as_deref(),
         event.sender.nickname.as_deref(),
@@ -711,7 +717,7 @@ async fn main() {
                             event.sender.card.as_deref(),
                             event.sender.nickname.as_deref(),
                         ),
-                        raw,
+                        &crate::media_context::compose_inbound_text(raw, &event.message),
                     );
                 }
             }
@@ -772,6 +778,7 @@ async fn main() {
                 && crate::model::group_conversation_focus_user_now(group_id, event.user_id)
                 && crate::yunxi::bridge::group_message_is_plain_continuation(&event)
             {
+                record_group_continuation_cooling(&event).await;
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }

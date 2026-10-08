@@ -11,6 +11,24 @@ pub struct VisionConfig {
     mcp_tool: String,
     /// 视觉 Provider 单次调用超时秒数。
     timeout_secs: u64,
+    /// 近期窗口配图：`auto` = 仅在配了视觉能力时启用；`always` / `never` 强制。
+    captioning: String,
+    /// 默认懒配图：只在这一轮已经走到开口候选时才看图，省调用。
+    captioning_lazy: bool,
+    /// 单张配图超时（毫秒）。超时 fail-soft，历史里留下 `[图片，未查看]`。
+    captioning_timeout_ms: u64,
+    /// 一次开口候选最多配几张近期的图。
+    captioning_max_images: u32,
+    /// 近期窗口最多保留多少条入站图，供懒配图使用。
+    captioning_window_images: u32,
+    /// 是否用 OneBot `get_forward_msg` 展开转发。关掉则只留 `[转发消息]`。
+    forward_expand_enabled: bool,
+    /// 展开转发的超时（毫秒）。超时 fail-soft。
+    forward_expand_timeout_ms: u64,
+    /// 转发展开最多保留几条节点。
+    forward_expand_max_nodes: u32,
+    /// 转发展开写入历史的最长字符。
+    forward_expand_max_chars: u32,
 }
 
 impl VisionConfig {
@@ -34,6 +52,54 @@ impl VisionConfig {
 
     pub fn timeout_secs(&self) -> u64 {
         self.timeout_secs
+    }
+
+    pub fn captioning(&self) -> &str {
+        &self.captioning
+    }
+
+    pub fn captioning_lazy(&self) -> bool {
+        self.captioning_lazy
+    }
+
+    pub fn captioning_timeout_ms(&self) -> u64 {
+        self.captioning_timeout_ms
+    }
+
+    pub fn captioning_max_images(&self) -> u32 {
+        self.captioning_max_images
+    }
+
+    pub fn captioning_window_images(&self) -> u32 {
+        self.captioning_window_images
+    }
+
+    pub fn forward_expand_enabled(&self) -> bool {
+        self.forward_expand_enabled
+    }
+
+    pub fn forward_expand_timeout_ms(&self) -> u64 {
+        self.forward_expand_timeout_ms
+    }
+
+    pub fn forward_expand_max_nodes(&self) -> u32 {
+        self.forward_expand_max_nodes
+    }
+
+    pub fn forward_expand_max_chars(&self) -> u32 {
+        self.forward_expand_max_chars
+    }
+
+    /// Mode check only. `auto` still needs a vision-capable profile; that
+    /// capability is decided at the speak-candidate call site.
+    pub fn captioning_enabled_effective(&self) -> bool {
+        if self.disabled() {
+            return false;
+        }
+        !matches!(
+            self.captioning.as_str(),
+            "never" | "off" | "disabled" | "false"
+        )
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -63,6 +129,44 @@ impl VisionConfig {
                 "vision.provider = mcp 时必须配置 vision.mcp_server"
             ));
         }
+        if !matches!(
+            self.captioning.as_str(),
+            "auto" | "always" | "never" | "on" | "off" | "true" | "false" | "disabled"
+        ) {
+            return Err(anyhow::anyhow!(
+                "vision.captioning 必须是 auto、always 或 never"
+            ));
+        }
+        if self.captioning_timeout_ms == 0 || self.captioning_timeout_ms > 60_000 {
+            return Err(anyhow::anyhow!(
+                "vision.captioning_timeout_ms 必须在 1 到 60000 毫秒之间"
+            ));
+        }
+        if !(1..=8).contains(&self.captioning_max_images) {
+            return Err(anyhow::anyhow!(
+                "vision.captioning_max_images 必须在 1 到 8 之间"
+            ));
+        }
+        if !(1..=32).contains(&self.captioning_window_images) {
+            return Err(anyhow::anyhow!(
+                "vision.captioning_window_images 必须在 1 到 32 之间"
+            ));
+        }
+        if self.forward_expand_timeout_ms == 0 || self.forward_expand_timeout_ms > 15_000 {
+            return Err(anyhow::anyhow!(
+                "vision.forward_expand_timeout_ms 必须在 1 到 15000 毫秒之间"
+            ));
+        }
+        if !(1..=16).contains(&self.forward_expand_max_nodes) {
+            return Err(anyhow::anyhow!(
+                "vision.forward_expand_max_nodes 必须在 1 到 16 之间"
+            ));
+        }
+        if !(32..=4_000).contains(&self.forward_expand_max_chars) {
+            return Err(anyhow::anyhow!(
+                "vision.forward_expand_max_chars 必须在 32 到 4000 之间"
+            ));
+        }
         Ok(())
     }
 }
@@ -81,6 +185,15 @@ impl Default for VisionConfig {
             mcp_server: String::new(),
             mcp_tool: "analyze_image".to_string(),
             timeout_secs: 60,
+            captioning: "auto".to_string(),
+            captioning_lazy: true,
+            captioning_timeout_ms: 8_000,
+            captioning_max_images: 4,
+            captioning_window_images: 8,
+            forward_expand_enabled: true,
+            forward_expand_timeout_ms: 1_500,
+            forward_expand_max_nodes: 8,
+            forward_expand_max_chars: 800,
         }
     }
 }
@@ -104,6 +217,24 @@ mod tests {
             ..VisionConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn captioning_defaults_are_lazy_auto_with_kill_switch() {
+        let config = VisionConfig::default();
+        assert_eq!(config.captioning(), "auto");
+        assert!(config.captioning_lazy());
+        assert_eq!(config.captioning_timeout_ms(), 8_000);
+        assert_eq!(config.captioning_max_images(), 4);
+        assert!(config.forward_expand_enabled());
+        assert!(config.captioning_enabled_effective());
+        assert!(config.validate().is_ok());
+
+        let disabled = VisionConfig {
+            captioning: "never".to_string(),
+            ..VisionConfig::default()
+        };
+        assert!(!disabled.captioning_enabled_effective());
     }
 
     #[test]
