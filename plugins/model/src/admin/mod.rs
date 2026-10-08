@@ -20,7 +20,7 @@ mod config_api;
 mod corpus_api;
 mod memory_api;
 mod model_api;
-mod model_profiles;
+pub(crate) mod model_profiles;
 mod oauth_api;
 mod status_api;
 mod task_api;

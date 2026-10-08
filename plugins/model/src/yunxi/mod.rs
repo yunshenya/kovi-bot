@@ -2049,10 +2049,15 @@ pub(crate) async fn record_turn_replay(
     // 由事件 id 交接过来（见 `decision_shadow_log`）。取不到就是**没有读数**，
     // 不是"没问过"——两列的空值语义在 `replay_store::COLUMN_MIGRATIONS` 里写着。
     let shadow = decision_shadow_log::take(event_id);
+    let mut replay = replay.clone();
+    if let Some(reason) = crate::media_context::take_gate_reason(event_id) {
+        replay.decision_source = Some("understanding_gate".to_owned());
+        replay.decision_reason = Some(reason);
+    }
     replay_store::append(
         pool,
         chrono::Utc::now(),
-        replay,
+        &replay,
         shadow,
         Some(event_id.into_uuid()),
     )

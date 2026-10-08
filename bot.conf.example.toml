@@ -581,6 +581,16 @@ natural_drift_check_secs = 1800
 # 那条相处证据判定同量级）。写成 false 即回到原状：那些回合不再更新情绪/兴趣/
 # 关系等级，相处证据只剩群聊那一路。
 core_owned_enabled = true
+# 未点名回合的理解把握闸门。关掉则只走占位符与改判门槛。
+turn_confidence_gate_enabled = true
+# 未点名且模型自评理解把握低于此值时保持沉默（0..=1）。
+min_understanding_confidence = 0.55
+# 窗口里还有未看的图 / 未展开的转发时，未点名回合直接沉默。
+uncaptioned_blocks_unaddressed = true
+# Core/Mind 提案沉默时，未点名改判必须带原因和置信。关掉则维持旧行为。
+silence_override_gate_enabled = true
+# 未点名改判开口的最低置信（0..=1）。
+silence_override_min_confidence = 0.7
 
 [topic]
 recent_topic_cooldown_secs = 604800
@@ -686,6 +696,30 @@ provider = "disabled"
 mcp_server = ""
 mcp_tool = "analyze_image"
 timeout_secs = 120
+# 近期窗口配图。auto = 配得上端点时启用；always / never 强制。
+# 端点（captioning_profile）：
+#   auto = 优先复用 [server_config] 的 DeepSeek 地址与同一把 key（不把主回复
+#          改成原生视觉；supports_vision 可以继续是 false）；
+#          否则 VISION_API_URL，再否则 intrinsic。
+#   host = 强制走 [server_config]（生产 DeepSeek 就写这个或留 auto）
+#   builtin / intrinsic / 档案 id（runtime/model_profiles.toml）
+# 观察到图就在后台配，回复路径不等待；没配完仍是 [图片，未查看] 并走把握闸门。
+captioning = "auto"
+captioning_profile = "auto"
+captioning_lazy = false
+captioning_timeout_ms = 20000
+captioning_daily_cap = 200
+captioning_rate_per_minute = 8
+captioning_queue_size = 16
+captioning_max_images = 4
+captioning_window_images = 8
+captioning_max_chars = 80
+captioning_max_pixels = 1000000
+# 用 OneBot get_forward_msg 展开转发；超时 fail-soft 只留 [转发消息]。
+forward_expand_enabled = true
+forward_expand_timeout_ms = 1500
+forward_expand_max_nodes = 8
+forward_expand_max_chars = 800
 
 # 世界传感器：让核心了解你真实世界的持久事实。默认开启（代码默认值）；
 # 未配置 [[world_sensors.sensors]] 时，默认内置一个检查本服务健康度的

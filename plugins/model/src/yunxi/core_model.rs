@@ -154,7 +154,7 @@ const CORE_GROUP_MEMBERS_INSTRUCTION: &str = "Core 群成员上下文：随后�
 const CORE_GROUP_MEMBERS_PREFIX: &str = "Core group membership (untrusted JSON):\n";
 const CORE_MEMORY_CONTEXT_PREFIX: &str = "Core memory context:\n";
 /// Expression 与 Model 的一轮有界反馈协议。
-const CORE_EXPRESSION_PROPOSAL_INSTRUCTION: &str = "Core 的表达提案：下面给出 Core 对「开口 / 等待 / 沉默」的候选、约束级别，以及真要表达时必须满足的约束。你可以接受候选：对等待或沉默返回空白计划；也可以基于完整上下文请求一次改判：正常产出回复或动作计划。不要复述内部协议，也不要为了凑约束硬加内容。权限、目标、限频、预算与仲裁仍由 Core 最终裁决，不能绕过。";
+const CORE_EXPRESSION_PROPOSAL_INSTRUCTION: &str = "Core 的表达提案：下面给出 Core 对「开口 / 等待 / 沉默」的候选、约束级别，以及真要表达时必须满足的约束。你可以接受候选：对等待或沉默返回空白计划；也可以基于完整上下文请求一次改判：正常产出回复或动作计划。未点名且候选是沉默时，改判必须在同一段 [[INTERACTION_CUES]] 里给出 reconsideration_reason 和 reconsideration_confidence（0~1）；缺其中任一或置信不够，宿主维持沉默。不要复述内部协议，也不要为了凑约束硬加内容。权限、目标、限频、预算与仲裁仍由 Core 最终裁决，不能绕过。";
 const CORE_EXPRESSION_PROPOSAL_PREFIX: &str = "Core expression proposal:\n";
 /// 这个人**自己提出的长期要求**（称呼、边界、禁止事项）。
 ///
@@ -447,8 +447,8 @@ pub(super) const SING_TEMPLATES_PREFIX: &str = "可用旋律模板：";
 /// `deny_unknown_fields`，多一个键整块作废（连同一块里的情绪线索一起丢）。
 const CORE_MIND_CANDIDATES_INSTRUCTION: &str = "想留下看法、偏好、兴趣或疑问时，在正文最前面加一段（没有就省略，别硬凑）：[[INTERACTION_CUES]]{\"mind_candidates\":{\"belief\":{\"proposition\":\"看法\",\"confidence_delta_milli\":120},\"preference\":{\"subject\":\"在意的\",\"valence_delta_milli\":60},\"interest\":{\"topic\":\"话题\",\"novelty_milli\":500},\"open_question\":\"没弄明白的疑问\",\"curiosity\":\"想多知道的\"}}[[/INTERACTION_CUES]]——键名不能改也不能加，多写整块作废；投递标记写在这段后。";
 /// 接续回合的可见回复契约：可以回，也可以不回；只有具体的新内容值得占一条消息。
-pub(crate) const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。";
-const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。";
+pub(crate) const CORE_CONTINUATION_TURN_INSTRUCTION: &str = "Core 群聊接续：这一轮没有点名你，是刚才跟你说话的那个人在接着往下说。先判断这句话里有没有具体的、值得回应的东西：有（问题、请求、新信息、情绪需要接住）就正常回一条；只是“好的”“嗯”“收到”“哈哈”这类收尾，或者你已经答过的事，就留空——留空就是保持沉默，宿主不会因此认为你掉线，也不会追问你为什么不说话。不要为了显得在线而回一句“嗯嗯”“好呀”，那比沉默更像机器。要不要继续、继续说几句，由你判断：有新东西就说，没有就停，没有句数限制。对方丢梗图、截图或一句短反应时，像群友一样接，不要分析那句话“是在说什么”。";
+const CORE_AMBIENT_TURN_INSTRUCTION: &str = "Core 群聊注意力：本轮没有直接点名芸汐，只是一次低频候选接话机会。只有确实能增加信息、接住情绪、表达真实反应或自然推进公共话题时，才直接写一条像群友接话的短消息；没有具体价值时保持空白。不要解释沉默，也不要为了证明在线而写‘嗯’‘收到’等占位话。接话时语气温柔、有分寸，不调侃别人的短处，不阴阳怪气。遇到梗图、截图、表情包或一句短反应词时，像群友一样自然接一下；不要复述或分析对方那句话“是在说什么”。历史或本轮出现「[图片，未查看]」「[转发消息]」这类占位时，说明你还没看见那条内容：未点名就留空，不要靠猜。开口前可在正文最前面写 [[INTERACTION_CUES]]{\"understanding_confidence\":0.0,\"context_missing\":false}[[/INTERACTION_CUES]]（把握 0~1；缺图/转发等上下文时 context_missing 为 true）。没把握就留空。";
 /// 语音选项只在本机 TTS 真的可用时下发：模型不该以为自己有一个当下用不了的
 /// 出口（提示词里说能发、投递时静默退化成文字，是最难查的那种不一致）。
 /// 唱歌选项：只在歌声服务可用时下发，并把可用旋律模板一起列出来。
@@ -1169,6 +1169,19 @@ fn intrinsic_prompt_with_batch_and_count(
 ///
 /// 形状（有哪几行、每行多长）由 Core 的 `ExpressionProposal::render_lines` 定，这里只
 /// 加自己的措辞——与档案、记忆那几段同一条分工。
+fn overlay_cached_captions(conversation_id: ConversationId, dialogue: &mut [BotMemory]) {
+    let attachments = crate::media_context::recent_image_attachments(conversation_id);
+    crate::image_caption::schedule_if_lazy(conversation_id, &attachments);
+    let mut texts: Vec<String> = dialogue
+        .iter()
+        .map(|message| message.content.clone())
+        .collect();
+    crate::media_context::apply_ready_captions(conversation_id, &mut texts);
+    for (message, text) in dialogue.iter_mut().zip(texts) {
+        message.content = text;
+    }
+}
+
 fn expression_proposal_messages(
     proposal: &yunxi_core::ExpressionProposal,
 ) -> Option<[BotMemory; 2]> {
@@ -1546,6 +1559,32 @@ struct CoreInteractionCues {
     tool_notification_policy: Option<ToolNotificationPolicy>,
     #[serde(default)]
     conversation_directive: Option<ConversationTurnDirective>,
+    #[serde(default)]
+    understanding_confidence: Option<f32>,
+    #[serde(default)]
+    context_missing: Option<bool>,
+    #[serde(default)]
+    reconsideration_reason: Option<String>,
+    #[serde(default)]
+    reconsideration_confidence: Option<f32>,
+}
+
+impl CoreInteractionCues {
+    fn turn_assessment(&self) -> crate::media_context::TurnAssessment {
+        crate::media_context::TurnAssessment::from_parts(
+            self.understanding_confidence,
+            self.context_missing,
+            self.reconsideration_reason.clone(),
+            self.reconsideration_confidence,
+        )
+    }
+
+    fn has_turn_assessment(&self) -> bool {
+        self.understanding_confidence.is_some()
+            || self.context_missing.is_some()
+            || self.reconsideration_reason.is_some()
+            || self.reconsideration_confidence.is_some()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1621,6 +1660,7 @@ struct ParsedCoreResponse {
     mind_candidates: MindCandidates,
     tool_notification_policy: ToolNotificationPolicy,
     conversation_directive: Option<ConversationTurnDirective>,
+    turn_assessment: crate::media_context::TurnAssessment,
 }
 
 enum CoreDirectRepair {
@@ -1698,6 +1738,7 @@ fn parse_core_response(content: &str) -> ParsedCoreResponse {
             }
             _ => InteractionCues::default(),
         };
+        let turn_assessment = wire.turn_assessment();
         return ParsedCoreResponse {
             content: remainder.trim_start().to_owned(),
             interaction_cues,
@@ -1706,6 +1747,7 @@ fn parse_core_response(content: &str) -> ParsedCoreResponse {
             mind_candidates: parse_mind_candidates(wire.mind_candidates),
             tool_notification_policy: wire.tool_notification_policy.unwrap_or_default(),
             conversation_directive: wire.conversation_directive,
+            turn_assessment,
         };
     }
 
@@ -1717,6 +1759,7 @@ fn parse_core_response(content: &str) -> ParsedCoreResponse {
         mind_candidates: MindCandidates::default(),
         tool_notification_policy: ToolNotificationPolicy::Final,
         conversation_directive: None,
+        turn_assessment: crate::media_context::TurnAssessment::default(),
     }
 }
 
@@ -1734,6 +1777,7 @@ fn parse_plain_core_response(content: &str) -> ParsedCoreResponse {
         mind_candidates: MindCandidates::default(),
         tool_notification_policy: ToolNotificationPolicy::Final,
         conversation_directive: None,
+        turn_assessment: crate::media_context::TurnAssessment::default(),
     }
 }
 
@@ -1743,8 +1787,9 @@ fn parse_plain_core_response(content: &str) -> ParsedCoreResponse {
 /// admission state.
 fn parse_plain_core_response_with_mind_candidates(content: &str) -> ParsedCoreResponse {
     if let Some((wire, remainder)) = parse_leading_interaction_cues(content)
-        && wire.mind_candidates.is_some()
+        && (wire.mind_candidates.is_some() || wire.has_turn_assessment())
     {
+        let turn_assessment = wire.turn_assessment();
         return ParsedCoreResponse {
             content: remainder.trim_start().to_owned(),
             interaction_cues: InteractionCues::default(),
@@ -1753,6 +1798,7 @@ fn parse_plain_core_response_with_mind_candidates(content: &str) -> ParsedCoreRe
             mind_candidates: parse_mind_candidates(wire.mind_candidates),
             tool_notification_policy: ToolNotificationPolicy::Final,
             conversation_directive: None,
+            turn_assessment,
         };
     }
     parse_plain_core_response(content)
@@ -5201,6 +5247,7 @@ impl KoviModelBackend {
             None
         };
 
+        crate::image_caption::install_bot(Arc::clone(&bot));
         Arc::new(Self {
             bot,
             identities,
@@ -8109,6 +8156,9 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 (Vec::new(), None)
             };
+            if let Some(conversation_id) = input.event.scope().conversation_id() {
+                overlay_cached_captions(conversation_id, &mut dialogue);
+            }
             // A failed vision lookup must not suppress an ordinary text+image turn.
             // The explicit image path still receives the bounded failure sentence below.
             let degrade_vision_to_text =
@@ -8538,6 +8588,13 @@ impl ModelBackend for KoviModelBackend {
                 crate::metrics::record_named("core_turn_tail_blocks", tail);
             }
             crate::metrics::record_named("core_turn_turns", 1);
+            let unaddressed_context_missing = if ambient_group_turn {
+                let history_texts: Vec<&str> =
+                    dialogue.iter().map(|item| item.content.as_str()).collect();
+                crate::media_context::context_looks_missing(&history_texts)
+            } else {
+                false
+            };
             let assembled = assemble_core_messages(
                 crate::config::get().prompt().persona(),
                 dialogue,
@@ -9121,6 +9178,7 @@ impl ModelBackend for KoviModelBackend {
                     mind_candidates: MindCandidates::default(),
                     tool_notification_policy: ToolNotificationPolicy::Final,
                     conversation_directive: None,
+                    turn_assessment: crate::media_context::TurnAssessment::default(),
                 }
             } else if structured_tool_output {
                 parse_core_response(&response_content)
@@ -9895,6 +9953,38 @@ impl ModelBackend for KoviModelBackend {
                             .unwrap_or_else(|| autonomous_no_candidate_directive(input)),
                     )
                 };
+            }
+            if ambient_group_turn && core_plan_has_visible_text(&plan) {
+                let proposed_silence = input.expression_proposal.as_ref().is_some_and(|proposal| {
+                    matches!(
+                        proposal.decision(),
+                        yunxi_core::ExpressionDecision::Silence(_)
+                            | yunxi_core::ExpressionDecision::Wait(_)
+                    )
+                });
+                if let Some(reason) = crate::media_context::unaddressed_silence_reason(
+                    true,
+                    unaddressed_context_missing,
+                    &parsed_response.turn_assessment,
+                    proposed_silence,
+                    true,
+                ) {
+                    kovi::log::info!(
+                        "Yunxi Core unaddressed silence gate: event_id={} conversation_id={} reason={} action=silent",
+                        input.event.id(),
+                        conversation_id_for_log(input),
+                        reason.as_replay_reason(),
+                    );
+                    crate::media_context::remember_gate_reason(
+                        input.event.id(),
+                        reason.as_replay_reason(),
+                    );
+                    crate::model::finish(ticket).await;
+                    return Ok(silent_with_interaction_cues(
+                        input,
+                        parsed_response.interaction_cues,
+                    ));
+                }
             }
             if !core_plan_has_visible_text(&plan) {
                 crate::model::finish(ticket).await;
@@ -10843,9 +10933,9 @@ mod tests {
         CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION,
         CORE_DIRECT_CONTINUATION_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
         CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION, CORE_EPISODE_CONTEXT_PREFIX,
-        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_FEELING_CONTEXT_PREFIX,
-        CORE_GROUP_CONTINUATION_INSTRUCTION, CORE_GROUP_HISTORY_INSTRUCTION,
-        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
+        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_EXPRESSION_PROPOSAL_INSTRUCTION,
+        CORE_FEELING_CONTEXT_PREFIX, CORE_GROUP_CONTINUATION_INSTRUCTION,
+        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
         CORE_GROUP_WINDOW_KEEP_MESSAGES, CORE_MEMORY_CONTEXT_PREFIX,
         CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
         CORE_OPEN_THREAD_CONTEXT_PREFIX, CORE_OWN_PROMISE_CONTEXT_PREFIX,
@@ -11683,6 +11773,21 @@ mod tests {
         );
         assert!(without_mind.content.contains("stop_requested"));
         assert!(!without_mind.stop_requested);
+
+        let assessed = parse_plain_core_response_with_mind_candidates(
+            r#"[[INTERACTION_CUES]]{"understanding_confidence":0.2,"context_missing":true,"reconsideration_reason":"想接梗","reconsideration_confidence":0.4}[[/INTERACTION_CUES]]差一点"#,
+        );
+        assert_eq!(assessed.content, "差一点");
+        assert_eq!(assessed.turn_assessment.understanding_confidence, Some(0.2));
+        assert_eq!(assessed.turn_assessment.context_missing, Some(true));
+        assert_eq!(
+            assessed.turn_assessment.reconsideration_reason.as_deref(),
+            Some("想接梗")
+        );
+        assert_eq!(
+            assessed.turn_assessment.reconsideration_confidence,
+            Some(0.4)
+        );
     }
 
     /// 宿主声明的知觉种类：该不该产出一条可见回复，只由声明决定。
@@ -12256,6 +12361,10 @@ mod tests {
         assert!(
             rendered.contains("请求一次改判"),
             "模型要能反馈改判：{rendered}"
+        );
+        assert!(
+            rendered.contains("reconsideration_confidence"),
+            "未点名改判必须带置信：{rendered}"
         );
         assert!(
             rendered.contains("Core 最终裁决"),
@@ -12974,6 +13083,13 @@ mod tests {
         ] {
             assert!(other.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
         }
+        assert!(
+            CORE_AMBIENT_TURN_INSTRUCTION.contains("不要复述或分析"),
+            "未点名接话必须教她接梗而不是分析句子：{}",
+            CORE_AMBIENT_TURN_INSTRUCTION
+        );
+        assert!(CORE_AMBIENT_TURN_INSTRUCTION.contains("understanding_confidence"));
+        assert!(CORE_EXPRESSION_PROPOSAL_INSTRUCTION.contains("reconsideration_confidence"));
     }
 
     #[test]

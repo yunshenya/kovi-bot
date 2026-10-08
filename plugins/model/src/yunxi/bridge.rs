@@ -2277,6 +2277,7 @@ impl CoreBridge {
         else {
             return EnqueueOutcome::SkippedInvalid;
         };
+        message.text = expand_inbound_forwards(message.text, event).await;
         message.incoming_admission = Some(incoming_admission);
         message.sender_is_admin = sender_is_admin;
         self.send_reliably(message).await
@@ -3235,7 +3236,10 @@ impl InboundMessage {
         if event.user_id == event.self_id {
             return None;
         }
-        let text = bounded_text(event.borrow_text().unwrap_or_default());
+        let text = bounded_text(&crate::media_context::compose_inbound_text(
+            event.borrow_text().unwrap_or_default(),
+            &event.message,
+        ));
         // QQ 的系统通知不是谁说的话：NapCat 会把"某人回复了你的消息："这类 UI 文案
         // 当成普通群消息送进来，而它附会的"发送者"还对不上（同一条通知四分钟内以两个
         // 不同成员的身份出现，正文里写的又是第三个昵称）。一旦放进去，焦点判定就会
@@ -3301,7 +3305,10 @@ impl InboundMessage {
         if event.user_id == event.self_id {
             return None;
         }
-        let text = bounded_text(event.borrow_text().unwrap_or_default());
+        let text = bounded_text(&crate::media_context::compose_inbound_text(
+            event.borrow_text().unwrap_or_default(),
+            &event.message,
+        ));
         let attachments = normalize_attachments(&event.message);
         let vision_attachments = crate::vision::extract_image_attachments(&event.message);
         Some(Self {
@@ -5336,6 +5343,18 @@ async fn resolve_and_submit_inner(
         });
     let recent_agent_reply =
         resolve_recent_agent_reply(message, conversation_id, reply_reference, message_store).await;
+    if recent_agent_reply
+        && !message.addressed_to_agent
+        && !message.continuation_to_agent
+        && let ConversationAddress::Group { group_id } = message.address
+    {
+        crate::model::record_group_quoted_experience(
+            group_id,
+            message.sender_user_id,
+            &message.sender_names.display(),
+            &message.text,
+        );
+    }
     // 点名结论直接来自 `addressed_to_agent`：**点名就是点名**。
     //
     // 这里曾经有一道"按关系概率决定这一轮回不回"的闸门（`apply_addressed_reply_gate`
@@ -5428,6 +5447,7 @@ async fn resolve_and_submit_inner(
     // Persist the external reference before admitting the event. The runtime
     // may process a high-priority message immediately and a reply action must
     // be able to resolve its Core MessageId without racing this write.
+    crate::media_context::remember_images(conversation_id, &message.vision_attachments);
     if let Some(external_message_id) = message.external_message_id
         && let Some(message_store) = message_store
         && let Err(error) = message_store
@@ -5848,6 +5868,49 @@ fn bounded_text(value: &str) -> String {
     bounded
 }
 
+async fn expand_inbound_forwards(text: String, event: &GroupMsgEvent) -> String {
+    let config = crate::config::get();
+    let vision = config.vision();
+    if !vision.forward_expand_enabled() {
+        return text;
+    }
+    let ids = crate::media_context::forward_ids(&event.message);
+    if ids.is_empty() {
+        return text;
+    }
+    crate::media_context::expand_forwards_in_text(
+        &text,
+        &ids,
+        vision.forward_expand_timeout_ms(),
+        vision.forward_expand_max_nodes() as usize,
+        vision.forward_expand_max_chars() as usize,
+        |id| fetch_forward_msg(&event.api_tx, id),
+    )
+    .await
+}
+
+async fn fetch_forward_msg(
+    api_tx: &mpsc::Sender<kovi::types::ApiAndOneshot>,
+    id: String,
+) -> Result<kovi::serde_json::Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    let request = kovi::bot::SendApi::new("get_forward_msg", kovi::serde_json::json!({ "id": id }));
+    api_tx
+        .send((request, Some(response_tx)))
+        .await
+        .map_err(|_| "get_forward_msg queue closed".to_owned())?;
+    let response = response_rx
+        .await
+        .map_err(|_| "get_forward_msg no response".to_owned())?
+        .map_err(|rejected| {
+            format!(
+                "get_forward_msg status={} retcode={}",
+                rejected.status, rejected.retcode
+            )
+        })?;
+    Ok(response.data)
+}
+
 /// Convert supported OneBot media segments into bounded opaque Core
 /// references. The adapter never stores the segment JSON itself in Core.
 fn normalize_attachments(message: &Message) -> Vec<Attachment> {
@@ -5882,20 +5945,36 @@ fn core_group_payload_is_supported(message: &Message, text: Option<&str>) -> boo
 
 fn core_chat_payload_is_supported(message: &Message, text: Option<&str>, group: bool) -> bool {
     let text = text.unwrap_or_default().trim();
-    let image_segments = message
+    let media_segments = message
         .iter()
-        .filter(|segment| segment.type_ == "image")
+        .filter(|segment| {
+            matches!(
+                segment.type_.as_str(),
+                "image" | "record" | "audio" | "video" | "file" | "forward" | "json" | "xml"
+            )
+        })
         .count();
     let reply_segments = message
         .iter()
         .filter(|segment| segment.type_ == "reply")
         .count();
     let segments_supported = message.iter().all(|segment| {
-        matches!(segment.type_.as_str(), "text" | "image" | "reply")
-            || (group && segment.type_ == "at")
+        matches!(
+            segment.type_.as_str(),
+            "text"
+                | "image"
+                | "reply"
+                | "record"
+                | "audio"
+                | "video"
+                | "file"
+                | "forward"
+                | "json"
+                | "xml"
+        ) || (group && segment.type_ == "at")
     });
     segments_supported
-        && (!text.is_empty() || image_segments > 0 || reply_segments > 0)
+        && (!text.is_empty() || media_segments > 0 || reply_segments > 0)
         && !text.starts_with('#')
         && crate::vision::image_segments_are_resolvable(message)
 }
@@ -7935,7 +8014,7 @@ mod tests {
         let unusable_image = Message::from(vec![Segment::new("image", json!({}))]);
         assert!(!core_private_payload_is_supported(&unusable_image, None));
         let audio = Message::from(vec![Segment::new("record", json!({"file": "voice.amr"}))]);
-        assert!(!core_private_payload_is_supported(&audio, None));
+        assert!(core_private_payload_is_supported(&audio, None));
         assert!(!core_private_payload_is_supported(
             &Message::from("#看图"),
             Some("#看图")
@@ -7983,6 +8062,14 @@ mod tests {
         let reply_only = Message::from(vec![Segment::new("reply", json!({"id": "12345"}))]);
         assert!(core_group_payload_is_supported(&reply_only, None));
         assert!(core_private_payload_is_supported(&reply_only, None));
+
+        let forward = Message::from(vec![Segment::new("forward", json!({"id": "fwd-1"}))]);
+        assert!(core_group_payload_is_supported(&forward, None));
+        let card = Message::from(vec![Segment::new(
+            "json",
+            json!({"data": "{\"prompt\":\"分享\"}"}),
+        )]);
+        assert!(core_group_payload_is_supported(&card, None));
     }
 
     #[test]
