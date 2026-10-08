@@ -9968,6 +9968,7 @@ impl ModelBackend for KoviModelBackend {
                     &parsed_response.turn_assessment,
                     proposed_silence,
                     true,
+                    conversation_id_of(input),
                 ) {
                     kovi::log::info!(
                         "Yunxi Core unaddressed silence gate: event_id={} conversation_id={} reason={} action=silent",

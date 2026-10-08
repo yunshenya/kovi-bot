@@ -1397,6 +1397,9 @@ async fn main() {
         Err(error) => warn!("用量指标表初始化失败，用量卡将只显示本周: {error}"),
     }
 
+    image_caption::log_caption_provider();
+    kovi::tokio::spawn(image_caption::run_summary_loop());
+
     // 管理后台依赖数据库与 Redis 就绪（配置页要写文件、记忆页要读表）。
     // 它自己只监听回环地址并要求 Token，起不来也不该拦住机器人本体。
     admin::spawn(

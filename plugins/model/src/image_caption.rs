@@ -8,8 +8,10 @@
 //! Observe schedules work. The reply path only reads the cache.
 
 use crate::config;
+use crate::media_context::CaptionLook;
 use crate::vision::{
-    CaptionGateway, ImageAttachment, VisionImage, caption_image_via_gateway, caption_prompt,
+    CaptionGateway, CaptionHttpOutcome, CaptionHttpResult, ImageAttachment, VisionImage,
+    caption_image_via_gateway, caption_prompt,
 };
 use anyhow::Result;
 use kovi::RuntimeBot;
@@ -17,6 +19,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use url::Url;
 use yunxi_core::ConversationId;
 
 const MAX_OUTPUT_TOKENS: u32 = 96;
@@ -29,8 +32,114 @@ static QUEUED_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static DAILY: Mutex<Option<(chrono::NaiveDate, u32)>> = Mutex::new(None);
 static RATE: Mutex<Option<VecDeque<Instant>>> = Mutex::new(None);
 static ANALYZE_HOOK: Mutex<Option<AnalyzeHook>> = Mutex::new(None);
+static STARTUP_LOGGED: AtomicBool = AtomicBool::new(false);
+static COUNTERS: Mutex<Option<CaptionCounters>> = Mutex::new(None);
 
 type AnalyzeHook = Arc<dyn Fn(String) -> Result<String> + Send + Sync>;
+
+/// 一次配图尝试的结局。HTTP 四态来自 [`CaptionHttpOutcome`]，其余是本地跳过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptionAttemptOutcome {
+    Ok,
+    HttpError(u16),
+    Timeout,
+    ParseError,
+    SkippedBudget,
+    SkippedRate,
+    DroppedQueue,
+    CacheHit,
+}
+
+impl CaptionAttemptOutcome {
+    pub(crate) fn as_log_label(self) -> String {
+        match self {
+            Self::Ok => "ok".to_owned(),
+            Self::HttpError(status) => format!("http_error({status})"),
+            Self::Timeout => "timeout".to_owned(),
+            Self::ParseError => "parse_error".to_owned(),
+            Self::SkippedBudget => "skipped_budget".to_owned(),
+            Self::SkippedRate => "skipped_rate".to_owned(),
+            Self::DroppedQueue => "dropped_queue".to_owned(),
+            Self::CacheHit => "cache_hit".to_owned(),
+        }
+    }
+
+    pub(crate) fn is_failure(self) -> bool {
+        matches!(self, Self::HttpError(_) | Self::Timeout | Self::ParseError)
+    }
+
+    fn from_http(outcome: CaptionHttpOutcome) -> Self {
+        match outcome {
+            CaptionHttpOutcome::Ok => Self::Ok,
+            CaptionHttpOutcome::HttpError(status) => Self::HttpError(status),
+            CaptionHttpOutcome::Timeout => Self::Timeout,
+            CaptionHttpOutcome::ParseError => Self::ParseError,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptionAttemptTrace {
+    pub(crate) outcome: CaptionAttemptOutcome,
+    pub(crate) latency_ms: u128,
+    pub(crate) image_bytes: Option<u64>,
+    pub(crate) image_pixels: Option<u64>,
+    pub(crate) caption_chars: Option<usize>,
+    pub(crate) prompt_tokens: Option<u64>,
+    pub(crate) completion_tokens: Option<u64>,
+    pub(crate) error_excerpt: Option<String>,
+}
+
+impl CaptionAttemptTrace {
+    fn skip(outcome: CaptionAttemptOutcome) -> Self {
+        Self {
+            outcome,
+            latency_ms: 0,
+            image_bytes: None,
+            image_pixels: None,
+            caption_chars: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error_excerpt: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptionCounters {
+    day: chrono::NaiveDate,
+    ok: u64,
+    fail: u64,
+    skipped: u64,
+    cache_hit: u64,
+}
+
+impl CaptionCounters {
+    fn today() -> Self {
+        Self {
+            day: chrono::Utc::now().date_naive(),
+            ok: 0,
+            fail: 0,
+            skipped: 0,
+            cache_hit: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptionProviderSnapshot {
+    pub(crate) kind: String,
+    pub(crate) host: String,
+    pub(crate) model: String,
+    pub(crate) enabled: bool,
+    pub(crate) reason: String,
+}
+
+enum BudgetDecision {
+    Allowed,
+    SkippedBudget,
+    SkippedRate,
+}
 
 #[derive(Clone, Debug)]
 struct CaptionJob {
@@ -42,6 +151,325 @@ struct CaptionJob {
 /// fail-soft: attachments that already carry a URL still caption.
 pub(crate) fn install_bot(bot: Arc<RuntimeBot>) {
     let _ = BOT.set(bot);
+    log_caption_provider();
+}
+
+/// 启动时打一条配图供应商快照：kind / host / model / enabled+原因。不含密钥。
+pub(crate) fn log_caption_provider() {
+    if STARTUP_LOGGED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let snapshot = caption_provider_snapshot();
+    tracing::info!("{}", format_provider_log(&snapshot));
+}
+
+pub(crate) fn format_provider_log(snapshot: &CaptionProviderSnapshot) -> String {
+    format!(
+        "Image caption provider: kind={} host={} model={} enabled={} reason={}",
+        snapshot.kind, snapshot.host, snapshot.model, snapshot.enabled, snapshot.reason
+    )
+}
+
+pub(crate) fn caption_provider_snapshot() -> CaptionProviderSnapshot {
+    let config = config::get();
+    let vision = config.vision();
+    let captioning = vision.captioning().trim();
+    let profile = vision.captioning_profile().trim();
+    if matches!(captioning, "never" | "off" | "false" | "disabled") {
+        return CaptionProviderSnapshot {
+            kind: profile_kind_label(profile),
+            host: "-".to_owned(),
+            model: "-".to_owned(),
+            enabled: false,
+            reason: format!("captioning={captioning}"),
+        };
+    }
+    match describe_resolved_source(profile, config.server_config()) {
+        Some((kind, host, model)) => CaptionProviderSnapshot {
+            kind,
+            host,
+            model,
+            enabled: true,
+            reason: format!("captioning={captioning} profile={profile}"),
+        },
+        None => CaptionProviderSnapshot {
+            kind: profile_kind_label(profile),
+            host: "-".to_owned(),
+            model: "-".to_owned(),
+            enabled: false,
+            reason: format!("captioning={captioning} profile={profile} no_caption_endpoint"),
+        },
+    }
+}
+
+fn profile_kind_label(profile: &str) -> String {
+    match profile {
+        "host" => "host".to_owned(),
+        "builtin" => "builtin".to_owned(),
+        "intrinsic" => "intrinsic".to_owned(),
+        "auto" | "" => "auto".to_owned(),
+        _ => "id".to_owned(),
+    }
+}
+
+fn describe_resolved_source(
+    profile: &str,
+    server: &crate::config::ServerConfig,
+) -> Option<(String, String, String)> {
+    match profile {
+        "builtin" => builtin_gateway().map(|gateway| {
+            (
+                "builtin".to_owned(),
+                url_host_only(&gateway.url),
+                gateway.model,
+            )
+        }),
+        "intrinsic" => intrinsic_source().map(|_| {
+            (
+                "intrinsic".to_owned(),
+                "intrinsic".to_owned(),
+                "intrinsic".to_owned(),
+            )
+        }),
+        "host" => host_gateway(server).map(|gateway| {
+            (
+                "host".to_owned(),
+                url_host_only(&gateway.url),
+                gateway.model,
+            )
+        }),
+        id if !id.is_empty() && id != "auto" => named_profile(id)
+            .map(|gateway| ("id".to_owned(), url_host_only(&gateway.url), gateway.model))
+            .or_else(|| {
+                host_gateway(server).map(|gateway| {
+                    (
+                        "host".to_owned(),
+                        url_host_only(&gateway.url),
+                        gateway.model,
+                    )
+                })
+            })
+            .or_else(|| {
+                intrinsic_source().map(|_| {
+                    (
+                        "intrinsic".to_owned(),
+                        "intrinsic".to_owned(),
+                        "intrinsic".to_owned(),
+                    )
+                })
+            }),
+        _ => host_gateway(server)
+            .map(|gateway| {
+                (
+                    "host".to_owned(),
+                    url_host_only(&gateway.url),
+                    gateway.model,
+                )
+            })
+            .or_else(|| {
+                builtin_gateway().map(|gateway| {
+                    (
+                        "builtin".to_owned(),
+                        url_host_only(&gateway.url),
+                        gateway.model,
+                    )
+                })
+            })
+            .or_else(|| {
+                intrinsic_source().map(|_| {
+                    (
+                        "intrinsic".to_owned(),
+                        "intrinsic".to_owned(),
+                        "intrinsic".to_owned(),
+                    )
+                })
+            }),
+    }
+}
+
+fn url_host_only(raw: &str) -> String {
+    Url::parse(raw)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+pub(crate) fn format_caption_attempt_log(trace: &CaptionAttemptTrace) -> String {
+    format!(
+        "Image caption attempt: purpose=image_caption outcome={} latency_ms={} image_bytes={} image_pixels={} caption_chars={} prompt_tokens={} completion_tokens={}{}",
+        trace.outcome.as_log_label(),
+        trace.latency_ms,
+        optional_u64(trace.image_bytes),
+        optional_u64(trace.image_pixels),
+        optional_usize(trace.caption_chars),
+        optional_u64(trace.prompt_tokens),
+        optional_u64(trace.completion_tokens),
+        trace
+            .error_excerpt
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(|text| format!(" error={text}"))
+            .unwrap_or_default(),
+    )
+}
+
+fn optional_u64(value: Option<u64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn optional_usize(value: Option<usize>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn emit_caption_attempt(trace: CaptionAttemptTrace) {
+    let line = format_caption_attempt_log(&trace);
+    if trace.outcome.is_failure() {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
+    record_caption_counters(trace.outcome);
+}
+
+fn record_caption_counters(outcome: CaptionAttemptOutcome) {
+    let today = chrono::Utc::now().date_naive();
+    let Ok(mut slot) = COUNTERS.lock() else {
+        return;
+    };
+    let counters = slot.get_or_insert_with(CaptionCounters::today);
+    if counters.day != today {
+        let previous = counters.clone();
+        *counters = CaptionCounters::today();
+        drop(slot);
+        log_caption_daily_summary(&previous);
+        let Ok(mut slot) = COUNTERS.lock() else {
+            return;
+        };
+        let counters = slot.get_or_insert_with(CaptionCounters::today);
+        bump_counter(counters, outcome);
+        return;
+    }
+    bump_counter(counters, outcome);
+}
+
+fn bump_counter(counters: &mut CaptionCounters, outcome: CaptionAttemptOutcome) {
+    match outcome {
+        CaptionAttemptOutcome::Ok => {
+            counters.ok = counters.ok.saturating_add(1);
+            crate::metrics::record_named("image_caption_ok", 1);
+        }
+        CaptionAttemptOutcome::CacheHit => {
+            counters.cache_hit = counters.cache_hit.saturating_add(1);
+            crate::metrics::record_named("image_caption_cache_hit", 1);
+        }
+        CaptionAttemptOutcome::SkippedBudget
+        | CaptionAttemptOutcome::SkippedRate
+        | CaptionAttemptOutcome::DroppedQueue => {
+            counters.skipped = counters.skipped.saturating_add(1);
+            crate::metrics::record_named("image_caption_skipped", 1);
+        }
+        CaptionAttemptOutcome::HttpError(_)
+        | CaptionAttemptOutcome::Timeout
+        | CaptionAttemptOutcome::ParseError => {
+            counters.fail = counters.fail.saturating_add(1);
+            crate::metrics::record_named("image_caption_fail", 1);
+        }
+    }
+}
+
+fn log_caption_daily_summary(counters: &CaptionCounters) {
+    tracing::info!(
+        "Image caption daily: day={} ok={} fail={} skipped={} cache_hit={}",
+        counters.day,
+        counters.ok,
+        counters.fail,
+        counters.skipped,
+        counters.cache_hit
+    );
+}
+
+/// 周期性打出当天配图计数。插件启动时拉起。
+pub(crate) async fn run_summary_loop() {
+    loop {
+        kovi::tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+        log_current_caption_daily_summary();
+    }
+}
+
+fn log_current_caption_daily_summary() {
+    let Ok(slot) = COUNTERS.lock() else {
+        return;
+    };
+    let Some(counters) = slot.as_ref() else {
+        tracing::info!(
+            "Image caption daily: day={} ok=0 fail=0 skipped=0 cache_hit=0",
+            chrono::Utc::now().date_naive()
+        );
+        return;
+    };
+    log_caption_daily_summary(counters);
+}
+
+async fn record_caption_model_call(model: &str, prompt: &str, result: &CaptionHttpResult) {
+    let request_body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let elapsed = Duration::from_millis(result.latency_ms.min(u128::from(u64::MAX)) as u64);
+    crate::model::llm_trace::with_purpose("image_caption", async {
+        match result.outcome {
+            CaptionHttpOutcome::Ok => {
+                let usage = match (result.prompt_tokens, result.completion_tokens) {
+                    (None, None) => None,
+                    (prompt_tokens, completion_tokens) => Some(crate::model::utils::ModelUsage {
+                        prompt_tokens: prompt_tokens.unwrap_or(0),
+                        completion_tokens: completion_tokens.unwrap_or(0),
+                        cached_tokens: None,
+                    }),
+                };
+                let payload = crate::model::utils::ModelPayload {
+                    content: result.text.clone().unwrap_or_default(),
+                    tool_calls: Vec::new(),
+                    finish_reason: Some("stop".to_owned()),
+                    usage,
+                };
+                crate::model::llm_trace::record_success(&request_body, &payload, elapsed, 1, 1);
+            }
+            _ => {
+                crate::model::llm_trace::record_failure(
+                    &request_body,
+                    elapsed,
+                    1,
+                    1,
+                    result
+                        .error_excerpt
+                        .as_deref()
+                        .unwrap_or("caption_http_failed"),
+                );
+            }
+        }
+    })
+    .await;
+}
+
+fn inspect_scaled_image(data_url: &str) -> (Option<u64>, Option<u64>) {
+    let Ok((_, bytes)) =
+        crate::image_security::decode_validated_image_data_url(data_url, MAX_DATA_URL_BYTES)
+    else {
+        return (None, None);
+    };
+    let image_bytes = Some(bytes.len() as u64);
+    let image_pixels = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map(|(width, height)| u64::from(width) * u64::from(height));
+    (image_bytes, image_pixels)
 }
 
 pub(crate) fn captioning_enabled() -> bool {
@@ -185,7 +613,17 @@ fn named_profile(id: &str) -> Option<CaptionGateway> {
 
 /// Queue recently observed images for background captioning. Never waits.
 pub(crate) fn schedule_observed(conversation_id: ConversationId, images: &[ImageAttachment]) {
-    if images.is_empty() || !captioning_enabled() {
+    if images.is_empty() {
+        return;
+    }
+    if !captioning_enabled() {
+        for image in images {
+            crate::media_context::mark_caption_look(
+                conversation_id,
+                &image.key,
+                CaptionLook::Skipped,
+            );
+        }
         return;
     }
     let config = config::get();
@@ -224,11 +662,13 @@ fn enqueue(conversation_id: ConversationId, images: &[ImageAttachment]) {
         }
         if let Some(caption) = crate::media_context::caption_memo().peek(&image.key) {
             crate::media_context::store_caption(conversation_id, &image.key, caption);
+            emit_caption_attempt(CaptionAttemptTrace::skip(CaptionAttemptOutcome::CacheHit));
             continue;
         }
         if !queued.insert(image.key.clone()) {
             continue;
         }
+        crate::media_context::mark_caption_look(conversation_id, &image.key, CaptionLook::Pending);
         queue.push_back(CaptionJob {
             conversation_id,
             attachment: image.clone(),
@@ -236,6 +676,14 @@ fn enqueue(conversation_id: ConversationId, images: &[ImageAttachment]) {
         while queue.len() > queue_size {
             if let Some(dropped) = queue.pop_front() {
                 queued.remove(&dropped.attachment.key);
+                crate::media_context::mark_caption_look(
+                    dropped.conversation_id,
+                    &dropped.attachment.key,
+                    CaptionLook::Skipped,
+                );
+                emit_caption_attempt(CaptionAttemptTrace::skip(
+                    CaptionAttemptOutcome::DroppedQueue,
+                ));
             }
         }
     }
@@ -291,36 +739,101 @@ fn kick_live_worker() {
 async fn run_job(job: CaptionJob) {
     if let Some(caption) = crate::media_context::caption_memo().peek(&job.attachment.key) {
         crate::media_context::store_caption(job.conversation_id, &job.attachment.key, caption);
+        emit_caption_attempt(CaptionAttemptTrace::skip(CaptionAttemptOutcome::CacheHit));
         return;
     }
     let config = config::get();
     let vision = config.vision();
-    if !reserve_budget(
+    match reserve_budget(
         vision.captioning_daily_cap(),
         vision.captioning_rate_per_minute(),
         vision.captioning_timeout_ms(),
     )
     .await
     {
-        return;
+        BudgetDecision::Allowed => {}
+        BudgetDecision::SkippedBudget => {
+            crate::media_context::mark_caption_look(
+                job.conversation_id,
+                &job.attachment.key,
+                CaptionLook::Skipped,
+            );
+            emit_caption_attempt(CaptionAttemptTrace::skip(
+                CaptionAttemptOutcome::SkippedBudget,
+            ));
+            return;
+        }
+        BudgetDecision::SkippedRate => {
+            crate::media_context::mark_caption_look(
+                job.conversation_id,
+                &job.attachment.key,
+                CaptionLook::Skipped,
+            );
+            emit_caption_attempt(CaptionAttemptTrace::skip(
+                CaptionAttemptOutcome::SkippedRate,
+            ));
+            return;
+        }
     }
     let timeout_ms = vision.captioning_timeout_ms();
     let max_chars = vision.captioning_max_chars() as usize;
     let max_pixels = u64::from(vision.captioning_max_pixels());
-    let result = match take_analyze_hook() {
+    let started = Instant::now();
+    let (trace, text) = match take_analyze_hook() {
         Some(hook) => {
             let key = job.attachment.key.clone();
-            kovi::tokio::task::spawn_blocking(move || hook(key))
+            let result = kovi::tokio::task::spawn_blocking(move || hook(key))
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("caption hook join failed")))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("caption hook join failed")));
+            match result {
+                Ok(text) => (
+                    CaptionAttemptTrace {
+                        outcome: CaptionAttemptOutcome::Ok,
+                        latency_ms: started.elapsed().as_millis(),
+                        image_bytes: None,
+                        image_pixels: None,
+                        caption_chars: Some(text.chars().count()),
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        error_excerpt: None,
+                    },
+                    Some(text),
+                ),
+                Err(error) => (
+                    CaptionAttemptTrace {
+                        outcome: CaptionAttemptOutcome::ParseError,
+                        latency_ms: started.elapsed().as_millis(),
+                        image_bytes: None,
+                        image_pixels: None,
+                        caption_chars: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        error_excerpt: Some(crate::vision::redact_caption_error_excerpt(
+                            &error.to_string(),
+                        )),
+                    },
+                    None,
+                ),
+            }
         }
         None => caption_attachment(&job.attachment, timeout_ms, max_pixels).await,
     };
-    let Ok(text) = result else {
+    emit_caption_attempt(trace);
+    let Some(text) = text else {
+        crate::media_context::mark_caption_look(
+            job.conversation_id,
+            &job.attachment.key,
+            CaptionLook::Failed,
+        );
         return;
     };
     let text = crate::media_context::truncate_caption(&text, max_chars);
     if text.is_empty() {
+        crate::media_context::mark_caption_look(
+            job.conversation_id,
+            &job.attachment.key,
+            CaptionLook::Failed,
+        );
         return;
     }
     crate::media_context::caption_memo().insert(&job.attachment.key, text.clone());
@@ -334,29 +847,29 @@ fn take_analyze_hook() -> Option<AnalyzeHook> {
         .and_then(|guard| guard.as_ref().cloned())
 }
 
-async fn reserve_budget(daily_cap: u32, rate_per_minute: u32, timeout_ms: u64) -> bool {
+async fn reserve_budget(daily_cap: u32, rate_per_minute: u32, timeout_ms: u64) -> BudgetDecision {
     if daily_cap > 0 {
         let today = chrono::Utc::now().date_naive();
         let Ok(mut daily) = DAILY.lock() else {
-            return false;
+            return BudgetDecision::SkippedBudget;
         };
         let entry = daily.get_or_insert((today, 0));
         if entry.0 != today {
             *entry = (today, 0);
         }
         if entry.1 >= daily_cap {
-            return false;
+            return BudgetDecision::SkippedBudget;
         }
         entry.1 = entry.1.saturating_add(1);
     }
     if rate_per_minute == 0 {
-        return true;
+        return BudgetDecision::Allowed;
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     loop {
         let wait = {
             let Ok(mut rate) = RATE.lock() else {
-                return false;
+                return BudgetDecision::SkippedRate;
             };
             let stamps = rate.get_or_insert_with(VecDeque::new);
             let window = Instant::now() - Duration::from_secs(60);
@@ -365,7 +878,7 @@ async fn reserve_budget(daily_cap: u32, rate_per_minute: u32, timeout_ms: u64) -
             }
             if stamps.len() < rate_per_minute as usize {
                 stamps.push_back(Instant::now());
-                return true;
+                return BudgetDecision::Allowed;
             }
             stamps
                 .front()
@@ -375,7 +888,7 @@ async fn reserve_budget(daily_cap: u32, rate_per_minute: u32, timeout_ms: u64) -
                 .unwrap_or(Duration::from_millis(50))
         };
         if Instant::now() >= deadline {
-            return false;
+            return BudgetDecision::SkippedRate;
         }
         kovi::tokio::time::sleep(wait.min(Duration::from_millis(50))).await;
     }
@@ -385,12 +898,43 @@ async fn caption_attachment(
     attachment: &ImageAttachment,
     timeout_ms: u64,
     max_pixels: u64,
-) -> Result<String> {
+) -> (CaptionAttemptTrace, Option<String>) {
     let Some(source) = resolve_caption_source() else {
-        anyhow::bail!("no caption endpoint");
+        return (
+            CaptionAttemptTrace {
+                outcome: CaptionAttemptOutcome::ParseError,
+                latency_ms: 0,
+                image_bytes: None,
+                image_pixels: None,
+                caption_chars: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                error_excerpt: Some("no caption endpoint".to_owned()),
+            },
+            None,
+        );
     };
-    let image = resolve_one_image(attachment).await?;
-    let scaled = kovi::tokio::task::spawn_blocking(move || {
+    let image = match resolve_one_image(attachment).await {
+        Ok(image) => image,
+        Err(error) => {
+            return (
+                CaptionAttemptTrace {
+                    outcome: CaptionAttemptOutcome::ParseError,
+                    latency_ms: 0,
+                    image_bytes: None,
+                    image_pixels: None,
+                    caption_chars: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    error_excerpt: Some(crate::vision::redact_caption_error_excerpt(
+                        &error.to_string(),
+                    )),
+                },
+                None,
+            );
+        }
+    };
+    let scaled = match kovi::tokio::task::spawn_blocking(move || {
         crate::image_security::downscale_image_data_url_to_pixel_limit(
             &image.url,
             MAX_DATA_URL_BYTES,
@@ -398,21 +942,148 @@ async fn caption_attachment(
         )
     })
     .await
-    .map_err(|error| anyhow::anyhow!("配图缩放任务失败: {error}"))??;
+    {
+        Ok(Ok(scaled)) => scaled,
+        Ok(Err(error)) => {
+            return (
+                CaptionAttemptTrace {
+                    outcome: CaptionAttemptOutcome::ParseError,
+                    latency_ms: 0,
+                    image_bytes: None,
+                    image_pixels: None,
+                    caption_chars: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    error_excerpt: Some(crate::vision::redact_caption_error_excerpt(
+                        &error.to_string(),
+                    )),
+                },
+                None,
+            );
+        }
+        Err(error) => {
+            return (
+                CaptionAttemptTrace {
+                    outcome: CaptionAttemptOutcome::ParseError,
+                    latency_ms: 0,
+                    image_bytes: None,
+                    image_pixels: None,
+                    caption_chars: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    error_excerpt: Some(crate::vision::redact_caption_error_excerpt(&format!(
+                        "配图缩放任务失败: {error}"
+                    ))),
+                },
+                None,
+            );
+        }
+    };
+    let (image_bytes, image_pixels) = inspect_scaled_image(&scaled);
     let config = config::get();
     let prompt = caption_prompt(config.vision().captioning_max_chars());
     match source {
         CaptionSource::Gateway(gateway) => {
-            caption_image_via_gateway(&gateway, &scaled, &prompt, timeout_ms, MAX_OUTPUT_TOKENS)
-                .await
+            let model = gateway.model.clone();
+            let result = caption_image_via_gateway(
+                &gateway,
+                &scaled,
+                &prompt,
+                timeout_ms,
+                MAX_OUTPUT_TOKENS,
+            )
+            .await;
+            record_caption_model_call(&model, &prompt, &result).await;
+            let text = result
+                .text
+                .clone()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let outcome = if text.is_some() {
+                CaptionAttemptOutcome::from_http(result.outcome)
+            } else if result.outcome == CaptionHttpOutcome::Ok {
+                CaptionAttemptOutcome::ParseError
+            } else {
+                CaptionAttemptOutcome::from_http(result.outcome)
+            };
+            (
+                CaptionAttemptTrace {
+                    outcome,
+                    latency_ms: result.latency_ms,
+                    image_bytes,
+                    image_pixels,
+                    caption_chars: text.as_ref().map(|value| value.chars().count()),
+                    prompt_tokens: result.prompt_tokens,
+                    completion_tokens: result.completion_tokens,
+                    error_excerpt: result
+                        .error_excerpt
+                        .or_else(|| text.is_none().then(|| "empty caption".to_owned())),
+                },
+                text,
+            )
         }
         CaptionSource::Intrinsic => {
-            crate::vision_router::analyze_images(
+            let started = Instant::now();
+            match crate::vision_router::analyze_images(
                 std::slice::from_ref(&VisionImage { url: scaled }),
                 &prompt,
                 None,
             )
             .await
+            {
+                Ok(text) => {
+                    let latency_ms = started.elapsed().as_millis();
+                    let result = CaptionHttpResult {
+                        outcome: CaptionHttpOutcome::Ok,
+                        text: Some(text.clone()),
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        error_excerpt: None,
+                        latency_ms,
+                    };
+                    record_caption_model_call("intrinsic", &prompt, &result).await;
+                    (
+                        CaptionAttemptTrace {
+                            outcome: CaptionAttemptOutcome::Ok,
+                            latency_ms,
+                            image_bytes,
+                            image_pixels,
+                            caption_chars: Some(text.chars().count()),
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            error_excerpt: None,
+                        },
+                        Some(text),
+                    )
+                }
+                Err(error) => {
+                    let latency_ms = started.elapsed().as_millis();
+                    let error_excerpt =
+                        crate::vision::redact_caption_error_excerpt(&error.to_string());
+                    let result = CaptionHttpResult {
+                        outcome: CaptionHttpOutcome::ParseError,
+                        text: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        error_excerpt: Some(error_excerpt.clone()),
+                        latency_ms,
+                    };
+                    record_caption_model_call("intrinsic", &prompt, &result).await;
+                    (
+                        CaptionAttemptTrace {
+                            outcome: CaptionAttemptOutcome::ParseError,
+                            latency_ms,
+                            image_bytes,
+                            image_pixels,
+                            caption_chars: None,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            error_excerpt: Some(error_excerpt),
+                        },
+                        None,
+                    )
+                }
+            }
         }
     }
 }
@@ -451,6 +1122,10 @@ pub(crate) fn reset_for_test() {
     if let Ok(mut hook) = ANALYZE_HOOK.lock() {
         *hook = None;
     }
+    if let Ok(mut counters) = COUNTERS.lock() {
+        *counters = None;
+    }
+    STARTUP_LOGGED.store(false, Ordering::SeqCst);
     WORKER_RUNNING.store(false, Ordering::SeqCst);
 }
 
@@ -466,6 +1141,24 @@ pub(crate) fn daily_count_for_test() -> u32 {
         .ok()
         .and_then(|guard| guard.as_ref().map(|(_, count)| *count))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn counters_for_test() -> (u64, u64, u64, u64) {
+    COUNTERS
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().map(|counters| {
+                (
+                    counters.ok,
+                    counters.fail,
+                    counters.skipped,
+                    counters.cache_hit,
+                )
+            })
+        })
+        .unwrap_or((0, 0, 0, 0))
 }
 
 #[cfg(test)]
@@ -665,5 +1358,121 @@ mod tests {
         assert!(prompt.contains("80"));
         assert!(prompt.len() < 400);
         let _ = json!({"prompt": prompt});
+    }
+
+    #[test]
+    fn provider_log_names_kind_host_and_model_without_keys() {
+        let snapshot = CaptionProviderSnapshot {
+            kind: "host".into(),
+            host: "api.deepseek.com".into(),
+            model: "deepseek-v4-flash".into(),
+            enabled: true,
+            reason: "captioning=auto profile=host".into(),
+        };
+        let line = format_provider_log(&snapshot);
+        assert!(line.contains("kind=host"), "{line}");
+        assert!(line.contains("host=api.deepseek.com"), "{line}");
+        assert!(line.contains("model=deepseek-v4-flash"), "{line}");
+        assert!(line.contains("enabled=true"), "{line}");
+        assert!(!line.contains("sk-"), "{line}");
+        assert!(!line.contains("api_key"), "{line}");
+        assert!(!line.contains("Bearer"), "{line}");
+
+        let disabled = CaptionProviderSnapshot {
+            kind: "host".into(),
+            host: "-".into(),
+            model: "-".into(),
+            enabled: false,
+            reason: "captioning=never".into(),
+        };
+        let disabled_line = format_provider_log(&disabled);
+        assert!(disabled_line.contains("enabled=false"), "{disabled_line}");
+        assert!(
+            disabled_line.contains("reason=captioning=never"),
+            "{disabled_line}"
+        );
+    }
+
+    #[test]
+    fn attempt_log_classifies_outcomes_and_redacts_error_bodies() {
+        let ok = format_caption_attempt_log(&CaptionAttemptTrace {
+            outcome: CaptionAttemptOutcome::Ok,
+            latency_ms: 1100,
+            image_bytes: Some(12_345),
+            image_pixels: Some(800_000),
+            caption_chars: Some(24),
+            prompt_tokens: Some(80),
+            completion_tokens: Some(16),
+            error_excerpt: None,
+        });
+        assert!(ok.contains("outcome=ok"), "{ok}");
+        assert!(ok.contains("latency_ms=1100"), "{ok}");
+        assert!(ok.contains("image_bytes=12345"), "{ok}");
+        assert!(ok.contains("image_pixels=800000"), "{ok}");
+        assert!(ok.contains("caption_chars=24"), "{ok}");
+        assert!(ok.contains("prompt_tokens=80"), "{ok}");
+        assert!(ok.contains("completion_tokens=16"), "{ok}");
+        assert!(ok.contains("purpose=image_caption"), "{ok}");
+
+        let http = format_caption_attempt_log(&CaptionAttemptTrace {
+            outcome: CaptionAttemptOutcome::HttpError(400),
+            latency_ms: 40,
+            image_bytes: Some(100),
+            image_pixels: Some(64),
+            caption_chars: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error_excerpt: Some(crate::vision::redact_caption_error_excerpt(
+                "bad key sk-leaked-secret-999",
+            )),
+        });
+        assert!(http.contains("outcome=http_error(400)"), "{http}");
+        assert!(!http.contains("sk-leaked-secret-999"), "{http}");
+        assert!(http.contains("[redacted]"), "{http}");
+        assert!(http.contains("prompt_tokens=-"), "{http}");
+
+        for (outcome, label) in [
+            (CaptionAttemptOutcome::Timeout, "timeout"),
+            (CaptionAttemptOutcome::ParseError, "parse_error"),
+            (CaptionAttemptOutcome::SkippedBudget, "skipped_budget"),
+            (CaptionAttemptOutcome::SkippedRate, "skipped_rate"),
+            (CaptionAttemptOutcome::DroppedQueue, "dropped_queue"),
+            (CaptionAttemptOutcome::CacheHit, "cache_hit"),
+        ] {
+            let line = format_caption_attempt_log(&CaptionAttemptTrace::skip(outcome));
+            assert!(
+                line.contains(&format!("outcome={label}")),
+                "{line} missing {label}"
+            );
+        }
+        assert!(CaptionAttemptOutcome::HttpError(500).is_failure());
+        assert!(!CaptionAttemptOutcome::Ok.is_failure());
+        assert!(!CaptionAttemptOutcome::CacheHit.is_failure());
+        assert!(!CaptionAttemptOutcome::SkippedBudget.is_failure());
+    }
+
+    #[test]
+    fn cache_hit_and_budget_skip_increment_counters() {
+        with_captioning("always", false, 1, 0, 8, || {
+            kovi::tokio::runtime::Runtime::new()
+                .expect("test runtime")
+                .block_on(async {
+                    let conversation = ConversationId::new();
+                    crate::media_context::caption_memo().insert("image:cached", "已有".into());
+                    schedule_observed(conversation, &[image("image:cached")]);
+                    let (ok, fail, skipped, cache_hit) = counters_for_test();
+                    assert_eq!(cache_hit, 1, "cache hit should count");
+                    assert_eq!((ok, fail, skipped), (0, 0, 0));
+
+                    install_analyze_hook_for_test(Arc::new(|_| Ok("配图成功".into())));
+                    schedule_observed(conversation, &[image("image:one"), image("image:two")]);
+                    drain_for_test().await;
+                    let (ok, fail, skipped, cache_hit) = counters_for_test();
+                    assert_eq!(ok, 1, "daily cap 1 allows one look: {ok}");
+                    assert_eq!(skipped, 1, "second image skipped_budget: {skipped}");
+                    assert_eq!(fail, 0);
+                    assert_eq!(cache_hit, 1);
+                });
+        });
     }
 }
