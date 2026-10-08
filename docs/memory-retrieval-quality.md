@@ -22,7 +22,7 @@
 
 ## 2. 设计
 
-策略版本：`semantic-mmr@2026-10.4`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。
+策略版本：`semantic-mmr@2026-10.5`。关掉 `memory.semantic_retrieval_enabled` 即回到 `fusion-lexicographic@2026-09.2`（STRPOS + 字典序 + 补满）。`2026-10.5` 起丢掉她自己最近发出的会话行，召回账本只写过线候选 ∪ top N。
 
 1. **查询**：`form_retrieval_query` 用最近 `retrieval_window_turns`（默认 6）轮对话、当前话题、本句。发言人身份用于 participant 分，不写进查询词（UUID 没有语义）。历史里的宿主媒体标记（#48：`[图片：…]`、`[图片，未查看]`、`[语音]`、`[转发消息]`、`[卡片：…]`）按结构解析——冒号后的说明/标题保留进查询，无载荷的占位丢弃，避免「图片」「未查看」这类协议词驱动召回。ASCII 方括号（`arr[0]`）不动。
 2. **候选**：语义路径把全句词面针留空，取新近/重要度窗口 + embedding id（失败则空）。覆盖度支改喂 `discovery_terms`（整段 CJK + 长 ASCII，**不是** CJK bigram），好让又旧又低重要度、但带话题词的真值进候选池。排名阶段**不再**用 STRPOS 当相关性。

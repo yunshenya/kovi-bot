@@ -1147,11 +1147,18 @@ pub(crate) fn discard_mind_outgoing_fence(idempotency_key: &str) {
 pub(crate) async fn pin_mind_outgoing_fence(
     idempotency_key: &str,
 ) -> Option<MindDeliveryPermit<'static>> {
+    pin_mind_outgoing_fence_for_delivery(idempotency_key, false).await
+}
+
+pub(crate) async fn pin_mind_outgoing_fence_for_delivery(
+    idempotency_key: &str,
+    must_handle: bool,
+) -> Option<MindDeliveryPermit<'static>> {
     let Some(runtime) = MIND_RUNTIME.get() else {
         return Some(MindDeliveryPermit::untracked());
     };
     runtime
-        .pin_revalidated_outgoing_fence(idempotency_key)
+        .pin_outgoing_fence(idempotency_key, must_handle)
         .await
 }
 

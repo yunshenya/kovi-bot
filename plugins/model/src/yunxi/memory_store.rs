@@ -1187,7 +1187,14 @@ impl MemoryStore for PostgresMemoryStore {
                 super::retrieval_audit::record(trace);
                 record_recall(&selected);
                 if crate::config::get().memory().recall_log_enabled() {
-                    let event = recall_event_from_decision(query, &decision, pool_size, Utc::now());
+                    let event = recall_event_from_decision(
+                        query,
+                        &decision,
+                        pool_size,
+                        Utc::now(),
+                        policy.recall_ledger_top_n,
+                        policy.recall_ledger_max_rows,
+                    );
                     if let Err(error) = super::memory_recall_log::append(&self.pool, &event).await {
                         kovi::log::warn!(
                             "召回账本写入失败（不影响本次召回）: scope_kind={} pool={} error={error}",
@@ -1657,6 +1664,8 @@ fn recall_event_from_decision(
     decision: &yunxi_core::RetrievalDecision,
     pool_size: u16,
     now: DateTime<Utc>,
+    top_n: usize,
+    max_rows: usize,
 ) -> super::memory_recall_log::RecallEvent {
     let (scope_kind, scope_id) = crate::yunxi::schema::scope_parts(query.scope());
     let cutoff_millis = (decision.cutoff * 1_000.0).round().clamp(0.0, 1_000.0) as i32;
@@ -1668,8 +1677,9 @@ fn recall_event_from_decision(
         .iter()
         .map(|item| item.memory.id().into_uuid())
         .collect();
-    let records = decision
-        .candidates
+    let ledger_candidates =
+        yunxi_core::ledger_records_for_eval(&decision.candidates, decision.cutoff, top_n, max_rows);
+    let records = ledger_candidates
         .iter()
         .enumerate()
         .map(|(rank, item)| super::memory_recall_log::RecallRecord {

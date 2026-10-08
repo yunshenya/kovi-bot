@@ -282,15 +282,17 @@ pub use identity::{
     MessageId, OpenLoopId, Owner, PersonId, PlatformId,
 };
 pub use memory::{
+    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
     DEFAULT_RETRIEVAL_WINDOW_TURNS, EncodingEvidence, EncodingStrength, EncodingTuning,
     EncodingTuningError, LEGACY_RETRIEVAL_POLICY, MAX_MEMORY_CONTENT_BYTES,
     MAX_MEMORY_CONTENT_CHARS, MAX_MEMORY_IMPORTANCE, MAX_MEMORY_QUERY_BYTES,
     MAX_MEMORY_REQUEST_CONTENT_CHARS, MAX_MEMORY_SUBJECT_BYTES, MAX_MEMORY_TAG_BYTES,
     MAX_MEMORY_TAGS, MAX_PERSON_PROFILE_FACTS, MAX_PERSON_PROFILE_LINE_CHARS,
     MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryRequest,
-    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, RetrievalDecision,
-    RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
-    ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
+    MemoryRequestError, MemoryScope, MemoryScopeKind, MemoryValidationError, OWN_OUTGOING_TAG,
+    RetrievalDecision, RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts,
+    SEMANTIC_RETRIEVAL_POLICY, ScoredMemory, apply_injection_budget, discovery_terms,
+    eval_selection, form_retrieval_query, is_recent_own_outgoing, ledger_records_for_eval,
     legacy_select_memories, profile_lines, query_information, query_is_uninformative,
     remember_standing_requirement, select_memories, world_fact_draft,
 };

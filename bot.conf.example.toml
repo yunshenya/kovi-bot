@@ -406,6 +406,11 @@ retrieval_near_duplicate_jaccard_millis = 800
 retrieval_near_duplicate_cosine_millis = 950
 retrieval_window_turns = 6
 retrieval_uninformative_char_ceiling = 6
+# 丢掉她自己刚刚发出去的会话行，避免几秒后把刚说错的话再召回顶格。
+exclude_own_outgoing_secs = 300
+# 召回账本：过线候选 ∪ 综合分最高的 N 行，再截到硬上限。评估仍看得到近失。
+recall_ledger_top_n = 16
+recall_ledger_max_rows = 48
 
 [mind]
 enabled = true

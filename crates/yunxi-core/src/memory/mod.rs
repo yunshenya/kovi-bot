@@ -24,10 +24,12 @@ pub use promotion::{
     promote_episodes_into, promoted_memory,
 };
 pub use retrieval::{
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, RetrievalDecision,
+    DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, OWN_OUTGOING_TAG, RetrievalDecision,
     RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
     ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
-    legacy_select_memories, query_information, query_is_uninformative, select_memories,
+    is_recent_own_outgoing, ledger_records_for_eval, legacy_select_memories, query_information,
+    query_is_uninformative, select_memories,
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
