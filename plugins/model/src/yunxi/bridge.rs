@@ -2968,6 +2968,7 @@ impl CoreBridge {
     /// ingress or runtime queue. Low-priority runtime admission is bounded and
     /// may be dropped when the host is busy.
     pub(crate) fn observe_idle_tick(&self) {
+        crate::episode::observe_idle(Utc::now());
         let runtime = self.runtime.clone();
         kovi::tokio::spawn(async move {
             if let Some(mind) = super::mind_runtime() {

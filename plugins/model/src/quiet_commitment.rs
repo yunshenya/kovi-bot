@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use yunxi_core::{
     BehavioralError, BehavioralIndex, BehavioralItem, BehavioralSource, BehavioralStatus,
-    BehavioralView, ConversationId, EventId, FeelingBrief, FeelingScaleParams, LiftedReason,
-    MAX_FOLLOWUPS_DUE, MAX_OPEN_THREAD_FOLLOWUPS_DUE, OpenThreadBrief, OwnPromiseBrief, PersonId,
-    QuietConsult, QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
+    BehavioralView, ConversationId, EpisodeBrief, EpisodeScaleParams, EventId, FeelingBrief,
+    FeelingScaleParams, LiftedReason, MAX_EPISODE_FOLLOWUPS_DUE, MAX_FOLLOWUPS_DUE,
+    MAX_OPEN_THREAD_FOLLOWUPS_DUE, OpenThreadBrief, OwnPromiseBrief, PersonId, QuietConsult,
+    QuietScopeKind, QuietSpeakGate, WorldEvent, WorldEventKind,
 };
 
 const DEFAULT_QUIET_SECS: i64 = 4 * 60 * 60;
@@ -94,6 +95,13 @@ pub(crate) struct DuePromiseFollowup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DueOpenThreadFollowup {
     pub(crate) brief: OpenThreadBrief,
+    pub(crate) qq_group_id: Option<i64>,
+    pub(crate) qq_user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DueEpisodeFollowup {
+    pub(crate) brief: EpisodeBrief,
     pub(crate) qq_group_id: Option<i64>,
     pub(crate) qq_user_id: Option<i64>,
 }
@@ -706,6 +714,66 @@ impl QuietLedger {
         Some(row)
     }
 
+    fn record_episode(
+        &mut self,
+        item: BehavioralItem,
+        qq_group_id: Option<i64>,
+        qq_user_id: Option<i64>,
+        params: &EpisodeScaleParams,
+        max_per_person: usize,
+        max_total: usize,
+    ) -> Option<QuietPersistRow> {
+        let now = Utc::now();
+        self.expire(now);
+        if !item.is_episode(now) {
+            return None;
+        }
+        let stored = self
+            .index
+            .upsert_episode(item, now, params, max_per_person, max_total)
+            .ok()?;
+        self.remember_locator(stored.id, qq_group_id, qq_user_id);
+        Some(QuietPersistRow {
+            item: stored,
+            qq_group_id,
+            qq_user_id,
+        })
+    }
+
+    fn clear_episode_due(&mut self, id: yunxi_core::BehavioralItemId) -> Option<QuietPersistRow> {
+        let now = Utc::now();
+        self.expire(now);
+        let item = self.index.get(id)?.clone();
+        if !item.is_episode(now) {
+            return None;
+        }
+        let mut item = item;
+        item.clear_due();
+        let locator = self.own_locators.get(&id).copied();
+        self.upsert_item(item.clone());
+        Some(QuietPersistRow {
+            item,
+            qq_group_id: locator.and_then(|key| (key.group_id > 0).then_some(key.group_id)),
+            qq_user_id: locator.and_then(|key| (key.user_id > 0).then_some(key.user_id)),
+        })
+    }
+
+    fn due_episode_followups(&mut self, now: DateTime<Utc>) -> Vec<DueEpisodeFollowup> {
+        self.expire(now);
+        self.index
+            .episode_followups_due(now, MAX_EPISODE_FOLLOWUPS_DUE)
+            .into_iter()
+            .map(|brief| {
+                let key = self.own_locators.get(&brief.id).copied();
+                DueEpisodeFollowup {
+                    brief,
+                    qq_group_id: key.and_then(|key| (key.group_id > 0).then_some(key.group_id)),
+                    qq_user_id: key.and_then(|key| (key.user_id > 0).then_some(key.user_id)),
+                }
+            })
+            .collect()
+    }
+
     fn due_followups(&mut self, now: DateTime<Utc>) -> Vec<DuePromiseFollowup> {
         self.expire(now);
         self.index
@@ -780,7 +848,10 @@ impl QuietLedger {
                 }
                 continue;
             }
-            if row.item.is_own_promise(now) || row.item.is_open_thread(now) {
+            if row.item.is_own_promise(now)
+                || row.item.is_open_thread(now)
+                || row.item.is_episode(now)
+            {
                 self.remember_locator(row.item.id, row.qq_group_id, row.qq_user_id);
                 continue;
             }
@@ -1313,6 +1384,41 @@ impl BehavioralView for HostQuietSpeakGate {
             .index
             .feelings(person_id, conversation_id, now, params)
     }
+
+    fn episodes(
+        &self,
+        person_id: Option<PersonId>,
+        conversation_id: Option<ConversationId>,
+        now: DateTime<Utc>,
+        params: &EpisodeScaleParams,
+    ) -> Vec<EpisodeBrief> {
+        let config = crate::config::get();
+        let host = config.episode();
+        if !host.enabled() {
+            return Vec::new();
+        }
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        let host_params = host.scale_params();
+        let params = if host_params.enabled {
+            &host_params
+        } else {
+            params
+        };
+        ledger
+            .index
+            .episodes(person_id, conversation_id, now, params)
+    }
+
+    fn episode_followups_due(&self, now: DateTime<Utc>, budget: usize) -> Vec<EpisodeBrief> {
+        let Some(mut ledger) = lock_ledger() else {
+            return Vec::new();
+        };
+        ledger.expire(now);
+        ledger.index.episode_followups_due(now, budget)
+    }
 }
 
 pub(crate) fn open_promises_for(
@@ -1327,6 +1433,23 @@ pub(crate) fn open_threads_for(
     conversation_id: Option<ConversationId>,
 ) -> Vec<OpenThreadBrief> {
     HostQuietSpeakGate.open_threads(person_id, conversation_id, Utc::now())
+}
+
+pub(crate) fn feelings_for(
+    person_id: Option<PersonId>,
+    conversation_id: Option<ConversationId>,
+    params: &FeelingScaleParams,
+) -> Vec<FeelingBrief> {
+    HostQuietSpeakGate.feelings(person_id, conversation_id, Utc::now(), params)
+}
+
+#[cfg(test)]
+pub(crate) fn episodes_for(
+    person_id: Option<PersonId>,
+    conversation_id: Option<ConversationId>,
+    params: &EpisodeScaleParams,
+) -> Vec<EpisodeBrief> {
+    HostQuietSpeakGate.episodes(person_id, conversation_id, Utc::now(), params)
 }
 
 pub(crate) fn feelings_for_qq(
@@ -1354,6 +1477,13 @@ pub(crate) fn due_open_thread_followups() -> Vec<DueOpenThreadFollowup> {
         return Vec::new();
     };
     ledger.due_open_thread_followups(Utc::now())
+}
+
+pub(crate) fn due_episode_followups() -> Vec<DueEpisodeFollowup> {
+    let Some(mut ledger) = lock_ledger() else {
+        return Vec::new();
+    };
+    ledger.due_episode_followups(Utc::now())
 }
 
 pub(crate) fn record_feeling(
@@ -1427,6 +1557,59 @@ pub(crate) fn record_open_thread(
         persist_own_row(row).await;
     });
     true
+}
+
+pub(crate) fn record_episode(
+    item: BehavioralItem,
+    qq_group_id: Option<i64>,
+    qq_user_id: Option<i64>,
+) {
+    let config = crate::config::get();
+    let config = config.episode();
+    if !config.enabled() {
+        return;
+    }
+    let params = config.scale_params();
+    let row = {
+        let Some(mut ledger) = lock_ledger() else {
+            return;
+        };
+        ledger.record_episode(
+            item,
+            qq_group_id,
+            qq_user_id,
+            &params,
+            config.max_per_person() as usize,
+            config.max_total() as usize,
+        )
+    };
+    let Some(row) = row else {
+        return;
+    };
+    if crate::yunxi::behavioral_store().is_none() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_row(row).await;
+    });
+}
+
+pub(crate) fn clear_episode_due(id: yunxi_core::BehavioralItemId) {
+    let row = {
+        let Some(mut ledger) = lock_ledger() else {
+            return;
+        };
+        ledger.clear_episode_due(id)
+    };
+    let Some(row) = row else {
+        return;
+    };
+    if crate::yunxi::behavioral_store().is_none() {
+        return;
+    }
+    kovi::tokio::spawn(async move {
+        persist_own_row(row).await;
+    });
 }
 
 pub(crate) fn fulfill_own_promise(id: yunxi_core::BehavioralItemId) {
@@ -1974,5 +2157,68 @@ mod tests {
                 .quiet_reason(Some(person_id), Some(conversation_id), now)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn episodes_merge_near_duplicates_and_never_quiet() {
+        let mut ledger = QuietLedger::default();
+        let now = Utc::now();
+        let person_id = PersonId::new();
+        let conversation_id = ConversationId::new();
+        let params = EpisodeScaleParams::default();
+        let first = BehavioralItem::episode(
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            "late_night_talk".to_owned(),
+            "那晚你们熬夜聊到很晚".to_owned(),
+            0.4,
+            0.5,
+            now - Duration::hours(3),
+            now,
+            Vec::new(),
+            vec![person_id],
+            now,
+            Some(now - Duration::minutes(1)),
+            Some(now + Duration::days(30)),
+            0.85,
+        );
+        ledger
+            .record_episode(first, None, Some(42), &params, 4, 16)
+            .expect("first episode");
+        let near = BehavioralItem::episode(
+            QuietScopeKind::Person,
+            Some(person_id),
+            Some(conversation_id),
+            "late_night_talk".to_owned(),
+            "那晚你们熬夜聊到很晚啊".to_owned(),
+            0.5,
+            0.7,
+            now - Duration::hours(2),
+            now,
+            Vec::new(),
+            vec![person_id],
+            now,
+            None,
+            Some(now + Duration::days(30)),
+            0.9,
+        );
+        ledger
+            .record_episode(near, None, Some(42), &params, 4, 16)
+            .expect("merged episode");
+        let open = ledger
+            .index
+            .episodes(Some(person_id), Some(conversation_id), now, &params);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].key, "late_night_talk");
+        assert!(
+            ledger
+                .index
+                .quiet_reason(Some(person_id), Some(conversation_id), now)
+                .is_none()
+        );
+        let due = ledger.due_episode_followups(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].qq_user_id, Some(42));
     }
 }

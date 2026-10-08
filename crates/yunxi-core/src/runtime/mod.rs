@@ -4724,6 +4724,12 @@ impl CognitiveRuntime {
                     conversation_id,
                     now,
                     &crate::FeelingScaleParams::default(),
+                ))
+                .with_episodes(view.episodes(
+                    person_id,
+                    conversation_id,
+                    now,
+                    &crate::EpisodeScaleParams::default(),
                 ));
         }
 

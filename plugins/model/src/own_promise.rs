@@ -114,6 +114,15 @@ pub(crate) fn observe_delivered_reply(event_id: yunxi_core::EventId, reply: &str
     let Some(turn) = take_pending(event_id) else {
         return;
     };
+    crate::episode::note_turn(
+        turn.person_id,
+        turn.conversation_id,
+        turn.qq_group_id,
+        turn.qq_user_id,
+        &turn.inbound,
+        Some(&reply),
+        Utc::now(),
+    );
     kovi::tokio::spawn(async move {
         judge_turn(turn, Some(reply)).await;
     });
@@ -126,6 +135,15 @@ pub(crate) fn observe_silent_turn(event_id: yunxi_core::EventId) {
     let Some(turn) = take_pending(event_id) else {
         return;
     };
+    crate::episode::note_turn(
+        turn.person_id,
+        turn.conversation_id,
+        turn.qq_group_id,
+        turn.qq_user_id,
+        &turn.inbound,
+        None,
+        Utc::now(),
+    );
     if turn.inbound.trim().is_empty() {
         return;
     }
