@@ -181,6 +181,17 @@ autonomous_query_enabled = true
 autonomous_query_max_rounds = 2
 autonomous_query_max_results = 8
 autonomous_query_max_days = 3650
+semantic_retrieval_enabled = true
+retrieval_min_score_millis = 350
+retrieval_short_query_min_score_millis = 550
+retrieval_total_budget = 8
+retrieval_token_budget_chars = 1600
+retrieval_per_source_budget = 4
+retrieval_mmr_lambda_millis = 700
+retrieval_near_duplicate_jaccard_millis = 800
+retrieval_near_duplicate_cosine_millis = 950
+retrieval_window_turns = 6
+retrieval_uninformative_char_ceiling = 6
 
 [mind]
 # Mind v2 participates in normal Core decisions by default.

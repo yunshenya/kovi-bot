@@ -390,6 +390,22 @@ silent_turn_importance = 15
 # 同一会话每小时最多落档多少条沉默回合（默认 20）。护栏针对"接续窗口内确定性放行"：
 # 热闹的群能在一小时里让大量未点名消息进入语义评估。超限只留日志、不落档。
 silent_turn_hourly_limit = 20
+# 检索质量（phase 4）。关掉 semantic_retrieval_enabled 即立刻回到词面子串 +
+# 字典序融合 + 背景补满——那是 2026-10-08「差一点」召回 43 条的那一套。
+# 其它旋钮只在开关打开时生效。短 / 低信息量查询走更高的地板，常常召回 0 条。
+semantic_retrieval_enabled = true
+retrieval_min_score_millis = 350
+retrieval_short_query_min_score_millis = 550
+retrieval_total_budget = 8
+retrieval_token_budget_chars = 1600
+retrieval_per_source_budget = 4
+retrieval_mmr_lambda_millis = 700
+# 硬去重只收近乎同一句（Jaccard 0.8，或两边都有向量时 cosine 0.95）。
+# 「他喜欢爵士」和「他去看了爵士演出」要都留下；「他喜欢爵士。」才合并。
+retrieval_near_duplicate_jaccard_millis = 800
+retrieval_near_duplicate_cosine_millis = 950
+retrieval_window_turns = 6
+retrieval_uninformative_char_ceiling = 6
 
 [mind]
 enabled = true

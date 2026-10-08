@@ -51,6 +51,7 @@ mod relation_note_store;
 mod relation_store;
 pub(crate) mod release_gate;
 mod replay_store;
+mod retrieval_audit;
 mod schema;
 pub(crate) mod state_heartbeat;
 pub(crate) mod task_entry_store;
@@ -2053,6 +2054,14 @@ pub(crate) async fn record_turn_replay(
     if let Some(reason) = crate::media_context::take_gate_reason(event_id) {
         replay.decision_source = Some("understanding_gate".to_owned());
         replay.decision_reason = Some(reason);
+    }
+    if let Some(trace) = retrieval_audit::take() {
+        replay.decision_reason = Some(match replay.decision_reason.take() {
+            Some(existing) if !existing.is_empty() => {
+                format!("{existing}; retrieval={trace}")
+            }
+            _ => format!("retrieval={trace}"),
+        });
     }
     replay_store::append(
         pool,
