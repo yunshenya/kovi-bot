@@ -40,11 +40,29 @@ run() { local name="$1"; shift; if "$@" >/tmp/ci-local-step.out 2>&1; then echo 
 step "1 fmt";            run fmt cargo fmt --all -- --check
 step "2 clippy";         run clippy cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "3 平台依赖边界"
-for package in yunxi-core yunxi-cli; do
-  forbidden="$(cargo tree -p "$package" --edges normal --prefix none --format '{p}' |
-    awk '{ n=tolower($1); if (n ~ /^(kovi|onebot|sqlx|postgres|tokio-postgres|sea-orm|diesel)(-|$)/) print }')"
-  if [[ -n "$forbidden" ]]; then echo "[FAIL] $package: $forbidden"; fail="$fail platform-deps"; else echo "[OK] $package"; fi
-done
+# 直接执行 workflow 的正本：CLI 已允许导出工具使用 sqlx，Core 仍禁止。
+# 手抄第二份规则会把 CI 允许的依赖误判为失败，也会漏掉未来新增的边界。
+boundary_script="$(mktemp)"
+if python3 - >"$boundary_script" <<'PY'
+from pathlib import Path
+import re
+import textwrap
+
+workflow = Path(".github/workflows/ci.yml").read_text()
+pattern = (r"^      - name: Verify Yunxi platform dependency boundaries\n"
+           r"(?:^        [^\n]*\n)*?^        run: \|\n"
+           r"(?P<body>(?:^          [^\n]*\n|^\n)+)")
+matches = list(re.finditer(pattern, workflow, re.MULTILINE))
+if len(matches) != 1 or not matches[0]["body"].strip():
+    raise SystemExit("无法唯一抽取 workflow 平台依赖边界步骤")
+print(textwrap.dedent(matches[0]["body"]))
+PY
+then
+  run platform-deps bash -e -o pipefail "$boundary_script"
+else
+  echo "[FAIL] 无法读取正本平台依赖边界"; fail="$fail platform-deps"
+fi
+rm -f "$boundary_script"
 step "3.5 记忆引用对拍自检（夹具）"
 # 这条路径在真机上要等"有注入键 + 有语料回复"的轮次攒够才跑得到，而"写好了但没跑过"
 # 已经害过两次（§9.130/§9.131 里那两个 bug 就是这么藏的）。夹具让它在**每次本地全套**
