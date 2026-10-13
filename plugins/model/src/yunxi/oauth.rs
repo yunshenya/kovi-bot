@@ -629,11 +629,11 @@ pub(crate) fn load_at_checked(
     Ok(select_active(read_file_at(path)?, provider_id))
 }
 
-/// 某家供应商的全部账号（**没有 key**），当前使用的那一个带 `active = true`。
+#[cfg(test)]
+/// 测试用账号读取包装（**没有 key**），当前使用的那一个带 `active = true`。
 ///
-/// 只有带路径的这一份：唯一的生产调用方是 `GET /api/oauth/providers`，它把路径一路
-/// 传下来（`oauth_api::payload_at`），好让用例拿一个临时目录就能整份断言响应里有没有
-/// 密钥。没有"用默认路径"的那层包装，也就不存在"某条路绕过了注入"的可能。
+/// 生产面板使用 `accounts_at_checked` 区分空账号表与读取失败；这里只给测试
+/// 提供空表兜底，路径仍由用例的临时目录注入。
 ///
 /// 读不到文件、或者这一家一个账号都没有时返回空表——"没有账号"不是一种错误；
 /// 文件**坏了**也会说一次（节流），见 [`report_read_error`]。
@@ -647,7 +647,7 @@ pub(crate) fn accounts_at(path: &std::path::Path, provider_id: &str) -> Vec<Acco
     }
 }
 
-/// 与 [`accounts_at`] 同一份读取，但把"读不出来"如实返回（面板要分开说）。
+/// 返回账号摘要或读取错误，供生产面板区分无账号与存储不可用。
 pub(crate) fn accounts_at_checked(
     path: &std::path::Path,
     provider_id: &str,
