@@ -7119,6 +7119,17 @@ fn addressed_gap_wait_ms(
     (remaining > 0 && remaining <= max_wait_ms).then_some(remaining)
 }
 
+/// An ongoing exchange deserves the same bounded wait as an explicit
+/// address. Ambient interjections still drop out when their gap is closed.
+fn group_turn_gap_wait_ms(
+    message: &yunxi_core::MessageReceivedEvent,
+    snapshot: &crate::model::GroupReplyBudgetSnapshot,
+) -> Option<u64> {
+    (explicitly_addressed_group_message(message) || message.continuation_to_agent)
+        .then(|| addressed_gap_wait_ms(snapshot, CORE_ADDRESSED_GAP_MAX_WAIT_MS))
+        .flatten()
+}
+
 /// 结合发言者身份给出这一轮的间隔：管理员是明确指令的发出者，间隔不该把他
 /// 的话挡在门外，因此按 0 秒处理（频率上限 `reply_rate_limit` 仍对所有人一致，
 /// 防刷屏的总额度没有被放开）。
@@ -8326,14 +8337,10 @@ impl ModelBackend for KoviModelBackend {
                             budget_class,
                         )
                         .await;
-                        // 点名她、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
+                        // 点名或正在接续、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
                         // 线上 2026-09-14 20:44 就是这么丢掉一条 @ 的——只差 9.5 秒，
                         // 他连 @ 四次都没人理，最后以为被拉黑。
-                        let wait_ms = addressed
-                            .then(|| {
-                                addressed_gap_wait_ms(&snapshot, CORE_ADDRESSED_GAP_MAX_WAIT_MS)
-                            })
-                            .flatten();
+                        let wait_ms = group_turn_gap_wait_ms(group_message, &snapshot);
                         if let Some(wait_ms) = wait_ms {
                             kovi::log::info!(
                                 "Yunxi Core addressed reply deferred: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
@@ -12012,6 +12019,33 @@ mod tests {
         // 已经到点、或读不到间隔：不必等。
         assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), MAX), None);
         assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), MAX), None);
+    }
+
+    #[test]
+    fn a_continuation_waits_for_a_short_gap_but_never_bypasses_the_quota() {
+        let continuation = group_continuation_input();
+        let WorldEventKind::MessageReceived(message) = continuation.event.kind() else {
+            panic!("group fixture must be a received message");
+        };
+        let snapshot = crate::model::GroupReplyBudgetSnapshot {
+            gap_remaining_ms: Some(15_000),
+            replies_in_window: 2,
+            rate_limit: 10,
+        };
+        assert_eq!(
+            super::group_turn_gap_wait_ms(message, &snapshot),
+            Some(15_000)
+        );
+        let full = crate::model::GroupReplyBudgetSnapshot {
+            replies_in_window: 10,
+            ..snapshot
+        };
+        assert_eq!(super::group_turn_gap_wait_ms(message, &full), None);
+        let ambient = group_message_input(false);
+        let WorldEventKind::MessageReceived(message) = ambient.event.kind() else {
+            panic!("group fixture must be a received message");
+        };
+        assert_eq!(super::group_turn_gap_wait_ms(message, &snapshot), None);
     }
 
     #[test]

@@ -4669,6 +4669,20 @@ impl CognitiveTurnObserver for KoviCoreObserver<'_> {
 impl KoviCoreObserver<'_> {
     /// Applies Core's verdict to the host's delivery, memory, and lease state.
     async fn on_turn_inner(&mut self, event: &WorldEvent, report: &TurnReport) {
+        if report.autonomous_tick {
+            kovi::log::info!(
+                "Yunxi autonomous turn settled: event_id={} conversation_id={:?} delivered={} directive={:?} expression={:?} disposition={:?}",
+                event.id(),
+                event.scope().conversation_id(),
+                report.delivered_replies.len(),
+                report.expected_directive,
+                report
+                    .observed
+                    .as_ref()
+                    .and_then(|observation| observation.expression_disposition),
+                report.autonomous,
+            );
+        }
         // **补交的回合走完了：她到底开没开口。**
         //
         // 补交那条路的日志到"已交给 Core 当候选"就断了，而**候选不等于开口**：

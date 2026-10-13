@@ -2317,13 +2317,19 @@ impl CognitiveRuntime {
         // 判据表不合法只可能来自编程错误：它进门时已经在事件校验里过了一遍
         // （`AutonomousConversationTickEvent::validate`）。真出现时按"没有理由"处理
         // ——主动开口可以被放弃，不该因为它把回合带崩；留痕在决策账本的理由里。
+        let mut review_current_topic = false;
         let signals = crate::proactive::project_initiative(
             candidate,
             tuning,
             target,
             context.minimum_salience(),
         )
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .or_else(|| {
+            let signals = conversation_continuation_signals(input, candidate, target, now);
+            review_current_topic = signals.is_some();
+            signals
+        });
         let Some(signals) = signals else {
             return Some(ExpressionGate::Prejudged {
                 reason: crate::ExpressionSilenceReason::NoGroundedSignal,
@@ -2388,9 +2394,9 @@ impl CognitiveRuntime {
             },
             verdict,
         );
-        Some(ExpressionGate::Assessed(self.finish_expression_pass(
-            event, attention, input, assessment, now,
-        )))
+        let mut pass = self.finish_expression_pass(event, attention, input, assessment, now);
+        pass.review_current_topic = review_current_topic;
+        Some(ExpressionGate::Assessed(pass))
     }
 
     /// 判定之后那两件事：这一轮的记忆编码，以及"模型会看到的"那一份。
@@ -2428,6 +2434,7 @@ impl CognitiveRuntime {
             disposition,
             encoding,
             encoding_evidence: evidence,
+            review_current_topic: false,
         }
     }
 
@@ -2679,10 +2686,11 @@ impl CognitiveRuntime {
         pass: &ExpressionPass,
     ) -> Option<crate::ExpressionAuthority> {
         use crate::ExpressionAuthority::{Ordinary, Prohibited, Protected};
-        // 自主 tick 的 minimum_salience 是宿主决定"值不值得启动这一轮"的硬门，
-        // 不是模型可以反向改判的表达偏好。入站消息的普通 NoImpulse 不走这里：
-        // 它仍会形成提案，让完整上下文获得一次复核机会。
+        // 随机主动接触的 minimum_salience 是宿主的启动门槛。带租约且有新鲜
+        // 会话话题的续聊则允许一次普通复核，与入站的 NoImpulse 相同；冷却、
+        // 配额、负载与禁言仍是下一层的硬否决。
         if matches!(event.kind(), WorldEventKind::AutonomousConversationTick(_))
+            && !pass.review_current_topic
             && matches!(
                 pass.assessment.decision(),
                 ExpressionDecision::Silence(silence)
@@ -5114,6 +5122,9 @@ impl CognitiveRuntime {
 
 /// 一次表达闸门的产物：判定本身 + 同一批状态上算出来的记忆编码判据。
 struct ExpressionPass {
+    /// A fresh scoped topic may receive ordinary model review even when its
+    /// memory importance is too low for an unsolicited durable-memory share.
+    review_current_topic: bool,
     assessment: ExpressionAssessment,
     /// **这一轮的冲动处置**，当场从 `assessment` 取出（判据只有一处：
     /// [`ExpressionAssessment::disposition`]）。它随观察结果走到回合报告，
@@ -5173,6 +5184,65 @@ fn prejudged_initiative_silence(
 /// **它原本写在宿主里**（`decide_with_state` 的第一段闸门），并进回合之后搬到这里：
 /// 判定点只能有一个，硬闸门跟着它一起走，否则"她今天不该开口"会在两个地方各判一次。
 const MIN_INITIATIVE_SOCIAL_ENERGY: u8 = 30;
+
+/// A leased conversation turn may consider the current discussion without
+/// requiring it to qualify as a durable memory worth sharing later. Random
+/// reach-outs have no lease and retain their original grounding thresholds.
+/// This grants a review opportunity, not permission to deliver: the same
+/// Executive vetoes, reply budget and host claim fencing still apply.
+fn conversation_continuation_signals(
+    input: &PlannerInput,
+    candidate: crate::ProactiveCandidate,
+    target: crate::SpeakTarget,
+    now: DateTime<Utc>,
+) -> Option<crate::InitiativeSignals> {
+    let WorldEventKind::AutonomousConversationTick(tick) = input.event.kind() else {
+        return None;
+    };
+    tick.claim_token?;
+    let crate::SpeakTarget::Conversation(conversation_id) = target else {
+        return None;
+    };
+    let conversation = input.state.conversation.as_ref()?;
+    if conversation.conversation_id() != conversation_id || candidate.recent_event_salience() == 0 {
+        return None;
+    }
+    // Inspect the latest human turn, never an older topic underneath a new
+    // message or her own outbound text. The five-minute horizon matches the
+    // live discussion window; an old memory alone cannot seed this path.
+    let latest = conversation
+        .recent_events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == EventType::MessageReceived)?;
+    let age = now.signed_duration_since(latest.occurred_at);
+    if age < chrono::Duration::zero() || age > chrono::Duration::minutes(5) {
+        return None;
+    }
+    let text = latest.text.as_deref()?.trim();
+    if latest.person_id.is_none()
+        || text.chars().count() < 8
+        || (text.starts_with('[') && text.ends_with(']'))
+    {
+        return None;
+    }
+    crate::InitiativeSignals::new(
+        f32::from(candidate.recent_event_salience()) / 100.0,
+        0.0,
+        f32::from(candidate.curiosity()) / 100.0,
+        f32::from(candidate.familiarity()) / 100.0,
+        0.0,
+        tick.conversation_kind == Some(ConversationKind::Group),
+        f32::from(candidate.venue_comfort().unwrap_or(0)) / 100.0,
+        target,
+        crate::ExpressionMotive::React,
+        0,
+        text.chars()
+            .take(crate::MAX_THOUGHT_SUBJECT_CHARS)
+            .collect::<String>(),
+    )
+    .ok()
+}
 
 /// 一次判定落进决策账本时用的理由标签。
 fn expression_reason_tags(decision: &ExpressionDecision) -> Vec<crate::ExecutiveReasonTag> {
@@ -16396,6 +16466,147 @@ mod tests {
                 tuning: Some(crate::ProactiveTuning::default()),
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn leased_continuation_reviews_a_fresh_topic_without_relaxing_reach_out_gates() {
+        let conversation_id = ConversationId::new();
+        let sender = PersonId::new();
+        let now = Utc::now();
+        let (_, mut runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::new(Arc::new(FakeModel)),
+        )
+        .expect("runtime builds");
+        let (model, calls, seen) = RecordingModel::new();
+        runtime = runtime.with_planner(Planner::from_model(model));
+        let inbound = message(conversation_id, sender, ConversationKind::Group);
+        let WorldEventKind::MessageReceived(mut human) = inbound.kind().clone() else {
+            unreachable!()
+        };
+        human.content = MessageContent::text("新视频我打算用这个做背景音乐");
+        human.timestamp = now - chrono::Duration::seconds(45);
+        runtime.process_event(WorldEvent::message_received(EventPriority::Normal, human));
+        let tick = |leased: bool, cooldown, limit, age: i64| {
+            WorldEvent::new(
+                now + chrono::Duration::seconds(age),
+                EventScope::Conversation { conversation_id },
+                EventPriority::Low,
+                WorldEventKind::AutonomousConversationTick(
+                    crate::AutonomousConversationTickEvent {
+                        conversation_kind: Some(ConversationKind::Group),
+                        claim_token: leased.then_some(1),
+                        context: Some(
+                            crate::ProactiveContext::new(100, 0, 38)
+                                .expect("valid context")
+                                .with_global_suppression(cooldown, limit),
+                        ),
+                        candidate: Some(
+                            crate::ProactiveCandidate::new(None, 80, 20, 40, 40, 0)
+                                .expect("ordinary chat anchor")
+                                .with_venue_comfort(80)
+                                .expect("comfort"),
+                        ),
+                        tuning: Some(crate::ProactiveTuning::default()),
+                        ..Default::default()
+                    },
+                ),
+            )
+        };
+        let arbiter = ActionArbiter::new(ActionArbiterConfig::default());
+        for event in [
+            tick(false, false, false, 0),
+            tick(true, true, false, 0),
+            tick(true, false, true, 0),
+        ] {
+            runtime
+                .process_event_with_planner_and_actions(event, &arbiter, &FakeActionPort)
+                .await
+                .expect("valid silent turn");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "random reach-out and vetoed turns stay closed"
+            );
+        }
+        runtime
+            .process_event_with_planner_and_actions(
+                tick(true, false, false, 0),
+                &arbiter,
+                &FakeActionPort,
+            )
+            .await
+            .expect("current topic reaches review");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a fresh topic must reach the model once"
+        );
+        let inputs = seen.lock().expect("recorded inputs");
+        let input = inputs.last().expect("one review");
+        let proposal = input
+            .expression_proposal
+            .as_ref()
+            .expect("grounded proposal");
+        assert_eq!(proposal.authority(), crate::ExpressionAuthority::Ordinary);
+        let candidate = match input.event.kind() {
+            WorldEventKind::AutonomousConversationTick(tick) => tick.candidate.unwrap(),
+            _ => unreachable!(),
+        };
+        let target = crate::SpeakTarget::Conversation(conversation_id);
+        let signal = super::conversation_continuation_signals(input, candidate, target, now)
+            .expect("fresh scoped evidence");
+        assert!(
+            signal.summary.contains("背景音乐")
+                && input
+                    .state
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .recent_events
+                    .iter()
+                    .any(|event| event
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("背景音乐"))),
+            "the concrete topic must travel to generation"
+        );
+        assert!(
+            super::conversation_continuation_signals(
+                input,
+                candidate,
+                target,
+                now + chrono::Duration::minutes(6)
+            )
+            .is_none(),
+            "old topics cannot seed a review"
+        );
+        assert!(
+            super::conversation_continuation_signals(
+                input,
+                candidate,
+                crate::SpeakTarget::Conversation(ConversationId::new()),
+                now
+            )
+            .is_none(),
+            "another conversation cannot borrow this topic"
+        );
+        let mut short = input.clone();
+        let latest = short
+            .state
+            .conversation
+            .as_mut()
+            .unwrap()
+            .recent_events
+            .iter_mut()
+            .rev()
+            .find(|event| event.event_type == crate::EventType::MessageReceived)
+            .unwrap();
+        latest.text = Some("嗯嗯".to_owned());
+        assert!(
+            super::conversation_continuation_signals(&short, candidate, target, now).is_none(),
+            "a short new message cannot borrow an older topic"
+        );
     }
 
     /// **判定在回合里做一次，而且只在有读数时做。**

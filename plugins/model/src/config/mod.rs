@@ -1198,18 +1198,9 @@ mod tests {
         );
     }
 
-    /// **发布出去的群聊节奏必须仍然是"收着"的。**
-    ///
-    /// 2026-09-27 用户口径：群里她"每条都接"，主动开口要明显收（活跃时段大约每
-    /// 2~3 分钟最多 1 条）。这条判据把当时定下的四个不变量钉在**仓库里那两份配置**
-    /// 上：接续要有最小间隔、焦点窗口不许超过"她下次能开口"的等待、未点名主动开口
-    /// 的下限不许低于两分钟、延后晋升不许回到 `all`（那一档等于把已经决定不接的
-    /// 消息从后面补回 Core，线上 5.4 天补了 84 次）。
-    ///
-    /// 为什么值得一条测试：这四项都是**数值**，任何一个被改回宽松值都不会让编译或
-    /// 别的用例变红，而线上表现要到下一次读数才看得出来（"每条都接"就是这么来的）。
-    ///
-    /// 变异：把 `bot.conf.toml` 的 `continuation_reply_gap_secs` 改回 0 ⇒ 这条红。
+    /// 接续对话有短间隔且能活过这段等待；普通未点名插话仍然低频。
+    /// 2026-10-14 用户确认恢复自然接话，不能再把接续与随机插话一起限到两分钟。
+    /// 变异：接续间隔改回 120，或焦点 TTL 改成不超过接续间隔，均应失败。
     #[test]
     fn shipped_group_pacing_keeps_unsolicited_replies_rationed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1229,9 +1220,13 @@ mod tests {
                 .validate()
                 .unwrap_or_else(|error| panic!("{name} 的群聊节奏配置自身不合法：{error}"));
             assert!(
-                group.effective_continuation_reply_gap_secs() >= 120,
-                "{name}: 接续回复的最小间隔被放回 {0} 秒——它是「每句都接」的主通道",
+                (1..=20).contains(&group.effective_continuation_reply_gap_secs()),
+                "{name}: 接续回复间隔应在 1–20 秒，当前 {0} 秒",
                 group.effective_continuation_reply_gap_secs(),
+            );
+            assert!(
+                group.continuation_focus_ttl_secs() > group.effective_continuation_reply_gap_secs(),
+                "{name}: 对话焦点必须活过接续回复间隔",
             );
             assert!(
                 group.reply_gap_secs() >= 120,
