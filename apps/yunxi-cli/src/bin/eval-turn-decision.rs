@@ -10,8 +10,7 @@ use tracing::info;
 use yunxi_neuro::{
     ClassMetrics, FeatureSchema, LookupTableBaseline, TrivialFeatureBaseline, average_precision,
     evaluate_binary, evaluate_scores, inspect_model_file, load_trained_model, reliability_table,
-    resolve_window_days, split_holdout, train_lookup_table_baseline,
-    train_trivial_feature_baseline, tune_binary_threshold, wilson_interval,
+    resolve_window_days, split_holdout, tune_binary_threshold, wilson_interval,
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -207,33 +206,7 @@ fn run(args: &Args) -> Result<EvalReport, Box<dyn std::error::Error>> {
         hold_rows.len()
     );
 
-    let mut lr = train_trivial_feature_baseline(fit_rows, 80);
-    let mut lookup = train_lookup_table_baseline(fit_rows, 1.0);
-    if !hold_rows.is_empty() {
-        let hold_labels: Vec<bool> = hold_rows
-            .iter()
-            .map(|row| row.chosen_action == "speak")
-            .collect();
-        let lookup_scores: Vec<f32> = hold_rows
-            .iter()
-            .map(|row| lookup.predict_proba(row))
-            .collect();
-        let (t, f1) = tune_binary_threshold(
-            &lookup_scores,
-            &hold_labels,
-            &yunxi_neuro::default_threshold_grid(),
-        );
-        eprintln!("[INFO] 查找表 holdout 调阈值 → {t:.2} (F1={f1:.3})");
-        lookup = lookup.with_threshold(t);
-        let lr_scores: Vec<f32> = hold_rows.iter().map(|row| lr.predict_proba(row)).collect();
-        let (t, f1) = tune_binary_threshold(
-            &lr_scores,
-            &hold_labels,
-            &yunxi_neuro::default_threshold_grid(),
-        );
-        eprintln!("[INFO] 逻辑回归 holdout 调阈值 → {t:.2} (F1={f1:.3})");
-        lr = lr.with_threshold(t);
-    }
+    let (lr, lookup) = yunxi_neuro::calibrated_baselines(&train_rows, args.threshold_holdout);
 
     let lr_scores: Vec<f32> = rows.iter().map(|row| lr.predict_proba(row)).collect();
     let lookup_scores: Vec<f32> = rows.iter().map(|row| lookup.predict_proba(row)).collect();
@@ -644,6 +617,36 @@ mod tests {
         );
         assert!(report.lr_ap.is_finite() && report.lookup_ap.is_finite());
         assert!(report.strongest_ap <= report.lr_ap.max(report.lookup_ap) + 1e-6);
+    }
+
+    #[test]
+    fn eval_refits_the_baseline_on_all_training_rows() {
+        let train_path = unique_path("refit-train", "jsonl");
+        let test_path = unique_path("refit-test", "jsonl");
+        let mut train = cell_rows(10, "attend", "message_received", true);
+        train.extend(cell_rows(40, "ignore", "idle_tick", false));
+        train.extend(cell_rows(50, "attend", "message_received", false));
+        for (index, row) in train.iter_mut().enumerate() {
+            row["occurred_at"] = serde_json::json!(stamp(index));
+        }
+        let mut test = cell_rows(20, "attend", "message_received", true);
+        test.extend(cell_rows(20, "ignore", "idle_tick", false));
+        write_jsonl(&train_path, &train);
+        write_jsonl(&test_path, &test);
+        let report = run(&Args {
+            model_path: unique_path("missing", "bin"),
+            train_jsonl: train_path.clone(),
+            test_jsonl: test_path.clone(),
+            threshold_holdout: 0.5,
+            window_days: None,
+        })
+        .unwrap();
+        std::fs::remove_file(train_path).unwrap();
+        std::fs::remove_file(test_path).unwrap();
+        assert_eq!(
+            report.lookup_f1, 0.0,
+            "partial-fit baseline would incorrectly score F1=1"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! 训练时保证：CLI 拒绝写入验证集不超过规则基线的模型 (除非 --force)。
 
 use crate::encoder::SharedEncoder;
-use crate::heads::{HeadMode, TurnDecision, TurnDecisionHead, TurnDecisionOutput};
+use crate::heads::{HeadMode, NeuroHead, TurnDecision, TurnDecisionHead, TurnDecisionOutput};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -148,10 +148,14 @@ impl CircuitBreaker {
         let actual_rate = actual_speak_count as f32 / self.window.len() as f32;
 
         // 熔断条件：speak rate 偏离 >3x 或长时间全静默
-        let deviation = (actual_rate / self.expected_speak_rate.max(0.01)).abs();
+        let expected = self.expected_speak_rate.max(0.01);
+        let excessive = actual_rate > expected * 3.0;
+        let insufficient = actual_rate < expected / 3.0;
         let all_silent = actual_speak_count == 0;
 
-        if (deviation > 3.0 || (all_silent && self.expected_speak_rate > 0.02)) && !self.tripped {
+        if (excessive || insufficient || (all_silent && self.expected_speak_rate > 0.02))
+            && !self.tripped
+        {
             tracing::warn!(
                 actual_rate,
                 expected = self.expected_speak_rate,
@@ -284,12 +288,16 @@ impl NeuroRuntime {
 
     /// 检查 turn_decision 头是否可用。
     pub fn turn_decision_available(&self) -> bool {
-        if !self.config.enabled {
+        if self.turn_decision_mode() == HeadMode::Off {
             return false;
         }
 
         // 断路器熔断时视为不可用
-        if self.circuit_breaker.lock().unwrap().is_tripped() {
+        if self
+            .circuit_breaker
+            .lock()
+            .map_or(true, |cb| cb.is_tripped())
+        {
             return false;
         }
 
@@ -306,7 +314,7 @@ impl NeuroRuntime {
             .heads
             .get("turn_decision")
             .map(|cfg| cfg.mode)
-            .unwrap_or(HeadMode::Active)
+            .unwrap_or(HeadMode::Off)
     }
 
     /// 推理 turn_decision (shadow 或 active)。
@@ -328,11 +336,26 @@ impl NeuroRuntime {
         let encoder = self.encoder.as_ref()?;
         let head = self.turn_decision_head.as_ref()?;
 
+        if raw_features.len() != encoder.input_dim()
+            || raw_features.iter().any(|value| !value.is_finite())
+        {
+            self.metrics
+                .turn_decision_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
         self.metrics
             .encoder_requests
             .fetch_add(1, Ordering::Relaxed);
 
         let encoded = encoder.encode(raw_features);
+        if encoded.len() != head.input_dim() || encoded.iter().any(|value| !value.is_finite()) {
+            self.metrics
+                .turn_decision_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let output = head.predict_structured(&encoded);
 
         // 验证输出：NaN/Inf/超范围 → 降级
@@ -352,8 +375,15 @@ impl NeuroRuntime {
 
         // 记录到断路器
         let spoke = output.decision != TurnDecision::Silent;
-        if let Ok(mut cb) = self.circuit_breaker.lock() {
+        let allowed = self.circuit_breaker.lock().is_ok_and(|mut cb| {
             cb.record_decision(spoke);
+            !cb.is_tripped()
+        });
+        if !allowed {
+            self.metrics
+                .turn_decision_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
         }
 
         Some(output)
@@ -401,7 +431,10 @@ impl NeuroRuntime {
                 .metrics
                 .turn_decision_shadow_divergences
                 .load(Ordering::Relaxed),
-            circuit_breaker_tripped: self.circuit_breaker.lock().unwrap().is_tripped(),
+            circuit_breaker_tripped: self
+                .circuit_breaker
+                .lock()
+                .map_or(true, |cb| cb.is_tripped()),
         }
     }
 }
@@ -446,6 +479,12 @@ impl yunxi_core::TurnDecisionAdvisor for NeuroRuntime {
         let output = self.predict_turn_decision(&turn_features.features)?;
 
         let should_speak = output.decision != TurnDecision::Silent;
+        if self.turn_decision_mode() == HeadMode::Shadow {
+            if should_speak != (replay.chosen_action == "speak") {
+                self.record_turn_decision_divergence();
+            }
+            return None;
+        }
         Some(yunxi_core::TurnAdvice {
             speak_probability: output.speak_prob,
             should_speak,
@@ -619,6 +658,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shadow_advisor_records_divergence_without_overriding_rules() {
+        use yunxi_core::TurnDecisionAdvisor;
+        let mut runtime = runtime_with_loaded_models();
+        runtime.config.heads.get_mut("turn_decision").unwrap().mode = HeadMode::Shadow;
+        runtime
+            .turn_decision_head
+            .as_mut()
+            .unwrap()
+            .set_speak_threshold(0.0);
+        assert!(runtime.advise(&test_replay()).is_none());
+        assert_eq!(runtime.metrics_snapshot().turn_decision_predictions, 1);
+        assert_eq!(
+            runtime.metrics_snapshot().turn_decision_shadow_divergences,
+            1
+        );
+        let mut replay = test_replay();
+        replay.chosen_action = "speak".to_owned();
+        assert!(runtime.advise(&replay).is_none());
+        assert_eq!(
+            runtime.metrics_snapshot().turn_decision_shadow_divergences,
+            1
+        );
+    }
+
+    #[test]
+    fn off_mode_cannot_predict_with_loaded_weights() {
+        let mut runtime = runtime_with_loaded_models();
+        runtime.config.heads.get_mut("turn_decision").unwrap().mode = HeadMode::Off;
+        assert!(!runtime.turn_decision_available());
+        assert!(runtime.predict_turn_decision(&[0.0; 44]).is_none());
+    }
+
+    #[test]
+    fn invalid_features_fall_back_before_inference() {
+        let runtime = runtime_with_loaded_models();
+        for features in [
+            vec![],
+            vec![0.0; 43],
+            vec![0.0; 45],
+            vec![f32::NAN; 44],
+            vec![f32::INFINITY; 44],
+        ] {
+            assert!(runtime.predict_turn_decision(&features).is_none());
+        }
+        assert_eq!(runtime.metrics_snapshot().turn_decision_fallbacks, 5);
+        assert_eq!(runtime.metrics_snapshot().encoder_requests, 0);
+        assert!(runtime.predict_turn_decision(&[0.0; 44]).is_some());
+    }
+
+    #[test]
+    fn overflowing_hidden_activations_fall_back_before_head_inference() {
+        let mut runtime = runtime_with_loaded_models();
+        let mlp = crate::mlp::Mlp::from_weights(
+            44,
+            16,
+            vec![f32::MAX; 44 * 16],
+            vec![0.0; 16],
+            vec![1.0; 16],
+            0.0,
+        )
+        .unwrap();
+        runtime.encoder = Some(SharedEncoder::from_mlp(
+            mlp,
+            crate::EncoderConfig {
+                hidden_size: 16,
+                output_dim: 16,
+            },
+            crate::ENCODER_SCHEMA_VERSION.to_owned(),
+        ));
+        assert!(runtime.predict_turn_decision(&[1.0; 44]).is_none());
+        assert_eq!(runtime.metrics_snapshot().turn_decision_predictions, 0);
+        assert_eq!(runtime.metrics_snapshot().turn_decision_fallbacks, 1);
+    }
+
+    #[test]
+    fn breaker_rejects_the_prediction_that_trips_it() {
+        let mut runtime = runtime_with_loaded_models();
+        runtime
+            .turn_decision_head
+            .as_mut()
+            .unwrap()
+            .set_speak_threshold(0.0);
+        for _ in 0..199 {
+            assert!(runtime.predict_turn_decision(&[0.0; 44]).is_some());
+        }
+        assert!(runtime.predict_turn_decision(&[0.0; 44]).is_none());
+        assert!(runtime.metrics_snapshot().circuit_breaker_tripped);
+        assert_eq!(runtime.metrics_snapshot().turn_decision_fallbacks, 1);
+    }
+
+    #[test]
+    fn breaker_trips_on_nonzero_but_threefold_low_speak_rate() {
+        let mut cb = CircuitBreaker::new(200, 0.04);
+        for i in 0..200 {
+            cb.record_decision(i == 0);
+        }
+        assert!(cb.is_tripped());
+    }
+
     fn test_replay() -> yunxi_core::TurnReplay {
         use yunxi_core::replay::{DETERMINISTIC_PROPENSITY, REPLAY_POLICY_VERSION, TurnReplay};
         TurnReplay {
@@ -640,6 +779,72 @@ mod tests {
             decision_reason: None,
             hour_of_day: Some(12),
             pre_decision: None,
+        }
+    }
+
+    #[test]
+    fn advisor_uses_the_same_pre_decision_vector_as_offline_training() {
+        use yunxi_core::{PreDecisionFeatures, TurnDecisionAdvisor};
+        let runtime = runtime_with_loaded_models();
+        let mut replay = test_replay();
+        let mut row = crate::TurnReplayRow {
+            salience: 50,
+            attention: "attend".into(),
+            priority: "normal".into(),
+            scope_kind: "conversation".into(),
+            event_type: "message_received".into(),
+            hour_of_day: Some(12),
+            mentioned_bot: Some(true),
+            reply_to_bot: Some(true),
+            is_private: Some(false),
+            secs_since_bot_spoke: Some(30),
+            secs_since_last_inbound: Some(2),
+            burst_len: Some(3),
+            group_activity_1m: Some(8),
+            msg_chars: Some(45),
+            has_question: Some(true),
+            pre_state_delta_lines: Some(2),
+            turngate_score: Some(0.7),
+            ..Default::default()
+        };
+        replay.pre_decision = Some(PreDecisionFeatures {
+            mentioned_bot: true,
+            reply_to_bot: true,
+            is_private: false,
+            secs_since_bot_spoke: Some(30),
+            secs_since_last_inbound: Some(2),
+            burst_len: 3,
+            group_activity_1m: 8,
+            msg_chars: 45,
+            has_question: true,
+            pre_state_delta_lines: 2,
+            turngate_score: Some(0.7),
+        });
+        for known in [true, false] {
+            if !known {
+                replay.pre_decision = None;
+                row = crate::TurnReplayRow {
+                    salience: 50,
+                    attention: "attend".into(),
+                    priority: "normal".into(),
+                    scope_kind: "conversation".into(),
+                    event_type: "message_received".into(),
+                    hour_of_day: Some(12),
+                    ..Default::default()
+                };
+            }
+            let features = crate::extract_features_from_replay(&row).features;
+            let expected = runtime
+                .turn_decision_head
+                .as_ref()
+                .unwrap()
+                .predict_structured(&runtime.encoder.as_ref().unwrap().encode(&features));
+            let actual = runtime.advise(&replay).unwrap();
+            assert_eq!(actual.speak_probability, expected.speak_prob);
+            assert_eq!(
+                actual.should_speak,
+                expected.decision != TurnDecision::Silent
+            );
         }
     }
 

@@ -155,6 +155,34 @@ pub fn strongest_baseline_f1(f1s: &[f32]) -> f32 {
     f1s.iter().copied().fold(0.0, f32::max)
 }
 
+/// Shared train/eval contract: tune thresholds on the training tail, then
+/// refit both baselines on all training rows. No validation/test rows enter.
+/// A neural `--no-refit` experiment must not weaken its competitors.
+pub fn calibrated_baselines(
+    rows: &[TurnReplayRow],
+    holdout_fraction: f32,
+) -> (TrivialFeatureBaseline, LookupTableBaseline) {
+    let (fit, hold) = crate::split_holdout(rows, holdout_fraction);
+    let lr = train_trivial_feature_baseline(fit, 80);
+    let lookup = train_lookup_table_baseline(fit, 1.0);
+    if hold.is_empty() {
+        return (lr, lookup);
+    }
+    let labels: Vec<bool> = hold
+        .iter()
+        .map(|row| row.chosen_action == "speak")
+        .collect();
+    let lr_scores: Vec<f32> = hold.iter().map(|row| lr.predict_proba(row)).collect();
+    let lookup_scores: Vec<f32> = hold.iter().map(|row| lookup.predict_proba(row)).collect();
+    let grid = crate::default_threshold_grid();
+    let (lr_threshold, _) = crate::tune_binary_threshold(&lr_scores, &labels, &grid);
+    let (lookup_threshold, _) = crate::tune_binary_threshold(&lookup_scores, &labels, &grid);
+    (
+        train_trivial_feature_baseline(rows, 80).with_threshold(lr_threshold),
+        train_lookup_table_baseline(rows, 1.0).with_threshold(lookup_threshold),
+    )
+}
+
 /// 在训练集上拟合平凡特征逻辑回归。
 pub fn train_trivial_feature_baseline(
     rows: &[TurnReplayRow],
@@ -339,6 +367,39 @@ pub fn evaluate_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibrated_baselines_refit_all_training_rows_and_keep_holdout_thresholds() {
+        let mut rows = vec![xor_row("attend", "message_received", false); 80];
+        rows.extend(vec![xor_row("attend", "message_received", true); 20]);
+        let (fit, hold) = crate::split_holdout(&rows, 0.2);
+        let labels = vec![true; hold.len()];
+        let fit_lr = train_trivial_feature_baseline(fit, 80);
+        let fit_lookup = train_lookup_table_baseline(fit, 1.0);
+        let lr_scores: Vec<_> = hold.iter().map(|r| fit_lr.predict_proba(r)).collect();
+        let lookup_scores: Vec<_> = hold.iter().map(|r| fit_lookup.predict_proba(r)).collect();
+        let lr_t =
+            crate::tune_binary_threshold(&lr_scores, &labels, &crate::default_threshold_grid()).0;
+        let lookup_t =
+            crate::tune_binary_threshold(&lookup_scores, &labels, &crate::default_threshold_grid())
+                .0;
+        let (lr, lookup) = calibrated_baselines(&rows, 0.2);
+        assert_eq!(lr.threshold(), lr_t);
+        assert_eq!(lookup.threshold(), lookup_t);
+        assert_eq!(
+            lr.predict_proba(&rows[0]),
+            train_trivial_feature_baseline(&rows, 80).predict_proba(&rows[0])
+        );
+        assert_eq!(
+            lookup.predict_proba(&rows[0]),
+            train_lookup_table_baseline(&rows, 1.0).predict_proba(&rows[0])
+        );
+        assert_ne!(lr.predict_proba(&rows[0]), fit_lr.predict_proba(&rows[0]));
+        assert_ne!(
+            lookup.predict_proba(&rows[0]),
+            fit_lookup.predict_proba(&rows[0])
+        );
+    }
 
     fn row(attention: &str, event_type: &str, speak: bool) -> TurnReplayRow {
         TurnReplayRow {

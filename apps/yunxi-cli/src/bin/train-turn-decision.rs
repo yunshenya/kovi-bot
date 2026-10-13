@@ -16,8 +16,7 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 use yunxi_neuro::{
     ClassMetrics, LookupTableBaseline, TrivialFeatureBaseline, average_precision, evaluate_binary,
-    evaluate_scores, reliability_table, resolve_window_days, split_holdout,
-    train_lookup_table_baseline, train_trivial_feature_baseline, tune_binary_threshold,
+    evaluate_scores, reliability_table, resolve_window_days, split_holdout, tune_binary_threshold,
     wilson_interval,
 };
 
@@ -172,7 +171,7 @@ fn parse_args() -> Result<Args, String> {
   --min-val-positives N           验证集最少正例（默认 50）；不足则拒绝闸门
   --window-days N|auto            滚动窗口天数（默认 auto：跨度 <14 天用 1 天）
   --threshold-holdout F           从训练集尾部切 holdout 调阈值（默认 0.2）
-  --no-refit                      只在 fit 切片上训练，不在全量 train 上重训
+  --no-refit                      仅模型不全量重训；比较基线仍用全量 train
   --force                         强制写入（跳过基线与正例门槛）
   --help                          显示此帮助
 "
@@ -331,13 +330,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.seed,
     );
 
-    let mut lr = train_trivial_feature_baseline(fit_rows, 80);
-    let mut lookup = train_lookup_table_baseline(fit_rows, 1.0);
+    let (lr, lookup) = yunxi_neuro::calibrated_baselines(&train_rows, args.threshold_holdout);
     let model_threshold = tune_model_threshold(&encoder, &head, hold_rows);
-    let lookup_threshold = tune_lookup_threshold(&lookup, hold_rows);
-    let lr_threshold = tune_lr_threshold(&lr, hold_rows);
-    lookup = lookup.with_threshold(lookup_threshold);
-    lr = lr.with_threshold(lr_threshold);
+    let lookup_threshold = lookup.threshold();
     head.set_speak_threshold(model_threshold);
 
     if args.refit_full_train && !hold_rows.is_empty() {
@@ -352,8 +347,6 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             args.seed,
         );
         head.set_speak_threshold(model_threshold);
-        lr = train_trivial_feature_baseline(&train_rows, 80).with_threshold(lr_threshold);
-        lookup = train_lookup_table_baseline(&train_rows, 1.0).with_threshold(lookup_threshold);
     }
 
     eprintln!("[INFO] holdout 阈值: model={model_threshold:.2}  lookup={lookup_threshold:.2}");
@@ -553,42 +546,6 @@ fn tune_model_threshold(
     let (threshold, f1) =
         tune_binary_threshold(&scores, &labels, &yunxi_neuro::default_threshold_grid());
     eprintln!("[INFO] 模型 holdout 调阈值 → {threshold:.2} (F1={f1:.3})");
-    threshold
-}
-
-fn tune_lr_threshold(lr: &TrivialFeatureBaseline, hold_rows: &[yunxi_neuro::TurnReplayRow]) -> f32 {
-    if hold_rows.is_empty() {
-        return lr.threshold();
-    }
-    let scores: Vec<f32> = hold_rows.iter().map(|row| lr.predict_proba(row)).collect();
-    let labels: Vec<bool> = hold_rows
-        .iter()
-        .map(|row| row.chosen_action == "speak")
-        .collect();
-    let (threshold, f1) =
-        tune_binary_threshold(&scores, &labels, &yunxi_neuro::default_threshold_grid());
-    eprintln!("[INFO] 逻辑回归 holdout 调阈值 → {threshold:.2} (F1={f1:.3})");
-    threshold
-}
-
-fn tune_lookup_threshold(
-    lookup: &LookupTableBaseline,
-    hold_rows: &[yunxi_neuro::TurnReplayRow],
-) -> f32 {
-    if hold_rows.is_empty() {
-        return lookup.threshold();
-    }
-    let scores: Vec<f32> = hold_rows
-        .iter()
-        .map(|row| lookup.predict_proba(row))
-        .collect();
-    let labels: Vec<bool> = hold_rows
-        .iter()
-        .map(|row| row.chosen_action == "speak")
-        .collect();
-    let (threshold, f1) =
-        tune_binary_threshold(&scores, &labels, &yunxi_neuro::default_threshold_grid());
-    eprintln!("[INFO] 查找表 holdout 调阈值 → {threshold:.2} (F1={f1:.3})");
     threshold
 }
 
@@ -1071,7 +1028,7 @@ mod tests {
             .map(|row| serde_json::from_value(row.clone()).expect("export row"))
             .collect();
         let replay_rows: Vec<_> = parsed.iter().map(export_row_to_replay_row).collect();
-        let baseline = train_trivial_feature_baseline(&replay_rows, 60);
+        let baseline = yunxi_neuro::train_trivial_feature_baseline(&replay_rows, 60);
         let metrics = evaluate_binary(|row| baseline.predict_speak(row), &replay_rows);
         assert!(
             metrics.f1 < 0.95,

@@ -70,18 +70,12 @@ fn train_joint_mlp(
             let hidden = encoder.hidden_activations(x);
             let encoded: Vec<f32> = hidden.iter().take(output_dim).copied().collect();
             let (pred, head_hidden_act) = head.speak_mlp().forward(&encoded);
-            let pred_clamped = pred.clamp(1e-7, 1.0 - 1e-7);
-            let ce = if target > 0.5 {
-                -pred_clamped.ln()
-            } else {
-                -(1.0 - pred_clamped).ln()
-            };
-            total_loss += ce
-                * if target > 0.5 {
-                    config.class_weight_positive
-                } else {
-                    1.0
-                };
+            total_loss += crate::mlp::compute_loss(
+                pred,
+                target,
+                &config.focal_loss,
+                config.class_weight_positive,
+            );
             if (pred >= 0.5) == (target > 0.5) {
                 correct += 1;
             }
@@ -135,4 +129,39 @@ fn train_joint_mlp(
     }
 
     (total_loss / n as f32, correct as f32 / n as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joint_and_identity_training_report_the_optimized_focal_loss() {
+        let x = vec![vec![0.2, 0.8]];
+        let y = vec![1.0];
+        let config = TrainingConfig {
+            learning_rate: 0.0,
+            class_weight_positive: 3.0,
+            ..Default::default()
+        };
+        for mut encoder in [
+            SharedEncoder::identity(2),
+            SharedEncoder::new(
+                2,
+                crate::EncoderConfig {
+                    hidden_size: 4,
+                    output_dim: 2,
+                },
+                1,
+            ),
+        ] {
+            let mut head = TurnDecisionHead::new(2, crate::TurnDecisionConfig::default(), 2);
+            let p = head.predict_structured(&encoder.encode(&x[0])).speak_prob;
+            let expected =
+                crate::mlp::compute_loss(p, y[0], &config.focal_loss, config.class_weight_positive);
+            let (loss, _) =
+                train_speak_epoch(&mut encoder, &mut head, &x, &y, &config, &mut Rng::new(3));
+            assert_eq!(loss, expected);
+        }
+    }
 }

@@ -55,8 +55,8 @@ mod synthetic;
 mod train;
 
 pub use baseline::{
-    ClassMetrics, LookupCellKey, LookupTableBaseline, TrivialFeatureBaseline, evaluate_binary,
-    evaluate_scores, strongest_baseline_f1, train_lookup_table_baseline,
+    ClassMetrics, LookupCellKey, LookupTableBaseline, TrivialFeatureBaseline, calibrated_baselines,
+    evaluate_binary, evaluate_scores, strongest_baseline_f1, train_lookup_table_baseline,
     train_trivial_feature_baseline, wilson_interval,
 };
 pub use encoder::{EncoderConfig, EncoderMode, SharedEncoder};

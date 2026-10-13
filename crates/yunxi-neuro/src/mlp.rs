@@ -110,6 +110,15 @@ impl Mlp {
         w2: Vec<f32>,
         b2: f32,
     ) -> Result<Self, &'static str> {
+        if w1
+            .iter()
+            .chain(&b1)
+            .chain(&w2)
+            .any(|value| !value.is_finite())
+            || !b2.is_finite()
+        {
+            return Err("non-finite MLP weights");
+        }
         if w1.len() != hidden_size * input_size {
             return Err("w1 size mismatch");
         }
@@ -387,8 +396,13 @@ impl Mlp {
         input_size: usize,
         hidden_size: usize,
     ) -> Result<Self, &'static str> {
-        let expected_count = hidden_size * input_size + hidden_size + hidden_size + 1;
-        if bytes.len() != expected_count * 4 {
+        let expected_bytes = input_size
+            .checked_add(2)
+            .and_then(|width| hidden_size.checked_mul(width))
+            .and_then(|count| count.checked_add(1))
+            .and_then(|count| count.checked_mul(4))
+            .ok_or("MLP dimensions overflow")?;
+        if bytes.len() != expected_bytes {
             return Err("weight byte length mismatch");
         }
 
@@ -424,7 +438,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// Binary cross-entropy loss (带类别权重)。
-fn compute_loss(
+pub(crate) fn compute_loss(
     pred: f32,
     target: f32,
     focal: &Option<FocalLossConfig>,
@@ -491,8 +505,14 @@ fn compute_focal_gradient(
     };
     let weight = if target > 0.5 { class_weight_pos } else { 1.0 };
 
-    // 简化近似: focal 主要影响 loss scale，梯度方向仍接近 BCE
-    weight * alpha * focal_term * (pred - target)
+    // Differentiate both BCE and the focal factor; treating the latter as
+    // constant does not optimize the loss reported by the trainer.
+    let focal_derivative = if focal.gamma == 0.0 {
+        0.0
+    } else {
+        focal.gamma * p_t * (1.0 - p_t).powf(focal.gamma - 1.0) * p_t.ln()
+    };
+    weight * alpha * (focal_term - focal_derivative) * (pred_clamped - target)
 }
 
 /// 简单线性同余 PRNG (训练确定性)。
@@ -534,6 +554,27 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focal_gradient_matches_the_derivative_of_reported_loss() {
+        for gamma in [0.0, 1.0, 2.0] {
+            let focal = FocalLossConfig { gamma, alpha: 0.25 };
+            for target in [0.0, 1.0] {
+                for logit in [-2.0, 0.0, 2.0] {
+                    let step = 0.001;
+                    let numerical =
+                        (compute_loss(sigmoid(logit + step), target, &Some(focal), 3.0)
+                            - compute_loss(sigmoid(logit - step), target, &Some(focal), 3.0))
+                            / (2.0 * step);
+                    let actual = compute_focal_gradient(sigmoid(logit), target, &focal, 3.0);
+                    assert!(
+                        (actual - numerical).abs() < 0.0005,
+                        "gamma={gamma} target={target} logit={logit}: {actual} vs {numerical}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn mlp_forward_produces_valid_output() {

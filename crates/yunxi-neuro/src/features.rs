@@ -2,7 +2,7 @@
 //!
 //! 只提取数值特征，不含文本/用户 ID。特征 schema 版本化，与权重文件绑定校验。
 //!
-//! # 决策前可用性（replay-v3）
+//! # 决策前可用性（replay-v4）
 //!
 //! 每一维都必须在规则作出 speak/silent **之前**已知。生产表里的
 //! `action_results` / `delivered` / `recall_hits` 是动作执行之后的结果，
@@ -12,7 +12,7 @@
 //! 生产里 `>= 6` 几乎等于 speak，所以 `state_delta_norm` 已从 schema 删除。
 //!
 //! PR #33 的 11 个可空 pre-decision 列仍写入账本、并作为可选字段导出；
-//! 它们**不**进入 replay-v3 输入向量（那会是 replay-v4）。
+//! replay-v4 纳入这些决策前列，每列附带 presence 位，区分未知与零值。
 //!
 //! | 特征 | 来源 | 决策前？ |
 //! |---|---|---|
@@ -27,7 +27,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 当前特征 schema 版本（变更时提升）。
-pub const FEATURE_SCHEMA_VERSION: &str = "replay-v3";
+pub const FEATURE_SCHEMA_VERSION: &str = "replay-v4";
+
+const CONTEXT_FEATURES: [&str; 11] = [
+    "mentioned_bot",
+    "reply_to_bot",
+    "is_private",
+    "secs_since_bot_spoke",
+    "secs_since_last_inbound",
+    "burst_len",
+    "group_activity_1m",
+    "msg_chars",
+    "has_question",
+    "pre_state_delta_lines",
+    "turngate_score",
+];
+const FEATURE_COUNT: usize = EVENT_TYPE_FEATURES.len() + 13 + CONTEXT_FEATURES.len() * 2;
 
 /// 生产里实际出现的事件类型 one-hot；其余全部落入 `event_other`。
 pub const EVENT_TYPE_FEATURES: [&str; 9] = [
@@ -58,7 +73,7 @@ const EVENT_TYPE_VALUES: [&str; 8] = [
 pub struct FeatureSchema {
     pub version: String,
     pub feature_names: Vec<String>,
-    /// SHA256(sorted feature names)
+    /// SHA256(feature names in input-vector order)
     pub schema_hash: String,
 }
 
@@ -102,14 +117,16 @@ fn current_feature_names() -> Vec<String> {
         "hour_sin".to_string(),
         "hour_cos".to_string(),
     ]);
+    for name in CONTEXT_FEATURES {
+        names.push(name.to_owned());
+        names.push(format!("{name}_present"));
+    }
     names
 }
 
-/// 计算特征 schema hash (SHA256 十六进制)。
+/// 计算特征 schema hash (SHA256 十六进制，顺序也是模型契约)。
 fn compute_schema_hash(names: &[String]) -> String {
-    let mut sorted = names.to_vec();
-    sorted.sort();
-    let canonical = sorted.join("|");
+    let canonical = names.join("|");
     let digest = Sha256::digest(canonical.as_bytes());
     hex::encode(digest)
 }
@@ -123,8 +140,8 @@ pub struct TurnFeatures {
 
 /// 从回放账本的一行提取决策前特征。
 pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
-    let schema = FeatureSchema::current();
-    let mut features = Vec::with_capacity(schema.feature_count());
+    // The fixed layout does not need names, sorting or SHA256 per request.
+    let mut features = Vec::with_capacity(FEATURE_COUNT);
 
     // event_type: 8 个生产取值 + other
     let event = replay.event_type.as_str();
@@ -162,7 +179,40 @@ pub fn extract_features_from_replay(replay: &TurnReplayRow) -> TurnFeatures {
     features.push(hour_sin);
     features.push(hour_cos);
 
-    debug_assert_eq!(features.len(), schema.feature_count());
+    let context = [
+        replay.mentioned_bot.map(f32::from),
+        replay.reply_to_bot.map(f32::from),
+        replay.is_private.map(f32::from),
+        replay
+            .secs_since_bot_spoke
+            .map(|v| (v.max(0) as f32).min(3600.0).ln_1p() / 3600.0_f32.ln_1p()),
+        replay
+            .secs_since_last_inbound
+            .map(|v| (v.max(0) as f32).min(3600.0).ln_1p() / 3600.0_f32.ln_1p()),
+        replay
+            .burst_len
+            .map(|v| f32::from(v).clamp(0.0, 32.0) / 32.0),
+        replay
+            .group_activity_1m
+            .map(|v| f32::from(v).clamp(0.0, 120.0) / 120.0),
+        replay
+            .msg_chars
+            .map(|v| f32::from(v).clamp(0.0, 1024.0) / 1024.0),
+        replay.has_question.map(f32::from),
+        replay
+            .pre_state_delta_lines
+            .map(|v| f32::from(v).clamp(0.0, 32.0) / 32.0),
+        replay
+            .turngate_score
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0)),
+    ];
+    for value in context {
+        features.push(value.unwrap_or(0.0));
+        features.push(f32::from(value.is_some()));
+    }
+
+    debug_assert_eq!(features.len(), FEATURE_COUNT);
 
     // 标签 = 规则自己的 speak/silent 决策，不是 delivered / action_results。
     let label = if replay.chosen_action == "speak" {
@@ -203,7 +253,7 @@ fn hour_cycle(hour: Option<u8>) -> (f32, f32) {
 /// 对齐 PostgreSQL `yunxi_turn_replays` 的决策前投影。
 ///
 /// PR #33 的 11 个可空列挂在行上供落库 / 导出；[`extract_features_from_replay`]
-/// 不读取它们（replay-v3）。
+/// 将它们与 presence 位一同编码（replay-v4）。
 #[derive(Debug, Clone, Default)]
 pub struct TurnReplayRow {
     pub salience: i16,
@@ -277,8 +327,8 @@ mod tests {
         let schema1 = FeatureSchema::current();
         let schema2 = FeatureSchema::current();
         assert_eq!(schema1.schema_hash, schema2.schema_hash);
-        assert_eq!(schema1.version, "replay-v3");
-        assert_eq!(schema1.feature_count(), 22);
+        assert_eq!(schema1.version, "replay-v4");
+        assert_eq!(schema1.feature_count(), 44);
     }
 
     #[test]
@@ -349,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_v3_does_not_encode_optional_pre_decision_columns() {
+    fn replay_v4_encodes_context_and_distinguishes_missing_from_zero() {
         let names = FeatureSchema::current().feature_names;
         for reserved in [
             "mentioned_bot",
@@ -366,8 +416,8 @@ mod tests {
             "turngate_score",
         ] {
             assert!(
-                !names.iter().any(|n| n == reserved),
-                "{reserved} is a PR #33 export column, not a replay-v3 feature"
+                names.iter().any(|n| n == reserved),
+                "{reserved} must be present in replay-v4"
             );
         }
         let mut filled = speak_row();
@@ -382,11 +432,38 @@ mod tests {
         filled.has_question = Some(true);
         filled.pre_state_delta_lines = Some(4);
         filled.turngate_score = Some(0.9);
-        assert_eq!(
-            extract_features_from_replay(&speak_row()).features,
-            extract_features_from_replay(&filled).features,
-            "optional #33 columns must not change the replay-v3 vector"
-        );
+        let missing = extract_features_from_replay(&speak_row()).features;
+        let known = extract_features_from_replay(&filled).features;
+        assert_eq!(&missing[..22], &known[..22]);
+        for name in CONTEXT_FEATURES {
+            let at = names.iter().position(|n| n == name).unwrap();
+            assert_eq!(missing[at + 1], 0.0);
+            assert_eq!(known[at + 1], 1.0);
+            assert!(known[at].is_finite());
+            assert!((0.0..=1.0).contains(&known[at]));
+        }
+        filled.reply_to_bot = Some(false);
+        let zero = extract_features_from_replay(&filled).features;
+        let at = names.iter().position(|n| n == "reply_to_bot").unwrap();
+        assert_eq!(zero[at], missing[at]);
+        assert_ne!(zero[at + 1], missing[at + 1]);
+        let values = [
+            1.0,
+            1.0,
+            1.0,
+            3.0_f32.ln_1p() / 3600.0_f32.ln_1p(),
+            1.0_f32.ln_1p() / 3600.0_f32.ln_1p(),
+            8.0 / 32.0,
+            12.0 / 120.0,
+            240.0 / 1024.0,
+            1.0,
+            4.0 / 32.0,
+            0.9,
+        ];
+        for (name, expected) in CONTEXT_FEATURES.into_iter().zip(values) {
+            let at = names.iter().position(|n| n == name).unwrap();
+            assert_eq!(known[at], expected, "{name}");
+        }
     }
 
     #[test]
@@ -415,5 +492,14 @@ mod tests {
         schema2.schema_hash = compute_schema_hash(&schema2.feature_names);
 
         assert!(!schema1.matches(&schema2));
+    }
+
+    #[test]
+    fn schema_hash_rejects_permuted_input_columns() {
+        let schema = FeatureSchema::current();
+        let mut reordered = schema.clone();
+        reordered.feature_names.swap(0, 1);
+        reordered.schema_hash = compute_schema_hash(&reordered.feature_names);
+        assert!(!schema.matches(&reordered));
     }
 }

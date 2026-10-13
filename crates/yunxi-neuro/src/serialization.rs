@@ -24,6 +24,36 @@ const MAGIC_V3: &[u8] = b"NEURO003";
 const MAGIC_V2: &[u8] = b"NEURO002";
 const MAGIC_V1: &[u8] = b"NEURO001";
 const SCHEMA_VERSION_LEN: usize = 32;
+// These CPU-local networks are small. Bound reads before trusting file lengths.
+const MAX_MODEL_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_model_bytes(path: impl AsRef<Path>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_MODEL_BYTES + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_MODEL_BYTES {
+        return Err("model file exceeds 16 MiB limit".into());
+    }
+    Ok(data)
+}
+
+fn read_weight_block(
+    cursor: &mut std::io::Cursor<&[u8]>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut len = [0u8; 4];
+    cursor.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    let start = cursor.position() as usize;
+    let end = start.checked_add(len).ok_or("weight length overflow")?;
+    let block = cursor
+        .get_ref()
+        .get(start..end)
+        .ok_or("truncated weight block")?
+        .to_vec();
+    cursor.set_position(end as u64);
+    Ok(block)
+}
 
 /// Dims, encoder mode, schema version, and tuned speak threshold.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,7 +113,7 @@ pub fn save_complete_model(
 pub fn inspect_model_file(
     path: impl AsRef<Path>,
 ) -> Result<ModelMetadata, Box<dyn std::error::Error>> {
-    let data = std::fs::read(path)?;
+    let data = read_model_bytes(path)?;
     parse_model_bytes(&data).map(|(meta, _, _)| meta)
 }
 
@@ -141,22 +171,35 @@ fn parse_model_bytes(data: &[u8]) -> Result<ParsedModel, Box<dyn std::error::Err
         return Err("Invalid model file magic".into());
     };
 
-    let mut len_buf = [0u8; 4];
-    cursor.read_exact(&mut len_buf)?;
-    let encoder_len = u32::from_le_bytes(len_buf) as usize;
-    let mut encoder_weights = vec![0u8; encoder_len];
-    cursor.read_exact(&mut encoder_weights)?;
-
-    cursor.read_exact(&mut len_buf)?;
-    let head_len = u32::from_le_bytes(len_buf) as usize;
-    let mut head_weights = vec![0u8; head_len];
-    cursor.read_exact(&mut head_weights)?;
+    let encoder_weights = read_weight_block(&mut cursor)?;
+    let head_weights = read_weight_block(&mut cursor)?;
+    if cursor.position() as usize != data.len() {
+        return Err("trailing model data".into());
+    }
 
     let (hidden_size, encoder_dim, input_dim, encoder_mode) = if magic == *MAGIC_V1 {
         infer_legacy_dims(&encoder_weights, &head_weights)?
     } else {
         (hidden_size, encoder_dim, input_dim, encoder_mode)
     };
+
+    if hidden_size == 0
+        || encoder_dim == 0
+        || input_dim == 0
+        || !speak_threshold.is_finite()
+        || !(0.0..=1.0).contains(&speak_threshold)
+    {
+        return Err("invalid model dimensions or speak threshold".into());
+    }
+    match encoder_mode {
+        EncoderMode::Mlp if encoder_dim > hidden_size => {
+            return Err("encoder_dim exceeds hidden_size".into());
+        }
+        EncoderMode::Identity if encoder_dim != input_dim || !encoder_weights.is_empty() => {
+            return Err("invalid identity encoder layout".into());
+        }
+        _ => {}
+    }
 
     Ok((
         ModelMetadata {
@@ -208,7 +251,7 @@ pub fn load_trained_model(
     path: impl AsRef<Path>,
     expected_schema_hash: &str,
 ) -> Result<LoadedModel, Box<dyn std::error::Error>> {
-    let data = std::fs::read(path)?;
+    let data = read_model_bytes(path)?;
     let (meta, encoder_weights, head_weights) = parse_model_bytes(&data)?;
     if !meta.feature_schema_version.is_empty()
         && meta.feature_schema_version != FEATURE_SCHEMA_VERSION
@@ -283,6 +326,58 @@ mod tests {
             "yunxi-model-{label}-{}-{nanos}.bin",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn malformed_models_are_rejected_before_serving() {
+        let schema = FeatureSchema::current();
+        let encoder = SharedEncoder::new(
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 8,
+                output_dim: 8,
+            },
+            1,
+        );
+        let head = TurnDecisionHead::new(8, TurnDecisionConfig::default(), 2);
+        let path = unique_path("malformed");
+        save_complete_model(&encoder, &head, &schema.schema_hash, &path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        assert!(load_trained_model(&path, &schema.schema_hash).is_ok());
+        let mut mutations = Vec::new();
+        let mut bad = good.clone();
+        bad[120..124].copy_from_slice(&f32::NAN.to_le_bytes());
+        mutations.push(("NaN threshold", bad));
+        let mut bad = good.clone();
+        bad[128..132].copy_from_slice(&f32::NAN.to_le_bytes());
+        mutations.push(("NaN weight", bad));
+        let mut bad = good.clone();
+        bad.push(0);
+        mutations.push(("trailing bytes", bad));
+        let mut bad = good.clone();
+        bad[124..128].copy_from_slice(&1_000_000u32.to_le_bytes());
+        mutations.push(("truncated weight block", bad));
+        for (label, bad) in mutations {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                load_trained_model(&path, &schema.schema_hash).is_err(),
+                "{label}"
+            );
+        }
+        // Both weight blocks match their headers, but encode() can only produce
+        // eight hidden values. Accepting a nine-input head would panic at serve.
+        let wide_encoder = SharedEncoder::new(
+            schema.feature_count(),
+            EncoderConfig {
+                hidden_size: 8,
+                output_dim: 9,
+            },
+            1,
+        );
+        let wide_head = TurnDecisionHead::new(9, TurnDecisionConfig::default(), 2);
+        save_complete_model(&wide_encoder, &wide_head, &schema.schema_hash, &path).unwrap();
+        assert!(load_trained_model(&path, &schema.schema_hash).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
