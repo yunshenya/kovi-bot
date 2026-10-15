@@ -837,6 +837,7 @@ fn autonomy_policy(config: &ProactiveConfig) -> AutonomyPolicy {
                 .max(group_gap) as i64,
         ),
         max_autonomous_turns: config.autonomous_conversation_max_turns().max(1),
+        group_max_autonomous_turns: u64::from(config.autonomous_conversation_group_max_turns()),
     }
 }
 

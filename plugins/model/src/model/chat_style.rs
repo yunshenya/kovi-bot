@@ -40,6 +40,24 @@
 //! 单看每一条都合格——短、口语、不百科体——**连着读才像机器**。
 //! 去重那条硬判据在 `core_model::repeated_visible_reply`（跨轮近重复检测）。
 
+/// Short identity used as the group-chat system header instead of the private
+/// companionship persona. Private chat still uses [`crate::config::Prompt::persona`].
+pub(crate) const GROUP_CHAT_IDENTITY: &str = "你叫芸汐。群里你是群友，不是一对一陪伴，也不是客服。任何时候都不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人。";
+
+/// 群聊专用口气。私聊仍用 [`HUMAN_CHAT_STYLE`]。
+///
+/// 线上群聊真人中位约 7 字、几乎不加「，」「。」、不拿对方名字开头。私聊那套
+/// 「先体谅再慢慢说清楚，再轻声鼓励」会把群回复写成客服稿，所以群里另写一份。
+pub(crate) const GROUP_CHAT_STYLE: &str = "\
+群聊口气（这是群里接话，不是私聊陪伴）：
+1. 短。通常一句，几个字到二十来字。能一句说完就不要写成两句。
+2. 口语。像群友随口回。常常不加句号，也不要一逗到底。
+3. 不要用对方的名字开头，别写成「某某，……」。
+4. 不要把对方刚说的话再讲一遍，也不要解释他是什么意思。
+5. 不要客服腔：别先报在、再解释、再道歉或打气。对方没在难过就别安慰、别总结、别鼓励。
+6. 不要主动讲大道理或人生感悟。
+7. 写长了程序会按逗号句号拆开发，不会把半句话发出去。先把最该说的那一句写完。";
+
 /// 群聊/私聊共用的口语化风格契约。
 ///
 /// 写法上刻意**不用**长分句和书面连接词：提示词的口气会被模型照抄，用说明书
@@ -97,7 +115,7 @@ pub(crate) const HUMAN_CHAT_STYLE: &str = "\
 
 #[cfg(test)]
 mod tests {
-    use super::HUMAN_CHAT_STYLE;
+    use super::{GROUP_CHAT_IDENTITY, GROUP_CHAT_STYLE, HUMAN_CHAT_STYLE};
 
     /// 每一条都是线上量化出来的具体毛病，删掉任何一条都会让"机器人味"回来。
     /// 这个测试的作用是：以后改文案时不能悄悄把某条约束弄丢。
@@ -137,5 +155,31 @@ mod tests {
             !HUMAN_CHAT_STYLE.contains("最多两条"),
             "共用风格不设硬条数上限，条数由各回合协议决定"
         );
+    }
+
+    #[test]
+    fn group_style_is_separate_from_private_companionship() {
+        for required in [
+            "通常一句",
+            "不要用对方的名字开头",
+            "不要把对方刚说的话再讲一遍",
+            "不要客服腔",
+            "对方没在难过就别安慰",
+            "不要主动讲大道理",
+            "按逗号句号拆开发",
+        ] {
+            assert!(
+                GROUP_CHAT_STYLE.contains(required),
+                "群聊口气丢了这条约束：{required}"
+            );
+        }
+        assert!(GROUP_CHAT_IDENTITY.contains("你叫芸汐"));
+        assert!(GROUP_CHAT_IDENTITY.contains("不是一对一陪伴"));
+        assert!(!GROUP_CHAT_IDENTITY.contains("先体谅对方的感受"));
+        assert!(!GROUP_CHAT_IDENTITY.contains("再轻声鼓励"));
+        assert!(!GROUP_CHAT_STYLE.contains("先体谅"));
+        assert!(!GROUP_CHAT_STYLE.contains("轻声鼓励"));
+        assert!(!GROUP_CHAT_STYLE.contains("我在这儿"));
+        assert!(!GROUP_CHAT_STYLE.contains("想说就说"));
     }
 }

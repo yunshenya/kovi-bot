@@ -312,6 +312,10 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
             crate::model::chat_style::HUMAN_CHAT_STYLE,
         ),
         (
+            "group_chat_style",
+            crate::model::chat_style::GROUP_CHAT_STYLE,
+        ),
+        (
             "tool_registry_unavailable",
             TOOL_REGISTRY_UNAVAILABLE_INSTRUCTION,
         ),
@@ -1812,10 +1816,14 @@ fn parse_plain_core_response_with_mind_candidates(content: &str) -> ParsedCoreRe
 ///
 /// 所有会产生**可见发言**的回合（可见回复、接续、未点名接话、自主续说、私聊）
 /// 都走这里：口气只有一份，避免哪天改了其中一条、另一条还留着百科体。
-fn with_chat_style(instruction: &str) -> String {
+fn with_chat_style(instruction: &str, group: bool) -> String {
     format!(
         "{instruction}\n\n{}",
-        crate::model::chat_style::HUMAN_CHAT_STYLE
+        if group {
+            crate::model::chat_style::GROUP_CHAT_STYLE
+        } else {
+            crate::model::chat_style::HUMAN_CHAT_STYLE
+        }
     )
 }
 
@@ -1880,8 +1888,9 @@ fn core_plain_turn_instruction(
     sing_templates: &[crate::sing_reply::SingTemplate],
     sticker: Option<&str>,
     mind_candidates: bool,
+    group: bool,
 ) -> String {
-    let mut instruction = with_chat_style(CORE_PLAIN_TURN_INSTRUCTION);
+    let mut instruction = with_chat_style(CORE_PLAIN_TURN_INSTRUCTION, group);
     if voice_enabled {
         instruction.push_str(CORE_VOICE_INSTRUCTION);
     }
@@ -6257,7 +6266,11 @@ fn episode_context_message(input: &PlannerInput) -> Option<BotMemory> {
         .iter()
         .map(|item| {
             let when = yunxi_core::relative_time_zh(item.ended_at, now);
-            format!("- {when} · {} (valence={:.2})", item.summary, item.valence)
+            format!(
+                "- {when} · {} (valence={:.2})",
+                crate::yunxi::memory_writeback::gist_bot_authored_text(&item.summary),
+                item.valence
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -6320,7 +6333,11 @@ fn open_thread_context_message(input: &PlannerInput) -> Option<BotMemory> {
         .iter()
         .map(|item| {
             let due = if item.is_due(now) { " [due]" } else { "" };
-            format!("- {} ({}){due}", item.summary, item.why_it_matters)
+            format!(
+                "- {} ({}){due}",
+                crate::yunxi::memory_writeback::gist_bot_authored_text(&item.summary),
+                crate::yunxi::memory_writeback::gist_bot_authored_text(&item.why_it_matters)
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -6617,6 +6634,23 @@ fn conversation_kind_for_turn(input: &PlannerInput) -> Option<ConversationKind> 
 /// 别的形状没有当前消息）。但"私聊历史那一段"在工具回执与自主回合里同样会下发，
 /// 所以账本要记的会话种类得三种形状都能答。回退到 `state.conversation`：
 /// 那是 Core 为这个作用域记的会话投影，三种形状下都在。
+fn group_turn_max_output_tokens(input: &PlannerInput, ambient: bool) -> Option<u32> {
+    if turn_conversation_kind(input) != Some(ConversationKind::Group) {
+        return None;
+    }
+    let config = crate::config::get();
+    let group = config.group_interjection();
+    if ambient {
+        Some(
+            group
+                .interjection_max_output_tokens()
+                .min(group.group_max_output_tokens()),
+        )
+    } else {
+        Some(group.group_max_output_tokens())
+    }
+}
+
 fn turn_conversation_kind(input: &PlannerInput) -> Option<ConversationKind> {
     conversation_kind_for_turn(input).or_else(|| {
         input
@@ -7851,6 +7885,7 @@ impl ModelBackend for KoviModelBackend {
                 requested_tool_turn,
             );
             let ambient_group_turn = message.is_some_and(is_ambient_group_message);
+            let max_output_tokens = group_turn_max_output_tokens(input, ambient_group_turn);
             // **对话段**：最近的历史 + 这一轮的用户原文。它逐轮往后长，
             // 而"往后长"这件事**只在前缀没断时**对上游有用：历史窗口原来从队首
             // 逐轮滑一条，队首一变，整段历史对缓存来说就是新的。所以窗口带**锚点**
@@ -7912,7 +7947,10 @@ impl ModelBackend for KoviModelBackend {
                     0,
                     BotMemory {
                         role: Roles::System,
-                        content: with_chat_style(CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION),
+                        content: with_chat_style(
+                            CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
+                            turn_conversation_kind(input) == Some(ConversationKind::Group),
+                        ),
                     },
                 );
             }
@@ -7977,6 +8015,7 @@ impl ModelBackend for KoviModelBackend {
                             &sing_templates,
                             crate::sticker_library::prompt_instruction(),
                             mind_candidates_enabled,
+                            turn_conversation_kind(input) == Some(ConversationKind::Group),
                         ),
                     },
                 );
@@ -7990,7 +8029,7 @@ impl ModelBackend for KoviModelBackend {
                     0,
                     BotMemory {
                         role: Roles::System,
-                        content: with_chat_style(CORE_DIRECT_TONE_INSTRUCTION),
+                        content: with_chat_style(CORE_DIRECT_TONE_INSTRUCTION, false),
                     },
                 );
             }
@@ -8008,9 +8047,12 @@ impl ModelBackend for KoviModelBackend {
                     0,
                     BotMemory {
                         role: Roles::System,
-                        content: with_chat_style(&format!(
+                        content: with_chat_style(
+                            &format!(
                             "{CORE_CONTINUATION_TURN_INSTRUCTION}（这段对话里你已经回了 {replies} 句——这只是事实，不是限制：想继续就继续，觉得没什么可说就停。）"
-                        )),
+                        ),
+                            true,
+                        ),
                     },
                 );
             }
@@ -8019,7 +8061,7 @@ impl ModelBackend for KoviModelBackend {
                     0,
                     BotMemory {
                         role: Roles::System,
-                        content: with_chat_style(CORE_AMBIENT_TURN_INSTRUCTION),
+                        content: with_chat_style(CORE_AMBIENT_TURN_INSTRUCTION, true),
                     },
                 );
             }
@@ -8093,7 +8135,7 @@ impl ModelBackend for KoviModelBackend {
                 );
                 let context = selected
                     .iter()
-                    .map(|memory| memory.content().to_owned())
+                    .map(crate::yunxi::memory_writeback::gist_memory_for_prompt)
                     .collect::<Vec<_>>()
                     .join("\n");
                 turn_blocks.insert(
@@ -8669,11 +8711,11 @@ impl ModelBackend for KoviModelBackend {
             } else {
                 false
             };
-            let assembled = assemble_core_messages(
-                crate::config::get().prompt().persona(),
-                dialogue,
-                turn_blocks,
-            );
+            let identity = match turn_conversation_kind(input) {
+                Some(ConversationKind::Group) => crate::config::get().prompt().group_prompt(),
+                _ => crate::config::get().prompt().persona().to_owned(),
+            };
+            let assembled = assemble_core_messages(&identity, dialogue, turn_blocks);
             // **装法转换：把多段 system 合成一段**（默认关，见配置项的说明）。
             //
             // 放在取证**之前**：审计要记的是**真正发出去的那份**，不是转换前的。
@@ -8949,7 +8991,7 @@ impl ModelBackend for KoviModelBackend {
                             &[],
                             tool_specs,
                             ticket,
-                            None,
+                            max_output_tokens,
                             &vision_images,
                             None,
                         )
@@ -8973,7 +9015,7 @@ impl ModelBackend for KoviModelBackend {
                         ModelGateway::complete_without_tools_or_reply_guidance(
                             &mut messages,
                             ticket,
-                            None,
+                            max_output_tokens,
                             &vision_images,
                             None,
                         )
@@ -8988,7 +9030,7 @@ impl ModelBackend for KoviModelBackend {
                         &[],
                         tool_specs,
                         ticket,
-                        None,
+                        max_output_tokens,
                         &vision_images,
                         None,
                     )
@@ -9011,7 +9053,7 @@ impl ModelBackend for KoviModelBackend {
                     ModelGateway::complete_without_tools_with_plain_style_context_allow_empty(
                         &mut messages,
                         ticket,
-                        None,
+                        max_output_tokens,
                         &vision_images,
                         None,
                     )
@@ -9020,7 +9062,7 @@ impl ModelBackend for KoviModelBackend {
                     ModelGateway::complete_without_tools_with_plain_style_context(
                         &mut messages,
                         ticket,
-                        None,
+                        max_output_tokens,
                         &vision_images,
                         None,
                     )
@@ -9606,6 +9648,18 @@ impl ModelBackend for KoviModelBackend {
                 // 变成两段歌声或两段语音，所以这两类回合不做两行拆分。
                 if !voice_requested && sing_requested.is_none() {
                     bubbles = split_two_short_lines(bubbles);
+                }
+                if max_output_tokens.is_some()
+                    && turn_conversation_kind(input) == Some(ConversationKind::Group)
+                    && !voice_requested
+                    && sing_requested.is_none()
+                {
+                    let max_chars = max_output_tokens.unwrap_or(60) as usize;
+                    bubbles = crate::model::group_reply_shape::pack_group_reply_bubbles(
+                        bubbles,
+                        max_chars,
+                        MAX_CORE_BUBBLES,
+                    );
                 }
                 let mut plan = ReplyPlan::from_plain_bubbles(conversation.scope(), bubbles)
                     .expect("sanitized plain reply must produce a host plan");
@@ -13199,8 +13253,9 @@ mod tests {
     /// 一直不在，同时口语化契约必须在（两条都是回归线，不能只靠文案自觉）。
     #[test]
     fn core_visible_turns_carry_the_human_chat_style_and_no_essay_license() {
-        let instruction = core_plain_turn_instruction(false, &[], None, false);
+        let instruction = core_plain_turn_instruction(false, &[], None, false, false);
         assert!(instruction.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
+        assert!(!instruction.contains(crate::model::chat_style::GROUP_CHAT_STYLE));
         for license in [
             "按问题需要可以保留 Markdown",
             "就在一到三个气泡之内说完整",
@@ -13211,14 +13266,19 @@ mod tests {
                 "可见回复契约里又出现了长文许可：{license}"
             );
         }
-        // 接续、未点名接话、自主续说同样是群里看得见的话，口气必须一致。
+        // 群里看得见的话走群聊口气，不走私聊陪伴那一份。
         for other in [
-            with_chat_style(CORE_CONTINUATION_TURN_INSTRUCTION),
-            with_chat_style(CORE_AMBIENT_TURN_INSTRUCTION),
-            with_chat_style(CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION),
+            with_chat_style(CORE_CONTINUATION_TURN_INSTRUCTION, true),
+            with_chat_style(CORE_AMBIENT_TURN_INSTRUCTION, true),
+            with_chat_style(CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION, true),
         ] {
-            assert!(other.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
+            assert!(other.contains(crate::model::chat_style::GROUP_CHAT_STYLE));
+            assert!(!other.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
         }
+        assert!(
+            with_chat_style(CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION, false)
+                .contains(crate::model::chat_style::HUMAN_CHAT_STYLE)
+        );
         assert!(
             CORE_AMBIENT_TURN_INSTRUCTION.contains("不要复述或分析"),
             "未点名接话必须教她接梗而不是分析句子：{}",
@@ -13226,6 +13286,20 @@ mod tests {
         );
         assert!(CORE_AMBIENT_TURN_INSTRUCTION.contains("understanding_confidence"));
         assert!(CORE_EXPRESSION_PROPOSAL_INSTRUCTION.contains("reconsideration_confidence"));
+    }
+
+    #[test]
+    fn group_and_private_turns_select_separate_style_blocks() {
+        let group = core_plain_turn_instruction(false, &[], None, false, true);
+        let private = core_plain_turn_instruction(false, &[], None, false, false);
+        assert!(group.contains(crate::model::chat_style::GROUP_CHAT_STYLE));
+        assert!(private.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
+        assert!(!group.contains(crate::model::chat_style::HUMAN_CHAT_STYLE));
+        assert!(!private.contains(crate::model::chat_style::GROUP_CHAT_STYLE));
+        assert!(group.contains("不要用对方的名字开头"));
+        assert!(!group.contains("先体谅"));
+        assert!(!group.contains("轻声鼓励"));
+        assert!(private.contains("话落回他身上"));
     }
 
     #[test]
@@ -13259,8 +13333,8 @@ mod tests {
             mood: "童谣 / 轻快".to_owned(),
             syllables: 14,
         }];
-        let without = core_plain_turn_instruction(false, &[], None, false);
-        let with = core_plain_turn_instruction(false, &templates, None, false);
+        let without = core_plain_turn_instruction(false, &[], None, false, false);
+        let with = core_plain_turn_instruction(false, &templates, None, false, false);
 
         // 服务不可用时不该教这个标记，也不该出现模板清单。
         assert!(!without.contains(CORE_SING_MARKER));
@@ -13295,13 +13369,13 @@ mod tests {
 
     #[test]
     fn voice_option_is_only_offered_to_core_when_the_channel_is_enabled() {
-        let disabled = core_plain_turn_instruction(false, &[], None, false);
-        let enabled = core_plain_turn_instruction(true, &[], None, false);
+        let disabled = core_plain_turn_instruction(false, &[], None, false, false);
+        let enabled = core_plain_turn_instruction(true, &[], None, false, false);
 
         // 关掉 qq_voice 时，模型不该知道自己有一个当下用不了的出口。
         // 契约本身现在总是带上口语化风格块，所以基准是 `with_chat_style(...)`，
         // 而不是裸常量——比的是"除语音提示外一字不多"。
-        let baseline = with_chat_style(CORE_PLAIN_TURN_INSTRUCTION);
+        let baseline = with_chat_style(CORE_PLAIN_TURN_INSTRUCTION, false);
         assert!(!disabled.contains(CORE_VOICE_MARKER));
         assert_eq!(disabled, baseline);
         assert!(enabled.contains(CORE_VOICE_MARKER));
@@ -13420,7 +13494,7 @@ mod tests {
         for (label, text) in [
             (
                 "core_direct_tone",
-                with_chat_style(CORE_DIRECT_TONE_INSTRUCTION),
+                with_chat_style(CORE_DIRECT_TONE_INSTRUCTION, false),
             ),
             (
                 "core_direct_continuation",
@@ -13753,13 +13827,13 @@ mod tests {
     /// 是彩票，不是管道）。这条测试保证它不会再被无声摘掉。
     #[test]
     fn mind_candidate_protocol_is_offered_only_when_the_mind_is_active() {
-        let without = core_plain_turn_instruction(false, &[], None, false);
+        let without = core_plain_turn_instruction(false, &[], None, false, false);
         assert!(
             !without.contains("INTERACTION_CUES"),
             "Mind 关着就不该教她写候选：{without}"
         );
 
-        let with = core_plain_turn_instruction(false, &[], None, true);
+        let with = core_plain_turn_instruction(false, &[], None, true, false);
         assert!(with.contains("[[INTERACTION_CUES]]"));
         assert!(with.ends_with(CORE_MIND_CANDIDATES_INSTRUCTION));
         for field in [
@@ -13799,14 +13873,14 @@ mod tests {
     /// 否则她手里没有清单、又不知道该去查，就只能凭印象编（线上 02:15 的"猫猫歪头"）。
     #[test]
     fn sticker_instruction_is_a_short_pointer_to_the_tool() {
-        let without = core_plain_turn_instruction(false, &[], None, false);
+        let without = core_plain_turn_instruction(false, &[], None, false, false);
         assert!(
             !without.contains(CORE_STICKER_MARKER),
             "没有素材时不该提表情包"
         );
 
         let sticker = crate::sticker_library::STICKER_PROMPT;
-        let with = core_plain_turn_instruction(false, &[], Some(sticker), false);
+        let with = core_plain_turn_instruction(false, &[], Some(sticker), false, false);
         assert!(with.contains("[[STICKER 标签]]"), "要说清标记怎么写");
         assert!(
             with.contains("sticker_list"),
@@ -17365,6 +17439,56 @@ mod tests {
     }
 
     #[test]
+    fn episode_and_open_thread_context_gists_bot_authored_lines() {
+        let person = PersonId::new();
+        let now = Utc::now();
+        let thread = yunxi_core::OpenThreadBrief {
+            id: yunxi_core::BehavioralItemId::new(),
+            key: "exam".to_owned(),
+            summary: "芸汐: 七七，这是又怎么啦呀".to_owned(),
+            why_it_matters: "对方紧张".to_owned(),
+            source_line: "我明天考试".to_owned(),
+            due_at: Some(now),
+            expires_at: None,
+            scope: yunxi_core::QuietScopeKind::Person,
+            person_id: Some(person),
+            conversation_id: None,
+        };
+        let inbound = message_input(person, true).with_open_threads(vec![thread]);
+        let data = open_thread_context_message(&inbound).expect("open-thread data");
+        assert!(
+            data.content
+                .contains(crate::yunxi::memory_writeback::OWN_REPLY_GIST)
+        );
+        assert!(!data.content.contains("这是又怎么啦"));
+        assert!(data.content.contains("对方紧张"));
+
+        let episode = yunxi_core::EpisodeBrief {
+            id: yunxi_core::BehavioralItemId::new(),
+            key: "late_night_talk".to_owned(),
+            summary: "芸汐: 七七，这是又怎么啦呀".to_owned(),
+            valence: 0.4,
+            salience: 0.7,
+            started_at: now - chrono::Duration::days(3),
+            ended_at: now - chrono::Duration::days(3),
+            due_at: Some(now),
+            scope: yunxi_core::QuietScopeKind::Person,
+            person_id: Some(person),
+            conversation_id: None,
+            related_ids: Vec::new(),
+            participant_ids: vec![person],
+            protected: false,
+        };
+        let inbound = message_input(person, true).with_episodes(vec![episode]);
+        let data = episode_context_message(&inbound).expect("episode data");
+        assert!(
+            data.content
+                .contains(crate::yunxi::memory_writeback::OWN_REPLY_GIST)
+        );
+        assert!(!data.content.contains("这是又怎么啦"));
+    }
+
+    #[test]
     fn feelings_are_data_context_and_not_template_replies() {
         let person = PersonId::new();
         let inbound = message_input(person, true).with_feelings(vec![yunxi_core::FeelingBrief {
@@ -19047,6 +19171,7 @@ mod tests {
             &templates,
             Some(crate::sticker_library::STICKER_PROMPT),
             true,
+            false,
         );
         let messages = vec![BotMemory {
             role: Roles::System,
@@ -19078,6 +19203,41 @@ mod tests {
                 "账本漏了 {label}：拼在后面的指令会被审计持续少报"
             );
         }
+    }
+
+    #[test]
+    fn the_catalogue_accounts_for_every_byte_of_the_group_turn_instruction() {
+        use super::host_instruction_catalogue;
+        use crate::yunxi::wire_audit;
+
+        let instruction = core_plain_turn_instruction(false, &[], None, false, true);
+        let messages = vec![BotMemory {
+            role: Roles::System,
+            content: instruction,
+        }];
+        let audit = wire_audit::inspect(
+            &messages,
+            "",
+            host_instruction_catalogue(),
+            &wire_audit::TurnShape::default(),
+        );
+        assert_eq!(
+            audit.unknown_system_bytes, 0,
+            "群聊口气必须被账本认领，剩下的标签：{:?}",
+            audit.known_instructions
+        );
+        assert!(
+            audit
+                .known_instructions
+                .iter()
+                .any(|known| known == "group_chat_style")
+        );
+        assert!(
+            !audit
+                .known_instructions
+                .iter()
+                .any(|known| known == "human_chat_style")
+        );
     }
 
     /// **生成式 system 段也必须被账本认全。**

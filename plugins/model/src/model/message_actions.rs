@@ -224,6 +224,23 @@ impl ReplyPlan {
         })
     }
 
+    /// Pack group-chat bubbles at clause boundaries instead of cutting a sentence.
+    pub(crate) fn reshape_group_bubbles(&mut self, max_chars: usize, max_bubbles: usize) {
+        if self.voice || self.sing.is_some() || self.bubbles.is_empty() {
+            return;
+        }
+        let packed = crate::model::group_reply_shape::pack_group_reply_bubbles(
+            std::mem::take(&mut self.bubbles),
+            max_chars,
+            max_bubbles,
+        );
+        if packed.is_empty() {
+            return;
+        }
+        self.content = packed.join("\n");
+        self.bubbles = packed;
+    }
+
     pub(crate) async fn from_model_output(scope: ReplyScope, content: &str) -> Self {
         Self::from_reply_turn(scope, &ReplyTurn::plain(content), None).await
     }

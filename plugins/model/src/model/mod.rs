@@ -6,6 +6,7 @@ mod conversation_state;
 mod gag_commands;
 mod group;
 mod group_context;
+pub(crate) mod group_reply_shape;
 mod interrupt;
 pub(crate) mod judgment;
 #[cfg(test)]

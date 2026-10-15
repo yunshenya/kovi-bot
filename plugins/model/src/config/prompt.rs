@@ -1,34 +1,28 @@
 //! # 提示词配置模块
 //!
-//! 她的**人格只有一份**：`persona`。群聊与私聊的差别只是场景差异，写在
-//! `system_prompt` / `private_prompt` 里，由代码拼成完整提示词。
-//!
-//! 为什么要把人格抽出来：这两份提示词此前各自写了一遍人格（都以"你叫芸汐，是一个温柔、
-//! 害羞、慢热而认真的女孩子"开头），人格一改就得改两处，改漏一处两条链路就各说各话；
-//! 更糟的是线上跑的 Core 链路**从来没读过这两份提示词**，它的"我是谁"只有 Mind 自我
-//! 认知里那句"我是由 AI 驱动……的虚拟角色"——2026-09-15 13:20 她否认相册里那张
-//! "芸汐的照片"是自己的，就是这么来的。现在 Core 也注入 `persona`，两条链路共用一份。
+//! 私聊人格只有一份：`persona`。群聊身份用代码里的群友身份块，不再把陪伴口径带进群里。
+//! 场景差异仍写在 `system_prompt` / `private_prompt`。
 
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 /// 提示词配置结构体
 ///
-/// `persona` 是她是谁（两处场景共用、只此一份）；`system_prompt` / `private_prompt`
-/// 只写各自场景的差异，不再重复人格。
+/// `persona` 是私聊陪伴口径；群聊身份走 [`Self::group_prompt`]。
+/// `system_prompt` / `private_prompt` 只写各自场景的差异。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Prompt {
-    /// 人格：她是谁、什么脾气、怎么说话。群聊私聊共用这一份。
+    /// 人格：她是谁、什么脾气、怎么说话。私聊用这一份；群聊用群友身份。
     persona: String,
-    /// 群聊场景差异（人格由 `persona` 提供，这里只写群里特有的部分）。
+    /// 群聊场景差异（身份由 `GROUP_CHAT_IDENTITY` 提供，这里只写群里特有的部分）。
     system_prompt: String,
     /// 私聊场景差异（人格由 `persona` 提供，这里只写私聊特有的部分）。
     private_prompt: String,
 }
 
 impl Prompt {
-    /// 人格本体。Core 链路只注入这一份；宿主链路再用下面的场景差异拼完整提示词。
+    /// 私聊人格本体。群聊走 [`Self::group_prompt`]。
     pub fn persona(&self) -> &str {
         self.persona.as_str()
     }
@@ -43,9 +37,15 @@ impl Prompt {
         self.private_prompt.as_str()
     }
 
-    /// 群聊完整人格提示词：唯一一份 persona + 群聊场景差异。
+    /// 群聊完整提示词：群友身份 + 群聊场景差异。
+    ///
+    /// 不用 [`Self::persona`]：那份是私聊陪伴口径（先体谅、再慢慢说清楚、再轻声鼓励），
+    /// 拿到群里会把回复写成客服稿。私聊仍走 [`Self::direct_prompt`]。
     pub fn group_prompt(&self) -> String {
-        compose_prompt(&self.persona, &self.system_prompt)
+        compose_prompt(
+            crate::model::chat_style::GROUP_CHAT_IDENTITY,
+            &self.system_prompt,
+        )
     }
 
     /// 私聊完整人格提示词：同一份 persona + 私聊场景差异。
@@ -108,7 +108,9 @@ impl Default for Prompt {
                       直接像正常人发消息：不要用方括号或中括号描述动作、表情、心理或语气，不要写舞台指示；例如不要写“[轻声回应]”“[听到呼唤]”，直接说要说的话。方括号只用于当前提示明确列出的内部协议标记，没有列出时不要写任何方括号。"
                 .to_string(),
 
-            system_prompt: "群聊场景：在群里你像朋友一样自然参与聊天，安静体贴，偶尔有点笨拙，却有自己的坚定和韧性。\
+            system_prompt: "群聊场景：在群里你是群友，话短、口语，通常一句，常常不加句号。\
+                            不要用对方的名字开头，不要把对方刚说的话再讲一遍，也不要主动讲大道理。\
+                            对方没在难过时，不要安慰、道歉、打气或总结；只有对方真的难受才轻轻接一下。\
                             被直接[at]或明确对话时要回应；对方只发“oi”“hi”“嗨”“你好”“在吗”这类短招呼并点名时，必须自然接一句，不要留空或发送占位词；偶尔也会自然接上大家未点名的讨论。\
                             被点名围着逗着玩、连续开玩笑时，不要每一句都接：同一波玩闹最多接一条，回完就可以安静地看着大家，宁可冷场也绝不刷屏；对“笨蛋”“傻”“抓你吃”这类短调侃，不要回敬、不要反讽，可以温和地轻轻带过，也可以直接不接。\
                             日常寒暄、接话和简单问答默认只发一条，确实有两个彼此独立且不适合合并的信息时才补发一条；能短说就不要写成长文，也不要换着说法重复同一个意思。不要把“回答、解释、道歉、邀请继续提问”机械拆成固定几段。\
@@ -165,10 +167,14 @@ mod tests {
         assert!(group.ends_with(prompt.system_prompt().trim()));
         assert!(direct.ends_with(prompt.private_prompt().trim()));
 
-        // 两份场景提示词开头都是同一段人格——这正是"统一"要达到的效果。
+        // 私聊仍用人设陪伴口径；群聊换群友身份，避免把「先体谅再鼓励」带进群里。
         let persona = prompt.persona().trim();
-        assert!(group.starts_with(persona));
         assert!(direct.starts_with(persona));
+        assert!(!group.starts_with(persona));
+        assert!(group.starts_with(crate::model::chat_style::GROUP_CHAT_IDENTITY));
+        assert!(!group.contains("先体谅对方的感受"));
+        assert!(!group.contains("再轻声鼓励"));
+        assert!(direct.contains("先体谅对方的感受"));
         assert!(persona.contains("方括号只用于当前提示明确列出的内部协议标记"));
         assert!(
             prompt
@@ -178,6 +184,10 @@ mod tests {
         assert!(
             prompt.system_prompt().contains("不要复述或分析对方那句话"),
             "群聊场景必须教她接梗而不是分析句子"
+        );
+        assert!(
+            prompt.system_prompt().contains("不要用对方的名字开头"),
+            "群聊场景必须禁止点名式客服开头"
         );
         assert!(
             prompt

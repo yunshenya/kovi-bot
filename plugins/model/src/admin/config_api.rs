@@ -1522,7 +1522,7 @@ mod tests {
             "合法配置不该被这条检查误伤"
         );
 
-        // 已废弃但结构里仍保留的键不算未知：老配置不该因此无法保存。
+        // 群聊续聊上限是合法键（0 = 群里不跟自己的回复再开口）。
         assert!(
             validate_candidate_with_override(
                 file,
@@ -1530,7 +1530,7 @@ mod tests {
                 &override_path,
             )
             .is_ok(),
-            "结构里仍保留的废弃键不该被拒收"
+            "群聊续聊上限不该被拒收"
         );
 
         std::fs::remove_dir(&dir).ok();
