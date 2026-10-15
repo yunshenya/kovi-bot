@@ -1727,12 +1727,18 @@ pub(crate) async fn record_wire_audit(
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
-    // 配置是个临时值，先落成绑定再借用（`prompt().persona()` 的寿命只到语句末）。
+    // 配置是个临时值，先落成绑定再借用（`prompt().persona()` / `group_prompt()`
+    // 的寿命只到语句末）。群聊身份不是私聊人格：审计要认真正发出去的那一份，
+    // 否则群友身份那几百字节会被算成未登记正文。
     let config = crate::config::get();
-    let persona = config.prompt().persona();
+    let identity = if shape.direct == Some(false) {
+        config.prompt().group_prompt()
+    } else {
+        config.prompt().persona().to_owned()
+    };
     let audit = wire_audit::inspect(
         messages,
-        persona,
+        &identity,
         core_model::host_instruction_catalogue(),
         shape,
     );

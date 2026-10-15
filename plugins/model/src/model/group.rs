@@ -1301,7 +1301,7 @@ pub(crate) async fn group_message_event_after_ingress(
             sender,
             &[],
             ticket,
-            None,
+            Some(config::get().group_interjection().group_max_output_tokens()),
             vision_images.clone(),
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
@@ -1354,7 +1354,7 @@ pub(crate) async fn group_message_event_after_ingress(
             sender,
             &[],
             ticket,
-            None,
+            Some(config::get().group_interjection().group_max_output_tokens()),
             vision_images.clone(),
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
@@ -2708,7 +2708,11 @@ async fn drain_pending_window_messages_with(
                         pending.sender,
                         &pending.folded,
                         ticket,
-                        None,
+                        Some(
+                            crate::config::get()
+                                .group_interjection()
+                                .group_max_output_tokens(),
+                        ),
                         pending.vision_images,
                         pending.message_ids,
                         pending.sticker_teaching_message,

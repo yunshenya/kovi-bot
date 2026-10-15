@@ -32,7 +32,13 @@ pub struct AutonomyPolicy {
     /// inbound turn. A new inbound resets the counter, so this bounds a single
     /// "alive" burst without disabling future initiative after the user talks
     /// again. Prevents a model tuned to feel alive from spinning indefinitely.
+    /// Direct chat uses this; group follow-ups use
+    /// [`Self::group_max_autonomous_turns`].
     pub max_autonomous_turns: u64,
+    /// Group follow-up ceiling after she has already replied. `0` means she
+    /// does not continue her own turn in a group. Ambient openings from a new
+    /// burst of group activity are gated separately and still allowed.
+    pub group_max_autonomous_turns: u64,
 }
 
 impl Default for AutonomyPolicy {
@@ -47,6 +53,10 @@ impl Default for AutonomyPolicy {
             // A single inbound may inspire at most this many follow-up turns
             // before the conversation rests until the user speaks again.
             max_autonomous_turns: 6,
+            // Core unit tests keep group follow-ups available via Default.
+            // Production host maps `[proactive] autonomous_conversation_group_max_turns`
+            // (default 0) onto this field.
+            group_max_autonomous_turns: 6,
         }
     }
 }
@@ -68,6 +78,15 @@ impl AutonomyPolicy {
             return Err(ConversationLifecycleError::InvalidPolicy);
         }
         Ok(self)
+    }
+
+    /// Follow-up turns after she has already spoken. Groups may be `0`.
+    #[must_use]
+    pub fn max_follow_up_turns(self, kind: ConversationKind) -> u64 {
+        match kind {
+            ConversationKind::Group => self.group_max_autonomous_turns,
+            ConversationKind::Direct | ConversationKind::System => self.max_autonomous_turns,
+        }
     }
 
     fn idle_for(self, kind: ConversationKind) -> Option<Duration> {
@@ -439,13 +458,29 @@ impl ConversationLifecycle {
         if self.in_flight
             || self.kind == ConversationKind::System
             || self.last_inbound_at.is_none()
-            || self.autonomous_turns >= policy.max_autonomous_turns
+            || self.follow_up_cap_reached(policy)
         {
             return Ok(false);
         }
         self.in_flight = true;
         self.bump_version()?;
         Ok(true)
+    }
+
+    fn follow_up_cap_reached(&self, policy: AutonomyPolicy) -> bool {
+        let cap = policy.max_follow_up_turns(self.kind);
+        if self.kind == ConversationKind::Group {
+            let Some(last_inbound) = self.last_inbound_at else {
+                return true;
+            };
+            let follow_up = self
+                .last_outbound_at
+                .is_some_and(|outbound| outbound >= last_inbound);
+            if !follow_up {
+                return false;
+            }
+        }
+        self.autonomous_turns >= cap
     }
 
     /// Check whether an autonomous turn is eligible without mutating state.
@@ -492,7 +527,6 @@ impl ConversationLifecycle {
         let ambient_group_opening = self.kind == ConversationKind::Group
             && self.last_inbound_was_ambient
             && !self.ambient_opening_spent
-            && self.autonomous_turns < policy.max_autonomous_turns
             && policy
                 .idle_for(self.kind)
                 .is_some_and(|idle| now.signed_duration_since(last_inbound) >= idle);
@@ -502,7 +536,7 @@ impl ConversationLifecycle {
         if last_outbound < last_inbound {
             return Ok(ambient_group_opening);
         }
-        if self.autonomous_turns >= policy.max_autonomous_turns {
+        if self.follow_up_cap_reached(policy) {
             // The burst ceiling is reached; rest until a fresh inbound resets
             // the chain counter instead of letting one message spin forever.
             return Ok(false);
@@ -915,6 +949,36 @@ mod tests {
                 .autonomous_due(now + Duration::seconds(6), policy)
                 .unwrap(),
             "Continue + 冷却到点之后应当回到可判状态"
+        );
+    }
+
+    #[test]
+    fn group_follow_up_turns_can_be_zero_without_blocking_ambient_opening() {
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let policy = AutonomyPolicy {
+            group_idle: Duration::seconds(5),
+            group_cooldown: Duration::seconds(5),
+            group_max_autonomous_turns: 0,
+            ..AutonomyPolicy::default()
+        };
+        let mut lifecycle = ConversationLifecycle::new(id, ConversationKind::Group).unwrap();
+        lifecycle
+            .observe_ambient_group(now - Duration::seconds(6))
+            .unwrap();
+        assert!(
+            lifecycle.autonomous_due(now, policy).unwrap(),
+            "a new burst must still be allowed to open once when group follow-ups are off"
+        );
+        assert!(lifecycle.claim_autonomous(now, policy).unwrap());
+        lifecycle
+            .finish_autonomous_claim(now, true, ConversationTurnDirective::Continue, policy)
+            .unwrap();
+        assert!(
+            !lifecycle
+                .autonomous_due(now + Duration::seconds(6), policy)
+                .unwrap(),
+            "Continue must not schedule a group follow-up when the group cap is 0"
         );
     }
 

@@ -611,7 +611,7 @@ mod unknown_key_tests {
         let main_path = dir.join("main.toml");
         std::fs::write(
             &main_path,
-            // 前两条是"写错段落"与"拼错名字"，第三条是已废弃但仍在结构里的键。
+            // 前两条是"写错段落"与"拼错名字"；群聊续聊上限是合法键。
             "[model]
 push_probability_percent = 35
 typo_field = 1
@@ -631,11 +631,7 @@ autonomous_conversation_group_max_turns = 1
             "写错段落的键必须被报出来：{keys:?}"
         );
         assert!(keys.contains(&"model.typo_field"), "拼错的键必须被报出来");
-        assert_eq!(
-            keys.len(),
-            2,
-            "已废弃但结构里保留的键不该被当成未知：{keys:?}"
-        );
+        assert_eq!(keys.len(), 2, "合法键不该被当成未知：{keys:?}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1247,6 +1243,21 @@ mod tests {
             assert!(
                 group.promote_shadow_candidates() != ShadowPromotionScope::All,
                 "{name}: 延后晋升又开成 all 了——它会把「已经决定不接」的消息补回 Core",
+            );
+            assert!(
+                group.effective_addressed_reply_gap_secs() >= 60,
+                "{name}: 点名回复冷却被放回 {} 秒",
+                group.effective_addressed_reply_gap_secs(),
+            );
+            assert!(
+                group.response_probability_percent() <= 15,
+                "{name}: 未点名接话概率又抬到 {}%",
+                group.response_probability_percent(),
+            );
+            assert!(
+                group.group_max_output_tokens() <= 60,
+                "{name}: 群聊输出长度又放到 {} tokens",
+                group.group_max_output_tokens(),
             );
         }
     }

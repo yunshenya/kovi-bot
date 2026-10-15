@@ -56,7 +56,7 @@ pub(super) const WINDOW_DAYS: i64 = 7;
 ///
 /// 这就是"提示词还在不在"的清单本身：它从 33 条开始，目标是 0 条
 /// （人格那条不算承载点：它是 §6 的 ⑤ 身份锚点，走自己两个字段）。
-const CARRIER_ALLOWLIST: [&str; 52] = [
+const CARRIER_ALLOWLIST: [&str; 53] = [
     "intrinsic_semantic_content",
     "core_direct_history",
     "core_direct_tone",
@@ -94,6 +94,7 @@ const CARRIER_ALLOWLIST: [&str; 52] = [
     "plain_batch_message",
     "sticker",
     "human_chat_style",
+    "group_chat_style",
     "tool_registry_unavailable",
     // 2026-09-20：`instruction_for_native` 那 13 段正文。**这不是"新增了 13 条常驻指令"，
     // 是"发现了 13 条一直没有被数进去的"**——它们本来就在每一条真实请求里，
@@ -205,9 +206,9 @@ const fn outside(label: &'static str, why: &'static str) -> CarrierPath {
     }
 }
 
-/// 52 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
+/// 53 条承载点逐条的所属路径。**顺序与 [`CARRIER_ALLOWLIST`] 一致**，
 /// 由 `every_carrier_has_exactly_one_declaration` 钉住（多一条、少一条、重一条都红）。
-pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
+pub(super) const CARRIER_PATHS: [CarrierPath; 53] = [
     outside(
         "intrinsic_semantic_content",
         "`intrinsic_prompt` 在**取证点之后**才把它拼进提示词，账本里永远看不到它",
@@ -384,13 +385,18 @@ pub(super) const CARRIER_PATHS: [CarrierPath; 52] = [
     ),
     needs(
         "human_chat_style",
+        &[&["plain_round", "direct"], &["autonomous", "direct"]],
+        "私聊可见回合 / 私聊自主回合走 HUMAN_CHAT_STYLE（`with_chat_style(.., false)`）",
+    ),
+    needs(
+        "group_chat_style",
         &[
-            &["plain_round"],
+            &["plain_round", "group"],
             &["ambient"],
-            &["autonomous"],
+            &["autonomous", "group"],
             &["continuation"],
         ],
-        "`with_chat_style` 的四处调用点：普通回合、旁听候选、自主回合、接续",
+        "群聊可见回合 / 旁听 / 群自主 / 接续走 GROUP_CHAT_STYLE（`with_chat_style(.., true)`）",
     ),
     needs(
         "tool_registry_unavailable",
@@ -1354,7 +1360,7 @@ mod tests {
         let continuation = format!(
             "{}（这段对话里你已经回了 3 句——这只是事实，不是限制：想继续就继续，觉得没什么可说就停。）\n\n{}",
             crate::yunxi::core_model::CORE_CONTINUATION_TURN_INSTRUCTION,
-            crate::model::chat_style::HUMAN_CHAT_STYLE
+            crate::model::chat_style::GROUP_CHAT_STYLE
         );
         let (labels, uncovered, unclaimed) =
             crate::yunxi::wire_audit::classify(&continuation, catalogue, &[]);

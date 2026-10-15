@@ -423,6 +423,52 @@ pub(crate) fn reply_line(reply: &str) -> String {
     format!("芸汐: {bounded}")
 }
 
+/// Prompt-side stand-in for a line she already sent. Keeps the fact that she
+/// replied without feeding the wording back as a style few-shot.
+pub(crate) const OWN_REPLY_GIST: &str = "芸汐当时回过一句";
+
+fn is_bot_authored_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("芸汐:") || line.starts_with("芸汐：") || line.starts_with("主动发起话题:")
+}
+
+/// Replace her own verbatim lines with a gist. Other speakers stay intact.
+#[must_use]
+pub(crate) fn gist_bot_authored_text(text: &str) -> String {
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if is_bot_authored_line(line) {
+            replaced = true;
+            lines.push(OWN_REPLY_GIST.to_owned());
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    if !replaced && is_bot_authored_line(text) {
+        return OWN_REPLY_GIST.to_owned();
+    }
+    if text.ends_with('\n') && !lines.is_empty() {
+        format!("{}\n", lines.join("\n"))
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Memory injection: tagged own replies, or lines that look like her speech,
+/// become a gist. User-authored memories are unchanged.
+#[must_use]
+pub(crate) fn gist_memory_for_prompt(memory: &Memory) -> String {
+    if memory
+        .tags()
+        .iter()
+        .any(|tag| tag == yunxi_core::OWN_OUTGOING_TAG)
+    {
+        return OWN_REPLY_GIST.to_owned();
+    }
+    gist_bot_authored_text(memory.content())
+}
+
 /// 群印象行：某位成员说话时的氛围与话题（群作用域的一条 `Conversation` 记忆）。
 ///
 /// **为什么带上 `QQ=<号码>`**：群作用域里按人检索（`person_memory_keywords`）的关键词
@@ -883,6 +929,52 @@ mod tests {
     fn reply_lines_are_prefixed_with_her_name_and_empty_stays_empty() {
         assert_eq!(reply_line(" 怎么啦，七七？ "), "芸汐: 怎么啦，七七？");
         assert!(reply_line("   ").is_empty());
+    }
+
+    #[test]
+    fn bot_authored_lines_are_gisted_instead_of_injected_verbatim() {
+        let verbatim = "芸汐: 七七，这是又怎么啦呀";
+        let gisted = gist_bot_authored_text(verbatim);
+        assert_eq!(gisted, OWN_REPLY_GIST);
+        assert!(!gisted.contains("七七，这是又"));
+        assert!(!gisted.contains("怎么啦"));
+
+        let mixed = "QQ=1 群名片=七七：今天好累\n芸汐: 七七，这是又怎么啦呀\nQQ=2：哈哈";
+        let mixed_gisted = gist_bot_authored_text(mixed);
+        assert!(mixed_gisted.contains("QQ=1 群名片=七七：今天好累"));
+        assert!(mixed_gisted.contains("QQ=2：哈哈"));
+        assert!(mixed_gisted.contains(OWN_REPLY_GIST));
+        assert!(!mixed_gisted.contains("这是又怎么啦"));
+
+        let proactive = gist_bot_authored_text("主动发起话题: 你们还在吗");
+        assert_eq!(proactive, OWN_REPLY_GIST);
+        assert!(!proactive.contains("你们还在吗"));
+
+        let draft = MemoryDraft::new(
+            MemoryScope::Global,
+            MemoryKind::Conversation,
+            "七七，这是又怎么啦呀",
+            Utc::now(),
+        )
+        .expect("draft")
+        .with_tags([yunxi_core::OWN_OUTGOING_TAG])
+        .expect("tag");
+        let tagged =
+            Memory::from_draft(yunxi_core::MemoryId::new(), &draft, Utc::now()).expect("memory");
+        let tagged_gisted = gist_memory_for_prompt(&tagged);
+        assert_eq!(tagged_gisted, OWN_REPLY_GIST);
+        assert!(!tagged_gisted.contains("七七"));
+
+        let user_draft = MemoryDraft::new(
+            MemoryScope::Global,
+            MemoryKind::Conversation,
+            "QQ=1 群名片=七七：今天好累",
+            Utc::now(),
+        )
+        .expect("user draft");
+        let user = Memory::from_draft(yunxi_core::MemoryId::new(), &user_draft, Utc::now())
+            .expect("user memory");
+        assert_eq!(gist_memory_for_prompt(&user), "QQ=1 群名片=七七：今天好累");
     }
 
     /// 名片是空串（没设群名片）时，**显示名**要退回昵称。

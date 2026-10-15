@@ -204,12 +204,11 @@ pub struct ProactiveConfig {
     autonomous_conversation_group_cooldown_secs: u64,
     /// 单条入站消息之后，最多允许连续多少次自主续聊会话。新的入站会把计数
     /// 归零，因此它约束的是"一次想接话的高潮"，不会在用户再次说话后禁用主动。
-    /// 默认 6；设为 0 会被校验拒绝。旧版 `autonomous_conversation_group_max_turns`
-    /// 已不再被读取，本字段取代它并同时作用于私聊与群聊。
+    /// 默认 6；设为 0 会被校验拒绝。群聊的续聊上限见
+    /// `autonomous_conversation_group_max_turns`。
     autonomous_conversation_max_turns: u64,
-    /// 旧版群聊自主续聊上限。保留用于配置反序列化兼容，当前自主会话
-    /// 不再读取这个字段，是否继续完全由模型语义与 `autonomous_conversation_max_turns`
-    /// 共同决定。
+    /// 群聊在一条入站之后最多连续多少次自主续聊。0 = 群里不跟自己的回复再补一句。
+    /// 一波动静换来的那一次旁听开口仍由生命周期自己的 burst 旗标约束，不受这里影响。
     autonomous_conversation_group_max_turns: u8,
     /// 主动打分的判据表（每个动机的门限与权重）。
     motive_scoring: MotiveScoringConfig,
@@ -454,7 +453,7 @@ impl Default for ProactiveConfig {
             autonomous_conversation_group_idle_secs: 45,
             autonomous_conversation_group_cooldown_secs: 15,
             autonomous_conversation_max_turns: 6,
-            autonomous_conversation_group_max_turns: 1,
+            autonomous_conversation_group_max_turns: 0,
             motive_scoring: MotiveScoringConfig::default(),
             curiosity_share_percent: 50,
         }
@@ -584,7 +583,7 @@ mod tests {
         assert_eq!(config.autonomous_conversation_cooldown_secs(), 3);
         assert_eq!(config.autonomous_conversation_group_idle_secs(), 45);
         assert_eq!(config.autonomous_conversation_group_cooldown_secs(), 15);
-        assert_eq!(config.autonomous_conversation_group_max_turns(), 1);
+        assert_eq!(config.autonomous_conversation_group_max_turns(), 0);
     }
 
     #[test]

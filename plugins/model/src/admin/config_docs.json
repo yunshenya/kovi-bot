@@ -159,6 +159,10 @@
     "group_interjection.familiarity_threshold": {
       "doc": "视为\"熟人\"的熟悉度阈值（0..=1）。"
     },
+    "group_interjection.group_max_output_tokens": {
+      "doc": "群聊可见回复（点名/接续/Core 群回合）单次允许生成的最大 token 数。 私聊仍用 `[server_config] max_output_tokens`。群聊真人中位大约几个字， 1200 会让她写成客服长句并在句中被掐断。",
+      "hint": "群聊可见回复（点名/接续/Core 群回合）token 上限。私聊仍用 [server_config] max_output_tokens。 60 大约够一句口语；写长了会按逗号句号拆开发，而不是在半句处掐断。"
+    },
     "group_interjection.interjection_max_output_tokens": {
       "doc": "未点名接话单次允许生成的最大 token 数。"
     },
@@ -259,6 +263,10 @@
     "memory.episode_retention_days": {
       "doc": "Episode records have a longer, independent retention window than the short-lived V1 memory cache."
     },
+    "memory.exclude_own_outgoing_secs": {
+      "doc": "召回时丢掉她自己刚刚发出去的会话行（秒，默认 300）。 线上 2026-10-08：她刚发出的叫错名字的回复几秒后被语义召回顶到第一， 用户的更正反而排后面。填 0 关闭这条排除。",
+      "hint": "丢掉她自己刚刚发出去的会话行，避免几秒后把刚说错的话再召回顶格。"
+    },
     "memory.max_entries": {
       "doc": "**失控保护，不是管理手段。** 以前它是 1000，于是\"记不记得住\"由\"数到第 1000 条\"决定：两张记忆表都按 `ROW_NUMBER() > 1000` 直接 DELETE，等于按一个数字遗忘。 现在按 Hindsight 的思路：原始记忆是事实来源，让它自然老去——由 [`Self::retention_days`]（保留期，且高重要性记忆受保护）与去重决定去留， 真正该紧的是**检索层**（每次带进上下文的条数），不是存储层。这个值只在 出现病态增长（例如某个 bug 每秒写几千条）时兜底，届时会打日志说明。",
       "hint": "失控保护，不是管理手段。 以前这里是 1000，于是\"她记不记得住\"由\"数到第 1000 条\"决定：两张记忆表都按 `ROW_NUMBER() > 1000` 直接 DELETE，等于按一个数字遗忘（真机上那句 \"记忆清理完成，移除 1 条，当前保留 1000 条\"就是它）。 现在按 Hindsight 的思路：原始记忆是事实来源，让它**自然老去**——由 retention_days（保留期，且高重要性记忆受保护）和去重决定去留；真正该收紧的是 **检索层**（每次带进上下文的条数），不是存储层。这个值只在病态增长时兜底， 触发时会打 WARN 说明。"
@@ -266,6 +274,13 @@
     "memory.model_memory_enabled": {
       "doc": "是否让模型自己决定记什么（`memory.remember` 工具，默认开）。 [`Self::core_writeback_enabled`] 记的是\"聊过什么\"（每个投递成功的回合照抄一遍）， 这个开关记的是\"她判断值得留下的东西\"——用户说出的偏好、身份细节、约定。 关掉只是不再提供这个工具，机械留档不受影响。",
       "hint": "让模型自己决定记什么（memory.remember 工具，默认开）。上面那个开关记的是\"聊过 什么\"（每个回合照抄一遍），这个记的是\"她判断值得留下的事\"：对方的偏好、身份细节、 约定。关掉只是不再提供这个工具，机械留档不受影响。"
+    },
+    "memory.recall_ledger_max_rows": {
+      "doc": "单次召回写入账本的硬上限（默认 48）。过线 ∪ top N 之后再截断。"
+    },
+    "memory.recall_ledger_top_n": {
+      "doc": "召回账本除过线候选外，再保留综合分最高的这么多行（默认 16），供离线评估。",
+      "hint": "召回账本：过线候选 ∪ 综合分最高的 N 行，再截到硬上限。评估仍看得到近失。"
     },
     "memory.recall_log_enabled": {
       "doc": "**召回账本开关（默认开）。** 记的是\"这一轮召回了哪些记忆、名次与各分量如何\"（表 `yunxi_memory_recalls`）。 它是 P0 的采集项：学习型 reranker 的训练标签、以及\"回忆即强化\"这条假设的 对照数据都出自这里，而**回放数据无法事后补采**，所以默认就开着。 关掉即立刻停写（已写入的行按下面的保留期自然老去）。"
@@ -280,10 +295,11 @@
       "doc": "MMR 的 λ（千分比，默认 700 ≈ 0.7）：越大越看重相关，越小越看重多样。"
     },
     "memory.retrieval_near_duplicate_cosine_millis": {
-      "doc": "两边都有 embedding 时，余弦 ≥ 这个千分比（默认 950 ≈ 0.95）也算硬重复。多样交给 MMR λ，不在这里用低阈值砍同主题的不同事实。"
+      "doc": "两边都有 embedding 时，余弦 ≥ 这个千分比（默认 950 ≈ 0.95）也算硬重复。"
     },
     "memory.retrieval_near_duplicate_jaccard_millis": {
-      "doc": "硬去重的字符 n-gram Jaccard 门槛（千分比，默认 800 ≈ 0.8）。只收近乎同一句；「他喜欢爵士」和「他去看了爵士演出」必须都留下。"
+      "doc": "硬去重的字符 n-gram Jaccard 门槛（千分比，默认 800 ≈ 0.8）。 只收近乎同一句；同主题的不同事实交给 MMR λ，不在这里砍。",
+      "hint": "硬去重只收近乎同一句（Jaccard 0.8，或两边都有向量时 cosine 0.95）。 「他喜欢爵士」和「他去看了爵士演出」要都留下；「他喜欢爵士。」才合并。"
     },
     "memory.retrieval_per_source_budget": {
       "doc": "单一来源（会话 / 人物 / …）最多留下几条。"
@@ -373,15 +389,16 @@
       "hint": "群聊自主续聊更克制：等待更久，由宿主状态机根据公共语境决定是否继续； 群里没人说话时直接停在 Wait，不再自己把话接下去。"
     },
     "proactive.autonomous_conversation_group_max_turns": {
-      "doc": "旧版群聊自主续聊上限。保留用于配置反序列化兼容，当前自主会话 不再读取这个字段，是否继续完全由模型语义与 `autonomous_conversation_max_turns` 共同决定。"
+      "doc": "群聊在一条入站之后最多连续多少次自主续聊。0 = 群里不跟自己的回复再补一句。 一波动静换来的那一次旁听开口仍由生命周期自己的 burst 旗标约束，不受这里影响。",
+      "hint": "群聊：一条入站之后最多再补几句自主续聊。0 = 群里不跟自己的回复再开口。 一波群聊动静换来的那一次旁听开口仍由生命周期自己的 burst 旗标约束，不受这里影响。"
     },
     "proactive.autonomous_conversation_idle_secs": {
       "doc": "用户回复后，进入自主续聊前至少等待的时间（秒）。",
       "hint": "私聊的\"多想一句\"窗口。宿主只有在芸汐刚发出一条以问题或未完句结尾的短回复 时才会登记一个后续回合（crates/yunxi-core 的 ConversationDirective），并在 这里配置的静默时长之后才唤醒；对方在此期间说话会取消该回合。原来的 5s/3s 在真实来回里几乎永远打不开，等于这个能力从没生效过；30s/8s 才是\"人过了 一会儿又想到一句\"的节奏。"
     },
     "proactive.autonomous_conversation_max_turns": {
-      "doc": "单条入站消息之后，最多允许连续多少次自主续聊会话。新的入站会把计数 归零，因此它约束的是\"一次想接话的高潮\"，不会在用户再次说话后禁用主动。 默认 6；设为 0 会被校验拒绝。旧版 `autonomous_conversation_group_max_turns` 已不再被读取，本字段取代它并同时作用于私聊与群聊。",
-      "hint": "（已废弃）旧版 autonomous_conversation_group_max_turns **不再被读取**：群聊与私聊 共用下面的 autonomous_conversation_max_turns。旧配置里留着它只为兼容解析，新配置 不必写——写了也不会生效，别按它推断\"群聊另有上限\"。 单条入站消息之后最多连续多少次自主续聊（新入站会归零计数，私聊与群聊通用）。 这是防止\"一直想说话\"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。"
+      "doc": "单条入站消息之后，最多允许连续多少次自主续聊会话。新的入站会把计数 归零，因此它约束的是\"一次想接话的高潮\"，不会在用户再次说话后禁用主动。 默认 6；设为 0 会被校验拒绝。群聊的续聊上限见 `autonomous_conversation_group_max_turns`。",
+      "hint": "私聊：一条入站之后最多连续多少次自主续聊（新入站会归零）。 这是防止\"一直想说话\"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。"
     },
     "proactive.call_motives": {
       "doc": "哪些主动理由可以用**电话**打出去（取值见 `ProactiveMotive`：`check_in`、 `follow_up`、`share`、`react`、`curiosity`）。留空 = 从不主动打电话。 默认只放 `check_in`：那个动机是\"担心他最近怎么样\"，打电话是贴切的；其余 （分享、好奇、回应、跟进）一条消息就够。 为什么按动机白名单、而不是让模型在生成话题时自己挑媒介：这条路是**定时器** 触发的，而人已经不在对话里了。让一个纯文本生成步决定\"要不要响他手机\"，判错 收不回来；动机则是 Core 已经算好、可审计的结构化输入。真要放开/收紧，改配置 即可，不必碰提示词。",
@@ -477,14 +494,14 @@
       "doc": "同一个群组或用户再次收到主动消息前的最短间隔。"
     },
     "prompt.persona": {
-      "doc": "人格：她是谁、什么脾气、怎么说话。群聊私聊共用这一份。",
-      "hint": "她的人格只有这一份：群聊、私聊、电话、Core 两条链路共用。改这里就是改她是谁。"
+      "doc": "人格：她是谁、什么脾气、怎么说话。私聊用这一份；群聊用群友身份。",
+      "hint": "私聊人格：改这里就是改一对一陪伴时她是谁。群聊不读这一份。"
     },
     "prompt.private_prompt": {
       "doc": "私聊场景差异（人格由 `persona` 提供，这里只写私聊特有的部分）。"
     },
     "prompt.system_prompt": {
-      "doc": "群聊场景差异（人格由 `persona` 提供，这里只写群里特有的部分）。",
+      "doc": "群聊场景差异（身份由 `GROUP_CHAT_IDENTITY` 提供，这里只写群里特有的部分）。",
       "hint": "下面两段只写场景差异，不再重复人格（重复过一次：两份提示词各写了一遍人格，改一处漏一处）。"
     },
     "qq_call.allowed_callers": {
@@ -915,6 +932,53 @@
       "doc": "\"排空还在、但已经多久没推进就算卡住\"的阈值（秒）。 只影响管理后台的判定与措辞，不改变任何回复行为。默认 180 秒的理由： 一次群聊回合最坏要串几次模型调用（每次 30 秒超时 ×3 次重试），把阈值压到 几十秒会把\"正在慢慢回\"误报成卡住；放到十分钟又会让人盯着一个已经死了的 队列白等。180 秒恰好卡在两者之间。",
       "hint": "「排空还在、但已经多久没推进就算卡住」的阈值（秒，30~3600），只影响管理后台 概览页 waiting_room 那一栏的判定与措辞，不改变任何回复行为。 为什么需要它：2026-09-15 群里静了十个小时，而日志里没有任何一行能指出卡在哪 ——排空任务拿到了回合却永久停住，它持有的票让协调器一直认为\"本群有回复在途\"， 新消息只能继续排队；看门狗要抢的正是同一张票，抢不到就每 30 秒白扫一次。 现在后台会直接写出来：哪个会话、排队几条、最老一条等了多久、排空还在不在、 这一轮活了多久，并按这个阈值给出\"疑似卡住\"。 默认 180 秒：一次群聊回合最坏要串几次模型调用（每次 30 秒超时 ×3 次重试）， 压到几十秒会把\"正在慢慢回\"误报成卡住；放到十分钟又会让人盯着死队列白等。"
     },
+    "vision.captioning": {
+      "doc": "近期窗口配图：`auto` = 配得上视觉端点时启用；`always` / `never` 强制。",
+      "hint": "近期窗口配图。auto = 配得上端点时启用；always / never 强制。 端点（captioning_profile）： 改成原生视觉；supports_vision 可以继续是 false）； 否则 VISION_API_URL，再否则 intrinsic。 builtin / intrinsic / 档案 id（runtime/model_profiles.toml） 观察到图就在后台配，回复路径不等待；没配完仍是 [图片，未查看] 并走把握闸门。"
+    },
+    "vision.captioning_daily_cap": {
+      "doc": "一天最多配几张图。0 = 不限制张数。"
+    },
+    "vision.captioning_lazy": {
+      "doc": "true = 只在开口候选时后台排队（省调用）；false = 观察到图就后台配。 无论哪边，回复路径都不等待配图结果。"
+    },
+    "vision.captioning_max_chars": {
+      "doc": "配图正文上限（汉字）。提示词也按这个数要求模型。"
+    },
+    "vision.captioning_max_images": {
+      "doc": "一次开口候选最多把几张近期配图叠进历史。"
+    },
+    "vision.captioning_max_pixels": {
+      "doc": "送进配图模型前的像素上限；更大的图先缩小。"
+    },
+    "vision.captioning_profile": {
+      "doc": "配图端点：`auto` / `host` / `builtin` / `intrinsic` / 档案 id。 `host` 与 `auto` 在 `[server_config]` 可用时复用同一把 DeepSeek key， **不**把主回复改成原生视觉。"
+    },
+    "vision.captioning_queue_size": {
+      "doc": "后台配图队列上限，满了丢最旧的待处理项。"
+    },
+    "vision.captioning_rate_per_minute": {
+      "doc": "每分钟最多配几张。0 = 不限速。"
+    },
+    "vision.captioning_timeout_ms": {
+      "doc": "单张配图超时（毫秒）。超时 fail-soft，历史里留下 `[图片，未查看]`。"
+    },
+    "vision.captioning_window_images": {
+      "doc": "近期窗口最多保留多少条入站图。"
+    },
+    "vision.forward_expand_enabled": {
+      "doc": "是否用 OneBot `get_forward_msg` 展开转发。关掉则只留 `[转发消息]`。",
+      "hint": "用 OneBot get_forward_msg 展开转发；超时 fail-soft 只留 [转发消息]。"
+    },
+    "vision.forward_expand_max_chars": {
+      "doc": "转发展开写入历史的最长字符。"
+    },
+    "vision.forward_expand_max_nodes": {
+      "doc": "转发展开最多保留几条节点。"
+    },
+    "vision.forward_expand_timeout_ms": {
+      "doc": "展开转发的超时（毫秒）。超时 fail-soft。"
+    },
     "vision.mcp_server": {
       "doc": "MCP 服务名；必须对应 tools.mcp_servers 中的服务。"
     },
@@ -1008,7 +1072,7 @@
     "group_interjection": "控制机器人在未被点名的群聊中偶尔自然接话的频率。",
     "model.turn_gate": "TurnGate 完成度分类器 (Phase 2 接线, doc §8.2/§9): - mode = \"active\":TurnGate 优先决定 flush/hold; abstain 或无 bundle 时 回退现有 lexical + MiniMind 路径; - mode = \"shadow\":仅记录 TurnGate 会怎么说与现有路径的分歧,不改变路由; - mode = \"disabled\":完全不参与。",
     "proactive.motive_scoring": "主动打分的判据表：每个动机的门限与权重。 为什么搬进配置：它们决定\"什么样的状态值得主动开口\"，是产品判断。原来写在 `yunxi_core::proactive::score_candidate` 里当常量，改一次要发一次版，而且 **好奇那一支的 75 从来没被真正审视过**（生产 `curiosity_level × 10 = 60`， 平时根本到不了 75，只有 mood=curious 把它抬到 80 才开门）。 默认值 = 搬进配置之前的那些常量，所以这次搬家不改变行为。",
-    "prompt": "提示词配置结构体 `persona` 是她是谁（两处场景共用、只此一份）；`system_prompt` / `private_prompt` 只写各自场景的差异，不再重复人格。",
+    "prompt": "提示词配置结构体 `persona` 是私聊陪伴口径；群聊身份走 [`Self::group_prompt`]。 `system_prompt` / `private_prompt` 只写各自场景的差异。",
     "qq_call": "QQ 实时语音通话配置。 通话媒体链路完全由服务器上的 NapCat AV 桥负责（来电信令、自动接听、 PulseAudio 虚拟声卡）；本插件只做三件事：轮询桥的通话状态、对 PulseAudio 设备收发 PCM、调用本机语音服务做 ASR/TTS。默认关闭， 未配置时不影响任何现有链路。",
     "qq_sing": "芸汐唱歌的配置。 唱歌走一个独立的本地服务（`tools/sing-service`）：它逐字调用本机 TTS，再用 Praat 的 PSOLA 把每个字的基频换成音符、时长对齐到音符时值。这里只放\"怎么找到 它\"和\"多久算超时\"这类接线参数；旋律模板由服务自己维护并通过 `GET /v1/templates` 暴露，避免两处各存一份歌单。 默认关闭。开启时要求 `qq_voice.enabled = true`：音频暂存目录与 NapCat 路径映射 都复用语音消息那一套，不重复配置两份路径。",
     "qq_sticker": "芸汐发表情包用的自有素材库配置。 素材只来自这里配的目录——她不会把聊天里别人的表情存下来再发出去。目录里的 每个图片文件就是一张可用表情包，文件名（去掉扩展名）就是它的标签，例如 `无语又想笑.gif` 的标签是 `无语又想笑`；`开心-1.png`、`开心-2.png` 这类 带编号的名字会归到同一个标签 `开心` 下。 默认关闭。打开后她才能在回复里带表情包；关掉时提示词里根本不会出现这个 出口，模型不知道自己有一个当下用不了的能力。",

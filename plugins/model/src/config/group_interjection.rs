@@ -35,6 +35,11 @@ pub struct GroupInterjectionConfig {
     decision_rate_limit: usize,
     /// 未点名接话单次允许生成的最大 token 数。
     interjection_max_output_tokens: u32,
+    /// 群聊可见回复（点名/接续/Core 群回合）单次允许生成的最大 token 数。
+    ///
+    /// 私聊仍用 `[server_config] max_output_tokens`。群聊真人中位大约几个字，
+    /// 1200 会让她写成客服长句并在句中被掐断。
+    group_max_output_tokens: u32,
     /// 连续点名后暂停处理该成员直接点名的时间（秒）。
     ///
     /// 计数只认 at / 正文叫名字的点名（纯引用她那一支由 Host 链路另判），
@@ -218,6 +223,10 @@ impl GroupInterjectionConfig {
         self.interjection_max_output_tokens
     }
 
+    pub fn group_max_output_tokens(&self) -> u32 {
+        self.group_max_output_tokens
+    }
+
     pub fn direct_spam_cooldown_secs(&self) -> u64 {
         self.direct_spam_cooldown_secs
     }
@@ -391,6 +400,7 @@ impl GroupInterjectionConfig {
             || self.decision_rate_window_secs == 0
             || self.decision_rate_limit == 0
             || self.interjection_max_output_tokens == 0
+            || self.group_max_output_tokens == 0
         {
             return Err(anyhow::anyhow!("群聊未点名判断额度必须大于0"));
         }
@@ -463,12 +473,13 @@ impl Default for GroupInterjectionConfig {
             enabled: true,
             min_eligible_messages: 4,
             cooldown_secs: 180,
-            response_probability_percent: 60,
+            response_probability_percent: 15,
             min_message_chars: 4,
             decision_cooldown_secs: 60,
             decision_rate_window_secs: 600,
             decision_rate_limit: 3,
-            interjection_max_output_tokens: 240,
+            interjection_max_output_tokens: 60,
+            group_max_output_tokens: 60,
             direct_spam_cooldown_secs: 120,
             direct_rate_window_secs: 60,
             direct_rate_limit: 6,
@@ -491,7 +502,7 @@ impl Default for GroupInterjectionConfig {
             continuation_merge_wait_ms: 6_000,
             continuation_reply_gap_secs: 0,
             reply_gap_secs: 90,
-            addressed_reply_gap_secs: 20,
+            addressed_reply_gap_secs: 60,
             reply_rate_window_secs: 600,
             reply_rate_limit: 4,
             addressed_reply_rate_limit: 12,
@@ -579,6 +590,21 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(GroupInterjectionConfig::default().validate().is_ok());
+    }
+
+    /// 群聊默认要比私聊短、少开口。改这些默认值等于改线上行为。
+    #[test]
+    fn group_chat_defaults_are_short_and_infrequent() {
+        let config = GroupInterjectionConfig::default();
+        assert_eq!(config.addressed_reply_gap_secs, 60);
+        assert_eq!(config.response_probability_percent(), 15);
+        assert_eq!(config.group_max_output_tokens(), 60);
+        assert_eq!(config.interjection_max_output_tokens(), 60);
+        assert_eq!(
+            config.promote_shadow_candidates(),
+            super::ShadowPromotionScope::Off
+        );
+        assert_eq!(config.effective_addressed_reply_gap_secs(), 60);
     }
 
     /// 线上配置是从上一版 release 继承的，**没有**接续那三个键——线上行为完全
