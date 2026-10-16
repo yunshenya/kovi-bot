@@ -528,9 +528,7 @@ pub(crate) fn unaddressed_confusion_self_report<'a>(
     if asked {
         return false;
     }
-    texts
-        .into_iter()
-        .any(|text| outbound_self_reports_confusion(text))
+    texts.into_iter().any(outbound_self_reports_confusion)
 }
 
 pub(crate) fn outbound_self_reports_confusion(text: &str) -> bool {
