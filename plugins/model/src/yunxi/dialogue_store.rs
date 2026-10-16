@@ -604,7 +604,6 @@ mod speaker_attribution_tests {
     #[test]
     #[ignore = "requires PostgreSQL via DATABASE_URL"]
     fn speaker_attribution_rows_age_out_on_their_own_window() {
-        use sqlx_core::query_scalar::query_scalar;
         use sqlx_postgres::PgPoolOptions;
 
         fn sample(
