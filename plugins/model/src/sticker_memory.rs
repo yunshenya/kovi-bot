@@ -2095,7 +2095,7 @@ mod tests {
             "这什么意思",
             true
         ));
-        let long = "今天面试官问的那道题我回来又想了一下";
+        let long = "今天面试官问的那道题我回来又想了一下，感觉还可以再改改";
         assert!(long.chars().count() > 24);
         assert!(!super::unknown_sticker_unaddressed_should_stay_silent(
             false, true, long, false
