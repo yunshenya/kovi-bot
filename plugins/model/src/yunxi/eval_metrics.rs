@@ -725,20 +725,33 @@ async fn replay_initiatives(
 /// 语料表里她真正发出去的正文，以及其中带内部标记的条数。
 ///
 /// **只数条数，不把正文带出来**：正文含用户内容，日志里不该出现它。
+/// 旁观身份行的 `reply` 是占位符 `"-"`，不是她说的话——算进去会把漏出率
+/// 的分母冲大，占位符本身还会被判成"没有语义"。
 async fn dialogue_reply_leaks(
     pool: &PgPool,
     since: DateTime<Utc>,
 ) -> Result<(usize, usize), sqlx_core::error::Error> {
     let rows = sqlx_core::query::query(&format!(
-        "SELECT reply FROM {} WHERE occurred_at >= $1",
+        "SELECT purpose, reply FROM {} WHERE occurred_at >= $1 AND purpose <> $2",
         dialogue_store::TABLE
     ))
     .bind(since)
+    .bind(dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE)
     .fetch_all(pool)
     .await?;
-    let replies: Vec<String> = rows.iter().map(|row| row.get("reply")).collect();
+    let replies: Vec<String> = rows
+        .iter()
+        .filter(|row| counts_as_reply_leak_sample(row.get("purpose")))
+        .map(|row| row.get("reply"))
+        .collect();
     let total = replies.len();
     Ok((count_leaks(&replies), total))
+}
+
+/// 漏出率的分母是她发出去的正文。旁观身份行不算。
+#[must_use]
+fn counts_as_reply_leak_sample(purpose: &str) -> bool {
+    purpose != dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE
 }
 
 /// 读一次决策覆盖。**只读账本**。
@@ -1927,6 +1940,24 @@ mod tests {
         assert_eq!(count_leaks(&[]), 0);
     }
 
+    /// 旁观身份行的 `reply` 是 `"-"`，会被语义判据当成没有内容。
+    /// 漏出率必须先按 purpose 把它们排除，否则群沉默一行就算一次漏出。
+    #[test]
+    fn speaker_attribution_placeholders_are_not_leak_samples() {
+        use super::counts_as_reply_leak_sample;
+        use crate::yunxi::dialogue_store::{
+            CORE_TURN_PURPOSE, SPEAKER_ATTRIBUTION_PURPOSE, SPEAKER_ATTRIBUTION_REPLY,
+        };
+
+        assert!(counts_as_reply_leak_sample(CORE_TURN_PURPOSE));
+        assert!(!counts_as_reply_leak_sample(SPEAKER_ATTRIBUTION_PURPOSE));
+        assert_eq!(
+            count_leaks(&[SPEAKER_ATTRIBUTION_REPLY.to_owned()]),
+            1,
+            "占位符 '-' 本身会被判成漏出，所以查询必须按 purpose 排除"
+        );
+    }
+
     /// 摘要里**算出来的在前、理由在后**，而且两类理由分开报。
     #[test]
     fn the_summary_separates_measured_from_waiting_and_missing() {
@@ -2125,5 +2156,89 @@ mod tests {
                 "{event_type} 可能产出可见回复，不该被筛掉"
             );
         }
+    }
+
+    /// 真库：漏出率查询必须按 purpose 排除旁观身份行。
+    ///
+    /// 夹具放在很远的将来，避免和生产窗口里已有的行搅在一起。
+    #[test]
+    #[ignore = "requires PostgreSQL via DATABASE_URL"]
+    fn dialogue_reply_leaks_skips_speaker_attribution_rows() {
+        use super::dialogue_reply_leaks;
+        use crate::yunxi::dialogue_store::{
+            self, CORE_TURN_PURPOSE, DialogueSample, SPEAKER_ATTRIBUTION_PURPOSE,
+            SPEAKER_ATTRIBUTION_REPLY,
+        };
+        use chrono::{Duration, Utc};
+        use sqlx_core::query::query;
+        use sqlx_postgres::PgPoolOptions;
+        use yunxi_core::ConversationId;
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let database_url = std::env::var("DATABASE_URL").expect("requires DATABASE_URL");
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("should connect to PostgreSQL");
+                dialogue_store::initialize_schema(&pool)
+                    .await
+                    .expect("should initialize");
+
+                let at = Utc::now() + Duration::days(3_000);
+                let conversation_id = ConversationId::new();
+                let turn_id = format!("leak-{}", uuid::Uuid::new_v4().simple());
+                dialogue_store::append(
+                    &pool,
+                    &[
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: CORE_TURN_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 在吗".to_owned(),
+                            reply: "在的".to_owned(),
+                        },
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: SPEAKER_ATTRIBUTION_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 旁观".to_owned(),
+                            reply: SPEAKER_ATTRIBUTION_REPLY.to_owned(),
+                        },
+                        DialogueSample {
+                            occurred_at: at,
+                            conversation_id,
+                            turn_id: turn_id.clone(),
+                            purpose: SPEAKER_ATTRIBUTION_PURPOSE,
+                            policy_version: "leak-test".to_owned(),
+                            context: "user: 旁观".to_owned(),
+                            reply: "[[silent]]".to_owned(),
+                        },
+                    ],
+                )
+                .await
+                .expect("append leak fixtures");
+
+                let (leaks, samples) = dialogue_reply_leaks(&pool, at - Duration::seconds(1))
+                    .await
+                    .expect("scan");
+                assert_eq!(samples, 1, "身份行不能进漏出率分母，实际 {samples}");
+                assert_eq!(leaks, 0, "开口那条没有内部标记；身份行的占位符不能算漏出");
+
+                query(&format!(
+                    "DELETE FROM {} WHERE turn_id = $1",
+                    dialogue_store::TABLE
+                ))
+                .bind(&turn_id)
+                .execute(&pool)
+                .await
+                .expect("cleanup");
+            });
     }
 }
