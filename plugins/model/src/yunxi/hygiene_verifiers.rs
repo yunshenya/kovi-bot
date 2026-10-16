@@ -240,13 +240,14 @@ async fn scan_corpus_window(
     use sqlx_core::row::Row;
     let rows = sqlx_core::query::query(&format!(
         "SELECT context, reply FROM {samples}
-         WHERE occurred_at >= $1
+         WHERE occurred_at >= $1 AND purpose = $3
          ORDER BY occurred_at DESC
          LIMIT $2",
         samples = super::dialogue_store::TABLE,
     ))
     .bind(since)
     .bind(LEAK_SCAN_ROW_LIMIT)
+    .bind(super::dialogue_store::CORE_TURN_PURPOSE)
     .fetch_all(pool)
     .await?;
 

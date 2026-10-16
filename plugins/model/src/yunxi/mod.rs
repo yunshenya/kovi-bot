@@ -1808,6 +1808,44 @@ pub(crate) async fn record_dialogue_samples(
         .map_err(|error| error.to_string())
 }
 
+/// 入站群消息记下是谁在说——她沉默时也写。
+///
+/// **不改变回复率、概率、人格或长度**：旁路采集，给 shadow 的 `y_self` 用。
+/// `observe_only` 进不了规划器，开口语料不会涨；这一行是回放账本按
+/// `event_id` 对齐发言人的键。
+pub(crate) async fn record_speaker_attribution(
+    conversation_id: yunxi_core::ConversationId,
+    turn_id: String,
+    speaker_id: yunxi_core::PersonId,
+    speaker_qq: i64,
+    speaker_names: &memory_writeback::SenderNames,
+    content: &str,
+) -> Result<u64, String> {
+    let Some(pool) = database::pool_ref() else {
+        return Ok(0);
+    };
+    let context = dialogue_store::speaker_attribution_context(
+        &speaker_id.to_string(),
+        speaker_qq,
+        &speaker_names.card,
+        &speaker_names.nickname,
+        content,
+    )
+    .map_err(|error| error.to_string())?;
+    let sample = dialogue_store::DialogueSample {
+        occurred_at: chrono::Utc::now(),
+        conversation_id,
+        turn_id,
+        purpose: dialogue_store::SPEAKER_ATTRIBUTION_PURPOSE,
+        policy_version: yunxi_core::REPLAY_POLICY_VERSION.to_owned(),
+        context,
+        reply: dialogue_store::SPEAKER_ATTRIBUTION_REPLY.to_owned(),
+    };
+    dialogue_store::append(pool, std::slice::from_ref(&sample))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// 近况快照：**只报能机械数出来的东西**。
 ///
 /// 计划 §2 的指标里有一半要人工标注（该不该沉默、接得对不对），今天算不出来。
@@ -1821,7 +1859,7 @@ pub(crate) struct ActivitySnapshot {
     pub(crate) spoke: i64,
     /// 其中选择沉默的。
     pub(crate) silent: i64,
-    /// 窗口内的语料条数。
+    /// 窗口内的**开口语料**条数（`purpose = core_turn`）。旁观身份行不算。
     pub(crate) samples: i64,
     /// 窗口内"问不出去"的门禁判定条数（安静期不算）。
     pub(crate) gates_unavailable: i64,
@@ -1989,7 +2027,8 @@ async fn activity_snapshot_of(
               WHERE occurred_at >= $1 AND chosen_action = 'speak') AS spoke,
             (SELECT COUNT(*) FROM {replays}
               WHERE occurred_at >= $1 AND chosen_action = 'silent') AS silent,
-            (SELECT COUNT(*) FROM {samples} WHERE occurred_at >= $1) AS samples,
+            (SELECT COUNT(*) FROM {samples}
+              WHERE occurred_at >= $1 AND purpose = '{core_turn}') AS samples,
             (SELECT COUNT(*) FROM {verdicts}
               WHERE occurred_at >= $1 AND verdict = 'inconclusive'
                 AND cause = 'unavailable') AS gates_unavailable,
@@ -2012,6 +2051,7 @@ async fn activity_snapshot_of(
         replays = replay_store::TABLE,
         samples = dialogue_store::TABLE,
         verdicts = verifier_store::TABLE,
+        core_turn = dialogue_store::CORE_TURN_PURPOSE,
     ))
     .bind(now - chrono::Duration::days(window_days))
     .fetch_one(pool)

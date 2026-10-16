@@ -345,6 +345,7 @@ async fn citation_rounds(
              FROM yunxi_wire_audits a
              JOIN yunxi_dialogue_samples d ON d.turn_id = a.event_id::text
             WHERE a.occurred_at > $1 AND a.memory_ids <> '{}' AND length(d.reply) > 0
+              AND d.purpose = 'core_turn'
          )
          SELECT reply, own, lag(own) OVER (ORDER BY at) AS control FROM turns ORDER BY at",
     )

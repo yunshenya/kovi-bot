@@ -137,7 +137,8 @@ async fn speaking_but_silent_counts() -> Result<(i64, i64), String> {
     .map_err(|error| format!("「她选择开口」的轮次计数失败: {error}"))?;
     let corpus_rows: i64 = sqlx_core::query_scalar::query_scalar(&format!(
         "SELECT COUNT(*) FROM yunxi_dialogue_samples
-          WHERE occurred_at > {HEALTH_WINDOW_CUTOFF}"
+          WHERE purpose = '{}' AND occurred_at > {HEALTH_WINDOW_CUTOFF}",
+        crate::yunxi::dialogue_store::CORE_TURN_PURPOSE,
     ))
     .bind(SILENT_WHILE_SPEAKING_WINDOW_MINUTES)
     .fetch_one(pool)

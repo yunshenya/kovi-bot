@@ -5456,6 +5456,25 @@ async fn resolve_and_submit_inner(
     {
         kovi::log::warn!("Yunxi inbound message mapping could not be persisted: {error}");
     }
+    // 发言人身份给 shadow 的 `y_self`：observe_only / 禁言 / 不发
+    // 都走不到 `record_dialogue_samples`（那一行只在可见回复时写）。
+    // 这一行把 `yunxi_turn_replays.event_id` 对上是谁说的。不让她开口。
+    if super::dialogue_store::records_speaker_on_inbound(message.address.kind())
+        && let Err(error) = super::record_speaker_attribution(
+            conversation_id,
+            event.id().to_string(),
+            person_id,
+            message.sender_user_id,
+            &message.sender_names,
+            &message.text,
+        )
+        .await
+    {
+        kovi::log::warn!(
+            "Yunxi speaker attribution write failed (does not affect this turn): event_id={} error={error}",
+            event.id(),
+        );
+    }
     let registered_incoming = if let (Some(model_backend), Some(incoming_admission)) =
         (model_backend.as_deref(), message.incoming_admission)
     {

@@ -38,10 +38,24 @@
 use chrono::{DateTime, Duration, Utc};
 use sqlx_core::query::query;
 use sqlx_postgres::PgPool;
-use yunxi_core::{ConversationId, MemoryScope};
+use yunxi_core::{ConversationId, ConversationKind, MemoryScope};
 
 /// 表名。手工排查与擦除都要用它，集中一处。
 pub(super) const TABLE: &str = "yunxi_dialogue_samples";
+
+/// 训练语料：那一轮她看到什么、回了什么。卫生门禁、健康检查、LoRA 导出
+/// 都以这个 purpose 为分母——旁路身份行不许混进来。
+pub(crate) const CORE_TURN_PURPOSE: &str = "core_turn";
+
+/// 每条入站群消息都写一行，包括 `observe_only` / 沉默。
+///
+/// 训练导出与卫生门禁会跳过。Shadow 从 `context` 里读 `speaker_id` /
+/// `speaker_qq` / 名字，这样她没开口时也能给 `y_self` 对齐发言人。
+pub(crate) const SPEAKER_ATTRIBUTION_PURPOSE: &str = "speaker_attribution";
+
+/// `reply` 有 `CHECK (octet_length BETWEEN 1 AND …)`，沉默行也得有一个字节。
+/// 这不是她说的话。
+pub(crate) const SPEAKER_ATTRIBUTION_REPLY: &str = "-";
 
 /// 单条正文的字节上限。
 ///
@@ -139,6 +153,46 @@ pub(crate) struct DialogueSample {
     pub(crate) reply: String,
 }
 
+/// 群聊入站才记发言人。私聊对端本就已知；`y_self` 缺的是群里旁观那一批。
+#[must_use]
+pub(crate) const fn records_speaker_on_inbound(kind: ConversationKind) -> bool {
+    matches!(kind, ConversationKind::Group)
+}
+
+/// 旁观群消息的 ChatTurn JSON。
+///
+/// 字段与群消息 data 块相同（`speaker_id` / `speaker_qq` / `speaker_card` /
+/// `speaker_nickname`），Shadow 按开口样本同一套键来解析。`content` 是入站
+/// 正文，超长时截到 [`MAX_SAMPLE_TEXT_BYTES`]。
+pub(crate) fn speaker_attribution_context(
+    speaker_id: &str,
+    speaker_qq: i64,
+    speaker_card: &str,
+    speaker_nickname: &str,
+    content: &str,
+) -> Result<String, serde_json::Error> {
+    let mut content = content.to_owned();
+    loop {
+        let payload = serde_json::json!({
+            "speaker_id": speaker_id,
+            "speaker_qq": speaker_qq,
+            "speaker_card": speaker_card,
+            "speaker_nickname": speaker_nickname,
+            "content": content,
+        });
+        let encoded = serde_json::to_string(&serde_json::json!([{
+            "role": "data",
+            "content": payload.to_string(),
+        }]))?;
+        if encoded.len() <= MAX_SAMPLE_TEXT_BYTES || content.is_empty() {
+            return Ok(encoded);
+        }
+        let chars = content.chars().count();
+        let keep = chars.saturating_sub((chars / 8).max(1));
+        content = content.chars().take(keep).collect();
+    }
+}
+
 /// 落一轮的样本（一条气泡一行）。调用方负责 best-effort。
 ///
 /// 一个事务写完：半轮样本会让"这一轮她说了几条"变成一个说不清的数。
@@ -189,10 +243,12 @@ pub(crate) async fn recent_for_export(
     let rows = query(&format!(
         "SELECT occurred_at, scope_id, turn_id, purpose, policy_version, context, reply
          FROM {TABLE}
+         WHERE purpose = $2
          ORDER BY occurred_at DESC
          LIMIT $1"
     ))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .bind(CORE_TURN_PURPOSE)
     .fetch_all(pool)
     .await?;
     let mut samples = Vec::with_capacity(rows.len());
@@ -207,7 +263,7 @@ pub(crate) async fn recent_for_export(
             occurred_at: row.get("occurred_at"),
             conversation_id: ConversationId::from_uuid(scope_id),
             turn_id: row.get("turn_id"),
-            purpose: "core_turn",
+            purpose: CORE_TURN_PURPOSE,
             policy_version: row.get("policy_version"),
             context: row.get("context"),
             reply: row.get("reply"),
@@ -452,5 +508,55 @@ mod export_reader_tests {
                     .await
                     .expect("should clean up");
             });
+    }
+}
+
+#[cfg(test)]
+mod speaker_attribution_tests {
+    use super::*;
+
+    #[test]
+    fn silent_group_context_carries_speaker_identity_and_stays_decodable() {
+        let context = speaker_attribution_context(
+            "person-uuid",
+            2_515_950_976,
+            "张三",
+            "不忻",
+            "今天天气不错",
+        )
+        .expect("encode");
+        let turns = crate::yunxi::corpus_export::decode_turns(&context).expect("ChatTurn JSON");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].role, "data");
+        let payload: serde_json::Value =
+            serde_json::from_str(&turns[0].content).expect("inner speaker JSON");
+        assert_eq!(payload["speaker_id"], "person-uuid");
+        assert_eq!(payload["speaker_qq"], 2_515_950_976_i64);
+        assert_eq!(payload["speaker_card"], "张三");
+        assert_eq!(payload["speaker_nickname"], "不忻");
+        assert_eq!(payload["content"], "今天天气不错");
+        assert!(
+            context.len() <= MAX_SAMPLE_TEXT_BYTES,
+            "must fit the table CHECK"
+        );
+    }
+
+    #[test]
+    fn only_group_inbound_is_attributed() {
+        assert!(records_speaker_on_inbound(ConversationKind::Group));
+        assert!(!records_speaker_on_inbound(ConversationKind::Direct));
+        assert!(!records_speaker_on_inbound(ConversationKind::System));
+    }
+
+    #[test]
+    fn oversized_inbound_text_is_truncated_to_the_column_budget() {
+        let huge = "字".repeat(80_000);
+        let context = speaker_attribution_context("id", 1, "", "", &huge).expect("encode");
+        assert!(
+            context.len() <= MAX_SAMPLE_TEXT_BYTES,
+            "got {} bytes",
+            context.len()
+        );
+        crate::yunxi::corpus_export::decode_turns(&context).expect("still ChatTurn JSON");
     }
 }
