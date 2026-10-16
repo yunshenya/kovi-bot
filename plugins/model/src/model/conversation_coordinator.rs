@@ -42,9 +42,6 @@ pub(crate) struct PendingTurn {
     /// 折队折进来的旧发言（FIFO，最老的在前）；当前这条不在其中。
     pub(crate) folded: Vec<FoldedFragment>,
     pub(crate) reply_expected: bool,
-    /// Whether this turn asked her (addressed / vision / teaching / command).
-    /// Unaddressed continue/interjection is false even when `reply_expected`.
-    pub(crate) asked: bool,
     pub(crate) vision_images: Vec<VisionImage>,
     pub(crate) message_ids: Vec<i32>,
     pub(crate) understanding: MessageUnderstanding,
@@ -871,7 +868,6 @@ fn fold_into_bounded_queue(
         carried.extend(std::mem::take(&mut turn.folded));
         turn.folded = carried;
         turn.message_ids.splice(0..0, oldest.message_ids);
-        turn.asked |= oldest.asked;
         if turn.sticker_teaching_message.is_none() {
             turn.sticker_teaching_message = oldest.sticker_teaching_message;
         }
@@ -926,7 +922,6 @@ mod tests {
             message: message.to_owned(),
             folded: Vec::new(),
             reply_expected: true,
-            asked: true,
             vision_images: Vec::new(),
             message_ids: vec![message_id],
             understanding: MessageUnderstanding::default(),

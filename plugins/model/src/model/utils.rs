@@ -854,7 +854,6 @@ pub async fn control_model(
     sticker_teaching_message: Option<Message>,
     understanding: MessageUnderstanding,
     reply_expected: bool,
-    asked: bool,
     current_message_id: Option<i32>,
 ) -> bool {
     let message = if message.trim().is_empty() && !vision_images.is_empty() {
@@ -1083,19 +1082,6 @@ pub async fn control_model(
         .unwrap_or_else(|| config::get().group_interjection().group_max_output_tokens())
         as usize;
     plan.reshape_group_bubbles(group_char_budget, 3);
-    if crate::media_context::unaddressed_confusion_self_report(
-        asked,
-        plan.bubbles
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(plan.content.as_str())),
-    ) {
-        info!(
-            "群聊未点名自报没看懂已丢弃 (群组: {}, 用户: {})",
-            group_id, user_id
-        );
-        plan = ReplyPlan::silent();
-    }
     let personality = crate::yunxi::bot_state::bot_state().await;
     // `execute_reply_plan` 内部依次做"提交出站"与"交给 QQ 发送"；卡死时这两步要分得清。
     crate::model::waiting_room::TurnWatch::step(crate::model::waiting_room::TurnStep::Commit);
@@ -3859,7 +3845,6 @@ pub async fn process_group_reply(
         understanding,
         false,
         false,
-        true,
     )
     .await
 }
@@ -3879,7 +3864,6 @@ pub(crate) async fn process_group_reply_claimed(
     sticker_teaching_message: Option<Message>,
     understanding: MessageUnderstanding,
     reply_expected: bool,
-    asked: bool,
 ) -> bool {
     process_group_reply_inner(
         group_id,
@@ -3896,7 +3880,6 @@ pub(crate) async fn process_group_reply_claimed(
         understanding,
         reply_expected,
         true,
-        asked,
     )
     .await
 }
@@ -3917,7 +3900,6 @@ async fn process_group_reply_inner(
     understanding: MessageUnderstanding,
     reply_expected: bool,
     already_claimed: bool,
-    asked: bool,
 ) -> bool {
     let scope = super::interrupt::ReplyScope::Group(group_id);
     // 每个群聊模型回合从干净的昵称候选开始，避免上一轮的临时 @ 引用污染本轮判断。
@@ -3974,7 +3956,6 @@ async fn process_group_reply_inner(
             sticker_teaching_message,
             understanding,
             reply_expected,
-            asked,
             current_message_id,
         )
         .await;

@@ -1678,8 +1678,8 @@ pub(crate) fn with_sticker_context(text: &str, labels: &[String]) -> String {
 /// Accompanying text short enough that an unknown sticker is the whole turn.
 ///
 /// Host continue/interjection refuses these when unaddressed and not a
-/// question. Longer text can still be answered on its own; the prompt and
-/// delivery belt then forbid volunteering 没看懂.
+/// question. Longer text can still be answered on its own; the prompt
+/// tells the model not to specially admit confusion when unaddressed.
 const UNKNOWN_STICKER_SHORT_TEXT_CHARS: usize = 24;
 
 /// 告知模型当前带有尚未学习的表情，但不臆造它的具体含义。
@@ -1729,8 +1729,8 @@ pub(crate) fn with_unknown_sticker_context(
 
 /// Unaddressed unknown-sticker + short non-question text must not speak.
 ///
-/// `?` / `？` are structural question marks, not inbound keyword intent.
-/// `has_question` is the existing semantic field. No other wording is inspected.
+/// No wording list is inspected. A turn is a question only via the existing
+/// semantic `has_question` field, or a structural `?` / `？` in the text.
 pub(crate) fn unknown_sticker_unaddressed_should_stay_silent(
     addressed: bool,
     unknown_sticker: bool,

@@ -1605,7 +1605,6 @@ async fn queue_pending_private_message(
             message,
             folded: Vec::new(),
             reply_expected: true,
-            asked: true,
             vision_images,
             message_ids,
             sticker_teaching_message,

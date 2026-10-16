@@ -1307,7 +1307,6 @@ pub(crate) async fn group_message_event_after_ingress(
             reply_scope,
             admission,
             true,
-            true,
             group_id,
             event.user_id,
             sender.clone(),
@@ -1335,7 +1334,6 @@ pub(crate) async fn group_message_event_after_ingress(
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
             understanding.clone(),
-            true,
             true,
         )
         .await;
@@ -1362,7 +1360,6 @@ pub(crate) async fn group_message_event_after_ingress(
             reply_scope,
             admission,
             true,
-            false,
             group_id,
             event.user_id,
             sender.clone(),
@@ -1391,7 +1388,6 @@ pub(crate) async fn group_message_event_after_ingress(
             sticker_teaching_message.clone(),
             understanding.clone(),
             true,
-            false,
         )
         .await;
         shadow_guard.mark_replied(replied);
@@ -1420,7 +1416,6 @@ pub(crate) async fn group_message_event_after_ingress(
         let claim = claim_or_queue_group_reply(
             reply_scope,
             admission,
-            false,
             false,
             group_id,
             event.user_id,
@@ -1452,7 +1447,6 @@ pub(crate) async fn group_message_event_after_ingress(
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
             understanding.clone(),
-            false,
             false,
         )
         .await;
@@ -2486,7 +2480,6 @@ async fn queue_pending_window_message(
     group_id: i64,
     user_id: i64,
     reply_expected: bool,
-    asked: bool,
     sender: String,
     message: String,
     vision_images: Vec<VisionImage>,
@@ -2503,7 +2496,6 @@ async fn queue_pending_window_message(
             sender,
             message,
             reply_expected,
-            asked,
             folded: Vec::new(),
             vision_images,
             message_ids,
@@ -2552,7 +2544,6 @@ async fn claim_or_queue_group_reply(
     scope: ReplyScope,
     admission: IncomingAdmission,
     reply_expected: bool,
-    asked: bool,
     group_id: i64,
     user_id: i64,
     sender: String,
@@ -2590,7 +2581,6 @@ async fn claim_or_queue_group_reply(
             group_id,
             user_id,
             reply_expected,
-            asked,
             sender,
             message,
             vision_images,
@@ -2619,7 +2609,6 @@ async fn claim_or_queue_group_reply(
             group_id,
             user_id,
             reply_expected,
-            asked,
             sender,
             message,
             vision_images,
@@ -2758,7 +2747,6 @@ async fn drain_pending_window_messages_with(
                         pending.sticker_teaching_message,
                         pending.understanding,
                         pending.reply_expected,
-                        pending.asked,
                     )
                     .await
                 };
@@ -3765,7 +3753,6 @@ mod tests {
                     group_id,
                     11,
                     true,
-                    true,
                     "成员甲".to_string(),
                     "第一条".to_string(),
                     vec![VisionImage {
@@ -3779,7 +3766,6 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     22,
-                    false,
                     false,
                     "成员乙".to_string(),
                     "第二条".to_string(),
@@ -3821,7 +3807,6 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     33,
-                    false,
                     false,
                     "成员".to_string(),
                     "旧排队消息".to_string(),
@@ -3884,7 +3869,6 @@ mod tests {
                     group_id,
                     55,
                     true,
-                    true,
                     "成员".to_string(),
                     "已经被 Core 答过的消息".to_string(),
                     Vec::new(),
@@ -3896,7 +3880,6 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     66,
-                    true,
                     true,
                     "成员".to_string(),
                     "还没人回答的消息".to_string(),
@@ -3963,7 +3946,6 @@ mod tests {
                     busy_group,
                     77,
                     true,
-                    true,
                     "成员".to_string(),
                     "还在等的消息".to_string(),
                     Vec::new(),
@@ -3996,7 +3978,6 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     44,
-                    true,
                     true,
                     "成员".to_string(),
                     "应先处理的排队消息".to_string(),
@@ -4060,7 +4041,6 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     88,
-                    true,
                     true,
                     "成员".to_string(),
                     "被等在途工作挡住的消息".to_string(),

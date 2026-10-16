@@ -7056,14 +7056,6 @@ fn is_ambient_group_message(message: &yunxi_core::MessageReceivedEvent) -> bool 
         && !message.explicit_request
 }
 
-/// Whether this inbound turn asked her. Continuation is not asking.
-fn group_turn_was_asked(message: &yunxi_core::MessageReceivedEvent) -> bool {
-    message.conversation_kind == ConversationKind::Direct
-        || message.addressed_to_agent
-        || message.replies_to_agent
-        || message.explicit_request
-}
-
 /// 群聊回合里"带着图片却看不到这张图"**而且没有文字可依据**：视觉 Provider
 /// 被禁用，或图片地址没能解析成可用输入。
 ///
@@ -10124,32 +10116,6 @@ impl ModelBackend for KoviModelBackend {
                     ));
                 }
             }
-            let asked = message.is_some_and(group_turn_was_asked);
-            if message.is_some_and(|item| item.conversation_kind == ConversationKind::Group)
-                && core_plan_has_visible_text(&plan)
-                && crate::media_context::unaddressed_confusion_self_report(
-                    asked,
-                    plan.bubbles
-                        .iter()
-                        .map(String::as_str)
-                        .chain(std::iter::once(plan.content.as_str())),
-                )
-            {
-                kovi::log::info!(
-                    "Yunxi Core unaddressed confusion self-report dropped: event_id={} conversation_id={} action=silent",
-                    input.event.id(),
-                    conversation_id_for_log(input),
-                );
-                crate::media_context::remember_gate_reason(
-                    input.event.id(),
-                    "unaddressed_confusion_self_report".to_owned(),
-                );
-                crate::model::finish(ticket).await;
-                return Ok(silent_with_interaction_cues(
-                    input,
-                    parsed_response.interaction_cues,
-                ));
-            }
             if !core_plan_has_visible_text(&plan) {
                 crate::model::finish(ticket).await;
                 // 自主回合在这里有两种截然不同的结局，而在此之前它们在日志里
@@ -11135,18 +11101,17 @@ mod tests {
         episode_context_message, explicit_message_batch_needs_repair,
         explicit_message_count_for_event, explicit_message_count_for_input,
         explicit_message_count_instruction, feeling_context_message, first_person_turn_avoidance,
-        group_reply_gap_secs_for, group_reply_gap_secs_for_sender, group_turn_was_asked,
-        history_prefix_reading, insert_persona_context, interaction_cue_updates,
-        intrinsic_fallback_is_eligible, intrinsic_output_is_unsafe, intrinsic_prompt,
-        invisible_turn_should_repair, is_ambient_group_message, is_plain_text_batch_data_context,
-        just_completed_sticker_list, keeps_existing_prepared_plan, message_id_for_log,
-        message_turn_allows_tool_call, mind_context_messages, mind_outgoing_fence_required,
-        offers_sticker_tool_alone, open_thread_context_message, own_promise_context_message,
-        parse_autonomous_intent_response, parse_core_response, parse_direct_repair_output,
-        parse_intrinsic_autonomous_directive, parse_plain_core_response,
-        parse_plain_core_response_with_mind_candidates, parse_qq_conversation,
-        plain_text_batch_message_prompt, plain_text_batch_repair_context, pre_model_plan,
-        prepared_outgoing_semantic_context, purge_group_routes_from_cache,
+        group_reply_gap_secs_for, group_reply_gap_secs_for_sender, history_prefix_reading,
+        insert_persona_context, interaction_cue_updates, intrinsic_fallback_is_eligible,
+        intrinsic_output_is_unsafe, intrinsic_prompt, invisible_turn_should_repair,
+        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
+        keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
+        mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
+        open_thread_context_message, own_promise_context_message, parse_autonomous_intent_response,
+        parse_core_response, parse_direct_repair_output, parse_intrinsic_autonomous_directive,
+        parse_plain_core_response, parse_plain_core_response_with_mind_candidates,
+        parse_qq_conversation, plain_text_batch_message_prompt, plain_text_batch_repair_context,
+        pre_model_plan, prepared_outgoing_semantic_context, purge_group_routes_from_cache,
         recent_conversation_messages, recent_direct_conversation_messages,
         recent_group_conversation_messages, refine_core_incoming, register_core_tool_intents,
         relation_tool_offer, relation_values_messages, repair_context_messages,
@@ -12065,42 +12030,6 @@ mod tests {
         };
         assert_eq!(group_reply_gap_secs_for(message), group.reply_gap_secs());
         assert!(is_ambient_group_message(message));
-    }
-
-    #[test]
-    fn unaddressed_confusion_self_report_drops_unless_the_group_turn_asked_her() {
-        let addressed = group_message_input(true);
-        let WorldEventKind::MessageReceived(message) = addressed.event.kind() else {
-            panic!("group fixture must be a received message");
-        };
-        assert!(group_turn_was_asked(message));
-        assert!(!crate::media_context::unaddressed_confusion_self_report(
-            group_turn_was_asked(message),
-            ["这表情我没看懂诶"]
-        ));
-
-        let ambient = group_message_input(false);
-        let WorldEventKind::MessageReceived(message) = ambient.event.kind() else {
-            panic!("group fixture must be a received message");
-        };
-        assert!(!group_turn_was_asked(message));
-        assert!(crate::media_context::unaddressed_confusion_self_report(
-            group_turn_was_asked(message),
-            ["这表情我没看懂诶"]
-        ));
-
-        let continuation = group_continuation_input();
-        let WorldEventKind::MessageReceived(message) = continuation.event.kind() else {
-            panic!("group fixture must be a received message");
-        };
-        assert!(
-            !group_turn_was_asked(message),
-            "continuation is not asking her"
-        );
-        assert!(crate::media_context::unaddressed_confusion_self_report(
-            group_turn_was_asked(message),
-            ["这个我看不懂"]
-        ));
     }
 
     /// 管理员豁免的是"等待间隔"，不是频率上限：线上 2026-09-14 16:18 管理员
