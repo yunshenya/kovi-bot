@@ -356,6 +356,10 @@ embedding_rerank_enabled = true
 # 触发时会打 WARN 说明。
 max_entries = 50000
 retention_days = 30
+# 群聊旁观身份行（purpose = speaker_attribution）的保留天数。不是训练语料，
+# 只给 shadow 的 y_self 对齐发言人；默认 14 天，比开口语料短。填 0 表示
+# 不清理这一类（开口语料仍按 30 天走）。
+speaker_attribution_retention_days = 14
 episode_retention_days = 365
 episode_max_per_scope = 128
 episode_protected_salience = 0.7

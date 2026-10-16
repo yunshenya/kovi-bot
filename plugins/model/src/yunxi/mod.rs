@@ -1768,7 +1768,8 @@ pub(crate) async fn record_wire_audit(
     .map_err(|error| error.to_string())
 }
 
-/// 对话语料的保留天数（第 2 步）。与另外三张日志同级：训练数据不是事实来源。
+/// 开口语料（`purpose = core_turn`）的保留天数。旁观身份行走
+/// `memory.speaker_attribution_retention_days`（默认 14），不共用这个窗。
 const DIALOGUE_SAMPLE_RETENTION_DAYS: i64 = 30;
 
 /// 单条样本里上下文部分的字节上限。与表上的 `CHECK` 是同一个数——
@@ -2070,14 +2071,22 @@ async fn activity_snapshot_of(
     })
 }
 
-/// 按保留期清理对话语料（维护轮调用）。/// 按保留期清理对话语料（维护轮调用）。
+/// 按保留期清理对话语料（维护轮调用）。开口语料与旁观身份行分窗。
 pub(crate) async fn prune_dialogue_samples() -> Result<u64, String> {
     let Some(pool) = database::pool_ref() else {
         return Err("PostgreSQL 连接池尚未初始化".to_owned());
     };
-    dialogue_store::prune(pool, chrono::Utc::now(), DIALOGUE_SAMPLE_RETENTION_DAYS)
-        .await
-        .map_err(|error| error.to_string())
+    let speaker_days = crate::config::get()
+        .memory()
+        .speaker_attribution_retention_days();
+    dialogue_store::prune(
+        pool,
+        chrono::Utc::now(),
+        DIALOGUE_SAMPLE_RETENTION_DAYS,
+        speaker_days,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// 按保留期清理请求审计（维护轮调用）。

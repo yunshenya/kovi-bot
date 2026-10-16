@@ -58,6 +58,11 @@ pub struct MemoryConfig {
     /// `retention_days` 短；填 0 表示不清理（只建议在离线分析期间这样设）。
     recall_log_retention_days: i64,
     retention_days: i64,
+    /// 群聊旁观身份行（`yunxi_dialogue_samples.purpose = speaker_attribution`）
+    /// 的保留天数。默认 14，比开口语料短：它只给 shadow 对齐发言人，不是训练
+    /// 样本。填 0 表示不清理这一类（开口语料仍走 [`Self::retention_days`] 无关
+    /// 的 30 天语料窗）。
+    speaker_attribution_retention_days: i64,
     /// Episode records have a longer, independent retention window than the
     /// short-lived V1 memory cache.
     episode_retention_days: i64,
@@ -212,6 +217,10 @@ impl MemoryConfig {
         self.retention_days
     }
 
+    pub fn speaker_attribution_retention_days(&self) -> i64 {
+        self.speaker_attribution_retention_days
+    }
+
     pub fn recall_log_enabled(&self) -> bool {
         self.recall_log_enabled
     }
@@ -358,6 +367,11 @@ impl MemoryConfig {
         if self.recall_log_retention_days < 0 {
             return Err(anyhow::anyhow!(
                 "memory.recall_log_retention_days 不能为负（0 表示不清理）"
+            ));
+        }
+        if !(0..=3_650).contains(&self.speaker_attribution_retention_days) {
+            return Err(anyhow::anyhow!(
+                "memory.speaker_attribution_retention_days 必须在 0 到 3650 天之间（0 表示不清理）"
             ));
         }
         if !(1..=3_650).contains(&self.episode_retention_days) {
@@ -524,6 +538,7 @@ impl Default for MemoryConfig {
             recall_log_enabled: true,
             recall_log_retention_days: 30,
             retention_days: 30,
+            speaker_attribution_retention_days: 14,
             episode_retention_days: 365,
             episode_max_per_scope: 128,
             episode_protected_salience: 0.7,
@@ -571,6 +586,7 @@ mod tests {
     fn episode_retention_defaults_are_longer_and_bounded() {
         let config = MemoryConfig::default();
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
         assert!(config.validate().is_ok());
@@ -604,6 +620,7 @@ mod tests {
         )
         .expect("older memory configuration should remain compatible");
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.episode_max_per_scope(), 128);
         assert!((config.episode_protected_salience() - 0.7).abs() < f32::EPSILON);
         let policy = config.retrieval_policy();
@@ -649,6 +666,40 @@ mod tests {
             kovi::toml::from_str("profile_ttl_days = 90\nsummary_ttl_days = 30\n")
                 .expect("残留的死键不该让配置加载失败");
         assert_eq!(config.episode_retention_days(), 365);
+        assert_eq!(config.speaker_attribution_retention_days(), 14);
         assert_eq!(config.sticker_ttl_days(), 90);
+    }
+
+    #[test]
+    fn speaker_attribution_retention_defaults_to_fourteen_and_rejects_invalid() {
+        assert_eq!(
+            MemoryConfig::default().speaker_attribution_retention_days(),
+            14
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: 0,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_ok(),
+            "0 表示不清理旁观身份行"
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: -1,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MemoryConfig {
+                speaker_attribution_retention_days: 3_651,
+                ..MemoryConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

@@ -165,25 +165,46 @@ impl Redactor {
     }
 }
 
+/// 与 `plugins/model/.../dialogue_store.rs::SPEAKER_ATTRIBUTION_PURPOSE` 对齐。
+/// 旁观身份行不是助手回复，评估导出不能把它们当成对话样本。
+const SPEAKER_ATTRIBUTION_PURPOSE: &str = "speaker_attribution";
+
+#[must_use]
+fn include_in_eval_export(purpose: &str) -> bool {
+    purpose != SPEAKER_ATTRIBUTION_PURPOSE
+}
+
+fn fetch_dialogue_samples_sql() -> &'static str {
+    "SELECT id, occurred_at, turn_id, purpose, policy_version, context, reply
+     FROM yunxi_dialogue_samples
+     WHERE purpose <> $2
+     ORDER BY occurred_at DESC
+     LIMIT $1"
+}
+
 async fn fetch_dialogue_samples(
     pool: &PgPool,
     limit: Option<i64>,
 ) -> Result<Vec<DialogueSample>, sqlx_core::error::Error> {
     let limit_value = limit.unwrap_or(10000);
-    let sql = "SELECT id, occurred_at, turn_id, purpose, policy_version, context, reply
-               FROM yunxi_dialogue_samples
-               ORDER BY occurred_at DESC
-               LIMIT $1";
 
-    let rows = query(sql).bind(limit_value).fetch_all(pool).await?;
+    let rows = query(fetch_dialogue_samples_sql())
+        .bind(limit_value)
+        .bind(SPEAKER_ATTRIBUTION_PURPOSE)
+        .fetch_all(pool)
+        .await?;
 
     let mut samples = Vec::new();
     for row in rows {
+        let purpose: String = row.get("purpose");
+        if !include_in_eval_export(&purpose) {
+            continue;
+        }
         samples.push(DialogueSample {
             id: row.get::<uuid::Uuid, _>("id").to_string(),
             occurred_at: row.get("occurred_at"),
             turn_id: row.get("turn_id"),
-            purpose: row.get("purpose"),
+            purpose,
             policy_version: row.get("policy_version"),
             context: row.get("context"),
             reply: row.get("reply"),
@@ -367,4 +388,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_export_skips_speaker_attribution_rows() {
+        assert!(include_in_eval_export("core_turn"));
+        assert!(!include_in_eval_export(SPEAKER_ATTRIBUTION_PURPOSE));
+        assert!(
+            fetch_dialogue_samples_sql().contains("purpose <> $2"),
+            "LIMIT 必须在 SQL 里排除身份行，否则它们会挤掉开口样本：{}",
+            fetch_dialogue_samples_sql()
+        );
+    }
 }
