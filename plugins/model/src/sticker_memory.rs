@@ -1675,27 +1675,93 @@ pub(crate) fn with_sticker_context(text: &str, labels: &[String]) -> String {
     }
 }
 
+/// Accompanying text short enough that an unknown sticker is the whole turn.
+///
+/// Host continue/interjection refuses these when unaddressed and not a
+/// question. Longer text can still be answered on its own; the prompt
+/// tells the model not to specially admit confusion when unaddressed.
+const UNKNOWN_STICKER_SHORT_TEXT_CHARS: usize = 24;
+
 /// 告知模型当前带有尚未学习的表情，但不臆造它的具体含义。
+///
+/// Unaddressed turns stay silent and must not specially say 没看懂.
+/// Only an addressed turn may softly admit she has not learned it yet.
 pub(crate) fn with_unknown_sticker_context(
     text: &str,
     count: usize,
     previously_used: bool,
+    addressed: bool,
 ) -> String {
     let message = text.trim();
-    let description = if count == 1 && previously_used {
-        "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义，可以结合上下文自然回应。"
-    } else if count > 1 && previously_used {
-        "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义，可以结合上下文自然回应。"
-    } else if count == 1 {
-        "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义，可以自然地承认还没看懂。"
-    } else {
-        "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义，可以自然地承认还没看懂。"
+    let several = count > 1;
+    let description = match (addressed, previously_used, several) {
+        (false, true, false) => {
+            "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, true, true) => {
+            "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, false, false) => {
+            "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (false, false, true) => {
+            "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义。未点名时保持沉默，不要专门说没看懂。"
+        }
+        (true, true, false) => {
+            "附带了一个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它的具体含义。可以结合上下文自然回应；若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, true, true) => {
+            "附带了几个芸汐以前用过、但还没学会具体含义的表情包；不要擅自猜它们的具体含义。可以结合上下文自然回应；若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, false, false) => {
+            "附带了一个芸汐还没学会理解的表情包；不要擅自猜它的具体含义。若对方在问这个表情，可以轻声承认还没看懂。"
+        }
+        (true, false, true) => {
+            "附带了几个芸汐还没学会理解的表情包；不要擅自猜它们的具体含义。若对方在问这个表情，可以轻声承认还没看懂。"
+        }
     };
     if message.is_empty() {
         description.to_string()
     } else {
         format!("{message}\n{description}")
     }
+}
+
+/// Unaddressed unknown-sticker + short non-question text must not speak.
+///
+/// No wording list is inspected. A turn is a question only via the existing
+/// semantic `has_question` field, or a structural `?` / `？` in the text.
+pub(crate) fn unknown_sticker_unaddressed_should_stay_silent(
+    addressed: bool,
+    unknown_sticker: bool,
+    text: &str,
+    has_question: bool,
+) -> bool {
+    if addressed || !unknown_sticker {
+        return false;
+    }
+    let text = text.trim();
+    let short = text.chars().count() <= UNKNOWN_STICKER_SHORT_TEXT_CHARS;
+    let question = has_question || text.contains('?') || text.contains('？');
+    short && !question
+}
+
+/// Host `continue_reply` is topic continuation, not a license to speak over
+/// an unaddressed unknown sticker. Same gate as the interjection path.
+pub(crate) fn host_continue_allowed(
+    continue_reply: bool,
+    addressed: bool,
+    unknown_sticker: bool,
+    text: &str,
+    has_question: bool,
+) -> bool {
+    continue_reply
+        && !unknown_sticker_unaddressed_should_stay_silent(
+            addressed,
+            unknown_sticker,
+            text,
+            has_question,
+        )
 }
 
 /// 把紧跟芸汐消息出现的表情明确标成情绪回应，避免模型只看到一个空的用户消息。
@@ -1956,18 +2022,111 @@ mod tests {
 
     #[test]
     fn unknown_sticker_context_does_not_invent_a_meaning() {
-        let context = with_unknown_sticker_context("这个怎么样", 1, false);
+        let context = with_unknown_sticker_context("这个怎么样", 1, false, false);
         assert!(context.contains("还没学会理解"));
         assert!(context.contains("不要擅自猜"));
-        assert!(with_unknown_sticker_context("", 2, false).contains("几个"));
+        assert!(with_unknown_sticker_context("", 2, false, false).contains("几个"));
     }
 
     #[test]
     fn previously_used_unknown_sticker_context_stays_uncertain() {
-        let context = with_unknown_sticker_context("", 1, true);
+        let context = with_unknown_sticker_context("", 1, true, true);
         assert!(context.contains("以前用过"));
         assert!(context.contains("还没学会具体含义"));
         assert!(context.contains("不要擅自猜"));
+    }
+
+    #[test]
+    fn unknown_sticker_unaddressed_stays_silent_and_does_not_invite_没看懂() {
+        let context = with_unknown_sticker_context("哈哈", 1, false, false);
+        assert!(context.contains("未点名时保持沉默"));
+        assert!(context.contains("不要专门说没看懂"));
+        assert!(
+            !context.contains("承认还没看懂"),
+            "unaddressed must not specially invite admitting 没看懂: {context}"
+        );
+        let several = with_unknown_sticker_context("", 2, true, false);
+        assert!(several.contains("未点名时保持沉默"));
+        assert!(!several.contains("承认还没看懂"));
+        assert!(!several.contains("可以结合上下文自然回应"));
+    }
+
+    #[test]
+    fn unknown_sticker_addressed_may_softly_admit() {
+        let context = with_unknown_sticker_context("这表情什么意思", 1, false, true);
+        assert!(context.contains("轻声承认还没看懂"));
+        assert!(!context.contains("未点名时保持沉默"));
+        let reused = with_unknown_sticker_context("", 1, true, true);
+        assert!(reused.contains("轻声承认还没看懂"));
+        assert!(reused.contains("可以结合上下文自然回应"));
+    }
+
+    #[test]
+    fn unknown_sticker_unaddressed_short_non_question_is_silent() {
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "哈哈", false
+        ));
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "嗯", false
+        ));
+        assert!(super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, "", false
+        ));
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(true, true, "哈哈", false),
+            "addressed turns may speak"
+        );
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(false, false, "哈哈", false),
+            "known / missing sticker is not this gate"
+        );
+        assert!(
+            !super::unknown_sticker_unaddressed_should_stay_silent(
+                false,
+                true,
+                "这什么意思？",
+                false
+            ),
+            "structural question mark is not a short non-question"
+        );
+        assert!(!super::unknown_sticker_unaddressed_should_stay_silent(
+            false,
+            true,
+            "这什么意思",
+            true
+        ));
+        let long = "今天面试官问的那道题我回来又想了一下，感觉还可以再改改";
+        assert!(long.chars().count() > 24);
+        assert!(!super::unknown_sticker_unaddressed_should_stay_silent(
+            false, true, long, false
+        ));
+    }
+
+    #[test]
+    fn host_continue_hits_the_unknown_sticker_unaddressed_gate() {
+        // `continue_reply` from conversation_state is still true; the Host
+        // wrapper is what refuses the unknown-sticker short turn.
+        assert!(
+            !super::host_continue_allowed(true, false, true, "哈哈", false),
+            "Host continue must not speak on an unaddressed unknown sticker + short non-question"
+        );
+        assert!(
+            super::host_continue_allowed(true, true, true, "哈哈", false),
+            "addressed continue may still speak"
+        );
+        assert!(super::host_continue_allowed(
+            true,
+            false,
+            true,
+            "这什么意思？",
+            false
+        ));
+        assert!(super::host_continue_allowed(
+            true, false, false, "哈哈", false
+        ));
+        assert!(!super::host_continue_allowed(
+            false, false, true, "哈哈", false
+        ));
     }
 
     #[test]

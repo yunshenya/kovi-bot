@@ -580,7 +580,7 @@ pub(crate) async fn private_message_event_after_ingress(
             default_vision_prompt().to_string()
         }
     } else if labels.is_empty() && !stickers.is_empty() {
-        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before)
+        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before, true)
     } else {
         with_sticker_context(&text_message, &labels)
     };

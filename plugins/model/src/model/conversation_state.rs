@@ -256,6 +256,16 @@ mod tests {
 
         let decision = state.observe(99, &understanding(true, false), false);
         assert!(decision.continue_reply);
+        assert!(
+            !crate::sticker_memory::host_continue_allowed(
+                decision.continue_reply,
+                false,
+                true,
+                "哈哈",
+                false
+            ),
+            "Host continue must hit the same unaddressed unknown-sticker silence gate"
+        );
         assert!(state.is_active());
         assert!(state.context().contains("面试"));
         let next = state.begin_turn(99, decision.turn, &["当前问题".to_owned()]);
