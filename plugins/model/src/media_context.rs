@@ -516,6 +516,27 @@ impl GateReason {
     }
 }
 
+/// Last-line drop for unaddressed self-report of confusion.
+///
+/// This is the only allowed keyword check for that self-report. Inbound
+/// wording is not inspected here: `asked` is structural addressing / an
+/// explicit request. Matching outbound is dropped unless she was asked.
+pub(crate) fn unaddressed_confusion_self_report<'a>(
+    asked: bool,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if asked {
+        return false;
+    }
+    texts
+        .into_iter()
+        .any(|text| outbound_self_reports_confusion(text))
+}
+
+pub(crate) fn outbound_self_reports_confusion(text: &str) -> bool {
+    text.contains("没看懂") || text.contains("看不懂")
+}
+
 static GATE_REASONS: Mutex<VecDeque<(EventId, String)>> = Mutex::new(VecDeque::new());
 
 pub(crate) fn remember_gate_reason(event_id: EventId, reason: String) {
@@ -1228,5 +1249,23 @@ mod tests {
                 "a budget-skipped caption must not keep silencing later turns"
             );
         });
+    }
+
+    #[test]
+    fn unaddressed_confusion_self_report_drops_unless_asked() {
+        assert!(unaddressed_confusion_self_report(
+            false,
+            ["这表情我没看懂诶"]
+        ));
+        assert!(unaddressed_confusion_self_report(false, ["这个我看不懂"]));
+        assert!(
+            !unaddressed_confusion_self_report(true, ["这表情我没看懂诶"]),
+            "addressed / asked turns may softly admit"
+        );
+        assert!(!unaddressed_confusion_self_report(false, ["哈哈", "好巧"]));
+        assert!(unaddressed_confusion_self_report(
+            false,
+            ["先接一句", "这表情我没看懂诶"]
+        ));
     }
 }

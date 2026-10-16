@@ -33,9 +33,10 @@ use crate::reminders;
 use crate::sticker_memory;
 use crate::sticker_memory::{
     StickerCandidateCommand, StickerScope, confirm_candidate, dismiss_candidate, extract_stickers,
-    format_candidate_list, has_reply, has_usage, known_labels, parse_candidate_command,
-    pending_candidates, quoted_message_context, stickers_for_teaching, teach, teaching_label,
-    with_quoted_context, with_sticker_context, with_unknown_sticker_context,
+    format_candidate_list, has_reply, has_usage, host_continue_allowed, known_labels,
+    parse_candidate_command, pending_candidates, quoted_message_context, stickers_for_teaching,
+    teach, teaching_label, unknown_sticker_unaddressed_should_stay_silent, with_quoted_context,
+    with_sticker_context, with_unknown_sticker_context,
 };
 use crate::vision::{
     ImageRequestScope, VisionImage, clear_group_pending_image_requests,
@@ -933,7 +934,12 @@ pub(crate) async fn group_message_event_after_ingress(
         }
     };
     let current_message = if labels.is_empty() && !stickers.is_empty() {
-        with_unknown_sticker_context(&text_message, stickers.len(), sticker_used_before)
+        with_unknown_sticker_context(
+            &text_message,
+            stickers.len(),
+            sticker_used_before,
+            addressed_to_bot,
+        )
     } else {
         with_sticker_context(&text_message, &labels)
     };
@@ -1181,6 +1187,22 @@ pub(crate) async fn group_message_event_after_ingress(
         || explicit_sticker_teaching
         || matches!(message.trim(), "#禁言" | "#结束禁言")
         || (group_paused && sender_is_admin);
+    let unknown_sticker = labels.is_empty() && !stickers.is_empty();
+    let sticker_unaddressed_silence = unknown_sticker_unaddressed_should_stay_silent(
+        addressed_to_bot,
+        unknown_sticker,
+        &intent_text,
+        understanding.has_question,
+    );
+    if sticker_unaddressed_silence {
+        if let Some(attempt) = sampled_for_interjection.take() {
+            attempt.complete(false).await;
+        }
+        info!(
+            "群聊未点名未知表情保持静默 (群组: {}, 用户: {})",
+            group_id, event.user_id
+        );
+    }
     let conversation_decision = observe_group_conversation(
         group_id,
         event.user_id,
@@ -1189,7 +1211,13 @@ pub(crate) async fn group_message_event_after_ingress(
             || (sampled_for_interjection.is_some() && understanding.interjection_worthy),
     )
     .await;
-    let continue_conversation = !primary_reply_expected && conversation_decision.continue_reply;
+    let continue_conversation = host_continue_allowed(
+        !primary_reply_expected && conversation_decision.continue_reply,
+        addressed_to_bot,
+        unknown_sticker,
+        &intent_text,
+        understanding.has_question,
+    );
     // 群聊可见回复节奏硬限制（同群所有普通聊天回复共享额度）。显式识图
     // 请求、表情教学与禁言命令不受限；额度被拒时本条仅作观察，不生成可见
     // 回复——这是"每句话都回/扑上来接话"的确定性兜底。
@@ -1279,6 +1307,7 @@ pub(crate) async fn group_message_event_after_ingress(
             reply_scope,
             admission,
             true,
+            true,
             group_id,
             event.user_id,
             sender.clone(),
@@ -1306,6 +1335,7 @@ pub(crate) async fn group_message_event_after_ingress(
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
             understanding.clone(),
+            true,
             true,
         )
         .await;
@@ -1332,6 +1362,7 @@ pub(crate) async fn group_message_event_after_ingress(
             reply_scope,
             admission,
             true,
+            false,
             group_id,
             event.user_id,
             sender.clone(),
@@ -1360,6 +1391,7 @@ pub(crate) async fn group_message_event_after_ingress(
             sticker_teaching_message.clone(),
             understanding.clone(),
             true,
+            false,
         )
         .await;
         shadow_guard.mark_replied(replied);
@@ -1369,6 +1401,7 @@ pub(crate) async fn group_message_event_after_ingress(
     } else if sampled_for_interjection.is_some()
         && understanding.interjection_worthy
         && reply_budget_ok
+        && !sticker_unaddressed_silence
     {
         info!("群聊未点名接话 (群组: {})", group_id);
         if !stickers.is_empty()
@@ -1387,6 +1420,7 @@ pub(crate) async fn group_message_event_after_ingress(
         let claim = claim_or_queue_group_reply(
             reply_scope,
             admission,
+            false,
             false,
             group_id,
             event.user_id,
@@ -1418,6 +1452,7 @@ pub(crate) async fn group_message_event_after_ingress(
             source_message_ids.clone(),
             sticker_teaching_message.clone(),
             understanding.clone(),
+            false,
             false,
         )
         .await;
@@ -2451,6 +2486,7 @@ async fn queue_pending_window_message(
     group_id: i64,
     user_id: i64,
     reply_expected: bool,
+    asked: bool,
     sender: String,
     message: String,
     vision_images: Vec<VisionImage>,
@@ -2467,6 +2503,7 @@ async fn queue_pending_window_message(
             sender,
             message,
             reply_expected,
+            asked,
             folded: Vec::new(),
             vision_images,
             message_ids,
@@ -2515,6 +2552,7 @@ async fn claim_or_queue_group_reply(
     scope: ReplyScope,
     admission: IncomingAdmission,
     reply_expected: bool,
+    asked: bool,
     group_id: i64,
     user_id: i64,
     sender: String,
@@ -2552,6 +2590,7 @@ async fn claim_or_queue_group_reply(
             group_id,
             user_id,
             reply_expected,
+            asked,
             sender,
             message,
             vision_images,
@@ -2580,6 +2619,7 @@ async fn claim_or_queue_group_reply(
             group_id,
             user_id,
             reply_expected,
+            asked,
             sender,
             message,
             vision_images,
@@ -2718,6 +2758,7 @@ async fn drain_pending_window_messages_with(
                         pending.sticker_teaching_message,
                         pending.understanding,
                         pending.reply_expected,
+                        pending.asked,
                     )
                     .await
                 };
@@ -3724,6 +3765,7 @@ mod tests {
                     group_id,
                     11,
                     true,
+                    true,
                     "成员甲".to_string(),
                     "第一条".to_string(),
                     vec![VisionImage {
@@ -3737,6 +3779,7 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     22,
+                    false,
                     false,
                     "成员乙".to_string(),
                     "第二条".to_string(),
@@ -3778,6 +3821,7 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     33,
+                    false,
                     false,
                     "成员".to_string(),
                     "旧排队消息".to_string(),
@@ -3840,6 +3884,7 @@ mod tests {
                     group_id,
                     55,
                     true,
+                    true,
                     "成员".to_string(),
                     "已经被 Core 答过的消息".to_string(),
                     Vec::new(),
@@ -3851,6 +3896,7 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     66,
+                    true,
                     true,
                     "成员".to_string(),
                     "还没人回答的消息".to_string(),
@@ -3917,6 +3963,7 @@ mod tests {
                     busy_group,
                     77,
                     true,
+                    true,
                     "成员".to_string(),
                     "还在等的消息".to_string(),
                     Vec::new(),
@@ -3949,6 +3996,7 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     44,
+                    true,
                     true,
                     "成员".to_string(),
                     "应先处理的排队消息".to_string(),
@@ -4012,6 +4060,7 @@ mod tests {
                 queue_pending_window_message(
                     group_id,
                     88,
+                    true,
                     true,
                     "成员".to_string(),
                     "被等在途工作挡住的消息".to_string(),
