@@ -369,6 +369,11 @@ pub(super) async fn run(
     }
 
     let speech = Arc::new(SpeechClient::new(config)?);
+    // 开场白会立刻打 TTS。侧车刚忙完或队列挤着时，首包偶发超时；先探一下
+    // /healthz，失败也继续（下面 speak 自带重试），但把原因留在日志里。
+    if let Err(error) = speech.health().await {
+        warn!("QQ 通话接通时语音服务健康检查未通过: {error}");
+    }
     let transcript: Arc<Mutex<Vec<Turn>>> = Arc::new(Mutex::new(Vec::new()));
     let (job_tx, job_rx) = mpsc::channel::<Job>(JOB_QUEUE);
     // 登记"这一通正在跟谁通话"，让他在聊天窗口打的字能进电话。收尾时要**显式摘掉**
@@ -1241,6 +1246,7 @@ async fn speak(
     )));
     let mut playback: Option<Playback> = None;
     let mut sample_rate = config.tts_sample_rate();
+    let mut bytes_played: u64 = 0;
 
     for (index, _) in segments.iter().enumerate() {
         let handle = pending.take().expect("每一段都有对应的合成任务");
@@ -1277,6 +1283,7 @@ async fn speak(
                 chunk = stream.next_chunk() => {
                     match chunk {
                         Ok(Some(pcm)) => {
+                            bytes_played += pcm.len() as u64;
                             if let Err(error) = playback.write(&pcm).await {
                                 stop_pending(&mut pending);
                                 playback.interrupt().await;
@@ -1310,6 +1317,12 @@ async fn speak(
     if let Some(playback) = playback.as_mut() {
         playback.finish().await?;
     }
+    if bytes_played == 0 {
+        return Err(anyhow::anyhow!(
+            "语音合成返回了空音频（0 bytes @ {sample_rate} Hz）"
+        ));
+    }
+    info!("QQ 通话播报完成: {bytes_played} bytes @ {sample_rate} Hz");
     Ok(SpeakOutcome::Completed)
 }
 
