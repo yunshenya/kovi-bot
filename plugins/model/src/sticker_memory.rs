@@ -2,6 +2,7 @@
 //!
 //! 保存 OneBot 表情/图片的稳定标识、人工教会的含义和轻量使用记录；不下载或保存图片文件。
 
+use crate::media_context::{UNVIEWED_IMAGE, caption_memo, captioned_image};
 use crate::model::utils::{BotMemory, Roles, params_model_without_reply_guidance};
 use crate::vision::{ImageAttachment, extract_image_attachments};
 use anyhow::{Result, anyhow};
@@ -591,16 +592,19 @@ pub(crate) async fn quoted_message_context(
     let images = extract_image_attachments(&quoted.message);
     let labels = known_labels(&stickers, scope).await?;
     let voice = message_has_voice(&quoted.message);
+    let image_desc = describe_quoted_images(&images);
     let content = if !labels.is_empty() {
-        with_sticker_context(&text, &labels)
+        append_quoted_image_desc(&with_sticker_context(&text, &labels), &image_desc)
     } else if !text.is_empty() && voice {
-        format!("[语音消息] {text}")
+        append_quoted_image_desc(&format!("[语音消息] {text}"), &image_desc)
     } else if !text.is_empty() {
-        text
+        append_quoted_image_desc(&text, &image_desc)
     } else if voice {
-        "[语音消息]".to_string()
+        append_quoted_image_desc("[语音消息]", &image_desc)
     } else if !stickers.is_empty() {
-        "对方发送了一张尚未学习含义的表情包。".to_string()
+        append_quoted_image_desc("对方发送了一张尚未学习含义的表情包。", &image_desc)
+    } else if !image_desc.is_empty() {
+        image_desc
     } else {
         quoted.message.to_human_string()
     };
@@ -614,6 +618,35 @@ pub(crate) async fn quoted_message_context(
     }))
 }
 
+/// Bind quoted images to their own captions (or unviewed markers), never to
+/// some other recent picture in the conversation window.
+fn describe_quoted_images(images: &[ImageAttachment]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    images
+        .iter()
+        .map(|image| {
+            caption_memo()
+                .peek(&image.key)
+                .map(|caption| captioned_image(&caption))
+                .unwrap_or_else(|| UNVIEWED_IMAGE.to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn append_quoted_image_desc(base: &str, image_desc: &str) -> String {
+    let base = base.trim();
+    if image_desc.is_empty() {
+        return base.to_owned();
+    }
+    if base.is_empty() {
+        return image_desc.to_owned();
+    }
+    format!("{base} {image_desc}")
+}
+
 pub(crate) fn with_quoted_context(current: &str, quoted: &QuotedMessageContext) -> String {
     let current = current.trim();
     let quoted_label = quoted
@@ -625,15 +658,21 @@ pub(crate) fn with_quoted_context(current: &str, quoted: &QuotedMessageContext) 
         .as_deref()
         .map(|label| format!("发送者身份：{}\n", label))
         .unwrap_or_default();
+    let image_bind = if quoted.images.is_empty() {
+        String::new()
+    } else {
+        "引用绑定：当前消息是在回复上面这位发送者的内容；若引用块里带了图，回答时只依据该引用图，不要拿群里其它人最近发的图来凑。\n"
+            .to_owned()
+    };
     if current.is_empty() {
         format!(
-            "当前消息正在回复以下内容：\n{}{}{}",
-            sender_label, quoted_label, quoted.content
+            "当前消息正在回复以下内容：\n{}{}{}{}",
+            sender_label, quoted_label, image_bind, quoted.content
         )
     } else {
         format!(
-            "当前消息正在回复以下内容：\n{}{}{}\n当前消息：{}",
-            sender_label, quoted_label, quoted.content, current
+            "当前消息正在回复以下内容：\n{}{}{}{}\n当前消息：{}",
+            sender_label, quoted_label, image_bind, quoted.content, current
         )
     }
 }
@@ -1784,6 +1823,7 @@ pub(crate) fn with_sticker_reaction_context(text: &str, previous_bot_message: &s
 
 #[cfg(test)]
 mod tests {
+    use crate::vision::ImageAttachment;
     /// 迁移必须幂等且整段在一个事务里：这里有 `DROP CONSTRAINT` + `ADD CONSTRAINT`
     /// 一对操作，并发/重叠初始化时后到者会撞上"约束不存在"，而 `lib.rs` 对它就是
     /// `panic!`——整个插件起不来。跑两遍就是在钉"第二遍能看到新主键、直接跳过"。
@@ -1911,6 +1951,28 @@ mod tests {
                 key: "image:sticker-123".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn quoted_context_marks_image_binding_when_quote_carries_images() {
+        let quoted = QuotedMessageContext {
+            content: "[图片：一张截图]".to_owned(),
+            message_id: Some(9),
+            sender_id: Some(42),
+            sender_label: Some("群友甲".to_owned()),
+            images: vec![ImageAttachment {
+                key: "img-quoted".to_owned(),
+                file: None,
+                url: None,
+            }],
+        };
+        let rendered = with_quoted_context("我这张也一样", &quoted);
+        assert!(
+            rendered.contains("只依据该引用图"),
+            "quoted image turns must bind to the quote, not other recent pictures: {rendered}"
+        );
+        assert!(rendered.contains("[图片：一张截图]"));
+        assert!(rendered.contains("我这张也一样"));
     }
 
     #[test]
