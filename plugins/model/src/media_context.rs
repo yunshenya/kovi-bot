@@ -654,17 +654,6 @@ pub(crate) fn uncaptioned_image_look(conversation_id: ConversationId) -> Option<
     }
 }
 
-pub(crate) fn captions_in_order(conversation_id: ConversationId) -> Vec<String> {
-    let Ok(map) = RECENT_IMAGES.lock() else {
-        return Vec::new();
-    };
-    map.get(&conversation_id)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.caption.clone())
-        .collect()
-}
-
 /// Replace uncaptioned image markers with captions, in arrival order.
 ///
 /// Returns how many captions were consumed so a caller overlaying several
@@ -677,7 +666,12 @@ pub(crate) fn overlay_captions(text: &str, captions: &[String]) -> String {
 }
 
 fn overlay_captions_from(text: &str, captions: &[String], start: usize) -> (String, usize) {
-    if start >= captions.len() || !text.contains(UNVIEWED_IMAGE) {
+    let slots: Vec<Option<&str>> = captions.iter().map(|c| Some(c.as_str())).collect();
+    overlay_caption_slots_from(text, &slots, start)
+}
+
+fn overlay_caption_slots_from(text: &str, slots: &[Option<&str>], start: usize) -> (String, usize) {
+    if start >= slots.len() || !text.contains(UNVIEWED_IMAGE) {
         return (text.to_owned(), start);
     }
     let mut next = start;
@@ -685,11 +679,18 @@ fn overlay_captions_from(text: &str, captions: &[String], start: usize) -> (Stri
     let mut rest = text;
     while let Some(index) = rest.find(UNVIEWED_IMAGE) {
         output.push_str(&rest[..index]);
-        if let Some(caption) = captions.get(next) {
-            output.push_str(&captioned_image(caption));
-            next += 1;
-        } else {
-            output.push_str(UNVIEWED_IMAGE);
+        match slots.get(next) {
+            Some(Some(caption)) => {
+                output.push_str(&captioned_image(caption));
+                next += 1;
+            }
+            Some(None) => {
+                // Keep placeholder; still consume this image slot so later
+                // captions do not slide onto the wrong message.
+                output.push_str(UNVIEWED_IMAGE);
+                next += 1;
+            }
+            None => output.push_str(UNVIEWED_IMAGE),
         }
         rest = &rest[index + UNVIEWED_IMAGE.len()..];
     }
@@ -698,16 +699,23 @@ fn overlay_captions_from(text: &str, captions: &[String], start: usize) -> (Stri
 }
 
 /// Overlay captions across many history lines with one shared caption cursor.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn overlay_captions_across(texts: &mut [String], captions: &[String]) {
-    if captions.is_empty() {
+    let slots: Vec<Option<&str>> = captions.iter().map(|c| Some(c.as_str())).collect();
+    overlay_caption_slots_across(texts, &slots);
+}
+
+/// Overlay optional caption slots (None = leave unviewed, still advance).
+pub(crate) fn overlay_caption_slots_across(texts: &mut [String], slots: &[Option<&str>]) {
+    if slots.is_empty() {
         return;
     }
     let mut next = 0usize;
     for text in texts {
-        if next >= captions.len() {
+        if next >= slots.len() {
             break;
         }
-        let (overlaid, consumed) = overlay_captions_from(text, captions, next);
+        let (overlaid, consumed) = overlay_caption_slots_from(text, slots, next);
         *text = overlaid;
         next = consumed;
     }
@@ -809,6 +817,11 @@ pub(crate) fn truncate_caption(value: &str, max_chars: usize) -> String {
 }
 
 /// Overlay captions that already finished. Never starts a blocking look.
+///
+/// Uses the same arrival-ordered image window that produced recent
+/// placeholders. Slots without a ready caption stay `[图片，未查看]` and still
+/// consume a cursor position so an older ready caption (e.g. a cat) cannot
+/// slide onto a newer message's placeholder.
 pub(crate) fn apply_ready_captions(conversation_id: ConversationId, texts: &mut [String]) {
     let config = config::get();
     let vision = config.vision();
@@ -823,16 +836,37 @@ pub(crate) fn apply_ready_captions(conversation_id: ConversationId, texts: &mut 
         let drain = attachments.len() - max;
         attachments.drain(..drain);
     }
+    if attachments.is_empty() {
+        return;
+    }
     for image in &attachments {
         if let Some(caption) = caption_memo().peek(&image.key) {
             store_caption(conversation_id, &image.key, caption);
         }
     }
-    let captions = captions_in_order(conversation_id);
-    if captions.is_empty() {
+    // Rebuild slots only for the windowed keys, in that same order.
+    let Ok(map) = RECENT_IMAGES.lock() else {
+        return;
+    };
+    let queue = match map.get(&conversation_id) {
+        Some(queue) => queue,
+        None => return,
+    };
+    let slots: Vec<Option<String>> = attachments
+        .iter()
+        .map(|image| {
+            queue
+                .iter()
+                .find(|item| item.attachment.key == image.key)
+                .and_then(|item| item.caption.clone())
+        })
+        .collect();
+    drop(map);
+    if slots.iter().all(|slot| slot.is_none()) {
         return;
     }
-    overlay_captions_across(texts, &captions);
+    let slot_refs: Vec<Option<&str>> = slots.iter().map(|slot| slot.as_deref()).collect();
+    overlay_caption_slots_across(texts, &slot_refs);
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -991,6 +1025,20 @@ mod tests {
         overlay_captions_across(&mut texts, &["一只猫".to_owned(), "一张截图".to_owned()]);
         assert_eq!(texts[0], "先看 [图片：一只猫]");
         assert_eq!(texts[1], "再看 [图片：一张截图]");
+    }
+
+    #[test]
+    fn pending_middle_slot_does_not_slide_later_caption_onto_earlier_placeholder() {
+        let mut texts = vec![
+            format!("甲 {UNVIEWED_IMAGE}"),
+            format!("乙 {UNVIEWED_IMAGE}"),
+            format!("丙 {UNVIEWED_IMAGE}"),
+        ];
+        let slots = [None, Some("一只猫"), Some("一张截图")];
+        overlay_caption_slots_across(&mut texts, &slots);
+        assert_eq!(texts[0], format!("甲 {UNVIEWED_IMAGE}"));
+        assert_eq!(texts[1], "乙 [图片：一只猫]");
+        assert_eq!(texts[2], "丙 [图片：一张截图]");
     }
 
     #[test]
