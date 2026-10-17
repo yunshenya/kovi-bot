@@ -399,6 +399,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
         responded = False
+        bytes_sent = 0
+        out_rate = self.engine.sample_rate
         try:
             for rate, pcm in self.engine.synthesize(text, requested, requested_speed):
                 if not responded:
@@ -409,11 +411,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     responded = True
+                    out_rate = rate
                 self.wfile.write(pcm)
                 self.wfile.flush()
+                bytes_sent += len(pcm)
         except (BrokenPipeError, ConnectionResetError):
             # 对方插话时 bot 会直接断开播放流，这是正常路径。
-            LOGGER.debug("合成流被客户端关闭")
+            LOGGER.info(
+                "合成被客户端关闭: chars=%s bytes=%s rate=%s",
+                len(text),
+                bytes_sent,
+                out_rate,
+            )
             return
         except Exception as error:  # noqa: BLE001 - 单次请求失败不应影响服务
             LOGGER.warning("合成失败: %s", error)
@@ -429,6 +438,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Sample-Rate", str(self.engine.sample_rate))
             self.send_header("Content-Length", "0")
             self.end_headers()
+            LOGGER.info("合成空结果: chars=%s", len(text))
+            return
+        LOGGER.info(
+            "合成: chars=%s bytes=%s rate=%s",
+            len(text),
+            bytes_sent,
+            out_rate,
+        )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -493,6 +510,9 @@ def main(argv: list[str]) -> int:
     Handler.engine = engine
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
+    # 默认 backlog=5：通话开场 ASR 与 TTS 叠在一起时，新连接会被内核丢掉，
+    # 客户端就报 "error sending request"。略放大回环队列。
+    server.request_queue_size = 32
     LOGGER.info("语音服务监听 http://%s:%s", args.host, args.port)
     try:
         server.serve_forever()

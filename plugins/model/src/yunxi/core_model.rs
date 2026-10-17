@@ -1986,7 +1986,7 @@ const CORE_DIRECT_CONTINUATION_INSTRUCTION: &str = "结合同一私聊最近的�
 /// "线上报文里那段没人认领的 system 正文"——生产门禁 `prompt.no_unregistered_system_text`
 /// 每个私聊回合都报一次 376 字节（2026-09-26 实测一天十几条）。那种假告警的代价是
 /// **让人不再相信那道门**（本仓库已经为"漏登记 system 正文"付过三次账）。
-const CORE_DIRECT_TONE_INSTRUCTION: &str = "Core 私聊语气：回复要像真实来回的聊天，语气温柔、有分寸，不讽刺、不挖苦、不阴阳怪气、不抬杠。若确实还有自然反应、补充、联想或想确认的点，可以在正文里体现，也可以补一句自己的判断或心情；不用靠提问来把话递回去。会话是否再次唤醒由宿主根据实际发送结果决定。";
+const CORE_DIRECT_TONE_INSTRUCTION: &str = "Core 私聊语气：回复要像真实来回的聊天，语气温柔、有分寸，不讽刺、不挖苦、不阴阳怪气、不抬杠。私聊默认不要引用对方刚发的那一句；只有需要指认更早某一句来澄清时才引用。若确实还有自然反应、补充、联想或想确认的点，可以在正文里体现，也可以补一句自己的判断或心情；不用靠提问来把话递回去。会话是否再次唤醒由宿主根据实际发送结果决定。";
 
 /// **她此刻自己想到的事。**
 ///
@@ -4550,7 +4550,16 @@ struct RouteContext {
 enum VisibleReplyTarget {
     Response {
         conversation_id: ConversationId,
+        /// Inbound message this turn is answering (kept for diagnostics / future use).
+        #[allow(dead_code)]
         message_id: MessageId,
+        /// What to attach as a QQ 引用 on the first bubble.
+        ///
+        /// Groups keep `Some(inbound)` so the thread is clear. Direct leaves this
+        /// `None` by default (quoting every inbound reads as 引用刷屏); only set
+        /// when anchoring to a specific earlier line (e.g. the inbound itself
+        /// quoted one).
+        quote_message_id: Option<MessageId>,
     },
     Send {
         conversation_id: ConversationId,
@@ -6142,9 +6151,10 @@ fn visible_reply_intents(
         let intent = match target {
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
+                quote_message_id,
+                ..
             } if index == 0 => {
-                CognitiveIntent::respond_to(conversation_id, content, Some(message_id))
+                CognitiveIntent::respond_to(conversation_id, content, quote_message_id)
             }
             VisibleReplyTarget::Response {
                 conversation_id, ..
@@ -7760,6 +7770,16 @@ impl ModelBackend for KoviModelBackend {
                         VisibleReplyTarget::Response {
                             conversation_id: message.conversation_id,
                             message_id: message.message_id,
+                            // Direct: do not quote the inbound by default. Only
+                            // carry a quote when the peer already pointed at a
+                            // specific earlier line (clarifying that one).
+                            quote_message_id: if message.conversation_kind
+                                == ConversationKind::Direct
+                            {
+                                message.reply_to
+                            } else {
+                                Some(message.message_id)
+                            },
                         },
                         core_message_prompt(message, sender_user_id, &sender_names),
                         OutgoingSource::Reply,
@@ -13351,6 +13371,7 @@ mod tests {
             VisibleReplyTarget::Response {
                 conversation_id,
                 message_id: MessageId::new(),
+                quote_message_id: Some(MessageId::new()),
             },
             &["一闪一闪亮晶晶".to_string()],
             false,
@@ -14800,6 +14821,7 @@ mod tests {
             VisibleReplyTarget::Response {
                 conversation_id,
                 message_id: MessageId::new(),
+                quote_message_id: Some(MessageId::new()),
             },
             &[],
             false,
@@ -14822,6 +14844,7 @@ mod tests {
                 VisibleReplyTarget::Response {
                     conversation_id,
                     message_id: MessageId::new(),
+                    quote_message_id: Some(MessageId::new()),
                 },
                 &[],
                 false,
@@ -14865,6 +14888,7 @@ mod tests {
             VisibleReplyTarget::Response {
                 conversation_id,
                 message_id,
+                quote_message_id: Some(message_id),
             },
             &["我在的呀。".to_string(), "你还在忙吗？".to_string()],
             true,
@@ -14887,6 +14911,28 @@ mod tests {
         ));
         assert!(matches!(
             &intents[1],
+            CognitiveIntent::Speak { reply_to: None, .. }
+        ));
+    }
+
+    #[test]
+    fn direct_response_does_not_auto_quote_the_inbound() {
+        let conversation_id = ConversationId::new();
+        let message_id = MessageId::new();
+        let intents = visible_reply_intents(
+            VisibleReplyTarget::Response {
+                conversation_id,
+                message_id,
+                quote_message_id: None,
+            },
+            &["我在的。".to_string()],
+            false,
+            None,
+            None,
+        )
+        .expect("direct reply should still become an intent");
+        assert!(matches!(
+            &intents[0],
             CognitiveIntent::Speak { reply_to: None, .. }
         ));
     }
@@ -15203,6 +15249,7 @@ mod tests {
             VisibleReplyTarget::Response {
                 conversation_id,
                 message_id,
+                quote_message_id: Some(message_id),
             },
             &["第一条".to_string(), "第二条".to_string()],
             false,
@@ -19108,6 +19155,7 @@ mod tests {
             VisibleReplyTarget::Response {
                 conversation_id,
                 message_id,
+                quote_message_id: Some(message_id),
             },
             "reply".to_string(),
         )
