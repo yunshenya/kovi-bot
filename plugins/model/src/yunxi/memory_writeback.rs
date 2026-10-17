@@ -26,8 +26,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use yunxi_core::{
-    EventId, IdentityStore, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS, Memory,
-    MemoryDraft, MemoryKind, MemoryScope, MemoryStore, MindSource, PersonId,
+    ConversationKind, EventId, IdentityStore, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS,
+    Memory, MemoryDraft, MemoryKind, MemoryScope, MemoryStore, MindSource, PersonId,
+    conversation_context_tag, speaker_tag,
 };
 
 /// 暂存多少条"已入站、还没投递"的回合。超出按入站顺序淘汰最旧的。
@@ -82,6 +83,18 @@ struct PendingTurn {
     /// 但它什么都没说时，这条消息的记忆归 Host 的观察流，Core 再写一份就是同一句
     /// 话落两份。所以区别只在 [`MemoryWriteback::record_silent_turn`] 里生效。
     core_owned: bool,
+    /// Who said the inbound line (`PersonId`), not the current turn's user.
+    speaker: Option<PersonId>,
+    /// Group vs DM. `MemoryScope` cannot stand in for this: DMs also have a
+    /// conversation id, and hydrate loads both Conversation and Person rows.
+    conversation_kind: Option<ConversationKind>,
+}
+
+/// Speaker + conversation kind carried from ingress to the write.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct InboundAttribution {
+    pub speaker: Option<PersonId>,
+    pub conversation_kind: Option<ConversationKind>,
 }
 
 /// [`MemoryWriteback::claim_pending`] 的结果。
@@ -91,6 +104,8 @@ enum PendingClaim {
         scope: MemoryScope,
         line: String,
         occurred_at: DateTime<Utc>,
+        speaker: Option<PersonId>,
+        conversation_kind: Option<ConversationKind>,
     },
     /// 同一个 `event_id` 的**后续轮**（工具轮之后的跟进轮）：入站行已经在写了，
     /// 这一轮只负责把她说的话补上。
@@ -132,6 +147,7 @@ impl MemoryWriteback {
         line: String,
         occurred_at: DateTime<Utc>,
         core_owned: bool,
+        attribution: InboundAttribution,
     ) {
         let Ok(mut pending) = self.pending.lock() else {
             // 锁中毒只可能是别的线程 panic 时留下的；记忆是尽力而为，不能反过来
@@ -159,6 +175,8 @@ impl MemoryWriteback {
                 sequence,
                 core_owned,
                 inbound_written: false,
+                speaker: attribution.speaker,
+                conversation_kind: attribution.conversation_kind,
             },
         );
     }
@@ -195,12 +213,19 @@ impl MemoryWriteback {
             return;
         };
         let mut lines: Vec<(&str, DateTime<Utc>)> = Vec::new();
-        if let PendingClaim::Fresh {
-            line, occurred_at, ..
-        } = &claim
-        {
-            lines.push((line.as_str(), *occurred_at));
-        }
+        let (speaker, conversation_kind) = match &claim {
+            PendingClaim::Fresh {
+                line,
+                occurred_at,
+                speaker,
+                conversation_kind,
+                ..
+            } => {
+                lines.push((line.as_str(), *occurred_at));
+                (*speaker, *conversation_kind)
+            }
+            PendingClaim::FollowUp { .. } | PendingClaim::Missing => (None, None),
+        };
         if !reply.is_empty() {
             lines.push((reply.as_str(), Utc::now()));
         }
@@ -215,7 +240,7 @@ impl MemoryWriteback {
                 MemoryKind::Conversation,
                 WRITEBACK_IMPORTANCE,
                 occurred_at,
-                writeback_line_tags(line, &reply),
+                writeback_line_tags(line, &reply, speaker, conversation_kind),
                 MindSource::Conversation,
             )
             .await
@@ -273,7 +298,7 @@ impl MemoryWriteback {
             MemoryKind::Conversation,
             importance,
             turn.occurred_at,
-            &[SILENT_TURN_TAG],
+            silent_turn_tags(turn.speaker, turn.conversation_kind),
             MindSource::Conversation,
         )
         .await
@@ -307,6 +332,8 @@ impl MemoryWriteback {
             scope: turn.scope,
             line: turn.line.clone(),
             occurred_at: turn.occurred_at,
+            speaker: turn.speaker,
+            conversation_kind: turn.conversation_kind,
         }
     }
 
@@ -379,13 +406,15 @@ pub(crate) fn writeback() -> Option<Arc<MemoryWriteback>> {
 /// 哨兵塞进名字字段会被当成名字读。
 pub(crate) fn group_inbound_line(
     user_id: i64,
+    speaker: PersonId,
     names: &SenderNames,
     text: &str,
     at: DateTime<Utc>,
 ) -> String {
     format!(
-        "[{}] 群成员 QQ={} 群名片={} QQ昵称={}: {}",
+        "[{}] 群成员 speaker_id={} QQ={} 群名片={} QQ昵称={}: {}",
         at.with_timezone(&Local).format("%H:%M:%S"),
+        speaker,
         user_id,
         serde_json::Value::String(names.card.clone()),
         serde_json::Value::String(names.nickname.clone()),
@@ -396,21 +425,57 @@ pub(crate) fn group_inbound_line(
 /// 私聊入站行，与 V1 的 `private_chat` 语料同形（同一份 JSON 形状）。
 ///
 /// 与群聊同一条原则：QQ 号是身份，昵称只是显示（改个昵称不该变成"另一个人"）。
-pub(crate) fn private_inbound_line(user_id: i64, nickname: &str, text: &str) -> String {
+pub(crate) fn private_inbound_line(
+    user_id: i64,
+    speaker: PersonId,
+    nickname: &str,
+    text: &str,
+) -> String {
     serde_json::json!({
         "消息类型": "私聊",
-        "发送者": { "QQ号": user_id, "QQ昵称": nickname.trim() },
+        "发送者": {
+            "QQ号": user_id,
+            "QQ昵称": nickname.trim(),
+            "speaker_id": speaker.to_string(),
+        },
         "正文": bounded_text(text),
     })
     .to_string()
 }
 
-fn writeback_line_tags(line: &str, reply: &str) -> &'static [&'static str] {
+fn writeback_line_tags(
+    line: &str,
+    reply: &str,
+    speaker: Option<PersonId>,
+    conversation_kind: Option<ConversationKind>,
+) -> Vec<String> {
     if !reply.is_empty() && line == reply {
-        &[yunxi_core::OWN_OUTGOING_TAG]
-    } else {
-        &[]
+        return vec![yunxi_core::OWN_OUTGOING_TAG.to_owned()];
     }
+    attribution_tags(speaker, conversation_kind)
+}
+
+fn silent_turn_tags(
+    speaker: Option<PersonId>,
+    conversation_kind: Option<ConversationKind>,
+) -> Vec<String> {
+    let mut tags = vec![SILENT_TURN_TAG.to_owned()];
+    tags.extend(attribution_tags(speaker, conversation_kind));
+    tags
+}
+
+fn attribution_tags(
+    speaker: Option<PersonId>,
+    conversation_kind: Option<ConversationKind>,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(speaker) = speaker {
+        tags.push(speaker_tag(speaker));
+    }
+    if let Some(tag) = conversation_kind.and_then(conversation_context_tag) {
+        tags.push(tag.to_owned());
+    }
+    tags
 }
 
 /// 她说出去的话。与 V1 一致：一条回复（多段气泡由调用方用换行连接）。
@@ -466,7 +531,8 @@ pub(crate) fn gist_memory_for_prompt(memory: &Memory) -> String {
     {
         return OWN_REPLY_GIST.to_owned();
     }
-    gist_bot_authored_text(memory.content())
+    let gisted = gist_bot_authored_text(memory.content());
+    yunxi_core::format_memory_for_recall(memory, &gisted)
 }
 
 /// 群印象行：某位成员说话时的氛围与话题（群作用域的一条 `Conversation` 记忆）。
@@ -589,7 +655,7 @@ async fn write_memory(
     kind: MemoryKind,
     importance: u8,
     occurred_at: DateTime<Utc>,
-    tags: &[&str],
+    tags: impl IntoIterator<Item = impl AsRef<str>>,
     source: MindSource,
 ) -> Result<Memory, yunxi_core::MemoryStoreError> {
     // 渲染后的正文（含 JSON 结构）也必须落在记忆的限额内，否则 `MemoryDraft::new`
@@ -607,7 +673,7 @@ async fn write_memory(
     }
     let draft = MemoryDraft::new(scope, kind, content, occurred_at)
         .and_then(|draft| draft.with_importance(importance))
-        .and_then(|draft| draft.with_tags(tags.iter().copied()))
+        .and_then(|draft| draft.with_tags(tags.into_iter().map(|tag| tag.as_ref().to_owned())))
         .map_err(|error| yunxi_core::MemoryStoreError::InvalidRequest {
             reason: error.to_string(),
         })?
@@ -740,6 +806,13 @@ pub(crate) async fn remember_model_memory(
         // Core 判过：这件事不值得进长期记忆。模型想记也不行。
         return Ok("这件事不值得长期记住，没写。".to_string());
     };
+    let conversation_kind = match destination {
+        crate::model::MessageDestination::Private(_) => Some(ConversationKind::Direct),
+        crate::model::MessageDestination::Group(_) => Some(ConversationKind::Group),
+    };
+    let draft = draft
+        .with_tags(attribution_tags(speaker_person_id, conversation_kind))
+        .map_err(|error| format!("记忆标签不可用：{error}"))?;
     let written = store
         .remember(&draft)
         .await
@@ -799,7 +872,17 @@ const fn model_kind_label(kind: MemoryKind) -> &'static str {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use yunxi_core::PersonId;
+    use yunxi_core::{
+        CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, ConversationId, PersonId, speaker_tag,
+    };
+
+    fn test_speaker() -> PersonId {
+        PersonId::from_uuid(uuid::Uuid::from_u128(0x_a1_1ce))
+    }
+
+    fn other_speaker() -> PersonId {
+        PersonId::from_uuid(uuid::Uuid::from_u128(0x_b0b))
+    }
 
     /// 2026-09-13 18:54:08 +08:00。
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
@@ -852,28 +935,54 @@ mod tests {
     fn own_reply_writeback_is_tagged_for_recall_exclusion() {
         let reply = reply_line("刚才那句叫错了");
         assert_eq!(
-            super::writeback_line_tags(&reply, &reply),
-            &[yunxi_core::OWN_OUTGOING_TAG]
+            super::writeback_line_tags(&reply, &reply, None, None),
+            vec![yunxi_core::OWN_OUTGOING_TAG.to_owned()]
         );
         let inbound = group_inbound_line(
             1,
+            test_speaker(),
             &SenderNames::from_raw(Some("名片"), Some("昵称")),
             "更正一下",
             at(16, 0),
         );
+        let inbound_tags = super::writeback_line_tags(
+            &inbound,
+            &reply,
+            Some(test_speaker()),
+            Some(ConversationKind::Group),
+        );
         assert!(
-            super::writeback_line_tags(&inbound, &reply).is_empty(),
-            "inbound lines must not carry own_reply"
+            !inbound_tags
+                .iter()
+                .any(|tag| tag == yunxi_core::OWN_OUTGOING_TAG),
+            "inbound lines must not carry own_reply: {inbound_tags:?}"
+        );
+        assert!(
+            inbound_tags.contains(&speaker_tag(test_speaker())),
+            "{inbound_tags:?}"
+        );
+        assert!(
+            inbound_tags.iter().any(|tag| tag == CONTEXT_GROUP_TAG),
+            "{inbound_tags:?}"
         );
     }
 
     #[test]
     fn group_lines_carry_both_names_and_the_stable_qq_id() {
         let names = SenderNames::from_raw(Some("月月（叉腰！）"), Some("不忻"));
-        let line = group_inbound_line(2_503_880_869, &names, " 竟然知道村八分嘛 ", at(18, 54));
+        let speaker = test_speaker();
+        let line = group_inbound_line(
+            2_503_880_869,
+            speaker,
+            &names,
+            " 竟然知道村八分嘛 ",
+            at(18, 54),
+        );
         assert_eq!(
             line,
-            "[18:54:00] 群成员 QQ=2503880869 群名片=\"月月（叉腰！）\" QQ昵称=\"不忻\": 竟然知道村八分嘛"
+            format!(
+                "[18:54:00] 群成员 speaker_id={speaker} QQ=2503880869 群名片=\"月月（叉腰！）\" QQ昵称=\"不忻\": 竟然知道村八分嘛"
+            )
         );
     }
 
@@ -885,15 +994,19 @@ mod tests {
     #[test]
     fn a_borrowed_group_card_cannot_hide_who_spoke() {
         let names = SenderNames::from_raw(Some("张三"), Some("张三"));
-        let line = group_inbound_line(111, &names, "在吗", at(9, 0));
+        let line = group_inbound_line(111, test_speaker(), &names, "在吗", at(9, 0));
         assert!(line.contains("QQ=111"), "{line}");
+        assert!(
+            line.contains(&format!("speaker_id={}", test_speaker())),
+            "{line}"
+        );
         assert!(line.contains("群名片=\"张三\""), "{line}");
         assert!(line.contains("QQ昵称=\"张三\""), "{line}");
 
         // 没设名片时留空串，而不是把昵称顶替进名片字段——顶替会让两栏看起来一样，
         // 事后就分不出"他当时到底设没设名片"。
         let no_card = SenderNames::from_raw(Some(""), Some("不忻"));
-        let line = group_inbound_line(222, &no_card, "在吗", at(9, 0));
+        let line = group_inbound_line(222, test_speaker(), &no_card, "在吗", at(9, 0));
         assert!(line.contains("群名片=\"\""), "{line}");
         assert!(line.contains("QQ昵称=\"不忻\""), "{line}");
     }
@@ -917,11 +1030,13 @@ mod tests {
 
     #[test]
     fn private_lines_keep_the_json_shape_and_strip_padding() {
-        let line = private_inbound_line(3_052_405_886, "云深不知处", " speak English ");
+        let speaker = test_speaker();
+        let line = private_inbound_line(3_052_405_886, speaker, "云深不知处", " speak English ");
         let value: serde_json::Value = serde_json::from_str(&line).expect("应是 JSON");
         assert_eq!(value["消息类型"], "私聊");
         assert_eq!(value["发送者"]["QQ昵称"], "云深不知处");
         assert_eq!(value["发送者"]["QQ号"], 3_052_405_886_i64);
+        assert_eq!(value["发送者"]["speaker_id"], speaker.to_string());
         assert_eq!(value["正文"], "speak English");
     }
 
@@ -977,6 +1092,72 @@ mod tests {
         assert_eq!(gist_memory_for_prompt(&user), "QQ=1 群名片=七七：今天好累");
     }
 
+    #[test]
+    fn gist_keeps_the_original_group_speaker_not_the_current_one() {
+        let alice = test_speaker();
+        let bob = other_speaker();
+        let draft = MemoryDraft::new(
+            MemoryScope::Conversation(ConversationId::new()),
+            MemoryKind::Conversation,
+            "我喜欢爵士",
+            Utc::now(),
+        )
+        .expect("draft")
+        .with_tags([speaker_tag(alice), CONTEXT_GROUP_TAG.to_owned()])
+        .expect("tags");
+        let memory =
+            Memory::from_draft(yunxi_core::MemoryId::new(), &draft, Utc::now()).expect("memory");
+        let rendered = gist_memory_for_prompt(&memory);
+        assert!(rendered.contains("群聊"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("speaker_id={alice}")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("我喜欢爵士"), "{rendered}");
+        assert!(
+            !rendered.contains(&bob.to_string()),
+            "current speaker must not replace the author: {rendered}"
+        );
+    }
+
+    #[test]
+    fn stash_preserves_speaker_and_conversation_kind_for_write_tags() {
+        let writeback = MemoryWriteback::new();
+        let event_id = EventId::new();
+        let speaker = test_speaker();
+        writeback.stash_inbound(
+            event_id,
+            MemoryScope::Person(speaker),
+            "私聊里只有我说过这句话".to_string(),
+            Utc::now(),
+            true,
+            InboundAttribution {
+                speaker: Some(speaker),
+                conversation_kind: Some(ConversationKind::Direct),
+            },
+        );
+        match writeback.claim_pending(event_id) {
+            PendingClaim::Fresh {
+                speaker: claimed,
+                conversation_kind,
+                ..
+            } => {
+                assert_eq!(claimed, Some(speaker));
+                assert_eq!(conversation_kind, Some(ConversationKind::Direct));
+            }
+            _ => panic!("expected fresh claim"),
+        }
+        let tags = super::writeback_line_tags(
+            "私聊里只有我说过这句话",
+            "芸汐: 嗯",
+            Some(speaker),
+            Some(ConversationKind::Direct),
+        );
+        assert!(tags.contains(&speaker_tag(speaker)), "{tags:?}");
+        assert!(tags.iter().any(|tag| tag == CONTEXT_DIRECT_TAG), "{tags:?}");
+        assert!(!tags.iter().any(|tag| tag == CONTEXT_GROUP_TAG), "{tags:?}");
+    }
+
     /// 名片是空串（没设群名片）时，**显示名**要退回昵称。
     ///
     /// 这条只管"需要一个名字"的地方（限流记账、回复对象标签）。记忆行不用它——
@@ -996,10 +1177,10 @@ mod tests {
     fn over_long_text_is_truncated_before_rendering() {
         let long = "芸".repeat(MAX_TEXT_CHARS + 500);
         let names = SenderNames::from_raw(Some("某人"), Some("某人"));
-        let group = group_inbound_line(1_234_567, &names, &long, at(9, 0));
+        let group = group_inbound_line(1_234_567, test_speaker(), &names, &long, at(9, 0));
         assert_eq!(group.matches('芸').count(), MAX_TEXT_CHARS);
 
-        let private = private_inbound_line(1_234_567, "某人", &long);
+        let private = private_inbound_line(1_234_567, test_speaker(), "某人", &long);
         let value: serde_json::Value = serde_json::from_str(&private).expect("截断后仍是合法 JSON");
         assert_eq!(
             value["正文"].as_str().expect("正文").chars().count(),
@@ -1010,8 +1191,14 @@ mod tests {
         let hostile = "\"\\\n".repeat(MAX_TEXT_CHARS);
         let hostile_names = SenderNames::from_raw(Some("某人"), Some("某人"));
         for line in [
-            group_inbound_line(1_234_567, &hostile_names, &hostile, at(9, 0)),
-            private_inbound_line(1_234_567, "某人", &hostile),
+            group_inbound_line(
+                1_234_567,
+                test_speaker(),
+                &hostile_names,
+                &hostile,
+                at(9, 0),
+            ),
+            private_inbound_line(1_234_567, test_speaker(), "某人", &hostile),
             reply_line(&hostile),
         ] {
             assert!(
@@ -1037,6 +1224,7 @@ mod tests {
             "old".to_string(),
             Utc::now(),
             true,
+            InboundAttribution::default(),
         );
         for _ in 0..MAX_PENDING_TURNS {
             writeback.stash_inbound(
@@ -1045,6 +1233,7 @@ mod tests {
                 "new".to_string(),
                 Utc::now(),
                 true,
+                InboundAttribution::default(),
             );
         }
         assert_eq!(writeback.pending_len(), MAX_PENDING_TURNS);
@@ -1071,6 +1260,7 @@ mod tests {
             "对方说的话".to_string(),
             Utc::now(),
             true,
+            InboundAttribution::default(),
         );
 
         match writeback.claim_pending(event_id) {
@@ -1111,6 +1301,7 @@ mod tests {
             "行".to_string(),
             Utc::now(),
             true,
+            InboundAttribution::default(),
         );
         assert!(writeback.take_pending(event_id).is_some());
         assert!(writeback.take_pending(event_id).is_none());
@@ -1124,7 +1315,14 @@ mod tests {
         let writeback = MemoryWriteback::new();
         let group = MemoryScope::Conversation(yunxi_core::ConversationId::new());
         let event_id = EventId::new();
-        writeback.stash_inbound(event_id, group, "行".to_string(), Utc::now(), false);
+        writeback.stash_inbound(
+            event_id,
+            group,
+            "行".to_string(),
+            Utc::now(),
+            false,
+            InboundAttribution::default(),
+        );
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(writeback.record_silent_turn(event_id));

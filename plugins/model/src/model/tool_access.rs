@@ -4832,7 +4832,7 @@ fn format_core_memory_results(memories: &[yunxi_core::Memory]) -> String {
                     .with_timezone(&chrono::Local)
                     .format("%Y-%m-%d %H:%M"),
                 memory.importance(),
-                clean_text(memory.content())
+                yunxi_core::format_memory_for_recall(memory, &clean_text(memory.content()))
             ));
         }
     }

@@ -5009,23 +5009,27 @@ fn stash_pending_memory_line(
     let Some(writeback) = super::memory_writeback::writeback() else {
         return;
     };
-    let (scope, line) = match message.address {
+    let (scope, line, conversation_kind) = match message.address {
         ConversationAddress::Group { .. } => (
             yunxi_core::MemoryScope::Conversation(conversation_id),
             super::memory_writeback::group_inbound_line(
                 message.sender_user_id,
+                person_id,
                 &message.sender_names,
                 &message.text,
                 message.timestamp,
             ),
+            yunxi_core::ConversationKind::Group,
         ),
         ConversationAddress::Direct { .. } => (
             yunxi_core::MemoryScope::Person(person_id),
             super::memory_writeback::private_inbound_line(
                 message.sender_user_id,
+                person_id,
                 &message.sender_names.nickname,
                 &message.text,
             ),
+            yunxi_core::ConversationKind::Direct,
         ),
     };
     writeback.stash_inbound(
@@ -5034,6 +5038,10 @@ fn stash_pending_memory_line(
         line,
         message.timestamp,
         message.visible_reply_allowed,
+        super::memory_writeback::InboundAttribution {
+            speaker: Some(person_id),
+            conversation_kind: Some(conversation_kind),
+        },
     );
 }
 
