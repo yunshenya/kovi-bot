@@ -17,6 +17,7 @@
 use crate::identity::PersonId;
 use crate::memory::{
     MAX_MEMORY_QUERY_BYTES, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryId, MemoryKind, MemoryScope,
+    attributed_turn_text,
 };
 use crate::perception::event::EventType;
 use crate::state::working::CompactEvent;
@@ -350,9 +351,17 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
                 EventType::MessageReceived | EventType::MessageSent
             )
         })
-        .filter_map(|event| event.text.as_deref())
-        .map(history_for_retrieval)
-        .filter(|text| !text.is_empty())
+        .filter_map(|event| {
+            let cleaned = history_for_retrieval(event.text.as_deref()?);
+            if cleaned.is_empty() {
+                return None;
+            }
+            // Keep *this* turn's speaker. Overwriting the window with the
+            // current user is what made "what X said" look like whoever is
+            // talking now.
+            let labeled = attributed_turn_text(event.person_id, &cleaned);
+            (!labeled.is_empty()).then_some(labeled)
+        })
         .collect();
     let keep = parts.max_turns.max(1);
     let start = turns.len().saturating_sub(keep);
@@ -361,7 +370,10 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
     }
     let current = history_for_retrieval(parts.current);
     if !current.is_empty() {
-        push_unique_line(&mut lines, &current);
+        let current = attributed_turn_text(parts.speaker, &current);
+        if !current.is_empty() {
+            push_unique_line(&mut lines, &current);
+        }
     }
     let mut joined = lines.join("\n");
     if joined.len() <= MAX_MEMORY_QUERY_BYTES {
@@ -1454,7 +1466,52 @@ mod tests {
             current: "[语音] 嗯",
             max_turns: 6,
         });
-        assert_eq!(mixed, "差一点\n嗯");
+        assert_eq!(
+            mixed,
+            format!("speaker_id={speaker} 差一点\nspeaker_id={speaker} 嗯")
+        );
+    }
+
+    #[test]
+    fn retrieval_query_keeps_two_group_speakers_on_their_own_lines() {
+        let alice = PersonId::from_uuid(Uuid::from_u128(11));
+        let bob = PersonId::from_uuid(Uuid::from_u128(12));
+        let event = |person: PersonId, text: &str| CompactEvent {
+            id: EventId::from_uuid(Uuid::from_u128(person.into_uuid().as_u128() + 100)),
+            occurred_at: Utc::now(),
+            event_type: EventType::MessageReceived,
+            priority: EventPriority::Normal,
+            disposition: AttentionDisposition::ObserveOnly,
+            person_id: Some(person),
+            text: Some(text.to_owned()),
+        };
+        let query = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(bob),
+            topic: None,
+            window: &[event(alice, "我喜欢爵士"), event(bob, "我明天考试")],
+            current: "她刚才说喜欢什么来着",
+            max_turns: 6,
+        });
+        assert!(
+            query.contains(&format!("speaker_id={alice} 我喜欢爵士")),
+            "{query}"
+        );
+        assert!(
+            query.contains(&format!("speaker_id={bob} 我明天考试")),
+            "{query}"
+        );
+        assert!(
+            query.contains(&format!("speaker_id={bob} 她刚才说喜欢什么来着")),
+            "{query}"
+        );
+        assert!(
+            !query.contains(&format!("speaker_id={bob} 我喜欢爵士")),
+            "Alice's jazz must not be labeled as Bob: {query}"
+        );
+        assert!(
+            !query.contains(&format!("speaker_id={alice} 我明天考试")),
+            "Bob's exam must not be labeled as Alice: {query}"
+        );
     }
 
     #[test]

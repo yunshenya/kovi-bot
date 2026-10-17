@@ -34,7 +34,7 @@ use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
 use crate::memory::{
     DEFAULT_RETRIEVAL_WINDOW_TURNS, MemoryQuery, MemoryScope, RetrievalQueryParts,
-    form_retrieval_query,
+    form_retrieval_query, retain_memories_for_turn,
 };
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
@@ -4658,6 +4658,12 @@ impl CognitiveRuntime {
                 extend_unique_memories(&mut memories, recalled);
             }
         }
+        // Speaker + conversation-kind stay on the recalled set. Group turns
+        // keep every member's conversation row; a DM must not present another
+        // person's (or a group's) utterance as if this peer said it. Filter
+        // before thought generation so a leaked row cannot seed a thought.
+        let memories =
+            retain_memories_for_turn(memories, person_id, planner_conversation_kind(&input));
         // 还没消化的预测误差：她原本以为会怎样、现实差了多少。
         // 它是"情绪为什么不对"的唯一解释来源，所以和记忆、目标一样进上下文。
         let prediction_errors = self.predictions.salient_for(
@@ -5429,6 +5435,26 @@ fn event_is_private_to(event: &WorldEvent, person_id: PersonId) -> bool {
                 if message.conversation_kind == ConversationKind::Direct
         ),
         EventScope::Global | EventScope::Goal { .. } => false,
+    }
+}
+
+fn planner_conversation_kind(input: &PlannerInput) -> Option<ConversationKind> {
+    match input.event.kind() {
+        crate::WorldEventKind::MessageReceived(message) => Some(message.conversation_kind),
+        crate::WorldEventKind::AutonomousConversationTick(tick) => {
+            tick.conversation_kind.or_else(|| {
+                input
+                    .state
+                    .conversation
+                    .as_ref()
+                    .and_then(|conversation| conversation.conversation_kind)
+            })
+        }
+        _ => input
+            .state
+            .conversation
+            .as_ref()
+            .and_then(|conversation| conversation.conversation_kind),
     }
 }
 
@@ -7979,9 +8005,13 @@ mod tests {
         PlannerInput, RelationState, StateUpdateProposal,
     };
     use crate::identity::{
-        ConversationId, ConversationKind, EventId, GoalId, MessageId, OpenLoopId, Owner, PersonId,
+        ConversationId, ConversationKind, EventId, GoalId, MemoryId, MessageId, OpenLoopId, Owner,
+        PersonId,
     };
-    use crate::memory::{Memory, MemoryDraft, MemoryKind, MemoryQuery, MemoryScope};
+    use crate::memory::{
+        CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, Memory, MemoryDraft, MemoryKind, MemoryQuery,
+        MemoryScope, format_memory_for_recall, speaker_tag,
+    };
     use crate::mind::{
         MindInfluenceMode, MindSnapshot, MindSnapshotFuture, MindSnapshotProvider,
         MindSnapshotRequest, SelfModel, SelfModelSnapshot,
@@ -12724,6 +12754,166 @@ mod tests {
                 (Owner::Person(person_id), MAX_GOALS_PER_CONTEXT_OWNER),
             ]
         );
+    }
+
+    struct AttributionMemoryStore {
+        rows: Vec<Memory>,
+    }
+
+    impl AttributionMemoryStore {
+        fn memory(scope: MemoryScope, content: &str, tags: &[&str]) -> Memory {
+            let draft = MemoryDraft::new(scope, MemoryKind::Conversation, content, Utc::now())
+                .expect("draft")
+                .with_tags(tags.iter().copied())
+                .expect("tags");
+            Memory::from_draft(MemoryId::new(), &draft, Utc::now()).expect("memory")
+        }
+    }
+
+    impl MemoryStore for AttributionMemoryStore {
+        fn remember<'a>(&'a self, draft: &'a MemoryDraft) -> MemoryStoreFuture<'a, Memory> {
+            Box::pin(async move {
+                Memory::from_draft(MemoryId::new(), draft, Utc::now()).map_err(|error| {
+                    crate::MemoryStoreError::InvalidRequest {
+                        reason: error.to_string(),
+                    }
+                })
+            })
+        }
+
+        fn recall<'a>(&'a self, query: &'a MemoryQuery) -> MemoryStoreFuture<'a, Vec<Memory>> {
+            Box::pin(async move {
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|memory| memory.scope() == query.scope())
+                    .filter(|memory| {
+                        query.kinds().is_empty() || query.kinds().contains(&memory.kind())
+                    })
+                    .cloned()
+                    .collect())
+            })
+        }
+
+        fn forget(&self, _scope: MemoryScope, _id: MemoryId) -> MemoryStoreFuture<'_, bool> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn group_hydrate_keeps_each_members_line_on_its_own_speaker() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(31));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(32));
+        let group = MemoryScope::Conversation(conversation_id);
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                AttributionMemoryStore::memory(
+                    group,
+                    "我喜欢爵士",
+                    &[&speaker_tag(alice), CONTEXT_GROUP_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    group,
+                    "我明天考试",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(group_message(conversation_id, bob))
+            .await;
+        assert_eq!(input.memories.len(), 2);
+        let rendered: Vec<_> = input
+            .memories
+            .iter()
+            .map(|memory| format_memory_for_recall(memory, memory.content()))
+            .collect();
+        assert!(
+            rendered.iter().any(|line| {
+                line.contains(&format!("speaker_id={alice}")) && line.contains("我喜欢爵士")
+            }),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| {
+                line.contains(&format!("speaker_id={bob}")) && line.contains("我明天考试")
+            }),
+            "{rendered:?}"
+        );
+        assert!(
+            !rendered.iter().any(|line| {
+                line.contains("我喜欢爵士") && line.contains(&format!("speaker_id={bob}"))
+            }),
+            "Alice's jazz must not be attributed to Bob: {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_hydrate_does_not_bleed_another_person_or_group_as_this_peer() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(21));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(22));
+        let alice_dm = AttributionMemoryStore::memory(
+            MemoryScope::Person(alice),
+            "私聊里只有我说过这句话",
+            &[&speaker_tag(alice), CONTEXT_DIRECT_TAG],
+        );
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                alice_dm.clone(),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是乙在自己私聊里说的",
+                    &[&speaker_tag(bob), CONTEXT_DIRECT_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是群里别人说的",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Conversation(conversation_id),
+                    "群会话里别人的话被写进了这个私聊会话",
+                    &[&speaker_tag(bob), CONTEXT_GROUP_TAG],
+                ),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(direct_message(conversation_id, alice))
+            .await;
+        assert_eq!(
+            input.memories.len(),
+            1,
+            "only Alice's DM row should survive: {:?}",
+            input
+                .memories
+                .iter()
+                .map(|memory| memory.content())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(input.memories[0].id(), alice_dm.id());
+        let rendered = format_memory_for_recall(&input.memories[0], input.memories[0].content());
+        assert!(rendered.contains("私聊"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("speaker_id={alice}")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("乙在自己私聊"));
+        assert!(!rendered.contains("群里别人"));
+        assert!(!rendered.contains("群会话里别人"));
     }
 
     #[tokio::test]

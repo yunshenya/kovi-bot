@@ -5,12 +5,18 @@
 //! [`crate::OpenLoop`]（我还没做完什么）与 [`crate::executive::Expectation`]
 //! （我预测会发生什么）；四者界线见 crate 文档的「四种"未来 / 过去"的东西，不要混」。
 
+pub(crate) mod attribution;
 pub(crate) mod consolidation;
 pub(crate) mod decay;
 pub(crate) mod encoding;
 pub(crate) mod promotion;
 pub(crate) mod retrieval;
 
+pub use attribution::{
+    CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, SPEAKER_TAG_PREFIX, attributed_turn_text,
+    conversation_context_from_tags, conversation_context_tag, format_memory_for_recall,
+    retain_memories_for_turn, speaker_from_tags, speaker_tag,
+};
 pub use consolidation::{
     AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
     ConsolidationPlan, ConsolidationResult, InterestOperation, InterestUpdateProposal, MindUpsert,
