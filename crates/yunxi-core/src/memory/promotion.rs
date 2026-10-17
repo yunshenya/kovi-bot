@@ -183,7 +183,15 @@ pub fn promoted_memory(
         episode.summary(),
         episode.occurred_at(),
     )
-    .and_then(|draft| draft.with_tags(["episode"]))
+    .and_then(|draft| {
+        let mut tags = vec!["episode".to_owned()];
+        if let Some(context) =
+            crate::memory::context_tag_for_memory_scope(memory_scope_of(episode.scope()))
+        {
+            tags.push(context.to_owned());
+        }
+        draft.with_tags(tags)
+    })
     .map_err(
         |error: MemoryValidationError| EpisodePromotionError::NotEncodable {
             episode_id: episode.id(),
@@ -417,6 +425,23 @@ mod tests {
         );
         assert!(promotion.memory().importance() > 0);
         assert!(promotion.memory().tags().contains(&"episode".to_owned()));
+        assert!(
+            promotion
+                .memory()
+                .tags()
+                .contains(&crate::CONTEXT_DIRECT_TAG.to_owned()),
+            "person-scoped episode should record context: {:?}",
+            promotion.memory().tags()
+        );
+        assert!(
+            promotion
+                .memory()
+                .tags()
+                .iter()
+                .all(|tag| !tag.starts_with(crate::SPEAKER_TAG_PREFIX)),
+            "promotion must not invent a speaker: {:?}",
+            promotion.memory().tags()
+        );
     }
 
     /// 同一个作用域的情节折出来的记忆必须能通过 `MemoryDraft` 的校验——

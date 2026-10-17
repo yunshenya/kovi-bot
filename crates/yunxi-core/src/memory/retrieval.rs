@@ -17,12 +17,13 @@
 use crate::identity::PersonId;
 use crate::memory::{
     MAX_MEMORY_QUERY_BYTES, MEMORY_PROTECTED_IMPORTANCE, Memory, MemoryId, MemoryKind, MemoryScope,
-    attributed_turn_text,
+    SPEAKER_TAG_PREFIX, attributed_turn_text, speaker_from_tags,
 };
 use crate::perception::event::EventType;
 use crate::state::working::CompactEvent;
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use uuid::Uuid;
@@ -323,15 +324,77 @@ pub struct RetrievalQueryParts<'a> {
     pub max_turns: usize,
 }
 
-/// Build the retrieval query from recent turns and the current speaker, not
-/// just the last message. Truncates to [`MAX_MEMORY_QUERY_BYTES`], keeping the
-/// current line.
+/// Lexical / embedding query plus the speakers who said those lines.
+///
+/// Ranking, discovery, and the embedder see [`Self::text`] only. Speaker ids
+/// stay structured so a later join can use tag equality (`speaker:<uuid>`)
+/// without putting a UUID into uninformative / IDF / STRPOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormedRetrievalQuery {
+    text: String,
+    speakers: Vec<PersonId>,
+}
+
+impl FormedRetrievalQuery {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn speakers(&self) -> &[PersonId] {
+        &self.speakers
+    }
+}
+
+impl std::ops::Deref for FormedRetrievalQuery {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl AsRef<str> for FormedRetrievalQuery {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl From<FormedRetrievalQuery> for String {
+    fn from(value: FormedRetrievalQuery) -> Self {
+        value.text
+    }
+}
+
+impl fmt::Display for FormedRetrievalQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+/// Build the retrieval query from recent inbound turns and the current line.
+///
+/// Truncates to [`MAX_MEMORY_QUERY_BYTES`], keeping the current utterance.
+/// `MessageSent` lines stay out of the lexical query — they are her own
+/// outgoing text and must not drive recall. Speaker ids are collected
+/// separately; they are not interpolated into the string.
 ///
 /// Host media markers in history (`[图片：一只猫]`, `[图片，未查看]`, `[语音]`)
 /// are protocol tokens, not user keywords: a payload after `：`/`:` is kept,
 /// a marker with no payload is dropped so placeholders cannot drive recall.
 #[must_use]
-pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
+pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> FormedRetrievalQuery {
+    let mut speakers = Vec::new();
+    let push_speaker = |speakers: &mut Vec<PersonId>, speaker: Option<PersonId>| {
+        if let Some(person_id) = speaker
+            && !speakers.contains(&person_id)
+        {
+            speakers.push(person_id);
+        }
+    };
+    push_speaker(&mut speakers, parts.speaker);
+
     let mut lines = Vec::new();
     if let Some(topic) = parts
         .topic
@@ -345,22 +408,15 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
     let turns: Vec<String> = parts
         .window
         .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type,
-                EventType::MessageReceived | EventType::MessageSent
-            )
-        })
+        .filter(|event| event.event_type == EventType::MessageReceived)
         .filter_map(|event| {
             let cleaned = history_for_retrieval(event.text.as_deref()?);
             if cleaned.is_empty() {
                 return None;
             }
-            // Keep *this* turn's speaker. Overwriting the window with the
-            // current user is what made "what X said" look like whoever is
-            // talking now.
-            let labeled = attributed_turn_text(event.person_id, &cleaned);
-            (!labeled.is_empty()).then_some(labeled)
+            push_speaker(&mut speakers, event.person_id);
+            let utterance = attributed_turn_text(event.person_id, &cleaned);
+            (!utterance.is_empty()).then_some(utterance)
         })
         .collect();
     let keep = parts.max_turns.max(1);
@@ -376,22 +432,24 @@ pub fn form_retrieval_query(parts: RetrievalQueryParts<'_>) -> String {
         }
     }
     let mut joined = lines.join("\n");
-    if joined.len() <= MAX_MEMORY_QUERY_BYTES {
-        return joined;
-    }
-    // Drop oldest context first; the current utterance must survive.
-    while joined.len() > MAX_MEMORY_QUERY_BYTES && lines.len() > 1 {
-        lines.remove(0);
-        joined = lines.join("\n");
-    }
     if joined.len() > MAX_MEMORY_QUERY_BYTES {
-        let mut end = MAX_MEMORY_QUERY_BYTES;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
+        // Drop oldest context first; the current utterance must survive.
+        while joined.len() > MAX_MEMORY_QUERY_BYTES && lines.len() > 1 {
+            lines.remove(0);
+            joined = lines.join("\n");
         }
-        joined.truncate(end);
+        if joined.len() > MAX_MEMORY_QUERY_BYTES {
+            let mut end = MAX_MEMORY_QUERY_BYTES;
+            while end > 0 && !joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            joined.truncate(end);
+        }
     }
-    joined
+    FormedRetrievalQuery {
+        text: joined,
+        speakers,
+    }
 }
 
 fn push_unique_line(lines: &mut Vec<String>, text: &str) {
@@ -748,7 +806,13 @@ fn score_memory(
     idf: &IdfTable,
     policy: &RetrievalPolicy,
 ) -> ScoredMemory {
-    let searchable = format!("{} {}", memory.content(), memory.tags().join(" "));
+    let searchable_tags: Vec<&str> = memory
+        .tags()
+        .iter()
+        .filter(|tag| !tag.starts_with(SPEAKER_TAG_PREFIX))
+        .map(String::as_str)
+        .collect();
+    let searchable = format!("{} {}", memory.content(), searchable_tags.join(" "));
     let idf_score = idf.cosine(query, &searchable);
     let recency = freshness_unit(memory.occurred_at(), now);
     let salience = (f32::from(memory.importance()) / 100.0).max(
@@ -788,6 +852,11 @@ fn score_memory(
 }
 
 fn participant_unit(memory: &Memory, speaker: Option<PersonId>) -> f32 {
+    if let Some(speaker) = speaker
+        && speaker_from_tags(memory.tags()) == Some(speaker)
+    {
+        return 1.0;
+    }
     match (memory.scope(), speaker) {
         (MemoryScope::Person(person), Some(speaker)) if person == speaker => 1.0,
         (MemoryScope::Person(_), Some(_)) => 0.0,
@@ -1362,6 +1431,9 @@ mod tests {
         });
         assert!(query.contains("末班地铁"));
         assert!(query.contains("差一点"));
+        assert!(!query.contains("speaker_id="), "{query}");
+        assert!(!query.contains(&speaker.to_string()), "{query}");
+        assert_eq!(query.speakers(), &[speaker]);
         let policy = RetrievalPolicy::semantic_default();
         assert!(
             !query_is_uninformative(&query, &policy),
@@ -1466,10 +1538,82 @@ mod tests {
             current: "[语音] 嗯",
             max_turns: 6,
         });
-        assert_eq!(
-            mixed,
-            format!("speaker_id={speaker} 差一点\nspeaker_id={speaker} 嗯")
+        assert_eq!(mixed.text(), "差一点\n嗯");
+        assert!(!mixed.contains("speaker_id="), "{mixed}");
+        assert!(!mixed.contains(&speaker.to_string()), "{mixed}");
+        assert_eq!(mixed.speakers(), &[speaker]);
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(
+            query_is_uninformative("差一点", &policy),
+            "utterance-only 差一点 stays uninformative"
         );
+        assert!(
+            query_is_uninformative("嗯", &policy),
+            "utterance-only 嗯 stays uninformative"
+        );
+        assert!(
+            query_is_uninformative(mixed.text().lines().next().unwrap_or_default(), &policy),
+            "known speaker must not lift 差一点 over the floor"
+        );
+    }
+
+    #[test]
+    fn known_speaker_does_not_make_short_chinese_informative() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let policy = RetrievalPolicy::semantic_default();
+        for current in ["差一点", "嗯"] {
+            let formed = form_retrieval_query(RetrievalQueryParts {
+                speaker: Some(speaker),
+                topic: None,
+                window: &[],
+                current,
+                max_turns: 6,
+            });
+            assert_eq!(formed.text(), current, "{current}");
+            assert_eq!(formed.speakers(), &[speaker]);
+            assert!(
+                !formed.contains("speaker"),
+                "speaker token must stay out of the query: {formed}"
+            );
+            assert!(
+                !formed.contains(&speaker.to_string()),
+                "uuid must stay out of the query: {formed}"
+            );
+            assert!(
+                query_is_uninformative(&formed, &policy),
+                "known speaker must not lift {current:?}: {formed}"
+            );
+            assert_eq!(
+                discovery_terms(&formed),
+                discovery_terms(current),
+                "discovery must not see speaker tokens for {current}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_sent_is_dropped_from_the_lexical_query() {
+        let speaker = PersonId::from_uuid(Uuid::from_u128(1));
+        let inbound = message_event("差一点");
+        let sent = CompactEvent {
+            event_type: EventType::MessageSent,
+            person_id: None,
+            text: Some("芸汐: 我刚回过爵士那句".to_owned()),
+            ..inbound.clone()
+        };
+        let formed = form_retrieval_query(RetrievalQueryParts {
+            speaker: Some(speaker),
+            topic: None,
+            window: &[inbound, sent],
+            current: "嗯",
+            max_turns: 6,
+        });
+        assert_eq!(formed.text(), "差一点\n嗯");
+        assert!(!formed.contains("芸汐"));
+        assert!(!formed.contains("爵士"));
+        assert_eq!(formed.speakers(), &[speaker]);
+        let policy = RetrievalPolicy::semantic_default();
+        assert!(query_is_uninformative("嗯", &policy));
     }
 
     #[test]
@@ -1492,26 +1636,16 @@ mod tests {
             current: "她刚才说喜欢什么来着",
             max_turns: 6,
         });
+        assert!(query.contains("我喜欢爵士"), "{query}");
+        assert!(query.contains("我明天考试"), "{query}");
+        assert!(query.contains("她刚才说喜欢什么来着"), "{query}");
         assert!(
-            query.contains(&format!("speaker_id={alice} 我喜欢爵士")),
-            "{query}"
+            !query.contains("speaker_id="),
+            "speaker ids stay structured: {query}"
         );
-        assert!(
-            query.contains(&format!("speaker_id={bob} 我明天考试")),
-            "{query}"
-        );
-        assert!(
-            query.contains(&format!("speaker_id={bob} 她刚才说喜欢什么来着")),
-            "{query}"
-        );
-        assert!(
-            !query.contains(&format!("speaker_id={bob} 我喜欢爵士")),
-            "Alice's jazz must not be labeled as Bob: {query}"
-        );
-        assert!(
-            !query.contains(&format!("speaker_id={alice} 我明天考试")),
-            "Bob's exam must not be labeled as Alice: {query}"
-        );
+        assert!(!query.contains(&alice.to_string()), "{query}");
+        assert!(!query.contains(&bob.to_string()), "{query}");
+        assert_eq!(query.speakers(), &[bob, alice]);
     }
 
     #[test]

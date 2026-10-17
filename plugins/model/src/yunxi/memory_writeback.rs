@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use yunxi_core::{
     ConversationKind, EventId, IdentityStore, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_CONTENT_CHARS,
     Memory, MemoryDraft, MemoryKind, MemoryScope, MemoryStore, MindSource, PersonId,
-    conversation_context_tag, speaker_tag,
+    conversation_context_tag, noted_during_tag, speaker_tag,
 };
 
 /// 暂存多少条"已入站、还没投递"的回合。超出按入站顺序淘汰最旧的。
@@ -450,7 +450,11 @@ fn writeback_line_tags(
     conversation_kind: Option<ConversationKind>,
 ) -> Vec<String> {
     if !reply.is_empty() && line == reply {
-        return vec![yunxi_core::OWN_OUTGOING_TAG.to_owned()];
+        let mut tags = vec![yunxi_core::OWN_OUTGOING_TAG.to_owned()];
+        if let Some(tag) = conversation_kind.and_then(conversation_context_tag) {
+            tags.push(tag.to_owned());
+        }
+        return tags;
     }
     attribution_tags(speaker, conversation_kind)
 }
@@ -471,6 +475,22 @@ fn attribution_tags(
     let mut tags = Vec::new();
     if let Some(speaker) = speaker {
         tags.push(speaker_tag(speaker));
+    }
+    if let Some(tag) = conversation_kind.and_then(conversation_context_tag) {
+        tags.push(tag.to_owned());
+    }
+    tags
+}
+
+/// Model-composed notes are not quotes. Stamp `context:*` and
+/// `noted_during:<PersonId>`; reserve `speaker:` for inbound utterances.
+fn model_note_tags(
+    noted_during: Option<PersonId>,
+    conversation_kind: Option<ConversationKind>,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(person_id) = noted_during {
+        tags.push(noted_during_tag(person_id));
     }
     if let Some(tag) = conversation_kind.and_then(conversation_context_tag) {
         tags.push(tag.to_owned());
@@ -699,6 +719,13 @@ pub(crate) async fn remember_person_memory(
     let external = super::qq::person(user_id)?;
     let person_id = identities.resolve_external_identity(&external).await?;
     let store = super::memory_store().ok_or_else(|| anyhow::anyhow!("记忆存储不可用"))?;
+    let mut tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+    if !tags
+        .iter()
+        .any(|tag| tag == yunxi_core::CONTEXT_DIRECT_TAG || tag == yunxi_core::CONTEXT_GROUP_TAG)
+    {
+        tags.push(yunxi_core::CONTEXT_DIRECT_TAG.to_owned());
+    }
     write_memory(
         store.as_ref(),
         MemoryScope::Person(person_id),
@@ -811,7 +838,7 @@ pub(crate) async fn remember_model_memory(
         crate::model::MessageDestination::Group(_) => Some(ConversationKind::Group),
     };
     let draft = draft
-        .with_tags(attribution_tags(speaker_person_id, conversation_kind))
+        .with_tags(model_note_tags(speaker_person_id, conversation_kind))
         .map_err(|error| format!("记忆标签不可用：{error}"))?;
     let written = store
         .remember(&draft)
@@ -1089,7 +1116,13 @@ mod tests {
         .expect("user draft");
         let user = Memory::from_draft(yunxi_core::MemoryId::new(), &user_draft, Utc::now())
             .expect("user memory");
-        assert_eq!(gist_memory_for_prompt(&user), "QQ=1 群名片=七七：今天好累");
+        let gisted = gist_memory_for_prompt(&user);
+        assert!(gisted.contains("QQ=1 群名片=七七：今天好累"), "{gisted}");
+        assert!(
+            gisted.contains(yunxi_core::UNKNOWN_CONTEXT_LABEL),
+            "{gisted}"
+        );
+        assert!(gisted.contains(yunxi_core::UNLABELED_SPEAKER), "{gisted}");
     }
 
     #[test]
@@ -1147,15 +1180,65 @@ mod tests {
             }
             _ => panic!("expected fresh claim"),
         }
-        let tags = super::writeback_line_tags(
+        let inbound_tags = super::writeback_line_tags(
             "私聊里只有我说过这句话",
             "芸汐: 嗯",
             Some(speaker),
             Some(ConversationKind::Direct),
         );
-        assert!(tags.contains(&speaker_tag(speaker)), "{tags:?}");
-        assert!(tags.iter().any(|tag| tag == CONTEXT_DIRECT_TAG), "{tags:?}");
-        assert!(!tags.iter().any(|tag| tag == CONTEXT_GROUP_TAG), "{tags:?}");
+        assert!(
+            inbound_tags.contains(&speaker_tag(speaker)),
+            "{inbound_tags:?}"
+        );
+        assert!(
+            inbound_tags.iter().any(|tag| tag == CONTEXT_DIRECT_TAG),
+            "{inbound_tags:?}"
+        );
+        assert!(
+            !inbound_tags
+                .iter()
+                .any(|tag| tag == yunxi_core::OWN_OUTGOING_TAG),
+            "own_reply is only on the reply: {inbound_tags:?}"
+        );
+        let reply_tags = super::writeback_line_tags(
+            "芸汐: 嗯",
+            "芸汐: 嗯",
+            Some(speaker),
+            Some(ConversationKind::Direct),
+        );
+        assert!(
+            reply_tags
+                .iter()
+                .any(|tag| tag == yunxi_core::OWN_OUTGOING_TAG),
+            "{reply_tags:?}"
+        );
+        assert!(
+            reply_tags.iter().any(|tag| tag == CONTEXT_DIRECT_TAG),
+            "{reply_tags:?}"
+        );
+        assert!(
+            !reply_tags.contains(&speaker_tag(speaker)),
+            "reply is not a quote of the current user: {reply_tags:?}"
+        );
+        assert!(
+            !inbound_tags.iter().any(|tag| tag == CONTEXT_GROUP_TAG),
+            "{inbound_tags:?}"
+        );
+    }
+
+    #[test]
+    fn model_notes_use_noted_during_not_speaker() {
+        let speaker = test_speaker();
+        let tags = super::model_note_tags(Some(speaker), Some(ConversationKind::Group));
+        assert!(
+            tags.contains(&yunxi_core::noted_during_tag(speaker)),
+            "{tags:?}"
+        );
+        assert!(tags.iter().any(|tag| tag == CONTEXT_GROUP_TAG), "{tags:?}");
+        assert!(
+            !tags.contains(&speaker_tag(speaker)),
+            "model-composed notes are not quotes: {tags:?}"
+        );
     }
 
     /// 名片是空串（没设群名片）时，**显示名**要退回昵称。

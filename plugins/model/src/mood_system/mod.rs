@@ -471,7 +471,13 @@ impl MoodSystem {
         // （各宿主可以有自己的情绪模型比例），所以不收回 Core；但它**必然低于保护阈值**——
         // 情绪是会被后来覆盖的当下状态，不该永远留在库里（审计 A13）。
         .and_then(|draft| draft.with_importance(intensity.clamp(1, 10) * 10))
-        .and_then(|draft| draft.with_tags(["情绪", mood]));
+        .and_then(|draft| {
+            let mut tags = vec!["情绪".to_owned(), mood.to_owned()];
+            if let Some(context) = yunxi_core::context_tag_for_memory_scope(scope) {
+                tags.push(context.to_owned());
+            }
+            draft.with_tags(tags)
+        });
         match draft {
             Ok(draft) => {
                 if let Err(error) = yunxi_core::MemoryStore::remember(store.as_ref(), &draft).await
