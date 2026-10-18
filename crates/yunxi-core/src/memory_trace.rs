@@ -732,8 +732,12 @@ pub fn consolidated_draft(
     if content.trim().is_empty() {
         return Err(TraceError::InvalidSummary);
     }
+    let mut tags = vec!["trace".to_owned(), "consolidated".to_owned()];
+    if let Some(context) = crate::memory::context_tag_for_memory_scope(group.scope) {
+        tags.push(context.to_owned());
+    }
     let draft = MemoryDraft::new(group.scope, group.kind, content, group.last_seen)
-        .and_then(|draft| draft.with_tags(["trace", "consolidated"]))
+        .and_then(|draft| draft.with_tags(tags))
         .map_err(|_| TraceError::InvalidSummary)?;
     // 同 `promoted_draft`：一组痕迹被归纳出来，admission 已经由"成员都成熟了"
     // 这个事实给出，不能再拿单次门槛否一次。
@@ -1773,6 +1777,22 @@ mod tests {
         assert!(
             draft.tags().iter().any(|tag| tag == "consolidated"),
             "归纳出来的记忆要能一眼与单条升格区分开：{:?}",
+            draft.tags()
+        );
+        assert!(
+            draft.tags().iter().any(|tag| tag.starts_with("context:")
+                || tag == crate::CONTEXT_DIRECT_TAG
+                || tag == crate::CONTEXT_GROUP_TAG)
+                || crate::context_tag_for_memory_scope(grouped.scope).is_none(),
+            "consolidation records conversation kind, not a speaker: {:?}",
+            draft.tags()
+        );
+        assert!(
+            draft
+                .tags()
+                .iter()
+                .all(|tag| !tag.starts_with(crate::SPEAKER_TAG_PREFIX)),
+            "consolidation must not invent a speaker: {:?}",
             draft.tags()
         );
         assert!(

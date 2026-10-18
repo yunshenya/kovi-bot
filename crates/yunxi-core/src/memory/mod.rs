@@ -13,9 +13,10 @@ pub(crate) mod promotion;
 pub(crate) mod retrieval;
 
 pub use attribution::{
-    CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, SPEAKER_TAG_PREFIX, attributed_turn_text,
+    CONTEXT_DIRECT_TAG, CONTEXT_GROUP_TAG, NOTED_DURING_TAG_PREFIX, SPEAKER_TAG_PREFIX,
+    UNKNOWN_CONTEXT_LABEL, UNLABELED_SPEAKER, attributed_turn_text, context_tag_for_memory_scope,
     conversation_context_from_tags, conversation_context_tag, format_memory_for_recall,
-    retain_memories_for_turn, speaker_from_tags, speaker_tag,
+    noted_during_tag, retain_memories_for_turn, speaker_from_tags, speaker_tag,
 };
 pub use consolidation::{
     AgendaOperation, AgendaUpdateProposal, Consolidation, ConsolidationConfig, ConsolidationError,
@@ -31,11 +32,11 @@ pub use promotion::{
 };
 pub use retrieval::{
     DEFAULT_EXCLUDE_OWN_OUTGOING_SECS, DEFAULT_RECALL_LEDGER_MAX_ROWS, DEFAULT_RECALL_LEDGER_TOP_N,
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, LEGACY_RETRIEVAL_POLICY, OWN_OUTGOING_TAG, RetrievalDecision,
-    RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts, SEMANTIC_RETRIEVAL_POLICY,
-    ScoredMemory, apply_injection_budget, discovery_terms, eval_selection, form_retrieval_query,
-    is_recent_own_outgoing, ledger_records_for_eval, legacy_select_memories, query_information,
-    query_is_uninformative, select_memories,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, FormedRetrievalQuery, LEGACY_RETRIEVAL_POLICY,
+    OWN_OUTGOING_TAG, RetrievalDecision, RetrievalEvalScores, RetrievalPolicy, RetrievalQueryParts,
+    SEMANTIC_RETRIEVAL_POLICY, ScoredMemory, apply_injection_budget, discovery_terms,
+    eval_selection, form_retrieval_query, is_recent_own_outgoing, ledger_records_for_eval,
+    legacy_select_memories, query_information, query_is_uninformative, select_memories,
 };
 
 use crate::identity::{ConversationId, MemoryId, PersonId};
@@ -535,6 +536,10 @@ pub struct MemoryQuery {
     /// embedding round-trip is what starved the 5-connection pool on inbound.
     #[serde(skip)]
     lexical_only: bool,
+    /// Speakers collected from the retrieval window. Joined with tag equality
+    /// (`speaker:<uuid>`), never interpolated into [`Self::text`].
+    #[serde(skip)]
+    speakers: Vec<PersonId>,
 }
 
 impl MemoryQuery {
@@ -552,6 +557,7 @@ impl MemoryQuery {
             require_subject: false,
             limit: limit.clamp(1, 32),
             lexical_only: false,
+            speakers: Vec::new(),
         })
     }
 
@@ -572,6 +578,7 @@ impl MemoryQuery {
             min_importance: None,
             kinds: vec![MemoryKind::Profile],
             lexical_only: false,
+            speakers: Vec::new(),
             // **"档案"这一类是"带 subject 的档案"**，不是"所有 Profile 行"。
             //
             // 为什么必须有这一条：`MemoryKind::Profile` 这个名字在库里被三样东西用过——他的
@@ -619,6 +626,7 @@ impl MemoryQuery {
             require_subject: false,
             limit: limit.clamp(1, 32),
             lexical_only: false,
+            speakers: Vec::new(),
         }
     }
 
@@ -662,6 +670,29 @@ impl MemoryQuery {
     pub fn with_lexical_only(mut self) -> Self {
         self.lexical_only = true;
         self
+    }
+
+    /// Speakers to join by tag equality (`speaker:<uuid>`).
+    ///
+    /// Deduped, order preserved. Empty = no speaker-tag branch.
+    #[must_use]
+    pub fn with_speakers<I>(mut self, speakers: I) -> Self
+    where
+        I: IntoIterator<Item = PersonId>,
+    {
+        let mut seen = Vec::new();
+        for speaker in speakers {
+            if !seen.contains(&speaker) {
+                seen.push(speaker);
+            }
+        }
+        self.speakers = seen;
+        self
+    }
+
+    #[must_use]
+    pub fn speakers(&self) -> &[PersonId] {
+        &self.speakers
     }
 
     #[must_use]
@@ -2056,6 +2087,18 @@ mod tests {
         let query = MemoryQuery::new_truncating(MemoryScope::Global, "议程", 8);
         assert!(!query.lexical_only());
         assert!(query.with_lexical_only().lexical_only());
+    }
+
+    #[test]
+    fn retrieval_speakers_stay_structured_and_off_the_query_text() {
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(1));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(2));
+        let query = MemoryQuery::new_truncating(MemoryScope::Global, "差一点", 8)
+            .with_speakers([alice, bob, alice]);
+        assert_eq!(query.text(), "差一点");
+        assert_eq!(query.speakers(), &[alice, bob]);
+        assert!(!query.text().contains("speaker"));
+        assert!(!query.text().contains(&alice.to_string()));
     }
 
     /// 编码强度必须**分辨得出**"值得记"与"不值得记"，而不是把所有事情

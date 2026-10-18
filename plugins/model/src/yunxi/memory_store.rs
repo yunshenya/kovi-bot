@@ -811,6 +811,11 @@ impl PostgresMemoryStore {
         let semantic_scores: std::collections::HashMap<Uuid, f32> = semantic.into_iter().collect();
 
         let semantic_ids: Vec<Uuid> = semantic_rank.keys().copied().collect();
+        let speaker_tags: Vec<String> = query_input
+            .speakers()
+            .iter()
+            .map(|person_id| yunxi_core::speaker_tag(*person_id))
+            .collect();
         let rows = query(RECALL_CANDIDATES_SQL)
             .bind(scope_kind)
             .bind(scope_id)
@@ -822,6 +827,7 @@ impl PostgresMemoryStore {
             .bind(total_limit)
             .bind(query_kinds)
             .bind(require_subject)
+            .bind(speaker_tags)
             .fetch_all(&mut **transaction)
             .await
             .map_err(MemoryStoreError::storage)?;
@@ -1177,7 +1183,10 @@ impl MemoryStore for PostgresMemoryStore {
                     &memories,
                     query.text(),
                     Utc::now(),
-                    query.scope().person_id(),
+                    query
+                        .scope()
+                        .person_id()
+                        .or_else(|| query.speakers().first().copied()),
                     &semantic_scores,
                     &policy,
                 );
@@ -1421,6 +1430,28 @@ const RECALL_CANDIDATES_SQL: &str = r#"
                 )
                 UNION
                 (
+                    -- Speaker-tag equality. Speaker ids stay structured so
+                    -- discovery/STRPOS never see `speaker_id=<uuid>` hex.
+                    SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
+                    FROM yunxi_memories
+                    WHERE scope_kind = $1 AND scope_id IS NOT DISTINCT FROM $2
+                      AND importance >= $3
+                      AND (cardinality($9::text[]) = 0 OR kind = ANY($9::text[]))
+                      AND (NOT $10::boolean OR subject IS NOT NULL)
+                      AND cardinality($11::text[]) > 0
+                      AND EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements_text(
+                                CASE WHEN jsonb_typeof(tags) = 'array'
+                                     THEN tags ELSE '[]'::jsonb END
+                            ) AS tag(value)
+                            WHERE tag.value = ANY($11::text[])
+                      )
+                    ORDER BY occurred_at DESC, id DESC
+                    LIMIT $6
+                )
+                UNION
+                (
                     -- 语义那一路：只看 id，且作用域与重要度谓词与上面两支逐字一致。
                     -- 越过作用域的语义召回是隐私问题，不是排序问题。
                     SELECT id, kind, content, importance, tags, subject, source, occurred_at, created_at
@@ -1443,11 +1474,11 @@ const RECALL_CANDIDATES_SQL: &str = r#"
 /// 常数而不是散在 SQL 与算式里的字面量：加一条分支却忘了改外层上限，
 /// 就会静默退回"按重要度截断"（那正是上一轮修掉的那个缺陷）。
 /// 不变式用例用同一个常数断言，所以漏改会红。
-const LEXICAL_BRANCHES: usize = 3;
+const LEXICAL_BRANCHES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CandidateLimits {
-    /// **每一条**词面分支的上限（现在有三条：按时间 / 按重要度 / 按词面覆盖度）。
+    /// **每一条**词面分支的上限（时间 / 重要度 / 覆盖度 / speaker-tag equality）。
     lexical: usize,
     /// 语义分支的上限。**必须真的用在语义那支上**，否则并集无界。
     semantic: usize,
@@ -3302,7 +3333,7 @@ mod tests {
     /// 照样自洽（写这条之前正好踩了一次）。只有数 SQL 才能把它们钉在一起。
     #[test]
     fn the_declared_branch_count_matches_the_query() {
-        // 每条取数分支都从 `yunxi_memories` 取数：词面三支 + 语义一支。
+        // 每条取数分支都从 `yunxi_memories` 取数：词面四支 + 语义一支。
         let branches = RECALL_CANDIDATES_SQL.matches("FROM yunxi_memories").count();
         assert_eq!(
             branches,

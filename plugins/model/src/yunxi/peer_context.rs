@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
 use yunxi_core::{
     IdentityStore, MAX_MEMORY_CONTENT_CHARS, Memory, MemoryDraft, MemoryKind, MemoryQuery,
-    MemoryScope, MemoryStore, RelationState,
+    MemoryScope, MemoryStore, OWN_OUTGOING_TAG, RelationState, context_tag_for_memory_scope,
 };
 
 /// 主动链路读写记忆时打的标签。
@@ -200,7 +200,7 @@ impl PeerContext {
             MemoryKind::Conversation,
             importance,
             &Utc::now(),
-            &[PROACTIVE_TAG],
+            &[PROACTIVE_TAG, OWN_OUTGOING_TAG],
         )
         .await
     }
@@ -214,9 +214,15 @@ impl PeerContext {
         occurred_at: &DateTime<Utc>,
         tags: &[&str],
     ) -> Result<()> {
+        let mut tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+        if let Some(context) = context_tag_for_memory_scope(scope)
+            && !tags.iter().any(|tag| tag == context)
+        {
+            tags.push(context.to_owned());
+        }
         let draft = MemoryDraft::new(scope, kind, content, *occurred_at)?
             .with_importance(importance)?
-            .with_tags(tags.iter().copied())?;
+            .with_tags(tags)?;
         self.store.remember(&draft).await?;
         Ok(())
     }

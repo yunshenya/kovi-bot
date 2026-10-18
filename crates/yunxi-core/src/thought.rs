@@ -31,7 +31,7 @@
 //! 在等什么、刚被什么打脸，而不是来自一次采样。
 
 use crate::executive::plan::AffectState;
-use crate::memory::Memory;
+use crate::memory::{Memory, format_memory_for_recall};
 use crate::motivation::goal::Goal;
 use crate::motivation::open_loop::OpenLoopActivation;
 use crate::perception::attention::{AttentionDisposition, AttentionReason, AttentionResult};
@@ -471,7 +471,7 @@ pub fn think(input: &ThinkInput<'_>, tuning: ThoughtTuning) -> ThoughtSet {
         let salience = f32::from(memory.importance()) / 100.0;
         if let Ok(thought) = Thought::new(
             ThoughtSource::MemoryRecall,
-            memory.content(),
+            format_memory_for_recall(memory, memory.content()),
             salience,
             1.0,
             now,
@@ -688,8 +688,11 @@ fn clamp_unit(value: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::OpenLoopId;
-    use crate::identity::{ConversationId, GoalId};
-    use crate::memory::{MemoryDraft, MemoryKind, MemoryScope};
+    use crate::identity::{ConversationId, GoalId, PersonId};
+    use crate::memory::{
+        CONTEXT_GROUP_TAG, MemoryDraft, MemoryKind, MemoryScope, UNKNOWN_CONTEXT_LABEL,
+        UNLABELED_SPEAKER, format_memory_for_recall, speaker_tag,
+    };
     use crate::prediction::{ExpectationOutcome, PredictionDomain};
     use chrono::TimeZone;
 
@@ -761,7 +764,51 @@ mod tests {
         let thought = set.iter().next().expect("thought");
         assert_eq!(thought.source(), ThoughtSource::MemoryRecall);
         assert!(thought.subject().contains("那本书"));
+        assert!(
+            thought.subject().contains(UNKNOWN_CONTEXT_LABEL),
+            "{}",
+            thought.subject()
+        );
+        assert!(
+            thought.subject().contains(UNLABELED_SPEAKER),
+            "{}",
+            thought.subject()
+        );
+        assert_eq!(
+            thought.subject(),
+            format_memory_for_recall(&memories[0], memories[0].content())
+        );
         assert!(thought.pressure_at(now(), ThoughtTuning::default()) > 0.0);
+    }
+
+    #[test]
+    fn memory_recall_thoughts_keep_the_recall_envelope() {
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(41));
+        let draft = MemoryDraft::new(
+            MemoryScope::Conversation(ConversationId::new()),
+            MemoryKind::Conversation,
+            "我喜欢爵士",
+            now(),
+        )
+        .expect("draft")
+        .with_tags([speaker_tag(alice), CONTEXT_GROUP_TAG.to_owned()])
+        .expect("tags");
+        let recalled = Memory::from_draft(crate::MemoryId::new(), &draft, now()).expect("memory");
+        let set = think(
+            &input(std::slice::from_ref(&recalled), &[], &[]),
+            ThoughtTuning::default(),
+        );
+        let thought = set.iter().next().expect("thought");
+        assert_eq!(
+            thought.subject(),
+            format_memory_for_recall(&recalled, recalled.content())
+        );
+        assert!(thought.subject().contains("群聊"), "{}", thought.subject());
+        assert!(
+            thought.subject().contains(&format!("speaker_id={alice}")),
+            "{}",
+            thought.subject()
+        );
     }
 
     /// **七类来源各自成条，而且都说得出来处。**

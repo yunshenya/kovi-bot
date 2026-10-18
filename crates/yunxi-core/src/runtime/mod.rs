@@ -33,8 +33,8 @@ use crate::expression::{
 use crate::identity::Owner;
 use crate::identity::{ConversationId, ConversationKind, EventId, PersonId};
 use crate::memory::{
-    DEFAULT_RETRIEVAL_WINDOW_TURNS, MemoryQuery, MemoryScope, RetrievalQueryParts,
-    form_retrieval_query, retain_memories_for_turn,
+    DEFAULT_RETRIEVAL_WINDOW_TURNS, FormedRetrievalQuery, MemoryQuery, MemoryScope,
+    RetrievalQueryParts, form_retrieval_query, retain_memories_for_turn,
 };
 use crate::mind::{
     MindInfluenceMode, MindSnapshotLimits, MindSnapshotProvider, MindSnapshotRequest,
@@ -4520,7 +4520,9 @@ impl CognitiveRuntime {
         // used to be the whole query and then matched dozens of「一点」memories.
         let recall_query = retrieval_query_from_input(&input);
 
-        let mind = self.retrieve_mind_snapshot(&input, &recall_query).await;
+        let mind = self
+            .retrieve_mind_snapshot(&input, recall_query.text())
+            .await;
         // 校准回路的出口：她在哪些工具/领域上最近不准、总体上还准不准、以及
         // 世界那一边怎么说。规划看得见它们，才谈得上"影响未来的预测"。
         //
@@ -4551,7 +4553,7 @@ impl CognitiveRuntime {
 
         if let Some(conversation_id) = conversation_id {
             let scope = MemoryScope::Conversation(conversation_id);
-            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
+            let query = memory_query_from_retrieval(scope, &recall_query, 32);
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
@@ -4588,7 +4590,7 @@ impl CognitiveRuntime {
         // 与静默门控正是靠它工作的。
         if let Some(person_id) = person_id {
             let scope = MemoryScope::Person(person_id);
-            let query = MemoryQuery::new_truncating(scope, recall_query.clone(), 32);
+            let query = memory_query_from_retrieval(scope, &recall_query, 32);
             if let Ok(recalled) = services.memory.recall(&query).await {
                 extend_unique_memories(&mut memories, recalled);
             }
@@ -4634,7 +4636,7 @@ impl CognitiveRuntime {
         let now = Utc::now();
         let activations = crate::activate_open_loops(
             &open_loops,
-            &recall_query,
+            recall_query.text(),
             now,
             self.expression.parameters().open_loop,
         );
@@ -5459,7 +5461,7 @@ fn planner_conversation_kind(input: &PlannerInput) -> Option<ConversationKind> {
 }
 
 /// Build the retrieval query from recent turns, topic, and the current line.
-fn retrieval_query_from_input(input: &PlannerInput) -> String {
+fn retrieval_query_from_input(input: &PlannerInput) -> FormedRetrievalQuery {
     let current = input
         .event
         .kind()
@@ -5478,6 +5480,15 @@ fn retrieval_query_from_input(input: &PlannerInput) -> String {
         current,
         max_turns: DEFAULT_RETRIEVAL_WINDOW_TURNS,
     })
+}
+
+fn memory_query_from_retrieval(
+    scope: MemoryScope,
+    formed: &FormedRetrievalQuery,
+    limit: usize,
+) -> MemoryQuery {
+    MemoryQuery::new_truncating(scope, formed.text(), limit)
+        .with_speakers(formed.speakers().iter().copied())
 }
 
 fn planner_person_id(input: &PlannerInput) -> Option<PersonId> {
@@ -12853,6 +12864,30 @@ mod tests {
             }),
             "Alice's jazz must not be attributed to Bob: {rendered:?}"
         );
+        let thought_subjects: Vec<_> = input
+            .thoughts
+            .iter()
+            .filter(|thought| thought.source() == crate::ThoughtSource::MemoryRecall)
+            .map(crate::Thought::subject)
+            .collect();
+        assert!(
+            thought_subjects.iter().any(|subject| {
+                subject.contains(&format!("speaker_id={alice}")) && subject.contains("我喜欢爵士")
+            }),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects.iter().any(|subject| {
+                subject.contains(&format!("speaker_id={bob}")) && subject.contains("我明天考试")
+            }),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            !thought_subjects.iter().any(|subject| {
+                subject.contains("我喜欢爵士") && subject.contains(&format!("speaker_id={bob}"))
+            }),
+            "thoughts must keep Alice's jazz off Bob: {thought_subjects:?}"
+        );
     }
 
     #[tokio::test]
@@ -12914,6 +12949,99 @@ mod tests {
         assert!(!rendered.contains("乙在自己私聊"));
         assert!(!rendered.contains("群里别人"));
         assert!(!rendered.contains("群会话里别人"));
+        let thought_subjects: Vec<_> = input
+            .thoughts
+            .iter()
+            .filter(|thought| thought.source() == crate::ThoughtSource::MemoryRecall)
+            .map(crate::Thought::subject)
+            .collect();
+        assert_eq!(thought_subjects.len(), 1, "{thought_subjects:?}");
+        assert!(
+            thought_subjects[0].contains(&format!("speaker_id={alice}")),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects[0].contains("私聊里只有我说过这句话"),
+            "{thought_subjects:?}"
+        );
+        assert!(
+            thought_subjects
+                .iter()
+                .all(|subject| !subject.contains("乙在自己私聊") && !subject.contains("群里别人")),
+            "{thought_subjects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_keeps_untagged_legacy_dms_and_drops_foreign_person_bodies() {
+        let conversation_id = ConversationId::new();
+        let alice = PersonId::from_uuid(uuid::Uuid::from_u128(41));
+        let bob = PersonId::from_uuid(uuid::Uuid::from_u128(42));
+        let legacy_dm = AttributionMemoryStore::memory(
+            MemoryScope::Conversation(conversation_id),
+            "QQ=1 旧私聊还在",
+            &[],
+        );
+        let store = Arc::new(AttributionMemoryStore {
+            rows: vec![
+                legacy_dm.clone(),
+                AttributionMemoryStore::memory(
+                    MemoryScope::Person(alice),
+                    "这是别人写进 Alice 名下的旧正文",
+                    &[],
+                ),
+                AttributionMemoryStore::memory(MemoryScope::Person(bob), "乙名下的旧正文", &[]),
+            ],
+        });
+        let (_handle, runtime) = CognitiveRuntime::new_with_services(
+            RuntimeConfig::default(),
+            CoreServices::with_model(FakeModel).with_memory(store),
+        )
+        .expect("valid runtime");
+
+        let input = runtime
+            .planner_input_with_context(direct_message(conversation_id, alice))
+            .await;
+        assert!(
+            input
+                .memories
+                .iter()
+                .any(|memory| memory.id() == legacy_dm.id()),
+            "untagged DM conversation rows stay: {:?}",
+            input
+                .memories
+                .iter()
+                .map(|memory| memory.content())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            input
+                .memories
+                .iter()
+                .any(|memory| memory.content() == "这是别人写进 Alice 名下的旧正文"),
+            "untagged Person(alice) stays for Alice"
+        );
+        assert!(
+            input
+                .memories
+                .iter()
+                .all(|memory| memory.content() != "乙名下的旧正文"),
+            "untagged foreign Person(bob) must not enter Alice's DM"
+        );
+        assert!(
+            input.thoughts.iter().any(|thought| {
+                thought.source() == crate::ThoughtSource::MemoryRecall
+                    && thought.subject().contains("QQ=1 旧私聊还在")
+                    && thought.subject().contains(crate::UNKNOWN_CONTEXT_LABEL)
+                    && thought.subject().contains(crate::UNLABELED_SPEAKER)
+            }),
+            "thoughts must keep the unknown envelope: {:?}",
+            input
+                .thoughts
+                .iter()
+                .map(crate::Thought::subject)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
