@@ -86,16 +86,16 @@ autonomous_conversation_check_interval_secs = 3
 # 一会儿又想到一句"的节奏。
 autonomous_conversation_idle_secs = 30
 autonomous_conversation_cooldown_secs = 8
-# 群聊自主续聊更克制：等待更久，由宿主状态机根据公共语境决定是否继续；
-# 群里没人说话时直接停在 Wait，不再自己把话接下去。
-autonomous_conversation_group_idle_secs = 45
-autonomous_conversation_group_cooldown_secs = 15
+# 群里「刚说完还想补一句」：短停顿，不是两分钟。兑现时刻会被接续间隔抬高，
+# 不会被未点名的 reply_gap_secs 抬走。热闹的群里有人再说话会取消这一拍。
+autonomous_conversation_group_idle_secs = 12
+autonomous_conversation_group_cooldown_secs = 12
 # 私聊：一条入站之后最多连续多少次自主续聊（新入站会归零）。
 # 这是防止"一直想说话"的模型把一次聊天刷成无上限的高潮并烧掉大量 token 的硬上限。
 autonomous_conversation_max_turns = 2
-# 群聊：一条入站之后最多再补几句自主续聊。0 = 群里不跟自己的回复再开口。
+# 群聊：一条入站之后最多再补几句自主续聊。1 = 刚说完可以再补一句。
 # 一波群聊动静换来的那一次旁听开口仍由生命周期自己的 burst 旗标约束，不受这里影响。
-autonomous_conversation_group_max_turns = 0
+autonomous_conversation_group_max_turns = 1
 # 私聊连续回合由宿主根据对话状态处理；模型只生成当前回合的自然正文。
 
 # 主动打分的判据表：每个动机的"门限"与"权重"。

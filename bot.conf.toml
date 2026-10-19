@@ -45,13 +45,19 @@ group_activity_min_messages = 2
 # autonomous_conversation_idle_secs 秒还没等到回应，才允许补一个后续回合；
 # 对方在这段时间里说话会取消该回合（新入站重置生命周期）。默认值原本是
 # 5s/3s，那等于这个能力在生产里从没打开过——正常来回里人不会沉默 5 秒，
-# 于是私聊永远是严格的一问一答。群聊的 45s/15s 保持不变：群里防刷屏优先。
+# 于是私聊永远是严格的一问一答。群里的第二拍见下面的 12 秒 / 最多 1 句。
 autonomous_conversation_idle_secs = 30
 autonomous_conversation_cooldown_secs = 8
 # 一条入站之后最多连续几个自主回合（新入站会归零）。2 允许私聊"答完再补一句"，
-# 又不至于让一次聊天被刷成独白。群聊走下面那一项，默认不再自己续。
+# 又不至于让一次聊天被刷成独白。
 autonomous_conversation_max_turns = 2
-autonomous_conversation_group_max_turns = 0
+# 群里「刚说完还想补一句」：安静大约 12 秒、最多再补 1 句。
+# 兑现时刻还会被接续间隔抬高（生产 15 秒），不会插进这段短停顿，
+# 也不会被未点名的 150 秒抬走。0 等于群里没有自己的第二拍。
+# 没人点名的插话不走这里，仍是 150 秒加 15% 抽样。
+autonomous_conversation_group_idle_secs = 12
+autonomous_conversation_group_cooldown_secs = 12
+autonomous_conversation_group_max_turns = 1
 
 [group_interjection]
 enabled = true

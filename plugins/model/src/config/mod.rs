@@ -1268,6 +1268,46 @@ mod tests {
         }
     }
 
+    /// 群里刚说完可以再补一句，而且这一拍是短的。0 句等于没有第二拍；
+    /// 把空闲或冷却抬回未点名的两分钟，补句又会和插话用同一只表。
+    #[test]
+    fn shipped_group_second_beat_is_one_short_turn() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["bot.conf.toml", "bot.conf.example.toml"] {
+            let path = root.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("读配置");
+            let config = Config::builder()
+                .add_source(config::File::from_str(&source, FileFormat::Toml))
+                .build()
+                .and_then(|config| config.try_deserialize::<ModelConfig>())
+                .unwrap_or_else(|error| panic!("{name} 应可反序列化：{error}"));
+            let proactive = config.proactive();
+            assert_eq!(
+                proactive.autonomous_conversation_group_max_turns(),
+                1,
+                "{name}: 群第二拍应恰好 1 句，现在是 {}",
+                proactive.autonomous_conversation_group_max_turns(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_idle_secs() <= 20,
+                "{name}: 群第二拍的安静窗口又长回 {} 秒",
+                proactive.autonomous_conversation_group_idle_secs(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_cooldown_secs()
+                    <= config
+                        .group_interjection()
+                        .effective_continuation_reply_gap_secs()
+                        .max(20),
+                "{name}: 群第二拍冷却 {} 秒长过接续间隔",
+                proactive.autonomous_conversation_group_cooldown_secs(),
+            );
+        }
+    }
+
     #[test]
     fn shipped_example_configuration_deserializes() {
         // bot.conf.example.toml 是发布流程实际使用的生产模板（部署工作流会把它

@@ -6564,11 +6564,9 @@ fn reply_looks_complete(text: &str) -> bool {
 /// Whether a visible reply has earned one automatic follow-up turn.
 ///
 /// A 一问一答 conversation stays 一问一答 because the host never answers
-/// again on its own. This is the narrow, trusted place that grants exactly one
-/// more beat, and it takes **both** halves: the reply must read as finished
-/// (`reply_looks_complete`) *and* it must ask something. The host reacts to its
-/// own delivery instead of hoping the model remembers to emit a directive. The
-/// idle window, the per-inbound turn ceiling, and a fresh inbound all still
+/// again on its own. This grants one more beat when the reply reads as finished
+/// (`reply_looks_complete`) and is short. A question mark is not required.
+/// The idle window, the per-inbound turn ceiling, and a fresh inbound all still
 /// bound it.
 ///
 /// 这里没有"留了话头也算"这一档：`reply_looks_complete` 判的是**结尾有没有
@@ -6601,10 +6599,9 @@ fn visible_reply_invites_continuation(kind: ConversationKind, bubbles: &[String]
         // `autonomous_conversation_idle_secs`（生产 30 秒）**没人说话**才兑现；
         // 兑现时那轮的指令本来就写着"确实没有真实下一句，或现在更适合等对方回应时
         // 保持空白"——所以"要不要说"仍由她判断，这里只负责"给她一次机会"。
-        ConversationKind::Direct => true,
-        // 群聊保持原判据：群里的第二拍要跟节奏预算抢时间，只有"她确实留了话头"
-        // （问句或"吧/吗/呢"这类收尾）才值得占那一拍。
-        ConversationKind::Group => reply_asks_something(&joined),
+        // 私聊和群聊一样：一句说完整就够。问号和「吗 / 呢 / 吧」是标点，
+        // 不是她想不想补一句。群里这一拍的数量和间隔另有上限，不靠句尾门票。
+        ConversationKind::Direct | ConversationKind::Group => true,
         ConversationKind::System => false,
     }
 }
@@ -6614,12 +6611,12 @@ fn visible_reply_invites_continuation(kind: ConversationKind, bubbles: &[String]
 /// 群聊原先是明确排除的（旧注释：群聊的节奏预算已经管住了回合，未经请求的
 /// 第二拍正是限流要防的）。现在放开，但把当年的顾虑逐条堵上，而不是拆掉：
 ///
-/// - 判据与私聊同源：回复短、完整、且确实留了话头；
+/// - 判据与私聊同源：回复短而且完整，不要求句尾是问句；
 /// - 群里任何人再说话都会取消这条待续（`observe_ambient_group`），所以只有
 ///   "她说完之后群里真的安静了"才会兑现，热闹的群天然不触发；
-/// - 兑现时刻不早于同群两次可见回复的最小间隔——`autonomy_policy` 把群聊的
-///   autonomous cooldown 抬到 `reply_gap_secs`，第二拍不可能插进防刷屏窗口；
-/// - 每个入站回合的自主回合上限（`autonomous_conversation_max_turns`）照旧。
+/// - 兑现时刻不早于接续间隔——`autonomy_policy` 把群聊 cooldown 抬到
+///   `continuation_reply_gap_secs`，不抬到未点名的防刷屏间隔；
+/// - 群自主回合上限（`autonomous_conversation_group_max_turns`）另计，生产是 1。
 fn visible_turn_continuation(
     input: &PlannerInput,
     bubbles: &[String],
@@ -8543,17 +8540,18 @@ impl ModelBackend for KoviModelBackend {
                     }
                 }
             }
-            // 群聊的自主第二拍（答完再补一句）也是可见回复，走同一个预算：
-            // 不占这一格的话，它可以插进"两次可见回复至少隔 reply_gap_secs"
-            // 的间隔里，防刷屏的账本就不完整了。兑现时刻已由 autonomy_policy
-            // 抬到间隔之后，正常情况下这里必定通过；被拒（频率上限已满等）时
+            // 群聊的自主第二拍（答完再补一句）也是可见回复，走接续间隔和
+            // 未点名额度：短停顿和「过两分钟插一句」不是同一只表，频率上限仍共用。
+            // 兑现时刻已由 autonomy_policy 抬到接续间隔之后；被拒（频率上限已满等）时
             // 保持沉默，并把 directive 记为 Continue 让它在下一个 cooldown
-            // 之后重试——真正的上限仍是每回合的自主回合数。
+            // 之后重试——真正的上限仍是群自主回合数。
             if message.is_none()
                 && is_autonomous_conversation_tick(input)
                 && let QqConversation::Group { group_id } = conversation
             {
-                let gap_secs = config::get().group_interjection().reply_gap_secs();
+                let gap_secs = config::get()
+                    .group_interjection()
+                    .effective_continuation_reply_gap_secs();
                 match crate::model::reserve_group_chat_reply_slot(
                     group_id,
                     gap_secs,
@@ -15151,28 +15149,22 @@ mod tests {
         let bubbles = |text: &str| vec![text.to_owned()];
         let direct = ConversationKind::Direct;
         let group = ConversationKind::Group;
-        // 私聊：一句**说完整**的回复就够——问句当然算，陈述也算（2026-09-27 改口径）。
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("你今晚还加班吗？")
-        ));
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("那你早点睡吧")
-        ));
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("今天降温了，记得多穿点。")
-        ));
-        // 群聊保持旧判据：没有留话头的陈述不给第二拍。
-        assert!(visible_reply_invites_continuation(
-            group,
-            &bubbles("你今晚还加班吗？")
-        ));
-        assert!(!visible_reply_invites_continuation(
-            group,
-            &bubbles("今天降温了，记得多穿点。")
-        ));
+        // 私聊和群聊：一句**说完整**的回复就够——问句当然算，陈述也算。
+        // 群里不再用问号当第二拍的门票。
+        for kind in [direct, group] {
+            assert!(visible_reply_invites_continuation(
+                kind,
+                &bubbles("你今晚还加班吗？")
+            ));
+            assert!(visible_reply_invites_continuation(
+                kind,
+                &bubbles("那你早点睡吧")
+            ));
+            assert!(
+                visible_reply_invites_continuation(kind, &bubbles("今天降温了，记得多穿点。")),
+                "说完整的陈述也应该能补一句"
+            );
+        }
         // 两种会话都不接受：空、纯空白、没写完、被输出预算掐断、太长。
         for kind in [direct, group] {
             assert!(!visible_reply_invites_continuation(kind, &[]));
@@ -15207,11 +15199,14 @@ mod tests {
         // 长回复把自己的意思说完了，不该再补一拍。
         let long = vec![format!("{}你周末有什么打算？", "嗯".repeat(200))];
         assert_eq!(visible_turn_continuation(&group, &long), None);
-        // 完整的陈述句同样不登记：等她说完就该等对方开口。
+        // 完整的陈述句也可以补一句。没写完、太长的仍然不登记。
         let statement = vec!["今天降温了，记得多穿点。".to_owned()];
-        assert_eq!(visible_turn_continuation(&group, &statement), None);
+        assert_eq!(
+            visible_turn_continuation(&group, &statement),
+            Some(ConversationTurnDirective::Continue)
+        );
 
-        // 私聊行为不变（短、完整、留话头 → 补一句）。
+        // 私聊同样是短且完整就给一次机会。
         let direct = message_input(PersonId::new(), true);
         assert_eq!(
             visible_turn_continuation(&direct, &bubbles),
