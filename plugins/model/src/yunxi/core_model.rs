@@ -7158,6 +7158,66 @@ fn addressed_gap_wait_ms(
     (remaining > 0 && remaining <= max_wait_ms).then_some(remaining)
 }
 
+/// 这条是不是「普通点名文本」：可以在路由和识图之前把回复间隔等掉。
+///
+/// 带图、用户明确要发好几条、管理员指令都不在这里等。它们要么豁免节奏，
+/// 要么要先知道豁免再决定，不能为了省一次查询把请求提前丢掉。
+fn addressed_text_can_wait_before_context(
+    message: &yunxi_core::MessageReceivedEvent,
+    sender_is_admin: bool,
+) -> bool {
+    explicitly_addressed_group_message(message)
+        && !sender_is_admin
+        && !message
+            .attachments()
+            .iter()
+            .any(|attachment| attachment.kind() == AttachmentKind::Image)
+        && requested_message_count(message.content.as_text()).is_none()
+}
+
+/// 点名文本回合如果只差间隔，先等完再去做路由和识图。
+///
+/// 返回 `true` 表示已经等过。调用方要再确认租约仍是这一轮。
+/// 频率额度用完不在这里拒绝，免得把还没识别出来的工具请求提前丢掉。
+async fn wait_out_addressed_text_gap_before_context(
+    input: &PlannerInput,
+    sender_is_admin: bool,
+    group_id: i64,
+) -> bool {
+    let WorldEventKind::MessageReceived(message) = input.event.kind() else {
+        return false;
+    };
+    if !addressed_text_can_wait_before_context(message, sender_is_admin) {
+        return false;
+    }
+    let gap_secs = group_reply_gap_secs_for(message);
+    let snapshot = crate::model::group_reply_budget_snapshot(
+        group_id,
+        gap_secs,
+        crate::model::reply_budget_class(true, false),
+    )
+    .await;
+    let Some(wait_ms) = addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)) else {
+        return false;
+    };
+    kovi::log::info!(
+        "Yunxi Core addressed reply deferred before context: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
+        input.event.id(),
+        message.message_id,
+        message.conversation_id,
+        group_id,
+        gap_secs,
+        wait_ms,
+        snapshot.replies_in_window,
+        snapshot.rate_limit,
+    );
+    kovi::tokio::time::sleep(std::time::Duration::from_millis(
+        wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
+    ))
+    .await;
+    true
+}
+
 /// 结合发言者身份给出这一轮的间隔：管理员是明确指令的发出者，间隔不该把他
 /// 的话挡在门外，因此按 0 秒处理（频率上限 `reply_rate_limit` 仍对所有人一致，
 /// 防刷屏的总额度没有被放开）。
@@ -7731,6 +7791,26 @@ impl ModelBackend for KoviModelBackend {
                 }
                 None => None,
             };
+            // 只差间隔的点名文本：先等，再付路由和后面的识图。频率拒绝仍留在
+            // 后面对工具豁免知情的那一次占位上。
+            if let Some(group_id) = incoming_admission.and_then(|admission| {
+                match admission.ticket.scope() {
+                    ReplyScope::Group(group_id) => Some(group_id),
+                    _ => None,
+                }
+            }) && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
+                .await
+                && !is_current(ticket).await
+            {
+                kovi::log::info!(
+                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                );
+                crate::model::finish(ticket).await;
+                return Ok(DecisionPlan::silent());
+            }
             let context = match self.context(input).await {
                 PersistentRouteLookup::Found(context) => context,
                 PersistentRouteLookup::AuthoritativeMiss => {
@@ -11108,7 +11188,8 @@ mod tests {
         MessageUnderstanding, MindCandidates, PersistentRouteLookup, QqConversation,
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
-        active_mind_no_output_plan, addressed_gap_wait_ms, affect_tone_guidance,
+        active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
+        affect_tone_guidance,
         ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
         autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
@@ -12102,6 +12183,29 @@ mod tests {
         );
         assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), gap_ms), None);
         assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), gap_ms), None);
+    }
+
+    /// 普通点名文本先把间隔等掉，再去做路由和识图。
+    /// 管理员、没点名的旁听、以及「发 N 条」这种明确条数请求不走这条提前等待。
+    #[test]
+    fn plain_addressed_text_waits_before_context_but_exemptions_do_not() {
+        let addressed = group_message_input(true);
+        let WorldEventKind::MessageReceived(message) = addressed.event.kind() else {
+            panic!("fixture");
+        };
+        assert!(
+            addressed_text_can_wait_before_context(message, false),
+            "普通点名文本应在上下文之前等间隔"
+        );
+        assert!(
+            !addressed_text_can_wait_before_context(message, true),
+            "管理员指令不应被提前的间隔等待挡住"
+        );
+        let ambient = group_message_input(false);
+        let WorldEventKind::MessageReceived(ambient) = ambient.event.kind() else {
+            panic!("fixture");
+        };
+        assert!(!addressed_text_can_wait_before_context(ambient, false));
     }
 
     #[test]
