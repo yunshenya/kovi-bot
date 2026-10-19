@@ -7127,15 +7127,14 @@ fn explicitly_addressed_group_message(message: &yunxi_core::MessageReceivedEvent
 /// 接续档默认是 0（"在同一个对话里接着说"不受"不要每句都回"约束），总闸仍
 /// 由 `reply_rate_limit` 与焦点本身把守；配置可以给它一个正的下限。
 fn group_reply_gap_secs_for(message: &yunxi_core::MessageReceivedEvent) -> u64 {
-    let config = config::get();
-    let group = config.group_interjection();
-    if explicitly_addressed_group_message(message) {
-        return group.effective_addressed_reply_gap_secs();
-    }
-    if message.conversation_kind == ConversationKind::Group && message.continuation_to_agent {
-        return group.effective_continuation_reply_gap_secs();
-    }
-    group.reply_gap_secs()
+    let addressed = explicitly_addressed_group_message(message);
+    crate::model::visible_reply_gap_secs(
+        addressed,
+        message.conversation_kind == ConversationKind::Group
+            && message.continuation_to_agent
+            && !addressed,
+        false,
+    )
 }
 
 /// 等到点后多睡一点再重试，避免刚好卡在边界上又被拒一次。
@@ -7793,13 +7792,13 @@ impl ModelBackend for KoviModelBackend {
             };
             // 只差间隔的点名文本：先等，再付路由和后面的识图。频率拒绝仍留在
             // 后面对工具豁免知情的那一次占位上。
-            if let Some(group_id) = incoming_admission.and_then(|admission| {
-                match admission.ticket.scope() {
+            if let Some(group_id) =
+                incoming_admission.and_then(|admission| match admission.ticket.scope() {
                     ReplyScope::Group(group_id) => Some(group_id),
                     _ => None,
-                }
-            }) && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
-                .await
+                })
+                && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
+                    .await
                 && !is_current(ticket).await
             {
                 kovi::log::info!(
@@ -11165,14 +11164,14 @@ mod tests {
     use super::tool_access;
     use super::{
         BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,
-        CORE_AMBIENT_TURN_INSTRUCTION,
-        CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
-        CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION,
-        CORE_DIRECT_CONTINUATION_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
-        CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION, CORE_EPISODE_CONTEXT_PREFIX,
-        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_EXPRESSION_PROPOSAL_INSTRUCTION,
-        CORE_FEELING_CONTEXT_PREFIX, CORE_GROUP_CONTINUATION_INSTRUCTION,
-        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
+        CORE_AMBIENT_TURN_INSTRUCTION, CORE_AUTONOMOUS_INTENT_PROTOCOL,
+        CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION, CORE_BUBBLE_MARKER,
+        CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_CONTINUATION_INSTRUCTION,
+        CORE_DIRECT_HISTORY_INSTRUCTION, CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION,
+        CORE_EPISODE_CONTEXT_PREFIX, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
+        CORE_EXPRESSION_PROPOSAL_INSTRUCTION, CORE_FEELING_CONTEXT_PREFIX,
+        CORE_GROUP_CONTINUATION_INSTRUCTION, CORE_GROUP_HISTORY_INSTRUCTION,
+        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
         CORE_GROUP_WINDOW_KEEP_MESSAGES, CORE_MEMORY_CONTEXT_PREFIX,
         CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
         CORE_OPEN_THREAD_CONTEXT_PREFIX, CORE_OWN_PROMISE_CONTEXT_PREFIX,
@@ -11189,9 +11188,8 @@ mod tests {
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
         active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
-        affect_tone_guidance,
-        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
-        autonomous_conversation_prompt, autonomous_conversation_protocol,
+        affect_tone_guidance, ambient_group_interjection_veto, assemble_core_messages,
+        autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity,
         constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,

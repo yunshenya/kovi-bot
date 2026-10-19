@@ -79,7 +79,7 @@ pub(crate) use crate::model::group::{
     record_group_continuation_cooling, record_group_message_observation,
     record_group_quoted_experience, record_group_target_experience, release_group_reply_slot,
     reply_budget_class, reserve_group_chat_reply_slot, should_suppress_core_group_message,
-    suppress_repeat_direct_trigger, sweep_group_window_queues,
+    suppress_repeat_direct_trigger, sweep_group_window_queues, visible_reply_gap_secs,
 };
 
 /// **只给用例**：造"她刚在本群说过话"这个状态（晋升那条链子的接续判据要用）。
