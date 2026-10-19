@@ -75,11 +75,12 @@ pub(crate) use crate::model::group::{
     clear_group_conversation_focus, clear_group_conversation_focus_user,
     conversation_continuation_active_now, group_conversation_focus_state_now,
     group_conversation_focus_user_now, group_message_event_after_ingress,
-    group_reply_budget_available_now, group_reply_budget_snapshot, note_group_conversation_focus,
-    record_group_continuation_cooling, record_group_message_observation,
-    record_group_quoted_experience, record_group_target_experience, release_group_reply_slot,
-    reply_budget_class, reserve_group_chat_reply_slot, should_suppress_core_group_message,
-    suppress_repeat_direct_trigger, sweep_group_window_queues,
+    group_reply_budget_available_for, group_reply_budget_available_now,
+    group_reply_budget_snapshot, note_group_conversation_focus, record_group_continuation_cooling,
+    record_group_message_observation, record_group_quoted_experience,
+    record_group_target_experience, release_group_reply_slot, reply_budget_class,
+    reserve_group_chat_reply_slot, should_suppress_core_group_message,
+    suppress_repeat_direct_trigger, sweep_group_window_queues, visible_reply_gap_secs,
 };
 
 /// **只给用例**：造"她刚在本群说过话"这个状态（晋升那条链子的接续判据要用）。
@@ -89,7 +90,7 @@ pub(crate) use crate::model::group::{
 /// 并进去会让 `clippy -D warnings` 报 unused import——这一类"只给用例的出口"
 /// 本来就该长得和别的出口不一样，免得下一个人以为它有人用。
 #[cfg(test)]
-pub(crate) use crate::model::group::mark_group_reply_sent;
+pub(crate) use crate::model::group::{mark_group_reply_sent, note_confirmed_reply_age_for_test};
 
 pub(crate) use crate::model::group_context::{
     attach_group_context, note_group_message, qq_reply_notice, recent_lines_for_quiet_judge,

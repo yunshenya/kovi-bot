@@ -813,14 +813,12 @@ pub(crate) fn finish_claim_token(
 }
 
 fn autonomy_policy(config: &ProactiveConfig) -> AutonomyPolicy {
-    // 群聊的第二拍（答完再补一句）是可见回复，必须受同群"两次可见回复至少隔
-    // reply_gap_secs"这条防刷屏规则约束。把兑现时刻直接抬到那个间隔之后，
-    // 规则就由构造保证成立：不需要在自主回合里再抢一次节奏配额，也就不会出现
-    // "抢不到配额 → 白烧一次模型调用 → 续聊链被吃掉"的失败路径。
-    let group_gap = crate::config::get()
+    // 群里「刚说完还想补一句」等的是接续档，不是未点名的防刷屏间隔。
+    // 接续档保持正数时，第二拍不会插进这段短停顿；把它抬到 reply_gap_secs
+    // 会让补句和「过两分钟随便插一句」用同一只表。
+    let continuation_gap = crate::config::get()
         .group_interjection()
-        .reply_gap_secs()
-        .max(1);
+        .effective_continuation_reply_gap_secs();
     AutonomyPolicy {
         direct_idle: chrono::Duration::seconds(
             config.autonomous_conversation_idle_secs().max(1) as i64
@@ -834,7 +832,8 @@ fn autonomy_policy(config: &ProactiveConfig) -> AutonomyPolicy {
         group_cooldown: chrono::Duration::seconds(
             config
                 .autonomous_conversation_group_cooldown_secs()
-                .max(group_gap) as i64,
+                .max(continuation_gap)
+                .max(1) as i64,
         ),
         max_autonomous_turns: config.autonomous_conversation_max_turns().max(1),
         group_max_autonomous_turns: u64::from(config.autonomous_conversation_group_max_turns()),
@@ -968,22 +967,31 @@ mod tests {
         assert_eq!(model_retry_backoff(5), StdDuration::from_millis(10_850));
     }
 
-    /// 群聊的第二拍是可见回复，兑现时刻必须落在同群"两次可见回复至少隔
-    /// reply_gap_secs"之后——否则它就绕过了防刷屏的那道闸（旧设计正是因此
-    /// 把群聊整条排除掉）。配置把二者解耦时这条断言会变红。
+    /// 群里补的第二拍等接续间隔，不等未点名的防刷屏间隔。
+    /// 把 cooldown 再抬回 `reply_gap_secs` 时这条会变红。
     #[test]
-    fn group_continuation_waits_out_the_group_reply_gap() {
+    fn group_continuation_waits_out_the_continuation_gap_not_the_unsolicited_gap() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut installed = previous.clone();
+        installed.set_group_interjection_for_test(|group| {
+            group.set_reply_pacing_for_test(150, 15, 15, 10);
+        });
+        crate::config::install(installed).expect("应安装测试配置");
+
         let config = ProactiveConfig::default();
         let policy = autonomy_policy(&config);
-        let gap = crate::config::get()
-            .group_interjection()
-            .reply_gap_secs()
-            .max(1);
         let group_cooldown = policy.group_cooldown.num_seconds();
         assert!(
-            group_cooldown >= gap as i64,
-            "group cooldown {group_cooldown}s 必须 ≥ reply_gap {gap}s"
+            group_cooldown >= 15,
+            "第二拍至少要等接续间隔，现在是 {group_cooldown}s"
         );
+        assert!(
+            group_cooldown < 150,
+            "第二拍不该被未点名的 150 秒抬走，现在是 {group_cooldown}s"
+        );
+
+        crate::config::install(previous).expect("应还原配置");
     }
 
     fn wake_request(owner: Owner, key: &str, now: chrono::DateTime<Utc>) -> WakeRequest {

@@ -969,31 +969,38 @@ impl AmbientAttentionRegistry {
         // 群聊可见回复预算耗尽时不进入模型决策:保持纯观察,避免刷新
         // 接续窗口、"每句话都回"。这是查询(不消耗名额),与 Host/Core
         // 生成路径在 `reserve_group_chat_reply` 的原子预留保持一致。
-        if !crate::model::group_reply_budget_available_now(group_id) {
+        //
+        // 间隔必须是这一条真正会走的那一档。焦点里的下一句若仍拿未点名的
+        // `reply_gap_secs` 来问，整段对话都坐在防刷屏墙里，接续豁免到不了。
+        let budget_gap_secs = if continuation_active {
+            crate::config::get()
+                .group_interjection()
+                .effective_continuation_reply_gap_secs()
+        } else {
+            crate::config::get().group_interjection().reply_gap_secs()
+        };
+        if !crate::model::group_reply_budget_available_for(group_id, budget_gap_secs) {
             return AmbientDecision::BudgetExhausted;
         }
-        // 接续对话窗口内(芸汐刚在本群发过可见消息):确定性放行到语义
-        // 评估——"她说完了我就接"这类天然衔接不该被随机采样漏掉。
+        // 接续对话窗口内(芸汐刚在本群发过可见消息):放行到语义评估。
+        // 说不说由模型决定，不再掷一枚张力骰子把已经在聊的下一句丢掉。
         //
-        // 但它**不豁免** `decision_rate_limit`:窗口本身已经不短,再叠加
-        // "窗口内每次都给模型看一眼",一次可见回复之后的整个窗口里每条
-        // 未点名消息都会进语义评估,限流形同虚设——线上"每句话都接"正是
-        // 这条通道。频率上限是模型成本与话痨的共同护栏,窗口内同样要排队。
+        // 它**不豁免频率**：窗口内每条都进模型，就是线上「每句话都接」。
+        // 接续看的额度是 `decision_rate_limit` 和 `reply_rate_limit` 里更宽的
+        // 那一份，旁听仍用更紧的 `decision_rate_limit`。间隔本身保持正数，
+        // 不回到 0。
         if continuation_active {
-            if !decision_allowance_available(gate, now, &policy) {
+            if !decision_allowance_available(
+                gate,
+                now,
+                &policy,
+                continuation_decision_limit(&policy),
+            ) {
                 return AmbientDecision::ContinuationRateLimited;
-            }
-            let percent = 100.0 * policy.interjection_scale.clamp(0.0, 1.0);
-            if !crate::interjection_modulation::hash_allows(group_id, message_id, percent) {
-                return AmbientDecision::NotSampled {
-                    percent: percent.round() as u32,
-                };
             }
             gate.decision_attempts.push_back(now);
             gate.last_candidate = Some(now);
-            return AmbientDecision::Request {
-                percent: percent.round() as u32,
-            };
+            return AmbientDecision::Request { percent: 100 };
         }
         // 熟人（熟悉度已到阈值、且开启熟人放行）的未点名消息同样确定性
         // 进入语义评估：人对熟人的话更容易接住。这里用独立的限流窗口
@@ -1041,7 +1048,7 @@ impl AmbientAttentionRegistry {
                 remaining_secs: remaining.as_secs(),
             };
         }
-        if !decision_allowance_available(gate, now, &policy) {
+        if !decision_allowance_available(gate, now, &policy, policy.decision_rate_limit) {
             return AmbientDecision::DecisionRateLimited;
         }
 
@@ -1091,10 +1098,17 @@ impl Default for AmbientAttentionRegistry {
 /// 只查询、不消费：真正进入语义评估的那一步才 `push_back`。采样分支必须
 /// 等到概率抽样通过之后再消费，否则一次没抽中的消息会白白吃掉额度；接续
 /// 窗口分支是确定性放行，先查后记紧挨着执行。
+fn continuation_decision_limit(policy: &AmbientAttentionPolicy) -> usize {
+    policy
+        .decision_rate_limit
+        .max(crate::config::get().group_interjection().reply_rate_limit())
+}
+
 fn decision_allowance_available(
     gate: &mut AmbientAttentionGate,
     now: Instant,
     policy: &AmbientAttentionPolicy,
+    limit: usize,
 ) -> bool {
     let rate_window = Duration::from_secs(policy.decision_rate_window_secs);
     while gate
@@ -1104,7 +1118,7 @@ fn decision_allowance_available(
     {
         gate.decision_attempts.pop_front();
     }
-    gate.decision_attempts.len() < policy.decision_rate_limit
+    gate.decision_attempts.len() < limit
 }
 
 /// 群成员关系温度的有界缓存：熟悉度、好感与张力。
@@ -8264,6 +8278,14 @@ mod tests {
 
     #[test]
     fn continuation_window_shares_the_ambient_rate_budget() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|group| {
+            group.set_reply_pacing_for_test(150, 15, 15, 4);
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
         let mut registry = super::AmbientAttentionRegistry::new();
         let policy = super::AmbientAttentionPolicy {
             enabled: true,
@@ -8279,7 +8301,7 @@ mod tests {
             familiar_rate_limit: 6,
             interjection_scale: 1.0,
         };
-        // 先用完采样频率预算(3 次/600s)。
+        // 先用完旁听的决策额度(3 次/600s)。
         assert!(
             registry
                 .should_request(123, 1, "第一条消息", false, false, false, policy)
@@ -8295,20 +8317,104 @@ mod tests {
                 .should_request(123, 3, "第三条消息", false, false, false, policy)
                 .requests()
         );
-        // 接续窗口不豁免频率上限:预算耗尽时,窗口内的接续同样排不上队。
-        // 旧契约在这里返回 true,一次可见回复之后的整个窗口里每条未点名
-        // 消息都会进语义评估,限流形同虚设(线上"每句话都接"的主通道)。
+        // 接续可以再用到可见回复额度那一档（这里是 4），不是旁听的 3。
+        // 再多一条就和旁听一样排不上：窗口内不是无限看模型。
+        assert!(
+            registry
+                .should_request(123, 4, "如果", false, true, false, policy)
+                .requests(),
+            "焦点里还没到可见回复额度时，下一句应该进得去"
+        );
         assert!(
             !registry
-                .should_request(123, 4, "如果", false, true, false, policy)
-                .requests()
+                .should_request(123, 5, "再来一句", false, true, false, policy)
+                .requests(),
+            "额度用完之后，接着说也不再进模型"
         );
         // 窗口外行为不变:冷却/频率限制仍然生效。
         assert!(
             !registry
-                .should_request(123, 5, "第四条消息", false, false, false, policy)
+                .should_request(123, 6, "第四条消息", false, false, false, policy)
                 .requests()
         );
+
+        crate::config::install(previous).expect("应还原配置");
+    }
+
+    /// 她 20 秒前刚说过话：没人点名的插话仍被 150 秒挡住；
+    /// 正在聊的下一句按 15 秒接续档放行。刚说完（间隔还没到）两边都不放。
+    #[test]
+    fn a_recent_reply_blocks_unsolicited_chatter_but_not_an_ongoing_conversation() {
+        let _serial = crate::config::config_test_lock();
+        let previous = crate::config::get();
+        let mut config = previous.clone();
+        config.set_group_interjection_for_test(|group| {
+            group.set_reply_pacing_for_test(150, 15, 15, 10);
+        });
+        crate::config::install(config).expect("应安装测试配置");
+
+        let policy = super::AmbientAttentionPolicy {
+            enabled: true,
+            min_eligible_messages: 1,
+            candidate_cooldown_secs: 0,
+            response_probability_percent: 100,
+            min_message_chars: 2,
+            decision_rate_window_secs: 600,
+            decision_rate_limit: 10,
+            familiar_enabled: false,
+            familiar_rate_window_secs: 600,
+            familiar_rate_limit: 6,
+            interjection_scale: 0.0,
+        };
+        let ongoing = 919_191_i64;
+        let just_spoke = 919_192_i64;
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                crate::model::note_confirmed_reply_age_for_test(
+                    ongoing,
+                    std::time::Duration::from_secs(20),
+                )
+                .await;
+                crate::model::note_confirmed_reply_age_for_test(
+                    just_spoke,
+                    std::time::Duration::from_secs(5),
+                )
+                .await;
+            });
+
+        assert!(
+            !crate::model::group_reply_budget_available_now(ongoing),
+            "20 秒前说过话，未点名的 150 秒还没到"
+        );
+        assert!(
+            crate::model::group_reply_budget_available_for(ongoing, 15),
+            "同一条回复对 15 秒的接续档已经过期"
+        );
+
+        let mut registry = super::AmbientAttentionRegistry::new();
+        assert!(
+            matches!(
+                registry.should_request(ongoing, 1, "没人点名的一句", false, false, false, policy),
+                super::AmbientDecision::BudgetExhausted
+            ),
+            "旁听不该在防刷屏间隔里进模型"
+        );
+        assert!(
+            registry
+                .should_request(ongoing, 2, "接着刚才那句", false, true, false, policy)
+                .requests(),
+            "正在聊的下一句不该被 150 秒墙或张力骰子丢掉"
+        );
+        assert!(
+            matches!(
+                registry.should_request(just_spoke, 3, "刚说完又来", false, true, false, policy),
+                super::AmbientDecision::BudgetExhausted
+            ),
+            "接续间隔还没到时不逐条放行"
+        );
+
+        crate::config::install(previous).expect("应还原配置");
     }
 
     #[test]

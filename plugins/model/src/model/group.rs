@@ -1225,7 +1225,9 @@ pub(crate) async fn group_message_event_after_ingress(
     // 不该因为"21 秒前刚回过别人"就被静默丢掉。
     // 管理员只豁免**等待间隔**（间隔是为了不刷屏，管理员的话是明确指令），
     // `reply_rate_limit` 频率上限对所有人一致——避免"管理员句句都回"。
-    let addressed_gap_secs = paced_group_reply_gap_secs(primary_reply_expected, sender_is_admin);
+    let continuation_turn = continue_conversation && !primary_reply_expected;
+    let addressed_gap_secs =
+        visible_reply_gap_secs(primary_reply_expected, continuation_turn, sender_is_admin);
     // 预留是乐观的（生成之前先占位），所以拿到的 token 要留到回合结束：
     // 这一轮最终没发出可见消息时必须归还，否则名额会继续按间隔挡住别人。
     let paced_reply_pending = primary_reply_expected
@@ -1959,27 +1961,66 @@ fn conversation_active_for_observation(state: &GroupInterjectionState, now: Inst
 /// 入队前快速判断）。这只是咨询,不消耗名额;正在处理中的并发写由
 /// `reserve_group_chat_reply` 原子预留。与写锁竞争时按"还有名额"处理,
 /// 避免把已入队的有效对话误杀。
+///
+/// 未点名、也没有接续窗口的插话走 `reply_gap_secs`。焦点里的下一句要传
+/// 接续档，否则整段对话都坐在防刷屏间隔里面。
 pub(crate) fn group_reply_budget_available_now(group_id: i64) -> bool {
+    let gap_secs = config::get().group_interjection().reply_gap_secs();
+    group_reply_budget_available_for(group_id, gap_secs)
+}
+
+/// 用这一轮真正会等的那一档间隔问预算。频率上限仍是未点名的
+/// `reply_rate_limit`：接续只缩短等待，不另开一份额度。
+pub(crate) fn group_reply_budget_available_for(group_id: i64, gap_secs: u64) -> bool {
     let config = config::get().group_interjection().clone();
     match GROUP_INTERJECTION_STATE.try_lock() {
         Ok(states) => states.get(&group_id).is_none_or(|state| {
-            let now = Instant::now();
-            let rate_window = Duration::from_secs(config.reply_rate_window_secs());
-            let within_window = state
-                .visible_replies
-                .iter()
-                .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
-                .count();
-            if within_window >= config.reply_rate_limit() {
-                return false;
-            }
-            state.visible_replies.back().is_none_or(|last| {
-                now.saturating_duration_since(last.at)
-                    >= Duration::from_secs(config.reply_gap_secs())
-            })
+            visible_reply_budget_open(
+                state,
+                Instant::now(),
+                Duration::from_secs(gap_secs),
+                Duration::from_secs(config.reply_rate_window_secs()),
+                config.reply_rate_limit(),
+            )
         }),
         Err(_) => true,
     }
+}
+
+fn visible_reply_budget_open(
+    state: &GroupInterjectionState,
+    now: Instant,
+    gap: Duration,
+    rate_window: Duration,
+    rate_limit: usize,
+) -> bool {
+    let within_window = state
+        .visible_replies
+        .iter()
+        .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
+        .count();
+    if within_window >= rate_limit {
+        return false;
+    }
+    state
+        .visible_replies
+        .back()
+        .is_none_or(|last| now.saturating_duration_since(last.at) >= gap)
+}
+
+/// 测试夹具：把「她在 `age` 之前发过一条可见回复」写进这个群的账本。
+#[cfg(test)]
+pub(crate) async fn note_confirmed_reply_age_for_test(group_id: i64, age: Duration) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    let state = states.entry(group_id).or_default();
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    state.last_bot_reply = Some(at);
+    state.visible_replies.clear();
+    state.visible_replies.push_back(VisibleReplySlot {
+        at,
+        confirmed: true,
+        addressed: false,
+    });
 }
 
 /// 标记芸汐在本群发出了一条可见消息。Host 回复与 Core 回复都经过
@@ -2281,7 +2322,7 @@ pub(crate) const fn reply_budget_class(addressed: bool, sender_is_admin: bool) -
 ///
 /// 抽成纯函数是因为**排空路径整体要一个 `RuntimeBot` 才跑得起来**（测试里造不出），
 /// 而这中间唯一有判断的就是这里——取哪一档、豁免与否。判据与正常路径同源：
-/// 同一个 [`paced_group_reply_gap_secs`] 与 [`reply_budget_class`]，
+/// 同一个 [`visible_reply_gap_secs`] 与 [`reply_budget_class`]，
 /// 不允许两处各写一套（那正是这条闸当初只在一条路上生效的原因）。
 ///
 /// 返回 `None` = **豁免**（不受闸门约束，也不占名额）。
@@ -2289,13 +2330,14 @@ fn drain_pacing(
     reply_expected: bool,
     sender_is_admin: bool,
     pacing_exempt: bool,
+    continuation: bool,
 ) -> Option<(ReplyBudgetClass, u64)> {
     if pacing_exempt {
         return None;
     }
     Some((
         reply_budget_class(reply_expected, sender_is_admin),
-        paced_group_reply_gap_secs(reply_expected, sender_is_admin),
+        visible_reply_gap_secs(reply_expected, continuation, sender_is_admin),
     ))
 }
 
@@ -2393,20 +2435,27 @@ fn reserve_visible_reply_slot(
     }
 }
 
-/// 群聊可见回复要等的间隔：管理员按 0 秒处理（他的话是明确指令，"刚回过
-/// 别人"不该把它挡在门外），被点名/被引用的消息用更短的点名档，其余用未点名
-/// 的防刷屏档。频率上限 `reply_rate_limit` 对所有人一致——豁免的只是等待。
-fn paced_group_reply_gap_secs(addressed: bool, sender_is_admin: bool) -> u64 {
+/// 群聊可见回复要等的间隔。Core 规划器和 Host 旧路径共用这一档，避免
+/// 「接着说」在一条路上等接续间隔、在另一条路上等满未点名防刷屏间隔。
+///
+/// 管理员按 0 秒。点名优先于接续。都不是时用未点名的 `reply_gap_secs`。
+pub(crate) fn visible_reply_gap_secs(
+    addressed: bool,
+    continuation: bool,
+    sender_is_admin: bool,
+) -> u64 {
     if sender_is_admin {
         return 0;
     }
     let config = config::get();
     let group = config.group_interjection();
     if addressed {
-        group.effective_addressed_reply_gap_secs()
-    } else {
-        group.reply_gap_secs()
+        return group.effective_addressed_reply_gap_secs();
     }
+    if continuation {
+        return group.effective_continuation_reply_gap_secs();
+    }
+    group.reply_gap_secs()
 }
 
 async fn observe_group_conversation(
@@ -2698,7 +2747,7 @@ async fn drain_pending_window_messages_with(
                 // 于是积压释放时可以连着刷屏，而台账 §9.89 正是拿这道闸论证
                 // 「补交不可能导致同一分钟答两遍」——它在这条路上根本不生效。
                 //
-                // 判据与正常路径同源（同一个 `paced_group_reply_gap_secs` /
+                // 判据与正常路径同源（同一个 `visible_reply_gap_secs` /
                 // `reply_budget_class`），只是输入来自队列项。
                 let sender_is_admin = crate::model::utils::is_main_admin(&bot, pending.user_id);
                 let advert_vision = !pending.vision_images.is_empty();
@@ -2708,20 +2757,24 @@ async fn drain_pending_window_messages_with(
                 let pacing_exempt = advert_vision
                     || sticker_teaching
                     || matches!(pending.message.trim(), "#禁言" | "#结束禁言");
-                let (budget_ok, reply_slot) =
-                    match drain_pacing(pending.reply_expected, sender_is_admin, pacing_exempt) {
-                        // 豁免：不受闸门约束，也不占名额。
-                        None => (true, None),
-                        Some((class, gap_secs)) => {
-                            match reserve_group_chat_reply_slot(group_id, gap_secs, class).await {
-                                Some(at) => (true, Some(at)),
-                                // **被拒就降级成观察**（用户 2026-09-25 定）：这一条不再生成
-                                // 可见回复，但仍然走完回合记账与 waiting_room 打点——
-                                // 不是静默丢弃，下面那行日志说得清是哪一条、被什么挡下。
-                                None => (false, None),
-                            }
+                let (budget_ok, reply_slot) = match drain_pacing(
+                    pending.reply_expected,
+                    sender_is_admin,
+                    pacing_exempt,
+                    false,
+                ) {
+                    // 豁免：不受闸门约束，也不占名额。
+                    None => (true, None),
+                    Some((class, gap_secs)) => {
+                        match reserve_group_chat_reply_slot(group_id, gap_secs, class).await {
+                            Some(at) => (true, Some(at)),
+                            // **被拒就降级成观察**（用户 2026-09-25 定）：这一条不再生成
+                            // 可见回复，但仍然走完回合记账与 waiting_room 打点——
+                            // 不是静默丢弃，下面那行日志说得清是哪一条、被什么挡下。
+                            None => (false, None),
                         }
-                    };
+                    }
+                };
                 let replied = if !budget_ok {
                     println!(
                         "[INFO] 群聊排队消息被群节奏闸挡下，本轮只作观察 (群组: {}, 发送者: {})",
@@ -3335,11 +3388,11 @@ mod tests {
         group_conversation_focus_state_now, group_conversation_focus_user_now, group_cooling_gate,
         group_erasure_receipt_destination, group_pause_acknowledgement, group_pause_command,
         interjection_sampling_vetoed, message_at_self, normalized_sender_name,
-        note_group_conversation_focus, paced_group_reply_gap_secs, pending_window_group_ids,
-        prune_decision_attempts, queue_pending_window_message, record_group_quoted_experience,
-        release_unconfirmed_slot, reply_budget_class, reserve_interjection_decision,
-        reserve_visible_reply_slot, suppress_direct_trigger, take_pending_window_turn,
-        text_mentions_bot, with_structured_bot_mention_context,
+        note_group_conversation_focus, pending_window_group_ids, prune_decision_attempts,
+        queue_pending_window_message, record_group_quoted_experience, release_unconfirmed_slot,
+        reply_budget_class, reserve_interjection_decision, reserve_visible_reply_slot,
+        suppress_direct_trigger, take_pending_window_turn, text_mentions_bot,
+        visible_reply_gap_secs, with_structured_bot_mention_context,
     };
     use crate::group_cooling::{
         GROUP_COOLING_SKIP_THRESHOLD, GroupCoolingVerdict, group_cooling_verdict,
@@ -4557,15 +4610,25 @@ mod tests {
     #[test]
     fn admins_skip_the_reply_gap_but_keep_everyone_elses_waiting() {
         let group = crate::config::get().group_interjection().clone();
-        assert_eq!(paced_group_reply_gap_secs(true, true), 0);
-        assert_eq!(paced_group_reply_gap_secs(false, true), 0);
+        assert_eq!(visible_reply_gap_secs(true, false, true), 0);
+        assert_eq!(visible_reply_gap_secs(false, false, true), 0);
         assert_eq!(
-            paced_group_reply_gap_secs(true, false),
+            visible_reply_gap_secs(true, false, false),
             group.effective_addressed_reply_gap_secs()
         );
         assert_eq!(
-            paced_group_reply_gap_secs(false, false),
+            visible_reply_gap_secs(false, false, false),
             group.reply_gap_secs()
+        );
+        assert_eq!(
+            visible_reply_gap_secs(false, true, false),
+            group.effective_continuation_reply_gap_secs(),
+            "焦点里接着说走接续档，不吃未点名的防刷屏间隔"
+        );
+        assert_eq!(
+            visible_reply_gap_secs(true, true, false),
+            group.effective_addressed_reply_gap_secs(),
+            "又点名又在焦点里时，点名档优先"
         );
         // 豁免只影响间隔：频率上限仍是同一份配置，没有被"管理员"这条通道绕过。
         assert!(group.reply_rate_limit() > 0);
@@ -5009,20 +5072,20 @@ mod tests {
     /// ① `pacing_exempt` 那一支删掉（豁免也进闸）⇒ 第一段红；
     /// ② 把 `reply_budget_class` 的 `reply_expected` 写死成 `false`（点名也按普通档）
     ///    ⇒ 第二段红；
-    /// ③ 把 `paced_group_reply_gap_secs` 的 `sender_is_admin` 写死成 `false`
-    ///    ⇒ 第三段红。
+    /// ③ 把 `visible_reply_gap_secs` 的 `sender_is_admin` 写死成 `false`
+    ///    ⇒ 第三段红；接续档被写成未点名间隔 ⇒ 接续那一段红。
     #[test]
     fn drain_pacing_picks_the_same_class_and_gap_as_the_normal_path() {
         // 一段：豁免（显式识图 / 表情教学 / 禁言命令）⇒ 不受闸门约束。
         assert_eq!(
-            drain_pacing(true, true, true),
+            drain_pacing(true, true, true, false),
             None,
             "豁免的回合不进闸门：它既不预留、也不占名额"
         );
 
         // 二段：被点名 vs 普通接话 ⇒ 两档额度、两个间隔。
-        let addressed = drain_pacing(true, false, false).expect("被点名的要过闸");
-        let ambient = drain_pacing(false, false, false).expect("普通接话也要过闸");
+        let addressed = drain_pacing(true, false, false, false).expect("被点名的要过闸");
+        let ambient = drain_pacing(false, false, false, false).expect("普通接话也要过闸");
         assert_eq!(addressed.0, ReplyBudgetClass::Addressed);
         assert_eq!(ambient.0, ReplyBudgetClass::Ambient);
         assert!(
@@ -5035,7 +5098,14 @@ mod tests {
 
         // 三段：管理员只豁免**等待间隔**，额度档位照旧走点名档
         // （`reply_rate_limit` 频率上限对所有人一致——避免"管理员句句都回"）。
-        let admin = drain_pacing(true, true, false).expect("管理员也要过闸");
+        let admin = drain_pacing(true, true, false, false).expect("管理员也要过闸");
+        let continuation = drain_pacing(false, false, false, true).expect("接续也要过闸");
+        assert_eq!(
+            continuation.1,
+            crate::config::get()
+                .group_interjection()
+                .effective_continuation_reply_gap_secs()
+        );
         assert_eq!(admin.1, 0, "管理员的等待间隔为 0");
         assert_eq!(
             admin.0,

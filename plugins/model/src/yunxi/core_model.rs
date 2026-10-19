@@ -6564,11 +6564,9 @@ fn reply_looks_complete(text: &str) -> bool {
 /// Whether a visible reply has earned one automatic follow-up turn.
 ///
 /// A 一问一答 conversation stays 一问一答 because the host never answers
-/// again on its own. This is the narrow, trusted place that grants exactly one
-/// more beat, and it takes **both** halves: the reply must read as finished
-/// (`reply_looks_complete`) *and* it must ask something. The host reacts to its
-/// own delivery instead of hoping the model remembers to emit a directive. The
-/// idle window, the per-inbound turn ceiling, and a fresh inbound all still
+/// again on its own. This grants one more beat when the reply reads as finished
+/// (`reply_looks_complete`) and is short. A question mark is not required.
+/// The idle window, the per-inbound turn ceiling, and a fresh inbound all still
 /// bound it.
 ///
 /// 这里没有"留了话头也算"这一档：`reply_looks_complete` 判的是**结尾有没有
@@ -6601,10 +6599,9 @@ fn visible_reply_invites_continuation(kind: ConversationKind, bubbles: &[String]
         // `autonomous_conversation_idle_secs`（生产 30 秒）**没人说话**才兑现；
         // 兑现时那轮的指令本来就写着"确实没有真实下一句，或现在更适合等对方回应时
         // 保持空白"——所以"要不要说"仍由她判断，这里只负责"给她一次机会"。
-        ConversationKind::Direct => true,
-        // 群聊保持原判据：群里的第二拍要跟节奏预算抢时间，只有"她确实留了话头"
-        // （问句或"吧/吗/呢"这类收尾）才值得占那一拍。
-        ConversationKind::Group => reply_asks_something(&joined),
+        // 私聊和群聊一样：一句说完整就够。问号和「吗 / 呢 / 吧」是标点，
+        // 不是她想不想补一句。群里这一拍的数量和间隔另有上限，不靠句尾门票。
+        ConversationKind::Direct | ConversationKind::Group => true,
         ConversationKind::System => false,
     }
 }
@@ -6614,12 +6611,12 @@ fn visible_reply_invites_continuation(kind: ConversationKind, bubbles: &[String]
 /// 群聊原先是明确排除的（旧注释：群聊的节奏预算已经管住了回合，未经请求的
 /// 第二拍正是限流要防的）。现在放开，但把当年的顾虑逐条堵上，而不是拆掉：
 ///
-/// - 判据与私聊同源：回复短、完整、且确实留了话头；
+/// - 判据与私聊同源：回复短而且完整，不要求句尾是问句；
 /// - 群里任何人再说话都会取消这条待续（`observe_ambient_group`），所以只有
 ///   "她说完之后群里真的安静了"才会兑现，热闹的群天然不触发；
-/// - 兑现时刻不早于同群两次可见回复的最小间隔——`autonomy_policy` 把群聊的
-///   autonomous cooldown 抬到 `reply_gap_secs`，第二拍不可能插进防刷屏窗口；
-/// - 每个入站回合的自主回合上限（`autonomous_conversation_max_turns`）照旧。
+/// - 兑现时刻不早于接续间隔——`autonomy_policy` 把群聊 cooldown 抬到
+///   `continuation_reply_gap_secs`，不抬到未点名的防刷屏间隔；
+/// - 群自主回合上限（`autonomous_conversation_group_max_turns`）另计，生产是 1。
 fn visible_turn_continuation(
     input: &PlannerInput,
     bubbles: &[String],
@@ -7127,31 +7124,47 @@ fn explicitly_addressed_group_message(message: &yunxi_core::MessageReceivedEvent
 /// 接续档默认是 0（"在同一个对话里接着说"不受"不要每句都回"约束），总闸仍
 /// 由 `reply_rate_limit` 与焦点本身把守；配置可以给它一个正的下限。
 fn group_reply_gap_secs_for(message: &yunxi_core::MessageReceivedEvent) -> u64 {
-    let config = config::get();
-    let group = config.group_interjection();
-    if explicitly_addressed_group_message(message) {
-        return group.effective_addressed_reply_gap_secs();
-    }
-    if message.conversation_kind == ConversationKind::Group && message.continuation_to_agent {
-        return group.effective_continuation_reply_gap_secs();
-    }
-    group.reply_gap_secs()
+    let addressed = explicitly_addressed_group_message(message);
+    crate::model::visible_reply_gap_secs(
+        addressed,
+        message.conversation_kind == ConversationKind::Group
+            && message.continuation_to_agent
+            && !addressed,
+        false,
+    )
 }
 
-/// 点名消息被回复间隔挡下时，最多等多久再答。
-///
-/// 只等"还差一点"的情况：点名档是 20 秒，所以 25 秒足够覆盖它加一点余量；
-/// 撞频率上限（10 条/10 分钟）时等待没有意义，差额比这更大时也不值得让这一轮
-/// 一直挂着——那两种维持原来的静默。
-const CORE_ADDRESSED_GAP_MAX_WAIT_MS: u64 = 25_000;
 /// 等到点后多睡一点再重试，避免刚好卡在边界上又被拒一次。
 const CORE_ADDRESSED_GAP_RETRY_SLACK_MS: u64 = 250;
 
-/// 点名被间隔挡下时该等多久（毫秒）；不值得等就返回 `None`。
+/// 点名或接续只差间隔时可以在规划器里等到点。旁听的防刷屏间隔太长，
+/// 不等；管理员间隔是 0，也不等。
+fn group_reply_may_wait_out_gap(
+    addressed: bool,
+    continuation: bool,
+    sender_is_admin: bool,
+) -> bool {
+    !sender_is_admin && (addressed || continuation)
+}
+
+/// 账本上要能分清「晚一点再答」和「频率满了，这句不说」。
+/// 旁听被防刷屏间隔挡住、又不在这里等的，仍是 `silent`。
+fn paced_group_reply_action(will_wait: bool, rate_window_full: bool) -> &'static str {
+    if will_wait {
+        "answer_after_gap"
+    } else if rate_window_full {
+        "rate_limited"
+    } else {
+        "silent"
+    }
+}
+
+/// 点名或接续被间隔挡下时该等多久（毫秒）；频率额度用完就返回 `None`。
 ///
-/// 线上 2026-09-14 20:44：不忻 @ 她时只差 9.5 秒没到点名档，那条消息就静默
-/// 消失了——他连着 @ 了四次，最后以为被拉黑。点名是对她说的请求，"等间隔过去
-/// 再答"永远好过"当没看见"。
+/// `max_wait_ms` 是这一档间隔本身（秒换算成毫秒），不是一个更短的硬顶。
+/// 以前这里写死 25 秒，注释还写着「点名档是 20 秒」；生产点名档是 60 秒时，
+/// 剩余 42 秒的 `@` / 引用会被直接丢掉。Mind 已经判过要回的话，只差间隔就
+/// 等到点再答。频率窗口是分钟级的，等几秒也换不来额度，那种仍然不说。
 fn addressed_gap_wait_ms(
     snapshot: &crate::model::GroupReplyBudgetSnapshot,
     max_wait_ms: u64,
@@ -7161,6 +7174,67 @@ fn addressed_gap_wait_ms(
     }
     let remaining = snapshot.gap_remaining_ms?;
     (remaining > 0 && remaining <= max_wait_ms).then_some(remaining)
+}
+
+/// 这条是不是「普通点名文本」：可以在路由和识图之前把回复间隔等掉。
+///
+/// 带图、用户明确要发好几条、管理员指令都不在这里等。它们要么豁免节奏，
+/// 要么要先知道豁免再决定，不能为了省一次查询把请求提前丢掉。
+fn addressed_text_can_wait_before_context(
+    message: &yunxi_core::MessageReceivedEvent,
+    sender_is_admin: bool,
+) -> bool {
+    explicitly_addressed_group_message(message)
+        && !sender_is_admin
+        && !message
+            .content
+            .attachments()
+            .iter()
+            .any(|attachment| attachment.kind() == AttachmentKind::Image)
+        && requested_message_count(message.content.as_text()).is_none()
+}
+
+/// 点名文本回合如果只差间隔，先等完再去做路由和识图。
+///
+/// 返回 `true` 表示已经等过。调用方要再确认租约仍是这一轮。
+/// 频率额度用完不在这里拒绝，免得把还没识别出来的工具请求提前丢掉。
+async fn wait_out_addressed_text_gap_before_context(
+    input: &PlannerInput,
+    sender_is_admin: bool,
+    group_id: i64,
+) -> bool {
+    let WorldEventKind::MessageReceived(message) = input.event.kind() else {
+        return false;
+    };
+    if !addressed_text_can_wait_before_context(message, sender_is_admin) {
+        return false;
+    }
+    let gap_secs = group_reply_gap_secs_for(message);
+    let snapshot = crate::model::group_reply_budget_snapshot(
+        group_id,
+        gap_secs,
+        crate::model::reply_budget_class(true, false),
+    )
+    .await;
+    let Some(wait_ms) = addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)) else {
+        return false;
+    };
+    kovi::log::info!(
+        "Yunxi Core addressed reply deferred before context: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=answer_after_gap",
+        input.event.id(),
+        message.message_id,
+        message.conversation_id,
+        group_id,
+        gap_secs,
+        wait_ms,
+        snapshot.replies_in_window,
+        snapshot.rate_limit,
+    );
+    kovi::tokio::time::sleep(std::time::Duration::from_millis(
+        wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
+    ))
+    .await;
+    true
 }
 
 /// 结合发言者身份给出这一轮的间隔：管理员是明确指令的发出者，间隔不该把他
@@ -7736,6 +7810,23 @@ impl ModelBackend for KoviModelBackend {
                 }
                 None => None,
             };
+            // 只差间隔的点名文本：先等，再付路由和后面的识图。频率拒绝仍留在
+            // 后面对工具豁免知情的那一次占位上。
+            if let Some(admission) = incoming_admission
+                && let ReplyScope::Group(group_id) = admission.ticket.scope()
+                && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
+                    .await
+                && !is_current(admission.ticket).await
+            {
+                kovi::log::info!(
+                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                );
+                crate::model::finish(admission.ticket).await;
+                return Ok(DecisionPlan::silent());
+            }
             let context = match self.context(input).await {
                 PersistentRouteLookup::Found(context) => context,
                 PersistentRouteLookup::AuthoritativeMiss => {
@@ -8374,6 +8465,7 @@ impl ModelBackend for KoviModelBackend {
                 && !requested_tool_turn
             {
                 let addressed = explicitly_addressed_group_message(group_message);
+                let continuation_turn = group_message.continuation_to_agent && !addressed;
                 let gap_secs = group_reply_gap_secs_for_sender(group_message, sender_is_admin);
                 // 管理员点名走额度豁免档（间隔已被上一步按 0 秒处理）。
                 let budget_class = crate::model::reply_budget_class(addressed, sender_is_admin);
@@ -8388,30 +8480,49 @@ impl ModelBackend for KoviModelBackend {
                             budget_class,
                         )
                         .await;
-                        // 点名她、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
+                        // 点名或接续、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
+                        // 旁听的防刷屏间隔不在这里空等。
                         // 线上 2026-09-14 20:44 就是这么丢掉一条 @ 的——只差 9.5 秒，
                         // 他连 @ 四次都没人理，最后以为被拉黑。
-                        let wait_ms = addressed
-                            .then(|| {
-                                addressed_gap_wait_ms(&snapshot, CORE_ADDRESSED_GAP_MAX_WAIT_MS)
-                            })
-                            .flatten();
+                        let wait_ms = group_reply_may_wait_out_gap(
+                            addressed,
+                            continuation_turn,
+                            sender_is_admin,
+                        )
+                        .then(|| addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)))
+                        .flatten();
                         if let Some(wait_ms) = wait_ms {
+                            let action = paced_group_reply_action(true, false);
                             kovi::log::info!(
-                                "Yunxi Core addressed reply deferred: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
+                                "Yunxi Core group reply deferred: event_id={} message_id={} conversation_id={} group_id={} addressed={} continuation={} gap_secs={} wait_ms={} replies_in_window={}/{} action={}",
                                 input.event.id(),
                                 message_id_for_log(input),
                                 conversation_id_for_log(input),
                                 group_id,
+                                addressed,
+                                continuation_turn,
                                 gap_secs,
                                 wait_ms,
                                 snapshot.replies_in_window,
                                 snapshot.rate_limit,
+                                action,
                             );
                             kovi::tokio::time::sleep(std::time::Duration::from_millis(
                                 wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
                             ))
                             .await;
+                            // 等的这段里可能来了更新的消息。租约已经不是这一轮时，
+                            // 不要再占位、也不要接着生成——那会答到已经过去的话上。
+                            if !is_current(ticket).await {
+                                kovi::log::info!(
+                                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
+                                    input.event.id(),
+                                    message_id_for_log(input),
+                                    conversation_id_for_log(input),
+                                );
+                                crate::model::finish(ticket).await;
+                                return Ok(DecisionPlan::silent());
+                            }
                             group_reply_slot = crate::model::reserve_group_chat_reply_slot(
                                 group_id,
                                 gap_secs,
@@ -8421,12 +8532,16 @@ impl ModelBackend for KoviModelBackend {
                         }
                         if group_reply_slot.is_none() {
                             // 等过之后仍被拒（这段里别人又发了消息，或本来就是撞了
-                            // 频率上限）：维持原来的静默，并留下可对账的日志。
+                            // 频率上限）：维持静默。频率满了和「她选择不说」分开记。
                             let gap_remaining_ms = snapshot
                                 .gap_remaining_ms
                                 .map_or_else(|| "none".to_owned(), |ms| ms.to_string());
+                            let action = paced_group_reply_action(
+                                false,
+                                snapshot.replies_in_window >= snapshot.rate_limit,
+                            );
                             kovi::log::info!(
-                                "Yunxi Core group reply paced: event_id={} message_id={} conversation_id={} group_id={} addressed={} gap_secs={} gap_remaining_ms={} replies_in_window={}/{} action=silent",
+                                "Yunxi Core group reply paced: event_id={} message_id={} conversation_id={} group_id={} addressed={} gap_secs={} gap_remaining_ms={} replies_in_window={}/{} action={}",
                                 input.event.id(),
                                 message_id_for_log(input),
                                 conversation_id_for_log(input),
@@ -8436,6 +8551,7 @@ impl ModelBackend for KoviModelBackend {
                                 gap_remaining_ms,
                                 snapshot.replies_in_window,
                                 snapshot.rate_limit,
+                                action,
                             );
                             crate::model::finish(ticket).await;
                             return Ok(DecisionPlan::silent());
@@ -8443,17 +8559,18 @@ impl ModelBackend for KoviModelBackend {
                     }
                 }
             }
-            // 群聊的自主第二拍（答完再补一句）也是可见回复，走同一个预算：
-            // 不占这一格的话，它可以插进"两次可见回复至少隔 reply_gap_secs"
-            // 的间隔里，防刷屏的账本就不完整了。兑现时刻已由 autonomy_policy
-            // 抬到间隔之后，正常情况下这里必定通过；被拒（频率上限已满等）时
+            // 群聊的自主第二拍（答完再补一句）也是可见回复，走接续间隔和
+            // 未点名额度：短停顿和「过两分钟插一句」不是同一只表，频率上限仍共用。
+            // 兑现时刻已由 autonomy_policy 抬到接续间隔之后；被拒（频率上限已满等）时
             // 保持沉默，并把 directive 记为 Continue 让它在下一个 cooldown
-            // 之后重试——真正的上限仍是每回合的自主回合数。
+            // 之后重试——真正的上限仍是群自主回合数。
             if message.is_none()
                 && is_autonomous_conversation_tick(input)
                 && let QqConversation::Group { group_id } = conversation
             {
-                let gap_secs = config::get().group_interjection().reply_gap_secs();
+                let gap_secs = config::get()
+                    .group_interjection()
+                    .effective_continuation_reply_gap_secs();
                 match crate::model::reserve_group_chat_reply_slot(
                     group_id,
                     gap_secs,
@@ -11078,14 +11195,14 @@ mod tests {
     use super::tool_access;
     use super::{
         BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,
-        CORE_ADDRESSED_GAP_MAX_WAIT_MS, CORE_AMBIENT_TURN_INSTRUCTION,
-        CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
-        CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION,
-        CORE_DIRECT_CONTINUATION_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
-        CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION, CORE_EPISODE_CONTEXT_PREFIX,
-        CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT, CORE_EXPRESSION_PROPOSAL_INSTRUCTION,
-        CORE_FEELING_CONTEXT_PREFIX, CORE_GROUP_CONTINUATION_INSTRUCTION,
-        CORE_GROUP_HISTORY_INSTRUCTION, CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
+        CORE_AMBIENT_TURN_INSTRUCTION, CORE_AUTONOMOUS_INTENT_PROTOCOL,
+        CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION, CORE_BUBBLE_MARKER,
+        CORE_CONTINUATION_TURN_INSTRUCTION, CORE_DIRECT_CONTINUATION_INSTRUCTION,
+        CORE_DIRECT_HISTORY_INSTRUCTION, CORE_DIRECT_HISTORY_PREFIX, CORE_DIRECT_TONE_INSTRUCTION,
+        CORE_EPISODE_CONTEXT_PREFIX, CORE_EXPLICIT_BATCH_REPAIR_TIMEOUT,
+        CORE_EXPRESSION_PROPOSAL_INSTRUCTION, CORE_FEELING_CONTEXT_PREFIX,
+        CORE_GROUP_CONTINUATION_INSTRUCTION, CORE_GROUP_HISTORY_INSTRUCTION,
+        CORE_GROUP_HISTORY_PREFIX, CORE_GROUP_WINDOW_HARD_MESSAGES,
         CORE_GROUP_WINDOW_KEEP_MESSAGES, CORE_MEMORY_CONTEXT_PREFIX,
         CORE_MEMORY_IDENTITY_INSTRUCTION, CORE_MIND_CANDIDATES_INSTRUCTION,
         CORE_OPEN_THREAD_CONTEXT_PREFIX, CORE_OWN_PROMISE_CONTEXT_PREFIX,
@@ -11101,17 +11218,18 @@ mod tests {
         MessageUnderstanding, MindCandidates, PersistentRouteLookup, QqConversation,
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
-        active_mind_no_output_plan, addressed_gap_wait_ms, affect_tone_guidance,
-        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
-        autonomous_conversation_prompt, autonomous_conversation_protocol,
+        active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
+        affect_tone_guidance, ambient_group_interjection_veto, assemble_core_messages,
+        autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity,
         constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,
         core_message_prompt, core_plain_turn_instruction, core_plan_has_visible_text,
         core_reply_bubbles_with_max, core_tool_allowance, core_tool_follow_up_instruction,
         core_tool_protocol_diagnostic, core_working_memory_instruction, goal_cancel_tool_spec,
-        goal_start_tool_spec, likely_requires_controlled_tool, native_calls_to_core_intents,
-        take_goal_state_updates, take_task_declaration, task_declare_tool_spec,
+        goal_start_tool_spec, group_reply_may_wait_out_gap, likely_requires_controlled_tool,
+        native_calls_to_core_intents, paced_group_reply_action, take_goal_state_updates,
+        take_task_declaration, task_declare_tool_spec,
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
@@ -12055,10 +12173,12 @@ mod tests {
     /// 管理员豁免的是"等待间隔"，不是频率上限：线上 2026-09-14 16:18 管理员
     /// 那条点名指令被 20 秒间隔静默丢掉（只差 110 毫秒），所以管理员发言一律
     /// 按 0 秒间隔放行；总额度仍由 `reply_rate_limit` 把守。
-    /// 点名被回复间隔挡下时："还差一点"就等，撞频率上限或差太多就不等。
-    /// 线上 2026-09-14 20:44 那条 @ 只差 9.5 秒，被静默丢掉了。
+    /// 点名已经决定要回时，间隔没走完不能把话丢掉。
+    ///
+    /// 用户看到的是：有人 `@` 或引用她，她晚一点会答，而不是这句消失。
+    /// 频率额度用完仍然不说——等不到新的名额。已经到点就不必再等。
     #[test]
-    fn addressed_gap_wait_only_covers_small_gaps() {
+    fn an_addressed_reply_inside_the_gap_waits_out_the_gap_instead_of_vanishing() {
         let snapshot = |gap_remaining_ms: Option<u64>, replies_in_window: usize| {
             crate::model::GroupReplyBudgetSnapshot {
                 gap_remaining_ms,
@@ -12066,26 +12186,91 @@ mod tests {
                 rate_limit: 10,
             }
         };
-        const MAX: u64 = CORE_ADDRESSED_GAP_MAX_WAIT_MS;
-
+        // 生产点名档 60 秒时，剩余 42 秒正是原先被 25 秒硬顶丢掉的那一档。
+        let gap_ms = 60_u64 * 1_000;
         assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(9_497), 4), MAX),
+            addressed_gap_wait_ms(&snapshot(Some(42_000), 4), gap_ms),
+            Some(42_000),
+            "只差间隔时她应该等到点再答"
+        );
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(gap_ms), 4), gap_ms),
+            Some(gap_ms)
+        );
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(9_497), 4), gap_ms),
             Some(9_497)
         );
+        // 比这一档间隔还长的剩余时间不是这只钟能解释的，不要无限等。
         assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(MAX), 4), MAX),
-            Some(MAX)
-        );
-        // 差得太多：让这一轮挂那么久没有意义。
-        assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(MAX + 1), 4), MAX),
+            addressed_gap_wait_ms(&snapshot(Some(gap_ms + 1), 4), gap_ms),
             None
         );
-        // 撞频率上限：等几秒也换不来额度（窗口是分钟级）。
-        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(500), 10), MAX), None);
-        // 已经到点、或读不到间隔：不必等。
-        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), MAX), None);
-        assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), MAX), None);
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(42_000), 10), gap_ms),
+            None,
+            "频率额度用完时等到点也说不了"
+        );
+        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), gap_ms), None);
+        assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), gap_ms), None);
+    }
+
+    /// 接续只差短间隔时同样等到点。旁听不等那只很长的防刷屏表，
+    /// 管理员也不在这里空等。
+    #[test]
+    fn a_continuation_inside_its_gap_waits_and_unsolicited_chatter_does_not() {
+        assert!(group_reply_may_wait_out_gap(true, false, false));
+        assert!(
+            group_reply_may_wait_out_gap(false, true, false),
+            "焦点里接着说，只差接续间隔时应该等到点再答"
+        );
+        assert!(
+            !group_reply_may_wait_out_gap(false, false, false),
+            "没人点名的插话不在规划器里空等防刷屏间隔"
+        );
+        assert!(!group_reply_may_wait_out_gap(true, false, true));
+        assert!(!group_reply_may_wait_out_gap(false, true, true));
+    }
+
+    /// 只差间隔时账本写「等到点再答」。频率窗口满了才写限流。
+    /// 旁听被长间隔挡住、这一轮不改期的，仍然是沉默。
+    #[test]
+    fn a_delayed_reply_is_logged_as_rescheduled_and_a_full_window_is_not() {
+        assert_eq!(paced_group_reply_action(true, false), "answer_after_gap");
+        assert_eq!(paced_group_reply_action(false, true), "rate_limited");
+        assert_eq!(
+            paced_group_reply_action(false, false),
+            "silent",
+            "没改期、也不是频率满了，才是这一轮不说"
+        );
+        assert_eq!(
+            paced_group_reply_action(true, true),
+            "answer_after_gap",
+            "已经决定等到点再答时，不以频率理由覆盖"
+        );
+    }
+
+    /// 普通点名文本先把间隔等掉，再去做路由和识图。
+    /// 管理员、没点名的旁听、以及「发 N 条」这种明确条数请求不走这条提前等待。
+    #[test]
+    fn plain_addressed_text_waits_before_context_but_exemptions_do_not() {
+        let addressed = group_message_input(true);
+        let WorldEventKind::MessageReceived(message) = addressed.event.kind() else {
+            panic!("fixture");
+        };
+        assert!(
+            addressed_text_can_wait_before_context(message, false),
+            "普通点名文本应在上下文之前等间隔"
+        );
+        assert!(
+            !addressed_text_can_wait_before_context(message, true),
+            "管理员指令不应被提前的间隔等待挡住"
+        );
+        let ambient = group_message_input(false);
+        let WorldEventKind::MessageReceived(ambient) = ambient.event.kind() else {
+            panic!("fixture");
+        };
+        assert!(!addressed_text_can_wait_before_context(ambient, false));
     }
 
     #[test]
@@ -15001,28 +15186,22 @@ mod tests {
         let bubbles = |text: &str| vec![text.to_owned()];
         let direct = ConversationKind::Direct;
         let group = ConversationKind::Group;
-        // 私聊：一句**说完整**的回复就够——问句当然算，陈述也算（2026-09-27 改口径）。
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("你今晚还加班吗？")
-        ));
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("那你早点睡吧")
-        ));
-        assert!(visible_reply_invites_continuation(
-            direct,
-            &bubbles("今天降温了，记得多穿点。")
-        ));
-        // 群聊保持旧判据：没有留话头的陈述不给第二拍。
-        assert!(visible_reply_invites_continuation(
-            group,
-            &bubbles("你今晚还加班吗？")
-        ));
-        assert!(!visible_reply_invites_continuation(
-            group,
-            &bubbles("今天降温了，记得多穿点。")
-        ));
+        // 私聊和群聊：一句**说完整**的回复就够——问句当然算，陈述也算。
+        // 群里不再用问号当第二拍的门票。
+        for kind in [direct, group] {
+            assert!(visible_reply_invites_continuation(
+                kind,
+                &bubbles("你今晚还加班吗？")
+            ));
+            assert!(visible_reply_invites_continuation(
+                kind,
+                &bubbles("那你早点睡吧")
+            ));
+            assert!(
+                visible_reply_invites_continuation(kind, &bubbles("今天降温了，记得多穿点。")),
+                "说完整的陈述也应该能补一句"
+            );
+        }
         // 两种会话都不接受：空、纯空白、没写完、被输出预算掐断、太长。
         for kind in [direct, group] {
             assert!(!visible_reply_invites_continuation(kind, &[]));
@@ -15057,11 +15236,14 @@ mod tests {
         // 长回复把自己的意思说完了，不该再补一拍。
         let long = vec![format!("{}你周末有什么打算？", "嗯".repeat(200))];
         assert_eq!(visible_turn_continuation(&group, &long), None);
-        // 完整的陈述句同样不登记：等她说完就该等对方开口。
+        // 完整的陈述句也可以补一句。没写完、太长的仍然不登记。
         let statement = vec!["今天降温了，记得多穿点。".to_owned()];
-        assert_eq!(visible_turn_continuation(&group, &statement), None);
+        assert_eq!(
+            visible_turn_continuation(&group, &statement),
+            Some(ConversationTurnDirective::Continue)
+        );
 
-        // 私聊行为不变（短、完整、留话头 → 补一句）。
+        // 私聊同样是短且完整就给一次机会。
         let direct = message_input(PersonId::new(), true);
         assert_eq!(
             visible_turn_continuation(&direct, &bubbles),

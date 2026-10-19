@@ -1194,18 +1194,14 @@ mod tests {
         );
     }
 
-    /// **发布出去的群聊节奏必须仍然是"收着"的。**
+    /// **发布出去的群聊节奏必须仍然是"收着"的，而且三只表不能套反。**
     ///
-    /// 2026-09-27 用户口径：群里她"每条都接"，主动开口要明显收（活跃时段大约每
-    /// 2~3 分钟最多 1 条）。这条判据把当时定下的四个不变量钉在**仓库里那两份配置**
-    /// 上：接续要有最小间隔、焦点窗口不许超过"她下次能开口"的等待、未点名主动开口
-    /// 的下限不许低于两分钟、延后晋升不许回到 `all`（那一档等于把已经决定不接的
-    /// 消息从后面补回 Core，线上 5.4 天补了 84 次）。
+    /// 未点名插话仍至少两分钟一条、概率不超过 15%、延后晋升不是 `all`。
+    /// 接续间隔是正数（0 会逐条接），并且短于焦点寿命和接续窗口，否则
+    /// 「正在跟这个人说话」的整段时间都坐在「还不许开口」里面。
+    /// 点名是短停顿，不是一分钟冷却。
     ///
-    /// 为什么值得一条测试：这四项都是**数值**，任何一个被改回宽松值都不会让编译或
-    /// 别的用例变红，而线上表现要到下一次读数才看得出来（"每条都接"就是这么来的）。
-    ///
-    /// 变异：把 `bot.conf.toml` 的 `continuation_reply_gap_secs` 改回 0 ⇒ 这条红。
+    /// 变异：把 `continuation_reply_gap_secs` 改回 0，或改得 ≥ 焦点寿命 ⇒ 这条红。
     #[test]
     fn shipped_group_pacing_keeps_unsolicited_replies_rationed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1224,10 +1220,20 @@ mod tests {
             group
                 .validate()
                 .unwrap_or_else(|error| panic!("{name} 的群聊节奏配置自身不合法：{error}"));
+            let continuation_gap = group.effective_continuation_reply_gap_secs();
             assert!(
-                group.effective_continuation_reply_gap_secs() >= 120,
-                "{name}: 接续回复的最小间隔被放回 {0} 秒——它是「每句都接」的主通道",
-                group.effective_continuation_reply_gap_secs(),
+                continuation_gap > 0,
+                "{name}: 接续间隔被放回 0——那是「每句都接」的主通道",
+            );
+            assert!(
+                continuation_gap < group.continuation_focus_ttl_secs(),
+                "{name}: 接续间隔 {continuation_gap}s 不短于焦点 {}s，窗口在她能开口前就关了",
+                group.continuation_focus_ttl_secs(),
+            );
+            assert!(
+                continuation_gap < group.continuation_window_secs(),
+                "{name}: 接续间隔 {continuation_gap}s 不短于接续窗口 {}s",
+                group.continuation_window_secs(),
             );
             assert!(
                 group.reply_gap_secs() >= 120,
@@ -1236,7 +1242,7 @@ mod tests {
             );
             assert!(
                 group.continuation_window_secs() <= group.reply_gap_secs(),
-                "{name}: 接续窗口({}) 超过回复间隔({})——窗口会变成常开，低频抽样作废",
+                "{name}: 接续窗口({}) 超过未点名回复间隔({})——窗口会变成常开，低频抽样作废",
                 group.continuation_window_secs(),
                 group.reply_gap_secs(),
             );
@@ -1244,10 +1250,10 @@ mod tests {
                 group.promote_shadow_candidates() != ShadowPromotionScope::All,
                 "{name}: 延后晋升又开成 all 了——它会把「已经决定不接」的消息补回 Core",
             );
+            let addressed_gap = group.effective_addressed_reply_gap_secs();
             assert!(
-                group.effective_addressed_reply_gap_secs() >= 60,
-                "{name}: 点名回复冷却被放回 {} 秒",
-                group.effective_addressed_reply_gap_secs(),
+                (1..=30).contains(&addressed_gap),
+                "{name}: 点名停顿应是 1..=30 秒的短拍，现在是 {addressed_gap} 秒",
             );
             assert!(
                 group.response_probability_percent() <= 15,
@@ -1258,6 +1264,46 @@ mod tests {
                 group.group_max_output_tokens() <= 60,
                 "{name}: 群聊输出长度又放到 {} tokens",
                 group.group_max_output_tokens(),
+            );
+        }
+    }
+
+    /// 群里刚说完可以再补一句，而且这一拍是短的。0 句等于没有第二拍；
+    /// 把空闲或冷却抬回未点名的两分钟，补句又会和插话用同一只表。
+    #[test]
+    fn shipped_group_second_beat_is_one_short_turn() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["bot.conf.toml", "bot.conf.example.toml"] {
+            let path = root.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("读配置");
+            let config = Config::builder()
+                .add_source(config::File::from_str(&source, FileFormat::Toml))
+                .build()
+                .and_then(|config| config.try_deserialize::<ModelConfig>())
+                .unwrap_or_else(|error| panic!("{name} 应可反序列化：{error}"));
+            let proactive = config.proactive();
+            assert_eq!(
+                proactive.autonomous_conversation_group_max_turns(),
+                1,
+                "{name}: 群第二拍应恰好 1 句，现在是 {}",
+                proactive.autonomous_conversation_group_max_turns(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_idle_secs() <= 20,
+                "{name}: 群第二拍的安静窗口又长回 {} 秒",
+                proactive.autonomous_conversation_group_idle_secs(),
+            );
+            assert!(
+                proactive.autonomous_conversation_group_cooldown_secs()
+                    <= config
+                        .group_interjection()
+                        .effective_continuation_reply_gap_secs()
+                        .max(20),
+                "{name}: 群第二拍冷却 {} 秒长过接续间隔",
+                proactive.autonomous_conversation_group_cooldown_secs(),
             );
         }
     }
