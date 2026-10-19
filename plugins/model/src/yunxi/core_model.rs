@@ -7140,6 +7140,16 @@ fn group_reply_gap_secs_for(message: &yunxi_core::MessageReceivedEvent) -> u64 {
 /// 等到点后多睡一点再重试，避免刚好卡在边界上又被拒一次。
 const CORE_ADDRESSED_GAP_RETRY_SLACK_MS: u64 = 250;
 
+/// 点名或接续只差间隔时可以在规划器里等到点。旁听的防刷屏间隔太长，
+/// 不等；管理员间隔是 0，也不等。
+fn group_reply_may_wait_out_gap(
+    addressed: bool,
+    continuation: bool,
+    sender_is_admin: bool,
+) -> bool {
+    !sender_is_admin && (addressed || continuation)
+}
+
 /// 点名或接续被间隔挡下时该等多久（毫秒）；频率额度用完就返回 `None`。
 ///
 /// `max_wait_ms` 是这一档间隔本身（秒换算成毫秒），不是一个更短的硬顶。
@@ -7168,6 +7178,7 @@ fn addressed_text_can_wait_before_context(
     explicitly_addressed_group_message(message)
         && !sender_is_admin
         && !message
+            .content
             .attachments()
             .iter()
             .any(|attachment| attachment.kind() == AttachmentKind::Image)
@@ -7792,14 +7803,11 @@ impl ModelBackend for KoviModelBackend {
             };
             // 只差间隔的点名文本：先等，再付路由和后面的识图。频率拒绝仍留在
             // 后面对工具豁免知情的那一次占位上。
-            if let Some(group_id) =
-                incoming_admission.and_then(|admission| match admission.ticket.scope() {
-                    ReplyScope::Group(group_id) => Some(group_id),
-                    _ => None,
-                })
+            if let Some(admission) = incoming_admission
+                && let ReplyScope::Group(group_id) = admission.ticket.scope()
                 && wait_out_addressed_text_gap_before_context(input, sender_is_admin, group_id)
                     .await
-                && !is_current(ticket).await
+                && !is_current(admission.ticket).await
             {
                 kovi::log::info!(
                     "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
@@ -7807,7 +7815,7 @@ impl ModelBackend for KoviModelBackend {
                     message_id_for_log(input),
                     conversation_id_for_log(input),
                 );
-                crate::model::finish(ticket).await;
+                crate::model::finish(admission.ticket).await;
                 return Ok(DecisionPlan::silent());
             }
             let context = match self.context(input).await {
@@ -8448,6 +8456,7 @@ impl ModelBackend for KoviModelBackend {
                 && !requested_tool_turn
             {
                 let addressed = explicitly_addressed_group_message(group_message);
+                let continuation_turn = group_message.continuation_to_agent && !addressed;
                 let gap_secs = group_reply_gap_secs_for_sender(group_message, sender_is_admin);
                 // 管理员点名走额度豁免档（间隔已被上一步按 0 秒处理）。
                 let budget_class = crate::model::reply_budget_class(addressed, sender_is_admin);
@@ -8462,21 +8471,26 @@ impl ModelBackend for KoviModelBackend {
                             budget_class,
                         )
                         .await;
-                        // 点名她、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
+                        // 点名或接续、而且只是"还差一点"：等间隔过去再答，不要静默丢掉。
+                        // 旁听的防刷屏间隔不在这里空等。
                         // 线上 2026-09-14 20:44 就是这么丢掉一条 @ 的——只差 9.5 秒，
                         // 他连 @ 四次都没人理，最后以为被拉黑。
-                        let wait_ms = addressed
-                            .then(|| {
-                                addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000))
-                            })
-                            .flatten();
+                        let wait_ms = group_reply_may_wait_out_gap(
+                            addressed,
+                            continuation_turn,
+                            sender_is_admin,
+                        )
+                        .then(|| addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)))
+                        .flatten();
                         if let Some(wait_ms) = wait_ms {
                             kovi::log::info!(
-                                "Yunxi Core addressed reply deferred: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
+                                "Yunxi Core group reply deferred: event_id={} message_id={} conversation_id={} group_id={} addressed={} continuation={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
                                 input.event.id(),
                                 message_id_for_log(input),
                                 conversation_id_for_log(input),
                                 group_id,
+                                addressed,
+                                continuation_turn,
                                 gap_secs,
                                 wait_ms,
                                 snapshot.replies_in_window,
@@ -11196,8 +11210,9 @@ mod tests {
         core_message_prompt, core_plain_turn_instruction, core_plan_has_visible_text,
         core_reply_bubbles_with_max, core_tool_allowance, core_tool_follow_up_instruction,
         core_tool_protocol_diagnostic, core_working_memory_instruction, goal_cancel_tool_spec,
-        goal_start_tool_spec, likely_requires_controlled_tool, native_calls_to_core_intents,
-        take_goal_state_updates, take_task_declaration, task_declare_tool_spec,
+        goal_start_tool_spec, group_reply_may_wait_out_gap, likely_requires_controlled_tool,
+        native_calls_to_core_intents, take_goal_state_updates, take_task_declaration,
+        task_declare_tool_spec,
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
@@ -12181,6 +12196,23 @@ mod tests {
         );
         assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), gap_ms), None);
         assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), gap_ms), None);
+    }
+
+    /// 接续只差短间隔时同样等到点。旁听不等那只很长的防刷屏表，
+    /// 管理员也不在这里空等。
+    #[test]
+    fn a_continuation_inside_its_gap_waits_and_unsolicited_chatter_does_not() {
+        assert!(group_reply_may_wait_out_gap(true, false, false));
+        assert!(
+            group_reply_may_wait_out_gap(false, true, false),
+            "焦点里接着说，只差接续间隔时应该等到点再答"
+        );
+        assert!(
+            !group_reply_may_wait_out_gap(false, false, false),
+            "没人点名的插话不在规划器里空等防刷屏间隔"
+        );
+        assert!(!group_reply_may_wait_out_gap(true, false, true));
+        assert!(!group_reply_may_wait_out_gap(false, true, true));
     }
 
     /// 普通点名文本先把间隔等掉，再去做路由和识图。

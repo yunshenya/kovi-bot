@@ -1961,27 +1961,66 @@ fn conversation_active_for_observation(state: &GroupInterjectionState, now: Inst
 /// 入队前快速判断）。这只是咨询,不消耗名额;正在处理中的并发写由
 /// `reserve_group_chat_reply` 原子预留。与写锁竞争时按"还有名额"处理,
 /// 避免把已入队的有效对话误杀。
+///
+/// 未点名、也没有接续窗口的插话走 `reply_gap_secs`。焦点里的下一句要传
+/// 接续档，否则整段对话都坐在防刷屏间隔里面。
 pub(crate) fn group_reply_budget_available_now(group_id: i64) -> bool {
+    let gap_secs = config::get().group_interjection().reply_gap_secs();
+    group_reply_budget_available_for(group_id, gap_secs)
+}
+
+/// 用这一轮真正会等的那一档间隔问预算。频率上限仍是未点名的
+/// `reply_rate_limit`：接续只缩短等待，不另开一份额度。
+pub(crate) fn group_reply_budget_available_for(group_id: i64, gap_secs: u64) -> bool {
     let config = config::get().group_interjection().clone();
     match GROUP_INTERJECTION_STATE.try_lock() {
         Ok(states) => states.get(&group_id).is_none_or(|state| {
-            let now = Instant::now();
-            let rate_window = Duration::from_secs(config.reply_rate_window_secs());
-            let within_window = state
-                .visible_replies
-                .iter()
-                .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
-                .count();
-            if within_window >= config.reply_rate_limit() {
-                return false;
-            }
-            state.visible_replies.back().is_none_or(|last| {
-                now.saturating_duration_since(last.at)
-                    >= Duration::from_secs(config.reply_gap_secs())
-            })
+            visible_reply_budget_open(
+                state,
+                Instant::now(),
+                Duration::from_secs(gap_secs),
+                Duration::from_secs(config.reply_rate_window_secs()),
+                config.reply_rate_limit(),
+            )
         }),
         Err(_) => true,
     }
+}
+
+fn visible_reply_budget_open(
+    state: &GroupInterjectionState,
+    now: Instant,
+    gap: Duration,
+    rate_window: Duration,
+    rate_limit: usize,
+) -> bool {
+    let within_window = state
+        .visible_replies
+        .iter()
+        .filter(|slot| now.saturating_duration_since(slot.at) < rate_window)
+        .count();
+    if within_window >= rate_limit {
+        return false;
+    }
+    state
+        .visible_replies
+        .back()
+        .is_none_or(|last| now.saturating_duration_since(last.at) >= gap)
+}
+
+/// 测试夹具：把「她在 `age` 之前发过一条可见回复」写进这个群的账本。
+#[cfg(test)]
+pub(crate) async fn note_confirmed_reply_age_for_test(group_id: i64, age: Duration) {
+    let mut states = GROUP_INTERJECTION_STATE.lock().await;
+    let state = states.entry(group_id).or_default();
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    state.last_bot_reply = Some(at);
+    state.visible_replies.clear();
+    state.visible_replies.push_back(VisibleReplySlot {
+        at,
+        confirmed: true,
+        addressed: false,
+    });
 }
 
 /// 标记芸汐在本群发出了一条可见消息。Host 回复与 Core 回复都经过
@@ -2408,7 +2447,8 @@ pub(crate) fn visible_reply_gap_secs(
     if sender_is_admin {
         return 0;
     }
-    let group = config::get().group_interjection();
+    let config = config::get();
+    let group = config.group_interjection();
     if addressed {
         return group.effective_addressed_reply_gap_secs();
     }

@@ -302,6 +302,21 @@ impl GroupInterjectionConfig {
         self.promote_shadow_candidates = scope.to_owned();
     }
 
+    /// **仅供测试**：改三档间隔和未点名频率上限，不重写整份配置。
+    #[cfg(test)]
+    pub(crate) fn set_reply_pacing_for_test(
+        &mut self,
+        reply_gap_secs: u64,
+        addressed_reply_gap_secs: u64,
+        continuation_reply_gap_secs: u64,
+        reply_rate_limit: usize,
+    ) {
+        self.reply_gap_secs = reply_gap_secs;
+        self.addressed_reply_gap_secs = addressed_reply_gap_secs;
+        self.continuation_reply_gap_secs = continuation_reply_gap_secs;
+        self.reply_rate_limit = reply_rate_limit;
+    }
+
     pub fn promote_shadow_candidates(&self) -> ShadowPromotionScope {
         match self.promote_shadow_candidates.trim() {
             "dice" => ShadowPromotionScope::Dice,
