@@ -7138,20 +7138,15 @@ fn group_reply_gap_secs_for(message: &yunxi_core::MessageReceivedEvent) -> u64 {
     group.reply_gap_secs()
 }
 
-/// 点名消息被回复间隔挡下时，最多等多久再答。
-///
-/// 只等"还差一点"的情况：点名档是 20 秒，所以 25 秒足够覆盖它加一点余量；
-/// 撞频率上限（10 条/10 分钟）时等待没有意义，差额比这更大时也不值得让这一轮
-/// 一直挂着——那两种维持原来的静默。
-const CORE_ADDRESSED_GAP_MAX_WAIT_MS: u64 = 25_000;
 /// 等到点后多睡一点再重试，避免刚好卡在边界上又被拒一次。
 const CORE_ADDRESSED_GAP_RETRY_SLACK_MS: u64 = 250;
 
-/// 点名被间隔挡下时该等多久（毫秒）；不值得等就返回 `None`。
+/// 点名或接续被间隔挡下时该等多久（毫秒）；频率额度用完就返回 `None`。
 ///
-/// 线上 2026-09-14 20:44：不忻 @ 她时只差 9.5 秒没到点名档，那条消息就静默
-/// 消失了——他连着 @ 了四次，最后以为被拉黑。点名是对她说的请求，"等间隔过去
-/// 再答"永远好过"当没看见"。
+/// `max_wait_ms` 是这一档间隔本身（秒换算成毫秒），不是一个更短的硬顶。
+/// 以前这里写死 25 秒，注释还写着「点名档是 20 秒」；生产点名档是 60 秒时，
+/// 剩余 42 秒的 `@` / 引用会被直接丢掉。Mind 已经判过要回的话，只差间隔就
+/// 等到点再答。频率窗口是分钟级的，等几秒也换不来额度，那种仍然不说。
 fn addressed_gap_wait_ms(
     snapshot: &crate::model::GroupReplyBudgetSnapshot,
     max_wait_ms: u64,
@@ -8393,7 +8388,7 @@ impl ModelBackend for KoviModelBackend {
                         // 他连 @ 四次都没人理，最后以为被拉黑。
                         let wait_ms = addressed
                             .then(|| {
-                                addressed_gap_wait_ms(&snapshot, CORE_ADDRESSED_GAP_MAX_WAIT_MS)
+                                addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000))
                             })
                             .flatten();
                         if let Some(wait_ms) = wait_ms {
@@ -8412,6 +8407,18 @@ impl ModelBackend for KoviModelBackend {
                                 wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
                             ))
                             .await;
+                            // 等的这段里可能来了更新的消息。租约已经不是这一轮时，
+                            // 不要再占位、也不要接着生成——那会答到已经过去的话上。
+                            if !is_current(ticket).await {
+                                kovi::log::info!(
+                                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_superseded action=silent",
+                                    input.event.id(),
+                                    message_id_for_log(input),
+                                    conversation_id_for_log(input),
+                                );
+                                crate::model::finish(ticket).await;
+                                return Ok(DecisionPlan::silent());
+                            }
                             group_reply_slot = crate::model::reserve_group_chat_reply_slot(
                                 group_id,
                                 gap_secs,
@@ -11078,7 +11085,7 @@ mod tests {
     use super::tool_access;
     use super::{
         BeliefNature, BoundedCache, BoundedRouteCache, CALL_TOOL_NAME,
-        CORE_ADDRESSED_GAP_MAX_WAIT_MS, CORE_AMBIENT_TURN_INSTRUCTION,
+        CORE_AMBIENT_TURN_INSTRUCTION,
         CORE_AUTONOMOUS_INTENT_PROTOCOL, CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION,
         CORE_BUBBLE_MARKER, CORE_CONTINUATION_TURN_INSTRUCTION,
         CORE_DIRECT_CONTINUATION_INSTRUCTION, CORE_DIRECT_HISTORY_INSTRUCTION,
@@ -12055,10 +12062,12 @@ mod tests {
     /// 管理员豁免的是"等待间隔"，不是频率上限：线上 2026-09-14 16:18 管理员
     /// 那条点名指令被 20 秒间隔静默丢掉（只差 110 毫秒），所以管理员发言一律
     /// 按 0 秒间隔放行；总额度仍由 `reply_rate_limit` 把守。
-    /// 点名被回复间隔挡下时："还差一点"就等，撞频率上限或差太多就不等。
-    /// 线上 2026-09-14 20:44 那条 @ 只差 9.5 秒，被静默丢掉了。
+    /// 点名已经决定要回时，间隔没走完不能把话丢掉。
+    ///
+    /// 用户看到的是：有人 `@` 或引用她，她晚一点会答，而不是这句消失。
+    /// 频率额度用完仍然不说——等不到新的名额。已经到点就不必再等。
     #[test]
-    fn addressed_gap_wait_only_covers_small_gaps() {
+    fn an_addressed_reply_inside_the_gap_waits_out_the_gap_instead_of_vanishing() {
         let snapshot = |gap_remaining_ms: Option<u64>, replies_in_window: usize| {
             crate::model::GroupReplyBudgetSnapshot {
                 gap_remaining_ms,
@@ -12066,26 +12075,33 @@ mod tests {
                 rate_limit: 10,
             }
         };
-        const MAX: u64 = CORE_ADDRESSED_GAP_MAX_WAIT_MS;
-
+        // 生产点名档 60 秒时，剩余 42 秒正是原先被 25 秒硬顶丢掉的那一档。
+        let gap_ms = 60_u64 * 1_000;
         assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(9_497), 4), MAX),
+            addressed_gap_wait_ms(&snapshot(Some(42_000), 4), gap_ms),
+            Some(42_000),
+            "只差间隔时她应该等到点再答"
+        );
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(gap_ms), 4), gap_ms),
+            Some(gap_ms)
+        );
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(9_497), 4), gap_ms),
             Some(9_497)
         );
+        // 比这一档间隔还长的剩余时间不是这只钟能解释的，不要无限等。
         assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(MAX), 4), MAX),
-            Some(MAX)
-        );
-        // 差得太多：让这一轮挂那么久没有意义。
-        assert_eq!(
-            addressed_gap_wait_ms(&snapshot(Some(MAX + 1), 4), MAX),
+            addressed_gap_wait_ms(&snapshot(Some(gap_ms + 1), 4), gap_ms),
             None
         );
-        // 撞频率上限：等几秒也换不来额度（窗口是分钟级）。
-        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(500), 10), MAX), None);
-        // 已经到点、或读不到间隔：不必等。
-        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), MAX), None);
-        assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), MAX), None);
+        assert_eq!(
+            addressed_gap_wait_ms(&snapshot(Some(42_000), 10), gap_ms),
+            None,
+            "频率额度用完时等到点也说不了"
+        );
+        assert_eq!(addressed_gap_wait_ms(&snapshot(Some(0), 4), gap_ms), None);
+        assert_eq!(addressed_gap_wait_ms(&snapshot(None, 4), gap_ms), None);
     }
 
     #[test]
