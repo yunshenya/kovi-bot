@@ -7147,6 +7147,18 @@ fn group_reply_may_wait_out_gap(
     !sender_is_admin && (addressed || continuation)
 }
 
+/// 账本上要能分清「晚一点再答」和「频率满了，这句不说」。
+/// 旁听被防刷屏间隔挡住、又不在这里等的，仍是 `silent`。
+fn paced_group_reply_action(will_wait: bool, rate_window_full: bool) -> &'static str {
+    if will_wait {
+        "answer_after_gap"
+    } else if rate_window_full {
+        "rate_limited"
+    } else {
+        "silent"
+    }
+}
+
 /// 点名或接续被间隔挡下时该等多久（毫秒）；频率额度用完就返回 `None`。
 ///
 /// `max_wait_ms` 是这一档间隔本身（秒换算成毫秒），不是一个更短的硬顶。
@@ -7208,7 +7220,7 @@ async fn wait_out_addressed_text_gap_before_context(
         return false;
     };
     kovi::log::info!(
-        "Yunxi Core addressed reply deferred before context: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
+        "Yunxi Core addressed reply deferred before context: event_id={} message_id={} conversation_id={} group_id={} gap_secs={} wait_ms={} replies_in_window={}/{} action=answer_after_gap",
         input.event.id(),
         message.message_id,
         message.conversation_id,
@@ -8480,8 +8492,9 @@ impl ModelBackend for KoviModelBackend {
                         .then(|| addressed_gap_wait_ms(&snapshot, gap_secs.saturating_mul(1_000)))
                         .flatten();
                         if let Some(wait_ms) = wait_ms {
+                            let action = paced_group_reply_action(true, false);
                             kovi::log::info!(
-                                "Yunxi Core group reply deferred: event_id={} message_id={} conversation_id={} group_id={} addressed={} continuation={} gap_secs={} wait_ms={} replies_in_window={}/{} action=wait",
+                                "Yunxi Core group reply deferred: event_id={} message_id={} conversation_id={} group_id={} addressed={} continuation={} gap_secs={} wait_ms={} replies_in_window={}/{} action={}",
                                 input.event.id(),
                                 message_id_for_log(input),
                                 conversation_id_for_log(input),
@@ -8492,6 +8505,7 @@ impl ModelBackend for KoviModelBackend {
                                 wait_ms,
                                 snapshot.replies_in_window,
                                 snapshot.rate_limit,
+                                action,
                             );
                             kovi::tokio::time::sleep(std::time::Duration::from_millis(
                                 wait_ms + CORE_ADDRESSED_GAP_RETRY_SLACK_MS,
@@ -8518,12 +8532,16 @@ impl ModelBackend for KoviModelBackend {
                         }
                         if group_reply_slot.is_none() {
                             // 等过之后仍被拒（这段里别人又发了消息，或本来就是撞了
-                            // 频率上限）：维持原来的静默，并留下可对账的日志。
+                            // 频率上限）：维持静默。频率满了和「她选择不说」分开记。
                             let gap_remaining_ms = snapshot
                                 .gap_remaining_ms
                                 .map_or_else(|| "none".to_owned(), |ms| ms.to_string());
+                            let action = paced_group_reply_action(
+                                false,
+                                snapshot.replies_in_window >= snapshot.rate_limit,
+                            );
                             kovi::log::info!(
-                                "Yunxi Core group reply paced: event_id={} message_id={} conversation_id={} group_id={} addressed={} gap_secs={} gap_remaining_ms={} replies_in_window={}/{} action=silent",
+                                "Yunxi Core group reply paced: event_id={} message_id={} conversation_id={} group_id={} addressed={} gap_secs={} gap_remaining_ms={} replies_in_window={}/{} action={}",
                                 input.event.id(),
                                 message_id_for_log(input),
                                 conversation_id_for_log(input),
@@ -8533,6 +8551,7 @@ impl ModelBackend for KoviModelBackend {
                                 gap_remaining_ms,
                                 snapshot.replies_in_window,
                                 snapshot.rate_limit,
+                                action,
                             );
                             crate::model::finish(ticket).await;
                             return Ok(DecisionPlan::silent());
@@ -11209,8 +11228,8 @@ mod tests {
         core_reply_bubbles_with_max, core_tool_allowance, core_tool_follow_up_instruction,
         core_tool_protocol_diagnostic, core_working_memory_instruction, goal_cancel_tool_spec,
         goal_start_tool_spec, group_reply_may_wait_out_gap, likely_requires_controlled_tool,
-        native_calls_to_core_intents, take_goal_state_updates, take_task_declaration,
-        task_declare_tool_spec,
+        native_calls_to_core_intents, paced_group_reply_action, take_goal_state_updates,
+        take_task_declaration, task_declare_tool_spec,
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
@@ -12211,6 +12230,24 @@ mod tests {
         );
         assert!(!group_reply_may_wait_out_gap(true, false, true));
         assert!(!group_reply_may_wait_out_gap(false, true, true));
+    }
+
+    /// 只差间隔时账本写「等到点再答」。频率窗口满了才写限流。
+    /// 旁听被长间隔挡住、这一轮不改期的，仍然是沉默。
+    #[test]
+    fn a_delayed_reply_is_logged_as_rescheduled_and_a_full_window_is_not() {
+        assert_eq!(paced_group_reply_action(true, false), "answer_after_gap");
+        assert_eq!(paced_group_reply_action(false, true), "rate_limited");
+        assert_eq!(
+            paced_group_reply_action(false, false),
+            "silent",
+            "没改期、也不是频率满了，才是这一轮不说"
+        );
+        assert_eq!(
+            paced_group_reply_action(true, true),
+            "answer_after_gap",
+            "已经决定等到点再答时，不以频率理由覆盖"
+        );
     }
 
     /// 普通点名文本先把间隔等掉，再去做路由和识图。
