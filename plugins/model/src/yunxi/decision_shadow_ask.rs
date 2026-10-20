@@ -1105,14 +1105,17 @@ mod tests {
     ///
     /// 变异（两条都要跑）：
     /// ① `unwrap_or(UNREADABLE_READING)` 换成 `unwrap_or(UNAVAILABLE_READING)`
-    ///    ⇒ 第 2 条断言红；
+    ///    ⇒ 聊天正文那条断言红；
     /// ② 把 `UNREADABLE_READING` 与 `UNAVAILABLE_READING` 两个字面量改成同一个
-    ///    字符串 ⇒ 第 3 条断言红（"模型没答"与"答了认不出"必须是两种收场）。
+    ///    字符串 ⇒ 最后那条 `assert_ne` 红（"模型没答"与"答了认不出"必须是两种收场）。
     #[test]
     fn an_unreadable_answer_still_leaves_a_visible_cell() {
-        // 有读数的照旧（标记不许把读数顶掉）。
-        assert_eq!(ledger_cell("continue"), "would_speak");
-        assert_eq!(ledger_cell("wait"), "would_stay_silent");
+        // 有读数的照旧（标记不许把读数顶掉）。协议词是 yes/no。
+        assert_eq!(ledger_cell("yes"), "would_speak");
+        assert_eq!(ledger_cell("no"), "would_stay_silent");
+        // 旧的自主回合词不再是这一格的读数。
+        assert_eq!(ledger_cell("continue"), UNREADABLE_READING);
+        assert_eq!(ledger_cell("wait"), UNREADABLE_READING);
         // 真机上真实出现过的那一条（模型转成聊天模式，开始回那条消息）。
         assert_eq!(ledger_cell("啊，你是说我的名字和《"), UNREADABLE_READING);
         assert_eq!(ledger_cell(""), UNREADABLE_READING);
