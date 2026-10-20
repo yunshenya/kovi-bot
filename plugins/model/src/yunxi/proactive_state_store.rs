@@ -4,10 +4,9 @@
 //! 也不能只放进程内（`bridge.rs` 的 `candidate_cooldown_secs` 就是进程内的），
 //! 否则服务重启后冷却与"今天已经发过几条"一起归零，她会在重启后立刻再打扰一次。
 //!
-//! 表结构照搬 legacy 的 `kovi_bot_proactive_state`（原值照搬迁移，见
-//! `memory_migration` 的 `bot-state` 子命令），只把 `state_key` 这串
-//! `proactive:<scope>[:<id>]` 拆成 `(scope, scope_id)` 两列：字符串键在库里没法按
-//! 作用域查询（"这个群还有没有冷却"要 `LIKE` 猜），而作用域是这张表唯一的谓词维度。
+//! 表把原来的 `state_key` 串 `proactive:<scope>[:<id>]` 拆成 `(scope, scope_id)`
+//! 两列：字符串键在库里没法按作用域查询（"这个群还有没有冷却"要 `LIKE` 猜），
+//! 而作用域是这张表唯一的谓词维度。
 //! 编码在 [`encode_state_key`]／[`decode_state_key`] 里成对存在，并有用例钉住往返。
 
 use chrono::{DateTime, Local, Utc};
@@ -220,45 +219,6 @@ impl PostgresProactiveStateStore {
         Ok(())
     }
 
-    /// 迁移用：把一个 legacy 状态键整行**原样**写进 Core 表（含计数与冷却时间）。
-    ///
-    /// 与 `record` 的区别：`record` 是"现在发生了一次发送"的增量语义，会把计数 +1；
-    /// 迁移是"这行历史上就是这样"，必须逐值照搬。**不许重置**——`proactive:global`
-    /// 迁移时可能已经是"今天已发 3 条"，写成默认值就漏掉了当天上限。
-    ///
-    /// 冲突时不覆盖更近的 Core 状态（按 `updated_at` 取新者）。
-    #[allow(dead_code)] // 由离线迁移子命令调用；二进制与 lib 分开编译时 lib 侧看不到
-    pub(crate) async fn upsert_from_legacy(
-        &self,
-        key: &ProactiveStateKey,
-        state: &ProactiveState,
-        legacy_updated_at: DateTime<Utc>,
-    ) -> anyhow::Result<bool> {
-        let affected = query(
-            "INSERT INTO yunxi_proactive_states
-                (scope, scope_id, last_decision_at, last_sent_at, day_key, daily_sent_count,
-                 updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (scope, scope_id) DO UPDATE SET
-                last_decision_at = EXCLUDED.last_decision_at,
-                last_sent_at = EXCLUDED.last_sent_at,
-                day_key = EXCLUDED.day_key,
-                daily_sent_count = EXCLUDED.daily_sent_count,
-                updated_at = EXCLUDED.updated_at
-             WHERE yunxi_proactive_states.updated_at < EXCLUDED.updated_at",
-        )
-        .bind(&key.scope)
-        .bind(key.storage_scope_id())
-        .bind(state.last_decision_at)
-        .bind(state.last_sent_at)
-        .bind(&state.day_key)
-        .bind(i32::try_from(state.daily_sent_count).unwrap_or(i32::MAX))
-        .bind(legacy_updated_at)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected > 0)
-    }
 }
 
 fn state_from_row(row: &sqlx_postgres::PgRow) -> anyhow::Result<ProactiveState> {
