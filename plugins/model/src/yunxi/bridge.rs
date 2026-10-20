@@ -5564,10 +5564,25 @@ async fn resolve_and_submit_inner(
         }
         false
     };
-    if let Some(mind) = super::mind_runtime() {
+    let group_paused = if let ConversationAddress::Group { group_id } = message.address {
+        let paused = crate::model::utils::is_group_paused(group_id).await;
+        if let Some(backend) = model_backend.as_ref() {
+            backend.remember_group_turn(message_id, conversation_id, group_id, paused);
+        }
+        if paused {
+            super::paused_metrics::exclude(event.id());
+        }
+        paused
+    } else {
+        false
+    };
+    if let Some(mind) = super::mind_runtime()
+        && !group_paused
+    {
         // `recent_events` is recorded here (microseconds). Agenda / open-loop
         // settlement runs on a per-conversation background queue so inbound
         // no longer awaits a 150ms recall under `lock_memory_read`.
+        // 暂停群不进 Mind：那些消息按定义不开口，结算只会把观察写进心智。
         mind.observe_inbound(&event);
     }
     let event_id = event.id();

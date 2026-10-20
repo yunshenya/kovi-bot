@@ -81,7 +81,7 @@ pub use qq_voice::QqVoiceConfig;
 pub use reminders::ReminderConfig;
 pub use reply_pacing::ReplyPacingConfig;
 pub use server::ApiKeySource;
-pub use shadow::ShadowConfig;
+pub use shadow::{ShadowConfig, shadow_probe_off_warning};
 pub use silence::SilenceConfig;
 pub use tools::{McpServerConfig, ToolsConfig};
 pub use understanding::UnderstandingConfig;

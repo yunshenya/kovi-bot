@@ -377,7 +377,7 @@ pub(super) fn host_instruction_catalogue() -> &'static [(&'static str, &'static 
         ),
         // 固定开头 + 拼出来的数据，同 `core_working_memory` 那一类。
         ("core_thoughts", CORE_THOUGHTS_INSTRUCTION),
-        // **第 3 步的 shadow 提问协议（`CORE_AUTONOMOUS_INTENT_PROTOCOL`）不在账本里，
+        // **shadow 提问（`decision_shadow_ask::SHADOW_REPLY_QUESTION`）不在账本里，
         // 所以也不在这里登记**——理由是它压根不进这张账。
         //
         // 零提示词闸门量的是**线上请求**（`yunxi_wire_audits` 里那些），而这个提问是
@@ -4632,6 +4632,81 @@ impl AmbientKindCache {
     }
 }
 
+/// 入站时记下的群号，以及当时群是不是暂停的。
+///
+/// 注意力门那个钩子是同步的，不能再去问一次暂停状态。群号同时按会话记一份，
+/// 自主回合没有消息 id，只能靠会话找到群。
+#[derive(Debug)]
+struct GroupTurnCache {
+    by_message: BoundedCache<MessageId, GroupTurnNote>,
+    by_conversation: BoundedCache<ConversationId, GroupTurnNote>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GroupTurnNote {
+    group_id: i64,
+    paused_at_ingress: bool,
+}
+
+impl GroupTurnCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            by_message: BoundedCache::new(capacity),
+            by_conversation: BoundedCache::new(capacity),
+        }
+    }
+
+    fn remember(
+        &mut self,
+        message_id: MessageId,
+        conversation_id: ConversationId,
+        group_id: i64,
+        paused_at_ingress: bool,
+    ) {
+        let note = GroupTurnNote {
+            group_id,
+            paused_at_ingress,
+        };
+        self.by_message.insert(message_id, note);
+        self.by_conversation.insert(conversation_id, note);
+    }
+
+    fn paused_at_ingress(&self, message_id: MessageId) -> bool {
+        self.by_message
+            .get(&message_id)
+            .is_some_and(|note| note.paused_at_ingress)
+    }
+
+    fn group_id_for_message(&self, message_id: MessageId) -> Option<i64> {
+        self.by_message.get(&message_id).map(|note| note.group_id)
+    }
+
+    fn group_id_for_conversation(&self, conversation_id: ConversationId) -> Option<i64> {
+        self.by_conversation
+            .get(&conversation_id)
+            .map(|note| note.group_id)
+    }
+}
+
+#[cfg(test)]
+mod group_turn_cache_tests {
+    use super::GroupTurnCache;
+    use yunxi_core::{ConversationId, MessageId};
+
+    #[test]
+    fn a_paused_group_message_is_visible_to_the_attention_gate() {
+        let mut cache = GroupTurnCache::new(4);
+        let message_id = MessageId::new();
+        let conversation_id = ConversationId::new();
+        cache.remember(message_id, conversation_id, 42, true);
+        assert!(cache.paused_at_ingress(message_id));
+        assert_eq!(cache.group_id_for_message(message_id), Some(42));
+        assert_eq!(cache.group_id_for_conversation(conversation_id), Some(42));
+        assert!(!cache.paused_at_ingress(MessageId::new()));
+        assert_eq!(cache.group_id_for_conversation(ConversationId::new()), None);
+    }
+}
+
 /// A small insertion-ordered cache for bounded host context that cannot live
 /// in platform-neutral Core events.
 #[derive(Debug)]
@@ -5219,6 +5294,8 @@ pub(crate) struct KoviModelBackend {
     /// 走的是哪条路。而 §9.83 量出"12 条读数里 5 条落在采样器压根不适用的那些上"——
     /// 那些读数**永远补不了**，等于把一半令牌花在了不可行动的地方。
     ambient_kinds: Arc<StdMutex<AmbientKindCache>>,
+    /// 群号与入站时的暂停标记。同步可读，给注意力门和指标排除用。
+    group_turns: Arc<StdMutex<GroupTurnCache>>,
     tool_turns: Arc<HostToolTurnRegistry>,
     // This is an invalidation marker only. Generated text is never cached.
     intrinsic_cache: Arc<Mutex<BoundedCache<ReplyScope, ()>>>,
@@ -5271,6 +5348,9 @@ impl KoviModelBackend {
             ))),
             history_heads: Arc::new(Mutex::new(BoundedCache::new(CORE_HISTORY_HEAD_CAPACITY))),
             ambient_kinds: Arc::new(StdMutex::new(AmbientKindCache::new(
+                HOST_MESSAGE_CONTEXT_CAPACITY,
+            ))),
+            group_turns: Arc::new(StdMutex::new(GroupTurnCache::new(
                 HOST_MESSAGE_CONTEXT_CAPACITY,
             ))),
             host_message_contexts: Arc::new(Mutex::new(HostMessageContextCache::new(
@@ -5748,6 +5828,51 @@ impl KoviModelBackend {
         if let Ok(mut cache) = self.ambient_kinds.lock() {
             cache.remember(message_id, kind);
         }
+    }
+
+    /// 入站时记下这条群消息属于哪个群、当时群是否暂停。
+    pub(crate) fn remember_group_turn(
+        &self,
+        message_id: MessageId,
+        conversation_id: ConversationId,
+        group_id: i64,
+        paused_at_ingress: bool,
+    ) {
+        if let Ok(mut cache) = self.group_turns.lock() {
+            cache.remember(message_id, conversation_id, group_id, paused_at_ingress);
+        }
+    }
+
+    fn group_paused_at_ingress(&self, kind: &WorldEventKind) -> bool {
+        let WorldEventKind::MessageReceived(message) = kind else {
+            return false;
+        };
+        self.group_turns
+            .lock()
+            .ok()
+            .is_some_and(|cache| cache.paused_at_ingress(message.message_id))
+    }
+
+    fn cached_group_id(&self, input: &PlannerInput) -> Option<i64> {
+        let cache = self.group_turns.lock().ok()?;
+        if let WorldEventKind::MessageReceived(message) = input.event.kind()
+            && let Some(group_id) = cache.group_id_for_message(message.message_id)
+        {
+            return Some(group_id);
+        }
+        let conversation_id = input
+            .event
+            .scope()
+            .conversation_id()
+            .or_else(|| input.state.conversation_id())?;
+        cache.group_id_for_conversation(conversation_id)
+    }
+
+    async fn planner_group_is_paused(&self, input: &PlannerInput) -> bool {
+        let Some(group_id) = self.cached_group_id(input) else {
+            return false;
+        };
+        crate::model::utils::is_group_paused(group_id).await
     }
 
     /// 这一轮那条消息当初的采样结论（`None` = 采样器压根不适用）。
@@ -6319,6 +6444,7 @@ fn autonomous_conversation_protocol() -> &'static str {
     CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION
 }
 
+#[cfg(test)]
 fn parse_intrinsic_autonomous_directive(content: &str) -> Option<ConversationTurnDirective> {
     let mut normalized = content.trim();
     if normalized.contains("[[") {
@@ -6351,7 +6477,8 @@ fn parse_intrinsic_autonomous_directive(content: &str) -> Option<ConversationTur
     }
 }
 
-pub(super) fn parse_autonomous_intent_response(content: &str) -> Option<ConversationTurnDirective> {
+#[cfg(test)]
+fn parse_autonomous_intent_response(content: &str) -> Option<ConversationTurnDirective> {
     parse_intrinsic_autonomous_directive(content)
 }
 
@@ -7573,6 +7700,11 @@ impl ModelBackend for KoviModelBackend {
     /// 三道硬保证与第二道门那处同源（无 ticket、不成比例、判据带筛子），只是多了一条：
     /// **不打断任何一轮**在这里更彻底——这一轮压根没有模型调用，也不会有 ticket。
     fn note_gate_blocked_turn(&self, input: &PlannerInput) {
+        if self.group_paused_at_ingress(input.event.kind()) {
+            crate::yunxi::paused_metrics::exclude(input.event.id());
+            kovi::log::info!("暂停群不进入 shadow 提问：event_id={}", input.event.id());
+            return;
+        }
         // 只对"本来可能开口"的事件问：记录性事件（别人动作的回执、心跳、晚到的解释）
         // 按定义不在这个问题的范围内。筛子与第二道门共用一条（`should_ask_for_event`）。
         //
@@ -7622,8 +7754,10 @@ impl ModelBackend for KoviModelBackend {
         // 那也算问过——问过了、它没答）。所以两个读数在同一个地方一起产生。
         let model_spoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let model_consulted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let group_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spoke_for_turn = std::sync::Arc::clone(&model_spoke);
         let consulted_for_turn = std::sync::Arc::clone(&model_consulted);
+        let paused_for_turn = std::sync::Arc::clone(&group_paused);
         let future = async move {
             // 本回合的处理起点：用于"回复延迟"遥测（从收到消息到写出可见
             // 正文），它与模型调用本身的 elapsed_ms 是两件事——中间还有
@@ -7646,9 +7780,14 @@ impl ModelBackend for KoviModelBackend {
             // 驱动的——一个超时之后什么也不回的工具不产生事件，它就永远学不到。
             // Core 那条 60 秒的工具预期窗口正好接住这一种，所以这里只把它喂过去。
             feed_tool_prediction_errors(input);
+            let paused_group = self.planner_group_is_paused(input).await;
+            if paused_group {
+                paused_for_turn.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::yunxi::paused_metrics::exclude(input.event.id());
+            }
             let mind_projection =
                 MindDecisionProjection::for_input(input, baseline_disposition(input));
-            if input.mind.influence_mode() != MindInfluenceMode::Shadow {
+            if !paused_group && input.mind.influence_mode() != MindInfluenceMode::Shadow {
                 observe_mind_projection(input, &mind_projection);
             }
             // **自主回合进没进计划器**——这一行是 2026-09-21 补的，因为真机上
@@ -10554,7 +10693,12 @@ impl ModelBackend for KoviModelBackend {
                     );
                 }
             }
-            if let Ok(plan) = &result
+            let paused_group = group_paused.load(std::sync::atomic::Ordering::Relaxed);
+            if paused_group {
+                crate::yunxi::paused_metrics::exclude(input.event.id());
+            }
+            if !paused_group
+                && let Ok(plan) = &result
                 && let Some(projection) = shadow_projection_for_completed_plan(input, plan)
             {
                 observe_mind_projection(input, &projection);
@@ -10564,7 +10708,8 @@ impl ModelBackend for KoviModelBackend {
             // **只记录、不发**（见 `decision_shadow_ask` 的三道硬保证）。
             //
             // 放在这个边界上而不是各条门限里：门限有十几处，读数只该有一处。
-            if let Ok(_plan) = &result {
+            // 暂停群不问：那些回合按定义不开口，问了只污染限额和指标。
+            if !paused_group && let Ok(_plan) = &result {
                 let consulted = model_consulted.load(std::sync::atomic::Ordering::Relaxed);
                 if crate::yunxi::decision_shadow_ask::should_ask_for_event(
                     input.event.kind(),
