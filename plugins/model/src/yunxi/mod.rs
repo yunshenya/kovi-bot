@@ -27,9 +27,7 @@ pub(crate) mod hygiene_verifiers;
 mod identity_store;
 pub(crate) mod intrinsic_runtime;
 mod leak_scan;
-mod legacy_payload;
 pub(crate) mod memory_lookup;
-pub(crate) mod memory_migration;
 mod memory_recall_log;
 mod memory_store;
 mod memory_trace_store;
@@ -318,9 +316,7 @@ pub(crate) async fn initialize_database() -> Result<()> {
         // 空表时落一行默认值：人格状态缺失会让每一条主动判据都拿到默认值而不是
         // "读不到"，但让它显式存在更好排查（`#状态` 与后台都能看到这一行）。
         //
-        // **真实值来自一次性迁移**：离线二进制 `yunxi-memory-migrate bot-state`
-        // 把 legacy 那行（含准确的 `updated_at`）原值搬进来。这里**不再**从
-        // `MemoryManager` 读初值——它已经删了，而且它的读数本身也是从旧表来的。
+        // 一次性迁移已经做完，离线迁移器也已删除。空表只落默认值，不再读旧表。
         match store.load().await {
             Ok(None) => {
                 if let Err(error) = store

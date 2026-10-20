@@ -261,22 +261,10 @@ impl PostgresBehavioralStore {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn delete_person(&self, person_id: PersonId) -> anyhow::Result<u64> {
         let result = query("DELETE FROM yunxi_behavioral_items WHERE person_id = $1")
             .bind(*person_id.as_uuid())
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn delete_conversation(
-        &self,
-        conversation_id: ConversationId,
-    ) -> anyhow::Result<u64> {
-        let result = query("DELETE FROM yunxi_behavioral_items WHERE conversation_id = $1")
-            .bind(*conversation_id.as_uuid())
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())

@@ -83,6 +83,49 @@ pub(crate) fn should_skip_judge(addressed_to_her: bool, recent_bot_turn: bool, t
     text.trim().is_empty() || (!addressed_to_her && !recent_bot_turn)
 }
 
+/// 群聊点名、并且回复间隔还没走完时，quiet judge 和识图都等到这段间隔结束再做。
+///
+/// 私聊不走这里。没点名、管理员、带图、明确要发好几条、频率窗口已满、
+/// 间隔已经是 0 或还没有过回复，都不推迟。频率满了仍立刻判定，免得
+/// 「别说了」跟被丢掉的那一轮一起消失。
+pub(crate) fn addressed_group_side_work_waits_for_the_gap(
+    in_private_chat: bool,
+    addressed: bool,
+    sender_is_admin: bool,
+    has_image: bool,
+    explicit_message_count: bool,
+    gap_remaining_ms: Option<u64>,
+    rate_window_full: bool,
+) -> bool {
+    if in_private_chat
+        || !addressed
+        || sender_is_admin
+        || has_image
+        || explicit_message_count
+        || rate_window_full
+    {
+        return false;
+    }
+    gap_remaining_ms.is_some_and(|remaining| remaining > 0)
+}
+
+/// 入站立刻判定一条群消息。私聊不走这个入口。
+pub(crate) async fn judge_group_inbound_now(
+    group_id: i64,
+    user_id: i64,
+    text: &str,
+    addressed_to_her: bool,
+) -> bool {
+    judge_inbound_text(
+        Some(group_id),
+        user_id,
+        text,
+        addressed_to_her,
+        crate::model::conversation_continuation_active_now(group_id),
+    )
+    .await
+}
+
 /// Same-turn overlay write, run before the speak gate / Host interjection.
 ///
 /// Fail-open: timeout, parse failure, low confidence, and skip all leave the
@@ -459,6 +502,34 @@ mod tests {
             "skip path must not call the model gateway"
         );
         isolate(group_id, user_id);
+    }
+
+    #[test]
+    fn addressed_group_side_work_waits_only_while_a_gap_remains() {
+        let waits = addressed_group_side_work_waits_for_the_gap;
+        assert!(
+            waits(false, true, false, false, false, Some(12_000), false),
+            "点名、还差间隔、频率没满，才推迟"
+        );
+        assert!(!waits(true, true, false, false, false, Some(12_000), false));
+        assert!(!waits(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(12_000),
+            false
+        ));
+        assert!(!waits(false, true, true, false, false, Some(12_000), false));
+        assert!(!waits(false, true, false, true, false, Some(12_000), false));
+        assert!(!waits(false, true, false, false, true, Some(12_000), false));
+        assert!(
+            !waits(false, true, false, false, false, Some(12_000), true),
+            "频率窗口满了就立刻判定，不能把这一轮的安静请求一起丢掉"
+        );
+        assert!(!waits(false, true, false, false, false, Some(0), false));
+        assert!(!waits(false, true, false, false, false, None, false));
     }
 
     #[test]

@@ -86,11 +86,13 @@ fn autonomous_in_flight_timeout() -> Duration {
 ///
 /// 三个字段与事件上的三个字段一一对应，各自 `Option`：**取不到读数不是错误**，
 /// 它只意味着"这一轮没有可判的依据"（群聊 tick 没有单个人，正是这种情形）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AutonomousTickReadings {
     pub(crate) context: Option<yunxi_core::ProactiveContext>,
     pub(crate) candidate: Option<yunxi_core::ProactiveCandidate>,
     pub(crate) tuning: Option<yunxi_core::ProactiveTuning>,
+    /// 到期承诺、未闭合线索或唤醒带来的正文。没有就留空。
+    pub(crate) activity: Option<String>,
 }
 
 /// 把路由上下文与读数折成 tick 事件的载荷。
@@ -111,6 +113,7 @@ pub(crate) fn tick_event_payload(
         context: readings.context,
         candidate: readings.candidate,
         tuning: readings.tuning,
+        activity: readings.activity,
     }
 }
 
@@ -329,7 +332,7 @@ fn recover_stale_claims(registry: &mut Registry, in_flight_timeout: Duration) {
 /// Record a high-value inbound turn. Ordinary ambient group observations are
 /// deliberately excluded by the caller so they cannot activate autonomous
 /// speaking for every busy group.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn observe_inbound(
     conversation_id: ConversationId,
     kind: ConversationKind,
@@ -606,7 +609,7 @@ pub(crate) fn claim_due_with_context(
 }
 
 /// Compatibility wrapper for callers that only need the conversation ID.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn claim_due(config: &ProactiveConfig, now: DateTime<Utc>) -> Option<ConversationId> {
     claim_due_with_context(config, now).map(|claim| claim.conversation_id)
 }
@@ -928,6 +931,7 @@ mod tests {
                 context: Some(context),
                 candidate: Some(candidate),
                 tuning: Some(tuning),
+                activity: None,
             },
         );
         assert_eq!(payload.conversation_kind, Some(ConversationKind::Direct));
@@ -936,6 +940,7 @@ mod tests {
         assert_eq!(payload.context, Some(context));
         assert_eq!(payload.candidate, Some(candidate));
         assert_eq!(payload.tuning, Some(tuning));
+        assert_eq!(payload.activity, None);
 
         let empty = super::tick_event_payload(
             ConversationKind::Group,
@@ -947,6 +952,21 @@ mod tests {
         assert_eq!(empty.candidate, None);
         assert_eq!(empty.tuning, None);
         assert_eq!(empty.person_id, None);
+        assert_eq!(empty.activity, None);
+        let with_clue = super::tick_event_payload(
+            ConversationKind::Direct,
+            Some(person_id),
+            44,
+            AutonomousTickReadings {
+                activity: Some("回头把那张图找给你".to_owned()),
+                ..AutonomousTickReadings::default()
+            },
+        );
+        assert_eq!(
+            with_clue.activity.as_deref(),
+            Some("回头把那张图找给你"),
+            "承诺或线索的正文要跟着 tick 进判定，而不是只留下动机名"
+        );
     }
 
     #[test]
@@ -1005,6 +1025,7 @@ mod tests {
             created_at: now,
             expires_at: now + Duration::hours(1),
             attempts: 0,
+            subject: None,
         }
     }
 

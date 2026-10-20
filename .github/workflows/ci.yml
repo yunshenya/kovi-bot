@@ -411,8 +411,7 @@ jobs:
             yunxi::delivery_ledger::tests::postgres_concurrent_changed_envelopes_have_one_acquirer_and_one_conflict \
             yunxi::delivery_ledger::tests::postgres_restart_blocks_an_unknown_delivery \
             yunxi::delivery_ledger::tests::postgres_owner_deletion_blocks_then_rejects_a_delivery_commit \
-            yunxi::delivery_ledger::tests::postgres_conversation_deletion_blocks_then_rejects_a_send_commit \
-            yunxi::memory_migration::tests::postgres_backfill_is_idempotent_and_rollback_keeps_legacy_rows
+            yunxi::delivery_ledger::tests::postgres_conversation_deletion_blocks_then_rejects_a_send_commit
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact
@@ -543,22 +542,6 @@ jobs:
             yunxi::erasure_tests::group_world_store_failure_must_not_take_the_group_erasure_down_with_it \
             yunxi::erasure_tests::person_erasure_purges_dialogue_samples_for_person_and_conversation \
             yunxi::erasure_tests::group_erasure_purges_the_dialogue_samples_of_that_group_only
-          do
-            ./scripts/ci-assert-tests-ran.sh "$test" \
-              cargo test -p model --lib --locked "$test" -- --ignored --exact
-          done
-
-      # 2026-09-18 用本机 PostgreSQL 逐条跑 ignored 用例时发现：这条**从来没被 CI 跑过**，
-      # 而它自己也不是自足的——它清理并写入旧程序建的 `kovi_bot_proactive_state`，
-      # 却没有任何代码创建那张表。于是它只在"恰好跑过旧程序"的库上通过，在干净库上
-      # 第一步就 `42P01`。用例已改成自己建夹具；这一步把它接进 CI，免得它再变回死测试。
-      - name: Run bot-state migration integration test
-        env:
-          DATABASE_URL: postgresql://kovi_test:integration-test@127.0.0.1:5432/kovi_test
-        shell: bash
-        run: |
-          for test in \
-            yunxi::memory_migration::tests::bot_state_migration_copies_legacy_values_verbatim_and_is_idempotent
           do
             ./scripts/ci-assert-tests-ran.sh "$test" \
               cargo test -p model --lib --locked "$test" -- --ignored --exact

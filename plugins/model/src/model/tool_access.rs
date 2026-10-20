@@ -4763,43 +4763,7 @@ async fn public_client_pinned_to_validated_address(url: &Url) -> Result<reqwest:
 }
 
 fn is_private_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => !is_public_ipv4(address),
-        IpAddr::V6(address) => {
-            address
-                .to_ipv4_mapped()
-                .is_some_and(|address| is_private_ip(IpAddr::V4(address)))
-                || !is_public_ipv6(address)
-        }
-    }
-}
-
-fn is_public_ipv4(address: std::net::Ipv4Addr) -> bool {
-    let octets = address.octets();
-    !(octets[0] == 0
-        || octets[0] == 10
-        || octets[0] == 127
-        || octets[0] >= 224
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 169 && octets[1] == 254)
-        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 168)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
-        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113))
-}
-
-fn is_public_ipv6(address: std::net::Ipv6Addr) -> bool {
-    let segments = address.segments();
-    // 仅接受当前分配的全球单播空间，并拒绝具有过渡、协议或文档语义的网段。
-    segments[0] & 0xe000 == 0x2000
-        && !(segments[0] == 0x2001 && segments[1] < 0x0200)
-        && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
-        && segments[0] != 0x2002
-        && !(segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
+    !crate::public_ip::is_public_ip(address)
 }
 
 fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
@@ -5392,6 +5356,11 @@ mod tests {
         assert!(validate_public_url("http://[::ffff:127.0.0.1]/").is_err());
         assert!(validate_public_url("http://[fc00::1]/").is_err());
         assert!(validate_public_url("http://[2001:db8::1]/").is_err());
+        assert!(validate_public_url("http://[2001:1::1]/").is_err());
+        assert!(validate_public_url("http://[3fff::1]/").is_err());
+        assert!(validate_public_url("http://[2002::1]/").is_err());
+        assert!(validate_public_url("http://[::ffff:1.1.1.1]/").is_ok());
+        assert!(validate_public_url("http://[2001:4860:4860::8888]/").is_ok());
         assert!(validate_public_url("https://user:password@example.com/").is_err());
         assert!(validate_public_url("https://example.com:8443/admin").is_err());
         assert!(validate_public_url("file:///tmp/secret").is_err());

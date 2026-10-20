@@ -73,6 +73,7 @@ mod model;
 mod open_thread;
 mod own_promise;
 mod private_image_memory;
+mod public_ip;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 pub(crate) mod qq_call;
 mod quiet_commitment;
@@ -100,12 +101,6 @@ pub fn run_persona_distill_cli(
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<String> {
     yunxi::corpus_export::run_persona_distill_cli(&args, out)
-}
-
-/// Entry point for the explicit offline Memory v2 migration binary.
-#[doc(hidden)]
-pub async fn run_memory_v2_migration_cli(args: Vec<String>) -> anyhow::Result<String> {
-    yunxi::memory_migration::run_cli(args).await
 }
 
 /// Export canonical Yunxi person data without exposing the PostgreSQL host.
@@ -226,7 +221,7 @@ enum MessageOwner {
 /// observation-only chatter never enters this function and cannot disturb an
 /// active reply. Once Core is selected, the Host handler must not run as well
 /// because both paths can send a visible reply.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner<Interrupt, InterruptFuture, Admission>(
     core_supports_event: bool,
     interrupt_core: Interrupt,
@@ -258,7 +253,7 @@ where
 /// An already-generating reply cannot safely share its ticket with a Core
 /// planner turn; Host's existing semantic queue is the single-owner path for
 /// that case. Core still receives an observation from the Host branch.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner_with_admission_policy<
     Interrupt,
     InterruptFuture,
@@ -741,17 +736,56 @@ async fn main() {
             // 或正文叫了名字，就按点名对待，关系只作她判断的依据。
             let sender_is_admin = crate::model::utils::is_bot_admin(&bot, event.user_id);
             let directly_addressed = crate::yunxi::bridge::group_message_directly_addressed(&event);
-            crate::quiet_judge::judge_inbound_text(
-                Some(group_id),
-                event.user_id,
-                event.borrow_text().unwrap_or_default(),
-                directly_addressed,
-                crate::model::conversation_continuation_active_now(group_id),
-            )
-            .await;
+            let inbound_text = event.borrow_text().unwrap_or_default().to_owned();
+            let has_image = event.message.iter().any(|segment| segment.type_ == "image");
+            let explicit_count = crate::yunxi::bridge::group_message_requests_explicit_batch(
+                &event.message,
+                &inbound_text,
+            );
+            let defer_side_work =
+                if directly_addressed && !sender_is_admin && !has_image && !explicit_count {
+                    let gap_secs = crate::config::get()
+                        .group_interjection()
+                        .effective_addressed_reply_gap_secs();
+                    let snapshot = crate::model::group_reply_budget_snapshot(
+                        group_id,
+                        gap_secs,
+                        crate::model::reply_budget_class(true, false),
+                    )
+                    .await;
+                    crate::quiet_judge::addressed_group_side_work_waits_for_the_gap(
+                        false,
+                        true,
+                        false,
+                        false,
+                        false,
+                        snapshot.gap_remaining_ms,
+                        snapshot.replies_in_window >= snapshot.rate_limit,
+                    )
+                } else {
+                    false
+                };
+            if !defer_side_work {
+                crate::quiet_judge::judge_group_inbound_now(
+                    group_id,
+                    event.user_id,
+                    &inbound_text,
+                    directly_addressed,
+                )
+                .await;
+            }
             if core_supported
                 && should_suppress_core_group_message(&event, &bot, directly_addressed).await
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 println!(
                     "[INFO] Core 群聊入站流量已抑制 (群组: {}, 用户: {})",
                     group_id, event.user_id
@@ -765,6 +799,15 @@ async fn main() {
                 && !sender_is_admin
                 && suppress_repeat_direct_trigger(group_id, event.user_id).await
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 return;
             }
             let group_paused = crate::model::utils::is_group_paused(group_id).await;
@@ -779,11 +822,35 @@ async fn main() {
                 && crate::model::group_conversation_focus_user_now(group_id, event.user_id)
                 && crate::yunxi::bridge::group_message_is_plain_continuation(&event)
             {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 record_group_continuation_cooling(&event).await;
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }
-            let group_decision = bridge.classify_group(&event, group_paused);
+            let group_decision = bridge.classify_group(&event, group_paused, sender_is_admin);
+            if group_decision.handling.ingress_route()
+                == yunxi::bridge::GroupIngressRoute::IntentionalSilence
+            {
+                // 暂停群里的非管理员、且不是 # 命令：故意不回。
+                // 记一份观察给 Core，不进旧聊天路径，也不当成投递失败。
+                if !bridge.is_user_blocked(event.user_id) {
+                    let _ = bridge
+                        .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
+                }
+                info!(
+                    "暂停群的非管理员消息保持静默 (群组: {}, 用户: {})",
+                    group_id, event.user_id
+                );
+                return;
+            }
             if group_decision.handling == yunxi::bridge::GroupCoreHandling::Observe {
                 // Un-addressed group text is observed AND may occasionally be
                 // answered by the host's group_interjection sampler. Routing it
@@ -803,7 +870,24 @@ async fn main() {
                     // 所以把结论一起带走：反事实读数要按 event_id 对到"哪条规则挡下的"。
                     let _ = bridge
                         .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
+                    if defer_side_work {
+                        crate::quiet_judge::judge_group_inbound_now(
+                            group_id,
+                            event.user_id,
+                            &inbound_text,
+                            directly_addressed,
+                        )
+                        .await;
+                    }
                     group_message_event_after_ingress(event, bot, admission).await;
+                } else if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
                 }
                 ConversationCoordinator::abandon_incoming(admission).await;
                 return;
@@ -830,11 +914,21 @@ async fn main() {
                         // 静默门控要给管理员留通道，而 Core 侧只有 PersonId、
                         // 无法自己判管理员；在这里把结论带进去。
                         sender_is_admin,
+                        defer_side_work,
                     )
                 },
             )
             .await;
             if owner == MessageOwner::Host {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 if !bridge.is_user_blocked(event.user_id) {
                     // Core observes unsupported events while the Host keeps the
                     // only visible reply permission for them.
@@ -851,6 +945,15 @@ async fn main() {
                 // still owns the admission in that race and must release it.
                 ConversationCoordinator::abandon_incoming(admission).await;
             } else if owner == MessageOwner::Dropped {
+                if defer_side_work {
+                    crate::quiet_judge::judge_group_inbound_now(
+                        group_id,
+                        event.user_id,
+                        &inbound_text,
+                        directly_addressed,
+                    )
+                    .await;
+                }
                 kovi::log::error!(
                     "Yunxi Core visible group event was not admitted: group_id={} user_id={} message_id={} action=drop",
                     group_id,
@@ -1026,13 +1129,7 @@ async fn main() {
 
         // World Model runtime status (observability only; the runtime itself
         // is fed from inbound events and world facts).
-        {
-            let world_model = config::get().world_model().clone();
-            println!(
-                "[INFO] World Model v4 已启用（shadow_mode={}）",
-                world_model.shadow_mode()
-            );
-        }
+        println!("[INFO] World Model v4 已启用");
 
         let agent_task_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {

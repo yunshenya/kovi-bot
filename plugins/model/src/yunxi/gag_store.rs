@@ -1,30 +1,25 @@
 //! Structured "gag ledger" store: promises, running gags and grudges that the
-//! bot owes or holds, per scope (global / person / conversation), bounded and
-//! Postgres-backed. The host records entries (owner commands / extraction) and
-//! injects open entries into reply context so she "remembers her debts".
+//! bot owes or holds, keyed by person, bounded and Postgres-backed. The host
+//! records entries (owner commands / extraction) and injects open entries into
+//! reply context so she "remembers her debts".
 
 use crate::config::GagLedgerConfig;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
-use sqlx_postgres::{PgPool, Postgres};
+use sqlx_postgres::PgPool;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Global/Conversation scopes are wired by future host paths.
 pub(crate) enum GagScope {
-    Global,
     Person(String),
-    Conversation(String),
 }
 
 impl GagScope {
     fn kind_id(&self) -> (&'static str, Option<&str>) {
         match self {
-            Self::Global => ("global", None),
-            Self::Person(id) => ("person", Some(id)),
-            Self::Conversation(id) => ("conversation", Some(id)),
+            Self::Person(id) => ("person", Some(id.as_str())),
         }
     }
 }
@@ -47,17 +42,10 @@ impl GagKind {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Extra fields are surfaced by future list/UI paths.
 pub(crate) struct GagEntry {
     pub id: Uuid,
     pub kind: GagKind,
     pub text: String,
-    pub state: String,
-    pub occurrence: i64,
-    /// 与列类型一致（`importance INTEGER`）：按 i64 读会被 sqlx 判为类型不匹配。
-    pub importance: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +183,7 @@ impl PostgresGagStore {
     ) -> anyhow::Result<Vec<GagEntry>> {
         let (scope_kind, scope_id) = scope.kind_id();
         let rows = query(
-            "SELECT id, kind, text, state, occurrence, importance, created_at, updated_at
+            "SELECT id, kind, text
              FROM yunxi_gag_entries
              WHERE state = 'open'
                AND (scope_kind = 'global'
@@ -208,10 +196,8 @@ impl PostgresGagStore {
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
-        // `try_get` 而不是 `get`：列类型一旦和这里的 Rust 类型对不上，`get` 是直接
-        // panic 的，而调用方（`#账本`、私聊上下文注入）根本没法处理。这里就踩过一次
-        // ——`importance` 是 INTEGER，却按 i64 读，任何一条 open 条目都会让读账本
-        // panic。让它变成一个可上报的错误。
+        // `try_get` 而不是 `get`：列类型对不上时 `get` 会 panic，而 `#账本`
+        // 和上下文注入处理不了 panic。类型错误要变成可上报的失败。
         rows.into_iter()
             .map(|row| -> anyhow::Result<GagEntry> {
                 Ok(GagEntry {
@@ -222,11 +208,6 @@ impl PostgresGagStore {
                         _ => GagKind::Gag,
                     },
                     text: row.try_get(2)?,
-                    state: row.try_get(3)?,
-                    occurrence: row.try_get(4)?,
-                    importance: row.try_get(5)?,
-                    created_at: row.try_get(6)?,
-                    updated_at: row.try_get(7)?,
                 })
             })
             .collect()
@@ -278,19 +259,6 @@ impl PostgresGagStore {
         }
     }
 
-    #[allow(dead_code)] // wired by the future full-gag management surface.
-    pub(crate) async fn void(&self, id: Uuid) -> anyhow::Result<bool> {
-        let result = query(
-            "UPDATE yunxi_gag_entries SET state = 'void', updated_at = $2
-             WHERE id = $1 AND state = 'open'",
-        )
-        .bind(id)
-        .bind(Utc::now())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
     /// Delete everything for a scope (data-deletion path), returns removed rows.
     pub(crate) async fn delete_for_scope(&self, scope: GagScope) -> anyhow::Result<u64> {
         let (scope_kind, scope_id) = scope.kind_id();
@@ -300,20 +268,6 @@ impl PostgresGagStore {
         )
         .bind(scope_kind)
         .bind(scope_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// Prune old fulfilled/voided entries after the configured TTL.
-    #[allow(dead_code)] // wired by the existing maintenance interval next.
-    pub(crate) async fn prune_stale(&self) -> anyhow::Result<u64> {
-        let cutoff = Utc::now() - chrono::Duration::days(self.config.entry_ttl_days() as i64);
-        let result = query(
-            "DELETE FROM yunxi_gag_entries
-             WHERE state <> 'open' AND updated_at < $1",
-        )
-        .bind(cutoff)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
@@ -352,9 +306,6 @@ fn uuid_prefix_range(prefix: &str) -> Option<(Uuid, Option<Uuid>)> {
         .map(Uuid::from_u128);
     Some((lower, upper))
 }
-
-#[allow(dead_code)]
-fn _assert_postgres_type(_: &Postgres) {}
 
 #[cfg(test)]
 mod tests {
