@@ -19,6 +19,14 @@ use std::sync::Arc;
 /// 所有需要工具访问的主回复都经过这个网关，便于统一超时、计量和审计。
 pub(crate) struct ModelGateway;
 
+/// 一次与回合解耦的模型调用的两种收场。
+pub(crate) enum DetachedOutcome {
+    /// 模型给出了正文（可能仍认不出协议词，那是调用方的事）。
+    Answer(BotMemory),
+    /// 模型服务报错。正文是内部错误信封，不是她的判断。
+    ModelError(BotMemory),
+}
+
 impl ModelGateway {
     /// Complete a tightly scoped protocol repair without appending the style
     /// guidance used by normal chat replies.
@@ -51,6 +59,20 @@ impl ModelGateway {
         messages: &mut [BotMemory],
         max_output_tokens: u32,
     ) -> Option<BotMemory> {
+        match Self::complete_detached_outcome(messages, max_output_tokens).await {
+            DetachedOutcome::Answer(response) => Some(response),
+            DetachedOutcome::ModelError(_) => None,
+        }
+    }
+
+    /// 与 [`Self::complete_detached`] 同一次调用，但把模型报错和正常正文分开。
+    ///
+    /// `complete_detached` 把报错收成 `None`，调用方分不清「传输没给出正文」和
+    /// 「模型服务报错」。shadow 提问要后一种单独记账，并在报错期间停止消耗限额。
+    pub(crate) async fn complete_detached_outcome(
+        messages: &mut [BotMemory],
+        max_output_tokens: u32,
+    ) -> DetachedOutcome {
         // 旁路调用也记一份前缀读数（键是常量：它的"上一轮"就是上一次同类调用）。
         // 为什么值得记：这类调用**比会话轮多得多**（线上实测 13 分钟 9 次 vs 会话轮个位数），
         // 而它们每轮重拼提示词——能不能吃到前缀直接决定账单，而这条线此前完全没有读数。
@@ -69,7 +91,11 @@ impl ModelGateway {
             None,
         )
         .await;
-        (!super::utils::is_model_error_response(&response.content)).then_some(response)
+        if super::utils::is_model_error_response(&response.content) {
+            DetachedOutcome::ModelError(response)
+        } else {
+            DetachedOutcome::Answer(response)
+        }
     }
 
     /// Complete a visible plain-text turn with host-owned persona/state

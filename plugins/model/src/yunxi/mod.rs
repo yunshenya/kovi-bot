@@ -38,6 +38,7 @@ pub(crate) mod oauth;
 mod open_loop_scheduler;
 mod open_loop_store;
 mod owner_lock;
+mod paused_metrics;
 pub(crate) mod peer_context;
 pub(crate) mod planted_truth;
 pub(crate) mod proactive;
@@ -2120,6 +2121,16 @@ pub(crate) async fn record_turn_replay(
             }
             _ => format!("retrieval={trace}"),
         });
+    }
+    let group_paused = paused_metrics::take(event_id);
+    if !paused_metrics::include_replay_in_metrics(group_paused, replay.delivered) {
+        kovi::log::info!(
+            "暂停群未投递回合不写入回放指标：event_id={} attention={} chosen={}",
+            event_id,
+            replay.attention,
+            replay.chosen_action,
+        );
+        return Ok(0);
     }
     replay_store::append(
         pool,

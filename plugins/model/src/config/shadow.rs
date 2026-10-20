@@ -72,6 +72,22 @@ impl ShadowConfig {
     }
 }
 
+/// 覆盖配置把提问限额写成 0 时，启动日志要能看见。
+///
+/// `0` 仍是合法的关断（`validate` 不拒绝它）。没有这句警告时，
+/// 现象只是「读数忽然不涨了」，因为没有提问就没有提问日志。
+#[must_use]
+pub fn shadow_probe_off_warning(ask_burst: u32, ask_per_hour: u32) -> Option<String> {
+    if ask_burst == 0 || ask_per_hour == 0 {
+        Some(format!(
+            "决策 shadow 反事实提问已关闭：ask_burst={ask_burst} ask_per_hour={ask_per_hour}。\
+             0 是合法关断，但覆盖配置写成 0 时不会再有提问日志，读数会停在原地。"
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MAX_ASK_BURST, ShadowConfig};
@@ -118,6 +134,24 @@ mod tests {
         assert!(
             config.validate().is_ok(),
             "0 要能写进去（那是关掉，不是非法值）"
+        );
+        let warning = super::shadow_probe_off_warning(config.ask_burst(), config.ask_per_hour())
+            .expect("写成 0 时启动必须能看见一句警告");
+        assert!(
+            warning.contains("已关闭") && warning.contains("ask_per_hour=0"),
+            "{warning}"
+        );
+        assert!(
+            super::shadow_probe_off_warning(0, 2).is_some(),
+            "突发为 0 同样发不出提问"
+        );
+        assert!(
+            super::shadow_probe_off_warning(
+                ShadowConfig::default().ask_burst(),
+                ShadowConfig::default().ask_per_hour()
+            )
+            .is_none(),
+            "默认限额不该告警"
         );
     }
 

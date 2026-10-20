@@ -53,7 +53,7 @@ pub(crate) use message_actions::{
     LEGACY_FOLLOW_UP_MARKER, MessageDestination, ReplyPlan, bubbles_are_near_duplicates,
 };
 pub(crate) use message_transport::{MessageTransport, MessageTransportError};
-pub(crate) use model_gateway::ModelGateway;
+pub(crate) use model_gateway::{DetachedOutcome, ModelGateway};
 pub(crate) use recall::record_standalone_bot_message;
 pub(crate) use reply_disposition::LEGACY_SILENCE_MARKER;
 pub(crate) use semantic::{REPLY_OR_TOOL_PROTOCOL_MARKERS, UnderstandingRequest, understand};

@@ -424,6 +424,35 @@ fn spontaneous_rate(initiatives: i64, window_days: i64) -> f64 {
     initiatives as f64 / window_days as f64
 }
 
+/// 主动开口的分子：对人的 `reach_out` 投递，加上对会话的自主回合里真正发出去的话。
+///
+/// 两类不重叠。对人的主动接触在投递账本里是 `reach_out`，回放里是 `initiative`。
+/// 对会话的自主发言在回放里是 `autonomous_conversation_tick` + `speak` + 已投递，
+/// 投递账本只记成普通 `send_message`。普通入站回复（`message_received` + `speak`）不算。
+#[must_use]
+pub(crate) fn spontaneous_utterance_count(
+    sent_reach_outs: i64,
+    delivered_autonomous_speaks: i64,
+) -> i64 {
+    sent_reach_outs.saturating_add(delivered_autonomous_speaks)
+}
+
+const SPONTANEOUS_CONVERSATION_EVENT: &str = "autonomous_conversation_tick";
+const SPONTANEOUS_CONVERSATION_ACTION: &str = "speak";
+
+/// 回放行算不算「对会话的自主发言」。与 [`delivered_autonomous_conversation_speaks`] 那条 SQL 是同一条判据。
+#[cfg(test)]
+#[must_use]
+fn counts_as_spontaneous_conversation_speech(
+    event_type: &str,
+    chosen_action: &str,
+    delivered: bool,
+) -> bool {
+    delivered
+        && event_type == SPONTANEOUS_CONVERSATION_EVENT
+        && chosen_action == SPONTANEOUS_CONVERSATION_ACTION
+}
+
 /// **内部标记漏出率**：她真正发出去的正文里，有多少条带着内部标记 / 元叙述 /
 /// 提示词回显。
 ///
@@ -616,6 +645,8 @@ pub(super) async fn read(
 ) -> Result<Baseline, sqlx_core::error::Error> {
     let since = now - Duration::days(window_days);
     let initiatives = sent_reach_outs(pool, since).await?;
+    let conversation_speaks = delivered_autonomous_conversation_speaks(pool, since).await?;
+    let spontaneous = spontaneous_utterance_count(initiatives, conversation_speaks);
     let replay_initiatives = replay_initiatives(pool, since).await?;
     let (leaks, samples) = dialogue_reply_leaks(pool, since).await?;
 
@@ -623,13 +654,15 @@ pub(super) async fn read(
     for id in MetricId::ALL {
         let reading = match id {
             MetricId::SpontaneousSpeechRate => Reading::Measured {
-                value: spontaneous_rate(initiatives, window_days),
+                value: spontaneous_rate(spontaneous, window_days),
                 unit: "次/天",
-                // **两个来源都给出来**：投递账本说"真的发出去了几次"，
-                // 回放账本说"决策层选了几次主动"。它们不一致本身就是信号
-                // （选了却没投递 = 闸门拦住了；投递了却没选 = 账目对不上）。
+                // 分子是两类主动开口之和。回放里的 initiative 只作对照：
+                // 它和对人的 reach_out 是同一件事的两个账本，不能再加一次。
                 note: format!(
-                    "投递账本 reach_out {initiatives} 次、回放账本 initiative {replay_initiatives} 次"
+                    "主动开口 {spontaneous} 次 = 投递账本对人 reach_out {initiatives} 次 + \
+                     回放账本对会话的自主发言 {conversation_speaks} 次\
+                     （{SPONTANEOUS_CONVERSATION_EVENT} 且 {SPONTANEOUS_CONVERSATION_ACTION} 且已投递）；\
+                     回放 initiative {replay_initiatives} 次只作对照，普通入站回复不算"
                 ),
             },
             MetricId::InternalMarkerLeakRate => match leak_rate(leaks, samples) {
@@ -702,6 +735,28 @@ async fn sent_reach_outs(
     sqlx_core::query_scalar::query_scalar(&format!(
         "SELECT COUNT(*) FROM {DELIVERY_TABLE}
           WHERE created_at >= $1 AND action_kind = 'reach_out' AND status = 'sent'"
+    ))
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
+/// 对会话的自主回合里，已经投递出去的发言。
+///
+/// 判据与测试里的 `counts_as_spontaneous_conversation_speech` 同一句：
+/// 自主回合、选了 `speak`、而且 `delivered`。`initiative` 不在这里，
+/// 那些已经由 [`sent_reach_outs`] 计过。
+async fn delivered_autonomous_conversation_speaks(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<i64, sqlx_core::error::Error> {
+    sqlx_core::query_scalar::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {}
+          WHERE occurred_at >= $1
+            AND event_type = '{SPONTANEOUS_CONVERSATION_EVENT}'
+            AND chosen_action = '{SPONTANEOUS_CONVERSATION_ACTION}'
+            AND delivered",
+        replay_store::TABLE
     ))
     .bind(since)
     .fetch_one(pool)
@@ -843,6 +898,11 @@ pub(crate) struct ShadowAgreement {
     /// "分歧率 1/12" 读起来像"她的判断有 8% 与代码相反"，
     /// 而真相是**分母只含能读出来的那些**——另外 10 次提问没有产出任何判断。
     pub(crate) unreadable: usize,
+    /// **问了、模型服务报错**的次数（`model_error`）。
+    ///
+    /// 与 `unavailable` 分开：报错既不是「她会开口」也不是「她不会」，
+    /// 而且提问限额会退回。停机期间不该再把它算进成品率的分母缺口里冒充「没答」。
+    pub(crate) model_error: usize,
 }
 
 /// **一次提问没产出读数**的三种收场（外加"根本没问过"，那一类不在这个结构里）。
@@ -857,6 +917,8 @@ pub(crate) struct ShadowMisses {
     pub(crate) unavailable: usize,
     /// 问了、答了但认不出。
     pub(crate) unreadable: usize,
+    /// 问了、模型服务报错。限额已退回，不进分歧率的两端。
+    pub(crate) model_error: usize,
 }
 
 impl ShadowAgreement {
@@ -890,7 +952,7 @@ impl ShadowAgreement {
     pub(crate) fn describe(&self) -> String {
         // **一次提问都没有**才是"攒得慢是设计如此"；有提问却没读数完全是另一回事，
         // 那种情况必须由下面那半句（没产出读数的次数）说出来，不能混进这一句。
-        let misses = self.unreadable + self.unavailable;
+        let misses = self.unreadable + self.unavailable + self.model_error;
         if self.readings == 0 && self.invalid == 0 && misses == 0 {
             return format!(
                 "影子对拍（近 {} 天）：还没有一条反事实读数——两道门合计 ≤4 条/小时，\
@@ -924,9 +986,9 @@ impl ShadowAgreement {
         }
         if misses > 0 {
             text.push_str(&format!(
-                "；另有 {} 次提问**没产出读数**（模型没答 {}、答了认不出协议词 {}）——\
+                "；另有 {} 次提问**没产出读数**（模型报错 {}、模型没答 {}、答了认不出协议词 {}）——\
                  它们既不算会开口也不算不会开口",
-                misses, self.unavailable, self.unreadable
+                misses, self.model_error, self.unavailable, self.unreadable
             ));
         }
         // **区间要摆在点估计旁边**，不能只在注释里。读了"分歧 1 条"的人不会自己去想
@@ -1042,6 +1104,7 @@ pub(crate) fn shadow_agreement_of(
         invalid: misses.invalid,
         unavailable: misses.unavailable,
         unreadable: misses.unreadable,
+        model_error: misses.model_error,
     };
     for row in rows {
         agreement.readings += 1;
@@ -1103,13 +1166,15 @@ pub(crate) async fn shadow_agreement(
            COUNT(*) FILTER (WHERE shadow_decision IN ('spoke','silent') AND NOT model_consulted)
              AS invalid,
            COUNT(*) FILTER (WHERE shadow_decision = $2) AS missing_answer,
-           COUNT(*) FILTER (WHERE shadow_decision = $3) AS unreadable
+           COUNT(*) FILTER (WHERE shadow_decision = $3) AS unreadable,
+           COUNT(*) FILTER (WHERE shadow_decision = $4) AS model_error
          FROM {} WHERE occurred_at >= $1",
         replay_store::TABLE
     ))
     .bind(since)
     .bind(super::decision_shadow_ask::UNAVAILABLE_READING)
     .bind(super::decision_shadow_ask::UNREADABLE_READING)
+    .bind(super::decision_shadow_ask::MODEL_ERROR_READING)
     .fetch_one(pool)
     .await?;
     let count = |name: &str| -> usize {
@@ -1123,6 +1188,7 @@ pub(crate) async fn shadow_agreement(
             invalid: count("invalid"),
             unavailable: count("missing_answer"),
             unreadable: count("unreadable"),
+            model_error: count("model_error"),
         },
     ))
 }
@@ -1218,10 +1284,10 @@ pub(super) fn may_produce_a_visible_reply(event_type: &str) -> Option<bool> {
 mod tests {
     use super::{
         Availability, Baseline, CoverageRow, LabelFrame, MetricId, MetricReading, Reading,
-        ShadowMisses, ShadowRow, availability, count_leaks, coverage_of,
-        is_counterfactual_divergence, leak_rate,
-        may_produce_a_visible_reply as may_produce_a_visible_reply_for, shadow_agreement_of,
-        spontaneous_rate,
+        ShadowMisses, ShadowRow, availability, count_leaks,
+        counts_as_spontaneous_conversation_speech, coverage_of, is_counterfactual_divergence,
+        leak_rate, may_produce_a_visible_reply as may_produce_a_visible_reply_for,
+        shadow_agreement_of, spontaneous_rate, spontaneous_utterance_count,
     };
 
     /// **真库那一段也要走一遍**：查询里的列名、`would_*` 的白名单、
@@ -1596,6 +1662,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(agreement.readings, 12);
@@ -1617,12 +1684,33 @@ mod tests {
                 invalid: 0,
                 unavailable: 40,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(
             shifted.divergence_bounds(),
             agreement.divergence_bounds(),
             "模型没答既不能证明会开口也不能证明不会，两端都不该动"
+        );
+        let outage = shadow_agreement_of(
+            7,
+            &rows(1, 11),
+            ShadowMisses {
+                invalid: 0,
+                unavailable: 4,
+                unreadable: 6,
+                model_error: 50,
+            },
+        );
+        assert_eq!(
+            outage.divergence_bounds(),
+            agreement.divergence_bounds(),
+            "模型报错退回限额，不进分歧率的两端"
+        );
+        assert!(
+            outage.describe().contains("模型报错 50"),
+            "{}",
+            outage.describe()
         );
 
         // **两端相等时摘要里不印**（印出来只是"100%~100%"这种占字数的话），
@@ -1746,6 +1834,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(agreement.readings, 0);
@@ -1785,6 +1874,7 @@ mod tests {
                 invalid: 0,
                 unavailable: 4,
                 unreadable: 6,
+                model_error: 0,
             },
         );
         assert_eq!(mixed.readings, 12);
@@ -1925,6 +2015,48 @@ mod tests {
         assert_eq!(spontaneous_rate(7, 7), 1.0);
         assert_eq!(spontaneous_rate(0, 7), 0.0);
         assert_eq!(spontaneous_rate(3, 0), 0.0);
+    }
+
+    /// 主动开口 = 对人的 reach_out + 对会话的自主发言。普通回复不算，initiative 不重复加。
+    #[test]
+    fn spontaneous_speech_counts_reach_outs_and_autonomous_conversation_sends() {
+        assert_eq!(spontaneous_utterance_count(2, 3), 5);
+        assert_eq!(spontaneous_utterance_count(0, 0), 0);
+        assert_eq!(
+            spontaneous_rate(spontaneous_utterance_count(0, 4), 2),
+            2.0,
+            "只有对会话的自主发言时，率也不该再是 0"
+        );
+        assert!(counts_as_spontaneous_conversation_speech(
+            "autonomous_conversation_tick",
+            "speak",
+            true
+        ));
+        assert!(
+            !counts_as_spontaneous_conversation_speech(
+                "autonomous_conversation_tick",
+                "speak",
+                false
+            ),
+            "没投递出去的自主回合不是开口"
+        );
+        assert!(
+            !counts_as_spontaneous_conversation_speech(
+                "autonomous_conversation_tick",
+                "initiative",
+                true
+            ),
+            "对人的 initiative 已经在 reach_out 里，这里再加就重复"
+        );
+        assert!(!counts_as_spontaneous_conversation_speech(
+            "autonomous_conversation_tick",
+            "silent",
+            true
+        ));
+        assert!(
+            !counts_as_spontaneous_conversation_speech("message_received", "speak", true),
+            "别人先说话、她接话，不是主动开口"
+        );
     }
 
     /// 漏出判据用的是**运行时那一套**：正常聊天不算漏，元叙述与协议残留才算。

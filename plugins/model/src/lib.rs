@@ -1130,6 +1130,11 @@ async fn main() {
         // World Model runtime status (observability only; the runtime itself
         // is fed from inbound events and world facts).
         println!("[INFO] World Model v4 已启用");
+        if let Some((burst, per_hour)) = config::shadow_ask_limits()
+            && let Some(warning) = config::shadow_probe_off_warning(burst, per_hour)
+        {
+            eprintln!("[WARN] {warning}");
+        }
 
         let agent_task_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
