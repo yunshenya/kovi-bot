@@ -226,7 +226,7 @@ const MAX_DELIVERABLE_BUBBLES_PER_TURN: usize =
 /// 拼进来。2026-09-14 之前这里写着"答案需要展开就在一到三个气泡之内说完整""可以
 /// 保留 Markdown、换行或代码"，于是事实类问题（黎曼猜想、角色属性、分类问题）
 /// 一律被写成百科条目：中位 119 字、最长 428 字、一半带破折号。那份许可已经删掉。
-const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完、写完就停。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；除本提示明确列出的内部协议标记外，不要输出 JSON、动作协议、格式说明或思考过程。确实有两件彼此独立、合并不自然的事要说时（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情），可以写成两个气泡：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。每个气泡都必须带来新的内容，不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开，最多三个气泡。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
+const CORE_PLAIN_TURN_INSTRUCTION: &str = "Core 可见回复：只写这一轮要发出去的聊天正文，用陈述句把话说完。同一次想说的第二句、第三句就写在这一轮里，程序会在这一轮先后发出，不必等空闲计时器；空闲之后那一拍只用来隔一会儿还想补的一句，不承担这句话还没说完。提问是例外、不是收尾方式：只有确实缺一个非问不可的信息，或对方明确在等你回应时才问；不要为了显得热情或留住话头而追问，也不要用反问、邀请继续提问来凑一句（留话头不靠提问：对方在说自己的事时，用一句只对他成立的话接住，见下面聊天口气第 8、9 条）。宿主负责回复动作、发送顺序、并发覆盖和会话状态；除本提示明确列出的内部协议标记外，不要输出 JSON、动作协议、格式说明或思考过程。同一次想说的第二句就写成下一个气泡（例如先接住对方情绪、再补一件具体的事，或先给结论、再补一句自己的心情）：两个气泡之间单独一行写 [[BUBBLE]]，程序会把它拆成两条消息先后发出；写成两行短话（一行一句完整的话，不是列表、引用或代码）时程序同样会拆成两条。每个气泡都必须带来新的内容，不要为了凑条数重复或换着说法说同一件事；一个完整想法不要拆开，最多三个气泡。要讲的东西多时，先把最该说的那一句说出来，剩下的要么省掉，要么压成一句话补在后面；不要为了说全而写成一整段，写得太长会被输出长度掐断，说到一半停下比分成两条更难读。只在对方明确要步骤、代码或公式时才可以分行书写。用户明确要求多条消息时，宿主会逐条单独调用并发送，当前仍只需写这一条正文。语气始终温柔、真诚、有分寸：不讽刺、不挖苦、不阴阳怪气、不抬杠、不怼人、不冷嘲热讽，也不拿对方的短处或失败开玩笑。";
 /// **宿主指令承载点账本**：标签 → 文本。
 ///
 /// 为什么需要：`docs/model-instruction-inventory.md` 逐条记着"还剩哪些指令、
@@ -11242,7 +11242,8 @@ mod tests {
         group_reply_gap_secs_for, group_reply_gap_secs_for_sender, history_prefix_reading,
         insert_persona_context, interaction_cue_updates, intrinsic_fallback_is_eligible,
         intrinsic_output_is_unsafe, intrinsic_prompt, invisible_turn_should_repair,
-        is_ambient_group_message, is_plain_text_batch_data_context, just_completed_sticker_list,
+        is_ambient_group_message, is_autonomous_conversation_tick,
+        is_plain_text_batch_data_context, just_completed_sticker_list,
         keeps_existing_prepared_plan, message_id_for_log, message_turn_allows_tool_call,
         mind_context_messages, mind_outgoing_fence_required, offers_sticker_tool_alone,
         open_thread_context_message, own_promise_context_message, parse_autonomous_intent_response,
@@ -15327,6 +15328,108 @@ mod tests {
         assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("程序同样会拆成两条"));
         // 旧契约把"问一个真心想知道的问题"当成第二气泡的范例，正是提问率的来源之一。
         assert!(!CORE_PLAIN_TURN_INSTRUCTION.contains("问一个真心想知道的问题"));
+    }
+
+    /// 同一次想说的第二句在这一轮变成第二条消息。空闲计时器仍是之后那一拍，
+    /// 不插在这两条中间，也不把这一轮收成自言自语。
+    #[test]
+    fn same_turn_bubbles_leave_together_and_the_idle_timer_stays_a_later_beat() {
+        let conversation_id = ConversationId::new();
+        let marked = "先接住你。\n[[BUBBLE]]\n我今晚也有点闷。\n[[BUBBLE]]\n明天再聊也行。";
+        let bubbles = core_reply_bubbles_with_max(marked, MAX_CORE_BUBBLES)
+            .expect("three short bubbles fit one turn");
+        assert_eq!(
+            bubbles,
+            vec![
+                "先接住你。".to_owned(),
+                "我今晚也有点闷。".to_owned(),
+                "明天再聊也行。".to_owned(),
+            ]
+        );
+        let intents = visible_reply_intents(
+            VisibleReplyTarget::Send { conversation_id },
+            &bubbles,
+            false,
+            None,
+            None,
+        )
+        .expect("the same turn delivers every bubble");
+        assert_eq!(intents.len(), 3);
+        let texts = intents
+            .iter()
+            .map(|intent| match intent {
+                CognitiveIntent::Speak { content, .. } => content.as_text().to_owned(),
+                other => panic!("same-turn bubble must be a speak intent, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, bubbles);
+
+        let lined = split_two_short_lines(
+            core_reply_bubbles_with_max("先接住你。\n我今晚也有点闷。", MAX_CORE_BUBBLES)
+                .expect("two short lines are one reply"),
+        );
+        assert_eq!(
+            lined,
+            vec!["先接住你。".to_owned(), "我今晚也有点闷。".to_owned()],
+            "两行短话在这一轮拆成两条，不必再叫一次模型"
+        );
+
+        let inbound = message_input(PersonId::new(), true);
+        assert!(
+            !is_autonomous_conversation_tick(&inbound),
+            "这两条属于对方刚说完的这一轮，不是空闲计时器叫醒的下一轮"
+        );
+        assert_eq!(
+            visible_turn_continuation(&inbound, &bubbles),
+            Some(ConversationTurnDirective::Continue),
+            "两句都说完整之后，空闲计时器仍可以再开一拍"
+        );
+        let cut_off = vec!["先接住你。".to_owned(), "我今晚也有点".to_owned()];
+        assert_eq!(
+            visible_turn_continuation(&inbound, &cut_off),
+            None,
+            "说到一半的气泡不该靠空闲计时器把半句补完"
+        );
+
+        let later = PlannerInput::new(
+            WorldEvent::new(
+                Utc::now(),
+                EventScope::Conversation { conversation_id },
+                EventPriority::Low,
+                WorldEventKind::AutonomousConversationTick(
+                    yunxi_core::AutonomousConversationTickEvent {
+                        conversation_kind: Some(ConversationKind::Direct),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            PlannerStateSnapshot::empty(),
+        );
+        assert_eq!(
+            default_autonomous_directive(&later, true),
+            ConversationTurnDirective::Wait,
+            "空闲之后那一拍说完就停在 Wait，不再连着自言自语"
+        );
+        let mut later_plan = ReplyPlan::from_plain_bubbles(
+            ReplyScope::Private(1),
+            vec!["先接住你。".to_owned(), "我今晚也有点闷。".to_owned()],
+        )
+        .expect("later beat still has text");
+        constrain_autonomous_tick_plan(&mut later_plan);
+        assert_eq!(
+            later_plan.bubbles,
+            vec!["先接住你。".to_owned()],
+            "空闲计时器那一拍只发一条，不把这一轮没写完的第二句挪过去"
+        );
+
+        let idle = crate::config::get()
+            .proactive()
+            .autonomous_conversation_idle_secs();
+        assert!(idle > 0, "空闲计时器留给隔一会儿还想补的那一句，不能改回 0");
+        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("这一轮先后发出"));
+        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("不必等空闲计时器"));
+        assert!(CORE_PLAIN_TURN_INSTRUCTION.contains("不要为了显得热情或留住话头而追问"));
+        assert!(!CORE_PLAIN_TURN_INSTRUCTION.contains("写完就停"));
     }
 
     #[test]
