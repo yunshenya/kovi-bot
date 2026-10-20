@@ -3798,6 +3798,9 @@ fn active_mind_no_output_plan(
 ///
 /// 这条否决只作用于**未点名**的群聊消息：被 `@`、被引用、显式请求、命令、
 /// 工具轮次都不受影响（它们的 baseline 本来就是 Reply）。
+///
+/// 入站消息带上表达提案之后，函数开头就返回：Mind 判 silent 不会在热路径
+/// 上变成硬观察。未点名说不说，看采样器和张力对采样概率的缩放。
 fn ambient_group_interjection_veto(
     input: &PlannerInput,
     projection: &MindDecisionProjection,
@@ -3861,6 +3864,9 @@ const MIN_NUMERIC_SLANG_CHARS: usize = 3;
 ///    这条会被静默"，可见回复一条不少——上线前先用真实数据确认判据不误伤。
 /// 3. **不是封禁**。张力有 3 天半衰期的自然漂移，善意会主动降温；到期或回暖
 ///    就回到照常，没有需要人工解封的状态留在这里。
+///
+/// 表达提案存在时这道张力硬静默同样直接返回。热路径的入站消息都带提案，
+/// 张力不在这里把回合掐掉，只通过采样概率的缩放起作用。
 fn silence_gate_plan(input: &PlannerInput, sender_is_admin: bool) -> Option<DecisionPlan> {
     if input.expression_proposal.is_some() {
         return None;
@@ -3945,7 +3951,7 @@ fn ambient_mind_intent_present(input: &PlannerInput, projection: &MindDecisionPr
 fn active_visible_disposition(
     input: &PlannerInput,
     projection: &MindDecisionProjection,
-    content: &str,
+    _content: &str,
     mind_output_eligible: bool,
 ) -> DecisionDisposition {
     if input.mind.influence_mode() != MindInfluenceMode::Active
@@ -3955,9 +3961,6 @@ fn active_visible_disposition(
         return DecisionDisposition::Reply;
     }
     match projection.disposition() {
-        DecisionDisposition::AskQuestion if !looks_like_question(content) => {
-            DecisionDisposition::Reply
-        }
         DecisionDisposition::AskQuestion
         | DecisionDisposition::ChangeTopic
         | DecisionDisposition::ResumeAgenda => projection.disposition(),
@@ -3988,11 +3991,6 @@ fn batch_fence_action_key(idempotency_keys: &[String]) -> Option<&str> {
     idempotency_keys.first().map(String::as_str)
 }
 
-fn looks_like_question(content: &str) -> bool {
-    let content = content.trim();
-    content.contains('?') || content.contains('？')
-}
-
 fn is_conflicting_core_protocol(content: &str) -> bool {
     [
         "Core 单轮语义协议",
@@ -4018,7 +4016,7 @@ fn is_tool_registry_instruction(content: &str) -> bool {
         || content.starts_with(TOOL_REGISTRY_UNAVAILABLE_INSTRUCTION)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn parse_direct_repair_output(
     content: &str,
     scope: ReplyScope,
@@ -4550,9 +4548,6 @@ struct RouteContext {
 enum VisibleReplyTarget {
     Response {
         conversation_id: ConversationId,
-        /// Inbound message this turn is answering (kept for diagnostics / future use).
-        #[allow(dead_code)]
-        message_id: MessageId,
         /// What to attach as a QQ 引用 on the first bubble.
         ///
         /// Groups keep `Some(inbound)` so the thread is clear. Direct leaves this
@@ -4734,6 +4729,8 @@ struct HostMessageContext {
     /// 进提示词的口径见 [`CORE_MEMORY_IDENTITY_INSTRUCTION`]：**默认用当前群名片称呼
     /// 对方**（群里大家看见的叫法），QQ 昵称只作次要对照。
     sender_names: super::memory_writeback::SenderNames,
+    /// 群聊点名还差回复间隔。quiet judge 留到等完再跑，识图本来就在那之后。
+    quiet_judge_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -4906,7 +4903,7 @@ impl HostToolTurnRegistry {
     /// Registering the same event-local capability twice is rejected. It must
     /// never replace an older ticket that an already-materialized action could
     /// subsequently claim.
-    #[allow(dead_code)]
+    #[cfg(test)]
     async fn register(
         &self,
         idempotency_key: &str,
@@ -4919,6 +4916,7 @@ impl HostToolTurnRegistry {
             .await
     }
 
+    #[cfg(test)]
     async fn register_with_source(
         &self,
         idempotency_key: &str,
@@ -4942,6 +4940,7 @@ impl HostToolTurnRegistry {
         .await
     }
 
+    #[cfg(test)]
     async fn register_with_policy(
         &self,
         idempotency_key: &str,
@@ -5064,7 +5063,7 @@ impl HostToolTurnRegistry {
 
     /// Consume one exact capability. Any mismatch leaves the registered entry
     /// untouched, so a forged action cannot revoke the legitimate action.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn claim(
         &self,
         idempotency_key: &str,
@@ -5241,11 +5240,6 @@ impl std::fmt::Debug for KoviModelBackend {
 }
 
 impl KoviModelBackend {
-    #[allow(dead_code)] // Kept for domain-only hosts that do not inject a runtime.
-    pub(crate) fn new(bot: Arc<RuntimeBot>, identities: Arc<PostgresIdentityStore>) -> Arc<Self> {
-        Self::new_with_intrinsic(bot, identities, super::intrinsic_runtime::install())
-    }
-
     pub(crate) fn new_with_intrinsic(
         bot: Arc<RuntimeBot>,
         identities: Arc<PostgresIdentityStore>,
@@ -5293,46 +5287,6 @@ impl KoviModelBackend {
 
     pub(crate) fn intrinsic_runtime(&self) -> Arc<IntrinsicHostRuntime> {
         Arc::clone(&self.intrinsic)
-    }
-
-    /// Predict turn decision using neuro (if available), with rule fallback.
-    ///
-    /// Returns None if neuro unavailable (model missing, circuit breaker tripped, etc.),
-    /// caller should use rule-based decision.
-    ///
-    /// Now wired into Core via TurnDecisionAdvisor. Core consults the advisor
-    /// after the rule speak/silent decision is known from the plan and before
-    /// speak intents dispatch (`CognitiveRuntime::apply_neuro_speak_gate`).
-    #[allow(dead_code)]
-    pub(crate) fn predict_turn_neuro(
-        &self,
-        replay: &yunxi_core::TurnReplay,
-    ) -> Option<yunxi_neuro::TurnDecisionOutput> {
-        let runtime = self.neuro_runtime.as_ref()?;
-
-        // Extract features from replay (align with export format)
-        // Note: state_delta is now a String (joined with "；"), count segments
-        let state_delta_lines = replay
-            .state_delta
-            .split('；')
-            .filter(|s| !s.is_empty())
-            .count();
-
-        let mut features_row = yunxi_neuro::TurnReplayRow {
-            salience: replay.salience.into(),
-            attention: replay.attention.clone(),
-            priority: replay.priority.clone(),
-            scope_kind: replay.scope_kind.clone(),
-            event_type: replay.event_type.clone(),
-            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
-            chosen_action: replay.chosen_action.clone(),
-            hour_of_day: replay.hour_of_day,
-            ..yunxi_neuro::TurnReplayRow::default()
-        };
-        features_row.apply_pre_decision(replay);
-
-        let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
-        runtime.predict_turn_decision(&turn_features.features)
     }
 
     async fn complete_with_intrinsic(
@@ -5755,6 +5709,7 @@ impl KoviModelBackend {
     /// Bind the host admission captured at ingress to the exact Core message.
     /// The planner consumes this once; a missing entry makes visible output
     /// fail closed instead of borrowing a newer conversation ticket.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn register_incoming(
         &self,
         message_id: MessageId,
@@ -5763,6 +5718,7 @@ impl KoviModelBackend {
         sender_is_admin: bool,
         sender_user_id: i64,
         sender_names: super::memory_writeback::SenderNames,
+        quiet_judge_deferred: bool,
     ) {
         self.inbound_speakers
             .lock()
@@ -5776,6 +5732,7 @@ impl KoviModelBackend {
                 sender_is_admin,
                 sender_user_id,
                 sender_names,
+                quiet_judge_deferred,
             },
         );
         if let Some(displaced) = displaced {
@@ -6093,7 +6050,7 @@ fn classify_persistent_person_identity(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn visible_reply_intent(target: VisibleReplyTarget, content: String) -> Option<CognitiveIntent> {
     visible_reply_intents(target, &[content], false, None, None)?
         .into_iter()
@@ -6357,7 +6314,7 @@ fn open_thread_context_message(input: &PlannerInput) -> Option<BotMemory> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn autonomous_conversation_protocol() -> &'static str {
     CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION
 }
@@ -6392,39 +6349,6 @@ fn parse_intrinsic_autonomous_directive(content: &str) -> Option<ConversationTur
         "end" | "结束" => Some(ConversationTurnDirective::End),
         _ => None,
     }
-}
-
-#[allow(dead_code)]
-async fn evaluate_autonomous_intent(
-    messages: &[BotMemory],
-    reply_ticket: ReplyTicket,
-    vision_images: &[crate::vision::VisionImage],
-) -> Option<ConversationTurnDirective> {
-    if !is_current(reply_ticket).await {
-        return None;
-    }
-    let mut intent_messages = messages.to_vec();
-    intent_messages.insert(
-        0,
-        BotMemory {
-            role: Roles::System,
-            content: CORE_AUTONOMOUS_INTENT_PROTOCOL.to_owned(),
-        },
-    );
-    let response = ModelGateway::complete_without_tools_or_reply_guidance(
-        &mut intent_messages,
-        reply_ticket,
-        Some(256),
-        vision_images,
-        None,
-    )
-    .await?;
-    if !is_current(reply_ticket).await
-        || crate::model::utils::is_model_error_response(&response.content)
-    {
-        return None;
-    }
-    parse_autonomous_intent_response(&response.content)
 }
 
 pub(super) fn parse_autonomous_intent_response(content: &str) -> Option<ConversationTurnDirective> {
@@ -6764,7 +6688,7 @@ fn person_profile_facts(
     facts
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn strong_reply_repair_needed(
     has_visible_reply: bool,
     recovery_required: bool,
@@ -7798,6 +7722,9 @@ impl ModelBackend for KoviModelBackend {
             let sender_is_admin = incoming_guard
                 .as_ref()
                 .is_some_and(|guard| guard.context().sender_is_admin);
+            let quiet_judge_deferred = incoming_guard
+                .as_ref()
+                .is_some_and(|guard| guard.context().quiet_judge_deferred);
             if let Some(plan) = silence_gate_plan(input, sender_is_admin) {
                 return Ok(plan);
             }
@@ -7827,6 +7754,28 @@ impl ModelBackend for KoviModelBackend {
                 crate::model::finish(admission.ticket).await;
                 return Ok(DecisionPlan::silent());
             }
+            // 点名间隔等完（或排队期间间隔已经走完）之后，再做 quiet judge。
+            // 轮次已经被顶掉就不再判定，避免把一句「别说了」记到已经作废的回合上。
+            // 私聊不会带这个标记。识图在更后面，同样等这一步结束。
+            if quiet_judge_deferred
+                && let Some(admission) = incoming_admission
+                && let ReplyScope::Group(group_id) = admission.ticket.scope()
+                && is_current(admission.ticket).await
+                && let WorldEventKind::MessageReceived(message) = input.event.kind()
+            {
+                let sender_user_id = incoming_guard
+                    .as_ref()
+                    .map(|guard| guard.context().sender_user_id)
+                    .unwrap_or_default();
+                crate::quiet_judge::judge_inbound_text(
+                    Some(group_id),
+                    sender_user_id,
+                    message.content.as_text(),
+                    true,
+                    crate::model::conversation_continuation_active_now(group_id),
+                )
+                .await;
+            }
             let context = match self.context(input).await {
                 PersistentRouteLookup::Found(context) => context,
                 PersistentRouteLookup::AuthoritativeMiss => {
@@ -7851,16 +7800,35 @@ impl ModelBackend for KoviModelBackend {
             let (message, reply_target, prompt, source, allow_tool_call) = match input.event.kind()
             {
                 WorldEventKind::MessageReceived(message) => {
-                    if message.stop_requested
-                        || message.content.as_text().trim_start().starts_with('#')
-                    {
+                    // 推迟判定的那一轮，入站时 overlay 还没写上，stop_requested 是旧的。
+                    // 判定之后再读一次：请求安静的这一轮仍可回一句，之后才静下来。
+                    let stop_requested = if quiet_judge_deferred {
+                        let group_id = incoming_admission.and_then(|admission| {
+                            match admission.ticket.scope() {
+                                ReplyScope::Group(group_id) => Some(group_id),
+                                _ => None,
+                            }
+                        });
+                        let sender_user_id = incoming_guard
+                            .as_ref()
+                            .map(|guard| guard.context().sender_user_id)
+                            .unwrap_or_default();
+                        crate::quiet_commitment::observe_inbound_text(
+                            group_id,
+                            sender_user_id,
+                            message.content.as_text(),
+                            message.addressed_to_agent || message.replies_to_agent,
+                        )
+                    } else {
+                        message.stop_requested
+                    };
+                    if stop_requested || message.content.as_text().trim_start().starts_with('#') {
                         return Ok(DecisionPlan::silent());
                     }
                     (
                         Some(message),
                         VisibleReplyTarget::Response {
                             conversation_id: message.conversation_id,
-                            message_id: message.message_id,
                             // Direct: do not quote the inbound by default. Only
                             // carry a quote when the peer already pointed at a
                             // specific earlier line (clarifying that one).
@@ -8376,6 +8344,8 @@ impl ModelBackend for KoviModelBackend {
                 message.is_some_and(|message| !message.content.as_text().trim().is_empty());
             let explicit_request = explicit_image_request(message, carries_images, carries_text);
             let mut expects_vision = !vision_disabled && carries_images;
+            // 识图在点名间隔等完、quiet judge 跑完之后。带图的点名不进提前等待，
+            // 所以它们的识图仍在本轮立刻发生；普通点名文本没有图，这里是空操作。
             let (vision_images, vision_resolution_error) = if expects_vision {
                 match crate::vision::resolve_image_urls(&vision_attachments, &self.bot).await {
                     Ok(images) if !images.is_empty() => (images, None),
@@ -11218,9 +11188,10 @@ mod tests {
         MessageUnderstanding, MindCandidates, PersistentRouteLookup, QqConversation,
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
-        active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
-        affect_tone_guidance, ambient_group_interjection_veto, assemble_core_messages,
-        autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
+        active_mind_no_output_plan, active_visible_disposition, addressed_gap_wait_ms,
+        addressed_text_can_wait_before_context, affect_tone_guidance,
+        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
+        autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity,
         constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,
@@ -11286,11 +11257,12 @@ mod tests {
         EventPriority, EventScope, GoalDraft, GoalKind, IdentityStoreError, InteractionCues,
         InteractionCuesObservedEvent, InterestId, InterestSnapshot, MessageContent, MessageId,
         MessageReceivedEvent, MessageSentEvent, MindDecisionProjection, MindInfluenceMode,
-        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OwnPromiseBrief,
-        Owner, PersonId, PlannerInput, PlannerStateSnapshot, ProactiveCandidate, ProactiveMotive,
-        ProspectiveMemoryEvent, RelationState, SelfModel, SelfModelSnapshot, SpeakTarget,
-        StateUpdateProposal, ToolNotificationPolicy, WorkingState, WorkingStateConfig, WorldEvent,
-        WorldEventKind, event_action_idempotency_key, planned_action_idempotency_key,
+        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OpenQuestionId,
+        OpenQuestionSnapshot, OwnPromiseBrief, Owner, PersonId, PlannerInput, PlannerStateSnapshot,
+        ProactiveCandidate, ProactiveMotive, ProspectiveMemoryEvent, RelationState, SelfModel,
+        SelfModelSnapshot, SpeakTarget, StateUpdateProposal, ToolNotificationPolicy, WorkingState,
+        WorkingStateConfig, WorldEvent, WorldEventKind, event_action_idempotency_key,
+        planned_action_idempotency_key,
     };
 
     fn message_input(person_id: PersonId, visible_reply_allowed: bool) -> PlannerInput {
@@ -13562,7 +13534,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id: MessageId::new(),
                 quote_message_id: Some(MessageId::new()),
             },
             &["一闪一闪亮晶晶".to_string()],
@@ -15012,7 +14983,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id: MessageId::new(),
                 quote_message_id: Some(MessageId::new()),
             },
             &[],
@@ -15035,7 +15005,6 @@ mod tests {
             visible_reply_intents(
                 VisibleReplyTarget::Response {
                     conversation_id,
-                    message_id: MessageId::new(),
                     quote_message_id: Some(MessageId::new()),
                 },
                 &[],
@@ -15079,7 +15048,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             &["我在的呀。".to_string(), "你还在忙吗？".to_string()],
@@ -15110,11 +15078,9 @@ mod tests {
     #[test]
     fn direct_response_does_not_auto_quote_the_inbound() {
         let conversation_id = ConversationId::new();
-        let message_id = MessageId::new();
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: None,
             },
             &["我在的。".to_string()],
@@ -15563,7 +15529,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             &["第一条".to_string(), "第二条".to_string()],
@@ -16489,6 +16454,112 @@ mod tests {
         assert!(
             ambient_group_interjection_veto(&proposed, &projection).is_none(),
             "表达提案必须越过宿主的未点名软否决，进入一次模型复核"
+        );
+    }
+
+    /// 开关保持开着，硬否决的代码也还在；热路径上的提案仍然直接走过去。
+    #[test]
+    fn ambient_hard_veto_stays_configured_but_a_proposal_still_walks_past_it() {
+        assert!(
+            crate::config::GroupInterjectionConfig::default().ambient_requires_mind_intent(),
+            "结构体默认仍要求 Mind 由头"
+        );
+        assert!(
+            crate::config::get()
+                .group_interjection()
+                .ambient_requires_mind_intent(),
+            "已加载的配置也保持 true，这道门没有被关掉，也没有被重新接成唯一出口"
+        );
+        let input = group_message_input(false);
+        let projection = MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        assert!(
+            ambient_group_interjection_veto(&input, &projection).is_some(),
+            "没有提案时，未点名回合仍然保持观察"
+        );
+        let proposed = input.with_expression_proposal(ordinary_silence_proposal());
+        let projection =
+            MindDecisionProjection::for_input(&proposed, baseline_disposition(&proposed));
+        assert!(
+            ambient_group_interjection_veto(&proposed, &projection).is_none(),
+            "有表达提案时硬否决不再生效"
+        );
+        assert!(
+            active_mind_no_output_plan(&proposed, &projection).is_none(),
+            "有表达提案时 Active Mind 的提前截断也不再生效"
+        );
+    }
+
+    /// Mind 要追问时，正文里没有问号也仍然是追问。点名不靠问号，也不靠别的词表。
+    #[test]
+    fn ask_question_without_a_question_mark_stays_ask_question() {
+        let question_id = OpenQuestionId::new();
+        let mind = MindSnapshot::new(
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![OpenQuestionSnapshot {
+                id: question_id,
+                scope: MindScope::Global,
+                question: "前后说法是不是两回事".to_owned(),
+                salience: 0.8,
+                version: 1,
+            }],
+            vec![AgendaItemSnapshot {
+                id: AgendaItemId::new(),
+                scope: MindScope::Global,
+                kind: AgendaItemKind::OpenQuestion,
+                summary_key: format!("open_question:{question_id}"),
+                salience: 0.8,
+                activation: 0.8,
+                version: 1,
+            }],
+            Vec::new(),
+            MindInfluenceMode::Active,
+            1,
+            Utc::now(),
+        )
+        .expect("active mind snapshot");
+        let input = PlannerInput::new(
+            WorldEvent::message_received(
+                EventPriority::Normal,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id: ConversationId::new(),
+                    sender: PersonId::new(),
+                    content: MessageContent::text("你猜"),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: false,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            ),
+            PlannerStateSnapshot::empty(),
+        )
+        .with_mind(mind);
+        let projection = MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        assert_eq!(
+            projection.disposition(),
+            DecisionDisposition::AskQuestion,
+            "未点名、又接得上开放问题，Mind 的判定就是追问"
+        );
+        assert_eq!(
+            active_visible_disposition(&input, &projection, "你猜", true),
+            DecisionDisposition::AskQuestion,
+            "可见回复不再因为正文没有问号把追问降成普通回答"
+        );
+        let addressed = group_message_input(true).with_mind(input.mind.clone());
+        let addressed_projection =
+            MindDecisionProjection::for_input(&addressed, baseline_disposition(&addressed));
+        assert_eq!(
+            addressed_projection.disposition(),
+            DecisionDisposition::Reply,
+            "点名回合先回答对方，不把开放问题插到这一轮前面"
         );
     }
 
@@ -17738,6 +17809,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
@@ -17788,6 +17860,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
@@ -17917,6 +17990,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
@@ -18730,6 +18804,7 @@ mod tests {
                     Some("群名片"),
                     Some("QQ昵称"),
                 ),
+                quiet_judge_deferred: false,
             };
             let mut cache = HostMessageContextCache::new(2);
 
@@ -19469,7 +19544,6 @@ mod tests {
         let intent = visible_reply_intent(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             "reply".to_string(),

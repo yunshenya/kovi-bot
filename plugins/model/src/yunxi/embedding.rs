@@ -131,7 +131,7 @@ impl EmbeddingClient {
     /// 实测它纠正过嵌入的真实错误：查询"我喜欢安静的地方"时，嵌入把"她喜欢看书"排在
     /// 真正相关的"他讨厌吵闹的环境"前面——因为共用了一个"喜欢"。重排的分数也分得开
     /// 得多（0.276 / 0.041 / 0.0002，而余弦挤在 0.36–0.52）。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<usize>> {
         if documents.is_empty() {
             return Ok(Vec::new());

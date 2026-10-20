@@ -1026,7 +1026,7 @@ pub struct ProspectiveMemoryEvent {
 ///
 /// 这三个类型都是**宿主投影**：它们由宿主从配置与读数折出来，Core 不读配置、
 /// 也不修改它们。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AutonomousConversationTickEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_kind: Option<ConversationKind>,
@@ -1048,6 +1048,10 @@ pub struct AutonomousConversationTickEvent {
     /// 判据表（宿主从配置折进来）。`None` = 用 Core 的默认判据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuning: Option<crate::proactive::ProactiveTuning>,
+    /// 这一轮正在做的事：到期承诺、未闭合线索或唤醒的正文。
+    /// 没有时判定才退回动机名。旧事件不带这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2488,6 +2492,7 @@ mod tests {
         assert_eq!(legacy.context, None);
         assert_eq!(legacy.candidate, None);
         assert_eq!(legacy.tuning, None);
+        assert_eq!(legacy.activity, None);
 
         let person_id = PersonId::new();
         let event = AutonomousConversationTickEvent {
@@ -2513,8 +2518,9 @@ mod tests {
                 MotiveCriterion::new(50, 4),
                 MotiveCriterion::new(75, 10),
             )),
+            activity: Some("回头把那张图找给你".to_owned()),
         };
-        let encoded = serde_json::to_value(event).expect("tick with readings should serialize");
+        let encoded = serde_json::to_value(&event).expect("tick with readings should serialize");
         // 读数落在**约定的键**上：读者（回合里的表达判定）按这些名字取，改错名字或把
         // 两个字段写串了，这里就红——"往返相等"本身看不出"两边一起错"。
         assert_eq!(encoded["context"]["social_energy"], serde_json::json!(70));
@@ -2535,6 +2541,7 @@ mod tests {
             encoded["tuning"]["follow_up"]["divisor"],
             serde_json::json!(10)
         );
+        assert_eq!(encoded["activity"], serde_json::json!("回头把那张图找给你"));
         // 手写的 `Deserialize` 带 `deny_unknown_fields`：往返一旦对不上（多写一个字段、
         // 少读一个字段）这里就红，而不是等到线上读事件时才炸。
         let decoded: AutonomousConversationTickEvent =

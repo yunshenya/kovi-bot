@@ -6,7 +6,7 @@ use image::ImageFormat;
 use kovi::tokio::sync::Semaphore;
 use reqwest::Client;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::Duration;
 use url::{Host, Url};
@@ -245,70 +245,7 @@ fn validate_public_image_ip(address: IpAddr) -> Result<()> {
 }
 
 fn is_public_image_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_public_ipv4(address),
-        IpAddr::V6(address) => is_public_ipv6(address),
-    }
-}
-
-fn is_public_ipv4(address: Ipv4Addr) -> bool {
-    ![
-        (Ipv4Addr::new(0, 0, 0, 0), 8),
-        (Ipv4Addr::new(10, 0, 0, 0), 8),
-        (Ipv4Addr::new(100, 64, 0, 0), 10),
-        (Ipv4Addr::new(127, 0, 0, 0), 8),
-        (Ipv4Addr::new(169, 254, 0, 0), 16),
-        (Ipv4Addr::new(172, 16, 0, 0), 12),
-        (Ipv4Addr::new(192, 0, 0, 0), 24),
-        (Ipv4Addr::new(192, 0, 2, 0), 24),
-        (Ipv4Addr::new(192, 88, 99, 0), 24),
-        (Ipv4Addr::new(192, 168, 0, 0), 16),
-        (Ipv4Addr::new(198, 18, 0, 0), 15),
-        (Ipv4Addr::new(198, 51, 100, 0), 24),
-        (Ipv4Addr::new(203, 0, 113, 0), 24),
-        (Ipv4Addr::new(224, 0, 0, 0), 4),
-        (Ipv4Addr::new(240, 0, 0, 0), 4),
-    ]
-    .into_iter()
-    .any(|(network, prefix)| ipv4_in_network(address, network, prefix))
-}
-
-fn ipv4_in_network(address: Ipv4Addr, network: Ipv4Addr, prefix: u8) -> bool {
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    };
-    u32::from(address) & mask == u32::from(network) & mask
-}
-
-fn is_public_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    let segments = address.segments();
-    if segments[0] & 0xe000 != 0x2000 {
-        return false;
-    }
-
-    // 文档、基准测试、Teredo、ORCHID/ORCHIDv2 与 6to4 均不作为图片源地址。
-    !(ipv6_prefix_matches(address, Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32)
-        || ipv6_prefix_matches(address, Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 0), 48)
-        || ipv6_prefix_matches(address, Ipv6Addr::new(0x2001, 0x0010, 0, 0, 0, 0, 0, 0), 28)
-        || ipv6_prefix_matches(address, Ipv6Addr::new(0x2001, 0x0020, 0, 0, 0, 0, 0, 0), 28)
-        || ipv6_prefix_matches(address, Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32)
-        || ipv6_prefix_matches(address, Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16))
-}
-
-fn ipv6_prefix_matches(address: Ipv6Addr, network: Ipv6Addr, prefix: u8) -> bool {
-    let address = u128::from(address);
-    let network = u128::from(network);
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - u32::from(prefix))
-    };
-    address & mask == network & mask
+    crate::public_ip::is_public_ip(address)
 }
 
 fn parse_image_content_type(content_type: &str) -> Option<String> {
@@ -654,6 +591,9 @@ mod tests {
             "fc00::1",
             "fe80::1",
             "2001:db8::1",
+            "2001:1::1",
+            "2002::1",
+            "3fff::1",
             "::ffff:127.0.0.1",
         ] {
             let address: IpAddr = address.parse().expect("测试 IP 应有效");
@@ -661,6 +601,7 @@ mod tests {
         }
         assert!(is_public_image_ip("1.1.1.1".parse().unwrap()));
         assert!(is_public_image_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_public_image_ip("::ffff:1.1.1.1".parse().unwrap()));
     }
 
     /// 造一张 `width x height` 的 PNG data URL（棋盘格，缩放后仍可区分）。

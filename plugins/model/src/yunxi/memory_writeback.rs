@@ -904,7 +904,7 @@ mod tests {
     };
 
     fn test_speaker() -> PersonId {
-        PersonId::from_uuid(uuid::Uuid::from_u128(0x_a1_1ce))
+        PersonId::from_uuid(uuid::Uuid::from_u128(0x000a_11ce))
     }
 
     fn other_speaker() -> PersonId {

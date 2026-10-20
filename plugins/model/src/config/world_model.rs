@@ -7,14 +7,11 @@ use serde::{Deserialize, Serialize};
 /// is available. This configuration controls storage and behavioral projection,
 /// not whether the model exists.
 ///
-/// 注意 [`Self::shadow_mode`] **不门控任何行为**：全仓只有两个消费点（启动日志与
-/// `#world-status`），都只是往状态行里拼一个 `shadow=true` 字样。别把"影子模式 = 安全"
-/// 的保证寄托在它身上——真正拦住行为的是 `reply_context` 与 `influence_mode`。
+/// 真正拦住行为的是 `reply_context` 与 `influence_mode`。原先的 `shadow_mode`
+/// 只往启动日志和 `#world-status` 里拼字，不门控任何行为，已经删掉。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct WorldModelConfig {
-    /// 仅影响两处状态**文案**（启动日志、`#world-status`），不门控任何行为。
-    shadow_mode: bool,
     /// Persist the in-memory World Model to Postgres (restart recovery,
     /// v4 §130). Requires a configured database.
     persist: bool,
@@ -39,7 +36,6 @@ pub struct WorldModelConfig {
 impl Default for WorldModelConfig {
     fn default() -> Self {
         Self {
-            shadow_mode: true,
             persist: true,
             persist_interval_secs: 30,
             reply_context: "disabled".to_owned(),
@@ -81,10 +77,6 @@ impl WorldModelConfig {
             "world_model.influence_mode 必须是 disabled / active"
         );
         Ok(())
-    }
-
-    pub fn shadow_mode(&self) -> bool {
-        self.shadow_mode
     }
 
     pub fn persist(&self) -> bool {

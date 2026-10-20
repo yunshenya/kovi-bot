@@ -21,18 +21,21 @@ use std::fmt;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use yunxi_core::{ActOutcome, ProposedAction};
 use yunxi_core::{
-    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission,
-    Attachment, AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime,
-    CognitiveTurnObserver, ConversationId, ConversationKind, ConversationMemberStore, CoreServices,
-    EventPriority, EventScope, ExpressionOutcome, ExternalConversation, IdentityStore,
-    InterpretationEvidence, InterpretationTarget, InterpretedMessage,
-    MessageCollisionDetectedEvent, MessageContent, MessageId, MessageReceivedEvent, ModelBackend,
-    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeIngress,
-    SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
+    ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission, Attachment,
+    AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime, CognitiveTurnObserver,
+    ConversationId, ConversationKind, ConversationMemberStore, CoreServices, EventPriority,
+    EventScope, ExpressionOutcome, ExternalConversation, IdentityStore, InterpretationEvidence,
+    InterpretationTarget, InterpretedMessage, MessageCollisionDetectedEvent, MessageContent,
+    MessageId, MessageReceivedEvent, ModelBackend, OpenLoopStore, PersonId, RelationStore,
+    RuntimeConfig, RuntimeIngress, SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// 控制面命令判断:以 # 开头的文本(禁言/授权/删除数据/状态命令等)永远
@@ -62,14 +65,17 @@ const CORE_INGRESS_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// cancelled, so the timeout cannot make a later retry duplicate a send.
 /// Keep this above the transport's bounded enqueue + response waits so the
 /// adapter can persist its own definite or indeterminate terminal outcome.
+#[cfg(test)]
 const CORE_ACTION_DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// First action acknowledgement deadline after the command has entered ingress.
 /// A command that is still pending at this boundary is atomically cancelled;
 /// one already claimed by the worker receives a separate completion grace.
+#[cfg(test)]
 const CORE_ACTION_INITIAL_ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_secs(50);
 /// Once the ingress worker has claimed an action, leave enough time for its
 /// complete bounded dispatch even if it started just before the initial
 /// acknowledgement deadline, including bounded runtime feedback admission.
+#[cfg(test)]
 const CORE_ACTION_COMPLETION_GRACE: Duration =
     CORE_ACTION_DISPATCH_TIMEOUT.saturating_add(Duration::from_secs(10));
 /// High-priority runtime events use backpressure in `RuntimeIngress::submit`.
@@ -1207,6 +1213,29 @@ pub(crate) enum GroupCoreHandling {
     Unsupported,
     Observe,
     Decide,
+    /// 暂停群里的非管理员普通消息：记下观察，不生成可见回复。
+    Silent,
+}
+
+/// 分类之后入站该把这条消息交给谁。
+///
+/// `Silent` 不能并进 `Host`：那条路会进旧聊天路径。也不能并进 `Core`：
+/// Core 的可见回复不看群暂停，送进去就会在禁言期间开口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupIngressRoute {
+    Host,
+    Core,
+    IntentionalSilence,
+}
+
+impl GroupCoreHandling {
+    pub(crate) fn ingress_route(self) -> GroupIngressRoute {
+        match self {
+            Self::Decide => GroupIngressRoute::Core,
+            Self::Silent => GroupIngressRoute::IntentionalSilence,
+            Self::Observe | Self::Unsupported => GroupIngressRoute::Host,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1233,6 +1262,7 @@ pub(crate) struct GroupHandlingDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(test)]
 enum ActionCommandState {
     Pending = 0,
     Running = 1,
@@ -1241,10 +1271,12 @@ enum ActionCommandState {
 }
 
 #[derive(Debug)]
+#[cfg(test)]
 struct ActionCommandControl {
     state: AtomicU8,
 }
 
+#[cfg(test)]
 impl ActionCommandControl {
     fn new() -> Self {
         Self {
@@ -1295,10 +1327,12 @@ impl ActionCommandControl {
     }
 }
 
+#[cfg(test)]
 struct PendingActionCommandCancellation<'a> {
     control: &'a ActionCommandControl,
 }
 
+#[cfg(test)]
 impl Drop for PendingActionCommandCancellation<'_> {
     fn drop(&mut self) {
         self.control.cancel_pending();
@@ -1318,6 +1352,7 @@ enum IngressCommand {
         address: ConversationAddress,
         acknowledge: oneshot::Sender<anyhow::Result<usize>>,
     },
+    #[cfg(test)]
     DispatchAction {
         user_id: i64,
         action: ProposedAction,
@@ -1438,6 +1473,7 @@ async fn send_ingress_command_with_ack_timeouts<T>(
     }
 }
 
+#[cfg(test)]
 async fn send_action_ingress_command_with_ack<T>(
     ingress: &mpsc::Sender<IngressCommand>,
     command: IngressCommand,
@@ -1809,17 +1845,9 @@ impl fmt::Debug for CoreBridge {
 }
 
 impl CoreBridge {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn start(store: Arc<dyn IdentityStore>) -> Arc<Self> {
         Self::start_inner(store, None, None, None, None, None)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn start_with_open_loops(
-        store: Arc<dyn IdentityStore>,
-        open_loop_store: Arc<dyn OpenLoopStore>,
-    ) -> Arc<Self> {
-        Self::start_inner(store, Some(open_loop_store), None, None, None, None)
     }
 
     /// Start the bridge with a real Kovi action adapter. The old constructor
@@ -2070,7 +2098,7 @@ impl CoreBridge {
     /// then acknowledge the terminal dispatch result. Hosts using the
     /// compatibility constructor receive `None` and keep their existing
     /// observe-only behavior.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn dispatch_action(
         &self,
         user_id: i64,
@@ -2185,6 +2213,7 @@ impl CoreBridge {
                     context: readings.context,
                     candidate: readings.candidate,
                     tuning: readings.tuning,
+                    activity: readings.activity,
                 },
             ),
         );
@@ -2224,6 +2253,7 @@ impl CoreBridge {
                     context: readings.context,
                     candidate: readings.candidate,
                     tuning: readings.tuning,
+                    activity: readings.activity,
                 },
             ),
         );
@@ -2260,21 +2290,6 @@ impl CoreBridge {
         .map_err(|error| error.to_string())?
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn enqueue_group(
-        &self,
-        event: &GroupMsgEvent,
-        incoming_admission: IncomingAdmission,
-        replies_to_agent: bool,
-    ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_group(event, true, None) else {
-            return EnqueueOutcome::SkippedInvalid;
-        };
-        message.replies_to_agent_hint = replies_to_agent;
-        message.incoming_admission = Some(incoming_admission);
-        self.try_enqueue(message)
-    }
-
     /// Enqueue a visible group event with bounded backpressure. Explicitly
     /// addressed messages and reply candidates get a short opportunity to
     /// wait for ingress capacity without pinning the host callback forever.
@@ -2285,12 +2300,14 @@ impl CoreBridge {
         planner_attention_requested: bool,
         ambient_kind: Option<&'static str>,
         sender_is_admin: bool,
+        quiet_judge_deferred: bool,
     ) -> EnqueueOutcome {
         let Some(mut message) =
             InboundMessage::from_group(event, planner_attention_requested, ambient_kind)
         else {
             return EnqueueOutcome::SkippedInvalid;
         };
+        message.quiet_judge_deferred = quiet_judge_deferred;
         message.text = expand_inbound_forwards(message.text, event).await;
         message.incoming_admission = Some(incoming_admission);
         message.sender_is_admin = sender_is_admin;
@@ -2310,19 +2327,6 @@ impl CoreBridge {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.visible_reply_allowed = false;
-        self.try_enqueue(message)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn enqueue_private(
-        &self,
-        event: &PrivateMsgEvent,
-        incoming_admission: IncomingAdmission,
-    ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_private(event) else {
-            return EnqueueOutcome::SkippedInvalid;
-        };
-        message.incoming_admission = Some(incoming_admission);
         self.try_enqueue(message)
     }
 
@@ -2513,18 +2517,12 @@ impl CoreBridge {
         &self,
         event: &GroupMsgEvent,
         group_paused: bool,
+        sender_is_admin: bool,
     ) -> GroupHandlingDecision {
-        if !self.supports_group(event) {
-            return GroupHandlingDecision {
-                handling: GroupCoreHandling::Unsupported,
-                planner_attention_requested: false,
-                explicit_batch_request: false,
-                ambient_kind: None,
-            };
-        }
-        // 控制面命令(#禁言/#授权群/#删除本群数据 等)始终留给 Host 处理。
-        // 它们通常很短(3-6 字),接续窗口/熟人放行的宽松通道会把它们误采样
-        // 进 Core,导致命令被当成聊天而失效。
+        // # 命令在支持性检查之前就留给 Host 的命令分发。
+        // 以 # 开头的正文过不了聊天载荷检查，如果先看 supports_group，
+        // 禁言期间的 #结束禁言 会被当成不支持的消息；这里明确走观察，
+        // 入站仍会进现有的命令分发，不会被静默吞掉。
         if event.borrow_text().is_some_and(is_host_command_text) {
             return GroupHandlingDecision {
                 handling: GroupCoreHandling::Observe,
@@ -2533,10 +2531,25 @@ impl CoreBridge {
                 ambient_kind: None,
             };
         }
-        // 群处于显式暂停(#禁言)或发送被拒退避时，即使被点名、被引用或处于
-        // 接续/熟人放行窗口，也不进入 Core 决策，统一交给 Host 链路裁决。
-        // Core 的规划器不知道这个暂停状态，放行会让它在禁言期间继续生成
-        // 可见回复；Host 链路对非管理员静默、对管理员仍保留恢复通道。
+        if !self.supports_group(event) {
+            return GroupHandlingDecision {
+                handling: GroupCoreHandling::Unsupported,
+                planner_attention_requested: false,
+                explicit_batch_request: false,
+                ambient_kind: None,
+            };
+        }
+        // 暂停中的非管理员普通消息故意不回。Core 的可见回复路径不看暂停，
+        // 所以不能放进决策；旧聊天路径对非管理员也只是静默，这里直接停。
+        // 管理员仍走 Host：禁言期间唯一的可见出口是那边的 group.resume。
+        if group_paused && !sender_is_admin {
+            return GroupHandlingDecision {
+                handling: GroupCoreHandling::Silent,
+                planner_attention_requested: false,
+                explicit_batch_request: false,
+                ambient_kind: None,
+            };
+        }
         if group_paused {
             return GroupHandlingDecision {
                 handling: GroupCoreHandling::Observe,
@@ -3034,7 +3047,7 @@ impl CoreBridge {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn action_result_event(
     action: &ProposedAction,
     result: &ActionResult,
@@ -3235,6 +3248,9 @@ struct InboundMessage {
     /// 没有 QQ 号，因此这个判定只能在 Host 侧做完再带进来；静默门控要用它
     /// 给管理员留通道。
     sender_is_admin: bool,
+    /// 群聊点名还差回复间隔：quiet judge 留到规划里等完间隔再跑。
+    /// 私聊和其余群消息在入站时就已经判定过，这里是 false。
+    quiet_judge_deferred: bool,
 }
 
 impl InboundMessage {
@@ -3302,6 +3318,7 @@ impl InboundMessage {
             already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -3351,6 +3368,7 @@ impl InboundMessage {
             already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -3416,6 +3434,7 @@ impl InboundMessage {
             ambient_kind: Some("continuation"),
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -3590,8 +3609,8 @@ async fn run_ingress(
     executive_store: Option<Arc<super::executive_store::PostgresExecutiveStore>>,
     blocked_users: Arc<StdMutex<HashSet<i64>>>,
     blocked_groups: Arc<StdMutex<HashSet<i64>>>,
-    action_arbiter: Option<Arc<ActionArbiter>>,
-    action_port: Option<Arc<dyn ActionPort>>,
+    #[cfg_attr(not(test), allow(unused_variables))] action_arbiter: Option<Arc<ActionArbiter>>,
+    #[cfg_attr(not(test), allow(unused_variables))] action_port: Option<Arc<dyn ActionPort>>,
     private_handler_gates: Arc<PrivateHandlerGateRegistry>,
     familiarity_refresh: Option<FamiliarityRefresh>,
 ) {
@@ -3726,6 +3745,7 @@ async fn run_ingress(
                 }
                 let _ = acknowledge.send(result);
             }
+            #[cfg(test)]
             IngressCommand::DispatchAction {
                 user_id,
                 action,
@@ -3969,6 +3989,7 @@ async fn run_ingress(
 /// acknowledgement. The arbiter owns cancellation safety for an admitted
 /// idempotency reservation, so dropping this future cannot make a later retry
 /// issue a duplicate platform action.
+#[cfg(test)]
 async fn dispatch_action_with_timeout(
     arbiter: &ActionArbiter,
     port: &dyn ActionPort,
@@ -5059,7 +5080,7 @@ fn stash_pending_memory_line(
     );
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn resolve_and_submit(
     message: &InboundMessage,
     store: &dyn IdentityStore,
@@ -5520,6 +5541,7 @@ async fn resolve_and_submit_inner(
                     message.sender_is_admin,
                     message.sender_user_id,
                     message.sender_names.clone(),
+                    message.quiet_judge_deferred,
                 )
                 .await;
             true
@@ -5977,21 +5999,30 @@ fn normalize_attachments(message: &Message) -> Vec<Attachment> {
 }
 
 fn core_private_payload_is_supported(message: &Message, text: Option<&str>) -> bool {
-    core_chat_payload_is_supported(message, text, false)
+    core_chat_payload_is_supported(message, text)
 }
 
 fn core_group_payload_is_supported(message: &Message, text: Option<&str>) -> bool {
-    core_chat_payload_is_supported(message, text, true)
+    core_chat_payload_is_supported(message, text)
 }
 
-fn core_chat_payload_is_supported(message: &Message, text: Option<&str>, group: bool) -> bool {
+fn core_chat_payload_is_supported(message: &Message, text: Option<&str>) -> bool {
     let text = text.unwrap_or_default().trim();
     let media_segments = message
         .iter()
         .filter(|segment| {
             matches!(
                 segment.type_.as_str(),
-                "image" | "record" | "audio" | "video" | "file" | "forward" | "json" | "xml"
+                "image"
+                    | "record"
+                    | "audio"
+                    | "video"
+                    | "file"
+                    | "forward"
+                    | "json"
+                    | "xml"
+                    | "face"
+                    | "mface"
             )
         })
         .count();
@@ -6012,7 +6043,10 @@ fn core_chat_payload_is_supported(message: &Message, text: Option<&str>, group: 
                 | "forward"
                 | "json"
                 | "xml"
-        ) || (group && segment.type_ == "at")
+                | "face"
+                | "mface"
+                | "at"
+        )
     });
     segments_supported
         && (!text.is_empty() || media_segments > 0 || reply_segments > 0)
@@ -6066,7 +6100,7 @@ pub(crate) fn group_message_directly_addressed(event: &GroupMsgEvent) -> bool {
             .is_some_and(|text| text_mentions_agent(&bounded_text(text)))
 }
 
-fn group_message_requests_explicit_batch(message: &Message, text: &str) -> bool {
+pub(crate) fn group_message_requests_explicit_batch(message: &Message, text: &str) -> bool {
     ambient_group_payload_can_be_sampled(message)
         && super::core_model::requested_message_count(text).is_some()
 }
@@ -6144,6 +6178,16 @@ mod tests {
     };
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
+
+    /// 点名只认名字子串。问句、招呼、别的词都不算点名。
+    #[test]
+    fn name_mention_stays_a_narrow_substring() {
+        assert!(super::text_mentions_agent("芸汐在吗"));
+        assert!(super::text_mentions_agent("叫一下云汐"));
+        assert!(!super::text_mentions_agent("你猜"));
+        assert!(!super::text_mentions_agent("在吗"));
+        assert!(!super::text_mentions_agent("帮我看看"));
+    }
 
     /// **计数器数的是"每一条"，不是"报了的那几条"。**
     ///
@@ -6851,6 +6895,7 @@ mod tests {
             planner_attention_requested: addressed_to_agent,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
         }
     }
 
@@ -7003,7 +7048,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_group_messages_stay_observed_by_core_even_when_addressed() {
+    fn emoji_mentions_private_at_pause_and_commands_keep_an_owner() {
         kovi::tokio::runtime::Runtime::new()
             .expect("应创建测试运行时")
             .block_on(async {
@@ -7068,15 +7113,171 @@ mod tests {
                 };
                 // 未禁言：点名消息有权进入 Core 决策。
                 assert_eq!(
-                    bridge.classify_group(&event, false).handling,
+                    bridge.classify_group(&event, false, false).handling,
                     GroupCoreHandling::Decide
                 );
-                // 禁言中：即使被点名也必须退回 Host 观察,由 Host 保持静默
-                // 或按“明确恢复请求”重新放行。
-                let paused = bridge.classify_group(&event, true);
-                assert_eq!(paused.handling, GroupCoreHandling::Observe);
+                // 禁言中的非管理员：Core 直接静默，不再丢回旧聊天路径。
+                let paused = bridge.classify_group(&event, true, false);
+                assert_eq!(paused.handling, GroupCoreHandling::Silent);
+                assert_eq!(
+                    paused.handling.ingress_route(),
+                    super::GroupIngressRoute::IntentionalSilence
+                );
+                // 禁言中的管理员仍走 Host，那边才有 group.resume。
+                let admin = bridge.classify_group(&event, true, true);
+                assert_eq!(admin.handling, GroupCoreHandling::Observe);
+                assert_eq!(
+                    admin.handling.ingress_route(),
+                    super::GroupIngressRoute::Host
+                );
                 assert!(!paused.planner_attention_requested);
                 assert!(!paused.explicit_batch_request);
+
+                let (more_api, _more_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+                let sender = event.sender.clone();
+                let next_group = |message_id: i32, message: Message, text: Option<&str>| {
+                    kovi::event::GroupMsgEvent {
+                        time: 0,
+                        self_id: 1_000,
+                        post_type: kovi::event::PostType::Message,
+                        message_type: "group".to_string(),
+                        sub_type: "normal".to_string(),
+                        message,
+                        message_id,
+                        group_id: 123,
+                        user_id: 456,
+                        anonymous: None,
+                        raw_message: text.unwrap_or("").to_string(),
+                        font: 0,
+                        sender: sender.clone(),
+                        text: text.map(str::to_owned),
+                        human_text: text.unwrap_or("").to_string(),
+                        original_json: json!({}),
+                        api_tx: more_api.clone(),
+                    }
+                };
+
+                // 只发表情、并 @ 她：Core 决策，正文里有表情占位，不会变成没人接的消息。
+                let face_at = next_group(
+                    2,
+                    Message::from(vec![
+                        Segment::new("at", json!({"qq": "1000"})),
+                        Segment::new("face", json!({"id": "14"})),
+                    ]),
+                    None,
+                );
+                assert_eq!(
+                    bridge.classify_group(&face_at, false, false).handling,
+                    GroupCoreHandling::Decide
+                );
+                assert_eq!(
+                    bridge.classify_group(&face_at, true, false).handling,
+                    GroupCoreHandling::Silent
+                );
+                let face_at_inbound = InboundMessage::from_group(&face_at, false, None)
+                    .expect("带表情的点名消息应能组成 Core 入站");
+                assert!(
+                    face_at_inbound.text.contains("[表情]"),
+                    "模型看到的正文应带表情占位，实际是 {}",
+                    face_at_inbound.text
+                );
+                assert!(face_at_inbound.addressed_to_agent);
+                assert!(face_at_inbound.visible_reply_allowed);
+
+                // 没点名的表情：不是不支持，也不是禁言静默。太短所以只观察，
+                // Host 的插话采样仍会看到它。
+                let face_only = next_group(
+                    3,
+                    Message::from(vec![Segment::new(
+                        "mface",
+                        json!({"emoji_id": "9", "summary": "笑哭"}),
+                    )]),
+                    None,
+                );
+                let face_only_decision = bridge.classify_group(&face_only, false, false);
+                assert_eq!(face_only_decision.handling, GroupCoreHandling::Observe);
+                assert_eq!(
+                    face_only_decision.handling.ingress_route(),
+                    super::GroupIngressRoute::Host
+                );
+                let face_only_inbound = InboundMessage::from_group(&face_only, false, None)
+                    .expect("商城表情应能组成 Core 入站");
+                assert!(face_only_inbound.text.contains("笑哭"));
+
+                // 禁言期间的 # 命令仍交给 Host 命令分发，不能被静默吞掉。
+                let pause_command = next_group(4, Message::from("#禁言"), Some("#禁言"));
+                let pause_command_decision = bridge.classify_group(&pause_command, true, false);
+                assert_eq!(pause_command_decision.handling, GroupCoreHandling::Observe);
+                assert_eq!(
+                    pause_command_decision.handling.ingress_route(),
+                    super::GroupIngressRoute::Host
+                );
+                let resume_command = next_group(5, Message::from("#结束禁言"), Some("#结束禁言"));
+                assert_eq!(
+                    bridge.classify_group(&resume_command, true, false).handling,
+                    GroupCoreHandling::Observe
+                );
+
+                // 不认识的段在禁言时仍是不支持，留给 Host，不误判成故意静默。
+                let dice = next_group(
+                    6,
+                    Message::from(vec![Segment::new("dice", json!({}))]),
+                    Some("掷一个"),
+                );
+                assert_eq!(
+                    bridge.classify_group(&dice, true, false).handling,
+                    GroupCoreHandling::Unsupported
+                );
+
+                let (private_api, _private_rx) = mpsc::channel::<kovi::types::ApiAndOneshot>(1);
+                let private_event = |message_id: i32, message: Message, text: Option<&str>| {
+                    kovi::event::PrivateMsgEvent {
+                        time: 0,
+                        self_id: 1_000,
+                        post_type: kovi::event::PostType::Message,
+                        message_type: "private".to_string(),
+                        sub_type: "friend".to_string(),
+                        message,
+                        message_id,
+                        user_id: 456,
+                        anonymous: None,
+                        raw_message: text.unwrap_or("").to_string(),
+                        font: 0,
+                        sender: sender.clone(),
+                        text: text.map(str::to_owned),
+                        human_text: text.unwrap_or("").to_string(),
+                        original_json: json!({}),
+                        api_tx: private_api.clone(),
+                    }
+                };
+                let private_at = private_event(
+                    7,
+                    Message::from(vec![
+                        Segment::new("at", json!({"qq": "1000"})),
+                        Segment::new("text", json!({"text": "在吗"})),
+                    ]),
+                    Some("在吗"),
+                );
+                assert!(
+                    bridge.handles_private(&private_at),
+                    "私聊里的 at 应归 Core，而不是掉回没人接"
+                );
+                let private_face = private_event(
+                    8,
+                    Message::from(vec![Segment::new("face", json!({"id": "14"}))]),
+                    None,
+                );
+                assert!(bridge.handles_private(&private_face));
+                let private_face_inbound = InboundMessage::from_private(&private_face)
+                    .expect("私聊表情应能组成 Core 入站");
+                assert!(private_face_inbound.text.contains("[表情]"));
+                assert!(private_face_inbound.visible_reply_allowed);
+                let private_command =
+                    private_event(9, Message::from("#系统信息"), Some("#系统信息"));
+                assert!(
+                    !bridge.handles_private(&private_command),
+                    "私聊 # 命令仍留给 Host"
+                );
             });
     }
 
@@ -8000,7 +8201,8 @@ mod tests {
                 };
 
                 // 未被点名的群聊：采样器真的跑过 ⇒ **结论必须带出来**。
-                let quiet = bridge.classify_group(&group_event(11, "今天的天气真不错"), false);
+                let quiet =
+                    bridge.classify_group(&group_event(11, "今天的天气真不错"), false, false);
                 let kind = quiet.ambient_kind.expect("未点名的群消息必须带上采样结论");
                 assert_ne!(kind, "request", "概率被钉成 0%，任何一条都不该放行");
                 assert!(
@@ -8018,7 +8220,8 @@ mod tests {
                 );
 
                 // 点名她的消息：**采样器压根不适用**，不能凭空记一条结论。
-                let addressed = bridge.classify_group(&group_event(12, "芸汐，看看这个"), false);
+                let addressed =
+                    bridge.classify_group(&group_event(12, "芸汐，看看这个"), false, false);
                 assert_eq!(
                     addressed.ambient_kind, None,
                     "点名走的不是采样那条路，记一条结论就是把两件事混起来"
@@ -8061,6 +8264,13 @@ mod tests {
             &Message::from("#看图"),
             Some("#看图")
         ));
+        let face = Message::from(vec![Segment::new("face", json!({"id": "14"}))]);
+        assert!(core_private_payload_is_supported(&face, None));
+        let at_text = Message::from(vec![
+            Segment::new("at", json!({"qq": "1000"})),
+            Segment::new("text", json!({"text": "在吗"})),
+        ]);
+        assert!(core_private_payload_is_supported(&at_text, Some("在吗")));
     }
 
     #[test]
@@ -8112,6 +8322,17 @@ mod tests {
             json!({"data": "{\"prompt\":\"分享\"}"}),
         )]);
         assert!(core_group_payload_is_supported(&card, None));
+
+        let face_at = Message::from(vec![
+            Segment::new("at", json!({"qq": "1000"})),
+            Segment::new("face", json!({"id": "14"})),
+        ]);
+        assert!(core_group_payload_is_supported(&face_at, None));
+        let mface = Message::from(vec![Segment::new(
+            "mface",
+            json!({"emoji_id": "9", "summary": "笑哭"}),
+        )]);
+        assert!(core_group_payload_is_supported(&mface, None));
     }
 
     #[test]

@@ -249,26 +249,6 @@ struct DirectTriggerState {
 static DIRECT_TRIGGER_STATES: LazyLock<Mutex<HashMap<(i64, i64), DirectTriggerState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[allow(dead_code)]
-pub async fn group_message_event(event: Arc<GroupMsgEvent>, bot: Arc<RuntimeBot>) {
-    if event.user_id == event.self_id {
-        println!(
-            "[INFO] 忽略群聊自发消息回流 (群组: {}, 消息: {})",
-            event.group_id, event.message_id
-        );
-        return;
-    }
-    let admission =
-        ConversationCoordinator::begin_incoming(ReplyScope::Group(event.group_id)).await;
-    crate::model::llm_trace::with_purpose(
-        "group_reply",
-        // 这条是 `#[allow(dead_code)]` 的历史直连入口，入站闸门现场判定点名。
-        group_message_event_after_ingress(event, bot, admission),
-    )
-    .await;
-    ConversationCoordinator::abandon_incoming(admission).await;
-}
-
 /// Core owns ordinary group replies, but agent tasks still need a cheap raw
 /// observation of every member message to complete their cross-group loop.
 pub(crate) async fn record_group_message_observation(event: &GroupMsgEvent) {

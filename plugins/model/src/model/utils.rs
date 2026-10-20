@@ -3816,40 +3816,6 @@ async fn touch_runtime_history(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub async fn process_group_reply(
-    group_id: i64,
-    user_id: i64,
-    message: &str,
-    bot: Arc<RuntimeBot>,
-    sender: String,
-    folded: &[FoldedFragment],
-    reply_ticket: ReplyTicket,
-    max_output_tokens: Option<u32>,
-    vision_images: Vec<VisionImage>,
-    source_message_ids: Vec<i32>,
-    understanding: MessageUnderstanding,
-) -> bool {
-    process_group_reply_inner(
-        group_id,
-        user_id,
-        message,
-        bot,
-        sender,
-        folded,
-        reply_ticket,
-        max_output_tokens,
-        vision_images,
-        source_message_ids,
-        None,
-        understanding,
-        false,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_group_reply_claimed(
     group_id: i64,
     user_id: i64,
@@ -4048,36 +4014,6 @@ fn format_adapter_status(data: &Value) -> String {
         (Some(true), None) => "在线".to_string(),
         _ => "接口正常（未提供详细状态）".to_string(),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub async fn private_chat(
-    user_id: i64,
-    message: &str,
-    nickname: String,
-    bot: Arc<RuntimeBot>,
-    folded: &[FoldedFragment],
-    reply_ticket: ReplyTicket,
-    vision_images: Vec<VisionImage>,
-    source_message_ids: Vec<i32>,
-    sticker_teaching_message: Option<Message>,
-    understanding: MessageUnderstanding,
-) {
-    private_chat_inner_with_claim(
-        user_id,
-        message,
-        nickname,
-        bot,
-        folded,
-        reply_ticket,
-        vision_images,
-        source_message_ids,
-        sticker_teaching_message,
-        understanding,
-        false,
-    )
-    .await;
 }
 
 #[allow(clippy::too_many_arguments)]

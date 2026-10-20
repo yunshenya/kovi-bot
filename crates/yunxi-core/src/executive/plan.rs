@@ -1506,6 +1506,7 @@ mod tests {
                     context: None,
                     candidate: None,
                     tuning: None,
+                    activity: None,
                 },
             ),
             true,

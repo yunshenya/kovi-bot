@@ -57,10 +57,6 @@ impl GagLedgerConfig {
     pub fn max_global_entries(&self) -> usize {
         self.max_global_entries
     }
-
-    pub fn entry_ttl_days(&self) -> u64 {
-        self.entry_ttl_days
-    }
 }
 
 #[cfg(test)]

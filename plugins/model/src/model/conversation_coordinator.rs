@@ -242,7 +242,7 @@ impl ConversationCoordinator {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn interrupt(scope: ReplyScope) -> ReplyTicket {
         Self::begin_incoming(scope).await.ticket
     }
@@ -318,7 +318,7 @@ impl ConversationCoordinator {
     /// Apply a caller-owned semantic classification at the inbound
     /// linearization point. This method never holds the scope lock across a
     /// model call or platform operation.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn admit_incoming(
         scope: ReplyScope,
         context: OutgoingExecutiveContext,
@@ -330,7 +330,7 @@ impl ConversationCoordinator {
 
     /// Locked form for group/private batching paths that already serialize on
     /// the conversation scope.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn admit_incoming_locked(
         scope: ReplyScope,
         context: OutgoingExecutiveContext,
