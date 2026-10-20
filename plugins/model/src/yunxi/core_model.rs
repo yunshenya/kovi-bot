@@ -5755,6 +5755,7 @@ impl KoviModelBackend {
     /// Bind the host admission captured at ingress to the exact Core message.
     /// The planner consumes this once; a missing entry makes visible output
     /// fail closed instead of borrowing a newer conversation ticket.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn register_incoming(
         &self,
         message_id: MessageId,

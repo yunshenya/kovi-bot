@@ -675,6 +675,12 @@ impl ProactiveChatManager {
         );
         for request in requests {
             // 唤醒穿透无依据主动的骰子，但仍受能量、冷却和当日上限约束。
+            if !push_dice_allows(OutreachGround::Wake) {
+                if !yunxi::autonomous::retry_wake_request(request.clone()) {
+                    bridge.acknowledge_wake_request(&request.dedupe_key);
+                }
+                continue;
+            }
             if !self.can_send_within_budget().await.is_allowed() {
                 if !yunxi::autonomous::retry_wake_request(request.clone()) {
                     bridge.acknowledge_wake_request(&request.dedupe_key);
@@ -798,9 +804,7 @@ impl ProactiveChatManager {
         if !self.can_send_within_budget().await.is_allowed() {
             return false;
         }
-        let percent = crate::config::get().proactive().push_probability_percent();
-        let roll_hit = rand::rng().random_ratio(u32::from(percent), 100);
-        !push_dice_blocks(OutreachGround::Ungrounded, percent, roll_hit)
+        push_dice_allows(OutreachGround::Ungrounded)
     }
 
     /// 全局预算：人设能量、全局冷却与每日上限。它与"群里是不是有人在聊天"
@@ -1738,6 +1742,9 @@ impl ProactiveChatManager {
         promise_id: BehavioralItemId,
         summary: &str,
     ) -> Result<bool> {
+        if !push_dice_allows(OutreachGround::DuePromise) {
+            return Ok(false);
+        }
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
         }
@@ -1845,6 +1852,9 @@ impl ProactiveChatManager {
         thread_id: BehavioralItemId,
         summary: &str,
     ) -> Result<bool> {
+        if !push_dice_allows(OutreachGround::DueOpenThread) {
+            return Ok(false);
+        }
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
         }
@@ -1953,6 +1963,9 @@ impl ProactiveChatManager {
         episode_id: BehavioralItemId,
         summary: &str,
     ) -> Result<bool> {
+        if !push_dice_allows(OutreachGround::DueEpisode) {
+            return Ok(false);
+        }
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
         }
@@ -2060,6 +2073,16 @@ fn ungrounded_push_dice_allows(percent: u8, roll_hit: bool) -> bool {
 
 fn push_dice_blocks(ground: OutreachGround, percent: u8, roll_hit: bool) -> bool {
     outreach_rolls_push_dice(ground) && !ungrounded_push_dice_allows(percent, roll_hit)
+}
+
+/// 只有无依据主动才读概率、才消耗随机数。到期承诺、未闭合线索和唤醒直接放行。
+fn push_dice_allows(ground: OutreachGround) -> bool {
+    if !outreach_rolls_push_dice(ground) {
+        return true;
+    }
+    let percent = crate::config::get().proactive().push_probability_percent();
+    let roll_hit = rand::rng().random_ratio(u32::from(percent), 100);
+    !push_dice_blocks(ground, percent, roll_hit)
 }
 
 fn clue_activity(summary: &str) -> Option<String> {

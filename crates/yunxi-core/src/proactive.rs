@@ -877,7 +877,7 @@ fn initiative_signals(
         // 宿主自己不再拿它做第二次判定。
         minimum_salience,
         // 当前活动用线索正文。动机名只在没有任何线索时才留下，账本序号不动。
-        &current_activity_summary(host_activity, open_loop_summary, initiative_motive.as_str()),
+        current_activity_summary(host_activity, open_loop_summary, initiative_motive.as_str()),
     )
     .map_err(|_| ProactiveValidationError::ScoreOutOfRange {
         field: "grounding",
