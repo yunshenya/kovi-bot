@@ -4732,6 +4732,8 @@ struct HostMessageContext {
     /// 进提示词的口径见 [`CORE_MEMORY_IDENTITY_INSTRUCTION`]：**默认用当前群名片称呼
     /// 对方**（群里大家看见的叫法），QQ 昵称只作次要对照。
     sender_names: super::memory_writeback::SenderNames,
+    /// 群聊点名还差回复间隔。quiet judge 留到等完再跑，识图本来就在那之后。
+    quiet_judge_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -5761,6 +5763,7 @@ impl KoviModelBackend {
         sender_is_admin: bool,
         sender_user_id: i64,
         sender_names: super::memory_writeback::SenderNames,
+        quiet_judge_deferred: bool,
     ) {
         self.inbound_speakers
             .lock()
@@ -5774,6 +5777,7 @@ impl KoviModelBackend {
                 sender_is_admin,
                 sender_user_id,
                 sender_names,
+                quiet_judge_deferred,
             },
         );
         if let Some(displaced) = displaced {
@@ -7796,6 +7800,9 @@ impl ModelBackend for KoviModelBackend {
             let sender_is_admin = incoming_guard
                 .as_ref()
                 .is_some_and(|guard| guard.context().sender_is_admin);
+            let quiet_judge_deferred = incoming_guard
+                .as_ref()
+                .is_some_and(|guard| guard.context().quiet_judge_deferred);
             if let Some(plan) = silence_gate_plan(input, sender_is_admin) {
                 return Ok(plan);
             }
@@ -7825,6 +7832,28 @@ impl ModelBackend for KoviModelBackend {
                 crate::model::finish(admission.ticket).await;
                 return Ok(DecisionPlan::silent());
             }
+            // 点名间隔等完（或排队期间间隔已经走完）之后，再做 quiet judge。
+            // 轮次已经被顶掉就不再判定，避免把一句「别说了」记到已经作废的回合上。
+            // 私聊不会带这个标记。识图在更后面，同样等这一步结束。
+            if quiet_judge_deferred
+                && let Some(admission) = incoming_admission
+                && let ReplyScope::Group(group_id) = admission.ticket.scope()
+                && is_current(admission.ticket).await
+                && let WorldEventKind::MessageReceived(message) = input.event.kind()
+            {
+                let sender_user_id = incoming_guard
+                    .as_ref()
+                    .map(|guard| guard.context().sender_user_id)
+                    .unwrap_or_default();
+                crate::quiet_judge::judge_inbound_text(
+                    Some(group_id),
+                    sender_user_id,
+                    message.content.as_text(),
+                    true,
+                    crate::model::conversation_continuation_active_now(group_id),
+                )
+                .await;
+            }
             let context = match self.context(input).await {
                 PersistentRouteLookup::Found(context) => context,
                 PersistentRouteLookup::AuthoritativeMiss => {
@@ -7849,9 +7878,29 @@ impl ModelBackend for KoviModelBackend {
             let (message, reply_target, prompt, source, allow_tool_call) = match input.event.kind()
             {
                 WorldEventKind::MessageReceived(message) => {
-                    if message.stop_requested
-                        || message.content.as_text().trim_start().starts_with('#')
-                    {
+                    // 推迟判定的那一轮，入站时 overlay 还没写上，stop_requested 是旧的。
+                    // 判定之后再读一次：请求安静的这一轮仍可回一句，之后才静下来。
+                    let stop_requested = if quiet_judge_deferred {
+                        let group_id = incoming_admission.and_then(|admission| {
+                            match admission.ticket.scope() {
+                                ReplyScope::Group(group_id) => Some(group_id),
+                                _ => None,
+                            }
+                        });
+                        let sender_user_id = incoming_guard
+                            .as_ref()
+                            .map(|guard| guard.context().sender_user_id)
+                            .unwrap_or_default();
+                        crate::quiet_commitment::observe_inbound_text(
+                            group_id,
+                            sender_user_id,
+                            message.content.as_text(),
+                            message.addressed_to_agent || message.replies_to_agent,
+                        )
+                    } else {
+                        message.stop_requested
+                    };
+                    if stop_requested || message.content.as_text().trim_start().starts_with('#') {
                         return Ok(DecisionPlan::silent());
                     }
                     (
@@ -8374,6 +8423,8 @@ impl ModelBackend for KoviModelBackend {
                 message.is_some_and(|message| !message.content.as_text().trim().is_empty());
             let explicit_request = explicit_image_request(message, carries_images, carries_text);
             let mut expects_vision = !vision_disabled && carries_images;
+            // 识图在点名间隔等完、quiet judge 跑完之后。带图的点名不进提前等待，
+            // 所以它们的识图仍在本轮立刻发生；普通点名文本没有图，这里是空操作。
             let (vision_images, vision_resolution_error) = if expects_vision {
                 match crate::vision::resolve_image_urls(&vision_attachments, &self.bot).await {
                     Ok(images) if !images.is_empty() => (images, None),
@@ -11216,10 +11267,10 @@ mod tests {
         MessageUnderstanding, MindCandidates, PersistentRouteLookup, QqConversation,
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
-        active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
-        active_visible_disposition, affect_tone_guidance, ambient_group_interjection_veto,
-        assemble_core_messages,
-        autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
+        active_mind_no_output_plan, active_visible_disposition, addressed_gap_wait_ms,
+        addressed_text_can_wait_before_context, affect_tone_guidance,
+        ambient_group_interjection_veto, assemble_core_messages, autonomous_call_only,
+        autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity,
         constrain_autonomous_tick_plan, conversation_focus_target, conversation_id_for_log,
@@ -18836,6 +18887,7 @@ mod tests {
                     Some("群名片"),
                     Some("QQ昵称"),
                 ),
+                quiet_judge_deferred: false,
             };
             let mut cache = HostMessageContextCache::new(2);
 

@@ -2285,12 +2285,14 @@ impl CoreBridge {
         planner_attention_requested: bool,
         ambient_kind: Option<&'static str>,
         sender_is_admin: bool,
+        quiet_judge_deferred: bool,
     ) -> EnqueueOutcome {
         let Some(mut message) =
             InboundMessage::from_group(event, planner_attention_requested, ambient_kind)
         else {
             return EnqueueOutcome::SkippedInvalid;
         };
+        message.quiet_judge_deferred = quiet_judge_deferred;
         message.text = expand_inbound_forwards(message.text, event).await;
         message.incoming_admission = Some(incoming_admission);
         message.sender_is_admin = sender_is_admin;
@@ -3235,6 +3237,9 @@ struct InboundMessage {
     /// 没有 QQ 号，因此这个判定只能在 Host 侧做完再带进来；静默门控要用它
     /// 给管理员留通道。
     sender_is_admin: bool,
+    /// 群聊点名还差回复间隔：quiet judge 留到规划里等完间隔再跑。
+    /// 私聊和其余群消息在入站时就已经判定过，这里是 false。
+    quiet_judge_deferred: bool,
 }
 
 impl InboundMessage {
@@ -3302,6 +3307,7 @@ impl InboundMessage {
             already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -3351,6 +3357,7 @@ impl InboundMessage {
             already_observed: false,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -3416,6 +3423,7 @@ impl InboundMessage {
             ambient_kind: Some("continuation"),
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
             text,
             attachments,
             vision_attachments,
@@ -5520,6 +5528,7 @@ async fn resolve_and_submit_inner(
                     message.sender_is_admin,
                     message.sender_user_id,
                     message.sender_names.clone(),
+                    message.quiet_judge_deferred,
                 )
                 .await;
             true
@@ -6066,7 +6075,7 @@ pub(crate) fn group_message_directly_addressed(event: &GroupMsgEvent) -> bool {
             .is_some_and(|text| text_mentions_agent(&bounded_text(text)))
 }
 
-fn group_message_requests_explicit_batch(message: &Message, text: &str) -> bool {
+pub(crate) fn group_message_requests_explicit_batch(message: &Message, text: &str) -> bool {
     ambient_group_payload_can_be_sampled(message)
         && super::core_model::requested_message_count(text).is_some()
 }
@@ -6861,6 +6870,7 @@ mod tests {
             planner_attention_requested: addressed_to_agent,
             incoming_admission: None,
             sender_is_admin: false,
+            quiet_judge_deferred: false,
         }
     }
 
