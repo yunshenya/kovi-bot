@@ -3951,7 +3951,7 @@ fn ambient_mind_intent_present(input: &PlannerInput, projection: &MindDecisionPr
 fn active_visible_disposition(
     input: &PlannerInput,
     projection: &MindDecisionProjection,
-    content: &str,
+    _content: &str,
     mind_output_eligible: bool,
 ) -> DecisionDisposition {
     if input.mind.influence_mode() != MindInfluenceMode::Active
@@ -3961,9 +3961,6 @@ fn active_visible_disposition(
         return DecisionDisposition::Reply;
     }
     match projection.disposition() {
-        DecisionDisposition::AskQuestion if !looks_like_question(content) => {
-            DecisionDisposition::Reply
-        }
         DecisionDisposition::AskQuestion
         | DecisionDisposition::ChangeTopic
         | DecisionDisposition::ResumeAgenda => projection.disposition(),
@@ -3992,11 +3989,6 @@ fn mind_outgoing_fence_required(
 
 fn batch_fence_action_key(idempotency_keys: &[String]) -> Option<&str> {
     idempotency_keys.first().map(String::as_str)
-}
-
-fn looks_like_question(content: &str) -> bool {
-    let content = content.trim();
-    content.contains('?') || content.contains('？')
 }
 
 fn is_conflicting_core_protocol(content: &str) -> bool {
@@ -11225,7 +11217,8 @@ mod tests {
         RecentConversation, ReplyTicket, RequiredCreation, RouteContext, SILENCE_TENSION_THRESHOLD,
         STICKER_TOOL_NAME, SilenceVerdict, TASK_DECLARE_TOOL_NAME, VisibleReplyTarget,
         active_mind_no_output_plan, addressed_gap_wait_ms, addressed_text_can_wait_before_context,
-        affect_tone_guidance, ambient_group_interjection_veto, assemble_core_messages,
+        active_visible_disposition, affect_tone_guidance, ambient_group_interjection_veto,
+        assemble_core_messages,
         autonomous_call_only, autonomous_conversation_prompt, autonomous_conversation_protocol,
         autonomous_empty_generation_plan, autonomous_generation_failure_plan, baseline_disposition,
         batch_fence_action_key, classify_persistent_person_identity,
@@ -11292,11 +11285,12 @@ mod tests {
         EventPriority, EventScope, GoalDraft, GoalKind, IdentityStoreError, InteractionCues,
         InteractionCuesObservedEvent, InterestId, InterestSnapshot, MessageContent, MessageId,
         MessageReceivedEvent, MessageSentEvent, MindDecisionProjection, MindInfluenceMode,
-        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OwnPromiseBrief,
-        Owner, PersonId, PlannerInput, PlannerStateSnapshot, ProactiveCandidate, ProactiveMotive,
-        ProspectiveMemoryEvent, RelationState, SelfModel, SelfModelSnapshot, SpeakTarget,
-        StateUpdateProposal, ToolNotificationPolicy, WorkingState, WorkingStateConfig, WorldEvent,
-        WorldEventKind, event_action_idempotency_key, planned_action_idempotency_key,
+        MindScope, MindSnapshot, ModelHealth, OpenLoop, OpenLoopId, OpenLoopKind, OpenQuestionId,
+        OpenQuestionSnapshot, OwnPromiseBrief, Owner, PersonId, PlannerInput, PlannerStateSnapshot,
+        ProactiveCandidate, ProactiveMotive, ProspectiveMemoryEvent, RelationState, SelfModel,
+        SelfModelSnapshot, SpeakTarget, StateUpdateProposal, ToolNotificationPolicy, WorkingState,
+        WorkingStateConfig, WorldEvent, WorldEventKind, event_action_idempotency_key,
+        planned_action_idempotency_key,
     };
 
     fn message_input(person_id: PersonId, visible_reply_allowed: bool) -> PlannerInput {
@@ -16527,6 +16521,80 @@ mod tests {
         assert!(
             active_mind_no_output_plan(&proposed, &projection).is_none(),
             "有表达提案时 Active Mind 的提前截断也不再生效"
+        );
+    }
+
+    /// Mind 要追问时，正文里没有问号也仍然是追问。点名不靠问号，也不靠别的词表。
+    #[test]
+    fn ask_question_without_a_question_mark_stays_ask_question() {
+        let question_id = OpenQuestionId::new();
+        let mind = MindSnapshot::new(
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![OpenQuestionSnapshot {
+                id: question_id,
+                scope: MindScope::Global,
+                question: "前后说法是不是两回事".to_owned(),
+                salience: 0.8,
+                version: 1,
+            }],
+            vec![AgendaItemSnapshot {
+                id: AgendaItemId::new(),
+                scope: MindScope::Global,
+                kind: AgendaItemKind::OpenQuestion,
+                summary_key: format!("open_question:{question_id}"),
+                salience: 0.8,
+                activation: 0.8,
+                version: 1,
+            }],
+            Vec::new(),
+            MindInfluenceMode::Active,
+            1,
+            Utc::now(),
+        )
+        .expect("active mind snapshot");
+        let input = PlannerInput::new(
+            WorldEvent::message_received(
+                EventPriority::Normal,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id: ConversationId::new(),
+                    sender: PersonId::new(),
+                    content: MessageContent::text("你猜"),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Group,
+                    addressed_to_agent: false,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            ),
+            PlannerStateSnapshot::empty(),
+        )
+        .with_mind(mind);
+        let projection = MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        assert_eq!(
+            projection.disposition(),
+            DecisionDisposition::AskQuestion,
+            "未点名、又接得上开放问题，Mind 的判定就是追问"
+        );
+        assert_eq!(
+            active_visible_disposition(&input, &projection, "你猜", true),
+            DecisionDisposition::AskQuestion,
+            "可见回复不再因为正文没有问号把追问降成普通回答"
+        );
+        let addressed = group_message_input(true).with_mind(input.mind.clone());
+        let addressed_projection =
+            MindDecisionProjection::for_input(&addressed, baseline_disposition(&addressed));
+        assert_eq!(
+            addressed_projection.disposition(),
+            DecisionDisposition::Reply,
+            "点名回合先回答对方，不把开放问题插到这一轮前面"
         );
     }
 

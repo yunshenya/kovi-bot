@@ -6145,6 +6145,16 @@ mod tests {
 
     use super::{AmbientAttentionPolicy, AmbientAttentionRegistry, AmbientDecision};
 
+    /// 点名只认名字子串。问句、招呼、别的词都不算点名。
+    #[test]
+    fn name_mention_stays_a_narrow_substring() {
+        assert!(super::text_mentions_agent("芸汐在吗"));
+        assert!(super::text_mentions_agent("叫一下云汐"));
+        assert!(!super::text_mentions_agent("你猜"));
+        assert!(!super::text_mentions_agent("在吗"));
+        assert!(!super::text_mentions_agent("帮我看看"));
+    }
+
     /// **计数器数的是"每一条"，不是"报了的那几条"。**
     ///
     /// 这一格的价值全在这个区别上：日志那行只在结论变化时报，
