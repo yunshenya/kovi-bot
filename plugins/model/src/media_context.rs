@@ -23,6 +23,7 @@ pub(crate) const VIDEO_PLACEHOLDER: &str = "[视频]";
 pub(crate) const FILE_PLACEHOLDER: &str = "[文件]";
 pub(crate) const FORWARD_PLACEHOLDER: &str = "[转发消息]";
 pub(crate) const CARD_PLACEHOLDER: &str = "[卡片]";
+pub(crate) const EMOJI_PLACEHOLDER: &str = "[表情]";
 
 const MAX_PLACEHOLDER_CHARS: usize = 240;
 const MAX_CAPTION_CHARS: usize = 80;
@@ -83,7 +84,28 @@ fn placeholder_for_segment(segment: &Segment) -> Option<String> {
         "file" => Some(FILE_PLACEHOLDER.to_owned()),
         "forward" => Some(FORWARD_PLACEHOLDER.to_owned()),
         "json" | "xml" => Some(card_placeholder_from_segment(segment)),
+        "face" | "mface" => Some(emoji_placeholder(segment)),
         _ => None,
+    }
+}
+
+/// 表情段的结构占位。`summary` 是商城表情自带的短说明，只渲染出来，
+/// 不拿它判断这句话想干什么。
+fn emoji_placeholder(segment: &Segment) -> String {
+    let Some(summary) = segment
+        .data
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return EMOJI_PLACEHOLDER.to_owned();
+    };
+    let summary = truncate_chars(summary, 40);
+    if summary.is_empty() {
+        EMOJI_PLACEHOLDER.to_owned()
+    } else {
+        format!("[表情：{summary}]")
     }
 }
 
@@ -294,6 +316,7 @@ fn flatten_forward_content(value: &Value) -> String {
                         "file" => Some(FILE_PLACEHOLDER.to_owned()),
                         "forward" => Some(FORWARD_PLACEHOLDER.to_owned()),
                         "json" | "xml" => Some(CARD_PLACEHOLDER.to_owned()),
+                        "face" | "mface" => Some(EMOJI_PLACEHOLDER.to_owned()),
                         _ => None,
                     })
             })
@@ -909,6 +932,18 @@ mod tests {
 
         let forward = Message::from(vec![Segment::new("forward", json!({"id": "fwd-1"}))]);
         assert_eq!(compose_inbound_text("", &forward), FORWARD_PLACEHOLDER);
+
+        let face = Message::from(vec![Segment::new("face", json!({"id": "14"}))]);
+        assert_eq!(compose_inbound_text("", &face), EMOJI_PLACEHOLDER);
+        let mface = Message::from(vec![Segment::new(
+            "mface",
+            json!({"emoji_id": "1", "summary": "笑哭"}),
+        )]);
+        assert_eq!(compose_inbound_text("", &mface), "[表情：笑哭]");
+        assert_eq!(
+            compose_inbound_text("在吗", &mface),
+            format!("在吗 [表情：笑哭]")
+        );
         assert_eq!(forward_ids(&forward), vec!["fwd-1".to_string()]);
 
         let card = Message::from(vec![Segment::new(

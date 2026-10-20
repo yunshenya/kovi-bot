@@ -835,7 +835,22 @@ async fn main() {
                 queue_group_continuation(&event, &bot, &bridge).await;
                 return;
             }
-            let group_decision = bridge.classify_group(&event, group_paused);
+            let group_decision = bridge.classify_group(&event, group_paused, sender_is_admin);
+            if group_decision.handling.ingress_route()
+                == yunxi::bridge::GroupIngressRoute::IntentionalSilence
+            {
+                // 暂停群里的非管理员、且不是 # 命令：故意不回。
+                // 记一份观察给 Core，不进旧聊天路径，也不当成投递失败。
+                if !bridge.is_user_blocked(event.user_id) {
+                    let _ = bridge
+                        .enqueue_group_observation(&ingress_event, group_decision.ambient_kind);
+                }
+                info!(
+                    "暂停群的非管理员消息保持静默 (群组: {}, 用户: {})",
+                    group_id, event.user_id
+                );
+                return;
+            }
             if group_decision.handling == yunxi::bridge::GroupCoreHandling::Observe {
                 // Un-addressed group text is observed AND may occasionally be
                 // answered by the host's group_interjection sampler. Routing it
