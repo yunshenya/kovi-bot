@@ -575,7 +575,7 @@ pub(crate) fn status_summary() -> Option<String> {
     let context = yunxi_core::WorldSnapshotContext::new(chrono::Utc::now());
     let snapshot = world.snapshot_for(&context).ok()?;
     Some(format!(
-        "version={} observations={} entities={} situations={} live={} scenes={} hosts={} tools={} uncertainties={}{}",
+        "version={} observations={} entities={} situations={} live={} scenes={} hosts={} tools={} uncertainties={}",
         world.version(),
         world.observations().len(),
         snapshot.entities().len(),
@@ -589,11 +589,6 @@ pub(crate) fn status_summary() -> Option<String> {
         snapshot.environment().hosts().len(),
         snapshot.environment().tools().len(),
         snapshot.uncertainties().len(),
-        if world_config().shadow_mode() {
-            " shadow=true"
-        } else {
-            ""
-        }
     ))
 }
 
@@ -1504,15 +1499,10 @@ pub(crate) fn world_status_text() -> String {
 /// Pure renderer (unit-testable without the shared runtime).
 fn render_world_status(world: &WorldModel, now: chrono::DateTime<chrono::Utc>) -> String {
     use yunxi_core::SituationStatus;
-    let shadow = if world_config().shadow_mode() {
-        " shadow=true"
-    } else {
-        ""
-    };
     let active_situations = world.situations().iter().filter(|s| s.is_active()).count();
     let environment = world.environment();
     let mut text = format!(
-        "World Model v4 状态\nversion={} entities={} situations={} live={} scenes={} hosts={} tools={} predictions={} causal={} uncertainties={}{}\n",
+        "World Model v4 状态\nversion={} entities={} situations={} live={} scenes={} hosts={} tools={} predictions={} causal={} uncertainties={}\n",
         world.version(),
         world.entities().len(),
         world.situations().len(),
@@ -1523,7 +1513,6 @@ fn render_world_status(world: &WorldModel, now: chrono::DateTime<chrono::Utc>) -
         world.predictions().len(),
         world.causal().relations().len(),
         world.uncertainties().len(),
-        shadow,
     );
     // Active situations: per-conversation lines (no message content).
     let active: Vec<_> = world

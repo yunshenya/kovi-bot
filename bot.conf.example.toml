@@ -780,13 +780,9 @@ cooldown_secs = 600
 # 并在数据库可用时初始化 additive 持久化表。是否落盘、是否注入回复、是否影响
 # 行为分别由下面三个策略控制，不再提供关闭整个 World Model 的总开关。
 [world_model]
-# 只影响两处**文案**：启动那行 "World Model v4 ...（shadow_mode=...）" 与
-# #world-status 里的 "shadow=true"。全仓只有这两个消费点，且都只是拼字符串——
-# 它**不门控任何行为**，true/false 都不改变世界模型做什么。
-#
-# 真正会改变聊天行为的是下面的 reply_context 与 influence_mode（两者默认 disabled）；
-# 不要把"影子/安全"寄托在这个字段上。
-shadow_mode = false
+# 会改变聊天行为的是 reply_context 与 influence_mode。
+# 原先的 shadow_mode 只改启动日志和 #world-status 的文案，已经删掉；
+# 生产配置里如果还留着这一行，启动时会告警并忽略。
 persist = true
 persist_interval_secs = 30
 # 回复上下文注入：disabled（无效果）/ shadow（记录将注入的内容）/

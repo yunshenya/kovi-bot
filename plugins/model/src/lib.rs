@@ -1113,13 +1113,7 @@ async fn main() {
 
         // World Model runtime status (observability only; the runtime itself
         // is fed from inbound events and world facts).
-        {
-            let world_model = config::get().world_model().clone();
-            println!(
-                "[INFO] World Model v4 已启用（shadow_mode={}）",
-                world_model.shadow_mode()
-            );
-        }
+        println!("[INFO] World Model v4 已启用");
 
         let agent_task_bot = Arc::clone(&proactive_bot);
         kovi::tokio::spawn(async move {
