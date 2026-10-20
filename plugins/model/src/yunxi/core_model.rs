@@ -4016,7 +4016,7 @@ fn is_tool_registry_instruction(content: &str) -> bool {
         || content.starts_with(TOOL_REGISTRY_UNAVAILABLE_INSTRUCTION)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn parse_direct_repair_output(
     content: &str,
     scope: ReplyScope,
@@ -4548,9 +4548,6 @@ struct RouteContext {
 enum VisibleReplyTarget {
     Response {
         conversation_id: ConversationId,
-        /// Inbound message this turn is answering (kept for diagnostics / future use).
-        #[allow(dead_code)]
-        message_id: MessageId,
         /// What to attach as a QQ 引用 on the first bubble.
         ///
         /// Groups keep `Some(inbound)` so the thread is clear. Direct leaves this
@@ -4906,7 +4903,7 @@ impl HostToolTurnRegistry {
     /// Registering the same event-local capability twice is rejected. It must
     /// never replace an older ticket that an already-materialized action could
     /// subsequently claim.
-    #[allow(dead_code)]
+    #[cfg(test)]
     async fn register(
         &self,
         idempotency_key: &str,
@@ -4919,6 +4916,7 @@ impl HostToolTurnRegistry {
             .await
     }
 
+    #[cfg(test)]
     async fn register_with_source(
         &self,
         idempotency_key: &str,
@@ -4942,6 +4940,7 @@ impl HostToolTurnRegistry {
         .await
     }
 
+    #[cfg(test)]
     async fn register_with_policy(
         &self,
         idempotency_key: &str,
@@ -5064,7 +5063,7 @@ impl HostToolTurnRegistry {
 
     /// Consume one exact capability. Any mismatch leaves the registered entry
     /// untouched, so a forged action cannot revoke the legitimate action.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn claim(
         &self,
         idempotency_key: &str,
@@ -5241,11 +5240,6 @@ impl std::fmt::Debug for KoviModelBackend {
 }
 
 impl KoviModelBackend {
-    #[allow(dead_code)] // Kept for domain-only hosts that do not inject a runtime.
-    pub(crate) fn new(bot: Arc<RuntimeBot>, identities: Arc<PostgresIdentityStore>) -> Arc<Self> {
-        Self::new_with_intrinsic(bot, identities, super::intrinsic_runtime::install())
-    }
-
     pub(crate) fn new_with_intrinsic(
         bot: Arc<RuntimeBot>,
         identities: Arc<PostgresIdentityStore>,
@@ -5293,46 +5287,6 @@ impl KoviModelBackend {
 
     pub(crate) fn intrinsic_runtime(&self) -> Arc<IntrinsicHostRuntime> {
         Arc::clone(&self.intrinsic)
-    }
-
-    /// Predict turn decision using neuro (if available), with rule fallback.
-    ///
-    /// Returns None if neuro unavailable (model missing, circuit breaker tripped, etc.),
-    /// caller should use rule-based decision.
-    ///
-    /// Now wired into Core via TurnDecisionAdvisor. Core consults the advisor
-    /// after the rule speak/silent decision is known from the plan and before
-    /// speak intents dispatch (`CognitiveRuntime::apply_neuro_speak_gate`).
-    #[allow(dead_code)]
-    pub(crate) fn predict_turn_neuro(
-        &self,
-        replay: &yunxi_core::TurnReplay,
-    ) -> Option<yunxi_neuro::TurnDecisionOutput> {
-        let runtime = self.neuro_runtime.as_ref()?;
-
-        // Extract features from replay (align with export format)
-        // Note: state_delta is now a String (joined with "；"), count segments
-        let state_delta_lines = replay
-            .state_delta
-            .split('；')
-            .filter(|s| !s.is_empty())
-            .count();
-
-        let mut features_row = yunxi_neuro::TurnReplayRow {
-            salience: replay.salience.into(),
-            attention: replay.attention.clone(),
-            priority: replay.priority.clone(),
-            scope_kind: replay.scope_kind.clone(),
-            event_type: replay.event_type.clone(),
-            state_delta_lines: state_delta_lines.try_into().unwrap_or(i16::MAX),
-            chosen_action: replay.chosen_action.clone(),
-            hour_of_day: replay.hour_of_day,
-            ..yunxi_neuro::TurnReplayRow::default()
-        };
-        features_row.apply_pre_decision(replay);
-
-        let turn_features = yunxi_neuro::extract_features_from_replay(&features_row);
-        runtime.predict_turn_decision(&turn_features.features)
     }
 
     async fn complete_with_intrinsic(
@@ -6096,7 +6050,7 @@ fn classify_persistent_person_identity(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn visible_reply_intent(target: VisibleReplyTarget, content: String) -> Option<CognitiveIntent> {
     visible_reply_intents(target, &[content], false, None, None)?
         .into_iter()
@@ -6360,7 +6314,7 @@ fn open_thread_context_message(input: &PlannerInput) -> Option<BotMemory> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn autonomous_conversation_protocol() -> &'static str {
     CORE_AUTONOMOUS_PLAIN_TURN_INSTRUCTION
 }
@@ -6395,39 +6349,6 @@ fn parse_intrinsic_autonomous_directive(content: &str) -> Option<ConversationTur
         "end" | "结束" => Some(ConversationTurnDirective::End),
         _ => None,
     }
-}
-
-#[allow(dead_code)]
-async fn evaluate_autonomous_intent(
-    messages: &[BotMemory],
-    reply_ticket: ReplyTicket,
-    vision_images: &[crate::vision::VisionImage],
-) -> Option<ConversationTurnDirective> {
-    if !is_current(reply_ticket).await {
-        return None;
-    }
-    let mut intent_messages = messages.to_vec();
-    intent_messages.insert(
-        0,
-        BotMemory {
-            role: Roles::System,
-            content: CORE_AUTONOMOUS_INTENT_PROTOCOL.to_owned(),
-        },
-    );
-    let response = ModelGateway::complete_without_tools_or_reply_guidance(
-        &mut intent_messages,
-        reply_ticket,
-        Some(256),
-        vision_images,
-        None,
-    )
-    .await?;
-    if !is_current(reply_ticket).await
-        || crate::model::utils::is_model_error_response(&response.content)
-    {
-        return None;
-    }
-    parse_autonomous_intent_response(&response.content)
 }
 
 pub(super) fn parse_autonomous_intent_response(content: &str) -> Option<ConversationTurnDirective> {
@@ -6767,7 +6688,7 @@ fn person_profile_facts(
     facts
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn strong_reply_repair_needed(
     has_visible_reply: bool,
     recovery_required: bool,
@@ -7908,7 +7829,6 @@ impl ModelBackend for KoviModelBackend {
                         Some(message),
                         VisibleReplyTarget::Response {
                             conversation_id: message.conversation_id,
-                            message_id: message.message_id,
                             // Direct: do not quote the inbound by default. Only
                             // carry a quote when the peer already pointed at a
                             // specific earlier line (clarifying that one).
@@ -13614,7 +13534,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id: MessageId::new(),
                 quote_message_id: Some(MessageId::new()),
             },
             &["一闪一闪亮晶晶".to_string()],
@@ -15064,7 +14983,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id: MessageId::new(),
                 quote_message_id: Some(MessageId::new()),
             },
             &[],
@@ -15087,7 +15005,6 @@ mod tests {
             visible_reply_intents(
                 VisibleReplyTarget::Response {
                     conversation_id,
-                    message_id: MessageId::new(),
                     quote_message_id: Some(MessageId::new()),
                 },
                 &[],
@@ -15131,7 +15048,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             &["我在的呀。".to_string(), "你还在忙吗？".to_string()],
@@ -15162,11 +15078,9 @@ mod tests {
     #[test]
     fn direct_response_does_not_auto_quote_the_inbound() {
         let conversation_id = ConversationId::new();
-        let message_id = MessageId::new();
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: None,
             },
             &["我在的。".to_string()],
@@ -15615,7 +15529,6 @@ mod tests {
         let intents = visible_reply_intents(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             &["第一条".to_string(), "第二条".to_string()],
@@ -19631,7 +19544,6 @@ mod tests {
         let intent = visible_reply_intent(
             VisibleReplyTarget::Response {
                 conversation_id,
-                message_id,
                 quote_message_id: Some(message_id),
             },
             "reply".to_string(),

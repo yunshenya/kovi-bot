@@ -70,27 +70,6 @@ const DIRECT_RESPONSE_RETRY_DELAYS_MS: [u64; 3] = [200, 500, 1000];
 static PENDING_PRIVATE_MESSAGES: LazyLock<Mutex<HashMap<i64, VecDeque<PendingPrivateMessage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[allow(dead_code)]
-pub async fn private_message_event(event: Arc<PrivateMsgEvent>, bot: Arc<RuntimeBot>) {
-    if event.user_id == event.self_id {
-        println!(
-            "[INFO] 忽略私聊自发消息回流 (用户: {}, 消息: {})",
-            event.user_id, event.message_id
-        );
-        return;
-    }
-    let admission =
-        ConversationCoordinator::begin_incoming(ReplyScope::Private(event.user_id)).await;
-    // 打上用途标签：之后这条链上所有模型调用都归到"私聊回复"，
-    // `#llm-trace` 才分得清是谁在调模型。
-    crate::model::llm_trace::with_purpose(
-        "private_reply",
-        private_message_event_after_ingress(event, bot, admission),
-    )
-    .await;
-    ConversationCoordinator::abandon_incoming(admission).await;
-}
-
 pub(crate) async fn private_message_event_after_ingress(
     event: Arc<PrivateMsgEvent>,
     bot: Arc<RuntimeBot>,

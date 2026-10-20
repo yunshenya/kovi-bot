@@ -956,7 +956,7 @@ impl MindRuntime {
         true
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn pin_revalidated_outgoing_fence(
         &self,
         idempotency_key: &str,

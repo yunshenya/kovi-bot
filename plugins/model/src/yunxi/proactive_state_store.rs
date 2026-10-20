@@ -218,7 +218,6 @@ impl PostgresProactiveStateStore {
         transaction.commit().await?;
         Ok(())
     }
-
 }
 
 fn state_from_row(row: &sqlx_postgres::PgRow) -> anyhow::Result<ProactiveState> {

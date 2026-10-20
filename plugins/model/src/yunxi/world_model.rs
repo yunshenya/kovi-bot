@@ -566,7 +566,7 @@ pub(super) fn observation_count() -> usize {
 /// Bounded, log-friendly summary of the current world state (v4 §155 shape).
 /// Reserved for the admin observability surface (#world-status) and future
 /// integration; kept alive intentionally.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn status_summary() -> Option<String> {
     let guard = WORLD_RUNTIME
         .lock()

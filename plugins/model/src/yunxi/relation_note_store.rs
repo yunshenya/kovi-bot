@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx_core::query::query;
+#[cfg(test)]
 use sqlx_core::row::Row;
 use sqlx_postgres::PgPool;
 use std::error::Error as StdError;
@@ -128,7 +129,7 @@ impl RelationNoteDraft {
 ///
 /// 现在只有集成测试与将来的可读出口用它（比如把结论摆进 `#相处结论` 或语气参考）；
 /// **没有任何调用点拿它做判断**——这是设计约束，不是"暂时没接"。
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelationNoteRecord {
     pub(crate) scope_key: String,
@@ -412,7 +413,7 @@ impl PostgresRelationNoteStore {
     /// 是**给人看的可读记录**，不参与"回不回"的判定（判定只在
     /// `core_model::silence_gate_plan` 里，用关系张力）。真要接进门控，先改那段
     /// 注释与设计文档，别绕过。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn notes_for_scope(
         &self,
         scope_key: &str,

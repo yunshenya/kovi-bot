@@ -487,7 +487,7 @@ pub(crate) async fn release_active_incoming_by_id_locked(
     Some(ticket)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn release_active_incoming(ticket: ReplyTicket, reservation_id: u64) -> bool {
     let lock = scope_mutex(ticket.scope);
     let _scope_guard = lock.lock().await;
@@ -686,7 +686,7 @@ pub(crate) async fn supersede_active_incoming_locked(
 
 /// A stop request advances the conversation just like any other interrupt, but
 /// records a cancellation rather than a semantic supersession.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn cancel_locked(scope: ReplyScope) -> ReplyTicket {
     let mut states = REPLY_STATES.lock().await;
     prune_states(&mut states);
@@ -777,7 +777,7 @@ pub(crate) async fn cancel_if_current_locked(ticket: ReplyTicket) -> Option<Repl
 
 /// 仅当指定 ticket 仍是当前代数时推进代数。
 /// 用于撤回等延迟事件，避免它们误中断随后已经开始的新回复。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn interrupt_if_current(ticket: ReplyTicket) -> bool {
     let lock = scope_mutex(ticket.scope);
     let _scope_guard = lock.lock().await;
@@ -799,7 +799,7 @@ pub(crate) async fn interrupt_if_current_locked(ticket: ReplyTicket) -> bool {
 /// 在一轮回复正常完成后，原子领取同一会话的下一轮处理权。
 /// 只有完成的 ticket 仍是当前代数且没有活跃回复时才能领取，因此旧 drainer
 /// 不能覆盖已经在预处理的新消息，多个 drainer 也不能互相抢占。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn claim_follow_up(completed: ReplyTicket) -> Option<ReplyTicket> {
     let lock = scope_mutex(completed.scope);
     let _scope_guard = lock.lock().await;
@@ -1171,7 +1171,7 @@ pub(crate) async fn prepare_outgoing_batch_with_semantic_preview(
 /// point with inbound admission. This keeps a scheduler from superseding an
 /// active reactive turn; if ingress wins the lock after this function, the
 /// normal executive policy can still defer the prepared proactive envelope.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn prepare_proactive_outgoing_if_idle(
     scope: ReplyScope,
     fingerprint: u64,
@@ -1390,14 +1390,14 @@ fn bounded_semantic_preview(content: &str) -> String {
 /// must resolve and authorize its destination before calling this function and
 /// must perform the network request only after this function releases the
 /// conversation lock.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing(token: OutgoingToken) -> bool {
     commit_outgoing_with_context(token, token.fingerprint, None)
         .await
         .is_ok()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn commit_outgoing_with_context(
     token: OutgoingToken,
     effective_fingerprint: u64,
@@ -1560,14 +1560,14 @@ async fn commit_prevalidated_outgoing(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing_guard(token: OutgoingToken) -> Option<CommittedOutgoing> {
     commit_outgoing(token)
         .await
         .then_some(CommittedOutgoing { token: Some(token) })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn commit_outgoing_guard_with_context(
     token: OutgoingToken,
     effective_fingerprint: u64,
@@ -1705,7 +1705,7 @@ pub(crate) async fn cancel_prepared_proactive_locked(scope: ReplyScope) -> bool 
     cancelled
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn mark_outgoing_sent(token: OutgoingToken) {
     finish_outgoing(token, OutgoingState::Sent).await;
 }

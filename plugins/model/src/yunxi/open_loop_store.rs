@@ -37,7 +37,7 @@ impl Default for OpenLoopStoreConfig {
 }
 
 impl OpenLoopStoreConfig {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn validate(self) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.max_open_loops_per_owner > 0,
@@ -79,14 +79,6 @@ impl PostgresOpenLoopStore {
                 claim_lease: DEFAULT_CLAIM_LEASE,
             },
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn with_config(pool: PgPool, config: OpenLoopStoreConfig) -> anyhow::Result<Self> {
-        Ok(Self {
-            pool,
-            config: config.validate()?,
-        })
     }
 
     pub(crate) async fn initialize_schema(&self) -> anyhow::Result<()> {
@@ -320,11 +312,6 @@ impl PostgresOpenLoopStore {
             );
         }
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn pool(&self) -> &PgPool {
-        &self.pool
     }
 
     async fn create_inner(&self, draft: &OpenLoopDraft) -> Result<OpenLoop, OpenLoopStoreError> {

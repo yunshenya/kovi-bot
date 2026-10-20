@@ -305,12 +305,12 @@ fn flatten_forward_content(value: &Value) -> String {
 }
 
 /// True when our own uncaptioned / unexpanded markers are still in the window.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn context_looks_missing(texts: &[&str]) -> bool {
     texts.iter().any(|text| text_has_media_placeholder(text))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn text_has_media_placeholder(text: &str) -> bool {
     text.contains(UNVIEWED_IMAGE)
         || text.contains(FORWARD_PLACEHOLDER)
@@ -660,11 +660,12 @@ pub(crate) fn uncaptioned_image_look(conversation_id: ConversationId) -> Option<
 /// history lines can keep a single cursor instead of restarting at caption 0
 /// for every message (that reuse bug patched the first caption onto every
 /// later placeholder).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn overlay_captions(text: &str, captions: &[String]) -> String {
     overlay_captions_from(text, captions, 0).0
 }
 
+#[cfg(test)]
 fn overlay_captions_from(text: &str, captions: &[String], start: usize) -> (String, usize) {
     let slots: Vec<Option<&str>> = captions.iter().map(|c| Some(c.as_str())).collect();
     overlay_caption_slots_from(text, &slots, start)
@@ -699,7 +700,7 @@ fn overlay_caption_slots_from(text: &str, slots: &[Option<&str>], start: usize) 
 }
 
 /// Overlay captions across many history lines with one shared caption cursor.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn overlay_captions_across(texts: &mut [String], captions: &[String]) {
     let slots: Vec<Option<&str>> = captions.iter().map(|c| Some(c.as_str())).collect();
     overlay_caption_slots_across(texts, &slots);

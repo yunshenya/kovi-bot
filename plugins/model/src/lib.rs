@@ -220,7 +220,7 @@ enum MessageOwner {
 /// observation-only chatter never enters this function and cannot disturb an
 /// active reply. Once Core is selected, the Host handler must not run as well
 /// because both paths can send a visible reply.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner<Interrupt, InterruptFuture, Admission>(
     core_supports_event: bool,
     interrupt_core: Interrupt,
@@ -252,7 +252,7 @@ where
 /// An already-generating reply cannot safely share its ticket with a Core
 /// planner turn; Host's existing semantic queue is the single-owner path for
 /// that case. Core still receives an observation from the Host branch.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn select_message_owner_with_admission_policy<
     Interrupt,
     InterruptFuture,

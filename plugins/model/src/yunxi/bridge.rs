@@ -21,18 +21,21 @@ use std::fmt;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use yunxi_core::{ActOutcome, ProposedAction};
 use yunxi_core::{
-    ActOutcome, ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission,
-    Attachment, AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime,
-    CognitiveTurnObserver, ConversationId, ConversationKind, ConversationMemberStore, CoreServices,
-    EventPriority, EventScope, ExpressionOutcome, ExternalConversation, IdentityStore,
-    InterpretationEvidence, InterpretationTarget, InterpretedMessage,
-    MessageCollisionDetectedEvent, MessageContent, MessageId, MessageReceivedEvent, ModelBackend,
-    OpenLoopStore, PersonId, ProposedAction, RelationStore, RuntimeConfig, RuntimeIngress,
-    SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
+    ActionArbiter, ActionArbiterConfig, ActionPort, ActionResult, Admission, Attachment,
+    AttachmentKind, ChannelAdapter, CognitiveIntent, CognitiveRuntime, CognitiveTurnObserver,
+    ConversationId, ConversationKind, ConversationMemberStore, CoreServices, EventPriority,
+    EventScope, ExpressionOutcome, ExternalConversation, IdentityStore, InterpretationEvidence,
+    InterpretationTarget, InterpretedMessage, MessageCollisionDetectedEvent, MessageContent,
+    MessageId, MessageReceivedEvent, ModelBackend, OpenLoopStore, PersonId, RelationStore,
+    RuntimeConfig, RuntimeIngress, SpeechAct, TurnHook, TurnReport, WorldEvent, WorldEventKind,
 };
 
 /// 控制面命令判断:以 # 开头的文本(禁言/授权/删除数据/状态命令等)永远
@@ -62,14 +65,17 @@ const CORE_INGRESS_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// cancelled, so the timeout cannot make a later retry duplicate a send.
 /// Keep this above the transport's bounded enqueue + response waits so the
 /// adapter can persist its own definite or indeterminate terminal outcome.
+#[cfg(test)]
 const CORE_ACTION_DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// First action acknowledgement deadline after the command has entered ingress.
 /// A command that is still pending at this boundary is atomically cancelled;
 /// one already claimed by the worker receives a separate completion grace.
+#[cfg(test)]
 const CORE_ACTION_INITIAL_ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_secs(50);
 /// Once the ingress worker has claimed an action, leave enough time for its
 /// complete bounded dispatch even if it started just before the initial
 /// acknowledgement deadline, including bounded runtime feedback admission.
+#[cfg(test)]
 const CORE_ACTION_COMPLETION_GRACE: Duration =
     CORE_ACTION_DISPATCH_TIMEOUT.saturating_add(Duration::from_secs(10));
 /// High-priority runtime events use backpressure in `RuntimeIngress::submit`.
@@ -1233,6 +1239,7 @@ pub(crate) struct GroupHandlingDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(test)]
 enum ActionCommandState {
     Pending = 0,
     Running = 1,
@@ -1241,10 +1248,12 @@ enum ActionCommandState {
 }
 
 #[derive(Debug)]
+#[cfg(test)]
 struct ActionCommandControl {
     state: AtomicU8,
 }
 
+#[cfg(test)]
 impl ActionCommandControl {
     fn new() -> Self {
         Self {
@@ -1295,10 +1304,12 @@ impl ActionCommandControl {
     }
 }
 
+#[cfg(test)]
 struct PendingActionCommandCancellation<'a> {
     control: &'a ActionCommandControl,
 }
 
+#[cfg(test)]
 impl Drop for PendingActionCommandCancellation<'_> {
     fn drop(&mut self) {
         self.control.cancel_pending();
@@ -1318,6 +1329,7 @@ enum IngressCommand {
         address: ConversationAddress,
         acknowledge: oneshot::Sender<anyhow::Result<usize>>,
     },
+    #[cfg(test)]
     DispatchAction {
         user_id: i64,
         action: ProposedAction,
@@ -1438,6 +1450,7 @@ async fn send_ingress_command_with_ack_timeouts<T>(
     }
 }
 
+#[cfg(test)]
 async fn send_action_ingress_command_with_ack<T>(
     ingress: &mpsc::Sender<IngressCommand>,
     command: IngressCommand,
@@ -1809,17 +1822,9 @@ impl fmt::Debug for CoreBridge {
 }
 
 impl CoreBridge {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn start(store: Arc<dyn IdentityStore>) -> Arc<Self> {
         Self::start_inner(store, None, None, None, None, None)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn start_with_open_loops(
-        store: Arc<dyn IdentityStore>,
-        open_loop_store: Arc<dyn OpenLoopStore>,
-    ) -> Arc<Self> {
-        Self::start_inner(store, Some(open_loop_store), None, None, None, None)
     }
 
     /// Start the bridge with a real Kovi action adapter. The old constructor
@@ -2070,7 +2075,7 @@ impl CoreBridge {
     /// then acknowledge the terminal dispatch result. Hosts using the
     /// compatibility constructor receive `None` and keep their existing
     /// observe-only behavior.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn dispatch_action(
         &self,
         user_id: i64,
@@ -2262,21 +2267,6 @@ impl CoreBridge {
         .map_err(|error| error.to_string())?
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn enqueue_group(
-        &self,
-        event: &GroupMsgEvent,
-        incoming_admission: IncomingAdmission,
-        replies_to_agent: bool,
-    ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_group(event, true, None) else {
-            return EnqueueOutcome::SkippedInvalid;
-        };
-        message.replies_to_agent_hint = replies_to_agent;
-        message.incoming_admission = Some(incoming_admission);
-        self.try_enqueue(message)
-    }
-
     /// Enqueue a visible group event with bounded backpressure. Explicitly
     /// addressed messages and reply candidates get a short opportunity to
     /// wait for ingress capacity without pinning the host callback forever.
@@ -2314,19 +2304,6 @@ impl CoreBridge {
             return EnqueueOutcome::SkippedInvalid;
         };
         message.visible_reply_allowed = false;
-        self.try_enqueue(message)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn enqueue_private(
-        &self,
-        event: &PrivateMsgEvent,
-        incoming_admission: IncomingAdmission,
-    ) -> EnqueueOutcome {
-        let Some(mut message) = InboundMessage::from_private(event) else {
-            return EnqueueOutcome::SkippedInvalid;
-        };
-        message.incoming_admission = Some(incoming_admission);
         self.try_enqueue(message)
     }
 
@@ -3038,7 +3015,7 @@ impl CoreBridge {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn action_result_event(
     action: &ProposedAction,
     result: &ActionResult,
@@ -3600,8 +3577,8 @@ async fn run_ingress(
     executive_store: Option<Arc<super::executive_store::PostgresExecutiveStore>>,
     blocked_users: Arc<StdMutex<HashSet<i64>>>,
     blocked_groups: Arc<StdMutex<HashSet<i64>>>,
-    action_arbiter: Option<Arc<ActionArbiter>>,
-    action_port: Option<Arc<dyn ActionPort>>,
+    #[cfg_attr(not(test), allow(unused_variables))] action_arbiter: Option<Arc<ActionArbiter>>,
+    #[cfg_attr(not(test), allow(unused_variables))] action_port: Option<Arc<dyn ActionPort>>,
     private_handler_gates: Arc<PrivateHandlerGateRegistry>,
     familiarity_refresh: Option<FamiliarityRefresh>,
 ) {
@@ -3736,6 +3713,7 @@ async fn run_ingress(
                 }
                 let _ = acknowledge.send(result);
             }
+            #[cfg(test)]
             IngressCommand::DispatchAction {
                 user_id,
                 action,
@@ -3979,6 +3957,7 @@ async fn run_ingress(
 /// acknowledgement. The arbiter owns cancellation safety for an admitted
 /// idempotency reservation, so dropping this future cannot make a later retry
 /// issue a duplicate platform action.
+#[cfg(test)]
 async fn dispatch_action_with_timeout(
     arbiter: &ActionArbiter,
     port: &dyn ActionPort,
@@ -5069,7 +5048,7 @@ fn stash_pending_memory_line(
     );
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn resolve_and_submit(
     message: &InboundMessage,
     store: &dyn IdentityStore,

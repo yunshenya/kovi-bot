@@ -332,7 +332,7 @@ fn recover_stale_claims(registry: &mut Registry, in_flight_timeout: Duration) {
 /// Record a high-value inbound turn. Ordinary ambient group observations are
 /// deliberately excluded by the caller so they cannot activate autonomous
 /// speaking for every busy group.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn observe_inbound(
     conversation_id: ConversationId,
     kind: ConversationKind,
@@ -609,7 +609,7 @@ pub(crate) fn claim_due_with_context(
 }
 
 /// Compatibility wrapper for callers that only need the conversation ID.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn claim_due(config: &ProactiveConfig, now: DateTime<Utc>) -> Option<ConversationId> {
     claim_due_with_context(config, now).map(|claim| claim.conversation_id)
 }
