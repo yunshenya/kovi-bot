@@ -73,6 +73,7 @@ mod model;
 mod open_thread;
 mod own_promise;
 mod private_image_memory;
+mod public_ip;
 // QQ 实时语音通话（默认关闭，启用后轮询 NapCat AV 桥）
 pub(crate) mod qq_call;
 mod quiet_commitment;
