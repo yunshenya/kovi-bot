@@ -2185,6 +2185,7 @@ impl CoreBridge {
                     context: readings.context,
                     candidate: readings.candidate,
                     tuning: readings.tuning,
+                    activity: readings.activity,
                 },
             ),
         );
@@ -2224,6 +2225,7 @@ impl CoreBridge {
                     context: readings.context,
                     candidate: readings.candidate,
                     tuning: readings.tuning,
+                    activity: readings.activity,
                 },
             ),
         );

@@ -499,7 +499,8 @@ impl ProactiveChatManager {
                 }
             };
 
-            // 常规主动聊天仍遵循全局冷却与活跃度限制。
+            // 无依据的主动才掷 35% 骰子。到期承诺、未闭合线索和唤醒在上面已经走完，
+            // 不进 should_initiate_chat。
             if !main_admin_message_sent
                 && !due_promise_sent
                 && !due_thread_sent
@@ -673,6 +674,7 @@ impl ProactiveChatManager {
             MAX_WAKE_REQUESTS_PER_TICK,
         );
         for request in requests {
+            // 唤醒穿透无依据主动的骰子，但仍受能量、冷却和当日上限约束。
             if !self.can_send_within_budget().await.is_allowed() {
                 if !yunxi::autonomous::retry_wake_request(request.clone()) {
                     bridge.acknowledge_wake_request(&request.dedupe_key);
@@ -712,7 +714,7 @@ impl ProactiveChatManager {
             // 这条路上"跳过"的含义与那条不同：唤醒请求是 Core 自己想出来的事，
             // 所以这里把它**放回宿主队列**（与上面 `live_conversation` 那支同一形状），
             // 而不是把念头丢掉——读数取不到是宿主这一侧的临时故障。
-            let readings = match claim.conversation_kind {
+            let mut readings = match claim.conversation_kind {
                 ConversationKind::Group => {
                     let Some(group_id) = proactive_group_id(claim.conversation_id).await else {
                         yunxi::autonomous::release_claim_token(claim.conversation_id, claim.token);
@@ -744,6 +746,9 @@ impl ProactiveChatManager {
             if !yunxi::autonomous::claim_is_current(claim.conversation_id, claim.token) {
                 bridge.acknowledge_wake_request(&request.dedupe_key);
                 continue;
+            }
+            if readings.activity.is_none() {
+                readings.activity = clue_activity(request.subject.as_deref().unwrap_or(""));
             }
             match bridge
                 .submit_autonomous_conversation_tick(
@@ -793,8 +798,9 @@ impl ProactiveChatManager {
         if !self.can_send_within_budget().await.is_allowed() {
             return false;
         }
-        let probability = crate::config::get().proactive().push_probability_percent() as u32;
-        probability > 0 && rand::rng().random_ratio(probability, 100)
+        let percent = crate::config::get().proactive().push_probability_percent();
+        let roll_hit = rand::rng().random_ratio(u32::from(percent), 100);
+        !push_dice_blocks(OutreachGround::Ungrounded, percent, roll_hit)
     }
 
     /// 全局预算：人设能量、全局冷却与每日上限。它与"群里是不是有人在聊天"
@@ -1058,6 +1064,7 @@ impl ProactiveChatManager {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
+            activity: None,
         })
     }
 
@@ -1109,6 +1116,7 @@ impl ProactiveChatManager {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
+            activity: None,
         };
         match bridge
             .submit_private_reach_out_tick(readings.person_id, tick_readings)
@@ -1496,6 +1504,7 @@ impl ProactiveChatManager {
                 context: Some(readings.context),
                 candidate: Some(readings.candidate),
                 tuning: Some(readings.tuning),
+                activity: None,
             },
         ))
     }
@@ -1652,7 +1661,7 @@ impl ProactiveChatManager {
                 continue;
             }
             if self
-                .submit_due_promise_reach_out(user_id, followup.brief.id)
+                .submit_due_promise_reach_out(user_id, followup.brief.id, &followup.brief.summary)
                 .await?
             {
                 return Ok(true);
@@ -1727,6 +1736,7 @@ impl ProactiveChatManager {
         &self,
         user_id: i64,
         promise_id: BehavioralItemId,
+        summary: &str,
     ) -> Result<bool> {
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
@@ -1741,6 +1751,7 @@ impl ProactiveChatManager {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
+            activity: clue_activity(summary),
         };
         crate::own_promise::mark_followup_attempted(promise_id);
         match bridge
@@ -1815,7 +1826,11 @@ impl ProactiveChatManager {
                 continue;
             }
             if self
-                .submit_due_open_thread_reach_out(user_id, followup.brief.id)
+                .submit_due_open_thread_reach_out(
+                    user_id,
+                    followup.brief.id,
+                    &followup.brief.summary,
+                )
                 .await?
             {
                 return Ok(true);
@@ -1828,6 +1843,7 @@ impl ProactiveChatManager {
         &self,
         user_id: i64,
         thread_id: BehavioralItemId,
+        summary: &str,
     ) -> Result<bool> {
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
@@ -1846,6 +1862,7 @@ impl ProactiveChatManager {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
+            activity: clue_activity(summary),
         };
         crate::open_thread::mark_followup_attempted(thread_id);
         match bridge
@@ -1921,7 +1938,7 @@ impl ProactiveChatManager {
                 continue;
             }
             if self
-                .submit_due_episode_reach_out(user_id, followup.brief.id)
+                .submit_due_episode_reach_out(user_id, followup.brief.id, &followup.brief.summary)
                 .await?
             {
                 return Ok(true);
@@ -1934,6 +1951,7 @@ impl ProactiveChatManager {
         &self,
         user_id: i64,
         episode_id: BehavioralItemId,
+        summary: &str,
     ) -> Result<bool> {
         if crate::quiet_commitment::qq_person_is_quiet(None, user_id) {
             return Ok(false);
@@ -1953,6 +1971,7 @@ impl ProactiveChatManager {
             context: Some(readings.context),
             candidate: Some(readings.candidate),
             tuning: Some(readings.tuning),
+            activity: clue_activity(summary),
         };
         crate::episode::mark_followup_attempted(episode_id);
         match bridge
@@ -2021,6 +2040,37 @@ fn report_autonomous_state_change(state: String) {
     }
 }
 
+/// 这一次开口有没有现成的由头。只有无依据的主动掷 `push_probability_percent`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutreachGround {
+    Ungrounded,
+    DuePromise,
+    DueOpenThread,
+    DueEpisode,
+    Wake,
+}
+
+fn outreach_rolls_push_dice(ground: OutreachGround) -> bool {
+    matches!(ground, OutreachGround::Ungrounded)
+}
+
+fn ungrounded_push_dice_allows(percent: u8, roll_hit: bool) -> bool {
+    percent > 0 && roll_hit
+}
+
+fn push_dice_blocks(ground: OutreachGround, percent: u8, roll_hit: bool) -> bool {
+    outreach_rolls_push_dice(ground) && !ungrounded_push_dice_allows(percent, roll_hit)
+}
+
+fn clue_activity(summary: &str) -> Option<String> {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        None
+    } else {
+        Some(summary.to_owned())
+    }
+}
+
 /// 心跳间隔：状态没变也至少这么久报一次。
 const AUTONOMOUS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -2028,11 +2078,44 @@ const AUTONOMOUS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs
 mod tests {
 
     use super::{
-        MAX_PENDING_REACH_OUTS, PENDING_REACH_OUTS, PendingReachOut, ReachOutDelivery,
-        ReachOutLanding, group_id_from_external_rows, reach_out_delivery,
-        remember_pending_reach_out, skip_unjudgeable_tick, take_pending_reach_out,
+        MAX_PENDING_REACH_OUTS, OutreachGround, PENDING_REACH_OUTS, PendingReachOut,
+        ReachOutDelivery, ReachOutLanding, group_id_from_external_rows, push_dice_blocks,
+        reach_out_delivery, remember_pending_reach_out, skip_unjudgeable_tick,
+        take_pending_reach_out,
     };
     use yunxi_core::{EventId, PersonId};
+
+    /// 无依据主动仍看 35% 骰子。到期承诺、未闭合线索、唤醒不看这枚骰子。
+    #[test]
+    fn ungrounded_outreach_keeps_the_push_dice_and_grounded_work_pierces_it() {
+        assert_eq!(
+            crate::config::ProactiveConfig::default().push_probability_percent(),
+            35
+        );
+        assert_eq!(
+            crate::config::get().proactive().push_probability_percent(),
+            35,
+            "生产配置的无依据主动概率仍是 35"
+        );
+        assert!(push_dice_blocks(OutreachGround::Ungrounded, 35, false));
+        assert!(!push_dice_blocks(OutreachGround::Ungrounded, 35, true));
+        assert!(
+            push_dice_blocks(OutreachGround::Ungrounded, 0, true),
+            "概率为 0 时无依据主动不发出去"
+        );
+        for ground in [
+            OutreachGround::DuePromise,
+            OutreachGround::DueOpenThread,
+            OutreachGround::DueEpisode,
+            OutreachGround::Wake,
+        ] {
+            assert!(
+                !push_dice_blocks(ground, 35, false),
+                "{ground:?} 不该被没掷中的骰子挡住"
+            );
+            assert!(!push_dice_blocks(ground, 0, false));
+        }
+    }
 
     /// **身份库里那行长什么样，就得能解出群号。**
     ///

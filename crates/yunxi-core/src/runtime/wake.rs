@@ -24,6 +24,9 @@ pub struct WakeRequest {
     pub expires_at: DateTime<Utc>,
     #[serde(default)]
     pub attempts: u8,
+    /// 把她唤醒的那件事本身。旧请求没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 impl WakeRequest {
@@ -47,6 +50,7 @@ impl WakeRequest {
             created_at,
             expires_at,
             attempts: 0,
+            subject: Some(thought.subject().trim().to_owned()).filter(|text| !text.is_empty()),
         })
     }
 

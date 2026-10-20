@@ -2317,11 +2317,18 @@ impl CognitiveRuntime {
         // 判据表不合法只可能来自编程错误：它进门时已经在事件校验里过了一遍
         // （`AutonomousConversationTickEvent::validate`）。真出现时按"没有理由"处理
         // ——主动开口可以被放弃，不该因为它把回合带崩；留痕在决策账本的理由里。
+        let open_loop_summary = input
+            .activated_open_loops
+            .iter()
+            .max_by(|left, right| left.activation().total_cmp(&right.activation()))
+            .map(|activation| activation.summary());
         let signals = crate::proactive::project_initiative(
             candidate,
             tuning,
             target,
             context.minimum_salience(),
+            tick.activity.as_deref(),
+            open_loop_summary,
         )
         .unwrap_or_default();
         let Some(signals) = signals else {
@@ -16712,6 +16719,7 @@ mod tests {
                 context: Some(context),
                 candidate: Some(candidate),
                 tuning: Some(crate::ProactiveTuning::default()),
+                activity: None,
             }),
         )
     }
@@ -17035,6 +17043,7 @@ mod tests {
                 context: Some(context),
                 candidate: Some(candidate),
                 tuning: Some(crate::ProactiveTuning::default()),
+                activity: None,
             }),
         )
     }
@@ -17190,6 +17199,8 @@ mod tests {
             crate::ProactiveTuning::default(),
             crate::SpeakTarget::Conversation(conversation_id),
             0,
+            None,
+            None,
         )
         .expect("valid tuning")
         .expect("这条记忆锚点该给出一条理由");

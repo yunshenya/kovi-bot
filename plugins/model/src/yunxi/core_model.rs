@@ -17895,6 +17895,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
@@ -17945,6 +17946,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
@@ -18074,6 +18076,7 @@ mod tests {
                     context: None,
                     candidate: Some(candidate),
                     tuning: None,
+                    activity: None,
                 },
             ),
         );
