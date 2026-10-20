@@ -15432,6 +15432,30 @@ mod tests {
         assert!(!CORE_PLAIN_TURN_INSTRUCTION.contains("写完就停"));
     }
 
+    /// 群输出预算掐在半句上时，半句不能发出去，也不能被当成她说完了从而再补一拍。
+    #[test]
+    fn a_cut_off_group_clause_is_not_sent_as_her_ending() {
+        let packed = crate::model::group_reply_shape::pack_group_reply_bubbles(
+            vec!["先这样吧，那我回头".to_owned()],
+            60,
+            MAX_CORE_BUBBLES,
+        );
+        assert_eq!(packed, vec!["先这样吧，".to_owned()]);
+        assert!(!reply_looks_complete(&packed.join("\n")));
+        let group = group_message_input(true);
+        assert_eq!(
+            visible_turn_continuation(&group, &packed),
+            None,
+            "半句尾巴丢掉之后，不该再开一拍去把没说完的字补上"
+        );
+        let intact = crate::model::group_reply_shape::pack_group_reply_bubbles(
+            vec!["嗯".to_owned()],
+            60,
+            MAX_CORE_BUBBLES,
+        );
+        assert_eq!(intact, vec!["嗯".to_owned()]);
+    }
+
     #[test]
     fn plain_batch_context_keeps_allowlisted_data_and_drops_unknown_protocols() {
         let messages = vec![
