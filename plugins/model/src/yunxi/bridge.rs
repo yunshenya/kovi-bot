@@ -6241,8 +6241,8 @@ mod tests {
             "接续窗口内 2 个字就该进语义评估"
         );
 
-        // 张力/群降温把接续从确定性放行收成平滑抽样；scale=0 时接续也不进。
-        // 点名从不走 should_request（classify_group 在 addressed 时 ambient=None）。
+        // 焦点里的下一句不再掷张力骰子：scale=0 只把未点名抽样收成 0，
+        // 接续仍进语义评估。点名从不走 should_request。
         let muted = AmbientAttentionPolicy {
             interjection_scale: 0.0,
             ..ambient_policy()
@@ -6257,7 +6257,8 @@ mod tests {
                 false,
                 muted
             ),
-            AmbientDecision::NotSampled { percent: 0 }
+            AmbientDecision::Request { percent: 100 },
+            "接续不看张力刻度，说不说留给模型"
         );
         let mut unsolicited = AmbientAttentionRegistry::new();
         unsolicited.should_request(group, 5, "这条消息够长了吧", false, false, false, muted);

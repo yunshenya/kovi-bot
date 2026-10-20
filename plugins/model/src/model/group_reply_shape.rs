@@ -12,6 +12,8 @@ const CLAUSE_ENDS: [char; 9] = ['，', '。', '！', '？', '；', '!', '?', '~'
 ///
 /// - Short replies (within `max_chars`) stay one bubble, including unpunctuated
 ///   ones like「嗯」or「好啊」.
+/// - A complete clause followed by a dangling tail is trimmed even inside
+///   `max_chars`. That tail is a token cut, not her ending.
 /// - Longer replies are packed at clause boundaries, never mid-clause.
 /// - A trailing fragment with no clause ending is dropped when earlier complete
 ///   clauses exist (typical token-limit truncation). A lone fragment with no
@@ -19,14 +21,20 @@ const CLAUSE_ENDS: [char; 9] = ['，', '。', '！', '？', '；', '!', '?', '~'
 #[must_use]
 pub(crate) fn split_group_reply_at_clauses(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+    if trimmed.is_empty() || max_chars == 0 {
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        };
     }
-    if max_chars == 0 || trimmed.chars().count() <= max_chars {
+    let clauses = split_clauses(trimmed);
+    let dangling_tail = clauses.iter().any(|clause| clause.complete)
+        && clauses.iter().any(|clause| !clause.complete);
+    if trimmed.chars().count() <= max_chars && !dangling_tail {
         return vec![trimmed.to_owned()];
     }
 
-    let clauses = split_clauses(trimmed);
     if clauses.is_empty() {
         return vec![trimmed.to_owned()];
     }

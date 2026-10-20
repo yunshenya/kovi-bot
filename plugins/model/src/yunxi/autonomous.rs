@@ -1040,7 +1040,8 @@ mod tests {
         clear();
         let id = ConversationId::new();
         let now = Utc::now();
-        let config = ProactiveConfig::default();
+        // 结构体默认的群续聊上限是 0。这条要先把续聊排上，再看新入站把它清掉。
+        let config = ProactiveConfig::default().with_autonomous_conversation_group_max_turns(6);
         observe_inbound(
             id,
             ConversationKind::Group,
@@ -1108,7 +1109,8 @@ mod tests {
         clear();
         let id = ConversationId::new();
         let now = Utc::now();
-        let config = ProactiveConfig::default();
+        // 连续三次 Continue 要看得见。默认上限 0 会把第一拍就截掉，这里放开到 6。
+        let config = ProactiveConfig::default().with_autonomous_conversation_group_max_turns(6);
         observe_inbound(
             id,
             ConversationKind::Group,
@@ -1189,6 +1191,34 @@ mod tests {
         clear();
     }
 
+    /// 结构体默认不在群里跟自己的回复再补一句。旁听开口不受这道上限影响，另有用例。
+    #[test]
+    fn default_group_follow_up_ceiling_does_not_schedule_another_turn() {
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        clear();
+        let id = ConversationId::new();
+        let now = Utc::now();
+        let config = ProactiveConfig::default();
+        assert_eq!(config.autonomous_conversation_group_max_turns(), 0);
+        observe_inbound(
+            id,
+            ConversationKind::Group,
+            now - Duration::minutes(5),
+            true,
+        );
+        record_outbound_with_directive(
+            id,
+            now - Duration::minutes(4),
+            Some(ConversationTurnDirective::Continue),
+            Some(&config),
+        );
+        assert!(
+            claim_due(&config, now).is_none(),
+            "默认不在群里跟自己刚说完的那句再补一句"
+        );
+        clear();
+    }
+
     /// **旁听动静作废掉"待续那一轮"；安静够久之后是新的一波，可以再换来一次开口。**
     ///
     /// 这条用例 2026-08-29 就有了，当时末尾断言的是"作废之后再也不会响"。2026-10-01
@@ -1206,7 +1236,8 @@ mod tests {
         clear();
         let id = ConversationId::new();
         let now = Utc::now();
-        let config = ProactiveConfig::default();
+        // 默认上限 0 不会把续聊排上。这里放开，才能先看见「到期」，再看见旁听把它作废。
+        let config = ProactiveConfig::default().with_autonomous_conversation_group_max_turns(6);
         observe_inbound(
             id,
             ConversationKind::Group,

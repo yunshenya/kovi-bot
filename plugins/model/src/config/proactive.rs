@@ -336,6 +336,13 @@ impl ProactiveConfig {
         self.autonomous_conversation_group_max_turns
     }
 
+    /// 测试里要观察「群里跟自己的回复再补一句」时用。结构体默认是 0：不补。
+    #[must_use]
+    pub fn with_autonomous_conversation_group_max_turns(mut self, value: u8) -> Self {
+        self.autonomous_conversation_group_max_turns = value;
+        self
+    }
+
     /// 主动打分的判据表。宿主把它折成 `yunxi_core::ProactiveTuning` 后传给 Core。
     pub fn motive_scoring(&self) -> &MotiveScoringConfig {
         &self.motive_scoring
