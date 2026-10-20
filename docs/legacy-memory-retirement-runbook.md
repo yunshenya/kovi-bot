@@ -228,10 +228,10 @@ kovi_bot_personality|1          kovi_bot_proactive_state|8
 **要找回它只有一条路**：从上面那份 `pg_dump` 恢复（它记录了 DROP 前的完整状态）。
 **在确认不再需要之前，不要删那份备份。**
 
-## 还没做的收尾（都无关运行时）
+## 代码侧收尾（§5，已做）
 
-- `memory_migration` 模块与 `legacy_payload` **有意保留**：它是这次不可逆操作的
-  可审计依据（账本 + 回放/再校验），离线运行、不进运行时。
-- 生产上 `tools/yunxi-memory-migrate.bak-449a793` 与两张 `kovi_retire_20260916_*`
-  备份表仍在，确认无用后可清。
+`kovi_bot_*` 源表已 DROP。离线迁移器不再保留：`legacy_payload`、`memory_migration`、
+`yunxi-memory-migrate` 已从仓库删除。生产上若还留着 `tools/yunxi-memory-migrate`
+或 `tools/yunxi-memory-migrate.bak-449a793`，可以清掉；两张 `kovi_retire_20260916_*`
+备份表仍是 DROP 前的唯一副本，确认不再需要之前不要删。
 - 本地领先 `origin/main` 若干 commit，**未 push**（推送需明确要求）。

@@ -102,12 +102,6 @@ pub fn run_persona_distill_cli(
     yunxi::corpus_export::run_persona_distill_cli(&args, out)
 }
 
-/// Entry point for the explicit offline Memory v2 migration binary.
-#[doc(hidden)]
-pub async fn run_memory_v2_migration_cli(args: Vec<String>) -> anyhow::Result<String> {
-    yunxi::memory_migration::run_cli(args).await
-}
-
 /// Export canonical Yunxi person data without exposing the PostgreSQL host.
 #[doc(hidden)]
 pub async fn export_yunxi_person(person_id: uuid::Uuid) -> anyhow::Result<String> {
