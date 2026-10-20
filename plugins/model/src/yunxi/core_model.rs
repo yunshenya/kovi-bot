@@ -3798,6 +3798,9 @@ fn active_mind_no_output_plan(
 ///
 /// 这条否决只作用于**未点名**的群聊消息：被 `@`、被引用、显式请求、命令、
 /// 工具轮次都不受影响（它们的 baseline 本来就是 Reply）。
+///
+/// 入站消息带上表达提案之后，函数开头就返回：Mind 判 silent 不会在热路径
+/// 上变成硬观察。未点名说不说，看采样器和张力对采样概率的缩放。
 fn ambient_group_interjection_veto(
     input: &PlannerInput,
     projection: &MindDecisionProjection,
@@ -3861,6 +3864,9 @@ const MIN_NUMERIC_SLANG_CHARS: usize = 3;
 ///    这条会被静默"，可见回复一条不少——上线前先用真实数据确认判据不误伤。
 /// 3. **不是封禁**。张力有 3 天半衰期的自然漂移，善意会主动降温；到期或回暖
 ///    就回到照常，没有需要人工解封的状态留在这里。
+///
+/// 表达提案存在时这道张力硬静默同样直接返回。热路径的入站消息都带提案，
+/// 张力不在这里把回合掐掉，只通过采样概率的缩放起作用。
 fn silence_gate_plan(input: &PlannerInput, sender_is_admin: bool) -> Option<DecisionPlan> {
     if input.expression_proposal.is_some() {
         return None;
@@ -16489,6 +16495,38 @@ mod tests {
         assert!(
             ambient_group_interjection_veto(&proposed, &projection).is_none(),
             "表达提案必须越过宿主的未点名软否决，进入一次模型复核"
+        );
+    }
+
+    /// 开关保持开着，硬否决的代码也还在；热路径上的提案仍然直接走过去。
+    #[test]
+    fn ambient_hard_veto_stays_configured_but_a_proposal_still_walks_past_it() {
+        assert!(
+            crate::config::GroupInterjectionConfig::default().ambient_requires_mind_intent(),
+            "结构体默认仍要求 Mind 由头"
+        );
+        assert!(
+            crate::config::get()
+                .group_interjection()
+                .ambient_requires_mind_intent(),
+            "已加载的配置也保持 true，这道门没有被关掉，也没有被重新接成唯一出口"
+        );
+        let input = group_message_input(false);
+        let projection = MindDecisionProjection::for_input(&input, baseline_disposition(&input));
+        assert!(
+            ambient_group_interjection_veto(&input, &projection).is_some(),
+            "没有提案时，未点名回合仍然保持观察"
+        );
+        let proposed = input.with_expression_proposal(ordinary_silence_proposal());
+        let projection =
+            MindDecisionProjection::for_input(&proposed, baseline_disposition(&proposed));
+        assert!(
+            ambient_group_interjection_veto(&proposed, &projection).is_none(),
+            "有表达提案时硬否决不再生效"
+        );
+        assert!(
+            active_mind_no_output_plan(&proposed, &projection).is_none(),
+            "有表达提案时 Active Mind 的提前截断也不再生效"
         );
     }
 

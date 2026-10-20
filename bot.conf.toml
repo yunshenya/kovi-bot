@@ -78,8 +78,10 @@ direct_spam_cooldown_secs = 120
 direct_rate_window_secs = 60
 direct_rate_limit = 6
 sticker_reaction_window_secs = 90
-# 未点名回合要有可见输出，必须由 Mind 提出带由头的开口；判 silent 就只
-# 观察。关掉即回到"模型自己决定接不接"的旧行为。
+# 未点名硬否决的开关，保持 true。热路径上每条入站消息都先有表达提案，
+# 提案一到，这道门和张力硬静默都直接返回，不会把 Mind 的 silent 译成
+# “只观察”。未点名插话由采样器压着，张力只缩放采样概率
+# （interjection_chance_scale）。不要为了让这道门重新生效而去掉提案旁路。
 ambient_requires_mind_intent = true
 # 对话焦点：她在群里可见回复某人之后，这个人的未点名后续算"接续"——
 # 可以回，用 continuation_reply_gap_secs 那一档间隔，并且连发的几条会按

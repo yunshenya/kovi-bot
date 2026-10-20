@@ -107,21 +107,20 @@ pub struct GroupInterjectionConfig {
     /// 时按 `reply_gap_secs` 收口并在启动时告警（与
     /// `effective_addressed_reply_gap_secs` 同一约定，但不拒绝启动）。
     continuation_window_secs: u64,
-    /// 未点名的群聊回合要有可见输出，必须由 Mind 提出一个带由头的开口
-    /// （open question / agenda / interest）；Mind 判定 silent 时直接保持
-    /// 观察，不再把判定交给模型"自己看着办"。
+    /// 未点名群消息的硬否决开关。值为 true 时，没有表达提案的未点名回合
+    /// 仍要求 Mind 提出带由头的开口，否则保持观察。
     ///
-    /// 关闭后回到旧行为（silent 只作为提示）。线上实测（2026-09-10~13）：
-    /// 未点名回合里 Mind 判定 silent 却仍发出可见回复的有 271 条，占全部
-    /// 群回复的 75%，是"没问她也要答"的主通道。
+    /// **热路径上这道硬否决不生效。** 运行时对 `MessageReceived` 会先做出
+    /// 表达提案，再交给规划；`ambient_group_interjection_veto`、
+    /// `silence_gate_plan`、`active_mind_no_output_plan` 只要看见提案就直接
+    /// 返回，不再把 Mind 的 silent 或关系张力翻译成硬静默。未点名插话实际
+    /// 由采样器压着，张力通过 `interjection_chance_scale` 缩放采样概率。
     ///
-    /// **它管的是"被动"那一条：群里有人发了条没点名的消息，要不要借这一条回一句。**
-    /// 另有一条**主动**通路不受它控制——一波群聊动静可以为她换来一次自主开口
-    /// （`crates/yunxi-core` 的 `ambient_opening_spent` + burst 窗口），那一轮的判据
-    /// 是宿主读数与 Core 的表达闸门（`initiative_expression_gate`：有没有由头、
-    /// 社交电量、冷却、当日上限），不是 Mind 的这一支。所以置 `false` 只放开前者，
-    /// 不会变成"每句都接"；要收主动那一条，调 `[proactive]` 的
-    /// `autonomous_conversation_*` 与 `[group_interjection] reply_gap_secs`。
+    /// 这个开关保持 true，不把那道已经绕过的门重新接上，也不删掉
+    /// “有提案就放行”的用例。关掉它只影响没有提案的旧路径。
+    ///
+    /// **它不管主动开口。** 一波动静换来的自主回合走宿主读数和
+    /// `initiative_expression_gate`，不读这个开关。
     ambient_requires_mind_intent: bool,
     /// 对话焦点：她在群里可见回复某人之后，记下"正在跟这个人对话"。
     ///
