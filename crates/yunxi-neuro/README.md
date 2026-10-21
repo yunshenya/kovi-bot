@@ -18,10 +18,10 @@
 - **Baselines**: Laplace lookup table on `(attention, event_type, priority, scope)` cells, plus an additive logistic regression on `attention` + `event_type`. Production `propensity` is constant 1.0 and is not a baseline.
 - The gate compares the model to the **strongest** of those baselines. Lookup/model decision thresholds are tuned on a held-out slice of **train** (default last 20%), never on val/test.
 - Training CLI refuses to write a model that does not strictly beat the strongest baseline F1, or that has lower PR-AUC than the strongest baseline, or when the val split has fewer than 50 speak positives, unless `--force`
-- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds raw 22-d features to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99, replay-v3): end-to-end MLP Speak F1 **0.564**, `--no-encoder` raw features **0.559**. They are effectively tied; the end-to-end MLP is the slightly stronger of the two on this fixture. Reproduce: `cargo test -p yunxi-neuro --lib encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture`
+- Encoder: default trains the MLP encoder end-to-end with the speak head. `--no-encoder` feeds the raw replay-v4 vector (44-d) to the head. On the noisy synthetic fixture only (`generate_noisy_turn_rows`, 400 train / 120 val, 80 epochs, seed 42/99) the PR #33 columns stay empty (encoded as missing). `cargo test -p yunxi-neuro --lib synthetic::tests::encoder_vs_no_encoder_on_noisy_synthetic -- --nocapture --exact` printed end-to-end MLP Speak F1 **0.610**, `--no-encoder` raw features **0.579**. The previously published pair (0.564 / 0.559) was replay-v3 / 22-d on the same fixture, not this vector.
 - Reproduce: `cargo test -p yunxi-neuro --lib synthetic::tests -- --nocapture`
-- **模型文件大小**: 5,748 bytes (~5.6 KB)
-- **推理延迟 (loaded model)**:
+- **模型文件大小**: 5,748 bytes (~5.6 KB)，这是 replay-v3 / 22 维那份权重的实测。replay-v4 输入维变了，字节数以新训出来的文件为准，这里不另报一个没测过的数。
+- **推理延迟 (loaded model, 同上 replay-v3 文件)**:
   - Median: **677 ns (0.677 µs)**
   - Mean: 692 ns
   - P95: 775 ns
@@ -104,9 +104,11 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 3. **tone_intensity**: 语气强度（0=平静，1=强烈，连续值）
 4. **length_bucket**: 回复长度桶（0=短，1=中，2=长，分类）
 
-### 特征（`FEATURE_SCHEMA_VERSION = replay-v3`）
+### 特征（`FEATURE_SCHEMA_VERSION = replay-v4`）
 
-从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）：
+从 `yunxi_turn_replays` 提取**决策前**数值特征（**无文本、无用户标识、无动作结果**）。
+
+replay-v3 的 22 维原样留在向量前缀：
 
 | 特征 | 决策前可用性 |
 |---|---|
@@ -117,11 +119,27 @@ cargo bench --bench loaded_latency --manifest-path crates/yunxi-neuro/Cargo.toml
 | `scope_*` (conversation / global / person；生产取值，无 group) | 事件信封 |
 | `hour_sin` / `hour_cos` | 事件 `occurred_at` 的小时（不是墙上时钟） |
 
-**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。
+**replay-v4 新进入向量的列**（PR #33，2026-10-07 起落库，导出器已经写出）。每一列是 `value` 再加 `{列名}_present`。`NULL`（老行，或这一列本来就没有）是 value=0 且 present=0；记下来的 false / 0 是 value=0 且 present=1。训练读 JSONL 扁平列，服务读 Core `TurnReplay.pre_decision`，两边走同一个 `extract_features_from_replay`。
 
-PR #33 的 11 个可空 pre-decision 列（`mentioned_bot`、`reply_to_bot`、`is_private`、`secs_since_bot_spoke`、`secs_since_last_inbound`、`burst_len`、`group_activity_1m`、`msg_chars`、`has_question`、`pre_state_delta_lines`、`turngate_score`）仍写入账本、并作为可选字段导出。它们**不**进入 replay-v3 输入向量；纳入模型需要 replay-v4 与 train/serve 对等测试。
+| 列 | 编码 | 决策前来源 |
+|---|---|---|
+| `mentioned_bot` | `Some(true)` → 1，否则 0 | 入站 `addressed_to_agent` |
+| `reply_to_bot` | 同上 | 入站 `replies_to_agent` |
+| `is_private` | 同上 | 会话种类 Direct |
+| `has_question` | 同上 | 已落库的问号标记（`?` / `？`），不是关键词意图 |
+| `secs_since_bot_spoke` | `log1p(clamp(秒, 0, 86400)) / log1p(86400)` | 开口之前的 scope 窗口；负间隔按 0 秒且 present=1 |
+| `secs_since_last_inbound` | 同上 | 同上 |
+| `burst_len` | `clamp(n, 0, 16) / 16` | 同一发送者连续入站；非入站记 0 |
+| `group_activity_1m` | `clamp(n, 0, 32) / 32` | 60 秒入站窗口 |
+| `msg_chars` | `clamp(n, 0, 200) / 200` | 入站字数，不是正文 |
+| `pre_state_delta_lines` | `clamp(n, 0, 8) / 8` | 决策前状态条数 |
+| `turngate_score` | 有限值夹到 `[0, 1]`；NaN / Inf 当缺失 | 决策前若已有分数；这条 Core 路径上经常仍是 NULL |
 
-**特征维度**: 22 维 → 编码器 → 16 维 → 回合决策头
+缩放上界是 schema 的一部分。schema hash 只覆盖特征名，所以改上界或改列都要再升版本，不能沿用 replay-v4 的权重。
+
+**刻意排除**（决策后结果，与标签泄漏）：`action_results`、`delivered`、`recall_hits`，以及整轮合计的 `state_delta_lines` / `state_delta_norm`（生产里 ≥6 几乎等于 speak，服务端决策前也拿不到同一口径）。`propensity` 生产恒为 1.0，也不进特征。`decision_source` 不进特征。
+
+**特征维度**: 44 维（22 + 11×2）→ 编码器 → 16 维 → 回合决策头
 
 ### 标签
 
@@ -351,9 +369,22 @@ pub trait NeuroHead: Send + Sync {
   "scope_kind": "conversation",
   "event_type": "message_received",
   "hour_of_day": 12,
-  "label_speak": true
+  "label_speak": true,
+  "mentioned_bot": true,
+  "reply_to_bot": false,
+  "is_private": false,
+  "secs_since_bot_spoke": 90,
+  "secs_since_last_inbound": null,
+  "burst_len": 1,
+  "group_activity_1m": 2,
+  "msg_chars": 12,
+  "has_question": false,
+  "pre_state_delta_lines": 0,
+  "turngate_score": null
 }
 ```
+
+缺这些键的老行仍能读：对应列是 `NULL`，replay-v4 把它们编成 present=0，而不是 false / 0。`state_delta_lines` 只审计，不进向量。
 
 ### 时间分割（避免泄漏）
 
@@ -390,10 +421,10 @@ cargo run --release --bin train-turn-decision -- \
   --learning-rate 0.01 \
   --hidden-size 16 \
   --seed 42
-# 可选: --no-encoder  （头直接吃 22 维原始特征）
+# 可选: --no-encoder  （头直接吃 44 维原始特征）
 ```
 
-训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC 与 10 桶可靠性表。F1 未超过最强基线或 PR-AUC 更低则拒绝写入。
+训练器自动评估 vs 最强基线（查找表 / 逻辑回归），并报告 PR-AUC、speak precision/recall 的 Wilson 95% 区间，以及 10 桶可靠性表。F1 未严格超过最强基线，或 PR-AUC 更低，则拒绝写入。不要加 `--force` 把没过闸门的权重写出去。加载到生产仍要人工确认：相对查找表，PR-AUC 更高，并且打印出来的 Wilson 区间也站得住。旧的 replay-v3 权重与当前 schema 对不上，加载器会拒绝并回退规则。
 
 ### 3. 评估
 
