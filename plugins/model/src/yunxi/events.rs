@@ -20,10 +20,11 @@ const RELIABLE_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const NORMAL_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const AGENT_GOAL_TIMEOUT: Duration = Duration::from_secs(1);
 const AGENT_TASK_SOURCE_KIND: &str = "kovi_agent_task";
-/// 规划器为工具闸门等待已在飞的那次 `semantic_understanding` 的上限。
+/// 规划器等待已在飞的那次 `semantic_understanding` 的上限。
 ///
 /// 分类本身仍走 `understanding.core_owned_timeout_secs`（默认 15s），那是后台预算。
-/// 回复路径不能等那么久：超时一律中性（不开工具），**不**回退词表。
+/// 回复路径不能等那么久：超时一律中性（不升格为工具轮），**不**回退词表。普通回复
+/// 回合带不带整套工具不看这份结果（`tools.reply_offer_enabled`）。
 pub(crate) const TOOL_GATING_WAIT: Duration = Duration::from_secs(4);
 const MAX_PENDING_UNDERSTANDING: usize = 256;
 
@@ -167,10 +168,11 @@ pub(crate) async fn record_call_ended(
 ///
 /// 三条边界：
 /// - **同一份结果，两个出口**：情绪/画像仍走 `project_interaction_cues` 与
-///   `learn_user_profile_from_message`；规划器可以等同一份 JSON 来开工具通道。
-///   回不回、回什么的正文仍不由这份快照决定。
+///   `learn_user_profile_from_message`；规划器可以等同一份 JSON 来把本轮升格为
+///   工具轮。回不回、回什么的正文仍不由这份快照决定；关掉它也不会收走普通回复
+///   回合的工具（那由 `tools.reply_offer_enabled` 管）。
 /// - **后台分类 + 规划器短等**：分类按配置预算跑；规划器最多等
-///   [`TOOL_GATING_WAIT`]，超时落中性（不开工具），不回退词表。
+///   [`TOOL_GATING_WAIT`]，超时落中性（不升格为工具轮），不回退词表。
 /// - **只对 Core 接管的回合跑**：Host 那两条路已经跑过一次，重复调用会让
 ///   `interaction_count` 涨两次。
 #[allow(clippy::too_many_arguments)]

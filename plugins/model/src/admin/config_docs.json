@@ -890,6 +890,10 @@
       "doc": "是否允许模型使用新闻专用搜索。",
       "hint": "内置工具开关；新闻和天气可用于普通对话及定时任务，健康检查仅管理员可用。"
     },
+    "tools.reply_offer_enabled": {
+      "doc": "Core 普通回复回合（私聊、群里点名/引用她）是否把整套受控工具交给模型， 由模型按 `tool_choice: auto` 自己决定调不调。 与 `understanding.core_owned_enabled` 是两个独立开关：后台会话理解只管 情绪/关系/画像，关掉它不会再收走 `web.search` 这类工具。不额外发起模型 调用，代价是这些回合的请求多带一份工具 schema。关掉后只有会话理解判出 工具意图的回合、工具结果跟进轮才带整套工具。",
+      "hint": "Core 普通回复回合（私聊、群里点名/引用她）是否带上整套受控工具（web.search、 web.fetch、提醒、记忆……），由模型按 tool_choice=auto 自己决定调不调。 与 [understanding] core_owned_enabled 互相独立：关掉会话理解不会收走工具。 不额外发起模型调用，代价是这些回合的请求多带一份工具 schema（输入 token）。 写成 false：只有会话理解判出工具意图的回合与工具结果跟进轮才带整套工具。"
+    },
     "tools.timeout_secs": {
       "doc": "单次工具调用超时秒数。"
     },
