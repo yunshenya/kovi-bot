@@ -6783,6 +6783,42 @@ fn reply_expected_for_incoming(input: &PlannerInput) -> bool {
     )
 }
 
+/// 点名或宿主声明的必办，认领失败时不能收成沉默。
+///
+/// 接续和旁听不在这里：接续"可以回"但不是"必须回"。2026-10-21 群 784469488
+/// 里被静默丢掉的是 @ 和必办；它们的票据过期或被卡住的 `active_incoming`
+/// 挡住时要改认当前代，而不是 `DecisionPlan::silent()`。
+fn addressed_or_must_handle_turn(input: &PlannerInput) -> bool {
+    match input.event.kind() {
+        WorldEventKind::MessageReceived(message) => {
+            message.visible_reply_allowed
+                && !message.stop_requested
+                && (message.addressed_to_agent || message.replies_to_agent)
+        }
+        WorldEventKind::HostDeclared(host) => host.attention() == AttentionDisposition::MustHandle,
+        _ => false,
+    }
+}
+
+async fn reclaim_addressed_or_must_handle(
+    input: &PlannerInput,
+    ticket: ReplyTicket,
+) -> Option<ReplyTicket> {
+    if !addressed_or_must_handle_turn(input) {
+        return None;
+    }
+    let reclaimed = crate::model::reclaim_must_handle_ticket(ticket).await?;
+    kovi::log::info!(
+        "Yunxi Core 点名回合改认当前票据: event_id={} message_id={} conversation_id={} reason={} released_active_incoming={} action=reclaim",
+        input.event.id(),
+        message_id_for_log(input),
+        conversation_id_for_log(input),
+        reclaimed.reason,
+        reclaimed.released_active_incoming,
+    );
+    Some(reclaimed.ticket)
+}
+
 /// 这一轮可见回复要不要建立对话焦点（群聊、真的产出正文、知道说话人是谁）。
 ///
 /// 说话人 QQ 号必须由调用方**提前取好**传进来。`IncomingAdmissionReleaseGuard`
@@ -8512,13 +8548,22 @@ impl ModelBackend for KoviModelBackend {
                 interrupt(conversation.scope()).await
             };
             if !mark_active(ticket).await {
-                kovi::log::info!(
-                    "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_not_active action=silent",
-                    input.event.id(),
-                    message_id_for_log(input),
-                    conversation_id_for_log(input),
-                );
-                return Ok(DecisionPlan::silent());
+                if let Some(reclaimed) = reclaim_addressed_or_must_handle(input, ticket).await {
+                    ticket = reclaimed;
+                } else {
+                    let action = if addressed_or_must_handle_turn(input) {
+                        "reclaim_failed"
+                    } else {
+                        "silent"
+                    };
+                    kovi::log::info!(
+                        "Yunxi Core turn dropped: event_id={} message_id={} conversation_id={} reason=ticket_not_active action={action}",
+                        input.event.id(),
+                        message_id_for_log(input),
+                        conversation_id_for_log(input),
+                    );
+                    return Ok(DecisionPlan::silent());
+                }
             }
             let vision_disabled = config::get().vision().disabled();
             let carries_images = message.is_some_and(|message| {
@@ -11441,10 +11486,10 @@ mod tests {
     };
     use super::{
         CORE_ADDRESSED_RELATION_INSTRUCTION, GOAL_START_TOOL_NAME, RelationToolOffer,
-        addressed_turn, answers_a_source_message, default_autonomous_directive,
-        defer_unroutable_due, deterministic_route_fallback, discarded_reply_text_reason,
-        drop_internal_decision_sentences, due_reply_target, eligible_mind_candidates,
-        episode_context_message, explicit_message_batch_needs_repair,
+        addressed_or_must_handle_turn, addressed_turn, answers_a_source_message,
+        default_autonomous_directive, defer_unroutable_due, deterministic_route_fallback,
+        discarded_reply_text_reason, drop_internal_decision_sentences, due_reply_target,
+        eligible_mind_candidates, episode_context_message, explicit_message_batch_needs_repair,
         explicit_message_count_for_event, explicit_message_count_for_input,
         explicit_message_count_instruction, feeling_context_message, first_person_turn_avoidance,
         group_reply_gap_secs_for, group_reply_gap_secs_for_sender, history_prefix_reading,
@@ -11460,14 +11505,14 @@ mod tests {
         parse_qq_conversation, plain_text_batch_message_prompt, plain_text_batch_repair_context,
         pre_model_plan, prepared_outgoing_semantic_context, purge_group_routes_from_cache,
         recent_conversation_messages, recent_direct_conversation_messages,
-        recent_group_conversation_messages, refine_core_incoming, register_core_tool_intents,
-        relation_tool_offer, relation_values_messages, repair_context_messages,
-        reply_asks_something, reply_context_messages, reply_expected_for_incoming,
-        reply_looks_complete, reply_recovery_required, reply_text_has_semantic_content,
-        reply_text_is_too_thin, reply_text_is_turn_abstention, reply_text_leaks_internal_reasoning,
-        requested_message_count, route_from_lookup, route_lookup_with_fallback,
-        sanitize_autonomous_intrinsic_output, sanitize_core_plan_bubbles,
-        sanitize_intrinsic_output, sanitize_plain_text_batch_message,
+        recent_group_conversation_messages, reclaim_addressed_or_must_handle, refine_core_incoming,
+        register_core_tool_intents, relation_tool_offer, relation_values_messages,
+        repair_context_messages, reply_asks_something, reply_context_messages,
+        reply_expected_for_incoming, reply_looks_complete, reply_recovery_required,
+        reply_text_has_semantic_content, reply_text_is_too_thin, reply_text_is_turn_abstention,
+        reply_text_leaks_internal_reasoning, requested_message_count, route_from_lookup,
+        route_lookup_with_fallback, sanitize_autonomous_intrinsic_output,
+        sanitize_core_plan_bubbles, sanitize_intrinsic_output, sanitize_plain_text_batch_message,
         select_host_model_route_from_capability, shadow_projection_for_completed_plan,
         should_archive_raw_reply, silence_gate_plan, silence_verdict,
         silent_autonomous_generation_reason, silent_wait_plan, split_core_delivery_markers,
@@ -12378,6 +12423,105 @@ mod tests {
         };
         assert_eq!(group_reply_gap_secs_for(message), group.reply_gap_secs());
         assert!(is_ambient_group_message(message));
+    }
+
+    /// 点名和宿主必办在 `ticket_not_active` 时要有回收路径。接续、旁听、
+    /// 停止、看不见的回复都不算：它们本来就可以沉默。
+    #[test]
+    fn addressed_or_must_handle_turns_are_the_ones_that_cannot_die_silent() {
+        assert!(addressed_or_must_handle_turn(&group_message_input(true)));
+        assert!(addressed_or_must_handle_turn(
+            &group_message_input_with_flags(false, true, false, true, false)
+        ));
+        assert!(!addressed_or_must_handle_turn(&group_continuation_input()));
+        assert!(!addressed_or_must_handle_turn(&group_message_input(false)));
+        assert!(!addressed_or_must_handle_turn(
+            &group_message_input_with_flags(true, false, false, true, true)
+        ));
+        assert!(!addressed_or_must_handle_turn(
+            &group_message_input_with_flags(true, true, false, false, false)
+        ));
+        assert!(!addressed_or_must_handle_turn(
+            &group_message_input_with_flags(false, false, true, true, false)
+        ));
+
+        let must_handle = yunxi_core::HostDeclaredEvent::new(
+            "call.ended",
+            yunxi_core::AttentionDisposition::MustHandle,
+            "通话结束",
+        )
+        .expect("宿主声明应合法");
+        let observe = yunxi_core::HostDeclaredEvent::new(
+            "call.ended",
+            yunxi_core::AttentionDisposition::ObserveOnly,
+            "通话结束",
+        )
+        .expect("宿主声明应合法");
+        let host_input = |event: yunxi_core::HostDeclaredEvent| {
+            PlannerInput::new(
+                WorldEvent::new(
+                    Utc::now(),
+                    EventScope::Global,
+                    EventPriority::Normal,
+                    WorldEventKind::HostDeclared(event),
+                ),
+                PlannerStateSnapshot::empty(),
+            )
+        };
+        assert!(addressed_or_must_handle_turn(&host_input(must_handle)));
+        assert!(!addressed_or_must_handle_turn(&host_input(observe)));
+    }
+
+    /// 点名回合被卡住的 `active_incoming` 挡住时必须改认当前票据。
+    /// 接续走同一条失败时不能回收，预留还得留在原地。
+    #[test]
+    fn addressed_turn_reclaims_a_blocked_ticket_and_continuation_does_not() {
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let scope = ReplyScope::Group(9_841_726);
+                let ticket = interrupt(scope).await;
+                assert!(mark_active(ticket).await);
+                let blocked = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(blocked.active_reply_preserved);
+                assert!(
+                    !mark_active(ticket).await,
+                    "active_incoming 还在时认领必须失败"
+                );
+
+                let reclaimed =
+                    reclaim_addressed_or_must_handle(&group_message_input(true), ticket)
+                        .await
+                        .expect("点名回合必须改认当前票据，不能停在 ticket_not_active");
+                assert_eq!(reclaimed, ticket);
+                assert!(crate::model::is_current(reclaimed).await);
+                crate::model::finish(reclaimed).await;
+
+                let scope = ReplyScope::Group(9_841_727);
+                let ticket = interrupt(scope).await;
+                assert!(mark_active(ticket).await);
+                let blocked = ConversationCoordinator::begin_incoming(scope).await;
+                assert!(blocked.active_reply_preserved);
+                assert!(
+                    reclaim_addressed_or_must_handle(&group_continuation_input(), ticket)
+                        .await
+                        .is_none(),
+                    "接续不是必办，回收不能替它改认"
+                );
+                assert!(
+                    !mark_active(ticket).await,
+                    "接续没回收时，卡住的 active_incoming 必须还在"
+                );
+                assert!(
+                    reclaim_addressed_or_must_handle(&group_message_input(false), ticket)
+                        .await
+                        .is_none()
+                );
+                assert!(!mark_active(ticket).await);
+                assert!(ConversationCoordinator::abandon_incoming(blocked).await);
+                assert!(mark_active(ticket).await);
+                crate::model::finish(ticket).await;
+            });
     }
 
     /// 管理员豁免的是"等待间隔"，不是频率上限：线上 2026-09-14 16:18 管理员

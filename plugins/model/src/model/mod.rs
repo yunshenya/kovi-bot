@@ -42,8 +42,8 @@ pub(crate) use interrupt::{
     find_prepared_outgoing, find_prepared_outgoing_by_fingerprint, finish, interrupt, is_current,
     mark_active, mark_outgoing_failed, outgoing_fingerprint,
     prepare_outgoing_batch_with_semantic_preview,
-    prepare_proactive_outgoing_if_idle_with_semantic_preview, restore_message_collisions,
-    take_message_collisions,
+    prepare_proactive_outgoing_if_idle_with_semantic_preview, reclaim_must_handle_ticket,
+    restore_message_collisions, take_message_collisions,
 };
 #[cfg(test)]
 pub(crate) use interrupt::{

@@ -154,7 +154,13 @@ const DEFAULT_MIND_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::
 /// freezing the runtime worker and every later conversation turn. This budget
 /// must still leave room for the adapter's bounded queue/response waits and
 /// durable delivery bookkeeping to report their own terminal outcome.
-const DEFAULT_ACTION_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// Send-stage budgets inside the adapter, including one retry of a pre-send
+/// stage, must finish before this deadline. A longer stage wait is reported as
+/// `DeliveryIndeterminate` ("action execution timed out") and hides which
+/// stage hung.
+pub const ACTION_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_ACTION_DISPATCH_TIMEOUT: std::time::Duration = ACTION_DISPATCH_TIMEOUT;
 /// Bound the complete action phase of one planner turn. Two fully bounded
 /// deliveries still fit, while a pathological many-intent plan cannot occupy
 /// the single runtime worker for minutes.

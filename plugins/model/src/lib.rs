@@ -311,6 +311,16 @@ where
     if !core_supports_event || host_policy(&admission_guard.admission()) {
         return (MessageOwner::Host, admission_guard.take());
     }
+    // 显式 batch 会在活跃回复还在生成时仍把事件送进 Core。那条 active_incoming
+    // 只能由后面的 Core 回合释放，而那个回合排在正在等它的发送后面。交还预留，
+    // 所有权仍是 Core，前面的回复先发出去。
+    if admission_guard.admission().active_reply_preserved {
+        let detached = ConversationCoordinator::detach_active_reservation_for_core_fifo(
+            admission_guard.take(),
+        )
+        .await;
+        admission_guard = IncomingAdmissionGuard::new(detached);
+    }
 
     let owner = match enqueue_core(&admission_guard.admission()).await {
         yunxi::bridge::EnqueueOutcome::Accepted => MessageOwner::Core,
@@ -446,6 +456,12 @@ async fn queue_group_continuation(
     };
     let admission =
         ConversationCoordinator::begin_incoming(crate::model::ReplyScope::Group(group_id)).await;
+    // 活跃回合还占着票据时，begin_incoming 会挂上 active_incoming。这条预留要等
+    // 本回合在 Core FIFO 里跑起来才释放，而本回合排在持有者后面；持有者的
+    // begin_outgoing_commit 又在等它。先交还，前面的回复才能发出去。票据仍留给
+    // 这一轮，持有者结束后再认领。
+    let admission =
+        ConversationCoordinator::detach_active_reservation_for_core_fifo(admission).await;
     let mut guard = IncomingAdmissionGuard::new(admission);
     // 合并成一轮的可观测点：几个片段、多少字、引用哪条。验收"@一次+连发几条
     // 能不能当一个请求"就靠这行——没有它，只能从 [send] 反推。
@@ -1568,7 +1584,8 @@ fn write_ready_marker_at(path: &Path, revision: &str) -> std::io::Result<()> {
 mod tests {
     use super::{
         MessageOwner, remove_ready_marker_at, select_message_owner,
-        select_message_owner_with_admission_policy, write_ready_marker_at,
+        select_message_owner_with_admission_policy,
+        select_message_owner_with_async_admission_policy, write_ready_marker_at,
     };
     use crate::yunxi::bridge::EnqueueOutcome;
     use std::cell::Cell;
@@ -1757,6 +1774,81 @@ mod tests {
 
             assert_eq!(owner, MessageOwner::Core);
             assert_eq!(enqueue_calls.get(), 1);
+            assert!(admission.active_reply_preserved);
+            assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
+            crate::model::finish(active).await;
+        });
+    }
+
+    /// 显式 batch 在活跃回复期间仍进 Core。生产用的异步选择器必须先交还
+    /// `active_incoming`，否则前面的 `begin_outgoing_commit` 会等一个排在自己
+    /// 后面的回合（2026-10-21 群 784469488）。
+    #[test]
+    fn explicit_batch_on_the_core_fifo_detaches_the_active_reservation() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Group(9_841_724);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let enqueue_calls = Cell::new(0);
+            let (owner, admission) = select_message_owner_with_async_admission_policy(
+                true,
+                || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                |_| false,
+                |_| async {
+                    enqueue_calls.set(enqueue_calls.get() + 1);
+                    EnqueueOutcome::Accepted
+                },
+            )
+            .await;
+
+            assert_eq!(owner, MessageOwner::Core);
+            assert_eq!(enqueue_calls.get(), 1);
+            assert!(!admission.active_reply_preserved);
+            assert_eq!(admission.ticket, active);
+            let outgoing = crate::model::prepare_outgoing(
+                active,
+                crate::model::outgoing_fingerprint("显式合批不挡发送"),
+                crate::model::OutgoingSource::Reply,
+            )
+            .await
+            .expect("活跃回合应能准备出站");
+            let committed = kovi::tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::model::begin_outgoing_commit(outgoing),
+            )
+            .await
+            .expect("交还预留后提交不该超过 2 秒");
+            assert!(
+                committed.is_ok(),
+                "显式 batch 进 Core FIFO 之后，前面的回合必须还能提交"
+            );
+            crate::model::finish(active).await;
+            assert!(
+                crate::model::mark_active(admission.ticket).await,
+                "后续回合仍要能认领同一张票据"
+            );
+            crate::model::finish(admission.ticket).await;
+        });
+    }
+
+    /// Host 串行路径在 Core 外面就能释放预留，不能在入队前把预留拆掉。
+    #[test]
+    fn async_host_path_keeps_the_active_reservation() {
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("应创建测试运行时");
+        runtime.block_on(async {
+            let scope = crate::model::ReplyScope::Group(9_841_725);
+            let active = crate::model::interrupt(scope).await;
+            assert!(crate::model::mark_active(active).await);
+            let (owner, admission) = select_message_owner_with_async_admission_policy(
+                true,
+                || async { crate::model::ConversationCoordinator::begin_incoming(scope).await },
+                |admission| admission.active_reply_preserved,
+                |_| async { EnqueueOutcome::Accepted },
+            )
+            .await;
+
+            assert_eq!(owner, MessageOwner::Host);
             assert!(admission.active_reply_preserved);
             assert!(crate::model::ConversationCoordinator::abandon_incoming(admission).await);
             crate::model::finish(active).await;

@@ -325,12 +325,13 @@ pub use proactive::{
 };
 pub use quiet_speak::{QUIET_COMMITMENT_REASON, QuietConsult, QuietSpeakGate};
 pub use runtime::{
-    Admission, CognitiveRuntime, DataErasureError, MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS,
-    MAX_BLOCKED_DATA_ERASURE_PEOPLE, MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS,
-    MAX_TASK_TOOL_ACTIONS, MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION,
-    PlannedProcessingOutcome, ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeIngress,
-    RuntimeObservation, RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError,
-    TaskBudget, WakeReason, WakeRequest, planned_action_idempotency_key,
+    ACTION_DISPATCH_TIMEOUT, Admission, CognitiveRuntime, DataErasureError,
+    MAX_BLOCKED_DATA_ERASURE_CONVERSATIONS, MAX_BLOCKED_DATA_ERASURE_PEOPLE,
+    MAX_DATA_ERASURE_CONVERSATIONS, MAX_TASK_ROUNDS, MAX_TASK_TOOL_ACTIONS,
+    MAX_TOOL_ACTIONS_PER_TRACE, MIN_UNFINISHED_TASKS_FOR_LIMITATION, PlannedProcessingOutcome,
+    ProcessingOutcome, RuntimeConfig, RuntimeConfigError, RuntimeIngress, RuntimeObservation,
+    RuntimeStage, RuntimeStageTrace, SelfEfficacyEvidence, SubmitError, TaskBudget, WakeReason,
+    WakeRequest, planned_action_idempotency_key,
 };
 pub use thought::{
     MAX_THOUGHT_SUBJECT_CHARS, MAX_THOUGHTS, ThinkInput, Thought, ThoughtError, ThoughtSet,
