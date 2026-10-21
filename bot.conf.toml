@@ -338,11 +338,17 @@ natural_drift_check_secs = 1800
 # 关系等级——README 里"私聊会持续更新用户的兴趣、性格、关系等级和情绪历史"自切换
 # 起就不成立，而相处证据也只剩"群聊里指向她的消息"那一路。
 #
-# 打开之后，Core 接管的每条可见消息补跑一次同样的理解：结果只喂给情绪、关系与
+# 打开之后，Core 接管的每条可见消息补跑一次同样的理解：结果喂给情绪、关系与
 # 画像，**不参与**这一轮回不回、回什么。它是后台任务，不占回复延迟。
 # 代价是每条这样的消息多一次有界分类调用（输入截断、输出上限 420 token，与群聊
-# 那条相处证据判定同量级）。写成 false 即回到原状：那些回合不再更新情绪/兴趣/
-# 关系等级，相处证据只剩群聊那一路。
+# 那条相处证据判定同量级）。
+#
+# 写成 false 的影响**不止**情绪/关系/画像：
+# - 那些回合不再更新情绪/兴趣/关系等级，相处证据只剩群聊那一路；
+# - 规划器也拿不到这份理解，于是"把本轮升格为工具轮"与"用户明确要建提醒/持续任务
+#   时必须真的调用创建工具"的轮末守卫都落中性。
+# 普通回复回合的工具清单（web.search 等）**不受**这里影响，由 [tools]
+# reply_offer_enabled 单独控制。
 core_owned_enabled = true
 turn_confidence_gate_enabled = true
 min_understanding_confidence = 0.55
@@ -398,6 +404,9 @@ model_queue_timeout_secs = 15
 
 [tools]
 enabled = true
+# Core 普通回复回合是否带整套受控工具，由模型自己决定调不调；与
+# [understanding] core_owned_enabled 互相独立（见 bot.conf.example.toml）。
+reply_offer_enabled = true
 max_rounds = 2
 timeout_secs = 15
 max_result_chars = 12000

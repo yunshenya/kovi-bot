@@ -951,6 +951,51 @@ fn autonomous_call_only(input: &PlannerInput) -> bool {
         )
 }
 
+/// 有人在跟她说话的普通回复回合要不要带上**整套**受控工具。
+///
+/// 调不调交给模型（`tool_choice: auto`，`TOOL_ROUND_FULL` 已写明寒暄、陪聊不调），
+/// 宿主不再替她预判这句话要不要工具。所以这里**不读**会话理解：那是情绪/关系/画像的
+/// 后台分类，可以单独关掉（`understanding.core_owned_enabled`）；2026-10 线上关掉它
+/// 之后，工具轮判据跟着全落中性，`web.search` 从此一次都没下发过。
+///
+/// 只认"有人在跟她说话"（`addressed_turn`：私聊、群里点名/引用她）：旁听的群消息里
+/// 挂出发消息、建提醒这类有副作用的工具，比她需要的大得多。已经是工具轮的回合自带
+/// 整套工具，不重复下发。
+fn offers_reply_tools(
+    offer_enabled: bool,
+    route: HostModelRoute,
+    tool_calls_allowed: bool,
+    tool_protocol_authorized: bool,
+    addressed_turn: bool,
+) -> bool {
+    offer_enabled
+        && route == HostModelRoute::Strong
+        && tool_calls_allowed
+        && !tool_protocol_authorized
+        && addressed_turn
+}
+
+/// 普通回复回合实际下发的工具清单：整套清单，再并上这一轮已经单独挂好的只读工具。
+///
+/// 按函数名去重：同名函数出现两次，provider 会整轮拒收。
+fn reply_turn_tool_specs(
+    registry: &ToolRegistry,
+    tool_context: &tool_access::ToolExecutionContext,
+    allowance: tool_access::ToolAllowance,
+    already_offered: Option<Vec<serde_json::Value>>,
+) -> Vec<serde_json::Value> {
+    let function_name =
+        |spec: &serde_json::Value| spec.pointer("/function/name").map(ToOwned::to_owned);
+    let mut specs = registry.native_tool_specs(tool_context, allowance);
+    for spec in already_offered.into_iter().flatten() {
+        let name = function_name(&spec);
+        if !specs.iter().any(|existing| function_name(existing) == name) {
+            specs.push(spec);
+        }
+    }
+    specs
+}
+
 fn tool_protocol_authorized_for_turn(
     route_allows_tool_call: bool,
     supports_tool: bool,
@@ -8082,7 +8127,8 @@ impl ModelBackend for KoviModelBackend {
                 _ => return Ok(DecisionPlan::silent()),
             };
             let explicit_message_count = explicit_message_count_for_input(input, message);
-            // 工具闸门读本轮已经发起的会话理解（失败中性），不再扫正文词表。
+            // 会话理解（失败中性，不扫正文词表）只决定要不要升格成工具轮、要不要强制创建；
+            // 普通回复回合带不带整套工具不看它（见 `offers_reply_tools`）。
             let understanding = if let Some(message) = message {
                 crate::yunxi::events::await_core_owned_understanding(message.message_id).await
             } else {
@@ -8182,9 +8228,14 @@ impl ModelBackend for KoviModelBackend {
             // 回复绑回源消息。
             let sticker_tool_may_be_offered =
                 message.is_some() && crate::sticker_library::is_available();
+            let reply_tools_may_be_offered =
+                message.is_some() && config::get().tools().reply_offer_enabled();
             let source_message_id = if allow_tool_call
                 && input.supports(ActionCapability::Act)
-                && (requested_tool_turn || tool_follow_up || sticker_tool_may_be_offered)
+                && (requested_tool_turn
+                    || tool_follow_up
+                    || sticker_tool_may_be_offered
+                    || reply_tools_may_be_offered)
             {
                 self.source_message_id_for(input).await
             } else {
@@ -8902,6 +8953,46 @@ impl ModelBackend for KoviModelBackend {
                         content: CORE_ADDRESSED_RELATION_INSTRUCTION.to_owned(),
                     },
                 );
+            }
+            // 有人在跟她说话的普通回合带整套工具，调不调由她自己定（见 `offers_reply_tools`）。
+            // 放在单独挂的只读工具之后：那几份并进整套清单，不被覆盖、也不重复。
+            let reply_tool_registry = offers_reply_tools(
+                config::get().tools().reply_offer_enabled(),
+                route_decision.route,
+                allow_tool_call && input.supports(ActionCapability::Act),
+                tool_protocol_authorized,
+                relation_addressed_turn,
+            )
+            .then(tool_registry)
+            .flatten();
+            let reply_tools_offered = reply_tool_registry.is_some();
+            if relation_addressed_turn {
+                kovi::log::info!(
+                    "Yunxi reply tool offer: event_id={} message_id={} conversation_id={} route={:?} tool_turn={} offered={}",
+                    input.event.id(),
+                    message_id_for_log(input),
+                    conversation_id_for_log(input),
+                    route_decision.route,
+                    tool_protocol_authorized,
+                    reply_tools_offered,
+                );
+            }
+            if let Some(registry) = reply_tool_registry {
+                let allowance = core_tool_allowance(input, false);
+                native_tool_specs = Some(reply_turn_tool_specs(
+                    &registry,
+                    &tool_context,
+                    allowance,
+                    native_tool_specs.take(),
+                ));
+                turn_blocks.insert(
+                    0,
+                    BotMemory {
+                        role: Roles::System,
+                        content: registry.instruction_for_native(&tool_context, allowance),
+                    },
+                );
+                core_tool_registry = Some(registry);
             }
             // 自主回合只带通话一个工具。放在 sticker_only 之后、并且**覆盖**它：
             // 两个条件不会同时成立（那个要求 `has_message`，自主回合没有入站消息），
@@ -9787,9 +9878,10 @@ impl ModelBackend for KoviModelBackend {
                     source_message_id,
                     core_tool_allowance(
                         input,
-                        sticker_only_specs.is_some()
-                            || relation_only_specs.is_some()
-                            || memory_only_specs.is_some(),
+                        !reply_tools_offered
+                            && (sticker_only_specs.is_some()
+                                || relation_only_specs.is_some()
+                                || memory_only_specs.is_some()),
                     ),
                 )
                 .await
@@ -14694,6 +14786,133 @@ mod tests {
         assert!(
             !production.contains("likely_requires_tool_protocol"),
             "正文词表不得再作为 tool_intent 的来源"
+        );
+    }
+
+    /// 回归：`understanding.core_owned_enabled = false` 时普通私聊回合仍然拿得到 `web.search`。
+    ///
+    /// 2026-10 线上关掉会话理解省额度后，`await_core_owned_understanding` 一律返回中性，
+    /// 工具轮判据跟着落空，`core_reply` 回合 `tool_calls=0`、只剩表情包/关系/记忆三个
+    /// 单独挂的工具。下发整套工具这件事不能再依赖那次后台分类。
+    #[test]
+    fn web_search_is_offered_on_a_reply_turn_when_core_owned_understanding_is_off() {
+        use crate::model::tool_access::{
+            MEMORY_SEARCH_TOOL_NAME, ToolExecutionContext, ToolRegistry,
+        };
+
+        // 关掉会话理解 = 这条消息从没登记过在飞的理解：规划器拿到的就是这份中性默认。
+        let runtime = kovi::tokio::runtime::Runtime::new().expect("test runtime");
+        let understanding = runtime.block_on(crate::yunxi::events::await_core_owned_understanding(
+            MessageId::new(),
+        ));
+        assert!(!understanding.needs_tool_protocol());
+
+        let input = PlannerInput::new(
+            WorldEvent::message_received(
+                EventPriority::High,
+                MessageReceivedEvent {
+                    message_id: MessageId::new(),
+                    conversation_id: ConversationId::new(),
+                    sender: PersonId::new(),
+                    content: MessageContent::text("帮我查一下今天有什么新闻"),
+                    reply_to: None,
+                    timestamp: Utc::now(),
+                    conversation_kind: ConversationKind::Direct,
+                    addressed_to_agent: true,
+                    replies_to_agent: false,
+                    continuation_to_agent: false,
+                    stop_requested: false,
+                    explicit_request: false,
+                    visible_reply_allowed: true,
+                },
+            ),
+            PlannerStateSnapshot::empty(),
+        )
+        .with_capabilities(vec![
+            ActionDescriptor::new(ActionCapability::Act),
+            ActionDescriptor::new(ActionCapability::Speak),
+        ]);
+        let supports_act = input.supports(ActionCapability::Act);
+        let tool_intent =
+            likely_requires_controlled_tool(&input, true, understanding.needs_tool_protocol());
+        let tool_turn = tool_protocol_authorized_for_turn(true, supports_act, tool_intent, false);
+        assert!(!tool_turn, "中性理解不升格为工具轮——这正是线上那一格");
+
+        let addressed =
+            super::addressed_turn(input.event.kind(), QqConversation::Private { user_id: 42 });
+        assert!(super::offers_reply_tools(
+            crate::config::ToolsConfig::default().reply_offer_enabled(),
+            HostModelRoute::Strong,
+            supports_act,
+            tool_turn,
+            addressed,
+        ));
+
+        let registry = ToolRegistry::web_search_for_test();
+        let memory_only = registry
+            .tool_spec_by_name(MEMORY_SEARCH_TOOL_NAME)
+            .expect("memory.search spec");
+        let specs = super::reply_turn_tool_specs(
+            &registry,
+            &ToolExecutionContext::private_for_test(42),
+            core_tool_allowance(&input, false),
+            Some(vec![memory_only]),
+        );
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| spec.pointer("/function/name")?.as_str())
+            .collect();
+        assert!(
+            names.contains(&"web_search"),
+            "下发清单里没有 web_search: {names:?}"
+        );
+        let memory_wire = crate::model::tool_access::wire_tool_name(MEMORY_SEARCH_TOOL_NAME);
+        assert_eq!(
+            names.iter().filter(|name| **name == memory_wire).count(),
+            1,
+            "单独挂的只读工具并进整套清单后不能重名: {names:?}"
+        );
+
+        let source = include_str!("core_model.rs");
+        let production = &source[..source
+            .find("\nmod tests {")
+            .expect("core_model.rs 应当有测试模块")];
+        assert!(
+            production.contains("let reply_tool_registry = offers_reply_tools("),
+            "普通回复回合必须经 `offers_reply_tools` 下发整套工具"
+        );
+    }
+
+    /// 整套工具只在"有人在跟她说话"的 Strong 普通回合下发，开关关掉就回到旧行为。
+    #[test]
+    fn reply_tools_are_offered_only_on_addressed_strong_turns() {
+        let offers = |enabled, route, allowed, tool_turn, addressed| {
+            super::offers_reply_tools(enabled, route, allowed, tool_turn, addressed)
+        };
+        assert!(offers(true, HostModelRoute::Strong, true, false, true));
+        assert!(
+            !offers(false, HostModelRoute::Strong, true, false, true),
+            "reply_offer_enabled = false"
+        );
+        assert!(
+            !offers(true, HostModelRoute::Intrinsic, true, false, true),
+            "Intrinsic 没有工具通道"
+        );
+        assert!(
+            !offers(true, HostModelRoute::Reflex, true, false, true),
+            "Reflex 没有工具通道"
+        );
+        assert!(
+            !offers(true, HostModelRoute::Strong, false, false, true),
+            "明确条数的纯文本回合不许带工具"
+        );
+        assert!(
+            !offers(true, HostModelRoute::Strong, true, true, true),
+            "工具轮自带整套工具"
+        );
+        assert!(
+            !offers(true, HostModelRoute::Strong, true, false, false),
+            "旁听的群消息不带整套工具"
         );
     }
 

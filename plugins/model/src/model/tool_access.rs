@@ -310,6 +310,32 @@ pub(crate) struct ToolExecutionContext {
 }
 
 impl ToolExecutionContext {
+    #[cfg(test)]
+    pub(crate) fn private_for_test(user_id: i64) -> Self {
+        Self {
+            subject_id: user_id,
+            actor_user_id: user_id,
+            speaker_person_id: None,
+            encoding: None,
+            is_admin: false,
+            is_main_admin: false,
+            context: "private",
+            destination: MessageDestination::Private(user_id),
+            source_message_id: None,
+            scheduled: false,
+            group_paused: false,
+            runtime_bot: None,
+            sticker_teaching: None,
+            requires_reminder_create: false,
+            requires_agent_run_create: false,
+            requires_group_message_send: false,
+            requires_group_followup: false,
+            requires_external_tool: false,
+            tool_request: false,
+            allow_reply_actions: false,
+        }
+    }
+
     /// Whether this turn must expose the structured tool channel. The model
     /// still writes ordinary final text after a tool result; this flag only
     /// describes the tool phase or a host-authorized side effect.
@@ -1301,6 +1327,29 @@ impl ToolRegistry {
     pub(crate) fn empty_for_test() -> Self {
         Self {
             definitions: Vec::new(),
+            timeout: Duration::from_secs(1),
+            max_result_chars: 1_000,
+        }
+    }
+
+    /// 带 `web.search` 与 `memory.search` 的最小注册表，给"普通回复回合下发了什么"的测试用。
+    #[cfg(test)]
+    pub(crate) fn web_search_for_test() -> Self {
+        Self {
+            definitions: vec![
+                ToolDefinition {
+                    name: "web.search".to_string(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    source: ToolSource::Builtin(BuiltinTool::WebSearch),
+                },
+                ToolDefinition {
+                    name: MEMORY_SEARCH_TOOL_NAME.to_string(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    source: ToolSource::Builtin(BuiltinTool::MemorySearch),
+                },
+            ],
             timeout: Duration::from_secs(1),
             max_result_chars: 1_000,
         }

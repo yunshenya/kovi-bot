@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 /// 兴趣、性格、关系等级和情绪历史"自切换起就不成立。
 ///
 /// 打开之后，Core 接管的回合也会跑一次同样的会话理解：情绪/画像仍走后台投影，
-/// 规划器最多短等同一份结果来开工具通道。分类失败落中性，不回退词表。
+/// 规划器最多短等同一份结果来把本轮升格为工具轮（强制创建提醒/持续任务等）。
+/// 分类失败落中性，不回退词表。普通回复回合带不带 `web.search` 等工具与这里无关，
+/// 由 `tools.reply_offer_enabled` 单独管。
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct UnderstandingConfig {
@@ -16,7 +18,9 @@ pub struct UnderstandingConfig {
     ///
     /// 代价是每条这样的消息多一次有界分类调用（输入截断、输出上限 420 token，
     /// 与群聊那条相处证据判定同量级）。关掉它省下这次调用，代价是那些回合不再
-    /// 更新情绪/兴趣/关系等级，相处证据也只剩"指向她的群消息"那一路。
+    /// 更新情绪/兴趣/关系等级，相处证据也只剩"指向她的群消息"那一路；会话理解
+    /// 判出的工具轮升格与"必须真的建提醒/持续任务"的轮末守卫也随之落中性。
+    /// 普通回复回合的工具清单照常下发（`tools.reply_offer_enabled`）。
     core_owned_enabled: bool,
     /// 后台补跑理解的超时（秒）。超过就放弃这一条的读数。
     ///
