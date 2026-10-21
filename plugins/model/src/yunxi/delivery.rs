@@ -245,16 +245,20 @@ impl QqDestination {
 /// 之前**超时可以安全重试。
 const SEND_STAGE_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
 const SEND_STAGE_AUTHORIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
-/// 预提交这一级的特殊之处：它**可能要等同一条票据上更早的语义准入 resolve**
-/// （`interrupt.rs` 的 `begin_outgoing_commit` 会一直等到那条准入 resolve 或到期，
-/// 准入的预留租期是 180 秒）。别级是"内存里几步操作该多快"，这一级是"前一条回合
-/// 还要跑多久"，两者不是一个量纲。
+/// 预提交这一级要等同一条票据上更早的语义准入 resolve（`begin_outgoing_commit`）。
+/// 准入预留租期是 180 秒，但这一级必须在外层动作超时之前结束，**连同一次重试**。
+/// 外层是 [`yunxi_core::ACTION_DISPATCH_TIMEOUT`]（30 秒）：阶段预算比它长时，
+/// 仲裁器会先报 `DeliveryIndeterminate`
+/// （`action execution timed out after 30000ms`），把
+/// `send_stage_timeout:begin_outgoing_commit` 盖掉。线上 2026-10-21
+/// 群 784469488 就是这样：回复已经生成，提交卡在 `active_incoming` 上，
+/// 日志里没有 `[send]`。
 ///
-/// 原先沿用 3 秒，于是"前一条回合还在跑"就等于必然超时，代价是**把已经生成好的整条
-/// 回复丢掉**（线上 2026-09-15 18:13 与 19:27 各一次，都是这个阶段）。这里给到一次
-/// 模型调用同量级（`server.request_timeout_secs` 默认 60 秒），既覆盖常见的"等前一条
-/// 说完"，又不至于让一条卡死的准入把回合无限拖住。
-const SEND_STAGE_COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// 8 秒 ×（1 + [`SEND_PIPELINE_RETRIES`]）= 16 秒，小于 30 秒。原先的 3 秒会把
+/// "前一条回合还在跑"当成失败、丢掉已经生成的回复（2026-09-15）；60 秒又永远
+/// 赶不上外层超时。卡住的准入由接续路径交还预留来解开，这里只负责在解不开时
+/// 先报出阶段名，并且还能再试一次。
+const SEND_STAGE_COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 /// 真正调 QQ 接口那一级：超过它说明平台侧没有及时回应，此时**不能**断定没发出去，
 /// 所以这一级超时按"结果未知"处理，而不是可重试。
 const SEND_STAGE_TRANSPORT_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
@@ -2150,9 +2154,11 @@ fn format_api_return(value: &kovi::ApiReturn) -> String {
 mod tests {
     use super::{
         ActionPortError, ReplyTarget, SEND_PIPELINE_RETRIES, SEND_STAGE_AUTHORIZE,
-        SEND_STAGE_COMMIT, SEND_STAGE_RESOLVE, bounded_tool_action, call_action_for,
-        call_medium_wanted, classify_reply_target, missing_sticker_fallback, pace_this_reply,
-        retry_definitely_not_sent, send_failure_is_definitely_not_sent, send_stage_timeout_error,
+        SEND_STAGE_AUTHORIZE_BUDGET, SEND_STAGE_COMMIT, SEND_STAGE_COMMIT_BUDGET,
+        SEND_STAGE_RESOLVE, SEND_STAGE_RESOLVE_BUDGET, SEND_STAGE_TRANSPORT_BUDGET,
+        bounded_tool_action, call_action_for, call_medium_wanted, classify_reply_target,
+        missing_sticker_fallback, pace_this_reply, retry_definitely_not_sent,
+        send_failure_is_definitely_not_sent, send_stage_timeout_error,
     };
     use yunxi_core::{ActOutcome, SpeakAction};
 
@@ -3009,5 +3015,105 @@ mod tests {
             )),
             "只发一张表情的回合没有字可打"
         );
+    }
+
+    /// 预提交卡住时，阶段超时必须先于外层 30 秒动作超时报出来。
+    ///
+    /// 外层赢了的话，仲裁器只剩 `DeliveryIndeterminate`
+    /// （`action execution timed out after 30000ms`），看不出卡在
+    /// `begin_outgoing_commit`。2026-10-21 群 784469488 就是这个形状：
+    /// 回复已经生成，却没有 `[send]`。
+    #[test]
+    fn hung_commit_wait_surfaces_as_stage_timeout_before_the_outer_dispatch_budget() {
+        let retries = (SEND_PIPELINE_RETRIES as u32).saturating_add(1);
+        assert!(
+            SEND_STAGE_COMMIT_BUDGET.saturating_mul(retries) < yunxi_core::ACTION_DISPATCH_TIMEOUT,
+            "预提交预算连同一次重试必须落在外层动作超时之前"
+        );
+        assert!(
+            SEND_STAGE_COMMIT_BUDGET > std::time::Duration::from_secs(3),
+            "3 秒会把还在跑的前一条回合当成失败（2026-09-15）"
+        );
+        for budget in [
+            SEND_STAGE_RESOLVE_BUDGET,
+            SEND_STAGE_AUTHORIZE_BUDGET,
+            SEND_STAGE_COMMIT_BUDGET,
+            SEND_STAGE_TRANSPORT_BUDGET,
+        ] {
+            assert!(
+                budget < yunxi_core::ACTION_DISPATCH_TIMEOUT,
+                "每一级单独看也必须短于外层动作超时"
+            );
+        }
+
+        kovi::tokio::runtime::Runtime::new()
+            .expect("应创建测试运行时")
+            .block_on(async {
+                let started = std::time::Instant::now();
+                let stage = with_send_stage_budget(
+                    SEND_STAGE_COMMIT,
+                    std::time::Duration::from_millis(40),
+                    yunxi_core::ConversationId::new(),
+                    std::future::pending::<()>(),
+                )
+                .await;
+                assert!(stage.is_none(), "阶段预算更短时必须由阶段超时胜出");
+                assert!(started.elapsed() < std::time::Duration::from_millis(200));
+                let error = send_stage_timeout_error(SEND_STAGE_COMMIT);
+                assert_eq!(error.category, "send_stage_timeout:begin_outgoing_commit");
+                assert!(
+                    send_failure_is_definitely_not_sent(&error),
+                    "提交阶段超时发生在真正调 QQ 之前，必须可重试"
+                );
+
+                // 阶段预算比外层长：外层先取消，阶段名丢失。这是 60 秒预算对 30 秒
+                // 外层超时的缩小版。
+                let started = std::time::Instant::now();
+                let outer = kovi::tokio::time::timeout(
+                    std::time::Duration::from_millis(40),
+                    with_send_stage_budget(
+                        SEND_STAGE_COMMIT,
+                        std::time::Duration::from_millis(200),
+                        yunxi_core::ConversationId::new(),
+                        std::future::pending::<()>(),
+                    ),
+                )
+                .await;
+                assert!(outer.is_err(), "阶段预算更长时，外层超时会先把结果变成未知");
+                assert!(started.elapsed() < std::time::Duration::from_millis(200));
+
+                let scope = crate::model::ReplyScope::Group(9_841_728);
+                let ticket = crate::model::interrupt(scope).await;
+                assert!(crate::model::mark_active(ticket).await);
+                let outgoing = crate::model::prepare_outgoing(
+                    ticket,
+                    crate::model::outgoing_fingerprint("提交被准入卡住"),
+                    crate::model::OutgoingSource::Reply,
+                )
+                .await
+                .expect("活跃回合应能准备出站");
+                let follow = crate::model::ConversationCoordinator::begin_incoming(scope).await;
+                assert!(
+                    follow.active_reply_preserved,
+                    "后续准入必须挂上 active_incoming，提交才会停住"
+                );
+                let started = std::time::Instant::now();
+                let hung = with_send_stage_budget(
+                    SEND_STAGE_COMMIT,
+                    std::time::Duration::from_millis(50),
+                    yunxi_core::ConversationId::new(),
+                    crate::model::begin_outgoing_commit(outgoing),
+                )
+                .await;
+                assert!(
+                    hung.is_none(),
+                    "卡在 active_incoming 上时必须报阶段超时，而不是一直等到外层"
+                );
+                assert!(started.elapsed() < std::time::Duration::from_secs(1));
+                assert!(started.elapsed() < yunxi_core::ACTION_DISPATCH_TIMEOUT);
+                assert!(crate::model::ConversationCoordinator::abandon_incoming(follow).await);
+                crate::model::mark_outgoing_failed(outgoing).await;
+                crate::model::finish(ticket).await;
+            });
     }
 }
