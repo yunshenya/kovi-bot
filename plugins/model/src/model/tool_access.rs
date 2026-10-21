@@ -1335,16 +1335,20 @@ impl ToolRegistry {
     /// 带 `web.search` 与 `memory.search` 的最小注册表，给"普通回复回合下发了什么"的测试用。
     #[cfg(test)]
     pub(crate) fn web_search_for_test() -> Self {
-        let definition = |name: &str, tool: BuiltinTool| ToolDefinition {
-            name: name.to_string(),
-            description: name.to_string(),
-            input_schema: json!({"type": "object"}),
-            source: ToolSource::Builtin(tool),
-        };
         Self {
             definitions: vec![
-                definition("web.search", BuiltinTool::WebSearch),
-                definition(MEMORY_SEARCH_TOOL_NAME, BuiltinTool::MemorySearch),
+                ToolDefinition {
+                    name: "web.search".to_string(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    source: ToolSource::Builtin(BuiltinTool::WebSearch),
+                },
+                ToolDefinition {
+                    name: MEMORY_SEARCH_TOOL_NAME.to_string(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    source: ToolSource::Builtin(BuiltinTool::MemorySearch),
+                },
             ],
             timeout: Duration::from_secs(1),
             max_result_chars: 1_000,
